@@ -1,0 +1,3 @@
+- Do not write commit message bodies or trailers
+- No comments, no docs
+- Keep everything clean and sanitized
