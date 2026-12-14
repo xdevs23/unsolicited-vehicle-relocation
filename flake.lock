@@ -33,11 +33,11 @@
         ]
       },
       "locked": {
-        "lastModified": 1797240924,
-        "narHash": "sha256-oC8WRhO6n7VIIGi4siBQFOwr7LYAJmwffrTyWCI0ym8=",
+        "lastModified": 1797241425,
+        "narHash": "sha256-Xl1ZBNkELiQf9We+vRjON0h7maCRhdn6qL9pdjo+LB4=",
         "owner": "xdevs23",
         "repo": "ftlproxy",
-        "rev": "276d821691e23f48d50f4991d2a1129c01663adc",
+        "rev": "25abe7138b505d143670b7d9856b1abfb61030ce",
         "type": "github"
       },
       "original": {
