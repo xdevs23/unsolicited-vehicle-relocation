@@ -151,53 +151,88 @@
         fileset = vmLifecycleFiles;
       };
 
-      gamepadRuntimeFiles = lib.fileset.unions [
-        ./gamepad/__init__.py
-        ./gamepad/linux_uapi.py
-        ./gamepad/messages.py
-        ./gamepad/protocol.py
-        ./gamepad/evdev.py
-        ./gamepad/host_session.py
-        ./gamepad/host.py
-        ./gamepad/guest.py
-      ];
-
-      gamepadSrc = lib.fileset.toSource {
-        root = ./.;
-        fileset = gamepadRuntimeFiles;
-      };
-
-      gamepadTestSrc = lib.fileset.toSource {
+      controllerWorkspaceSrc = lib.fileset.toSource {
         root = ./.;
         fileset = lib.fileset.unions [
-          vmLifecycleFiles
-          gamepadRuntimeFiles
-          ./gamepad/test_bridge.py
-          ./scripts/common.sh
-          ./scripts/launch-extension.sh
-          ./scripts/launch-game.sh
-          ./scripts/launch-vm.sh
+          ./Cargo.toml
+          ./Cargo.lock
+          ./crates
         ];
       };
 
-      gamepadHost = pkgs.writeShellApplication {
-        name = "uvr-gamepad-host";
-        runtimeInputs = [ pkgs.python3 ];
-        text = ''
-          PYTHONPATH="${gamepadSrc}:${vmLifecycleSrc}" exec python3 -m gamepad.host "$@"
-        '';
+      gamepadHost = pkgs.rustPlatform.buildRustPackage {
+        pname = "uvr-gamepad-host";
+        version = "0.1.0";
+        src = controllerWorkspaceSrc;
+        cargoLock.lockFile = ./Cargo.lock;
+        cargoBuildFlags = [
+          "-p"
+          "uvr-gamepad-host"
+        ];
+        doCheck = false;
+        meta.mainProgram = "uvr-gamepad-host";
       };
 
-      gamepadGuest = pkgs.writeShellApplication {
-        name = "uvr-gamepad-guest";
-        runtimeInputs = [ pkgs.python3 ];
-        text = ''
-          PYTHONPATH="${gamepadSrc}:${vmLifecycleSrc}" exec python3 -m gamepad.guest "$@"
-        '';
+      gamepadGuest = pkgs.rustPlatform.buildRustPackage {
+        pname = "uvr-gamepad-guest";
+        version = "0.1.0";
+        src = controllerWorkspaceSrc;
+        cargoLock.lockFile = ./Cargo.lock;
+        cargoBuildFlags = [
+          "-p"
+          "uvr-gamepad-guest"
+        ];
+        doCheck = false;
+        meta.mainProgram = "uvr-gamepad-guest";
       };
 
       gamepadTests =
         pkgs.runCommand "uvr-gamepad-tests"
+          {
+            nativeBuildInputs = [
+              pkgs.cargo
+              pkgs.rustc
+              pkgs.stdenv.cc
+            ];
+          }
+          ''
+            export CARGO_HOME="$TMPDIR/cargo-home"
+            export CARGO_TARGET_DIR="$TMPDIR/target"
+            cargo test --offline --workspace --manifest-path "${controllerWorkspaceSrc}/Cargo.toml"
+            touch "$out"
+          '';
+
+      gamepadClippy =
+        pkgs.runCommand "uvr-gamepad-clippy"
+          {
+            nativeBuildInputs = [
+              pkgs.cargo
+              pkgs.clippy
+              pkgs.rustc
+              pkgs.stdenv.cc
+            ];
+          }
+          ''
+            export CARGO_HOME="$TMPDIR/cargo-home"
+            export CARGO_TARGET_DIR="$TMPDIR/target"
+            cargo clippy --offline --workspace --all-targets --manifest-path "${controllerWorkspaceSrc}/Cargo.toml" -- -D warnings
+            touch "$out"
+          '';
+
+      launcherTestSrc = lib.fileset.toSource {
+        root = ./.;
+        fileset = lib.fileset.unions [
+          vmLifecycleFiles
+          ./scripts/common.sh
+          ./scripts/launch-extension.sh
+          ./scripts/launch-game.sh
+          ./scripts/launch-vm.sh
+          ./scripts/test_launchers.py
+        ];
+      };
+
+      launcherTests =
+        pkgs.runCommand "uvr-launcher-tests"
           {
             nativeBuildInputs = [
               pkgs.bash
@@ -210,23 +245,23 @@
             ];
           }
           ''
-            PYTHONPATH="${gamepadTestSrc}" python3 -m unittest discover -s "${gamepadTestSrc}/gamepad" -p 'test_*.py' -v
+            PYTHONPATH="${launcherTestSrc}" python3 -m unittest discover -s "${launcherTestSrc}/scripts" -p 'test_*.py' -v
             touch "$out"
           '';
 
-      gamepadRuff =
-        pkgs.runCommand "uvr-gamepad-ruff"
+      launcherRuff =
+        pkgs.runCommand "uvr-launcher-ruff"
           {
             nativeBuildInputs = [ pkgs.ruff ];
           }
           ''
-            ruff check --cache-dir "$TMPDIR/ruff-cache" "${gamepadTestSrc}/gamepad" "${gamepadTestSrc}/vm_lifecycle"
-            ruff format --check --cache-dir "$TMPDIR/ruff-cache" "${gamepadTestSrc}/gamepad" "${gamepadTestSrc}/vm_lifecycle"
+            ruff check --cache-dir "$TMPDIR/ruff-cache" "${launcherTestSrc}/scripts/test_launchers.py" "${launcherTestSrc}/vm_lifecycle"
+            ruff format --check --cache-dir "$TMPDIR/ruff-cache" "${launcherTestSrc}/scripts/test_launchers.py" "${launcherTestSrc}/vm_lifecycle"
             touch "$out"
           '';
 
-      gamepadMypy =
-        pkgs.runCommand "uvr-gamepad-mypy"
+      launcherMypy =
+        pkgs.runCommand "uvr-launcher-mypy"
           {
             nativeBuildInputs = [
               pkgs.mypy
@@ -234,7 +269,7 @@
             ];
           }
           ''
-            mypy --strict --cache-dir "$TMPDIR/mypy-cache" "${gamepadTestSrc}/gamepad" "${gamepadTestSrc}/vm_lifecycle"
+            mypy --strict --cache-dir "$TMPDIR/mypy-cache" "${launcherTestSrc}/scripts/test_launchers.py" "${launcherTestSrc}/vm_lifecycle"
             touch "$out"
           '';
 
@@ -467,8 +502,19 @@
           noDesktopCheck = checkEnabledEval nixosModuleNoDesktopTest;
           disabledCfg = nixosModuleDisabledTest.config.programs.unsolicited-vehicle-relocation;
           disabledSystemPackages = nixosModuleDisabledTest.config.environment.systemPackages;
+          udevRulesName = "70-unsolicited-vehicle-relocation-hid.rules";
+          defaultUdevRulesPkgs = builtins.filter (
+            pkg: (pkg.name or "") == udevRulesName
+          ) nixosModuleDefaultTest.config.services.udev.packages;
+          disabledUdevRulesPkgs = builtins.filter (
+            pkg: (pkg.name or "") == udevRulesName
+          ) nixosModuleDisabledTest.config.services.udev.packages;
         in
         assert nixosModuleDefaultTest.config.programs.unsolicited-vehicle-relocation.package == uvrVm;
+        assert builtins.length defaultUdevRulesPkgs == 1;
+        assert disabledUdevRulesPkgs == [ ];
+        assert !(lib.hasInfix "054C:0CE6" nixosModuleDefaultTest.config.services.udev.extraRules);
+        assert !(lib.hasInfix "054C:0CE6" nixosModuleDisabledTest.config.services.udev.extraRules);
         assert noDesktopCheck != null;
         assert !(builtins.elem disabledCfg.package disabledSystemPackages);
         assert !(builtins.elem disabledCfg.desktopEntry.package disabledSystemPackages);
@@ -577,6 +623,11 @@
             )"
             assert_output_equals "terminal launcher" "$expected_terminal_output" "$actual_terminal_output"
 
+            udev_rules_file="${builtins.head defaultUdevRulesPkgs}/lib/udev/rules.d/70-unsolicited-vehicle-relocation-hid.rules"
+            test -f "$udev_rules_file"
+            grep -Fq 'KERNELS=="0003:054C:0CE6.*", TAG+="uaccess"' "$udev_rules_file"
+            grep -Fq 'KERNELS=="0005:054C:0CE6.*", TAG+="uaccess"' "$udev_rules_file"
+
             touch "$out"
           '';
     in
@@ -617,8 +668,10 @@
         gamepad-host = gamepadHost;
         gamepad-guest = gamepadGuest;
         gamepad-tests = gamepadTests;
-        gamepad-ruff = gamepadRuff;
-        gamepad-mypy = gamepadMypy;
+        gamepad-clippy = gamepadClippy;
+        launcher-tests = launcherTests;
+        launcher-ruff = launcherRuff;
+        launcher-mypy = launcherMypy;
         idle-inhibit = idleInhibit;
         idle-inhibit-tests = idleInhibitTests;
         idle-inhibit-ruff = idleInhibitRuff;
@@ -633,6 +686,8 @@
         MYPYPATH = "stubs";
         packages = [
           pkgs.cage
+          pkgs.cargo
+          pkgs.clippy
           pkgs.dbus
           pkgs.grim
           pkgs.imagemagick
@@ -640,6 +695,7 @@
           pkgs.mypy
           pkgs.nixfmt
           pkgs.ruff
+          pkgs.rustc
           pkgs.shellcheck
           pkgs.umu-launcher
           pkgs.vulkan-tools

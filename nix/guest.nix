@@ -49,7 +49,14 @@ in
   boot.kernelModules = [
     "snd_hda_intel"
     "snd_hda_codec_generic"
+    "uhid"
+    "hid_playstation"
+    "hid_sony"
   ];
+
+  services.udev.extraRules = ''
+    KERNEL=="hidraw*", GROUP="input", MODE="0660"
+  '';
 
   boot.kernel.sysctl."vm.max_map_count" = 1048576;
 
@@ -141,7 +148,10 @@ in
       ProtectHome = true;
       PrivateTmp = true;
       DevicePolicy = "closed";
-      DeviceAllow = [ "/dev/uinput rw" ];
+      DeviceAllow = [
+        "/dev/uinput rw"
+        "/dev/uhid rw"
+      ];
     };
   };
 

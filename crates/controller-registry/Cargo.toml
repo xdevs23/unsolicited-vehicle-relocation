@@ -1,0 +1,14 @@
+# SPDX-License-Identifier: MIT
+[package]
+name = "controller-registry"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+controller-core.workspace = true
+controller-evdev.workspace = true
+controller-hid-054c.workspace = true
+
+[lints]
+workspace = true

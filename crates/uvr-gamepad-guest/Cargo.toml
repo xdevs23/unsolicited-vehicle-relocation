@@ -1,0 +1,17 @@
+# SPDX-License-Identifier: MIT
+[package]
+name = "uvr-gamepad-guest"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "uvr-gamepad-guest"
+path = "src/main.rs"
+
+[dependencies]
+controller-core.workspace = true
+controller-registry.workspace = true
+
+[lints]
+workspace = true

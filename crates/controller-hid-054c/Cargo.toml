@@ -1,0 +1,12 @@
+# SPDX-License-Identifier: MIT
+[package]
+name = "controller-hid-054c"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+controller-core.workspace = true
+
+[lints]
+workspace = true

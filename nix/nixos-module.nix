@@ -88,6 +88,34 @@ let
     );
   };
 
+  registryManifest = builtins.fromTOML (builtins.readFile ../crates/controller-registry/Cargo.toml);
+
+  enabledControllerCrates = builtins.filter (
+    name: lib.hasPrefix "controller-" name && name != "controller-core"
+  ) (builtins.attrNames (registryManifest.dependencies or { }));
+
+  supportedProductFiles = builtins.filter builtins.pathExists (
+    builtins.map (crate: ../crates + "/${crate}/supported-products.json") enabledControllerCrates
+  );
+
+  hidUdevRulesList = lib.concatMap (
+    file:
+    let
+      spec = builtins.fromJSON (builtins.readFile file);
+    in
+    lib.concatMap (
+      product:
+      builtins.map (
+        bus:
+        ''KERNEL=="hidraw*", SUBSYSTEMS=="hid", KERNELS=="${bus}:${spec.vendor_id}:${product}.*", TAG+="uaccess"''
+      ) spec.bus_ids
+    ) spec.product_ids
+  ) supportedProductFiles;
+
+  hidUdevRulesPackage = pkgs.writeTextDir "lib/udev/rules.d/70-unsolicited-vehicle-relocation-hid.rules" (
+    lib.concatStringsSep "\n" hidUdevRulesList + "\n"
+  );
+
   desktopItem = pkgs.makeDesktopItem (
     {
       name = "unsolicited-vehicle-relocation";
@@ -244,6 +272,8 @@ in
         message = "programs.unsolicited-vehicle-relocation.extraArgs entries must not contain CR or LF characters.";
       }
     ];
+
+    services.udev.packages = lib.optional (hidUdevRulesList != [ ]) hidUdevRulesPackage;
 
     environment.systemPackages = [
       cfg.package
