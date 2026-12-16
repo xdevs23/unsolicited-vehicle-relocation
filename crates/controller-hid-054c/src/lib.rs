@@ -5,7 +5,8 @@ mod host;
 mod protocol;
 mod uapi;
 
-use controller_core::{GuestConfig, HostConfig};
+use controller_core::{GuestConfig, GuestModuleFactory, HostConfig, HostModuleFactory};
+use uvr_registry_core::LayerStore;
 
 pub use guest::Hid054cGuestModule;
 pub use host::{Hid054cHostModule, MODULE_ID, MODULE_PRIORITY};
@@ -20,6 +21,11 @@ pub fn guest_module(cfg: &GuestConfig) -> Hid054cGuestModule {
     Hid054cGuestModule::new(cfg)
 }
 
+pub fn register(store: &mut LayerStore) {
+    store.register::<HostModuleFactory>(|cfg| Box::new(host_module(cfg)));
+    store.register::<GuestModuleFactory>(|cfg| Box::new(guest_module(cfg)));
+}
+
 #[cfg(test)]
 mod tests {
     use crate::hid_desc::{feature_report_len, parse_feature_report_sizes};
@@ -28,9 +34,7 @@ mod tests {
         HidDescriptor, HidGuestMsg, HidHostMsg, decode_descriptor, decode_guest_msg,
         decode_host_msg, encode_descriptor, encode_guest_msg, encode_host_msg,
     };
-    use crate::uapi::{
-        UHID_FEATURE_REPORT, UHID_OUTPUT_REPORT, VENDOR_ID, is_supported_device,
-    };
+    use crate::uapi::{UHID_FEATURE_REPORT, UHID_OUTPUT_REPORT, VENDOR_ID, is_supported_device};
 
     const BUS_USB: u16 = 0x0003;
     const BUS_BLUETOOTH: u16 = 0x0005;
@@ -228,12 +232,7 @@ mod tests {
             let mut buf = [0u8; 64];
             match controller_core::sys::read_fd(fd.as_raw_fd(), &mut buf) {
                 Ok(n) if n > 0 => encode_host_msg(&HidHostMsg::Input(buf[..n].to_vec()))
-                    .map(|payload| {
-                        vec![controller_core::HostEvent::Payload {
-                            device_id,
-                            payload,
-                        }]
-                    })
+                    .map(|payload| vec![controller_core::HostEvent::Payload { device_id, payload }])
                     .unwrap_or_default(),
                 _ => Vec::new(),
             }
@@ -251,20 +250,20 @@ mod tests {
                     }
                     Vec::new()
                 }
-                Ok(HidGuestMsg::GetReport { id, rnum, .. }) => encode_host_msg(
-                    &HidHostMsg::GetReportReply {
+                Ok(HidGuestMsg::GetReport { id, rnum, .. }) => {
+                    encode_host_msg(&HidHostMsg::GetReportReply {
                         id,
                         err: 0,
                         data: vec![rnum, 0xDE, 0xAD],
-                    },
-                )
-                .map(|p| {
-                    vec![controller_core::HostEvent::Payload {
-                        device_id,
-                        payload: p,
-                    }]
-                })
-                .unwrap_or_default(),
+                    })
+                    .map(|p| {
+                        vec![controller_core::HostEvent::Payload {
+                            device_id,
+                            payload: p,
+                        }]
+                    })
+                    .unwrap_or_default()
+                }
                 _ => Vec::new(),
             }
         }
@@ -424,7 +423,10 @@ mod tests {
         (parent, vm_dir)
     }
 
-    fn make_nonblocking_socketpair() -> (std::os::unix::net::UnixStream, std::os::unix::net::UnixStream) {
+    fn make_nonblocking_socketpair() -> (
+        std::os::unix::net::UnixStream,
+        std::os::unix::net::UnixStream,
+    ) {
         let Ok((a, b)) = std::os::unix::net::UnixStream::pair() else {
             panic!("socketpair failed");
         };
@@ -506,7 +508,10 @@ mod tests {
             )
         });
 
-        assert_eq!(wait_uhid(uhid_kernel.as_raw_fd()).event_type(), UHID_CREATE2);
+        assert_eq!(
+            wait_uhid(uhid_kernel.as_raw_fd()).event_type(),
+            UHID_CREATE2
+        );
         assert!(write_all_fd(hid_pipe_w.as_raw_fd(), &[0x01, 0x7F, 0x80]).is_ok());
         assert_eq!(wait_uhid(uhid_kernel.as_raw_fd()).event_type(), UHID_INPUT2);
 
@@ -534,7 +539,10 @@ mod tests {
         );
 
         assert!(fs::remove_dir(&vm_dir).is_ok());
-        assert_eq!(wait_uhid(uhid_kernel.as_raw_fd()).event_type(), UHID_DESTROY);
+        assert_eq!(
+            wait_uhid(uhid_kernel.as_raw_fd()).event_type(),
+            UHID_DESTROY
+        );
         assert!(uhid_kernel.shutdown(Shutdown::Both).is_ok());
         drop(hid_pipe_w);
         assert!(matches!(host_handle.join(), Ok(Ok(()))));

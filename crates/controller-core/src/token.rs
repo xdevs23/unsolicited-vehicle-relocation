@@ -6,8 +6,7 @@ use std::path::Path;
 use crate::error::CoreError;
 use crate::protocol::TOKEN_LENGTH;
 use crate::sys::{
-    O_CLOEXEC, O_CREAT, O_EXCL, O_NOFOLLOW, O_WRONLY, fchmod_fd, fill_random, open_fd,
-    write_all_fd,
+    O_CLOEXEC, O_CREAT, O_EXCL, O_NOFOLLOW, O_WRONLY, fchmod_fd, fill_random, open_fd, write_all_fd,
 };
 
 pub fn create_token_file(path: &Path) -> Result<[u8; TOKEN_LENGTH], CoreError> {

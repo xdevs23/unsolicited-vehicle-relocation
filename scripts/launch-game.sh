@@ -3,101 +3,24 @@ source "@commonSh@"
 
 GPU_DETECT_BIN="@gpuDetectBin@"
 DISPLAY_BIN="@displayBin@"
-PROTON_BIN="@protonBin@"
+WINE_BIN="@wineBin@"
+PE_PREPARE_BIN="@pePrepareBin@"
+WINE_CARRIER_DIR="@wineCarrierDir@"
 IDLE_INHIBIT_BIN="@idleInhibitBin@"
+UNSHARE_BIN="@unshareBin@"
+IP_BIN="@ipBin@"
+SETPRIV_BIN="@setprivBin@"
+BASH_BIN="@bashBin@"
+CAGE_BIN="@cageBin@"
+HUD_FONT_REGULAR="@hudFontRegular@"
+HUD_FONT_BOLD="@hudFontBold@"
 
 usage() {
   printf '%s\n' \
-    'Usage: uvr-game [--game-dir <path> | --game-dir=<path> | -g <path> | <path>] [-- <extra larp args>]' \
+    'Usage: uvr-game [--game-dir <path> | --game-dir=<path> | -g <path> | <path>] [-- <extra title args>]' \
     '' \
     '<path> may be a game directory or a direct path to the target .exe file.' \
     'Environment: UVR_GAME_DIR (default: ./game), UVR_GAME_EXE (executable filename), UVR_INHIBIT_IDLE (1/0).'
-}
-
-to_wine_path() {
-  local abs
-  abs="$(realpath -m "$1")"
-  printf 'Z:%s\n' "${abs//\//\\}"
-}
-
-validate_cmd_value() {
-  local val="$1"
-  local label="$2"
-  if [[ "$val" == *$'\n'* || "$val" == *$'\r'* || "$val" == *'"'* ]]; then
-    printf 'error: %s cannot contain newlines or double quotes\n' "$label" >&2
-    return 1
-  fi
-}
-
-quote_cmd_arg() {
-  local arg="$1"
-  validate_cmd_value "$arg" "argument" || return 1
-  local escaped="${arg//%/%%}"
-  local trailing=""
-  while [[ "$escaped" == *\\ ]]; do
-    escaped="${escaped%?}"
-    trailing="${trailing}\\\\"
-  done
-  printf '"%s%s"' "$escaped" "$trailing"
-}
-
-run_pid=""
-tail_pid=""
-batch_file=""
-signal_name=""
-signal_exit=0
-
-cleanup_launch() {
-  if [[ -n "$run_pid" ]]; then
-    kill -TERM "$run_pid" 2>/dev/null || true
-    wait "$run_pid" 2>/dev/null || true
-    run_pid=""
-  fi
-  if [[ -n "$tail_pid" ]]; then
-    kill -TERM "$tail_pid" 2>/dev/null || true
-    wait "$tail_pid" 2>/dev/null || true
-    tail_pid=""
-  fi
-  if [[ -n "$batch_file" ]]; then
-    rm -f "$batch_file"
-    batch_file=""
-  fi
-}
-
-has_win11_larp_appdefault() {
-  local reg_file="$1"
-  [[ -f "$reg_file" ]] || return 1
-  awk '
-    /^\[/ { inside = (tolower($0) ~ /^\[software\\+wine\\+appdefaults\\+larp\.exe\]/); next }
-    inside && tolower($0) ~ /^"version"="win11"/ { found = 1 }
-    END { exit found ? 0 : 1 }
-  ' "$reg_file"
-}
-
-append_pv_paths() {
-  local existing="$1"
-  shift
-  local -a entries=()
-  local -A seen=()
-  local item abs
-
-  if [[ -n "$existing" ]]; then
-    IFS=':' read -r -a entries <<< "$existing"
-  fi
-  entries+=("$@")
-
-  local -a unique=()
-  for item in "${entries[@]}"; do
-    [[ -n "$item" ]] || continue
-    abs="$(realpath -m "$item")"
-    if [[ -z "${seen[$abs]+x}" ]]; then
-      seen["$abs"]=1
-      unique+=("$abs")
-    fi
-  done
-
-  local IFS=':'
-  printf '%s\n' "${unique[*]}"
 }
 
 cli_game_dir=""
@@ -155,14 +78,18 @@ done
 
 resolve_game_target "${cli_game_dir:-${UVR_GAME_DIR:-$PWD/game}}" "${UVR_GAME_EXE:-}"
 game_dir="$RESOLVED_GAME_DIR"
-game_exe="$RESOLVED_GAME_EXE"
+game_exe_name="$RESOLVED_GAME_EXE_NAME"
 
 state_dir="$(resolve_state_dir)"
 data_dir="$(resolve_data_dir "$state_dir")"
+staging_dir="$state_dir/staging"
 
+export UVR_GAME_DIR="$game_dir"
 export UVR_STATE_DIR="$state_dir"
 export UVR_DATA_DIR="$data_dir"
-mkdir -p "$state_dir/pfx" "$state_dir/cache" "$state_dir/logs" "$data_dir"
+managed_prefix="$state_dir/wine-prefix"
+scratch_dir="$state_dir/scratch"
+mkdir -p "$managed_prefix" "$state_dir/logs" "$staging_dir" "$data_dir" "$data_dir/storage" "$scratch_dir"
 
 if [[ -n "${UVR_CAPTURE_INTERVAL:-}" ]]; then
   export UVR_CAPTURE_DIR="${UVR_CAPTURE_DIR:-$state_dir/captures}"
@@ -172,9 +99,7 @@ fi
 gpu_json="$("$GPU_DETECT_BIN")"
 UVR_GPU_VENDOR="$(jq -er '.vendor' <<< "$gpu_json")"
 UVR_VULKAN_ICDS="$(jq -er '.vulkanIcds' <<< "$gpu_json")"
-UVR_LARP_VARIANT="$(jq -er '.larpVariant' <<< "$gpu_json")"
-UVR_LARP_DIR="$(jq -er '.larpDir' <<< "$gpu_json")"
-export UVR_GPU_VENDOR UVR_VULKAN_ICDS UVR_LARP_VARIANT UVR_LARP_DIR
+export UVR_GPU_VENDOR UVR_VULKAN_ICDS
 export VK_DRIVER_FILES="$UVR_VULKAN_ICDS"
 export VK_ICD_FILENAMES="$UVR_VULKAN_ICDS"
 
@@ -182,113 +107,105 @@ while IFS= read -r -d '' key && IFS= read -r -d '' value; do
   export "${key}=${value}"
 done < <(jq -j '.env | to_entries[] | .key, "\u0000", (.value | tostring), "\u0000"' <<< "$gpu_json")
 
-larp_exe="$UVR_LARP_DIR/bin/larp.exe"
-if [[ ! -f "$larp_exe" ]]; then
-  printf 'error: larp.exe not found at %s\n' "$larp_exe" >&2
-  exit 1
-fi
+wine_carrier_dir="${UVR_WINE_CARRIER_DIR:-$WINE_CARRIER_DIR}"
 
-export WINEPREFIX="${WINEPREFIX:-$state_dir/pfx}"
+"$PE_PREPARE_BIN" \
+  --game-dir "$game_dir" \
+  --exe "$game_exe_name" \
+  --shim-dir "$wine_carrier_dir/shims" \
+  --staging-dir "$staging_dir"
 
-export LARP_CACHE_DIR="${LARP_CACHE_DIR:-$(to_wine_path "$state_dir/cache")}"
-export LARP_DATA_DIR="${LARP_DATA_DIR:-$(to_wine_path "$data_dir")}"
-export LARP_DISPLAY_MODE="${LARP_DISPLAY_MODE:-borderless}"
+export UVR_TRACE_LOG="${UVR_TRACE_LOG:-$state_dir/logs/runtime-trace.log}"
+export UVR_WINE_CARRIER_DIR="$wine_carrier_dir"
+export UVR_HUD_FONT="${UVR_HUD_FONT:-$HUD_FONT_REGULAR}"
+export UVR_HUD_FONT_BOLD="${UVR_HUD_FONT_BOLD:-$HUD_FONT_BOLD}"
+export WINEPREFIX="${WINEPREFIX:-$managed_prefix}"
+mkdir -p "$WINEPREFIX/dosdevices"
 
-shader_replace_dir="$UVR_LARP_DIR/bin/shader-replace"
-if [[ -d "$shader_replace_dir" && -z "${LARP_SHADER_REPLACE:-}" ]]; then
-  export LARP_SHADER_REPLACE
-  LARP_SHADER_REPLACE="$(to_wine_path "$shader_replace_dir")"
-fi
+ensure_dosdevice_link() {
+  local target="$1"
+  local link_path="$WINEPREFIX/dosdevices/$2"
+  if [[ "${WINEPREFIX%/}" == "${managed_prefix%/}" ]] || [[ ! -e "$link_path" && ! -L "$link_path" ]]; then
+    ln -sfn "$target" "$link_path"
+  fi
+}
 
-fsr_dir="$UVR_LARP_DIR/bin/fsr"
-if [[ -z "${LARP_FSR_PATH:-}" && -f "$fsr_dir/amd_fidelityfx_loader_dx12.dll" ]]; then
-  export LARP_FSR_PATH
-  LARP_FSR_PATH="$(to_wine_path "$fsr_dir")"
-fi
-
-if is_flag_enabled "${LARP_PIPELINE_BLOBS:-1}"; then
-  export VKD3D_CONFIG="${VKD3D_CONFIG:-pipeline_library_app_cache}"
-fi
+ensure_dosdevice_link "$staging_dir" "g:"
+ensure_dosdevice_link "$staging_dir" "d:"
+ensure_dosdevice_link "$scratch_dir" "t:"
+ensure_dosdevice_link "$data_dir/storage" "p:"
 
 if [[ -z "${PULSE_SERVER:-}" && ( -z "${XDG_RUNTIME_DIR:-}" || ! -S "$XDG_RUNTIME_DIR/pulse/native" ) && -S /run/pulse/native ]]; then
   export PULSE_SERVER="unix:/run/pulse/native"
 fi
 
-export PRESSURE_VESSEL_FILESYSTEMS_RO
-PRESSURE_VESSEL_FILESYSTEMS_RO="$(append_pv_paths "${PRESSURE_VESSEL_FILESYSTEMS_RO:-}" "$game_dir" "$UVR_LARP_DIR")"
+staged_exe="$staging_dir/$game_exe_name"
+cd "$staging_dir"
 
-rw_paths=("$state_dir" "$data_dir" "$WINEPREFIX")
-if [[ -n "${XDG_RUNTIME_DIR:-}" ]]; then
-  runtime_abs="$(realpath -m "$XDG_RUNTIME_DIR")"
-  if [[ "$runtime_abs" == "$state_dir"/* ]]; then
-    rw_paths+=("$runtime_abs")
-  fi
+has_only_loopback_net() {
+  local net_dir="/sys/class/net"
+  [[ -d "$net_dir" ]] || return 1
+  local -a entries=()
+  mapfile -d '' -t entries < <(find "$net_dir" -mindepth 1 -maxdepth 1 -printf '%f\0')
+  [[ "${#entries[@]}" -eq 1 && "${entries[0]}" == "lo" ]]
+}
+
+net_init="$(cat <<'EOF'
+set -euo pipefail; ip_bin="$1"; shift; "$ip_bin" link set lo up && exec "$@"
+EOF
+)"
+if [[ "$EUID" -eq 0 ]]; then
+  net_cmd=(
+    "$UNSHARE_BIN" --net -- "$BASH_BIN" -c "$net_init"
+    _ "$IP_BIN" "$WINE_BIN" "$staged_exe" "${extra_args[@]}"
+  )
+elif is_flag_enabled "${UVR_NET_PREISOLATED:-0}" && has_only_loopback_net; then
+  net_cmd=("$WINE_BIN" "$staged_exe" "${extra_args[@]}")
+else
+  net_cmd=(
+    "$UNSHARE_BIN" --user --map-current-user --keep-caps --net -- "$BASH_BIN" -c "$net_init"
+    _ "$IP_BIN" "$SETPRIV_BIN" --inh-caps=-all --ambient-caps=-all -- "$WINE_BIN" "$staged_exe" "${extra_args[@]}"
+  )
 fi
-export PRESSURE_VESSEL_FILESYSTEMS_RW
-PRESSURE_VESSEL_FILESYSTEMS_RW="$(append_pv_paths "${PRESSURE_VESSEL_FILESYSTEMS_RW:-}" "${rw_paths[@]}")"
 
-if [[ "${UVR_NEEDS_WIN11_LARP:-0}" == "1" && -n "${LARP_FSR_PATH:-}" && "${LARP_WIN11:-1}" != "0" ]] \
-  && ! has_win11_larp_appdefault "$WINEPREFIX/pfx/user.reg"; then
-  if ! "$PROTON_BIN" reg add 'HKCU\Software\Wine\AppDefaults\larp.exe' /v Version /t REG_SZ /d win11 /f >&2; then
-    printf 'warning: could not set Windows 11 AppDefault for larp.exe; FSR frame generation may not start\n' >&2
+wine_wayland_init="$(cat <<'EOF'
+set -euo pipefail
+cage_bin="$1"
+wine_wayland_dir="$2"
+shift 2
+if [[ -n "${WAYLAND_DISPLAY:-}" ]]; then
+  export UVR_WAYLAND_DISPLAY="$WAYLAND_DISPLAY"
+  export UVR_XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-}"
+  if [[ -z "${PIPEWIRE_RUNTIME_DIR:-}" && -n "${XDG_RUNTIME_DIR:-}" ]]; then
+    export PIPEWIRE_RUNTIME_DIR="$XDG_RUNTIME_DIR"
   fi
+  if [[ -z "${PULSE_SERVER:-}" && -n "${XDG_RUNTIME_DIR:-}" && -S "$XDG_RUNTIME_DIR/pulse/native" ]]; then
+    export PULSE_SERVER="unix:$XDG_RUNTIME_DIR/pulse/native"
+  fi
+  mkdir -p "$wine_wayland_dir"
+  chmod 700 "$wine_wayland_dir"
+  exec env -u DISPLAY \
+    WAYLAND_DISPLAY= \
+    "XDG_RUNTIME_DIR=$wine_wayland_dir" \
+    WLR_BACKENDS=headless \
+    WLR_RENDERER=pixman \
+    WLR_LIBINPUT_NO_DEVICES=1 \
+    "$cage_bin" -- "$@"
 fi
+exec "$@"
+EOF
+)"
 
-log_file="$state_dir/logs/play.log"
-larp_exe_win="$(to_wine_path "$larp_exe")"
-game_exe_win="$(to_wine_path "$game_exe")"
-log_win="$(to_wine_path "$log_file")"
-validate_cmd_value "$log_win" "log path"
-
-cmd_line=""
-for arg in "$larp_exe_win" run "$game_exe_win" --execute "${extra_args[@]}"; do
-  quoted="$(quote_cmd_arg "$arg")"
-  cmd_line="${cmd_line:+$cmd_line }$quoted"
-done
-
-trap cleanup_launch EXIT
-trap 'signal_name=INT; signal_exit=130' INT
-trap 'signal_name=TERM; signal_exit=143' TERM
-
-batch_file="$(mktemp "$state_dir/cache/launch-XXXXXX.cmd")"
-batch_win="$(to_wine_path "$batch_file")"
-validate_cmd_value "$batch_win" "batch path"
-
-{
-  printf '@echo off\r\n'
-  printf 'chcp 65001 >nul\r\n'
-  printf '%s > "%s" 2>&1\r\n' "$cmd_line" "${log_win//%/%%}"
-  printf 'exit /b %%ERRORLEVEL%%\r\n'
-} > "$batch_file"
-
-: > "$log_file"
-
-if [[ -n "$signal_name" ]]; then
-  cleanup_launch
-  exit "$signal_exit"
+launch_cmd=("${net_cmd[@]}")
+if is_flag_enabled "${UVR_WINE_HEADLESS_WAYLAND:-1}"; then
+  launch_cmd=(
+    "$BASH_BIN" -c "$wine_wayland_init"
+    _ "$CAGE_BIN" "$state_dir/wine-wayland" "${net_cmd[@]}"
+  )
 fi
 
 if is_flag_enabled "${UVR_INHIBIT_IDLE:-1}"; then
-  "$IDLE_INHIBIT_BIN" -- "$DISPLAY_BIN" -- "$PROTON_BIN" cmd /c "$batch_win" &
-else
-  "$DISPLAY_BIN" -- "$PROTON_BIN" cmd /c "$batch_win" &
+  exec "$IDLE_INHIBIT_BIN" -- "$DISPLAY_BIN" -- "${launch_cmd[@]}"
 fi
-run_pid=$!
 
-tail --pid="$run_pid" -n +1 -f "$log_file" &
-tail_pid=$!
-
-rc=0
-wait "$run_pid" || rc=$?
-if [[ -n "$signal_name" ]]; then
-  kill -TERM "$run_pid" 2>/dev/null || true
-  wait "$run_pid" 2>/dev/null || true
-  rc="$signal_exit"
-fi
-run_pid=""
-
-wait "$tail_pid" 2>/dev/null || true
-tail_pid=""
-
-cleanup_launch
-exit "$rc"
+exec "$DISPLAY_BIN" -- "${launch_cmd[@]}"

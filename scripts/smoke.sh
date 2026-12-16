@@ -3,16 +3,13 @@ source "@commonSh@"
 
 GPU_DETECT_BIN="@gpuDetectBin@"
 DISPLAY_BIN="@displayBin@"
-PROTON_BIN="@protonBin@"
-
-to_wine_path() {
-  local abs
-  abs="$(realpath -m "$1")"
-  printf 'Z:%s\n' "${abs//\//\\}"
-}
+WINE_BIN="@wineBin@"
+WINESERVER_BIN="@wineserverBin@"
+WINE_CARRIER_DIR="@wineCarrierDir@"
+WINE_PROBE_EXE="@wineProbeExe@"
 
 run_headless_display() {
-  if [[ -n "${WAYLAND_DISPLAY:-}" && ! -S "$WAYLAND_DISPLAY" && ( -z "${XDG_RUNTIME_DIR:-}" || ! -S "${XDG_RUNTIME_DIR%/}/$WAYLAND_DISPLAY" ) ]]; then
+  if [[ -n "${WAYLAND_DISPLAY:-}" ]] && ! has_wayland_socket; then
     env -u DISPLAY "$DISPLAY_BIN" -- "$@"
   else
     env -u WAYLAND_DISPLAY -u DISPLAY "$DISPLAY_BIN" -- "$@"
@@ -116,73 +113,92 @@ if [[ "${1:-}" == "--capture-vkcube" ]]; then
   exit 0
 fi
 
-if [[ "${1:-}" == "--check-proton" ]]; then
-  if [[ -z "${WAYLAND_DISPLAY:-}" || -z "${XDG_RUNTIME_DIR:-}" ]]; then
-    printf 'error: headless Wayland environment missing inside display adapter\n' >&2
+if [[ "${1:-}" == "--check-wine" ]]; then
+  if ! has_wayland_socket; then
+    printf 'error: headless Wayland socket missing inside display adapter (WAYLAND_DISPLAY=%s, XDG_RUNTIME_DIR=%s)\n' \
+      "${WAYLAND_DISPLAY:-<unset>}" "${XDG_RUNTIME_DIR:-<unset>}" >&2
     exit 1
   fi
-  wayland_sock="$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY"
-  if [[ ! -S "$wayland_sock" ]]; then
-    printf 'error: Wayland socket not found at %s\n' "$wayland_sock" >&2
+
+  if [[ ! -c /dev/ntsync || ! -r /dev/ntsync || ! -w /dev/ntsync ]]; then
+    printf 'error: /dev/ntsync is missing or inaccessible\n' >&2
     exit 1
   fi
+
+  export UVR_WINE_CARRIER_DIR="$WINE_CARRIER_DIR"
+  export WINEPREFIX="${WINEPREFIX:-$(resolve_state_dir)/wine-prefix}"
+  mkdir -p "$WINEPREFIX"
+
+  probe_log="$(mktemp "${TMPDIR:-/tmp}/uvr-smoke-wine-probe.XXXXXX")"
+  cleanup_wineserver() {
+    "$WINESERVER_BIN" -k 2>/dev/null || true
+    rm -f "$probe_log"
+  }
+  trap cleanup_wineserver EXIT
+  "$WINESERVER_BIN" -k 2>/dev/null || true
+  "$WINESERVER_BIN" -p60 </dev/null >/dev/null 2>&1
+
+  wine_version="$("$WINE_BIN" --version)"
+  printf 'wine: %s\n' "$wine_version"
 
   set +e
-  proton_out="$("$PROTON_BIN" cmd /c 'echo proton-ok & echo WINE_GRAPHICS_DRIVER=%WINE_GRAPHICS_DRIVER%' 2>&1)"
-  proton_rc=$?
+  "$WINE_BIN" "$WINE_PROBE_EXE" > "$probe_log" 2>&1
+  probe_rc=$?
   set -e
-  printf '%s\n' "$proton_out" | tail -n 15
+  cleaned_out="$(tr -d '\r' < "$probe_log")"
+  printf '%s\n' "$cleaned_out"
 
-  if [[ "$proton_rc" -ne 0 ]]; then
-    printf 'error: Proton exited with status %d\n' "$proton_rc" >&2
-    exit "$proton_rc"
+  if [[ "$probe_rc" -ne 0 ]]; then
+    printf 'error: Wine probe exited with status %d\n' "$probe_rc" >&2
+    exit "$probe_rc"
   fi
-  cleaned_out="$(printf '%s\n' "$proton_out" | tr -d '\r')"
-  if ! printf '%s\n' "$cleaned_out" | grep -Eq '^proton-ok[[:space:]]*$'; then
-    printf 'error: Proton command did not output proton-ok\n' >&2
+  if ! printf '%s\n' "$cleaned_out" | grep -Eq '^uvr-carrier: abi=[0-9]+ modules=[0-9]+$'; then
+    printf 'error: Wine probe did not report healthy uvr-carrier output\n' >&2
     exit 1
   fi
-  if ! printf '%s\n' "$cleaned_out" | grep -Eq '^WINE_GRAPHICS_DRIVER=wayland[[:space:]]*$'; then
-    printf 'error: GE-Proton did not activate the Wayland driver (WAYLAND_DISPLAY=%s)\n' "$WAYLAND_DISPLAY" >&2
+  if ! printf '%s\n' "$cleaned_out" | grep -Eq '^wine-wayland: active [1-9][0-9]*x[1-9][0-9]*$'; then
+    printf 'error: Wine probe did not activate native Wayland driver (WAYLAND_DISPLAY=%s)\n' "$WAYLAND_DISPLAY" >&2
     exit 1
   fi
 
-  larp_exe="${UVR_LARP_DIR:?missing UVR_LARP_DIR}/bin/larp.exe"
-  help_log="${UVR_STATE_DIR:?missing UVR_STATE_DIR}/logs/smoke-larp-help.txt"
-  mkdir -p "$UVR_STATE_DIR/cache" "$UVR_STATE_DIR/logs"
-  rm -f "$help_log"
-
-  larp_exe_win="$(to_wine_path "$larp_exe")"
-  help_log_win="$(to_wine_path "$help_log")"
-  help_batch="$(mktemp "$UVR_STATE_DIR/cache/smoke-larp-help-XXXXXX.cmd")"
-  trap 'rm -f "$help_batch"' EXIT
-  printf '@echo off\r\nchcp 65001 >nul\r\n"%s" --help > "%s" 2>&1\r\nexit /b %%ERRORLEVEL%%\r\n' \
-    "${larp_exe_win//%/%%}" "${help_log_win//%/%%}" > "$help_batch"
-  help_batch_win="$(to_wine_path "$help_batch")"
-
-  set +e
-  larp_proton_out="$("$PROTON_BIN" cmd /c "$help_batch_win" 2>&1)"
-  larp_rc=$?
-  set -e
-  rm -f "$help_batch"
-  trap - EXIT
-
-  if [[ "$larp_rc" -ne 0 ]]; then
-    printf '%s\n' "$larp_proton_out" | tail -n 15 >&2
-    if [[ -s "$help_log" ]]; then
-      cat "$help_log" >&2
+  server_lock="/tmp/.wine-$(id -u)/server-$(printf '%x-%x' "$(stat -c '%d' "$WINEPREFIX")" "$(stat -c '%i' "$WINEPREFIX")")/lock"
+  ws_pid=""
+  ntsync_dev_fds=0
+  ntsync_obj_fds=0
+  for pid_dir in /proc/[0-9]*; do
+    comm=""
+    { read -r comm < "$pid_dir/comm"; } 2>/dev/null || continue
+    [[ "$comm" == "wineserver" ]] || continue
+    matched_lock=0
+    dev_fds=0
+    obj_fds=0
+    while IFS= read -r fd_target; do
+      case "$fd_target" in
+        "$server_lock") matched_lock=1 ;;
+        /dev/ntsync) dev_fds=$((dev_fds + 1)) ;;
+        anon_inode:ntsync) obj_fds=$((obj_fds + 1)) ;;
+      esac
+    done < <(find "$pid_dir/fd" -maxdepth 1 -type l -exec readlink {} + 2>/dev/null || true)
+    if [[ "$matched_lock" -eq 1 ]]; then
+      ws_pid="${pid_dir#/proc/}"
+      ntsync_dev_fds="$dev_fds"
+      ntsync_obj_fds="$obj_fds"
+      break
     fi
-    printf 'error: larp.exe --help exited with status %d\n' "$larp_rc" >&2
-    exit "$larp_rc"
-  fi
-  if [[ ! -s "$help_log" ]] || ! tr -d '\r' < "$help_log" | grep -Fq 'Usage: larp.exe'; then
-    printf 'error: larp.exe --help did not output expected usage text to %s\n' "$help_log" >&2
-    if [[ -s "$help_log" ]]; then
-      cat "$help_log" >&2
-    fi
+  done
+  if [[ -z "$ws_pid" ]]; then
+    printf 'error: wineserver process not found for prefix %s (%s)\n' "$WINEPREFIX" "$server_lock" >&2
     exit 1
   fi
-  printf 'larp.exe --help: %s\n' "$(tr -d '\r' < "$help_log" | grep -Fm1 'Usage: larp.exe')"
+
+  if [[ "$ntsync_dev_fds" -lt 1 || "$ntsync_obj_fds" -lt 1 ]]; then
+    printf 'error: wineserver (pid=%s) is not using /dev/ntsync (device_fds=%d, object_fds=%d)\n' \
+      "$ws_pid" "$ntsync_dev_fds" "$ntsync_obj_fds" >&2
+    exit 1
+  fi
+  printf 'ntsync: active (wineserver pid=%s, /dev/ntsync=%d, anon_inode:ntsync=%d)\n' \
+    "$ws_pid" "$ntsync_dev_fds" "$ntsync_obj_fds"
+  cleanup_wineserver
   exit 0
 fi
 
@@ -197,9 +213,7 @@ UVR_GPU_VENDOR="$(jq -er '.vendor' <<< "$gpu_json")"
 pci_vendor_id="$(jq -er '.pciVendorId' <<< "$gpu_json")"
 pci_device="$(jq -r '.pciDevice' <<< "$gpu_json")"
 UVR_VULKAN_ICDS="$(jq -er '.vulkanIcds' <<< "$gpu_json")"
-UVR_LARP_VARIANT="$(jq -er '.larpVariant' <<< "$gpu_json")"
-UVR_LARP_DIR="$(jq -er '.larpDir' <<< "$gpu_json")"
-export UVR_GPU_VENDOR UVR_VULKAN_ICDS UVR_LARP_VARIANT UVR_LARP_DIR
+export UVR_GPU_VENDOR UVR_VULKAN_ICDS
 export VK_DRIVER_FILES="$UVR_VULKAN_ICDS"
 export VK_ICD_FILENAMES="$UVR_VULKAN_ICDS"
 
@@ -208,11 +222,10 @@ while IFS= read -r -d '' key && IFS= read -r -d '' value; do
 done < <(jq -j '.env | to_entries[] | .key, "\u0000", (.value | tostring), "\u0000"' <<< "$gpu_json")
 
 printf 'vendor: %s (%s%s)\n' "$UVR_GPU_VENDOR" "$pci_vendor_id" "${pci_device:+, device $pci_device}"
-printf 'larp variant: %s (%s)\n' "$UVR_LARP_VARIANT" "$UVR_LARP_DIR"
 printf 'vulkan ICD: %s\n' "$UVR_VULKAN_ICDS"
 
 printf '\n=== 2. Vulkan hardware verification ===\n'
-vulkan_summary="$(vulkaninfo --summary 2>&1)"
+vulkan_summary="$(env -u DISPLAY -u WAYLAND_DISPLAY vulkaninfo --summary 2>&1)"
 printf '%s\n' "$vulkan_summary" | awk '/^Devices:/{flag=1} flag'
 
 if printf '%s\n' "$vulkan_summary" | grep -qi 'llvmpipe'; then
@@ -243,13 +256,11 @@ if ! printf '%s\n' "$vulkan_summary" | awk -v expected="${pci_vendor_id,,}" '
 fi
 
 export UVR_STATE_DIR="$state_dir"
-export PRESSURE_VESSEL_FILESYSTEMS_RO="${PRESSURE_VESSEL_FILESYSTEMS_RO:+$PRESSURE_VESSEL_FILESYSTEMS_RO:}$UVR_LARP_DIR"
-export PRESSURE_VESSEL_FILESYSTEMS_RW="${PRESSURE_VESSEL_FILESYSTEMS_RW:+$PRESSURE_VESSEL_FILESYSTEMS_RW:}$state_dir"
 
 printf '\n=== 3. Wayland + vkcube + grim frame capture ===\n'
 run_headless_display "$0" --capture-vkcube "$capture_png"
 
-printf '\n=== 4. Proton (umu-run + GE-Proton inside headless cage) ===\n'
-run_headless_display "$0" --check-proton
+printf '\n=== 4. Wine + ntsync + uvr-wine-carrier inside headless cage ===\n'
+run_headless_display "$0" --check-wine
 
 printf '\nSmoke check passed.\n'

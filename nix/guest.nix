@@ -47,6 +47,7 @@ in
   hardware.uinput.enable = true;
 
   boot.kernelModules = [
+    "ntsync"
     "snd_hda_intel"
     "snd_hda_codec_generic"
     "uhid"
@@ -56,9 +57,13 @@ in
 
   services.udev.extraRules = ''
     KERNEL=="hidraw*", GROUP="input", MODE="0660"
+    KERNEL=="ntsync", MODE="0666"
   '';
 
   boot.kernel.sysctl."vm.max_map_count" = 1048576;
+
+  microvm.interfaces = lib.mkForce [ ];
+  networking.useDHCP = lib.mkForce false;
 
   microvm.qemu.extraArgs = [
     "-audiodev"
@@ -95,11 +100,15 @@ in
 
   systemd.services.isolated-vm-session = {
     wants = [ "uvr-game-mount.service" ];
-    serviceConfig.SupplementaryGroups = [
-      "audio"
-      "input"
-      "pipewire"
-    ];
+    serviceConfig = {
+      PrivateNetwork = true;
+      Environment = [ "UVR_NET_PREISOLATED=1" ];
+      SupplementaryGroups = [
+        "audio"
+        "input"
+        "pipewire"
+      ];
+    };
   };
 
   systemd.services.uvr-game-mount = {

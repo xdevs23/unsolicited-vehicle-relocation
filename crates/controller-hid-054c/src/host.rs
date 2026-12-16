@@ -220,15 +220,16 @@ impl Hid054cHostModule {
                 },
             );
         }
-        let expected = self.devices.get(&device_id).map_or(
-            DEFAULT_FEATURE_REPORT_BYTES,
-            |t| feature_report_len(&t.feature_sizes, rnum),
-        );
+        let expected = self
+            .devices
+            .get(&device_id)
+            .map_or(DEFAULT_FEATURE_REPORT_BYTES, |t| {
+                feature_report_len(&t.feature_sizes, rnum)
+            });
         match get_feature_report(fd, rnum, expected) {
-            Ok(data) => encode_host_payload(
-                device_id,
-                &HidHostMsg::GetReportReply { id, err: 0, data },
-            ),
+            Ok(data) => {
+                encode_host_payload(device_id, &HidHostMsg::GetReportReply { id, err: 0, data })
+            }
             Err(err) => {
                 let gone = is_device_gone_error(&err);
                 let mut out = encode_host_payload(

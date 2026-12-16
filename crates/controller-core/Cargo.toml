@@ -5,5 +5,12 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[package.metadata.uvr]
+role = "core"
+layer = "controller"
+
+[dependencies]
+uvr-registry-core.workspace = true
+
 [lints]
 workspace = true

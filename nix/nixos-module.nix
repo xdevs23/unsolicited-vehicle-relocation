@@ -112,9 +112,9 @@ let
     ) spec.product_ids
   ) supportedProductFiles;
 
-  hidUdevRulesPackage = pkgs.writeTextDir "lib/udev/rules.d/70-unsolicited-vehicle-relocation-hid.rules" (
-    lib.concatStringsSep "\n" hidUdevRulesList + "\n"
-  );
+  hidUdevRulesPackage =
+    pkgs.writeTextDir "lib/udev/rules.d/70-unsolicited-vehicle-relocation-hid.rules"
+      (lib.concatStringsSep "\n" hidUdevRulesList + "\n");
 
   desktopItem = pkgs.makeDesktopItem (
     {
@@ -171,7 +171,7 @@ in
     extraArgs = lib.mkOption {
       type = lib.types.listOf lib.types.str;
       default = [ ];
-      description = "Extra arguments forwarded after -- to larp.exe (for example [ \"--flag\" \"value\" ]).";
+      description = "Extra arguments forwarded after -- to the title executable (for example [ \"--flag\" \"value\" ]).";
     };
 
     extraEnv = lib.mkOption {

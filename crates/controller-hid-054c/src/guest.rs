@@ -46,7 +46,9 @@ pub(crate) fn build_host_uhid_event(msg: &HidHostMsg) -> Result<UhidEvent, Modul
     match msg {
         HidHostMsg::Input(data) => {
             if data.is_empty() || data.len() > UHID_DATA_MAX {
-                return Err(ModuleError::InvalidPayload("input report size out of range"));
+                return Err(ModuleError::InvalidPayload(
+                    "input report size out of range",
+                ));
             }
             let size = u16::try_from(data.len())
                 .map_err(|_| ModuleError::InvalidPayload("input report size overflow"))?;
@@ -217,7 +219,9 @@ mod tests {
     use controller_core::sys::{fill_random, write_all_fd};
     use controller_core::{GuestConfig, GuestModule};
 
-    use super::{Hid054cGuestModule, build_create2_event, build_host_uhid_event, decode_uhid_event};
+    use super::{
+        Hid054cGuestModule, build_create2_event, build_host_uhid_event, decode_uhid_event,
+    };
     use crate::protocol::{
         HidDescriptor, HidGuestMsg, HidHostMsg, decode_guest_msg, encode_descriptor,
         encode_host_msg,
@@ -369,7 +373,10 @@ mod tests {
                 bytes[4 + 266],
                 bytes[4 + 267],
             ]);
-            assert_eq!((bus, vendor, product), (BUS_USB, u32::from(VENDOR_ID), 0x0CE6));
+            assert_eq!(
+                (bus, vendor, product),
+                (BUS_USB, u32::from(VENDOR_ID), 0x0CE6)
+            );
             assert_eq!(
                 &bytes[4 + 276..4 + 276 + usize::from(rd_size)],
                 SAMPLE_USB_HID_DESC

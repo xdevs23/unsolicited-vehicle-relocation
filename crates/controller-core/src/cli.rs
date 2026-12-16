@@ -40,7 +40,9 @@ impl fmt::Display for CliError {
             Self::InvalidUtf8(flag) => write!(f, "{flag} must be valid UTF-8"),
             Self::InvalidValue { flag, detail } => write!(f, "invalid {flag}: {detail}"),
             Self::MissingRequired(flag) => write!(f, "{flag} is required"),
-            Self::MissingOneOf(first, second) => write!(f, "one of {first} or {second} is required"),
+            Self::MissingOneOf(first, second) => {
+                write!(f, "one of {first} or {second} is required")
+            }
             Self::ConflictingOptions(first, second) => {
                 write!(f, "{first} and {second} are mutually exclusive")
             }

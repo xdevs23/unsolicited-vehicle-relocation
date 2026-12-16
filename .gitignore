@@ -7,3 +7,4 @@ result-*
 __pycache__/
 *.pyc
 /target/
+/tools/uvr-mir-check/target/

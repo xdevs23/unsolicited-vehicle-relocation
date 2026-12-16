@@ -302,10 +302,8 @@ impl HostSessionState {
         };
         modules[tracked.module_idx].remove_device(device_id);
         if notify {
-            self.outbound.enqueue_frame(
-                &Frame::DeviceRemove { device_id },
-                self.conn.as_raw_fd(),
-            )
+            self.outbound
+                .enqueue_frame(&Frame::DeviceRemove { device_id }, self.conn.as_raw_fd())
         } else {
             Ok(FlushOutcome::Open)
         }
@@ -690,7 +688,8 @@ fn handle_host_conn_ready(
                 if outcome == FlushOutcome::PeerClosed {
                     return Ok(FlushOutcome::PeerClosed);
                 }
-                if need_resync && state.sync_all_modules(order, modules)? == FlushOutcome::PeerClosed
+                if need_resync
+                    && state.sync_all_modules(order, modules)? == FlushOutcome::PeerClosed
                 {
                     return Ok(FlushOutcome::PeerClosed);
                 }

@@ -182,7 +182,9 @@ mod tests {
         };
 
         let mut guest = EvdevGuestModule::new(&GuestConfig::default());
-        let replaced = guest.devices.insert(7, VirtualUinputDevice { fd: write_end });
+        let replaced = guest
+            .devices
+            .insert(7, VirtualUinputDevice { fd: write_end });
         drop(replaced);
 
         let batch = vec![
@@ -214,7 +216,10 @@ mod tests {
         }
 
         let mut raw_out = [0u8; 24 * 4];
-        assert_eq!(read_fd(read_end.as_raw_fd(), &mut raw_out).ok(), Some(24 * 4));
+        assert_eq!(
+            read_fd(read_end.as_raw_fd(), &mut raw_out).ok(),
+            Some(24 * 4)
+        );
         for (idx, expected) in batch.iter().enumerate() {
             let chunk = <[u8; 24]>::try_from(&raw_out[idx * 24..(idx + 1) * 24]);
             assert!(chunk.is_ok());

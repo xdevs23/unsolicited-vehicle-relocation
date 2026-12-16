@@ -4,7 +4,8 @@ mod host;
 mod protocol;
 mod uapi;
 
-use controller_core::{GuestConfig, HostConfig};
+use controller_core::{GuestConfig, GuestModuleFactory, HostConfig, HostModuleFactory};
+use uvr_registry_core::LayerStore;
 
 pub use guest::EvdevGuestModule;
 pub use host::{EvdevHostModule, MODULE_ID, MODULE_PRIORITY};
@@ -19,13 +20,16 @@ pub fn guest_module(cfg: &GuestConfig) -> EvdevGuestModule {
     EvdevGuestModule::new(cfg)
 }
 
+pub fn register(store: &mut LayerStore) {
+    store.register::<HostModuleFactory>(|cfg| Box::new(host_module(cfg)));
+    store.register::<GuestModuleFactory>(|cfg| Box::new(guest_module(cfg)));
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::{BTreeMap, BTreeSet};
 
-    use crate::host::{
-        build_resync_events_from_state, filter_raw_events, parse_event_node_index,
-    };
+    use crate::host::{build_resync_events_from_state, filter_raw_events, parse_event_node_index};
     use crate::protocol::{
         AbsAxisSpec, EvdevDescriptor, EvdevEvent, decode_descriptor, decode_events,
         encode_descriptor, encode_events, is_allowed_event, is_gamepad_device,
@@ -407,12 +411,7 @@ mod tests {
                 return Vec::new();
             }
             encode_events(&events)
-                .map(|payload| {
-                    vec![controller_core::HostEvent::Payload {
-                        device_id,
-                        payload,
-                    }]
-                })
+                .map(|payload| vec![controller_core::HostEvent::Payload { device_id, payload }])
                 .unwrap_or_default()
         }
 

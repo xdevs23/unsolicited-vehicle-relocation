@@ -41,8 +41,7 @@ fn parse_hex_u16(text: &str) -> Result<u16, io::Error> {
             "expected 4-digit hex u16",
         ));
     }
-    u16::from_str_radix(text, 16)
-        .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))
+    u16::from_str_radix(text, 16).map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))
 }
 
 fn find_json_field<'a>(content: &'a str, key: &str) -> Result<&'a str, io::Error> {

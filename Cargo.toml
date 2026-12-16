@@ -1,13 +1,42 @@
 # SPDX-License-Identifier: MIT
 [workspace]
 resolver = "2"
+exclude = ["tools/uvr-mir-check"]
 members = [
     "crates/controller-core",
     "crates/controller-evdev",
     "crates/controller-hid-054c",
     "crates/controller-registry",
+    "crates/uvr-arch-check",
+    "crates/uvr-bridge-abi",
+    "crates/uvr-carrier-tools",
     "crates/uvr-gamepad-guest",
     "crates/uvr-gamepad-host",
+    "crates/uvr-gfx-core",
+    "crates/uvr-gfx-probe",
+    "crates/uvr-gfx-registry",
+    "crates/uvr-gfx-vulkan",
+    "crates/uvr-guest-mem",
+    "crates/uvr-hle-audio",
+    "crates/uvr-hle-d3d12x",
+    "crates/uvr-hle-input",
+    "crates/uvr-hle-registry",
+    "crates/uvr-hle-user",
+    "crates/uvr-hle-xcrdapi",
+    "crates/uvr-hle-xg",
+    "crates/uvr-hle-xmem",
+    "crates/uvr-pe",
+    "crates/uvr-registry-core",
+    "crates/uvr-registry-gen",
+    "crates/uvr-runtime",
+    "crates/uvr-runtime-core",
+    "crates/uvr-shader-container",
+    "crates/uvr-shader-core",
+    "crates/uvr-shader-gfx10",
+    "crates/uvr-shader-registry",
+    "crates/uvr-shader-spirv",
+    "crates/uvr-shader-tiers",
+    "crates/uvr-shader-tool",
 ]
 
 [workspace.package]
@@ -16,10 +45,55 @@ edition = "2024"
 license = "MIT"
 
 [workspace.dependencies]
+ab_glyph = "=0.2.33"
+ash = "=0.38.0"
+bcpack = { package = "bcpack-rs", git = "https://github.com/Ahmet-Dedeler/bcpack-rs", rev = "95da8ca0e27cba836b1d87df919f654d7476692a", default-features = false }
+bitflags = "=2.13.2"
+blake3 = "=1.8.9"
+cargo_metadata = "=0.23.1"
 controller-core = { path = "crates/controller-core" }
 controller-evdev = { path = "crates/controller-evdev" }
 controller-hid-054c = { path = "crates/controller-hid-054c" }
 controller-registry = { path = "crates/controller-registry" }
+flate2 = "=1.1.11"
+io-uring = "=0.7.17"
+object = { version = "=0.41.1", default-features = false, features = ["read_core", "pe"] }
+procfs = { version = "=0.18.0", default-features = false }
+quick-xml = { version = "=0.41.0", default-features = false }
+raw-window-handle = "=0.6.2"
+rspirv = "=0.13.0"
+rustix = { version = "=1.1.6", default-features = false, features = ["event", "fs", "param", "process", "std", "thread"] }
+serde = { version = "=1.0.230", features = ["derive"] }
+serde_json = "=1.0.157"
+spirv = "=0.4.0"
+toml = "=1.2.3"
+uvr-bridge-abi = { path = "crates/uvr-bridge-abi" }
+uvr-gfx-core = { path = "crates/uvr-gfx-core" }
+uvr-gfx-registry = { path = "crates/uvr-gfx-registry" }
+uvr-gfx-vulkan = { path = "crates/uvr-gfx-vulkan" }
+uvr-guest-mem = { path = "crates/uvr-guest-mem" }
+uvr-hle-audio = { path = "crates/uvr-hle-audio" }
+uvr-hle-d3d12x = { path = "crates/uvr-hle-d3d12x" }
+uvr-hle-input = { path = "crates/uvr-hle-input" }
+uvr-hle-registry = { path = "crates/uvr-hle-registry" }
+uvr-hle-user = { path = "crates/uvr-hle-user" }
+uvr-hle-xcrdapi = { path = "crates/uvr-hle-xcrdapi" }
+uvr-hle-xg = { path = "crates/uvr-hle-xg" }
+uvr-hle-xmem = { path = "crates/uvr-hle-xmem" }
+uvr-pe = { path = "crates/uvr-pe" }
+uvr-registry-core = { path = "crates/uvr-registry-core" }
+uvr-registry-gen = { path = "crates/uvr-registry-gen" }
+uvr-runtime = { path = "crates/uvr-runtime" }
+uvr-runtime-core = { path = "crates/uvr-runtime-core" }
+uvr-shader-container = { path = "crates/uvr-shader-container" }
+uvr-shader-core = { path = "crates/uvr-shader-core" }
+uvr-shader-gfx10 = { path = "crates/uvr-shader-gfx10" }
+uvr-shader-registry = { path = "crates/uvr-shader-registry" }
+uvr-shader-spirv = { path = "crates/uvr-shader-spirv" }
+uvr-shader-tiers = { path = "crates/uvr-shader-tiers" }
+wayland-backend = { version = "=0.3.17", features = ["client_system", "dlopen"] }
+wayland-client = "=0.31.15"
+wayland-protocols = { version = "=0.32.13", features = ["client", "staging"] }
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

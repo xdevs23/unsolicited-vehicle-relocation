@@ -139,20 +139,6 @@ if [[ "$inside_headless" -eq 1 ]]; then
   exit $?
 fi
 
-has_wayland_socket() {
-  local display="${WAYLAND_DISPLAY:-}"
-  [[ -n "$display" ]] || return 1
-
-  local sock
-  if [[ "$display" == /* ]]; then
-    sock="$display"
-  else
-    [[ -n "${XDG_RUNTIME_DIR:-}" ]] || return 1
-    sock="${XDG_RUNTIME_DIR%/}/$display"
-  fi
-  [[ -S "$sock" ]]
-}
-
 has_x11_display() {
   local display="${DISPLAY:-}"
   [[ -n "$display" ]] || return 1
@@ -166,10 +152,7 @@ has_x11_display() {
 }
 
 if has_wayland_socket; then
-  export PROTON_ENABLE_WAYLAND="${PROTON_ENABLE_WAYLAND:-1}"
-  if [[ "$PROTON_ENABLE_WAYLAND" != "0" ]]; then
-    unset DISPLAY
-  fi
+  unset DISPLAY
   exec "$@"
 fi
 
@@ -197,7 +180,6 @@ if [[ -z "${XDG_RUNTIME_DIR:-}" || ! -d "${XDG_RUNTIME_DIR:-}" || ! -w "${XDG_RU
   export XDG_RUNTIME_DIR="$runtime_dir"
 fi
 
-export PROTON_ENABLE_WAYLAND="${PROTON_ENABLE_WAYLAND:-1}"
 export WLR_BACKENDS="headless"
 export WLR_LIBINPUT_NO_DEVICES="1"
 export WLR_RENDERER="${UVR_WLR_RENDERER:-vulkan}"

@@ -1,0 +1,236 @@
+// SPDX-License-Identifier: MIT
+#![forbid(unsafe_code)]
+
+use std::fs;
+use std::io::{BufRead, BufReader};
+use std::os::unix::net::UnixStream;
+use std::path::PathBuf;
+use std::process;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+use uvr_gfx_core::{HudActivityState, HudMissingApiEntry, HudOverlayProvider};
+use uvr_runtime_core::{
+    DxMetricKind, IoMetricKind, MissingApiEvent, MissingApiKind, TelemetrySink,
+};
+
+use crate::monitor::{LiveMonitor, MonitorConfig};
+
+static HUD_TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+struct TempSocketDir {
+    path: PathBuf,
+}
+
+impl TempSocketDir {
+    fn new(label: &str) -> Self {
+        let seq = HUD_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "uvr-monitor-hud-test-{label}-{}-{seq}",
+            process::id()
+        ));
+        if let Err(err) = fs::create_dir_all(&path) {
+            panic!("failed creating temp dir {}: {err}", path.display());
+        }
+        Self { path }
+    }
+}
+
+impl Drop for TempSocketDir {
+    fn drop(&mut self) {
+        if let Err(err) = fs::remove_dir_all(&self.path)
+            && err.kind() != std::io::ErrorKind::NotFound
+        {
+            eprintln!(
+                "uvr-runtime hud test cleanup failed for {}: {err}",
+                self.path.display()
+            );
+        }
+    }
+}
+
+fn wait_until(timeout: Duration, mut pred: impl FnMut() -> bool) -> bool {
+    let deadline = Instant::now() + timeout;
+    while !pred() {
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    true
+}
+
+#[test]
+fn hud_hide_unhooks_metrics_and_socket_client_reactivates_until_disconnect() {
+    let dir = TempSocketDir::new("unhook");
+    let sock_path = dir.path.join("monitor.sock");
+    let monitor = LiveMonitor::start(MonitorConfig {
+        socket_path: Some(sock_path.clone()),
+        missing_apis_path: None,
+        env_dx_trace: false,
+        hud_visible: true,
+    });
+
+    assert!(monitor.is_visible());
+    assert!(monitor.metrics_enabled());
+
+    monitor.set_visible(false);
+    assert!(!monitor.is_visible());
+    assert!(!monitor.metrics_enabled());
+    assert!(monitor.poll_snapshot().is_none());
+
+    monitor.record_dx_metric(DxMetricKind::Present, 10);
+    monitor.record_dx_metric(DxMetricKind::DrawIndexed, 25);
+    monitor.record_io(IoMetricKind::Read, 4, 16_384);
+    monitor.record_io_file("/game/ignored.pak", 16_384);
+    monitor.record_missing_api(MissingApiEvent {
+        module: "uvr-hle-user",
+        kind: MissingApiKind::QueryApiImpl,
+        api_id: Some("11111111-2222-3333-4444-555555555555"),
+        iid: None,
+        symbol: None,
+    });
+
+    let mut baseline = None;
+    let hidden_snap = monitor.build_metrics_snapshot(&mut baseline);
+    assert_eq!(hidden_snap.dx.present, 0);
+    assert_eq!(hidden_snap.dx.draw_indexed, 0);
+    assert_eq!(hidden_snap.io.read_ops, 0);
+    assert_eq!(hidden_snap.io.read_bytes, 0);
+    assert_eq!(hidden_snap.recent_files.len(), 0);
+    assert_eq!(hidden_snap.missing_api_unique, 0);
+    assert_eq!(hidden_snap.missing_api_total, 0);
+
+    let stream = match UnixStream::connect(&sock_path) {
+        Ok(s) => s,
+        Err(err) => panic!("failed connecting monitor client: {err}"),
+    };
+    if let Err(err) = stream.set_read_timeout(Some(Duration::from_secs(5))) {
+        panic!("failed setting client timeout: {err}");
+    }
+    let mut reader = BufReader::new(stream);
+    let mut first_line = String::new();
+    match reader.read_line(&mut first_line) {
+        Ok(0) => panic!("unexpected EOF on monitor socket"),
+        Ok(_) => {}
+        Err(err) => panic!("failed reading initial snapshot: {err}"),
+    }
+
+    assert!(!monitor.is_visible());
+    assert!(monitor.metrics_enabled());
+    monitor.record_dx_metric(DxMetricKind::Submit, 7);
+    monitor.record_io(IoMetricKind::Read, 1, 4096);
+
+    let active_snap = monitor.build_metrics_snapshot(&mut baseline);
+    assert_eq!(active_snap.dx.submit, 7);
+    assert_eq!(active_snap.io.read_bytes, 4096);
+
+    drop(reader);
+    assert!(wait_until(Duration::from_secs(2), || {
+        !monitor.metrics_enabled()
+    }));
+    monitor.record_dx_metric(DxMetricKind::Submit, 99);
+    let after_disconnect = monitor.build_metrics_snapshot(&mut baseline);
+    assert_eq!(after_disconnect.dx.submit, 7);
+
+    monitor.shutdown();
+}
+
+#[test]
+fn hud_reenable_reports_shader_compile_activity_missing_apis_and_active_file() {
+    let monitor = LiveMonitor::start(MonitorConfig {
+        socket_path: None,
+        missing_apis_path: None,
+        env_dx_trace: false,
+        hud_visible: false,
+    });
+    assert!(!monitor.is_visible());
+    assert!(!monitor.metrics_enabled());
+
+    monitor.set_visible(true);
+    assert!(monitor.is_visible());
+    assert!(monitor.metrics_enabled());
+
+    monitor.record_dx_metric(DxMetricKind::ShaderCompileStart, 1);
+    monitor.record_dx_metric(DxMetricKind::CreatePso, 3);
+    monitor.record_dx_metric(DxMetricKind::CreateResource, 12);
+    monitor.record_io_file("C:\\title\\data\\world_chunk.bin", 8 * 1024 * 1024);
+
+    for _ in 0..3 {
+        monitor.record_missing_api(MissingApiEvent {
+            module: "uvr-hle-d3d12x",
+            kind: MissingApiKind::TrapSlot,
+            api_id: None,
+            iid: None,
+            symbol: Some("ID3D12Device::slot_88"),
+        });
+    }
+    monitor.record_missing_api(MissingApiEvent {
+        module: "uvr-hle-user",
+        kind: MissingApiKind::QueryApiImpl,
+        api_id: Some("abcdef01-2222-3333-4444-555555555555"),
+        iid: None,
+        symbol: None,
+    });
+    monitor.record_missing_api(MissingApiEvent {
+        module: "uvr-hle-xcrdapi",
+        kind: MissingApiKind::QueryInterface,
+        api_id: None,
+        iid: Some("99887766-1111-2222-3333-444444444444"),
+        symbol: None,
+    });
+    monitor.record_missing_api(MissingApiEvent {
+        module: "custom.dll",
+        kind: MissingApiKind::UnimplementedSymbol,
+        api_id: None,
+        iid: None,
+        symbol: Some("ZetaExport"),
+    });
+
+    let Some(snap) = monitor.poll_snapshot() else {
+        panic!("expected HUD snapshot when visible");
+    };
+    assert_eq!(snap.activity, HudActivityState::CompilingShaders);
+    assert_eq!(snap.shaders_compiling, 1);
+    assert_eq!(snap.pso_count, 3);
+    assert_eq!(snap.resource_count, 12);
+    assert_eq!(
+        snap.active_file,
+        Some((String::from("world_chunk.bin"), 8 * 1024 * 1024))
+    );
+    assert_eq!(snap.missing_api_unique, 4);
+    assert_eq!(snap.missing_api_total, 6);
+    assert_eq!(
+        snap.top_missing_apis,
+        vec![
+            HudMissingApiEntry {
+                label: String::from("ID3D12Device::slot_88"),
+                count: 3,
+            },
+            HudMissingApiEntry {
+                label: String::from("ZetaExport"),
+                count: 1,
+            },
+            HudMissingApiEntry {
+                label: String::from("api:abcdef01"),
+                count: 1,
+            },
+        ]
+    );
+
+    monitor.record_dx_metric(DxMetricKind::ShaderCompileDone, 5);
+    let Some(idle_snap) = monitor.poll_snapshot() else {
+        panic!("expected second HUD snapshot");
+    };
+    assert_eq!(idle_snap.shaders_compiling, 0);
+    assert_eq!(idle_snap.activity, HudActivityState::Idle);
+
+    monitor.record_io(IoMetricKind::InflightStart, 2, 0);
+    let Some(io_snap) = monitor.poll_snapshot() else {
+        panic!("expected io HUD snapshot");
+    };
+    assert_eq!(io_snap.io_inflight, 2);
+    assert_eq!(io_snap.activity, HudActivityState::StreamingIo);
+
+    monitor.shutdown();
+}

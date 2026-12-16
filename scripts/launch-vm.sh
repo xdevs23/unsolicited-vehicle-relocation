@@ -5,7 +5,7 @@ ULTRA_VM_LAUNCHER="@ultraVmLauncher@"
 
 usage() {
   printf '%s\n' \
-    'Usage: uvr-vm [--game-dir <path> | --game-dir=<path> | -g <path> | <path>] [-- <extra larp args>]' \
+    'Usage: uvr-vm [--game-dir <path> | --game-dir=<path> | -g <path> | <path>] [-- <extra title args>]' \
     '' \
     '<path> may be a game directory or a direct path to the target .exe file.' \
     'Environment: UVR_GAME_DIR (default: ./game), UVR_GAME_EXE (executable filename).'
@@ -51,7 +51,7 @@ while [[ $# -gt 0 ]]; do
       break
       ;;
     -*)
-      printf 'error: unknown option %s (pass extra larp.exe arguments after --)\n' "$1" >&2
+      printf 'error: unknown option %s (pass extra title arguments after --)\n' "$1" >&2
       usage >&2
       exit 1
       ;;
@@ -60,7 +60,7 @@ while [[ $# -gt 0 ]]; do
         cli_game_dir="$1"
         shift
       else
-        printf 'error: unexpected argument %s (pass extra larp.exe arguments after --)\n' "$1" >&2
+        printf 'error: unexpected argument %s (pass extra title arguments after --)\n' "$1" >&2
         usage >&2
         exit 1
       fi

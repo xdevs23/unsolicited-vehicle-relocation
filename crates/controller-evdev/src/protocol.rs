@@ -4,8 +4,8 @@ use std::collections::BTreeSet;
 use controller_core::ModuleError;
 
 use crate::uapi::{
-    ABS_X, ABS_Y, ALLOWED_ABS_CODES, ALLOWED_KEY_CODES, BTN_SOUTH, BTN_TOOL_PEN, BTN_TOUCH,
-    EV_ABS, EV_KEY, EV_SYN, MAX_DEVICE_NAME_BYTES, SYN_REPORT,
+    ABS_X, ABS_Y, ALLOWED_ABS_CODES, ALLOWED_KEY_CODES, BTN_SOUTH, BTN_TOOL_PEN, BTN_TOUCH, EV_ABS,
+    EV_KEY, EV_SYN, MAX_DEVICE_NAME_BYTES, SYN_REPORT,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

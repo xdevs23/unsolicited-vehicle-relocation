@@ -118,11 +118,7 @@ impl fmt::Display for CoreError {
             Self::Io { operation, source } => write!(f, "{operation}: {source}"),
             Self::Protocol(err) => write!(f, "{err}"),
             Self::TokenFileInvalidLength { path, len } => {
-                write!(
-                    f,
-                    "token file {} has invalid length {len}",
-                    path.display()
-                )
+                write!(f, "token file {} has invalid length {len}", path.display())
             }
             Self::OutboundBufferFull => write!(f, "outbound buffer full"),
         }

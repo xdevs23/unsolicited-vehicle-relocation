@@ -6,8 +6,7 @@ use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::path::{Path, PathBuf};
 
 use controller_core::sys::{
-    ENOTDIR, O_CLOEXEC, O_NONBLOCK, O_RDONLY, is_device_gone_error, open_fd, read_fd,
-    truncate_utf8,
+    ENOTDIR, O_CLOEXEC, O_NONBLOCK, O_RDONLY, is_device_gone_error, open_fd, read_fd, truncate_utf8,
 };
 use controller_core::{HostConfig, HostEvent, HostModule};
 

@@ -9,8 +9,7 @@ use std::process::ExitCode;
 use controller_core::cli::{CliError, next_value, split_flag};
 use controller_core::sys::{VMADDR_CID_HOST, is_disconnect_error, vsock_connect};
 use controller_core::{
-    CoreError, GuestConfig, MAX_OUTBOUND_BYTES, SignalWatcher, read_token_file,
-    serve_guest_session,
+    CoreError, GuestConfig, MAX_OUTBOUND_BYTES, SignalWatcher, read_token_file, serve_guest_session,
 };
 
 const PROGRAM_NAME: &str = "uvr-gamepad-guest";
@@ -107,7 +106,13 @@ fn main() -> ExitCode {
         }
     };
 
-    let mut modules = controller_registry::guest_modules(&GuestConfig::default());
+    let mut modules = match controller_registry::guest_modules(&GuestConfig::default()) {
+        Ok(modules) => modules,
+        Err(err) => {
+            eprintln!("{PROGRAM_NAME}: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
     match serve_guest_session(
         &conn,
         &token,

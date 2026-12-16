@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: MIT
 GPU_VENDORS_DIR="@gpuVendorsDir@"
-LARP_RELEASES_DIR="@larpReleasesDir@"
 
 join_with() {
   local sep="$1"
@@ -273,16 +272,6 @@ if [[ -z "$icds" ]]; then
   exit 1
 fi
 
-larp_variant="${UVR_LARP_VARIANT:-$("$vendor_bin" default-larp-variant)}"
-larp_variant="${larp_variant,,}"
-if [[ -z "$larp_variant" || "$larp_variant" == */* || "$larp_variant" == "." || "$larp_variant" == ".." || ! -d "$LARP_RELEASES_DIR/$larp_variant" ]]; then
-  mapfile -t available_variants < <(find "$LARP_RELEASES_DIR" -mindepth 1 -maxdepth 1 -printf '%f\n' | sort)
-  printf 'error: unsupported UVR_LARP_VARIANT=%q (available: %s)\n' \
-    "$larp_variant" "$(join_with ', ' "${available_variants[@]}")" >&2
-  exit 1
-fi
-larp_dir="$(realpath -e "$LARP_RELEASES_DIR/$larp_variant")"
-
 vendor_env_json="$("$vendor_bin" configure-env)"
 if ! jq -e 'type == "object"' >/dev/null <<< "$vendor_env_json"; then
   printf 'error: vendor script %s returned invalid env JSON\n' "$vendor_bin" >&2
@@ -294,8 +283,6 @@ jq -n \
   --arg pciVendorId "${vendor_to_pci_id[$selected_vendor]}" \
   --arg pciDevice "$selected_pci_device" \
   --arg vulkanIcds "$icds" \
-  --arg larpVariant "$larp_variant" \
-  --arg larpDir "$larp_dir" \
   --argjson vendorEnv "$vendor_env_json" \
   --arg mesaSelect "$mesa_vk_device_select" \
   --arg driPrime "$dri_prime" \
@@ -304,8 +291,6 @@ jq -n \
     pciVendorId: $pciVendorId,
     pciDevice: $pciDevice,
     vulkanIcds: $vulkanIcds,
-    larpVariant: $larpVariant,
-    larpDir: $larpDir,
     env: (
       $vendorEnv
       + (if $mesaSelect != "" then { MESA_VK_DEVICE_SELECT: $mesaSelect } else {} end)

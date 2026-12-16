@@ -5,6 +5,10 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[package.metadata.uvr]
+role = "composition"
+layer = "controller"
+
 [[bin]]
 name = "uvr-gamepad-guest"
 path = "src/main.rs"

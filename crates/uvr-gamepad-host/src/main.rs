@@ -234,7 +234,13 @@ fn run_with_token(
         }
     };
 
-    let mut modules = controller_registry::host_modules(&HostConfig::default());
+    let mut modules = match controller_registry::host_modules(&HostConfig::default()) {
+        Ok(modules) => modules,
+        Err(err) => {
+            eprintln!("{PROGRAM_NAME}: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
     match serve_host_session(
         accepted,
         &mut modules,

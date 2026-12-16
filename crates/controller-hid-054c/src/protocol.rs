@@ -22,15 +22,8 @@ pub struct HidDescriptor {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HidHostMsg {
     Input(Vec<u8>),
-    GetReportReply {
-        id: u32,
-        err: u16,
-        data: Vec<u8>,
-    },
-    SetReportReply {
-        id: u32,
-        err: u16,
-    },
+    GetReportReply { id: u32, err: u16, data: Vec<u8> },
+    SetReportReply { id: u32, err: u16 },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -84,7 +77,13 @@ pub fn encode_descriptor(desc: &HidDescriptor) -> Result<Vec<u8>, ModuleError> {
     let rd_len = u16::try_from(desc.report_descriptor.len())
         .map_err(|_| ModuleError::InvalidDescriptor("report descriptor length overflow"))?;
 
-    let cap = 14 + 3 + desc.name.len() + desc.phys.len() + desc.uniq.len() + 2 + desc.report_descriptor.len();
+    let cap = 14
+        + 3
+        + desc.name.len()
+        + desc.phys.len()
+        + desc.uniq.len()
+        + 2
+        + desc.report_descriptor.len();
     let mut out = Vec::with_capacity(cap);
     out.extend_from_slice(&desc.bustype.to_be_bytes());
     out.extend_from_slice(&desc.vendor.to_be_bytes());
@@ -120,7 +119,9 @@ fn read_str_field(raw: &[u8], offset: &mut usize, max_len: usize) -> Result<Stri
 
 pub fn decode_descriptor(raw: &[u8]) -> Result<HidDescriptor, ModuleError> {
     if raw.len() < 14 {
-        return Err(ModuleError::InvalidDescriptor("truncated descriptor header"));
+        return Err(ModuleError::InvalidDescriptor(
+            "truncated descriptor header",
+        ));
     }
     let bustype = u16::from_be_bytes([raw[0], raw[1]]);
     let vendor = u16::from_be_bytes([raw[2], raw[3]]);
@@ -162,7 +163,9 @@ pub fn encode_host_msg(msg: &HidHostMsg) -> Result<Vec<u8>, ModuleError> {
     match msg {
         HidHostMsg::Input(data) => {
             if data.is_empty() || data.len() > UHID_DATA_MAX {
-                return Err(ModuleError::InvalidPayload("input report size out of range"));
+                return Err(ModuleError::InvalidPayload(
+                    "input report size out of range",
+                ));
             }
             let mut out = Vec::with_capacity(1 + data.len());
             out.push(1);
@@ -200,7 +203,9 @@ pub fn decode_host_msg(raw: &[u8]) -> Result<HidHostMsg, ModuleError> {
         1 => {
             let data = &raw[1..];
             if data.is_empty() || data.len() > UHID_DATA_MAX {
-                return Err(ModuleError::InvalidPayload("input report size out of range"));
+                return Err(ModuleError::InvalidPayload(
+                    "input report size out of range",
+                ));
             }
             Ok(HidHostMsg::Input(data.to_vec()))
         }

@@ -126,3 +126,17 @@ is_flag_enabled() {
       ;;
   esac
 }
+
+has_wayland_socket() {
+  local display="${WAYLAND_DISPLAY:-}"
+  [[ -n "$display" ]] || return 1
+
+  local sock
+  if [[ "$display" == /* ]]; then
+    sock="$display"
+  else
+    [[ -n "${XDG_RUNTIME_DIR:-}" ]] || return 1
+    sock="${XDG_RUNTIME_DIR%/}/$display"
+  fi
+  [[ -S "$sock" ]]
+}
