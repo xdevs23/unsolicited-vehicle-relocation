@@ -1,0 +1,487 @@
+// SPDX-License-Identifier: MIT
+
+use std::collections::{HashMap, HashSet};
+
+use uvr_shader_core::{
+    BlockId, DecodedContainer, InterpolationMode, IrModule, IrOp, ScalarType, ShaderError,
+};
+
+use crate::cfg::{CfgTerminator, ControlFlowGraph};
+use crate::decoder::{DecodedProgram, Gfx10InstKind};
+use crate::descriptor_track::{find_descriptor_fetch_pcs, ranges_overlap};
+use crate::lift_bindings::reconcile_bindings;
+use crate::lift_image::{ExpArgs, MimgArgs, lift_exp, lift_mimg, lift_vintrp};
+use crate::lift_mem::{
+    BufferArgs, DsArgs, FlatArgs, SmemArgs, lift_ds, lift_flat, lift_mtbuf, lift_mubuf, lift_smem,
+};
+use crate::lift_scalar::{lift_sop1, lift_sopc, lift_sopk, lift_sopp_body};
+use crate::lift_sop2::lift_sop2;
+use crate::lift_vector::{VopArgs, lift_vop};
+use crate::lift_vop3p::{Vop3pArgs, lift_vop3p};
+use crate::opcodes::{
+    SOP1_OP_AND_SAVEEXEC_B32, SOP1_OP_AND_SAVEEXEC_B64, SOP1_OP_SWAPPC_B64,
+    SOP1_OP_XNOR_SAVEEXEC_B32, SOP1_OP_XNOR_SAVEEXEC_B64, SOPP_OP_BRANCH, VOP2_BASE,
+    vopc_writes_exec,
+};
+use crate::operand::ScalarDst;
+use crate::ssa::{RegKey, SsaBuilder};
+
+pub struct LiftContext<'a> {
+    pub container: &'a DecodedContainer,
+    pub ssa: SsaBuilder,
+    pub descriptor_fetch_pcs: HashSet<usize>,
+    pub sgpr_descriptor_slot: HashMap<u8, (u32, u8)>,
+}
+
+fn is_exec_dst(dst: ScalarDst) -> bool {
+    matches!(dst, ScalarDst::ExecLo | ScalarDst::ExecHi)
+}
+
+fn program_writes_exec(program: &DecodedProgram) -> bool {
+    program.instructions.iter().any(|inst| match &inst.kind {
+        Gfx10InstKind::Sop1 { op, sdst, .. } => {
+            is_exec_dst(*sdst)
+                || (SOP1_OP_AND_SAVEEXEC_B64..=SOP1_OP_XNOR_SAVEEXEC_B64).contains(op)
+                || (SOP1_OP_AND_SAVEEXEC_B32..=SOP1_OP_XNOR_SAVEEXEC_B32).contains(op)
+        }
+        Gfx10InstKind::Sop2 { sdst, .. }
+        | Gfx10InstKind::Sopk { sdst, .. }
+        | Gfx10InstKind::Smem { sdata: sdst, .. } => is_exec_dst(*sdst),
+        Gfx10InstKind::Vop { op, sdst, .. } => {
+            sdst.is_some_and(is_exec_dst)
+                || (*op < VOP2_BASE && u8::try_from(*op).is_ok_and(vopc_writes_exec))
+        }
+        _ => false,
+    })
+}
+
+fn program_has_vintrp(program: &DecodedProgram) -> bool {
+    program
+        .instructions
+        .iter()
+        .any(|inst| matches!(inst.kind, Gfx10InstKind::Vintrp { .. }))
+}
+
+fn program_has_fetch_shader(program: &DecodedProgram) -> bool {
+    program.instructions.iter().any(|inst| {
+        matches!(
+            inst.kind,
+            Gfx10InstKind::Sop1 {
+                op: SOP1_OP_SWAPPC_B64,
+                ..
+            }
+        )
+    })
+}
+
+impl<'a> LiftContext<'a> {
+    pub fn new(
+        container: &'a DecodedContainer,
+        cfg: &ControlFlowGraph,
+        has_exec_writes: bool,
+        descriptor_fetch_pcs: HashSet<usize>,
+    ) -> Self {
+        let preds = cfg.blocks.iter().map(|b| b.preds.clone()).collect();
+        let mut ssa = SsaBuilder::new(preds, container.register_contract.wave_size);
+        ssa.set_exec_modified(has_exec_writes);
+        Self {
+            container,
+            ssa,
+            descriptor_fetch_pcs,
+            sgpr_descriptor_slot: HashMap::new(),
+        }
+    }
+
+    pub fn resolve_descriptor_slot(&self, base_sgpr: u8) -> u32 {
+        self.sgpr_descriptor_slot
+            .get(&base_sgpr)
+            .map_or_else(|| u32::from(base_sgpr / 4), |&(slot, _)| slot)
+    }
+
+    pub fn clear_descriptor_slot_range(&mut self, base: u8, count: u8) {
+        let end = base.saturating_add(count);
+        self.sgpr_descriptor_slot
+            .retain(|&k, &mut (_, len)| !ranges_overlap(k, k.saturating_add(len), base, end));
+    }
+
+    pub fn record_descriptor_slot(&mut self, base: u8, dwords: u8, slot: u32) {
+        self.clear_descriptor_slot_range(base, dwords);
+        self.sgpr_descriptor_slot.extend([(base, (slot, dwords))]);
+    }
+
+    pub fn resolve_fragment_attr_location(&self, attr: u8) -> u32 {
+        self.container
+            .register_contract
+            .fragment_attr_locations
+            .get(usize::from(attr))
+            .copied()
+            .unwrap_or_else(|| u32::from(attr))
+    }
+
+    pub fn interpolant_mode(&self, location: u32) -> InterpolationMode {
+        self.container
+            .register_contract
+            .interpolants
+            .iter()
+            .find_map(|&(loc, mode)| (loc == location).then_some(mode))
+            .unwrap_or(InterpolationMode::Smooth)
+    }
+
+    fn lift_image_or_exp(
+        &mut self,
+        block: BlockId,
+        inst: &Gfx10InstKind,
+        pc: usize,
+    ) -> Result<(), ShaderError> {
+        match inst {
+            Gfx10InstKind::Vintrp {
+                op,
+                vdst,
+                attr,
+                attr_chan,
+                ..
+            } => {
+                lift_vintrp(self, block, *op, *vdst, *attr, *attr_chan);
+                Ok(())
+            }
+            Gfx10InstKind::Mimg {
+                op,
+                dmask,
+                dim,
+                vdata,
+                vaddrs,
+                srsrc,
+                ssamp,
+                ..
+            } => lift_mimg(
+                self,
+                block,
+                &MimgArgs {
+                    op: *op,
+                    dmask: *dmask,
+                    dim: *dim,
+                    vdata: *vdata,
+                    vaddrs,
+                    srsrc: *srsrc,
+                    ssamp: *ssamp,
+                },
+                pc,
+            ),
+            Gfx10InstKind::Exp {
+                en,
+                target,
+                compr,
+                done,
+                vm,
+                vsrc,
+            } => {
+                lift_exp(
+                    self,
+                    block,
+                    &ExpArgs {
+                        en: *en,
+                        target: *target,
+                        compr: *compr,
+                        done: *done,
+                        vm: *vm,
+                        vsrc: *vsrc,
+                    },
+                );
+                Ok(())
+            }
+            Gfx10InstKind::Ds {
+                op,
+                vdst,
+                addr,
+                data0,
+                data1,
+                offset0,
+                offset1,
+                ..
+            } => lift_ds(
+                self,
+                block,
+                &DsArgs {
+                    op: *op,
+                    vdst: *vdst,
+                    addr: *addr,
+                    data0: *data0,
+                    data1: *data1,
+                    offset0: *offset0,
+                    offset1: *offset1,
+                },
+                pc,
+            ),
+            Gfx10InstKind::Flat {
+                op,
+                vdst,
+                addr,
+                data,
+                offset,
+                ..
+            } => lift_flat(
+                self,
+                block,
+                &FlatArgs {
+                    op: *op,
+                    vdst: *vdst,
+                    addr: *addr,
+                    data: *data,
+                    offset: *offset,
+                },
+                pc,
+            ),
+            _ => Ok(()),
+        }
+    }
+
+    fn lift_mem_instruction(
+        &mut self,
+        block: BlockId,
+        inst: &Gfx10InstKind,
+        pc: usize,
+    ) -> Result<(), ShaderError> {
+        match inst {
+            Gfx10InstKind::Smem {
+                op,
+                sdata,
+                sbase,
+                soffset,
+                offset,
+                ..
+            } => lift_smem(
+                self,
+                block,
+                &SmemArgs {
+                    op: *op,
+                    sdata: *sdata,
+                    sbase: *sbase,
+                    soffset: *soffset,
+                    offset: *offset,
+                },
+                pc,
+            ),
+            Gfx10InstKind::Mubuf {
+                op,
+                vdata,
+                vaddr,
+                srsrc,
+                soffset,
+                offset,
+                offen,
+                idxen,
+                ..
+            }
+            | Gfx10InstKind::Mtbuf {
+                op,
+                vdata,
+                vaddr,
+                srsrc,
+                soffset,
+                offset,
+                offen,
+                idxen,
+                ..
+            } => {
+                let args = BufferArgs {
+                    op: *op,
+                    vdata: *vdata,
+                    vaddr: *vaddr,
+                    srsrc: *srsrc,
+                    soffset: *soffset,
+                    offset: *offset,
+                    offen: *offen,
+                    idxen: *idxen,
+                };
+                if matches!(inst, Gfx10InstKind::Mubuf { .. }) {
+                    lift_mubuf(self, block, &args, pc)
+                } else {
+                    lift_mtbuf(self, block, &args, pc)
+                }
+            }
+            _ => self.lift_image_or_exp(block, inst, pc),
+        }
+    }
+
+    fn lift_instruction(
+        &mut self,
+        block: BlockId,
+        inst: &Gfx10InstKind,
+        pc: usize,
+    ) -> Result<(), ShaderError> {
+        match inst {
+            Gfx10InstKind::Sopp { op, .. } => lift_sopp_body(self, block, *op, pc),
+            Gfx10InstKind::Sopc { op, src0, src1 } => lift_sopc(self, block, *op, *src0, *src1, pc),
+            Gfx10InstKind::Sop1 { op, sdst, src0 } => lift_sop1(self, block, *op, *sdst, *src0, pc),
+            Gfx10InstKind::Sopk {
+                op, sdst, simm16, ..
+            } => lift_sopk(self, block, *op, *sdst, *simm16, pc),
+            Gfx10InstKind::Sop2 {
+                op,
+                sdst,
+                src0,
+                src1,
+            } => lift_sop2(self, block, *op, *sdst, *src0, *src1, pc),
+            Gfx10InstKind::Vop {
+                op,
+                vdst,
+                sdst,
+                src0,
+                src1,
+                src2,
+                literal,
+                modifiers,
+            } => lift_vop(
+                self,
+                block,
+                &VopArgs {
+                    op: *op,
+                    vdst: *vdst,
+                    sdst: *sdst,
+                    src0: *src0,
+                    src1: *src1,
+                    src2: *src2,
+                    literal: *literal,
+                    modifiers: *modifiers,
+                },
+                pc,
+            ),
+            Gfx10InstKind::Vop3p {
+                op,
+                vdst,
+                src0,
+                src1,
+                src2,
+                clamp,
+                ..
+            } => lift_vop3p(
+                self,
+                block,
+                &Vop3pArgs {
+                    op: *op,
+                    vdst: *vdst,
+                    src0: *src0,
+                    src1: *src1,
+                    src2: *src2,
+                    clamp: *clamp,
+                },
+                pc,
+            ),
+            _ => self.lift_mem_instruction(block, inst, pc),
+        }
+    }
+}
+
+pub fn lift_module(
+    container: &DecodedContainer,
+    program: &DecodedProgram,
+    cfg: &ControlFlowGraph,
+) -> Result<IrModule, ShaderError> {
+    let has_exec_writes = program_writes_exec(program);
+    let descriptor_fetch_pcs = find_descriptor_fetch_pcs(program);
+    let mut ctx = LiftContext::new(container, cfg, has_exec_writes, descriptor_fetch_pcs);
+    ctx.seed_entry_registers(
+        program_has_vintrp(program),
+        program_has_fetch_shader(program),
+    );
+
+    for cfg_block in &cfg.blocks {
+        if !cfg.back_edge_preds.contains_key(&cfg_block.id) {
+            ctx.ssa.seal_block(cfg_block.id);
+        }
+
+        let body_end = if cfg_block.inst_start >= cfg_block.inst_end {
+            cfg_block.inst_start
+        } else {
+            match cfg_block.terminator {
+                CfgTerminator::Endpgm | CfgTerminator::CondBranch { .. } => {
+                    cfg_block.inst_end.saturating_sub(1)
+                }
+                CfgTerminator::Branch { .. } => {
+                    let last = &program.instructions[cfg_block.inst_end - 1];
+                    if matches!(
+                        last.kind,
+                        Gfx10InstKind::Sopp {
+                            op: SOPP_OP_BRANCH,
+                            ..
+                        }
+                    ) {
+                        cfg_block.inst_end.saturating_sub(1)
+                    } else {
+                        cfg_block.inst_end
+                    }
+                }
+            }
+        };
+
+        for inst in &program.instructions[cfg_block.inst_start..body_end] {
+            ctx.lift_instruction(cfg_block.id, &inst.kind, inst.pc)?;
+        }
+
+        if let Some((slot, val)) = cfg_block.cfg_route_write {
+            let route_val = ctx
+                .ssa
+                .emit_const(cfg_block.id, ScalarType::U32, u64::from(val));
+            ctx.ssa
+                .write_reg(RegKey::CfgRoute(slot), cfg_block.id, route_val);
+        }
+
+        let cond_val = match cfg_block.terminator {
+            CfgTerminator::CondBranch { cond, .. } => {
+                Some(ctx.eval_branch_cond(cfg_block.id, cond))
+            }
+            CfgTerminator::Branch { .. } | CfgTerminator::Endpgm => None,
+        };
+
+        if let Some(loop_info) = cfg_block.loop_header {
+            ctx.ssa.emit_void(
+                cfg_block.id,
+                IrOp::LoopMerge {
+                    merge_block: loop_info.merge_block,
+                    continue_block: loop_info.continue_block,
+                },
+            );
+        }
+
+        match cfg_block.terminator {
+            CfgTerminator::Branch { target } => {
+                ctx.ssa.emit_void(cfg_block.id, IrOp::Branch { target });
+            }
+            CfgTerminator::CondBranch {
+                true_target,
+                false_target,
+                merge_block,
+                ..
+            } => {
+                if let Some(cond) = cond_val {
+                    ctx.ssa.emit_void(
+                        cfg_block.id,
+                        IrOp::BranchConditional {
+                            cond,
+                            true_target,
+                            false_target,
+                            merge_block,
+                        },
+                    );
+                }
+            }
+            CfgTerminator::Endpgm => {
+                ctx.ssa.emit_void(cfg_block.id, IrOp::Return);
+            }
+        }
+    }
+
+    for &header_id in cfg.back_edge_preds.keys() {
+        ctx.ssa.seal_block(header_id);
+    }
+
+    Ok(IrModule {
+        stage: container.stage,
+        hw_stage: container.hw_stage,
+        wave_size: container.register_contract.wave_size,
+        workgroup_size: container.register_contract.workgroup_size,
+        entry_block: BlockId(0),
+        bindings: reconcile_bindings(&container.bindings, &ctx.ssa.blocks),
+        blocks: ctx.ssa.blocks,
+    })
+}

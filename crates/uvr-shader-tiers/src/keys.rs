@@ -1,0 +1,272 @@
+// SPDX-License-Identifier: MIT
+
+use uvr_gfx_core::{
+    ContentDigest, DescriptorBindingKind, DrawVariantKey, GfxError, IndexStripCut,
+    InputElementSummary, PipelineBlendSummary, PipelineDepthStencilSummary, PipelineLayoutDesc,
+    PipelineRasterizerSummary, PipelineStateDescriptor, PipelineTopologyClass, PixelFormat,
+    PrimitiveTopology, ShaderStage,
+};
+
+fn feed_u8(h: &mut blake3::Hasher, value: u8) -> &mut blake3::Hasher {
+    h.update(&[value])
+}
+
+fn feed_bool(h: &mut blake3::Hasher, value: bool) -> &mut blake3::Hasher {
+    feed_u8(h, u8::from(value))
+}
+
+fn feed_u16(h: &mut blake3::Hasher, value: u16) -> &mut blake3::Hasher {
+    h.update(&value.to_le_bytes())
+}
+
+fn feed_u32(h: &mut blake3::Hasher, value: u32) -> &mut blake3::Hasher {
+    h.update(&value.to_le_bytes())
+}
+
+fn feed_i32(h: &mut blake3::Hasher, value: i32) -> &mut blake3::Hasher {
+    h.update(&value.to_le_bytes())
+}
+
+fn feed_len(h: &mut blake3::Hasher, value: usize) -> Result<&mut blake3::Hasher, GfxError> {
+    let as_u64 = u64::try_from(value).map_err(|_| GfxError::HandleSpaceExhausted)?;
+    Ok(h.update(&as_u64.to_le_bytes()))
+}
+
+fn feed_format(h: &mut blake3::Hasher, format: PixelFormat) -> &mut blake3::Hasher {
+    feed_u16(h, format.tag())
+}
+
+fn feed_topology(h: &mut blake3::Hasher, topology: PrimitiveTopology) -> &mut blake3::Hasher {
+    let (kind, count) = topology.tag();
+    let h = feed_u8(h, kind);
+    feed_u8(h, count)
+}
+
+const fn topology_tag(topo: PipelineTopologyClass) -> u8 {
+    match topo {
+        PipelineTopologyClass::Undefined => 0,
+        PipelineTopologyClass::Point => 1,
+        PipelineTopologyClass::Line => 2,
+        PipelineTopologyClass::Triangle => 3,
+        PipelineTopologyClass::Patch => 4,
+    }
+}
+
+const fn strip_cut_tag(cut: IndexStripCut) -> u8 {
+    match cut {
+        IndexStripCut::Disabled => 0,
+        IndexStripCut::Cut16 => 1,
+        IndexStripCut::Cut32 => 2,
+    }
+}
+
+const fn binding_kind_tag(kind: DescriptorBindingKind) -> u8 {
+    match kind {
+        DescriptorBindingKind::UniformBuffer => 0,
+        DescriptorBindingKind::StorageBuffer => 1,
+        DescriptorBindingKind::SampledTexture => 2,
+        DescriptorBindingKind::StorageTexture => 3,
+        DescriptorBindingKind::Sampler => 4,
+    }
+}
+
+#[must_use]
+pub fn stage_cache_key(stage: ShaderStage, bytecode_digest: ContentDigest) -> ContentDigest {
+    let mut hasher = blake3::Hasher::new();
+    let mut h = hasher.update(b"uvr-stage-v1");
+    h = feed_u8(h, stage.rank());
+    h = h.update(bytecode_digest.as_bytes());
+    ContentDigest::from_bytes(*h.finalize().as_bytes())
+}
+
+pub fn layout_cache_key(layout: &PipelineLayoutDesc) -> Result<ContentDigest, GfxError> {
+    let mut hasher = blake3::Hasher::new();
+    let mut h = hasher.update(b"uvr-layout-v1");
+    h = feed_u32(h, layout.push_constant_bytes);
+    h = feed_len(h, layout.bindings.len())?;
+    for b in &layout.bindings {
+        h = feed_u32(h, b.set);
+        h = feed_u32(h, b.binding);
+        h = feed_u8(h, binding_kind_tag(b.kind));
+        h = feed_u32(h, b.count);
+        h = feed_u32(h, b.stages.bits());
+    }
+    Ok(ContentDigest::from_bytes(*h.finalize().as_bytes()))
+}
+
+pub fn vertex_input_key(
+    input_elements: &[InputElementSummary],
+    vertex_strides: &[u32],
+    topology_class: PipelineTopologyClass,
+    primitive_topology: PrimitiveTopology,
+    strip_cut: IndexStripCut,
+) -> Result<ContentDigest, GfxError> {
+    let mut hasher = blake3::Hasher::new();
+    let mut h = hasher.update(b"uvr-gpl-vi-v2");
+    h = feed_u8(h, topology_tag(topology_class));
+    h = feed_topology(h, primitive_topology);
+    h = feed_u8(h, strip_cut_tag(strip_cut));
+    h = feed_len(h, vertex_strides.len())?;
+    for &stride in vertex_strides {
+        h = feed_u32(h, stride);
+    }
+    h = feed_len(h, input_elements.len())?;
+    for elem in input_elements {
+        h = feed_len(h, elem.semantic_name.len())?;
+        for byte in elem.semantic_name.bytes() {
+            h = feed_u8(h, byte.to_ascii_uppercase());
+        }
+        h = feed_u32(h, elem.semantic_index);
+        h = feed_format(h, elem.format);
+        h = feed_u32(h, elem.input_slot);
+        match elem.aligned_byte_offset {
+            Some(off) => {
+                h = feed_u8(h, 1);
+                h = feed_u32(h, off);
+            }
+            None => {
+                h = feed_u8(h, 0);
+            }
+        }
+        h = feed_bool(h, elem.per_instance);
+        h = feed_u32(h, elem.instance_step_rate);
+        match elem.shader_location {
+            Some(loc) => {
+                h = feed_u8(h, 1);
+                h = feed_u32(h, loc);
+            }
+            None => {
+                h = feed_u8(h, 0);
+            }
+        }
+    }
+    Ok(ContentDigest::from_bytes(*h.finalize().as_bytes()))
+}
+
+#[must_use]
+pub fn pre_raster_key(
+    vs_digest: ContentDigest,
+    rasterizer: &PipelineRasterizerSummary,
+    topology_class: PipelineTopologyClass,
+    layout_digest: ContentDigest,
+) -> ContentDigest {
+    let mut hasher = blake3::Hasher::new();
+    let mut h = hasher.update(b"uvr-gpl-pr-v2");
+    h = h.update(vs_digest.as_bytes());
+    h = h.update(layout_digest.as_bytes());
+    h = feed_u8(h, topology_tag(topology_class));
+    h = feed_u8(h, rasterizer.fill_mode.tag());
+    h = feed_u8(h, rasterizer.cull_mode.tag());
+    h = feed_i32(h, rasterizer.depth_bias);
+    h = feed_u32(h, rasterizer.depth_bias_clamp_bits);
+    h = feed_u32(h, rasterizer.slope_scaled_depth_bias_bits);
+    h = feed_u32(h, rasterizer.forced_sample_count);
+    h = feed_u32(h, rasterizer.conservative_raster);
+    h = feed_u8(h, rasterizer.flags.bits());
+    ContentDigest::from_bytes(*h.finalize().as_bytes())
+}
+
+#[must_use]
+pub fn fragment_shader_key(
+    fs_digest: Option<ContentDigest>,
+    depth_stencil: &PipelineDepthStencilSummary,
+    depth_format: PixelFormat,
+    sample_count: u32,
+    sample_mask: u32,
+    alpha_to_coverage_enable: bool,
+    layout_digest: ContentDigest,
+) -> ContentDigest {
+    let mut hasher = blake3::Hasher::new();
+    let mut h = hasher.update(b"uvr-gpl-fs-v2");
+    match fs_digest {
+        Some(digest) => {
+            h = feed_u8(h, 1);
+            h = h.update(digest.as_bytes());
+        }
+        None => {
+            h = feed_u8(h, 0);
+        }
+    }
+    h = h.update(layout_digest.as_bytes());
+    h = feed_format(h, depth_format);
+    h = feed_u32(h, sample_count);
+    h = feed_u32(h, sample_mask);
+    h = feed_bool(h, alpha_to_coverage_enable);
+    h = feed_u8(h, depth_stencil.depth_func.tag());
+    h = feed_u8(h, depth_stencil.stencil_read_mask);
+    h = feed_u8(h, depth_stencil.stencil_write_mask);
+    for face in [depth_stencil.front_face, depth_stencil.back_face] {
+        h = feed_u8(h, face.fail_op.tag());
+        h = feed_u8(h, face.depth_fail_op.tag());
+        h = feed_u8(h, face.pass_op.tag());
+        h = feed_u8(h, face.func.tag());
+    }
+    h = feed_u8(h, depth_stencil.flags.bits());
+    ContentDigest::from_bytes(*h.finalize().as_bytes())
+}
+
+pub fn fragment_output_key(
+    color_formats: &[PixelFormat],
+    depth_format: PixelFormat,
+    blend: &PipelineBlendSummary,
+    sample_count: u32,
+    sample_mask: u32,
+) -> Result<ContentDigest, GfxError> {
+    let mut hasher = blake3::Hasher::new();
+    let mut h = hasher.update(b"uvr-gpl-fo-v2");
+    h = feed_len(h, color_formats.len())?;
+    for &fmt in color_formats {
+        h = feed_format(h, fmt);
+    }
+    h = feed_format(h, depth_format);
+    h = feed_u32(h, sample_count);
+    h = feed_u32(h, sample_mask);
+    h = feed_bool(h, blend.alpha_to_coverage_enable);
+    h = feed_bool(h, blend.independent_blend_enable);
+    for rt in &blend.render_targets {
+        h = feed_bool(h, rt.blend_enable);
+        h = feed_bool(h, rt.logic_op_enable);
+        h = feed_u8(h, rt.src_blend.tag());
+        h = feed_u8(h, rt.dst_blend.tag());
+        h = feed_u8(h, rt.blend_op.tag());
+        h = feed_u8(h, rt.src_blend_alpha.tag());
+        h = feed_u8(h, rt.dst_blend_alpha.tag());
+        h = feed_u8(h, rt.blend_op_alpha.tag());
+        h = feed_u8(h, rt.logic_op.tag());
+        h = feed_u8(h, rt.write_mask);
+    }
+    Ok(ContentDigest::from_bytes(*h.finalize().as_bytes()))
+}
+
+pub fn graphics_pipeline_key(
+    desc: &PipelineStateDescriptor,
+    variant: &DrawVariantKey,
+) -> Result<ContentDigest, GfxError> {
+    let mut hasher = blake3::Hasher::new();
+    let mut h = hasher.update(b"uvr-gpl-link-v2");
+    h = h.update(desc.pipeline_digest.as_bytes());
+    h = feed_topology(h, variant.primitive_topology);
+    h = feed_len(h, variant.vertex_strides.len())?;
+    for &stride in &variant.vertex_strides {
+        h = feed_u32(h, stride);
+    }
+    h = feed_format(h, variant.index_format);
+    h = feed_len(h, variant.bound_rtv_formats.len())?;
+    for &fmt in &variant.bound_rtv_formats {
+        h = feed_format(h, fmt);
+    }
+    h = feed_format(h, variant.bound_dsv_format);
+    Ok(ContentDigest::from_bytes(*h.finalize().as_bytes()))
+}
+
+#[must_use]
+pub fn compute_pipeline_key(
+    desc: &PipelineStateDescriptor,
+    cs_digest: ContentDigest,
+) -> ContentDigest {
+    let mut hasher = blake3::Hasher::new();
+    let mut h = hasher.update(b"uvr-compute-v1");
+    h = h.update(desc.pipeline_digest.as_bytes());
+    h = h.update(cs_digest.as_bytes());
+    ContentDigest::from_bytes(*h.finalize().as_bytes())
+}

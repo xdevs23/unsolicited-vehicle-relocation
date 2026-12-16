@@ -1,0 +1,21 @@
+# SPDX-License-Identifier: MIT
+[package]
+name = "uvr-shader-tiers"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[package.metadata.uvr]
+role = "implementation"
+layer = "shader"
+
+[dependencies]
+blake3.workspace = true
+procfs.workspace = true
+rustix.workspace = true
+uvr-gfx-core.workspace = true
+uvr-registry-core.workspace = true
+uvr-shader-core.workspace = true
+
+[lints]
+workspace = true

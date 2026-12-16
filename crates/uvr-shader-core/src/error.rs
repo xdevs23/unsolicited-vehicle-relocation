@@ -1,0 +1,254 @@
+// SPDX-License-Identifier: MIT
+
+use std::error::Error;
+use std::fmt;
+
+use crate::ir::BlockId;
+use crate::stage::ShaderStage;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContainerErrorKind {
+    TruncatedHeader,
+    InvalidMagic,
+    UnsupportedVersion { version: u32 },
+    ChecksumMismatch,
+    UnsupportedChunk,
+    MalformedHeader,
+    InvalidMetadata,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DecodeErrorKind {
+    EmptyProgram,
+    TruncatedInstruction,
+    InvalidBranchOffset { target_pc: i64 },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IrErrorKind {
+    MissingTerminator,
+    UndefinedValue {
+        value_id: u32,
+    },
+    TypeMismatch,
+    InvalidBranchTarget {
+        target_block: BlockId,
+    },
+    IrreducibleControlFlow,
+    UnsupportedWaveSize {
+        requested: u32,
+        min_supported: u32,
+        max_supported: u32,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EmissionErrorKind {
+    EmptyModule,
+    MissingEntryBlock,
+    UnsupportedOperation,
+    UnsupportedWaveLowering,
+    UnsupportedPrecision,
+    UnsupportedStage,
+    InvalidBindingIndex { binding_index: u32 },
+    InvalidOperandCount,
+    InvalidBlockStructure,
+    BuilderFailed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ShaderError {
+    InvalidContainer {
+        offset: usize,
+        reason: ContainerErrorKind,
+    },
+    UnsupportedInstruction {
+        opcode: u32,
+        offset: usize,
+    },
+    DecodeFailed {
+        offset: usize,
+        reason: DecodeErrorKind,
+    },
+    InvalidIr {
+        block: BlockId,
+        reason: IrErrorKind,
+    },
+    EmissionFailed {
+        stage: ShaderStage,
+        reason: EmissionErrorKind,
+    },
+}
+
+fn fmt_container_error(
+    f: &mut fmt::Formatter<'_>,
+    offset: usize,
+    reason: ContainerErrorKind,
+) -> fmt::Result {
+    match reason {
+        ContainerErrorKind::TruncatedHeader => {
+            write!(f, "truncated shader container header at offset {offset}")
+        }
+        ContainerErrorKind::InvalidMagic => {
+            write!(f, "invalid shader container magic at offset {offset}")
+        }
+        ContainerErrorKind::UnsupportedVersion { version } => {
+            write!(
+                f,
+                "unsupported shader container version {version} at offset {offset}"
+            )
+        }
+        ContainerErrorKind::ChecksumMismatch => {
+            write!(f, "shader container checksum mismatch at offset {offset}")
+        }
+        ContainerErrorKind::UnsupportedChunk => {
+            write!(f, "unsupported shader container chunk at offset {offset}")
+        }
+        ContainerErrorKind::MalformedHeader => {
+            write!(f, "malformed shader container header at offset {offset}")
+        }
+        ContainerErrorKind::InvalidMetadata => {
+            write!(f, "invalid shader container metadata at offset {offset}")
+        }
+    }
+}
+
+fn fmt_decode_error(
+    f: &mut fmt::Formatter<'_>,
+    offset: usize,
+    reason: DecodeErrorKind,
+) -> fmt::Result {
+    match reason {
+        DecodeErrorKind::EmptyProgram => write!(f, "empty shader program at offset {offset}"),
+        DecodeErrorKind::TruncatedInstruction => {
+            write!(f, "truncated shader instruction at offset {offset}")
+        }
+        DecodeErrorKind::InvalidBranchOffset { target_pc } => {
+            write!(
+                f,
+                "invalid shader branch target pc {target_pc} at offset {offset}"
+            )
+        }
+    }
+}
+
+fn fmt_ir_error(f: &mut fmt::Formatter<'_>, block: BlockId, reason: IrErrorKind) -> fmt::Result {
+    match reason {
+        IrErrorKind::MissingTerminator => write!(f, "IR block {} is missing a terminator", block.0),
+        IrErrorKind::UndefinedValue { value_id } => {
+            write!(
+                f,
+                "IR block {} references undefined value %{value_id}",
+                block.0
+            )
+        }
+        IrErrorKind::TypeMismatch => write!(f, "IR type mismatch in block {}", block.0),
+        IrErrorKind::InvalidBranchTarget { target_block } => {
+            write!(
+                f,
+                "IR block {} branches to unknown block {}",
+                block.0, target_block.0
+            )
+        }
+        IrErrorKind::IrreducibleControlFlow => {
+            write!(
+                f,
+                "IR block {} participates in irreducible control flow",
+                block.0
+            )
+        }
+        IrErrorKind::UnsupportedWaveSize {
+            requested,
+            min_supported,
+            max_supported,
+        } => {
+            write!(
+                f,
+                "unsupported wave size {requested} in block {} (supported {min_supported}..={max_supported})",
+                block.0
+            )
+        }
+    }
+}
+
+fn fmt_emission_error(
+    f: &mut fmt::Formatter<'_>,
+    stage: ShaderStage,
+    reason: EmissionErrorKind,
+) -> fmt::Result {
+    match reason {
+        EmissionErrorKind::EmptyModule => {
+            write!(f, "failed to emit {stage} shader: IR module is empty")
+        }
+        EmissionErrorKind::MissingEntryBlock => {
+            write!(
+                f,
+                "failed to emit {stage} shader: IR entry block does not exist"
+            )
+        }
+        EmissionErrorKind::UnsupportedOperation => {
+            write!(
+                f,
+                "failed to emit {stage} shader: IR contains unsupported operation"
+            )
+        }
+        EmissionErrorKind::UnsupportedWaveLowering => {
+            write!(
+                f,
+                "failed to emit {stage} shader: target GPU cannot satisfy wave lowering requirements"
+            )
+        }
+        EmissionErrorKind::UnsupportedPrecision => {
+            write!(
+                f,
+                "failed to emit {stage} shader: target GPU lacks required numeric precision support"
+            )
+        }
+        EmissionErrorKind::UnsupportedStage => {
+            write!(f, "failed to emit {stage} shader: unsupported shader stage")
+        }
+        EmissionErrorKind::InvalidBindingIndex { binding_index } => {
+            write!(
+                f,
+                "failed to emit {stage} shader: binding index {binding_index} is missing or incompatible"
+            )
+        }
+        EmissionErrorKind::InvalidOperandCount => {
+            write!(
+                f,
+                "failed to emit {stage} shader: instruction has invalid operand count"
+            )
+        }
+        EmissionErrorKind::InvalidBlockStructure => {
+            write!(
+                f,
+                "failed to emit {stage} shader: IR block control flow structure is invalid"
+            )
+        }
+        EmissionErrorKind::BuilderFailed => {
+            write!(
+                f,
+                "failed to emit {stage} shader: SPIR-V module builder rejected instruction"
+            )
+        }
+    }
+}
+
+impl fmt::Display for ShaderError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match *self {
+            Self::InvalidContainer { offset, reason } => fmt_container_error(f, offset, reason),
+            Self::UnsupportedInstruction { opcode, offset } => {
+                write!(
+                    f,
+                    "unsupported shader instruction opcode 0x{opcode:08x} at offset {offset}"
+                )
+            }
+            Self::DecodeFailed { offset, reason } => fmt_decode_error(f, offset, reason),
+            Self::InvalidIr { block, reason } => fmt_ir_error(f, block, reason),
+            Self::EmissionFailed { stage, reason } => fmt_emission_error(f, stage, reason),
+        }
+    }
+}
+
+impl Error for ShaderError {}

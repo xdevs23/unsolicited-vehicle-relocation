@@ -1,0 +1,198 @@
+// SPDX-License-Identifier: MIT
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use uvr_gfx_core::{
+    CompiledShaderStage, DescriptorBindingKind, DescriptorBindingSpec, GfxError,
+    InputElementSummary, PipelineErrorKind, PipelineLayoutDesc, StageBytecodeRef,
+};
+use uvr_shader_core::{
+    BindingCount, LoweringTarget, ResourceBinding, ResourceKind, ShaderStageTools,
+    VertexInputSemantic,
+};
+
+#[derive(Debug, Clone)]
+pub struct CompiledStageEntry {
+    pub stage: CompiledShaderStage,
+    pub bindings: Vec<ResourceBinding>,
+    pub vertex_inputs: Vec<VertexInputSemantic>,
+}
+
+pub fn compile_stage(
+    tools: &ShaderStageTools,
+    target: &LoweringTarget,
+    stage_ref: StageBytecodeRef<'_>,
+) -> Result<CompiledStageEntry, GfxError> {
+    let mut decoded = None;
+    let mut last_decode_err = None;
+    for decoder in &tools.decoders {
+        match decoder.decode(stage_ref.bytes) {
+            Ok(container) => {
+                decoded = Some(container);
+                break;
+            }
+            Err(err) => {
+                last_decode_err = Some(err);
+            }
+        }
+    }
+    let Some(container) = decoded else {
+        eprintln!(
+            "uvr-shader-tiers: decode failed stage={:?} digest={} len={} err={:?}",
+            stage_ref.stage,
+            stage_ref.digest,
+            stage_ref.bytes.len(),
+            last_decode_err
+        );
+        return Err(GfxError::PipelineFailed {
+            reason: PipelineErrorKind::ShaderCompilationFailed {
+                stage: stage_ref.stage,
+            },
+        });
+    };
+
+    let module = tools.lifter.lift(&container).map_err(|err| {
+        eprintln!(
+            "uvr-shader-tiers: lift failed stage={:?} digest={} err={err}",
+            stage_ref.stage, stage_ref.digest
+        );
+        GfxError::PipelineFailed {
+            reason: PipelineErrorKind::ShaderCompilationFailed {
+                stage: stage_ref.stage,
+            },
+        }
+    })?;
+
+    let spv = tools.emitter.emit(&module, target).map_err(|err| {
+        eprintln!(
+            "uvr-shader-tiers: emit failed stage={:?} digest={} err={err}",
+            stage_ref.stage, stage_ref.digest
+        );
+        GfxError::PipelineFailed {
+            reason: PipelineErrorKind::ShaderCompilationFailed {
+                stage: stage_ref.stage,
+            },
+        }
+    })?;
+
+    if spv.stage != stage_ref.stage {
+        return Err(GfxError::PipelineFailed {
+            reason: PipelineErrorKind::StageMismatch {
+                expected: stage_ref.stage,
+                actual: spv.stage,
+            },
+        });
+    }
+
+    Ok(CompiledStageEntry {
+        stage: CompiledShaderStage {
+            stage: spv.stage,
+            spirv_words: spv.words,
+            entry_point: spv.entry_point,
+            required_subgroup_size: spv.required_subgroup_size,
+            require_full_subgroups: spv.require_full_subgroups,
+        },
+        bindings: module.bindings,
+        vertex_inputs: container.register_contract.vertex_inputs,
+    })
+}
+
+pub fn resolve_vertex_inputs(
+    input_elements: &[InputElementSummary],
+    vertex_strides: &[u32],
+    vs_inputs: &[VertexInputSemantic],
+) -> (Vec<InputElementSummary>, Vec<u32>) {
+    if vs_inputs.is_empty() || input_elements.is_empty() {
+        return (input_elements.to_vec(), vertex_strides.to_vec());
+    }
+    let mut slot_cursors: BTreeMap<u32, u32> = BTreeMap::new();
+    let mut matched_slots: BTreeSet<u32> = BTreeSet::new();
+    let mut matched = Vec::with_capacity(input_elements.len());
+
+    for elem in input_elements {
+        let cursor = slot_cursors.entry(elem.input_slot).or_insert(0);
+        let resolved_offset = elem.aligned_byte_offset.unwrap_or(*cursor);
+        if let Some(elem_size) = elem.format.byte_size() {
+            *cursor = (*cursor).max(resolved_offset.saturating_add(elem_size));
+        }
+        if let Some(sem) = vs_inputs.iter().find(|sem| {
+            sem.semantic_index == elem.semantic_index
+                && sem.semantic_name.eq_ignore_ascii_case(&elem.semantic_name)
+        }) {
+            let mut resolved = elem.clone();
+            resolved.aligned_byte_offset = Some(resolved_offset);
+            resolved.shader_location = Some(sem.register);
+            matched.push(resolved);
+            matched_slots.extend([elem.input_slot]);
+        }
+    }
+
+    let mut resolved_strides = vertex_strides.to_vec();
+    for (slot, computed_stride) in slot_cursors {
+        if matched_slots.contains(&slot)
+            && let Ok(slot_idx) = usize::try_from(slot)
+            && slot_idx >= resolved_strides.len()
+        {
+            resolved_strides.resize(slot_idx + 1, 0);
+            resolved_strides[slot_idx] = computed_stride;
+        }
+    }
+    (matched, resolved_strides)
+}
+
+pub fn build_pipeline_layout_desc(
+    entries: &[&CompiledStageEntry],
+) -> Result<PipelineLayoutDesc, GfxError> {
+    let mut bindings_map: BTreeMap<(u32, u32), DescriptorBindingSpec> = BTreeMap::new();
+    let mut push_constant_bytes = 0u32;
+
+    for entry in entries {
+        let stage_mask = entry.stage.stage.to_stage_mask();
+        for binding in &entry.bindings {
+            let kind = match binding.kind {
+                ResourceKind::RootConstants { num_32bit_values } => {
+                    let bytes = num_32bit_values.max(1).saturating_mul(4);
+                    push_constant_bytes = push_constant_bytes.max(bytes);
+                    continue;
+                }
+                ResourceKind::UniformBuffer => DescriptorBindingKind::UniformBuffer,
+                ResourceKind::StorageBuffer => DescriptorBindingKind::StorageBuffer,
+                ResourceKind::SampledTexture => DescriptorBindingKind::SampledTexture,
+                ResourceKind::StorageTexture => DescriptorBindingKind::StorageTexture,
+                ResourceKind::Sampler => DescriptorBindingKind::Sampler,
+            };
+            let count = match binding.count {
+                BindingCount::Fixed(n) => n.max(1),
+                BindingCount::Unbounded => 1,
+            };
+            let key = (binding.set, binding.binding);
+            if let Some(existing) = bindings_map.get_mut(&key) {
+                if existing.kind != kind || existing.count != count {
+                    return Err(GfxError::PipelineFailed {
+                        reason: PipelineErrorKind::IncompatibleBindings {
+                            set: binding.set,
+                            binding: binding.binding,
+                        },
+                    });
+                }
+                existing.stages |= stage_mask;
+            } else {
+                bindings_map.extend([(
+                    key,
+                    DescriptorBindingSpec {
+                        set: binding.set,
+                        binding: binding.binding,
+                        kind,
+                        count,
+                        stages: stage_mask,
+                    },
+                )]);
+            }
+        }
+    }
+
+    Ok(PipelineLayoutDesc {
+        bindings: bindings_map.into_values().collect(),
+        push_constant_bytes,
+    })
+}

@@ -1,0 +1,281 @@
+// SPDX-License-Identifier: MIT
+#![forbid(unsafe_code)]
+
+use std::any;
+use std::sync::Arc;
+
+pub mod error;
+pub mod ir;
+pub mod stage;
+pub mod target;
+
+pub use error::{ContainerErrorKind, DecodeErrorKind, EmissionErrorKind, IrErrorKind, ShaderError};
+pub use ir::{
+    BinaryOp, BlockId, BuiltInKind, ComparePredicate, IrBlock, IrInst, IrModule, IrOp, IrType,
+    MemoryScope, ScalarType, SubgroupOp, UnaryOp, ValueId,
+};
+pub use stage::{
+    BindingCount, InterpolationMode, RegisterContract, ResourceBinding, ResourceKind, ShaderStage,
+    VertexInputSemantic, WaveSize,
+};
+pub use target::{LoweringFeatureFlags, LoweringTarget};
+use uvr_gfx_core::PipelineResolverFactory;
+use uvr_registry_core::{Capability, LayerStore, RegistryError};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DecodedContainer {
+    pub stage: ShaderStage,
+    pub hw_stage: ShaderStage,
+    pub bytecode: Vec<u8>,
+    pub bindings: Vec<ResourceBinding>,
+    pub register_contract: RegisterContract,
+    pub content_digest: [u8; 32],
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpirvBinary {
+    pub stage: ShaderStage,
+    pub words: Vec<u32>,
+    pub entry_point: String,
+    pub required_subgroup_size: Option<u32>,
+    pub require_full_subgroups: bool,
+    pub workgroup_x_divisor: u32,
+}
+
+pub trait ContainerDecoder: Send + Sync {
+    fn format_name(&self) -> &'static str;
+    fn decode(&self, raw: &[u8]) -> Result<DecodedContainer, ShaderError>;
+}
+
+pub trait IsaLifter: Send + Sync {
+    fn lift(&self, container: &DecodedContainer) -> Result<IrModule, ShaderError>;
+}
+
+pub trait SpirvEmitter: Send + Sync {
+    fn emit(&self, module: &IrModule, target: &LoweringTarget) -> Result<SpirvBinary, ShaderError>;
+}
+
+fn take_single<C: Capability>(store: &mut LayerStore) -> Result<C::Object, RegistryError> {
+    let mut items = store.take_all::<C>()?;
+    match items.len() {
+        1 => items.pop().ok_or(RegistryError::Missing {
+            type_name: any::type_name::<C>(),
+        }),
+        0 => Err(RegistryError::Missing {
+            type_name: any::type_name::<C>(),
+        }),
+        count => Err(RegistryError::Ambiguous {
+            type_name: any::type_name::<C>(),
+            count,
+        }),
+    }
+}
+
+pub struct ShaderStageTools {
+    pub decoders: Vec<Box<dyn ContainerDecoder>>,
+    pub lifter: Box<dyn IsaLifter>,
+    pub emitter: Box<dyn SpirvEmitter>,
+}
+
+impl ShaderStageTools {
+    pub fn from_store(store: &mut LayerStore) -> Result<Self, RegistryError> {
+        let decoders = store.take_all::<ContainerDecoderSlot>()?;
+        let lifter = take_single::<IsaLifterSlot>(store)?;
+        let emitter = take_single::<SpirvEmitterSlot>(store)?;
+        Ok(Self {
+            decoders,
+            lifter,
+            emitter,
+        })
+    }
+}
+
+pub trait PipelineCompiler: Send + Sync {
+    fn build_resolver_factory(&self, tools: ShaderStageTools) -> Arc<dyn PipelineResolverFactory>;
+}
+
+pub struct ContainerDecoderSlot;
+
+impl Capability for ContainerDecoderSlot {
+    type Object = Box<dyn ContainerDecoder>;
+}
+
+pub struct IsaLifterSlot;
+
+impl Capability for IsaLifterSlot {
+    type Object = Box<dyn IsaLifter>;
+}
+
+pub struct SpirvEmitterSlot;
+
+impl Capability for SpirvEmitterSlot {
+    type Object = Box<dyn SpirvEmitter>;
+}
+
+pub struct PipelineCompilerSlot;
+
+impl Capability for PipelineCompilerSlot {
+    type Object = Box<dyn PipelineCompiler>;
+}
+
+#[cfg(test)]
+mod tests {
+    use uvr_registry_core::LayerStore;
+
+    use crate::{
+        BindingCount, BlockId, ContainerDecoder, ContainerDecoderSlot, ContainerErrorKind,
+        DecodeErrorKind, InterpolationMode, IrBlock, IrErrorKind, IrInst, IrModule, IrOp, IrType,
+        IsaLifter, IsaLifterSlot, PipelineCompiler, PipelineCompilerSlot, RegisterContract,
+        ResourceBinding, ResourceKind, ScalarType, ShaderError, ShaderStage, SpirvEmitter,
+        SpirvEmitterSlot, ValueId, WaveSize,
+    };
+
+    #[test]
+    fn constructs_target_neutral_ir_module_and_formats_errors() {
+        let entry = BlockId(0);
+        let module = IrModule {
+            stage: ShaderStage::Compute,
+            hw_stage: ShaderStage::Compute,
+            wave_size: WaveSize::Wave32,
+            workgroup_size: [64, 1, 1],
+            entry_block: entry,
+            bindings: vec![ResourceBinding {
+                set: 0,
+                binding: 1,
+                kind: ResourceKind::StorageBuffer,
+                count: BindingCount::Fixed(1),
+            }],
+            blocks: vec![IrBlock {
+                id: entry,
+                instructions: vec![
+                    IrInst {
+                        result: Some(ValueId(0)),
+                        result_type: IrType::Scalar(ScalarType::U32),
+                        op: IrOp::Const { bits: 4 },
+                    },
+                    IrInst {
+                        result: Some(ValueId(1)),
+                        result_type: IrType::Scalar(ScalarType::F16),
+                        op: IrOp::LoadInput {
+                            location: 0,
+                            interpolation: InterpolationMode::Smooth,
+                        },
+                    },
+                    IrInst {
+                        result: Some(ValueId(2)),
+                        result_type: IrType::Vector {
+                            lanes: 2,
+                            scalar: ScalarType::I16,
+                        },
+                        op: IrOp::LoadInput {
+                            location: 1,
+                            interpolation: InterpolationMode::Flat,
+                        },
+                    },
+                    IrInst {
+                        result: Some(ValueId(3)),
+                        result_type: IrType::Scalar(ScalarType::U16),
+                        op: IrOp::LoadInput {
+                            location: 2,
+                            interpolation: InterpolationMode::NoPerspective,
+                        },
+                    },
+                    IrInst {
+                        result: None,
+                        result_type: IrType::Void,
+                        op: IrOp::Return,
+                    },
+                ],
+            }],
+        };
+
+        assert_eq!(module.blocks.len(), 1);
+        assert_eq!(module.blocks[0].instructions.len(), 5);
+        assert_eq!(module.wave_size.lanes(), 32);
+        assert_eq!(WaveSize::Wave64.lanes(), 64);
+        assert_eq!(module.hw_stage, ShaderStage::Compute);
+        assert_eq!(
+            module.blocks[0].instructions[1].result_type,
+            IrType::Scalar(ScalarType::F16)
+        );
+        assert_eq!(
+            module.blocks[0].instructions[2].result_type,
+            IrType::Vector {
+                lanes: 2,
+                scalar: ScalarType::I16,
+            }
+        );
+
+        let contract = RegisterContract {
+            user_sgpr_count: 8,
+            input_vgpr_count: 4,
+            wave_size: WaveSize::Wave32,
+            workgroup_size: [64, 1, 1],
+            interpolants: vec![(0, InterpolationMode::Smooth)],
+            vertex_inputs: Vec::new(),
+            fragment_attr_locations: Vec::new(),
+        };
+        assert_eq!(contract.wave_size, WaveSize::Wave32);
+    }
+
+    #[test]
+    fn formats_shader_errors() {
+        let err = ShaderError::InvalidContainer {
+            offset: 16,
+            reason: ContainerErrorKind::InvalidMagic,
+        };
+        assert!(err.to_string().contains("16"));
+
+        let ir_err = ShaderError::InvalidIr {
+            block: BlockId(2),
+            reason: IrErrorKind::IrreducibleControlFlow,
+        };
+        assert!(ir_err.to_string().contains("irreducible"));
+
+        let decode_err = ShaderError::DecodeFailed {
+            offset: 8,
+            reason: DecodeErrorKind::TruncatedInstruction,
+        };
+        assert!(decode_err.to_string().contains('8'));
+
+        let emit_err = ShaderError::EmissionFailed {
+            stage: ShaderStage::Compute,
+            reason: crate::EmissionErrorKind::EmptyModule,
+        };
+        assert!(emit_err.to_string().contains("compute"));
+    }
+
+    #[test]
+    fn formats_all_unified_shader_stages() {
+        assert_eq!(ShaderStage::Vertex.to_string(), "vertex");
+        assert_eq!(
+            ShaderStage::TessellationControl.to_string(),
+            "tessellation control"
+        );
+        assert_eq!(
+            ShaderStage::TessellationEvaluation.to_string(),
+            "tessellation evaluation"
+        );
+        assert_eq!(ShaderStage::Geometry.to_string(), "geometry");
+        assert_eq!(ShaderStage::Task.to_string(), "task");
+        assert_eq!(ShaderStage::Mesh.to_string(), "mesh");
+        assert_eq!(ShaderStage::Fragment.to_string(), "fragment");
+        assert_eq!(ShaderStage::Compute.to_string(), "compute");
+    }
+
+    #[test]
+    fn shader_pipeline_traits_and_slots_are_usable_in_layer_store() {
+        fn assert_object_safe<T: ?Sized + Send + Sync>() {}
+
+        assert_object_safe::<dyn ContainerDecoder>();
+        assert_object_safe::<dyn IsaLifter>();
+        assert_object_safe::<dyn SpirvEmitter>();
+        assert_object_safe::<dyn PipelineCompiler>();
+
+        let store = LayerStore::new();
+        assert_eq!(store.all::<ContainerDecoderSlot>().map(|v| v.len()), Ok(0));
+        assert_eq!(store.all::<IsaLifterSlot>().map(|v| v.len()), Ok(0));
+        assert_eq!(store.all::<SpirvEmitterSlot>().map(|v| v.len()), Ok(0));
+        assert_eq!(store.all::<PipelineCompilerSlot>().map(|v| v.len()), Ok(0));
+    }
+}

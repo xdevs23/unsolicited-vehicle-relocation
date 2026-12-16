@@ -1,0 +1,46 @@
+// SPDX-License-Identifier: MIT
+#![forbid(unsafe_code)]
+
+mod cache;
+mod compile;
+mod disk_cache;
+mod gpl_build;
+mod headroom;
+mod keys;
+mod resolver;
+mod worker;
+
+#[cfg(test)]
+mod tests;
+#[cfg(test)]
+mod tests_disk_cache;
+#[cfg(test)]
+mod tests_fixtures;
+#[cfg(test)]
+mod tests_mock;
+#[cfg(test)]
+mod tests_slot_count;
+#[cfg(test)]
+mod tests_tier2;
+#[cfg(test)]
+mod tests_vertex_inputs;
+
+use std::sync::Arc;
+
+use uvr_gfx_core::PipelineResolverFactory;
+use uvr_registry_core::LayerStore;
+use uvr_shader_core::{PipelineCompiler, PipelineCompilerSlot, ShaderStageTools};
+
+use crate::resolver::Tier1ResolverFactory;
+
+struct Tier1PipelineCompiler;
+
+impl PipelineCompiler for Tier1PipelineCompiler {
+    fn build_resolver_factory(&self, tools: ShaderStageTools) -> Arc<dyn PipelineResolverFactory> {
+        Arc::new(Tier1ResolverFactory::new(tools))
+    }
+}
+
+pub fn register(store: &mut LayerStore) {
+    store.register::<PipelineCompilerSlot>(Box::new(Tier1PipelineCompiler));
+}

@@ -1,0 +1,150 @@
+// SPDX-License-Identifier: MIT
+
+use std::num::NonZeroUsize;
+use std::thread;
+
+use procfs::CurrentSI;
+use uvr_gfx_core::{FramePaceSample, GfxError, GraphicsDevice, MemoryPressure};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CpuTickSample {
+    pub total: u64,
+    pub idle: u64,
+}
+
+#[must_use]
+pub fn read_cpu_ticks() -> Option<CpuTickSample> {
+    let stats = procfs::KernelStats::current().ok()?;
+    let cpu = stats.total;
+    let total = cpu
+        .user
+        .saturating_add(cpu.nice)
+        .saturating_add(cpu.system)
+        .saturating_add(cpu.idle)
+        .saturating_add(cpu.iowait.unwrap_or(0))
+        .saturating_add(cpu.irq.unwrap_or(0))
+        .saturating_add(cpu.softirq.unwrap_or(0))
+        .saturating_add(cpu.steal.unwrap_or(0));
+    Some(CpuTickSample {
+        total,
+        idle: cpu.idle,
+    })
+}
+
+#[must_use]
+pub fn evaluate_cpu_headroom(
+    prev: Option<CpuTickSample>,
+    curr: Option<CpuTickSample>,
+    cores: u64,
+    last_cpu_has_headroom: bool,
+) -> bool {
+    let (Some(prev), Some(curr)) = (prev, curr) else {
+        return false;
+    };
+    let total_delta = curr.total.saturating_sub(prev.total);
+    if total_delta == 0 {
+        return last_cpu_has_headroom;
+    }
+    let idle_delta = curr.idle.saturating_sub(prev.idle);
+    idle_delta.saturating_mul(cores) >= total_delta
+}
+
+#[must_use]
+pub fn evaluate_headroom_decision(
+    sample: FramePaceSample,
+    prior_baseline_ns: Option<u64>,
+    budgets_reported: bool,
+    pressure: Option<MemoryPressure>,
+    cpu_has_idle: bool,
+) -> bool {
+    let Some(frame_duration_ns) = sample.frame_duration_ns else {
+        return false;
+    };
+    let memory_ok = match (budgets_reported, pressure) {
+        (_, Some(MemoryPressure::Nominal)) | (false, None) => true,
+        (true, None) | (_, Some(MemoryPressure::Elevated | MemoryPressure::Critical)) => false,
+    };
+    let frame_ok = match sample.target_frame_ns {
+        Some(target) => frame_duration_ns.get() <= target.get(),
+        None => prior_baseline_ns.is_some_and(|baseline| frame_duration_ns.get() <= baseline),
+    };
+    memory_ok && frame_ok && cpu_has_idle
+}
+
+pub struct HeadroomTracker {
+    prev_cpu: Option<CpuTickSample>,
+    last_cpu_has_headroom: bool,
+    cores: u64,
+    frame_baseline_ns: Option<u64>,
+}
+
+impl HeadroomTracker {
+    #[must_use]
+    pub fn new() -> Self {
+        let cores = thread::available_parallelism().map_or(1, NonZeroUsize::get);
+        Self {
+            prev_cpu: None,
+            last_cpu_has_headroom: false,
+            cores: u64::try_from(cores).unwrap_or(u64::MAX),
+            frame_baseline_ns: None,
+        }
+    }
+
+    fn update_cpu_headroom(&mut self, curr: Option<CpuTickSample>) -> bool {
+        let has_idle =
+            evaluate_cpu_headroom(self.prev_cpu, curr, self.cores, self.last_cpu_has_headroom);
+        if let Some(sample) = curr {
+            let total_advanced = self
+                .prev_cpu
+                .is_some_and(|prev| sample.total.saturating_sub(prev.total) > 0);
+            if total_advanced {
+                self.last_cpu_has_headroom = has_idle;
+                self.prev_cpu = Some(sample);
+            } else if self.prev_cpu.is_none() {
+                self.prev_cpu = Some(sample);
+            }
+        }
+        has_idle
+    }
+
+    #[must_use]
+    pub fn evaluate_with_samples(
+        &mut self,
+        sample: FramePaceSample,
+        budgets_reported: bool,
+        pressure: Option<MemoryPressure>,
+        cpu_sample: Option<CpuTickSample>,
+    ) -> bool {
+        let prior_baseline_ns = self.frame_baseline_ns;
+        if let Some(frame_ns) = sample.frame_duration_ns {
+            let duration = frame_ns.get();
+            self.frame_baseline_ns = Some(match prior_baseline_ns {
+                None => duration,
+                Some(prev) => prev.midpoint(duration),
+            });
+        }
+        let cpu_has_idle = self.update_cpu_headroom(cpu_sample);
+        evaluate_headroom_decision(
+            sample,
+            prior_baseline_ns,
+            budgets_reported,
+            pressure,
+            cpu_has_idle,
+        )
+    }
+
+    pub fn evaluate(
+        &mut self,
+        sample: FramePaceSample,
+        device: &dyn GraphicsDevice,
+    ) -> Result<bool, GfxError> {
+        let budget_snapshot = device.refresh_memory_budgets()?;
+        let cpu_sample = read_cpu_ticks();
+        Ok(self.evaluate_with_samples(
+            sample,
+            budget_snapshot.budgets.is_some(),
+            budget_snapshot.pressure,
+            cpu_sample,
+        ))
+    }
+}

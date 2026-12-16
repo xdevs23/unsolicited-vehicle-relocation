@@ -1,0 +1,378 @@
+// SPDX-License-Identifier: MIT
+
+use std::collections::BTreeMap;
+
+use rspirv::dr::{Builder, Operand};
+use spirv::{Capability, Decoration, ExecutionMode, ExecutionModel, StorageClass, Word};
+use uvr_gfx_core::SubgroupOperationFlags;
+use uvr_shader_core::{
+    BuiltInKind, EmissionErrorKind, IrModule, IrType, ResourceBinding, ResourceKind, ScalarType,
+    ShaderError, ShaderStage,
+};
+
+use crate::policy::{LoweringPlan, WaveLowering};
+use crate::resources_io::{declare_images_and_samplers, declare_io_and_builtins};
+use crate::types::TypeCache;
+
+#[derive(Debug, Clone, Copy)]
+pub enum BufferVar {
+    StorageBuffer(Word),
+    UniformBuffer(Word),
+    PushConstant(Word),
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum TextureVar {
+    Sampled {
+        var: Word,
+        image_ty: Word,
+        sampled_image_ty: Word,
+        sampled_scalar: ScalarType,
+    },
+    Storage {
+        var: Word,
+        image_ty: Word,
+        sampled_scalar: ScalarType,
+    },
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct InterfaceVar {
+    pub var: Word,
+    pub var_ir_ty: IrType,
+}
+
+#[derive(Debug, Default)]
+pub struct Resources {
+    pub read_buffers: BTreeMap<u32, BufferVar>,
+    pub write_buffers: BTreeMap<u32, Word>,
+    pub textures: BTreeMap<u32, TextureVar>,
+    pub samplers: BTreeMap<u32, (Word, Word)>,
+    pub shared_var: Option<Word>,
+    pub inputs: BTreeMap<u32, InterfaceVar>,
+    pub outputs: BTreeMap<u32, InterfaceVar>,
+    pub loaded_builtins: BTreeMap<BuiltInKind, (Word, IrType)>,
+    pub stored_builtins: BTreeMap<BuiltInKind, (Word, IrType)>,
+    pub subgroup_local_id_var: Option<Word>,
+    pub interface_vars: Vec<Word>,
+}
+
+pub fn emit_capabilities_and_extensions(
+    builder: &mut Builder,
+    module: &IrModule,
+    plan: &LoweringPlan,
+) {
+    builder.capability(Capability::Shader);
+    match module.stage {
+        ShaderStage::TessellationControl | ShaderStage::TessellationEvaluation => {
+            builder.capability(Capability::Tessellation);
+        }
+        ShaderStage::Geometry => {
+            builder.capability(Capability::Geometry);
+        }
+        ShaderStage::Task | ShaderStage::Mesh => {
+            builder.extension("SPV_EXT_mesh_shader");
+            builder.capability(Capability::MeshShadingEXT);
+        }
+        ShaderStage::Vertex | ShaderStage::Fragment | ShaderStage::Compute => {}
+    }
+
+    if plan.native_f16() {
+        builder.capability(Capability::Float16);
+    }
+    if plan.native_i16() {
+        builder.capability(Capability::Int16);
+    }
+    if plan.native_f64() {
+        builder.capability(Capability::Float64);
+    }
+    if plan.native_i64() {
+        builder.capability(Capability::Int64);
+    }
+    if plan.use_demote_ext() {
+        builder.extension("SPV_EXT_demote_to_helper_invocation");
+        builder.capability(Capability::DemoteToHelperInvocation);
+    }
+
+    let sg = plan.usage.subgroup_ops;
+    if sg.contains(SubgroupOperationFlags::BASIC)
+        || plan.wave_lowering == WaveLowering::EmulateWave64OnWave32
+    {
+        builder.capability(Capability::GroupNonUniform);
+    }
+    if sg.contains(SubgroupOperationFlags::VOTE) {
+        builder.capability(Capability::GroupNonUniformVote);
+    }
+    if sg.contains(SubgroupOperationFlags::BALLOT) {
+        builder.capability(Capability::GroupNonUniformBallot);
+    }
+    if sg.contains(SubgroupOperationFlags::SHUFFLE) {
+        builder.capability(Capability::GroupNonUniformShuffle);
+    }
+    if sg.contains(SubgroupOperationFlags::QUAD) {
+        builder.capability(Capability::GroupNonUniformQuad);
+    }
+
+    let mut need_sampled_1d = false;
+    let mut need_image_1d = false;
+    for (&binding_idx, tex) in &plan.usage.textures {
+        if tex.dim_lanes == 1 {
+            let is_storage = tex.is_storage
+                || module.bindings.iter().any(|b| {
+                    b.binding == binding_idx && matches!(b.kind, ResourceKind::StorageTexture)
+                });
+            if is_storage {
+                need_image_1d = true;
+            } else {
+                need_sampled_1d = true;
+            }
+        }
+    }
+    if need_sampled_1d {
+        builder.capability(Capability::Sampled1D);
+    }
+    if need_image_1d {
+        builder.capability(Capability::Image1D);
+    }
+}
+
+fn find_buffer_binding(
+    bindings: &[ResourceBinding],
+    binding_index: u32,
+    require_writable: bool,
+) -> Option<ResourceBinding> {
+    if require_writable {
+        return bindings
+            .iter()
+            .copied()
+            .find(|b| b.binding == binding_index && b.kind == ResourceKind::StorageBuffer);
+    }
+    bindings.iter().copied().find(|b| {
+        b.binding == binding_index
+            && matches!(
+                b.kind,
+                ResourceKind::StorageBuffer
+                    | ResourceKind::UniformBuffer
+                    | ResourceKind::RootConstants { .. }
+            )
+    })
+}
+
+fn declare_storage_buffer(
+    builder: &mut Builder,
+    types: &mut TypeCache,
+    binding: ResourceBinding,
+    read_only: bool,
+    interface_vars: &mut Vec<Word>,
+) -> Word {
+    let u32_ty = types.scalar_ty(builder, ScalarType::U32);
+    let rarr_id = builder.id();
+    let rarr_ty = builder.type_runtime_array_id(Some(rarr_id), u32_ty);
+    builder.decorate(rarr_ty, Decoration::ArrayStride, [Operand::LiteralBit32(4)]);
+
+    let struct_id = builder.id();
+    let struct_ty = builder.type_struct_id(Some(struct_id), [rarr_ty]);
+    builder.decorate(struct_ty, Decoration::Block, []);
+    builder.member_decorate(struct_ty, 0, Decoration::Offset, [Operand::LiteralBit32(0)]);
+
+    let ptr_ty = types.pointer_ty(builder, StorageClass::StorageBuffer, struct_ty);
+    let var = builder.variable(ptr_ty, None, StorageClass::StorageBuffer, None);
+    builder.decorate(
+        var,
+        Decoration::DescriptorSet,
+        [Operand::LiteralBit32(binding.set)],
+    );
+    builder.decorate(
+        var,
+        Decoration::Binding,
+        [Operand::LiteralBit32(binding.binding)],
+    );
+    if read_only {
+        builder.decorate(var, Decoration::NonWritable, []);
+    }
+    interface_vars.push(var);
+    var
+}
+
+fn declare_uniform_buffer(
+    builder: &mut Builder,
+    types: &mut TypeCache,
+    binding: ResourceBinding,
+    uniform_vec4_count: u32,
+    interface_vars: &mut Vec<Word>,
+) -> Result<Word, ShaderError> {
+    let vec4_u32_ty = types.vector_ty(builder, 4, ScalarType::U32)?;
+    let len_const = types.const_u32(builder, uniform_vec4_count);
+    let arr_id = builder.id();
+    let arr_ty = builder.type_array_id(Some(arr_id), vec4_u32_ty, len_const);
+    builder.decorate(arr_ty, Decoration::ArrayStride, [Operand::LiteralBit32(16)]);
+
+    let struct_id = builder.id();
+    let struct_ty = builder.type_struct_id(Some(struct_id), [arr_ty]);
+    builder.decorate(struct_ty, Decoration::Block, []);
+    builder.member_decorate(struct_ty, 0, Decoration::Offset, [Operand::LiteralBit32(0)]);
+
+    let ptr_ty = types.pointer_ty(builder, StorageClass::Uniform, struct_ty);
+    let var = builder.variable(ptr_ty, None, StorageClass::Uniform, None);
+    builder.decorate(
+        var,
+        Decoration::DescriptorSet,
+        [Operand::LiteralBit32(binding.set)],
+    );
+    builder.decorate(
+        var,
+        Decoration::Binding,
+        [Operand::LiteralBit32(binding.binding)],
+    );
+    interface_vars.push(var);
+    Ok(var)
+}
+
+fn declare_push_constants(
+    builder: &mut Builder,
+    types: &mut TypeCache,
+    num_32bit_values: u32,
+    interface_vars: &mut Vec<Word>,
+) -> Word {
+    let u32_ty = types.scalar_ty(builder, ScalarType::U32);
+    let len_const = types.const_u32(builder, num_32bit_values.max(1));
+    let arr_id = builder.id();
+    let arr_ty = builder.type_array_id(Some(arr_id), u32_ty, len_const);
+    builder.decorate(arr_ty, Decoration::ArrayStride, [Operand::LiteralBit32(4)]);
+
+    let struct_id = builder.id();
+    let struct_ty = builder.type_struct_id(Some(struct_id), [arr_ty]);
+    builder.decorate(struct_ty, Decoration::Block, []);
+    builder.member_decorate(struct_ty, 0, Decoration::Offset, [Operand::LiteralBit32(0)]);
+
+    let ptr_ty = types.pointer_ty(builder, StorageClass::PushConstant, struct_ty);
+    let var = builder.variable(ptr_ty, None, StorageClass::PushConstant, None);
+    interface_vars.push(var);
+    var
+}
+
+fn declare_buffers(
+    builder: &mut Builder,
+    types: &mut TypeCache,
+    module: &IrModule,
+    plan: &LoweringPlan,
+    res: &mut Resources,
+) -> Result<(), ShaderError> {
+    let stage = module.stage;
+    for &idx in &plan.usage.write_buffers {
+        let Some(binding) = find_buffer_binding(&module.bindings, idx, true) else {
+            return Err(ShaderError::EmissionFailed {
+                stage,
+                reason: EmissionErrorKind::InvalidBindingIndex { binding_index: idx },
+            });
+        };
+        let var = declare_storage_buffer(builder, types, binding, false, &mut res.interface_vars);
+        res.write_buffers.extend([(idx, var)]);
+        res.read_buffers
+            .extend([(idx, BufferVar::StorageBuffer(var))]);
+    }
+    for &idx in &plan.usage.read_buffers {
+        if res.read_buffers.contains_key(&idx) {
+            continue;
+        }
+        let Some(binding) = find_buffer_binding(&module.bindings, idx, false) else {
+            return Err(ShaderError::EmissionFailed {
+                stage,
+                reason: EmissionErrorKind::InvalidBindingIndex { binding_index: idx },
+            });
+        };
+        let bvar = match binding.kind {
+            ResourceKind::StorageBuffer => {
+                let var =
+                    declare_storage_buffer(builder, types, binding, true, &mut res.interface_vars);
+                BufferVar::StorageBuffer(var)
+            }
+            ResourceKind::UniformBuffer => {
+                let var = declare_uniform_buffer(
+                    builder,
+                    types,
+                    binding,
+                    plan.uniform_vec4_count,
+                    &mut res.interface_vars,
+                )?;
+                BufferVar::UniformBuffer(var)
+            }
+            ResourceKind::RootConstants { num_32bit_values } => {
+                let var = declare_push_constants(
+                    builder,
+                    types,
+                    num_32bit_values,
+                    &mut res.interface_vars,
+                );
+                BufferVar::PushConstant(var)
+            }
+            _ => {
+                return Err(ShaderError::EmissionFailed {
+                    stage,
+                    reason: EmissionErrorKind::InvalidBindingIndex { binding_index: idx },
+                });
+            }
+        };
+        res.read_buffers.extend([(idx, bvar)]);
+    }
+    Ok(())
+}
+
+pub fn declare_resources(
+    builder: &mut Builder,
+    types: &mut TypeCache,
+    module: &IrModule,
+    plan: &LoweringPlan,
+) -> Result<Resources, ShaderError> {
+    let mut res = Resources::default();
+    declare_buffers(builder, types, module, plan, &mut res)?;
+    declare_images_and_samplers(builder, types, module, plan, &mut res)?;
+
+    if plan.usage.uses_shared_memory {
+        let u32_ty = types.scalar_ty(builder, ScalarType::U32);
+        let len_const = types.const_u32(builder, plan.shared_mem_words);
+        let arr_id = builder.id();
+        let arr_ty = builder.type_array_id(Some(arr_id), u32_ty, len_const);
+        let ptr_ty = types.pointer_ty(builder, StorageClass::Workgroup, arr_ty);
+        let var = builder.variable(ptr_ty, None, StorageClass::Workgroup, None);
+        res.interface_vars.push(var);
+        res.shared_var = Some(var);
+    }
+
+    declare_io_and_builtins(builder, types, module, plan, &mut res)?;
+    Ok(res)
+}
+
+#[must_use]
+pub const fn execution_model_for_stage(stage: ShaderStage) -> ExecutionModel {
+    match stage {
+        ShaderStage::Vertex => ExecutionModel::Vertex,
+        ShaderStage::TessellationControl => ExecutionModel::TessellationControl,
+        ShaderStage::TessellationEvaluation => ExecutionModel::TessellationEvaluation,
+        ShaderStage::Geometry => ExecutionModel::Geometry,
+        ShaderStage::Task => ExecutionModel::TaskEXT,
+        ShaderStage::Mesh => ExecutionModel::MeshEXT,
+        ShaderStage::Fragment => ExecutionModel::Fragment,
+        ShaderStage::Compute => ExecutionModel::GLCompute,
+    }
+}
+
+pub fn emit_execution_modes(
+    builder: &mut Builder,
+    entry_fn: Word,
+    stage: ShaderStage,
+    plan: &LoweringPlan,
+) {
+    match stage {
+        ShaderStage::Fragment => {
+            builder.execution_mode(entry_fn, ExecutionMode::OriginUpperLeft, []);
+        }
+        ShaderStage::Compute | ShaderStage::Task | ShaderStage::Mesh => {
+            builder.execution_mode(entry_fn, ExecutionMode::LocalSize, plan.local_size);
+        }
+        ShaderStage::Vertex
+        | ShaderStage::TessellationControl
+        | ShaderStage::TessellationEvaluation
+        | ShaderStage::Geometry => {}
+    }
+}

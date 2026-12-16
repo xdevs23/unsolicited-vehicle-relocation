@@ -1,0 +1,17 @@
+# SPDX-License-Identifier: MIT
+[package]
+name = "uvr-shader-gfx10"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[package.metadata.uvr]
+role = "implementation"
+layer = "shader"
+
+[dependencies]
+uvr-registry-core.workspace = true
+uvr-shader-core.workspace = true
+
+[lints]
+workspace = true

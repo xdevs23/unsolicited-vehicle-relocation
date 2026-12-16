@@ -1,0 +1,427 @@
+// SPDX-License-Identifier: MIT
+
+use std::sync::{Mutex, MutexGuard};
+
+use uvr_gfx_core::{
+    CompiledShaderStage, ContentDigest, DescriptorBindingKind, DrawVariantKey, GfxError,
+    GraphicsDevice, PipelineErrorKind, PipelineHandle, PipelineKind, PipelineLayoutDesc,
+    PipelineLayoutHandle, PipelineLibraryHandle, PipelineLibraryPart, PipelineLinkMode,
+    PipelineStateDescriptor, PipelineTier, ShaderStage, StageBytecodeRef,
+};
+use uvr_shader_core::{LoweringTarget, ShaderStageTools};
+
+use crate::cache::{LibraryKind, ResolverCache, Tier2BuildTemplate};
+use crate::compile::{
+    CompiledStageEntry, build_pipeline_layout_desc, compile_stage, resolve_vertex_inputs,
+};
+use crate::keys::{
+    fragment_output_key, fragment_shader_key, layout_cache_key, pre_raster_key, stage_cache_key,
+    vertex_input_key,
+};
+
+pub struct BuiltPipeline {
+    pub handle: PipelineHandle,
+    pub tier: PipelineTier,
+    pub tier2_template: Option<Box<Tier2BuildTemplate>>,
+    pub descriptor_slot_count: u32,
+}
+
+fn descriptor_slot_count(layout_desc: &PipelineLayoutDesc) -> u32 {
+    layout_desc
+        .bindings
+        .iter()
+        .filter(|b| b.kind != DescriptorBindingKind::Sampler)
+        .map(|b| b.binding.saturating_add(1))
+        .max()
+        .unwrap_or(0)
+}
+
+pub struct PipelineBuilder<'a> {
+    pub device: &'a dyn GraphicsDevice,
+    pub tools: &'a ShaderStageTools,
+    pub target: &'a LoweringTarget,
+    pub gpl_active: bool,
+    pub capture_tier2_template: bool,
+    pub cache: &'a Mutex<ResolverCache>,
+}
+
+struct GplLinkRequest<'a> {
+    desc: &'a PipelineStateDescriptor,
+    variant: &'a DrawVariantKey,
+    vs_digest: ContentDigest,
+    vs_stage: &'a CompiledShaderStage,
+    fs: Option<(ContentDigest, &'a CompiledShaderStage)>,
+    layout_digest: ContentDigest,
+    layout_handle: PipelineLayoutHandle,
+}
+
+fn validate_graphics_stages<'a>(
+    desc: &PipelineStateDescriptor,
+    stages: &[StageBytecodeRef<'a>],
+) -> Result<(StageBytecodeRef<'a>, bool), GfxError> {
+    if desc.kind == PipelineKind::Mesh {
+        return Err(GfxError::PipelineFailed {
+            reason: PipelineErrorKind::UnsupportedShaderStage {
+                stage: ShaderStage::Mesh,
+            },
+        });
+    }
+    if desc.kind != PipelineKind::Graphics {
+        return Err(GfxError::PipelineFailed {
+            reason: PipelineErrorKind::UnsupportedShaderStage {
+                stage: ShaderStage::Compute,
+            },
+        });
+    }
+    for &(req_stage, req_digest) in &desc.stage_digests {
+        if !stages
+            .iter()
+            .any(|s| s.stage == req_stage && s.digest == req_digest)
+        {
+            return Err(GfxError::PipelineFailed {
+                reason: PipelineErrorKind::MissingRequiredStage { stage: req_stage },
+            });
+        }
+    }
+    let vs_ref = stages
+        .iter()
+        .copied()
+        .find(|s| s.stage == ShaderStage::Vertex)
+        .ok_or(GfxError::PipelineFailed {
+            reason: PipelineErrorKind::MissingRequiredStage {
+                stage: ShaderStage::Vertex,
+            },
+        })?;
+    let only_vs_fs = stages
+        .iter()
+        .all(|s| matches!(s.stage, ShaderStage::Vertex | ShaderStage::Fragment));
+    Ok((vs_ref, only_vs_fs))
+}
+
+impl PipelineBuilder<'_> {
+    fn lock_cache(&self) -> Result<MutexGuard<'_, ResolverCache>, GfxError> {
+        self.cache
+            .lock()
+            .map_err(|_| GfxError::SynchronizationPoisoned)
+    }
+
+    fn get_or_compile_stage(
+        &self,
+        stage_ref: StageBytecodeRef<'_>,
+    ) -> Result<CompiledStageEntry, GfxError> {
+        let key = stage_cache_key(stage_ref.stage, stage_ref.digest);
+        {
+            let cache = self.lock_cache()?;
+            if let Some(existing) = cache.compiled_stages.get(&key) {
+                return Ok(existing.clone());
+            }
+        }
+        let compiled = compile_stage(self.tools, self.target, stage_ref)?;
+        let mut cache = self.lock_cache()?;
+        if let Some(existing) = cache.compiled_stages.get(&key) {
+            return Ok(existing.clone());
+        }
+        cache.compiled_stages.extend([(key, compiled.clone())]);
+        Ok(compiled)
+    }
+
+    fn get_or_create_layout(
+        &self,
+        layout_desc: &PipelineLayoutDesc,
+    ) -> Result<(ContentDigest, PipelineLayoutHandle), GfxError> {
+        let key = layout_cache_key(layout_desc)?;
+        {
+            let cache = self.lock_cache()?;
+            if let Some(&handle) = cache.layouts.get(&key) {
+                return Ok((key, handle));
+            }
+        }
+        let handle = self.device.create_pipeline_layout(layout_desc)?;
+        let winner = {
+            let mut cache = self.lock_cache()?;
+            if let Some(&existing) = cache.layouts.get(&key) {
+                Some(existing)
+            } else {
+                cache.layouts.extend([(key, handle)]);
+                None
+            }
+        };
+        if let Some(existing) = winner {
+            if let Err(err) = self.device.destroy_pipeline_layout(handle) {
+                eprintln!("uvr-shader-tiers: failed destroying duplicate layout {handle}: {err}");
+            }
+            return Ok((key, existing));
+        }
+        Ok((key, handle))
+    }
+
+    fn get_or_create_library(
+        &self,
+        kind: LibraryKind,
+        key: ContentDigest,
+        part: &PipelineLibraryPart,
+        layout: PipelineLayoutHandle,
+    ) -> Result<PipelineLibraryHandle, GfxError> {
+        {
+            let cache = self.lock_cache()?;
+            if let Some(handle) = cache.lookup_library(kind, key) {
+                return Ok(handle);
+            }
+        }
+        let handle = self.device.create_graphics_pipeline_library(part, layout)?;
+        let insert_res = {
+            let mut cache = self.lock_cache()?;
+            cache.insert_library(kind, key, handle)
+        };
+        match insert_res {
+            Ok(inserted) => Ok(inserted),
+            Err(existing) => {
+                if let Err(err) = self.device.destroy_pipeline_library(handle) {
+                    eprintln!(
+                        "uvr-shader-tiers: failed destroying duplicate library {handle}: {err}"
+                    );
+                }
+                Ok(existing)
+            }
+        }
+    }
+
+    fn link_gpl_graphics(
+        &self,
+        req: &GplLinkRequest<'_>,
+    ) -> Result<(PipelineHandle, [PipelineLibraryHandle; 4]), GfxError> {
+        let (color_formats, depth_format) = req.desc.effective_render_target_formats(req.variant);
+        let rasterizer = req.desc.effective_rasterizer(req.variant);
+
+        let vi_key = vertex_input_key(
+            &req.desc.input_elements,
+            &req.variant.vertex_strides,
+            req.desc.topology_class,
+            req.variant.primitive_topology,
+            req.desc.strip_cut,
+        )?;
+        let vi_part = PipelineLibraryPart::VertexInput {
+            input_elements: req.desc.input_elements.clone(),
+            vertex_strides: req.variant.vertex_strides.clone(),
+            topology_class: req.desc.topology_class,
+            primitive_topology: req.variant.primitive_topology,
+            strip_cut: req.desc.strip_cut,
+        };
+        let vi_handle = self.get_or_create_library(
+            LibraryKind::VertexInput,
+            vi_key,
+            &vi_part,
+            req.layout_handle,
+        )?;
+
+        let pr_key = pre_raster_key(
+            req.vs_digest,
+            &rasterizer,
+            req.desc.topology_class,
+            req.layout_digest,
+        );
+        let pr_part = PipelineLibraryPart::PreRasterization {
+            vertex: req.vs_stage.clone(),
+            rasterizer,
+            topology_class: req.desc.topology_class,
+        };
+        let pr_handle = self.get_or_create_library(
+            LibraryKind::PreRasterization,
+            pr_key,
+            &pr_part,
+            req.layout_handle,
+        )?;
+
+        let frag_shader_key = fragment_shader_key(
+            req.fs.map(|(digest, _)| digest),
+            &req.desc.depth_stencil,
+            depth_format,
+            req.desc.sample_count,
+            req.desc.sample_mask,
+            req.desc.blend.alpha_to_coverage_enable,
+            req.layout_digest,
+        );
+        let frag_shader_part = PipelineLibraryPart::FragmentShader {
+            fragment: req.fs.map(|(_, stage)| stage.clone()),
+            depth_stencil: req.desc.depth_stencil,
+            depth_format,
+            sample_count: req.desc.sample_count,
+            sample_mask: req.desc.sample_mask,
+            alpha_to_coverage_enable: req.desc.blend.alpha_to_coverage_enable,
+        };
+        let frag_shader_lib = self.get_or_create_library(
+            LibraryKind::FragmentShader,
+            frag_shader_key,
+            &frag_shader_part,
+            req.layout_handle,
+        )?;
+
+        let frag_output_key = fragment_output_key(
+            &color_formats,
+            depth_format,
+            &req.desc.blend,
+            req.desc.sample_count,
+            req.desc.sample_mask,
+        )?;
+        let frag_output_part = PipelineLibraryPart::FragmentOutput {
+            color_formats,
+            depth_format,
+            blend: req.desc.blend,
+            sample_count: req.desc.sample_count,
+            sample_mask: req.desc.sample_mask,
+        };
+        let frag_output_lib = self.get_or_create_library(
+            LibraryKind::FragmentOutput,
+            frag_output_key,
+            &frag_output_part,
+            req.layout_handle,
+        )?;
+
+        let libs = [vi_handle, pr_handle, frag_shader_lib, frag_output_lib];
+        let handle = self.device.link_graphics_pipeline(
+            &libs,
+            req.layout_handle,
+            PipelineLinkMode::FastLink,
+        )?;
+        Ok((handle, libs))
+    }
+
+    pub fn build_graphics_pipeline(
+        &self,
+        desc: &PipelineStateDescriptor,
+        variant: &DrawVariantKey,
+        stages: &[StageBytecodeRef<'_>],
+    ) -> Result<BuiltPipeline, GfxError> {
+        let (vs_ref, only_vs_fs) = validate_graphics_stages(desc, stages)?;
+
+        let mut compiled_entries = Vec::with_capacity(stages.len());
+        for &stage_ref in stages {
+            compiled_entries.push((
+                stage_ref.stage,
+                stage_ref.digest,
+                self.get_or_compile_stage(stage_ref)?,
+            ));
+        }
+
+        let entry_refs: Vec<&CompiledStageEntry> =
+            compiled_entries.iter().map(|(_, _, e)| e).collect();
+        let layout_desc = build_pipeline_layout_desc(&entry_refs)?;
+        let slot_count = descriptor_slot_count(&layout_desc);
+        let (layout_digest, layout_handle) = self.get_or_create_layout(&layout_desc)?;
+
+        let vs_inputs = compiled_entries
+            .iter()
+            .find(|(st, _, _)| *st == ShaderStage::Vertex)
+            .map_or(&[][..], |(_, _, entry)| entry.vertex_inputs.as_slice());
+        let (resolved_desc, resolved_variant) =
+            if !vs_inputs.is_empty() && !desc.input_elements.is_empty() {
+                let (input_elements, vertex_strides) =
+                    resolve_vertex_inputs(&desc.input_elements, &variant.vertex_strides, vs_inputs);
+                let mut next_desc = desc.clone();
+                next_desc.input_elements = input_elements;
+                let mut next_variant = variant.clone();
+                next_variant.vertex_strides = vertex_strides;
+                (Some(next_desc), Some(next_variant))
+            } else {
+                (None, None)
+            };
+        let effective_desc = resolved_desc.as_ref().unwrap_or(desc);
+        let effective_variant = resolved_variant.as_ref().unwrap_or(variant);
+
+        if self.gpl_active && only_vs_fs {
+            let vs_stage = compiled_entries
+                .iter()
+                .find(|(st, _, _)| *st == ShaderStage::Vertex)
+                .map(|(_, _, entry)| &entry.stage)
+                .ok_or(GfxError::PipelineFailed {
+                    reason: PipelineErrorKind::MissingRequiredStage {
+                        stage: ShaderStage::Vertex,
+                    },
+                })?;
+            let fs = compiled_entries
+                .iter()
+                .find(|(st, _, _)| *st == ShaderStage::Fragment)
+                .map(|(_, digest, entry)| (*digest, &entry.stage));
+            let req = GplLinkRequest {
+                desc: effective_desc,
+                variant: effective_variant,
+                vs_digest: vs_ref.digest,
+                vs_stage,
+                fs,
+                layout_digest,
+                layout_handle,
+            };
+            let (handle, libs) = self.link_gpl_graphics(&req)?;
+            let tier2_template = self.capture_tier2_template.then(|| {
+                Box::new(Tier2BuildTemplate {
+                    layout: layout_handle,
+                    gpl_libraries: Some(libs),
+                    desc: effective_desc.clone(),
+                    variant: effective_variant.clone(),
+                    compiled_stages: compiled_entries
+                        .into_iter()
+                        .map(|(_, _, entry)| entry.stage)
+                        .collect(),
+                })
+            });
+            return Ok(BuiltPipeline {
+                handle,
+                tier: PipelineTier::Tier1FastLinked,
+                tier2_template,
+                descriptor_slot_count: slot_count,
+            });
+        }
+
+        let compiled_stages: Vec<CompiledShaderStage> = compiled_entries
+            .into_iter()
+            .map(|(_, _, entry)| entry.stage)
+            .collect();
+        let handle = self.device.create_monolithic_graphics_pipeline(
+            effective_desc,
+            effective_variant,
+            &compiled_stages,
+            layout_handle,
+        )?;
+        Ok(BuiltPipeline {
+            handle,
+            tier: PipelineTier::Tier1Monolithic,
+            tier2_template: None,
+            descriptor_slot_count: slot_count,
+        })
+    }
+
+    pub fn build_compute_pipeline(
+        &self,
+        desc: &PipelineStateDescriptor,
+        stage: StageBytecodeRef<'_>,
+    ) -> Result<BuiltPipeline, GfxError> {
+        if stage.stage != ShaderStage::Compute {
+            return Err(GfxError::PipelineFailed {
+                reason: PipelineErrorKind::StageMismatch {
+                    expected: ShaderStage::Compute,
+                    actual: stage.stage,
+                },
+            });
+        }
+        for &(req_stage, req_digest) in &desc.stage_digests {
+            if req_stage != ShaderStage::Compute || req_digest != stage.digest {
+                return Err(GfxError::PipelineFailed {
+                    reason: PipelineErrorKind::MissingRequiredStage { stage: req_stage },
+                });
+            }
+        }
+        let compiled = self.get_or_compile_stage(stage)?;
+        let layout_desc = build_pipeline_layout_desc(&[&compiled])?;
+        let slot_count = descriptor_slot_count(&layout_desc);
+        let (_, layout_handle) = self.get_or_create_layout(&layout_desc)?;
+        let handle = self
+            .device
+            .create_compute_pipeline(&compiled.stage, layout_handle)?;
+        Ok(BuiltPipeline {
+            handle,
+            tier: PipelineTier::Tier1Monolithic,
+            tier2_template: None,
+            descriptor_slot_count: slot_count,
+        })
+    }
+}

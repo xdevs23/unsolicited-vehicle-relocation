@@ -1,0 +1,20 @@
+# SPDX-License-Identifier: MIT
+[package]
+name = "uvr-shader-spirv"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[package.metadata.uvr]
+role = "implementation"
+layer = "shader"
+
+[dependencies]
+rspirv.workspace = true
+spirv.workspace = true
+uvr-gfx-core.workspace = true
+uvr-registry-core.workspace = true
+uvr-shader-core.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,26 @@
+# SPDX-License-Identifier: MIT
+[package]
+name = "uvr-shader-registry"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[package.metadata.uvr]
+role = "registry"
+layer = "shader"
+
+[dependencies]
+uvr-registry-core.workspace = true
+uvr-shader-container.workspace = true
+uvr-shader-gfx10.workspace = true
+uvr-shader-spirv.workspace = true
+uvr-shader-tiers.workspace = true
+
+[dev-dependencies]
+uvr-shader-core.workspace = true
+
+[build-dependencies]
+uvr-registry-gen.workspace = true
+
+[lints]
+workspace = true

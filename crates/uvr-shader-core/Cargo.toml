@@ -1,0 +1,18 @@
+# SPDX-License-Identifier: MIT
+[package]
+name = "uvr-shader-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[package.metadata.uvr]
+role = "core"
+layer = "shader"
+
+[dependencies]
+bitflags.workspace = true
+uvr-gfx-core.workspace = true
+uvr-registry-core.workspace = true
+
+[lints]
+workspace = true

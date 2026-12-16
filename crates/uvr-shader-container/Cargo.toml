@@ -1,0 +1,19 @@
+# SPDX-License-Identifier: MIT
+[package]
+name = "uvr-shader-container"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[package.metadata.uvr]
+role = "implementation"
+layer = "shader"
+
+[dependencies]
+blake3.workspace = true
+flate2.workspace = true
+uvr-registry-core.workspace = true
+uvr-shader-core.workspace = true
+
+[lints]
+workspace = true

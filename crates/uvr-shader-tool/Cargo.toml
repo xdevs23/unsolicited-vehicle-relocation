@@ -1,0 +1,19 @@
+# SPDX-License-Identifier: MIT
+[package]
+name = "uvr-shader-tool"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[package.metadata.uvr]
+role = "composition"
+layer = "tooling"
+
+[dependencies]
+uvr-gfx-core.workspace = true
+uvr-registry-core.workspace = true
+uvr-shader-core.workspace = true
+uvr-shader-registry.workspace = true
+
+[lints]
+workspace = true

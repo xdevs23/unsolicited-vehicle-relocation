@@ -1,0 +1,43 @@
+// SPDX-License-Identifier: MIT
+#![forbid(unsafe_code)]
+
+mod cfg_order;
+mod emit_alu;
+mod emit_alu_bits;
+mod emit_cast;
+mod emit_cast_pack;
+mod emit_cfg;
+mod emit_image;
+mod emit_io;
+mod emit_mem;
+mod emit_mem_typed;
+mod emit_ops;
+mod emit_subgroup;
+mod emit_subgroup_w64;
+mod policy;
+mod policy_scan;
+mod resources;
+mod resources_io;
+mod types;
+
+#[cfg(test)]
+mod tests;
+#[cfg(test)]
+mod tests_hardening;
+
+use uvr_registry_core::LayerStore;
+use uvr_shader_core::{
+    IrModule, LoweringTarget, ShaderError, SpirvBinary, SpirvEmitter, SpirvEmitterSlot,
+};
+
+struct SpirvIrEmitter;
+
+impl SpirvEmitter for SpirvIrEmitter {
+    fn emit(&self, module: &IrModule, target: &LoweringTarget) -> Result<SpirvBinary, ShaderError> {
+        emit_cfg::emit_module(module, target)
+    }
+}
+
+pub fn register(store: &mut LayerStore) {
+    store.register::<SpirvEmitterSlot>(Box::new(SpirvIrEmitter));
+}

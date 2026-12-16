@@ -1,0 +1,238 @@
+// SPDX-License-Identifier: MIT
+
+use std::collections::HashSet;
+
+use uvr_shader_core::WaveSize;
+
+use crate::decoder::{DecodedProgram, Gfx10InstKind};
+use crate::opcodes::{
+    SOP1_OP_AND_SAVEEXEC_B64, SOP1_OP_CMOV_B32, SOP1_OP_CMOV_B64, SOP1_OP_GETPC_B64,
+    SOP1_OP_MOV_B64, SOP1_OP_NOT_B64, SOP1_OP_SETPC_B64, SOP1_OP_SWAPPC_B64, SOP1_OP_WQM_B64,
+    SOP1_OP_XNOR_SAVEEXEC_B64, SOP2_OP_AND_B32, SOP2_OP_ASHR_I64, SOP2_OP_CSELECT_B64,
+    SOP2_OP_LSHL_B64, SOP2_OP_LSHR_B64, SOP2_OP_XNOR_B64, SOPK_OP_ADDK_I32, SOPK_OP_CMOVK_I32,
+    SOPK_OP_GETREG_B32, SOPK_OP_MOVK_I32, SOPK_OP_MULK_I32, SOPK_OP_SETREG_IMM32_B32,
+    SOPK_OP_WAITCNT_VSCNT, VOP_READFIRSTLANE_B32, VOP3_READLANE_B32,
+};
+use crate::operand::{SMEM_SOFFSET_NULL, ScalarDst, SrcOperand};
+
+pub const DESCRIPTOR_SLOT_STRIDE_BYTES: u32 = 32;
+
+#[must_use]
+pub const fn ranges_overlap(a_start: u8, a_end: u8, b_start: u8, b_end: u8) -> bool {
+    a_start < a_end && b_start < b_end && a_start < b_end && b_start < a_end
+}
+
+const fn smem_load_dwords(op: u8) -> u8 {
+    match op {
+        0x00 | 0x08 => 1,
+        0x01 | 0x09 => 2,
+        0x02 | 0x0A => 4,
+        0x03 | 0x0B => 8,
+        0x04 | 0x0C => 16,
+        _ => 0,
+    }
+}
+
+const fn sop1_is_64bit(op: u8) -> bool {
+    matches!(
+        op,
+        SOP1_OP_MOV_B64
+            | SOP1_OP_CMOV_B64
+            | SOP1_OP_NOT_B64
+            | SOP1_OP_WQM_B64
+            | SOP1_OP_GETPC_B64
+            | SOP1_OP_SETPC_B64
+            | SOP1_OP_SWAPPC_B64
+            | SOP1_OP_AND_SAVEEXEC_B64..=SOP1_OP_XNOR_SAVEEXEC_B64
+    )
+}
+
+const fn sop2_is_64bit(op: u8) -> bool {
+    matches!(
+        op,
+        SOP2_OP_CSELECT_B64 | SOP2_OP_LSHL_B64 | SOP2_OP_LSHR_B64 | SOP2_OP_ASHR_I64
+    ) || (matches!(op, SOP2_OP_AND_B32..=SOP2_OP_XNOR_B64) && (op & 1) == 1)
+}
+
+const fn src_reads_range(src: SrcOperand, width: u8, start: u8, end: u8) -> bool {
+    match src {
+        SrcOperand::Sgpr(reg) => ranges_overlap(reg, reg.saturating_add(width), start, end),
+        SrcOperand::Sdwa(ctrl) if ctrl.src0_ctrl.is_sgpr && ctrl.src0 <= 105 => {
+            ranges_overlap(ctrl.src0, ctrl.src0.saturating_add(1), start, end)
+        }
+        _ => false,
+    }
+}
+
+const fn sdst_in_range(dst: ScalarDst, width: u8, start: u8, end: u8) -> bool {
+    match dst {
+        ScalarDst::Sgpr(reg) => ranges_overlap(reg, reg.saturating_add(width), start, end),
+        _ => false,
+    }
+}
+
+const fn inst_uses_descriptor(kind: &Gfx10InstKind, dst: u8) -> bool {
+    match kind {
+        Gfx10InstKind::Smem {
+            op: 0x08..=0x0C,
+            sbase,
+            ..
+        } => *sbase == dst,
+        Gfx10InstKind::Mubuf { srsrc, .. } | Gfx10InstKind::Mtbuf { srsrc, .. } => *srsrc == dst,
+        Gfx10InstKind::Mimg {
+            op, srsrc, ssamp, ..
+        } => *srsrc == dst || (matches!(*op, 0x20..=0x7F) && *ssamp == dst),
+        _ => false,
+    }
+}
+
+fn inst_reads_scalar_range(kind: &Gfx10InstKind, start: u8, end: u8) -> bool {
+    match kind {
+        Gfx10InstKind::Sopc { op, src0, src1 } => {
+            let width = if matches!(op, 18 | 19) { 2 } else { 1 };
+            src_reads_range(*src0, width, start, end) || src_reads_range(*src1, width, start, end)
+        }
+        Gfx10InstKind::Sop1 { op, sdst, src0 } => {
+            let width = if sop1_is_64bit(*op) { 2 } else { 1 };
+            let reads_src0 = *op != SOP1_OP_GETPC_B64 && src_reads_range(*src0, width, start, end);
+            let reads_sdst = matches!(*op, SOP1_OP_CMOV_B32 | SOP1_OP_CMOV_B64)
+                && sdst_in_range(*sdst, width, start, end);
+            reads_src0 || reads_sdst
+        }
+        Gfx10InstKind::Sopk { op, sdst, .. } => {
+            !matches!(
+                *op,
+                SOPK_OP_MOVK_I32
+                    | SOPK_OP_GETREG_B32
+                    | SOPK_OP_SETREG_IMM32_B32
+                    | SOPK_OP_WAITCNT_VSCNT
+            ) && sdst_in_range(*sdst, 1, start, end)
+        }
+        Gfx10InstKind::Sop2 { op, src0, src1, .. } => {
+            let wide = sop2_is_64bit(*op);
+            let w0 = if wide { 2 } else { 1 };
+            let w1 =
+                if wide && !matches!(*op, SOP2_OP_LSHL_B64 | SOP2_OP_LSHR_B64 | SOP2_OP_ASHR_I64) {
+                    2
+                } else {
+                    1
+                };
+            src_reads_range(*src0, w0, start, end) || src_reads_range(*src1, w1, start, end)
+        }
+        Gfx10InstKind::Vop {
+            src0, src1, src2, ..
+        } => {
+            src_reads_range(*src0, 1, start, end)
+                || src1.is_some_and(|s| src_reads_range(s, 1, start, end))
+                || src2.is_some_and(|s| src_reads_range(s, 1, start, end))
+        }
+        Gfx10InstKind::Vop3p {
+            src0, src1, src2, ..
+        } => {
+            src_reads_range(*src0, 1, start, end)
+                || src_reads_range(*src1, 1, start, end)
+                || src_reads_range(*src2, 1, start, end)
+        }
+        Gfx10InstKind::Smem {
+            op, sbase, soffset, ..
+        } => {
+            let reads_soffset = *soffset != SMEM_SOFFSET_NULL
+                && *soffset <= 105
+                && ranges_overlap(*soffset, soffset.saturating_add(1), start, end);
+            let reads_sbase = (0x00..=0x04).contains(op)
+                && ranges_overlap(*sbase, sbase.saturating_add(2), start, end);
+            reads_soffset || reads_sbase
+        }
+        Gfx10InstKind::Mubuf { soffset, .. } | Gfx10InstKind::Mtbuf { soffset, .. } => {
+            src_reads_range(*soffset, 1, start, end)
+        }
+        Gfx10InstKind::Flat { saddr, .. } => {
+            *saddr <= 105 && ranges_overlap(*saddr, saddr.saturating_add(2), start, end)
+        }
+        _ => false,
+    }
+}
+
+fn inst_writes_sgpr_range(kind: &Gfx10InstKind, wave_size: WaveSize, start: u8, end: u8) -> bool {
+    match kind {
+        Gfx10InstKind::Sop1 { op, sdst, .. } => {
+            let width = if sop1_is_64bit(*op) { 2 } else { 1 };
+            *op != SOP1_OP_SETPC_B64 && sdst_in_range(*sdst, width, start, end)
+        }
+        Gfx10InstKind::Sop2 { op, sdst, .. } => {
+            let width = if sop2_is_64bit(*op) { 2 } else { 1 };
+            sdst_in_range(*sdst, width, start, end)
+        }
+        Gfx10InstKind::Sopk { op, sdst, .. } => {
+            matches!(
+                *op,
+                SOPK_OP_MOVK_I32
+                    | SOPK_OP_CMOVK_I32
+                    | SOPK_OP_ADDK_I32
+                    | SOPK_OP_MULK_I32
+                    | SOPK_OP_GETREG_B32
+            ) && sdst_in_range(*sdst, 1, start, end)
+        }
+        Gfx10InstKind::Smem { op, sdata, .. } => {
+            let dwords = smem_load_dwords(*op);
+            sdst_in_range(*sdata, dwords, start, end)
+        }
+        Gfx10InstKind::Vop { op, sdst, .. } => sdst.is_some_and(|dst| {
+            let width = if wave_size == WaveSize::Wave64
+                && !matches!(*op, VOP_READFIRSTLANE_B32 | VOP3_READLANE_B32)
+            {
+                2
+            } else {
+                1
+            };
+            sdst_in_range(dst, width, start, end)
+        }),
+        _ => false,
+    }
+}
+
+#[must_use]
+pub fn find_descriptor_fetch_pcs(program: &DecodedProgram) -> HashSet<usize> {
+    let mut fetch_pcs = HashSet::new();
+    for (idx, inst) in program.instructions.iter().enumerate() {
+        let Gfx10InstKind::Smem {
+            op,
+            sdata: ScalarDst::Sgpr(dst),
+            soffset,
+            offset,
+            ..
+        } = &inst.kind
+        else {
+            continue;
+        };
+        let dwords = match *op {
+            0x02 => 4u8,
+            0x03 => 8u8,
+            _ => continue,
+        };
+        if *soffset != SMEM_SOFFSET_NULL
+            || !u32::try_from(*offset).is_ok_and(|o| o.is_multiple_of(DESCRIPTOR_SLOT_STRIDE_BYTES))
+        {
+            continue;
+        }
+        let end = dst.saturating_add(dwords);
+        let mut used_as_descriptor = false;
+        let mut used_as_scalar_data = false;
+        for later in &program.instructions[idx + 1..] {
+            if inst_uses_descriptor(&later.kind, *dst) {
+                used_as_descriptor = true;
+            }
+            if inst_reads_scalar_range(&later.kind, *dst, end) {
+                used_as_scalar_data = true;
+                break;
+            }
+            if inst_writes_sgpr_range(&later.kind, program.wave_size, *dst, end) {
+                break;
+            }
+        }
+        if used_as_descriptor && !used_as_scalar_data {
+            fetch_pcs.extend([inst.pc]);
+        }
+    }
+    fetch_pcs
+}

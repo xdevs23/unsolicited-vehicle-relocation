@@ -1,0 +1,196 @@
+// SPDX-License-Identifier: MIT
+
+use std::num::NonZeroU64;
+
+use uvr_gfx_core::{
+    ContentDigest, DrawVariantKey, GpuFeatureFlags, PipelineHandle, PipelineKind,
+    PipelineStageMask, PipelineTier, PrimitiveTopology, ShaderStage, StageBytecodeRef,
+};
+use uvr_registry_core::LayerStore;
+use uvr_shader_core::{
+    BindingCount, ContainerDecoder, DecodedContainer, PipelineCompilerSlot, RegisterContract,
+    ResourceBinding, ResourceKind, ShaderError, WaveSize,
+};
+
+use crate::register;
+use crate::tests_fixtures::{build_tools, make_graphics_desc, tier2_test_config};
+use crate::tests_mock::MockDevice;
+
+struct MultiBindingDecoder;
+
+impl ContainerDecoder for MultiBindingDecoder {
+    fn format_name(&self) -> &'static str {
+        "multi_binding"
+    }
+
+    fn decode(&self, raw: &[u8]) -> Result<DecodedContainer, ShaderError> {
+        let (stage, bindings) = match raw.first().copied() {
+            Some(1) => (
+                ShaderStage::Vertex,
+                vec![
+                    ResourceBinding {
+                        set: 0,
+                        binding: 0,
+                        kind: ResourceKind::UniformBuffer,
+                        count: BindingCount::Fixed(1),
+                    },
+                    ResourceBinding {
+                        set: 0,
+                        binding: 4,
+                        kind: ResourceKind::StorageBuffer,
+                        count: BindingCount::Fixed(1),
+                    },
+                    ResourceBinding {
+                        set: 2,
+                        binding: 10,
+                        kind: ResourceKind::Sampler,
+                        count: BindingCount::Fixed(1),
+                    },
+                ],
+            ),
+            Some(2) => (
+                ShaderStage::Fragment,
+                vec![
+                    ResourceBinding {
+                        set: 1,
+                        binding: 2,
+                        kind: ResourceKind::SampledTexture,
+                        count: BindingCount::Fixed(1),
+                    },
+                    ResourceBinding {
+                        set: 2,
+                        binding: 12,
+                        kind: ResourceKind::Sampler,
+                        count: BindingCount::Fixed(1),
+                    },
+                ],
+            ),
+            _ => (
+                ShaderStage::Compute,
+                vec![
+                    ResourceBinding {
+                        set: 3,
+                        binding: 3,
+                        kind: ResourceKind::StorageTexture,
+                        count: BindingCount::Fixed(1),
+                    },
+                    ResourceBinding {
+                        set: 2,
+                        binding: 9,
+                        kind: ResourceKind::Sampler,
+                        count: BindingCount::Fixed(1),
+                    },
+                ],
+            ),
+        };
+        Ok(DecodedContainer {
+            stage,
+            hw_stage: stage,
+            bytecode: raw.to_vec(),
+            bindings,
+            register_contract: RegisterContract {
+                user_sgpr_count: 4,
+                input_vgpr_count: 2,
+                wave_size: WaveSize::Wave32,
+                workgroup_size: [64, 1, 1],
+                interpolants: Vec::new(),
+                vertex_inputs: Vec::new(),
+                fragment_attr_locations: Vec::new(),
+            },
+            content_digest: *blake3::hash(raw).as_bytes(),
+        })
+    }
+}
+
+#[test]
+fn pipeline_descriptor_slot_count_returns_max_non_sampler_binding_plus_one() {
+    let mut store = LayerStore::new();
+    register(&mut store);
+    let compiler = match store.one::<PipelineCompilerSlot>() {
+        Ok(c) => c,
+        Err(err) => panic!("expected compiler: {err}"),
+    };
+    let (mut tools, _counts) = build_tools();
+    tools.decoders = vec![Box::new(MultiBindingDecoder)];
+    let factory = compiler.build_resolver_factory(tools);
+    let (device, _counters) = MockDevice::new(true);
+    let resolver = match factory.create_resolver(device, &tier2_test_config()) {
+        Ok(r) => r,
+        Err(err) => panic!("failed to create resolver: {err}"),
+    };
+
+    let vs_bytes = [1u8, 0x01];
+    let fs_bytes = [2u8, 0x02];
+    let cs_bytes = [3u8, 0x03];
+    let vs_digest = ContentDigest::from_bytes(*blake3::hash(&vs_bytes).as_bytes());
+    let fs_digest = ContentDigest::from_bytes(*blake3::hash(&fs_bytes).as_bytes());
+    let cs_digest = ContentDigest::from_bytes(*blake3::hash(&cs_bytes).as_bytes());
+    let gfx_desc = make_graphics_desc(30, false, vs_digest, fs_digest);
+    let variant = DrawVariantKey {
+        primitive_topology: PrimitiveTopology::TriangleList,
+        ..DrawVariantKey::default()
+    };
+    let stages = [
+        StageBytecodeRef {
+            stage: ShaderStage::Vertex,
+            digest: vs_digest,
+            bytes: &vs_bytes,
+        },
+        StageBytecodeRef {
+            stage: ShaderStage::Fragment,
+            digest: fs_digest,
+            bytes: &fs_bytes,
+        },
+    ];
+    let g1 = match resolver.resolve_graphics(&gfx_desc, &variant, &stages) {
+        Ok(r) => r,
+        Err(err) => panic!("graphics resolve failed: {err}"),
+    };
+    assert_eq!(resolver.pipeline_descriptor_slot_count(g1.handle), 5);
+    assert_eq!(
+        resolver.pipeline_descriptor_slot_count(PipelineHandle::new(NonZeroU64::MAX)),
+        0
+    );
+
+    let g2 = match resolver.resolve_graphics(&gfx_desc, &variant, &stages) {
+        Ok(r) => r,
+        Err(err) => panic!("second graphics resolve failed: {err}"),
+    };
+    assert_eq!(g2.handle, g1.handle);
+    assert_eq!(resolver.flush_and_persist_cache(), Ok(0));
+    let g_tier2 = match resolver.resolve_graphics(&gfx_desc, &variant, &stages) {
+        Ok(r) => r,
+        Err(err) => panic!("tier2 graphics resolve failed: {err}"),
+    };
+    assert_eq!(g_tier2.tier, PipelineTier::Tier2Optimized);
+    assert_eq!(resolver.pipeline_descriptor_slot_count(g_tier2.handle), 5);
+
+    let mut cs_desc = make_graphics_desc(31, false, cs_digest, cs_digest);
+    cs_desc.kind = PipelineKind::Compute;
+    cs_desc.stages = PipelineStageMask::COMPUTE;
+    cs_desc.stage_digests = vec![(ShaderStage::Compute, cs_digest)];
+    let cs_ref = StageBytecodeRef {
+        stage: ShaderStage::Compute,
+        digest: cs_digest,
+        bytes: &cs_bytes,
+    };
+    let c1 = match resolver.resolve_compute(&cs_desc, cs_ref) {
+        Ok(r) => r,
+        Err(err) => panic!("compute resolve failed: {err}"),
+    };
+    assert_eq!(resolver.pipeline_descriptor_slot_count(c1.handle), 4);
+
+    let (mono_dev, _mono_counters) = MockDevice::with_features(
+        GpuFeatureFlags::TIMELINE_SEMAPHORE | GpuFeatureFlags::DYNAMIC_RENDERING,
+    );
+    let mono_resolver = match factory.create_resolver(mono_dev, &tier2_test_config()) {
+        Ok(r) => r,
+        Err(err) => panic!("failed to create monolithic resolver: {err}"),
+    };
+    let m1 = match mono_resolver.resolve_graphics(&gfx_desc, &variant, &stages) {
+        Ok(r) => r,
+        Err(err) => panic!("monolithic resolve failed: {err}"),
+    };
+    assert_eq!(m1.tier, PipelineTier::Tier1Monolithic);
+    assert_eq!(mono_resolver.pipeline_descriptor_slot_count(m1.handle), 5);
+}

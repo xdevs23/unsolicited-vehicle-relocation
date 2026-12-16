@@ -1,0 +1,115 @@
+// SPDX-License-Identifier: MIT
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use uvr_shader_core::{BlockId, IrBlock, IrModule, IrOp};
+
+pub fn block_splits_inline(block: &IrBlock, use_demote_ext: bool) -> bool {
+    block.instructions.iter().any(|inst| match &inst.op {
+        IrOp::BufferStore { predicate, .. }
+        | IrOp::ImageStore { predicate, .. }
+        | IrOp::SharedStore { predicate, .. }
+        | IrOp::StoreOutput { predicate, .. }
+        | IrOp::StoreBuiltIn { predicate, .. } => predicate.is_some(),
+        IrOp::Demote { predicate } => predicate.is_some() || !use_demote_ext,
+        _ => false,
+    })
+}
+
+pub fn find_block_loop_merge(block: &IrBlock) -> Option<(BlockId, BlockId)> {
+    block.instructions.iter().find_map(|inst| match inst.op {
+        IrOp::LoopMerge {
+            merge_block,
+            continue_block,
+        } => Some((merge_block, continue_block)),
+        _ => None,
+    })
+}
+
+fn block_branch_targets(block: &IrBlock) -> Vec<BlockId> {
+    let mut targets = Vec::new();
+    for inst in &block.instructions {
+        match inst.op {
+            IrOp::Branch { target } => targets.push(target),
+            IrOp::BranchConditional {
+                true_target,
+                false_target,
+                ..
+            } => {
+                targets.push(true_target);
+                targets.push(false_target);
+            }
+            _ => {}
+        }
+    }
+    targets
+}
+
+fn block_merge_targets(block: &IrBlock) -> Vec<BlockId> {
+    let mut targets = Vec::new();
+    for inst in &block.instructions {
+        match inst.op {
+            IrOp::LoopMerge {
+                merge_block,
+                continue_block,
+            } => {
+                targets.push(merge_block);
+                targets.push(continue_block);
+            }
+            IrOp::BranchConditional {
+                merge_block: Some(merge),
+                ..
+            } => targets.push(merge),
+            _ => {}
+        }
+    }
+    targets
+}
+
+pub fn order_blocks_rpo(module: &IrModule) -> Vec<&IrBlock> {
+    let by_id: BTreeMap<BlockId, &IrBlock> = module.blocks.iter().map(|b| (b.id, b)).collect();
+    let mut visited = BTreeSet::new();
+    let mut postorder = Vec::with_capacity(module.blocks.len());
+    let mut stack: Vec<(BlockId, bool)> = Vec::new();
+
+    if by_id.contains_key(&module.entry_block) {
+        stack.push((module.entry_block, false));
+    }
+    while let Some((id, expanded)) = stack.pop() {
+        if expanded {
+            postorder.push(id);
+            continue;
+        }
+        if !visited.insert(id) {
+            continue;
+        }
+        stack.push((id, true));
+        if let Some(block) = by_id.get(&id) {
+            for succ in block_branch_targets(block) {
+                if by_id.contains_key(&succ) && !visited.contains(&succ) {
+                    stack.push((succ, false));
+                }
+            }
+        }
+    }
+    postorder.reverse();
+
+    let mut ordered: Vec<&IrBlock> = postorder
+        .into_iter()
+        .filter_map(|id| by_id.get(&id).copied())
+        .collect();
+
+    let mut idx = 0;
+    while idx < ordered.len() {
+        let block = ordered[idx];
+        for target in block_merge_targets(block) {
+            if visited.insert(target)
+                && let Some(&b) = by_id.get(&target)
+            {
+                ordered.push(b);
+            }
+        }
+        idx += 1;
+    }
+    ordered
+}
