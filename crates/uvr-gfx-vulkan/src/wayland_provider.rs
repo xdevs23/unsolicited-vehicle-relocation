@@ -28,7 +28,43 @@ use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_ba
 use crate::wayland_events::{WaylandState, run_wayland_event_loop, unpack_extent};
 use crate::wayland_hud::WaylandHud;
 
-fn connect_wayland_display() -> Option<Connection> {
+#[derive(Debug)]
+enum WaylandOpenError {
+    MissingRuntimeDir,
+    SocketConnect {
+        path: PathBuf,
+        source: std::io::Error,
+    },
+    Connect(wayland_client::ConnectError),
+    Global(wayland_client::globals::GlobalError),
+    Bind(wayland_client::globals::BindError),
+    Dispatch(wayland_client::DispatchError),
+    NotConfigured,
+    NullHandle,
+    EventFd(Errno),
+    SpawnThread(std::io::Error),
+}
+
+impl std::fmt::Display for WaylandOpenError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::MissingRuntimeDir => f.write_str("UVR_XDG_RUNTIME_DIR/XDG_RUNTIME_DIR unset"),
+            Self::SocketConnect { path, source } => {
+                write!(f, "connect {} failed: {source}", path.display())
+            }
+            Self::Connect(err) => write!(f, "wayland connect failed: {err}"),
+            Self::Global(err) => write!(f, "registry_queue_init failed: {err}"),
+            Self::Bind(err) => write!(f, "wayland global bind failed: {err}"),
+            Self::Dispatch(err) => write!(f, "wayland dispatch failed: {err}"),
+            Self::NotConfigured => f.write_str("compositor did not deliver xdg_surface::Configure"),
+            Self::NullHandle => f.write_str("null native wayland display or surface pointer"),
+            Self::EventFd(err) => write!(f, "eventfd creation failed: {err}"),
+            Self::SpawnThread(err) => write!(f, "failed spawning wayland event thread: {err}"),
+        }
+    }
+}
+
+fn connect_wayland_display() -> Result<Connection, WaylandOpenError> {
     if let Some(display) = env::var_os("UVR_WAYLAND_DISPLAY").filter(|v| !v.is_empty()) {
         let display_path = Path::new(&display);
         let sock_path = if display_path.is_absolute() {
@@ -36,13 +72,18 @@ fn connect_wayland_display() -> Option<Connection> {
         } else {
             let runtime_dir = env::var_os("UVR_XDG_RUNTIME_DIR")
                 .filter(|v| !v.is_empty())
-                .or_else(|| env::var_os("XDG_RUNTIME_DIR").filter(|v| !v.is_empty()))?;
+                .or_else(|| env::var_os("XDG_RUNTIME_DIR").filter(|v| !v.is_empty()))
+                .ok_or(WaylandOpenError::MissingRuntimeDir)?;
             PathBuf::from(runtime_dir).join(display_path)
         };
-        let stream = UnixStream::connect(&sock_path).ok()?;
-        return Connection::from_socket(stream).ok();
+        let stream =
+            UnixStream::connect(&sock_path).map_err(|source| WaylandOpenError::SocketConnect {
+                path: sock_path,
+                source,
+            })?;
+        return Connection::from_socket(stream).map_err(WaylandOpenError::Connect);
     }
-    Connection::connect_to_env().ok()
+    Connection::connect_to_env().map_err(WaylandOpenError::Connect)
 }
 
 struct WaylandWindowProxies {
@@ -89,6 +130,34 @@ impl Drop for WindowProxyGuard {
     }
 }
 
+fn wait_for_initial_configure(
+    queue: &mut wayland_client::EventQueue<WaylandState>,
+    state: &mut WaylandState,
+    surface: &wl_surface::WlSurface,
+) -> Result<(), WaylandOpenError> {
+    let initial_events = queue.roundtrip(state).map_err(WaylandOpenError::Dispatch)?;
+    let mut total_events = initial_events;
+    while !state.configured {
+        let dispatched = queue
+            .blocking_dispatch(state)
+            .map_err(WaylandOpenError::Dispatch)?;
+        total_events = total_events.saturating_add(dispatched);
+        if dispatched == 0 && !state.configured {
+            let extra = queue.roundtrip(state).map_err(WaylandOpenError::Dispatch)?;
+            total_events = total_events.saturating_add(extra);
+            if !state.configured {
+                return Err(WaylandOpenError::NotConfigured);
+            }
+        }
+    }
+    surface.commit();
+    let post_events = queue.roundtrip(state).map_err(WaylandOpenError::Dispatch)?;
+    if total_events.saturating_add(post_events) == 0 {
+        return Err(WaylandOpenError::NotConfigured);
+    }
+    Ok(())
+}
+
 struct VulkanWaylandWindow {
     proxies: WaylandWindowProxies,
     live_extent: Arc<AtomicU64>,
@@ -101,9 +170,10 @@ impl VulkanWaylandWindow {
     fn open(
         hud_provider: Option<Arc<dyn HudOverlayProvider>>,
         key_sink: Option<Arc<dyn WindowKeySink>>,
-    ) -> Option<Arc<Self>> {
+    ) -> Result<Arc<Self>, WaylandOpenError> {
         let connection = connect_wayland_display()?;
-        let (globals, mut queue) = registry_queue_init::<WaylandState>(&connection).ok()?;
+        let (globals, mut queue) =
+            registry_queue_init::<WaylandState>(&connection).map_err(WaylandOpenError::Global)?;
         let qh = queue.handle();
 
         let compositor: wl_compositor::WlCompositor = globals
@@ -112,10 +182,10 @@ impl VulkanWaylandWindow {
                 1..=wl_compositor::WlCompositor::interface().version,
                 (),
             )
-            .ok()?;
+            .map_err(WaylandOpenError::Bind)?;
         let wm_base: xdg_wm_base::XdgWmBase = globals
             .bind(&qh, 1..=xdg_wm_base::XdgWmBase::interface().version, ())
-            .ok()?;
+            .map_err(WaylandOpenError::Bind)?;
         let subcompositor: Option<wl_subcompositor::WlSubcompositor> = globals
             .bind(
                 &qh,
@@ -160,47 +230,35 @@ impl VulkanWaylandWindow {
             hud_provider,
             key_sink,
         );
-        let mut dispatched_events = 0usize;
 
-        while !state.configured {
-            let dispatched = queue.blocking_dispatch(&mut state).ok()?;
-            dispatched_events = dispatched_events.saturating_add(dispatched);
-            if dispatched == 0 && !state.configured {
-                return None;
-            }
-        }
-
-        let proxies_ref = proxy_guard.proxies.as_ref()?;
-        proxies_ref.surface.commit();
-        let roundtrip_count = queue.roundtrip(&mut state).ok()?;
-        dispatched_events = dispatched_events.saturating_add(roundtrip_count);
-        if dispatched_events == 0 {
-            return None;
-        }
+        let proxies_ref = proxy_guard
+            .proxies
+            .as_ref()
+            .ok_or(WaylandOpenError::NullHandle)?;
+        wait_for_initial_configure(&mut queue, &mut state, &proxies_ref.surface)?;
 
         if proxies_ref.connection.backend().display_ptr().is_null()
             || proxies_ref.surface.id().as_ptr().is_null()
         {
-            return None;
+            return Err(WaylandOpenError::NullHandle);
         }
 
-        let wakeup_fd = Arc::new(eventfd(0, EventfdFlags::CLOEXEC | EventfdFlags::NONBLOCK).ok()?);
+        let wakeup_fd = Arc::new(
+            eventfd(0, EventfdFlags::CLOEXEC | EventfdFlags::NONBLOCK)
+                .map_err(WaylandOpenError::EventFd)?,
+        );
         let shutdown = Arc::new(AtomicBool::new(false));
         let thread_shutdown = Arc::clone(&shutdown);
         let thread_wakeup = Arc::clone(&wakeup_fd);
-        let event_handle = match thread::Builder::new()
+        let event_handle = thread::Builder::new()
             .name(String::from("uvr-wayland-evt"))
             .spawn(move || run_wayland_event_loop(queue, state, &thread_shutdown, &thread_wakeup))
-        {
-            Ok(handle) => handle,
-            Err(err) => {
-                eprintln!("uvr-gfx-vulkan: failed spawning wayland event thread: {err}");
-                return None;
-            }
-        };
+            .map_err(WaylandOpenError::SpawnThread)?;
 
-        let proxies = proxy_guard.into_proxies()?;
-        Some(Arc::new(Self {
+        let proxies = proxy_guard
+            .into_proxies()
+            .ok_or(WaylandOpenError::NullHandle)?;
+        Ok(Arc::new(Self {
             proxies,
             live_extent,
             shutdown,
@@ -302,10 +360,15 @@ impl PresentSurfaceProvider for WaylandPresentProvider {
         }
         let hud_provider = self.hud_provider.get().cloned();
         let key_sink = self.key_sink.get().cloned();
-        if let Some(window) = VulkanWaylandWindow::open(hud_provider, key_sink) {
-            let extent = window.current_extent();
-            return Ok((PresentTarget::Window(window), extent));
+        match VulkanWaylandWindow::open(hud_provider, key_sink) {
+            Ok(window) => {
+                let extent = window.current_extent();
+                Ok((PresentTarget::Window(window), extent))
+            }
+            Err(err) => {
+                eprintln!("uvr-gfx-vulkan: Wayland window creation failed: {err}");
+                Ok((PresentTarget::Headless, None))
+            }
         }
-        Ok((PresentTarget::Headless, None))
     }
 }
