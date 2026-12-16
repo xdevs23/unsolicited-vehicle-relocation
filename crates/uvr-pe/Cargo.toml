@@ -1,0 +1,17 @@
+# SPDX-License-Identifier: MIT
+[package]
+name = "uvr-pe"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[package.metadata.uvr]
+role = "tool"
+layer = "tooling"
+
+[dependencies]
+object.workspace = true
+uvr-bridge-abi.workspace = true
+
+[lints]
+workspace = true

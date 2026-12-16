@@ -1,0 +1,13 @@
+# SPDX-License-Identifier: MIT
+[package]
+name = "uvr-bridge-abi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[package.metadata.uvr]
+role = "core"
+layer = "runtime"
+
+[lints]
+workspace = true

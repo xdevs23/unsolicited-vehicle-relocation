@@ -1,0 +1,23 @@
+# SPDX-License-Identifier: MIT
+[package]
+name = "uvr-arch-check"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[package.metadata.uvr]
+role = "tool"
+layer = "tooling"
+
+[[bin]]
+name = "uvr-arch-check"
+path = "src/main.rs"
+
+[dependencies]
+cargo_metadata.workspace = true
+serde.workspace = true
+toml.workspace = true
+uvr-registry-gen.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,34 @@
+# SPDX-License-Identifier: MIT
+[workspace]
+
+[package]
+name = "uvr-mir-check"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[[bin]]
+name = "uvr-mir-driver"
+path = "src/bin/uvr-mir-driver.rs"
+
+[[bin]]
+name = "uvr-mir-check"
+path = "src/bin/uvr-mir-check.rs"
+
+[dependencies]
+serde = { version = "=1.0.230", features = ["derive"] }
+serde_json = "=1.0.157"
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+unused_results = "deny"
+
+[lints.clippy]
+all = { level = "deny", priority = -1 }
+pedantic = { level = "deny", priority = -1 }
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+undocumented_unsafe_blocks = "deny"
+let_underscore_must_use = "deny"
+unwrap_used = "deny"
+expect_used = "deny"

@@ -1,0 +1,90 @@
+// SPDX-License-Identifier: MIT
+#![forbid(unsafe_code)]
+
+use std::sync::Arc;
+
+use uvr_registry_core::Capability;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DxMetricKind {
+    Present,
+    Submit,
+    Draw,
+    DrawIndexed,
+    Dispatch,
+    DispatchMesh,
+    ExecuteIndirect,
+    CopyTexture,
+    CopyBuffer,
+    Clear,
+    CreatePso,
+    CreateResource,
+    PageMappingBatch,
+    UmaUpload,
+    UmaUploadBytes,
+    ShaderCompiled,
+    ShaderCompileStart,
+    ShaderCompileDone,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum IoMetricKind {
+    Read,
+    Write,
+    DecompressIn,
+    DecompressOut,
+    InflightStart,
+    InflightDone,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum MissingApiKind {
+    QueryApiImpl,
+    QueryInterface,
+    UnimplementedSymbol,
+    TrapSlot,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DxTraceEvent<'a> {
+    pub op: &'a str,
+    pub handle: u64,
+    pub arg0: u64,
+    pub arg1: u64,
+    pub arg2: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MissingApiEvent<'a> {
+    pub module: &'a str,
+    pub kind: MissingApiKind,
+    pub api_id: Option<&'a str>,
+    pub iid: Option<&'a str>,
+    pub symbol: Option<&'a str>,
+}
+
+pub trait TelemetrySink: Send + Sync {
+    fn metrics_enabled(&self) -> bool;
+
+    fn record_dx_metric(&self, kind: DxMetricKind, count: u64);
+
+    fn dx_trace_enabled(&self) -> bool;
+
+    fn record_dx_trace(&self, event: DxTraceEvent<'_>);
+
+    fn record_io(&self, kind: IoMetricKind, ops: u64, bytes: u64);
+
+    fn record_io_file(&self, path: &str, bytes: u64);
+
+    fn record_missing_api(&self, event: MissingApiEvent<'_>);
+}
+
+pub trait TelemetryConsumer: Send + Sync {
+    fn attach_telemetry(&self, sink: Arc<dyn TelemetrySink>);
+}
+
+pub struct TelemetryConsumerSlot;
+
+impl Capability for TelemetryConsumerSlot {
+    type Object = Arc<dyn TelemetryConsumer>;
+}

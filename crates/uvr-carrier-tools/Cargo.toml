@@ -1,0 +1,25 @@
+# SPDX-License-Identifier: MIT
+[package]
+name = "uvr-carrier-tools"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[package.metadata.uvr]
+role = "tool"
+layer = "tooling"
+
+[[bin]]
+name = "uvr-shim-gen"
+path = "src/bin/uvr-shim-gen.rs"
+
+[[bin]]
+name = "uvr-pe-prepare"
+path = "src/bin/uvr-pe-prepare.rs"
+
+[dependencies]
+uvr-bridge-abi.workspace = true
+uvr-pe.workspace = true
+
+[lints]
+workspace = true
