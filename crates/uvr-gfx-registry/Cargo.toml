@@ -1,0 +1,23 @@
+# SPDX-License-Identifier: MIT
+[package]
+name = "uvr-gfx-registry"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[package.metadata.uvr]
+role = "registry"
+layer = "graphics"
+
+[dependencies]
+uvr-gfx-vulkan.workspace = true
+uvr-registry-core.workspace = true
+
+[dev-dependencies]
+uvr-gfx-core.workspace = true
+
+[build-dependencies]
+uvr-registry-gen.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,112 @@
+// SPDX-License-Identifier: MIT
+
+use std::num::NonZeroU64;
+use std::os::fd::OwnedFd;
+use std::sync::Arc;
+
+use rustix::event::{EventfdFlags, eventfd};
+use rustix::io::{Errno, write};
+use uvr_gfx_core::{QueueRole, TimelinePoint};
+
+use super::{UringCompletionActor, initial_sq_entries};
+use crate::sync_tracker::CompletionTracker;
+
+fn make_signal_pair() -> (OwnedFd, OwnedFd) {
+    let Ok(fd) = eventfd(0, EventfdFlags::NONBLOCK | EventfdFlags::CLOEXEC) else {
+        panic!("eventfd must succeed in test");
+    };
+    let Ok(dup) = fd.try_clone() else {
+        panic!("eventfd dup must succeed in test");
+    };
+    (fd, dup)
+}
+
+fn signal_raw(fd: &OwnedFd) {
+    let val = 1u64.to_ne_bytes();
+    loop {
+        match write(fd, &val) {
+            Ok(_) | Err(Errno::AGAIN) => return,
+            Err(Errno::INTR) => {}
+            Err(err) => panic!("eventfd write failed: {err}"),
+        }
+    }
+}
+
+fn point(n: u64) -> TimelinePoint {
+    let Some(nz) = NonZeroU64::new(n) else {
+        panic!("timeline point must be non-zero");
+    };
+    TimelinePoint::new(nz)
+}
+
+#[test]
+fn initial_sq_entries_derives_smallest_power_of_two_from_active_queues() {
+    assert_eq!(initial_sq_entries(0), 2);
+    assert_eq!(initial_sq_entries(1), 2);
+    assert_eq!(initial_sq_entries(2), 4);
+    assert_eq!(initial_sq_entries(3), 4);
+    assert_eq!(initial_sq_entries(4), 8);
+}
+
+#[test]
+fn uring_actor_sizes_from_queue_count_and_grows_ring_preserving_inflight_polls() {
+    let tracker_two = Arc::new(CompletionTracker::new());
+    let Ok(mut actor_two) = UringCompletionActor::spawn(Arc::clone(&tracker_two), 2) else {
+        panic!("io_uring actor must spawn for 2 queues");
+    };
+    let initial_two = match actor_two.inbox.lock() {
+        Ok(guard) => guard.ring_sq_entries,
+        Err(err) => panic!("inbox lock poisoned: {err}"),
+    };
+    assert_eq!(initial_two, 4);
+    actor_two.shutdown();
+
+    let tracker = Arc::new(CompletionTracker::new());
+    let Ok(mut actor) = UringCompletionActor::spawn(Arc::clone(&tracker), 1) else {
+        panic!("io_uring actor must spawn for 1 queue");
+    };
+    let initial_one = match actor.inbox.lock() {
+        Ok(guard) => guard.ring_sq_entries,
+        Err(err) => panic!("inbox lock poisoned: {err}"),
+    };
+    assert_eq!(initial_one, 2);
+
+    let mut graphics_signalers = Vec::new();
+    for idx in 1..=7u64 {
+        let (poll_fd, sig_fd) = make_signal_pair();
+        if let Err(err) = actor.enqueue(QueueRole::Graphics, point(idx), poll_fd) {
+            panic!("enqueue graphics {idx} failed: {err}");
+        }
+        graphics_signalers.push(sig_fd);
+    }
+
+    let (overflow_poll_fd, overflow_sig_fd) = make_signal_pair();
+    if let Err(err) = actor.enqueue(QueueRole::Transfer, point(1), overflow_poll_fd) {
+        panic!("enqueue transfer overflow failed: {err}");
+    }
+
+    signal_raw(&overflow_sig_fd);
+    if let Err(err) = tracker.wait_until(QueueRole::Transfer, point(1)) {
+        panic!(
+            "overflow poll must complete after ring growth while earlier polls stay pending: {err}"
+        );
+    }
+
+    let grown_sq = match actor.inbox.lock() {
+        Ok(guard) => guard.ring_sq_entries,
+        Err(err) => panic!("inbox lock poisoned: {err}"),
+    };
+    assert!(
+        grown_sq > initial_one,
+        "expected ring SQ entries to grow beyond {initial_one}, got {grown_sq}"
+    );
+
+    for sig_fd in &graphics_signalers {
+        signal_raw(sig_fd);
+    }
+    if let Err(err) = tracker.wait_until(QueueRole::Graphics, point(7)) {
+        panic!("migrated in-flight polls must still complete: {err}");
+    }
+
+    actor.shutdown();
+}

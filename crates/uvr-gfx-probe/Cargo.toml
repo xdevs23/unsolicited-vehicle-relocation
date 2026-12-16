@@ -1,0 +1,25 @@
+# SPDX-License-Identifier: MIT
+[package]
+name = "uvr-gfx-probe"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[package.metadata.uvr]
+role = "composition"
+layer = "tooling"
+
+[dependencies]
+blake3.workspace = true
+raw-window-handle.workspace = true
+uvr-gfx-core.workspace = true
+uvr-gfx-registry.workspace = true
+uvr-registry-core.workspace = true
+uvr-shader-core.workspace = true
+uvr-shader-registry.workspace = true
+wayland-backend.workspace = true
+wayland-client.workspace = true
+wayland-protocols.workspace = true
+
+[lints]
+workspace = true

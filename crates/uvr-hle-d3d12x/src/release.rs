@@ -1,0 +1,224 @@
+// SPDX-License-Identifier: MIT
+
+use std::sync::Arc;
+
+use uvr_bridge_abi::ComInterfaceId;
+use uvr_gfx_core::{BufferHandle, GraphicsDevice, ImageHandle};
+use uvr_runtime_core::HostFreeRequest;
+
+use crate::abi::{
+    D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, D3D12_DESCRIPTOR_HEAP_TYPE_DSV,
+    D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
+};
+use crate::resource_image::release_image_ref;
+use crate::state::{D3D12XInner, DeviceState, ObjectTables};
+
+pub(crate) struct ResourceGpuCleanup {
+    pub(crate) device: Arc<dyn GraphicsDevice>,
+    pub(crate) buffer: Option<BufferHandle>,
+    pub(crate) image: Option<ImageHandle>,
+}
+
+impl ResourceGpuCleanup {
+    pub(crate) fn destroy(&self) {
+        if let Some(buf_handle) = self.buffer
+            && let Err(err) = self.device.destroy_buffer(buf_handle)
+        {
+            eprintln!("uvr-hle-d3d12x: destroy GPU buffer on Release failed: {err}");
+        }
+        if let Some(img_handle) = self.image
+            && let Err(err) = self.device.destroy_image(img_handle)
+        {
+            eprintln!("uvr-hle-d3d12x: destroy GPU image on Release failed: {err}");
+        }
+    }
+}
+
+pub(crate) enum ReleaseCleanup {
+    Resource(ResourceGpuCleanup),
+    Device {
+        dev: Box<DeviceState>,
+        placed_resources: Vec<ResourceGpuCleanup>,
+    },
+}
+
+pub(crate) struct ReleaseOutcome {
+    pub(crate) cleanup: Option<ReleaseCleanup>,
+    pub(crate) host_free: Option<HostFreeRequest>,
+}
+
+impl ReleaseOutcome {
+    const fn empty() -> Self {
+        Self {
+            cleanup: None,
+            host_free: None,
+        }
+    }
+
+    const fn with_cleanup(cleanup: Option<ReleaseCleanup>) -> Self {
+        Self {
+            cleanup,
+            host_free: None,
+        }
+    }
+}
+
+pub(crate) fn remove_resource(tables: &mut ObjectTables, handle: u64) -> ReleaseOutcome {
+    let Some(res) = tables.resources.remove(&handle) else {
+        return ReleaseOutcome::empty();
+    };
+    let mut destroy_image = res.gpu_image;
+    if let Some(dev) = tables.devices.get_mut(&res.device_handle) {
+        if let Some(key) = dev.placed_srv_image_keys.remove(&handle)
+            && dev.placed_srv_images.remove(&key).is_none()
+        {
+            eprintln!(
+                "uvr-hle-d3d12x: removed placed SRV handle {handle} missing forward cache entry"
+            );
+        }
+        let removed = if res.is_placed {
+            dev.va_map.remove_placed(res.gpu_va, handle)
+        } else {
+            dev.va_map.remove(res.gpu_va)
+        };
+        if removed.is_none() {
+            eprintln!(
+                "uvr-hle-d3d12x: release_com resource VA 0x{:x} not mapped",
+                res.gpu_va
+            );
+        }
+        if let Some(img) = res.gpu_image
+            && !release_image_ref(dev, img)
+        {
+            destroy_image = None;
+        }
+    }
+    let cleanup = res
+        .gpu_device
+        .filter(|_| res.gpu_buffer.is_some() || destroy_image.is_some())
+        .map(|device| {
+            ReleaseCleanup::Resource(ResourceGpuCleanup {
+                device,
+                buffer: res.gpu_buffer,
+                image: destroy_image,
+            })
+        });
+    let host_free = res
+        .host_alloc
+        .map(|(ptr, attributes)| HostFreeRequest { ptr, attributes });
+    ReleaseOutcome { cleanup, host_free }
+}
+
+fn remove_device(tables: &mut ObjectTables, handle: u64) -> ReleaseOutcome {
+    let Some(mut dev) = tables.devices.remove(&handle) else {
+        return ReleaseOutcome::empty();
+    };
+    let placed_handles: Vec<u64> = dev.placed_srv_images.drain().map(|(_, h)| h).collect();
+    dev.placed_srv_image_keys.clear();
+    let mut placed_resources = Vec::new();
+    for res_handle in placed_handles {
+        let Some(res) = tables.resources.remove(&res_handle) else {
+            continue;
+        };
+        let mut destroy_image = res.gpu_image;
+        if let Some(img) = res.gpu_image
+            && !release_image_ref(&mut dev, img)
+        {
+            destroy_image = None;
+        }
+        if let Some(device) = res
+            .gpu_device
+            .filter(|_| res.gpu_buffer.is_some() || destroy_image.is_some())
+        {
+            placed_resources.push(ResourceGpuCleanup {
+                device,
+                buffer: res.gpu_buffer,
+                image: destroy_image,
+            });
+        }
+    }
+    ReleaseOutcome::with_cleanup(Some(ReleaseCleanup::Device {
+        dev: Box::new(dev),
+        placed_resources,
+    }))
+}
+
+fn remove_descriptor_heap(tables: &mut ObjectTables, handle: u64) -> ReleaseOutcome {
+    let host_free = if let Some(heap) = tables.descriptor_heaps.remove(&handle) {
+        if let Some(dev) = tables.devices.get_mut(&heap.device_handle) {
+            match heap.desc.heap_type {
+                D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV => {
+                    dev.cbv_srv_uav_views
+                        .retain(|&h, _| h < heap.cpu_start || h >= heap.cpu_end);
+                }
+                D3D12_DESCRIPTOR_HEAP_TYPE_RTV => {
+                    dev.rtv_views
+                        .retain(|&h, _| h < heap.cpu_start || h >= heap.cpu_end);
+                }
+                D3D12_DESCRIPTOR_HEAP_TYPE_DSV => {
+                    dev.dsv_views
+                        .retain(|&h, _| h < heap.cpu_start || h >= heap.cpu_end);
+                }
+                _ => {}
+            }
+        }
+        heap.host_alloc
+            .map(|(ptr, attributes)| HostFreeRequest { ptr, attributes })
+    } else {
+        None
+    };
+    ReleaseOutcome {
+        cleanup: None,
+        host_free,
+    }
+}
+
+pub(crate) fn remove_com_object(
+    tables: &mut ObjectTables,
+    iface_id: u32,
+    handle: u64,
+    inner: &D3D12XInner,
+) -> ReleaseOutcome {
+    match ComInterfaceId::from_u32(iface_id) {
+        Some(ComInterfaceId::D3D12Device) => return remove_device(tables, handle),
+        Some(ComInterfaceId::D3D12Resource) => return remove_resource(tables, handle),
+        Some(ComInterfaceId::D3D12DescriptorHeap) => return remove_descriptor_heap(tables, handle),
+        Some(ComInterfaceId::D3DBlob) => drop(tables.blobs.remove(&handle)),
+        Some(ComInterfaceId::D3D12RootSignatureDeserializer) => {
+            drop(tables.deserializers.remove(&handle));
+        }
+        Some(ComInterfaceId::D3D12VersionedRootSignatureDeserializer) => {
+            drop(tables.versioned_deserializers.remove(&handle));
+        }
+        Some(ComInterfaceId::D3D12Heap) => {
+            if let Some(heap) = tables.heaps.remove(&handle)
+                && let Some(dev) = tables.devices.get_mut(&heap.device_handle)
+                && dev.va_map.release_va(heap.base_va).is_none()
+            {
+                eprintln!(
+                    "uvr-hle-d3d12x: release_com heap VA 0x{:x} not reserved",
+                    heap.base_va
+                );
+            }
+        }
+        Some(ComInterfaceId::D3D12CommandQueue) => drop(tables.command_queues.remove(&handle)),
+        Some(ComInterfaceId::D3D12CommandAllocator) => {
+            drop(tables.command_allocators.remove(&handle));
+        }
+        Some(ComInterfaceId::D3D12GraphicsCommandList) => {
+            drop(tables.command_lists.remove(&handle));
+        }
+        Some(ComInterfaceId::D3D12Fence) => {
+            drop(tables.fences.remove(&handle));
+            inner.notify_fences();
+        }
+        Some(ComInterfaceId::D3D12RootSignature) => drop(tables.root_signatures.remove(&handle)),
+        Some(ComInterfaceId::D3D12PipelineState) => drop(tables.pipeline_states.remove(&handle)),
+        Some(ComInterfaceId::D3D12QueryHeap) => drop(tables.query_heaps.remove(&handle)),
+        Some(ComInterfaceId::D3D12CommandSignature) => {
+            drop(tables.command_signatures.remove(&handle));
+        }
+        _ => {}
+    }
+    ReleaseOutcome::empty()
+}

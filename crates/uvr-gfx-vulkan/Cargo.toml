@@ -1,0 +1,29 @@
+# SPDX-License-Identifier: MIT
+[package]
+name = "uvr-gfx-vulkan"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[package.metadata.uvr]
+role = "implementation"
+layer = "graphics"
+
+[dependencies]
+ab_glyph.workspace = true
+ash.workspace = true
+bitflags.workspace = true
+io-uring.workspace = true
+procfs.workspace = true
+raw-window-handle.workspace = true
+rspirv.workspace = true
+rustix.workspace = true
+spirv.workspace = true
+uvr-gfx-core.workspace = true
+uvr-registry-core.workspace = true
+wayland-backend.workspace = true
+wayland-client.workspace = true
+wayland-protocols.workspace = true
+
+[lints]
+workspace = true

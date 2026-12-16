@@ -1,0 +1,333 @@
+// SPDX-License-Identifier: MIT
+
+use uvr_gfx_core::{
+    BindDescriptorsOp, BufferHandle, DispatchOp, ImageHandle, IndexBufferBind, PipelineHandle,
+    PixelFormat, PushConstantsOp, RecordedGpuOp, RenderingPassOp, ScissorOp, VertexBufferBind,
+    ViewportOp,
+};
+
+use crate::queue_ops_descriptors::build_descriptor_writes;
+use crate::state::{
+    BoundVertexBuffer, BufferSource, ObjectTables, RecordedDispatchState, RecordedDrawState,
+};
+use crate::uma_mirror::UmaStagingView;
+
+#[derive(Clone, Copy)]
+pub(crate) struct DrawTranslateCtx<'a> {
+    pub tables: &'a ObjectTables,
+    pub dev_handle: u64,
+    pub uma_staging: Option<UmaStagingView<'a>>,
+    pub live_guest_mem: bool,
+}
+
+impl<'a> DrawTranslateCtx<'a> {
+    pub(crate) const fn new(
+        tables: &'a ObjectTables,
+        dev_handle: u64,
+        uma_staging: Option<UmaStagingView<'a>>,
+        live_guest_mem: bool,
+    ) -> Self {
+        Self {
+            tables,
+            dev_handle,
+            uma_staging,
+            live_guest_mem,
+        }
+    }
+}
+
+fn push_constants_bytes(constants: &[u32]) -> Vec<u8> {
+    constants.iter().flat_map(|w| w.to_le_bytes()).collect()
+}
+
+fn resolve_buffer_source(
+    tables: &ObjectTables,
+    uma_staging: Option<UmaStagingView<'_>>,
+    source: BufferSource,
+) -> Option<(BufferHandle, u64)> {
+    match source {
+        BufferSource::Resource { handle, offset } => {
+            let buffer = tables.resources.get(&handle)?.gpu_buffer?;
+            Some((buffer, offset))
+        }
+        BufferSource::RawUma { gpu_va, size } => uma_staging?.resolve(gpu_va, size),
+    }
+}
+
+fn emit_vertex_buffer_binds(
+    tables: &ObjectTables,
+    uma_staging: Option<UmaStagingView<'_>>,
+    vertex_buffers: &[Option<BoundVertexBuffer>],
+    slot0_override: Option<(BufferHandle, u64)>,
+    gpu_ops: &mut Vec<RecordedGpuOp>,
+) {
+    let resolve = |slot: usize, vb: BoundVertexBuffer| {
+        slot0_override
+            .filter(|_| slot == 0)
+            .or_else(|| resolve_buffer_source(tables, uma_staging, vb.source))
+    };
+    let mut idx = 0;
+    while idx < vertex_buffers.len() {
+        let Some(vb) = vertex_buffers[idx] else {
+            idx += 1;
+            continue;
+        };
+        let Some((buffer, offset)) = resolve(idx, vb) else {
+            idx += 1;
+            continue;
+        };
+        let Ok(first_binding) = u32::try_from(idx) else {
+            break;
+        };
+        let mut buffers = vec![VertexBufferBind {
+            buffer,
+            offset,
+            stride: vb.stride,
+        }];
+        idx += 1;
+        while idx < vertex_buffers.len() {
+            let Some(next_vb) = vertex_buffers[idx] else {
+                break;
+            };
+            let Some((next_buf, next_off)) = resolve(idx, next_vb) else {
+                break;
+            };
+            buffers.push(VertexBufferBind {
+                buffer: next_buf,
+                offset: next_off,
+                stride: next_vb.stride,
+            });
+            idx += 1;
+        }
+        gpu_ops.push(RecordedGpuOp::BindVertexBuffers {
+            first_binding,
+            buffers,
+        });
+    }
+}
+
+struct RootBindingInputs<'a> {
+    pipeline: PipelineHandle,
+    is_compute: bool,
+    root_constants: &'a [u32],
+    root_views: &'a [(u32, u64, u64)],
+    root_tables: &'a [(u32, u64)],
+    root_signature: Option<u64>,
+    bound_sampler_heap: Option<u64>,
+}
+
+fn emit_root_bindings(
+    ctx: DrawTranslateCtx<'_>,
+    inputs: &RootBindingInputs<'_>,
+    gpu_ops: &mut Vec<RecordedGpuOp>,
+) {
+    if !inputs.root_constants.is_empty() {
+        gpu_ops.push(RecordedGpuOp::PushConstants(PushConstantsOp {
+            pipeline: inputs.pipeline,
+            offset: 0,
+            data: push_constants_bytes(inputs.root_constants),
+        }));
+    }
+    let slot_limit = ctx
+        .tables
+        .devices
+        .get(&ctx.dev_handle)
+        .and_then(|d| d.pipeline_descriptor_slots.get(&inputs.pipeline).copied())
+        .filter(|&n| n > 0);
+    let writes = build_descriptor_writes(
+        ctx,
+        inputs.root_views,
+        inputs.root_tables,
+        inputs.root_signature,
+        inputs.bound_sampler_heap,
+        slot_limit,
+    );
+    gpu_ops.push(RecordedGpuOp::BindDescriptors(BindDescriptorsOp {
+        pipeline: inputs.pipeline,
+        is_compute: inputs.is_compute,
+        writes,
+    }));
+}
+
+fn resolve_rectlist_draw(
+    uma_staging: Option<UmaStagingView<'_>>,
+    op_index: usize,
+    mut draw_cmd: RecordedGpuOp,
+) -> (Option<(BufferHandle, u64)>, RecordedGpuOp) {
+    let slot0_override = if let RecordedGpuOp::Draw(draw) = &mut draw_cmd
+        && let Some(staging) = uma_staging.and_then(|s| s.resolve_rectlist(op_index))
+        && let Some(count) = draw.vertex_count.checked_mul(2)
+    {
+        draw.vertex_count = count;
+        draw.first_vertex = 0;
+        Some(staging)
+    } else {
+        None
+    };
+    (slot0_override, draw_cmd)
+}
+
+fn build_rendering_pass(
+    tables: &ObjectTables,
+    state: &RecordedDrawState,
+) -> Option<RenderingPassOp> {
+    let mut color_attachments: Vec<ImageHandle> = Vec::with_capacity(state.rtv_resources.len());
+    let mut color_attachment_formats: Vec<PixelFormat> =
+        Vec::with_capacity(state.rtv_resources.len());
+    let mut extent: Option<(u32, u32)> = None;
+    for (idx, res_h) in state.rtv_resources.iter().enumerate() {
+        if let Some(res_h) = res_h
+            && let Some(res) = tables.resources.get(res_h)
+            && let Some(img) = res.gpu_image
+        {
+            color_attachments.push(img);
+            let fmt = state
+                .pso_descriptor
+                .color_formats
+                .get(idx)
+                .copied()
+                .filter(|&f| f != PixelFormat::Unknown)
+                .or_else(|| state.variant.bound_rtv_formats.get(idx).copied())
+                .unwrap_or(PixelFormat::Unknown);
+            color_attachment_formats.push(fmt);
+            if extent.is_none() {
+                let w = u32::try_from(res.desc.width).unwrap_or(1).max(1);
+                let h = res.desc.height.max(1);
+                extent = Some((w, h));
+            }
+        }
+    }
+    let depth_stencil = state
+        .dsv_resource
+        .and_then(|res_h| tables.resources.get(&res_h))
+        .and_then(|res| {
+            res.gpu_image.inspect(|_| {
+                if extent.is_none() {
+                    let w = u32::try_from(res.desc.width).unwrap_or(1).max(1);
+                    let h = res.desc.height.max(1);
+                    extent = Some((w, h));
+                }
+            })
+        });
+    if color_attachments.is_empty() && depth_stencil.is_none() {
+        return None;
+    }
+    let (width, height) = extent.unwrap_or((1, 1));
+    Some(RenderingPassOp {
+        color_attachments,
+        color_attachment_formats,
+        depth_stencil,
+        width,
+        height,
+    })
+}
+
+pub(crate) fn emit_draw_ops(
+    ctx: DrawTranslateCtx<'_>,
+    op_index: usize,
+    state: &RecordedDrawState,
+    draw_cmd: RecordedGpuOp,
+    gpu_ops: &mut Vec<RecordedGpuOp>,
+) -> bool {
+    let Some(pipeline) = ctx.tables.devices.get(&ctx.dev_handle).and_then(|dev| {
+        dev.resolved_pipelines
+            .get(&(state.pipeline_digest, state.variant.clone()))
+            .copied()
+    }) else {
+        return false;
+    };
+    let Some(pass) = build_rendering_pass(ctx.tables, state) else {
+        return false;
+    };
+    let (width, height) = (pass.width, pass.height);
+    gpu_ops.push(RecordedGpuOp::BeginRendering(pass));
+    gpu_ops.push(RecordedGpuOp::BindGraphicsPipeline(pipeline));
+    let viewport = state.viewport.unwrap_or_else(|| ViewportOp {
+        x: 0.0,
+        y: 0.0,
+        width: f32::from(u16::try_from(width).unwrap_or(u16::MAX)),
+        height: f32::from(u16::try_from(height).unwrap_or(u16::MAX)),
+        min_depth: 0.0,
+        max_depth: 1.0,
+    });
+    gpu_ops.push(RecordedGpuOp::SetViewport(viewport));
+    let scissor = state.scissor.unwrap_or(ScissorOp {
+        x: 0,
+        y: 0,
+        width,
+        height,
+    });
+    gpu_ops.push(RecordedGpuOp::SetScissor(scissor));
+    let stencil_ref = state.stencil_ref.unwrap_or(0);
+    let blend_factor = state.blend_factor.unwrap_or([1.0; 4]);
+    gpu_ops.push(RecordedGpuOp::SetStencilReference(stencil_ref));
+    gpu_ops.push(RecordedGpuOp::SetBlendConstants(blend_factor));
+    let (slot0_override, draw_cmd) = resolve_rectlist_draw(ctx.uma_staging, op_index, draw_cmd);
+    emit_vertex_buffer_binds(
+        ctx.tables,
+        ctx.uma_staging,
+        &state.vertex_buffers,
+        slot0_override,
+        gpu_ops,
+    );
+    if let Some(ib) = state.index_buffer
+        && let Some((buffer, offset)) =
+            resolve_buffer_source(ctx.tables, ctx.uma_staging, ib.source)
+    {
+        gpu_ops.push(RecordedGpuOp::BindIndexBuffer(IndexBufferBind {
+            buffer,
+            offset,
+            index_32bit: ib.index_32bit,
+        }));
+    }
+    emit_root_bindings(
+        ctx,
+        &RootBindingInputs {
+            pipeline,
+            is_compute: false,
+            root_constants: &state.root_constants,
+            root_views: &state.root_views,
+            root_tables: &state.root_tables,
+            root_signature: state.root_signature,
+            bound_sampler_heap: state.bound_sampler_heap,
+        },
+        gpu_ops,
+    );
+    gpu_ops.push(draw_cmd);
+    gpu_ops.push(RecordedGpuOp::EndRendering);
+    true
+}
+
+pub(crate) fn emit_dispatch_ops(
+    ctx: DrawTranslateCtx<'_>,
+    state: &RecordedDispatchState,
+    gpu_ops: &mut Vec<RecordedGpuOp>,
+) -> bool {
+    let Some(pipeline) = ctx.tables.devices.get(&ctx.dev_handle).and_then(|dev| {
+        dev.resolved_pipelines
+            .get(&(state.pipeline_digest, state.variant.clone()))
+            .copied()
+    }) else {
+        return false;
+    };
+    gpu_ops.push(RecordedGpuOp::BindComputePipeline(pipeline));
+    emit_root_bindings(
+        ctx,
+        &RootBindingInputs {
+            pipeline,
+            is_compute: true,
+            root_constants: &state.root_constants,
+            root_views: &state.root_views,
+            root_tables: &state.root_tables,
+            root_signature: state.root_signature,
+            bound_sampler_heap: state.bound_sampler_heap,
+        },
+        gpu_ops,
+    );
+    gpu_ops.push(RecordedGpuOp::Dispatch(DispatchOp {
+        group_x: state.group_x,
+        group_y: state.group_y,
+        group_z: state.group_z,
+    }));
+    true
+}

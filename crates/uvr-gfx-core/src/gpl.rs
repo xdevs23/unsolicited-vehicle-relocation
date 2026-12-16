@@ -1,0 +1,265 @@
+// SPDX-License-Identifier: MIT
+
+use std::fmt;
+use std::num::NonZeroU64;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use uvr_registry_core::Capability;
+
+use crate::GraphicsDevice;
+use crate::error::GfxError;
+use crate::pipeline::{
+    ContentDigest, DrawVariantKey, IndexStripCut, InputElementSummary, PipelineBlendSummary,
+    PipelineDepthStencilSummary, PipelineRasterizerSummary, PipelineStageMask,
+    PipelineStateDescriptor, PipelineTopologyClass, ShaderStage,
+};
+use crate::pipeline_enums::{PixelFormat, PrimitiveTopology};
+use crate::sync::SubmissionTicket;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct PipelineLayoutHandle(NonZeroU64);
+
+impl PipelineLayoutHandle {
+    #[must_use]
+    pub const fn new(value: NonZeroU64) -> Self {
+        Self(value)
+    }
+
+    #[must_use]
+    pub const fn get(self) -> u64 {
+        self.0.get()
+    }
+}
+
+impl fmt::Display for PipelineLayoutHandle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "pipeline_layout#{}", self.0)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct PipelineLibraryHandle(NonZeroU64);
+
+impl PipelineLibraryHandle {
+    #[must_use]
+    pub const fn new(value: NonZeroU64) -> Self {
+        Self(value)
+    }
+
+    #[must_use]
+    pub const fn get(self) -> u64 {
+        self.0.get()
+    }
+}
+
+impl fmt::Display for PipelineLibraryHandle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "pipeline_library#{}", self.0)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct PipelineHandle(NonZeroU64);
+
+impl PipelineHandle {
+    #[must_use]
+    pub const fn new(value: NonZeroU64) -> Self {
+        Self(value)
+    }
+}
+
+impl fmt::Display for PipelineHandle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "pipeline#{}", self.0)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum DescriptorBindingKind {
+    UniformBuffer,
+    StorageBuffer,
+    SampledTexture,
+    StorageTexture,
+    Sampler,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct DescriptorBindingSpec {
+    pub set: u32,
+    pub binding: u32,
+    pub kind: DescriptorBindingKind,
+    pub count: u32,
+    pub stages: PipelineStageMask,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PipelineLayoutDesc {
+    pub bindings: Vec<DescriptorBindingSpec>,
+    pub push_constant_bytes: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompiledShaderStage {
+    pub stage: ShaderStage,
+    pub spirv_words: Vec<u32>,
+    pub entry_point: String,
+    pub required_subgroup_size: Option<u32>,
+    pub require_full_subgroups: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PipelineLibraryPart {
+    VertexInput {
+        input_elements: Vec<InputElementSummary>,
+        vertex_strides: Vec<u32>,
+        topology_class: PipelineTopologyClass,
+        primitive_topology: PrimitiveTopology,
+        strip_cut: IndexStripCut,
+    },
+    PreRasterization {
+        vertex: CompiledShaderStage,
+        rasterizer: PipelineRasterizerSummary,
+        topology_class: PipelineTopologyClass,
+    },
+    FragmentShader {
+        fragment: Option<CompiledShaderStage>,
+        depth_stencil: PipelineDepthStencilSummary,
+        depth_format: PixelFormat,
+        sample_count: u32,
+        sample_mask: u32,
+        alpha_to_coverage_enable: bool,
+    },
+    FragmentOutput {
+        color_formats: Vec<PixelFormat>,
+        depth_format: PixelFormat,
+        blend: PipelineBlendSummary,
+        sample_count: u32,
+        sample_mask: u32,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PipelineLinkMode {
+    FastLink,
+    LinkTimeOptimized,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PipelineTier {
+    Tier1FastLinked,
+    Tier1Monolithic,
+    Tier2Optimized,
+}
+
+impl fmt::Display for PipelineTier {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let label = match self {
+            Self::Tier1FastLinked => "tier1_fast_linked",
+            Self::Tier1Monolithic => "tier1_monolithic",
+            Self::Tier2Optimized => "tier2_optimized",
+        };
+        f.write_str(label)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FramePaceSample {
+    pub frame_duration_ns: Option<NonZeroU64>,
+    pub target_frame_ns: Option<NonZeroU64>,
+    pub latest_gpu_ticket: Option<SubmissionTicket>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct FrameOptimizationReport {
+    pub headroom_available: bool,
+    pub queued_tier2_jobs: u64,
+    pub completed_swaps: u64,
+    pub retired_handles: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PipelineResolverConfig {
+    pub enable_tier2: bool,
+    pub cache_dir: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct PipelineCacheStats {
+    pub gpl_active: bool,
+    pub vertex_input_libraries: u64,
+    pub pre_raster_libraries: u64,
+    pub fragment_shader_libraries: u64,
+    pub fragment_output_libraries: u64,
+    pub fast_linked_pipelines: u64,
+    pub monolithic_pipelines: u64,
+    pub compute_pipelines: u64,
+    pub cache_hits: u64,
+    pub tier2_promoted: u64,
+    pub tier2_swapped: u64,
+    pub tier2_pending: u64,
+    pub disk_cache_loaded_bytes: u64,
+    pub disk_cache_saved_bytes: u64,
+    pub warm_winners_loaded: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StageBytecodeRef<'a> {
+    pub stage: ShaderStage,
+    pub digest: ContentDigest,
+    pub bytes: &'a [u8],
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ResolvedPipeline {
+    pub handle: PipelineHandle,
+    pub tier: PipelineTier,
+    pub gpl_fast_linked: bool,
+    pub cache_hit: bool,
+}
+
+pub trait PipelineResolver: Send + Sync {
+    fn resolve_graphics(
+        &self,
+        desc: &PipelineStateDescriptor,
+        variant: &DrawVariantKey,
+        stages: &[StageBytecodeRef<'_>],
+    ) -> Result<ResolvedPipeline, GfxError>;
+
+    fn resolve_compute(
+        &self,
+        desc: &PipelineStateDescriptor,
+        stage: StageBytecodeRef<'_>,
+    ) -> Result<ResolvedPipeline, GfxError>;
+
+    fn on_frame_boundary(
+        &self,
+        sample: FramePaceSample,
+    ) -> Result<FrameOptimizationReport, GfxError>;
+
+    fn flush_and_persist_cache(&self) -> Result<u64, GfxError>;
+
+    fn persist_cache_on_shutdown(&self) -> Result<u64, GfxError>;
+
+    fn stats(&self) -> Result<PipelineCacheStats, GfxError>;
+
+    fn pipeline_descriptor_slot_count(&self, handle: PipelineHandle) -> u32;
+}
+
+pub trait PipelineResolverFactory: Send + Sync {
+    fn create_resolver(
+        &self,
+        device: Arc<dyn GraphicsDevice>,
+        config: &PipelineResolverConfig,
+    ) -> Result<Arc<dyn PipelineResolver>, GfxError>;
+}
+
+pub trait PipelineResolverFactoryConsumer: Send + Sync {
+    fn attach_pipeline_resolver_factory(&self, factory: Arc<dyn PipelineResolverFactory>);
+}
+
+pub struct PipelineResolverFactoryConsumerSlot;
+
+impl Capability for PipelineResolverFactoryConsumerSlot {
+    type Object = Box<dyn PipelineResolverFactoryConsumer>;
+}

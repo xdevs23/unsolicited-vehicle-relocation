@@ -1,0 +1,18 @@
+# SPDX-License-Identifier: MIT
+[package]
+name = "uvr-gfx-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[package.metadata.uvr]
+role = "core"
+layer = "graphics"
+
+[dependencies]
+bitflags.workspace = true
+raw-window-handle.workspace = true
+uvr-registry-core.workspace = true
+
+[lints]
+workspace = true
