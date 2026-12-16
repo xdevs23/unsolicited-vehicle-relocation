@@ -1,0 +1,22 @@
+# SPDX-License-Identifier: MIT
+[package]
+name = "uvr-hle-user"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[package.metadata.uvr]
+role = "implementation"
+layer = "hle"
+
+[dependencies]
+blake3.workspace = true
+quick-xml.workspace = true
+rustix.workspace = true
+uvr-bridge-abi.workspace = true
+uvr-guest-mem.workspace = true
+uvr-registry-core.workspace = true
+uvr-runtime-core.workspace = true
+
+[lints]
+workspace = true

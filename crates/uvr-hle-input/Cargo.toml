@@ -1,0 +1,19 @@
+# SPDX-License-Identifier: MIT
+[package]
+name = "uvr-hle-input"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[package.metadata.uvr]
+role = "implementation"
+layer = "hle"
+
+[dependencies]
+uvr-bridge-abi.workspace = true
+uvr-guest-mem.workspace = true
+uvr-registry-core.workspace = true
+uvr-runtime-core.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,30 @@
+# SPDX-License-Identifier: MIT
+[package]
+name = "uvr-hle-registry"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[package.metadata.uvr]
+role = "registry"
+layer = "hle"
+
+[dependencies]
+uvr-hle-audio.workspace = true
+uvr-hle-d3d12x.workspace = true
+uvr-hle-input.workspace = true
+uvr-hle-user.workspace = true
+uvr-hle-xcrdapi.workspace = true
+uvr-hle-xg.workspace = true
+uvr-hle-xmem.workspace = true
+uvr-registry-core.workspace = true
+
+[dev-dependencies]
+uvr-gfx-core.workspace = true
+uvr-runtime-core.workspace = true
+
+[build-dependencies]
+uvr-registry-gen.workspace = true
+
+[lints]
+workspace = true
