@@ -11,7 +11,6 @@ UNSHARE_BIN="@unshareBin@"
 IP_BIN="@ipBin@"
 SETPRIV_BIN="@setprivBin@"
 BASH_BIN="@bashBin@"
-CAGE_BIN="@cageBin@"
 HUD_FONT_REGULAR="@hudFontRegular@"
 HUD_FONT_BOLD="@hudFontBold@"
 
@@ -171,41 +170,18 @@ else
   )
 fi
 
-wine_wayland_init="$(cat <<'EOF'
+wayland_handoff="$(cat <<'EOF'
 set -euo pipefail
-cage_bin="$1"
-wine_wayland_dir="$2"
-shift 2
 if [[ -n "${WAYLAND_DISPLAY:-}" ]]; then
-  export UVR_WAYLAND_DISPLAY="$WAYLAND_DISPLAY"
-  export UVR_XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-}"
-  if [[ -z "${PIPEWIRE_RUNTIME_DIR:-}" && -n "${XDG_RUNTIME_DIR:-}" && -S "$XDG_RUNTIME_DIR/pipewire-0" ]]; then
-    export PIPEWIRE_RUNTIME_DIR="$XDG_RUNTIME_DIR"
-  fi
-  if [[ -z "${PULSE_SERVER:-}" && -n "${XDG_RUNTIME_DIR:-}" && -S "$XDG_RUNTIME_DIR/pulse/native" ]]; then
-    export PULSE_SERVER="unix:$XDG_RUNTIME_DIR/pulse/native"
-  fi
-  mkdir -p "$wine_wayland_dir"
-  chmod 700 "$wine_wayland_dir"
-  exec env -u DISPLAY \
-    WAYLAND_DISPLAY= \
-    "XDG_RUNTIME_DIR=$wine_wayland_dir" \
-    WLR_BACKENDS=headless \
-    WLR_RENDERER=pixman \
-    WLR_LIBINPUT_NO_DEVICES=1 \
-    "$cage_bin" -- "$@"
+  export UVR_WAYLAND_DISPLAY="${UVR_WAYLAND_DISPLAY:-$WAYLAND_DISPLAY}"
+  export UVR_XDG_RUNTIME_DIR="${UVR_XDG_RUNTIME_DIR:-${XDG_RUNTIME_DIR:-}}"
+  exec env -u DISPLAY -u WAYLAND_DISPLAY "$@"
 fi
 exec "$@"
 EOF
 )"
 
-launch_cmd=("${net_cmd[@]}")
-if is_flag_enabled "${UVR_WINE_HEADLESS_WAYLAND:-1}"; then
-  launch_cmd=(
-    "$BASH_BIN" -c "$wine_wayland_init"
-    _ "$CAGE_BIN" "$state_dir/wine-wayland" "${net_cmd[@]}"
-  )
-fi
+launch_cmd=("$BASH_BIN" -c "$wayland_handoff" _ "${net_cmd[@]}")
 
 if is_flag_enabled "${UVR_INHIBIT_IDLE:-1}"; then
   exec "$IDLE_INHIBIT_BIN" -- "$DISPLAY_BIN" -- "${launch_cmd[@]}"
