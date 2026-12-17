@@ -93,6 +93,8 @@ fn select_core_feature_mask(sup: SupportedFeatureMask, enable_v13: bool) -> Supp
         (SupportedFeatureMask::LOGIC_OP, true),
         (SupportedFeatureMask::SAMPLER_ANISOTROPY, true),
         (SupportedFeatureMask::SAMPLER_MIRROR_CLAMP_TO_EDGE, true),
+        (SupportedFeatureMask::ROBUST_BUFFER_ACCESS, true),
+        (SupportedFeatureMask::SHADER_IMAGE_GATHER_EXTENDED, true),
     ];
     for (flag, gate) in base_pairs {
         if gate && sup.contains(flag) {
@@ -108,6 +110,7 @@ fn select_core_feature_mask(sup: SupportedFeatureMask, enable_v13: bool) -> Supp
             SupportedFeatureMask::MAINTENANCE4,
             SupportedFeatureMask::SUBGROUP_SIZE_CONTROL,
             SupportedFeatureMask::COMPUTE_FULL_SUBGROUPS,
+            SupportedFeatureMask::ROBUST_IMAGE_ACCESS,
         ];
         for flag in vk13_flags {
             if sup.contains(flag) {
@@ -132,7 +135,11 @@ fn enable_core_features(sup: SupportedFeatureMask, enable_v13: bool) -> EnabledC
         .depth_clamp(enabled.contains(SupportedFeatureMask::DEPTH_CLAMP))
         .depth_bounds(enabled.contains(SupportedFeatureMask::DEPTH_BOUNDS))
         .logic_op(enabled.contains(SupportedFeatureMask::LOGIC_OP))
-        .sampler_anisotropy(enabled.contains(SupportedFeatureMask::SAMPLER_ANISOTROPY));
+        .sampler_anisotropy(enabled.contains(SupportedFeatureMask::SAMPLER_ANISOTROPY))
+        .robust_buffer_access(enabled.contains(SupportedFeatureMask::ROBUST_BUFFER_ACCESS))
+        .shader_image_gather_extended(
+            enabled.contains(SupportedFeatureMask::SHADER_IMAGE_GATHER_EXTENDED),
+        );
 
     let vk11 = vk::PhysicalDeviceVulkan11Features::default().storage_buffer16_bit_access(
         enabled.contains(SupportedFeatureMask::STORAGE_BUFFER_16BIT_ACCESS),
@@ -176,7 +183,8 @@ fn enable_core_features(sup: SupportedFeatureMask, enable_v13: bool) -> EnabledC
         )
         .maintenance4(enabled.contains(SupportedFeatureMask::MAINTENANCE4))
         .subgroup_size_control(enabled.contains(SupportedFeatureMask::SUBGROUP_SIZE_CONTROL))
-        .compute_full_subgroups(enabled.contains(SupportedFeatureMask::COMPUTE_FULL_SUBGROUPS));
+        .compute_full_subgroups(enabled.contains(SupportedFeatureMask::COMPUTE_FULL_SUBGROUPS))
+        .robust_image_access(enabled.contains(SupportedFeatureMask::ROBUST_IMAGE_ACCESS));
 
     EnabledCoreFeatures {
         core,
@@ -300,6 +308,7 @@ fn enable_pipeline_and_utility_extensions(
         );
         out.features.insert(SupportedFeatureMask::MAINTENANCE5);
     }
+    enable_robustness_extensions(out, dev_exts, sup);
     if !out
         .features
         .contains(SupportedFeatureMask::SAMPLER_MIRROR_CLAMP_TO_EDGE)
@@ -311,6 +320,29 @@ fn enable_pipeline_and_utility_extensions(
         );
         out.features
             .insert(SupportedFeatureMask::SAMPLER_MIRROR_CLAMP_TO_EDGE);
+    }
+}
+
+fn enable_robustness_extensions(
+    out: &mut ExtensionBuilder,
+    dev_exts: DeviceExtensionSet,
+    sup: SupportedFeatureMask,
+) {
+    let rob2_buf = sup.contains(SupportedFeatureMask::ROBUST_BUFFER_ACCESS2)
+        && out
+            .features
+            .contains(SupportedFeatureMask::ROBUST_BUFFER_ACCESS);
+    let rob2_img = sup.contains(SupportedFeatureMask::ROBUST_IMAGE_ACCESS2);
+    if dev_exts.contains(DeviceExtensionSet::ROBUSTNESS2) && (rob2_buf || rob2_img) {
+        out.enable_ext(DeviceExtensionSet::ROBUSTNESS2, ash::ext::robustness2::NAME);
+        if rob2_buf {
+            out.features
+                .insert(SupportedFeatureMask::ROBUST_BUFFER_ACCESS2);
+        }
+        if rob2_img {
+            out.features
+                .insert(SupportedFeatureMask::ROBUST_IMAGE_ACCESS2);
+        }
     }
 }
 

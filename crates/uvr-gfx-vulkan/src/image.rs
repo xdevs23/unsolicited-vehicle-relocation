@@ -214,9 +214,11 @@ fn create_raw_image(
         .usage(spec.usage)
         .initial_layout(vk::ImageLayout::UNDEFINED);
     if let Some(info) = format_list_info.as_mut() {
-        create_info = create_info
-            .flags(vk::ImageCreateFlags::MUTABLE_FORMAT)
-            .push_next(info);
+        let mut flags = vk::ImageCreateFlags::MUTABLE_FORMAT;
+        if spec.usage.contains(vk::ImageUsageFlags::STORAGE) {
+            flags |= vk::ImageCreateFlags::EXTENDED_USAGE;
+        }
+        create_info = create_info.flags(flags).push_next(info);
     }
     if ctx.queue_families.len() > 1 {
         create_info = create_info

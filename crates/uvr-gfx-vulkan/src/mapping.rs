@@ -45,6 +45,7 @@ bitflags! {
         const RAY_QUERY = 1 << 15;
         const MAINTENANCE5 = 1 << 16;
         const SAMPLER_MIRROR_CLAMP_TO_EDGE = 1 << 17;
+        const ROBUSTNESS2 = 1 << 18;
     }
 }
 
@@ -122,6 +123,7 @@ impl DeviceExtensionSet {
                 ash::khr::sampler_mirror_clamp_to_edge::NAME,
                 Self::SAMPLER_MIRROR_CLAMP_TO_EDGE,
             ),
+            (ash::ext::robustness2::NAME, Self::ROBUSTNESS2),
         ];
         for (name, flag) in pairs {
             if names.contains(name) {
@@ -178,6 +180,11 @@ bitflags! {
         const MAINTENANCE5 = 1 << 40;
         const SAMPLER_ANISOTROPY = 1 << 41;
         const SAMPLER_MIRROR_CLAMP_TO_EDGE = 1 << 42;
+        const ROBUST_BUFFER_ACCESS = 1 << 43;
+        const SHADER_IMAGE_GATHER_EXTENDED = 1 << 44;
+        const ROBUST_IMAGE_ACCESS = 1 << 45;
+        const ROBUST_BUFFER_ACCESS2 = 1 << 46;
+        const ROBUST_IMAGE_ACCESS2 = 1 << 47;
     }
 }
 

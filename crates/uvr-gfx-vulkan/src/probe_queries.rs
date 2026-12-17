@@ -76,6 +76,7 @@ pub fn query_extended_properties(
     }
 }
 
+#[derive(Default)]
 struct RawQueriedFeatures {
     core: vk::PhysicalDeviceFeatures,
     vk11: vk::PhysicalDeviceVulkan11Features<'static>,
@@ -92,6 +93,7 @@ struct RawQueriedFeatures {
     rt_pipe: vk::PhysicalDeviceRayTracingPipelineFeaturesKHR<'static>,
     rt_query: vk::PhysicalDeviceRayQueryFeaturesKHR<'static>,
     maintenance5: vk::PhysicalDeviceMaintenance5FeaturesKHR<'static>,
+    robustness2: vk::PhysicalDeviceRobustness2FeaturesEXT<'static>,
 }
 
 pub fn query_supported_features(
@@ -103,23 +105,7 @@ pub fn query_supported_features(
     let has_v12 = effective_version >= VK_API_1_2;
     let has_v13 = effective_version >= VK_API_1_3;
 
-    let mut raw = RawQueriedFeatures {
-        core: vk::PhysicalDeviceFeatures::default(),
-        vk11: vk::PhysicalDeviceVulkan11Features::default(),
-        vk12: vk::PhysicalDeviceVulkan12Features::default(),
-        vk13: vk::PhysicalDeviceVulkan13Features::default(),
-        gpl: vk::PhysicalDeviceGraphicsPipelineLibraryFeaturesEXT::default(),
-        shader_obj: vk::PhysicalDeviceShaderObjectFeaturesEXT::default(),
-        desc_buf: vk::PhysicalDeviceDescriptorBufferFeaturesEXT::default(),
-        eds3: vk::PhysicalDeviceExtendedDynamicState3FeaturesEXT::default(),
-        local_read: vk::PhysicalDeviceDynamicRenderingLocalReadFeaturesKHR::default(),
-        swapchain_m1: vk::PhysicalDeviceSwapchainMaintenance1FeaturesEXT::default(),
-        mesh: vk::PhysicalDeviceMeshShaderFeaturesEXT::default(),
-        accel_struct: vk::PhysicalDeviceAccelerationStructureFeaturesKHR::default(),
-        rt_pipe: vk::PhysicalDeviceRayTracingPipelineFeaturesKHR::default(),
-        rt_query: vk::PhysicalDeviceRayQueryFeaturesKHR::default(),
-        maintenance5: vk::PhysicalDeviceMaintenance5FeaturesKHR::default(),
-    };
+    let mut raw = RawQueriedFeatures::default();
 
     {
         let mut features2 = vk::PhysicalDeviceFeatures2::default();
@@ -146,6 +132,9 @@ pub fn query_supported_features(
         }
         if exts.contains(DeviceExtensionSet::MAINTENANCE5) {
             features2 = features2.push_next(&mut raw.maintenance5);
+        }
+        if exts.contains(DeviceExtensionSet::ROBUSTNESS2) {
+            features2 = features2.push_next(&mut raw.robustness2);
         }
         if exts.contains(DeviceExtensionSet::SWAPCHAIN_MAINTENANCE1) {
             features2 = features2.push_next(&mut raw.swapchain_m1);
@@ -220,6 +209,14 @@ fn collect_vk10_feature_mask(core: &vk::PhysicalDeviceFeatures) -> SupportedFeat
         (
             core.sampler_anisotropy == vk::TRUE,
             SupportedFeatureMask::SAMPLER_ANISOTROPY,
+        ),
+        (
+            core.robust_buffer_access == vk::TRUE,
+            SupportedFeatureMask::ROBUST_BUFFER_ACCESS,
+        ),
+        (
+            core.shader_image_gather_extended == vk::TRUE,
+            SupportedFeatureMask::SHADER_IMAGE_GATHER_EXTENDED,
         ),
     ];
     for (condition, flag) in entries {
@@ -317,6 +314,10 @@ fn collect_core_feature_mask(
             has_v13 && raw.vk13.compute_full_subgroups == vk::TRUE,
             SupportedFeatureMask::COMPUTE_FULL_SUBGROUPS,
         ),
+        (
+            has_v13 && raw.vk13.robust_image_access == vk::TRUE,
+            SupportedFeatureMask::ROBUST_IMAGE_ACCESS,
+        ),
     ];
     for (condition, flag) in entries {
         if condition {
@@ -378,6 +379,14 @@ fn collect_extension_feature_mask(raw: &RawQueriedFeatures) -> SupportedFeatureM
         (
             raw.maintenance5.maintenance5 == vk::TRUE,
             SupportedFeatureMask::MAINTENANCE5,
+        ),
+        (
+            raw.robustness2.robust_buffer_access2 == vk::TRUE,
+            SupportedFeatureMask::ROBUST_BUFFER_ACCESS2,
+        ),
+        (
+            raw.robustness2.robust_image_access2 == vk::TRUE,
+            SupportedFeatureMask::ROBUST_IMAGE_ACCESS2,
         ),
     ];
     for (condition, flag) in entries {

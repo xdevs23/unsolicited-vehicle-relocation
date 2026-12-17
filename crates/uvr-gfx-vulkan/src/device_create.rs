@@ -50,6 +50,113 @@ fn build_queue_create_infos(
     queue_infos
 }
 
+struct ExtensionFeatureChain {
+    gpl: vk::PhysicalDeviceGraphicsPipelineLibraryFeaturesEXT<'static>,
+    shader_obj: vk::PhysicalDeviceShaderObjectFeaturesEXT<'static>,
+    desc_buf: vk::PhysicalDeviceDescriptorBufferFeaturesEXT<'static>,
+    eds3: vk::PhysicalDeviceExtendedDynamicState3FeaturesEXT<'static>,
+    local_read: vk::PhysicalDeviceDynamicRenderingLocalReadFeaturesKHR<'static>,
+    swapchain_m1: vk::PhysicalDeviceSwapchainMaintenance1FeaturesEXT<'static>,
+    mesh: vk::PhysicalDeviceMeshShaderFeaturesEXT<'static>,
+    accel_struct: vk::PhysicalDeviceAccelerationStructureFeaturesKHR<'static>,
+    rt_pipe: vk::PhysicalDeviceRayTracingPipelineFeaturesKHR<'static>,
+    rt_query: vk::PhysicalDeviceRayQueryFeaturesKHR<'static>,
+    maintenance5: vk::PhysicalDeviceMaintenance5FeaturesKHR<'static>,
+    robustness2: vk::PhysicalDeviceRobustness2FeaturesEXT<'static>,
+}
+
+impl ExtensionFeatureChain {
+    fn build(
+        instance: &VulkanInstance,
+        physical_device: vk::PhysicalDevice,
+        ef: SupportedFeatureMask,
+    ) -> Self {
+        let eds3 = if ef.contains(SupportedFeatureMask::EXTENDED_DYNAMIC_STATE3) {
+            query_eds3_features(instance, physical_device)
+        } else {
+            vk::PhysicalDeviceExtendedDynamicState3FeaturesEXT::default()
+        };
+        Self {
+            gpl: vk::PhysicalDeviceGraphicsPipelineLibraryFeaturesEXT::default()
+                .graphics_pipeline_library(
+                    ef.contains(SupportedFeatureMask::GRAPHICS_PIPELINE_LIBRARY),
+                ),
+            shader_obj: vk::PhysicalDeviceShaderObjectFeaturesEXT::default()
+                .shader_object(ef.contains(SupportedFeatureMask::SHADER_OBJECT)),
+            desc_buf: vk::PhysicalDeviceDescriptorBufferFeaturesEXT::default()
+                .descriptor_buffer(ef.contains(SupportedFeatureMask::DESCRIPTOR_BUFFER)),
+            eds3,
+            local_read: vk::PhysicalDeviceDynamicRenderingLocalReadFeaturesKHR::default()
+                .dynamic_rendering_local_read(
+                    ef.contains(SupportedFeatureMask::DYNAMIC_RENDERING_LOCAL_READ),
+                ),
+            swapchain_m1: vk::PhysicalDeviceSwapchainMaintenance1FeaturesEXT::default()
+                .swapchain_maintenance1(ef.contains(SupportedFeatureMask::SWAPCHAIN_MAINTENANCE1)),
+            mesh: vk::PhysicalDeviceMeshShaderFeaturesEXT::default()
+                .mesh_shader(ef.contains(SupportedFeatureMask::MESH_SHADERS))
+                .task_shader(ef.contains(SupportedFeatureMask::TASK_SHADERS)),
+            accel_struct: vk::PhysicalDeviceAccelerationStructureFeaturesKHR::default()
+                .acceleration_structure(ef.contains(SupportedFeatureMask::ACCELERATION_STRUCTURE)),
+            rt_pipe: vk::PhysicalDeviceRayTracingPipelineFeaturesKHR::default()
+                .ray_tracing_pipeline(ef.contains(SupportedFeatureMask::RAY_TRACING_PIPELINE)),
+            rt_query: vk::PhysicalDeviceRayQueryFeaturesKHR::default()
+                .ray_query(ef.contains(SupportedFeatureMask::RAY_QUERY)),
+            maintenance5: vk::PhysicalDeviceMaintenance5FeaturesKHR::default()
+                .maintenance5(ef.contains(SupportedFeatureMask::MAINTENANCE5)),
+            robustness2: vk::PhysicalDeviceRobustness2FeaturesEXT::default()
+                .robust_buffer_access2(ef.contains(SupportedFeatureMask::ROBUST_BUFFER_ACCESS2))
+                .robust_image_access2(ef.contains(SupportedFeatureMask::ROBUST_IMAGE_ACCESS2)),
+        }
+    }
+
+    fn attach<'a>(
+        &'a mut self,
+        mut features2: vk::PhysicalDeviceFeatures2<'a>,
+        ef: SupportedFeatureMask,
+    ) -> vk::PhysicalDeviceFeatures2<'a> {
+        if ef.contains(SupportedFeatureMask::GRAPHICS_PIPELINE_LIBRARY) {
+            features2 = features2.push_next(&mut self.gpl);
+        }
+        if ef.contains(SupportedFeatureMask::SHADER_OBJECT) {
+            features2 = features2.push_next(&mut self.shader_obj);
+        }
+        if ef.contains(SupportedFeatureMask::DESCRIPTOR_BUFFER) {
+            features2 = features2.push_next(&mut self.desc_buf);
+        }
+        if ef.contains(SupportedFeatureMask::EXTENDED_DYNAMIC_STATE3) {
+            features2 = features2.push_next(&mut self.eds3);
+        }
+        if ef.contains(SupportedFeatureMask::DYNAMIC_RENDERING_LOCAL_READ) {
+            features2 = features2.push_next(&mut self.local_read);
+        }
+        if ef.contains(SupportedFeatureMask::SWAPCHAIN_MAINTENANCE1) {
+            features2 = features2.push_next(&mut self.swapchain_m1);
+        }
+        if ef.contains(SupportedFeatureMask::MESH_SHADERS) {
+            features2 = features2.push_next(&mut self.mesh);
+        }
+        if ef.contains(SupportedFeatureMask::ACCELERATION_STRUCTURE) {
+            features2 = features2.push_next(&mut self.accel_struct);
+        }
+        if ef.contains(SupportedFeatureMask::RAY_TRACING_PIPELINE) {
+            features2 = features2.push_next(&mut self.rt_pipe);
+        }
+        if ef.contains(SupportedFeatureMask::RAY_QUERY) {
+            features2 = features2.push_next(&mut self.rt_query);
+        }
+        if ef.contains(SupportedFeatureMask::MAINTENANCE5) {
+            features2 = features2.push_next(&mut self.maintenance5);
+        }
+        if ef.intersects(
+            SupportedFeatureMask::ROBUST_BUFFER_ACCESS2
+                | SupportedFeatureMask::ROBUST_IMAGE_ACCESS2,
+        ) {
+            features2 = features2.push_next(&mut self.robustness2);
+        }
+        features2
+    }
+}
+
 pub fn create_logical_device(
     instance: &VulkanInstance,
     probed: &ProbedDevice,
@@ -64,48 +171,11 @@ pub fn create_logical_device(
         .map(|name| name.as_ptr())
         .collect();
 
-    let ef = plan.enabled_features;
-    let enable_gpl = ef.contains(SupportedFeatureMask::GRAPHICS_PIPELINE_LIBRARY);
-    let enable_shader_object = ef.contains(SupportedFeatureMask::SHADER_OBJECT);
-    let enable_descriptor_buffer = ef.contains(SupportedFeatureMask::DESCRIPTOR_BUFFER);
-    let enable_eds3 = ef.contains(SupportedFeatureMask::EXTENDED_DYNAMIC_STATE3);
-    let enable_local_read = ef.contains(SupportedFeatureMask::DYNAMIC_RENDERING_LOCAL_READ);
-    let enable_swapchain_m1 = ef.contains(SupportedFeatureMask::SWAPCHAIN_MAINTENANCE1);
-    let enable_mesh = ef.contains(SupportedFeatureMask::MESH_SHADERS);
-    let enable_task = ef.contains(SupportedFeatureMask::TASK_SHADERS);
-    let enable_accel = ef.contains(SupportedFeatureMask::ACCELERATION_STRUCTURE);
-    let enable_rt_pipe = ef.contains(SupportedFeatureMask::RAY_TRACING_PIPELINE);
-    let enable_rt_query = ef.contains(SupportedFeatureMask::RAY_QUERY);
-    let enable_maintenance5 = ef.contains(SupportedFeatureMask::MAINTENANCE5);
-
     let mut vk11 = plan.vk11;
     let mut vk12 = plan.vk12;
     let mut vk13 = plan.vk13;
-    let mut gpl = vk::PhysicalDeviceGraphicsPipelineLibraryFeaturesEXT::default()
-        .graphics_pipeline_library(enable_gpl);
-    let mut shader_obj =
-        vk::PhysicalDeviceShaderObjectFeaturesEXT::default().shader_object(enable_shader_object);
-    let mut desc_buf = vk::PhysicalDeviceDescriptorBufferFeaturesEXT::default()
-        .descriptor_buffer(enable_descriptor_buffer);
-    let mut eds3 = if enable_eds3 {
-        query_eds3_features(instance, probed.physical_device)
-    } else {
-        vk::PhysicalDeviceExtendedDynamicState3FeaturesEXT::default()
-    };
-    let mut local_read = vk::PhysicalDeviceDynamicRenderingLocalReadFeaturesKHR::default()
-        .dynamic_rendering_local_read(enable_local_read);
-    let mut swapchain_m1 = vk::PhysicalDeviceSwapchainMaintenance1FeaturesEXT::default()
-        .swapchain_maintenance1(enable_swapchain_m1);
-    let mut mesh = vk::PhysicalDeviceMeshShaderFeaturesEXT::default()
-        .mesh_shader(enable_mesh)
-        .task_shader(enable_task);
-    let mut accel_struct = vk::PhysicalDeviceAccelerationStructureFeaturesKHR::default()
-        .acceleration_structure(enable_accel);
-    let mut rt_pipe = vk::PhysicalDeviceRayTracingPipelineFeaturesKHR::default()
-        .ray_tracing_pipeline(enable_rt_pipe);
-    let mut rt_query = vk::PhysicalDeviceRayQueryFeaturesKHR::default().ray_query(enable_rt_query);
-    let mut maintenance5 =
-        vk::PhysicalDeviceMaintenance5FeaturesKHR::default().maintenance5(enable_maintenance5);
+    let mut ext_chain =
+        ExtensionFeatureChain::build(instance, probed.physical_device, plan.enabled_features);
 
     let mut features2 = vk::PhysicalDeviceFeatures2::default()
         .features(plan.core_features)
@@ -114,39 +184,7 @@ pub fn create_logical_device(
     if plan.enable_v13 {
         features2 = features2.push_next(&mut vk13);
     }
-    if enable_gpl {
-        features2 = features2.push_next(&mut gpl);
-    }
-    if enable_shader_object {
-        features2 = features2.push_next(&mut shader_obj);
-    }
-    if enable_descriptor_buffer {
-        features2 = features2.push_next(&mut desc_buf);
-    }
-    if enable_eds3 {
-        features2 = features2.push_next(&mut eds3);
-    }
-    if enable_local_read {
-        features2 = features2.push_next(&mut local_read);
-    }
-    if enable_swapchain_m1 {
-        features2 = features2.push_next(&mut swapchain_m1);
-    }
-    if enable_mesh {
-        features2 = features2.push_next(&mut mesh);
-    }
-    if enable_accel {
-        features2 = features2.push_next(&mut accel_struct);
-    }
-    if enable_rt_pipe {
-        features2 = features2.push_next(&mut rt_pipe);
-    }
-    if enable_rt_query {
-        features2 = features2.push_next(&mut rt_query);
-    }
-    if enable_maintenance5 {
-        features2 = features2.push_next(&mut maintenance5);
-    }
+    features2 = ext_chain.attach(features2, plan.enabled_features);
 
     let create_info = vk::DeviceCreateInfo::default()
         .queue_create_infos(&queue_infos)

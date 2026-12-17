@@ -104,3 +104,79 @@ fn enables_mirror_clamp_extension_only_when_core_feature_absent() {
             .contains(&ash::khr::sampler_mirror_clamp_to_edge::NAME)
     );
 }
+
+#[test]
+fn enables_robustness_and_image_gather_extended_when_supported() {
+    let full = resolve_device_plan(
+        InstanceExtensionSet::empty(),
+        DeviceExtensionSet::ROBUSTNESS2,
+        SupportedFeatureMask::ROBUST_BUFFER_ACCESS
+            | SupportedFeatureMask::SHADER_IMAGE_GATHER_EXTENDED
+            | SupportedFeatureMask::ROBUST_IMAGE_ACCESS
+            | SupportedFeatureMask::ROBUST_BUFFER_ACCESS2
+            | SupportedFeatureMask::ROBUST_IMAGE_ACCESS2,
+        VK_API_1_3,
+        false,
+    );
+    assert_eq!(full.core_features.robust_buffer_access, ash::vk::TRUE);
+    assert_eq!(
+        full.core_features.shader_image_gather_extended,
+        ash::vk::TRUE
+    );
+    assert_eq!(full.vk13.robust_image_access, ash::vk::TRUE);
+    assert!(
+        full.enabled_extensions
+            .contains(DeviceExtensionSet::ROBUSTNESS2)
+    );
+    assert!(full.extension_names.contains(&ash::ext::robustness2::NAME));
+    assert!(
+        full.enabled_features
+            .contains(SupportedFeatureMask::ROBUST_BUFFER_ACCESS2)
+    );
+    assert!(
+        full.enabled_features
+            .contains(SupportedFeatureMask::ROBUST_IMAGE_ACCESS2)
+    );
+
+    let no_core_rob_buf = resolve_device_plan(
+        InstanceExtensionSet::empty(),
+        DeviceExtensionSet::ROBUSTNESS2,
+        SupportedFeatureMask::ROBUST_BUFFER_ACCESS2 | SupportedFeatureMask::ROBUST_IMAGE_ACCESS,
+        VK_API_1_2,
+        false,
+    );
+    assert_eq!(no_core_rob_buf.vk13.robust_image_access, ash::vk::FALSE);
+    assert!(
+        !no_core_rob_buf
+            .enabled_extensions
+            .contains(DeviceExtensionSet::ROBUSTNESS2)
+    );
+    assert!(
+        !no_core_rob_buf
+            .enabled_features
+            .contains(SupportedFeatureMask::ROBUST_BUFFER_ACCESS2)
+    );
+
+    let img2_only = resolve_device_plan(
+        InstanceExtensionSet::empty(),
+        DeviceExtensionSet::ROBUSTNESS2,
+        SupportedFeatureMask::ROBUST_IMAGE_ACCESS2,
+        VK_API_1_2,
+        false,
+    );
+    assert!(
+        img2_only
+            .enabled_extensions
+            .contains(DeviceExtensionSet::ROBUSTNESS2)
+    );
+    assert!(
+        !img2_only
+            .enabled_features
+            .contains(SupportedFeatureMask::ROBUST_BUFFER_ACCESS2)
+    );
+    assert!(
+        img2_only
+            .enabled_features
+            .contains(SupportedFeatureMask::ROBUST_IMAGE_ACCESS2)
+    );
+}
