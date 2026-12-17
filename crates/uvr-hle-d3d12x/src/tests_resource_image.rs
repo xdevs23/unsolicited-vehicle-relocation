@@ -17,7 +17,7 @@ use crate::abi::{
 };
 use crate::error::HRESULT_S_OK;
 use crate::guids::IID_ID3D12DEVICE;
-use crate::resource_image::{image_desc_from_d3d12, images_can_alias_with_dsv};
+use crate::resource_image::{ImageUsageHints, image_desc_from_d3d12, images_can_alias_with_dsv};
 use crate::tests::mock_gfx::{MockGpuState, MockGraphicsBackend};
 use crate::tests::{create_com_obj, create_device_with_iid, make_proxy, ptr_u64};
 
@@ -138,7 +138,12 @@ fn resource_gpu_buffer(module: &D3D12XModule, handle: u64) -> Option<BufferHandl
 }
 
 fn expect_image_desc(format: u32, flags: u32, rtv: bool, dsv: bool) -> uvr_gfx_core::ImageDesc {
-    let Some(desc) = image_desc_from_d3d12(&tex2d_desc(format, flags), rtv, dsv) else {
+    let hints = ImageUsageHints {
+        rtv,
+        dsv,
+        uav: false,
+    };
+    let Some(desc) = image_desc_from_d3d12(&tex2d_desc(format, flags), hints) else {
         panic!("expected valid image desc for format {format}");
     };
     desc

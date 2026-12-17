@@ -110,13 +110,17 @@ pub(crate) fn collect_table_descriptors(
     entries
 }
 
-struct WrittenBindings {
+struct WriteCollector {
+    writes: Vec<DescriptorBindingWrite>,
     low_bits: [u64; 4],
 }
 
-impl WrittenBindings {
-    const fn new() -> Self {
-        Self { low_bits: [0; 4] }
+impl WriteCollector {
+    fn with_capacity(cap: usize) -> Self {
+        Self {
+            writes: Vec::with_capacity(cap),
+            low_bits: [0; 4],
+        }
     }
 
     fn bit_slot(set: u32, binding: u32) -> Option<(usize, u64)> {
@@ -124,36 +128,35 @@ impl WrittenBindings {
         (set_idx < 4 && binding < 64).then_some((set_idx, 1u64 << binding))
     }
 
-    fn contains(&self, writes: &[DescriptorBindingWrite], set: u32, binding: u32) -> bool {
+    fn contains(&self, set: u32, binding: u32) -> bool {
         Self::bit_slot(set, binding).map_or_else(
-            || writes.iter().any(|w| w.set == set && w.binding == binding),
+            || {
+                self.writes
+                    .iter()
+                    .any(|w| w.set == set && w.binding == binding)
+            },
             |(idx, bit)| (self.low_bits[idx] & bit) != 0,
         )
     }
 
-    fn insert(&mut self, writes: &[DescriptorBindingWrite], set: u32, binding: u32) -> bool {
-        if let Some((idx, bit)) = Self::bit_slot(set, binding) {
-            let fresh = (self.low_bits[idx] & bit) == 0;
+    fn push(&mut self, set: u32, binding: u32, resource: DescriptorResourceRef) {
+        let fresh = if let Some((idx, bit)) = Self::bit_slot(set, binding) {
+            let is_new = (self.low_bits[idx] & bit) == 0;
             self.low_bits[idx] |= bit;
-            return fresh;
+            is_new
+        } else {
+            !self
+                .writes
+                .iter()
+                .any(|w| w.set == set && w.binding == binding)
+        };
+        if fresh {
+            self.writes.push(DescriptorBindingWrite {
+                set,
+                binding,
+                resource,
+            });
         }
-        !writes.iter().any(|w| w.set == set && w.binding == binding)
-    }
-}
-
-fn push_unique_write(
-    writes: &mut Vec<DescriptorBindingWrite>,
-    written: &mut WrittenBindings,
-    set: u32,
-    binding: u32,
-    resource: DescriptorResourceRef,
-) {
-    if written.insert(writes, set, binding) {
-        writes.push(DescriptorBindingWrite {
-            set,
-            binding,
-            resource,
-        });
     }
 }
 
@@ -168,8 +171,7 @@ struct SamplerScanConfig<'a> {
 
 fn scan_sampler_slots_into(
     cfg: &SamplerScanConfig<'_>,
-    writes: &mut Vec<DescriptorBindingWrite>,
-    written: &mut WrittenBindings,
+    out: &mut WriteCollector,
     mut max_visited: Option<&mut u32>,
 ) {
     let inc = u64::from(descriptor_increment_size(
@@ -183,7 +185,7 @@ fn scan_sampler_slots_into(
         return;
     }
     for slot_idx in 0..cfg.scan_slots {
-        if !cfg.stop_on_empty && written.contains(writes, 2, slot_idx) {
+        if !cfg.stop_on_empty && out.contains(2, slot_idx) {
             if let Some(visited) = max_visited.as_deref_mut() {
                 *visited = slot_idx.saturating_add(1);
             }
@@ -211,13 +213,7 @@ fn scan_sampler_slots_into(
                 if let Some(visited) = max_visited.as_deref_mut() {
                     *visited = slot_idx.saturating_add(1);
                 }
-                push_unique_write(
-                    writes,
-                    written,
-                    2,
-                    slot_idx,
-                    DescriptorResourceRef::Sampler(desc),
-                );
+                out.push(2, slot_idx, DescriptorResourceRef::Sampler(desc));
             }
             Some(SamplerSlotState::Null) => {
                 if let Some(visited) = max_visited.as_deref_mut() {
@@ -239,8 +235,7 @@ fn append_table_samplers(
     base_gpu_handle: u64,
     live_guest_mem: bool,
     slot_limit: Option<u32>,
-    writes: &mut Vec<DescriptorBindingWrite>,
-    written: &mut WrittenBindings,
+    out: &mut WriteCollector,
 ) -> Option<u32> {
     let dev = tables.devices.get(&dev_handle)?;
     let (heap, base_cpu, remaining_slots, _) = find_table_heap(
@@ -260,8 +255,7 @@ fn append_table_samplers(
             live_guest_mem,
             stop_on_empty: slot_limit.is_none(),
         },
-        writes,
-        written,
+        out,
         Some(&mut visited),
     );
     Some(visited)
@@ -273,8 +267,7 @@ fn append_bound_sampler_heap(
     heap_handle: u64,
     live_guest_mem: bool,
     slot_limit: Option<u32>,
-    writes: &mut Vec<DescriptorBindingWrite>,
-    written: &mut WrittenBindings,
+    out: &mut WriteCollector,
 ) {
     let Some(dev) = tables.devices.get(&dev_handle) else {
         return;
@@ -301,8 +294,7 @@ fn append_bound_sampler_heap(
             live_guest_mem,
             stop_on_empty: false,
         },
-        writes,
-        written,
+        out,
         None,
     );
 }
@@ -353,30 +345,29 @@ fn resolve_descriptor_resource(
 }
 
 fn append_sampler_writes(
-    writes: &mut Vec<DescriptorBindingWrite>,
-    written: &mut WrittenBindings,
+    out: &mut WriteCollector,
     samplers: impl IntoIterator<Item = (u32, SamplerDesc)>,
 ) {
     for (binding, sampler) in samplers {
-        push_unique_write(
-            writes,
-            written,
-            2,
-            binding,
-            DescriptorResourceRef::Sampler(sampler),
-        );
+        out.push(2, binding, DescriptorResourceRef::Sampler(sampler));
     }
+}
+
+#[derive(Clone, Copy)]
+enum RootViewPass {
+    Resource,
+    RawUma,
 }
 
 fn append_root_view_writes(
     ctx: DrawTranslateCtx<'_>,
     root_views: &[BoundRootView],
-    writes: &mut Vec<DescriptorBindingWrite>,
-    written: &mut WrittenBindings,
+    pass: RootViewPass,
+    out: &mut WriteCollector,
 ) {
     for view in root_views {
-        let resolved = match view.source {
-            RootViewSource::Resource { handle, offset } => {
+        let resolved = match (pass, view.source) {
+            (RootViewPass::Resource, RootViewSource::Resource { handle, offset }) => {
                 ctx.tables.resources.get(&handle).and_then(|res| {
                     if let Some(buffer) = res.gpu_buffer {
                         Some((
@@ -389,13 +380,14 @@ fn append_root_view_writes(
                     }
                 })
             }
-            RootViewSource::RawUma { gpu_va } => ctx
+            (RootViewPass::RawUma, RootViewSource::RawUma { gpu_va }) => ctx
                 .uma_staging
                 .and_then(|s| s.resolve_root_view(gpu_va))
                 .map(|(buffer, offset, range)| (0, buf_ref(buffer, offset, range))),
+            _ => None,
         };
         if let Some((set, resource)) = resolved {
-            push_unique_write(writes, written, set, view.param_index, resource);
+            out.push(set, view.param_index, resource);
         }
     }
 }
@@ -408,9 +400,8 @@ pub(crate) fn build_descriptor_writes(
     bound_sampler_heap: Option<u64>,
     slot_limit: Option<u32>,
 ) -> Vec<DescriptorBindingWrite> {
-    let mut writes = Vec::with_capacity(root_views.len() + root_tables.len());
-    let mut written = WrittenBindings::new();
-    append_root_view_writes(ctx, root_views, &mut writes, &mut written);
+    let mut out = WriteCollector::with_capacity(root_views.len() + root_tables.len());
+    append_root_view_writes(ctx, root_views, RootViewPass::Resource, &mut out);
 
     let mut slot0_aliases: Vec<(u32, u32, DescriptorResourceRef)> = Vec::new();
     let mut has_explicit_sampler_table = false;
@@ -436,7 +427,7 @@ pub(crate) fn build_descriptor_writes(
                 else {
                     continue;
                 };
-                push_unique_write(&mut writes, &mut written, set, slot_idx, resource);
+                out.push(set, slot_idx, resource);
                 if slot_idx == 0 && allow_param_alias && param_idx != 0 {
                     slot0_aliases.push((set, param_idx, resource));
                 }
@@ -449,24 +440,20 @@ pub(crate) fn build_descriptor_writes(
             base_gpu_handle,
             ctx.live_guest_mem,
             slot_limit,
-            &mut writes,
-            &mut written,
+            &mut out,
         ) {
             has_explicit_sampler_table = true;
             max_table_sampler_slots = max_table_sampler_slots.max(visited);
         }
     }
     for (set, param_idx, resource) in slot0_aliases {
-        push_unique_write(&mut writes, &mut written, set, param_idx, resource);
+        out.push(set, param_idx, resource);
     }
+    append_root_view_writes(ctx, root_views, RootViewPass::RawUma, &mut out);
     if let Some(rs_handle) = root_signature
         && let Some(rs) = ctx.tables.root_signatures.get(&rs_handle)
     {
-        append_sampler_writes(
-            &mut writes,
-            &mut written,
-            rs.static_samplers.iter().copied(),
-        );
+        append_sampler_writes(&mut out, rs.static_samplers.iter().copied());
     }
     if let Some(heap_handle) = bound_sampler_heap {
         let bound_heap_limit = match slot_limit {
@@ -480,9 +467,8 @@ pub(crate) fn build_descriptor_writes(
             heap_handle,
             ctx.live_guest_mem,
             bound_heap_limit,
-            &mut writes,
-            &mut written,
+            &mut out,
         );
     }
-    writes
+    out.writes
 }

@@ -175,7 +175,7 @@ pub fn invoke_device(
         128 => create_placed_resource(inner, handle, args, 8),
         129 => create_reserved_resource(inner, handle, args, 7),
         133 => create_placed_resource_x(inner, handle, args),
-        _ => log_trap_slot(inner, "ID3D12Device", slot),
+        _ => log_trap_slot(inner, "ID3D12Device", slot, args),
     };
     ComInvokeOutcome::Completed(outcome)
 }

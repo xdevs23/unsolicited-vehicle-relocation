@@ -146,7 +146,7 @@ pub fn invoke_command_list(
         18..=19 | 28..=31 | 49 | 53..=62 | 64..=65 | 67..=82 | 85 | 126 | 131..=132 | 142 | 146 => {
             com_ok(HRESULT_S_OK)
         }
-        _ => log_trap_slot(inner, "ID3D12GraphicsCommandList", slot),
+        _ => log_trap_slot(inner, "ID3D12GraphicsCommandList", slot, args),
     }
 }
 

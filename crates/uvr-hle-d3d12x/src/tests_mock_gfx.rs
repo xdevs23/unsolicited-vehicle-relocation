@@ -34,6 +34,7 @@ pub struct MockGpuState {
     pub created_images: usize,
     pub destroyed_images: usize,
     pub created_image_usages: Vec<(ImageHandle, ImageUsageFlags)>,
+    pub created_image_formats: Vec<(ImageHandle, PixelFormat)>,
     pub fail_next_alloc_oom: u32,
     pub presented_images: Vec<ImageHandle>,
     pub open_requests: Vec<bool>,
@@ -205,6 +206,7 @@ impl GraphicsDevice for MockGraphicsDevice {
         let id = NonZeroU64::new(guard.next_img).ok_or(GfxError::HandleSpaceExhausted)?;
         let handle = ImageHandle::new(id);
         guard.created_image_usages.push((handle, desc.usage));
+        guard.created_image_formats.push((handle, desc.format));
         Ok(handle)
     }
 

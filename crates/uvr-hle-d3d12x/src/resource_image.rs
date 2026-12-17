@@ -17,8 +17,19 @@ use crate::abi::{
     D3D12HeapProperties, D3D12ResourceDesc, effective_mip_levels,
 };
 use crate::pso_enums::decode_dxgi_format;
-use crate::state::{D3D12XInner, DeviceState, ObjectTables, ResourceState};
-use crate::uma_image_sync::mark_cpu_dirty_image;
+use crate::state::{D3D12XInner, DeviceState, ObjectTables, ResourceBackingFlags};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ImageCommitOutcome {
+    Done { discard: Option<ImageHandle> },
+    Retry { discard: ImageHandle },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MaterializeStep {
+    Done,
+    Retry,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum BackingCreateOutcome<T> {
@@ -48,91 +59,50 @@ const fn is_permanent_backing_error(err: &GfxError) -> bool {
     )
 }
 
-#[must_use]
-pub(crate) fn resource_needs_image_upgrade(res: &ResourceState) -> bool {
-    if res.gpu_image.is_none() || res.desc.dimension == D3D12_RESOURCE_DIMENSION_BUFFER {
-        return false;
-    }
-    let used_as_rtv = res.backing_flags.used_as_rtv();
-    let used_as_dsv = res.backing_flags.used_as_dsv();
-    if !used_as_rtv && !used_as_dsv {
-        return false;
-    }
-    image_desc_from_d3d12(&res.desc, used_as_rtv, used_as_dsv)
-        .is_some_and(|required| !res.gpu_image_usage.contains(required.usage))
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct ImageUsageHints {
+    pub rtv: bool,
+    pub dsv: bool,
+    pub uav: bool,
 }
 
-pub(crate) fn commit_image_upgrade(
-    tables: &mut ObjectTables,
-    resource_handle: u64,
-    device_handle: u64,
-    old_image: ImageHandle,
-    required_usage: ImageUsageFlags,
-    created: BackingCreateOutcome<(ImageHandle, ImageUsageFlags)>,
-) -> Option<ImageHandle> {
-    let (new_img, new_usage) = match created {
-        BackingCreateOutcome::Created(pair) => pair,
-        BackingCreateOutcome::PermanentFailure => {
-            if let Some(res) = tables.resources.get_mut(&resource_handle) {
-                res.backing_flags.set_backing_failed();
-            }
-            return None;
-        }
-        BackingCreateOutcome::TransientFailure => return None,
-    };
-    let still_needs_upgrade = tables.resources.get(&resource_handle).is_some_and(|res| {
-        res.gpu_image == Some(old_image) && !res.gpu_image_usage.contains(required_usage)
-    });
-    if !still_needs_upgrade {
-        return Some(new_img);
-    }
-
-    let alias_handles: Vec<u64> = tables
-        .resources
-        .iter()
-        .filter_map(|(&res_h, r)| {
-            (r.device_handle == device_handle && r.gpu_image == Some(old_image)).then_some(res_h)
-        })
-        .collect();
-    if alias_handles.is_empty() {
-        return Some(new_img);
-    }
-
-    let mut need_cpu_dirty = false;
-    for &res_h in &alias_handles {
-        if let Some(res) = tables.resources.get_mut(&res_h) {
-            res.gpu_image = Some(new_img);
-            res.gpu_image_usage = new_usage;
-            if res.backing_flags.take_pending_cpu_image_dirty() || res.is_uma_backed {
-                need_cpu_dirty = true;
-            }
+impl ImageUsageHints {
+    #[must_use]
+    pub(crate) const fn from_resource(
+        desc: &D3D12ResourceDesc,
+        flags: ResourceBackingFlags,
+    ) -> Self {
+        Self {
+            rtv: flags.used_as_rtv() || (desc.flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) != 0,
+            dsv: flags.used_as_dsv() || (desc.flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) != 0,
+            uav: (desc.flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) != 0,
         }
     }
 
-    let mut destroy_old = None;
-    if let Some(dev) = tables.devices.get_mut(&device_handle) {
-        if dev
-            .image_sync
-            .get(&old_image)
-            .is_some_and(|s| s.cpu_image_dirty || s.last_uma_image_digest.is_some())
-        {
-            need_cpu_dirty = true;
-        }
-        dev.image_refcounts.extend([(new_img, alias_handles.len())]);
-        for _ in 0..alias_handles.len() {
-            if release_image_ref(dev, old_image) {
-                destroy_old = Some(old_image);
-            }
+    #[must_use]
+    pub(crate) const fn union(self, other: Self) -> Self {
+        Self {
+            rtv: self.rtv || other.rtv,
+            dsv: self.dsv || other.dsv,
+            uav: self.uav || other.uav,
         }
     }
-    if need_cpu_dirty {
-        mark_cpu_dirty_image(tables, device_handle, new_img);
-    }
-    destroy_old
 }
 
 const fn is_depth_pixel_format(format: PixelFormat) -> bool {
     format.is_depth_stencil()
+}
+
+const fn is_srgb_format(format: PixelFormat) -> bool {
+    matches!(
+        format,
+        PixelFormat::Rgba8UnormSrgb
+            | PixelFormat::Bgra8UnormSrgb
+            | PixelFormat::Bc1UnormSrgb
+            | PixelFormat::Bc2UnormSrgb
+            | PixelFormat::Bc3UnormSrgb
+            | PixelFormat::Bc7UnormSrgb
+    )
 }
 
 const fn matching_typeless_depth_format(raw: u32) -> Option<PixelFormat> {
@@ -222,38 +192,70 @@ pub(crate) fn find_and_retain_aliased_buffer(
     Some(existing)
 }
 
-pub(crate) fn find_and_retain_aliased_image(
-    tables: &mut ObjectTables,
+#[must_use]
+pub(crate) fn find_compatible_materialized_image(
+    tables: &ObjectTables,
     device_handle: u64,
     exclude_handle: u64,
     gpu_va: u64,
     desc: &D3D12ResourceDesc,
     used_as_dsv: bool,
-    required_usage: ImageUsageFlags,
 ) -> Option<(ImageHandle, ImageUsageFlags)> {
-    let (existing, existing_usage) = tables
+    tables
         .resources
         .iter()
         .filter_map(|(&res_h, r)| {
             (res_h != exclude_handle
                 && r.device_handle == device_handle
-                && r.is_placed
                 && r.gpu_va == gpu_va
                 && images_can_alias_with_dsv(
                     &r.desc,
                     r.backing_flags.used_as_dsv(),
                     desc,
                     used_as_dsv,
-                )
-                && r.gpu_image_usage.contains(required_usage))
+                ))
             .then_some((res_h, r.gpu_image?, r.gpu_image_usage))
         })
         .min_by_key(|&(res_h, _, _)| res_h)
-        .map(|(_, img, usage)| (img, usage))?;
+        .map(|(_, img, usage)| (img, usage))
+}
+
+#[must_use]
+pub(crate) fn retain_image_ref(
+    tables: &mut ObjectTables,
+    device_handle: u64,
+    img: ImageHandle,
+) -> Option<ImageHandle> {
     let dev = tables.devices.get_mut(&device_handle)?;
-    let count = dev.image_refcounts.entry(existing).or_insert(1);
+    let count = dev.image_refcounts.entry(img).or_insert(1);
     *count = count.saturating_add(1);
-    Some((existing, existing_usage))
+    Some(img)
+}
+
+#[must_use]
+pub(crate) fn sibling_image_usage_flags(
+    tables: &ObjectTables,
+    device_handle: u64,
+    exclude_handle: u64,
+    gpu_va: u64,
+    desc: &D3D12ResourceDesc,
+    used_as_dsv: bool,
+) -> ImageUsageHints {
+    let mut hints = ImageUsageHints::default();
+    if gpu_va == 0 {
+        return hints;
+    }
+    for (&res_h, r) in &tables.resources {
+        if res_h == exclude_handle
+            || r.device_handle != device_handle
+            || r.gpu_va != gpu_va
+            || !images_can_alias_with_dsv(&r.desc, r.backing_flags.used_as_dsv(), desc, used_as_dsv)
+        {
+            continue;
+        }
+        hints = hints.union(ImageUsageHints::from_resource(&r.desc, r.backing_flags));
+    }
+    hints
 }
 
 #[must_use]
@@ -293,8 +295,7 @@ pub(crate) fn release_image_ref(dev: &mut DeviceState, img: ImageHandle) -> bool
 #[must_use]
 pub(crate) fn image_desc_from_d3d12(
     desc: &D3D12ResourceDesc,
-    used_as_rtv: bool,
-    used_as_dsv: bool,
+    hints: ImageUsageHints,
 ) -> Option<ImageDesc> {
     let dimension = match desc.dimension {
         D3D12_RESOURCE_DIMENSION_TEXTURE1D => ImageDimension::Tex1D,
@@ -306,19 +307,24 @@ pub(crate) fn image_desc_from_d3d12(
     let height = NonZeroU32::new(desc.height.max(1))?;
     let depth_or_layers = NonZeroU32::new(u32::from(desc.depth_or_array_size.max(1)))?;
     let mip_levels = NonZeroU32::new(effective_mip_levels(desc))?;
-    let format = decode_resource_format(desc, used_as_dsv);
+    let mut format = decode_resource_format(desc, hints.dsv);
     let sample_count = NonZeroU32::new(desc.sample_desc.count.max(1))?;
 
     let mut usage =
         ImageUsageFlags::TRANSFER_SRC | ImageUsageFlags::TRANSFER_DST | ImageUsageFlags::SAMPLED;
     let is_depth = is_depth_pixel_format(format);
-    if (desc.flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) != 0 || is_depth || used_as_dsv {
+    if (desc.flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) != 0 || is_depth || hints.dsv {
         usage |= ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT;
-    } else if (desc.flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) != 0 || used_as_rtv {
+    } else if (desc.flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) != 0 || hints.rtv {
         usage |= ImageUsageFlags::COLOR_ATTACHMENT;
     }
-    if (desc.flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) != 0 {
+    if (desc.flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) != 0 || hints.uav {
         usage |= ImageUsageFlags::STORAGE;
+        if is_srgb_format(format)
+            && let Some(unorm) = format.srgb_unorm_sibling()
+        {
+            format = unorm;
+        }
     }
 
     Some(ImageDesc {
@@ -373,13 +379,12 @@ pub(crate) fn create_backing_gpu_image(
     inner: &D3D12XInner,
     gpu_device: Option<&Arc<dyn GraphicsDevice>>,
     desc: &D3D12ResourceDesc,
-    used_as_rtv: bool,
-    used_as_dsv: bool,
+    hints: ImageUsageHints,
 ) -> BackingCreateOutcome<(ImageHandle, ImageUsageFlags)> {
     let Some(dev) = gpu_device else {
         return BackingCreateOutcome::TransientFailure;
     };
-    let Some(img_desc) = image_desc_from_d3d12(desc, used_as_rtv, used_as_dsv) else {
+    let Some(img_desc) = image_desc_from_d3d12(desc, hints) else {
         return BackingCreateOutcome::PermanentFailure;
     };
     match dev.create_image(&img_desc) {

@@ -2,7 +2,7 @@
 
 use crate::error::D3D12XError;
 use crate::queue_ops_descriptors::collect_table_descriptors;
-use crate::resource_image::resource_needs_image_upgrade;
+use crate::resource_image_upgrade::resource_needs_image_upgrade;
 use crate::resource_materialize::{ensure_resource_backing_gpu, mark_resource_attachment_usage};
 use crate::state::{
     BoundIndexBuffer, BufferSource, CbvSrvUavDescriptor, D3D12XInner, ObjectTables, RecordedCmdOp,

@@ -35,7 +35,7 @@ fn make_guest_buffer(bytes: &[u8]) -> GuestBuffer {
     buf
 }
 
-fn create_queue_alloc_cmd(
+pub(crate) fn create_queue_alloc_cmd(
     module: &D3D12XModule,
     dev: CreatedComObject,
     pso: Option<CreatedComObject>,
@@ -68,7 +68,7 @@ fn create_queue_alloc_cmd(
     (q, alloc, cmd)
 }
 
-fn create_heap(
+pub(crate) fn create_heap(
     module: &D3D12XModule,
     dev: CreatedComObject,
     heap_type: u32,
@@ -97,14 +97,14 @@ fn create_heap(
     (obj, cpu, gpu)
 }
 
-fn execute_cmd(module: &D3D12XModule, queue: CreatedComObject, cmd: CreatedComObject) {
+pub(crate) fn execute_cmd(module: &D3D12XModule, queue: CreatedComObject, cmd: CreatedComObject) {
     ok_slot(module, cmd, 9, &[]);
     let cmd_p = make_proxy(ComInterfaceId::D3D12GraphicsCommandList, cmd.handle);
     let lists = [ptr_u64(&raw const cmd_p)];
     ok_slot(module, queue, 10, &[1, ptr_u64(lists.as_ptr())]);
 }
 
-fn resource_gpu_image(
+pub(crate) fn resource_gpu_image(
     module: &D3D12XModule,
     res_handle: u64,
 ) -> Option<(ImageHandle, ImageUsageFlags)> {

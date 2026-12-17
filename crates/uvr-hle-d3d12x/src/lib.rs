@@ -64,6 +64,8 @@ mod resource_com;
 #[forbid(unsafe_code)]
 mod resource_image;
 #[forbid(unsafe_code)]
+mod resource_image_upgrade;
+#[forbid(unsafe_code)]
 mod resource_materialize;
 #[forbid(unsafe_code)]
 mod resource_materialize_ops;
@@ -92,6 +94,12 @@ mod tests;
 #[cfg(test)]
 #[forbid(unsafe_code)]
 mod tests_clear_copy_aliasing;
+#[cfg(test)]
+#[forbid(unsafe_code)]
+mod tests_image_aliasing_and_upgrade;
+#[cfg(test)]
+#[forbid(unsafe_code)]
+mod tests_image_upgrade_hardening;
 #[cfg(test)]
 #[forbid(unsafe_code)]
 mod tests_om_state;

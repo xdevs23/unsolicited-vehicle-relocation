@@ -24,6 +24,7 @@ pub struct D3D12XInner {
     failed_resolutions: Mutex<HashSet<(ContentDigest, DrawVariantKey)>>,
     failed_image_formats: Mutex<HashSet<u32>>,
     unreadable_root_view_vas: Mutex<HashSet<u64>>,
+    logged_trap_slots: Mutex<HashSet<(&'static str, u16)>>,
     carrier_host: Mutex<Option<Arc<dyn CarrierHost>>>,
     surface_layout_calculator: OnceLock<Arc<dyn SurfaceLayoutCalculator>>,
     page_store: OnceLock<Arc<dyn PhysicalPageStore>>,
@@ -45,6 +46,7 @@ impl D3D12XInner {
             failed_resolutions: Mutex::new(HashSet::new()),
             failed_image_formats: Mutex::new(HashSet::new()),
             unreadable_root_view_vas: Mutex::new(HashSet::new()),
+            logged_trap_slots: Mutex::new(HashSet::new()),
             carrier_host: Mutex::new(None),
             surface_layout_calculator: OnceLock::new(),
             page_store: OnceLock::new(),
@@ -95,6 +97,13 @@ impl D3D12XInner {
         self.unreadable_root_view_vas
             .lock()
             .is_ok_and(|mut seen| seen.insert(gpu_va))
+    }
+
+    #[must_use]
+    pub fn should_log_trap_slot(&self, iface_name: &'static str, slot: u16) -> bool {
+        self.logged_trap_slots
+            .lock()
+            .is_ok_and(|mut seen| seen.insert((iface_name, slot)))
     }
 
     pub fn attach_pipeline_resolver_factory(&self, factory: Arc<dyn PipelineResolverFactory>) {

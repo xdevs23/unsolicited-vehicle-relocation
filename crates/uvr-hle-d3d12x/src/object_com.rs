@@ -242,7 +242,18 @@ fn handle_get_device(inner: &D3D12XInner, device_handle: u64, args: &[u64]) -> C
     )
 }
 
-pub fn log_trap_slot(inner: &D3D12XInner, iface_name: &str, slot: u16) -> ComCallOutcome {
+pub fn log_trap_slot(
+    inner: &D3D12XInner,
+    iface_name: &'static str,
+    slot: u16,
+    args: &[u64],
+) -> ComCallOutcome {
+    if inner.should_log_trap_slot(iface_name, slot) {
+        eprintln!(
+            "uvr-hle-d3d12x: trap {iface_name}::slot_{slot} argc={} args={args:#x?}",
+            args.len()
+        );
+    }
     if inner.metrics_enabled() {
         let sym = format!("{iface_name}::slot_{slot}");
         inner.record_missing_api(MissingApiEvent {

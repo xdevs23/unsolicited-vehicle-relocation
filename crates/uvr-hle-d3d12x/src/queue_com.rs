@@ -62,7 +62,7 @@ pub fn invoke_command_queue(
         20 => queue_get_desc(inner, handle, args),
         31 => queue_copy_page_mappings_batch_x(inner, handle, args),
         32 => queue_present_x(inner, handle, args),
-        _ => log_trap_slot(inner, "ID3D12CommandQueue", slot),
+        _ => log_trap_slot(inner, "ID3D12CommandQueue", slot, args),
     }
 }
 
