@@ -30,9 +30,14 @@ impl Emitter<'_> {
             .builder
             .group_non_uniform_shuffle(res_ty, None, scope, val.hi(), lane_mod)
             .map_err(|_| self.err(EmissionErrorKind::BuilderFailed))?;
+        let zero = self.types.const_u32(&mut self.builder, 0);
+        let hi_bit = self
+            .builder
+            .bitwise_and(u32_ty, None, lane_idx, w32_lanes)
+            .map_err(|_| self.err(EmissionErrorKind::BuilderFailed))?;
         let is_hi = self
             .builder
-            .u_greater_than_equal(bool_ty, None, lane_idx, w32_lanes)
+            .i_not_equal(bool_ty, None, hi_bit, zero)
             .map_err(|_| self.err(EmissionErrorKind::BuilderFailed))?;
         self.builder
             .select(res_ty, None, is_hi, from_hi, from_lo)

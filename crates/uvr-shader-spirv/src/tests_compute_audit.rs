@@ -22,14 +22,26 @@ pub(super) fn fixed_binding(set: u32, binding: u32, kind: ResourceKind) -> Resou
 }
 
 pub(super) fn validate_spirv(words: &[u32]) {
-    let Ok(mut child) = Command::new("spirv-val")
+    let explicit_bin = std::env::var_os("SPIRV_VAL_BIN");
+    let program = explicit_bin
+        .as_deref()
+        .unwrap_or_else(|| std::ffi::OsStr::new("spirv-val"));
+    let mut child = match Command::new(program)
         .args(["--target-env", "vulkan1.2", "-"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-    else {
-        return;
+    {
+        Ok(child) => child,
+        Err(err) => {
+            assert!(
+                explicit_bin.is_none(),
+                "failed spawning SPIRV_VAL_BIN ({}): {err}",
+                program.to_string_lossy()
+            );
+            return;
+        }
     };
     if let Some(mut stdin) = child.stdin.take() {
         let mut bytes = Vec::with_capacity(words.len() * 4);

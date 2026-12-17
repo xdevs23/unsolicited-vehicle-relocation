@@ -3,7 +3,7 @@
 use std::collections::{HashMap, HashSet};
 
 use uvr_shader_core::{
-    BlockId, DecodedContainer, InterpolationMode, IrModule, IrOp, ScalarType, ShaderError,
+    BlockId, DecodedContainer, InterpolationMode, IrModule, IrOp, ScalarType, ShaderError, WaveSize,
 };
 
 use crate::cfg::{CfgTerminator, ControlFlowGraph};
@@ -104,13 +104,14 @@ fn program_max_vgpr(program: &DecodedProgram, input_vgprs: u8) -> u8 {
 impl<'a> LiftContext<'a> {
     pub fn new(
         container: &'a DecodedContainer,
+        wave_size: WaveSize,
         cfg: &ControlFlowGraph,
         has_exec_writes: bool,
         descriptor_fetch_pcs: HashSet<usize>,
         max_vgpr: u8,
     ) -> Self {
         let preds = cfg.blocks.iter().map(|b| b.preds.clone()).collect();
-        let mut ssa = SsaBuilder::new(preds, container.register_contract.wave_size);
+        let mut ssa = SsaBuilder::new(preds, wave_size);
         ssa.set_exec_modified(has_exec_writes);
         Self {
             container,
@@ -424,6 +425,7 @@ pub fn lift_module(
     let max_vgpr = program_max_vgpr(program, container.register_contract.input_vgpr_count);
     let mut ctx = LiftContext::new(
         container,
+        program.wave_size,
         cfg,
         has_exec_writes,
         descriptor_fetch_pcs,
@@ -485,7 +487,7 @@ pub fn lift_module(
     Ok(IrModule {
         stage: container.stage,
         hw_stage: container.hw_stage,
-        wave_size: container.register_contract.wave_size,
+        wave_size: program.wave_size,
         workgroup_size: container.register_contract.workgroup_size,
         entry_block: BlockId(0),
         bindings: reconcile_bindings(&container.bindings, &ctx.ssa.blocks),

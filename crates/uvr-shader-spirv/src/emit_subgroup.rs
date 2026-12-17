@@ -5,16 +5,40 @@ use uvr_shader_core::{EmissionErrorKind, IrType, ScalarType, ShaderError, Subgro
 
 use crate::emit_ops::Emitter;
 use crate::policy::WaveLowering;
-use crate::types::{EmittedValue, WAVE32_LANES};
+use crate::types::{EmittedValue, WAVE32_LANES, WAVE64_LANES};
 
 impl Emitter<'_> {
+    fn effective_native_subgroup_size(&self) -> u32 {
+        match self.plan.wave_lowering {
+            WaveLowering::RequireNative(lanes) => lanes,
+            WaveLowering::AnySubgroup => self
+                .plan
+                .required_subgroup_size
+                .unwrap_or_else(|| self.module.wave_size.lanes()),
+            WaveLowering::EmulateWave64OnWave32(_) => WAVE64_LANES,
+        }
+    }
+
+    fn is_const_lane_out_of_bounds(&self, lane_id: ValueId, eff_subgroup_size: u32) -> bool {
+        let Some(&(scalar, bits)) = self.const_ints.get(&lane_id) else {
+            return false;
+        };
+        let lane_val = match scalar {
+            ScalarType::U16 | ScalarType::I16 => bits & 0xFFFF,
+            ScalarType::U32 | ScalarType::I32 => bits & 0xFFFF_FFFF,
+            ScalarType::U64 | ScalarType::I64 => bits,
+            _ => return false,
+        };
+        lane_val >= u64::from(eff_subgroup_size)
+    }
+
     pub fn emit_subgroup(
         &mut self,
         op: SubgroupOp,
         args: &[ValueId],
         result_type: IrType,
     ) -> Result<EmittedValue, ShaderError> {
-        if self.plan.wave_lowering == WaveLowering::EmulateWave64OnWave32 {
+        if self.plan.wave_lowering.is_emulate_wave64() {
             return self.emit_subgroup_wave64_on_32(op, args, result_type);
         }
         self.emit_subgroup_native(op, args, result_type)
@@ -211,6 +235,12 @@ impl Emitter<'_> {
             SubgroupOp::Broadcast => {
                 let val = self.arg_single(args, 0)?;
                 let lane = self.arg_single(args, 1)?;
+                let eff_sg = self.effective_native_subgroup_size();
+                if let Some(&lane_id) = args.get(1)
+                    && self.is_const_lane_out_of_bounds(lane_id, eff_sg)
+                {
+                    return Err(self.err(EmissionErrorKind::UnsupportedWaveLowering));
+                }
                 let res_ty = self.types.ir_type(&mut self.builder, result_type)?;
                 let id = self
                     .builder

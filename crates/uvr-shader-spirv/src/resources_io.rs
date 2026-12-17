@@ -7,7 +7,7 @@ use uvr_shader_core::{
     ResourceKind, ScalarType, ShaderError, ShaderStage,
 };
 
-use crate::policy::{LoweringPlan, WaveLowering};
+use crate::policy::LoweringPlan;
 use crate::policy_scan::TextureUsage;
 use crate::resources::{InterfaceVar, Resources, SampledTextureVar, StorageTextureVar};
 use crate::types::TypeCache;
@@ -404,7 +404,7 @@ pub fn declare_io_and_builtins(
 
     let mut need_loaded_builtins: Vec<BuiltInKind> =
         plan.usage.loaded_builtins.keys().copied().collect();
-    if plan.wave_lowering == WaveLowering::EmulateWave64OnWave32 {
+    if plan.wave_lowering.is_emulate_wave64() {
         if plan
             .usage
             .loaded_builtins
@@ -421,7 +421,7 @@ pub fn declare_io_and_builtins(
             need_loaded_builtins.push(BuiltInKind::LocalInvocationId);
         }
     }
-    if plan.usage.uses_full_subgroup_ops {
+    if plan.usage.subgroup_usage.full_ops {
         need_loaded_builtins.push(BuiltInKind::SubgroupLocalInvocationId);
     }
 

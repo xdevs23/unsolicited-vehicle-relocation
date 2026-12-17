@@ -10,7 +10,7 @@ use uvr_shader_core::{
     ScalarType, ShaderError, ShaderStage,
 };
 
-use crate::policy::{LoweringPlan, WaveLowering};
+use crate::policy::LoweringPlan;
 use crate::resources_io::{declare_images_and_samplers, declare_io_and_builtins};
 use crate::types::TypeCache;
 
@@ -98,9 +98,7 @@ pub fn emit_capabilities_and_extensions(
     }
 
     let sg = plan.usage.subgroup_ops;
-    if sg.contains(SubgroupOperationFlags::BASIC)
-        || plan.wave_lowering == WaveLowering::EmulateWave64OnWave32
-    {
+    if sg.contains(SubgroupOperationFlags::BASIC) || plan.wave_lowering.is_emulate_wave64() {
         builder.capability(Capability::GroupNonUniform);
     }
     if sg.contains(SubgroupOperationFlags::VOTE) {

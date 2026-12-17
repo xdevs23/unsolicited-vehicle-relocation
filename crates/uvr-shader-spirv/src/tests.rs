@@ -207,7 +207,7 @@ fn compute_full_subgroups_requires_workgroup_x_multiple_of_subgroup_size() {
 }
 
 #[test]
-fn rejects_wave64_full_subgroup_in_fragment_on_wave32_gpu() {
+fn rejects_wave64_cross_half_subgroup_in_fragment_on_wave32_gpu() {
     let module = IrModule {
         stage: ShaderStage::Fragment,
         hw_stage: ShaderStage::Fragment,
@@ -218,13 +218,14 @@ fn rejects_wave64_full_subgroup_in_fragment_on_wave32_gpu() {
         blocks: vec![IrBlock {
             id: BlockId(0),
             instructions: vec![
-                val(0, IrType::Scalar(ScalarType::Bool), IrOp::Const { bits: 1 }),
+                val(0, IrType::Scalar(ScalarType::U32), IrOp::Const { bits: 7 }),
+                val(1, IrType::Scalar(ScalarType::U32), IrOp::Const { bits: 63 }),
                 val(
-                    1,
-                    IrType::Scalar(ScalarType::U64),
+                    2,
+                    IrType::Scalar(ScalarType::U32),
                     IrOp::Subgroup {
-                        op: SubgroupOp::Ballot,
-                        args: vec![ValueId(0)],
+                        op: SubgroupOp::Broadcast,
+                        args: vec![ValueId(0), ValueId(1)],
                     },
                 ),
                 void_op(IrOp::Return),

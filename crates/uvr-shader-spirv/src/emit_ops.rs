@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: MIT
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use rspirv::dr::{Builder, Operand};
 use spirv::{GlslStd450Op as GLOp, Word};
 use uvr_shader_core::{
-    BlockId, EmissionErrorKind, IrErrorKind, IrModule, IrOp, IrType, ShaderError, ShaderStage,
-    ValueId,
+    BlockId, EmissionErrorKind, IrErrorKind, IrModule, IrOp, IrType, ScalarType, ShaderError,
+    ShaderStage, ValueId,
 };
 
 use crate::emit_image::{ImageGatherArgs, ImageSampleArgs};
@@ -37,6 +37,8 @@ pub struct Emitter<'a> {
     pub types: TypeCache,
     pub resources: Resources,
     pub values: BTreeMap<ValueId, (IrType, EmittedValue)>,
+    pub dual_values: BTreeSet<ValueId>,
+    pub const_ints: BTreeMap<ValueId, (ScalarType, u64)>,
     pub entry_labels: BTreeMap<BlockId, Word>,
     pub edge_exits: BTreeMap<(BlockId, BlockId), Word>,
     pub current_block: BlockId,

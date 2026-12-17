@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 
 mod cfg_order;
+mod dual_analysis;
 mod emit_alu;
 mod emit_alu_bits;
 mod emit_atomic;
@@ -44,6 +45,8 @@ mod tests_image_query;
 mod tests_image_validation;
 #[cfg(test)]
 mod tests_storage_image;
+#[cfg(test)]
+mod tests_wave64_emulation;
 
 use uvr_registry_core::LayerStore;
 use uvr_shader_core::{

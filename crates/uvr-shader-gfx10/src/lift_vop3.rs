@@ -21,6 +21,7 @@ use crate::opcodes::{
 };
 use crate::operand::{OutputModifier, ScalarDst, SrcOperand};
 use crate::ssa::RegKey;
+use crate::wave_detect::validate_const_lane_index;
 
 fn mask_u32_31(ctx: &mut LiftContext<'_>, block: BlockId, val: ValueId) -> ValueId {
     let m = ctx.ssa.emit_const(block, ScalarType::U32, 0x1F);
@@ -102,7 +103,12 @@ fn lift_vop_fma(ctx: &mut LiftContext<'_>, block: BlockId, args: &VopArgs) -> bo
     true
 }
 
-fn lift_vop_lane(ctx: &mut LiftContext<'_>, block: BlockId, args: &VopArgs) -> bool {
+fn lift_vop_lane(
+    ctx: &mut LiftContext<'_>,
+    block: BlockId,
+    args: &VopArgs,
+    pc: usize,
+) -> Result<bool, ShaderError> {
     let dst = args.sdst.unwrap_or(ScalarDst::Sgpr(args.vdst));
     match args.op {
         VOP_READFIRSTLANE_B32 => {
@@ -120,15 +126,13 @@ fn lift_vop_lane(ctx: &mut LiftContext<'_>, block: BlockId, args: &VopArgs) -> b
                 },
             );
             ctx.write_sdst(block, dst, res);
-            true
+            Ok(true)
         }
         VOP3_READLANE_B32 => {
+            let lane_src = args.src1.unwrap_or(SrcOperand::InlineInt(0));
+            validate_const_lane_index(lane_src, ctx.ssa.wave_size().lanes(), args.op, pc)?;
             let v = ctx.eval_src(block, args.src0, ScalarType::U32);
-            let lane = ctx.eval_src(
-                block,
-                args.src1.unwrap_or(SrcOperand::InlineInt(0)),
-                ScalarType::U32,
-            );
+            let lane = ctx.eval_src(block, lane_src, ScalarType::U32);
             let res = ctx.ssa.emit(
                 block,
                 IrType::Scalar(ScalarType::U32),
@@ -138,9 +142,9 @@ fn lift_vop_lane(ctx: &mut LiftContext<'_>, block: BlockId, args: &VopArgs) -> b
                 },
             );
             ctx.write_sdst(block, dst, res);
-            true
+            Ok(true)
         }
-        _ => false,
+        _ => Ok(false),
     }
 }
 
@@ -404,7 +408,7 @@ pub fn lift_vop_special(
     pc: usize,
 ) -> Result<(), ShaderError> {
     if lift_vop_fma(ctx, block, args)
-        || lift_vop_lane(ctx, block, args)
+        || lift_vop_lane(ctx, block, args, pc)?
         || lift_vop_bitops(ctx, block, args)
         || lift_vop_ternary(ctx, block, args)
         || lift_vop_med3(ctx, block, args)

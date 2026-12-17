@@ -6,13 +6,14 @@ use rspirv::binary::Assemble;
 use rspirv::dr::{Builder, Operand};
 use spirv::{AddressingModel, FunctionControl, LoopControl, MemoryModel, SelectionControl, Word};
 use uvr_shader_core::{
-    BlockId, EmissionErrorKind, IrBlock, IrErrorKind, IrModule, IrOp, LoweringTarget, ShaderError,
-    SpirvBinary,
+    BlockId, EmissionErrorKind, IrBlock, IrErrorKind, IrModule, IrOp, IrType, LoweringTarget,
+    ShaderError, SpirvBinary,
 };
 
 use crate::cfg_order::{block_splits_inline, find_block_loop_merge, order_blocks_rpo};
+use crate::dual_analysis::compute_dual_values;
 use crate::emit_ops::{Emitter, PendingPhi, PhiHalf};
-use crate::policy::{WaveLowering, plan_lowering};
+use crate::policy::plan_lowering;
 use crate::resources::{
     declare_resources, emit_capabilities_and_extensions, emit_execution_modes,
     execution_model_for_stage,
@@ -46,7 +47,7 @@ impl Emitter<'_> {
     }
 
     fn emit_block_phis(&mut self, block: &IrBlock) -> Result<(), ShaderError> {
-        let emulate = self.plan.wave_lowering == WaveLowering::EmulateWave64OnWave32;
+        let emulate = self.plan.wave_lowering.is_emulate_wave64();
         for inst in &block.instructions {
             let IrOp::Phi { incoming } = &inst.op else {
                 continue;
@@ -58,7 +59,7 @@ impl Emitter<'_> {
             let Some(block_index) = self.builder.selected_block() else {
                 return Err(self.err(EmissionErrorKind::BuilderFailed));
             };
-            if emulate {
+            if emulate && self.dual_values.contains(&result_id) {
                 let lo = self
                     .builder
                     .phi(phi_ty, None, [])
@@ -359,7 +360,13 @@ impl Emitter<'_> {
                 let (_, emitted) = self.lookup(val_id)?;
                 let val_word = match phi.half {
                     Some(PhiHalf::Hi) => emitted.hi(),
-                    Some(PhiHalf::Lo) | None => emitted.lo(),
+                    Some(PhiHalf::Lo) => emitted.lo(),
+                    None => {
+                        if emitted.is_dual() {
+                            return Err(self.err(EmissionErrorKind::UnsupportedWaveLowering));
+                        }
+                        emitted.lo()
+                    }
                 };
                 operands.push(Operand::IdRef(val_word));
                 operands.push(Operand::IdRef(pred_label));
@@ -406,6 +413,23 @@ pub fn emit_module(module: &IrModule, target: &LoweringTarget) -> Result<SpirvBi
         entry_labels.extend([(block.id, label)]);
     }
 
+    let dual_values = if plan.wave_lowering.is_emulate_wave64() {
+        compute_dual_values(module)
+    } else {
+        BTreeSet::new()
+    };
+    let mut const_ints = BTreeMap::new();
+    for block in &ordered_blocks {
+        for inst in &block.instructions {
+            if let Some(res_id) = inst.result
+                && let IrOp::Const { bits } = inst.op
+                && let IrType::Scalar(scalar) = inst.result_type
+            {
+                const_ints.extend([(res_id, (scalar, bits))]);
+            }
+        }
+    }
+
     let mut emitter = Emitter {
         stage,
         module,
@@ -414,6 +438,8 @@ pub fn emit_module(module: &IrModule, target: &LoweringTarget) -> Result<SpirvBi
         types,
         resources,
         values: BTreeMap::new(),
+        dual_values,
+        const_ints,
         entry_labels,
         edge_exits: BTreeMap::new(),
         current_block: module.entry_block,

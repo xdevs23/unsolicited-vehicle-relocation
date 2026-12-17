@@ -10,6 +10,7 @@ use uvr_shader_core::{
 
 pub(crate) use crate::policy_scan_image::resolve_loaded_texture_binding;
 use crate::policy_scan_image::{ImageScanScratch, finalize_image_usage, scan_image_op};
+use crate::types::WAVE32_LANES;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TextureUsage {
@@ -25,11 +26,17 @@ pub struct ImageCapabilityUsage {
     pub image_query: bool,
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct SubgroupUsage {
+    pub full_ops: bool,
+    pub quad_ops: bool,
+    pub cross_half_wave64: bool,
+}
+
 #[derive(Debug, Default)]
 pub struct ModuleUsage {
     pub subgroup_ops: SubgroupOperationFlags,
-    pub uses_full_subgroup_ops: bool,
-    pub uses_quad_ops: bool,
+    pub subgroup_usage: SubgroupUsage,
     pub feature_needs: LoweringFeatureFlags,
     pub uses_shared_memory: bool,
     pub image_caps: ImageCapabilityUsage,
@@ -80,19 +87,26 @@ fn scan_subgroup_op(usage: &mut ModuleUsage, sub_op: SubgroupOp, arg_count: usiz
         | SubgroupOp::QuadSwapY
         | SubgroupOp::QuadSwapDiagonal
         | SubgroupOp::QuadBroadcast => {
-            usage.uses_quad_ops = true;
+            usage.subgroup_usage.quad_ops = true;
             usage
                 .subgroup_ops
                 .insert(SubgroupOperationFlags::BASIC | SubgroupOperationFlags::QUAD);
         }
-        SubgroupOp::Ballot | SubgroupOp::Broadcast => {
-            usage.uses_full_subgroup_ops = true;
+        SubgroupOp::Ballot => {
+            usage.subgroup_usage.full_ops = true;
+            usage
+                .subgroup_ops
+                .insert(SubgroupOperationFlags::BASIC | SubgroupOperationFlags::BALLOT);
+        }
+        SubgroupOp::Broadcast => {
+            usage.subgroup_usage.full_ops = true;
+            usage.subgroup_usage.cross_half_wave64 = true;
             usage
                 .subgroup_ops
                 .insert(SubgroupOperationFlags::BASIC | SubgroupOperationFlags::BALLOT);
         }
         SubgroupOp::BroadcastFirst => {
-            usage.uses_full_subgroup_ops = true;
+            usage.subgroup_usage.full_ops = true;
             usage
                 .subgroup_ops
                 .insert(SubgroupOperationFlags::BASIC | SubgroupOperationFlags::BALLOT);
@@ -101,28 +115,45 @@ fn scan_subgroup_op(usage: &mut ModuleUsage, sub_op: SubgroupOp, arg_count: usiz
             }
         }
         SubgroupOp::Shuffle => {
-            usage.uses_full_subgroup_ops = true;
+            usage.subgroup_usage.full_ops = true;
+            usage.subgroup_usage.cross_half_wave64 = true;
             usage
                 .subgroup_ops
                 .insert(SubgroupOperationFlags::BASIC | SubgroupOperationFlags::SHUFFLE);
         }
         SubgroupOp::Any | SubgroupOp::All => {
-            usage.uses_full_subgroup_ops = true;
+            usage.subgroup_usage.full_ops = true;
+            usage.subgroup_usage.cross_half_wave64 = true;
             usage
                 .subgroup_ops
                 .insert(SubgroupOperationFlags::BASIC | SubgroupOperationFlags::VOTE);
         }
         SubgroupOp::LaneId => {
-            usage.uses_full_subgroup_ops = true;
+            usage.subgroup_usage.full_ops = true;
             usage.subgroup_ops.insert(SubgroupOperationFlags::BASIC);
         }
     }
+}
+
+fn is_const_at_least_w32(const_ints: &BTreeMap<ValueId, (ScalarType, u64)>, id: ValueId) -> bool {
+    let Some(&(scalar, bits)) = const_ints.get(&id) else {
+        return false;
+    };
+    let val = match scalar {
+        ScalarType::U16 | ScalarType::I16 => bits & 0xFFFF,
+        ScalarType::U32 | ScalarType::I32 => bits & 0xFFFF_FFFF,
+        ScalarType::U64 | ScalarType::I64 => bits,
+        _ => return false,
+    };
+    val >= u64::from(WAVE32_LANES)
 }
 
 pub(crate) struct ScanCtx<'a> {
     pub(crate) stage: ShaderStage,
     pub(crate) block_id: BlockId,
     pub(crate) val_types: &'a BTreeMap<ValueId, IrType>,
+    pub(crate) lane_ids: &'a BTreeSet<ValueId>,
+    pub(crate) const_ints: &'a BTreeMap<ValueId, (ScalarType, u64)>,
 }
 
 fn scan_op(
@@ -137,6 +168,13 @@ fn scan_op(
     }
     match op {
         IrOp::Subgroup { op: sub_op, args } => scan_subgroup_op(usage, *sub_op, args.len()),
+        IrOp::Compare { lhs, rhs, .. } => {
+            if (ctx.lane_ids.contains(lhs) && is_const_at_least_w32(ctx.const_ints, *rhs))
+                || (ctx.lane_ids.contains(rhs) && is_const_at_least_w32(ctx.const_ints, *lhs))
+            {
+                usage.subgroup_usage.cross_half_wave64 = true;
+            }
+        }
         IrOp::BufferLoad { binding_index, .. } => {
             usage.read_buffers.extend([*binding_index]);
         }
@@ -171,7 +209,7 @@ fn scan_op(
         }
         IrOp::LoadBuiltIn(kind) => {
             if *kind == BuiltInKind::SubgroupLocalInvocationId {
-                usage.uses_full_subgroup_ops = true;
+                usage.subgroup_usage.full_ops = true;
                 usage.subgroup_ops.insert(SubgroupOperationFlags::BASIC);
             }
             if !usage.loaded_builtins.contains_key(kind) {
@@ -196,6 +234,8 @@ fn scan_op(
 
 pub fn scan_module(module: &IrModule) -> Result<ModuleUsage, ShaderError> {
     let mut val_types = BTreeMap::new();
+    let mut lane_ids = BTreeSet::new();
+    let mut const_ints = BTreeMap::new();
     let mut usage = ModuleUsage::default();
     let mut image_scratch = ImageScanScratch::new();
     for block in &module.blocks {
@@ -203,6 +243,21 @@ pub fn scan_module(module: &IrModule) -> Result<ModuleUsage, ShaderError> {
             note_ir_type(&mut usage, inst.result_type);
             if let Some(id) = inst.result {
                 val_types.extend([(id, inst.result_type)]);
+                match &inst.op {
+                    IrOp::Subgroup {
+                        op: SubgroupOp::LaneId,
+                        ..
+                    }
+                    | IrOp::LoadBuiltIn(BuiltInKind::SubgroupLocalInvocationId) => {
+                        lane_ids.extend([id]);
+                    }
+                    IrOp::Const { bits } => {
+                        if let IrType::Scalar(scalar) = inst.result_type {
+                            const_ints.extend([(id, (scalar, *bits))]);
+                        }
+                    }
+                    _ => {}
+                }
             }
         }
     }
@@ -211,6 +266,8 @@ pub fn scan_module(module: &IrModule) -> Result<ModuleUsage, ShaderError> {
             stage: module.stage,
             block_id: block.id,
             val_types: &val_types,
+            lane_ids: &lane_ids,
+            const_ints: &const_ints,
         };
         for inst in &block.instructions {
             scan_op(

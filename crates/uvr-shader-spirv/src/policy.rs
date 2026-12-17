@@ -10,10 +10,23 @@ use crate::policy_scan::{ModuleUsage, scan_module};
 use crate::types::{WAVE32_LANES, WAVE64_LANES};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EmulateWorkgroupLayout {
+    SplitX,
+    Linearized3D,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WaveLowering {
     AnySubgroup,
     RequireNative(u32),
-    EmulateWave64OnWave32,
+    EmulateWave64OnWave32(EmulateWorkgroupLayout),
+}
+
+impl WaveLowering {
+    #[must_use]
+    pub const fn is_emulate_wave64(self) -> bool {
+        matches!(self, Self::EmulateWave64OnWave32(_))
+    }
 }
 
 #[derive(Debug)]
@@ -74,6 +87,89 @@ struct WavePlan {
     required_subgroup_size: Option<u32>,
     require_full_subgroups: bool,
     workgroup_x_divisor: u32,
+    local_size: [u32; 3],
+}
+
+fn compute_emulate_layout(workgroup_size: [u32; 3]) -> Option<(EmulateWorkgroupLayout, [u32; 3])> {
+    let [wg_x, wg_y, wg_z] = workgroup_size;
+    let divisor = WAVE64_LANES / WAVE32_LANES;
+    if wg_x > 0 && wg_x.is_multiple_of(WAVE64_LANES) {
+        return Some((
+            EmulateWorkgroupLayout::SplitX,
+            [wg_x / divisor, wg_y.max(1), wg_z.max(1)],
+        ));
+    }
+    if wg_x == 0 || wg_y == 0 || wg_z == 0 {
+        return None;
+    }
+    let total = wg_x.checked_mul(wg_y)?.checked_mul(wg_z)?;
+    if total > 0 && total.is_multiple_of(WAVE64_LANES) {
+        return Some((
+            EmulateWorkgroupLayout::Linearized3D,
+            [total / divisor, 1, 1],
+        ));
+    }
+    None
+}
+
+fn resolve_wave64_fallback(
+    module: &IrModule,
+    target: &LoweringTarget,
+    usage: &mut ModuleUsage,
+    default_local_size: [u32; 3],
+    can_require_size: bool,
+) -> Option<WavePlan> {
+    if module.wave_size != WaveSize::Wave64 {
+        return None;
+    }
+    let stage = module.stage;
+    let min_sub = target.subgroup_min_size.unwrap_or(target.subgroup_size);
+    let max_sub = target.subgroup_max_size.unwrap_or(target.subgroup_size);
+
+    let mut emu_ops = usage.subgroup_ops;
+    if usage.subgroup_ops.contains(SubgroupOperationFlags::BALLOT) {
+        emu_ops.insert(SubgroupOperationFlags::SHUFFLE);
+    }
+    let can_pin_wave32_full = target.subgroup_controls.contains(
+        SubgroupControlFlags::SIZE_CONTROL | SubgroupControlFlags::COMPUTE_FULL_SUBGROUPS,
+    ) && target
+        .subgroup_required_size_stages
+        .contains(PipelineStageMask::COMPUTE)
+        && min_sub <= WAVE32_LANES
+        && WAVE32_LANES <= max_sub;
+
+    if stage == ShaderStage::Compute
+        && can_pin_wave32_full
+        && target.subgroup_operations.contains(emu_ops)
+        && let Some((layout, local_size)) = compute_emulate_layout(module.workgroup_size)
+    {
+        usage.subgroup_ops = emu_ops;
+        return Some(WavePlan {
+            lowering: WaveLowering::EmulateWave64OnWave32(layout),
+            required_subgroup_size: Some(WAVE32_LANES),
+            require_full_subgroups: true,
+            workgroup_x_divisor: WAVE64_LANES / WAVE32_LANES,
+            local_size,
+        });
+    }
+
+    if stage != ShaderStage::Compute
+        && !usage.subgroup_usage.cross_half_wave64
+        && min_sub <= WAVE32_LANES
+        && WAVE32_LANES <= max_sub
+        && (min_sub == max_sub || can_require_size || target.subgroup_size == WAVE32_LANES)
+        && target.subgroup_operations.contains(usage.subgroup_ops)
+    {
+        return Some(WavePlan {
+            lowering: WaveLowering::RequireNative(WAVE32_LANES),
+            required_subgroup_size: can_require_size.then_some(WAVE32_LANES),
+            require_full_subgroups: false,
+            workgroup_x_divisor: 1,
+            local_size: default_local_size,
+        });
+    }
+
+    None
 }
 
 fn resolve_wave_lowering(
@@ -90,16 +186,23 @@ fn resolve_wave_lowering(
                 .subgroup_operations
                 .contains(SubgroupOperationFlags::QUAD));
 
-    if !usage.uses_full_subgroup_ops && !usage.uses_quad_ops {
+    let default_local_size = [
+        module.workgroup_size[0].max(1),
+        module.workgroup_size[1].max(1),
+        module.workgroup_size[2].max(1),
+    ];
+
+    if !usage.subgroup_usage.full_ops && !usage.subgroup_usage.quad_ops {
         return Ok(WavePlan {
             lowering: WaveLowering::AnySubgroup,
             required_subgroup_size: None,
             require_full_subgroups: false,
             workgroup_x_divisor: 1,
+            local_size: default_local_size,
         });
     }
 
-    if !usage.uses_full_subgroup_ops && usage.uses_quad_ops {
+    if !usage.subgroup_usage.full_ops && usage.subgroup_usage.quad_ops {
         if target.subgroup_size >= 4
             && stage_has_quad
             && target
@@ -111,6 +214,7 @@ fn resolve_wave_lowering(
                 required_subgroup_size: None,
                 require_full_subgroups: false,
                 workgroup_x_divisor: 1,
+                local_size: default_local_size,
             });
         }
         return Err(ShaderError::EmissionFailed {
@@ -153,36 +257,14 @@ fn resolve_wave_lowering(
             required_subgroup_size: req_size,
             require_full_subgroups,
             workgroup_x_divisor: 1,
+            local_size: default_local_size,
         });
     }
 
-    let mut emu_ops = usage.subgroup_ops;
-    if usage.subgroup_ops.contains(SubgroupOperationFlags::BALLOT) {
-        emu_ops.insert(SubgroupOperationFlags::SHUFFLE);
-    }
-    let wg_x = module.workgroup_size[0];
-    let can_pin_wave32_full = target.subgroup_controls.contains(
-        SubgroupControlFlags::SIZE_CONTROL | SubgroupControlFlags::COMPUTE_FULL_SUBGROUPS,
-    ) && target
-        .subgroup_required_size_stages
-        .contains(PipelineStageMask::COMPUTE)
-        && min_sub <= WAVE32_LANES
-        && WAVE32_LANES <= max_sub;
-
-    if module.wave_size == WaveSize::Wave64
-        && stage == ShaderStage::Compute
-        && wg_x > 0
-        && wg_x.is_multiple_of(WAVE64_LANES)
-        && can_pin_wave32_full
-        && target.subgroup_operations.contains(emu_ops)
+    if let Some(plan) =
+        resolve_wave64_fallback(module, target, usage, default_local_size, can_require_size)
     {
-        usage.subgroup_ops = emu_ops;
-        return Ok(WavePlan {
-            lowering: WaveLowering::EmulateWave64OnWave32,
-            required_subgroup_size: Some(WAVE32_LANES),
-            require_full_subgroups: true,
-            workgroup_x_divisor: WAVE64_LANES / WAVE32_LANES,
-        });
+        return Ok(plan);
     }
 
     Err(ShaderError::EmissionFailed {
@@ -261,13 +343,7 @@ pub fn plan_lowering(
         });
     }
 
-    let local_size = [
-        module.workgroup_size[0]
-            .div_ceil(wave.workgroup_x_divisor)
-            .max(1),
-        module.workgroup_size[1].max(1),
-        module.workgroup_size[2].max(1),
-    ];
+    let local_size = wave.local_size;
 
     if stage == ShaderStage::Compute
         && let Some(max_subgroups) = target.max_compute_workgroup_subgroups

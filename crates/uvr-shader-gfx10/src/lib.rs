@@ -28,6 +28,7 @@ mod opcodes;
 mod operand;
 mod ssa;
 mod ssa_rewrite;
+mod wave_detect;
 
 #[cfg(test)]
 mod tests_buffer_idxen;
@@ -54,6 +55,8 @@ mod tests_sop_scc;
 #[cfg(test)]
 mod tests_vop_swap;
 #[cfg(test)]
+mod tests_wave_detect;
+#[cfg(test)]
 mod tests_world_audit;
 
 use uvr_registry_core::LayerStore;
@@ -63,8 +66,12 @@ struct Gfx10IsaLifter;
 
 impl IsaLifter for Gfx10IsaLifter {
     fn lift(&self, container: &DecodedContainer) -> Result<IrModule, ShaderError> {
-        let program =
+        let mut program =
             decoder::decode_program(&container.bytecode, container.register_contract.wave_size)?;
+        program.wave_size = wave_detect::detect_effective_wave_size(
+            &program,
+            container.register_contract.wave_size,
+        );
         let cfg = cfg::build_cfg(&program)?;
         lift::lift_module(container, &program, &cfg)
     }
