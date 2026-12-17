@@ -11,6 +11,9 @@ use uvr_gfx_core::{
 };
 
 use crate::error::VulkanError;
+use crate::ext_features::{
+    VK_EXT_VERTEX_ATTRIBUTE_ROBUSTNESS_EXTENSION_NAME, VK_KHR_MAINTENANCE_9_EXTENSION_NAME,
+};
 
 pub const VK_API_1_2: ApiVersion = ApiVersion {
     major: 1,
@@ -46,6 +49,8 @@ bitflags! {
         const MAINTENANCE5 = 1 << 16;
         const SAMPLER_MIRROR_CLAMP_TO_EDGE = 1 << 17;
         const ROBUSTNESS2 = 1 << 18;
+        const MAINTENANCE9 = 1 << 19;
+        const VERTEX_ATTRIBUTE_ROBUSTNESS = 1 << 20;
     }
 }
 
@@ -124,6 +129,11 @@ impl DeviceExtensionSet {
                 Self::SAMPLER_MIRROR_CLAMP_TO_EDGE,
             ),
             (ash::ext::robustness2::NAME, Self::ROBUSTNESS2),
+            (VK_KHR_MAINTENANCE_9_EXTENSION_NAME, Self::MAINTENANCE9),
+            (
+                VK_EXT_VERTEX_ATTRIBUTE_ROBUSTNESS_EXTENSION_NAME,
+                Self::VERTEX_ATTRIBUTE_ROBUSTNESS,
+            ),
         ];
         for (name, flag) in pairs {
             if names.contains(name) {
@@ -185,6 +195,8 @@ bitflags! {
         const ROBUST_IMAGE_ACCESS = 1 << 45;
         const ROBUST_BUFFER_ACCESS2 = 1 << 46;
         const ROBUST_IMAGE_ACCESS2 = 1 << 47;
+        const MAINTENANCE9 = 1 << 48;
+        const VERTEX_ATTRIBUTE_ROBUSTNESS = 1 << 49;
     }
 }
 

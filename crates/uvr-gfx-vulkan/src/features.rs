@@ -5,6 +5,9 @@ use std::ffi::CStr;
 use ash::vk;
 use uvr_gfx_core::ApiVersion;
 
+use crate::ext_features::{
+    VK_EXT_VERTEX_ATTRIBUTE_ROBUSTNESS_EXTENSION_NAME, VK_KHR_MAINTENANCE_9_EXTENSION_NAME,
+};
 use crate::instance::InstanceExtensionSet;
 use crate::mapping::{DeviceExtensionSet, SupportedFeatureMask, VK_API_1_3};
 
@@ -342,6 +345,24 @@ fn enable_robustness_extensions(
         if rob2_img {
             out.features
                 .insert(SupportedFeatureMask::ROBUST_IMAGE_ACCESS2);
+        }
+    }
+    let vertex_input_exts = [
+        (
+            DeviceExtensionSet::MAINTENANCE9,
+            SupportedFeatureMask::MAINTENANCE9,
+            VK_KHR_MAINTENANCE_9_EXTENSION_NAME,
+        ),
+        (
+            DeviceExtensionSet::VERTEX_ATTRIBUTE_ROBUSTNESS,
+            SupportedFeatureMask::VERTEX_ATTRIBUTE_ROBUSTNESS,
+            VK_EXT_VERTEX_ATTRIBUTE_ROBUSTNESS_EXTENSION_NAME,
+        ),
+    ];
+    for (ext_flag, feat_flag, name) in vertex_input_exts {
+        if dev_exts.contains(ext_flag) && sup.contains(feat_flag) {
+            out.enable_ext(ext_flag, name);
+            out.features.insert(feat_flag);
         }
     }
 }

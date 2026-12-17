@@ -6,6 +6,9 @@ use ash::vk;
 use uvr_gfx_core::{GfxOperation, QueueRole};
 
 use crate::error::VulkanError;
+use crate::ext_features::{
+    PhysicalDeviceMaintenance9FeaturesKHR, PhysicalDeviceVertexAttributeRobustnessFeaturesEXT,
+};
 use crate::instance::VulkanInstance;
 use crate::mapping::SupportedFeatureMask;
 use crate::probe::{ProbedDevice, QueueSelection};
@@ -63,6 +66,8 @@ struct ExtensionFeatureChain {
     rt_query: vk::PhysicalDeviceRayQueryFeaturesKHR<'static>,
     maintenance5: vk::PhysicalDeviceMaintenance5FeaturesKHR<'static>,
     robustness2: vk::PhysicalDeviceRobustness2FeaturesEXT<'static>,
+    maintenance9: PhysicalDeviceMaintenance9FeaturesKHR,
+    vertex_attr_robustness: PhysicalDeviceVertexAttributeRobustnessFeaturesEXT,
 }
 
 impl ExtensionFeatureChain {
@@ -106,6 +111,12 @@ impl ExtensionFeatureChain {
             robustness2: vk::PhysicalDeviceRobustness2FeaturesEXT::default()
                 .robust_buffer_access2(ef.contains(SupportedFeatureMask::ROBUST_BUFFER_ACCESS2))
                 .robust_image_access2(ef.contains(SupportedFeatureMask::ROBUST_IMAGE_ACCESS2)),
+            maintenance9: PhysicalDeviceMaintenance9FeaturesKHR::default()
+                .maintenance9(ef.contains(SupportedFeatureMask::MAINTENANCE9)),
+            vertex_attr_robustness: PhysicalDeviceVertexAttributeRobustnessFeaturesEXT::default()
+                .vertex_attribute_robustness(
+                    ef.contains(SupportedFeatureMask::VERTEX_ATTRIBUTE_ROBUSTNESS),
+                ),
         }
     }
 
@@ -152,6 +163,12 @@ impl ExtensionFeatureChain {
                 | SupportedFeatureMask::ROBUST_IMAGE_ACCESS2,
         ) {
             features2 = features2.push_next(&mut self.robustness2);
+        }
+        if ef.contains(SupportedFeatureMask::MAINTENANCE9) {
+            features2 = features2.push_next(&mut self.maintenance9);
+        }
+        if ef.contains(SupportedFeatureMask::VERTEX_ATTRIBUTE_ROBUSTNESS) {
+            features2 = features2.push_next(&mut self.vertex_attr_robustness);
         }
         features2
     }

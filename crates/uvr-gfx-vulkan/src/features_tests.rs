@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: MIT
 
+use crate::ext_features::{
+    VK_EXT_VERTEX_ATTRIBUTE_ROBUSTNESS_EXTENSION_NAME, VK_KHR_MAINTENANCE_9_EXTENSION_NAME,
+};
 use crate::features::resolve_device_plan;
 use crate::instance::InstanceExtensionSet;
 use crate::mapping::{DeviceExtensionSet, SupportedFeatureMask, VK_API_1_2, VK_API_1_3};
@@ -178,5 +181,96 @@ fn enables_robustness_and_image_gather_extended_when_supported() {
         img2_only
             .enabled_features
             .contains(SupportedFeatureMask::ROBUST_IMAGE_ACCESS2)
+    );
+}
+
+#[test]
+fn enables_maintenance9_and_vertex_attribute_robustness_only_when_ext_and_feature_supported() {
+    let both = resolve_device_plan(
+        InstanceExtensionSet::empty(),
+        DeviceExtensionSet::MAINTENANCE9 | DeviceExtensionSet::VERTEX_ATTRIBUTE_ROBUSTNESS,
+        SupportedFeatureMask::MAINTENANCE9 | SupportedFeatureMask::VERTEX_ATTRIBUTE_ROBUSTNESS,
+        VK_API_1_2,
+        false,
+    );
+    assert!(
+        both.enabled_extensions
+            .contains(DeviceExtensionSet::MAINTENANCE9)
+    );
+    assert!(
+        both.enabled_features
+            .contains(SupportedFeatureMask::MAINTENANCE9)
+    );
+    assert!(
+        both.extension_names
+            .contains(&VK_KHR_MAINTENANCE_9_EXTENSION_NAME)
+    );
+    assert!(
+        both.enabled_extensions
+            .contains(DeviceExtensionSet::VERTEX_ATTRIBUTE_ROBUSTNESS)
+    );
+    assert!(
+        both.enabled_features
+            .contains(SupportedFeatureMask::VERTEX_ATTRIBUTE_ROBUSTNESS)
+    );
+    assert!(
+        both.extension_names
+            .contains(&VK_EXT_VERTEX_ATTRIBUTE_ROBUSTNESS_EXTENSION_NAME)
+    );
+
+    let ext_without_feat = resolve_device_plan(
+        InstanceExtensionSet::empty(),
+        DeviceExtensionSet::MAINTENANCE9 | DeviceExtensionSet::VERTEX_ATTRIBUTE_ROBUSTNESS,
+        SupportedFeatureMask::empty(),
+        VK_API_1_3,
+        false,
+    );
+    assert!(
+        !ext_without_feat
+            .enabled_extensions
+            .contains(DeviceExtensionSet::MAINTENANCE9)
+    );
+    assert!(
+        !ext_without_feat
+            .enabled_features
+            .contains(SupportedFeatureMask::MAINTENANCE9)
+    );
+    assert!(
+        !ext_without_feat
+            .enabled_extensions
+            .contains(DeviceExtensionSet::VERTEX_ATTRIBUTE_ROBUSTNESS)
+    );
+    assert!(
+        !ext_without_feat
+            .enabled_features
+            .contains(SupportedFeatureMask::VERTEX_ATTRIBUTE_ROBUSTNESS)
+    );
+
+    let feat_without_ext = resolve_device_plan(
+        InstanceExtensionSet::empty(),
+        DeviceExtensionSet::empty(),
+        SupportedFeatureMask::MAINTENANCE9 | SupportedFeatureMask::VERTEX_ATTRIBUTE_ROBUSTNESS,
+        VK_API_1_3,
+        false,
+    );
+    assert!(
+        !feat_without_ext
+            .enabled_extensions
+            .contains(DeviceExtensionSet::MAINTENANCE9)
+    );
+    assert!(
+        !feat_without_ext
+            .enabled_features
+            .contains(SupportedFeatureMask::MAINTENANCE9)
+    );
+    assert!(
+        !feat_without_ext
+            .enabled_extensions
+            .contains(DeviceExtensionSet::VERTEX_ATTRIBUTE_ROBUSTNESS)
+    );
+    assert!(
+        !feat_without_ext
+            .enabled_features
+            .contains(SupportedFeatureMask::VERTEX_ATTRIBUTE_ROBUSTNESS)
     );
 }

@@ -4,8 +4,14 @@ use ash::vk;
 use bitflags::bitflags;
 use uvr_gfx_core::ApiVersion;
 
+use crate::ext_features::{
+    PhysicalDeviceMaintenance9FeaturesKHR, PhysicalDeviceVertexAttributeRobustnessFeaturesEXT,
+};
 use crate::instance::VulkanInstance;
 use crate::mapping::{DeviceExtensionSet, SupportedFeatureMask, VK_API_1_2, VK_API_1_3};
+pub use crate::probe_formats::{
+    FormatSupport, probe_sync_fd_export, query_format_support, supports_a8_unorm_features,
+};
 
 bitflags! {
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -94,6 +100,8 @@ struct RawQueriedFeatures {
     rt_query: vk::PhysicalDeviceRayQueryFeaturesKHR<'static>,
     maintenance5: vk::PhysicalDeviceMaintenance5FeaturesKHR<'static>,
     robustness2: vk::PhysicalDeviceRobustness2FeaturesEXT<'static>,
+    maintenance9: PhysicalDeviceMaintenance9FeaturesKHR,
+    vertex_attr_robustness: PhysicalDeviceVertexAttributeRobustnessFeaturesEXT,
 }
 
 pub fn query_supported_features(
@@ -135,6 +143,12 @@ pub fn query_supported_features(
         }
         if exts.contains(DeviceExtensionSet::ROBUSTNESS2) {
             features2 = features2.push_next(&mut raw.robustness2);
+        }
+        if exts.contains(DeviceExtensionSet::MAINTENANCE9) {
+            features2 = features2.push_next(&mut raw.maintenance9);
+        }
+        if exts.contains(DeviceExtensionSet::VERTEX_ATTRIBUTE_ROBUSTNESS) {
+            features2 = features2.push_next(&mut raw.vertex_attr_robustness);
         }
         if exts.contains(DeviceExtensionSet::SWAPCHAIN_MAINTENANCE1) {
             features2 = features2.push_next(&mut raw.swapchain_m1);
@@ -388,6 +402,14 @@ fn collect_extension_feature_mask(raw: &RawQueriedFeatures) -> SupportedFeatureM
             raw.robustness2.robust_image_access2 == vk::TRUE,
             SupportedFeatureMask::ROBUST_IMAGE_ACCESS2,
         ),
+        (
+            raw.maintenance9.maintenance9 == vk::TRUE,
+            SupportedFeatureMask::MAINTENANCE9,
+        ),
+        (
+            raw.vertex_attr_robustness.vertex_attribute_robustness == vk::TRUE,
+            SupportedFeatureMask::VERTEX_ATTRIBUTE_ROBUSTNESS,
+        ),
     ];
     for (condition, flag) in entries {
         if condition {
@@ -403,89 +425,4 @@ fn collect_feature_mask(
     has_v13: bool,
 ) -> SupportedFeatureMask {
     collect_core_feature_mask(raw, has_v12, has_v13).union(collect_extension_feature_mask(raw))
-}
-
-pub fn probe_sync_fd_export(
-    instance: &VulkanInstance,
-    physical_device: vk::PhysicalDevice,
-    exts: DeviceExtensionSet,
-) -> bool {
-    if !exts.contains(DeviceExtensionSet::EXTERNAL_SEMAPHORE_FD) {
-        return false;
-    }
-    let mut sem_type =
-        vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::BINARY);
-    let info = vk::PhysicalDeviceExternalSemaphoreInfo::default()
-        .handle_type(vk::ExternalSemaphoreHandleTypeFlags::SYNC_FD)
-        .push_next(&mut sem_type);
-    let mut props = vk::ExternalSemaphoreProperties::default();
-
-    // SAFETY: `physical_device` belongs to `instance`, `sem_type` outlives `info`, and
-    // Vulkan 1.1+ guarantees `get_physical_device_external_semaphore_properties`.
-    unsafe {
-        instance
-            .raw()
-            .get_physical_device_external_semaphore_properties(physical_device, &info, &mut props);
-    }
-
-    props
-        .external_semaphore_features
-        .contains(vk::ExternalSemaphoreFeatureFlags::EXPORTABLE)
-}
-
-#[must_use]
-pub fn supports_a8_unorm_features(features: vk::FormatFeatureFlags) -> bool {
-    features
-        .contains(vk::FormatFeatureFlags::SAMPLED_IMAGE | vk::FormatFeatureFlags::COLOR_ATTACHMENT)
-}
-
-bitflags! {
-    #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-    pub struct FormatSupport: u8 {
-        const D16_UNORM_S8_UINT = 1 << 0;
-        const D24_UNORM_S8_UINT = 1 << 1;
-        const D32_SFLOAT_S8_UINT = 1 << 2;
-        const A8_UNORM = 1 << 3;
-    }
-}
-
-#[must_use]
-pub fn query_format_support(
-    instance: &VulkanInstance,
-    physical_device: vk::PhysicalDevice,
-    maintenance5_enabled: bool,
-) -> FormatSupport {
-    let query_optimal = |format: vk::Format| {
-        // SAFETY: `physical_device` belongs to `instance`; querying format properties has no extra preconditions.
-        let props = unsafe {
-            instance
-                .raw()
-                .get_physical_device_format_properties(physical_device, format)
-        };
-        props.optimal_tiling_features
-    };
-    let mut support = FormatSupport::empty();
-    let depth_pairs = [
-        (
-            vk::Format::D16_UNORM_S8_UINT,
-            FormatSupport::D16_UNORM_S8_UINT,
-        ),
-        (
-            vk::Format::D24_UNORM_S8_UINT,
-            FormatSupport::D24_UNORM_S8_UINT,
-        ),
-        (
-            vk::Format::D32_SFLOAT_S8_UINT,
-            FormatSupport::D32_SFLOAT_S8_UINT,
-        ),
-    ];
-    for (format, flag) in depth_pairs {
-        if query_optimal(format).contains(vk::FormatFeatureFlags::DEPTH_STENCIL_ATTACHMENT) {
-            support.insert(flag);
-        }
-    }
-    if maintenance5_enabled && supports_a8_unorm_features(query_optimal(vk::Format::A8_UNORM_KHR)) {
-        support.insert(FormatSupport::A8_UNORM);
-    }
-    support
 }
