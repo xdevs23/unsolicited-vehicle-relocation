@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 
-use uvr_guest_mem::{GuestMemError, try_read_into, try_read_slice, validate_range};
+use uvr_guest_mem::{
+    GuestMemError, try_read_into, try_read_into_partial, try_read_slice, validate_range,
+};
 use uvr_runtime_core::{ApiStatus, PhysicalPageStore, RuntimeError};
 
 use crate::error::D3D12XError;
@@ -64,4 +66,105 @@ pub(crate) fn read_live_uma_bytes(
         Ok(_) => Ok(None),
         Err(err) => filter_unreadable_uma_error(err),
     }
+}
+
+fn read_page_store_prefix(
+    store: &dyn PhysicalPageStore,
+    addr: u64,
+    max_len: usize,
+) -> Result<Option<Vec<u8>>, D3D12XError> {
+    let mut probe = [0u8; 1];
+    if !store
+        .read_virtual_range(addr, &mut probe)
+        .map_err(|err| map_page_store_read_err(addr, &err))?
+    {
+        return Ok(None);
+    }
+    let mut buf = Vec::new();
+    buf.try_reserve_exact(max_len)
+        .map_err(|_| D3D12XError::OutOfMemory)?;
+    buf.resize(max_len, 0);
+    if store
+        .read_virtual_range(addr, &mut buf)
+        .map_err(|err| map_page_store_read_err(addr, &err))?
+    {
+        return Ok(Some(buf));
+    }
+    let mut lo = 1usize;
+    let mut hi = max_len.saturating_sub(1);
+    while lo < hi {
+        let mid = lo + (hi - lo).div_ceil(2);
+        if store
+            .read_virtual_range(addr, &mut buf[..mid])
+            .map_err(|err| map_page_store_read_err(addr, &err))?
+        {
+            lo = mid;
+        } else {
+            hi = mid.saturating_sub(1);
+        }
+    }
+    buf.truncate(lo);
+    if store
+        .read_virtual_range(addr, &mut buf)
+        .map_err(|err| map_page_store_read_err(addr, &err))?
+    {
+        Ok(Some(buf))
+    } else {
+        Ok(None)
+    }
+}
+
+pub(crate) fn read_live_uma_bounded(
+    addr: u64,
+    max_len: usize,
+    page_store: Option<&dyn PhysicalPageStore>,
+) -> Result<Option<Vec<u8>>, D3D12XError> {
+    if addr == 0 || max_len == 0 {
+        return Ok(None);
+    }
+    if let Err(err) = validate_range(addr, 1) {
+        return filter_unreadable_uma_error(err);
+    }
+    let max_span = usize::try_from(u64::MAX - addr)
+        .map_or(max_len, |rem| max_len.min(rem))
+        .min(isize::MAX as usize);
+    if max_span == 0 {
+        return Ok(None);
+    }
+    if let Some(store) = page_store
+        && let Some(bytes) = read_page_store_prefix(store, addr, max_span)?
+    {
+        return Ok(Some(bytes));
+    }
+    let mut buf = Vec::new();
+    buf.try_reserve_exact(max_span)
+        .map_err(|_| D3D12XError::OutOfMemory)?;
+    buf.resize(max_span, 0);
+    // SAFETY: `try_read_into_partial` performs kernel-validated reading (`process_vm_readv` on Linux) on guest UMA address `addr` without faulting on unmapped trailing pages.
+    match unsafe { try_read_into_partial(addr, &mut buf) } {
+        Ok(0) => Ok(None),
+        Ok(read_len) => {
+            buf.truncate(read_len);
+            Ok(Some(buf))
+        }
+        Err(err) => filter_unreadable_uma_error(err),
+    }
+}
+
+pub(crate) fn append_aligned_uma_slice(
+    bytes: &mut Vec<u8>,
+    align: usize,
+    src: &[u8],
+) -> Result<u64, D3D12XError> {
+    debug_assert!(align.is_power_of_two());
+    let mask = align - 1;
+    let aligned_offset = bytes
+        .len()
+        .checked_add(mask)
+        .map(|v| v & !mask)
+        .ok_or(D3D12XError::OutOfMemory)?;
+    let offset_u64 = u64::try_from(aligned_offset).map_err(|_| D3D12XError::OutOfMemory)?;
+    bytes.resize(aligned_offset, 0);
+    bytes.extend_from_slice(src);
+    Ok(offset_u64)
 }

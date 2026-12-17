@@ -21,6 +21,12 @@ use crate::guids::IID_ID3D12DEVICE;
 use crate::tests::mock_gfx::{MockGpuState, MockGraphicsBackend};
 use crate::tests::{create_com_obj, make_proxy, ptr_u64};
 
+fn invoke_hr(module: &D3D12XModule, obj: CreatedComObject, slot: u16, args: &[u64]) -> u64 {
+    module
+        .invoke_com(obj.iface_id, obj.handle, slot, args)
+        .return_value
+}
+
 fn setup_mock_device() -> (D3D12XModule, Arc<Mutex<MockGpuState>>, CreatedComObject) {
     clear_com_vtables();
     let mock_state = Arc::new(Mutex::new(MockGpuState::new()));
@@ -177,31 +183,37 @@ fn placed_resources_alias_validate_bounds_and_release_after_device() {
         0,
         ptr_u64(&raw mut out_slot),
     ];
+    assert_eq!(invoke_hr(&module, dev, 29, &oob_args), HRESULT_E_INVALIDARG);
     assert_eq!(
-        module
-            .invoke_com(dev.iface_id, dev.handle, 29, &oob_args)
-            .return_value,
-        HRESULT_E_INVALIDARG
-    );
-    assert_eq!(
-        module
-            .invoke_com(other_dev.iface_id, other_dev.handle, 29, &placed_args)
-            .return_value,
+        invoke_hr(&module, other_dev, 29, &placed_args),
         HRESULT_E_INVALIDARG
     );
 
-    module.release_com(dev.iface_id, dev.handle);
-    module.release_com(other_dev.iface_id, other_dev.handle);
-    module.release_com(placed_a.iface_id, placed_a.handle);
-    module.release_com(placed_b.iface_id, placed_b.handle);
-    module.release_com(heap.iface_id, heap.handle);
-
-    let guard = match mock_state.lock() {
-        Ok(g) => g,
-        Err(err) => panic!("mock state poisoned: {err}"),
+    let (q, alloc, cmd) = create_queue_alloc_cmd(&module, dev);
+    let src_proxy = make_proxy(ComInterfaceId::D3D12Resource, placed_a.handle);
+    let dst_proxy = make_proxy(ComInterfaceId::D3D12Resource, placed_b.handle);
+    let copy = [
+        ptr_u64(&raw const dst_proxy),
+        0,
+        ptr_u64(&raw const src_proxy),
+        0,
+        64,
+    ];
+    let cmd_p = make_proxy(ComInterfaceId::D3D12GraphicsCommandList, cmd.handle);
+    let lists = [ptr_u64(&raw const cmd_p)];
+    assert_eq!(invoke_hr(&module, cmd, 15, &copy), HRESULT_S_OK);
+    assert_eq!(invoke_hr(&module, cmd, 9, &[]), HRESULT_S_OK);
+    assert_eq!(
+        invoke_hr(&module, q, 10, &[1, ptr_u64(lists.as_ptr())]),
+        HRESULT_S_OK
+    );
+    for obj in [cmd, alloc, q, dev, other_dev, placed_a, placed_b, heap] {
+        module.release_com(obj.iface_id, obj.handle);
+    }
+    let Ok(guard) = mock_state.lock() else {
+        panic!("mock state poisoned");
     };
-    assert_eq!(guard.created_buffers, 2);
-    assert_eq!(guard.destroyed_buffers, 2);
+    assert_eq!((guard.created_buffers, guard.destroyed_buffers), (1, 1));
 }
 
 #[test]
@@ -209,46 +221,18 @@ fn map_validation_and_persistent_flush_work() {
     let (module, mock_state, dev) = setup_mock_device();
     let def_res = create_committed_buf(&module, dev, D3D12_HEAP_TYPE_DEFAULT, 256);
     let mut mapped = 0u64;
+    let map_args = [0, 0, ptr_u64(&raw mut mapped)];
     assert_eq!(
-        module
-            .invoke_com(
-                def_res.iface_id,
-                def_res.handle,
-                8,
-                &[0, 0, ptr_u64(&raw mut mapped)],
-            )
-            .return_value,
+        invoke_hr(&module, def_res, 8, &map_args),
         HRESULT_E_INVALIDARG
     );
 
     let src = create_committed_buf(&module, dev, D3D12_HEAP_TYPE_UPLOAD, 256);
-    assert_eq!(
-        module
-            .invoke_com(src.iface_id, src.handle, 9, &[0, 0])
-            .return_value,
-        HRESULT_E_INVALIDARG
-    );
-    assert_eq!(
-        module
-            .invoke_com(
-                src.iface_id,
-                src.handle,
-                8,
-                &[0, 0, ptr_u64(&raw mut mapped)],
-            )
-            .return_value,
-        HRESULT_S_OK
-    );
+    assert_eq!(invoke_hr(&module, src, 9, &[0, 0]), HRESULT_E_INVALIDARG);
+    assert_eq!(invoke_hr(&module, src, 8, &map_args), HRESULT_S_OK);
     let bad_range = D3D12Range { begin: 0, end: 512 };
     assert_eq!(
-        module
-            .invoke_com(
-                src.iface_id,
-                src.handle,
-                9,
-                &[0, ptr_u64(&raw const bad_range)],
-            )
-            .return_value,
+        invoke_hr(&module, src, 9, &[0, ptr_u64(&raw const bad_range)]),
         HRESULT_E_INVALIDARG
     );
     // SAFETY: `mapped` was returned by `Map` for a 256-byte live upload buffer.

@@ -10,6 +10,7 @@ use crate::abi::{D3D12Rect, D3D12Viewport};
 use crate::cmdlist_com::require_open_cmd;
 use crate::error::{D3D12XError, HRESULT_E_INVALIDARG, HRESULT_S_OK};
 use crate::object_com::{com_err, com_ok};
+use crate::resource_materialize::mark_resource_attachment_usage;
 use crate::state::{D3D12XInner, RecordedCmdOp};
 
 pub(crate) enum ClearRectTarget {
@@ -334,6 +335,9 @@ pub(crate) fn cmd_clear_render_target_view(
         .get(&device_handle)
         .and_then(|dev| dev.rtv_views.get(&rtv_cpu_handle))
         .and_then(|view| view.resource_handle.map(|res| (res, view.format)));
+    if let Some((res_h, _)) = rtv_target {
+        mark_resource_attachment_usage(&mut tables, res_h, false);
+    }
     let cmd = match require_open_cmd(tables.command_lists.get_mut(&handle), handle) {
         Ok(c) => c,
         Err(outcome) => return outcome,

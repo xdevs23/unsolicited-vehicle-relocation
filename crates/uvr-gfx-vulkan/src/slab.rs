@@ -33,6 +33,12 @@ impl MappedPtr {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DedicatedRequirement {
+    pub required: bool,
+    pub preferred: bool,
+}
+
 #[derive(Clone, Copy)]
 pub enum DedicatedResource {
     Buffer(vk::Buffer),

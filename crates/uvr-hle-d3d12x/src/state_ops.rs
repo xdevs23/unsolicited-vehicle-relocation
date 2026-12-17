@@ -26,6 +26,53 @@ pub enum BufferSource {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RootViewSource {
+    Resource { handle: u64, offset: u64 },
+    RawUma { gpu_va: u64 },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BoundRootView {
+    pub param_index: u32,
+    pub source: RootViewSource,
+}
+
+#[derive(Clone, Copy)]
+pub struct RootBindingView<'a> {
+    pub pipeline_digest: ContentDigest,
+    pub variant: &'a DrawVariantKey,
+    pub root_signature: Option<u64>,
+    pub root_views: &'a [BoundRootView],
+    pub root_tables: &'a [(u32, u64)],
+}
+
+impl RecordedDrawState {
+    #[must_use]
+    pub fn root_bindings(&self) -> RootBindingView<'_> {
+        RootBindingView {
+            pipeline_digest: self.pipeline_digest,
+            variant: &self.variant,
+            root_signature: self.root_signature,
+            root_views: &self.root_views,
+            root_tables: &self.root_tables,
+        }
+    }
+}
+
+impl RecordedDispatchState {
+    #[must_use]
+    pub fn root_bindings(&self) -> RootBindingView<'_> {
+        RootBindingView {
+            pipeline_digest: self.pipeline_digest,
+            variant: &self.variant,
+            root_signature: self.root_signature,
+            root_views: &self.root_views,
+            root_tables: &self.root_tables,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BoundVertexBuffer {
     pub source: BufferSource,
     pub size: u64,
@@ -71,7 +118,7 @@ pub struct RecordedDrawState {
     pub vertex_buffers: Vec<Option<BoundVertexBuffer>>,
     pub index_buffer: Option<BoundIndexBuffer>,
     pub root_constants: Vec<u32>,
-    pub root_views: Vec<(u32, u64, u64)>,
+    pub root_views: Vec<BoundRootView>,
     pub root_tables: Vec<(u32, u64)>,
     pub root_signature: Option<u64>,
     pub bound_sampler_heap: Option<u64>,
@@ -82,7 +129,7 @@ pub struct RecordedDispatchState {
     pub pipeline_digest: ContentDigest,
     pub variant: DrawVariantKey,
     pub root_constants: Vec<u32>,
-    pub root_views: Vec<(u32, u64, u64)>,
+    pub root_views: Vec<BoundRootView>,
     pub root_tables: Vec<(u32, u64)>,
     pub root_signature: Option<u64>,
     pub bound_sampler_heap: Option<u64>,

@@ -12,7 +12,7 @@ use uvr_gfx_core::{
 use crate::allocator::{AllocatorContext, VulkanAllocator};
 use crate::error::VulkanError;
 use crate::memory_select::derive_upload_route;
-use crate::slab::MemoryAllocation;
+use crate::slab::{DedicatedRequirement, MemoryAllocation};
 
 pub struct BufferRecord {
     pub buffer: vk::Buffer,
@@ -93,7 +93,7 @@ pub fn create_raw_buffer(
 pub fn query_buffer_memory_requirements(
     device: &ash::Device,
     buffer: vk::Buffer,
-) -> (vk::MemoryRequirements, bool) {
+) -> (vk::MemoryRequirements, DedicatedRequirement) {
     let req_info = vk::BufferMemoryRequirementsInfo2::default().buffer(buffer);
     let mut dedicated = vk::MemoryDedicatedRequirements::default();
     let mem_reqs = {
@@ -104,9 +104,11 @@ pub fn query_buffer_memory_requirements(
         }
         mem_reqs2.memory_requirements
     };
-    let prefer_dedicated = dedicated.requires_dedicated_allocation == vk::TRUE
-        || dedicated.prefers_dedicated_allocation == vk::TRUE;
-    (mem_reqs, prefer_dedicated)
+    let dedicated_req = DedicatedRequirement {
+        required: dedicated.requires_dedicated_allocation == vk::TRUE,
+        preferred: dedicated.prefers_dedicated_allocation == vk::TRUE,
+    };
+    (mem_reqs, dedicated_req)
 }
 
 pub struct BufferTable {

@@ -188,6 +188,24 @@ impl GpuVaMap {
         self.placed.remove(&(base_va, resource_handle))
     }
 
+    pub fn set_buffer(
+        &mut self,
+        base_va: u64,
+        resource_handle: u64,
+        is_placed: bool,
+        buffer: BufferHandle,
+    ) {
+        if is_placed {
+            if let Some(entry) = self.placed.get_mut(&(base_va, resource_handle)) {
+                entry.buffer = Some(buffer);
+            }
+        } else if let Some(entry) = self.entries.get_mut(&base_va)
+            && entry.resource_handle == resource_handle
+        {
+            entry.buffer = Some(buffer);
+        }
+    }
+
     #[must_use]
     pub fn resolve(&self, gpu_va: u64) -> Option<(&GpuVaEntry, u64)> {
         if let Some((&base, entry)) = self.entries.range(..=gpu_va).next_back()

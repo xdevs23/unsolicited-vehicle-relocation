@@ -249,10 +249,7 @@ fn lock_mock(mock: &Arc<Mutex<MockGpuState>>) -> MutexGuard<'_, MockGpuState> {
     }
 }
 
-fn create_placed_uma_buffer(
-    h: &UmaTestHarness,
-    guest_mem: &GuestBuffer,
-) -> (CreatedComObject, BufferHandle) {
+fn create_placed_uma_buffer(h: &UmaTestHarness, guest_mem: &GuestBuffer) -> CreatedComObject {
     let desc = D3D12ResourceDesc {
         dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
         width: u64::try_from(guest_mem.len()).unwrap_or(0),
@@ -280,21 +277,26 @@ fn create_placed_uma_buffer(
             ptr_u64(&raw mut out),
         ],
     );
-    let gpu_buf = {
-        let Ok(tables) = h.module.inner.lock_tables() else {
-            panic!("tables lock poisoned");
-        };
-        let Some(res) = tables.resources.get(&placed.handle) else {
-            panic!("missing placed resource");
-        };
-        assert_eq!(res.map_count, 0);
-        assert!(res.cpu_backing.is_none());
-        let Some(buf) = res.gpu_buffer else {
-            panic!("missing placed GPU buffer");
-        };
-        buf
+    let Ok(tables) = h.module.inner.lock_tables() else {
+        panic!("tables lock poisoned");
     };
-    (placed, gpu_buf)
+    let Some(res) = tables.resources.get(&placed.handle) else {
+        panic!("missing placed resource");
+    };
+    assert_eq!(res.map_count, 0);
+    assert!(res.cpu_backing.is_none());
+    assert!(res.gpu_buffer.is_none());
+    placed
+}
+
+fn placed_gpu_buffer(h: &UmaTestHarness, res_handle: u64) -> BufferHandle {
+    let Ok(tables) = h.module.inner.lock_tables() else {
+        panic!("tables lock poisoned");
+    };
+    let Some(buf) = tables.resources.get(&res_handle).and_then(|r| r.gpu_buffer) else {
+        panic!("missing placed GPU buffer");
+    };
+    buf
 }
 
 fn assert_initial_raw_uma_submission(
@@ -340,7 +342,7 @@ fn placed_uma_buffer_flushes_live_bytes_on_execute_without_map() {
     let h = setup_harness();
     let initial_bytes: Vec<u8> = (0u8..64).collect();
     let guest_mem = make_guest_buffer(&initial_bytes);
-    let (placed, placed_gpu_buf) = create_placed_uma_buffer(&h, &guest_mem);
+    let placed = create_placed_uma_buffer(&h, &guest_mem);
 
     let vbv = D3D12VertexBufferView {
         buffer_location: guest_mem.addr(),
@@ -352,6 +354,7 @@ fn placed_uma_buffer_flushes_live_bytes_on_execute_without_map() {
     ok_slot(&h.module, h.cmd, 12, &[3, 1, 0, 0]);
     ok_slot(&h.module, h.cmd, 9, &[]);
     execute_cmd(&h);
+    let placed_gpu_buf = placed_gpu_buffer(&h, placed.handle);
 
     let updated_bytes: Vec<u8> = (100u8..164).collect();
     assert!(guest_mem.write_at(0, &updated_bytes));
@@ -386,7 +389,7 @@ fn placed_uma_root_view_at_offset_flushes_only_scoped_window() {
     }
     let expected_slice = backing[offset..offset + expected_len].to_vec();
     let guest_mem = make_guest_buffer(&backing);
-    let (placed, placed_gpu_buf) = create_placed_uma_buffer(&h, &guest_mem);
+    let placed = create_placed_uma_buffer(&h, &guest_mem);
 
     let offset_u64 = u64::try_from(offset).unwrap_or(0);
     bind_rtv_and_topology(&h);
@@ -394,6 +397,7 @@ fn placed_uma_root_view_at_offset_flushes_only_scoped_window() {
     ok_slot(&h.module, h.cmd, 12, &[3, 1, 0, 0]);
     ok_slot(&h.module, h.cmd, 9, &[]);
     execute_cmd(&h);
+    let placed_gpu_buf = placed_gpu_buffer(&h, placed.handle);
 
     let guard = lock_mock(&h.mock);
     assert_eq!(guard.uploads.len(), 1);

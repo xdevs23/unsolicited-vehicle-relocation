@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 
-use uvr_gfx_core::{DescriptorBindingWrite, DescriptorResourceRef, SamplerDesc};
+use uvr_gfx_core::{BufferHandle, DescriptorBindingWrite, DescriptorResourceRef, SamplerDesc};
 
 use crate::abi::{
     D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER,
@@ -12,7 +12,9 @@ use crate::descriptor_mem::{
     DescriptorSlotState, SamplerSlotState, read_heap_slot_descriptor, read_heap_slot_sampler,
 };
 use crate::queue_ops_draw::DrawTranslateCtx;
-use crate::state::{CbvSrvUavDescriptor, DescriptorHeapState, ObjectTables};
+use crate::state::{
+    BoundRootView, CbvSrvUavDescriptor, DescriptorHeapState, ObjectTables, RootViewSource,
+};
 use crate::uma_mirror::UmaStagingView;
 
 fn find_table_heap(
@@ -117,27 +119,23 @@ impl WrittenBindings {
         Self { low_bits: [0; 4] }
     }
 
+    fn bit_slot(set: u32, binding: u32) -> Option<(usize, u64)> {
+        let set_idx = usize::try_from(set).ok()?;
+        (set_idx < 4 && binding < 64).then_some((set_idx, 1u64 << binding))
+    }
+
     fn contains(&self, writes: &[DescriptorBindingWrite], set: u32, binding: u32) -> bool {
-        if let Ok(set_idx) = usize::try_from(set)
-            && set_idx < self.low_bits.len()
-            && binding < 64
-        {
-            return (self.low_bits[set_idx] & (1u64 << binding)) != 0;
-        }
-        writes.iter().any(|w| w.set == set && w.binding == binding)
+        Self::bit_slot(set, binding).map_or_else(
+            || writes.iter().any(|w| w.set == set && w.binding == binding),
+            |(idx, bit)| (self.low_bits[idx] & bit) != 0,
+        )
     }
 
     fn insert(&mut self, writes: &[DescriptorBindingWrite], set: u32, binding: u32) -> bool {
-        if let Ok(set_idx) = usize::try_from(set)
-            && set_idx < self.low_bits.len()
-            && binding < 64
-        {
-            let bit = 1u64 << binding;
-            if (self.low_bits[set_idx] & bit) != 0 {
-                return false;
-            }
-            self.low_bits[set_idx] |= bit;
-            return true;
+        if let Some((idx, bit)) = Self::bit_slot(set, binding) {
+            let fresh = (self.low_bits[idx] & bit) == 0;
+            self.low_bits[idx] |= bit;
+            return fresh;
         }
         !writes.iter().any(|w| w.set == set && w.binding == binding)
     }
@@ -309,6 +307,14 @@ fn append_bound_sampler_heap(
     );
 }
 
+const fn buf_ref(buffer: BufferHandle, offset: u64, range: u64) -> DescriptorResourceRef {
+    DescriptorResourceRef::Buffer {
+        buffer,
+        offset,
+        range,
+    }
+}
+
 fn resolve_descriptor_resource(
     tables: &ObjectTables,
     uma_staging: Option<UmaStagingView<'_>>,
@@ -328,27 +334,11 @@ fn resolve_descriptor_resource(
             } else {
                 size.min(remaining).max(1)
             };
-            Some((
-                0,
-                DescriptorResourceRef::Buffer {
-                    buffer,
-                    offset,
-                    range,
-                },
-                true,
-            ))
+            Some((0, buf_ref(buffer, offset, range), true))
         }
         CbvSrvUavDescriptor::RawUmaBuffer { gpu_va, size } => {
             let (buffer, offset) = uma_staging?.resolve(gpu_va, size)?;
-            Some((
-                0,
-                DescriptorResourceRef::Buffer {
-                    buffer,
-                    offset,
-                    range: size.max(1),
-                },
-                true,
-            ))
+            Some((0, buf_ref(buffer, offset, size.max(1)), true))
         }
         CbvSrvUavDescriptor::Image {
             resource_handle,
@@ -378,9 +368,41 @@ fn append_sampler_writes(
     }
 }
 
+fn append_root_view_writes(
+    ctx: DrawTranslateCtx<'_>,
+    root_views: &[BoundRootView],
+    writes: &mut Vec<DescriptorBindingWrite>,
+    written: &mut WrittenBindings,
+) {
+    for view in root_views {
+        let resolved = match view.source {
+            RootViewSource::Resource { handle, offset } => {
+                ctx.tables.resources.get(&handle).and_then(|res| {
+                    if let Some(buffer) = res.gpu_buffer {
+                        Some((
+                            0,
+                            buf_ref(buffer, offset, res.byte_size.saturating_sub(offset).max(1)),
+                        ))
+                    } else {
+                        res.gpu_image
+                            .map(|image| (1, DescriptorResourceRef::Image { image, view: None }))
+                    }
+                })
+            }
+            RootViewSource::RawUma { gpu_va } => ctx
+                .uma_staging
+                .and_then(|s| s.resolve_root_view(gpu_va))
+                .map(|(buffer, offset, range)| (0, buf_ref(buffer, offset, range))),
+        };
+        if let Some((set, resource)) = resolved {
+            push_unique_write(writes, written, set, view.param_index, resource);
+        }
+    }
+}
+
 pub(crate) fn build_descriptor_writes(
     ctx: DrawTranslateCtx<'_>,
-    root_views: &[(u32, u64, u64)],
+    root_views: &[BoundRootView],
     root_tables: &[(u32, u64)],
     root_signature: Option<u64>,
     bound_sampler_heap: Option<u64>,
@@ -388,45 +410,24 @@ pub(crate) fn build_descriptor_writes(
 ) -> Vec<DescriptorBindingWrite> {
     let mut writes = Vec::with_capacity(root_views.len() + root_tables.len());
     let mut written = WrittenBindings::new();
-
-    for &(param_idx, res_h, offset) in root_views {
-        let Some(res) = ctx.tables.resources.get(&res_h) else {
-            continue;
-        };
-        if let Some(buffer) = res.gpu_buffer {
-            let range = res.byte_size.saturating_sub(offset).max(1);
-            push_unique_write(
-                &mut writes,
-                &mut written,
-                0,
-                param_idx,
-                DescriptorResourceRef::Buffer {
-                    buffer,
-                    offset,
-                    range,
-                },
-            );
-        } else if let Some(image) = res.gpu_image {
-            push_unique_write(
-                &mut writes,
-                &mut written,
-                1,
-                param_idx,
-                DescriptorResourceRef::Image { image, view: None },
-            );
-        }
-    }
+    append_root_view_writes(ctx, root_views, &mut writes, &mut written);
 
     let mut slot0_aliases: Vec<(u32, u32, DescriptorResourceRef)> = Vec::new();
     let mut has_explicit_sampler_table = false;
     let mut max_table_sampler_slots = 0u32;
     for &(param_idx, base_gpu_handle) in root_tables {
+        let rs_limit = ctx.tables.root_table_slot_limit(root_signature, param_idx);
+        let table_limit = slot_limit
+            .zip(rs_limit)
+            .map(|(p, r)| p.min(r))
+            .or(slot_limit)
+            .or(rs_limit);
         let descriptors = collect_table_descriptors(
             ctx.tables,
             ctx.dev_handle,
             base_gpu_handle,
             ctx.live_guest_mem,
-            slot_limit,
+            table_limit,
         );
         if !descriptors.is_empty() {
             for (slot_idx, desc) in descriptors {

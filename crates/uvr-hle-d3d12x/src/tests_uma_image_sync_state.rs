@@ -231,6 +231,7 @@ pub(crate) fn execute_cmd(hx: &SyncStateHarness, live_guest_mem: bool) -> u64 {
     let ctx = ComInvokeContext {
         has_host_allocator: live_guest_mem,
         host_alloc_result: None,
+        com_alloc_result: None,
         guest_callback_result: None,
     };
     let outcome = hx.module.invoke_com_with_context(
@@ -288,17 +289,6 @@ fn failed_submit_does_not_commit_gpu_written_or_clear_cpu_dirty() {
     ok_slot(&hx.module, src_tex, 8, &[0, 0, 0]);
     ok_slot(&hx.module, src_tex, 9, &[0, 0]);
 
-    let src_img = gpu_image_of(&hx.module, src_tex.handle);
-    let rt_img = gpu_image_of(&hx.module, hx.rt.handle);
-    assert_eq!(
-        sync_flags(&hx.module, hx.dev.handle, src_img),
-        (false, true)
-    );
-    assert_eq!(
-        sync_flags(&hx.module, hx.dev.handle, rt_img),
-        (false, false)
-    );
-
     let src_proxy = make_proxy(ComInterfaceId::D3D12Resource, src_tex.handle);
     ok_slot(
         &hx.module,
@@ -325,6 +315,8 @@ fn failed_submit_does_not_commit_gpu_written_or_clear_cpu_dirty() {
         guard.fail_next_submit = true;
     }
     assert_ne!(execute_cmd(&hx, true), HRESULT_S_OK);
+    let src_img = gpu_image_of(&hx.module, src_tex.handle);
+    let rt_img = gpu_image_of(&hx.module, hx.rt.handle);
     assert_eq!(
         sync_flags(&hx.module, hx.dev.handle, src_img),
         (false, true)
@@ -354,7 +346,6 @@ fn failed_submit_does_not_commit_gpu_written_or_clear_cpu_dirty() {
 #[test]
 fn dropped_draws_without_pipeline_or_render_pass_do_not_mark_images_gpu_written() {
     let no_pipe = setup_sync_harness(false, None);
-    let rt_img = gpu_image_of(&no_pipe.module, no_pipe.rt.handle);
     ok_slot(
         &no_pipe.module,
         no_pipe.cmd,
@@ -365,6 +356,7 @@ fn dropped_draws_without_pipeline_or_render_pass_do_not_mark_images_gpu_written(
     ok_slot(&no_pipe.module, no_pipe.cmd, 12, &[3, 1, 0, 0]);
     ok_slot(&no_pipe.module, no_pipe.cmd, 9, &[]);
     assert_eq!(execute_cmd(&no_pipe, false), HRESULT_S_OK);
+    let rt_img = gpu_image_of(&no_pipe.module, no_pipe.rt.handle);
     assert_eq!(take_ops(&no_pipe.mock), Vec::new());
     assert_eq!(
         sync_flags(&no_pipe.module, no_pipe.dev.handle, rt_img),
@@ -379,7 +371,6 @@ fn dropped_draws_without_pipeline_or_render_pass_do_not_mark_images_gpu_written(
         D3D12_HEAP_TYPE_DEFAULT,
         &tex2d_desc(32, 32, 28, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS),
     );
-    let uav_img = gpu_image_of(&no_pass.module, uav_tex.handle);
     let uav_proxy = make_proxy(ComInterfaceId::D3D12Resource, uav_tex.handle);
     ok_slot(
         &no_pass.module,
@@ -392,6 +383,7 @@ fn dropped_draws_without_pipeline_or_render_pass_do_not_mark_images_gpu_written(
     ok_slot(&no_pass.module, no_pass.cmd, 12, &[3, 1, 0, 0]);
     ok_slot(&no_pass.module, no_pass.cmd, 9, &[]);
     assert_eq!(execute_cmd(&no_pass, false), HRESULT_S_OK);
+    let uav_img = gpu_image_of(&no_pass.module, uav_tex.handle);
     assert_eq!(take_ops(&no_pass.mock), Vec::new());
     assert_eq!(
         sync_flags(&no_pass.module, no_pass.dev.handle, uav_img),
@@ -412,7 +404,6 @@ fn unmap_null_on_gpu_written_image_keeps_clean_while_explicit_range_marks_dirty(
         uma_buf.addr(),
         &placed_tex_desc(16, 4, 28, 0x100, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET),
     );
-    let tex_img = gpu_image_of(&hx.module, tex.handle);
 
     let (rtv2_heap, rtv2_h, _) = create_heap(&hx.module, hx.dev, D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 0);
     let tex_proxy = make_proxy(ComInterfaceId::D3D12Resource, tex.handle);
@@ -431,6 +422,7 @@ fn unmap_null_on_gpu_written_image_keeps_clean_while_explicit_range_marks_dirty(
     );
     ok_slot(&hx.module, hx.cmd, 9, &[]);
     assert_eq!(execute_cmd(&hx, true), HRESULT_S_OK);
+    let tex_img = gpu_image_of(&hx.module, tex.handle);
     assert_eq!(take_ops(&hx.mock).len(), 1);
     assert_eq!(
         sync_flags(&hx.module, hx.dev.handle, tex_img),

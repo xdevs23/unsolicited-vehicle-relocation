@@ -13,7 +13,7 @@ use crate::memory_select::{
     plan_slab_or_dedicated, select_memory_type,
 };
 use crate::probe::query_memory_budgets;
-use crate::slab::{DedicatedResource, MemoryAllocation, MemorySlab};
+use crate::slab::{DedicatedRequirement, DedicatedResource, MemoryAllocation, MemorySlab};
 
 #[derive(Clone, Copy)]
 struct BackingRequest {
@@ -22,13 +22,14 @@ struct BackingRequest {
     request_size: u64,
     align: u64,
     device_address: bool,
-    dedicated: Option<DedicatedResource>,
+    dedicated_resource: Option<DedicatedResource>,
+    dedicated_required: bool,
 }
 
 fn query_image_memory_requirements(
     device: &ash::Device,
     image: vk::Image,
-) -> (vk::MemoryRequirements, bool) {
+) -> (vk::MemoryRequirements, DedicatedRequirement) {
     let req_info = vk::ImageMemoryRequirementsInfo2::default().image(image);
     let mut dedicated = vk::MemoryDedicatedRequirements::default();
     let mem_reqs = {
@@ -39,9 +40,21 @@ fn query_image_memory_requirements(
         }
         mem_reqs2.memory_requirements
     };
-    let prefer_dedicated = dedicated.requires_dedicated_allocation == vk::TRUE
-        || dedicated.prefers_dedicated_allocation == vk::TRUE;
-    (mem_reqs, prefer_dedicated)
+    let dedicated_req = DedicatedRequirement {
+        required: dedicated.requires_dedicated_allocation == vk::TRUE,
+        preferred: dedicated.prefers_dedicated_allocation == vk::TRUE,
+    };
+    (mem_reqs, dedicated_req)
+}
+
+#[derive(Clone, Copy)]
+struct ResourceAllocationRequest {
+    reqs: vk::MemoryRequirements,
+    role: MemoryRole,
+    is_linear: bool,
+    device_address: bool,
+    dedicated_resource: Option<DedicatedResource>,
+    dedicated_required: bool,
 }
 
 impl VulkanAllocator {
@@ -52,14 +65,19 @@ impl VulkanAllocator {
         role: MemoryRole,
         device_address: bool,
     ) -> Result<MemoryAllocation, VulkanError> {
-        let (reqs, dedicated_preferred) = query_buffer_memory_requirements(ctx.device, buffer);
+        let (reqs, dedicated_req) = query_buffer_memory_requirements(ctx.device, buffer);
+        let dedicated_resource = (dedicated_req.required || dedicated_req.preferred)
+            .then_some(DedicatedResource::Buffer(buffer));
         self.allocate_for_requirements(
             ctx,
-            reqs,
-            role,
-            true,
-            device_address,
-            dedicated_preferred.then_some(DedicatedResource::Buffer(buffer)),
+            ResourceAllocationRequest {
+                reqs,
+                role,
+                is_linear: true,
+                device_address,
+                dedicated_resource,
+                dedicated_required: dedicated_req.required,
+            },
         )
     }
 
@@ -68,28 +86,32 @@ impl VulkanAllocator {
         ctx: &AllocatorContext<'_>,
         image: vk::Image,
     ) -> Result<MemoryAllocation, VulkanError> {
-        let (reqs, dedicated_preferred) = query_image_memory_requirements(ctx.device, image);
+        let (reqs, dedicated_req) = query_image_memory_requirements(ctx.device, image);
+        let dedicated_resource = (dedicated_req.required || dedicated_req.preferred)
+            .then_some(DedicatedResource::Image(image));
         self.allocate_for_requirements(
             ctx,
-            reqs,
-            MemoryRole::GpuOnly,
-            false,
-            false,
-            dedicated_preferred.then_some(DedicatedResource::Image(image)),
+            ResourceAllocationRequest {
+                reqs,
+                role: MemoryRole::GpuOnly,
+                is_linear: false,
+                device_address: false,
+                dedicated_resource,
+                dedicated_required: dedicated_req.required,
+            },
         )
     }
 
     fn allocate_for_requirements(
         &mut self,
         ctx: &AllocatorContext<'_>,
-        reqs: vk::MemoryRequirements,
-        role: MemoryRole,
-        is_linear: bool,
-        device_address: bool,
-        dedicated: Option<DedicatedResource>,
+        req: ResourceAllocationRequest,
     ) -> Result<MemoryAllocation, VulkanError> {
-        let mem_type =
-            select_memory_type(&ctx.capabilities.memory_types, reqs.memory_type_bits, role)?;
+        let mem_type = select_memory_type(
+            &ctx.capabilities.memory_types,
+            req.reqs.memory_type_bits,
+            req.role,
+        )?;
         let atom_size = ctx.capabilities.limits.non_coherent_atom_size.get();
         let non_coherent_host = mem_type
             .properties
@@ -98,15 +120,15 @@ impl VulkanAllocator {
                 .properties
                 .contains(MemoryPropertyFlags::HOST_COHERENT);
         let effective_align = if non_coherent_host {
-            reqs.alignment.max(atom_size)
+            req.reqs.alignment.max(atom_size)
         } else {
-            reqs.alignment.max(1)
+            req.reqs.alignment.max(1)
         };
 
         let pool_key = PoolKey::new(
             mem_type.type_index,
-            TilingClass::from_is_linear(is_linear),
-            device_address,
+            TilingClass::from_is_linear(req.is_linear),
+            req.device_address,
             ctx.capabilities.limits.buffer_image_granularity.get(),
         );
 
@@ -115,11 +137,11 @@ impl VulkanAllocator {
             self.queue_pressure_event(PressureCause::AllocationEvent, None, false);
         }
 
-        if dedicated.is_none()
+        if !req.dedicated_required
             && let Some(pool) = self.pools.get_mut(&pool_key)
         {
             for slab in &mut pool.slabs {
-                if let Some(alloc) = slab.allocate(pool_key, reqs.size, effective_align) {
+                if let Some(alloc) = slab.allocate(pool_key, req.reqs.size, effective_align) {
                     return Ok(alloc);
                 }
             }
@@ -130,10 +152,11 @@ impl VulkanAllocator {
             BackingRequest {
                 pool_key,
                 mem_type,
-                request_size: reqs.size,
+                request_size: req.reqs.size,
                 align: effective_align,
-                device_address,
-                dedicated,
+                device_address: req.device_address,
+                dedicated_resource: req.dedicated_resource,
+                dedicated_required: req.dedicated_required,
             },
         )
     }
@@ -183,11 +206,11 @@ impl VulkanAllocator {
             max_memory_allocation_size: ctx.capabilities.limits.max_memory_allocation_size,
             heap_size_bytes: heap_size,
             remaining_heap_budget: remaining_budget,
-            dedicated_preferred: req.dedicated.is_some(),
+            dedicated_required: req.dedicated_required,
         })?;
 
         if plan.use_dedicated {
-            let dedicated_size = if req.dedicated.is_some() {
+            let dedicated_size = if req.dedicated_resource.is_some() {
                 req.request_size
             } else {
                 plan.candidate_size
@@ -218,11 +241,16 @@ impl VulkanAllocator {
             match self.try_create_slab_and_allocate(ctx, req, heap_idx, candidate) {
                 Ok(Some(alloc)) => return Ok(alloc),
                 Ok(None) => {
+                    let dedicated_size = if req.dedicated_resource.is_some() {
+                        req.request_size
+                    } else {
+                        plan.aligned_request
+                    };
                     return self.allocate_dedicated_tracked(
                         ctx,
                         req,
                         heap_idx,
-                        plan.aligned_request,
+                        dedicated_size,
                         remaining_budget,
                     );
                 }
@@ -312,7 +340,7 @@ impl VulkanAllocator {
             size,
             req.mem_type,
             req.device_address,
-            req.dedicated,
+            req.dedicated_resource,
         ) {
             Ok(alloc) => alloc,
             Err(VulkanError::Driver {
@@ -331,7 +359,7 @@ impl VulkanAllocator {
                         size,
                         req.mem_type,
                         req.device_address,
-                        req.dedicated,
+                        req.dedicated_resource,
                     ) {
                         Ok(alloc) => alloc,
                         Err(VulkanError::Driver {

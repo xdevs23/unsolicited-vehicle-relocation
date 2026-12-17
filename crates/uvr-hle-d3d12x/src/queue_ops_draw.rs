@@ -8,7 +8,8 @@ use uvr_gfx_core::{
 
 use crate::queue_ops_descriptors::build_descriptor_writes;
 use crate::state::{
-    BoundVertexBuffer, BufferSource, ObjectTables, RecordedDispatchState, RecordedDrawState,
+    BoundRootView, BoundVertexBuffer, BufferSource, ObjectTables, RecordedDispatchState,
+    RecordedDrawState,
 };
 use crate::uma_mirror::UmaStagingView;
 
@@ -110,7 +111,7 @@ struct RootBindingInputs<'a> {
     pipeline: PipelineHandle,
     is_compute: bool,
     root_constants: &'a [u32],
-    root_views: &'a [(u32, u64, u64)],
+    root_views: &'a [BoundRootView],
     root_tables: &'a [(u32, u64)],
     root_signature: Option<u64>,
     bound_sampler_heap: Option<u64>,

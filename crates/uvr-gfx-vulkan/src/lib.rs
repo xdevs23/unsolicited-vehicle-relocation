@@ -29,6 +29,8 @@ mod image_views_custom;
 mod instance;
 mod mapping;
 mod memory_select;
+#[cfg(test)]
+mod memory_select_tests;
 mod pipeline_build;
 mod pipeline_formats;
 mod pipeline_layout;

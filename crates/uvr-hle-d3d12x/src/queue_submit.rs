@@ -18,6 +18,7 @@ use crate::pso_resolve::{
 use crate::queue_com::notify_graphics_frame_boundary;
 use crate::queue_flush::{PersistentFlushJob, collect_mapped_source_flushes};
 use crate::queue_ops::translate_recorded_ops;
+use crate::resource_materialize::materialize_recorded_ops_resources;
 use crate::state::{D3D12XInner, RecordedCmdOp};
 use crate::uma_image_sync::{
     ImageDigestCommit, commit_gpu_written_images, commit_uma_image_digests,
@@ -111,6 +112,7 @@ fn translate_prepared_execution(
     let has_staging_bytes = uma_prep.as_ref().is_some_and(|p| {
         !p.packed.bytes.is_empty()
             && (!p.packed.offsets.is_empty()
+                || !p.packed.root_view_offsets.is_empty()
                 || !p.packed.rectlist_draws.is_empty()
                 || !p.packed.image_uploads.is_empty())
     });
@@ -128,6 +130,7 @@ fn translate_prepared_execution(
         .map(|(buffer, prep)| UmaStagingView {
             buffer,
             offsets: &prep.packed.offsets,
+            root_view_offsets: &prep.packed.root_view_offsets,
             rectlist_draws: &prep.packed.rectlist_draws,
         });
     let mut gpu_ops = Vec::with_capacity(ctx.recorded_ops.len());
@@ -169,16 +172,21 @@ fn prepare_execution_submission(
     inner: &D3D12XInner,
     ctx: &ExecutionContext<'_>,
 ) -> Result<PreparedExecution, D3D12XError> {
+    materialize_recorded_ops_resources(
+        inner,
+        ctx.dev_handle,
+        ctx.recorded_ops,
+        ctx.live_guest_mem,
+    )?;
     let page_store = inner.physical_page_store();
     let mut uma_prep = {
         let tables = inner.lock_tables()?;
         prepare_uma_staging(
+            inner,
             &tables,
             ctx.dev_handle,
             ctx.recorded_ops,
             ctx.live_guest_mem,
-            inner.surface_layout_calculator(),
-            page_store,
         )?
     };
     let new_uma_staging = allocate_new_uma_staging(uma_prep.as_ref())?;

@@ -3,7 +3,7 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use uvr_gfx_core::{BufferHandle, ContentDigest, DrawVariantKey, GraphicsDevice};
+use uvr_gfx_core::{BufferHandle, GraphicsDevice};
 use uvr_runtime_core::PhysicalPageStore;
 
 use crate::abi::{format_block_dim, format_bytes_per_element};
@@ -11,7 +11,7 @@ use crate::error::D3D12XError;
 use crate::queue_ops_descriptors::collect_table_descriptors;
 use crate::state::{
     BoundIndexBuffer, BufferSource, CbvSrvUavDescriptor, ObjectTables, RecordedBufferImageCopy,
-    RecordedCmdOp,
+    RecordedCmdOp, RootBindingView, RootViewSource, TableScanLimit,
 };
 use crate::uma_read::read_live_uma_bytes;
 
@@ -75,19 +75,24 @@ impl FlushCollector<'_> {
         Ok(())
     }
 
-    fn push_root_bindings(
-        &mut self,
-        pipeline: (ContentDigest, &DrawVariantKey),
-        root_views: &[(u32, u64, u64)],
-        root_tables: &[(u32, u64)],
-    ) -> Result<(), D3D12XError> {
-        let slot_limit =
-            self.tables
-                .resolved_pipeline_slot_limit(self.dev_handle, pipeline.0, pipeline.1);
-        for &(_, res_h, offset) in root_views {
-            self.push(res_h, offset, Some(D3D12_MAX_ROOT_CBV_BYTES))?;
+    fn push_root_bindings(&mut self, bindings: RootBindingView<'_>) -> Result<(), D3D12XError> {
+        for view in bindings.root_views {
+            if let RootViewSource::Resource { handle, offset } = view.source {
+                self.push(handle, offset, Some(D3D12_MAX_ROOT_CBV_BYTES))?;
+            }
         }
-        for &(_, base_gpu_handle) in root_tables {
+        for &(param_idx, base_gpu_handle) in bindings.root_tables {
+            let slot_limit = match self.tables.effective_table_slot_limit(
+                self.dev_handle,
+                bindings.pipeline_digest,
+                bindings.variant,
+                bindings.root_signature,
+                param_idx,
+            ) {
+                TableScanLimit::Skip => continue,
+                TableScanLimit::Bounded(n) => Some(n),
+                TableScanLimit::Unbounded => None,
+            };
             for (_, desc) in collect_table_descriptors(
                 self.tables,
                 self.dev_handle,
@@ -153,12 +158,10 @@ pub fn collect_mapped_source_flushes(
                 {
                     collector.push(handle, offset, (size > 0).then_some(size))?;
                 }
-                let pipe = (state.pipeline_digest, &state.variant);
-                collector.push_root_bindings(pipe, &state.root_views, &state.root_tables)?;
+                collector.push_root_bindings(state.root_bindings())?;
             }
             RecordedCmdOp::Dispatch(state) => {
-                let pipe = (state.pipeline_digest, &state.variant);
-                collector.push_root_bindings(pipe, &state.root_views, &state.root_tables)?;
+                collector.push_root_bindings(state.root_bindings())?;
             }
             RecordedCmdOp::CopyImageToBuffer(_)
             | RecordedCmdOp::CopyImage { .. }

@@ -7,6 +7,7 @@ use uvr_runtime_core::{
     ApiStatus, ComCallOutcome, DxMetricKind, PageMappingBatch, PageMappingRange, RuntimeError,
 };
 
+use crate::abi::D3D12_RESOURCE_DIMENSION_BUFFER;
 use crate::error::{D3D12XError, HRESULT_E_INVALIDARG, HRESULT_S_OK};
 use crate::object_com::{com_err, com_ok};
 use crate::state::D3D12XInner;
@@ -155,13 +156,14 @@ fn invalidate_remapped_uma_image_digests(
     let Some(dev) = devices.get_mut(&dev_handle) else {
         return Ok(());
     };
-    for res in resources.values() {
-        if res.device_handle != dev_handle || res.gpu_va == 0 || res.byte_size == 0 {
+    for res in resources.values_mut() {
+        if res.device_handle != dev_handle
+            || res.desc.dimension == D3D12_RESOURCE_DIMENSION_BUFFER
+            || res.gpu_va == 0
+            || res.byte_size == 0
+        {
             continue;
         }
-        let Some(gpu_image) = res.gpu_image else {
-            continue;
-        };
         let res_end = res.gpu_va.saturating_add(res.byte_size);
         let overlaps = parsed.iter().any(|batch| {
             batch.destination_va < batch.span_end
@@ -169,10 +171,14 @@ fn invalidate_remapped_uma_image_digests(
                 && batch.destination_va < res_end
         });
         if overlaps {
-            let sync = dev.image_sync.entry(gpu_image).or_default();
-            sync.cpu_image_dirty = true;
-            sync.dirty_generation = sync.dirty_generation.wrapping_add(1);
-            sync.last_uma_image_digest = None;
+            if let Some(gpu_image) = res.gpu_image {
+                let sync = dev.image_sync.entry(gpu_image).or_default();
+                sync.cpu_image_dirty = true;
+                sync.dirty_generation = sync.dirty_generation.wrapping_add(1);
+                sync.last_uma_image_digest = None;
+            } else {
+                res.backing_flags.set_pending_cpu_image_dirty();
+            }
         }
     }
     Ok(())

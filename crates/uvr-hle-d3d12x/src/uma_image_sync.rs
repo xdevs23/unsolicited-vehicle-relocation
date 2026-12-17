@@ -18,7 +18,10 @@ use crate::resource_alloc::{is_linear_texture_layout, resolve_surface_desc_for_r
 use crate::resource_subresource::{
     append_tight_linear_rows, compute_linear_subresource_layout, mip_dimensions,
 };
-use crate::state::{CbvSrvUavDescriptor, ObjectTables, RecordedCmdOp, ResourceState};
+use crate::state::{
+    CbvSrvUavDescriptor, ObjectTables, RecordedCmdOp, ResourceState, RootBindingView,
+    RootViewSource, TableScanLimit,
+};
 use crate::uma_read::read_live_uma_bytes;
 
 const GPU_WRITABLE_IMAGE_FLAGS: u32 = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET
@@ -83,23 +86,32 @@ const fn image_staging_align(bpe: usize) -> Option<usize> {
 fn collect_pipeline_source_images(
     tables: &ObjectTables,
     dev_handle: u64,
-    pipeline: (uvr_gfx_core::ContentDigest, &uvr_gfx_core::DrawVariantKey),
-    root_views: &[(u32, u64, u64)],
-    root_tables: &[(u32, u64)],
+    bindings: RootBindingView<'_>,
     live_guest_mem: bool,
     out: &mut Vec<u64>,
 ) {
-    let slot_limit = tables.resolved_pipeline_slot_limit(dev_handle, pipeline.0, pipeline.1);
-    for &(_, res_h, _) in root_views {
-        if tables
-            .resources
-            .get(&res_h)
-            .is_some_and(|r| r.gpu_image.is_some())
+    for view in bindings.root_views {
+        if let RootViewSource::Resource { handle, .. } = view.source
+            && tables
+                .resources
+                .get(&handle)
+                .is_some_and(|r| r.gpu_image.is_some())
         {
-            out.push(res_h);
+            out.push(handle);
         }
     }
-    for &(_, base_gpu_handle) in root_tables {
+    for &(param_idx, base_gpu_handle) in bindings.root_tables {
+        let slot_limit = match tables.effective_table_slot_limit(
+            dev_handle,
+            bindings.pipeline_digest,
+            bindings.variant,
+            bindings.root_signature,
+            param_idx,
+        ) {
+            TableScanLimit::Skip => continue,
+            TableScanLimit::Bounded(n) => Some(n),
+            TableScanLimit::Unbounded => None,
+        };
         for (_, desc) in collect_table_descriptors(
             tables,
             dev_handle,
@@ -128,16 +140,10 @@ fn collect_source_image_handles(
     let mut handles = Vec::new();
     for op in recorded_ops {
         let bindings = match op {
-            RecordedCmdOp::Draw { state, .. } | RecordedCmdOp::DrawIndexed { state, .. } => Some((
-                (state.pipeline_digest, &state.variant),
-                state.root_views.as_slice(),
-                state.root_tables.as_slice(),
-            )),
-            RecordedCmdOp::Dispatch(state) => Some((
-                (state.pipeline_digest, &state.variant),
-                state.root_views.as_slice(),
-                state.root_tables.as_slice(),
-            )),
+            RecordedCmdOp::Draw { state, .. } | RecordedCmdOp::DrawIndexed { state, .. } => {
+                Some(state.root_bindings())
+            }
+            RecordedCmdOp::Dispatch(state) => Some(state.root_bindings()),
             RecordedCmdOp::CopyImage { src_image, .. } => {
                 handles.push(*src_image);
                 None
@@ -162,13 +168,11 @@ fn collect_source_image_handles(
             | RecordedCmdOp::ClearDepthStencil { .. }
             | RecordedCmdOp::MemoryBarrier { .. } => None,
         };
-        if let Some((pipeline, views, root_tables)) = bindings {
+        if let Some(bindings) = bindings {
             collect_pipeline_source_images(
                 tables,
                 dev_handle,
-                pipeline,
-                views,
-                root_tables,
+                bindings,
                 live_guest_mem,
                 &mut handles,
             );

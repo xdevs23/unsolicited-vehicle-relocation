@@ -11,6 +11,7 @@ use crate::descriptor_mem::{write_guest_descriptor, write_guest_sampler_descript
 use crate::error::{HRESULT_E_INVALIDARG, HRESULT_S_OK};
 use crate::object_com::{com_err, com_ok};
 use crate::pso_enums::decode_dxgi_format;
+use crate::resource_materialize::mark_resource_attachment_usage;
 use crate::sampler_decode::decode_d3d12_sampler_desc;
 use crate::srv_decode::{
     D3D12ShaderResourceViewDescRaw, D3D12UnorderedAccessViewDescRaw, decode_buffer_srv_range,
@@ -54,6 +55,9 @@ pub fn handle_create_rtv_or_dsv(
             .map_or(0, |r| r.desc.format)
     };
     let format = decode_dxgi_format(raw_format);
+    if let Some(h) = res_handle {
+        mark_resource_attachment_usage(&mut tables, h, is_dsv);
+    }
     if let Some(dev) = tables.devices.get_mut(&device_handle) {
         if is_dsv {
             set_tracked_view(

@@ -219,10 +219,11 @@ fn queue_slot31_masks_dirty_u32_args_decodes_all_range_kinds_and_invalidates_dig
     let tex_desc = placed_tex_desc(16, 4, 61, 0x100, 0);
     let tex_res = create_placed_tex(&hx.module, hx.dev, tex_buf.addr(), &tex_desc);
     let other_res = create_placed_tex(&hx.module, hx.dev, other_buf.addr(), &tex_desc);
-    let tex_img = gpu_image_of(&hx, tex_res.handle);
-    let other_img = gpu_image_of(&hx, other_res.handle);
 
     sample_texture_once(&hx, tex_res.handle);
+    sample_texture_once(&hx, other_res.handle);
+    let tex_img = gpu_image_of(&hx, tex_res.handle);
+    let other_img = gpu_image_of(&hx, other_res.handle);
     {
         let Ok(mut tables) = hx.module.inner.lock_tables() else {
             panic!("tables lock poisoned");

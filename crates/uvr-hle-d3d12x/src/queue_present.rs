@@ -15,6 +15,7 @@ use crate::abi::D3D12PresentPlaneParameters;
 use crate::error::{D3D12XError, HRESULT_S_OK};
 use crate::object_com::{com_err, com_ok};
 use crate::queue_com::notify_graphics_frame_boundary;
+use crate::resource_materialize::{ensure_resource_backing_gpu, mark_resource_attachment_usage};
 use crate::state::D3D12XInner;
 
 pub(crate) struct CreatedSwapchain {
@@ -205,6 +206,18 @@ fn execute_present_job(
 
 pub(crate) fn queue_present_x(inner: &D3D12XInner, handle: u64, args: &[u64]) -> ComCallOutcome {
     let present_res_handle = read_present_plane_resource(args);
+    if let Some(res_h) = present_res_handle {
+        {
+            let mut tables = match inner.lock_tables() {
+                Ok(guard) => guard,
+                Err(err) => return com_err(&err),
+            };
+            mark_resource_attachment_usage(&mut tables, res_h, false);
+        }
+        if let Err(err) = ensure_resource_backing_gpu(inner, res_h) {
+            return com_err(&err);
+        }
+    }
     let (dev_handle, last_ticket, resolver, present_job) = {
         let mut tables = match inner.lock_tables() {
             Ok(guard) => guard,

@@ -7,8 +7,8 @@ use uvr_gfx_core::{
     Alignment, ApiVersion, BufferDesc, BufferHandle, ColorSpacePreference, CompiledShaderStage,
     DeviceKind, DeviceLimits, DeviceOpenRequest, DisplayHandle, DrawVariantKey, DriverIdentity,
     GfxError, GpuCapabilities, GpuFeatureFlags, GpuPressureObserver, GraphicsBackend,
-    GraphicsDevice, ImageDesc, ImageHandle, MemoryBudgetSnapshot, MemoryPoolStats, ObserverId,
-    PipelineCacheIdentity, PipelineHandle, PipelineLayoutDesc, PipelineLayoutHandle,
+    GraphicsDevice, ImageDesc, ImageHandle, ImageUsageFlags, MemoryBudgetSnapshot, MemoryPoolStats,
+    ObserverId, PipelineCacheIdentity, PipelineHandle, PipelineLayoutDesc, PipelineLayoutHandle,
     PipelineLibraryHandle, PipelineLibraryPart, PipelineLinkMode, PipelineStageMask,
     PipelineStateDescriptor, PixelFormat, PresentModeKind, PresentSurfaceProvider, PresentTarget,
     PresentationFailureKind, QueueRole, ReclaimOutcome, RecordedGpuOp, StagingUploadResult,
@@ -17,12 +17,14 @@ use uvr_gfx_core::{
     SwapchainInfo, TimelinePoint, UploadRoute, WindowHandle,
 };
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
 pub enum TicketWaitMode {
+    #[default]
     Immediate,
     Deferred,
 }
 
+#[derive(Default)]
 pub struct MockGpuState {
     pub next_buf: u64,
     pub next_img: u64,
@@ -31,6 +33,8 @@ pub struct MockGpuState {
     pub destroyed_buffers: usize,
     pub created_images: usize,
     pub destroyed_images: usize,
+    pub created_image_usages: Vec<(ImageHandle, ImageUsageFlags)>,
+    pub fail_next_alloc_oom: u32,
     pub presented_images: Vec<ImageHandle>,
     pub open_requests: Vec<bool>,
     pub fail_presentation_open: bool,
@@ -46,26 +50,7 @@ pub struct MockGpuState {
 
 impl MockGpuState {
     pub fn new() -> Self {
-        Self {
-            next_buf: 0,
-            next_img: 0,
-            next_point: 0,
-            created_buffers: 0,
-            destroyed_buffers: 0,
-            created_images: 0,
-            destroyed_images: 0,
-            presented_images: Vec::new(),
-            open_requests: Vec::new(),
-            fail_presentation_open: false,
-            fail_unorm_swapchain: false,
-            uploads: Vec::new(),
-            submitted_ops: Vec::new(),
-            fail_next_submit: false,
-            completed_point: 0,
-            ticket_wait_mode: TicketWaitMode::Immediate,
-            wait_ticket_calls: 0,
-            wait_cv: Arc::new(Condvar::new()),
-        }
+        Self::default()
     }
 }
 
@@ -181,8 +166,15 @@ impl GraphicsDevice for MockGraphicsDevice {
         Ok(MemoryPoolStats::default())
     }
 
-    fn create_buffer(&self, _desc: &BufferDesc) -> Result<BufferHandle, GfxError> {
+    fn create_buffer(&self, desc: &BufferDesc) -> Result<BufferHandle, GfxError> {
         let mut guard = self.lock()?;
+        if guard.fail_next_alloc_oom > 0 {
+            guard.fail_next_alloc_oom -= 1;
+            return Err(GfxError::OutOfDeviceMemory {
+                requested_bytes: desc.size.get(),
+                available_bytes: Some(0),
+            });
+        }
         guard.next_buf += 1;
         guard.created_buffers += 1;
         let id = NonZeroU64::new(guard.next_buf).ok_or(GfxError::HandleSpaceExhausted)?;
@@ -201,10 +193,19 @@ impl GraphicsDevice for MockGraphicsDevice {
             });
         }
         let mut guard = self.lock()?;
+        if guard.fail_next_alloc_oom > 0 {
+            guard.fail_next_alloc_oom -= 1;
+            return Err(GfxError::OutOfDeviceMemory {
+                requested_bytes: 4096,
+                available_bytes: Some(0),
+            });
+        }
         guard.next_img += 1;
         guard.created_images += 1;
         let id = NonZeroU64::new(guard.next_img).ok_or(GfxError::HandleSpaceExhausted)?;
-        Ok(ImageHandle::new(id))
+        let handle = ImageHandle::new(id);
+        guard.created_image_usages.push((handle, desc.usage));
+        Ok(handle)
     }
 
     fn destroy_image(&self, _handle: ImageHandle) -> Result<(), GfxError> {

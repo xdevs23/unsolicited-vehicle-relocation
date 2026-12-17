@@ -185,14 +185,10 @@ impl XgModule {
         let (Some(plane), Some(mip)) = (arg_u32_at(args, 0), arg_u32_at(args, 1)) else {
             return com_hresult(u64::MAX);
         };
-        let layout = match self.inner.get_computer(handle) {
-            Ok(layout) => layout,
-            Err(err) => return com_offset_error(err),
-        };
-        match layout.mip_level_offset_bytes(plane, mip) {
-            Ok(offset) => com_hresult(offset),
-            Err(err) => com_offset_error(err),
-        }
+        self.inner
+            .get_computer(handle)
+            .and_then(|layout| layout.mip_level_offset_bytes(plane, mip))
+            .map_or_else(com_offset_error, com_hresult)
     }
 
     fn get_texel_element_offset(&self, handle: u64, args: &[u64]) -> ComCallOutcome {
@@ -209,14 +205,10 @@ impl XgModule {
         let Ok(x) = u32::try_from(x_raw) else {
             return com_offset_error(XgError::OutOfBounds);
         };
-        let layout = match self.inner.get_computer(handle) {
-            Ok(layout) => layout,
-            Err(err) => return com_offset_error(err),
-        };
-        match texel_element_offset_bytes(&layout, plane, mip, x, y, z, sample) {
-            Ok(offset) => com_hresult(offset),
-            Err(err) => com_offset_error(err),
-        }
+        self.inner
+            .get_computer(handle)
+            .and_then(|layout| texel_element_offset_bytes(&layout, plane, mip, x, y, z, sample))
+            .map_or_else(com_offset_error, com_hresult)
     }
 
     fn write_resource_tiling(&self, handle: u64, args: &[u64]) -> Result<(), XgError> {
@@ -264,11 +256,9 @@ impl XgModule {
                 for idx in 0..count {
                     let subresource = first_subres.checked_add(idx).ok_or(XgError::Overflow)?;
                     let tiling = compute_subresource_tiling(&layout, subresource)?;
-                    let offset = u64::from(idx)
+                    let dst = u64::from(idx)
                         .checked_mul(stride)
-                        .ok_or(XgError::Overflow)?;
-                    let dst = subres_tilings_ptr
-                        .checked_add(offset)
+                        .and_then(|off| subres_tilings_ptr.checked_add(off))
                         .ok_or(XgError::Overflow)?;
                     // SAFETY: Guest array pointer arrives as raw integer; `write_aligned` validates non-null, alignment, and bounds for caller-owned `XgSubresourceTiling` entries.
                     unsafe { write_aligned(dst, tiling) }?;
@@ -288,33 +278,30 @@ impl XgModule {
         handle: u64,
         select: impl FnOnce(&ComputedTextureLayout) -> u64,
     ) -> ComCallOutcome {
-        match self.inner.get_computer(handle) {
-            Ok(layout) => com_hresult(select(&layout)),
-            Err(err) => {
-                report_error(&err);
-                com_status(err.api_status(), 0)
-            }
-        }
+        self.inner
+            .get_computer(handle)
+            .map_or_else(com_zero_error, |layout| com_hresult(select(&layout)))
     }
 
     fn get_resource_tiling(&self, handle: u64, args: &[u64]) -> ComCallOutcome {
-        match self.write_resource_tiling(handle, args) {
-            Ok(()) => com_hresult(0),
-            Err(err) => {
-                report_error(&err);
-                com_status(err.api_status(), 0)
-            }
-        }
+        self.write_resource_tiling(handle, args)
+            .map_or_else(com_zero_error, |()| com_hresult(0))
     }
 
-    fn copy_subresource(&self, handle: u64, args: &[u64], into_tiled: bool) -> ComCallOutcome {
+    fn copy_subresource(
+        &self,
+        handle: u64,
+        slot: u16,
+        args: &[u64],
+        into_tiled: bool,
+    ) -> ComCallOutcome {
         let (
             Some(&dst_addr),
             Some(plane),
             Some(subresource),
             Some(&src_addr),
-            Some(row_pitch_u32),
-            Some(slice_pitch_u32),
+            Some(row),
+            Some(slice),
         ) = (
             args.first(),
             arg_u32_at(args, 1),
@@ -326,17 +313,26 @@ impl XgModule {
         else {
             return com_hresult(HRESULT_E_INVALIDARG);
         };
-        let row_pitch = u64::from(row_pitch_u32);
-        let slice_pitch = u64::from(slice_pitch_u32);
         let layout = match self.inner.get_computer(handle) {
             Ok(layout) => layout,
             Err(err) => return com_error(err),
         };
-        let plan =
-            match prepare_subresource_copy(&layout, plane, subresource, row_pitch, slice_pitch) {
-                Ok(plan) => plan,
-                Err(err) => return com_error(err),
-            };
+        let plan = match prepare_subresource_copy(
+            &layout,
+            plane,
+            subresource,
+            u64::from(row),
+            u64::from(slice),
+        ) {
+            Ok(plan) => plan,
+            Err(err) => {
+                eprintln!(
+                    "uvr-hle-xg: copy_subresource slot={slot} argc={} args={args:#x?}: {err}",
+                    args.len()
+                );
+                return com_status(error_status(err), err.to_hresult());
+            }
+        };
 
         // SAFETY: Unavoidable across the COM FFI boundary because guest source and destination
         // buffers arrive as raw integer addresses. `copy_subresource_raw` verifies non-null,
@@ -344,9 +340,8 @@ impl XgModule {
         // per-span bounds without creating whole-resource aliasing slices; the caller guarantees
         // readable source spans and exclusively writable destination spans for the target
         // subresource.
-        let result =
-            unsafe { copy_subresource_raw(&layout, plane, &plan, src_addr, dst_addr, into_tiled) };
-        match result {
+        match unsafe { copy_subresource_raw(&layout, plane, &plan, src_addr, dst_addr, into_tiled) }
+        {
             Ok(()) => com_hresult(HRESULT_S_OK),
             Err(err) => com_error(err),
         }
@@ -392,8 +387,8 @@ impl ComDispatcher for XgModule {
             5 => self.get_mip_level_offset(handle, args),
             6 => self.get_texel_element_offset(handle, args),
             7 | 11 => com_hresult(HRESULT_E_NOTIMPL),
-            8 => self.copy_subresource(handle, args, true),
-            9 => self.copy_subresource(handle, args, false),
+            8 => self.copy_subresource(handle, slot, args, true),
+            9 => self.copy_subresource(handle, slot, args, false),
             10 => self.get_resource_tiling(handle, args),
             _ => com_not_impl(),
         }
@@ -403,13 +398,10 @@ impl ComDispatcher for XgModule {
         if ComInterfaceId::from_u32(iface_id) != Some(ComInterfaceId::XgTextureComputer) {
             return;
         }
-        match self.inner.lock_computers() {
-            Ok(mut computers) => {
-                if let Some(removed) = computers.remove(&handle) {
-                    drop(removed);
-                }
-            }
-            Err(err) => report_error(&err),
+        if let Ok(mut computers) = self.inner.lock_computers() {
+            drop(computers.remove(&handle));
+        } else {
+            report_error(&XgError::StatePoisoned);
         }
     }
 }
@@ -459,6 +451,11 @@ fn call_error(err: XgError) -> CallOutcome {
 fn com_error(err: XgError) -> ComCallOutcome {
     report_error(&err);
     com_status(error_status(err), err.to_hresult())
+}
+
+fn com_zero_error(err: XgError) -> ComCallOutcome {
+    report_error(&err);
+    com_status(err.api_status(), 0)
 }
 
 fn com_offset_error(err: XgError) -> ComCallOutcome {

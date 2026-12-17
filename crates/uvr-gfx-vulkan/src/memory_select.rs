@@ -3,6 +3,8 @@
 
 use uvr_gfx_core::{GfxError, MemoryPropertyFlags, MemoryRole, MemoryTypeInfo, UploadRoute};
 
+const SMALL_HEAP_SLAB_CAP_FLOOR: u64 = 64 * 1024 * 1024;
+
 #[must_use]
 pub const fn align_up(value: u64, align: u64) -> Option<u64> {
     if align == 0 || !align.is_power_of_two() {
@@ -176,12 +178,12 @@ pub struct SlabPlanInput {
     pub max_memory_allocation_size: u64,
     pub heap_size_bytes: u64,
     pub remaining_heap_budget: Option<u64>,
-    pub dedicated_preferred: bool,
+    pub dedicated_required: bool,
 }
 
 pub fn plan_slab_or_dedicated(input: SlabPlanInput) -> Result<SlabSizePlan, GfxError> {
     let raw_hard_cap = input.max_memory_allocation_size.min(input.heap_size_bytes);
-    if input.dedicated_preferred {
+    if input.dedicated_required {
         if input.request_size > raw_hard_cap {
             return Err(GfxError::OutOfDeviceMemory {
                 requested_bytes: input.request_size,
@@ -221,33 +223,44 @@ pub fn plan_slab_or_dedicated(input: SlabPlanInput) -> Result<SlabSizePlan, GfxE
     let soft_cap = input.remaining_heap_budget.map_or(hard_cap, |rem| {
         align_down(rem, input.atom_size).min(hard_cap)
     });
+    let heap_share = align_down(input.heap_size_bytes / 16, input.atom_size);
+    let small_heap_share =
+        align_down(input.heap_size_bytes / 4, input.atom_size).min(SMALL_HEAP_SLAB_CAP_FLOOR);
+    let target_heap_cap = heap_share.max(small_heap_share);
+    let slab_cap = if target_heap_cap >= input.atom_size {
+        soft_cap.min(target_heap_cap)
+    } else {
+        soft_cap
+    };
 
+    if aligned_request > slab_cap / 2 {
+        return Ok(SlabSizePlan {
+            candidate_size: aligned_request,
+            aligned_request,
+            hard_cap,
+            use_dedicated: true,
+        });
+    }
+
+    let min_for_request = aligned_request
+        .saturating_mul(2)
+        .checked_next_power_of_two()
+        .unwrap_or(slab_cap);
     let raw_next = match input.last_slab_size {
         None => input
             .request_size
             .checked_next_power_of_two()
-            .unwrap_or(hard_cap),
-        Some(prev) => prev.saturating_mul(2),
+            .unwrap_or(slab_cap),
+        Some(prev) => prev.saturating_mul(2).max(min_for_request),
     };
-    let next_aligned = align_up(raw_next, input.atom_size).unwrap_or(hard_cap);
-    let capped_slab = next_aligned
-        .min(soft_cap.max(aligned_request))
-        .max(aligned_request);
-
-    let exceeds_half = match input.last_slab_size {
-        Some(_) => aligned_request > capped_slab / 2,
-        None => aligned_request > hard_cap / 2,
-    };
+    let next_aligned = align_up(raw_next, input.atom_size).unwrap_or(slab_cap);
+    let capped_slab = next_aligned.min(slab_cap).max(aligned_request);
 
     Ok(SlabSizePlan {
-        candidate_size: if exceeds_half {
-            aligned_request
-        } else {
-            capped_slab
-        },
+        candidate_size: capped_slab,
         aligned_request,
         hard_cap,
-        use_dedicated: exceeds_half,
+        use_dedicated: false,
     })
 }
 
@@ -260,189 +273,4 @@ pub fn halve_slab_candidate(current: u64, aligned_request: u64, atom_size: u64) 
         .unwrap_or(aligned_request)
         .max(aligned_request);
     (halved < current).then_some(halved)
-}
-
-#[cfg(test)]
-mod tests {
-    use uvr_gfx_core::{GfxError, MemoryPropertyFlags, MemoryRole, MemoryTypeInfo, UploadRoute};
-
-    use crate::memory_select::{
-        PoolKey, SlabPlanInput, TilingClass, derive_upload_route, halve_slab_candidate,
-        plan_slab_or_dedicated, select_memory_type,
-    };
-
-    #[test]
-    fn discrete_gpu_prefers_pure_vram_for_gpu_only_and_host_cached_for_upload_skipping_rebar() {
-        let types = [
-            MemoryTypeInfo {
-                type_index: 0,
-                heap_index: 0,
-                properties: MemoryPropertyFlags::DEVICE_LOCAL,
-            },
-            MemoryTypeInfo {
-                type_index: 1,
-                heap_index: 0,
-                properties: MemoryPropertyFlags::DEVICE_LOCAL
-                    | MemoryPropertyFlags::HOST_VISIBLE
-                    | MemoryPropertyFlags::HOST_COHERENT,
-            },
-            MemoryTypeInfo {
-                type_index: 2,
-                heap_index: 1,
-                properties: MemoryPropertyFlags::HOST_VISIBLE
-                    | MemoryPropertyFlags::HOST_COHERENT
-                    | MemoryPropertyFlags::HOST_CACHED,
-            },
-            MemoryTypeInfo {
-                type_index: 3,
-                heap_index: 0,
-                properties: MemoryPropertyFlags::DEVICE_LOCAL | MemoryPropertyFlags::PROTECTED,
-            },
-        ];
-
-        let Ok(gpu_type) = select_memory_type(&types, 0b1111, MemoryRole::GpuOnly) else {
-            panic!("must select GpuOnly type");
-        };
-        assert_eq!(gpu_type.type_index, 0);
-        assert_eq!(derive_upload_route(gpu_type), UploadRoute::StagedCopy);
-
-        let Ok(upload_type) = select_memory_type(&types, 0b1111, MemoryRole::Upload) else {
-            panic!("must select Upload type");
-        };
-        assert_eq!(upload_type.type_index, 2);
-        assert_eq!(derive_upload_route(upload_type), UploadRoute::DirectWrite);
-
-        let Ok(readback_type) = select_memory_type(&types, 0b1111, MemoryRole::Readback) else {
-            panic!("must select Readback type");
-        };
-        assert_eq!(readback_type.type_index, 2);
-
-        assert_eq!(
-            select_memory_type(&types, 0b1000, MemoryRole::GpuOnly),
-            Err(GfxError::NoCompatibleMemoryType {
-                role: MemoryRole::GpuOnly,
-            })
-        );
-    }
-
-    #[test]
-    fn uma_prefers_host_cached_for_upload_and_granularity_one_collapses_tiling_class() {
-        let uma_types = [
-            MemoryTypeInfo {
-                type_index: 0,
-                heap_index: 0,
-                properties: MemoryPropertyFlags::DEVICE_LOCAL
-                    | MemoryPropertyFlags::HOST_VISIBLE
-                    | MemoryPropertyFlags::HOST_COHERENT,
-            },
-            MemoryTypeInfo {
-                type_index: 1,
-                heap_index: 0,
-                properties: MemoryPropertyFlags::DEVICE_LOCAL
-                    | MemoryPropertyFlags::HOST_VISIBLE
-                    | MemoryPropertyFlags::HOST_COHERENT
-                    | MemoryPropertyFlags::HOST_CACHED,
-            },
-        ];
-
-        let Ok(gpu_type) = select_memory_type(&uma_types, 0b11, MemoryRole::GpuOnly) else {
-            panic!("must select UMA GpuOnly type");
-        };
-        assert_eq!(derive_upload_route(gpu_type), UploadRoute::DirectWrite);
-
-        let Ok(upload_type) = select_memory_type(&uma_types, 0b11, MemoryRole::Upload) else {
-            panic!("must select UMA Upload type");
-        };
-        assert_eq!(upload_type.type_index, 1);
-
-        assert_eq!(
-            PoolKey::new(0, TilingClass::Linear, false, 1),
-            PoolKey::new(0, TilingClass::NonLinear, false, 1)
-        );
-        assert_ne!(
-            PoolKey::new(0, TilingClass::Linear, false, 4096),
-            PoolKey::new(0, TilingClass::NonLinear, false, 4096)
-        );
-    }
-
-    #[test]
-    fn dedicated_buffer_uses_exact_requirements_size_while_slabs_round_to_atom_size() {
-        let Ok(dedicated) = plan_slab_or_dedicated(SlabPlanInput {
-            request_size: 5000,
-            atom_size: 64,
-            last_slab_size: None,
-            max_memory_allocation_size: 1 << 30,
-            heap_size_bytes: 1 << 30,
-            remaining_heap_budget: Some(1 << 29),
-            dedicated_preferred: true,
-        }) else {
-            panic!("dedicated plan must succeed");
-        };
-        assert!(dedicated.use_dedicated);
-        assert_eq!(dedicated.candidate_size, 5000);
-
-        let Ok(slab) = plan_slab_or_dedicated(SlabPlanInput {
-            request_size: 3000,
-            atom_size: 64,
-            last_slab_size: None,
-            max_memory_allocation_size: 1 << 30,
-            heap_size_bytes: 1 << 30,
-            remaining_heap_budget: Some(1 << 29),
-            dedicated_preferred: false,
-        }) else {
-            panic!("slab plan must succeed");
-        };
-        assert!(!slab.use_dedicated);
-        assert_eq!(slab.candidate_size % 64, 0);
-        assert_eq!(slab.candidate_size, 4096);
-    }
-
-    #[test]
-    fn geometric_slab_plan_doubles_caps_and_halves_on_fallback() {
-        let Ok(first) = plan_slab_or_dedicated(SlabPlanInput {
-            request_size: 3000,
-            atom_size: 64,
-            last_slab_size: None,
-            max_memory_allocation_size: 1 << 30,
-            heap_size_bytes: 1 << 30,
-            remaining_heap_budget: Some(1 << 29),
-            dedicated_preferred: false,
-        }) else {
-            panic!("first slab plan must succeed");
-        };
-        assert!(!first.use_dedicated);
-        assert_eq!(first.candidate_size, 4096);
-
-        let Ok(second) = plan_slab_or_dedicated(SlabPlanInput {
-            request_size: 2048,
-            atom_size: 64,
-            last_slab_size: Some(4096),
-            max_memory_allocation_size: 1 << 30,
-            heap_size_bytes: 1 << 30,
-            remaining_heap_budget: Some(1 << 29),
-            dedicated_preferred: false,
-        }) else {
-            panic!("second slab plan must succeed");
-        };
-        assert!(!second.use_dedicated);
-        assert_eq!(second.candidate_size, 8192);
-
-        let Ok(large) = plan_slab_or_dedicated(SlabPlanInput {
-            request_size: 5000,
-            atom_size: 64,
-            last_slab_size: Some(4096),
-            max_memory_allocation_size: 1 << 30,
-            heap_size_bytes: 1 << 30,
-            remaining_heap_budget: Some(1 << 29),
-            dedicated_preferred: false,
-        }) else {
-            panic!("large plan must succeed");
-        };
-        assert!(large.use_dedicated);
-        assert_eq!(large.candidate_size, 5056);
-
-        assert_eq!(halve_slab_candidate(8192, 2048, 64), Some(4096));
-        assert_eq!(halve_slab_candidate(4096, 2048, 64), Some(2048));
-        assert_eq!(halve_slab_candidate(2048, 2048, 64), None);
-    }
 }

@@ -14,7 +14,8 @@ use crate::cmdlist_render::read_clear_rects;
 use crate::error::{D3D12XError, HRESULT_E_INVALIDARG, HRESULT_S_OK};
 use crate::object_com::{com_err, com_ok};
 use crate::pso_abi::D3D12_MAX_RENDER_TARGETS;
-use crate::state::{D3D12XInner, RecordedCmdOp};
+use crate::resource_materialize::mark_resource_attachment_usage;
+use crate::state::{BoundRootView, D3D12XInner, RecordedCmdOp, RootViewSource};
 
 pub(crate) fn cmd_set_pipeline_state(
     inner: &D3D12XInner,
@@ -180,6 +181,9 @@ pub(crate) fn cmd_clear_depth_stencil_view(
         .get(&device_handle)
         .and_then(|dev| dev.dsv_views.get(&dsv_cpu_handle))
         .and_then(|view| view.resource_handle);
+    if let Some(res_h) = resource {
+        mark_resource_attachment_usage(&mut tables, res_h, true);
+    }
     let cmd = match require_open_cmd(tables.command_lists.get_mut(&handle), handle) {
         Ok(c) => c,
         Err(outcome) => return outcome,
@@ -274,28 +278,30 @@ pub(crate) fn cmd_bind_root_view_va(
             rs.parameter_count
         );
     }
-    let resolved = if gpu_va != 0 {
-        let hit = tables
+    let source = (gpu_va != 0).then(|| {
+        tables
             .devices
             .get(&device_handle)
             .and_then(|dev| dev.va_map.resolve(gpu_va))
-            .map(|(entry, offset)| (entry.resource_handle, offset));
-        if hit.is_none() {
-            eprintln!("uvr-hle-d3d12x: unresolved GPU VA 0x{gpu_va:x} on root view slot {slot}");
-        }
-        hit
-    } else {
-        None
-    };
+            .map_or(RootViewSource::RawUma { gpu_va }, |(entry, offset)| {
+                RootViewSource::Resource {
+                    handle: entry.resource_handle,
+                    offset,
+                }
+            })
+    });
     if let Some(cmd) = tables.command_lists.get_mut(&handle) {
         let views = if is_graphics {
             &mut cmd.graphics_root_views
         } else {
             &mut cmd.compute_root_views
         };
-        views.retain(|&(existing_param, _, _)| existing_param != param_u32);
-        if let Some((res_handle, offset)) = resolved {
-            views.push((param_u32, res_handle, offset));
+        views.retain(|existing| existing.param_index != param_u32);
+        if let Some(source) = source {
+            views.push(BoundRootView {
+                param_index: param_u32,
+                source,
+            });
         }
     }
     com_ok(HRESULT_S_OK)
@@ -392,6 +398,12 @@ pub(crate) fn cmd_om_set_render_targets(
                 None,
             ),
         };
+    for &res_h in rtv_resources.iter().flatten() {
+        mark_resource_attachment_usage(&mut tables, res_h, false);
+    }
+    if let Some(dsv_h) = dsv_resource {
+        mark_resource_attachment_usage(&mut tables, dsv_h, true);
+    }
     let cmd = match require_open_cmd(tables.command_lists.get_mut(&handle), handle) {
         Ok(c) => c,
         Err(outcome) => return outcome,

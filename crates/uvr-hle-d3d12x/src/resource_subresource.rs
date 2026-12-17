@@ -346,3 +346,23 @@ pub(crate) fn write_image_subresource(
     copy_rows_into_resource(res, &src_data, &spec)?;
     Ok(true)
 }
+
+pub(crate) fn write_buffer_subresource(
+    res: &mut ResourceState,
+    src_ptr: u64,
+    src_row_pitch: u32,
+) -> Result<Vec<u8>, D3D12XError> {
+    let len = usize::try_from(res.byte_size).map_err(|_| D3D12XError::OutOfMemory)?;
+    if res.cpu_backing.is_none() {
+        res.cpu_backing = Some(GuestBuffer::new_zeroed(len)?);
+    }
+    let copy_len = usize::try_from(src_row_pitch).unwrap_or(len).min(len);
+    // SAFETY: Caller passed `pSrcData` with at least `copy_len` readable bytes.
+    let data = unsafe { read_slice(src_ptr, copy_len) }?;
+    if let Some(backing) = res.cpu_backing.as_ref()
+        && !backing.write_at(0, &data)
+    {
+        return Err(D3D12XError::InvalidArgument);
+    }
+    Ok(data)
+}

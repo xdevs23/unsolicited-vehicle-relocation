@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 
 use uvr_bridge_abi::ComInterfaceId;
+use uvr_gfx_core::ImageUsageFlags;
 use uvr_guest_mem::{arg_u32_at, read_com_proxy_handle, read_unaligned};
 use uvr_runtime_core::{
     ComCallOutcome, ComCallbackRequest, ComInvokeContext, ComInvokeOutcome, DxMetricKind,
@@ -16,10 +17,7 @@ use crate::device_com::check_out_slot;
 use crate::error::{D3D12XError, HRESULT_E_INVALIDARG, HRESULT_E_OUTOFMEMORY};
 use crate::object_com::{com_created, com_err, com_ok};
 use crate::resource_alloc::compute_resource_allocation_info_with_layout;
-use crate::resource_image::{
-    AcquiredBackingGpu, acquire_resource_backing_gpu, destroy_backing_gpu, rollback_backing_gpu,
-};
-use crate::state::{D3D12XInner, ObjectMeta, ResourceState, insert_unique};
+use crate::state::{D3D12XInner, ObjectMeta, ResourceBackingFlags, ResourceState, insert_unique};
 use crate::va_map::GpuVaEntry;
 
 fn resource_byte_size(
@@ -127,11 +125,11 @@ fn register_allocated_resource(
     tables: &mut crate::state::ObjectTables,
     device_handle: u64,
     spec: &ResourceCreateSpec,
-    backing: &AcquiredBackingGpu,
 ) -> Result<u64, D3D12XError> {
     let handle = tables.alloc_handle()?;
     let placed_va = spec.placement.placed_va();
     let is_placed = placed_va.is_some();
+    let gpu_device = tables.gpu_device_for(device_handle);
     let dev = tables
         .devices
         .get_mut(&device_handle)
@@ -141,7 +139,7 @@ fn register_allocated_resource(
     let gpu_va = register_resource_va(
         &mut dev.va_map,
         handle,
-        backing.gpu_buffer,
+        None,
         spec.alloc.size_in_bytes,
         spec.alloc.alignment,
         placed_va,
@@ -156,9 +154,11 @@ fn register_allocated_resource(
         gpu_va,
         is_placed,
         is_uma_backed: spec.placement.is_uma_backed(),
-        gpu_device: backing.gpu_device.clone(),
-        gpu_buffer: backing.gpu_buffer,
-        gpu_image: backing.gpu_image,
+        gpu_device,
+        gpu_buffer: None,
+        gpu_image: None,
+        gpu_image_usage: ImageUsageFlags::empty(),
+        backing_flags: ResourceBackingFlags::default(),
         cpu_backing: None,
         map_count: 0,
         host_alloc: spec.placement.host_alloc(),
@@ -176,12 +176,6 @@ fn register_allocated_resource(
         }
         return Err(err);
     }
-    if backing.aliased_image.is_none()
-        && let Some(img) = backing.gpu_image
-        && let Some(dev) = tables.devices.get_mut(&device_handle)
-    {
-        dev.image_refcounts.extend([(img, 1)]);
-    }
     Ok(handle)
 }
 
@@ -194,23 +188,7 @@ fn allocate_resource_handle(
     placement: ResourcePlacement,
 ) -> Result<u64, D3D12XError> {
     let alloc = resource_byte_size(&desc, inner.surface_layout_calculator())?;
-    let backing = acquire_resource_backing_gpu(
-        inner,
-        device_handle,
-        &desc,
-        alloc.size_in_bytes,
-        &heap_props,
-        placement.placed_va(),
-        placement.is_uma_backed(),
-    )?;
-    let mut tables = match inner.lock_tables() {
-        Ok(guard) => guard,
-        Err(err) => {
-            let destroy_img = backing.aliased_image.map_or(backing.gpu_image, |_| None);
-            destroy_backing_gpu(backing.gpu_device.as_ref(), backing.gpu_buffer, destroy_img);
-            return Err(err);
-        }
-    };
+    let mut tables = inner.lock_tables()?;
     let spec = ResourceCreateSpec {
         desc,
         heap_props,
@@ -218,24 +196,9 @@ fn allocate_resource_handle(
         alloc,
         placement,
     };
-    match register_allocated_resource(&mut tables, device_handle, &spec, &backing) {
-        Ok(handle) => {
-            inner.record_dx_metric(DxMetricKind::CreateResource, 1);
-            Ok(handle)
-        }
-        Err(err) => {
-            let (buf, img) = rollback_backing_gpu(
-                &mut tables,
-                device_handle,
-                backing.aliased_image,
-                backing.gpu_buffer,
-                backing.gpu_image,
-            );
-            drop(tables);
-            destroy_backing_gpu(backing.gpu_device.as_ref(), buf, img);
-            Err(err)
-        }
-    }
+    let handle = register_allocated_resource(&mut tables, device_handle, &spec)?;
+    inner.record_dx_metric(DxMetricKind::CreateResource, 1);
+    Ok(handle)
 }
 
 pub(crate) fn create_placed_uma_resource(

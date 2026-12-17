@@ -15,13 +15,14 @@ use crate::abi::{
     D3D12_DESCRIPTOR_HEAP_TYPE_RTV, D3D12_HEAP_TYPE_UPLOAD,
     D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
 };
+use crate::state::{BoundRootView, RootViewSource};
 use crate::tests::mock_gfx::MockGpuState;
 use crate::tests::pso_tests::create_test_root_sig;
 use crate::tests::render_present_tests::ok_slot;
 use crate::tests::{make_proxy, ptr_u64};
 
 struct ExpectedRootState<'a> {
-    views: &'a [(u32, u64, u64)],
+    views: &'a [BoundRootView],
     tables: &'a [(u32, u64)],
     constants: &'a [u32],
 }
@@ -125,8 +126,15 @@ fn switching_root_signature_clears_stale_bindings_and_same_rs_preserves_them() {
 
     ok_slot(&m, cmd, 34, &[ptr_u64(&raw const first_proxy)]);
     ok_slot(&m, cmd, 33, &[ptr_u64(&raw const first_proxy)]);
+    let view_a = BoundRootView {
+        param_index: 0,
+        source: RootViewSource::Resource {
+            handle: buf_a.handle,
+            offset: 0,
+        },
+    };
     let comp_bound = ExpectedRootState {
-        views: &[(0, buf_a.handle, 0)],
+        views: &[view_a],
         tables: &[(1, shader_base)],
         constants: &[0x5566_7788],
     };
@@ -139,7 +147,7 @@ fn switching_root_signature_clears_stale_bindings_and_same_rs_preserves_them() {
         &m,
         cmd.handle,
         &ExpectedRootState {
-            views: &[(0, buf_a.handle, 0)],
+            views: &[view_a],
             tables: &[(1, shader_base)],
             constants: &[0x1122_3344],
         },

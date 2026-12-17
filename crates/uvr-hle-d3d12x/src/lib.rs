@@ -63,6 +63,10 @@ mod resource_alloc;
 mod resource_com;
 #[forbid(unsafe_code)]
 mod resource_image;
+#[forbid(unsafe_code)]
+mod resource_materialize;
+#[forbid(unsafe_code)]
+mod resource_materialize_ops;
 mod resource_subresource;
 #[forbid(unsafe_code)]
 mod rootsig;
@@ -97,6 +101,9 @@ mod tests_page_mappings;
 #[cfg(test)]
 #[forbid(unsafe_code)]
 mod tests_placed_srv;
+#[cfg(test)]
+#[forbid(unsafe_code)]
+mod tests_root_uma_and_upgrade;
 #[cfg(test)]
 #[forbid(unsafe_code)]
 mod tests_runtime_invariants;

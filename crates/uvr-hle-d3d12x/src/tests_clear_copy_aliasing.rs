@@ -21,7 +21,7 @@ use crate::abi::{
 };
 use crate::guids::IID_ID3D12DEVICE;
 use crate::pso_abi::D3D12GraphicsPipelineStateDescRaw;
-use crate::resource_image::images_can_alias;
+use crate::resource_image::images_can_alias_with_dsv;
 use crate::tests::mock_gfx::{MockGpuState, MockGraphicsBackend, MockPresentSurfaceProvider};
 use crate::tests::pso_tests::{bytecode_ref, make_dummy_dxbc};
 use crate::tests::render_present_tests::{committed_resource, ok_slot, tex2d_desc};
@@ -442,28 +442,19 @@ fn images_can_alias_rejects_a8_and_unrelated_formats_while_allowing_srgb_and_typ
     let d16s8 = tex2d_desc(128, 128, 118, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL);
     let bc1 = tex2d_desc(128, 128, 71, 0);
 
-    assert!(images_can_alias(&a8, &a8));
-    assert!(!images_can_alias(&a8, &r8));
-    assert!(!images_can_alias(&a8, &r8_typeless));
-    assert!(!images_can_alias(&rgba8, &r32f));
-    assert!(!images_can_alias(&rgba8, &bgra8));
-    assert!(!images_can_alias(&r32f, &d24s8));
-    assert!(!images_can_alias(&rgba8_typeless, &r32f));
-    assert!(!images_can_alias(&d32f, &d24s8));
-    assert!(!images_can_alias(&d24s8, &d16s8));
-    assert!(!images_can_alias(&bc1, &rgba8));
-    assert!(!images_can_alias(&r32_typeless_color, &d32f));
-    assert!(!images_can_alias(&r16_typeless_color, &d16));
-
-    assert!(images_can_alias(&rgba8, &rgba8_srgb));
-    assert!(images_can_alias(&bgra8, &bgra8_srgb));
-    assert!(images_can_alias(&rgba8_typeless, &rgba8_srgb));
-    assert!(images_can_alias(&r32_typeless_depth, &d32f));
-    assert!(images_can_alias(&r16_typeless_depth, &d16));
+    let alias = |a, b| images_can_alias_with_dsv(a, false, b, false);
+    assert!(alias(&a8, &a8) && !alias(&a8, &r8) && !alias(&a8, &r8_typeless));
+    assert!(!alias(&rgba8, &r32f) && !alias(&rgba8, &bgra8) && !alias(&r32f, &d24s8));
+    assert!(!alias(&rgba8_typeless, &r32f) && !alias(&d32f, &d24s8) && !alias(&d24s8, &d16s8));
+    assert!(!alias(&bc1, &rgba8) && !alias(&r32_typeless_color, &d32f));
+    assert!(!alias(&r16_typeless_color, &d16));
+    assert!(alias(&rgba8, &rgba8_srgb) && alias(&bgra8, &bgra8_srgb));
+    assert!(alias(&rgba8_typeless, &rgba8_srgb));
+    assert!(alias(&r32_typeless_depth, &d32f) && alias(&r16_typeless_depth, &d16));
 
     let mut rgba8_mips = rgba8;
     rgba8_mips.mip_levels = 4;
-    assert!(!images_can_alias(&rgba8, &rgba8_mips));
+    assert!(!alias(&rgba8, &rgba8_mips));
 }
 
 #[test]

@@ -200,16 +200,12 @@ fn placed_srv_buffer_resolves_raw_uma_va_and_existing_placed_buffer() {
     let (res_ptr, raw_ptr) = (ptr_u64(&raw const res_desc), ptr_u64(&raw const raw_srv));
 
     assert_eq!(
-        invoke_slot70_live(&fx.module, fx.dev, &[res_ptr, raw_ptr, 0]),
-        HRESULT_S_OK
-    );
-    assert_eq!(
-        invoke_slot70_live(&fx.module, fx.dev, &[0, raw_ptr, fx.slot_cpu(0)]),
-        HRESULT_E_INVALIDARG
-    );
-    assert_eq!(
-        invoke_slot70_live(&fx.module, fx.dev, &[res_ptr, 0, fx.slot_cpu(0)]),
-        HRESULT_E_INVALIDARG
+        (
+            invoke_slot70_live(&fx.module, fx.dev, &[res_ptr, raw_ptr, 0]),
+            invoke_slot70_live(&fx.module, fx.dev, &[0, raw_ptr, fx.slot_cpu(0)]),
+            invoke_slot70_live(&fx.module, fx.dev, &[res_ptr, 0, fx.slot_cpu(0)]),
+        ),
+        (HRESULT_S_OK, HRESULT_E_INVALIDARG, HRESULT_E_INVALIDARG)
     );
 
     call_placed_srv(&fx.module, fx.dev, &res_desc, &raw_srv, fx.slot_cpu(0));
@@ -300,7 +296,7 @@ fn placed_srv_image_caches_reuses_differentiates_and_destroys_on_device_release(
             view: Some(first_view),
         }))
     );
-    let first_img = resource_gpu_image(&fx.module, first_res);
+    assert_eq!(image_counts(&fx.mock), (0, 0));
     {
         let Ok(tables) = fx.module.inner.lock_tables() else {
             panic!("tables lock poisoned");
@@ -308,7 +304,9 @@ fn placed_srv_image_caches_reuses_differentiates_and_destroys_on_device_release(
         let Some(res) = tables.resources.get(&first_res) else {
             panic!("missing internal placed SRV resource");
         };
-        assert!(res.is_uma_backed && res.is_placed && res.gpu_va == tex_va);
+        assert!(
+            res.is_uma_backed && res.is_placed && res.gpu_va == tex_va && res.gpu_image.is_none()
+        );
         assert_eq!(
             tables
                 .devices
@@ -330,7 +328,16 @@ fn placed_srv_image_caches_reuses_differentiates_and_destroys_on_device_release(
         panic!("expected distinct image descriptor");
     };
     assert_ne!(diff_res, first_res);
-    assert_ne!(resource_gpu_image(&fx.module, diff_res), first_img);
+    assert_eq!(image_counts(&fx.mock), (0, 0));
+    for h in [first_res, diff_res] {
+        assert!(
+            crate::resource_materialize::ensure_resource_backing_gpu(&fx.module.inner, h).is_ok()
+        );
+    }
+    assert_ne!(
+        resource_gpu_image(&fx.module, diff_res),
+        resource_gpu_image(&fx.module, first_res)
+    );
     assert_eq!(image_counts(&fx.mock), (2, 0));
 
     let mock = Arc::clone(&fx.mock);
@@ -402,9 +409,8 @@ fn placed_srv_tiled_texture_syncs_via_page_store_and_emits_copy_buffer_to_image(
     else {
         panic!("expected placed SRV image descriptor");
     };
-    let gpu_img = resource_gpu_image(&h.module, resource_handle);
-
     let (ops, uploads) = submit_placed_srv_draw(&h, srv_shader);
+    let gpu_img = resource_gpu_image(&h.module, resource_handle);
     assert_eq!(
         calc.calls(),
         vec![DetileCallRecord {
@@ -468,7 +474,7 @@ fn placed_srv_tiled_texture_syncs_via_page_store_and_emits_copy_buffer_to_image(
 fn placed_srv_null_gpu_va_writes_null_descriptor() {
     let fx = PlacedSrvFixture::new(2);
     let buf_desc = buffer_desc(1024);
-    let valid_srv = placed_srv_desc(
+    let mut valid_srv = placed_srv_desc(
         0,
         D3D12_SRV_DIMENSION_BUFFER,
         DEFAULT_MAPPING,
@@ -478,14 +484,8 @@ fn placed_srv_null_gpu_va_writes_null_descriptor() {
     call_placed_srv(&fx.module, fx.dev, &buf_desc, &valid_srv, fx.slot_cpu(0));
     assert!(tracked_desc(&fx.module, fx.dev.handle, fx.slot_cpu(0)).is_some());
 
-    let null_srv = placed_srv_desc(
-        0,
-        D3D12_SRV_DIMENSION_BUFFER,
-        DEFAULT_MAPPING,
-        (0, 16, 16),
-        0,
-    );
-    call_placed_srv(&fx.module, fx.dev, &buf_desc, &null_srv, fx.slot_cpu(0));
+    valid_srv.gpu_va = 0;
+    call_placed_srv(&fx.module, fx.dev, &buf_desc, &valid_srv, fx.slot_cpu(0));
     assert_eq!(
         tracked_desc(&fx.module, fx.dev.handle, fx.slot_cpu(0)),
         None
@@ -494,6 +494,5 @@ fn placed_srv_null_gpu_va_writes_null_descriptor() {
         decode_slot(&fx.heap_mem, 0),
         Some(DescriptorSlotState::Null)
     );
-
     fx.release();
 }

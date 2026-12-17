@@ -10,7 +10,7 @@ use crate::abi::{
     D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, D3D12_DESCRIPTOR_HEAP_TYPE_DSV,
     D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
 };
-use crate::resource_image::release_image_ref;
+use crate::resource_image::{release_buffer_ref, release_image_ref};
 use crate::state::{D3D12XInner, DeviceState, ObjectTables};
 
 pub(crate) struct ResourceGpuCleanup {
@@ -67,6 +67,7 @@ pub(crate) fn remove_resource(tables: &mut ObjectTables, handle: u64) -> Release
     let Some(res) = tables.resources.remove(&handle) else {
         return ReleaseOutcome::empty();
     };
+    let mut destroy_buffer = res.gpu_buffer;
     let mut destroy_image = res.gpu_image;
     if let Some(dev) = tables.devices.get_mut(&res.device_handle) {
         if let Some(key) = dev.placed_srv_image_keys.remove(&handle)
@@ -87,19 +88,35 @@ pub(crate) fn remove_resource(tables: &mut ObjectTables, handle: u64) -> Release
                 res.gpu_va
             );
         }
+        if let Some(buf) = res.gpu_buffer
+            && !release_buffer_ref(dev, buf)
+        {
+            destroy_buffer = None;
+        }
         if let Some(img) = res.gpu_image
             && !release_image_ref(dev, img)
+        {
+            destroy_image = None;
+        }
+    } else {
+        if let Some(buf) = res.gpu_buffer
+            && tables.resources.values().any(|r| r.gpu_buffer == Some(buf))
+        {
+            destroy_buffer = None;
+        }
+        if let Some(img) = res.gpu_image
+            && tables.resources.values().any(|r| r.gpu_image == Some(img))
         {
             destroy_image = None;
         }
     }
     let cleanup = res
         .gpu_device
-        .filter(|_| res.gpu_buffer.is_some() || destroy_image.is_some())
+        .filter(|_| destroy_buffer.is_some() || destroy_image.is_some())
         .map(|device| {
             ReleaseCleanup::Resource(ResourceGpuCleanup {
                 device,
-                buffer: res.gpu_buffer,
+                buffer: destroy_buffer,
                 image: destroy_image,
             })
         });
@@ -120,7 +137,13 @@ fn remove_device(tables: &mut ObjectTables, handle: u64) -> ReleaseOutcome {
         let Some(res) = tables.resources.remove(&res_handle) else {
             continue;
         };
+        let mut destroy_buffer = res.gpu_buffer;
         let mut destroy_image = res.gpu_image;
+        if let Some(buf) = res.gpu_buffer
+            && !release_buffer_ref(&mut dev, buf)
+        {
+            destroy_buffer = None;
+        }
         if let Some(img) = res.gpu_image
             && !release_image_ref(&mut dev, img)
         {
@@ -128,11 +151,11 @@ fn remove_device(tables: &mut ObjectTables, handle: u64) -> ReleaseOutcome {
         }
         if let Some(device) = res
             .gpu_device
-            .filter(|_| res.gpu_buffer.is_some() || destroy_image.is_some())
+            .filter(|_| destroy_buffer.is_some() || destroy_image.is_some())
         {
             placed_resources.push(ResourceGpuCleanup {
                 device,
-                buffer: res.gpu_buffer,
+                buffer: destroy_buffer,
                 image: destroy_image,
             });
         }

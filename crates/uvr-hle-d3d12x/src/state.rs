@@ -7,9 +7,9 @@ use std::sync::{Arc, Weak};
 use std::time::Instant;
 
 use uvr_gfx_core::{
-    BufferHandle, ContentDigest, DrawVariantKey, GraphicsDevice, ImageHandle, PipelineHandle,
-    PipelineResolver, PipelineStateDescriptor, PixelFormat, PrimitiveTopology, SamplerDesc,
-    ScissorOp, SubmissionTicket, SurfaceHandleOwner, Swapchain, ViewportOp,
+    BufferHandle, ContentDigest, DrawVariantKey, GraphicsDevice, ImageHandle, ImageUsageFlags,
+    PipelineHandle, PipelineResolver, PipelineStateDescriptor, PixelFormat, PrimitiveTopology,
+    SamplerDesc, ScissorOp, SubmissionTicket, SurfaceHandleOwner, Swapchain, ViewportOp,
 };
 use uvr_guest_mem::GuestBuffer;
 
@@ -22,13 +22,14 @@ use crate::guids::Guid;
 use crate::pso_record::ShaderBytecodeStore;
 pub use crate::state_aux::{
     BlobState, CommandSignatureState, DeserializerState, FenceState, PipelineState, QueryHeapState,
-    RootSignatureState, VersionedDeserializerState, alloc_guest_arena,
+    ResourceBackingFlags, RootSignatureState, TableScanLimit, VersionedDeserializerState,
+    alloc_guest_arena,
 };
 pub use crate::state_inner::D3D12XInner;
 pub use crate::state_ops::{
-    BoundIndexBuffer, BoundVertexBuffer, BufferSource, CbvSrvUavDescriptor, DsvDescriptor,
-    RecordedBufferImageCopy, RecordedCmdOp, RecordedDispatchState, RecordedDrawState,
-    RecordedTouch, RtvDescriptor,
+    BoundIndexBuffer, BoundRootView, BoundVertexBuffer, BufferSource, CbvSrvUavDescriptor,
+    DsvDescriptor, RecordedBufferImageCopy, RecordedCmdOp, RecordedDispatchState,
+    RecordedDrawState, RecordedTouch, RootBindingView, RootViewSource, RtvDescriptor,
 };
 use crate::va_map::GpuVaMap;
 
@@ -95,6 +96,7 @@ pub struct DeviceState {
     pub next_frame_token: u64,
     pub present_count: u64,
     pub uma_staging_buffer: Option<(BufferHandle, u64)>,
+    pub buffer_refcounts: HashMap<BufferHandle, usize>,
     pub image_refcounts: HashMap<ImageHandle, usize>,
     pub image_sync: HashMap<ImageHandle, ImageSyncState>,
 }
@@ -149,6 +151,7 @@ impl DeviceState {
             next_frame_token: 1,
             present_count: 0,
             uma_staging_buffer: None,
+            buffer_refcounts: HashMap::new(),
             image_refcounts: HashMap::new(),
             image_sync: HashMap::new(),
         }
@@ -203,6 +206,8 @@ pub struct ResourceState {
     pub gpu_device: Option<Arc<dyn GraphicsDevice>>,
     pub gpu_buffer: Option<BufferHandle>,
     pub gpu_image: Option<ImageHandle>,
+    pub gpu_image_usage: ImageUsageFlags,
+    pub backing_flags: ResourceBackingFlags,
     pub cpu_backing: Option<GuestBuffer>,
     pub map_count: u32,
     pub host_alloc: Option<(u64, u64)>,
@@ -260,8 +265,8 @@ pub struct CommandListState {
     pub bound_index_buffer: Option<BoundIndexBuffer>,
     pub graphics_root_constants: Vec<u32>,
     pub compute_root_constants: Vec<u32>,
-    pub graphics_root_views: Vec<(u32, u64, u64)>,
-    pub compute_root_views: Vec<(u32, u64, u64)>,
+    pub graphics_root_views: Vec<BoundRootView>,
+    pub compute_root_views: Vec<BoundRootView>,
     pub graphics_root_tables: Vec<(u32, u64)>,
     pub compute_root_tables: Vec<(u32, u64)>,
     pub bound_graphics_root_sig: Option<u64>,
@@ -433,23 +438,5 @@ impl ObjectTables {
         self.devices
             .get(&device_handle)
             .and_then(|dev| dev.pipeline_resolver.as_ref().map(Arc::clone))
-    }
-
-    #[must_use]
-    pub fn resolved_pipeline_slot_limit(
-        &self,
-        device_handle: u64,
-        pipeline_digest: ContentDigest,
-        variant: &DrawVariantKey,
-    ) -> Option<u32> {
-        let dev = self.devices.get(&device_handle)?;
-        let pipeline = dev
-            .resolved_pipelines
-            .get(&(pipeline_digest, variant.clone()))
-            .copied()?;
-        dev.pipeline_descriptor_slots
-            .get(&pipeline)
-            .copied()
-            .filter(|&n| n > 0)
     }
 }
