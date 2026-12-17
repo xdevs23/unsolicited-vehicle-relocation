@@ -9,6 +9,7 @@ mod emit_cast;
 mod emit_cast_pack;
 mod emit_cfg;
 mod emit_image;
+mod emit_image_query;
 mod emit_io;
 mod emit_mem;
 mod emit_mem_typed;
@@ -29,6 +30,8 @@ mod tests_bindings_and_ops;
 mod tests_compute_audit;
 #[cfg(test)]
 mod tests_hardening;
+#[cfg(test)]
+mod tests_image_query;
 
 use uvr_registry_core::LayerStore;
 use uvr_shader_core::{

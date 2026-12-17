@@ -3,8 +3,8 @@
 use rspirv::dr::Operand;
 use spirv::{Decoration, Op};
 use uvr_shader_core::{
-    AtomicOp, BinaryOp, BlockId, ImageSampleLod, IrBlock, IrModule, IrOp, IrType, ResourceKind,
-    ScalarType, ShaderStage, SubgroupOp, UnaryOp, ValueId, WaveSize,
+    AtomicOp, BinaryOp, BlockId, ImageOffset, ImageSampleLod, IrBlock, IrModule, IrOp, IrType,
+    ResourceKind, ScalarType, ShaderStage, SubgroupOp, UnaryOp, ValueId, WaveSize,
 };
 
 use crate::tests::{decode_spirv_module, emit_via_registry, target_wave32_max, val, void_op};
@@ -239,7 +239,7 @@ fn gather_insts() -> Vec<uvr_shader_core::IrInst> {
                 coords: ValueId(4),
                 component: 1,
                 dref: None,
-                const_offset: Some([1, -2]),
+                offset: ImageOffset::Const([1, -2]),
             },
         ),
         val(
@@ -251,7 +251,7 @@ fn gather_insts() -> Vec<uvr_shader_core::IrInst> {
                 coords: ValueId(4),
                 component: 0,
                 dref: None,
-                const_offset: None,
+                offset: ImageOffset::None,
             },
         ),
     ]

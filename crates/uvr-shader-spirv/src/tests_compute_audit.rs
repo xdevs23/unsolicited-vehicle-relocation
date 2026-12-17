@@ -5,8 +5,9 @@ use std::process::{Command, Stdio};
 
 use spirv::Op;
 use uvr_shader_core::{
-    AtomicOp, BindingCount, BlockId, EmissionErrorKind, ImageSampleLod, IrBlock, IrModule, IrOp,
-    IrType, ResourceBinding, ResourceKind, ScalarType, ShaderError, ShaderStage, ValueId, WaveSize,
+    AtomicOp, BindingCount, BlockId, EmissionErrorKind, ImageOffset, ImageSampleLod, IrBlock,
+    IrModule, IrOp, IrType, ResourceBinding, ResourceKind, ScalarType, ShaderError, ShaderStage,
+    ValueId, WaveSize,
 };
 
 use crate::tests::{decode_spirv_module, emit_via_registry, target_wave32_max, val, void_op};
@@ -336,7 +337,7 @@ fn emits_valid_spirv_for_dref_grad_const_offset_and_rejects_bias_in_compute() {
                         coords: ValueId(1),
                         component: 0,
                         dref: Some(ValueId(2)),
-                        const_offset: Some([1, -2]),
+                        offset: ImageOffset::Const([1, -2]),
                     },
                 ),
                 void_op(IrOp::Return),

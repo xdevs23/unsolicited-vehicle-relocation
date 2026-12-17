@@ -148,6 +148,13 @@ pub enum AtomicOp {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ImageOffset {
+    None,
+    Const([i32; 2]),
+    Dynamic(ValueId),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ImageSampleLod {
     Implicit,
     Explicit(ValueId),
@@ -259,7 +266,12 @@ pub enum IrOp {
         coords: ValueId,
         component: u32,
         dref: Option<ValueId>,
-        const_offset: Option<[i32; 2]>,
+        offset: ImageOffset,
+    },
+    ImageQuerySize {
+        texture_binding: u32,
+        lod: ValueId,
+        dim_lanes: u8,
     },
     ImageLoad {
         texture_binding: u32,

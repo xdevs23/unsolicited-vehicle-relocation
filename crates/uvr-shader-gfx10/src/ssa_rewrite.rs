@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 
-use uvr_shader_core::{ImageSampleLod, IrOp, ValueId};
+use uvr_shader_core::{ImageOffset, ImageSampleLod, IrOp, ValueId};
 
 fn sub_val(val: &mut ValueId, old: ValueId, new: ValueId) {
     if *val == old {
@@ -30,10 +30,19 @@ fn replace_uses_in_image_op(op: &mut IrOp, old: ValueId, new: ValueId) {
             }
             sub_opt_val(dref, old, new);
         }
-        IrOp::ImageGather { coords, dref, .. } => {
+        IrOp::ImageGather {
+            coords,
+            dref,
+            offset,
+            ..
+        } => {
             sub_val(coords, old, new);
             sub_opt_val(dref, old, new);
+            if let ImageOffset::Dynamic(off) = offset {
+                sub_val(off, old, new);
+            }
         }
+        IrOp::ImageQuerySize { lod, .. } => sub_val(lod, old, new),
         IrOp::ImageLoad { coords, .. } => sub_val(coords, old, new),
         IrOp::ImageStore {
             coords,

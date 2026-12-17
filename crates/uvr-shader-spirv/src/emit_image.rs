@@ -3,7 +3,8 @@
 use rspirv::dr::Operand;
 use spirv::{ImageOperands, Word};
 use uvr_shader_core::{
-    EmissionErrorKind, ImageSampleLod, IrType, ScalarType, ShaderError, ShaderStage, ValueId,
+    EmissionErrorKind, ImageOffset, ImageSampleLod, IrType, ScalarType, ShaderError, ShaderStage,
+    ValueId,
 };
 
 use crate::emit_ops::Emitter;
@@ -51,12 +52,12 @@ pub struct ImageGatherArgs {
     pub coords: ValueId,
     pub component: u32,
     pub dref: Option<ValueId>,
-    pub const_offset: Option<[i32; 2]>,
+    pub offset: ImageOffset,
     pub result_type: IrType,
 }
 
 impl Emitter<'_> {
-    fn adapt_image_result(
+    pub(crate) fn adapt_image_result(
         &mut self,
         sampled_scalar: ScalarType,
         result_type: IrType,
@@ -326,7 +327,15 @@ impl Emitter<'_> {
         if tex.dim_lanes != 2 {
             return Err(self.err(EmissionErrorKind::UnsupportedOperation));
         }
-        let off_const = self.build_const_offset(tex.dim_lanes, args.const_offset)?;
+        let (off_mask, off_val) = match args.offset {
+            ImageOffset::None => (None, None),
+            ImageOffset::Const(c) => (
+                Some(ImageOperands::CONST_OFFSET),
+                self.build_const_offset(tex.dim_lanes, Some(c))?
+                    .map(EmittedValue::Single),
+            ),
+            ImageOffset::Dynamic(id) => (Some(ImageOperands::OFFSET), Some(self.lookup(id)?.1)),
+        };
         let (_, coord_v) = self.lookup(args.coords)?;
         let dref_v = match args.dref {
             Some(d) => Some(self.lookup(d)?.1),
@@ -338,13 +347,14 @@ impl Emitter<'_> {
         let comp_id = self
             .types
             .const_u32(&mut self.builder, args.component.min(3));
-        let gather_one = |this: &mut Self, c: Word, d: Option<Word>| -> Result<Word, ShaderError> {
-            let (opt_mask, ops): (Option<ImageOperands>, Vec<Operand>) = match off_const {
-                Some(off_id) => (
-                    Some(ImageOperands::CONST_OFFSET),
-                    vec![Operand::IdRef(off_id)],
-                ),
-                None => (None, Vec::new()),
+        let gather_one = |this: &mut Self,
+                          c: Word,
+                          d: Option<Word>,
+                          off: Option<Word>|
+         -> Result<Word, ShaderError> {
+            let (opt_mask, ops) = match (off_mask, off) {
+                (Some(mask), Some(off_id)) => (Some(mask), vec![Operand::IdRef(off_id)]),
+                _ => (None, Vec::new()),
             };
             let raw = if let Some(dref_w) = d {
                 this.builder
@@ -357,16 +367,25 @@ impl Emitter<'_> {
             };
             this.adapt_image_result(tex.sampled_scalar, args.result_type, raw)
         };
-        if coord_v.is_dual() || dref_v.is_some_and(EmittedValue::is_dual) {
-            let lo = gather_one(self, coord_v.lo(), dref_v.map(EmittedValue::lo))?;
-            let hi = gather_one(self, coord_v.hi(), dref_v.map(EmittedValue::hi))?;
+        let dual = coord_v.is_dual()
+            || dref_v.is_some_and(EmittedValue::is_dual)
+            || off_val.is_some_and(EmittedValue::is_dual);
+        let lo = gather_one(
+            self,
+            coord_v.lo(),
+            dref_v.map(EmittedValue::lo),
+            off_val.map(EmittedValue::lo),
+        )?;
+        if dual {
+            let hi = gather_one(
+                self,
+                coord_v.hi(),
+                dref_v.map(EmittedValue::hi),
+                off_val.map(EmittedValue::hi),
+            )?;
             Ok(EmittedValue::Dual { lo, hi })
         } else {
-            Ok(EmittedValue::Single(gather_one(
-                self,
-                coord_v.lo(),
-                dref_v.map(EmittedValue::lo),
-            )?))
+            Ok(EmittedValue::Single(lo))
         }
     }
 

@@ -255,7 +255,7 @@ fn assign_unique_merges(
     succs_idx: &[Vec<usize>],
     idom: &[usize],
     post_dom: &[Option<usize>],
-    loop_bodies: &BTreeMap<usize, Vec<bool>>,
+    loop_bodies: &BTreeMap<usize, (usize, Vec<bool>)>,
     back_edge_latches: &BTreeSet<usize>,
 ) -> Result<(), ShaderError> {
     let mut state = MergeState {
@@ -274,15 +274,14 @@ fn assign_unique_merges(
             continue;
         }
         if let Some(info) = blocks[idx].loop_header {
+            let Some((orig_m_idx, body)) = loop_bodies.get(&idx) else {
+                return Err(ShaderError::InvalidIr {
+                    block: block_id_from_usize(idx)?,
+                    reason: IrErrorKind::IrreducibleControlFlow,
+                });
+            };
             let orig_m = info.merge_block;
-            let orig_m_idx = usize::try_from(orig_m.0).unwrap_or(orig_len);
-            let region = build_construct_region(
-                orig_len,
-                idx,
-                orig_m_idx,
-                idom,
-                loop_bodies.get(&idx).map(Vec::as_slice),
-            );
+            let region = build_construct_region(orig_len, idx, *orig_m_idx, idom, Some(body));
             let assigned_merge =
                 claim_or_redirect_merge(blocks, &mut state, idx, orig_m, orig_len, idom, region)?;
             blocks[idx].loop_header = Some(LoopHeaderInfo {
@@ -341,7 +340,7 @@ pub fn annotate_loops_and_selections(
     let orig_len = blocks.len();
     let by_header = find_back_edges_by_header(succs_idx, idom);
     let mut back_edge_preds: BTreeMap<BlockId, Vec<BlockId>> = BTreeMap::new();
-    let mut loop_bodies: BTreeMap<usize, Vec<bool>> = BTreeMap::new();
+    let mut loop_bodies: BTreeMap<usize, (usize, Vec<bool>)> = BTreeMap::new();
     let mut back_edge_latches: BTreeSet<usize> = BTreeSet::new();
 
     for (h, latches) in by_header {
@@ -368,7 +367,7 @@ pub fn annotate_loops_and_selections(
         });
         let prev_preds = back_edge_preds.insert(header_id, vec![latch_id]);
         debug_assert!(prev_preds.is_none());
-        let prev_body = loop_bodies.insert(h, in_body);
+        let prev_body = loop_bodies.insert(h, (merge_idx, in_body));
         debug_assert!(prev_body.is_none());
     }
 

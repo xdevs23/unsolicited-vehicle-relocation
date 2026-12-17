@@ -232,6 +232,7 @@ fn declare_storage_texture(
     StorageTextureVar {
         var,
         image_ty,
+        dim_lanes: tex.dim_lanes,
         sampled_scalar: scalar,
     }
 }

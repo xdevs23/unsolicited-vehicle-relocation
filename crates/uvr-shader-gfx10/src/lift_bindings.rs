@@ -29,6 +29,9 @@ fn collect_used_bindings(blocks: &[IrBlock]) -> UsedBindings {
                 }
                 IrOp::ImageLoad {
                     texture_binding, ..
+                }
+                | IrOp::ImageQuerySize {
+                    texture_binding, ..
                 } => {
                     usage.loaded_textures.extend([texture_binding]);
                 }

@@ -34,6 +34,7 @@ pub struct SampledTextureVar {
 pub struct StorageTextureVar {
     pub var: Word,
     pub image_ty: Word,
+    pub dim_lanes: u8,
     pub sampled_scalar: ScalarType,
 }
 
@@ -151,6 +152,12 @@ pub fn emit_capabilities_and_extensions(
     }
     if need_image_1d {
         builder.capability(Capability::Image1D);
+    }
+    if plan.usage.image_caps.dynamic_gather_offset {
+        builder.capability(Capability::ImageGatherExtended);
+    }
+    if plan.usage.image_caps.image_query {
+        builder.capability(Capability::ImageQuery);
     }
 }
 

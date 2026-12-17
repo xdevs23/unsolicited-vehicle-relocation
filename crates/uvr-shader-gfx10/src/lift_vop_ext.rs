@@ -14,7 +14,7 @@ use crate::opcodes::{
 use crate::operand::SrcOperand;
 use crate::ssa::RegKey;
 
-fn emit_bin(
+pub(crate) fn emit_bin(
     ctx: &mut LiftContext<'_>,
     block: BlockId,
     scalar: ScalarType,
@@ -26,7 +26,7 @@ fn emit_bin(
         .emit(block, IrType::Scalar(scalar), IrOp::Binary { op, lhs, rhs })
 }
 
-fn emit_cmp(
+pub(crate) fn emit_cmp(
     ctx: &mut LiftContext<'_>,
     block: BlockId,
     predicate: ComparePredicate,
@@ -44,7 +44,7 @@ fn emit_cmp(
     )
 }
 
-fn emit_sel(
+pub(crate) fn emit_sel(
     ctx: &mut LiftContext<'_>,
     block: BlockId,
     scalar: ScalarType,

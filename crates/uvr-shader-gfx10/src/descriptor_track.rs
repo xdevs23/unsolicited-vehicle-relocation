@@ -6,12 +6,13 @@ use uvr_shader_core::WaveSize;
 
 use crate::decoder::{DecodedProgram, Gfx10InstKind};
 use crate::opcodes::{
-    SOP1_OP_AND_SAVEEXEC_B64, SOP1_OP_CMOV_B32, SOP1_OP_CMOV_B64, SOP1_OP_GETPC_B64,
-    SOP1_OP_MOV_B64, SOP1_OP_NOT_B64, SOP1_OP_SETPC_B64, SOP1_OP_SWAPPC_B64, SOP1_OP_WQM_B64,
-    SOP1_OP_XNOR_SAVEEXEC_B64, SOP2_OP_AND_B32, SOP2_OP_ASHR_I64, SOP2_OP_CSELECT_B64,
-    SOP2_OP_LSHL_B64, SOP2_OP_LSHR_B64, SOP2_OP_XNOR_B64, SOPK_OP_ADDK_I32, SOPK_OP_CMOVK_I32,
-    SOPK_OP_GETREG_B32, SOPK_OP_MOVK_I32, SOPK_OP_MULK_I32, SOPK_OP_SETREG_IMM32_B32,
-    SOPK_OP_WAITCNT_VSCNT, VOP_READFIRSTLANE_B32, VOP3_READLANE_B32,
+    SOP1_OP_AND_SAVEEXEC_B64, SOP1_OP_BC0_I32_B64, SOP1_OP_BC1_I32_B64, SOP1_OP_BITSET0_B32,
+    SOP1_OP_BITSET0_B64, SOP1_OP_BITSET1_B32, SOP1_OP_BITSET1_B64, SOP1_OP_CMOV_B32,
+    SOP1_OP_CMOV_B64, SOP1_OP_GETPC_B64, SOP1_OP_MOV_B64, SOP1_OP_NOT_B64, SOP1_OP_SETPC_B64,
+    SOP1_OP_SWAPPC_B64, SOP1_OP_WQM_B64, SOP1_OP_XNOR_SAVEEXEC_B64, SOP2_OP_AND_B32,
+    SOP2_OP_ASHR_I64, SOP2_OP_CSELECT_B64, SOP2_OP_LSHL_B64, SOP2_OP_LSHR_B64, SOP2_OP_XNOR_B64,
+    SOPK_OP_ADDK_I32, SOPK_OP_CMOVK_I32, SOPK_OP_GETREG_B32, SOPK_OP_MOVK_I32, SOPK_OP_MULK_I32,
+    SOPK_OP_SETREG_IMM32_B32, SOPK_OP_WAITCNT_VSCNT, VOP_READFIRSTLANE_B32, VOP3_READLANE_B32,
 };
 use crate::operand::{SMEM_SOFFSET_NULL, ScalarDst, SrcOperand};
 
@@ -40,6 +41,8 @@ const fn sop1_is_64bit(op: u8) -> bool {
             | SOP1_OP_CMOV_B64
             | SOP1_OP_NOT_B64
             | SOP1_OP_WQM_B64
+            | SOP1_OP_BITSET0_B64
+            | SOP1_OP_BITSET1_B64
             | SOP1_OP_GETPC_B64
             | SOP1_OP_SETPC_B64
             | SOP1_OP_SWAPPC_B64
@@ -93,10 +96,25 @@ fn inst_reads_scalar_range(kind: &Gfx10InstKind, start: u8, end: u8) -> bool {
             src_reads_range(*src0, width, start, end) || src_reads_range(*src1, width, start, end)
         }
         Gfx10InstKind::Sop1 { op, sdst, src0 } => {
-            let width = if sop1_is_64bit(*op) { 2 } else { 1 };
-            let reads_src0 = *op != SOP1_OP_GETPC_B64 && src_reads_range(*src0, width, start, end);
-            let reads_sdst = matches!(*op, SOP1_OP_CMOV_B32 | SOP1_OP_CMOV_B64)
-                && sdst_in_range(*sdst, width, start, end);
+            let dst_width = if sop1_is_64bit(*op) { 2 } else { 1 };
+            let src_width = if matches!(*op, SOP1_OP_BITSET0_B64 | SOP1_OP_BITSET1_B64) {
+                1
+            } else if matches!(*op, SOP1_OP_BC0_I32_B64 | SOP1_OP_BC1_I32_B64) {
+                2
+            } else {
+                dst_width
+            };
+            let reads_src0 =
+                *op != SOP1_OP_GETPC_B64 && src_reads_range(*src0, src_width, start, end);
+            let reads_sdst = matches!(
+                *op,
+                SOP1_OP_CMOV_B32
+                    | SOP1_OP_CMOV_B64
+                    | SOP1_OP_BITSET0_B32
+                    | SOP1_OP_BITSET0_B64
+                    | SOP1_OP_BITSET1_B32
+                    | SOP1_OP_BITSET1_B64
+            ) && sdst_in_range(*sdst, dst_width, start, end);
             reads_src0 || reads_sdst
         }
         Gfx10InstKind::Sopk { op, sdst, .. } => {

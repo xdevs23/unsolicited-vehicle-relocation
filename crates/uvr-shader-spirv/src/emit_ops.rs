@@ -281,16 +281,21 @@ impl Emitter<'_> {
                 coords,
                 component,
                 dref,
-                const_offset,
+                offset,
             } => self.emit_image_gather(&ImageGatherArgs {
                 texture_binding: *texture_binding,
                 sampler_binding: *sampler_binding,
                 coords: *coords,
                 component: *component,
                 dref: *dref,
-                const_offset: *const_offset,
+                offset: *offset,
                 result_type,
             }),
+            IrOp::ImageQuerySize {
+                texture_binding,
+                lod,
+                ..
+            } => self.emit_image_query_size(*texture_binding, *lod, result_type),
             IrOp::ImageLoad {
                 texture_binding,
                 coords,

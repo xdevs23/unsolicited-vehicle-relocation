@@ -4,8 +4,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use uvr_gfx_core::SubgroupOperationFlags;
 use uvr_shader_core::{
-    BlockId, BuiltInKind, EmissionErrorKind, InterpolationMode, IrErrorKind, IrModule, IrOp,
-    IrType, LoweringFeatureFlags, ScalarType, ShaderError, ShaderStage, SubgroupOp, ValueId,
+    BlockId, BuiltInKind, EmissionErrorKind, ImageOffset, InterpolationMode, IrErrorKind, IrModule,
+    IrOp, IrType, LoweringFeatureFlags, ScalarType, ShaderError, ShaderStage, SubgroupOp, ValueId,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -16,6 +16,12 @@ pub struct TextureUsage {
     pub is_atomic: bool,
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct ImageCapabilityUsage {
+    pub dynamic_gather_offset: bool,
+    pub image_query: bool,
+}
+
 #[derive(Debug, Default)]
 pub struct ModuleUsage {
     pub subgroup_ops: SubgroupOperationFlags,
@@ -23,6 +29,7 @@ pub struct ModuleUsage {
     pub uses_quad_ops: bool,
     pub feature_needs: LoweringFeatureFlags,
     pub uses_shared_memory: bool,
+    pub image_caps: ImageCapabilityUsage,
     pub inputs: BTreeMap<u32, (IrType, InterpolationMode)>,
     pub outputs: BTreeMap<u32, IrType>,
     pub loaded_builtins: BTreeMap<BuiltInKind, IrType>,
@@ -213,6 +220,15 @@ fn scan_image_op(
                 dref.is_some(),
                 false,
             )?;
+            if matches!(
+                op,
+                IrOp::ImageGather {
+                    offset: ImageOffset::Dynamic(_),
+                    ..
+                }
+            ) {
+                usage.image_caps.dynamic_gather_offset = true;
+            }
             usage.samplers.extend([*sampler_binding]);
             Ok(true)
         }
@@ -277,6 +293,7 @@ fn scan_image_op(
 fn scan_op(
     ctx: &ScanCtx<'_>,
     usage: &mut ModuleUsage,
+    queried_textures: &mut BTreeMap<u32, u8>,
     op: &IrOp,
     result_type: IrType,
 ) -> Result<(), ShaderError> {
@@ -284,6 +301,16 @@ fn scan_op(
         return Ok(());
     }
     match op {
+        IrOp::ImageQuerySize {
+            texture_binding,
+            dim_lanes,
+            ..
+        } => {
+            usage.image_caps.image_query = true;
+            if !queried_textures.contains_key(texture_binding) {
+                queried_textures.extend([(*texture_binding, (*dim_lanes).clamp(1, 3))]);
+            }
+        }
         IrOp::Subgroup { op: sub_op, args } => scan_subgroup_op(usage, *sub_op, args.len()),
         IrOp::BufferLoad { binding_index, .. } => {
             usage.read_buffers.extend([*binding_index]);
@@ -345,6 +372,7 @@ fn scan_op(
 pub fn scan_module(module: &IrModule) -> Result<ModuleUsage, ShaderError> {
     let mut val_types = BTreeMap::new();
     let mut usage = ModuleUsage::default();
+    let mut queried_textures = BTreeMap::new();
     for block in &module.blocks {
         for inst in &block.instructions {
             note_ir_type(&mut usage, inst.result_type);
@@ -360,7 +388,26 @@ pub fn scan_module(module: &IrModule) -> Result<ModuleUsage, ShaderError> {
             val_types: &val_types,
         };
         for inst in &block.instructions {
-            scan_op(&ctx, &mut usage, &inst.op, inst.result_type)?;
+            scan_op(
+                &ctx,
+                &mut usage,
+                &mut queried_textures,
+                &inst.op,
+                inst.result_type,
+            )?;
+        }
+    }
+    for (binding_idx, dim_lanes) in queried_textures {
+        if !usage.loaded_textures.contains_key(&binding_idx) {
+            usage.loaded_textures.extend([(
+                binding_idx,
+                TextureUsage {
+                    dim_lanes,
+                    sampled_scalar: ScalarType::F32,
+                    uses_dref: false,
+                    is_atomic: false,
+                },
+            )]);
         }
     }
     Ok(usage)

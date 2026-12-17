@@ -18,6 +18,7 @@ mod lift_lanes;
 mod lift_mem;
 mod lift_scalar;
 mod lift_sop2;
+mod lift_sopk;
 mod lift_vector;
 mod lift_vop3;
 mod lift_vop3p;

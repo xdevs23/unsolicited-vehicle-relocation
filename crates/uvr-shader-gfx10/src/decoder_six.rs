@@ -24,6 +24,9 @@ fn signed_12(raw: u32) -> i16 {
 }
 
 const fn expected_mimg_addr_count(op: u8, dim: u8, a16: bool) -> Option<usize> {
+    if op == 0x0E {
+        return Some(1);
+    }
     let base: usize = match dim {
         0 => 1,
         1 | 4 => 2,

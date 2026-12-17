@@ -1,9 +1,12 @@
 // SPDX-License-Identifier: MIT
 
-use uvr_shader_core::{BinaryOp, BlockId, IrOp, IrType, ScalarType, ShaderError, UnaryOp, ValueId};
+use uvr_shader_core::{
+    BinaryOp, BlockId, ComparePredicate, IrOp, IrType, ScalarType, ShaderError, UnaryOp, ValueId,
+};
 
 use crate::lift::LiftContext;
 use crate::lift_vector::VopArgs;
+use crate::lift_vop_ext::{emit_bin, emit_cmp, emit_sel};
 use crate::opcodes::{
     VOP_CVT_F32_UBYTE0, VOP3P_FMA_MIX_F32, VOP3P_FMA_MIXHI_F16, VOP3P_FMA_MIXLO_F16,
     VOP3P_PK_ADD_F16, VOP3P_PK_ADD_I16, VOP3P_PK_ADD_U16, VOP3P_PK_FMA_F16, VOP3P_PK_MAX_F16,
@@ -277,4 +280,104 @@ pub fn lift_vop_cvt_ubyte(ctx: &mut LiftContext<'_>, block: BlockId, args: &VopA
         args.modifiers.clamp,
     );
     ctx.write_vgpr(block, args.vdst, out);
+}
+
+fn perm_sign_byte(
+    ctx: &mut LiftContext<'_>,
+    block: BlockId,
+    word: ValueId,
+    bit_mask: u64,
+    c0: ValueId,
+    c_ff: ValueId,
+) -> ValueId {
+    let mask = ctx.ssa.emit_const(block, ScalarType::U32, bit_mask);
+    let masked = emit_bin(ctx, block, ScalarType::U32, BinaryOp::BitAnd, word, mask);
+    let nz = emit_cmp(ctx, block, ComparePredicate::Ne, masked, c0);
+    emit_sel(ctx, block, ScalarType::U32, nz, c_ff, c0)
+}
+
+pub fn lift_vop_perm(
+    ctx: &mut LiftContext<'_>,
+    block: BlockId,
+    args: &VopArgs,
+    pc: usize,
+) -> Result<(), ShaderError> {
+    let (Some(src1_op), Some(src2_op)) = (args.src1, args.src2) else {
+        return Err(ShaderError::UnsupportedInstruction {
+            opcode: u32::from(args.op),
+            offset: pc,
+        });
+    };
+    let src0 = ctx.eval_src(block, args.src0, ScalarType::U32);
+    let src1 = ctx.eval_src(block, src1_op, ScalarType::U32);
+    let src2 = ctx.eval_src(block, src2_op, ScalarType::U32);
+    let c0 = ctx.ssa.emit_const(block, ScalarType::U32, 0);
+    let c3 = ctx.ssa.emit_const(block, ScalarType::U32, 3);
+    let c4 = ctx.ssa.emit_const(block, ScalarType::U32, 4);
+    let c8 = ctx.ssa.emit_const(block, ScalarType::U32, 8);
+    let c10 = ctx.ssa.emit_const(block, ScalarType::U32, 10);
+    let c12 = ctx.ssa.emit_const(block, ScalarType::U32, 12);
+    let c_ff = ctx.ssa.emit_const(block, ScalarType::U32, 0xFF);
+    let s8 = perm_sign_byte(ctx, block, src1, 0x0000_8000, c0, c_ff);
+    let s9 = perm_sign_byte(ctx, block, src1, 0x8000_0000, c0, c_ff);
+    let s10 = perm_sign_byte(ctx, block, src0, 0x0000_8000, c0, c_ff);
+    let s11 = perm_sign_byte(ctx, block, src0, 0x8000_0000, c0, c_ff);
+
+    let mut acc = c0;
+    for byte_idx in 0..4u64 {
+        let sel_shifted = if byte_idx == 0 {
+            src2
+        } else {
+            let sh = ctx.ssa.emit_const(block, ScalarType::U32, byte_idx * 8);
+            emit_bin(ctx, block, ScalarType::U32, BinaryOp::ShrLogical, src2, sh)
+        };
+        let sel = emit_bin(
+            ctx,
+            block,
+            ScalarType::U32,
+            BinaryOp::BitAnd,
+            sel_shifted,
+            c_ff,
+        );
+        let from_src1 = emit_cmp(ctx, block, ComparePredicate::Lt, sel, c4);
+        let word = emit_sel(ctx, block, ScalarType::U32, from_src1, src1, src0);
+        let lane = emit_bin(ctx, block, ScalarType::U32, BinaryOp::BitAnd, sel, c3);
+        let byte_sh = emit_bin(ctx, block, ScalarType::U32, BinaryOp::Shl, lane, c3);
+        let shifted = emit_bin(
+            ctx,
+            block,
+            ScalarType::U32,
+            BinaryOp::ShrLogical,
+            word,
+            byte_sh,
+        );
+        let data_byte = emit_bin(ctx, block, ScalarType::U32, BinaryOp::BitAnd, shifted, c_ff);
+
+        let is_8 = emit_cmp(ctx, block, ComparePredicate::Eq, sel, c8);
+        let sign_lo = emit_sel(ctx, block, ScalarType::U32, is_8, s8, s9);
+        let is_10 = emit_cmp(ctx, block, ComparePredicate::Eq, sel, c10);
+        let sign_hi = emit_sel(ctx, block, ScalarType::U32, is_10, s10, s11);
+        let lt_10 = emit_cmp(ctx, block, ComparePredicate::Lt, sel, c10);
+        let sign_byte = emit_sel(ctx, block, ScalarType::U32, lt_10, sign_lo, sign_hi);
+        let is_12 = emit_cmp(ctx, block, ComparePredicate::Eq, sel, c12);
+        let const_byte = emit_sel(ctx, block, ScalarType::U32, is_12, c0, c_ff);
+        let lt_12 = emit_cmp(ctx, block, ComparePredicate::Lt, sel, c12);
+        let hi_byte = emit_sel(ctx, block, ScalarType::U32, lt_12, sign_byte, const_byte);
+        let lt_8 = emit_cmp(ctx, block, ComparePredicate::Lt, sel, c8);
+        let picked = emit_sel(ctx, block, ScalarType::U32, lt_8, data_byte, hi_byte);
+
+        let placed = if byte_idx == 0 {
+            picked
+        } else {
+            let sh = ctx.ssa.emit_const(block, ScalarType::U32, byte_idx * 8);
+            emit_bin(ctx, block, ScalarType::U32, BinaryOp::Shl, picked, sh)
+        };
+        acc = if byte_idx == 0 {
+            placed
+        } else {
+            emit_bin(ctx, block, ScalarType::U32, BinaryOp::BitOr, acc, placed)
+        };
+    }
+    ctx.write_vgpr(block, args.vdst, acc);
+    Ok(())
 }

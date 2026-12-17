@@ -2,9 +2,9 @@
 
 use uvr_registry_core::LayerStore;
 use uvr_shader_core::{
-    AtomicOp, BinaryOp, BindingCount, DecodedContainer, ImageSampleLod, IrModule, IrOp, IrType,
-    IsaLifterSlot, RegisterContract, ResourceBinding, ResourceKind, ScalarType, ShaderError,
-    ShaderStage, UnaryOp, WaveSize,
+    AtomicOp, BinaryOp, BindingCount, ComparePredicate, DecodedContainer, ImageOffset,
+    ImageSampleLod, IrModule, IrOp, IrType, IsaLifterSlot, RegisterContract, ResourceBinding,
+    ResourceKind, ScalarType, ShaderError, ShaderStage, UnaryOp, WaveSize,
 };
 
 use crate::register;
@@ -116,7 +116,7 @@ fn lifts_mimg_gather4_sample_dref_grad_bias_and_const_offset_without_dropping_se
             sampler_binding: 0,
             component: 1,
             dref: None,
-            const_offset: Some([1, -2]),
+            offset: ImageOffset::Const([1, -2]),
             ..
         }
     )));
@@ -127,7 +127,7 @@ fn lifts_mimg_gather4_sample_dref_grad_bias_and_const_offset_without_dropping_se
             sampler_binding: 0,
             component: 0,
             dref: None,
-            const_offset: None,
+            offset: ImageOffset::None,
             ..
         }
     )));
@@ -135,7 +135,7 @@ fn lifts_mimg_gather4_sample_dref_grad_bias_and_const_offset_without_dropping_se
         i.op,
         IrOp::ImageGather {
             dref: Some(_),
-            const_offset: Some([1, -2]),
+            offset: ImageOffset::Const([1, -2]),
             ..
         }
     )));
@@ -285,4 +285,214 @@ fn unifies_read_write_uav_image_load_and_store_as_single_storage_texture() {
             count: BindingCount::Fixed(1),
         }]
     );
+}
+
+#[test]
+fn lifts_mimg_dynamic_gather_offset_and_image_get_resinfo() {
+    let bytecode: &[u8] = &[
+        0x08, 0x02, 0x5c, 0xf1, 0x00, 0x04, 0x00, 0x00, 0x08, 0x01, 0x7c, 0xf1, 0x00, 0x08, 0x00,
+        0x00, 0x08, 0x0f, 0x38, 0xf0, 0x00, 0x0c, 0x00, 0x00, 0x10, 0x0f, 0x38, 0xf0, 0x00, 0x10,
+        0x00, 0x00, 0x00, 0x00, 0x81, 0xbf,
+    ];
+    let module = lift_program(ShaderStage::Compute, bytecode, Vec::new());
+    let ops = &module.blocks[0].instructions;
+
+    assert!(ops.iter().any(|i| matches!(
+        i.op,
+        IrOp::ImageGather {
+            dref: None,
+            offset: ImageOffset::Dynamic(_),
+            ..
+        }
+    )));
+    assert!(ops.iter().any(|i| matches!(
+        i.op,
+        IrOp::ImageGather {
+            dref: Some(_),
+            offset: ImageOffset::Dynamic(_),
+            ..
+        }
+    )));
+    assert!(ops.iter().any(|i| {
+        i.result_type
+            == IrType::Vector {
+                lanes: 4,
+                scalar: ScalarType::U32,
+            }
+            && matches!(
+                i.op,
+                IrOp::ImageQuerySize {
+                    texture_binding: 0,
+                    dim_lanes: 2,
+                    ..
+                }
+            )
+    }));
+    assert!(ops.iter().any(|i| matches!(
+        i.op,
+        IrOp::ImageQuerySize {
+            texture_binding: 0,
+            dim_lanes: 3,
+            ..
+        }
+    )));
+    let query_ids: Vec<_> = ops
+        .iter()
+        .filter_map(|i| matches!(i.op, IrOp::ImageQuerySize { .. }).then_some(i.result?))
+        .collect();
+    assert_eq!(query_ids.len(), 2);
+    let u32_extracts = ops
+        .iter()
+        .filter(|i| {
+            i.result_type == IrType::Scalar(ScalarType::U32)
+                && matches!(i.op, IrOp::Extract { vector, .. } if query_ids.contains(&vector))
+        })
+        .count();
+    assert_eq!(u32_extracts, 8);
+}
+
+#[test]
+fn lifts_sop1_bcnt0_and_bitset_32_and_64() {
+    let bytecode: &[u8] = &[
+        0x00, 0x0d, 0x82, 0xbe, 0x00, 0x0e, 0x83, 0xbe, 0x00, 0x1b, 0x82, 0xbe, 0x00, 0x1c, 0x84,
+        0xbe, 0x01, 0x1d, 0x82, 0xbe, 0x01, 0x1e, 0x84, 0xbe, 0x00, 0x00, 0x81, 0xbf,
+    ];
+    let module = lift_program(ShaderStage::Compute, bytecode, Vec::new());
+    let ops = &module.blocks[0].instructions;
+
+    for bits in [32u64, 64, 0x1F, 0x3F] {
+        assert!(ops.iter().any(|i| i.op == IrOp::Const { bits }));
+    }
+    let has_bin = |sc, target| {
+        ops.iter().any(|i| {
+            i.result_type == IrType::Scalar(sc)
+                && matches!(i.op, IrOp::Binary { op, .. } if op == target)
+        })
+    };
+    let count_op = |pred: fn(&IrOp) -> bool| ops.iter().filter(|i| pred(&i.op)).count();
+    assert_eq!(
+        count_op(|op| matches!(
+            op,
+            IrOp::Compare {
+                predicate: ComparePredicate::Ne,
+                ..
+            }
+        )),
+        2
+    );
+    assert!(
+        count_op(|op| matches!(
+            op,
+            IrOp::Unary {
+                op: UnaryOp::BitCount,
+                ..
+            }
+        )) >= 3
+    );
+    assert!(has_bin(ScalarType::U32, BinaryOp::BitOr));
+    assert!(has_bin(ScalarType::U64, BinaryOp::BitOr));
+    assert!(has_bin(ScalarType::U64, BinaryOp::BitAnd));
+    assert!(ops.iter().any(|i| {
+        i.result_type == IrType::Scalar(ScalarType::U64)
+            && matches!(
+                i.op,
+                IrOp::Unary {
+                    op: UnaryOp::Not,
+                    ..
+                }
+            )
+    }));
+}
+
+fn eval_u32_ir(module: &IrModule) -> u32 {
+    let mut vals: std::collections::BTreeMap<uvr_shader_core::ValueId, u32> =
+        std::collections::BTreeMap::new();
+    let mut last = 0u32;
+    for inst in &module.blocks[0].instructions {
+        let Some(res_id) = inst.result else {
+            continue;
+        };
+        let get = |id| match vals.get(&id).copied() {
+            Some(v) => v,
+            None => panic!("missing SSA value {id:?}"),
+        };
+        let out = match inst.op {
+            IrOp::Const { bits } => u32::try_from(bits & u64::from(u32::MAX)).unwrap_or(0),
+            IrOp::Binary { op, lhs, rhs } => match op {
+                BinaryOp::BitAnd => get(lhs) & get(rhs),
+                BinaryOp::BitOr => get(lhs) | get(rhs),
+                BinaryOp::Shl => get(lhs).wrapping_shl(get(rhs)),
+                BinaryOp::ShrLogical => get(lhs).wrapping_shr(get(rhs)),
+                other => panic!("unexpected binary op {other:?}"),
+            },
+            IrOp::Compare {
+                predicate,
+                lhs,
+                rhs,
+            } => u32::from(match predicate {
+                ComparePredicate::Eq => get(lhs) == get(rhs),
+                ComparePredicate::Ne => get(lhs) != get(rhs),
+                ComparePredicate::Lt => get(lhs) < get(rhs),
+                other => panic!("unexpected compare predicate {other:?}"),
+            }),
+            IrOp::Select {
+                cond,
+                if_true,
+                if_false,
+            } => {
+                if get(cond) != 0 {
+                    get(if_true)
+                } else {
+                    get(if_false)
+                }
+            }
+            IrOp::LoadBuiltIn(_) | IrOp::Extract { .. } => 0,
+            ref other => panic!("unexpected IR op {other:?}"),
+        };
+        vals.extend([(res_id, out)]);
+        last = out;
+    }
+    last
+}
+
+#[test]
+fn lifts_v_perm_b32_with_exact_semantics_for_all_selector_classes() {
+    let cases = [
+        (
+            0x8877_6655u32,
+            0x4433_2211u32,
+            0x0704_0200u32,
+            0x8855_3311u32,
+        ),
+        (
+            0x0010_8000u32,
+            0x8000_7F00u32,
+            0x0B0A_0908u32,
+            0x00FF_FF00u32,
+        ),
+        (
+            0x8000_0000u32,
+            0x0000_8000u32,
+            0x0B0A_0908u32,
+            0xFF00_00FFu32,
+        ),
+        (
+            0x1122_3344u32,
+            0x5566_7788u32,
+            0xFF0D_0C01u32,
+            0xFFFF_0077u32,
+        ),
+    ];
+    for (src0, src1, src2, expected) in cases {
+        let mut bytecode = Vec::new();
+        for (reg, lit) in [(0u8, src0), (1u8, src1), (2u8, src2)] {
+            let w0 = 0x7E00_02FFu32 | (u32::from(reg) << 17);
+            bytecode.extend_from_slice(&w0.to_le_bytes());
+            bytecode.extend_from_slice(&lit.to_le_bytes());
+        }
+        bytecode.extend_from_slice(&[0x03, 0x00, 0x44, 0xd7, 0x00, 0x03, 0x0a, 0x04]);
+        bytecode.extend_from_slice(&[0x00, 0x00, 0x81, 0xbf]);
+        let module = lift_program(ShaderStage::Compute, &bytecode, Vec::new());
+        assert_eq!(eval_u32_ir(&module), expected);
+    }
 }

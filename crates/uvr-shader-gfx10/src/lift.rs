@@ -14,8 +14,9 @@ use crate::lift_bindings::reconcile_bindings;
 use crate::lift_exp::{ExpArgs, lift_exp, lift_vintrp};
 use crate::lift_image::{MimgArgs, lift_mimg};
 use crate::lift_mem::{BufferArgs, SmemArgs, lift_mtbuf, lift_mubuf, lift_smem};
-use crate::lift_scalar::{lift_sop1, lift_sopk, lift_sopp_body};
+use crate::lift_scalar::{lift_sop1, lift_sopp_body};
 use crate::lift_sop2::{lift_sop2, lift_sopc};
+use crate::lift_sopk::lift_sopk;
 use crate::lift_vector::{VopArgs, lift_vop};
 use crate::lift_vop3p::{Vop3pArgs, lift_vop3p};
 use crate::opcodes::{

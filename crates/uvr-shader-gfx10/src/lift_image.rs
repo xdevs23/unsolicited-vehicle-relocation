@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MIT
 
 use uvr_shader_core::{
-    BlockId, ImageSampleLod, IrOp, IrType, ScalarType, ShaderError, ShaderStage, ValueId,
+    BinaryOp, BlockId, ImageOffset, ImageSampleLod, IrOp, IrType, ScalarType, ShaderError,
+    ShaderStage, ValueId,
 };
 
 use crate::lift::LiftContext;
@@ -77,6 +78,61 @@ fn const_sample_offset(
     }
 }
 
+fn lift_dynamic_gather_offset(ctx: &mut LiftContext<'_>, block: BlockId, vaddrs: &[u8]) -> ValueId {
+    let reg = vaddr_reg_at(vaddrs, 0);
+    let raw = ctx.ssa.read_reg(RegKey::Vgpr(reg), block);
+    let raw_i32 = ctx.ensure_scalar(block, raw, ScalarType::I32);
+    let i32_ty = IrType::Scalar(ScalarType::I32);
+    let c18 = ctx.ssa.emit_const(block, ScalarType::I32, 18);
+    let c26 = ctx.ssa.emit_const(block, ScalarType::I32, 26);
+    let x_shifted = ctx.ssa.emit(
+        block,
+        i32_ty,
+        IrOp::Binary {
+            op: BinaryOp::Shl,
+            lhs: raw_i32,
+            rhs: c26,
+        },
+    );
+    let ox = ctx.ssa.emit(
+        block,
+        i32_ty,
+        IrOp::Binary {
+            op: BinaryOp::ShrArith,
+            lhs: x_shifted,
+            rhs: c26,
+        },
+    );
+    let y_shifted = ctx.ssa.emit(
+        block,
+        i32_ty,
+        IrOp::Binary {
+            op: BinaryOp::Shl,
+            lhs: raw_i32,
+            rhs: c18,
+        },
+    );
+    let oy = ctx.ssa.emit(
+        block,
+        i32_ty,
+        IrOp::Binary {
+            op: BinaryOp::ShrArith,
+            lhs: y_shifted,
+            rhs: c26,
+        },
+    );
+    ctx.ssa.emit(
+        block,
+        IrType::Vector {
+            lanes: 2,
+            scalar: ScalarType::I32,
+        },
+        IrOp::Construct {
+            elements: vec![ox, oy],
+        },
+    )
+}
+
 pub fn build_coord_vector(
     ctx: &mut LiftContext<'_>,
     block: BlockId,
@@ -111,13 +167,14 @@ fn unpack_dmask_to_vgprs(
     vec4: ValueId,
     dmask: u8,
     base_vdata: u8,
+    scalar: ScalarType,
 ) {
     let mut dst_idx = 0u8;
     for comp in 0..4u32 {
         if ((dmask >> comp) & 1) != 0 {
             let elem = ctx.ssa.emit(
                 block,
-                IrType::Scalar(ScalarType::F32),
+                IrType::Scalar(scalar),
                 IrOp::Extract {
                     vector: vec4,
                     index: comp,
@@ -219,7 +276,7 @@ fn emit_sample_result(
             scalar: ScalarType::F32,
         };
         let sampled = ctx.ssa.emit(block, vec4_f32, op);
-        unpack_dmask_to_vgprs(ctx, block, sampled, args.dmask, args.vdata);
+        unpack_dmask_to_vgprs(ctx, block, sampled, args.dmask, args.vdata, ScalarType::F32);
     }
 }
 
@@ -244,16 +301,22 @@ fn lift_mimg_sample_or_gather(
     let has_compare = (args.op & 0x08) != 0;
     let has_bias = sub == 5;
     let has_derivs = !is_gather && sub == 2;
-    let const_offset = if has_offset {
-        let Some(off) = const_sample_offset(ctx, block, args.vaddrs, coord_lanes) else {
+    let (sample_offset, gather_offset) = if has_offset {
+        if let Some(off) = const_sample_offset(ctx, block, args.vaddrs, coord_lanes) {
+            (Some(off), ImageOffset::Const(off))
+        } else if is_gather {
+            (
+                None,
+                ImageOffset::Dynamic(lift_dynamic_gather_offset(ctx, block, args.vaddrs)),
+            )
+        } else {
             return Err(ShaderError::UnsupportedInstruction {
                 opcode: u32::from(args.op),
                 offset: pc,
             });
-        };
-        Some(off)
+        }
     } else {
-        None
+        (None, ImageOffset::None)
     };
     let dref = if has_compare {
         let dref_reg = vaddr_reg_at(args.vaddrs, u8::from(has_offset) + u8::from(has_bias));
@@ -292,10 +355,10 @@ fn lift_mimg_sample_or_gather(
                 coords,
                 component,
                 dref,
-                const_offset,
+                offset: gather_offset,
             },
         );
-        unpack_dmask_to_vgprs(ctx, block, gathered, 0xF, args.vdata);
+        unpack_dmask_to_vgprs(ctx, block, gathered, 0xF, args.vdata, ScalarType::F32);
         return Ok(());
     }
     let layout = SampleLayout {
@@ -318,7 +381,7 @@ fn lift_mimg_sample_or_gather(
             coords,
             lod,
             dref,
-            const_offset,
+            const_offset: sample_offset,
         },
     );
     Ok(())
@@ -350,7 +413,26 @@ pub fn lift_mimg(
                     coords,
                 },
             );
-            unpack_dmask_to_vgprs(ctx, block, loaded, args.dmask, args.vdata);
+            unpack_dmask_to_vgprs(ctx, block, loaded, args.dmask, args.vdata, ScalarType::F32);
+        }
+        0x0E => {
+            let lod_reg = vaddr_reg_at(args.vaddrs, 0);
+            let lod_raw = ctx.ssa.read_reg(RegKey::Vgpr(lod_reg), block);
+            let lod = ctx.ensure_scalar(block, lod_raw, ScalarType::U32);
+            let resinfo_ty = IrType::Vector {
+                lanes: 4,
+                scalar: ScalarType::U32,
+            };
+            let queried = ctx.ssa.emit(
+                block,
+                resinfo_ty,
+                IrOp::ImageQuerySize {
+                    texture_binding,
+                    lod,
+                    dim_lanes: coord_lanes.clamp(1, 3),
+                },
+            );
+            unpack_dmask_to_vgprs(ctx, block, queried, args.dmask, args.vdata, ScalarType::U32);
         }
         0x08 | 0x09 => {
             let coords =
