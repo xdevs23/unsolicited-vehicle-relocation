@@ -117,11 +117,23 @@ impl RecordState<'_> {
     }
 }
 
+const fn reject_if_transfer_only(transfer_only: bool) -> Result<(), VulkanError> {
+    if transfer_only {
+        Err(VulkanError::driver(
+            GfxOperation::RecordCommands,
+            vk::Result::ERROR_FEATURE_NOT_PRESENT,
+        ))
+    } else {
+        Ok(())
+    }
+}
+
 fn record_bind_pipeline(
     rec: &mut RecordState<'_>,
     bind_point: vk::PipelineBindPoint,
     handle: PipelineHandle,
 ) -> Result<(), VulkanError> {
+    reject_if_transfer_only(rec.transfer_only)?;
     let bundle = rec.pipelines.lookup_pipeline_bundle(handle)?;
     rec.touched_pipelines.push(handle);
     // SAFETY: `rec.cmd_buf` is recording and `bundle.pipeline` is a live pipeline matching `bind_point`.
@@ -287,8 +299,14 @@ fn record_single_op(
             buffers,
         } => record_bind_vertex_buffers(rec, *first_binding, buffers),
         RecordedGpuOp::BindIndexBuffer(bind) => record_bind_index_buffer(rec, *bind),
-        RecordedGpuOp::PushConstants(push) => record_push_constants(rec, push),
-        RecordedGpuOp::BindDescriptors(bind) => record_bind_descriptors(rec, bind),
+        RecordedGpuOp::PushConstants(push) => {
+            reject_if_transfer_only(rec.transfer_only)?;
+            record_push_constants(rec, push)
+        }
+        RecordedGpuOp::BindDescriptors(bind) => {
+            reject_if_transfer_only(rec.transfer_only)?;
+            record_bind_descriptors(rec, bind)
+        }
         RecordedGpuOp::Draw(_) | RecordedGpuOp::DrawIndexed(_) | RecordedGpuOp::Dispatch(_) => {
             record_draw_or_dispatch(rec, op);
             Ok(())
@@ -359,9 +377,23 @@ pub fn record_command_ops(
 
 #[cfg(test)]
 mod tests {
-    use uvr_gfx_core::ViewportOp;
+    use ash::vk;
+    use uvr_gfx_core::{GfxOperation, ViewportOp};
 
-    use crate::command_record::to_vk_viewport;
+    use crate::command_record::{reject_if_transfer_only, to_vk_viewport};
+    use crate::error::VulkanError;
+
+    #[test]
+    fn transfer_only_rejects_pipeline_operations() {
+        assert!(reject_if_transfer_only(false).is_ok());
+        assert!(matches!(
+            reject_if_transfer_only(true),
+            Err(VulkanError::Driver {
+                operation: GfxOperation::RecordCommands,
+                result: vk::Result::ERROR_FEATURE_NOT_PRESENT,
+            })
+        ));
+    }
 
     #[test]
     fn viewport_flips_y_with_negative_height() {

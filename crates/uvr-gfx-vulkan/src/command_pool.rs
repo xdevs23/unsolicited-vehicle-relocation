@@ -223,7 +223,7 @@ impl CommandSubmitter {
         }
         resources
             .pipelines
-            .note_submission(&outcome.touched_pipelines, ticket);
+            .note_submission(&outcome.touched_pipelines, ticket)?;
         Ok(ticket)
     }
 

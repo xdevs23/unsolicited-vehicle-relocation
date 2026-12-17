@@ -1,31 +1,92 @@
 // SPDX-License-Identifier: MIT
 
+#[cfg(test)]
+mod tests;
+
 use std::collections::HashMap;
 
 use ash::vk;
 use uvr_gfx_core::{
-    GfxError, PipelineErrorKind, PipelineHandle, PipelineLayoutHandle, PipelineLibraryHandle,
-    SubmissionTicket,
+    DescriptorBindingSpec, GfxError, PipelineErrorKind, PipelineHandle, PipelineLayoutHandle,
+    PipelineLibraryHandle, QueueRole, SubmissionTicket,
 };
 
 use crate::error::VulkanError;
 use crate::pipeline_layout::destroy_set_layouts;
-use crate::pipeline_table::{PipelineEntry, PipelineLayoutRecord};
-use crate::sync::CompletionEngine;
 
 fn pipe_err(reason: PipelineErrorKind) -> VulkanError {
     VulkanError::from(GfxError::PipelineFailed { reason })
 }
 
+#[derive(Clone, Copy, Default)]
+pub struct QueueTicketSet {
+    slots: [Option<SubmissionTicket>; 3],
+}
+
+impl QueueTicketSet {
+    const fn slot_index(role: QueueRole) -> usize {
+        match role {
+            QueueRole::Graphics => 0,
+            QueueRole::Compute => 1,
+            QueueRole::Transfer => 2,
+        }
+    }
+
+    pub fn record(&mut self, ticket: SubmissionTicket) {
+        let slot = &mut self.slots[Self::slot_index(ticket.role)];
+        *slot = Some(match *slot {
+            Some(cur) if cur.point >= ticket.point => cur,
+            _ => ticket,
+        });
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.slots.iter().all(Option::is_none)
+    }
+
+    pub fn all_completed<F>(&self, is_completed: &F) -> Result<bool, VulkanError>
+    where
+        F: Fn(SubmissionTicket) -> Result<bool, VulkanError>,
+    {
+        for ticket in self.slots.into_iter().flatten() {
+            if !is_completed(ticket)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+}
+
+pub(crate) struct PipelineLayoutRecord {
+    pub(crate) layout: vk::PipelineLayout,
+    pub(crate) set_layouts: Vec<vk::DescriptorSetLayout>,
+    pub(crate) bindings: Vec<DescriptorBindingSpec>,
+    pub(crate) push_constant_bytes: u32,
+    pub(crate) last_tickets: QueueTicketSet,
+    pub(crate) active_builds: usize,
+}
+
+pub(crate) struct PipelineLibraryRecord {
+    pub(crate) pipeline: vk::Pipeline,
+    pub(crate) active_builds: usize,
+}
+
+pub(crate) struct PipelineEntry {
+    pub(crate) pipeline: vk::Pipeline,
+    pub(crate) layout_handle: PipelineLayoutHandle,
+    pub(crate) last_tickets: QueueTicketSet,
+}
+
 struct RetiredPipeline {
     pipeline: vk::Pipeline,
-    ticket: SubmissionTicket,
+    tickets: QueueTicketSet,
 }
 
 struct RetiredLayout {
     layout: vk::PipelineLayout,
     set_layouts: Vec<vk::DescriptorSetLayout>,
-    ticket: SubmissionTicket,
+    tickets: QueueTicketSet,
 }
 
 #[derive(Default)]
@@ -49,13 +110,13 @@ impl ReadyPipelineDestroys {
 
     pub fn destroy_all(self, device: &ash::Device) {
         for pipeline in self.pipelines {
-            // SAFETY: All GPU submissions referencing `pipeline` have completed.
+            // SAFETY: All GPU submissions and active pipeline builds referencing `pipeline` have completed.
             unsafe {
                 device.destroy_pipeline(pipeline, None);
             }
         }
         for (layout, set_layouts) in self.layouts {
-            // SAFETY: All GPU submissions referencing `layout` and dependent pipelines have completed.
+            // SAFETY: All GPU submissions and active pipeline builds referencing `layout` have completed.
             unsafe {
                 device.destroy_pipeline_layout(layout, None);
             }
@@ -83,20 +144,20 @@ impl PipelineRetirementQueue {
         self.pipelines.is_empty() && self.layouts.is_empty()
     }
 
-    pub fn push_pipeline(&mut self, pipeline: vk::Pipeline, ticket: SubmissionTicket) {
-        self.pipelines.push(RetiredPipeline { pipeline, ticket });
+    pub fn push_pipeline(&mut self, pipeline: vk::Pipeline, tickets: QueueTicketSet) {
+        self.pipelines.push(RetiredPipeline { pipeline, tickets });
     }
 
     pub fn push_layout(
         &mut self,
         layout: vk::PipelineLayout,
         set_layouts: Vec<vk::DescriptorSetLayout>,
-        ticket: SubmissionTicket,
+        tickets: QueueTicketSet,
     ) {
         self.layouts.push(RetiredLayout {
             layout,
             set_layouts,
-            ticket,
+            tickets,
         });
     }
 
@@ -106,13 +167,13 @@ impl PipelineRetirementQueue {
     {
         let mut ready_pipes = Vec::new();
         for (idx, item) in self.pipelines.iter().enumerate() {
-            if is_completed(item.ticket)? {
+            if item.tickets.all_completed(&is_completed)? {
                 ready_pipes.push(idx);
             }
         }
         let mut ready_layouts = Vec::new();
         for (idx, item) in self.layouts.iter().enumerate() {
-            if is_completed(item.ticket)? {
+            if item.tickets.all_completed(&is_completed)? {
                 ready_layouts.push(idx);
             }
         }
@@ -150,140 +211,181 @@ impl PipelineRetirementQueue {
     }
 }
 
-fn is_ticket_in_flight(
-    completion: &CompletionEngine,
-    ticket: Option<SubmissionTicket>,
-) -> Result<bool, VulkanError> {
-    match ticket {
-        Some(t) => Ok(!completion.is_completed(t)?),
-        None => Ok(false),
-    }
+pub(crate) struct PipelineStores {
+    pub(crate) layouts: HashMap<PipelineLayoutHandle, PipelineLayoutRecord>,
+    pub(crate) draining_layouts: HashMap<PipelineLayoutHandle, PipelineLayoutRecord>,
+    pub(crate) libraries: HashMap<PipelineLibraryHandle, PipelineLibraryRecord>,
+    pub(crate) draining_libraries: HashMap<PipelineLibraryHandle, PipelineLibraryRecord>,
+    pub(crate) pipelines: HashMap<PipelineHandle, PipelineEntry>,
+    pub(crate) retired: PipelineRetirementQueue,
 }
 
-pub fn retire_pipeline(
-    pipelines: &mut HashMap<PipelineHandle, PipelineEntry>,
-    retired: &mut PipelineRetirementQueue,
-    completion: &CompletionEngine,
-    handle: PipelineHandle,
-) -> Result<ReadyPipelineDestroys, VulkanError> {
-    let last_ticket = pipelines
-        .get(&handle)
-        .ok_or_else(|| pipe_err(PipelineErrorKind::InvalidPipelineHandle { handle }))?
-        .last_ticket;
-    let in_flight = is_ticket_in_flight(completion, last_ticket)?;
-    let mut ready = retired.take_ready(|t| completion.is_completed(t))?;
-    let entry = pipelines
-        .remove(&handle)
-        .ok_or_else(|| pipe_err(PipelineErrorKind::InvalidPipelineHandle { handle }))?;
-    if let (true, Some(t)) = (in_flight, entry.last_ticket) {
-        retired.push_pipeline(entry.pipeline, t);
-    } else {
-        ready.push_pipeline(entry.pipeline);
-    }
-    Ok(ready)
-}
-
-pub fn retire_layout(
-    layouts: &mut HashMap<PipelineLayoutHandle, PipelineLayoutRecord>,
-    retired: &mut PipelineRetirementQueue,
-    completion: &CompletionEngine,
-    handle: PipelineLayoutHandle,
-) -> Result<ReadyPipelineDestroys, VulkanError> {
-    let last_ticket = layouts
-        .get(&handle)
-        .ok_or_else(|| pipe_err(PipelineErrorKind::InvalidPipelineLayoutHandle { handle }))?
-        .last_ticket;
-    let in_flight = is_ticket_in_flight(completion, last_ticket)?;
-    let mut ready = retired.take_ready(|t| completion.is_completed(t))?;
-    let record = layouts
-        .remove(&handle)
-        .ok_or_else(|| pipe_err(PipelineErrorKind::InvalidPipelineLayoutHandle { handle }))?;
-    if let (true, Some(t)) = (in_flight, record.last_ticket) {
-        retired.push_layout(record.layout, record.set_layouts, t);
-    } else {
-        ready.push_layout(record.layout, record.set_layouts);
-    }
-    Ok(ready)
-}
-
-pub fn destroy_all_handles(
-    device: &ash::Device,
-    pipelines: &mut HashMap<PipelineHandle, PipelineEntry>,
-    libraries: &mut HashMap<PipelineLibraryHandle, vk::Pipeline>,
-    layouts: &mut HashMap<PipelineLayoutHandle, PipelineLayoutRecord>,
-    retired: &mut PipelineRetirementQueue,
-) {
-    for (_, entry) in pipelines.drain() {
-        // SAFETY: Device is idle during shutdown before destroying remaining pipelines.
-        unsafe {
-            device.destroy_pipeline(entry.pipeline, None);
-        }
-    }
-    retired.destroy_all_pipelines(device);
-    for (_, library) in libraries.drain() {
-        // SAFETY: Device is idle and all linked pipelines were destroyed above.
-        unsafe {
-            device.destroy_pipeline(library, None);
-        }
-    }
-    for (_, record) in layouts.drain() {
-        // SAFETY: Device is idle and all pipelines and libraries referencing this layout were destroyed above.
-        unsafe {
-            device.destroy_pipeline_layout(record.layout, None);
-        }
-        destroy_set_layouts(device, &record.set_layouts);
-    }
-    retired.destroy_all_layouts(device);
-}
-
-#[cfg(test)]
-mod tests {
-    use std::num::NonZeroU64;
-
-    use ash::vk::{self, Handle};
-    use uvr_gfx_core::{GfxError, QueueRole, SubmissionTicket, TimelinePoint};
-
-    use super::PipelineRetirementQueue;
-    use crate::error::VulkanError;
-
-    fn ticket(point: u64) -> SubmissionTicket {
-        let Some(nz) = NonZeroU64::new(point) else {
-            panic!("ticket point must be non-zero");
-        };
-        SubmissionTicket {
-            role: QueueRole::Graphics,
-            point: TimelinePoint::new(nz),
+impl PipelineStores {
+    pub(crate) fn new() -> Self {
+        Self {
+            layouts: HashMap::new(),
+            draining_layouts: HashMap::new(),
+            libraries: HashMap::new(),
+            draining_libraries: HashMap::new(),
+            pipelines: HashMap::new(),
+            retired: PipelineRetirementQueue::new(),
         }
     }
 
-    #[test]
-    fn take_ready_reaps_completed_items_and_preserves_inflight_or_errored_entries() {
-        let mut queue = PipelineRetirementQueue::new();
-        queue.push_pipeline(vk::Pipeline::from_raw(1), ticket(1));
-        queue.push_pipeline(vk::Pipeline::from_raw(2), ticket(2));
-        queue.push_layout(vk::PipelineLayout::from_raw(10), Vec::new(), ticket(1));
-        queue.push_layout(vk::PipelineLayout::from_raw(20), Vec::new(), ticket(2));
+    pub(crate) fn retire_pipeline<F>(
+        &mut self,
+        is_completed: F,
+        handle: PipelineHandle,
+    ) -> Result<ReadyPipelineDestroys, VulkanError>
+    where
+        F: Fn(SubmissionTicket) -> Result<bool, VulkanError>,
+    {
+        let last_tickets = self
+            .pipelines
+            .get(&handle)
+            .ok_or_else(|| pipe_err(PipelineErrorKind::InvalidPipelineHandle { handle }))?
+            .last_tickets;
+        let all_done = last_tickets.all_completed(&is_completed)?;
+        let mut ready = self.retired.take_ready(is_completed)?;
+        let entry = self
+            .pipelines
+            .remove(&handle)
+            .ok_or_else(|| pipe_err(PipelineErrorKind::InvalidPipelineHandle { handle }))?;
+        if all_done {
+            ready.push_pipeline(entry.pipeline);
+        } else {
+            self.retired
+                .push_pipeline(entry.pipeline, entry.last_tickets);
+        }
+        Ok(ready)
+    }
 
-        let err_res = queue.take_ready(|t| {
-            if t.point.get() == 2 {
-                Err(VulkanError::from(GfxError::CompletionActorStopped))
-            } else {
-                Ok(true)
+    pub(crate) fn retire_layout<F>(
+        &mut self,
+        is_completed: F,
+        handle: PipelineLayoutHandle,
+    ) -> Result<ReadyPipelineDestroys, VulkanError>
+    where
+        F: Fn(SubmissionTicket) -> Result<bool, VulkanError>,
+    {
+        let last_tickets = self
+            .layouts
+            .get(&handle)
+            .ok_or_else(|| pipe_err(PipelineErrorKind::InvalidPipelineLayoutHandle { handle }))?
+            .last_tickets;
+        let all_done = last_tickets.all_completed(&is_completed)?;
+        let mut ready = self.retired.take_ready(is_completed)?;
+        let mut record = self
+            .layouts
+            .remove(&handle)
+            .ok_or_else(|| pipe_err(PipelineErrorKind::InvalidPipelineLayoutHandle { handle }))?;
+        if all_done {
+            record.last_tickets = QueueTicketSet::default();
+        }
+        if record.active_builds > 0 {
+            self.draining_layouts.extend([(handle, record)]);
+        } else if all_done {
+            ready.push_layout(record.layout, record.set_layouts);
+        } else {
+            self.retired
+                .push_layout(record.layout, record.set_layouts, record.last_tickets);
+        }
+        Ok(ready)
+    }
+
+    pub(crate) fn retire_library(
+        &mut self,
+        handle: PipelineLibraryHandle,
+    ) -> Result<ReadyPipelineDestroys, VulkanError> {
+        let record = self
+            .libraries
+            .remove(&handle)
+            .ok_or_else(|| pipe_err(PipelineErrorKind::InvalidPipelineLibraryHandle { handle }))?;
+        let mut ready = ReadyPipelineDestroys::default();
+        if record.active_builds > 0 {
+            self.draining_libraries.extend([(handle, record)]);
+        } else {
+            ready.push_pipeline(record.pipeline);
+        }
+        Ok(ready)
+    }
+
+    pub(crate) fn release_build_pins(
+        &mut self,
+        layout_handle: PipelineLayoutHandle,
+        library_handles: &[PipelineLibraryHandle],
+    ) -> ReadyPipelineDestroys {
+        let mut ready = ReadyPipelineDestroys::default();
+
+        if let Some(rec) = self.layouts.get_mut(&layout_handle) {
+            rec.active_builds = rec.active_builds.saturating_sub(1);
+        } else if let Some(rec) = self.draining_layouts.get_mut(&layout_handle) {
+            rec.active_builds = rec.active_builds.saturating_sub(1);
+            if rec.active_builds == 0
+                && let Some(finished) = self.draining_layouts.remove(&layout_handle)
+            {
+                if finished.last_tickets.is_empty() {
+                    ready.push_layout(finished.layout, finished.set_layouts);
+                } else {
+                    self.retired.push_layout(
+                        finished.layout,
+                        finished.set_layouts,
+                        finished.last_tickets,
+                    );
+                }
             }
-        });
-        assert!(err_res.is_err());
-        assert_eq!(queue.pipelines.len(), 2);
-        assert_eq!(queue.layouts.len(), 2);
+        }
 
-        let Ok(ready) = queue.take_ready(|t| Ok(t.point.get() <= 1)) else {
-            panic!("take_ready must succeed");
-        };
-        assert_eq!(ready.pipelines, vec![vk::Pipeline::from_raw(1)]);
-        assert_eq!(ready.layouts.len(), 1);
-        assert_eq!(ready.layouts[0].0, vk::PipelineLayout::from_raw(10));
-        assert_eq!(queue.pipelines.len(), 1);
-        assert_eq!(queue.pipelines[0].pipeline, vk::Pipeline::from_raw(2));
-        assert_eq!(queue.layouts.len(), 1);
-        assert_eq!(queue.layouts[0].layout, vk::PipelineLayout::from_raw(20));
+        for &lib_handle in library_handles {
+            if let Some(rec) = self.libraries.get_mut(&lib_handle) {
+                rec.active_builds = rec.active_builds.saturating_sub(1);
+            } else if let Some(rec) = self.draining_libraries.get_mut(&lib_handle) {
+                rec.active_builds = rec.active_builds.saturating_sub(1);
+                if rec.active_builds == 0
+                    && let Some(finished) = self.draining_libraries.remove(&lib_handle)
+                {
+                    ready.push_pipeline(finished.pipeline);
+                }
+            }
+        }
+
+        ready
+    }
+
+    pub(crate) fn destroy_all(&mut self, device: &ash::Device) {
+        for (_, entry) in self.pipelines.drain() {
+            // SAFETY: Device is idle during shutdown before destroying remaining pipelines.
+            unsafe {
+                device.destroy_pipeline(entry.pipeline, None);
+            }
+        }
+        self.retired.destroy_all_pipelines(device);
+        for (_, record) in self.libraries.drain() {
+            // SAFETY: Device is idle and all linked pipelines were destroyed above.
+            unsafe {
+                device.destroy_pipeline(record.pipeline, None);
+            }
+        }
+        for (_, record) in self.draining_libraries.drain() {
+            // SAFETY: Device is idle and all linked pipelines were destroyed above.
+            unsafe {
+                device.destroy_pipeline(record.pipeline, None);
+            }
+        }
+        for (_, record) in self.layouts.drain() {
+            // SAFETY: Device is idle and all pipelines and libraries referencing this layout were destroyed above.
+            unsafe {
+                device.destroy_pipeline_layout(record.layout, None);
+            }
+            destroy_set_layouts(device, &record.set_layouts);
+        }
+        for (_, record) in self.draining_layouts.drain() {
+            // SAFETY: Device is idle and all pipelines and libraries referencing this layout were destroyed above.
+            unsafe {
+                device.destroy_pipeline_layout(record.layout, None);
+            }
+            destroy_set_layouts(device, &record.set_layouts);
+        }
+        self.retired.destroy_all_layouts(device);
     }
 }

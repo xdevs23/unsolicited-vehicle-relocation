@@ -231,10 +231,13 @@ impl GraphicsDevice for VulkanDevice {
     }
 
     fn destroy_pipeline_layout(&self, handle: PipelineLayoutHandle) -> Result<(), GfxError> {
-        self.inner
-            .pipelines()
-            .destroy_pipeline_layout(self.inner.raw(), self.inner.completion(), handle)
-            .map_err(GfxError::from)
+        let ready = self.inner.with_memory_state(|ctx, _| {
+            self.inner
+                .pipelines()
+                .retire_pipeline_layout(ctx.completion, handle)
+        })?;
+        ready.destroy_all(self.inner.raw());
+        Ok(())
     }
 
     fn create_graphics_pipeline_library(
@@ -310,10 +313,13 @@ impl GraphicsDevice for VulkanDevice {
     }
 
     fn destroy_pipeline(&self, handle: PipelineHandle) -> Result<(), GfxError> {
-        self.inner
-            .pipelines()
-            .destroy_pipeline(self.inner.raw(), self.inner.completion(), handle)
-            .map_err(GfxError::from)
+        let ready = self.inner.with_memory_state(|ctx, _| {
+            self.inner
+                .pipelines()
+                .retire_pipeline(ctx.completion, handle)
+        })?;
+        ready.destroy_all(self.inner.raw());
+        Ok(())
     }
 
     fn export_pipeline_cache(&self) -> Result<Vec<u8>, GfxError> {
