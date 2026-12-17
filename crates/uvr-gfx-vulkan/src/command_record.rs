@@ -20,6 +20,7 @@ use crate::command_render::{
     record_push_constants,
 };
 use crate::command_transfer::{record_buffer_image_copy, record_copy_buffer, record_image_copy};
+use crate::descriptor_arena::DescriptorPoolArena;
 use crate::error::VulkanError;
 use crate::image::ImageTable;
 use crate::pipeline_table::PipelineTable;
@@ -49,7 +50,7 @@ pub struct RecordCommandArgs<'a> {
     pub default_sampler: vk::Sampler,
     pub samplers: &'a mut SamplerCache,
     pub sampler_caps: SamplerDeviceCaps,
-    pub descriptor_pools: &'a mut Vec<vk::DescriptorPool>,
+    pub descriptor_arena: &'a mut DescriptorPoolArena,
     pub buffers: &'a BufferTable,
     pub images: &'a mut ImageTable,
     pub pipelines: &'a PipelineTable,
@@ -75,7 +76,7 @@ pub struct RecordState<'a> {
     pub default_sampler: vk::Sampler,
     pub samplers: &'a mut SamplerCache,
     pub sampler_caps: SamplerDeviceCaps,
-    pub descriptor_pools: &'a mut Vec<vk::DescriptorPool>,
+    pub descriptor_arena: &'a mut DescriptorPoolArena,
     pub buffers: &'a BufferTable,
     pub images: &'a mut ImageTable,
     pub pipelines: &'a PipelineTable,
@@ -376,7 +377,7 @@ pub fn record_command_ops(
         default_sampler: args.default_sampler,
         samplers: args.samplers,
         sampler_caps: args.sampler_caps,
-        descriptor_pools: args.descriptor_pools,
+        descriptor_arena: args.descriptor_arena,
         buffers: args.buffers,
         images: args.images,
         pipelines: args.pipelines,

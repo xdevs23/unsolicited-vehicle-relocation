@@ -6,6 +6,7 @@ use uvr_gfx_core::{GfxOperation, QueueRole, RecordedGpuOp, SubmissionTicket};
 use crate::allocator::AllocatorContext;
 use crate::buffer::BufferTable;
 use crate::command_record::{NullDescriptorSupport, RecordCommandArgs, record_command_ops};
+use crate::descriptor_arena::DescriptorPoolArena;
 use crate::error::VulkanError;
 use crate::image::ImageTable;
 use crate::pipeline_table::PipelineTable;
@@ -15,16 +16,7 @@ use crate::sync::CompletionEngine;
 struct CommandSlot {
     cmd_buf: vk::CommandBuffer,
     in_flight: Option<SubmissionTicket>,
-    descriptor_pools: Vec<vk::DescriptorPool>,
-}
-
-impl CommandSlot {
-    fn destroy_descriptor_pools(&mut self, device: &ash::Device) {
-        for pool in self.descriptor_pools.drain(..) {
-            // SAFETY: Previous submission using `pool` completed or the device is idle.
-            unsafe { device.destroy_descriptor_pool(pool, None) };
-        }
-    }
+    descriptor_arena: DescriptorPoolArena,
 }
 
 struct RolePool {
@@ -58,8 +50,8 @@ impl RolePool {
             };
             if free {
                 slot.in_flight = None;
-                slot.destroy_descriptor_pools(device);
-                // SAFETY: Previous submission on `slot.cmd_buf` completed and `self.pool` was created with `RESET_COMMAND_BUFFER`.
+                slot.descriptor_arena.reset_used(device)?;
+                // SAFETY: Vulkan FFI (`vkResetCommandBuffer`) is unavoidable via `ash::Device`; previous submission on `slot.cmd_buf` completed and `self.pool` was created with `RESET_COMMAND_BUFFER`.
                 unsafe {
                     device.reset_command_buffer(slot.cmd_buf, vk::CommandBufferResetFlags::empty())
                 }
@@ -85,14 +77,14 @@ impl RolePool {
         self.slots.push(CommandSlot {
             cmd_buf,
             in_flight: None,
-            descriptor_pools: Vec::new(),
+            descriptor_arena: DescriptorPoolArena::new(),
         });
         Ok(idx)
     }
 
     fn destroy(&mut self, device: &ash::Device) {
         for mut slot in self.slots.drain(..) {
-            slot.destroy_descriptor_pools(device);
+            slot.descriptor_arena.destroy(device);
         }
         if self.pool != vk::CommandPool::null() {
             // SAFETY: Device is idle during shutdown before destroying command pools.
@@ -202,7 +194,7 @@ impl CommandSubmitter {
             default_sampler,
             samplers: &mut self.samplers,
             sampler_caps,
-            descriptor_pools: &mut slot.descriptor_pools,
+            descriptor_arena: &mut slot.descriptor_arena,
             buffers: resources.buffers,
             images: resources.images,
             pipelines: resources.pipelines,

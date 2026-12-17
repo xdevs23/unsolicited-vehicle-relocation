@@ -5,33 +5,15 @@ use std::slice;
 use ash::vk;
 use uvr_gfx_core::{
     BindDescriptorsOp, DescriptorBindingKind, DescriptorBindingSpec, DescriptorResourceRef,
-    GfxOperation,
 };
 
 use crate::command_descriptors::{
     ResolvedDescriptorBinding, resolve_descriptor_bindings, transition_resolved_descriptor_images,
 };
 use crate::command_record::{NullDescriptorSupport, RecordState};
+use crate::descriptor_arena::{DESCRIPTOR_TYPE_COUNT, descriptor_kind_slot};
 use crate::error::VulkanError;
 use crate::pipeline_formats::map_descriptor_type;
-
-const DESCRIPTOR_POOL_TYPES: [vk::DescriptorType; 5] = [
-    vk::DescriptorType::UNIFORM_BUFFER,
-    vk::DescriptorType::STORAGE_BUFFER,
-    vk::DescriptorType::SAMPLED_IMAGE,
-    vk::DescriptorType::STORAGE_IMAGE,
-    vk::DescriptorType::SAMPLER,
-];
-
-const fn descriptor_kind_slot(kind: DescriptorBindingKind) -> usize {
-    match kind {
-        DescriptorBindingKind::UniformBuffer => 0,
-        DescriptorBindingKind::StorageBuffer => 1,
-        DescriptorBindingKind::SampledTexture => 2,
-        DescriptorBindingKind::StorageTexture => 3,
-        DescriptorBindingKind::Sampler => 4,
-    }
-}
 
 #[derive(Clone, Copy)]
 enum DescriptorPayload {
@@ -257,51 +239,6 @@ fn backfill_missing_descriptors(
     }
 }
 
-fn allocate_transient_sets(
-    rec: &mut RecordState<'_>,
-    set_layouts: &[vk::DescriptorSetLayout],
-    type_counts: [u32; 5],
-) -> Result<Vec<vk::DescriptorSet>, VulkanError> {
-    let mut pool_sizes = [vk::DescriptorPoolSize::default(); 5];
-    let mut pool_size_len = 0usize;
-    for (ty, count) in DESCRIPTOR_POOL_TYPES.into_iter().zip(type_counts) {
-        if count > 0 {
-            pool_sizes[pool_size_len] = vk::DescriptorPoolSize {
-                ty,
-                descriptor_count: count,
-            };
-            pool_size_len += 1;
-        }
-    }
-    if pool_size_len == 0 {
-        pool_sizes[0] = vk::DescriptorPoolSize {
-            ty: vk::DescriptorType::UNIFORM_BUFFER,
-            descriptor_count: 1,
-        };
-        pool_size_len = 1;
-    }
-    let max_sets = u32::try_from(set_layouts.len()).map_err(|_| {
-        VulkanError::driver(
-            GfxOperation::CreateDescriptorPool,
-            vk::Result::ERROR_OUT_OF_HOST_MEMORY,
-        )
-    })?;
-    let pool_info = vk::DescriptorPoolCreateInfo::default()
-        .max_sets(max_sets)
-        .pool_sizes(&pool_sizes[..pool_size_len]);
-    // SAFETY: `rec.device` is live and `pool_sizes[..pool_size_len]` is non-empty and outlives `pool_info`.
-    let pool = unsafe { rec.device.create_descriptor_pool(&pool_info, None) }
-        .map_err(|err| VulkanError::driver(GfxOperation::CreateDescriptorPool, err))?;
-    rec.descriptor_pools.push(pool);
-
-    let alloc_info = vk::DescriptorSetAllocateInfo::default()
-        .descriptor_pool(pool)
-        .set_layouts(set_layouts);
-    // SAFETY: `pool` was sized from `type_counts` and `set_layouts` are live.
-    unsafe { rec.device.allocate_descriptor_sets(&alloc_info) }
-        .map_err(|err| VulkanError::driver(GfxOperation::AllocateDescriptorSets, err))
-}
-
 pub fn record_bind_descriptors(
     rec: &mut RecordState<'_>,
     bind: &BindDescriptorsOp,
@@ -311,7 +248,7 @@ pub fn record_bind_descriptors(
         return Ok(());
     }
     let set_count = bundle.set_layouts.len();
-    let mut type_counts = [0u32; 5];
+    let mut type_counts = [0u32; DESCRIPTOR_TYPE_COUNT];
     for spec in &bundle.bindings {
         if usize::try_from(spec.set).is_ok_and(|s| s < set_count) {
             let slot = descriptor_kind_slot(spec.kind);
@@ -324,7 +261,9 @@ pub fn record_bind_descriptors(
         transition_resolved_descriptor_images(rec, &resolved, &[])?;
     }
 
-    let sets = allocate_transient_sets(rec, &bundle.set_layouts, type_counts)?;
+    let sets = rec
+        .descriptor_arena
+        .allocate_sets(rec.device, &bundle.set_layouts, type_counts)?;
 
     let mut payloads = collect_descriptor_payloads(rec, &resolved, sets.len())?;
     backfill_missing_descriptors(

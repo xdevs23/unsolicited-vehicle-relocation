@@ -11,6 +11,7 @@ mod command_pool;
 mod command_record;
 mod command_render;
 mod command_transfer;
+mod descriptor_arena;
 mod device;
 mod device_create;
 mod device_ops;
