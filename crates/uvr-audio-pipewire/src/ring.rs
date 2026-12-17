@@ -10,6 +10,7 @@ const STEREO_CHANNELS: usize = OUTPUT_CHANNELS as usize;
 pub(crate) struct AudioMixRing {
     voices: HashMap<u64, VecDeque<f32>>,
     last_silent_drain: Instant,
+    mixed_since_silent_clock: bool,
 }
 
 impl AudioMixRing {
@@ -18,6 +19,7 @@ impl AudioMixRing {
         Self {
             voices: HashMap::new(),
             last_silent_drain: Instant::now(),
+            mixed_since_silent_clock: false,
         }
     }
 
@@ -43,6 +45,12 @@ impl AudioMixRing {
     pub(crate) fn flush(&mut self) {
         self.voices.clear();
         self.last_silent_drain = Instant::now();
+        self.mixed_since_silent_clock = false;
+    }
+
+    pub(crate) fn reset_silent_clock(&mut self, now: Instant) {
+        self.last_silent_drain = now;
+        self.mixed_since_silent_clock = false;
     }
 
     pub(crate) fn mix_into(&mut self, out_stereo_f32: &mut [f32]) -> usize {
@@ -52,11 +60,18 @@ impl AudioMixRing {
         if usable == 0 {
             return 0;
         }
+        let mut drained_any = false;
         for queue in self.voices.values_mut() {
             let take = queue.len().min(usable);
+            if take > 0 {
+                drained_any = true;
+            }
             for (dst, sample) in out[..take].iter_mut().zip(queue.drain(..take)) {
                 *dst += sample;
             }
+        }
+        if drained_any {
+            self.mixed_since_silent_clock = true;
         }
         for sample in out.iter_mut() {
             *sample = sample.clamp(-1.0, 1.0);
@@ -65,6 +80,11 @@ impl AudioMixRing {
     }
 
     pub(crate) fn drain_silent_clock(&mut self, now: Instant) {
+        if self.mixed_since_silent_clock {
+            self.mixed_since_silent_clock = false;
+            self.last_silent_drain = now;
+            return;
+        }
         if self.voices.is_empty() {
             self.last_silent_drain = now;
             return;

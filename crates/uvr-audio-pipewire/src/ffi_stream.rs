@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: MIT
 
-use std::ffi::{c_char, c_int, c_void};
+use std::ffi::{CStr, c_char, c_int, c_void};
 use std::mem::{ManuallyDrop, align_of, size_of};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr;
 use std::slice;
-use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use uvr_runtime_core::{OUTPUT_CHANNELS, OUTPUT_SAMPLE_RATE_HZ};
@@ -18,7 +18,8 @@ use crate::ffi_abi::{
 use crate::ring::AudioMixRing;
 use crate::spa::{
     AudioFormatPod, PW_ID_ANY, PW_STREAM_FLAG_AUTOCONNECT, PW_STREAM_FLAG_MAP_BUFFERS,
-    PW_STREAM_FLAG_RT_PROCESS, PW_VERSION_STREAM_EVENTS, SPA_DIRECTION_OUTPUT,
+    PW_STREAM_FLAG_RT_PROCESS, PW_STREAM_STATE_CONNECTING, PW_VERSION_STREAM_EVENTS,
+    SPA_DIRECTION_OUTPUT, StreamState,
 };
 
 const STEREO_F32_STRIDE_BYTES: usize = (OUTPUT_CHANNELS as usize) * size_of::<f32>();
@@ -26,23 +27,24 @@ const DEFAULT_QUANTUM_FRAMES: usize = 1024;
 const RT_SCRATCH_FRAMES: usize = 2048;
 const RT_SCRATCH_SAMPLES: usize = RT_SCRATCH_FRAMES * (OUTPUT_CHANNELS as usize);
 
-const PW_STREAM_STATE_CONNECTING: c_int = 1;
-const PW_STREAM_STATE_PAUSED: c_int = 2;
-const PW_STREAM_STATE_STREAMING: c_int = 3;
-
 struct ProcessCallbackState {
     lib: &'static PipeWireLib,
     stream: AtomicPtr<PwStream>,
     ring: Arc<Mutex<AudioMixRing>>,
     scratch: Mutex<Box<[f32]>>,
-    connected: AtomicBool,
+    stream_state: AtomicI32,
+    logged_streaming: AtomicBool,
+    error_logged: AtomicBool,
+    destroying: AtomicBool,
     queue_errors: AtomicU64,
     callback_panics: AtomicU64,
 }
 
 fn increment_rt_counter(counter: &AtomicU64) {
-    let next = counter.load(Ordering::Relaxed).saturating_add(1);
-    counter.store(next, Ordering::Relaxed);
+    let prev = counter.fetch_add(1, Ordering::Relaxed);
+    if prev == u64::MAX {
+        counter.store(u64::MAX, Ordering::Relaxed);
+    }
 }
 
 fn requeue_buffer(state: &ProcessCallbackState, stream: *mut PwStream, pw_buf: *mut PwBuffer) {
@@ -82,11 +84,29 @@ fn create_playback_properties(lib: &PipeWireLib) -> Result<*mut PwProperties, Pi
     }
 }
 
+fn log_stream_failure(new_state: StreamState, old_state: StreamState, detail: Option<&str>) {
+    let prev = old_state.name();
+    match (new_state, detail) {
+        (StreamState::Error, Some(detail)) => {
+            eprintln!("uvr-audio-pipewire: stream entered error state from {prev}: {detail}");
+        }
+        (StreamState::Error, None) => {
+            eprintln!("uvr-audio-pipewire: stream entered error state from {prev}");
+        }
+        (_, Some(detail)) => {
+            eprintln!("uvr-audio-pipewire: stream disconnected from {prev}: {detail}");
+        }
+        (_, None) => {
+            eprintln!("uvr-audio-pipewire: stream disconnected from {prev}");
+        }
+    }
+}
+
 unsafe extern "C" fn on_stream_state_changed(
     user_data: *mut c_void,
-    _old_state: c_int,
+    old_state: c_int,
     new_state: c_int,
-    _error: *const c_char,
+    error: *const c_char,
 ) {
     if user_data.is_null() {
         return;
@@ -94,11 +114,47 @@ unsafe extern "C" fn on_stream_state_changed(
     // SAFETY: `user_data` points to `ProcessCallbackState` owned by `PipeWireStreamHandle`, which
     // destroys the stream before dropping `callback_state`.
     let state = unsafe { &*user_data.cast::<ProcessCallbackState>() };
-    let live = matches!(
-        new_state,
-        PW_STREAM_STATE_CONNECTING | PW_STREAM_STATE_PAUSED | PW_STREAM_STATE_STREAMING
-    );
-    state.connected.store(live, Ordering::Release);
+    state.stream_state.store(new_state, Ordering::Release);
+    let old_state = StreamState::from_raw(old_state);
+    let new_state = StreamState::from_raw(new_state);
+    let outcome = catch_unwind(AssertUnwindSafe(|| {
+        let error_text = if error.is_null() {
+            None
+        } else {
+            // SAFETY: PipeWire passes either null or a valid NUL-terminated C string for `error`
+            // for the duration of `on_stream_state_changed`.
+            Some(unsafe { CStr::from_ptr(error) }.to_string_lossy())
+        };
+        match new_state {
+            StreamState::Error => {
+                if !state.error_logged.swap(true, Ordering::AcqRel) {
+                    log_stream_failure(new_state, old_state, error_text.as_deref());
+                }
+            }
+            StreamState::Unconnected
+                if old_state.is_live() && !state.destroying.load(Ordering::Acquire) =>
+            {
+                if !state.error_logged.swap(true, Ordering::AcqRel) {
+                    log_stream_failure(new_state, old_state, error_text.as_deref());
+                }
+            }
+            StreamState::Streaming => {
+                state.error_logged.store(false, Ordering::Release);
+                if !state.logged_streaming.swap(true, Ordering::AcqRel) {
+                    eprintln!(
+                        "uvr-audio-pipewire: PipeWire stream is now streaming ({OUTPUT_SAMPLE_RATE_HZ} Hz {OUTPUT_CHANNELS}ch f32)"
+                    );
+                }
+            }
+            StreamState::Unconnected
+            | StreamState::Connecting
+            | StreamState::Paused
+            | StreamState::Unknown => {}
+        }
+    }));
+    if outcome.is_err() {
+        increment_rt_counter(&state.callback_panics);
+    }
 }
 
 fn fill_unaligned_output(state: &ProcessCallbackState, data_ptr: *mut c_void, frames: usize) {
@@ -244,6 +300,7 @@ impl PipeWireStreamHandle {
     pub(crate) fn connect(
         lib: &'static PipeWireLib,
         ring: Arc<Mutex<AudioMixRing>>,
+        suppress_error_log: bool,
     ) -> Result<Self, PipeWireError> {
         // SAFETY: Static NUL-terminated thread name with null properties dict.
         let thread_loop = unsafe { (lib.thread_loop_new)(c"uvr-audio".as_ptr(), ptr::null()) };
@@ -287,7 +344,10 @@ impl PipeWireStreamHandle {
             stream: AtomicPtr::new(ptr::null_mut()),
             ring,
             scratch: Mutex::new(vec![0.0f32; RT_SCRATCH_SAMPLES].into_boxed_slice()),
-            connected: AtomicBool::new(true),
+            stream_state: AtomicI32::new(PW_STREAM_STATE_CONNECTING),
+            logged_streaming: AtomicBool::new(false),
+            error_logged: AtomicBool::new(suppress_error_log),
+            destroying: AtomicBool::new(false),
             queue_errors: AtomicU64::new(0),
             callback_panics: AtomicU64::new(0),
         });
@@ -312,7 +372,7 @@ impl PipeWireStreamHandle {
         }
         callback_state.stream.store(stream, Ordering::Release);
 
-        let pod = AudioFormatPod::new_f32_le(OUTPUT_SAMPLE_RATE_HZ, u32::from(OUTPUT_CHANNELS));
+        let pod = AudioFormatPod::new_stereo_f32_le(OUTPUT_SAMPLE_RATE_HZ);
         let pod_ptr: *const SpaPod = pod.as_words().as_ptr().cast::<SpaPod>();
         let params = [pod_ptr];
         let flags =
@@ -331,6 +391,7 @@ impl PipeWireStreamHandle {
             )
         };
         if connect_rc < 0 {
+            callback_state.destroying.store(true, Ordering::Release);
             // SAFETY: Cleanly tears down stream and unstarted loop on connection failure.
             unsafe {
                 (lib.stream_destroy)(stream);
@@ -342,6 +403,7 @@ impl PipeWireStreamHandle {
         // SAFETY: `thread_loop` and `stream` are initialized; starting loop begins RT callbacks.
         let start_rc = unsafe { (lib.thread_loop_start)(thread_loop) };
         if start_rc < 0 {
+            callback_state.destroying.store(true, Ordering::Release);
             // SAFETY: Thread failed to start; destroy stream before loop.
             unsafe {
                 (lib.stream_destroy)(stream);
@@ -360,15 +422,22 @@ impl PipeWireStreamHandle {
     }
 
     #[must_use]
-    pub(crate) fn is_connected(&self) -> bool {
-        !self.stream.is_null()
-            && !self.thread_loop.is_null()
-            && self.callback_state.connected.load(Ordering::Acquire)
+    pub(crate) fn is_streaming(&self) -> bool {
+        StreamState::from_raw(self.callback_state.stream_state.load(Ordering::Acquire))
+            .is_streaming()
+    }
+
+    #[must_use]
+    pub(crate) fn is_failed(&self) -> bool {
+        StreamState::from_raw(self.callback_state.stream_state.load(Ordering::Acquire)).is_failed()
     }
 }
 
 impl Drop for PipeWireStreamHandle {
     fn drop(&mut self) {
+        self.callback_state
+            .destroying
+            .store(true, Ordering::Release);
         // SAFETY: Stopping `thread_loop` halts main-loop events, and `pw_stream_destroy` (called
         // under the thread-loop lock) synchronizes with the RT data loop so no `PW_STREAM_FLAG_RT_PROCESS`
         // `on_stream_process` or `on_stream_state_changed` callback can still execute before

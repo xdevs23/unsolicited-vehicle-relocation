@@ -99,10 +99,20 @@ in
   };
 
   systemd.services.isolated-vm-session = {
-    wants = [ "uvr-game-mount.service" ];
+    wants = [
+      "uvr-game-mount.service"
+      "pipewire.service"
+      "wireplumber.service"
+    ];
+    after = [
+      "pipewire.service"
+      "wireplumber.service"
+      "sound.target"
+    ];
     serviceConfig = {
       PrivateNetwork = true;
       Environment = [ "UVR_NET_PREISOLATED=1" ];
+      LimitRTPRIO = 88;
       SupplementaryGroups = [
         "audio"
         "input"

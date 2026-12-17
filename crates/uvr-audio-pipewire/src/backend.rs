@@ -3,10 +3,11 @@
 use std::env;
 use std::ffi::OsStr;
 use std::fs;
+use std::mem;
 use std::os::unix::fs::FileTypeExt;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use uvr_audio_codec::{
     AudioCodecError, PcmSampleFormat, convert_to_stereo_48k_f32, decode_pcm_to_f32,
@@ -20,9 +21,23 @@ use crate::ffi_abi::PipeWireLib;
 use crate::ffi_stream::PipeWireStreamHandle;
 use crate::ring::AudioMixRing;
 
+const RETRY_INTERVAL: Duration = Duration::from_secs(1);
+const SYSTEM_PIPEWIRE_RUNTIME_DIR: &str = "/run/pipewire";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RetryReason {
+    SocketUnavailable,
+    ConnectFailed,
+    StreamFailed,
+}
+
 enum TransportState {
     Uninitialized,
     Active(PipeWireStreamHandle),
+    RetryLater {
+        next_retry: Instant,
+        reason: RetryReason,
+    },
     SilentFallback,
 }
 
@@ -41,40 +56,89 @@ impl PipeWireAudioSink {
     }
 
     pub fn try_connect(&self) -> Result<bool, PipeWireError> {
-        let mut transport = self
-            .transport
-            .lock()
-            .map_err(|_| PipeWireError::LockPoisoned)?;
-        match &*transport {
-            TransportState::Active(handle) if handle.is_connected() => return Ok(true),
-            TransportState::Active(_) => {
-                *transport = TransportState::SilentFallback;
-                return Ok(false);
+        let now = Instant::now();
+        let mut stale_handle = None;
+        let is_streaming = {
+            let mut transport = self
+                .transport
+                .lock()
+                .map_err(|_| PipeWireError::LockPoisoned)?;
+            let prev_reason = match &*transport {
+                TransportState::Active(handle) if !handle.is_failed() => {
+                    return Ok(handle.is_streaming());
+                }
+                TransportState::Active(_) => {
+                    let prev = mem::replace(
+                        &mut *transport,
+                        TransportState::RetryLater {
+                            next_retry: now + RETRY_INTERVAL,
+                            reason: RetryReason::StreamFailed,
+                        },
+                    );
+                    if let TransportState::Active(handle) = prev {
+                        stale_handle = Some(handle);
+                    }
+                    None
+                }
+                TransportState::RetryLater { next_retry, .. } if now < *next_retry => {
+                    return Ok(false);
+                }
+                TransportState::RetryLater { reason, .. } => Some(*reason),
+                TransportState::SilentFallback => return Ok(false),
+                TransportState::Uninitialized => None,
+            };
+            if stale_handle.is_some() {
+                false
+            } else if !pipewire_socket_available() {
+                if prev_reason != Some(RetryReason::SocketUnavailable) {
+                    eprintln!(
+                        "uvr-audio-pipewire: PipeWire socket not found; using silent audio drain and retrying"
+                    );
+                }
+                *transport = TransportState::RetryLater {
+                    next_retry: now + RETRY_INTERVAL,
+                    reason: RetryReason::SocketUnavailable,
+                };
+                false
+            } else {
+                let suppress_error_log = prev_reason == Some(RetryReason::StreamFailed);
+                match PipeWireLib::load().and_then(|lib| {
+                    PipeWireStreamHandle::connect(lib, Arc::clone(&self.ring), suppress_error_log)
+                }) {
+                    Ok(handle) => {
+                        let streaming = handle.is_streaming();
+                        if !suppress_error_log {
+                            eprintln!(
+                                "uvr-audio-pipewire: initiated PipeWire playback stream connection ({OUTPUT_SAMPLE_RATE_HZ} Hz {OUTPUT_CHANNELS}ch f32)"
+                            );
+                        }
+                        *transport = TransportState::Active(handle);
+                        streaming
+                    }
+                    Err(err) if err.is_permanent_library_error() => {
+                        eprintln!(
+                            "uvr-audio-pipewire: falling back permanently to silent audio drain: {err}"
+                        );
+                        *transport = TransportState::SilentFallback;
+                        false
+                    }
+                    Err(err) => {
+                        if prev_reason != Some(RetryReason::ConnectFailed) {
+                            eprintln!(
+                                "uvr-audio-pipewire: PipeWire stream connect failed ({err}); using silent audio drain and retrying"
+                            );
+                        }
+                        *transport = TransportState::RetryLater {
+                            next_retry: now + RETRY_INTERVAL,
+                            reason: RetryReason::ConnectFailed,
+                        };
+                        false
+                    }
+                }
             }
-            TransportState::SilentFallback => return Ok(false),
-            TransportState::Uninitialized => {}
-        }
-        if !pipewire_socket_available() {
-            eprintln!("uvr-audio-pipewire: PipeWire socket not found; using silent audio drain");
-            *transport = TransportState::SilentFallback;
-            return Ok(false);
-        }
-        match PipeWireLib::load()
-            .and_then(|lib| PipeWireStreamHandle::connect(lib, Arc::clone(&self.ring)))
-        {
-            Ok(handle) => {
-                eprintln!(
-                    "uvr-audio-pipewire: connected live PipeWire playback stream ({OUTPUT_SAMPLE_RATE_HZ} Hz {OUTPUT_CHANNELS}ch f32)"
-                );
-                *transport = TransportState::Active(handle);
-                Ok(true)
-            }
-            Err(err) => {
-                eprintln!("uvr-audio-pipewire: falling back to silent audio drain: {err}");
-                *transport = TransportState::SilentFallback;
-                Ok(false)
-            }
-        }
+        };
+        drop(stale_handle);
+        Ok(is_streaming)
     }
 
     fn lock_ring(&self) -> Result<MutexGuard<'_, AudioMixRing>, RuntimeError> {
@@ -85,6 +149,19 @@ impl PipeWireAudioSink {
 
     fn ensure_connected(&self) -> Result<bool, RuntimeError> {
         self.try_connect().map_err(|err| err.to_runtime_error())
+    }
+
+    fn push_voice_stereo_f32(&self, voice_id: u64, samples: &[f32]) -> Result<(), RuntimeError> {
+        let is_streaming = self.ensure_connected()?;
+        let mut ring = self.lock_ring()?;
+        let now = Instant::now();
+        if is_streaming {
+            ring.reset_silent_clock(now);
+        } else {
+            ring.drain_silent_clock(now);
+        }
+        ring.push_sanitized_voice_stereo_f32(voice_id, samples);
+        Ok(())
     }
 }
 
@@ -103,13 +180,7 @@ impl AudioBackend for PipeWireAudioSink {
         if stereo.is_empty() {
             return Ok(());
         }
-        let is_live = self.ensure_connected()?;
-        let mut ring = self.lock_ring()?;
-        if !is_live {
-            ring.drain_silent_clock(Instant::now());
-        }
-        ring.push_sanitized_voice_stereo_f32(0, &stereo);
-        Ok(())
+        self.push_voice_stereo_f32(0, &stereo)
     }
 
     fn submit_voice_frames(
@@ -120,7 +191,6 @@ impl AudioBackend for PipeWireAudioSink {
         if stereo_48k_f32.is_empty() {
             return Ok(());
         }
-        let is_live = self.ensure_connected()?;
         let usable = stereo_48k_f32.len() - (stereo_48k_f32.len() % usize::from(OUTPUT_CHANNELS));
         if usable == 0 {
             return Ok(());
@@ -129,12 +199,7 @@ impl AudioBackend for PipeWireAudioSink {
             .iter()
             .map(|&s| if s.is_finite() { s } else { 0.0 })
             .collect();
-        let mut ring = self.lock_ring()?;
-        if !is_live {
-            ring.drain_silent_clock(Instant::now());
-        }
-        ring.push_sanitized_voice_stereo_f32(voice_id, &sanitized);
-        Ok(())
+        self.push_voice_stereo_f32(voice_id, &sanitized)
     }
 
     fn remove_voice(&self, voice_id: u64) -> Result<(), RuntimeError> {
@@ -192,26 +257,36 @@ fn decode_buffer_to_stereo_48k(buffer: &AudioBuffer) -> Result<Vec<f32>, PipeWir
     .map_err(|source| PipeWireError::Codec { source })
 }
 
-pub(crate) fn resolve_pipewire_socket_path(
+pub(crate) fn pipewire_socket_candidates(
     remote: Option<&OsStr>,
     pw_runtime_dir: Option<&OsStr>,
     xdg_runtime_dir: Option<&OsStr>,
-) -> PathBuf {
+) -> Vec<PathBuf> {
     let remote_name = remote
         .filter(|v| !v.is_empty())
         .unwrap_or_else(|| OsStr::new("pipewire-0"));
-    let runtime_dir = pw_runtime_dir
-        .filter(|v| !v.is_empty())
-        .or_else(|| xdg_runtime_dir.filter(|v| !v.is_empty()))
-        .unwrap_or_else(|| OsStr::new("/run/pipewire"));
-    PathBuf::from(runtime_dir).join(remote_name)
+    if let Some(pw_dir) = pw_runtime_dir.filter(|v| !v.is_empty()) {
+        return vec![PathBuf::from(pw_dir).join(remote_name)];
+    }
+    let system_socket = PathBuf::from(SYSTEM_PIPEWIRE_RUNTIME_DIR).join(remote_name);
+    match xdg_runtime_dir.filter(|v| !v.is_empty()) {
+        Some(xdg_dir) => {
+            let xdg_socket = PathBuf::from(xdg_dir).join(remote_name);
+            if xdg_socket == system_socket {
+                vec![xdg_socket]
+            } else {
+                vec![xdg_socket, system_socket]
+            }
+        }
+        None => vec![system_socket],
+    }
 }
 
-pub(crate) fn pipewire_socket_available() -> bool {
+fn pipewire_socket_available() -> bool {
     let remote = env::var_os("PIPEWIRE_REMOTE");
     let pw_dir = env::var_os("PIPEWIRE_RUNTIME_DIR");
     let xdg_dir = env::var_os("XDG_RUNTIME_DIR");
-    let path =
-        resolve_pipewire_socket_path(remote.as_deref(), pw_dir.as_deref(), xdg_dir.as_deref());
-    fs::metadata(path).is_ok_and(|meta| meta.file_type().is_socket())
+    pipewire_socket_candidates(remote.as_deref(), pw_dir.as_deref(), xdg_dir.as_deref())
+        .into_iter()
+        .any(|path| fs::metadata(path).is_ok_and(|meta| meta.file_type().is_socket()))
 }

@@ -24,6 +24,21 @@ pub enum PipeWireError {
 
 impl PipeWireError {
     #[must_use]
+    pub const fn is_permanent_library_error(&self) -> bool {
+        match self {
+            Self::LibraryUnavailable | Self::MissingSymbol { .. } => true,
+            Self::DaemonUnavailable
+            | Self::LoopCreateFailed
+            | Self::PropertiesCreateFailed
+            | Self::StreamCreateFailed
+            | Self::StreamConnectFailed { .. }
+            | Self::LoopStartFailed { .. }
+            | Self::LockPoisoned
+            | Self::Codec { .. } => false,
+        }
+    }
+
+    #[must_use]
     pub const fn to_runtime_error(&self) -> RuntimeError {
         let failure = match self {
             Self::LibraryUnavailable => AudioBackendFailure::LibraryUnavailable,
