@@ -21,7 +21,7 @@ use crate::layout_abi::{
     detile_surface_subresource, map_xg_runtime_error, params_from_xg_desc, suggest_swizzle_mode,
     to_abi_layout,
 };
-use crate::subresource_copy::copy_subresource_raw;
+use crate::subresource_copy::{copy_subresource_raw, decode_copy_subresource_args};
 use crate::swizzle::{prepare_subresource_copy, texel_element_offset_bytes};
 use crate::tile_mode::TileMode;
 
@@ -295,34 +295,26 @@ impl XgModule {
         args: &[u64],
         into_tiled: bool,
     ) -> ComCallOutcome {
-        let (
-            Some(&dst_addr),
-            Some(plane),
-            Some(subresource),
-            Some(&src_addr),
-            Some(row),
-            Some(slice),
-        ) = (
-            args.first(),
-            arg_u32_at(args, 1),
-            arg_u32_at(args, 2),
-            args.get(3),
-            arg_u32_at(args, 4),
-            arg_u32_at(args, 5),
-        )
-        else {
+        let Some(call) = decode_copy_subresource_args(args, into_tiled) else {
             return com_hresult(HRESULT_E_INVALIDARG);
         };
+        if call.flags != 0 {
+            eprintln!(
+                "uvr-hle-xg: copy_subresource slot={slot} unsupported flags=0x{:x} args={args:#x?}",
+                call.flags
+            );
+            return com_hresult(HRESULT_E_INVALIDARG);
+        }
         let layout = match self.inner.get_computer(handle) {
             Ok(layout) => layout,
             Err(err) => return com_error(err),
         };
         let plan = match prepare_subresource_copy(
             &layout,
-            plane,
-            subresource,
-            u64::from(row),
-            u64::from(slice),
+            call.plane,
+            call.subresource,
+            u64::from(call.row_pitch),
+            u64::from(call.slice_pitch),
         ) {
             Ok(plan) => plan,
             Err(err) => {
@@ -340,8 +332,16 @@ impl XgModule {
         // per-span bounds without creating whole-resource aliasing slices; the caller guarantees
         // readable source spans and exclusively writable destination spans for the target
         // subresource.
-        match unsafe { copy_subresource_raw(&layout, plane, &plan, src_addr, dst_addr, into_tiled) }
-        {
+        match unsafe {
+            copy_subresource_raw(
+                &layout,
+                call.plane,
+                &plan,
+                call.src_addr,
+                call.dst_addr,
+                into_tiled,
+            )
+        } {
             Ok(()) => com_hresult(HRESULT_S_OK),
             Err(err) => com_error(err),
         }

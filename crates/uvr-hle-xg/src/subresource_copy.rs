@@ -1,10 +1,48 @@
 // SPDX-License-Identifier: MIT
 
-use uvr_guest_mem::{copy_nonoverlapping, validate_range};
+use uvr_guest_mem::{arg_u32_at, copy_nonoverlapping, validate_range};
 
 use crate::error::XgError;
 use crate::layout::ComputedTextureLayout;
 use crate::swizzle::{SubresourceCopyPlan, for_each_subresource_copy_span};
+
+#[derive(Clone, Copy)]
+pub(crate) struct CopySubresourceArgs {
+    pub dst_addr: u64,
+    pub plane: u32,
+    pub subresource: u32,
+    pub flags: u32,
+    pub src_addr: u64,
+    pub row_pitch: u32,
+    pub slice_pitch: u32,
+}
+
+pub(crate) fn decode_copy_subresource_args(
+    args: &[u64],
+    into_tiled: bool,
+) -> Option<CopySubresourceArgs> {
+    if into_tiled {
+        Some(CopySubresourceArgs {
+            dst_addr: *args.first()?,
+            plane: arg_u32_at(args, 1)?,
+            subresource: arg_u32_at(args, 2)?,
+            flags: 0,
+            src_addr: *args.get(3)?,
+            row_pitch: arg_u32_at(args, 4)?,
+            slice_pitch: arg_u32_at(args, 5)?,
+        })
+    } else {
+        Some(CopySubresourceArgs {
+            dst_addr: *args.first()?,
+            plane: arg_u32_at(args, 1)?,
+            subresource: arg_u32_at(args, 2)?,
+            flags: arg_u32_at(args, 3)?,
+            src_addr: *args.get(4)?,
+            row_pitch: arg_u32_at(args, 5)?,
+            slice_pitch: arg_u32_at(args, 6)?,
+        })
+    }
+}
 
 /// # Safety
 ///

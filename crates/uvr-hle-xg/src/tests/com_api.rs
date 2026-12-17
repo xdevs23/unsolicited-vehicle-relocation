@@ -290,9 +290,10 @@ fn com_computer_layout_offsets_and_copy_round_trip() {
             ptr_u64(roundtrip.as_mut_ptr()),
             dirty_hi,
             dirty_hi,
+            dirty_hi,
             ptr_u64(tiled.as_ptr()),
-            130 * 4,
-            0,
+            dirty_hi | (130 * 4),
+            dirty_hi,
         ],
     );
     assert_eq!(from_res.return_value, HRESULT_S_OK);
@@ -445,7 +446,7 @@ fn com_concurrent_disjoint_subresource_copies_round_trip() {
                     iface,
                     handle,
                     9,
-                    &[dst_addr, 0, slice_u64, tiled_addr, 128 * 4, 0],
+                    &[dst_addr, 0, slice_u64, 0, tiled_addr, 128 * 4, 0],
                 );
                 assert_eq!(res.status, ApiStatus::Ok);
                 assert_eq!(res.return_value, HRESULT_S_OK);

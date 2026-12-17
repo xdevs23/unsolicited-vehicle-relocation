@@ -61,7 +61,7 @@ pub(crate) const DSTORAGE_STATUS_ARRAY_METHODS: [ComMethodSpec; 5] =
 
 pub(crate) const XG_TEXTURE_COMPUTER_METHODS: [ComMethodSpec; 12] = join_methods(
     REF_COUNTED_BASE_METHODS,
-    [m(1), m(0), m(0), m(2), m(6), m(7), m(6), m(6), m(6), m(2)],
+    [m(1), m(0), m(0), m(2), m(6), m(7), m(6), m(7), m(6), m(2)],
 );
 
 pub(crate) const GAME_INPUT_METHODS: [ComMethodSpec; 22] = join_methods(

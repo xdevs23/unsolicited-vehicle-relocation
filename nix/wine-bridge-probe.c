@@ -111,6 +111,16 @@ typedef uint64_t (__stdcall *fn_xg_copy_subresource)(
     uint64_t row_pitch,
     uint64_t slice_pitch
 );
+typedef uint64_t (__stdcall *fn_xg_copy_from_subresource)(
+    void *self,
+    void *dst,
+    uint32_t plane,
+    uint32_t subresource,
+    uint32_t flags,
+    const void *src,
+    uint64_t row_pitch,
+    uint64_t slice_pitch
+);
 
 static void test_dstorage_com_io_uring(void) {
     static const struct test_guid iid_factory = {
@@ -294,8 +304,8 @@ static void test_xg_texture_swizzle(void) {
         ) != 0u) {
         ExitProcess(54u);
     }
-    if (((fn_xg_copy_subresource)(uintptr_t)comp->vtbl[9])(
-            comp, dst_linear, 0u, 0u, tiled_buf, 32u * 4u, 0u
+    if (((fn_xg_copy_from_subresource)(uintptr_t)comp->vtbl[9])(
+            comp, dst_linear, 0u, 0u, 0u, tiled_buf, 32u * 4u, 0u
         ) != 0u) {
         ExitProcess(55u);
     }

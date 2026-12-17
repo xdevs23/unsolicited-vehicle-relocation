@@ -319,6 +319,8 @@ fn com_interface_specs_are_unique_and_consistent() {
     assert_eq!(xg.slot_count, 12);
     assert_eq!(xg.methods[2], ComMethodSpec::int_args(1));
     assert_eq!(xg.methods[7], ComMethodSpec::int_args(7));
+    assert_eq!(xg.methods[8], ComMethodSpec::int_args(6));
+    assert_eq!(xg.methods[9], ComMethodSpec::int_args(7));
     assert_eq!(xg.methods[10], ComMethodSpec::int_args(6));
     assert_eq!(xg.methods[11], ComMethodSpec::int_args(2));
     assert_eq!(ComInterfaceId::from_u32(0), None);

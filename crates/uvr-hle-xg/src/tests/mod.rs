@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 
 mod com_api;
+mod copy_abi;
 mod swizzle_eq;
 mod tile_modes;
 mod tiling;
