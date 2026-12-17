@@ -8,7 +8,7 @@ use crate::cfg::{
     BranchCondKind, CfgBlock, CfgTerminator, ControlFlowGraph, LoopHeaderInfo, block_id_from_usize,
 };
 use crate::cfg_dom::{
-    collect_loop_body, dominates, find_back_edges_by_header, find_loop_merge_outside, redirect_edge,
+    collect_loop_body, dominates, find_back_edges_by_header, find_loop_merge_outside,
 };
 
 pub fn compute_rpo_from_succs(succs: &[Vec<usize>]) -> Vec<usize> {
@@ -60,7 +60,7 @@ pub fn rebuild_edges(blocks: &mut [CfgBlock]) -> (Vec<Vec<usize>>, Vec<Vec<usize
                     preds_idx[f].push(idx);
                 }
             }
-            CfgTerminator::Endpgm => {}
+            CfgTerminator::Endpgm | CfgTerminator::Unreachable => {}
         }
     }
     for idx in 0..n {
@@ -76,35 +76,41 @@ pub fn rebuild_edges(blocks: &mut [CfgBlock]) -> (Vec<Vec<usize>>, Vec<Vec<usize
     (preds_idx, succs_idx)
 }
 
-pub fn normalize_multi_latch_loops(
-    blocks: &mut Vec<CfgBlock>,
-    succs_idx: &[Vec<usize>],
-    idom: &[usize],
-) -> Result<bool, ShaderError> {
-    let by_header = find_back_edges_by_header(succs_idx, idom);
-    let mut changed = false;
-    for (h, latches) in by_header {
-        if latches.len() <= 1 {
-            continue;
-        }
-        let header_id = block_id_from_usize(h)?;
-        let cont_id = block_id_from_usize(blocks.len())?;
-        blocks.push(CfgBlock {
-            id: cont_id,
-            inst_start: 0,
-            inst_end: 0,
-            preds: Vec::new(),
-            succs: Vec::new(),
-            terminator: CfgTerminator::Branch { target: header_id },
-            loop_header: None,
-            cfg_route_write: None,
-        });
-        for latch in latches {
-            redirect_edge(&mut blocks[latch], header_id, cont_id);
-        }
-        changed = true;
+fn append_referenced_merge_blocks(blocks: &[CfgBlock], rpo: &mut Vec<usize>) {
+    let mut in_rpo = vec![false; blocks.len()];
+    for &idx in rpo.iter() {
+        in_rpo[idx] = true;
     }
-    Ok(changed)
+    let mut cursor = 0usize;
+    while cursor < rpo.len() {
+        let b = &blocks[rpo[cursor]];
+        let mut refs = [None; 3];
+        let mut count = 0usize;
+        if let Some(info) = b.loop_header {
+            refs[count] = Some(info.merge_block);
+            count += 1;
+            refs[count] = Some(info.continue_block);
+            count += 1;
+        }
+        if let CfgTerminator::CondBranch {
+            merge_block: Some(m),
+            ..
+        } = b.terminator
+        {
+            refs[count] = Some(m);
+            count += 1;
+        }
+        for id in refs.into_iter().take(count).flatten() {
+            if let Ok(target_idx) = usize::try_from(id.0)
+                && target_idx < blocks.len()
+                && !in_rpo[target_idx]
+            {
+                in_rpo[target_idx] = true;
+                rpo.push(target_idx);
+            }
+        }
+        cursor += 1;
+    }
 }
 
 pub fn reindex_blocks_rpo(
@@ -112,21 +118,22 @@ pub fn reindex_blocks_rpo(
     back_edge_preds: BTreeMap<BlockId, Vec<BlockId>>,
 ) -> Result<ControlFlowGraph, ShaderError> {
     let (_, succs) = rebuild_edges(&mut blocks);
-    let rpo = compute_rpo_from_succs(&succs);
+    let mut rpo = compute_rpo_from_succs(&succs);
+    append_referenced_merge_blocks(&blocks, &mut rpo);
     let mut old_to_new: Vec<Option<BlockId>> = vec![None; blocks.len()];
     for (new_idx, &old_idx) in rpo.iter().enumerate() {
         old_to_new[old_idx] = Some(block_id_from_usize(new_idx)?);
     }
-    let remap = |id: BlockId| -> Result<BlockId, ShaderError> {
+    let remap = |src: BlockId, id: BlockId| -> Result<BlockId, ShaderError> {
         let old_idx = usize::try_from(id.0).map_err(|_| ShaderError::InvalidIr {
-            block: id,
+            block: src,
             reason: IrErrorKind::InvalidBranchTarget { target_block: id },
         })?;
         old_to_new
             .get(old_idx)
             .and_then(|opt| *opt)
             .ok_or(ShaderError::InvalidIr {
-                block: id,
+                block: src,
                 reason: IrErrorKind::InvalidBranchTarget { target_block: id },
             })
     };
@@ -134,9 +141,10 @@ pub fn reindex_blocks_rpo(
     let mut out_blocks = Vec::with_capacity(rpo.len());
     for (new_idx, &old_idx) in rpo.iter().enumerate() {
         let old = &blocks[old_idx];
+        let src = old.id;
         let terminator = match old.terminator {
             CfgTerminator::Branch { target } => CfgTerminator::Branch {
-                target: remap(target)?,
+                target: remap(src, target)?,
             },
             CfgTerminator::CondBranch {
                 cond,
@@ -145,19 +153,20 @@ pub fn reindex_blocks_rpo(
                 merge_block,
             } => CfgTerminator::CondBranch {
                 cond,
-                true_target: remap(true_target)?,
-                false_target: remap(false_target)?,
+                true_target: remap(src, true_target)?,
+                false_target: remap(src, false_target)?,
                 merge_block: match merge_block {
-                    Some(m) => Some(remap(m)?),
+                    Some(m) => Some(remap(src, m)?),
                     None => None,
                 },
             },
             CfgTerminator::Endpgm => CfgTerminator::Endpgm,
+            CfgTerminator::Unreachable => CfgTerminator::Unreachable,
         };
         let loop_header = match old.loop_header {
             Some(info) => Some(LoopHeaderInfo {
-                merge_block: remap(info.merge_block)?,
-                continue_block: remap(info.continue_block)?,
+                merge_block: remap(src, info.merge_block)?,
+                continue_block: remap(src, info.continue_block)?,
             }),
             None => None,
         };
@@ -178,10 +187,10 @@ pub fn reindex_blocks_rpo(
 
     let mut out_back_edges = BTreeMap::new();
     for (h, latches) in back_edge_preds {
-        let new_h = remap(h)?;
+        let new_h = remap(h, h)?;
         let mut new_latches = Vec::with_capacity(latches.len());
         for l in latches {
-            new_latches.push(remap(l)?);
+            new_latches.push(remap(h, l)?);
         }
         let prev = out_back_edges.insert(new_h, new_latches);
         debug_assert!(prev.is_none());
@@ -231,13 +240,15 @@ fn is_innermost_loop_exit(enclosing_node: usize, target: usize, loops: &[LoopSum
     innermost.is_some_and(|l| l.merge == Some(target) || l.latch == target)
 }
 
-fn find_shared_tail_violation(
+fn find_shared_tail_violations(
     blocks: &[CfgBlock],
     succs_idx: &[Vec<usize>],
     idom: &[usize],
     post_dom: &[Option<usize>],
     loops: &[LoopSummary],
-) -> Option<usize> {
+) -> Vec<usize> {
+    let mut out = Vec::new();
+    let mut seen = BTreeSet::new();
     for b in 0..blocks.len() {
         if loops.iter().any(|l| l.header == b) {
             continue;
@@ -272,11 +283,13 @@ fn find_shared_tail_violation(
                 {
                     continue;
                 }
-                return Some(v);
+                if seen.insert(v) {
+                    out.push(v);
+                }
             }
         }
     }
-    None
+    out
 }
 
 fn push_route_trampoline(
@@ -385,27 +398,20 @@ fn emit_route_dispatch_and_trampolines(
                     merge_block,
                 };
             }
-            CfgTerminator::Endpgm => {}
+            CfgTerminator::Endpgm | CfgTerminator::Unreachable => {}
         }
     }
     Ok(())
 }
 
-pub fn structurize_shared_tails(
-    blocks: &mut Vec<CfgBlock>,
-    preds_idx: &[Vec<usize>],
+fn collect_region_exits(
+    orig_len: usize,
+    target_j: usize,
     succs_idx: &[Vec<usize>],
     idom: &[usize],
     post_dom: &[Option<usize>],
-    next_route_slot: &mut u32,
-) -> Result<bool, ShaderError> {
-    let loops = summarize_loops(preds_idx, succs_idx, idom, post_dom);
-    let Some(target_j) = find_shared_tail_violation(blocks, succs_idx, idom, post_dom, &loops)
-    else {
-        return Ok(false);
-    };
-
-    let orig_len = blocks.len();
+    loops: &[LoopSummary],
+) -> (usize, Vec<bool>, Vec<usize>) {
     let h = idom[target_j];
     let m_h = post_dom[h];
     let mut pre_region = vec![false; orig_len];
@@ -422,7 +428,6 @@ pub fn structurize_shared_tails(
             }
         }
     }
-
     let mut exit_targets_set: BTreeSet<usize> = BTreeSet::new();
     for (u, &in_region) in pre_region.iter().enumerate() {
         if !in_region {
@@ -432,24 +437,40 @@ pub fn structurize_shared_tails(
             if pre_region[v] || v == h {
                 continue;
             }
-            if !dominates(idom, h, v) && is_innermost_loop_exit(h, v, &loops) {
+            if !dominates(idom, h, v) && is_innermost_loop_exit(h, v, loops) {
                 continue;
             }
             exit_targets_set.extend([v]);
         }
     }
-    if exit_targets_set.len() < 2 {
-        return Ok(false);
-    }
+    (h, pre_region, exit_targets_set.into_iter().collect())
+}
 
-    let exit_targets: Vec<usize> = exit_targets_set.into_iter().collect();
-    let slot = *next_route_slot;
-    *next_route_slot = next_route_slot
-        .checked_add(1)
-        .ok_or(ShaderError::InvalidIr {
-            block: block_id_from_usize(h)?,
-            reason: IrErrorKind::IrreducibleControlFlow,
-        })?;
-    emit_route_dispatch_and_trampolines(blocks, &pre_region, &exit_targets, slot)?;
-    Ok(true)
+pub fn structurize_shared_tails(
+    blocks: &mut Vec<CfgBlock>,
+    preds_idx: &[Vec<usize>],
+    succs_idx: &[Vec<usize>],
+    idom: &[usize],
+    post_dom: &[Option<usize>],
+    next_route_slot: &mut u32,
+) -> Result<bool, ShaderError> {
+    let loops = summarize_loops(preds_idx, succs_idx, idom, post_dom);
+    let orig_len = blocks.len();
+    for target_j in find_shared_tail_violations(blocks, succs_idx, idom, post_dom, &loops) {
+        let (h, pre_region, exit_targets) =
+            collect_region_exits(orig_len, target_j, succs_idx, idom, post_dom, &loops);
+        if exit_targets.len() < 2 {
+            continue;
+        }
+        let slot = *next_route_slot;
+        *next_route_slot = next_route_slot
+            .checked_add(1)
+            .ok_or(ShaderError::InvalidIr {
+                block: block_id_from_usize(h)?,
+                reason: IrErrorKind::IrreducibleControlFlow,
+            })?;
+        emit_route_dispatch_and_trampolines(blocks, &pre_region, &exit_targets, slot)?;
+        return Ok(true);
+    }
+    Ok(false)
 }

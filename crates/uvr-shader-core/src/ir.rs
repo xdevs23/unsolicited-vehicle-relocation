@@ -130,6 +130,31 @@ pub enum MemoryScope {
     Device,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AtomicOp {
+    Exchange,
+    Add,
+    Sub,
+    CSub,
+    SMin,
+    UMin,
+    SMax,
+    UMax,
+    And,
+    Or,
+    Xor,
+    IncWrap,
+    DecWrap,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ImageSampleLod {
+    Implicit,
+    Explicit(ValueId),
+    Bias(ValueId),
+    Grad { dx: ValueId, dy: ValueId },
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IrOp {
     Const {
@@ -206,11 +231,35 @@ pub enum IrOp {
         value: ValueId,
         predicate: Option<ValueId>,
     },
+    BufferAtomic {
+        op: AtomicOp,
+        binding_index: u32,
+        byte_offset: ValueId,
+        value: ValueId,
+        predicate: Option<ValueId>,
+    },
+    BufferAtomicCompareExchange {
+        binding_index: u32,
+        byte_offset: ValueId,
+        comparator: ValueId,
+        value: ValueId,
+        predicate: Option<ValueId>,
+    },
     ImageSample {
         texture_binding: u32,
         sampler_binding: u32,
         coords: ValueId,
-        lod: Option<ValueId>,
+        lod: ImageSampleLod,
+        dref: Option<ValueId>,
+        const_offset: Option<[i32; 2]>,
+    },
+    ImageGather {
+        texture_binding: u32,
+        sampler_binding: u32,
+        coords: ValueId,
+        component: u32,
+        dref: Option<ValueId>,
+        const_offset: Option<[i32; 2]>,
     },
     ImageLoad {
         texture_binding: u32,
@@ -222,11 +271,37 @@ pub enum IrOp {
         value: ValueId,
         predicate: Option<ValueId>,
     },
+    ImageAtomic {
+        op: AtomicOp,
+        texture_binding: u32,
+        coords: ValueId,
+        value: ValueId,
+        predicate: Option<ValueId>,
+    },
+    ImageAtomicCompareExchange {
+        texture_binding: u32,
+        coords: ValueId,
+        comparator: ValueId,
+        value: ValueId,
+        predicate: Option<ValueId>,
+    },
     SharedLoad {
         byte_offset: ValueId,
     },
     SharedStore {
         byte_offset: ValueId,
+        value: ValueId,
+        predicate: Option<ValueId>,
+    },
+    SharedAtomic {
+        op: AtomicOp,
+        byte_offset: ValueId,
+        value: ValueId,
+        predicate: Option<ValueId>,
+    },
+    SharedAtomicCompareExchange {
+        byte_offset: ValueId,
+        comparator: ValueId,
         value: ValueId,
         predicate: Option<ValueId>,
     },

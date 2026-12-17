@@ -37,10 +37,26 @@ const fn expected_mimg_addr_count(op: u8, dim: u8, a16: bool) -> Option<usize> {
         _ => 2,
     };
     let extra: usize = match op {
-        0x00 | 0x08 | 0x20 | 0x27 | 0x80 => 0,
-        0x01 | 0x09 | 0x24 | 0x25 | 0x28 | 0x2F => 1,
-        0x2C | 0x2D => 2,
-        0x22 => 2 * grad_dims,
+        0x00 | 0x08 | 0x0F..=0x1C | 0x80 => 0,
+        0x01 | 0x09 => 1,
+        0x20..=0x5F => {
+            let is_gather = op >= 0x40;
+            let sub = op & 0x07;
+            if is_gather && matches!(sub, 2 | 3) {
+                return None;
+            }
+            let has_o = if (op & 0x10) != 0 { 1 } else { 0 };
+            let has_c = if (op & 0x08) != 0 { 1 } else { 0 };
+            let sub_extra = match sub {
+                0 | 7 => 0,
+                1 | 4 | 5 => 1,
+                6 => 2,
+                2 => 2 * grad_dims,
+                3 => 2 * grad_dims + 1,
+                _ => return None,
+            };
+            has_o + has_c + sub_extra
+        }
         _ => return None,
     };
     let total = base + extra;
@@ -175,6 +191,7 @@ fn decode_mimg(cursor: &mut WordCursor<'_>, w0: u32) -> Result<Gfx10InstKind, Sh
         srsrc: field_u8(w1, 16, 0x1F) * 4,
         ssamp: field_u8(w1, 21, 0x1F) * 4,
         unorm: ((w0 >> 12) & 1) != 0,
+        glc: ((w0 >> 13) & 1) != 0,
         a16,
         d16,
     })
@@ -252,6 +269,7 @@ pub fn decode_six_bit_encoding(
                 data: field_u8(w1, 8, 0xFF),
                 saddr: field_u8(w1, 16, 0x7F),
                 offset,
+                glc: ((w0 >> 16) & 1) != 0,
             }
         }
         0x38 => {

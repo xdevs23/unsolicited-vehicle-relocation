@@ -22,18 +22,19 @@ pub enum BufferVar {
 }
 
 #[derive(Debug, Clone, Copy)]
-pub enum TextureVar {
-    Sampled {
-        var: Word,
-        image_ty: Word,
-        sampled_image_ty: Word,
-        sampled_scalar: ScalarType,
-    },
-    Storage {
-        var: Word,
-        image_ty: Word,
-        sampled_scalar: ScalarType,
-    },
+pub struct SampledTextureVar {
+    pub var: Word,
+    pub image_ty: Word,
+    pub sampled_image_ty: Word,
+    pub dim_lanes: u8,
+    pub sampled_scalar: ScalarType,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct StorageTextureVar {
+    pub var: Word,
+    pub image_ty: Word,
+    pub sampled_scalar: ScalarType,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -46,7 +47,8 @@ pub struct InterfaceVar {
 pub struct Resources {
     pub read_buffers: BTreeMap<u32, BufferVar>,
     pub write_buffers: BTreeMap<u32, Word>,
-    pub textures: BTreeMap<u32, TextureVar>,
+    pub sampled_textures: BTreeMap<u32, SampledTextureVar>,
+    pub storage_textures: BTreeMap<u32, StorageTextureVar>,
     pub samplers: BTreeMap<u32, (Word, Word)>,
     pub shared_var: Option<Word>,
     pub inputs: BTreeMap<u32, InterfaceVar>,
@@ -113,19 +115,35 @@ pub fn emit_capabilities_and_extensions(
         builder.capability(Capability::GroupNonUniformQuad);
     }
 
-    let mut need_sampled_1d = false;
-    let mut need_image_1d = false;
-    for (&binding_idx, tex) in &plan.usage.textures {
-        if tex.dim_lanes == 1 {
-            let is_storage = tex.is_storage
-                || module.bindings.iter().any(|b| {
-                    b.binding == binding_idx && matches!(b.kind, ResourceKind::StorageTexture)
-                });
-            if is_storage {
-                need_image_1d = true;
-            } else {
-                need_sampled_1d = true;
-            }
+    let mut need_sampled_1d = plan
+        .usage
+        .sampled_textures
+        .values()
+        .any(|tex| tex.dim_lanes == 1);
+    let mut need_image_1d = plan
+        .usage
+        .storage_textures
+        .values()
+        .any(|tex| tex.dim_lanes == 1);
+    for (&binding_idx, tex) in &plan.usage.loaded_textures {
+        if tex.dim_lanes != 1
+            || plan.usage.sampled_textures.contains_key(&binding_idx)
+            || plan.usage.storage_textures.contains_key(&binding_idx)
+        {
+            continue;
+        }
+        let has_sampled = module
+            .bindings
+            .iter()
+            .any(|b| b.binding == binding_idx && b.kind == ResourceKind::SampledTexture);
+        if has_sampled {
+            need_sampled_1d = true;
+        } else if module
+            .bindings
+            .iter()
+            .any(|b| b.binding == binding_idx && b.kind == ResourceKind::StorageTexture)
+        {
+            need_image_1d = true;
         }
     }
     if need_sampled_1d {

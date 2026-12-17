@@ -6,6 +6,7 @@ use uvr_shader_core::{
 
 use crate::descriptor_track::DESCRIPTOR_SLOT_STRIDE_BYTES;
 use crate::lift::LiftContext;
+use crate::lift_atomic::{is_buffer_atomic32_op, lift_ds_atomic, lift_mubuf_atomic};
 use crate::operand::{SMEM_SOFFSET_NULL, ScalarDst, SrcOperand};
 use crate::ssa::RegKey;
 
@@ -26,6 +27,7 @@ pub struct BufferArgs {
     pub offset: u16,
     pub offen: bool,
     pub idxen: bool,
+    pub glc: bool,
 }
 
 pub struct DsArgs {
@@ -46,7 +48,7 @@ pub struct FlatArgs {
     pub offset: i32,
 }
 
-fn add_u32(ctx: &mut LiftContext<'_>, block: BlockId, lhs: ValueId, rhs: ValueId) -> ValueId {
+pub fn add_u32(ctx: &mut LiftContext<'_>, block: BlockId, lhs: ValueId, rhs: ValueId) -> ValueId {
     ctx.ssa.emit(
         block,
         IrType::Scalar(ScalarType::U32),
@@ -58,7 +60,7 @@ fn add_u32(ctx: &mut LiftContext<'_>, block: BlockId, lhs: ValueId, rhs: ValueId
     )
 }
 
-fn add_byte_stride(
+pub fn add_byte_stride(
     ctx: &mut LiftContext<'_>,
     block: BlockId,
     base: ValueId,
@@ -146,7 +148,7 @@ fn buffer_index_stride_bytes(ctx: &LiftContext<'_>, binding_index: u32, dwords: 
     if is_cbv { 16 } else { u32::from(dwords) * 4 }
 }
 
-fn compute_buffer_offset(
+pub fn compute_buffer_offset(
     ctx: &mut LiftContext<'_>,
     block: BlockId,
     args: &BufferArgs,
@@ -237,6 +239,12 @@ pub fn lift_mubuf(
     args: &BufferArgs,
     pc: usize,
 ) -> Result<(), ShaderError> {
+    if matches!(args.op, 0x71 | 0x72) {
+        return Ok(());
+    }
+    if is_buffer_atomic32_op(args.op) {
+        return lift_mubuf_atomic(ctx, block, args, pc);
+    }
     let (is_store, dwords) = match args.op {
         0x00 | 0x08 | 0x0A | 0x0C => (false, 1u8),
         0x01 | 0x0D => (false, 2),
@@ -289,6 +297,12 @@ pub fn lift_flat(
     args: &FlatArgs,
     pc: usize,
 ) -> Result<(), ShaderError> {
+    let vaddr = ctx.ssa.read_reg(RegKey::Vgpr(args.addr), block);
+    let imm_bits = u32::from_ne_bytes(args.offset.to_ne_bytes());
+    let imm = ctx
+        .ssa
+        .emit_const(block, ScalarType::U32, u64::from(imm_bits));
+    let base_off = add_u32(ctx, block, vaddr, imm);
     let (is_store, dwords) = match args.op {
         0x0C => (false, 1u8),
         0x0D => (false, 2),
@@ -305,12 +319,6 @@ pub fn lift_flat(
             });
         }
     };
-    let vaddr = ctx.ssa.read_reg(RegKey::Vgpr(args.addr), block);
-    let imm_bits = u32::from_ne_bytes(args.offset.to_ne_bytes());
-    let imm = ctx
-        .ssa
-        .emit_const(block, ScalarType::U32, u64::from(imm_bits));
-    let base_off = add_u32(ctx, block, vaddr, imm);
     let predicate = if is_store {
         ctx.active_lane_predicate(block)
     } else {
@@ -404,8 +412,14 @@ pub fn lift_ds(
         return Ok(());
     }
 
+    if args.op == 0x14 {
+        return Ok(());
+    }
     let addr = ctx.ssa.read_reg(RegKey::Vgpr(args.addr), block);
     let combined_off = u32::from(args.offset0) | (u32::from(args.offset1) << 8);
+    if lift_ds_atomic(ctx, block, args, addr, combined_off) {
+        return Ok(());
+    }
 
     match args.op {
         0x36 | 0x76 | 0xFE | 0xFF => {
@@ -418,9 +432,10 @@ pub fn lift_ds(
             let base = add_byte_stride(ctx, block, addr, combined_off);
             emit_ds_contiguous(ctx, block, base, args.vdst, dwords, false);
         }
-        0x37 => {
-            let off0 = add_byte_stride(ctx, block, addr, u32::from(args.offset0) * 4);
-            let off1 = add_byte_stride(ctx, block, addr, u32::from(args.offset1) * 4);
+        0x37 | 0x38 => {
+            let stride = if args.op == 0x38 { 256 } else { 4 };
+            let off0 = add_byte_stride(ctx, block, addr, u32::from(args.offset0) * stride);
+            let off1 = add_byte_stride(ctx, block, addr, u32::from(args.offset1) * stride);
             let u32_ty = IrType::Scalar(ScalarType::U32);
             let v0 = ctx
                 .ssa
@@ -441,9 +456,10 @@ pub fn lift_ds(
             let base = add_byte_stride(ctx, block, addr, combined_off);
             emit_ds_contiguous(ctx, block, base, args.data0, dwords, true);
         }
-        0x0E => {
-            let off0 = add_byte_stride(ctx, block, addr, u32::from(args.offset0) * 4);
-            let off1 = add_byte_stride(ctx, block, addr, u32::from(args.offset1) * 4);
+        0x0E | 0x0F => {
+            let stride = if args.op == 0x0F { 256 } else { 4 };
+            let off0 = add_byte_stride(ctx, block, addr, u32::from(args.offset0) * stride);
+            let off1 = add_byte_stride(ctx, block, addr, u32::from(args.offset1) * stride);
             let v0 = ctx.ssa.read_reg(RegKey::Vgpr(args.data0), block);
             let v1 = ctx.ssa.read_reg(RegKey::Vgpr(args.data1), block);
             let predicate = ctx.active_lane_predicate(block);

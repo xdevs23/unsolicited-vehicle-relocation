@@ -9,6 +9,7 @@ use uvr_shader_core::{
     ValueId,
 };
 
+use crate::emit_image::{ImageGatherArgs, ImageSampleArgs};
 use crate::policy::LoweringPlan;
 use crate::resources::Resources;
 use crate::types::{EmittedValue, TypeCache};
@@ -242,6 +243,65 @@ impl Emitter<'_> {
         }
     }
 
+    fn emit_resource_value_op(
+        &mut self,
+        op: &IrOp,
+        result_type: IrType,
+    ) -> Result<EmittedValue, ShaderError> {
+        match op {
+            IrOp::BufferLoad {
+                binding_index,
+                byte_offset,
+            } => self.emit_buffer_load(*binding_index, *byte_offset, result_type),
+            IrOp::BufferAtomic { .. }
+            | IrOp::BufferAtomicCompareExchange { .. }
+            | IrOp::SharedAtomic { .. }
+            | IrOp::SharedAtomicCompareExchange { .. }
+            | IrOp::ImageAtomic { .. }
+            | IrOp::ImageAtomicCompareExchange { .. } => self.emit_atomic_value_op(op),
+            IrOp::ImageSample {
+                texture_binding,
+                sampler_binding,
+                coords,
+                lod,
+                dref,
+                const_offset,
+            } => self.emit_image_sample(&ImageSampleArgs {
+                texture_binding: *texture_binding,
+                sampler_binding: *sampler_binding,
+                coords: *coords,
+                lod: *lod,
+                dref: *dref,
+                const_offset: *const_offset,
+                result_type,
+            }),
+            IrOp::ImageGather {
+                texture_binding,
+                sampler_binding,
+                coords,
+                component,
+                dref,
+                const_offset,
+            } => self.emit_image_gather(&ImageGatherArgs {
+                texture_binding: *texture_binding,
+                sampler_binding: *sampler_binding,
+                coords: *coords,
+                component: *component,
+                dref: *dref,
+                const_offset: *const_offset,
+                result_type,
+            }),
+            IrOp::ImageLoad {
+                texture_binding,
+                coords,
+            } => self.emit_image_load(*texture_binding, *coords, result_type),
+            IrOp::SharedLoad { byte_offset } => self.emit_shared_load(*byte_offset, result_type),
+            IrOp::LoadInput { location, .. } => self.emit_load_input(*location, result_type),
+            IrOp::LoadBuiltIn(kind) => self.emit_load_builtin(*kind, result_type),
+            _ => Err(self.err(EmissionErrorKind::UnsupportedOperation)),
+        }
+    }
+
     pub fn emit_value_op(
         &mut self,
         op: &IrOp,
@@ -320,30 +380,7 @@ impl Emitter<'_> {
                 self.emit_extract_or_insert(op, result_type)
             }
             IrOp::Subgroup { op: sub_op, args } => self.emit_subgroup(*sub_op, args, result_type),
-            IrOp::BufferLoad {
-                binding_index,
-                byte_offset,
-            } => self.emit_buffer_load(*binding_index, *byte_offset, result_type),
-            IrOp::ImageSample {
-                texture_binding,
-                sampler_binding,
-                coords,
-                lod,
-            } => self.emit_image_sample(
-                *texture_binding,
-                *sampler_binding,
-                *coords,
-                *lod,
-                result_type,
-            ),
-            IrOp::ImageLoad {
-                texture_binding,
-                coords,
-            } => self.emit_image_load(*texture_binding, *coords, result_type),
-            IrOp::SharedLoad { byte_offset } => self.emit_shared_load(*byte_offset, result_type),
-            IrOp::LoadInput { location, .. } => self.emit_load_input(*location, result_type),
-            IrOp::LoadBuiltIn(kind) => self.emit_load_builtin(*kind, result_type),
-            _ => Err(self.err(EmissionErrorKind::UnsupportedOperation)),
+            _ => self.emit_resource_value_op(op, result_type),
         }
     }
 

@@ -3,12 +3,13 @@
 use rspirv::dr::{Builder, Operand};
 use spirv::{BuiltIn, Decoration, Dim, ImageFormat, StorageClass, Word};
 use uvr_shader_core::{
-    BuiltInKind, EmissionErrorKind, InterpolationMode, IrModule, IrType, ResourceKind, ScalarType,
-    ShaderError, ShaderStage,
+    BuiltInKind, EmissionErrorKind, InterpolationMode, IrModule, IrType, ResourceBinding,
+    ResourceKind, ScalarType, ShaderError, ShaderStage,
 };
 
 use crate::policy::{LoweringPlan, WaveLowering};
-use crate::resources::{InterfaceVar, Resources, TextureVar};
+use crate::policy_scan::TextureUsage;
+use crate::resources::{InterfaceVar, Resources, SampledTextureVar, StorageTextureVar};
 use crate::types::TypeCache;
 
 const fn dim_from_lanes(lanes: u8) -> Dim {
@@ -161,6 +162,91 @@ const fn storage_image_format(scalar: ScalarType) -> ImageFormat {
     }
 }
 
+fn declare_sampled_texture(
+    builder: &mut Builder,
+    types: &mut TypeCache,
+    binding: ResourceBinding,
+    tex: TextureUsage,
+    interface_vars: &mut Vec<Word>,
+) -> SampledTextureVar {
+    let dim = dim_from_lanes(tex.dim_lanes);
+    let sampled_ty = types.scalar_ty(builder, tex.sampled_scalar);
+    let depth = if tex.uses_dref { 2 } else { 0 };
+    let image_ty = builder.type_image(sampled_ty, dim, depth, 0, 0, 1, ImageFormat::Unknown, None);
+    let sampled_image_ty = builder.type_sampled_image(image_ty);
+    let ptr_ty = types.pointer_ty(builder, StorageClass::UniformConstant, image_ty);
+    let var = builder.variable(ptr_ty, None, StorageClass::UniformConstant, None);
+    builder.decorate(
+        var,
+        Decoration::DescriptorSet,
+        [Operand::LiteralBit32(binding.set)],
+    );
+    builder.decorate(
+        var,
+        Decoration::Binding,
+        [Operand::LiteralBit32(binding.binding)],
+    );
+    interface_vars.push(var);
+    SampledTextureVar {
+        var,
+        image_ty,
+        sampled_image_ty,
+        dim_lanes: tex.dim_lanes,
+        sampled_scalar: tex.sampled_scalar,
+    }
+}
+
+fn declare_storage_texture(
+    builder: &mut Builder,
+    types: &mut TypeCache,
+    binding: ResourceBinding,
+    tex: TextureUsage,
+    interface_vars: &mut Vec<Word>,
+) -> StorageTextureVar {
+    let dim = dim_from_lanes(tex.dim_lanes);
+    let scalar = if tex.is_atomic {
+        ScalarType::U32
+    } else {
+        tex.sampled_scalar
+    };
+    let sampled_ty = types.scalar_ty(builder, scalar);
+    let format = if tex.is_atomic {
+        ImageFormat::R32ui
+    } else {
+        storage_image_format(scalar)
+    };
+    let image_ty = builder.type_image(sampled_ty, dim, 0, 0, 0, 2, format, None);
+    let ptr_ty = types.pointer_ty(builder, StorageClass::UniformConstant, image_ty);
+    let var = builder.variable(ptr_ty, None, StorageClass::UniformConstant, None);
+    builder.decorate(
+        var,
+        Decoration::DescriptorSet,
+        [Operand::LiteralBit32(binding.set)],
+    );
+    builder.decorate(
+        var,
+        Decoration::Binding,
+        [Operand::LiteralBit32(binding.binding)],
+    );
+    interface_vars.push(var);
+    StorageTextureVar {
+        var,
+        image_ty,
+        sampled_scalar: scalar,
+    }
+}
+
+fn find_texture_binding(
+    bindings: &[ResourceBinding],
+    idx: u32,
+    kind: ResourceKind,
+) -> Option<ResourceBinding> {
+    bindings
+        .iter()
+        .copied()
+        .find(|b| b.binding == idx && b.kind == kind)
+}
+
 pub fn declare_images_and_samplers(
     builder: &mut Builder,
     types: &mut TypeCache,
@@ -169,82 +255,56 @@ pub fn declare_images_and_samplers(
     res: &mut Resources,
 ) -> Result<(), ShaderError> {
     let stage = module.stage;
-    for (&idx, tex) in &plan.usage.textures {
-        let binding = module.bindings.iter().copied().find(|b| {
-            b.binding == idx
-                && if tex.is_storage {
-                    b.kind == ResourceKind::StorageTexture
-                } else {
-                    matches!(
-                        b.kind,
-                        ResourceKind::SampledTexture | ResourceKind::StorageTexture
-                    )
-                }
-        });
-        let Some(binding) = binding else {
+    for (&idx, &tex) in &plan.usage.sampled_textures {
+        let Some(binding) =
+            find_texture_binding(&module.bindings, idx, ResourceKind::SampledTexture)
+        else {
             return Err(ShaderError::EmissionFailed {
                 stage,
                 reason: EmissionErrorKind::InvalidBindingIndex { binding_index: idx },
             });
         };
-        let dim = dim_from_lanes(tex.dim_lanes);
-        let sampled_ty = types.scalar_ty(builder, tex.sampled_scalar);
-        let tvar = match binding.kind {
-            ResourceKind::SampledTexture => {
-                let image_ty =
-                    builder.type_image(sampled_ty, dim, 0, 0, 0, 1, ImageFormat::Unknown, None);
-                let sampled_image_ty = builder.type_sampled_image(image_ty);
-                let ptr_ty = types.pointer_ty(builder, StorageClass::UniformConstant, image_ty);
-                let var = builder.variable(ptr_ty, None, StorageClass::UniformConstant, None);
-                builder.decorate(
-                    var,
-                    Decoration::DescriptorSet,
-                    [Operand::LiteralBit32(binding.set)],
-                );
-                builder.decorate(
-                    var,
-                    Decoration::Binding,
-                    [Operand::LiteralBit32(binding.binding)],
-                );
-                res.interface_vars.push(var);
-                TextureVar::Sampled {
-                    var,
-                    image_ty,
-                    sampled_image_ty,
-                    sampled_scalar: tex.sampled_scalar,
-                }
-            }
-            ResourceKind::StorageTexture => {
-                let format = storage_image_format(tex.sampled_scalar);
-                let image_ty = builder.type_image(sampled_ty, dim, 0, 0, 0, 2, format, None);
-                let ptr_ty = types.pointer_ty(builder, StorageClass::UniformConstant, image_ty);
-                let var = builder.variable(ptr_ty, None, StorageClass::UniformConstant, None);
-                builder.decorate(
-                    var,
-                    Decoration::DescriptorSet,
-                    [Operand::LiteralBit32(binding.set)],
-                );
-                builder.decorate(
-                    var,
-                    Decoration::Binding,
-                    [Operand::LiteralBit32(binding.binding)],
-                );
-                res.interface_vars.push(var);
-                TextureVar::Storage {
-                    var,
-                    image_ty,
-                    sampled_scalar: tex.sampled_scalar,
-                }
-            }
-            _ => {
-                return Err(ShaderError::EmissionFailed {
-                    stage,
-                    reason: EmissionErrorKind::InvalidBindingIndex { binding_index: idx },
-                });
-            }
-        };
-        res.textures.extend([(idx, tvar)]);
+        let tvar = declare_sampled_texture(builder, types, binding, tex, &mut res.interface_vars);
+        res.sampled_textures.extend([(idx, tvar)]);
     }
+
+    for (&idx, &tex) in &plan.usage.storage_textures {
+        let Some(binding) =
+            find_texture_binding(&module.bindings, idx, ResourceKind::StorageTexture)
+        else {
+            return Err(ShaderError::EmissionFailed {
+                stage,
+                reason: EmissionErrorKind::InvalidBindingIndex { binding_index: idx },
+            });
+        };
+        let tvar = declare_storage_texture(builder, types, binding, tex, &mut res.interface_vars);
+        res.storage_textures.extend([(idx, tvar)]);
+    }
+
+    for (&idx, &tex) in &plan.usage.loaded_textures {
+        if res.sampled_textures.contains_key(&idx) || res.storage_textures.contains_key(&idx) {
+            continue;
+        }
+        if let Some(binding) =
+            find_texture_binding(&module.bindings, idx, ResourceKind::SampledTexture)
+        {
+            let tvar =
+                declare_sampled_texture(builder, types, binding, tex, &mut res.interface_vars);
+            res.sampled_textures.extend([(idx, tvar)]);
+        } else if let Some(binding) =
+            find_texture_binding(&module.bindings, idx, ResourceKind::StorageTexture)
+        {
+            let tvar =
+                declare_storage_texture(builder, types, binding, tex, &mut res.interface_vars);
+            res.storage_textures.extend([(idx, tvar)]);
+        } else {
+            return Err(ShaderError::EmissionFailed {
+                stage,
+                reason: EmissionErrorKind::InvalidBindingIndex { binding_index: idx },
+            });
+        }
+    }
+
     declare_samplers(builder, types, module, plan, res)
 }
 

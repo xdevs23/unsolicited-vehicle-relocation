@@ -1,15 +1,17 @@
 // SPDX-License-Identifier: MIT
 
-use uvr_shader_core::{BinaryOp, BlockId, IrOp, IrType, ScalarType, ShaderError, UnaryOp};
+use uvr_shader_core::{BinaryOp, BlockId, IrOp, IrType, ScalarType, ShaderError, UnaryOp, ValueId};
 
 use crate::lift::LiftContext;
 use crate::lift_vector::VopArgs;
 use crate::opcodes::{
+    VOP_CVT_F32_UBYTE0, VOP3P_FMA_MIX_F32, VOP3P_FMA_MIXHI_F16, VOP3P_FMA_MIXLO_F16,
     VOP3P_PK_ADD_F16, VOP3P_PK_ADD_I16, VOP3P_PK_ADD_U16, VOP3P_PK_FMA_F16, VOP3P_PK_MAX_F16,
     VOP3P_PK_MAX_I16, VOP3P_PK_MAX_U16, VOP3P_PK_MIN_F16, VOP3P_PK_MIN_I16, VOP3P_PK_MIN_U16,
     VOP3P_PK_MUL_F16, VOP3P_PK_SUB_I16, VOP3P_PK_SUB_U16,
 };
-use crate::operand::SrcOperand;
+use crate::operand::{SrcModifiers, SrcOperand};
+use crate::ssa::RegKey;
 
 pub struct Vop3pArgs {
     pub op: u8,
@@ -18,6 +20,104 @@ pub struct Vop3pArgs {
     pub src1: SrcOperand,
     pub src2: SrcOperand,
     pub clamp: bool,
+    pub opsel: u8,
+    pub opsel_hi: u8,
+    pub neg: u8,
+    pub neg_hi: u8,
+}
+
+fn eval_fma_mix_src(
+    ctx: &mut LiftContext<'_>,
+    block: BlockId,
+    src: SrcOperand,
+    idx: u8,
+    args: &Vop3pArgs,
+) -> ValueId {
+    let is_f16 = ((args.opsel_hi >> idx) & 1) != 0;
+    let hi_half = ((args.opsel >> idx) & 1) != 0;
+    let mods = SrcModifiers {
+        abs: ((args.neg_hi >> idx) & 1) != 0,
+        neg: ((args.neg >> idx) & 1) != 0,
+    };
+    let val = if is_f16 {
+        let raw = ctx.eval_src(block, src, ScalarType::U32);
+        let pair = ctx.ssa.emit(
+            block,
+            IrType::Vector {
+                lanes: 2,
+                scalar: ScalarType::F16,
+            },
+            IrOp::Bitcast { value: raw },
+        );
+        let half = ctx.ssa.emit(
+            block,
+            IrType::Scalar(ScalarType::F16),
+            IrOp::Extract {
+                vector: pair,
+                index: u32::from(hi_half),
+            },
+        );
+        ctx.ssa.emit(
+            block,
+            IrType::Scalar(ScalarType::F32),
+            IrOp::Convert { value: half },
+        )
+    } else {
+        ctx.eval_src(block, src, ScalarType::F32)
+    };
+    ctx.apply_src_mods(block, val, ScalarType::F32, mods)
+}
+
+fn lift_fma_mix(ctx: &mut LiftContext<'_>, block: BlockId, args: &Vop3pArgs) {
+    let a = eval_fma_mix_src(ctx, block, args.src0, 0, args);
+    let b = eval_fma_mix_src(ctx, block, args.src1, 1, args);
+    let c = eval_fma_mix_src(ctx, block, args.src2, 2, args);
+    let mut res = ctx.ssa.emit(
+        block,
+        IrType::Scalar(ScalarType::F32),
+        IrOp::Fma { a, b, c },
+    );
+    if args.clamp {
+        res = ctx.ssa.emit(
+            block,
+            IrType::Scalar(ScalarType::F32),
+            IrOp::Unary {
+                op: UnaryOp::Saturate,
+                value: res,
+            },
+        );
+    }
+    if args.op == VOP3P_FMA_MIX_F32 {
+        ctx.write_vgpr(block, args.vdst, res);
+        return;
+    }
+    let f16_val = ctx.ssa.emit(
+        block,
+        IrType::Scalar(ScalarType::F16),
+        IrOp::Convert { value: res },
+    );
+    let old = ctx.ssa.read_reg(RegKey::Vgpr(args.vdst), block);
+    let vec2_f16 = IrType::Vector {
+        lanes: 2,
+        scalar: ScalarType::F16,
+    };
+    let old_vec = ctx.ssa.emit(block, vec2_f16, IrOp::Bitcast { value: old });
+    let lane = u32::from(args.op == VOP3P_FMA_MIXHI_F16);
+    let updated = ctx.ssa.emit(
+        block,
+        vec2_f16,
+        IrOp::Insert {
+            vector: old_vec,
+            element: f16_val,
+            index: lane,
+        },
+    );
+    let packed = ctx.ssa.emit(
+        block,
+        IrType::Scalar(ScalarType::U32),
+        IrOp::Bitcast { value: updated },
+    );
+    ctx.write_vgpr(block, args.vdst, packed);
 }
 
 pub fn lift_vop3p(
@@ -26,6 +126,13 @@ pub fn lift_vop3p(
     args: &Vop3pArgs,
     pc: usize,
 ) -> Result<(), ShaderError> {
+    if matches!(
+        args.op,
+        VOP3P_FMA_MIX_F32 | VOP3P_FMA_MIXLO_F16 | VOP3P_FMA_MIXHI_F16
+    ) {
+        lift_fma_mix(ctx, block, args);
+        return Ok(());
+    }
     let raw0 = ctx.eval_src(block, args.src0, ScalarType::U32);
     let raw1 = ctx.eval_src(block, args.src1, ScalarType::U32);
     if args.op == VOP3P_PK_FMA_F16 {
@@ -127,4 +234,47 @@ pub fn lift_vop_cvt_pkrtz(ctx: &mut LiftContext<'_>, block: BlockId, args: &VopA
         IrOp::Bitcast { value: vec2 },
     );
     ctx.write_vgpr(block, args.vdst, packed);
+}
+
+pub fn lift_vop_cvt_ubyte(ctx: &mut LiftContext<'_>, block: BlockId, args: &VopArgs) {
+    let byte_idx = u64::from(args.op - VOP_CVT_F32_UBYTE0);
+    let raw = ctx.eval_src(block, args.src0, ScalarType::U32);
+    let u32_ty = IrType::Scalar(ScalarType::U32);
+    let shifted = if byte_idx == 0 {
+        raw
+    } else {
+        let shift = ctx.ssa.emit_const(block, ScalarType::U32, byte_idx * 8);
+        ctx.ssa.emit(
+            block,
+            u32_ty,
+            IrOp::Binary {
+                op: BinaryOp::ShrLogical,
+                lhs: raw,
+                rhs: shift,
+            },
+        )
+    };
+    let mask = ctx.ssa.emit_const(block, ScalarType::U32, 0xFF);
+    let byte_val = ctx.ssa.emit(
+        block,
+        u32_ty,
+        IrOp::Binary {
+            op: BinaryOp::BitAnd,
+            lhs: shifted,
+            rhs: mask,
+        },
+    );
+    let res = ctx.ssa.emit(
+        block,
+        IrType::Scalar(ScalarType::F32),
+        IrOp::Convert { value: byte_val },
+    );
+    let out = ctx.apply_output_mods(
+        block,
+        res,
+        ScalarType::F32,
+        args.modifiers.omod,
+        args.modifiers.clamp,
+    );
+    ctx.write_vgpr(block, args.vdst, out);
 }

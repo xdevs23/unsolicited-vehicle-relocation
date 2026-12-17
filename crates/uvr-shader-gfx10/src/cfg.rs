@@ -4,18 +4,17 @@ use std::collections::BTreeMap;
 
 use uvr_shader_core::{BlockId, DecodeErrorKind, IrErrorKind, ShaderError};
 
-use crate::cfg_dom::{
-    annotate_loops_and_selections, compute_dominators, compute_post_dominators, verify_reducible,
+use crate::cfg_dom::{compute_dominators, compute_post_dominators, verify_reducible};
+use crate::cfg_merge::{
+    annotate_loops_and_selections, normalize_loop_latches, split_selection_loop_headers,
 };
 use crate::cfg_struct::{
-    compute_rpo_from_succs, normalize_multi_latch_loops, rebuild_edges, reindex_blocks_rpo,
-    structurize_shared_tails,
+    compute_rpo_from_succs, rebuild_edges, reindex_blocks_rpo, structurize_shared_tails,
 };
 use crate::decoder::{DecodedProgram, Gfx10InstKind};
 use crate::opcodes::{
     SOPP_OP_BRANCH, SOPP_OP_CBRANCH_EXECNZ, SOPP_OP_CBRANCH_EXECZ, SOPP_OP_CBRANCH_SCC0,
-    SOPP_OP_CBRANCH_SCC1, SOPP_OP_CBRANCH_VCCNZ, SOPP_OP_CBRANCH_VCCZ, SOPP_OP_ENDPGM,
-    SOPP_OP_ENDPGM_ORDERED_PS_DONE, SOPP_OP_ENDPGM_SAVED,
+    SOPP_OP_CBRANCH_SCC1, SOPP_OP_CBRANCH_VCCNZ, SOPP_OP_CBRANCH_VCCZ, is_sopp_endpgm,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -41,6 +40,7 @@ pub enum CfgTerminator {
         merge_block: Option<BlockId>,
     },
     Endpgm,
+    Unreachable,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -84,13 +84,6 @@ const fn classify_sopp_branch(op: u8) -> Option<SoppBranchKind> {
         SOPP_OP_CBRANCH_EXECNZ => Some(SoppBranchKind::Conditional(BranchCondKind::Execnz)),
         _ => None,
     }
-}
-
-const fn is_sopp_endpgm(op: u8) -> bool {
-    matches!(
-        op,
-        SOPP_OP_ENDPGM | SOPP_OP_ENDPGM_SAVED | SOPP_OP_ENDPGM_ORDERED_PS_DONE
-    )
 }
 
 pub fn block_id_from_usize(idx: usize) -> Result<BlockId, ShaderError> {
@@ -368,7 +361,7 @@ pub fn build_cfg(program: &DecodedProgram) -> Result<ControlFlowGraph, ShaderErr
     let mut idom = compute_dominators(blocks.len(), &preds_idx)?;
     verify_reducible(&succs_idx, &idom)?;
 
-    if normalize_multi_latch_loops(&mut blocks, &succs_idx, &idom)? {
+    if normalize_loop_latches(&mut blocks, &succs_idx, &idom)? {
         let reindexed = reindex_blocks_rpo(blocks, BTreeMap::new())?;
         blocks = reindexed.blocks;
         (preds_idx, succs_idx) = rebuild_edges(&mut blocks);
@@ -390,6 +383,15 @@ pub fn build_cfg(program: &DecodedProgram) -> Result<ControlFlowGraph, ShaderErr
         )? {
             break;
         }
+        let reindexed = reindex_blocks_rpo(blocks, BTreeMap::new())?;
+        blocks = reindexed.blocks;
+        (preds_idx, succs_idx) = rebuild_edges(&mut blocks);
+        idom = compute_dominators(blocks.len(), &preds_idx)?;
+        verify_reducible(&succs_idx, &idom)?;
+        post_dom = compute_post_dominators(blocks.len(), &succs_idx)?;
+    }
+
+    if split_selection_loop_headers(&mut blocks, &preds_idx, &succs_idx, &idom, &post_dom)? {
         let reindexed = reindex_blocks_rpo(blocks, BTreeMap::new())?;
         blocks = reindexed.blocks;
         (preds_idx, succs_idx) = rebuild_edges(&mut blocks);

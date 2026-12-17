@@ -9,13 +9,13 @@ use uvr_shader_core::{
 use crate::cfg::{CfgTerminator, ControlFlowGraph};
 use crate::decoder::{DecodedProgram, Gfx10InstKind};
 use crate::descriptor_track::{find_descriptor_fetch_pcs, ranges_overlap};
+use crate::lift_atomic::lift_ds_or_flat;
 use crate::lift_bindings::reconcile_bindings;
-use crate::lift_image::{ExpArgs, MimgArgs, lift_exp, lift_mimg, lift_vintrp};
-use crate::lift_mem::{
-    BufferArgs, DsArgs, FlatArgs, SmemArgs, lift_ds, lift_flat, lift_mtbuf, lift_mubuf, lift_smem,
-};
-use crate::lift_scalar::{lift_sop1, lift_sopc, lift_sopk, lift_sopp_body};
-use crate::lift_sop2::lift_sop2;
+use crate::lift_exp::{ExpArgs, lift_exp, lift_vintrp};
+use crate::lift_image::{MimgArgs, lift_mimg};
+use crate::lift_mem::{BufferArgs, SmemArgs, lift_mtbuf, lift_mubuf, lift_smem};
+use crate::lift_scalar::{lift_sop1, lift_sopk, lift_sopp_body};
+use crate::lift_sop2::{lift_sop2, lift_sopc};
 use crate::lift_vector::{VopArgs, lift_vop};
 use crate::lift_vop3p::{Vop3pArgs, lift_vop3p};
 use crate::opcodes::{
@@ -31,6 +31,7 @@ pub struct LiftContext<'a> {
     pub ssa: SsaBuilder,
     pub descriptor_fetch_pcs: HashSet<usize>,
     pub sgpr_descriptor_slot: HashMap<u8, (u32, u8)>,
+    pub max_vgpr: u8,
 }
 
 fn is_exec_dst(dst: ScalarDst) -> bool {
@@ -74,12 +75,31 @@ fn program_has_fetch_shader(program: &DecodedProgram) -> bool {
     })
 }
 
+fn program_max_vgpr(program: &DecodedProgram, input_vgprs: u8) -> u8 {
+    let mut max_v = input_vgprs.saturating_sub(1);
+    for inst in &program.instructions {
+        match &inst.kind {
+            Gfx10InstKind::Vop { vdst, .. }
+            | Gfx10InstKind::Vop3p { vdst, .. }
+            | Gfx10InstKind::Vintrp { vdst, .. }
+            | Gfx10InstKind::Ds { vdst, .. }
+            | Gfx10InstKind::Flat { vdst, .. } => max_v = max_v.max(*vdst),
+            Gfx10InstKind::Mubuf { vdata, .. }
+            | Gfx10InstKind::Mtbuf { vdata, .. }
+            | Gfx10InstKind::Mimg { vdata, .. } => max_v = max_v.max(vdata.saturating_add(3)),
+            _ => {}
+        }
+    }
+    max_v
+}
+
 impl<'a> LiftContext<'a> {
     pub fn new(
         container: &'a DecodedContainer,
         cfg: &ControlFlowGraph,
         has_exec_writes: bool,
         descriptor_fetch_pcs: HashSet<usize>,
+        max_vgpr: u8,
     ) -> Self {
         let preds = cfg.blocks.iter().map(|b| b.preds.clone()).collect();
         let mut ssa = SsaBuilder::new(preds, container.register_contract.wave_size);
@@ -89,6 +109,7 @@ impl<'a> LiftContext<'a> {
             ssa,
             descriptor_fetch_pcs,
             sgpr_descriptor_slot: HashMap::new(),
+            max_vgpr,
         }
     }
 
@@ -152,6 +173,7 @@ impl<'a> LiftContext<'a> {
                 vaddrs,
                 srsrc,
                 ssamp,
+                glc,
                 ..
             } => lift_mimg(
                 self,
@@ -164,6 +186,7 @@ impl<'a> LiftContext<'a> {
                     vaddrs,
                     srsrc: *srsrc,
                     ssamp: *ssamp,
+                    glc: *glc,
                 },
                 pc,
             ),
@@ -189,49 +212,7 @@ impl<'a> LiftContext<'a> {
                 );
                 Ok(())
             }
-            Gfx10InstKind::Ds {
-                op,
-                vdst,
-                addr,
-                data0,
-                data1,
-                offset0,
-                offset1,
-                ..
-            } => lift_ds(
-                self,
-                block,
-                &DsArgs {
-                    op: *op,
-                    vdst: *vdst,
-                    addr: *addr,
-                    data0: *data0,
-                    data1: *data1,
-                    offset0: *offset0,
-                    offset1: *offset1,
-                },
-                pc,
-            ),
-            Gfx10InstKind::Flat {
-                op,
-                vdst,
-                addr,
-                data,
-                offset,
-                ..
-            } => lift_flat(
-                self,
-                block,
-                &FlatArgs {
-                    op: *op,
-                    vdst: *vdst,
-                    addr: *addr,
-                    data: *data,
-                    offset: *offset,
-                },
-                pc,
-            ),
-            _ => Ok(()),
+            _ => lift_ds_or_flat(self, block, inst, pc),
         }
     }
 
@@ -283,6 +264,10 @@ impl<'a> LiftContext<'a> {
                 idxen,
                 ..
             } => {
+                let (is_mubuf, glc) = match inst {
+                    Gfx10InstKind::Mubuf { glc, .. } => (true, *glc),
+                    _ => (false, false),
+                };
                 let args = BufferArgs {
                     op: *op,
                     vdata: *vdata,
@@ -292,8 +277,9 @@ impl<'a> LiftContext<'a> {
                     offset: *offset,
                     offen: *offen,
                     idxen: *idxen,
+                    glc,
                 };
-                if matches!(inst, Gfx10InstKind::Mubuf { .. }) {
+                if is_mubuf {
                     lift_mubuf(self, block, &args, pc)
                 } else {
                     lift_mtbuf(self, block, &args, pc)
@@ -353,7 +339,10 @@ impl<'a> LiftContext<'a> {
                 src1,
                 src2,
                 clamp,
-                ..
+                opsel,
+                opsel_hi,
+                neg,
+                neg_hi,
             } => lift_vop3p(
                 self,
                 block,
@@ -364,11 +353,56 @@ impl<'a> LiftContext<'a> {
                     src1: *src1,
                     src2: *src2,
                     clamp: *clamp,
+                    opsel: *opsel,
+                    opsel_hi: *opsel_hi,
+                    neg: *neg,
+                    neg_hi: *neg_hi,
                 },
                 pc,
             ),
             _ => self.lift_mem_instruction(block, inst, pc),
         }
+    }
+}
+
+fn emit_cfg_terminator(ctx: &mut LiftContext<'_>, cfg_block: &crate::cfg::CfgBlock) {
+    let cond_val = match cfg_block.terminator {
+        CfgTerminator::CondBranch { cond, .. } => Some(ctx.eval_branch_cond(cfg_block.id, cond)),
+        CfgTerminator::Branch { .. } | CfgTerminator::Endpgm | CfgTerminator::Unreachable => None,
+    };
+    if let Some(loop_info) = cfg_block.loop_header {
+        ctx.ssa.emit_void(
+            cfg_block.id,
+            IrOp::LoopMerge {
+                merge_block: loop_info.merge_block,
+                continue_block: loop_info.continue_block,
+            },
+        );
+    }
+    match cfg_block.terminator {
+        CfgTerminator::Branch { target } => {
+            ctx.ssa.emit_void(cfg_block.id, IrOp::Branch { target });
+        }
+        CfgTerminator::CondBranch {
+            true_target,
+            false_target,
+            merge_block,
+            ..
+        } => {
+            if let Some(cond) = cond_val {
+                ctx.ssa.emit_void(
+                    cfg_block.id,
+                    IrOp::BranchConditional {
+                        cond,
+                        true_target,
+                        false_target,
+                        merge_block,
+                    },
+                );
+            }
+        }
+        CfgTerminator::Endpgm => ctx.ssa.emit_void(cfg_block.id, IrOp::Return),
+        CfgTerminator::Unreachable => ctx.ssa.emit_void(cfg_block.id, IrOp::Unreachable),
     }
 }
 
@@ -379,7 +413,14 @@ pub fn lift_module(
 ) -> Result<IrModule, ShaderError> {
     let has_exec_writes = program_writes_exec(program);
     let descriptor_fetch_pcs = find_descriptor_fetch_pcs(program);
-    let mut ctx = LiftContext::new(container, cfg, has_exec_writes, descriptor_fetch_pcs);
+    let max_vgpr = program_max_vgpr(program, container.register_contract.input_vgpr_count);
+    let mut ctx = LiftContext::new(
+        container,
+        cfg,
+        has_exec_writes,
+        descriptor_fetch_pcs,
+        max_vgpr,
+    );
     ctx.seed_entry_registers(
         program_has_vintrp(program),
         program_has_fetch_shader(program),
@@ -394,9 +435,9 @@ pub fn lift_module(
             cfg_block.inst_start
         } else {
             match cfg_block.terminator {
-                CfgTerminator::Endpgm | CfgTerminator::CondBranch { .. } => {
-                    cfg_block.inst_end.saturating_sub(1)
-                }
+                CfgTerminator::Endpgm
+                | CfgTerminator::Unreachable
+                | CfgTerminator::CondBranch { .. } => cfg_block.inst_end.saturating_sub(1),
                 CfgTerminator::Branch { .. } => {
                     let last = &program.instructions[cfg_block.inst_end - 1];
                     if matches!(
@@ -426,49 +467,7 @@ pub fn lift_module(
                 .write_reg(RegKey::CfgRoute(slot), cfg_block.id, route_val);
         }
 
-        let cond_val = match cfg_block.terminator {
-            CfgTerminator::CondBranch { cond, .. } => {
-                Some(ctx.eval_branch_cond(cfg_block.id, cond))
-            }
-            CfgTerminator::Branch { .. } | CfgTerminator::Endpgm => None,
-        };
-
-        if let Some(loop_info) = cfg_block.loop_header {
-            ctx.ssa.emit_void(
-                cfg_block.id,
-                IrOp::LoopMerge {
-                    merge_block: loop_info.merge_block,
-                    continue_block: loop_info.continue_block,
-                },
-            );
-        }
-
-        match cfg_block.terminator {
-            CfgTerminator::Branch { target } => {
-                ctx.ssa.emit_void(cfg_block.id, IrOp::Branch { target });
-            }
-            CfgTerminator::CondBranch {
-                true_target,
-                false_target,
-                merge_block,
-                ..
-            } => {
-                if let Some(cond) = cond_val {
-                    ctx.ssa.emit_void(
-                        cfg_block.id,
-                        IrOp::BranchConditional {
-                            cond,
-                            true_target,
-                            false_target,
-                            merge_block,
-                        },
-                    );
-                }
-            }
-            CfgTerminator::Endpgm => {
-                ctx.ssa.emit_void(cfg_block.id, IrOp::Return);
-            }
-        }
+        emit_cfg_terminator(&mut ctx, cfg_block);
     }
 
     for &header_id in cfg.back_edge_preds.keys() {

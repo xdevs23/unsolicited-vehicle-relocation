@@ -156,19 +156,14 @@ impl Emitter<'_> {
                 .branch(true_label)
                 .map_err(|_| self.err(EmissionErrorKind::BuilderFailed));
         }
-        if !emitted_loop_merge || split_loop_header {
-            if let Some(merge_blk) = merge_block
-                && merge_blk != block_id
-            {
-                let merge_label = self.entry_label(merge_blk)?;
-                if merge_label != self.current_label {
-                    self.builder
-                        .selection_merge(merge_label, SelectionControl::NONE)
-                        .map_err(|_| self.err(EmissionErrorKind::BuilderFailed))?;
-                }
-            } else if let Some(cont) = synthetic_continue {
+        if (!emitted_loop_merge || split_loop_header)
+            && let Some(merge_blk) = merge_block
+            && merge_blk != block_id
+        {
+            let merge_label = self.entry_label(merge_blk)?;
+            if merge_label != self.current_label {
                 self.builder
-                    .selection_merge(cont, SelectionControl::NONE)
+                    .selection_merge(merge_label, SelectionControl::NONE)
                     .map_err(|_| self.err(EmissionErrorKind::BuilderFailed))?;
             }
         }

@@ -8,7 +8,7 @@ use uvr_shader_core::{
 use crate::lift::LiftContext;
 use crate::opcodes::{
     SOP1_OP_ABS_I32, SOP1_OP_AND_SAVEEXEC_B32, SOP1_OP_AND_SAVEEXEC_B64, SOP1_OP_BC1_I32_B32,
-    SOP1_OP_BREV_B32, SOP1_OP_CMOV_B32, SOP1_OP_CMOV_B64, SOP1_OP_FF1_I32_B32,
+    SOP1_OP_BC1_I32_B64, SOP1_OP_BREV_B32, SOP1_OP_CMOV_B32, SOP1_OP_CMOV_B64, SOP1_OP_FF1_I32_B32,
     SOP1_OP_FLBIT_I32_B32, SOP1_OP_GETPC_B64, SOP1_OP_MOV_B32, SOP1_OP_MOV_B64, SOP1_OP_NOT_B32,
     SOP1_OP_NOT_B64, SOP1_OP_SETPC_B64, SOP1_OP_SWAPPC_B64, SOP1_OP_WQM_B32, SOP1_OP_WQM_B64,
     SOP1_OP_XNOR_SAVEEXEC_B32, SOP1_OP_XNOR_SAVEEXEC_B64, SOPK_OP_ADDK_I32, SOPK_OP_CMOVK_I32,
@@ -209,6 +209,39 @@ fn lift_sop1_cmov(
     }
 }
 
+fn lift_sop1_bcnt64(ctx: &mut LiftContext<'_>, block: BlockId, sdst: ScalarDst, src0: SrcOperand) {
+    let v = ctx.eval_src(block, src0, ScalarType::U64);
+    let (lo, hi) = ctx.split_u64(block, v);
+    let u32_ty = IrType::Scalar(ScalarType::U32);
+    let c_lo = ctx.ssa.emit(
+        block,
+        u32_ty,
+        IrOp::Unary {
+            op: UnaryOp::BitCount,
+            value: lo,
+        },
+    );
+    let c_hi = ctx.ssa.emit(
+        block,
+        u32_ty,
+        IrOp::Unary {
+            op: UnaryOp::BitCount,
+            value: hi,
+        },
+    );
+    let res = ctx.ssa.emit(
+        block,
+        u32_ty,
+        IrOp::Binary {
+            op: BinaryOp::Add,
+            lhs: c_lo,
+            rhs: c_hi,
+        },
+    );
+    ctx.write_sdst(block, sdst, res);
+    emit_scc_nonzero(ctx, block, res, ScalarType::U32);
+}
+
 pub fn lift_sop1(
     ctx: &mut LiftContext<'_>,
     block: BlockId,
@@ -277,6 +310,7 @@ pub fn lift_sop1(
             );
             ctx.write_sdst(block, sdst, res);
         }
+        SOP1_OP_BC1_I32_B64 => lift_sop1_bcnt64(ctx, block, sdst, src0),
         SOP1_OP_GETPC_B64 | SOP1_OP_SWAPPC_B64 => {
             let next_pc = u64::try_from(pc.saturating_add(4)).unwrap_or(0);
             let val = ctx.ssa.emit_const(block, ScalarType::U64, next_pc);
@@ -290,51 +324,6 @@ pub fn lift_sop1(
             });
         }
     }
-    Ok(())
-}
-
-pub fn lift_sopc(
-    ctx: &mut LiftContext<'_>,
-    block: BlockId,
-    op: u8,
-    src0: SrcOperand,
-    src1: SrcOperand,
-    pc: usize,
-) -> Result<(), ShaderError> {
-    let (scalar, predicate) = match op {
-        0 => (ScalarType::I32, ComparePredicate::Eq),
-        1 => (ScalarType::I32, ComparePredicate::Ne),
-        2 => (ScalarType::I32, ComparePredicate::Gt),
-        3 => (ScalarType::I32, ComparePredicate::Ge),
-        4 => (ScalarType::I32, ComparePredicate::Lt),
-        5 => (ScalarType::I32, ComparePredicate::Le),
-        6 => (ScalarType::U32, ComparePredicate::Eq),
-        7 => (ScalarType::U32, ComparePredicate::Ne),
-        8 => (ScalarType::U32, ComparePredicate::Gt),
-        9 => (ScalarType::U32, ComparePredicate::Ge),
-        10 => (ScalarType::U32, ComparePredicate::Lt),
-        11 => (ScalarType::U32, ComparePredicate::Le),
-        18 => (ScalarType::U64, ComparePredicate::Eq),
-        19 => (ScalarType::U64, ComparePredicate::Ne),
-        _ => {
-            return Err(ShaderError::UnsupportedInstruction {
-                opcode: u32::from(op),
-                offset: pc,
-            });
-        }
-    };
-    let lhs = ctx.eval_src(block, src0, scalar);
-    let rhs = ctx.eval_src(block, src1, scalar);
-    let cmp = ctx.ssa.emit(
-        block,
-        IrType::Scalar(ScalarType::Bool),
-        IrOp::Compare {
-            predicate,
-            lhs,
-            rhs,
-        },
-    );
-    ctx.ssa.write_reg(RegKey::Scc, block, cmp);
     Ok(())
 }
 

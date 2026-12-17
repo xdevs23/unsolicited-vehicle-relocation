@@ -4,6 +4,8 @@ use std::collections::BTreeMap;
 
 use uvr_shader_core::{BlockId, IrBlock, IrInst, IrOp, IrType, ScalarType, ValueId, WaveSize};
 
+use crate::ssa_rewrite::replace_uses_in_op;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum RegKey {
     Sgpr(u8),
@@ -43,6 +45,7 @@ pub struct SsaBuilder {
     sealed: Vec<bool>,
     incomplete_phis: Vec<Vec<(RegKey, ValueId)>>,
     value_types: Vec<IrType>,
+    const_values: BTreeMap<ValueId, u64>,
     wave_size: WaveSize,
     exec_modified: bool,
 }
@@ -63,6 +66,7 @@ impl SsaBuilder {
             sealed: vec![false; count],
             incomplete_phis: vec![Vec::new(); count],
             value_types: Vec::new(),
+            const_values: BTreeMap::new(),
             wave_size,
             exec_modified: false,
         }
@@ -133,7 +137,14 @@ impl SsaBuilder {
     }
 
     pub fn emit_const(&mut self, block: BlockId, scalar: ScalarType, bits: u64) -> ValueId {
-        self.emit(block, IrType::Scalar(scalar), IrOp::Const { bits })
+        let id = self.emit(block, IrType::Scalar(scalar), IrOp::Const { bits });
+        self.const_values.extend([(id, bits)]);
+        id
+    }
+
+    #[must_use]
+    pub fn const_bits(&self, val: ValueId) -> Option<u64> {
+        self.const_values.get(&val).copied()
     }
 
     fn insert_phi_at_top(&mut self, block: BlockId, ty: IrType) -> ValueId {
@@ -331,137 +342,5 @@ impl SsaBuilder {
                 *slot = resolved;
             }
         }
-    }
-}
-
-fn sub_val(val: &mut ValueId, old: ValueId, new: ValueId) {
-    if *val == old {
-        *val = new;
-    }
-}
-
-fn sub_opt_val(val: &mut Option<ValueId>, old: ValueId, new: ValueId) {
-    if let Some(inner) = val {
-        sub_val(inner, old, new);
-    }
-}
-
-fn replace_uses_in_mem_op(op: &mut IrOp, old: ValueId, new: ValueId) {
-    match op {
-        IrOp::Demote { predicate } => sub_opt_val(predicate, old, new),
-        IrOp::StoreOutput {
-            value, predicate, ..
-        }
-        | IrOp::StoreBuiltIn {
-            value, predicate, ..
-        } => {
-            sub_val(value, old, new);
-            sub_opt_val(predicate, old, new);
-        }
-        IrOp::BufferLoad { byte_offset, .. } | IrOp::SharedLoad { byte_offset } => {
-            sub_val(byte_offset, old, new);
-        }
-        IrOp::BufferStore {
-            byte_offset,
-            value,
-            predicate,
-            ..
-        }
-        | IrOp::SharedStore {
-            byte_offset,
-            value,
-            predicate,
-        } => {
-            sub_val(byte_offset, old, new);
-            sub_val(value, old, new);
-            sub_opt_val(predicate, old, new);
-        }
-        IrOp::ImageSample { coords, lod, .. } => {
-            sub_val(coords, old, new);
-            sub_opt_val(lod, old, new);
-        }
-        IrOp::ImageLoad { coords, .. } => sub_val(coords, old, new),
-        IrOp::ImageStore {
-            coords,
-            value,
-            predicate,
-            ..
-        } => {
-            sub_val(coords, old, new);
-            sub_val(value, old, new);
-            sub_opt_val(predicate, old, new);
-        }
-        _ => {}
-    }
-}
-
-fn replace_uses_in_op(op: &mut IrOp, old: ValueId, new: ValueId) {
-    match op {
-        IrOp::Unary { value, .. } | IrOp::Convert { value } | IrOp::Bitcast { value } => {
-            sub_val(value, old, new);
-        }
-        IrOp::Binary { lhs, rhs, .. } | IrOp::Compare { lhs, rhs, .. } => {
-            sub_val(lhs, old, new);
-            sub_val(rhs, old, new);
-        }
-        IrOp::Fma { a, b, c } => {
-            sub_val(a, old, new);
-            sub_val(b, old, new);
-            sub_val(c, old, new);
-        }
-        IrOp::BitFieldExtract {
-            value,
-            offset,
-            count,
-            ..
-        } => {
-            sub_val(value, old, new);
-            sub_val(offset, old, new);
-            sub_val(count, old, new);
-        }
-        IrOp::BitFieldInsert {
-            base,
-            insert,
-            offset,
-            count,
-        } => {
-            sub_val(base, old, new);
-            sub_val(insert, old, new);
-            sub_val(offset, old, new);
-            sub_val(count, old, new);
-        }
-        IrOp::Select {
-            cond,
-            if_true,
-            if_false,
-        } => {
-            sub_val(cond, old, new);
-            sub_val(if_true, old, new);
-            sub_val(if_false, old, new);
-        }
-        IrOp::Construct { elements } => {
-            for elem in elements {
-                sub_val(elem, old, new);
-            }
-        }
-        IrOp::Extract { vector, .. } => sub_val(vector, old, new),
-        IrOp::Insert {
-            vector, element, ..
-        } => {
-            sub_val(vector, old, new);
-            sub_val(element, old, new);
-        }
-        IrOp::Phi { incoming } => {
-            for (_, v) in incoming {
-                sub_val(v, old, new);
-            }
-        }
-        IrOp::Subgroup { args, .. } => {
-            for arg in args {
-                sub_val(arg, old, new);
-            }
-        }
-        IrOp::BranchConditional { cond, .. } => sub_val(cond, old, new),
-        _ => replace_uses_in_mem_op(op, old, new),
     }
 }

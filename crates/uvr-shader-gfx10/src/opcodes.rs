@@ -57,8 +57,13 @@ pub const SOP1_OP_WQM_B32: u8 = 0x09;
 pub const SOP1_OP_WQM_B64: u8 = 0x0A;
 pub const SOP1_OP_BREV_B32: u8 = 0x0B;
 pub const SOP1_OP_BC1_I32_B32: u8 = 0x0F;
+pub const SOP1_OP_BC1_I32_B64: u8 = 0x10;
 pub const SOP1_OP_FF1_I32_B32: u8 = 0x13;
 pub const SOP1_OP_FLBIT_I32_B32: u8 = 0x15;
+pub const SOPC_OP_BITCMP0_B32: u8 = 0x0C;
+pub const SOPC_OP_BITCMP1_B32: u8 = 0x0D;
+pub const SOPC_OP_BITCMP0_B64: u8 = 0x0E;
+pub const SOPC_OP_BITCMP1_B64: u8 = 0x0F;
 pub const SOP1_OP_GETPC_B64: u8 = 0x1F;
 pub const SOP1_OP_SETPC_B64: u8 = 0x20;
 pub const SOP1_OP_SWAPPC_B64: u8 = 0x21;
@@ -155,6 +160,8 @@ pub const VOP_CVT_F16_F32: u16 = VOP1_BASE + 0x0A;
 pub const VOP_CVT_F32_F16: u16 = VOP1_BASE + 0x0B;
 pub const VOP_CVT_F32_F64: u16 = VOP1_BASE + 0x0F;
 pub const VOP_CVT_F64_F32: u16 = VOP1_BASE + 0x10;
+pub const VOP_CVT_F32_UBYTE0: u16 = VOP1_BASE + 0x11;
+pub const VOP_CVT_F32_UBYTE3: u16 = VOP1_BASE + 0x14;
 pub const VOP_FRACT_F32: u16 = VOP1_BASE + 0x20;
 pub const VOP_TRUNC_F32: u16 = VOP1_BASE + 0x21;
 pub const VOP_CEIL_F32: u16 = VOP1_BASE + 0x22;
@@ -172,6 +179,10 @@ pub const VOP_NOT_B32: u16 = VOP1_BASE + 0x37;
 pub const VOP_BFREV_B32: u16 = VOP1_BASE + 0x38;
 pub const VOP_FFBH_U32: u16 = VOP1_BASE + 0x39;
 pub const VOP_FFBL_B32: u16 = VOP1_BASE + 0x3A;
+pub const VOP_FFBH_I32: u16 = VOP1_BASE + 0x3B;
+pub const VOP_MOVRELD_B32: u16 = VOP1_BASE + 0x42;
+pub const VOP_MOVRELS_B32: u16 = VOP1_BASE + 0x43;
+pub const VOP_MOVRELSD_B32: u16 = VOP1_BASE + 0x44;
 pub const VOP_RCP_F16: u16 = VOP1_BASE + 0x54;
 pub const VOP_SQRT_F16: u16 = VOP1_BASE + 0x55;
 pub const VOP_RSQ_F16: u16 = VOP1_BASE + 0x56;
@@ -185,6 +196,7 @@ pub const VOP_FRACT_F16: u16 = VOP1_BASE + 0x5F;
 pub const VOP_SIN_F16: u16 = VOP1_BASE + 0x60;
 pub const VOP_COS_F16: u16 = VOP1_BASE + 0x61;
 
+pub const VOP3_FMA_LEGACY_F32: u16 = 0x140;
 pub const VOP3_BFE_U32: u16 = 0x148;
 pub const VOP3_BFE_I32: u16 = 0x149;
 pub const VOP3_BFI_B32: u16 = 0x14A;
@@ -204,10 +216,15 @@ pub const VOP3_SUBREV_CO_U32: u16 = 0x319;
 pub const VOP3_LSHL_ADD_U32: u16 = 0x346;
 pub const VOP3_ADD_LSHL_U32: u16 = 0x347;
 pub const VOP3_READLANE_B32: u16 = 0x360;
+pub const VOP3_WRITELANE_B32: u16 = 0x361;
+pub const VOP3_MBCNT_LO_U32_B32: u16 = 0x365;
+pub const VOP3_MBCNT_HI_U32_B32: u16 = 0x366;
 pub const VOP3_ADD3_U32: u16 = 0x36D;
 pub const VOP3_LSHL_OR_B32: u16 = 0x36F;
 pub const VOP3_AND_OR_B32: u16 = 0x371;
 pub const VOP3_OR3_B32: u16 = 0x372;
+pub const VOP3_PERMLANE16_B32: u16 = 0x377;
+pub const VOP3_PERMLANEX16_B32: u16 = 0x378;
 
 pub const VOP3P_PK_ADD_I16: u8 = 0x02;
 pub const VOP3P_PK_SUB_I16: u8 = 0x03;
@@ -222,6 +239,17 @@ pub const VOP3P_PK_ADD_F16: u8 = 0x0F;
 pub const VOP3P_PK_MUL_F16: u8 = 0x10;
 pub const VOP3P_PK_MIN_F16: u8 = 0x11;
 pub const VOP3P_PK_MAX_F16: u8 = 0x12;
+pub const VOP3P_FMA_MIX_F32: u8 = 0x20;
+pub const VOP3P_FMA_MIXLO_F16: u8 = 0x21;
+pub const VOP3P_FMA_MIXHI_F16: u8 = 0x22;
+
+#[must_use]
+pub const fn is_sopp_endpgm(op: u8) -> bool {
+    matches!(
+        op,
+        SOPP_OP_ENDPGM | SOPP_OP_ENDPGM_SAVED | SOPP_OP_ENDPGM_ORDERED_PS_DONE
+    )
+}
 
 #[must_use]
 pub const fn vop2_requires_trailing_literal(op: u8) -> bool {
@@ -254,6 +282,10 @@ pub enum VopcKind {
     },
     ConstBool {
         value: bool,
+        writes_exec: bool,
+    },
+    Class {
+        scalar: ScalarType,
         writes_exec: bool,
     },
 }
@@ -322,6 +354,30 @@ pub const fn decode_vopc_op(op: u8) -> Option<VopcKind> {
         0xD8..=0xDF => decode_float_vopc(ScalarType::F16, op & 0x07, true),
         0xE8..=0xEF => decode_float_vopc(ScalarType::F16, 8 + (op & 0x07), false),
         0xF8..=0xFF => decode_float_vopc(ScalarType::F16, 8 + (op & 0x07), true),
+        0x88 => Some(VopcKind::Class {
+            scalar: ScalarType::F32,
+            writes_exec: false,
+        }),
+        0x98 => Some(VopcKind::Class {
+            scalar: ScalarType::F32,
+            writes_exec: true,
+        }),
+        0xA8 => Some(VopcKind::Class {
+            scalar: ScalarType::F64,
+            writes_exec: false,
+        }),
+        0xB8 => Some(VopcKind::Class {
+            scalar: ScalarType::F64,
+            writes_exec: true,
+        }),
+        0x8F => Some(VopcKind::Class {
+            scalar: ScalarType::F16,
+            writes_exec: false,
+        }),
+        0x9F => Some(VopcKind::Class {
+            scalar: ScalarType::F16,
+            writes_exec: true,
+        }),
         0x80..=0x87
         | 0x90..=0x97
         | 0xA0..=0xA7
@@ -372,6 +428,9 @@ pub const fn vopc_writes_exec(op: u8) -> bool {
                 writes_exec: true,
                 ..
             } | VopcKind::ConstBool {
+                writes_exec: true,
+                ..
+            } | VopcKind::Class {
                 writes_exec: true,
                 ..
             }

@@ -8,7 +8,8 @@ use uvr_shader_core::{
 };
 
 use crate::cfg::{BranchCondKind, CfgBlock, CfgTerminator, build_cfg};
-use crate::cfg_dom::{annotate_loops_and_selections, compute_dominators, dominates};
+use crate::cfg_dom::{compute_dominators, dominates};
+use crate::cfg_merge::annotate_loops_and_selections;
 use crate::cfg_struct::rebuild_edges;
 use crate::decoder::decode_program;
 use crate::lift::lift_module;

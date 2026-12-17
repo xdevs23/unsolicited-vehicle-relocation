@@ -2,9 +2,9 @@
 
 use uvr_registry_core::LayerStore;
 use uvr_shader_core::{
-    BinaryOp, BindingCount, BuiltInKind, DecodedContainer, InterpolationMode, IrOp, IrType,
-    IsaLifterSlot, MemoryScope, RegisterContract, ResourceBinding, ResourceKind, ScalarType,
-    ShaderStage, SubgroupOp, UnaryOp, WaveSize,
+    BinaryOp, BindingCount, BuiltInKind, DecodedContainer, ImageSampleLod, InterpolationMode, IrOp,
+    IrType, IsaLifterSlot, MemoryScope, RegisterContract, ResourceBinding, ResourceKind,
+    ScalarType, ShaderStage, SubgroupOp, UnaryOp, WaveSize,
 };
 
 use crate::register;
@@ -156,7 +156,7 @@ fn lifts_llvm_assembled_fragment_shader_with_vintrp_mimg_fmac_sin_mrt0_and_demot
         IrOp::ImageSample {
             texture_binding: 2,
             sampler_binding: 1,
-            lod: None,
+            lod: ImageSampleLod::Implicit,
             ..
         }
     )));

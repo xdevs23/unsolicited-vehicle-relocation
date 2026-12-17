@@ -2,15 +2,27 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use uvr_shader_core::{BlockId, IrBlock, IrModule, IrOp};
+use uvr_shader_core::{AtomicOp, BlockId, IrBlock, IrModule, IrOp};
+
+const fn atomic_uses_cas_loop(op: AtomicOp) -> bool {
+    matches!(op, AtomicOp::CSub | AtomicOp::IncWrap | AtomicOp::DecWrap)
+}
 
 pub fn block_splits_inline(block: &IrBlock, use_demote_ext: bool) -> bool {
     block.instructions.iter().any(|inst| match &inst.op {
         IrOp::BufferStore { predicate, .. }
+        | IrOp::BufferAtomicCompareExchange { predicate, .. }
         | IrOp::ImageStore { predicate, .. }
+        | IrOp::ImageAtomicCompareExchange { predicate, .. }
         | IrOp::SharedStore { predicate, .. }
+        | IrOp::SharedAtomicCompareExchange { predicate, .. }
         | IrOp::StoreOutput { predicate, .. }
         | IrOp::StoreBuiltIn { predicate, .. } => predicate.is_some(),
+        IrOp::BufferAtomic { op, predicate, .. }
+        | IrOp::SharedAtomic { op, predicate, .. }
+        | IrOp::ImageAtomic { op, predicate, .. } => {
+            predicate.is_some() || atomic_uses_cas_loop(*op)
+        }
         IrOp::Demote { predicate } => predicate.is_some() || !use_demote_ext,
         _ => false,
     })

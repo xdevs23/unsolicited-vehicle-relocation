@@ -11,8 +11,9 @@ use uvr_shader_core::{
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TextureUsage {
     pub dim_lanes: u8,
-    pub is_storage: bool,
     pub sampled_scalar: ScalarType,
+    pub uses_dref: bool,
+    pub is_atomic: bool,
 }
 
 #[derive(Debug, Default)]
@@ -28,7 +29,9 @@ pub struct ModuleUsage {
     pub stored_builtins: BTreeMap<BuiltInKind, IrType>,
     pub read_buffers: BTreeSet<u32>,
     pub write_buffers: BTreeSet<u32>,
-    pub textures: BTreeMap<u32, TextureUsage>,
+    pub sampled_textures: BTreeMap<u32, TextureUsage>,
+    pub loaded_textures: BTreeMap<u32, TextureUsage>,
+    pub storage_textures: BTreeMap<u32, TextureUsage>,
     pub samplers: BTreeSet<u32>,
 }
 
@@ -146,56 +149,87 @@ struct ScanCtx<'a> {
 
 fn record_texture_usage(
     ctx: &ScanCtx<'_>,
-    usage: &mut ModuleUsage,
+    map: &mut BTreeMap<u32, TextureUsage>,
     texture_binding: u32,
     coords: ValueId,
     ty: IrType,
-    is_storage: bool,
+    uses_dref: bool,
+    is_atomic: bool,
 ) -> Result<(), ShaderError> {
     let coord_ty = require_val_type(ctx.val_types, ctx.block_id, coords)?;
     let dim_lanes = coord_lanes_from_type(coord_ty);
     let sampled_scalar = sampled_scalar_from_type(ctx.stage, ty)?;
-    if is_storage || !usage.textures.contains_key(&texture_binding) {
-        usage.textures.extend([(
+    if let Some(existing) = map.get_mut(&texture_binding) {
+        existing.uses_dref |= uses_dref;
+        if is_atomic {
+            existing.is_atomic = true;
+            existing.sampled_scalar = ScalarType::U32;
+        }
+    } else {
+        map.extend([(
             texture_binding,
             TextureUsage {
                 dim_lanes,
-                is_storage,
-                sampled_scalar,
+                sampled_scalar: if is_atomic {
+                    ScalarType::U32
+                } else {
+                    sampled_scalar
+                },
+                uses_dref,
+                is_atomic,
             },
         )]);
     }
     Ok(())
 }
 
-fn scan_op(
+fn scan_image_op(
     ctx: &ScanCtx<'_>,
     usage: &mut ModuleUsage,
     op: &IrOp,
     result_type: IrType,
-) -> Result<(), ShaderError> {
+) -> Result<bool, ShaderError> {
     match op {
-        IrOp::Subgroup { op: sub_op, args } => scan_subgroup_op(usage, *sub_op, args.len()),
-        IrOp::BufferLoad { binding_index, .. } => {
-            usage.read_buffers.extend([*binding_index]);
-        }
-        IrOp::BufferStore { binding_index, .. } => {
-            usage.write_buffers.extend([*binding_index]);
-        }
         IrOp::ImageSample {
             texture_binding,
             sampler_binding,
             coords,
+            dref,
+            ..
+        }
+        | IrOp::ImageGather {
+            texture_binding,
+            sampler_binding,
+            coords,
+            dref,
             ..
         } => {
-            record_texture_usage(ctx, usage, *texture_binding, *coords, result_type, false)?;
+            record_texture_usage(
+                ctx,
+                &mut usage.sampled_textures,
+                *texture_binding,
+                *coords,
+                result_type,
+                dref.is_some(),
+                false,
+            )?;
             usage.samplers.extend([*sampler_binding]);
+            Ok(true)
         }
         IrOp::ImageLoad {
             texture_binding,
             coords,
         } => {
-            record_texture_usage(ctx, usage, *texture_binding, *coords, result_type, false)?;
+            record_texture_usage(
+                ctx,
+                &mut usage.loaded_textures,
+                *texture_binding,
+                *coords,
+                result_type,
+                false,
+                false,
+            )?;
+            Ok(true)
         }
         IrOp::ImageStore {
             texture_binding,
@@ -204,9 +238,65 @@ fn scan_op(
             ..
         } => {
             let val_ty = require_val_type(ctx.val_types, ctx.block_id, *value)?;
-            record_texture_usage(ctx, usage, *texture_binding, *coords, val_ty, true)?;
+            record_texture_usage(
+                ctx,
+                &mut usage.storage_textures,
+                *texture_binding,
+                *coords,
+                val_ty,
+                false,
+                false,
+            )?;
+            Ok(true)
         }
-        IrOp::SharedLoad { .. } | IrOp::SharedStore { .. } => {
+        IrOp::ImageAtomic {
+            texture_binding,
+            coords,
+            ..
+        }
+        | IrOp::ImageAtomicCompareExchange {
+            texture_binding,
+            coords,
+            ..
+        } => {
+            record_texture_usage(
+                ctx,
+                &mut usage.storage_textures,
+                *texture_binding,
+                *coords,
+                IrType::Scalar(ScalarType::U32),
+                false,
+                true,
+            )?;
+            Ok(true)
+        }
+        _ => Ok(false),
+    }
+}
+
+fn scan_op(
+    ctx: &ScanCtx<'_>,
+    usage: &mut ModuleUsage,
+    op: &IrOp,
+    result_type: IrType,
+) -> Result<(), ShaderError> {
+    if scan_image_op(ctx, usage, op, result_type)? {
+        return Ok(());
+    }
+    match op {
+        IrOp::Subgroup { op: sub_op, args } => scan_subgroup_op(usage, *sub_op, args.len()),
+        IrOp::BufferLoad { binding_index, .. } => {
+            usage.read_buffers.extend([*binding_index]);
+        }
+        IrOp::BufferStore { binding_index, .. }
+        | IrOp::BufferAtomic { binding_index, .. }
+        | IrOp::BufferAtomicCompareExchange { binding_index, .. } => {
+            usage.write_buffers.extend([*binding_index]);
+        }
+        IrOp::SharedLoad { .. }
+        | IrOp::SharedStore { .. }
+        | IrOp::SharedAtomic { .. }
+        | IrOp::SharedAtomicCompareExchange { .. } => {
             usage.uses_shared_memory = true;
         }
         IrOp::LoadInput {

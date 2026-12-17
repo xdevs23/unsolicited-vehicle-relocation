@@ -4,6 +4,7 @@
 mod cfg_order;
 mod emit_alu;
 mod emit_alu_bits;
+mod emit_atomic;
 mod emit_cast;
 mod emit_cast_pack;
 mod emit_cfg;
@@ -22,6 +23,10 @@ mod types;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_bindings_and_ops;
+#[cfg(test)]
+mod tests_compute_audit;
 #[cfg(test)]
 mod tests_hardening;
 

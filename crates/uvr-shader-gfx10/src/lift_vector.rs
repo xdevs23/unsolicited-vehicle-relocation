@@ -8,6 +8,7 @@ use uvr_shader_core::{
 };
 
 use crate::lift::LiftContext;
+use crate::lift_vop_ext::eval_vopc_class;
 use crate::lift_vop3::lift_vop_special;
 use crate::opcodes::{
     VOP_ADD_CO_CI_U32, VOP_ADD_F16, VOP_ADD_F32, VOP_ADD_NC_U32, VOP_AND_B32, VOP_ASHRREV_I32,
@@ -87,6 +88,13 @@ fn lift_vopc(
             let bits = if value { ctx.ssa.full_exec_bits() } else { 0 };
             let raw = ctx.ssa.emit_const(block, mask_scalar, bits);
             (ctx.mask_ballot_with_exec(block, raw), writes_exec)
+        }
+        VopcKind::Class {
+            scalar,
+            writes_exec,
+        } => {
+            let cmp = eval_vopc_class(ctx, block, args, scalar);
+            (emit_ballot_masked(ctx, block, cmp), writes_exec)
         }
     };
 

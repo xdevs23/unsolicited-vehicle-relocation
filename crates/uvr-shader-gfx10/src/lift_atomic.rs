@@ -1,0 +1,295 @@
+// SPDX-License-Identifier: MIT
+
+use uvr_shader_core::{AtomicOp, BlockId, IrOp, IrType, ScalarType, ShaderError, ValueId};
+
+use crate::decoder::Gfx10InstKind;
+use crate::lift::LiftContext;
+use crate::lift_image::{MimgArgs, build_coord_vector};
+use crate::lift_mem::{
+    BufferArgs, DsArgs, FlatArgs, add_byte_stride, compute_buffer_offset, lift_ds, lift_flat,
+};
+use crate::ssa::RegKey;
+
+const fn classify_buffer_atomic32(op: u8) -> Option<AtomicOp> {
+    match op {
+        0x30 => Some(AtomicOp::Exchange),
+        0x32 => Some(AtomicOp::Add),
+        0x33 => Some(AtomicOp::Sub),
+        0x34 => Some(AtomicOp::CSub),
+        0x35 => Some(AtomicOp::SMin),
+        0x36 => Some(AtomicOp::UMin),
+        0x37 => Some(AtomicOp::SMax),
+        0x38 => Some(AtomicOp::UMax),
+        0x39 => Some(AtomicOp::And),
+        0x3A => Some(AtomicOp::Or),
+        0x3B => Some(AtomicOp::Xor),
+        0x3C => Some(AtomicOp::IncWrap),
+        0x3D => Some(AtomicOp::DecWrap),
+        _ => None,
+    }
+}
+
+pub const fn is_buffer_atomic32_op(op: u8) -> bool {
+    matches!(op, 0x30..=0x3D)
+}
+
+pub fn lift_mubuf_atomic(
+    ctx: &mut LiftContext<'_>,
+    block: BlockId,
+    args: &BufferArgs,
+    pc: usize,
+) -> Result<(), ShaderError> {
+    let binding_index = ctx.resolve_descriptor_slot(args.srsrc);
+    let base_off = compute_buffer_offset(ctx, block, args, binding_index, 1);
+    let predicate = ctx.active_lane_predicate(block);
+    let old = if args.op == 0x31 {
+        let value = ctx.ssa.read_reg(RegKey::Vgpr(args.vdata), block);
+        let comparator = ctx
+            .ssa
+            .read_reg(RegKey::Vgpr(args.vdata.wrapping_add(1)), block);
+        ctx.ssa.emit(
+            block,
+            IrType::Scalar(ScalarType::U32),
+            IrOp::BufferAtomicCompareExchange {
+                binding_index,
+                byte_offset: base_off,
+                comparator,
+                value,
+                predicate,
+            },
+        )
+    } else if let Some(atomic_op) = classify_buffer_atomic32(args.op) {
+        let value = ctx.ssa.read_reg(RegKey::Vgpr(args.vdata), block);
+        ctx.ssa.emit(
+            block,
+            IrType::Scalar(ScalarType::U32),
+            IrOp::BufferAtomic {
+                op: atomic_op,
+                binding_index,
+                byte_offset: base_off,
+                value,
+                predicate,
+            },
+        )
+    } else {
+        return Err(ShaderError::UnsupportedInstruction {
+            opcode: u32::from(args.op),
+            offset: pc,
+        });
+    };
+    if args.glc {
+        ctx.write_vgpr(block, args.vdata, old);
+    }
+    Ok(())
+}
+
+const fn classify_ds_atomic32(op: u8) -> Option<(AtomicOp, bool)> {
+    match op {
+        0x00 => Some((AtomicOp::Add, false)),
+        0x01 => Some((AtomicOp::Sub, false)),
+        0x03 => Some((AtomicOp::IncWrap, false)),
+        0x04 => Some((AtomicOp::DecWrap, false)),
+        0x05 => Some((AtomicOp::SMin, false)),
+        0x06 => Some((AtomicOp::SMax, false)),
+        0x07 => Some((AtomicOp::UMin, false)),
+        0x08 => Some((AtomicOp::UMax, false)),
+        0x09 => Some((AtomicOp::And, false)),
+        0x0A => Some((AtomicOp::Or, false)),
+        0x0B => Some((AtomicOp::Xor, false)),
+        0x20 => Some((AtomicOp::Add, true)),
+        0x21 => Some((AtomicOp::Sub, true)),
+        0x23 => Some((AtomicOp::IncWrap, true)),
+        0x24 => Some((AtomicOp::DecWrap, true)),
+        0x25 => Some((AtomicOp::SMin, true)),
+        0x26 => Some((AtomicOp::SMax, true)),
+        0x27 => Some((AtomicOp::UMin, true)),
+        0x28 => Some((AtomicOp::UMax, true)),
+        0x29 => Some((AtomicOp::And, true)),
+        0x2A => Some((AtomicOp::Or, true)),
+        0x2B => Some((AtomicOp::Xor, true)),
+        0x2D => Some((AtomicOp::Exchange, true)),
+        _ => None,
+    }
+}
+
+pub fn lift_ds_atomic(
+    ctx: &mut LiftContext<'_>,
+    block: BlockId,
+    args: &DsArgs,
+    addr: ValueId,
+    combined_off: u32,
+) -> bool {
+    let byte_offset = add_byte_stride(ctx, block, addr, combined_off);
+    let predicate = ctx.active_lane_predicate(block);
+    if matches!(args.op, 0x10 | 0x30) {
+        let comparator = ctx.ssa.read_reg(RegKey::Vgpr(args.data0), block);
+        let value = ctx.ssa.read_reg(RegKey::Vgpr(args.data1), block);
+        let old = ctx.ssa.emit(
+            block,
+            IrType::Scalar(ScalarType::U32),
+            IrOp::SharedAtomicCompareExchange {
+                byte_offset,
+                comparator,
+                value,
+                predicate,
+            },
+        );
+        if args.op == 0x30 {
+            ctx.write_vgpr(block, args.vdst, old);
+        }
+        return true;
+    }
+    let Some((op, has_rtn)) = classify_ds_atomic32(args.op) else {
+        return false;
+    };
+    let value = ctx.ssa.read_reg(RegKey::Vgpr(args.data0), block);
+    let old = ctx.ssa.emit(
+        block,
+        IrType::Scalar(ScalarType::U32),
+        IrOp::SharedAtomic {
+            op,
+            byte_offset,
+            value,
+            predicate,
+        },
+    );
+    if has_rtn {
+        ctx.write_vgpr(block, args.vdst, old);
+    }
+    true
+}
+
+const fn classify_mimg_atomic32(op: u8) -> Option<AtomicOp> {
+    match op {
+        0x0F => Some(AtomicOp::Exchange),
+        0x11 => Some(AtomicOp::Add),
+        0x12 => Some(AtomicOp::Sub),
+        0x14 => Some(AtomicOp::SMin),
+        0x15 => Some(AtomicOp::UMin),
+        0x16 => Some(AtomicOp::SMax),
+        0x17 => Some(AtomicOp::UMax),
+        0x18 => Some(AtomicOp::And),
+        0x19 => Some(AtomicOp::Or),
+        0x1A => Some(AtomicOp::Xor),
+        0x1B => Some(AtomicOp::IncWrap),
+        0x1C => Some(AtomicOp::DecWrap),
+        _ => None,
+    }
+}
+
+pub fn lift_mimg_atomic(
+    ctx: &mut LiftContext<'_>,
+    block: BlockId,
+    args: &MimgArgs<'_>,
+    texture_binding: u32,
+    coord_lanes: u8,
+    pc: usize,
+) -> Result<(), ShaderError> {
+    let predicate = ctx.active_lane_predicate(block);
+    let old = if args.op == 0x10 {
+        if args.dmask != 0x3 {
+            return Err(ShaderError::UnsupportedInstruction {
+                opcode: u32::from(args.op),
+                offset: pc,
+            });
+        }
+        let coords = build_coord_vector(ctx, block, args.vaddrs, 0, coord_lanes, ScalarType::U32);
+        let value = ctx.ssa.read_reg(RegKey::Vgpr(args.vdata), block);
+        let comparator = ctx
+            .ssa
+            .read_reg(RegKey::Vgpr(args.vdata.wrapping_add(1)), block);
+        ctx.ssa.emit(
+            block,
+            IrType::Scalar(ScalarType::U32),
+            IrOp::ImageAtomicCompareExchange {
+                texture_binding,
+                coords,
+                comparator,
+                value,
+                predicate,
+            },
+        )
+    } else if let Some(atomic_op) = classify_mimg_atomic32(args.op) {
+        if args.dmask != 0x1 {
+            return Err(ShaderError::UnsupportedInstruction {
+                opcode: u32::from(args.op),
+                offset: pc,
+            });
+        }
+        let coords = build_coord_vector(ctx, block, args.vaddrs, 0, coord_lanes, ScalarType::U32);
+        let value = ctx.ssa.read_reg(RegKey::Vgpr(args.vdata), block);
+        ctx.ssa.emit(
+            block,
+            IrType::Scalar(ScalarType::U32),
+            IrOp::ImageAtomic {
+                op: atomic_op,
+                texture_binding,
+                coords,
+                value,
+                predicate,
+            },
+        )
+    } else {
+        return Err(ShaderError::UnsupportedInstruction {
+            opcode: u32::from(args.op),
+            offset: pc,
+        });
+    };
+    if args.glc {
+        ctx.write_vgpr(block, args.vdata, old);
+    }
+    Ok(())
+}
+
+pub fn lift_ds_or_flat(
+    ctx: &mut LiftContext<'_>,
+    block: BlockId,
+    inst: &Gfx10InstKind,
+    pc: usize,
+) -> Result<(), ShaderError> {
+    match *inst {
+        Gfx10InstKind::Ds {
+            op,
+            vdst,
+            addr,
+            data0,
+            data1,
+            offset0,
+            offset1,
+            ..
+        } => lift_ds(
+            ctx,
+            block,
+            &DsArgs {
+                op,
+                vdst,
+                addr,
+                data0,
+                data1,
+                offset0,
+                offset1,
+            },
+            pc,
+        ),
+        Gfx10InstKind::Flat {
+            op,
+            vdst,
+            addr,
+            data,
+            offset,
+            ..
+        } => lift_flat(
+            ctx,
+            block,
+            &FlatArgs {
+                op,
+                vdst,
+                addr,
+                data,
+                offset,
+            },
+            pc,
+        ),
+        _ => Ok(()),
+    }
+}

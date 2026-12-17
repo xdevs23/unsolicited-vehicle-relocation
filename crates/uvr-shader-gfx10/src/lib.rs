@@ -3,13 +3,16 @@
 
 mod cfg;
 mod cfg_dom;
+mod cfg_merge;
 mod cfg_struct;
 mod decoder;
 mod decoder_six;
 mod descriptor_track;
 mod lift;
+mod lift_atomic;
 mod lift_bindings;
 mod lift_eval;
+mod lift_exp;
 mod lift_image;
 mod lift_lanes;
 mod lift_mem;
@@ -18,9 +21,11 @@ mod lift_sop2;
 mod lift_vector;
 mod lift_vop3;
 mod lift_vop3p;
+mod lift_vop_ext;
 mod opcodes;
 mod operand;
 mod ssa;
+mod ssa_rewrite;
 
 #[cfg(test)]
 mod tests_buffer_idxen;
@@ -33,7 +38,11 @@ mod tests_decode;
 #[cfg(test)]
 mod tests_descriptor_track;
 #[cfg(test)]
+mod tests_ops_extended;
+#[cfg(test)]
 mod tests_shaders;
+#[cfg(test)]
+mod tests_world_audit;
 
 use uvr_registry_core::LayerStore;
 use uvr_shader_core::{DecodedContainer, IrModule, IsaLifter, IsaLifterSlot, ShaderError};

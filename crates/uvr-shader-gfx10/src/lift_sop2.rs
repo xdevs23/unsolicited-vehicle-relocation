@@ -12,7 +12,8 @@ use crate::opcodes::{
     SOP2_OP_LSHL_B32, SOP2_OP_LSHL_B64, SOP2_OP_LSHL1_ADD_U32, SOP2_OP_LSHL4_ADD_U32,
     SOP2_OP_LSHR_B32, SOP2_OP_LSHR_B64, SOP2_OP_MAX_I32, SOP2_OP_MAX_U32, SOP2_OP_MIN_I32,
     SOP2_OP_MIN_U32, SOP2_OP_MUL_HI_I32, SOP2_OP_MUL_HI_U32, SOP2_OP_MUL_I32, SOP2_OP_SUB_I32,
-    SOP2_OP_SUB_U32, SOP2_OP_SUBB_U32, SOP2_OP_XNOR_B64,
+    SOP2_OP_SUB_U32, SOP2_OP_SUBB_U32, SOP2_OP_XNOR_B64, SOPC_OP_BITCMP0_B32, SOPC_OP_BITCMP0_B64,
+    SOPC_OP_BITCMP1_B32, SOPC_OP_BITCMP1_B64,
 };
 use crate::operand::{ScalarDst, SrcOperand};
 use crate::ssa::RegKey;
@@ -342,5 +343,107 @@ pub fn lift_sop2(
             });
         }
     }
+    Ok(())
+}
+
+pub fn lift_sopc(
+    ctx: &mut LiftContext<'_>,
+    block: BlockId,
+    op: u8,
+    src0: SrcOperand,
+    src1: SrcOperand,
+    pc: usize,
+) -> Result<(), ShaderError> {
+    if matches!(
+        op,
+        SOPC_OP_BITCMP0_B32 | SOPC_OP_BITCMP1_B32 | SOPC_OP_BITCMP0_B64 | SOPC_OP_BITCMP1_B64
+    ) {
+        let is_64 = matches!(op, SOPC_OP_BITCMP0_B64 | SOPC_OP_BITCMP1_B64);
+        let want_one = matches!(op, SOPC_OP_BITCMP1_B32 | SOPC_OP_BITCMP1_B64);
+        let sc = if is_64 {
+            ScalarType::U64
+        } else {
+            ScalarType::U32
+        };
+        let val = ctx.eval_src(block, src0, sc);
+        let idx32 = ctx.eval_src(block, src1, ScalarType::U32);
+        let masked = mask_shift_u32(ctx, block, idx32, if is_64 { 0x3F } else { 0x1F });
+        let shift = if is_64 {
+            ctx.ssa
+                .emit(block, IrType::Scalar(sc), IrOp::Convert { value: masked })
+        } else {
+            masked
+        };
+        let shifted = ctx.ssa.emit(
+            block,
+            IrType::Scalar(sc),
+            IrOp::Binary {
+                op: BinaryOp::ShrLogical,
+                lhs: val,
+                rhs: shift,
+            },
+        );
+        let one = ctx.ssa.emit_const(block, sc, 1);
+        let zero = ctx.ssa.emit_const(block, sc, 0);
+        let bit = ctx.ssa.emit(
+            block,
+            IrType::Scalar(sc),
+            IrOp::Binary {
+                op: BinaryOp::BitAnd,
+                lhs: shifted,
+                rhs: one,
+            },
+        );
+        let pred = if want_one {
+            ComparePredicate::Ne
+        } else {
+            ComparePredicate::Eq
+        };
+        let cmp = ctx.ssa.emit(
+            block,
+            IrType::Scalar(ScalarType::Bool),
+            IrOp::Compare {
+                predicate: pred,
+                lhs: bit,
+                rhs: zero,
+            },
+        );
+        ctx.ssa.write_reg(RegKey::Scc, block, cmp);
+        return Ok(());
+    }
+    let (scalar, predicate) = match op {
+        0 => (ScalarType::I32, ComparePredicate::Eq),
+        1 => (ScalarType::I32, ComparePredicate::Ne),
+        2 => (ScalarType::I32, ComparePredicate::Gt),
+        3 => (ScalarType::I32, ComparePredicate::Ge),
+        4 => (ScalarType::I32, ComparePredicate::Lt),
+        5 => (ScalarType::I32, ComparePredicate::Le),
+        6 => (ScalarType::U32, ComparePredicate::Eq),
+        7 => (ScalarType::U32, ComparePredicate::Ne),
+        8 => (ScalarType::U32, ComparePredicate::Gt),
+        9 => (ScalarType::U32, ComparePredicate::Ge),
+        10 => (ScalarType::U32, ComparePredicate::Lt),
+        11 => (ScalarType::U32, ComparePredicate::Le),
+        18 => (ScalarType::U64, ComparePredicate::Eq),
+        19 => (ScalarType::U64, ComparePredicate::Ne),
+        _ => {
+            return Err(ShaderError::UnsupportedInstruction {
+                opcode: u32::from(op),
+                offset: pc,
+            });
+        }
+    };
+    let lhs = ctx.eval_src(block, src0, scalar);
+    let rhs = ctx.eval_src(block, src1, scalar);
+    let cmp = ctx.ssa.emit(
+        block,
+        IrType::Scalar(ScalarType::Bool),
+        IrOp::Compare {
+            predicate,
+            lhs,
+            rhs,
+        },
+    );
+    ctx.ssa.write_reg(RegKey::Scc, block, cmp);
     Ok(())
 }

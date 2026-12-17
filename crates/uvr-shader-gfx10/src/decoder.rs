@@ -4,8 +4,9 @@ use uvr_shader_core::{DecodeErrorKind, ShaderError, WaveSize};
 
 use crate::decoder_six::decode_six_bit_encoding;
 use crate::opcodes::{
-    SOPK_OP_SETREG_IMM32_B32, SOPP_OP_CODE_END, VOP_ADD_CO_CI_U32, VOP_READFIRSTLANE_B32,
-    VOP_SUB_CO_CI_U32, VOP_SUBREV_CO_CI_U32, VOP1_BASE, VOP2_BASE, vop2_requires_trailing_literal,
+    SOPK_OP_SETREG_IMM32_B32, SOPP_OP_BRANCH, SOPP_OP_CBRANCH_EXECNZ, SOPP_OP_CBRANCH_SCC0,
+    SOPP_OP_CODE_END, VOP_ADD_CO_CI_U32, VOP_READFIRSTLANE_B32, VOP_SUB_CO_CI_U32,
+    VOP_SUBREV_CO_CI_U32, VOP1_BASE, VOP2_BASE, is_sopp_endpgm, vop2_requires_trailing_literal,
     vopc_writes_exec,
 };
 use crate::operand::{
@@ -117,6 +118,7 @@ pub enum Gfx10InstKind {
         srsrc: u8,
         ssamp: u8,
         unorm: bool,
+        glc: bool,
         a16: bool,
         d16: bool,
     },
@@ -138,6 +140,7 @@ pub enum Gfx10InstKind {
         data: u8,
         saddr: u8,
         offset: i32,
+        glc: bool,
     },
     Exp {
         en: u8,
@@ -457,30 +460,30 @@ pub fn decode_program(bytes: &[u8], wave_size: WaveSize) -> Result<DecodedProgra
 
     let mut cursor = WordCursor::new(bytes);
     let mut instructions = Vec::new();
-    let mut saw_code_end = false;
+    let mut max_branch_target_pc = 0usize;
+    let mut prev_was_endpgm = false;
 
     while cursor.has_remaining() {
         let pc = cursor.offset;
         let w0 = cursor.read_word()?;
-        if saw_code_end {
-            if w0 == 0 || ((w0 >> 23) == 0x17F && field_u8(w0, 16, 0x7F) == SOPP_OP_CODE_END) {
-                continue;
-            }
-            return Err(ShaderError::UnsupportedInstruction {
-                opcode: w0,
-                offset: pc,
-            });
+        if prev_was_endpgm && pc > max_branch_target_pc && w0 == u32::MAX {
+            break;
         }
         let kind = decode_one(&mut cursor, w0, pc)?;
-        if matches!(
-            kind,
-            Gfx10InstKind::Sopp {
-                op: SOPP_OP_CODE_END,
-                ..
+        if let Gfx10InstKind::Sopp { op, simm16 } = kind {
+            if op == SOPP_OP_CODE_END {
+                break;
             }
-        ) {
-            saw_code_end = true;
-            continue;
+            if op == SOPP_OP_BRANCH || (SOPP_OP_CBRANCH_SCC0..=SOPP_OP_CBRANCH_EXECNZ).contains(&op)
+            {
+                let target = i64::try_from(pc).unwrap_or(0) + 4 + i64::from(simm16) * 4;
+                if let Ok(target_pc) = usize::try_from(target) {
+                    max_branch_target_pc = max_branch_target_pc.max(target_pc);
+                }
+            }
+            prev_was_endpgm = is_sopp_endpgm(op);
+        } else {
+            prev_was_endpgm = false;
         }
         let byte_len = cursor.offset - pc;
         instructions.push(DecodedInst { pc, byte_len, kind });

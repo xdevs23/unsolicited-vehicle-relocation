@@ -9,6 +9,7 @@ struct UsedBindings {
     read_buffers: BTreeSet<u32>,
     write_buffers: BTreeSet<u32>,
     sampled_textures: BTreeSet<u32>,
+    loaded_textures: BTreeSet<u32>,
     samplers: BTreeSet<u32>,
     storage_textures: BTreeSet<u32>,
 }
@@ -21,15 +22,22 @@ fn collect_used_bindings(blocks: &[IrBlock]) -> UsedBindings {
                 IrOp::BufferLoad { binding_index, .. } => {
                     usage.read_buffers.extend([binding_index]);
                 }
-                IrOp::BufferStore { binding_index, .. } => {
+                IrOp::BufferStore { binding_index, .. }
+                | IrOp::BufferAtomic { binding_index, .. }
+                | IrOp::BufferAtomicCompareExchange { binding_index, .. } => {
                     usage.write_buffers.extend([binding_index]);
                 }
                 IrOp::ImageLoad {
                     texture_binding, ..
                 } => {
-                    usage.sampled_textures.extend([texture_binding]);
+                    usage.loaded_textures.extend([texture_binding]);
                 }
                 IrOp::ImageSample {
+                    texture_binding,
+                    sampler_binding,
+                    ..
+                }
+                | IrOp::ImageGather {
                     texture_binding,
                     sampler_binding,
                     ..
@@ -38,6 +46,12 @@ fn collect_used_bindings(blocks: &[IrBlock]) -> UsedBindings {
                     usage.samplers.extend([sampler_binding]);
                 }
                 IrOp::ImageStore {
+                    texture_binding, ..
+                }
+                | IrOp::ImageAtomic {
+                    texture_binding, ..
+                }
+                | IrOp::ImageAtomicCompareExchange {
                     texture_binding, ..
                 } => {
                     usage.storage_textures.extend([texture_binding]);
@@ -97,6 +111,15 @@ fn explicit_bindings_valid(explicit: &[ResourceBinding], usage: &UsedBindings) -
     }
 
     let has_sampled_textures = usage.sampled_textures.iter().all(|&idx| {
+        explicit
+            .iter()
+            .any(|b| b.binding == idx && b.kind == ResourceKind::SampledTexture)
+    });
+    if !has_sampled_textures {
+        return false;
+    }
+
+    let has_loaded_textures = usage.loaded_textures.iter().all(|&idx| {
         explicit.iter().any(|b| {
             b.binding == idx
                 && matches!(
@@ -105,7 +128,7 @@ fn explicit_bindings_valid(explicit: &[ResourceBinding], usage: &UsedBindings) -
                 )
         })
     });
-    if !has_sampled_textures {
+    if !has_loaded_textures {
         return false;
     }
 
@@ -134,7 +157,10 @@ pub fn reconcile_bindings(
             count: BindingCount::Fixed(1),
         });
     }
-    for &binding in &usage.sampled_textures {
+    for &binding in usage.sampled_textures.union(&usage.loaded_textures) {
+        if !usage.sampled_textures.contains(&binding) && usage.storage_textures.contains(&binding) {
+            continue;
+        }
         bindings.push(ResourceBinding {
             set: 1,
             binding,
@@ -164,8 +190,8 @@ pub fn reconcile_bindings(
 #[cfg(test)]
 mod tests {
     use uvr_shader_core::{
-        BindingCount, BlockId, IrBlock, IrInst, IrOp, IrType, ResourceBinding, ResourceKind,
-        ScalarType, ValueId,
+        BindingCount, BlockId, ImageSampleLod, IrBlock, IrInst, IrOp, IrType, ResourceBinding,
+        ResourceKind, ScalarType, ValueId,
     };
 
     use super::reconcile_bindings;
@@ -220,7 +246,9 @@ mod tests {
                         texture_binding: 1,
                         sampler_binding: 2,
                         coords: ValueId(0),
-                        lod: None,
+                        lod: ImageSampleLod::Implicit,
+                        dref: None,
+                        const_offset: None,
                     },
                 ),
                 inst(None, IrType::Void, IrOp::Return),
@@ -273,7 +301,9 @@ mod tests {
                         texture_binding: 1,
                         sampler_binding: 3,
                         coords: ValueId(0),
-                        lod: None,
+                        lod: ImageSampleLod::Implicit,
+                        dref: None,
+                        const_offset: None,
                     },
                 ),
                 inst(
@@ -339,6 +369,60 @@ mod tests {
         assert_eq!(
             reconcile_bindings(&readonly_explicit, &blocks),
             vec![fixed_binding(0, 0, ResourceKind::StorageBuffer)]
+        );
+    }
+
+    #[test]
+    fn rejects_storage_texture_only_explicit_binding_for_image_sample_and_separates_binding_zero() {
+        let storage_only = vec![
+            fixed_binding(0, 0, ResourceKind::StorageTexture),
+            fixed_binding(0, 1, ResourceKind::Sampler),
+        ];
+        let vec4_f32 = IrType::Vector {
+            lanes: 4,
+            scalar: ScalarType::F32,
+        };
+        let blocks = vec![IrBlock {
+            id: BlockId(0),
+            instructions: vec![
+                inst(
+                    Some(0),
+                    IrType::Scalar(ScalarType::U32),
+                    IrOp::Const { bits: 0 },
+                ),
+                inst(
+                    Some(1),
+                    vec4_f32,
+                    IrOp::ImageSample {
+                        texture_binding: 0,
+                        sampler_binding: 1,
+                        coords: ValueId(0),
+                        lod: ImageSampleLod::Implicit,
+                        dref: None,
+                        const_offset: None,
+                    },
+                ),
+                inst(
+                    None,
+                    IrType::Void,
+                    IrOp::ImageStore {
+                        texture_binding: 0,
+                        coords: ValueId(0),
+                        value: ValueId(1),
+                        predicate: None,
+                    },
+                ),
+                inst(None, IrType::Void, IrOp::Return),
+            ],
+        }];
+
+        assert_eq!(
+            reconcile_bindings(&storage_only, &blocks),
+            vec![
+                fixed_binding(1, 0, ResourceKind::SampledTexture),
+                fixed_binding(2, 1, ResourceKind::Sampler),
+                fixed_binding(3, 0, ResourceKind::StorageTexture),
+            ]
         );
     }
 }
