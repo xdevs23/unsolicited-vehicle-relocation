@@ -439,3 +439,54 @@ fn emits_vertex_ubyte_unpack_convert_and_clamp_sequence() {
     assert!(body_ops.contains(&Op::BitwiseAnd));
     assert!(body_ops.contains(&Op::ConvertUToF));
 }
+
+#[test]
+fn emits_vec4_fragment_input_load_with_extract_for_vintrp_interface() {
+    let f32_t = IrType::Scalar(ScalarType::F32);
+    let vec4_f32 = IrType::Vector {
+        lanes: 4,
+        scalar: ScalarType::F32,
+    };
+    let load = IrOp::LoadInput {
+        location: 0,
+        interpolation: uvr_shader_core::InterpolationMode::Smooth,
+    };
+    let extract = IrOp::Extract {
+        vector: ValueId(0),
+        index: 1,
+    };
+    let construct = IrOp::Construct {
+        elements: vec![ValueId(1); 4],
+    };
+    let store = IrOp::StoreOutput {
+        location: 0,
+        value: ValueId(2),
+        predicate: None,
+    };
+    let module = IrModule {
+        stage: ShaderStage::Fragment,
+        hw_stage: ShaderStage::Fragment,
+        wave_size: WaveSize::Wave32,
+        workgroup_size: [1, 1, 1],
+        entry_block: BlockId(0),
+        bindings: Vec::new(),
+        blocks: vec![IrBlock {
+            id: BlockId(0),
+            instructions: vec![
+                val(0, vec4_f32, load),
+                val(1, f32_t, extract),
+                val(2, vec4_f32, construct),
+                void_op(store),
+                void_op(IrOp::Return),
+            ],
+        }],
+    };
+    let Ok(bin) = emit_via_registry(&module, &target_wave32_max()) else {
+        panic!("vec4 fragment input shader must emit");
+    };
+    let spv = decode_spirv_module(&bin.words);
+    assert!(spv.functions[0].blocks[0].instructions.iter().any(|i| {
+        i.class.opcode == Op::CompositeExtract
+            && i.operands.get(1) == Some(&Operand::LiteralBit32(1))
+    }));
+}

@@ -74,7 +74,7 @@ pub(crate) fn has_capability(spv: &rspirv::dr::Module, cap: Capability) -> bool 
         .any(|inst| inst.operands == [rspirv::dr::Operand::Capability(cap)])
 }
 
-fn build_wave_compute_module(wave_size: WaveSize) -> IrModule {
+fn build_wave_compute_module(wave_size: WaveSize, workgroup_size: [u32; 3]) -> IrModule {
     let u32_t = IrType::Scalar(ScalarType::U32);
     let ballot_t = IrType::Scalar(if wave_size == WaveSize::Wave64 {
         ScalarType::U64
@@ -85,7 +85,7 @@ fn build_wave_compute_module(wave_size: WaveSize) -> IrModule {
         stage: ShaderStage::Compute,
         hw_stage: ShaderStage::Compute,
         wave_size,
-        workgroup_size: [64, 1, 1],
+        workgroup_size,
         entry_block: BlockId(0),
         bindings: vec![ResourceBinding {
             set: 0,
@@ -147,7 +147,10 @@ fn build_wave_compute_module(wave_size: WaveSize) -> IrModule {
 #[test]
 fn emits_wave32_native_and_wave64_emulated_compute_with_expected_metadata() {
     let target = target_wave32_max();
-    let Ok(w32) = emit_via_registry(&build_wave_compute_module(WaveSize::Wave32), &target) else {
+    let Ok(w32) = emit_via_registry(
+        &build_wave_compute_module(WaveSize::Wave32, [64, 1, 1]),
+        &target,
+    ) else {
         panic!("wave32 compute must emit");
     };
     assert_eq!(w32.required_subgroup_size, Some(32));
@@ -162,7 +165,10 @@ fn emits_wave32_native_and_wave64_emulated_compute_with_expected_metadata() {
             && m.operands[2] == rspirv::dr::Operand::LiteralBit32(64)
     }));
 
-    let Ok(w64) = emit_via_registry(&build_wave_compute_module(WaveSize::Wave64), &target) else {
+    let Ok(w64) = emit_via_registry(
+        &build_wave_compute_module(WaveSize::Wave64, [64, 1, 1]),
+        &target,
+    ) else {
         panic!("wave64-on-wave32 compute must emit");
     };
     assert_eq!(w64.required_subgroup_size, Some(32));
@@ -176,6 +182,28 @@ fn emits_wave32_native_and_wave64_emulated_compute_with_expected_metadata() {
             && m.operands[1] == rspirv::dr::Operand::ExecutionMode(ExecutionMode::LocalSize)
             && m.operands[2] == rspirv::dr::Operand::LiteralBit32(32)
     }));
+}
+
+#[test]
+fn compute_full_subgroups_requires_workgroup_x_multiple_of_subgroup_size() {
+    let target = target_wave32_max();
+    let Ok(w8) = emit_via_registry(
+        &build_wave_compute_module(WaveSize::Wave32, [8, 8, 1]),
+        &target,
+    ) else {
+        panic!("8x8x1 wave32 compute must emit");
+    };
+    assert_eq!(w8.required_subgroup_size, Some(32));
+    assert!(!w8.require_full_subgroups);
+
+    let Ok(w64) = emit_via_registry(
+        &build_wave_compute_module(WaveSize::Wave32, [64, 1, 1]),
+        &target,
+    ) else {
+        panic!("64x1x1 wave32 compute must emit");
+    };
+    assert_eq!(w64.required_subgroup_size, Some(32));
+    assert!(w64.require_full_subgroups);
 }
 
 #[test]
@@ -442,56 +470,5 @@ fn emits_structured_loop_with_phi_shared_memory_and_barrier() {
         b.instructions
             .iter()
             .any(|i| i.class.opcode == Op::ControlBarrier)
-    }));
-}
-
-#[test]
-fn emits_vec4_fragment_input_load_with_extract_for_vintrp_interface() {
-    let f32_t = IrType::Scalar(ScalarType::F32);
-    let vec4_f32 = IrType::Vector {
-        lanes: 4,
-        scalar: ScalarType::F32,
-    };
-    let load = IrOp::LoadInput {
-        location: 0,
-        interpolation: uvr_shader_core::InterpolationMode::Smooth,
-    };
-    let extract = IrOp::Extract {
-        vector: ValueId(0),
-        index: 1,
-    };
-    let construct = IrOp::Construct {
-        elements: vec![ValueId(1); 4],
-    };
-    let store = IrOp::StoreOutput {
-        location: 0,
-        value: ValueId(2),
-        predicate: None,
-    };
-    let module = IrModule {
-        stage: ShaderStage::Fragment,
-        hw_stage: ShaderStage::Fragment,
-        wave_size: WaveSize::Wave32,
-        workgroup_size: [1, 1, 1],
-        entry_block: BlockId(0),
-        bindings: Vec::new(),
-        blocks: vec![IrBlock {
-            id: BlockId(0),
-            instructions: vec![
-                val(0, vec4_f32, load),
-                val(1, f32_t, extract),
-                val(2, vec4_f32, construct),
-                void_op(store),
-                void_op(IrOp::Return),
-            ],
-        }],
-    };
-    let Ok(bin) = emit_via_registry(&module, &target_wave32_max()) else {
-        panic!("vec4 fragment input shader must emit");
-    };
-    let spv = decode_spirv_module(&bin.words);
-    assert!(spv.functions[0].blocks[0].instructions.iter().any(|i| {
-        i.class.opcode == Op::CompositeExtract
-            && i.operands.get(1) == Some(&rspirv::dr::Operand::LiteralBit32(1))
     }));
 }

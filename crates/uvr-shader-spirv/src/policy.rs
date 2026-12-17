@@ -128,10 +128,14 @@ fn resolve_wave_lowering(
         && target.subgroup_operations.contains(usage.subgroup_ops)
     {
         let req_size = can_require_size.then_some(requested);
+        let eff_sg = req_size.unwrap_or(target.subgroup_size);
         let require_full_subgroups = stage == ShaderStage::Compute
             && target
                 .subgroup_controls
-                .contains(SubgroupControlFlags::COMPUTE_FULL_SUBGROUPS);
+                .contains(SubgroupControlFlags::COMPUTE_FULL_SUBGROUPS)
+            && module.workgroup_size[0] > 0
+            && eff_sg > 0
+            && module.workgroup_size[0].is_multiple_of(eff_sg);
         return Ok(WavePlan {
             lowering: WaveLowering::RequireNative(requested),
             required_subgroup_size: req_size,
