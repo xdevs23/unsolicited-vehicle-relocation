@@ -2,7 +2,6 @@
 
 use std::num::NonZeroU64;
 use std::ptr;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -25,7 +24,6 @@ use crate::wasapi_guids::{CLSID_MMDEVICEENUMERATOR, IID_ICLASSFACTORY, IID_IMMDE
 pub(crate) struct RecordingBackend {
     submitted: Mutex<Vec<(u64, AudioBuffer)>>,
     removed: Mutex<Vec<u64>>,
-    queued: AtomicU64,
 }
 
 impl RecordingBackend {
@@ -33,12 +31,7 @@ impl RecordingBackend {
         Self {
             submitted: Mutex::new(Vec::new()),
             removed: Mutex::new(Vec::new()),
-            queued: AtomicU64::new(0),
         }
-    }
-
-    pub(crate) fn set_queued_frames(&self, frames: u64) {
-        self.queued.store(frames, Ordering::Release);
     }
 
     pub(crate) fn take_buffers(&self) -> Vec<AudioBuffer> {
@@ -108,12 +101,7 @@ impl AudioBackend for RecordingBackend {
     }
 
     fn flush(&self) -> Result<(), RuntimeError> {
-        self.queued.store(0, Ordering::Release);
         Ok(())
-    }
-
-    fn queued_frames(&self) -> Result<u64, RuntimeError> {
-        Ok(self.queued.load(Ordering::Acquire))
     }
 }
 
@@ -209,6 +197,10 @@ impl CarrierHost for RecordingCarrierHost {
             self.wakeup.notify_all();
         }
         Ok(())
+    }
+
+    fn create_event(&self, _: bool, _: bool) -> Result<NonZeroU64, CarrierVmError> {
+        Err(CarrierVmError::Unsupported)
     }
 
     fn duplicate_handle(&self, handle: NonZeroU64) -> Result<NonZeroU64, CarrierVmError> {

@@ -40,14 +40,6 @@ impl PipeWireAudioSink {
         }
     }
 
-    #[must_use]
-    pub fn is_live_pipewire(&self) -> bool {
-        self.transport.lock().is_ok_and(|state| match &*state {
-            TransportState::Active(handle) => handle.is_connected(),
-            TransportState::Uninitialized | TransportState::SilentFallback => false,
-        })
-    }
-
     pub fn try_connect(&self) -> Result<bool, PipeWireError> {
         let mut transport = self
             .transport
@@ -155,15 +147,6 @@ impl AudioBackend for PipeWireAudioSink {
         let mut ring = self.lock_ring()?;
         ring.flush();
         Ok(())
-    }
-
-    fn queued_frames(&self) -> Result<u64, RuntimeError> {
-        let is_live = self.is_live_pipewire();
-        let mut ring = self.lock_ring()?;
-        if !is_live {
-            ring.drain_silent_clock(Instant::now());
-        }
-        Ok(ring.queued_frames())
     }
 }
 

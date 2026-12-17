@@ -288,7 +288,6 @@ fn render_client_get_buffer_zero_invalid_release_and_padding() {
             .return_value,
         AUDCLNT_E_BUFFER_TOO_LARGE
     );
-    recorder.set_queued_frames(600);
     assert_eq!(read_padding(&wasapi, cl_id, cl_h), 240);
     let (other_iface, other_client) = initialize_shared_client(&wasapi, dev);
     assert_eq!(read_padding(&wasapi, other_iface, other_client), 0);

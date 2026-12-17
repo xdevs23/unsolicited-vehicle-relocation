@@ -58,14 +58,6 @@ impl AudioBackend for RecordingBackend {
         Ok(())
     }
 
-    fn queued_frames(&self) -> Result<u64, RuntimeError> {
-        let frames = self
-            .submitted
-            .lock()
-            .map_or(0, |list| list.iter().map(|(_, s)| s.len() / 2).sum());
-        Ok(u64::try_from(frames).unwrap_or(u64::MAX))
-    }
-
     fn submit_voice_frames(
         &self,
         voice_id: u64,

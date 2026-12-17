@@ -261,7 +261,8 @@ fn opus_stream_decoder_roundtrips_real_sine_packet_and_rejects_bad_input() {
             Ok(n) => n,
             Err(err) => panic!("opus encode failed: {err}"),
         };
-        let (out_pcm, frames) = match decoder.decode_f32(&packet[..encoded_len]) {
+        let mut out_pcm = Vec::new();
+        let frames = match decoder.decode_f32_into(&packet[..encoded_len], &mut out_pcm) {
             Ok(res) => res,
             Err(err) => panic!("opus decode failed: {err}"),
         };
@@ -278,9 +279,10 @@ fn opus_stream_decoder_roundtrips_real_sine_packet_and_rejects_bad_input() {
     );
     assert!(decoder.reset().is_ok());
 
-    let empty = decoder.decode_f32(&[]);
+    let mut scratch = Vec::new();
+    let empty = decoder.decode_f32_into(&[], &mut scratch);
     assert!(matches!(empty, Err(AudioCodecError::EmptyOpusPacket)));
-    let bad = decoder.decode_f32(&[0x03]);
+    let bad = decoder.decode_f32_into(&[0x03], &mut scratch);
     assert!(matches!(bad, Err(AudioCodecError::OpusDecodeFailed { .. })));
     assert!(matches!(
         OpusStreamDecoder::new(48_000, 3),

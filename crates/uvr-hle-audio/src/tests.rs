@@ -451,5 +451,4 @@ fn silent_audio_backend_is_callable_through_shared_trait_ref() {
     });
     assert!(submit.is_ok());
     assert!(backend.flush().is_ok());
-    assert!(matches!(backend.queued_frames(), Ok(0)));
 }

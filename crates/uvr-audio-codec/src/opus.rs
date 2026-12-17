@@ -68,10 +68,4 @@ impl OpusStreamDecoder {
         }
         Ok(frames)
     }
-
-    pub fn decode_f32(&mut self, packet: &[u8]) -> Result<(Vec<f32>, usize), AudioCodecError> {
-        let mut out = Vec::new();
-        let frames = self.decode_f32_into(packet, &mut out)?;
-        Ok((out, frames))
-    }
 }

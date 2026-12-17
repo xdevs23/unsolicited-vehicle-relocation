@@ -62,19 +62,13 @@ pub trait CarrierHost: Send + Sync {
 
     fn create_event(
         &self,
-        _manual_reset: bool,
-        _initial_state: bool,
-    ) -> Result<NonZeroU64, CarrierVmError> {
-        Err(CarrierVmError::Unsupported)
-    }
+        manual_reset: bool,
+        initial_state: bool,
+    ) -> Result<NonZeroU64, CarrierVmError>;
 
-    fn duplicate_handle(&self, _handle: NonZeroU64) -> Result<NonZeroU64, CarrierVmError> {
-        Err(CarrierVmError::Unsupported)
-    }
+    fn duplicate_handle(&self, handle: NonZeroU64) -> Result<NonZeroU64, CarrierVmError>;
 
-    fn close_handle(&self, _handle: NonZeroU64) -> Result<(), CarrierVmError> {
-        Err(CarrierVmError::Unsupported)
-    }
+    fn close_handle(&self, handle: NonZeroU64) -> Result<(), CarrierVmError>;
 }
 
 pub trait CarrierHostConsumer: Send + Sync {

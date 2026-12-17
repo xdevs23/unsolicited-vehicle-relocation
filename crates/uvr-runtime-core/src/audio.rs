@@ -27,7 +27,6 @@ pub struct AudioBuffer {
 pub trait AudioBackend: Send + Sync {
     fn submit_buffer(&self, buffer: AudioBuffer) -> Result<(), RuntimeError>;
     fn flush(&self) -> Result<(), RuntimeError>;
-    fn queued_frames(&self) -> Result<u64, RuntimeError>;
 
     fn submit_voice_frames(
         &self,

@@ -40,7 +40,6 @@ fn mix_ring_sums_multiple_voices_and_drains_long_buffers() {
     let mut ring = AudioMixRing::new();
     ring.push_sanitized_voice_stereo_f32(1, &[0.6, -0.4, 0.25, 0.25]);
     ring.push_sanitized_voice_stereo_f32(2, &[0.7, -0.8, 0.25, -0.5]);
-    assert_eq!(ring.queued_frames(), 2);
 
     let mut mixed = [0.0f32; 6];
     let frames = ring.mix_into(&mut mixed);
@@ -51,21 +50,21 @@ fn mix_ring_sums_multiple_voices_and_drains_long_buffers() {
     assert!((mixed[3] + 0.25).abs() < 1e-5);
     assert_eq!(mixed[4], 0.0);
     assert_eq!(mixed[5], 0.0);
-    assert_eq!(ring.queued_frames(), 0);
+
+    let mut empty = [0.0f32; 4];
+    assert_eq!(ring.mix_into(&mut empty), 2);
+    assert_eq!(empty, [0.0; 4]);
 
     let three_seconds_frames = usize::try_from(OUTPUT_SAMPLE_RATE_HZ * 3).unwrap_or(144_000);
     let long_buf = vec![0.1f32; three_seconds_frames * usize::from(OUTPUT_CHANNELS)];
     ring.push_sanitized_voice_stereo_f32(7, &long_buf);
-    assert_eq!(
-        ring.queued_frames(),
-        u64::try_from(three_seconds_frames).unwrap_or(0)
-    );
 
     let now = Instant::now();
     ring.drain_silent_clock(now + Duration::from_millis(10));
-    assert!(ring.queued_frames() < u64::try_from(three_seconds_frames).unwrap_or(0));
     ring.remove_voice(7);
-    assert_eq!(ring.queued_frames(), 0);
+    let mut after_remove = [1.0f32; 4];
+    assert_eq!(ring.mix_into(&mut after_remove), 2);
+    assert_eq!(after_remove, [0.0; 4]);
 }
 
 #[test]
@@ -81,7 +80,6 @@ fn pipewire_sink_registers_submits_and_propagates_decode_errors() {
     let sink = PipeWireAudioSink::new();
     let stereo = [0.25f32, -0.25, 0.5, -0.5];
     assert!(sink.submit_voice_frames(11, &stereo).is_ok());
-    assert!(sink.queued_frames().is_ok());
 
     let mut pcm16 = Vec::new();
     for val in [16_384i16, -16_384, 8_192, -8_192] {
@@ -159,7 +157,6 @@ fn pipewire_sink_registers_submits_and_propagates_decode_errors() {
 
     assert!(sink.remove_voice(11).is_ok());
     assert!(sink.flush().is_ok());
-    assert_eq!(sink.queued_frames().ok(), Some(0));
 }
 
 #[test]

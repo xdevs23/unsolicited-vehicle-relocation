@@ -93,12 +93,6 @@ impl AudioMixRing {
             .checked_add(step)
             .map_or(now, |advanced| advanced.min(now));
     }
-
-    #[must_use]
-    pub(crate) fn queued_frames(&self) -> u64 {
-        let max_samples = self.voices.values().map(VecDeque::len).max().unwrap_or(0);
-        u64::try_from(max_samples / STEREO_CHANNELS).unwrap_or(u64::MAX)
-    }
 }
 
 impl Default for AudioMixRing {

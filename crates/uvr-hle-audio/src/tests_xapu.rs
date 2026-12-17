@@ -60,6 +60,10 @@ impl CarrierHost for MockEventHost {
         NonZeroU64::new(id).ok_or(CarrierVmError::InvalidAddress)
     }
 
+    fn duplicate_handle(&self, _: NonZeroU64) -> Result<NonZeroU64, CarrierVmError> {
+        Err(CarrierVmError::Unsupported)
+    }
+
     fn close_handle(&self, handle: NonZeroU64) -> Result<(), CarrierVmError> {
         if let Ok(mut list) = self.closed.lock() {
             list.push(handle.get());
