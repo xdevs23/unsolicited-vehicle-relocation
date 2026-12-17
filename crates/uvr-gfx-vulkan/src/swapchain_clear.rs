@@ -75,32 +75,34 @@ fn record_present_clear(
 }
 
 pub fn present_swapchain_clear(swapchain: &mut VulkanSwapchain) -> Result<(), GfxError> {
-    let (vk_swapchain, image_index, acquire_suboptimal, dst_image) =
-        prepare_present_acquire(swapchain)?;
+    let acquired = prepare_present_acquire(swapchain)?;
     let use_sync2 = swapchain
         .device
         .capabilities()
         .features
         .contains(GpuFeatureFlags::SYNCHRONIZATION2);
-    record_present_clear(
+    let submit_res = record_present_clear(
         swapchain.device.raw(),
         swapchain.present.cmd_buf,
         use_sync2,
-        dst_image,
+        acquired.dst_image,
     )
-    .map_err(GfxError::from)?;
-
-    let ticket = swapchain
-        .device
-        .completion()
-        .submit_present_blit(
+    .and_then(|()| {
+        swapchain.device.completion().submit_present_blit(
             swapchain.present.cmd_buf,
             &[],
             swapchain.present.acquire_sem,
-            swapchain.present.present_sem,
+            acquired.present_sem,
         )
-        .map_err(GfxError::from)?;
+    });
+    let ticket = match submit_res {
+        Ok(ticket) => ticket,
+        Err(err) => {
+            swapchain.present.needs_recreate = true;
+            return Err(GfxError::from(err));
+        }
+    };
     swapchain.present.last_present_ticket = Some(ticket);
 
-    finish_present_submission(swapchain, vk_swapchain, image_index, acquire_suboptimal)
+    finish_present_submission(swapchain, &acquired)
 }

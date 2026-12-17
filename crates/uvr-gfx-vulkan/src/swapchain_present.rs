@@ -10,96 +10,12 @@ use crate::command_barrier::{ImageTransition, transition_image_layout};
 use crate::error::VulkanError;
 use crate::swapchain::VulkanSwapchain;
 
-pub struct PresentResources {
-    pub cmd_pool: vk::CommandPool,
-    pub cmd_buf: vk::CommandBuffer,
-    pub acquire_sem: vk::Semaphore,
+pub(crate) struct AcquiredSwapchainImage {
+    pub vk_swapchain: vk::SwapchainKHR,
+    pub image_index: u32,
+    pub acquire_suboptimal: bool,
+    pub dst_image: vk::Image,
     pub present_sem: vk::Semaphore,
-    pub last_present_ticket: Option<SubmissionTicket>,
-    pub needs_recreate: bool,
-}
-
-impl PresentResources {
-    pub fn new(device: &ash::Device, graphics_family: u32) -> Result<Self, VulkanError> {
-        let pool_info = vk::CommandPoolCreateInfo::default()
-            .queue_family_index(graphics_family)
-            .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER);
-        // SAFETY: `device` is live and `graphics_family` is a valid queue family index.
-        let cmd_pool = unsafe { device.create_command_pool(&pool_info, None) }
-            .map_err(|err| VulkanError::driver(GfxOperation::CreateCommandPool, err))?;
-
-        let alloc_info = vk::CommandBufferAllocateInfo::default()
-            .command_pool(cmd_pool)
-            .level(vk::CommandBufferLevel::PRIMARY)
-            .command_buffer_count(1);
-        // SAFETY: `cmd_pool` belongs to `device` and was just created exclusively for `self`.
-        let bufs = match unsafe { device.allocate_command_buffers(&alloc_info) } {
-            Ok(bufs) => bufs,
-            Err(err) => {
-                // SAFETY: `cmd_pool` was just created and failed command buffer allocation.
-                unsafe { device.destroy_command_pool(cmd_pool, None) };
-                return Err(VulkanError::driver(GfxOperation::CreateCommandPool, err));
-            }
-        };
-        let Some(&cmd_buf) = bufs.first() else {
-            // SAFETY: `cmd_pool` was just created and allocation returned empty slice.
-            unsafe { device.destroy_command_pool(cmd_pool, None) };
-            return Err(VulkanError::driver(
-                GfxOperation::CreateCommandPool,
-                vk::Result::ERROR_OUT_OF_HOST_MEMORY,
-            ));
-        };
-
-        let sem_info = vk::SemaphoreCreateInfo::default();
-        // SAFETY: `device` is live and `sem_info` borrows nothing.
-        let acquire_sem = match unsafe { device.create_semaphore(&sem_info, None) } {
-            Ok(sem) => sem,
-            Err(err) => {
-                // SAFETY: `cmd_pool` has no in-flight work.
-                unsafe { device.destroy_command_pool(cmd_pool, None) };
-                return Err(VulkanError::driver(GfxOperation::CreateSemaphore, err));
-            }
-        };
-        // SAFETY: `device` is live and `sem_info` borrows nothing.
-        let present_sem = match unsafe { device.create_semaphore(&sem_info, None) } {
-            Ok(sem) => sem,
-            Err(err) => {
-                // SAFETY: `acquire_sem` and `cmd_pool` were never submitted.
-                unsafe {
-                    device.destroy_semaphore(acquire_sem, None);
-                    device.destroy_command_pool(cmd_pool, None);
-                }
-                return Err(VulkanError::driver(GfxOperation::CreateSemaphore, err));
-            }
-        };
-
-        Ok(Self {
-            cmd_pool,
-            cmd_buf,
-            acquire_sem,
-            present_sem,
-            last_present_ticket: None,
-            needs_recreate: false,
-        })
-    }
-
-    pub fn destroy(&mut self, device: &ash::Device) {
-        if self.present_sem != vk::Semaphore::null() {
-            // SAFETY: Device is idle during swapchain drop before destroying present semaphore.
-            unsafe { device.destroy_semaphore(self.present_sem, None) };
-            self.present_sem = vk::Semaphore::null();
-        }
-        if self.acquire_sem != vk::Semaphore::null() {
-            // SAFETY: Device is idle during swapchain drop before destroying acquire semaphore.
-            unsafe { device.destroy_semaphore(self.acquire_sem, None) };
-            self.acquire_sem = vk::Semaphore::null();
-        }
-        if self.cmd_pool != vk::CommandPool::null() {
-            // SAFETY: Device is idle during swapchain drop before destroying present command pool.
-            unsafe { device.destroy_command_pool(self.cmd_pool, None) };
-            self.cmd_pool = vk::CommandPool::null();
-        }
-    }
 }
 
 struct BlitSource {
@@ -120,7 +36,7 @@ fn desired_swapchain_extent(swapchain: &VulkanSwapchain) -> uvr_gfx_core::Surfac
 
 pub(crate) fn prepare_present_acquire(
     swapchain: &mut VulkanSwapchain,
-) -> Result<(vk::SwapchainKHR, u32, bool, vk::Image), GfxError> {
+) -> Result<AcquiredSwapchainImage, GfxError> {
     let target_extent = swapchain
         .surface_owner
         .as_ref()
@@ -141,18 +57,33 @@ pub(crate) fn prepare_present_acquire(
 
     let (vk_swapchain, image_index, acquire_suboptimal) = acquire_next_swapchain_image(swapchain)?;
     let dst_idx = usize::try_from(image_index).map_err(|_| {
+        swapchain.present.needs_recreate = true;
         GfxError::from(VulkanError::driver(
             GfxOperation::AcquireNextImage,
             vk::Result::ERROR_OUT_OF_DATE_KHR,
         ))
     })?;
     let Some(&dst_image) = swapchain.images.get(dst_idx) else {
+        swapchain.present.needs_recreate = true;
         return Err(GfxError::from(VulkanError::driver(
             GfxOperation::AcquireNextImage,
             vk::Result::ERROR_OUT_OF_DATE_KHR,
         )));
     };
-    Ok((vk_swapchain, image_index, acquire_suboptimal, dst_image))
+    let Some(&present_sem) = swapchain.present.present_sems.get(dst_idx) else {
+        swapchain.present.needs_recreate = true;
+        return Err(GfxError::from(VulkanError::driver(
+            GfxOperation::AcquireNextImage,
+            vk::Result::ERROR_OUT_OF_DATE_KHR,
+        )));
+    };
+    Ok(AcquiredSwapchainImage {
+        vk_swapchain,
+        image_index,
+        acquire_suboptimal,
+        dst_image,
+        present_sem,
+    })
 }
 
 fn acquire_next_swapchain_image(
@@ -334,13 +265,11 @@ fn record_present_blit(
 
 pub(crate) fn finish_present_submission(
     swapchain: &mut VulkanSwapchain,
-    vk_swapchain: vk::SwapchainKHR,
-    image_index: u32,
-    acquire_suboptimal: bool,
+    acquired: &AcquiredSwapchainImage,
 ) -> Result<(), GfxError> {
-    let swapchains = [vk_swapchain];
-    let image_indices = [image_index];
-    let wait_sems = [swapchain.present.present_sem];
+    let swapchains = [acquired.vk_swapchain];
+    let image_indices = [acquired.image_index];
+    let wait_sems = [acquired.present_sem];
     let present_info = vk::PresentInfoKHR::default()
         .wait_semaphores(&wait_sems)
         .swapchains(&swapchains)
@@ -352,7 +281,7 @@ pub(crate) fn finish_present_submission(
         .queue_present(&swapchain.swapchain_loader, &present_info)
     {
         Ok(present_suboptimal) => {
-            if acquire_suboptimal || present_suboptimal {
+            if acquired.acquire_suboptimal || present_suboptimal {
                 swapchain.present.needs_recreate = true;
             }
             Ok(())
@@ -364,18 +293,19 @@ pub(crate) fn finish_present_submission(
             swapchain.present.needs_recreate = true;
             Ok(())
         }
-        Err(err) => Err(GfxError::from(err)),
+        Err(err) => {
+            swapchain.present.needs_recreate = true;
+            Err(GfxError::from(err))
+        }
     }
 }
 
-pub fn present_swapchain_image(
-    swapchain: &mut VulkanSwapchain,
+fn submit_present_image_blit(
+    swapchain: &VulkanSwapchain,
     image: ImageHandle,
     wait_tickets: &[SubmissionTicket],
-) -> Result<(), GfxError> {
-    let (vk_swapchain, image_index, acquire_suboptimal, dst_image) =
-        prepare_present_acquire(swapchain)?;
-
+    acquired: &AcquiredSwapchainImage,
+) -> Result<SubmissionTicket, GfxError> {
     let src = swapchain.device.with_memory_state(|_, subsystem| {
         let rec = subsystem.images.get(image)?;
         Ok(BlitSource {
@@ -412,30 +342,48 @@ pub fn present_swapchain_image(
         swapchain.present.cmd_buf,
         use_sync2,
         &src,
-        dst_image,
+        acquired.dst_image,
         dst_extent,
     )
     .map_err(GfxError::from)?;
 
-    let ticket = swapchain
+    swapchain
         .device
         .completion()
         .submit_present_blit(
             swapchain.present.cmd_buf,
             &all_waits,
             swapchain.present.acquire_sem,
-            swapchain.present.present_sem,
+            acquired.present_sem,
         )
-        .map_err(GfxError::from)?;
+        .map_err(GfxError::from)
+}
+
+pub fn present_swapchain_image(
+    swapchain: &mut VulkanSwapchain,
+    image: ImageHandle,
+    wait_tickets: &[SubmissionTicket],
+) -> Result<(), GfxError> {
+    let acquired = prepare_present_acquire(swapchain)?;
+    let ticket = match submit_present_image_blit(swapchain, image, wait_tickets, &acquired) {
+        Ok(ticket) => ticket,
+        Err(err) => {
+            swapchain.present.needs_recreate = true;
+            return Err(err);
+        }
+    };
     swapchain.present.last_present_ticket = Some(ticket);
 
-    swapchain.device.with_memory_state(|_, subsystem| {
+    if let Err(err) = swapchain.device.with_memory_state(|_, subsystem| {
         if let Ok(rec) = subsystem.images.get_mut(image) {
             rec.current_layout = vk::ImageLayout::GENERAL;
             rec.last_ticket = Some(ticket);
         }
         Ok(())
-    })?;
+    }) {
+        swapchain.present.needs_recreate = true;
+        return Err(err);
+    }
 
-    finish_present_submission(swapchain, vk_swapchain, image_index, acquire_suboptimal)
+    finish_present_submission(swapchain, &acquired)
 }

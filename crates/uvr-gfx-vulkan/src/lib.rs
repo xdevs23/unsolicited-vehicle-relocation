@@ -50,6 +50,7 @@ mod surface;
 mod swapchain;
 mod swapchain_clear;
 mod swapchain_present;
+mod swapchain_resources;
 mod sync;
 mod sync_tracker;
 mod sync_uring;

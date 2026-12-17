@@ -19,7 +19,8 @@ use crate::surface::{
     select_present_mode, select_surface_format,
 };
 use crate::swapchain_clear::present_swapchain_clear;
-use crate::swapchain_present::{PresentResources, present_swapchain_image};
+use crate::swapchain_present::present_swapchain_image;
+use crate::swapchain_resources::PresentResources;
 
 pub struct VulkanSwapchain {
     pub(crate) swapchain: Option<vk::SwapchainKHR>,
@@ -84,16 +85,18 @@ impl VulkanSwapchain {
             old_swapchain: vk::SwapchainKHR::null(),
             operation: GfxOperation::CreateSwapchain,
         };
-        let present = PresentResources::new(device.raw(), graphics_family)?;
         let (swapchain, images, info) =
-            match build_swapchain(&device, &surface_loader, &swapchain_loader, &params) {
-                Ok(built) => built,
-                Err(err) => {
-                    let mut present = present;
-                    present.destroy(device.raw());
-                    return Err(err);
+            build_swapchain(&device, &surface_loader, &swapchain_loader, &params)?;
+        let present = match PresentResources::new(device.raw(), graphics_family, images.len()) {
+            Ok(present) => present,
+            Err(err) => {
+                // SAFETY: `swapchain` was just created and present resource initialization failed.
+                unsafe {
+                    swapchain_loader.destroy_swapchain(swapchain, None);
                 }
-            };
+                return Err(err);
+            }
+        };
 
         let (surface, surface_owner) = surface_guard.into_owned();
 
@@ -269,6 +272,17 @@ impl Swapchain for VulkanSwapchain {
         }
 
         let (new_swapchain, new_images, new_info) = build_result?;
+        if let Err(err) = self
+            .present
+            .recreate_semaphores(self.device.raw(), new_images.len())
+        {
+            // SAFETY: `new_swapchain` was just created and semaphore recreation failed.
+            unsafe {
+                self.swapchain_loader.destroy_swapchain(new_swapchain, None);
+            }
+            self.present.needs_recreate = true;
+            return Err(GfxError::from(err));
+        }
         self.swapchain = Some(new_swapchain);
         self.images = new_images;
         self.info = new_info;
