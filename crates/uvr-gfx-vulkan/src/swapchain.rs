@@ -246,6 +246,7 @@ impl Swapchain for VulkanSwapchain {
 
         let old = self.swapchain.take();
         self.images.clear();
+        self.present.needs_recreate = true;
         let params = SwapchainBuildParams {
             surface: self.surface,
             requested_extent: extent,
@@ -280,7 +281,6 @@ impl Swapchain for VulkanSwapchain {
             unsafe {
                 self.swapchain_loader.destroy_swapchain(new_swapchain, None);
             }
-            self.present.needs_recreate = true;
             return Err(GfxError::from(err));
         }
         self.swapchain = Some(new_swapchain);

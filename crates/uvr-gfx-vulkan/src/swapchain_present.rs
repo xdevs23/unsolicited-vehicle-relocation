@@ -47,12 +47,13 @@ pub(crate) fn prepare_present_acquire(
         debug_assert!(recreated_info.image_count > 0);
     }
 
-    if let Some(ticket) = swapchain.present.last_present_ticket.take() {
+    if let Some(ticket) = swapchain.present.last_present_ticket {
         swapchain
             .device
             .completion()
             .wait_ticket(ticket)
             .map_err(GfxError::from)?;
+        swapchain.present.last_present_ticket = None;
     }
 
     let (vk_swapchain, image_index, acquire_suboptimal) = acquire_next_swapchain_image(swapchain)?;
@@ -300,13 +301,11 @@ pub(crate) fn finish_present_submission(
     }
 }
 
-fn submit_present_image_blit(
+fn fetch_blit_source(
     swapchain: &VulkanSwapchain,
     image: ImageHandle,
-    wait_tickets: &[SubmissionTicket],
-    acquired: &AcquiredSwapchainImage,
-) -> Result<SubmissionTicket, GfxError> {
-    let src = swapchain.device.with_memory_state(|_, subsystem| {
+) -> Result<BlitSource, GfxError> {
+    swapchain.device.with_memory_state(|_, subsystem| {
         let rec = subsystem.images.get(image)?;
         Ok(BlitSource {
             image: rec.image,
@@ -315,8 +314,15 @@ fn submit_present_image_blit(
             aspect: rec.aspect,
             last_ticket: rec.last_ticket,
         })
-    })?;
+    })
+}
 
+fn submit_present_image_blit(
+    swapchain: &VulkanSwapchain,
+    src: &BlitSource,
+    wait_tickets: &[SubmissionTicket],
+    acquired: &AcquiredSwapchainImage,
+) -> Result<SubmissionTicket, GfxError> {
     let mut all_waits = wait_tickets.to_vec();
     if let Some(src_ticket) = src.last_ticket
         && !swapchain
@@ -341,7 +347,7 @@ fn submit_present_image_blit(
         swapchain.device.raw(),
         swapchain.present.cmd_buf,
         use_sync2,
-        &src,
+        src,
         acquired.dst_image,
         dst_extent,
     )
@@ -364,8 +370,9 @@ pub fn present_swapchain_image(
     image: ImageHandle,
     wait_tickets: &[SubmissionTicket],
 ) -> Result<(), GfxError> {
+    let src = fetch_blit_source(swapchain, image)?;
     let acquired = prepare_present_acquire(swapchain)?;
-    let ticket = match submit_present_image_blit(swapchain, image, wait_tickets, &acquired) {
+    let ticket = match submit_present_image_blit(swapchain, &src, wait_tickets, &acquired) {
         Ok(ticket) => ticket,
         Err(err) => {
             swapchain.present.needs_recreate = true;
