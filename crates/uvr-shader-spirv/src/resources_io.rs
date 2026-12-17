@@ -298,29 +298,29 @@ pub fn declare_images_and_samplers(
         if res.sampled_textures.contains_key(&idx) || res.storage_textures.contains_key(&idx) {
             continue;
         }
-        if let Some(binding) =
-            find_texture_binding(&module.bindings, idx, ResourceKind::SampledTexture)
-        {
-            let tvar =
-                declare_sampled_texture(builder, types, binding, tex, &mut res.interface_vars);
-            res.sampled_textures.extend([(idx, tvar)]);
-        } else if let Some(binding) =
-            find_texture_binding(&module.bindings, idx, ResourceKind::StorageTexture)
-        {
-            let tvar = declare_storage_texture(
-                builder,
-                types,
-                binding,
-                tex,
-                formatless,
-                &mut res.interface_vars,
-            );
-            res.storage_textures.extend([(idx, tvar)]);
-        } else {
-            return Err(ShaderError::EmissionFailed {
-                stage,
-                reason: EmissionErrorKind::InvalidBindingIndex { binding_index: idx },
-            });
+        match crate::policy_scan::resolve_loaded_texture_binding(&module.bindings, idx) {
+            Some(binding) if binding.kind == ResourceKind::SampledTexture => {
+                let tvar =
+                    declare_sampled_texture(builder, types, binding, tex, &mut res.interface_vars);
+                res.sampled_textures.extend([(idx, tvar)]);
+            }
+            Some(binding) => {
+                let tvar = declare_storage_texture(
+                    builder,
+                    types,
+                    binding,
+                    tex,
+                    formatless,
+                    &mut res.interface_vars,
+                );
+                res.storage_textures.extend([(idx, tvar)]);
+            }
+            None => {
+                return Err(ShaderError::EmissionFailed {
+                    stage,
+                    reason: EmissionErrorKind::InvalidBindingIndex { binding_index: idx },
+                });
+            }
         }
     }
 

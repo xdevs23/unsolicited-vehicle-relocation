@@ -411,23 +411,37 @@ pub fn scan_module(module: &IrModule) -> Result<ModuleUsage, ShaderError> {
             )]);
         }
     }
+    scan_module_finalize(module, &mut usage);
+    Ok(usage)
+}
+
+pub(crate) fn resolve_loaded_texture_binding(
+    bindings: &[uvr_shader_core::ResourceBinding],
+    binding_idx: u32,
+) -> Option<uvr_shader_core::ResourceBinding> {
+    bindings
+        .iter()
+        .copied()
+        .find(|b| b.binding == binding_idx && b.kind == ResourceKind::SampledTexture)
+        .or_else(|| {
+            bindings
+                .iter()
+                .copied()
+                .find(|b| b.binding == binding_idx && b.kind == ResourceKind::StorageTexture)
+        })
+}
+
+fn scan_module_finalize(module: &IrModule, usage: &mut ModuleUsage) {
     let has_non_atomic_storage = usage.storage_textures.values().any(|tex| !tex.is_atomic)
         || usage.loaded_textures.keys().any(|&binding_idx| {
             !usage.sampled_textures.contains_key(&binding_idx)
                 && !usage.storage_textures.contains_key(&binding_idx)
-                && !module
-                    .bindings
-                    .iter()
-                    .any(|b| b.binding == binding_idx && b.kind == ResourceKind::SampledTexture)
-                && module
-                    .bindings
-                    .iter()
-                    .any(|b| b.binding == binding_idx && b.kind == ResourceKind::StorageTexture)
+                && resolve_loaded_texture_binding(&module.bindings, binding_idx)
+                    .is_some_and(|b| b.kind == ResourceKind::StorageTexture)
         });
     if has_non_atomic_storage {
         usage
             .feature_needs
             .insert(LoweringFeatureFlags::STORAGE_IMAGE_FORMATLESS);
     }
-    Ok(usage)
 }
