@@ -2,7 +2,9 @@
 
 use std::collections::BTreeMap;
 
-use uvr_shader_core::{BlockId, IrBlock, IrInst, IrOp, IrType, ScalarType, ValueId, WaveSize};
+use uvr_shader_core::{
+    BinaryOp, BlockId, IrBlock, IrInst, IrOp, IrType, ScalarType, SubgroupOp, ValueId, WaveSize,
+};
 
 use crate::ssa_rewrite::replace_uses_in_op;
 
@@ -203,29 +205,84 @@ impl SsaBuilder {
         val
     }
 
-    fn materialize_entry_default(&mut self, reg: RegKey) -> ValueId {
+    fn insert_entry_inst(&mut self, pos: &mut usize, result_type: IrType, op: IrOp) -> ValueId {
+        let id = self.alloc_value(result_type);
+        self.blocks[0].instructions.insert(
+            *pos,
+            IrInst {
+                result: Some(id),
+                result_type,
+                op,
+            },
+        );
+        *pos += 1;
+        id
+    }
+
+    fn materialize_entry_exec(&mut self, reg: RegKey, pos: &mut usize) -> ValueId {
         let entry = BlockId(0);
-        let ty = reg.canonical_type();
-        let bits = match reg {
-            RegKey::ExecLo => 0xFFFF_FFFF,
-            RegKey::ExecHi if self.wave_size == WaveSize::Wave64 => 0xFFFF_FFFF,
-            _ => 0,
-        };
-        let id = self.alloc_value(ty);
-        let pos = self.blocks[0]
+        let bool_ty = IrType::Scalar(ScalarType::Bool);
+        let u32_ty = IrType::Scalar(ScalarType::U32);
+        let true_val = self.insert_entry_inst(pos, bool_ty, IrOp::Const { bits: 1 });
+        match self.wave_size {
+            WaveSize::Wave32 => {
+                let ballot = self.insert_entry_inst(
+                    pos,
+                    u32_ty,
+                    IrOp::Subgroup {
+                        op: SubgroupOp::Ballot,
+                        args: vec![true_val],
+                    },
+                );
+                self.write_reg(RegKey::ExecLo, entry, ballot);
+                ballot
+            }
+            WaveSize::Wave64 => {
+                let u64_ty = IrType::Scalar(ScalarType::U64);
+                let shift_32 = self.insert_entry_inst(pos, u64_ty, IrOp::Const { bits: 32 });
+                let ballot64 = self.insert_entry_inst(
+                    pos,
+                    u64_ty,
+                    IrOp::Subgroup {
+                        op: SubgroupOp::Ballot,
+                        args: vec![true_val],
+                    },
+                );
+                let hi64 = self.insert_entry_inst(
+                    pos,
+                    u64_ty,
+                    IrOp::Binary {
+                        op: BinaryOp::ShrLogical,
+                        lhs: ballot64,
+                        rhs: shift_32,
+                    },
+                );
+                let lo = self.insert_entry_inst(pos, u32_ty, IrOp::Convert { value: ballot64 });
+                let hi = self.insert_entry_inst(pos, u32_ty, IrOp::Convert { value: hi64 });
+                if !self.current_def[0].contains_key(&RegKey::ExecLo) {
+                    self.write_reg(RegKey::ExecLo, entry, lo);
+                }
+                if !self.current_def[0].contains_key(&RegKey::ExecHi) {
+                    self.write_reg(RegKey::ExecHi, entry, hi);
+                }
+                if reg == RegKey::ExecLo { lo } else { hi }
+            }
+        }
+    }
+
+    fn materialize_entry_default(&mut self, reg: RegKey) -> ValueId {
+        let mut pos = self.blocks[0]
             .instructions
             .iter()
             .take_while(|inst| matches!(inst.op, IrOp::Phi { .. } | IrOp::Const { .. }))
             .count();
-        self.blocks[0].instructions.insert(
-            pos,
-            IrInst {
-                result: Some(id),
-                result_type: ty,
-                op: IrOp::Const { bits },
-            },
-        );
-        self.write_reg(reg, entry, id);
+        if matches!(reg, RegKey::ExecLo)
+            || (matches!(reg, RegKey::ExecHi) && self.wave_size == WaveSize::Wave64)
+        {
+            return self.materialize_entry_exec(reg, &mut pos);
+        }
+        let id = self.insert_entry_inst(&mut pos, reg.canonical_type(), IrOp::Const { bits: 0 });
+        self.write_reg(reg, BlockId(0), id);
         id
     }
 

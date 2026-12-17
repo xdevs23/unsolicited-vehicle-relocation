@@ -31,6 +31,8 @@ mod tests_bindings_and_ops;
 #[cfg(test)]
 mod tests_compute_audit;
 #[cfg(test)]
+mod tests_exec_waterfall;
+#[cfg(test)]
 mod tests_hardening;
 #[cfg(test)]
 mod tests_image_dim;

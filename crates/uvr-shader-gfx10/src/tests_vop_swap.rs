@@ -140,6 +140,16 @@ fn eval_stored_dwords(module: &IrModule, lane_id: u32) -> Vec<(u32, u32)> {
                 op: SubgroupOp::LaneId,
                 ..
             } => u64::from(lane_id),
+            IrOp::Subgroup {
+                op: SubgroupOp::Ballot,
+                ref args,
+            } => {
+                if args.first().is_some_and(|&a| get(a) != 0) {
+                    u64::from(u32::MAX)
+                } else {
+                    0
+                }
+            }
             IrOp::LoadBuiltIn(_) | IrOp::Extract { .. } => 0,
             ref other => panic!("unexpected IR op {other:?}"),
         };

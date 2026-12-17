@@ -112,15 +112,27 @@ impl Emitter<'_> {
                     .builder
                     .i_not_equal(bool_ty, None, lo_mask, zero)
                     .map_err(|_| self.err(EmissionErrorKind::BuilderFailed))?;
+                let has_hi = self
+                    .builder
+                    .i_not_equal(bool_ty, None, hi_mask, zero)
+                    .map_err(|_| self.err(EmissionErrorKind::BuilderFailed))?;
                 let lane_lo = self.glsl_ext_inst(u32_ty, GLOp::FindILsb, &[lo_mask])?;
                 let lane_hi = self.glsl_ext_inst(u32_ty, GLOp::FindILsb, &[hi_mask])?;
+                let safe_lane_lo = self
+                    .builder
+                    .select(u32_ty, None, has_lo, lane_lo, zero)
+                    .map_err(|_| self.err(EmissionErrorKind::BuilderFailed))?;
+                let safe_lane_hi = self
+                    .builder
+                    .select(u32_ty, None, has_hi, lane_hi, zero)
+                    .map_err(|_| self.err(EmissionErrorKind::BuilderFailed))?;
                 let from_lo = self
                     .builder
-                    .group_non_uniform_shuffle(res_ty, None, scope, val.lo(), lane_lo)
+                    .group_non_uniform_shuffle(res_ty, None, scope, val.lo(), safe_lane_lo)
                     .map_err(|_| self.err(EmissionErrorKind::BuilderFailed))?;
                 let from_hi = self
                     .builder
-                    .group_non_uniform_shuffle(res_ty, None, scope, val.hi(), lane_hi)
+                    .group_non_uniform_shuffle(res_ty, None, scope, val.hi(), safe_lane_hi)
                     .map_err(|_| self.err(EmissionErrorKind::BuilderFailed))?;
                 let selected = self
                     .builder

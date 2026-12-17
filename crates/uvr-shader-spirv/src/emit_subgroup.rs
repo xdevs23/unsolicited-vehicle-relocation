@@ -162,6 +162,10 @@ impl Emitter<'_> {
                     .builder
                     .i_not_equal(bool_ty, None, lo, zero)
                     .map_err(|_| self.err(EmissionErrorKind::BuilderFailed))?;
+                let has_hi = self
+                    .builder
+                    .i_not_equal(bool_ty, None, hi, zero)
+                    .map_err(|_| self.err(EmissionErrorKind::BuilderFailed))?;
                 let lane_lo = self.glsl_ext_inst(u32_ty, GLOp::FindILsb, &[lo])?;
                 let lane_hi_rel = self.glsl_ext_inst(u32_ty, GLOp::FindILsb, &[hi])?;
                 let w32 = self.types.const_u32(&mut self.builder, WAVE32_LANES);
@@ -169,9 +173,17 @@ impl Emitter<'_> {
                     .builder
                     .i_add(u32_ty, None, lane_hi_rel, w32)
                     .map_err(|_| self.err(EmissionErrorKind::BuilderFailed))?;
+                let safe_lane_lo = self
+                    .builder
+                    .select(u32_ty, None, has_lo, lane_lo, zero)
+                    .map_err(|_| self.err(EmissionErrorKind::BuilderFailed))?;
+                let safe_lane_hi = self
+                    .builder
+                    .select(u32_ty, None, has_hi, lane_hi, zero)
+                    .map_err(|_| self.err(EmissionErrorKind::BuilderFailed))?;
                 let lane = self
                     .builder
-                    .select(u32_ty, None, has_lo, lane_lo, lane_hi)
+                    .select(u32_ty, None, has_lo, safe_lane_lo, safe_lane_hi)
                     .map_err(|_| self.err(EmissionErrorKind::BuilderFailed))?;
                 let id = self
                     .builder

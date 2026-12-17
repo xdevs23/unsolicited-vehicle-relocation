@@ -92,6 +92,50 @@ pub fn emit_scc_nonzero(
     ctx.ssa.write_reg(RegKey::Scc, block, nz);
 }
 
+pub fn emit_scc_signed_add_overflow(
+    ctx: &mut LiftContext<'_>,
+    block: BlockId,
+    lhs: ValueId,
+    rhs: ValueId,
+    res: ValueId,
+) {
+    let lhs_diff = emit_bin(ctx, block, ScalarType::I32, BinaryOp::BitXor, lhs, res);
+    let rhs_diff = emit_bin(ctx, block, ScalarType::I32, BinaryOp::BitXor, rhs, res);
+    let overflow_bits = emit_bin(
+        ctx,
+        block,
+        ScalarType::I32,
+        BinaryOp::BitAnd,
+        lhs_diff,
+        rhs_diff,
+    );
+    let zero = ctx.ssa.emit_const(block, ScalarType::I32, 0);
+    let overflow = emit_cmp(ctx, block, ComparePredicate::Lt, overflow_bits, zero);
+    ctx.ssa.write_reg(RegKey::Scc, block, overflow);
+}
+
+pub fn emit_scc_signed_sub_overflow(
+    ctx: &mut LiftContext<'_>,
+    block: BlockId,
+    lhs: ValueId,
+    rhs: ValueId,
+    res: ValueId,
+) {
+    let operand_diff = emit_bin(ctx, block, ScalarType::I32, BinaryOp::BitXor, lhs, rhs);
+    let result_diff = emit_bin(ctx, block, ScalarType::I32, BinaryOp::BitXor, lhs, res);
+    let overflow_bits = emit_bin(
+        ctx,
+        block,
+        ScalarType::I32,
+        BinaryOp::BitAnd,
+        operand_diff,
+        result_diff,
+    );
+    let zero = ctx.ssa.emit_const(block, ScalarType::I32, 0);
+    let overflow = emit_cmp(ctx, block, ComparePredicate::Lt, overflow_bits, zero);
+    ctx.ssa.write_reg(RegKey::Scc, block, overflow);
+}
+
 pub fn combine_bitwise(
     ctx: &mut LiftContext<'_>,
     block: BlockId,

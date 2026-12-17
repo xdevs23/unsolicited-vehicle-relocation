@@ -5,7 +5,10 @@ use uvr_shader_core::{
 };
 
 use crate::lift::LiftContext;
-use crate::lift_scalar::{combine_bitwise, emit_scc_nonzero};
+use crate::lift_scalar::{
+    combine_bitwise, emit_scc_nonzero, emit_scc_signed_add_overflow, emit_scc_signed_sub_overflow,
+};
+use crate::lift_vop_ext::emit_cmp;
 use crate::opcodes::{
     SOP2_OP_ADD_I32, SOP2_OP_ADD_U32, SOP2_OP_ADDC_U32, SOP2_OP_AND_B32, SOP2_OP_ASHR_I32,
     SOP2_OP_ASHR_I64, SOP2_OP_BFE_I32, SOP2_OP_BFE_U32, SOP2_OP_CSELECT_B32, SOP2_OP_CSELECT_B64,
@@ -166,17 +169,49 @@ fn lift_sop2_shifts(
     }
 }
 
-const fn classify_sop2_simple(op: u8) -> Option<(ScalarType, BinaryOp, bool)> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Sop2SccKind {
+    None,
+    SignedAddOverflow,
+    SignedSubOverflow,
+    Compare(ComparePredicate),
+}
+
+const fn classify_sop2_simple(op: u8) -> Option<(ScalarType, BinaryOp, Sop2SccKind)> {
     match op {
-        SOP2_OP_ADD_I32 => Some((ScalarType::I32, BinaryOp::Add, false)),
-        SOP2_OP_SUB_I32 => Some((ScalarType::I32, BinaryOp::Sub, false)),
-        SOP2_OP_MIN_I32 => Some((ScalarType::I32, BinaryOp::Min, false)),
-        SOP2_OP_MAX_I32 => Some((ScalarType::I32, BinaryOp::Max, false)),
-        SOP2_OP_MUL_I32 => Some((ScalarType::I32, BinaryOp::Mul, false)),
-        SOP2_OP_MUL_HI_I32 => Some((ScalarType::I32, BinaryOp::MulHigh, false)),
-        SOP2_OP_MIN_U32 => Some((ScalarType::U32, BinaryOp::Min, true)),
-        SOP2_OP_MAX_U32 => Some((ScalarType::U32, BinaryOp::Max, true)),
-        SOP2_OP_MUL_HI_U32 => Some((ScalarType::U32, BinaryOp::MulHigh, true)),
+        SOP2_OP_ADD_I32 => Some((
+            ScalarType::I32,
+            BinaryOp::Add,
+            Sop2SccKind::SignedAddOverflow,
+        )),
+        SOP2_OP_SUB_I32 => Some((
+            ScalarType::I32,
+            BinaryOp::Sub,
+            Sop2SccKind::SignedSubOverflow,
+        )),
+        SOP2_OP_MIN_I32 => Some((
+            ScalarType::I32,
+            BinaryOp::Min,
+            Sop2SccKind::Compare(ComparePredicate::Lt),
+        )),
+        SOP2_OP_MAX_I32 => Some((
+            ScalarType::I32,
+            BinaryOp::Max,
+            Sop2SccKind::Compare(ComparePredicate::Gt),
+        )),
+        SOP2_OP_MUL_I32 => Some((ScalarType::I32, BinaryOp::Mul, Sop2SccKind::None)),
+        SOP2_OP_MUL_HI_I32 => Some((ScalarType::I32, BinaryOp::MulHigh, Sop2SccKind::None)),
+        SOP2_OP_MIN_U32 => Some((
+            ScalarType::U32,
+            BinaryOp::Min,
+            Sop2SccKind::Compare(ComparePredicate::Lt),
+        )),
+        SOP2_OP_MAX_U32 => Some((
+            ScalarType::U32,
+            BinaryOp::Max,
+            Sop2SccKind::Compare(ComparePredicate::Gt),
+        )),
+        SOP2_OP_MUL_HI_U32 => Some((ScalarType::U32, BinaryOp::MulHigh, Sop2SccKind::None)),
         _ => None,
     }
 }
@@ -267,7 +302,7 @@ pub fn lift_sop2(
     {
         return Ok(());
     }
-    if let Some((scalar, bop, sets_scc)) = classify_sop2_simple(op) {
+    if let Some((scalar, bop, scc_kind)) = classify_sop2_simple(op) {
         let lhs = ctx.eval_src(block, src0, scalar);
         let rhs = ctx.eval_src(block, src1, scalar);
         let res = ctx.ssa.emit(
@@ -276,8 +311,18 @@ pub fn lift_sop2(
             IrOp::Binary { op: bop, lhs, rhs },
         );
         ctx.write_sdst(block, sdst, res);
-        if sets_scc {
-            emit_scc_nonzero(ctx, block, res, scalar);
+        match scc_kind {
+            Sop2SccKind::None => {}
+            Sop2SccKind::SignedAddOverflow => {
+                emit_scc_signed_add_overflow(ctx, block, lhs, rhs, res);
+            }
+            Sop2SccKind::SignedSubOverflow => {
+                emit_scc_signed_sub_overflow(ctx, block, lhs, rhs, res);
+            }
+            Sop2SccKind::Compare(predicate) => {
+                let cmp = emit_cmp(ctx, block, predicate, lhs, rhs);
+                ctx.ssa.write_reg(RegKey::Scc, block, cmp);
+            }
         }
         return Ok(());
     }

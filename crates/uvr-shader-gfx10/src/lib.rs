@@ -42,11 +42,15 @@ mod tests_decode;
 #[cfg(test)]
 mod tests_descriptor_track;
 #[cfg(test)]
+mod tests_exec_waterfall;
+#[cfg(test)]
 mod tests_image_dim;
 #[cfg(test)]
 mod tests_ops_extended;
 #[cfg(test)]
 mod tests_shaders;
+#[cfg(test)]
+mod tests_sop_scc;
 #[cfg(test)]
 mod tests_vop_swap;
 #[cfg(test)]

@@ -254,18 +254,6 @@ impl LiftContext<'_> {
 
     pub fn seed_entry_registers(&mut self, has_vintrp: bool, has_fetch_shader: bool) {
         let entry = BlockId(0);
-        let full_lo = self.ssa.emit_const(entry, ScalarType::U32, 0xFFFF_FFFF);
-        let full_hi = self.ssa.emit_const(
-            entry,
-            ScalarType::U32,
-            if self.ssa.wave_size() == WaveSize::Wave64 {
-                0xFFFF_FFFF
-            } else {
-                0
-            },
-        );
-        self.ssa.write_reg(RegKey::ExecLo, entry, full_lo);
-        self.ssa.write_reg(RegKey::ExecHi, entry, full_hi);
         let zero_u32 = self.ssa.emit_const(entry, ScalarType::U32, 0);
         self.ssa.write_reg(RegKey::VccLo, entry, zero_u32);
         self.ssa.write_reg(RegKey::VccHi, entry, zero_u32);

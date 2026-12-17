@@ -107,12 +107,16 @@ fn lift_vop_lane(ctx: &mut LiftContext<'_>, block: BlockId, args: &VopArgs) -> b
     match args.op {
         VOP_READFIRSTLANE_B32 => {
             let v = ctx.eval_src(block, args.src0, ScalarType::U32);
+            let op_args = match ctx.active_lane_predicate(block) {
+                Some(pred) => vec![v, pred],
+                None => vec![v],
+            };
             let res = ctx.ssa.emit(
                 block,
                 IrType::Scalar(ScalarType::U32),
                 IrOp::Subgroup {
                     op: SubgroupOp::BroadcastFirst,
-                    args: vec![v],
+                    args: op_args,
                 },
             );
             ctx.write_sdst(block, dst, res);

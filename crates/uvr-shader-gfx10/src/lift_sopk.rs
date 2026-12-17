@@ -3,7 +3,7 @@
 use uvr_shader_core::{BinaryOp, BlockId, ComparePredicate, IrOp, IrType, ScalarType, ShaderError};
 
 use crate::lift::LiftContext;
-use crate::lift_scalar::sdst_to_src;
+use crate::lift_scalar::{emit_scc_signed_add_overflow, sdst_to_src};
 use crate::lift_vop_ext::emit_bin;
 use crate::opcodes::{
     SOPK_OP_ADDK_I32, SOPK_OP_CMOVK_I32, SOPK_OP_CMPK_EQ_I32, SOPK_OP_CMPK_EQ_U32,
@@ -83,6 +83,9 @@ pub fn lift_sopk(
             };
             let res = emit_bin(ctx, block, ScalarType::I32, bop, lhs, rhs);
             ctx.write_sdst(block, sdst, res);
+            if op == SOPK_OP_ADDK_I32 {
+                emit_scc_signed_add_overflow(ctx, block, lhs, rhs, res);
+            }
         }
         SOPK_OP_GETREG_B32 => {
             let zero = ctx.ssa.emit_const(block, ScalarType::U32, 0);
