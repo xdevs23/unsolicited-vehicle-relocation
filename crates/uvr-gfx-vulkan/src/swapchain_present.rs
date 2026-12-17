@@ -301,39 +301,18 @@ pub(crate) fn finish_present_submission(
     }
 }
 
-fn fetch_blit_source(
-    swapchain: &VulkanSwapchain,
-    image: ImageHandle,
-) -> Result<BlitSource, GfxError> {
-    swapchain.device.with_memory_state(|_, subsystem| {
-        let rec = subsystem.images.get(image)?;
-        Ok(BlitSource {
-            image: rec.image,
-            extent: rec.extent,
-            layout: rec.current_layout,
-            aspect: rec.aspect,
-            last_ticket: rec.last_ticket,
-        })
-    })
+fn validate_blit_source(swapchain: &VulkanSwapchain, image: ImageHandle) -> Result<(), GfxError> {
+    swapchain
+        .device
+        .with_memory_state(|_, subsystem| subsystem.images.get(image).map(|_| ()))
 }
 
 fn submit_present_image_blit(
     swapchain: &VulkanSwapchain,
-    src: &BlitSource,
+    image: ImageHandle,
     wait_tickets: &[SubmissionTicket],
     acquired: &AcquiredSwapchainImage,
 ) -> Result<SubmissionTicket, GfxError> {
-    let mut all_waits = wait_tickets.to_vec();
-    if let Some(src_ticket) = src.last_ticket
-        && !swapchain
-            .device
-            .completion()
-            .is_completed(src_ticket)
-            .map_err(GfxError::from)?
-    {
-        all_waits.push(src_ticket);
-    }
-
     let use_sync2 = swapchain
         .device
         .capabilities()
@@ -343,26 +322,46 @@ fn submit_present_image_blit(
         width: swapchain.info.extent.width.get(),
         height: swapchain.info.extent.height.get(),
     };
-    record_present_blit(
-        swapchain.device.raw(),
-        swapchain.present.cmd_buf,
-        use_sync2,
-        src,
-        acquired.dst_image,
-        dst_extent,
-    )
-    .map_err(GfxError::from)?;
+    let cmd_buf = swapchain.present.cmd_buf;
+    let acquire_sem = swapchain.present.acquire_sem;
 
-    swapchain
-        .device
-        .completion()
-        .submit_present_blit(
-            swapchain.present.cmd_buf,
+    swapchain.device.with_memory_state(|ctx, subsystem| {
+        let src = {
+            let rec = subsystem.images.get(image)?;
+            BlitSource {
+                image: rec.image,
+                extent: rec.extent,
+                layout: rec.current_layout,
+                aspect: rec.aspect,
+                last_ticket: rec.last_ticket,
+            }
+        };
+        let mut all_waits = wait_tickets.to_vec();
+        if let Some(src_ticket) = src.last_ticket
+            && !ctx.completion.is_completed(src_ticket)?
+        {
+            all_waits.push(src_ticket);
+        }
+        record_present_blit(
+            ctx.device,
+            cmd_buf,
+            use_sync2,
+            &src,
+            acquired.dst_image,
+            dst_extent,
+        )?;
+        let ticket = ctx.completion.submit_present_blit(
+            cmd_buf,
             &all_waits,
-            swapchain.present.acquire_sem,
+            acquire_sem,
             acquired.present_sem,
-        )
-        .map_err(GfxError::from)
+        )?;
+        if let Ok(rec) = subsystem.images.get_mut(image) {
+            rec.current_layout = vk::ImageLayout::GENERAL;
+            rec.last_ticket = Some(ticket);
+        }
+        Ok(ticket)
+    })
 }
 
 pub fn present_swapchain_image(
@@ -370,9 +369,9 @@ pub fn present_swapchain_image(
     image: ImageHandle,
     wait_tickets: &[SubmissionTicket],
 ) -> Result<(), GfxError> {
-    let src = fetch_blit_source(swapchain, image)?;
+    validate_blit_source(swapchain, image)?;
     let acquired = prepare_present_acquire(swapchain)?;
-    let ticket = match submit_present_image_blit(swapchain, &src, wait_tickets, &acquired) {
+    let ticket = match submit_present_image_blit(swapchain, image, wait_tickets, &acquired) {
         Ok(ticket) => ticket,
         Err(err) => {
             swapchain.present.needs_recreate = true;
@@ -380,17 +379,5 @@ pub fn present_swapchain_image(
         }
     };
     swapchain.present.last_present_ticket = Some(ticket);
-
-    if let Err(err) = swapchain.device.with_memory_state(|_, subsystem| {
-        if let Ok(rec) = subsystem.images.get_mut(image) {
-            rec.current_layout = vk::ImageLayout::GENERAL;
-            rec.last_ticket = Some(ticket);
-        }
-        Ok(())
-    }) {
-        swapchain.present.needs_recreate = true;
-        return Err(err);
-    }
-
     finish_present_submission(swapchain, &acquired)
 }

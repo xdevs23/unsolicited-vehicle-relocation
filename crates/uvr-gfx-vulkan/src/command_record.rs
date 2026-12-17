@@ -252,27 +252,35 @@ fn record_single_op(
         RecordedGpuOp::ClearDepthStencilSubresource(clear) => {
             record_clear_depth_stencil_subresource(rec, &clear.clear, clear.subresource)
         }
-        RecordedGpuOp::BeginRendering(pass) => record_begin_rendering(rec, pass, upcoming),
+        RecordedGpuOp::BeginRendering(pass) => {
+            reject_if_transfer_only(rec.transfer_only)?;
+            record_begin_rendering(rec, pass, upcoming)
+        }
         RecordedGpuOp::BeginRenderingSubresource(pass) => {
+            reject_if_transfer_only(rec.transfer_only)?;
             record_begin_rendering_subresource(rec, pass, upcoming)
         }
         RecordedGpuOp::EndRendering => {
+            reject_if_transfer_only(rec.transfer_only)?;
             rec.close_render_pass();
             Ok(())
         }
         RecordedGpuOp::SetViewport(vp) => {
+            reject_if_transfer_only(rec.transfer_only)?;
             let viewport = to_vk_viewport(*vp);
             // SAFETY: `rec.cmd_buf` is recording and `viewport` uses Vulkan 1.1+ negative height with positive width and shifted `y + height`.
             unsafe { rec.device.cmd_set_viewport(rec.cmd_buf, 0, &[viewport]) };
             Ok(())
         }
         RecordedGpuOp::SetScissor(sc) => {
+            reject_if_transfer_only(rec.transfer_only)?;
             let rect = to_vk_scissor(*sc);
             // SAFETY: `rec.cmd_buf` is recording and `rect.offset` is non-negative.
             unsafe { rec.device.cmd_set_scissor(rec.cmd_buf, 0, &[rect]) };
             Ok(())
         }
         RecordedGpuOp::SetStencilReference(reference) => {
+            reject_if_transfer_only(rec.transfer_only)?;
             // SAFETY: `rec.cmd_buf` is recording and graphics pipelines declare `STENCIL_REFERENCE` dynamic.
             unsafe {
                 rec.device.cmd_set_stencil_reference(
@@ -284,6 +292,7 @@ fn record_single_op(
             Ok(())
         }
         RecordedGpuOp::SetBlendConstants(constants) => {
+            reject_if_transfer_only(rec.transfer_only)?;
             // SAFETY: `rec.cmd_buf` is recording and graphics pipelines declare `BLEND_CONSTANTS` dynamic.
             unsafe { rec.device.cmd_set_blend_constants(rec.cmd_buf, constants) };
             Ok(())
@@ -297,8 +306,14 @@ fn record_single_op(
         RecordedGpuOp::BindVertexBuffers {
             first_binding,
             buffers,
-        } => record_bind_vertex_buffers(rec, *first_binding, buffers),
-        RecordedGpuOp::BindIndexBuffer(bind) => record_bind_index_buffer(rec, *bind),
+        } => {
+            reject_if_transfer_only(rec.transfer_only)?;
+            record_bind_vertex_buffers(rec, *first_binding, buffers)
+        }
+        RecordedGpuOp::BindIndexBuffer(bind) => {
+            reject_if_transfer_only(rec.transfer_only)?;
+            record_bind_index_buffer(rec, *bind)
+        }
         RecordedGpuOp::PushConstants(push) => {
             reject_if_transfer_only(rec.transfer_only)?;
             record_push_constants(rec, push)
@@ -308,6 +323,7 @@ fn record_single_op(
             record_bind_descriptors(rec, bind)
         }
         RecordedGpuOp::Draw(_) | RecordedGpuOp::DrawIndexed(_) | RecordedGpuOp::Dispatch(_) => {
+            reject_if_transfer_only(rec.transfer_only)?;
             record_draw_or_dispatch(rec, op);
             Ok(())
         }
