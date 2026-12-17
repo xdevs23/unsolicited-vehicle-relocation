@@ -266,6 +266,7 @@ impl Emitter<'_> {
                 lod,
                 dref,
                 const_offset,
+                ..
             } => self.emit_image_sample(&ImageSampleArgs {
                 texture_binding: *texture_binding,
                 sampler_binding: *sampler_binding,
@@ -282,6 +283,7 @@ impl Emitter<'_> {
                 component,
                 dref,
                 offset,
+                ..
             } => self.emit_image_gather(&ImageGatherArgs {
                 texture_binding: *texture_binding,
                 sampler_binding: *sampler_binding,
@@ -299,7 +301,9 @@ impl Emitter<'_> {
             IrOp::ImageLoad {
                 texture_binding,
                 coords,
-            } => self.emit_image_load(*texture_binding, *coords, result_type),
+                sample,
+                ..
+            } => self.emit_image_load(*texture_binding, *coords, *sample, result_type),
             IrOp::SharedLoad { byte_offset } => self.emit_shared_load(*byte_offset, result_type),
             IrOp::LoadInput { location, .. } => self.emit_load_input(*location, result_type),
             IrOp::LoadBuiltIn(kind) => self.emit_load_builtin(*kind, result_type),

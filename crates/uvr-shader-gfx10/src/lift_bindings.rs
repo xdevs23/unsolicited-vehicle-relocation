@@ -193,8 +193,8 @@ pub fn reconcile_bindings(
 #[cfg(test)]
 mod tests {
     use uvr_shader_core::{
-        BindingCount, BlockId, ImageSampleLod, IrBlock, IrInst, IrOp, IrType, ResourceBinding,
-        ResourceKind, ScalarType, ValueId,
+        BindingCount, BlockId, ImageDim, ImageSampleLod, IrBlock, IrInst, IrOp, IrType,
+        ResourceBinding, ResourceKind, ScalarType, ValueId,
     };
 
     use super::reconcile_bindings;
@@ -248,6 +248,7 @@ mod tests {
                     IrOp::ImageSample {
                         texture_binding: 1,
                         sampler_binding: 2,
+                        dim: ImageDim::D2,
                         coords: ValueId(0),
                         lod: ImageSampleLod::Implicit,
                         dref: None,
@@ -303,6 +304,7 @@ mod tests {
                     IrOp::ImageSample {
                         texture_binding: 1,
                         sampler_binding: 3,
+                        dim: ImageDim::D2,
                         coords: ValueId(0),
                         lod: ImageSampleLod::Implicit,
                         dref: None,
@@ -314,7 +316,9 @@ mod tests {
                     vec4_f32,
                     IrOp::ImageLoad {
                         texture_binding: 4,
+                        dim: ImageDim::D2,
                         coords: ValueId(0),
+                        sample: None,
                     },
                 ),
                 inst(
@@ -322,7 +326,9 @@ mod tests {
                     IrType::Void,
                     IrOp::ImageStore {
                         texture_binding: 5,
+                        dim: ImageDim::D2,
                         coords: ValueId(0),
+                        sample: None,
                         value: ValueId(2),
                         predicate: None,
                     },
@@ -399,6 +405,7 @@ mod tests {
                     IrOp::ImageSample {
                         texture_binding: 0,
                         sampler_binding: 1,
+                        dim: ImageDim::D2,
                         coords: ValueId(0),
                         lod: ImageSampleLod::Implicit,
                         dref: None,
@@ -410,7 +417,9 @@ mod tests {
                     IrType::Void,
                     IrOp::ImageStore {
                         texture_binding: 0,
+                        dim: ImageDim::D2,
                         coords: ValueId(0),
+                        sample: None,
                         value: ValueId(1),
                         predicate: None,
                     },

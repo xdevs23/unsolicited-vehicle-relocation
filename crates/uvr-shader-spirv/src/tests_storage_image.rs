@@ -3,8 +3,8 @@
 use rspirv::dr::Operand;
 use spirv::{Capability, ImageFormat, Op};
 use uvr_shader_core::{
-    AtomicOp, BlockId, IrBlock, IrModule, IrOp, IrType, LoweringFeatureFlags, ResourceKind,
-    ScalarType, ShaderStage, ValueId, WaveSize,
+    AtomicOp, BlockId, ImageDim, IrBlock, IrModule, IrOp, IrType, LoweringFeatureFlags,
+    ResourceKind, ScalarType, ShaderStage, ValueId, WaveSize,
 };
 
 use crate::tests::{
@@ -64,12 +64,16 @@ fn build_storage_load_store_and_atomic_module() -> IrModule {
                     vec4_f32,
                     IrOp::ImageLoad {
                         texture_binding: 0,
+                        dim: ImageDim::D2,
                         coords: ValueId(2),
+                        sample: None,
                     },
                 ),
                 void_op(IrOp::ImageStore {
                     texture_binding: 0,
+                    dim: ImageDim::D2,
                     coords: ValueId(2),
+                    sample: None,
                     value: ValueId(3),
                     predicate: None,
                 }),
@@ -79,7 +83,9 @@ fn build_storage_load_store_and_atomic_module() -> IrModule {
                     IrOp::ImageAtomic {
                         op: AtomicOp::Add,
                         texture_binding: 1,
+                        dim: ImageDim::D2,
                         coords: ValueId(2),
+                        sample: None,
                         value: ValueId(1),
                         predicate: None,
                     },
@@ -169,7 +175,9 @@ fn emits_formatless_unknown_for_read_only_storage_image() {
                     vec4_f32,
                     IrOp::ImageLoad {
                         texture_binding: 0,
+                        dim: ImageDim::D2,
                         coords: ValueId(1),
+                        sample: None,
                     },
                 ),
                 void_op(IrOp::Return),
@@ -227,7 +235,9 @@ fn keeps_r32ui_without_formatless_caps_for_atomic_only_storage_image() {
                     IrOp::ImageAtomic {
                         op: AtomicOp::Add,
                         texture_binding: 0,
+                        dim: ImageDim::D2,
                         coords: ValueId(2),
+                        sample: None,
                         value: ValueId(1),
                         predicate: None,
                     },

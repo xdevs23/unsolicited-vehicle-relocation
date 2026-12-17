@@ -5,9 +5,9 @@ use std::process::{Command, Stdio};
 
 use spirv::Op;
 use uvr_shader_core::{
-    AtomicOp, BindingCount, BlockId, EmissionErrorKind, ImageOffset, ImageSampleLod, IrBlock,
-    IrModule, IrOp, IrType, ResourceBinding, ResourceKind, ScalarType, ShaderError, ShaderStage,
-    ValueId, WaveSize,
+    AtomicOp, BindingCount, BlockId, EmissionErrorKind, ImageConstOffset, ImageDim, ImageOffset,
+    ImageSampleLod, IrBlock, IrModule, IrOp, IrType, ResourceBinding, ResourceKind, ScalarType,
+    ShaderError, ShaderStage, ValueId, WaveSize,
 };
 
 use crate::tests::{decode_spirv_module, emit_via_registry, target_wave32_max, val, void_op};
@@ -59,9 +59,50 @@ pub(super) fn collect_body_ops(words: &[u32]) -> Vec<Op> {
         .collect()
 }
 
+fn build_image_atomic_tail(u32_t: IrType) -> Vec<uvr_shader_core::IrInst> {
+    vec![
+        val(
+            11,
+            u32_t,
+            IrOp::ImageAtomic {
+                op: AtomicOp::Exchange,
+                texture_binding: 0,
+                dim: ImageDim::D2,
+                coords: ValueId(4),
+                sample: None,
+                value: ValueId(10),
+                predicate: None,
+            },
+        ),
+        val(
+            12,
+            u32_t,
+            IrOp::ImageAtomicCompareExchange {
+                texture_binding: 0,
+                dim: ImageDim::D2,
+                coords: ValueId(4),
+                sample: None,
+                comparator: ValueId(11),
+                value: ValueId(2),
+                predicate: Some(ValueId(3)),
+            },
+        ),
+        void_op(IrOp::LoopMerge {
+            merge_block: BlockId(2),
+            continue_block: BlockId(1),
+        }),
+        void_op(IrOp::BranchConditional {
+            cond: ValueId(3),
+            true_target: BlockId(1),
+            false_target: BlockId(2),
+            merge_block: None,
+        }),
+    ]
+}
+
 fn build_atomic_loop_body() -> Vec<uvr_shader_core::IrInst> {
     let u32_t = IrType::Scalar(ScalarType::U32);
-    vec![
+    let mut insts = vec![
         val(
             5,
             u32_t,
@@ -126,39 +167,9 @@ fn build_atomic_loop_body() -> Vec<uvr_shader_core::IrInst> {
                 predicate: None,
             },
         ),
-        val(
-            11,
-            u32_t,
-            IrOp::ImageAtomic {
-                op: AtomicOp::Exchange,
-                texture_binding: 0,
-                coords: ValueId(4),
-                value: ValueId(10),
-                predicate: None,
-            },
-        ),
-        val(
-            12,
-            u32_t,
-            IrOp::ImageAtomicCompareExchange {
-                texture_binding: 0,
-                coords: ValueId(4),
-                comparator: ValueId(11),
-                value: ValueId(2),
-                predicate: Some(ValueId(3)),
-            },
-        ),
-        void_op(IrOp::LoopMerge {
-            merge_block: BlockId(2),
-            continue_block: BlockId(1),
-        }),
-        void_op(IrOp::BranchConditional {
-            cond: ValueId(3),
-            true_target: BlockId(1),
-            false_target: BlockId(2),
-            merge_block: None,
-        }),
-    ]
+    ];
+    insts.extend(build_image_atomic_tail(u32_t));
+    insts
 }
 
 #[test]
@@ -257,6 +268,7 @@ fn build_bias_sample_module(stage: ShaderStage) -> IrModule {
                     IrOp::ImageSample {
                         texture_binding: 0,
                         sampler_binding: 0,
+                        dim: ImageDim::D2,
                         coords: ValueId(1),
                         lod: ImageSampleLod::Bias(ValueId(0)),
                         dref: None,
@@ -307,10 +319,11 @@ fn emits_valid_spirv_for_dref_grad_const_offset_and_rejects_bias_in_compute() {
                     IrOp::ImageSample {
                         texture_binding: 0,
                         sampler_binding: 0,
+                        dim: ImageDim::D2,
                         coords: ValueId(1),
                         lod: ImageSampleLod::Explicit(ValueId(0)),
                         dref: Some(ValueId(0)),
-                        const_offset: Some([1, -2]),
+                        const_offset: Some(ImageConstOffset::D2([1, -2])),
                     },
                 ),
                 val(
@@ -319,13 +332,14 @@ fn emits_valid_spirv_for_dref_grad_const_offset_and_rejects_bias_in_compute() {
                     IrOp::ImageSample {
                         texture_binding: 0,
                         sampler_binding: 0,
+                        dim: ImageDim::D2,
                         coords: ValueId(1),
                         lod: ImageSampleLod::Grad {
                             dx: ValueId(1),
                             dy: ValueId(1),
                         },
                         dref: None,
-                        const_offset: Some([-1, 2]),
+                        const_offset: Some(ImageConstOffset::D2([-1, 2])),
                     },
                 ),
                 val(
@@ -334,6 +348,7 @@ fn emits_valid_spirv_for_dref_grad_const_offset_and_rejects_bias_in_compute() {
                     IrOp::ImageGather {
                         texture_binding: 0,
                         sampler_binding: 0,
+                        dim: ImageDim::D2,
                         coords: ValueId(1),
                         component: 0,
                         dref: Some(ValueId(2)),

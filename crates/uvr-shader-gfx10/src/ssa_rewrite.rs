@@ -43,31 +43,39 @@ fn replace_uses_in_image_op(op: &mut IrOp, old: ValueId, new: ValueId) {
             }
         }
         IrOp::ImageQuerySize { lod, .. } => sub_val(lod, old, new),
-        IrOp::ImageLoad { coords, .. } => sub_val(coords, old, new),
+        IrOp::ImageLoad { coords, sample, .. } => {
+            sub_val(coords, old, new);
+            sub_opt_val(sample, old, new);
+        }
         IrOp::ImageStore {
             coords,
+            sample,
             value,
             predicate,
             ..
         }
         | IrOp::ImageAtomic {
             coords,
+            sample,
             value,
             predicate,
             ..
         } => {
             sub_val(coords, old, new);
+            sub_opt_val(sample, old, new);
             sub_val(value, old, new);
             sub_opt_val(predicate, old, new);
         }
         IrOp::ImageAtomicCompareExchange {
             coords,
+            sample,
             comparator,
             value,
             predicate,
             ..
         } => {
             sub_val(coords, old, new);
+            sub_opt_val(sample, old, new);
             sub_val(comparator, old, new);
             sub_val(value, old, new);
             sub_opt_val(predicate, old, new);

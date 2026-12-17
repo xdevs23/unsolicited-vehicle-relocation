@@ -155,6 +155,10 @@ const ENABLED_FEATURE_PAIRS: &[(SupportedFeatureMask, GpuFeatureFlags)] = &[
         SupportedFeatureMask::SAMPLER_MIRROR_CLAMP_TO_EDGE,
         GpuFeatureFlags::SAMPLER_MIRROR_CLAMP_TO_EDGE,
     ),
+    (
+        SupportedFeatureMask::SHADER_STORAGE_IMAGE_MULTISAMPLE,
+        GpuFeatureFlags::STORAGE_IMAGE_MULTISAMPLE,
+    ),
 ];
 
 fn map_enabled_feature_flags(enabled: SupportedFeatureMask) -> GpuFeatureFlags {

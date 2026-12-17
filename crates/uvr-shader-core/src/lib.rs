@@ -11,8 +11,9 @@ pub mod target;
 
 pub use error::{ContainerErrorKind, DecodeErrorKind, EmissionErrorKind, IrErrorKind, ShaderError};
 pub use ir::{
-    AtomicOp, BinaryOp, BlockId, BuiltInKind, ComparePredicate, ImageOffset, ImageSampleLod,
-    IrBlock, IrInst, IrModule, IrOp, IrType, MemoryScope, ScalarType, SubgroupOp, UnaryOp, ValueId,
+    AtomicOp, BinaryOp, BlockId, BuiltInKind, ComparePredicate, ImageConstOffset, ImageDim,
+    ImageOffset, ImageSampleLod, IrBlock, IrInst, IrModule, IrOp, IrType, MemoryScope, ScalarType,
+    SubgroupOp, UnaryOp, ValueId,
 };
 pub use stage::{
     BindingCount, InterpolationMode, RegisterContract, ResourceBinding, ResourceKind, ShaderStage,

@@ -15,6 +15,7 @@ bitflags! {
         const FLOAT64 = 1 << 3;
         const INT64 = 1 << 4;
         const STORAGE_IMAGE_FORMATLESS = 1 << 5;
+        const STORAGE_IMAGE_MULTISAMPLE = 1 << 6;
     }
 }
 
@@ -56,6 +57,10 @@ impl LoweringTarget {
             (
                 GpuFeatureFlags::STORAGE_IMAGE_FORMATLESS,
                 LoweringFeatureFlags::STORAGE_IMAGE_FORMATLESS,
+            ),
+            (
+                GpuFeatureFlags::STORAGE_IMAGE_MULTISAMPLE,
+                LoweringFeatureFlags::STORAGE_IMAGE_MULTISAMPLE,
             ),
         ];
         for (gpu_flag, lowering_flag) in pairs {
@@ -104,5 +109,11 @@ impl LoweringTarget {
     #[must_use]
     pub const fn supports_int64(&self) -> bool {
         self.features.contains(LoweringFeatureFlags::INT64)
+    }
+
+    #[must_use]
+    pub const fn supports_storage_image_multisample(&self) -> bool {
+        self.features
+            .contains(LoweringFeatureFlags::STORAGE_IMAGE_MULTISAMPLE)
     }
 }

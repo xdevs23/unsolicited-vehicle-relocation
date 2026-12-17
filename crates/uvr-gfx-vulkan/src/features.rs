@@ -106,6 +106,7 @@ fn select_core_feature_mask(sup: SupportedFeatureMask, enable_v13: bool) -> Supp
             SupportedFeatureMask::SHADER_STORAGE_IMAGE_WRITE_WITHOUT_FORMAT,
             true,
         ),
+        (SupportedFeatureMask::SHADER_STORAGE_IMAGE_MULTISAMPLE, true),
     ];
     for (flag, gate) in base_pairs {
         if gate && sup.contains(flag) {
@@ -156,6 +157,9 @@ fn enable_core_features(sup: SupportedFeatureMask, enable_v13: bool) -> EnabledC
         )
         .shader_storage_image_write_without_format(
             enabled.contains(SupportedFeatureMask::SHADER_STORAGE_IMAGE_WRITE_WITHOUT_FORMAT),
+        )
+        .shader_storage_image_multisample(
+            enabled.contains(SupportedFeatureMask::SHADER_STORAGE_IMAGE_MULTISAMPLE),
         );
 
     let vk11 = vk::PhysicalDeviceVulkan11Features::default().storage_buffer16_bit_access(

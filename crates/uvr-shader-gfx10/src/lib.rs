@@ -14,6 +14,7 @@ mod lift_bindings;
 mod lift_eval;
 mod lift_exp;
 mod lift_image;
+mod lift_image_sample;
 mod lift_lanes;
 mod lift_mem;
 mod lift_scalar;
@@ -40,6 +41,8 @@ mod tests_console_ops;
 mod tests_decode;
 #[cfg(test)]
 mod tests_descriptor_track;
+#[cfg(test)]
+mod tests_image_dim;
 #[cfg(test)]
 mod tests_ops_extended;
 #[cfg(test)]

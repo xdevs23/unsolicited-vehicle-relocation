@@ -3,7 +3,7 @@
 use rspirv::dr::{Builder, Operand};
 use spirv::{BuiltIn, Decoration, Dim, ImageFormat, StorageClass, Word};
 use uvr_shader_core::{
-    BuiltInKind, EmissionErrorKind, InterpolationMode, IrModule, IrType, ResourceBinding,
+    BuiltInKind, EmissionErrorKind, ImageDim, InterpolationMode, IrModule, IrType, ResourceBinding,
     ResourceKind, ScalarType, ShaderError, ShaderStage,
 };
 
@@ -12,11 +12,16 @@ use crate::policy_scan::TextureUsage;
 use crate::resources::{InterfaceVar, Resources, SampledTextureVar, StorageTextureVar};
 use crate::types::TypeCache;
 
-const fn dim_from_lanes(lanes: u8) -> Dim {
-    match lanes {
-        1 => Dim::Dim1D,
-        3 => Dim::Dim3D,
-        _ => Dim::Dim2D,
+const fn spirv_image_dim(dim: ImageDim) -> (Dim, u32, u32) {
+    match dim {
+        ImageDim::D1 => (Dim::Dim1D, 0, 0),
+        ImageDim::D2 => (Dim::Dim2D, 0, 0),
+        ImageDim::D3 => (Dim::Dim3D, 0, 0),
+        ImageDim::Cube => (Dim::DimCube, 0, 0),
+        ImageDim::D1Array => (Dim::Dim1D, 1, 0),
+        ImageDim::D2Array => (Dim::Dim2D, 1, 0),
+        ImageDim::D2Msaa => (Dim::Dim2D, 0, 1),
+        ImageDim::D2MsaaArray => (Dim::Dim2D, 1, 1),
     }
 }
 
@@ -169,10 +174,19 @@ fn declare_sampled_texture(
     tex: TextureUsage,
     interface_vars: &mut Vec<Word>,
 ) -> SampledTextureVar {
-    let dim = dim_from_lanes(tex.dim_lanes);
+    let (dim, arrayed, ms) = spirv_image_dim(tex.dim);
     let sampled_ty = types.scalar_ty(builder, tex.sampled_scalar);
     let depth = if tex.uses_dref { 2 } else { 0 };
-    let image_ty = builder.type_image(sampled_ty, dim, depth, 0, 0, 1, ImageFormat::Unknown, None);
+    let image_ty = builder.type_image(
+        sampled_ty,
+        dim,
+        depth,
+        arrayed,
+        ms,
+        1,
+        ImageFormat::Unknown,
+        None,
+    );
     let sampled_image_ty = builder.type_sampled_image(image_ty);
     let ptr_ty = types.pointer_ty(builder, StorageClass::UniformConstant, image_ty);
     let var = builder.variable(ptr_ty, None, StorageClass::UniformConstant, None);
@@ -191,7 +205,7 @@ fn declare_sampled_texture(
         var,
         image_ty,
         sampled_image_ty,
-        dim_lanes: tex.dim_lanes,
+        dim: tex.dim,
         sampled_scalar: tex.sampled_scalar,
     }
 }
@@ -204,7 +218,7 @@ fn declare_storage_texture(
     formatless: bool,
     interface_vars: &mut Vec<Word>,
 ) -> StorageTextureVar {
-    let dim = dim_from_lanes(tex.dim_lanes);
+    let (dim, arrayed, ms) = spirv_image_dim(tex.dim);
     let scalar = if tex.is_atomic {
         ScalarType::U32
     } else {
@@ -218,7 +232,7 @@ fn declare_storage_texture(
     } else {
         storage_image_format(scalar)
     };
-    let image_ty = builder.type_image(sampled_ty, dim, 0, 0, 0, 2, format, None);
+    let image_ty = builder.type_image(sampled_ty, dim, 0, arrayed, ms, 2, format, None);
     let ptr_ty = types.pointer_ty(builder, StorageClass::UniformConstant, image_ty);
     let var = builder.variable(ptr_ty, None, StorageClass::UniformConstant, None);
     builder.decorate(
@@ -235,7 +249,7 @@ fn declare_storage_texture(
     StorageTextureVar {
         var,
         image_ty,
-        dim_lanes: tex.dim_lanes,
+        dim: tex.dim,
         sampled_scalar: scalar,
     }
 }

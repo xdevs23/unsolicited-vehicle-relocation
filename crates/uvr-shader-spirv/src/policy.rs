@@ -61,6 +61,12 @@ impl LoweringPlan {
         self.active_features
             .contains(LoweringFeatureFlags::STORAGE_IMAGE_FORMATLESS)
     }
+
+    #[must_use]
+    pub const fn use_storage_image_multisample(&self) -> bool {
+        self.active_features
+            .contains(LoweringFeatureFlags::STORAGE_IMAGE_MULTISAMPLE)
+    }
 }
 
 struct WavePlan {
@@ -242,6 +248,16 @@ pub fn plan_lowering(
         return Err(ShaderError::EmissionFailed {
             stage,
             reason: EmissionErrorKind::UnsupportedPrecision,
+        });
+    }
+    if usage
+        .feature_needs
+        .contains(LoweringFeatureFlags::STORAGE_IMAGE_MULTISAMPLE)
+        && !target.supports_storage_image_multisample()
+    {
+        return Err(ShaderError::EmissionFailed {
+            stage,
+            reason: EmissionErrorKind::UnsupportedOperation,
         });
     }
 

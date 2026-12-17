@@ -3,12 +3,12 @@
 use rspirv::dr::Operand;
 use spirv::{ImageOperands, Word};
 use uvr_shader_core::{
-    EmissionErrorKind, ImageOffset, ImageSampleLod, IrType, ScalarType, ShaderError, ShaderStage,
-    ValueId,
+    EmissionErrorKind, ImageConstOffset, ImageDim, ImageOffset, ImageSampleLod, IrType, ScalarType,
+    ShaderError, ShaderStage, ValueId,
 };
 
 use crate::emit_ops::Emitter;
-use crate::resources::{SampledTextureVar, StorageTextureVar};
+use crate::resources::SampledTextureVar;
 use crate::types::EmittedValue;
 
 enum ResolvedSampleLod {
@@ -34,7 +34,7 @@ pub struct ImageSampleArgs {
     pub coords: ValueId,
     pub lod: ImageSampleLod,
     pub dref: Option<ValueId>,
-    pub const_offset: Option<[i32; 2]>,
+    pub const_offset: Option<ImageConstOffset>,
     pub result_type: IrType,
 }
 
@@ -103,31 +103,53 @@ impl Emitter<'_> {
         }
     }
 
+    fn const_i32_word(&mut self, value: i32) -> Word {
+        self.types.const_scalar(
+            &mut self.builder,
+            ScalarType::I32,
+            u64::from(u32::from_ne_bytes(value.to_ne_bytes())),
+        )
+    }
+
     fn build_const_offset(
         &mut self,
-        dim_lanes: u8,
-        const_offset: Option<[i32; 2]>,
+        dim: ImageDim,
+        const_offset: Option<ImageConstOffset>,
     ) -> Result<Option<Word>, ShaderError> {
-        let Some([ox, oy]) = const_offset else {
+        let Some(offset) = const_offset else {
             return Ok(None);
         };
-        if dim_lanes != 2 || !(-8..=7).contains(&ox) || !(-8..=7).contains(&oy) {
-            return Err(self.err(EmissionErrorKind::UnsupportedOperation));
+        match (dim, offset) {
+            (ImageDim::D1 | ImageDim::D1Array, ImageConstOffset::D1(ox))
+                if (-8..=7).contains(&ox) =>
+            {
+                Ok(Some(self.const_i32_word(ox)))
+            }
+            (ImageDim::D2 | ImageDim::D2Array, ImageConstOffset::D2([ox, oy]))
+                if (-8..=7).contains(&ox) && (-8..=7).contains(&oy) =>
+            {
+                let cx = self.const_i32_word(ox);
+                let cy = self.const_i32_word(oy);
+                let ivec2_ty = self
+                    .types
+                    .vector_ty(&mut self.builder, 2, ScalarType::I32)?;
+                Ok(Some(self.builder.constant_composite(ivec2_ty, [cx, cy])))
+            }
+            (ImageDim::D3, ImageConstOffset::D3([ox, oy, oz]))
+                if (-8..=7).contains(&ox) && (-8..=7).contains(&oy) && (-8..=7).contains(&oz) =>
+            {
+                let cx = self.const_i32_word(ox);
+                let cy = self.const_i32_word(oy);
+                let cz = self.const_i32_word(oz);
+                let ivec3_ty = self
+                    .types
+                    .vector_ty(&mut self.builder, 3, ScalarType::I32)?;
+                Ok(Some(
+                    self.builder.constant_composite(ivec3_ty, [cx, cy, cz]),
+                ))
+            }
+            _ => Err(self.err(EmissionErrorKind::UnsupportedOperation)),
         }
-        let cx = self.types.const_scalar(
-            &mut self.builder,
-            ScalarType::I32,
-            u64::from(u32::from_ne_bytes(ox.to_ne_bytes())),
-        );
-        let cy = self.types.const_scalar(
-            &mut self.builder,
-            ScalarType::I32,
-            u64::from(u32::from_ne_bytes(oy.to_ne_bytes())),
-        );
-        let ivec2_ty = self
-            .types
-            .vector_ty(&mut self.builder, 2, ScalarType::I32)?;
-        Ok(Some(self.builder.constant_composite(ivec2_ty, [cx, cy])))
     }
 
     fn load_sampled_image(
@@ -252,14 +274,32 @@ impl Emitter<'_> {
     ) -> Result<EmittedValue, ShaderError> {
         let (sampled_img, tex) =
             self.load_sampled_image(args.texture_binding, args.sampler_binding)?;
-        let off_const = self.build_const_offset(tex.dim_lanes, args.const_offset)?;
+        if tex.dim.is_msaa() {
+            return Err(self.err(EmissionErrorKind::UnsupportedOperation));
+        }
+        let off_const = self.build_const_offset(tex.dim, args.const_offset)?;
         let (_, coord_v) = self.lookup(args.coords)?;
         let resolved_lod = match args.lod {
             ImageSampleLod::Implicit => ResolvedSampleLod::Implicit,
             ImageSampleLod::Explicit(l) => ResolvedSampleLod::Explicit(self.lookup(l)?.1),
             ImageSampleLod::Bias(b) => ResolvedSampleLod::Bias(self.lookup(b)?.1),
             ImageSampleLod::Grad { dx, dy } => {
-                ResolvedSampleLod::Grad(self.lookup(dx)?.1, self.lookup(dy)?.1)
+                let (horiz_ty, horiz_val) = self.lookup(dx)?;
+                let (vert_ty, vert_val) = self.lookup(dy)?;
+                let expected = tex.dim.grad_lanes();
+                let float_lanes = |ty: IrType| match ty {
+                    IrType::Scalar(ScalarType::F16 | ScalarType::F32 | ScalarType::F64) => Some(1),
+                    IrType::Vector {
+                        lanes,
+                        scalar: ScalarType::F16 | ScalarType::F32 | ScalarType::F64,
+                    } => Some(lanes),
+                    _ => None,
+                };
+                if float_lanes(horiz_ty) != Some(expected) || float_lanes(vert_ty) != Some(expected)
+                {
+                    return Err(self.err(EmissionErrorKind::UnsupportedOperation));
+                }
+                ResolvedSampleLod::Grad(horiz_val, vert_val)
             }
         };
         let dref_v = match args.dref {
@@ -324,14 +364,17 @@ impl Emitter<'_> {
     ) -> Result<EmittedValue, ShaderError> {
         let (sampled_img, tex) =
             self.load_sampled_image(args.texture_binding, args.sampler_binding)?;
-        if tex.dim_lanes != 2 {
+        if !matches!(tex.dim, ImageDim::D2 | ImageDim::D2Array | ImageDim::Cube) {
+            return Err(self.err(EmissionErrorKind::UnsupportedOperation));
+        }
+        if tex.dim == ImageDim::Cube && !matches!(args.offset, ImageOffset::None) {
             return Err(self.err(EmissionErrorKind::UnsupportedOperation));
         }
         let (off_mask, off_val) = match args.offset {
             ImageOffset::None => (None, None),
             ImageOffset::Const(c) => (
                 Some(ImageOperands::CONST_OFFSET),
-                self.build_const_offset(tex.dim_lanes, Some(c))?
+                self.build_const_offset(tex.dim, Some(ImageConstOffset::D2(c)))?
                     .map(EmittedValue::Single),
             ),
             ImageOffset::Dynamic(id) => (Some(ImageOperands::OFFSET), Some(self.lookup(id)?.1)),
@@ -387,111 +430,5 @@ impl Emitter<'_> {
         } else {
             Ok(EmittedValue::Single(lo))
         }
-    }
-
-    pub fn emit_image_load(
-        &mut self,
-        texture_binding: u32,
-        coords: ValueId,
-        result_type: IrType,
-    ) -> Result<EmittedValue, ShaderError> {
-        let sampled = self
-            .resources
-            .sampled_textures
-            .get(&texture_binding)
-            .copied();
-        let storage = self
-            .resources
-            .storage_textures
-            .get(&texture_binding)
-            .copied();
-        let sampled_scalar = match (sampled, storage) {
-            (Some(s), _) => s.sampled_scalar,
-            (None, Some(st)) => st.sampled_scalar,
-            (None, None) => {
-                return Err(self.err(EmissionErrorKind::InvalidBindingIndex {
-                    binding_index: texture_binding,
-                }));
-            }
-        };
-        let (_, coord_v) = self.lookup(coords)?;
-        let vec4_ty = self.types.vector_ty(&mut self.builder, 4, sampled_scalar)?;
-        self.emit_lane_1(coord_v, |this, c| {
-            let raw = if let Some(SampledTextureVar { var, image_ty, .. }) = sampled {
-                let img = this
-                    .builder
-                    .load(image_ty, None, var, None, [])
-                    .map_err(|_| this.err(EmissionErrorKind::BuilderFailed))?;
-                let zero = this.types.const_u32(&mut this.builder, 0);
-                this.builder
-                    .image_fetch(
-                        vec4_ty,
-                        None,
-                        img,
-                        c,
-                        Some(ImageOperands::LOD),
-                        [Operand::IdRef(zero)],
-                    )
-                    .map_err(|_| this.err(EmissionErrorKind::BuilderFailed))?
-            } else if let Some(StorageTextureVar { var, image_ty, .. }) = storage {
-                let img = this
-                    .builder
-                    .load(image_ty, None, var, None, [])
-                    .map_err(|_| this.err(EmissionErrorKind::BuilderFailed))?;
-                this.builder
-                    .image_read(vec4_ty, None, img, c, None, [])
-                    .map_err(|_| this.err(EmissionErrorKind::BuilderFailed))?
-            } else {
-                return Err(this.err(EmissionErrorKind::InvalidBindingIndex {
-                    binding_index: texture_binding,
-                }));
-            };
-            this.adapt_image_result(sampled_scalar, result_type, raw)
-        })
-    }
-
-    pub fn emit_image_store(
-        &mut self,
-        texture_binding: u32,
-        coords: ValueId,
-        value: ValueId,
-        predicate: Option<ValueId>,
-    ) -> Result<(), ShaderError> {
-        let Some(&StorageTextureVar { var, image_ty, .. }) =
-            self.resources.storage_textures.get(&texture_binding)
-        else {
-            return Err(self.err(EmissionErrorKind::InvalidBindingIndex {
-                binding_index: texture_binding,
-            }));
-        };
-        let (_, coord_v) = self.lookup(coords)?;
-        let (_, val_v) = self.lookup(value)?;
-        let pred_v = match predicate {
-            Some(p) => Some(self.lookup(p)?.1),
-            None => None,
-        };
-        let dual =
-            coord_v.is_dual() || val_v.is_dual() || pred_v.is_some_and(EmittedValue::is_dual);
-        self.emit_predicated(pred_v.map(EmittedValue::lo), |this| {
-            let img = this
-                .builder
-                .load(image_ty, None, var, None, [])
-                .map_err(|_| this.err(EmissionErrorKind::BuilderFailed))?;
-            this.builder
-                .image_write(img, coord_v.lo(), val_v.lo(), None, [])
-                .map_err(|_| this.err(EmissionErrorKind::BuilderFailed))
-        })?;
-        if dual {
-            self.emit_predicated(pred_v.map(EmittedValue::hi), |this| {
-                let img = this
-                    .builder
-                    .load(image_ty, None, var, None, [])
-                    .map_err(|_| this.err(EmissionErrorKind::BuilderFailed))?;
-                this.builder
-                    .image_write(img, coord_v.hi(), val_v.hi(), None, [])
-                    .map_err(|_| this.err(EmissionErrorKind::BuilderFailed))
-            })?;
-        }
-        Ok(())
     }
 }

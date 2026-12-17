@@ -240,6 +240,10 @@ fn collect_vk10_feature_mask(core: &vk::PhysicalDeviceFeatures) -> SupportedFeat
             core.shader_storage_image_write_without_format == vk::TRUE,
             SupportedFeatureMask::SHADER_STORAGE_IMAGE_WRITE_WITHOUT_FORMAT,
         ),
+        (
+            core.shader_storage_image_multisample == vk::TRUE,
+            SupportedFeatureMask::SHADER_STORAGE_IMAGE_MULTISAMPLE,
+        ),
     ];
     for (condition, flag) in entries {
         if condition {

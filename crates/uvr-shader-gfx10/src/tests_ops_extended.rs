@@ -2,9 +2,9 @@
 
 use uvr_registry_core::LayerStore;
 use uvr_shader_core::{
-    AtomicOp, BinaryOp, BindingCount, ComparePredicate, DecodedContainer, ImageOffset,
-    ImageSampleLod, IrModule, IrOp, IrType, IsaLifterSlot, RegisterContract, ResourceBinding,
-    ResourceKind, ScalarType, ShaderError, ShaderStage, UnaryOp, WaveSize,
+    AtomicOp, BinaryOp, BindingCount, ComparePredicate, DecodedContainer, ImageConstOffset,
+    ImageDim, ImageOffset, ImageSampleLod, IrModule, IrOp, IrType, IsaLifterSlot, RegisterContract,
+    ResourceBinding, ResourceKind, ScalarType, ShaderError, ShaderStage, UnaryOp, WaveSize,
 };
 
 use crate::register;
@@ -144,7 +144,7 @@ fn lifts_mimg_gather4_sample_dref_grad_bias_and_const_offset_without_dropping_se
         IrOp::ImageSample {
             lod: ImageSampleLod::Explicit(_),
             dref: None,
-            const_offset: Some([1, -2]),
+            const_offset: Some(ImageConstOffset::D2([1, -2])),
             ..
         }
     )));
@@ -323,7 +323,7 @@ fn lifts_mimg_dynamic_gather_offset_and_image_get_resinfo() {
                 i.op,
                 IrOp::ImageQuerySize {
                     texture_binding: 0,
-                    dim_lanes: 2,
+                    dim: ImageDim::D2,
                     ..
                 }
             )
@@ -332,7 +332,7 @@ fn lifts_mimg_dynamic_gather_offset_and_image_get_resinfo() {
         i.op,
         IrOp::ImageQuerySize {
             texture_binding: 0,
-            dim_lanes: 3,
+            dim: ImageDim::D3,
             ..
         }
     )));

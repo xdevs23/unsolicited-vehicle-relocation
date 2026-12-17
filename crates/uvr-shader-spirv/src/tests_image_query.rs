@@ -3,8 +3,8 @@
 use rspirv::dr::Operand;
 use spirv::{Capability, Op};
 use uvr_shader_core::{
-    BinaryOp, BlockId, ImageOffset, IrBlock, IrModule, IrOp, IrType, ResourceKind, ScalarType,
-    ShaderStage, SubgroupOp, ValueId, WaveSize,
+    BinaryOp, BlockId, ImageDim, ImageOffset, IrBlock, IrModule, IrOp, IrType, ResourceKind,
+    ScalarType, ShaderStage, SubgroupOp, ValueId, WaveSize,
 };
 
 use crate::tests::{decode_spirv_module, emit_via_registry, target_wave32_max, val, void_op};
@@ -17,22 +17,17 @@ fn has_capability(words: &[u32], cap: Capability) -> bool {
         .any(|inst| inst.operands.first() == Some(&Operand::Capability(cap)))
 }
 
+fn vec_ty(lanes: u8, scalar: ScalarType) -> IrType {
+    IrType::Vector { lanes, scalar }
+}
+
 fn build_dynamic_gather_module() -> IrModule {
     let i32_t = IrType::Scalar(ScalarType::I32);
     let u32_t = IrType::Scalar(ScalarType::U32);
     let f32_t = IrType::Scalar(ScalarType::F32);
-    let uv_t = IrType::Vector {
-        lanes: 2,
-        scalar: ScalarType::F32,
-    };
-    let ivec2_t = IrType::Vector {
-        lanes: 2,
-        scalar: ScalarType::I32,
-    };
-    let vec4_t = IrType::Vector {
-        lanes: 4,
-        scalar: ScalarType::F32,
-    };
+    let uv_t = vec_ty(2, ScalarType::F32);
+    let ivec2_t = vec_ty(2, ScalarType::I32);
+    let vec4_t = vec_ty(4, ScalarType::F32);
     IrModule {
         stage: ShaderStage::Compute,
         hw_stage: ShaderStage::Compute,
@@ -95,6 +90,7 @@ fn build_dynamic_gather_module() -> IrModule {
                     IrOp::ImageGather {
                         texture_binding: 0,
                         sampler_binding: 0,
+                        dim: ImageDim::D2,
                         coords: ValueId(7),
                         component: 1,
                         dref: None,
@@ -107,6 +103,7 @@ fn build_dynamic_gather_module() -> IrModule {
                     IrOp::ImageGather {
                         texture_binding: 0,
                         sampler_binding: 0,
+                        dim: ImageDim::D2,
                         coords: ValueId(7),
                         component: 0,
                         dref: Some(ValueId(6)),
@@ -160,8 +157,8 @@ fn emits_valid_spirv_for_image_query_size_on_sampled_1d_2d_3d_and_storage() {
                     uvec4_t,
                     IrOp::ImageQuerySize {
                         texture_binding: 0,
+                        dim: ImageDim::D1,
                         lod: ValueId(0),
-                        dim_lanes: 1,
                     },
                 ),
                 val(
@@ -169,8 +166,8 @@ fn emits_valid_spirv_for_image_query_size_on_sampled_1d_2d_3d_and_storage() {
                     uvec4_t,
                     IrOp::ImageQuerySize {
                         texture_binding: 1,
+                        dim: ImageDim::D2,
                         lod: ValueId(0),
-                        dim_lanes: 2,
                     },
                 ),
                 val(
@@ -178,8 +175,8 @@ fn emits_valid_spirv_for_image_query_size_on_sampled_1d_2d_3d_and_storage() {
                     uvec4_t,
                     IrOp::ImageQuerySize {
                         texture_binding: 2,
+                        dim: ImageDim::D3,
                         lod: ValueId(0),
-                        dim_lanes: 3,
                     },
                 ),
                 val(
@@ -187,8 +184,8 @@ fn emits_valid_spirv_for_image_query_size_on_sampled_1d_2d_3d_and_storage() {
                     uvec4_t,
                     IrOp::ImageQuerySize {
                         texture_binding: 3,
+                        dim: ImageDim::D2,
                         lod: ValueId(0),
-                        dim_lanes: 2,
                     },
                 ),
                 void_op(IrOp::Return),

@@ -6,8 +6,8 @@ use rspirv::dr::{Builder, Operand};
 use spirv::{Capability, Decoration, ExecutionMode, ExecutionModel, StorageClass, Word};
 use uvr_gfx_core::SubgroupOperationFlags;
 use uvr_shader_core::{
-    BuiltInKind, EmissionErrorKind, IrModule, IrType, ResourceBinding, ResourceKind, ScalarType,
-    ShaderError, ShaderStage,
+    BuiltInKind, EmissionErrorKind, ImageDim, IrModule, IrType, ResourceBinding, ResourceKind,
+    ScalarType, ShaderError, ShaderStage,
 };
 
 use crate::policy::{LoweringPlan, WaveLowering};
@@ -26,7 +26,7 @@ pub struct SampledTextureVar {
     pub var: Word,
     pub image_ty: Word,
     pub sampled_image_ty: Word,
-    pub dim_lanes: u8,
+    pub dim: ImageDim,
     pub sampled_scalar: ScalarType,
 }
 
@@ -34,7 +34,7 @@ pub struct SampledTextureVar {
 pub struct StorageTextureVar {
     pub var: Word,
     pub image_ty: Word,
-    pub dim_lanes: u8,
+    pub dim: ImageDim,
     pub sampled_scalar: ScalarType,
 }
 
@@ -116,35 +116,40 @@ pub fn emit_capabilities_and_extensions(
         builder.capability(Capability::GroupNonUniformQuad);
     }
 
+    emit_image_capabilities(builder, module, plan);
+}
+
+fn emit_image_capabilities(builder: &mut Builder, module: &IrModule, plan: &LoweringPlan) {
     let mut need_sampled_1d = plan
         .usage
         .sampled_textures
         .values()
-        .any(|tex| tex.dim_lanes == 1);
+        .any(|tex| tex.dim.is_1d());
     let mut need_image_1d = plan
         .usage
         .storage_textures
         .values()
-        .any(|tex| tex.dim_lanes == 1);
+        .any(|tex| tex.dim.is_1d());
+    let mut need_image_ms_array = plan
+        .usage
+        .storage_textures
+        .values()
+        .any(|tex| tex.dim == ImageDim::D2MsaaArray);
     for (&binding_idx, tex) in &plan.usage.loaded_textures {
-        if tex.dim_lanes != 1
-            || plan.usage.sampled_textures.contains_key(&binding_idx)
+        if plan.usage.sampled_textures.contains_key(&binding_idx)
             || plan.usage.storage_textures.contains_key(&binding_idx)
         {
             continue;
         }
-        let has_sampled = module
-            .bindings
-            .iter()
-            .any(|b| b.binding == binding_idx && b.kind == ResourceKind::SampledTexture);
-        if has_sampled {
-            need_sampled_1d = true;
-        } else if module
-            .bindings
-            .iter()
-            .any(|b| b.binding == binding_idx && b.kind == ResourceKind::StorageTexture)
-        {
-            need_image_1d = true;
+        match crate::policy_scan::resolve_loaded_texture_binding(&module.bindings, binding_idx) {
+            Some(b) if b.kind == ResourceKind::SampledTexture => {
+                need_sampled_1d |= tex.dim.is_1d();
+            }
+            Some(_) => {
+                need_image_1d |= tex.dim.is_1d();
+                need_image_ms_array |= tex.dim == ImageDim::D2MsaaArray;
+            }
+            None => {}
         }
     }
     if need_sampled_1d {
@@ -152,6 +157,12 @@ pub fn emit_capabilities_and_extensions(
     }
     if need_image_1d {
         builder.capability(Capability::Image1D);
+    }
+    if plan.use_storage_image_multisample() {
+        builder.capability(Capability::StorageImageMultisample);
+        if need_image_ms_array {
+            builder.capability(Capability::ImageMSArray);
+        }
     }
     if plan.usage.image_caps.dynamic_gather_offset {
         builder.capability(Capability::ImageGatherExtended);

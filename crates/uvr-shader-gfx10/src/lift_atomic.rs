@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: MIT
 
-use uvr_shader_core::{AtomicOp, BlockId, IrOp, IrType, ScalarType, ShaderError, ValueId};
+use uvr_shader_core::{
+    AtomicOp, BlockId, ImageDim, IrOp, IrType, ScalarType, ShaderError, ValueId,
+};
 
 use crate::decoder::Gfx10InstKind;
 use crate::lift::LiftContext;
-use crate::lift_image::{MimgArgs, build_coord_vector};
+use crate::lift_image::{MimgArgs, build_coord_and_sample};
 use crate::lift_mem::{
     BufferArgs, DsArgs, FlatArgs, add_byte_stride, compute_buffer_offset, lift_ds, lift_flat,
 };
@@ -182,7 +184,7 @@ pub fn lift_mimg_atomic(
     block: BlockId,
     args: &MimgArgs<'_>,
     texture_binding: u32,
-    coord_lanes: u8,
+    dim: ImageDim,
     pc: usize,
 ) -> Result<(), ShaderError> {
     let predicate = ctx.active_lane_predicate(block);
@@ -193,7 +195,7 @@ pub fn lift_mimg_atomic(
                 offset: pc,
             });
         }
-        let coords = build_coord_vector(ctx, block, args.vaddrs, 0, coord_lanes, ScalarType::U32);
+        let (coords, sample) = build_coord_and_sample(ctx, block, args.vaddrs, dim);
         let value = ctx.ssa.read_reg(RegKey::Vgpr(args.vdata), block);
         let comparator = ctx
             .ssa
@@ -203,7 +205,9 @@ pub fn lift_mimg_atomic(
             IrType::Scalar(ScalarType::U32),
             IrOp::ImageAtomicCompareExchange {
                 texture_binding,
+                dim,
                 coords,
+                sample,
                 comparator,
                 value,
                 predicate,
@@ -216,7 +220,7 @@ pub fn lift_mimg_atomic(
                 offset: pc,
             });
         }
-        let coords = build_coord_vector(ctx, block, args.vaddrs, 0, coord_lanes, ScalarType::U32);
+        let (coords, sample) = build_coord_and_sample(ctx, block, args.vaddrs, dim);
         let value = ctx.ssa.read_reg(RegKey::Vgpr(args.vdata), block);
         ctx.ssa.emit(
             block,
@@ -224,7 +228,9 @@ pub fn lift_mimg_atomic(
             IrOp::ImageAtomic {
                 op: atomic_op,
                 texture_binding,
+                dim,
                 coords,
+                sample,
                 value,
                 predicate,
             },

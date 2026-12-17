@@ -401,3 +401,48 @@ fn exposes_storage_image_formatless_only_when_both_read_and_write_are_supported(
         assert!(!partial_flags.contains(GpuFeatureFlags::STORAGE_IMAGE_FORMATLESS));
     }
 }
+
+#[test]
+fn exposes_storage_image_multisample_only_when_supported() {
+    let supported = resolve_device_plan(
+        InstanceExtensionSet::empty(),
+        DeviceExtensionSet::empty(),
+        SupportedFeatureMask::SHADER_STORAGE_IMAGE_MULTISAMPLE,
+        VK_API_1_2,
+        false,
+    );
+    assert_eq!(
+        supported.core_features.shader_storage_image_multisample,
+        ash::vk::TRUE
+    );
+    let supported_flags = assemble_feature_flags(
+        InstanceExtensionSet::empty(),
+        &supported,
+        ExtendedPropertyFlags::empty(),
+        false,
+        &[],
+        &[],
+    );
+    assert!(supported_flags.contains(GpuFeatureFlags::STORAGE_IMAGE_MULTISAMPLE));
+
+    let unsupported = resolve_device_plan(
+        InstanceExtensionSet::empty(),
+        DeviceExtensionSet::empty(),
+        SupportedFeatureMask::empty(),
+        VK_API_1_2,
+        false,
+    );
+    assert_eq!(
+        unsupported.core_features.shader_storage_image_multisample,
+        ash::vk::FALSE
+    );
+    let unsupported_flags = assemble_feature_flags(
+        InstanceExtensionSet::empty(),
+        &unsupported,
+        ExtendedPropertyFlags::empty(),
+        false,
+        &[],
+        &[],
+    );
+    assert!(!unsupported_flags.contains(GpuFeatureFlags::STORAGE_IMAGE_MULTISAMPLE));
+}

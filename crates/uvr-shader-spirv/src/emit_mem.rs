@@ -377,9 +377,11 @@ impl Emitter<'_> {
             IrOp::ImageStore {
                 texture_binding,
                 coords,
+                sample,
                 value,
                 predicate,
-            } => self.emit_image_store(*texture_binding, *coords, *value, *predicate)?,
+                ..
+            } => self.emit_image_store(*texture_binding, *coords, *sample, *value, *predicate)?,
             IrOp::SharedStore {
                 byte_offset,
                 value,

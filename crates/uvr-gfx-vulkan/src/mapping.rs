@@ -200,6 +200,7 @@ bitflags! {
         const NULL_DESCRIPTOR = 1 << 50;
         const SHADER_STORAGE_IMAGE_READ_WITHOUT_FORMAT = 1 << 51;
         const SHADER_STORAGE_IMAGE_WRITE_WITHOUT_FORMAT = 1 << 52;
+        const SHADER_STORAGE_IMAGE_MULTISAMPLE = 1 << 53;
     }
 }
 

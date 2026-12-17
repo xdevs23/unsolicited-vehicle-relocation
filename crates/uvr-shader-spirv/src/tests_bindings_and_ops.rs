@@ -3,28 +3,23 @@
 use rspirv::dr::Operand;
 use spirv::{Decoration, Op};
 use uvr_shader_core::{
-    AtomicOp, BinaryOp, BlockId, ImageOffset, ImageSampleLod, IrBlock, IrModule, IrOp, IrType,
-    ResourceKind, ScalarType, ShaderStage, SubgroupOp, UnaryOp, ValueId, WaveSize,
+    AtomicOp, BinaryOp, BlockId, ImageDim, ImageOffset, ImageSampleLod, IrBlock, IrModule, IrOp,
+    IrType, ResourceKind, ScalarType, ShaderStage, SubgroupOp, UnaryOp, ValueId, WaveSize,
 };
 
 use crate::tests::{decode_spirv_module, emit_via_registry, target_wave32_max, val, void_op};
 use crate::tests_compute_audit::{collect_body_ops, fixed_binding, validate_spirv};
 
+fn vec_ty(lanes: u8, scalar: ScalarType) -> IrType {
+    IrType::Vector { lanes, scalar }
+}
+
 fn build_binding_zero_compute_module() -> IrModule {
     let u32_t = IrType::Scalar(ScalarType::U32);
     let f32_t = IrType::Scalar(ScalarType::F32);
-    let uv_ty = IrType::Vector {
-        lanes: 2,
-        scalar: ScalarType::F32,
-    };
-    let icoord_ty = IrType::Vector {
-        lanes: 2,
-        scalar: ScalarType::U32,
-    };
-    let texel_ty = IrType::Vector {
-        lanes: 4,
-        scalar: ScalarType::F32,
-    };
+    let uv_ty = vec_ty(2, ScalarType::F32);
+    let icoord_ty = vec_ty(2, ScalarType::U32);
+    let texel_ty = vec_ty(4, ScalarType::F32);
     IrModule {
         stage: ShaderStage::Compute,
         hw_stage: ShaderStage::Compute,
@@ -70,6 +65,7 @@ fn build_binding_zero_compute_module() -> IrModule {
                     IrOp::ImageSample {
                         texture_binding: 0,
                         sampler_binding: 0,
+                        dim: ImageDim::D2,
                         coords: ValueId(3),
                         lod: ImageSampleLod::Implicit,
                         dref: None,
@@ -81,7 +77,9 @@ fn build_binding_zero_compute_module() -> IrModule {
                     texel_ty,
                     IrOp::ImageLoad {
                         texture_binding: 0,
+                        dim: ImageDim::D2,
                         coords: ValueId(4),
+                        sample: None,
                     },
                 ),
                 val(
@@ -95,7 +93,9 @@ fn build_binding_zero_compute_module() -> IrModule {
                 ),
                 void_op(IrOp::ImageStore {
                     texture_binding: 0,
+                    dim: ImageDim::D2,
                     coords: ValueId(4),
+                    sample: None,
                     value: ValueId(7),
                     predicate: None,
                 }),
@@ -145,14 +145,8 @@ fn emits_compute_with_binding_zero_as_buffer_sampled_sampler_and_storage_texture
 #[test]
 fn emits_storage_only_image_load_and_store_on_same_binding_zero() {
     let u32_t = IrType::Scalar(ScalarType::U32);
-    let icoord_ty = IrType::Vector {
-        lanes: 2,
-        scalar: ScalarType::U32,
-    };
-    let texel_ty = IrType::Vector {
-        lanes: 4,
-        scalar: ScalarType::F32,
-    };
+    let icoord_ty = vec_ty(2, ScalarType::U32);
+    let texel_ty = vec_ty(4, ScalarType::F32);
     let module = IrModule {
         stage: ShaderStage::Compute,
         hw_stage: ShaderStage::Compute,
@@ -176,12 +170,16 @@ fn emits_storage_only_image_load_and_store_on_same_binding_zero() {
                     texel_ty,
                     IrOp::ImageLoad {
                         texture_binding: 0,
+                        dim: ImageDim::D2,
                         coords: ValueId(1),
+                        sample: None,
                     },
                 ),
                 void_op(IrOp::ImageStore {
                     texture_binding: 0,
+                    dim: ImageDim::D2,
                     coords: ValueId(1),
+                    sample: None,
                     value: ValueId(2),
                     predicate: None,
                 }),
@@ -203,14 +201,8 @@ fn gather_insts() -> Vec<uvr_shader_core::IrInst> {
     let u32_t = IrType::Scalar(ScalarType::U32);
     let f32_t = IrType::Scalar(ScalarType::F32);
     let bool_t = IrType::Scalar(ScalarType::Bool);
-    let uv_ty = IrType::Vector {
-        lanes: 2,
-        scalar: ScalarType::F32,
-    };
-    let texel_ty = IrType::Vector {
-        lanes: 4,
-        scalar: ScalarType::F32,
-    };
+    let uv_ty = vec_ty(2, ScalarType::F32);
+    let texel_ty = vec_ty(4, ScalarType::F32);
     vec![
         val(0, u32_t, IrOp::Const { bits: 0 }),
         val(
@@ -236,6 +228,7 @@ fn gather_insts() -> Vec<uvr_shader_core::IrInst> {
             IrOp::ImageGather {
                 texture_binding: 0,
                 sampler_binding: 0,
+                dim: ImageDim::D2,
                 coords: ValueId(4),
                 component: 1,
                 dref: None,
@@ -248,6 +241,7 @@ fn gather_insts() -> Vec<uvr_shader_core::IrInst> {
             IrOp::ImageGather {
                 texture_binding: 0,
                 sampler_binding: 0,
+                dim: ImageDim::D2,
                 coords: ValueId(4),
                 component: 0,
                 dref: None,
