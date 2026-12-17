@@ -251,6 +251,7 @@ pub fn record_push_constants(
     if len == 0 {
         return Ok(());
     }
+    rec.touched_pipelines.push(push.pipeline);
     // SAFETY: `rec.cmd_buf` is recording, `bundle.layout` is live, and `[offset, offset+len)` is 4-byte aligned within declared range.
     unsafe {
         rec.device.cmd_push_constants(
@@ -475,6 +476,7 @@ pub fn record_bind_descriptors(
     } else {
         vk::PipelineBindPoint::GRAPHICS
     };
+    rec.touched_pipelines.push(bind.pipeline);
     // SAFETY: `rec.cmd_buf` is recording and `bundle.layout` and `sets` are live for this submission.
     unsafe {
         rec.device

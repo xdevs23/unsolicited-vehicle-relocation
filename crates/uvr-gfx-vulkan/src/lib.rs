@@ -34,6 +34,7 @@ mod memory_select_tests;
 mod pipeline_build;
 mod pipeline_formats;
 mod pipeline_layout;
+mod pipeline_retire;
 mod pipeline_state;
 #[cfg(test)]
 mod pipeline_state_tests;

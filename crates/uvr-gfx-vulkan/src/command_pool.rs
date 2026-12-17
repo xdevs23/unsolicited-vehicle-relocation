@@ -181,6 +181,9 @@ impl CommandSubmitter {
             (QueueRole::Transfer, Some(transfer)) => (true, transfer),
             _ => (false, &mut self.graphics_pool),
         };
+        resources
+            .pipelines
+            .drain_retired(ctx.device, ctx.completion)?;
         let slot_idx = pool.acquire_slot(ctx.device, ctx.completion)?;
         let slot = &mut pool.slots[slot_idx];
         let cmd_buf = slot.cmd_buf;
@@ -218,6 +221,9 @@ impl CommandSubmitter {
         for handle in outcome.touched_images {
             resources.images.set_last_ticket(handle, ticket);
         }
+        resources
+            .pipelines
+            .note_submission(&outcome.touched_pipelines, ticket);
         Ok(ticket)
     }
 

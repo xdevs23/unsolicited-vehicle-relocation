@@ -233,7 +233,7 @@ impl GraphicsDevice for VulkanDevice {
     fn destroy_pipeline_layout(&self, handle: PipelineLayoutHandle) -> Result<(), GfxError> {
         self.inner
             .pipelines()
-            .destroy_pipeline_layout(self.inner.raw(), handle)
+            .destroy_pipeline_layout(self.inner.raw(), self.inner.completion(), handle)
             .map_err(GfxError::from)
     }
 
@@ -312,7 +312,7 @@ impl GraphicsDevice for VulkanDevice {
     fn destroy_pipeline(&self, handle: PipelineHandle) -> Result<(), GfxError> {
         self.inner
             .pipelines()
-            .destroy_pipeline(self.inner.raw(), handle)
+            .destroy_pipeline(self.inner.raw(), self.inner.completion(), handle)
             .map_err(GfxError::from)
     }
 

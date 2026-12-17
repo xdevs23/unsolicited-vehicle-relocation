@@ -46,6 +46,7 @@ pub struct RecordedBatchOutcome {
     pub all_waits: Vec<SubmissionTicket>,
     pub touched_buffers: Vec<BufferHandle>,
     pub touched_images: Vec<ImageHandle>,
+    pub touched_pipelines: Vec<PipelineHandle>,
     pub final_layouts: HashMap<ImageHandle, vk::ImageLayout>,
 }
 
@@ -66,6 +67,7 @@ pub struct RecordState<'a> {
     pub all_waits: Vec<SubmissionTicket>,
     pub touched_buffers: Vec<BufferHandle>,
     pub touched_images: Vec<ImageHandle>,
+    pub touched_pipelines: Vec<PipelineHandle>,
     pub layouts: HashMap<ImageHandle, vk::ImageLayout>,
 }
 
@@ -116,11 +118,12 @@ impl RecordState<'_> {
 }
 
 fn record_bind_pipeline(
-    rec: &RecordState<'_>,
+    rec: &mut RecordState<'_>,
     bind_point: vk::PipelineBindPoint,
     handle: PipelineHandle,
 ) -> Result<(), VulkanError> {
     let bundle = rec.pipelines.lookup_pipeline_bundle(handle)?;
+    rec.touched_pipelines.push(handle);
     // SAFETY: `rec.cmd_buf` is recording and `bundle.pipeline` is a live pipeline matching `bind_point`.
     unsafe {
         rec.device
@@ -330,6 +333,7 @@ pub fn record_command_ops(
         all_waits: args.wait_tickets.to_vec(),
         touched_buffers: Vec::new(),
         touched_images: Vec::new(),
+        touched_pipelines: Vec::new(),
         layouts: HashMap::new(),
     };
 
@@ -348,6 +352,7 @@ pub fn record_command_ops(
         all_waits: rec.all_waits,
         touched_buffers: rec.touched_buffers,
         touched_images: rec.touched_images,
+        touched_pipelines: rec.touched_pipelines,
         final_layouts: rec.layouts,
     })
 }
