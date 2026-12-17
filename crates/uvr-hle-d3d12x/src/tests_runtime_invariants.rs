@@ -1,13 +1,14 @@
 // SPDX-License-Identifier: MIT
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use uvr_bridge_abi::ComInterfaceId;
-use uvr_gfx_core::RecordedGpuOp;
+use uvr_gfx_core::{BarrierStage, DispatchOp, MemoryBarrierOp, RecordedGpuOp};
 use uvr_guest_mem::{GuestBuffer, GuestMemError};
 use uvr_runtime_core::{
-    ApiStatus, ComDispatcher, ComInvokeContext, ComInvokeOutcome, PhysicalPageStore,
-    PhysicalPageStoreConsumer,
+    ApiStatus, ComDispatcher, ComInvokeContext, ComInvokeOutcome, DxMetricKind, DxTraceEvent,
+    IoMetricKind, MissingApiEvent, MissingApiKind, PhysicalPageStore, PhysicalPageStoreConsumer,
+    TelemetryConsumer, TelemetrySink,
 };
 
 use crate::abi::{
@@ -20,9 +21,12 @@ use crate::abi::{
 use crate::error::{
     D3D12XError, HRESULT_E_FAIL, HRESULT_E_INVALIDARG, HRESULT_E_NOTIMPL, HRESULT_S_OK,
 };
+use crate::pso_abi::D3D12ComputePipelineStateDescRaw;
 use crate::queue_page_mappings::{D3D12PageMappingBatchRaw, D3D12PageMappingRangeRaw};
+use crate::state::RecordedCmdOp;
+use crate::tests::pso_tests::{bytecode_ref, make_dummy_dxbc};
 use crate::tests::render_present_tests::{committed_resource, ok_slot, tex2d_desc};
-use crate::tests::{make_proxy, ptr_u64};
+use crate::tests::{create_com_obj, make_proxy, ptr_u64};
 use crate::tests_page_mappings::MockPageStore;
 use crate::tests_srv_views::{DrawHarness, ok_live};
 use crate::tests_uma_image_sync_state::{
@@ -246,5 +250,181 @@ fn guest_mem_syscall_and_poison_map_to_fault_and_overflow_is_not_swallowed() {
         panic!("expected completed outcome");
     };
     assert_eq!(done.return_value, HRESULT_E_INVALIDARG);
+    h.release();
+}
+
+struct RecordingMissingApiSink {
+    missing_apis: Mutex<Vec<(MissingApiKind, Option<String>)>>,
+}
+
+impl RecordingMissingApiSink {
+    fn new() -> Self {
+        Self {
+            missing_apis: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn snapshot(&self) -> Vec<(MissingApiKind, Option<String>)> {
+        let Ok(guard) = self.missing_apis.lock() else {
+            panic!("missing api sink poisoned");
+        };
+        guard.clone()
+    }
+}
+
+impl TelemetrySink for RecordingMissingApiSink {
+    fn metrics_enabled(&self) -> bool {
+        true
+    }
+
+    fn record_dx_metric(&self, _kind: DxMetricKind, _count: u64) {}
+
+    fn dx_trace_enabled(&self) -> bool {
+        false
+    }
+
+    fn record_dx_trace(&self, _event: DxTraceEvent<'_>) {}
+
+    fn record_io(&self, _kind: IoMetricKind, _ops: u64, _bytes: u64) {}
+
+    fn record_io_file(&self, _path: &str, _bytes: u64) {}
+
+    fn record_missing_api(&self, event: MissingApiEvent<'_>) {
+        if let Ok(mut guard) = self.missing_apis.lock() {
+            guard.push((event.kind, event.symbol.map(str::to_owned)));
+        }
+    }
+}
+
+#[test]
+fn cmdlist_slot_129_records_and_lowers_all_to_all_memory_barrier_without_trapping() {
+    let h = DrawHarness::new(b"slot129_vs");
+    let sink = Arc::new(RecordingMissingApiSink::new());
+    h.module
+        .attach_telemetry(Arc::clone(&sink) as Arc<dyn TelemetrySink>);
+
+    let cs_bc = make_dummy_dxbc(&[(b"SHEX", b"slot129_cs")]);
+    let cs_desc = D3D12ComputePipelineStateDescRaw {
+        cs: bytecode_ref(&cs_bc),
+        ..D3D12ComputePipelineStateDescRaw::default()
+    };
+    let mut out_slot = 0u64;
+    let comp_pso = create_com_obj(
+        &h.module,
+        h.dev,
+        11,
+        &[ptr_u64(&raw const cs_desc), 0, ptr_u64(&raw mut out_slot)],
+    );
+    let comp_proxy = make_proxy(ComInterfaceId::D3D12PipelineState, comp_pso.handle);
+    ok_slot(&h.module, h.cmd, 25, &[ptr_u64(&raw const comp_proxy)]);
+    ok_slot(&h.module, h.cmd, 14, &[2, 1, 1]);
+
+    let barrier_res = h.module.invoke_com(h.cmd.iface_id, h.cmd.handle, 129, &[]);
+    assert_eq!(barrier_res.status, ApiStatus::Ok);
+    assert_eq!(barrier_res.return_value, HRESULT_S_OK);
+
+    ok_slot(&h.module, h.cmd, 14, &[3, 1, 1]);
+
+    {
+        let Ok(tables) = h.module.inner.lock_tables() else {
+            panic!("tables poisoned");
+        };
+        let Some(cmd) = tables.command_lists.get(&h.cmd.handle) else {
+            panic!("missing command list");
+        };
+        assert_eq!(cmd.recorded_ops.len(), 3);
+        assert!(matches!(
+            &cmd.recorded_ops[0],
+            RecordedCmdOp::Dispatch(state) if (state.group_x, state.group_y, state.group_z) == (2, 1, 1)
+        ));
+        assert!(matches!(
+            &cmd.recorded_ops[1],
+            RecordedCmdOp::MemoryBarrier {
+                src_stage: BarrierStage::All,
+                dst_stage: BarrierStage::All,
+            }
+        ));
+        assert!(matches!(
+            &cmd.recorded_ops[2],
+            RecordedCmdOp::Dispatch(state) if (state.group_x, state.group_y, state.group_z) == (3, 1, 1)
+        ));
+    }
+
+    ok_slot(&h.module, h.cmd, 9, &[]);
+    let cmd_proxy = make_proxy(ComInterfaceId::D3D12GraphicsCommandList, h.cmd.handle);
+    let lists = [ptr_u64(&raw const cmd_proxy)];
+    ok_live(&h.module, h.queue, 10, &[1, ptr_u64(lists.as_ptr())]);
+
+    let submitted = {
+        let Ok(guard) = h.mock.lock() else {
+            panic!("mock poisoned");
+        };
+        guard.submitted_ops.clone()
+    };
+    let first_dispatch = submitted.iter().position(|op| {
+        matches!(
+            op,
+            RecordedGpuOp::Dispatch(DispatchOp {
+                group_x: 2,
+                group_y: 1,
+                group_z: 1,
+            })
+        )
+    });
+    let barrier_pos = submitted.iter().position(|op| {
+        matches!(
+            op,
+            RecordedGpuOp::MemoryBarrier(MemoryBarrierOp {
+                src_stage: BarrierStage::All,
+                dst_stage: BarrierStage::All,
+            })
+        )
+    });
+    let second_dispatch = submitted.iter().position(|op| {
+        matches!(
+            op,
+            RecordedGpuOp::Dispatch(DispatchOp {
+                group_x: 3,
+                group_y: 1,
+                group_z: 1,
+            })
+        )
+    });
+    let (Some(first_idx), Some(barrier_idx), Some(second_idx)) =
+        (first_dispatch, barrier_pos, second_dispatch)
+    else {
+        panic!("expected two dispatches separated by a MemoryBarrier, got {submitted:?}");
+    };
+    assert!(first_idx < barrier_idx);
+    assert!(barrier_idx < second_idx);
+    assert_eq!(sink.snapshot(), Vec::new());
+
+    h.module.release_com(comp_pso.iface_id, comp_pso.handle);
+    h.release();
+}
+
+#[test]
+fn cmdlist_slot_129_rejects_closed_command_list_and_unknown_handle() {
+    let h = DrawHarness::new(b"slot129_err_vs");
+    ok_slot(&h.module, h.cmd, 9, &[]);
+
+    let closed_res = h.module.invoke_com(h.cmd.iface_id, h.cmd.handle, 129, &[]);
+    assert_eq!(closed_res.status, ApiStatus::Ok);
+    assert_eq!(closed_res.return_value, HRESULT_E_INVALIDARG);
+
+    let unknown_res = h.module.invoke_com(h.cmd.iface_id, 0xDEAD_BEEF, 129, &[]);
+    assert_eq!(unknown_res.status, ApiStatus::Ok);
+    assert_eq!(unknown_res.return_value, HRESULT_E_FAIL);
+
+    {
+        let Ok(tables) = h.module.inner.lock_tables() else {
+            panic!("tables poisoned");
+        };
+        let Some(cmd) = tables.command_lists.get(&h.cmd.handle) else {
+            panic!("missing command list");
+        };
+        assert_eq!(cmd.recorded_ops.len(), 0);
+    }
+
     h.release();
 }

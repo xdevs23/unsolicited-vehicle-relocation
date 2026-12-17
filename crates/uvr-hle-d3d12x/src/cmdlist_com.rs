@@ -143,6 +143,7 @@ pub fn invoke_command_list(
         63 => cmd_record_draw_touch(inner, handle, DrawTouchMode::Indirect, args),
         66 => cmd_om_set_depth_bounds(inner, handle, args),
         83 => cmd_record_draw_touch(inner, handle, DrawTouchMode::Mesh, args),
+        129 => cmd_pipeline_flush_barrier(inner, handle),
         18..=19 | 28..=31 | 49 | 53..=62 | 64..=65 | 67..=82 | 85 | 126 | 131..=132 | 142 | 146 => {
             com_ok(HRESULT_S_OK)
         }
@@ -371,5 +372,21 @@ fn cmd_resource_barrier(inner: &D3D12XInner, handle: u64, args: &[u64]) -> ComCa
         Err(outcome) => return outcome,
     };
     cmd.recorded_ops.extend(ops);
+    com_ok(HRESULT_S_OK)
+}
+
+fn cmd_pipeline_flush_barrier(inner: &D3D12XInner, handle: u64) -> ComCallOutcome {
+    let mut tables = match inner.lock_tables() {
+        Ok(guard) => guard,
+        Err(err) => return com_err(&err),
+    };
+    let cmd = match require_open_cmd(tables.command_lists.get_mut(&handle), handle) {
+        Ok(c) => c,
+        Err(outcome) => return outcome,
+    };
+    cmd.recorded_ops.push(RecordedCmdOp::MemoryBarrier {
+        src_stage: BarrierStage::All,
+        dst_stage: BarrierStage::All,
+    });
     com_ok(HRESULT_S_OK)
 }
