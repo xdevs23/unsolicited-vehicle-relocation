@@ -2,7 +2,7 @@
 
 use std::num::NonZeroU64;
 use std::os::fd::OwnedFd;
-use std::sync::Arc;
+use std::sync::{Arc, mpsc};
 
 use rustix::event::{EventfdFlags, eventfd};
 use rustix::io::{Errno, write};
@@ -134,6 +134,57 @@ fn uring_actor_marks_tracker_failed_when_timeline_confirmation_fails() {
     ));
     assert!(matches!(
         tracker.is_completed(QueueRole::Graphics, point(1)),
+        Err(VulkanError::Domain(GfxError::CompletionActorStopped))
+    ));
+
+    actor.shutdown();
+}
+
+#[test]
+fn uring_actor_drains_remaining_batch_cqes_before_shutdown_on_confirmation_failure() {
+    let tracker = Arc::new(CompletionTracker::new());
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+
+    let Ok(mut actor) = UringCompletionActor::spawn(Arc::clone(&tracker), 2, move |_, pt| {
+        if pt == point(1) {
+            if entered_tx.send(()).is_err() || release_rx.recv().is_err() {
+                return None;
+            }
+            Some(pt)
+        } else {
+            None
+        }
+    }) else {
+        panic!("io_uring actor must spawn");
+    };
+
+    let (gate_poll_fd, gate_sig_fd) = make_signal_pair();
+    if let Err(err) = actor.enqueue(QueueRole::Graphics, point(1), gate_poll_fd) {
+        panic!("enqueue gate poll failed: {err}");
+    }
+    signal_raw(&gate_sig_fd);
+    if let Err(err) = entered_rx.recv() {
+        panic!("worker failed to enter confirm callback: {err}");
+    }
+
+    let (poll_first, sig_first) = make_signal_pair();
+    let (poll_second, sig_second) = make_signal_pair();
+    signal_raw(&sig_first);
+    signal_raw(&sig_second);
+    if let Err(err) = actor.enqueue(QueueRole::Graphics, point(2), poll_first) {
+        panic!("enqueue first batch poll failed: {err}");
+    }
+    if let Err(err) = actor.enqueue(QueueRole::Graphics, point(3), poll_second) {
+        panic!("enqueue second batch poll failed: {err}");
+    }
+
+    if let Err(err) = release_tx.send(()) {
+        panic!("failed to release confirm callback: {err}");
+    }
+
+    assert!(matches!(
+        tracker.wait_until(QueueRole::Graphics, point(2)),
         Err(VulkanError::Domain(GfxError::CompletionActorStopped))
     ));
 

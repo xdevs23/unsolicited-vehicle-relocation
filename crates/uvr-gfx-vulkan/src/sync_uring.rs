@@ -453,28 +453,31 @@ fn run_uring_actor<F: Fn(QueueRole, TimelinePoint) -> Option<TimelinePoint>>(
         }
 
         collect_cqes(&mut state.ring, &mut state.cqe_buf);
+        let mut failed = false;
         for (token, result_code) in state.cqe_buf.drain(..) {
             if token == WAKE_TOKEN {
                 state.wake_armed = false;
-                if result_code < 0 || wake_fd.drain().is_err() {
-                    tracker.mark_failed();
-                    break 'actor;
+                if !failed && (result_code < 0 || wake_fd.drain().is_err()) {
+                    failed = true;
                 }
                 continue;
             }
             if let Some(entry) = state.in_flight.remove(&token) {
                 drop(entry.fd);
-                if result_code < 0 {
-                    tracker.mark_failed();
-                    break 'actor;
-                }
-                if let Some(completed_point) = confirm(entry.role, entry.point) {
-                    tracker.mark_completed(entry.role, completed_point);
-                } else {
-                    tracker.mark_failed();
-                    break 'actor;
+                if !failed {
+                    if result_code < 0 {
+                        failed = true;
+                    } else if let Some(completed_point) = confirm(entry.role, entry.point) {
+                        tracker.mark_completed(entry.role, completed_point);
+                    } else {
+                        failed = true;
+                    }
                 }
             }
+        }
+        if failed {
+            tracker.mark_failed();
+            break 'actor;
         }
     }
 

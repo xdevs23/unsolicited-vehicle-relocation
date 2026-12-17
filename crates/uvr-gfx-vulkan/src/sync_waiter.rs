@@ -140,6 +140,62 @@ pub fn create_exportable_binary_semaphore(
         .map_err(|err| VulkanError::driver(GfxOperation::CreateSemaphore, err))
 }
 
+pub fn signal_wake_semaphore(
+    device: &ash::Device,
+    wake_sem: vk::Semaphore,
+    tracker: &CompletionTracker,
+) {
+    let signal_info = vk::SemaphoreSignalInfo::default()
+        .semaphore(wake_sem)
+        .value(1);
+    // SAFETY: `wake_sem` is a live timeline semaphore owned by `CompletionEngine`.
+    if unsafe { device.signal_semaphore(&signal_info) }.is_err() {
+        tracker.mark_failed();
+    }
+}
+
+pub fn confirm_timeline_completion(
+    device: &ash::Device,
+    sem: vk::Semaphore,
+    wake_sem: Option<vk::Semaphore>,
+    target: TimelinePoint,
+) -> Option<TimelinePoint> {
+    // SAFETY: `sem` is a live timeline semaphore owned by `CompletionEngine`, which joins all completion actors before destroying semaphores.
+    match unsafe { device.get_semaphore_counter_value(sem) } {
+        Ok(val) if val >= target.get() => NonZeroU64::new(val).map(TimelinePoint::new),
+        Ok(_) => {
+            if let Some(wake) = wake_sem {
+                let sems = [sem, wake];
+                let values = [target.get(), 1];
+                let wait_info = vk::SemaphoreWaitInfo::default()
+                    .flags(vk::SemaphoreWaitFlags::ANY)
+                    .semaphores(&sems)
+                    .values(&values);
+                // SAFETY: `sem` and `wake` are live timeline semaphores owned by `CompletionEngine` and outlive this wait call.
+                unsafe { device.wait_semaphores(&wait_info, u64::MAX) }.ok()?;
+                // SAFETY: `sem` is a live timeline semaphore owned by `CompletionEngine`.
+                match unsafe { device.get_semaphore_counter_value(sem) } {
+                    Ok(val) if val >= target.get() => NonZeroU64::new(val).map(TimelinePoint::new),
+                    Ok(_) | Err(_) => None,
+                }
+            } else {
+                let sems = [sem];
+                let values = [target.get()];
+                let wait_info = vk::SemaphoreWaitInfo::default()
+                    .semaphores(&sems)
+                    .values(&values);
+                // SAFETY: `sem` is a live timeline semaphore owned by `CompletionEngine` and outlives this wait call.
+                if unsafe { device.wait_semaphores(&wait_info, u64::MAX) }.is_ok() {
+                    Some(target)
+                } else {
+                    None
+                }
+            }
+        }
+        Err(_) => None,
+    }
+}
+
 pub struct TimelineWaiterActor {
     wake_sem: vk::Semaphore,
     worker: Option<JoinHandle<()>>,
@@ -182,13 +238,7 @@ impl TimelineWaiterActor {
     }
 
     pub fn shutdown(&mut self, device: &ash::Device, tracker: &CompletionTracker) {
-        let signal_info = vk::SemaphoreSignalInfo::default()
-            .semaphore(self.wake_sem)
-            .value(1);
-        // SAFETY: `self.wake_sem` is a live timeline semaphore owned by `self`.
-        if unsafe { device.signal_semaphore(&signal_info) }.is_err() {
-            tracker.mark_failed();
-        }
+        signal_wake_semaphore(device, self.wake_sem, tracker);
         if let Some(worker) = self.worker.take()
             && worker.join().is_err()
         {

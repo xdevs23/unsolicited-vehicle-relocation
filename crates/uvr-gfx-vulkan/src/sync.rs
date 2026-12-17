@@ -12,8 +12,9 @@ use crate::instance::VulkanInstance;
 use crate::sync_tracker::CompletionTracker;
 use crate::sync_uring::UringCompletionActor;
 use crate::sync_waiter::{
-    RawQueueSubmit, TimelineWaiterActor, create_exportable_binary_semaphore,
-    create_timeline_semaphore, submit_queue_raw,
+    RawQueueSubmit, TimelineWaiterActor, confirm_timeline_completion,
+    create_exportable_binary_semaphore, create_timeline_semaphore, signal_wake_semaphore,
+    submit_queue_raw,
 };
 
 struct QueueSyncState {
@@ -27,6 +28,7 @@ struct QueueSyncState {
 enum CompletionDriver {
     SyncFdUring {
         ext_sem_fd: ash::khr::external_semaphore_fd::Device,
+        wake_sem: vk::Semaphore,
         actor: UringCompletionActor,
     },
     TimelineWaiter(TimelineWaiterActor),
@@ -41,31 +43,6 @@ pub struct CompletionEngine {
     transfer: Option<Mutex<QueueSyncState>>,
     tracker: Arc<CompletionTracker>,
     driver: Option<CompletionDriver>,
-}
-
-fn confirm_timeline_completion(
-    device: &ash::Device,
-    sem: vk::Semaphore,
-    target: TimelinePoint,
-) -> Option<TimelinePoint> {
-    // SAFETY: `sem` is a live timeline semaphore owned by `CompletionEngine`, which joins all completion actors before destroying semaphores.
-    match unsafe { device.get_semaphore_counter_value(sem) } {
-        Ok(val) if val >= target.get() => NonZeroU64::new(val).map(TimelinePoint::new),
-        Ok(_) => {
-            let sems = [sem];
-            let values = [target.get()];
-            let wait_info = vk::SemaphoreWaitInfo::default()
-                .semaphores(&sems)
-                .values(&values);
-            // SAFETY: `sem` is a live timeline semaphore owned by `CompletionEngine` and outlives this wait call.
-            if unsafe { device.wait_semaphores(&wait_info, u64::MAX) }.is_ok() {
-                Some(target)
-            } else {
-                None
-            }
-        }
-        Err(_) => None,
-    }
 }
 
 fn create_queue_sync_state(
@@ -139,16 +116,33 @@ impl CompletionEngine {
 
         let active_queues = 1usize + usize::from(transfer_state.is_some());
         let driver_result = if use_sync_fd {
-            let ext_sem_fd = ash::khr::external_semaphore_fd::Device::new(instance.raw(), &device);
-            let confirm_device = device.clone();
-            UringCompletionActor::spawn(Arc::clone(&tracker), active_queues, move |role, point| {
-                let sem = match (role, transfer_timeline_sem) {
-                    (QueueRole::Transfer, Some(t_sem)) => t_sem,
-                    _ => graphics_timeline_sem,
-                };
-                confirm_timeline_completion(&confirm_device, sem, point)
+            create_timeline_semaphore(&device).and_then(|wake_sem| {
+                let ext_sem_fd =
+                    ash::khr::external_semaphore_fd::Device::new(instance.raw(), &device);
+                let confirm_device = device.clone();
+                match UringCompletionActor::spawn(
+                    Arc::clone(&tracker),
+                    active_queues,
+                    move |role, point| {
+                        let sem = match (role, transfer_timeline_sem) {
+                            (QueueRole::Transfer, Some(t_sem)) => t_sem,
+                            _ => graphics_timeline_sem,
+                        };
+                        confirm_timeline_completion(&confirm_device, sem, Some(wake_sem), point)
+                    },
+                ) {
+                    Ok(actor) => Ok(CompletionDriver::SyncFdUring {
+                        ext_sem_fd,
+                        wake_sem,
+                        actor,
+                    }),
+                    Err(err) => {
+                        // SAFETY: `wake_sem` was just created and actor spawn failed before any use.
+                        unsafe { device.destroy_semaphore(wake_sem, None) };
+                        Err(err)
+                    }
+                }
             })
-            .map(|actor| CompletionDriver::SyncFdUring { ext_sem_fd, actor })
         } else {
             TimelineWaiterActor::spawn(
                 &device,
@@ -334,7 +328,10 @@ impl CompletionEngine {
         submit_queue_raw(&self.device, self.use_sync2, &raw)?;
         queue_state.next_point = point_nz.checked_add(1);
 
-        if let CompletionDriver::SyncFdUring { ext_sem_fd, actor } = driver {
+        if let CompletionDriver::SyncFdUring {
+            ext_sem_fd, actor, ..
+        } = driver
+        {
             if let Some(binary_sem) = queue_state.export_binary_sem {
                 let get_info = vk::SemaphoreGetFdInfoKHR::default()
                     .semaphore(binary_sem)
@@ -345,6 +342,7 @@ impl CompletionEngine {
                         if let Some(completed_point) = confirm_timeline_completion(
                             &self.device,
                             queue_state.timeline_sem,
+                            None,
                             point,
                         ) {
                             self.tracker.mark_completed(norm_role, completed_point);
@@ -463,8 +461,15 @@ impl CompletionEngine {
     pub fn shutdown_and_destroy(&mut self) {
         if let Some(driver) = self.driver.take() {
             match driver {
-                CompletionDriver::SyncFdUring { mut actor, .. } => {
+                CompletionDriver::SyncFdUring {
+                    wake_sem,
+                    mut actor,
+                    ..
+                } => {
+                    signal_wake_semaphore(&self.device, wake_sem, &self.tracker);
                     actor.shutdown();
+                    // SAFETY: `actor` has exited and been joined, so no thread uses `wake_sem`.
+                    unsafe { self.device.destroy_semaphore(wake_sem, None) };
                 }
                 CompletionDriver::TimelineWaiter(mut waiter) => {
                     waiter.shutdown(&self.device, &self.tracker);
