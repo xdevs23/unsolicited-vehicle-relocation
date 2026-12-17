@@ -6,9 +6,10 @@ use std::sync::Arc;
 
 use rustix::event::{EventfdFlags, eventfd};
 use rustix::io::{Errno, write};
-use uvr_gfx_core::{QueueRole, TimelinePoint};
+use uvr_gfx_core::{GfxError, QueueRole, TimelinePoint};
 
 use super::{UringCompletionActor, initial_sq_entries};
+use crate::error::VulkanError;
 use crate::sync_tracker::CompletionTracker;
 
 fn make_signal_pair() -> (OwnedFd, OwnedFd) {
@@ -51,7 +52,9 @@ fn initial_sq_entries_derives_smallest_power_of_two_from_active_queues() {
 #[test]
 fn uring_actor_sizes_from_queue_count_and_grows_ring_preserving_inflight_polls() {
     let tracker_two = Arc::new(CompletionTracker::new());
-    let Ok(mut actor_two) = UringCompletionActor::spawn(Arc::clone(&tracker_two), 2) else {
+    let Ok(mut actor_two) =
+        UringCompletionActor::spawn(Arc::clone(&tracker_two), 2, |_, pt| Some(pt))
+    else {
         panic!("io_uring actor must spawn for 2 queues");
     };
     let initial_two = match actor_two.inbox.lock() {
@@ -62,7 +65,8 @@ fn uring_actor_sizes_from_queue_count_and_grows_ring_preserving_inflight_polls()
     actor_two.shutdown();
 
     let tracker = Arc::new(CompletionTracker::new());
-    let Ok(mut actor) = UringCompletionActor::spawn(Arc::clone(&tracker), 1) else {
+    let Ok(mut actor) = UringCompletionActor::spawn(Arc::clone(&tracker), 1, |_, pt| Some(pt))
+    else {
         panic!("io_uring actor must spawn for 1 queue");
     };
     let initial_one = match actor.inbox.lock() {
@@ -107,6 +111,31 @@ fn uring_actor_sizes_from_queue_count_and_grows_ring_preserving_inflight_polls()
     if let Err(err) = tracker.wait_until(QueueRole::Graphics, point(7)) {
         panic!("migrated in-flight polls must still complete: {err}");
     }
+
+    actor.shutdown();
+}
+
+#[test]
+fn uring_actor_marks_tracker_failed_when_timeline_confirmation_fails() {
+    let tracker = Arc::new(CompletionTracker::new());
+    let Ok(mut actor) = UringCompletionActor::spawn(Arc::clone(&tracker), 1, |_, _| None) else {
+        panic!("io_uring actor must spawn");
+    };
+
+    let (poll_fd, sig_fd) = make_signal_pair();
+    if let Err(err) = actor.enqueue(QueueRole::Graphics, point(1), poll_fd) {
+        panic!("enqueue failed: {err}");
+    }
+    signal_raw(&sig_fd);
+
+    assert!(matches!(
+        tracker.wait_until(QueueRole::Graphics, point(1)),
+        Err(VulkanError::Domain(GfxError::CompletionActorStopped))
+    ));
+    assert!(matches!(
+        tracker.is_completed(QueueRole::Graphics, point(1)),
+        Err(VulkanError::Domain(GfxError::CompletionActorStopped))
+    ));
 
     actor.shutdown();
 }

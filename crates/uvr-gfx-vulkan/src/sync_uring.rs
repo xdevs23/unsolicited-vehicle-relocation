@@ -44,10 +44,14 @@ pub struct UringCompletionActor {
 }
 
 impl UringCompletionActor {
-    pub fn spawn(
+    pub fn spawn<F>(
         tracker: Arc<CompletionTracker>,
         active_queues: usize,
-    ) -> Result<Self, VulkanError> {
+        confirm: F,
+    ) -> Result<Self, VulkanError>
+    where
+        F: Fn(QueueRole, TimelinePoint) -> Option<TimelinePoint> + Send + 'static,
+    {
         let requested_sq = initial_sq_entries(active_queues);
         let (ring, actual_sq) =
             create_ring_probing(requested_sq).map_err(|source| VulkanError::Io {
@@ -73,6 +77,7 @@ impl UringCompletionActor {
                     &worker_inbox,
                     &worker_wake,
                     &worker_tracker,
+                    &confirm,
                 );
             })
             .map_err(|source| VulkanError::Io {
@@ -180,10 +185,11 @@ enum DrainMode<'a> {
     Shutdown,
 }
 
-fn reap_drain_cqes(
+fn reap_drain_cqes<F: Fn(QueueRole, TimelinePoint) -> Option<TimelinePoint>>(
     state: &mut ActorRingState,
     pending_cancels: &mut usize,
     tracker: &CompletionTracker,
+    confirm: &F,
     mode: &mut DrainMode<'_>,
 ) -> bool {
     let canceled_code = -Errno::CANCELED.raw_os_error();
@@ -206,7 +212,11 @@ fn reap_drain_cqes(
         } else if let Some(entry) = state.in_flight.remove(&token) {
             if result_code >= 0 {
                 drop(entry.fd);
-                tracker.mark_completed(entry.role, entry.point);
+                if let Some(completed_point) = confirm(entry.role, entry.point) {
+                    tracker.mark_completed(entry.role, completed_point);
+                } else {
+                    had_error = true;
+                }
             } else if result_code == canceled_code {
                 match mode {
                     DrainMode::Migrate { requeued, .. } => requeued.push(entry),
@@ -224,9 +234,10 @@ fn reap_drain_cqes(
     had_error
 }
 
-fn cancel_and_drain_active(
+fn cancel_and_drain_active<F: Fn(QueueRole, TimelinePoint) -> Option<TimelinePoint>>(
     state: &mut ActorRingState,
     tracker: &CompletionTracker,
+    confirm: &F,
     mode: &mut DrainMode<'_>,
 ) -> bool {
     if state.in_flight.is_empty() && !state.wake_armed {
@@ -242,7 +253,7 @@ fn cancel_and_drain_active(
     }
 
     let mut pending_cancels = 0usize;
-    let mut had_error = reap_drain_cqes(state, &mut pending_cancels, tracker, mode);
+    let mut had_error = reap_drain_cqes(state, &mut pending_cancels, tracker, confirm, mode);
     let mut ring_ok = true;
 
     for target in targets {
@@ -269,7 +280,7 @@ fn cancel_and_drain_active(
             had_error = true;
             break;
         }
-        if reap_drain_cqes(state, &mut pending_cancels, tracker, mode) {
+        if reap_drain_cqes(state, &mut pending_cancels, tracker, confirm, mode) {
             had_error = true;
         }
     }
@@ -279,7 +290,7 @@ fn cancel_and_drain_active(
             had_error = true;
             break;
         }
-        if reap_drain_cqes(state, &mut pending_cancels, tracker, mode) {
+        if reap_drain_cqes(state, &mut pending_cancels, tracker, confirm, mode) {
             had_error = true;
         }
     }
@@ -287,11 +298,12 @@ fn cancel_and_drain_active(
     had_error || !state.in_flight.is_empty() || state.wake_armed
 }
 
-fn try_grow_ring(
+fn try_grow_ring<F: Fn(QueueRole, TimelinePoint) -> Option<TimelinePoint>>(
     state: &mut ActorRingState,
     inbox: &Mutex<ActorInbox>,
     wake_fd: &EventFd,
     tracker: &CompletionTracker,
+    confirm: &F,
 ) -> Result<bool, ()> {
     let Some(next_sq) = state.sq_entries.checked_mul(2) else {
         state.growth_capped = true;
@@ -313,7 +325,7 @@ fn try_grow_ring(
         wake_fd,
         requeued: &mut requeued,
     };
-    let drain_failed = cancel_and_drain_active(state, tracker, &mut mode);
+    let drain_failed = cancel_and_drain_active(state, tracker, confirm, &mut mode);
     if drain_failed {
         drop(new_ring);
         for item in requeued.into_iter().rev() {
@@ -335,17 +347,18 @@ fn try_grow_ring(
     Ok(true)
 }
 
-fn shutdown_uring_actor(
+fn shutdown_uring_actor<F: Fn(QueueRole, TimelinePoint) -> Option<TimelinePoint>>(
     mut state: ActorRingState,
     inbox: &Mutex<ActorInbox>,
     tracker: &CompletionTracker,
+    confirm: &F,
 ) {
     if let Ok(mut guard) = inbox.lock() {
         state.pending_overflow.extend(guard.pending.drain(..));
     }
 
     let mut mode = DrainMode::Shutdown;
-    let unresolved = cancel_and_drain_active(&mut state, tracker, &mut mode);
+    let unresolved = cancel_and_drain_active(&mut state, tracker, confirm, &mut mode);
 
     if !state.in_flight.is_empty() || !state.pending_overflow.is_empty() || unresolved {
         tracker.mark_failed();
@@ -356,12 +369,13 @@ fn shutdown_uring_actor(
     state.pending_overflow.clear();
 }
 
-fn run_uring_actor(
+fn run_uring_actor<F: Fn(QueueRole, TimelinePoint) -> Option<TimelinePoint>>(
     ring: IoUring,
     initial_sq: u32,
     inbox: &Mutex<ActorInbox>,
     wake_fd: &EventFd,
     tracker: &CompletionTracker,
+    confirm: &F,
 ) {
     let mut state = ActorRingState::new(ring, initial_sq);
 
@@ -383,7 +397,7 @@ fn run_uring_actor(
             .len()
             .saturating_add(state.pending_overflow.len());
         if !state.growth_capped && total_demand > state.max_in_flight {
-            match try_grow_ring(&mut state, inbox, wake_fd, tracker) {
+            match try_grow_ring(&mut state, inbox, wake_fd, tracker, confirm) {
                 Ok(true) => continue 'actor,
                 Ok(false) => {}
                 Err(()) => {
@@ -454,10 +468,15 @@ fn run_uring_actor(
                     tracker.mark_failed();
                     break 'actor;
                 }
-                tracker.mark_completed(entry.role, entry.point);
+                if let Some(completed_point) = confirm(entry.role, entry.point) {
+                    tracker.mark_completed(entry.role, completed_point);
+                } else {
+                    tracker.mark_failed();
+                    break 'actor;
+                }
             }
         }
     }
 
-    shutdown_uring_actor(state, inbox, tracker);
+    shutdown_uring_actor(state, inbox, tracker, confirm);
 }
