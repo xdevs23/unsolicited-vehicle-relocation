@@ -324,7 +324,7 @@ void __stdcall mainCRTStartup(void) {
     if (uvr_carrier_query_health(&abi_version, &loaded_modules) != 0) {
         ExitProcess(10u);
     }
-    if (abi_version != UVR_BRIDGE_ABI_VERSION || loaded_modules != 13u) {
+    if (abi_version != UVR_BRIDGE_ABI_VERSION || loaded_modules != 14u) {
         ExitProcess(11u);
     }
 
