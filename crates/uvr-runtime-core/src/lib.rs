@@ -16,11 +16,14 @@ pub use api::{
     ComDispatcher, ComDispatcherSlot, ComInvokeContext, ComInvokeOutcome, CreatedComObject,
     GuestCallbackResult, HostFreeRequest, MAX_GUEST_CALLBACK_ARGS, SymbolKey,
 };
-pub use audio::{AudioBackend, AudioBackendSlot, AudioBuffer, AudioFormat};
+pub use audio::{
+    AudioBackend, AudioBackendConsumer, AudioBackendConsumerSlot, AudioBackendSlot, AudioBuffer,
+    AudioFormat, OUTPUT_CHANNELS, OUTPUT_SAMPLE_RATE_HZ,
+};
 pub use carrier::{
     CarrierHost, CarrierHostConsumer, CarrierHostConsumerSlot, CarrierVmError, VaReserveMode,
 };
-pub use error::RuntimeError;
+pub use error::{AudioBackendFailure, RuntimeError};
 pub use input::{KeyboardInputSink, KeyboardInputSlot};
 pub use io_stream::{
     BcPackFormat, DecompressionCodec, IoStreamer, StreamCompletion, StreamRequest,
@@ -47,9 +50,9 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     use crate::{
-        AddressSpace, ApiModule, ApiStatus, AudioBackend, BcPackFormat, CarrierHost,
-        CarrierHostConsumer, ComCallOutcome, ComDispatcher, ComInvokeContext, ComInvokeOutcome,
-        DecompressionCodec, IoStreamer, KeyboardInputSink, PhysicalPageStore,
+        AddressSpace, ApiModule, ApiStatus, AudioBackend, AudioBackendConsumer, BcPackFormat,
+        CarrierHost, CarrierHostConsumer, ComCallOutcome, ComDispatcher, ComInvokeContext,
+        ComInvokeOutcome, DecompressionCodec, IoStreamer, KeyboardInputSink, PhysicalPageStore,
         PhysicalPageStoreConsumer, RuntimeError, SurfaceLayoutCalculator,
         SurfaceLayoutCalculatorConsumer, SymbolKey, TelemetryConsumer, TelemetrySink,
     };
@@ -113,6 +116,7 @@ mod tests {
         assert_object_safe::<dyn SurfaceLayoutCalculator>();
         assert_object_safe::<dyn SurfaceLayoutCalculatorConsumer>();
         assert_object_safe::<dyn AudioBackend>();
+        assert_object_safe::<dyn AudioBackendConsumer>();
         assert_object_safe::<dyn CarrierHost>();
         assert_object_safe::<dyn CarrierHostConsumer>();
         assert_object_safe::<dyn PhysicalPageStore>();
@@ -172,6 +176,7 @@ mod tests {
                 ComInvokeContext {
                     has_host_allocator: true,
                     host_alloc_result: None,
+                    com_alloc_result: None,
                     guest_callback_result: None,
                 },
             ),
@@ -190,6 +195,26 @@ mod tests {
                 ComInvokeContext {
                     has_host_allocator: true,
                     host_alloc_result: Some(0x1000),
+                    com_alloc_result: None,
+                    guest_callback_result: None,
+                },
+            ),
+            ComInvokeOutcome::Completed(ComCallOutcome {
+                status: ApiStatus::InvalidArgument,
+                return_value: 0,
+                created_object: None,
+            })
+        );
+        assert_eq!(
+            stub.invoke_com_with_context(
+                1,
+                10,
+                2,
+                &[],
+                ComInvokeContext {
+                    has_host_allocator: false,
+                    host_alloc_result: None,
+                    com_alloc_result: Some(0x2000),
                     guest_callback_result: None,
                 },
             ),

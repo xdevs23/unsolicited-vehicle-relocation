@@ -152,6 +152,33 @@ mod tests {
         assert!(!carrier_c.contains("g_dispatch(g_handle, UVR_OP_INIT"));
     }
 
+    fn assert_carrier_c_wasapi_sections(carrier_c: &str) {
+        assert!(carrier_c.contains("g_com_vtbl_IWasapiClassFactory[5]"));
+        assert!(carrier_c.contains("g_com_vtbl_IMMDeviceEnumerator[8]"));
+        assert!(carrier_c.contains("g_com_vtbl_IMMDevice[7]"));
+        assert!(carrier_c.contains("g_com_vtbl_ISpatialAudioClient[11]"));
+        assert!(carrier_c.contains("g_com_vtbl_ISpatialAudioObjectRenderStream[11]"));
+        assert!(carrier_c.contains("g_com_vtbl_ISpatialAudioObject[9]"));
+        assert!(carrier_c.contains("g_com_vtbl_IAudioClient[15]"));
+        assert!(carrier_c.contains("g_com_vtbl_IAudioRenderClient[5]"));
+        assert!(carrier_c.contains("g_com_vtbl_IPropertyStore[8]"));
+        assert!(
+            carrier_c.contains("uvr_com_thunk_s7_a3_f7(void *self, float a0, float a1, float a2)")
+        );
+        assert!(carrier_c.contains("uvr_com_thunk_s8_a1_f1(void *self, float a0)"));
+        assert!(carrier_c.contains("UVR_COM_INVOKE_FLAG_COM_ALLOC_DONE"));
+        assert!(carrier_c.contains("UVR_COM_OUT_FLAG_ENSURE_EVENT_WORKER"));
+        assert!(carrier_c.contains("UVR_COM_OUT_FLAG_CALLBACK_COM_ALLOC"));
+        assert!(carrier_c.contains("UVR_OP_WAIT_EVENT_SIGNAL"));
+        assert!(carrier_c.contains("offsetof(struct uvr_event_signal_args, action)"));
+        assert!(carrier_c.contains("uvr_event_worker_proc"));
+        assert!(carrier_c.contains("uvr_ensure_event_worker()"));
+        assert!(carrier_c.contains("uvr_resolve_co_task_mem_alloc()"));
+        assert!(carrier_c.contains("\"CoTaskMemAlloc\""));
+        assert!(carrier_c.contains("\"ole32.dll\""));
+        assert!(carrier_c.contains("SetEvent((HANDLE)(uintptr_t)pkt.event_handle)"));
+    }
+
     #[test]
     fn generates_carrier_and_console_shim_sources_with_exact_arities_and_layout_asserts() {
         let dir = TempDir::new("shimgen");
@@ -180,6 +207,7 @@ mod tests {
             Err(err) => panic!("failed to read uvr_carrier.c: {err}"),
         };
         assert_carrier_c_com_sections(&carrier_c);
+        assert_carrier_c_wasapi_sections(&carrier_c);
 
         let xmem_c = match fs::read_to_string(dir.root.join("xmem.c")) {
             Ok(text) => text,

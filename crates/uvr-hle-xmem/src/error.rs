@@ -137,9 +137,9 @@ impl XmemError {
                 CarrierVmError::InvalidAddress | CarrierVmError::InvalidSize => {
                     ApiStatus::InvalidArgument
                 }
-                CarrierVmError::SystemFailure { .. } | CarrierVmError::Unsupported => {
-                    ApiStatus::Fault
-                }
+                CarrierVmError::SystemFailure { .. }
+                | CarrierVmError::NotOnCarrierThread
+                | CarrierVmError::Unsupported => ApiStatus::Fault,
             },
             Self::StatePoisoned
             | Self::InvalidHostPageSize { .. }

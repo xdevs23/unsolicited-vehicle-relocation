@@ -9,46 +9,15 @@ use uvr_bridge_abi::{
 };
 
 pub(crate) use crate::com_asserts::{append_com_refcount_helpers, append_com_types_and_asserts};
-use crate::com_async_worker::append_async_worker_helpers;
+use crate::com_async_worker::{append_allocator_resolvers, append_async_worker_helpers};
 use crate::shim_gen::ShimGenError;
 
 fn fmt_err(source: std::fmt::Error) -> ShimGenError {
     ShimGenError::Format { source }
 }
 
-fn append_host_allocator_resolver(out: &mut String) {
-    out.push_str(
-        "
-static const uint32_t UVR_HEAP_ZERO_MEMORY = 8u;
-
-static const void *const *uvr_com_find_vtbl(uint32_t iface_id);
-static int32_t uvr_com_ensure_vtables_registered(void);
-
-static const struct uvr_xmem_allocation_hooks *g_xmem_hooks = NULL;
-static volatile int32_t g_xmem_hooks_resolved = 0;
-
-static const struct uvr_xmem_allocation_hooks *uvr_resolve_xmem_hooks(void) {
-    if (__atomic_load_n(&g_xmem_hooks_resolved, __ATOMIC_ACQUIRE) != 0) {
-        return __atomic_load_n(&g_xmem_hooks, __ATOMIC_RELAXED);
-    }
-    HMODULE exe = GetModuleHandleA(NULL);
-    const struct uvr_xmem_allocation_hooks *hooks = NULL;
-    if (exe != NULL) {
-        hooks = (const struct uvr_xmem_allocation_hooks *)(void *)GetProcAddress(
-            exe,
-            \"__XMemAllocationHooks__\"
-        );
-    }
-    __atomic_store_n(&g_xmem_hooks, hooks, __ATOMIC_RELAXED);
-    __atomic_store_n(&g_xmem_hooks_resolved, 1, __ATOMIC_RELEASE);
-    return hooks;
-}
-",
-    );
-}
-
 fn append_com_lifecycle_helpers(out: &mut String) -> Result<(), ShimGenError> {
-    append_host_allocator_resolver(out);
+    append_allocator_resolvers(out);
     let cmdlist_id = ComInterfaceId::D3D12GraphicsCommandList.as_u32();
     let cmdlist_bytes = D3D12_COMMAND_LIST_PROXY_BYTES;
     write!(
@@ -142,6 +111,64 @@ static int32_t uvr_com_write_out_proxy(
     .map_err(|source| ShimGenError::Format { source })
 }
 
+fn append_com_invoke_loop(out: &mut String) {
+    out.push_str(
+        "    NTSTATUS st = g_dispatch(g_handle, UVR_OP_COM_INVOKE, &pkt);
+    int32_t host_alloc_attempted = 0;
+    int32_t com_alloc_attempted = 0;
+    for (;;) {
+        if (st == 0 && (pkt.out_com_flags & UVR_COM_OUT_FLAG_ENSURE_ASYNC_WORKER) != 0u) {
+            uvr_ensure_async_worker();
+        }
+        if (st == 0 && (pkt.out_com_flags & UVR_COM_OUT_FLAG_ENSURE_EVENT_WORKER) != 0u) {
+            uvr_ensure_event_worker();
+        }
+        if (st == 0 && (pkt.out_com_flags & UVR_COM_OUT_FLAG_CALLBACK_HOST_ALLOC) != 0u
+            && alloc_fn != NULL && host_alloc_attempted == 0) {
+            host_alloc_attempted = 1;
+            void *allocated = alloc_fn(pkt.callback_size, pkt.callback_attributes);
+            pkt.flags = base_flags | UVR_COM_INVOKE_FLAG_HOST_ALLOC_DONE;
+            uvr_com_clear_callback_fields(&pkt);
+            pkt.callback_result = (uint64_t)(uintptr_t)allocated;
+            st = g_dispatch(g_handle, UVR_OP_COM_INVOKE, &pkt);
+            continue;
+        }
+        if (st == 0 && (pkt.out_com_flags & UVR_COM_OUT_FLAG_CALLBACK_COM_ALLOC) != 0u
+            && com_alloc_attempted == 0) {
+            com_alloc_attempted = 1;
+            uvr_co_task_mem_alloc_fn com_alloc_fn = uvr_resolve_co_task_mem_alloc();
+            void *allocated = (com_alloc_fn != NULL)
+                ? com_alloc_fn((size_t)pkt.callback_size)
+                : NULL;
+            pkt.flags = base_flags | UVR_COM_INVOKE_FLAG_COM_ALLOC_DONE;
+            uvr_com_clear_callback_fields(&pkt);
+            pkt.callback_result = (uint64_t)(uintptr_t)allocated;
+            st = g_dispatch(g_handle, UVR_OP_COM_INVOKE, &pkt);
+            continue;
+        }
+        if (st == 0 && (pkt.out_com_flags & UVR_COM_OUT_FLAG_CALLBACK_GUEST_CALL) != 0u) {
+            uint64_t cb_res = 0u;
+            uint64_t cont_token = pkt.callback_attributes;
+            uint16_t cont = (uint16_t)(pkt.out_com_flags & UVR_COM_OUT_FLAG_CALLBACK_CONTINUE);
+            if (pkt.callback_fn != 0u) {
+                cb_res = uvr_invoke_guest_callback(&pkt);
+            }
+            if (cont != 0u) {
+                pkt.flags = base_flags | UVR_COM_INVOKE_FLAG_GUEST_CALL_DONE;
+                uvr_com_clear_callback_fields(&pkt);
+                pkt.callback_attributes = cont_token;
+                pkt.callback_result = cb_res;
+                st = g_dispatch(g_handle, UVR_OP_COM_INVOKE, &pkt);
+                continue;
+            }
+            return pkt.return_value;
+        }
+        break;
+    }
+",
+    );
+}
+
 fn append_com_invoke_helper(out: &mut String) -> Result<(), ShimGenError> {
     write!(
         out,
@@ -173,43 +200,17 @@ static uint64_t uvr_com_invoke_common(
     }}
     pkt.flags = base_flags;
     uvr_com_clear_callback_fields(&pkt);
-    NTSTATUS st = g_dispatch(g_handle, UVR_OP_COM_INVOKE, &pkt);
-    int32_t host_alloc_attempted = 0;
-    for (;;) {{
-        if (st == 0 && (pkt.out_com_flags & UVR_COM_OUT_FLAG_ENSURE_ASYNC_WORKER) != 0u) {{
-            uvr_ensure_async_worker();
-        }}
-        if (st == 0 && (pkt.out_com_flags & UVR_COM_OUT_FLAG_CALLBACK_HOST_ALLOC) != 0u
-            && alloc_fn != NULL && host_alloc_attempted == 0) {{
-            host_alloc_attempted = 1;
-            void *allocated = alloc_fn(pkt.callback_size, pkt.callback_attributes);
-            pkt.flags = base_flags | UVR_COM_INVOKE_FLAG_HOST_ALLOC_DONE;
-            uvr_com_clear_callback_fields(&pkt);
-            pkt.callback_result = (uint64_t)(uintptr_t)allocated;
-            st = g_dispatch(g_handle, UVR_OP_COM_INVOKE, &pkt);
-            continue;
-        }}
-        if (st == 0 && (pkt.out_com_flags & UVR_COM_OUT_FLAG_CALLBACK_GUEST_CALL) != 0u) {{
-            uint64_t cb_res = 0u;
-            uint64_t cont_token = pkt.callback_attributes;
-            uint16_t cont = (uint16_t)(pkt.out_com_flags & UVR_COM_OUT_FLAG_CALLBACK_CONTINUE);
-            if (pkt.callback_fn != 0u) {{
-                cb_res = uvr_invoke_guest_callback(&pkt);
-            }}
-            if (cont != 0u) {{
-                pkt.flags = base_flags | UVR_COM_INVOKE_FLAG_GUEST_CALL_DONE;
-                uvr_com_clear_callback_fields(&pkt);
-                pkt.callback_attributes = cont_token;
-                pkt.callback_result = cb_res;
-                st = g_dispatch(g_handle, UVR_OP_COM_INVOKE, &pkt);
-                continue;
-            }}
-            return pkt.return_value;
-        }}
-        break;
-    }}
-    if ((pkt.out_com_flags & UVR_COM_OUT_FLAG_CALLBACK_HOST_ALLOC) != 0u) {{
+"
+    )
+    .map_err(fmt_err)?;
+    append_com_invoke_loop(out);
+    write!(
+        out,
+        "    if ((pkt.out_com_flags & UVR_COM_OUT_FLAG_CALLBACK_HOST_ALLOC) != 0u) {{
         return 0x{HRESULT_E_NOTIMPL:016x}ull;
+    }}
+    if ((pkt.out_com_flags & UVR_COM_OUT_FLAG_CALLBACK_COM_ALLOC) != 0u) {{
+        return 0x000000008007000Eull;
     }}
     if (st == 0 && pkt.out_com_handle != 0u) {{
         struct uvr_com_proxy *reuse =
@@ -235,7 +236,7 @@ static uint64_t uvr_com_invoke_common(
 }}
 "
     )
-    .map_err(|source| ShimGenError::Format { source })
+    .map_err(fmt_err)
 }
 
 fn com_thunk_name(

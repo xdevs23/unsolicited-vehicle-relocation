@@ -92,6 +92,12 @@ pub enum ComCallbackRequest {
     EnsureAsyncWorker {
         return_value: u64,
     },
+    AllocateComTaskMemory {
+        size: u64,
+    },
+    EnsureEventWorker {
+        return_value: u64,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -121,6 +127,7 @@ impl ComCallbackRequest {
 pub struct ComInvokeContext {
     pub has_host_allocator: bool,
     pub host_alloc_result: Option<u64>,
+    pub com_alloc_result: Option<u64>,
     pub guest_callback_result: Option<GuestCallbackResult>,
 }
 
@@ -158,7 +165,10 @@ pub trait ComDispatcher: Send + Sync {
         args: &[u64],
         ctx: ComInvokeContext,
     ) -> ComInvokeOutcome {
-        if ctx.host_alloc_result.is_some() || ctx.guest_callback_result.is_some() {
+        if ctx.host_alloc_result.is_some()
+            || ctx.com_alloc_result.is_some()
+            || ctx.guest_callback_result.is_some()
+        {
             return ComInvokeOutcome::Completed(ComCallOutcome {
                 status: ApiStatus::InvalidArgument,
                 return_value: 0,

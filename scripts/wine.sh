@@ -60,6 +60,53 @@ fi
 if [[ -f "$carrier_dlls/x86_64-windows/uvr_carrier.dll" ]]; then
   ln -sfn "$carrier_dlls/x86_64-windows/uvr_carrier.dll" "$sys32_dir/uvr_carrier.dll"
 fi
+if [[ -f "$carrier_dir/shims/mmdevapi.dll" ]]; then
+  ln -sfn "$carrier_dir/shims/mmdevapi.dll" "$sys32_dir/mmdevapi.dll"
+fi
+
+has_mmdev_reg_section() {
+  local reg_file="$1"
+  local clsid="$2"
+  local section_re='^\[SOFTWARE\\\\CLASSES\\\\CLSID\\\\\{'"$clsid"'}\\\\INPROCSERVER32\]([[:space:]]+[0-9]+)?$'
+  local line
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    line="${line%$'\r'}"
+    if [[ "${line^^}" =~ $section_re ]]; then
+      return 0
+    fi
+  done < "$reg_file"
+  return 1
+}
+
+has_running_wineserver() {
+  local prefix="$1"
+  local dev ino server_dir
+  if [[ ! -d "$prefix" ]]; then
+    return 1
+  fi
+  read -r dev ino < <(stat -L -c '%d %i' "$prefix")
+  printf -v server_dir '/tmp/.wine-%u/server-%x-%x' "$(id -u)" "$dev" "$ino"
+  [[ -S "$server_dir/socket" ]]
+}
+
+mmdev_clsid="BCDE0395-E52F-467C-8E3D-C4579291692E"
+system_reg="$WINEPREFIX/system.reg"
+seed_mmdev_reg=0
+if [[ ! -f "$system_reg" ]]; then
+  seed_mmdev_reg=1
+elif ! has_mmdev_reg_section "$system_reg" "$mmdev_clsid"; then
+  seed_mmdev_reg=1
+fi
+if [[ "$seed_mmdev_reg" -eq 1 ]]; then
+  if has_running_wineserver "$WINEPREFIX"; then
+    printf 'warning: wineserver is running for %s; skipping system.reg seed\n' "$WINEPREFIX" >&2
+  else
+    if [[ ! -f "$system_reg" ]]; then
+      printf 'WINE REGISTRY Version 2\n;; All keys relative to \\\\Machine\n\n#arch=win64\n' > "$system_reg"
+    fi
+    printf '\n[Software\\\\Classes\\\\CLSID\\\\{%s}\\\\InprocServer32]\n@="C:\\\\windows\\\\system32\\\\mmdevapi.dll"\n"ThreadingModel"="Both"\n' "$mmdev_clsid" >> "$system_reg"
+  fi
+fi
 
 export WINEDEBUG="${WINEDEBUG:--all}"
 

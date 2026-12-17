@@ -5,6 +5,8 @@ pub mod bridge;
 mod bridge_packet;
 #[forbid(unsafe_code)]
 mod dispatch;
+#[forbid(unsafe_code)]
+mod event_worker;
 mod keyboard_bridge;
 mod monitor;
 mod monitor_hud;
@@ -26,6 +28,8 @@ mod tests_monitor_hud;
 #[cfg(test)]
 #[forbid(unsafe_code)]
 mod tests_surface_alloc;
+#[cfg(test)]
+mod tests_wasapi_bridge;
 
 #[cfg(test)]
 mod tests {

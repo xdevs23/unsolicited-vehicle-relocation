@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MIT
 
+use std::time::Instant;
+
 use uvr_guest_mem::{
     arg_u32_at, read_bytes, read_f32_slice, write_aligned, write_bytes, write_f32_slice,
 };
@@ -10,6 +12,7 @@ use crate::xaudio2::{XAudio2Module, com_error, com_hresult, com_not_impl};
 use crate::xaudio2_abi::{
     XAUDIO2_FILTER_PARAMETERS_WIRE_SIZE, XAudio2FilterParameters, XAudio2VoiceDetails,
 };
+use crate::xaudio2_mixer::pump_affected_voices;
 use crate::xaudio2_state::{VoiceCommonState, XAudio2Tables};
 
 #[derive(Clone, Copy)]
@@ -214,14 +217,20 @@ impl XAudio2Module {
         let Some(bits) = arg_u32_at(args, 0) else {
             return com_hresult(HRESULT_E_INVALIDARG);
         };
-        let mut tables = match self.inner.lock_tables() {
-            Ok(guard) => guard,
-            Err(err) => return com_error(&err),
-        };
-        let Some(voice) = common_mut(&mut tables, kind, handle) else {
-            return com_error(&AudioError::InvalidHandle);
-        };
-        voice.volume = f32::from_bits(bits);
+        let now = Instant::now();
+        let mut rendered = Vec::new();
+        {
+            let mut tables = match self.inner.lock_tables() {
+                Ok(guard) => guard,
+                Err(err) => return com_error(&err),
+            };
+            pump_affected_voices(&mut tables, kind, handle, now, &mut rendered);
+            let Some(voice) = common_mut(&mut tables, kind, handle) else {
+                return com_error(&AudioError::InvalidHandle);
+            };
+            voice.volume = f32::from_bits(bits);
+        }
+        self.inner.submit_rendered(&rendered);
         com_hresult(HRESULT_S_OK)
     }
 
@@ -263,14 +272,20 @@ impl XAudio2Module {
             Ok(values) => values,
             Err(err) => return com_error(&AudioError::from(err)),
         };
-        let mut tables = match self.inner.lock_tables() {
-            Ok(guard) => guard,
-            Err(err) => return com_error(&err),
-        };
-        let Some(voice) = common_mut(&mut tables, kind, handle) else {
-            return com_error(&AudioError::InvalidHandle);
-        };
-        voice.channel_volumes = volumes;
+        let now = Instant::now();
+        let mut rendered = Vec::new();
+        {
+            let mut tables = match self.inner.lock_tables() {
+                Ok(guard) => guard,
+                Err(err) => return com_error(&err),
+            };
+            pump_affected_voices(&mut tables, kind, handle, now, &mut rendered);
+            let Some(voice) = common_mut(&mut tables, kind, handle) else {
+                return com_error(&AudioError::InvalidHandle);
+            };
+            voice.channel_volumes = volumes;
+        }
+        self.inner.submit_rendered(&rendered);
         com_hresult(HRESULT_S_OK)
     }
 
@@ -343,17 +358,23 @@ impl XAudio2Module {
             Ok(values) => values,
             Err(err) => return com_error(&AudioError::from(err)),
         };
-        let mut tables = match self.inner.lock_tables() {
-            Ok(guard) => guard,
-            Err(err) => return com_error(&err),
-        };
-        let Some(voice) = common_mut(&mut tables, kind, handle) else {
-            return com_error(&AudioError::InvalidHandle);
-        };
-        let previous = voice
-            .output_matrices
-            .insert(dest_voice, (src_ch, dst_ch, matrix));
-        drop(previous);
+        let now = Instant::now();
+        let mut rendered = Vec::new();
+        {
+            let mut tables = match self.inner.lock_tables() {
+                Ok(guard) => guard,
+                Err(err) => return com_error(&err),
+            };
+            pump_affected_voices(&mut tables, kind, handle, now, &mut rendered);
+            let Some(voice) = common_mut(&mut tables, kind, handle) else {
+                return com_error(&AudioError::InvalidHandle);
+            };
+            let previous = voice
+                .output_matrices
+                .insert(dest_voice, (src_ch, dst_ch, matrix));
+            drop(previous);
+        }
+        self.inner.submit_rendered(&rendered);
         com_hresult(HRESULT_S_OK)
     }
 
@@ -436,7 +457,7 @@ impl XAudio2Module {
             },
             Err(err) => return com_error(&err),
         };
-        // SAFETY: `write_aligned` verifies non-null, alignment, and bounds; caller owns `DWORD*`.
+        // SAFETY: `write_aligned` verifies non-null, alignment, and non-overflowing bounds; caller owns `DWORD*`.
         match unsafe { write_aligned(out_ptr, mask) } {
             Ok(()) => com_hresult(HRESULT_S_OK),
             Err(err) => com_error(&AudioError::from(err)),

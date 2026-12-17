@@ -151,7 +151,109 @@ static void uvr_ensure_async_worker(void) {{
     .map_err(|source| ShimGenError::Format { source })
 }
 
+pub(crate) fn append_allocator_resolvers(out: &mut String) {
+    out.push_str(
+        "
+static const uint32_t UVR_HEAP_ZERO_MEMORY = 8u;
+
+static const void *const *uvr_com_find_vtbl(uint32_t iface_id);
+static int32_t uvr_com_ensure_vtables_registered(void);
+
+static const struct uvr_xmem_allocation_hooks *g_xmem_hooks = NULL;
+static volatile int32_t g_xmem_hooks_resolved = 0;
+
+static const struct uvr_xmem_allocation_hooks *uvr_resolve_xmem_hooks(void) {
+    if (__atomic_load_n(&g_xmem_hooks_resolved, __ATOMIC_ACQUIRE) != 0) {
+        return __atomic_load_n(&g_xmem_hooks, __ATOMIC_RELAXED);
+    }
+    HMODULE exe = GetModuleHandleA(NULL);
+    const struct uvr_xmem_allocation_hooks *hooks = NULL;
+    if (exe != NULL) {
+        hooks = (const struct uvr_xmem_allocation_hooks *)(void *)GetProcAddress(
+            exe,
+            \"__XMemAllocationHooks__\"
+        );
+    }
+    __atomic_store_n(&g_xmem_hooks, hooks, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_xmem_hooks_resolved, 1, __ATOMIC_RELEASE);
+    return hooks;
+}
+
+typedef void *(__stdcall *uvr_co_task_mem_alloc_fn)(size_t cb);
+static uvr_co_task_mem_alloc_fn g_co_task_mem_alloc = NULL;
+
+static uvr_co_task_mem_alloc_fn uvr_resolve_co_task_mem_alloc(void) {
+    uvr_co_task_mem_alloc_fn cached = __atomic_load_n(&g_co_task_mem_alloc, __ATOMIC_ACQUIRE);
+    if (cached != NULL) {
+        return cached;
+    }
+    HMODULE ole32 = GetModuleHandleA(\"ole32.dll\");
+    if (ole32 == NULL) {
+        ole32 = LoadLibraryA(\"ole32.dll\");
+    }
+    if (ole32 == NULL) {
+        return NULL;
+    }
+    uvr_co_task_mem_alloc_fn fn =
+        (uvr_co_task_mem_alloc_fn)(void *)GetProcAddress(ole32, \"CoTaskMemAlloc\");
+    if (fn != NULL) {
+        __atomic_store_n(&g_co_task_mem_alloc, fn, __ATOMIC_RELEASE);
+    }
+    return fn;
+}
+",
+    );
+}
+
+fn append_event_worker_helpers(out: &mut String) -> Result<(), ShimGenError> {
+    write!(
+        out,
+        "
+static volatile long g_uvr_event_worker_active = 0;
+
+static DWORD __stdcall uvr_event_worker_proc(void *param) {{
+    (void)param;
+    for (;;) {{
+        if (g_dispatch == NULL || g_handle == 0u) {{
+            break;
+        }}
+        struct uvr_event_signal_args pkt;
+        pkt.event_handle = 0u;
+        pkt.action = UVR_EVENT_SIGNAL_ACTION_EXIT;
+        pkt.status = 0;
+        NTSTATUS st = g_dispatch(g_handle, UVR_OP_WAIT_EVENT_SIGNAL, &pkt);
+        if (st != 0 || pkt.action == UVR_EVENT_SIGNAL_ACTION_EXIT) {{
+            break;
+        }}
+        if (pkt.event_handle != 0u) {{
+            if (pkt.action == UVR_EVENT_SIGNAL_ACTION_SET) {{
+                (void)SetEvent((HANDLE)(uintptr_t)pkt.event_handle);
+            }} else if (pkt.action == UVR_EVENT_SIGNAL_ACTION_CLOSE) {{
+                (void)CloseHandle((HANDLE)(uintptr_t)pkt.event_handle);
+            }}
+        }}
+    }}
+    __atomic_store_n(&g_uvr_event_worker_active, 0, __ATOMIC_RELEASE);
+    return 0u;
+}}
+
+static void uvr_ensure_event_worker(void) {{
+    if (__sync_bool_compare_and_swap(&g_uvr_event_worker_active, 0, 1)) {{
+        HANDLE thread = CreateThread(NULL, 0u, uvr_event_worker_proc, NULL, 0u, NULL);
+        if (thread != NULL) {{
+            (void)CloseHandle(thread);
+        }} else {{
+            __atomic_store_n(&g_uvr_event_worker_active, 0, __ATOMIC_RELEASE);
+        }}
+    }}
+}}
+"
+    )
+    .map_err(|source| ShimGenError::Format { source })
+}
+
 pub(crate) fn append_async_worker_helpers(out: &mut String) -> Result<(), ShimGenError> {
     append_guest_callback_helpers(out)?;
-    append_async_worker_pool(out)
+    append_async_worker_pool(out)?;
+    append_event_worker_helpers(out)
 }

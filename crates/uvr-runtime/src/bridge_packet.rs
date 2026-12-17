@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: MIT
 
 use uvr_bridge_abi::{
-    BridgeStatus, COM_OUT_FLAG_CALLBACK_CONTINUE, COM_OUT_FLAG_CALLBACK_GUEST_CALL,
-    COM_OUT_FLAG_CALLBACK_HOST_ALLOC, COM_OUT_FLAG_ENSURE_ASYNC_WORKER, ComInvokeArgs,
+    BridgeStatus, COM_OUT_FLAG_CALLBACK_COM_ALLOC, COM_OUT_FLAG_CALLBACK_CONTINUE,
+    COM_OUT_FLAG_CALLBACK_GUEST_CALL, COM_OUT_FLAG_CALLBACK_HOST_ALLOC,
+    COM_OUT_FLAG_ENSURE_ASYNC_WORKER, COM_OUT_FLAG_ENSURE_EVENT_WORKER, ComInvokeArgs,
     ComReleaseArgs,
 };
 use uvr_runtime_core::{ComCallbackRequest, CreatedComObject};
@@ -93,6 +94,15 @@ pub(crate) fn apply_com_callback_request(
         ComCallbackRequest::EnsureAsyncWorker { return_value } => {
             packet.return_value = return_value;
             packet.out_com_flags = COM_OUT_FLAG_ENSURE_ASYNC_WORKER;
+        }
+        ComCallbackRequest::AllocateComTaskMemory { size } => {
+            packet.return_value = 0;
+            packet.callback_size = size;
+            packet.out_com_flags = COM_OUT_FLAG_CALLBACK_COM_ALLOC;
+        }
+        ComCallbackRequest::EnsureEventWorker { return_value } => {
+            packet.return_value = return_value;
+            packet.out_com_flags = COM_OUT_FLAG_ENSURE_EVENT_WORKER;
         }
     }
     BridgeStatus::Success

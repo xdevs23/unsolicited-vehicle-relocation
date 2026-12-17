@@ -1,0 +1,18 @@
+# SPDX-License-Identifier: MIT
+[package]
+name = "uvr-audio-pipewire"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[package.metadata.uvr]
+role = "implementation"
+layer = "hle"
+
+[dependencies]
+uvr-audio-codec.workspace = true
+uvr-registry-core.workspace = true
+uvr-runtime-core.workspace = true
+
+[lints]
+workspace = true

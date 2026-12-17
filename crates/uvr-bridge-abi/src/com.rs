@@ -45,6 +45,17 @@ pub enum ComInterfaceId {
     XPersistentLocalStorageApi = 38,
     XDisplayHdrApi = 39,
     XSpeechSynthesizerApi = 40,
+    WasapiClassFactory = 41,
+    MMDeviceEnumerator = 42,
+    MMDeviceCollection = 43,
+    MMDevice = 44,
+    AudioFormatEnumerator = 45,
+    SpatialAudioClient = 46,
+    SpatialAudioObjectRenderStream = 47,
+    SpatialAudioObject = 48,
+    AudioClient = 49,
+    AudioRenderClient = 50,
+    PropertyStore = 51,
 }
 
 impl ComInterfaceId {
@@ -91,6 +102,17 @@ impl ComInterfaceId {
             38 => Some(Self::XPersistentLocalStorageApi),
             39 => Some(Self::XDisplayHdrApi),
             40 => Some(Self::XSpeechSynthesizerApi),
+            41 => Some(Self::WasapiClassFactory),
+            42 => Some(Self::MMDeviceEnumerator),
+            43 => Some(Self::MMDeviceCollection),
+            44 => Some(Self::MMDevice),
+            45 => Some(Self::AudioFormatEnumerator),
+            46 => Some(Self::SpatialAudioClient),
+            47 => Some(Self::SpatialAudioObjectRenderStream),
+            48 => Some(Self::SpatialAudioObject),
+            49 => Some(Self::AudioClient),
+            50 => Some(Self::AudioRenderClient),
+            51 => Some(Self::PropertyStore),
             _ => None,
         }
     }

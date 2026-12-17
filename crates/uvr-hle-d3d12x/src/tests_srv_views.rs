@@ -175,6 +175,7 @@ pub(crate) fn create_live_cbv_heap(
         ComInvokeContext {
             has_host_allocator: true,
             host_alloc_result: Some(backing.addr()),
+            com_alloc_result: None,
             guest_callback_result: None,
         },
     );
@@ -202,6 +203,7 @@ pub(crate) fn ok_live(module: &D3D12XModule, obj: CreatedComObject, slot: u16, a
         ComInvokeContext {
             has_host_allocator: true,
             host_alloc_result: None,
+            com_alloc_result: None,
             guest_callback_result: None,
         },
     );

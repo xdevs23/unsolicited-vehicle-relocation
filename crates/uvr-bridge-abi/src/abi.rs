@@ -3,7 +3,7 @@
 use std::fmt;
 
 pub const BRIDGE_ABI_VERSION: u32 = 1;
-pub const BRIDGE_OP_COUNT: usize = 7;
+pub const BRIDGE_OP_COUNT: usize = 8;
 pub const MAX_INVOKE_ARGS: usize = 12;
 pub const MAX_CALLBACK_ARGS: usize = 6;
 
@@ -14,14 +14,21 @@ pub const INVOKE_KNOWN_FLAGS: u32 = INVOKE_FLAG_HAS_ORDINAL | INVOKE_FLAG_USE_DL
 pub const COM_INVOKE_FLAG_HAS_HOST_ALLOCATOR: u32 = 1 << 0;
 pub const COM_INVOKE_FLAG_HOST_ALLOC_DONE: u32 = 1 << 1;
 pub const COM_INVOKE_FLAG_GUEST_CALL_DONE: u32 = 1 << 2;
+pub const COM_INVOKE_FLAG_COM_ALLOC_DONE: u32 = 1 << 3;
 pub const COM_INVOKE_KNOWN_FLAGS: u32 = COM_INVOKE_FLAG_HAS_HOST_ALLOCATOR
     | COM_INVOKE_FLAG_HOST_ALLOC_DONE
-    | COM_INVOKE_FLAG_GUEST_CALL_DONE;
+    | COM_INVOKE_FLAG_GUEST_CALL_DONE
+    | COM_INVOKE_FLAG_COM_ALLOC_DONE;
 pub const COM_OUT_FLAG_CALLBACK_HOST_ALLOC: u16 = 1 << 0;
 pub const COM_OUT_FLAG_CALLBACK_GUEST_CALL: u16 = 1 << 1;
 pub const COM_OUT_FLAG_ENSURE_ASYNC_WORKER: u16 = 1 << 2;
 pub const COM_OUT_FLAG_CALLBACK_CONTINUE: u16 = 1 << 3;
+pub const COM_OUT_FLAG_ENSURE_EVENT_WORKER: u16 = 1 << 4;
+pub const COM_OUT_FLAG_CALLBACK_COM_ALLOC: u16 = 1 << 5;
 pub const XASYNC_WORKER_WAIT_SLOT: u16 = 0xFFFF;
+pub const EVENT_SIGNAL_ACTION_EXIT: u32 = 0;
+pub const EVENT_SIGNAL_ACTION_SET: u32 = 1;
+pub const EVENT_SIGNAL_ACTION_CLOSE: u32 = 2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u32)]
@@ -33,6 +40,7 @@ pub enum BridgeOp {
     ComInvoke = 4,
     ComRelease = 5,
     RegisterComVtables = 6,
+    WaitEventSignal = 7,
 }
 
 impl BridgeOp {
@@ -46,6 +54,7 @@ impl BridgeOp {
             4 => Some(Self::ComInvoke),
             5 => Some(Self::ComRelease),
             6 => Some(Self::RegisterComVtables),
+            7 => Some(Self::WaitEventSignal),
             _ => None,
         }
     }
@@ -164,4 +173,12 @@ pub struct HealthArgs {
     pub loaded_modules: u32,
     pub initialized: u32,
     pub reserved: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(C)]
+pub struct EventSignalArgs {
+    pub event_handle: u64,
+    pub action: u32,
+    pub status: i32,
 }

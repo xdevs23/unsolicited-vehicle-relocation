@@ -5,14 +5,13 @@ use std::fmt;
 use std::io;
 
 use uvr_guest_mem::GuestMemError;
-use uvr_runtime_core::ApiStatus;
+use uvr_runtime_core::{ApiStatus, CarrierVmError};
 
 pub(crate) const HRESULT_S_OK: u64 = 0x0000_0000;
 pub(crate) const HRESULT_E_NOTIMPL: u64 = 0x8000_4001;
 pub(crate) const HRESULT_E_NOINTERFACE: u64 = 0x8000_4002;
 pub(crate) const HRESULT_E_POINTER: u64 = 0x8000_4003;
 pub(crate) const HRESULT_E_FAIL: u64 = 0x8000_4005;
-pub(crate) const HRESULT_E_PENDING: u64 = 0x8000_000A;
 pub(crate) const HRESULT_E_OUTOFMEMORY: u64 = 0x8007_000E;
 pub(crate) const HRESULT_E_INVALIDARG: u64 = 0x8007_0057;
 pub(crate) const XAUDIO2_E_INVALID_CALL: u64 = 0x8896_0001;
@@ -28,6 +27,7 @@ pub enum AudioError {
     StatePoisoned,
     SystemPageSizeUnavailable,
     MmapFailed { source: io::Error },
+    CarrierEventFailed { source: CarrierVmError },
 }
 
 impl AudioError {
@@ -38,10 +38,15 @@ impl AudioError {
             Self::InvalidAlignment { .. } | Self::InvalidArgument | Self::InvalidHandle => {
                 HRESULT_E_INVALIDARG
             }
-            Self::OutOfMemory | Self::MmapFailed { .. } => HRESULT_E_OUTOFMEMORY,
-            Self::Overflow | Self::StatePoisoned | Self::SystemPageSizeUnavailable => {
-                HRESULT_E_FAIL
-            }
+            Self::OutOfMemory
+            | Self::MmapFailed { .. }
+            | Self::CarrierEventFailed {
+                source: CarrierVmError::OutOfMemory,
+            } => HRESULT_E_OUTOFMEMORY,
+            Self::Overflow
+            | Self::StatePoisoned
+            | Self::SystemPageSizeUnavailable
+            | Self::CarrierEventFailed { .. } => HRESULT_E_FAIL,
         }
     }
 
@@ -56,7 +61,8 @@ impl AudioError {
             | Self::OutOfMemory
             | Self::Overflow
             | Self::SystemPageSizeUnavailable
-            | Self::MmapFailed { .. } => ApiStatus::Ok,
+            | Self::MmapFailed { .. }
+            | Self::CarrierEventFailed { .. } => ApiStatus::Ok,
         }
     }
 }
@@ -77,6 +83,9 @@ impl fmt::Display for AudioError {
                 f.write_str("system page size query via sysconf failed")
             }
             Self::MmapFailed { source } => write!(f, "APU heap mmap failed: {source}"),
+            Self::CarrierEventFailed { source } => {
+                write!(f, "carrier event operation failed: {source}")
+            }
         }
     }
 }
@@ -85,6 +94,7 @@ impl Error for AudioError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
             Self::MmapFailed { source } => Some(source),
+            Self::CarrierEventFailed { source } => Some(source),
             Self::NullPointer
             | Self::InvalidAlignment { .. }
             | Self::InvalidArgument

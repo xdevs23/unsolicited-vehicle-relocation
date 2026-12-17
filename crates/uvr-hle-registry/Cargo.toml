@@ -10,6 +10,7 @@ role = "registry"
 layer = "hle"
 
 [dependencies]
+uvr-audio-pipewire.workspace = true
 uvr-hle-audio.workspace = true
 uvr-hle-d3d12x.workspace = true
 uvr-hle-input.workspace = true

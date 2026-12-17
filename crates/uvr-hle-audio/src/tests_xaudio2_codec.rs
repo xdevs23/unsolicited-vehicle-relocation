@@ -1,10 +1,19 @@
 // SPDX-License-Identifier: MIT
 
+use std::sync::Arc;
+
+use uvr_bridge_abi::ComInterfaceId;
+use uvr_runtime_core::{ApiModule, ApiStatus, AudioBackend, ComDispatcher, SymbolKey};
+
+use crate::error::HRESULT_S_OK;
+use crate::sink::SilentAudioSink;
+use crate::tests::ptr_u64;
+use crate::xaudio2::XAudio2Module;
 use crate::xaudio2_abi::{
-    WAVEFORMATEX_WIRE_SIZE, WaveFormatEx, XAUDIO2_BUFFER_WIRE_SIZE,
-    XAUDIO2_PERFORMANCE_DATA_WIRE_SIZE, XAUDIO2_VOICE_DETAILS_WIRE_SIZE,
-    XAUDIO2_VOICE_STATE_WIRE_SIZE, XAudio2Buffer, XAudio2PerformanceData, XAudio2VoiceDetails,
-    XAudio2VoiceState,
+    WAVE_FORMAT_PCM, WAVEFORMATEX_WIRE_SIZE, WaveFormatEx, XAUDIO2_BUFFER_WIRE_SIZE,
+    XAUDIO2_FILTER_PARAMETERS_WIRE_SIZE, XAUDIO2_PERFORMANCE_DATA_WIRE_SIZE,
+    XAUDIO2_VOICE_DETAILS_WIRE_SIZE, XAUDIO2_VOICE_STATE_WIRE_SIZE, XAudio2Buffer,
+    XAudio2PerformanceData, XAudio2VoiceDetails, XAudio2VoiceState,
 };
 
 impl WaveFormatEx {
@@ -90,4 +99,135 @@ impl XAudio2PerformanceData {
             active_xma_streams: u32::from_le_bytes([b[60], b[61], b[62], b[63]]),
         }
     }
+}
+
+#[test]
+fn packed_xaudio2_wire_sizes_and_unaligned_round_trips() {
+    assert_eq!(WAVEFORMATEX_WIRE_SIZE, 18);
+    assert_eq!(XAUDIO2_BUFFER_WIRE_SIZE, 44);
+    assert_eq!(XAUDIO2_VOICE_STATE_WIRE_SIZE, 20);
+    assert_eq!(XAUDIO2_FILTER_PARAMETERS_WIRE_SIZE, 12);
+    assert_eq!(XAUDIO2_VOICE_DETAILS_WIRE_SIZE, 16);
+    assert_eq!(XAUDIO2_PERFORMANCE_DATA_WIRE_SIZE, 64);
+
+    let wfx = WaveFormatEx {
+        format_tag: WAVE_FORMAT_PCM,
+        channels: 2,
+        samples_per_sec: 48_000,
+        avg_bytes_per_sec: 192_000,
+        block_align: 4,
+        bits_per_sample: 16,
+        cb_size: 0,
+    };
+    assert_eq!(WaveFormatEx::from_le_bytes(wfx.to_le_bytes()), wfx);
+
+    let xbuf = XAudio2Buffer {
+        flags: 0x40,
+        audio_bytes: 4096,
+        audio_data: 0x1122_3344_5566_7788,
+        play_begin: 10,
+        play_length: 500,
+        loop_begin: 20,
+        loop_length: 100,
+        loop_count: 2,
+        context: 0xDEAD_BEEF_CAFE_BABE,
+    };
+    let buf_bytes = xbuf.to_le_bytes();
+    assert_eq!(&buf_bytes[36..44], &0xDEAD_BEEF_CAFE_BABEu64.to_le_bytes());
+    assert_eq!(XAudio2Buffer::from_le_bytes(buf_bytes), xbuf);
+
+    let state = XAudio2VoiceState {
+        current_buffer_context: 0xABCD,
+        buffers_queued: 3,
+        samples_played: 98_765,
+    };
+    let state_bytes = state.to_le_bytes();
+    assert_eq!(&state_bytes[12..20], &98_765u64.to_le_bytes());
+    assert_eq!(XAudio2VoiceState::from_le_bytes(state_bytes), state);
+}
+
+#[test]
+fn xaudio2_performance_data_is_scoped_per_engine() {
+    let fallback: Arc<dyn AudioBackend> = Arc::new(SilentAudioSink::new());
+    let xaudio2 = XAudio2Module::new(fallback);
+    let mut out1: u64 = 0;
+    let c1 = xaudio2.invoke(&SymbolKey::Ordinal(1), &[ptr_u64(&raw mut out1), 0, 0]);
+    let Some(eng1) = c1.created_object.map(|o| o.handle) else {
+        panic!("expected engine 1");
+    };
+    let mut out2: u64 = 0;
+    let c2 = xaudio2.invoke(&SymbolKey::Ordinal(1), &[ptr_u64(&raw mut out2), 0, 0]);
+    let Some(eng2) = c2.created_object.map(|o| o.handle) else {
+        panic!("expected engine 2");
+    };
+    let xa2_id = ComInterfaceId::XAudio2.as_u32();
+    let src_id = ComInterfaceId::XAudio2SourceVoice.as_u32();
+    let wfx = WaveFormatEx {
+        format_tag: WAVE_FORMAT_PCM,
+        channels: 2,
+        samples_per_sec: 48_000,
+        avg_bytes_per_sec: 192_000,
+        block_align: 4,
+        bits_per_sample: 16,
+        cb_size: 0,
+    };
+    let wfx_bytes = wfx.to_le_bytes();
+    let mut out_src: u64 = 0;
+    let src_res = xaudio2.invoke_com(
+        xa2_id,
+        eng1,
+        5,
+        &[
+            ptr_u64(&raw mut out_src),
+            ptr_u64(wfx_bytes.as_ptr()),
+            0,
+            u64::from(2.0f32.to_bits()),
+            0,
+            0,
+            0,
+        ],
+    );
+    assert_eq!(src_res.return_value, HRESULT_S_OK);
+    let Some(src) = src_res.created_object.map(|o| o.handle) else {
+        panic!("expected source voice");
+    };
+    assert_eq!(
+        xaudio2.invoke_com(src_id, src, 19, &[0, 0]).return_value,
+        HRESULT_S_OK
+    );
+
+    let mut perf1_raw = [0u8; XAUDIO2_PERFORMANCE_DATA_WIRE_SIZE];
+    let mut perf2_raw = [0u8; XAUDIO2_PERFORMANCE_DATA_WIRE_SIZE];
+    assert_eq!(
+        xaudio2
+            .invoke_com(xa2_id, eng1, 11, &[ptr_u64(perf1_raw.as_mut_ptr())])
+            .status,
+        ApiStatus::Ok
+    );
+    assert_eq!(
+        xaudio2
+            .invoke_com(xa2_id, eng2, 11, &[ptr_u64(perf2_raw.as_mut_ptr())])
+            .status,
+        ApiStatus::Ok
+    );
+    let perf1 = XAudio2PerformanceData::from_le_bytes(perf1_raw);
+    let perf2 = XAudio2PerformanceData::from_le_bytes(perf2_raw);
+    assert_eq!(
+        (
+            perf1.total_source_voice_count,
+            perf1.active_source_voice_count
+        ),
+        (1, 1)
+    );
+    assert_eq!(
+        (
+            perf2.total_source_voice_count,
+            perf2.active_source_voice_count
+        ),
+        (0, 0)
+    );
+
+    xaudio2.release_com(src_id, src);
+    xaudio2.release_com(xa2_id, eng1);
+    xaudio2.release_com(xa2_id, eng2);
 }

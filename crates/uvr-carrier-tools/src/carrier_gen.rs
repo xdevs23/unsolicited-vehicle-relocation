@@ -4,7 +4,8 @@ use std::fmt::Write as _;
 use std::mem::{offset_of, size_of};
 
 use uvr_bridge_abi::{
-    BRIDGE_ABI_VERSION, BridgeOp, BridgeStatus, CARRIER_DLL_NAME, HealthArgs,
+    BRIDGE_ABI_VERSION, BridgeOp, BridgeStatus, CARRIER_DLL_NAME, EVENT_SIGNAL_ACTION_CLOSE,
+    EVENT_SIGNAL_ACTION_EXIT, EVENT_SIGNAL_ACTION_SET, EventSignalArgs, HealthArgs,
     INVOKE_FLAG_HAS_ORDINAL, INVOKE_FLAG_USE_DLL_NAME, InitArgs, InvokeArgs, MAX_INVOKE_ARGS,
 };
 
@@ -90,6 +91,11 @@ fn append_carrier_layout_asserts(out: &mut String) -> Result<(), ShimGenError> {
     let health_off_init = offset_of!(HealthArgs, initialized);
     let health_off_res = offset_of!(HealthArgs, reserved);
 
+    let ev_size = size_of::<EventSignalArgs>();
+    let ev_off_handle = offset_of!(EventSignalArgs, event_handle);
+    let ev_off_action = offset_of!(EventSignalArgs, action);
+    let ev_off_status = offset_of!(EventSignalArgs, status);
+
     write!(
         out,
         "
@@ -121,22 +127,18 @@ _Static_assert(offsetof(struct uvr_health_args, abi_version) == {health_off_abi}
 _Static_assert(offsetof(struct uvr_health_args, loaded_modules) == {health_off_mods}, \"uvr_health_args.loaded_modules\");
 _Static_assert(offsetof(struct uvr_health_args, initialized) == {health_off_init}, \"uvr_health_args.initialized\");
 _Static_assert(offsetof(struct uvr_health_args, reserved) == {health_off_res}, \"uvr_health_args.reserved\");
+
+_Static_assert(sizeof(struct uvr_event_signal_args) == {ev_size}, \"uvr_event_signal_args size\");
+_Static_assert(offsetof(struct uvr_event_signal_args, event_handle) == {ev_off_handle}, \"uvr_event_signal_args.event_handle\");
+_Static_assert(offsetof(struct uvr_event_signal_args, action) == {ev_off_action}, \"uvr_event_signal_args.action\");
+_Static_assert(offsetof(struct uvr_event_signal_args, status) == {ev_off_status}, \"uvr_event_signal_args.status\");
 "
     )
     .map_err(|source| ShimGenError::Format { source })
 }
 
-fn append_carrier_types(out: &mut String) -> Result<(), ShimGenError> {
-    let op_init = BridgeOp::Init.as_u32();
-    let op_shutdown = BridgeOp::Shutdown.as_u32();
-    let op_invoke = BridgeOp::InvokeSymbol.as_u32();
-    let op_health = BridgeOp::QueryHealth.as_u32();
-    let op_com_invoke = BridgeOp::ComInvoke.as_u32();
-    let op_com_release = BridgeOp::ComRelease.as_u32();
-    let op_register_vtbls = BridgeOp::RegisterComVtables.as_u32();
-
-    write!(
-        out,
+fn append_win32_decls(out: &mut String) {
+    out.push_str(
         "/* SPDX-License-Identifier: MIT */
 #define UVR_CARRIER_BUILDING
 #include \"uvr_carrier.h\"
@@ -154,6 +156,7 @@ typedef uint64_t unixlib_handle_t;
 
 typedef DWORD (__stdcall *uvr_thread_start_fn)(void *param);
 __declspec(dllimport) HMODULE __stdcall GetModuleHandleA(const char *name);
+__declspec(dllimport) HMODULE __stdcall LoadLibraryA(const char *name);
 __declspec(dllimport) FARPROC __stdcall GetProcAddress(HMODULE mod, const char *name);
 __declspec(dllimport) HANDLE __stdcall GetCurrentProcess(void);
 __declspec(dllimport) HANDLE __stdcall GetProcessHeap(void);
@@ -167,6 +170,7 @@ __declspec(dllimport) HANDLE __stdcall CreateThread(
     DWORD creation_flags,
     DWORD *out_thread_id
 );
+__declspec(dllimport) BOOL __stdcall SetEvent(HANDLE event);
 __declspec(dllimport) BOOL __stdcall CloseHandle(HANDLE handle);
 
 typedef NTSTATUS (__stdcall *nt_query_virtual_memory_t)(
@@ -182,7 +186,24 @@ typedef NTSTATUS (__stdcall *unix_call_dispatcher_t)(
     unsigned int code,
     void *args
 );
+",
+    );
+}
 
+fn append_carrier_types(out: &mut String) -> Result<(), ShimGenError> {
+    append_win32_decls(out);
+    let op_init = BridgeOp::Init.as_u32();
+    let op_shutdown = BridgeOp::Shutdown.as_u32();
+    let op_invoke = BridgeOp::InvokeSymbol.as_u32();
+    let op_health = BridgeOp::QueryHealth.as_u32();
+    let op_com_invoke = BridgeOp::ComInvoke.as_u32();
+    let op_com_release = BridgeOp::ComRelease.as_u32();
+    let op_register_vtbls = BridgeOp::RegisterComVtables.as_u32();
+    let op_wait_event_signal = BridgeOp::WaitEventSignal.as_u32();
+
+    write!(
+        out,
+        "
 enum uvr_bridge_op {{
     UVR_OP_INIT = {op_init}u,
     UVR_OP_SHUTDOWN = {op_shutdown}u,
@@ -190,7 +211,14 @@ enum uvr_bridge_op {{
     UVR_OP_QUERY_HEALTH = {op_health}u,
     UVR_OP_COM_INVOKE = {op_com_invoke}u,
     UVR_OP_COM_RELEASE = {op_com_release}u,
-    UVR_OP_REGISTER_COM_VTABLES = {op_register_vtbls}u
+    UVR_OP_REGISTER_COM_VTABLES = {op_register_vtbls}u,
+    UVR_OP_WAIT_EVENT_SIGNAL = {op_wait_event_signal}u
+}};
+
+enum uvr_event_signal_action {{
+    UVR_EVENT_SIGNAL_ACTION_EXIT = {EVENT_SIGNAL_ACTION_EXIT}u,
+    UVR_EVENT_SIGNAL_ACTION_SET = {EVENT_SIGNAL_ACTION_SET}u,
+    UVR_EVENT_SIGNAL_ACTION_CLOSE = {EVENT_SIGNAL_ACTION_CLOSE}u
 }};
 
 enum uvr_invoke_flags {{
@@ -228,6 +256,12 @@ struct uvr_health_args {{
     uint32_t loaded_modules;
     uint32_t initialized;
     uint32_t reserved;
+}};
+
+struct uvr_event_signal_args {{
+    uint64_t event_handle;
+    uint32_t action;
+    int32_t status;
 }};
 "
     )
@@ -351,6 +385,9 @@ uint64_t __stdcall uvr_carrier_invoke(
     pkt.out_com_flags = 0u;
     pkt.out_com_handle = 0u;
     NTSTATUS st = g_dispatch(g_handle, UVR_OP_INVOKE_SYMBOL, &pkt);
+    if (st == 0 && (pkt.out_com_flags & UVR_COM_OUT_FLAG_ENSURE_EVENT_WORKER) != 0u) {{
+        uvr_ensure_event_worker();
+    }}
     if (st == 0 && pkt.out_com_handle != 0u) {{
         (void)uvr_com_write_out_proxy(
             pkt.args,

@@ -14,6 +14,7 @@ pub enum CarrierVmError {
     InvalidSize,
     OutOfMemory,
     SystemFailure { code: i32 },
+    NotOnCarrierThread,
     Unsupported,
 }
 
@@ -29,6 +30,9 @@ impl fmt::Display for CarrierVmError {
                     "carrier host call failed with status 0x{:08x}",
                     code.cast_unsigned()
                 )
+            }
+            Self::NotOnCarrierThread => {
+                f.write_str("carrier host operation requires a carrier thread")
             }
             Self::Unsupported => f.write_str("carrier host operation is unavailable"),
         }
@@ -55,6 +59,22 @@ pub trait CarrierHost: Send + Sync {
     fn release_va(&self, base: u64, size: usize) -> Result<(), CarrierVmError>;
 
     fn signal_event(&self, event_handle: NonZeroU64) -> Result<(), CarrierVmError>;
+
+    fn create_event(
+        &self,
+        _manual_reset: bool,
+        _initial_state: bool,
+    ) -> Result<NonZeroU64, CarrierVmError> {
+        Err(CarrierVmError::Unsupported)
+    }
+
+    fn duplicate_handle(&self, _handle: NonZeroU64) -> Result<NonZeroU64, CarrierVmError> {
+        Err(CarrierVmError::Unsupported)
+    }
+
+    fn close_handle(&self, _handle: NonZeroU64) -> Result<(), CarrierVmError> {
+        Err(CarrierVmError::Unsupported)
+    }
 }
 
 pub trait CarrierHostConsumer: Send + Sync {

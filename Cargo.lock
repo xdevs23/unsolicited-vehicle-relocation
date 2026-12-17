@@ -323,6 +323,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
 
 [[package]]
+name = "opus-pure"
+version = "0.2.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5698f600b1e6ade6b0122e8de6f94c30cb2d15cd74df2e0e34ebaeca3c6ba7f7"
+
+[[package]]
 name = "owned_ttf_parser"
 version = "0.25.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -614,6 +620,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "uvr-audio-codec"
+version = "0.1.0"
+dependencies = [
+ "opus-pure",
+]
+
+[[package]]
+name = "uvr-audio-pipewire"
+version = "0.1.0"
+dependencies = [
+ "uvr-audio-codec",
+ "uvr-registry-core",
+ "uvr-runtime-core",
+]
+
+[[package]]
 name = "uvr-bridge-abi"
 version = "0.1.0"
 
@@ -707,6 +729,8 @@ dependencies = [
 name = "uvr-hle-audio"
 version = "0.1.0"
 dependencies = [
+ "opus-pure",
+ "uvr-audio-codec",
  "uvr-bridge-abi",
  "uvr-guest-mem",
  "uvr-registry-core",
@@ -739,6 +763,7 @@ dependencies = [
 name = "uvr-hle-registry"
 version = "0.1.0"
 dependencies = [
+ "uvr-audio-pipewire",
  "uvr-gfx-core",
  "uvr-hle-audio",
  "uvr-hle-d3d12x",

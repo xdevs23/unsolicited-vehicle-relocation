@@ -45,6 +45,35 @@ pub(crate) const IID_IXAUDIO2: Guid = Guid {
     data4: [0xBE, 0x45, 0x1B, 0x2A, 0x3F, 0xE7, 0x21, 0x0D],
 };
 
+pub(crate) const KSDATAFORMAT_SUBTYPE_PCM: Guid = Guid {
+    data1: 0x0000_0001,
+    data2: 0x0000,
+    data3: 0x0010,
+    data4: [0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71],
+};
+
+pub(crate) const KSDATAFORMAT_SUBTYPE_IEEE_FLOAT: Guid = Guid {
+    data1: 0x0000_0003,
+    data2: 0x0000,
+    data3: 0x0010,
+    data4: [0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71],
+};
+
+pub(crate) const WAVEFORMATEXTENSIBLE_SUBFORMAT_OFFSET: u64 = 24;
+pub(crate) const WAVEFORMATEXTENSIBLE_MIN_CB_SIZE: u16 = 22;
+
+impl Guid {
+    #[must_use]
+    pub(crate) const fn from_le_bytes(b: [u8; 16]) -> Self {
+        Self {
+            data1: u32::from_le_bytes([b[0], b[1], b[2], b[3]]),
+            data2: u16::from_le_bytes([b[4], b[5]]),
+            data3: u16::from_le_bytes([b[6], b[7]]),
+            data4: [b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]],
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) struct WaveFormatEx {
     pub(crate) format_tag: u16,

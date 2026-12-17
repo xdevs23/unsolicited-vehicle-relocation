@@ -10,10 +10,14 @@ role = "implementation"
 layer = "hle"
 
 [dependencies]
+uvr-audio-codec.workspace = true
 uvr-bridge-abi.workspace = true
 uvr-guest-mem.workspace = true
 uvr-registry-core.workspace = true
 uvr-runtime-core.workspace = true
+
+[dev-dependencies]
+opus-pure.workspace = true
 
 [lints]
 workspace = true

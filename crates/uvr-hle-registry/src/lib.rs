@@ -7,9 +7,10 @@ include!(concat!(env!("OUT_DIR"), "/registry.rs"));
 mod tests {
     use uvr_gfx_core::{PipelineResolverFactoryConsumerSlot, PresentSurfaceProviderConsumerSlot};
     use uvr_runtime_core::{
-        AddressSpaceSlot, ApiModuleSlot, AudioBackendSlot, CarrierHostConsumerSlot,
-        ComDispatcherSlot, PhysicalPageStoreConsumerSlot, PhysicalPageStoreSlot,
-        SurfaceLayoutCalculatorConsumerSlot, SurfaceLayoutCalculatorSlot, TelemetryConsumerSlot,
+        AddressSpaceSlot, ApiModuleSlot, AudioBackendConsumerSlot, AudioBackendSlot,
+        CarrierHostConsumerSlot, ComDispatcherSlot, PhysicalPageStoreConsumerSlot,
+        PhysicalPageStoreSlot, SurfaceLayoutCalculatorConsumerSlot, SurfaceLayoutCalculatorSlot,
+        TelemetryConsumerSlot,
     };
 
     use crate::build_store;
@@ -31,13 +32,14 @@ mod tests {
             "xapu.dll",
             "chad.dll",
             "xaudio2_9.dll",
+            "mmdevapi.dll",
         ];
         assert_eq!(
             store.all::<ApiModuleSlot>().map(|v| v.len()),
             Ok(expected.len())
         );
         assert_eq!(store.all::<AddressSpaceSlot>().map(|v| v.len()), Ok(1));
-        assert_eq!(store.all::<ComDispatcherSlot>().map(|v| v.len()), Ok(7));
+        assert_eq!(store.all::<ComDispatcherSlot>().map(|v| v.len()), Ok(8));
         assert_eq!(
             store.all::<SurfaceLayoutCalculatorSlot>().map(|v| v.len()),
             Ok(1)
@@ -50,8 +52,12 @@ mod tests {
         );
         assert_eq!(store.all::<AudioBackendSlot>().map(|v| v.len()), Ok(1));
         assert_eq!(
-            store.all::<CarrierHostConsumerSlot>().map(|v| v.len()),
+            store.all::<AudioBackendConsumerSlot>().map(|v| v.len()),
             Ok(2)
+        );
+        assert_eq!(
+            store.all::<CarrierHostConsumerSlot>().map(|v| v.len()),
+            Ok(4)
         );
         assert_eq!(
             store

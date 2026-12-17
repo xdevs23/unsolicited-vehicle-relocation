@@ -165,6 +165,31 @@ pub(crate) struct ApuBlock {
     pub(crate) raw_size: u64,
 }
 
+pub(crate) struct ShapeRegionEntry {
+    pub(crate) region: MappedApuRegion,
+    pub(crate) apu_base: u32,
+}
+
+impl ShapeRegionEntry {
+    pub(crate) fn va_to_apu(&self, va: u64) -> Option<u32> {
+        if !self.region.contains_range(va, 0) {
+            return None;
+        }
+        let offset = u32::try_from(va.checked_sub(self.region.base())?).ok()?;
+        self.apu_base.checked_add(offset)
+    }
+
+    pub(crate) fn apu_to_va(&self, apu_addr: u32) -> Option<u64> {
+        let size_u32 = u32::try_from(self.region.size()).ok()?;
+        let end = self.apu_base.checked_add(size_u32)?;
+        if apu_addr < self.apu_base || apu_addr >= end {
+            return None;
+        }
+        let offset = u64::from(apu_addr - self.apu_base);
+        self.region.base().checked_add(offset)
+    }
+}
+
 pub(crate) struct ApuHeap {
     pub(crate) region: MappedApuRegion,
     pub(crate) apu_base: u32,

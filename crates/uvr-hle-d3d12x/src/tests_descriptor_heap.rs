@@ -47,6 +47,7 @@ fn create_descriptor_heap_requests_host_allocator_and_tracks_release() {
         ComInvokeContext {
             has_host_allocator: true,
             host_alloc_result: None,
+            com_alloc_result: None,
             guest_callback_result: None,
         },
     );
@@ -68,6 +69,7 @@ fn create_descriptor_heap_requests_host_allocator_and_tracks_release() {
         ComInvokeContext {
             has_host_allocator: true,
             host_alloc_result: Some(backed_ptr),
+            com_alloc_result: None,
             guest_callback_result: None,
         },
     );
@@ -97,6 +99,7 @@ fn create_descriptor_heap_requests_host_allocator_and_tracks_release() {
         ComInvokeContext {
             has_host_allocator: true,
             host_alloc_result: Some(0),
+            com_alloc_result: None,
             guest_callback_result: None,
         },
     );
@@ -148,6 +151,7 @@ fn create_non_shader_visible_descriptor_heap_has_zero_gpu_handle_and_frees() {
         ComInvokeContext {
             has_host_allocator: true,
             host_alloc_result: Some(non_sv_ptr),
+            com_alloc_result: None,
             guest_callback_result: None,
         },
     );

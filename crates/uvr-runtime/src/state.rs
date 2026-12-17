@@ -15,10 +15,11 @@ use uvr_gfx_core::{
 };
 use uvr_registry_core::{LayerStore, RegistryError};
 use uvr_runtime_core::{
-    ApiModule, ApiModuleSlot, CarrierHost, CarrierHostConsumerSlot, ComDispatcher,
-    ComDispatcherSlot, KeyboardInputSlot, PhysicalPageStoreConsumerSlot, PhysicalPageStoreSlot,
-    RuntimeError, SurfaceLayoutCalculatorConsumerSlot, SurfaceLayoutCalculatorSlot,
-    TelemetryConsumerSlot, TelemetrySink,
+    ApiModule, ApiModuleSlot, AudioBackendConsumerSlot, AudioBackendSlot, CarrierHost,
+    CarrierHostConsumerSlot, ComDispatcher, ComDispatcherSlot, KeyboardInputSlot,
+    PhysicalPageStoreConsumerSlot, PhysicalPageStoreSlot, RuntimeError,
+    SurfaceLayoutCalculatorConsumerSlot, SurfaceLayoutCalculatorSlot, TelemetryConsumerSlot,
+    TelemetrySink,
 };
 use uvr_shader_core::{PipelineCompilerSlot, ShaderStageTools};
 
@@ -30,6 +31,7 @@ pub struct RuntimeState {
     pub hle_modules: Vec<Box<dyn ApiModule>>,
     pub com_dispatchers: Vec<Box<dyn ComDispatcher>>,
     pub monitor: Arc<LiveMonitor>,
+    pub carrier_host: Arc<WineCarrierHost>,
     trace_file: Option<File>,
 }
 
@@ -55,6 +57,7 @@ fn shutdown_runtime_state(state: &RuntimeState) {
         dispatcher.shutdown();
     }
     state.monitor.shutdown();
+    state.carrier_host.shutdown_event_worker();
 }
 
 fn report_runtime_error(err: &RuntimeError) {
@@ -93,6 +96,31 @@ fn wire_keyboard_input(
         }
     }
     Ok(())
+}
+
+fn wire_audio_backend(hle_store: &mut LayerStore) -> Result<(), RegistryError> {
+    let audio_backend = hle_store
+        .all::<AudioBackendSlot>()?
+        .into_iter()
+        .next()
+        .cloned();
+    let audio_consumers = hle_store.take_all::<AudioBackendConsumerSlot>()?;
+    if let Some(backend) = audio_backend {
+        for consumer in audio_consumers {
+            consumer.attach_audio_backend(Arc::clone(&backend));
+        }
+    }
+    Ok(())
+}
+
+fn wire_carrier_host(hle_store: &mut LayerStore) -> Result<Arc<WineCarrierHost>, RegistryError> {
+    let wine_host = Arc::new(WineCarrierHost::new());
+    let carrier_host: Arc<dyn CarrierHost> = Arc::clone(&wine_host) as Arc<dyn CarrierHost>;
+    let carrier_consumers = hle_store.take_all::<CarrierHostConsumerSlot>()?;
+    for consumer in carrier_consumers {
+        consumer.attach_carrier_host(Arc::clone(&carrier_host));
+    }
+    Ok(wine_host)
 }
 
 impl RuntimeState {
@@ -139,11 +167,7 @@ impl RuntimeState {
                 source.attach_telemetry_consumer(Arc::clone(consumer));
             }
         }
-        let carrier_host: Arc<dyn CarrierHost> = Arc::new(WineCarrierHost::new());
-        let carrier_consumers = hle_store.take_all::<CarrierHostConsumerSlot>()?;
-        for consumer in carrier_consumers {
-            consumer.attach_carrier_host(Arc::clone(&carrier_host));
-        }
+        let wine_host = wire_carrier_host(&mut hle_store)?;
         let page_store = hle_store
             .all::<PhysicalPageStoreSlot>()?
             .into_iter()
@@ -167,6 +191,7 @@ impl RuntimeState {
                 consumer.attach_surface_layout_calculator(Arc::clone(&calc));
             }
         }
+        wire_audio_backend(&mut hle_store)?;
         let monitor = LiveMonitor::start_from_env();
         let hud_provider: Arc<dyn HudOverlayProvider> =
             Arc::clone(&monitor) as Arc<dyn HudOverlayProvider>;
@@ -195,6 +220,7 @@ impl RuntimeState {
             hle_modules,
             com_dispatchers,
             monitor,
+            carrier_host: wine_host,
             trace_file,
         })
     }
@@ -223,6 +249,11 @@ fn initialize_state() -> Result<Arc<RuntimeState>, BridgeStatus> {
         eprintln!("uvr-runtime: initialization failed: {err}");
         BridgeStatus::Unsuccessful
     })
+}
+
+pub fn current_runtime() -> Result<Option<Arc<RuntimeState>>, BridgeStatus> {
+    let guard = lock_state()?;
+    Ok(guard.as_ref().map(Arc::clone))
 }
 
 pub fn get_or_init_runtime() -> Result<Arc<RuntimeState>, BridgeStatus> {

@@ -1,0 +1,16 @@
+# SPDX-License-Identifier: MIT
+[package]
+name = "uvr-audio-codec"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[package.metadata.uvr]
+role = "core"
+layer = "hle"
+
+[dependencies]
+opus-pure.workspace = true
+
+[lints]
+workspace = true

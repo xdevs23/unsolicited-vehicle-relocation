@@ -135,6 +135,9 @@ ensure_dosdevice_link "$staging_dir" "d:"
 ensure_dosdevice_link "$scratch_dir" "t:"
 ensure_dosdevice_link "$data_dir/storage" "p:"
 
+if [[ -z "${PIPEWIRE_RUNTIME_DIR:-}" && ( -z "${XDG_RUNTIME_DIR:-}" || ! -S "$XDG_RUNTIME_DIR/pipewire-0" ) && -S /run/pipewire/pipewire-0 ]]; then
+  export PIPEWIRE_RUNTIME_DIR="/run/pipewire"
+fi
 if [[ -z "${PULSE_SERVER:-}" && ( -z "${XDG_RUNTIME_DIR:-}" || ! -S "$XDG_RUNTIME_DIR/pulse/native" ) && -S /run/pulse/native ]]; then
   export PULSE_SERVER="unix:/run/pulse/native"
 fi
@@ -176,7 +179,7 @@ shift 2
 if [[ -n "${WAYLAND_DISPLAY:-}" ]]; then
   export UVR_WAYLAND_DISPLAY="$WAYLAND_DISPLAY"
   export UVR_XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-}"
-  if [[ -z "${PIPEWIRE_RUNTIME_DIR:-}" && -n "${XDG_RUNTIME_DIR:-}" ]]; then
+  if [[ -z "${PIPEWIRE_RUNTIME_DIR:-}" && -n "${XDG_RUNTIME_DIR:-}" && -S "$XDG_RUNTIME_DIR/pipewire-0" ]]; then
     export PIPEWIRE_RUNTIME_DIR="$XDG_RUNTIME_DIR"
   fi
   if [[ -z "${PULSE_SERVER:-}" && -n "${XDG_RUNTIME_DIR:-}" && -S "$XDG_RUNTIME_DIR/pulse/native" ]]; then

@@ -10,17 +10,18 @@ use uvr_guest_mem::{
     arg_u32_at, read_aligned, read_bytes, validate_ptr_alignment, write_aligned, write_bytes,
 };
 use uvr_runtime_core::{
-    ApiModule, ApiStatus, CallOutcome, ComCallOutcome, ComDispatcher, CreatedComObject, SymbolKey,
+    ApiModule, ApiStatus, AudioBackend, AudioBackendConsumer, CallOutcome, ComCallOutcome,
+    ComDispatcher, CreatedComObject, SymbolKey,
 };
 
 use crate::error::{
     AudioError, HRESULT_E_INVALIDARG, HRESULT_E_NOINTERFACE, HRESULT_E_NOTIMPL, HRESULT_S_OK,
     report_error,
 };
-use crate::sink::SilentAudioSink;
 use crate::xaudio2_abi::{
     DEFAULT_CHANNELS, DEFAULT_SAMPLE_RATE_HZ, Guid, IID_IUNKNOWN, IID_IXAUDIO2,
-    WAVEFORMATEX_WIRE_SIZE, WaveFormatEx, XAUDIO2_CREATE_ORDINAL, XAUDIO2_DLL_NAME,
+    WAVE_FORMAT_EXTENSIBLE, WAVEFORMATEX_WIRE_SIZE, WAVEFORMATEXTENSIBLE_MIN_CB_SIZE,
+    WAVEFORMATEXTENSIBLE_SUBFORMAT_OFFSET, WaveFormatEx, XAUDIO2_CREATE_ORDINAL, XAUDIO2_DLL_NAME,
     XAudio2PerformanceData,
 };
 use crate::xaudio2_state::{
@@ -53,9 +54,9 @@ pub(crate) struct XAudio2Module {
 
 impl XAudio2Module {
     #[must_use]
-    pub(crate) fn new(sink: SilentAudioSink) -> Self {
+    pub(crate) fn new(fallback: Arc<dyn AudioBackend>) -> Self {
         Self {
-            inner: Arc::new(XAudio2Inner::new(sink)),
+            inner: Arc::new(XAudio2Inner::new(fallback)),
         }
     }
 
@@ -169,8 +170,24 @@ impl XAudio2Module {
             Ok(bytes) => bytes,
             Err(err) => return com_error(&AudioError::from(err)),
         };
-        let (format, block_align) = match validate_wave_format(WaveFormatEx::from_le_bytes(raw_wfx))
-        {
+        let wfx = WaveFormatEx::from_le_bytes(raw_wfx);
+        let subformat = if wfx.format_tag == WAVE_FORMAT_EXTENSIBLE {
+            if wfx.cb_size < WAVEFORMATEXTENSIBLE_MIN_CB_SIZE {
+                return com_error(&AudioError::InvalidArgument);
+            }
+            let Some(sub_ptr) = fmt_ptr.checked_add(WAVEFORMATEXTENSIBLE_SUBFORMAT_OFFSET) else {
+                return com_error(&AudioError::Overflow);
+            };
+            // SAFETY: For `WAVE_FORMAT_EXTENSIBLE` with `cbSize >= 22`, the caller passes a
+            // 40-byte `WAVEFORMATEXTENSIBLE` structure whose `SubFormat` GUID starts at offset 24.
+            match unsafe { read_bytes::<16>(sub_ptr) } {
+                Ok(guid_bytes) => Some(Guid::from_le_bytes(guid_bytes)),
+                Err(err) => return com_error(&AudioError::from(err)),
+            }
+        } else {
+            None
+        };
+        let (format, codec) = match validate_wave_format(wfx, subformat) {
             Ok(validated) => validated,
             Err(err) => return com_error(&err),
         };
@@ -197,12 +214,13 @@ impl XAudio2Module {
             .insert_entry(SourceVoiceState {
                 common,
                 format,
-                block_align,
+                codec,
                 started: false,
                 started_at: None,
                 completed_samples: 0,
                 queued_buffers: VecDeque::new(),
                 frequency_ratio: 1.0,
+                phase_q32: 0,
             })
             .key();
         ComCallOutcome {
@@ -219,25 +237,39 @@ impl XAudio2Module {
 
     fn set_engine_running(&self, handle: u64, running: bool) -> ComCallOutcome {
         let now = Instant::now();
-        let mut tables = match self.inner.lock_tables() {
-            Ok(guard) => guard,
-            Err(err) => return com_error(&err),
-        };
-        let Some(engine) = tables.engines.get_mut(&handle) else {
-            return com_error(&AudioError::InvalidHandle);
-        };
-        let was_running = engine.running;
-        engine.running = running;
-        for voice in tables.source_voices.values_mut() {
-            if voice.common.engine_handle != handle {
-                continue;
+        let mut stopped_voices = Vec::new();
+        {
+            let mut tables = match self.inner.lock_tables() {
+                Ok(guard) => guard,
+                Err(err) => return com_error(&err),
+            };
+            let Some(engine) = tables.engines.get_mut(&handle) else {
+                return com_error(&AudioError::InvalidHandle);
+            };
+            let was_running = engine.running;
+            engine.running = running;
+            for (&voice_id, voice) in &mut tables.source_voices {
+                if voice.common.engine_handle != handle {
+                    continue;
+                }
+                if was_running && !running {
+                    voice.advance_clock(now, true);
+                    voice.started_at = None;
+                    stopped_voices.push(voice_id);
+                } else if !was_running && running && voice.started {
+                    voice.started_at = Some(now);
+                }
             }
-            if was_running && !running {
-                voice.advance_clock(now, true);
-                voice.started_at = None;
-            } else if !was_running && running && voice.started {
-                voice.started_at = Some(now);
+        }
+        if !stopped_voices.is_empty() {
+            let backend = self.inner.backend();
+            for voice_id in stopped_voices {
+                if let Err(err) = backend.remove_voice(voice_id) {
+                    eprintln!("uvr-hle-audio: audio backend voice stop failed: {err}");
+                }
             }
+        } else if running {
+            self.inner.notify_mixer();
         }
         com_hresult(HRESULT_S_OK)
     }
@@ -384,6 +416,21 @@ impl ComDispatcher for XAudio2Module {
             },
             Err(err) => report_error(&err),
         }
+        if iface == XAudio2Interface::SourceVoice
+            && let Err(err) = self.inner.backend().remove_voice(handle)
+        {
+            eprintln!("uvr-hle-audio: audio backend voice cleanup failed: {err}");
+        }
+    }
+
+    fn shutdown(&self) {
+        self.inner.detach_backend();
+    }
+}
+
+impl AudioBackendConsumer for XAudio2Module {
+    fn attach_audio_backend(&self, backend: Arc<dyn AudioBackend>) {
+        self.inner.attach_backend(backend);
     }
 }
 

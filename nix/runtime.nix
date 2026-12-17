@@ -112,6 +112,7 @@ let
     postFixup = ''
       patchelf --add-rpath "${
         lib.makeLibraryPath [
+          pkgs.pipewire
           pkgs.vulkan-loader
           pkgs.wayland
         ]

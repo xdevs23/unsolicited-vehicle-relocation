@@ -3,15 +3,17 @@
 use std::fmt::Write as _;
 
 use uvr_bridge_abi::{
-    BRIDGE_ABI_VERSION, BridgeStatus, ComVtblEntry, HRESULT_E_NOTIMPL, HealthArgs, InitArgs,
-    register_com_vtables,
+    BRIDGE_ABI_VERSION, BridgeStatus, ComVtblEntry, EVENT_SIGNAL_ACTION_CLOSE,
+    EVENT_SIGNAL_ACTION_EXIT, EVENT_SIGNAL_ACTION_SET, EventSignalArgs, HRESULT_E_NOTIMPL,
+    HealthArgs, InitArgs, register_com_vtables,
 };
 use uvr_runtime_core::{
     ApiStatus, ComCallbackRequest, ComDispatcher, ComInvokeContext, ComInvokeOutcome,
     CreatedComObject, HostFreeRequest, MissingApiEvent, MissingApiKind, SymbolKey, TelemetrySink,
 };
 
-use crate::state::{get_or_init_runtime, reinit_runtime, reset_runtime};
+use crate::event_worker::EventSignalCmd;
+use crate::state::{current_runtime, get_or_init_runtime, reinit_runtime, reset_runtime};
 
 fn map_api_status(status: ApiStatus) -> BridgeStatus {
     match status {
@@ -288,5 +290,37 @@ pub fn handle_query_health(args: &mut HealthArgs) -> BridgeStatus {
             BridgeStatus::Success
         }
         Err(status) => status,
+    }
+}
+
+pub fn handle_wait_event_signal(args: &mut EventSignalArgs) -> BridgeStatus {
+    match current_runtime() {
+        Ok(Some(state)) => match state.carrier_host.wait_event_signal() {
+            Some(EventSignalCmd::SetEvent(handle)) => {
+                args.event_handle = handle.get();
+                args.action = EVENT_SIGNAL_ACTION_SET;
+                BridgeStatus::Success
+            }
+            Some(EventSignalCmd::CloseHandle(handle)) => {
+                args.event_handle = handle.get();
+                args.action = EVENT_SIGNAL_ACTION_CLOSE;
+                BridgeStatus::Success
+            }
+            None => {
+                args.event_handle = 0;
+                args.action = EVENT_SIGNAL_ACTION_EXIT;
+                BridgeStatus::Success
+            }
+        },
+        Ok(None) => {
+            args.event_handle = 0;
+            args.action = EVENT_SIGNAL_ACTION_EXIT;
+            BridgeStatus::Success
+        }
+        Err(status) => {
+            args.event_handle = 0;
+            args.action = EVENT_SIGNAL_ACTION_EXIT;
+            status
+        }
     }
 }

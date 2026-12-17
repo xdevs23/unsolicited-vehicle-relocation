@@ -2,19 +2,22 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, MutexGuard};
-use std::time::{Duration, Instant};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock};
+use std::time::Instant;
 
+use uvr_audio_codec::{
+    PcmSampleFormat, Xma2StreamDecoder, decode_ms_adpcm_to_f32, decode_pcm_to_f32,
+};
 use uvr_bridge_abi::ComInterfaceId;
-use uvr_runtime_core::AudioFormat;
+use uvr_runtime_core::{AudioBackend, AudioFormat};
 
 use crate::error::AudioError;
-use crate::sink::SilentAudioSink;
 use crate::xaudio2_abi::{
-    WAVE_FORMAT_ADPCM, WAVE_FORMAT_EXTENSIBLE, WAVE_FORMAT_IEEE_FLOAT, WAVE_FORMAT_PCM,
-    WAVE_FORMAT_XMA2, WaveFormatEx, XAUDIO2_END_OF_STREAM, XAUDIO2_LOOP_INFINITE, XAudio2Buffer,
-    XAudio2FilterParameters,
+    Guid, KSDATAFORMAT_SUBTYPE_IEEE_FLOAT, KSDATAFORMAT_SUBTYPE_PCM, WAVE_FORMAT_ADPCM,
+    WAVE_FORMAT_EXTENSIBLE, WAVE_FORMAT_IEEE_FLOAT, WAVE_FORMAT_PCM, WAVE_FORMAT_XMA2,
+    WaveFormatEx, XAudio2FilterParameters,
 };
+use crate::xaudio2_mixer::{MixerThread, QueuedAudioBuffer, advance_voice_at};
 
 const XAUDIO2_HANDLE_PREFIX: u64 = 0x5841_0000_0000_0000;
 
@@ -62,40 +65,26 @@ pub(crate) struct MasteringVoiceState {
     pub(crate) common: VoiceCommonState,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct QueuedAudioBuffer {
-    pub(crate) total_frames: u64,
-    pub(crate) played_frames: u64,
-    pub(crate) loop_count: u32,
-    pub(crate) context: u64,
-    pub(crate) end_of_stream: bool,
+pub(crate) enum SourceCodec {
+    Pcm(PcmSampleFormat),
+    Adpcm { block_align: u16 },
+    Xma2(Xma2StreamDecoder),
 }
 
-impl QueuedAudioBuffer {
-    pub(crate) fn from_xaudio2_buffer(xbuf: XAudio2Buffer, bytes_per_frame: u32) -> Self {
-        let frame_bytes = bytes_per_frame.max(1);
-        let raw_frames = u64::from(xbuf.audio_bytes / frame_bytes);
-        let play_frames = if xbuf.play_length > 0 {
-            u64::from(xbuf.play_length)
-        } else {
-            raw_frames.saturating_sub(u64::from(xbuf.play_begin))
-        };
-        let total_frames = if xbuf.loop_count == 0 || xbuf.loop_count == XAUDIO2_LOOP_INFINITE {
-            play_frames
-        } else {
-            let loop_frames = if xbuf.loop_length > 0 {
-                u64::from(xbuf.loop_length)
-            } else {
-                play_frames.saturating_sub(u64::from(xbuf.loop_begin))
-            };
-            play_frames.saturating_add(loop_frames.saturating_mul(u64::from(xbuf.loop_count)))
-        };
-        Self {
-            total_frames,
-            played_frames: 0,
-            loop_count: xbuf.loop_count,
-            context: xbuf.context,
-            end_of_stream: (xbuf.flags & XAUDIO2_END_OF_STREAM) != 0,
+impl SourceCodec {
+    pub(crate) fn decode_to_f32(
+        &mut self,
+        raw_bytes: &[u8],
+        channels: u16,
+    ) -> Result<Vec<f32>, AudioError> {
+        match self {
+            Self::Pcm(pcm_fmt) => decode_pcm_to_f32(raw_bytes, *pcm_fmt, channels)
+                .map_err(|_| AudioError::InvalidArgument),
+            Self::Adpcm { block_align } => {
+                decode_ms_adpcm_to_f32(raw_bytes, channels, *block_align)
+                    .map_err(|_| AudioError::InvalidArgument)
+            }
+            Self::Xma2(decoder) => Ok(decoder.decode_packets_f32(raw_bytes)),
         }
     }
 }
@@ -103,88 +92,19 @@ impl QueuedAudioBuffer {
 pub(crate) struct SourceVoiceState {
     pub(crate) common: VoiceCommonState,
     pub(crate) format: AudioFormat,
-    pub(crate) block_align: u16,
+    pub(crate) codec: SourceCodec,
     pub(crate) started: bool,
     pub(crate) started_at: Option<Instant>,
     pub(crate) completed_samples: u64,
     pub(crate) queued_buffers: VecDeque<QueuedAudioBuffer>,
     pub(crate) frequency_ratio: f32,
+    pub(crate) phase_q32: u64,
 }
 
 impl SourceVoiceState {
-    pub(crate) fn bytes_per_frame(&self) -> u32 {
-        if self.block_align > 0 {
-            u32::from(self.block_align)
-        } else {
-            u32::from(self.format.channels)
-                .saturating_mul(u32::from(self.format.bits_per_sample).div_ceil(8))
-                .max(1)
-        }
-    }
-
     pub(crate) fn advance_clock(&mut self, now: Instant, engine_running: bool) {
-        if !self.started || !engine_running {
-            self.started_at = None;
-            return;
-        }
-        if self.queued_buffers.is_empty() {
-            self.started_at = Some(now);
-            return;
-        }
-        let Some(since) = self.started_at else {
-            self.started_at = Some(now);
-            return;
-        };
-        let rate = u64::from(self.common.sample_rate);
-        if rate == 0 {
-            self.started_at = Some(now);
-            return;
-        }
-        let elapsed = now.saturating_duration_since(since);
-        let secs_samples = elapsed.as_secs().saturating_mul(rate);
-        let subsec_samples = u64::from(elapsed.subsec_nanos()).saturating_mul(rate) / 1_000_000_000;
-        let mut budget = secs_samples.saturating_add(subsec_samples);
-        if budget == 0 {
-            return;
-        }
-        let mut advanced = 0u64;
-        let mut eos_drained = false;
-        while budget > 0 {
-            let Some(front) = self.queued_buffers.front_mut() else {
-                break;
-            };
-            if front.loop_count == XAUDIO2_LOOP_INFINITE {
-                advanced = advanced.saturating_add(budget);
-                break;
-            }
-            let remaining = front.total_frames.saturating_sub(front.played_frames);
-            if budget < remaining {
-                front.played_frames = front.played_frames.saturating_add(budget);
-                advanced = advanced.saturating_add(budget);
-                break;
-            }
-            budget -= remaining;
-            advanced = advanced.saturating_add(remaining);
-            if let Some(finished) = self.queued_buffers.pop_front()
-                && finished.end_of_stream
-                && self.queued_buffers.is_empty()
-            {
-                eos_drained = true;
-            }
-        }
-        self.completed_samples = self.completed_samples.saturating_add(advanced);
-        if self.queued_buffers.is_empty() || eos_drained {
-            self.started_at = Some(now);
-        } else {
-            let whole_secs = advanced / rate;
-            let rem_nanos = (advanced % rate).saturating_mul(1_000_000_000) / rate;
-            let step =
-                Duration::from_secs(whole_secs).saturating_add(Duration::from_nanos(rem_nanos));
-            self.started_at = Some(match since.checked_add(step) {
-                Some(t) => t.min(now),
-                None => now,
-            });
-        }
+        let mut discard = Vec::new();
+        advance_voice_at(self, now, engine_running, 1.0, None, &mut discard);
     }
 }
 
@@ -200,16 +120,32 @@ impl XAudio2Tables {
             .get(&engine_handle)
             .is_some_and(|engine| engine.running)
     }
+
+    pub(crate) fn mastering_for_engine(&self, engine_handle: u64) -> (Option<u64>, f32) {
+        self.mastering_voices
+            .iter()
+            .find(|(_, v)| v.common.engine_handle == engine_handle)
+            .map_or((None, 1.0), |(&handle, v)| {
+                let gain = if v.common.volume.is_finite() {
+                    v.common.volume
+                } else {
+                    1.0
+                };
+                (Some(handle), gain)
+            })
+    }
 }
 
 pub(crate) struct XAudio2Inner {
     next_handle: AtomicU64,
     tables: Mutex<XAudio2Tables>,
-    pub(crate) sink: SilentAudioSink,
+    backend: RwLock<Arc<dyn AudioBackend>>,
+    fallback: Arc<dyn AudioBackend>,
+    mixer: Mutex<Option<MixerThread>>,
 }
 
 impl XAudio2Inner {
-    pub(crate) fn new(sink: SilentAudioSink) -> Self {
+    pub(crate) fn new(fallback: Arc<dyn AudioBackend>) -> Self {
         Self {
             next_handle: AtomicU64::new(1),
             tables: Mutex::new(XAudio2Tables {
@@ -217,7 +153,9 @@ impl XAudio2Inner {
                 mastering_voices: HashMap::new(),
                 source_voices: HashMap::new(),
             }),
-            sink,
+            backend: RwLock::new(Arc::clone(&fallback)),
+            fallback,
+            mixer: Mutex::new(None),
         }
     }
 
@@ -229,35 +167,179 @@ impl XAudio2Inner {
     pub(crate) fn lock_tables(&self) -> Result<MutexGuard<'_, XAudio2Tables>, AudioError> {
         self.tables.lock().map_err(|_| AudioError::StatePoisoned)
     }
+
+    pub(crate) fn backend(&self) -> Arc<dyn AudioBackend> {
+        self.backend
+            .read()
+            .map_or_else(|_| Arc::clone(&self.fallback), |guard| Arc::clone(&guard))
+    }
+
+    pub(crate) fn attach_backend(self: &Arc<Self>, backend: Arc<dyn AudioBackend>) {
+        if let Ok(mut slot) = self.backend.write() {
+            *slot = backend;
+        }
+        if let Ok(mut mixer_slot) = self.mixer.lock()
+            && mixer_slot.is_none()
+        {
+            *mixer_slot = MixerThread::spawn(Arc::downgrade(self));
+        }
+        self.notify_mixer();
+    }
+
+    pub(crate) fn notify_mixer(&self) {
+        if let Ok(mixer_slot) = self.mixer.lock()
+            && let Some(mixer) = mixer_slot.as_ref()
+        {
+            mixer.notify();
+        }
+    }
+
+    pub(crate) fn submit_rendered(&self, chunks: &[(u64, Vec<f32>)]) {
+        if chunks.is_empty() {
+            return;
+        }
+        let backend = self.backend();
+        for (voice_handle, stereo) in chunks {
+            if !stereo.is_empty()
+                && let Err(err) = backend.submit_voice_frames(*voice_handle, stereo)
+            {
+                eprintln!("uvr-hle-audio: audio backend submit failed: {err}");
+            }
+        }
+    }
+
+    pub(crate) fn pump_active_voices(&self, now: Instant) -> bool {
+        let mut rendered = Vec::new();
+        let mut has_active = false;
+        if let Ok(mut tables) = self.tables.lock() {
+            let voice_ids: Vec<u64> = tables.source_voices.keys().copied().collect();
+            for voice_id in voice_ids {
+                let Some(engine_handle) = tables
+                    .source_voices
+                    .get(&voice_id)
+                    .map(|v| v.common.engine_handle)
+                else {
+                    continue;
+                };
+                if !tables.is_engine_running(engine_handle) {
+                    continue;
+                }
+                let (master_handle, master_gain) = tables.mastering_for_engine(engine_handle);
+                let Some(voice) = tables.source_voices.get_mut(&voice_id) else {
+                    continue;
+                };
+                if !voice.started || voice.queued_buffers.is_empty() {
+                    continue;
+                }
+                let mut stereo = Vec::new();
+                advance_voice_at(voice, now, true, master_gain, master_handle, &mut stereo);
+                if !stereo.is_empty() {
+                    rendered.push((voice_id, stereo));
+                }
+                if voice.started && !voice.queued_buffers.is_empty() {
+                    has_active = true;
+                }
+            }
+        }
+        self.submit_rendered(&rendered);
+        has_active
+    }
+
+    pub(crate) fn detach_backend(&self) {
+        if let Ok(mut mixer_slot) = self.mixer.lock()
+            && let Some(mut mixer) = mixer_slot.take()
+        {
+            mixer.stop_and_join();
+        }
+        let prev = if let Ok(mut slot) = self.backend.write() {
+            Some(std::mem::replace(&mut *slot, Arc::clone(&self.fallback)))
+        } else {
+            None
+        };
+        if let Some(active) = prev
+            && let Err(err) = active.flush()
+        {
+            eprintln!("uvr-hle-audio: audio backend flush on shutdown failed: {err}");
+        }
+    }
 }
 
-pub(crate) fn validate_wave_format(wfx: WaveFormatEx) -> Result<(AudioFormat, u16), AudioError> {
+impl Drop for XAudio2Inner {
+    fn drop(&mut self) {
+        if let Ok(mut mixer_slot) = self.mixer.lock()
+            && let Some(mut mixer) = mixer_slot.take()
+        {
+            mixer.stop_and_join();
+        }
+    }
+}
+
+pub(crate) fn validate_wave_format(
+    wfx: WaveFormatEx,
+    subformat: Option<Guid>,
+) -> Result<(AudioFormat, SourceCodec), AudioError> {
     if wfx.channels == 0 || wfx.samples_per_sec == 0 {
         return Err(AudioError::InvalidArgument);
     }
-    let bits_per_sample = match wfx.format_tag {
-        WAVE_FORMAT_PCM | WAVE_FORMAT_IEEE_FLOAT | WAVE_FORMAT_EXTENSIBLE => {
+    let (bits_per_sample, codec) = match wfx.format_tag {
+        WAVE_FORMAT_PCM => {
             if wfx.block_align == 0 || wfx.bits_per_sample == 0 {
                 return Err(AudioError::InvalidArgument);
             }
-            wfx.bits_per_sample
+            let fmt = PcmSampleFormat::from_pcm_bits(wfx.bits_per_sample)
+                .map_err(|_| AudioError::InvalidArgument)?;
+            (wfx.bits_per_sample, SourceCodec::Pcm(fmt))
+        }
+        WAVE_FORMAT_IEEE_FLOAT => {
+            if wfx.block_align == 0 || wfx.bits_per_sample == 0 {
+                return Err(AudioError::InvalidArgument);
+            }
+            let fmt = PcmSampleFormat::from_float_bits(wfx.bits_per_sample)
+                .map_err(|_| AudioError::InvalidArgument)?;
+            (wfx.bits_per_sample, SourceCodec::Pcm(fmt))
+        }
+        WAVE_FORMAT_EXTENSIBLE => {
+            if wfx.block_align == 0 || wfx.bits_per_sample == 0 {
+                return Err(AudioError::InvalidArgument);
+            }
+            let fmt = match subformat {
+                Some(KSDATAFORMAT_SUBTYPE_PCM) => {
+                    PcmSampleFormat::from_pcm_bits(wfx.bits_per_sample)
+                        .map_err(|_| AudioError::InvalidArgument)?
+                }
+                Some(KSDATAFORMAT_SUBTYPE_IEEE_FLOAT) => {
+                    PcmSampleFormat::from_float_bits(wfx.bits_per_sample)
+                        .map_err(|_| AudioError::InvalidArgument)?
+                }
+                _ => return Err(AudioError::InvalidArgument),
+            };
+            (wfx.bits_per_sample, SourceCodec::Pcm(fmt))
         }
         WAVE_FORMAT_ADPCM => {
             if wfx.block_align == 0 {
                 return Err(AudioError::InvalidArgument);
             }
-            if wfx.bits_per_sample == 0 {
+            let bits = if wfx.bits_per_sample == 0 {
                 4
             } else {
                 wfx.bits_per_sample
-            }
+            };
+            (
+                bits,
+                SourceCodec::Adpcm {
+                    block_align: wfx.block_align,
+                },
+            )
         }
         WAVE_FORMAT_XMA2 => {
-            if wfx.bits_per_sample == 0 {
+            let bits = if wfx.bits_per_sample == 0 {
                 16
             } else {
                 wfx.bits_per_sample
-            }
+            };
+            let decoder = Xma2StreamDecoder::new(wfx.channels, wfx.samples_per_sec)
+                .map_err(|_| AudioError::InvalidArgument)?;
+            (bits, SourceCodec::Xma2(decoder))
         }
         _ => return Err(AudioError::InvalidArgument),
     };
@@ -267,6 +349,6 @@ pub(crate) fn validate_wave_format(wfx: WaveFormatEx) -> Result<(AudioFormat, u1
             channels: wfx.channels,
             bits_per_sample,
         },
-        wfx.block_align,
+        codec,
     ))
 }

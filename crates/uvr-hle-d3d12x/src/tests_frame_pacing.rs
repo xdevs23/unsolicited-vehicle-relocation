@@ -408,8 +408,7 @@ fn create_committed_resource_host_allocator_handles_oom_and_release_free() {
         &args,
         ComInvokeContext {
             has_host_allocator: true,
-            host_alloc_result: None,
-            guest_callback_result: None,
+            ..ComInvokeContext::default()
         },
     );
     assert_eq!(
@@ -428,7 +427,7 @@ fn create_committed_resource_host_allocator_handles_oom_and_release_free() {
         ComInvokeContext {
             has_host_allocator: true,
             host_alloc_result: Some(0),
-            guest_callback_result: None,
+            ..ComInvokeContext::default()
         },
     );
     let ComInvokeOutcome::Completed(oom_outcome) = oom else {
@@ -446,7 +445,7 @@ fn create_committed_resource_host_allocator_handles_oom_and_release_free() {
         ComInvokeContext {
             has_host_allocator: true,
             host_alloc_result: Some(res_ptr),
-            guest_callback_result: None,
+            ..ComInvokeContext::default()
         },
     );
     let ComInvokeOutcome::Completed(done) = created else {

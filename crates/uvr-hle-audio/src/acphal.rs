@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 
 use std::collections::hash_map::Entry;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -11,11 +11,12 @@ use uvr_runtime_core::{
     ApiModule, ApiStatus, CallOutcome, ComCallOutcome, ComDispatcher, CreatedComObject, SymbolKey,
 };
 
-use crate::apu_mmap::{ApuBlock, ApuHeap, MappedApuRegion};
+use crate::apu_mmap::{ApuBlock, ApuHeap, MappedApuRegion, ShapeRegionEntry};
 use crate::error::{
     AudioError, HRESULT_E_INVALIDARG, HRESULT_E_NOTIMPL, HRESULT_S_OK, report_error,
 };
-use crate::shape::{allocate_shape_context_block, release_shape_context_block};
+use crate::shape::{AcpHalSession, allocate_shape_context_block, release_shape_context_block};
+use crate::shape_xma::ShapeXmaTable;
 
 pub(crate) const ACPHAL_DLL_NAME: &str = "acphal.dll";
 const ACP_HANDLE_PREFIX: u64 = 0x4143_5000_0000_0000;
@@ -23,11 +24,63 @@ const APU_ADDR_BASE: u32 = 0x0010_0000;
 const DEFAULT_APU_ALIGNMENT: u64 = 64;
 
 pub(crate) struct AcpHalState {
-    pub(crate) hal_handles: HashSet<u64>,
-    pub(crate) shape_regions: BTreeMap<u64, MappedApuRegion>,
-    heaps: Vec<ApuHeap>,
+    pub(crate) hal_sessions: HashMap<u64, AcpHalSession>,
+    pub(crate) shape_regions: BTreeMap<u64, ShapeRegionEntry>,
+    pub(crate) xma_table: Option<ShapeXmaTable>,
+    pub(crate) heaps: Vec<ApuHeap>,
     allocations: HashMap<u64, ApuBlock>,
     next_apu_base: u32,
+}
+
+impl AcpHalState {
+    pub(crate) fn resolve_apu_va_range(&self, apu_addr: u32, byte_len: u64) -> Option<u64> {
+        if apu_addr == 0 || byte_len == 0 {
+            return None;
+        }
+        for heap in &self.heaps {
+            if let Some(va) = heap.apu_to_va(apu_addr)
+                && heap.region.contains_range(va, byte_len)
+            {
+                return Some(va);
+            }
+        }
+        for entry in self.shape_regions.values() {
+            if let Some(va) = entry.apu_to_va(apu_addr)
+                && entry.region.contains_range(va, byte_len)
+            {
+                return Some(va);
+            }
+        }
+        None
+    }
+
+    fn va_to_apu(&self, va: u64) -> Option<u32> {
+        for heap in &self.heaps {
+            if let Some(apu) = heap.va_to_apu(va) {
+                return Some(apu);
+            }
+        }
+        for entry in self.shape_regions.values() {
+            if let Some(apu) = entry.va_to_apu(va) {
+                return Some(apu);
+            }
+        }
+        None
+    }
+
+    fn apu_to_va(&self, apu_addr: u32) -> Option<u64> {
+        for heap in &self.heaps {
+            if let Some(va) = heap.apu_to_va(apu_addr) {
+                return Some(va);
+            }
+        }
+        for entry in self.shape_regions.values() {
+            if let Some(va) = entry.apu_to_va(apu_addr) {
+                return Some(va);
+            }
+        }
+        None
+    }
 }
 
 pub(crate) struct AcpHalInner {
@@ -40,8 +93,9 @@ impl AcpHalInner {
         Self {
             next_handle: AtomicU64::new(1),
             state: Mutex::new(AcpHalState {
-                hal_handles: HashSet::new(),
+                hal_sessions: HashMap::new(),
                 shape_regions: BTreeMap::new(),
+                xma_table: None,
                 heaps: Vec::new(),
                 allocations: HashMap::new(),
                 next_apu_base: APU_ADDR_BASE,
@@ -94,10 +148,9 @@ impl AcpHalModule {
                 Err(err) => return call_error(&err),
             };
             let candidate = self.inner.alloc_hal_handle();
-            if state.hal_handles.insert(candidate) {
-                candidate
-            } else {
-                return call_error(&AudioError::Overflow);
+            match state.hal_sessions.entry(candidate) {
+                Entry::Vacant(vacant) => *vacant.insert_entry(AcpHalSession::new()).key(),
+                Entry::Occupied(_) => return call_error(&AudioError::Overflow),
             }
         };
         CallOutcome {
@@ -123,18 +176,25 @@ impl AcpHalModule {
             Ok(guard) => guard,
             Err(err) => return call_error(&err),
         };
-        let (region, next_apu_base) =
-            match allocate_shape_context_block(desc_ptr, state.next_apu_base) {
-                Ok(res) => res,
-                Err(err) => return call_error(&err),
-            };
-        state.next_apu_base = next_apu_base;
-        if let Some(mapped) = region {
+        let apu_base = state.next_apu_base;
+        let allocated = match allocate_shape_context_block(desc_ptr, apu_base) {
+            Ok(res) => res,
+            Err(err) => return call_error(&err),
+        };
+        state.next_apu_base = allocated.next_apu_base;
+        if let Some(mapped) = allocated.region {
             let base = mapped.base();
-            if let Some(existing) = state.shape_regions.insert(base, mapped) {
+            let entry = ShapeRegionEntry {
+                region: mapped,
+                apu_base,
+            };
+            if let Some(existing) = state.shape_regions.insert(base, entry) {
                 drop(existing);
                 return call_error(&AudioError::Overflow);
             }
+        }
+        if let Some(xma_table) = allocated.xma_table {
+            state.xma_table = Some(xma_table);
         }
         call_hresult(HRESULT_S_OK)
     }
@@ -147,7 +207,12 @@ impl AcpHalModule {
             Ok(guard) => guard,
             Err(err) => return call_error(&err),
         };
-        if let Err(err) = release_shape_context_block(contexts_ptr, &mut state.shape_regions) {
+        let AcpHalState {
+            shape_regions,
+            xma_table,
+            ..
+        } = &mut *state;
+        if let Err(err) = release_shape_context_block(contexts_ptr, shape_regions, xma_table) {
             return call_error(&err);
         }
         call_hresult(HRESULT_S_OK)
@@ -298,12 +363,7 @@ impl AcpHalModule {
             Ok(guard) => guard,
             Err(err) => return call_fault_zero(&err),
         };
-        for heap in &state.heaps {
-            if let Some(apu_addr) = heap.va_to_apu(va) {
-                return call_hresult(u64::from(apu_addr));
-            }
-        }
-        call_hresult(0)
+        call_hresult(state.va_to_apu(va).map_or(0, u64::from))
     }
 
     fn apu_map_apu_address(&self, args: &[u64]) -> CallOutcome {
@@ -317,19 +377,19 @@ impl AcpHalModule {
             Ok(guard) => guard,
             Err(err) => return call_fault_zero(&err),
         };
-        for heap in &state.heaps {
-            if let Some(va) = heap.apu_to_va(apu_addr) {
-                return call_hresult(va);
-            }
-        }
-        call_hresult(0)
+        call_hresult(state.apu_to_va(apu_addr).unwrap_or(0))
     }
 
     fn apu_is_virtual_address_valid(&self, args: &[u64]) -> CallOutcome {
-        let (Some(&va), Some(size_u32)) = (args.first(), arg_u32_at(args, 1)) else {
+        let (Some(&va), Some(align_u32)) = (args.first(), arg_u32_at(args, 1)) else {
             return call_hresult(0);
         };
         if va == 0 {
+            return call_hresult(0);
+        }
+        if align_u32 > 0
+            && (!align_u32.is_power_of_two() || !va.is_multiple_of(u64::from(align_u32)))
+        {
             return call_hresult(0);
         }
         let state = match self.inner.lock_state() {
@@ -337,9 +397,8 @@ impl AcpHalModule {
             Err(err) => return call_fault_zero(&err),
         };
         let valid = state
-            .heaps
-            .iter()
-            .any(|heap| heap.region.contains_range(va, u64::from(size_u32)));
+            .va_to_apu(va)
+            .is_some_and(|apu| align_u32 == 0 || apu.is_multiple_of(align_u32));
         call_hresult(u64::from(valid))
     }
 }
@@ -388,7 +447,7 @@ impl ComDispatcher for AcpHalModule {
         if iface_id == ComInterfaceId::AcpHal.as_u32()
             && let Ok(mut state) = self.inner.lock_state()
         {
-            state.hal_handles.retain(|&id| id != handle);
+            state.hal_sessions.retain(|&id, _| id != handle);
         }
     }
 }

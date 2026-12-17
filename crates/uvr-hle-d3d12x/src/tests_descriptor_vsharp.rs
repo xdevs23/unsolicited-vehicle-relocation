@@ -36,6 +36,7 @@ use crate::tests::{create_device_with_iid, make_proxy, ptr_u64};
 const LIVE_CTX: ComInvokeContext = ComInvokeContext {
     has_host_allocator: true,
     host_alloc_result: None,
+    com_alloc_result: None,
     guest_callback_result: None,
 };
 
@@ -104,6 +105,7 @@ fn create_live_sv_heap(
         ComInvokeContext {
             has_host_allocator: true,
             host_alloc_result: Some(backing.addr()),
+            com_alloc_result: None,
             guest_callback_result: None,
         },
     );

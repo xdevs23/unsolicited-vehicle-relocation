@@ -24,6 +24,12 @@ use crate::com_methods::{
     XAUDIO2_METHODS, XAUDIO2_SOURCE_VOICE_METHODS, XG_TEXTURE_COMPUTER_METHODS,
     XSYSTEM_SANDBOX_API_METHODS,
 };
+use crate::com_wasapi::{
+    AUDIO_CLIENT_METHODS, AUDIO_FORMAT_ENUMERATOR_METHODS, AUDIO_RENDER_CLIENT_METHODS,
+    MM_DEVICE_COLLECTION_METHODS, MM_DEVICE_ENUMERATOR_METHODS, MM_DEVICE_METHODS,
+    PROPERTY_STORE_METHODS, SPATIAL_AUDIO_CLIENT_METHODS, SPATIAL_AUDIO_OBJECT_METHODS,
+    SPATIAL_AUDIO_OBJECT_RENDER_STREAM_METHODS, WASAPI_CLASS_FACTORY_METHODS,
+};
 
 pub const COM_INTERFACE_SPECS: &[ComInterfaceSpec] = &[
     ComInterfaceSpec {
@@ -218,7 +224,7 @@ pub const COM_INTERFACE_SPECS: &[ComInterfaceSpec] = &[
     ComInterfaceSpec {
         id: ComInterfaceId::AcpHal,
         name: "IAcpHal",
-        lifetime: ComLifetimeModel::DestroySlot(11),
+        lifetime: ComLifetimeModel::DestroySlot(5),
         slot_count: 12,
         methods: &ACP_HAL_METHODS,
     },
@@ -305,5 +311,82 @@ pub const COM_INTERFACE_SPECS: &[ComInterfaceSpec] = &[
         lifetime: ComLifetimeModel::IUnknown,
         slot_count: 22,
         methods: &XSPEECH_SYNTHESIZER_API_METHODS,
+    },
+    ComInterfaceSpec {
+        id: ComInterfaceId::WasapiClassFactory,
+        name: "IWasapiClassFactory",
+        lifetime: ComLifetimeModel::IUnknown,
+        slot_count: 5,
+        methods: &WASAPI_CLASS_FACTORY_METHODS,
+    },
+    ComInterfaceSpec {
+        id: ComInterfaceId::MMDeviceEnumerator,
+        name: "IMMDeviceEnumerator",
+        lifetime: ComLifetimeModel::IUnknown,
+        slot_count: 8,
+        methods: &MM_DEVICE_ENUMERATOR_METHODS,
+    },
+    ComInterfaceSpec {
+        id: ComInterfaceId::MMDeviceCollection,
+        name: "IMMDeviceCollection",
+        lifetime: ComLifetimeModel::IUnknown,
+        slot_count: 5,
+        methods: &MM_DEVICE_COLLECTION_METHODS,
+    },
+    ComInterfaceSpec {
+        id: ComInterfaceId::MMDevice,
+        name: "IMMDevice",
+        lifetime: ComLifetimeModel::IUnknown,
+        slot_count: 7,
+        methods: &MM_DEVICE_METHODS,
+    },
+    ComInterfaceSpec {
+        id: ComInterfaceId::AudioFormatEnumerator,
+        name: "IAudioFormatEnumerator",
+        lifetime: ComLifetimeModel::IUnknown,
+        slot_count: 5,
+        methods: &AUDIO_FORMAT_ENUMERATOR_METHODS,
+    },
+    ComInterfaceSpec {
+        id: ComInterfaceId::SpatialAudioClient,
+        name: "ISpatialAudioClient",
+        lifetime: ComLifetimeModel::IUnknown,
+        slot_count: 11,
+        methods: &SPATIAL_AUDIO_CLIENT_METHODS,
+    },
+    ComInterfaceSpec {
+        id: ComInterfaceId::SpatialAudioObjectRenderStream,
+        name: "ISpatialAudioObjectRenderStream",
+        lifetime: ComLifetimeModel::IUnknown,
+        slot_count: 11,
+        methods: &SPATIAL_AUDIO_OBJECT_RENDER_STREAM_METHODS,
+    },
+    ComInterfaceSpec {
+        id: ComInterfaceId::SpatialAudioObject,
+        name: "ISpatialAudioObject",
+        lifetime: ComLifetimeModel::IUnknown,
+        slot_count: 9,
+        methods: &SPATIAL_AUDIO_OBJECT_METHODS,
+    },
+    ComInterfaceSpec {
+        id: ComInterfaceId::AudioClient,
+        name: "IAudioClient",
+        lifetime: ComLifetimeModel::IUnknown,
+        slot_count: 15,
+        methods: &AUDIO_CLIENT_METHODS,
+    },
+    ComInterfaceSpec {
+        id: ComInterfaceId::AudioRenderClient,
+        name: "IAudioRenderClient",
+        lifetime: ComLifetimeModel::IUnknown,
+        slot_count: 5,
+        methods: &AUDIO_RENDER_CLIENT_METHODS,
+    },
+    ComInterfaceSpec {
+        id: ComInterfaceId::PropertyStore,
+        name: "IPropertyStore",
+        lifetime: ComLifetimeModel::IUnknown,
+        slot_count: 8,
+        methods: &PROPERTY_STORE_METHODS,
     },
 ];

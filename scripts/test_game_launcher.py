@@ -464,6 +464,8 @@ class GameLauncherTests(unittest.TestCase):
             (carrier_dir / "dlls" / "x86_64-windows" / "uvr_carrier.dll").write_bytes(
                 b"carrier"
             )
+            (carrier_dir / "shims").mkdir(parents=True)
+            (carrier_dir / "shims" / "mmdevapi.dll").write_bytes(b"mmdevapi")
             (carrier_dir / "share" / "uvr").mkdir(parents=True)
             (carrier_dir / "share" / "uvr" / "winedlloverrides.txt").write_text(
                 "uvr_carrier=b;xmem=n\n", encoding="utf-8"
@@ -472,6 +474,7 @@ class GameLauncherTests(unittest.TestCase):
             wine_lib_dir.mkdir()
             (wine_lib_dir / "kernel32.dll").write_bytes(b"k32-v1")
             (wine_lib_dir / "ntdll.dll").write_bytes(b"nt-v1")
+            (wine_lib_dir / "mmdevapi.dll").write_bytes(b"mmdev-builtin")
             stub_wine_bin = _write_script(
                 root / "stub-wine-bin.sh",
                 f"#!{bash}\nset -euo pipefail\n"
@@ -541,6 +544,141 @@ class GameLauncherTests(unittest.TestCase):
             self.assertEqual(
                 (sys32_dir / "uvr_carrier.dll").readlink(),
                 carrier_dir / "dlls" / "x86_64-windows" / "uvr_carrier.dll",
+            )
+            self.assertEqual(
+                (sys32_dir / "mmdevapi.dll").readlink(),
+                carrier_dir / "shims" / "mmdevapi.dll",
+            )
+            system_reg = prefix_dir / "system.reg"
+            reg_text = system_reg.read_text(encoding="utf-8")
+            self.assertTrue(reg_text.startswith("WINE REGISTRY Version 2\n"))
+            self.assertIn(
+                "[Software\\\\Classes\\\\CLSID\\\\{BCDE0395-E52F-467C-8E3D-C4579291692E}\\\\InprocServer32]",
+                reg_text,
+            )
+            self.assertIn('@="C:\\\\windows\\\\system32\\\\mmdevapi.dll"', reg_text)
+            self.assertIn('"ThreadingModel"="Both"', reg_text)
+
+            custom_reg_prefix = root / "custom-reg-prefix"
+            custom_reg_prefix.mkdir()
+            custom_reg_body = (
+                "WINE REGISTRY Version 2\n\n"
+                "[Software\\\\Classes\\\\CLSID\\\\{bcde0395-e52f-467c-8e3d-c4579291692e}\\\\InprocServer32] 1712345678\n"
+                '@="C:\\\\custom\\\\mmdevapi.dll"\n'
+            )
+            (custom_reg_prefix / "system.reg").write_text(
+                custom_reg_body, encoding="utf-8"
+            )
+            res_custom_reg = _run_bash(
+                bash,
+                wine_script,
+                ["title.exe"],
+                {**base_env, "WINEPREFIX": str(custom_reg_prefix)},
+            )
+            self.assertEqual(res_custom_reg.returncode, 0, res_custom_reg.stderr)
+            self.assertEqual(
+                (custom_reg_prefix / "system.reg").read_text(encoding="utf-8"),
+                custom_reg_body,
+            )
+
+            substring_reg_prefix = root / "substring-reg-prefix"
+            substring_reg_prefix.mkdir()
+            substring_reg_body = (
+                "WINE REGISTRY Version 2\n\n"
+                "[Software\\\\Unrelated]\n"
+                '"Note"="BCDE0395-E52F-467C-8E3D-C4579291692E"\n'
+            )
+            (substring_reg_prefix / "system.reg").write_text(
+                substring_reg_body, encoding="utf-8"
+            )
+            res_substring_reg = _run_bash(
+                bash,
+                wine_script,
+                ["title.exe"],
+                {**base_env, "WINEPREFIX": str(substring_reg_prefix)},
+            )
+            self.assertEqual(res_substring_reg.returncode, 0, res_substring_reg.stderr)
+            seeded_substring_reg = (substring_reg_prefix / "system.reg").read_text(
+                encoding="utf-8"
+            )
+            self.assertIn(
+                "[Software\\\\Classes\\\\CLSID\\\\{BCDE0395-E52F-467C-8E3D-C4579291692E}\\\\InprocServer32]",
+                seeded_substring_reg,
+            )
+
+            live_server_prefix = root / "live-server-prefix"
+            live_server_prefix.mkdir()
+            live_reg_body = "WINE REGISTRY Version 2\n\n[Software\\\\Live]\n"
+            (live_server_prefix / "system.reg").write_text(
+                live_reg_body, encoding="utf-8"
+            )
+            st = live_server_prefix.stat()
+            wine_tmp_root = Path(f"/tmp/.wine-{os.getuid()}")
+            created_wine_tmp_root = False
+            try:
+                wine_tmp_root.mkdir(mode=0o700)
+                os.chmod(wine_tmp_root, 0o700)
+                created_wine_tmp_root = True
+            except FileExistsError:
+                pass
+            wine_server_dir = wine_tmp_root / f"server-{st.st_dev:x}-{st.st_ino:x}"
+            created_wine_server_dir = False
+            try:
+                wine_server_dir.mkdir(mode=0o700)
+                os.chmod(wine_server_dir, 0o700)
+                created_wine_server_dir = True
+            except FileExistsError:
+                pass
+            wine_server_sock = wine_server_dir / "socket"
+            try:
+                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as srv_sock:
+                    srv_sock.bind(str(wine_server_sock))
+                    res_live_server = _run_bash(
+                        bash,
+                        wine_script,
+                        ["title.exe"],
+                        {**base_env, "WINEPREFIX": str(live_server_prefix)},
+                    )
+            finally:
+                if wine_server_sock.exists():
+                    wine_server_sock.unlink()
+                if created_wine_server_dir and wine_server_dir.exists():
+                    wine_server_dir.rmdir()
+                if created_wine_tmp_root and wine_tmp_root.exists():
+                    try:
+                        wine_tmp_root.rmdir()
+                    except OSError:
+                        pass
+            self.assertEqual(res_live_server.returncode, 0, res_live_server.stderr)
+            self.assertIn("skipping system.reg seed", res_live_server.stderr)
+            self.assertEqual(
+                (live_server_prefix / "system.reg").read_text(encoding="utf-8"),
+                live_reg_body,
+            )
+
+            existing_reg_prefix = root / "existing-reg-prefix"
+            existing_reg_prefix.mkdir()
+            existing_reg_body = (
+                "WINE REGISTRY Version 2\n\n"
+                "[Software\\\\Custom]\n"
+                '"Key"="Value"\n'
+            )
+            (existing_reg_prefix / "system.reg").write_text(
+                existing_reg_body, encoding="utf-8"
+            )
+            res_existing_reg = _run_bash(
+                bash,
+                wine_script,
+                ["title.exe"],
+                {**base_env, "WINEPREFIX": str(existing_reg_prefix)},
+            )
+            self.assertEqual(res_existing_reg.returncode, 0, res_existing_reg.stderr)
+            merged_reg = (existing_reg_prefix / "system.reg").read_text(
+                encoding="utf-8"
+            )
+            self.assertTrue(merged_reg.startswith(existing_reg_body))
+            self.assertEqual(
+                merged_reg.count("BCDE0395-E52F-467C-8E3D-C4579291692E"), 1
             )
 
             wine_lib_v2 = root / "wine-lib-v2"
@@ -753,6 +891,7 @@ class GameLauncherTests(unittest.TestCase):
             pulse_dir = runtime_dir / "pulse"
             pulse_dir.mkdir()
             pulse_sock_path = pulse_dir / "native"
+            pw_sock_path = runtime_dir / "pipewire-0"
 
             harness = _build_game_launcher(bash, root)
             live_env = {
@@ -764,9 +903,11 @@ class GameLauncherTests(unittest.TestCase):
             with (
                 socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as wl_sock,
                 socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as pulse_sock,
+                socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as pw_sock,
             ):
                 wl_sock.bind(str(wl_sock_path))
                 pulse_sock.bind(str(pulse_sock_path))
+                pw_sock.bind(str(pw_sock_path))
                 res = _run_bash(
                     bash, harness.script, ["--game-dir", str(game_dir)], live_env
                 )

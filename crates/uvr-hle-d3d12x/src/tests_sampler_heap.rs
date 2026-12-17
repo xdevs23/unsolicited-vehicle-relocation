@@ -199,6 +199,7 @@ fn create_live_srv_heap(
         ComInvokeContext {
             has_host_allocator: true,
             host_alloc_result: Some(backing.addr()),
+            com_alloc_result: None,
             guest_callback_result: None,
         },
     );
@@ -270,6 +271,7 @@ fn bounded_descriptor_table_scan_skips_non_descriptor_slots_and_reads_following_
         ComInvokeContext {
             has_host_allocator: true,
             host_alloc_result: None,
+            com_alloc_result: None,
             guest_callback_result: None,
         },
     );

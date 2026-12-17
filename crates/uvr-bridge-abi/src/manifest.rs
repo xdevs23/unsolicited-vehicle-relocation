@@ -150,18 +150,18 @@ pub const CONSOLE_SHIM_MANIFEST: &[ConsoleDllSpec] = &[
             ConsoleExportSpec::named("XApuConnect", 3, HRESULT_E_NOTIMPL),
             ConsoleExportSpec::named("XApuDequeueResult", 2, HRESULT_E_NOTIMPL),
             ConsoleExportSpec::named("XApuDisconnect", 1, HRESULT_E_NOTIMPL),
-            ConsoleExportSpec::named("XApuEnqueueCommand", 2, HRESULT_E_NOTIMPL),
-            ConsoleExportSpec::named("XApuGetResultCount", 1, 0),
+            ConsoleExportSpec::named("XApuEnqueueCommand", 3, HRESULT_E_NOTIMPL),
+            ConsoleExportSpec::named("XApuGetResultCount", 2, 0),
         ],
     },
     ConsoleDllSpec {
         dll_name: "chad.dll",
         exports: &[
-            ConsoleExportSpec::named("XDspActivate", 1, HRESULT_E_NOTIMPL),
+            ConsoleExportSpec::named("XDspActivate", 4, HRESULT_E_NOTIMPL),
             ConsoleExportSpec::named("XDspConnectWithMaximumStreamLimit", 6, HRESULT_E_NOTIMPL),
             ConsoleExportSpec::named("XDspDeactivate", 1, HRESULT_E_NOTIMPL),
             ConsoleExportSpec::named("XDspDisconnect", 1, HRESULT_E_NOTIMPL),
-            ConsoleExportSpec::named("XDspSubmitCommand", 2, HRESULT_E_NOTIMPL),
+            ConsoleExportSpec::named("XDspSubmitCommand", 3, HRESULT_E_NOTIMPL),
         ],
     },
     ConsoleDllSpec {
@@ -213,6 +213,14 @@ pub const CONSOLE_SHIM_MANIFEST: &[ConsoleDllSpec] = &[
             ConsoleExportSpec::named("UninitializeApiImpl", 0, 0),
             ConsoleExportSpec::named("XErrorReport", 2, 0),
             ConsoleExportSpec::named("QueryApiImpl", 3, HRESULT_E_NOTIMPL),
+        ],
+    },
+    ConsoleDllSpec {
+        dll_name: "mmdevapi.dll",
+        exports: &[
+            ConsoleExportSpec::named("ActivateAudioInterfaceAsync", 5, HRESULT_E_NOTIMPL),
+            ConsoleExportSpec::named("DllCanUnloadNow", 0, 1),
+            ConsoleExportSpec::named("DllGetClassObject", 3, HRESULT_E_NOTIMPL),
         ],
     },
 ];
