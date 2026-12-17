@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MIT
 
 use uvr_shader_core::{
-    BinaryOp, BlockId, ComparePredicate, IrOp, IrType, ScalarType, SubgroupOp, UnaryOp, ValueId,
+    BinaryOp, BlockId, ComparePredicate, IrOp, IrType, ScalarType, ShaderError, SubgroupOp,
+    UnaryOp, ValueId,
 };
 
 use crate::lift::LiftContext;
@@ -357,6 +358,25 @@ fn lift_vop_permlane(ctx: &mut LiftContext<'_>, block: BlockId, args: &VopArgs, 
         },
     );
     ctx.write_vgpr(block, args.vdst, res);
+}
+
+pub fn lift_vop_swap(
+    ctx: &mut LiftContext<'_>,
+    block: BlockId,
+    args: &VopArgs,
+    pc: usize,
+) -> Result<(), ShaderError> {
+    let SrcOperand::Vgpr(src_v) = args.src0 else {
+        return Err(ShaderError::UnsupportedInstruction {
+            opcode: u32::from(args.op),
+            offset: pc,
+        });
+    };
+    let old_dst = ctx.ssa.read_reg(RegKey::Vgpr(args.vdst), block);
+    let old_src = ctx.ssa.read_reg(RegKey::Vgpr(src_v), block);
+    ctx.write_vgpr(block, args.vdst, old_src);
+    ctx.write_vgpr(block, src_v, old_dst);
+    Ok(())
 }
 
 pub fn lift_vop_ext(ctx: &mut LiftContext<'_>, block: BlockId, args: &VopArgs) -> bool {

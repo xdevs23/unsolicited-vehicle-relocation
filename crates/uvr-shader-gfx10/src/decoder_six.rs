@@ -4,7 +4,8 @@ use uvr_shader_core::ShaderError;
 
 use crate::decoder::{FlatSegment, Gfx10InstKind, WordCursor};
 use crate::opcodes::{
-    VOP_READFIRSTLANE_B32, VOP2_BASE, VOP3_READLANE_B32, is_vop3b_opcode, vopc_writes_exec,
+    VOP_READFIRSTLANE_B32, VOP_SWAP_B32, VOP2_BASE, VOP3_READLANE_B32, is_vop3b_opcode,
+    vopc_writes_exec,
 };
 use crate::operand::{
     OutputModifier, SRC_LITERAL, ScalarDst, SrcModifiers, Vop3Modifiers, decode_sdst, decode_src9,
@@ -71,8 +72,14 @@ fn decode_vop3(
     w0: u32,
     pc: usize,
 ) -> Result<Gfx10InstKind, ShaderError> {
-    let w1 = cursor.read_word()?;
     let op = field_u16(w0, 16, 0x3FF);
+    if op == VOP_SWAP_B32 {
+        return Err(ShaderError::UnsupportedInstruction {
+            opcode: w0,
+            offset: pc,
+        });
+    }
+    let w1 = cursor.read_word()?;
     let s0 = field_u16(w1, 0, 0x1FF);
     let s1 = field_u16(w1, 9, 0x1FF);
     let s2 = field_u16(w1, 18, 0x1FF);

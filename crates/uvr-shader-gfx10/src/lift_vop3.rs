@@ -6,18 +6,18 @@ use uvr_shader_core::{
 
 use crate::lift::LiftContext;
 use crate::lift_vector::VopArgs;
-use crate::lift_vop_ext::lift_vop_ext;
+use crate::lift_vop_ext::{lift_vop_ext, lift_vop_swap};
 use crate::lift_vop3p::{lift_vop_cvt_pkrtz, lift_vop_cvt_ubyte, lift_vop_perm};
 use crate::opcodes::{
     VOP_CNDMASK_B32, VOP_CVT_F16_F32, VOP_CVT_F32_F16, VOP_CVT_F32_F64, VOP_CVT_F32_I32,
     VOP_CVT_F32_U32, VOP_CVT_F32_UBYTE0, VOP_CVT_F32_UBYTE3, VOP_CVT_F64_F32, VOP_CVT_I32_F32,
     VOP_CVT_PKRTZ_F16_F32, VOP_CVT_U32_F32, VOP_FMAAK_F16, VOP_FMAAK_F32, VOP_FMAC_F16,
     VOP_FMAC_F32, VOP_FMAC_LEGACY_F32, VOP_FMAMK_F16, VOP_FMAMK_F32, VOP_MAC_F32, VOP_MADAK_F32,
-    VOP_MADMK_F32, VOP_MOV_B32, VOP_NOP, VOP_READFIRSTLANE_B32, VOP_XNOR_B32, VOP3_ADD_LSHL_U32,
-    VOP3_ADD3_U32, VOP3_AND_OR_B32, VOP3_BFE_I32, VOP3_BFE_U32, VOP3_BFI_B32, VOP3_FMA_F16,
-    VOP3_FMA_F32, VOP3_LSHL_ADD_U32, VOP3_LSHL_OR_B32, VOP3_MAD_F32, VOP3_MAX3_F32, VOP3_MAX3_I32,
-    VOP3_MAX3_U32, VOP3_MED3_F32, VOP3_MED3_I32, VOP3_MED3_U32, VOP3_MIN3_F32, VOP3_MIN3_I32,
-    VOP3_MIN3_U32, VOP3_OR3_B32, VOP3_PERM_B32, VOP3_READLANE_B32,
+    VOP_MADMK_F32, VOP_MOV_B32, VOP_NOP, VOP_READFIRSTLANE_B32, VOP_SWAP_B32, VOP_XNOR_B32,
+    VOP3_ADD_LSHL_U32, VOP3_ADD3_U32, VOP3_AND_OR_B32, VOP3_BFE_I32, VOP3_BFE_U32, VOP3_BFI_B32,
+    VOP3_FMA_F16, VOP3_FMA_F32, VOP3_LSHL_ADD_U32, VOP3_LSHL_OR_B32, VOP3_MAD_F32, VOP3_MAX3_F32,
+    VOP3_MAX3_I32, VOP3_MAX3_U32, VOP3_MED3_F32, VOP3_MED3_I32, VOP3_MED3_U32, VOP3_MIN3_F32,
+    VOP3_MIN3_I32, VOP3_MIN3_U32, VOP3_OR3_B32, VOP3_PERM_B32, VOP3_READLANE_B32,
 };
 use crate::operand::{OutputModifier, ScalarDst, SrcOperand};
 use crate::ssa::RegKey;
@@ -478,6 +478,7 @@ pub fn lift_vop_special(
         VOP_CVT_F32_UBYTE0..=VOP_CVT_F32_UBYTE3 => lift_vop_cvt_ubyte(ctx, block, args),
         VOP_CVT_PKRTZ_F16_F32 => lift_vop_cvt_pkrtz(ctx, block, args),
         VOP3_PERM_B32 => lift_vop_perm(ctx, block, args, pc)?,
+        VOP_SWAP_B32 => lift_vop_swap(ctx, block, args, pc)?,
         _ => {
             return Err(ShaderError::UnsupportedInstruction {
                 opcode: u32::from(args.op),

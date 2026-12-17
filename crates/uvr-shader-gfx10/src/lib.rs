@@ -45,6 +45,8 @@ mod tests_ops_extended;
 #[cfg(test)]
 mod tests_shaders;
 #[cfg(test)]
+mod tests_vop_swap;
+#[cfg(test)]
 mod tests_world_audit;
 
 use uvr_registry_core::LayerStore;

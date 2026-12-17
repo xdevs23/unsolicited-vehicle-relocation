@@ -21,10 +21,10 @@ use crate::lift_vector::{VopArgs, lift_vop};
 use crate::lift_vop3p::{Vop3pArgs, lift_vop3p};
 use crate::opcodes::{
     SOP1_OP_AND_SAVEEXEC_B32, SOP1_OP_AND_SAVEEXEC_B64, SOP1_OP_SWAPPC_B64,
-    SOP1_OP_XNOR_SAVEEXEC_B32, SOP1_OP_XNOR_SAVEEXEC_B64, SOPP_OP_BRANCH, VOP2_BASE,
+    SOP1_OP_XNOR_SAVEEXEC_B32, SOP1_OP_XNOR_SAVEEXEC_B64, SOPP_OP_BRANCH, VOP_SWAP_B32, VOP2_BASE,
     vopc_writes_exec,
 };
-use crate::operand::ScalarDst;
+use crate::operand::{ScalarDst, SrcOperand};
 use crate::ssa::{RegKey, SsaBuilder};
 
 pub struct LiftContext<'a> {
@@ -80,8 +80,15 @@ fn program_max_vgpr(program: &DecodedProgram, input_vgprs: u8) -> u8 {
     let mut max_v = input_vgprs.saturating_sub(1);
     for inst in &program.instructions {
         match &inst.kind {
-            Gfx10InstKind::Vop { vdst, .. }
-            | Gfx10InstKind::Vop3p { vdst, .. }
+            Gfx10InstKind::Vop { op, vdst, src0, .. } => {
+                max_v = max_v.max(*vdst);
+                if *op == VOP_SWAP_B32
+                    && let SrcOperand::Vgpr(src_v) = *src0
+                {
+                    max_v = max_v.max(src_v);
+                }
+            }
+            Gfx10InstKind::Vop3p { vdst, .. }
             | Gfx10InstKind::Vintrp { vdst, .. }
             | Gfx10InstKind::Ds { vdst, .. }
             | Gfx10InstKind::Flat { vdst, .. } => max_v = max_v.max(*vdst),

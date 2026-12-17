@@ -203,6 +203,7 @@ pub const VOP_RNDNE_F16: u16 = VOP1_BASE + 0x5E;
 pub const VOP_FRACT_F16: u16 = VOP1_BASE + 0x5F;
 pub const VOP_SIN_F16: u16 = VOP1_BASE + 0x60;
 pub const VOP_COS_F16: u16 = VOP1_BASE + 0x61;
+pub const VOP_SWAP_B32: u16 = VOP1_BASE + 0x65;
 
 pub const VOP3_FMA_LEGACY_F32: u16 = 0x140;
 pub const VOP3_MAD_F32: u16 = 0x141;
