@@ -15,8 +15,9 @@ use crate::opcodes::{
     VOP_FMAC_F32, VOP_FMAC_LEGACY_F32, VOP_FMAMK_F16, VOP_FMAMK_F32, VOP_MAC_F32, VOP_MADAK_F32,
     VOP_MADMK_F32, VOP_MOV_B32, VOP_NOP, VOP_READFIRSTLANE_B32, VOP_XNOR_B32, VOP3_ADD_LSHL_U32,
     VOP3_ADD3_U32, VOP3_AND_OR_B32, VOP3_BFE_I32, VOP3_BFE_U32, VOP3_BFI_B32, VOP3_FMA_F16,
-    VOP3_FMA_F32, VOP3_LSHL_ADD_U32, VOP3_LSHL_OR_B32, VOP3_MAX3_F32, VOP3_MED3_F32, VOP3_MED3_I32,
-    VOP3_MED3_U32, VOP3_MIN3_F32, VOP3_OR3_B32, VOP3_PERM_B32, VOP3_READLANE_B32,
+    VOP3_FMA_F32, VOP3_LSHL_ADD_U32, VOP3_LSHL_OR_B32, VOP3_MAD_F32, VOP3_MAX3_F32, VOP3_MAX3_I32,
+    VOP3_MAX3_U32, VOP3_MED3_F32, VOP3_MED3_I32, VOP3_MED3_U32, VOP3_MIN3_F32, VOP3_MIN3_I32,
+    VOP3_MIN3_U32, VOP3_OR3_B32, VOP3_PERM_B32, VOP3_READLANE_B32,
 };
 use crate::operand::{OutputModifier, ScalarDst, SrcOperand};
 use crate::ssa::RegKey;
@@ -38,7 +39,7 @@ fn lift_vop_fma(ctx: &mut LiftContext<'_>, block: BlockId, args: &VopArgs) -> bo
     let sc = match args.op {
         VOP_FMAC_F16 | VOP_FMAMK_F16 | VOP_FMAAK_F16 | VOP3_FMA_F16 => ScalarType::F16,
         VOP_MAC_F32 | VOP_MADMK_F32 | VOP_MADAK_F32 | VOP_FMAC_F32 | VOP_FMAC_LEGACY_F32
-        | VOP_FMAMK_F32 | VOP_FMAAK_F32 | VOP3_FMA_F32 => ScalarType::F32,
+        | VOP_FMAMK_F32 | VOP_FMAAK_F32 | VOP3_FMA_F32 | VOP3_MAD_F32 => ScalarType::F32,
         _ => return false,
     };
     let s1 = args.src1.unwrap_or(SrcOperand::Null);
@@ -73,9 +74,29 @@ fn lift_vop_fma(ctx: &mut LiftContext<'_>, block: BlockId, args: &VopArgs) -> bo
             (a, b, c)
         }
     };
-    let res = ctx
-        .ssa
-        .emit(block, IrType::Scalar(sc), IrOp::Fma { a, b, c });
+    let res = if args.op == VOP3_MAD_F32 {
+        let prod = ctx.ssa.emit(
+            block,
+            IrType::Scalar(sc),
+            IrOp::Binary {
+                op: BinaryOp::Mul,
+                lhs: a,
+                rhs: b,
+            },
+        );
+        ctx.ssa.emit(
+            block,
+            IrType::Scalar(sc),
+            IrOp::Binary {
+                op: BinaryOp::Add,
+                lhs: prod,
+                rhs: c,
+            },
+        )
+    } else {
+        ctx.ssa
+            .emit(block, IrType::Scalar(sc), IrOp::Fma { a, b, c })
+    };
     let out = ctx.apply_output_mods(block, res, sc, args.modifiers.omod, args.modifiers.clamp);
     ctx.write_vgpr(block, args.vdst, out);
     true
@@ -243,7 +264,11 @@ fn lift_vop_bitops(ctx: &mut LiftContext<'_>, block: BlockId, args: &VopArgs) ->
 fn lift_vop_ternary(ctx: &mut LiftContext<'_>, block: BlockId, args: &VopArgs) -> bool {
     let (sc, op1, op2) = match args.op {
         VOP3_MIN3_F32 => (ScalarType::F32, BinaryOp::Min, BinaryOp::Min),
+        VOP3_MIN3_I32 => (ScalarType::I32, BinaryOp::Min, BinaryOp::Min),
+        VOP3_MIN3_U32 => (ScalarType::U32, BinaryOp::Min, BinaryOp::Min),
         VOP3_MAX3_F32 => (ScalarType::F32, BinaryOp::Max, BinaryOp::Max),
+        VOP3_MAX3_I32 => (ScalarType::I32, BinaryOp::Max, BinaryOp::Max),
+        VOP3_MAX3_U32 => (ScalarType::U32, BinaryOp::Max, BinaryOp::Max),
         VOP3_ADD3_U32 => (ScalarType::U32, BinaryOp::Add, BinaryOp::Add),
         VOP3_OR3_B32 => (ScalarType::U32, BinaryOp::BitOr, BinaryOp::BitOr),
         VOP3_LSHL_ADD_U32 => (ScalarType::U32, BinaryOp::Shl, BinaryOp::Add),
@@ -252,19 +277,21 @@ fn lift_vop_ternary(ctx: &mut LiftContext<'_>, block: BlockId, args: &VopArgs) -
         VOP3_AND_OR_B32 => (ScalarType::U32, BinaryOp::BitAnd, BinaryOp::BitOr),
         _ => return false,
     };
-    let a = ctx.eval_src_mod(block, args.src0, sc, args.modifiers.src[0]);
-    let mut b = ctx.eval_src_mod(
-        block,
-        args.src1.unwrap_or(SrcOperand::Null),
-        sc,
-        args.modifiers.src[1],
-    );
-    let mut c = ctx.eval_src_mod(
-        block,
-        args.src2.unwrap_or(SrcOperand::Null),
-        sc,
-        args.modifiers.src[2],
-    );
+    let s1 = args.src1.unwrap_or(SrcOperand::Null);
+    let s2 = args.src2.unwrap_or(SrcOperand::Null);
+    let (a, mut b, mut c) = if sc == ScalarType::F32 {
+        (
+            ctx.eval_src_mod(block, args.src0, sc, args.modifiers.src[0]),
+            ctx.eval_src_mod(block, s1, sc, args.modifiers.src[1]),
+            ctx.eval_src_mod(block, s2, sc, args.modifiers.src[2]),
+        )
+    } else {
+        (
+            ctx.eval_src(block, args.src0, sc),
+            ctx.eval_src(block, s1, sc),
+            ctx.eval_src(block, s2, sc),
+        )
+    };
     if op1 == BinaryOp::Shl {
         b = mask_u32_31(ctx, block, b);
     }
@@ -289,7 +316,12 @@ fn lift_vop_ternary(ctx: &mut LiftContext<'_>, block: BlockId, args: &VopArgs) -
             rhs: c,
         },
     );
-    ctx.write_vgpr(block, args.vdst, res);
+    let out = if sc == ScalarType::F32 {
+        ctx.apply_output_mods(block, res, sc, args.modifiers.omod, args.modifiers.clamp)
+    } else {
+        res
+    };
+    ctx.write_vgpr(block, args.vdst, out);
     true
 }
 

@@ -33,6 +33,8 @@ mod tests_buffer_idxen;
 #[cfg(test)]
 mod tests_cfg;
 #[cfg(test)]
+mod tests_compute_ops;
+#[cfg(test)]
 mod tests_console_ops;
 #[cfg(test)]
 mod tests_decode;
