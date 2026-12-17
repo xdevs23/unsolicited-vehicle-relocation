@@ -9,15 +9,14 @@ use std::sync::{Arc, OnceLock};
 use uvr_runtime_core::{CarrierHost, CarrierVmError, VaReserveMode};
 
 use crate::event_worker::{EventSignalCmd, EventSignalQueue, is_on_wine_thread};
+use crate::wine_vm::{
+    NtAllocateVirtualMemoryExFn, NtAllocateVirtualMemoryFn, NtFreeVirtualMemoryFn, WineVmHooks,
+    release_va_with_hooks, reserve_va_with_hooks,
+};
 
 const RTLD_LAZY: c_int = 0x0001;
 const RTLD_NOLOAD: c_int = 0x0004;
 
-const NT_MEM_RESERVE: u32 = 0x2000;
-const NT_MEM_REPLACE_PLACEHOLDER: u32 = 0x0000_4000;
-const NT_MEM_RELEASE: u32 = 0x8000;
-const NT_MEM_RESERVE_PLACEHOLDER: u32 = 0x0004_0000;
-const NT_PAGE_NOACCESS: u32 = 0x01;
 const NT_EVENT_ALL_ACCESS: u32 = 0x001F_0003;
 const NT_NOTIFICATION_EVENT: u32 = 0;
 const NT_SYNCHRONIZATION_EVENT: u32 = 1;
@@ -37,32 +36,6 @@ struct DlPhdrInfo {
 
 type DlIterateCallback =
     unsafe extern "C" fn(info: *mut DlPhdrInfo, size: usize, data: *mut c_void) -> c_int;
-
-type NtAllocateVirtualMemoryFn = unsafe extern "C" fn(
-    process: *mut c_void,
-    base_address: *mut *mut c_void,
-    zero_bits: usize,
-    region_size: *mut usize,
-    allocation_type: u32,
-    protect: u32,
-) -> i32;
-
-type NtAllocateVirtualMemoryExFn = unsafe extern "C" fn(
-    process: *mut c_void,
-    base_address: *mut *mut c_void,
-    region_size: *mut usize,
-    allocation_type: u32,
-    protect: u32,
-    extended_parameters: *mut c_void,
-    parameter_count: u32,
-) -> i32;
-
-type NtFreeVirtualMemoryFn = unsafe extern "C" fn(
-    process: *mut c_void,
-    base_address: *mut *mut c_void,
-    region_size: *mut usize,
-    free_type: u32,
-) -> i32;
 
 type NtSetEventFn = unsafe extern "C" fn(handle: *mut c_void, previous_state: *mut i32) -> i32;
 type NtCreateEventFn = unsafe extern "C" fn(
@@ -96,9 +69,7 @@ struct RawNtdllSymbols {
 
 #[derive(Clone, Copy)]
 struct WineNtHooks {
-    alloc_vm: Option<NtAllocateVirtualMemoryFn>,
-    alloc_vm_ex: Option<NtAllocateVirtualMemoryExFn>,
-    free_vm: Option<NtFreeVirtualMemoryFn>,
+    vm_hooks: WineVmHooks,
     set_event: Option<NtSetEventFn>,
     create_event: Option<NtCreateEventFn>,
     close_handle: Option<NtCloseFn>,
@@ -107,9 +78,9 @@ struct WineNtHooks {
 
 impl WineNtHooks {
     const fn is_wine_present(&self) -> bool {
-        self.alloc_vm.is_some()
-            || self.alloc_vm_ex.is_some()
-            || self.free_vm.is_some()
+        self.vm_hooks.alloc_vm.is_some()
+            || self.vm_hooks.alloc_vm_ex.is_some()
+            || self.vm_hooks.free_vm.is_some()
             || self.set_event.is_some()
             || self.create_event.is_some()
             || self.close_handle.is_some()
@@ -127,7 +98,7 @@ unsafe extern "C" {
     fn dlclose(handle: *mut c_void) -> c_int;
 }
 
-fn nt_current_process() -> *mut c_void {
+pub(crate) fn nt_current_process() -> *mut c_void {
     ptr::without_provenance_mut(usize::MAX)
 }
 
@@ -241,9 +212,11 @@ fn resolve_wine_nt_hooks() -> WineNtHooks {
             unsafe { transmute::<*mut c_void, NtDuplicateObjectFn>(dup_sym) }
         });
         WineNtHooks {
-            alloc_vm,
-            alloc_vm_ex,
-            free_vm,
+            vm_hooks: WineVmHooks {
+                alloc_vm,
+                alloc_vm_ex,
+                free_vm,
+            },
             set_event,
             create_event,
             close_handle,
@@ -252,7 +225,7 @@ fn resolve_wine_nt_hooks() -> WineNtHooks {
     })
 }
 
-fn map_nt_failure(status: i32) -> CarrierVmError {
+pub(crate) fn map_nt_failure(status: i32) -> CarrierVmError {
     if status == STATUS_NO_MEMORY || status == STATUS_COMMITMENT_LIMIT {
         CarrierVmError::OutOfMemory
     } else {
@@ -289,94 +262,11 @@ impl CarrierHost for WineCarrierHost {
         size: usize,
         mode: VaReserveMode,
     ) -> Result<u64, CarrierVmError> {
-        if size == 0 {
-            return Err(CarrierVmError::InvalidSize);
-        }
-        if mode == VaReserveMode::ReplacePlaceholder && base_hint == 0 {
-            return Err(CarrierVmError::InvalidAddress);
-        }
-        let hooks = resolve_wine_nt_hooks();
-        if hooks.free_vm.is_none() {
-            return Err(CarrierVmError::Unsupported);
-        }
-        let mut base = if base_hint == 0 {
-            ptr::null_mut()
-        } else {
-            let raw = usize::try_from(base_hint).map_err(|_| CarrierVmError::InvalidAddress)?;
-            ptr::with_exposed_provenance_mut(raw)
-        };
-        let mut region_size = size;
-        let cur = nt_current_process();
-        let ex_flag = match mode {
-            VaReserveMode::Standard => None,
-            VaReserveMode::Placeholder => Some(NT_MEM_RESERVE | NT_MEM_RESERVE_PLACEHOLDER),
-            VaReserveMode::ReplacePlaceholder => Some(NT_MEM_RESERVE | NT_MEM_REPLACE_PLACEHOLDER),
-        };
-        let status = if let Some(alloc_flag) = ex_flag {
-            let Some(alloc_vm_ex) = hooks.alloc_vm_ex else {
-                return Err(CarrierVmError::Unsupported);
-            };
-            // SAFETY: `alloc_vm_ex` is Wine's SysV `NtAllocateVirtualMemoryEx`, `base` and `region_size` are valid stack locals, and no extended parameters are passed.
-            unsafe {
-                alloc_vm_ex(
-                    cur,
-                    &raw mut base,
-                    &raw mut region_size,
-                    alloc_flag,
-                    NT_PAGE_NOACCESS,
-                    ptr::null_mut(),
-                    0,
-                )
-            }
-        } else {
-            let Some(alloc_vm) = hooks.alloc_vm else {
-                return Err(CarrierVmError::Unsupported);
-            };
-            // SAFETY: `alloc_vm` is Wine's SysV `NtAllocateVirtualMemory`, `base` and `region_size` are valid stack locals, and `NT_MEM_RESERVE | NT_PAGE_NOACCESS` reserves VA in Wine's view tree.
-            unsafe {
-                alloc_vm(
-                    cur,
-                    &raw mut base,
-                    0,
-                    &raw mut region_size,
-                    NT_MEM_RESERVE,
-                    NT_PAGE_NOACCESS,
-                )
-            }
-        };
-        if status == 0 && !base.is_null() {
-            return u64::try_from(base.addr()).map_err(|_| CarrierVmError::InvalidAddress);
-        }
-        Err(map_nt_failure(status))
+        reserve_va_with_hooks(resolve_wine_nt_hooks().vm_hooks, base_hint, size, mode)
     }
 
     fn release_va(&self, base: u64, size: usize) -> Result<(), CarrierVmError> {
-        if base == 0 {
-            return Err(CarrierVmError::InvalidAddress);
-        }
-        if size == 0 {
-            return Err(CarrierVmError::InvalidSize);
-        }
-        let Some(free_vm) = resolve_wine_nt_hooks().free_vm else {
-            return Err(CarrierVmError::Unsupported);
-        };
-        let raw = usize::try_from(base).map_err(|_| CarrierVmError::InvalidAddress)?;
-        let mut base_ptr: *mut c_void = ptr::with_exposed_provenance_mut(raw);
-        let mut region_size: usize = 0;
-        // SAFETY: `free_vm` is Wine's SysV `NtFreeVirtualMemory`, `base_ptr` was reserved via `reserve_va`, and `NT_MEM_RELEASE` with `region_size = 0` releases the entire Wine reservation.
-        let status = unsafe {
-            free_vm(
-                nt_current_process(),
-                &raw mut base_ptr,
-                &raw mut region_size,
-                NT_MEM_RELEASE,
-            )
-        };
-        if status == 0 {
-            Ok(())
-        } else {
-            Err(map_nt_failure(status))
-        }
+        release_va_with_hooks(resolve_wine_nt_hooks().vm_hooks.free_vm, base, size)
     }
 
     fn signal_event(&self, event_handle: NonZeroU64) -> Result<(), CarrierVmError> {

@@ -21,7 +21,8 @@ pub use audio::{
     AudioFormat, OUTPUT_CHANNELS, OUTPUT_SAMPLE_RATE_HZ,
 };
 pub use carrier::{
-    CarrierHost, CarrierHostConsumer, CarrierHostConsumerSlot, CarrierVmError, VaReserveMode,
+    CarrierHost, CarrierHostConsumer, CarrierHostConsumerSlot, CarrierVmError, GPU_VA_40BIT_LIMIT,
+    UMA_VA_LIMIT, VaReserveMode,
 };
 pub use error::{AudioBackendFailure, RuntimeError};
 pub use input::{KeyboardInputSink, KeyboardInputSlot};

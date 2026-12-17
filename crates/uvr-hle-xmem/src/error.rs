@@ -133,7 +133,9 @@ impl XmemError {
                 }
             }
             Self::Carrier { source, .. } => match source {
-                CarrierVmError::OutOfMemory => ApiStatus::OutOfMemory,
+                CarrierVmError::OutOfMemory | CarrierVmError::AddressLimitExceeded => {
+                    ApiStatus::OutOfMemory
+                }
                 CarrierVmError::InvalidAddress | CarrierVmError::InvalidSize => {
                     ApiStatus::InvalidArgument
                 }

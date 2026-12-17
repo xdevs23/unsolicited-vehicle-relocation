@@ -8,11 +8,15 @@ use std::sync::Arc;
 
 use uvr_registry_core::Capability;
 
+pub const UMA_VA_LIMIT: u64 = 0x0000_0080_0000_0000;
+pub const GPU_VA_40BIT_LIMIT: u64 = 0x0000_0100_0000_0000;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CarrierVmError {
     InvalidAddress,
     InvalidSize,
     OutOfMemory,
+    AddressLimitExceeded,
     SystemFailure { code: i32 },
     NotOnCarrierThread,
     Unsupported,
@@ -24,6 +28,9 @@ impl fmt::Display for CarrierVmError {
             Self::InvalidAddress => f.write_str("invalid carrier virtual address"),
             Self::InvalidSize => f.write_str("invalid carrier virtual memory size"),
             Self::OutOfMemory => f.write_str("carrier virtual memory allocation out of memory"),
+            Self::AddressLimitExceeded => {
+                f.write_str("carrier virtual memory allocation exceeded address limit")
+            }
             Self::SystemFailure { code } => {
                 write!(
                     f,

@@ -16,6 +16,7 @@ mod monitor_socket;
 #[forbid(unsafe_code)]
 mod state;
 mod wine_host;
+mod wine_vm;
 
 pub use bridge::{__wine_unix_call_funcs, WineUnixCallEntry, uvr_runtime_dispatch};
 

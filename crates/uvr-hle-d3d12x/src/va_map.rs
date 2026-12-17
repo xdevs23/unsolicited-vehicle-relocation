@@ -2,14 +2,33 @@
 
 use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
+use std::iter::Peekable;
 
 use uvr_gfx_core::BufferHandle;
+use uvr_runtime_core::{GPU_VA_40BIT_LIMIT, UMA_VA_LIMIT};
 
 use crate::abi::align_up_u64;
 use crate::error::D3D12XError;
 
-const INITIAL_GPU_VA: u64 = 0x0000_0100_0000_0000;
+const INITIAL_GPU_VA: u64 = UMA_VA_LIMIT;
+const GPU_VA_LIMIT: u64 = GPU_VA_40BIT_LIMIT;
 const GPU_VA_DEFAULT_ALIGN: u64 = 65_536;
+
+fn next_occupied_span<I, J>(
+    reserved: &mut Peekable<I>,
+    placed: &mut Peekable<J>,
+) -> Option<(u64, u64)>
+where
+    I: Iterator<Item = (u64, u64)>,
+    J: Iterator<Item = (u64, u64)>,
+{
+    match (reserved.peek(), placed.peek()) {
+        (Some(&(r_base, _)), Some(&(p_base, _))) if r_base <= p_base => reserved.next(),
+        (_, Some(_)) => placed.next(),
+        (Some(_), None) => reserved.next(),
+        (None, None) => None,
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GpuVaEntry {
@@ -51,13 +70,26 @@ impl GpuVaMap {
             align_up_u64(size, GPU_VA_DEFAULT_ALIGN).ok_or(D3D12XError::VaSpaceExhausted)?;
 
         let mut cursor = INITIAL_GPU_VA;
+        let mut reserved_iter = self
+            .reserved
+            .iter()
+            .map(|(&base, &span)| (base, span))
+            .peekable();
+        let mut placed_iter = self
+            .placed
+            .iter()
+            .map(|(&(base, _), entry)| (base, entry.size))
+            .peekable();
         let mut chosen = None;
-        for (&base, &span) in &self.reserved {
+        while let Some((base, span)) = next_occupied_span(&mut reserved_iter, &mut placed_iter) {
             let candidate =
                 align_up_u64(cursor, effective_align).ok_or(D3D12XError::VaSpaceExhausted)?;
             let candidate_end = candidate
                 .checked_add(reserved_span)
                 .ok_or(D3D12XError::VaSpaceExhausted)?;
+            if candidate_end > GPU_VA_LIMIT {
+                return Err(D3D12XError::VaSpaceExhausted);
+            }
             if candidate_end <= base {
                 chosen = Some(candidate);
                 break;
@@ -75,7 +107,10 @@ impl GpuVaMap {
         } else {
             let candidate =
                 align_up_u64(cursor, effective_align).ok_or(D3D12XError::VaSpaceExhausted)?;
-            if candidate.checked_add(reserved_span).is_none() {
+            let candidate_end = candidate
+                .checked_add(reserved_span)
+                .ok_or(D3D12XError::VaSpaceExhausted)?;
+            if candidate_end > GPU_VA_LIMIT {
                 return Err(D3D12XError::VaSpaceExhausted);
             }
             candidate
@@ -230,6 +265,7 @@ mod tests {
     use std::num::NonZeroU64;
 
     use uvr_gfx_core::BufferHandle;
+    use uvr_runtime_core::{GPU_VA_40BIT_LIMIT, UMA_VA_LIMIT};
 
     use crate::error::D3D12XError;
     use crate::va_map::{GpuVaEntry, GpuVaMap};
@@ -328,5 +364,98 @@ mod tests {
         );
         assert!(map.remove_placed(va_reclaimed + 512, 41).is_some());
         assert!(map.release_va(va_reclaimed).is_some());
+    }
+
+    #[test]
+    fn gpu_va_map_stays_within_40_bit_partition_and_exhausts_at_limit() {
+        let mut map = GpuVaMap::new();
+        let va = match map.allocate_va(4096, 65_536) {
+            Ok(va) => va,
+            Err(err) => panic!("initial allocation failed: {err}"),
+        };
+        assert_eq!(va, UMA_VA_LIMIT);
+        assert!((UMA_VA_LIMIT..GPU_VA_40BIT_LIMIT).contains(&va));
+        assert_eq!(va >> 40, 0);
+        assert!(map.release_va(va).is_some());
+
+        let total_span = GPU_VA_40BIT_LIMIT - UMA_VA_LIMIT;
+        assert_eq!(
+            map.allocate_va(total_span + 65_536, 65_536),
+            Err(D3D12XError::VaSpaceExhausted)
+        );
+        let full = match map.allocate_va(total_span, 65_536) {
+            Ok(va) => va,
+            Err(err) => panic!("full 40-bit partition allocation failed: {err}"),
+        };
+        assert_eq!(full, UMA_VA_LIMIT);
+        assert_eq!(
+            map.allocate_va(65_536, 65_536),
+            Err(D3D12XError::VaSpaceExhausted)
+        );
+        assert_eq!(
+            map.insert(GpuVaEntry {
+                resource_handle: 99,
+                buffer: None,
+                base_va: 0x0000_7000_0000_0000,
+                size: 65_536,
+            }),
+            Ok(())
+        );
+        assert_eq!(
+            map.allocate_va(65_536, 65_536),
+            Err(D3D12XError::VaSpaceExhausted)
+        );
+        assert!(map.release_va(full).is_some());
+        let after_release = match map.allocate_va(65_536, 65_536) {
+            Ok(va) => va,
+            Err(err) => panic!("allocation with high inserted entry failed: {err}"),
+        };
+        assert_eq!(after_release, UMA_VA_LIMIT);
+        assert!(after_release + 65_536 <= GPU_VA_40BIT_LIMIT);
+    }
+
+    #[test]
+    fn gpu_va_map_allocate_skips_ranges_occupied_by_placed_entries() {
+        let mut map = GpuVaMap::new();
+        assert_eq!(
+            map.insert_placed(GpuVaEntry {
+                resource_handle: 70,
+                buffer: None,
+                base_va: UMA_VA_LIMIT,
+                size: 0x2_0000,
+            }),
+            Ok(())
+        );
+        assert_eq!(
+            map.insert_placed(GpuVaEntry {
+                resource_handle: 71,
+                buffer: None,
+                base_va: UMA_VA_LIMIT + 0x1_0000,
+                size: 0x1_0000,
+            }),
+            Ok(())
+        );
+        assert_eq!(
+            map.insert_placed(GpuVaEntry {
+                resource_handle: 72,
+                buffer: None,
+                base_va: UMA_VA_LIMIT + 0x3_0000,
+                size: 4096,
+            }),
+            Ok(())
+        );
+
+        let first = match map.allocate_va(65_536, 65_536) {
+            Ok(va) => va,
+            Err(err) => panic!("allocation after initial placed span failed: {err}"),
+        };
+        assert_eq!(first, UMA_VA_LIMIT + 0x2_0000);
+
+        let second = match map.allocate_va(65_536, 65_536) {
+            Ok(va) => va,
+            Err(err) => panic!("allocation skipping second placed span failed: {err}"),
+        };
+        assert_eq!(second, UMA_VA_LIMIT + 0x4_0000);
+        assert!(second + 65_536 <= GPU_VA_40BIT_LIMIT);
     }
 }
