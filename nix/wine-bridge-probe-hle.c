@@ -33,10 +33,18 @@ __declspec(dllimport) uint64_t __stdcall ApuFree(uint64_t va);
 __declspec(dllimport) uint64_t __stdcall ApuMapVirtualAddress(uint64_t va);
 __declspec(dllimport) uint64_t __stdcall ApuMapApuAddress(uint64_t apu_addr);
 __declspec(dllimport) uint64_t __stdcall ApuIsVirtualAddressValid(uint64_t va, uint32_t size_bytes);
-__declspec(dllimport) uint64_t __stdcall XApuConnect(uint64_t a0, uint64_t a1, uint64_t *out_handle);
+__declspec(dllimport) uint64_t __stdcall XApuConnect(
+    const void *in_params,
+    void *out_params,
+    uint64_t *out_handle
+);
 __declspec(dllimport) uint64_t __stdcall XApuDisconnect(uint64_t handle);
-__declspec(dllimport) uint64_t __stdcall XApuEnqueueCommand(uint64_t handle, const void *cmd);
-__declspec(dllimport) uint64_t __stdcall XApuGetResultCount(uint64_t handle);
+__declspec(dllimport) uint64_t __stdcall XApuEnqueueCommand(
+    uint64_t handle,
+    const void *cmd_id,
+    const void *payload
+);
+__declspec(dllimport) uint64_t __stdcall XApuGetResultCount(uint64_t handle, uint32_t *out_count);
 __declspec(dllimport) uint64_t __stdcall XApuDequeueResult(uint64_t handle, void *out_result);
 __declspec(dllimport) uint64_t __stdcall XDspConnectWithMaximumStreamLimit(
     uint64_t a0,
@@ -47,19 +55,51 @@ __declspec(dllimport) uint64_t __stdcall XDspConnectWithMaximumStreamLimit(
     uint64_t *out_handle
 );
 __declspec(dllimport) uint64_t __stdcall XDspDisconnect(uint64_t handle);
-__declspec(dllimport) uint64_t __stdcall XDspActivate(uint64_t handle);
-__declspec(dllimport) uint64_t __stdcall XDspDeactivate(uint64_t handle);
-__declspec(dllimport) uint64_t __stdcall XDspSubmitCommand(uint64_t handle, const void *cmd);
+__declspec(dllimport) uint64_t __stdcall XDspActivate(
+    uint64_t dsp_handle,
+    const void *desc,
+    uint64_t *out_status_va,
+    uint64_t *out_stream
+);
+__declspec(dllimport) uint64_t __stdcall XDspDeactivate(uint64_t stream_handle);
+__declspec(dllimport) uint64_t __stdcall XDspSubmitCommand(
+    uint64_t stream_handle,
+    const void *cmd,
+    uint32_t *out_ticket
+);
 __declspec(dllimport) uint64_t __stdcall XAudio2Create(void **out_xa2, uint32_t flags, uint32_t processor);
 
 struct com_obj {
     const void *const *vtbl;
 };
 
+struct test_xapu_connect_in {
+    uint32_t process;
+    uint32_t streams;
+    uint32_t commands_per_stream;
+    uint32_t memory;
+    uint32_t frames_per_output;
+    uint32_t options;
+};
+
+struct test_xapu_connect_out {
+    uint64_t memory;
+    uint64_t result_event;
+};
+
+struct test_xapu_cmd_id {
+    uint32_t kind;
+    uint32_t stream;
+    uint32_t sequence;
+    uint32_t options;
+    uint64_t context;
+};
+
 struct test_xapu_result {
+    struct test_xapu_cmd_id id;
     uint32_t status;
-    uint32_t flags;
-    uint64_t command_tag;
+    uint32_t state;
+    uint64_t extra[6];
 };
 
 struct __attribute__((packed)) test_wfx {
@@ -293,18 +333,23 @@ void test_audio_hle(void) {
     }
 
     uint64_t xapu = 0u;
-    uint64_t xapu_cmd = 0x1122u;
+    struct test_xapu_connect_in xapu_in = { 2u, 1u, 4u, 65536u, 960u, 0u };
+    struct test_xapu_connect_out xapu_out = { 0u, 0u };
+    struct test_xapu_cmd_id xapu_cmd = { 4u, 0u, 1u, 0u, 0x1122u };
     struct test_xapu_result xapu_res;
     xapu_res.status = 99u;
-    xapu_res.flags = 99u;
-    xapu_res.command_tag = 0u;
-    if (XApuConnect(0u, 0u, &xapu) != 0u || xapu == 0u) {
+    xapu_res.state = 99u;
+    xapu_res.id.context = 0u;
+    uint32_t xapu_count = 0u;
+    if (XApuConnect(&xapu_in, &xapu_out, &xapu) != 0u || xapu == 0u || xapu_out.memory == 0u) {
         ExitProcess(88u);
     }
-    if (XApuEnqueueCommand(xapu, &xapu_cmd) != 0u || XApuGetResultCount(xapu) != 1u) {
+    if (XApuEnqueueCommand(xapu, &xapu_cmd, (const void *)0) != 0u
+        || XApuGetResultCount(xapu, &xapu_count) != 1u || xapu_count != 0u) {
         ExitProcess(89u);
     }
-    if (XApuDequeueResult(xapu, &xapu_res) != 0u || xapu_res.status != 0u || xapu_res.command_tag != 1u) {
+    if (XApuDequeueResult(xapu, &xapu_res) != 0u
+        || xapu_res.status != 0u || xapu_res.id.context != 0x1122u) {
         ExitProcess(90u);
     }
     if (XApuDisconnect(xapu) != 0u) {
@@ -312,12 +357,18 @@ void test_audio_hle(void) {
     }
 
     uint64_t xdsp = 0u;
+    uint64_t xdsp_desc = 1u;
+    uint64_t xdsp_status = 0u;
+    uint64_t xdsp_stream = 0u;
     uint64_t xdsp_cmd = 0x3344u;
+    uint32_t xdsp_ticket = 0u;
     if (XDspConnectWithMaximumStreamLimit(0u, 0u, 16u, 0u, 0u, &xdsp) != 0u || xdsp == 0u) {
         ExitProcess(92u);
     }
-    if (XDspActivate(xdsp) != 0u || XDspSubmitCommand(xdsp, &xdsp_cmd) != 0u
-        || XDspDeactivate(xdsp) != 0u || XDspDisconnect(xdsp) != 0u) {
+    if (XDspActivate(xdsp, &xdsp_desc, &xdsp_status, &xdsp_stream) != 0u
+        || xdsp_stream == 0u || xdsp_status == 0u
+        || XDspSubmitCommand(xdsp_stream, &xdsp_cmd, &xdsp_ticket) != 0u || xdsp_ticket != 1u
+        || XDspDeactivate(xdsp_stream) != 0u || XDspDisconnect(xdsp) != 0u) {
         ExitProcess(93u);
     }
 
