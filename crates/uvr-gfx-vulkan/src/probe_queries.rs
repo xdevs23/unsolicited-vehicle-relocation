@@ -403,6 +403,10 @@ fn collect_extension_feature_mask(raw: &RawQueriedFeatures) -> SupportedFeatureM
             SupportedFeatureMask::ROBUST_IMAGE_ACCESS2,
         ),
         (
+            raw.robustness2.null_descriptor == vk::TRUE,
+            SupportedFeatureMask::NULL_DESCRIPTOR,
+        ),
+        (
             raw.maintenance9.maintenance9 == vk::TRUE,
             SupportedFeatureMask::MAINTENANCE9,
         ),

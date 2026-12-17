@@ -14,9 +14,10 @@ use crate::command_clear::{
     record_clear_color, record_clear_color_subresource, record_clear_depth_stencil,
     record_clear_depth_stencil_subresource,
 };
+use crate::command_descriptor_bind::record_bind_descriptors;
 use crate::command_render::{
-    record_begin_rendering, record_begin_rendering_subresource, record_bind_descriptors,
-    record_bind_vertex_buffers, record_push_constants,
+    record_begin_rendering, record_begin_rendering_subresource, record_bind_vertex_buffers,
+    record_push_constants,
 };
 use crate::command_transfer::{record_buffer_image_copy, record_copy_buffer, record_image_copy};
 use crate::error::VulkanError;
@@ -25,11 +26,25 @@ use crate::pipeline_table::PipelineTable;
 use crate::sampler::{SamplerCache, SamplerDeviceCaps};
 use crate::sync::CompletionEngine;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NullDescriptorSupport {
+    Disabled,
+    Enabled,
+}
+
+impl NullDescriptorSupport {
+    #[must_use]
+    pub const fn is_enabled(self) -> bool {
+        matches!(self, Self::Enabled)
+    }
+}
+
 pub struct RecordCommandArgs<'a> {
     pub device: &'a ash::Device,
     pub completion: &'a CompletionEngine,
     pub cmd_buf: vk::CommandBuffer,
     pub use_sync2: bool,
+    pub null_descriptor: NullDescriptorSupport,
     pub transfer_only: bool,
     pub default_sampler: vk::Sampler,
     pub samplers: &'a mut SamplerCache,
@@ -55,6 +70,7 @@ pub struct RecordState<'a> {
     pub completion: &'a CompletionEngine,
     pub cmd_buf: vk::CommandBuffer,
     pub use_sync2: bool,
+    pub null_descriptor: NullDescriptorSupport,
     pub transfer_only: bool,
     pub default_sampler: vk::Sampler,
     pub samplers: &'a mut SamplerCache,
@@ -355,6 +371,7 @@ pub fn record_command_ops(
         completion: args.completion,
         cmd_buf: args.cmd_buf,
         use_sync2: args.use_sync2,
+        null_descriptor: args.null_descriptor,
         transfer_only: args.transfer_only,
         default_sampler: args.default_sampler,
         samplers: args.samplers,

@@ -5,6 +5,7 @@ mod buffer;
 mod cache_probe;
 mod command_barrier;
 mod command_clear;
+mod command_descriptor_bind;
 mod command_descriptors;
 mod command_pool;
 mod command_record;

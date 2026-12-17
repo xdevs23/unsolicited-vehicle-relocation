@@ -336,7 +336,8 @@ fn enable_robustness_extensions(
             .features
             .contains(SupportedFeatureMask::ROBUST_BUFFER_ACCESS);
     let rob2_img = sup.contains(SupportedFeatureMask::ROBUST_IMAGE_ACCESS2);
-    if dev_exts.contains(DeviceExtensionSet::ROBUSTNESS2) && (rob2_buf || rob2_img) {
+    let rob2_null = sup.contains(SupportedFeatureMask::NULL_DESCRIPTOR);
+    if dev_exts.contains(DeviceExtensionSet::ROBUSTNESS2) && (rob2_buf || rob2_img || rob2_null) {
         out.enable_ext(DeviceExtensionSet::ROBUSTNESS2, ash::ext::robustness2::NAME);
         if rob2_buf {
             out.features
@@ -345,6 +346,9 @@ fn enable_robustness_extensions(
         if rob2_img {
             out.features
                 .insert(SupportedFeatureMask::ROBUST_IMAGE_ACCESS2);
+        }
+        if rob2_null {
+            out.features.insert(SupportedFeatureMask::NULL_DESCRIPTOR);
         }
     }
     let vertex_input_exts = [

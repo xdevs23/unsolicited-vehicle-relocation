@@ -5,7 +5,7 @@ use uvr_gfx_core::{GfxOperation, QueueRole, RecordedGpuOp, SubmissionTicket};
 
 use crate::allocator::AllocatorContext;
 use crate::buffer::BufferTable;
-use crate::command_record::{RecordCommandArgs, record_command_ops};
+use crate::command_record::{NullDescriptorSupport, RecordCommandArgs, record_command_ops};
 use crate::error::VulkanError;
 use crate::image::ImageTable;
 use crate::pipeline_table::PipelineTable;
@@ -115,6 +115,7 @@ pub struct CommandSubmitter {
     samplers: SamplerCache,
     sampler_caps: SamplerDeviceCaps,
     use_sync2: bool,
+    null_descriptor: NullDescriptorSupport,
 }
 
 impl CommandSubmitter {
@@ -123,6 +124,7 @@ impl CommandSubmitter {
         graphics_family: u32,
         transfer_family: u32,
         use_sync2: bool,
+        null_descriptor: NullDescriptorSupport,
         sampler_caps: SamplerDeviceCaps,
     ) -> Result<Self, VulkanError> {
         let mut graphics_pool = RolePool::new(device, graphics_family)?;
@@ -163,6 +165,7 @@ impl CommandSubmitter {
             samplers: SamplerCache::new(),
             sampler_caps,
             use_sync2,
+            null_descriptor,
         })
     }
 
@@ -175,6 +178,7 @@ impl CommandSubmitter {
         wait_tickets: &[SubmissionTicket],
     ) -> Result<SubmissionTicket, VulkanError> {
         let use_sync2 = self.use_sync2;
+        let null_descriptor = self.null_descriptor;
         let default_sampler = self.default_sampler;
         let sampler_caps = self.sampler_caps;
         let (transfer_only, pool) = match (role, self.transfer_pool.as_mut()) {
@@ -193,6 +197,7 @@ impl CommandSubmitter {
             completion: ctx.completion,
             cmd_buf,
             use_sync2,
+            null_descriptor,
             transfer_only,
             default_sampler,
             samplers: &mut self.samplers,

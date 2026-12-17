@@ -11,11 +11,12 @@ use crate::allocator::{AllocatorContext, VulkanAllocator};
 use crate::buffer::BufferTable;
 use crate::cache_probe::run_pipeline_cache_probe;
 use crate::command_pool::CommandSubmitter;
+use crate::command_record::NullDescriptorSupport;
 use crate::device_create::create_logical_device;
 use crate::error::VulkanError;
 use crate::image::ImageTable;
 use crate::instance::VulkanInstance;
-use crate::mapping::DeviceExtensionSet;
+use crate::mapping::{DeviceExtensionSet, SupportedFeatureMask};
 use crate::pipeline_table::PipelineTable;
 use crate::pressure::{PendingPressureEvent, PressureMonitor, build_heap_pressures};
 use crate::probe::{ProbedDevice, QueueSelection, query_memory_budgets};
@@ -265,12 +266,22 @@ fn init_subsystems(
         }
     };
 
+    let null_descriptor = if probed
+        .plan
+        .enabled_features
+        .contains(SupportedFeatureMask::NULL_DESCRIPTOR)
+    {
+        NullDescriptorSupport::Enabled
+    } else {
+        NullDescriptorSupport::Disabled
+    };
     let mut allocator = VulkanAllocator::new(probed.capabilities.memory_heaps.len());
     let mut commands = match CommandSubmitter::new(
         raw_device,
         graphics_family,
         transfer_family,
         use_sync2,
+        null_descriptor,
         probed.sampler_caps,
     ) {
         Ok(submitter) => submitter,

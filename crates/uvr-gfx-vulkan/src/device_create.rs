@@ -110,7 +110,8 @@ impl ExtensionFeatureChain {
                 .maintenance5(ef.contains(SupportedFeatureMask::MAINTENANCE5)),
             robustness2: vk::PhysicalDeviceRobustness2FeaturesEXT::default()
                 .robust_buffer_access2(ef.contains(SupportedFeatureMask::ROBUST_BUFFER_ACCESS2))
-                .robust_image_access2(ef.contains(SupportedFeatureMask::ROBUST_IMAGE_ACCESS2)),
+                .robust_image_access2(ef.contains(SupportedFeatureMask::ROBUST_IMAGE_ACCESS2))
+                .null_descriptor(ef.contains(SupportedFeatureMask::NULL_DESCRIPTOR)),
             maintenance9: PhysicalDeviceMaintenance9FeaturesKHR::default()
                 .maintenance9(ef.contains(SupportedFeatureMask::MAINTENANCE9)),
             vertex_attr_robustness: PhysicalDeviceVertexAttributeRobustnessFeaturesEXT::default()
@@ -160,7 +161,8 @@ impl ExtensionFeatureChain {
         }
         if ef.intersects(
             SupportedFeatureMask::ROBUST_BUFFER_ACCESS2
-                | SupportedFeatureMask::ROBUST_IMAGE_ACCESS2,
+                | SupportedFeatureMask::ROBUST_IMAGE_ACCESS2
+                | SupportedFeatureMask::NULL_DESCRIPTOR,
         ) {
             features2 = features2.push_next(&mut self.robustness2);
         }

@@ -274,3 +274,75 @@ fn enables_maintenance9_and_vertex_attribute_robustness_only_when_ext_and_featur
             .contains(SupportedFeatureMask::VERTEX_ATTRIBUTE_ROBUSTNESS)
     );
 }
+
+#[test]
+fn enables_null_descriptor_with_robustness2_only_when_ext_and_feature_supported() {
+    let null_only = resolve_device_plan(
+        InstanceExtensionSet::empty(),
+        DeviceExtensionSet::ROBUSTNESS2,
+        SupportedFeatureMask::NULL_DESCRIPTOR,
+        VK_API_1_2,
+        false,
+    );
+    assert!(
+        null_only
+            .enabled_extensions
+            .contains(DeviceExtensionSet::ROBUSTNESS2)
+    );
+    assert!(
+        null_only
+            .extension_names
+            .contains(&ash::ext::robustness2::NAME)
+    );
+    assert!(
+        null_only
+            .enabled_features
+            .contains(SupportedFeatureMask::NULL_DESCRIPTOR)
+    );
+    assert!(
+        !null_only
+            .enabled_features
+            .contains(SupportedFeatureMask::ROBUST_BUFFER_ACCESS2)
+    );
+    assert!(
+        !null_only
+            .enabled_features
+            .contains(SupportedFeatureMask::ROBUST_IMAGE_ACCESS2)
+    );
+
+    let ext_without_feat = resolve_device_plan(
+        InstanceExtensionSet::empty(),
+        DeviceExtensionSet::ROBUSTNESS2,
+        SupportedFeatureMask::empty(),
+        VK_API_1_3,
+        false,
+    );
+    assert!(
+        !ext_without_feat
+            .enabled_extensions
+            .contains(DeviceExtensionSet::ROBUSTNESS2)
+    );
+    assert!(
+        !ext_without_feat
+            .enabled_features
+            .contains(SupportedFeatureMask::NULL_DESCRIPTOR)
+    );
+
+    let feat_without_ext = resolve_device_plan(
+        InstanceExtensionSet::empty(),
+        DeviceExtensionSet::empty(),
+        SupportedFeatureMask::NULL_DESCRIPTOR,
+        VK_API_1_3,
+        false,
+    );
+    assert!(
+        !feat_without_ext
+            .enabled_extensions
+            .contains(DeviceExtensionSet::ROBUSTNESS2)
+    );
+    assert!(
+        !feat_without_ext
+            .enabled_features
+            .contains(SupportedFeatureMask::NULL_DESCRIPTOR)
+    );
+}
