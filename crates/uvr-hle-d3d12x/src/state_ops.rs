@@ -41,7 +41,6 @@ pub struct BoundRootView {
 pub struct RootBindingView<'a> {
     pub pipeline_digest: ContentDigest,
     pub variant: &'a DrawVariantKey,
-    pub root_signature: Option<u64>,
     pub root_views: &'a [BoundRootView],
     pub root_tables: &'a [(u32, u64)],
 }
@@ -52,7 +51,6 @@ impl RecordedDrawState {
         RootBindingView {
             pipeline_digest: self.pipeline_digest,
             variant: &self.variant,
-            root_signature: self.root_signature,
             root_views: &self.root_views,
             root_tables: &self.root_tables,
         }
@@ -65,7 +63,6 @@ impl RecordedDispatchState {
         RootBindingView {
             pipeline_digest: self.pipeline_digest,
             variant: &self.variant,
-            root_signature: self.root_signature,
             root_views: &self.root_views,
             root_tables: &self.root_tables,
         }

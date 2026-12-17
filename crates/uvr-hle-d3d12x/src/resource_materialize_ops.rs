@@ -21,18 +21,16 @@ fn collect_root_binding_resources(
             out.push(handle);
         }
     }
-    for &(param_idx, base_gpu_handle) in bindings.root_tables {
-        let slot_limit = match tables.effective_table_slot_limit(
-            dev_handle,
-            bindings.pipeline_digest,
-            bindings.variant,
-            bindings.root_signature,
-            param_idx,
-        ) {
-            TableScanLimit::Skip => continue,
-            TableScanLimit::Bounded(n) => Some(n),
-            TableScanLimit::Unbounded => None,
-        };
+    let slot_limit = match tables.effective_table_slot_limit(
+        dev_handle,
+        bindings.pipeline_digest,
+        bindings.variant,
+    ) {
+        TableScanLimit::Skip => return,
+        TableScanLimit::Bounded(n) => Some(n),
+        TableScanLimit::Unbounded => None,
+    };
+    for &(_, base_gpu_handle) in bindings.root_tables {
         for (_, desc) in collect_table_descriptors(
             tables,
             dev_handle,

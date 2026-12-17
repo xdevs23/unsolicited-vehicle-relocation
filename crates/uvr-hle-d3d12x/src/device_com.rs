@@ -332,14 +332,12 @@ fn create_root_signature(inner: &D3D12XInner, device_handle: u64, args: &[u64]) 
         Ok(h) => h,
         Err(err) => return com_err(&err),
     };
-    let table_slot_limits = crate::state_aux::root_signature_table_slot_limits(&model);
     let state = RootSignatureState {
         meta: ObjectMeta::default(),
         device_handle,
         parameter_count: model.parameters.len(),
         digest,
         static_samplers,
-        table_slot_limits,
     };
     if let Err(err) = insert_unique(&mut tables.root_signatures, handle, state) {
         return com_err(&err);

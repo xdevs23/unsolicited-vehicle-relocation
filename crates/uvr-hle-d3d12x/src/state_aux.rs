@@ -11,7 +11,7 @@ use uvr_guest_mem::GuestBuffer;
 
 use crate::abi::D3D12QueryHeapDesc;
 use crate::error::D3D12XError;
-use crate::rootsig::{DescriptorRangeModel, RootParameterKind, RootSignatureModel};
+use crate::rootsig::RootSignatureModel;
 use crate::rootsig_arena::build_guest_desc_arena;
 use crate::state::{ObjectMeta, ObjectTables};
 
@@ -53,41 +53,6 @@ pub struct RootSignatureState {
     pub parameter_count: usize,
     pub digest: ContentDigest,
     pub static_samplers: Vec<(u32, SamplerDesc)>,
-    pub table_slot_limits: Vec<Option<u32>>,
-}
-
-fn descriptor_range_table_limit(ranges: &[DescriptorRangeModel]) -> Option<u32> {
-    let mut cursor = 0u32;
-    let mut max_end = 0u32;
-    for range in ranges {
-        if range.num_descriptors == u32::MAX {
-            return None;
-        }
-        let start = if range.offset_in_descriptors_from_table_start == u32::MAX {
-            cursor
-        } else {
-            range.offset_in_descriptors_from_table_start
-        };
-        let end = start.checked_add(range.num_descriptors)?;
-        cursor = end;
-        max_end = max_end.max(end);
-    }
-    Some(max_end)
-}
-
-#[must_use]
-pub fn root_signature_table_slot_limits(model: &RootSignatureModel) -> Vec<Option<u32>> {
-    model
-        .parameters
-        .iter()
-        .map(|param| match &param.kind {
-            RootParameterKind::DescriptorTable(ranges) => descriptor_range_table_limit(ranges),
-            RootParameterKind::Constants { .. }
-            | RootParameterKind::Cbv { .. }
-            | RootParameterKind::Srv { .. }
-            | RootParameterKind::Uav { .. } => None,
-        })
-        .collect()
 }
 
 pub struct PipelineState {
@@ -207,40 +172,18 @@ impl ObjectTables {
     }
 
     #[must_use]
-    pub fn root_table_slot_limit(
-        &self,
-        root_signature: Option<u64>,
-        param_index: u32,
-    ) -> Option<u32> {
-        let rs_handle = root_signature?;
-        let idx = usize::try_from(param_index).ok()?;
-        self.root_signatures
-            .get(&rs_handle)?
-            .table_slot_limits
-            .get(idx)
-            .copied()
-            .flatten()
-    }
-
-    #[must_use]
     pub fn effective_table_slot_limit(
         &self,
         device_handle: u64,
         pipeline_digest: ContentDigest,
         variant: &DrawVariantKey,
-        root_signature: Option<u64>,
-        param_index: u32,
     ) -> TableScanLimit {
-        let rs_limit = self.root_table_slot_limit(root_signature, param_index);
         if !self.is_pipeline_resolved(device_handle, pipeline_digest, variant) {
-            return rs_limit.map_or(TableScanLimit::Skip, TableScanLimit::Bounded);
+            return TableScanLimit::Skip;
         }
-        let pipe_limit = self.resolved_pipeline_slot_limit(device_handle, pipeline_digest, variant);
-        match (pipe_limit, rs_limit) {
-            (Some(p), Some(r)) => TableScanLimit::Bounded(p.min(r)),
-            (Some(p), None) => TableScanLimit::Bounded(p),
-            (None, Some(r)) => TableScanLimit::Bounded(r),
-            (None, None) => TableScanLimit::Unbounded,
+        match self.resolved_pipeline_slot_limit(device_handle, pipeline_digest, variant) {
+            Some(limit) => TableScanLimit::Bounded(limit),
+            None => TableScanLimit::Unbounded,
         }
     }
 

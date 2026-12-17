@@ -407,18 +407,12 @@ pub(crate) fn build_descriptor_writes(
     let mut has_explicit_sampler_table = false;
     let mut max_table_sampler_slots = 0u32;
     for &(param_idx, base_gpu_handle) in root_tables {
-        let rs_limit = ctx.tables.root_table_slot_limit(root_signature, param_idx);
-        let table_limit = slot_limit
-            .zip(rs_limit)
-            .map(|(p, r)| p.min(r))
-            .or(slot_limit)
-            .or(rs_limit);
         let descriptors = collect_table_descriptors(
             ctx.tables,
             ctx.dev_handle,
             base_gpu_handle,
             ctx.live_guest_mem,
-            table_limit,
+            slot_limit,
         );
         if !descriptors.is_empty() {
             for (slot_idx, desc) in descriptors {
