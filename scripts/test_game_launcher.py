@@ -122,6 +122,7 @@ def _build_game_launcher(
         '  printf "XDG_RUNTIME_DIR=%s\\n" "${XDG_RUNTIME_DIR-<unset>}"\n'
         '  printf "UVR_WAYLAND_DISPLAY=%s\\n" "${UVR_WAYLAND_DISPLAY-<unset>}"\n'
         '  printf "UVR_XDG_RUNTIME_DIR=%s\\n" "${UVR_XDG_RUNTIME_DIR-<unset>}"\n'
+        '  printf "WINEDLLOVERRIDES=%s\\n" "${WINEDLLOVERRIDES-<unset>}"\n'
         f'}} > "{wine_env_record}"\n',
     )
     stub_inhibit = _write_script(
@@ -911,6 +912,7 @@ class GameLauncherTests(unittest.TestCase):
                         f"XDG_RUNTIME_DIR={runtime_dir}",
                         "UVR_WAYLAND_DISPLAY=wayland-1",
                         f"UVR_XDG_RUNTIME_DIR={runtime_dir}",
+                        "WINEDLLOVERRIDES=winewayland.drv,winex11.drv=d",
                     ],
                 )
                 self.assertEqual(_read_lines(harness.order_record), expected_order)
@@ -930,6 +932,7 @@ class GameLauncherTests(unittest.TestCase):
                         **live_env,
                         "UVR_WAYLAND_DISPLAY": "wayland-custom",
                         "UVR_XDG_RUNTIME_DIR": str(custom_runtime_dir),
+                        "WINEDLLOVERRIDES": "foo=n",
                     },
                 )
             self.assertEqual(res_override.returncode, 0, res_override.stderr)
@@ -941,6 +944,7 @@ class GameLauncherTests(unittest.TestCase):
                     f"XDG_RUNTIME_DIR={runtime_dir}",
                     "UVR_WAYLAND_DISPLAY=wayland-custom",
                     f"UVR_XDG_RUNTIME_DIR={custom_runtime_dir}",
+                    "WINEDLLOVERRIDES=winewayland.drv,winex11.drv=d;foo=n",
                 ],
             )
             self.assertEqual(_read_lines(harness.order_record), expected_order)
