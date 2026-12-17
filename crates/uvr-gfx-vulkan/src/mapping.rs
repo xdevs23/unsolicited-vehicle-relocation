@@ -198,6 +198,8 @@ bitflags! {
         const MAINTENANCE9 = 1 << 48;
         const VERTEX_ATTRIBUTE_ROBUSTNESS = 1 << 49;
         const NULL_DESCRIPTOR = 1 << 50;
+        const SHADER_STORAGE_IMAGE_READ_WITHOUT_FORMAT = 1 << 51;
+        const SHADER_STORAGE_IMAGE_WRITE_WITHOUT_FORMAT = 1 << 52;
     }
 }
 

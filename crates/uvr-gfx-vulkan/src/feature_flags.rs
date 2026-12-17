@@ -170,6 +170,12 @@ fn map_enabled_feature_flags(enabled: SupportedFeatureMask) -> GpuFeatureFlags {
     {
         flags.insert(GpuFeatureFlags::RAY_TRACING);
     }
+    if enabled.contains(
+        SupportedFeatureMask::SHADER_STORAGE_IMAGE_READ_WITHOUT_FORMAT
+            | SupportedFeatureMask::SHADER_STORAGE_IMAGE_WRITE_WITHOUT_FORMAT,
+    ) {
+        flags.insert(GpuFeatureFlags::STORAGE_IMAGE_FORMATLESS);
+    }
     flags
 }
 

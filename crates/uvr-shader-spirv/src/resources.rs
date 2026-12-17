@@ -159,6 +159,10 @@ pub fn emit_capabilities_and_extensions(
     if plan.usage.image_caps.image_query {
         builder.capability(Capability::ImageQuery);
     }
+    if plan.use_formatless_storage_image() {
+        builder.capability(Capability::StorageImageReadWithoutFormat);
+        builder.capability(Capability::StorageImageWriteWithoutFormat);
+    }
 }
 
 fn find_buffer_binding(

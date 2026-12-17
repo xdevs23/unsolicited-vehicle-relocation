@@ -14,6 +14,7 @@ bitflags! {
         const INT16 = 1 << 2;
         const FLOAT64 = 1 << 3;
         const INT64 = 1 << 4;
+        const STORAGE_IMAGE_FORMATLESS = 1 << 5;
     }
 }
 
@@ -52,6 +53,10 @@ impl LoweringTarget {
                 LoweringFeatureFlags::FLOAT64,
             ),
             (GpuFeatureFlags::SHADER_INT64, LoweringFeatureFlags::INT64),
+            (
+                GpuFeatureFlags::STORAGE_IMAGE_FORMATLESS,
+                LoweringFeatureFlags::STORAGE_IMAGE_FORMATLESS,
+            ),
         ];
         for (gpu_flag, lowering_flag) in pairs {
             if caps.features.contains(gpu_flag) {

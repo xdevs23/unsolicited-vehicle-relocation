@@ -290,12 +290,13 @@ bitflags! {
         const DEPTH_BOUNDS = 1 << 34;
         const LOGIC_OP = 1 << 35;
         const SAMPLER_MIRROR_CLAMP_TO_EDGE = 1 << 36;
+        const STORAGE_IMAGE_FORMATLESS = 1 << 37;
     }
 }
 
 impl fmt::Display for GpuFeatureFlags {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        const LABELS: [(GpuFeatureFlags, &str); 37] = [
+        const LABELS: [(GpuFeatureFlags, &str); 38] = [
             (GpuFeatureFlags::UNIFIED_MEMORY, "unified_memory"),
             (GpuFeatureFlags::DESCRIPTOR_INDEXING, "descriptor_indexing"),
             (GpuFeatureFlags::MESH_SHADERS, "mesh_shaders"),
@@ -362,6 +363,10 @@ impl fmt::Display for GpuFeatureFlags {
             (
                 GpuFeatureFlags::SAMPLER_MIRROR_CLAMP_TO_EDGE,
                 "sampler_mirror_clamp_to_edge",
+            ),
+            (
+                GpuFeatureFlags::STORAGE_IMAGE_FORMATLESS,
+                "storage_image_formatless",
             ),
         ];
 

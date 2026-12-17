@@ -232,6 +232,14 @@ fn collect_vk10_feature_mask(core: &vk::PhysicalDeviceFeatures) -> SupportedFeat
             core.shader_image_gather_extended == vk::TRUE,
             SupportedFeatureMask::SHADER_IMAGE_GATHER_EXTENDED,
         ),
+        (
+            core.shader_storage_image_read_without_format == vk::TRUE,
+            SupportedFeatureMask::SHADER_STORAGE_IMAGE_READ_WITHOUT_FORMAT,
+        ),
+        (
+            core.shader_storage_image_write_without_format == vk::TRUE,
+            SupportedFeatureMask::SHADER_STORAGE_IMAGE_WRITE_WITHOUT_FORMAT,
+        ),
     ];
     for (condition, flag) in entries {
         if condition {

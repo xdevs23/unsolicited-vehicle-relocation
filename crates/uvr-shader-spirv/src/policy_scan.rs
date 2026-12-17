@@ -5,7 +5,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use uvr_gfx_core::SubgroupOperationFlags;
 use uvr_shader_core::{
     BlockId, BuiltInKind, EmissionErrorKind, ImageOffset, InterpolationMode, IrErrorKind, IrModule,
-    IrOp, IrType, LoweringFeatureFlags, ScalarType, ShaderError, ShaderStage, SubgroupOp, ValueId,
+    IrOp, IrType, LoweringFeatureFlags, ResourceKind, ScalarType, ShaderError, ShaderStage,
+    SubgroupOp, ValueId,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -409,6 +410,24 @@ pub fn scan_module(module: &IrModule) -> Result<ModuleUsage, ShaderError> {
                 },
             )]);
         }
+    }
+    let has_non_atomic_storage = usage.storage_textures.values().any(|tex| !tex.is_atomic)
+        || usage.loaded_textures.keys().any(|&binding_idx| {
+            !usage.sampled_textures.contains_key(&binding_idx)
+                && !usage.storage_textures.contains_key(&binding_idx)
+                && !module
+                    .bindings
+                    .iter()
+                    .any(|b| b.binding == binding_idx && b.kind == ResourceKind::SampledTexture)
+                && module
+                    .bindings
+                    .iter()
+                    .any(|b| b.binding == binding_idx && b.kind == ResourceKind::StorageTexture)
+        });
+    if has_non_atomic_storage {
+        usage
+            .feature_needs
+            .insert(LoweringFeatureFlags::STORAGE_IMAGE_FORMATLESS);
     }
     Ok(usage)
 }

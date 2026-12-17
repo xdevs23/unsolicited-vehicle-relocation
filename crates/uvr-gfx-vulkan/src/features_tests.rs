@@ -1,11 +1,15 @@
 // SPDX-License-Identifier: MIT
 
+use uvr_gfx_core::GpuFeatureFlags;
+
 use crate::ext_features::{
     VK_EXT_VERTEX_ATTRIBUTE_ROBUSTNESS_EXTENSION_NAME, VK_KHR_MAINTENANCE_9_EXTENSION_NAME,
 };
+use crate::feature_flags::assemble_feature_flags;
 use crate::features::resolve_device_plan;
 use crate::instance::InstanceExtensionSet;
 use crate::mapping::{DeviceExtensionSet, SupportedFeatureMask, VK_API_1_2, VK_API_1_3};
+use crate::probe_queries::ExtendedPropertyFlags;
 
 #[test]
 fn enables_maintenance5_only_when_supported_on_vulkan_1_3() {
@@ -345,4 +349,55 @@ fn enables_null_descriptor_with_robustness2_only_when_ext_and_feature_supported(
             .enabled_features
             .contains(SupportedFeatureMask::NULL_DESCRIPTOR)
     );
+}
+
+#[test]
+fn exposes_storage_image_formatless_only_when_both_read_and_write_are_supported() {
+    let both = resolve_device_plan(
+        InstanceExtensionSet::empty(),
+        DeviceExtensionSet::empty(),
+        SupportedFeatureMask::SHADER_STORAGE_IMAGE_READ_WITHOUT_FORMAT
+            | SupportedFeatureMask::SHADER_STORAGE_IMAGE_WRITE_WITHOUT_FORMAT,
+        VK_API_1_2,
+        false,
+    );
+    assert_eq!(
+        both.core_features.shader_storage_image_read_without_format,
+        ash::vk::TRUE
+    );
+    assert_eq!(
+        both.core_features.shader_storage_image_write_without_format,
+        ash::vk::TRUE
+    );
+    let both_flags = assemble_feature_flags(
+        InstanceExtensionSet::empty(),
+        &both,
+        ExtendedPropertyFlags::empty(),
+        false,
+        &[],
+        &[],
+    );
+    assert!(both_flags.contains(GpuFeatureFlags::STORAGE_IMAGE_FORMATLESS));
+
+    for partial_mask in [
+        SupportedFeatureMask::SHADER_STORAGE_IMAGE_READ_WITHOUT_FORMAT,
+        SupportedFeatureMask::SHADER_STORAGE_IMAGE_WRITE_WITHOUT_FORMAT,
+    ] {
+        let partial = resolve_device_plan(
+            InstanceExtensionSet::empty(),
+            DeviceExtensionSet::empty(),
+            partial_mask,
+            VK_API_1_2,
+            false,
+        );
+        let partial_flags = assemble_feature_flags(
+            InstanceExtensionSet::empty(),
+            &partial,
+            ExtendedPropertyFlags::empty(),
+            false,
+            &[],
+            &[],
+        );
+        assert!(!partial_flags.contains(GpuFeatureFlags::STORAGE_IMAGE_FORMATLESS));
+    }
 }

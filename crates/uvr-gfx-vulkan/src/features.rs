@@ -98,6 +98,14 @@ fn select_core_feature_mask(sup: SupportedFeatureMask, enable_v13: bool) -> Supp
         (SupportedFeatureMask::SAMPLER_MIRROR_CLAMP_TO_EDGE, true),
         (SupportedFeatureMask::ROBUST_BUFFER_ACCESS, true),
         (SupportedFeatureMask::SHADER_IMAGE_GATHER_EXTENDED, true),
+        (
+            SupportedFeatureMask::SHADER_STORAGE_IMAGE_READ_WITHOUT_FORMAT,
+            true,
+        ),
+        (
+            SupportedFeatureMask::SHADER_STORAGE_IMAGE_WRITE_WITHOUT_FORMAT,
+            true,
+        ),
     ];
     for (flag, gate) in base_pairs {
         if gate && sup.contains(flag) {
@@ -142,6 +150,12 @@ fn enable_core_features(sup: SupportedFeatureMask, enable_v13: bool) -> EnabledC
         .robust_buffer_access(enabled.contains(SupportedFeatureMask::ROBUST_BUFFER_ACCESS))
         .shader_image_gather_extended(
             enabled.contains(SupportedFeatureMask::SHADER_IMAGE_GATHER_EXTENDED),
+        )
+        .shader_storage_image_read_without_format(
+            enabled.contains(SupportedFeatureMask::SHADER_STORAGE_IMAGE_READ_WITHOUT_FORMAT),
+        )
+        .shader_storage_image_write_without_format(
+            enabled.contains(SupportedFeatureMask::SHADER_STORAGE_IMAGE_WRITE_WITHOUT_FORMAT),
         );
 
     let vk11 = vk::PhysicalDeviceVulkan11Features::default().storage_buffer16_bit_access(

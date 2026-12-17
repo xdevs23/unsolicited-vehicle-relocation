@@ -55,6 +55,12 @@ impl LoweringPlan {
         self.active_features
             .contains(LoweringFeatureFlags::DEMOTE_TO_HELPER)
     }
+
+    #[must_use]
+    pub const fn use_formatless_storage_image(&self) -> bool {
+        self.active_features
+            .contains(LoweringFeatureFlags::STORAGE_IMAGE_FORMATLESS)
+    }
 }
 
 struct WavePlan {

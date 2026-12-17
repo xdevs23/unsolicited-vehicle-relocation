@@ -201,6 +201,7 @@ fn declare_storage_texture(
     types: &mut TypeCache,
     binding: ResourceBinding,
     tex: TextureUsage,
+    formatless: bool,
     interface_vars: &mut Vec<Word>,
 ) -> StorageTextureVar {
     let dim = dim_from_lanes(tex.dim_lanes);
@@ -212,6 +213,8 @@ fn declare_storage_texture(
     let sampled_ty = types.scalar_ty(builder, scalar);
     let format = if tex.is_atomic {
         ImageFormat::R32ui
+    } else if formatless {
+        ImageFormat::Unknown
     } else {
         storage_image_format(scalar)
     };
@@ -269,6 +272,8 @@ pub fn declare_images_and_samplers(
         res.sampled_textures.extend([(idx, tvar)]);
     }
 
+    let formatless = plan.use_formatless_storage_image();
+
     for (&idx, &tex) in &plan.usage.storage_textures {
         let Some(binding) =
             find_texture_binding(&module.bindings, idx, ResourceKind::StorageTexture)
@@ -278,7 +283,14 @@ pub fn declare_images_and_samplers(
                 reason: EmissionErrorKind::InvalidBindingIndex { binding_index: idx },
             });
         };
-        let tvar = declare_storage_texture(builder, types, binding, tex, &mut res.interface_vars);
+        let tvar = declare_storage_texture(
+            builder,
+            types,
+            binding,
+            tex,
+            formatless,
+            &mut res.interface_vars,
+        );
         res.storage_textures.extend([(idx, tvar)]);
     }
 
@@ -295,8 +307,14 @@ pub fn declare_images_and_samplers(
         } else if let Some(binding) =
             find_texture_binding(&module.bindings, idx, ResourceKind::StorageTexture)
         {
-            let tvar =
-                declare_storage_texture(builder, types, binding, tex, &mut res.interface_vars);
+            let tvar = declare_storage_texture(
+                builder,
+                types,
+                binding,
+                tex,
+                formatless,
+                &mut res.interface_vars,
+            );
             res.storage_textures.extend([(idx, tvar)]);
         } else {
             return Err(ShaderError::EmissionFailed {

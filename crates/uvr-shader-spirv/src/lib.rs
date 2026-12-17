@@ -32,6 +32,8 @@ mod tests_compute_audit;
 mod tests_hardening;
 #[cfg(test)]
 mod tests_image_query;
+#[cfg(test)]
+mod tests_storage_image;
 
 use uvr_registry_core::LayerStore;
 use uvr_shader_core::{
