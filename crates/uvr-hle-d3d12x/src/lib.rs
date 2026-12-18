@@ -111,6 +111,9 @@ mod tests_page_mappings;
 mod tests_placed_srv;
 #[cfg(test)]
 #[forbid(unsafe_code)]
+mod tests_pso_metrics;
+#[cfg(test)]
+#[forbid(unsafe_code)]
 mod tests_render_pass_batching;
 #[cfg(test)]
 #[forbid(unsafe_code)]

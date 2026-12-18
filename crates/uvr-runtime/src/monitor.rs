@@ -77,7 +77,7 @@ pub struct LiveMonitor {
     socket_clients: AtomicUsize,
     metrics_active: AtomicBool,
     hud_baseline: Mutex<Option<RateBaseline>>,
-    active_shader_compile: Mutex<Option<ActiveShaderCompile>>,
+    active_shader_compiles: Mutex<Vec<(u64, ActiveShaderCompile)>>,
     dx_trace_subscribers: AtomicUsize,
     next_subscriber_id: AtomicU64,
     trace_sinks: Mutex<Vec<TraceSubscriber>>,
@@ -146,7 +146,7 @@ impl LiveMonitor {
             socket_clients: AtomicUsize::new(0),
             metrics_active: AtomicBool::new(initial_active),
             hud_baseline: Mutex::new(None),
-            active_shader_compile: Mutex::new(None),
+            active_shader_compiles: Mutex::new(Vec::new()),
             dx_trace_subscribers: AtomicUsize::new(0),
             next_subscriber_id: AtomicU64::new(1),
             trace_sinks: Mutex::new(Vec::new()),
@@ -252,10 +252,12 @@ impl LiveMonitor {
 
     #[must_use]
     pub(crate) fn active_shader_compile(&self) -> Option<ActiveShaderCompile> {
-        self.active_shader_compile
-            .lock()
-            .ok()
-            .and_then(|guard| *guard)
+        self.active_shader_compiles.lock().ok().and_then(|active| {
+            active
+                .iter()
+                .min_by_key(|(token, entry)| (entry.started_at, *token))
+                .map(|(_, entry)| *entry)
+        })
     }
 
     pub(crate) fn subscribe_dx_trace(self: &Arc<Self>) -> (DxTraceGuard, Receiver<Arc<str>>) {
@@ -458,15 +460,24 @@ impl TelemetrySink for LiveMonitor {
         self.record_missing_api_on_first_seen(event, || {});
     }
 
-    fn set_shader_compile_activity(&self, activity: Option<ShaderCompileActivity>) {
+    fn set_shader_compile_activity(&self, token: u64, activity: Option<ShaderCompileActivity>) {
         if activity.is_some() && !self.metrics_enabled() {
             return;
         }
-        if let Ok(mut slot) = self.active_shader_compile.lock() {
-            *slot = activity.map(|activity| ActiveShaderCompile {
-                activity,
-                started_at: Instant::now(),
-            });
+        if let Ok(mut active) = self.active_shader_compiles.lock() {
+            if let Some(activity) = activity {
+                let entry = ActiveShaderCompile {
+                    activity,
+                    started_at: Instant::now(),
+                };
+                if let Some((_, existing)) = active.iter_mut().find(|(id, _)| *id == token) {
+                    *existing = entry;
+                } else {
+                    active.push((token, entry));
+                }
+            } else {
+                active.retain(|(id, _)| *id != token);
+            }
         }
     }
 }

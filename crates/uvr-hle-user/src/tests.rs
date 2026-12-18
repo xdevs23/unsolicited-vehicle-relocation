@@ -410,11 +410,10 @@ fn xgameruntime_sandbox_com_shares_state_across_api_and_com_slots() {
 
 #[test]
 fn xgameruntime_query_api_impl_reports_missing_guid_to_telemetry_sink() {
-    use std::sync::{Arc, Mutex};
-    use uvr_guest_mem::format_guid_bytes;
+    use std::sync::Mutex;
     use uvr_runtime_core::{
         DxMetricKind, DxTraceEvent, IoMetricKind, MissingApiEvent, MissingApiKind,
-        TelemetryConsumer, TelemetrySink,
+        ShaderCompileActivity, TelemetryConsumer, TelemetrySink,
     };
 
     #[derive(Debug, PartialEq, Eq)]
@@ -458,6 +457,8 @@ fn xgameruntime_query_api_impl_reports_missing_guid_to_telemetry_sink() {
                 });
             }
         }
+
+        fn set_shader_compile_activity(&self, _: u64, _: Option<ShaderCompileActivity>) {}
     }
 
     let sink = Arc::new(CaptureSink {

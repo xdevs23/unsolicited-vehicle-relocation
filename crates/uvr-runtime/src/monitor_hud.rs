@@ -3,7 +3,7 @@
 
 use uvr_gfx_core::{
     HudActivityState, HudMissingApiEntry, HudOverlayProvider, HudOverlaySnapshot,
-    HudShaderCompileProgress, HudShaderKind,
+    HudShaderCompileProgress, PipelineKind,
 };
 use uvr_runtime_core::ShaderCompileKind;
 
@@ -138,19 +138,12 @@ fn path_basename(path: &str) -> String {
         .to_owned()
 }
 
-fn hud_shader_kind(kind: ShaderCompileKind) -> HudShaderKind {
+const fn pipeline_kind_from_compile(kind: ShaderCompileKind) -> PipelineKind {
     match kind {
-        ShaderCompileKind::Compute => HudShaderKind::Compute,
-        ShaderCompileKind::Graphics => HudShaderKind::Graphics,
-        ShaderCompileKind::Mesh => HudShaderKind::Mesh,
+        ShaderCompileKind::Compute => PipelineKind::Compute,
+        ShaderCompileKind::Graphics => PipelineKind::Graphics,
+        ShaderCompileKind::Mesh => PipelineKind::Mesh,
     }
-}
-
-fn format_digest_prefix(prefix: [u8; 4]) -> String {
-    format!(
-        "{:02x}{:02x}{:02x}{:02x}",
-        prefix[0], prefix[1], prefix[2], prefix[3]
-    )
 }
 
 fn derive_activity(
@@ -200,12 +193,11 @@ impl HudOverlayProvider for LiveMonitor {
         let active_shader_compile =
             self.active_shader_compile()
                 .map(|active| HudShaderCompileProgress {
-                    kind: hud_shader_kind(active.activity.kind),
-                    digest_prefix: format_digest_prefix(active.activity.digest_prefix),
+                    kind: pipeline_kind_from_compile(active.activity.kind),
+                    digest_prefix: active.activity.digest_prefix,
                     batch_index: active.activity.batch_index,
                     batch_total: active.activity.batch_total,
-                    elapsed_ms: u64::try_from(active.started_at.elapsed().as_millis())
-                        .unwrap_or(u64::MAX),
+                    elapsed: active.started_at.elapsed(),
                 });
         let compiling_shaders = snap.dx.shader_compiling > 0
             || active_shader_compile.is_some()

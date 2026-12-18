@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 
 use std::collections::HashSet;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 
 use uvr_gfx_core::{
@@ -29,6 +30,7 @@ pub struct D3D12XInner {
     surface_layout_calculator: OnceLock<Arc<dyn SurfaceLayoutCalculator>>,
     page_store: OnceLock<Arc<dyn PhysicalPageStore>>,
     runtime_telemetry: OnceLock<Arc<dyn TelemetrySink>>,
+    next_shader_compile_token: AtomicU64,
     tables: Mutex<ObjectTables>,
     telemetry: Mutex<ShaderTouchTelemetry>,
     telemetry_consumers: Mutex<Vec<Arc<dyn ShaderTelemetryConsumer>>>,
@@ -51,6 +53,7 @@ impl D3D12XInner {
             surface_layout_calculator: OnceLock::new(),
             page_store: OnceLock::new(),
             runtime_telemetry: OnceLock::new(),
+            next_shader_compile_token: AtomicU64::new(1),
             tables: Mutex::new(ObjectTables::new()),
             telemetry: Mutex::new(ShaderTouchTelemetry::new()),
             telemetry_consumers: Mutex::new(Vec::new()),
@@ -186,11 +189,15 @@ impl D3D12XInner {
         }
     }
 
-    pub fn set_shader_compile_activity(&self, activity: Option<ShaderCompileActivity>) {
-        if let Some(sink) = self.runtime_telemetry.get()
-            && (activity.is_none() || sink.metrics_enabled())
-        {
-            sink.set_shader_compile_activity(activity);
+    #[must_use]
+    pub fn next_shader_compile_token(&self) -> u64 {
+        self.next_shader_compile_token
+            .fetch_add(1, Ordering::Relaxed)
+    }
+
+    pub fn set_shader_compile_activity(&self, token: u64, activity: Option<ShaderCompileActivity>) {
+        if let Some(sink) = self.runtime_telemetry.get() {
+            sink.set_shader_compile_activity(token, activity);
         }
     }
 

@@ -50,7 +50,14 @@ struct RowLayout {
     row_h: usize,
     text_y_offset: usize,
     content_w: usize,
+    indent_w: usize,
     label_col_w: usize,
+}
+
+impl RowLayout {
+    const fn indented_content_w(self) -> usize {
+        self.content_w.saturating_sub(self.indent_w)
+    }
 }
 
 struct HudFrame<'a> {
@@ -192,8 +199,7 @@ impl HudFrame<'_> {
         }
         y += self.layout.row_h;
 
-        let indent = self.font.cell_pitch().saturating_mul(2);
-        let api_line_max_w = self.layout.content_w.saturating_sub(indent);
+        let api_line_max_w = self.layout.indented_content_w();
         for entry in snapshot.top_missing_apis.iter().take(2) {
             let count_tag = format!(" x{}", entry.count);
             let tag_w = self.font.measure_text(FontWeight::Regular, &count_tag);
@@ -203,27 +209,20 @@ impl HudFrame<'_> {
                 api_line_max_w.saturating_sub(tag_w),
             );
             let line = format!("{label}{count_tag}");
-            self.canvas.draw_text(
-                self.font,
-                FontWeight::Regular,
-                PAD_X + indent,
-                y + self.layout.text_y_offset,
-                &line,
-                TEXT_WARN,
-            );
+            self.draw_indented_row(y, &line, TEXT_WARN);
             y += self.layout.row_h;
         }
         y
     }
 
     fn draw_indented_row(&mut self, y: usize, text: &str, color: Rgba) {
-        let indent = self.font.cell_pitch().saturating_mul(2);
-        let max_w = self.layout.content_w.saturating_sub(indent);
-        let fitted = self.font.fit_text(FontWeight::Regular, text, max_w);
+        let fitted =
+            self.font
+                .fit_text(FontWeight::Regular, text, self.layout.indented_content_w());
         self.canvas.draw_text(
             self.font,
             FontWeight::Regular,
-            PAD_X + indent,
+            PAD_X + self.layout.indent_w,
             y + self.layout.text_y_offset,
             &fitted,
             color,
@@ -344,6 +343,7 @@ impl HudRenderer {
             .max(MIN_ROW_H);
         let text_y_offset = row_h.saturating_sub(self.font.line_height()) / 2;
         let content_w = HUD_WIDTH.saturating_sub(PAD_X * 2);
+        let indent_w = self.font.cell_pitch().saturating_mul(2);
         let label_col_w = self
             .font
             .measure_text(FontWeight::Bold, "GPU")
@@ -352,6 +352,7 @@ impl HudRenderer {
             row_h,
             text_y_offset,
             content_w,
+            indent_w,
             label_col_w,
         }
     }

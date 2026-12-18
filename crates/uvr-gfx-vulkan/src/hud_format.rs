@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 #![forbid(unsafe_code)]
 
-use uvr_gfx_core::{HudOverlaySnapshot, HudShaderCompileProgress, HudShaderKind};
+use uvr_gfx_core::{HudOverlaySnapshot, HudShaderCompileProgress, PipelineKind};
 
 pub(crate) fn u64_to_f64(value: u64) -> f64 {
     let hi = u32::try_from(value >> 32).unwrap_or(u32::MAX);
@@ -35,45 +35,30 @@ pub(crate) fn format_bytes_mb(bytes: u64) -> String {
 }
 
 pub(crate) fn format_shader_row(snapshot: &HudOverlaySnapshot) -> String {
-    match (snapshot.shaders_failed > 0, snapshot.shaders_compiling > 0) {
-        (false, false) => format!(
-            "{} ok PSO {} RES {}",
-            snapshot.shaders_compiled, snapshot.pso_count, snapshot.resource_count
-        ),
-        (false, true) => format!(
-            "{} ok ({} act) PSO {} RES {}",
-            snapshot.shaders_compiled,
-            snapshot.shaders_compiling,
-            snapshot.pso_count,
-            snapshot.resource_count
-        ),
-        (true, false) => format!(
-            "{} ok {} err PSO {} RES {}",
-            snapshot.shaders_compiled,
-            snapshot.shaders_failed,
-            snapshot.pso_count,
-            snapshot.resource_count
-        ),
-        (true, true) => format!(
-            "{} ok {} err ({} act) PSO {} RES {}",
-            snapshot.shaders_compiled,
-            snapshot.shaders_failed,
-            snapshot.shaders_compiling,
-            snapshot.pso_count,
-            snapshot.resource_count
-        ),
+    let mut parts = vec![format!("{} ok", snapshot.shaders_compiled)];
+    if snapshot.shaders_failed > 0 {
+        parts.push(format!("{} err", snapshot.shaders_failed));
     }
+    if snapshot.shaders_compiling > 0 {
+        parts.push(format!("({} act)", snapshot.shaders_compiling));
+    }
+    parts.push(format!(
+        "PSO {} RES {}",
+        snapshot.pso_count, snapshot.resource_count
+    ));
+    parts.join(" ")
 }
 
 pub(crate) fn format_active_shader(active: &HudShaderCompileProgress) -> String {
     let kind = match active.kind {
-        HudShaderKind::Compute => "CS",
-        HudShaderKind::Graphics => "GFX",
-        HudShaderKind::Mesh => "MSH",
+        PipelineKind::Compute => "CS",
+        PipelineKind::Graphics => "GFX",
+        PipelineKind::Mesh => "MSH",
     };
-    let elapsed_s = u64_to_f64(active.elapsed_ms) / 1_000.0;
+    let [b0, b1, b2, b3] = active.digest_prefix;
+    let elapsed_s = active.elapsed.as_secs_f64();
     format!(
-        "{kind} {}  {}/{}  {elapsed_s:.1}s",
-        active.digest_prefix, active.batch_index, active.batch_total
+        "{kind} {b0:02x}{b1:02x}{b2:02x}{b3:02x}  {}/{}  {elapsed_s:.1}s",
+        active.batch_index, active.batch_total
     )
 }

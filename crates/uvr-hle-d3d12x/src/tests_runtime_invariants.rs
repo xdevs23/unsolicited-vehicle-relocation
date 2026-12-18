@@ -8,7 +8,7 @@ use uvr_guest_mem::{GuestBuffer, GuestMemError};
 use uvr_runtime_core::{
     ApiStatus, ComDispatcher, ComInvokeContext, ComInvokeOutcome, DxMetricKind, DxTraceEvent,
     IoMetricKind, MissingApiEvent, MissingApiKind, PhysicalPageStore, PhysicalPageStoreConsumer,
-    TelemetryConsumer, TelemetrySink,
+    ShaderCompileActivity, TelemetryConsumer, TelemetrySink,
 };
 
 use crate::abi::{
@@ -294,6 +294,8 @@ impl TelemetrySink for RecordingMissingApiSink {
             guard.push((event.kind, event.symbol.map(str::to_owned)));
         }
     }
+
+    fn set_shader_compile_activity(&self, _token: u64, _activity: Option<ShaderCompileActivity>) {}
 }
 
 #[test]

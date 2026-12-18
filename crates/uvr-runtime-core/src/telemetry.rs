@@ -94,7 +94,7 @@ pub trait TelemetrySink: Send + Sync {
 
     fn record_missing_api(&self, event: MissingApiEvent<'_>);
 
-    fn set_shader_compile_activity(&self, _activity: Option<ShaderCompileActivity>) {}
+    fn set_shader_compile_activity(&self, token: u64, activity: Option<ShaderCompileActivity>);
 }
 
 pub trait TelemetryConsumer: Send + Sync {

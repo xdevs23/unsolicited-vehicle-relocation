@@ -93,15 +93,15 @@ pub fn collect_submitted_pipeline_jobs(
 
 struct ShaderCompileGuard<'a> {
     inner: &'a D3D12XInner,
-    recorded: bool,
+    token: Option<u64>,
 }
 
 impl Drop for ShaderCompileGuard<'_> {
     fn drop(&mut self) {
-        if self.recorded {
+        if let Some(token) = self.token {
             self.inner
                 .record_dx_metric(DxMetricKind::ShaderCompileDone, 1);
-            self.inner.set_shader_compile_activity(None);
+            self.inner.set_shader_compile_activity(token, None);
         }
     }
 }
@@ -119,21 +119,35 @@ const fn digest_prefix(digest: ContentDigest) -> [u8; 4] {
     [bytes[0], bytes[1], bytes[2], bytes[3]]
 }
 
+fn is_compilable_unresolved(job: &SubmittedPipelineJob) -> bool {
+    if job.already_resolved {
+        return false;
+    }
+    match job.descriptor.kind {
+        PipelineKind::Graphics => true,
+        PipelineKind::Compute => job
+            .stages
+            .iter()
+            .any(|(stage, _, _)| *stage == ShaderStage::Compute),
+        PipelineKind::Mesh => false,
+    }
+}
+
 fn with_shader_compile_guard<T>(
     inner: &D3D12XInner,
     activity: Option<ShaderCompileActivity>,
     f: impl FnOnce() -> T,
 ) -> T {
     let active_activity = activity.filter(|_| inner.metrics_enabled());
-    let guard = ShaderCompileGuard {
-        inner,
-        recorded: active_activity.is_some(),
-    };
-    if let Some(current) = active_activity {
+    let token = active_activity.map(|_| inner.next_shader_compile_token());
+    let guard = ShaderCompileGuard { inner, token };
+    if let (Some(token), Some(current)) = (guard.token, active_activity) {
         guard
             .inner
             .record_dx_metric(DxMetricKind::ShaderCompileStart, 1);
-        guard.inner.set_shader_compile_activity(Some(current));
+        guard
+            .inner
+            .set_shader_compile_activity(token, Some(current));
     }
     f()
 }
@@ -190,14 +204,21 @@ pub fn resolve_submitted_pipelines(
     if jobs.is_empty() {
         return;
     }
-    let batch_total =
-        u32::try_from(jobs.iter().filter(|job| !job.already_resolved).count()).unwrap_or(u32::MAX);
+    let track_activity = inner.metrics_enabled();
+    let batch_total = if track_activity {
+        u32::try_from(
+            jobs.iter()
+                .filter(|job| is_compilable_unresolved(job))
+                .count(),
+        )
+        .unwrap_or(u32::MAX)
+    } else {
+        0
+    };
     let mut batch_index = 0u32;
     let mut newly_resolved = Vec::new();
     for job in jobs {
-        let activity = if job.already_resolved {
-            None
-        } else {
+        let activity = if track_activity && is_compilable_unresolved(job) {
             batch_index = batch_index.saturating_add(1);
             Some(ShaderCompileActivity {
                 kind: shader_compile_kind(job.descriptor.kind),
@@ -205,6 +226,8 @@ pub fn resolve_submitted_pipelines(
                 batch_index,
                 batch_total,
             })
+        } else {
+            None
         };
         let Some(result) = resolve_single_job(inner, resolver, job, activity) else {
             continue;
@@ -222,13 +245,13 @@ pub fn resolve_submitted_pipelines(
                 ));
             }
             Err(err) => {
-                if !job.already_resolved {
-                    inner.record_dx_metric(DxMetricKind::ShaderCompileFailed, 1);
-                }
                 if inner.should_log_resolution_failure(
                     job.descriptor.pipeline_digest,
                     job.variant.clone(),
                 ) {
+                    if !job.already_resolved {
+                        inner.record_dx_metric(DxMetricKind::ShaderCompileFailed, 1);
+                    }
                     eprintln!(
                         "uvr-hle-d3d12x: lazy pipeline compilation skipped for {}: {err}",
                         job.descriptor.pipeline_digest

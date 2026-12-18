@@ -2,8 +2,11 @@
 #![forbid(unsafe_code)]
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use uvr_registry_core::Capability;
+
+use crate::pipeline::PipelineKind;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HudActivityState {
@@ -14,19 +17,12 @@ pub enum HudActivityState {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum HudShaderKind {
-    Compute,
-    Graphics,
-    Mesh,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HudShaderCompileProgress {
-    pub kind: HudShaderKind,
-    pub digest_prefix: String,
+    pub kind: PipelineKind,
+    pub digest_prefix: [u8; 4],
     pub batch_index: u32,
     pub batch_total: u32,
-    pub elapsed_ms: u64,
+    pub elapsed: Duration,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
