@@ -13,5 +13,9 @@ layer = "shader"
 uvr-registry-core.workspace = true
 uvr-shader-core.workspace = true
 
+[dev-dependencies]
+uvr-gfx-core.workspace = true
+uvr-shader-spirv.workspace = true
+
 [lints]
 workspace = true

@@ -4,6 +4,7 @@
 mod cfg;
 mod cfg_dom;
 mod cfg_merge;
+mod cfg_reduce;
 mod cfg_struct;
 mod decoder;
 mod decoder_six;
@@ -37,6 +38,8 @@ mod wave_detect;
 mod tests_buffer_idxen;
 #[cfg(test)]
 mod tests_cfg;
+#[cfg(test)]
+mod tests_cfg_irreducible;
 #[cfg(test)]
 mod tests_compute_ops;
 #[cfg(test)]

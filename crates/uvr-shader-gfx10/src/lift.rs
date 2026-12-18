@@ -20,7 +20,8 @@ use crate::lift_sopk::lift_sopk;
 use crate::lift_vector::{VopArgs, lift_vop};
 use crate::lift_vop3p::{Vop3pArgs, lift_vop3p};
 use crate::opcodes::{
-    SOP1_OP_SWAPPC_B64, SOPP_OP_BRANCH, VOP_SWAP_B32, VOP2_BASE, sop1_writes_exec, vopc_writes_exec,
+    SOP1_OP_SWAPPC_B64, SOPP_OP_BRANCH, VOP_SWAP_B32, VOP2_BASE, is_sopp_endpgm, sop1_writes_exec,
+    vopc_writes_exec,
 };
 use crate::operand::{ScalarDst, SrcOperand};
 use crate::ssa::{RegKey, SsaBuilder};
@@ -446,10 +447,7 @@ pub fn lift_module(
                     let last = &program.instructions[cfg_block.inst_end - 1];
                     if matches!(
                         last.kind,
-                        Gfx10InstKind::Sopp {
-                            op: SOPP_OP_BRANCH,
-                            ..
-                        }
+                        Gfx10InstKind::Sopp { op, .. } if op == SOPP_OP_BRANCH || is_sopp_endpgm(op)
                     ) {
                         cfg_block.inst_end.saturating_sub(1)
                     } else {

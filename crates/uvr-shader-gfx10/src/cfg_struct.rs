@@ -4,12 +4,11 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use uvr_shader_core::{BlockId, IrErrorKind, ShaderError};
 
-use crate::cfg::{
-    BranchCondKind, CfgBlock, CfgTerminator, ControlFlowGraph, LoopHeaderInfo, block_id_from_usize,
-};
+use crate::cfg::{CfgBlock, CfgTerminator, ControlFlowGraph, LoopHeaderInfo, block_id_from_usize};
 use crate::cfg_dom::{
-    collect_loop_body, dominates, find_back_edges_by_header, find_loop_merge_outside,
+    DomTree, collect_loop_body, find_back_edges_by_header, find_loop_merge_outside,
 };
+use crate::cfg_reduce::emit_route_dispatch_and_trampolines;
 
 pub fn compute_rpo_from_succs(succs: &[Vec<usize>]) -> Vec<usize> {
     let mut visited = vec![false; succs.len()];
@@ -244,206 +243,148 @@ fn find_shared_tail_violations(
     blocks: &[CfgBlock],
     succs_idx: &[Vec<usize>],
     idom: &[usize],
+    dom_tree: &DomTree,
     post_dom: &[Option<usize>],
     loops: &[LoopSummary],
 ) -> Vec<usize> {
+    let mut is_loop_header = vec![false; blocks.len()];
+    let mut innermost_loop: Vec<Option<usize>> = vec![None; blocks.len()];
+    for (loop_idx, l) in loops.iter().enumerate() {
+        is_loop_header[l.header] = true;
+        for (node, &present) in l.in_body.iter().enumerate() {
+            if present {
+                innermost_loop[node] = Some(loop_idx);
+            }
+        }
+    }
     let mut out = Vec::new();
     let mut seen = BTreeSet::new();
-    for b in 0..blocks.len() {
-        if loops.iter().any(|l| l.header == b) {
-            continue;
-        }
-        let CfgTerminator::CondBranch {
-            true_target,
-            false_target,
-            ..
-        } = blocks[b].terminator
-        else {
-            continue;
-        };
-        if true_target == false_target {
-            continue;
-        }
-        let m_b = post_dom[b];
-        let m_dominated_by_b = m_b.is_some_and(|m| dominates(idom, b, m));
-        for (u, u_succs) in succs_idx.iter().enumerate() {
-            if !dominates(idom, b, u) {
+    for (u, edges) in succs_idx.iter().enumerate() {
+        for &v in edges {
+            if seen.contains(&v) || dom_tree.dominates(v, u) {
                 continue;
             }
-            if let Some(m) = m_b
-                && (u == m || (m_dominated_by_b && dominates(idom, m, u)))
-            {
-                continue;
-            }
-            for &v in u_succs {
-                if dominates(idom, v, u)
-                    || dominates(idom, b, v)
-                    || m_b == Some(v)
-                    || is_innermost_loop_exit(b, v, loops)
-                {
-                    continue;
+            let mut b = u;
+            while !dom_tree.dominates(b, v) {
+                let is_cond = !is_loop_header[b]
+                    && matches!(
+                        blocks[b].terminator,
+                        CfgTerminator::CondBranch {
+                            true_target,
+                            false_target,
+                            ..
+                        } if true_target != false_target
+                    );
+                if is_cond {
+                    let m_b = post_dom[b];
+                    let in_selection = !m_b.is_some_and(|m| {
+                        u == m || (dom_tree.dominates(b, m) && dom_tree.dominates(m, u))
+                    });
+                    let enclosing = innermost_loop[b].map(|idx| &loops[idx]);
+                    let allowed_loop_exit =
+                        enclosing.is_some_and(|l| l.merge == Some(v) || l.latch == v);
+                    if in_selection && m_b != Some(v) && !allowed_loop_exit {
+                        if seen.insert(v) {
+                            out.push(v);
+                        }
+                        break;
+                    }
                 }
-                if seen.insert(v) {
-                    out.push(v);
+                if b == 0 || idom[b] == b {
+                    break;
                 }
+                b = idom[b];
             }
         }
     }
     out
 }
 
-fn push_route_trampoline(
-    blocks: &mut Vec<CfgBlock>,
-    dispatch_entry: BlockId,
-    slot: u32,
-    value: u32,
-) -> Result<BlockId, ShaderError> {
-    let tramp_id = block_id_from_usize(blocks.len())?;
-    blocks.push(CfgBlock {
-        id: tramp_id,
-        inst_start: 0,
-        inst_end: 0,
-        preds: Vec::new(),
-        succs: Vec::new(),
-        terminator: CfgTerminator::Branch {
-            target: dispatch_entry,
-        },
-        loop_header: None,
-        cfg_route_write: Some((slot, value)),
-    });
-    Ok(tramp_id)
+struct RegionScratch {
+    stamp: Vec<u32>,
+    epoch: u32,
 }
 
-fn emit_route_dispatch_and_trampolines(
-    blocks: &mut Vec<CfgBlock>,
-    pre_region: &[bool],
-    exit_targets: &[usize],
-    slot: u32,
-) -> Result<(), ShaderError> {
-    let dispatch_base = blocks.len();
-    let dispatch_entry = block_id_from_usize(dispatch_base)?;
-    let last_idx = exit_targets.len() - 1;
-    for i in 0..last_idx {
-        let d_id = block_id_from_usize(dispatch_base + i)?;
-        let true_target = block_id_from_usize(exit_targets[i])?;
-        let false_target = if i + 1 == last_idx {
-            block_id_from_usize(exit_targets[last_idx])?
-        } else {
-            block_id_from_usize(dispatch_base + i + 1)?
-        };
-        let value = u32::try_from(i).map_err(|_| ShaderError::InvalidIr {
-            block: d_id,
-            reason: IrErrorKind::IrreducibleControlFlow,
-        })?;
-        blocks.push(CfgBlock {
-            id: d_id,
-            inst_start: 0,
-            inst_end: 0,
-            preds: Vec::new(),
-            succs: Vec::new(),
-            terminator: CfgTerminator::CondBranch {
-                cond: BranchCondKind::CfgRouteEq { slot, value },
-                true_target,
-                false_target,
-                merge_block: None,
-            },
-            loop_header: None,
-            cfg_route_write: None,
-        });
-    }
-
-    let mut target_to_val: BTreeMap<BlockId, u32> = BTreeMap::new();
-    for (idx, &target_idx) in exit_targets.iter().enumerate() {
-        let target_id = block_id_from_usize(target_idx)?;
-        let val = u32::try_from(idx).map_err(|_| ShaderError::InvalidIr {
-            block: target_id,
-            reason: IrErrorKind::IrreducibleControlFlow,
-        })?;
-        target_to_val.extend([(target_id, val)]);
-    }
-
-    for (u, &in_region) in pre_region.iter().enumerate() {
-        if !in_region {
-            continue;
+impl RegionScratch {
+    fn new(len: usize) -> Self {
+        Self {
+            stamp: vec![0; len],
+            epoch: 0,
         }
-        match blocks[u].terminator {
-            CfgTerminator::Branch { target } => {
-                if let Some(&val) = target_to_val.get(&target) {
-                    let tramp = push_route_trampoline(blocks, dispatch_entry, slot, val)?;
-                    blocks[u].terminator = CfgTerminator::Branch { target: tramp };
+    }
+
+    fn next_epoch(&mut self) -> u32 {
+        self.epoch = self.epoch.wrapping_add(1);
+        if self.epoch == 0 {
+            self.stamp.fill(0);
+            self.epoch = 1;
+        }
+        self.epoch
+    }
+
+    fn walk_dominated_subgraph(
+        &mut self,
+        start: usize,
+        h: usize,
+        stop: impl Fn(usize, &[u32]) -> bool,
+        succs_idx: &[Vec<usize>],
+        dom_tree: &DomTree,
+    ) -> (u32, Vec<usize>) {
+        let mark = self.next_epoch();
+        self.stamp[start] = mark;
+        let mut nodes = vec![start];
+        let mut cursor = 0usize;
+        while cursor < nodes.len() {
+            let u = nodes[cursor];
+            cursor += 1;
+            for &v in &succs_idx[u] {
+                if v == h
+                    || !dom_tree.dominates(h, v)
+                    || self.stamp[v] == mark
+                    || stop(v, &self.stamp)
+                {
+                    continue;
                 }
+                self.stamp[v] = mark;
+                nodes.push(v);
             }
-            CfgTerminator::CondBranch {
-                cond,
-                true_target,
-                false_target,
-                merge_block,
-            } => {
-                let new_true = if let Some(&val) = target_to_val.get(&true_target) {
-                    push_route_trampoline(blocks, dispatch_entry, slot, val)?
-                } else {
-                    true_target
-                };
-                let new_false = if false_target == true_target {
-                    new_true
-                } else if let Some(&val) = target_to_val.get(&false_target) {
-                    push_route_trampoline(blocks, dispatch_entry, slot, val)?
-                } else {
-                    false_target
-                };
-                blocks[u].terminator = CfgTerminator::CondBranch {
-                    cond,
-                    true_target: new_true,
-                    false_target: new_false,
-                    merge_block,
-                };
-            }
-            CfgTerminator::Endpgm | CfgTerminator::Unreachable => {}
         }
+        (mark, nodes)
     }
-    Ok(())
 }
 
 fn collect_region_exits(
-    orig_len: usize,
+    scratch: &mut RegionScratch,
+    h: usize,
     target_j: usize,
     succs_idx: &[Vec<usize>],
-    idom: &[usize],
+    dom_tree: &DomTree,
     post_dom: &[Option<usize>],
     loops: &[LoopSummary],
-) -> (usize, Vec<bool>, Vec<usize>) {
-    let h = idom[target_j];
+) -> (Vec<usize>, Vec<usize>) {
     let m_h = post_dom[h];
-    let mut pre_region = vec![false; orig_len];
-    pre_region[h] = true;
-    let mut stack = vec![h];
-    while let Some(u) = stack.pop() {
-        for &v in &succs_idx[u] {
-            if v == target_j || m_h == Some(v) || v == h || !dominates(idom, h, v) {
-                continue;
-            }
-            if !pre_region[v] {
-                pre_region[v] = true;
-                stack.push(v);
-            }
-        }
-    }
+    let (down_mark, _) =
+        scratch.walk_dominated_subgraph(target_j, h, |v, _| m_h == Some(v), succs_idx, dom_tree);
+    let (pre_mark, pre_nodes) = scratch.walk_dominated_subgraph(
+        h,
+        h,
+        |v, stamp| stamp[v] == down_mark || m_h == Some(v),
+        succs_idx,
+        dom_tree,
+    );
     let mut exit_targets_set: BTreeSet<usize> = BTreeSet::new();
-    for (u, &in_region) in pre_region.iter().enumerate() {
-        if !in_region {
-            continue;
-        }
+    for &u in &pre_nodes {
         for &v in &succs_idx[u] {
-            if pre_region[v] || v == h {
+            if scratch.stamp[v] == pre_mark || v == h {
                 continue;
             }
-            if !dominates(idom, h, v) && is_innermost_loop_exit(h, v, loops) {
+            if !dom_tree.dominates(h, v) && is_innermost_loop_exit(h, v, loops) {
                 continue;
             }
             exit_targets_set.extend([v]);
         }
     }
-    (h, pre_region, exit_targets_set.into_iter().collect())
+    (pre_nodes, exit_targets_set.into_iter().collect())
 }
 
 pub fn structurize_shared_tails(
@@ -455,12 +396,41 @@ pub fn structurize_shared_tails(
     next_route_slot: &mut u32,
 ) -> Result<bool, ShaderError> {
     let loops = summarize_loops(preds_idx, succs_idx, idom, post_dom);
+    let dom_tree = DomTree::build(idom);
     let orig_len = blocks.len();
-    for target_j in find_shared_tail_violations(blocks, succs_idx, idom, post_dom, &loops) {
-        let (h, pre_region, exit_targets) =
-            collect_region_exits(orig_len, target_j, succs_idx, idom, post_dom, &loops);
+    let mut violations =
+        find_shared_tail_violations(blocks, succs_idx, idom, &dom_tree, post_dom, &loops);
+    violations.sort_unstable_by(|&a, &b| idom[b].cmp(&idom[a]).then_with(|| b.cmp(&a)));
+    let mut scratch = RegionScratch::new(orig_len);
+    let mut touched = vec![false; orig_len];
+    let mut changed = false;
+    for target_j in violations {
+        let h = idom[target_j];
+        if touched[h] || touched[target_j] {
+            continue;
+        }
+        let (pre_nodes, exit_targets) = collect_region_exits(
+            &mut scratch,
+            h,
+            target_j,
+            succs_idx,
+            &dom_tree,
+            post_dom,
+            &loops,
+        );
         if exit_targets.len() < 2 {
             continue;
+        }
+        let overlaps =
+            pre_nodes.iter().any(|&u| touched[u]) || exit_targets.iter().any(|&v| touched[v]);
+        if overlaps {
+            continue;
+        }
+        for &u in &pre_nodes {
+            touched[u] = true;
+        }
+        for &v in &exit_targets {
+            touched[v] = true;
         }
         let slot = *next_route_slot;
         *next_route_slot = next_route_slot
@@ -469,8 +439,8 @@ pub fn structurize_shared_tails(
                 block: block_id_from_usize(h)?,
                 reason: IrErrorKind::IrreducibleControlFlow,
             })?;
-        emit_route_dispatch_and_trampolines(blocks, &pre_region, &exit_targets, slot)?;
-        return Ok(true);
+        emit_route_dispatch_and_trampolines(blocks, &pre_nodes, &exit_targets, slot)?;
+        changed = true;
     }
-    Ok(false)
+    Ok(changed)
 }

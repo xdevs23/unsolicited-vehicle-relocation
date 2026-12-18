@@ -6,8 +6,9 @@ use uvr_shader_core::{BlockId, IrErrorKind, ShaderError};
 
 use crate::cfg::{CfgBlock, CfgTerminator, LoopHeaderInfo, block_id_from_usize};
 use crate::cfg_dom::{
-    collect_loop_body, dominates, find_back_edges_by_header, find_loop_merge_outside,
+    DomTree, collect_loop_body, dominates, find_back_edges_by_header, find_loop_merge_outside,
 };
+use crate::cfg_reduce::emit_route_dispatch_and_trampolines;
 use crate::cfg_struct::compute_rpo_from_succs;
 
 pub fn redirect_edge(block: &mut CfgBlock, old_target: BlockId, new_target: BlockId) -> bool {
@@ -138,6 +139,82 @@ pub fn split_selection_loop_headers(
     Ok(changed)
 }
 
+fn loop_has_unstructured_exit(
+    header: usize,
+    merge_idx: usize,
+    succs_idx: &[Vec<usize>],
+    dom_tree: &DomTree,
+) -> bool {
+    let m_dom = dom_tree.dominates(header, merge_idx);
+    let in_construct = |node: usize| {
+        node != merge_idx
+            && dom_tree.dominates(header, node)
+            && !(m_dom && dom_tree.dominates(merge_idx, node))
+    };
+    let mut found = false;
+    dom_tree.for_each_dominated_excluding(header, Some(merge_idx), |u| {
+        if found {
+            return;
+        }
+        for &v in &succs_idx[u] {
+            if v != merge_idx && !in_construct(v) {
+                found = true;
+                return;
+            }
+        }
+    });
+    found
+}
+
+pub fn dispatch_unmergeable_loop_exits(
+    blocks: &mut Vec<CfgBlock>,
+    preds_idx: &[Vec<usize>],
+    succs_idx: &[Vec<usize>],
+    idom: &[usize],
+    post_dom: &[Option<usize>],
+    next_route_slot: &mut u32,
+) -> Result<bool, ShaderError> {
+    let dom_tree = DomTree::build(idom);
+    for (header, latches) in find_back_edges_by_header(succs_idx, idom) {
+        let in_body = collect_loop_body(header, &latches, preds_idx);
+        let mut exits = BTreeSet::new();
+        for (member, &present) in in_body.iter().enumerate() {
+            if present {
+                exits.extend(
+                    succs_idx[member]
+                        .iter()
+                        .copied()
+                        .filter(|&succ| !in_body[succ]),
+                );
+            }
+        }
+        if exits.len() < 2 {
+            continue;
+        }
+        if let Some(merge_idx) = find_loop_merge_outside(header, &in_body, succs_idx, post_dom)
+            && !loop_has_unstructured_exit(header, merge_idx, succs_idx, &dom_tree)
+        {
+            continue;
+        }
+        let slot = *next_route_slot;
+        *next_route_slot = next_route_slot
+            .checked_add(1)
+            .ok_or(ShaderError::InvalidIr {
+                block: block_id_from_usize(header)?,
+                reason: IrErrorKind::IrreducibleControlFlow,
+            })?;
+        let body_nodes: Vec<usize> = in_body
+            .iter()
+            .enumerate()
+            .filter_map(|(node, &present)| present.then_some(node))
+            .collect();
+        let exit_targets: Vec<usize> = exits.into_iter().collect();
+        emit_route_dispatch_and_trampolines(blocks, &body_nodes, &exit_targets, slot)?;
+        return Ok(true);
+    }
+    Ok(false)
+}
+
 fn resolve_redirected_merge(
     idx: usize,
     orig_m: BlockId,
@@ -186,18 +263,13 @@ fn build_construct_region(
     orig_len: usize,
     header: usize,
     merge_idx: usize,
-    idom: &[usize],
+    dom_tree: &DomTree,
     extra: Option<&[bool]>,
 ) -> Vec<bool> {
-    let m_dominated = dominates(idom, header, merge_idx);
-    let mut region = vec![false; orig_len];
-    for (node, slot) in region.iter_mut().enumerate() {
-        let in_dom = node != merge_idx
-            && dominates(idom, header, node)
-            && !(m_dominated && dominates(idom, merge_idx, node));
-        let in_extra = extra.is_some_and(|e| e[node]);
-        *slot = in_dom || in_extra;
-    }
+    let mut region = extra.map_or_else(|| vec![false; orig_len], <[bool]>::to_vec);
+    dom_tree.for_each_dominated_excluding(header, Some(merge_idx), |node| {
+        region[node] = true;
+    });
     region
 }
 
@@ -211,13 +283,15 @@ fn claim_or_redirect_merge(
     blocks: &mut Vec<CfgBlock>,
     state: &mut MergeState,
     idx: usize,
-    orig_m: BlockId,
-    orig_len: usize,
+    orig_m_idx: usize,
     idom: &[usize],
     region: Vec<bool>,
 ) -> Result<BlockId, ShaderError> {
+    let orig_len = region.len();
+    let orig_m = block_id_from_usize(orig_m_idx)?;
     let target_m = resolve_redirected_merge(idx, orig_m, idom, &state.redirected_merges);
-    if state.used_merges.insert(target_m) {
+    if target_m == orig_m && dominates(idom, idx, orig_m_idx) && state.used_merges.insert(target_m)
+    {
         return Ok(target_m);
     }
     let (landing_idx, landing_id) = push_synthetic_block(
@@ -255,7 +329,7 @@ fn assign_unique_merges(
     succs_idx: &[Vec<usize>],
     idom: &[usize],
     post_dom: &[Option<usize>],
-    loop_bodies: &BTreeMap<usize, (usize, Vec<bool>)>,
+    loop_bodies: &BTreeMap<usize, (Option<usize>, Vec<bool>)>,
     back_edge_latches: &BTreeSet<usize>,
 ) -> Result<(), ShaderError> {
     let mut state = MergeState {
@@ -269,21 +343,33 @@ fn assign_unique_merges(
         }
     }
 
+    let dom_tree = DomTree::build(idom);
     for idx in compute_rpo_from_succs(succs_idx) {
         if idx >= orig_len {
             continue;
         }
         if let Some(info) = blocks[idx].loop_header {
-            let Some((orig_m_idx, body)) = loop_bodies.get(&idx) else {
+            let Some((orig_m_opt, body)) = loop_bodies.get(&idx) else {
                 return Err(ShaderError::InvalidIr {
                     block: block_id_from_usize(idx)?,
                     reason: IrErrorKind::IrreducibleControlFlow,
                 });
             };
-            let orig_m = info.merge_block;
-            let region = build_construct_region(orig_len, idx, *orig_m_idx, idom, Some(body));
-            let assigned_merge =
-                claim_or_redirect_merge(blocks, &mut state, idx, orig_m, orig_len, idom, region)?;
+            let assigned_merge = if let Some(orig_m_idx) = *orig_m_opt {
+                let region =
+                    build_construct_region(orig_len, idx, orig_m_idx, &dom_tree, Some(body));
+                claim_or_redirect_merge(blocks, &mut state, idx, orig_m_idx, idom, region)?
+            } else {
+                let (_, unreach_id) = push_synthetic_block(
+                    blocks,
+                    &mut state.landing_owner,
+                    idx,
+                    CfgTerminator::Unreachable,
+                )?;
+                let inserted = state.used_merges.insert(unreach_id);
+                debug_assert!(inserted);
+                unreach_id
+            };
             blocks[idx].loop_header = Some(LoopHeaderInfo {
                 merge_block: assigned_merge,
                 continue_block: info.continue_block,
@@ -309,9 +395,8 @@ fn assign_unique_merges(
             if m_idx == idx {
                 continue;
             }
-            let orig_m = block_id_from_usize(m_idx)?;
-            let region = build_construct_region(orig_len, idx, m_idx, idom, None);
-            claim_or_redirect_merge(blocks, &mut state, idx, orig_m, orig_len, idom, region)?
+            let region = build_construct_region(orig_len, idx, m_idx, &dom_tree, None);
+            claim_or_redirect_merge(blocks, &mut state, idx, m_idx, idom, region)?
         } else {
             let (_, unreach_id) = push_synthetic_block(
                 blocks,
@@ -340,7 +425,7 @@ pub fn annotate_loops_and_selections(
     let orig_len = blocks.len();
     let by_header = find_back_edges_by_header(succs_idx, idom);
     let mut back_edge_preds: BTreeMap<BlockId, Vec<BlockId>> = BTreeMap::new();
-    let mut loop_bodies: BTreeMap<usize, (usize, Vec<bool>)> = BTreeMap::new();
+    let mut loop_bodies: BTreeMap<usize, (Option<usize>, Vec<bool>)> = BTreeMap::new();
     let mut back_edge_latches: BTreeSet<usize> = BTreeSet::new();
 
     for (h, latches) in by_header {
@@ -355,19 +440,28 @@ pub fn annotate_loops_and_selections(
         back_edge_latches.extend([latch_idx]);
         let latch_id = block_id_from_usize(latch_idx)?;
         let in_body = collect_loop_body(h, &latches, preds_idx);
-        let merge_idx = find_loop_merge_outside(h, &in_body, succs_idx, post_dom).ok_or(
-            ShaderError::InvalidIr {
-                block: header_id,
-                reason: IrErrorKind::IrreducibleControlFlow,
-            },
-        )?;
+        let merge_opt = find_loop_merge_outside(h, &in_body, succs_idx, post_dom);
+        let has_exits = in_body
+            .iter()
+            .enumerate()
+            .any(|(m, &present)| present && succs_idx[m].iter().any(|&s| !in_body[s]));
+        let placeholder_merge = match merge_opt {
+            Some(merge_idx) => block_id_from_usize(merge_idx)?,
+            None if !has_exits => header_id,
+            None => {
+                return Err(ShaderError::InvalidIr {
+                    block: header_id,
+                    reason: IrErrorKind::IrreducibleControlFlow,
+                });
+            }
+        };
         blocks[h].loop_header = Some(LoopHeaderInfo {
-            merge_block: block_id_from_usize(merge_idx)?,
+            merge_block: placeholder_merge,
             continue_block: latch_id,
         });
         let prev_preds = back_edge_preds.insert(header_id, vec![latch_id]);
         debug_assert!(prev_preds.is_none());
-        let prev_body = loop_bodies.insert(h, (merge_idx, in_body));
+        let prev_body = loop_bodies.insert(h, (merge_opt, in_body));
         debug_assert!(prev_body.is_none());
     }
 

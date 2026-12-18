@@ -71,6 +71,73 @@ pub fn dominates(idom: &[usize], dominator: usize, mut node: usize) -> bool {
     }
 }
 
+pub struct DomTree {
+    children: Vec<Vec<usize>>,
+    tin: Vec<usize>,
+    tout: Vec<usize>,
+}
+
+impl DomTree {
+    #[must_use]
+    pub fn build(idom: &[usize]) -> Self {
+        let n = idom.len();
+        let mut children = vec![Vec::new(); n];
+        for (node, &parent) in idom.iter().enumerate().skip(1) {
+            if parent != node {
+                children[parent].push(node);
+            }
+        }
+        let mut tin = vec![0usize; n];
+        let mut tout = vec![0usize; n];
+        let mut timer = 0usize;
+        if n > 0 {
+            let mut stack = vec![(0usize, false)];
+            while let Some((node, exiting)) = stack.pop() {
+                if exiting {
+                    tout[node] = timer;
+                    continue;
+                }
+                tin[node] = timer;
+                timer += 1;
+                stack.push((node, true));
+                for &child in children[node].iter().rev() {
+                    stack.push((child, false));
+                }
+            }
+        }
+        Self {
+            children,
+            tin,
+            tout,
+        }
+    }
+
+    #[must_use]
+    pub fn dominates(&self, dominator: usize, node: usize) -> bool {
+        self.tin[dominator] <= self.tin[node] && self.tout[node] <= self.tout[dominator]
+    }
+
+    pub fn for_each_dominated_excluding(
+        &self,
+        header: usize,
+        excluded: Option<usize>,
+        mut visit: impl FnMut(usize),
+    ) {
+        let mut stack = vec![header];
+        while let Some(u) = stack.pop() {
+            if excluded == Some(u) {
+                continue;
+            }
+            visit(u);
+            for &child in &self.children[u] {
+                if excluded != Some(child) {
+                    stack.push(child);
+                }
+            }
+        }
+    }
+}
+
 pub fn verify_reducible(succs: &[Vec<usize>], idom: &[usize]) -> Result<(), ShaderError> {
     let mut state = vec![0u8; succs.len()];
     let mut stack = vec![(0usize, 0usize)];

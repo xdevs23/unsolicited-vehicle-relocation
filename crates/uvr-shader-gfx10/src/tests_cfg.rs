@@ -2,10 +2,7 @@
 
 use std::collections::BTreeSet;
 
-use uvr_shader_core::{
-    BlockId, DecodedContainer, IrErrorKind, IrOp, RegisterContract, ShaderError, ShaderStage,
-    WaveSize,
-};
+use uvr_shader_core::{BlockId, DecodedContainer, IrOp, RegisterContract, ShaderStage, WaveSize};
 
 use crate::cfg::{BranchCondKind, CfgBlock, CfgTerminator, build_cfg};
 use crate::cfg_dom::{compute_dominators, dominates};
@@ -136,27 +133,6 @@ fn normalizes_multi_latch_loop_to_single_continue_block() {
         assert_eq!(info.continue_block, latches[0]);
         assert_ne!(info.merge_block, header);
     }
-}
-
-#[test]
-fn rejects_irreducible_two_entry_loop_cfg() {
-    let bytes = words_to_bytes(&[
-        sopp(SOPP_OP_CBRANCH_SCC1, 1),
-        sopp(SOPP_OP_BRANCH, 0),
-        sopp(SOPP_OP_CBRANCH_SCC1, -2),
-        sopp(SOPP_OP_ENDPGM, 0),
-    ]);
-    let Ok(prog) = decode_program(&bytes, WaveSize::Wave32) else {
-        panic!("irreducible program must still decode");
-    };
-    let err = build_cfg(&prog);
-    assert!(matches!(
-        err,
-        Err(ShaderError::InvalidIr {
-            reason: IrErrorKind::IrreducibleControlFlow,
-            ..
-        })
-    ));
 }
 
 #[test]

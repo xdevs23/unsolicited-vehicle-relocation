@@ -4,10 +4,12 @@ use std::collections::BTreeMap;
 
 use uvr_shader_core::{BlockId, DecodeErrorKind, IrErrorKind, ShaderError};
 
-use crate::cfg_dom::{compute_dominators, compute_post_dominators, verify_reducible};
+use crate::cfg_dom::{compute_dominators, compute_post_dominators};
 use crate::cfg_merge::{
-    annotate_loops_and_selections, normalize_loop_latches, split_selection_loop_headers,
+    annotate_loops_and_selections, dispatch_unmergeable_loop_exits, normalize_loop_latches,
+    split_selection_loop_headers,
 };
+use crate::cfg_reduce::{make_reducible, reindex_and_analyze};
 use crate::cfg_struct::{
     compute_rpo_from_succs, rebuild_edges, reindex_blocks_rpo, structurize_shared_tails,
 };
@@ -353,50 +355,116 @@ fn build_initial_rpo_blocks(raw_blocks: &[RawBlock]) -> Result<Vec<CfgBlock>, Sh
     Ok(blocks)
 }
 
+fn unify_endpgm_blocks(blocks: &mut Vec<CfgBlock>) -> Result<(), ShaderError> {
+    let endpgm_count = blocks
+        .iter()
+        .filter(|b| matches!(b.terminator, CfgTerminator::Endpgm))
+        .count();
+    if endpgm_count < 2 {
+        return Ok(());
+    }
+    let exit_id = block_id_from_usize(blocks.len())?;
+    for block in blocks.iter_mut() {
+        if matches!(block.terminator, CfgTerminator::Endpgm) {
+            block.terminator = CfgTerminator::Branch { target: exit_id };
+        }
+    }
+    blocks.push(CfgBlock {
+        id: exit_id,
+        inst_start: 0,
+        inst_end: 0,
+        preds: Vec::new(),
+        succs: Vec::new(),
+        terminator: CfgTerminator::Endpgm,
+        loop_header: None,
+        cfg_route_write: None,
+    });
+    Ok(())
+}
+
+fn reduce_and_normalize_latches(
+    blocks: &mut Vec<CfgBlock>,
+    preds_idx: &mut Vec<Vec<usize>>,
+    succs_idx: &mut Vec<Vec<usize>>,
+    idom: &mut Vec<usize>,
+    next_route_slot: &mut u32,
+) -> Result<(), ShaderError> {
+    make_reducible(blocks, preds_idx, succs_idx, idom, next_route_slot)?;
+    if normalize_loop_latches(blocks, succs_idx, idom)? {
+        reindex_and_analyze(blocks, preds_idx, succs_idx, idom)?;
+        make_reducible(blocks, preds_idx, succs_idx, idom, next_route_slot)?;
+    }
+    Ok(())
+}
+
 pub fn build_cfg(program: &DecodedProgram) -> Result<ControlFlowGraph, ShaderError> {
     let raw_blocks = discover_raw_blocks(program)?;
     let mut blocks = build_initial_rpo_blocks(&raw_blocks)?;
+    unify_endpgm_blocks(&mut blocks)?;
+    let mut next_route_slot = 0u32;
 
     let (mut preds_idx, mut succs_idx) = rebuild_edges(&mut blocks);
     let mut idom = compute_dominators(blocks.len(), &preds_idx)?;
-    verify_reducible(&succs_idx, &idom)?;
-
-    if normalize_loop_latches(&mut blocks, &succs_idx, &idom)? {
-        let reindexed = reindex_blocks_rpo(blocks, BTreeMap::new())?;
-        blocks = reindexed.blocks;
-        (preds_idx, succs_idx) = rebuild_edges(&mut blocks);
-        idom = compute_dominators(blocks.len(), &preds_idx)?;
-        verify_reducible(&succs_idx, &idom)?;
-    }
+    reduce_and_normalize_latches(
+        &mut blocks,
+        &mut preds_idx,
+        &mut succs_idx,
+        &mut idom,
+        &mut next_route_slot,
+    )?;
 
     let mut post_dom = compute_post_dominators(blocks.len(), &succs_idx)?;
-    let mut next_route_slot = 0u32;
-    let max_rounds = blocks.len();
+    let edge_count: usize = succs_idx.iter().map(Vec::len).sum();
+    let max_rounds = blocks.len().saturating_add(edge_count).max(1);
+    let mut converged = false;
     for _ in 0..max_rounds {
-        if !structurize_shared_tails(
+        let exits_routed = dispatch_unmergeable_loop_exits(
             &mut blocks,
             &preds_idx,
             &succs_idx,
             &idom,
             &post_dom,
             &mut next_route_slot,
-        )? {
+        )?;
+        if !exits_routed
+            && !structurize_shared_tails(
+                &mut blocks,
+                &preds_idx,
+                &succs_idx,
+                &idom,
+                &post_dom,
+                &mut next_route_slot,
+            )?
+        {
+            converged = true;
             break;
         }
-        let reindexed = reindex_blocks_rpo(blocks, BTreeMap::new())?;
-        blocks = reindexed.blocks;
-        (preds_idx, succs_idx) = rebuild_edges(&mut blocks);
-        idom = compute_dominators(blocks.len(), &preds_idx)?;
-        verify_reducible(&succs_idx, &idom)?;
+        reindex_and_analyze(&mut blocks, &mut preds_idx, &mut succs_idx, &mut idom)?;
+        reduce_and_normalize_latches(
+            &mut blocks,
+            &mut preds_idx,
+            &mut succs_idx,
+            &mut idom,
+            &mut next_route_slot,
+        )?;
         post_dom = compute_post_dominators(blocks.len(), &succs_idx)?;
+    }
+    if !converged {
+        return Err(ShaderError::InvalidIr {
+            block: BlockId(0),
+            reason: IrErrorKind::IrreducibleControlFlow,
+        });
     }
 
     if split_selection_loop_headers(&mut blocks, &preds_idx, &succs_idx, &idom, &post_dom)? {
-        let reindexed = reindex_blocks_rpo(blocks, BTreeMap::new())?;
-        blocks = reindexed.blocks;
-        (preds_idx, succs_idx) = rebuild_edges(&mut blocks);
-        idom = compute_dominators(blocks.len(), &preds_idx)?;
-        verify_reducible(&succs_idx, &idom)?;
+        reindex_and_analyze(&mut blocks, &mut preds_idx, &mut succs_idx, &mut idom)?;
+        reduce_and_normalize_latches(
+            &mut blocks,
+            &mut preds_idx,
+            &mut succs_idx,
+            &mut idom,
+            &mut next_route_slot,
+        )?;
         post_dom = compute_post_dominators(blocks.len(), &succs_idx)?;
     }
 
