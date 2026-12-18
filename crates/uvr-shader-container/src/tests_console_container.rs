@@ -14,6 +14,7 @@ use crate::register;
 use crate::tests::encode_dxbc;
 
 const CODE_END_SENTINEL: u64 = 0xDEAD_BEEF_DEAD_BEEF;
+const XDAT_TABLE_OFFSET: u32 = 36;
 
 pub(crate) fn decode_container(raw: &[u8]) -> Result<DecodedContainer, ShaderError> {
     let mut store = LayerStore::new();
@@ -93,7 +94,7 @@ pub(crate) fn encode_console_dxil(stage_type: u16, entries: &[(u32, &[u8])]) -> 
 
     out.extend_from_slice(b"XDAT");
     out.extend_from_slice(&entry_count.to_le_bytes());
-    out.extend_from_slice(&table_bytes.to_le_bytes());
+    out.extend_from_slice(&XDAT_TABLE_OFFSET.to_le_bytes());
     for (&(tag, blob), &off) in entries.iter().zip(&offsets) {
         out.extend_from_slice(&tag.to_le_bytes());
         out.extend_from_slice(&u32::try_from(off).unwrap_or(0).to_le_bytes());
@@ -406,6 +407,29 @@ fn rejects_malformed_and_bad_zlib_console_containers() {
             ..
         })
     ));
+}
+
+#[test]
+fn decodes_console_dxil_when_entry_table_offset_is_not_entry_count_times_entry_len() {
+    let isa = [0x10, 0x20, 0x30, 0x40, 0x00, 0x00, 0x81, 0xBF];
+    let xbch = encode_xbch(&encode_fssm(&isa, false));
+    let dxil = encode_console_dxil(
+        5,
+        &[
+            (0x07, &[0u8; 64]),
+            (0x0A, &[1u8; 17]),
+            (0x12, &[2u8; 16]),
+            (0x0D, &xbch),
+            (0x10, &[3u8; 16]),
+        ],
+    );
+    let dxbc = encode_dxbc(&[(b"DXIL", &dxil)]);
+
+    let Ok(parsed) = decode_container(&dxbc) else {
+        panic!("five-entry console DXIL must decode");
+    };
+    assert_eq!(parsed.stage, ShaderStage::Compute);
+    assert_eq!(parsed.bytecode, isa);
 }
 
 #[test]

@@ -60,21 +60,27 @@ fn locate_inner_binary(data: &[u8], base_offset: usize) -> Result<InnerBinary<'_
         ));
     }
     let entry_count = read_usize_u32(data, INNER_XDAT_OFFSET + 4, base_offset)?;
-    let table_bytes = read_usize_u32(data, INNER_XDAT_OFFSET + 8, base_offset)?;
-    if entry_count.checked_mul(INNER_XDAT_ENTRY_LEN) != Some(table_bytes) {
+    let table_offset = read_usize_u32(data, INNER_XDAT_OFFSET + 8, base_offset)?;
+    let table_bytes = entry_count
+        .checked_mul(INNER_XDAT_ENTRY_LEN)
+        .ok_or_else(|| {
+            invalid(
+                base_offset.saturating_add(INNER_XDAT_OFFSET + 4),
+                ContainerErrorKind::MalformedHeader,
+            )
+        })?;
+    if table_offset < INNER_XDAT_ENTRIES_OFFSET {
         return Err(invalid(
             base_offset.saturating_add(INNER_XDAT_OFFSET + 8),
             ContainerErrorKind::MalformedHeader,
         ));
     }
-    let table_end = INNER_XDAT_ENTRIES_OFFSET
-        .checked_add(table_bytes)
-        .ok_or_else(|| {
-            invalid(
-                base_offset.saturating_add(INNER_XDAT_OFFSET + 8),
-                ContainerErrorKind::MalformedHeader,
-            )
-        })?;
+    let table_end = table_offset.checked_add(table_bytes).ok_or_else(|| {
+        invalid(
+            base_offset.saturating_add(INNER_XDAT_OFFSET + 8),
+            ContainerErrorKind::MalformedHeader,
+        )
+    })?;
     if table_end > data.len() {
         return Err(invalid(
             base_offset.saturating_add(INNER_XDAT_OFFSET + 8),
@@ -85,7 +91,7 @@ fn locate_inner_binary(data: &[u8], base_offset: usize) -> Result<InnerBinary<'_
     let mut xbch: Option<(&[u8], usize)> = None;
     let mut fssm: Option<(&[u8], usize)> = None;
     for idx in 0..entry_count {
-        let entry_pos = INNER_XDAT_ENTRIES_OFFSET + idx * INNER_XDAT_ENTRY_LEN;
+        let entry_pos = table_offset + idx * INNER_XDAT_ENTRY_LEN;
         let tag = read_u32(data, entry_pos, base_offset)?;
         let entry_offset = read_usize_u32(data, entry_pos + 4, base_offset)?;
         let entry_size = read_usize_u32(data, entry_pos + 8, base_offset)?;
