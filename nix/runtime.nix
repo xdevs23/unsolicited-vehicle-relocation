@@ -145,6 +145,19 @@ let
     meta.mainProgram = "uvr-shader-tool";
   };
 
+  uvrWineWayland = pkgs.rustPlatform.buildRustPackage {
+    pname = "uvr-wine-wayland";
+    version = "0.1.0";
+    src = rustWorkspaceSrc;
+    cargoLock = workspaceCargoLock;
+    cargoBuildFlags = [
+      "-p"
+      "uvr-wine-wayland"
+    ];
+    doCheck = false;
+    meta.mainProgram = "uvr-wine-wayland";
+  };
+
   uvrGfxProbe = pkgs.rustPlatform.buildRustPackage {
     pname = "uvr-gfx-probe";
     version = "0.1.0";
@@ -326,7 +339,7 @@ let
       "@ipBin@" = "${pkgs.iproute2}/bin/ip";
       "@setprivBin@" = "${pkgs.util-linux}/bin/setpriv";
       "@bashBin@" = "${pkgs.bash}/bin/bash";
-      "@cageBin@" = "${pkgs.cage}/bin/cage";
+      "@wineWaylandBin@" = lib.getExe uvrWineWayland;
       "@hudFontRegular@" =
         "${pkgs.aporetic}/share/fonts/truetype/aporetic-sans-mono-normalregularupright.ttf";
       "@hudFontBold@" = "${pkgs.aporetic}/share/fonts/truetype/aporetic-sans-mono-normalboldupright.ttf";
@@ -385,6 +398,7 @@ in
     uvrCarrierTools
     uvrShaderTool
     uvrGfxProbe
+    uvrWineWayland
     mingwCc
     winePackage
     uvrWineCarrier

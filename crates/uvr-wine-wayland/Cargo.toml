@@ -1,0 +1,23 @@
+# SPDX-License-Identifier: MIT
+[package]
+name = "uvr-wine-wayland"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[package.metadata.uvr]
+role = "tool"
+layer = "tooling"
+
+[dependencies]
+rustix.workspace = true
+signal-hook.workspace = true
+wayland-protocols = { workspace = true, features = ["server"] }
+wayland-server.workspace = true
+
+[dev-dependencies]
+wayland-client.workspace = true
+wayland-protocols = { workspace = true, features = ["client"] }
+
+[lints]
+workspace = true

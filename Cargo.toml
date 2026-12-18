@@ -39,6 +39,7 @@ members = [
     "crates/uvr-shader-spirv",
     "crates/uvr-shader-tiers",
     "crates/uvr-shader-tool",
+    "crates/uvr-wine-wayland",
 ]
 
 [workspace.package]
@@ -68,6 +69,7 @@ rspirv = "=0.13.0"
 rustix = { version = "=1.1.6", default-features = false, features = ["event", "fs", "param", "process", "std", "thread"] }
 serde = { version = "=1.0.230", features = ["derive"] }
 serde_json = "=1.0.157"
+signal-hook = "=0.4.6"
 spirv = "=0.4.0"
 toml = "=1.2.3"
 uvr-audio-codec = { path = "crates/uvr-audio-codec" }
@@ -96,9 +98,11 @@ uvr-shader-gfx10 = { path = "crates/uvr-shader-gfx10" }
 uvr-shader-registry = { path = "crates/uvr-shader-registry" }
 uvr-shader-spirv = { path = "crates/uvr-shader-spirv" }
 uvr-shader-tiers = { path = "crates/uvr-shader-tiers" }
+uvr-wine-wayland = { path = "crates/uvr-wine-wayland" }
 wayland-backend = { version = "=0.3.17", features = ["client_system", "dlopen"] }
 wayland-client = "=0.31.15"
-wayland-protocols = { version = "=0.32.13", features = ["client", "staging"] }
+wayland-protocols = { version = "=0.32.13", default-features = false, features = ["staging"] }
+wayland-server = "=0.31.14"
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

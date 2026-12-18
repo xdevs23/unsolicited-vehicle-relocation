@@ -135,11 +135,13 @@ let
           pkgs.cargo
           pkgs.rustc
           pkgs.stdenv.cc
+          pkgs.wayland
         ];
       }
       ''
         export CARGO_HOME="$TMPDIR/cargo-home"
         export CARGO_TARGET_DIR="$TMPDIR/target"
+        export LD_LIBRARY_PATH="${lib.makeLibraryPath [ pkgs.wayland ]}"
         mkdir -p "$CARGO_HOME"
         ln -s "${cargoOfflineConfig}" "$CARGO_HOME/config.toml"
         cargo test --offline --workspace --manifest-path "${rustWorkspaceSrc}/Cargo.toml"

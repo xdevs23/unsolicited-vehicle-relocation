@@ -19,7 +19,7 @@ uvr-shader-core.workspace = true
 uvr-shader-registry.workspace = true
 wayland-backend.workspace = true
 wayland-client.workspace = true
-wayland-protocols.workspace = true
+wayland-protocols = { workspace = true, features = ["client"] }
 
 [lints]
 workspace = true
