@@ -9,9 +9,10 @@ use std::process;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use uvr_gfx_core::{HudActivityState, HudMissingApiEntry, HudOverlayProvider};
+use uvr_gfx_core::{HudActivityState, HudMissingApiEntry, HudOverlayProvider, HudShaderKind};
 use uvr_runtime_core::{
-    DxMetricKind, IoMetricKind, MissingApiEvent, MissingApiKind, TelemetrySink,
+    DxMetricKind, IoMetricKind, MissingApiEvent, MissingApiKind, ShaderCompileActivity,
+    ShaderCompileKind, TelemetrySink,
 };
 
 use crate::monitor::{LiveMonitor, MonitorConfig};
@@ -231,6 +232,89 @@ fn hud_reenable_reports_shader_compile_activity_missing_apis_and_active_file() {
     };
     assert_eq!(io_snap.io_inflight, 2);
     assert_eq!(io_snap.activity, HudActivityState::StreamingIo);
+
+    monitor.shutdown();
+}
+
+#[test]
+fn hud_tracks_active_shader_compile_progress_failures_and_clears_when_hidden() {
+    let monitor = LiveMonitor::start(MonitorConfig {
+        socket_path: None,
+        missing_apis_path: None,
+        env_dx_trace: false,
+        hud_visible: false,
+    });
+
+    monitor.record_dx_metric(DxMetricKind::ShaderCompileFailed, 3);
+    monitor.set_shader_compile_activity(Some(ShaderCompileActivity {
+        kind: ShaderCompileKind::Compute,
+        digest_prefix: [0xde, 0xad, 0xbe, 0xef],
+        batch_index: 1,
+        batch_total: 4,
+    }));
+
+    monitor.set_visible(true);
+    let Some(initial) = monitor.poll_snapshot() else {
+        panic!("expected HUD snapshot after enabling");
+    };
+    assert_eq!(initial.shaders_failed, 0);
+    assert_eq!(initial.active_shader_compile, None);
+    assert_eq!(initial.activity, HudActivityState::Idle);
+
+    monitor.record_dx_metric(DxMetricKind::ShaderCompileFailed, 2);
+    monitor.set_shader_compile_activity(Some(ShaderCompileActivity {
+        kind: ShaderCompileKind::Graphics,
+        digest_prefix: [0x0a, 0xbc, 0x05, 0xff],
+        batch_index: 2,
+        batch_total: 5,
+    }));
+    std::thread::sleep(Duration::from_millis(15));
+
+    let Some(compiling) = monitor.poll_snapshot() else {
+        panic!("expected HUD snapshot during active compile");
+    };
+    assert_eq!(compiling.activity, HudActivityState::CompilingShaders);
+    assert_eq!(compiling.shaders_failed, 2);
+    let Some(active) = compiling.active_shader_compile else {
+        panic!("expected active shader compile progress");
+    };
+    assert_eq!(active.kind, HudShaderKind::Graphics);
+    assert_eq!(active.digest_prefix, "0abc05ff");
+    assert_eq!(active.batch_index, 2);
+    assert_eq!(active.batch_total, 5);
+    assert!(active.elapsed_ms >= 10);
+
+    monitor.set_shader_compile_activity(Some(ShaderCompileActivity {
+        kind: ShaderCompileKind::Mesh,
+        digest_prefix: [0x11, 0x22, 0x33, 0x44],
+        batch_index: 3,
+        batch_total: 5,
+    }));
+    let Some(mesh_snap) = monitor.poll_snapshot() else {
+        panic!("expected HUD snapshot for mesh compile");
+    };
+    assert_eq!(
+        mesh_snap.active_shader_compile.as_ref().map(|p| p.kind),
+        Some(HudShaderKind::Mesh)
+    );
+    assert_eq!(
+        mesh_snap
+            .active_shader_compile
+            .as_ref()
+            .map(|p| p.digest_prefix.as_str()),
+        Some("11223344")
+    );
+
+    monitor.set_visible(false);
+    monitor.set_shader_compile_activity(None);
+    monitor.set_visible(true);
+
+    let Some(cleared) = monitor.poll_snapshot() else {
+        panic!("expected HUD snapshot after clearing while hidden");
+    };
+    assert_eq!(cleared.active_shader_compile, None);
+    assert_eq!(cleared.activity, HudActivityState::Idle);
+    assert_eq!(cleared.shaders_failed, 2);
 
     monitor.shutdown();
 }

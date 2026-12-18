@@ -23,8 +23,24 @@ pub enum DxMetricKind {
     UmaUpload,
     UmaUploadBytes,
     ShaderCompiled,
+    ShaderCompileFailed,
     ShaderCompileStart,
     ShaderCompileDone,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ShaderCompileKind {
+    Compute,
+    Graphics,
+    Mesh,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ShaderCompileActivity {
+    pub kind: ShaderCompileKind,
+    pub digest_prefix: [u8; 4],
+    pub batch_index: u32,
+    pub batch_total: u32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -77,6 +93,8 @@ pub trait TelemetrySink: Send + Sync {
     fn record_io_file(&self, path: &str, bytes: u64);
 
     fn record_missing_api(&self, event: MissingApiEvent<'_>);
+
+    fn set_shader_compile_activity(&self, _activity: Option<ShaderCompileActivity>) {}
 }
 
 pub trait TelemetryConsumer: Send + Sync {

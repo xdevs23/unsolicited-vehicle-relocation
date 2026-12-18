@@ -13,6 +13,22 @@ pub enum HudActivityState {
     Idle,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HudShaderKind {
+    Compute,
+    Graphics,
+    Mesh,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HudShaderCompileProgress {
+    pub kind: HudShaderKind,
+    pub digest_prefix: String,
+    pub batch_index: u32,
+    pub batch_total: u32,
+    pub elapsed_ms: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HudMissingApiEntry {
     pub label: String,
@@ -30,7 +46,9 @@ pub struct HudOverlaySnapshot {
     pub pso_count: u64,
     pub resource_count: u64,
     pub shaders_compiled: u64,
+    pub shaders_failed: u64,
     pub shaders_compiling: u64,
+    pub active_shader_compile: Option<HudShaderCompileProgress>,
     pub uma_upload_bytes_per_s: f64,
     pub io_read_iops: f64,
     pub io_read_bytes_per_s: f64,

@@ -22,6 +22,7 @@ mod features;
 mod hud_bitmap;
 mod hud_canvas;
 mod hud_font;
+mod hud_format;
 mod hud_render;
 #[cfg(test)]
 mod hud_render_tests;

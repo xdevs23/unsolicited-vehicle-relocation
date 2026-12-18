@@ -40,8 +40,9 @@ pub use surface::{
     TEXTURE_LAYOUT_SWIZZLE_BASE,
 };
 pub use telemetry::{
-    DxMetricKind, DxTraceEvent, IoMetricKind, MissingApiEvent, MissingApiKind, TelemetryConsumer,
-    TelemetryConsumerSlot, TelemetrySink,
+    DxMetricKind, DxTraceEvent, IoMetricKind, MissingApiEvent, MissingApiKind,
+    ShaderCompileActivity, ShaderCompileKind, TelemetryConsumer, TelemetryConsumerSlot,
+    TelemetrySink,
 };
 
 #[cfg(test)]

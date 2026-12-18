@@ -5,6 +5,9 @@ use uvr_gfx_core::{HudActivityState, HudOverlaySnapshot};
 
 use crate::hud_canvas::{ArgbCanvas, Rgba};
 use crate::hud_font::{FontWeight, HudFont};
+use crate::hud_format::{
+    format_active_shader, format_bytes_mb, format_mb, format_rate, format_shader_row,
+};
 
 pub(crate) const HUD_WIDTH: usize = 468;
 const PAD_X: usize = 12;
@@ -128,27 +131,21 @@ impl HudFrame<'_> {
         self.draw_labeled_row(y, "GPU", &gpu_text, TEXT_MAIN);
         y += self.layout.row_h;
 
-        let shd_text = if snapshot.shaders_compiling > 0 {
-            format!(
-                "{} ok ({} act) PSO {} RES {}",
-                snapshot.shaders_compiled,
-                snapshot.shaders_compiling,
-                snapshot.pso_count,
-                snapshot.resource_count
-            )
-        } else {
-            format!(
-                "{} ok PSO {} RES {}",
-                snapshot.shaders_compiled, snapshot.pso_count, snapshot.resource_count
-            )
-        };
-        let shd_color = if snapshot.shaders_compiling > 0 {
-            TEXT_WARN
-        } else {
-            TEXT_MAIN
-        };
+        let shd_text = format_shader_row(snapshot);
+        let shd_color =
+            if snapshot.shaders_compiling > 0 || snapshot.active_shader_compile.is_some() {
+                TEXT_WARN
+            } else {
+                TEXT_MAIN
+            };
         self.draw_labeled_row(y, "SHD", &shd_text, shd_color);
         y += self.layout.row_h;
+
+        if let Some(ref active) = snapshot.active_shader_compile {
+            let detail = format_active_shader(active);
+            self.draw_indented_row(y, &detail, TEXT_WARN);
+            y += self.layout.row_h;
+        }
 
         let io_text = format!(
             "R {}({}) W {} D {} Q{}",
@@ -219,6 +216,20 @@ impl HudFrame<'_> {
         y
     }
 
+    fn draw_indented_row(&mut self, y: usize, text: &str, color: Rgba) {
+        let indent = self.font.cell_pitch().saturating_mul(2);
+        let max_w = self.layout.content_w.saturating_sub(indent);
+        let fitted = self.font.fit_text(FontWeight::Regular, text, max_w);
+        self.canvas.draw_text(
+            self.font,
+            FontWeight::Regular,
+            PAD_X + indent,
+            y + self.layout.text_y_offset,
+            &fitted,
+            color,
+        );
+    }
+
     fn draw_labeled_row(&mut self, y: usize, label: &str, value: &str, color: Rgba) {
         let text_y = y + self.layout.text_y_offset;
         self.canvas.draw_text(
@@ -268,9 +279,10 @@ impl HudRenderer {
         self.push_frame_ms(snapshot.frame_ms);
 
         let layout = self.compute_layout();
+        let active_shader_rows = usize::from(snapshot.active_shader_compile.is_some());
         let extra_missing_rows = snapshot.top_missing_apis.len().min(2);
         let file_rows = usize::from(snapshot.active_file.is_some());
-        let body_rows = 4 + file_rows + extra_missing_rows;
+        let body_rows = 4 + active_shader_rows + file_rows + extra_missing_rows;
         let height = PAD_TOP
             + layout.row_h
             + SPARKLINE_GAP
@@ -412,35 +424,4 @@ fn sparkline_bar_height(frame_ms: f64, max_h: usize) -> usize {
         }
     }
     best
-}
-
-fn u64_to_f64(value: u64) -> f64 {
-    let hi = u32::try_from(value >> 32).unwrap_or(u32::MAX);
-    let lo = u32::try_from(value & u64::from(u32::MAX)).unwrap_or(u32::MAX);
-    f64::from(hi) * 4_294_967_296.0 + f64::from(lo)
-}
-
-fn format_rate(value: f64) -> String {
-    if !value.is_finite() || value <= 0.0 {
-        String::from("0")
-    } else if value >= 10_000.0 {
-        format!("{:.1}k", value / 1_000.0)
-    } else {
-        format!("{value:.0}")
-    }
-}
-
-fn format_mb(bytes_per_s: f64) -> String {
-    let mb = bytes_per_s / (1024.0 * 1024.0);
-    if !mb.is_finite() || mb <= 0.0 {
-        String::from("0.0M")
-    } else if mb >= 100.0 {
-        format!("{mb:.0}M")
-    } else {
-        format!("{mb:.1}M")
-    }
-}
-
-fn format_bytes_mb(bytes: u64) -> String {
-    format_mb(u64_to_f64(bytes))
 }

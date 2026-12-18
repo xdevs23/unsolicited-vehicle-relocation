@@ -6,23 +6,24 @@ use std::env;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
-use std::sync::{Arc, Condvar, Mutex, Weak};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use serde::Serialize;
-use uvr_runtime_core::{DxMetricKind, DxTraceEvent, IoMetricKind, MissingApiEvent, TelemetrySink};
+use uvr_runtime_core::{
+    DxMetricKind, DxTraceEvent, IoMetricKind, MissingApiEvent, ShaderCompileActivity, TelemetrySink,
+};
 
 use crate::monitor_metrics::{
-    DxCounters, IoCounters, MetricsSnapshot, MissingApiEntryJson, MonitorMetricsInput,
-    RateBaseline, RecentFileEntry, assemble_metrics_snapshot,
+    ActiveShaderCompile, DxCounters, IoCounters, MetricsSnapshot, MissingApiEntryJson,
+    MonitorMetricsInput, RateBaseline, RecentFileEntry, assemble_metrics_snapshot,
 };
-use crate::monitor_missing::MissingApiStore;
+use crate::monitor_missing::{FlusherWakeState, MissingApiStore, run_missing_flusher};
 use crate::monitor_socket::MonitorSocketServer;
 
 const RECENT_FILES_CAPACITY: usize = 32;
 const DX_TRACE_CHANNEL_CAPACITY: usize = 256;
-const MISSING_API_FLUSH_INTERVAL: Duration = Duration::from_secs(1);
 
 #[derive(Debug, Clone)]
 pub(crate) struct MonitorConfig {
@@ -30,11 +31,6 @@ pub(crate) struct MonitorConfig {
     pub(crate) missing_apis_path: Option<PathBuf>,
     pub(crate) env_dx_trace: bool,
     pub(crate) hud_visible: bool,
-}
-
-struct FlusherWakeState {
-    stopped: bool,
-    active: bool,
 }
 
 #[derive(Serialize)]
@@ -81,6 +77,7 @@ pub struct LiveMonitor {
     socket_clients: AtomicUsize,
     metrics_active: AtomicBool,
     hud_baseline: Mutex<Option<RateBaseline>>,
+    active_shader_compile: Mutex<Option<ActiveShaderCompile>>,
     dx_trace_subscribers: AtomicUsize,
     next_subscriber_id: AtomicU64,
     trace_sinks: Mutex<Vec<TraceSubscriber>>,
@@ -149,6 +146,7 @@ impl LiveMonitor {
             socket_clients: AtomicUsize::new(0),
             metrics_active: AtomicBool::new(initial_active),
             hud_baseline: Mutex::new(None),
+            active_shader_compile: Mutex::new(None),
             dx_trace_subscribers: AtomicUsize::new(0),
             next_subscriber_id: AtomicU64::new(1),
             trace_sinks: Mutex::new(Vec::new()),
@@ -252,6 +250,14 @@ impl LiveMonitor {
         &self.hud_baseline
     }
 
+    #[must_use]
+    pub(crate) fn active_shader_compile(&self) -> Option<ActiveShaderCompile> {
+        self.active_shader_compile
+            .lock()
+            .ok()
+            .and_then(|guard| *guard)
+    }
+
     pub(crate) fn subscribe_dx_trace(self: &Arc<Self>) -> (DxTraceGuard, Receiver<Arc<str>>) {
         let id = self.next_subscriber_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = mpsc::sync_channel(DX_TRACE_CHANNEL_CAPACITY);
@@ -293,7 +299,7 @@ impl LiveMonitor {
         self.missing_apis.snapshot()
     }
 
-    fn persist_missing_apis_if_dirty(&self) {
+    pub(crate) fn persist_missing_apis_if_dirty(&self) {
         let Some(target_path) = self.missing_apis_path.as_deref() else {
             return;
         };
@@ -346,50 +352,6 @@ impl LiveMonitor {
 impl Drop for LiveMonitor {
     fn drop(&mut self) {
         self.shutdown();
-    }
-}
-
-fn run_missing_flusher(
-    weak_monitor: &Weak<LiveMonitor>,
-    wakeup: &Arc<(Mutex<FlusherWakeState>, Condvar)>,
-) {
-    let (lock, cv) = &**wakeup;
-    loop {
-        let should_flush = {
-            let Ok(guard) = lock.lock() else {
-                break;
-            };
-            if guard.stopped {
-                break;
-            }
-            if guard.active {
-                let Ok((guard, wait_res)) =
-                    cv.wait_timeout_while(guard, MISSING_API_FLUSH_INTERVAL, |st| {
-                        !st.stopped && st.active
-                    })
-                else {
-                    break;
-                };
-                if guard.stopped {
-                    break;
-                }
-                wait_res.timed_out()
-            } else {
-                let Ok(guard) = cv.wait_while(guard, |st| !st.stopped && !st.active) else {
-                    break;
-                };
-                if guard.stopped {
-                    break;
-                }
-                false
-            }
-        };
-        if should_flush {
-            let Some(monitor) = weak_monitor.upgrade() else {
-                break;
-            };
-            monitor.persist_missing_apis_if_dirty();
-        }
     }
 }
 
@@ -494,5 +456,17 @@ impl TelemetrySink for LiveMonitor {
             return;
         }
         self.record_missing_api_on_first_seen(event, || {});
+    }
+
+    fn set_shader_compile_activity(&self, activity: Option<ShaderCompileActivity>) {
+        if activity.is_some() && !self.metrics_enabled() {
+            return;
+        }
+        if let Ok(mut slot) = self.active_shader_compile.lock() {
+            *slot = activity.map(|activity| ActiveShaderCompile {
+                activity,
+                started_at: Instant::now(),
+            });
+        }
     }
 }

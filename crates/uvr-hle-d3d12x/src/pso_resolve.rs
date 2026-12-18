@@ -5,9 +5,9 @@ use std::sync::Arc;
 
 use uvr_gfx_core::{
     ContentDigest, DrawSequence, DrawVariantKey, GfxError, PipelineErrorKind, PipelineKind,
-    PipelineResolver, PipelineStateDescriptor, ShaderStage, StageBytecodeRef,
+    PipelineResolver, PipelineStateDescriptor, ResolvedPipeline, ShaderStage, StageBytecodeRef,
 };
-use uvr_runtime_core::DxMetricKind;
+use uvr_runtime_core::{DxMetricKind, ShaderCompileActivity, ShaderCompileKind};
 
 use crate::error::D3D12XError;
 use crate::state::{D3D12XInner, ObjectTables, RecordedTouch};
@@ -101,21 +101,84 @@ impl Drop for ShaderCompileGuard<'_> {
         if self.recorded {
             self.inner
                 .record_dx_metric(DxMetricKind::ShaderCompileDone, 1);
+            self.inner.set_shader_compile_activity(None);
         }
     }
 }
 
-fn with_shader_compile_guard<T>(inner: &D3D12XInner, active: bool, f: impl FnOnce() -> T) -> T {
+const fn shader_compile_kind(kind: PipelineKind) -> ShaderCompileKind {
+    match kind {
+        PipelineKind::Compute => ShaderCompileKind::Compute,
+        PipelineKind::Graphics => ShaderCompileKind::Graphics,
+        PipelineKind::Mesh => ShaderCompileKind::Mesh,
+    }
+}
+
+const fn digest_prefix(digest: ContentDigest) -> [u8; 4] {
+    let bytes = digest.as_bytes();
+    [bytes[0], bytes[1], bytes[2], bytes[3]]
+}
+
+fn with_shader_compile_guard<T>(
+    inner: &D3D12XInner,
+    activity: Option<ShaderCompileActivity>,
+    f: impl FnOnce() -> T,
+) -> T {
+    let active_activity = activity.filter(|_| inner.metrics_enabled());
     let guard = ShaderCompileGuard {
         inner,
-        recorded: active && inner.metrics_enabled(),
+        recorded: active_activity.is_some(),
     };
-    if guard.recorded {
+    if let Some(current) = active_activity {
         guard
             .inner
             .record_dx_metric(DxMetricKind::ShaderCompileStart, 1);
+        guard.inner.set_shader_compile_activity(Some(current));
     }
     f()
+}
+
+fn resolve_single_job(
+    inner: &D3D12XInner,
+    resolver: &dyn PipelineResolver,
+    job: &SubmittedPipelineJob,
+    activity: Option<ShaderCompileActivity>,
+) -> Option<Result<ResolvedPipeline, GfxError>> {
+    match job.descriptor.kind {
+        PipelineKind::Compute => {
+            let (_, digest, bytes) = job
+                .stages
+                .iter()
+                .find(|(stage, _, _)| *stage == ShaderStage::Compute)?;
+            let stage_ref = StageBytecodeRef {
+                stage: ShaderStage::Compute,
+                digest: *digest,
+                bytes: bytes.as_ref(),
+            };
+            Some(with_shader_compile_guard(inner, activity, || {
+                resolver.resolve_compute(&job.descriptor, stage_ref)
+            }))
+        }
+        PipelineKind::Graphics => {
+            let stage_refs: Vec<StageBytecodeRef<'_>> = job
+                .stages
+                .iter()
+                .map(|(stage, digest, bytes)| StageBytecodeRef {
+                    stage: *stage,
+                    digest: *digest,
+                    bytes: bytes.as_ref(),
+                })
+                .collect();
+            Some(with_shader_compile_guard(inner, activity, || {
+                resolver.resolve_graphics(&job.descriptor, &job.variant, &stage_refs)
+            }))
+        }
+        PipelineKind::Mesh => Some(Err(GfxError::PipelineFailed {
+            reason: PipelineErrorKind::UnsupportedShaderStage {
+                stage: ShaderStage::Mesh,
+            },
+        })),
+    }
 }
 
 pub fn resolve_submitted_pipelines(
@@ -127,45 +190,24 @@ pub fn resolve_submitted_pipelines(
     if jobs.is_empty() {
         return;
     }
+    let batch_total =
+        u32::try_from(jobs.iter().filter(|job| !job.already_resolved).count()).unwrap_or(u32::MAX);
+    let mut batch_index = 0u32;
     let mut newly_resolved = Vec::new();
     for job in jobs {
-        let result = match job.descriptor.kind {
-            PipelineKind::Compute => {
-                let Some((_, digest, bytes)) = job
-                    .stages
-                    .iter()
-                    .find(|(stage, _, _)| *stage == ShaderStage::Compute)
-                else {
-                    continue;
-                };
-                let stage_ref = StageBytecodeRef {
-                    stage: ShaderStage::Compute,
-                    digest: *digest,
-                    bytes: bytes.as_ref(),
-                };
-                with_shader_compile_guard(inner, !job.already_resolved, || {
-                    resolver.resolve_compute(&job.descriptor, stage_ref)
-                })
-            }
-            PipelineKind::Graphics => {
-                let stage_refs: Vec<StageBytecodeRef<'_>> = job
-                    .stages
-                    .iter()
-                    .map(|(stage, digest, bytes)| StageBytecodeRef {
-                        stage: *stage,
-                        digest: *digest,
-                        bytes: bytes.as_ref(),
-                    })
-                    .collect();
-                with_shader_compile_guard(inner, !job.already_resolved, || {
-                    resolver.resolve_graphics(&job.descriptor, &job.variant, &stage_refs)
-                })
-            }
-            PipelineKind::Mesh => Err(GfxError::PipelineFailed {
-                reason: PipelineErrorKind::UnsupportedShaderStage {
-                    stage: ShaderStage::Mesh,
-                },
-            }),
+        let activity = if job.already_resolved {
+            None
+        } else {
+            batch_index = batch_index.saturating_add(1);
+            Some(ShaderCompileActivity {
+                kind: shader_compile_kind(job.descriptor.kind),
+                digest_prefix: digest_prefix(job.descriptor.pipeline_digest),
+                batch_index,
+                batch_total,
+            })
+        };
+        let Some(result) = resolve_single_job(inner, resolver, job, activity) else {
+            continue;
         };
         match result {
             Ok(outcome) => {
@@ -180,6 +222,9 @@ pub fn resolve_submitted_pipelines(
                 ));
             }
             Err(err) => {
+                if !job.already_resolved {
+                    inner.record_dx_metric(DxMetricKind::ShaderCompileFailed, 1);
+                }
                 if inner.should_log_resolution_failure(
                     job.descriptor.pipeline_digest,
                     job.variant.clone(),

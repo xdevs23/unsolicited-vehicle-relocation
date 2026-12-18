@@ -1,7 +1,11 @@
 // SPDX-License-Identifier: MIT
 #![forbid(unsafe_code)]
 
-use uvr_gfx_core::{HudActivityState, HudMissingApiEntry, HudOverlayProvider, HudOverlaySnapshot};
+use uvr_gfx_core::{
+    HudActivityState, HudMissingApiEntry, HudOverlayProvider, HudOverlaySnapshot,
+    HudShaderCompileProgress, HudShaderKind,
+};
+use uvr_runtime_core::ShaderCompileKind;
 
 use crate::monitor::LiveMonitor;
 use crate::monitor_metrics::{DxTotals, IoTotals, MissingApiEntryJson, RateBaseline};
@@ -134,15 +138,29 @@ fn path_basename(path: &str) -> String {
         .to_owned()
 }
 
+fn hud_shader_kind(kind: ShaderCompileKind) -> HudShaderKind {
+    match kind {
+        ShaderCompileKind::Compute => HudShaderKind::Compute,
+        ShaderCompileKind::Graphics => HudShaderKind::Graphics,
+        ShaderCompileKind::Mesh => HudShaderKind::Mesh,
+    }
+}
+
+fn format_digest_prefix(prefix: [u8; 4]) -> String {
+    format!(
+        "{:02x}{:02x}{:02x}{:02x}",
+        prefix[0], prefix[1], prefix[2], prefix[3]
+    )
+}
+
 fn derive_activity(
-    shaders_compiling: u64,
-    shaders_compiled_increased: bool,
+    compiling_shaders: bool,
     io_inflight: u64,
     io_read_bytes_per_s: f64,
     io_write_bytes_per_s: f64,
     fps: f64,
 ) -> HudActivityState {
-    if shaders_compiling > 0 || shaders_compiled_increased {
+    if compiling_shaders {
         HudActivityState::CompilingShaders
     } else if io_inflight > 0 || io_read_bytes_per_s > 0.0 || io_write_bytes_per_s > 0.0 {
         HudActivityState::StreamingIo
@@ -179,9 +197,21 @@ impl HudOverlayProvider for LiveMonitor {
         });
         let shaders_compiled_increased =
             prev.is_some_and(|baseline| snap.dx.shader_compiled > baseline.dx.shader_compiled);
+        let active_shader_compile =
+            self.active_shader_compile()
+                .map(|active| HudShaderCompileProgress {
+                    kind: hud_shader_kind(active.activity.kind),
+                    digest_prefix: format_digest_prefix(active.activity.digest_prefix),
+                    batch_index: active.activity.batch_index,
+                    batch_total: active.activity.batch_total,
+                    elapsed_ms: u64::try_from(active.started_at.elapsed().as_millis())
+                        .unwrap_or(u64::MAX),
+                });
+        let compiling_shaders = snap.dx.shader_compiling > 0
+            || active_shader_compile.is_some()
+            || shaders_compiled_increased;
         let activity = derive_activity(
-            snap.dx.shader_compiling,
-            shaders_compiled_increased,
+            compiling_shaders,
             snap.io.inflight,
             rates.io_read_bytes_per_s,
             rates.io_write_bytes_per_s,
@@ -212,7 +242,9 @@ impl HudOverlayProvider for LiveMonitor {
             pso_count: snap.dx.create_pso,
             resource_count: snap.dx.create_resource,
             shaders_compiled: snap.dx.shader_compiled,
+            shaders_failed: snap.dx.shader_failed,
             shaders_compiling: snap.dx.shader_compiling,
+            active_shader_compile,
             uma_upload_bytes_per_s: rates.uma_upload_bytes_per_s,
             io_read_iops: rates.io_read_iops,
             io_read_bytes_per_s: rates.io_read_bytes_per_s,

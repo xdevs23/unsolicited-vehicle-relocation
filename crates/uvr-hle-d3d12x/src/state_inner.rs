@@ -9,7 +9,7 @@ use uvr_gfx_core::{
 };
 use uvr_runtime_core::{
     CarrierHost, DxMetricKind, DxTraceEvent, MissingApiEvent, PhysicalPageStore,
-    SurfaceLayoutCalculator, TelemetrySink,
+    ShaderCompileActivity, SurfaceLayoutCalculator, TelemetrySink,
 };
 
 use crate::error::D3D12XError;
@@ -183,6 +183,14 @@ impl D3D12XInner {
             && (matches!(kind, DxMetricKind::ShaderCompileDone) || sink.metrics_enabled())
         {
             sink.record_dx_metric(kind, count);
+        }
+    }
+
+    pub fn set_shader_compile_activity(&self, activity: Option<ShaderCompileActivity>) {
+        if let Some(sink) = self.runtime_telemetry.get()
+            && (activity.is_none() || sink.metrics_enabled())
+        {
+            sink.set_shader_compile_activity(activity);
         }
     }
 

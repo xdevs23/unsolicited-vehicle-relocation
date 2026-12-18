@@ -8,13 +8,66 @@ use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::Path;
 use std::process;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, Weak};
+use std::time::Duration;
 
 use serde::Serialize;
 use uvr_runtime_core::MissingApiEvent;
 
+use crate::monitor::LiveMonitor;
 use crate::monitor_metrics::{MissingApiEntryJson, MissingApiKindWire};
+
+const MISSING_API_FLUSH_INTERVAL: Duration = Duration::from_secs(1);
+
+pub(crate) struct FlusherWakeState {
+    pub(crate) stopped: bool,
+    pub(crate) active: bool,
+}
+
+pub(crate) fn run_missing_flusher(
+    weak_monitor: &Weak<LiveMonitor>,
+    wakeup: &Arc<(Mutex<FlusherWakeState>, Condvar)>,
+) {
+    let (lock, cv) = &**wakeup;
+    loop {
+        let should_flush = {
+            let Ok(guard) = lock.lock() else {
+                break;
+            };
+            if guard.stopped {
+                break;
+            }
+            if guard.active {
+                let Ok((guard, wait_res)) =
+                    cv.wait_timeout_while(guard, MISSING_API_FLUSH_INTERVAL, |st| {
+                        !st.stopped && st.active
+                    })
+                else {
+                    break;
+                };
+                if guard.stopped {
+                    break;
+                }
+                wait_res.timed_out()
+            } else {
+                let Ok(guard) = cv.wait_while(guard, |st| !st.stopped && !st.active) else {
+                    break;
+                };
+                if guard.stopped {
+                    break;
+                }
+                false
+            }
+        };
+        if should_flush {
+            let Some(monitor) = weak_monitor.upgrade() else {
+                break;
+            };
+            monitor.persist_missing_apis_if_dirty();
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 struct MissingApiKey {

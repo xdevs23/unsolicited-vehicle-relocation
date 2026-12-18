@@ -46,7 +46,7 @@ pub use gpl::{
 };
 pub use hud::{
     HudActivityState, HudMissingApiEntry, HudOverlayConsumer, HudOverlayConsumerSlot,
-    HudOverlayProvider, HudOverlaySnapshot,
+    HudOverlayProvider, HudOverlaySnapshot, HudShaderCompileProgress, HudShaderKind,
 };
 pub use image::{
     ComponentSwizzle, ImageDesc, ImageDimension, ImageHandle, ImageSubresourceRange,
