@@ -16,11 +16,16 @@ use crate::abi::{
 use crate::error::HRESULT_S_OK;
 use crate::guids::IID_ID3D12DEVICE;
 use crate::pso_abi::D3D12GraphicsPipelineStateDescRaw;
+use crate::state::UmaStagingSlotState;
 use crate::tests::mock_gfx::{MockGpuState, MockGraphicsBackend};
 use crate::tests::pso_tests::{bytecode_ref, make_dummy_dxbc};
 use crate::tests::render_present_tests::{committed_resource, ok_slot, tex2d_desc};
 use crate::tests::uma_device_tests::StaticPipelineResolverFactory;
 use crate::tests::{create_com_obj, create_device_with_iid, make_proxy, ptr_u64};
+use crate::uma_staging_pool::{
+    create_uma_staging_buffer, has_idle_slot_with_capacity, install_uma_staging_buffer,
+    release_reserved_uma_staging, select_uma_staging_alloc_size,
+};
 
 struct PoolHarness {
     module: D3D12XModule,
@@ -286,6 +291,124 @@ fn failed_submit_leaves_staging_slot_idle_for_immediate_reuse() {
         assert_eq!(guard.destroyed_buffers, 0);
         assert_eq!(guard.uploads.len(), 2);
         assert_eq!(guard.uploads[1].0, first_buf);
+    }
+
+    let mock = Arc::clone(&h.mock);
+    release_all(h);
+    assert_eq!(lock_mock(&mock).destroyed_buffers, 1);
+}
+
+#[test]
+fn overlapping_reservations_never_alias_or_destroy_reserved_slot() {
+    let h = setup_pool_harness();
+    let Some(dev_obj) = h.owned.last().copied() else {
+        panic!("missing device object");
+    };
+    let dev_handle = dev_obj.handle;
+    let gpu_dev = {
+        let Ok(tables) = h.module.inner.lock_tables() else {
+            panic!("tables poisoned");
+        };
+        let Some(dev) = tables.gpu_device_for(dev_handle) else {
+            panic!("missing gpu device");
+        };
+        dev
+    };
+
+    let Ok(first_buf) = create_uma_staging_buffer(gpu_dev.as_ref(), 64) else {
+        panic!("first staging buffer alloc failed");
+    };
+    let Ok(second_buf) = create_uma_staging_buffer(gpu_dev.as_ref(), 2048) else {
+        panic!("second staging buffer alloc failed");
+    };
+    {
+        let Ok(mut tables) = h.module.inner.lock_tables() else {
+            panic!("tables poisoned");
+        };
+        let first_install = install_uma_staging_buffer(
+            &mut tables,
+            dev_handle,
+            gpu_dev.as_ref(),
+            64,
+            Some((first_buf, 64)),
+        );
+        assert_eq!(first_install.ok(), Some((Some(first_buf), None)));
+
+        let slots = tables
+            .devices
+            .get(&dev_handle)
+            .map_or(&[][..], |dev| dev.uma_staging_slots.as_slice());
+        assert_eq!(slots.len(), 1);
+        assert_eq!(slots[0].state, UmaStagingSlotState::Reserved);
+        assert_eq!(
+            has_idle_slot_with_capacity(gpu_dev.as_ref(), slots, 64).ok(),
+            Some(false)
+        );
+        assert_eq!(
+            select_uma_staging_alloc_size(gpu_dev.as_ref(), slots, 64).ok(),
+            Some(Some(64))
+        );
+        let overlap_without_alloc =
+            install_uma_staging_buffer(&mut tables, dev_handle, gpu_dev.as_ref(), 64, None);
+        assert_eq!(overlap_without_alloc.ok(), Some((None, None)));
+
+        let second_install = install_uma_staging_buffer(
+            &mut tables,
+            dev_handle,
+            gpu_dev.as_ref(),
+            2048,
+            Some((second_buf, 2048)),
+        );
+        assert_eq!(second_install.ok(), Some((Some(second_buf), None)));
+
+        let slots = tables
+            .devices
+            .get(&dev_handle)
+            .map_or(&[][..], |dev| dev.uma_staging_slots.as_slice());
+        assert_eq!(slots.len(), 2);
+        assert_eq!(slots[0].buffer, first_buf);
+        assert_eq!(slots[0].state, UmaStagingSlotState::Reserved);
+        assert_eq!(slots[1].buffer, second_buf);
+        assert_eq!(slots[1].state, UmaStagingSlotState::Reserved);
+
+        release_reserved_uma_staging(&mut tables, dev_handle, first_buf);
+        let third_install =
+            install_uma_staging_buffer(&mut tables, dev_handle, gpu_dev.as_ref(), 64, None);
+        assert_eq!(third_install.ok(), Some((Some(first_buf), None)));
+        release_reserved_uma_staging(&mut tables, dev_handle, first_buf);
+        release_reserved_uma_staging(&mut tables, dev_handle, second_buf);
+    }
+
+    let mock = Arc::clone(&h.mock);
+    release_all(h);
+    let guard = lock_mock(&mock);
+    assert_eq!(guard.created_buffers, 2);
+    assert_eq!(guard.destroyed_buffers, 2);
+    assert!(guard.destroyed_buffer_handles.contains(&first_buf));
+    assert!(guard.destroyed_buffer_handles.contains(&second_buf));
+}
+
+#[test]
+fn failed_upload_releases_reserved_staging_slot_for_immediate_reuse() {
+    let h = setup_pool_harness();
+    let vb = make_guest_buffer(&[0x44u8; 64]);
+    record_raw_vb_draw(&h, &vb, 16, 4, false);
+
+    lock_mock(&h.mock).fail_next_upload_count = 1;
+    assert_ne!(execute_cmd_result(&h), HRESULT_S_OK);
+    {
+        let guard = lock_mock(&h.mock);
+        assert_eq!(guard.created_buffers, 1);
+        assert_eq!(guard.destroyed_buffers, 0);
+        assert_eq!(guard.uploads.len(), 0);
+    }
+
+    assert_eq!(execute_cmd_result(&h), HRESULT_S_OK);
+    {
+        let guard = lock_mock(&h.mock);
+        assert_eq!(guard.created_buffers, 1);
+        assert_eq!(guard.destroyed_buffers, 0);
+        assert_eq!(guard.uploads.len(), 1);
     }
 
     let mock = Arc::clone(&h.mock);

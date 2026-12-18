@@ -73,10 +73,17 @@ impl PlacedSrvImageKey {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum UmaStagingSlotState {
+    Idle,
+    Reserved,
+    InFlight(SubmissionTicket),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct UmaStagingSlot {
     pub buffer: BufferHandle,
     pub capacity: u64,
-    pub in_flight: Option<SubmissionTicket>,
+    pub(crate) state: UmaStagingSlotState,
 }
 
 pub struct DeviceState {

@@ -7,15 +7,16 @@ use uvr_gfx_core::{
 };
 
 use crate::error::D3D12XError;
-use crate::state::{ObjectTables, UmaStagingSlot};
+use crate::state::{D3D12XInner, ObjectTables, UmaStagingSlot, UmaStagingSlotState};
 
 fn is_slot_idle(
     gpu_device: &dyn GraphicsDevice,
     slot: &UmaStagingSlot,
 ) -> Result<bool, D3D12XError> {
-    match slot.in_flight {
-        None => Ok(true),
-        Some(ticket) => gpu_device
+    match slot.state {
+        UmaStagingSlotState::Idle => Ok(true),
+        UmaStagingSlotState::Reserved => Ok(false),
+        UmaStagingSlotState::InFlight(ticket) => gpu_device
             .is_ticket_completed(ticket)
             .map_err(D3D12XError::from),
     }
@@ -26,12 +27,12 @@ fn refresh_completed_slots(
     slots: &mut [UmaStagingSlot],
 ) -> Result<(), D3D12XError> {
     for slot in slots {
-        if let Some(ticket) = slot.in_flight
+        if let UmaStagingSlotState::InFlight(ticket) = slot.state
             && gpu_device
                 .is_ticket_completed(ticket)
                 .map_err(D3D12XError::from)?
         {
-            slot.in_flight = None;
+            slot.state = UmaStagingSlotState::Idle;
         }
     }
     Ok(())
@@ -96,9 +97,10 @@ pub(crate) fn install_uma_staging_buffer(
     refresh_completed_slots(gpu_device, &mut dev.uma_staging_slots)?;
     if let Some(slot) = dev
         .uma_staging_slots
-        .iter()
-        .find(|slot| slot.in_flight.is_none() && slot.capacity >= required_size)
+        .iter_mut()
+        .find(|slot| slot.state == UmaStagingSlotState::Idle && slot.capacity >= required_size)
     {
+        slot.state = UmaStagingSlotState::Reserved;
         return Ok((Some(slot.buffer), new_staging.map(|(buf, _)| buf)));
     }
     let Some((new_buf, new_cap)) = new_staging else {
@@ -108,7 +110,7 @@ pub(crate) fn install_uma_staging_buffer(
         .uma_staging_slots
         .iter()
         .enumerate()
-        .filter(|(_, slot)| slot.in_flight.is_none())
+        .filter(|(_, slot)| slot.state == UmaStagingSlotState::Idle)
         .min_by_key(|&(idx, slot)| (slot.capacity, idx))
         .map(|(idx, _)| idx);
     if let Some(idx) = idle_replace_idx {
@@ -116,16 +118,31 @@ pub(crate) fn install_uma_staging_buffer(
         dev.uma_staging_slots[idx] = UmaStagingSlot {
             buffer: new_buf,
             capacity: new_cap,
-            in_flight: None,
+            state: UmaStagingSlotState::Reserved,
         };
         Ok((Some(new_buf), Some(old_buf)))
     } else {
         dev.uma_staging_slots.push(UmaStagingSlot {
             buffer: new_buf,
             capacity: new_cap,
-            in_flight: None,
+            state: UmaStagingSlotState::Reserved,
         });
         Ok((Some(new_buf), None))
+    }
+}
+
+pub(crate) fn release_reserved_uma_staging(
+    tables: &mut ObjectTables,
+    dev_handle: u64,
+    buffer: BufferHandle,
+) {
+    if let Some(dev) = tables.devices.get_mut(&dev_handle)
+        && let Some(slot) = dev
+            .uma_staging_slots
+            .iter_mut()
+            .find(|slot| slot.buffer == buffer && slot.state == UmaStagingSlotState::Reserved)
+    {
+        slot.state = UmaStagingSlotState::Idle;
     }
 }
 
@@ -139,9 +156,43 @@ pub(crate) fn mark_uma_staging_in_flight(
         && let Some(slot) = dev
             .uma_staging_slots
             .iter_mut()
-            .find(|slot| slot.buffer == buffer)
+            .find(|slot| slot.buffer == buffer && slot.state == UmaStagingSlotState::Reserved)
     {
-        slot.in_flight = Some(ticket);
+        slot.state = UmaStagingSlotState::InFlight(ticket);
+    }
+}
+
+pub(crate) struct UmaStagingReservationGuard<'a> {
+    inner: &'a D3D12XInner,
+    dev_handle: u64,
+    buffer: Option<BufferHandle>,
+}
+
+impl<'a> UmaStagingReservationGuard<'a> {
+    pub(crate) const fn new(
+        inner: &'a D3D12XInner,
+        dev_handle: u64,
+        buffer: Option<BufferHandle>,
+    ) -> Self {
+        Self {
+            inner,
+            dev_handle,
+            buffer,
+        }
+    }
+
+    pub(crate) fn disarm(&mut self) {
+        self.buffer = None;
+    }
+}
+
+impl Drop for UmaStagingReservationGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(buffer) = self.buffer.take()
+            && let Ok(mut tables) = self.inner.lock_tables()
+        {
+            release_reserved_uma_staging(&mut tables, self.dev_handle, buffer);
+        }
     }
 }
 

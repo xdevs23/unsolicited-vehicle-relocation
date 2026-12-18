@@ -28,8 +28,8 @@ use crate::uma_mirror::{
     UmaStagingPrep, UmaStagingView, allocate_new_uma_staging, prepare_uma_staging,
 };
 use crate::uma_staging_pool::{
-    create_uma_staging_buffer, destroy_uma_staging_buffer, has_idle_slot_with_capacity,
-    install_uma_staging_buffer, mark_uma_staging_in_flight,
+    UmaStagingReservationGuard, create_uma_staging_buffer, destroy_uma_staging_buffer,
+    has_idle_slot_with_capacity, install_uma_staging_buffer, mark_uma_staging_in_flight,
 };
 
 fn queue_role_for(queue_type: u32) -> QueueRole {
@@ -338,6 +338,50 @@ fn commit_submitted_state(
     Ok(())
 }
 
+fn execute_prepared_submission(
+    inner: &D3D12XInner,
+    queue_handle: u64,
+    dev_handle: u64,
+    mut prepared: PreparedExecution,
+) -> Result<Option<SubmissionTicket>, D3D12XError> {
+    let mut staging_guard =
+        UmaStagingReservationGuard::new(inner, dev_handle, prepared.active_staging);
+
+    if let Some((gdev, old_buf)) = prepared.obsolete_staging.take() {
+        destroy_uma_staging_buffer(gdev.as_ref(), old_buf);
+    }
+
+    for (gdev, gbuf, offset, bytes) in std::mem::take(&mut prepared.flushes) {
+        let byte_len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+        if let Err(err) = gdev.upload_buffer(gbuf, offset, &bytes) {
+            return Err(D3D12XError::from(err));
+        }
+        inner.record_dx_metric(DxMetricKind::UmaUpload, 1);
+        inner.record_dx_metric(DxMetricKind::UmaUploadBytes, byte_len);
+    }
+
+    let mut submitted_ticket = None;
+    if let Some(sub) = prepared.submission.take() {
+        let wait_count = sub.waits.len();
+        let ticket = sub
+            .gpu_dev
+            .submit_ops(sub.role, &sub.gpu_ops, &sub.waits)
+            .map_err(D3D12XError::from)?;
+        submitted_ticket = Some(ticket);
+        commit_submitted_state(
+            inner,
+            queue_handle,
+            dev_handle,
+            ticket,
+            wait_count,
+            &prepared,
+        )?;
+        staging_guard.disarm();
+    }
+    drop(staging_guard);
+    Ok(submitted_ticket)
+}
+
 pub(crate) fn queue_execute_command_lists(
     inner: &D3D12XInner,
     handle: u64,
@@ -400,39 +444,14 @@ pub(crate) fn queue_execute_command_lists(
         recorded_ops: &recorded_ops,
         live_guest_mem,
     };
-    let mut prepared = match prepare_execution_submission(inner, &exec_ctx) {
+    let prepared = match prepare_execution_submission(inner, &exec_ctx) {
         Ok(prepared) => prepared,
         Err(err) => return com_err(&err),
     };
-
-    if let Some((gdev, old_buf)) = prepared.obsolete_staging.take() {
-        destroy_uma_staging_buffer(gdev.as_ref(), old_buf);
-    }
-
-    for (gdev, gbuf, offset, bytes) in std::mem::take(&mut prepared.flushes) {
-        let byte_len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
-        if let Err(err) = gdev.upload_buffer(gbuf, offset, &bytes) {
-            return com_err(&D3D12XError::from(err));
-        }
-        inner.record_dx_metric(DxMetricKind::UmaUpload, 1);
-        inner.record_dx_metric(DxMetricKind::UmaUploadBytes, byte_len);
-    }
-
-    let mut submitted_ticket = None;
-    if let Some(sub) = prepared.submission.take() {
-        let wait_count = sub.waits.len();
-        match sub.gpu_dev.submit_ops(sub.role, &sub.gpu_ops, &sub.waits) {
-            Ok(ticket) => {
-                submitted_ticket = Some(ticket);
-                if let Err(err) =
-                    commit_submitted_state(inner, handle, dev_handle, ticket, wait_count, &prepared)
-                {
-                    return com_err(&err);
-                }
-            }
-            Err(err) => return com_err(&D3D12XError::from(err)),
-        }
-    }
+    let submitted_ticket = match execute_prepared_submission(inner, handle, dev_handle, prepared) {
+        Ok(ticket) => ticket,
+        Err(err) => return com_err(&err),
+    };
 
     if let Err(err) = record_and_dispatch_touches(inner, &submitted_touches) {
         return com_err(&err);

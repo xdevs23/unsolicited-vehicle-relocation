@@ -203,35 +203,45 @@ fn resolve_view_format(
     }
 }
 
-fn resolve_sampled_view_format(
+const STENCIL_G_SWIZZLE: vk::ComponentMapping = vk::ComponentMapping {
+    r: vk::ComponentSwizzle::ZERO,
+    g: vk::ComponentSwizzle::R,
+    b: vk::ComponentSwizzle::ZERO,
+    a: vk::ComponentSwizzle::ONE,
+};
+
+fn resolve_depth_stencil_sampled_view(
     src: &CustomViewSource,
     requested: PixelFormat,
-    default_aspect: vk::ImageAspectFlags,
-) -> Result<(vk::Format, vk::ImageAspectFlags), GfxError> {
-    if requested == PixelFormat::Unknown || requested == src.pixel_format {
-        return Ok((src.vk_format, default_aspect));
+) -> Option<(vk::ImageAspectFlags, Option<vk::ComponentMapping>)> {
+    if !src.aspect.contains(vk::ImageAspectFlags::DEPTH) {
+        return None;
     }
-    if src.aspect.contains(vk::ImageAspectFlags::DEPTH) {
-        match (src.pixel_format, requested) {
-            (PixelFormat::D16Unorm | PixelFormat::D16UnormS8Uint, PixelFormat::R16Unorm)
-            | (
-                PixelFormat::D32Float
-                | PixelFormat::D32FloatS8X24Uint
-                | PixelFormat::D24UnormS8Uint,
-                PixelFormat::R32Float,
-            ) => return Ok((src.vk_format, vk::ImageAspectFlags::DEPTH)),
-            (
-                PixelFormat::D24UnormS8Uint
-                | PixelFormat::D32FloatS8X24Uint
-                | PixelFormat::D16UnormS8Uint,
-                PixelFormat::R8Uint,
-            ) if src.aspect.contains(vk::ImageAspectFlags::STENCIL) => {
-                return Ok((src.vk_format, vk::ImageAspectFlags::STENCIL));
-            }
-            _ => {}
+    let has_stencil = src.aspect.contains(vk::ImageAspectFlags::STENCIL);
+    match (src.pixel_format, requested) {
+        (PixelFormat::D16Unorm | PixelFormat::D16UnormS8Uint, PixelFormat::R16Unorm)
+        | (PixelFormat::D32Float, PixelFormat::R32Float)
+        | (
+            PixelFormat::D32FloatS8X24Uint,
+            PixelFormat::R32Float | PixelFormat::R32FloatX8X24Typeless,
+        )
+        | (PixelFormat::D24UnormS8Uint, PixelFormat::R32Float | PixelFormat::R24UnormX8Typeless) => {
+            Some((vk::ImageAspectFlags::DEPTH, src.sampling_swizzle))
         }
+        (
+            PixelFormat::D24UnormS8Uint
+            | PixelFormat::D32FloatS8X24Uint
+            | PixelFormat::D16UnormS8Uint,
+            PixelFormat::R8Uint,
+        ) if has_stencil => Some((vk::ImageAspectFlags::STENCIL, src.sampling_swizzle)),
+        (PixelFormat::D24UnormS8Uint, PixelFormat::X24TypelessG8Uint)
+        | (PixelFormat::D32FloatS8X24Uint, PixelFormat::X32TypelessG8X24Uint)
+            if has_stencil =>
+        {
+            Some((vk::ImageAspectFlags::STENCIL, Some(STENCIL_G_SWIZZLE)))
+        }
+        _ => None,
     }
-    resolve_view_format(src, requested).map(|format| (format, default_aspect))
 }
 
 fn resolve_attachment_format(
@@ -257,7 +267,19 @@ pub(crate) fn plan_custom_sampled_view(
     spec: ImageViewSpec,
 ) -> Result<Option<ResolvedImageViewKey>, GfxError> {
     let default_aspect = default_sampled_aspect(src.aspect);
-    let (format, aspect) = resolve_sampled_view_format(src, spec.format, default_aspect)?;
+    let (format, aspect, base_swizzle) = if spec.format == PixelFormat::Unknown
+        || spec.format == src.pixel_format
+    {
+        (src.vk_format, default_aspect, src.sampling_swizzle)
+    } else if let Some((aspect, swizzle)) = resolve_depth_stencil_sampled_view(src, spec.format) {
+        (src.vk_format, aspect, swizzle)
+    } else {
+        (
+            resolve_view_format(src, spec.format)?,
+            default_aspect,
+            src.sampling_swizzle,
+        )
+    };
     let range = resolve_subresource_range(
         src.handle,
         src.mip_levels,
@@ -269,7 +291,7 @@ pub(crate) fn plan_custom_sampled_view(
             layer_count: spec.layer_count,
         },
     )?;
-    let components = compose_swizzle(spec.swizzle, src.sampling_swizzle);
+    let components = compose_swizzle(spec.swizzle, base_swizzle);
     let total_mips = src.mip_levels.max(1);
     let total_layers = src.array_layers.max(1);
     if format == src.vk_format

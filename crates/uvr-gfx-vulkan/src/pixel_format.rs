@@ -13,7 +13,11 @@ fn pipe_err(reason: PipelineErrorKind) -> VulkanError {
 #[must_use]
 pub const fn map_pixel_format(format: PixelFormat) -> vk::Format {
     match format {
-        PixelFormat::Unknown => vk::Format::UNDEFINED,
+        PixelFormat::Unknown
+        | PixelFormat::R32FloatX8X24Typeless
+        | PixelFormat::X32TypelessG8X24Uint
+        | PixelFormat::R24UnormX8Typeless
+        | PixelFormat::X24TypelessG8Uint => vk::Format::UNDEFINED,
         PixelFormat::Rgba32Float => vk::Format::R32G32B32A32_SFLOAT,
         PixelFormat::Rgba32Uint => vk::Format::R32G32B32A32_UINT,
         PixelFormat::Rgba32Sint => vk::Format::R32G32B32A32_SINT,
@@ -90,6 +94,7 @@ pub fn resolve_depth_stencil_formats(
     support: FormatSupport,
 ) -> Result<(vk::Format, vk::Format), VulkanError> {
     let depth_vk = match depth_format {
+        PixelFormat::Unknown => vk::Format::UNDEFINED,
         PixelFormat::D16UnormS8Uint => {
             if support.contains(FormatSupport::D16_UNORM_S8_UINT) {
                 vk::Format::D16_UNORM_S8_UINT
@@ -121,7 +126,15 @@ pub fn resolve_depth_stencil_formats(
                 }));
             }
         }
-        other => map_pixel_format(other),
+        other => {
+            let vk_fmt = map_pixel_format(other);
+            if vk_fmt == vk::Format::UNDEFINED {
+                return Err(pipe_err(PipelineErrorKind::UnsupportedFormat {
+                    format: depth_format,
+                }));
+            }
+            vk_fmt
+        }
     };
     let stencil_vk = if depth_format.has_stencil() {
         depth_vk
@@ -246,6 +259,14 @@ mod tests {
             map_pixel_format(PixelFormat::Rgb9E5Ufloat),
             vk::Format::E5B9G9R9_UFLOAT_PACK32
         );
+        for srv_only in [
+            PixelFormat::R32FloatX8X24Typeless,
+            PixelFormat::X32TypelessG8X24Uint,
+            PixelFormat::R24UnormX8Typeless,
+            PixelFormat::X24TypelessG8Uint,
+        ] {
+            assert_eq!(map_pixel_format(srv_only), vk::Format::UNDEFINED);
+        }
     }
 
     #[test]

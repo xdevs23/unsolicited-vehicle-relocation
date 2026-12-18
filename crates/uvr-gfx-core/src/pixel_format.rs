@@ -76,6 +76,10 @@ pub enum PixelFormat {
     Bc7Unorm,
     Bc7UnormSrgb,
     Rgb9E5Ufloat,
+    R32FloatX8X24Typeless,
+    X32TypelessG8X24Uint,
+    R24UnormX8Typeless,
+    X24TypelessG8Uint,
 }
 
 impl PixelFormat {
@@ -96,7 +100,11 @@ impl PixelFormat {
             | Self::Bc6hUf16
             | Self::Bc6hSf16
             | Self::Bc7Unorm
-            | Self::Bc7UnormSrgb => None,
+            | Self::Bc7UnormSrgb
+            | Self::R32FloatX8X24Typeless
+            | Self::X32TypelessG8X24Uint
+            | Self::R24UnormX8Typeless
+            | Self::X24TypelessG8Uint => None,
             Self::Rgba32Float | Self::Rgba32Uint | Self::Rgba32Sint => Some(16),
             Self::Rgb32Float | Self::Rgb32Uint | Self::Rgb32Sint => Some(12),
             Self::Rgba16Float
@@ -259,6 +267,10 @@ impl PixelFormat {
             Self::Bc7Unorm => 67,
             Self::Bc7UnormSrgb => 68,
             Self::Rgb9E5Ufloat => 69,
+            Self::R32FloatX8X24Typeless => 70,
+            Self::X32TypelessG8X24Uint => 71,
+            Self::R24UnormX8Typeless => 72,
+            Self::X24TypelessG8Uint => 73,
         }
     }
 }
@@ -285,6 +297,21 @@ mod tests {
         assert!(!PixelFormat::Rgb9E5Ufloat.has_stencil());
         assert!(!PixelFormat::Rgb9E5Ufloat.is_depth_stencil());
         assert_eq!(PixelFormat::Rgb9E5Ufloat.srgb_unorm_sibling(), None);
+        for (idx, srv_fmt) in [
+            PixelFormat::R32FloatX8X24Typeless,
+            PixelFormat::X32TypelessG8X24Uint,
+            PixelFormat::R24UnormX8Typeless,
+            PixelFormat::X24TypelessG8Uint,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert_eq!(srv_fmt.byte_size(), None);
+            assert_eq!(usize::from(srv_fmt.tag()), 70 + idx);
+            assert!(!srv_fmt.has_stencil());
+            assert!(!srv_fmt.is_depth_stencil());
+            assert_eq!(srv_fmt.srgb_unorm_sibling(), None);
+        }
 
         assert!(PixelFormat::D16UnormS8Uint.has_stencil());
         assert!(PixelFormat::D16UnormS8Uint.is_depth_stencil());

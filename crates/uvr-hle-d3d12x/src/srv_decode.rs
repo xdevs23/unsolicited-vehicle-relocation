@@ -367,3 +367,70 @@ pub(crate) const fn unpack_image_view_fields(field1: u64, field2: u64) -> ImageV
         layer_count,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use uvr_gfx_core::{ComponentSwizzle, ImageViewSpec, PixelFormat};
+
+    use crate::srv_decode::{
+        D3D12_SRV_DIMENSION_TEXTURE2D, D3D12ShaderResourceViewDescRaw, decode_image_srv_view,
+        pack_image_view_fields, unpack_image_view_fields,
+    };
+
+    #[test]
+    fn decodes_and_packs_d3d12_depth_and_stencil_srv_formats() {
+        let default_mapping = (1u32 << 3) | (2u32 << 6) | (3u32 << 9);
+        let stencil_g_to_r = 1u32 | (4u32 << 3) | (4u32 << 6) | (5u32 << 9);
+        let cases = [
+            (
+                21u32,
+                PixelFormat::R32FloatX8X24Typeless,
+                default_mapping,
+                [ComponentSwizzle::Identity; 4],
+            ),
+            (
+                22u32,
+                PixelFormat::X32TypelessG8X24Uint,
+                default_mapping,
+                [ComponentSwizzle::Identity; 4],
+            ),
+            (
+                46u32,
+                PixelFormat::R24UnormX8Typeless,
+                default_mapping,
+                [ComponentSwizzle::Identity; 4],
+            ),
+            (
+                47u32,
+                PixelFormat::X24TypelessG8Uint,
+                stencil_g_to_r,
+                [
+                    ComponentSwizzle::G,
+                    ComponentSwizzle::Zero,
+                    ComponentSwizzle::Zero,
+                    ComponentSwizzle::One,
+                ],
+            ),
+        ];
+        for (dxgi_format, expected_format, mapping, expected_swizzle) in cases {
+            let desc = D3D12ShaderResourceViewDescRaw {
+                format: dxgi_format,
+                view_dimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+                shader_4_component_mapping: mapping,
+                payload_u64: 1u64 | (2u64 << 32),
+                ..D3D12ShaderResourceViewDescRaw::default()
+            };
+            let expected = ImageViewSpec {
+                format: expected_format,
+                swizzle: expected_swizzle,
+                base_mip: 1,
+                mip_count: 2,
+                base_layer: 0,
+                layer_count: 0,
+            };
+            assert_eq!(decode_image_srv_view(&desc), Some(expected));
+            let (f1, f2) = pack_image_view_fields(expected);
+            assert_eq!(unpack_image_view_fields(f1, f2), expected);
+        }
+    }
+}

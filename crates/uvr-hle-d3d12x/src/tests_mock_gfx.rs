@@ -43,6 +43,7 @@ pub struct MockGpuState {
     pub fail_unorm_swapchain: bool,
     pub uploads: Vec<(BufferHandle, u64, Vec<u8>)>,
     pub submitted_ops: Vec<RecordedGpuOp>,
+    pub fail_next_upload_count: u32,
     pub fail_next_submit: bool,
     pub completed_point: u64,
     pub ticket_wait_mode: TicketWaitMode,
@@ -224,7 +225,12 @@ impl GraphicsDevice for MockGraphicsDevice {
         dst_offset: u64,
         data: &[u8],
     ) -> Result<StagingUploadResult, GfxError> {
-        self.lock()?.uploads.push((dst, dst_offset, data.to_vec()));
+        let mut guard = self.lock()?;
+        if guard.fail_next_upload_count > 0 {
+            guard.fail_next_upload_count -= 1;
+            return Err(GfxError::DeviceUnavailable);
+        }
+        guard.uploads.push((dst, dst_offset, data.to_vec()));
         Ok(StagingUploadResult {
             ticket: None,
             bytes_copied: u64::try_from(data.len()).unwrap_or(0),
@@ -296,10 +302,7 @@ impl GraphicsDevice for MockGraphicsDevice {
         &self,
         _desc: &PipelineLayoutDesc,
     ) -> Result<PipelineLayoutHandle, GfxError> {
-        let mut guard = self
-            .state
-            .lock()
-            .map_err(|_| GfxError::SynchronizationPoisoned)?;
+        let mut guard = self.lock()?;
         guard.next_buf += 1;
         let id = NonZeroU64::new(guard.next_buf).ok_or(GfxError::HandleSpaceExhausted)?;
         Ok(PipelineLayoutHandle::new(id))
@@ -314,10 +317,7 @@ impl GraphicsDevice for MockGraphicsDevice {
         _part: &PipelineLibraryPart,
         _layout: PipelineLayoutHandle,
     ) -> Result<PipelineLibraryHandle, GfxError> {
-        let mut guard = self
-            .state
-            .lock()
-            .map_err(|_| GfxError::SynchronizationPoisoned)?;
+        let mut guard = self.lock()?;
         guard.next_buf += 1;
         let id = NonZeroU64::new(guard.next_buf).ok_or(GfxError::HandleSpaceExhausted)?;
         Ok(PipelineLibraryHandle::new(id))
@@ -333,10 +333,7 @@ impl GraphicsDevice for MockGraphicsDevice {
         _layout: PipelineLayoutHandle,
         _mode: PipelineLinkMode,
     ) -> Result<PipelineHandle, GfxError> {
-        let mut guard = self
-            .state
-            .lock()
-            .map_err(|_| GfxError::SynchronizationPoisoned)?;
+        let mut guard = self.lock()?;
         guard.next_buf += 1;
         let id = NonZeroU64::new(guard.next_buf).ok_or(GfxError::HandleSpaceExhausted)?;
         Ok(PipelineHandle::new(id))
@@ -349,10 +346,7 @@ impl GraphicsDevice for MockGraphicsDevice {
         _stages: &[CompiledShaderStage],
         _layout: PipelineLayoutHandle,
     ) -> Result<PipelineHandle, GfxError> {
-        let mut guard = self
-            .state
-            .lock()
-            .map_err(|_| GfxError::SynchronizationPoisoned)?;
+        let mut guard = self.lock()?;
         guard.next_buf += 1;
         let id = NonZeroU64::new(guard.next_buf).ok_or(GfxError::HandleSpaceExhausted)?;
         Ok(PipelineHandle::new(id))
@@ -363,10 +357,7 @@ impl GraphicsDevice for MockGraphicsDevice {
         _stage: &CompiledShaderStage,
         _layout: PipelineLayoutHandle,
     ) -> Result<PipelineHandle, GfxError> {
-        let mut guard = self
-            .state
-            .lock()
-            .map_err(|_| GfxError::SynchronizationPoisoned)?;
+        let mut guard = self.lock()?;
         guard.next_buf += 1;
         let id = NonZeroU64::new(guard.next_buf).ok_or(GfxError::HandleSpaceExhausted)?;
         Ok(PipelineHandle::new(id))
