@@ -95,14 +95,22 @@ impl PhysicalPageStore for MockPageStore {
                 status: ApiStatus::Fault,
             });
         };
-        let Some(bytes) = guard.virtual_ranges.get(&va) else {
-            return Ok(false);
-        };
-        if bytes.len() < out.len() {
-            return Ok(false);
+        for (&base, bytes) in &guard.virtual_ranges {
+            let Some(offset_u64) = va.checked_sub(base) else {
+                continue;
+            };
+            let Ok(offset) = usize::try_from(offset_u64) else {
+                continue;
+            };
+            let Some(end) = offset.checked_add(out.len()) else {
+                continue;
+            };
+            if end <= bytes.len() {
+                out.copy_from_slice(&bytes[offset..end]);
+                return Ok(true);
+            }
         }
-        out.copy_from_slice(&bytes[..out.len()]);
-        Ok(true)
+        Ok(false)
     }
 
     fn copy_page_mappings(

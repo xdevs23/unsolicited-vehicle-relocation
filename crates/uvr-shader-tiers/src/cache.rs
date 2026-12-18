@@ -72,6 +72,12 @@ pub enum LibraryKind {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PipelineMetadata {
+    pub descriptor_slot_count: u32,
+    pub compute_workgroup_size: Option<[u32; 3]>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RetiredPipeline {
     pub handle: PipelineHandle,
     pub retire_after: Option<SubmissionTicket>,
@@ -86,7 +92,7 @@ pub struct ResolverCache {
     pub fragment_output_libs: BTreeMap<ContentDigest, PipelineLibraryHandle>,
     pub linked_pipelines: BTreeMap<ContentDigest, PipelineSlot>,
     pub compute_pipelines: BTreeMap<ContentDigest, PipelineSlot>,
-    pub pipeline_descriptor_slots: HashMap<PipelineHandle, u32>,
+    pub pipeline_meta: HashMap<PipelineHandle, PipelineMetadata>,
     pub warm_winners: BTreeMap<ContentDigest, WinnerRecord>,
     pub promoted_winners: BTreeMap<ContentDigest, WinnerRecord>,
     pub retiring_pipelines: Vec<RetiredPipeline>,
@@ -162,7 +168,7 @@ impl ResolverCache {
             fragment_output_libs: BTreeMap::new(),
             linked_pipelines: BTreeMap::new(),
             compute_pipelines: BTreeMap::new(),
-            pipeline_descriptor_slots: HashMap::new(),
+            pipeline_meta: HashMap::new(),
             warm_winners: startup.warm_winners,
             promoted_winners,
             retiring_pipelines: Vec::new(),
@@ -271,7 +277,7 @@ impl ResolverCache {
         handle: PipelineHandle,
         tier: PipelineTier,
         tier2_template: Option<Box<Tier2BuildTemplate>>,
-        descriptor_slot_count: u32,
+        metadata: PipelineMetadata,
     ) -> CacheInsertOutcome {
         let is_warm = kind == PipelineCacheKind::Graphics && self.warm_winners.contains_key(&key);
         let enable_tier2 = self.enable_tier2 && kind == PipelineCacheKind::Graphics;
@@ -318,8 +324,7 @@ impl ResolverCache {
             &mut self.stats.tier2_pending,
         );
         map.extend([(key, new_slot)]);
-        self.pipeline_descriptor_slots
-            .extend([(handle, descriptor_slot_count)]);
+        self.pipeline_meta.extend([(handle, metadata)]);
         match kind {
             PipelineCacheKind::Graphics if tier == PipelineTier::Tier1FastLinked => {
                 self.stats.fast_linked_pipelines =
@@ -370,7 +375,7 @@ impl ResolverCache {
             }
         });
         if !ready.is_empty() {
-            self.pipeline_descriptor_slots
+            self.pipeline_meta
                 .retain(|handle, _| !ready.contains(handle));
         }
         ready
@@ -414,9 +419,8 @@ impl ResolverCache {
                 *handle = item.handle;
                 *tier = PipelineTier::Tier2Optimized;
                 *tier2_state = Tier2JobState::Promoted;
-                if let Some(&slot_count) = self.pipeline_descriptor_slots.get(&superseded) {
-                    self.pipeline_descriptor_slots
-                        .extend([(item.handle, slot_count)]);
+                if let Some(&meta) = self.pipeline_meta.get(&superseded) {
+                    self.pipeline_meta.extend([(item.handle, meta)]);
                 }
                 self.retiring_pipelines.push(RetiredPipeline {
                     handle: superseded,
@@ -461,7 +465,7 @@ impl ResolverCache {
         }
         self.linked_pipelines.clear();
         self.compute_pipelines.clear();
-        self.pipeline_descriptor_slots.clear();
+        self.pipeline_meta.clear();
 
         for handle in self
             .vertex_input_libs

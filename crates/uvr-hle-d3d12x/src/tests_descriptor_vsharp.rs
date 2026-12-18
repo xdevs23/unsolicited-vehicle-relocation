@@ -170,6 +170,10 @@ impl PipelineResolver for FixedSlotResolver {
     fn pipeline_descriptor_slot_count(&self, _: PipelineHandle) -> u32 {
         self.0
     }
+
+    fn compute_workgroup_size(&self, _: PipelineHandle) -> Option<[u32; 3]> {
+        None
+    }
 }
 
 struct FixedSlotResolverFactory(u32);
@@ -194,6 +198,7 @@ fn decode_gfx10_vsharp_with_stride_zero_stride_and_vertex_rejection() {
         Some(ResolvedVaTarget {
             resource_handle: 77,
             offset: 128,
+            byte_size: 4096,
             is_image: false,
             is_uav: false,
         })

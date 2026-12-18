@@ -147,9 +147,14 @@ fn pipeline_descriptor_slot_count_returns_max_non_sampler_binding_plus_one() {
         Err(err) => panic!("graphics resolve failed: {err}"),
     };
     assert_eq!(resolver.pipeline_descriptor_slot_count(g1.handle), 5);
+    assert_eq!(resolver.compute_workgroup_size(g1.handle), None);
     assert_eq!(
         resolver.pipeline_descriptor_slot_count(PipelineHandle::new(NonZeroU64::MAX)),
         0
+    );
+    assert_eq!(
+        resolver.compute_workgroup_size(PipelineHandle::new(NonZeroU64::MAX)),
+        None
     );
 
     let g2 = match resolver.resolve_graphics(&gfx_desc, &variant, &stages) {
@@ -179,6 +184,7 @@ fn pipeline_descriptor_slot_count_returns_max_non_sampler_binding_plus_one() {
         Err(err) => panic!("compute resolve failed: {err}"),
     };
     assert_eq!(resolver.pipeline_descriptor_slot_count(c1.handle), 4);
+    assert_eq!(resolver.compute_workgroup_size(c1.handle), Some([64, 1, 1]));
 
     let (mono_dev, _mono_counters) = MockDevice::with_features(
         GpuFeatureFlags::TIMELINE_SEMAPHORE | GpuFeatureFlags::DYNAMIC_RENDERING,

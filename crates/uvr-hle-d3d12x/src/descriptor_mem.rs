@@ -34,6 +34,9 @@ const GFX10_VA_HI_MASK: u32 = 0xFFFF;
 const GFX10_STRIDE_SHIFT: u32 = 16;
 const GFX10_STRIDE_MASK: u32 = 0x3FFF;
 const GFX10_RSRC_TYPE_SHIFT: u32 = 28;
+const GFX10_BUF_OOB_SELECT_SHIFT: u32 = 28;
+const GFX10_BUF_TYPE_SHIFT: u32 = 30;
+const GFX10_BUF_RESERVED_MASK: u32 = (1 << 27) | (0x3 << 19);
 const GFX10_IMG_VA_HI_MASK: u32 = 0xFF;
 const GFX10_IMG_BASE_LEVEL_SHIFT: u32 = 12;
 const GFX10_IMG_LAST_LEVEL_SHIFT: u32 = 16;
@@ -44,6 +47,7 @@ const GFX10_IMG_BASE_ARRAY_SHIFT: u32 = 13;
 pub(crate) struct ResolvedVaTarget {
     pub resource_handle: u64,
     pub offset: u64,
+    pub byte_size: u64,
     pub is_image: bool,
     pub is_uav: bool,
 }
@@ -203,18 +207,43 @@ fn decode_gfx10_buffer_descriptor(
     let w1 = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
     let w2 = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
     let w3 = u32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]);
-    if w3 == 0 || ((w3 >> GFX10_RSRC_TYPE_SHIFT) & 0xF) != 0 || w2 == 0 {
+    if w3 == 0 || (w3 >> GFX10_BUF_TYPE_SHIFT) != 0 || (w3 & GFX10_BUF_RESERVED_MASK) != 0 {
         return None;
     }
     let gpu_va = (u64::from(w1 & GFX10_VA_HI_MASK) << 32) | u64::from(w0);
     if gpu_va < MIN_GFX10_BUFFER_VA {
         return None;
     }
-    let stride = (w1 >> GFX10_STRIDE_SHIFT) & GFX10_STRIDE_MASK;
-    let byte_size = if stride == 0 {
-        u64::from(w2)
-    } else {
-        u64::from(w2).checked_mul(u64::from(stride))?
+    let oob_select = (w3 >> GFX10_BUF_OOB_SELECT_SHIFT) & 0x3;
+    if oob_select == 2 {
+        let target = resolve_va(gpu_va)?;
+        if target.is_image {
+            return None;
+        }
+        let size = target.byte_size.saturating_sub(target.offset);
+        if size == 0 {
+            return None;
+        }
+        return Some(DescriptorSlotState::Valid(CbvSrvUavDescriptor::Buffer {
+            resource_handle: target.resource_handle,
+            offset: target.offset,
+            size,
+        }));
+    }
+    if w2 == 0 {
+        return None;
+    }
+    let byte_size = match oob_select {
+        0 | 1 => {
+            let stride = (w1 >> GFX10_STRIDE_SHIFT) & GFX10_STRIDE_MASK;
+            if stride == 0 {
+                u64::from(w2)
+            } else {
+                u64::from(w2).checked_mul(u64::from(stride))?
+            }
+        }
+        3 => u64::from(w2),
+        _ => return None,
     };
     if byte_size == 0 {
         return None;
@@ -315,7 +344,7 @@ pub(crate) fn decode_raw_descriptor_bytes_with_va(
     }
     let w3 = u32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]);
     match (w3 >> GFX10_RSRC_TYPE_SHIFT) & 0xF {
-        0 => decode_gfx10_buffer_descriptor(bytes, resolve_va),
+        0..=3 => decode_gfx10_buffer_descriptor(bytes, resolve_va),
         8..=15 => decode_gfx10_image_descriptor(bytes, resolve_va),
         _ => None,
     }
@@ -385,17 +414,19 @@ pub(crate) fn resolve_va_target(
     va: u64,
 ) -> Option<ResolvedVaTarget> {
     let (entry, offset) = va_map.resolve(va)?;
-    let (is_image, is_uav) = resources
-        .get(&entry.resource_handle)
-        .map_or((false, false), |res| {
-            let image = res.desc.dimension != D3D12_RESOURCE_DIMENSION_BUFFER;
-            let uav_only = (res.desc.flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) != 0
-                && (res.desc.flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) != 0;
-            (image, uav_only)
-        });
+    let (byte_size, is_image, is_uav) =
+        resources
+            .get(&entry.resource_handle)
+            .map_or((entry.size, false, false), |res| {
+                let image = res.desc.dimension != D3D12_RESOURCE_DIMENSION_BUFFER;
+                let uav_only = (res.desc.flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) != 0
+                    && (res.desc.flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) != 0;
+                (res.byte_size, image, uav_only)
+            });
     Some(ResolvedVaTarget {
         resource_handle: entry.resource_handle,
         offset,
+        byte_size,
         is_image,
         is_uav,
     })

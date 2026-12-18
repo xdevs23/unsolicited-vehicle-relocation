@@ -328,12 +328,26 @@ pub(crate) fn emit_dispatch_ops(
     state: &RecordedDispatchState,
     gpu_ops: &mut Vec<RecordedGpuOp>,
 ) -> bool {
-    let Some(pipeline) = ctx.tables.devices.get(&ctx.dev_handle).and_then(|dev| {
-        dev.resolved_pipelines
-            .get(&(state.pipeline_digest, state.variant.clone()))
-            .copied()
-    }) else {
+    let Some(dev) = ctx.tables.devices.get(&ctx.dev_handle) else {
         return false;
+    };
+    let Some(&pipeline) = dev
+        .resolved_pipelines
+        .get(&(state.pipeline_digest, state.variant.clone()))
+    else {
+        return false;
+    };
+    let [group_x, group_y, group_z] = if state.use_thread_dimensions {
+        let Some(&[wx, wy, wz]) = dev.pipeline_workgroup_sizes.get(&pipeline) else {
+            return false;
+        };
+        [
+            state.group_x.div_ceil(wx.max(1)),
+            state.group_y.div_ceil(wy.max(1)),
+            state.group_z.div_ceil(wz.max(1)),
+        ]
+    } else {
+        [state.group_x, state.group_y, state.group_z]
     };
     gpu_ops.push(RecordedGpuOp::BindComputePipeline(pipeline));
     let root_inputs = RootBindingInputs {
@@ -348,9 +362,9 @@ pub(crate) fn emit_dispatch_ops(
     let writes = build_root_descriptor_writes(ctx, &root_inputs);
     emit_root_bindings_with_writes(&root_inputs, writes, gpu_ops);
     gpu_ops.push(RecordedGpuOp::Dispatch(DispatchOp {
-        group_x: state.group_x,
-        group_y: state.group_y,
-        group_z: state.group_z,
+        group_x,
+        group_y,
+        group_z,
     }));
     true
 }

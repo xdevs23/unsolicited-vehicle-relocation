@@ -24,6 +24,7 @@ pub struct BuiltPipeline {
     pub tier: PipelineTier,
     pub tier2_template: Option<Box<Tier2BuildTemplate>>,
     pub descriptor_slot_count: u32,
+    pub compute_workgroup_size: Option<[u32; 3]>,
 }
 
 fn descriptor_slot_count(layout_desc: &PipelineLayoutDesc) -> u32 {
@@ -369,6 +370,7 @@ impl PipelineBuilder<'_> {
                 tier: PipelineTier::Tier1FastLinked,
                 tier2_template,
                 descriptor_slot_count: slot_count,
+                compute_workgroup_size: None,
             });
         }
 
@@ -387,6 +389,7 @@ impl PipelineBuilder<'_> {
             tier: PipelineTier::Tier1Monolithic,
             tier2_template: None,
             descriptor_slot_count: slot_count,
+            compute_workgroup_size: None,
         })
     }
 
@@ -422,6 +425,7 @@ impl PipelineBuilder<'_> {
             tier: PipelineTier::Tier1Monolithic,
             tier2_template: None,
             descriptor_slot_count: slot_count,
+            compute_workgroup_size: Some(compiled.workgroup_size),
         })
     }
 }

@@ -13,7 +13,7 @@ use uvr_gfx_core::{
 };
 use uvr_shader_core::{LoweringTarget, ShaderStageTools};
 
-use crate::cache::{CacheInsertOutcome, PipelineCacheKind, ResolverCache};
+use crate::cache::{CacheInsertOutcome, PipelineCacheKind, PipelineMetadata, ResolverCache};
 use crate::disk_cache::{StartupCacheData, load_startup_cache, persist_disk_cache};
 use crate::gpl_build::{BuiltPipeline, PipelineBuilder};
 use crate::headroom::HeadroomTracker;
@@ -252,7 +252,10 @@ impl Tier1PipelineResolver {
                         pipeline.handle,
                         pipeline.tier,
                         pipeline.tier2_template,
-                        pipeline.descriptor_slot_count,
+                        PipelineMetadata {
+                            descriptor_slot_count: pipeline.descriptor_slot_count,
+                            compute_workgroup_size: pipeline.compute_workgroup_size,
+                        },
                     )
                 };
                 match inserted {
@@ -339,8 +342,19 @@ impl PipelineResolver for Tier1PipelineResolver {
     fn pipeline_descriptor_slot_count(&self, handle: PipelineHandle) -> u32 {
         self.lock_cache()
             .ok()
-            .and_then(|cache| cache.pipeline_descriptor_slots.get(&handle).copied())
+            .and_then(|cache| {
+                cache
+                    .pipeline_meta
+                    .get(&handle)
+                    .map(|meta| meta.descriptor_slot_count)
+            })
             .unwrap_or(0)
+    }
+
+    fn compute_workgroup_size(&self, handle: PipelineHandle) -> Option<[u32; 3]> {
+        self.lock_cache()
+            .ok()
+            .and_then(|cache| cache.pipeline_meta.get(&handle)?.compute_workgroup_size)
     }
 }
 

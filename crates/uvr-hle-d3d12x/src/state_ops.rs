@@ -133,6 +133,7 @@ pub struct RecordedDispatchState {
     pub group_x: u32,
     pub group_y: u32,
     pub group_z: u32,
+    pub use_thread_dimensions: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

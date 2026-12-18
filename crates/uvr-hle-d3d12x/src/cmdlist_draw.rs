@@ -48,7 +48,7 @@ pub(crate) enum DrawTouchMode {
     GraphicsNonIndexed,
     GraphicsIndexed,
     Mesh,
-    Compute,
+    Compute { use_thread_dimensions: bool },
     Indirect,
 }
 
@@ -163,7 +163,9 @@ fn push_recorded_draw_op(
                 first_instance: arg_u32_at(args, 4).unwrap_or(0),
             });
         }
-        DrawTouchMode::Compute => {
+        DrawTouchMode::Compute {
+            use_thread_dimensions,
+        } => {
             let dispatch_state = Box::new(RecordedDispatchState {
                 pipeline_digest,
                 variant,
@@ -175,6 +177,7 @@ fn push_recorded_draw_op(
                 group_x: arg_u32_at(args, 0).unwrap_or(0),
                 group_y: arg_u32_at(args, 1).unwrap_or(0),
                 group_z: arg_u32_at(args, 2).unwrap_or(0),
+                use_thread_dimensions,
             });
             cmd.recorded_ops
                 .push(RecordedCmdOp::Dispatch(dispatch_state));
@@ -210,7 +213,7 @@ pub(crate) fn cmd_record_draw_touch(
             DrawTouchMode::GraphicsNonIndexed | DrawTouchMode::GraphicsIndexed => {
                 descriptor.kind == PipelineKind::Graphics
             }
-            DrawTouchMode::Compute => descriptor.kind == PipelineKind::Compute,
+            DrawTouchMode::Compute { .. } => descriptor.kind == PipelineKind::Compute,
             DrawTouchMode::Mesh => descriptor.kind == PipelineKind::Mesh,
             DrawTouchMode::Indirect => true,
         };
@@ -265,7 +268,7 @@ pub(crate) fn cmd_record_draw_touch(
     let (metric, trace_op) = match mode {
         DrawTouchMode::GraphicsNonIndexed => (DxMetricKind::Draw, "DrawInstanced"),
         DrawTouchMode::GraphicsIndexed => (DxMetricKind::DrawIndexed, "DrawIndexedInstanced"),
-        DrawTouchMode::Compute => (DxMetricKind::Dispatch, "Dispatch"),
+        DrawTouchMode::Compute { .. } => (DxMetricKind::Dispatch, "Dispatch"),
         DrawTouchMode::Indirect => (DxMetricKind::ExecuteIndirect, "ExecuteIndirect"),
         DrawTouchMode::Mesh => (DxMetricKind::DispatchMesh, "DispatchMesh"),
     };

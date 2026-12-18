@@ -40,12 +40,25 @@ pub(crate) fn read_live_uma_bytes(
     if let Err(err) = validate_range(addr, len) {
         return filter_unreadable_uma_error(err);
     }
+    let Some(last_addr) = u64::try_from(len - 1)
+        .ok()
+        .and_then(|off| addr.checked_add(off))
+    else {
+        return Ok(None);
+    };
     let mut probe = [0u8; 1];
     if let Some(store) = page_store
         && store
             .read_virtual_range(addr, &mut probe)
             .map_err(|err| map_page_store_read_err(addr, &err))?
     {
+        if last_addr != addr
+            && !store
+                .read_virtual_range(last_addr, &mut probe)
+                .map_err(|err| map_page_store_read_err(last_addr, &err))?
+        {
+            return Ok(None);
+        }
         let mut buf = Vec::new();
         buf.try_reserve_exact(len)
             .map_err(|_| D3D12XError::OutOfMemory)?;
@@ -59,6 +72,12 @@ pub(crate) fn read_live_uma_bytes(
     // SAFETY: `try_read_into` performs kernel-validated reading (`process_vm_readv` on Linux) on guest UMA address `addr` without faulting on unmapped pages.
     if let Err(err) = unsafe { try_read_into(addr, &mut probe) } {
         return filter_unreadable_uma_error(err);
+    }
+    if last_addr != addr {
+        // SAFETY: `try_read_into` performs kernel-validated reading (`process_vm_readv` on Linux) on guest UMA tail address `last_addr` without faulting on unmapped pages.
+        if let Err(err) = unsafe { try_read_into(last_addr, &mut probe) } {
+            return filter_unreadable_uma_error(err);
+        }
     }
     // SAFETY: `try_read_slice` performs kernel-validated reading (`process_vm_readv` on Linux) on guest UMA range `[addr, addr + len)`.
     match unsafe { try_read_slice(addr, len) } {

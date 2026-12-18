@@ -5,7 +5,9 @@ use std::mem::size_of;
 use uvr_bridge_abi::ComInterfaceId;
 use uvr_gfx_core::BarrierStage;
 use uvr_guest_mem::{arg_u32_at, read_com_proxy_handle, read_unaligned};
-use uvr_runtime_core::{ComCallOutcome, DxMetricKind};
+use uvr_runtime_core::{
+    ApiStatus, ComCallOutcome, ComInvokeContext, ComInvokeOutcome, DxMetricKind,
+};
 
 use crate::abi::{
     D3D12_RESOURCE_BARRIER_TYPE_TRANSITION, D3D12_RESOURCE_STATE_COPY_DEST,
@@ -33,6 +35,7 @@ use crate::cmdlist_render::{
     cmd_rs_set_scissor_rects, cmd_rs_set_viewports, cmd_set_root_32bit_constant,
     cmd_set_root_32bit_constants,
 };
+use crate::cmdlist_upload::cmd_allocate_upload;
 use crate::error::{D3D12XError, HRESULT_E_FAIL, HRESULT_E_INVALIDARG, HRESULT_S_OK};
 use crate::guids::CMDLIST_IIDS;
 use crate::object_com::{ObjectSlotTarget, com_err, com_ok, handle_object_slot, log_trap_slot};
@@ -76,19 +79,32 @@ pub(crate) fn require_open_cmd(
     Ok(cmd)
 }
 
+const D3D12X_DISPATCH_FLAG_USE_THREAD_DIMENSIONS: u32 = 0x20;
+
 pub fn invoke_command_list(
     inner: &D3D12XInner,
     handle: u64,
     slot: u16,
     args: &[u64],
-) -> ComCallOutcome {
+    ctx: ComInvokeContext,
+) -> ComInvokeOutcome {
+    if slot == 148 {
+        return cmd_allocate_upload(inner, handle, args, ctx);
+    }
+    if ctx.host_alloc_result.is_some() {
+        return ComInvokeOutcome::Completed(ComCallOutcome {
+            status: ApiStatus::InvalidArgument,
+            return_value: 0,
+            created_object: None,
+        });
+    }
     if matches!(slot, 0 | 3..=7) {
         let mut tables = match inner.lock_tables() {
             Ok(guard) => guard,
-            Err(err) => return com_err(&err),
+            Err(err) => return ComInvokeOutcome::Completed(com_err(&err)),
         };
         let Some(cmd) = tables.command_lists.get_mut(&handle) else {
-            return com_err(&D3D12XError::UnknownHandle { handle });
+            return ComInvokeOutcome::Completed(com_err(&D3D12XError::UnknownHandle { handle }));
         };
         if let Some(outcome) = handle_object_slot(
             inner,
@@ -102,21 +118,28 @@ pub fn invoke_command_list(
             slot,
             args,
         ) {
-            return outcome;
+            return ComInvokeOutcome::Completed(outcome);
         }
     }
 
-    match slot {
+    let outcome = match slot {
         8 => cmd_get_type(inner, handle),
         9 => cmd_close(inner, handle),
         10 | 139 => cmd_reset(inner, handle, args),
         11 => cmd_clear_state(inner, handle, args),
         12 => cmd_record_draw_touch(inner, handle, DrawTouchMode::GraphicsNonIndexed, args),
         13 => cmd_record_draw_touch(inner, handle, DrawTouchMode::GraphicsIndexed, args),
-        14 => cmd_record_draw_touch(inner, handle, DrawTouchMode::Compute, args),
+        14 => cmd_record_draw_touch(
+            inner,
+            handle,
+            DrawTouchMode::Compute {
+                use_thread_dimensions: false,
+            },
+            args,
+        ),
         15 => cmd_copy_buffer_region(inner, handle, args),
-        16 => cmd_copy_texture_region(inner, handle, args),
-        17 => cmd_copy_resource(inner, handle, args),
+        16 | 85 => cmd_copy_texture_region(inner, handle, args),
+        17 | 86 => cmd_copy_resource(inner, handle, args),
         20 => cmd_ia_set_primitive_topology(inner, handle, args),
         21 => cmd_rs_set_viewports(inner, handle, args),
         22 => cmd_rs_set_scissor_rects(inner, handle, args),
@@ -142,13 +165,29 @@ pub fn invoke_command_list(
         52 => cmd_clear_render_target_view(inner, handle, args),
         63 => cmd_record_draw_touch(inner, handle, DrawTouchMode::Indirect, args),
         66 => cmd_om_set_depth_bounds(inner, handle, args),
+        80 => cmd_dispatch_x(inner, handle, args),
         83 => cmd_record_draw_touch(inner, handle, DrawTouchMode::Mesh, args),
-        129 => cmd_pipeline_flush_barrier(inner, handle),
-        18..=19 | 28..=31 | 49 | 53..=62 | 64..=65 | 67..=82 | 85 | 126 | 131..=132 | 142 | 146 => {
+        101 => com_ok(HRESULT_S_OK),
+        129 | 131 | 132 | 146 => cmd_pipeline_flush_barrier(inner, handle),
+        18..=19 | 28..=31 | 49 | 53..=62 | 64..=65 | 67..=79 | 81..=82 | 126 | 142 => {
             com_ok(HRESULT_S_OK)
         }
         _ => log_trap_slot(inner, "ID3D12GraphicsCommandList", slot, args),
-    }
+    };
+    ComInvokeOutcome::Completed(outcome)
+}
+
+fn cmd_dispatch_x(inner: &D3D12XInner, handle: u64, args: &[u64]) -> ComCallOutcome {
+    let use_thread_dimensions =
+        (arg_u32_at(args, 3).unwrap_or(0) & D3D12X_DISPATCH_FLAG_USE_THREAD_DIMENSIONS) != 0;
+    cmd_record_draw_touch(
+        inner,
+        handle,
+        DrawTouchMode::Compute {
+            use_thread_dimensions,
+        },
+        args,
+    )
 }
 
 fn cmd_get_type(inner: &D3D12XInner, handle: u64) -> ComCallOutcome {
@@ -215,6 +254,9 @@ fn cmd_reset(inner: &D3D12XInner, handle: u64, args: &[u64]) -> ComCallOutcome {
     cmd.closed = false;
     cmd.recorded_ops.clear();
     cmd.recorded_touches.clear();
+    if let Some(arena) = cmd.upload_arena.as_mut() {
+        arena.cursor = 0;
+    }
     cmd.clear_dynamic_state(bound_pso, pso_set);
     com_ok(HRESULT_S_OK)
 }

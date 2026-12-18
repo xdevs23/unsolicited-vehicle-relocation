@@ -229,7 +229,18 @@ pub(crate) fn remove_com_object(
             drop(tables.command_allocators.remove(&handle));
         }
         Some(ComInterfaceId::D3D12GraphicsCommandList) => {
-            drop(tables.command_lists.remove(&handle));
+            let host_free = tables
+                .command_lists
+                .remove(&handle)
+                .and_then(|cmd| cmd.upload_arena)
+                .map(|arena| HostFreeRequest {
+                    ptr: arena.base.get(),
+                    attributes: arena.attributes,
+                });
+            return ReleaseOutcome {
+                cleanup: None,
+                host_free,
+            };
         }
         Some(ComInterfaceId::D3D12Fence) => {
             drop(tables.fences.remove(&handle));

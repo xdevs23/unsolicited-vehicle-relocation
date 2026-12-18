@@ -65,6 +65,7 @@ fn gfx10_descriptor_type_dispatch_ignores_trailing_bytes_and_preserves_image_sub
         Some(ResolvedVaTarget {
             resource_handle: 91,
             offset: 0,
+            byte_size: 0,
             is_image: true,
             is_uav: true,
         })
@@ -94,6 +95,7 @@ fn gfx10_descriptor_type_dispatch_ignores_trailing_bytes_and_preserves_image_sub
         decode_raw_descriptor_bytes_with_va(tsharp_zero_tail, |_| Some(ResolvedVaTarget {
             resource_handle: 92,
             offset: 0,
+            byte_size: 0,
             is_image: true,
             is_uav: false,
         })),

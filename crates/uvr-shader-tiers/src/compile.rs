@@ -16,6 +16,7 @@ pub struct CompiledStageEntry {
     pub stage: CompiledShaderStage,
     pub bindings: Vec<ResourceBinding>,
     pub vertex_inputs: Vec<VertexInputSemantic>,
+    pub workgroup_size: [u32; 3],
 }
 
 pub fn compile_stage(
@@ -94,6 +95,7 @@ pub fn compile_stage(
         },
         bindings: module.bindings,
         vertex_inputs: container.register_contract.vertex_inputs,
+        workgroup_size: module.workgroup_size,
     })
 }
 

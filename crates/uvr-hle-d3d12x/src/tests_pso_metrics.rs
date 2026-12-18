@@ -166,6 +166,10 @@ impl PipelineResolver for StubResolver {
     fn pipeline_descriptor_slot_count(&self, _handle: PipelineHandle) -> u32 {
         0
     }
+
+    fn compute_workgroup_size(&self, _handle: PipelineHandle) -> Option<[u32; 3]> {
+        None
+    }
 }
 
 fn make_job(

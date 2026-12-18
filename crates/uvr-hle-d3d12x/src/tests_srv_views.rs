@@ -238,6 +238,7 @@ fn decodes_raw_gfx10_tsharp_image_descriptors_and_rejects_buffers() {
         Some(ResolvedVaTarget {
             resource_handle: 55,
             offset: 0,
+            byte_size: 0,
             is_image: true,
             is_uav: false,
         })
@@ -268,6 +269,7 @@ fn decodes_raw_gfx10_tsharp_image_descriptors_and_rejects_buffers() {
         decode_raw_descriptor_bytes_with_va(identity_tsharp, |_| Some(ResolvedVaTarget {
             resource_handle: 56,
             offset: 0,
+            byte_size: 0,
             is_image: true,
             is_uav: false,
         })),
@@ -281,6 +283,7 @@ fn decodes_raw_gfx10_tsharp_image_descriptors_and_rejects_buffers() {
         decode_raw_descriptor_bytes_with_va(raw_tsharp, |_| Some(ResolvedVaTarget {
             resource_handle: 57,
             offset: 0,
+            byte_size: 0,
             is_image: false,
             is_uav: false,
         })),
@@ -291,6 +294,7 @@ fn decodes_raw_gfx10_tsharp_image_descriptors_and_rejects_buffers() {
             Some(ResolvedVaTarget {
                 resource_handle: 58,
                 offset: 0,
+                byte_size: 0,
                 is_image: true,
                 is_uav: false,
             })

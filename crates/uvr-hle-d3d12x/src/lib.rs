@@ -11,6 +11,8 @@ mod cmdlist_com;
 mod cmdlist_copy;
 mod cmdlist_draw;
 mod cmdlist_render;
+#[forbid(unsafe_code)]
+mod cmdlist_upload;
 mod descriptor_mem;
 mod device_com;
 mod device_descriptors;
@@ -94,6 +96,9 @@ mod tests;
 #[cfg(test)]
 #[forbid(unsafe_code)]
 mod tests_clear_copy_aliasing;
+#[cfg(test)]
+#[forbid(unsafe_code)]
+mod tests_cmdlist_x;
 #[cfg(test)]
 #[forbid(unsafe_code)]
 mod tests_image_aliasing_and_upgrade;
@@ -351,6 +356,9 @@ impl ComDispatcher for D3D12XModule {
         if iface == Some(ComInterfaceId::D3D12Device) {
             return invoke_device(&self.inner, handle, slot, args, ctx);
         }
+        if iface == Some(ComInterfaceId::D3D12GraphicsCommandList) {
+            return invoke_command_list(&self.inner, handle, slot, args, ctx);
+        }
         if ctx.host_alloc_result.is_some() {
             return ComInvokeOutcome::Completed(ComCallOutcome {
                 status: ApiStatus::InvalidArgument,
@@ -376,9 +384,6 @@ impl ComDispatcher for D3D12XModule {
             }
             Some(ComInterfaceId::D3D12CommandAllocator) => {
                 invoke_command_allocator(&self.inner, handle, slot, args)
-            }
-            Some(ComInterfaceId::D3D12GraphicsCommandList) => {
-                invoke_command_list(&self.inner, handle, slot, args)
             }
             Some(ComInterfaceId::D3D12Fence) => invoke_fence(&self.inner, handle, slot, args),
             Some(ComInterfaceId::D3D12RootSignature) => {

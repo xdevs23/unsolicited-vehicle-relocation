@@ -106,6 +106,7 @@ pub struct DeviceState {
     pub placed_srv_image_keys: HashMap<u64, PlacedSrvImageKey>,
     pub resolved_pipelines: BTreeMap<(ContentDigest, DrawVariantKey), PipelineHandle>,
     pub pipeline_descriptor_slots: HashMap<PipelineHandle, u32>,
+    pub pipeline_workgroup_sizes: HashMap<PipelineHandle, [u32; 3]>,
     pub last_frame_instant: Option<Instant>,
     pub next_frame_token: u64,
     pub present_count: u64,
@@ -161,6 +162,7 @@ impl DeviceState {
             placed_srv_image_keys: HashMap::new(),
             resolved_pipelines: BTreeMap::new(),
             pipeline_descriptor_slots: HashMap::new(),
+            pipeline_workgroup_sizes: HashMap::new(),
             last_frame_instant: None,
             next_frame_token: 1,
             present_count: 0,
@@ -253,6 +255,14 @@ pub struct CommandAllocatorState {
     pub list_type: u32,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CommandListUploadArena {
+    pub base: NonZeroU64,
+    pub size: u64,
+    pub cursor: u64,
+    pub attributes: u64,
+}
+
 pub struct CommandListState {
     pub meta: ObjectMeta,
     pub device_handle: u64,
@@ -288,6 +298,7 @@ pub struct CommandListState {
     pub bound_graphics_root_sig: Option<u64>,
     pub bound_compute_root_sig: Option<u64>,
     pub bound_descriptor_heaps: Vec<u64>,
+    pub upload_arena: Option<CommandListUploadArena>,
 }
 
 impl CommandListState {
@@ -335,6 +346,7 @@ impl CommandListState {
             bound_graphics_root_sig: None,
             bound_compute_root_sig: None,
             bound_descriptor_heaps: Vec::new(),
+            upload_arena: None,
         }
     }
 

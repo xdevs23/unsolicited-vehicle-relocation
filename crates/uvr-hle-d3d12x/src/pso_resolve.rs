@@ -238,10 +238,12 @@ pub fn resolve_submitted_pipelines(
                     inner.record_dx_metric(DxMetricKind::ShaderCompiled, 1);
                 }
                 let slot_count = resolver.pipeline_descriptor_slot_count(outcome.handle);
+                let workgroup_size = resolver.compute_workgroup_size(outcome.handle);
                 newly_resolved.push((
                     (job.descriptor.pipeline_digest, job.variant.clone()),
                     outcome.handle,
                     slot_count,
+                    workgroup_size,
                 ));
             }
             Err(err) => {
@@ -264,9 +266,12 @@ pub fn resolve_submitted_pipelines(
         && let Ok(mut tables) = inner.lock_tables()
         && let Some(dev) = tables.devices.get_mut(&dev_handle)
     {
-        for (key, handle, slot_count) in newly_resolved {
+        for (key, handle, slot_count, workgroup_size) in newly_resolved {
             dev.resolved_pipelines.extend([(key, handle)]);
             dev.pipeline_descriptor_slots.extend([(handle, slot_count)]);
+            if let Some(local_size) = workgroup_size {
+                dev.pipeline_workgroup_sizes.extend([(handle, local_size)]);
+            }
         }
     }
 }
