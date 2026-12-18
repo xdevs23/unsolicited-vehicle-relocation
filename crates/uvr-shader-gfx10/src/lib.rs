@@ -11,6 +11,7 @@ mod descriptor_track;
 mod lift;
 mod lift_atomic;
 mod lift_bindings;
+mod lift_ds_permute;
 mod lift_eval;
 mod lift_exp;
 mod lift_image;
@@ -18,10 +19,12 @@ mod lift_image_sample;
 mod lift_lanes;
 mod lift_mem;
 mod lift_scalar;
+mod lift_sop1_wrexec;
 mod lift_sop2;
 mod lift_sopk;
 mod lift_vector;
 mod lift_vop3;
+mod lift_vop3_ops;
 mod lift_vop3p;
 mod lift_vop_ext;
 mod opcodes;
@@ -43,7 +46,11 @@ mod tests_decode;
 #[cfg(test)]
 mod tests_descriptor_track;
 #[cfg(test)]
+mod tests_ds_bpermute;
+#[cfg(test)]
 mod tests_exec_waterfall;
+#[cfg(test)]
+mod tests_flat_atomics;
 #[cfg(test)]
 mod tests_image_dim;
 #[cfg(test)]
@@ -51,7 +58,11 @@ mod tests_ops_extended;
 #[cfg(test)]
 mod tests_shaders;
 #[cfg(test)]
+mod tests_sop1_wrexec;
+#[cfg(test)]
 mod tests_sop_scc;
+#[cfg(test)]
+mod tests_vop3_ops;
 #[cfg(test)]
 mod tests_vop_swap;
 #[cfg(test)]

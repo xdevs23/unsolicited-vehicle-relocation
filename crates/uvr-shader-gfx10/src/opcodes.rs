@@ -78,8 +78,12 @@ pub const SOP1_OP_SWAPPC_B64: u8 = 0x21;
 pub const SOP1_OP_AND_SAVEEXEC_B64: u8 = 0x24;
 pub const SOP1_OP_XNOR_SAVEEXEC_B64: u8 = 0x2B;
 pub const SOP1_OP_ABS_I32: u8 = 0x34;
+pub const SOP1_OP_ANDN1_WREXEC_B64: u8 = 0x39;
+pub const SOP1_OP_ANDN2_WREXEC_B64: u8 = 0x3A;
 pub const SOP1_OP_AND_SAVEEXEC_B32: u8 = 0x3C;
 pub const SOP1_OP_XNOR_SAVEEXEC_B32: u8 = 0x43;
+pub const SOP1_OP_ANDN1_WREXEC_B32: u8 = 0x46;
+pub const SOP1_OP_ANDN2_WREXEC_B32: u8 = 0x47;
 
 pub const SOP2_OP_ADD_U32: u8 = 0x00;
 pub const SOP2_OP_SUB_U32: u8 = 0x01;
@@ -212,6 +216,14 @@ pub const VOP3_BFE_I32: u16 = 0x149;
 pub const VOP3_BFI_B32: u16 = 0x14A;
 pub const VOP3_FMA_F32: u16 = 0x14B;
 pub const VOP3_FMA_F16: u16 = 0x34B;
+pub const VOP3_MAD_I32_I24: u16 = 0x142;
+pub const VOP3_MAD_U32_U24: u16 = 0x143;
+pub const VOP3_CUBEID_F32: u16 = 0x144;
+pub const VOP3_CUBESC_F32: u16 = 0x145;
+pub const VOP3_CUBETC_F32: u16 = 0x146;
+pub const VOP3_CUBEMA_F32: u16 = 0x147;
+pub const VOP3_ALIGNBIT_B32: u16 = 0x14E;
+pub const VOP3_ALIGNBYTE_B32: u16 = 0x14F;
 pub const VOP3_MIN3_F32: u16 = 0x151;
 pub const VOP3_MIN3_I32: u16 = 0x152;
 pub const VOP3_MIN3_U32: u16 = 0x153;
@@ -227,6 +239,12 @@ pub const VOP3_MUL_HI_I32: u16 = 0x16C;
 pub const VOP3_ADD_CO_U32: u16 = 0x30F;
 pub const VOP3_SUB_CO_U32: u16 = 0x310;
 pub const VOP3_SUBREV_CO_U32: u16 = 0x319;
+pub const VOP3_MAD_U64_U32: u16 = 0x176;
+pub const VOP3_LSHLREV_B64: u16 = 0x2FF;
+pub const VOP3_LSHRREV_B64: u16 = 0x300;
+pub const VOP3_ASHRREV_I64: u16 = 0x301;
+pub const VOP3_PACK_B32_F16: u16 = 0x311;
+pub const VOP3_BCNT_U32_B32: u16 = 0x364;
 pub const VOP3_PERM_B32: u16 = 0x344;
 pub const VOP3_LSHL_ADD_U32: u16 = 0x346;
 pub const VOP3_ADD_LSHL_U32: u16 = 0x347;
@@ -271,6 +289,19 @@ pub const fn is_sopp_endpgm(op: u8) -> bool {
 #[must_use]
 pub const fn vop2_requires_trailing_literal(op: u8) -> bool {
     matches!(op, 0x20 | 0x21 | 0x2C | 0x2D | 0x37 | 0x38)
+}
+
+#[must_use]
+pub const fn sop1_writes_exec(op: u8) -> bool {
+    matches!(
+        op,
+        SOP1_OP_AND_SAVEEXEC_B64..=SOP1_OP_XNOR_SAVEEXEC_B64
+            | SOP1_OP_AND_SAVEEXEC_B32..=SOP1_OP_XNOR_SAVEEXEC_B32
+            | SOP1_OP_ANDN1_WREXEC_B64
+            | SOP1_OP_ANDN2_WREXEC_B64
+            | SOP1_OP_ANDN1_WREXEC_B32
+            | SOP1_OP_ANDN2_WREXEC_B32
+    )
 }
 
 #[must_use]

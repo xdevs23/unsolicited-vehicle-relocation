@@ -10,12 +10,15 @@ use crate::types::{EmittedValue, WAVE32_LANES, WAVE64_LANES};
 impl Emitter<'_> {
     fn effective_native_subgroup_size(&self) -> u32 {
         match self.plan.wave_lowering {
-            WaveLowering::RequireNative(lanes) => lanes,
+            WaveLowering::EmulateWave64OnWave32(_) => WAVE64_LANES,
+            WaveLowering::NarrowWave64ToWave32 => {
+                self.plan.required_subgroup_size.unwrap_or(WAVE32_LANES)
+            }
+            WaveLowering::RequireNative(lanes) => self.plan.required_subgroup_size.unwrap_or(lanes),
             WaveLowering::AnySubgroup => self
                 .plan
                 .required_subgroup_size
                 .unwrap_or_else(|| self.module.wave_size.lanes()),
-            WaveLowering::EmulateWave64OnWave32(_) => WAVE64_LANES,
         }
     }
 

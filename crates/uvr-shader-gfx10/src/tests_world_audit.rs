@@ -136,6 +136,21 @@ fn stops_decoding_at_code_end_and_trailing_all_ones_padding_after_endpgm() {
         panic!("s_endpgm followed by unreachable 0xffffffff padding must decode");
     };
     assert_eq!(prog2.instructions.len(), 1);
+
+    let constant_table = words_to_bytes(&[
+        sopp(SOPP_OP_CBRANCH_SCC0, 1),
+        sopp(SOPP_OP_ENDPGM, 0),
+        sopp(SOPP_OP_NOP, 0),
+        sopp(SOPP_OP_ENDPGM, 0),
+        0x0000_0008,
+        0x0000_0001,
+        0xFFFF_FFFF,
+        0x3F80_0000,
+    ]);
+    let Ok(prog3) = decode_program(&constant_table, WaveSize::Wave32) else {
+        panic!("constant table after the final s_endpgm must not be decoded");
+    };
+    assert_eq!(prog3.instructions.len(), 4);
 }
 
 fn cfg_block(id: u32, terminator: CfgTerminator) -> CfgBlock {

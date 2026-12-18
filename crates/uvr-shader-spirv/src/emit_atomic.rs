@@ -3,6 +3,7 @@
 use spirv::{LoopControl, MemorySemantics, Scope, SelectionControl, StorageClass, Word};
 use uvr_shader_core::{AtomicOp, EmissionErrorKind, IrOp, ScalarType, ShaderError, ValueId};
 
+use crate::cfg_order::atomic_uses_cas_loop;
 use crate::emit_ops::Emitter;
 use crate::resources::StorageTextureVar;
 use crate::types::EmittedValue;
@@ -45,33 +46,25 @@ impl Emitter<'_> {
         let c0 = self.types.const_u32(&mut self.builder, 0);
         let c2 = self.types.const_u32(&mut self.builder, 2);
         match target {
-            AtomicTarget::StorageBuffer(var) => {
+            AtomicTarget::StorageBuffer(var) | AtomicTarget::Workgroup(var) => {
                 let word_idx = self
                     .builder
                     .shift_right_logical(u32_ty, None, loc.addr, c2)
                     .map_err(|_| self.err(EmissionErrorKind::BuilderFailed))?;
-                let ptr_ty =
-                    self.types
-                        .pointer_ty(&mut self.builder, StorageClass::StorageBuffer, u32_ty);
-                let ptr = self
-                    .builder
-                    .access_chain(ptr_ty, None, var, [c0, word_idx])
-                    .map_err(|_| self.err(EmissionErrorKind::BuilderFailed))?;
-                Ok((ptr, Scope::Device))
-            }
-            AtomicTarget::Workgroup(var) => {
-                let word_idx = self
-                    .builder
-                    .shift_right_logical(u32_ty, None, loc.addr, c2)
-                    .map_err(|_| self.err(EmissionErrorKind::BuilderFailed))?;
-                let ptr_ty =
-                    self.types
-                        .pointer_ty(&mut self.builder, StorageClass::Workgroup, u32_ty);
-                let ptr = self
-                    .builder
-                    .access_chain(ptr_ty, None, var, [word_idx])
-                    .map_err(|_| self.err(EmissionErrorKind::BuilderFailed))?;
-                Ok((ptr, Scope::Workgroup))
+                let (storage_class, scope) = match target {
+                    AtomicTarget::StorageBuffer(_) => (StorageClass::StorageBuffer, Scope::Device),
+                    _ => (StorageClass::Workgroup, Scope::Workgroup),
+                };
+                let ptr_ty = self
+                    .types
+                    .pointer_ty(&mut self.builder, storage_class, u32_ty);
+                let ptr = if matches!(target, AtomicTarget::StorageBuffer(_)) {
+                    self.builder.access_chain(ptr_ty, None, var, [c0, word_idx])
+                } else {
+                    self.builder.access_chain(ptr_ty, None, var, [word_idx])
+                }
+                .map_err(|_| self.err(EmissionErrorKind::BuilderFailed))?;
+                Ok((ptr, scope))
             }
             AtomicTarget::ImageTexel { var, is_msaa } => {
                 let sample_w = if is_msaa {
@@ -150,6 +143,7 @@ impl Emitter<'_> {
                     .select(u32_ty, None, wrap, val, dec)
                     .map_err(|_| self.err(EmissionErrorKind::BuilderFailed))
             }
+            AtomicOp::FMin | AtomicOp::FMax => self.emit_float_cas_next(op, cur, val),
             _ => Err(self.err(EmissionErrorKind::UnsupportedOperation)),
         }
     }
@@ -236,7 +230,7 @@ impl Emitter<'_> {
         let sem = self
             .types
             .memory_semantics_const(&mut self.builder, MemorySemantics::empty());
-        if matches!(op, AtomicOp::CSub | AtomicOp::IncWrap | AtomicOp::DecWrap) {
+        if atomic_uses_cas_loop(op) {
             return self.emit_cas_loop_atomic(op, ptr, scope, sem, val);
         }
         match op {
@@ -264,7 +258,11 @@ impl Emitter<'_> {
             AtomicOp::And => self.builder.atomic_and(u32_ty, None, ptr, scope, sem, val),
             AtomicOp::Or => self.builder.atomic_or(u32_ty, None, ptr, scope, sem, val),
             AtomicOp::Xor => self.builder.atomic_xor(u32_ty, None, ptr, scope, sem, val),
-            AtomicOp::CSub | AtomicOp::IncWrap | AtomicOp::DecWrap => {
+            AtomicOp::CSub
+            | AtomicOp::IncWrap
+            | AtomicOp::DecWrap
+            | AtomicOp::FMin
+            | AtomicOp::FMax => {
                 return Err(self.err(EmissionErrorKind::UnsupportedOperation));
             }
         }
@@ -372,31 +370,36 @@ impl Emitter<'_> {
     }
 
     fn resolve_buffer_target(&self, binding_index: u32) -> Result<AtomicTarget, ShaderError> {
-        let Some(&var) = self.resources.write_buffers.get(&binding_index) else {
-            return Err(self.err(EmissionErrorKind::InvalidBindingIndex { binding_index }));
-        };
-        Ok(AtomicTarget::StorageBuffer(var))
+        self.resources
+            .write_buffers
+            .get(&binding_index)
+            .copied()
+            .map(AtomicTarget::StorageBuffer)
+            .ok_or_else(|| self.err(EmissionErrorKind::InvalidBindingIndex { binding_index }))
     }
 
     fn resolve_shared_target(&self) -> Result<AtomicTarget, ShaderError> {
-        let Some(var) = self.resources.shared_var else {
-            return Err(self.err(EmissionErrorKind::UnsupportedOperation));
-        };
-        Ok(AtomicTarget::Workgroup(var))
+        self.resources
+            .shared_var
+            .map(AtomicTarget::Workgroup)
+            .ok_or_else(|| self.err(EmissionErrorKind::UnsupportedOperation))
     }
 
     fn resolve_image_target(&self, texture_binding: u32) -> Result<AtomicTarget, ShaderError> {
-        let Some(&StorageTextureVar { var, dim, .. }) =
-            self.resources.storage_textures.get(&texture_binding)
-        else {
-            return Err(self.err(EmissionErrorKind::InvalidBindingIndex {
-                binding_index: texture_binding,
-            }));
-        };
-        Ok(AtomicTarget::ImageTexel {
-            var,
-            is_msaa: dim.is_msaa(),
-        })
+        self.resources
+            .storage_textures
+            .get(&texture_binding)
+            .map(
+                |&StorageTextureVar { var, dim, .. }| AtomicTarget::ImageTexel {
+                    var,
+                    is_msaa: dim.is_msaa(),
+                },
+            )
+            .ok_or_else(|| {
+                self.err(EmissionErrorKind::InvalidBindingIndex {
+                    binding_index: texture_binding,
+                })
+            })
     }
 
     pub fn emit_atomic_value_op(&mut self, op: &IrOp) -> Result<EmittedValue, ShaderError> {

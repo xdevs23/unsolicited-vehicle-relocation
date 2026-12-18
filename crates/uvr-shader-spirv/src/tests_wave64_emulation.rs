@@ -79,7 +79,7 @@ fn sub_op(id: u32, ty: IrType, op: SubgroupOp, args: &[u32]) -> IrInst {
     )
 }
 
-fn extract_local_size(words: &[u32]) -> Option<[u32; 3]> {
+pub(crate) fn extract_local_size(words: &[u32]) -> Option<[u32; 3]> {
     let spv = decode_spirv_module(words);
     spv.execution_modes.iter().find_map(|inst| {
         if inst.class.opcode == Op::ExecutionMode
@@ -359,8 +359,8 @@ fn wave64_fragment_lane_local_narrows_to_wave32() {
 }
 
 #[test]
-fn wave64_fragment_mbcnt_hi_rejects_on_wave32_gpu() {
-    let module = make_module(
+fn wave64_fragment_mbcnt_hi_narrows_to_wave32_while_lane_index_rejects() {
+    let mbcnt_hi = make_module(
         ShaderStage::Fragment,
         WaveSize::Wave64,
         [1, 1, 1],
@@ -375,8 +375,30 @@ fn wave64_fragment_mbcnt_hi_rejects_on_wave32_gpu() {
             ],
         )],
     );
+    let bin = match emit_via_registry(&mbcnt_hi, &target_wave32_max()) {
+        Ok(b) => b,
+        Err(err) => panic!("expected mbcnt_hi Wave64 fragment to narrow to Wave32, got {err}"),
+    };
+    assert_eq!(bin.workgroup_x_divisor, 1);
+    validate_spirv(&bin.words);
+
+    let lane_indexed = make_module(
+        ShaderStage::Fragment,
+        WaveSize::Wave64,
+        [1, 1, 1],
+        Vec::new(),
+        vec![blk(
+            0,
+            vec![
+                val(0, U32_T, IrOp::Const { bits: 1 }),
+                sub_op(1, U32_T, SubgroupOp::LaneId, &[]),
+                sub_op(2, U32_T, SubgroupOp::Shuffle, &[0, 1]),
+                void_op(IrOp::Return),
+            ],
+        )],
+    );
     assert_eq!(
-        emit_via_registry(&module, &target_wave32_max()),
+        emit_via_registry(&lane_indexed, &target_wave32_max()),
         Err(ShaderError::EmissionFailed {
             stage: ShaderStage::Fragment,
             reason: EmissionErrorKind::UnsupportedWaveLowering,

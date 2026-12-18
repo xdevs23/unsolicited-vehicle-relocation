@@ -404,7 +404,7 @@ pub fn declare_io_and_builtins(
 
     let mut need_loaded_builtins: Vec<BuiltInKind> =
         plan.usage.loaded_builtins.keys().copied().collect();
-    if plan.wave_lowering.is_emulate_wave64() {
+    if plan.wave_lowering.remaps_invocation_ids() {
         if plan
             .usage
             .loaded_builtins

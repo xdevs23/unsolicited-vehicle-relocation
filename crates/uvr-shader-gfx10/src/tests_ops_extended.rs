@@ -196,7 +196,7 @@ fn lifts_mimg_gather4_sample_dref_grad_bias_and_const_offset_without_dropping_se
 }
 
 #[test]
-fn lifts_genuine_32bit_mubuf_atomics_and_rejects_64bit_or_global_atomics() {
+fn lifts_genuine_32bit_mubuf_atomics_and_rejects_64bit_atomics() {
     let bytecode: &[u8] = &[
         0x00, 0x50, 0xc8, 0xe0, 0x00, 0x04, 0x00, 0x80, 0x00, 0x10, 0xdc, 0xe0, 0x00, 0x05, 0x00,
         0x80, 0x00, 0x50, 0xc4, 0xe0, 0x00, 0x02, 0x00, 0x80, 0x00, 0x50, 0xd0, 0xe0, 0x00, 0x04,
@@ -258,14 +258,6 @@ fn lifts_genuine_32bit_mubuf_atomics_and_rejects_64bit_or_global_atomics() {
     assert!(matches!(
         try_lift_program(ShaderStage::Compute, atomic64, Vec::new()),
         Err(ShaderError::UnsupportedInstruction { opcode: 0x57, .. })
-    ));
-
-    let global_atomic: &[u8] = &[
-        0x00, 0x80, 0xc9, 0xdc, 0x00, 0x02, 0x7d, 0x00, 0x00, 0x00, 0x81, 0xbf,
-    ];
-    assert!(matches!(
-        try_lift_program(ShaderStage::Compute, global_atomic, Vec::new()),
-        Err(ShaderError::UnsupportedInstruction { opcode: 0x32, .. })
     ));
 }
 

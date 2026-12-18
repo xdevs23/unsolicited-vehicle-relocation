@@ -160,6 +160,27 @@ fn build_atomic_loop_body() -> Vec<uvr_shader_core::IrInst> {
             },
         ),
         val(
+            13,
+            u32_t,
+            IrOp::BufferAtomic {
+                op: AtomicOp::FMax,
+                binding_index: 0,
+                byte_offset: ValueId(0),
+                value: ValueId(2),
+                predicate: None,
+            },
+        ),
+        val(
+            14,
+            u32_t,
+            IrOp::SharedAtomic {
+                op: AtomicOp::FMin,
+                byte_offset: ValueId(0),
+                value: ValueId(2),
+                predicate: None,
+            },
+        ),
+        val(
             9,
             u32_t,
             IrOp::SharedAtomic {

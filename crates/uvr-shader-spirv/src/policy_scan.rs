@@ -27,10 +27,26 @@ pub struct ImageCapabilityUsage {
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum CrossHalfUsage {
+    #[default]
+    None,
+    ActiveLanes,
+    LaneIndex,
+}
+
+impl CrossHalfUsage {
+    fn note(&mut self, observed: Self) {
+        if *self == Self::None || observed == Self::LaneIndex {
+            *self = observed;
+        }
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct SubgroupUsage {
     pub full_ops: bool,
     pub quad_ops: bool,
-    pub cross_half_wave64: bool,
+    pub cross_half: CrossHalfUsage,
 }
 
 #[derive(Debug, Default)]
@@ -81,7 +97,12 @@ pub(crate) fn require_val_type(
     })
 }
 
-fn scan_subgroup_op(usage: &mut ModuleUsage, sub_op: SubgroupOp, arg_count: usize) {
+fn scan_subgroup_op(
+    ctx: &ScanCtx<'_>,
+    usage: &mut ModuleUsage,
+    sub_op: SubgroupOp,
+    args: &[ValueId],
+) {
     match sub_op {
         SubgroupOp::QuadSwapX
         | SubgroupOp::QuadSwapY
@@ -100,7 +121,16 @@ fn scan_subgroup_op(usage: &mut ModuleUsage, sub_op: SubgroupOp, arg_count: usiz
         }
         SubgroupOp::Broadcast => {
             usage.subgroup_usage.full_ops = true;
-            usage.subgroup_usage.cross_half_wave64 = true;
+            let below_w32 = args
+                .get(1)
+                .and_then(|&lane| const_uint_value(ctx.const_ints, lane))
+                .is_some_and(|lane| lane < u64::from(WAVE32_LANES));
+            let kind = if below_w32 {
+                CrossHalfUsage::ActiveLanes
+            } else {
+                CrossHalfUsage::LaneIndex
+            };
+            usage.subgroup_usage.cross_half.note(kind);
             usage
                 .subgroup_ops
                 .insert(SubgroupOperationFlags::BASIC | SubgroupOperationFlags::BALLOT);
@@ -110,20 +140,26 @@ fn scan_subgroup_op(usage: &mut ModuleUsage, sub_op: SubgroupOp, arg_count: usiz
             usage
                 .subgroup_ops
                 .insert(SubgroupOperationFlags::BASIC | SubgroupOperationFlags::BALLOT);
-            if arg_count >= 2 {
+            if args.len() >= 2 {
                 usage.subgroup_ops.insert(SubgroupOperationFlags::SHUFFLE);
             }
         }
         SubgroupOp::Shuffle => {
             usage.subgroup_usage.full_ops = true;
-            usage.subgroup_usage.cross_half_wave64 = true;
+            usage
+                .subgroup_usage
+                .cross_half
+                .note(CrossHalfUsage::LaneIndex);
             usage
                 .subgroup_ops
                 .insert(SubgroupOperationFlags::BASIC | SubgroupOperationFlags::SHUFFLE);
         }
         SubgroupOp::Any | SubgroupOp::All => {
             usage.subgroup_usage.full_ops = true;
-            usage.subgroup_usage.cross_half_wave64 = true;
+            usage
+                .subgroup_usage
+                .cross_half
+                .note(CrossHalfUsage::ActiveLanes);
             usage
                 .subgroup_ops
                 .insert(SubgroupOperationFlags::BASIC | SubgroupOperationFlags::VOTE);
@@ -135,17 +171,18 @@ fn scan_subgroup_op(usage: &mut ModuleUsage, sub_op: SubgroupOp, arg_count: usiz
     }
 }
 
+fn const_uint_value(const_ints: &BTreeMap<ValueId, (ScalarType, u64)>, id: ValueId) -> Option<u64> {
+    let &(scalar, bits) = const_ints.get(&id)?;
+    match scalar {
+        ScalarType::U16 | ScalarType::I16 => Some(bits & 0xFFFF),
+        ScalarType::U32 | ScalarType::I32 => Some(bits & 0xFFFF_FFFF),
+        ScalarType::U64 | ScalarType::I64 => Some(bits),
+        _ => None,
+    }
+}
+
 fn is_const_at_least_w32(const_ints: &BTreeMap<ValueId, (ScalarType, u64)>, id: ValueId) -> bool {
-    let Some(&(scalar, bits)) = const_ints.get(&id) else {
-        return false;
-    };
-    let val = match scalar {
-        ScalarType::U16 | ScalarType::I16 => bits & 0xFFFF,
-        ScalarType::U32 | ScalarType::I32 => bits & 0xFFFF_FFFF,
-        ScalarType::U64 | ScalarType::I64 => bits,
-        _ => return false,
-    };
-    val >= u64::from(WAVE32_LANES)
+    const_uint_value(const_ints, id).is_some_and(|val| val >= u64::from(WAVE32_LANES))
 }
 
 pub(crate) struct ScanCtx<'a> {
@@ -167,12 +204,15 @@ fn scan_op(
         return Ok(());
     }
     match op {
-        IrOp::Subgroup { op: sub_op, args } => scan_subgroup_op(usage, *sub_op, args.len()),
+        IrOp::Subgroup { op: sub_op, args } => scan_subgroup_op(ctx, usage, *sub_op, args),
         IrOp::Compare { lhs, rhs, .. } => {
             if (ctx.lane_ids.contains(lhs) && is_const_at_least_w32(ctx.const_ints, *rhs))
                 || (ctx.lane_ids.contains(rhs) && is_const_at_least_w32(ctx.const_ints, *lhs))
             {
-                usage.subgroup_usage.cross_half_wave64 = true;
+                usage
+                    .subgroup_usage
+                    .cross_half
+                    .note(CrossHalfUsage::ActiveLanes);
             }
         }
         IrOp::BufferLoad { binding_index, .. } => {

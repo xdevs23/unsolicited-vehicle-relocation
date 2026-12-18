@@ -9,9 +9,9 @@ use crate::cfg::build_cfg;
 use crate::decoder::decode_program;
 use crate::lift::lift_module;
 use crate::opcodes::{
-    SOP1_OP_AND_SAVEEXEC_B32, SOP1_OP_AND_SAVEEXEC_B64, SOP1_OP_MOV_B32, SOP1_OP_MOV_B64,
-    SOP2_OP_AND_B32, SOPP_OP_ENDPGM, VOP3_MBCNT_HI_U32_B32, VOP3_MBCNT_LO_U32_B32,
-    VOP3_READLANE_B32, VOP3_WRITELANE_B32,
+    SOP1_OP_AND_SAVEEXEC_B32, SOP1_OP_AND_SAVEEXEC_B64, SOP1_OP_ANDN1_WREXEC_B64,
+    SOP1_OP_ANDN2_WREXEC_B64, SOP1_OP_MOV_B32, SOP1_OP_MOV_B64, SOP2_OP_AND_B32, SOPP_OP_ENDPGM,
+    VOP3_MBCNT_HI_U32_B32, VOP3_MBCNT_LO_U32_B32, VOP3_READLANE_B32, VOP3_WRITELANE_B32,
 };
 use crate::register;
 use crate::tests_exec_waterfall::{sop1, sop2, sopp};
@@ -162,6 +162,27 @@ fn detects_wave64_isa_markers_and_preserves_plain_wave32() {
             module.wave_size, expected,
             "lifted IrModule.wave_size mismatch for {name}"
         );
+    }
+}
+
+#[test]
+fn wrexec_b64_with_plain_sgprs_upgrades_wave32_to_wave64() {
+    for op in [SOP1_OP_ANDN1_WREXEC_B64, SOP1_OP_ANDN2_WREXEC_B64] {
+        let words = vec![sop1(op, 4, 6), sopp(SOPP_OP_ENDPGM, 0)];
+        let bytes = words_to_bytes(&words);
+        let prog = match decode_program(&bytes, WaveSize::Wave32) {
+            Ok(p) => p,
+            Err(err) => panic!("op {op:#04x}: decode failed: {err}"),
+        };
+        assert_eq!(
+            detect_effective_wave_size(&prog, WaveSize::Wave32),
+            WaveSize::Wave64
+        );
+        let module = match lift_via_registry(&words, WaveSize::Wave32) {
+            Ok(m) => m,
+            Err(err) => panic!("op {op:#04x}: lift failed: {err}"),
+        };
+        assert_eq!(module.wave_size, WaveSize::Wave64);
     }
 }
 

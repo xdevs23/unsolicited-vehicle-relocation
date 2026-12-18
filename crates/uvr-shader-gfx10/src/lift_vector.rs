@@ -10,6 +10,7 @@ use uvr_shader_core::{
 use crate::lift::LiftContext;
 use crate::lift_vop_ext::eval_vopc_class;
 use crate::lift_vop3::lift_vop_special;
+use crate::lift_vop3_ops::lift_vop3_ops;
 use crate::opcodes::{
     VOP_ADD_CO_CI_U32, VOP_ADD_F16, VOP_ADD_F32, VOP_ADD_NC_U32, VOP_AND_B32, VOP_ASHRREV_I32,
     VOP_BFREV_B32, VOP_CEIL_F16, VOP_CEIL_F32, VOP_COS_F16, VOP_COS_F32, VOP_EXP_F16, VOP_EXP_F32,
@@ -37,7 +38,11 @@ pub struct VopArgs {
     pub modifiers: Vop3Modifiers,
 }
 
-fn emit_ballot_masked(ctx: &mut LiftContext<'_>, block: BlockId, cond: ValueId) -> ValueId {
+pub(crate) fn emit_ballot_masked(
+    ctx: &mut LiftContext<'_>,
+    block: BlockId,
+    cond: ValueId,
+) -> ValueId {
     let mask_scalar = ctx.ssa.lane_mask_scalar();
     let raw = ctx.ssa.emit(
         block,
@@ -475,6 +480,9 @@ pub fn lift_vop(
     }
     if let Some((scalar, uop, scale_turns)) = classify_vop_unary(args.op) {
         lift_vop_unary(ctx, block, args, scalar, uop, scale_turns);
+        return Ok(());
+    }
+    if lift_vop3_ops(ctx, block, args) {
         return Ok(());
     }
     lift_vop_special(ctx, block, args, pc)

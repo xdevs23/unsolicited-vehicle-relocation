@@ -20,9 +20,7 @@ use crate::lift_sopk::lift_sopk;
 use crate::lift_vector::{VopArgs, lift_vop};
 use crate::lift_vop3p::{Vop3pArgs, lift_vop3p};
 use crate::opcodes::{
-    SOP1_OP_AND_SAVEEXEC_B32, SOP1_OP_AND_SAVEEXEC_B64, SOP1_OP_SWAPPC_B64,
-    SOP1_OP_XNOR_SAVEEXEC_B32, SOP1_OP_XNOR_SAVEEXEC_B64, SOPP_OP_BRANCH, VOP_SWAP_B32, VOP2_BASE,
-    vopc_writes_exec,
+    SOP1_OP_SWAPPC_B64, SOPP_OP_BRANCH, VOP_SWAP_B32, VOP2_BASE, sop1_writes_exec, vopc_writes_exec,
 };
 use crate::operand::{ScalarDst, SrcOperand};
 use crate::ssa::{RegKey, SsaBuilder};
@@ -41,11 +39,7 @@ fn is_exec_dst(dst: ScalarDst) -> bool {
 
 fn program_writes_exec(program: &DecodedProgram) -> bool {
     program.instructions.iter().any(|inst| match &inst.kind {
-        Gfx10InstKind::Sop1 { op, sdst, .. } => {
-            is_exec_dst(*sdst)
-                || (SOP1_OP_AND_SAVEEXEC_B64..=SOP1_OP_XNOR_SAVEEXEC_B64).contains(op)
-                || (SOP1_OP_AND_SAVEEXEC_B32..=SOP1_OP_XNOR_SAVEEXEC_B32).contains(op)
-        }
+        Gfx10InstKind::Sop1 { op, sdst, .. } => is_exec_dst(*sdst) || sop1_writes_exec(*op),
         Gfx10InstKind::Sop2 { sdst, .. }
         | Gfx10InstKind::Sopk { sdst, .. }
         | Gfx10InstKind::Smem { sdata: sdst, .. } => is_exec_dst(*sdst),

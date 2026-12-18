@@ -247,6 +247,75 @@ pub fn lift_mimg_atomic(
     Ok(())
 }
 
+const fn classify_flat_atomic32(op: u8) -> Option<AtomicOp> {
+    match op {
+        0x30 => Some(AtomicOp::Exchange),
+        0x32 => Some(AtomicOp::Add),
+        0x33 => Some(AtomicOp::Sub),
+        0x35 => Some(AtomicOp::SMin),
+        0x36 => Some(AtomicOp::UMin),
+        0x37 => Some(AtomicOp::SMax),
+        0x38 => Some(AtomicOp::UMax),
+        0x39 => Some(AtomicOp::And),
+        0x3A => Some(AtomicOp::Or),
+        0x3B => Some(AtomicOp::Xor),
+        0x3C => Some(AtomicOp::IncWrap),
+        0x3D => Some(AtomicOp::DecWrap),
+        0x3F => Some(AtomicOp::FMin),
+        0x40 => Some(AtomicOp::FMax),
+        _ => None,
+    }
+}
+
+pub fn lift_flat_atomic(
+    ctx: &mut LiftContext<'_>,
+    block: BlockId,
+    args: &FlatArgs,
+    byte_offset: ValueId,
+    pc: usize,
+) -> Result<(), ShaderError> {
+    let predicate = ctx.active_lane_predicate(block);
+    let old = if args.op == 0x31 {
+        let comparator = ctx
+            .ssa
+            .read_reg(RegKey::Vgpr(args.data.wrapping_add(1)), block);
+        let value = ctx.ssa.read_reg(RegKey::Vgpr(args.data), block);
+        ctx.ssa.emit(
+            block,
+            IrType::Scalar(ScalarType::U32),
+            IrOp::BufferAtomicCompareExchange {
+                binding_index: 0,
+                byte_offset,
+                comparator,
+                value,
+                predicate,
+            },
+        )
+    } else if let Some(atomic_op) = classify_flat_atomic32(args.op) {
+        let value = ctx.ssa.read_reg(RegKey::Vgpr(args.data), block);
+        ctx.ssa.emit(
+            block,
+            IrType::Scalar(ScalarType::U32),
+            IrOp::BufferAtomic {
+                op: atomic_op,
+                binding_index: 0,
+                byte_offset,
+                value,
+                predicate,
+            },
+        )
+    } else {
+        return Err(ShaderError::UnsupportedInstruction {
+            opcode: u32::from(args.op),
+            offset: pc,
+        });
+    };
+    if args.glc {
+        ctx.write_vgpr(block, args.vdst, old);
+    }
+    Ok(())
+}
+
 pub fn lift_ds_or_flat(
     ctx: &mut LiftContext<'_>,
     block: BlockId,
@@ -283,6 +352,7 @@ pub fn lift_ds_or_flat(
             addr,
             data,
             offset,
+            glc,
             ..
         } => lift_flat(
             ctx,
@@ -293,6 +363,7 @@ pub fn lift_ds_or_flat(
                 addr,
                 data,
                 offset,
+                glc,
             },
             pc,
         ),

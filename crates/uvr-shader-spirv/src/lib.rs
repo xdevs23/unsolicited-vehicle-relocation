@@ -6,6 +6,7 @@ mod dual_analysis;
 mod emit_alu;
 mod emit_alu_bits;
 mod emit_atomic;
+mod emit_atomic_float;
 mod emit_cast;
 mod emit_cast_pack;
 mod emit_cfg;
@@ -47,6 +48,8 @@ mod tests_image_validation;
 mod tests_storage_image;
 #[cfg(test)]
 mod tests_wave64_emulation;
+#[cfg(test)]
+mod tests_wave64_narrowing;
 
 use uvr_registry_core::LayerStore;
 use uvr_shader_core::{

@@ -145,6 +145,8 @@ pub enum AtomicOp {
     Xor,
     IncWrap,
     DecWrap,
+    FMin,
+    FMax,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

@@ -4,8 +4,11 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use uvr_shader_core::{AtomicOp, BlockId, IrBlock, IrModule, IrOp};
 
-const fn atomic_uses_cas_loop(op: AtomicOp) -> bool {
-    matches!(op, AtomicOp::CSub | AtomicOp::IncWrap | AtomicOp::DecWrap)
+pub(crate) const fn atomic_uses_cas_loop(op: AtomicOp) -> bool {
+    matches!(
+        op,
+        AtomicOp::CSub | AtomicOp::IncWrap | AtomicOp::DecWrap | AtomicOp::FMin | AtomicOp::FMax
+    )
 }
 
 pub fn block_splits_inline(block: &IrBlock, use_demote_ext: bool) -> bool {

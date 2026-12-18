@@ -80,12 +80,10 @@ impl LiftContext<'_> {
         }
     }
 
-    pub fn read_pair_u64(&mut self, block: BlockId, lo: RegKey, hi: RegKey) -> ValueId {
-        let lo32 = self.ssa.read_reg(lo, block);
-        let hi32 = self.ssa.read_reg(hi, block);
+    pub fn concat_u64(&mut self, block: BlockId, lo: ValueId, hi: ValueId) -> ValueId {
         let u64_ty = IrType::Scalar(ScalarType::U64);
-        let lo64 = self.ssa.emit(block, u64_ty, IrOp::Convert { value: lo32 });
-        let hi64 = self.ssa.emit(block, u64_ty, IrOp::Convert { value: hi32 });
+        let lo64 = self.ssa.emit(block, u64_ty, IrOp::Convert { value: lo });
+        let hi64 = self.ssa.emit(block, u64_ty, IrOp::Convert { value: hi });
         let sh32 = self.ssa.emit_const(block, ScalarType::U64, 32);
         let hi_shifted = self.ssa.emit(
             block,
@@ -105,6 +103,12 @@ impl LiftContext<'_> {
                 rhs: hi_shifted,
             },
         )
+    }
+
+    pub fn read_pair_u64(&mut self, block: BlockId, lo: RegKey, hi: RegKey) -> ValueId {
+        let lo32 = self.ssa.read_reg(lo, block);
+        let hi32 = self.ssa.read_reg(hi, block);
+        self.concat_u64(block, lo32, hi32)
     }
 
     pub fn split_u64(&mut self, block: BlockId, value: ValueId) -> (ValueId, ValueId) {

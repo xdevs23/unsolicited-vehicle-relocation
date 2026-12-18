@@ -6,7 +6,7 @@ use uvr_shader_core::{
     WaveSize,
 };
 
-use crate::policy_scan::{ModuleUsage, scan_module};
+use crate::policy_scan::{CrossHalfUsage, ModuleUsage, scan_module};
 use crate::types::{WAVE32_LANES, WAVE64_LANES};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -20,12 +20,21 @@ pub enum WaveLowering {
     AnySubgroup,
     RequireNative(u32),
     EmulateWave64OnWave32(EmulateWorkgroupLayout),
+    NarrowWave64ToWave32,
 }
 
 impl WaveLowering {
     #[must_use]
     pub const fn is_emulate_wave64(self) -> bool {
         matches!(self, Self::EmulateWave64OnWave32(_))
+    }
+
+    #[must_use]
+    pub const fn remaps_invocation_ids(self) -> bool {
+        matches!(
+            self,
+            Self::EmulateWave64OnWave32(_) | Self::NarrowWave64ToWave32
+        )
     }
 }
 
@@ -90,6 +99,14 @@ struct WavePlan {
     local_size: [u32; 3],
 }
 
+fn workgroup_thread_count(workgroup_size: [u32; 3]) -> Option<u32> {
+    let [wg_x, wg_y, wg_z] = workgroup_size;
+    if wg_x == 0 || wg_y == 0 || wg_z == 0 {
+        return None;
+    }
+    wg_x.checked_mul(wg_y)?.checked_mul(wg_z)
+}
+
 fn compute_emulate_layout(workgroup_size: [u32; 3]) -> Option<(EmulateWorkgroupLayout, [u32; 3])> {
     let [wg_x, wg_y, wg_z] = workgroup_size;
     let divisor = WAVE64_LANES / WAVE32_LANES;
@@ -99,17 +116,71 @@ fn compute_emulate_layout(workgroup_size: [u32; 3]) -> Option<(EmulateWorkgroupL
             [wg_x / divisor, wg_y.max(1), wg_z.max(1)],
         ));
     }
-    if wg_x == 0 || wg_y == 0 || wg_z == 0 {
-        return None;
-    }
-    let total = wg_x.checked_mul(wg_y)?.checked_mul(wg_z)?;
-    if total > 0 && total.is_multiple_of(WAVE64_LANES) {
+    let total = workgroup_thread_count(workgroup_size)?;
+    if total.is_multiple_of(WAVE64_LANES) {
         return Some((
             EmulateWorkgroupLayout::Linearized3D,
             [total / divisor, 1, 1],
         ));
     }
     None
+}
+
+fn resolve_wave64_narrowing(
+    module: &IrModule,
+    target: &LoweringTarget,
+    usage: &ModuleUsage,
+    min_sub: u32,
+    max_sub: u32,
+    can_require_size: bool,
+) -> Option<WavePlan> {
+    if module.stage != ShaderStage::Compute
+        || usage.subgroup_usage.cross_half == CrossHalfUsage::LaneIndex
+        || min_sub > WAVE32_LANES
+        || WAVE32_LANES > max_sub
+        || !target.subgroup_operations.contains(usage.subgroup_ops)
+    {
+        return None;
+    }
+    let threads = workgroup_thread_count(module.workgroup_size)?;
+    if threads > WAVE32_LANES {
+        return None;
+    }
+    if threads <= min_sub {
+        return Some(WavePlan {
+            lowering: WaveLowering::RequireNative(min_sub),
+            required_subgroup_size: None,
+            require_full_subgroups: false,
+            workgroup_x_divisor: 1,
+            local_size: module.workgroup_size,
+        });
+    }
+    if !can_require_size {
+        return None;
+    }
+    let [_, wg_y, wg_z] = module.workgroup_size;
+    let is_1d = wg_y == 1 && wg_z == 1;
+    let local_size = if is_1d {
+        module.workgroup_size
+    } else {
+        [threads, 1, 1]
+    };
+    let lowering = if is_1d {
+        WaveLowering::RequireNative(WAVE32_LANES)
+    } else {
+        WaveLowering::NarrowWave64ToWave32
+    };
+    let require_full_subgroups = target
+        .subgroup_controls
+        .contains(SubgroupControlFlags::COMPUTE_FULL_SUBGROUPS)
+        && local_size[0].is_multiple_of(WAVE32_LANES);
+    Some(WavePlan {
+        lowering,
+        required_subgroup_size: Some(WAVE32_LANES),
+        require_full_subgroups,
+        workgroup_x_divisor: 1,
+        local_size,
+    })
 }
 
 fn resolve_wave64_fallback(
@@ -153,8 +224,14 @@ fn resolve_wave64_fallback(
         });
     }
 
+    if let Some(plan) =
+        resolve_wave64_narrowing(module, target, usage, min_sub, max_sub, can_require_size)
+    {
+        return Some(plan);
+    }
+
     if stage != ShaderStage::Compute
-        && !usage.subgroup_usage.cross_half_wave64
+        && usage.subgroup_usage.cross_half != CrossHalfUsage::LaneIndex
         && min_sub <= WAVE32_LANES
         && WAVE32_LANES <= max_sub
         && (min_sub == max_sub || can_require_size || target.subgroup_size == WAVE32_LANES)

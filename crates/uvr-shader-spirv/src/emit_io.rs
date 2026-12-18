@@ -127,6 +127,94 @@ impl Emitter<'_> {
             .map_err(|_| self.err(EmissionErrorKind::BuilderFailed))
     }
 
+    fn load_hw_local_id_x(&mut self) -> Result<Word, ShaderError> {
+        let u32_ty = self.types.scalar_ty(&mut self.builder, ScalarType::U32);
+        let lid = self.load_hw_local_id_vec()?;
+        self.builder
+            .composite_extract(u32_ty, None, lid, [0])
+            .map_err(|_| self.err(EmissionErrorKind::BuilderFailed))
+    }
+
+    fn emit_narrowed_local_coords(&mut self) -> Result<(Word, Word, Word), ShaderError> {
+        let wg_x = self
+            .types
+            .const_u32(&mut self.builder, self.module.workgroup_size[0].max(1));
+        let wg_y = self
+            .types
+            .const_u32(&mut self.builder, self.module.workgroup_size[1].max(1));
+        let flat = self.load_hw_local_id_x()?;
+        self.decompose_linear_coord(flat, wg_x, wg_y)
+    }
+
+    fn emit_narrowed_local_id(&mut self) -> Result<EmittedValue, ShaderError> {
+        let vec3_u32 = self
+            .types
+            .vector_ty(&mut self.builder, 3, ScalarType::U32)?;
+        let (x, y, z) = self.emit_narrowed_local_coords()?;
+        let id = self
+            .builder
+            .composite_construct(vec3_u32, None, [x, y, z])
+            .map_err(|_| self.err(EmissionErrorKind::BuilderFailed))?;
+        Ok(EmittedValue::Single(id))
+    }
+
+    fn emit_narrowed_global_id(&mut self) -> Result<EmittedValue, ShaderError> {
+        let u32_ty = self.types.scalar_ty(&mut self.builder, ScalarType::U32);
+        let vec3_u32 = self
+            .types
+            .vector_ty(&mut self.builder, 3, ScalarType::U32)?;
+        let (x, y, z) = self.emit_narrowed_local_coords()?;
+        let (bx, by, bz) = self.load_workgroup_origin()?;
+        let gx = self
+            .builder
+            .i_add(u32_ty, None, bx, x)
+            .map_err(|_| self.err(EmissionErrorKind::BuilderFailed))?;
+        let gy = self
+            .builder
+            .i_add(u32_ty, None, by, y)
+            .map_err(|_| self.err(EmissionErrorKind::BuilderFailed))?;
+        let gz = self
+            .builder
+            .i_add(u32_ty, None, bz, z)
+            .map_err(|_| self.err(EmissionErrorKind::BuilderFailed))?;
+        let id = self
+            .builder
+            .composite_construct(vec3_u32, None, [gx, gy, gz])
+            .map_err(|_| self.err(EmissionErrorKind::BuilderFailed))?;
+        Ok(EmittedValue::Single(id))
+    }
+
+    fn load_workgroup_origin(&mut self) -> Result<(Word, Word, Word), ShaderError> {
+        let u32_ty = self.types.scalar_ty(&mut self.builder, ScalarType::U32);
+        let vec3_u32 = self
+            .types
+            .vector_ty(&mut self.builder, 3, ScalarType::U32)?;
+        let Some(&(wg_var, _)) = self
+            .resources
+            .loaded_builtins
+            .get(&BuiltInKind::WorkgroupId)
+        else {
+            return Err(self.err(EmissionErrorKind::UnsupportedOperation));
+        };
+        let wg = self
+            .builder
+            .load(vec3_u32, None, wg_var, None, [])
+            .map_err(|_| self.err(EmissionErrorKind::BuilderFailed))?;
+        let mut origin = [0; 3];
+        for ((axis, slot), dim) in (0u32..3).zip(&mut origin).zip(self.module.workgroup_size) {
+            let wg_axis = self
+                .builder
+                .composite_extract(u32_ty, None, wg, [axis])
+                .map_err(|_| self.err(EmissionErrorKind::BuilderFailed))?;
+            let size = self.types.const_u32(&mut self.builder, dim.max(1));
+            *slot = self
+                .builder
+                .i_mul(u32_ty, None, wg_axis, size)
+                .map_err(|_| self.err(EmissionErrorKind::BuilderFailed))?;
+        }
+        Ok((origin[0], origin[1], origin[2]))
+    }
+
     fn emit_emulated_local_id_components(
         &mut self,
         layout: EmulateWorkgroupLayout,
@@ -203,55 +291,11 @@ impl Emitter<'_> {
         &mut self,
         layout: EmulateWorkgroupLayout,
     ) -> Result<EmittedValue, ShaderError> {
-        let u32_ty = self.types.scalar_ty(&mut self.builder, ScalarType::U32);
         let vec3_u32 = self
             .types
             .vector_ty(&mut self.builder, 3, ScalarType::U32)?;
         let c = self.emit_emulated_local_id_components(layout)?;
-        let Some(&(wg_var, _)) = self
-            .resources
-            .loaded_builtins
-            .get(&BuiltInKind::WorkgroupId)
-        else {
-            return Err(self.err(EmissionErrorKind::UnsupportedOperation));
-        };
-        let wg = self
-            .builder
-            .load(vec3_u32, None, wg_var, None, [])
-            .map_err(|_| self.err(EmissionErrorKind::BuilderFailed))?;
-        let wx = self
-            .builder
-            .composite_extract(u32_ty, None, wg, [0])
-            .map_err(|_| self.err(EmissionErrorKind::BuilderFailed))?;
-        let wy = self
-            .builder
-            .composite_extract(u32_ty, None, wg, [1])
-            .map_err(|_| self.err(EmissionErrorKind::BuilderFailed))?;
-        let wz = self
-            .builder
-            .composite_extract(u32_ty, None, wg, [2])
-            .map_err(|_| self.err(EmissionErrorKind::BuilderFailed))?;
-        let sx = self
-            .types
-            .const_u32(&mut self.builder, self.module.workgroup_size[0].max(1));
-        let sy = self
-            .types
-            .const_u32(&mut self.builder, self.module.workgroup_size[1].max(1));
-        let sz = self
-            .types
-            .const_u32(&mut self.builder, self.module.workgroup_size[2].max(1));
-        let bx = self
-            .builder
-            .i_mul(u32_ty, None, wx, sx)
-            .map_err(|_| self.err(EmissionErrorKind::BuilderFailed))?;
-        let by = self
-            .builder
-            .i_mul(u32_ty, None, wy, sy)
-            .map_err(|_| self.err(EmissionErrorKind::BuilderFailed))?;
-        let bz = self
-            .builder
-            .i_mul(u32_ty, None, wz, sz)
-            .map_err(|_| self.err(EmissionErrorKind::BuilderFailed))?;
+        let (bx, by, bz) = self.load_workgroup_origin()?;
         let global_x = self.add_global_axis_pair(bx, c.x_lo, c.x_hi)?;
         let global_y = self.add_global_axis_pair(by, c.y_lo, c.y_hi)?;
         let global_z = self.add_global_axis_pair(bz, c.z_lo, c.z_hi)?;
@@ -272,12 +316,8 @@ impl Emitter<'_> {
     ) -> Result<EmittedValue, ShaderError> {
         let u32_ty = self.types.scalar_ty(&mut self.builder, ScalarType::U32);
         if layout == EmulateWorkgroupLayout::Linearized3D {
-            let lid = self.load_hw_local_id_vec()?;
-            let lx = self
-                .builder
-                .composite_extract(u32_ty, None, lid, [0])
-                .map_err(|_| self.err(EmissionErrorKind::BuilderFailed))?;
-            let (lo, hi) = self.emit_emulated_lane_pair_from_x(lx)?;
+            let flat = self.load_hw_local_id_x()?;
+            let (lo, hi) = self.emit_emulated_lane_pair_from_x(flat)?;
             return Ok(EmittedValue::Dual { lo, hi });
         }
         let c = self.emit_emulated_local_id_components(layout)?;
@@ -319,43 +359,58 @@ impl Emitter<'_> {
         kind: BuiltInKind,
         result_type: IrType,
     ) -> Result<EmittedValue, ShaderError> {
-        if let WaveLowering::EmulateWave64OnWave32(layout) = self.plan.wave_lowering {
-            let u32_ty = self.types.scalar_ty(&mut self.builder, ScalarType::U32);
-            let vec3_u32 = self
-                .types
-                .vector_ty(&mut self.builder, 3, ScalarType::U32)?;
-            match kind {
-                BuiltInKind::LocalInvocationId => {
-                    let c = self.emit_emulated_local_id_components(layout)?;
-                    let lo = self
-                        .builder
-                        .composite_construct(vec3_u32, None, [c.x_lo, c.y_lo, c.z_lo])
-                        .map_err(|_| self.err(EmissionErrorKind::BuilderFailed))?;
-                    let hi = self
-                        .builder
-                        .composite_construct(vec3_u32, None, [c.x_hi, c.y_hi, c.z_hi])
-                        .map_err(|_| self.err(EmissionErrorKind::BuilderFailed))?;
-                    return Ok(EmittedValue::Dual { lo, hi });
+        match self.plan.wave_lowering {
+            WaveLowering::EmulateWave64OnWave32(layout) => {
+                let u32_ty = self.types.scalar_ty(&mut self.builder, ScalarType::U32);
+                let vec3_u32 = self
+                    .types
+                    .vector_ty(&mut self.builder, 3, ScalarType::U32)?;
+                match kind {
+                    BuiltInKind::LocalInvocationId => {
+                        let c = self.emit_emulated_local_id_components(layout)?;
+                        let lo = self
+                            .builder
+                            .composite_construct(vec3_u32, None, [c.x_lo, c.y_lo, c.z_lo])
+                            .map_err(|_| self.err(EmissionErrorKind::BuilderFailed))?;
+                        let hi = self
+                            .builder
+                            .composite_construct(vec3_u32, None, [c.x_hi, c.y_hi, c.z_hi])
+                            .map_err(|_| self.err(EmissionErrorKind::BuilderFailed))?;
+                        return Ok(EmittedValue::Dual { lo, hi });
+                    }
+                    BuiltInKind::GlobalInvocationId => {
+                        return self.emit_emulated_global_id(layout);
+                    }
+                    BuiltInKind::LocalInvocationIndex => {
+                        return self.emit_emulated_local_index(layout);
+                    }
+                    BuiltInKind::SubgroupLocalInvocationId => {
+                        let Some(&(var, _)) = self.resources.loaded_builtins.get(&kind) else {
+                            return Err(self.err(EmissionErrorKind::UnsupportedOperation));
+                        };
+                        let lo = self
+                            .builder
+                            .load(u32_ty, None, var, None, [])
+                            .map_err(|_| self.err(EmissionErrorKind::BuilderFailed))?;
+                        let w32_lanes = self.types.const_u32(&mut self.builder, WAVE32_LANES);
+                        let hi = self
+                            .builder
+                            .i_add(u32_ty, None, lo, w32_lanes)
+                            .map_err(|_| self.err(EmissionErrorKind::BuilderFailed))?;
+                        return Ok(EmittedValue::Dual { lo, hi });
+                    }
+                    _ => {}
                 }
-                BuiltInKind::GlobalInvocationId => return self.emit_emulated_global_id(layout),
-                BuiltInKind::LocalInvocationIndex => return self.emit_emulated_local_index(layout),
-                BuiltInKind::SubgroupLocalInvocationId => {
-                    let Some(&(var, _)) = self.resources.loaded_builtins.get(&kind) else {
-                        return Err(self.err(EmissionErrorKind::UnsupportedOperation));
-                    };
-                    let lo = self
-                        .builder
-                        .load(u32_ty, None, var, None, [])
-                        .map_err(|_| self.err(EmissionErrorKind::BuilderFailed))?;
-                    let w32_lanes = self.types.const_u32(&mut self.builder, WAVE32_LANES);
-                    let hi = self
-                        .builder
-                        .i_add(u32_ty, None, lo, w32_lanes)
-                        .map_err(|_| self.err(EmissionErrorKind::BuilderFailed))?;
-                    return Ok(EmittedValue::Dual { lo, hi });
+            }
+            WaveLowering::NarrowWave64ToWave32 => match kind {
+                BuiltInKind::LocalInvocationId => return self.emit_narrowed_local_id(),
+                BuiltInKind::GlobalInvocationId => return self.emit_narrowed_global_id(),
+                BuiltInKind::LocalInvocationIndex => {
+                    return Ok(EmittedValue::Single(self.load_hw_local_id_x()?));
                 }
                 _ => {}
-            }
+            },
+            _ => {}
         }
         let Some(&(var, var_ir_ty)) = self.resources.loaded_builtins.get(&kind) else {
             return Err(self.err(EmissionErrorKind::UnsupportedOperation));

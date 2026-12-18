@@ -6,6 +6,7 @@ use uvr_shader_core::{
 };
 
 use crate::lift::LiftContext;
+use crate::lift_sop1_wrexec::lift_sop1_wrexec;
 use crate::lift_vop_ext::{emit_bin, emit_cmp, emit_sel};
 use crate::opcodes::{
     SOP1_OP_ABS_I32, SOP1_OP_AND_SAVEEXEC_B32, SOP1_OP_AND_SAVEEXEC_B64, SOP1_OP_BC0_I32_B32,
@@ -404,6 +405,7 @@ pub fn lift_sop1(
     pc: usize,
 ) -> Result<(), ShaderError> {
     if lift_sop1_saveexec(ctx, block, op, sdst, src0)
+        || lift_sop1_wrexec(ctx, block, op, sdst, src0)
         || lift_sop1_bit_op(ctx, block, op, sdst, src0)
     {
         return Ok(());

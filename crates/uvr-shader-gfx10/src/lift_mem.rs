@@ -6,7 +6,10 @@ use uvr_shader_core::{
 
 use crate::descriptor_track::DESCRIPTOR_SLOT_STRIDE_BYTES;
 use crate::lift::LiftContext;
-use crate::lift_atomic::{is_buffer_atomic32_op, lift_ds_atomic, lift_mubuf_atomic};
+use crate::lift_atomic::{
+    is_buffer_atomic32_op, lift_ds_atomic, lift_flat_atomic, lift_mubuf_atomic,
+};
+use crate::lift_ds_permute::lift_ds_bpermute;
 use crate::operand::{SMEM_SOFFSET_NULL, ScalarDst, SrcOperand};
 use crate::ssa::RegKey;
 
@@ -46,6 +49,7 @@ pub struct FlatArgs {
     pub addr: u8,
     pub data: u8,
     pub offset: i32,
+    pub glc: bool,
 }
 
 pub fn add_u32(ctx: &mut LiftContext<'_>, block: BlockId, lhs: ValueId, rhs: ValueId) -> ValueId {
@@ -304,6 +308,7 @@ pub fn lift_flat(
         .emit_const(block, ScalarType::U32, u64::from(imm_bits));
     let base_off = add_u32(ctx, block, vaddr, imm);
     let (is_store, dwords) = match args.op {
+        0x30..=0x40 => return lift_flat_atomic(ctx, block, args, base_off, pc),
         0x0C => (false, 1u8),
         0x0D => (false, 2),
         0x0F => (false, 3),
@@ -355,6 +360,23 @@ pub fn lift_flat(
     Ok(())
 }
 
+fn emit_shared_store(
+    ctx: &mut LiftContext<'_>,
+    block: BlockId,
+    byte_offset: ValueId,
+    value: ValueId,
+    predicate: Option<ValueId>,
+) {
+    ctx.ssa.emit_void(
+        block,
+        IrOp::SharedStore {
+            byte_offset,
+            value,
+            predicate,
+        },
+    );
+}
+
 fn emit_ds_contiguous(
     ctx: &mut LiftContext<'_>,
     block: BlockId,
@@ -373,14 +395,7 @@ fn emit_ds_contiguous(
         let reg = reg_base.wrapping_add(lane);
         if is_store {
             let val = ctx.ssa.read_reg(RegKey::Vgpr(reg), block);
-            ctx.ssa.emit_void(
-                block,
-                IrOp::SharedStore {
-                    byte_offset: off,
-                    value: val,
-                    predicate,
-                },
-            );
+            emit_shared_store(ctx, block, off, val, predicate);
         } else {
             let val = ctx.ssa.emit(
                 block,
@@ -417,6 +432,10 @@ pub fn lift_ds(
     }
     let addr = ctx.ssa.read_reg(RegKey::Vgpr(args.addr), block);
     let combined_off = u32::from(args.offset0) | (u32::from(args.offset1) << 8);
+    if args.op == 0xB3 {
+        lift_ds_bpermute(ctx, block, args, addr, combined_off);
+        return Ok(());
+    }
     if lift_ds_atomic(ctx, block, args, addr, combined_off) {
         return Ok(());
     }
@@ -463,22 +482,8 @@ pub fn lift_ds(
             let v0 = ctx.ssa.read_reg(RegKey::Vgpr(args.data0), block);
             let v1 = ctx.ssa.read_reg(RegKey::Vgpr(args.data1), block);
             let predicate = ctx.active_lane_predicate(block);
-            ctx.ssa.emit_void(
-                block,
-                IrOp::SharedStore {
-                    byte_offset: off0,
-                    value: v0,
-                    predicate,
-                },
-            );
-            ctx.ssa.emit_void(
-                block,
-                IrOp::SharedStore {
-                    byte_offset: off1,
-                    value: v1,
-                    predicate,
-                },
-            );
+            emit_shared_store(ctx, block, off0, v0, predicate);
+            emit_shared_store(ctx, block, off1, v1, predicate);
         }
         _ => {
             return Err(ShaderError::UnsupportedInstruction {
