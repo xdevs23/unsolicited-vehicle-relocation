@@ -180,6 +180,14 @@ pub(crate) fn resolve_subresource_range(
     })
 }
 
+fn default_sampled_aspect(aspect: vk::ImageAspectFlags) -> vk::ImageAspectFlags {
+    if aspect == (vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL) {
+        vk::ImageAspectFlags::DEPTH
+    } else {
+        aspect
+    }
+}
+
 fn resolve_view_format(
     src: &CustomViewSource,
     requested: PixelFormat,
@@ -193,6 +201,37 @@ fn resolve_view_format(
     } else {
         Err(GfxError::UnsupportedImageFormat { format: requested })
     }
+}
+
+fn resolve_sampled_view_format(
+    src: &CustomViewSource,
+    requested: PixelFormat,
+    default_aspect: vk::ImageAspectFlags,
+) -> Result<(vk::Format, vk::ImageAspectFlags), GfxError> {
+    if requested == PixelFormat::Unknown || requested == src.pixel_format {
+        return Ok((src.vk_format, default_aspect));
+    }
+    if src.aspect.contains(vk::ImageAspectFlags::DEPTH) {
+        match (src.pixel_format, requested) {
+            (PixelFormat::D16Unorm | PixelFormat::D16UnormS8Uint, PixelFormat::R16Unorm)
+            | (
+                PixelFormat::D32Float
+                | PixelFormat::D32FloatS8X24Uint
+                | PixelFormat::D24UnormS8Uint,
+                PixelFormat::R32Float,
+            ) => return Ok((src.vk_format, vk::ImageAspectFlags::DEPTH)),
+            (
+                PixelFormat::D24UnormS8Uint
+                | PixelFormat::D32FloatS8X24Uint
+                | PixelFormat::D16UnormS8Uint,
+                PixelFormat::R8Uint,
+            ) if src.aspect.contains(vk::ImageAspectFlags::STENCIL) => {
+                return Ok((src.vk_format, vk::ImageAspectFlags::STENCIL));
+            }
+            _ => {}
+        }
+    }
+    resolve_view_format(src, requested).map(|format| (format, default_aspect))
 }
 
 fn resolve_attachment_format(
@@ -217,12 +256,8 @@ pub(crate) fn plan_custom_sampled_view(
     src: &CustomViewSource,
     spec: ImageViewSpec,
 ) -> Result<Option<ResolvedImageViewKey>, GfxError> {
-    let format = resolve_view_format(src, spec.format)?;
-    let aspect = if src.aspect == (vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL) {
-        vk::ImageAspectFlags::DEPTH
-    } else {
-        src.aspect
-    };
+    let default_aspect = default_sampled_aspect(src.aspect);
+    let (format, aspect) = resolve_sampled_view_format(src, spec.format, default_aspect)?;
     let range = resolve_subresource_range(
         src.handle,
         src.mip_levels,
@@ -238,6 +273,7 @@ pub(crate) fn plan_custom_sampled_view(
     let total_mips = src.mip_levels.max(1);
     let total_layers = src.array_layers.max(1);
     if format == src.vk_format
+        && aspect == default_aspect
         && range.base_mip == 0
         && range.mip_count == total_mips
         && range.base_layer == 0

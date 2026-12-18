@@ -4,7 +4,7 @@ use std::collections::HashSet;
 
 use uvr_gfx_core::{
     BufferCopyOp, BufferImageCopyOp, ClearColorOp, ClearDepthStencilOp, DrawIndexedOp, DrawOp,
-    ImageCopyOp, ImageHandle, MemoryBarrierOp, RecordedGpuOp,
+    ImageCopyOp, ImageHandle, MemoryBarrierOp, RecordedGpuOp, RenderingPassOp,
 };
 use uvr_guest_mem::GuestBuffer;
 
@@ -380,6 +380,50 @@ fn collect_draw_written_images(
     );
 }
 
+fn close_active_pass(active_pass: &mut Option<RenderingPassOp>, gpu_ops: &mut Vec<RecordedGpuOp>) {
+    if active_pass.take().is_some() {
+        gpu_ops.push(RecordedGpuOp::EndRendering);
+    }
+}
+
+fn extract_draw_cmd(op: &RecordedCmdOp) -> Option<(&RecordedDrawState, RecordedGpuOp)> {
+    match op {
+        RecordedCmdOp::Draw {
+            state,
+            vertex_count,
+            instance_count,
+            first_vertex,
+            first_instance,
+        } => Some((
+            state,
+            RecordedGpuOp::Draw(DrawOp {
+                vertex_count: *vertex_count,
+                instance_count: *instance_count,
+                first_vertex: *first_vertex,
+                first_instance: *first_instance,
+            }),
+        )),
+        RecordedCmdOp::DrawIndexed {
+            state,
+            index_count,
+            instance_count,
+            first_index,
+            vertex_offset,
+            first_instance,
+        } => Some((
+            state,
+            RecordedGpuOp::DrawIndexed(DrawIndexedOp {
+                index_count: *index_count,
+                instance_count: *instance_count,
+                first_index: *first_index,
+                vertex_offset: *vertex_offset,
+                first_instance: *first_instance,
+            }),
+        )),
+        _ => None,
+    }
+}
+
 pub(crate) fn translate_recorded_ops(
     tables: &mut ObjectTables,
     dev_handle: u64,
@@ -389,72 +433,33 @@ pub(crate) fn translate_recorded_ops(
 ) -> TranslatedOps {
     let mut gpu_ops = Vec::with_capacity(recorded_ops.len());
     let mut gpu_written_images = WrittenImages::default();
+    let mut active_pass: Option<RenderingPassOp> = None;
     for (op_index, op) in recorded_ops.iter().enumerate() {
+        if let Some((state, draw_cmd)) = extract_draw_cmd(op) {
+            let ctx = DrawTranslateCtx::new(tables, dev_handle, uma_staging, live_guest_mem);
+            if emit_draw_ops(
+                ctx,
+                op_index,
+                state,
+                draw_cmd,
+                &mut active_pass,
+                &mut gpu_ops,
+            ) {
+                collect_draw_written_images(
+                    tables,
+                    dev_handle,
+                    state,
+                    live_guest_mem,
+                    &mut gpu_written_images,
+                );
+            }
+            continue;
+        }
+        close_active_pass(&mut active_pass, &mut gpu_ops);
         match op {
-            RecordedCmdOp::Draw {
-                state,
-                vertex_count,
-                instance_count,
-                first_vertex,
-                first_instance,
-            } => {
-                if emit_draw_ops(
-                    DrawTranslateCtx::new(tables, dev_handle, uma_staging, live_guest_mem),
-                    op_index,
-                    state,
-                    RecordedGpuOp::Draw(DrawOp {
-                        vertex_count: *vertex_count,
-                        instance_count: *instance_count,
-                        first_vertex: *first_vertex,
-                        first_instance: *first_instance,
-                    }),
-                    &mut gpu_ops,
-                ) {
-                    collect_draw_written_images(
-                        tables,
-                        dev_handle,
-                        state,
-                        live_guest_mem,
-                        &mut gpu_written_images,
-                    );
-                }
-            }
-            RecordedCmdOp::DrawIndexed {
-                state,
-                index_count,
-                instance_count,
-                first_index,
-                vertex_offset,
-                first_instance,
-            } => {
-                if emit_draw_ops(
-                    DrawTranslateCtx::new(tables, dev_handle, uma_staging, live_guest_mem),
-                    op_index,
-                    state,
-                    RecordedGpuOp::DrawIndexed(DrawIndexedOp {
-                        index_count: *index_count,
-                        instance_count: *instance_count,
-                        first_index: *first_index,
-                        vertex_offset: *vertex_offset,
-                        first_instance: *first_instance,
-                    }),
-                    &mut gpu_ops,
-                ) {
-                    collect_draw_written_images(
-                        tables,
-                        dev_handle,
-                        state,
-                        live_guest_mem,
-                        &mut gpu_written_images,
-                    );
-                }
-            }
             RecordedCmdOp::Dispatch(state) => {
-                if emit_dispatch_ops(
-                    DrawTranslateCtx::new(tables, dev_handle, uma_staging, live_guest_mem),
-                    state,
-                    &mut gpu_ops,
-                ) {
+                let ctx = DrawTranslateCtx::new(tables, dev_handle, uma_staging, live_guest_mem);
+                if emit_dispatch_ops(ctx, state, &mut gpu_ops) {
                     let slot_limit = tables.resolved_pipeline_slot_limit(
                         dev_handle,
                         state.pipeline_digest,
@@ -478,6 +483,7 @@ pub(crate) fn translate_recorded_ops(
             _ => translate_copy_op(tables, op, &mut gpu_ops, &mut gpu_written_images),
         }
     }
+    close_active_pass(&mut active_pass, &mut gpu_ops);
     TranslatedOps {
         gpu_ops,
         gpu_written_images: gpu_written_images.list,

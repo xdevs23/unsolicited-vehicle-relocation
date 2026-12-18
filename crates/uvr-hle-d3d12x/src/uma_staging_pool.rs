@@ -1,0 +1,152 @@
+// SPDX-License-Identifier: MIT
+
+use std::num::NonZeroU64;
+
+use uvr_gfx_core::{
+    BufferDesc, BufferHandle, BufferUsageFlags, GraphicsDevice, MemoryRole, SubmissionTicket,
+};
+
+use crate::error::D3D12XError;
+use crate::state::{ObjectTables, UmaStagingSlot};
+
+fn is_slot_idle(
+    gpu_device: &dyn GraphicsDevice,
+    slot: &UmaStagingSlot,
+) -> Result<bool, D3D12XError> {
+    match slot.in_flight {
+        None => Ok(true),
+        Some(ticket) => gpu_device
+            .is_ticket_completed(ticket)
+            .map_err(D3D12XError::from),
+    }
+}
+
+fn refresh_completed_slots(
+    gpu_device: &dyn GraphicsDevice,
+    slots: &mut [UmaStagingSlot],
+) -> Result<(), D3D12XError> {
+    for slot in slots {
+        if let Some(ticket) = slot.in_flight
+            && gpu_device
+                .is_ticket_completed(ticket)
+                .map_err(D3D12XError::from)?
+        {
+            slot.in_flight = None;
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn has_idle_slot_with_capacity(
+    gpu_device: &dyn GraphicsDevice,
+    slots: &[UmaStagingSlot],
+    required_size: u64,
+) -> Result<bool, D3D12XError> {
+    for slot in slots {
+        if slot.capacity >= required_size && is_slot_idle(gpu_device, slot)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+pub(crate) fn select_uma_staging_alloc_size(
+    gpu_device: &dyn GraphicsDevice,
+    slots: &[UmaStagingSlot],
+    required_size: u64,
+) -> Result<Option<u64>, D3D12XError> {
+    if required_size == 0 {
+        return Ok(None);
+    }
+    if has_idle_slot_with_capacity(gpu_device, slots, required_size)? {
+        Ok(None)
+    } else {
+        Ok(Some(required_size))
+    }
+}
+
+pub(crate) fn create_uma_staging_buffer(
+    gpu_device: &dyn GraphicsDevice,
+    byte_size: u64,
+) -> Result<BufferHandle, D3D12XError> {
+    let size = NonZeroU64::new(byte_size).ok_or(D3D12XError::InvalidArgument)?;
+    let desc = BufferDesc {
+        size,
+        usage: BufferUsageFlags::VERTEX
+            | BufferUsageFlags::INDEX
+            | BufferUsageFlags::UNIFORM
+            | BufferUsageFlags::STORAGE
+            | BufferUsageFlags::TRANSFER_SRC
+            | BufferUsageFlags::TRANSFER_DST,
+        role: MemoryRole::Upload,
+    };
+    gpu_device.create_buffer(&desc).map_err(D3D12XError::from)
+}
+
+pub(crate) fn install_uma_staging_buffer(
+    tables: &mut ObjectTables,
+    dev_handle: u64,
+    gpu_device: &dyn GraphicsDevice,
+    required_size: u64,
+    new_staging: Option<(BufferHandle, u64)>,
+) -> Result<(Option<BufferHandle>, Option<BufferHandle>), D3D12XError> {
+    let Some(dev) = tables.devices.get_mut(&dev_handle) else {
+        return Ok((None, new_staging.map(|(buf, _)| buf)));
+    };
+    refresh_completed_slots(gpu_device, &mut dev.uma_staging_slots)?;
+    if let Some(slot) = dev
+        .uma_staging_slots
+        .iter()
+        .find(|slot| slot.in_flight.is_none() && slot.capacity >= required_size)
+    {
+        return Ok((Some(slot.buffer), new_staging.map(|(buf, _)| buf)));
+    }
+    let Some((new_buf, new_cap)) = new_staging else {
+        return Ok((None, None));
+    };
+    let idle_replace_idx = dev
+        .uma_staging_slots
+        .iter()
+        .enumerate()
+        .filter(|(_, slot)| slot.in_flight.is_none())
+        .min_by_key(|&(idx, slot)| (slot.capacity, idx))
+        .map(|(idx, _)| idx);
+    if let Some(idx) = idle_replace_idx {
+        let old_buf = dev.uma_staging_slots[idx].buffer;
+        dev.uma_staging_slots[idx] = UmaStagingSlot {
+            buffer: new_buf,
+            capacity: new_cap,
+            in_flight: None,
+        };
+        Ok((Some(new_buf), Some(old_buf)))
+    } else {
+        dev.uma_staging_slots.push(UmaStagingSlot {
+            buffer: new_buf,
+            capacity: new_cap,
+            in_flight: None,
+        });
+        Ok((Some(new_buf), None))
+    }
+}
+
+pub(crate) fn mark_uma_staging_in_flight(
+    tables: &mut ObjectTables,
+    dev_handle: u64,
+    buffer: BufferHandle,
+    ticket: SubmissionTicket,
+) {
+    if let Some(dev) = tables.devices.get_mut(&dev_handle)
+        && let Some(slot) = dev
+            .uma_staging_slots
+            .iter_mut()
+            .find(|slot| slot.buffer == buffer)
+    {
+        slot.in_flight = Some(ticket);
+    }
+}
+
+pub(crate) fn destroy_uma_staging_buffer(gpu_device: &dyn GraphicsDevice, buffer: BufferHandle) {
+    if let Err(err) = gpu_device.destroy_buffer(buffer) {
+        eprintln!("uvr-hle-d3d12x: destroy UMA staging buffer failed: {err}");
+    }
+}

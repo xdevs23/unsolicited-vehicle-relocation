@@ -457,17 +457,16 @@ fn raw_uma_vb_ib_cbv_pack_upload_bind_grow_and_destroy_on_device_release() {
     ok_slot(&h.module, h.cmd, 13, &[6, 1, 0, 0, 0]);
     ok_slot(&h.module, h.cmd, 9, &[]);
     execute_cmd(&h);
-
     assert_initial_raw_uma_submission(&h.mock, &vertex_bytes, &index_bytes, &const_bytes);
-
+    lock_mock(&h.mock).completed_point = 1;
     execute_cmd(&h);
     {
-        let guard = lock_mock(&h.mock);
-        assert_eq!(guard.created_buffers, 1);
-        assert_eq!(guard.destroyed_buffers, 0);
-        assert_eq!(guard.uploads.len(), 2);
+        let g = lock_mock(&h.mock);
+        assert_eq!(
+            (g.created_buffers, g.destroyed_buffers, g.uploads.len()),
+            (1, 0, 2)
+        );
     }
-
     let big_vertex_bytes = vec![0x5Au8; 2048];
     let big_vertex_buf = make_guest_buffer(&big_vertex_bytes);
     let big_vbv = D3D12VertexBufferView {
@@ -480,20 +479,19 @@ fn raw_uma_vb_ib_cbv_pack_upload_bind_grow_and_destroy_on_device_release() {
     ok_slot(&h.module, h.cmd, 48, &[0, 1, ptr_u64(&raw const big_vbv)]);
     ok_slot(&h.module, h.cmd, 12, &[64, 1, 0, 0]);
     ok_slot(&h.module, h.cmd, 9, &[]);
+    lock_mock(&h.mock).completed_point = 2;
     execute_cmd(&h);
-
     {
-        let guard = lock_mock(&h.mock);
-        assert_eq!(guard.created_buffers, 2);
-        assert_eq!(guard.destroyed_buffers, 1);
-        assert_eq!(guard.uploads.len(), 3);
-        assert_eq!(guard.uploads[2].2, big_vertex_bytes);
+        let g = lock_mock(&h.mock);
+        assert_eq!(
+            (g.created_buffers, g.destroyed_buffers, g.uploads.len()),
+            (2, 1, 3)
+        );
+        assert_eq!(g.uploads[2].2, big_vertex_bytes);
     }
-
     for obj in h.owned {
         h.module.release_com(obj.iface_id, obj.handle);
     }
-    let guard = lock_mock(&h.mock);
-    assert_eq!(guard.created_buffers, 2);
-    assert_eq!(guard.destroyed_buffers, 2);
+    let g = lock_mock(&h.mock);
+    assert_eq!((g.created_buffers, g.destroyed_buffers), (2, 2));
 }

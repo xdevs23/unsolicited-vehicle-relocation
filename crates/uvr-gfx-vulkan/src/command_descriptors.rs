@@ -162,12 +162,11 @@ pub fn resolve_descriptor_bindings(
     resolved
 }
 
-pub fn transition_resolved_descriptor_images(
-    rec: &mut RecordState<'_>,
+pub fn accumulate_descriptor_image_layouts(
     resolved: &[ResolvedDescriptorBinding],
     skip_images: &[ImageHandle],
-) -> Result<(), VulkanError> {
-    let mut desired: Vec<(ImageHandle, vk::ImageLayout)> = Vec::new();
+    desired: &mut Vec<(ImageHandle, vk::ImageLayout)>,
+) {
     for entry in resolved {
         let DescriptorResourceRef::Image { image, .. } = entry.resource else {
             continue;
@@ -186,6 +185,15 @@ pub fn transition_resolved_descriptor_images(
             desired.push((image, layout));
         }
     }
+}
+
+pub fn transition_resolved_descriptor_images(
+    rec: &mut RecordState<'_>,
+    resolved: &[ResolvedDescriptorBinding],
+    skip_images: &[ImageHandle],
+) -> Result<(), VulkanError> {
+    let mut desired: Vec<(ImageHandle, vk::ImageLayout)> = Vec::new();
+    accumulate_descriptor_image_layouts(resolved, skip_images, &mut desired);
     for (image, layout) in desired {
         rec.transition_image(image, layout)?;
     }

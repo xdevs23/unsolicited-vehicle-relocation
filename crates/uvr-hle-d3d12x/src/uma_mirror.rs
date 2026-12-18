@@ -1,12 +1,9 @@
 // SPDX-License-Identifier: MIT
 
 use std::collections::{BTreeSet, HashMap};
-use std::num::NonZeroU64;
 use std::sync::Arc;
 
-use uvr_gfx_core::{
-    BufferDesc, BufferHandle, BufferUsageFlags, GraphicsDevice, MemoryRole, PrimitiveTopology,
-};
+use uvr_gfx_core::{BufferHandle, GraphicsDevice, PrimitiveTopology};
 use uvr_runtime_core::PhysicalPageStore;
 
 use crate::error::D3D12XError;
@@ -18,6 +15,7 @@ use crate::state::{
 };
 use crate::uma_image_sync::{ImageDigestCommit, PendingImageUpload, pack_uma_image_uploads};
 use crate::uma_read::{append_aligned_uma_slice, read_live_uma_bounded, read_live_uma_bytes};
+use crate::uma_staging_pool::{create_uma_staging_buffer, select_uma_staging_alloc_size};
 
 const MIN_UMA_SLICE_ALIGN: usize = 16;
 const MAX_ROOT_VIEW_UMA_BYTES: usize = 4096 * 16;
@@ -396,12 +394,11 @@ pub(crate) fn prepare_uma_staging(
         return Ok(None);
     };
     let required_size = u64::try_from(packed.bytes.len()).map_err(|_| D3D12XError::OutOfMemory)?;
-    let existing_cap = tables
+    let slots = tables
         .devices
         .get(&dev_handle)
-        .and_then(|dev| dev.uma_staging_buffer)
-        .map_or(0, |(_, cap)| cap);
-    let alloc_size = (required_size > 0 && existing_cap < required_size).then_some(required_size);
+        .map_or(&[][..], |dev| dev.uma_staging_slots.as_slice());
+    let alloc_size = select_uma_staging_alloc_size(gpu_device.as_ref(), slots, required_size)?;
     Ok(Some(UmaStagingPrep {
         gpu_device,
         packed,
@@ -421,51 +418,6 @@ pub(crate) fn allocate_new_uma_staging(
         )))
     } else {
         Ok(None)
-    }
-}
-
-pub(crate) fn create_uma_staging_buffer(
-    gpu_device: &dyn GraphicsDevice,
-    byte_size: u64,
-) -> Result<BufferHandle, D3D12XError> {
-    let size = NonZeroU64::new(byte_size).ok_or(D3D12XError::InvalidArgument)?;
-    let desc = BufferDesc {
-        size,
-        usage: BufferUsageFlags::VERTEX
-            | BufferUsageFlags::INDEX
-            | BufferUsageFlags::UNIFORM
-            | BufferUsageFlags::STORAGE
-            | BufferUsageFlags::TRANSFER_SRC
-            | BufferUsageFlags::TRANSFER_DST,
-        role: MemoryRole::Upload,
-    };
-    gpu_device.create_buffer(&desc).map_err(D3D12XError::from)
-}
-
-pub(crate) fn install_uma_staging_buffer(
-    tables: &mut ObjectTables,
-    dev_handle: u64,
-    new_staging: Option<(BufferHandle, u64)>,
-) -> (Option<BufferHandle>, Option<BufferHandle>) {
-    let Some(dev) = tables.devices.get_mut(&dev_handle) else {
-        return (None, new_staging.map(|(buf, _)| buf));
-    };
-    match (new_staging, dev.uma_staging_buffer) {
-        (Some((new_buf, new_cap)), Some((old_buf, old_cap))) if old_cap >= new_cap => {
-            (Some(old_buf), Some(new_buf))
-        }
-        (Some((new_buf, new_cap)), old) => {
-            dev.uma_staging_buffer = Some((new_buf, new_cap));
-            (Some(new_buf), old.map(|(old_buf, _)| old_buf))
-        }
-        (None, Some((buf, _))) => (Some(buf), None),
-        (None, None) => (None, None),
-    }
-}
-
-pub(crate) fn destroy_uma_staging_buffer(gpu_device: &dyn GraphicsDevice, buffer: BufferHandle) {
-    if let Err(err) = gpu_device.destroy_buffer(buffer) {
-        eprintln!("uvr-hle-d3d12x: destroy UMA staging buffer failed: {err}");
     }
 }
 

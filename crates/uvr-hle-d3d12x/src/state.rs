@@ -72,6 +72,13 @@ impl PlacedSrvImageKey {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UmaStagingSlot {
+    pub buffer: BufferHandle,
+    pub capacity: u64,
+    pub in_flight: Option<SubmissionTicket>,
+}
+
 pub struct DeviceState {
     pub meta: ObjectMeta,
     pub gpu_device: Option<Arc<dyn GraphicsDevice>>,
@@ -95,7 +102,7 @@ pub struct DeviceState {
     pub last_frame_instant: Option<Instant>,
     pub next_frame_token: u64,
     pub present_count: u64,
-    pub uma_staging_buffer: Option<(BufferHandle, u64)>,
+    pub uma_staging_slots: Vec<UmaStagingSlot>,
     pub buffer_refcounts: HashMap<BufferHandle, usize>,
     pub image_refcounts: HashMap<ImageHandle, usize>,
     pub image_sync: HashMap<ImageHandle, ImageSyncState>,
@@ -150,7 +157,7 @@ impl DeviceState {
             last_frame_instant: None,
             next_frame_token: 1,
             present_count: 0,
-            uma_staging_buffer: None,
+            uma_staging_slots: Vec::new(),
             buffer_refcounts: HashMap::new(),
             image_refcounts: HashMap::new(),
             image_sync: HashMap::new(),
@@ -158,11 +165,13 @@ impl DeviceState {
     }
 
     pub fn destroy_uma_staging(&mut self) {
-        if let (Some(gpu_dev), Some((staging_buf, _))) =
-            (self.gpu_device.as_ref(), self.uma_staging_buffer.take())
-            && let Err(err) = gpu_dev.destroy_buffer(staging_buf)
-        {
-            eprintln!("uvr-hle-d3d12x: failed destroying UMA staging buffer: {err}");
+        let slots = std::mem::take(&mut self.uma_staging_slots);
+        if let Some(gpu_dev) = self.gpu_device.as_ref() {
+            for slot in slots {
+                if let Err(err) = gpu_dev.destroy_buffer(slot.buffer) {
+                    eprintln!("uvr-hle-d3d12x: failed destroying UMA staging buffer: {err}");
+                }
+            }
         }
     }
 }

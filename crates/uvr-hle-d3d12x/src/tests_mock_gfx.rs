@@ -31,6 +31,7 @@ pub struct MockGpuState {
     pub next_point: u64,
     pub created_buffers: usize,
     pub destroyed_buffers: usize,
+    pub destroyed_buffer_handles: Vec<BufferHandle>,
     pub created_images: usize,
     pub destroyed_images: usize,
     pub created_image_usages: Vec<(ImageHandle, ImageUsageFlags)>,
@@ -182,8 +183,10 @@ impl GraphicsDevice for MockGraphicsDevice {
         Ok(BufferHandle::new(id))
     }
 
-    fn destroy_buffer(&self, _handle: BufferHandle) -> Result<(), GfxError> {
-        self.lock()?.destroyed_buffers += 1;
+    fn destroy_buffer(&self, handle: BufferHandle) -> Result<(), GfxError> {
+        let mut guard = self.lock()?;
+        guard.destroyed_buffers += 1;
+        guard.destroyed_buffer_handles.push(handle);
         Ok(())
     }
 

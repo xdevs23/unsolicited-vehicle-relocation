@@ -2,22 +2,23 @@
 
 use ash::vk;
 use uvr_gfx_core::{
-    ImageHandle, PushConstantsOp, RecordedGpuOp, RenderingAttachment, RenderingPassOp,
-    RenderingPassSubresourceOp, VertexBufferBind,
+    BindDescriptorsOp, ImageHandle, PushConstantsOp, RecordedGpuOp, RenderingAttachment,
+    RenderingPassOp, RenderingPassSubresourceOp, VertexBufferBind,
 };
 
 use crate::command_descriptors::{
-    resolve_descriptor_bindings, transition_resolved_descriptor_images,
+    ResolvedDescriptorBinding, accumulate_descriptor_image_layouts, resolve_descriptor_bindings,
 };
 use crate::command_record::RecordState;
 use crate::error::VulkanError;
 use crate::image_views::mip_extent_2d;
 
-fn pretransition_pass_descriptors(
-    rec: &mut RecordState<'_>,
+pub(crate) fn collect_pass_descriptor_transitions(
     attachments: &[ImageHandle],
     upcoming: &[RecordedGpuOp],
-) -> Result<(), VulkanError> {
+    mut resolve_bind: impl FnMut(&BindDescriptorsOp) -> Option<Vec<ResolvedDescriptorBinding>>,
+) -> Vec<(ImageHandle, vk::ImageLayout)> {
+    let mut desired = Vec::new();
     for op in upcoming {
         match op {
             RecordedGpuOp::EndRendering
@@ -31,17 +32,35 @@ fn pretransition_pass_descriptors(
             | RecordedGpuOp::ClearColorSubresource(_)
             | RecordedGpuOp::ClearDepthStencilImage(_)
             | RecordedGpuOp::ClearDepthStencilSubresource(_)
+            | RecordedGpuOp::BindComputePipeline(_)
             | RecordedGpuOp::Dispatch(_)
             | RecordedGpuOp::MemoryBarrier(_) => break,
+            RecordedGpuOp::BindDescriptors(bind) if bind.is_compute => break,
             RecordedGpuOp::BindDescriptors(bind) => {
-                let Ok(bundle) = rec.pipelines.lookup_pipeline_bundle(bind.pipeline) else {
+                let Some(resolved) = resolve_bind(bind) else {
                     continue;
                 };
-                let resolved = resolve_descriptor_bindings(&bundle.bindings, &bind.writes);
-                transition_resolved_descriptor_images(rec, &resolved, attachments)?;
+                accumulate_descriptor_image_layouts(&resolved, attachments, &mut desired);
             }
             _ => {}
         }
+    }
+    desired
+}
+
+fn pretransition_pass_descriptors(
+    rec: &mut RecordState<'_>,
+    attachments: &[ImageHandle],
+    upcoming: &[RecordedGpuOp],
+) -> Result<(), VulkanError> {
+    let desired = collect_pass_descriptor_transitions(attachments, upcoming, |bind| {
+        rec.pipelines
+            .lookup_pipeline_bundle(bind.pipeline)
+            .ok()
+            .map(|bundle| resolve_descriptor_bindings(&bundle.bindings, &bind.writes))
+    });
+    for (image, layout) in desired {
+        rec.transition_image(image, layout)?;
     }
     Ok(())
 }
@@ -241,4 +260,155 @@ pub fn record_push_constants(
         );
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::num::NonZeroU64;
+
+    use ash::vk;
+    use uvr_gfx_core::{
+        BarrierStage, BindDescriptorsOp, DescriptorBindingKind, DescriptorBindingSpec,
+        DescriptorBindingWrite, DescriptorResourceRef, DrawOp, ImageHandle, MemoryBarrierOp,
+        PipelineHandle, PipelineStageMask, RecordedGpuOp,
+    };
+
+    use crate::command_descriptors::resolve_descriptor_bindings;
+    use crate::command_render::collect_pass_descriptor_transitions;
+
+    fn img(id: u64) -> ImageHandle {
+        let Some(nz) = NonZeroU64::new(id) else {
+            panic!("test image id must be non-zero");
+        };
+        ImageHandle::new(nz)
+    }
+
+    fn pipe(id: u64) -> PipelineHandle {
+        let Some(nz) = NonZeroU64::new(id) else {
+            panic!("test pipeline id must be non-zero");
+        };
+        PipelineHandle::new(nz)
+    }
+
+    fn tex_spec(set: u32, binding: u32, kind: DescriptorBindingKind) -> DescriptorBindingSpec {
+        DescriptorBindingSpec {
+            set,
+            binding,
+            kind,
+            count: 1,
+            stages: PipelineStageMask::FRAGMENT,
+        }
+    }
+
+    fn img_write(set: u32, binding: u32, image: ImageHandle) -> DescriptorBindingWrite {
+        DescriptorBindingWrite {
+            set,
+            binding,
+            resource: DescriptorResourceRef::Image { image, view: None },
+        }
+    }
+
+    #[test]
+    fn collects_pretransitions_across_batched_draws_skipping_attachments_and_honoring_general() {
+        let att_color = img(1);
+        let att_depth = img(2);
+        let tex_a = img(10);
+        let tex_b = img(11);
+        let tex_c = img(12);
+        let tex_after = img(13);
+        let p_storage = pipe(1);
+        let p_sampled = pipe(2);
+
+        let storage_bindings = [
+            tex_spec(3, 0, DescriptorBindingKind::StorageTexture),
+            tex_spec(1, 0, DescriptorBindingKind::SampledTexture),
+        ];
+        let sampled_bindings = [
+            tex_spec(1, 0, DescriptorBindingKind::SampledTexture),
+            tex_spec(1, 1, DescriptorBindingKind::SampledTexture),
+            tex_spec(1, 2, DescriptorBindingKind::SampledTexture),
+        ];
+
+        let upcoming = [
+            RecordedGpuOp::BindDescriptors(BindDescriptorsOp {
+                pipeline: p_storage,
+                is_compute: false,
+                writes: vec![img_write(3, 0, tex_b), img_write(1, 0, tex_a)],
+            }),
+            RecordedGpuOp::Draw(DrawOp {
+                vertex_count: 3,
+                instance_count: 1,
+                first_vertex: 0,
+                first_instance: 0,
+            }),
+            RecordedGpuOp::BindDescriptors(BindDescriptorsOp {
+                pipeline: p_sampled,
+                is_compute: false,
+                writes: vec![
+                    img_write(1, 0, tex_b),
+                    img_write(1, 1, tex_c),
+                    img_write(1, 2, att_color),
+                ],
+            }),
+            RecordedGpuOp::Draw(DrawOp {
+                vertex_count: 3,
+                instance_count: 1,
+                first_vertex: 0,
+                first_instance: 0,
+            }),
+            RecordedGpuOp::EndRendering,
+            RecordedGpuOp::BindDescriptors(BindDescriptorsOp {
+                pipeline: p_sampled,
+                is_compute: false,
+                writes: vec![img_write(1, 0, tex_after)],
+            }),
+        ];
+
+        let transitions =
+            collect_pass_descriptor_transitions(&[att_color, att_depth], &upcoming, |bind| {
+                let bindings = if bind.pipeline == p_storage {
+                    storage_bindings.as_slice()
+                } else if bind.pipeline == p_sampled {
+                    sampled_bindings.as_slice()
+                } else {
+                    return None;
+                };
+                Some(resolve_descriptor_bindings(bindings, &bind.writes))
+            });
+
+        assert_eq!(
+            transitions,
+            vec![
+                (tex_a, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL),
+                (tex_b, vk::ImageLayout::GENERAL),
+                (tex_c, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL),
+            ]
+        );
+
+        let barrier_stopped = [
+            RecordedGpuOp::BindDescriptors(BindDescriptorsOp {
+                pipeline: p_sampled,
+                is_compute: false,
+                writes: vec![img_write(1, 0, tex_a)],
+            }),
+            RecordedGpuOp::MemoryBarrier(MemoryBarrierOp {
+                src_stage: BarrierStage::Graphics,
+                dst_stage: BarrierStage::Graphics,
+            }),
+            RecordedGpuOp::BindDescriptors(BindDescriptorsOp {
+                pipeline: p_sampled,
+                is_compute: false,
+                writes: vec![img_write(1, 0, tex_after)],
+            }),
+        ];
+        let stopped_transitions =
+            collect_pass_descriptor_transitions(&[att_color], &barrier_stopped, |bind| {
+                (bind.pipeline == p_sampled)
+                    .then(|| resolve_descriptor_bindings(&sampled_bindings, &bind.writes))
+            });
+        assert_eq!(
+            stopped_transitions,
+            vec![(tex_a, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)]
+        );
+    }
 }

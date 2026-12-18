@@ -25,8 +25,11 @@ use crate::uma_image_sync::{
     emit_uma_image_upload_prefix,
 };
 use crate::uma_mirror::{
-    UmaStagingView, allocate_new_uma_staging, destroy_uma_staging_buffer,
-    install_uma_staging_buffer, prepare_uma_staging,
+    UmaStagingPrep, UmaStagingView, allocate_new_uma_staging, prepare_uma_staging,
+};
+use crate::uma_staging_pool::{
+    create_uma_staging_buffer, destroy_uma_staging_buffer, has_idle_slot_with_capacity,
+    install_uma_staging_buffer, mark_uma_staging_in_flight,
 };
 
 fn queue_role_for(queue_type: u32) -> QueueRole {
@@ -66,6 +69,7 @@ struct GpuSubmission {
 }
 
 struct PreparedExecution {
+    active_staging: Option<BufferHandle>,
     obsolete_staging: Option<(Arc<dyn GraphicsDevice>, BufferHandle)>,
     flushes: Vec<PersistentFlushJob>,
     digest_commits: Vec<ImageDigestCommit>,
@@ -101,23 +105,36 @@ struct ExecutionContext<'a> {
     live_guest_mem: bool,
 }
 
+fn uma_prep_staging_bytes(uma_prep: Option<&UmaStagingPrep>) -> Option<u64> {
+    let prep = uma_prep?;
+    let has_refs = !prep.packed.offsets.is_empty()
+        || !prep.packed.root_view_offsets.is_empty()
+        || !prep.packed.rectlist_draws.is_empty()
+        || !prep.packed.image_uploads.is_empty();
+    if prep.packed.bytes.is_empty() || !has_refs {
+        return None;
+    }
+    u64::try_from(prep.packed.bytes.len()).ok()
+}
+
 fn translate_prepared_execution(
     tables: &mut crate::state::ObjectTables,
     ctx: &ExecutionContext<'_>,
-    uma_prep: Option<crate::uma_mirror::UmaStagingPrep>,
+    uma_prep: Option<UmaStagingPrep>,
     new_uma_staging: Option<(BufferHandle, u64)>,
     mut flushes: Vec<PersistentFlushJob>,
     waits: Vec<SubmissionTicket>,
-) -> PreparedExecution {
-    let has_staging_bytes = uma_prep.as_ref().is_some_and(|p| {
-        !p.packed.bytes.is_empty()
-            && (!p.packed.offsets.is_empty()
-                || !p.packed.root_view_offsets.is_empty()
-                || !p.packed.rectlist_draws.is_empty()
-                || !p.packed.image_uploads.is_empty())
-    });
-    let (active_staging, old_staging) = if has_staging_bytes {
-        install_uma_staging_buffer(tables, ctx.dev_handle, new_uma_staging)
+) -> Result<PreparedExecution, D3D12XError> {
+    let (active_staging, old_staging) = if let (Some(prep), Some(required_size)) =
+        (uma_prep.as_ref(), uma_prep_staging_bytes(uma_prep.as_ref()))
+    {
+        install_uma_staging_buffer(
+            tables,
+            ctx.dev_handle,
+            prep.gpu_device.as_ref(),
+            required_size,
+            new_uma_staging,
+        )?
     } else {
         (None, new_uma_staging.map(|(buf, _)| buf))
     };
@@ -159,13 +176,53 @@ fn translate_prepared_execution(
     {
         queue.pending_waits.clear();
     }
-    PreparedExecution {
+    Ok(PreparedExecution {
+        active_staging,
         obsolete_staging,
         flushes,
         digest_commits,
         gpu_written_images: translated.gpu_written_images,
         submission,
+    })
+}
+
+fn lock_tables_with_staging<'a>(
+    inner: &'a D3D12XInner,
+    dev_handle: u64,
+    uma_prep: Option<&UmaStagingPrep>,
+    new_uma_staging: &mut Option<(BufferHandle, u64)>,
+) -> Result<std::sync::MutexGuard<'a, crate::state::ObjectTables>, D3D12XError> {
+    let mut tables = match inner.lock_tables() {
+        Ok(guard) => guard,
+        Err(err) => {
+            if let (Some(prep), Some((buf, _))) = (uma_prep, *new_uma_staging) {
+                destroy_uma_staging_buffer(prep.gpu_device.as_ref(), buf);
+            }
+            return Err(err);
+        }
+    };
+    if new_uma_staging.is_none()
+        && let (Some(prep), Some(required_size)) = (uma_prep, uma_prep_staging_bytes(uma_prep))
+        && let Some(dev) = tables.devices.get(&dev_handle)
+        && !has_idle_slot_with_capacity(
+            prep.gpu_device.as_ref(),
+            &dev.uma_staging_slots,
+            required_size,
+        )?
+    {
+        let gpu_dev = Arc::clone(&prep.gpu_device);
+        drop(tables);
+        let buf = create_uma_staging_buffer(gpu_dev.as_ref(), required_size)?;
+        *new_uma_staging = Some((buf, required_size));
+        tables = match inner.lock_tables() {
+            Ok(guard) => guard,
+            Err(err) => {
+                destroy_uma_staging_buffer(gpu_dev.as_ref(), buf);
+                return Err(err);
+            }
+        };
     }
+    Ok(tables)
 }
 
 fn prepare_execution_submission(
@@ -189,17 +246,16 @@ fn prepare_execution_submission(
             ctx.live_guest_mem,
         )?
     };
-    let new_uma_staging = allocate_new_uma_staging(uma_prep.as_ref())?;
-    let cleanup_new_staging = |prep: Option<&crate::uma_mirror::UmaStagingPrep>| {
+    let mut new_uma_staging = allocate_new_uma_staging(uma_prep.as_ref())?;
+    let mut tables = lock_tables_with_staging(
+        inner,
+        ctx.dev_handle,
+        uma_prep.as_ref(),
+        &mut new_uma_staging,
+    )?;
+    let cleanup_new_staging = |prep: Option<&UmaStagingPrep>| {
         if let (Some(prep), Some((buf, _))) = (prep, new_uma_staging) {
             destroy_uma_staging_buffer(prep.gpu_device.as_ref(), buf);
-        }
-    };
-    let mut tables = match inner.lock_tables() {
-        Ok(guard) => guard,
-        Err(err) => {
-            cleanup_new_staging(uma_prep.as_ref());
-            return Err(err);
         }
     };
     let Some(waits) = tables
@@ -242,14 +298,18 @@ fn prepare_execution_submission(
             return Err(err);
         }
     };
-    Ok(translate_prepared_execution(
-        &mut tables,
-        ctx,
-        uma_prep,
-        new_uma_staging,
-        flushes,
-        waits,
-    ))
+    let gpu_dev_for_cleanup = uma_prep.as_ref().map(|p| Arc::clone(&p.gpu_device));
+    match translate_prepared_execution(&mut tables, ctx, uma_prep, new_uma_staging, flushes, waits)
+    {
+        Ok(prepared) => Ok(prepared),
+        Err(err) => {
+            drop(tables);
+            if let (Some(gpu_dev), Some((buf, _))) = (gpu_dev_for_cleanup, new_uma_staging) {
+                destroy_uma_staging_buffer(gpu_dev.as_ref(), buf);
+            }
+            Err(err)
+        }
+    }
 }
 
 fn commit_submitted_state(
@@ -265,6 +325,9 @@ fn commit_submitted_state(
         queue.last_ticket = Some(ticket);
         let drain_n = wait_count.min(queue.pending_waits.len());
         drop(queue.pending_waits.drain(..drain_n));
+    }
+    if let Some(staging_buf) = prepared.active_staging {
+        mark_uma_staging_in_flight(&mut tables, dev_handle, staging_buf, ticket);
     }
     if !prepared.digest_commits.is_empty() {
         commit_uma_image_digests(&mut tables, dev_handle, &prepared.digest_commits);

@@ -111,6 +111,9 @@ mod tests_page_mappings;
 mod tests_placed_srv;
 #[cfg(test)]
 #[forbid(unsafe_code)]
+mod tests_render_pass_batching;
+#[cfg(test)]
+#[forbid(unsafe_code)]
 mod tests_root_uma_and_upgrade;
 #[cfg(test)]
 #[forbid(unsafe_code)]
@@ -136,11 +139,16 @@ mod tests_uma_image_sync_state;
 #[cfg(test)]
 #[forbid(unsafe_code)]
 mod tests_uma_skip;
+#[cfg(test)]
+#[forbid(unsafe_code)]
+mod tests_uma_staging_pool;
 #[forbid(unsafe_code)]
 mod uma_image_sync;
 #[forbid(unsafe_code)]
 mod uma_mirror;
 mod uma_read;
+#[forbid(unsafe_code)]
+mod uma_staging_pool;
 #[forbid(unsafe_code)]
 mod va_map;
 
