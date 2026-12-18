@@ -175,7 +175,6 @@ set -euo pipefail
 if [[ -n "${WAYLAND_DISPLAY:-}" ]]; then
   export UVR_WAYLAND_DISPLAY="${UVR_WAYLAND_DISPLAY:-$WAYLAND_DISPLAY}"
   export UVR_XDG_RUNTIME_DIR="${UVR_XDG_RUNTIME_DIR:-${XDG_RUNTIME_DIR:-}}"
-  export WINEDLLOVERRIDES="winewayland.drv,winex11.drv=d${WINEDLLOVERRIDES:+;$WINEDLLOVERRIDES}"
   exec env -u DISPLAY -u WAYLAND_DISPLAY "$@"
 fi
 exec "$@"
