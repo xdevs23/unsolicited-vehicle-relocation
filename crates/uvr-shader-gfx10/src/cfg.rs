@@ -4,70 +4,23 @@ use std::collections::BTreeMap;
 
 use uvr_shader_core::{BlockId, DecodeErrorKind, IrErrorKind, ShaderError};
 
-use crate::cfg_dom::{compute_dominators, compute_post_dominators};
+use crate::cfg_dom::{compute_dominators, compute_post_dominators, verify_reducible};
+use crate::cfg_graph::compute_rpo_from_succs;
 use crate::cfg_merge::{
     annotate_loops_and_selections, dispatch_unmergeable_loop_exits, normalize_loop_latches,
     split_selection_loop_headers,
 };
-use crate::cfg_reduce::{make_reducible, reindex_and_analyze};
-use crate::cfg_struct::{
-    compute_rpo_from_succs, rebuild_edges, reindex_blocks_rpo, structurize_shared_tails,
-};
+use crate::cfg_reduce::dispatch_cycle_entries;
+use crate::cfg_struct::{rebuild_edges, reindex_blocks_rpo, structurize_shared_tails};
 use crate::decoder::{DecodedProgram, Gfx10InstKind};
 use crate::opcodes::{
     SOPP_OP_BRANCH, SOPP_OP_CBRANCH_EXECNZ, SOPP_OP_CBRANCH_EXECZ, SOPP_OP_CBRANCH_SCC0,
     SOPP_OP_CBRANCH_SCC1, SOPP_OP_CBRANCH_VCCNZ, SOPP_OP_CBRANCH_VCCZ, is_sopp_endpgm,
 };
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum BranchCondKind {
-    Scc0,
-    Scc1,
-    Vccz,
-    Vccnz,
-    Execz,
-    Execnz,
-    CfgRouteEq { slot: u32, value: u32 },
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CfgTerminator {
-    Branch {
-        target: BlockId,
-    },
-    CondBranch {
-        cond: BranchCondKind,
-        true_target: BlockId,
-        false_target: BlockId,
-        merge_block: Option<BlockId>,
-    },
-    Endpgm,
-    Unreachable,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct LoopHeaderInfo {
-    pub merge_block: BlockId,
-    pub continue_block: BlockId,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CfgBlock {
-    pub id: BlockId,
-    pub inst_start: usize,
-    pub inst_end: usize,
-    pub preds: Vec<BlockId>,
-    pub succs: Vec<BlockId>,
-    pub terminator: CfgTerminator,
-    pub loop_header: Option<LoopHeaderInfo>,
-    pub cfg_route_write: Option<(u32, u32)>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ControlFlowGraph {
-    pub blocks: Vec<CfgBlock>,
-    pub back_edge_preds: BTreeMap<BlockId, Vec<BlockId>>,
-}
+pub use crate::cfg_graph::{
+    BranchCondKind, CfgBlock, CfgTerminator, ControlFlowGraph, block_id_from_usize,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SoppBranchKind {
@@ -86,14 +39,6 @@ const fn classify_sopp_branch(op: u8) -> Option<SoppBranchKind> {
         SOPP_OP_CBRANCH_EXECNZ => Some(SoppBranchKind::Conditional(BranchCondKind::Execnz)),
         _ => None,
     }
-}
-
-pub fn block_id_from_usize(idx: usize) -> Result<BlockId, ShaderError> {
-    let raw = u32::try_from(idx).map_err(|_| ShaderError::InvalidIr {
-        block: BlockId(u32::MAX),
-        reason: IrErrorKind::IrreducibleControlFlow,
-    })?;
-    Ok(BlockId(raw))
 }
 
 fn resolve_branch_target(
@@ -382,6 +327,18 @@ fn unify_endpgm_blocks(blocks: &mut Vec<CfgBlock>) -> Result<(), ShaderError> {
     Ok(())
 }
 
+fn reindex_and_analyze(
+    blocks: &mut Vec<CfgBlock>,
+    preds_idx: &mut Vec<Vec<usize>>,
+    succs_idx: &mut Vec<Vec<usize>>,
+    idom: &mut Vec<usize>,
+) -> Result<(), ShaderError> {
+    *blocks = reindex_blocks_rpo(blocks, BTreeMap::new())?.blocks;
+    (*preds_idx, *succs_idx) = rebuild_edges(blocks);
+    *idom = compute_dominators(blocks.len(), preds_idx)?;
+    Ok(())
+}
+
 fn reduce_and_normalize_latches(
     blocks: &mut Vec<CfgBlock>,
     preds_idx: &mut Vec<Vec<usize>>,
@@ -389,12 +346,29 @@ fn reduce_and_normalize_latches(
     idom: &mut Vec<usize>,
     next_route_slot: &mut u32,
 ) -> Result<(), ShaderError> {
-    make_reducible(blocks, preds_idx, succs_idx, idom, next_route_slot)?;
-    if normalize_loop_latches(blocks, succs_idx, idom)? {
-        reindex_and_analyze(blocks, preds_idx, succs_idx, idom)?;
-        make_reducible(blocks, preds_idx, succs_idx, idom, next_route_slot)?;
+    let max_rounds = blocks.len().saturating_add(1).max(2);
+    let mut converged = false;
+    for _ in 0..max_rounds {
+        let reduced = dispatch_cycle_entries(blocks, preds_idx, succs_idx, next_route_slot)?;
+        if reduced {
+            reindex_and_analyze(blocks, preds_idx, succs_idx, idom)?;
+        }
+        let normalized = normalize_loop_latches(blocks, succs_idx, idom)?;
+        if normalized {
+            reindex_and_analyze(blocks, preds_idx, succs_idx, idom)?;
+        }
+        if !reduced && !normalized {
+            converged = true;
+            break;
+        }
     }
-    Ok(())
+    if !converged {
+        return Err(ShaderError::InvalidIr {
+            block: BlockId(0),
+            reason: IrErrorKind::IrreducibleControlFlow,
+        });
+    }
+    verify_reducible(succs_idx, idom)
 }
 
 pub fn build_cfg(program: &DecodedProgram) -> Result<ControlFlowGraph, ShaderError> {
@@ -478,6 +452,6 @@ pub fn build_cfg(program: &DecodedProgram) -> Result<ControlFlowGraph, ShaderErr
             back_edge_preds,
         })
     } else {
-        reindex_blocks_rpo(blocks, back_edge_preds)
+        reindex_blocks_rpo(&blocks, back_edge_preds)
     }
 }

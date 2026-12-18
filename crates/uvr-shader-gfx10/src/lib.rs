@@ -3,8 +3,10 @@
 
 mod cfg;
 mod cfg_dom;
+mod cfg_graph;
 mod cfg_merge;
 mod cfg_reduce;
+mod cfg_route;
 mod cfg_struct;
 mod decoder;
 mod decoder_six;

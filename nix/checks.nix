@@ -137,6 +137,7 @@ let
           pkgs.stdenv.cc
           pkgs.wayland
         ];
+        SPIRV_VAL_BIN = "${pkgs.spirv-tools}/bin/spirv-val";
       }
       ''
         export CARGO_HOME="$TMPDIR/cargo-home"

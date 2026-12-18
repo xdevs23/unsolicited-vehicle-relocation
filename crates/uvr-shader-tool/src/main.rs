@@ -343,6 +343,9 @@ fn main() -> ExitCode {
 }
 
 #[cfg(test)]
+mod tests_cfg_spirv;
+
+#[cfg(test)]
 mod tests {
     use std::error::Error;
     use std::ffi::OsString;

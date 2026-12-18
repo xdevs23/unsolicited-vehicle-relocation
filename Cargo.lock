@@ -910,10 +910,8 @@ dependencies = [
 name = "uvr-shader-gfx10"
 version = "0.1.0"
 dependencies = [
- "uvr-gfx-core",
  "uvr-registry-core",
  "uvr-shader-core",
- "uvr-shader-spirv",
 ]
 
 [[package]]

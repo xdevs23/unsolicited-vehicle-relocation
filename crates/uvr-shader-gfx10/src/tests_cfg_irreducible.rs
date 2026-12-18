@@ -1,39 +1,35 @@
 // SPDX-License-Identifier: MIT
 
-use std::collections::BTreeSet;
-use std::io::Write;
-use std::process::{Command, Stdio};
+use std::collections::{BTreeMap, BTreeSet};
 
-use uvr_gfx_core::{PipelineStageMask, SubgroupControlFlags, SubgroupOperationFlags};
-use uvr_registry_core::LayerStore;
-use uvr_shader_core::{
-    BlockId, DecodedContainer, IrModule, IrOp, LoweringFeatureFlags, LoweringTarget,
-    RegisterContract, ShaderStage, SpirvEmitterSlot, WaveSize,
-};
+use uvr_shader_core::{BlockId, DecodedContainer, IrOp, RegisterContract, ShaderStage, WaveSize};
 
 use crate::cfg::{BranchCondKind, CfgBlock, CfgTerminator, ControlFlowGraph, build_cfg};
-use crate::cfg_dom::{compute_dominators, dominates, verify_reducible};
-use crate::cfg_struct::rebuild_edges;
-use crate::decoder::{DecodedProgram, decode_program};
+use crate::cfg_dom::{compute_dominators, compute_post_dominators, dominates, verify_reducible};
+use crate::cfg_route::emit_route_dispatch_and_trampolines;
+use crate::cfg_struct::{rebuild_edges, structurize_shared_tails};
+use crate::decoder::decode_program;
 use crate::lift::lift_module;
 use crate::opcodes::{
     SOPP_OP_BRANCH, SOPP_OP_CBRANCH_SCC0, SOPP_OP_CBRANCH_SCC1, SOPP_OP_ENDPGM, SOPP_OP_NOP,
 };
 
-fn words_to_bytes(words: &[u32]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(words.len() * 4);
-    for &w in words {
-        out.extend_from_slice(&w.to_le_bytes());
-    }
-    out
-}
-
 fn sopp(op: u8, simm16: i16) -> u32 {
     (0x17Fu32 << 23) | (u32::from(op) << 16) | u32::from(u16::from_ne_bytes(simm16.to_ne_bytes()))
 }
 
-fn compute_container(bytecode: Vec<u8>) -> DecodedContainer {
-    DecodedContainer {
+fn build_and_verify(words: &[u32]) -> ControlFlowGraph {
+    let mut bytecode = Vec::with_capacity(words.len() * 4);
+    for &w in words {
+        bytecode.extend_from_slice(&w.to_le_bytes());
+    }
+    let Ok(prog) = decode_program(&bytecode, WaveSize::Wave32) else {
+        panic!("test program must decode");
+    };
+    let Ok(cfg) = build_cfg(&prog) else {
+        panic!("test program CFG must build");
+    };
+    let container = DecodedContainer {
         stage: ShaderStage::Compute,
         hw_stage: ShaderStage::Compute,
         bytecode,
@@ -48,6 +44,46 @@ fn compute_container(bytecode: Vec<u8>) -> DecodedContainer {
             fragment_attr_locations: Vec::new(),
         },
         content_digest: [0u8; 32],
+    };
+    assert_dense_reducible_cfg(&cfg);
+    let Ok(module) = lift_module(&container, &prog, &cfg) else {
+        panic!("restructured CFG must lift to IR");
+    };
+    for (&header, latches) in &cfg.back_edge_preds {
+        let Some(info) = cfg.blocks[block_index(header)].loop_header else {
+            panic!("loop header {header:?} must carry loop merge info");
+        };
+        assert_eq!(latches.as_slice(), &[info.continue_block]);
+        let ops = &module.blocks[block_index(header)].instructions;
+        let [.., merge_inst, terminator] = ops.as_slice() else {
+            panic!("loop header {header:?} must end in a loop merge and a branch");
+        };
+        assert!(matches!(
+            merge_inst.op,
+            IrOp::LoopMerge {
+                merge_block,
+                continue_block
+            } if merge_block == info.merge_block && continue_block == info.continue_block
+        ));
+        assert!(matches!(
+            terminator.op,
+            IrOp::Branch { .. } | IrOp::BranchConditional { .. }
+        ));
+    }
+    cfg
+}
+
+fn cfg_block(id: u32, terminator: CfgTerminator) -> CfgBlock {
+    let inst = usize::try_from(id).unwrap_or(0);
+    CfgBlock {
+        id: BlockId(id),
+        inst_start: inst,
+        inst_end: inst + 1,
+        preds: Vec::new(),
+        succs: Vec::new(),
+        terminator,
+        loop_header: None,
+        cfg_route_write: None,
     }
 }
 
@@ -55,82 +91,97 @@ fn block_index(id: BlockId) -> usize {
     usize::try_from(id.0).unwrap_or(usize::MAX)
 }
 
-fn is_route_dispatch(block: &CfgBlock) -> bool {
-    matches!(
-        block.terminator,
-        CfgTerminator::CondBranch {
-            cond: BranchCondKind::CfgRouteEq { .. },
-            ..
-        }
-    )
+#[derive(Clone, Copy)]
+enum EdgeSide {
+    Unconditional,
+    True,
+    False,
 }
 
-fn validate_spirv(words: &[u32]) {
-    let explicit_bin = std::env::var_os("SPIRV_VAL_BIN");
-    let program = explicit_bin
-        .as_deref()
-        .unwrap_or_else(|| std::ffi::OsStr::new("spirv-val"));
-    let mut child = match Command::new(program)
-        .args(["--target-env", "vulkan1.2", "-"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-    {
-        Ok(child) => child,
-        Err(err) => {
-            assert!(
-                explicit_bin.is_none(),
-                "failed spawning SPIRV_VAL_BIN ({}): {err}",
-                program.to_string_lossy()
-            );
-            return;
-        }
+fn find_lifted_block(cfg: &ControlFlowGraph, inst_start: usize, inst_end: usize) -> &CfgBlock {
+    let owners: Vec<&CfgBlock> = cfg
+        .blocks
+        .iter()
+        .filter(|b| b.inst_start == inst_start && b.inst_end == inst_end)
+        .collect();
+    let [owner] = owners.as_slice() else {
+        panic!("block {inst_start}..{inst_end} must be lifted exactly once");
     };
-    if let Some(mut stdin) = child.stdin.take() {
-        let mut bytes = Vec::with_capacity(words.len() * 4);
-        for &w in words {
-            bytes.extend_from_slice(&w.to_le_bytes());
+    owner
+}
+
+fn follow_routed_edge(
+    cfg: &ControlFlowGraph,
+    start: BlockId,
+    initial_write: Option<(u32, u32)>,
+) -> (BlockId, bool) {
+    let mut routes: BTreeMap<u32, u32> = BTreeMap::new();
+    if let Some((slot, value)) = initial_write {
+        routes.extend([(slot, value)]);
+    }
+    let mut current = start;
+    let mut saw_dispatch = false;
+    let max_steps = cfg.blocks.len().saturating_mul(2).max(1);
+    for _ in 0..max_steps {
+        let block = &cfg.blocks[block_index(current)];
+        if block.inst_start < block.inst_end {
+            return (current, saw_dispatch);
         }
-        if let Err(err) = stdin.write_all(&bytes) {
-            panic!("failed writing SPIR-V to spirv-val: {err}");
+        if let Some((slot, value)) = block.cfg_route_write {
+            routes.extend([(slot, value)]);
+        }
+        match block.terminator {
+            CfgTerminator::Branch { target } => {
+                current = target;
+            }
+            CfgTerminator::CondBranch {
+                cond: BranchCondKind::CfgRouteEq { slot, value },
+                true_target,
+                false_target,
+                ..
+            } => {
+                let Some(&stored) = routes.get(&slot) else {
+                    panic!("route dispatch on slot {slot} reached without stored route value");
+                };
+                saw_dispatch = true;
+                current = if stored == value {
+                    true_target
+                } else {
+                    false_target
+                };
+            }
+            CfgTerminator::Endpgm => return (current, saw_dispatch),
+            CfgTerminator::CondBranch { .. } | CfgTerminator::Unreachable => {
+                panic!("unexpected synthetic terminator on block {current:?}");
+            }
         }
     }
-    match child.wait_with_output() {
-        Ok(out) => assert!(
-            out.status.success(),
-            "spirv-val failed: {}",
-            String::from_utf8_lossy(&out.stderr)
+    panic!("routed edge from {start:?} did not resolve within {max_steps} steps");
+}
+
+type BlockSpan = (usize, usize);
+
+fn assert_route(
+    cfg: &ControlFlowGraph,
+    src: BlockSpan,
+    side: EdgeSide,
+    dst: BlockSpan,
+    expect_dispatch: bool,
+) {
+    let src_block = find_lifted_block(cfg, src.0, src.1);
+    let dst_block = find_lifted_block(cfg, dst.0, dst.1);
+    let next = match (src_block.terminator, side) {
+        (CfgTerminator::Branch { target }, EdgeSide::Unconditional) => target,
+        (CfgTerminator::CondBranch { true_target, .. }, EdgeSide::True) => true_target,
+        (CfgTerminator::CondBranch { false_target, .. }, EdgeSide::False) => false_target,
+        _ => panic!(
+            "block {:?} terminator {:?} does not match expected edge side",
+            src_block.id, src_block.terminator
         ),
-        Err(err) => panic!("failed waiting on spirv-val: {err}"),
-    }
-}
-
-fn emit_and_validate_spirv(module: &IrModule) {
-    let mut store = LayerStore::new();
-    uvr_shader_spirv::register(&mut store);
-    let Ok(emitter) = store.one::<SpirvEmitterSlot>() else {
-        panic!("SPIR-V emitter must register cleanly");
     };
-    let target = LoweringTarget {
-        subgroup_size: 32,
-        subgroup_min_size: Some(32),
-        subgroup_max_size: Some(64),
-        max_compute_workgroup_subgroups: None,
-        max_compute_shared_memory_bytes: 65536,
-        max_uniform_buffer_bytes: 65536,
-        subgroup_supported_stages: PipelineStageMask::all(),
-        subgroup_required_size_stages: PipelineStageMask::COMPUTE,
-        subgroup_quad_operations_in_all_stages: true,
-        subgroup_operations: SubgroupOperationFlags::all(),
-        subgroup_controls: SubgroupControlFlags::SIZE_CONTROL
-            | SubgroupControlFlags::COMPUTE_FULL_SUBGROUPS,
-        features: LoweringFeatureFlags::all(),
-    };
-    let Ok(spv) = emitter.emit(module, &target) else {
-        panic!("structured IR module must emit valid SPIR-V");
-    };
-    validate_spirv(&spv.words);
+    let (reached, saw_dispatch) = follow_routed_edge(cfg, next, src_block.cfg_route_write);
+    assert_eq!(reached, dst_block.id);
+    assert_eq!(saw_dispatch, expect_dispatch);
 }
 
 fn assert_dense_reducible_cfg(cfg: &ControlFlowGraph) {
@@ -168,121 +219,51 @@ fn assert_dense_reducible_cfg(cfg: &ControlFlowGraph) {
 
     let mut seen_merges = BTreeSet::new();
     let mut continue_blocks = BTreeSet::new();
+    let mut check_merge = |owner: BlockId, merge: BlockId| {
+        assert_ne!(merge, owner);
+        assert!(seen_merges.insert(merge));
+        let m_idx = block_index(merge);
+        assert!(m_idx < count);
+        if m_idx < reachable_len {
+            assert!(dominates(&idom, block_index(owner), m_idx));
+        }
+    };
     for block in &cfg.blocks {
         if let Some(info) = block.loop_header {
-            assert_ne!(info.merge_block, block.id);
-            assert!(seen_merges.insert(info.merge_block));
+            check_merge(block.id, info.merge_block);
             continue_blocks.extend([info.continue_block]);
-            let m_idx = block_index(info.merge_block);
-            assert!(m_idx < count);
-            if m_idx < reachable_len {
-                assert!(dominates(&idom, block_index(block.id), m_idx));
-            }
         }
         if let CfgTerminator::CondBranch {
             merge_block: Some(merge),
             ..
         } = block.terminator
         {
-            assert_ne!(merge, block.id);
-            assert!(seen_merges.insert(merge));
-            let m_idx = block_index(merge);
-            assert!(m_idx < count);
-            if m_idx < reachable_len {
-                assert!(dominates(&idom, block_index(block.id), m_idx));
-            }
+            check_merge(block.id, merge);
         }
     }
     assert!(seen_merges.is_disjoint(&continue_blocks));
 }
 
-fn assert_lifted_exactly_once(cfg: &ControlFlowGraph, inst_start: usize, inst_end: usize) {
-    let owners = cfg
-        .blocks
-        .iter()
-        .filter(|b| b.inst_start == inst_start && b.inst_end == inst_end)
-        .count();
-    assert_eq!(
-        owners, 1,
-        "block {inst_start}..{inst_end} must be lifted exactly once"
-    );
-}
-
-fn assert_reached_only_from_route_dispatch(
-    cfg: &ControlFlowGraph,
-    inst_start: usize,
-    inst_end: usize,
-) {
-    let owners: Vec<&CfgBlock> = cfg
-        .blocks
-        .iter()
-        .filter(|b| b.inst_start == inst_start && b.inst_end == inst_end)
-        .collect();
-    let [owner] = owners.as_slice() else {
-        panic!("block {inst_start}..{inst_end} must be lifted exactly once");
-    };
-    let [pred] = owner.preds.as_slice() else {
-        panic!("block {inst_start}..{inst_end} must have a single predecessor");
-    };
-    assert!(is_route_dispatch(&cfg.blocks[block_index(*pred)]));
-}
-
-fn verify_cfg_lift_and_spirv(
-    container: &DecodedContainer,
-    program: &DecodedProgram,
-    cfg: &ControlFlowGraph,
-) {
-    assert_dense_reducible_cfg(cfg);
-    let Ok(module) = lift_module(container, program, cfg) else {
-        panic!("restructured CFG must lift to IR");
-    };
-    for (&header, latches) in &cfg.back_edge_preds {
-        let Some(info) = cfg.blocks[block_index(header)].loop_header else {
-            panic!("loop header {header:?} must carry loop merge info");
-        };
-        assert_eq!(latches.as_slice(), &[info.continue_block]);
-        let ops = &module.blocks[block_index(header)].instructions;
-        let [.., merge_inst, terminator] = ops.as_slice() else {
-            panic!("loop header {header:?} must end in a loop merge and a branch");
-        };
-        assert!(matches!(
-            merge_inst.op,
-            IrOp::LoopMerge {
-                merge_block,
-                continue_block
-            } if merge_block == info.merge_block && continue_block == info.continue_block
-        ));
-        assert!(matches!(
-            terminator.op,
-            IrOp::Branch { .. } | IrOp::BranchConditional { .. }
-        ));
-    }
-    emit_and_validate_spirv(&module);
-}
-
 #[test]
-fn structures_two_entry_loop_behind_one_loop_header() {
-    let bytes = words_to_bytes(&[
+fn structures_two_entry_loop_with_exact_route_values() {
+    let cfg = build_and_verify(&[
         sopp(SOPP_OP_CBRANCH_SCC1, 1),
         sopp(SOPP_OP_BRANCH, 0),
         sopp(SOPP_OP_CBRANCH_SCC1, -2),
         sopp(SOPP_OP_ENDPGM, 0),
     ]);
-    let Ok(prog) = decode_program(&bytes, WaveSize::Wave32) else {
-        panic!("irreducible program must decode");
-    };
-    let Ok(cfg) = build_cfg(&prog) else {
-        panic!("two-entry loop must be restructured");
-    };
     assert_eq!(cfg.back_edge_preds.len(), 1);
-    assert_reached_only_from_route_dispatch(&cfg, 1, 2);
-    assert_reached_only_from_route_dispatch(&cfg, 2, 3);
-    verify_cfg_lift_and_spirv(&compute_container(bytes), &prog, &cfg);
+    assert!(find_lifted_block(&cfg, 1, 2).cfg_route_write.is_some());
+    assert_route(&cfg, (0, 1), EdgeSide::True, (2, 3), true);
+    assert_route(&cfg, (0, 1), EdgeSide::False, (1, 2), true);
+    assert_route(&cfg, (1, 2), EdgeSide::Unconditional, (2, 3), true);
+    assert_route(&cfg, (2, 3), EdgeSide::True, (1, 2), true);
+    assert_route(&cfg, (2, 3), EdgeSide::False, (3, 4), false);
 }
 
 #[test]
 fn structures_two_entry_cycle_inside_reducible_loop() {
-    let bytes = words_to_bytes(&[
+    let cfg = build_and_verify(&[
         sopp(SOPP_OP_CBRANCH_SCC0, 5),
         sopp(SOPP_OP_CBRANCH_SCC1, 1),
         sopp(SOPP_OP_BRANCH, 0),
@@ -291,103 +272,46 @@ fn structures_two_entry_cycle_inside_reducible_loop() {
         sopp(SOPP_OP_ENDPGM, 0),
         sopp(SOPP_OP_ENDPGM, 0),
     ]);
-    let Ok(prog) = decode_program(&bytes, WaveSize::Wave32) else {
-        panic!("nested irreducible program must decode");
-    };
-    let Ok(cfg) = build_cfg(&prog) else {
-        panic!("two-entry cycle inside a loop must be restructured");
-    };
     assert_eq!(cfg.back_edge_preds.len(), 2);
-    assert_reached_only_from_route_dispatch(&cfg, 2, 3);
-    assert_reached_only_from_route_dispatch(&cfg, 3, 4);
-    verify_cfg_lift_and_spirv(&compute_container(bytes), &prog, &cfg);
+    assert_route(&cfg, (1, 2), EdgeSide::True, (3, 4), true);
+    assert_route(&cfg, (1, 2), EdgeSide::False, (2, 3), true);
+    assert_route(&cfg, (2, 3), EdgeSide::Unconditional, (3, 4), true);
+    assert_route(&cfg, (3, 4), EdgeSide::True, (2, 3), true);
+    assert_route(&cfg, (3, 4), EdgeSide::False, (4, 5), false);
 }
 
 #[test]
 fn structures_cycle_created_by_shared_tail_restructuring() {
-    let bytes = words_to_bytes(&[
+    let cfg = build_and_verify(&[
         sopp(SOPP_OP_CBRANCH_SCC1, 2),
         sopp(SOPP_OP_CBRANCH_SCC0, 1),
         sopp(SOPP_OP_BRANCH, 1),
         sopp(SOPP_OP_CBRANCH_SCC0, -2),
         sopp(SOPP_OP_ENDPGM, 0),
     ]);
-    let Ok(prog) = decode_program(&bytes, WaveSize::Wave32) else {
-        panic!("crossing shared-tail program must decode");
-    };
-    let Ok(cfg) = build_cfg(&prog) else {
-        panic!("crossing shared-tail CFG must be restructured");
-    };
-    for inst in 0..prog.instructions.len() {
-        assert_lifted_exactly_once(&cfg, inst, inst + 1);
-    }
-    verify_cfg_lift_and_spirv(&compute_container(bytes), &prog, &cfg);
+    assert_route(&cfg, (0, 1), EdgeSide::True, (3, 4), true);
+    assert_route(&cfg, (0, 1), EdgeSide::False, (1, 2), false);
+    assert_route(&cfg, (1, 2), EdgeSide::True, (3, 4), true);
+    assert_route(&cfg, (1, 2), EdgeSide::False, (2, 3), true);
+    assert_route(&cfg, (2, 3), EdgeSide::Unconditional, (4, 5), false);
+    assert_route(&cfg, (3, 4), EdgeSide::True, (2, 3), true);
+    assert_route(&cfg, (3, 4), EdgeSide::False, (4, 5), true);
 }
 
 #[test]
-fn structures_loop_with_exits_that_never_rejoin() {
-    let bytes = words_to_bytes(&[
+fn structures_loop_with_exits_that_never_rejoin_and_multi_level_breaks() {
+    let exits_cfg = build_and_verify(&[
         sopp(SOPP_OP_NOP, 0),
         sopp(SOPP_OP_CBRANCH_SCC1, 2),
         sopp(SOPP_OP_CBRANCH_SCC0, -2),
         sopp(SOPP_OP_ENDPGM, 0),
         sopp(SOPP_OP_ENDPGM, 0),
     ]);
-    let Ok(prog) = decode_program(&bytes, WaveSize::Wave32) else {
-        panic!("loop with two exits must decode");
-    };
-    let Ok(cfg) = build_cfg(&prog) else {
-        panic!("loop with two exits that never rejoin must be restructured");
-    };
-    assert_eq!(cfg.back_edge_preds.len(), 1);
-    assert_lifted_exactly_once(&cfg, 3, 4);
-    assert_lifted_exactly_once(&cfg, 4, 5);
-    verify_cfg_lift_and_spirv(&compute_container(bytes), &prog, &cfg);
-}
+    assert_eq!(exits_cfg.back_edge_preds.len(), 1);
+    assert_route(&exits_cfg, (1, 2), EdgeSide::True, (4, 5), false);
+    assert_route(&exits_cfg, (2, 3), EdgeSide::False, (3, 4), false);
 
-#[test]
-fn structures_three_entry_irreducible_cycle_and_validates_spirv() {
-    let bytes = words_to_bytes(&[
-        sopp(SOPP_OP_CBRANCH_SCC0, 2),
-        sopp(SOPP_OP_CBRANCH_SCC1, 2),
-        sopp(SOPP_OP_BRANCH, 0),
-        sopp(SOPP_OP_CBRANCH_SCC0, 1),
-        sopp(SOPP_OP_CBRANCH_SCC1, -3),
-        sopp(SOPP_OP_CBRANCH_SCC0, -3),
-        sopp(SOPP_OP_ENDPGM, 0),
-    ]);
-    let Ok(prog) = decode_program(&bytes, WaveSize::Wave32) else {
-        panic!("three-entry irreducible program must decode");
-    };
-    let Ok(cfg) = build_cfg(&prog) else {
-        panic!("three-entry irreducible CFG must be restructured");
-    };
-    assert_eq!(cfg.back_edge_preds.len(), 1);
-    verify_cfg_lift_and_spirv(&compute_container(bytes), &prog, &cfg);
-}
-
-#[test]
-fn structures_shared_tail_crossing_multiple_endpgm_exits() {
-    let bytes = words_to_bytes(&[
-        sopp(SOPP_OP_CBRANCH_SCC0, 2),
-        sopp(SOPP_OP_CBRANCH_SCC1, 3),
-        sopp(SOPP_OP_ENDPGM, 0),
-        sopp(SOPP_OP_NOP, 0),
-        sopp(SOPP_OP_BRANCH, 0),
-        sopp(SOPP_OP_ENDPGM, 0),
-    ]);
-    let Ok(prog) = decode_program(&bytes, WaveSize::Wave32) else {
-        panic!("multi-endpgm shared-tail program must decode");
-    };
-    let Ok(cfg) = build_cfg(&prog) else {
-        panic!("multi-endpgm shared-tail CFG must be restructured");
-    };
-    verify_cfg_lift_and_spirv(&compute_container(bytes), &prog, &cfg);
-}
-
-#[test]
-fn structures_nested_loops_with_multi_level_break_to_outer_exit() {
-    let bytes = words_to_bytes(&[
+    let nested_cfg = build_and_verify(&[
         sopp(SOPP_OP_NOP, 0),
         sopp(SOPP_OP_CBRANCH_SCC0, 4),
         sopp(SOPP_OP_CBRANCH_SCC1, 3),
@@ -396,12 +320,164 @@ fn structures_nested_loops_with_multi_level_break_to_outer_exit() {
         sopp(SOPP_OP_CBRANCH_SCC1, -5),
         sopp(SOPP_OP_ENDPGM, 0),
     ]);
-    let Ok(prog) = decode_program(&bytes, WaveSize::Wave32) else {
-        panic!("multi-level break loop program must decode");
+    assert_eq!(nested_cfg.back_edge_preds.len(), 2);
+    assert_route(&nested_cfg, (1, 2), EdgeSide::True, (6, 7), false);
+    assert_route(&nested_cfg, (2, 3), EdgeSide::True, (6, 7), true);
+    assert_route(&nested_cfg, (3, 4), EdgeSide::False, (4, 6), true);
+}
+
+#[test]
+fn structures_three_entry_irreducible_cycle_with_exact_routes() {
+    let cfg = build_and_verify(&[
+        sopp(SOPP_OP_CBRANCH_SCC0, 2),
+        sopp(SOPP_OP_CBRANCH_SCC1, 2),
+        sopp(SOPP_OP_BRANCH, 0),
+        sopp(SOPP_OP_CBRANCH_SCC0, 1),
+        sopp(SOPP_OP_CBRANCH_SCC1, -3),
+        sopp(SOPP_OP_CBRANCH_SCC0, -3),
+        sopp(SOPP_OP_ENDPGM, 0),
+    ]);
+    assert_eq!(cfg.back_edge_preds.len(), 1);
+    assert_route(&cfg, (0, 1), EdgeSide::True, (3, 4), true);
+    assert_route(&cfg, (1, 2), EdgeSide::True, (4, 5), true);
+    assert_route(&cfg, (1, 2), EdgeSide::False, (2, 3), true);
+    assert_route(&cfg, (2, 3), EdgeSide::Unconditional, (3, 4), true);
+    assert_route(&cfg, (3, 4), EdgeSide::True, (5, 6), false);
+    assert_route(&cfg, (3, 4), EdgeSide::False, (4, 5), true);
+    assert_route(&cfg, (4, 5), EdgeSide::True, (2, 3), true);
+    assert_route(&cfg, (4, 5), EdgeSide::False, (5, 6), false);
+    assert_route(&cfg, (5, 6), EdgeSide::True, (3, 4), true);
+    assert_route(&cfg, (5, 6), EdgeSide::False, (6, 7), false);
+}
+
+#[test]
+fn structures_zero_exit_loop_selection_with_join_merge_block() {
+    let cfg = build_and_verify(&[
+        sopp(SOPP_OP_CBRANCH_SCC1, 2),
+        sopp(SOPP_OP_NOP, 0),
+        sopp(SOPP_OP_BRANCH, 1),
+        sopp(SOPP_OP_NOP, 0),
+        sopp(SOPP_OP_BRANCH, 0),
+        sopp(SOPP_OP_BRANCH, -6),
+    ]);
+    assert_eq!(cfg.back_edge_preds.len(), 1);
+    let sel_block = find_lifted_block(&cfg, 0, 1);
+    let join_block = find_lifted_block(&cfg, 4, 5);
+    let latch_block = find_lifted_block(&cfg, 5, 6);
+    assert!(matches!(
+        sel_block.terminator,
+        CfgTerminator::CondBranch {
+            merge_block: Some(merge),
+            ..
+        } if merge == join_block.id
+    ));
+    let Some(loop_info) = cfg.blocks.iter().find_map(|b| b.loop_header) else {
+        panic!("zero-exit loop must have a loop header");
     };
-    let Ok(cfg) = build_cfg(&prog) else {
-        panic!("nested loops with multi-level break must be restructured");
+    assert_eq!(loop_info.continue_block, latch_block.id);
+    assert_eq!(
+        cfg.blocks[block_index(loop_info.merge_block)].terminator,
+        CfgTerminator::Unreachable
+    );
+
+    let cfg2 = build_and_verify(&[
+        sopp(SOPP_OP_CBRANCH_SCC1, 2),
+        sopp(SOPP_OP_NOP, 0),
+        sopp(SOPP_OP_BRANCH, 1),
+        sopp(SOPP_OP_NOP, 0),
+        sopp(SOPP_OP_BRANCH, -5),
+    ]);
+    let sel2 = find_lifted_block(&cfg2, 0, 1);
+    let latch2 = find_lifted_block(&cfg2, 4, 5);
+    let CfgTerminator::CondBranch {
+        merge_block: Some(landing),
+        ..
+    } = sel2.terminator
+    else {
+        panic!("interior selection must have a merge block");
     };
-    assert_eq!(cfg.back_edge_preds.len(), 2);
-    verify_cfg_lift_and_spirv(&compute_container(bytes), &prog, &cfg);
+    assert_eq!(
+        cfg2.blocks[block_index(landing)].terminator,
+        CfgTerminator::Branch { target: latch2.id }
+    );
+}
+
+#[test]
+fn structurizes_multiple_disjoint_shared_tail_regions_in_single_round() {
+    let cond = |c, t, f| CfgTerminator::CondBranch {
+        cond: c,
+        true_target: BlockId(t),
+        false_target: BlockId(f),
+        merge_block: None,
+    };
+    let mut blocks = vec![
+        cfg_block(0, cond(BranchCondKind::Scc0, 2, 1)),
+        cfg_block(1, cond(BranchCondKind::Scc1, 3, 4)),
+        cfg_block(2, cond(BranchCondKind::Scc1, 3, 4)),
+        cfg_block(3, CfgTerminator::Branch { target: BlockId(4) }),
+        cfg_block(4, CfgTerminator::Branch { target: BlockId(5) }),
+        cfg_block(5, cond(BranchCondKind::Scc0, 7, 6)),
+        cfg_block(6, cond(BranchCondKind::Scc1, 8, 9)),
+        cfg_block(7, cond(BranchCondKind::Scc1, 8, 9)),
+        cfg_block(8, CfgTerminator::Branch { target: BlockId(9) }),
+        cfg_block(9, CfgTerminator::Endpgm),
+    ];
+    let (preds, succs) = rebuild_edges(&mut blocks);
+    let Ok(idom) = compute_dominators(blocks.len(), &preds) else {
+        panic!("dominators must compute");
+    };
+    let Ok(post_dom) = compute_post_dominators(blocks.len(), &succs) else {
+        panic!("post-dominators must compute");
+    };
+    let mut next_route_slot = 0u32;
+    let Ok(changed) = structurize_shared_tails(
+        &mut blocks,
+        &preds,
+        &succs,
+        &idom,
+        &post_dom,
+        &mut next_route_slot,
+    ) else {
+        panic!("disjoint shared-tail regions must structurize");
+    };
+    assert!(changed);
+    assert_eq!(next_route_slot, 2);
+}
+
+#[test]
+fn places_direct_route_write_on_plain_unconditional_branch_source() {
+    let mut blocks = vec![
+        cfg_block(0, CfgTerminator::Branch { target: BlockId(2) }),
+        cfg_block(1, CfgTerminator::Branch { target: BlockId(3) }),
+        cfg_block(2, CfgTerminator::Endpgm),
+        cfg_block(3, CfgTerminator::Endpgm),
+    ];
+    blocks[1].cfg_route_write = Some((7, 9));
+    if let Err(err) = emit_route_dispatch_and_trampolines(&mut blocks, &[0, 1], &[2, 3], 0) {
+        panic!("route dispatch emission must succeed: {err}");
+    }
+    assert_eq!(blocks[0].cfg_route_write, Some((0, 0)));
+    assert_eq!(
+        blocks[0].terminator,
+        CfgTerminator::Branch { target: BlockId(4) }
+    );
+    assert_eq!(blocks[1].cfg_route_write, Some((7, 9)));
+    assert_eq!(
+        blocks[1].terminator,
+        CfgTerminator::Branch { target: BlockId(5) }
+    );
+    assert_eq!(blocks[5].cfg_route_write, Some((0, 1)));
+    assert_eq!(
+        blocks[5].terminator,
+        CfgTerminator::Branch { target: BlockId(4) }
+    );
+    assert_eq!(
+        blocks[4].terminator,
+        CfgTerminator::CondBranch {
+            cond: BranchCondKind::CfgRouteEq { slot: 0, value: 0 },
+            true_target: BlockId(2),
+            false_target: BlockId(3),
+            merge_block: None,
+        }
+    );
 }

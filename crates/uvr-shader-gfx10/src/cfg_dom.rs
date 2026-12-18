@@ -4,7 +4,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use uvr_shader_core::{IrErrorKind, ShaderError};
 
-use crate::cfg::block_id_from_usize;
+use crate::cfg_graph::{
+    UNVISITED, block_id_from_usize, induced_subgraph_succs, strongly_connected_components,
+};
 
 fn intersect_dom(idom: &[Option<usize>], mut a: usize, mut b: usize) -> Option<usize> {
     while a != b {
@@ -120,17 +122,17 @@ impl DomTree {
     pub fn for_each_dominated_excluding(
         &self,
         header: usize,
-        excluded: Option<usize>,
+        excluded: usize,
         mut visit: impl FnMut(usize),
     ) {
         let mut stack = vec![header];
         while let Some(u) = stack.pop() {
-            if excluded == Some(u) {
+            if u == excluded {
                 continue;
             }
             visit(u);
             for &child in &self.children[u] {
-                if excluded != Some(child) {
+                if child != excluded {
                     stack.push(child);
                 }
             }
@@ -165,23 +167,15 @@ pub fn verify_reducible(succs: &[Vec<usize>], idom: &[usize]) -> Result<(), Shad
     Ok(())
 }
 
-pub fn compute_post_dominators(
+fn solve_reverse_post_dominators(
     num_blocks: usize,
-    succs: &[Vec<usize>],
-) -> Result<Vec<Option<usize>>, ShaderError> {
+    rev_succs: &[Vec<usize>],
+    seeds: &[usize],
+    allowed: &[bool],
+    ipdom: &mut [Option<usize>],
+) -> Result<Vec<bool>, ShaderError> {
     let exit = num_blocks;
     let total = num_blocks + 1;
-    let mut rev_succs = vec![Vec::new(); total];
-    for (u, edges) in succs.iter().enumerate() {
-        if edges.is_empty() {
-            rev_succs[exit].push(u);
-        } else {
-            for &v in edges {
-                rev_succs[v].push(u);
-            }
-        }
-    }
-
     let mut visited = vec![false; total];
     let mut postorder = Vec::new();
     let mut stack = vec![(exit, false)];
@@ -195,8 +189,13 @@ pub fn compute_post_dominators(
         }
         visited[node] = true;
         stack.push((node, true));
-        for &next in &rev_succs[node] {
-            if !visited[next] {
+        let neighbors = if node == exit {
+            seeds
+        } else {
+            &rev_succs[node]
+        };
+        for &next in neighbors {
+            if next < num_blocks && allowed[next] && !visited[next] {
                 stack.push((next, false));
             }
         }
@@ -210,6 +209,13 @@ pub fn compute_post_dominators(
 
     let rpo_len = postorder.len();
     let mut rev_preds = vec![Vec::new(); rpo_len];
+    if let Some(exit_rpo) = rev_rpo_index[exit] {
+        for &seed in seeds {
+            if let Some(v_rpo) = rev_rpo_index[seed] {
+                rev_preds[v_rpo].push(exit_rpo);
+            }
+        }
+    }
     for (orig, edges) in rev_succs.iter().enumerate() {
         if let Some(u_rpo) = rev_rpo_index[orig] {
             for &v in edges {
@@ -221,14 +227,109 @@ pub fn compute_post_dominators(
     }
 
     let pdom_rpo = compute_dominators(rpo_len, &rev_preds)?;
-    let mut ipdom = vec![None; num_blocks];
-    for b in 0..num_blocks {
-        if let Some(rpo_idx) = rev_rpo_index[b] {
+    for &orig in &postorder {
+        if orig < num_blocks
+            && let Some(rpo_idx) = rev_rpo_index[orig]
+        {
             let parent_orig = postorder[pdom_rpo[rpo_idx]];
-            if parent_orig < num_blocks && parent_orig != b {
-                ipdom[b] = Some(parent_orig);
+            if parent_orig < num_blocks && parent_orig != orig {
+                ipdom[orig] = Some(parent_orig);
             }
         }
+    }
+    visited.truncate(num_blocks);
+    Ok(visited)
+}
+
+fn collect_infinite_loop_pseudo_exits(
+    unvisited: &[usize],
+    succs: &[Vec<usize>],
+    rev_succs: &[Vec<usize>],
+) -> Vec<usize> {
+    let mut local_pos = vec![UNVISITED; succs.len()];
+    let local_succs = induced_subgraph_succs(unvisited, succs, &mut local_pos);
+    for (local, &node) in unvisited.iter().enumerate() {
+        local_pos[node] = local;
+    }
+    let components = strongly_connected_components(&local_succs);
+    let mut comp_id = vec![0usize; unvisited.len()];
+    for (id, comp) in components.iter().enumerate() {
+        for &local in comp {
+            comp_id[local] = id;
+        }
+    }
+    let mut pseudo_exits = Vec::new();
+    for (id, comp) in components.iter().enumerate() {
+        let is_sink = comp
+            .iter()
+            .all(|&local| local_succs[local].iter().all(|&next| comp_id[next] == id));
+        if !is_sink {
+            continue;
+        }
+        let header = comp
+            .iter()
+            .map(|&local| unvisited[local])
+            .filter(|&node| {
+                node == 0
+                    || rev_succs[node]
+                        .iter()
+                        .any(|&pred| local_pos[pred] == UNVISITED || comp_id[local_pos[pred]] != id)
+            })
+            .min()
+            .or_else(|| comp.iter().map(|&local| unvisited[local]).min());
+        let Some(header) = header else {
+            continue;
+        };
+        for &local in comp {
+            let node = unvisited[local];
+            if succs[node].contains(&header) {
+                pseudo_exits.push(node);
+            }
+        }
+    }
+    pseudo_exits.sort_unstable();
+    pseudo_exits.dedup();
+    pseudo_exits
+}
+
+pub fn compute_post_dominators(
+    num_blocks: usize,
+    succs: &[Vec<usize>],
+) -> Result<Vec<Option<usize>>, ShaderError> {
+    let mut rev_succs = vec![Vec::new(); num_blocks];
+    let mut real_exits = Vec::new();
+    for (u, edges) in succs.iter().enumerate() {
+        if edges.is_empty() {
+            real_exits.push(u);
+        } else {
+            for &v in edges {
+                rev_succs[v].push(u);
+            }
+        }
+    }
+
+    let mut ipdom = vec![None; num_blocks];
+    let all_allowed = vec![true; num_blocks];
+    let visited = solve_reverse_post_dominators(
+        num_blocks,
+        &rev_succs,
+        &real_exits,
+        &all_allowed,
+        &mut ipdom,
+    )?;
+
+    let unvisited: Vec<usize> = (0..num_blocks).filter(|&b| !visited[b]).collect();
+    if !unvisited.is_empty() {
+        let pseudo_exits = collect_infinite_loop_pseudo_exits(&unvisited, succs, &rev_succs);
+        let unvisited_allowed: Vec<bool> = visited.iter().map(|&v| !v).collect();
+        let visited_inf = solve_reverse_post_dominators(
+            num_blocks,
+            &rev_succs,
+            &pseudo_exits,
+            &unvisited_allowed,
+            &mut ipdom,
+        )?;
+        debug_assert!(unvisited.iter().all(|&b| visited_inf[b]));
     }
     Ok(ipdom)
 }
