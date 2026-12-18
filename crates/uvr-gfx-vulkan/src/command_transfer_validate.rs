@@ -5,7 +5,7 @@ use uvr_gfx_core::{BufferImageCopyOp, GfxError, ImageCopyOp, ImageHandle, PixelF
 
 use crate::error::VulkanError;
 use crate::image::ImageRecord;
-use crate::image_format::copy_aspect_block_layout;
+use crate::image_format::vk_format_copy_block_layout;
 
 fn to_vk_offset3d(handle: ImageHandle, off: [u32; 3]) -> Result<vk::Offset3D, VulkanError> {
     let invalid = || VulkanError::from(GfxError::ImageCopyOutOfBounds { handle });
@@ -19,6 +19,7 @@ fn to_vk_offset3d(handle: ImageHandle, off: [u32; 3]) -> Result<vk::Offset3D, Vu
 #[derive(Clone, Copy)]
 pub(crate) struct ImageCopyTarget {
     pub handle: ImageHandle,
+    pub pixel_format: PixelFormat,
     pub extent: vk::Extent3D,
     pub mip_levels: u32,
     pub array_layers: u32,
@@ -32,9 +33,11 @@ impl ImageCopyTarget {
         img: &ImageRecord,
         aspect: vk::ImageAspectFlags,
     ) -> Result<Self, VulkanError> {
-        let (block_bytes, block_extent) = block_layout_for_format(img.pixel_format, aspect)?;
+        let (block_bytes, block_extent) =
+            block_layout_for_vk_format(img.pixel_format, img.vk_format, aspect)?;
         Ok(Self {
             handle,
+            pixel_format: img.pixel_format,
             extent: img.extent,
             mip_levels: img.mip_levels,
             array_layers: img.array_layers,
@@ -44,12 +47,17 @@ impl ImageCopyTarget {
     }
 }
 
-pub(crate) fn block_layout_for_format(
-    format: PixelFormat,
+pub(crate) fn block_layout_for_vk_format(
+    pixel_format: PixelFormat,
+    vk_format: vk::Format,
     aspect: vk::ImageAspectFlags,
 ) -> Result<(u64, (u32, u32)), VulkanError> {
-    let unsupported = || VulkanError::from(GfxError::UnsupportedImageFormat { format });
-    let (bpe, bw, bh) = copy_aspect_block_layout(format, aspect).ok_or_else(unsupported)?;
+    let unsupported = || {
+        VulkanError::from(GfxError::UnsupportedImageFormat {
+            format: pixel_format,
+        })
+    };
+    let (bpe, bw, bh) = vk_format_copy_block_layout(vk_format, aspect).ok_or_else(unsupported)?;
     let block_w = u32::try_from(bw)
         .ok()
         .filter(|&v| v > 0)
@@ -161,6 +169,7 @@ pub(crate) fn validate_buffer_image_bounds(
     copy: BufferImageCopyOp,
     buffer_size: u64,
     format: PixelFormat,
+    vk_format: vk::Format,
     aspect: vk::ImageAspectFlags,
 ) -> Result<(), VulkanError> {
     let oob = |len: u64| {
@@ -180,7 +189,7 @@ pub(crate) fn validate_buffer_image_bounds(
             handle: copy.image,
         }));
     }
-    let (bpe, block_w, block_h) = copy_aspect_block_layout(format, aspect)
+    let (bpe, block_w, block_h) = vk_format_copy_block_layout(vk_format, aspect)
         .ok_or_else(|| VulkanError::from(GfxError::UnsupportedImageFormat { format }))?;
     if (copy.row_length_texels != 0 && !u64::from(copy.row_length_texels).is_multiple_of(block_w))
         || (copy.image_height_texels != 0
@@ -277,7 +286,9 @@ pub(crate) fn plan_image_copy_region(
         copy.extent,
     )?;
     if src_target.block_bytes != dst_target.block_bytes {
-        return Err(dst_oob());
+        return Err(VulkanError::from(GfxError::UnsupportedImageFormat {
+            format: dst_target.pixel_format,
+        }));
     }
     let vk_dst_offset = if src_target.block_extent == dst_target.block_extent {
         let dst_req = [

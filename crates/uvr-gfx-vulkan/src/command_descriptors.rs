@@ -16,7 +16,7 @@ pub struct ResolvedDescriptorBinding {
     pub set: u32,
     pub binding: u32,
     pub kind: DescriptorBindingKind,
-    pub image_component_type: ImageComponentType,
+    pub image_component_type: Option<ImageComponentType>,
     pub resource: DescriptorResourceRef,
 }
 
@@ -235,6 +235,14 @@ mod tests {
         }
     }
 
+    fn default_component(kind: DescriptorBindingKind) -> Option<ImageComponentType> {
+        matches!(
+            kind,
+            DescriptorBindingKind::SampledTexture | DescriptorBindingKind::StorageTexture
+        )
+        .then_some(ImageComponentType::Float)
+    }
+
     fn spec(set: u32, binding: u32, kind: DescriptorBindingKind) -> DescriptorBindingSpec {
         DescriptorBindingSpec {
             set,
@@ -242,7 +250,7 @@ mod tests {
             kind,
             count: 1,
             stages: PipelineStageMask::FRAGMENT,
-            image_component_type: ImageComponentType::Float,
+            image_component_type: default_component(kind),
         }
     }
 
@@ -264,7 +272,7 @@ mod tests {
             set,
             binding,
             kind,
-            image_component_type: ImageComponentType::Float,
+            image_component_type: default_component(kind),
             resource,
         }
     }

@@ -10,13 +10,18 @@ use crate::command_descriptor_bind::{
 };
 
 fn spec(set: u32, binding: u32, kind: DescriptorBindingKind, count: u32) -> DescriptorBindingSpec {
+    let image_component_type = matches!(
+        kind,
+        DescriptorBindingKind::SampledTexture | DescriptorBindingKind::StorageTexture
+    )
+    .then_some(ImageComponentType::Float);
     DescriptorBindingSpec {
         set,
         binding,
         kind,
         count,
         stages: PipelineStageMask::FRAGMENT,
-        image_component_type: ImageComponentType::Float,
+        image_component_type,
     }
 }
 

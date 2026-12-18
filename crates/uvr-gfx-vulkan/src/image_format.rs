@@ -31,8 +31,41 @@ pub(crate) fn resolve_srgb_sibling_format(
         .then_some(sibling_vk)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MutableViewPolicy {
+    None,
+    SrgbSibling(vk::Format),
+    BitCompatible32Bit([vk::Format; 3]),
+}
+
+impl MutableViewPolicy {
+    #[must_use]
+    pub(crate) fn allows_format(self, format: vk::Format) -> bool {
+        match self {
+            Self::None => false,
+            Self::SrgbSibling(alt) => format == alt,
+            Self::BitCompatible32Bit(family) => family.contains(&format),
+        }
+    }
+
+    #[must_use]
+    pub(crate) const fn reinterpret_32bit(
+        self,
+        expected: ImageComponentType,
+    ) -> Option<vk::Format> {
+        match self {
+            Self::BitCompatible32Bit([f32_fmt, u32_fmt, i32_fmt]) => Some(match expected {
+                ImageComponentType::Float => f32_fmt,
+                ImageComponentType::Uint => u32_fmt,
+                ImageComponentType::Sint => i32_fmt,
+            }),
+            Self::None | Self::SrgbSibling(_) => None,
+        }
+    }
+}
+
 #[must_use]
-pub(crate) const fn storage_32bit_format_family(format: vk::Format) -> Option<[vk::Format; 3]> {
+pub(crate) const fn format_family_32bit(format: vk::Format) -> Option<[vk::Format; 3]> {
     match format {
         vk::Format::R32_SFLOAT | vk::Format::R32_UINT | vk::Format::R32_SINT => Some([
             vk::Format::R32_SFLOAT,
@@ -55,36 +88,34 @@ pub(crate) const fn storage_32bit_format_family(format: vk::Format) -> Option<[v
     }
 }
 
-#[must_use]
-pub(crate) const fn reinterpret_storage_32bit_format(
-    format: vk::Format,
-    expected: ImageComponentType,
-) -> Option<vk::Format> {
-    let Some([f32_fmt, u32_fmt, i32_fmt]) = storage_32bit_format_family(format) else {
+pub(crate) fn select_32bit_mutable_family(
+    primary: vk::Format,
+    usage: vk::ImageUsageFlags,
+    mut query_features: impl FnMut(vk::Format) -> vk::FormatFeatureFlags,
+) -> Option<[vk::Format; 3]> {
+    let mut required_features = vk::FormatFeatureFlags::empty();
+    if usage.contains(vk::ImageUsageFlags::SAMPLED) {
+        required_features |= vk::FormatFeatureFlags::SAMPLED_IMAGE;
+    }
+    if usage.contains(vk::ImageUsageFlags::STORAGE) {
+        required_features |= vk::FormatFeatureFlags::STORAGE_IMAGE;
+    }
+    if required_features.is_empty() {
         return None;
-    };
-    Some(match expected {
-        ImageComponentType::Float => f32_fmt,
-        ImageComponentType::Uint => u32_fmt,
-        ImageComponentType::Sint => i32_fmt,
-    })
+    }
+    let family = format_family_32bit(primary)?;
+    let supported = family
+        .into_iter()
+        .all(|fmt| fmt == primary || query_features(fmt).contains(required_features));
+    supported.then_some(family)
 }
 
-pub(crate) fn resolve_storage_32bit_mutable(
+pub(crate) fn resolve_32bit_mutable_family(
     ctx: &AllocatorContext<'_>,
     primary: vk::Format,
     usage: vk::ImageUsageFlags,
-) -> bool {
-    if !usage.contains(vk::ImageUsageFlags::STORAGE) {
-        return false;
-    }
-    let Some(family) = storage_32bit_format_family(primary) else {
-        return false;
-    };
-    family.into_iter().all(|fmt| {
-        fmt == primary
-            || query_optimal_features(ctx, fmt).contains(vk::FormatFeatureFlags::STORAGE_IMAGE)
-    })
+) -> Option<[vk::Format; 3]> {
+    select_32bit_mutable_family(primary, usage, |fmt| query_optimal_features(ctx, fmt))
 }
 
 #[must_use]
@@ -101,44 +132,95 @@ pub fn format_aspect_mask(format: vk::Format) -> vk::ImageAspectFlags {
 }
 
 #[must_use]
-pub(crate) fn copy_aspect_block_layout(
-    format: PixelFormat,
+pub(crate) const fn vk_format_copy_block_layout(
+    vk_format: vk::Format,
     aspect: vk::ImageAspectFlags,
 ) -> Option<(u64, u64, u64)> {
-    if aspect == vk::ImageAspectFlags::STENCIL {
-        return Some((1, 1, 1));
-    }
-    if aspect == vk::ImageAspectFlags::DEPTH {
-        let bpe = match format {
-            PixelFormat::D16Unorm | PixelFormat::D16UnormS8Uint => 2,
-            PixelFormat::D24UnormS8Uint
-            | PixelFormat::D32Float
-            | PixelFormat::D32FloatS8X24Uint => 4,
-            _ => return None,
+    if aspect.as_raw() == vk::ImageAspectFlags::STENCIL.as_raw() {
+        return match vk_format {
+            vk::Format::D16_UNORM_S8_UINT
+            | vk::Format::D24_UNORM_S8_UINT
+            | vk::Format::D32_SFLOAT_S8_UINT => Some((1, 1, 1)),
+            _ => None,
         };
-        return Some((bpe, 1, 1));
     }
-    if aspect != vk::ImageAspectFlags::COLOR || format.is_depth_stencil() {
+    if aspect.as_raw() == vk::ImageAspectFlags::DEPTH.as_raw() {
+        return match vk_format {
+            vk::Format::D16_UNORM | vk::Format::D16_UNORM_S8_UINT => Some((2, 1, 1)),
+            vk::Format::D24_UNORM_S8_UINT
+            | vk::Format::D32_SFLOAT
+            | vk::Format::D32_SFLOAT_S8_UINT => Some((4, 1, 1)),
+            _ => None,
+        };
+    }
+    if aspect.as_raw() != vk::ImageAspectFlags::COLOR.as_raw() {
         return None;
     }
-    if let Some(bytes) = format.byte_size() {
-        return Some((u64::from(bytes), 1, 1));
-    }
-    match format {
-        PixelFormat::Bc1Unorm
-        | PixelFormat::Bc1UnormSrgb
-        | PixelFormat::Bc4Unorm
-        | PixelFormat::Bc4Snorm => Some((8, 4, 4)),
-        PixelFormat::Bc2Unorm
-        | PixelFormat::Bc2UnormSrgb
-        | PixelFormat::Bc3Unorm
-        | PixelFormat::Bc3UnormSrgb
-        | PixelFormat::Bc5Unorm
-        | PixelFormat::Bc5Snorm
-        | PixelFormat::Bc6hUf16
-        | PixelFormat::Bc6hSf16
-        | PixelFormat::Bc7Unorm
-        | PixelFormat::Bc7UnormSrgb => Some((16, 4, 4)),
+    match vk_format {
+        vk::Format::R32G32B32A32_SFLOAT
+        | vk::Format::R32G32B32A32_UINT
+        | vk::Format::R32G32B32A32_SINT => Some((16, 1, 1)),
+        vk::Format::R32G32B32_SFLOAT | vk::Format::R32G32B32_UINT | vk::Format::R32G32B32_SINT => {
+            Some((12, 1, 1))
+        }
+        vk::Format::R16G16B16A16_SFLOAT
+        | vk::Format::R16G16B16A16_UNORM
+        | vk::Format::R16G16B16A16_UINT
+        | vk::Format::R16G16B16A16_SNORM
+        | vk::Format::R16G16B16A16_SINT
+        | vk::Format::R32G32_SFLOAT
+        | vk::Format::R32G32_UINT
+        | vk::Format::R32G32_SINT => Some((8, 1, 1)),
+        vk::Format::A2B10G10R10_UNORM_PACK32
+        | vk::Format::A2B10G10R10_UINT_PACK32
+        | vk::Format::B10G11R11_UFLOAT_PACK32
+        | vk::Format::E5B9G9R9_UFLOAT_PACK32
+        | vk::Format::R8G8B8A8_UNORM
+        | vk::Format::R8G8B8A8_SRGB
+        | vk::Format::R8G8B8A8_UINT
+        | vk::Format::R8G8B8A8_SNORM
+        | vk::Format::R8G8B8A8_SINT
+        | vk::Format::B8G8R8A8_UNORM
+        | vk::Format::B8G8R8A8_SRGB
+        | vk::Format::R16G16_SFLOAT
+        | vk::Format::R16G16_UNORM
+        | vk::Format::R16G16_UINT
+        | vk::Format::R16G16_SNORM
+        | vk::Format::R16G16_SINT
+        | vk::Format::R32_SFLOAT
+        | vk::Format::R32_UINT
+        | vk::Format::R32_SINT => Some((4, 1, 1)),
+        vk::Format::R8G8_UNORM
+        | vk::Format::R8G8_UINT
+        | vk::Format::R8G8_SNORM
+        | vk::Format::R8G8_SINT
+        | vk::Format::R16_SFLOAT
+        | vk::Format::R16_UNORM
+        | vk::Format::R16_UINT
+        | vk::Format::R16_SNORM
+        | vk::Format::R16_SINT
+        | vk::Format::R5G6B5_UNORM_PACK16
+        | vk::Format::A1R5G5B5_UNORM_PACK16
+        | vk::Format::A4R4G4B4_UNORM_PACK16 => Some((2, 1, 1)),
+        vk::Format::R8_UNORM
+        | vk::Format::R8_UINT
+        | vk::Format::R8_SNORM
+        | vk::Format::R8_SINT
+        | vk::Format::A8_UNORM_KHR => Some((1, 1, 1)),
+        vk::Format::BC1_RGBA_UNORM_BLOCK
+        | vk::Format::BC1_RGBA_SRGB_BLOCK
+        | vk::Format::BC4_UNORM_BLOCK
+        | vk::Format::BC4_SNORM_BLOCK => Some((8, 4, 4)),
+        vk::Format::BC2_UNORM_BLOCK
+        | vk::Format::BC2_SRGB_BLOCK
+        | vk::Format::BC3_UNORM_BLOCK
+        | vk::Format::BC3_SRGB_BLOCK
+        | vk::Format::BC5_UNORM_BLOCK
+        | vk::Format::BC5_SNORM_BLOCK
+        | vk::Format::BC6H_UFLOAT_BLOCK
+        | vk::Format::BC6H_SFLOAT_BLOCK
+        | vk::Format::BC7_UNORM_BLOCK
+        | vk::Format::BC7_SRGB_BLOCK => Some((16, 4, 4)),
         _ => None,
     }
 }
@@ -342,153 +424,6 @@ pub(crate) fn map_image_geometry(
 }
 
 #[cfg(test)]
-mod tests {
-    use ash::vk;
-    use uvr_gfx_core::{GfxError, ImageUsageFlags, PixelFormat};
-
-    use crate::image_format::{
-        filter_image_usage, format_aspect_mask, format_sampling_swizzle,
-        select_image_format_and_features,
-    };
-
-    #[test]
-    fn derives_aspect_masks_and_filters_usage_flags_by_format_features() {
-        assert_eq!(
-            format_aspect_mask(vk::Format::R8G8B8A8_UNORM),
-            vk::ImageAspectFlags::COLOR
-        );
-        assert_eq!(
-            format_aspect_mask(vk::Format::D32_SFLOAT),
-            vk::ImageAspectFlags::DEPTH
-        );
-        assert_eq!(
-            format_aspect_mask(vk::Format::D24_UNORM_S8_UINT),
-            vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL
-        );
-        assert_eq!(
-            format_aspect_mask(vk::Format::D16_UNORM_S8_UINT),
-            vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL
-        );
-
-        let color_usage = filter_image_usage(
-            ImageUsageFlags::COLOR_ATTACHMENT | ImageUsageFlags::STORAGE,
-            vk::ImageAspectFlags::COLOR,
-            vk::FormatFeatureFlags::SAMPLED_IMAGE
-                | vk::FormatFeatureFlags::TRANSFER_SRC
-                | vk::FormatFeatureFlags::TRANSFER_DST,
-        );
-        assert!(color_usage.contains(vk::ImageUsageFlags::TRANSFER_SRC));
-        assert!(color_usage.contains(vk::ImageUsageFlags::TRANSFER_DST));
-        assert!(color_usage.contains(vk::ImageUsageFlags::SAMPLED));
-        assert!(!color_usage.contains(vk::ImageUsageFlags::COLOR_ATTACHMENT));
-        assert!(!color_usage.contains(vk::ImageUsageFlags::STORAGE));
-
-        let depth_usage = filter_image_usage(
-            ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT | ImageUsageFlags::COLOR_ATTACHMENT,
-            vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL,
-            vk::FormatFeatureFlags::DEPTH_STENCIL_ATTACHMENT | vk::FormatFeatureFlags::TRANSFER_DST,
-        );
-        assert!(depth_usage.contains(vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT));
-        assert!(!depth_usage.contains(vk::ImageUsageFlags::COLOR_ATTACHMENT));
-        assert!(depth_usage.contains(vk::ImageUsageFlags::TRANSFER_DST));
-    }
-
-    #[test]
-    fn falls_back_depth_stencil_and_packed_16bit_image_formats() {
-        let d32_feats = vk::FormatFeatureFlags::DEPTH_STENCIL_ATTACHMENT
-            | vk::FormatFeatureFlags::SAMPLED_IMAGE;
-        let rgba8_feats =
-            vk::FormatFeatureFlags::COLOR_ATTACHMENT | vk::FormatFeatureFlags::SAMPLED_IMAGE;
-
-        let d16_res = select_image_format_and_features(PixelFormat::D16UnormS8Uint, false, |fmt| {
-            if fmt == vk::Format::D32_SFLOAT_S8_UINT {
-                d32_feats
-            } else {
-                vk::FormatFeatureFlags::empty()
-            }
-        });
-        assert_eq!(
-            d16_res.ok(),
-            Some((vk::Format::D32_SFLOAT_S8_UINT, d32_feats))
-        );
-
-        for packed in [
-            PixelFormat::B4G4R4A4Unorm,
-            PixelFormat::B5G5R5A1Unorm,
-            PixelFormat::B5G6R5Unorm,
-        ] {
-            let res = select_image_format_and_features(packed, false, |fmt| {
-                if fmt == vk::Format::R8G8B8A8_UNORM {
-                    rgba8_feats
-                } else {
-                    vk::FormatFeatureFlags::empty()
-                }
-            });
-            assert_eq!(res.ok(), Some((vk::Format::R8G8B8A8_UNORM, rgba8_feats)));
-        }
-
-        let unsupported =
-            select_image_format_and_features(PixelFormat::Unknown, false, |_| rgba8_feats);
-        assert_eq!(
-            unsupported.map_err(GfxError::from),
-            Err(GfxError::UnsupportedImageFormat {
-                format: PixelFormat::Unknown,
-            })
-        );
-    }
-
-    #[test]
-    fn selects_a8_unorm_khr_when_supported_and_falls_back_to_r8_unorm() {
-        let full_feats =
-            vk::FormatFeatureFlags::SAMPLED_IMAGE | vk::FormatFeatureFlags::COLOR_ATTACHMENT;
-        let r8_feats = full_feats | vk::FormatFeatureFlags::TRANSFER_DST;
-
-        let native =
-            select_image_format_and_features(PixelFormat::A8Unorm, true, |fmt| match fmt {
-                vk::Format::A8_UNORM_KHR => full_feats,
-                vk::Format::R8_UNORM => r8_feats,
-                _ => vk::FormatFeatureFlags::empty(),
-            });
-        assert_eq!(native.ok(), Some((vk::Format::A8_UNORM_KHR, full_feats)));
-
-        let sampled_only =
-            select_image_format_and_features(PixelFormat::A8Unorm, true, |fmt| match fmt {
-                vk::Format::A8_UNORM_KHR => vk::FormatFeatureFlags::SAMPLED_IMAGE,
-                vk::Format::R8_UNORM => r8_feats,
-                _ => vk::FormatFeatureFlags::empty(),
-            });
-        assert_eq!(sampled_only.ok(), Some((vk::Format::R8_UNORM, r8_feats)));
-
-        let empty_a8 =
-            select_image_format_and_features(PixelFormat::A8Unorm, true, |fmt| match fmt {
-                vk::Format::R8_UNORM => r8_feats,
-                _ => vk::FormatFeatureFlags::empty(),
-            });
-        assert_eq!(empty_a8.ok(), Some((vk::Format::R8_UNORM, r8_feats)));
-
-        let no_m5 =
-            select_image_format_and_features(PixelFormat::A8Unorm, false, |fmt| match fmt {
-                vk::Format::A8_UNORM_KHR => full_feats,
-                vk::Format::R8_UNORM => r8_feats,
-                _ => vk::FormatFeatureFlags::empty(),
-            });
-        assert_eq!(no_m5.ok(), Some((vk::Format::R8_UNORM, r8_feats)));
-    }
-
-    #[test]
-    fn swizzles_a8_unorm_backed_by_r8_unorm_to_alpha_channel() {
-        let Some(swizzle) = format_sampling_swizzle(PixelFormat::A8Unorm, vk::Format::R8_UNORM)
-        else {
-            panic!("expected sampling swizzle for A8Unorm backed by R8_UNORM");
-        };
-        assert_eq!(swizzle.r, vk::ComponentSwizzle::ZERO);
-        assert_eq!(swizzle.g, vk::ComponentSwizzle::ZERO);
-        assert_eq!(swizzle.b, vk::ComponentSwizzle::ZERO);
-        assert_eq!(swizzle.a, vk::ComponentSwizzle::R);
-        assert!(format_sampling_swizzle(PixelFormat::A8Unorm, vk::Format::A8_UNORM_KHR).is_none());
-        assert!(format_sampling_swizzle(PixelFormat::R8Unorm, vk::Format::R8_UNORM).is_none());
-        assert!(
-            format_sampling_swizzle(PixelFormat::A8Unorm, vk::Format::R8G8B8A8_UNORM).is_none()
-        );
-    }
-}
+#[forbid(unsafe_code)]
+#[path = "image_format_tests.rs"]
+mod tests;

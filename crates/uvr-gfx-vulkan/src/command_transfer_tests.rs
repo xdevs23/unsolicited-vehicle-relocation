@@ -8,25 +8,49 @@ use uvr_gfx_core::{
 };
 
 use crate::command_transfer_validate::{
-    ImageCopyTarget, block_layout_for_format, check_image_copy_overlap, copy_ranges_overlap,
+    ImageCopyTarget, block_layout_for_vk_format, check_image_copy_overlap, copy_ranges_overlap,
     image_boxes_overlap, plan_image_copy_region, validate_buffer_image_bounds,
     validate_image_copy_bounds,
 };
+use crate::pixel_format::map_pixel_format;
 
-fn target_for_format(
+fn img_handle(id: u64) -> ImageHandle {
+    let Some(nz) = NonZeroU64::new(id) else {
+        panic!("test image id must be non-zero");
+    };
+    ImageHandle::new(nz)
+}
+
+fn base_copy_op(src: ImageHandle, dst: ImageHandle, extent: [u32; 3]) -> ImageCopyOp {
+    ImageCopyOp {
+        src,
+        src_mip: 0,
+        src_layer: 0,
+        src_offset: [0, 0, 0],
+        dst,
+        dst_mip: 0,
+        dst_layer: 0,
+        dst_offset: [0, 0, 0],
+        extent,
+    }
+}
+
+fn target_for_vk_format(
     handle: ImageHandle,
-    format: PixelFormat,
+    pixel_format: PixelFormat,
+    vk_format: vk::Format,
     extent: [u32; 3],
     mip_levels: u32,
     array_layers: u32,
 ) -> ImageCopyTarget {
     let Ok((block_bytes, block_extent)) =
-        block_layout_for_format(format, vk::ImageAspectFlags::COLOR)
+        block_layout_for_vk_format(pixel_format, vk_format, vk::ImageAspectFlags::COLOR)
     else {
-        panic!("expected valid color block layout for {format:?}");
+        panic!("expected valid color block layout for {pixel_format:?} ({vk_format:?})");
     };
     ImageCopyTarget {
         handle,
+        pixel_format,
         extent: vk::Extent3D {
             width: extent[0],
             height: extent[1],
@@ -37,6 +61,23 @@ fn target_for_format(
         block_bytes,
         block_extent,
     }
+}
+
+fn target_for_format(
+    handle: ImageHandle,
+    format: PixelFormat,
+    extent: [u32; 3],
+    mip_levels: u32,
+    array_layers: u32,
+) -> ImageCopyTarget {
+    target_for_vk_format(
+        handle,
+        format,
+        map_pixel_format(format),
+        extent,
+        mip_levels,
+        array_layers,
+    )
 }
 
 #[test]
@@ -52,18 +93,7 @@ fn copy_ranges_overlap_detects_aliasing_and_allows_adjacent() {
 #[test]
 fn validates_image_copy_bounds_and_rejects_overflowing_offsets() {
     let handle = ImageHandle::new(NonZeroU64::MIN);
-    let target = ImageCopyTarget {
-        handle,
-        extent: vk::Extent3D {
-            width: 64,
-            height: 64,
-            depth: 4,
-        },
-        mip_levels: 3,
-        array_layers: 2,
-        block_bytes: 4,
-        block_extent: (1, 1),
-    };
+    let target = target_for_format(handle, PixelFormat::Rgba8Unorm, [64, 64, 4], 3, 2);
     assert_eq!(
         validate_image_copy_bounds(target, 1, 1, [8, 12, 1], [16, 16, 1]).ok(),
         Some((
@@ -80,18 +110,7 @@ fn validates_image_copy_bounds_and_rejects_overflowing_offsets() {
         oob_extent.map_err(GfxError::from),
         Err(GfxError::ImageCopyOutOfBounds { handle })
     );
-    let huge = ImageCopyTarget {
-        handle,
-        extent: vk::Extent3D {
-            width: u32::MAX,
-            height: 64,
-            depth: 1,
-        },
-        mip_levels: 1,
-        array_layers: 1,
-        block_bytes: 4,
-        block_extent: (1, 1),
-    };
+    let huge = target_for_format(handle, PixelFormat::Rgba8Unorm, [u32::MAX, 64, 1], 1, 1);
     let oob_offset = validate_image_copy_bounds(huge, 0, 0, [u32::MAX - 4, 0, 0], [1, 1, 1]);
     assert_eq!(
         oob_offset.map_err(GfxError::from),
@@ -102,15 +121,23 @@ fn validates_image_copy_bounds_and_rejects_overflowing_offsets() {
 #[test]
 fn rejects_unsupported_format_or_aspect_block_extents() {
     assert_eq!(
-        block_layout_for_format(PixelFormat::Unknown, vk::ImageAspectFlags::COLOR)
-            .map_err(GfxError::from),
+        block_layout_for_vk_format(
+            PixelFormat::Unknown,
+            vk::Format::UNDEFINED,
+            vk::ImageAspectFlags::COLOR,
+        )
+        .map_err(GfxError::from),
         Err(GfxError::UnsupportedImageFormat {
             format: PixelFormat::Unknown,
         })
     );
     assert_eq!(
-        block_layout_for_format(PixelFormat::Rgba8Unorm, vk::ImageAspectFlags::DEPTH)
-            .map_err(GfxError::from),
+        block_layout_for_vk_format(
+            PixelFormat::Rgba8Unorm,
+            vk::Format::R8G8B8A8_UNORM,
+            vk::ImageAspectFlags::DEPTH,
+        )
+        .map_err(GfxError::from),
         Err(GfxError::UnsupportedImageFormat {
             format: PixelFormat::Rgba8Unorm,
         })
@@ -120,24 +147,8 @@ fn rejects_unsupported_format_or_aspect_block_extents() {
 #[test]
 fn validates_block_compressed_alignment_and_clamps_tail_mip_block_extents() {
     let handle = ImageHandle::new(NonZeroU64::MIN);
-    let Ok((block_bytes, block_extent)) =
-        block_layout_for_format(PixelFormat::Bc1Unorm, vk::ImageAspectFlags::COLOR)
-    else {
-        panic!("expected BC1 block extent");
-    };
-    assert_eq!((block_bytes, block_extent), (8, (4, 4)));
-    let bc_target = ImageCopyTarget {
-        handle,
-        extent: vk::Extent3D {
-            width: 8,
-            height: 8,
-            depth: 1,
-        },
-        mip_levels: 4,
-        array_layers: 1,
-        block_bytes,
-        block_extent,
-    };
+    let bc_target = target_for_format(handle, PixelFormat::Bc1Unorm, [8, 8, 1], 4, 1);
+    assert_eq!((bc_target.block_bytes, bc_target.block_extent), (8, (4, 4)));
     assert_eq!(
         validate_image_copy_bounds(bc_target, 2, 0, [0, 0, 0], [4, 4, 1]).ok(),
         Some((
@@ -165,18 +176,7 @@ fn validates_block_compressed_alignment_and_clamps_tail_mip_block_extents() {
         Err(GfxError::ImageCopyOutOfBounds { handle })
     );
 
-    let non_multiple = ImageCopyTarget {
-        handle,
-        extent: vk::Extent3D {
-            width: 16,
-            height: 16,
-            depth: 1,
-        },
-        mip_levels: 1,
-        array_layers: 1,
-        block_bytes,
-        block_extent,
-    };
+    let non_multiple = target_for_format(handle, PixelFormat::Bc1Unorm, [16, 16, 1], 1, 1);
     assert_eq!(
         validate_image_copy_bounds(non_multiple, 0, 0, [2, 0, 0], [4, 4, 1])
             .map_err(GfxError::from),
@@ -188,18 +188,7 @@ fn validates_block_compressed_alignment_and_clamps_tail_mip_block_extents() {
         Err(GfxError::ImageCopyOutOfBounds { handle })
     );
 
-    let odd_mip = ImageCopyTarget {
-        handle,
-        extent: vk::Extent3D {
-            width: 6,
-            height: 6,
-            depth: 1,
-        },
-        mip_levels: 1,
-        array_layers: 1,
-        block_bytes,
-        block_extent,
-    };
+    let odd_mip = target_for_format(handle, PixelFormat::Bc1Unorm, [6, 6, 1], 1, 1);
     assert_eq!(
         validate_image_copy_bounds(odd_mip, 0, 0, [4, 4, 0], [4, 4, 1]).ok(),
         Some((
@@ -215,27 +204,14 @@ fn validates_block_compressed_alignment_and_clamps_tail_mip_block_extents() {
 
 #[test]
 fn plans_compressed_and_uncompressed_image_copies_in_source_texels() {
-    let Some(dst_id) = NonZeroU64::new(2) else {
-        panic!("2 is non-zero");
-    };
-    let h_src = ImageHandle::new(NonZeroU64::MIN);
-    let h_dst = ImageHandle::new(dst_id);
+    let h_src = img_handle(1);
+    let h_dst = img_handle(2);
     let color = vk::ImageAspectFlags::COLOR;
 
     let rgba32 = target_for_format(h_src, PixelFormat::Rgba32Uint, [32, 32, 1], 6, 1);
     let bc7 = target_for_format(h_dst, PixelFormat::Bc7Unorm, [128, 128, 1], 8, 1);
 
-    let uncomp_to_bc7 = ImageCopyOp {
-        src: h_src,
-        src_mip: 0,
-        src_layer: 0,
-        src_offset: [0, 0, 0],
-        dst: h_dst,
-        dst_mip: 0,
-        dst_layer: 0,
-        dst_offset: [0, 0, 0],
-        extent: [32, 32, 1],
-    };
+    let uncomp_to_bc7 = base_copy_op(h_src, h_dst, [32, 32, 1]);
     let Ok(region) = plan_image_copy_region(rgba32, bc7, uncomp_to_bc7, color, color, false) else {
         panic!("R32G32B32A32_UINT 32x32 -> BC7 128x128 copy must succeed");
     };
@@ -311,33 +287,22 @@ fn plans_compressed_and_uncompressed_image_copies_in_source_texels() {
 
 #[test]
 fn rejects_mismatched_block_bytes_and_oob_compressed_copies() {
-    let Some(dst_id) = NonZeroU64::new(2) else {
-        panic!("2 is non-zero");
-    };
-    let h_src = ImageHandle::new(NonZeroU64::MIN);
-    let h_dst = ImageHandle::new(dst_id);
+    let h_src = img_handle(1);
+    let h_dst = img_handle(2);
     let color = vk::ImageAspectFlags::COLOR;
 
     let rgba32 = target_for_format(h_src, PixelFormat::Rgba32Uint, [32, 32, 1], 6, 1);
     let bc7 = target_for_format(h_dst, PixelFormat::Bc7Unorm, [128, 128, 1], 8, 1);
-    let base_copy = ImageCopyOp {
-        src: h_src,
-        src_mip: 0,
-        src_layer: 0,
-        src_offset: [0, 0, 0],
-        dst: h_dst,
-        dst_mip: 0,
-        dst_layer: 0,
-        dst_offset: [0, 0, 0],
-        extent: [32, 32, 1],
-    };
+    let base_copy = base_copy_op(h_src, h_dst, [32, 32, 1]);
 
     let r32_src = target_for_format(h_src, PixelFormat::R32Uint, [32, 32, 1], 1, 1);
     assert_eq!(
         plan_image_copy_region(r32_src, bc7, base_copy, color, color, false)
             .map(|r| r.extent)
             .map_err(GfxError::from),
-        Err(GfxError::ImageCopyOutOfBounds { handle: h_dst })
+        Err(GfxError::UnsupportedImageFormat {
+            format: PixelFormat::Bc7Unorm,
+        })
     );
 
     let small_bc7 = target_for_format(h_dst, PixelFormat::Bc7Unorm, [64, 64, 1], 1, 1);
@@ -359,6 +324,39 @@ fn rejects_mismatched_block_bytes_and_oob_compressed_copies() {
             .map_err(GfxError::from),
         Err(GfxError::ImageCopyOutOfBounds { handle: h_dst })
     );
+}
+
+#[test]
+fn validates_copy_block_bytes_using_actual_vk_format_for_fallback_images() {
+    let h_src = img_handle(1);
+    let h_dst = img_handle(2);
+    let color = vk::ImageAspectFlags::COLOR;
+    let copy = base_copy_op(h_src, h_dst, [16, 16, 1]);
+
+    let b5g6r5_fallback = target_for_vk_format(
+        h_dst,
+        PixelFormat::B5G6R5Unorm,
+        vk::Format::R8G8B8A8_UNORM,
+        [16, 16, 1],
+        1,
+        1,
+    );
+    let r16_src = target_for_format(h_src, PixelFormat::R16Uint, [16, 16, 1], 1, 1);
+    let rgba8_src = target_for_format(h_src, PixelFormat::Rgba8Unorm, [16, 16, 1], 1, 1);
+    assert_eq!(b5g6r5_fallback.block_bytes, 4);
+    assert_eq!(
+        plan_image_copy_region(r16_src, b5g6r5_fallback, copy, color, color, false)
+            .map(|r| r.extent)
+            .map_err(GfxError::from),
+        Err(GfxError::UnsupportedImageFormat {
+            format: PixelFormat::B5G6R5Unorm,
+        })
+    );
+    assert!(plan_image_copy_region(rgba8_src, b5g6r5_fallback, copy, color, color, false).is_ok());
+
+    let b5g6r5_native = target_for_format(h_dst, PixelFormat::B5G6R5Unorm, [16, 16, 1], 1, 1);
+    assert_eq!(b5g6r5_native.block_bytes, 2);
+    assert!(plan_image_copy_region(r16_src, b5g6r5_native, copy, color, color, false).is_ok());
 }
 
 #[test]
@@ -423,6 +421,7 @@ fn detects_overlapping_3d_image_boxes_and_validates_buffer_image_bounds() {
             op,
             64 + exact_needed,
             PixelFormat::Rgba8Unorm,
+            vk::Format::R8G8B8A8_UNORM,
             vk::ImageAspectFlags::COLOR,
         )
         .is_ok()
@@ -432,6 +431,7 @@ fn detects_overlapping_3d_image_boxes_and_validates_buffer_image_bounds() {
             op,
             64 + exact_needed - 1,
             PixelFormat::Rgba8Unorm,
+            vk::Format::R8G8B8A8_UNORM,
             vk::ImageAspectFlags::COLOR,
         )
         .map_err(GfxError::from),
@@ -442,8 +442,14 @@ fn detects_overlapping_3d_image_boxes_and_validates_buffer_image_bounds() {
         })
     );
     assert_eq!(
-        validate_buffer_image_bounds(op, 4096, PixelFormat::Unknown, vk::ImageAspectFlags::COLOR)
-            .map_err(GfxError::from),
+        validate_buffer_image_bounds(
+            op,
+            4096,
+            PixelFormat::Unknown,
+            vk::Format::UNDEFINED,
+            vk::ImageAspectFlags::COLOR,
+        )
+        .map_err(GfxError::from),
         Err(GfxError::UnsupportedImageFormat {
             format: PixelFormat::Unknown,
         })
@@ -453,6 +459,7 @@ fn detects_overlapping_3d_image_boxes_and_validates_buffer_image_bounds() {
             op,
             4096,
             PixelFormat::Rgba8Unorm,
+            vk::Format::R8G8B8A8_UNORM,
             vk::ImageAspectFlags::DEPTH,
         )
         .map_err(GfxError::from),
@@ -470,6 +477,7 @@ fn detects_overlapping_3d_image_boxes_and_validates_buffer_image_bounds() {
             misaligned_bc,
             4096,
             PixelFormat::Bc1Unorm,
+            vk::Format::BC1_RGBA_UNORM_BLOCK,
             vk::ImageAspectFlags::COLOR,
         )
         .map_err(GfxError::from),

@@ -4,6 +4,7 @@ use ash::vk;
 use uvr_gfx_core::{GfxError, GfxOperation, PixelFormat};
 
 use crate::error::VulkanError;
+use crate::image_format::MutableViewPolicy;
 use crate::pixel_format::map_pixel_format;
 
 pub(crate) struct ImageSpec {
@@ -11,8 +12,7 @@ pub(crate) struct ImageSpec {
     pub view_type: vk::ImageViewType,
     pub format: vk::Format,
     pub alt_color_format: Option<vk::Format>,
-    pub mutable_view_format: Option<vk::Format>,
-    pub storage_32bit_mutable: bool,
+    pub mutable_view_policy: MutableViewPolicy,
     pub aspect: vk::ImageAspectFlags,
     pub sampling_swizzle: Option<vk::ComponentMapping>,
     pub extent: vk::Extent3D,
@@ -277,7 +277,7 @@ mod tests {
     use ash::vk::{self, Handle};
     use uvr_gfx_core::{GfxError, PixelFormat};
 
-    use crate::image_format::format_sampling_swizzle;
+    use crate::image_format::{MutableViewPolicy, format_sampling_swizzle};
     use crate::image_views::{
         ImageSpec, needs_single_mip_attachment_view, sampled_view_plan,
         select_color_attachment_view,
@@ -294,8 +294,7 @@ mod tests {
             view_type: vk::ImageViewType::TYPE_2D,
             format,
             alt_color_format: None,
-            mutable_view_format: None,
-            storage_32bit_mutable: false,
+            mutable_view_policy: MutableViewPolicy::None,
             aspect,
             sampling_swizzle,
             extent: vk::Extent3D {

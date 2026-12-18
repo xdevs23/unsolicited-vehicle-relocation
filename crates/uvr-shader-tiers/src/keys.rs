@@ -70,11 +70,12 @@ const fn binding_kind_tag(kind: DescriptorBindingKind) -> u8 {
     }
 }
 
-const fn image_component_type_tag(component: ImageComponentType) -> u8 {
+const fn image_component_type_tag(component: Option<ImageComponentType>) -> u8 {
     match component {
-        ImageComponentType::Float => 0,
-        ImageComponentType::Uint => 1,
-        ImageComponentType::Sint => 2,
+        None => 0,
+        Some(ImageComponentType::Float) => 1,
+        Some(ImageComponentType::Uint) => 2,
+        Some(ImageComponentType::Sint) => 3,
     }
 }
 

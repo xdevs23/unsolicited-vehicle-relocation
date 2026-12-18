@@ -84,9 +84,8 @@ pub enum DescriptorBindingKind {
     Sampler,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ImageComponentType {
-    #[default]
     Float,
     Uint,
     Sint,
@@ -99,7 +98,7 @@ pub struct DescriptorBindingSpec {
     pub kind: DescriptorBindingKind,
     pub count: u32,
     pub stages: PipelineStageMask,
-    pub image_component_type: ImageComponentType,
+    pub image_component_type: Option<ImageComponentType>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]

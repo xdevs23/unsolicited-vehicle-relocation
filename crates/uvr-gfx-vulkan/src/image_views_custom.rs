@@ -9,7 +9,7 @@ use uvr_gfx_core::{
 };
 
 use crate::error::VulkanError;
-use crate::image_format::{reinterpret_storage_32bit_format, storage_32bit_format_family};
+use crate::image_format::MutableViewPolicy;
 use crate::image_views::{ViewCreateParams, create_vk_image_view};
 use crate::pixel_format::map_pixel_format;
 
@@ -21,8 +21,7 @@ pub(crate) struct CustomViewSource {
     pub pixel_format: PixelFormat,
     pub vk_format: vk::Format,
     pub alt_color_format: Option<vk::Format>,
-    pub mutable_view_format: Option<vk::Format>,
-    pub storage_32bit_mutable: bool,
+    pub mutable_view_policy: MutableViewPolicy,
     pub aspect: vk::ImageAspectFlags,
     pub sampling_swizzle: Option<vk::ComponentMapping>,
     pub mip_levels: u32,
@@ -46,6 +45,28 @@ pub(crate) struct ResolvedImageViewKey {
 }
 
 impl ResolvedImageViewKey {
+    pub const fn new(
+        format: vk::Format,
+        aspect: vk::ImageAspectFlags,
+        components: vk::ComponentMapping,
+        range: ImageSubresourceRange,
+        usage_override: vk::ImageUsageFlags,
+    ) -> Self {
+        Self {
+            format,
+            aspect,
+            swizzle_r: components.r,
+            swizzle_g: components.g,
+            swizzle_b: components.b,
+            swizzle_a: components.a,
+            base_mip: range.base_mip,
+            mip_count: range.mip_count,
+            base_layer: range.base_layer,
+            layer_count: range.layer_count,
+            usage_override,
+        }
+    }
+
     pub const fn components(self) -> vk::ComponentMapping {
         vk::ComponentMapping {
             r: self.swizzle_r,
@@ -53,6 +74,15 @@ impl ResolvedImageViewKey {
             b: self.swizzle_b,
             a: self.swizzle_a,
         }
+    }
+}
+
+const fn canonical_channel(channel: usize) -> vk::ComponentSwizzle {
+    match channel {
+        0 => vk::ComponentSwizzle::R,
+        1 => vk::ComponentSwizzle::G,
+        2 => vk::ComponentSwizzle::B,
+        _ => vk::ComponentSwizzle::A,
     }
 }
 
@@ -64,12 +94,7 @@ const fn base_channel_swizzle(base: vk::ComponentMapping, channel: usize) -> vk:
         _ => base.a,
     };
     if raw.as_raw() == vk::ComponentSwizzle::IDENTITY.as_raw() {
-        match channel {
-            0 => vk::ComponentSwizzle::R,
-            1 => vk::ComponentSwizzle::G,
-            2 => vk::ComponentSwizzle::B,
-            _ => vk::ComponentSwizzle::A,
-        }
+        canonical_channel(channel)
     } else {
         raw
     }
@@ -120,22 +145,27 @@ fn is_effective_identity(
 ) -> bool {
     let default_map = base.unwrap_or_default();
     let matches_lane = |actual: vk::ComponentSwizzle, expected: vk::ComponentSwizzle, ch: usize| {
-        if actual == expected {
-            return true;
-        }
-        let canon = match ch {
-            0 => vk::ComponentSwizzle::R,
-            1 => vk::ComponentSwizzle::G,
-            2 => vk::ComponentSwizzle::B,
-            _ => vk::ComponentSwizzle::A,
-        };
-        (actual == canon && expected == vk::ComponentSwizzle::IDENTITY)
+        let canon = canonical_channel(ch);
+        actual == expected
+            || (actual == canon && expected == vk::ComponentSwizzle::IDENTITY)
             || (actual == vk::ComponentSwizzle::IDENTITY && expected == canon)
     };
     matches_lane(mapping.r, default_map.r, 0)
         && matches_lane(mapping.g, default_map.g, 1)
         && matches_lane(mapping.b, default_map.b, 2)
         && matches_lane(mapping.a, default_map.a, 3)
+}
+
+fn resolve_range_axis(total: u32, base: u32, count: u32) -> Option<u32> {
+    let limit = total.max(1);
+    let avail = limit.checked_sub(base).filter(|&rem| rem > 0)?;
+    if count == 0 || count == u32::MAX {
+        Some(avail)
+    } else if count <= avail {
+        Some(count)
+    } else {
+        None
+    }
 }
 
 pub(crate) fn resolve_subresource_range(
@@ -151,30 +181,10 @@ pub(crate) fn resolve_subresource_range(
         base_layer: range.base_layer,
         layer_count: range.layer_count,
     };
-    let total_mips = mip_levels.max(1);
-    if range.base_mip >= total_mips {
-        return Err(invalid());
-    }
-    let avail_mips = total_mips - range.base_mip;
-    let mip_count = if range.mip_count == 0 || range.mip_count == u32::MAX {
-        avail_mips
-    } else if range.mip_count <= avail_mips {
-        range.mip_count
-    } else {
-        return Err(invalid());
-    };
-    let total_layers = array_layers.max(1);
-    if range.base_layer >= total_layers {
-        return Err(invalid());
-    }
-    let avail_layers = total_layers - range.base_layer;
-    let layer_count = if range.layer_count == 0 || range.layer_count == u32::MAX {
-        avail_layers
-    } else if range.layer_count <= avail_layers {
-        range.layer_count
-    } else {
-        return Err(invalid());
-    };
+    let mip_count =
+        resolve_range_axis(mip_levels, range.base_mip, range.mip_count).ok_or_else(invalid)?;
+    let layer_count = resolve_range_axis(array_layers, range.base_layer, range.layer_count)
+        .ok_or_else(invalid)?;
     Ok(ImageSubresourceRange {
         base_mip: range.base_mip,
         mip_count,
@@ -199,15 +209,51 @@ fn resolve_view_format(
         return Ok(src.vk_format);
     }
     let req = map_pixel_format(requested);
-    if req == src.vk_format
-        || Some(req) == src.mutable_view_format
-        || (src.storage_32bit_mutable
-            && storage_32bit_format_family(src.vk_format).is_some_and(|fam| fam.contains(&req)))
-    {
+    if req == src.vk_format || src.mutable_view_policy.allows_format(req) {
         Ok(req)
     } else {
         Err(GfxError::UnsupportedImageFormat { format: requested })
     }
+}
+
+fn apply_32bit_component_type(
+    policy: MutableViewPolicy,
+    base_format: vk::Format,
+    expected_component: Option<ImageComponentType>,
+) -> vk::Format {
+    expected_component
+        .and_then(|comp| policy.reinterpret_32bit(comp))
+        .unwrap_or(base_format)
+}
+
+fn full_subresource_range(src: &CustomViewSource) -> ImageSubresourceRange {
+    ImageSubresourceRange {
+        base_mip: 0,
+        mip_count: src.mip_levels.max(1),
+        base_layer: 0,
+        layer_count: src.array_layers.max(1),
+    }
+}
+
+fn resolve_spec_subresource(
+    src: &CustomViewSource,
+    spec: ImageViewSpec,
+) -> Result<ImageSubresourceRange, GfxError> {
+    resolve_subresource_range(
+        src.handle,
+        src.mip_levels,
+        src.array_layers,
+        ImageSubresourceRange {
+            base_mip: spec.base_mip,
+            mip_count: spec.mip_count,
+            base_layer: spec.base_layer,
+            layer_count: spec.layer_count,
+        },
+    )
+}
+
+fn is_full_subresource(src: &CustomViewSource, range: ImageSubresourceRange) -> bool {
+    range == full_subresource_range(src)
 }
 
 const STENCIL_G_SWIZZLE: vk::ComponentMapping = vk::ComponentMapping {
@@ -271,120 +317,83 @@ fn resolve_attachment_format(
 
 pub(crate) fn plan_custom_sampled_view(
     src: &CustomViewSource,
-    spec: ImageViewSpec,
+    spec: Option<ImageViewSpec>,
+    expected_component: Option<ImageComponentType>,
 ) -> Result<Option<ResolvedImageViewKey>, GfxError> {
     let default_aspect = default_sampled_aspect(src.aspect);
-    let (format, aspect, base_swizzle) = if spec.format == PixelFormat::Unknown
-        || spec.format == src.pixel_format
-    {
-        (src.vk_format, default_aspect, src.sampling_swizzle)
-    } else if let Some((aspect, swizzle)) = resolve_depth_stencil_sampled_view(src, spec.format) {
-        (src.vk_format, aspect, swizzle)
-    } else {
-        (
-            resolve_view_format(src, spec.format)?,
+    let (base_format, aspect, range, components) = match spec {
+        None => (
+            src.vk_format,
             default_aspect,
-            src.sampling_swizzle,
-        )
+            full_subresource_range(src),
+            src.sampling_swizzle.unwrap_or_default(),
+        ),
+        Some(spec) => {
+            let (fmt, aspect, base_swizzle) =
+                if spec.format == PixelFormat::Unknown || spec.format == src.pixel_format {
+                    (src.vk_format, default_aspect, src.sampling_swizzle)
+                } else if let Some((aspect, swizzle)) =
+                    resolve_depth_stencil_sampled_view(src, spec.format)
+                {
+                    (src.vk_format, aspect, swizzle)
+                } else {
+                    (
+                        resolve_view_format(src, spec.format)?,
+                        default_aspect,
+                        src.sampling_swizzle,
+                    )
+                };
+            let range = resolve_spec_subresource(src, spec)?;
+            let components = compose_swizzle(spec.swizzle, base_swizzle);
+            (fmt, aspect, range, components)
+        }
     };
-    let range = resolve_subresource_range(
-        src.handle,
-        src.mip_levels,
-        src.array_layers,
-        ImageSubresourceRange {
-            base_mip: spec.base_mip,
-            mip_count: spec.mip_count,
-            base_layer: spec.base_layer,
-            layer_count: spec.layer_count,
-        },
-    )?;
-    let components = compose_swizzle(spec.swizzle, base_swizzle);
-    let total_mips = src.mip_levels.max(1);
-    let total_layers = src.array_layers.max(1);
+    let format =
+        apply_32bit_component_type(src.mutable_view_policy, base_format, expected_component);
     if format == src.vk_format
         && aspect == default_aspect
-        && range.base_mip == 0
-        && range.mip_count == total_mips
-        && range.base_layer == 0
-        && range.layer_count == total_layers
+        && is_full_subresource(src, range)
         && is_effective_identity(components, src.sampling_swizzle)
     {
         return Ok(None);
     }
-    let usage_override = if src.usage.contains(vk::ImageUsageFlags::SAMPLED) {
-        vk::ImageUsageFlags::SAMPLED
-    } else {
-        vk::ImageUsageFlags::empty()
-    };
-    Ok(Some(ResolvedImageViewKey {
+    Ok(Some(ResolvedImageViewKey::new(
         format,
         aspect,
-        swizzle_r: components.r,
-        swizzle_g: components.g,
-        swizzle_b: components.b,
-        swizzle_a: components.a,
-        base_mip: range.base_mip,
-        mip_count: range.mip_count,
-        base_layer: range.base_layer,
-        layer_count: range.layer_count,
-        usage_override,
-    }))
+        components,
+        range,
+        src.usage & vk::ImageUsageFlags::SAMPLED,
+    )))
 }
 
 pub(crate) fn plan_custom_storage_view(
     src: &CustomViewSource,
-    spec: ImageViewSpec,
-    expected_component: ImageComponentType,
+    spec: Option<ImageViewSpec>,
+    expected_component: Option<ImageComponentType>,
 ) -> Result<Option<ResolvedImageViewKey>, GfxError> {
-    let base_format = resolve_view_format(src, spec.format)?;
-    let format = if src.storage_32bit_mutable {
-        reinterpret_storage_32bit_format(base_format, expected_component).unwrap_or(base_format)
-    } else {
-        base_format
+    let (base_format, range) = match spec {
+        None => (src.vk_format, full_subresource_range(src)),
+        Some(spec) => {
+            let base_format = resolve_view_format(src, spec.format)?;
+            let components = compose_swizzle(spec.swizzle, None);
+            if !is_effective_identity(components, None) {
+                return Err(GfxError::InvalidImageUsage { handle: src.handle });
+            }
+            (base_format, resolve_spec_subresource(src, spec)?)
+        }
     };
-    let components = compose_swizzle(spec.swizzle, None);
-    if !is_effective_identity(components, None) {
-        return Err(GfxError::InvalidImageUsage { handle: src.handle });
-    }
-    let range = resolve_subresource_range(
-        src.handle,
-        src.mip_levels,
-        src.array_layers,
-        ImageSubresourceRange {
-            base_mip: spec.base_mip,
-            mip_count: spec.mip_count,
-            base_layer: spec.base_layer,
-            layer_count: spec.layer_count,
-        },
-    )?;
-    let total_mips = src.mip_levels.max(1);
-    let total_layers = src.array_layers.max(1);
-    if format == src.vk_format
-        && range.base_mip == 0
-        && range.mip_count == total_mips
-        && range.base_layer == 0
-        && range.layer_count == total_layers
-    {
+    let format =
+        apply_32bit_component_type(src.mutable_view_policy, base_format, expected_component);
+    if format == src.vk_format && is_full_subresource(src, range) {
         return Ok(None);
     }
-    let usage_override = if src.usage.contains(vk::ImageUsageFlags::STORAGE) {
-        vk::ImageUsageFlags::STORAGE
-    } else {
-        vk::ImageUsageFlags::empty()
-    };
-    Ok(Some(ResolvedImageViewKey {
+    Ok(Some(ResolvedImageViewKey::new(
         format,
-        aspect: src.aspect,
-        swizzle_r: vk::ComponentSwizzle::IDENTITY,
-        swizzle_g: vk::ComponentSwizzle::IDENTITY,
-        swizzle_b: vk::ComponentSwizzle::IDENTITY,
-        swizzle_a: vk::ComponentSwizzle::IDENTITY,
-        base_mip: range.base_mip,
-        mip_count: range.mip_count,
-        base_layer: range.base_layer,
-        layer_count: range.layer_count,
-        usage_override,
-    }))
+        src.aspect,
+        vk::ComponentMapping::default(),
+        range,
+        src.usage & vk::ImageUsageFlags::STORAGE,
+    )))
 }
 
 pub(crate) fn plan_custom_attachment_view(
@@ -422,19 +431,13 @@ pub(crate) fn plan_custom_attachment_view(
         vk::ImageUsageFlags::empty()
     };
     Ok((
-        Some(ResolvedImageViewKey {
+        Some(ResolvedImageViewKey::new(
             format,
-            aspect: src.aspect,
-            swizzle_r: vk::ComponentSwizzle::IDENTITY,
-            swizzle_g: vk::ComponentSwizzle::IDENTITY,
-            swizzle_b: vk::ComponentSwizzle::IDENTITY,
-            swizzle_a: vk::ComponentSwizzle::IDENTITY,
-            base_mip: resolved.base_mip,
-            mip_count: 1,
-            base_layer: resolved.base_layer,
-            layer_count: resolved.layer_count,
+            src.aspect,
+            vk::ComponentMapping::default(),
+            resolved,
             usage_override,
-        }),
+        )),
         uses_alt_format,
         resolved.layer_count,
     ))

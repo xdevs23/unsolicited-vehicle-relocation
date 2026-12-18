@@ -297,7 +297,7 @@ mod tests {
             kind,
             count: 1,
             stages: PipelineStageMask::FRAGMENT,
-            image_component_type: ImageComponentType::Float,
+            image_component_type: Some(ImageComponentType::Float),
         }
     }
 

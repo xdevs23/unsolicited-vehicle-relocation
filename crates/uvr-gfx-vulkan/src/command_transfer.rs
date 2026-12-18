@@ -100,6 +100,7 @@ pub fn record_buffer_image_copy(
     let img = rec.images.get(copy.image)?;
     let vk_img = img.image;
     let img_format = img.pixel_format;
+    let img_vk_format = img.vk_format;
     let aspect = copy_aspect(img.aspect);
     let img_ticket = img.last_ticket;
     let target = ImageCopyTarget::from_record(copy.image, img, aspect)?;
@@ -122,7 +123,7 @@ pub fn record_buffer_image_copy(
         image_extent: [vk_extent.width, vk_extent.height, vk_extent.depth],
         ..copy
     };
-    validate_buffer_image_bounds(clamped_copy, buf_size, img_format, aspect)?;
+    validate_buffer_image_bounds(clamped_copy, buf_size, img_format, img_vk_format, aspect)?;
     let dst_layout = if buffer_to_image {
         vk::ImageLayout::TRANSFER_DST_OPTIMAL
     } else {

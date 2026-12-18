@@ -148,7 +148,7 @@ pub fn resolve_vertex_inputs(
 pub fn build_pipeline_layout_desc(
     entries: &[&CompiledStageEntry],
 ) -> Result<PipelineLayoutDesc, GfxError> {
-    let mut bindings_map: BTreeMap<(u32, u32), (DescriptorBindingSpec, bool)> = BTreeMap::new();
+    let mut bindings_map: BTreeMap<(u32, u32), DescriptorBindingSpec> = BTreeMap::new();
     let mut push_constant_bytes = 0u32;
 
     for entry in entries {
@@ -171,9 +171,18 @@ pub fn build_pipeline_layout_desc(
                 BindingCount::Unbounded => 1,
             };
             let key = (binding.set, binding.binding);
-            let explicit_component = entry.image_component_types.get(&key).copied();
-            if let Some((existing, has_explicit)) = bindings_map.get_mut(&key) {
-                if existing.kind != kind || existing.count != count {
+            let component_type = matches!(
+                kind,
+                DescriptorBindingKind::SampledTexture | DescriptorBindingKind::StorageTexture
+            )
+            .then(|| entry.image_component_types.get(&key).copied())
+            .flatten();
+            if let Some(existing) = bindings_map.get_mut(&key) {
+                let component_conflict = matches!(
+                    (existing.image_component_type, component_type),
+                    (Some(prev), Some(next)) if prev != next
+                );
+                if existing.kind != kind || existing.count != count || component_conflict {
                     return Err(GfxError::PipelineFailed {
                         reason: PipelineErrorKind::IncompatibleBindings {
                             set: binding.set,
@@ -182,31 +191,27 @@ pub fn build_pipeline_layout_desc(
                     });
                 }
                 existing.stages |= stage_mask;
-                if !*has_explicit && let Some(comp) = explicit_component {
-                    existing.image_component_type = comp;
-                    *has_explicit = true;
+                if existing.image_component_type.is_none() {
+                    existing.image_component_type = component_type;
                 }
             } else {
                 bindings_map.extend([(
                     key,
-                    (
-                        DescriptorBindingSpec {
-                            set: binding.set,
-                            binding: binding.binding,
-                            kind,
-                            count,
-                            stages: stage_mask,
-                            image_component_type: explicit_component.unwrap_or_default(),
-                        },
-                        explicit_component.is_some(),
-                    ),
+                    DescriptorBindingSpec {
+                        set: binding.set,
+                        binding: binding.binding,
+                        kind,
+                        count,
+                        stages: stage_mask,
+                        image_component_type: component_type,
+                    },
                 )]);
             }
         }
     }
 
     Ok(PipelineLayoutDesc {
-        bindings: bindings_map.into_values().map(|(spec, _)| spec).collect(),
+        bindings: bindings_map.into_values().collect(),
         push_constant_bytes,
     })
 }

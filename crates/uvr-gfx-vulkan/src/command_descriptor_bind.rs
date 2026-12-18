@@ -59,6 +59,44 @@ fn make_buffer_descriptor_info(
         .range(eff_range)
 }
 
+fn make_image_descriptor_info(
+    rec: &mut RecordState<'_>,
+    entry: ResolvedDescriptorBinding,
+    image: uvr_gfx_core::ImageHandle,
+    view_spec: Option<uvr_gfx_core::ImageViewSpec>,
+) -> Result<vk::DescriptorImageInfo, VulkanError> {
+    let (view, stored_layout, ticket) = {
+        let img = rec.images.get_mut(image)?;
+        let view = if entry.kind == DescriptorBindingKind::SampledTexture {
+            img.get_or_create_sampled_view(
+                rec.device,
+                image,
+                view_spec,
+                entry.image_component_type,
+            )?
+        } else {
+            img.get_or_create_storage_view(
+                rec.device,
+                image,
+                view_spec,
+                entry.image_component_type,
+            )?
+        };
+        (view, img.current_layout, img.last_ticket)
+    };
+    let cur = rec.current_layout(image, stored_layout);
+    let image_layout = if cur == vk::ImageLayout::UNDEFINED {
+        vk::ImageLayout::GENERAL
+    } else {
+        cur
+    };
+    rec.note_ticket(ticket)?;
+    rec.touched_images.push(image);
+    Ok(vk::DescriptorImageInfo::default()
+        .image_view(view)
+        .image_layout(image_layout))
+}
+
 fn collect_descriptor_payloads(
     rec: &mut RecordState<'_>,
     resolved: &[ResolvedDescriptorBinding],
@@ -109,38 +147,13 @@ fn collect_descriptor_payloads(
                 },
                 DescriptorBindingKind::SampledTexture | DescriptorBindingKind::StorageTexture,
             ) => {
-                let (view, stored_layout, ticket) = {
-                    let img = rec.images.get_mut(image)?;
-                    let view = if entry.kind == DescriptorBindingKind::SampledTexture {
-                        img.get_or_create_sampled_view(rec.device, image, view_spec)?
-                    } else {
-                        img.get_or_create_storage_view(
-                            rec.device,
-                            image,
-                            view_spec,
-                            entry.image_component_type,
-                        )?
-                    };
-                    (view, img.current_layout, img.last_ticket)
-                };
-                let cur = rec.current_layout(image, stored_layout);
-                let image_layout = if cur == vk::ImageLayout::UNDEFINED {
-                    vk::ImageLayout::GENERAL
-                } else {
-                    cur
-                };
-                rec.note_ticket(ticket)?;
-                rec.touched_images.push(image);
+                let image_info = make_image_descriptor_info(rec, *entry, image, view_spec)?;
                 payloads.push(DescriptorWriteEntry {
                     set_idx,
                     binding: entry.binding,
                     array_element: 0,
                     descriptor_type: map_descriptor_type(entry.kind),
-                    payload: DescriptorPayload::Image(
-                        vk::DescriptorImageInfo::default()
-                            .image_view(view)
-                            .image_layout(image_layout),
-                    ),
+                    payload: DescriptorPayload::Image(image_info),
                 });
             }
             (DescriptorResourceRef::Sampler(desc), DescriptorBindingKind::Sampler) => {
