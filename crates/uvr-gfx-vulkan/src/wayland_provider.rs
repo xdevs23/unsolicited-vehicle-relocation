@@ -64,13 +64,6 @@ impl std::fmt::Display for WaylandOpenError {
     }
 }
 
-fn fullscreen_enabled_for_env(windowed_value: Option<&str>) -> bool {
-    !windowed_value.is_some_and(|raw| {
-        let trimmed = raw.trim();
-        trimmed == "1" || trimmed.eq_ignore_ascii_case("true")
-    })
-}
-
 fn connect_wayland_display() -> Result<Connection, WaylandOpenError> {
     if let Some(display) = env::var_os("UVR_WAYLAND_DISPLAY").filter(|v| !v.is_empty()) {
         let display_path = Path::new(&display);
@@ -211,11 +204,6 @@ impl VulkanWaylandWindow {
         let xdg_surface = wm_base.get_xdg_surface(&surface, &qh, ());
         let toplevel = xdg_surface.get_toplevel(&qh, ());
         toplevel.set_title(String::from("uvr"));
-        toplevel.set_app_id(String::from("uvr"));
-        let windowed_env = env::var("UVR_WINDOWED").ok();
-        if fullscreen_enabled_for_env(windowed_env.as_deref()) {
-            toplevel.set_fullscreen(None);
-        }
         surface.commit();
 
         let hud = match (&subcompositor, shm) {
@@ -382,25 +370,5 @@ impl PresentSurfaceProvider for WaylandPresentProvider {
                 Ok((PresentTarget::Headless, None))
             }
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::fullscreen_enabled_for_env;
-
-    #[test]
-    fn fullscreen_policy_defaults_enabled_and_honors_windowed_opt_out() {
-        assert!(fullscreen_enabled_for_env(None));
-        assert!(fullscreen_enabled_for_env(Some("")));
-        assert!(fullscreen_enabled_for_env(Some("0")));
-        assert!(fullscreen_enabled_for_env(Some("false")));
-        assert!(fullscreen_enabled_for_env(Some("FALSE")));
-        assert!(fullscreen_enabled_for_env(Some("no")));
-        assert!(!fullscreen_enabled_for_env(Some("1")));
-        assert!(!fullscreen_enabled_for_env(Some(" 1 ")));
-        assert!(!fullscreen_enabled_for_env(Some("true")));
-        assert!(!fullscreen_enabled_for_env(Some("TRUE")));
-        assert!(!fullscreen_enabled_for_env(Some(" True ")));
     }
 }

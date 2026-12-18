@@ -326,6 +326,7 @@ let
       "@ipBin@" = "${pkgs.iproute2}/bin/ip";
       "@setprivBin@" = "${pkgs.util-linux}/bin/setpriv";
       "@bashBin@" = "${pkgs.bash}/bin/bash";
+      "@cageBin@" = "${pkgs.cage}/bin/cage";
       "@hudFontRegular@" =
         "${pkgs.aporetic}/share/fonts/truetype/aporetic-sans-mono-normalregularupright.ttf";
       "@hudFontBold@" = "${pkgs.aporetic}/share/fonts/truetype/aporetic-sans-mono-normalboldupright.ttf";

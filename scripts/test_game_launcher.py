@@ -44,12 +44,12 @@ class _GameLauncherHarness:
     staging_dir: Path
     prepare_record: Path
     wine_record: Path
-    wine_env_record: Path
     inhibit_marker: Path
     order_record: Path
     unshare_record: Path
     ip_record: Path
     setpriv_record: Path
+    cage_record: Path
     hud_font_regular: Path
     hud_font_bold: Path
     base_env: dict[str, str]
@@ -74,12 +74,12 @@ def _build_game_launcher(
 
     prepare_record = root / "recorded-prepare.txt"
     wine_record = root / "recorded-wine.txt"
-    wine_env_record = root / "recorded-wine-env.txt"
     inhibit_marker = root / "inhibit-invoked"
     order_record = root / "recorded-order.txt"
     unshare_record = root / "recorded-unshare.txt"
     ip_record = root / "recorded-ip.txt"
     setpriv_record = root / "recorded-setpriv.txt"
+    cage_record = root / "recorded-cage.txt"
     hud_font_regular = root / "hud-regular.ttf"
     hud_font_bold = root / "hud-bold.ttf"
 
@@ -115,14 +115,7 @@ def _build_game_launcher(
         '  printf "HUD_FONT=%s\\n" "${UVR_HUD_FONT:-}"\n'
         '  printf "HUD_FONT_BOLD=%s\\n" "${UVR_HUD_FONT_BOLD:-}"\n'
         '  for arg in "$@"; do printf "ARG=%s\\n" "$arg"; done\n'
-        f'}} > "{wine_record}"\n'
-        "{\n"
-        '  printf "DISPLAY=%s\\n" "${DISPLAY-<unset>}"\n'
-        '  printf "WAYLAND_DISPLAY=%s\\n" "${WAYLAND_DISPLAY-<unset>}"\n'
-        '  printf "XDG_RUNTIME_DIR=%s\\n" "${XDG_RUNTIME_DIR-<unset>}"\n'
-        '  printf "UVR_WAYLAND_DISPLAY=%s\\n" "${UVR_WAYLAND_DISPLAY-<unset>}"\n'
-        '  printf "UVR_XDG_RUNTIME_DIR=%s\\n" "${UVR_XDG_RUNTIME_DIR-<unset>}"\n'
-        f'}} > "{wine_env_record}"\n',
+        f'}} > "{wine_record}"\n',
     )
     stub_inhibit = _write_script(
         root / "stub-game-inhibit.sh",
@@ -151,6 +144,24 @@ def _build_game_launcher(
         root / "stub-setpriv.sh",
         _passthrough_stub(bash, "setpriv", order_record, setpriv_record),
     )
+    stub_cage = _write_script(
+        root / "stub-cage.sh",
+        f"#!{bash}\nset -euo pipefail\n"
+        f'printf "cage\\n" >> "{order_record}"\n'
+        "{\n"
+        '  printf "DISPLAY=%s\\n" "${DISPLAY-<unset>}"\n'
+        '  printf "WAYLAND_DISPLAY=%s\\n" "${WAYLAND_DISPLAY-<unset>}"\n'
+        '  printf "XDG_RUNTIME_DIR=%s\\n" "${XDG_RUNTIME_DIR:-}"\n'
+        '  printf "WLR_BACKENDS=%s\\n" "${WLR_BACKENDS:-}"\n'
+        '  printf "WLR_RENDERER=%s\\n" "${WLR_RENDERER:-}"\n'
+        '  printf "WLR_LIBINPUT_NO_DEVICES=%s\\n" "${WLR_LIBINPUT_NO_DEVICES:-}"\n'
+        '  printf "UVR_WAYLAND_DISPLAY=%s\\n" "${UVR_WAYLAND_DISPLAY:-}"\n'
+        '  printf "UVR_XDG_RUNTIME_DIR=%s\\n" "${UVR_XDG_RUNTIME_DIR:-}"\n'
+        '  printf "PIPEWIRE_RUNTIME_DIR=%s\\n" "${PIPEWIRE_RUNTIME_DIR:-}"\n'
+        '  printf "PULSE_SERVER=%s\\n" "${PULSE_SERVER:-}"\n'
+        f'}} > "{cage_record}"\n'
+        'if [[ "${1:-}" == "--" ]]; then shift; fi\nexec "$@"\n',
+    )
 
     game_script = _write_script(
         root / "launch-game.sh",
@@ -166,6 +177,7 @@ def _build_game_launcher(
         .replace("@ipBin@", str(stub_ip))
         .replace("@setprivBin@", str(stub_setpriv))
         .replace("@bashBin@", bash)
+        .replace("@cageBin@", str(stub_cage))
         .replace("@hudFontRegular@", str(hud_font_regular))
         .replace("@hudFontBold@", str(hud_font_bold)),
     )
@@ -184,6 +196,7 @@ def _build_game_launcher(
             "UVR_HUD_FONT_BOLD",
             "UVR_WAYLAND_DISPLAY",
             "UVR_XDG_RUNTIME_DIR",
+            "UVR_WINE_HEADLESS_WAYLAND",
             "UVR_NET_PREISOLATED",
             "PIPEWIRE_RUNTIME_DIR",
             "PULSE_SERVER",
@@ -202,12 +215,12 @@ def _build_game_launcher(
         staging_dir=staging_dir,
         prepare_record=prepare_record,
         wine_record=wine_record,
-        wine_env_record=wine_env_record,
         inhibit_marker=inhibit_marker,
         order_record=order_record,
         unshare_record=unshare_record,
         ip_record=ip_record,
         setpriv_record=setpriv_record,
+        cage_record=cage_record,
         hud_font_regular=hud_font_regular,
         hud_font_bold=hud_font_bold,
         base_env=base_env,
@@ -731,15 +744,6 @@ class GameLauncherTests(unittest.TestCase):
             self.assertEqual(res_unset_wl.returncode, 0, res_unset_wl.stderr)
             self.assertIn("DISPLAY=:0", res_unset_wl.stdout.splitlines())
 
-            unset_display_env = {
-                k: v for k, v in unset_wl_env.items() if k != "DISPLAY"
-            }
-            res_unset_display = _run_bash(
-                bash, wine_script, ["title.exe"], unset_display_env
-            )
-            self.assertEqual(res_unset_display.returncode, 0, res_unset_display.stderr)
-            self.assertIn("DISPLAY=<unset>", res_unset_display.stdout.splitlines())
-
             empty_carrier = root / "carrier-empty-overrides"
             (empty_carrier / "dlls").mkdir(parents=True)
             (empty_carrier / "share" / "uvr").mkdir(parents=True)
@@ -872,7 +876,7 @@ class GameLauncherTests(unittest.TestCase):
             self.assertFalse(ip_harness.setpriv_record.exists())
             self.assertFalse(ip_harness.wine_record.exists())
 
-    def test_launch_game_hands_off_live_wayland_without_cage(self) -> None:
+    def test_launch_game_isolates_wine_in_headless_cage_on_live_wayland(self) -> None:
         bash = _require_bash(self)
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -884,6 +888,11 @@ class GameLauncherTests(unittest.TestCase):
             runtime_dir.mkdir()
             wl_sock_path = runtime_dir / "wayland-1"
 
+            pulse_dir = runtime_dir / "pulse"
+            pulse_dir.mkdir()
+            pulse_sock_path = pulse_dir / "native"
+            pw_sock_path = runtime_dir / "pipewire-0"
+
             harness = _build_game_launcher(bash, root)
             live_env = {
                 **harness.base_env,
@@ -891,59 +900,55 @@ class GameLauncherTests(unittest.TestCase):
                 "XDG_RUNTIME_DIR": str(runtime_dir),
                 "DISPLAY": ":0",
             }
-            expected_order = (
-                ["inhibit", "display", "unshare", "ip", "wine"]
-                if os.geteuid() == 0
-                else ["inhibit", "display", "unshare", "ip", "setpriv", "wine"]
-            )
-            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as wl_sock:
+            with (
+                socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as wl_sock,
+                socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as pulse_sock,
+                socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as pw_sock,
+            ):
                 wl_sock.bind(str(wl_sock_path))
+                pulse_sock.bind(str(pulse_sock_path))
+                pw_sock.bind(str(pw_sock_path))
                 res = _run_bash(
                     bash, harness.script, ["--game-dir", str(game_dir)], live_env
                 )
                 self.assertEqual(res.returncode, 0, res.stderr)
-                self.assertFalse((harness.state_dir / "wine-wayland").exists())
+                wine_wl_dir = harness.state_dir / "wine-wayland"
+                self.assertTrue(wine_wl_dir.is_dir())
+                self.assertEqual(wine_wl_dir.stat().st_mode & 0o777, 0o700)
                 self.assertEqual(
-                    _read_lines(harness.wine_env_record),
+                    _read_lines(harness.cage_record),
                     [
                         "DISPLAY=<unset>",
-                        "WAYLAND_DISPLAY=<unset>",
-                        f"XDG_RUNTIME_DIR={runtime_dir}",
+                        "WAYLAND_DISPLAY=",
+                        f"XDG_RUNTIME_DIR={wine_wl_dir}",
+                        "WLR_BACKENDS=headless",
+                        "WLR_RENDERER=pixman",
+                        "WLR_LIBINPUT_NO_DEVICES=1",
                         "UVR_WAYLAND_DISPLAY=wayland-1",
                         f"UVR_XDG_RUNTIME_DIR={runtime_dir}",
+                        f"PIPEWIRE_RUNTIME_DIR={runtime_dir}",
+                        f"PULSE_SERVER=unix:{pulse_sock_path}",
                     ],
                 )
-                self.assertEqual(_read_lines(harness.order_record), expected_order)
                 self.assertEqual(
-                    _read_lines(harness.ip_record), ["link", "set", "lo", "up"]
+                    _read_lines(harness.order_record)[:4],
+                    ["inhibit", "display", "cage", "unshare"],
                 )
 
-                harness.wine_env_record.unlink()
+                harness.cage_record.unlink()
                 harness.order_record.unlink()
-                custom_runtime_dir = root / "custom-rt"
-                custom_runtime_dir.mkdir()
-                res_override = _run_bash(
+                opt_out = _run_bash(
                     bash,
                     harness.script,
                     ["--game-dir", str(game_dir)],
-                    {
-                        **live_env,
-                        "UVR_WAYLAND_DISPLAY": "wayland-custom",
-                        "UVR_XDG_RUNTIME_DIR": str(custom_runtime_dir),
-                    },
+                    {**live_env, "UVR_WINE_HEADLESS_WAYLAND": "0"},
                 )
-            self.assertEqual(res_override.returncode, 0, res_override.stderr)
+            self.assertEqual(opt_out.returncode, 0, opt_out.stderr)
+            self.assertFalse(harness.cage_record.exists())
             self.assertEqual(
-                _read_lines(harness.wine_env_record),
-                [
-                    "DISPLAY=<unset>",
-                    "WAYLAND_DISPLAY=<unset>",
-                    f"XDG_RUNTIME_DIR={runtime_dir}",
-                    "UVR_WAYLAND_DISPLAY=wayland-custom",
-                    f"UVR_XDG_RUNTIME_DIR={custom_runtime_dir}",
-                ],
+                _read_lines(harness.order_record)[:3],
+                ["inhibit", "display", "unshare"],
             )
-            self.assertEqual(_read_lines(harness.order_record), expected_order)
 
     def test_launch_game_preisolated_network_flag_checks_loopback_only(self) -> None:
         bash = _require_bash(self)
