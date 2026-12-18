@@ -4,22 +4,25 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::thread::{self, JoinHandle};
 
-use uvr_gfx_core::{GraphicsDevice, SubmissionTicket};
+use uvr_gfx_core::{GfxError, GraphicsDevice, SubmissionTicket};
 
-use crate::fence_com::{
-    apply_completed_gpu_signal, complete_gpu_signal_and_notify, wait_for_gpu_ticket,
-};
+use crate::fence_com::apply_completed_gpu_signal;
+use crate::queue_write_value::{PendingValueWrite, apply_value_writes};
 use crate::state::D3D12XInner;
 
-struct GpuFenceJob {
-    fence_handle: u64,
+enum GpuCompletionAction {
+    SignalFence { fence_handle: u64, sig_val: u64 },
+    WriteValues(Vec<PendingValueWrite>),
+}
+
+struct GpuCompletionJob {
     gpu_dev: Arc<dyn GraphicsDevice>,
-    sig_val: u64,
     ticket: SubmissionTicket,
+    action: GpuCompletionAction,
 }
 
 struct FenceWorkerQueue {
-    jobs: VecDeque<GpuFenceJob>,
+    jobs: VecDeque<GpuCompletionJob>,
     shutdown: bool,
 }
 
@@ -43,7 +46,7 @@ impl GpuFenceCompletionWorker {
         }
     }
 
-    pub(crate) fn enqueue(
+    pub(crate) fn enqueue_fence_signal(
         &self,
         inner: &Arc<D3D12XInner>,
         fence_handle: u64,
@@ -51,24 +54,49 @@ impl GpuFenceCompletionWorker {
         sig_val: u64,
         ticket: SubmissionTicket,
     ) {
-        let job = GpuFenceJob {
-            fence_handle,
-            gpu_dev,
-            sig_val,
-            ticket,
-        };
+        self.enqueue_job(
+            inner,
+            GpuCompletionJob {
+                gpu_dev,
+                ticket,
+                action: GpuCompletionAction::SignalFence {
+                    fence_handle,
+                    sig_val,
+                },
+            },
+        );
+    }
+
+    pub(crate) fn enqueue_value_writes(
+        &self,
+        inner: &Arc<D3D12XInner>,
+        gpu_dev: Arc<dyn GraphicsDevice>,
+        ticket: SubmissionTicket,
+        writes: Vec<PendingValueWrite>,
+    ) {
+        self.enqueue_job(
+            inner,
+            GpuCompletionJob {
+                gpu_dev,
+                ticket,
+                action: GpuCompletionAction::WriteValues(writes),
+            },
+        );
+    }
+
+    fn enqueue_job(&self, inner: &Arc<D3D12XInner>, job: GpuCompletionJob) {
         if let Some(fallback) = self.try_enqueue(inner, job) {
-            complete_gpu_signal_and_notify(
-                inner,
-                fallback.fence_handle,
-                &fallback.gpu_dev,
-                fallback.sig_val,
-                fallback.ticket,
-            );
+            let completed =
+                wait_for_gpu_ticket(&fallback.gpu_dev, fallback.ticket, &fallback.action);
+            apply_gpu_completion(inner, fallback.action, completed);
         }
     }
 
-    fn try_enqueue(&self, inner: &Arc<D3D12XInner>, job: GpuFenceJob) -> Option<GpuFenceJob> {
+    fn try_enqueue(
+        &self,
+        inner: &Arc<D3D12XInner>,
+        job: GpuCompletionJob,
+    ) -> Option<GpuCompletionJob> {
         let Ok(mut worker) = self.worker.lock() else {
             return Some(job);
         };
@@ -123,6 +151,61 @@ impl GpuFenceCompletionWorker {
     }
 }
 
+fn log_ticket_wait_failure(action: &GpuCompletionAction, phase: &str, err: &GfxError) {
+    match action {
+        GpuCompletionAction::SignalFence { fence_handle, .. } => {
+            eprintln!("uvr-hle-d3d12x: fence 0x{fence_handle:x} GPU ticket {phase} failed: {err}");
+        }
+        GpuCompletionAction::WriteValues(writes) => {
+            eprintln!(
+                "uvr-hle-d3d12x: WriteValue ({} pending) GPU ticket {phase} failed: {err}",
+                writes.len()
+            );
+        }
+    }
+}
+
+fn wait_for_gpu_ticket(
+    gpu_dev: &Arc<dyn GraphicsDevice>,
+    ticket: SubmissionTicket,
+    action: &GpuCompletionAction,
+) -> bool {
+    match gpu_dev.is_ticket_completed(ticket) {
+        Ok(true) => true,
+        Ok(false) => match gpu_dev.wait_ticket(ticket) {
+            Ok(()) => true,
+            Err(err) => {
+                log_ticket_wait_failure(action, "wait", &err);
+                false
+            }
+        },
+        Err(err) => {
+            log_ticket_wait_failure(action, "status check", &err);
+            false
+        }
+    }
+}
+
+fn apply_gpu_completion(inner: &D3D12XInner, action: GpuCompletionAction, completed: bool) {
+    match action {
+        GpuCompletionAction::SignalFence {
+            fence_handle,
+            sig_val,
+        } => {
+            if completed {
+                apply_completed_gpu_signal(inner, fence_handle, sig_val);
+            } else {
+                inner.notify_fences();
+            }
+        }
+        GpuCompletionAction::WriteValues(writes) => {
+            if completed {
+                apply_value_writes(&writes);
+            }
+        }
+    }
+}
+
 fn fence_worker_loop(
     weak_inner: &Weak<D3D12XInner>,
     queue: &Arc<(Mutex<FenceWorkerQueue>, Condvar)>,
@@ -146,14 +229,13 @@ fn fence_worker_loop(
             }
         };
 
-        let completed = wait_for_gpu_ticket(job.fence_handle, &job.gpu_dev, job.ticket);
+        let completed = wait_for_gpu_ticket(&job.gpu_dev, job.ticket, &job.action);
+        if queue.0.lock().is_ok_and(|state| state.shutdown) {
+            return;
+        }
         let Some(inner) = weak_inner.upgrade() else {
             return;
         };
-        if completed {
-            apply_completed_gpu_signal(&inner, job.fence_handle, job.sig_val);
-        } else {
-            inner.notify_fences();
-        }
+        apply_gpu_completion(&inner, job.action, completed);
     }
 }

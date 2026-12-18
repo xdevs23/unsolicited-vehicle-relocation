@@ -1,34 +1,11 @@
 // SPDX-License-Identifier: MIT
 
-#[cfg(target_os = "linux")]
-use std::ffi::{c_int, c_ulong, c_void};
-#[cfg(target_os = "linux")]
-use std::io;
 use std::mem::{align_of, size_of};
 use std::ptr;
 use std::slice;
 
 use crate::error::GuestMemError;
-
-#[cfg(target_os = "linux")]
-#[repr(C)]
-struct IoVec {
-    iov_base: *mut c_void,
-    iov_len: usize,
-}
-
-#[cfg(target_os = "linux")]
-unsafe extern "C" {
-    fn getpid() -> c_int;
-    fn process_vm_readv(
-        pid: c_int,
-        local_iov: *const IoVec,
-        liovcnt: c_ulong,
-        remote_iov: *const IoVec,
-        riovcnt: c_ulong,
-        flags: c_ulong,
-    ) -> isize;
-}
+use crate::vm_io::try_read_prefix_raw;
 
 #[must_use]
 pub const fn arg_u32(val: u64) -> u32 {
@@ -227,80 +204,6 @@ pub unsafe fn read_slice(addr: u64, len: usize) -> Result<Vec<u8>, GuestMemError
     let bytes = unsafe { slice::from_raw_parts(src, len) };
     out.extend_from_slice(bytes);
     Ok(out)
-}
-
-#[cfg(target_os = "linux")]
-const EINTR: i32 = 4;
-#[cfg(target_os = "linux")]
-const EFAULT: i32 = 14;
-#[cfg(target_os = "linux")]
-const EINVAL: i32 = 22;
-
-#[cfg(target_os = "linux")]
-pub(crate) const fn map_process_vm_readv_errno(errno: i32) -> GuestMemError {
-    match errno {
-        EFAULT | EINVAL => GuestMemError::UnreadableMemory,
-        _ => GuestMemError::SyscallFailed { errno },
-    }
-}
-
-#[cfg(target_os = "linux")]
-fn try_read_prefix_raw(raw: usize, out: &mut [u8]) -> Result<usize, GuestMemError> {
-    // SAFETY: `getpid` is always safe to call and returns the current process identifier.
-    let pid = unsafe { getpid() };
-    let mut cursor = 0usize;
-    while cursor < out.len() {
-        let remaining = out.len() - cursor;
-        let remote_addr = raw
-            .checked_add(cursor)
-            .ok_or(GuestMemError::AddressOverflow)?;
-        let local_iov = IoVec {
-            iov_base: out[cursor..].as_mut_ptr().cast::<c_void>(),
-            iov_len: remaining,
-        };
-        let remote_iov = IoVec {
-            iov_base: ptr::with_exposed_provenance_mut::<c_void>(remote_addr),
-            iov_len: remaining,
-        };
-        // SAFETY: Unavoidable to read potentially unmapped or `PROT_NONE` guest memory without raising `SIGSEGV`; `local_iov` points to `remaining` writable bytes inside `out` and the kernel validates `remote_iov` before copying.
-        let transferred =
-            unsafe { process_vm_readv(pid, &raw const local_iov, 1, &raw const remote_iov, 1, 0) };
-        if transferred < 0 {
-            let err = io::Error::last_os_error();
-            let errno = err.raw_os_error().unwrap_or(0);
-            if errno == EINTR || err.kind() == io::ErrorKind::Interrupted {
-                continue;
-            }
-            return match map_process_vm_readv_errno(errno) {
-                GuestMemError::UnreadableMemory if cursor > 0 => Ok(cursor),
-                mapped => Err(mapped),
-            };
-        }
-        let Ok(read_bytes) = usize::try_from(transferred) else {
-            return if cursor > 0 {
-                Ok(cursor)
-            } else {
-                Err(GuestMemError::UnreadableMemory)
-            };
-        };
-        if read_bytes == 0 || read_bytes > remaining {
-            return if cursor > 0 {
-                Ok(cursor)
-            } else {
-                Err(GuestMemError::UnreadableMemory)
-            };
-        }
-        cursor += read_bytes;
-    }
-    Ok(cursor)
-}
-
-#[cfg(not(target_os = "linux"))]
-fn try_read_prefix_raw(raw: usize, out: &mut [u8]) -> Result<usize, GuestMemError> {
-    if raw == 0 || out.is_empty() {
-        return Err(GuestMemError::NullPointer);
-    }
-    Err(GuestMemError::UnreadableMemory)
 }
 
 /// # Safety

@@ -44,6 +44,8 @@ mod pso_resolve;
 mod pso_stream;
 #[forbid(unsafe_code)]
 mod pso_telemetry;
+#[forbid(unsafe_code)]
+mod queue_clock;
 mod queue_com;
 #[forbid(unsafe_code)]
 mod queue_flush;
@@ -58,6 +60,7 @@ mod queue_ops_draw;
 mod queue_page_mappings;
 mod queue_present;
 mod queue_submit;
+mod queue_write_value;
 #[forbid(unsafe_code)]
 mod rectlist;
 #[forbid(unsafe_code)]
@@ -155,6 +158,9 @@ mod tests_uma_skip;
 #[cfg(test)]
 #[forbid(unsafe_code)]
 mod tests_uma_staging_pool;
+#[cfg(test)]
+#[forbid(unsafe_code)]
+mod tests_write_value;
 #[forbid(unsafe_code)]
 mod uma_image_sync;
 #[forbid(unsafe_code)]

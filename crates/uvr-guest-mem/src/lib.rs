@@ -5,6 +5,8 @@ pub mod buffer;
 pub mod error;
 pub mod guid;
 pub mod strings;
+mod vm_io;
+pub mod vm_write;
 
 #[cfg(test)]
 mod tests;
@@ -20,3 +22,4 @@ pub use buffer::GuestBuffer;
 pub use error::GuestMemError;
 pub use guid::{Guid, format_guid_bytes, write_guid_fmt};
 pub use strings::{read_com_proxy_handle, read_cstr_ascii, read_utf16_nul};
+pub use vm_write::try_write_bytes;

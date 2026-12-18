@@ -198,6 +198,9 @@ pub(crate) fn translate_recorded_ops(
     let mut gpu_written_images = WrittenImages::default();
     let mut active_pass: Option<RenderingPassOp> = None;
     for (op_index, op) in recorded_ops.iter().enumerate() {
+        if matches!(op, RecordedCmdOp::WriteValue { .. }) {
+            continue;
+        }
         if let Some((state, draw_cmd)) = extract_draw_cmd(op) {
             let ctx = DrawTranslateCtx::new(tables, dev_handle, uma_staging, live_guest_mem);
             if emit_draw_ops(

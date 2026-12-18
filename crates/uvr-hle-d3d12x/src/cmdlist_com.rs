@@ -4,7 +4,7 @@ use std::mem::size_of;
 
 use uvr_bridge_abi::ComInterfaceId;
 use uvr_gfx_core::BarrierStage;
-use uvr_guest_mem::{arg_u32_at, read_com_proxy_handle, read_unaligned};
+use uvr_guest_mem::{arg_u32, arg_u32_at, read_com_proxy_handle, read_unaligned};
 use uvr_runtime_core::{
     ApiStatus, ComCallOutcome, ComInvokeContext, ComInvokeOutcome, DxMetricKind,
 };
@@ -40,6 +40,7 @@ use crate::error::{D3D12XError, HRESULT_E_FAIL, HRESULT_E_INVALIDARG, HRESULT_S_
 use crate::guids::CMDLIST_IIDS;
 use crate::object_com::{ObjectSlotTarget, com_err, com_ok, handle_object_slot, log_trap_slot};
 use crate::state::{CommandListState, D3D12XInner, RecordedCmdOp};
+use crate::state_ops::RecordedWriteValue;
 
 pub(crate) fn map_resource_state_to_stage(state: u32) -> BarrierStage {
     const COPY_MASK: u32 = D3D12_RESOURCE_STATE_COPY_DEST | D3D12_RESOURCE_STATE_COPY_SOURCE;
@@ -80,6 +81,10 @@ pub(crate) fn require_open_cmd(
 }
 
 const D3D12X_DISPATCH_FLAG_USE_THREAD_DIMENSIONS: u32 = 0x20;
+const D3D12X_WRITE_VALUE_FLAG_GPU_TIMESTAMP: u32 = 1;
+const D3D12X_WRITE_VALUE_FLAG_SYSTEM_TIMESTAMP: u32 = 2;
+const D3D12X_WRITE_VALUE_TIMESTAMP_MASK: u32 =
+    D3D12X_WRITE_VALUE_FLAG_GPU_TIMESTAMP | D3D12X_WRITE_VALUE_FLAG_SYSTEM_TIMESTAMP;
 
 pub fn invoke_command_list(
     inner: &D3D12XInner,
@@ -164,12 +169,14 @@ pub fn invoke_command_list(
         51 => cmd_clear_depth_stencil_view(inner, handle, args),
         52 => cmd_clear_render_target_view(inner, handle, args),
         63 => cmd_record_draw_touch(inner, handle, DrawTouchMode::Indirect, args),
-        66 => cmd_om_set_depth_bounds(inner, handle, args),
+        66 | 70 => cmd_om_set_depth_bounds(inner, handle, args),
+        71 => cmd_write_value_32(inner, handle, args),
+        72 => cmd_write_value_64(inner, handle, args),
+        73 | 74 | 129 | 131 | 132 | 146 => cmd_pipeline_flush_barrier(inner, handle),
         80 => cmd_dispatch_x(inner, handle, args),
         83 => cmd_record_draw_touch(inner, handle, DrawTouchMode::Mesh, args),
         101 => com_ok(HRESULT_S_OK),
-        129 | 131 | 132 | 146 => cmd_pipeline_flush_barrier(inner, handle),
-        18..=19 | 28..=31 | 49 | 53..=62 | 64..=65 | 67..=79 | 81..=82 | 126 | 142 => {
+        18..=19 | 28..=31 | 49 | 53..=62 | 64..=65 | 67..=69 | 75..=79 | 81..=82 | 126 | 142 => {
             com_ok(HRESULT_S_OK)
         }
         _ => log_trap_slot(inner, "ID3D12GraphicsCommandList", slot, args),
@@ -431,4 +438,53 @@ fn cmd_pipeline_flush_barrier(inner: &D3D12XInner, handle: u64) -> ComCallOutcom
         dst_stage: BarrierStage::All,
     });
     com_ok(HRESULT_S_OK)
+}
+
+fn cmd_record_write_value(
+    inner: &D3D12XInner,
+    handle: u64,
+    address: u64,
+    kind: RecordedWriteValue,
+) -> ComCallOutcome {
+    let mut tables = match inner.lock_tables() {
+        Ok(guard) => guard,
+        Err(err) => return com_err(&err),
+    };
+    let cmd = match require_open_cmd(tables.command_lists.get_mut(&handle), handle) {
+        Ok(c) => c,
+        Err(outcome) => return outcome,
+    };
+    if address != 0 {
+        cmd.recorded_ops
+            .push(RecordedCmdOp::WriteValue { address, kind });
+    }
+    com_ok(HRESULT_S_OK)
+}
+
+fn cmd_write_value_32(inner: &D3D12XInner, handle: u64, args: &[u64]) -> ComCallOutcome {
+    let [address, value_raw, ..] = *args else {
+        return com_ok(HRESULT_E_INVALIDARG);
+    };
+    if !address.is_multiple_of(4) {
+        return com_ok(HRESULT_E_INVALIDARG);
+    }
+    let value = arg_u32(value_raw);
+    cmd_record_write_value(inner, handle, address, RecordedWriteValue::Value32(value))
+}
+
+fn cmd_write_value_64(inner: &D3D12XInner, handle: u64, args: &[u64]) -> ComCallOutcome {
+    let [address, value, _, flags_raw, ..] = *args else {
+        return com_ok(HRESULT_E_INVALIDARG);
+    };
+    if !address.is_multiple_of(8) {
+        return com_ok(HRESULT_E_INVALIDARG);
+    }
+    let flags = arg_u32(flags_raw);
+    let kind = match flags & D3D12X_WRITE_VALUE_TIMESTAMP_MASK {
+        0 => RecordedWriteValue::Value64(value),
+        D3D12X_WRITE_VALUE_FLAG_GPU_TIMESTAMP => RecordedWriteValue::GpuTimestamp,
+        D3D12X_WRITE_VALUE_FLAG_SYSTEM_TIMESTAMP => RecordedWriteValue::SystemTimestamp,
+        _ => return com_ok(HRESULT_E_INVALIDARG),
+    };
+    cmd_record_write_value(inner, handle, address, kind)
 }

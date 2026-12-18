@@ -8,9 +8,9 @@ use crate::{
     GuestBuffer, GuestMemError, Guid, arg_u32, arg_u32_at, copy_nonoverlapping, format_guid_bytes,
     read_aligned, read_bytes, read_com_proxy_handle, read_cstr_ascii, read_f32, read_f32_slice,
     read_slice, read_u32, read_u64, read_u64_slice, read_unaligned, read_utf16_nul, try_read_into,
-    try_read_into_partial, try_read_slice, validate_ptr_alignment, validate_range, write_aligned,
-    write_bytes, write_f32, write_f32_slice, write_slice, write_u32, write_u64, write_u64_slice,
-    write_unaligned,
+    try_read_into_partial, try_read_slice, try_write_bytes, validate_ptr_alignment, validate_range,
+    write_aligned, write_bytes, write_f32, write_f32_slice, write_slice, write_u32, write_u64,
+    write_u64_slice, write_unaligned,
 };
 
 fn ptr_u64<T>(p: *const T) -> u64 {
@@ -233,15 +233,16 @@ fn try_read_slice_reads_valid_memory_and_rejects_unmapped_without_faulting() {
 }
 
 #[cfg(target_os = "linux")]
-#[test]
-fn try_read_into_partial_preserves_readable_prefix_before_prot_none_page() {
+mod linux_pages {
     use std::ffi::c_void;
     use std::ptr;
 
+    use super::ptr_u64;
+
     const SC_PAGESIZE: i32 = 30;
-    const PROT_NONE: i32 = 0x0;
-    const PROT_READ: i32 = 0x1;
-    const PROT_WRITE: i32 = 0x2;
+    pub(super) const PROT_NONE: i32 = 0x0;
+    pub(super) const PROT_READ: i32 = 0x1;
+    pub(super) const PROT_WRITE: i32 = 0x2;
     const MAP_PRIVATE: i32 = 0x02;
     const MAP_ANONYMOUS: i32 = 0x20;
 
@@ -259,45 +260,90 @@ fn try_read_into_partial_preserves_readable_prefix_before_prot_none_page() {
         fn munmap(addr: *mut c_void, length: usize) -> i32;
     }
 
-    // SAFETY: `sysconf(_SC_PAGESIZE)` takes a valid POSIX constant.
-    let raw_page_size = unsafe { sysconf(SC_PAGESIZE) };
-    assert!(
-        raw_page_size > 0,
-        "sysconf(_SC_PAGESIZE) failed with {raw_page_size}"
-    );
-    let Ok(page_size) = usize::try_from(raw_page_size) else {
-        panic!("sysconf(_SC_PAGESIZE) out of usize range: {raw_page_size}");
-    };
-    let total_len = page_size * 2;
-    // SAFETY: Anonymous private mapping of 2 pages for test isolation.
-    let base = unsafe {
-        mmap(
-            ptr::null_mut(),
-            total_len,
-            PROT_READ | PROT_WRITE,
-            MAP_PRIVATE | MAP_ANONYMOUS,
-            -1,
-            0,
-        )
-    };
-    assert_ne!(base, ptr::without_provenance_mut(usize::MAX));
-    let base_addr = ptr_u64(base);
+    pub(super) struct MappedPages {
+        base: *mut c_void,
+        page_size: usize,
+        total_len: usize,
+    }
+
+    impl MappedPages {
+        pub(super) fn new(page_count: usize, prot: i32) -> Self {
+            // SAFETY: `sysconf(_SC_PAGESIZE)` takes a valid POSIX constant.
+            let raw_page_size = unsafe { sysconf(SC_PAGESIZE) };
+            assert!(
+                raw_page_size > 0,
+                "sysconf(_SC_PAGESIZE) failed with {raw_page_size}"
+            );
+            let Ok(page_size) = usize::try_from(raw_page_size) else {
+                panic!("sysconf(_SC_PAGESIZE) out of usize range: {raw_page_size}");
+            };
+            let total_len = page_size * page_count;
+            // SAFETY: Anonymous private mapping of `page_count` pages for test isolation.
+            let base = unsafe {
+                mmap(
+                    ptr::null_mut(),
+                    total_len,
+                    prot,
+                    MAP_PRIVATE | MAP_ANONYMOUS,
+                    -1,
+                    0,
+                )
+            };
+            assert_ne!(base, ptr::without_provenance_mut(usize::MAX));
+            Self {
+                base,
+                page_size,
+                total_len,
+            }
+        }
+
+        pub(super) fn addr(&self) -> u64 {
+            ptr_u64(self.base)
+        }
+
+        pub(super) const fn page_size(&self) -> usize {
+            self.page_size
+        }
+
+        pub(super) fn protect_page(&self, page_index: usize, prot: i32) {
+            let offset = page_index * self.page_size;
+            assert!(offset + self.page_size <= self.total_len);
+            // SAFETY: `offset + page_size <= total_len` stays inside the mapping owned by `self`.
+            let rc = unsafe { mprotect(self.base.byte_add(offset), self.page_size, prot) };
+            assert_eq!(rc, 0);
+        }
+    }
+
+    impl Drop for MappedPages {
+        fn drop(&mut self) {
+            // SAFETY: Unmaps the exact region allocated in `MappedPages::new`.
+            let rc = unsafe { munmap(self.base, self.total_len) };
+            assert_eq!(rc, 0);
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn try_read_into_partial_preserves_readable_prefix_before_prot_none_page() {
+    use linux_pages::{MappedPages, PROT_NONE, PROT_READ, PROT_WRITE};
+
+    let pages = MappedPages::new(2, PROT_READ | PROT_WRITE);
+    let page_size = pages.page_size();
+    let base_addr = pages.addr();
     let offset = 123usize;
     let prefix_len = page_size - offset;
     let pattern: Vec<u8> = (0..prefix_len)
         .map(|i| u8::try_from((i * 13 + 5) & 0xFF).unwrap_or(0))
         .collect();
+    let start_va = base_addr + u64::try_from(offset).unwrap_or(0);
     // SAFETY: First page is mapped `PROT_READ | PROT_WRITE` and `offset + prefix_len == page_size`.
     unsafe {
-        assert_eq!(
-            write_slice(base_addr + u64::try_from(offset).unwrap_or(0), &pattern),
-            Ok(())
-        );
-        assert_eq!(mprotect(base.byte_add(page_size), page_size, PROT_NONE), 0);
+        assert_eq!(write_slice(start_va, &pattern), Ok(()));
     }
+    pages.protect_page(1, PROT_NONE);
 
     let mut partial_dst = vec![0xEEu8; prefix_len + 256];
-    let start_va = base_addr + u64::try_from(offset).unwrap_or(0);
     // SAFETY: `try_read_into_partial` probes via `process_vm_readv` without faulting on `PROT_NONE`.
     let partial = unsafe { try_read_into_partial(start_va, &mut partial_dst) };
     assert_eq!(partial, Ok(prefix_len));
@@ -313,15 +359,12 @@ fn try_read_into_partial_preserves_readable_prefix_before_prot_none_page() {
     // SAFETY: `try_read_into_partial` probes `PROT_NONE` page safely.
     let unreadable = unsafe { try_read_into_partial(page1_va, &mut none_dst) };
     assert_eq!(unreadable, Err(GuestMemError::UnreadableMemory));
-
-    // SAFETY: Unmaps the exact 2-page region allocated above.
-    assert_eq!(unsafe { munmap(base, total_len) }, 0);
 }
 
 #[cfg(target_os = "linux")]
 #[test]
 fn process_vm_readv_errno_distinguishes_unreadable_from_syscall_errors() {
-    use crate::access::map_process_vm_readv_errno;
+    use crate::vm_io::map_process_vm_readv_errno;
 
     assert_eq!(
         map_process_vm_readv_errno(14),
@@ -334,6 +377,83 @@ fn process_vm_readv_errno_distinguishes_unreadable_from_syscall_errors() {
     for errno in [1, 3, 12, 38] {
         assert_eq!(
             map_process_vm_readv_errno(errno),
+            GuestMemError::SyscallFailed { errno }
+        );
+    }
+}
+
+#[test]
+fn try_write_bytes_writes_valid_memory_and_rejects_null_and_unmapped_without_faulting() {
+    let mut stack_u32 = 0u32;
+    let mut stack_u64 = 0u64;
+    let mut heap_buf = vec![0u8; 8];
+    let val32 = 0x1234_5678u32;
+    let val64 = 0xDEAD_BEEF_CAFE_BABEu64;
+
+    // SAFETY: `try_write_bytes` uses kernel-validated writes on Linux and targets live stack/heap buffers or an unmapped low address.
+    unsafe {
+        assert_eq!(try_write_bytes(0, &[]), Ok(()));
+        assert_eq!(
+            try_write_bytes(0, &val32.to_le_bytes()),
+            Err(GuestMemError::NullPointer)
+        );
+        assert_eq!(
+            try_write_bytes(ptr_u64(&raw mut stack_u32), &val32.to_le_bytes()),
+            Ok(())
+        );
+        assert_eq!(stack_u32, val32);
+        assert_eq!(
+            try_write_bytes(ptr_u64(&raw mut stack_u64), &val64.to_le_bytes()),
+            Ok(())
+        );
+        assert_eq!(stack_u64, val64);
+        assert_eq!(
+            try_write_bytes(ptr_u64(heap_buf.as_mut_ptr()), &val64.to_le_bytes()),
+            Ok(())
+        );
+        assert_eq!(heap_buf, val64.to_le_bytes());
+        assert_eq!(
+            try_write_bytes(0x1000, &val32.to_le_bytes()),
+            Err(GuestMemError::UnwritableMemory)
+        );
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn try_write_bytes_rejects_prot_none_read_only_and_cross_page_unwritable_without_faulting() {
+    use linux_pages::{MappedPages, PROT_NONE, PROT_READ, PROT_WRITE};
+
+    let single = MappedPages::new(1, PROT_NONE);
+    let addr = single.addr();
+    // SAFETY: `try_write_bytes` probes `PROT_NONE` via `process_vm_writev` without faulting.
+    let prot_none_res = unsafe { try_write_bytes(addr, &0xA5A5_5A5Au32.to_le_bytes()) };
+    assert_eq!(prot_none_res, Err(GuestMemError::UnwritableMemory));
+    single.protect_page(0, PROT_READ);
+    // SAFETY: `try_write_bytes` probes `PROT_READ` via `process_vm_writev` without faulting.
+    let prot_read_res = unsafe { try_write_bytes(addr, &0x1122_3344_5566_7788u64.to_le_bytes()) };
+    assert_eq!(prot_read_res, Err(GuestMemError::UnwritableMemory));
+
+    let pair = MappedPages::new(2, PROT_READ | PROT_WRITE);
+    pair.protect_page(1, PROT_NONE);
+    let cross_va = pair.addr() + u64::try_from(pair.page_size() - 3).unwrap_or(0);
+    // SAFETY: `try_write_bytes` crosses from a writable page into `PROT_NONE` via `process_vm_writev` without faulting.
+    let cross_res = unsafe { try_write_bytes(cross_va, &0x0102_0304_0506_0708u64.to_le_bytes()) };
+    assert_eq!(cross_res, Err(GuestMemError::UnwritableMemory));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn process_vm_writev_errno_distinguishes_unwritable_from_syscall_errors() {
+    use crate::vm_io::map_process_vm_writev_errno;
+
+    assert_eq!(
+        map_process_vm_writev_errno(14),
+        GuestMemError::UnwritableMemory
+    );
+    for errno in [1, 3, 12, 22, 38] {
+        assert_eq!(
+            map_process_vm_writev_errno(errno),
             GuestMemError::SyscallFailed { errno }
         );
     }

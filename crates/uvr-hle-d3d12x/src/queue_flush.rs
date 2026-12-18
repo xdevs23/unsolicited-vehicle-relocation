@@ -165,7 +165,8 @@ pub fn collect_mapped_source_flushes(
             | RecordedCmdOp::CopyImage { .. }
             | RecordedCmdOp::ClearColor { .. }
             | RecordedCmdOp::ClearDepthStencil { .. }
-            | RecordedCmdOp::MemoryBarrier { .. } => {}
+            | RecordedCmdOp::MemoryBarrier { .. }
+            | RecordedCmdOp::WriteValue { .. } => {}
         }
     }
     Ok(collector.flushes)

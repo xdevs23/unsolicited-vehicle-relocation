@@ -77,7 +77,9 @@ pub(crate) const fn err_outcome(status: ApiStatus) -> CallOutcome {
 const fn guest_mem_status(err: GuestMemError) -> ApiStatus {
     match err {
         GuestMemError::AllocationFailed => ApiStatus::OutOfMemory,
-        GuestMemError::UnreadableMemory | GuestMemError::SyscallFailed { .. } => ApiStatus::Fault,
+        GuestMemError::UnreadableMemory
+        | GuestMemError::UnwritableMemory
+        | GuestMemError::SyscallFailed { .. } => ApiStatus::Fault,
         GuestMemError::NullPointer
         | GuestMemError::UnalignedPointer { .. }
         | GuestMemError::AddressOverflow

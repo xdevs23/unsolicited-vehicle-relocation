@@ -164,7 +164,8 @@ fn collect_source_image_handles(
             | RecordedCmdOp::CopyBufferToImage(_)
             | RecordedCmdOp::ClearColor { .. }
             | RecordedCmdOp::ClearDepthStencil { .. }
-            | RecordedCmdOp::MemoryBarrier { .. } => None,
+            | RecordedCmdOp::MemoryBarrier { .. }
+            | RecordedCmdOp::WriteValue { .. } => None,
         };
         if let Some(bindings) = bindings {
             collect_pipeline_source_images(

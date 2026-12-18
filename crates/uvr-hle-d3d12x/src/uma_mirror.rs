@@ -165,7 +165,8 @@ fn collect_raw_uma_slices(
             | RecordedCmdOp::CopyImage { .. }
             | RecordedCmdOp::ClearColor { .. }
             | RecordedCmdOp::ClearDepthStencil { .. }
-            | RecordedCmdOp::MemoryBarrier { .. } => {}
+            | RecordedCmdOp::MemoryBarrier { .. }
+            | RecordedCmdOp::WriteValue { .. } => {}
         }
     }
     (slices, root_view_vas)

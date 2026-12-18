@@ -16,6 +16,7 @@ use uvr_runtime_core::{
 use crate::error::D3D12XError;
 use crate::fence_worker::GpuFenceCompletionWorker;
 use crate::pso_telemetry::ShaderTouchTelemetry;
+use crate::queue_write_value::PendingValueWrite;
 use crate::state::ObjectTables;
 
 pub struct D3D12XInner {
@@ -293,7 +294,17 @@ impl D3D12XInner {
         ticket: SubmissionTicket,
     ) {
         self.fence_worker
-            .enqueue(self, fence_handle, gpu_dev, sig_val, ticket);
+            .enqueue_fence_signal(self, fence_handle, gpu_dev, sig_val, ticket);
+    }
+
+    pub(crate) fn enqueue_gpu_value_writes(
+        self: &Arc<Self>,
+        gpu_dev: Arc<dyn GraphicsDevice>,
+        ticket: SubmissionTicket,
+        writes: Vec<PendingValueWrite>,
+    ) {
+        self.fence_worker
+            .enqueue_value_writes(self, gpu_dev, ticket, writes);
     }
 
     pub(crate) fn shutdown_fence_worker(&self) {

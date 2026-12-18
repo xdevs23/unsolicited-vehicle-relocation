@@ -4,7 +4,7 @@ use std::num::NonZeroU64;
 use std::sync::Arc;
 
 use uvr_bridge_abi::ComInterfaceId;
-use uvr_gfx_core::{GraphicsDevice, SubmissionTicket};
+use uvr_gfx_core::GraphicsDevice;
 use uvr_runtime_core::ComCallOutcome;
 
 use crate::error::{D3D12XError, HRESULT_S_OK};
@@ -110,29 +110,6 @@ pub(crate) fn signal_events(inner: &D3D12XInner, events: &[NonZeroU64]) {
     }
 }
 
-pub(crate) fn wait_for_gpu_ticket(
-    fence_handle: u64,
-    gpu_dev: &Arc<dyn GraphicsDevice>,
-    ticket: SubmissionTicket,
-) -> bool {
-    match gpu_dev.is_ticket_completed(ticket) {
-        Ok(true) => true,
-        Ok(false) => match gpu_dev.wait_ticket(ticket) {
-            Ok(()) => true,
-            Err(err) => {
-                eprintln!("uvr-hle-d3d12x: fence 0x{fence_handle:x} GPU ticket wait failed: {err}");
-                false
-            }
-        },
-        Err(err) => {
-            eprintln!(
-                "uvr-hle-d3d12x: fence 0x{fence_handle:x} GPU ticket status check failed: {err}"
-            );
-            false
-        }
-    }
-}
-
 pub(crate) fn apply_completed_gpu_signal(inner: &D3D12XInner, fence_handle: u64, sig_val: u64) {
     let ready_events = match inner.lock_tables() {
         Ok(mut tables) => {
@@ -150,20 +127,6 @@ pub(crate) fn apply_completed_gpu_signal(inner: &D3D12XInner, fence_handle: u64,
     };
     inner.notify_fences();
     signal_events(inner, &ready_events);
-}
-
-pub(crate) fn complete_gpu_signal_and_notify(
-    inner: &D3D12XInner,
-    fence_handle: u64,
-    gpu_dev: &Arc<dyn GraphicsDevice>,
-    sig_val: u64,
-    ticket: SubmissionTicket,
-) {
-    if !wait_for_gpu_ticket(fence_handle, gpu_dev, ticket) {
-        inner.notify_fences();
-        return;
-    }
-    apply_completed_gpu_signal(inner, fence_handle, sig_val);
 }
 
 pub fn invoke_fence(

@@ -16,6 +16,7 @@ pub enum GuestMemError {
     InvalidAscii,
     InvalidComProxy,
     UnreadableMemory,
+    UnwritableMemory,
     SyscallFailed { errno: i32 },
 }
 
@@ -37,8 +38,9 @@ impl fmt::Display for GuestMemError {
             Self::InvalidAscii => f.write_str("guest string contains non-ASCII bytes"),
             Self::InvalidComProxy => f.write_str("invalid guest COM proxy header"),
             Self::UnreadableMemory => f.write_str("guest memory range is not readable"),
+            Self::UnwritableMemory => f.write_str("guest memory range is not writable"),
             Self::SyscallFailed { errno } => {
-                write!(f, "guest memory read syscall failed with errno {errno}")
+                write!(f, "guest memory syscall failed with errno {errno}")
             }
         }
     }

@@ -18,6 +18,7 @@ use crate::pso_resolve::{
 use crate::queue_com::notify_graphics_frame_boundary;
 use crate::queue_flush::{PersistentFlushJob, collect_mapped_source_flushes};
 use crate::queue_ops::translate_recorded_ops;
+use crate::queue_write_value::{apply_value_writes, collect_recorded_value_writes};
 use crate::resource_materialize::materialize_recorded_ops_resources;
 use crate::state::{D3D12XInner, RecordedCmdOp};
 use crate::uma_image_sync::{
@@ -338,12 +339,17 @@ fn commit_submitted_state(
     Ok(())
 }
 
+struct SubmittedGpuWork {
+    gpu_dev: Arc<dyn GraphicsDevice>,
+    ticket: SubmissionTicket,
+}
+
 fn execute_prepared_submission(
     inner: &D3D12XInner,
     queue_handle: u64,
     dev_handle: u64,
     mut prepared: PreparedExecution,
-) -> Result<Option<SubmissionTicket>, D3D12XError> {
+) -> Result<Option<SubmittedGpuWork>, D3D12XError> {
     let mut staging_guard =
         UmaStagingReservationGuard::new(inner, dev_handle, prepared.active_staging);
 
@@ -360,14 +366,17 @@ fn execute_prepared_submission(
         inner.record_dx_metric(DxMetricKind::UmaUploadBytes, byte_len);
     }
 
-    let mut submitted_ticket = None;
+    let mut submitted = None;
     if let Some(sub) = prepared.submission.take() {
         let wait_count = sub.waits.len();
         let ticket = sub
             .gpu_dev
             .submit_ops(sub.role, &sub.gpu_ops, &sub.waits)
             .map_err(D3D12XError::from)?;
-        submitted_ticket = Some(ticket);
+        submitted = Some(SubmittedGpuWork {
+            gpu_dev: sub.gpu_dev,
+            ticket,
+        });
         commit_submitted_state(
             inner,
             queue_handle,
@@ -379,11 +388,11 @@ fn execute_prepared_submission(
         staging_guard.disarm();
     }
     drop(staging_guard);
-    Ok(submitted_ticket)
+    Ok(submitted)
 }
 
 pub(crate) fn queue_execute_command_lists(
-    inner: &D3D12XInner,
+    inner: &Arc<D3D12XInner>,
     handle: u64,
     args: &[u64],
     live_guest_mem: bool,
@@ -448,10 +457,25 @@ pub(crate) fn queue_execute_command_lists(
         Ok(prepared) => prepared,
         Err(err) => return com_err(&err),
     };
-    let submitted_ticket = match execute_prepared_submission(inner, handle, dev_handle, prepared) {
-        Ok(ticket) => ticket,
+    let submitted = match execute_prepared_submission(inner, handle, dev_handle, prepared) {
+        Ok(submitted) => submitted,
         Err(err) => return com_err(&err),
     };
+    let submitted_ticket = submitted.as_ref().map(|work| work.ticket);
+    let value_writes = collect_recorded_value_writes(&recorded_ops, live_guest_mem);
+    if !value_writes.is_empty() {
+        if let Some(work) = submitted {
+            match work.gpu_dev.is_ticket_completed(work.ticket) {
+                Ok(true) => apply_value_writes(&value_writes),
+                Ok(false) => {
+                    inner.enqueue_gpu_value_writes(work.gpu_dev, work.ticket, value_writes);
+                }
+                Err(err) => return com_err(&D3D12XError::from(err)),
+            }
+        } else {
+            apply_value_writes(&value_writes);
+        }
+    }
 
     if let Err(err) = record_and_dispatch_touches(inner, &submitted_touches) {
         return com_err(&err);

@@ -130,7 +130,7 @@ fn collect_unmaterialized_ops_resources(
                     &mut handles,
                 );
             }
-            RecordedCmdOp::MemoryBarrier { .. } => {}
+            RecordedCmdOp::MemoryBarrier { .. } | RecordedCmdOp::WriteValue { .. } => {}
         }
     }
     handles.retain(|h| {

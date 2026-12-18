@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 
 use std::num::NonZeroU64;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 use std::time::Instant;
 
 use uvr_bridge_abi::ComInterfaceId;
@@ -16,6 +16,7 @@ use crate::guids::COMMAND_QUEUE_IIDS;
 use crate::object_com::{
     ObjectSlotTarget, com_err, com_ok, handle_object_slot, log_trap_slot, write_sret,
 };
+use crate::queue_clock::queue_clock_ticks_ns;
 use crate::queue_page_mappings::queue_copy_page_mappings_batch_x;
 use crate::queue_present::queue_present_x;
 use crate::queue_submit::queue_execute_command_lists;
@@ -175,8 +176,6 @@ fn queue_wait(inner: &D3D12XInner, handle: u64, args: &[u64]) -> ComCallOutcome 
     com_ok(HRESULT_S_OK)
 }
 
-static QUEUE_CLOCK_EPOCH: OnceLock<Instant> = OnceLock::new();
-
 fn queue_get_timestamp_frequency(args: &[u64]) -> ComCallOutcome {
     let out_ptr = args.first().copied().unwrap_or(0);
     if out_ptr == 0 {
@@ -190,10 +189,7 @@ fn queue_get_timestamp_frequency(args: &[u64]) -> ComCallOutcome {
 }
 
 fn queue_get_clock_calibration(args: &[u64]) -> ComCallOutcome {
-    let epoch = QUEUE_CLOCK_EPOCH.get_or_init(Instant::now);
-    let ticks = u64::try_from(epoch.elapsed().as_nanos())
-        .unwrap_or(u64::MAX)
-        .max(1);
+    let ticks = queue_clock_ticks_ns();
     for idx in [0usize, 1usize] {
         let ptr = args.get(idx).copied().unwrap_or(0);
         if ptr != 0 {

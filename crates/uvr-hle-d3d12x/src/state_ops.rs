@@ -149,6 +149,14 @@ pub struct RecordedBufferImageCopy {
     pub image_extent: [u32; 3],
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecordedWriteValue {
+    Value32(u32),
+    Value64(u64),
+    GpuTimestamp,
+    SystemTimestamp,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum RecordedCmdOp {
     CopyBufferRegion {
@@ -206,6 +214,10 @@ pub enum RecordedCmdOp {
     MemoryBarrier {
         src_stage: BarrierStage,
         dst_stage: BarrierStage,
+    },
+    WriteValue {
+        address: u64,
+        kind: RecordedWriteValue,
     },
 }
 
