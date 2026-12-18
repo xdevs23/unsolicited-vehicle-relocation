@@ -360,7 +360,9 @@ pub const fn align_up_u64(value: u64, align: u64) -> Option<u64> {
 #[must_use]
 pub const fn descriptor_increment_size(heap_type: u32) -> u32 {
     match heap_type {
-        D3D12_DESCRIPTOR_HEAP_TYPE_RTV | D3D12_DESCRIPTOR_HEAP_TYPE_DSV => 16,
+        D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER
+        | D3D12_DESCRIPTOR_HEAP_TYPE_RTV
+        | D3D12_DESCRIPTOR_HEAP_TYPE_DSV => 16,
         _ => 32,
     }
 }

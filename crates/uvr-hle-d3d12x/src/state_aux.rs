@@ -199,9 +199,6 @@ impl ObjectTables {
             .resolved_pipelines
             .get(&(pipeline_digest, variant.clone()))
             .copied()?;
-        dev.pipeline_descriptor_slots
-            .get(&pipeline)
-            .copied()
-            .filter(|&n| n > 0)
+        dev.pipeline_descriptor_slots.get(&pipeline).copied()
     }
 }

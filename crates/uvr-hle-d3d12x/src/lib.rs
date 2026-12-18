@@ -136,6 +136,9 @@ mod tests_root_uma_and_upgrade;
 mod tests_runtime_invariants;
 #[cfg(test)]
 #[forbid(unsafe_code)]
+mod tests_sampler_encode;
+#[cfg(test)]
+#[forbid(unsafe_code)]
 mod tests_sampler_heap;
 #[cfg(test)]
 #[forbid(unsafe_code)]

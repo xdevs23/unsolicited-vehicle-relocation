@@ -171,7 +171,7 @@ pub fn handle_create_sampler(
     }
     drop(tables);
     if live_guest_mem && found_device {
-        // SAFETY: When `live_guest_mem` is true, `dest_cpu_handle` is a non-null guest `D3D12_CPU_DESCRIPTOR_HANDLE` addressing 32 writable bytes of descriptor storage.
+        // SAFETY: When `live_guest_mem` is true, `dest_cpu_handle` is a non-null guest `D3D12_CPU_DESCRIPTOR_HANDLE` addressing 16 writable bytes of sampler descriptor storage.
         unsafe { write_guest_sampler_descriptor(dest_cpu_handle, sampler) };
     }
     com_ok(HRESULT_S_OK)

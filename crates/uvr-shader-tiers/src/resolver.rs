@@ -99,6 +99,16 @@ impl Tier1PipelineResolver {
             .map_err(|_| GfxError::SynchronizationPoisoned)
     }
 
+    fn pipeline_meta<T>(
+        &self,
+        handle: PipelineHandle,
+        f: impl FnOnce(&PipelineMetadata) -> T,
+    ) -> Option<T> {
+        self.lock_cache()
+            .ok()
+            .and_then(|cache| cache.pipeline_meta.get(&handle).map(f))
+    }
+
     fn lock_headroom(&self) -> Result<MutexGuard<'_, HeadroomTracker>, GfxError> {
         self.headroom
             .lock()
@@ -254,6 +264,7 @@ impl Tier1PipelineResolver {
                         pipeline.tier2_template,
                         PipelineMetadata {
                             descriptor_slot_count: pipeline.descriptor_slot_count,
+                            sampler_slot_count: pipeline.sampler_slot_count,
                             compute_workgroup_size: pipeline.compute_workgroup_size,
                         },
                     )
@@ -339,22 +350,17 @@ impl PipelineResolver for Tier1PipelineResolver {
         Ok(cache.stats)
     }
 
-    fn pipeline_descriptor_slot_count(&self, handle: PipelineHandle) -> u32 {
-        self.lock_cache()
-            .ok()
-            .and_then(|cache| {
-                cache
-                    .pipeline_meta
-                    .get(&handle)
-                    .map(|meta| meta.descriptor_slot_count)
-            })
-            .unwrap_or(0)
+    fn pipeline_descriptor_slot_count(&self, handle: PipelineHandle) -> Option<u32> {
+        self.pipeline_meta(handle, |meta| meta.descriptor_slot_count)
+    }
+
+    fn pipeline_sampler_slot_count(&self, handle: PipelineHandle) -> Option<u32> {
+        self.pipeline_meta(handle, |meta| meta.sampler_slot_count)
     }
 
     fn compute_workgroup_size(&self, handle: PipelineHandle) -> Option<[u32; 3]> {
-        self.lock_cache()
-            .ok()
-            .and_then(|cache| cache.pipeline_meta.get(&handle)?.compute_workgroup_size)
+        self.pipeline_meta(handle, |meta| meta.compute_workgroup_size)
+            .flatten()
     }
 }
 

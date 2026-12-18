@@ -4,7 +4,7 @@ use uvr_shader_core::{
     BinaryOp, BlockId, IrOp, IrType, ResourceKind, ScalarType, ShaderError, SubgroupOp, ValueId,
 };
 
-use crate::descriptor_track::DESCRIPTOR_SLOT_STRIDE_BYTES;
+use crate::descriptor_track::record_descriptor_slots;
 use crate::lift::LiftContext;
 use crate::lift_atomic::{
     is_buffer_atomic32_op, lift_ds_atomic, lift_flat_atomic, lift_mubuf_atomic,
@@ -98,11 +98,11 @@ pub fn lift_smem(
         }
     };
 
-    if ctx.descriptor_fetch_pcs.contains(&pc)
+    if let Some(kind) = ctx.descriptor_fetch_pcs.get(&pc).copied()
         && let ScalarDst::Sgpr(dst) = args.sdata
     {
-        let slot = u32::try_from(args.offset).unwrap_or(0) / DESCRIPTOR_SLOT_STRIDE_BYTES;
-        ctx.record_descriptor_slot(dst, dwords, slot);
+        let slot = u32::try_from(args.offset).unwrap_or(0) / kind.stride_bytes();
+        record_descriptor_slots(&mut ctx.sgpr_descriptor_slot, dst, dwords, kind, slot);
         return Ok(());
     }
 

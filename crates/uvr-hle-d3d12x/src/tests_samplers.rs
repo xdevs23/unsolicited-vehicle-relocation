@@ -319,7 +319,7 @@ fn decodes_raw_gfx10_sampler_descriptor_fields_and_signed_lod_bias() {
     assert_eq!(decoded.mipmap_mode, SamplerFilter::Linear);
     assert_eq!(decoded.border_color, SamplerBorderColor::OpaqueWhite);
 
-    let mut raw = [0u8; 32];
+    let mut raw = [0u8; 16];
     raw[0..4].copy_from_slice(&w0.to_le_bytes());
     raw[4..8].copy_from_slice(&w1.to_le_bytes());
     raw[8..12].copy_from_slice(&w2.to_le_bytes());
@@ -329,7 +329,7 @@ fn decodes_raw_gfx10_sampler_descriptor_fields_and_signed_lod_bias() {
         Some(SamplerSlotState::Valid(decoded))
     );
     assert_eq!(
-        decode_raw_sampler_bytes([0u8; 32]),
+        decode_raw_sampler_bytes([0u8; 16]),
         Some(SamplerSlotState::Zeroed)
     );
 }
@@ -391,8 +391,8 @@ fn populate_sampler_heaps(
         ],
     );
 
-    let inc_usize = usize::try_from(inc).unwrap_or(32);
-    let mut raw_ssharp = [0u8; 32];
+    let inc_usize = usize::try_from(inc).unwrap_or(16);
+    let mut raw_ssharp = [0u8; 16];
     raw_ssharp[0..4].copy_from_slice(&(2u32 | (2u32 << 3) | (2u32 << 6)).to_le_bytes());
     raw_ssharp[4..8].copy_from_slice(&(512u32 << 12).to_le_bytes());
     raw_ssharp[8..12].copy_from_slice(&((1u32 << 20) | (1u32 << 22) | (1u32 << 26)).to_le_bytes());
@@ -414,7 +414,7 @@ fn create_sampler_copy_and_static_samplers_emit_vulkan_sampler_writes() {
     let inc = u64::from(descriptor_increment_size(
         D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER,
     ));
-    let inc_usize = usize::try_from(inc).unwrap_or(32);
+    let inc_usize = usize::try_from(inc).unwrap_or(16);
     let Ok(src_mem) = GuestBuffer::new_zeroed(3 * inc_usize) else {
         panic!("src sampler buf alloc failed");
     };

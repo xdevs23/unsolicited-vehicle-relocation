@@ -1,11 +1,14 @@
 // SPDX-License-Identifier: MIT
 
 use std::collections::BTreeSet;
+use std::num::NonZeroUsize;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
 use uvr_gfx_core::{
-    ContentDigest, DrawSequence, DrawVariantKey, GfxError, PipelineErrorKind, PipelineKind,
-    PipelineResolver, PipelineStateDescriptor, ResolvedPipeline, ShaderStage, StageBytecodeRef,
+    ContentDigest, DrawSequence, DrawVariantKey, GfxError, PipelineErrorKind, PipelineHandle,
+    PipelineKind, PipelineResolver, PipelineStateDescriptor, ResolvedPipeline, ShaderStage,
+    StageBytecodeRef,
 };
 use uvr_runtime_core::{DxMetricKind, ShaderCompileActivity, ShaderCompileKind};
 
@@ -195,56 +198,116 @@ fn resolve_single_job(
     }
 }
 
-pub fn resolve_submitted_pipelines(
+struct ResolvedPipelineEntry {
+    key: (ContentDigest, DrawVariantKey),
+    handle: PipelineHandle,
+    descriptor_slots: Option<u32>,
+    sampler_slots: Option<u32>,
+    workgroup_size: Option<[u32; 3]>,
+}
+
+type JobOutcome = (usize, Option<Result<ResolvedPipeline, GfxError>>);
+
+fn execute_pipeline_job(
+    inner: &D3D12XInner,
+    resolver: &dyn PipelineResolver,
+    job: &SubmittedPipelineJob,
+    track_activity: bool,
+    batch_total: u32,
+    next_batch_index: &AtomicU32,
+) -> Option<Result<ResolvedPipeline, GfxError>> {
+    let activity = if track_activity && is_compilable_unresolved(job) {
+        let batch_index = next_batch_index
+            .fetch_add(1, Ordering::Relaxed)
+            .saturating_add(1);
+        Some(ShaderCompileActivity {
+            kind: shader_compile_kind(job.descriptor.kind),
+            digest_prefix: digest_prefix(job.descriptor.pipeline_digest),
+            batch_index,
+            batch_total,
+        })
+    } else {
+        None
+    };
+    resolve_single_job(inner, resolver, job, activity)
+}
+
+fn run_pipeline_jobs_parallel(
+    inner: &D3D12XInner,
+    resolver: &dyn PipelineResolver,
+    jobs: &[SubmittedPipelineJob],
+    worker_count: usize,
+    track_activity: bool,
+    batch_total: u32,
+    next_batch_index: &AtomicU32,
+) -> Vec<JobOutcome> {
+    let next_job = AtomicUsize::new(0);
+    let mut merged = Vec::with_capacity(jobs.len());
+    std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(worker_count);
+        for _ in 0..worker_count {
+            let next_job_ref = &next_job;
+            handles.push(scope.spawn(move || {
+                let mut local = Vec::new();
+                loop {
+                    let job_idx = next_job_ref.fetch_add(1, Ordering::Relaxed);
+                    let Some(job) = jobs.get(job_idx) else {
+                        break;
+                    };
+                    let outcome = execute_pipeline_job(
+                        inner,
+                        resolver,
+                        job,
+                        track_activity,
+                        batch_total,
+                        next_batch_index,
+                    );
+                    local.push((job_idx, outcome));
+                }
+                local
+            }));
+        }
+        for handle in handles {
+            match handle.join() {
+                Ok(local) => merged.extend(local),
+                Err(_) => {
+                    eprintln!("uvr-hle-d3d12x: pipeline compile worker thread panicked");
+                }
+            }
+        }
+    });
+    merged.sort_unstable_by_key(|&(job_idx, _)| job_idx);
+    merged
+}
+
+fn apply_resolved_outcomes(
     inner: &D3D12XInner,
     dev_handle: u64,
     resolver: &dyn PipelineResolver,
     jobs: &[SubmittedPipelineJob],
+    outcomes: Vec<JobOutcome>,
 ) {
-    if jobs.is_empty() {
-        return;
-    }
-    let track_activity = inner.metrics_enabled();
-    let batch_total = if track_activity {
-        u32::try_from(
-            jobs.iter()
-                .filter(|job| is_compilable_unresolved(job))
-                .count(),
-        )
-        .unwrap_or(u32::MAX)
-    } else {
-        0
-    };
-    let mut batch_index = 0u32;
     let mut newly_resolved = Vec::new();
-    for job in jobs {
-        let activity = if track_activity && is_compilable_unresolved(job) {
-            batch_index = batch_index.saturating_add(1);
-            Some(ShaderCompileActivity {
-                kind: shader_compile_kind(job.descriptor.kind),
-                digest_prefix: digest_prefix(job.descriptor.pipeline_digest),
-                batch_index,
-                batch_total,
-            })
-        } else {
-            None
-        };
-        let Some(result) = resolve_single_job(inner, resolver, job, activity) else {
+    for (job_idx, maybe_result) in outcomes {
+        let Some(result) = maybe_result else {
             continue;
         };
+        let job = &jobs[job_idx];
         match result {
             Ok(outcome) => {
                 if !outcome.cache_hit {
                     inner.record_dx_metric(DxMetricKind::ShaderCompiled, 1);
                 }
-                let slot_count = resolver.pipeline_descriptor_slot_count(outcome.handle);
+                let descriptor_slots = resolver.pipeline_descriptor_slot_count(outcome.handle);
+                let sampler_slots = resolver.pipeline_sampler_slot_count(outcome.handle);
                 let workgroup_size = resolver.compute_workgroup_size(outcome.handle);
-                newly_resolved.push((
-                    (job.descriptor.pipeline_digest, job.variant.clone()),
-                    outcome.handle,
-                    slot_count,
+                newly_resolved.push(ResolvedPipelineEntry {
+                    key: (job.descriptor.pipeline_digest, job.variant.clone()),
+                    handle: outcome.handle,
+                    descriptor_slots,
+                    sampler_slots,
                     workgroup_size,
-                ));
+                });
             }
             Err(err) => {
                 if inner.should_log_resolution_failure(
@@ -266,12 +329,71 @@ pub fn resolve_submitted_pipelines(
         && let Ok(mut tables) = inner.lock_tables()
         && let Some(dev) = tables.devices.get_mut(&dev_handle)
     {
-        for (key, handle, slot_count, workgroup_size) in newly_resolved {
-            dev.resolved_pipelines.extend([(key, handle)]);
-            dev.pipeline_descriptor_slots.extend([(handle, slot_count)]);
-            if let Some(local_size) = workgroup_size {
-                dev.pipeline_workgroup_sizes.extend([(handle, local_size)]);
+        for entry in newly_resolved {
+            dev.resolved_pipelines.extend([(entry.key, entry.handle)]);
+            if let Some(descriptor_slots) = entry.descriptor_slots {
+                dev.pipeline_descriptor_slots
+                    .extend([(entry.handle, descriptor_slots)]);
+            }
+            if let Some(sampler_slots) = entry.sampler_slots {
+                dev.pipeline_sampler_slots
+                    .extend([(entry.handle, sampler_slots)]);
+            }
+            if let Some(local_size) = entry.workgroup_size {
+                dev.pipeline_workgroup_sizes
+                    .extend([(entry.handle, local_size)]);
             }
         }
     }
+}
+
+pub fn resolve_submitted_pipelines(
+    inner: &D3D12XInner,
+    dev_handle: u64,
+    resolver: &dyn PipelineResolver,
+    jobs: &[SubmittedPipelineJob],
+) {
+    if jobs.is_empty() {
+        return;
+    }
+    let unresolved_count = jobs
+        .iter()
+        .filter(|job| is_compilable_unresolved(job))
+        .count();
+    let track_activity = inner.metrics_enabled();
+    let batch_total = if track_activity {
+        u32::try_from(unresolved_count).unwrap_or(u32::MAX)
+    } else {
+        0
+    };
+    let max_workers = std::thread::available_parallelism().map_or(1, NonZeroUsize::get);
+    let worker_count = max_workers.min(unresolved_count);
+    let next_batch_index = AtomicU32::new(0);
+    let outcomes: Vec<JobOutcome> = if worker_count <= 1 {
+        jobs.iter()
+            .enumerate()
+            .map(|(job_idx, job)| {
+                let outcome = execute_pipeline_job(
+                    inner,
+                    resolver,
+                    job,
+                    track_activity,
+                    batch_total,
+                    &next_batch_index,
+                );
+                (job_idx, outcome)
+            })
+            .collect()
+    } else {
+        run_pipeline_jobs_parallel(
+            inner,
+            resolver,
+            jobs,
+            worker_count,
+            track_activity,
+            batch_total,
+            &next_batch_index,
+        )
+    };
+    apply_resolved_outcomes(inner, dev_handle, resolver, jobs, outcomes);
 }

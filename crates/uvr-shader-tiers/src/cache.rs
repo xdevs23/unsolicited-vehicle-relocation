@@ -74,6 +74,7 @@ pub enum LibraryKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PipelineMetadata {
     pub descriptor_slot_count: u32,
+    pub sampler_slot_count: u32,
     pub compute_workgroup_size: Option<[u32; 3]>,
 }
 

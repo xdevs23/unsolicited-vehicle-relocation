@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use uvr_shader_core::{
     BlockId, DecodedContainer, InterpolationMode, IrModule, IrOp, ScalarType, ShaderError, WaveSize,
@@ -8,7 +8,7 @@ use uvr_shader_core::{
 
 use crate::cfg::{CfgTerminator, ControlFlowGraph};
 use crate::decoder::{DecodedProgram, Gfx10InstKind};
-use crate::descriptor_track::{find_descriptor_fetch_pcs, ranges_overlap};
+use crate::descriptor_track::{DescriptorFetchKind, find_descriptor_fetch_pcs, ranges_overlap};
 use crate::lift_atomic::lift_ds_or_flat;
 use crate::lift_bindings::reconcile_bindings;
 use crate::lift_exp::{ExpArgs, lift_exp, lift_vintrp};
@@ -29,7 +29,7 @@ use crate::ssa::{RegKey, SsaBuilder};
 pub struct LiftContext<'a> {
     pub container: &'a DecodedContainer,
     pub ssa: SsaBuilder,
-    pub descriptor_fetch_pcs: HashSet<usize>,
+    pub descriptor_fetch_pcs: HashMap<usize, DescriptorFetchKind>,
     pub sgpr_descriptor_slot: HashMap<u8, (u32, u8)>,
     pub max_vgpr: u8,
 }
@@ -102,7 +102,7 @@ impl<'a> LiftContext<'a> {
         wave_size: WaveSize,
         cfg: &ControlFlowGraph,
         has_exec_writes: bool,
-        descriptor_fetch_pcs: HashSet<usize>,
+        descriptor_fetch_pcs: HashMap<usize, DescriptorFetchKind>,
         max_vgpr: u8,
     ) -> Self {
         let preds = cfg.blocks.iter().map(|b| b.preds.clone()).collect();
@@ -127,11 +127,6 @@ impl<'a> LiftContext<'a> {
         let end = base.saturating_add(count);
         self.sgpr_descriptor_slot
             .retain(|&k, &mut (_, len)| !ranges_overlap(k, k.saturating_add(len), base, end));
-    }
-
-    pub fn record_descriptor_slot(&mut self, base: u8, dwords: u8, slot: u32) {
-        self.clear_descriptor_slot_range(base, dwords);
-        self.sgpr_descriptor_slot.extend([(base, (slot, dwords))]);
     }
 
     pub fn resolve_fragment_attr_location(&self, attr: u8) -> u32 {

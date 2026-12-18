@@ -12,8 +12,8 @@ use crate::abi::{
 };
 use crate::descriptor_mem::{
     DescriptorSlotState, SamplerSlotState, decode_raw_descriptor_bytes_with_va,
-    decode_raw_sampler_bytes, read_raw_descriptor_bytes, resolve_va_target,
-    write_raw_descriptor_bytes,
+    decode_raw_sampler_bytes, read_raw_descriptor_bytes, read_raw_sampler_bytes, resolve_va_target,
+    write_raw_descriptor_bytes, write_raw_sampler_bytes,
 };
 use crate::device_descriptors::set_tracked_view;
 use crate::error::{D3D12XError, HRESULT_E_INVALIDARG, HRESULT_S_OK};
@@ -100,14 +100,14 @@ fn copy_sampler_descriptors(
             .try_reserve(1)
             .map_err(|_| D3D12XError::OutOfMemory)?;
         let raw_bytes = if src_h != 0 {
-            // SAFETY: When `live_guest_mem` is true, each non-null source handle from `CopyDescriptors*` addresses 32 readable bytes of guest descriptor storage.
-            unsafe { read_raw_descriptor_bytes(src_h) }
+            // SAFETY: When `live_guest_mem` is true, each non-null source handle from `CopyDescriptors*` addresses 16 readable bytes of guest sampler descriptor storage.
+            unsafe { read_raw_sampler_bytes(src_h) }
         } else {
             None
         };
         let view = match raw_bytes.and_then(decode_raw_sampler_bytes) {
             Some(SamplerSlotState::Valid(desc)) => Some(desc),
-            Some(SamplerSlotState::Null | SamplerSlotState::Zeroed) => None,
+            Some(SamplerSlotState::Zeroed) => None,
             None => map.get(&src_h).copied(),
         };
         snapshot.push((dst_h, raw_bytes, view));
@@ -116,8 +116,8 @@ fn copy_sampler_descriptors(
         if let Some(bytes) = raw_bytes
             && dst_h != 0
         {
-            // SAFETY: When `live_guest_mem` is true, each non-null destination handle from `CopyDescriptors*` addresses 32 writable bytes of guest descriptor storage.
-            unsafe { write_raw_descriptor_bytes(dst_h, bytes) };
+            // SAFETY: When `live_guest_mem` is true, each non-null destination handle from `CopyDescriptors*` addresses 16 writable bytes of guest sampler descriptor storage.
+            unsafe { write_raw_sampler_bytes(dst_h, bytes) };
         }
         set_tracked_view(map, dst_h, view);
     }

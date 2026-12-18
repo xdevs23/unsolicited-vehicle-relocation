@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: MIT
 
-use std::num::NonZeroU64;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::num::{NonZeroU64, NonZeroUsize};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Barrier, Mutex};
+use std::thread::ThreadId;
 
 use uvr_gfx_core::{
     ContentDigest, DrawVariantKey, FrameOptimizationReport, FramePaceSample, GfxError,
@@ -90,6 +92,9 @@ impl TelemetrySink for RecordingTelemetrySink {
 struct StubResolver {
     fail_graphics: bool,
     calls: AtomicUsize,
+    barrier: Option<Barrier>,
+    leaders: AtomicUsize,
+    threads: Mutex<HashSet<ThreadId>>,
 }
 
 impl StubResolver {
@@ -97,6 +102,19 @@ impl StubResolver {
         Self {
             fail_graphics,
             calls: AtomicUsize::new(0),
+            barrier: None,
+            leaders: AtomicUsize::new(0),
+            threads: Mutex::new(HashSet::new()),
+        }
+    }
+
+    fn with_barrier(count: usize) -> Self {
+        Self {
+            fail_graphics: false,
+            calls: AtomicUsize::new(0),
+            barrier: Some(Barrier::new(count)),
+            leaders: AtomicUsize::new(0),
+            threads: Mutex::new(HashSet::new()),
         }
     }
 
@@ -117,6 +135,14 @@ impl PipelineResolver for StubResolver {
         _variant: &DrawVariantKey,
         _stages: &[StageBytecodeRef<'_>],
     ) -> Result<ResolvedPipeline, GfxError> {
+        if let Ok(mut guard) = self.threads.lock() {
+            guard.extend([std::thread::current().id()]);
+        }
+        if let Some(barrier) = &self.barrier
+            && barrier.wait().is_leader()
+        {
+            assert!(self.leaders.fetch_add(1, Ordering::SeqCst) < usize::MAX);
+        }
         let handle = self.next_handle();
         if self.fail_graphics {
             return Err(GfxError::PipelineFailed {
@@ -163,8 +189,12 @@ impl PipelineResolver for StubResolver {
         Ok(PipelineCacheStats::default())
     }
 
-    fn pipeline_descriptor_slot_count(&self, _handle: PipelineHandle) -> u32 {
-        0
+    fn pipeline_descriptor_slot_count(&self, _handle: PipelineHandle) -> Option<u32> {
+        None
+    }
+
+    fn pipeline_sampler_slot_count(&self, _handle: PipelineHandle) -> Option<u32> {
+        None
     }
 
     fn compute_workgroup_size(&self, _handle: PipelineHandle) -> Option<[u32; 3]> {
@@ -277,33 +307,31 @@ fn resolve_tracks_paired_tokens_and_skips_non_compilable_jobs_in_batch() {
 
     let activities = sink.activities();
     assert_eq!(activities.len(), 4);
-    let (tok1, act1) = activities[0];
-    let (tok1_end, end1) = activities[1];
-    let (tok2, act2) = activities[2];
-    let (tok2_end, end2) = activities[3];
-
-    assert_eq!(tok1, tok1_end);
-    assert_eq!(tok2, tok2_end);
-    assert_ne!(tok1, tok2);
-    assert_eq!(end1, None);
-    assert_eq!(end2, None);
+    let mut started: BTreeMap<u64, ShaderCompileActivity> = BTreeMap::new();
+    let mut ended: BTreeSet<u64> = BTreeSet::new();
+    for (token, activity) in activities {
+        if let Some(act) = activity {
+            assert!(started.insert(token, act).is_none());
+        } else {
+            assert!(started.contains_key(&token));
+            assert!(ended.insert(token));
+        }
+    }
+    assert_eq!(started.len(), 2);
+    assert_eq!(ended.len(), 2);
+    let batch_indices: BTreeSet<u32> = started.values().map(|a| a.batch_index).collect();
+    assert_eq!(batch_indices, BTreeSet::from([1, 2]));
+    let mut observed: Vec<(ShaderCompileKind, [u8; 4], u32)> = started
+        .values()
+        .map(|a| (a.kind, a.digest_prefix, a.batch_total))
+        .collect();
+    observed.sort_by_key(|&(_, prefix, _)| prefix);
     assert_eq!(
-        act1,
-        Some(ShaderCompileActivity {
-            kind: ShaderCompileKind::Graphics,
-            digest_prefix: [0xaa, 1, 2, 3],
-            batch_index: 1,
-            batch_total: 2,
-        })
-    );
-    assert_eq!(
-        act2,
-        Some(ShaderCompileActivity {
-            kind: ShaderCompileKind::Compute,
-            digest_prefix: [0xee, 1, 2, 3],
-            batch_index: 2,
-            batch_total: 2,
-        })
+        observed,
+        vec![
+            (ShaderCompileKind::Graphics, [0xaa, 1, 2, 3], 2),
+            (ShaderCompileKind::Compute, [0xee, 1, 2, 3], 2),
+        ]
     );
     assert_eq!(sink.count_metric(DxMetricKind::ShaderCompileStart), 2);
     assert_eq!(sink.count_metric(DxMetricKind::ShaderCompileDone), 2);
@@ -389,4 +417,39 @@ fn resolve_skips_activity_and_metrics_when_metrics_disabled() {
     assert_eq!(resolver.calls.load(Ordering::SeqCst), 2);
     assert_eq!(sink.activities(), Vec::new());
     assert_eq!(sink.dx_metrics(), Vec::new());
+}
+
+#[test]
+fn resolve_compiles_multiple_unresolved_pipelines_concurrently() {
+    let inner = D3D12XInner::new();
+    let expected_workers = std::thread::available_parallelism()
+        .map_or(1, NonZeroUsize::get)
+        .min(2);
+    let resolver = StubResolver::with_barrier(expected_workers);
+    let jobs = vec![
+        make_job(
+            PipelineKind::Graphics,
+            [0x11, 0x22, 0x33, 0x44],
+            true,
+            false,
+            PrimitiveTopology::TriangleList,
+        ),
+        make_job(
+            PipelineKind::Graphics,
+            [0x55, 0x66, 0x77, 0x88],
+            true,
+            false,
+            PrimitiveTopology::TriangleList,
+        ),
+    ];
+
+    resolve_submitted_pipelines(&inner, 0, &resolver, &jobs);
+
+    assert_eq!(resolver.calls.load(Ordering::SeqCst), 2);
+    assert_eq!(resolver.leaders.load(Ordering::SeqCst), 1);
+    let distinct_threads = match resolver.threads.lock() {
+        Ok(g) => g.len(),
+        Err(err) => panic!("threads lock poisoned: {err}"),
+    };
+    assert_eq!(distinct_threads, expected_workers);
 }

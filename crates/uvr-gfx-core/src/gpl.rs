@@ -251,7 +251,9 @@ pub trait PipelineResolver: Send + Sync {
 
     fn stats(&self) -> Result<PipelineCacheStats, GfxError>;
 
-    fn pipeline_descriptor_slot_count(&self, handle: PipelineHandle) -> u32;
+    fn pipeline_descriptor_slot_count(&self, handle: PipelineHandle) -> Option<u32>;
+
+    fn pipeline_sampler_slot_count(&self, handle: PipelineHandle) -> Option<u32>;
 
     fn compute_workgroup_size(&self, handle: PipelineHandle) -> Option<[u32; 3]>;
 }

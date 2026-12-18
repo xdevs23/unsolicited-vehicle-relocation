@@ -167,8 +167,12 @@ impl PipelineResolver for FixedSlotResolver {
         Ok(PipelineCacheStats::default())
     }
 
-    fn pipeline_descriptor_slot_count(&self, _: PipelineHandle) -> u32 {
-        self.0
+    fn pipeline_descriptor_slot_count(&self, _: PipelineHandle) -> Option<u32> {
+        Some(self.0)
+    }
+
+    fn pipeline_sampler_slot_count(&self, _: PipelineHandle) -> Option<u32> {
+        None
     }
 
     fn compute_workgroup_size(&self, _: PipelineHandle) -> Option<[u32; 3]> {

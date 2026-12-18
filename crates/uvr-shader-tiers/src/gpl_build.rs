@@ -24,17 +24,22 @@ pub struct BuiltPipeline {
     pub tier: PipelineTier,
     pub tier2_template: Option<Box<Tier2BuildTemplate>>,
     pub descriptor_slot_count: u32,
+    pub sampler_slot_count: u32,
     pub compute_workgroup_size: Option<[u32; 3]>,
 }
 
-fn descriptor_slot_count(layout_desc: &PipelineLayoutDesc) -> u32 {
+fn layout_slot_counts(layout_desc: &PipelineLayoutDesc) -> (u32, u32) {
     layout_desc
         .bindings
         .iter()
-        .filter(|b| b.kind != DescriptorBindingKind::Sampler)
-        .map(|b| b.binding.saturating_add(1))
-        .max()
-        .unwrap_or(0)
+        .fold((0u32, 0u32), |(desc, samp), b| {
+            let next = b.binding.saturating_add(1);
+            if b.kind == DescriptorBindingKind::Sampler {
+                (desc, samp.max(next))
+            } else {
+                (desc.max(next), samp)
+            }
+        })
 }
 
 pub struct PipelineBuilder<'a> {
@@ -307,7 +312,7 @@ impl PipelineBuilder<'_> {
         let entry_refs: Vec<&CompiledStageEntry> =
             compiled_entries.iter().map(|(_, _, e)| e).collect();
         let layout_desc = build_pipeline_layout_desc(&entry_refs)?;
-        let slot_count = descriptor_slot_count(&layout_desc);
+        let (descriptor_slot_count, sampler_slot_count) = layout_slot_counts(&layout_desc);
         let (layout_digest, layout_handle) = self.get_or_create_layout(&layout_desc)?;
 
         let vs_inputs = compiled_entries
@@ -369,7 +374,8 @@ impl PipelineBuilder<'_> {
                 handle,
                 tier: PipelineTier::Tier1FastLinked,
                 tier2_template,
-                descriptor_slot_count: slot_count,
+                descriptor_slot_count,
+                sampler_slot_count,
                 compute_workgroup_size: None,
             });
         }
@@ -388,7 +394,8 @@ impl PipelineBuilder<'_> {
             handle,
             tier: PipelineTier::Tier1Monolithic,
             tier2_template: None,
-            descriptor_slot_count: slot_count,
+            descriptor_slot_count,
+            sampler_slot_count,
             compute_workgroup_size: None,
         })
     }
@@ -415,7 +422,7 @@ impl PipelineBuilder<'_> {
         }
         let compiled = self.get_or_compile_stage(stage)?;
         let layout_desc = build_pipeline_layout_desc(&[&compiled])?;
-        let slot_count = descriptor_slot_count(&layout_desc);
+        let (descriptor_slot_count, sampler_slot_count) = layout_slot_counts(&layout_desc);
         let (_, layout_handle) = self.get_or_create_layout(&layout_desc)?;
         let handle = self
             .device
@@ -424,7 +431,8 @@ impl PipelineBuilder<'_> {
             handle,
             tier: PipelineTier::Tier1Monolithic,
             tier2_template: None,
-            descriptor_slot_count: slot_count,
+            descriptor_slot_count,
+            sampler_slot_count,
             compute_workgroup_size: Some(compiled.workgroup_size),
         })
     }

@@ -10,9 +10,7 @@ use crate::abi::{
     D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
     D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE,
 };
-use crate::sampler_decode::{
-    decode_gfx10_sampler_descriptor, pack_sampler_fields, unpack_sampler_fields,
-};
+use crate::sampler_decode::{decode_gfx10_sampler_descriptor, encode_gfx10_sampler_descriptor};
 use crate::srv_decode::{
     decode_gfx10_image_swizzle, pack_image_view_fields, unpack_image_view_fields,
 };
@@ -25,10 +23,8 @@ const KIND_RAW_UMA_BUFFER: u32 = 2;
 const KIND_IMAGE_SRV: u32 = 3;
 const KIND_IMAGE_UAV: u32 = 4;
 const KIND_NULL: u32 = 5;
-const KIND_SAMPLER: u32 = 6;
 const KIND_IMAGE_SRV_VIEW: u32 = 7;
 const KIND_IMAGE_UAV_VIEW: u32 = 8;
-const TAGGED_DESCRIPTOR_BYTES: u64 = 32;
 const MIN_GFX10_BUFFER_VA: u64 = 0x1_0000;
 const GFX10_VA_HI_MASK: u32 = 0xFFFF;
 const GFX10_STRIDE_SHIFT: u32 = 16;
@@ -62,7 +58,6 @@ pub(crate) enum DescriptorSlotState {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SamplerSlotState {
     Valid(SamplerDesc),
-    Null,
     Zeroed,
 }
 
@@ -129,16 +124,6 @@ impl TaggedGuestDescriptor {
         }
     }
 
-    const fn encode_sampler(desc: Option<SamplerDesc>) -> Self {
-        match desc {
-            Some(sampler) => {
-                let (field0, field1) = pack_sampler_fields(sampler);
-                Self::new(KIND_SAMPLER, field0, field1, 0)
-            }
-            None => Self::new(KIND_NULL, 0, 0, 0),
-        }
-    }
-
     fn from_bytes(bytes: [u8; 32]) -> Option<Self> {
         Some(Self {
             magic: u32::from_ne_bytes(bytes[0..4].try_into().ok()?),
@@ -180,20 +165,6 @@ impl TaggedGuestDescriptor {
                 }))
             }
             KIND_NULL => Some(DescriptorSlotState::Null),
-            _ => None,
-        }
-    }
-
-    const fn decode_sampler(self) -> Option<SamplerSlotState> {
-        if self.magic != TAGGED_DESCRIPTOR_MAGIC {
-            return None;
-        }
-        match self.kind {
-            KIND_SAMPLER => match unpack_sampler_fields(self.field0, self.field1) {
-                Some(desc) => Some(SamplerSlotState::Valid(desc)),
-                None => None,
-            },
-            KIND_NULL => Some(SamplerSlotState::Null),
             _ => None,
         }
     }
@@ -350,11 +321,8 @@ pub(crate) fn decode_raw_descriptor_bytes_with_va(
     }
 }
 
-pub(crate) fn decode_raw_sampler_bytes(bytes: [u8; 32]) -> Option<SamplerSlotState> {
-    if let Some(state) = TaggedGuestDescriptor::from_bytes(bytes)?.decode_sampler() {
-        return Some(state);
-    }
-    if bytes[0..16] == [0u8; 16] {
+pub(crate) fn decode_raw_sampler_bytes(bytes: [u8; 16]) -> Option<SamplerSlotState> {
+    if bytes == [0u8; 16] {
         return Some(SamplerSlotState::Zeroed);
     }
     let words = [
@@ -379,11 +347,19 @@ pub(crate) unsafe fn write_guest_descriptor(cpu_handle: u64, desc: Option<CbvSrv
 
 /// # Safety
 ///
-/// `cpu_handle` must point to at least 32 writable bytes of live guest descriptor storage.
+/// `cpu_handle` must point to at least 16 writable bytes of live guest sampler descriptor storage.
 pub(crate) unsafe fn write_guest_sampler_descriptor(cpu_handle: u64, desc: Option<SamplerDesc>) {
-    let tagged = TaggedGuestDescriptor::encode_sampler(desc);
-    // SAFETY: Caller guarantees `cpu_handle` addresses 32 writable bytes of live guest descriptor memory.
-    if let Err(err) = unsafe { write_unaligned(cpu_handle, tagged) } {
+    let bytes = desc.map_or([0u8; 16], |sampler| {
+        let [w0, w1, w2, w3] = encode_gfx10_sampler_descriptor(sampler);
+        let mut raw = [0u8; 16];
+        raw[0..4].copy_from_slice(&w0.to_le_bytes());
+        raw[4..8].copy_from_slice(&w1.to_le_bytes());
+        raw[8..12].copy_from_slice(&w2.to_le_bytes());
+        raw[12..16].copy_from_slice(&w3.to_le_bytes());
+        raw
+    });
+    // SAFETY: Caller guarantees `cpu_handle` addresses 16 writable bytes of live guest sampler descriptor memory.
+    if let Err(err) = unsafe { write_bytes(cpu_handle, &bytes) } {
         eprintln!(
             "uvr-hle-d3d12x: write guest sampler descriptor at 0x{cpu_handle:x} failed: {err}"
         );
@@ -405,6 +381,24 @@ pub(crate) unsafe fn write_raw_descriptor_bytes(cpu_handle: u64, bytes: [u8; 32]
     // SAFETY: Caller guarantees `cpu_handle` addresses 32 writable bytes of live guest descriptor memory.
     if let Err(err) = unsafe { write_bytes(cpu_handle, &bytes) } {
         eprintln!("uvr-hle-d3d12x: write raw descriptor bytes at 0x{cpu_handle:x} failed: {err}");
+    }
+}
+
+/// # Safety
+///
+/// `cpu_handle` must point to at least 16 readable bytes of live guest sampler descriptor storage.
+pub(crate) unsafe fn read_raw_sampler_bytes(cpu_handle: u64) -> Option<[u8; 16]> {
+    // SAFETY: Caller guarantees `cpu_handle` addresses 16 readable bytes of live guest sampler descriptor memory.
+    unsafe { read_bytes::<16>(cpu_handle) }.ok()
+}
+
+/// # Safety
+///
+/// `cpu_handle` must point to at least 16 writable bytes of live guest sampler descriptor storage.
+pub(crate) unsafe fn write_raw_sampler_bytes(cpu_handle: u64, bytes: [u8; 16]) {
+    // SAFETY: Caller guarantees `cpu_handle` addresses 16 writable bytes of live guest sampler descriptor memory.
+    if let Err(err) = unsafe { write_bytes(cpu_handle, &bytes) } {
+        eprintln!("uvr-hle-d3d12x: write raw sampler bytes at 0x{cpu_handle:x} failed: {err}");
     }
 }
 
@@ -432,20 +426,21 @@ pub(crate) fn resolve_va_target(
     })
 }
 
-fn read_heap_slot_raw(
+fn read_heap_slot_raw<const N: usize>(
     heap: &DescriptorHeapState,
     cpu_handle: u64,
     live_guest_mem: bool,
-) -> Option<[u8; 32]> {
+) -> Option<[u8; N]> {
     if !live_guest_mem || heap.host_alloc.is_none() || cpu_handle < heap.cpu_start {
         return None;
     }
-    let end = cpu_handle.checked_add(TAGGED_DESCRIPTOR_BYTES)?;
+    let byte_len = u64::try_from(N).ok()?;
+    let end = cpu_handle.checked_add(byte_len)?;
     if end > heap.cpu_end {
         return None;
     }
-    // SAFETY: `live_guest_mem` and `heap.host_alloc.is_some()` establish that `[heap.cpu_start, heap.cpu_end)` is a live guest-allocated descriptor heap, and the bounds check above guarantees `[cpu_handle, cpu_handle + 32)` lies within that allocation.
-    unsafe { read_raw_descriptor_bytes(cpu_handle) }
+    // SAFETY: `live_guest_mem` and `heap.host_alloc.is_some()` establish that `[heap.cpu_start, heap.cpu_end)` is a live guest-allocated descriptor heap, and the bounds check above guarantees `[cpu_handle, cpu_handle + N)` lies within that allocation.
+    unsafe { read_bytes::<N>(cpu_handle) }.ok()
 }
 
 pub(crate) fn read_heap_slot_descriptor(
@@ -455,7 +450,7 @@ pub(crate) fn read_heap_slot_descriptor(
     cpu_handle: u64,
     live_guest_mem: bool,
 ) -> Option<DescriptorSlotState> {
-    let bytes = read_heap_slot_raw(heap, cpu_handle, live_guest_mem)?;
+    let bytes = read_heap_slot_raw::<32>(heap, cpu_handle, live_guest_mem)?;
     decode_raw_descriptor_bytes_with_va(bytes, |va| resolve_va_target(dev_va_map, resources, va))
 }
 
@@ -464,6 +459,6 @@ pub(crate) fn read_heap_slot_sampler(
     cpu_handle: u64,
     live_guest_mem: bool,
 ) -> Option<SamplerSlotState> {
-    let bytes = read_heap_slot_raw(heap, cpu_handle, live_guest_mem)?;
+    let bytes = read_heap_slot_raw::<16>(heap, cpu_handle, live_guest_mem)?;
     decode_raw_sampler_bytes(bytes)
 }

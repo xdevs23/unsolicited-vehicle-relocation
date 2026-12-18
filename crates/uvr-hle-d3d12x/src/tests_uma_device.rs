@@ -72,8 +72,12 @@ impl PipelineResolver for StaticPipelineResolver {
         Ok(PipelineCacheStats::default())
     }
 
-    fn pipeline_descriptor_slot_count(&self, _handle: PipelineHandle) -> u32 {
-        0
+    fn pipeline_descriptor_slot_count(&self, _handle: PipelineHandle) -> Option<u32> {
+        None
+    }
+
+    fn pipeline_sampler_slot_count(&self, _handle: PipelineHandle) -> Option<u32> {
+        None
     }
 
     fn compute_workgroup_size(&self, _handle: PipelineHandle) -> Option<[u32; 3]> {

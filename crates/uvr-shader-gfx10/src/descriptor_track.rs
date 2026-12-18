@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 
 use uvr_shader_core::WaveSize;
 
@@ -19,10 +19,47 @@ use crate::opcodes::{
 use crate::operand::{SMEM_SOFFSET_NULL, ScalarDst, SrcOperand};
 
 pub const DESCRIPTOR_SLOT_STRIDE_BYTES: u32 = 32;
+pub const SAMPLER_SLOT_STRIDE_BYTES: u32 = 16;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DescriptorFetchKind {
+    Resource32,
+    Sampler16,
+}
+
+impl DescriptorFetchKind {
+    #[must_use]
+    pub const fn stride_bytes(self) -> u32 {
+        match self {
+            Self::Resource32 => DESCRIPTOR_SLOT_STRIDE_BYTES,
+            Self::Sampler16 => SAMPLER_SLOT_STRIDE_BYTES,
+        }
+    }
+}
 
 #[must_use]
 pub const fn ranges_overlap(a_start: u8, a_end: u8, b_start: u8, b_end: u8) -> bool {
     a_start < a_end && b_start < b_end && a_start < b_end && b_start < a_end
+}
+
+pub fn record_descriptor_slots(
+    slots: &mut HashMap<u8, (u32, u8)>,
+    base: u8,
+    dwords: u8,
+    kind: DescriptorFetchKind,
+    base_slot: u32,
+) {
+    let end = base.saturating_add(dwords);
+    slots.retain(|&k, &mut (_, len)| !ranges_overlap(k, k.saturating_add(len), base, end));
+    let (width, count) = match kind {
+        DescriptorFetchKind::Resource32 => (dwords, 1),
+        DescriptorFetchKind::Sampler16 => (4, dwords / 4),
+    };
+    for idx in 0..count {
+        let reg = base.saturating_add(idx * width);
+        let slot = base_slot.saturating_add(u32::from(idx));
+        slots.extend([(reg, (slot, width))]);
+    }
 }
 
 const fn smem_load_dwords(op: u8) -> u8 {
@@ -78,19 +115,31 @@ const fn sdst_in_range(dst: ScalarDst, width: u8, start: u8, end: u8) -> bool {
     }
 }
 
-const fn inst_uses_descriptor(kind: &Gfx10InstKind, dst: u8) -> bool {
+const fn inst_uses_resource_descriptor(kind: &Gfx10InstKind, dst: u8) -> bool {
     match kind {
         Gfx10InstKind::Smem {
             op: 0x08..=0x0C,
             sbase,
             ..
         } => *sbase == dst,
-        Gfx10InstKind::Mubuf { srsrc, .. } | Gfx10InstKind::Mtbuf { srsrc, .. } => *srsrc == dst,
-        Gfx10InstKind::Mimg {
-            op, srsrc, ssamp, ..
-        } => *srsrc == dst || (matches!(*op, 0x20..=0x7F) && *ssamp == dst),
+        Gfx10InstKind::Mubuf { srsrc, .. }
+        | Gfx10InstKind::Mtbuf { srsrc, .. }
+        | Gfx10InstKind::Mimg { srsrc, .. } => *srsrc == dst,
         _ => false,
     }
+}
+
+const fn inst_uses_sampler_descriptor(kind: &Gfx10InstKind, dst: u8, dwords: u8) -> bool {
+    matches!(
+        kind,
+        Gfx10InstKind::Mimg {
+            op: 0x20..=0x7F,
+            ssamp,
+            ..
+        } if *ssamp >= dst
+            && *ssamp < dst.saturating_add(dwords)
+            && (*ssamp - dst).is_multiple_of(4)
+    )
 }
 
 fn inst_reads_scalar_range(kind: &Gfx10InstKind, start: u8, end: u8) -> bool {
@@ -220,8 +269,8 @@ fn inst_writes_sgpr_range(kind: &Gfx10InstKind, wave_size: WaveSize, start: u8, 
 }
 
 #[must_use]
-pub fn find_descriptor_fetch_pcs(program: &DecodedProgram) -> HashSet<usize> {
-    let mut fetch_pcs = HashSet::new();
+pub fn find_descriptor_fetch_pcs(program: &DecodedProgram) -> HashMap<usize, DescriptorFetchKind> {
+    let mut fetch_pcs = HashMap::new();
     for (idx, inst) in program.instructions.iter().enumerate() {
         let Gfx10InstKind::Smem {
             op,
@@ -236,19 +285,25 @@ pub fn find_descriptor_fetch_pcs(program: &DecodedProgram) -> HashSet<usize> {
         let dwords = match *op {
             0x02 => 4u8,
             0x03 => 8u8,
+            0x04 => 16u8,
             _ => continue,
         };
-        if *soffset != SMEM_SOFFSET_NULL
-            || !u32::try_from(*offset).is_ok_and(|o| o.is_multiple_of(DESCRIPTOR_SLOT_STRIDE_BYTES))
-        {
+        if *soffset != SMEM_SOFFSET_NULL {
             continue;
         }
+        let Ok(byte_offset) = u32::try_from(*offset) else {
+            continue;
+        };
         let end = dst.saturating_add(dwords);
-        let mut used_as_descriptor = false;
+        let mut used_as_resource = false;
+        let mut used_as_sampler = false;
         let mut used_as_scalar_data = false;
         for later in &program.instructions[idx + 1..] {
-            if inst_uses_descriptor(&later.kind, *dst) {
-                used_as_descriptor = true;
+            if inst_uses_resource_descriptor(&later.kind, *dst) {
+                used_as_resource = true;
+            }
+            if inst_uses_sampler_descriptor(&later.kind, *dst, dwords) {
+                used_as_sampler = true;
             }
             if inst_reads_scalar_range(&later.kind, *dst, end) {
                 used_as_scalar_data = true;
@@ -258,8 +313,21 @@ pub fn find_descriptor_fetch_pcs(program: &DecodedProgram) -> HashSet<usize> {
                 break;
             }
         }
-        if used_as_descriptor && !used_as_scalar_data {
-            fetch_pcs.extend([inst.pc]);
+        if used_as_scalar_data {
+            continue;
+        }
+        let fetch_kind = if used_as_sampler && !used_as_resource {
+            byte_offset
+                .is_multiple_of(SAMPLER_SLOT_STRIDE_BYTES)
+                .then_some(DescriptorFetchKind::Sampler16)
+        } else if used_as_resource {
+            (dwords <= 8 && byte_offset.is_multiple_of(DESCRIPTOR_SLOT_STRIDE_BYTES))
+                .then_some(DescriptorFetchKind::Resource32)
+        } else {
+            None
+        };
+        if let Some(kind) = fetch_kind {
+            fetch_pcs.extend([(inst.pc, kind)]);
         }
     }
     fetch_pcs

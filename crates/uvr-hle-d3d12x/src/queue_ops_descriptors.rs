@@ -58,6 +58,9 @@ pub(crate) fn collect_table_descriptors(
     live_guest_mem: bool,
     slot_limit: Option<u32>,
 ) -> Vec<(u32, CbvSrvUavDescriptor)> {
+    if slot_limit == Some(0) {
+        return Vec::new();
+    }
     let Some(dev) = tables.devices.get(&dev_handle) else {
         return Vec::new();
     };
@@ -215,11 +218,6 @@ fn scan_sampler_slots_into(
                 }
                 out.push(2, slot_idx, DescriptorResourceRef::Sampler(desc));
             }
-            Some(SamplerSlotState::Null) => {
-                if let Some(visited) = max_visited.as_deref_mut() {
-                    *visited = slot_idx.saturating_add(1);
-                }
-            }
             Some(SamplerSlotState::Zeroed) | None => {
                 if cfg.stop_on_empty {
                     break;
@@ -237,6 +235,9 @@ fn append_table_samplers(
     slot_limit: Option<u32>,
     out: &mut WriteCollector,
 ) -> Option<u32> {
+    if slot_limit == Some(0) {
+        return Some(0);
+    }
     let dev = tables.devices.get(&dev_handle)?;
     let (heap, base_cpu, remaining_slots, _) = find_table_heap(
         tables,
@@ -269,6 +270,9 @@ fn append_bound_sampler_heap(
     slot_limit: Option<u32>,
     out: &mut WriteCollector,
 ) {
+    if slot_limit == Some(0) {
+        return;
+    }
     let Some(dev) = tables.devices.get(&dev_handle) else {
         return;
     };
@@ -398,7 +402,8 @@ pub(crate) fn build_descriptor_writes(
     root_tables: &[(u32, u64)],
     root_signature: Option<u64>,
     bound_sampler_heap: Option<u64>,
-    slot_limit: Option<u32>,
+    resource_slot_limit: Option<u32>,
+    sampler_slot_limit: Option<u32>,
 ) -> Vec<DescriptorBindingWrite> {
     let mut out = WriteCollector::with_capacity(root_views.len() + root_tables.len());
     append_root_view_writes(ctx, root_views, RootViewPass::Resource, &mut out);
@@ -412,7 +417,7 @@ pub(crate) fn build_descriptor_writes(
             ctx.dev_handle,
             base_gpu_handle,
             ctx.live_guest_mem,
-            slot_limit,
+            resource_slot_limit,
         );
         if !descriptors.is_empty() {
             for (slot_idx, desc) in descriptors {
@@ -433,7 +438,7 @@ pub(crate) fn build_descriptor_writes(
             ctx.dev_handle,
             base_gpu_handle,
             ctx.live_guest_mem,
-            slot_limit,
+            sampler_slot_limit,
             &mut out,
         ) {
             has_explicit_sampler_table = true;
@@ -450,7 +455,7 @@ pub(crate) fn build_descriptor_writes(
         append_sampler_writes(&mut out, rs.static_samplers.iter().copied());
     }
     if let Some(heap_handle) = bound_sampler_heap {
-        let bound_heap_limit = match slot_limit {
+        let bound_heap_limit = match sampler_slot_limit {
             Some(limit) => Some(limit),
             None if has_explicit_sampler_table => Some(max_table_sampler_slots),
             None => None,

@@ -1,12 +1,16 @@
 // SPDX-License-Identifier: MIT
 
+use std::num::NonZeroU64;
 use std::sync::{Arc, Mutex};
 
 use uvr_bridge_abi::{ComInterfaceId, clear_com_vtables};
 use uvr_gfx_core::{
-    DescriptorBindingWrite, DescriptorResourceRef, GraphicsBackendConsumer,
-    PipelineResolverFactoryConsumer, RecordedGpuOp, SamplerAddressMode, SamplerBorderColor,
-    SamplerDesc, SamplerFilter,
+    DescriptorBindingWrite, DescriptorResourceRef, DrawVariantKey, FrameOptimizationReport,
+    FramePaceSample, GfxError, GraphicsBackendConsumer, GraphicsDevice, PipelineCacheStats,
+    PipelineHandle, PipelineResolver, PipelineResolverConfig, PipelineResolverFactory,
+    PipelineResolverFactoryConsumer, PipelineStateDescriptor, PipelineTier, RecordedGpuOp,
+    ResolvedPipeline, SamplerAddressMode, SamplerBorderColor, SamplerDesc, SamplerFilter,
+    StageBytecodeRef,
 };
 use uvr_guest_mem::GuestBuffer;
 use uvr_runtime_core::{ComDispatcher, ComInvokeContext, ComInvokeOutcome, CreatedComObject};
@@ -84,7 +88,7 @@ fn bound_sampler_descriptor_heap_emits_set2_writes_without_root_table() {
     let inc = u64::from(descriptor_increment_size(
         D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER,
     ));
-    let inc_usize = usize::try_from(inc).unwrap_or(32);
+    let inc_usize = usize::try_from(inc).unwrap_or(16);
     let Ok(samp_mem) = GuestBuffer::new_zeroed(4 * inc_usize) else {
         panic!("sampler heap buf alloc failed");
     };
@@ -123,7 +127,7 @@ fn bound_sampler_descriptor_heap_emits_set2_writes_without_root_table() {
         &[ptr_u64(&raw const linear_wrap), samp_host + inc],
     );
 
-    let mut raw_ssharp = [0u8; 32];
+    let mut raw_ssharp = [0u8; 16];
     raw_ssharp[0..4].copy_from_slice(&(2u32 | (2u32 << 3) | (2u32 << 6)).to_le_bytes());
     raw_ssharp[4..8].copy_from_slice(&(512u32 << 12).to_le_bytes());
     raw_ssharp[8..12].copy_from_slice(&((1u32 << 20) | (1u32 << 22) | (1u32 << 26)).to_le_bytes());
@@ -300,4 +304,193 @@ fn bounded_descriptor_table_scan_skips_non_descriptor_slots_and_reads_following_
     module.release_com(tex.iface_id, tex.handle);
     module.release_com(heap.iface_id, heap.handle);
     module.release_com(dev.iface_id, dev.handle);
+}
+
+struct SplitSlotResolver {
+    descriptor_slots: u32,
+    sampler_slots: u32,
+}
+
+impl PipelineResolver for SplitSlotResolver {
+    fn resolve_graphics(
+        &self,
+        _: &PipelineStateDescriptor,
+        _: &DrawVariantKey,
+        _: &[StageBytecodeRef<'_>],
+    ) -> Result<ResolvedPipeline, GfxError> {
+        Ok(ResolvedPipeline {
+            handle: PipelineHandle::new(NonZeroU64::MIN),
+            tier: PipelineTier::Tier1Monolithic,
+            gpl_fast_linked: false,
+            cache_hit: false,
+        })
+    }
+
+    fn resolve_compute(
+        &self,
+        _: &PipelineStateDescriptor,
+        _: StageBytecodeRef<'_>,
+    ) -> Result<ResolvedPipeline, GfxError> {
+        Ok(ResolvedPipeline {
+            handle: PipelineHandle::new(NonZeroU64::MIN),
+            tier: PipelineTier::Tier1Monolithic,
+            gpl_fast_linked: false,
+            cache_hit: false,
+        })
+    }
+
+    fn on_frame_boundary(&self, _: FramePaceSample) -> Result<FrameOptimizationReport, GfxError> {
+        Ok(FrameOptimizationReport::default())
+    }
+
+    fn flush_and_persist_cache(&self) -> Result<u64, GfxError> {
+        Ok(0)
+    }
+
+    fn persist_cache_on_shutdown(&self) -> Result<u64, GfxError> {
+        Ok(0)
+    }
+
+    fn stats(&self) -> Result<PipelineCacheStats, GfxError> {
+        Ok(PipelineCacheStats::default())
+    }
+
+    fn pipeline_descriptor_slot_count(&self, _: PipelineHandle) -> Option<u32> {
+        Some(self.descriptor_slots)
+    }
+
+    fn pipeline_sampler_slot_count(&self, _: PipelineHandle) -> Option<u32> {
+        Some(self.sampler_slots)
+    }
+
+    fn compute_workgroup_size(&self, _: PipelineHandle) -> Option<[u32; 3]> {
+        None
+    }
+}
+
+pub(crate) struct SplitSlotResolverFactory {
+    pub descriptor_slots: u32,
+    pub sampler_slots: u32,
+}
+
+impl PipelineResolverFactory for SplitSlotResolverFactory {
+    fn create_resolver(
+        &self,
+        _: Arc<dyn GraphicsDevice>,
+        _: &PipelineResolverConfig,
+    ) -> Result<Arc<dyn PipelineResolver>, GfxError> {
+        Ok(Arc::new(SplitSlotResolver {
+            descriptor_slots: self.descriptor_slots,
+            sampler_slots: self.sampler_slots,
+        }))
+    }
+}
+
+pub(crate) fn sampler_desc_with_address(address: u32, filter: u32) -> D3D12SamplerDesc {
+    D3D12SamplerDesc {
+        filter,
+        address_u: address,
+        address_v: address,
+        address_w: address,
+        mip_lod_bias: 0.0,
+        max_anisotropy: 1,
+        comparison_func: 1,
+        border_color: [0.0, 0.0, 0.0, 1.0],
+        min_lod: 0.0,
+        max_lod: 8.0,
+    }
+}
+
+#[test]
+fn sixteen_byte_sampler_heap_preserves_adjacent_slots_and_uses_sampler_slot_limit() {
+    clear_com_vtables();
+    assert_eq!(
+        descriptor_increment_size(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER),
+        16
+    );
+    let mock = Arc::new(Mutex::new(MockGpuState::new()));
+    let module = D3D12XModule::new();
+    module.attach_graphics_backend(Arc::new(MockGraphicsBackend {
+        state: Arc::clone(&mock),
+    }));
+    module.attach_pipeline_resolver_factory(Arc::new(SplitSlotResolverFactory {
+        descriptor_slots: 1,
+        sampler_slots: 4,
+    }));
+    let dev = create_device_with_iid(&module, IID_ID3D12DEVICE);
+
+    let Ok(samp_mem) = GuestBuffer::new_zeroed(4 * 16) else {
+        panic!("sampler heap buf alloc failed");
+    };
+    let (samp_heap, samp_host, samp_shader) = create_live_sampler_heap(&module, dev, 4, &samp_mem);
+    let slots = [
+        sampler_desc_with_address(1, 0x15),
+        sampler_desc_with_address(2, 0x00),
+        sampler_desc_with_address(4, 0x15),
+        sampler_desc_with_address(3, 0x15),
+    ];
+    for (idx, desc) in slots.iter().enumerate() {
+        let offset = u64::try_from(idx * 16).unwrap_or(0);
+        ok_live(&module, dev, 22, &[ptr_u64(desc), samp_host + offset]);
+    }
+
+    let draw = build_draw_fixture(&module, dev);
+    let samp_p = make_proxy(ComInterfaceId::D3D12DescriptorHeap, samp_heap.handle);
+    let heap_ptrs = [ptr_u64(&raw const samp_p)];
+    ok_slot(&module, draw.cmd, 32, &[1, ptr_u64(heap_ptrs.as_ptr())]);
+    ok_slot(
+        &module,
+        draw.cmd,
+        50,
+        &[1, ptr_u64(&raw const draw.rtv_cpu), 1, 0],
+    );
+    ok_slot(&module, draw.cmd, 20, &[4]);
+    ok_slot(&module, draw.cmd, 36, &[0, samp_shader]);
+    ok_slot(&module, draw.cmd, 12, &[3, 1, 0, 0]);
+    ok_slot(&module, draw.cmd, 9, &[]);
+
+    let cmd_p = make_proxy(ComInterfaceId::D3D12GraphicsCommandList, draw.cmd.handle);
+    let lists = [ptr_u64(&raw const cmd_p)];
+    ok_live(&module, draw.queue, 10, &[1, ptr_u64(lists.as_ptr())]);
+
+    let writes: Vec<(u32, SamplerAddressMode)> = {
+        let Ok(guard) = mock.lock() else {
+            panic!("mock lock poisoned");
+        };
+        guard
+            .submitted_ops
+            .iter()
+            .filter_map(|op| match op {
+                RecordedGpuOp::BindDescriptors(b) => Some(&b.writes),
+                _ => None,
+            })
+            .flatten()
+            .filter_map(|w| match w.resource {
+                DescriptorResourceRef::Sampler(s) if w.set == 2 => Some((w.binding, s.address_v)),
+                _ => None,
+            })
+            .collect()
+    };
+    assert_eq!(
+        writes,
+        vec![
+            (0, SamplerAddressMode::Repeat),
+            (1, SamplerAddressMode::MirroredRepeat),
+            (2, SamplerAddressMode::ClampToBorder),
+            (3, SamplerAddressMode::ClampToEdge),
+        ]
+    );
+
+    for obj in [
+        draw.cmd,
+        draw.alloc,
+        draw.queue,
+        draw.pso,
+        draw.rtv_heap,
+        draw.rt,
+        samp_heap,
+        dev,
+    ] {
+        module.release_com(obj.iface_id, obj.handle);
+    }
 }

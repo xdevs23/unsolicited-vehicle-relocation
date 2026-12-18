@@ -5,8 +5,8 @@ use std::num::NonZeroU64;
 
 use uvr_gfx_core::{
     CompiledShaderStage, ContentDigest, DrawVariantKey, GfxError, GpuFeatureFlags,
-    ImageComponentType, PipelineErrorKind, PipelineHandle, PipelineKind, PipelineStageMask,
-    PipelineTier, PrimitiveTopology, ShaderStage, StageBytecodeRef,
+    ImageComponentType, PipelineErrorKind, PipelineHandle, PipelineKind, PipelineResolver,
+    PipelineStageMask, PipelineTier, PrimitiveTopology, ShaderStage, StageBytecodeRef,
 };
 use uvr_registry_core::LayerStore;
 use uvr_shader_core::{
@@ -106,6 +106,22 @@ impl ContainerDecoder for MultiBindingDecoder {
     }
 }
 
+fn assert_slot_counts(
+    resolver: &dyn PipelineResolver,
+    handle: PipelineHandle,
+    expected_desc: Option<u32>,
+    expected_sampler: Option<u32>,
+) {
+    assert_eq!(
+        resolver.pipeline_descriptor_slot_count(handle),
+        expected_desc
+    );
+    assert_eq!(
+        resolver.pipeline_sampler_slot_count(handle),
+        expected_sampler
+    );
+}
+
 #[test]
 fn pipeline_descriptor_slot_count_returns_max_non_sampler_binding_plus_one() {
     let mut store = LayerStore::new();
@@ -150,16 +166,11 @@ fn pipeline_descriptor_slot_count_returns_max_non_sampler_binding_plus_one() {
         Ok(r) => r,
         Err(err) => panic!("graphics resolve failed: {err}"),
     };
-    assert_eq!(resolver.pipeline_descriptor_slot_count(g1.handle), 5);
+    assert_slot_counts(resolver.as_ref(), g1.handle, Some(5), Some(13));
     assert_eq!(resolver.compute_workgroup_size(g1.handle), None);
-    assert_eq!(
-        resolver.pipeline_descriptor_slot_count(PipelineHandle::new(NonZeroU64::MAX)),
-        0
-    );
-    assert_eq!(
-        resolver.compute_workgroup_size(PipelineHandle::new(NonZeroU64::MAX)),
-        None
-    );
+    let missing = PipelineHandle::new(NonZeroU64::MAX);
+    assert_slot_counts(resolver.as_ref(), missing, None, None);
+    assert_eq!(resolver.compute_workgroup_size(missing), None);
 
     let g2 = match resolver.resolve_graphics(&gfx_desc, &variant, &stages) {
         Ok(r) => r,
@@ -172,7 +183,7 @@ fn pipeline_descriptor_slot_count_returns_max_non_sampler_binding_plus_one() {
         Err(err) => panic!("tier2 graphics resolve failed: {err}"),
     };
     assert_eq!(g_tier2.tier, PipelineTier::Tier2Optimized);
-    assert_eq!(resolver.pipeline_descriptor_slot_count(g_tier2.handle), 5);
+    assert_slot_counts(resolver.as_ref(), g_tier2.handle, Some(5), Some(13));
 
     let mut cs_desc = make_graphics_desc(31, false, cs_digest, cs_digest);
     cs_desc.kind = PipelineKind::Compute;
@@ -187,7 +198,7 @@ fn pipeline_descriptor_slot_count_returns_max_non_sampler_binding_plus_one() {
         Ok(r) => r,
         Err(err) => panic!("compute resolve failed: {err}"),
     };
-    assert_eq!(resolver.pipeline_descriptor_slot_count(c1.handle), 4);
+    assert_slot_counts(resolver.as_ref(), c1.handle, Some(4), Some(10));
     assert_eq!(resolver.compute_workgroup_size(c1.handle), Some([64, 1, 1]));
 
     let (mono_dev, _mono_counters) = MockDevice::with_features(
@@ -202,7 +213,7 @@ fn pipeline_descriptor_slot_count_returns_max_non_sampler_binding_plus_one() {
         Err(err) => panic!("monolithic resolve failed: {err}"),
     };
     assert_eq!(m1.tier, PipelineTier::Tier1Monolithic);
-    assert_eq!(mono_resolver.pipeline_descriptor_slot_count(m1.handle), 5);
+    assert_slot_counts(mono_resolver.as_ref(), m1.handle, Some(5), Some(13));
 }
 
 #[test]

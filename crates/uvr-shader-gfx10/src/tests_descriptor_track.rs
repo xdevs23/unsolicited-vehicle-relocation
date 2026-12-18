@@ -240,3 +240,130 @@ fn clears_tracked_descriptor_slot_on_partial_sgpr_overwrite() {
         .collect();
     assert_eq!(tex_bindings, vec![3, 1]);
 }
+
+#[test]
+fn tracks_sampler_table_slots_with_16_byte_stride_while_resources_use_32_byte_stride() {
+    let mut words = [
+        smem(0x03, 4, 0, 0x40),
+        smem(0x02, 16, 0, 0x20),
+        smem(0x08, 20, 16, 0x00),
+        smem(0x02, 12, 2, 0x00),
+        mimg_sample(0xF, 1, 0, 0, 4, 12),
+        smem(0x02, 12, 2, 0x10),
+        mimg_sample(0xF, 1, 0, 0, 4, 12),
+        smem(0x02, 12, 2, 0x20),
+        mimg_sample(0xF, 1, 0, 0, 4, 12),
+        smem(0x02, 12, 2, 0x30),
+        mimg_sample(0xF, 1, 0, 0, 4, 12),
+    ]
+    .concat();
+    words.push(sopp(SOPP_OP_ENDPGM, 0));
+
+    let module = lift_fragment(&words);
+    let sample_pairs: Vec<(u32, u32)> = module.blocks[0]
+        .instructions
+        .iter()
+        .filter_map(|i| match i.op {
+            IrOp::ImageSample {
+                texture_binding,
+                sampler_binding,
+                ..
+            } => Some((texture_binding, sampler_binding)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(sample_pairs, vec![(2, 0), (2, 1), (2, 2), (2, 3)]);
+
+    let load_bindings: Vec<u32> = module.blocks[0]
+        .instructions
+        .iter()
+        .filter_map(|i| match i.op {
+            IrOp::BufferLoad { binding_index, .. } => Some(binding_index),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(load_bindings, vec![1]);
+
+    assert_eq!(
+        module.bindings,
+        vec![
+            ResourceBinding {
+                set: 0,
+                binding: 1,
+                kind: ResourceKind::StorageBuffer,
+                count: BindingCount::Fixed(1),
+            },
+            ResourceBinding {
+                set: 1,
+                binding: 2,
+                kind: ResourceKind::SampledTexture,
+                count: BindingCount::Fixed(1),
+            },
+            ResourceBinding {
+                set: 2,
+                binding: 0,
+                kind: ResourceKind::Sampler,
+                count: BindingCount::Fixed(1),
+            },
+            ResourceBinding {
+                set: 2,
+                binding: 1,
+                kind: ResourceKind::Sampler,
+                count: BindingCount::Fixed(1),
+            },
+            ResourceBinding {
+                set: 2,
+                binding: 2,
+                kind: ResourceKind::Sampler,
+                count: BindingCount::Fixed(1),
+            },
+            ResourceBinding {
+                set: 2,
+                binding: 3,
+                kind: ResourceKind::Sampler,
+                count: BindingCount::Fixed(1),
+            },
+        ]
+    );
+}
+
+#[test]
+fn tracks_merged_multi_sampler_s_load_dwordx8_and_dwordx16_sub_slots() {
+    let mut words = [
+        smem(0x03, 12, 0, 0x20),
+        smem(0x03, 4, 2, 0x10),
+        mimg_sample(0xF, 1, 0, 0, 12, 4),
+        mimg_sample(0xF, 1, 0, 0, 12, 8),
+        smem(0x04, 20, 2, 0x20),
+        mimg_sample(0xF, 1, 0, 0, 12, 20),
+        mimg_sample(0xF, 1, 0, 0, 12, 24),
+        mimg_sample(0xF, 1, 0, 0, 12, 28),
+        mimg_sample(0xF, 1, 0, 0, 12, 32),
+    ]
+    .concat();
+    words.push(sopp(SOPP_OP_ENDPGM, 0));
+
+    let module = lift_fragment(&words);
+    let sample_pairs: Vec<(u32, u32)> = module.blocks[0]
+        .instructions
+        .iter()
+        .filter_map(|i| match i.op {
+            IrOp::ImageSample {
+                texture_binding,
+                sampler_binding,
+                ..
+            } => Some((texture_binding, sampler_binding)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        sample_pairs,
+        vec![(1, 1), (1, 2), (1, 2), (1, 3), (1, 4), (1, 5)]
+    );
+    assert!(
+        !module
+            .bindings
+            .iter()
+            .any(|b| b.kind == ResourceKind::StorageBuffer)
+    );
+}

@@ -121,19 +121,24 @@ fn build_root_descriptor_writes(
     ctx: DrawTranslateCtx<'_>,
     inputs: &RootBindingInputs<'_>,
 ) -> Vec<DescriptorBindingWrite> {
-    let slot_limit = ctx
-        .tables
-        .devices
-        .get(&ctx.dev_handle)
-        .and_then(|d| d.pipeline_descriptor_slots.get(&inputs.pipeline).copied())
-        .filter(|&n| n > 0);
+    let (resource_slot_limit, sampler_slot_limit) =
+        ctx.tables
+            .devices
+            .get(&ctx.dev_handle)
+            .map_or((None, None), |dev| {
+                (
+                    dev.pipeline_descriptor_slots.get(&inputs.pipeline).copied(),
+                    dev.pipeline_sampler_slots.get(&inputs.pipeline).copied(),
+                )
+            });
     build_descriptor_writes(
         ctx,
         inputs.root_views,
         inputs.root_tables,
         inputs.root_signature,
         inputs.bound_sampler_heap,
-        slot_limit,
+        resource_slot_limit,
+        sampler_slot_limit,
     )
 }
 
