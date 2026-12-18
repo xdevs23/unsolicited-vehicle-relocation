@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -228,6 +229,7 @@ impl SpirvEmitter for StubEmitter {
             required_subgroup_size: None,
             require_full_subgroups: false,
             workgroup_x_divisor: 1,
+            image_component_types: BTreeMap::new(),
         })
     }
 }

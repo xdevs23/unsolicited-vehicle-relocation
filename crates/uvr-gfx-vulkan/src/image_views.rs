@@ -12,6 +12,7 @@ pub(crate) struct ImageSpec {
     pub format: vk::Format,
     pub alt_color_format: Option<vk::Format>,
     pub mutable_view_format: Option<vk::Format>,
+    pub storage_32bit_mutable: bool,
     pub aspect: vk::ImageAspectFlags,
     pub sampling_swizzle: Option<vk::ComponentMapping>,
     pub extent: vk::Extent3D,
@@ -294,6 +295,7 @@ mod tests {
             format,
             alt_color_format: None,
             mutable_view_format: None,
+            storage_32bit_mutable: false,
             aspect,
             sampling_swizzle,
             extent: vk::Extent3D {

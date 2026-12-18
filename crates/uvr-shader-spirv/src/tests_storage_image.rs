@@ -2,6 +2,7 @@
 
 use rspirv::dr::Operand;
 use spirv::{Capability, ImageFormat, Op};
+use uvr_gfx_core::ImageComponentType;
 use uvr_shader_core::{
     AtomicOp, BlockId, ImageDim, IrBlock, IrModule, IrOp, IrType, LoweringFeatureFlags,
     ResourceKind, ScalarType, ShaderStage, ValueId, WaveSize,
@@ -116,6 +117,14 @@ fn emits_formatless_unknown_for_non_atomic_storage_images_and_keeps_atomic_r32ui
     assert_eq!(
         storage_image_formats(&formatless_bin.words),
         vec![ImageFormat::Unknown, ImageFormat::R32ui]
+    );
+    assert_eq!(
+        formatless_bin.image_component_types.get(&(3, 0)),
+        Some(&ImageComponentType::Float)
+    );
+    assert_eq!(
+        formatless_bin.image_component_types.get(&(3, 1)),
+        Some(&ImageComponentType::Uint)
     );
 
     let mut formatted_target = target_wave32_max();
@@ -262,5 +271,68 @@ fn keeps_r32ui_without_formatless_caps_for_atomic_only_storage_image() {
     assert_eq!(
         storage_image_formats(&atomic_bin.words),
         vec![ImageFormat::R32ui]
+    );
+    assert_eq!(
+        atomic_bin.image_component_types.get(&(3, 0)),
+        Some(&ImageComponentType::Uint)
+    );
+}
+
+#[test]
+fn reports_sint_component_type_for_signed_storage_image_store() {
+    let u32_t = IrType::Scalar(ScalarType::U32);
+    let uvec2_t = IrType::Vector {
+        lanes: 2,
+        scalar: ScalarType::U32,
+    };
+    let ivec4_t = IrType::Vector {
+        lanes: 4,
+        scalar: ScalarType::I32,
+    };
+    let sint_mod = IrModule {
+        stage: ShaderStage::Compute,
+        hw_stage: ShaderStage::Compute,
+        wave_size: WaveSize::Wave32,
+        workgroup_size: [32, 1, 1],
+        entry_block: BlockId(0),
+        bindings: vec![fixed_binding(3, 2, ResourceKind::StorageTexture)],
+        blocks: vec![IrBlock {
+            id: BlockId(0),
+            instructions: vec![
+                val(0, u32_t, IrOp::Const { bits: 0 }),
+                val(
+                    1,
+                    uvec2_t,
+                    IrOp::Construct {
+                        elements: vec![ValueId(0), ValueId(0)],
+                    },
+                ),
+                val(2, IrType::Scalar(ScalarType::I32), IrOp::Const { bits: 1 }),
+                val(
+                    3,
+                    ivec4_t,
+                    IrOp::Construct {
+                        elements: vec![ValueId(2), ValueId(2), ValueId(2), ValueId(2)],
+                    },
+                ),
+                void_op(IrOp::ImageStore {
+                    texture_binding: 2,
+                    dim: ImageDim::D2,
+                    coords: ValueId(1),
+                    sample: None,
+                    value: ValueId(3),
+                    predicate: None,
+                }),
+                void_op(IrOp::Return),
+            ],
+        }],
+    };
+    let Ok(bin) = emit_via_registry(&sint_mod, &target_wave32_max()) else {
+        panic!("sint storage image shader must emit");
+    };
+    validate_spirv(&bin.words);
+    assert_eq!(
+        bin.image_component_types.get(&(3, 2)),
+        Some(&ImageComponentType::Sint)
     );
 }

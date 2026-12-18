@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: MIT
 
 use ash::vk::{self, Handle};
-use uvr_gfx_core::{DescriptorBindingKind, DescriptorBindingSpec, PipelineStageMask};
+use uvr_gfx_core::{
+    DescriptorBindingKind, DescriptorBindingSpec, ImageComponentType, PipelineStageMask,
+};
 
 use crate::command_descriptor_bind::{
     DescriptorPayload, DescriptorWriteEntry, backfill_missing_descriptors,
@@ -14,6 +16,7 @@ fn spec(set: u32, binding: u32, kind: DescriptorBindingKind, count: u32) -> Desc
         kind,
         count,
         stages: PipelineStageMask::FRAGMENT,
+        image_component_type: ImageComponentType::Float,
     }
 }
 

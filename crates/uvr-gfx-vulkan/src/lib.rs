@@ -11,6 +11,8 @@ mod command_pool;
 mod command_record;
 mod command_render;
 mod command_transfer;
+#[forbid(unsafe_code)]
+mod command_transfer_validate;
 mod descriptor_arena;
 mod device;
 mod device_create;

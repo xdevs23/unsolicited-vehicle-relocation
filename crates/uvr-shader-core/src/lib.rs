@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 
 use std::any;
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 pub mod error;
@@ -20,7 +21,7 @@ pub use stage::{
     VertexInputSemantic, WaveSize,
 };
 pub use target::{LoweringFeatureFlags, LoweringTarget};
-use uvr_gfx_core::PipelineResolverFactory;
+use uvr_gfx_core::{ImageComponentType, PipelineResolverFactory};
 use uvr_registry_core::{Capability, LayerStore, RegistryError};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -41,6 +42,7 @@ pub struct SpirvBinary {
     pub required_subgroup_size: Option<u32>,
     pub require_full_subgroups: bool,
     pub workgroup_x_divisor: u32,
+    pub image_component_types: BTreeMap<(u32, u32), ImageComponentType>,
 }
 
 pub trait ContainerDecoder: Send + Sync {

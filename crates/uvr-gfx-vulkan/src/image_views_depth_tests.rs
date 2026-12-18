@@ -4,7 +4,8 @@ use std::num::NonZeroU64;
 
 use ash::vk::{self, Handle};
 use uvr_gfx_core::{
-    ComponentSwizzle, GfxError, ImageHandle, ImageSubresourceRange, ImageViewSpec, PixelFormat,
+    ComponentSwizzle, GfxError, ImageComponentType, ImageHandle, ImageSubresourceRange,
+    ImageViewSpec, PixelFormat,
 };
 
 use crate::image_views_custom::{
@@ -36,6 +37,7 @@ fn depth_source(
         vk_format,
         alt_color_format: None,
         mutable_view_format: None,
+        storage_32bit_mutable: false,
         aspect,
         sampling_swizzle: None,
         mip_levels: 3,
@@ -337,6 +339,7 @@ fn incompatible_depth_and_stencil_srv_views_are_rejected() {
                 format: PixelFormat::R16Unorm,
                 ..default_view_spec()
             },
+            ImageComponentType::Float,
         ),
         Err(GfxError::UnsupportedImageFormat {
             format: PixelFormat::R16Unorm,

@@ -4,8 +4,8 @@ use ash::vk;
 use uvr_gfx_core::{
     Alignment, ApiVersion, BlendFactor, BlendOp, CompareOp, CompiledShaderStage, CullMode,
     DepthStencilFlags, DescriptorBindingKind, DescriptorBindingSpec, DeviceKind, DeviceLimits,
-    DriverIdentity, FillMode, GfxError, GpuCapabilities, GpuFeatureFlags, IndexStripCut,
-    InputElementSummary, LogicOp, PipelineBlendSummary, PipelineCacheIdentity,
+    DriverIdentity, FillMode, GfxError, GpuCapabilities, GpuFeatureFlags, ImageComponentType,
+    IndexStripCut, InputElementSummary, LogicOp, PipelineBlendSummary, PipelineCacheIdentity,
     PipelineDepthStencilSummary, PipelineErrorKind, PipelineLayoutDesc, PipelineRasterizerSummary,
     PipelineStageMask, PipelineTopologyClass, PixelFormat, PrimitiveTopology, RasterizerFlags,
     RenderTargetBlendSummary, ShaderStage, StencilOp, StencilOpSummary, SubgroupCapabilities,
@@ -417,6 +417,7 @@ fn vertex_input_and_layout_limits_validate_strictly() {
             kind: DescriptorBindingKind::UniformBuffer,
             count: 1,
             stages: PipelineStageMask::VERTEX,
+            image_component_type: ImageComponentType::Float,
         }],
         push_constant_bytes: 0,
     };

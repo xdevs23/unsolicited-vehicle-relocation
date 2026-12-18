@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use ash::vk;
 use uvr_gfx_core::{
     DescriptorBindingKind, DescriptorBindingSpec, DescriptorBindingWrite, DescriptorResourceRef,
-    ImageHandle,
+    ImageComponentType, ImageHandle,
 };
 
 use crate::command_record::RecordState;
@@ -16,6 +16,7 @@ pub struct ResolvedDescriptorBinding {
     pub set: u32,
     pub binding: u32,
     pub kind: DescriptorBindingKind,
+    pub image_component_type: ImageComponentType,
     pub resource: DescriptorResourceRef,
 }
 
@@ -155,6 +156,7 @@ pub fn resolve_descriptor_bindings(
                 set: spec.set,
                 binding: spec.binding,
                 kind: spec.kind,
+                image_component_type: spec.image_component_type,
                 resource,
             });
         }
@@ -206,8 +208,8 @@ mod tests {
 
     use uvr_gfx_core::{
         BufferHandle, DescriptorBindingKind, DescriptorBindingSpec, DescriptorBindingWrite,
-        DescriptorResourceRef, ImageHandle, PipelineStageMask, SamplerAddressMode, SamplerDesc,
-        SamplerFilter,
+        DescriptorResourceRef, ImageComponentType, ImageHandle, PipelineStageMask,
+        SamplerAddressMode, SamplerDesc, SamplerFilter,
     };
 
     use crate::command_descriptors::{ResolvedDescriptorBinding, resolve_descriptor_bindings};
@@ -240,6 +242,7 @@ mod tests {
             kind,
             count: 1,
             stages: PipelineStageMask::FRAGMENT,
+            image_component_type: ImageComponentType::Float,
         }
     }
 
@@ -261,6 +264,7 @@ mod tests {
             set,
             binding,
             kind,
+            image_component_type: ImageComponentType::Float,
             resource,
         }
     }

@@ -50,6 +50,8 @@ mod queue_flush;
 #[forbid(unsafe_code)]
 mod queue_ops;
 #[forbid(unsafe_code)]
+mod queue_ops_copy;
+#[forbid(unsafe_code)]
 mod queue_ops_descriptors;
 #[forbid(unsafe_code)]
 mod queue_ops_draw;
@@ -99,6 +101,9 @@ mod tests_clear_copy_aliasing;
 #[cfg(test)]
 #[forbid(unsafe_code)]
 mod tests_cmdlist_x;
+#[cfg(test)]
+#[forbid(unsafe_code)]
+mod tests_copy_resource;
 #[cfg(test)]
 #[forbid(unsafe_code)]
 mod tests_image_aliasing_and_upgrade;

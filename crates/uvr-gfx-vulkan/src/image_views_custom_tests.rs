@@ -5,7 +5,8 @@ use std::num::NonZeroU64;
 
 use ash::vk::{self, Handle};
 use uvr_gfx_core::{
-    ComponentSwizzle, GfxError, ImageHandle, ImageSubresourceRange, ImageViewSpec, PixelFormat,
+    ComponentSwizzle, GfxError, ImageComponentType, ImageHandle, ImageSubresourceRange,
+    ImageViewSpec, PixelFormat,
 };
 
 use crate::image_format::format_sampling_swizzle;
@@ -28,6 +29,7 @@ fn sample_source(
         vk_format,
         alt_color_format: mutable_view_format,
         mutable_view_format,
+        storage_32bit_mutable: false,
         aspect: vk::ImageAspectFlags::COLOR,
         sampling_swizzle,
         mip_levels: 5,
@@ -171,7 +173,7 @@ fn custom_storage_and_attachment_plans_honor_subresources_and_cache() {
         layer_count: 2,
     };
     assert_eq!(
-        plan_custom_storage_view(&src, uav_spec),
+        plan_custom_storage_view(&src, uav_spec, ImageComponentType::Float),
         Ok(Some(ResolvedImageViewKey {
             format: vk::Format::R8G8B8A8_SRGB,
             aspect: vk::ImageAspectFlags::COLOR,
@@ -191,7 +193,7 @@ fn custom_storage_and_attachment_plans_honor_subresources_and_cache() {
         ..uav_spec
     };
     assert_eq!(
-        plan_custom_storage_view(&src, swizzled_uav),
+        plan_custom_storage_view(&src, swizzled_uav, ImageComponentType::Float),
         Err(GfxError::InvalidImageUsage { handle: src.handle })
     );
 
@@ -287,6 +289,82 @@ fn custom_view_cache_deduplicates_equivalent_keys() {
     assert_eq!(creations, 1);
     assert_eq!(v1, v2);
     assert_ne!(v1, Ok(default_view));
+}
+
+#[test]
+fn storage_views_reinterpret_32bit_component_types_without_aliasing_narrow_formats() {
+    let mut rgba32_uint = sample_source(
+        PixelFormat::Rgba32Uint,
+        vk::Format::R32G32B32A32_UINT,
+        None,
+        None,
+    );
+    rgba32_uint.storage_32bit_mutable = true;
+
+    assert_eq!(
+        plan_custom_storage_view(&rgba32_uint, default_view_spec(), ImageComponentType::Float),
+        Ok(Some(ResolvedImageViewKey {
+            format: vk::Format::R32G32B32A32_SFLOAT,
+            aspect: vk::ImageAspectFlags::COLOR,
+            swizzle_r: vk::ComponentSwizzle::IDENTITY,
+            swizzle_g: vk::ComponentSwizzle::IDENTITY,
+            swizzle_b: vk::ComponentSwizzle::IDENTITY,
+            swizzle_a: vk::ComponentSwizzle::IDENTITY,
+            base_mip: 0,
+            mip_count: 5,
+            base_layer: 0,
+            layer_count: 4,
+            usage_override: vk::ImageUsageFlags::STORAGE,
+        }))
+    );
+    assert_eq!(
+        plan_custom_storage_view(&rgba32_uint, default_view_spec(), ImageComponentType::Uint),
+        Ok(None)
+    );
+    assert_eq!(
+        plan_custom_storage_view(&rgba32_uint, default_view_spec(), ImageComponentType::Sint)
+            .map(|opt| opt.map(|k| k.format)),
+        Ok(Some(vk::Format::R32G32B32A32_SINT))
+    );
+
+    let mut r32_float = sample_source(PixelFormat::R32Float, vk::Format::R32_SFLOAT, None, None);
+    r32_float.storage_32bit_mutable = true;
+    assert_eq!(
+        plan_custom_storage_view(&r32_float, default_view_spec(), ImageComponentType::Uint)
+            .map(|opt| opt.map(|k| k.format)),
+        Ok(Some(vk::Format::R32_UINT))
+    );
+
+    let mut rg32_sint = sample_source(PixelFormat::Rg32Sint, vk::Format::R32G32_SINT, None, None);
+    rg32_sint.storage_32bit_mutable = true;
+    assert_eq!(
+        plan_custom_storage_view(&rg32_sint, default_view_spec(), ImageComponentType::Float)
+            .map(|opt| opt.map(|k| k.format)),
+        Ok(Some(vk::Format::R32G32_SFLOAT))
+    );
+
+    let mut rgba16_uint = sample_source(
+        PixelFormat::Rgba16Uint,
+        vk::Format::R16G16B16A16_UINT,
+        None,
+        None,
+    );
+    rgba16_uint.storage_32bit_mutable = true;
+    assert_eq!(
+        plan_custom_storage_view(&rgba16_uint, default_view_spec(), ImageComponentType::Float),
+        Ok(None)
+    );
+
+    let rgba8_unorm = sample_source(
+        PixelFormat::Rgba8Unorm,
+        vk::Format::R8G8B8A8_UNORM,
+        None,
+        None,
+    );
+    assert_eq!(
+        plan_custom_storage_view(&rgba8_unorm, default_view_spec(), ImageComponentType::Uint),
+        Ok(None)
+    );
 }
 
 #[path = "image_views_depth_tests.rs"]

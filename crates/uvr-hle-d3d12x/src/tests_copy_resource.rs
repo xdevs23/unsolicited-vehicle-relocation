@@ -1,0 +1,204 @@
+// SPDX-License-Identifier: MIT
+
+use std::sync::{Arc, Mutex};
+
+use uvr_bridge_abi::{ComInterfaceId, clear_com_vtables};
+use uvr_gfx_core::{
+    GraphicsBackendConsumer, PipelineResolverFactoryConsumer, PresentSurfaceProviderConsumer,
+    RecordedGpuOp,
+};
+use uvr_runtime_core::{ComDispatcher, CreatedComObject};
+
+use crate::D3D12XModule;
+use crate::abi::{
+    D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+    D3D12_RESOURCE_DIMENSION_TEXTURE3D, D3D12CommandQueueDesc, D3D12ResourceDesc, DxgiSampleDesc,
+};
+use crate::guids::IID_ID3D12DEVICE;
+use crate::tests::mock_gfx::{MockGpuState, MockGraphicsBackend, MockPresentSurfaceProvider};
+use crate::tests::render_present_tests::{committed_resource, ok_slot};
+use crate::tests::uma_device_tests::StaticPipelineResolverFactory;
+use crate::tests::{create_com_obj, create_device_with_iid, make_proxy, ptr_u64};
+
+struct CopyFixture {
+    module: D3D12XModule,
+    mock_state: Arc<Mutex<MockGpuState>>,
+    dev: CreatedComObject,
+    queue: CreatedComObject,
+    cmd: CreatedComObject,
+    owned: Vec<CreatedComObject>,
+}
+
+fn setup_copy_fixture() -> CopyFixture {
+    clear_com_vtables();
+    let mock_state = Arc::new(Mutex::new(MockGpuState::new()));
+    let module = D3D12XModule::new();
+    module.attach_graphics_backend(Arc::new(MockGraphicsBackend {
+        state: Arc::clone(&mock_state),
+    }));
+    module.attach_present_surface_provider(Arc::new(MockPresentSurfaceProvider));
+    module.attach_pipeline_resolver_factory(Arc::new(StaticPipelineResolverFactory));
+
+    let dev = create_device_with_iid(&module, IID_ID3D12DEVICE);
+    let mut out = 0u64;
+    let q_desc = D3D12CommandQueueDesc::default();
+    let queue = create_com_obj(
+        &module,
+        dev,
+        8,
+        &[ptr_u64(&raw const q_desc), 0, ptr_u64(&raw mut out)],
+    );
+    let alloc = create_com_obj(&module, dev, 9, &[0, 0, ptr_u64(&raw mut out)]);
+    let alloc_proxy = make_proxy(ComInterfaceId::D3D12CommandAllocator, alloc.handle);
+    let cmd = create_com_obj(
+        &module,
+        dev,
+        12,
+        &[
+            0,
+            0,
+            ptr_u64(&raw const alloc_proxy),
+            0,
+            0,
+            ptr_u64(&raw mut out),
+        ],
+    );
+    CopyFixture {
+        module,
+        mock_state,
+        dev,
+        queue,
+        cmd,
+        owned: vec![cmd, alloc, queue, dev],
+    }
+}
+
+fn tex_desc(
+    dimension: u32,
+    width: u64,
+    height: u32,
+    depth_or_array_size: u16,
+    mip_levels: u16,
+    format: u32,
+) -> D3D12ResourceDesc {
+    D3D12ResourceDesc {
+        dimension,
+        width,
+        height,
+        depth_or_array_size,
+        mip_levels,
+        format,
+        sample_desc: DxgiSampleDesc {
+            count: 1,
+            quality: 0,
+        },
+        ..D3D12ResourceDesc::default()
+    }
+}
+
+fn record_copy_resource(fx: &CopyFixture, dst: CreatedComObject, src: CreatedComObject) {
+    let dst_proxy = make_proxy(ComInterfaceId::D3D12Resource, dst.handle);
+    let src_proxy = make_proxy(ComInterfaceId::D3D12Resource, src.handle);
+    ok_slot(
+        &fx.module,
+        fx.cmd,
+        17,
+        &[ptr_u64(&raw const dst_proxy), ptr_u64(&raw const src_proxy)],
+    );
+}
+
+fn submit_and_take_ops(fx: &CopyFixture) -> Vec<RecordedGpuOp> {
+    ok_slot(&fx.module, fx.cmd, 9, &[]);
+    let cmd_proxy = make_proxy(ComInterfaceId::D3D12GraphicsCommandList, fx.cmd.handle);
+    let lists = [ptr_u64(&raw const cmd_proxy)];
+    ok_slot(&fx.module, fx.queue, 10, &[1, ptr_u64(lists.as_ptr())]);
+    let mut guard = match fx.mock_state.lock() {
+        Ok(g) => g,
+        Err(err) => panic!("mock state poisoned: {err}"),
+    };
+    std::mem::take(&mut guard.submitted_ops)
+}
+
+fn release_all(fx: CopyFixture, extra: Vec<CreatedComObject>) {
+    for obj in extra.into_iter().chain(fx.owned) {
+        fx.module.release_com(obj.iface_id, obj.handle);
+    }
+}
+
+#[test]
+fn copy_resource_copies_all_matching_mips_and_array_layers() {
+    let fx = setup_copy_fixture();
+    let src_desc = tex_desc(D3D12_RESOURCE_DIMENSION_TEXTURE2D, 64, 64, 2, 3, 28);
+    let dst_desc = tex_desc(D3D12_RESOURCE_DIMENSION_TEXTURE2D, 64, 64, 3, 4, 28);
+    let src = committed_resource(&fx.module, fx.dev, D3D12_HEAP_TYPE_DEFAULT, &src_desc);
+    let dst = committed_resource(&fx.module, fx.dev, D3D12_HEAP_TYPE_DEFAULT, &dst_desc);
+
+    record_copy_resource(&fx, dst, src);
+    let ops = submit_and_take_ops(&fx);
+    let summaries: Vec<(u32, u32, [u32; 3])> = ops
+        .iter()
+        .map(|op| match op {
+            RecordedGpuOp::CopyImage(c) => {
+                assert_eq!(c.src_mip, c.dst_mip);
+                assert_eq!(c.src_layer, c.dst_layer);
+                assert_eq!(c.src_offset, [0, 0, 0]);
+                assert_eq!(c.dst_offset, [0, 0, 0]);
+                (c.src_layer, c.src_mip, c.extent)
+            }
+            other => panic!("expected CopyImage, got {other:?}"),
+        })
+        .collect();
+    assert_eq!(
+        summaries,
+        vec![
+            (0, 0, [64, 64, 1]),
+            (0, 1, [32, 32, 1]),
+            (0, 2, [16, 16, 1]),
+            (1, 0, [64, 64, 1]),
+            (1, 1, [32, 32, 1]),
+            (1, 2, [16, 16, 1]),
+        ]
+    );
+    release_all(fx, vec![dst, src]);
+}
+
+#[test]
+fn copy_resource_preserves_source_texel_extents_for_compressed_uncompressed_and_3d() {
+    let fx = setup_copy_fixture();
+    let rgba32_desc = tex_desc(D3D12_RESOURCE_DIMENSION_TEXTURE2D, 32, 32, 1, 3, 3);
+    let bc7_desc = tex_desc(D3D12_RESOURCE_DIMENSION_TEXTURE2D, 128, 128, 1, 3, 98);
+    let vol_desc = tex_desc(D3D12_RESOURCE_DIMENSION_TEXTURE3D, 16, 8, 4, 3, 28);
+
+    let rgba32 = committed_resource(&fx.module, fx.dev, D3D12_HEAP_TYPE_DEFAULT, &rgba32_desc);
+    let bc7 = committed_resource(&fx.module, fx.dev, D3D12_HEAP_TYPE_DEFAULT, &bc7_desc);
+    let vol_src = committed_resource(&fx.module, fx.dev, D3D12_HEAP_TYPE_DEFAULT, &vol_desc);
+    let vol_dst = committed_resource(&fx.module, fx.dev, D3D12_HEAP_TYPE_DEFAULT, &vol_desc);
+
+    record_copy_resource(&fx, bc7, rgba32);
+    record_copy_resource(&fx, rgba32, bc7);
+    record_copy_resource(&fx, vol_dst, vol_src);
+
+    let ops = submit_and_take_ops(&fx);
+    let extents: Vec<(u32, u32, [u32; 3])> = ops
+        .iter()
+        .map(|op| match op {
+            RecordedGpuOp::CopyImage(c) => (c.src_layer, c.src_mip, c.extent),
+            other => panic!("expected CopyImage, got {other:?}"),
+        })
+        .collect();
+    assert_eq!(
+        extents,
+        vec![
+            (0, 0, [32, 32, 1]),
+            (0, 1, [16, 16, 1]),
+            (0, 2, [8, 8, 1]),
+            (0, 0, [128, 128, 1]),
+            (0, 1, [64, 64, 1]),
+            (0, 2, [32, 32, 1]),
+            (0, 0, [16, 8, 4]),
+            (0, 1, [8, 4, 2]),
+            (0, 2, [4, 2, 1]),
+        ]
+    );
+    release_all(fx, vec![vol_dst, vol_src, bc7, rgba32]);
+}

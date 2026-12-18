@@ -269,8 +269,8 @@ mod tests {
     use ash::vk;
     use uvr_gfx_core::{
         BarrierStage, BindDescriptorsOp, DescriptorBindingKind, DescriptorBindingSpec,
-        DescriptorBindingWrite, DescriptorResourceRef, DrawOp, ImageHandle, MemoryBarrierOp,
-        PipelineHandle, PipelineStageMask, RecordedGpuOp,
+        DescriptorBindingWrite, DescriptorResourceRef, DrawOp, ImageComponentType, ImageHandle,
+        MemoryBarrierOp, PipelineHandle, PipelineStageMask, RecordedGpuOp,
     };
 
     use crate::command_descriptors::resolve_descriptor_bindings;
@@ -297,6 +297,7 @@ mod tests {
             kind,
             count: 1,
             stages: PipelineStageMask::FRAGMENT,
+            image_component_type: ImageComponentType::Float,
         }
     }
 

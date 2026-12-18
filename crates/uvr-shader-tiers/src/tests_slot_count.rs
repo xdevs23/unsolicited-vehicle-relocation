@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: MIT
 
+use std::collections::BTreeMap;
 use std::num::NonZeroU64;
 
 use uvr_gfx_core::{
-    ContentDigest, DrawVariantKey, GpuFeatureFlags, PipelineHandle, PipelineKind,
-    PipelineStageMask, PipelineTier, PrimitiveTopology, ShaderStage, StageBytecodeRef,
+    CompiledShaderStage, ContentDigest, DrawVariantKey, GpuFeatureFlags, ImageComponentType,
+    PipelineHandle, PipelineKind, PipelineStageMask, PipelineTier, PrimitiveTopology, ShaderStage,
+    StageBytecodeRef,
 };
 use uvr_registry_core::LayerStore;
 use uvr_shader_core::{
@@ -12,6 +14,8 @@ use uvr_shader_core::{
     ResourceBinding, ResourceKind, ShaderError, WaveSize,
 };
 
+use crate::compile::{CompiledStageEntry, build_pipeline_layout_desc};
+use crate::keys::layout_cache_key;
 use crate::register;
 use crate::tests_fixtures::{build_tools, make_graphics_desc, tier2_test_config};
 use crate::tests_mock::MockDevice;
@@ -199,4 +203,62 @@ fn pipeline_descriptor_slot_count_returns_max_non_sampler_binding_plus_one() {
     };
     assert_eq!(m1.tier, PipelineTier::Tier1Monolithic);
     assert_eq!(mono_resolver.pipeline_descriptor_slot_count(m1.handle), 5);
+}
+
+#[test]
+fn pipeline_layout_desc_preserves_image_component_types_and_distinct_layout_keys() {
+    let make_stage = |comp: ImageComponentType| CompiledStageEntry {
+        stage: CompiledShaderStage {
+            stage: ShaderStage::Compute,
+            spirv_words: vec![0x0723_0203, 0x0001_0500, 0, 1, 0],
+            entry_point: String::from("main"),
+            required_subgroup_size: None,
+            require_full_subgroups: false,
+        },
+        bindings: vec![
+            ResourceBinding {
+                set: 3,
+                binding: 0,
+                kind: ResourceKind::StorageTexture,
+                count: BindingCount::Fixed(1),
+            },
+            ResourceBinding {
+                set: 3,
+                binding: 1,
+                kind: ResourceKind::StorageTexture,
+                count: BindingCount::Fixed(1),
+            },
+        ],
+        image_component_types: BTreeMap::from([
+            ((3, 0), ImageComponentType::Float),
+            ((3, 1), comp),
+        ]),
+        vertex_inputs: Vec::new(),
+        workgroup_size: [64, 1, 1],
+    };
+
+    let atomic_entry = make_stage(ImageComponentType::Uint);
+    let float_entry = make_stage(ImageComponentType::Float);
+    let Ok(atomic_layout) = build_pipeline_layout_desc(&[&atomic_entry]) else {
+        panic!("expected valid atomic pipeline layout desc");
+    };
+    let Ok(float_layout) = build_pipeline_layout_desc(&[&float_entry]) else {
+        panic!("expected valid float pipeline layout desc");
+    };
+    assert_eq!(
+        atomic_layout.bindings[0].image_component_type,
+        ImageComponentType::Float
+    );
+    assert_eq!(
+        atomic_layout.bindings[1].image_component_type,
+        ImageComponentType::Uint
+    );
+    assert_eq!(
+        float_layout.bindings[1].image_component_type,
+        ImageComponentType::Float
+    );
+    assert_ne!(
+        layout_cache_key(&atomic_layout),
+        layout_cache_key(&float_layout)
+    );
 }

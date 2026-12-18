@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: MIT
 
 use ash::vk;
-use uvr_gfx_core::{GfxError, ImageDesc, ImageDimension, ImageUsageFlags, PixelFormat};
+use uvr_gfx_core::{
+    GfxError, ImageComponentType, ImageDesc, ImageDimension, ImageUsageFlags, PixelFormat,
+};
 
 use crate::allocator::AllocatorContext;
 use crate::error::VulkanError;
@@ -27,6 +29,62 @@ pub(crate) fn resolve_srgb_sibling_format(
     query_optimal_features(ctx, sibling_vk)
         .contains(required_feature)
         .then_some(sibling_vk)
+}
+
+#[must_use]
+pub(crate) const fn storage_32bit_format_family(format: vk::Format) -> Option<[vk::Format; 3]> {
+    match format {
+        vk::Format::R32_SFLOAT | vk::Format::R32_UINT | vk::Format::R32_SINT => Some([
+            vk::Format::R32_SFLOAT,
+            vk::Format::R32_UINT,
+            vk::Format::R32_SINT,
+        ]),
+        vk::Format::R32G32_SFLOAT | vk::Format::R32G32_UINT | vk::Format::R32G32_SINT => Some([
+            vk::Format::R32G32_SFLOAT,
+            vk::Format::R32G32_UINT,
+            vk::Format::R32G32_SINT,
+        ]),
+        vk::Format::R32G32B32A32_SFLOAT
+        | vk::Format::R32G32B32A32_UINT
+        | vk::Format::R32G32B32A32_SINT => Some([
+            vk::Format::R32G32B32A32_SFLOAT,
+            vk::Format::R32G32B32A32_UINT,
+            vk::Format::R32G32B32A32_SINT,
+        ]),
+        _ => None,
+    }
+}
+
+#[must_use]
+pub(crate) const fn reinterpret_storage_32bit_format(
+    format: vk::Format,
+    expected: ImageComponentType,
+) -> Option<vk::Format> {
+    let Some([f32_fmt, u32_fmt, i32_fmt]) = storage_32bit_format_family(format) else {
+        return None;
+    };
+    Some(match expected {
+        ImageComponentType::Float => f32_fmt,
+        ImageComponentType::Uint => u32_fmt,
+        ImageComponentType::Sint => i32_fmt,
+    })
+}
+
+pub(crate) fn resolve_storage_32bit_mutable(
+    ctx: &AllocatorContext<'_>,
+    primary: vk::Format,
+    usage: vk::ImageUsageFlags,
+) -> bool {
+    if !usage.contains(vk::ImageUsageFlags::STORAGE) {
+        return false;
+    }
+    let Some(family) = storage_32bit_format_family(primary) else {
+        return false;
+    };
+    family.into_iter().all(|fmt| {
+        fmt == primary
+            || query_optimal_features(ctx, fmt).contains(vk::FormatFeatureFlags::STORAGE_IMAGE)
+    })
 }
 
 #[must_use]

@@ -114,7 +114,12 @@ fn collect_descriptor_payloads(
                     let view = if entry.kind == DescriptorBindingKind::SampledTexture {
                         img.get_or_create_sampled_view(rec.device, image, view_spec)?
                     } else {
-                        img.get_or_create_storage_view(rec.device, image, view_spec)?
+                        img.get_or_create_storage_view(
+                            rec.device,
+                            image,
+                            view_spec,
+                            entry.image_component_type,
+                        )?
                     };
                     (view, img.current_layout, img.last_ticket)
                 };

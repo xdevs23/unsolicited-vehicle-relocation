@@ -4,10 +4,12 @@ use std::collections::HashMap;
 
 use ash::vk;
 use uvr_gfx_core::{
-    ComponentSwizzle, GfxError, ImageHandle, ImageSubresourceRange, ImageViewSpec, PixelFormat,
+    ComponentSwizzle, GfxError, ImageComponentType, ImageHandle, ImageSubresourceRange,
+    ImageViewSpec, PixelFormat,
 };
 
 use crate::error::VulkanError;
+use crate::image_format::{reinterpret_storage_32bit_format, storage_32bit_format_family};
 use crate::image_views::{ViewCreateParams, create_vk_image_view};
 use crate::pixel_format::map_pixel_format;
 
@@ -20,6 +22,7 @@ pub(crate) struct CustomViewSource {
     pub vk_format: vk::Format,
     pub alt_color_format: Option<vk::Format>,
     pub mutable_view_format: Option<vk::Format>,
+    pub storage_32bit_mutable: bool,
     pub aspect: vk::ImageAspectFlags,
     pub sampling_swizzle: Option<vk::ComponentMapping>,
     pub mip_levels: u32,
@@ -196,7 +199,11 @@ fn resolve_view_format(
         return Ok(src.vk_format);
     }
     let req = map_pixel_format(requested);
-    if req == src.vk_format || Some(req) == src.mutable_view_format {
+    if req == src.vk_format
+        || Some(req) == src.mutable_view_format
+        || (src.storage_32bit_mutable
+            && storage_32bit_format_family(src.vk_format).is_some_and(|fam| fam.contains(&req)))
+    {
         Ok(req)
     } else {
         Err(GfxError::UnsupportedImageFormat { format: requested })
@@ -327,8 +334,14 @@ pub(crate) fn plan_custom_sampled_view(
 pub(crate) fn plan_custom_storage_view(
     src: &CustomViewSource,
     spec: ImageViewSpec,
+    expected_component: ImageComponentType,
 ) -> Result<Option<ResolvedImageViewKey>, GfxError> {
-    let format = resolve_view_format(src, spec.format)?;
+    let base_format = resolve_view_format(src, spec.format)?;
+    let format = if src.storage_32bit_mutable {
+        reinterpret_storage_32bit_format(base_format, expected_component).unwrap_or(base_format)
+    } else {
+        base_format
+    };
     let components = compose_swizzle(spec.swizzle, None);
     if !is_effective_identity(components, None) {
         return Err(GfxError::InvalidImageUsage { handle: src.handle });

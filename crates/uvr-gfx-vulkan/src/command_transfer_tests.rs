@@ -7,10 +7,37 @@ use uvr_gfx_core::{
     BufferHandle, BufferImageCopyOp, GfxError, ImageCopyOp, ImageHandle, PixelFormat,
 };
 
-use crate::command_transfer::{
-    ImageCopyTarget, block_extent_for_format, check_image_copy_overlap, copy_ranges_overlap,
-    image_boxes_overlap, validate_buffer_image_bounds, validate_image_copy_bounds,
+use crate::command_transfer_validate::{
+    ImageCopyTarget, block_layout_for_format, check_image_copy_overlap, copy_ranges_overlap,
+    image_boxes_overlap, plan_image_copy_region, validate_buffer_image_bounds,
+    validate_image_copy_bounds,
 };
+
+fn target_for_format(
+    handle: ImageHandle,
+    format: PixelFormat,
+    extent: [u32; 3],
+    mip_levels: u32,
+    array_layers: u32,
+) -> ImageCopyTarget {
+    let Ok((block_bytes, block_extent)) =
+        block_layout_for_format(format, vk::ImageAspectFlags::COLOR)
+    else {
+        panic!("expected valid color block layout for {format:?}");
+    };
+    ImageCopyTarget {
+        handle,
+        extent: vk::Extent3D {
+            width: extent[0],
+            height: extent[1],
+            depth: extent[2],
+        },
+        mip_levels,
+        array_layers,
+        block_bytes,
+        block_extent,
+    }
+}
 
 #[test]
 fn copy_ranges_overlap_detects_aliasing_and_allows_adjacent() {
@@ -34,6 +61,7 @@ fn validates_image_copy_bounds_and_rejects_overflowing_offsets() {
         },
         mip_levels: 3,
         array_layers: 2,
+        block_bytes: 4,
         block_extent: (1, 1),
     };
     assert_eq!(
@@ -61,6 +89,7 @@ fn validates_image_copy_bounds_and_rejects_overflowing_offsets() {
         },
         mip_levels: 1,
         array_layers: 1,
+        block_bytes: 4,
         block_extent: (1, 1),
     };
     let oob_offset = validate_image_copy_bounds(huge, 0, 0, [u32::MAX - 4, 0, 0], [1, 1, 1]);
@@ -73,14 +102,14 @@ fn validates_image_copy_bounds_and_rejects_overflowing_offsets() {
 #[test]
 fn rejects_unsupported_format_or_aspect_block_extents() {
     assert_eq!(
-        block_extent_for_format(PixelFormat::Unknown, vk::ImageAspectFlags::COLOR)
+        block_layout_for_format(PixelFormat::Unknown, vk::ImageAspectFlags::COLOR)
             .map_err(GfxError::from),
         Err(GfxError::UnsupportedImageFormat {
             format: PixelFormat::Unknown,
         })
     );
     assert_eq!(
-        block_extent_for_format(PixelFormat::Rgba8Unorm, vk::ImageAspectFlags::DEPTH)
+        block_layout_for_format(PixelFormat::Rgba8Unorm, vk::ImageAspectFlags::DEPTH)
             .map_err(GfxError::from),
         Err(GfxError::UnsupportedImageFormat {
             format: PixelFormat::Rgba8Unorm,
@@ -91,12 +120,12 @@ fn rejects_unsupported_format_or_aspect_block_extents() {
 #[test]
 fn validates_block_compressed_alignment_and_clamps_tail_mip_block_extents() {
     let handle = ImageHandle::new(NonZeroU64::MIN);
-    let Ok(block_extent) =
-        block_extent_for_format(PixelFormat::Bc1Unorm, vk::ImageAspectFlags::COLOR)
+    let Ok((block_bytes, block_extent)) =
+        block_layout_for_format(PixelFormat::Bc1Unorm, vk::ImageAspectFlags::COLOR)
     else {
         panic!("expected BC1 block extent");
     };
-    assert_eq!(block_extent, (4, 4));
+    assert_eq!((block_bytes, block_extent), (8, (4, 4)));
     let bc_target = ImageCopyTarget {
         handle,
         extent: vk::Extent3D {
@@ -106,6 +135,7 @@ fn validates_block_compressed_alignment_and_clamps_tail_mip_block_extents() {
         },
         mip_levels: 4,
         array_layers: 1,
+        block_bytes,
         block_extent,
     };
     assert_eq!(
@@ -144,6 +174,7 @@ fn validates_block_compressed_alignment_and_clamps_tail_mip_block_extents() {
         },
         mip_levels: 1,
         array_layers: 1,
+        block_bytes,
         block_extent,
     };
     assert_eq!(
@@ -166,6 +197,7 @@ fn validates_block_compressed_alignment_and_clamps_tail_mip_block_extents() {
         },
         mip_levels: 1,
         array_layers: 1,
+        block_bytes,
         block_extent,
     };
     assert_eq!(
@@ -178,6 +210,154 @@ fn validates_block_compressed_alignment_and_clamps_tail_mip_block_extents() {
                 depth: 1,
             },
         ))
+    );
+}
+
+#[test]
+fn plans_compressed_and_uncompressed_image_copies_in_source_texels() {
+    let Some(dst_id) = NonZeroU64::new(2) else {
+        panic!("2 is non-zero");
+    };
+    let h_src = ImageHandle::new(NonZeroU64::MIN);
+    let h_dst = ImageHandle::new(dst_id);
+    let color = vk::ImageAspectFlags::COLOR;
+
+    let rgba32 = target_for_format(h_src, PixelFormat::Rgba32Uint, [32, 32, 1], 6, 1);
+    let bc7 = target_for_format(h_dst, PixelFormat::Bc7Unorm, [128, 128, 1], 8, 1);
+
+    let uncomp_to_bc7 = ImageCopyOp {
+        src: h_src,
+        src_mip: 0,
+        src_layer: 0,
+        src_offset: [0, 0, 0],
+        dst: h_dst,
+        dst_mip: 0,
+        dst_layer: 0,
+        dst_offset: [0, 0, 0],
+        extent: [32, 32, 1],
+    };
+    let Ok(region) = plan_image_copy_region(rgba32, bc7, uncomp_to_bc7, color, color, false) else {
+        panic!("R32G32B32A32_UINT 32x32 -> BC7 128x128 copy must succeed");
+    };
+    assert_eq!(
+        region.extent,
+        vk::Extent3D {
+            width: 32,
+            height: 32,
+            depth: 1,
+        }
+    );
+
+    let bc7_src = target_for_format(h_src, PixelFormat::Bc7Unorm, [128, 128, 1], 8, 1);
+    let rgba32_dst = target_for_format(h_dst, PixelFormat::Rgba32Uint, [32, 32, 1], 6, 1);
+    let bc7_to_uncomp = ImageCopyOp {
+        extent: [128, 128, 1],
+        ..uncomp_to_bc7
+    };
+    let Ok(rev_region) =
+        plan_image_copy_region(bc7_src, rgba32_dst, bc7_to_uncomp, color, color, false)
+    else {
+        panic!("BC7 128x128 -> R32G32B32A32_UINT 32x32 copy must succeed");
+    };
+    assert_eq!(
+        rev_region.extent,
+        vk::Extent3D {
+            width: 128,
+            height: 128,
+            depth: 1,
+        }
+    );
+
+    let tail_uncomp_to_bc7 = ImageCopyOp {
+        src_mip: 5,
+        dst_mip: 6,
+        extent: [1, 1, 1],
+        ..uncomp_to_bc7
+    };
+    let Ok(tail_region) =
+        plan_image_copy_region(rgba32, bc7, tail_uncomp_to_bc7, color, color, false)
+    else {
+        panic!("R32G32B32A32_UINT 1x1 -> BC7 2x2 tail mip copy must succeed");
+    };
+    assert_eq!(
+        tail_region.extent,
+        vk::Extent3D {
+            width: 1,
+            height: 1,
+            depth: 1,
+        }
+    );
+
+    let tail_bc7_to_uncomp = ImageCopyOp {
+        src_mip: 6,
+        dst_mip: 5,
+        extent: [2, 2, 1],
+        ..uncomp_to_bc7
+    };
+    let Ok(rev_tail_region) =
+        plan_image_copy_region(bc7_src, rgba32_dst, tail_bc7_to_uncomp, color, color, false)
+    else {
+        panic!("BC7 2x2 tail mip -> R32G32B32A32_UINT 1x1 copy must succeed");
+    };
+    assert_eq!(
+        rev_tail_region.extent,
+        vk::Extent3D {
+            width: 2,
+            height: 2,
+            depth: 1,
+        }
+    );
+}
+
+#[test]
+fn rejects_mismatched_block_bytes_and_oob_compressed_copies() {
+    let Some(dst_id) = NonZeroU64::new(2) else {
+        panic!("2 is non-zero");
+    };
+    let h_src = ImageHandle::new(NonZeroU64::MIN);
+    let h_dst = ImageHandle::new(dst_id);
+    let color = vk::ImageAspectFlags::COLOR;
+
+    let rgba32 = target_for_format(h_src, PixelFormat::Rgba32Uint, [32, 32, 1], 6, 1);
+    let bc7 = target_for_format(h_dst, PixelFormat::Bc7Unorm, [128, 128, 1], 8, 1);
+    let base_copy = ImageCopyOp {
+        src: h_src,
+        src_mip: 0,
+        src_layer: 0,
+        src_offset: [0, 0, 0],
+        dst: h_dst,
+        dst_mip: 0,
+        dst_layer: 0,
+        dst_offset: [0, 0, 0],
+        extent: [32, 32, 1],
+    };
+
+    let r32_src = target_for_format(h_src, PixelFormat::R32Uint, [32, 32, 1], 1, 1);
+    assert_eq!(
+        plan_image_copy_region(r32_src, bc7, base_copy, color, color, false)
+            .map(|r| r.extent)
+            .map_err(GfxError::from),
+        Err(GfxError::ImageCopyOutOfBounds { handle: h_dst })
+    );
+
+    let small_bc7 = target_for_format(h_dst, PixelFormat::Bc7Unorm, [64, 64, 1], 1, 1);
+    assert_eq!(
+        plan_image_copy_region(rgba32, small_bc7, base_copy, color, color, false)
+            .map(|r| r.extent)
+            .map_err(GfxError::from),
+        Err(GfxError::ImageCopyOutOfBounds { handle: h_dst })
+    );
+
+    let misaligned_dst = ImageCopyOp {
+        dst_offset: [2, 0, 0],
+        extent: [1, 1, 1],
+        ..base_copy
+    };
+    assert_eq!(
+        plan_image_copy_region(rgba32, bc7, misaligned_dst, color, color, false)
+            .map(|r| r.extent)
+            .map_err(GfxError::from),
+        Err(GfxError::ImageCopyOutOfBounds { handle: h_dst })
     );
 }
 
@@ -262,7 +442,7 @@ fn detects_overlapping_3d_image_boxes_and_validates_buffer_image_bounds() {
         })
     );
     assert_eq!(
-        validate_buffer_image_bounds(op, 4096, PixelFormat::Unknown, vk::ImageAspectFlags::COLOR,)
+        validate_buffer_image_bounds(op, 4096, PixelFormat::Unknown, vk::ImageAspectFlags::COLOR)
             .map_err(GfxError::from),
         Err(GfxError::UnsupportedImageFormat {
             format: PixelFormat::Unknown,

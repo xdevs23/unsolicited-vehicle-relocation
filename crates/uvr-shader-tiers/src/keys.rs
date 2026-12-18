@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: MIT
 
 use uvr_gfx_core::{
-    ContentDigest, DescriptorBindingKind, DrawVariantKey, GfxError, IndexStripCut,
-    InputElementSummary, PipelineBlendSummary, PipelineDepthStencilSummary, PipelineLayoutDesc,
-    PipelineRasterizerSummary, PipelineStateDescriptor, PipelineTopologyClass, PixelFormat,
-    PrimitiveTopology, ShaderStage,
+    ContentDigest, DescriptorBindingKind, DrawVariantKey, GfxError, ImageComponentType,
+    IndexStripCut, InputElementSummary, PipelineBlendSummary, PipelineDepthStencilSummary,
+    PipelineLayoutDesc, PipelineRasterizerSummary, PipelineStateDescriptor, PipelineTopologyClass,
+    PixelFormat, PrimitiveTopology, ShaderStage,
 };
 
 fn feed_u8(h: &mut blake3::Hasher, value: u8) -> &mut blake3::Hasher {
@@ -70,6 +70,14 @@ const fn binding_kind_tag(kind: DescriptorBindingKind) -> u8 {
     }
 }
 
+const fn image_component_type_tag(component: ImageComponentType) -> u8 {
+    match component {
+        ImageComponentType::Float => 0,
+        ImageComponentType::Uint => 1,
+        ImageComponentType::Sint => 2,
+    }
+}
+
 #[must_use]
 pub fn stage_cache_key(stage: ShaderStage, bytecode_digest: ContentDigest) -> ContentDigest {
     let mut hasher = blake3::Hasher::new();
@@ -90,6 +98,7 @@ pub fn layout_cache_key(layout: &PipelineLayoutDesc) -> Result<ContentDigest, Gf
         h = feed_u8(h, binding_kind_tag(b.kind));
         h = feed_u32(h, b.count);
         h = feed_u32(h, b.stages.bits());
+        h = feed_u8(h, image_component_type_tag(b.image_component_type));
     }
     Ok(ContentDigest::from_bytes(*h.finalize().as_bytes()))
 }

@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use rspirv::dr::{Builder, Operand};
 use spirv::{Capability, Decoration, ExecutionMode, ExecutionModel, StorageClass, Word};
-use uvr_gfx_core::SubgroupOperationFlags;
+use uvr_gfx_core::{ImageComponentType, SubgroupOperationFlags};
 use uvr_shader_core::{
     BuiltInKind, EmissionErrorKind, ImageDim, IrModule, IrType, ResourceBinding, ResourceKind,
     ScalarType, ShaderError, ShaderStage,
@@ -50,6 +50,7 @@ pub struct Resources {
     pub write_buffers: BTreeMap<u32, Word>,
     pub sampled_textures: BTreeMap<u32, SampledTextureVar>,
     pub storage_textures: BTreeMap<u32, StorageTextureVar>,
+    pub image_component_types: BTreeMap<(u32, u32), ImageComponentType>,
     pub samplers: BTreeMap<u32, (Word, Word)>,
     pub shared_var: Option<Word>,
     pub inputs: BTreeMap<u32, InterfaceVar>,

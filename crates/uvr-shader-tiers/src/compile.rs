@@ -4,7 +4,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use uvr_gfx_core::{
     CompiledShaderStage, DescriptorBindingKind, DescriptorBindingSpec, GfxError,
-    InputElementSummary, PipelineErrorKind, PipelineLayoutDesc, StageBytecodeRef,
+    ImageComponentType, InputElementSummary, PipelineErrorKind, PipelineLayoutDesc,
+    StageBytecodeRef,
 };
 use uvr_shader_core::{
     BindingCount, LoweringTarget, ResourceBinding, ResourceKind, ShaderStageTools,
@@ -15,6 +16,7 @@ use uvr_shader_core::{
 pub struct CompiledStageEntry {
     pub stage: CompiledShaderStage,
     pub bindings: Vec<ResourceBinding>,
+    pub image_component_types: BTreeMap<(u32, u32), ImageComponentType>,
     pub vertex_inputs: Vec<VertexInputSemantic>,
     pub workgroup_size: [u32; 3],
 }
@@ -94,6 +96,7 @@ pub fn compile_stage(
             require_full_subgroups: spv.require_full_subgroups,
         },
         bindings: module.bindings,
+        image_component_types: spv.image_component_types,
         vertex_inputs: container.register_contract.vertex_inputs,
         workgroup_size: module.workgroup_size,
     })
@@ -145,7 +148,7 @@ pub fn resolve_vertex_inputs(
 pub fn build_pipeline_layout_desc(
     entries: &[&CompiledStageEntry],
 ) -> Result<PipelineLayoutDesc, GfxError> {
-    let mut bindings_map: BTreeMap<(u32, u32), DescriptorBindingSpec> = BTreeMap::new();
+    let mut bindings_map: BTreeMap<(u32, u32), (DescriptorBindingSpec, bool)> = BTreeMap::new();
     let mut push_constant_bytes = 0u32;
 
     for entry in entries {
@@ -168,7 +171,8 @@ pub fn build_pipeline_layout_desc(
                 BindingCount::Unbounded => 1,
             };
             let key = (binding.set, binding.binding);
-            if let Some(existing) = bindings_map.get_mut(&key) {
+            let explicit_component = entry.image_component_types.get(&key).copied();
+            if let Some((existing, has_explicit)) = bindings_map.get_mut(&key) {
                 if existing.kind != kind || existing.count != count {
                     return Err(GfxError::PipelineFailed {
                         reason: PipelineErrorKind::IncompatibleBindings {
@@ -178,23 +182,31 @@ pub fn build_pipeline_layout_desc(
                     });
                 }
                 existing.stages |= stage_mask;
+                if !*has_explicit && let Some(comp) = explicit_component {
+                    existing.image_component_type = comp;
+                    *has_explicit = true;
+                }
             } else {
                 bindings_map.extend([(
                     key,
-                    DescriptorBindingSpec {
-                        set: binding.set,
-                        binding: binding.binding,
-                        kind,
-                        count,
-                        stages: stage_mask,
-                    },
+                    (
+                        DescriptorBindingSpec {
+                            set: binding.set,
+                            binding: binding.binding,
+                            kind,
+                            count,
+                            stages: stage_mask,
+                            image_component_type: explicit_component.unwrap_or_default(),
+                        },
+                        explicit_component.is_some(),
+                    ),
                 )]);
             }
         }
     }
 
     Ok(PipelineLayoutDesc {
-        bindings: bindings_map.into_values().collect(),
+        bindings: bindings_map.into_values().map(|(spec, _)| spec).collect(),
         push_constant_bytes,
     })
 }

@@ -39,10 +39,11 @@ pub use error::{
 };
 pub use gpl::{
     CompiledShaderStage, DescriptorBindingKind, DescriptorBindingSpec, FrameOptimizationReport,
-    FramePaceSample, PipelineCacheStats, PipelineHandle, PipelineLayoutDesc, PipelineLayoutHandle,
-    PipelineLibraryHandle, PipelineLibraryPart, PipelineLinkMode, PipelineResolver,
-    PipelineResolverConfig, PipelineResolverFactory, PipelineResolverFactoryConsumer,
-    PipelineResolverFactoryConsumerSlot, PipelineTier, ResolvedPipeline, StageBytecodeRef,
+    FramePaceSample, ImageComponentType, PipelineCacheStats, PipelineHandle, PipelineLayoutDesc,
+    PipelineLayoutHandle, PipelineLibraryHandle, PipelineLibraryPart, PipelineLinkMode,
+    PipelineResolver, PipelineResolverConfig, PipelineResolverFactory,
+    PipelineResolverFactoryConsumer, PipelineResolverFactoryConsumerSlot, PipelineTier,
+    ResolvedPipeline, StageBytecodeRef,
 };
 pub use hud::{
     HudActivityState, HudMissingApiEntry, HudOverlayConsumer, HudOverlayConsumerSlot,

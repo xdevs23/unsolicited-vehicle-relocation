@@ -2,6 +2,7 @@
 
 use rspirv::dr::{Builder, Operand};
 use spirv::{BuiltIn, Decoration, Dim, ImageFormat, StorageClass, Word};
+use uvr_gfx_core::ImageComponentType;
 use uvr_shader_core::{
     BuiltInKind, EmissionErrorKind, ImageDim, InterpolationMode, IrModule, IrType, ResourceBinding,
     ResourceKind, ScalarType, ShaderError, ShaderStage,
@@ -159,6 +160,14 @@ fn declare_samplers(
     Ok(())
 }
 
+const fn scalar_to_image_component_type(scalar: ScalarType) -> ImageComponentType {
+    match scalar {
+        ScalarType::U32 => ImageComponentType::Uint,
+        ScalarType::I32 => ImageComponentType::Sint,
+        _ => ImageComponentType::Float,
+    }
+}
+
 const fn storage_image_format(scalar: ScalarType) -> ImageFormat {
     match scalar {
         ScalarType::I32 => ImageFormat::Rgba32i,
@@ -283,6 +292,10 @@ pub fn declare_images_and_samplers(
             });
         };
         let tvar = declare_sampled_texture(builder, types, binding, tex, &mut res.interface_vars);
+        res.image_component_types.extend([(
+            (binding.set, binding.binding),
+            scalar_to_image_component_type(tvar.sampled_scalar),
+        )]);
         res.sampled_textures.extend([(idx, tvar)]);
     }
 
@@ -305,6 +318,10 @@ pub fn declare_images_and_samplers(
             formatless,
             &mut res.interface_vars,
         );
+        res.image_component_types.extend([(
+            (binding.set, binding.binding),
+            scalar_to_image_component_type(tvar.sampled_scalar),
+        )]);
         res.storage_textures.extend([(idx, tvar)]);
     }
 
@@ -316,6 +333,10 @@ pub fn declare_images_and_samplers(
             Some(binding) if binding.kind == ResourceKind::SampledTexture => {
                 let tvar =
                     declare_sampled_texture(builder, types, binding, tex, &mut res.interface_vars);
+                res.image_component_types.extend([(
+                    (binding.set, binding.binding),
+                    scalar_to_image_component_type(tvar.sampled_scalar),
+                )]);
                 res.sampled_textures.extend([(idx, tvar)]);
             }
             Some(binding) => {
@@ -327,6 +348,10 @@ pub fn declare_images_and_samplers(
                     formatless,
                     &mut res.interface_vars,
                 );
+                res.image_component_types.extend([(
+                    (binding.set, binding.binding),
+                    scalar_to_image_component_type(tvar.sampled_scalar),
+                )]);
                 res.storage_textures.extend([(idx, tvar)]);
             }
             None => {
