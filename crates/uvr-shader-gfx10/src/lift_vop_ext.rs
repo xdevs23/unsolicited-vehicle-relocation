@@ -93,12 +93,12 @@ pub fn eval_vopc_class(
         ),
     };
     let bits = ctx.ensure_scalar(block, val, int_sc);
-    let zero_i = ctx.ssa.emit_const(block, int_sc, 0);
-    let sh_sign = ctx.ssa.emit_const(block, int_sc, sign_shift);
-    let sh_exp = ctx.ssa.emit_const(block, int_sc, exp_shift);
-    let c_exp_max = ctx.ssa.emit_const(block, int_sc, exp_max);
-    let c_mant_mask = ctx.ssa.emit_const(block, int_sc, mant_mask);
-    let c_qnan = ctx.ssa.emit_const(block, int_sc, qnan_bit);
+    let zero_i = ctx.ssa.emit_const(int_sc, 0);
+    let sh_sign = ctx.ssa.emit_const(int_sc, sign_shift);
+    let sh_exp = ctx.ssa.emit_const(int_sc, exp_shift);
+    let c_exp_max = ctx.ssa.emit_const(int_sc, exp_max);
+    let c_mant_mask = ctx.ssa.emit_const(int_sc, mant_mask);
+    let c_qnan = ctx.ssa.emit_const(int_sc, qnan_bit);
 
     let sign_bits = emit_bin(ctx, block, int_sc, BinaryOp::ShrLogical, bits, sh_sign);
     let sign = emit_cmp(ctx, block, ComparePredicate::Ne, sign_bits, zero_i);
@@ -112,16 +112,16 @@ pub fn eval_vopc_class(
     let qnan_bits = emit_bin(ctx, block, int_sc, BinaryOp::BitAnd, mant, c_qnan);
     let is_qnan = emit_cmp(ctx, block, ComparePredicate::Ne, qnan_bits, zero_i);
 
-    let c0 = ctx.ssa.emit_const(block, ScalarType::U32, 0);
-    let c1 = ctx.ssa.emit_const(block, ScalarType::U32, 1);
-    let c2 = ctx.ssa.emit_const(block, ScalarType::U32, 2);
-    let c3 = ctx.ssa.emit_const(block, ScalarType::U32, 3);
-    let c4 = ctx.ssa.emit_const(block, ScalarType::U32, 4);
-    let c5 = ctx.ssa.emit_const(block, ScalarType::U32, 5);
-    let c6 = ctx.ssa.emit_const(block, ScalarType::U32, 6);
-    let c7 = ctx.ssa.emit_const(block, ScalarType::U32, 7);
-    let c8 = ctx.ssa.emit_const(block, ScalarType::U32, 8);
-    let c9 = ctx.ssa.emit_const(block, ScalarType::U32, 9);
+    let c0 = ctx.ssa.emit_const(ScalarType::U32, 0);
+    let c1 = ctx.ssa.emit_const(ScalarType::U32, 1);
+    let c2 = ctx.ssa.emit_const(ScalarType::U32, 2);
+    let c3 = ctx.ssa.emit_const(ScalarType::U32, 3);
+    let c4 = ctx.ssa.emit_const(ScalarType::U32, 4);
+    let c5 = ctx.ssa.emit_const(ScalarType::U32, 5);
+    let c6 = ctx.ssa.emit_const(ScalarType::U32, 6);
+    let c7 = ctx.ssa.emit_const(ScalarType::U32, 7);
+    let c8 = ctx.ssa.emit_const(ScalarType::U32, 8);
+    let c9 = ctx.ssa.emit_const(ScalarType::U32, 9);
 
     let nan_idx = emit_sel(ctx, block, ScalarType::U32, is_qnan, c1, c0);
     let inf_idx = emit_sel(ctx, block, ScalarType::U32, sign, c2, c9);
@@ -161,10 +161,8 @@ fn lift_vop_ffbh_i32(ctx: &mut LiftContext<'_>, block: BlockId, args: &VopArgs) 
             value: v,
         },
     );
-    let neg1 = ctx
-        .ssa
-        .emit_const(block, ScalarType::I32, u64::from(u32::MAX));
-    let c31 = ctx.ssa.emit_const(block, ScalarType::I32, 31);
+    let neg1 = ctx.ssa.emit_const(ScalarType::I32, u64::from(u32::MAX));
+    let c31 = ctx.ssa.emit_const(ScalarType::I32, 31);
     let is_none = emit_cmp(ctx, block, ComparePredicate::Eq, msb, neg1);
     let dist = emit_bin(ctx, block, ScalarType::I32, BinaryOp::Sub, c31, msb);
     let res = emit_sel(ctx, block, ScalarType::I32, is_none, neg1, dist);
@@ -205,7 +203,7 @@ fn lift_vop_movrel(ctx: &mut LiftContext<'_>, block: BlockId, args: &VopArgs) {
         let mut acc = this.ssa.read_reg(RegKey::Vgpr(base), block);
         for reg in base.saturating_add(1)..=limit {
             let delta = u64::from(reg - base);
-            let idx_c = this.ssa.emit_const(block, ScalarType::U32, delta);
+            let idx_c = this.ssa.emit_const(ScalarType::U32, delta);
             let eq = emit_cmp(this, block, ComparePredicate::Eq, m0, idx_c);
             let cand = this.ssa.read_reg(RegKey::Vgpr(reg), block);
             acc = emit_sel(this, block, ScalarType::U32, eq, cand, acc);
@@ -217,7 +215,7 @@ fn lift_vop_movrel(ctx: &mut LiftContext<'_>, block: BlockId, args: &VopArgs) {
         let limit = this.max_vgpr.max(base.saturating_add(3));
         for reg in base..=limit {
             let delta = u64::from(reg - base);
-            let idx_c = this.ssa.emit_const(block, ScalarType::U32, delta);
+            let idx_c = this.ssa.emit_const(ScalarType::U32, delta);
             let eq = emit_cmp(this, block, ComparePredicate::Eq, m0, idx_c);
             let old = this.ssa.read_reg(RegKey::Vgpr(reg), block);
             let merged = emit_sel(this, block, ScalarType::U32, eq, val, old);
@@ -248,21 +246,12 @@ fn lift_vop_mbcnt(ctx: &mut LiftContext<'_>, block: BlockId, args: &VopArgs, is_
         args.src1.unwrap_or(SrcOperand::InlineInt(0)),
         ScalarType::U32,
     );
-    let lane = ctx.ssa.emit(
-        block,
-        IrType::Scalar(ScalarType::U32),
-        IrOp::Subgroup {
-            op: SubgroupOp::LaneId,
-            args: Vec::new(),
-        },
-    );
-    let c0 = ctx.ssa.emit_const(block, ScalarType::U32, 0);
-    let c1 = ctx.ssa.emit_const(block, ScalarType::U32, 1);
-    let c31 = ctx.ssa.emit_const(block, ScalarType::U32, 31);
-    let c32 = ctx.ssa.emit_const(block, ScalarType::U32, 32);
-    let all_ones = ctx
-        .ssa
-        .emit_const(block, ScalarType::U32, u64::from(u32::MAX));
+    let lane = ctx.emit_lane_id();
+    let c0 = ctx.ssa.emit_const(ScalarType::U32, 0);
+    let c1 = ctx.ssa.emit_const(ScalarType::U32, 1);
+    let c31 = ctx.ssa.emit_const(ScalarType::U32, 31);
+    let c32 = ctx.ssa.emit_const(ScalarType::U32, 32);
+    let all_ones = ctx.ssa.emit_const(ScalarType::U32, u64::from(u32::MAX));
     let upper_half = emit_cmp(ctx, block, ComparePredicate::Ge, lane, c32);
     let shift = emit_bin(ctx, block, ScalarType::U32, BinaryOp::BitAnd, lane, c31);
     let one_sh = emit_bin(ctx, block, ScalarType::U32, BinaryOp::Shl, c1, shift);
@@ -297,22 +286,13 @@ fn lift_vop_permlane(ctx: &mut LiftContext<'_>, block: BlockId, args: &VopArgs, 
         args.src2.unwrap_or(SrcOperand::InlineInt(0)),
         ScalarType::U32,
     );
-    let lane = ctx.ssa.emit(
-        block,
-        IrType::Scalar(ScalarType::U32),
-        IrOp::Subgroup {
-            op: SubgroupOp::LaneId,
-            args: Vec::new(),
-        },
-    );
-    let c2 = ctx.ssa.emit_const(block, ScalarType::U32, 2);
-    let c7 = ctx.ssa.emit_const(block, ScalarType::U32, 7);
-    let c8 = ctx.ssa.emit_const(block, ScalarType::U32, 8);
-    let c15 = ctx.ssa.emit_const(block, ScalarType::U32, 15);
-    let c16 = ctx.ssa.emit_const(block, ScalarType::U32, 16);
-    let row_mask = ctx
-        .ssa
-        .emit_const(block, ScalarType::U32, u64::from(!15u32));
+    let lane = ctx.emit_lane_id();
+    let c2 = ctx.ssa.emit_const(ScalarType::U32, 2);
+    let c7 = ctx.ssa.emit_const(ScalarType::U32, 7);
+    let c8 = ctx.ssa.emit_const(ScalarType::U32, 8);
+    let c15 = ctx.ssa.emit_const(ScalarType::U32, 15);
+    let c16 = ctx.ssa.emit_const(ScalarType::U32, 16);
+    let row_mask = ctx.ssa.emit_const(ScalarType::U32, u64::from(!15u32));
 
     let row_lane = emit_bin(ctx, block, ScalarType::U32, BinaryOp::BitAnd, lane, c15);
     let lo_half = emit_cmp(ctx, block, ComparePredicate::Lt, row_lane, c8);
@@ -414,11 +394,9 @@ pub fn lift_vop_ext(ctx: &mut LiftContext<'_>, block: BlockId, args: &VopArgs) -
                 args.src1.unwrap_or(SrcOperand::InlineInt(0)),
                 ScalarType::U32,
             );
-            let lane_mask = ctx.ssa.emit_const(
-                block,
-                ScalarType::U32,
-                u64::from(ctx.ssa.wave_size().lanes() - 1),
-            );
+            let lane_mask = ctx
+                .ssa
+                .emit_const(ScalarType::U32, u64::from(ctx.ssa.wave_size().lanes() - 1));
             let target_lane = emit_bin(
                 ctx,
                 block,
@@ -427,14 +405,7 @@ pub fn lift_vop_ext(ctx: &mut LiftContext<'_>, block: BlockId, args: &VopArgs) -
                 lane_raw,
                 lane_mask,
             );
-            let my_lane = ctx.ssa.emit(
-                block,
-                IrType::Scalar(ScalarType::U32),
-                IrOp::Subgroup {
-                    op: SubgroupOp::LaneId,
-                    args: Vec::new(),
-                },
-            );
+            let my_lane = ctx.emit_lane_id();
             let is_target = emit_cmp(ctx, block, ComparePredicate::Eq, my_lane, target_lane);
             let old = ctx.ssa.read_reg(RegKey::Vgpr(args.vdst), block);
             let next = emit_sel(ctx, block, ScalarType::U32, is_target, val, old);

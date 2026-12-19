@@ -91,7 +91,7 @@ fn lift_vopc(
         }
         VopcKind::ConstBool { value, writes_exec } => {
             let bits = if value { ctx.ssa.full_exec_bits() } else { 0 };
-            let raw = ctx.ssa.emit_const(block, mask_scalar, bits);
+            let raw = ctx.ssa.emit_const(mask_scalar, bits);
             (ctx.mask_ballot_with_exec(block, raw), writes_exec)
         }
         VopcKind::Class {
@@ -219,7 +219,7 @@ fn lift_vop_mul24(ctx: &mut LiftContext<'_>, block: BlockId, args: &VopArgs) -> 
             let s1 = args.src1.unwrap_or(SrcOperand::Null);
             let a = ctx.eval_src(block, args.src0, ScalarType::U32);
             let b = ctx.eval_src(block, s1, ScalarType::U32);
-            let mask24 = ctx.ssa.emit_const(block, ScalarType::U32, 0x00FF_FFFF);
+            let mask24 = ctx.ssa.emit_const(ScalarType::U32, 0x00FF_FFFF);
             let ma = ctx.ssa.emit(
                 block,
                 u32_ty,
@@ -255,7 +255,7 @@ fn lift_vop_mul24(ctx: &mut LiftContext<'_>, block: BlockId, args: &VopArgs) -> 
             let s1 = args.src1.unwrap_or(SrcOperand::Null);
             let a = ctx.eval_src(block, args.src0, ScalarType::I32);
             let b = ctx.eval_src(block, s1, ScalarType::I32);
-            let sh8 = ctx.ssa.emit_const(block, ScalarType::I32, 8);
+            let sh8 = ctx.ssa.emit_const(ScalarType::I32, 8);
             let a_sh = ctx.ssa.emit(
                 block,
                 i32_ty,
@@ -322,7 +322,7 @@ fn lift_vop_unary(
             ScalarType::F16 => 0x4648,
             _ => u64::from(TAU.to_bits()),
         };
-        let tau = ctx.ssa.emit_const(block, scalar, tau_bits);
+        let tau = ctx.ssa.emit_const(scalar, tau_bits);
         val = ctx.ssa.emit(
             block,
             IrType::Scalar(scalar),
@@ -367,7 +367,7 @@ fn lift_vop_binary(
         bop,
         BinaryOp::Shl | BinaryOp::ShrLogical | BinaryOp::ShrArith
     ) {
-        let mask = ctx.ssa.emit_const(block, scalar, 0x1F);
+        let mask = ctx.ssa.emit_const(scalar, 0x1F);
         rhs = ctx.ssa.emit(
             block,
             IrType::Scalar(scalar),

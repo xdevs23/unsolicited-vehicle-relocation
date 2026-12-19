@@ -21,6 +21,23 @@ fn lift_with_registered(container: &DecodedContainer) -> uvr_shader_core::IrModu
     }
 }
 
+fn plain_contract(
+    user_sgpr_count: u8,
+    input_vgpr_count: u8,
+    wave_size: WaveSize,
+    workgroup_size: [u32; 3],
+) -> RegisterContract {
+    RegisterContract {
+        user_sgpr_count,
+        input_vgpr_count,
+        wave_size,
+        workgroup_size,
+        interpolants: Vec::new(),
+        vertex_inputs: Vec::new(),
+        fragment_attr_locations: Vec::new(),
+    }
+}
+
 #[test]
 fn lifts_llvm_assembled_vertex_shader_with_smem_pos0_and_param0_exports() {
     let bytecode: &[u8] = &[
@@ -39,15 +56,7 @@ fn lifts_llvm_assembled_vertex_shader_with_smem_pos0_and_param0_exports() {
             kind: ResourceKind::UniformBuffer,
             count: BindingCount::Fixed(1),
         }],
-        register_contract: RegisterContract {
-            user_sgpr_count: 8,
-            input_vgpr_count: 2,
-            wave_size: WaveSize::Wave32,
-            workgroup_size: [1, 1, 1],
-            interpolants: Vec::new(),
-            vertex_inputs: Vec::new(),
-            fragment_attr_locations: Vec::new(),
-        },
+        register_contract: plain_contract(8, 2, WaveSize::Wave32, [1, 1, 1]),
         content_digest: [0u8; 32],
     };
 
@@ -220,15 +229,7 @@ fn lifts_llvm_compute_shader_with_predicated_stores_loop_merge_ordering_and_unif
                 kind: ResourceKind::StorageBuffer,
                 count: BindingCount::Fixed(1),
             }],
-            register_contract: RegisterContract {
-                user_sgpr_count: 4,
-                input_vgpr_count: 1,
-                wave_size,
-                workgroup_size: [64, 1, 1],
-                interpolants: Vec::new(),
-                vertex_inputs: Vec::new(),
-                fragment_attr_locations: Vec::new(),
-            },
+            register_contract: plain_contract(4, 1, wave_size, [64, 1, 1]),
             content_digest: [2u8; 32],
         };
 
@@ -303,26 +304,25 @@ fn lifts_llvm_compute_shader_with_predicated_stores_loop_merge_ordering_and_unif
 
 #[test]
 fn lifts_clz_carry_mul24_and_64bit_scalar_pair_ops_in_wave32() {
-    let bytecode: &[u8] = &[
-        0x01, 0x73, 0x04, 0x7e, 0x05, 0x15, 0x84, 0xbe, 0x02, 0x04, 0x0f, 0xd7, 0x01, 0x07, 0x02,
-        0x00, 0x01, 0x07, 0x04, 0x50, 0x01, 0x07, 0x04, 0x16, 0x01, 0x07, 0x04, 0x12, 0x06, 0x04,
-        0x84, 0xbe, 0x06, 0x08, 0x84, 0x87, 0x00, 0x00, 0x81, 0xbf,
+    let mut bytecode = vec![
+        0x01, 0x73, 0x04, 0x7e, 0x05, 0x15, 0x82, 0xbe, 0x03, 0x04, 0x0f, 0xd7, 0x01, 0x07, 0x02,
+        0x00, 0x04, 0x02, 0x12, 0x7e, 0x01, 0x07, 0x08, 0x50, 0x01, 0x07, 0x0a, 0x16, 0x01, 0x07,
+        0x0c, 0x12, 0x06, 0x04, 0x84, 0xbe, 0x06, 0x08, 0x84, 0x87, 0x02, 0x02, 0x0e, 0x7e, 0x04,
+        0x02, 0x10, 0x7e,
     ];
+    for reg in 2u8..=9 {
+        let store = crate::tests_exec_waterfall::mubuf_store_dword(reg, u16::from(reg - 2) * 4);
+        bytecode.extend_from_slice(&store[0].to_le_bytes());
+        bytecode.extend_from_slice(&store[1].to_le_bytes());
+    }
+    bytecode.extend_from_slice(&[0x00, 0x00, 0x81, 0xbf]);
 
     let container = DecodedContainer {
         stage: ShaderStage::Compute,
         hw_stage: ShaderStage::Compute,
-        bytecode: bytecode.to_vec(),
+        bytecode,
         bindings: Vec::new(),
-        register_contract: RegisterContract {
-            user_sgpr_count: 10,
-            input_vgpr_count: 4,
-            wave_size: WaveSize::Wave32,
-            workgroup_size: [32, 1, 1],
-            interpolants: Vec::new(),
-            vertex_inputs: Vec::new(),
-            fragment_attr_locations: Vec::new(),
-        },
+        register_contract: plain_contract(10, 4, WaveSize::Wave32, [32, 1, 1]),
         content_digest: [3u8; 32],
     };
 
@@ -373,15 +373,7 @@ fn exp_vm_with_modified_exec_demotes_inactive_lanes_for_null_and_mrt0() {
         hw_stage: ShaderStage::Fragment,
         bytecode,
         bindings: Vec::new(),
-        register_contract: RegisterContract {
-            user_sgpr_count: 4,
-            input_vgpr_count: 4,
-            wave_size: WaveSize::Wave32,
-            workgroup_size: [1, 1, 1],
-            interpolants: Vec::new(),
-            vertex_inputs: Vec::new(),
-            fragment_attr_locations: Vec::new(),
-        },
+        register_contract: plain_contract(4, 4, WaveSize::Wave32, [1, 1, 1]),
         content_digest: [digest; 32],
     };
 
@@ -459,7 +451,10 @@ fn exp_vm_with_modified_exec_demotes_inactive_lanes_for_null_and_mrt0() {
 
 #[test]
 fn remaps_fragment_vintrp_attr_through_fragment_attr_locations() {
-    let bytecode = [0x01, 0x00, 0x09, 0xc8, 0x00, 0x00, 0x81, 0xbf];
+    let bytecode = [
+        0x01, 0x00, 0x09, 0xc8, 0x0f, 0x18, 0x00, 0xf8, 0x02, 0x02, 0x02, 0x02, 0x00, 0x00, 0x81,
+        0xbf,
+    ];
     let make_container = |fragment_attr_locations, interpolants| DecodedContainer {
         stage: ShaderStage::Fragment,
         hw_stage: ShaderStage::Fragment,

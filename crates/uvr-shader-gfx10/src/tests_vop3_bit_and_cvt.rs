@@ -4,7 +4,8 @@ use uvr_shader_core::WaveSize;
 
 use crate::opcodes::{
     SOP2_OP_BFM_B32, SOP2_OP_CSELECT_B32, SOPP_OP_ENDPGM, VOP_MOV_B32, VOP3_BFM_B32,
-    VOP3_CVT_PK_U8_F32, VOP3_LSHRREV_B16, VOP3_MIN3_F16, VOP3_XAD_U32,
+    VOP3_CVT_PK_U8_F32, VOP3_LSHRREV_B16, VOP3_MAX3_F16, VOP3_MED3_F16, VOP3_MIN3_F16,
+    VOP3_XAD_U32,
 };
 use crate::operand::SRC_LITERAL;
 use crate::tests_exec_waterfall::{lift_compute, mubuf_store_dword, sop2, sopp, vop1};
@@ -264,4 +265,143 @@ fn lifts_v_lshrrev_b16_with_opsel_and_half_preservation() {
     let stores = eval_module(&lift_compute(&words, WaveSize::Wave32));
     assert_eq!(as_u32(stored(&stores, 0)), 0x1234_0F0A);
     assert_eq!(as_u32(stored(&stores, 4)), ((0x8420 >> 2) << 16) | 0xEF01);
+}
+
+#[test]
+fn lifts_v_max3_f16_with_opsel_modifiers_inline_floats_and_half_preservation() {
+    let quarter = u32::from(f32_to_f16(0.25));
+    let neg_four = u32::from(f32_to_f16(-4.0));
+    let half_pos = u32::from(f32_to_f16(0.5));
+    let two_pos = u32::from(f32_to_f16(2.0));
+
+    let mut words = Vec::new();
+    words.extend_from_slice(&vop1_mov_lit(0, (two_pos << 16) | quarter));
+    words.extend_from_slice(&vop1_mov_lit(1, (neg_four << 16) | half_pos));
+    words.extend_from_slice(&vop1_mov_lit(2, (half_pos << 16) | two_pos));
+    words.extend_from_slice(&vop1_mov_lit(3, 0xBEEF_CAFE));
+    words.extend_from_slice(&vop3_enc(
+        VOP3_MAX3_F16,
+        3,
+        [VGPR0, VGPR1, VGPR2],
+        Vop3EncMods {
+            opsel: 0b1110,
+            abs: 0b010,
+            neg: 0,
+            omod: 3,
+            clamp: false,
+        },
+    ));
+    words.extend_from_slice(&vop1_mov_lit(4, 0x1234_5678));
+    words.extend_from_slice(&vop3_enc(
+        VOP3_MAX3_F16,
+        4,
+        [SRC_INLINE_POS_HALF, VGPR0, VGPR1],
+        Vop3EncMods {
+            opsel: 0b0000,
+            abs: 0,
+            neg: 0b010,
+            omod: 1,
+            clamp: true,
+        },
+    ));
+    words.extend_from_slice(&mubuf_store_dword(3, 0));
+    words.extend_from_slice(&mubuf_store_dword(4, 4));
+    words.push(sopp(SOPP_OP_ENDPGM, 0));
+
+    let stores = eval_module(&lift_compute(&words, WaveSize::Wave32));
+    let expected_hi = u32::from(f32_to_f16(2.0));
+    let expected_lo = u32::from(f32_to_f16(1.0));
+    assert_eq!(as_u32(stored(&stores, 0)), (expected_hi << 16) | 0xCAFE);
+    assert_eq!(as_u32(stored(&stores, 4)), 0x1234_0000 | expected_lo);
+}
+
+#[test]
+fn lifts_v_med3_f16_across_orderings_with_opsel_modifiers_and_half_preservation() {
+    let vals = [-2.0f32, 0.25, 3.0];
+    let perms = [
+        [0, 1, 2],
+        [0, 2, 1],
+        [1, 0, 2],
+        [1, 2, 0],
+        [2, 0, 1],
+        [2, 1, 0],
+    ];
+    for [i, j, k] in perms {
+        let a = u32::from(f32_to_f16(vals[i]));
+        let b = u32::from(f32_to_f16(vals[j]));
+        let c = u32::from(f32_to_f16(vals[k]));
+        let mut words = Vec::new();
+        words.extend_from_slice(&vop1_mov_lit(0, (a << 16) | 0x7C00));
+        words.extend_from_slice(&vop1_mov_lit(1, (0x7C00 << 16) | b));
+        words.extend_from_slice(&vop1_mov_lit(2, (c << 16) | 0x7C00));
+        words.extend_from_slice(&vop1_mov_lit(3, 0xABCD_EF01));
+        words.extend_from_slice(&vop3_enc(
+            VOP3_MED3_F16,
+            3,
+            [VGPR0, VGPR1, VGPR2],
+            Vop3EncMods {
+                opsel: 0b0101,
+                abs: 0,
+                neg: 0,
+                omod: 0,
+                clamp: false,
+            },
+        ));
+        words.extend_from_slice(&mubuf_store_dword(3, 0));
+        words.push(sopp(SOPP_OP_ENDPGM, 0));
+        assert_eq!(
+            run_single_result(&words),
+            0xABCD_0000 | u32::from(f32_to_f16(0.25))
+        );
+    }
+
+    let neg_half = u32::from(f32_to_f16(-0.5));
+    let four = u32::from(f32_to_f16(4.0));
+    let quarter = u32::from(f32_to_f16(0.25));
+    let mut mod_words = Vec::new();
+    mod_words.extend_from_slice(&vop1_mov_lit(0, (neg_half << 16) | four));
+    mod_words.extend_from_slice(&vop1_mov_lit(1, (four << 16) | quarter));
+    mod_words.extend_from_slice(&vop1_mov_lit(2, (four << 16) | quarter));
+    mod_words.extend_from_slice(&vop1_mov_lit(3, 0x5555_AAAA));
+    mod_words.extend_from_slice(&vop3_enc(
+        VOP3_MED3_F16,
+        3,
+        [VGPR0, VGPR1, VGPR2],
+        Vop3EncMods {
+            opsel: 0b1101,
+            abs: 0b001,
+            neg: 0,
+            omod: 2,
+            clamp: true,
+        },
+    ));
+    mod_words.extend_from_slice(&mubuf_store_dword(3, 0));
+    mod_words.push(sopp(SOPP_OP_ENDPGM, 0));
+    assert_eq!(
+        run_single_result(&mod_words),
+        (u32::from(f32_to_f16(1.0)) << 16) | 0xAAAA
+    );
+}
+
+#[test]
+fn lifts_v_med3_f16_with_nan_in_each_source_position() {
+    let qnan = 0x7E00u32;
+    let one = u32::from(f32_to_f16(1.0));
+    let two = u32::from(f32_to_f16(2.0));
+    for [a, b, c] in [[qnan, one, two], [one, qnan, two], [one, two, qnan]] {
+        let mut words = Vec::new();
+        words.extend_from_slice(&vop1_mov_lit(0, a));
+        words.extend_from_slice(&vop1_mov_lit(1, b));
+        words.extend_from_slice(&vop1_mov_lit(2, c));
+        words.extend_from_slice(&vop1_mov_lit(3, 0xCAFE_0000));
+        words.extend_from_slice(&vop3_enc(
+            VOP3_MED3_F16,
+            3,
+            [VGPR0, VGPR1, VGPR2],
+            Vop3EncMods::default(),
+        ));
+        words.extend_from_slice(&mubuf_store_dword(3, 0));
+        words.push(sopp(SOPP_OP_ENDPGM, 0));
+        assert_eq!(run_single_result(&words), 0xCAFE_0000 | one);
+    }
 }

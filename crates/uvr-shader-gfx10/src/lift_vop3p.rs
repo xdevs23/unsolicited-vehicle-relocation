@@ -44,13 +44,13 @@ fn eval_fma_mix_src(
     };
     let val = if is_f16 {
         let raw = ctx.eval_src(block, src, ScalarType::U32);
-        let pair = ctx.ssa.emit(
+        let pair = ctx.emit_bitcast(
             block,
             IrType::Vector {
                 lanes: 2,
                 scalar: ScalarType::F16,
             },
-            IrOp::Bitcast { value: raw },
+            raw,
         );
         let half = ctx.ssa.emit(
             block,
@@ -104,7 +104,7 @@ fn lift_fma_mix(ctx: &mut LiftContext<'_>, block: BlockId, args: &Vop3pArgs) {
         lanes: 2,
         scalar: ScalarType::F16,
     };
-    let old_vec = ctx.ssa.emit(block, vec2_f16, IrOp::Bitcast { value: old });
+    let old_vec = ctx.emit_bitcast(block, vec2_f16, old);
     let lane = u32::from(args.op == VOP3P_FMA_MIXHI_F16);
     let updated = ctx.ssa.emit(
         block,
@@ -115,11 +115,7 @@ fn lift_fma_mix(ctx: &mut LiftContext<'_>, block: BlockId, args: &Vop3pArgs) {
             index: lane,
         },
     );
-    let packed = ctx.ssa.emit(
-        block,
-        IrType::Scalar(ScalarType::U32),
-        IrOp::Bitcast { value: updated },
-    );
+    let packed = ctx.emit_bitcast(block, IrType::Scalar(ScalarType::U32), updated);
     ctx.write_vgpr(block, args.vdst, packed);
 }
 
@@ -131,14 +127,14 @@ fn unpack_16_halves(
 ) -> (ValueId, ValueId) {
     if signed {
         let val = ctx.ensure_scalar(block, raw, ScalarType::I32);
-        let c16 = ctx.ssa.emit_const(block, ScalarType::I32, 16);
+        let c16 = ctx.ssa.emit_const(ScalarType::I32, 16);
         let lo_sh = emit_bin(ctx, block, ScalarType::I32, BinaryOp::Shl, val, c16);
         let lo = emit_bin(ctx, block, ScalarType::I32, BinaryOp::ShrArith, lo_sh, c16);
         let hi = emit_bin(ctx, block, ScalarType::I32, BinaryOp::ShrArith, val, c16);
         (lo, hi)
     } else {
-        let mask = ctx.ssa.emit_const(block, ScalarType::U32, 0xFFFF);
-        let c16 = ctx.ssa.emit_const(block, ScalarType::U32, 16);
+        let mask = ctx.ssa.emit_const(ScalarType::U32, 0xFFFF);
+        let c16 = ctx.ssa.emit_const(ScalarType::U32, 16);
         let lo = emit_bin(ctx, block, ScalarType::U32, BinaryOp::BitAnd, raw, mask);
         let hi = emit_bin(ctx, block, ScalarType::U32, BinaryOp::ShrLogical, raw, c16);
         (lo, hi)
@@ -177,12 +173,12 @@ fn lift_dot2_int(ctx: &mut LiftContext<'_>, block: BlockId, args: &Vop3pArgs, si
         let clamped = if signed {
             let min_bits = u64::from_ne_bytes(i64::from(i32::MIN).to_ne_bytes());
             let max_bits = u64::from_ne_bytes(i64::from(i32::MAX).to_ne_bytes());
-            let lo = ctx.ssa.emit_const(block, wide, min_bits);
-            let hi = ctx.ssa.emit_const(block, wide, max_bits);
+            let lo = ctx.ssa.emit_const(wide, min_bits);
+            let hi = ctx.ssa.emit_const(wide, max_bits);
             let above_lo = emit_bin(ctx, block, wide, BinaryOp::Max, total, lo);
             emit_bin(ctx, block, wide, BinaryOp::Min, above_lo, hi)
         } else {
-            let hi = ctx.ssa.emit_const(block, wide, u64::from(u32::MAX));
+            let hi = ctx.ssa.emit_const(wide, u64::from(u32::MAX));
             emit_bin(ctx, block, wide, BinaryOp::Min, total, hi)
         };
         ctx.ssa
@@ -219,9 +215,9 @@ pub fn lift_vop3p(
             lanes: 2,
             scalar: ScalarType::F16,
         };
-        let a = ctx.ssa.emit(block, ty, IrOp::Bitcast { value: raw0 });
-        let b = ctx.ssa.emit(block, ty, IrOp::Bitcast { value: raw1 });
-        let c = ctx.ssa.emit(block, ty, IrOp::Bitcast { value: raw2 });
+        let a = ctx.emit_bitcast(block, ty, raw0);
+        let b = ctx.emit_bitcast(block, ty, raw1);
+        let c = ctx.emit_bitcast(block, ty, raw2);
         let mut res = ctx.ssa.emit(block, ty, IrOp::Fma { a, b, c });
         if args.clamp {
             res = ctx.ssa.emit(
@@ -257,8 +253,8 @@ pub fn lift_vop3p(
         }
     };
     let ty = IrType::Vector { lanes: 2, scalar };
-    let a = ctx.ssa.emit(block, ty, IrOp::Bitcast { value: raw0 });
-    let b = ctx.ssa.emit(block, ty, IrOp::Bitcast { value: raw1 });
+    let a = ctx.emit_bitcast(block, ty, raw0);
+    let b = ctx.emit_bitcast(block, ty, raw1);
     let mut res = ctx.ssa.emit(
         block,
         ty,
@@ -306,11 +302,7 @@ pub fn lift_vop_cvt_pkrtz(ctx: &mut LiftContext<'_>, block: BlockId, args: &VopA
             elements: vec![lo_f16, hi_f16],
         },
     );
-    let packed = ctx.ssa.emit(
-        block,
-        IrType::Scalar(ScalarType::U32),
-        IrOp::Bitcast { value: vec2 },
-    );
+    let packed = ctx.emit_bitcast(block, IrType::Scalar(ScalarType::U32), vec2);
     ctx.write_vgpr(block, args.vdst, packed);
 }
 
@@ -321,7 +313,7 @@ pub fn lift_vop_cvt_ubyte(ctx: &mut LiftContext<'_>, block: BlockId, args: &VopA
     let shifted = if byte_idx == 0 {
         raw
     } else {
-        let shift = ctx.ssa.emit_const(block, ScalarType::U32, byte_idx * 8);
+        let shift = ctx.ssa.emit_const(ScalarType::U32, byte_idx * 8);
         ctx.ssa.emit(
             block,
             u32_ty,
@@ -332,7 +324,7 @@ pub fn lift_vop_cvt_ubyte(ctx: &mut LiftContext<'_>, block: BlockId, args: &VopA
             },
         )
     };
-    let mask = ctx.ssa.emit_const(block, ScalarType::U32, 0xFF);
+    let mask = ctx.ssa.emit_const(ScalarType::U32, 0xFF);
     let byte_val = ctx.ssa.emit(
         block,
         u32_ty,
@@ -365,7 +357,7 @@ fn perm_sign_byte(
     c0: ValueId,
     c_ff: ValueId,
 ) -> ValueId {
-    let mask = ctx.ssa.emit_const(block, ScalarType::U32, bit_mask);
+    let mask = ctx.ssa.emit_const(ScalarType::U32, bit_mask);
     let masked = emit_bin(ctx, block, ScalarType::U32, BinaryOp::BitAnd, word, mask);
     let nz = emit_cmp(ctx, block, ComparePredicate::Ne, masked, c0);
     emit_sel(ctx, block, ScalarType::U32, nz, c_ff, c0)
@@ -386,13 +378,13 @@ pub fn lift_vop_perm(
     let src0 = ctx.eval_src(block, args.src0, ScalarType::U32);
     let src1 = ctx.eval_src(block, src1_op, ScalarType::U32);
     let src2 = ctx.eval_src(block, src2_op, ScalarType::U32);
-    let c0 = ctx.ssa.emit_const(block, ScalarType::U32, 0);
-    let c3 = ctx.ssa.emit_const(block, ScalarType::U32, 3);
-    let c4 = ctx.ssa.emit_const(block, ScalarType::U32, 4);
-    let c8 = ctx.ssa.emit_const(block, ScalarType::U32, 8);
-    let c10 = ctx.ssa.emit_const(block, ScalarType::U32, 10);
-    let c12 = ctx.ssa.emit_const(block, ScalarType::U32, 12);
-    let c_ff = ctx.ssa.emit_const(block, ScalarType::U32, 0xFF);
+    let c0 = ctx.ssa.emit_const(ScalarType::U32, 0);
+    let c3 = ctx.ssa.emit_const(ScalarType::U32, 3);
+    let c4 = ctx.ssa.emit_const(ScalarType::U32, 4);
+    let c8 = ctx.ssa.emit_const(ScalarType::U32, 8);
+    let c10 = ctx.ssa.emit_const(ScalarType::U32, 10);
+    let c12 = ctx.ssa.emit_const(ScalarType::U32, 12);
+    let c_ff = ctx.ssa.emit_const(ScalarType::U32, 0xFF);
     let s8 = perm_sign_byte(ctx, block, src1, 0x0000_8000, c0, c_ff);
     let s9 = perm_sign_byte(ctx, block, src1, 0x8000_0000, c0, c_ff);
     let s10 = perm_sign_byte(ctx, block, src0, 0x0000_8000, c0, c_ff);
@@ -403,7 +395,7 @@ pub fn lift_vop_perm(
         let sel_shifted = if byte_idx == 0 {
             src2
         } else {
-            let sh = ctx.ssa.emit_const(block, ScalarType::U32, byte_idx * 8);
+            let sh = ctx.ssa.emit_const(ScalarType::U32, byte_idx * 8);
             emit_bin(ctx, block, ScalarType::U32, BinaryOp::ShrLogical, src2, sh)
         };
         let sel = emit_bin(
@@ -444,7 +436,7 @@ pub fn lift_vop_perm(
         let placed = if byte_idx == 0 {
             picked
         } else {
-            let sh = ctx.ssa.emit_const(block, ScalarType::U32, byte_idx * 8);
+            let sh = ctx.ssa.emit_const(ScalarType::U32, byte_idx * 8);
             emit_bin(ctx, block, ScalarType::U32, BinaryOp::Shl, picked, sh)
         };
         acc = if byte_idx == 0 {

@@ -88,7 +88,7 @@ pub fn emit_scc_nonzero(
     val: ValueId,
     scalar: ScalarType,
 ) {
-    let zero = ctx.ssa.emit_const(block, scalar, 0);
+    let zero = ctx.ssa.emit_const(scalar, 0);
     let nz = emit_cmp(ctx, block, ComparePredicate::Ne, val, zero);
     ctx.ssa.write_reg(RegKey::Scc, block, nz);
 }
@@ -110,7 +110,7 @@ pub fn emit_scc_signed_add_overflow(
         lhs_diff,
         rhs_diff,
     );
-    let zero = ctx.ssa.emit_const(block, ScalarType::I32, 0);
+    let zero = ctx.ssa.emit_const(ScalarType::I32, 0);
     let overflow = emit_cmp(ctx, block, ComparePredicate::Lt, overflow_bits, zero);
     ctx.ssa.write_reg(RegKey::Scc, block, overflow);
 }
@@ -132,7 +132,7 @@ pub fn emit_scc_signed_sub_overflow(
         operand_diff,
         result_diff,
     );
-    let zero = ctx.ssa.emit_const(block, ScalarType::I32, 0);
+    let zero = ctx.ssa.emit_const(ScalarType::I32, 0);
     let overflow = emit_cmp(ctx, block, ComparePredicate::Lt, overflow_bits, zero);
     ctx.ssa.write_reg(RegKey::Scc, block, overflow);
 }
@@ -270,7 +270,7 @@ fn lift_sop1_bcnt(
                 ScalarWidth::Bits64 => 64,
                 ScalarWidth::Bits32 => 32,
             };
-            let total = ctx.ssa.emit_const(block, ScalarType::U32, bits);
+            let total = ctx.ssa.emit_const(ScalarType::U32, bits);
             emit_bin(ctx, block, ScalarType::U32, BinaryOp::Sub, total, ones)
         }
         BitCountTarget::Ones => ones,
@@ -293,7 +293,7 @@ fn lift_sop1_bitset(
     };
     let ty = IrType::Scalar(scalar);
     let bit_raw = ctx.eval_src(block, src0, ScalarType::U32);
-    let mask_const = ctx.ssa.emit_const(block, ScalarType::U32, mask_bits);
+    let mask_const = ctx.ssa.emit_const(ScalarType::U32, mask_bits);
     let shift32 = emit_bin(
         ctx,
         block,
@@ -306,7 +306,7 @@ fn lift_sop1_bitset(
         ScalarWidth::Bits64 => ctx.ssa.emit(block, ty, IrOp::Convert { value: shift32 }),
         ScalarWidth::Bits32 => shift32,
     };
-    let one = ctx.ssa.emit_const(block, scalar, 1);
+    let one = ctx.ssa.emit_const(scalar, 1);
     let bit = emit_bin(ctx, block, scalar, BinaryOp::Shl, one, shift);
     let old = ctx.eval_src(block, sdst_to_src(sdst), scalar);
     let res = match action {
@@ -335,11 +335,9 @@ fn lift_sop1_find_bit64(
     let (first, second) = if hi_first { (hi, lo) } else { (lo, hi) };
     let first_idx = emit_unary(ctx, block, ScalarType::U32, uop, first);
     let second_idx = emit_unary(ctx, block, ScalarType::U32, uop, second);
-    let zero = ctx.ssa.emit_const(block, ScalarType::U32, 0);
-    let c32 = ctx.ssa.emit_const(block, ScalarType::U32, 32);
-    let neg1 = ctx
-        .ssa
-        .emit_const(block, ScalarType::U32, u64::from(u32::MAX));
+    let zero = ctx.ssa.emit_const(ScalarType::U32, 0);
+    let c32 = ctx.ssa.emit_const(ScalarType::U32, 32);
+    let neg1 = ctx.ssa.emit_const(ScalarType::U32, u64::from(u32::MAX));
     let first_nz = emit_cmp(ctx, block, ComparePredicate::Ne, first, zero);
     let second_nz = emit_cmp(ctx, block, ComparePredicate::Ne, second, zero);
     let second_shifted = emit_bin(ctx, block, ScalarType::U32, BinaryOp::Add, second_idx, c32);
@@ -446,7 +444,7 @@ pub fn lift_sop1(
         }
         SOP1_OP_GETPC_B64 | SOP1_OP_SWAPPC_B64 => {
             let next_pc = u64::try_from(pc.saturating_add(4)).unwrap_or(0);
-            let val = ctx.ssa.emit_const(block, ScalarType::U64, next_pc);
+            let val = ctx.ssa.emit_const(ScalarType::U64, next_pc);
             ctx.write_sdst_pair64(block, sdst, val);
         }
         SOP1_OP_SETPC_B64 => {}

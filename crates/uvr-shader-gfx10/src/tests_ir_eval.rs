@@ -207,12 +207,15 @@ fn eval_compare(predicate: ComparePredicate, scalar: ScalarType, lhs: u64, rhs: 
             let (a, b) = (as_u32(lhs), as_u32(rhs));
             match predicate {
                 ComparePredicate::Eq => a == b,
+                ComparePredicate::Ne => a != b,
                 ComparePredicate::Lt => a < b,
                 ComparePredicate::Ge => a >= b,
                 other => panic!("unexpected unsigned predicate {other:?}"),
             }
         }
         ScalarType::U64 => match predicate {
+            ComparePredicate::Eq => lhs == rhs,
+            ComparePredicate::Ne => lhs != rhs,
             ComparePredicate::Lt => lhs < rhs,
             other => panic!("unexpected 64-bit predicate {other:?}"),
         },

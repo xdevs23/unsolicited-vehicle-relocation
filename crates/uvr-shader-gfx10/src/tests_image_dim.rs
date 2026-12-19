@@ -13,6 +13,16 @@ use crate::opcodes::{
     MIMG_OP_IMAGE_BVH_INTERSECT_RAY, MIMG_OP_IMAGE_BVH64_INTERSECT_RAY, SOPP_OP_ENDPGM,
 };
 use crate::register;
+use crate::tests_exec_waterfall::mubuf_store_dword;
+
+fn exp_mrt0(vsrc: [u8; 4]) -> [u32; 2] {
+    let w0 = (0x3Eu32 << 26) | 0xFu32;
+    let w1 = (u32::from(vsrc[3]) << 24)
+        | (u32::from(vsrc[2]) << 16)
+        | (u32::from(vsrc[1]) << 8)
+        | u32::from(vsrc[0]);
+    [w0, w1]
+}
 
 fn words_to_bytes(words: &[u32]) -> Vec<u8> {
     let mut out = Vec::with_capacity(words.len() * 4);
@@ -111,6 +121,7 @@ fn lifts_all_eight_mimg_dims_for_load_store_and_resinfo() {
         words.extend_from_slice(&mimg(0x00, 0xF, raw_dim, 4, 0, 0, 0));
         words.extend_from_slice(&mimg(0x08, 0xF, raw_dim, 4, 0, 4, 0));
         words.extend_from_slice(&mimg(0x0E, 0xF, raw_dim, 8, 0, 8, 0));
+        words.extend_from_slice(&mubuf_store_dword(8, 0));
         words.push(sopp(SOPP_OP_ENDPGM, 0));
 
         let module = lift_words(ShaderStage::Compute, &words);
@@ -188,6 +199,7 @@ fn lifts_mimg_sample_gather_and_const_offsets_across_dims() {
     ] {
         let mut words = Vec::new();
         words.extend_from_slice(&mimg(0x20, 0xF, raw_dim, 4, 0, 0, 0));
+        words.extend_from_slice(&exp_mrt0([4, 5, 6, 7]));
         words.push(sopp(SOPP_OP_ENDPGM, 0));
 
         let module = lift_words(ShaderStage::Fragment, &words);
@@ -219,6 +231,7 @@ fn lifts_mimg_sample_gather_and_const_offsets_across_dims() {
         let mut words = Vec::new();
         words.extend_from_slice(&v_mov_b32_lit(0, 0x0003_3E01));
         words.extend_from_slice(&mimg(0x30, 0xF, raw_dim, 4, 0, 0, 0));
+        words.extend_from_slice(&exp_mrt0([4, 5, 6, 7]));
         words.push(sopp(SOPP_OP_ENDPGM, 0));
 
         let module = lift_words(ShaderStage::Fragment, &words);
@@ -241,6 +254,7 @@ fn lifts_mimg_sample_gather_and_const_offsets_across_dims() {
         let mut words = Vec::new();
         words.extend_from_slice(&v_mov_b32_lit(0, 0x0000_3E01));
         words.extend_from_slice(&mimg(0x50, 0x2, raw_dim, 8, 0, 0, 0));
+        words.extend_from_slice(&exp_mrt0([8, 9, 10, 11]));
         words.push(sopp(SOPP_OP_ENDPGM, 0));
 
         let module = lift_words(ShaderStage::Fragment, &words);
@@ -261,6 +275,8 @@ fn lifts_mimg_cube_dim_as_2d_array_grad_and_rejects_illegal_combinations() {
     let mut cube_grad_and_gather = Vec::new();
     cube_grad_and_gather.extend_from_slice(&mimg(0x22, 0xF, 3, 4, 0, 0, 0));
     cube_grad_and_gather.extend_from_slice(&mimg(0x40, 0x1, 3, 8, 0, 0, 0));
+    cube_grad_and_gather.extend_from_slice(&mubuf_store_dword(4, 0));
+    cube_grad_and_gather.extend_from_slice(&mubuf_store_dword(8, 4));
     cube_grad_and_gather.push(sopp(SOPP_OP_ENDPGM, 0));
     let cube_mod = lift_words(ShaderStage::Compute, &cube_grad_and_gather);
     let cube_types = val_type_map(&cube_mod);

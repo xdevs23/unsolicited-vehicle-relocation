@@ -61,7 +61,7 @@ fn sign_extend_6_ir(
     right_shift: ValueId,
 ) -> ValueId {
     let i32_ty = IrType::Scalar(ScalarType::I32);
-    let left_shift = ctx.ssa.emit_const(block, ScalarType::I32, left_shift_bits);
+    let left_shift = ctx.ssa.emit_const(ScalarType::I32, left_shift_bits);
     let shifted = ctx.ssa.emit(
         block,
         i32_ty,
@@ -84,7 +84,7 @@ fn sign_extend_6_ir(
 
 fn lift_dynamic_gather_offset(ctx: &mut LiftContext<'_>, block: BlockId, vaddrs: &[u8]) -> ValueId {
     let raw_i32 = read_vaddr_scalar(ctx, block, vaddrs, 0, ScalarType::I32);
-    let c26 = ctx.ssa.emit_const(block, ScalarType::I32, 26);
+    let c26 = ctx.ssa.emit_const(ScalarType::I32, 26);
     let ox = sign_extend_6_ir(ctx, block, raw_i32, 26, c26);
     let oy = sign_extend_6_ir(ctx, block, raw_i32, 18, c26);
     ctx.ssa.emit(
@@ -156,11 +156,9 @@ fn resolve_sample_lod(
             );
             Ok(ImageSampleLod::Grad { dx, dy })
         }
-        7 => Ok(ImageSampleLod::Explicit(ctx.ssa.emit_const(
-            block,
-            ScalarType::F32,
-            0,
-        ))),
+        7 => Ok(ImageSampleLod::Explicit(
+            ctx.ssa.emit_const(ScalarType::F32, 0),
+        )),
         _ => Ok(ImageSampleLod::Implicit),
     }
 }

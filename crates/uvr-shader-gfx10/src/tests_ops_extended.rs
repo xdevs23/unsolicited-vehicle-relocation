@@ -49,7 +49,8 @@ fn lift_program(stage: ShaderStage, bytecode: &[u8], bindings: Vec<ResourceBindi
 fn lifts_v_cvt_f32_ubyte0_through_3_in_vop1_and_vop3_with_clamp() {
     let bytecode: &[u8] = &[
         0x00, 0x23, 0x02, 0x7e, 0x00, 0x25, 0x04, 0x7e, 0x00, 0x27, 0x06, 0x7e, 0x00, 0x29, 0x08,
-        0x7e, 0x05, 0x80, 0x91, 0xd5, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x81, 0xbf,
+        0x7e, 0x05, 0x80, 0x91, 0xd5, 0x00, 0x01, 0x00, 0x00, 0xcf, 0x00, 0x00, 0xf8, 0x01, 0x02,
+        0x03, 0x04, 0x01, 0x02, 0x00, 0xf8, 0x05, 0x05, 0x05, 0x05, 0x00, 0x00, 0x81, 0xbf,
     ];
     let module = lift_program(ShaderStage::Vertex, bytecode, Vec::new());
     let ops = &module.blocks[0].instructions;
@@ -68,9 +69,24 @@ fn lifts_v_cvt_f32_ubyte0_through_3_in_vop1_and_vop3_with_clamp() {
         .count();
     assert_eq!(shr_count, 3);
 
+    let Some(mask_id) = ops
+        .iter()
+        .find_map(|i| matches!(i.op, IrOp::Const { bits: 0xFF }).then_some(i.result?))
+    else {
+        panic!("expected Const 0xFF");
+    };
     let mask_count = ops
         .iter()
-        .filter(|i| matches!(i.op, IrOp::Const { bits: 0xFF }))
+        .filter(|i| {
+            matches!(
+                i.op,
+                IrOp::Binary {
+                    op: BinaryOp::BitAnd,
+                    lhs,
+                    rhs,
+                } if lhs == mask_id || rhs == mask_id
+            )
+        })
         .count();
     assert_eq!(mask_count, 5);
 
@@ -102,9 +118,13 @@ fn lifts_v_cvt_f32_ubyte0_through_3_in_vop1_and_vop3_with_clamp() {
 fn lifts_mimg_gather4_sample_dref_grad_bias_and_const_offset_without_dropping_semantics() {
     let bytecode: &[u8] = &[
         0xff, 0x02, 0x00, 0x7e, 0x01, 0x3e, 0x00, 0x00, 0x08, 0x02, 0x5c, 0xf1, 0x00, 0x04, 0x00,
-        0x00, 0x08, 0x01, 0x00, 0xf1, 0x01, 0x08, 0x00, 0x00, 0x08, 0x0f, 0xdc, 0xf0, 0x00, 0x04,
-        0x00, 0x00, 0x08, 0x01, 0xbc, 0xf0, 0x00, 0x04, 0x00, 0x00, 0x08, 0x0f, 0x88, 0xf0, 0x00,
-        0x04, 0x00, 0x00, 0x08, 0x01, 0x7c, 0xf1, 0x00, 0x04, 0x00, 0x00, 0x00, 0x00, 0x81, 0xbf,
+        0x00, 0x00, 0x00, 0x70, 0xe0, 0x00, 0x04, 0x00, 0x80, 0x08, 0x01, 0x00, 0xf1, 0x01, 0x08,
+        0x00, 0x00, 0x04, 0x00, 0x70, 0xe0, 0x00, 0x08, 0x00, 0x80, 0x08, 0x0f, 0xdc, 0xf0, 0x00,
+        0x04, 0x00, 0x00, 0x08, 0x00, 0x70, 0xe0, 0x00, 0x04, 0x00, 0x80, 0x08, 0x01, 0xbc, 0xf0,
+        0x00, 0x04, 0x00, 0x00, 0x0c, 0x00, 0x70, 0xe0, 0x00, 0x04, 0x00, 0x80, 0x08, 0x0f, 0x88,
+        0xf0, 0x00, 0x04, 0x00, 0x00, 0x10, 0x00, 0x70, 0xe0, 0x00, 0x04, 0x00, 0x80, 0x08, 0x01,
+        0x7c, 0xf1, 0x00, 0x04, 0x00, 0x00, 0x14, 0x00, 0x70, 0xe0, 0x00, 0x04, 0x00, 0x80, 0x00,
+        0x00, 0x81, 0xbf,
     ];
     let module = lift_program(ShaderStage::Compute, bytecode, Vec::new());
     let ops = &module.blocks[0].instructions;
@@ -171,7 +191,8 @@ fn lifts_mimg_gather4_sample_dref_grad_bias_and_const_offset_without_dropping_se
     )));
 
     let frag_bias: &[u8] = &[
-        0x08, 0x0f, 0x94, 0xf0, 0x00, 0x04, 0x00, 0x00, 0x00, 0x00, 0x81, 0xbf,
+        0x08, 0x0f, 0x94, 0xf0, 0x00, 0x04, 0x00, 0x00, 0x0f, 0x18, 0x00, 0xf8, 0x04, 0x05, 0x06,
+        0x07, 0x00, 0x00, 0x81, 0xbf,
     ];
     let frag_mod = lift_program(ShaderStage::Fragment, frag_bias, Vec::new());
     assert!(frag_mod.blocks[0].instructions.iter().any(|i| matches!(
@@ -281,12 +302,24 @@ fn unifies_read_write_uav_image_load_and_store_as_single_storage_texture() {
 
 #[test]
 fn lifts_mimg_dynamic_gather_offset_and_image_get_resinfo() {
-    let bytecode: &[u8] = &[
+    let mut bytecode: Vec<u8> = vec![
         0x08, 0x02, 0x5c, 0xf1, 0x00, 0x04, 0x00, 0x00, 0x08, 0x01, 0x7c, 0xf1, 0x00, 0x08, 0x00,
         0x00, 0x08, 0x0f, 0x38, 0xf0, 0x00, 0x0c, 0x00, 0x00, 0x10, 0x0f, 0x38, 0xf0, 0x00, 0x10,
-        0x00, 0x00, 0x00, 0x00, 0x81, 0xbf,
+        0x00, 0x00,
     ];
-    let module = lift_program(ShaderStage::Compute, bytecode, Vec::new());
+    for (idx, reg) in [4u8, 8, 12, 13, 14, 15, 16, 17, 18, 19]
+        .into_iter()
+        .enumerate()
+    {
+        let Ok(off) = u16::try_from(idx * 4) else {
+            panic!("store offset overflow");
+        };
+        let store = crate::tests_exec_waterfall::mubuf_store_dword(reg, off);
+        bytecode.extend_from_slice(&store[0].to_le_bytes());
+        bytecode.extend_from_slice(&store[1].to_le_bytes());
+    }
+    bytecode.extend_from_slice(&[0x00, 0x00, 0x81, 0xbf]);
+    let module = lift_program(ShaderStage::Compute, &bytecode, Vec::new());
     let ops = &module.blocks[0].instructions;
 
     assert!(ops.iter().any(|i| matches!(
@@ -345,11 +378,28 @@ fn lifts_mimg_dynamic_gather_offset_and_image_get_resinfo() {
 
 #[test]
 fn lifts_sop1_bcnt0_and_bitset_32_and_64() {
-    let bytecode: &[u8] = &[
-        0x00, 0x0d, 0x82, 0xbe, 0x00, 0x0e, 0x83, 0xbe, 0x00, 0x1b, 0x82, 0xbe, 0x00, 0x1c, 0x84,
-        0xbe, 0x01, 0x1d, 0x82, 0xbe, 0x01, 0x1e, 0x84, 0xbe, 0x00, 0x00, 0x81, 0xbf,
+    let mut bytecode: Vec<u8> = vec![
+        0x00, 0x0d, 0x82, 0xbe, 0xfd, 0x02, 0x02, 0x7e, 0x00, 0x0e, 0x83, 0xbe, 0xfd, 0x02, 0x04,
+        0x7e, 0x00, 0x1b, 0x84, 0xbe, 0x00, 0x1c, 0x86, 0xbe, 0x01, 0x1d, 0x85, 0xbe, 0x01, 0x1e,
+        0x88, 0xbe,
     ];
-    let module = lift_program(ShaderStage::Compute, bytecode, Vec::new());
+    for (idx, src) in [2u8, 3, 4, 5, 6, 8].into_iter().enumerate() {
+        let mov = 0x7E00_0200u32 | u32::from(src);
+        let Ok(off) = u16::try_from(idx * 4) else {
+            panic!("store offset overflow");
+        };
+        let store = crate::tests_exec_waterfall::mubuf_store_dword(0, off);
+        for w in [mov, store[0], store[1]] {
+            bytecode.extend_from_slice(&w.to_le_bytes());
+        }
+    }
+    for (vreg, off) in [(1u8, 24u16), (2u8, 28u16)] {
+        let store = crate::tests_exec_waterfall::mubuf_store_dword(vreg, off);
+        bytecode.extend_from_slice(&store[0].to_le_bytes());
+        bytecode.extend_from_slice(&store[1].to_le_bytes());
+    }
+    bytecode.extend_from_slice(&[0x00, 0x00, 0x81, 0xbf]);
+    let module = lift_program(ShaderStage::Compute, &bytecode, Vec::new());
     let ops = &module.blocks[0].instructions;
 
     for bits in [32u64, 64, 0x1F, 0x3F] {
@@ -396,57 +446,6 @@ fn lifts_sop1_bcnt0_and_bitset_32_and_64() {
     }));
 }
 
-fn eval_u32_ir(module: &IrModule) -> u32 {
-    let mut vals: std::collections::BTreeMap<uvr_shader_core::ValueId, u32> =
-        std::collections::BTreeMap::new();
-    let mut last = 0u32;
-    for inst in &module.blocks[0].instructions {
-        let Some(res_id) = inst.result else {
-            continue;
-        };
-        let get = |id| match vals.get(&id).copied() {
-            Some(v) => v,
-            None => panic!("missing SSA value {id:?}"),
-        };
-        let out = match inst.op {
-            IrOp::Const { bits } => u32::try_from(bits & u64::from(u32::MAX)).unwrap_or(0),
-            IrOp::Binary { op, lhs, rhs } => match op {
-                BinaryOp::BitAnd => get(lhs) & get(rhs),
-                BinaryOp::BitOr => get(lhs) | get(rhs),
-                BinaryOp::Shl => get(lhs).wrapping_shl(get(rhs)),
-                BinaryOp::ShrLogical => get(lhs).wrapping_shr(get(rhs)),
-                other => panic!("unexpected binary op {other:?}"),
-            },
-            IrOp::Compare {
-                predicate,
-                lhs,
-                rhs,
-            } => u32::from(match predicate {
-                ComparePredicate::Eq => get(lhs) == get(rhs),
-                ComparePredicate::Ne => get(lhs) != get(rhs),
-                ComparePredicate::Lt => get(lhs) < get(rhs),
-                other => panic!("unexpected compare predicate {other:?}"),
-            }),
-            IrOp::Select {
-                cond,
-                if_true,
-                if_false,
-            } => {
-                if get(cond) != 0 {
-                    get(if_true)
-                } else {
-                    get(if_false)
-                }
-            }
-            IrOp::LoadBuiltIn(_) | IrOp::Extract { .. } => 0,
-            ref other => panic!("unexpected IR op {other:?}"),
-        };
-        vals.extend([(res_id, out)]);
-        last = out;
-    }
-    last
-}
-
 #[test]
 fn lifts_v_perm_b32_with_exact_semantics_for_all_selector_classes() {
     let cases = [
@@ -483,8 +482,15 @@ fn lifts_v_perm_b32_with_exact_semantics_for_all_selector_classes() {
             bytecode.extend_from_slice(&lit.to_le_bytes());
         }
         bytecode.extend_from_slice(&[0x03, 0x00, 0x44, 0xd7, 0x00, 0x03, 0x0a, 0x04]);
+        let store = crate::tests_exec_waterfall::mubuf_store_dword(3, 0);
+        bytecode.extend_from_slice(&store[0].to_le_bytes());
+        bytecode.extend_from_slice(&store[1].to_le_bytes());
         bytecode.extend_from_slice(&[0x00, 0x00, 0x81, 0xbf]);
         let module = lift_program(ShaderStage::Compute, &bytecode, Vec::new());
-        assert_eq!(eval_u32_ir(&module), expected);
+        let stores = crate::tests_ir_eval::eval_module(&module);
+        assert_eq!(
+            crate::tests_ir_eval::as_u32(crate::tests_ir_eval::stored(&stores, 0)),
+            expected
+        );
     }
 }

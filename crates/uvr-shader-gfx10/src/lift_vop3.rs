@@ -24,7 +24,7 @@ use crate::ssa::RegKey;
 use crate::wave_detect::validate_const_lane_index;
 
 fn mask_u32_31(ctx: &mut LiftContext<'_>, block: BlockId, val: ValueId) -> ValueId {
-    let m = ctx.ssa.emit_const(block, ScalarType::U32, 0x1F);
+    let m = ctx.ssa.emit_const(ScalarType::U32, 0x1F);
     ctx.ssa.emit(
         block,
         IrType::Scalar(ScalarType::U32),
@@ -53,18 +53,14 @@ fn lift_vop_fma(ctx: &mut LiftContext<'_>, block: BlockId, args: &VopArgs) -> bo
         }
         VOP_MADMK_F32 | VOP_FMAMK_F32 | VOP_FMAMK_F16 => {
             let a = ctx.eval_src(block, args.src0, sc);
-            let b = ctx
-                .ssa
-                .emit_const(block, sc, u64::from(args.literal.unwrap_or(0)));
+            let b = ctx.ssa.emit_const(sc, u64::from(args.literal.unwrap_or(0)));
             let c = ctx.eval_src(block, s1, sc);
             (a, b, c)
         }
         VOP_MADAK_F32 | VOP_FMAAK_F32 | VOP_FMAAK_F16 => {
             let a = ctx.eval_src(block, args.src0, sc);
             let b = ctx.eval_src(block, s1, sc);
-            let c = ctx
-                .ssa
-                .emit_const(block, sc, u64::from(args.literal.unwrap_or(0)));
+            let c = ctx.ssa.emit_const(sc, u64::from(args.literal.unwrap_or(0)));
             (a, b, c)
         }
         _ => {

@@ -1,14 +1,60 @@
 // SPDX-License-Identifier: MIT
 
+use std::collections::HashMap;
+
 use uvr_shader_core::{
     BinaryOp, BlockId, BuiltInKind, ComparePredicate, InterpolationMode, IrOp, IrType, ScalarType,
-    ShaderStage, SubgroupOp, UnaryOp, ValueId, WaveSize,
+    ShaderStage, UnaryOp, ValueId, WaveSize,
 };
 
 use crate::cfg::BranchCondKind;
 use crate::lift::LiftContext;
 use crate::operand::ScalarDst;
 use crate::ssa::RegKey;
+
+#[derive(Default)]
+pub struct BlockCseCache {
+    active_lane: Option<(Option<ValueId>, Option<ValueId>, ValueId)>,
+    pair_to_u64: HashMap<(ValueId, ValueId), ValueId>,
+    u64_to_pair: HashMap<ValueId, (ValueId, ValueId)>,
+    bitcasts: HashMap<(ValueId, IrType), ValueId>,
+}
+
+impl BlockCseCache {
+    pub fn clear(&mut self) {
+        self.active_lane = None;
+        self.pair_to_u64.clear();
+        self.u64_to_pair.clear();
+        self.bitcasts.clear();
+    }
+
+    #[must_use]
+    pub fn get_pair_u64(&self, lo: ValueId, hi: ValueId) -> Option<ValueId> {
+        self.pair_to_u64.get(&(lo, hi)).copied()
+    }
+
+    pub fn record_pair_u64(&mut self, lo: ValueId, hi: ValueId, packed: ValueId) {
+        self.pair_to_u64.extend([((lo, hi), packed)]);
+    }
+
+    #[must_use]
+    pub fn get_u64_pair(&self, val: ValueId) -> Option<(ValueId, ValueId)> {
+        self.u64_to_pair.get(&val).copied()
+    }
+
+    pub fn record_u64_pair(&mut self, val: ValueId, pair: (ValueId, ValueId)) {
+        self.u64_to_pair.extend([(val, pair)]);
+    }
+
+    #[must_use]
+    pub fn get_bitcast(&self, val: ValueId, ty: IrType) -> Option<ValueId> {
+        self.bitcasts.get(&(val, ty)).copied()
+    }
+
+    pub fn record_bitcast(&mut self, val: ValueId, ty: IrType, result: ValueId) {
+        self.bitcasts.extend([((val, ty), result)]);
+    }
+}
 
 impl LiftContext<'_> {
     pub fn read_exec_mask(&mut self, block: BlockId) -> ValueId {
@@ -105,26 +151,22 @@ impl LiftContext<'_> {
         )
     }
 
+    pub fn emit_lane_id(&mut self) -> ValueId {
+        self.ssa.entry_lane_id()
+    }
+
+    fn emit_lane_id_for_mask(&mut self, mask_scalar: ScalarType) -> ValueId {
+        if mask_scalar == ScalarType::U64 {
+            self.ssa.entry_lane_id_u64()
+        } else {
+            self.ssa.entry_lane_id()
+        }
+    }
+
     pub fn emit_lane_mask_bit(&mut self, block: BlockId, mask: ValueId) -> ValueId {
         let mask_scalar = self.ssa.lane_mask_scalar();
         let mask_val = self.ensure_scalar(block, mask, mask_scalar);
-        let lane_u32 = self.ssa.emit(
-            block,
-            IrType::Scalar(ScalarType::U32),
-            IrOp::Subgroup {
-                op: SubgroupOp::LaneId,
-                args: Vec::new(),
-            },
-        );
-        let lane = if mask_scalar == ScalarType::U64 {
-            self.ssa.emit(
-                block,
-                IrType::Scalar(ScalarType::U64),
-                IrOp::Convert { value: lane_u32 },
-            )
-        } else {
-            lane_u32
-        };
+        let lane = self.emit_lane_id_for_mask(mask_scalar);
         let shifted = self.ssa.emit(
             block,
             IrType::Scalar(mask_scalar),
@@ -134,7 +176,7 @@ impl LiftContext<'_> {
                 rhs: lane,
             },
         );
-        let one = self.ssa.emit_const(block, mask_scalar, 1);
+        let one = self.ssa.emit_const(mask_scalar, 1);
         let bit = self.ssa.emit(
             block,
             IrType::Scalar(mask_scalar),
@@ -144,7 +186,7 @@ impl LiftContext<'_> {
                 rhs: one,
             },
         );
-        let zero = self.ssa.emit_const(block, mask_scalar, 0);
+        let zero = self.ssa.emit_const(mask_scalar, 0);
         self.ssa.emit(
             block,
             IrType::Scalar(ScalarType::Bool),
@@ -156,12 +198,38 @@ impl LiftContext<'_> {
         )
     }
 
+    fn cached_exec_lane_predicate(&mut self, block: BlockId) -> ValueId {
+        let (exec_lo, exec_hi) = match self.ssa.wave_size() {
+            WaveSize::Wave32 => (Some(self.ssa.read_reg(RegKey::ExecLo, block)), None),
+            WaveSize::Wave64 => (
+                Some(self.ssa.read_reg(RegKey::ExecLo, block)),
+                Some(self.ssa.read_reg(RegKey::ExecHi, block)),
+            ),
+        };
+        if let Some((cached_lo, cached_hi, pred)) = self.cse_cache.active_lane
+            && cached_lo == exec_lo
+            && cached_hi == exec_hi
+        {
+            return pred;
+        }
+        let exec = self.read_exec_mask(block);
+        let pred = self.emit_lane_mask_bit(block, exec);
+        self.cse_cache.active_lane = Some((exec_lo, exec_hi, pred));
+        pred
+    }
+
     pub fn active_lane_predicate(&mut self, block: BlockId) -> Option<ValueId> {
+        if !self.ssa.is_exec_modified() || self.ssa.is_entry_exec_untouched(block) {
+            return None;
+        }
+        Some(self.cached_exec_lane_predicate(block))
+    }
+
+    pub fn exec_lane_mask_predicate(&mut self, block: BlockId) -> Option<ValueId> {
         if !self.ssa.is_exec_modified() {
             return None;
         }
-        let exec = self.read_exec_mask(block);
-        Some(self.emit_lane_mask_bit(block, exec))
+        Some(self.cached_exec_lane_predicate(block))
     }
 
     fn write_vgpr_u32(&mut self, block: BlockId, vdst: u8, u32_val: ValueId) {
@@ -254,14 +322,14 @@ impl LiftContext<'_> {
 
     pub fn seed_entry_registers(&mut self, has_vintrp: bool, has_fetch_shader: bool) {
         let entry = BlockId(0);
-        let zero_u32 = self.ssa.emit_const(entry, ScalarType::U32, 0);
+        let zero_u32 = self.ssa.emit_const(ScalarType::U32, 0);
         self.ssa.write_reg(RegKey::VccLo, entry, zero_u32);
         self.ssa.write_reg(RegKey::VccHi, entry, zero_u32);
-        let scc_false = self.ssa.emit_const(entry, ScalarType::Bool, 0);
+        let scc_false = self.ssa.emit_const(ScalarType::Bool, 0);
         self.ssa.write_reg(RegKey::Scc, entry, scc_false);
 
         for reg in 0..self.container.register_contract.user_sgpr_count {
-            let zero = self.ssa.emit_const(entry, ScalarType::U32, 0);
+            let zero = self.ssa.emit_const(ScalarType::U32, 0);
             self.ssa.write_reg(RegKey::Sgpr(reg), entry, zero);
         }
 
@@ -351,7 +419,7 @@ impl LiftContext<'_> {
         } else {
             self.read_vcc_mask(block)
         };
-        let zero = self.ssa.emit_const(block, scalar, 0);
+        let zero = self.ssa.emit_const(scalar, 0);
         self.ssa.emit(
             block,
             IrType::Scalar(ScalarType::Bool),
@@ -393,9 +461,7 @@ impl LiftContext<'_> {
             }
             BranchCondKind::CfgRouteEq { slot, value } => {
                 let cur = self.ssa.read_reg(RegKey::CfgRoute(slot), block);
-                let expected = self
-                    .ssa
-                    .emit_const(block, ScalarType::U32, u64::from(value));
+                let expected = self.ssa.emit_const(ScalarType::U32, u64::from(value));
                 self.ssa.emit(
                     block,
                     IrType::Scalar(ScalarType::Bool),

@@ -27,12 +27,12 @@ pub fn lift_sopk(
     let unsigned_imm = u64::from(u16::from_ne_bytes(simm16.to_ne_bytes()));
     match op {
         SOPK_OP_MOVK_I32 => {
-            let val = ctx.ssa.emit_const(block, ScalarType::I32, signed_imm);
+            let val = ctx.ssa.emit_const(ScalarType::I32, signed_imm);
             ctx.write_sdst(block, sdst, val);
         }
         SOPK_OP_CMOVK_I32 => {
             let cond = ctx.ssa.read_reg(RegKey::Scc, block);
-            let imm = ctx.ssa.emit_const(block, ScalarType::I32, signed_imm);
+            let imm = ctx.ssa.emit_const(ScalarType::I32, signed_imm);
             let old = ctx.eval_src(block, sdst_to_src(sdst), ScalarType::I32);
             let val = ctx.ssa.emit(
                 block,
@@ -61,7 +61,7 @@ pub fn lift_sopk(
                 _ => (ScalarType::U32, ComparePredicate::Le, unsigned_imm),
             };
             let lhs = ctx.eval_src(block, sdst_to_src(sdst), sc);
-            let rhs = ctx.ssa.emit_const(block, sc, bits);
+            let rhs = ctx.ssa.emit_const(sc, bits);
             let cmp = ctx.ssa.emit(
                 block,
                 IrType::Scalar(ScalarType::Bool),
@@ -75,7 +75,7 @@ pub fn lift_sopk(
         }
         SOPK_OP_ADDK_I32 | SOPK_OP_MULK_I32 => {
             let lhs = ctx.eval_src(block, sdst_to_src(sdst), ScalarType::I32);
-            let rhs = ctx.ssa.emit_const(block, ScalarType::I32, signed_imm);
+            let rhs = ctx.ssa.emit_const(ScalarType::I32, signed_imm);
             let bop = if op == SOPK_OP_ADDK_I32 {
                 BinaryOp::Add
             } else {
@@ -88,7 +88,7 @@ pub fn lift_sopk(
             }
         }
         SOPK_OP_GETREG_B32 => {
-            let zero = ctx.ssa.emit_const(block, ScalarType::U32, 0);
+            let zero = ctx.ssa.emit_const(ScalarType::U32, 0);
             ctx.write_sdst(block, sdst, zero);
         }
         SOPK_OP_SETREG_B32 | SOPK_OP_SETREG_IMM32_B32 | SOPK_OP_WAITCNT_VSCNT => {}

@@ -11,6 +11,23 @@ const fn is_64bit_scalar(scalar: ScalarType) -> bool {
 }
 
 impl LiftContext<'_> {
+    pub fn emit_bitcast(&mut self, block: BlockId, result_type: IrType, value: ValueId) -> ValueId {
+        if self.ssa.value_type(value) == result_type {
+            return value;
+        }
+        if let Some(inner) = self.ssa.bitcast_source(value)
+            && self.ssa.value_type(inner) == result_type
+        {
+            return inner;
+        }
+        if let Some(cached) = self.cse_cache.get_bitcast(value, result_type) {
+            return cached;
+        }
+        let id = self.ssa.emit(block, result_type, IrOp::Bitcast { value });
+        self.cse_cache.record_bitcast(value, result_type, id);
+        id
+    }
+
     pub fn ensure_scalar(&mut self, block: BlockId, val: ValueId, target: ScalarType) -> ValueId {
         let current = self.ssa.value_type(val);
         if current == IrType::Scalar(target) {
@@ -26,11 +43,7 @@ impl LiftContext<'_> {
                 if target == ScalarType::U16 {
                     u16_val
                 } else {
-                    self.ssa.emit(
-                        block,
-                        IrType::Scalar(ScalarType::I16),
-                        IrOp::Bitcast { value: u16_val },
-                    )
+                    self.emit_bitcast(block, IrType::Scalar(ScalarType::I16), u16_val)
                 }
             }
             (IrType::Scalar(ScalarType::U32), ScalarType::F16) => {
@@ -39,18 +52,10 @@ impl LiftContext<'_> {
                     IrType::Scalar(ScalarType::U16),
                     IrOp::Convert { value: val },
                 );
-                self.ssa.emit(
-                    block,
-                    IrType::Scalar(ScalarType::F16),
-                    IrOp::Bitcast { value: u16_val },
-                )
+                self.emit_bitcast(block, IrType::Scalar(ScalarType::F16), u16_val)
             }
             (IrType::Scalar(ScalarType::F16), ScalarType::U32) => {
-                let u16_val = self.ssa.emit(
-                    block,
-                    IrType::Scalar(ScalarType::U16),
-                    IrOp::Bitcast { value: val },
-                );
+                let u16_val = self.emit_bitcast(block, IrType::Scalar(ScalarType::U16), val);
                 self.ssa.emit(
                     block,
                     IrType::Scalar(ScalarType::U32),
@@ -61,11 +66,7 @@ impl LiftContext<'_> {
                 let u16_val = if current == IrType::Scalar(ScalarType::U16) {
                     val
                 } else {
-                    self.ssa.emit(
-                        block,
-                        IrType::Scalar(ScalarType::U16),
-                        IrOp::Bitcast { value: val },
-                    )
+                    self.emit_bitcast(block, IrType::Scalar(ScalarType::U16), val)
                 };
                 self.ssa.emit(
                     block,
@@ -74,17 +75,21 @@ impl LiftContext<'_> {
                 )
             }
             (IrType::Scalar(ScalarType::Bool), ScalarType::U32) => self.bool_to_u32(block, val),
-            _ => self
-                .ssa
-                .emit(block, IrType::Scalar(target), IrOp::Bitcast { value: val }),
+            _ => self.emit_bitcast(block, IrType::Scalar(target), val),
         }
     }
 
     pub fn concat_u64(&mut self, block: BlockId, lo: ValueId, hi: ValueId) -> ValueId {
+        if let Some(val) = self.ssa.split_u64_source(lo, hi) {
+            return val;
+        }
+        if let Some(val) = self.cse_cache.get_pair_u64(lo, hi) {
+            return val;
+        }
         let u64_ty = IrType::Scalar(ScalarType::U64);
         let lo64 = self.ssa.emit(block, u64_ty, IrOp::Convert { value: lo });
         let hi64 = self.ssa.emit(block, u64_ty, IrOp::Convert { value: hi });
-        let sh32 = self.ssa.emit_const(block, ScalarType::U64, 32);
+        let sh32 = self.ssa.emit_const(ScalarType::U64, 32);
         let hi_shifted = self.ssa.emit(
             block,
             u64_ty,
@@ -94,7 +99,7 @@ impl LiftContext<'_> {
                 rhs: sh32,
             },
         );
-        self.ssa.emit(
+        let packed = self.ssa.emit(
             block,
             u64_ty,
             IrOp::Binary {
@@ -102,7 +107,10 @@ impl LiftContext<'_> {
                 lhs: lo64,
                 rhs: hi_shifted,
             },
-        )
+        );
+        self.ssa.record_u64_pair(packed, lo, hi);
+        self.cse_cache.record_pair_u64(lo, hi, packed);
+        packed
     }
 
     pub fn read_pair_u64(&mut self, block: BlockId, lo: RegKey, hi: RegKey) -> ValueId {
@@ -113,12 +121,18 @@ impl LiftContext<'_> {
 
     pub fn split_u64(&mut self, block: BlockId, value: ValueId) -> (ValueId, ValueId) {
         let val_u64 = self.ensure_scalar(block, value, ScalarType::U64);
+        if let Some(pair) = self.ssa.u64_pair(val_u64) {
+            return pair;
+        }
+        if let Some(pair) = self.cse_cache.get_u64_pair(val_u64) {
+            return pair;
+        }
         let lo32 = self.ssa.emit(
             block,
             IrType::Scalar(ScalarType::U32),
             IrOp::Convert { value: val_u64 },
         );
-        let sh32 = self.ssa.emit_const(block, ScalarType::U64, 32);
+        let sh32 = self.ssa.emit_const(ScalarType::U64, 32);
         let hi64 = self.ssa.emit(
             block,
             IrType::Scalar(ScalarType::U64),
@@ -133,13 +147,15 @@ impl LiftContext<'_> {
             IrType::Scalar(ScalarType::U32),
             IrOp::Convert { value: hi64 },
         );
+        self.ssa.record_split_u64_source(lo32, hi32, val_u64);
+        self.cse_cache.record_u64_pair(val_u64, (lo32, hi32));
         (lo32, hi32)
     }
 
     pub fn emit_bfm_u32(&mut self, block: BlockId, width: ValueId, offset: ValueId) -> ValueId {
         let u32_ty = IrType::Scalar(ScalarType::U32);
-        let mask31 = self.ssa.emit_const(block, ScalarType::U32, 0x1F);
-        let one = self.ssa.emit_const(block, ScalarType::U32, 1);
+        let mask31 = self.ssa.emit_const(ScalarType::U32, 0x1F);
+        let one = self.ssa.emit_const(ScalarType::U32, 1);
         let masked_width = self.ssa.emit(
             block,
             u32_ty,
@@ -213,21 +229,21 @@ impl LiftContext<'_> {
                 self.bool_to_u32(block, cond)
             }
             SrcOperand::Null | SrcOperand::LdsDirect => {
-                return self.ssa.emit_const(block, expected, 0);
+                return self.ssa.emit_const(expected, 0);
             }
             SrcOperand::InlineInt(val) => {
                 let bits = u64::from(u32::from_ne_bytes(val.to_ne_bytes()));
-                return self.ssa.emit_const(block, expected, bits);
+                return self.ssa.emit_const(expected, bits);
             }
             SrcOperand::InlineFloat(kind) => {
                 let bits = match expected {
                     ScalarType::F16 => u64::from(kind.f16_bits()),
                     _ => u64::from(kind.f32_bits()),
                 };
-                return self.ssa.emit_const(block, expected, bits);
+                return self.ssa.emit_const(expected, bits);
             }
             SrcOperand::Literal(bits) => {
-                return self.ssa.emit_const(block, expected, u64::from(bits));
+                return self.ssa.emit_const(expected, u64::from(bits));
             }
             SrcOperand::Sdwa(_) | SrcOperand::Dpp16(_) | SrcOperand::Dpp8(_) => {
                 return self.eval_ext_src(block, src, expected);
@@ -255,10 +271,10 @@ impl LiftContext<'_> {
             }
             SrcOperand::InlineInt(val) => {
                 let sext = u64::from_ne_bytes(i64::from(val).to_ne_bytes());
-                return self.ssa.emit_const(block, expected, sext);
+                return self.ssa.emit_const(expected, sext);
             }
             SrcOperand::InlineFloat(kind) => {
-                return self.ssa.emit_const(block, expected, kind.f64_bits());
+                return self.ssa.emit_const(expected, kind.f64_bits());
             }
             SrcOperand::Literal(bits) => {
                 let full_bits = if expected == ScalarType::F64 {
@@ -266,9 +282,9 @@ impl LiftContext<'_> {
                 } else {
                     u64::from(bits)
                 };
-                return self.ssa.emit_const(block, expected, full_bits);
+                return self.ssa.emit_const(expected, full_bits);
             }
-            _ => return self.ssa.emit_const(block, expected, 0),
+            _ => return self.ssa.emit_const(expected, 0),
         };
         self.ensure_scalar(block, raw_u64, expected)
     }
@@ -303,7 +319,7 @@ impl LiftContext<'_> {
                 let typed = self.ensure_scalar(block, val, expected);
                 let lane = self
                     .ssa
-                    .emit_const(block, ScalarType::U32, u64::from(ctrl.lane_sel[0]));
+                    .emit_const(ScalarType::U32, u64::from(ctrl.lane_sel[0]));
                 self.ssa.emit(
                     block,
                     IrType::Scalar(expected),
@@ -313,13 +329,13 @@ impl LiftContext<'_> {
                     },
                 )
             }
-            _ => self.ssa.emit_const(block, expected, 0),
+            _ => self.ssa.emit_const(expected, 0),
         }
     }
 
     pub fn bool_to_u32(&mut self, block: BlockId, cond: ValueId) -> ValueId {
-        let one = self.ssa.emit_const(block, ScalarType::U32, 1);
-        let zero = self.ssa.emit_const(block, ScalarType::U32, 0);
+        let one = self.ssa.emit_const(ScalarType::U32, 1);
+        let zero = self.ssa.emit_const(ScalarType::U32, 0);
         self.ssa.emit(
             block,
             IrType::Scalar(ScalarType::U32),
@@ -393,7 +409,7 @@ impl LiftContext<'_> {
             _ => None,
         };
         if let Some(bits) = factor_bits {
-            let factor = self.ssa.emit_const(block, scalar, bits);
+            let factor = self.ssa.emit_const(scalar, bits);
             val = self.ssa.emit(
                 block,
                 IrType::Scalar(scalar),

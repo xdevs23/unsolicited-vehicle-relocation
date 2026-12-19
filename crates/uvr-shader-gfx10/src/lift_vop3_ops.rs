@@ -30,7 +30,7 @@ fn emit_shift_count_u64(
     raw: ValueId,
     mask: u64,
 ) -> ValueId {
-    let mask_const = ctx.ssa.emit_const(block, ScalarType::U32, mask);
+    let mask_const = ctx.ssa.emit_const(ScalarType::U32, mask);
     let masked = emit_bin(
         ctx,
         block,
@@ -48,11 +48,11 @@ fn lift_vop3_mad24(ctx: &mut LiftContext<'_>, block: BlockId, args: &VopArgs, si
     } else {
         ScalarType::U32
     };
-    let eight = ctx.ssa.emit_const(block, scalar, 8);
+    let eight = ctx.ssa.emit_const(scalar, 8);
     let low24 = |ctx: &mut LiftContext<'_>, src: SrcOperand| {
         let value = ctx.eval_src(block, src, scalar);
         if !signed {
-            let mask24 = ctx.ssa.emit_const(block, ScalarType::U32, 0x00FF_FFFF);
+            let mask24 = ctx.ssa.emit_const(ScalarType::U32, 0x00FF_FFFF);
             return emit_bin(ctx, block, ScalarType::U32, BinaryOp::BitAnd, value, mask24);
         }
         let shifted = emit_bin(ctx, block, ScalarType::I32, BinaryOp::Shl, value, eight);
@@ -85,12 +85,12 @@ fn lift_vop3_mad24(ctx: &mut LiftContext<'_>, block: BlockId, args: &VopArgs, si
         let clamped = if signed {
             let min_bits = u64::from_ne_bytes(i64::from(i32::MIN).to_ne_bytes());
             let max_bits = u64::from_ne_bytes(i64::from(i32::MAX).to_ne_bytes());
-            let lo = ctx.ssa.emit_const(block, wide, min_bits);
-            let hi = ctx.ssa.emit_const(block, wide, max_bits);
+            let lo = ctx.ssa.emit_const(wide, min_bits);
+            let hi = ctx.ssa.emit_const(wide, max_bits);
             let above_lo = emit_bin(ctx, block, wide, BinaryOp::Max, sum_w, lo);
             emit_bin(ctx, block, wide, BinaryOp::Min, above_lo, hi)
         } else {
-            let hi = ctx.ssa.emit_const(block, wide, u64::from(u32::MAX));
+            let hi = ctx.ssa.emit_const(wide, u64::from(u32::MAX));
             emit_bin(ctx, block, wide, BinaryOp::Min, sum_w, hi)
         };
         ctx.ssa.emit(
@@ -162,7 +162,7 @@ fn lift_vop3_align(ctx: &mut LiftContext<'_>, block: BlockId, args: &VopArgs, by
     let mask = if byte_aligned { 0x3 } else { 0x1F };
     let masked = emit_shift_count_u64(ctx, block, raw_count, mask);
     let count = if byte_aligned {
-        let three = ctx.ssa.emit_const(block, ScalarType::U64, 3);
+        let three = ctx.ssa.emit_const(ScalarType::U64, 3);
         emit_bin(ctx, block, ScalarType::U64, BinaryOp::Shl, masked, three)
     } else {
         masked
@@ -199,7 +199,7 @@ fn lift_vop3_pack_b32_f16(ctx: &mut LiftContext<'_>, block: BlockId, args: &VopA
         |ctx: &mut LiftContext<'_>, src: SrcOperand, select_high: bool, mods: SrcModifiers| {
             let value = ctx.eval_src(block, src, ScalarType::U32);
             let extracted = if select_high {
-                let sixteen = ctx.ssa.emit_const(block, ScalarType::U32, 16);
+                let sixteen = ctx.ssa.emit_const(ScalarType::U32, 16);
                 emit_bin(
                     ctx,
                     block,
@@ -212,7 +212,7 @@ fn lift_vop3_pack_b32_f16(ctx: &mut LiftContext<'_>, block: BlockId, args: &VopA
                 value
             };
             let mask_bits = if mods.abs { 0x7FFF } else { 0xFFFF };
-            let mask = ctx.ssa.emit_const(block, ScalarType::U32, mask_bits);
+            let mask = ctx.ssa.emit_const(ScalarType::U32, mask_bits);
             let mut result = emit_bin(
                 ctx,
                 block,
@@ -222,7 +222,7 @@ fn lift_vop3_pack_b32_f16(ctx: &mut LiftContext<'_>, block: BlockId, args: &VopA
                 mask,
             );
             if mods.neg {
-                let sign = ctx.ssa.emit_const(block, ScalarType::U32, 0x8000);
+                let sign = ctx.ssa.emit_const(ScalarType::U32, 0x8000);
                 result = emit_bin(ctx, block, ScalarType::U32, BinaryOp::BitXor, result, sign);
             }
             result
@@ -239,7 +239,7 @@ fn lift_vop3_pack_b32_f16(ctx: &mut LiftContext<'_>, block: BlockId, args: &VopA
         args.modifiers.opsel & 0x2 != 0,
         args.modifiers.src[1],
     );
-    let sixteen = ctx.ssa.emit_const(block, ScalarType::U32, 16);
+    let sixteen = ctx.ssa.emit_const(ScalarType::U32, 16);
     let high_shifted = emit_bin(ctx, block, ScalarType::U32, BinaryOp::Shl, high, sixteen);
     let packed = emit_bin(
         ctx,
@@ -319,15 +319,14 @@ fn lift_vop3_cube_f32(ctx: &mut LiftContext<'_>, block: BlockId, args: &VopArgs)
     };
     let pick_by_sign =
         |ctx: &mut LiftContext<'_>, value: ValueId, negative: ValueId, positive: ValueId| {
-            let zero = ctx.ssa.emit_const(block, ScalarType::F32, 0);
+            let zero = ctx.ssa.emit_const(ScalarType::F32, 0);
             let is_negative = emit_cmp(ctx, block, ComparePredicate::Lt, value, zero);
             emit_sel(ctx, block, ScalarType::F32, is_negative, negative, positive)
         };
     let (z_axis, y_axis, x_axis) = match args.op {
         VOP3_CUBEID_F32 => {
             let face = |ctx: &mut LiftContext<'_>, id: f32| {
-                ctx.ssa
-                    .emit_const(block, ScalarType::F32, u64::from(id.to_bits()))
+                ctx.ssa.emit_const(ScalarType::F32, u64::from(id.to_bits()))
             };
             let z_negative = face(ctx, 5.0);
             let z_positive = face(ctx, 4.0);
@@ -358,7 +357,7 @@ fn lift_vop3_cube_f32(ctx: &mut LiftContext<'_>, block: BlockId, args: &VopArgs)
         VOP3_CUBEMA_F32 => {
             let two = ctx
                 .ssa
-                .emit_const(block, ScalarType::F32, u64::from(2.0_f32.to_bits()));
+                .emit_const(ScalarType::F32, u64::from(2.0_f32.to_bits()));
             let doubled = |ctx: &mut LiftContext<'_>, value: ValueId| {
                 emit_bin(ctx, block, ScalarType::F32, BinaryOp::Mul, two, value)
             };

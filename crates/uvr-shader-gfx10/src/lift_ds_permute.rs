@@ -15,7 +15,7 @@ pub fn lift_ds_bpermute(
     offset: u32,
 ) {
     let byte_index = add_byte_stride(ctx, block, addr, offset);
-    let two = ctx.ssa.emit_const(block, ScalarType::U32, 2);
+    let two = ctx.ssa.emit_const(ScalarType::U32, 2);
     let raw_lane = emit_bin(
         ctx,
         block,
@@ -24,11 +24,9 @@ pub fn lift_ds_bpermute(
         byte_index,
         two,
     );
-    let lane_mask = ctx.ssa.emit_const(
-        block,
-        ScalarType::U32,
-        u64::from(ctx.ssa.wave_size().lanes() - 1),
-    );
+    let lane_mask = ctx
+        .ssa
+        .emit_const(ScalarType::U32, u64::from(ctx.ssa.wave_size().lanes() - 1));
     let source_lane = emit_bin(
         ctx,
         block,
@@ -49,10 +47,10 @@ pub fn lift_ds_bpermute(
     };
     let source = ctx.ssa.read_reg(RegKey::Vgpr(args.data0), block);
     let gathered = shuffle(ctx, source, ScalarType::U32);
-    let result = match ctx.active_lane_predicate(block) {
+    let result = match ctx.exec_lane_mask_predicate(block) {
         Some(active) => {
             let source_active = shuffle(ctx, active, ScalarType::Bool);
-            let zero = ctx.ssa.emit_const(block, ScalarType::U32, 0);
+            let zero = ctx.ssa.emit_const(ScalarType::U32, 0);
             ctx.ssa.emit(
                 block,
                 IrType::Scalar(ScalarType::U32),

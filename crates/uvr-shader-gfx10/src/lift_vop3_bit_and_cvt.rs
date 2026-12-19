@@ -8,7 +8,8 @@ use crate::lift::LiftContext;
 use crate::lift_vector::VopArgs;
 use crate::lift_vop_ext::{emit_bin, emit_cmp, emit_sel};
 use crate::opcodes::{
-    VOP3_BFM_B32, VOP3_CVT_PK_U8_F32, VOP3_LSHRREV_B16, VOP3_MIN3_F16, VOP3_XAD_U32,
+    VOP3_BFM_B32, VOP3_CVT_PK_U8_F32, VOP3_LSHRREV_B16, VOP3_MAX3_F16, VOP3_MED3_F16,
+    VOP3_MIN3_F16, VOP3_XAD_U32,
 };
 use crate::operand::{SrcModifiers, SrcOperand};
 use crate::ssa::RegKey;
@@ -41,14 +42,14 @@ fn eval_src_u16_in_u32(
     select_high: bool,
 ) -> ValueId {
     if let Some(bits) = inline_half16_bits(src, select_high) {
-        return ctx.ssa.emit_const(block, ScalarType::U32, bits);
+        return ctx.ssa.emit_const(ScalarType::U32, bits);
     }
     let raw = ctx.eval_src(block, src, ScalarType::U32);
     if select_high {
-        let c16 = ctx.ssa.emit_const(block, ScalarType::U32, 16);
+        let c16 = ctx.ssa.emit_const(ScalarType::U32, 16);
         emit_bin(ctx, block, ScalarType::U32, BinaryOp::ShrLogical, raw, c16)
     } else {
-        let mask16 = ctx.ssa.emit_const(block, ScalarType::U32, 0xFFFF);
+        let mask16 = ctx.ssa.emit_const(ScalarType::U32, 0xFFFF);
         emit_bin(ctx, block, ScalarType::U32, BinaryOp::BitAnd, raw, mask16)
     }
 }
@@ -61,10 +62,10 @@ fn eval_src_f16_opsel(
     mods: SrcModifiers,
 ) -> ValueId {
     let f16_val = if let Some(bits) = inline_half16_bits(src, select_high) {
-        ctx.ssa.emit_const(block, ScalarType::F16, bits)
+        ctx.ssa.emit_const(ScalarType::F16, bits)
     } else if select_high {
         let raw = ctx.eval_src(block, src, ScalarType::U32);
-        let c16 = ctx.ssa.emit_const(block, ScalarType::U32, 16);
+        let c16 = ctx.ssa.emit_const(ScalarType::U32, 16);
         let hi_u32 = emit_bin(ctx, block, ScalarType::U32, BinaryOp::ShrLogical, raw, c16);
         ctx.ensure_scalar(block, hi_u32, ScalarType::F16)
     } else {
@@ -83,13 +84,13 @@ fn write_vgpr_half16(
     let old_raw = ctx.ssa.read_reg(RegKey::Vgpr(vdst), block);
     let old = ctx.ensure_scalar(block, old_raw, ScalarType::U32);
     let (keep_mask_bits, placed) = if dst_high {
-        let c16 = ctx.ssa.emit_const(block, ScalarType::U32, 16);
+        let c16 = ctx.ssa.emit_const(ScalarType::U32, 16);
         let hi = emit_bin(ctx, block, ScalarType::U32, BinaryOp::Shl, low16_u32, c16);
         (0x0000_FFFFu64, hi)
     } else {
         (0xFFFF_0000u64, low16_u32)
     };
-    let keep_mask = ctx.ssa.emit_const(block, ScalarType::U32, keep_mask_bits);
+    let keep_mask = ctx.ssa.emit_const(ScalarType::U32, keep_mask_bits);
     let preserved = emit_bin(
         ctx,
         block,
@@ -138,10 +139,10 @@ fn lift_vop3_cvt_pk_u8_f32(ctx: &mut LiftContext<'_>, block: BlockId, args: &Vop
         args.src2.unwrap_or(SrcOperand::Null),
         ScalarType::U32,
     );
-    let f_zero = ctx.ssa.emit_const(block, ScalarType::F32, 0);
+    let f_zero = ctx.ssa.emit_const(ScalarType::F32, 0);
     let f_255 = ctx
         .ssa
-        .emit_const(block, ScalarType::F32, u64::from(255.0_f32.to_bits()));
+        .emit_const(ScalarType::F32, u64::from(255.0_f32.to_bits()));
     let ge_zero = emit_cmp(ctx, block, ComparePredicate::OrderedGe, src0, f_zero);
     let capped = emit_bin(ctx, block, ScalarType::F32, BinaryOp::Min, src0, f_255);
     let clamped = emit_sel(ctx, block, ScalarType::F32, ge_zero, capped, f_zero);
@@ -150,7 +151,7 @@ fn lift_vop3_cvt_pk_u8_f32(ctx: &mut LiftContext<'_>, block: BlockId, args: &Vop
         IrType::Scalar(ScalarType::U32),
         IrOp::Convert { value: clamped },
     );
-    let c_ff = ctx.ssa.emit_const(block, ScalarType::U32, 0xFF);
+    let c_ff = ctx.ssa.emit_const(ScalarType::U32, 0xFF);
     let byte = emit_bin(
         ctx,
         block,
@@ -159,7 +160,7 @@ fn lift_vop3_cvt_pk_u8_f32(ctx: &mut LiftContext<'_>, block: BlockId, args: &Vop
         byte_u32,
         c_ff,
     );
-    let c3 = ctx.ssa.emit_const(block, ScalarType::U32, 3);
+    let c3 = ctx.ssa.emit_const(ScalarType::U32, 3);
     let lane = emit_bin(ctx, block, ScalarType::U32, BinaryOp::BitAnd, byte_sel, c3);
     let shift = emit_bin(ctx, block, ScalarType::U32, BinaryOp::Shl, lane, c3);
     let slot_mask = emit_bin(ctx, block, ScalarType::U32, BinaryOp::Shl, c_ff, shift);
@@ -202,7 +203,19 @@ fn lift_vop3_bfm_b32(ctx: &mut LiftContext<'_>, block: BlockId, args: &VopArgs) 
     ctx.write_vgpr(block, args.vdst, mask);
 }
 
-fn lift_vop3_min3_f16(ctx: &mut LiftContext<'_>, block: BlockId, args: &VopArgs) {
+#[derive(Clone, Copy)]
+enum F16Order3Op {
+    Min3,
+    Max3,
+    Med3,
+}
+
+fn lift_vop3_order3_f16(
+    ctx: &mut LiftContext<'_>,
+    block: BlockId,
+    args: &VopArgs,
+    kind: F16Order3Op,
+) {
     let opsel = args.modifiers.opsel;
     let a = eval_src_f16_opsel(
         ctx,
@@ -225,11 +238,32 @@ fn lift_vop3_min3_f16(ctx: &mut LiftContext<'_>, block: BlockId, args: &VopArgs)
         opsel & 0x4 != 0,
         args.modifiers.src[2],
     );
-    let min_ab = emit_bin(ctx, block, ScalarType::F16, BinaryOp::Min, a, b);
-    let min_abc = emit_bin(ctx, block, ScalarType::F16, BinaryOp::Min, min_ab, c);
+    let res = match kind {
+        F16Order3Op::Min3 => {
+            let min_ab = emit_bin(ctx, block, ScalarType::F16, BinaryOp::Min, a, b);
+            emit_bin(ctx, block, ScalarType::F16, BinaryOp::Min, min_ab, c)
+        }
+        F16Order3Op::Max3 => {
+            let max_ab = emit_bin(ctx, block, ScalarType::F16, BinaryOp::Max, a, b);
+            emit_bin(ctx, block, ScalarType::F16, BinaryOp::Max, max_ab, c)
+        }
+        F16Order3Op::Med3 => {
+            let min_ab = emit_bin(ctx, block, ScalarType::F16, BinaryOp::Min, a, b);
+            let max_ab = emit_bin(ctx, block, ScalarType::F16, BinaryOp::Max, a, b);
+            let max_min_c = emit_bin(ctx, block, ScalarType::F16, BinaryOp::Max, min_ab, c);
+            emit_bin(
+                ctx,
+                block,
+                ScalarType::F16,
+                BinaryOp::Min,
+                max_min_c,
+                max_ab,
+            )
+        }
+    };
     let out = ctx.apply_output_mods(
         block,
-        min_abc,
+        res,
         ScalarType::F16,
         args.modifiers.omod,
         args.modifiers.clamp,
@@ -247,7 +281,7 @@ fn lift_vop3_lshrrev_b16(ctx: &mut LiftContext<'_>, block: BlockId, args: &VopAr
         args.src1.unwrap_or(SrcOperand::Null),
         opsel & 0x2 != 0,
     );
-    let mask15 = ctx.ssa.emit_const(block, ScalarType::U32, 0xF);
+    let mask15 = ctx.ssa.emit_const(ScalarType::U32, 0xF);
     let shift = emit_bin(
         ctx,
         block,
@@ -272,7 +306,9 @@ pub fn lift_vop3_bit_and_cvt(ctx: &mut LiftContext<'_>, block: BlockId, args: &V
         VOP3_XAD_U32 => lift_vop3_xad_u32(ctx, block, args),
         VOP3_CVT_PK_U8_F32 => lift_vop3_cvt_pk_u8_f32(ctx, block, args),
         VOP3_BFM_B32 => lift_vop3_bfm_b32(ctx, block, args),
-        VOP3_MIN3_F16 => lift_vop3_min3_f16(ctx, block, args),
+        VOP3_MIN3_F16 => lift_vop3_order3_f16(ctx, block, args, F16Order3Op::Min3),
+        VOP3_MAX3_F16 => lift_vop3_order3_f16(ctx, block, args, F16Order3Op::Max3),
+        VOP3_MED3_F16 => lift_vop3_order3_f16(ctx, block, args, F16Order3Op::Med3),
         VOP3_LSHRREV_B16 => lift_vop3_lshrrev_b16(ctx, block, args),
         _ => return false,
     }

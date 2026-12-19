@@ -22,7 +22,7 @@ use crate::operand::{ScalarDst, SrcOperand};
 use crate::ssa::RegKey;
 
 fn mask_shift_u32(ctx: &mut LiftContext<'_>, block: BlockId, amt: ValueId, mask: u64) -> ValueId {
-    let m = ctx.ssa.emit_const(block, ScalarType::U32, mask);
+    let m = ctx.ssa.emit_const(ScalarType::U32, mask);
     emit_bin(ctx, block, ScalarType::U32, BinaryOp::BitAnd, amt, m)
 }
 
@@ -224,7 +224,7 @@ fn lift_sop2_bfe(
     let packed = ctx.eval_src(block, src1, ScalarType::U32);
     let u32_ty = IrType::Scalar(ScalarType::U32);
     let offset = mask_shift_u32(ctx, block, packed, 0x1F);
-    let shift16 = ctx.ssa.emit_const(block, ScalarType::U32, 16);
+    let shift16 = ctx.ssa.emit_const(ScalarType::U32, 16);
     let hi = ctx.ssa.emit(
         block,
         u32_ty,
@@ -356,7 +356,7 @@ pub fn lift_sop2(
             let shift_amt = u64::from(op - SOP2_OP_LSHL1_ADD_U32 + 1);
             let a = ctx.eval_src(block, src0, ScalarType::U32);
             let b = ctx.eval_src(block, src1, ScalarType::U32);
-            let sh = ctx.ssa.emit_const(block, ScalarType::U32, shift_amt);
+            let sh = ctx.ssa.emit_const(ScalarType::U32, shift_amt);
             let u32_ty = IrType::Scalar(ScalarType::U32);
             let shifted = ctx.ssa.emit(
                 block,
@@ -426,8 +426,8 @@ pub fn lift_sopc(
                 rhs: shift,
             },
         );
-        let one = ctx.ssa.emit_const(block, sc, 1);
-        let zero = ctx.ssa.emit_const(block, sc, 0);
+        let one = ctx.ssa.emit_const(sc, 1);
+        let zero = ctx.ssa.emit_const(sc, 0);
         let bit = ctx.ssa.emit(
             block,
             IrType::Scalar(sc),

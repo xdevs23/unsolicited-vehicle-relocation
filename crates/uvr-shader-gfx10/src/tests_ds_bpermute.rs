@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use uvr_shader_core::{BinaryOp, IrInst, IrOp, IrType, ScalarType, SubgroupOp, ValueId, WaveSize};
 
 use crate::opcodes::{SOP1_OP_MOV_B32, SOPP_OP_ENDPGM};
-use crate::tests_exec_waterfall::{lift_compute, sop1, sopp};
+use crate::tests_exec_waterfall::{lift_compute, mubuf_store_dword, sop1, sopp};
 
 const SRC_LITERAL: u8 = 255;
 const INDEX_BYTES: u32 = 12;
@@ -54,6 +54,7 @@ fn lifts_ds_bpermute_b32_as_shuffle_of_the_indexed_source_lane() {
     words.extend_from_slice(&vop1_mov_lit(0, INDEX_BYTES));
     words.extend_from_slice(&vop1_mov_lit(1, SOURCE));
     words.extend_from_slice(&ds_bpermute(2, 0, 1, 0));
+    words.extend_from_slice(&mubuf_store_dword(2, 0));
     words.push(sopp(SOPP_OP_ENDPGM, 0));
     let ops = lift_bpermute(&words);
     let table = defs(&ops);
@@ -101,6 +102,7 @@ fn lifts_ds_bpermute_b32_returning_zero_for_disabled_source_lanes() {
     words.extend_from_slice(&vop1_mov_lit(0, INDEX_BYTES));
     words.extend_from_slice(&vop1_mov_lit(1, SOURCE));
     words.extend_from_slice(&ds_bpermute(2, 0, 1, 4));
+    words.extend_from_slice(&mubuf_store_dword(2, 0));
     words.push(sopp(SOPP_OP_ENDPGM, 0));
     let ops = lift_bpermute(&words);
     let table = defs(&ops);
@@ -124,4 +126,47 @@ fn lifts_ds_bpermute_b32_returning_zero_for_disabled_source_lanes() {
         IrType::Scalar(ScalarType::Bool)
     );
     assert_eq!(table[&masked.1].op, IrOp::Const { bits: 0 });
+}
+
+#[test]
+fn lifts_ds_bpermute_b32_in_entry_block_before_first_exec_write_using_entry_ballot() {
+    let mut words = Vec::new();
+    words.extend_from_slice(&vop1_mov_lit(0, INDEX_BYTES));
+    words.extend_from_slice(&vop1_mov_lit(1, SOURCE));
+    words.extend_from_slice(&ds_bpermute(2, 0, 1, 0));
+    words.extend_from_slice(&[sop1(SOP1_OP_MOV_B32, 126, SRC_LITERAL), 0b0001]);
+    words.extend_from_slice(&mubuf_store_dword(2, 0));
+    words.push(sopp(SOPP_OP_ENDPGM, 0));
+    let ops = lift_bpermute(&words);
+    let table = defs(&ops);
+
+    assert!(ops.iter().any(|inst| matches!(
+        inst.op,
+        IrOp::Subgroup {
+            op: SubgroupOp::Ballot,
+            ..
+        }
+    )));
+    let (gathered, args) = shuffle_of(&ops, ScalarType::U32);
+    let (source_active, active_args) = shuffle_of(&ops, ScalarType::Bool);
+    assert_eq!(args[1], active_args[1]);
+    let select_count = ops
+        .iter()
+        .filter(|inst| matches!(inst.op, IrOp::Select { .. }))
+        .count();
+    assert_eq!(select_count, 1);
+    let masked = ops
+        .iter()
+        .find_map(|inst| match inst.op {
+            IrOp::Select {
+                cond,
+                if_true,
+                if_false,
+            } if cond == source_active && if_true == gathered => Some(if_false),
+            _ => None,
+        })
+        .unwrap_or_else(|| {
+            panic!("entry-block bpermute before exec write must mask inactive source lanes")
+        });
+    assert_eq!(table[&masked].op, IrOp::Const { bits: 0 });
 }

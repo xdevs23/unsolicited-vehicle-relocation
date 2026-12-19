@@ -2,38 +2,23 @@
 
 use std::collections::BTreeMap;
 
-use uvr_registry_core::LayerStore;
 use uvr_shader_core::{
-    BinaryOp, ComparePredicate, DecodedContainer, IrModule, IrOp, IrType, IsaLifterSlot,
-    RegisterContract, ScalarType, ShaderStage, UnaryOp, ValueId, WaveSize,
+    BinaryOp, ComparePredicate, IrModule, IrOp, IrType, ScalarType, UnaryOp, ValueId, WaveSize,
 };
 
 use crate::opcodes::{
-    SOP1_OP_FF1_I32_B64, SOP1_OP_FLBIT_I32_B64, SOP1_OP_MOV_B32, SOPP_OP_ENDPGM, VOP3_MAD_F32,
-    VOP3_MAX3_F32, VOP3_MAX3_I32, VOP3_MAX3_U32, VOP3_MIN3_F32, VOP3_MIN3_I32, VOP3_MIN3_U32,
-    VOP3P_DOT2_I32_I16, VOP3P_DOT2_U32_U16,
+    SOP1_OP_FF1_I32_B64, SOP1_OP_FLBIT_I32_B64, SOP1_OP_MOV_B32, SOPP_OP_ENDPGM, VOP_MOV_B32,
+    VOP3_MAD_F32, VOP3_MAX3_F32, VOP3_MAX3_I32, VOP3_MAX3_U32, VOP3_MIN3_F32, VOP3_MIN3_I32,
+    VOP3_MIN3_U32, VOP3P_DOT2_I32_I16, VOP3P_DOT2_U32_U16,
 };
 use crate::operand::SMEM_SOFFSET_NULL;
-use crate::register;
+use crate::tests_exec_waterfall::{
+    lift_compute as lift_compute_wave, mubuf_store_dword, sop1, sopp, vop1,
+};
+use crate::tests_ir_eval::vop1_mov_lit;
 
-fn words_to_bytes(words: &[u32]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(words.len() * 4);
-    for &w in words {
-        out.extend_from_slice(&w.to_le_bytes());
-    }
-    out
-}
-
-fn sopp(op: u8, simm16: i16) -> u32 {
-    (0x17Fu32 << 23) | (u32::from(op) << 16) | u32::from(u16::from_ne_bytes(simm16.to_ne_bytes()))
-}
-
-fn sop1(op: u8, sdst: u8, src0: u8) -> u32 {
-    (0x17Du32 << 23) | (u32::from(sdst & 0x7F) << 16) | (u32::from(op) << 8) | u32::from(src0)
-}
-
-fn vop1_mov_lit(vdst: u8, lit: u32) -> [u32; 2] {
-    [0x7E00_02FFu32 | (u32::from(vdst) << 17), lit]
+fn lift_compute(words: &[u32]) -> IrModule {
+    lift_compute_wave(words, WaveSize::Wave32)
 }
 
 fn vop3_mods(
@@ -81,34 +66,6 @@ fn smem(op: u8, sdata: u8, sbase: u8, offset: u32) -> [u32; 2] {
         w0,
         (u32::from(SMEM_SOFFSET_NULL) << 25) | (offset & 0x001F_FFFF),
     ]
-}
-
-fn lift_compute(words: &[u32]) -> IrModule {
-    let container = DecodedContainer {
-        stage: ShaderStage::Compute,
-        hw_stage: ShaderStage::Compute,
-        bytecode: words_to_bytes(words),
-        bindings: Vec::new(),
-        register_contract: RegisterContract {
-            user_sgpr_count: 12,
-            input_vgpr_count: 4,
-            wave_size: WaveSize::Wave32,
-            workgroup_size: [64, 1, 1],
-            interpolants: Vec::new(),
-            vertex_inputs: Vec::new(),
-            fragment_attr_locations: Vec::new(),
-        },
-        content_digest: [0x44u8; 32],
-    };
-    let mut store = LayerStore::new();
-    register(&mut store);
-    let Ok(lifter) = store.one::<IsaLifterSlot>() else {
-        panic!("gfx10 lifter must be registered");
-    };
-    match lifter.lift(&container) {
-        Ok(module) => module,
-        Err(err) => panic!("expected compute shader to lift cleanly, got {err}"),
-    }
 }
 
 fn as_i32(bits: u64) -> i32 {
@@ -249,6 +206,7 @@ fn lifts_vop3_min3_and_max3_i32_u32_without_float_modifiers_and_f32_with_modifie
             words.extend_from_slice(&vop1_mov_lit(reg_u8, val));
         }
         words.extend_from_slice(&vop3_mods(op, 3, [256, 257, 258], 0x7, 0x7, 1, true));
+        words.extend_from_slice(&mubuf_store_dword(3, 0));
         words.push(sopp(SOPP_OP_ENDPGM, 0));
         let module = lift_compute(&words);
         let ops = &module.blocks[0].instructions;
@@ -281,6 +239,8 @@ fn lifts_vop3_min3_and_max3_i32_u32_without_float_modifiers_and_f32_with_modifie
         0,
         true,
     ));
+    f32_words.extend_from_slice(&mubuf_store_dword(2, 0));
+    f32_words.extend_from_slice(&mubuf_store_dword(3, 4));
     f32_words.push(sopp(SOPP_OP_ENDPGM, 0));
     let f32_mod = lift_compute(&f32_words);
     let f32_ops = &f32_mod.blocks[0].instructions;
@@ -316,7 +276,14 @@ fn lifts_vop3_min3_and_max3_i32_u32_without_float_modifiers_and_f32_with_modifie
 #[test]
 fn lifts_vop3_mad_f32_with_source_and_output_modifiers() {
     let inst = vop3_mods(VOP3_MAD_F32, 3, [256, 257, 258], 0x1, 0x2, 1, true);
-    let words = [inst[0], inst[1], sopp(SOPP_OP_ENDPGM, 0)];
+    let store = mubuf_store_dword(3, 0);
+    let words = [
+        inst[0],
+        inst[1],
+        store[0],
+        store[1],
+        sopp(SOPP_OP_ENDPGM, 0),
+    ];
     let module = lift_compute(&words);
     let ops = &module.blocks[0].instructions;
     assert!(!ops.iter().any(|i| matches!(i.op, IrOp::Fma { .. })));
@@ -377,12 +344,16 @@ fn lifts_sop1_ff1_and_flbit_i32_b64_with_exact_64bit_semantics() {
             (SOP1_OP_FF1_I32_B64, exp_ff1),
             (SOP1_OP_FLBIT_I32_B64, exp_flbit),
         ] {
+            let store = mubuf_store_dword(0, 0);
             let words = [
                 sop1(SOP1_OP_MOV_B32, 2, 0xFF),
                 lo,
                 sop1(SOP1_OP_MOV_B32, 3, 0xFF),
                 hi,
                 sop1(op, 4, 2),
+                vop1(VOP_MOV_B32, 0, 4),
+                store[0],
+                store[1],
                 sopp(SOPP_OP_ENDPGM, 0),
             ];
             let module = lift_compute(&words);
@@ -396,14 +367,24 @@ fn descriptor_tracking_counts_ff1_and_flbit_b64_high_sgpr_as_scalar_read() {
     for op in [SOP1_OP_FF1_I32_B64, SOP1_OP_FLBIT_I32_B64] {
         let load4 = smem(0x02, 4, 8, 0x00);
         let use_buf = smem(0x08, 12, 4, 0x00);
-        let words = [
+        let mut words = vec![
             load4[0],
             load4[1],
             sop1(op, 10, 6),
             use_buf[0],
             use_buf[1],
-            sopp(SOPP_OP_ENDPGM, 0),
+            vop1(VOP_MOV_B32, 0, 4),
+            vop1(VOP_MOV_B32, 1, 5),
+            vop1(VOP_MOV_B32, 2, 10),
+            vop1(VOP_MOV_B32, 3, 12),
         ];
+        for (idx, reg) in [0u8, 1, 2, 3].into_iter().enumerate() {
+            let Ok(off) = u16::try_from(idx * 4) else {
+                panic!("store offset overflow");
+            };
+            words.extend_from_slice(&mubuf_store_dword(reg, off));
+        }
+        words.push(sopp(SOPP_OP_ENDPGM, 0));
         let module = lift_compute(&words);
         let load_count = module.blocks[0]
             .instructions
@@ -490,6 +471,7 @@ fn lifts_vop3p_dot2_i32_i16_and_u32_u16_unclamped_and_clamped() {
         words.extend_from_slice(&vop1_mov_lit(1, s1));
         words.extend_from_slice(&vop1_mov_lit(2, s2));
         words.extend_from_slice(&vop3p(op, 3, [256, 257, 258], opsel, opsel_hi, clamp));
+        words.extend_from_slice(&mubuf_store_dword(3, 0));
         words.push(sopp(SOPP_OP_ENDPGM, 0));
         let module = lift_compute(&words);
         assert_eq!(eval_int_ir(&module), expected);

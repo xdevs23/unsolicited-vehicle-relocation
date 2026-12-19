@@ -6,6 +6,9 @@ use uvr_shader_core::{
     BinaryOp, BlockId, IrBlock, IrInst, IrOp, IrType, ScalarType, SubgroupOp, ValueId, WaveSize,
 };
 
+pub use crate::ssa_fold::RegKey;
+use crate::ssa_fold::SsaFoldCache;
+use crate::ssa_phi::PhiStore;
 use crate::ssa_rewrite::map_uses_in_op;
 
 fn block_idx(block: BlockId) -> usize {
@@ -16,60 +19,19 @@ fn val_idx(val: ValueId) -> usize {
     usize::try_from(val.0).unwrap_or(0)
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum RegKey {
-    Sgpr(u8),
-    Vgpr(u8),
-    Ttmp(u8),
-    Scc,
-    VccLo,
-    VccHi,
-    ExecLo,
-    ExecHi,
-    M0,
-    CfgRoute(u32),
-}
-
-impl RegKey {
-    #[must_use]
-    pub const fn canonical_type(self) -> IrType {
-        match self {
-            Self::Scc => IrType::Scalar(ScalarType::Bool),
-            Self::Sgpr(_)
-            | Self::Vgpr(_)
-            | Self::Ttmp(_)
-            | Self::VccLo
-            | Self::VccHi
-            | Self::ExecLo
-            | Self::ExecHi
-            | Self::M0
-            | Self::CfgRoute(_) => IrType::Scalar(ScalarType::U32),
-        }
-    }
-}
-
-struct PhiSlot {
-    id: ValueId,
-    ty: IrType,
-    incoming: Vec<(BlockId, ValueId)>,
-    alive: bool,
-}
-
 pub struct SsaBuilder {
     blocks: Vec<IrBlock>,
-    block_phis: Vec<Vec<PhiSlot>>,
     entry_prefix: Vec<IrInst>,
     preds: Vec<Vec<BlockId>>,
     current_def: Vec<BTreeMap<RegKey, ValueId>>,
     sealed: Vec<bool>,
     incomplete_phis: Vec<Vec<(RegKey, ValueId)>>,
     value_types: Vec<IrType>,
-    phi_loc: Vec<Option<(usize, usize)>>,
-    redirects: Vec<Option<ValueId>>,
-    phi_users: Vec<Vec<ValueId>>,
-    const_values: BTreeMap<ValueId, u64>,
+    phis: PhiStore,
+    fold: SsaFoldCache,
     wave_size: WaveSize,
     exec_modified: bool,
+    entry_exec_written: bool,
 }
 
 impl SsaBuilder {
@@ -81,22 +43,19 @@ impl SsaBuilder {
                 instructions: Vec::new(),
             })
             .collect();
-        let block_phis = (0..count).map(|_| Vec::new()).collect();
         Self {
             blocks,
-            block_phis,
             entry_prefix: Vec::new(),
             preds,
             current_def: vec![BTreeMap::new(); count],
             sealed: vec![false; count],
             incomplete_phis: vec![Vec::new(); count],
             value_types: Vec::new(),
-            phi_loc: Vec::new(),
-            redirects: Vec::new(),
-            phi_users: Vec::new(),
-            const_values: BTreeMap::new(),
+            phis: PhiStore::new(count),
+            fold: SsaFoldCache::default(),
             wave_size,
             exec_modified: false,
+            entry_exec_written: false,
         }
     }
 
@@ -131,6 +90,77 @@ impl SsaBuilder {
     }
 
     #[must_use]
+    pub fn is_entry_exec_untouched(&self, block: BlockId) -> bool {
+        block == BlockId(0)
+            && self.preds.first().is_some_and(Vec::is_empty)
+            && !self.entry_exec_written
+    }
+
+    #[must_use]
+    pub fn bitcast_source(&self, val: ValueId) -> Option<ValueId> {
+        let src = self.fold.bitcast_source(self.resolve_val(val))?;
+        Some(self.resolve_val(src))
+    }
+
+    #[must_use]
+    pub fn u64_pair(&self, val: ValueId) -> Option<(ValueId, ValueId)> {
+        let (lo, hi) = self.fold.u64_pair(self.resolve_val(val))?;
+        Some((self.resolve_val(lo), self.resolve_val(hi)))
+    }
+
+    pub fn record_u64_pair(&mut self, val: ValueId, lo: ValueId, hi: ValueId) {
+        let (val, lo, hi) = (
+            self.resolve_val(val),
+            self.resolve_val(lo),
+            self.resolve_val(hi),
+        );
+        self.fold.record_u64_pair(val, (lo, hi));
+    }
+
+    #[must_use]
+    pub fn split_u64_source(&self, lo: ValueId, hi: ValueId) -> Option<ValueId> {
+        let src = self
+            .fold
+            .split_u64_source(self.resolve_val(lo), self.resolve_val(hi))?;
+        Some(self.resolve_val(src))
+    }
+
+    pub fn record_split_u64_source(&mut self, lo: ValueId, hi: ValueId, val: ValueId) {
+        let (lo, hi, val) = (
+            self.resolve_val(lo),
+            self.resolve_val(hi),
+            self.resolve_val(val),
+        );
+        self.fold.record_split_u64(lo, hi, val);
+    }
+
+    pub fn entry_lane_id(&mut self) -> ValueId {
+        if let Some(id) = self.fold.entry_lane_id() {
+            return id;
+        }
+        let op = IrOp::Subgroup {
+            op: SubgroupOp::LaneId,
+            args: Vec::new(),
+        };
+        let id = self.push_entry_inst(IrType::Scalar(ScalarType::U32), op);
+        self.fold.set_entry_lane_id(id);
+        id
+    }
+
+    pub fn entry_lane_id_u64(&mut self) -> ValueId {
+        if let Some(id) = self.fold.entry_lane_id_u64() {
+            return id;
+        }
+        let lane_u32 = self.entry_lane_id();
+        let id = self.push_entry_inst(
+            IrType::Scalar(ScalarType::U64),
+            IrOp::Convert { value: lane_u32 },
+        );
+        self.fold.set_entry_lane_id_u64(id);
+        id
+    }
+
+    #[must_use]
     pub fn value_type(&self, val: ValueId) -> IrType {
         self.value_types
             .get(val_idx(val))
@@ -141,44 +171,19 @@ impl SsaBuilder {
     fn alloc_value(&mut self, ty: IrType) -> ValueId {
         let id = ValueId(u32::try_from(self.value_types.len()).unwrap_or(0));
         self.value_types.push(ty);
-        self.phi_loc.push(None);
-        self.redirects.push(None);
-        self.phi_users.push(Vec::new());
+        self.phis.on_alloc_value();
         id
     }
 
-    fn resolve_val(&self, mut val: ValueId) -> ValueId {
-        while let Some(next) = self.redirects.get(val_idx(val)).copied().flatten() {
-            val = next;
-        }
-        val
-    }
-
-    fn resolve_val_mut(&mut self, val: ValueId) -> ValueId {
-        let Some(first) = self.redirects.get(val_idx(val)).copied().flatten() else {
-            return val;
-        };
-        let root = self.resolve_val(first);
-        if first != root {
-            let mut cur = val;
-            while let Some(next) = self.redirects.get(val_idx(cur)).copied().flatten() {
-                self.redirects[val_idx(cur)] = Some(root);
-                cur = next;
-            }
-        }
-        root
-    }
-
-    fn is_live_phi(&self, val: ValueId) -> bool {
-        self.phi_loc
-            .get(val_idx(val))
-            .copied()
-            .flatten()
-            .is_some_and(|(b_idx, p_idx)| self.block_phis[b_idx][p_idx].alive)
+    fn resolve_val(&self, val: ValueId) -> ValueId {
+        self.phis.resolve(val)
     }
 
     pub fn emit(&mut self, block: BlockId, result_type: IrType, op: IrOp) -> ValueId {
         let id = self.alloc_value(result_type);
+        if let IrOp::Bitcast { value } = op {
+            self.fold.record_bitcast(id, value);
+        }
         let idx = block_idx(block);
         self.blocks[idx].instructions.push(IrInst {
             result: Some(id),
@@ -197,42 +202,44 @@ impl SsaBuilder {
         });
     }
 
-    pub fn emit_const(&mut self, block: BlockId, scalar: ScalarType, bits: u64) -> ValueId {
-        let id = self.emit(block, IrType::Scalar(scalar), IrOp::Const { bits });
-        self.const_values.extend([(id, bits)]);
+    pub fn emit_const(&mut self, scalar: ScalarType, bits: u64) -> ValueId {
+        if let Some(id) = self.fold.get_const(scalar, bits) {
+            return id;
+        }
+        let id = self.push_entry_inst(IrType::Scalar(scalar), IrOp::Const { bits });
+        self.fold.record_const(scalar, bits, id);
         id
     }
 
     #[must_use]
     pub fn const_bits(&self, val: ValueId) -> Option<u64> {
-        self.const_values.get(&self.resolve_val(val)).copied()
+        self.fold.const_bits(self.resolve_val(val))
     }
 
     fn alloc_phi(&mut self, block: BlockId, ty: IrType) -> ValueId {
         let id = self.alloc_value(ty);
-        let b_idx = block_idx(block);
-        let p_idx = self.block_phis[b_idx].len();
-        self.block_phis[b_idx].push(PhiSlot {
-            id,
-            ty,
-            incoming: Vec::new(),
-            alive: true,
-        });
-        self.phi_loc[val_idx(id)] = Some((b_idx, p_idx));
+        self.phis.record_phi(block_idx(block), id, ty);
         id
     }
 
-    pub fn write_reg(&mut self, reg: RegKey, block: BlockId, value: ValueId) {
+    fn write_reg_inner(&mut self, reg: RegKey, block: BlockId, value: ValueId) {
         debug_assert_eq!(self.value_type(value), reg.canonical_type());
-        let resolved = self.resolve_val_mut(value);
+        let resolved = self.phis.resolve_mut(value);
         let idx = block_idx(block);
         *self.current_def[idx].entry(reg).or_insert(resolved) = resolved;
+    }
+
+    pub fn write_reg(&mut self, reg: RegKey, block: BlockId, value: ValueId) {
+        if block == BlockId(0) && matches!(reg, RegKey::ExecLo | RegKey::ExecHi) {
+            self.entry_exec_written = true;
+        }
+        self.write_reg_inner(reg, block, value);
     }
 
     pub fn read_reg(&mut self, reg: RegKey, block: BlockId) -> ValueId {
         let idx = block_idx(block);
         if let Some(&val) = self.current_def[idx].get(&reg) {
-            let resolved = self.resolve_val_mut(val);
+            let resolved = self.phis.resolve_mut(val);
             if resolved != val
                 && let Some(slot) = self.current_def[idx].get_mut(&reg)
             {
@@ -257,10 +264,10 @@ impl SsaBuilder {
             self.read_reg(reg, pred)
         } else {
             let phi = self.alloc_phi(block, ty);
-            self.write_reg(reg, block, phi);
+            self.write_reg_inner(reg, block, phi);
             self.add_phi_operands(reg, block, phi)
         };
-        self.write_reg(reg, block, val);
+        self.write_reg_inner(reg, block, val);
         val
     }
 
@@ -276,9 +283,8 @@ impl SsaBuilder {
 
     fn materialize_entry_exec(&mut self, reg: RegKey) -> ValueId {
         let entry = BlockId(0);
-        let bool_ty = IrType::Scalar(ScalarType::Bool);
         let u32_ty = IrType::Scalar(ScalarType::U32);
-        let true_val = self.push_entry_inst(bool_ty, IrOp::Const { bits: 1 });
+        let true_val = self.emit_const(ScalarType::Bool, 1);
         match self.wave_size {
             WaveSize::Wave32 => {
                 let ballot = self.push_entry_inst(
@@ -288,12 +294,12 @@ impl SsaBuilder {
                         args: vec![true_val],
                     },
                 );
-                self.write_reg(RegKey::ExecLo, entry, ballot);
+                self.write_reg_inner(RegKey::ExecLo, entry, ballot);
                 ballot
             }
             WaveSize::Wave64 => {
                 let u64_ty = IrType::Scalar(ScalarType::U64);
-                let shift_32 = self.push_entry_inst(u64_ty, IrOp::Const { bits: 32 });
+                let shift_32 = self.emit_const(ScalarType::U64, 32);
                 let ballot64 = self.push_entry_inst(
                     u64_ty,
                     IrOp::Subgroup {
@@ -311,11 +317,13 @@ impl SsaBuilder {
                 );
                 let lo = self.push_entry_inst(u32_ty, IrOp::Convert { value: ballot64 });
                 let hi = self.push_entry_inst(u32_ty, IrOp::Convert { value: hi64 });
+                self.fold.record_split_u64(lo, hi, ballot64);
+                self.fold.record_u64_pair(ballot64, (lo, hi));
                 if !self.current_def[0].contains_key(&RegKey::ExecLo) {
-                    self.write_reg(RegKey::ExecLo, entry, lo);
+                    self.write_reg_inner(RegKey::ExecLo, entry, lo);
                 }
                 if !self.current_def[0].contains_key(&RegKey::ExecHi) {
-                    self.write_reg(RegKey::ExecHi, entry, hi);
+                    self.write_reg_inner(RegKey::ExecHi, entry, hi);
                 }
                 if reg == RegKey::ExecLo { lo } else { hi }
             }
@@ -328,8 +336,8 @@ impl SsaBuilder {
         {
             return self.materialize_entry_exec(reg);
         }
-        let id = self.push_entry_inst(reg.canonical_type(), IrOp::Const { bits: 0 });
-        self.write_reg(reg, BlockId(0), id);
+        let id = self.emit_const(reg.canonical_scalar(), 0);
+        self.write_reg_inner(reg, BlockId(0), id);
         id
     }
 
@@ -341,72 +349,7 @@ impl SsaBuilder {
             let val = self.read_reg(reg, pred);
             incoming.push((pred, val));
         }
-        for (_, op_val) in &mut incoming {
-            *op_val = self.resolve_val_mut(*op_val);
-        }
-        for &(_, op_val) in &incoming {
-            if op_val != phi && self.is_live_phi(op_val) {
-                let users = &mut self.phi_users[val_idx(op_val)];
-                if users.last() != Some(&phi) {
-                    users.push(phi);
-                }
-            }
-        }
-        if let Some((slot_b, slot_p)) = self.phi_loc.get(val_idx(phi)).copied().flatten() {
-            self.block_phis[slot_b][slot_p].incoming = incoming;
-        }
-        self.try_remove_trivial_phi(phi)
-    }
-
-    fn try_collapse_single_phi(&mut self, phi: ValueId) -> Option<Vec<ValueId>> {
-        let p_val_idx = val_idx(phi);
-        let (b_idx, p_idx) = self.phi_loc.get(p_val_idx).copied().flatten()?;
-        if !self.block_phis[b_idx][p_idx].alive {
-            return None;
-        }
-
-        let mut incoming = std::mem::take(&mut self.block_phis[b_idx][p_idx].incoming);
-        let mut same: Option<ValueId> = None;
-        for (_, op_val) in &mut incoming {
-            let resolved = self.resolve_val_mut(*op_val);
-            *op_val = resolved;
-            if resolved == phi || same == Some(resolved) {
-                continue;
-            }
-            if same.is_some() {
-                self.block_phis[b_idx][p_idx].incoming = incoming;
-                return None;
-            }
-            same = Some(resolved);
-        }
-
-        let Some(rep) = same else {
-            self.block_phis[b_idx][p_idx].incoming = incoming;
-            return None;
-        };
-
-        self.block_phis[b_idx][p_idx].alive = false;
-        self.redirects[p_val_idx] = Some(rep);
-        let users = std::mem::take(&mut self.phi_users[p_val_idx]);
-        if self.is_live_phi(rep) {
-            let rep_idx = val_idx(rep);
-            for &u in &users {
-                if u != rep && self.is_live_phi(u) {
-                    self.phi_users[rep_idx].push(u);
-                }
-            }
-        }
-        Some(users)
-    }
-
-    fn try_remove_trivial_phi(&mut self, root_phi: ValueId) -> ValueId {
-        let mut worklist = vec![root_phi];
-        while let Some(candidate) = worklist.pop() {
-            if let Some(users) = self.try_collapse_single_phi(candidate) {
-                worklist.extend(users);
-            }
-        }
-        self.resolve_val_mut(root_phi)
+        self.phis.set_operands_and_collapse(phi, incoming)
     }
 
     pub fn seal_block(&mut self, block: BlockId) {
@@ -430,42 +373,24 @@ impl SsaBuilder {
     #[must_use]
     pub fn finish(mut self) -> Vec<IrBlock> {
         let mut blocks = std::mem::take(&mut self.blocks);
-        let mut block_phis = std::mem::take(&mut self.block_phis);
         let mut entry_prefix = std::mem::take(&mut self.entry_prefix);
 
-        for (idx, (block, phis)) in blocks.iter_mut().zip(block_phis.iter_mut()).enumerate() {
-            let live_phi_count = phis.iter().filter(|slot| slot.alive).count();
+        for (idx, block) in blocks.iter_mut().enumerate() {
+            let live_phi_count = self.phis.live_phi_count(idx);
             let prefix_len = if idx == 0 { entry_prefix.len() } else { 0 };
             let body = std::mem::take(&mut block.instructions);
             let mut assembled = Vec::with_capacity(live_phi_count + prefix_len + body.len());
 
-            for slot in phis.drain(..) {
-                if !slot.alive {
-                    continue;
-                }
-                let mut incoming = slot.incoming;
-                for (_, val) in &mut incoming {
-                    *val = self.resolve_val_mut(*val);
-                }
-                assembled.push(IrInst {
-                    result: Some(slot.id),
-                    result_type: slot.ty,
-                    op: IrOp::Phi { incoming },
-                });
-            }
+            self.phis.drain_block_live_phis(idx, &mut assembled);
 
-            if idx == 0 {
-                for mut inst in entry_prefix.drain(..) {
-                    map_uses_in_op(&mut inst.op, &mut |val| {
-                        *val = self.resolve_val_mut(*val);
-                    });
-                    assembled.push(inst);
-                }
-            }
-
-            for mut inst in body {
+            let insts = (idx == 0)
+                .then(|| entry_prefix.drain(..))
+                .into_iter()
+                .flatten()
+                .chain(body);
+            for mut inst in insts {
                 map_uses_in_op(&mut inst.op, &mut |val| {
-                    *val = self.resolve_val_mut(*val);
+                    *val = self.phis.resolve_mut(*val);
                 });
                 assembled.push(inst);
             }

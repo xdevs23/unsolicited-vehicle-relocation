@@ -79,13 +79,13 @@ fn build_exp_vec4(ctx: &mut LiftContext<'_>, block: BlockId, args: &ExpArgs) -> 
                             IrOp::Convert { value: half },
                         )
                     } else {
-                        ctx.ssa.emit_const(block, ScalarType::F32, 0)
+                        ctx.ssa.emit_const(ScalarType::F32, 0)
                     };
                     elements.push(elem);
                 }
             } else {
-                elements.push(ctx.ssa.emit_const(block, ScalarType::F32, 0));
-                elements.push(ctx.ssa.emit_const(block, ScalarType::F32, 0));
+                elements.push(ctx.ssa.emit_const(ScalarType::F32, 0));
+                elements.push(ctx.ssa.emit_const(ScalarType::F32, 0));
             }
         }
     } else {
@@ -94,7 +94,7 @@ fn build_exp_vec4(ctx: &mut LiftContext<'_>, block: BlockId, args: &ExpArgs) -> 
                 let raw = ctx.ssa.read_reg(RegKey::Vgpr(args.vsrc[lane]), block);
                 ctx.ensure_scalar(block, raw, ScalarType::F32)
             } else {
-                ctx.ssa.emit_const(block, ScalarType::F32, 0)
+                ctx.ssa.emit_const(ScalarType::F32, 0)
             };
             elements.push(elem);
         }

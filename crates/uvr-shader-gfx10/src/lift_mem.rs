@@ -73,7 +73,7 @@ pub fn add_byte_stride(
     if delta == 0 {
         return base;
     }
-    let step = ctx.ssa.emit_const(block, ScalarType::U32, u64::from(delta));
+    let step = ctx.ssa.emit_const(ScalarType::U32, u64::from(delta));
     add_u32(ctx, block, base, step)
 }
 
@@ -107,9 +107,7 @@ pub fn lift_smem(
     }
 
     let imm_u32 = u32::from_ne_bytes(args.offset.to_ne_bytes());
-    let mut base_off = ctx
-        .ssa
-        .emit_const(block, ScalarType::U32, u64::from(imm_u32));
+    let mut base_off = ctx.ssa.emit_const(ScalarType::U32, u64::from(imm_u32));
     if args.soffset != SMEM_SOFFSET_NULL {
         let soff = ctx.ssa.read_reg(RegKey::Sgpr(args.soffset), block);
         base_off = add_u32(ctx, block, base_off, soff);
@@ -159,15 +157,11 @@ pub fn compute_buffer_offset(
     binding_index: u32,
     dwords: u8,
 ) -> ValueId {
-    let mut off = ctx
-        .ssa
-        .emit_const(block, ScalarType::U32, u64::from(args.offset));
+    let mut off = ctx.ssa.emit_const(ScalarType::U32, u64::from(args.offset));
     if args.idxen {
         let vindex = ctx.ssa.read_reg(RegKey::Vgpr(args.vaddr), block);
         let stride = buffer_index_stride_bytes(ctx, binding_index, dwords);
-        let stride_const = ctx
-            .ssa
-            .emit_const(block, ScalarType::U32, u64::from(stride));
+        let stride_const = ctx.ssa.emit_const(ScalarType::U32, u64::from(stride));
         let scaled = ctx.ssa.emit(
             block,
             IrType::Scalar(ScalarType::U32),
@@ -303,9 +297,7 @@ pub fn lift_flat(
 ) -> Result<(), ShaderError> {
     let vaddr = ctx.ssa.read_reg(RegKey::Vgpr(args.addr), block);
     let imm_bits = u32::from_ne_bytes(args.offset.to_ne_bytes());
-    let imm = ctx
-        .ssa
-        .emit_const(block, ScalarType::U32, u64::from(imm_bits));
+    let imm = ctx.ssa.emit_const(ScalarType::U32, u64::from(imm_bits));
     let base_off = add_u32(ctx, block, vaddr, imm);
     let (is_store, dwords) = match args.op {
         0x30..=0x40 => return lift_flat_atomic(ctx, block, args, base_off, pc),

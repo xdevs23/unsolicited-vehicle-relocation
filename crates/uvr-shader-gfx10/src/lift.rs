@@ -9,10 +9,12 @@ use uvr_shader_core::{
 use crate::cfg::{CfgTerminator, ControlFlowGraph};
 use crate::decoder::{DecodedProgram, Gfx10InstKind};
 use crate::descriptor_track::{DescriptorFetchKind, find_descriptor_fetch_pcs, ranges_overlap};
+use crate::ir_dce::eliminate_dead_instructions;
 use crate::lift_atomic::lift_ds_or_flat;
 use crate::lift_bindings::reconcile_bindings;
 use crate::lift_exp::{ExpArgs, lift_exp, lift_vintrp};
 use crate::lift_image::{MimgArgs, lift_mimg};
+use crate::lift_lanes::BlockCseCache;
 use crate::lift_mem::{BufferArgs, SmemArgs, lift_mtbuf, lift_mubuf, lift_smem};
 use crate::lift_scalar::{lift_sop1, lift_sopp_body};
 use crate::lift_sop2::{lift_sop2, lift_sopc};
@@ -31,6 +33,7 @@ pub struct LiftContext<'a> {
     pub ssa: SsaBuilder,
     pub descriptor_fetch_pcs: HashMap<usize, DescriptorFetchKind>,
     pub sgpr_descriptor_slot: HashMap<u8, (u32, u8)>,
+    pub cse_cache: BlockCseCache,
     pub max_vgpr: u8,
 }
 
@@ -113,6 +116,7 @@ impl<'a> LiftContext<'a> {
             ssa,
             descriptor_fetch_pcs,
             sgpr_descriptor_slot: HashMap::new(),
+            cse_cache: BlockCseCache::default(),
             max_vgpr,
         }
     }
@@ -427,6 +431,7 @@ pub fn lift_module(
     );
 
     for cfg_block in &cfg.blocks {
+        ctx.cse_cache.clear();
         if !cfg.back_edge_preds.contains_key(&cfg_block.id) {
             ctx.ssa.seal_block(cfg_block.id);
         }
@@ -457,9 +462,7 @@ pub fn lift_module(
         }
 
         if let Some((slot, val)) = cfg_block.cfg_route_write {
-            let route_val = ctx
-                .ssa
-                .emit_const(cfg_block.id, ScalarType::U32, u64::from(val));
+            let route_val = ctx.ssa.emit_const(ScalarType::U32, u64::from(val));
             ctx.ssa
                 .write_reg(RegKey::CfgRoute(slot), cfg_block.id, route_val);
         }
@@ -472,13 +475,16 @@ pub fn lift_module(
     }
 
     let blocks = ctx.ssa.finish();
-    Ok(IrModule {
+    let mut module = IrModule {
         stage: container.stage,
         hw_stage: container.hw_stage,
         wave_size: program.wave_size,
         workgroup_size: container.register_contract.workgroup_size,
         entry_block: BlockId(0),
-        bindings: reconcile_bindings(&container.bindings, &blocks),
+        bindings: Vec::new(),
         blocks,
-    })
+    };
+    eliminate_dead_instructions(&mut module);
+    module.bindings = reconcile_bindings(&container.bindings, &module.blocks);
+    Ok(module)
 }

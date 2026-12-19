@@ -323,10 +323,10 @@ fn wave64_waterfall_splits_entry_ballot_and_preserves_partial_entry_write() {
 
 #[test]
 fn readfirstlane_without_exec_writes_emits_one_arg_and_unread_exec_emits_no_ballot() {
-    let rfl_mod = lift_compute(
-        &[vop1(VOP_READFIRSTLANE_B32, 0, 256), sopp(SOPP_OP_ENDPGM, 0)],
-        WaveSize::Wave32,
-    );
+    let mut rfl_words = vec![vop1(VOP_READFIRSTLANE_B32, 0, 256), vop1(VOP_MOV_B32, 1, 0)];
+    rfl_words.extend_from_slice(&mubuf_store_dword(1, 0));
+    rfl_words.push(sopp(SOPP_OP_ENDPGM, 0));
+    let rfl_mod = lift_compute(&rfl_words, WaveSize::Wave32);
     let broadcasts = find_broadcast_firsts(&rfl_mod);
     assert_eq!(broadcasts.len(), 1);
     assert_eq!(broadcasts[0].1.len(), 1);

@@ -57,6 +57,34 @@ fn mimg_sample(dmask: u8, dim: u8, vdata: u8, vaddr: u8, srsrc: u8, ssamp: u8) -
     [w0, w1]
 }
 
+fn v_mov_sgpr(vdst: u8, sgpr: u8) -> u32 {
+    (0x3Fu32 << 25) | (u32::from(vdst) << 17) | (0x01u32 << 9) | u32::from(sgpr)
+}
+
+fn exp_mrt(target: u8, en: u8, vsrc: [u8; 4]) -> [u32; 2] {
+    let w0 = (0x3Eu32 << 26) | (u32::from(target & 0x3F) << 4) | u32::from(en & 0xF);
+    let w1 = (u32::from(vsrc[3]) << 24)
+        | (u32::from(vsrc[2]) << 16)
+        | (u32::from(vsrc[1]) << 8)
+        | u32::from(vsrc[0]);
+    [w0, w1]
+}
+
+fn push_export_sgprs(words: &mut Vec<u32>, target: u8, sgprs: &[u8]) {
+    let mut vsrc = [0u8; 4];
+    for (idx, &s) in sgprs.iter().enumerate() {
+        let Ok(v) = u8::try_from(idx + 8) else {
+            panic!("vgpr index overflow");
+        };
+        words.push(v_mov_sgpr(v, s));
+        vsrc[idx] = v;
+    }
+    let Ok(en) = u8::try_from((1usize << sgprs.len()) - 1) else {
+        panic!("export mask overflow");
+    };
+    words.extend_from_slice(&exp_mrt(target, en, vsrc));
+}
+
 fn lift_fragment(words: &[u32]) -> IrModule {
     let container = DecodedContainer {
         stage: ShaderStage::Fragment,
@@ -94,6 +122,8 @@ fn tracks_descriptor_table_buffer_slots_across_arbitrary_sgprs() {
         smem(0x0A, 16, 0, 0x00),
     ]
     .concat();
+    push_export_sgprs(&mut words, 0, &[12, 13, 14, 15]);
+    push_export_sgprs(&mut words, 1, &[16, 17, 18, 19]);
     words.push(sopp(SOPP_OP_ENDPGM, 0));
 
     let module = lift_fragment(&words);
@@ -127,7 +157,12 @@ fn tracks_descriptor_table_buffer_slots_across_arbitrary_sgprs() {
 
 #[test]
 fn tracks_descriptor_table_texture_slot_without_table_buffer_binding() {
-    let mut words = [smem(0x03, 4, 8, 0x20), mimg_sample(0xF, 1, 0, 0, 4, 0)].concat();
+    let mut words = [
+        smem(0x03, 4, 8, 0x20),
+        mimg_sample(0xF, 1, 0, 0, 4, 0),
+        exp_mrt(0, 0xF, [0, 1, 2, 3]),
+    ]
+    .concat();
     words.push(sopp(SOPP_OP_ENDPGM, 0));
 
     let module = lift_fragment(&words);
@@ -168,15 +203,17 @@ fn tracks_descriptor_table_texture_slot_without_table_buffer_binding() {
 fn preserves_buffer_load_for_scalar_alu_smem_reads() {
     let load1 = smem(0x00, 4, 8, 0x00);
     let load4 = smem(0x02, 12, 8, 0x20);
-    let words = [
+    let mut words = vec![
         load1[0],
         load1[1],
         sop2(SOP2_OP_ADD_U32, 5, 4, 0x81),
         load4[0],
         load4[1],
         sop1(SOP1_OP_MOV_B32, 16, 13),
-        sopp(SOPP_OP_ENDPGM, 0),
     ];
+    push_export_sgprs(&mut words, 0, &[5, 12, 14, 15]);
+    push_export_sgprs(&mut words, 1, &[16]);
+    words.push(sopp(SOPP_OP_ENDPGM, 0));
 
     let module = lift_fragment(&words);
     let load_bindings: Vec<u32> = module.blocks[0]
@@ -198,6 +235,8 @@ fn resolves_self_overwriting_buffer_load_and_clears_slot_on_overwrite() {
         smem(0x08, 12, 4, 0x00),
     ]
     .concat();
+    push_export_sgprs(&mut words, 0, &[4, 5, 6, 7]);
+    push_export_sgprs(&mut words, 1, &[12]);
     words.push(sopp(SOPP_OP_ENDPGM, 0));
 
     let module = lift_fragment(&words);
@@ -216,14 +255,20 @@ fn resolves_self_overwriting_buffer_load_and_clears_slot_on_overwrite() {
 fn clears_tracked_descriptor_slot_on_partial_sgpr_overwrite() {
     let fetch = smem(0x03, 4, 8, 0x60);
     let sample = mimg_sample(0xF, 1, 0, 0, 4, 0);
+    let exp0 = exp_mrt(0, 0xF, [0, 1, 2, 3]);
+    let exp1 = exp_mrt(1, 0xF, [0, 1, 2, 3]);
     let words = [
         fetch[0],
         fetch[1],
         sample[0],
         sample[1],
+        exp0[0],
+        exp0[1],
         sop1(SOP1_OP_MOV_B32, 6, 0x80),
         sample[0],
         sample[1],
+        exp1[0],
+        exp1[1],
         sopp(SOPP_OP_ENDPGM, 0),
     ];
 
@@ -249,14 +294,19 @@ fn tracks_sampler_table_slots_with_16_byte_stride_while_resources_use_32_byte_st
         smem(0x08, 20, 16, 0x00),
         smem(0x02, 12, 2, 0x00),
         mimg_sample(0xF, 1, 0, 0, 4, 12),
+        exp_mrt(0, 0xF, [0, 1, 2, 3]),
         smem(0x02, 12, 2, 0x10),
         mimg_sample(0xF, 1, 0, 0, 4, 12),
+        exp_mrt(1, 0xF, [0, 1, 2, 3]),
         smem(0x02, 12, 2, 0x20),
         mimg_sample(0xF, 1, 0, 0, 4, 12),
+        exp_mrt(2, 0xF, [0, 1, 2, 3]),
         smem(0x02, 12, 2, 0x30),
         mimg_sample(0xF, 1, 0, 0, 4, 12),
+        exp_mrt(3, 0xF, [0, 1, 2, 3]),
     ]
     .concat();
+    push_export_sgprs(&mut words, 4, &[20]);
     words.push(sopp(SOPP_OP_ENDPGM, 0));
 
     let module = lift_fragment(&words);
@@ -333,12 +383,18 @@ fn tracks_merged_multi_sampler_s_load_dwordx8_and_dwordx16_sub_slots() {
         smem(0x03, 12, 0, 0x20),
         smem(0x03, 4, 2, 0x10),
         mimg_sample(0xF, 1, 0, 0, 12, 4),
+        exp_mrt(0, 0x1, [0, 0, 0, 0]),
         mimg_sample(0xF, 1, 0, 0, 12, 8),
+        exp_mrt(1, 0x1, [0, 0, 0, 0]),
         smem(0x04, 20, 2, 0x20),
         mimg_sample(0xF, 1, 0, 0, 12, 20),
+        exp_mrt(2, 0x1, [0, 0, 0, 0]),
         mimg_sample(0xF, 1, 0, 0, 12, 24),
+        exp_mrt(3, 0x1, [0, 0, 0, 0]),
         mimg_sample(0xF, 1, 0, 0, 12, 28),
+        exp_mrt(4, 0x1, [0, 0, 0, 0]),
         mimg_sample(0xF, 1, 0, 0, 12, 32),
+        exp_mrt(5, 0x1, [0, 0, 0, 0]),
     ]
     .concat();
     words.push(sopp(SOPP_OP_ENDPGM, 0));

@@ -87,11 +87,16 @@ fn lift_fragment(words: &[u32]) -> IrModule {
 
 #[test]
 fn lifts_inst_prefetch_and_pc_manipulation_ops() {
+    let exp0 = exp_inst(0, 0xF, false, true, false, [0, 1, 0, 1]);
     let words = [
         sopp(SOPP_OP_INST_PREFETCH, 0),
         sop1(SOP1_OP_GETPC_B64, 2, 0),
         sop1(SOP1_OP_SWAPPC_B64, 4, 2),
         sop1(SOP1_OP_SETPC_B64, 0, 4),
+        0x7E00_0202,
+        0x7E02_0204,
+        exp0[0],
+        exp0[1],
         sopp(SOPP_OP_ENDPGM, 0),
     ];
     let module = lift_fragment(&words);
@@ -110,6 +115,8 @@ fn lifts_v_mac_madmk_madak_and_v_med3_f32_i32_u32() {
     let float_med3 = vop3(VOP3_MED3_F32, 5, 256, 257, 258, true);
     let signed_med3 = vop3(VOP3_MED3_I32, 6, 256, 257, 258, false);
     let unsigned_med3 = vop3(VOP3_MED3_U32, 7, 256, 257, 258, false);
+    let exp0 = exp_inst(0, 0xF, false, false, false, [2, 3, 4, 5]);
+    let exp1 = exp_inst(1, 0x3, false, true, false, [6, 7, 0, 0]);
     let words = [
         vop2(0x1F, 2, 1, 256),
         vop2(0x20, 3, 1, 256),
@@ -122,6 +129,10 @@ fn lifts_v_mac_madmk_madak_and_v_med3_f32_i32_u32() {
         signed_med3[1],
         unsigned_med3[0],
         unsigned_med3[1],
+        exp0[0],
+        exp0[1],
+        exp1[0],
+        exp1[1],
         sopp(SOPP_OP_ENDPGM, 0),
     ];
     let module = lift_fragment(&words);
@@ -259,7 +270,8 @@ fn lifts_v_cvt_pkrtz_f16_f32_and_compressed_mrt0_export() {
 fn reconciles_colliding_explicit_bindings_during_lift() {
     let bytecode: &[u8] = &[
         0x00, 0x01, 0x20, 0xf4, 0x00, 0x00, 0x00, 0xfa, 0x08, 0x0f, 0x80, 0xf0, 0x02, 0x04, 0x22,
-        0x00, 0x00, 0x00, 0x81, 0xbf,
+        0x00, 0x04, 0x02, 0x00, 0x7e, 0x0f, 0x18, 0x00, 0xf8, 0x00, 0x04, 0x05, 0x06, 0x00, 0x00,
+        0x81, 0xbf,
     ];
     let container = DecodedContainer {
         stage: ShaderStage::Fragment,

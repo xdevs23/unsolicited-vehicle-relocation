@@ -36,6 +36,15 @@ fn sopp(op: u8, simm16: i16) -> u32 {
     (0x17Fu32 << 23) | (u32::from(op) << 16) | u32::from(u16::from_ne_bytes(simm16.to_ne_bytes()))
 }
 
+fn exp_out(target: u8, en: u8, vsrc: [u8; 4]) -> [u32; 2] {
+    let w0 = (0x3Eu32 << 26) | (u32::from(target & 0x3F) << 4) | u32::from(en & 0xF);
+    let w1 = (u32::from(vsrc[3]) << 24)
+        | (u32::from(vsrc[2]) << 16)
+        | (u32::from(vsrc[1]) << 8)
+        | u32::from(vsrc[0]);
+    [w0, w1]
+}
+
 fn mubuf(enc: BufferEnc) -> [u32; 2] {
     let w0 = (0x38u32 << 26)
         | (u32::from(enc.op & 0x7F) << 18)
@@ -176,11 +185,17 @@ fn mubuf_load_dwordx4_and_format_xyzw_idxen_scales_vindex_by_16_bytes() {
         offen: false,
         idxen: true,
     });
+    let exp0 = exp_out(12, 0xF, [4, 5, 6, 7]);
+    let exp1 = exp_out(32, 0xF, [8, 9, 10, 11]);
     let words = [
         load_dwordx4[0],
         load_dwordx4[1],
         load_format_xyzw[0],
         load_format_xyzw[1],
+        exp0[0],
+        exp0[1],
+        exp1[0],
+        exp1[1],
         sopp(SOPP_OP_ENDPGM, 0),
     ];
 
@@ -250,11 +265,14 @@ fn mubuf_load_dword_idxen_uses_16_byte_stride_for_cbv_and_4_byte_for_storage_buf
         offen: false,
         idxen: true,
     });
+    let exp0 = exp_out(12, 0x3, [4, 5, 0, 0]);
     let words = [
         cbv_load[0],
         cbv_load[1],
         ssbo_load[0],
         ssbo_load[1],
+        exp0[0],
+        exp0[1],
         sopp(SOPP_OP_ENDPGM, 0),
     ];
 
@@ -306,7 +324,14 @@ fn mubuf_idxen_and_offen_reads_vindex_voffset_pair_with_imm_and_soffset() {
         offen: true,
         idxen: true,
     });
-    let words = [load_x2[0], load_x2[1], sopp(SOPP_OP_ENDPGM, 0)];
+    let exp0 = exp_out(12, 0x3, [4, 5, 0, 0]);
+    let words = [
+        load_x2[0],
+        load_x2[1],
+        exp0[0],
+        exp0[1],
+        sopp(SOPP_OP_ENDPGM, 0),
+    ];
 
     let module = lift_vertex(&words, vec![fixed_binding(0, ResourceKind::StorageBuffer)]);
     let ops = &module.blocks[0].instructions;
@@ -433,7 +458,14 @@ fn mubuf_offen_only_without_idxen_reads_unscaled_voffset_from_vaddr() {
         offen: true,
         idxen: false,
     });
-    let words = [load_offen[0], load_offen[1], sopp(SOPP_OP_ENDPGM, 0)];
+    let exp0 = exp_out(12, 0x1, [4, 0, 0, 0]);
+    let words = [
+        load_offen[0],
+        load_offen[1],
+        exp0[0],
+        exp0[1],
+        sopp(SOPP_OP_ENDPGM, 0),
+    ];
 
     let module = lift_vertex(&words, vec![fixed_binding(0, ResourceKind::UniformBuffer)]);
     let ops = &module.blocks[0].instructions;

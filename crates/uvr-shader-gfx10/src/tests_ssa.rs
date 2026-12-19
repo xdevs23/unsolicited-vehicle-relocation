@@ -74,7 +74,7 @@ fn collapses_transitive_trivial_phi_cascade_and_resolves_const_bits() {
     let mut ssa = SsaBuilder::new(preds, WaveSize::Wave32);
     ssa.seal_block(BlockId(0));
 
-    let const_val = ssa.emit_const(BlockId(0), ScalarType::U32, 0xCAFE_BABE);
+    let const_val = ssa.emit_const(ScalarType::U32, 0xCAFE_BABE);
     ssa.write_reg(RegKey::Sgpr(0), BlockId(0), const_val);
 
     let phi1 = ssa.read_reg(RegKey::Sgpr(0), BlockId(1));
@@ -85,7 +85,7 @@ fn collapses_transitive_trivial_phi_cascade_and_resolves_const_bits() {
     assert_ne!(phi3, const_val);
 
     ssa.seal_block(BlockId(4));
-    let one = ssa.emit_const(BlockId(4), ScalarType::U32, 1);
+    let one = ssa.emit_const(ScalarType::U32, 1);
     let read_in_exit = ssa.read_reg(RegKey::Sgpr(0), BlockId(4));
     let sum = ssa.emit(
         BlockId(4),
@@ -239,12 +239,12 @@ fn handles_large_cfg_with_valid_ssa_and_no_dead_phi_references() {
 
     let mut init_vals = Vec::new();
     for reg in 0..32u8 {
-        let val = ssa.emit_const(BlockId(0), ScalarType::U32, u64::from(reg) + 100);
+        let val = ssa.emit_const(ScalarType::U32, u64::from(reg) + 100);
         ssa.write_reg(RegKey::Vgpr(reg), BlockId(0), val);
         init_vals.push(val);
     }
 
-    let one = ssa.emit_const(BlockId(0), ScalarType::U32, 1);
+    let one = ssa.emit_const(ScalarType::U32, 1);
     let mut unsealed_loops = Vec::new();
     for stage in 0..stages {
         unsealed_loops.push(populate_diamond_stage(&mut ssa, stage, stages, one));
@@ -286,7 +286,7 @@ fn wave64_entry_exec_prefix_precedes_uses_and_mutual_phis_terminate() {
     let mut ssa = SsaBuilder::new(preds, WaveSize::Wave64);
     ssa.seal_block(BlockId(0));
 
-    let body_const = ssa.emit_const(BlockId(0), ScalarType::U32, 7);
+    let body_const = ssa.emit_const(ScalarType::U32, 7);
     let exec_lo = ssa.read_reg(RegKey::ExecLo, BlockId(0));
     let exec_hi = ssa.read_reg(RegKey::ExecHi, BlockId(0));
     let combined = ssa.emit(

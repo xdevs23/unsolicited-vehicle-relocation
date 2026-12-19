@@ -13,6 +13,7 @@ mod cfg_struct;
 mod decoder;
 mod decoder_six;
 mod descriptor_track;
+mod ir_dce;
 mod lift;
 mod lift_atomic;
 mod lift_bindings;
@@ -36,6 +37,8 @@ mod lift_vop_ext;
 mod opcodes;
 mod operand;
 mod ssa;
+mod ssa_fold;
+mod ssa_phi;
 mod ssa_rewrite;
 mod wave_detect;
 
@@ -67,6 +70,8 @@ mod tests_flat_atomics;
 mod tests_image_dim;
 #[cfg(test)]
 mod tests_ir_eval;
+#[cfg(test)]
+mod tests_ir_shrink;
 #[cfg(test)]
 mod tests_ops_extended;
 #[cfg(test)]
