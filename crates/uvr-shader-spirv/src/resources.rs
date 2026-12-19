@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use rspirv::dr::{Builder, Operand};
 use spirv::{Capability, Decoration, ExecutionMode, ExecutionModel, StorageClass, Word};
-use uvr_gfx_core::{ImageComponentType, SubgroupOperationFlags};
+use uvr_gfx_core::{ImageComponentType, ImageViewKind, SubgroupOperationFlags};
 use uvr_shader_core::{
     BuiltInKind, EmissionErrorKind, ImageDim, IrModule, IrType, ResourceBinding, ResourceKind,
     ScalarType, ShaderError, ShaderStage,
@@ -51,6 +51,7 @@ pub struct Resources {
     pub sampled_textures: BTreeMap<u32, SampledTextureVar>,
     pub storage_textures: BTreeMap<u32, StorageTextureVar>,
     pub image_component_types: BTreeMap<(u32, u32), ImageComponentType>,
+    pub image_view_kinds: BTreeMap<(u32, u32), ImageViewKind>,
     pub samplers: BTreeMap<u32, (Word, Word)>,
     pub shared_var: Option<Word>,
     pub inputs: BTreeMap<u32, InterfaceVar>,
@@ -59,6 +60,42 @@ pub struct Resources {
     pub stored_builtins: BTreeMap<BuiltInKind, (Word, IrType)>,
     pub subgroup_local_id_var: Option<Word>,
     pub interface_vars: Vec<Word>,
+}
+
+const fn scalar_to_image_component_type(scalar: ScalarType) -> ImageComponentType {
+    match scalar {
+        ScalarType::U32 => ImageComponentType::Uint,
+        ScalarType::I32 => ImageComponentType::Sint,
+        _ => ImageComponentType::Float,
+    }
+}
+
+const fn image_dim_to_view_kind(dim: ImageDim) -> ImageViewKind {
+    match dim {
+        ImageDim::D1 => ImageViewKind::Dim1D,
+        ImageDim::D1Array => ImageViewKind::Dim1DArray,
+        ImageDim::D2 => ImageViewKind::Dim2D,
+        ImageDim::D2Array => ImageViewKind::Dim2DArray,
+        ImageDim::D2Msaa => ImageViewKind::Dim2DMs,
+        ImageDim::D2MsaaArray => ImageViewKind::Dim2DArrayMs,
+        ImageDim::D3 => ImageViewKind::Dim3D,
+        ImageDim::Cube => ImageViewKind::Cube,
+    }
+}
+
+impl Resources {
+    pub fn record_image_metadata(
+        &mut self,
+        binding: ResourceBinding,
+        dim: ImageDim,
+        scalar: ScalarType,
+    ) {
+        let key = (binding.set, binding.binding);
+        self.image_component_types
+            .extend([(key, scalar_to_image_component_type(scalar))]);
+        self.image_view_kinds
+            .extend([(key, image_dim_to_view_kind(dim))]);
+    }
 }
 
 pub fn emit_capabilities_and_extensions(

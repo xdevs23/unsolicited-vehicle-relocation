@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: MIT
 
 use ash::vk;
-use uvr_gfx_core::{GfxError, GfxOperation, PixelFormat};
+use uvr_gfx_core::{
+    GfxError, GfxOperation, ImageDesc, ImageDimension, ImageUsageFlags, PixelFormat,
+};
 
 use crate::error::VulkanError;
 use crate::image_format::MutableViewPolicy;
@@ -10,6 +12,7 @@ use crate::pixel_format::map_pixel_format;
 pub(crate) struct ImageSpec {
     pub image_type: vk::ImageType,
     pub view_type: vk::ImageViewType,
+    pub create_flags: vk::ImageCreateFlags,
     pub format: vk::Format,
     pub alt_color_format: Option<vk::Format>,
     pub mutable_view_policy: MutableViewPolicy,
@@ -48,6 +51,36 @@ pub(crate) struct ViewCreateParams {
     pub base_layer: u32,
     pub layer_count: u32,
     pub usage_override: Option<vk::ImageUsageFlags>,
+}
+
+#[must_use]
+pub(crate) fn derive_image_create_flags(
+    desc: &ImageDesc,
+    image_type: vk::ImageType,
+    extent: vk::Extent3D,
+    array_layers: u32,
+    samples: vk::SampleCountFlags,
+    vk_usage: vk::ImageUsageFlags,
+    mutable_view_policy: MutableViewPolicy,
+) -> vk::ImageCreateFlags {
+    let mut flags = if matches!(mutable_view_policy, MutableViewPolicy::None) {
+        vk::ImageCreateFlags::empty()
+    } else {
+        vk::ImageCreateFlags::MUTABLE_FORMAT | vk::ImageCreateFlags::EXTENDED_USAGE
+    };
+    if desc.dimension == ImageDimension::Tex2D
+        && image_type == vk::ImageType::TYPE_2D
+        && array_layers >= 6
+        && extent.width == extent.height
+        && samples == vk::SampleCountFlags::TYPE_1
+        && !desc
+            .usage
+            .contains(ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT)
+        && !vk_usage.contains(vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT)
+    {
+        flags |= vk::ImageCreateFlags::CUBE_COMPATIBLE;
+    }
+    flags
 }
 
 pub(crate) fn mip_extent_2d(extent: vk::Extent3D, mip: u32) -> vk::Extent2D {
@@ -292,6 +325,7 @@ mod tests {
         ImageSpec {
             image_type: vk::ImageType::TYPE_2D,
             view_type: vk::ImageViewType::TYPE_2D,
+            create_flags: vk::ImageCreateFlags::empty(),
             format,
             alt_color_format: None,
             mutable_view_policy: MutableViewPolicy::None,

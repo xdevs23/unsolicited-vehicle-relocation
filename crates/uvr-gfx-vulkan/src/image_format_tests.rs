@@ -1,11 +1,21 @@
 // SPDX-License-Identifier: MIT
 
-use ash::vk;
-use uvr_gfx_core::{GfxError, ImageUsageFlags, PixelFormat};
+use std::num::{NonZeroU32, NonZeroU64};
+
+use ash::vk::{self, Handle};
+use uvr_gfx_core::{
+    GfxError, ImageComponentType, ImageDesc, ImageDimension, ImageHandle, ImageUsageFlags,
+    ImageViewKind, PixelFormat,
+};
 
 use crate::image_format::{
-    filter_image_usage, format_aspect_mask, format_sampling_swizzle, select_32bit_mutable_family,
+    filter_image_usage, format_aspect_mask, format_sampling_swizzle, map_image_geometry,
     select_image_format_and_features, vk_format_copy_block_layout,
+};
+use crate::image_mutable_format::{MutableViewPolicy, select_bit_compatible_mutable_family};
+use crate::image_views::derive_image_create_flags;
+use crate::image_views_custom::{
+    CustomViewSource, ImageViewIncompatibility, ImageViewPlan, plan_custom_sampled_view,
 };
 
 #[test]
@@ -144,26 +154,48 @@ fn swizzles_a8_unorm_backed_by_r8_unorm_to_alpha_channel() {
 }
 
 #[test]
-fn selects_32bit_mutable_family_for_sampled_and_storage_usages() {
+fn selects_bit_compatible_mutable_families_for_sampled_and_storage_usages() {
+    let r8_family = [
+        vk::Format::R8_UNORM,
+        vk::Format::R8_UINT,
+        vk::Format::R8_SINT,
+    ];
     let r32_family = [
         vk::Format::R32_SFLOAT,
         vk::Format::R32_UINT,
         vk::Format::R32_SINT,
     ];
+    let rgba16_family = [
+        vk::Format::R16G16B16A16_SFLOAT,
+        vk::Format::R16G16B16A16_UINT,
+        vk::Format::R16G16B16A16_SINT,
+    ];
     assert_eq!(
-        select_32bit_mutable_family(vk::Format::R32_SFLOAT, vk::ImageUsageFlags::SAMPLED, |_| {
-            vk::FormatFeatureFlags::SAMPLED_IMAGE
-        },),
+        select_bit_compatible_mutable_family(
+            vk::Format::R8_UINT,
+            vk::ImageUsageFlags::STORAGE,
+            |_| vk::FormatFeatureFlags::STORAGE_IMAGE,
+        ),
+        Some(r8_family)
+    );
+    assert_eq!(
+        select_bit_compatible_mutable_family(
+            vk::Format::R32_SFLOAT,
+            vk::ImageUsageFlags::SAMPLED,
+            |_| vk::FormatFeatureFlags::SAMPLED_IMAGE,
+        ),
         Some(r32_family)
     );
     assert_eq!(
-        select_32bit_mutable_family(vk::Format::R32_SFLOAT, vk::ImageUsageFlags::STORAGE, |_| {
-            vk::FormatFeatureFlags::STORAGE_IMAGE
-        },),
+        select_bit_compatible_mutable_family(
+            vk::Format::R32_SFLOAT,
+            vk::ImageUsageFlags::STORAGE,
+            |_| vk::FormatFeatureFlags::STORAGE_IMAGE,
+        ),
         Some(r32_family)
     );
     assert_eq!(
-        select_32bit_mutable_family(
+        select_bit_compatible_mutable_family(
             vk::Format::R32_SFLOAT,
             vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::STORAGE,
             |_| vk::FormatFeatureFlags::SAMPLED_IMAGE,
@@ -171,7 +203,7 @@ fn selects_32bit_mutable_family_for_sampled_and_storage_usages() {
         None
     );
     assert_eq!(
-        select_32bit_mutable_family(
+        select_bit_compatible_mutable_family(
             vk::Format::R32_SFLOAT,
             vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_DST,
             |_| vk::FormatFeatureFlags::SAMPLED_IMAGE | vk::FormatFeatureFlags::STORAGE_IMAGE,
@@ -179,10 +211,18 @@ fn selects_32bit_mutable_family_for_sampled_and_storage_usages() {
         None
     );
     assert_eq!(
-        select_32bit_mutable_family(
+        select_bit_compatible_mutable_family(
             vk::Format::R16G16B16A16_UINT,
             vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::STORAGE,
             |_| vk::FormatFeatureFlags::SAMPLED_IMAGE | vk::FormatFeatureFlags::STORAGE_IMAGE,
+        ),
+        Some(rgba16_family)
+    );
+    assert_eq!(
+        select_bit_compatible_mutable_family(
+            vk::Format::BC7_UNORM_BLOCK,
+            vk::ImageUsageFlags::SAMPLED,
+            |_| vk::FormatFeatureFlags::SAMPLED_IMAGE,
         ),
         None
     );
@@ -236,4 +276,135 @@ fn derives_vk_format_copy_block_layouts_for_native_compressed_and_fallback_forma
         vk_format_copy_block_layout(vk::Format::UNDEFINED, vk::ImageAspectFlags::COLOR),
         None
     );
+}
+
+fn nz(value: u32) -> NonZeroU32 {
+    let Some(val) = NonZeroU32::new(value) else {
+        panic!("test dimension must be non-zero");
+    };
+    val
+}
+
+fn cube_base_desc() -> ImageDesc {
+    ImageDesc {
+        dimension: ImageDimension::Tex2D,
+        width: nz(64),
+        height: nz(64),
+        depth_or_layers: nz(6),
+        mip_levels: nz(1),
+        format: PixelFormat::Rgba8Unorm,
+        sample_count: nz(1),
+        usage: ImageUsageFlags::SAMPLED,
+    }
+}
+
+fn view_source_for_desc(
+    desc: &ImageDesc,
+    samples: vk::SampleCountFlags,
+    vk_usage: vk::ImageUsageFlags,
+) -> (vk::ImageCreateFlags, CustomViewSource) {
+    let (img_type, view_type, extent, layers) = map_image_geometry(desc);
+    let flags = derive_image_create_flags(
+        desc,
+        img_type,
+        extent,
+        layers,
+        samples,
+        vk_usage,
+        MutableViewPolicy::None,
+    );
+    let src = CustomViewSource {
+        handle: ImageHandle::new(NonZeroU64::MIN),
+        image: vk::Image::from_raw(9),
+        image_type: img_type,
+        view_type,
+        create_flags: flags,
+        samples,
+        pixel_format: desc.format,
+        vk_format: vk::Format::R8G8B8A8_UNORM,
+        alt_color_format: None,
+        mutable_view_policy: MutableViewPolicy::None,
+        aspect: vk::ImageAspectFlags::COLOR,
+        sampling_swizzle: None,
+        mip_levels: desc.mip_levels.get(),
+        array_layers: layers,
+        usage: vk_usage,
+    };
+    (flags, src)
+}
+
+#[test]
+fn derives_cube_compatible_flag_and_plans_cube_view_for_eligible_2d_images() {
+    let cube_desc = cube_base_desc();
+    let (cube_flags, src) = view_source_for_desc(
+        &cube_desc,
+        vk::SampleCountFlags::TYPE_1,
+        vk::ImageUsageFlags::SAMPLED,
+    );
+    assert!(cube_flags.contains(vk::ImageCreateFlags::CUBE_COMPATIBLE));
+    let cube_plan = plan_custom_sampled_view(
+        &src,
+        None,
+        Some(ImageComponentType::Float),
+        Some(ImageViewKind::Cube),
+    );
+    let Ok(ImageViewPlan::Custom(cube_key)) = cube_plan else {
+        panic!("expected custom cube view, got {cube_plan:?}");
+    };
+    assert_eq!(cube_key.view_type, vk::ImageViewType::CUBE);
+    assert_eq!(cube_key.layer_count, 6);
+}
+
+#[test]
+fn omits_cube_compatible_flag_for_ineligible_2d_images() {
+    let cube_desc = cube_base_desc();
+    let ineligible = [
+        (
+            ImageDesc {
+                width: nz(128),
+                ..cube_desc
+            },
+            vk::SampleCountFlags::TYPE_1,
+            vk::ImageUsageFlags::SAMPLED,
+        ),
+        (
+            ImageDesc {
+                depth_or_layers: nz(4),
+                ..cube_desc
+            },
+            vk::SampleCountFlags::TYPE_1,
+            vk::ImageUsageFlags::SAMPLED,
+        ),
+        (
+            ImageDesc {
+                sample_count: nz(4),
+                ..cube_desc
+            },
+            vk::SampleCountFlags::TYPE_4,
+            vk::ImageUsageFlags::SAMPLED,
+        ),
+        (
+            ImageDesc {
+                usage: ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT | ImageUsageFlags::SAMPLED,
+                ..cube_desc
+            },
+            vk::SampleCountFlags::TYPE_1,
+            vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT | vk::ImageUsageFlags::SAMPLED,
+        ),
+    ];
+    for (desc, samples, vk_usage) in ineligible {
+        let (flags, bad_src) = view_source_for_desc(&desc, samples, vk_usage);
+        assert!(!flags.contains(vk::ImageCreateFlags::CUBE_COMPATIBLE));
+        assert_eq!(
+            plan_custom_sampled_view(
+                &bad_src,
+                None,
+                Some(ImageComponentType::Float),
+                Some(ImageViewKind::Cube),
+            ),
+            Ok(ImageViewPlan::Incompatible(
+                ImageViewIncompatibility::ViewTypeMismatch,
+            ))
+        );
+    }
 }

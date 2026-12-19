@@ -5,8 +5,9 @@ use std::num::NonZeroU64;
 
 use uvr_gfx_core::{
     CompiledShaderStage, ContentDigest, DrawVariantKey, GfxError, GpuFeatureFlags,
-    ImageComponentType, PipelineErrorKind, PipelineHandle, PipelineKind, PipelineResolver,
-    PipelineStageMask, PipelineTier, PrimitiveTopology, ShaderStage, StageBytecodeRef,
+    ImageComponentType, ImageViewKind, PipelineErrorKind, PipelineHandle, PipelineKind,
+    PipelineResolver, PipelineStageMask, PipelineTier, PrimitiveTopology, ShaderStage,
+    StageBytecodeRef,
 };
 use uvr_registry_core::LayerStore;
 use uvr_shader_core::{
@@ -218,7 +219,7 @@ fn pipeline_descriptor_slot_count_returns_max_non_sampler_binding_plus_one() {
 
 #[test]
 fn pipeline_layout_desc_preserves_image_component_types_and_distinct_layout_keys() {
-    let make_stage = |comp: ImageComponentType| CompiledStageEntry {
+    let make_stage = |comp: ImageComponentType, view_kind: ImageViewKind| CompiledStageEntry {
         stage: CompiledShaderStage {
             stage: ShaderStage::Compute,
             spirv_words: vec![0x0723_0203, 0x0001_0500, 0, 1, 0],
@@ -256,23 +257,34 @@ fn pipeline_layout_desc_preserves_image_component_types_and_distinct_layout_keys
             ((3, 0), ImageComponentType::Float),
             ((3, 1), comp),
         ]),
+        image_view_kinds: BTreeMap::from([((3, 0), ImageViewKind::Dim2D), ((3, 1), view_kind)]),
         vertex_inputs: Vec::new(),
         workgroup_size: [64, 1, 1],
     };
 
-    let atomic_entry = make_stage(ImageComponentType::Uint);
-    let float_entry = make_stage(ImageComponentType::Float);
+    let atomic_entry = make_stage(ImageComponentType::Uint, ImageViewKind::Dim2D);
+    let float_entry = make_stage(ImageComponentType::Float, ImageViewKind::Dim2D);
+    let vol_entry = make_stage(ImageComponentType::Float, ImageViewKind::Dim3D);
     let Ok(atomic_layout) = build_pipeline_layout_desc(&[&atomic_entry]) else {
         panic!("expected valid atomic pipeline layout desc");
     };
     let Ok(float_layout) = build_pipeline_layout_desc(&[&float_entry]) else {
         panic!("expected valid float pipeline layout desc");
     };
+    let Ok(vol_layout) = build_pipeline_layout_desc(&[&vol_entry]) else {
+        panic!("expected valid 3d pipeline layout desc");
+    };
     assert_eq!(atomic_layout.bindings[0].image_component_type, None);
+    assert_eq!(atomic_layout.bindings[0].image_view_kind, None);
     assert_eq!(atomic_layout.bindings[1].image_component_type, None);
+    assert_eq!(atomic_layout.bindings[1].image_view_kind, None);
     assert_eq!(
         atomic_layout.bindings[2].image_component_type,
         Some(ImageComponentType::Float)
+    );
+    assert_eq!(
+        atomic_layout.bindings[2].image_view_kind,
+        Some(ImageViewKind::Dim2D)
     );
     assert_eq!(
         atomic_layout.bindings[3].image_component_type,
@@ -282,36 +294,54 @@ fn pipeline_layout_desc_preserves_image_component_types_and_distinct_layout_keys
         float_layout.bindings[3].image_component_type,
         Some(ImageComponentType::Float)
     );
+    assert_eq!(
+        vol_layout.bindings[3].image_view_kind,
+        Some(ImageViewKind::Dim3D)
+    );
     assert_ne!(
         layout_cache_key(&atomic_layout),
         layout_cache_key(&float_layout)
     );
+    assert_ne!(
+        layout_cache_key(&float_layout),
+        layout_cache_key(&vol_layout)
+    );
 }
 
 #[test]
-fn build_pipeline_layout_desc_rejects_conflicting_cross_stage_image_component_types() {
-    let make_stage =
-        |stage: ShaderStage, component: Option<ImageComponentType>| CompiledStageEntry {
-            stage: CompiledShaderStage {
-                stage,
-                spirv_words: vec![0x0723_0203, 0x0001_0500, 0, 1, 0],
-                entry_point: String::from("main"),
-                required_subgroup_size: None,
-                require_full_subgroups: false,
-            },
-            bindings: vec![ResourceBinding {
-                set: 1,
-                binding: 0,
-                kind: ResourceKind::SampledTexture,
-                count: BindingCount::Fixed(1),
-            }],
-            image_component_types: component.into_iter().map(|c| ((1, 0), c)).collect(),
-            vertex_inputs: Vec::new(),
-            workgroup_size: [1, 1, 1],
-        };
+fn build_pipeline_layout_desc_rejects_conflicting_cross_stage_image_metadata() {
+    let make_stage = |stage: ShaderStage,
+                      component: Option<ImageComponentType>,
+                      view_kind: Option<ImageViewKind>| CompiledStageEntry {
+        stage: CompiledShaderStage {
+            stage,
+            spirv_words: vec![0x0723_0203, 0x0001_0500, 0, 1, 0],
+            entry_point: String::from("main"),
+            required_subgroup_size: None,
+            require_full_subgroups: false,
+        },
+        bindings: vec![ResourceBinding {
+            set: 1,
+            binding: 0,
+            kind: ResourceKind::SampledTexture,
+            count: BindingCount::Fixed(1),
+        }],
+        image_component_types: component.into_iter().map(|c| ((1, 0), c)).collect(),
+        image_view_kinds: view_kind.into_iter().map(|v| ((1, 0), v)).collect(),
+        vertex_inputs: Vec::new(),
+        workgroup_size: [1, 1, 1],
+    };
 
-    let vs_float = make_stage(ShaderStage::Vertex, Some(ImageComponentType::Float));
-    let fs_uint = make_stage(ShaderStage::Fragment, Some(ImageComponentType::Uint));
+    let vs_float = make_stage(
+        ShaderStage::Vertex,
+        Some(ImageComponentType::Float),
+        Some(ImageViewKind::Dim2D),
+    );
+    let fs_uint = make_stage(
+        ShaderStage::Fragment,
+        Some(ImageComponentType::Uint),
+        Some(ImageViewKind::Dim2D),
+    );
     assert_eq!(
         build_pipeline_layout_desc(&[&vs_float, &fs_uint]),
         Err(GfxError::PipelineFailed {
@@ -319,26 +349,54 @@ fn build_pipeline_layout_desc_rejects_conflicting_cross_stage_image_component_ty
         })
     );
 
-    let vs_uint = make_stage(ShaderStage::Vertex, Some(ImageComponentType::Uint));
+    let fs_3d = make_stage(
+        ShaderStage::Fragment,
+        Some(ImageComponentType::Float),
+        Some(ImageViewKind::Dim3D),
+    );
+    assert_eq!(
+        build_pipeline_layout_desc(&[&vs_float, &fs_3d]),
+        Err(GfxError::PipelineFailed {
+            reason: PipelineErrorKind::IncompatibleBindings { set: 1, binding: 0 },
+        })
+    );
+
+    let vs_uint = make_stage(
+        ShaderStage::Vertex,
+        Some(ImageComponentType::Uint),
+        Some(ImageViewKind::Dim2D),
+    );
     let Ok(matched) = build_pipeline_layout_desc(&[&vs_uint, &fs_uint]) else {
-        panic!("matching cross-stage component types must merge");
+        panic!("matching cross-stage metadata must merge");
     };
     assert_eq!(
         matched.bindings[0].image_component_type,
         Some(ImageComponentType::Uint)
     );
     assert_eq!(
+        matched.bindings[0].image_view_kind,
+        Some(ImageViewKind::Dim2D)
+    );
+    assert_eq!(
         matched.bindings[0].stages,
         PipelineStageMask::VERTEX | PipelineStageMask::FRAGMENT
     );
 
-    let vs_none = make_stage(ShaderStage::Vertex, None);
-    let frag_signed = make_stage(ShaderStage::Fragment, Some(ImageComponentType::Sint));
+    let vs_none = make_stage(ShaderStage::Vertex, None, None);
+    let frag_signed = make_stage(
+        ShaderStage::Fragment,
+        Some(ImageComponentType::Sint),
+        Some(ImageViewKind::Dim2DArray),
+    );
     let Ok(filled) = build_pipeline_layout_desc(&[&vs_none, &frag_signed]) else {
-        panic!("unspecified stage component type must adopt sibling stage type");
+        panic!("unspecified stage metadata must adopt sibling stage metadata");
     };
     assert_eq!(
         filled.bindings[0].image_component_type,
         Some(ImageComponentType::Sint)
+    );
+    assert_eq!(
+        filled.bindings[0].image_view_kind,
+        Some(ImageViewKind::Dim2DArray)
     );
 }

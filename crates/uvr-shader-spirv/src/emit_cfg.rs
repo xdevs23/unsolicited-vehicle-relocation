@@ -479,5 +479,6 @@ pub fn emit_module(module: &IrModule, target: &LoweringTarget) -> Result<SpirvBi
         require_full_subgroups: plan.require_full_subgroups,
         workgroup_x_divisor: plan.workgroup_x_divisor,
         image_component_types: emitter.resources.image_component_types,
+        image_view_kinds: emitter.resources.image_view_kinds,
     })
 }

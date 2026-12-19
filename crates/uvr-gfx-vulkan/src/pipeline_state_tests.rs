@@ -74,6 +74,7 @@ fn test_caps(features: GpuFeatureFlags) -> GpuCapabilities {
             max_buffer_size: Some(1 << 30),
             max_compute_shared_memory_size: 32_768,
             max_uniform_buffer_range: 65_536,
+            max_storage_buffer_range: 134_217_728,
             max_bound_descriptor_sets: 4,
             max_push_constants_size: 128,
         },
@@ -418,6 +419,7 @@ fn vertex_input_and_layout_limits_validate_strictly() {
             count: 1,
             stages: PipelineStageMask::VERTEX,
             image_component_type: None,
+            image_view_kind: None,
         }],
         push_constant_bytes: 0,
     };

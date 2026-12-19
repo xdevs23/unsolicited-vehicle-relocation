@@ -244,6 +244,14 @@ fn collect_vk10_feature_mask(core: &vk::PhysicalDeviceFeatures) -> SupportedFeat
             core.shader_storage_image_multisample == vk::TRUE,
             SupportedFeatureMask::SHADER_STORAGE_IMAGE_MULTISAMPLE,
         ),
+        (
+            core.fragment_stores_and_atomics == vk::TRUE,
+            SupportedFeatureMask::FRAGMENT_STORES_AND_ATOMICS,
+        ),
+        (
+            core.vertex_pipeline_stores_and_atomics == vk::TRUE,
+            SupportedFeatureMask::VERTEX_PIPELINE_STORES_AND_ATOMICS,
+        ),
     ];
     for (condition, flag) in entries {
         if condition {

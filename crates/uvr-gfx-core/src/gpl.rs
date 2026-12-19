@@ -92,6 +92,18 @@ pub enum ImageComponentType {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ImageViewKind {
+    Dim1D,
+    Dim1DArray,
+    Dim2D,
+    Dim2DArray,
+    Dim2DMs,
+    Dim2DArrayMs,
+    Dim3D,
+    Cube,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct DescriptorBindingSpec {
     pub set: u32,
     pub binding: u32,
@@ -99,6 +111,7 @@ pub struct DescriptorBindingSpec {
     pub count: u32,
     pub stages: PipelineStageMask,
     pub image_component_type: Option<ImageComponentType>,
+    pub image_view_kind: Option<ImageViewKind>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]

@@ -6,10 +6,21 @@ use crate::ext_features::{
     VK_EXT_VERTEX_ATTRIBUTE_ROBUSTNESS_EXTENSION_NAME, VK_KHR_MAINTENANCE_9_EXTENSION_NAME,
 };
 use crate::feature_flags::assemble_feature_flags;
-use crate::features::resolve_device_plan;
+use crate::features::{ResolvedDevicePlan, resolve_device_plan};
 use crate::instance::InstanceExtensionSet;
 use crate::mapping::{DeviceExtensionSet, SupportedFeatureMask, VK_API_1_2, VK_API_1_3};
 use crate::probe_queries::ExtendedPropertyFlags;
+
+fn assemble_flags(plan: &ResolvedDevicePlan) -> GpuFeatureFlags {
+    assemble_feature_flags(
+        InstanceExtensionSet::empty(),
+        plan,
+        ExtendedPropertyFlags::empty(),
+        false,
+        &[],
+        &[],
+    )
+}
 
 #[test]
 fn enables_maintenance5_only_when_supported_on_vulkan_1_3() {
@@ -369,15 +380,7 @@ fn exposes_storage_image_formatless_only_when_both_read_and_write_are_supported(
         both.core_features.shader_storage_image_write_without_format,
         ash::vk::TRUE
     );
-    let both_flags = assemble_feature_flags(
-        InstanceExtensionSet::empty(),
-        &both,
-        ExtendedPropertyFlags::empty(),
-        false,
-        &[],
-        &[],
-    );
-    assert!(both_flags.contains(GpuFeatureFlags::STORAGE_IMAGE_FORMATLESS));
+    assert!(assemble_flags(&both).contains(GpuFeatureFlags::STORAGE_IMAGE_FORMATLESS));
 
     for partial_mask in [
         SupportedFeatureMask::SHADER_STORAGE_IMAGE_READ_WITHOUT_FORMAT,
@@ -390,15 +393,7 @@ fn exposes_storage_image_formatless_only_when_both_read_and_write_are_supported(
             VK_API_1_2,
             false,
         );
-        let partial_flags = assemble_feature_flags(
-            InstanceExtensionSet::empty(),
-            &partial,
-            ExtendedPropertyFlags::empty(),
-            false,
-            &[],
-            &[],
-        );
-        assert!(!partial_flags.contains(GpuFeatureFlags::STORAGE_IMAGE_FORMATLESS));
+        assert!(!assemble_flags(&partial).contains(GpuFeatureFlags::STORAGE_IMAGE_FORMATLESS));
     }
 }
 
@@ -415,15 +410,7 @@ fn exposes_storage_image_multisample_only_when_supported() {
         supported.core_features.shader_storage_image_multisample,
         ash::vk::TRUE
     );
-    let supported_flags = assemble_feature_flags(
-        InstanceExtensionSet::empty(),
-        &supported,
-        ExtendedPropertyFlags::empty(),
-        false,
-        &[],
-        &[],
-    );
-    assert!(supported_flags.contains(GpuFeatureFlags::STORAGE_IMAGE_MULTISAMPLE));
+    assert!(assemble_flags(&supported).contains(GpuFeatureFlags::STORAGE_IMAGE_MULTISAMPLE));
 
     let unsupported = resolve_device_plan(
         InstanceExtensionSet::empty(),
@@ -436,13 +423,48 @@ fn exposes_storage_image_multisample_only_when_supported() {
         unsupported.core_features.shader_storage_image_multisample,
         ash::vk::FALSE
     );
-    let unsupported_flags = assemble_feature_flags(
+    assert!(!assemble_flags(&unsupported).contains(GpuFeatureFlags::STORAGE_IMAGE_MULTISAMPLE));
+}
+
+#[test]
+fn enables_fragment_and_vertex_pipeline_stores_and_atomics_when_supported() {
+    let store_mask = SupportedFeatureMask::FRAGMENT_STORES_AND_ATOMICS
+        | SupportedFeatureMask::VERTEX_PIPELINE_STORES_AND_ATOMICS;
+    let store_gpu_flags = GpuFeatureFlags::FRAGMENT_STORES_AND_ATOMICS
+        | GpuFeatureFlags::VERTEX_PIPELINE_STORES_AND_ATOMICS;
+    let supported = resolve_device_plan(
         InstanceExtensionSet::empty(),
-        &unsupported,
-        ExtendedPropertyFlags::empty(),
+        DeviceExtensionSet::empty(),
+        store_mask,
+        VK_API_1_2,
         false,
-        &[],
-        &[],
     );
-    assert!(!unsupported_flags.contains(GpuFeatureFlags::STORAGE_IMAGE_MULTISAMPLE));
+    assert!(supported.enabled_features.contains(store_mask));
+    assert_eq!(
+        supported.core_features.fragment_stores_and_atomics,
+        ash::vk::TRUE
+    );
+    assert_eq!(
+        supported.core_features.vertex_pipeline_stores_and_atomics,
+        ash::vk::TRUE
+    );
+    assert!(assemble_flags(&supported).contains(store_gpu_flags));
+
+    let unsupported = resolve_device_plan(
+        InstanceExtensionSet::empty(),
+        DeviceExtensionSet::empty(),
+        SupportedFeatureMask::empty(),
+        VK_API_1_2,
+        false,
+    );
+    assert!(!unsupported.enabled_features.intersects(store_mask));
+    assert_eq!(
+        unsupported.core_features.fragment_stores_and_atomics,
+        ash::vk::FALSE
+    );
+    assert_eq!(
+        unsupported.core_features.vertex_pipeline_stores_and_atomics,
+        ash::vk::FALSE
+    );
+    assert!(!assemble_flags(&unsupported).intersects(store_gpu_flags));
 }

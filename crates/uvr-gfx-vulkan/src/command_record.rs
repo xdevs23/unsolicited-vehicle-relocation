@@ -4,8 +4,8 @@ use std::collections::HashMap;
 
 use ash::vk;
 use uvr_gfx_core::{
-    BufferHandle, GfxOperation, ImageHandle, IndexBufferBind, PipelineHandle, RecordedGpuOp,
-    ScissorOp, SubmissionTicket, ViewportOp,
+    BufferHandle, DescriptorBindingKind, GfxOperation, ImageHandle, IndexBufferBind,
+    PipelineHandle, RecordedGpuOp, ScissorOp, SubmissionTicket, ViewportOp,
 };
 
 use crate::buffer::BufferTable;
@@ -40,12 +40,40 @@ impl NullDescriptorSupport {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BufferDescriptorLimits {
+    pub min_uniform_offset_alignment: u64,
+    pub min_storage_offset_alignment: u64,
+    pub max_uniform_buffer_range: u64,
+    pub max_storage_buffer_range: u64,
+}
+
+impl BufferDescriptorLimits {
+    #[must_use]
+    pub const fn for_kind(self, kind: DescriptorBindingKind) -> Option<(u64, u64)> {
+        match kind {
+            DescriptorBindingKind::UniformBuffer => Some((
+                self.min_uniform_offset_alignment,
+                self.max_uniform_buffer_range,
+            )),
+            DescriptorBindingKind::StorageBuffer => Some((
+                self.min_storage_offset_alignment,
+                self.max_storage_buffer_range,
+            )),
+            DescriptorBindingKind::SampledTexture
+            | DescriptorBindingKind::StorageTexture
+            | DescriptorBindingKind::Sampler => None,
+        }
+    }
+}
+
 pub struct RecordCommandArgs<'a> {
     pub device: &'a ash::Device,
     pub completion: &'a CompletionEngine,
     pub cmd_buf: vk::CommandBuffer,
     pub use_sync2: bool,
     pub null_descriptor: NullDescriptorSupport,
+    pub buffer_descriptor_limits: BufferDescriptorLimits,
     pub transfer_only: bool,
     pub default_sampler: vk::Sampler,
     pub samplers: &'a mut SamplerCache,
@@ -72,6 +100,7 @@ pub struct RecordState<'a> {
     pub cmd_buf: vk::CommandBuffer,
     pub use_sync2: bool,
     pub null_descriptor: NullDescriptorSupport,
+    pub buffer_descriptor_limits: BufferDescriptorLimits,
     pub transfer_only: bool,
     pub default_sampler: vk::Sampler,
     pub samplers: &'a mut SamplerCache,
@@ -373,6 +402,7 @@ pub fn record_command_ops(
         cmd_buf: args.cmd_buf,
         use_sync2: args.use_sync2,
         null_descriptor: args.null_descriptor,
+        buffer_descriptor_limits: args.buffer_descriptor_limits,
         transfer_only: args.transfer_only,
         default_sampler: args.default_sampler,
         samplers: args.samplers,

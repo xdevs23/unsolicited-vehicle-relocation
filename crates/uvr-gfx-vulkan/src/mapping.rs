@@ -201,6 +201,8 @@ bitflags! {
         const SHADER_STORAGE_IMAGE_READ_WITHOUT_FORMAT = 1 << 51;
         const SHADER_STORAGE_IMAGE_WRITE_WITHOUT_FORMAT = 1 << 52;
         const SHADER_STORAGE_IMAGE_MULTISAMPLE = 1 << 53;
+        const FRAGMENT_STORES_AND_ATOMICS = 1 << 54;
+        const VERTEX_PIPELINE_STORES_AND_ATOMICS = 1 << 55;
     }
 }
 
@@ -383,6 +385,7 @@ pub fn map_device_limits(
         max_buffer_size,
         max_compute_shared_memory_size: limits.max_compute_shared_memory_size,
         max_uniform_buffer_range: limits.max_uniform_buffer_range,
+        max_storage_buffer_range: limits.max_storage_buffer_range,
         max_bound_descriptor_sets: limits.max_bound_descriptor_sets,
         max_push_constants_size: limits.max_push_constants_size,
     })

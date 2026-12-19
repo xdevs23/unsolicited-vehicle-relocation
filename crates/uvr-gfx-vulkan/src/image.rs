@@ -5,24 +5,24 @@ use std::num::NonZeroU64;
 
 use ash::vk;
 use uvr_gfx_core::{
-    GfxError, GfxOperation, ImageComponentType, ImageDesc, ImageHandle, ImageSubresourceRange,
-    ImageViewSpec, PixelFormat, PressureCause, SubmissionTicket,
+    DescriptorBindingKind, GfxError, GfxOperation, ImageComponentType, ImageDesc, ImageHandle,
+    ImageSubresourceRange, ImageViewKind, ImageViewSpec, PixelFormat, PressureCause,
+    SubmissionTicket,
 };
 
 use crate::allocator::{AllocatorContext, VulkanAllocator};
 use crate::error::VulkanError;
 use crate::image_format::{
     MutableViewPolicy, filter_image_usage, format_aspect_mask, format_sampling_swizzle,
-    map_image_geometry, resolve_32bit_mutable_family, resolve_image_format_and_features,
-    resolve_srgb_sibling_format,
+    map_image_geometry, resolve_image_format_and_features, resolve_mutable_view_policy,
 };
 use crate::image_views::{
-    ImageHandles, ImageSpec, create_image_views, destroy_image_handles,
+    ImageHandles, ImageSpec, create_image_views, derive_image_create_flags, destroy_image_handles,
     select_color_attachment_view,
 };
 use crate::image_views_custom::{
-    CustomViewSource, ResolvedImageViewKey, get_or_create_custom_view, plan_custom_attachment_view,
-    plan_custom_sampled_view, plan_custom_storage_view,
+    CustomViewSource, ImageViewPlan, ResolvedImageViewKey, get_or_create_custom_view,
+    plan_custom_attachment_view, plan_custom_sampled_view, plan_custom_storage_view,
 };
 use crate::pipeline_formats::map_sample_count;
 use crate::slab::MemoryAllocation;
@@ -37,7 +37,10 @@ pub struct ImageRecord {
     pub pixel_format: PixelFormat,
     pub vk_format: vk::Format,
     pub mutable_view_policy: MutableViewPolicy,
+    pub image_type: vk::ImageType,
     pub view_type: vk::ImageViewType,
+    pub create_flags: vk::ImageCreateFlags,
+    pub samples: vk::SampleCountFlags,
     pub sampling_swizzle: Option<vk::ComponentMapping>,
     pub usage: vk::ImageUsageFlags,
     pub aspect: vk::ImageAspectFlags,
@@ -70,7 +73,10 @@ impl ImageRecord {
         CustomViewSource {
             handle,
             image: self.image,
+            image_type: self.image_type,
             view_type: self.view_type,
+            create_flags: self.create_flags,
+            samples: self.samples,
             pixel_format: self.pixel_format,
             vk_format: self.vk_format,
             alt_color_format: self.alt_color_view.map(|(fmt, _)| fmt),
@@ -81,6 +87,30 @@ impl ImageRecord {
             array_layers: self.array_layers,
             usage: self.usage,
         }
+    }
+
+    #[must_use]
+    pub fn supports_descriptor_view(
+        &self,
+        handle: ImageHandle,
+        kind: DescriptorBindingKind,
+        view_spec: Option<ImageViewSpec>,
+        expected_view_kind: Option<ImageViewKind>,
+        expected_component: Option<ImageComponentType>,
+    ) -> bool {
+        let src = self.custom_view_source(handle);
+        let plan = match kind {
+            DescriptorBindingKind::SampledTexture => {
+                plan_custom_sampled_view(&src, view_spec, expected_component, expected_view_kind)
+            }
+            DescriptorBindingKind::StorageTexture => {
+                plan_custom_storage_view(&src, view_spec, expected_component, expected_view_kind)
+            }
+            DescriptorBindingKind::UniformBuffer
+            | DescriptorBindingKind::StorageBuffer
+            | DescriptorBindingKind::Sampler => return false,
+        };
+        matches!(plan, Ok(ImageViewPlan::Default | ImageViewPlan::Custom(_)))
     }
 
     pub fn resolve_color_attachment_view(
@@ -140,11 +170,22 @@ impl ImageRecord {
         handle: ImageHandle,
         spec: Option<ImageViewSpec>,
         expected_component: Option<ImageComponentType>,
-    ) -> Result<vk::ImageView, VulkanError> {
+        expected_view_kind: Option<ImageViewKind>,
+    ) -> Result<Option<vk::ImageView>, VulkanError> {
         let default_view = self.sampling_view();
         let src = self.custom_view_source(handle);
-        let key = plan_custom_sampled_view(&src, spec, expected_component)?;
-        get_or_create_custom_view(device, &mut self.custom_views, default_view, &src, key)
+        match plan_custom_sampled_view(&src, spec, expected_component, expected_view_kind)? {
+            ImageViewPlan::Default => Ok(Some(default_view)),
+            ImageViewPlan::Custom(key) => get_or_create_custom_view(
+                device,
+                &mut self.custom_views,
+                default_view,
+                &src,
+                Some(key),
+            )
+            .map(Some),
+            ImageViewPlan::Incompatible(_) => Ok(None),
+        }
     }
 
     pub fn get_or_create_storage_view(
@@ -153,11 +194,22 @@ impl ImageRecord {
         handle: ImageHandle,
         spec: Option<ImageViewSpec>,
         expected_component: Option<ImageComponentType>,
-    ) -> Result<vk::ImageView, VulkanError> {
+        expected_view_kind: Option<ImageViewKind>,
+    ) -> Result<Option<vk::ImageView>, VulkanError> {
         let default_view = self.view;
         let src = self.custom_view_source(handle);
-        let key = plan_custom_storage_view(&src, spec, expected_component)?;
-        get_or_create_custom_view(device, &mut self.custom_views, default_view, &src, key)
+        match plan_custom_storage_view(&src, spec, expected_component, expected_view_kind)? {
+            ImageViewPlan::Default => Ok(Some(default_view)),
+            ImageViewPlan::Custom(key) => get_or_create_custom_view(
+                device,
+                &mut self.custom_views,
+                default_view,
+                &src,
+                Some(key),
+            )
+            .map(Some),
+            ImageViewPlan::Incompatible(_) => Ok(None),
+        }
     }
 
     fn take_handles(&mut self) -> ImageHandles {
@@ -196,18 +248,14 @@ fn create_raw_image(
     ctx: &AllocatorContext<'_>,
     spec: &ImageSpec,
 ) -> Result<vk::Image, VulkanError> {
-    let srgb_pair;
-    let view_formats: &[vk::Format] = match &spec.mutable_view_policy {
-        MutableViewPolicy::None => &[],
-        MutableViewPolicy::SrgbSibling(alt) => {
-            srgb_pair = [spec.format, *alt];
-            &srgb_pair
-        }
-        MutableViewPolicy::BitCompatible32Bit(family) => family,
-    };
+    let mut srgb_pair = [vk::Format::UNDEFINED; 2];
+    let view_formats = spec
+        .mutable_view_policy
+        .format_list_slice(spec.format, &mut srgb_pair);
     let mut format_list_info = (!view_formats.is_empty())
         .then(|| vk::ImageFormatListCreateInfo::default().view_formats(view_formats));
     let mut create_info = vk::ImageCreateInfo::default()
+        .flags(spec.create_flags)
         .image_type(spec.image_type)
         .format(spec.format)
         .extent(spec.extent)
@@ -218,9 +266,7 @@ fn create_raw_image(
         .usage(spec.usage)
         .initial_layout(vk::ImageLayout::UNDEFINED);
     if let Some(info) = format_list_info.as_mut() {
-        create_info = create_info
-            .flags(vk::ImageCreateFlags::MUTABLE_FORMAT | vk::ImageCreateFlags::EXTENDED_USAGE)
-            .push_next(info);
+        create_info = create_info.push_next(info);
     }
     if ctx.queue_families.len() > 1 {
         create_info = create_info
@@ -232,6 +278,48 @@ fn create_raw_image(
     // SAFETY: `ctx.device` is live and `ctx.queue_families` and `format_list_info` outlive `create_info`.
     unsafe { ctx.device.create_image(&create_info, None) }
         .map_err(|err| VulkanError::driver(GfxOperation::CreateImage, err))
+}
+
+fn build_image_spec(
+    ctx: &AllocatorContext<'_>,
+    desc: &ImageDesc,
+) -> Result<ImageSpec, VulkanError> {
+    let (vk_format, features) = resolve_image_format_and_features(ctx, desc.format)?;
+    let aspect = format_aspect_mask(vk_format);
+    let vk_usage = filter_image_usage(desc.usage, aspect, features);
+    if vk_usage.is_empty() {
+        return Err(VulkanError::from(GfxError::UnsupportedImageFormat {
+            format: desc.format,
+        }));
+    }
+    let (alt_color_format, mutable_view_policy) =
+        resolve_mutable_view_policy(ctx, desc.format, vk_format, vk_usage);
+    let (image_type, view_type, extent, array_layers) = map_image_geometry(desc);
+    let samples = map_sample_count(desc.sample_count.get())?;
+    let create_flags = derive_image_create_flags(
+        desc,
+        image_type,
+        extent,
+        array_layers,
+        samples,
+        vk_usage,
+        mutable_view_policy,
+    );
+    Ok(ImageSpec {
+        image_type,
+        view_type,
+        create_flags,
+        format: vk_format,
+        alt_color_format,
+        mutable_view_policy,
+        aspect,
+        sampling_swizzle: format_sampling_swizzle(desc.format, vk_format),
+        extent,
+        mip_levels: desc.mip_levels.get(),
+        array_layers,
+        samples,
+        usage: vk_usage,
+    })
 }
 
 impl ImageTable {
@@ -257,54 +345,7 @@ impl ImageTable {
             return Err(VulkanError::from(GfxError::HandleSpaceExhausted));
         }
 
-        let (vk_format, features) = resolve_image_format_and_features(ctx, desc.format)?;
-        let aspect = format_aspect_mask(vk_format);
-        let vk_usage = filter_image_usage(desc.usage, aspect, features);
-        if vk_usage.is_empty() {
-            return Err(VulkanError::from(GfxError::UnsupportedImageFormat {
-                format: desc.format,
-            }));
-        }
-
-        let alt_color_format = resolve_srgb_sibling_format(
-            ctx,
-            desc.format,
-            vk_format,
-            vk_usage,
-            vk::ImageUsageFlags::COLOR_ATTACHMENT,
-            vk::FormatFeatureFlags::COLOR_ATTACHMENT,
-        );
-        let mutable_view_policy = if let Some(alt) = alt_color_format.or_else(|| {
-            resolve_srgb_sibling_format(
-                ctx,
-                desc.format,
-                vk_format,
-                vk_usage,
-                vk::ImageUsageFlags::SAMPLED,
-                vk::FormatFeatureFlags::SAMPLED_IMAGE,
-            )
-        }) {
-            MutableViewPolicy::SrgbSibling(alt)
-        } else if let Some(family) = resolve_32bit_mutable_family(ctx, vk_format, vk_usage) {
-            MutableViewPolicy::BitCompatible32Bit(family)
-        } else {
-            MutableViewPolicy::None
-        };
-        let (image_type, view_type, extent, array_layers) = map_image_geometry(desc);
-        let spec = ImageSpec {
-            image_type,
-            view_type,
-            format: vk_format,
-            alt_color_format,
-            mutable_view_policy,
-            aspect,
-            sampling_swizzle: format_sampling_swizzle(desc.format, vk_format),
-            extent,
-            mip_levels: desc.mip_levels.get(),
-            array_layers,
-            samples: map_sample_count(desc.sample_count.get())?,
-            usage: vk_usage,
-        };
+        let spec = build_image_spec(ctx, desc)?;
         let image = create_raw_image(ctx, &spec)?;
 
         let allocation = match allocator.allocate_for_image(ctx, image) {
@@ -344,7 +385,10 @@ impl ImageTable {
             pixel_format: desc.format,
             vk_format: spec.format,
             mutable_view_policy: spec.mutable_view_policy,
+            image_type: spec.image_type,
             view_type: spec.view_type,
+            create_flags: spec.create_flags,
+            samples: spec.samples,
             sampling_swizzle: spec.sampling_swizzle,
             usage: spec.usage,
             aspect: spec.aspect,

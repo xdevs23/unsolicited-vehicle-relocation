@@ -2,7 +2,7 @@
 
 use rspirv::dr::Operand;
 use spirv::{Capability, ImageFormat, Op};
-use uvr_gfx_core::ImageComponentType;
+use uvr_gfx_core::{ImageComponentType, ImageViewKind};
 use uvr_shader_core::{
     AtomicOp, BlockId, ImageDim, IrBlock, IrModule, IrOp, IrType, LoweringFeatureFlags,
     ResourceKind, ScalarType, ShaderStage, ValueId, WaveSize,
@@ -125,6 +125,14 @@ fn emits_formatless_unknown_for_non_atomic_storage_images_and_keeps_atomic_r32ui
     assert_eq!(
         formatless_bin.image_component_types.get(&(3, 1)),
         Some(&ImageComponentType::Uint)
+    );
+    assert_eq!(
+        formatless_bin.image_view_kinds.get(&(3, 0)),
+        Some(&ImageViewKind::Dim2D)
+    );
+    assert_eq!(
+        formatless_bin.image_view_kinds.get(&(3, 1)),
+        Some(&ImageViewKind::Dim2D)
     );
 
     let mut formatted_target = target_wave32_max();
@@ -334,5 +342,9 @@ fn reports_sint_component_type_for_signed_storage_image_store() {
     assert_eq!(
         bin.image_component_types.get(&(3, 2)),
         Some(&ImageComponentType::Sint)
+    );
+    assert_eq!(
+        bin.image_view_kinds.get(&(3, 2)),
+        Some(&ImageViewKind::Dim2D)
     );
 }

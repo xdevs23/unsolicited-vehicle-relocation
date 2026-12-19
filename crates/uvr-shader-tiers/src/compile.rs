@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use uvr_gfx_core::{
     CompiledShaderStage, DescriptorBindingKind, DescriptorBindingSpec, GfxError,
-    ImageComponentType, InputElementSummary, PipelineErrorKind, PipelineLayoutDesc,
+    ImageComponentType, ImageViewKind, InputElementSummary, PipelineErrorKind, PipelineLayoutDesc,
     StageBytecodeRef,
 };
 use uvr_shader_core::{
@@ -17,6 +17,7 @@ pub struct CompiledStageEntry {
     pub stage: CompiledShaderStage,
     pub bindings: Vec<ResourceBinding>,
     pub image_component_types: BTreeMap<(u32, u32), ImageComponentType>,
+    pub image_view_kinds: BTreeMap<(u32, u32), ImageViewKind>,
     pub vertex_inputs: Vec<VertexInputSemantic>,
     pub workgroup_size: [u32; 3],
 }
@@ -97,6 +98,7 @@ pub fn compile_stage(
         },
         bindings: module.bindings,
         image_component_types: spv.image_component_types,
+        image_view_kinds: spv.image_view_kinds,
         vertex_inputs: container.register_contract.vertex_inputs,
         workgroup_size: module.workgroup_size,
     })
@@ -171,18 +173,30 @@ pub fn build_pipeline_layout_desc(
                 BindingCount::Unbounded => 1,
             };
             let key = (binding.set, binding.binding);
-            let component_type = matches!(
+            let is_image = matches!(
                 kind,
                 DescriptorBindingKind::SampledTexture | DescriptorBindingKind::StorageTexture
-            )
-            .then(|| entry.image_component_types.get(&key).copied())
-            .flatten();
+            );
+            let component_type = is_image
+                .then(|| entry.image_component_types.get(&key).copied())
+                .flatten();
+            let view_kind = is_image
+                .then(|| entry.image_view_kinds.get(&key).copied())
+                .flatten();
             if let Some(existing) = bindings_map.get_mut(&key) {
                 let component_conflict = matches!(
                     (existing.image_component_type, component_type),
                     (Some(prev), Some(next)) if prev != next
                 );
-                if existing.kind != kind || existing.count != count || component_conflict {
+                let view_kind_conflict = matches!(
+                    (existing.image_view_kind, view_kind),
+                    (Some(prev), Some(next)) if prev != next
+                );
+                if existing.kind != kind
+                    || existing.count != count
+                    || component_conflict
+                    || view_kind_conflict
+                {
                     return Err(GfxError::PipelineFailed {
                         reason: PipelineErrorKind::IncompatibleBindings {
                             set: binding.set,
@@ -194,6 +208,9 @@ pub fn build_pipeline_layout_desc(
                 if existing.image_component_type.is_none() {
                     existing.image_component_type = component_type;
                 }
+                if existing.image_view_kind.is_none() {
+                    existing.image_view_kind = view_kind;
+                }
             } else {
                 bindings_map.extend([(
                     key,
@@ -204,6 +221,7 @@ pub fn build_pipeline_layout_desc(
                         count,
                         stages: stage_mask,
                         image_component_type: component_type,
+                        image_view_kind: view_kind,
                     },
                 )]);
             }

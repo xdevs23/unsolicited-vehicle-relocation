@@ -11,7 +11,7 @@ use crate::allocator::{AllocatorContext, VulkanAllocator};
 use crate::buffer::BufferTable;
 use crate::cache_probe::run_pipeline_cache_probe;
 use crate::command_pool::CommandSubmitter;
-use crate::command_record::NullDescriptorSupport;
+use crate::command_record::{BufferDescriptorLimits, NullDescriptorSupport};
 use crate::device_create::create_logical_device;
 use crate::error::VulkanError;
 use crate::image::ImageTable;
@@ -275,6 +275,20 @@ fn init_subsystems(
     } else {
         NullDescriptorSupport::Disabled
     };
+    let buffer_descriptor_limits = BufferDescriptorLimits {
+        min_uniform_offset_alignment: probed
+            .capabilities
+            .limits
+            .min_uniform_buffer_offset_alignment
+            .get(),
+        min_storage_offset_alignment: probed
+            .capabilities
+            .limits
+            .min_storage_buffer_offset_alignment
+            .get(),
+        max_uniform_buffer_range: u64::from(probed.capabilities.limits.max_uniform_buffer_range),
+        max_storage_buffer_range: u64::from(probed.capabilities.limits.max_storage_buffer_range),
+    };
     let mut allocator = VulkanAllocator::new(probed.capabilities.memory_heaps.len());
     let mut commands = match CommandSubmitter::new(
         raw_device,
@@ -282,6 +296,7 @@ fn init_subsystems(
         transfer_family,
         use_sync2,
         null_descriptor,
+        buffer_descriptor_limits,
         probed.sampler_caps,
     ) {
         Ok(submitter) => submitter,

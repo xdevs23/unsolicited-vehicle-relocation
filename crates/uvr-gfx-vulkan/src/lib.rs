@@ -30,6 +30,10 @@ mod hud_render;
 mod hud_render_tests;
 mod image;
 mod image_format;
+#[forbid(unsafe_code)]
+mod image_mutable_format;
+#[forbid(unsafe_code)]
+mod image_view_compat;
 mod image_views;
 mod image_views_custom;
 mod instance;

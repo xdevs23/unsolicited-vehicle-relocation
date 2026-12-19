@@ -117,6 +117,7 @@ pub struct DeviceLimits {
     pub max_buffer_size: Option<u64>,
     pub max_compute_shared_memory_size: u32,
     pub max_uniform_buffer_range: u32,
+    pub max_storage_buffer_range: u32,
     pub max_bound_descriptor_sets: u32,
     pub max_push_constants_size: u32,
 }
@@ -292,12 +293,14 @@ bitflags! {
         const SAMPLER_MIRROR_CLAMP_TO_EDGE = 1 << 36;
         const STORAGE_IMAGE_FORMATLESS = 1 << 37;
         const STORAGE_IMAGE_MULTISAMPLE = 1 << 38;
+        const FRAGMENT_STORES_AND_ATOMICS = 1 << 39;
+        const VERTEX_PIPELINE_STORES_AND_ATOMICS = 1 << 40;
     }
 }
 
 impl fmt::Display for GpuFeatureFlags {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        const LABELS: [(GpuFeatureFlags, &str); 39] = [
+        const LABELS: [(GpuFeatureFlags, &str); 41] = [
             (GpuFeatureFlags::UNIFIED_MEMORY, "unified_memory"),
             (GpuFeatureFlags::DESCRIPTOR_INDEXING, "descriptor_indexing"),
             (GpuFeatureFlags::MESH_SHADERS, "mesh_shaders"),
@@ -372,6 +375,14 @@ impl fmt::Display for GpuFeatureFlags {
             (
                 GpuFeatureFlags::STORAGE_IMAGE_MULTISAMPLE,
                 "storage_image_multisample",
+            ),
+            (
+                GpuFeatureFlags::FRAGMENT_STORES_AND_ATOMICS,
+                "fragment_stores_and_atomics",
+            ),
+            (
+                GpuFeatureFlags::VERTEX_PIPELINE_STORES_AND_ATOMICS,
+                "vertex_pipeline_stores_and_atomics",
             ),
         ];
 

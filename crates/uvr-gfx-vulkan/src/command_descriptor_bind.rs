@@ -8,7 +8,8 @@ use uvr_gfx_core::{
 };
 
 use crate::command_descriptors::{
-    ResolvedDescriptorBinding, resolve_descriptor_bindings, transition_resolved_descriptor_images,
+    ResolvedDescriptorBinding, resolve_descriptor_bindings_for_images,
+    transition_resolved_descriptor_images,
 };
 use crate::command_record::{NullDescriptorSupport, RecordState};
 use crate::descriptor_arena::{DESCRIPTOR_TYPE_COUNT, descriptor_kind_slot};
@@ -35,6 +36,8 @@ fn make_buffer_descriptor_info(
     buf_size: u64,
     offset: u64,
     range: u64,
+    min_offset_alignment: u64,
+    max_buffer_range: u64,
     null_descriptor: NullDescriptorSupport,
 ) -> vk::DescriptorBufferInfo {
     if offset >= buf_size {
@@ -43,19 +46,40 @@ fn make_buffer_descriptor_info(
         } else {
             vk_buf
         };
+        let fallback_range = if buffer != vk::Buffer::null()
+            && max_buffer_range > 0
+            && buf_size > max_buffer_range
+        {
+            max_buffer_range
+        } else {
+            vk::WHOLE_SIZE
+        };
         return vk::DescriptorBufferInfo::default()
             .buffer(buffer)
             .offset(0)
-            .range(vk::WHOLE_SIZE);
+            .range(fallback_range);
     }
-    let eff_range = if range == 0 {
-        vk::WHOLE_SIZE
+    let align = min_offset_alignment.max(1);
+    let aligned_offset = offset - (offset % align);
+    let shift = offset - aligned_offset;
+    let avail = buf_size - aligned_offset;
+    let limit = if max_buffer_range > 0 {
+        avail.min(max_buffer_range)
     } else {
-        range.min(buf_size - offset)
+        avail
+    };
+    let eff_range = if range == 0 {
+        if avail <= limit {
+            vk::WHOLE_SIZE
+        } else {
+            limit
+        }
+    } else {
+        range.saturating_add(shift).min(limit)
     };
     vk::DescriptorBufferInfo::default()
         .buffer(vk_buf)
-        .offset(offset)
+        .offset(aligned_offset)
         .range(eff_range)
 }
 
@@ -64,7 +88,7 @@ fn make_image_descriptor_info(
     entry: ResolvedDescriptorBinding,
     image: uvr_gfx_core::ImageHandle,
     view_spec: Option<uvr_gfx_core::ImageViewSpec>,
-) -> Result<vk::DescriptorImageInfo, VulkanError> {
+) -> Result<Option<vk::DescriptorImageInfo>, VulkanError> {
     let (view, stored_layout, ticket) = {
         let img = rec.images.get_mut(image)?;
         let view = if entry.kind == DescriptorBindingKind::SampledTexture {
@@ -73,6 +97,7 @@ fn make_image_descriptor_info(
                 image,
                 view_spec,
                 entry.image_component_type,
+                entry.image_view_kind,
             )?
         } else {
             img.get_or_create_storage_view(
@@ -80,9 +105,13 @@ fn make_image_descriptor_info(
                 image,
                 view_spec,
                 entry.image_component_type,
+                entry.image_view_kind,
             )?
         };
         (view, img.current_layout, img.last_ticket)
+    };
+    let Some(view) = view else {
+        return Ok(None);
     };
     let cur = rec.current_layout(image, stored_layout);
     let image_layout = if cur == vk::ImageLayout::UNDEFINED {
@@ -92,9 +121,11 @@ fn make_image_descriptor_info(
     };
     rec.note_ticket(ticket)?;
     rec.touched_images.push(image);
-    Ok(vk::DescriptorImageInfo::default()
-        .image_view(view)
-        .image_layout(image_layout))
+    Ok(Some(
+        vk::DescriptorImageInfo::default()
+            .image_view(view)
+            .image_layout(image_layout),
+    ))
 }
 
 fn collect_descriptor_payloads(
@@ -125,11 +156,18 @@ fn collect_descriptor_payloads(
                 let ticket = record.last_ticket;
                 rec.note_ticket(ticket)?;
                 rec.touched_buffers.push(buffer);
+                let Some((min_offset_alignment, max_buffer_range)) =
+                    rec.buffer_descriptor_limits.for_kind(entry.kind)
+                else {
+                    continue;
+                };
                 let buf_info = make_buffer_descriptor_info(
                     vk_buf,
                     buf_size,
                     offset,
                     range,
+                    min_offset_alignment,
+                    max_buffer_range,
                     rec.null_descriptor,
                 );
                 payloads.push(DescriptorWriteEntry {
@@ -147,14 +185,16 @@ fn collect_descriptor_payloads(
                 },
                 DescriptorBindingKind::SampledTexture | DescriptorBindingKind::StorageTexture,
             ) => {
-                let image_info = make_image_descriptor_info(rec, *entry, image, view_spec)?;
-                payloads.push(DescriptorWriteEntry {
-                    set_idx,
-                    binding: entry.binding,
-                    array_element: 0,
-                    descriptor_type: map_descriptor_type(entry.kind),
-                    payload: DescriptorPayload::Image(image_info),
-                });
+                if let Some(image_info) = make_image_descriptor_info(rec, *entry, image, view_spec)?
+                {
+                    payloads.push(DescriptorWriteEntry {
+                        set_idx,
+                        binding: entry.binding,
+                        array_element: 0,
+                        descriptor_type: map_descriptor_type(entry.kind),
+                        payload: DescriptorPayload::Image(image_info),
+                    });
+                }
             }
             (DescriptorResourceRef::Sampler(desc), DescriptorBindingKind::Sampler) => {
                 let vk_sampler = rec
@@ -274,7 +314,8 @@ pub fn record_bind_descriptors(
         }
     }
 
-    let resolved = resolve_descriptor_bindings(&bundle.bindings, &bind.writes);
+    let resolved =
+        resolve_descriptor_bindings_for_images(&bundle.bindings, &bind.writes, rec.images);
     if !rec.in_render_pass {
         transition_resolved_descriptor_images(rec, &resolved, &[])?;
     }

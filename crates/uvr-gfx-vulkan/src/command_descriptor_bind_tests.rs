@@ -2,26 +2,29 @@
 
 use ash::vk::{self, Handle};
 use uvr_gfx_core::{
-    DescriptorBindingKind, DescriptorBindingSpec, ImageComponentType, PipelineStageMask,
+    DescriptorBindingKind, DescriptorBindingSpec, ImageComponentType, ImageViewKind,
+    PipelineStageMask,
 };
 
 use crate::command_descriptor_bind::{
     DescriptorPayload, DescriptorWriteEntry, backfill_missing_descriptors,
+    make_buffer_descriptor_info,
 };
+use crate::command_record::{BufferDescriptorLimits, NullDescriptorSupport};
 
 fn spec(set: u32, binding: u32, kind: DescriptorBindingKind, count: u32) -> DescriptorBindingSpec {
-    let image_component_type = matches!(
+    let is_image = matches!(
         kind,
         DescriptorBindingKind::SampledTexture | DescriptorBindingKind::StorageTexture
-    )
-    .then_some(ImageComponentType::Float);
+    );
     DescriptorBindingSpec {
         set,
         binding,
         kind,
         count,
         stages: PipelineStageMask::FRAGMENT,
-        image_component_type,
+        image_component_type: is_image.then_some(ImageComponentType::Float),
+        image_view_kind: is_image.then_some(ImageViewKind::Dim2D),
     }
 }
 
@@ -155,4 +158,141 @@ fn without_null_descriptor_backfills_only_samplers() {
         DescriptorPayload::Image(info) => assert_eq!(info.sampler, default_sampler),
         DescriptorPayload::Buffer(_) => panic!("expected sampler payload"),
     }
+}
+
+#[test]
+fn aligns_buffer_descriptor_offsets_and_expands_ranges_within_bounds() {
+    let buf = vk::Buffer::from_raw(42);
+    let ssbo = make_buffer_descriptor_info(
+        buf,
+        200_000_000,
+        167_517_650,
+        256,
+        4,
+        134_217_728,
+        NullDescriptorSupport::Enabled,
+    );
+    assert_eq!(ssbo.buffer, buf);
+    assert_eq!(ssbo.offset, 167_517_648);
+    assert_eq!(ssbo.offset % 4, 0);
+    assert_eq!(ssbo.range, 258);
+
+    let ubo = make_buffer_descriptor_info(
+        buf,
+        4096,
+        300,
+        128,
+        256,
+        65_536,
+        NullDescriptorSupport::Enabled,
+    );
+    assert_eq!(ubo.offset, 256);
+    assert_eq!(ubo.offset % 256, 0);
+    assert_eq!(ubo.range, 172);
+
+    let clamped_buf = make_buffer_descriptor_info(
+        buf,
+        1024,
+        1000,
+        100,
+        16,
+        65_536,
+        NullDescriptorSupport::Enabled,
+    );
+    assert_eq!(clamped_buf.offset, 992);
+    assert_eq!(clamped_buf.range, 32);
+
+    let whole = make_buffer_descriptor_info(
+        buf,
+        1024,
+        100,
+        0,
+        64,
+        65_536,
+        NullDescriptorSupport::Enabled,
+    );
+    assert_eq!(whole.offset, 64);
+    assert_eq!(whole.range, vk::WHOLE_SIZE);
+
+    let oob = make_buffer_descriptor_info(
+        buf,
+        1024,
+        1024,
+        64,
+        4,
+        65_536,
+        NullDescriptorSupport::Enabled,
+    );
+    assert_eq!(oob.buffer, vk::Buffer::null());
+    assert_eq!(oob.offset, 0);
+    assert_eq!(oob.range, vk::WHOLE_SIZE);
+}
+
+#[test]
+fn clamps_buffer_descriptor_ranges_to_device_limits() {
+    let buf = vk::Buffer::from_raw(42);
+    let limits = BufferDescriptorLimits {
+        min_uniform_offset_alignment: 256,
+        min_storage_offset_alignment: 4,
+        max_uniform_buffer_range: 65_536,
+        max_storage_buffer_range: 134_217_728,
+    };
+    assert_eq!(
+        limits.for_kind(DescriptorBindingKind::UniformBuffer),
+        Some((256, 65_536))
+    );
+    assert_eq!(
+        limits.for_kind(DescriptorBindingKind::StorageBuffer),
+        Some((4, 134_217_728))
+    );
+    assert_eq!(limits.for_kind(DescriptorBindingKind::SampledTexture), None);
+
+    let ubo_explicit = make_buffer_descriptor_info(
+        buf,
+        262_144,
+        512,
+        131_072,
+        limits.min_uniform_offset_alignment,
+        limits.max_uniform_buffer_range,
+        NullDescriptorSupport::Enabled,
+    );
+    assert_eq!(ubo_explicit.offset, 512);
+    assert_eq!(ubo_explicit.range, 65_536);
+
+    let ubo_whole = make_buffer_descriptor_info(
+        buf,
+        262_144,
+        512,
+        0,
+        limits.min_uniform_offset_alignment,
+        limits.max_uniform_buffer_range,
+        NullDescriptorSupport::Enabled,
+    );
+    assert_eq!(ubo_whole.offset, 512);
+    assert_eq!(ubo_whole.range, 65_536);
+
+    let ssbo_whole = make_buffer_descriptor_info(
+        buf,
+        200_000_000,
+        0,
+        0,
+        limits.min_storage_offset_alignment,
+        limits.max_storage_buffer_range,
+        NullDescriptorSupport::Enabled,
+    );
+    assert_eq!(ssbo_whole.offset, 0);
+    assert_eq!(ssbo_whole.range, 134_217_728);
+
+    let oob_no_null = make_buffer_descriptor_info(
+        buf,
+        262_144,
+        262_144,
+        64,
+        256,
+        limits.max_uniform_buffer_range,
+        NullDescriptorSupport::Disabled,
+    );
+    assert_eq!(oob_no_null.buffer, buf);
+    assert_eq!(oob_no_null.offset, 0);
+    assert_eq!(oob_no_null.range, 65_536);
 }

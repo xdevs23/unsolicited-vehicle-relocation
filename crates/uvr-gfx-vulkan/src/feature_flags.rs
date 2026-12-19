@@ -159,6 +159,14 @@ const ENABLED_FEATURE_PAIRS: &[(SupportedFeatureMask, GpuFeatureFlags)] = &[
         SupportedFeatureMask::SHADER_STORAGE_IMAGE_MULTISAMPLE,
         GpuFeatureFlags::STORAGE_IMAGE_MULTISAMPLE,
     ),
+    (
+        SupportedFeatureMask::FRAGMENT_STORES_AND_ATOMICS,
+        GpuFeatureFlags::FRAGMENT_STORES_AND_ATOMICS,
+    ),
+    (
+        SupportedFeatureMask::VERTEX_PIPELINE_STORES_AND_ATOMICS,
+        GpuFeatureFlags::VERTEX_PIPELINE_STORES_AND_ATOMICS,
+    ),
 ];
 
 fn map_enabled_feature_flags(enabled: SupportedFeatureMask) -> GpuFeatureFlags {

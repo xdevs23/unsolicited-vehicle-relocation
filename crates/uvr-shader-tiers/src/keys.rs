@@ -2,9 +2,9 @@
 
 use uvr_gfx_core::{
     ContentDigest, DescriptorBindingKind, DrawVariantKey, GfxError, ImageComponentType,
-    IndexStripCut, InputElementSummary, PipelineBlendSummary, PipelineDepthStencilSummary,
-    PipelineLayoutDesc, PipelineRasterizerSummary, PipelineStateDescriptor, PipelineTopologyClass,
-    PixelFormat, PrimitiveTopology, ShaderStage,
+    ImageViewKind, IndexStripCut, InputElementSummary, PipelineBlendSummary,
+    PipelineDepthStencilSummary, PipelineLayoutDesc, PipelineRasterizerSummary,
+    PipelineStateDescriptor, PipelineTopologyClass, PixelFormat, PrimitiveTopology, ShaderStage,
 };
 
 fn feed_u8(h: &mut blake3::Hasher, value: u8) -> &mut blake3::Hasher {
@@ -79,6 +79,20 @@ const fn image_component_type_tag(component: Option<ImageComponentType>) -> u8 {
     }
 }
 
+const fn image_view_kind_tag(kind: Option<ImageViewKind>) -> u8 {
+    match kind {
+        None => 0,
+        Some(ImageViewKind::Dim1D) => 1,
+        Some(ImageViewKind::Dim1DArray) => 2,
+        Some(ImageViewKind::Dim2D) => 3,
+        Some(ImageViewKind::Dim2DArray) => 4,
+        Some(ImageViewKind::Dim2DMs) => 5,
+        Some(ImageViewKind::Dim2DArrayMs) => 6,
+        Some(ImageViewKind::Dim3D) => 7,
+        Some(ImageViewKind::Cube) => 8,
+    }
+}
+
 #[must_use]
 pub fn stage_cache_key(stage: ShaderStage, bytecode_digest: ContentDigest) -> ContentDigest {
     let mut hasher = blake3::Hasher::new();
@@ -100,6 +114,7 @@ pub fn layout_cache_key(layout: &PipelineLayoutDesc) -> Result<ContentDigest, Gf
         h = feed_u32(h, b.count);
         h = feed_u32(h, b.stages.bits());
         h = feed_u8(h, image_component_type_tag(b.image_component_type));
+        h = feed_u8(h, image_view_kind_tag(b.image_view_kind));
     }
     Ok(ContentDigest::from_bytes(*h.finalize().as_bytes()))
 }

@@ -5,7 +5,9 @@ use uvr_gfx_core::{GfxOperation, QueueRole, RecordedGpuOp, SubmissionTicket};
 
 use crate::allocator::AllocatorContext;
 use crate::buffer::BufferTable;
-use crate::command_record::{NullDescriptorSupport, RecordCommandArgs, record_command_ops};
+use crate::command_record::{
+    BufferDescriptorLimits, NullDescriptorSupport, RecordCommandArgs, record_command_ops,
+};
 use crate::descriptor_arena::DescriptorPoolArena;
 use crate::error::VulkanError;
 use crate::image::ImageTable;
@@ -108,6 +110,7 @@ pub struct CommandSubmitter {
     sampler_caps: SamplerDeviceCaps,
     use_sync2: bool,
     null_descriptor: NullDescriptorSupport,
+    buffer_descriptor_limits: BufferDescriptorLimits,
 }
 
 impl CommandSubmitter {
@@ -117,6 +120,7 @@ impl CommandSubmitter {
         transfer_family: u32,
         use_sync2: bool,
         null_descriptor: NullDescriptorSupport,
+        buffer_descriptor_limits: BufferDescriptorLimits,
         sampler_caps: SamplerDeviceCaps,
     ) -> Result<Self, VulkanError> {
         let mut graphics_pool = RolePool::new(device, graphics_family)?;
@@ -158,6 +162,7 @@ impl CommandSubmitter {
             sampler_caps,
             use_sync2,
             null_descriptor,
+            buffer_descriptor_limits,
         })
     }
 
@@ -171,6 +176,7 @@ impl CommandSubmitter {
     ) -> Result<SubmissionTicket, VulkanError> {
         let use_sync2 = self.use_sync2;
         let null_descriptor = self.null_descriptor;
+        let buffer_descriptor_limits = self.buffer_descriptor_limits;
         let default_sampler = self.default_sampler;
         let sampler_caps = self.sampler_caps;
         let (transfer_only, pool) = match (role, self.transfer_pool.as_mut()) {
@@ -190,6 +196,7 @@ impl CommandSubmitter {
             cmd_buf,
             use_sync2,
             null_descriptor,
+            buffer_descriptor_limits,
             transfer_only,
             default_sampler,
             samplers: &mut self.samplers,

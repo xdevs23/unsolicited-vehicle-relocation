@@ -230,6 +230,7 @@ impl SpirvEmitter for StubEmitter {
             require_full_subgroups: false,
             workgroup_x_divisor: 1,
             image_component_types: BTreeMap::new(),
+            image_view_kinds: BTreeMap::new(),
         })
     }
 }

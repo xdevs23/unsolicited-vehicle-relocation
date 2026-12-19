@@ -21,7 +21,7 @@ pub use stage::{
     VertexInputSemantic, WaveSize,
 };
 pub use target::{LoweringFeatureFlags, LoweringTarget};
-use uvr_gfx_core::{ImageComponentType, PipelineResolverFactory};
+use uvr_gfx_core::{ImageComponentType, ImageViewKind, PipelineResolverFactory};
 use uvr_registry_core::{Capability, LayerStore, RegistryError};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -43,6 +43,7 @@ pub struct SpirvBinary {
     pub require_full_subgroups: bool,
     pub workgroup_x_divisor: u32,
     pub image_component_types: BTreeMap<(u32, u32), ImageComponentType>,
+    pub image_view_kinds: BTreeMap<(u32, u32), ImageViewKind>,
 }
 
 pub trait ContainerDecoder: Send + Sync {

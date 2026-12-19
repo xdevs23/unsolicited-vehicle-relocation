@@ -164,6 +164,7 @@ impl MockDevice {
                     max_buffer_size: Some(1 << 30),
                     max_compute_shared_memory_size: 32_768,
                     max_uniform_buffer_range: 65_536,
+                    max_storage_buffer_range: 134_217_728,
                     max_bound_descriptor_sets: 32,
                     max_push_constants_size: 256,
                 },

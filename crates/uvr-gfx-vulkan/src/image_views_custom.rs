@@ -4,12 +4,16 @@ use std::collections::HashMap;
 
 use ash::vk;
 use uvr_gfx_core::{
-    ComponentSwizzle, GfxError, ImageComponentType, ImageHandle, ImageSubresourceRange,
-    ImageViewSpec, PixelFormat,
+    GfxError, ImageComponentType, ImageHandle, ImageSubresourceRange, ImageViewKind, ImageViewSpec,
+    PixelFormat,
 };
 
 use crate::error::VulkanError;
 use crate::image_format::MutableViewPolicy;
+use crate::image_view_compat::{
+    compose_swizzle, is_effective_identity, matches_expected_component,
+    resolve_depth_stencil_sampled_view, resolve_expected_view_type,
+};
 use crate::image_views::{ViewCreateParams, create_vk_image_view};
 use crate::pixel_format::map_pixel_format;
 
@@ -17,7 +21,10 @@ use crate::pixel_format::map_pixel_format;
 pub(crate) struct CustomViewSource {
     pub handle: ImageHandle,
     pub image: vk::Image,
+    pub image_type: vk::ImageType,
     pub view_type: vk::ImageViewType,
+    pub create_flags: vk::ImageCreateFlags,
+    pub samples: vk::SampleCountFlags,
     pub pixel_format: PixelFormat,
     pub vk_format: vk::Format,
     pub alt_color_format: Option<vk::Format>,
@@ -29,8 +36,23 @@ pub(crate) struct CustomViewSource {
     pub usage: vk::ImageUsageFlags,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ImageViewIncompatibility {
+    MissingUsage,
+    ViewTypeMismatch,
+    ComponentTypeMismatch,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ImageViewPlan {
+    Default,
+    Custom(ResolvedImageViewKey),
+    Incompatible(ImageViewIncompatibility),
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct ResolvedImageViewKey {
+    pub view_type: vk::ImageViewType,
     pub format: vk::Format,
     pub aspect: vk::ImageAspectFlags,
     pub swizzle_r: vk::ComponentSwizzle,
@@ -46,6 +68,7 @@ pub(crate) struct ResolvedImageViewKey {
 
 impl ResolvedImageViewKey {
     pub const fn new(
+        view_type: vk::ImageViewType,
         format: vk::Format,
         aspect: vk::ImageAspectFlags,
         components: vk::ComponentMapping,
@@ -53,6 +76,7 @@ impl ResolvedImageViewKey {
         usage_override: vk::ImageUsageFlags,
     ) -> Self {
         Self {
+            view_type,
             format,
             aspect,
             swizzle_r: components.r,
@@ -75,85 +99,6 @@ impl ResolvedImageViewKey {
             a: self.swizzle_a,
         }
     }
-}
-
-const fn canonical_channel(channel: usize) -> vk::ComponentSwizzle {
-    match channel {
-        0 => vk::ComponentSwizzle::R,
-        1 => vk::ComponentSwizzle::G,
-        2 => vk::ComponentSwizzle::B,
-        _ => vk::ComponentSwizzle::A,
-    }
-}
-
-const fn base_channel_swizzle(base: vk::ComponentMapping, channel: usize) -> vk::ComponentSwizzle {
-    let raw = match channel {
-        0 => base.r,
-        1 => base.g,
-        2 => base.b,
-        _ => base.a,
-    };
-    if raw.as_raw() == vk::ComponentSwizzle::IDENTITY.as_raw() {
-        canonical_channel(channel)
-    } else {
-        raw
-    }
-}
-
-const fn map_single_swizzle(
-    swizzle: ComponentSwizzle,
-    channel: usize,
-    base: Option<vk::ComponentMapping>,
-) -> vk::ComponentSwizzle {
-    match base {
-        Some(base_map) => match swizzle {
-            ComponentSwizzle::Identity => base_channel_swizzle(base_map, channel),
-            ComponentSwizzle::Zero => vk::ComponentSwizzle::ZERO,
-            ComponentSwizzle::One => vk::ComponentSwizzle::ONE,
-            ComponentSwizzle::R => base_channel_swizzle(base_map, 0),
-            ComponentSwizzle::G => base_channel_swizzle(base_map, 1),
-            ComponentSwizzle::B => base_channel_swizzle(base_map, 2),
-            ComponentSwizzle::A => base_channel_swizzle(base_map, 3),
-        },
-        None => match swizzle {
-            ComponentSwizzle::Identity => vk::ComponentSwizzle::IDENTITY,
-            ComponentSwizzle::Zero => vk::ComponentSwizzle::ZERO,
-            ComponentSwizzle::One => vk::ComponentSwizzle::ONE,
-            ComponentSwizzle::R => vk::ComponentSwizzle::R,
-            ComponentSwizzle::G => vk::ComponentSwizzle::G,
-            ComponentSwizzle::B => vk::ComponentSwizzle::B,
-            ComponentSwizzle::A => vk::ComponentSwizzle::A,
-        },
-    }
-}
-
-pub(crate) fn compose_swizzle(
-    requested: [ComponentSwizzle; 4],
-    base: Option<vk::ComponentMapping>,
-) -> vk::ComponentMapping {
-    vk::ComponentMapping {
-        r: map_single_swizzle(requested[0], 0, base),
-        g: map_single_swizzle(requested[1], 1, base),
-        b: map_single_swizzle(requested[2], 2, base),
-        a: map_single_swizzle(requested[3], 3, base),
-    }
-}
-
-fn is_effective_identity(
-    mapping: vk::ComponentMapping,
-    base: Option<vk::ComponentMapping>,
-) -> bool {
-    let default_map = base.unwrap_or_default();
-    let matches_lane = |actual: vk::ComponentSwizzle, expected: vk::ComponentSwizzle, ch: usize| {
-        let canon = canonical_channel(ch);
-        actual == expected
-            || (actual == canon && expected == vk::ComponentSwizzle::IDENTITY)
-            || (actual == vk::ComponentSwizzle::IDENTITY && expected == canon)
-    };
-    matches_lane(mapping.r, default_map.r, 0)
-        && matches_lane(mapping.g, default_map.g, 1)
-        && matches_lane(mapping.b, default_map.b, 2)
-        && matches_lane(mapping.a, default_map.a, 3)
 }
 
 fn resolve_range_axis(total: u32, base: u32, count: u32) -> Option<u32> {
@@ -216,13 +161,17 @@ fn resolve_view_format(
     }
 }
 
-fn apply_32bit_component_type(
+fn apply_component_type(
     policy: MutableViewPolicy,
     base_format: vk::Format,
+    aspect: vk::ImageAspectFlags,
     expected_component: Option<ImageComponentType>,
 ) -> vk::Format {
+    if matches_expected_component(base_format, aspect, expected_component) {
+        return base_format;
+    }
     expected_component
-        .and_then(|comp| policy.reinterpret_32bit(comp))
+        .and_then(|comp| policy.reinterpret_component(comp))
         .unwrap_or(base_format)
 }
 
@@ -256,47 +205,6 @@ fn is_full_subresource(src: &CustomViewSource, range: ImageSubresourceRange) -> 
     range == full_subresource_range(src)
 }
 
-const STENCIL_G_SWIZZLE: vk::ComponentMapping = vk::ComponentMapping {
-    r: vk::ComponentSwizzle::ZERO,
-    g: vk::ComponentSwizzle::R,
-    b: vk::ComponentSwizzle::ZERO,
-    a: vk::ComponentSwizzle::ONE,
-};
-
-fn resolve_depth_stencil_sampled_view(
-    src: &CustomViewSource,
-    requested: PixelFormat,
-) -> Option<(vk::ImageAspectFlags, Option<vk::ComponentMapping>)> {
-    if !src.aspect.contains(vk::ImageAspectFlags::DEPTH) {
-        return None;
-    }
-    let has_stencil = src.aspect.contains(vk::ImageAspectFlags::STENCIL);
-    match (src.pixel_format, requested) {
-        (PixelFormat::D16Unorm | PixelFormat::D16UnormS8Uint, PixelFormat::R16Unorm)
-        | (PixelFormat::D32Float, PixelFormat::R32Float)
-        | (
-            PixelFormat::D32FloatS8X24Uint,
-            PixelFormat::R32Float | PixelFormat::R32FloatX8X24Typeless,
-        )
-        | (PixelFormat::D24UnormS8Uint, PixelFormat::R32Float | PixelFormat::R24UnormX8Typeless) => {
-            Some((vk::ImageAspectFlags::DEPTH, src.sampling_swizzle))
-        }
-        (
-            PixelFormat::D24UnormS8Uint
-            | PixelFormat::D32FloatS8X24Uint
-            | PixelFormat::D16UnormS8Uint,
-            PixelFormat::R8Uint,
-        ) if has_stencil => Some((vk::ImageAspectFlags::STENCIL, src.sampling_swizzle)),
-        (PixelFormat::D24UnormS8Uint, PixelFormat::X24TypelessG8Uint)
-        | (PixelFormat::D32FloatS8X24Uint, PixelFormat::X32TypelessG8X24Uint)
-            if has_stencil =>
-        {
-            Some((vk::ImageAspectFlags::STENCIL, Some(STENCIL_G_SWIZZLE)))
-        }
-        _ => None,
-    }
-}
-
 fn resolve_attachment_format(
     src: &CustomViewSource,
     requested: PixelFormat,
@@ -319,9 +227,10 @@ pub(crate) fn plan_custom_sampled_view(
     src: &CustomViewSource,
     spec: Option<ImageViewSpec>,
     expected_component: Option<ImageComponentType>,
-) -> Result<Option<ResolvedImageViewKey>, GfxError> {
+    expected_view_kind: Option<ImageViewKind>,
+) -> Result<ImageViewPlan, GfxError> {
     let default_aspect = default_sampled_aspect(src.aspect);
-    let (base_format, aspect, range, components) = match spec {
+    let (base_format, aspect, base_range, components) = match spec {
         None => (
             src.vk_format,
             default_aspect,
@@ -332,9 +241,12 @@ pub(crate) fn plan_custom_sampled_view(
             let (fmt, aspect, base_swizzle) =
                 if spec.format == PixelFormat::Unknown || spec.format == src.pixel_format {
                     (src.vk_format, default_aspect, src.sampling_swizzle)
-                } else if let Some((aspect, swizzle)) =
-                    resolve_depth_stencil_sampled_view(src, spec.format)
-                {
+                } else if let Some((aspect, swizzle)) = resolve_depth_stencil_sampled_view(
+                    src.aspect,
+                    src.pixel_format,
+                    src.sampling_swizzle,
+                    spec.format,
+                ) {
                     (src.vk_format, aspect, swizzle)
                 } else {
                     (
@@ -348,16 +260,44 @@ pub(crate) fn plan_custom_sampled_view(
             (fmt, aspect, range, components)
         }
     };
-    let format =
-        apply_32bit_component_type(src.mutable_view_policy, base_format, expected_component);
-    if format == src.vk_format
+    if !src.usage.contains(vk::ImageUsageFlags::SAMPLED) {
+        return Ok(ImageViewPlan::Incompatible(
+            ImageViewIncompatibility::MissingUsage,
+        ));
+    }
+    let Some((view_type, range)) = resolve_expected_view_type(
+        src.image_type,
+        src.view_type,
+        src.create_flags,
+        src.samples,
+        base_range,
+        expected_view_kind,
+    ) else {
+        return Ok(ImageViewPlan::Incompatible(
+            ImageViewIncompatibility::ViewTypeMismatch,
+        ));
+    };
+    let format = apply_component_type(
+        src.mutable_view_policy,
+        base_format,
+        aspect,
+        expected_component,
+    );
+    if !matches_expected_component(format, aspect, expected_component) {
+        return Ok(ImageViewPlan::Incompatible(
+            ImageViewIncompatibility::ComponentTypeMismatch,
+        ));
+    }
+    if view_type == src.view_type
+        && format == src.vk_format
         && aspect == default_aspect
         && is_full_subresource(src, range)
         && is_effective_identity(components, src.sampling_swizzle)
     {
-        return Ok(None);
+        return Ok(ImageViewPlan::Default);
     }
-    Ok(Some(ResolvedImageViewKey::new(
+    Ok(ImageViewPlan::Custom(ResolvedImageViewKey::new(
+        view_type,
         format,
         aspect,
         components,
@@ -370,8 +310,9 @@ pub(crate) fn plan_custom_storage_view(
     src: &CustomViewSource,
     spec: Option<ImageViewSpec>,
     expected_component: Option<ImageComponentType>,
-) -> Result<Option<ResolvedImageViewKey>, GfxError> {
-    let (base_format, range) = match spec {
+    expected_view_kind: Option<ImageViewKind>,
+) -> Result<ImageViewPlan, GfxError> {
+    let (base_format, base_range) = match spec {
         None => (src.vk_format, full_subresource_range(src)),
         Some(spec) => {
             let base_format = resolve_view_format(src, spec.format)?;
@@ -382,12 +323,39 @@ pub(crate) fn plan_custom_storage_view(
             (base_format, resolve_spec_subresource(src, spec)?)
         }
     };
-    let format =
-        apply_32bit_component_type(src.mutable_view_policy, base_format, expected_component);
-    if format == src.vk_format && is_full_subresource(src, range) {
-        return Ok(None);
+    if !src.usage.contains(vk::ImageUsageFlags::STORAGE) {
+        return Ok(ImageViewPlan::Incompatible(
+            ImageViewIncompatibility::MissingUsage,
+        ));
     }
-    Ok(Some(ResolvedImageViewKey::new(
+    let Some((view_type, range)) = resolve_expected_view_type(
+        src.image_type,
+        src.view_type,
+        src.create_flags,
+        src.samples,
+        base_range,
+        expected_view_kind,
+    ) else {
+        return Ok(ImageViewPlan::Incompatible(
+            ImageViewIncompatibility::ViewTypeMismatch,
+        ));
+    };
+    let format = apply_component_type(
+        src.mutable_view_policy,
+        base_format,
+        src.aspect,
+        expected_component,
+    );
+    if !matches_expected_component(format, src.aspect, expected_component) {
+        return Ok(ImageViewPlan::Incompatible(
+            ImageViewIncompatibility::ComponentTypeMismatch,
+        ));
+    }
+    if view_type == src.view_type && format == src.vk_format && is_full_subresource(src, range) {
+        return Ok(ImageViewPlan::Default);
+    }
+    Ok(ImageViewPlan::Custom(ResolvedImageViewKey::new(
+        view_type,
         format,
         src.aspect,
         vk::ComponentMapping::default(),
@@ -432,6 +400,7 @@ pub(crate) fn plan_custom_attachment_view(
     };
     Ok((
         Some(ResolvedImageViewKey::new(
+            src.view_type,
             format,
             src.aspect,
             vk::ComponentMapping::default(),
@@ -473,7 +442,7 @@ pub(crate) fn get_or_create_custom_view(
         create_vk_image_view(
             device,
             src.image,
-            src.view_type,
+            resolved.view_type,
             ViewCreateParams {
                 format: resolved.format,
                 aspect: resolved.aspect,

@@ -1,121 +1,23 @@
 // SPDX-License-Identifier: MIT
 
 use ash::vk;
-use uvr_gfx_core::{
-    GfxError, ImageComponentType, ImageDesc, ImageDimension, ImageUsageFlags, PixelFormat,
-};
+use uvr_gfx_core::{GfxError, ImageDesc, ImageDimension, ImageUsageFlags, PixelFormat};
 
 use crate::allocator::AllocatorContext;
 use crate::error::VulkanError;
+pub(crate) use crate::image_mutable_format::{MutableViewPolicy, select_mutable_view_policy};
 use crate::pixel_format::map_pixel_format;
 use crate::probe_queries::supports_a8_unorm_features;
 
-pub(crate) fn resolve_srgb_sibling_format(
+pub(crate) fn resolve_mutable_view_policy(
     ctx: &AllocatorContext<'_>,
     requested: PixelFormat,
     primary: vk::Format,
     usage: vk::ImageUsageFlags,
-    required_usage: vk::ImageUsageFlags,
-    required_feature: vk::FormatFeatureFlags,
-) -> Option<vk::Format> {
-    if !usage.contains(required_usage) {
-        return None;
-    }
-    let sibling = requested.srgb_unorm_sibling()?;
-    let sibling_vk = map_pixel_format(sibling);
-    if sibling_vk == vk::Format::UNDEFINED || sibling_vk == primary {
-        return None;
-    }
-    query_optimal_features(ctx, sibling_vk)
-        .contains(required_feature)
-        .then_some(sibling_vk)
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum MutableViewPolicy {
-    None,
-    SrgbSibling(vk::Format),
-    BitCompatible32Bit([vk::Format; 3]),
-}
-
-impl MutableViewPolicy {
-    #[must_use]
-    pub(crate) fn allows_format(self, format: vk::Format) -> bool {
-        match self {
-            Self::None => false,
-            Self::SrgbSibling(alt) => format == alt,
-            Self::BitCompatible32Bit(family) => family.contains(&format),
-        }
-    }
-
-    #[must_use]
-    pub(crate) const fn reinterpret_32bit(
-        self,
-        expected: ImageComponentType,
-    ) -> Option<vk::Format> {
-        match self {
-            Self::BitCompatible32Bit([f32_fmt, u32_fmt, i32_fmt]) => Some(match expected {
-                ImageComponentType::Float => f32_fmt,
-                ImageComponentType::Uint => u32_fmt,
-                ImageComponentType::Sint => i32_fmt,
-            }),
-            Self::None | Self::SrgbSibling(_) => None,
-        }
-    }
-}
-
-#[must_use]
-pub(crate) const fn format_family_32bit(format: vk::Format) -> Option<[vk::Format; 3]> {
-    match format {
-        vk::Format::R32_SFLOAT | vk::Format::R32_UINT | vk::Format::R32_SINT => Some([
-            vk::Format::R32_SFLOAT,
-            vk::Format::R32_UINT,
-            vk::Format::R32_SINT,
-        ]),
-        vk::Format::R32G32_SFLOAT | vk::Format::R32G32_UINT | vk::Format::R32G32_SINT => Some([
-            vk::Format::R32G32_SFLOAT,
-            vk::Format::R32G32_UINT,
-            vk::Format::R32G32_SINT,
-        ]),
-        vk::Format::R32G32B32A32_SFLOAT
-        | vk::Format::R32G32B32A32_UINT
-        | vk::Format::R32G32B32A32_SINT => Some([
-            vk::Format::R32G32B32A32_SFLOAT,
-            vk::Format::R32G32B32A32_UINT,
-            vk::Format::R32G32B32A32_SINT,
-        ]),
-        _ => None,
-    }
-}
-
-pub(crate) fn select_32bit_mutable_family(
-    primary: vk::Format,
-    usage: vk::ImageUsageFlags,
-    mut query_features: impl FnMut(vk::Format) -> vk::FormatFeatureFlags,
-) -> Option<[vk::Format; 3]> {
-    let mut required_features = vk::FormatFeatureFlags::empty();
-    if usage.contains(vk::ImageUsageFlags::SAMPLED) {
-        required_features |= vk::FormatFeatureFlags::SAMPLED_IMAGE;
-    }
-    if usage.contains(vk::ImageUsageFlags::STORAGE) {
-        required_features |= vk::FormatFeatureFlags::STORAGE_IMAGE;
-    }
-    if required_features.is_empty() {
-        return None;
-    }
-    let family = format_family_32bit(primary)?;
-    let supported = family
-        .into_iter()
-        .all(|fmt| fmt == primary || query_features(fmt).contains(required_features));
-    supported.then_some(family)
-}
-
-pub(crate) fn resolve_32bit_mutable_family(
-    ctx: &AllocatorContext<'_>,
-    primary: vk::Format,
-    usage: vk::ImageUsageFlags,
-) -> Option<[vk::Format; 3]> {
-    select_32bit_mutable_family(primary, usage, |fmt| query_optimal_features(ctx, fmt))
+) -> (Option<vk::Format>, MutableViewPolicy) {
+    select_mutable_view_policy(requested, primary, usage, |fmt| {
+        query_optimal_features(ctx, fmt)
+    })
 }
 
 #[must_use]

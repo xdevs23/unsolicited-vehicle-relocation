@@ -7,7 +7,8 @@ use uvr_gfx_core::{
 };
 
 use crate::command_descriptors::{
-    ResolvedDescriptorBinding, accumulate_descriptor_image_layouts, resolve_descriptor_bindings,
+    ResolvedDescriptorBinding, accumulate_descriptor_image_layouts,
+    resolve_descriptor_bindings_for_images,
 };
 use crate::command_record::RecordState;
 use crate::error::VulkanError;
@@ -57,7 +58,9 @@ fn pretransition_pass_descriptors(
         rec.pipelines
             .lookup_pipeline_bundle(bind.pipeline)
             .ok()
-            .map(|bundle| resolve_descriptor_bindings(&bundle.bindings, &bind.writes))
+            .map(|bundle| {
+                resolve_descriptor_bindings_for_images(&bundle.bindings, &bind.writes, rec.images)
+            })
     });
     for (image, layout) in desired {
         rec.transition_image(image, layout)?;
@@ -270,7 +273,7 @@ mod tests {
     use uvr_gfx_core::{
         BarrierStage, BindDescriptorsOp, DescriptorBindingKind, DescriptorBindingSpec,
         DescriptorBindingWrite, DescriptorResourceRef, DrawOp, ImageComponentType, ImageHandle,
-        MemoryBarrierOp, PipelineHandle, PipelineStageMask, RecordedGpuOp,
+        ImageViewKind, MemoryBarrierOp, PipelineHandle, PipelineStageMask, RecordedGpuOp,
     };
 
     use crate::command_descriptors::resolve_descriptor_bindings;
@@ -298,6 +301,7 @@ mod tests {
             count: 1,
             stages: PipelineStageMask::FRAGMENT,
             image_component_type: Some(ImageComponentType::Float),
+            image_view_kind: Some(ImageViewKind::Dim2D),
         }
     }
 
@@ -374,7 +378,11 @@ mod tests {
                 } else {
                     return None;
                 };
-                Some(resolve_descriptor_bindings(bindings, &bind.writes))
+                Some(resolve_descriptor_bindings(
+                    bindings,
+                    &bind.writes,
+                    |_, _, _, _, _| true,
+                ))
             });
 
         assert_eq!(
@@ -385,7 +393,15 @@ mod tests {
                 (tex_c, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL),
             ]
         );
+    }
 
+    #[test]
+    fn stops_pretransitions_at_memory_barrier() {
+        let att_color = img(1);
+        let tex_a = img(10);
+        let tex_after = img(13);
+        let p_sampled = pipe(2);
+        let sampled_bindings = [tex_spec(1, 0, DescriptorBindingKind::SampledTexture)];
         let barrier_stopped = [
             RecordedGpuOp::BindDescriptors(BindDescriptorsOp {
                 pipeline: p_sampled,
@@ -404,8 +420,11 @@ mod tests {
         ];
         let stopped_transitions =
             collect_pass_descriptor_transitions(&[att_color], &barrier_stopped, |bind| {
-                (bind.pipeline == p_sampled)
-                    .then(|| resolve_descriptor_bindings(&sampled_bindings, &bind.writes))
+                (bind.pipeline == p_sampled).then(|| {
+                    resolve_descriptor_bindings(&sampled_bindings, &bind.writes, |_, _, _, _, _| {
+                        true
+                    })
+                })
             });
         assert_eq!(
             stopped_transitions,

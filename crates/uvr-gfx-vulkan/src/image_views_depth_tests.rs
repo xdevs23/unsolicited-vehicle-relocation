@@ -10,8 +10,8 @@ use uvr_gfx_core::{
 
 use crate::image_format::MutableViewPolicy;
 use crate::image_views_custom::{
-    CustomViewSource, ResolvedImageViewKey, plan_custom_attachment_view, plan_custom_sampled_view,
-    plan_custom_storage_view,
+    CustomViewSource, ImageViewPlan, ResolvedImageViewKey, plan_custom_attachment_view,
+    plan_custom_sampled_view, plan_custom_storage_view,
 };
 
 fn default_view_spec() -> ImageViewSpec {
@@ -33,7 +33,10 @@ fn depth_source(
     CustomViewSource {
         handle: ImageHandle::new(NonZeroU64::MIN),
         image: vk::Image::from_raw(2),
+        image_type: vk::ImageType::TYPE_2D,
         view_type: vk::ImageViewType::TYPE_2D,
+        create_flags: vk::ImageCreateFlags::empty(),
+        samples: vk::SampleCountFlags::TYPE_1,
         pixel_format,
         vk_format,
         alt_color_format: None,
@@ -54,6 +57,7 @@ fn sampled_view_key(
     mip_count: u32,
 ) -> ResolvedImageViewKey {
     ResolvedImageViewKey {
+        view_type: vk::ImageViewType::TYPE_2D,
         format,
         aspect,
         swizzle_r: swizzle[0],
@@ -83,9 +87,10 @@ fn depth_sampled_views_resolve_compatible_srv_formats() {
                 format: PixelFormat::R16Unorm,
                 ..default_view_spec()
             }),
+            Some(ImageComponentType::Float),
             None,
         ),
-        Ok(None)
+        Ok(ImageViewPlan::Default)
     );
     assert_eq!(
         plan_custom_sampled_view(
@@ -96,9 +101,10 @@ fn depth_sampled_views_resolve_compatible_srv_formats() {
                 mip_count: 1,
                 ..default_view_spec()
             }),
+            Some(ImageComponentType::Float),
             None,
         ),
-        Ok(Some(sampled_view_key(
+        Ok(ImageViewPlan::Custom(sampled_view_key(
             vk::Format::D16_UNORM,
             vk::ImageAspectFlags::DEPTH,
             id,
@@ -121,9 +127,10 @@ fn depth_sampled_views_resolve_compatible_srv_formats() {
                 mip_count: 1,
                 ..default_view_spec()
             }),
+            Some(ImageComponentType::Float),
             None,
         ),
-        Ok(Some(sampled_view_key(
+        Ok(ImageViewPlan::Custom(sampled_view_key(
             vk::Format::D32_SFLOAT,
             vk::ImageAspectFlags::DEPTH,
             id,
@@ -167,9 +174,10 @@ fn assert_stencil_g_srv_views(src: &CustomViewSource, s_fmt: PixelFormat) {
                     swizzle,
                     ..default_view_spec()
                 }),
+                Some(ImageComponentType::Uint),
                 None,
             ),
-            Ok(Some(sampled_view_key(
+            Ok(ImageViewPlan::Custom(sampled_view_key(
                 src.vk_format,
                 vk::ImageAspectFlags::STENCIL,
                 expected_swizzle,
@@ -195,9 +203,10 @@ fn assert_depth_stencil_srv_views(
                     format: d_fmt,
                     ..default_view_spec()
                 }),
+                Some(ImageComponentType::Float),
                 None,
             ),
-            Ok(None)
+            Ok(ImageViewPlan::Default)
         );
         assert_eq!(
             plan_custom_sampled_view(
@@ -208,9 +217,10 @@ fn assert_depth_stencil_srv_views(
                     mip_count: 1,
                     ..default_view_spec()
                 }),
+                Some(ImageComponentType::Float),
                 None,
             ),
-            Ok(Some(sampled_view_key(
+            Ok(ImageViewPlan::Custom(sampled_view_key(
                 src.vk_format,
                 vk::ImageAspectFlags::DEPTH,
                 id,
@@ -226,9 +236,10 @@ fn assert_depth_stencil_srv_views(
                 format: PixelFormat::R8Uint,
                 ..default_view_spec()
             }),
+            Some(ImageComponentType::Uint),
             None,
         ),
-        Ok(Some(sampled_view_key(
+        Ok(ImageViewPlan::Custom(sampled_view_key(
             src.vk_format,
             vk::ImageAspectFlags::STENCIL,
             id,
@@ -336,6 +347,7 @@ fn incompatible_depth_and_stencil_srv_views_are_rejected() {
                     ..default_view_spec()
                 }),
                 None,
+                None,
             ),
             Err(GfxError::UnsupportedImageFormat { format: bad_fmt })
         );
@@ -348,6 +360,7 @@ fn incompatible_depth_and_stencil_srv_views_are_rejected() {
                 ..default_view_spec()
             }),
             Some(ImageComponentType::Float),
+            None,
         ),
         Err(GfxError::UnsupportedImageFormat {
             format: PixelFormat::R16Unorm,

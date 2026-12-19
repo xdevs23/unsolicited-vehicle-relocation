@@ -5,11 +5,12 @@ use std::collections::BTreeMap;
 use ash::vk;
 use uvr_gfx_core::{
     DescriptorBindingKind, DescriptorBindingSpec, DescriptorBindingWrite, DescriptorResourceRef,
-    ImageComponentType, ImageHandle,
+    ImageComponentType, ImageHandle, ImageViewKind, ImageViewSpec,
 };
 
 use crate::command_record::RecordState;
 use crate::error::VulkanError;
+use crate::image::ImageTable;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ResolvedDescriptorBinding {
@@ -17,6 +18,7 @@ pub struct ResolvedDescriptorBinding {
     pub binding: u32,
     pub kind: DescriptorBindingKind,
     pub image_component_type: Option<ImageComponentType>,
+    pub image_view_kind: Option<ImageViewKind>,
     pub resource: DescriptorResourceRef,
 }
 
@@ -73,21 +75,72 @@ where
     unclaimed
 }
 
+fn next_cycled_matching(
+    pool: &[DescriptorResourceRef],
+    cursor: &mut usize,
+    mut matches: impl FnMut(DescriptorResourceRef) -> bool,
+) -> Option<DescriptorResourceRef> {
+    let len = pool.len();
+    if len == 0 {
+        return None;
+    }
+    for step in 0..len {
+        let idx = cursor.wrapping_add(step) % len;
+        if let Some(&candidate) = pool.get(idx)
+            && matches(candidate)
+        {
+            *cursor = idx.wrapping_add(1);
+            return Some(candidate);
+        }
+    }
+    None
+}
+
 fn next_cycled(
     pool: &[DescriptorResourceRef],
     cursor: &mut usize,
 ) -> Option<DescriptorResourceRef> {
-    if pool.is_empty() {
-        return None;
-    }
-    let idx = *cursor % pool.len();
-    *cursor = cursor.wrapping_add(1);
-    pool.get(idx).copied()
+    next_cycled_matching(pool, cursor, |_| true)
+}
+
+#[must_use]
+pub fn is_image_binding_compatible(
+    images: &ImageTable,
+    image: ImageHandle,
+    view: Option<ImageViewSpec>,
+    kind: DescriptorBindingKind,
+    expected_view_kind: Option<ImageViewKind>,
+    expected_component: Option<ImageComponentType>,
+) -> bool {
+    images.get(image).is_ok_and(|img| {
+        img.supports_descriptor_view(image, kind, view, expected_view_kind, expected_component)
+    })
+}
+
+pub fn resolve_descriptor_bindings_for_images(
+    bundle_bindings: &[DescriptorBindingSpec],
+    writes: &[DescriptorBindingWrite],
+    images: &ImageTable,
+) -> Vec<ResolvedDescriptorBinding> {
+    resolve_descriptor_bindings(
+        bundle_bindings,
+        writes,
+        |image, view, kind, view_kind, component| {
+            is_image_binding_compatible(images, image, view, kind, view_kind, component)
+        },
+    )
 }
 
 pub fn resolve_descriptor_bindings(
     bundle_bindings: &[DescriptorBindingSpec],
     writes: &[DescriptorBindingWrite],
+    mut image_compatible: impl FnMut(
+        ImageHandle,
+        Option<ImageViewSpec>,
+        DescriptorBindingKind,
+        Option<ImageViewKind>,
+        Option<ImageComponentType>,
+    ) -> bool,
 ) -> Vec<ResolvedDescriptorBinding> {
     let mut specs: Vec<DescriptorBindingSpec> = bundle_bindings.to_vec();
     specs.sort_by_key(|spec| (spec.set, spec.binding));
@@ -96,11 +149,28 @@ pub fn resolve_descriptor_bindings(
     let mut claimed = vec![false; writes.len()];
     let mut assigned: Vec<Option<DescriptorResourceRef>> = vec![None; specs.len()];
 
+    let mut resource_matches_spec =
+        |spec: &DescriptorBindingSpec, resource: DescriptorResourceRef| {
+            if !is_resource_compatible(spec.kind, resource) {
+                return false;
+            }
+            match resource {
+                DescriptorResourceRef::Image { image, view } => image_compatible(
+                    image,
+                    view,
+                    spec.kind,
+                    spec.image_view_kind,
+                    spec.image_component_type,
+                ),
+                DescriptorResourceRef::Buffer { .. } | DescriptorResourceRef::Sampler(_) => true,
+            }
+        };
+
     for (spec_idx, spec) in specs.iter().enumerate() {
         if let Some(write_idx) = writes.iter().rposition(|write| {
             write.set == spec.set
                 && write.binding == spec.binding
-                && is_resource_compatible(spec.kind, write.resource)
+                && resource_matches_spec(spec, write.resource)
         }) {
             if let Some(slot) = assigned.get_mut(spec_idx) {
                 *slot = Some(writes[write_idx].resource);
@@ -143,11 +213,11 @@ pub fn resolve_descriptor_bindings(
                             0,
                         )
                     });
-                if set_pool.is_empty() {
-                    next_cycled(&any_image_pool, &mut any_image_cursor)
-                } else {
-                    next_cycled(set_pool, set_cursor)
-                }
+                let mut matches_spec =
+                    |resource: DescriptorResourceRef| resource_matches_spec(&spec, resource);
+                next_cycled_matching(set_pool, set_cursor, &mut matches_spec).or_else(|| {
+                    next_cycled_matching(&any_image_pool, &mut any_image_cursor, matches_spec)
+                })
             }
             DescriptorBindingKind::Sampler => next_cycled(&sampler_pool, &mut sampler_cursor),
         });
@@ -157,6 +227,7 @@ pub fn resolve_descriptor_bindings(
                 binding: spec.binding,
                 kind: spec.kind,
                 image_component_type: spec.image_component_type,
+                image_view_kind: spec.image_view_kind,
                 resource,
             });
         }
@@ -203,234 +274,6 @@ pub fn transition_resolved_descriptor_images(
 }
 
 #[cfg(test)]
-mod tests {
-    use std::num::NonZeroU64;
-
-    use uvr_gfx_core::{
-        BufferHandle, DescriptorBindingKind, DescriptorBindingSpec, DescriptorBindingWrite,
-        DescriptorResourceRef, ImageComponentType, ImageHandle, PipelineStageMask,
-        SamplerAddressMode, SamplerDesc, SamplerFilter,
-    };
-
-    use crate::command_descriptors::{ResolvedDescriptorBinding, resolve_descriptor_bindings};
-
-    fn buffer_ref(id: u64, offset: u64, range: u64) -> DescriptorResourceRef {
-        let Some(nz) = NonZeroU64::new(id) else {
-            panic!("test buffer id must be non-zero");
-        };
-        DescriptorResourceRef::Buffer {
-            buffer: BufferHandle::new(nz),
-            offset,
-            range,
-        }
-    }
-
-    fn image_ref(id: u64) -> DescriptorResourceRef {
-        let Some(nz) = NonZeroU64::new(id) else {
-            panic!("test image id must be non-zero");
-        };
-        DescriptorResourceRef::Image {
-            image: ImageHandle::new(nz),
-            view: None,
-        }
-    }
-
-    fn default_component(kind: DescriptorBindingKind) -> Option<ImageComponentType> {
-        matches!(
-            kind,
-            DescriptorBindingKind::SampledTexture | DescriptorBindingKind::StorageTexture
-        )
-        .then_some(ImageComponentType::Float)
-    }
-
-    fn spec(set: u32, binding: u32, kind: DescriptorBindingKind) -> DescriptorBindingSpec {
-        DescriptorBindingSpec {
-            set,
-            binding,
-            kind,
-            count: 1,
-            stages: PipelineStageMask::FRAGMENT,
-            image_component_type: default_component(kind),
-        }
-    }
-
-    fn write(set: u32, binding: u32, resource: DescriptorResourceRef) -> DescriptorBindingWrite {
-        DescriptorBindingWrite {
-            set,
-            binding,
-            resource,
-        }
-    }
-
-    fn expected(
-        set: u32,
-        binding: u32,
-        kind: DescriptorBindingKind,
-        resource: DescriptorResourceRef,
-    ) -> ResolvedDescriptorBinding {
-        ResolvedDescriptorBinding {
-            set,
-            binding,
-            kind,
-            image_component_type: default_component(kind),
-            resource,
-        }
-    }
-
-    #[test]
-    fn exact_matches_win_in_sorted_order_and_exclude_samplers() {
-        let b0 = buffer_ref(1, 64, 256);
-        let b1 = buffer_ref(2, 0, 1024);
-        let img0 = image_ref(10);
-        let img1 = image_ref(11);
-
-        let bundle = [
-            spec(2, 0, DescriptorBindingKind::Sampler),
-            spec(1, 1, DescriptorBindingKind::StorageTexture),
-            spec(0, 1, DescriptorBindingKind::StorageBuffer),
-            spec(1, 0, DescriptorBindingKind::SampledTexture),
-            spec(0, 0, DescriptorBindingKind::UniformBuffer),
-        ];
-        let writes = [
-            write(0, 0, b0),
-            write(0, 1, b1),
-            write(1, 0, img0),
-            write(1, 1, img1),
-        ];
-
-        assert_eq!(
-            resolve_descriptor_bindings(&bundle, &writes),
-            vec![
-                expected(0, 0, DescriptorBindingKind::UniformBuffer, b0),
-                expected(0, 1, DescriptorBindingKind::StorageBuffer, b1),
-                expected(1, 0, DescriptorBindingKind::SampledTexture, img0),
-                expected(1, 1, DescriptorBindingKind::StorageTexture, img1),
-            ]
-        );
-    }
-
-    #[test]
-    fn unmatched_declared_slots_resolve_with_preference_and_cycling() {
-        let b0 = buffer_ref(1, 0, 256);
-        let b1 = buffer_ref(2, 128, 512);
-        let img0 = image_ref(10);
-        let img1 = image_ref(11);
-
-        let sgpr_bundle = [
-            spec(0, 2, DescriptorBindingKind::UniformBuffer),
-            spec(1, 1, DescriptorBindingKind::SampledTexture),
-        ];
-        let sgpr_writes = [write(0, 0, b0), write(1, 0, img0)];
-        assert_eq!(
-            resolve_descriptor_bindings(&sgpr_bundle, &sgpr_writes),
-            vec![
-                expected(0, 2, DescriptorBindingKind::UniformBuffer, b0),
-                expected(1, 1, DescriptorBindingKind::SampledTexture, img0),
-            ]
-        );
-
-        let cycle_bundle = [
-            spec(0, 0, DescriptorBindingKind::UniformBuffer),
-            spec(0, 2, DescriptorBindingKind::UniformBuffer),
-            spec(0, 3, DescriptorBindingKind::StorageBuffer),
-            spec(1, 1, DescriptorBindingKind::SampledTexture),
-            spec(3, 0, DescriptorBindingKind::SampledTexture),
-        ];
-        let cycle_writes = [
-            write(0, 0, b0),
-            write(0, 1, b1),
-            write(2, 0, img1),
-            write(1, 0, img0),
-        ];
-        assert_eq!(
-            resolve_descriptor_bindings(&cycle_bundle, &cycle_writes),
-            vec![
-                expected(0, 0, DescriptorBindingKind::UniformBuffer, b0),
-                expected(0, 2, DescriptorBindingKind::UniformBuffer, b1),
-                expected(0, 3, DescriptorBindingKind::StorageBuffer, b0),
-                expected(1, 1, DescriptorBindingKind::SampledTexture, img0),
-                expected(3, 0, DescriptorBindingKind::SampledTexture, img1),
-            ]
-        );
-    }
-
-    #[test]
-    fn incompatible_resource_kinds_never_mismatch() {
-        let b0 = buffer_ref(1, 0, 128);
-        let img0 = image_ref(10);
-
-        let texture_only_bundle = [
-            spec(0, 0, DescriptorBindingKind::SampledTexture),
-            spec(1, 1, DescriptorBindingKind::StorageTexture),
-        ];
-        assert_eq!(
-            resolve_descriptor_bindings(&texture_only_bundle, &[write(0, 0, b0)]),
-            Vec::new()
-        );
-
-        let buffer_only_bundle = [
-            spec(0, 0, DescriptorBindingKind::UniformBuffer),
-            spec(0, 2, DescriptorBindingKind::StorageBuffer),
-        ];
-        assert_eq!(
-            resolve_descriptor_bindings(&buffer_only_bundle, &[write(0, 0, img0)]),
-            Vec::new()
-        );
-
-        let mixed_writes = [write(0, 0, img0), write(0, 1, b0)];
-        assert_eq!(
-            resolve_descriptor_bindings(&buffer_only_bundle[..1], &mixed_writes),
-            vec![expected(0, 0, DescriptorBindingKind::UniformBuffer, b0)]
-        );
-    }
-
-    fn default_sampler_desc() -> SamplerDesc {
-        SamplerDesc {
-            mag_filter: SamplerFilter::Linear,
-            min_filter: SamplerFilter::Linear,
-            mipmap_mode: SamplerFilter::Linear,
-            address_u: SamplerAddressMode::ClampToEdge,
-            address_v: SamplerAddressMode::ClampToEdge,
-            address_w: SamplerAddressMode::ClampToEdge,
-            mip_lod_bias_bits: 0.0f32.to_bits(),
-            anisotropy_enable: false,
-            max_anisotropy: 1,
-            compare_op: None,
-            min_lod_bits: 0.0f32.to_bits(),
-            max_lod_bits: f32::MAX.to_bits(),
-            border_color: uvr_gfx_core::SamplerBorderColor::TransparentBlack,
-        }
-    }
-
-    #[test]
-    fn sampler_bindings_prefer_exact_matches_and_fall_back_to_sampler_pool() {
-        let point = DescriptorResourceRef::Sampler(SamplerDesc {
-            mag_filter: SamplerFilter::Nearest,
-            min_filter: SamplerFilter::Nearest,
-            ..default_sampler_desc()
-        });
-        let wrap = DescriptorResourceRef::Sampler(SamplerDesc {
-            address_u: SamplerAddressMode::Repeat,
-            address_v: SamplerAddressMode::Repeat,
-            ..default_sampler_desc()
-        });
-        let bundle = [
-            spec(2, 0, DescriptorBindingKind::Sampler),
-            spec(2, 1, DescriptorBindingKind::Sampler),
-            spec(2, 3, DescriptorBindingKind::Sampler),
-        ];
-        let writes = [write(2, 1, point), write(2, 0, wrap)];
-        assert_eq!(
-            resolve_descriptor_bindings(&bundle, &writes),
-            vec![
-                expected(2, 0, DescriptorBindingKind::Sampler, wrap),
-                expected(2, 1, DescriptorBindingKind::Sampler, point),
-                expected(2, 3, DescriptorBindingKind::Sampler, point),
-            ]
-        );
-        assert_eq!(
-            resolve_descriptor_bindings(&bundle[..1], &[write(2, 0, image_ref(5))]),
-            Vec::new()
-        );
-    }
-}
+#[forbid(unsafe_code)]
+#[path = "command_descriptors_tests.rs"]
+mod tests;
