@@ -5,6 +5,7 @@ use uvr_gfx_core::{GfxError, GfxOperation, GpuFeatureFlags};
 
 use crate::command_barrier::{ImageTransition, transition_image_layout};
 use crate::error::VulkanError;
+use crate::queue_tickets::QueueTicketSet;
 use crate::swapchain::VulkanSwapchain;
 use crate::swapchain_present::{finish_present_submission, prepare_present_acquire};
 
@@ -90,7 +91,7 @@ pub fn present_swapchain_clear(swapchain: &mut VulkanSwapchain) -> Result<(), Gf
     .and_then(|()| {
         swapchain.device.completion().submit_present_blit(
             swapchain.present.cmd_buf,
-            &[],
+            QueueTicketSet::default(),
             swapchain.present.acquire_sem,
             acquired.present_sem,
         )

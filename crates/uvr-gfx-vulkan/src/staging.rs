@@ -10,6 +10,7 @@ use crate::allocator::{AllocatorContext, VulkanAllocator};
 use crate::buffer::{BufferTable, create_raw_buffer};
 use crate::error::VulkanError;
 use crate::memory_select::align_up;
+use crate::queue_tickets::QueueTicketSet;
 use crate::slab::MemoryAllocation;
 use crate::staging_cursor::{RingCursor, SlotAttempt};
 use crate::sync::CompletionEngine;
@@ -105,7 +106,7 @@ impl StagingRing {
         dst_buffer: vk::Buffer,
         dst_offset: u64,
         data: &[u8],
-        wait_ticket: Option<SubmissionTicket>,
+        wait_tickets: QueueTicketSet,
     ) -> Result<StagedUploadAttempt, VulkanError> {
         let len = u64::try_from(data.len()).map_err(|_| GfxError::UploadOutOfBounds {
             offset: dst_offset,
@@ -182,9 +183,9 @@ impl StagingRing {
             },
         )?;
 
-        let ticket = ctx
-            .completion
-            .submit_command_buffer(queue_role, cmd_buf, wait_ticket)?;
+        let ticket =
+            ctx.completion
+                .submit_command_buffer_with_waits(queue_role, cmd_buf, wait_tickets)?;
 
         self.cmd_slots[slot_idx].in_flight = Some(ticket);
         if let Some(ring) = self.active.as_mut() {
@@ -396,17 +397,12 @@ pub fn execute_upload_step(
         }));
     }
 
-    let pending_ticket = match target.last_ticket {
-        Some(ticket) if !ctx.completion.is_completed(ticket)? => Some(ticket),
-        Some(_) | None => None,
-    };
-
     match target.route {
         UploadRoute::DirectWrite => {
-            if let Some(ticket) = pending_ticket {
+            if let Some(ticket) = target.tickets.first_pending(ctx.completion)? {
                 return Ok(UploadStep::Wait(ticket));
             }
-            buffers.clear_last_ticket(req.dst);
+            buffers.clear_completed_tickets(req.dst, ctx.completion)?;
             buffers.write_direct(ctx.device, req.dst, req.dst_offset, req.data, req.atom_size)?;
             Ok(UploadStep::Done(StagingUploadResult {
                 ticket: None,
@@ -415,19 +411,20 @@ pub fn execute_upload_step(
             }))
         }
         UploadRoute::StagedCopy => {
+            let pending = target.tickets.pending_tickets(ctx.completion)?;
             match staging.try_upload_staged(
                 ctx,
                 allocator,
                 target.buffer,
                 req.dst_offset,
                 req.data,
-                pending_ticket,
+                pending,
             )? {
                 StagedUploadAttempt::Completed {
                     ticket,
                     bytes_copied,
                 } => {
-                    buffers.set_last_ticket(req.dst, ticket);
+                    buffers.record_ticket(req.dst, ticket);
                     Ok(UploadStep::Done(StagingUploadResult {
                         ticket: Some(ticket),
                         bytes_copied,
@@ -446,7 +443,11 @@ fn retire_ring_buffer(
     ring: ActiveRing,
 ) -> Result<(), VulkanError> {
     if let Some(last) = ring.cursor.last_ticket() {
-        allocator.retire_resource(Some(ring.buffer), ring.allocation, last);
+        allocator.retire_resource(
+            Some(ring.buffer),
+            ring.allocation,
+            QueueTicketSet::from_slice(&[last]),
+        );
     } else {
         // SAFETY: `ring.cursor` has no in-flight batches, so no GPU submission references `ring.buffer`.
         unsafe { device.destroy_buffer(ring.buffer, None) };

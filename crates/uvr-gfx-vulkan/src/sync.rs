@@ -9,6 +9,7 @@ use uvr_gfx_core::{GfxError, GfxOperation, QueueRole, SubmissionTicket, Timeline
 
 use crate::error::VulkanError;
 use crate::instance::VulkanInstance;
+use crate::queue_tickets::QueueTicketSet;
 use crate::sync_tracker::CompletionTracker;
 use crate::sync_uring::UringCompletionActor;
 use crate::sync_waiter::{
@@ -242,21 +243,11 @@ impl CompletionEngine {
         }
     }
 
-    pub fn submit_command_buffer(
-        &self,
-        role: QueueRole,
-        cmd_buf: vk::CommandBuffer,
-        wait_ticket: Option<SubmissionTicket>,
-    ) -> Result<SubmissionTicket, VulkanError> {
-        let wait_slice = wait_ticket.as_slice();
-        self.submit_command_buffer_with_waits(role, cmd_buf, wait_slice)
-    }
-
     pub fn submit_command_buffer_with_waits(
         &self,
         role: QueueRole,
         cmd_buf: vk::CommandBuffer,
-        wait_tickets: &[SubmissionTicket],
+        wait_tickets: QueueTicketSet,
     ) -> Result<SubmissionTicket, VulkanError> {
         self.submit_internal(role, cmd_buf, wait_tickets, None, None)
     }
@@ -264,7 +255,7 @@ impl CompletionEngine {
     pub fn submit_present_blit(
         &self,
         cmd_buf: vk::CommandBuffer,
-        wait_tickets: &[SubmissionTicket],
+        wait_tickets: QueueTicketSet,
         acquire_sem: vk::Semaphore,
         present_sem: vk::Semaphore,
     ) -> Result<SubmissionTicket, VulkanError> {
@@ -296,7 +287,7 @@ impl CompletionEngine {
         &self,
         role: QueueRole,
         cmd_buf: vk::CommandBuffer,
-        wait_tickets: &[SubmissionTicket],
+        wait_tickets: QueueTicketSet,
         extra_wait_binary_sem: Option<vk::Semaphore>,
         extra_signal_binary_sem: Option<vk::Semaphore>,
     ) -> Result<SubmissionTicket, VulkanError> {
@@ -304,7 +295,7 @@ impl CompletionEngine {
             return Err(VulkanError::from(GfxError::CompletionActorStopped));
         };
         let (norm_role, queue_mutex) = self.queue_for_role(role);
-        let (wait_deps, wait_count) = self.collect_wait_deps(wait_tickets);
+        let wait_deps = self.collect_wait_deps(wait_tickets);
 
         let mut queue_state = queue_mutex
             .lock()
@@ -323,7 +314,7 @@ impl CompletionEngine {
             extra_signal_binary_sem,
             cmd_buf,
             point,
-            wait_deps: &wait_deps[..wait_count],
+            wait_deps,
         };
         submit_queue_raw(&self.device, self.use_sync2, &raw)?;
         queue_state.next_point = point_nz.checked_add(1);
@@ -389,11 +380,11 @@ impl CompletionEngine {
 
     fn collect_wait_deps(
         &self,
-        wait_tickets: &[SubmissionTicket],
-    ) -> ([(vk::Semaphore, TimelinePoint); 2], usize) {
+        wait_tickets: QueueTicketSet,
+    ) -> [Option<(vk::Semaphore, TimelinePoint)>; 2] {
         let mut graphics_max: Option<TimelinePoint> = None;
         let mut transfer_max: Option<TimelinePoint> = None;
-        for &wt in wait_tickets {
+        for wt in wait_tickets {
             match self.normalize_role(wt.role) {
                 QueueRole::Transfer => {
                     transfer_max = Some(match transfer_max {
@@ -409,17 +400,10 @@ impl CompletionEngine {
                 }
             }
         }
-        let mut deps = [(vk::Semaphore::null(), TimelinePoint::new(NonZeroU64::MIN)); 2];
-        let mut count = 0usize;
-        if let Some(pt) = graphics_max {
-            deps[count] = (self.timeline_sem_for(QueueRole::Graphics), pt);
-            count += 1;
-        }
-        if let Some(pt) = transfer_max {
-            deps[count] = (self.timeline_sem_for(QueueRole::Transfer), pt);
-            count += 1;
-        }
-        (deps, count)
+        [
+            graphics_max.map(|pt| (self.timeline_sem_for(QueueRole::Graphics), pt)),
+            transfer_max.map(|pt| (self.timeline_sem_for(QueueRole::Transfer), pt)),
+        ]
     }
 
     pub fn is_completed(&self, ticket: SubmissionTicket) -> Result<bool, VulkanError> {

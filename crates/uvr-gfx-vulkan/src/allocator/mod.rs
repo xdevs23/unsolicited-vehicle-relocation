@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 
 mod backing;
+#[cfg(test)]
+mod tests;
 
 use std::collections::{BTreeMap, VecDeque};
 
@@ -12,6 +14,7 @@ use crate::image_views::{ImageHandles, destroy_image_handles};
 use crate::instance::VulkanInstance;
 use crate::memory_select::PoolKey;
 use crate::pressure::PendingPressureEvent;
+use crate::queue_tickets::QueueTicketSet;
 use crate::slab::{AllocationBacking, MemoryAllocation, MemorySlab};
 use crate::sync::CompletionEngine;
 use crate::tlsf::TlsfAllocation;
@@ -37,7 +40,7 @@ enum RetiredHandle {
 struct RetiredResource {
     handle: RetiredHandle,
     allocation: MemoryAllocation,
-    retire_after: SubmissionTicket,
+    retire_after: QueueTicketSet,
 }
 
 fn destroy_retired_handle(device: &ash::Device, handle: RetiredHandle) {
@@ -153,33 +156,48 @@ impl VulkanAllocator {
         }
     }
 
-    pub fn drain_retired(
+    fn drain_retired_with<F, R>(
         &mut self,
-        device: &ash::Device,
-        completion: &CompletionEngine,
-    ) -> Result<u64, VulkanError> {
+        mut is_completed: F,
+        mut release_item: R,
+    ) -> Result<u64, VulkanError>
+    where
+        F: FnMut(SubmissionTicket) -> Result<bool, VulkanError>,
+        R: FnMut(&mut Self, RetiredResource) -> Result<u64, VulkanError>,
+    {
         let mut released = 0u64;
-        let count = self.retired.len();
-        for _ in 0..count {
+        for _ in 0..self.retired.len() {
+            let ready = {
+                let Some(front) = self.retired.front() else {
+                    break;
+                };
+                front.retire_after.all_completed_with(&mut is_completed)?
+            };
             let Some(item) = self.retired.pop_front() else {
                 break;
             };
-            let ready = match completion.is_completed(item.retire_after) {
-                Ok(ready) => ready,
-                Err(err) => {
-                    self.retired.push_front(item);
-                    return Err(err);
-                }
-            };
             if ready {
-                destroy_retired_handle(device, item.handle);
-                let freed = self.free_allocation(device, item.allocation)?;
+                let freed = release_item(self, item)?;
                 released = released.saturating_add(freed);
             } else {
                 self.retired.push_back(item);
             }
         }
         Ok(released)
+    }
+
+    pub fn drain_retired(
+        &mut self,
+        device: &ash::Device,
+        completion: &CompletionEngine,
+    ) -> Result<u64, VulkanError> {
+        self.drain_retired_with(
+            |ticket| completion.is_completed(ticket),
+            |allocator, item| {
+                destroy_retired_handle(device, item.handle);
+                allocator.free_allocation(device, item.allocation)
+            },
+        )
     }
 
     pub fn reclaim_empty_slabs(
@@ -314,7 +332,7 @@ impl VulkanAllocator {
         &mut self,
         buffer: Option<vk::Buffer>,
         allocation: MemoryAllocation,
-        retire_after: SubmissionTicket,
+        retire_after: QueueTicketSet,
     ) {
         let handle = buffer.map_or(RetiredHandle::None, RetiredHandle::Buffer);
         self.retired.push_back(RetiredResource {
@@ -328,7 +346,7 @@ impl VulkanAllocator {
         &mut self,
         handles: ImageHandles,
         allocation: MemoryAllocation,
-        retire_after: SubmissionTicket,
+        retire_after: QueueTicketSet,
     ) {
         self.retired.push_back(RetiredResource {
             handle: RetiredHandle::Image(handles),
@@ -354,124 +372,5 @@ impl VulkanAllocator {
         self.dedicated_count = 0;
         self.dedicated_bytes = 0;
         self.heap_own_allocated.fill(0);
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use ash::vk;
-    use uvr_gfx_core::{MemoryPropertyFlags, MemoryTypeInfo};
-
-    use super::{MemoryPool, VulkanAllocator};
-    use crate::memory_select::{PoolKey, TilingClass};
-    use crate::slab::{AllocationBacking, MemorySlab};
-    use crate::tlsf::TlsfRegion;
-
-    fn synthetic_slab(id: u64, size: u64, mem_type: MemoryTypeInfo) -> MemorySlab {
-        MemorySlab {
-            id,
-            memory: vk::DeviceMemory::null(),
-            size,
-            memory_type: mem_type,
-            mapped: None,
-            tlsf: TlsfRegion::new(size),
-        }
-    }
-
-    #[test]
-    fn freeing_slab_allocations_reclaims_excess_empty_slabs_and_keeps_one_warm_slab() {
-        let mem_type = MemoryTypeInfo {
-            type_index: 0,
-            heap_index: 0,
-            properties: MemoryPropertyFlags::DEVICE_LOCAL,
-        };
-        let pool_key = PoolKey::new(0, TilingClass::NonLinear, false, 4096);
-        let mut allocator = VulkanAllocator::new(1);
-
-        let mut slab1 = synthetic_slab(1, 4096, mem_type);
-        let mut slab2 = synthetic_slab(2, 8192, mem_type);
-        let mut slab3 = synthetic_slab(3, 16_384, mem_type);
-        let Some(alloc1) = slab1.allocate(pool_key, 2048, 256) else {
-            panic!("slab1 allocation must succeed");
-        };
-        let Some(alloc2) = slab2.allocate(pool_key, 4096, 256) else {
-            panic!("slab2 allocation must succeed");
-        };
-        let Some(alloc3) = slab3.allocate(pool_key, 8192, 256) else {
-            panic!("slab3 allocation must succeed");
-        };
-
-        let mut pool = MemoryPool::default();
-        pool.slabs.push(slab1);
-        pool.slabs.push(slab2);
-        pool.slabs.push(slab3);
-        pool.last_slab_size = Some(16_384);
-        allocator.pools.extend([(pool_key, pool)]);
-        allocator.live_device_allocations = 3;
-        allocator.heap_own_allocated[0] = 4096 + 8192 + 16_384;
-
-        let AllocationBacking::Slab {
-            pool_key: pk2,
-            slab_id: sid2,
-            tlsf: tlsf2,
-        } = alloc2.backing
-        else {
-            panic!("expected slab backing for alloc2");
-        };
-        let Ok(reclaimed_first_empty) = allocator.release_slab_allocation(pk2, sid2, tlsf2) else {
-            panic!("releasing alloc2 must succeed");
-        };
-        assert!(reclaimed_first_empty.is_none());
-        assert_eq!(allocator.live_device_allocations, 3);
-        assert_eq!(allocator.heap_own_allocated[0], 4096 + 8192 + 16_384);
-
-        let AllocationBacking::Slab {
-            pool_key: pk3,
-            slab_id: sid3,
-            tlsf: tlsf3,
-        } = alloc3.backing
-        else {
-            panic!("expected slab backing for alloc3");
-        };
-        let Ok(reclaimed) = allocator.release_slab_allocation(pk3, sid3, tlsf3) else {
-            panic!("releasing alloc3 must succeed");
-        };
-        let Some(reclaimed_slab) = reclaimed else {
-            panic!("second emptied slab must be reclaimed");
-        };
-        assert_eq!(reclaimed_slab.id, 3);
-        assert_eq!(reclaimed_slab.size, 16_384);
-        assert_eq!(allocator.live_device_allocations, 2);
-        assert_eq!(allocator.heap_own_allocated[0], 4096 + 8192);
-        assert_eq!(
-            allocator
-                .pools
-                .get(&pool_key)
-                .and_then(|p| p.last_slab_size),
-            Some(8192)
-        );
-        let stats = allocator.stats(0, 0);
-        assert_eq!(stats.slab_count, 2);
-        assert_eq!(stats.slab_capacity_bytes, 4096 + 8192);
-
-        let AllocationBacking::Slab {
-            pool_key: pk1,
-            slab_id: sid1,
-            tlsf: tlsf1,
-        } = alloc1.backing
-        else {
-            panic!("expected slab backing for alloc1");
-        };
-        let Ok(reclaimed_second) = allocator.release_slab_allocation(pk1, sid1, tlsf1) else {
-            panic!("releasing alloc1 must succeed");
-        };
-        let Some(reclaimed_slab1) = reclaimed_second else {
-            panic!("emptying slab1 while slab2 is already empty must reclaim slab1");
-        };
-        assert_eq!(reclaimed_slab1.id, 1);
-        assert_eq!(reclaimed_slab1.size, 4096);
-        assert_eq!(allocator.live_device_allocations, 1);
-        assert_eq!(allocator.heap_own_allocated[0], 8192);
-        assert_eq!(allocator.stats(0, 0).slab_count, 1);
     }
 }

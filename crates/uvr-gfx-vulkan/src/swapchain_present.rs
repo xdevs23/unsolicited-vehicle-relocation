@@ -8,6 +8,7 @@ use uvr_gfx_core::{
 
 use crate::command_barrier::{ImageTransition, transition_image_layout};
 use crate::error::VulkanError;
+use crate::queue_tickets::QueueTicketSet;
 use crate::swapchain::VulkanSwapchain;
 
 pub(crate) struct AcquiredSwapchainImage {
@@ -23,7 +24,7 @@ struct BlitSource {
     extent: vk::Extent3D,
     layout: vk::ImageLayout,
     aspect: vk::ImageAspectFlags,
-    last_ticket: Option<SubmissionTicket>,
+    tickets: QueueTicketSet,
 }
 
 fn desired_swapchain_extent(swapchain: &VulkanSwapchain) -> uvr_gfx_core::SurfaceExtent {
@@ -333,15 +334,11 @@ fn submit_present_image_blit(
                 extent: rec.extent,
                 layout: rec.current_layout,
                 aspect: rec.aspect,
-                last_ticket: rec.last_ticket,
+                tickets: rec.tickets,
             }
         };
-        let mut all_waits = wait_tickets.to_vec();
-        if let Some(src_ticket) = src.last_ticket
-            && !ctx.completion.is_completed(src_ticket)?
-        {
-            all_waits.push(src_ticket);
-        }
+        let mut all_waits = QueueTicketSet::from_slice(wait_tickets);
+        all_waits.merge(src.tickets.pending_tickets(ctx.completion)?);
         record_present_blit(
             ctx.device,
             cmd_buf,
@@ -352,13 +349,13 @@ fn submit_present_image_blit(
         )?;
         let ticket = ctx.completion.submit_present_blit(
             cmd_buf,
-            &all_waits,
+            all_waits,
             acquire_sem,
             acquired.present_sem,
         )?;
         if let Ok(rec) = subsystem.images.get_mut(image) {
             rec.current_layout = vk::ImageLayout::GENERAL;
-            rec.last_ticket = Some(ticket);
+            rec.tickets.record(ticket);
         }
         Ok(ticket)
     })

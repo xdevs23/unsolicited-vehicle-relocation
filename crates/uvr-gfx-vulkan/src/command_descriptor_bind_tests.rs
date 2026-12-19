@@ -296,3 +296,106 @@ fn clamps_buffer_descriptor_ranges_to_device_limits() {
     assert_eq!(oob_no_null.offset, 0);
     assert_eq!(oob_no_null.range, 65_536);
 }
+
+#[test]
+fn backfills_low_and_high_bindings_without_duplicates() {
+    let default_sampler = vk::Sampler::from_raw(88);
+    let bound_low = vk::Buffer::from_raw(101);
+    let bound_high = vk::Buffer::from_raw(202);
+    let bindings = [
+        spec(0, 0, DescriptorBindingKind::UniformBuffer, 1),
+        spec(0, 63, DescriptorBindingKind::StorageBuffer, 1),
+        spec(0, 63, DescriptorBindingKind::StorageBuffer, 1),
+        spec(0, 64, DescriptorBindingKind::UniformBuffer, 1),
+        spec(0, 64, DescriptorBindingKind::UniformBuffer, 1),
+        spec(0, 128, DescriptorBindingKind::StorageBuffer, 2),
+        spec(0, 128, DescriptorBindingKind::StorageBuffer, 2),
+        spec(1, 63, DescriptorBindingKind::SampledTexture, 1),
+        spec(1, 64, DescriptorBindingKind::Sampler, 1),
+    ];
+    let mut payloads = vec![
+        DescriptorWriteEntry {
+            set_idx: 0,
+            binding: 0,
+            array_element: 0,
+            descriptor_type: vk::DescriptorType::UNIFORM_BUFFER,
+            payload: DescriptorPayload::Buffer(
+                vk::DescriptorBufferInfo::default()
+                    .buffer(bound_low)
+                    .offset(0)
+                    .range(128),
+            ),
+        },
+        DescriptorWriteEntry {
+            set_idx: 0,
+            binding: 64,
+            array_element: 0,
+            descriptor_type: vk::DescriptorType::UNIFORM_BUFFER,
+            payload: DescriptorPayload::Buffer(
+                vk::DescriptorBufferInfo::default()
+                    .buffer(bound_high)
+                    .offset(32)
+                    .range(64),
+            ),
+        },
+        DescriptorWriteEntry {
+            set_idx: 0,
+            binding: 128,
+            array_element: 1,
+            descriptor_type: vk::DescriptorType::STORAGE_BUFFER,
+            payload: DescriptorPayload::Buffer(
+                vk::DescriptorBufferInfo::default()
+                    .buffer(bound_high)
+                    .offset(64)
+                    .range(64),
+            ),
+        },
+    ];
+
+    backfill_missing_descriptors(&bindings, 2, default_sampler, true, &mut payloads);
+
+    assert_eq!(payloads.len(), 7);
+    let count_for = |set_idx: usize, binding: u32, array_element: u32| {
+        payloads
+            .iter()
+            .filter(|e| {
+                e.set_idx == set_idx && e.binding == binding && e.array_element == array_element
+            })
+            .count()
+    };
+    assert_eq!(count_for(0, 0, 0), 1);
+    assert_eq!(count_for(0, 63, 0), 1);
+    assert_eq!(count_for(0, 64, 0), 1);
+    assert_eq!(count_for(0, 128, 0), 1);
+    assert_eq!(count_for(0, 128, 1), 1);
+    assert_eq!(count_for(1, 63, 0), 1);
+    assert_eq!(count_for(1, 64, 0), 1);
+
+    match payloads[1].payload {
+        DescriptorPayload::Buffer(info) => {
+            assert_eq!(info.buffer, bound_high);
+            assert_eq!(info.offset, 32);
+        }
+        DescriptorPayload::Image(_) => panic!("expected prebound high binding buffer"),
+    }
+    let Some(high_elem0) = payloads
+        .iter()
+        .find(|e| e.set_idx == 0 && e.binding == 128 && e.array_element == 0)
+    else {
+        panic!("expected backfilled high binding array element 0");
+    };
+    match high_elem0.payload {
+        DescriptorPayload::Buffer(info) => assert_eq!(info.buffer, vk::Buffer::null()),
+        DescriptorPayload::Image(_) => panic!("expected null buffer payload"),
+    }
+    let Some(high_sampler) = payloads
+        .iter()
+        .find(|e| e.set_idx == 1 && e.binding == 64 && e.array_element == 0)
+    else {
+        panic!("expected backfilled high sampler binding");
+    };
+    match high_sampler.payload {
+        DescriptorPayload::Image(info) => assert_eq!(info.sampler, default_sampler),
+        DescriptorPayload::Buffer(_) => panic!("expected sampler payload"),
+    }
+}

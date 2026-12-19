@@ -25,6 +25,7 @@ use crate::image_views_custom::{
     plan_custom_attachment_view, plan_custom_sampled_view, plan_custom_storage_view,
 };
 use crate::pipeline_formats::map_sample_count;
+use crate::queue_tickets::QueueTicketSet;
 use crate::slab::MemoryAllocation;
 
 pub struct ImageRecord {
@@ -48,7 +49,7 @@ pub struct ImageRecord {
     pub mip_levels: u32,
     pub array_layers: u32,
     pub current_layout: vk::ImageLayout,
-    pub last_ticket: Option<SubmissionTicket>,
+    pub tickets: QueueTicketSet,
     custom_views: HashMap<ResolvedImageViewKey, vk::ImageView>,
 }
 
@@ -396,7 +397,7 @@ impl ImageTable {
             mip_levels: spec.mip_levels,
             array_layers: spec.array_layers,
             current_layout: vk::ImageLayout::UNDEFINED,
-            last_ticket: None,
+            tickets: QueueTicketSet::default(),
             custom_views: HashMap::new(),
         };
         self.images.extend([(handle, record)]);
@@ -409,28 +410,25 @@ impl ImageTable {
         allocator: &mut VulkanAllocator,
         handle: ImageHandle,
     ) -> Result<(), VulkanError> {
-        let last_ticket = self
+        let tickets = self
             .images
             .get(&handle)
             .ok_or(GfxError::InvalidImageHandle { handle })?
-            .last_ticket;
-        let still_in_flight = match last_ticket {
-            Some(ticket) => !ctx.completion.is_completed(ticket)?,
-            None => false,
-        };
+            .tickets;
+        let retire_after = tickets.pending_tickets(ctx.completion)?;
         let mut record = self
             .images
             .remove(&handle)
             .ok_or(GfxError::InvalidImageHandle { handle })?;
         let handles = record.take_handles();
-        if let (true, Some(ticket)) = (still_in_flight, record.last_ticket) {
-            allocator.retire_image(handles, record.allocation, ticket);
-        } else {
+        if retire_after.is_empty() {
             destroy_image_handles(ctx.device, handles);
             let freed = allocator.free_allocation(ctx.device, record.allocation)?;
             if freed > 0 {
                 allocator.queue_pressure_event(PressureCause::AllocationEvent, None, false);
             }
+        } else {
+            allocator.retire_image(handles, record.allocation, retire_after);
         }
         Ok(())
     }
@@ -447,9 +445,9 @@ impl ImageTable {
             .ok_or_else(|| VulkanError::from(GfxError::InvalidImageHandle { handle }))
     }
 
-    pub fn set_last_ticket(&mut self, handle: ImageHandle, ticket: SubmissionTicket) {
+    pub fn record_ticket(&mut self, handle: ImageHandle, ticket: SubmissionTicket) {
         if let Some(record) = self.images.get_mut(&handle) {
-            record.last_ticket = Some(ticket);
+            record.tickets.record(ticket);
         }
     }
 

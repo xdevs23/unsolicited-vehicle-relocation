@@ -24,6 +24,7 @@ use crate::descriptor_arena::DescriptorPoolArena;
 use crate::error::VulkanError;
 use crate::image::ImageTable;
 use crate::pipeline_table::PipelineTable;
+use crate::queue_tickets::QueueTicketSet;
 use crate::sampler::{SamplerCache, SamplerDeviceCaps};
 use crate::sync::CompletionEngine;
 
@@ -87,7 +88,7 @@ pub struct RecordCommandArgs<'a> {
 }
 
 pub struct RecordedBatchOutcome {
-    pub all_waits: Vec<SubmissionTicket>,
+    pub all_waits: QueueTicketSet,
     pub touched_buffers: Vec<BufferHandle>,
     pub touched_images: Vec<ImageHandle>,
     pub touched_pipelines: Vec<PipelineHandle>,
@@ -110,7 +111,7 @@ pub struct RecordState<'a> {
     pub images: &'a mut ImageTable,
     pub pipelines: &'a PipelineTable,
     pub in_render_pass: bool,
-    pub all_waits: Vec<SubmissionTicket>,
+    pub all_waits: QueueTicketSet,
     pub touched_buffers: Vec<BufferHandle>,
     pub touched_images: Vec<ImageHandle>,
     pub touched_pipelines: Vec<PipelineHandle>,
@@ -126,12 +127,9 @@ impl RecordState<'_> {
         }
     }
 
-    pub fn note_ticket(&mut self, ticket: Option<SubmissionTicket>) -> Result<(), VulkanError> {
-        if let Some(t) = ticket
-            && !self.completion.is_completed(t)?
-        {
-            self.all_waits.push(t);
-        }
+    pub fn note_tickets(&mut self, tickets: QueueTicketSet) -> Result<(), VulkanError> {
+        self.all_waits
+            .merge(tickets.pending_tickets(self.completion)?);
         Ok(())
     }
 
@@ -196,8 +194,8 @@ fn record_bind_index_buffer(
 ) -> Result<(), VulkanError> {
     let record = rec.buffers.get(bind.buffer)?;
     let vk_buf = record.buffer;
-    let ticket = record.last_ticket;
-    rec.note_ticket(ticket)?;
+    let tickets = record.tickets;
+    rec.note_tickets(tickets)?;
     rec.touched_buffers.push(bind.buffer);
     let index_type = if bind.index_32bit {
         vk::IndexType::UINT32
@@ -412,7 +410,7 @@ pub fn record_command_ops(
         images: args.images,
         pipelines: args.pipelines,
         in_render_pass: false,
-        all_waits: args.wait_tickets.to_vec(),
+        all_waits: QueueTicketSet::from_slice(args.wait_tickets),
         touched_buffers: Vec::new(),
         touched_images: Vec::new(),
         touched_pipelines: Vec::new(),

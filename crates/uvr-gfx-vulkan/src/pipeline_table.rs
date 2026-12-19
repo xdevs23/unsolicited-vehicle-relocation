@@ -23,10 +23,10 @@ use crate::pipeline_layout::{
     merge_raw_pipeline_cache,
 };
 use crate::pipeline_retire::{
-    PipelineEntry, PipelineLayoutRecord, PipelineLibraryRecord, QueueTicketSet,
-    ReadyPipelineDestroys,
+    PipelineEntry, PipelineLayoutRecord, PipelineLibraryRecord, ReadyPipelineDestroys,
 };
 use crate::probe_queries::FormatSupport;
+use crate::queue_tickets::QueueTicketSet;
 use crate::sync::CompletionEngine;
 
 pub struct PipelineTable {

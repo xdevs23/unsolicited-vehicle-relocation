@@ -8,11 +8,9 @@ use uvr_gfx_core::{
     TimelinePoint,
 };
 
-use super::{
-    PipelineLayoutRecord, PipelineLibraryRecord, PipelineRetirementQueue, PipelineStores,
-    QueueTicketSet,
-};
+use super::{PipelineLayoutRecord, PipelineLibraryRecord, PipelineRetirementQueue, PipelineStores};
 use crate::error::VulkanError;
+use crate::queue_tickets::QueueTicketSet;
 
 fn ticket(role: QueueRole, point: u64) -> SubmissionTicket {
     let Some(nz) = NonZeroU64::new(point) else {

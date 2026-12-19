@@ -103,7 +103,7 @@ pub fn record_clear_color_subresource(
     let extent = img.extent;
     let mip_levels = img.mip_levels;
     let array_layers = img.array_layers;
-    let ticket = img.last_ticket;
+    let tickets = img.tickets;
     let (resolved, vk_range) = build_clear_subresource_range(
         clear.image,
         vk::ImageAspectFlags::COLOR,
@@ -111,7 +111,7 @@ pub fn record_clear_color_subresource(
         array_layers,
         subresource,
     )?;
-    rec.note_ticket(ticket)?;
+    rec.note_tickets(tickets)?;
     rec.touched_images.push(clear.image);
 
     let value = vk::ClearColorValue {
@@ -288,7 +288,7 @@ pub fn record_clear_depth_stencil_subresource(
     let img_aspect = img.aspect;
     let mip_levels = img.mip_levels;
     let array_layers = img.array_layers;
-    let ticket = img.last_ticket;
+    let tickets = img.tickets;
     let mut clear_aspect = vk::ImageAspectFlags::empty();
     if clear.depth.is_some() && img_aspect.contains(vk::ImageAspectFlags::DEPTH) {
         clear_aspect |= vk::ImageAspectFlags::DEPTH;
@@ -303,7 +303,7 @@ pub fn record_clear_depth_stencil_subresource(
         array_layers,
         subresource,
     )?;
-    rec.note_ticket(ticket)?;
+    rec.note_tickets(tickets)?;
     rec.touched_images.push(clear.image);
     if clear_aspect.is_empty() {
         return Ok(());

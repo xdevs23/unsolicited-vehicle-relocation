@@ -10,7 +10,7 @@ use uvr_gfx_core::{GfxOperation, QueueRole, TimelinePoint};
 use crate::error::VulkanError;
 use crate::sync_tracker::CompletionTracker;
 
-pub struct RawQueueSubmit<'a> {
+pub struct RawQueueSubmit {
     pub queue: vk::Queue,
     pub timeline_sem: vk::Semaphore,
     pub export_binary_sem: Option<vk::Semaphore>,
@@ -18,19 +18,19 @@ pub struct RawQueueSubmit<'a> {
     pub extra_signal_binary_sem: Option<vk::Semaphore>,
     pub cmd_buf: vk::CommandBuffer,
     pub point: TimelinePoint,
-    pub wait_deps: &'a [(vk::Semaphore, TimelinePoint)],
+    pub wait_deps: [Option<(vk::Semaphore, TimelinePoint)>; 2],
 }
 
 pub fn submit_queue_raw(
     device: &ash::Device,
     use_sync2: bool,
-    submit: &RawQueueSubmit<'_>,
+    submit: &RawQueueSubmit,
 ) -> Result<(), VulkanError> {
     if use_sync2 {
         let cmd_info = [vk::CommandBufferSubmitInfo::default().command_buffer(submit.cmd_buf)];
         let mut wait_infos = [vk::SemaphoreSubmitInfo::default(); 3];
         let mut wait_count = 0usize;
-        for &(wait_sem, wait_point) in submit.wait_deps {
+        for (wait_sem, wait_point) in submit.wait_deps.into_iter().flatten() {
             wait_infos[wait_count] = vk::SemaphoreSubmitInfo::default()
                 .semaphore(wait_sem)
                 .value(wait_point.get())
@@ -77,7 +77,7 @@ pub fn submit_queue_raw(
         let mut wait_vals = [0u64; 3];
         let wait_stages = [vk::PipelineStageFlags::ALL_COMMANDS; 3];
         let mut wait_count = 0usize;
-        for &(wait_sem, wait_point) in submit.wait_deps {
+        for (wait_sem, wait_point) in submit.wait_deps.into_iter().flatten() {
             wait_sems[wait_count] = wait_sem;
             wait_vals[wait_count] = wait_point.get();
             wait_count += 1;

@@ -25,13 +25,13 @@ pub fn record_copy_buffer(
     copy: BufferCopyOp,
 ) -> Result<(), VulkanError> {
     rec.close_render_pass();
-    let (src_buf, src_ticket) = rec.buffers.copy_endpoint(
+    let (src_buf, src_tickets) = rec.buffers.copy_endpoint(
         copy.src,
         copy.src_offset,
         copy.size,
         BufferUsageFlags::TRANSFER_SRC,
     )?;
-    let (dst_buf, dst_ticket) = rec.buffers.copy_endpoint(
+    let (dst_buf, dst_tickets) = rec.buffers.copy_endpoint(
         copy.dst,
         copy.dst_offset,
         copy.size,
@@ -47,8 +47,8 @@ pub fn record_copy_buffer(
             size: copy.size,
         }));
     }
-    rec.note_ticket(src_ticket)?;
-    rec.note_ticket(dst_ticket)?;
+    rec.note_tickets(src_tickets)?;
+    rec.note_tickets(dst_tickets)?;
     rec.touched_buffers.push(copy.src);
     rec.touched_buffers.push(copy.dst);
     if copy.size == 0 {
@@ -96,16 +96,16 @@ pub fn record_buffer_image_copy(
     }
     let vk_buf = buf.buffer;
     let buf_size = buf.size;
-    let buf_ticket = buf.last_ticket;
+    let buf_tickets = buf.tickets;
     let img = rec.images.get(copy.image)?;
     let vk_img = img.image;
     let img_format = img.pixel_format;
     let img_vk_format = img.vk_format;
     let aspect = copy_aspect(img.aspect);
-    let img_ticket = img.last_ticket;
+    let img_tickets = img.tickets;
     let target = ImageCopyTarget::from_record(copy.image, img, aspect)?;
-    rec.note_ticket(buf_ticket)?;
-    rec.note_ticket(img_ticket)?;
+    rec.note_tickets(buf_tickets)?;
+    rec.note_tickets(img_tickets)?;
     rec.touched_buffers.push(copy.buffer);
     rec.touched_images.push(copy.image);
 
@@ -171,10 +171,10 @@ pub fn record_image_copy(rec: &mut RecordState<'_>, copy: ImageCopyOp) -> Result
     let dst_aspect = copy_aspect(dst.aspect);
     let src_target = ImageCopyTarget::from_record(copy.src, src, src_aspect)?;
     let dst_target = ImageCopyTarget::from_record(copy.dst, dst, dst_aspect)?;
-    let src_ticket = src.last_ticket;
-    let dst_ticket = dst.last_ticket;
-    rec.note_ticket(src_ticket)?;
-    rec.note_ticket(dst_ticket)?;
+    let src_tickets = src.tickets;
+    let dst_tickets = dst.tickets;
+    rec.note_tickets(src_tickets)?;
+    rec.note_tickets(dst_tickets)?;
     rec.touched_images.push(copy.src);
     rec.touched_images.push(copy.dst);
 

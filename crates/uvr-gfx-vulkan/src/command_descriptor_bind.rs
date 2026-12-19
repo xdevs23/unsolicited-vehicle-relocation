@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 
+use std::collections::HashSet;
 use std::slice;
 
 use ash::vk;
@@ -89,7 +90,7 @@ fn make_image_descriptor_info(
     image: uvr_gfx_core::ImageHandle,
     view_spec: Option<uvr_gfx_core::ImageViewSpec>,
 ) -> Result<Option<vk::DescriptorImageInfo>, VulkanError> {
-    let (view, stored_layout, ticket) = {
+    let (view, stored_layout, tickets) = {
         let img = rec.images.get_mut(image)?;
         let view = if entry.kind == DescriptorBindingKind::SampledTexture {
             img.get_or_create_sampled_view(
@@ -108,7 +109,7 @@ fn make_image_descriptor_info(
                 entry.image_view_kind,
             )?
         };
-        (view, img.current_layout, img.last_ticket)
+        (view, img.current_layout, img.tickets)
     };
     let Some(view) = view else {
         return Ok(None);
@@ -119,7 +120,7 @@ fn make_image_descriptor_info(
     } else {
         cur
     };
-    rec.note_ticket(ticket)?;
+    rec.note_tickets(tickets)?;
     rec.touched_images.push(image);
     Ok(Some(
         vk::DescriptorImageInfo::default()
@@ -153,8 +154,8 @@ fn collect_descriptor_payloads(
                 let record = rec.buffers.get(buffer)?;
                 let vk_buf = record.buffer;
                 let buf_size = record.size;
-                let ticket = record.last_ticket;
-                rec.note_ticket(ticket)?;
+                let tickets = record.tickets;
+                rec.note_tickets(tickets)?;
                 rec.touched_buffers.push(buffer);
                 let Some((min_offset_alignment, max_buffer_range)) =
                     rec.buffer_descriptor_limits.for_kind(entry.kind)
@@ -259,6 +260,47 @@ fn missing_descriptor_payload(
     }
 }
 
+struct WrittenBindings {
+    low_masks: Vec<u64>,
+    overflow: HashSet<(usize, u32, u32)>,
+}
+
+impl WrittenBindings {
+    fn from_payloads(set_count: usize, payloads: &[DescriptorWriteEntry]) -> Self {
+        let mut written = Self {
+            low_masks: vec![0u64; set_count],
+            overflow: HashSet::new(),
+        };
+        for entry in payloads {
+            written.mark_if_absent(entry.set_idx, entry.binding, entry.array_element, || {});
+        }
+        written
+    }
+
+    fn mark_if_absent(
+        &mut self,
+        set_idx: usize,
+        binding: u32,
+        array_element: u32,
+        on_absent: impl FnOnce(),
+    ) {
+        let inserted = if array_element == 0
+            && binding < u64::BITS
+            && let Some(mask) = self.low_masks.get_mut(set_idx)
+        {
+            let bit = 1u64 << binding;
+            let absent = (*mask & bit) == 0;
+            *mask |= bit;
+            absent
+        } else {
+            self.overflow.insert((set_idx, binding, array_element))
+        };
+        if inserted {
+            on_absent();
+        }
+    }
+}
+
 fn backfill_missing_descriptors(
     bindings: &[DescriptorBindingSpec],
     set_count: usize,
@@ -266,6 +308,7 @@ fn backfill_missing_descriptors(
     null_descriptor_enabled: bool,
     payloads: &mut Vec<DescriptorWriteEntry>,
 ) {
+    let mut written = WrittenBindings::from_payloads(set_count, payloads);
     for spec in bindings {
         let Ok(set_idx) = usize::try_from(spec.set) else {
             continue;
@@ -279,12 +322,7 @@ fn backfill_missing_descriptors(
             continue;
         };
         for array_element in 0..spec.count.max(1) {
-            let already_written = payloads.iter().any(|entry| {
-                entry.set_idx == set_idx
-                    && entry.binding == spec.binding
-                    && entry.array_element == array_element
-            });
-            if !already_written {
+            written.mark_if_absent(set_idx, spec.binding, array_element, || {
                 payloads.push(DescriptorWriteEntry {
                     set_idx,
                     binding: spec.binding,
@@ -292,7 +330,7 @@ fn backfill_missing_descriptors(
                     descriptor_type,
                     payload,
                 });
-            }
+            });
         }
     }
 }

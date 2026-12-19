@@ -212,7 +212,7 @@ impl CommandSubmitter {
 
         let ticket =
             ctx.completion
-                .submit_command_buffer_with_waits(role, cmd_buf, &outcome.all_waits)?;
+                .submit_command_buffer_with_waits(role, cmd_buf, outcome.all_waits)?;
         slot.in_flight = Some(ticket);
         for (handle, layout) in outcome.final_layouts {
             if let Ok(record) = resources.images.get_mut(handle) {
@@ -220,10 +220,10 @@ impl CommandSubmitter {
             }
         }
         for handle in outcome.touched_buffers {
-            resources.buffers.set_last_ticket(handle, ticket);
+            resources.buffers.record_ticket(handle, ticket);
         }
         for handle in outcome.touched_images {
-            resources.images.set_last_ticket(handle, ticket);
+            resources.images.record_ticket(handle, ticket);
         }
         resources
             .pipelines

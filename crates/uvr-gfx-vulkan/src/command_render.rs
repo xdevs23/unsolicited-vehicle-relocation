@@ -86,7 +86,7 @@ fn prepare_color_attachments<'a>(
 ) -> Result<Vec<vk::RenderingAttachmentInfo<'a>>, VulkanError> {
     let mut color_infos = Vec::with_capacity(color_attachments.len());
     for att in color_attachments {
-        let (view, layer_count, img_extent, ticket) = {
+        let (view, layer_count, img_extent, tickets) = {
             let img = rec.images.get_mut(att.image)?;
             let (view, _, layer_count) = img.get_or_create_color_attachment_view(
                 rec.device,
@@ -94,13 +94,13 @@ fn prepare_color_attachments<'a>(
                 att.format,
                 att.subresource,
             )?;
-            (view, layer_count, img.extent, img.last_ticket)
+            (view, layer_count, img.extent, img.tickets)
         };
         if fallback_extent.is_none() {
             *fallback_extent = Some(mip_extent_2d(img_extent, att.subresource.base_mip));
         }
         *pass_layer_count = Some(pass_layer_count.map_or(layer_count, |cur| cur.min(layer_count)));
-        rec.note_ticket(ticket)?;
+        rec.note_tickets(tickets)?;
         rec.touched_images.push(att.image);
         attachments.push(att.image);
         rec.transition_image(att.image, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)?;
@@ -138,7 +138,7 @@ pub fn record_begin_rendering_subresource(
     let mut depth_info: Option<vk::RenderingAttachmentInfo<'_>> = None;
     let mut stencil_info: Option<vk::RenderingAttachmentInfo<'_>> = None;
     if let Some(ds) = pass.depth_stencil {
-        let (view, layer_count, img_extent, aspect, ticket) = {
+        let (view, layer_count, img_extent, aspect, tickets) = {
             let img = rec.images.get_mut(ds.image)?;
             let (view, layer_count) = img.get_or_create_depth_attachment_view(
                 rec.device,
@@ -146,13 +146,13 @@ pub fn record_begin_rendering_subresource(
                 ds.format,
                 ds.subresource,
             )?;
-            (view, layer_count, img.extent, img.aspect, img.last_ticket)
+            (view, layer_count, img.extent, img.aspect, img.tickets)
         };
         if fallback_extent.is_none() {
             fallback_extent = Some(mip_extent_2d(img_extent, ds.subresource.base_mip));
         }
         pass_layer_count = Some(pass_layer_count.map_or(layer_count, |cur| cur.min(layer_count)));
-        rec.note_ticket(ticket)?;
+        rec.note_tickets(tickets)?;
         rec.touched_images.push(ds.image);
         attachments.push(ds.image);
         rec.transition_image(ds.image, vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL)?;
@@ -220,8 +220,8 @@ pub fn record_bind_vertex_buffers(
     for bind in binds {
         let record = rec.buffers.get(bind.buffer)?;
         let vk_buf = record.buffer;
-        let ticket = record.last_ticket;
-        rec.note_ticket(ticket)?;
+        let tickets = record.tickets;
+        rec.note_tickets(tickets)?;
         rec.touched_buffers.push(bind.buffer);
         vk_bufs.push(vk_buf);
         offsets.push(bind.offset);

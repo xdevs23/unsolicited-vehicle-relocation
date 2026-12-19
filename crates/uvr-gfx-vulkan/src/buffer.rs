@@ -12,14 +12,16 @@ use uvr_gfx_core::{
 use crate::allocator::{AllocatorContext, VulkanAllocator};
 use crate::error::VulkanError;
 use crate::memory_select::derive_upload_route;
+use crate::queue_tickets::QueueTicketSet;
 use crate::slab::{DedicatedRequirement, MemoryAllocation};
+use crate::sync::CompletionEngine;
 
 pub struct BufferRecord {
     pub buffer: vk::Buffer,
     pub size: u64,
     pub usage: BufferUsageFlags,
     pub allocation: MemoryAllocation,
-    pub last_ticket: Option<SubmissionTicket>,
+    pub tickets: QueueTicketSet,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -27,7 +29,7 @@ pub struct UploadTarget {
     pub buffer: vk::Buffer,
     pub route: UploadRoute,
     pub usage: BufferUsageFlags,
-    pub last_ticket: Option<SubmissionTicket>,
+    pub tickets: QueueTicketSet,
 }
 
 pub fn map_buffer_usage(usage: BufferUsageFlags) -> vk::BufferUsageFlags {
@@ -193,7 +195,7 @@ impl BufferTable {
             size,
             usage: desc.usage,
             allocation,
-            last_ticket: None,
+            tickets: QueueTicketSet::default(),
         };
         self.buffers.extend([(handle, record)]);
         Ok(handle)
@@ -205,28 +207,25 @@ impl BufferTable {
         allocator: &mut VulkanAllocator,
         handle: BufferHandle,
     ) -> Result<(), VulkanError> {
-        let last_ticket = self
+        let tickets = self
             .buffers
             .get(&handle)
             .ok_or(GfxError::InvalidBufferHandle { handle })?
-            .last_ticket;
-        let still_in_flight = match last_ticket {
-            Some(ticket) => !ctx.completion.is_completed(ticket)?,
-            None => false,
-        };
+            .tickets;
+        let retire_after = tickets.pending_tickets(ctx.completion)?;
         let record = self
             .buffers
             .remove(&handle)
             .ok_or(GfxError::InvalidBufferHandle { handle })?;
-        if let (true, Some(ticket)) = (still_in_flight, record.last_ticket) {
-            allocator.retire_resource(Some(record.buffer), record.allocation, ticket);
-        } else {
+        if retire_after.is_empty() {
             // SAFETY: No active GPU submission references `record.buffer`.
             unsafe { ctx.device.destroy_buffer(record.buffer, None) };
             let freed = allocator.free_allocation(ctx.device, record.allocation)?;
             if freed > 0 {
                 allocator.queue_pressure_event(PressureCause::AllocationEvent, None, false);
             }
+        } else {
+            allocator.retire_resource(Some(record.buffer), record.allocation, retire_after);
         }
         Ok(())
     }
@@ -237,7 +236,7 @@ impl BufferTable {
         offset: u64,
         len: u64,
         required_usage: BufferUsageFlags,
-    ) -> Result<(vk::Buffer, Option<SubmissionTicket>), VulkanError> {
+    ) -> Result<(vk::Buffer, QueueTicketSet), VulkanError> {
         let record = self
             .buffers
             .get(&handle)
@@ -257,7 +256,7 @@ impl BufferTable {
                 buffer_size: record.size,
             }));
         }
-        Ok((record.buffer, record.last_ticket))
+        Ok((record.buffer, record.tickets))
     }
 
     pub fn upload_target(
@@ -289,7 +288,7 @@ impl BufferTable {
             buffer: record.buffer,
             route,
             usage: record.usage,
-            last_ticket: record.last_ticket,
+            tickets: record.tickets,
         })
     }
 
@@ -316,16 +315,21 @@ impl BufferTable {
             .ok_or_else(|| VulkanError::from(GfxError::InvalidBufferHandle { handle }))
     }
 
-    pub fn set_last_ticket(&mut self, handle: BufferHandle, ticket: SubmissionTicket) {
+    pub fn record_ticket(&mut self, handle: BufferHandle, ticket: SubmissionTicket) {
         if let Some(record) = self.buffers.get_mut(&handle) {
-            record.last_ticket = Some(ticket);
+            record.tickets.record(ticket);
         }
     }
 
-    pub fn clear_last_ticket(&mut self, handle: BufferHandle) {
+    pub fn clear_completed_tickets(
+        &mut self,
+        handle: BufferHandle,
+        completion: &CompletionEngine,
+    ) -> Result<(), VulkanError> {
         if let Some(record) = self.buffers.get_mut(&handle) {
-            record.last_ticket = None;
+            record.tickets.clear_completed(completion)?;
         }
+        Ok(())
     }
 
     pub fn destroy_all(&mut self, device: &ash::Device, allocator: &mut VulkanAllocator) {

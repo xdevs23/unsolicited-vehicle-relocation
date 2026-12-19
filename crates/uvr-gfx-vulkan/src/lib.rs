@@ -54,6 +54,8 @@ mod pressure;
 mod probe;
 mod probe_formats;
 mod probe_queries;
+#[forbid(unsafe_code)]
+mod queue_tickets;
 mod sampler;
 mod slab;
 mod staging;

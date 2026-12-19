@@ -8,54 +8,15 @@ use std::collections::HashMap;
 use ash::vk;
 use uvr_gfx_core::{
     DescriptorBindingSpec, GfxError, PipelineErrorKind, PipelineHandle, PipelineLayoutHandle,
-    PipelineLibraryHandle, QueueRole, SubmissionTicket,
+    PipelineLibraryHandle, SubmissionTicket,
 };
 
 use crate::error::VulkanError;
 use crate::pipeline_layout::destroy_set_layouts;
+use crate::queue_tickets::QueueTicketSet;
 
 fn pipe_err(reason: PipelineErrorKind) -> VulkanError {
     VulkanError::from(GfxError::PipelineFailed { reason })
-}
-
-#[derive(Clone, Copy, Default)]
-pub struct QueueTicketSet {
-    slots: [Option<SubmissionTicket>; 3],
-}
-
-impl QueueTicketSet {
-    const fn slot_index(role: QueueRole) -> usize {
-        match role {
-            QueueRole::Graphics => 0,
-            QueueRole::Compute => 1,
-            QueueRole::Transfer => 2,
-        }
-    }
-
-    pub fn record(&mut self, ticket: SubmissionTicket) {
-        let slot = &mut self.slots[Self::slot_index(ticket.role)];
-        *slot = Some(match *slot {
-            Some(cur) if cur.point >= ticket.point => cur,
-            _ => ticket,
-        });
-    }
-
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.slots.iter().all(Option::is_none)
-    }
-
-    pub fn all_completed<F>(&self, is_completed: &F) -> Result<bool, VulkanError>
-    where
-        F: Fn(SubmissionTicket) -> Result<bool, VulkanError>,
-    {
-        for ticket in self.slots.into_iter().flatten() {
-            if !is_completed(ticket)? {
-                return Ok(false);
-            }
-        }
-        Ok(true)
-    }
 }
 
 pub(crate) struct PipelineLayoutRecord {
@@ -167,13 +128,13 @@ impl PipelineRetirementQueue {
     {
         let mut ready_pipes = Vec::new();
         for (idx, item) in self.pipelines.iter().enumerate() {
-            if item.tickets.all_completed(&is_completed)? {
+            if item.tickets.all_completed_with(&is_completed)? {
                 ready_pipes.push(idx);
             }
         }
         let mut ready_layouts = Vec::new();
         for (idx, item) in self.layouts.iter().enumerate() {
-            if item.tickets.all_completed(&is_completed)? {
+            if item.tickets.all_completed_with(&is_completed)? {
                 ready_layouts.push(idx);
             }
         }
@@ -245,7 +206,7 @@ impl PipelineStores {
             .get(&handle)
             .ok_or_else(|| pipe_err(PipelineErrorKind::InvalidPipelineHandle { handle }))?
             .last_tickets;
-        let all_done = last_tickets.all_completed(&is_completed)?;
+        let all_done = last_tickets.all_completed_with(&is_completed)?;
         let mut ready = self.retired.take_ready(is_completed)?;
         let entry = self
             .pipelines
@@ -273,7 +234,7 @@ impl PipelineStores {
             .get(&handle)
             .ok_or_else(|| pipe_err(PipelineErrorKind::InvalidPipelineLayoutHandle { handle }))?
             .last_tickets;
-        let all_done = last_tickets.all_completed(&is_completed)?;
+        let all_done = last_tickets.all_completed_with(&is_completed)?;
         let mut ready = self.retired.take_ready(is_completed)?;
         let mut record = self
             .layouts
