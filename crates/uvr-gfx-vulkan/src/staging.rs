@@ -13,7 +13,7 @@ use crate::memory_select::align_up;
 use crate::queue_tickets::QueueTicketSet;
 use crate::slab::MemoryAllocation;
 use crate::staging_cursor::{RingCursor, SlotAttempt};
-use crate::sync::CompletionEngine;
+use crate::sync::{CompletionEngine, QueueStep};
 
 struct ActiveRing {
     buffer: vk::Buffer,
@@ -362,12 +362,6 @@ fn allocate_ring_buffer(
     })
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum UploadStep {
-    Done(StagingUploadResult),
-    Wait(SubmissionTicket),
-}
-
 pub struct UploadRequest<'a> {
     pub dst: BufferHandle,
     pub dst_offset: u64,
@@ -382,7 +376,7 @@ pub fn execute_upload_step(
     buffers: &mut BufferTable,
     staging: &mut StagingRing,
     req: &UploadRequest<'_>,
-) -> Result<UploadStep, VulkanError> {
+) -> Result<QueueStep<StagingUploadResult>, VulkanError> {
     let target = buffers.upload_target(req.dst, req.dst_offset, req.len_u64)?;
     if target.route == UploadRoute::StagedCopy
         && !target.usage.contains(BufferUsageFlags::TRANSFER_DST)
@@ -390,7 +384,7 @@ pub fn execute_upload_step(
         return Err(VulkanError::from(GfxError::InvalidBufferUsage));
     }
     if req.len_u64 == 0 {
-        return Ok(UploadStep::Done(StagingUploadResult {
+        return Ok(QueueStep::Done(StagingUploadResult {
             ticket: None,
             bytes_copied: 0,
             route: target.route,
@@ -400,11 +394,11 @@ pub fn execute_upload_step(
     match target.route {
         UploadRoute::DirectWrite => {
             if let Some(ticket) = target.tickets.first_pending(ctx.completion)? {
-                return Ok(UploadStep::Wait(ticket));
+                return Ok(QueueStep::Wait(ticket));
             }
             buffers.clear_completed_tickets(req.dst, ctx.completion)?;
             buffers.write_direct(ctx.device, req.dst, req.dst_offset, req.data, req.atom_size)?;
-            Ok(UploadStep::Done(StagingUploadResult {
+            Ok(QueueStep::Done(StagingUploadResult {
                 ticket: None,
                 bytes_copied: req.len_u64,
                 route: UploadRoute::DirectWrite,
@@ -425,13 +419,13 @@ pub fn execute_upload_step(
                     bytes_copied,
                 } => {
                     buffers.record_ticket(req.dst, ticket);
-                    Ok(UploadStep::Done(StagingUploadResult {
+                    Ok(QueueStep::Done(StagingUploadResult {
                         ticket: Some(ticket),
                         bytes_copied,
                         route: UploadRoute::StagedCopy,
                     }))
                 }
-                StagedUploadAttempt::WaitRequired(oldest) => Ok(UploadStep::Wait(oldest)),
+                StagedUploadAttempt::WaitRequired(oldest) => Ok(QueueStep::Wait(oldest)),
             }
         }
     }

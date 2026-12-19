@@ -11,13 +11,38 @@ use uvr_gfx_core::{
     Swapchain, SwapchainConfig,
 };
 
+use crate::allocator::AllocatorContext;
 use crate::command_pool::SubmitResources;
-use crate::device::VulkanDevice;
+use crate::device::{MemorySubsystem, VulkanDevice};
+use crate::error::VulkanError;
 use crate::mapping::DeviceExtensionSet;
 use crate::pressure::derive_memory_pressure;
 use crate::probe::query_memory_budgets;
-use crate::staging::{UploadRequest, UploadStep, execute_upload_step};
+use crate::staging::{UploadRequest, execute_upload_step};
 use crate::swapchain::VulkanSwapchain;
+use crate::sync::QueueStep;
+
+impl VulkanDevice {
+    fn run_queue_step<T>(
+        &self,
+        mut attempt: impl FnMut(
+            &AllocatorContext<'_>,
+            &mut MemorySubsystem,
+        ) -> Result<QueueStep<T>, VulkanError>,
+    ) -> Result<T, GfxError> {
+        loop {
+            match self.inner.with_memory_state(&mut attempt)? {
+                QueueStep::Done(value) => return Ok(value),
+                QueueStep::Wait(ticket) => {
+                    self.inner
+                        .completion()
+                        .wait_ticket(ticket)
+                        .map_err(GfxError::from)?;
+                }
+            }
+        }
+    }
+}
 
 impl GraphicsDevice for VulkanDevice {
     fn capabilities(&self) -> &GpuCapabilities {
@@ -120,26 +145,15 @@ impl GraphicsDevice for VulkanDevice {
             atom_size,
         };
 
-        loop {
-            let step = self.inner.with_memory_state(|ctx, subsystem| {
-                execute_upload_step(
-                    ctx,
-                    &mut subsystem.allocator,
-                    &mut subsystem.buffers,
-                    &mut subsystem.staging,
-                    &req,
-                )
-            })?;
-            match step {
-                UploadStep::Done(upload) => return Ok(upload),
-                UploadStep::Wait(ticket) => {
-                    self.inner
-                        .completion()
-                        .wait_ticket(ticket)
-                        .map_err(GfxError::from)?;
-                }
-            }
-        }
+        self.run_queue_step(|ctx, subsystem| {
+            execute_upload_step(
+                ctx,
+                &mut subsystem.allocator,
+                &mut subsystem.buffers,
+                &mut subsystem.staging,
+                &req,
+            )
+        })
     }
 
     fn submit_ops(
@@ -149,7 +163,7 @@ impl GraphicsDevice for VulkanDevice {
         wait_tickets: &[SubmissionTicket],
     ) -> Result<SubmissionTicket, GfxError> {
         let pipelines = self.inner.pipelines();
-        self.inner.with_memory_state(|ctx, subsystem| {
+        self.run_queue_step(|ctx, subsystem| {
             let mut resources = SubmitResources {
                 buffers: &mut subsystem.buffers,
                 images: &mut subsystem.images,

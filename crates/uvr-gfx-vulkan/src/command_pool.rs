@@ -13,7 +13,75 @@ use crate::error::VulkanError;
 use crate::image::ImageTable;
 use crate::pipeline_table::PipelineTable;
 use crate::sampler::{SamplerCache, SamplerDeviceCaps};
-use crate::sync::CompletionEngine;
+use crate::sync::{CompletionEngine, QueueStep};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SlotIndex {
+    Front,
+    Back,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DoubleBufferSlot {
+    Unallocated,
+    Idle,
+    InFlight(SubmissionTicket),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SlotAcquisition {
+    Reuse(SlotIndex),
+    Allocate(SlotIndex),
+    Wait(SubmissionTicket),
+}
+
+enum PendingSlot {
+    Unallocated,
+    Busy(SubmissionTicket),
+}
+
+fn check_double_buffer_slot<F, E>(
+    slot: DoubleBufferSlot,
+    is_completed: &mut F,
+) -> Result<Option<PendingSlot>, E>
+where
+    F: FnMut(SubmissionTicket) -> Result<bool, E>,
+{
+    match slot {
+        DoubleBufferSlot::Unallocated => Ok(Some(PendingSlot::Unallocated)),
+        DoubleBufferSlot::Idle => Ok(None),
+        DoubleBufferSlot::InFlight(ticket) => {
+            if is_completed(ticket)? {
+                Ok(None)
+            } else {
+                Ok(Some(PendingSlot::Busy(ticket)))
+            }
+        }
+    }
+}
+
+fn select_double_buffer_slot<F, E>(
+    slots: [DoubleBufferSlot; 2],
+    mut is_completed: F,
+) -> Result<SlotAcquisition, E>
+where
+    F: FnMut(SubmissionTicket) -> Result<bool, E>,
+{
+    let [front, back] = slots;
+    let Some(front_pending) = check_double_buffer_slot(front, &mut is_completed)? else {
+        return Ok(SlotAcquisition::Reuse(SlotIndex::Front));
+    };
+    let Some(back_pending) = check_double_buffer_slot(back, &mut is_completed)? else {
+        return Ok(SlotAcquisition::Reuse(SlotIndex::Back));
+    };
+    Ok(match (front_pending, back_pending) {
+        (PendingSlot::Unallocated, _) => SlotAcquisition::Allocate(SlotIndex::Front),
+        (_, PendingSlot::Unallocated) => SlotAcquisition::Allocate(SlotIndex::Back),
+        (PendingSlot::Busy(t0), PendingSlot::Busy(t1)) => {
+            SlotAcquisition::Wait(if t0.point <= t1.point { t0 } else { t1 })
+        }
+    })
+}
 
 struct CommandSlot {
     cmd_buf: vk::CommandBuffer,
@@ -21,9 +89,24 @@ struct CommandSlot {
     descriptor_arena: DescriptorPoolArena,
 }
 
+impl CommandSlot {
+    const fn state(slot: Option<&Self>) -> DoubleBufferSlot {
+        match slot {
+            None => DoubleBufferSlot::Unallocated,
+            Some(Self {
+                in_flight: None, ..
+            }) => DoubleBufferSlot::Idle,
+            Some(Self {
+                in_flight: Some(ticket),
+                ..
+            }) => DoubleBufferSlot::InFlight(*ticket),
+        }
+    }
+}
+
 struct RolePool {
     pool: vk::CommandPool,
-    slots: Vec<CommandSlot>,
+    slots: [Option<CommandSlot>; 2],
 }
 
 impl RolePool {
@@ -36,7 +119,7 @@ impl RolePool {
             .map_err(|err| VulkanError::driver(GfxOperation::CreateCommandPool, err))?;
         Ok(Self {
             pool,
-            slots: Vec::new(),
+            slots: [None, None],
         })
     }
 
@@ -44,13 +127,22 @@ impl RolePool {
         &mut self,
         device: &ash::Device,
         completion: &CompletionEngine,
-    ) -> Result<usize, VulkanError> {
-        for (idx, slot) in self.slots.iter_mut().enumerate() {
-            let free = match slot.in_flight {
-                None => true,
-                Some(ticket) => completion.is_completed(ticket)?,
-            };
-            if free {
+    ) -> Result<QueueStep<&mut CommandSlot>, VulkanError> {
+        let states = [
+            CommandSlot::state(self.slots[0].as_ref()),
+            CommandSlot::state(self.slots[1].as_ref()),
+        ];
+        let idx = match select_double_buffer_slot(states, |ticket| completion.is_completed(ticket))?
+        {
+            SlotAcquisition::Reuse(idx) | SlotAcquisition::Allocate(idx) => idx,
+            SlotAcquisition::Wait(ticket) => return Ok(QueueStep::Wait(ticket)),
+        };
+        let slot_entry = match idx {
+            SlotIndex::Front => &mut self.slots[0],
+            SlotIndex::Back => &mut self.slots[1],
+        };
+        let slot = match slot_entry {
+            Some(slot) => {
                 slot.in_flight = None;
                 slot.descriptor_arena.reset_used(device)?;
                 // SAFETY: Vulkan FFI (`vkResetCommandBuffer`) is unavoidable via `ash::Device`; previous submission on `slot.cmd_buf` completed and `self.pool` was created with `RESET_COMMAND_BUFFER`.
@@ -58,35 +150,37 @@ impl RolePool {
                     device.reset_command_buffer(slot.cmd_buf, vk::CommandBufferResetFlags::empty())
                 }
                 .map_err(|err| VulkanError::driver(GfxOperation::RecordCommands, err))?;
-                return Ok(idx);
+                slot
             }
-        }
-
-        let alloc_info = vk::CommandBufferAllocateInfo::default()
-            .command_pool(self.pool)
-            .level(vk::CommandBufferLevel::PRIMARY)
-            .command_buffer_count(1);
-        // SAFETY: `self.pool` belongs to `device` and access is serialized by the memory subsystem mutex.
-        let bufs = unsafe { device.allocate_command_buffers(&alloc_info) }
-            .map_err(|err| VulkanError::driver(GfxOperation::CreateCommandPool, err))?;
-        let Some(&cmd_buf) = bufs.first() else {
-            return Err(VulkanError::driver(
-                GfxOperation::CreateCommandPool,
-                vk::Result::ERROR_OUT_OF_HOST_MEMORY,
-            ));
+            empty @ None => {
+                let alloc_info = vk::CommandBufferAllocateInfo::default()
+                    .command_pool(self.pool)
+                    .level(vk::CommandBufferLevel::PRIMARY)
+                    .command_buffer_count(1);
+                // SAFETY: `self.pool` belongs to `device` and access is serialized by the memory subsystem mutex.
+                let bufs = unsafe { device.allocate_command_buffers(&alloc_info) }
+                    .map_err(|err| VulkanError::driver(GfxOperation::CreateCommandPool, err))?;
+                let Some(&cmd_buf) = bufs.first() else {
+                    return Err(VulkanError::driver(
+                        GfxOperation::CreateCommandPool,
+                        vk::Result::ERROR_OUT_OF_HOST_MEMORY,
+                    ));
+                };
+                empty.insert(CommandSlot {
+                    cmd_buf,
+                    in_flight: None,
+                    descriptor_arena: DescriptorPoolArena::new(),
+                })
+            }
         };
-        let idx = self.slots.len();
-        self.slots.push(CommandSlot {
-            cmd_buf,
-            in_flight: None,
-            descriptor_arena: DescriptorPoolArena::new(),
-        });
-        Ok(idx)
+        Ok(QueueStep::Done(slot))
     }
 
     fn destroy(&mut self, device: &ash::Device) {
-        for mut slot in self.slots.drain(..) {
-            slot.descriptor_arena.destroy(device);
+        for slot in &mut self.slots {
+            if let Some(mut slot) = slot.take() {
+                slot.descriptor_arena.destroy(device);
+            }
         }
         if self.pool != vk::CommandPool::null() {
             // SAFETY: Device is idle during shutdown before destroying command pools.
@@ -173,7 +267,7 @@ impl CommandSubmitter {
         role: QueueRole,
         ops: &[RecordedGpuOp],
         wait_tickets: &[SubmissionTicket],
-    ) -> Result<SubmissionTicket, VulkanError> {
+    ) -> Result<QueueStep<SubmissionTicket>, VulkanError> {
         let use_sync2 = self.use_sync2;
         let null_descriptor = self.null_descriptor;
         let buffer_descriptor_limits = self.buffer_descriptor_limits;
@@ -186,8 +280,10 @@ impl CommandSubmitter {
         resources
             .pipelines
             .drain_retired(ctx.device, ctx.completion)?;
-        let slot_idx = pool.acquire_slot(ctx.device, ctx.completion)?;
-        let slot = &mut pool.slots[slot_idx];
+        let slot = match pool.acquire_slot(ctx.device, ctx.completion)? {
+            QueueStep::Done(slot) => slot,
+            QueueStep::Wait(ticket) => return Ok(QueueStep::Wait(ticket)),
+        };
         let cmd_buf = slot.cmd_buf;
 
         let mut args = RecordCommandArgs {
@@ -228,7 +324,7 @@ impl CommandSubmitter {
         resources
             .pipelines
             .note_submission(&outcome.touched_pipelines, ticket)?;
-        Ok(ticket)
+        Ok(QueueStep::Done(ticket))
     }
 
     pub fn destroy(&mut self, device: &ash::Device) {
@@ -242,5 +338,96 @@ impl CommandSubmitter {
             unsafe { device.destroy_sampler(self.default_sampler, None) };
             self.default_sampler = vk::Sampler::null();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::num::NonZeroU64;
+
+    use uvr_gfx_core::{GfxError, QueueRole, SubmissionTicket, TimelinePoint};
+
+    use super::DoubleBufferSlot::{Idle, InFlight, Unallocated};
+    use super::SlotIndex::{Back, Front};
+    use super::{SlotAcquisition, select_double_buffer_slot};
+
+    fn ticket(raw: u64) -> SubmissionTicket {
+        let Some(nz) = NonZeroU64::new(raw) else {
+            panic!("test ticket must be non-zero");
+        };
+        SubmissionTicket {
+            role: QueueRole::Graphics,
+            point: TimelinePoint::new(nz),
+        }
+    }
+
+    #[test]
+    fn allocates_front_then_back_then_waits_for_oldest_ticket() {
+        let never_done = |_: SubmissionTicket| -> Result<bool, GfxError> { Ok(false) };
+
+        assert_eq!(
+            select_double_buffer_slot([Unallocated, Unallocated], never_done),
+            Ok(SlotAcquisition::Allocate(Front))
+        );
+        assert_eq!(
+            select_double_buffer_slot([InFlight(ticket(1)), Unallocated], never_done),
+            Ok(SlotAcquisition::Allocate(Back))
+        );
+        assert_eq!(
+            select_double_buffer_slot([Unallocated, InFlight(ticket(1))], never_done),
+            Ok(SlotAcquisition::Allocate(Front))
+        );
+        assert_eq!(
+            select_double_buffer_slot([InFlight(ticket(1)), InFlight(ticket(2))], never_done),
+            Ok(SlotAcquisition::Wait(ticket(1)))
+        );
+        assert_eq!(
+            select_double_buffer_slot([InFlight(ticket(3)), InFlight(ticket(2))], never_done),
+            Ok(SlotAcquisition::Wait(ticket(2)))
+        );
+    }
+
+    #[test]
+    fn reuses_completed_slot_immediately_without_waiting_or_allocating() {
+        let completed_at_1 = |t: SubmissionTicket| -> Result<bool, GfxError> { Ok(t == ticket(1)) };
+        assert_eq!(
+            select_double_buffer_slot([InFlight(ticket(1)), InFlight(ticket(2))], completed_at_1),
+            Ok(SlotAcquisition::Reuse(Front))
+        );
+        assert_eq!(
+            select_double_buffer_slot([Unallocated, InFlight(ticket(1))], completed_at_1),
+            Ok(SlotAcquisition::Reuse(Back))
+        );
+
+        let completed_at_2 = |t: SubmissionTicket| -> Result<bool, GfxError> { Ok(t == ticket(2)) };
+        assert_eq!(
+            select_double_buffer_slot([InFlight(ticket(3)), InFlight(ticket(2))], completed_at_2),
+            Ok(SlotAcquisition::Reuse(Back))
+        );
+    }
+
+    #[test]
+    fn reuses_idle_slot_before_allocating_and_propagates_completion_errors() {
+        let never_done = |_: SubmissionTicket| -> Result<bool, GfxError> { Ok(false) };
+        assert_eq!(
+            select_double_buffer_slot([Idle, Unallocated], never_done),
+            Ok(SlotAcquisition::Reuse(Front))
+        );
+        assert_eq!(
+            select_double_buffer_slot([Unallocated, Idle], never_done),
+            Ok(SlotAcquisition::Reuse(Back))
+        );
+        assert_eq!(
+            select_double_buffer_slot([InFlight(ticket(1)), Idle], never_done),
+            Ok(SlotAcquisition::Reuse(Back))
+        );
+
+        let failed = |_: SubmissionTicket| -> Result<bool, GfxError> {
+            Err(GfxError::CompletionActorStopped)
+        };
+        assert_eq!(
+            select_double_buffer_slot([InFlight(ticket(1)), InFlight(ticket(2))], failed),
+            Err(GfxError::CompletionActorStopped)
+        );
     }
 }

@@ -18,6 +18,12 @@ use crate::sync_waiter::{
     submit_queue_raw,
 };
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QueueStep<T> {
+    Done(T),
+    Wait(SubmissionTicket),
+}
+
 struct QueueSyncState {
     queue: vk::Queue,
     timeline_sem: vk::Semaphore,
