@@ -22,6 +22,7 @@ pub enum DecodeErrorKind {
     EmptyProgram,
     TruncatedInstruction,
     InvalidBranchOffset { target_pc: i64 },
+    UnresolvedBranchTarget,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -128,6 +129,9 @@ fn fmt_decode_error(
                 f,
                 "invalid shader branch target pc {target_pc} at offset {offset}"
             )
+        }
+        DecodeErrorKind::UnresolvedBranchTarget => {
+            write!(f, "unresolved indirect branch target at offset {offset}")
         }
     }
 }

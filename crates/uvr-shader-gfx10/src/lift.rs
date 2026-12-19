@@ -6,7 +6,7 @@ use uvr_shader_core::{
     BlockId, DecodedContainer, InterpolationMode, IrModule, ShaderError, WaveSize,
 };
 
-use crate::cfg::{CfgTerminator, ControlFlowGraph};
+use crate::cfg::ControlFlowGraph;
 use crate::decoder::{DecodedProgram, Gfx10InstKind};
 use crate::descriptor_track::{DescriptorFetchKind, find_descriptor_fetch_pcs, ranges_overlap};
 use crate::inline_sampler::InlineSamplerTracker;
@@ -24,8 +24,7 @@ use crate::lift_sopk::lift_sopk;
 use crate::lift_vector::{VopArgs, lift_vop};
 use crate::lift_vop3p::{Vop3pArgs, lift_vop3p};
 use crate::opcodes::{
-    SOP1_OP_SWAPPC_B64, SOPP_OP_BRANCH, VOP_SWAP_B32, VOP2_BASE, is_sopp_endpgm, sop1_writes_exec,
-    vopc_writes_exec,
+    SOP1_OP_SWAPPC_B64, VOP_SWAP_B32, VOP2_BASE, sop1_writes_exec, vopc_writes_exec,
 };
 use crate::operand::{ScalarDst, SrcOperand};
 use crate::ssa::SsaBuilder;
@@ -399,28 +398,7 @@ pub fn lift_module(
             ctx.ssa.seal_block(cfg_block.id);
         }
 
-        let body_end = if cfg_block.inst_start >= cfg_block.inst_end {
-            cfg_block.inst_start
-        } else {
-            match cfg_block.terminator {
-                CfgTerminator::Endpgm
-                | CfgTerminator::Unreachable
-                | CfgTerminator::CondBranch { .. } => cfg_block.inst_end.saturating_sub(1),
-                CfgTerminator::Branch { .. } => {
-                    let last = &program.instructions[cfg_block.inst_end - 1];
-                    if matches!(
-                        last.kind,
-                        Gfx10InstKind::Sopp { op, .. } if op == SOPP_OP_BRANCH || is_sopp_endpgm(op)
-                    ) {
-                        cfg_block.inst_end.saturating_sub(1)
-                    } else {
-                        cfg_block.inst_end
-                    }
-                }
-            }
-        };
-
-        for inst in &program.instructions[cfg_block.inst_start..body_end] {
+        for inst in &program.instructions[cfg_block.inst_start..cfg_block.body_end] {
             if cfg.folded_execz_pcs.contains(&inst.pc) {
                 continue;
             }

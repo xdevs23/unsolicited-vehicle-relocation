@@ -4,7 +4,7 @@ use std::collections::HashMap;
 
 use uvr_shader_core::WaveSize;
 
-use crate::decoder::{DecodedProgram, Gfx10InstKind};
+use crate::decoder_inst::{DecodedProgram, Gfx10InstKind};
 use crate::opcodes::{
     SOP1_OP_AND_SAVEEXEC_B32, SOP1_OP_AND_SAVEEXEC_B64, SOP1_OP_ANDN1_WREXEC_B64,
     SOP1_OP_ANDN2_WREXEC_B64, SOP1_OP_BC0_I32_B64, SOP1_OP_BC1_I32_B64, SOP1_OP_BITSET0_B32,

@@ -138,66 +138,27 @@ fn normalizes_multi_latch_loop_to_single_continue_block() {
 #[test]
 fn annotates_nested_selections_in_rpo_even_with_out_of_order_block_indices() {
     let mut blocks = vec![
-        CfgBlock {
-            id: BlockId(0),
-            inst_start: 0,
-            inst_end: 0,
-            preds: Vec::new(),
-            succs: Vec::new(),
-            terminator: CfgTerminator::Branch { target: BlockId(3) },
-            loop_header: None,
-            cfg_route_writes: Vec::new(),
-        },
-        CfgBlock {
-            id: BlockId(1),
-            inst_start: 0,
-            inst_end: 0,
-            preds: Vec::new(),
-            succs: Vec::new(),
-            terminator: CfgTerminator::CondBranch {
+        CfgBlock::synthetic(BlockId(0), CfgTerminator::Branch { target: BlockId(3) }),
+        CfgBlock::synthetic(
+            BlockId(1),
+            CfgTerminator::CondBranch {
                 cond: BranchCondKind::Scc1,
                 true_target: BlockId(2),
                 false_target: BlockId(4),
                 merge_block: None,
             },
-            loop_header: None,
-            cfg_route_writes: Vec::new(),
-        },
-        CfgBlock {
-            id: BlockId(2),
-            inst_start: 0,
-            inst_end: 0,
-            preds: Vec::new(),
-            succs: Vec::new(),
-            terminator: CfgTerminator::Branch { target: BlockId(4) },
-            loop_header: None,
-            cfg_route_writes: Vec::new(),
-        },
-        CfgBlock {
-            id: BlockId(3),
-            inst_start: 0,
-            inst_end: 0,
-            preds: Vec::new(),
-            succs: Vec::new(),
-            terminator: CfgTerminator::CondBranch {
+        ),
+        CfgBlock::synthetic(BlockId(2), CfgTerminator::Branch { target: BlockId(4) }),
+        CfgBlock::synthetic(
+            BlockId(3),
+            CfgTerminator::CondBranch {
                 cond: BranchCondKind::Scc0,
                 true_target: BlockId(1),
                 false_target: BlockId(4),
                 merge_block: None,
             },
-            loop_header: None,
-            cfg_route_writes: Vec::new(),
-        },
-        CfgBlock {
-            id: BlockId(4),
-            inst_start: 0,
-            inst_end: 0,
-            preds: Vec::new(),
-            succs: Vec::new(),
-            terminator: CfgTerminator::Endpgm,
-            loop_header: None,
-            cfg_route_writes: Vec::new(),
-        },
+        ),
+        CfgBlock::synthetic(BlockId(4), CfgTerminator::Endpgm),
     ];
     let (preds, succs) = rebuild_edges(&mut blocks);
     let idom = [0usize, 3, 1, 0, 3];

@@ -1,15 +1,15 @@
 // SPDX-License-Identifier: MIT
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use uvr_shader_core::{ShaderError, WaveSize};
 
-use crate::cfg::{classify_sopp_branch, discover_raw_block_map, resolve_branch_target};
+use crate::cfg::{discover_raw_block_map, resolve_branch_target};
 use crate::cfg_scalar_effects::{
     InstScalarEffects, inst_scalar_effects, is_known_sop1, is_known_sop2, is_known_sopc,
 };
 use crate::cfg_scalar_liveness::{ScalarBits, compute_block_live_in};
-use crate::decoder::{DecodedProgram, Gfx10InstKind};
+use crate::decoder_inst::{DecodedProgram, Gfx10InstKind, classify_sopp_branch};
 use crate::descriptor_track::{
     BitwiseOp, DS_OP_BPERMUTE_B32, DS_OP_SWIZZLE_B32, sop1_is_64bit, sop2_is_64bit,
     wave_size_lane_dwords,
@@ -272,6 +272,7 @@ impl RegionState {
 pub(crate) fn find_foldable_execz_branches(
     program: &DecodedProgram,
     pc_to_idx: &BTreeMap<usize, usize>,
+    setpc_targets: &HashMap<usize, usize>,
 ) -> Result<HashSet<usize>, ShaderError> {
     let inst_count = program.instructions.len();
     let mut branch_targets = vec![None; inst_count];
@@ -279,6 +280,11 @@ pub(crate) fn find_foldable_execz_branches(
     let mut candidates: Vec<(usize, usize, usize)> = Vec::new();
 
     for (idx, inst) in program.instructions.iter().enumerate() {
+        if let Some(&target_idx) = setpc_targets.get(&idx) {
+            branch_targets[idx] = Some(target_idx);
+            incoming_branches[target_idx] += 1;
+            continue;
+        }
         let Gfx10InstKind::Sopp { op, simm16 } = inst.kind else {
             continue;
         };
@@ -297,7 +303,7 @@ pub(crate) fn find_foldable_execz_branches(
         return Ok(HashSet::new());
     }
 
-    let raw_map = discover_raw_block_map(program, pc_to_idx, &HashSet::new())?;
+    let raw_map = discover_raw_block_map(program, pc_to_idx, setpc_targets, &HashSet::new())?;
     let live_in = compute_block_live_in(program, &raw_map);
     candidates.sort_unstable();
 

@@ -4,7 +4,7 @@ use uvr_shader_core::WaveSize;
 
 use crate::cfg::{RawBlockMap, RawTerm};
 use crate::cfg_scalar_effects::inst_scalar_effects;
-use crate::decoder::DecodedProgram;
+use crate::decoder_inst::DecodedProgram;
 use crate::descriptor_track::GFX10_SGPR_COUNT;
 use crate::operand::{ScalarDst, SrcOperand};
 
@@ -31,7 +31,7 @@ impl ScalarBits {
         }
     }
 
-    const fn contains(self, bit: usize) -> bool {
+    pub(crate) const fn contains(self, bit: usize) -> bool {
         if bit < 64 {
             (self.0[0] & (1u64 << bit)) != 0
         } else if bit < BIT_COUNT {

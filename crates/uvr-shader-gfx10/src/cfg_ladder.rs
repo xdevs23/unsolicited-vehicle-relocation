@@ -40,16 +40,9 @@ impl LadderEmitter<'_> {
         cfg_route_writes: Vec<CfgRouteWrite>,
     ) -> Result<BlockId, ShaderError> {
         let id = block_id_from_usize(self.blocks.len())?;
-        self.blocks.push(CfgBlock {
-            id,
-            inst_start: 0,
-            inst_end: 0,
-            preds: Vec::new(),
-            succs: Vec::new(),
-            terminator,
-            loop_header: None,
-            cfg_route_writes,
-        });
+        let mut block = CfgBlock::synthetic(id, terminator);
+        block.cfg_route_writes = cfg_route_writes;
+        self.blocks.push(block);
         self.changed = true;
         Ok(id)
     }

@@ -59,10 +59,16 @@ pub(super) fn make_block(
     terminator: CfgTerminator,
     cfg_route_writes: Vec<CfgRouteWrite>,
 ) -> CfgBlock {
+    let body_end = if matches!(terminator, CfgTerminator::Branch { .. }) {
+        inst_end
+    } else {
+        inst_end.saturating_sub(1).max(inst_start)
+    };
     CfgBlock {
         id: BlockId(id),
         inst_start,
         inst_end,
+        body_end,
         preds: Vec::new(),
         succs: Vec::new(),
         terminator,

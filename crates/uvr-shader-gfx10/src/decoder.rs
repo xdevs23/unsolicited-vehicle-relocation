@@ -1,13 +1,17 @@
 // SPDX-License-Identifier: MIT
 
+use std::cmp::Reverse;
+use std::collections::BinaryHeap;
+
 use uvr_shader_core::{DecodeErrorKind, ShaderError, WaveSize};
 
+use crate::cfg_long_jump::{ConstScalarState, StepResult};
+use crate::decoder_inst::classify_sopp_branch;
 use crate::decoder_six::decode_six_bit_encoding;
 use crate::opcodes::{
-    SOPK_OP_SETREG_IMM32_B32, SOPP_OP_BRANCH, SOPP_OP_CBRANCH_EXECNZ, SOPP_OP_CBRANCH_SCC0,
-    SOPP_OP_CODE_END, VOP_ADD_CO_CI_U32, VOP_READFIRSTLANE_B32, VOP_SUB_CO_CI_U32,
-    VOP_SUBREV_CO_CI_U32, VOP1_BASE, VOP2_BASE, is_sopp_endpgm, vop2_requires_trailing_literal,
-    vopc_writes_exec,
+    SOPK_OP_SETREG_IMM32_B32, SOPP_OP_CODE_END, VOP_ADD_CO_CI_U32, VOP_READFIRSTLANE_B32,
+    VOP_SUB_CO_CI_U32, VOP_SUBREV_CO_CI_U32, VOP1_BASE, VOP2_BASE, is_sopp_endpgm,
+    vop2_requires_trailing_literal, vopc_writes_exec,
 };
 use crate::operand::{
     SRC_LITERAL, ScalarDst, SrcOperand, TrailingWordKind, Vop3Modifiers, decode_sdst, decode_src9,
@@ -15,156 +19,7 @@ use crate::operand::{
 };
 use crate::vop_arity::vop_src_count;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum FlatSegment {
-    Flat,
-    Scratch,
-    Global,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Gfx10InstKind {
-    Sopp {
-        op: u8,
-        simm16: i16,
-    },
-    Sopc {
-        op: u8,
-        src0: SrcOperand,
-        src1: SrcOperand,
-    },
-    Sop1 {
-        op: u8,
-        sdst: ScalarDst,
-        src0: SrcOperand,
-    },
-    Sopk {
-        op: u8,
-        sdst: ScalarDst,
-        simm16: i16,
-        imm32: Option<u32>,
-    },
-    Sop2 {
-        op: u8,
-        sdst: ScalarDst,
-        src0: SrcOperand,
-        src1: SrcOperand,
-    },
-    Vop {
-        op: u16,
-        vdst: u8,
-        sdst: Option<ScalarDst>,
-        src0: SrcOperand,
-        src1: Option<SrcOperand>,
-        src2: Option<SrcOperand>,
-        literal: Option<u32>,
-        modifiers: Vop3Modifiers,
-    },
-    Vop3p {
-        op: u8,
-        vdst: u8,
-        src0: SrcOperand,
-        src1: SrcOperand,
-        src2: Option<SrcOperand>,
-        clamp: bool,
-        opsel: u8,
-        opsel_hi: u8,
-        neg: u8,
-        neg_hi: u8,
-    },
-    Vintrp {
-        op: u8,
-        vdst: u8,
-        attr: u8,
-        attr_chan: u8,
-        vsrc: u8,
-    },
-    Smem {
-        op: u8,
-        sdata: ScalarDst,
-        sbase: u8,
-        soffset: u8,
-        offset: i32,
-        glc: bool,
-        dlc: bool,
-    },
-    Mubuf {
-        op: u8,
-        vdata: u8,
-        vaddr: u8,
-        srsrc: u8,
-        soffset: SrcOperand,
-        offset: u16,
-        offen: bool,
-        idxen: bool,
-        glc: bool,
-    },
-    Mtbuf {
-        op: u8,
-        format: u8,
-        vdata: u8,
-        vaddr: u8,
-        srsrc: u8,
-        soffset: SrcOperand,
-        offset: u16,
-        offen: bool,
-        idxen: bool,
-    },
-    Mimg {
-        op: u8,
-        dmask: u8,
-        dim: u8,
-        vdata: u8,
-        vaddrs: Vec<u8>,
-        srsrc: u8,
-        ssamp: u8,
-        unorm: bool,
-        glc: bool,
-        a16: bool,
-        d16: bool,
-    },
-    Ds {
-        op: u8,
-        vdst: u8,
-        addr: u8,
-        data0: u8,
-        data1: u8,
-        offset0: u8,
-        offset1: u8,
-        gds: bool,
-    },
-    Flat {
-        segment: FlatSegment,
-        op: u8,
-        vdst: u8,
-        addr: u8,
-        data: u8,
-        saddr: u8,
-        offset: i32,
-        glc: bool,
-    },
-    Exp {
-        en: u8,
-        target: u8,
-        compr: bool,
-        done: bool,
-        vm: bool,
-        vsrc: [u8; 4],
-    },
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DecodedInst {
-    pub pc: usize,
-    pub byte_len: usize,
-    pub kind: Gfx10InstKind,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DecodedProgram {
-    pub wave_size: WaveSize,
-    pub instructions: Vec<DecodedInst>,
-}
+pub use crate::decoder_inst::{DecodedInst, DecodedProgram, FlatSegment, Gfx10InstKind};
 
 pub struct WordCursor<'a> {
     bytes: &'a [u8],
@@ -462,6 +317,8 @@ pub fn decode_program(bytes: &[u8], wave_size: WaveSize) -> Result<DecodedProgra
     let mut instructions = Vec::new();
     let mut max_branch_target_pc = 0usize;
     let mut prev_was_endpgm = false;
+    let mut scalar_state = ConstScalarState::new();
+    let mut pending_joins = BinaryHeap::new();
 
     while cursor.has_remaining() {
         let pc = cursor.offset;
@@ -469,22 +326,42 @@ pub fn decode_program(bytes: &[u8], wave_size: WaveSize) -> Result<DecodedProgra
         if prev_was_endpgm && pc > max_branch_target_pc {
             break;
         }
+        let mut reached_join = false;
+        while pending_joins.peek().is_some_and(|&Reverse(t)| t <= pc) {
+            reached_join |= pending_joins.pop() == Some(Reverse(pc));
+        }
+        if reached_join {
+            scalar_state.reset();
+        }
         let kind = decode_one(&mut cursor, w0, pc)?;
         if let Gfx10InstKind::Sopp { op, simm16 } = kind {
             if op == SOPP_OP_CODE_END {
                 break;
             }
-            if op == SOPP_OP_BRANCH || (SOPP_OP_CBRANCH_SCC0..=SOPP_OP_CBRANCH_EXECNZ).contains(&op)
+            if classify_sopp_branch(op).is_some()
+                && let Some(target_pc) = i64::try_from(pc)
+                    .ok()
+                    .and_then(|p| usize::try_from(p + 4 + i64::from(simm16) * 4).ok())
             {
-                let target = i64::try_from(pc).unwrap_or(0) + 4 + i64::from(simm16) * 4;
-                if let Ok(target_pc) = usize::try_from(target) {
-                    max_branch_target_pc = max_branch_target_pc.max(target_pc);
+                max_branch_target_pc = max_branch_target_pc.max(target_pc);
+                if target_pc > pc {
+                    pending_joins.push(Reverse(target_pc));
                 }
             }
         }
         prev_was_endpgm = matches!(kind, Gfx10InstKind::Sopp { op, .. } if is_sopp_endpgm(op));
         let byte_len = cursor.offset - pc;
-        instructions.push(DecodedInst { pc, byte_len, kind });
+        let inst = DecodedInst { pc, byte_len, kind };
+        if let StepResult::Setpc(Some(raw_target)) = scalar_state.step_or_setpc(&inst, wave_size)
+            && let Ok(target_pc) = usize::try_from(raw_target)
+            && target_pc < bytes.len()
+        {
+            max_branch_target_pc = max_branch_target_pc.max(target_pc);
+            if target_pc > pc {
+                pending_joins.push(Reverse(target_pc));
+            }
+        }
+        instructions.push(inst);
     }
 
     Ok(DecodedProgram {

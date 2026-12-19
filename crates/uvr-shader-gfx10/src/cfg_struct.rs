@@ -155,6 +155,7 @@ pub fn reindex_blocks_rpo(
             id: block_id_from_usize(new_idx)?,
             inst_start: old.inst_start,
             inst_end: old.inst_end,
+            body_end: old.body_end,
             preds: Vec::new(),
             succs: Vec::new(),
             terminator,

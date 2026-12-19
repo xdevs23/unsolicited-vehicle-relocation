@@ -7,6 +7,7 @@ mod cfg_execz_fold;
 mod cfg_graph;
 mod cfg_ladder;
 mod cfg_ladder_scope;
+mod cfg_long_jump;
 mod cfg_merge;
 mod cfg_reduce;
 mod cfg_route;
@@ -14,6 +15,7 @@ mod cfg_scalar_effects;
 mod cfg_scalar_liveness;
 mod cfg_struct;
 mod decoder;
+mod decoder_inst;
 mod decoder_six;
 mod descriptor_track;
 mod inline_sampler;
@@ -58,6 +60,10 @@ mod tests_cfg_execz_fold;
 mod tests_cfg_irreducible;
 #[cfg(test)]
 mod tests_cfg_ladder;
+#[cfg(test)]
+mod tests_cfg_long_jump;
+#[cfg(test)]
+mod tests_cfg_long_jump_edge;
 #[cfg(test)]
 mod tests_cfg_route;
 #[cfg(test)]

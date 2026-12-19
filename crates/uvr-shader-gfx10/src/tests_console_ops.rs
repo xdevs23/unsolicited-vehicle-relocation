@@ -8,10 +8,11 @@ use uvr_shader_core::{
 };
 
 use crate::opcodes::{
-    SOP1_OP_GETPC_B64, SOP1_OP_SETPC_B64, SOP1_OP_SWAPPC_B64, SOPP_OP_ENDPGM,
-    SOPP_OP_INST_PREFETCH, VOP3_MED3_F32, VOP3_MED3_I32, VOP3_MED3_U32,
+    SOP1_OP_GETPC_B64, SOP1_OP_SETPC_B64, SOP1_OP_SWAPPC_B64, SOP2_OP_ADD_U32, SOP2_OP_ADDC_U32,
+    SOPP_OP_ENDPGM, SOPP_OP_INST_PREFETCH, VOP3_MED3_F32, VOP3_MED3_I32, VOP3_MED3_U32,
 };
 use crate::register;
+use crate::tests_exec_waterfall::{SRC_INLINE_0, sop2};
 
 fn words_to_bytes(words: &[u32]) -> Vec<u8> {
     let mut out = Vec::with_capacity(words.len() * 4);
@@ -88,11 +89,17 @@ fn lift_fragment(words: &[u32]) -> IrModule {
 #[test]
 fn lifts_inst_prefetch_and_pc_manipulation_ops() {
     let exp0 = exp_inst(0, 0xF, false, true, false, [0, 1, 0, 1]);
+    let src_inline_20 = SRC_INLINE_0 + 20;
     let words = [
         sopp(SOPP_OP_INST_PREFETCH, 0),
         sop1(SOP1_OP_GETPC_B64, 2, 0),
-        sop1(SOP1_OP_SWAPPC_B64, 4, 2),
-        sop1(SOP1_OP_SETPC_B64, 0, 4),
+        sop1(SOP1_OP_SWAPPC_B64, 4, 0),
+        sop1(SOP1_OP_GETPC_B64, 6, 0),
+        sop2(SOP2_OP_ADD_U32, 6, 6, src_inline_20),
+        sop2(SOP2_OP_ADDC_U32, 7, 7, SRC_INLINE_0),
+        sop1(SOP1_OP_SETPC_B64, 0, 6),
+        0x7E00_02FF,
+        0xDEAD_BEEF,
         0x7E00_0202,
         0x7E02_0204,
         exp0[0],
@@ -100,14 +107,29 @@ fn lifts_inst_prefetch_and_pc_manipulation_ops() {
         sopp(SOPP_OP_ENDPGM, 0),
     ];
     let module = lift_fragment(&words);
-    let ops = &module.blocks[0].instructions;
-    assert!(ops.iter().any(|i| {
+    assert_eq!(module.blocks.len(), 2);
+    let entry_ops = &module.blocks[0].instructions;
+    let target_ops = &module.blocks[1].instructions;
+    assert!(entry_ops.iter().any(|i| {
         i.result_type == IrType::Scalar(ScalarType::U64) && matches!(i.op, IrOp::Const { bits: 8 })
     }));
-    assert!(ops.iter().any(|i| {
+    assert!(entry_ops.iter().any(|i| {
         i.result_type == IrType::Scalar(ScalarType::U64) && matches!(i.op, IrOp::Const { bits: 12 })
     }));
-    assert!(matches!(ops.last().map(|i| &i.op), Some(IrOp::Return)));
+    assert!(!module.blocks.iter().any(|block| {
+        block
+            .instructions
+            .iter()
+            .any(|i| matches!(i.op, IrOp::Const { bits: 0xDEAD_BEEF }))
+    }));
+    assert!(matches!(
+        entry_ops.last().map(|i| &i.op),
+        Some(IrOp::Branch { .. })
+    ));
+    assert!(matches!(
+        target_ops.last().map(|i| &i.op),
+        Some(IrOp::Return)
+    ));
 }
 
 #[test]

@@ -38,6 +38,7 @@ pub(super) fn cfg_block(id: u32, terminator: CfgTerminator) -> CfgBlock {
         id: BlockId(id),
         inst_start: inst,
         inst_end: inst + 1,
+        body_end: inst,
         preds: Vec::new(),
         succs: Vec::new(),
         terminator,

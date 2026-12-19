@@ -4,6 +4,8 @@ use std::collections::{BTreeMap, HashSet};
 
 use uvr_shader_core::{BlockId, IrErrorKind, ShaderError};
 
+use crate::decoder_inst::SoppBranchCond;
+
 pub(crate) const UNVISITED: usize = usize::MAX;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -15,6 +17,19 @@ pub enum BranchCondKind {
     Execz,
     Execnz,
     CfgRouteEq { slot: u32, value: u32 },
+}
+
+impl From<SoppBranchCond> for BranchCondKind {
+    fn from(cond: SoppBranchCond) -> Self {
+        match cond {
+            SoppBranchCond::Scc0 => Self::Scc0,
+            SoppBranchCond::Scc1 => Self::Scc1,
+            SoppBranchCond::Vccz => Self::Vccz,
+            SoppBranchCond::Vccnz => Self::Vccnz,
+            SoppBranchCond::Execz => Self::Execz,
+            SoppBranchCond::Execnz => Self::Execnz,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -56,11 +71,28 @@ pub struct CfgBlock {
     pub id: BlockId,
     pub inst_start: usize,
     pub inst_end: usize,
+    pub body_end: usize,
     pub preds: Vec<BlockId>,
     pub succs: Vec<BlockId>,
     pub terminator: CfgTerminator,
     pub loop_header: Option<LoopHeaderInfo>,
     pub cfg_route_writes: Vec<CfgRouteWrite>,
+}
+
+impl CfgBlock {
+    pub(crate) const fn synthetic(id: BlockId, terminator: CfgTerminator) -> Self {
+        Self {
+            id,
+            inst_start: 0,
+            inst_end: 0,
+            body_end: 0,
+            preds: Vec::new(),
+            succs: Vec::new(),
+            terminator,
+            loop_header: None,
+            cfg_route_writes: Vec::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

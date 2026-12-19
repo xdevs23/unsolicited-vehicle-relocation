@@ -138,21 +138,15 @@ pub(crate) fn emit_route_dispatch(
             block: d_id,
             reason: IrErrorKind::IrreducibleControlFlow,
         })?;
-        blocks.push(CfgBlock {
-            id: d_id,
-            inst_start: 0,
-            inst_end: 0,
-            preds: Vec::new(),
-            succs: Vec::new(),
-            terminator: CfgTerminator::CondBranch {
+        blocks.push(CfgBlock::synthetic(
+            d_id,
+            CfgTerminator::CondBranch {
                 cond: BranchCondKind::CfgRouteEq { slot, value },
                 true_target,
                 false_target,
                 merge_block: None,
             },
-            loop_header: None,
-            cfg_route_writes: Vec::new(),
-        });
+        ));
     }
 
     let mut target_to_val: BTreeMap<BlockId, u32> = BTreeMap::new();

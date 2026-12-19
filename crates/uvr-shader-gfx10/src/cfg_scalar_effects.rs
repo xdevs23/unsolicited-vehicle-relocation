@@ -3,7 +3,7 @@
 use uvr_shader_core::{ScalarType, WaveSize};
 
 use crate::cfg_scalar_liveness::{BIT_M0, BIT_SCC, BIT_VCC_HI, BIT_VCC_LO, ScalarBits};
-use crate::decoder::Gfx10InstKind;
+use crate::decoder_inst::Gfx10InstKind;
 use crate::descriptor_track::{
     GFX10_SGPR_COUNT, mimg_uses_sampler, smem_is_cache_op, smem_load_dwords,
     smem_uses_buffer_descriptor, sop1_is_64bit, sop2_is_64bit, wave_size_lane_dwords,

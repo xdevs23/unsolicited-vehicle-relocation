@@ -183,16 +183,7 @@ fn stops_decoding_at_code_end_and_trailing_all_ones_padding_after_endpgm() {
 }
 
 fn cfg_block(id: u32, terminator: CfgTerminator) -> CfgBlock {
-    CfgBlock {
-        id: BlockId(id),
-        inst_start: 0,
-        inst_end: 0,
-        preds: Vec::new(),
-        succs: Vec::new(),
-        terminator,
-        loop_header: None,
-        cfg_route_writes: Vec::new(),
-    }
+    CfgBlock::synthetic(BlockId(id), terminator)
 }
 
 #[test]

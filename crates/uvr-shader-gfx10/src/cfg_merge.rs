@@ -63,16 +63,10 @@ pub fn normalize_loop_latches(
         }
         let header_id = block_id_from_usize(h)?;
         let cont_id = block_id_from_usize(blocks.len())?;
-        blocks.push(CfgBlock {
-            id: cont_id,
-            inst_start: 0,
-            inst_end: 0,
-            preds: Vec::new(),
-            succs: Vec::new(),
-            terminator: CfgTerminator::Branch { target: header_id },
-            loop_header: None,
-            cfg_route_writes: Vec::new(),
-        });
+        blocks.push(CfgBlock::synthetic(
+            cont_id,
+            CfgTerminator::Branch { target: header_id },
+        ));
         for latch in latches {
             let redirected = redirect_edge(&mut blocks[latch], header_id, cont_id);
             debug_assert!(redirected);
@@ -122,12 +116,14 @@ pub fn split_selection_loop_headers(
         let body_id = block_id_from_usize(blocks.len())?;
         let orig = blocks[h].clone();
         blocks[h].inst_end = blocks[h].inst_start;
+        blocks[h].body_end = blocks[h].inst_start;
         blocks[h].terminator = CfgTerminator::Branch { target: body_id };
         blocks[h].cfg_route_writes.clear();
         blocks.push(CfgBlock {
             id: body_id,
             inst_start: orig.inst_start,
             inst_end: orig.inst_end,
+            body_end: orig.body_end,
             preds: Vec::new(),
             succs: Vec::new(),
             terminator: orig.terminator,
@@ -166,16 +162,7 @@ fn push_synthetic_block(
     terminator: CfgTerminator,
 ) -> Result<BlockId, ShaderError> {
     let landing_id = block_id_from_usize(blocks.len())?;
-    blocks.push(CfgBlock {
-        id: landing_id,
-        inst_start: 0,
-        inst_end: 0,
-        preds: Vec::new(),
-        succs: Vec::new(),
-        terminator,
-        loop_header: None,
-        cfg_route_writes: Vec::new(),
-    });
+    blocks.push(CfgBlock::synthetic(landing_id, terminator));
     Ok(landing_id)
 }
 
