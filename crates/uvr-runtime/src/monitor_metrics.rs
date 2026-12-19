@@ -32,6 +32,7 @@ pub(crate) struct DxCounters {
     uma_upload: AtomicU64,
     uma_upload_bytes: AtomicU64,
     shader_compiled: AtomicU64,
+    shader_cache_hit: AtomicU64,
     shader_failed: AtomicU64,
     shader_compiling: AtomicU64,
     trace_dropped: AtomicU64,
@@ -83,6 +84,7 @@ impl DxCounters {
             DxMetricKind::UmaUpload => &self.uma_upload,
             DxMetricKind::UmaUploadBytes => &self.uma_upload_bytes,
             DxMetricKind::ShaderCompiled => &self.shader_compiled,
+            DxMetricKind::ShaderCacheHit => &self.shader_cache_hit,
             DxMetricKind::ShaderCompileFailed => &self.shader_failed,
             DxMetricKind::ShaderCompileStart => {
                 add_counter(&self.shader_compiling, count);
@@ -124,6 +126,7 @@ impl DxCounters {
             uma_upload: self.uma_upload.load(Ordering::Relaxed),
             uma_upload_bytes: self.uma_upload_bytes.load(Ordering::Relaxed),
             shader_compiled: self.shader_compiled.load(Ordering::Relaxed),
+            shader_cache_hit: self.shader_cache_hit.load(Ordering::Relaxed),
             shader_failed: self.shader_failed.load(Ordering::Relaxed),
             shader_compiling: self.shader_compiling.load(Ordering::Relaxed),
         }
@@ -148,6 +151,7 @@ pub(crate) struct DxTotals {
     pub(crate) uma_upload: u64,
     pub(crate) uma_upload_bytes: u64,
     pub(crate) shader_compiled: u64,
+    pub(crate) shader_cache_hit: u64,
     pub(crate) shader_failed: u64,
     pub(crate) shader_compiling: u64,
 }

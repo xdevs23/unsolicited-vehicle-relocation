@@ -42,6 +42,7 @@ impl PipelineResolver for InlineSamplerResolver {
             tier: PipelineTier::Tier1Monolithic,
             gpl_fast_linked: false,
             cache_hit: false,
+            driver_cache_hit: false,
         })
     }
 
@@ -55,6 +56,7 @@ impl PipelineResolver for InlineSamplerResolver {
             tier: PipelineTier::Tier1Monolithic,
             gpl_fast_linked: false,
             cache_hit: false,
+            driver_cache_hit: false,
         })
     }
 

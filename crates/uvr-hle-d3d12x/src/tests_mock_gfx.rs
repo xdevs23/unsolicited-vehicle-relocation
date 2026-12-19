@@ -1,22 +1,26 @@
 // SPDX-License-Identifier: MIT
 
+#[path = "tests_mock_gfx_caps.rs"]
+mod caps;
+
 use std::collections::HashMap;
 use std::num::NonZeroU64;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 
 use uvr_gfx_core::{
-    Alignment, ApiVersion, BufferDesc, BufferHandle, ColorSpacePreference, CompiledShaderStage,
-    DeviceKind, DeviceLimits, DeviceOpenRequest, DisplayHandle, DrawVariantKey, DriverIdentity,
-    GfxError, GpuCapabilities, GpuFeatureFlags, GpuPressureObserver, GraphicsBackend,
-    GraphicsDevice, ImageDesc, ImageHandle, ImageUsageFlags, MemoryBudgetSnapshot, MemoryPoolStats,
-    MemoryRole, ObserverId, PipelineCacheIdentity, PipelineHandle, PipelineLayoutDesc,
-    PipelineLayoutHandle, PipelineLibraryHandle, PipelineLibraryPart, PipelineLinkMode,
-    PipelineStageMask, PipelineStateDescriptor, PixelFormat, PresentModeKind,
+    BufferDesc, BufferHandle, ColorSpacePreference, CompiledShaderStage, CreatedPipeline,
+    CreatedPipelineLibrary, DeviceOpenRequest, DisplayHandle, DrawVariantKey, GfxError,
+    GpuCapabilities, GpuPressureObserver, GraphicsBackend, GraphicsDevice, ImageDesc, ImageHandle,
+    ImageUsageFlags, MemoryBudgetSnapshot, MemoryPoolStats, MemoryRole, ObserverId, PipelineHandle,
+    PipelineLayoutDesc, PipelineLayoutHandle, PipelineLibraryHandle, PipelineLibraryPart,
+    PipelineLinkMode, PipelineStateDescriptor, PixelFormat, PresentModeKind,
     PresentSurfaceProvider, PresentTarget, PresentationFailureKind, QueueRole, ReclaimOutcome,
-    RecordedGpuOp, StagingUploadResult, SubgroupCapabilities, SubgroupControlFlags,
-    SubgroupOperationFlags, SubmissionTicket, SurfaceExtent, SurfaceFormatKind, SurfaceHandleOwner,
-    Swapchain, SwapchainConfig, SwapchainInfo, TimelinePoint, UploadRoute, WindowHandle,
+    RecordedGpuOp, StagingUploadResult, SubmissionTicket, SurfaceExtent, SurfaceFormatKind,
+    SurfaceHandleOwner, Swapchain, SwapchainConfig, SwapchainInfo, TimelinePoint, UploadRoute,
+    WindowHandle,
 };
+
+use self::caps::mock_caps;
 
 #[derive(Default, Clone, Copy, PartialEq, Eq)]
 pub enum TicketWaitMode {
@@ -342,8 +346,11 @@ impl GraphicsDevice for MockGraphicsDevice {
         &self,
         _part: &PipelineLibraryPart,
         _layout: PipelineLayoutHandle,
-    ) -> Result<PipelineLibraryHandle, GfxError> {
-        Ok(PipelineLibraryHandle::new(self.next_id()?))
+    ) -> Result<CreatedPipelineLibrary, GfxError> {
+        Ok(CreatedPipelineLibrary {
+            handle: PipelineLibraryHandle::new(self.next_id()?),
+            driver_cache_hit: false,
+        })
     }
 
     fn destroy_pipeline_library(&self, _handle: PipelineLibraryHandle) -> Result<(), GfxError> {
@@ -355,8 +362,11 @@ impl GraphicsDevice for MockGraphicsDevice {
         _libraries: &[PipelineLibraryHandle],
         _layout: PipelineLayoutHandle,
         _mode: PipelineLinkMode,
-    ) -> Result<PipelineHandle, GfxError> {
-        Ok(PipelineHandle::new(self.next_id()?))
+    ) -> Result<CreatedPipeline, GfxError> {
+        Ok(CreatedPipeline {
+            handle: PipelineHandle::new(self.next_id()?),
+            driver_cache_hit: false,
+        })
     }
 
     fn create_monolithic_graphics_pipeline(
@@ -365,16 +375,22 @@ impl GraphicsDevice for MockGraphicsDevice {
         _variant: &DrawVariantKey,
         _stages: &[CompiledShaderStage],
         _layout: PipelineLayoutHandle,
-    ) -> Result<PipelineHandle, GfxError> {
-        Ok(PipelineHandle::new(self.next_id()?))
+    ) -> Result<CreatedPipeline, GfxError> {
+        Ok(CreatedPipeline {
+            handle: PipelineHandle::new(self.next_id()?),
+            driver_cache_hit: false,
+        })
     }
 
     fn create_compute_pipeline(
         &self,
         _stage: &CompiledShaderStage,
         _layout: PipelineLayoutHandle,
-    ) -> Result<PipelineHandle, GfxError> {
-        Ok(PipelineHandle::new(self.next_id()?))
+    ) -> Result<CreatedPipeline, GfxError> {
+        Ok(CreatedPipeline {
+            handle: PipelineHandle::new(self.next_id()?),
+            driver_cache_hit: false,
+        })
     }
 
     fn destroy_pipeline(&self, _handle: PipelineHandle) -> Result<(), GfxError> {
@@ -392,77 +408,6 @@ impl GraphicsDevice for MockGraphicsDevice {
 
 pub struct MockGraphicsBackend {
     pub state: Arc<Mutex<MockGpuState>>,
-}
-
-fn mock_caps() -> GpuCapabilities {
-    let Ok(align_256) = Alignment::new(256) else {
-        panic!("256 is power of two");
-    };
-    let Ok(align_64) = Alignment::new(64) else {
-        panic!("64 is power of two");
-    };
-    GpuCapabilities {
-        device_name: String::from("MockGPU"),
-        device_kind: DeviceKind::Discrete,
-        vendor_id: 0x1002,
-        device_id: 0x744C,
-        device_uuid: [
-            0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0, 0, 0, 0, 0, 0, 0, 0,
-        ],
-        api_version: ApiVersion {
-            major: 1,
-            minor: 3,
-            patch: 0,
-        },
-        driver: DriverIdentity {
-            name: String::from("mock"),
-            info: String::from("1.0"),
-            version: 1,
-            driver_uuid: [0; 16],
-        },
-        pipeline_cache_id: PipelineCacheIdentity {
-            vendor_id: 0x1002,
-            device_id: 0x744C,
-            cache_uuid: [0; 16],
-            driver_version: 1,
-        },
-        pipeline_cache_probe: None,
-        subgroup: SubgroupCapabilities {
-            size: 64,
-            min_size: Some(32),
-            max_size: Some(64),
-            max_compute_workgroup_subgroups: None,
-            supported_stages: PipelineStageMask::COMPUTE,
-            required_size_stages: PipelineStageMask::empty(),
-            quad_operations_in_all_stages: false,
-            operations: SubgroupOperationFlags::BASIC,
-            controls: SubgroupControlFlags::empty(),
-        },
-        limits: DeviceLimits {
-            buffer_image_granularity: align_64,
-            non_coherent_atom_size: align_64,
-            min_memory_map_alignment: align_64,
-            min_uniform_buffer_offset_alignment: align_256,
-            min_storage_buffer_offset_alignment: align_64,
-            min_texel_buffer_offset_alignment: align_64,
-            optimal_buffer_copy_offset_alignment: align_64,
-            optimal_buffer_copy_row_pitch_alignment: align_64,
-            max_memory_allocation_count: 4096,
-            max_memory_allocation_size: 1 << 30,
-            max_buffer_size: Some(1 << 30),
-            max_compute_shared_memory_size: 32_768,
-            max_uniform_buffer_range: 65_536,
-            max_storage_buffer_range: 134_217_728,
-            max_bound_descriptor_sets: 32,
-            max_push_constants_size: 256,
-        },
-        features: GpuFeatureFlags::TIMELINE_SEMAPHORE | GpuFeatureFlags::MESH_SHADERS,
-        queue_families: Vec::new(),
-        memory_heaps: Vec::new(),
-        memory_types: Vec::new(),
-        memory_budgets: None,
-        memory_pressure: None,
-    }
 }
 
 impl GraphicsBackend for MockGraphicsBackend {

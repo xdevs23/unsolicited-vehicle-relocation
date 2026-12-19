@@ -61,6 +61,7 @@ fn sample_snapshot(activity: HudActivityState) -> HudOverlaySnapshot {
         pso_count: 14,
         resource_count: 88,
         shaders_compiled: 42,
+        shaders_cache_hits: 0,
         shaders_failed: 0,
         shaders_compiling: u64::from(activity == HudActivityState::CompilingShaders),
         active_shader_compile: None,
@@ -123,15 +124,18 @@ fn hud_renderer_expands_for_active_shader_compile_and_formats_failures() {
     let mut renderer = HudRenderer::new();
     let mut snap = sample_snapshot(HudActivityState::Idle);
     snap.shaders_compiling = 0;
-    assert_eq!(format_shader_row(&snap), "42 ok PSO 14 RES 88");
+    assert_eq!(format_shader_row(&snap), "42 ok 0 hit PSO 14 RES 88");
+
+    snap.shaders_cache_hits = 18;
+    assert_eq!(format_shader_row(&snap), "42 ok 18 hit PSO 14 RES 88");
 
     snap.shaders_failed = 2;
-    assert_eq!(format_shader_row(&snap), "42 ok 2 err PSO 14 RES 88");
+    assert_eq!(format_shader_row(&snap), "42 ok 18 hit 2 err PSO 14 RES 88");
 
     snap.shaders_compiling = 1;
     assert_eq!(
         format_shader_row(&snap),
-        "42 ok 2 err (1 act) PSO 14 RES 88"
+        "42 ok 18 hit 2 err (1 act) PSO 14 RES 88"
     );
 
     let baseline = renderer.render(&snap);

@@ -42,6 +42,7 @@ pub struct HudOverlaySnapshot {
     pub pso_count: u64,
     pub resource_count: u64,
     pub shaders_compiled: u64,
+    pub shaders_cache_hits: u64,
     pub shaders_failed: u64,
     pub shaders_compiling: u64,
     pub active_shader_compile: Option<HudShaderCompileProgress>,

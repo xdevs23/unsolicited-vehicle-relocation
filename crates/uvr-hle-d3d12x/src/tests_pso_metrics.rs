@@ -92,7 +92,8 @@ fn resolve_tracks_paired_tokens_and_skips_non_compilable_jobs_in_batch() {
     );
     assert_eq!(sink.count_metric(DxMetricKind::ShaderCompileStart), 2);
     assert_eq!(sink.count_metric(DxMetricKind::ShaderCompileDone), 2);
-    assert_eq!(sink.count_metric(DxMetricKind::ShaderCompiled), 3);
+    assert_eq!(sink.count_metric(DxMetricKind::ShaderCompiled), 2);
+    assert_eq!(sink.count_metric(DxMetricKind::ShaderCacheHit), 0);
     assert_eq!(sink.count_metric(DxMetricKind::ShaderCompileFailed), 1);
 }
 
@@ -238,4 +239,82 @@ fn resolve_snapshots_pipeline_cache_only_when_newly_compiled() {
     let cached = StubResolver::with_cache_hit(true);
     resolve_submitted_pipelines(&inner, 0, &cached, &jobs);
     assert_eq!(cached.snapshot_persists.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn resolve_records_shader_cache_hit_for_driver_and_memory_hits() {
+    let jobs = vec![
+        make_job(
+            PipelineKind::Graphics,
+            [0x41, 0x42, 0x43, 0x44],
+            true,
+            false,
+            PrimitiveTopology::TriangleList,
+        ),
+        make_job(
+            PipelineKind::Compute,
+            [0x51, 0x52, 0x53, 0x54],
+            true,
+            false,
+            PrimitiveTopology::Undefined,
+        ),
+    ];
+
+    let inner_driver = D3D12XInner::new();
+    let sink_driver = Arc::new(RecordingTelemetrySink::new(true));
+    inner_driver.attach_runtime_telemetry(Arc::clone(&sink_driver) as Arc<dyn TelemetrySink>);
+    let driver_hit = StubResolver::with_driver_cache_hit(true);
+    resolve_submitted_pipelines(&inner_driver, 0, &driver_hit, &jobs);
+    assert_eq!(sink_driver.count_metric(DxMetricKind::ShaderCompiled), 2);
+    assert_eq!(sink_driver.count_metric(DxMetricKind::ShaderCacheHit), 2);
+    assert_eq!(driver_hit.snapshot_persists.load(Ordering::SeqCst), 1);
+
+    let inner_mem = D3D12XInner::new();
+    let sink_mem = Arc::new(RecordingTelemetrySink::new(true));
+    inner_mem.attach_runtime_telemetry(Arc::clone(&sink_mem) as Arc<dyn TelemetrySink>);
+    let mem_hit = StubResolver::with_cache_hit(true);
+    resolve_submitted_pipelines(&inner_mem, 0, &mem_hit, &jobs);
+    assert_eq!(sink_mem.count_metric(DxMetricKind::ShaderCompiled), 2);
+    assert_eq!(sink_mem.count_metric(DxMetricKind::ShaderCacheHit), 2);
+    assert_eq!(mem_hit.snapshot_persists.load(Ordering::SeqCst), 0);
+
+    let resubmitted = vec![
+        make_job(
+            PipelineKind::Graphics,
+            [0x41, 0x42, 0x43, 0x44],
+            true,
+            true,
+            PrimitiveTopology::TriangleList,
+        ),
+        make_job(
+            PipelineKind::Compute,
+            [0x51, 0x52, 0x53, 0x54],
+            true,
+            true,
+            PrimitiveTopology::Undefined,
+        ),
+    ];
+
+    let inner_resub_mem = D3D12XInner::new();
+    let sink_resub_mem = Arc::new(RecordingTelemetrySink::new(true));
+    inner_resub_mem.attach_runtime_telemetry(Arc::clone(&sink_resub_mem) as Arc<dyn TelemetrySink>);
+    let resub_mem_hit = StubResolver::with_cache_hit(true);
+    resolve_submitted_pipelines(&inner_resub_mem, 0, &resub_mem_hit, &resubmitted);
+    assert_eq!(sink_resub_mem.count_metric(DxMetricKind::ShaderCompiled), 0);
+    assert_eq!(sink_resub_mem.count_metric(DxMetricKind::ShaderCacheHit), 0);
+
+    let inner_resub_driver = D3D12XInner::new();
+    let sink_resub_driver = Arc::new(RecordingTelemetrySink::new(true));
+    inner_resub_driver
+        .attach_runtime_telemetry(Arc::clone(&sink_resub_driver) as Arc<dyn TelemetrySink>);
+    let resub_driver_hit = StubResolver::with_driver_cache_hit(true);
+    resolve_submitted_pipelines(&inner_resub_driver, 0, &resub_driver_hit, &resubmitted);
+    assert_eq!(
+        sink_resub_driver.count_metric(DxMetricKind::ShaderCompiled),
+        0
+    );
+    assert_eq!(
+        sink_resub_driver.count_metric(DxMetricKind::ShaderCacheHit),
+        0
+    );
 }

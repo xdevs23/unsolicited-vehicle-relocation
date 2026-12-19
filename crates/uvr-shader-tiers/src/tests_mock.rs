@@ -5,15 +5,15 @@ use std::num::NonZeroU64;
 use std::sync::{Arc, Condvar, Mutex};
 
 use uvr_gfx_core::{
-    Alignment, ApiVersion, BufferDesc, BufferHandle, CompiledShaderStage, DeviceKind, DeviceLimits,
-    DrawVariantKey, DriverIdentity, GfxError, GpuCapabilities, GpuFeatureFlags,
-    GpuPressureObserver, GraphicsDevice, ImageDesc, ImageHandle, InputElementSummary, MemoryBudget,
-    MemoryBudgetSnapshot, MemoryPoolStats, MemoryPressure, ObserverId, PipelineCacheIdentity,
-    PipelineHandle, PipelineLayoutDesc, PipelineLayoutHandle, PipelineLibraryHandle,
-    PipelineLibraryPart, PipelineLinkMode, PipelineRasterizerSummary, PipelineStageMask,
-    PipelineStateDescriptor, PixelFormat, QueueRole, ReclaimOutcome, RecordedGpuOp,
-    StagingUploadResult, SubgroupCapabilities, SubgroupControlFlags, SubgroupOperationFlags,
-    SubmissionTicket, Swapchain, SwapchainConfig,
+    Alignment, ApiVersion, BufferDesc, BufferHandle, CompiledShaderStage, CreatedPipeline,
+    CreatedPipelineLibrary, DeviceKind, DeviceLimits, DrawVariantKey, DriverIdentity, GfxError,
+    GpuCapabilities, GpuFeatureFlags, GpuPressureObserver, GraphicsDevice, ImageDesc, ImageHandle,
+    InputElementSummary, MemoryBudget, MemoryBudgetSnapshot, MemoryPoolStats, MemoryPressure,
+    ObserverId, PipelineCacheIdentity, PipelineHandle, PipelineLayoutDesc, PipelineLayoutHandle,
+    PipelineLibraryHandle, PipelineLibraryPart, PipelineLinkMode, PipelineRasterizerSummary,
+    PipelineStageMask, PipelineStateDescriptor, PixelFormat, QueueRole, ReclaimOutcome,
+    RecordedGpuOp, StagingUploadResult, SubgroupCapabilities, SubgroupControlFlags,
+    SubgroupOperationFlags, SubmissionTicket, Swapchain, SwapchainConfig,
 };
 
 #[derive(Default)]
@@ -42,6 +42,15 @@ pub enum MockExportBehavior {
         target_call: usize,
         open: bool,
     },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum MockCacheHitKind {
+    PreRasterLibrary,
+    FragmentShaderLibrary,
+    LinkedGraphics,
+    MonolithicGraphics,
+    Compute,
 }
 
 #[derive(Default)]
@@ -78,6 +87,7 @@ pub struct MockDeviceCounters {
     pub ticket_mode: MockTicketMode,
     pub lto_behavior: MockLtoBehavior,
     pub gate_cv: Arc<Condvar>,
+    pub driver_cache_hits: HashSet<MockCacheHitKind>,
 }
 
 impl MockDeviceCounters {
@@ -302,12 +312,12 @@ impl GraphicsDevice for MockDevice {
         &self,
         part: &PipelineLibraryPart,
         _: PipelineLayoutHandle,
-    ) -> Result<PipelineLibraryHandle, GfxError> {
+    ) -> Result<CreatedPipelineLibrary, GfxError> {
         let mut g = self
             .counters
             .lock()
             .map_err(|_| GfxError::SynchronizationPoisoned)?;
-        match part {
+        let driver_cache_hit = match part {
             PipelineLibraryPart::VertexInput {
                 input_elements,
                 vertex_strides,
@@ -316,18 +326,29 @@ impl GraphicsDevice for MockDevice {
                 g.vi_libs_created += 1;
                 g.last_vi_elements.clone_from(input_elements);
                 g.last_vi_strides.clone_from(vertex_strides);
+                false
             }
             PipelineLibraryPart::PreRasterization { rasterizer, .. } => {
                 g.pr_libs_created += 1;
                 g.last_pr_rasterizer = Some(*rasterizer);
+                g.driver_cache_hits
+                    .contains(&MockCacheHitKind::PreRasterLibrary)
             }
-            PipelineLibraryPart::FragmentShader { .. } => g.fs_libs_created += 1,
+            PipelineLibraryPart::FragmentShader { .. } => {
+                g.fs_libs_created += 1;
+                g.driver_cache_hits
+                    .contains(&MockCacheHitKind::FragmentShaderLibrary)
+            }
             PipelineLibraryPart::FragmentOutput { color_formats, .. } => {
                 g.fo_libs_created += 1;
                 g.last_fo_color_formats.clone_from(color_formats);
+                false
             }
-        }
-        Ok(PipelineLibraryHandle::new(g.alloc_nz()?))
+        };
+        Ok(CreatedPipelineLibrary {
+            handle: PipelineLibraryHandle::new(g.alloc_nz()?),
+            driver_cache_hit,
+        })
     }
     fn destroy_pipeline_library(&self, _: PipelineLibraryHandle) -> Result<(), GfxError> {
         let mut g = self
@@ -343,7 +364,7 @@ impl GraphicsDevice for MockDevice {
         libraries: &[PipelineLibraryHandle],
         _layout: PipelineLayoutHandle,
         mode: PipelineLinkMode,
-    ) -> Result<PipelineHandle, GfxError> {
+    ) -> Result<CreatedPipeline, GfxError> {
         let mut g = self
             .counters
             .lock()
@@ -373,7 +394,13 @@ impl GraphicsDevice for MockDevice {
             }
         }
         g.last_link_lib_count = libraries.len();
-        Ok(PipelineHandle::new(g.alloc_nz()?))
+        let driver_cache_hit = g
+            .driver_cache_hits
+            .contains(&MockCacheHitKind::LinkedGraphics);
+        Ok(CreatedPipeline {
+            handle: PipelineHandle::new(g.alloc_nz()?),
+            driver_cache_hit,
+        })
     }
     fn create_monolithic_graphics_pipeline(
         &self,
@@ -381,7 +408,7 @@ impl GraphicsDevice for MockDevice {
         variant: &DrawVariantKey,
         _: &[CompiledShaderStage],
         _: PipelineLayoutHandle,
-    ) -> Result<PipelineHandle, GfxError> {
+    ) -> Result<CreatedPipeline, GfxError> {
         let mut g = self
             .counters
             .lock()
@@ -389,19 +416,29 @@ impl GraphicsDevice for MockDevice {
         g.monolithic_created += 1;
         g.last_vi_elements.clone_from(&desc.input_elements);
         g.last_vi_strides.clone_from(&variant.vertex_strides);
-        Ok(PipelineHandle::new(g.alloc_nz()?))
+        let driver_cache_hit = g
+            .driver_cache_hits
+            .contains(&MockCacheHitKind::MonolithicGraphics);
+        Ok(CreatedPipeline {
+            handle: PipelineHandle::new(g.alloc_nz()?),
+            driver_cache_hit,
+        })
     }
     fn create_compute_pipeline(
         &self,
         _: &CompiledShaderStage,
         _: PipelineLayoutHandle,
-    ) -> Result<PipelineHandle, GfxError> {
+    ) -> Result<CreatedPipeline, GfxError> {
         let mut g = self
             .counters
             .lock()
             .map_err(|_| GfxError::SynchronizationPoisoned)?;
         g.compute_created += 1;
-        Ok(PipelineHandle::new(g.alloc_nz()?))
+        let driver_cache_hit = g.driver_cache_hits.contains(&MockCacheHitKind::Compute);
+        Ok(CreatedPipeline {
+            handle: PipelineHandle::new(g.alloc_nz()?),
+            driver_cache_hit,
+        })
     }
     fn destroy_pipeline(&self, _: PipelineHandle) -> Result<(), GfxError> {
         let mut g = self

@@ -234,6 +234,7 @@ impl HudOverlayProvider for LiveMonitor {
             pso_count: snap.dx.create_pso,
             resource_count: snap.dx.create_resource,
             shaders_compiled: snap.dx.shader_compiled,
+            shaders_cache_hits: snap.dx.shader_cache_hit,
             shaders_failed: snap.dx.shader_failed,
             shaders_compiling: snap.dx.shader_compiling,
             active_shader_compile,

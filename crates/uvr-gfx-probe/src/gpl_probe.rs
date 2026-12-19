@@ -252,7 +252,7 @@ fn run_graphics_gpl_probe(
     }
 
     println!(
-        "gpl_probe: gpl_active={} vi={} pr={} fs={} fo={} fast_linked={} monolithic={} cache_hits={} perm1_us={perm1_us} perm2_us={perm2_us} hit_us={hit_us}",
+        "gpl_probe: gpl_active={} vi={} pr={} fs={} fo={} fast_linked={} monolithic={} cache_hits={} driver_cache_hits={} perm1_us={perm1_us} perm2_us={perm2_us} hit_us={hit_us}",
         stats.gpl_active,
         stats.vertex_input_libraries,
         stats.pre_raster_libraries,
@@ -261,6 +261,7 @@ fn run_graphics_gpl_probe(
         stats.fast_linked_pipelines,
         stats.monolithic_pipelines,
         stats.cache_hits,
+        stats.driver_cache_hits,
     );
 
     run_tier2_probe(
@@ -357,8 +358,8 @@ fn run_compute_probe(resolver: &dyn PipelineResolver, cs_path: &Path) -> Result<
 
     let stats = resolver.stats()?;
     println!(
-        "compute_probe: compute_pipelines={} cache_hits={} compile_us={compile_us} hit_us={hit_us}",
-        stats.compute_pipelines, stats.cache_hits,
+        "compute_probe: compute_pipelines={} cache_hits={} driver_cache_hits={} compile_us={compile_us} hit_us={hit_us}",
+        stats.compute_pipelines, stats.cache_hits, stats.driver_cache_hits,
     );
     Ok(())
 }

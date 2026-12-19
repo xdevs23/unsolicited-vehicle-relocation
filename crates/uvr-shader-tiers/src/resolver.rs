@@ -13,7 +13,9 @@ use uvr_gfx_core::{
 };
 use uvr_shader_core::{LoweringTarget, ShaderStageTools};
 
-use crate::cache::{CacheInsertOutcome, PipelineCacheKind, PipelineMetadata, ResolverCache};
+use crate::cache::{
+    CacheInsertOutcome, PipelineCacheKind, PipelineMetadata, ReadyPipelineInsert, ResolverCache,
+};
 use crate::disk_cache::{
     StartupCacheData, digest_non_empty, digest_winners, load_startup_cache, persist_disk_cache,
 };
@@ -293,19 +295,23 @@ impl Tier1PipelineResolver {
         }
         match build() {
             Ok(pipeline) => {
+                let built_handle = pipeline.handle;
                 let inserted = {
                     let mut cache = self.lock_cache()?;
                     cache.insert_pipeline_ready(
                         kind,
                         pipe_key,
-                        pipeline.handle,
-                        pipeline.tier,
-                        pipeline.tier2_template,
-                        PipelineMetadata {
-                            descriptor_slot_count: pipeline.descriptor_slot_count,
-                            sampler_slot_count: pipeline.sampler_slot_count,
-                            inline_samplers: pipeline.inline_samplers,
-                            compute_workgroup_size: pipeline.compute_workgroup_size,
+                        ReadyPipelineInsert {
+                            handle: built_handle,
+                            tier: pipeline.tier,
+                            driver_cache_hit: pipeline.driver_cache_hit,
+                            tier2_template: pipeline.tier2_template,
+                            metadata: PipelineMetadata {
+                                descriptor_slot_count: pipeline.descriptor_slot_count,
+                                sampler_slot_count: pipeline.sampler_slot_count,
+                                inline_samplers: pipeline.inline_samplers,
+                                compute_workgroup_size: pipeline.compute_workgroup_size,
+                            },
                         },
                     )
                 };
@@ -321,10 +327,9 @@ impl Tier1PipelineResolver {
                         resolved,
                         tier2_job,
                     } => {
-                        if let Err(err) = self.device.destroy_pipeline(pipeline.handle) {
+                        if let Err(err) = self.device.destroy_pipeline(built_handle) {
                             eprintln!(
-                                "uvr-shader-tiers: failed destroying duplicate pipeline {}: {err}",
-                                pipeline.handle
+                                "uvr-shader-tiers: failed destroying duplicate pipeline {built_handle}: {err}"
                             );
                         }
                         self.enqueue_optional_job(tier2_job)?;

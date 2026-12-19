@@ -90,6 +90,7 @@ impl TelemetrySink for RecordingTelemetrySink {
 pub(super) struct StubResolver {
     fail_graphics: bool,
     cache_hit: bool,
+    driver_cache_hit: bool,
     pub(super) calls: AtomicUsize,
     pub(super) snapshot_persists: AtomicUsize,
     barrier: Option<Barrier>,
@@ -102,6 +103,7 @@ impl StubResolver {
         Self {
             fail_graphics,
             cache_hit: false,
+            driver_cache_hit: false,
             calls: AtomicUsize::new(0),
             snapshot_persists: AtomicUsize::new(0),
             barrier: None,
@@ -113,6 +115,13 @@ impl StubResolver {
     pub(super) fn with_cache_hit(cache_hit: bool) -> Self {
         Self {
             cache_hit,
+            ..Self::new(false)
+        }
+    }
+
+    pub(super) fn with_driver_cache_hit(driver_cache_hit: bool) -> Self {
+        Self {
+            driver_cache_hit,
             ..Self::new(false)
         }
     }
@@ -160,6 +169,7 @@ impl PipelineResolver for StubResolver {
             tier: PipelineTier::Tier1FastLinked,
             gpl_fast_linked: true,
             cache_hit: self.cache_hit,
+            driver_cache_hit: self.driver_cache_hit,
         })
     }
 
@@ -173,6 +183,7 @@ impl PipelineResolver for StubResolver {
             tier: PipelineTier::Tier1Monolithic,
             gpl_fast_linked: false,
             cache_hit: self.cache_hit,
+            driver_cache_hit: self.driver_cache_hit,
         })
     }
 

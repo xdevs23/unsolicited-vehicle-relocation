@@ -5,25 +5,24 @@ use std::sync::{Mutex, MutexGuard};
 use uvr_gfx_core::{
     CompiledShaderStage, ContentDigest, DescriptorBindingKind, DrawVariantKey, GfxError,
     GraphicsDevice, InlineSamplerBinding, PipelineErrorKind, PipelineHandle, PipelineKind,
-    PipelineLayoutDesc, PipelineLayoutHandle, PipelineLibraryHandle, PipelineLibraryPart,
-    PipelineLinkMode, PipelineStateDescriptor, PipelineTier, ShaderStage, StageBytecodeRef,
+    PipelineLayoutDesc, PipelineLayoutHandle, PipelineStateDescriptor, PipelineTier, ShaderStage,
+    StageBytecodeRef,
 };
 use uvr_shader_core::{IrModule, LoweringTarget, ShaderStageTools, VertexInputSemantic};
 
-use crate::cache::{LibraryKind, ResolverCache, Tier2BuildTemplate};
+use crate::cache::{ResolverCache, Tier2BuildTemplate};
 use crate::compile::{
     CompiledStageEntry, LiftedStageEntry, build_pipeline_layout_desc, emit_stage, lift_stage,
     resolve_vertex_inputs,
 };
+use crate::gpl_link::{GplLinkRequest, link_gpl_graphics};
 use crate::inline_samplers::assign_pipeline_inline_samplers;
-use crate::keys::{
-    emitted_stage_cache_key, fragment_output_key, fragment_shader_key, layout_cache_key,
-    pre_raster_key, stage_cache_key, vertex_input_key,
-};
+use crate::keys::{emitted_stage_cache_key, layout_cache_key, stage_cache_key};
 
 pub struct BuiltPipeline {
     pub handle: PipelineHandle,
     pub tier: PipelineTier,
+    pub driver_cache_hit: bool,
     pub tier2_template: Option<Box<Tier2BuildTemplate>>,
     pub descriptor_slot_count: u32,
     pub sampler_slot_count: u32,
@@ -52,16 +51,6 @@ pub struct PipelineBuilder<'a> {
     pub gpl_active: bool,
     pub capture_tier2_template: bool,
     pub cache: &'a Mutex<ResolverCache>,
-}
-
-struct GplLinkRequest<'a> {
-    desc: &'a PipelineStateDescriptor,
-    variant: &'a DrawVariantKey,
-    vs_digest: ContentDigest,
-    vs_stage: &'a CompiledShaderStage,
-    fs: Option<(ContentDigest, &'a CompiledShaderStage)>,
-    layout_digest: ContentDigest,
-    layout_handle: PipelineLayoutHandle,
 }
 
 fn validate_graphics_stages(
@@ -187,137 +176,6 @@ impl PipelineBuilder<'_> {
         Ok((key, handle))
     }
 
-    fn get_or_create_library(
-        &self,
-        kind: LibraryKind,
-        key: ContentDigest,
-        part: &PipelineLibraryPart,
-        layout: PipelineLayoutHandle,
-    ) -> Result<PipelineLibraryHandle, GfxError> {
-        {
-            let cache = self.lock_cache()?;
-            if let Some(handle) = cache.lookup_library(kind, key) {
-                return Ok(handle);
-            }
-        }
-        let handle = self.device.create_graphics_pipeline_library(part, layout)?;
-        let insert_res = {
-            let mut cache = self.lock_cache()?;
-            cache.insert_library(kind, key, handle)
-        };
-        match insert_res {
-            Ok(inserted) => Ok(inserted),
-            Err(existing) => {
-                if let Err(err) = self.device.destroy_pipeline_library(handle) {
-                    eprintln!(
-                        "uvr-shader-tiers: failed destroying duplicate library {handle}: {err}"
-                    );
-                }
-                Ok(existing)
-            }
-        }
-    }
-
-    fn link_gpl_graphics(
-        &self,
-        req: &GplLinkRequest<'_>,
-    ) -> Result<(PipelineHandle, [PipelineLibraryHandle; 4]), GfxError> {
-        let (color_formats, depth_format) = req.desc.effective_render_target_formats(req.variant);
-        let rasterizer = req.desc.effective_rasterizer(req.variant);
-
-        let vi_key = vertex_input_key(
-            &req.desc.input_elements,
-            &req.variant.vertex_strides,
-            req.desc.topology_class,
-            req.variant.primitive_topology,
-            req.desc.strip_cut,
-        )?;
-        let vi_part = PipelineLibraryPart::VertexInput {
-            input_elements: req.desc.input_elements.clone(),
-            vertex_strides: req.variant.vertex_strides.clone(),
-            topology_class: req.desc.topology_class,
-            primitive_topology: req.variant.primitive_topology,
-            strip_cut: req.desc.strip_cut,
-        };
-        let vi_handle = self.get_or_create_library(
-            LibraryKind::VertexInput,
-            vi_key,
-            &vi_part,
-            req.layout_handle,
-        )?;
-
-        let pr_key = pre_raster_key(
-            req.vs_digest,
-            &rasterizer,
-            req.desc.topology_class,
-            req.layout_digest,
-        );
-        let pr_part = PipelineLibraryPart::PreRasterization {
-            vertex: req.vs_stage.clone(),
-            rasterizer,
-            topology_class: req.desc.topology_class,
-        };
-        let pr_handle = self.get_or_create_library(
-            LibraryKind::PreRasterization,
-            pr_key,
-            &pr_part,
-            req.layout_handle,
-        )?;
-
-        let frag_shader_key = fragment_shader_key(
-            req.fs.map(|(digest, _)| digest),
-            &req.desc.depth_stencil,
-            depth_format,
-            req.desc.sample_count,
-            req.desc.sample_mask,
-            req.desc.blend.alpha_to_coverage_enable,
-            req.layout_digest,
-        );
-        let frag_shader_part = PipelineLibraryPart::FragmentShader {
-            fragment: req.fs.map(|(_, stage)| stage.clone()),
-            depth_stencil: req.desc.depth_stencil,
-            depth_format,
-            sample_count: req.desc.sample_count,
-            sample_mask: req.desc.sample_mask,
-            alpha_to_coverage_enable: req.desc.blend.alpha_to_coverage_enable,
-        };
-        let frag_shader_lib = self.get_or_create_library(
-            LibraryKind::FragmentShader,
-            frag_shader_key,
-            &frag_shader_part,
-            req.layout_handle,
-        )?;
-
-        let frag_output_key = fragment_output_key(
-            &color_formats,
-            depth_format,
-            &req.desc.blend,
-            req.desc.sample_count,
-            req.desc.sample_mask,
-        )?;
-        let frag_output_part = PipelineLibraryPart::FragmentOutput {
-            color_formats,
-            depth_format,
-            blend: req.desc.blend,
-            sample_count: req.desc.sample_count,
-            sample_mask: req.desc.sample_mask,
-        };
-        let frag_output_lib = self.get_or_create_library(
-            LibraryKind::FragmentOutput,
-            frag_output_key,
-            &frag_output_part,
-            req.layout_handle,
-        )?;
-
-        let libs = [vi_handle, pr_handle, frag_shader_lib, frag_output_lib];
-        let handle = self.device.link_graphics_pipeline(
-            &libs,
-            req.layout_handle,
-            PipelineLinkMode::FastLink,
-        )?;
-        Ok((handle, libs))
-    }
-
     fn compile_pipeline_stages(
         &self,
         stages: &[StageBytecodeRef<'_>],
@@ -401,11 +259,11 @@ impl PipelineBuilder<'_> {
                 layout_digest,
                 layout_handle,
             };
-            let (handle, libs) = self.link_gpl_graphics(&req)?;
+            let linked = link_gpl_graphics(self.device, self.cache, &req)?;
             let tier2_template = self.capture_tier2_template.then(|| {
                 Box::new(Tier2BuildTemplate {
                     layout: layout_handle,
-                    gpl_libraries: Some(libs),
+                    gpl_libraries: Some(linked.libraries),
                     desc: effective_desc.clone(),
                     variant: effective_variant.clone(),
                     compiled_stages: compiled_entries
@@ -415,8 +273,9 @@ impl PipelineBuilder<'_> {
                 })
             });
             return Ok(BuiltPipeline {
-                handle,
+                handle: linked.handle,
                 tier: PipelineTier::Tier1FastLinked,
+                driver_cache_hit: linked.driver_cache_hit,
                 tier2_template,
                 descriptor_slot_count,
                 sampler_slot_count,
@@ -429,15 +288,16 @@ impl PipelineBuilder<'_> {
             .into_iter()
             .map(|(_, _, entry)| entry.stage)
             .collect();
-        let handle = self.device.create_monolithic_graphics_pipeline(
+        let created = self.device.create_monolithic_graphics_pipeline(
             effective_desc,
             effective_variant,
             &compiled_stages,
             layout_handle,
         )?;
         Ok(BuiltPipeline {
-            handle,
+            handle: created.handle,
             tier: PipelineTier::Tier1Monolithic,
+            driver_cache_hit: created.driver_cache_hit,
             tier2_template: None,
             descriptor_slot_count,
             sampler_slot_count,
@@ -479,12 +339,13 @@ impl PipelineBuilder<'_> {
         let inline_samplers = assigned_inline.bindings;
         let (descriptor_slot_count, sampler_slot_count) = layout_slot_counts(&layout_desc);
         let (_, layout_handle) = self.get_or_create_layout(&layout_desc)?;
-        let handle = self
+        let created = self
             .device
             .create_compute_pipeline(&compiled.stage, layout_handle)?;
         Ok(BuiltPipeline {
-            handle,
+            handle: created.handle,
             tier: PipelineTier::Tier1Monolithic,
+            driver_cache_hit: created.driver_cache_hit,
             tier2_template: None,
             descriptor_slot_count,
             sampler_slot_count,

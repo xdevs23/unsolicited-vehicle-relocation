@@ -17,19 +17,17 @@ use uvr_runtime_core::{
 
 use crate::monitor::{LiveMonitor, MonitorConfig};
 
-static HUD_TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
+static MONITOR_TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
-struct TempSocketDir {
-    path: PathBuf,
+pub(crate) struct TempMonitorDir {
+    pub(crate) path: PathBuf,
 }
 
-impl TempSocketDir {
-    fn new(label: &str) -> Self {
-        let seq = HUD_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "uvr-monitor-hud-test-{label}-{}-{seq}",
-            process::id()
-        ));
+impl TempMonitorDir {
+    pub(crate) fn new(label: &str) -> Self {
+        let seq = MONITOR_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let path =
+            std::env::temp_dir().join(format!("uvr-monitor-test-{label}-{}-{seq}", process::id()));
         if let Err(err) = fs::create_dir_all(&path) {
             panic!("failed creating temp dir {}: {err}", path.display());
         }
@@ -37,13 +35,13 @@ impl TempSocketDir {
     }
 }
 
-impl Drop for TempSocketDir {
+impl Drop for TempMonitorDir {
     fn drop(&mut self) {
         if let Err(err) = fs::remove_dir_all(&self.path)
             && err.kind() != std::io::ErrorKind::NotFound
         {
             eprintln!(
-                "uvr-runtime hud test cleanup failed for {}: {err}",
+                "uvr-runtime monitor test cleanup failed for {}: {err}",
                 self.path.display()
             );
         }
@@ -63,7 +61,7 @@ fn wait_until(timeout: Duration, mut pred: impl FnMut() -> bool) -> bool {
 
 #[test]
 fn hud_hide_unhooks_metrics_and_socket_client_reactivates_until_disconnect() {
-    let dir = TempSocketDir::new("unhook");
+    let dir = TempMonitorDir::new("unhook");
     let sock_path = dir.path.join("monitor.sock");
     let monitor = LiveMonitor::start(MonitorConfig {
         socket_path: Some(sock_path.clone()),
@@ -153,6 +151,8 @@ fn hud_reenable_reports_shader_compile_activity_missing_apis_and_active_file() {
     assert!(monitor.metrics_enabled());
 
     monitor.record_dx_metric(DxMetricKind::ShaderCompileStart, 1);
+    monitor.record_dx_metric(DxMetricKind::ShaderCompiled, 9);
+    monitor.record_dx_metric(DxMetricKind::ShaderCacheHit, 6);
     monitor.record_dx_metric(DxMetricKind::CreatePso, 3);
     monitor.record_dx_metric(DxMetricKind::CreateResource, 12);
     monitor.record_io_file("C:\\title\\data\\world_chunk.bin", 8 * 1024 * 1024);
@@ -192,6 +192,8 @@ fn hud_reenable_reports_shader_compile_activity_missing_apis_and_active_file() {
         panic!("expected HUD snapshot when visible");
     };
     assert_eq!(snap.activity, HudActivityState::CompilingShaders);
+    assert_eq!(snap.shaders_compiled, 9);
+    assert_eq!(snap.shaders_cache_hits, 6);
     assert_eq!(snap.shaders_compiling, 1);
     assert_eq!(snap.pso_count, 3);
     assert_eq!(snap.resource_count, 12);

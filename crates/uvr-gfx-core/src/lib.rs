@@ -38,12 +38,13 @@ pub use error::{
     ProbeFailureKind,
 };
 pub use gpl::{
-    CompiledShaderStage, DescriptorBindingKind, DescriptorBindingSpec, FrameOptimizationReport,
-    FramePaceSample, ImageComponentType, ImageViewKind, InlineSamplerBinding, PipelineCacheStats,
-    PipelineHandle, PipelineLayoutDesc, PipelineLayoutHandle, PipelineLibraryHandle,
-    PipelineLibraryPart, PipelineLinkMode, PipelineResolver, PipelineResolverConfig,
-    PipelineResolverFactory, PipelineResolverFactoryConsumer, PipelineResolverFactoryConsumerSlot,
-    PipelineTier, ResolvedPipeline, StageBytecodeRef,
+    CompiledShaderStage, CreatedPipeline, CreatedPipelineLibrary, DescriptorBindingKind,
+    DescriptorBindingSpec, FrameOptimizationReport, FramePaceSample, ImageComponentType,
+    ImageViewKind, InlineSamplerBinding, PipelineCacheStats, PipelineHandle, PipelineLayoutDesc,
+    PipelineLayoutHandle, PipelineLibraryHandle, PipelineLibraryPart, PipelineLinkMode,
+    PipelineResolver, PipelineResolverConfig, PipelineResolverFactory,
+    PipelineResolverFactoryConsumer, PipelineResolverFactoryConsumerSlot, PipelineTier,
+    ResolvedPipeline, StageBytecodeRef,
 };
 pub use hud::{
     HudActivityState, HudMissingApiEntry, HudOverlayConsumer, HudOverlayConsumerSlot,
@@ -130,26 +131,26 @@ pub trait GraphicsDevice: Send + Sync {
         &self,
         part: &PipelineLibraryPart,
         layout: PipelineLayoutHandle,
-    ) -> Result<PipelineLibraryHandle, GfxError>;
+    ) -> Result<CreatedPipelineLibrary, GfxError>;
     fn destroy_pipeline_library(&self, handle: PipelineLibraryHandle) -> Result<(), GfxError>;
     fn link_graphics_pipeline(
         &self,
         libraries: &[PipelineLibraryHandle],
         layout: PipelineLayoutHandle,
         mode: PipelineLinkMode,
-    ) -> Result<PipelineHandle, GfxError>;
+    ) -> Result<CreatedPipeline, GfxError>;
     fn create_monolithic_graphics_pipeline(
         &self,
         desc: &PipelineStateDescriptor,
         variant: &DrawVariantKey,
         stages: &[CompiledShaderStage],
         layout: PipelineLayoutHandle,
-    ) -> Result<PipelineHandle, GfxError>;
+    ) -> Result<CreatedPipeline, GfxError>;
     fn create_compute_pipeline(
         &self,
         stage: &CompiledShaderStage,
         layout: PipelineLayoutHandle,
-    ) -> Result<PipelineHandle, GfxError>;
+    ) -> Result<CreatedPipeline, GfxError>;
     fn destroy_pipeline(&self, handle: PipelineHandle) -> Result<(), GfxError>;
     fn export_pipeline_cache(&self) -> Result<Vec<u8>, GfxError>;
     fn import_pipeline_cache(&self, data: &[u8]) -> Result<(), GfxError>;

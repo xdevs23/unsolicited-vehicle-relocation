@@ -35,7 +35,10 @@ pub(crate) fn format_bytes_mb(bytes: u64) -> String {
 }
 
 pub(crate) fn format_shader_row(snapshot: &HudOverlaySnapshot) -> String {
-    let mut parts = vec![format!("{} ok", snapshot.shaders_compiled)];
+    let mut parts = vec![format!(
+        "{} ok {} hit",
+        snapshot.shaders_compiled, snapshot.shaders_cache_hits
+    )];
     if snapshot.shaders_failed > 0 {
         parts.push(format!("{} err", snapshot.shaders_failed));
     }

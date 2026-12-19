@@ -2,9 +2,11 @@
 #![forbid(unsafe_code)]
 
 mod cache;
+mod cache_types;
 mod compile;
 mod disk_cache;
 mod gpl_build;
+mod gpl_link;
 mod headroom;
 mod inline_samplers;
 mod keys;
@@ -15,6 +17,8 @@ mod worker;
 mod tests;
 #[cfg(test)]
 mod tests_disk_cache;
+#[cfg(test)]
+mod tests_driver_cache_hit;
 #[cfg(test)]
 mod tests_fixtures;
 #[cfg(test)]

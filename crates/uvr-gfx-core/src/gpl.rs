@@ -76,6 +76,18 @@ impl fmt::Display for PipelineHandle {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CreatedPipeline {
+    pub handle: PipelineHandle,
+    pub driver_cache_hit: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CreatedPipelineLibrary {
+    pub handle: PipelineLibraryHandle,
+    pub driver_cache_hit: bool,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum DescriptorBindingKind {
     UniformBuffer,
@@ -217,6 +229,7 @@ pub struct PipelineCacheStats {
     pub monolithic_pipelines: u64,
     pub compute_pipelines: u64,
     pub cache_hits: u64,
+    pub driver_cache_hits: u64,
     pub tier2_promoted: u64,
     pub tier2_swapped: u64,
     pub tier2_pending: u64,
@@ -245,6 +258,7 @@ pub struct ResolvedPipeline {
     pub tier: PipelineTier,
     pub gpl_fast_linked: bool,
     pub cache_hit: bool,
+    pub driver_cache_hit: bool,
 }
 
 pub trait PipelineResolver: Send + Sync {

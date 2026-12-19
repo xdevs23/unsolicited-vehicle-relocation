@@ -3,12 +3,12 @@
 use std::sync::Arc;
 
 use uvr_gfx_core::{
-    BufferDesc, BufferHandle, CompiledShaderStage, DrawVariantKey, GfxError, GpuCapabilities,
-    GpuPressureObserver, GraphicsDevice, ImageDesc, ImageHandle, MemoryBudgetSnapshot,
-    MemoryPoolStats, ObserverId, PipelineHandle, PipelineLayoutDesc, PipelineLayoutHandle,
-    PipelineLibraryHandle, PipelineLibraryPart, PipelineLinkMode, PipelineStateDescriptor,
-    PressureCause, QueueRole, ReclaimOutcome, RecordedGpuOp, StagingUploadResult, SubmissionTicket,
-    Swapchain, SwapchainConfig,
+    BufferDesc, BufferHandle, CompiledShaderStage, CreatedPipeline, CreatedPipelineLibrary,
+    DrawVariantKey, GfxError, GpuCapabilities, GpuPressureObserver, GraphicsDevice, ImageDesc,
+    ImageHandle, MemoryBudgetSnapshot, MemoryPoolStats, ObserverId, PipelineHandle,
+    PipelineLayoutDesc, PipelineLayoutHandle, PipelineLibraryHandle, PipelineLibraryPart,
+    PipelineLinkMode, PipelineStateDescriptor, PressureCause, QueueRole, ReclaimOutcome,
+    RecordedGpuOp, StagingUploadResult, SubmissionTicket, Swapchain, SwapchainConfig,
 };
 
 use crate::allocator::AllocatorContext;
@@ -258,7 +258,7 @@ impl GraphicsDevice for VulkanDevice {
         &self,
         part: &PipelineLibraryPart,
         layout: PipelineLayoutHandle,
-    ) -> Result<PipelineLibraryHandle, GfxError> {
+    ) -> Result<CreatedPipelineLibrary, GfxError> {
         self.inner
             .pipelines()
             .create_graphics_pipeline_library(
@@ -282,7 +282,7 @@ impl GraphicsDevice for VulkanDevice {
         libraries: &[PipelineLibraryHandle],
         layout: PipelineLayoutHandle,
         mode: PipelineLinkMode,
-    ) -> Result<PipelineHandle, GfxError> {
+    ) -> Result<CreatedPipeline, GfxError> {
         self.inner
             .pipelines()
             .link_graphics_pipeline(
@@ -301,7 +301,7 @@ impl GraphicsDevice for VulkanDevice {
         variant: &DrawVariantKey,
         stages: &[CompiledShaderStage],
         layout: PipelineLayoutHandle,
-    ) -> Result<PipelineHandle, GfxError> {
+    ) -> Result<CreatedPipeline, GfxError> {
         self.inner
             .pipelines()
             .create_monolithic_graphics_pipeline(
@@ -319,7 +319,7 @@ impl GraphicsDevice for VulkanDevice {
         &self,
         stage: &CompiledShaderStage,
         layout: PipelineLayoutHandle,
-    ) -> Result<PipelineHandle, GfxError> {
+    ) -> Result<CreatedPipeline, GfxError> {
         self.inner
             .pipelines()
             .create_compute_pipeline(self.inner.raw(), self.inner.capabilities(), stage, layout)

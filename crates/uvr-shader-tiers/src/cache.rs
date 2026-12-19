@@ -3,88 +3,17 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use uvr_gfx_core::{
-    CompiledShaderStage, ContentDigest, DrawVariantKey, GfxError, GraphicsDevice,
-    InlineSamplerBinding, PipelineCacheStats, PipelineHandle, PipelineLayoutHandle,
-    PipelineLibraryHandle, PipelineStateDescriptor, PipelineTier, ResolvedPipeline,
-    SubmissionTicket,
+    ContentDigest, GfxError, GraphicsDevice, PipelineCacheStats, PipelineHandle,
+    PipelineLayoutHandle, PipelineLibraryHandle, PipelineTier, ResolvedPipeline, SubmissionTicket,
 };
 
+pub use crate::cache_types::{
+    CacheInsertOutcome, CacheLookupOutcome, LibraryKind, PipelineCacheKind, PipelineMetadata,
+    PipelineSlot, ReadyPipelineInsert, RetiredPipeline, Tier2BuildTemplate, Tier2JobState,
+};
 use crate::compile::{CompiledStageEntry, LiftedStageEntry};
 use crate::disk_cache::{StartupCacheData, WinnerRecord};
 use crate::worker::{Tier2Job, WorkerDrain};
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PipelineCacheKind {
-    Graphics,
-    Compute,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Tier2JobState {
-    Idle,
-    Queued,
-    Promoted,
-    Failed,
-}
-
-#[derive(Debug, Clone)]
-pub struct Tier2BuildTemplate {
-    pub layout: PipelineLayoutHandle,
-    pub gpl_libraries: Option<[PipelineLibraryHandle; 4]>,
-    pub desc: PipelineStateDescriptor,
-    pub variant: DrawVariantKey,
-    pub compiled_stages: Vec<CompiledShaderStage>,
-}
-
-#[derive(Debug, Clone)]
-pub enum PipelineSlot {
-    Ready {
-        handle: PipelineHandle,
-        tier: PipelineTier,
-        touch_count: u64,
-        tier2_state: Tier2JobState,
-        tier2_template: Option<Box<Tier2BuildTemplate>>,
-    },
-    Failed(GfxError),
-}
-
-pub struct CacheLookupOutcome {
-    pub result: Result<ResolvedPipeline, GfxError>,
-    pub tier2_job: Option<Box<Tier2Job>>,
-}
-
-pub enum CacheInsertOutcome {
-    Inserted {
-        resolved: ResolvedPipeline,
-        tier2_job: Option<Box<Tier2Job>>,
-    },
-    Existing {
-        resolved: ResolvedPipeline,
-        tier2_job: Option<Box<Tier2Job>>,
-    },
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LibraryKind {
-    VertexInput,
-    PreRasterization,
-    FragmentShader,
-    FragmentOutput,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PipelineMetadata {
-    pub descriptor_slot_count: u32,
-    pub sampler_slot_count: u32,
-    pub inline_samplers: Vec<InlineSamplerBinding>,
-    pub compute_workgroup_size: Option<[u32; 3]>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct RetiredPipeline {
-    pub handle: PipelineHandle,
-    pub retire_after: Option<SubmissionTicket>,
-}
 
 pub struct ResolverCache {
     pub lifted_stages: BTreeMap<ContentDigest, LiftedStageEntry>,
@@ -108,12 +37,14 @@ fn resolved_from_slot(
     handle: PipelineHandle,
     tier: PipelineTier,
     cache_hit: bool,
+    driver_cache_hit: bool,
 ) -> ResolvedPipeline {
     ResolvedPipeline {
         handle,
         tier,
         gpl_fast_linked: tier == PipelineTier::Tier1FastLinked,
         cache_hit,
+        driver_cache_hit,
     }
 }
 
@@ -254,7 +185,7 @@ impl ResolverCache {
                 ..
             } => {
                 *touch_count = touch_count.saturating_add(1);
-                let resolved = resolved_from_slot(*handle, *tier, true);
+                let resolved = resolved_from_slot(*handle, *tier, true, false);
                 self.stats.cache_hits = self.stats.cache_hits.saturating_add(1);
                 let tier2_job = maybe_take_tier2_job(
                     enable_tier2,
@@ -279,10 +210,7 @@ impl ResolverCache {
         &mut self,
         kind: PipelineCacheKind,
         key: ContentDigest,
-        handle: PipelineHandle,
-        tier: PipelineTier,
-        tier2_template: Option<Box<Tier2BuildTemplate>>,
-        metadata: PipelineMetadata,
+        insert: ReadyPipelineInsert,
     ) -> CacheInsertOutcome {
         let is_warm = kind == PipelineCacheKind::Graphics && self.warm_winners.contains_key(&key);
         let enable_tier2 = self.enable_tier2 && kind == PipelineCacheKind::Graphics;
@@ -299,7 +227,7 @@ impl ResolverCache {
             } = existing_slot
         {
             *touch_count = touch_count.saturating_add(1);
-            let resolved = resolved_from_slot(*existing_handle, *existing_tier, true);
+            let resolved = resolved_from_slot(*existing_handle, *existing_tier, true, false);
             self.stats.cache_hits = self.stats.cache_hits.saturating_add(1);
             let tier2_job = maybe_take_tier2_job(
                 enable_tier2,
@@ -315,11 +243,11 @@ impl ResolverCache {
         }
 
         let mut new_slot = PipelineSlot::Ready {
-            handle,
-            tier,
+            handle: insert.handle,
+            tier: insert.tier,
             touch_count: 1,
             tier2_state: Tier2JobState::Idle,
-            tier2_template,
+            tier2_template: insert.tier2_template,
         };
         let tier2_job = maybe_take_tier2_job(
             enable_tier2,
@@ -329,9 +257,10 @@ impl ResolverCache {
             &mut self.stats.tier2_pending,
         );
         map.extend([(key, new_slot)]);
-        self.pipeline_meta.extend([(handle, metadata)]);
+        self.pipeline_meta
+            .extend([(insert.handle, insert.metadata)]);
         match kind {
-            PipelineCacheKind::Graphics if tier == PipelineTier::Tier1FastLinked => {
+            PipelineCacheKind::Graphics if insert.tier == PipelineTier::Tier1FastLinked => {
                 self.stats.fast_linked_pipelines =
                     self.stats.fast_linked_pipelines.saturating_add(1);
             }
@@ -342,8 +271,16 @@ impl ResolverCache {
                 self.stats.compute_pipelines = self.stats.compute_pipelines.saturating_add(1);
             }
         }
+        if insert.driver_cache_hit {
+            self.stats.driver_cache_hits = self.stats.driver_cache_hits.saturating_add(1);
+        }
         CacheInsertOutcome::Inserted {
-            resolved: resolved_from_slot(handle, tier, false),
+            resolved: resolved_from_slot(
+                insert.handle,
+                insert.tier,
+                false,
+                insert.driver_cache_hit,
+            ),
             tier2_job,
         }
     }

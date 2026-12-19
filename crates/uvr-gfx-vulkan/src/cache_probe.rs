@@ -6,6 +6,7 @@ use rspirv::dr::Builder;
 use uvr_gfx_core::{GfxOperation, PipelineCacheProbe};
 
 use crate::error::VulkanError;
+use crate::pipeline_build::PipelineFeedback;
 
 enum ProbeHandle {
     ShaderModule(vk::ShaderModule),
@@ -113,11 +114,8 @@ fn try_probe_cache_hit(
         vk::PipelineCreateFlags::empty()
     };
 
-    let mut pipeline_feedback = vk::PipelineCreationFeedback::default();
-    let mut stage_feedback = [vk::PipelineCreationFeedback::default()];
-    let mut feedback_info = vk::PipelineCreationFeedbackCreateInfo::default()
-        .pipeline_creation_feedback(&mut pipeline_feedback)
-        .pipeline_stage_creation_feedbacks(&mut stage_feedback);
+    let mut feedback = PipelineFeedback::default();
+    let mut feedback_info = feedback.create_info();
 
     let mut create_info = vk::ComputePipelineCreateInfo::default()
         .flags(flags)
@@ -135,14 +133,7 @@ fn try_probe_cache_hit(
     match result {
         Ok(pipelines) => {
             destroy_pipelines(device, &pipelines);
-            let hit = use_feedback
-                && pipeline_feedback
-                    .flags
-                    .contains(vk::PipelineCreationFeedbackFlags::VALID)
-                && pipeline_feedback
-                    .flags
-                    .contains(vk::PipelineCreationFeedbackFlags::APPLICATION_PIPELINE_CACHE_HIT);
-            Ok(hit)
+            Ok(use_feedback && feedback.is_cache_hit())
         }
         Err((pipelines, vk::Result::PIPELINE_COMPILE_REQUIRED)) if fail_on_compile_required => {
             destroy_pipelines(device, &pipelines);

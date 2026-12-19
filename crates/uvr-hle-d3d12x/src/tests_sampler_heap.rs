@@ -324,6 +324,7 @@ impl PipelineResolver for SplitSlotResolver {
             tier: PipelineTier::Tier1Monolithic,
             gpl_fast_linked: false,
             cache_hit: false,
+            driver_cache_hit: false,
         })
     }
 
@@ -337,6 +338,7 @@ impl PipelineResolver for SplitSlotResolver {
             tier: PipelineTier::Tier1Monolithic,
             gpl_fast_linked: false,
             cache_hit: false,
+            driver_cache_hit: false,
         })
     }
 

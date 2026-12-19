@@ -23,6 +23,7 @@ pub enum DxMetricKind {
     UmaUpload,
     UmaUploadBytes,
     ShaderCompiled,
+    ShaderCacheHit,
     ShaderCompileFailed,
     ShaderCompileStart,
     ShaderCompileDone,

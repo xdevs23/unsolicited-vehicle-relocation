@@ -299,7 +299,12 @@ fn apply_resolved_outcomes(
             Ok(outcome) => {
                 if !outcome.cache_hit {
                     any_newly_compiled = true;
+                }
+                if !job.already_resolved {
                     inner.record_dx_metric(DxMetricKind::ShaderCompiled, 1);
+                    if outcome.cache_hit || outcome.driver_cache_hit {
+                        inner.record_dx_metric(DxMetricKind::ShaderCacheHit, 1);
+                    }
                 }
                 let descriptor_slots = resolver.pipeline_descriptor_slot_count(outcome.handle);
                 let sampler_slots = resolver.pipeline_sampler_slot_count(outcome.handle);

@@ -5,9 +5,7 @@ use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::process;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use serde::Deserialize;
@@ -18,37 +16,7 @@ use uvr_runtime_core::{
 
 use crate::monitor::{LiveMonitor, MonitorConfig};
 use crate::state::{reinit_runtime, reset_runtime};
-
-static TEMP_DIR_SEQ: AtomicU64 = AtomicU64::new(1);
-
-struct TempDirGuard {
-    path: PathBuf,
-}
-
-impl TempDirGuard {
-    fn new(label: &str) -> Self {
-        let seq = TEMP_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
-        let path =
-            std::env::temp_dir().join(format!("uvr-monitor-test-{label}-{}-{seq}", process::id()));
-        if let Err(err) = fs::create_dir_all(&path) {
-            panic!("failed creating temp test dir {}: {err}", path.display());
-        }
-        Self { path }
-    }
-}
-
-impl Drop for TempDirGuard {
-    fn drop(&mut self) {
-        if let Err(err) = fs::remove_dir_all(&self.path)
-            && err.kind() != std::io::ErrorKind::NotFound
-        {
-            eprintln!(
-                "uvr-runtime test cleanup failed for {}: {err}",
-                self.path.display()
-            );
-        }
-    }
-}
+use crate::tests_monitor_hud::TempMonitorDir;
 
 #[derive(Debug, Deserialize)]
 struct PersistedMissingFile {
@@ -71,6 +39,7 @@ struct PersistedMissingEntry {
 struct WireDxTotals {
     present: u64,
     draw_indexed: u64,
+    shader_cache_hit: u64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -199,6 +168,7 @@ fn live_monitor_accumulates_dx_io_and_recent_files_ring() {
         (DxMetricKind::UmaUpload, 41),
         (DxMetricKind::UmaUploadBytes, 4300),
         (DxMetricKind::ShaderCompiled, 47),
+        (DxMetricKind::ShaderCacheHit, 19),
     ] {
         monitor.record_dx_metric(kind, count);
     }
@@ -236,6 +206,7 @@ fn live_monitor_accumulates_dx_io_and_recent_files_ring() {
     assert_eq!(snap.dx.uma_upload, 41);
     assert_eq!(snap.dx.uma_upload_bytes, 4300);
     assert_eq!(snap.dx.shader_compiled, 47);
+    assert_eq!(snap.dx.shader_cache_hit, 19);
     assert_eq!(snap.dx_trace_dropped, 0);
 
     assert_eq!(snap.io.read_ops, 4);
@@ -260,7 +231,7 @@ fn live_monitor_accumulates_dx_io_and_recent_files_ring() {
 
 #[test]
 fn live_monitor_deduplicates_and_flushes_missing_apis_in_background_and_shutdown() {
-    let dir = TempDirGuard::new("missing");
+    let dir = TempMonitorDir::new("missing");
     let json_path = dir.path.join("logs").join("missing-apis.json");
     let monitor = start_monitor(None, Some(json_path.clone()));
 
@@ -327,7 +298,7 @@ fn live_monitor_deduplicates_and_flushes_missing_apis_in_background_and_shutdown
 
 #[test]
 fn live_monitor_socket_streams_metrics_dx_trace_missing_and_cleans_up() {
-    let dir = TempDirGuard::new("sock");
+    let dir = TempMonitorDir::new("sock");
     let sock_path = dir.path.join("monitor.sock");
     let monitor = start_socket_monitor(sock_path.clone());
     assert!(sock_path.exists());
@@ -335,6 +306,7 @@ fn live_monitor_socket_streams_metrics_dx_trace_missing_and_cleans_up() {
 
     monitor.record_dx_metric(DxMetricKind::Present, 4);
     monitor.record_dx_metric(DxMetricKind::DrawIndexed, 9);
+    monitor.record_dx_metric(DxMetricKind::ShaderCacheHit, 3);
     monitor.record_io(IoMetricKind::Read, 2, 8192);
     monitor.record_io(IoMetricKind::InflightStart, 1, 0);
     monitor.record_missing_api(MissingApiEvent {
@@ -350,6 +322,7 @@ fn live_monitor_socket_streams_metrics_dx_trace_missing_and_cleans_up() {
     assert_eq!(initial.msg_type, "metrics");
     assert_eq!(initial.dx.present, 4);
     assert_eq!(initial.dx.draw_indexed, 9);
+    assert_eq!(initial.dx.shader_cache_hit, 3);
     assert_eq!(initial.io.read_ops, 2);
     assert_eq!(initial.io.read_bytes, 8192);
     assert_eq!(initial.xcrd_inflight, 1);
@@ -404,7 +377,7 @@ fn live_monitor_socket_streams_metrics_dx_trace_missing_and_cleans_up() {
 
 #[test]
 fn live_monitor_restarts_on_same_socket_and_reinit_runtime_succeeds() {
-    let dir = TempDirGuard::new("restart");
+    let dir = TempMonitorDir::new("restart");
     let regular_file = dir.path.join("not-a-socket.txt");
     if let Err(err) = fs::write(&regular_file, b"keep-me") {
         panic!("failed creating regular file fixture: {err}");
@@ -440,7 +413,7 @@ fn live_monitor_restarts_on_same_socket_and_reinit_runtime_succeeds() {
 
 #[test]
 fn live_monitor_shutdown_completes_promptly_with_stalled_client() {
-    let dir = TempDirGuard::new("stalled");
+    let dir = TempMonitorDir::new("stalled");
     let sock_path = dir.path.join("monitor.sock");
     let monitor = start_socket_monitor(sock_path.clone());
 
@@ -475,7 +448,7 @@ fn live_monitor_shutdown_completes_promptly_with_stalled_client() {
 
 #[test]
 fn live_monitor_socket_discards_overlong_command_through_newline() {
-    let dir = TempDirGuard::new("overlong");
+    let dir = TempMonitorDir::new("overlong");
     let sock_path = dir.path.join("monitor.sock");
     let monitor = start_socket_monitor(sock_path.clone());
 

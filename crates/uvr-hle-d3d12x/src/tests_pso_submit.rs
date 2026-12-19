@@ -199,6 +199,7 @@ impl PipelineResolver for RecordingResolver {
             },
             gpl_fast_linked: !swapped,
             cache_hit: swapped,
+            driver_cache_hit: false,
         })
     }
 
@@ -212,6 +213,7 @@ impl PipelineResolver for RecordingResolver {
             tier: PipelineTier::Tier1Monolithic,
             gpl_fast_linked: false,
             cache_hit: false,
+            driver_cache_hit: false,
         })
     }
 

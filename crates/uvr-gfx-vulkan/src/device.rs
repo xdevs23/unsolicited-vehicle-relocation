@@ -307,15 +307,16 @@ fn init_subsystems(
         }
     };
 
-    let pipelines = match PipelineTable::new(raw_device, probed.format_support) {
-        Ok(table) => table,
-        Err(err) => {
-            commands.destroy(raw_device);
-            staging.destroy(raw_device, &mut allocator);
-            completion.shutdown_and_destroy();
-            return Err(err);
-        }
-    };
+    let pipelines =
+        match PipelineTable::new(raw_device, probed.format_support, probed.plan.enable_v13) {
+            Ok(table) => table,
+            Err(err) => {
+                commands.destroy(raw_device);
+                staging.destroy(raw_device, &mut allocator);
+                completion.shutdown_and_destroy();
+                return Err(err);
+            }
+        };
 
     let memory = MemorySubsystem {
         allocator,

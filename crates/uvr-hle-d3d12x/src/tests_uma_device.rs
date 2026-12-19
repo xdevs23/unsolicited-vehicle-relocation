@@ -34,6 +34,7 @@ impl PipelineResolver for StaticPipelineResolver {
             tier: PipelineTier::Tier1FastLinked,
             gpl_fast_linked: true,
             cache_hit: false,
+            driver_cache_hit: false,
         })
     }
 
@@ -50,6 +51,7 @@ impl PipelineResolver for StaticPipelineResolver {
             tier: PipelineTier::Tier1Monolithic,
             gpl_fast_linked: false,
             cache_hit: false,
+            driver_cache_hit: false,
         })
     }
 

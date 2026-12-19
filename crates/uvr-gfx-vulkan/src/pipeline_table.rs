@@ -6,10 +6,10 @@ use std::sync::{Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use ash::vk;
 use uvr_gfx_core::{
-    CompiledShaderStage, DrawVariantKey, GfxError, GfxOperation, GpuCapabilities, GpuFeatureFlags,
-    PipelineErrorKind, PipelineHandle, PipelineLayoutDesc, PipelineLayoutHandle,
-    PipelineLibraryHandle, PipelineLibraryPart, PipelineLinkMode, PipelineStateDescriptor,
-    SubmissionTicket,
+    CompiledShaderStage, CreatedPipeline, CreatedPipelineLibrary, DrawVariantKey, GfxError,
+    GfxOperation, GpuCapabilities, GpuFeatureFlags, PipelineErrorKind, PipelineHandle,
+    PipelineLayoutDesc, PipelineLayoutHandle, PipelineLibraryHandle, PipelineLibraryPart,
+    PipelineLinkMode, PipelineStateDescriptor, SubmissionTicket,
 };
 
 use self::pin::{PipelineBuildPin, PipelineTableState, pipe_err};
@@ -31,18 +31,24 @@ use crate::sync::CompletionEngine;
 
 pub struct PipelineTable {
     format_support: FormatSupport,
+    creation_feedback: bool,
     pipeline_cache: RwLock<vk::PipelineCache>,
     state: Mutex<PipelineTableState>,
 }
 
 impl PipelineTable {
-    pub fn new(device: &ash::Device, format_support: FormatSupport) -> Result<Self, VulkanError> {
+    pub fn new(
+        device: &ash::Device,
+        format_support: FormatSupport,
+        creation_feedback: bool,
+    ) -> Result<Self, VulkanError> {
         let info = vk::PipelineCacheCreateInfo::default();
         // SAFETY: `device` is a live logical device and empty `PipelineCacheCreateInfo` borrows nothing.
         let pipeline_cache = unsafe { device.create_pipeline_cache(&info, None) }
             .map_err(|err| VulkanError::driver(GfxOperation::CreatePipelineCache, err))?;
         Ok(Self {
             format_support,
+            creation_feedback,
             pipeline_cache: RwLock::new(pipeline_cache),
             state: Mutex::new(PipelineTableState::new()),
         })
@@ -176,7 +182,7 @@ impl PipelineTable {
         caps: &GpuCapabilities,
         part: &PipelineLibraryPart,
         layout_handle: PipelineLayoutHandle,
-    ) -> Result<PipelineLibraryHandle, VulkanError> {
+    ) -> Result<CreatedPipelineLibrary, VulkanError> {
         if !caps
             .features
             .contains(GpuFeatureFlags::GRAPHICS_PIPELINE_LIBRARY)
@@ -189,13 +195,14 @@ impl PipelineTable {
             return Err(pipe_err(PipelineErrorKind::DynamicRenderingUnavailable));
         }
         let pin = PipelineBuildPin::acquire(&self.state, device, layout_handle, &[])?;
-        let vk_pipeline = {
+        let raw = {
             let cache = self.read_cache()?;
             let ctx = PipelineBuildContext {
                 device,
                 cache: *cache,
                 caps,
                 format_support: self.format_support,
+                creation_feedback: self.creation_feedback,
             };
             create_raw_gpl_library(&ctx, part, pin.vk_layout())?
         };
@@ -204,16 +211,19 @@ impl PipelineTable {
             state.stores.libraries.extend([(
                 handle,
                 PipelineLibraryRecord {
-                    pipeline: vk_pipeline,
+                    pipeline: raw.pipeline,
                     active_builds: 0,
                 },
             )]);
-            Ok(handle)
+            Ok(CreatedPipelineLibrary {
+                handle,
+                driver_cache_hit: raw.driver_cache_hit,
+            })
         });
         if insert_res.is_err() {
             // SAFETY: Newly created library failed registration and is unreferenced.
             unsafe {
-                device.destroy_pipeline(vk_pipeline, None);
+                device.destroy_pipeline(raw.pipeline, None);
             }
         }
         drop(pin);
@@ -300,7 +310,7 @@ impl PipelineTable {
         libraries: &[PipelineLibraryHandle],
         layout_handle: PipelineLayoutHandle,
         mode: PipelineLinkMode,
-    ) -> Result<PipelineHandle, VulkanError> {
+    ) -> Result<CreatedPipeline, VulkanError> {
         if !caps
             .features
             .contains(GpuFeatureFlags::GRAPHICS_PIPELINE_LIBRARY)
@@ -313,7 +323,7 @@ impl PipelineTable {
             return Err(pipe_err(PipelineErrorKind::EmptyLibraryList));
         }
         let pin = PipelineBuildPin::acquire(&self.state, device, layout_handle, libraries)?;
-        let vk_pipeline = {
+        let raw = {
             let cache = self.read_cache()?;
             create_raw_linked_graphics_pipeline(
                 device,
@@ -321,9 +331,15 @@ impl PipelineTable {
                 pin.vk_libraries(),
                 pin.vk_layout(),
                 mode,
+                self.creation_feedback,
             )?
         };
-        let result = self.register_pipeline(device, vk_pipeline, layout_handle);
+        let result = self
+            .register_pipeline(device, raw.pipeline, layout_handle)
+            .map(|handle| CreatedPipeline {
+                handle,
+                driver_cache_hit: raw.driver_cache_hit,
+            });
         drop(pin);
         result
     }
@@ -336,7 +352,7 @@ impl PipelineTable {
         variant: &DrawVariantKey,
         stages: &[CompiledShaderStage],
         layout_handle: PipelineLayoutHandle,
-    ) -> Result<PipelineHandle, VulkanError> {
+    ) -> Result<CreatedPipeline, VulkanError> {
         if !caps.features.contains(GpuFeatureFlags::DYNAMIC_RENDERING) {
             return Err(pipe_err(PipelineErrorKind::DynamicRenderingUnavailable));
         }
@@ -344,17 +360,23 @@ impl PipelineTable {
             return Err(pipe_err(PipelineErrorKind::EmptyStageMask));
         }
         let pin = PipelineBuildPin::acquire(&self.state, device, layout_handle, &[])?;
-        let vk_pipeline = {
+        let raw = {
             let cache = self.read_cache()?;
             let ctx = PipelineBuildContext {
                 device,
                 cache: *cache,
                 caps,
                 format_support: self.format_support,
+                creation_feedback: self.creation_feedback,
             };
             create_raw_monolithic_graphics_pipeline(&ctx, desc, variant, stages, pin.vk_layout())?
         };
-        let result = self.register_pipeline(device, vk_pipeline, layout_handle);
+        let result = self
+            .register_pipeline(device, raw.pipeline, layout_handle)
+            .map(|handle| CreatedPipeline {
+                handle,
+                driver_cache_hit: raw.driver_cache_hit,
+            });
         drop(pin);
         result
     }
@@ -365,13 +387,25 @@ impl PipelineTable {
         caps: &GpuCapabilities,
         stage: &CompiledShaderStage,
         layout_handle: PipelineLayoutHandle,
-    ) -> Result<PipelineHandle, VulkanError> {
+    ) -> Result<CreatedPipeline, VulkanError> {
         let pin = PipelineBuildPin::acquire(&self.state, device, layout_handle, &[])?;
-        let vk_pipeline = {
+        let raw = {
             let cache = self.read_cache()?;
-            create_raw_compute_pipeline(device, *cache, caps, stage, pin.vk_layout())?
+            create_raw_compute_pipeline(
+                device,
+                *cache,
+                caps,
+                stage,
+                pin.vk_layout(),
+                self.creation_feedback,
+            )?
         };
-        let result = self.register_pipeline(device, vk_pipeline, layout_handle);
+        let result = self
+            .register_pipeline(device, raw.pipeline, layout_handle)
+            .map(|handle| CreatedPipeline {
+                handle,
+                driver_cache_hit: raw.driver_cache_hit,
+            });
         drop(pin);
         result
     }

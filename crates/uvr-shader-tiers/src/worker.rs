@@ -157,7 +157,7 @@ fn build_tier2_pipeline(
     if let Some(libs) = job.gpl_libraries {
         match device.link_graphics_pipeline(&libs, job.layout, PipelineLinkMode::LinkTimeOptimized)
         {
-            Ok(handle) => return Ok((handle, Tier2Strategy::LinkTimeOptimized)),
+            Ok(created) => return Ok((created.handle, Tier2Strategy::LinkTimeOptimized)),
             Err(err) => {
                 eprintln!(
                     "uvr-shader-tiers: LTO link failed for {}, trying monolithic fallback: {err}",
@@ -166,13 +166,13 @@ fn build_tier2_pipeline(
             }
         }
     }
-    let handle = device.create_monolithic_graphics_pipeline(
+    let created = device.create_monolithic_graphics_pipeline(
         &job.desc,
         &job.variant,
         &job.compiled_stages,
         job.layout,
     )?;
-    Ok((handle, Tier2Strategy::Monolithic))
+    Ok((created.handle, Tier2Strategy::Monolithic))
 }
 
 fn run_worker_loop(device: &Arc<dyn GraphicsDevice>, shared: &Arc<WorkerShared>) {
