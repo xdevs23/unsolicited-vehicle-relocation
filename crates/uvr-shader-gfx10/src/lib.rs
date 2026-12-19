@@ -4,6 +4,8 @@
 mod cfg;
 mod cfg_dom;
 mod cfg_graph;
+mod cfg_ladder;
+mod cfg_ladder_scope;
 mod cfg_merge;
 mod cfg_reduce;
 mod cfg_route;
@@ -42,6 +44,10 @@ mod tests_buffer_idxen;
 mod tests_cfg;
 #[cfg(test)]
 mod tests_cfg_irreducible;
+#[cfg(test)]
+mod tests_cfg_ladder;
+#[cfg(test)]
+mod tests_cfg_support;
 #[cfg(test)]
 mod tests_compute_ops;
 #[cfg(test)]

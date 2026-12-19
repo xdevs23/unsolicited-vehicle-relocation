@@ -252,3 +252,118 @@ fn validates_spirv_for_multiple_disjoint_shared_tail_regions() {
         sopp(SOPP_OP_ENDPGM, 0),
     ]);
 }
+
+#[test]
+fn validates_spirv_for_four_exit_overlapping_shared_tail_dag() {
+    lift_emit_and_validate(&[
+        sopp(SOPP_OP_CBRANCH_SCC0, 5),
+        sopp(SOPP_OP_CBRANCH_SCC1, 2),
+        sopp(SOPP_OP_CBRANCH_SCC0, 7),
+        sopp(SOPP_OP_BRANCH, 7),
+        sopp(SOPP_OP_CBRANCH_SCC0, 7),
+        sopp(SOPP_OP_BRANCH, 7),
+        sopp(SOPP_OP_CBRANCH_SCC1, 2),
+        sopp(SOPP_OP_CBRANCH_SCC0, 2),
+        sopp(SOPP_OP_BRANCH, 3),
+        sopp(SOPP_OP_CBRANCH_SCC0, 1),
+        sopp(SOPP_OP_NOP, 0),
+        sopp(SOPP_OP_NOP, 0),
+        sopp(SOPP_OP_NOP, 0),
+        sopp(SOPP_OP_ENDPGM, 0),
+    ]);
+}
+
+#[test]
+fn validates_spirv_for_nested_multi_exit_loops_and_in_loop_join_breaks() {
+    lift_emit_and_validate(&[
+        sopp(SOPP_OP_NOP, 0),
+        sopp(SOPP_OP_CBRANCH_SCC0, 6),
+        sopp(SOPP_OP_CBRANCH_SCC1, 5),
+        sopp(SOPP_OP_CBRANCH_SCC0, 5),
+        sopp(SOPP_OP_CBRANCH_SCC1, -3),
+        sopp(SOPP_OP_NOP, 0),
+        sopp(SOPP_OP_CBRANCH_SCC0, -6),
+        sopp(SOPP_OP_NOP, 0),
+        sopp(SOPP_OP_BRANCH, 1),
+        sopp(SOPP_OP_NOP, 0),
+        sopp(SOPP_OP_ENDPGM, 0),
+    ]);
+
+    lift_emit_and_validate(&[
+        sopp(SOPP_OP_NOP, 0),
+        sopp(SOPP_OP_CBRANCH_SCC0, 2),
+        sopp(SOPP_OP_CBRANCH_SCC1, 4),
+        sopp(SOPP_OP_BRANCH, 1),
+        sopp(SOPP_OP_NOP, 0),
+        sopp(SOPP_OP_NOP, 0),
+        sopp(SOPP_OP_BRANCH, -6),
+        sopp(SOPP_OP_ENDPGM, 0),
+    ]);
+
+    lift_emit_and_validate(&[
+        sopp(SOPP_OP_NOP, 0),
+        sopp(SOPP_OP_CBRANCH_SCC0, 7),
+        sopp(SOPP_OP_CBRANCH_SCC1, 2),
+        sopp(SOPP_OP_CBRANCH_SCC0, 5),
+        sopp(SOPP_OP_BRANCH, 1),
+        sopp(SOPP_OP_CBRANCH_SCC0, 3),
+        sopp(SOPP_OP_NOP, 0),
+        sopp(SOPP_OP_BRANCH, 0),
+        sopp(SOPP_OP_CBRANCH_SCC1, -8),
+        sopp(SOPP_OP_ENDPGM, 0),
+    ]);
+
+    lift_emit_and_validate(&[
+        sopp(SOPP_OP_NOP, 0),
+        sopp(SOPP_OP_CBRANCH_SCC0, 6),
+        sopp(SOPP_OP_CBRANCH_SCC1, 2),
+        sopp(SOPP_OP_CBRANCH_SCC0, 1),
+        sopp(SOPP_OP_BRANCH, 3),
+        sopp(SOPP_OP_NOP, 0),
+        sopp(SOPP_OP_BRANCH, 0),
+        sopp(SOPP_OP_CBRANCH_SCC1, -7),
+        sopp(SOPP_OP_ENDPGM, 0),
+    ]);
+
+    lift_emit_and_validate(&[
+        sopp(SOPP_OP_NOP, 0),
+        sopp(SOPP_OP_CBRANCH_SCC0, 8),
+        sopp(SOPP_OP_CBRANCH_SCC1, 1),
+        sopp(SOPP_OP_BRANCH, 4),
+        sopp(SOPP_OP_CBRANCH_SCC0, 5),
+        sopp(SOPP_OP_CBRANCH_SCC1, -2),
+        sopp(SOPP_OP_NOP, 0),
+        sopp(SOPP_OP_BRANCH, 0),
+        sopp(SOPP_OP_NOP, 0),
+        sopp(SOPP_OP_BRANCH, -9),
+        sopp(SOPP_OP_ENDPGM, 0),
+    ]);
+}
+
+#[test]
+fn validates_spirv_for_200_cascading_shared_tail_stages() {
+    let stages = 200i16;
+    let stage_words = 5i16;
+    let end_pc = stages * stage_words;
+    let Ok(capacity) = usize::try_from(end_pc + 1) else {
+        panic!("cascading stage word count must fit in usize");
+    };
+    let mut words = Vec::with_capacity(capacity);
+    for stage in 0..stages {
+        let base = stage * stage_words;
+        let next_join = base + stage_words;
+        let skip_target = if stage + 2 <= stages {
+            base + 2 * stage_words
+        } else {
+            end_pc
+        };
+        let off = |pc: i16, target: i16| target - pc - 1;
+        words.push(sopp(SOPP_OP_CBRANCH_SCC0, off(base, base + 3)));
+        words.push(sopp(SOPP_OP_CBRANCH_SCC1, off(base + 1, skip_target)));
+        words.push(sopp(SOPP_OP_BRANCH, off(base + 2, next_join)));
+        words.push(sopp(SOPP_OP_CBRANCH_SCC1, off(base + 3, end_pc)));
+        words.push(sopp(SOPP_OP_BRANCH, off(base + 4, next_join)));
+    }
+    words.push(sopp(SOPP_OP_ENDPGM, 0));
+    lift_emit_and_validate(&words);
+}

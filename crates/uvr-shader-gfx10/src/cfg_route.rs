@@ -42,6 +42,76 @@ fn push_route_trampoline(
     Ok(tramp_id)
 }
 
+fn dest_writes_route(blocks: &[CfgBlock], dest: BlockId, slot: u32, value: u32) -> bool {
+    usize::try_from(dest.0)
+        .ok()
+        .and_then(|idx| blocks.get(idx))
+        .is_some_and(|block| block.cfg_route_write == Some((slot, value)))
+}
+
+pub(crate) fn redirect_block_routed_edges(
+    blocks: &mut Vec<CfgBlock>,
+    u: usize,
+    mut resolve: impl FnMut(BlockId) -> Result<Option<(BlockId, u32, u32)>, ShaderError>,
+) -> Result<bool, ShaderError> {
+    let mut changed = false;
+    match blocks[u].terminator {
+        CfgTerminator::Branch { target } => {
+            if let Some((dest, slot, value)) = resolve(target)? {
+                let new_target = if dest_writes_route(blocks, dest, slot, value) {
+                    dest
+                } else if blocks[u].cfg_route_write.is_none() {
+                    blocks[u].cfg_route_write = Some((slot, value));
+                    dest
+                } else {
+                    push_route_trampoline(blocks, dest, slot, value)?
+                };
+                blocks[u].terminator = CfgTerminator::Branch { target: new_target };
+                changed = true;
+            }
+        }
+        CfgTerminator::CondBranch {
+            cond,
+            true_target,
+            false_target,
+            merge_block,
+        } => {
+            let new_true = if let Some((dest, slot, value)) = resolve(true_target)? {
+                changed = true;
+                if dest_writes_route(blocks, dest, slot, value) {
+                    dest
+                } else {
+                    push_route_trampoline(blocks, dest, slot, value)?
+                }
+            } else {
+                true_target
+            };
+            let new_false = if false_target == true_target {
+                new_true
+            } else if let Some((dest, slot, value)) = resolve(false_target)? {
+                changed = true;
+                if dest_writes_route(blocks, dest, slot, value) {
+                    dest
+                } else {
+                    push_route_trampoline(blocks, dest, slot, value)?
+                }
+            } else {
+                false_target
+            };
+            if changed {
+                blocks[u].terminator = CfgTerminator::CondBranch {
+                    cond,
+                    true_target: new_true,
+                    false_target: new_false,
+                    merge_block,
+                };
+            }
+        }
+        CfgTerminator::Endpgm | CfgTerminator::Unreachable => {}
+    }
+    Ok(changed)
+}
+
 pub(crate) fn emit_route_dispatch_and_trampolines(
     blocks: &mut Vec<CfgBlock>,
     source_nodes: &[usize],
@@ -90,48 +160,14 @@ pub(crate) fn emit_route_dispatch_and_trampolines(
         target_to_val.extend([(target_id, val)]);
     }
 
+    let mut redirected_any = false;
     for &u in source_nodes {
-        match blocks[u].terminator {
-            CfgTerminator::Branch { target } => {
-                if let Some(&val) = target_to_val.get(&target) {
-                    if blocks[u].cfg_route_write.is_none() {
-                        blocks[u].cfg_route_write = Some((slot, val));
-                        blocks[u].terminator = CfgTerminator::Branch {
-                            target: dispatch_entry,
-                        };
-                    } else {
-                        let tramp = push_route_trampoline(blocks, dispatch_entry, slot, val)?;
-                        blocks[u].terminator = CfgTerminator::Branch { target: tramp };
-                    }
-                }
-            }
-            CfgTerminator::CondBranch {
-                cond,
-                true_target,
-                false_target,
-                merge_block,
-            } => {
-                let new_true = if let Some(&val) = target_to_val.get(&true_target) {
-                    push_route_trampoline(blocks, dispatch_entry, slot, val)?
-                } else {
-                    true_target
-                };
-                let new_false = if false_target == true_target {
-                    new_true
-                } else if let Some(&val) = target_to_val.get(&false_target) {
-                    push_route_trampoline(blocks, dispatch_entry, slot, val)?
-                } else {
-                    false_target
-                };
-                blocks[u].terminator = CfgTerminator::CondBranch {
-                    cond,
-                    true_target: new_true,
-                    false_target: new_false,
-                    merge_block,
-                };
-            }
-            CfgTerminator::Endpgm | CfgTerminator::Unreachable => {}
-        }
+        redirected_any |= redirect_block_routed_edges(blocks, u, |target| {
+            Ok(target_to_val
+                .get(&target)
+                .map(|&val| (dispatch_entry, slot, val)))
+        })?;
     }
+    debug_assert!(redirected_any || source_nodes.is_empty());
     Ok(())
 }

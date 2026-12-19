@@ -6,12 +6,12 @@ use uvr_shader_core::{BlockId, DecodeErrorKind, IrErrorKind, ShaderError};
 
 use crate::cfg_dom::{compute_dominators, compute_post_dominators, verify_reducible};
 use crate::cfg_graph::compute_rpo_from_succs;
+use crate::cfg_ladder::structurize_with_guard_ladders;
 use crate::cfg_merge::{
-    annotate_loops_and_selections, dispatch_unmergeable_loop_exits, normalize_loop_latches,
-    split_selection_loop_headers,
+    annotate_loops_and_selections, normalize_loop_latches, split_selection_loop_headers,
 };
 use crate::cfg_reduce::dispatch_cycle_entries;
-use crate::cfg_struct::{rebuild_edges, reindex_blocks_rpo, structurize_shared_tails};
+use crate::cfg_struct::{rebuild_edges, reindex_blocks_rpo};
 use crate::decoder::{DecodedProgram, Gfx10InstKind};
 use crate::opcodes::{
     SOPP_OP_BRANCH, SOPP_OP_CBRANCH_EXECNZ, SOPP_OP_CBRANCH_EXECZ, SOPP_OP_CBRANCH_SCC0,
@@ -387,32 +387,13 @@ pub fn build_cfg(program: &DecodedProgram) -> Result<ControlFlowGraph, ShaderErr
         &mut next_route_slot,
     )?;
 
-    let mut post_dom = compute_post_dominators(blocks.len(), &succs_idx)?;
-    let edge_count: usize = succs_idx.iter().map(Vec::len).sum();
-    let max_rounds = blocks.len().saturating_add(edge_count).max(1);
-    let mut converged = false;
-    for _ in 0..max_rounds {
-        let exits_routed = dispatch_unmergeable_loop_exits(
-            &mut blocks,
-            &preds_idx,
-            &succs_idx,
-            &idom,
-            &post_dom,
-            &mut next_route_slot,
-        )?;
-        if !exits_routed
-            && !structurize_shared_tails(
-                &mut blocks,
-                &preds_idx,
-                &succs_idx,
-                &idom,
-                &post_dom,
-                &mut next_route_slot,
-            )?
-        {
-            converged = true;
-            break;
-        }
+    if structurize_with_guard_ladders(
+        &mut blocks,
+        &preds_idx,
+        &succs_idx,
+        &idom,
+        &mut next_route_slot,
+    )? {
         reindex_and_analyze(&mut blocks, &mut preds_idx, &mut succs_idx, &mut idom)?;
         reduce_and_normalize_latches(
             &mut blocks,
@@ -421,14 +402,9 @@ pub fn build_cfg(program: &DecodedProgram) -> Result<ControlFlowGraph, ShaderErr
             &mut idom,
             &mut next_route_slot,
         )?;
-        post_dom = compute_post_dominators(blocks.len(), &succs_idx)?;
     }
-    if !converged {
-        return Err(ShaderError::InvalidIr {
-            block: BlockId(0),
-            reason: IrErrorKind::IrreducibleControlFlow,
-        });
-    }
+
+    let mut post_dom = compute_post_dominators(blocks.len(), &succs_idx)?;
 
     if split_selection_loop_headers(&mut blocks, &preds_idx, &succs_idx, &idom, &post_dom)? {
         reindex_and_analyze(&mut blocks, &mut preds_idx, &mut succs_idx, &mut idom)?;

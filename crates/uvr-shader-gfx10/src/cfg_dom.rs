@@ -119,20 +119,25 @@ impl DomTree {
         self.tin[dominator] <= self.tin[node] && self.tout[node] <= self.tout[dominator]
     }
 
+    #[must_use]
+    pub(crate) fn is_forward_join(&self, node: usize, preds: &[usize]) -> bool {
+        preds.iter().filter(|&&p| !self.dominates(node, p)).count() >= 2
+    }
+
     pub fn for_each_dominated_excluding(
         &self,
         header: usize,
-        excluded: usize,
+        excluded: Option<usize>,
         mut visit: impl FnMut(usize),
     ) {
         let mut stack = vec![header];
         while let Some(u) = stack.pop() {
-            if u == excluded {
+            if Some(u) == excluded {
                 continue;
             }
             visit(u);
             for &child in &self.children[u] {
-                if child != excluded {
+                if Some(child) != excluded {
                     stack.push(child);
                 }
             }
