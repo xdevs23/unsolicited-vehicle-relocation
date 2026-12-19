@@ -291,12 +291,12 @@ fn unifies_read_write_uav_image_load_and_store_as_single_storage_texture() {
     let module = lift_program(ShaderStage::Compute, bytecode, Vec::new());
     assert_eq!(
         module.bindings,
-        vec![ResourceBinding {
-            set: 3,
-            binding: 0,
-            kind: ResourceKind::StorageTexture,
-            count: BindingCount::Fixed(1),
-        }]
+        vec![ResourceBinding::new(
+            3,
+            0,
+            ResourceKind::StorageTexture,
+            BindingCount::Fixed(1),
+        )]
     );
 }
 

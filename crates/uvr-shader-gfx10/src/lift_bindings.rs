@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use uvr_shader_core::{BindingCount, IrBlock, IrOp, ResourceBinding, ResourceKind};
+use uvr_shader_core::{BindingCount, IrBlock, IrOp, ResourceBinding, ResourceKind, SamplerDesc};
 
 #[derive(Default)]
 struct UsedBindings {
@@ -66,7 +66,11 @@ fn collect_used_bindings(blocks: &[IrBlock]) -> UsedBindings {
     usage
 }
 
-fn explicit_bindings_valid(explicit: &[ResourceBinding], usage: &UsedBindings) -> bool {
+fn explicit_bindings_valid(
+    explicit: &[ResourceBinding],
+    usage: &UsedBindings,
+    inline_samplers: &BTreeMap<u32, SamplerDesc>,
+) -> bool {
     let mut seen: BTreeMap<(u32, u32), (ResourceKind, BindingCount)> = BTreeMap::new();
     for binding in explicit {
         let key = (binding.set, binding.binding);
@@ -136,62 +140,104 @@ fn explicit_bindings_valid(explicit: &[ResourceBinding], usage: &UsedBindings) -
     }
 
     usage.samplers.iter().all(|&idx| {
-        explicit
-            .iter()
-            .any(|b| b.binding == idx && b.kind == ResourceKind::Sampler)
+        if inline_samplers.contains_key(&idx) {
+            let shadowed_non_set2 = explicit
+                .iter()
+                .any(|b| b.binding == idx && b.set != 2 && b.kind.is_sampler());
+            let set2_conflict = explicit
+                .iter()
+                .any(|b| b.set == 2 && b.binding == idx && !b.kind.is_sampler());
+            !shadowed_non_set2 && !set2_conflict
+        } else {
+            explicit
+                .iter()
+                .any(|b| b.binding == idx && b.kind == ResourceKind::Sampler)
+        }
     })
 }
 
 pub fn reconcile_bindings(
     explicit: &[ResourceBinding],
     blocks: &[IrBlock],
+    inline_samplers: &BTreeMap<u32, SamplerDesc>,
 ) -> Vec<ResourceBinding> {
     let usage = collect_used_bindings(blocks);
-    if explicit_bindings_valid(explicit, &usage) {
-        return explicit.to_vec();
+    if explicit_bindings_valid(explicit, &usage, inline_samplers) {
+        let mut attached_inline = BTreeSet::new();
+        let mut reconciled: Vec<ResourceBinding> = explicit
+            .iter()
+            .copied()
+            .map(|mut binding| {
+                if binding.set == 2
+                    && binding.kind.is_sampler()
+                    && let Some(&desc) = inline_samplers.get(&binding.binding)
+                {
+                    binding.kind = ResourceKind::InlineSampler(desc);
+                    attached_inline.extend([binding.binding]);
+                }
+                binding
+            })
+            .collect();
+        for (&slot, &desc) in inline_samplers {
+            if usage.samplers.contains(&slot) && !attached_inline.contains(&slot) {
+                reconciled.push(ResourceBinding::new(
+                    2,
+                    slot,
+                    ResourceKind::InlineSampler(desc),
+                    BindingCount::Fixed(1),
+                ));
+            }
+        }
+        return reconciled;
     }
 
     let mut bindings = Vec::new();
     for &binding in usage.read_buffers.union(&usage.write_buffers) {
-        bindings.push(ResourceBinding {
-            set: 0,
+        bindings.push(ResourceBinding::new(
+            0,
             binding,
-            kind: ResourceKind::StorageBuffer,
-            count: BindingCount::Fixed(1),
-        });
+            ResourceKind::StorageBuffer,
+            BindingCount::Fixed(1),
+        ));
     }
     for &binding in usage.sampled_textures.union(&usage.loaded_textures) {
         if !usage.sampled_textures.contains(&binding) && usage.storage_textures.contains(&binding) {
             continue;
         }
-        bindings.push(ResourceBinding {
-            set: 1,
+        bindings.push(ResourceBinding::new(
+            1,
             binding,
-            kind: ResourceKind::SampledTexture,
-            count: BindingCount::Fixed(1),
-        });
+            ResourceKind::SampledTexture,
+            BindingCount::Fixed(1),
+        ));
     }
     for &binding in &usage.samplers {
-        bindings.push(ResourceBinding {
-            set: 2,
+        let kind = inline_samplers
+            .get(&binding)
+            .copied()
+            .map_or(ResourceKind::Sampler, ResourceKind::InlineSampler);
+        bindings.push(ResourceBinding::new(
+            2,
             binding,
-            kind: ResourceKind::Sampler,
-            count: BindingCount::Fixed(1),
-        });
+            kind,
+            BindingCount::Fixed(1),
+        ));
     }
     for &binding in &usage.storage_textures {
-        bindings.push(ResourceBinding {
-            set: 3,
+        bindings.push(ResourceBinding::new(
+            3,
             binding,
-            kind: ResourceKind::StorageTexture,
-            count: BindingCount::Fixed(1),
-        });
+            ResourceKind::StorageTexture,
+            BindingCount::Fixed(1),
+        ));
     }
     bindings
 }
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
     use uvr_shader_core::{
         BindingCount, BlockId, ImageDim, ImageSampleLod, IrBlock, IrInst, IrOp, IrType,
         ResourceBinding, ResourceKind, ScalarType, ValueId,
@@ -200,12 +246,7 @@ mod tests {
     use super::reconcile_bindings;
 
     fn fixed_binding(set: u32, binding: u32, kind: ResourceKind) -> ResourceBinding {
-        ResourceBinding {
-            set,
-            binding,
-            kind,
-            count: BindingCount::Fixed(1),
-        }
+        ResourceBinding::new(set, binding, kind, BindingCount::Fixed(1))
     }
 
     fn inst(result: Option<u32>, result_type: IrType, op: IrOp) -> IrInst {
@@ -259,7 +300,10 @@ mod tests {
             ],
         }];
 
-        assert_eq!(reconcile_bindings(&explicit, &blocks), explicit);
+        assert_eq!(
+            reconcile_bindings(&explicit, &blocks, &BTreeMap::new()),
+            explicit
+        );
     }
 
     #[test]
@@ -346,8 +390,11 @@ mod tests {
             fixed_binding(3, 5, ResourceKind::StorageTexture),
         ];
 
-        assert_eq!(reconcile_bindings(&colliding, &blocks), expected);
-        assert_eq!(reconcile_bindings(&[], &blocks), expected);
+        assert_eq!(
+            reconcile_bindings(&colliding, &blocks, &BTreeMap::new()),
+            expected
+        );
+        assert_eq!(reconcile_bindings(&[], &blocks, &BTreeMap::new()), expected);
     }
 
     #[test]
@@ -376,7 +423,7 @@ mod tests {
         }];
 
         assert_eq!(
-            reconcile_bindings(&readonly_explicit, &blocks),
+            reconcile_bindings(&readonly_explicit, &blocks, &BTreeMap::new()),
             vec![fixed_binding(0, 0, ResourceKind::StorageBuffer)]
         );
     }
@@ -429,7 +476,7 @@ mod tests {
         }];
 
         assert_eq!(
-            reconcile_bindings(&storage_only, &blocks),
+            reconcile_bindings(&storage_only, &blocks, &BTreeMap::new()),
             vec![
                 fixed_binding(1, 0, ResourceKind::SampledTexture),
                 fixed_binding(2, 1, ResourceKind::Sampler),

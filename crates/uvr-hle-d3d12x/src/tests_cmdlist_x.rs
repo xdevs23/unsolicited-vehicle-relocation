@@ -9,10 +9,11 @@ use std::sync::{Arc, Mutex};
 use uvr_bridge_abi::{ComInterfaceId, clear_com_vtables};
 use uvr_gfx_core::{
     BarrierStage, DispatchOp, DrawVariantKey, FrameOptimizationReport, FramePaceSample, GfxError,
-    GraphicsBackendConsumer, GraphicsDevice, MemoryBarrierOp, PipelineCacheStats, PipelineHandle,
-    PipelineResolver, PipelineResolverConfig, PipelineResolverFactory,
-    PipelineResolverFactoryConsumer, PipelineStateDescriptor, PipelineTier,
-    PresentSurfaceProviderConsumer, RecordedGpuOp, ResolvedPipeline, StageBytecodeRef,
+    GraphicsBackendConsumer, GraphicsDevice, InlineSamplerBinding, MemoryBarrierOp,
+    PipelineCacheStats, PipelineHandle, PipelineResolver, PipelineResolverConfig,
+    PipelineResolverFactory, PipelineResolverFactoryConsumer, PipelineStateDescriptor,
+    PipelineTier, PresentSurfaceProviderConsumer, RecordedGpuOp, ResolvedPipeline,
+    StageBytecodeRef,
 };
 use uvr_runtime_core::{
     ApiStatus, ComCallOutcome, ComCallbackRequest, ComDispatcher, ComInvokeContext,
@@ -92,6 +93,10 @@ impl PipelineResolver for ComputeWorkgroupResolver {
     }
 
     fn pipeline_sampler_slot_count(&self, _: PipelineHandle) -> Option<u32> {
+        None
+    }
+
+    fn pipeline_inline_samplers(&self, _: PipelineHandle) -> Option<Vec<InlineSamplerBinding>> {
         None
     }
 

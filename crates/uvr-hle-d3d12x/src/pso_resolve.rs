@@ -6,9 +6,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
 use uvr_gfx_core::{
-    ContentDigest, DrawSequence, DrawVariantKey, GfxError, PipelineErrorKind, PipelineHandle,
-    PipelineKind, PipelineResolver, PipelineStateDescriptor, ResolvedPipeline, ShaderStage,
-    StageBytecodeRef,
+    ContentDigest, DrawSequence, DrawVariantKey, GfxError, InlineSamplerBinding, PipelineErrorKind,
+    PipelineHandle, PipelineKind, PipelineResolver, PipelineStateDescriptor, ResolvedPipeline,
+    ShaderStage, StageBytecodeRef,
 };
 use uvr_runtime_core::{DxMetricKind, ShaderCompileActivity, ShaderCompileKind};
 
@@ -203,6 +203,7 @@ struct ResolvedPipelineEntry {
     handle: PipelineHandle,
     descriptor_slots: Option<u32>,
     sampler_slots: Option<u32>,
+    inline_samplers: Option<Vec<InlineSamplerBinding>>,
     workgroup_size: Option<[u32; 3]>,
 }
 
@@ -302,12 +303,14 @@ fn apply_resolved_outcomes(
                 }
                 let descriptor_slots = resolver.pipeline_descriptor_slot_count(outcome.handle);
                 let sampler_slots = resolver.pipeline_sampler_slot_count(outcome.handle);
+                let inline_samplers = resolver.pipeline_inline_samplers(outcome.handle);
                 let workgroup_size = resolver.compute_workgroup_size(outcome.handle);
                 newly_resolved.push(ResolvedPipelineEntry {
                     key: (job.descriptor.pipeline_digest, job.variant.clone()),
                     handle: outcome.handle,
                     descriptor_slots,
                     sampler_slots,
+                    inline_samplers,
                     workgroup_size,
                 });
             }
@@ -340,6 +343,12 @@ fn apply_resolved_outcomes(
             if let Some(sampler_slots) = entry.sampler_slots {
                 dev.pipeline_sampler_slots
                     .extend([(entry.handle, sampler_slots)]);
+            }
+            if let Some(inline_samplers) = entry.inline_samplers
+                && !inline_samplers.is_empty()
+            {
+                dev.pipeline_inline_samplers
+                    .extend([(entry.handle, inline_samplers)]);
             }
             if let Some(local_size) = entry.workgroup_size {
                 dev.pipeline_workgroup_sizes

@@ -4,7 +4,8 @@ use rspirv::dr::Operand;
 use spirv::{Capability, Dim, Op};
 use uvr_shader_core::{
     BlockId, ImageConstOffset, ImageDim, ImageOffset, ImageSampleLod, IrBlock, IrInst, IrModule,
-    IrOp, IrType, ResourceBinding, ResourceKind, ScalarType, ShaderStage, ValueId, WaveSize,
+    IrOp, IrType, ResourceBinding, ResourceKind, SamplerAddressMode, SamplerBorderColor,
+    SamplerDesc, SamplerFilter, ScalarType, ShaderStage, ValueId, WaveSize,
 };
 
 use crate::tests::{
@@ -397,4 +398,81 @@ fn emits_valid_image_query_size_for_all_eight_dims_sampled_and_storage() {
             .count(),
         4
     );
+}
+
+#[test]
+fn emits_valid_spirv_for_inline_sampler_alongside_dynamic_sampler() {
+    let inline_desc = SamplerDesc {
+        mag_filter: SamplerFilter::Linear,
+        min_filter: SamplerFilter::Linear,
+        mipmap_mode: SamplerFilter::Nearest,
+        address_u: SamplerAddressMode::ClampToEdge,
+        address_v: SamplerAddressMode::ClampToEdge,
+        address_w: SamplerAddressMode::ClampToEdge,
+        mip_lod_bias_bits: 0.0f32.to_bits(),
+        anisotropy_enable: false,
+        max_anisotropy: 1,
+        compare_op: None,
+        min_lod_bits: 0.0f32.to_bits(),
+        max_lod_bits: 12.0f32.to_bits(),
+        border_color: SamplerBorderColor::TransparentBlack,
+    };
+    let f32_t = IrType::Scalar(ScalarType::F32);
+    let vec2_f32 = vec_ty(2, ScalarType::F32);
+    let vec4_f32 = vec_ty(4, ScalarType::F32);
+    let module = single_block_module(
+        ShaderStage::Fragment,
+        WaveSize::Wave32,
+        vec![
+            fixed_binding(1, 0, ResourceKind::SampledTexture),
+            fixed_binding(2, 0, ResourceKind::Sampler),
+            fixed_binding(2, 1, ResourceKind::InlineSampler(inline_desc)),
+        ],
+        vec![
+            val(0, f32_t, IrOp::Const { bits: 0 }),
+            val(
+                1,
+                vec2_f32,
+                IrOp::Construct {
+                    elements: vec![ValueId(0), ValueId(0)],
+                },
+            ),
+            val(
+                2,
+                vec4_f32,
+                IrOp::ImageSample {
+                    texture_binding: 0,
+                    sampler_binding: 0,
+                    dim: ImageDim::D2,
+                    coords: ValueId(1),
+                    lod: ImageSampleLod::Implicit,
+                    dref: None,
+                    const_offset: None,
+                },
+            ),
+            val(
+                3,
+                vec4_f32,
+                IrOp::ImageSample {
+                    texture_binding: 0,
+                    sampler_binding: 1,
+                    dim: ImageDim::D2,
+                    coords: ValueId(1),
+                    lod: ImageSampleLod::Implicit,
+                    dref: None,
+                    const_offset: None,
+                },
+            ),
+            void_op(IrOp::StoreOutput {
+                location: 0,
+                value: ValueId(3),
+                predicate: None,
+            }),
+            void_op(IrOp::Return),
+        ],
+    );
+    let Ok(bin) = emit_via_registry(&module, &target_wave32_max()) else {
+        panic!("fragment shader with dynamic and inline samplers must emit");
+    };
+    validate_spirv(&bin.words);
 }

@@ -134,12 +134,7 @@ fn read_bindings(
         let raw_count = read_u32(data, entry_off + 12, base_offset)?;
         let binding_count =
             parse_binding_count(raw_count, base_offset.saturating_add(entry_off + 12))?;
-        bindings.push(ResourceBinding {
-            set,
-            binding,
-            kind,
-            count: binding_count,
-        });
+        bindings.push(ResourceBinding::new(set, binding, kind, binding_count));
     }
     Ok(bindings)
 }

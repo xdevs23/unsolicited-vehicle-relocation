@@ -218,12 +218,12 @@ fn decodes_standalone_xdat_and_computes_deterministic_blake3_digest() {
     );
     assert_eq!(
         parsed.bindings,
-        vec![ResourceBinding {
-            set: 0,
-            binding: 0,
-            kind: ResourceKind::SampledTexture,
-            count: BindingCount::Fixed(1),
-        }]
+        vec![ResourceBinding::new(
+            0,
+            0,
+            ResourceKind::SampledTexture,
+            BindingCount::Fixed(1),
+        )]
     );
     assert_eq!(parsed.content_digest, *blake3::hash(&blob).as_bytes());
 }
@@ -262,32 +262,17 @@ fn decodes_dxbc_with_xdat_and_rts0_filtering_root_constants_and_unbounded() {
     assert_eq!(
         parsed.bindings,
         vec![
-            ResourceBinding {
-                set: 0,
-                binding: 0,
-                kind: ResourceKind::UniformBuffer,
-                count: BindingCount::Fixed(1),
-            },
-            ResourceBinding {
-                set: 0,
-                binding: 5,
-                kind: ResourceKind::RootConstants {
+            ResourceBinding::new(0, 0, ResourceKind::UniformBuffer, BindingCount::Fixed(1)),
+            ResourceBinding::new(
+                0,
+                5,
+                ResourceKind::RootConstants {
                     num_32bit_values: 16,
                 },
-                count: BindingCount::Fixed(1),
-            },
-            ResourceBinding {
-                set: 1,
-                binding: 3,
-                kind: ResourceKind::SampledTexture,
-                count: BindingCount::Unbounded,
-            },
-            ResourceBinding {
-                set: 2,
-                binding: 4,
-                kind: ResourceKind::Sampler,
-                count: BindingCount::Fixed(1),
-            },
+                BindingCount::Fixed(1),
+            ),
+            ResourceBinding::new(1, 3, ResourceKind::SampledTexture, BindingCount::Unbounded),
+            ResourceBinding::new(2, 4, ResourceKind::Sampler, BindingCount::Fixed(1)),
         ]
     );
     assert_eq!(parsed.content_digest, *blake3::hash(&dxbc).as_bytes());

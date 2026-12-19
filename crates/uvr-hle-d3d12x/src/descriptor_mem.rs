@@ -4,13 +4,13 @@ use std::collections::HashMap;
 use std::mem::size_of;
 
 use uvr_gfx_core::{ComponentSwizzle, ImageViewSpec, PixelFormat, SamplerDesc};
+use uvr_gfx10_desc::{decode_gfx10_sampler_descriptor, encode_gfx10_sampler_descriptor};
 use uvr_guest_mem::{read_bytes, write_bytes, write_unaligned};
 
 use crate::abi::{
     D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
     D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE,
 };
-use crate::sampler_decode::{decode_gfx10_sampler_descriptor, encode_gfx10_sampler_descriptor};
 use crate::srv_decode::{
     decode_gfx10_image_swizzle, pack_image_view_fields, unpack_image_view_fields,
 };

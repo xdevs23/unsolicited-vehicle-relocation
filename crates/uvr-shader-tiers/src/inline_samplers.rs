@@ -1,0 +1,146 @@
+// SPDX-License-Identifier: MIT
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+use uvr_gfx_core::{GfxError, InlineSamplerBinding, SamplerDesc};
+use uvr_shader_core::{BindingCount, IrModule, IrOp, ResourceBinding, ResourceKind};
+
+pub const INLINE_SAMPLER_SET: u32 = 2;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PipelineInlineSamplers {
+    pub stage_remaps: Vec<Vec<(u32, u32)>>,
+    pub bindings: Vec<InlineSamplerBinding>,
+}
+
+fn max_reserved_sampler_slot(modules: &[IrModule]) -> Option<u32> {
+    let mut max_slot: Option<u32> = None;
+    for module in modules {
+        for binding in &module.bindings {
+            let reserves_slot = !matches!(binding.kind, ResourceKind::InlineSampler(_))
+                && (binding.set == INLINE_SAMPLER_SET || binding.kind == ResourceKind::Sampler);
+            if !reserves_slot {
+                continue;
+            }
+            let extra = match binding.count {
+                BindingCount::Fixed(count) => count.saturating_sub(1),
+                BindingCount::Unbounded => 0,
+            };
+            let last_slot = binding.binding.saturating_add(extra);
+            max_slot = Some(max_slot.map_or(last_slot, |prev| prev.max(last_slot)));
+        }
+    }
+    max_slot
+}
+
+fn rewrite_stage_inline_samplers(
+    module: &mut IrModule,
+    slot_by_desc: &HashMap<SamplerDesc, u32>,
+) -> Vec<(u32, u32)> {
+    let mut remap: BTreeMap<u32, u32> = BTreeMap::new();
+    let mut seen_inline_slots: BTreeSet<u32> = BTreeSet::new();
+    let mut rewritten_bindings = Vec::with_capacity(module.bindings.len());
+
+    for binding in &module.bindings {
+        if let ResourceKind::InlineSampler(desc) = binding.kind
+            && let Some(&assigned_slot) = slot_by_desc.get(&desc)
+        {
+            remap.extend([(binding.binding, assigned_slot)]);
+            if seen_inline_slots.insert(assigned_slot) {
+                rewritten_bindings.push(ResourceBinding::new(
+                    INLINE_SAMPLER_SET,
+                    assigned_slot,
+                    ResourceKind::InlineSampler(desc),
+                    BindingCount::Fixed(1),
+                ));
+            }
+        } else {
+            rewritten_bindings.push(*binding);
+        }
+    }
+
+    if remap.is_empty() {
+        return Vec::new();
+    }
+
+    module.bindings = rewritten_bindings;
+    for block in &mut module.blocks {
+        for inst in &mut block.instructions {
+            match &mut inst.op {
+                IrOp::ImageSample {
+                    sampler_binding, ..
+                }
+                | IrOp::ImageGather {
+                    sampler_binding, ..
+                } => {
+                    if let Some(&assigned_slot) = remap.get(sampler_binding) {
+                        *sampler_binding = assigned_slot;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    remap.into_iter().collect()
+}
+
+pub fn assign_pipeline_inline_samplers(
+    modules: &mut [IrModule],
+) -> Result<PipelineInlineSamplers, GfxError> {
+    let mut stage_order: Vec<usize> = (0..modules.len()).collect();
+    stage_order.sort_by_key(|&idx| (modules[idx].stage.rank(), idx));
+
+    let max_reserved = max_reserved_sampler_slot(modules);
+    let mut next_slot: Option<u32> = None;
+    let mut slot_by_desc: HashMap<SamplerDesc, u32> = HashMap::new();
+    let mut assigned_bindings: Vec<InlineSamplerBinding> = Vec::new();
+
+    for &idx in &stage_order {
+        let mut stage_inlines: Vec<(u32, u32, SamplerDesc)> = modules[idx]
+            .bindings
+            .iter()
+            .filter_map(|b| b.kind.inline_sampler().map(|desc| (b.set, b.binding, desc)))
+            .collect();
+        stage_inlines.sort_by_key(|&(set, binding, _)| (set, binding));
+
+        for (_, _, desc) in stage_inlines {
+            if slot_by_desc.contains_key(&desc) {
+                continue;
+            }
+            let slot = match next_slot {
+                None => match max_reserved {
+                    None => 0,
+                    Some(max_slot) => max_slot
+                        .checked_add(1)
+                        .ok_or(GfxError::HandleSpaceExhausted)?,
+                },
+                Some(prev) => prev.checked_add(1).ok_or(GfxError::HandleSpaceExhausted)?,
+            };
+            next_slot = Some(slot);
+            slot_by_desc.extend([(desc, slot)]);
+            assigned_bindings.push(InlineSamplerBinding {
+                set: INLINE_SAMPLER_SET,
+                binding: slot,
+                desc,
+            });
+        }
+    }
+
+    if assigned_bindings.is_empty() {
+        return Ok(PipelineInlineSamplers {
+            stage_remaps: vec![Vec::new(); modules.len()],
+            bindings: Vec::new(),
+        });
+    }
+
+    let stage_remaps = modules
+        .iter_mut()
+        .map(|module| rewrite_stage_inline_samplers(module, &slot_by_desc))
+        .collect();
+
+    Ok(PipelineInlineSamplers {
+        stage_remaps,
+        bindings: assigned_bindings,
+    })
+}

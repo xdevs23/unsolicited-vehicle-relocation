@@ -13,12 +13,12 @@ use crate::tests::{
 };
 
 fn ssbo_binding(binding: u32) -> ResourceBinding {
-    ResourceBinding {
-        set: 0,
+    ResourceBinding::new(
+        0,
         binding,
-        kind: ResourceKind::StorageBuffer,
-        count: BindingCount::Fixed(1),
-    }
+        ResourceKind::StorageBuffer,
+        BindingCount::Fixed(1),
+    )
 }
 
 #[test]

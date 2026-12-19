@@ -123,20 +123,24 @@ fn build_root_descriptor_writes(
     desc_cache: &mut DescriptorTableCache,
     inputs: &RootBindingInputs<'_>,
 ) -> Vec<DescriptorBindingWrite> {
-    let (resource_slot_limit, sampler_slot_limit) =
-        ctx.tables
-            .devices
-            .get(&ctx.dev_handle)
-            .map_or((None, None), |dev| {
-                (
-                    dev.pipeline_descriptor_slots.get(&inputs.pipeline).copied(),
-                    dev.pipeline_sampler_slots.get(&inputs.pipeline).copied(),
-                )
-            });
+    let (resource_slot_limit, sampler_slot_limit, inline_samplers) = ctx
+        .tables
+        .devices
+        .get(&ctx.dev_handle)
+        .map_or((None, None, &[][..]), |dev| {
+            (
+                dev.pipeline_descriptor_slots.get(&inputs.pipeline).copied(),
+                dev.pipeline_sampler_slots.get(&inputs.pipeline).copied(),
+                dev.pipeline_inline_samplers
+                    .get(&inputs.pipeline)
+                    .map_or(&[][..], Vec::as_slice),
+            )
+        });
     build_descriptor_writes(
         ctx,
         desc_cache,
         &DescriptorWriteInputs {
+            inline_samplers,
             root_views: inputs.root_views,
             root_tables: inputs.root_tables,
             root_signature: inputs.root_signature,

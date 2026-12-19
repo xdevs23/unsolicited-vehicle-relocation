@@ -8,8 +8,9 @@ use std::time::Instant;
 
 use uvr_gfx_core::{
     BufferHandle, ContentDigest, DrawVariantKey, GraphicsDevice, ImageHandle, ImageUsageFlags,
-    PipelineHandle, PipelineResolver, PipelineStateDescriptor, PixelFormat, PrimitiveTopology,
-    SamplerDesc, ScissorOp, SubmissionTicket, SurfaceHandleOwner, Swapchain, ViewportOp,
+    InlineSamplerBinding, PipelineHandle, PipelineResolver, PipelineStateDescriptor, PixelFormat,
+    PrimitiveTopology, SamplerDesc, ScissorOp, SubmissionTicket, SurfaceHandleOwner, Swapchain,
+    ViewportOp,
 };
 use uvr_guest_mem::GuestBuffer;
 
@@ -107,6 +108,7 @@ pub struct DeviceState {
     pub resolved_pipelines: BTreeMap<(ContentDigest, DrawVariantKey), PipelineHandle>,
     pub pipeline_descriptor_slots: HashMap<PipelineHandle, u32>,
     pub pipeline_sampler_slots: HashMap<PipelineHandle, u32>,
+    pub pipeline_inline_samplers: HashMap<PipelineHandle, Vec<InlineSamplerBinding>>,
     pub pipeline_workgroup_sizes: HashMap<PipelineHandle, [u32; 3]>,
     pub last_frame_instant: Option<Instant>,
     pub next_frame_token: u64,
@@ -165,6 +167,7 @@ impl DeviceState {
             resolved_pipelines: BTreeMap::new(),
             pipeline_descriptor_slots: HashMap::new(),
             pipeline_sampler_slots: HashMap::new(),
+            pipeline_inline_samplers: HashMap::new(),
             pipeline_workgroup_sizes: HashMap::new(),
             last_frame_instant: None,
             next_frame_token: 1,

@@ -102,6 +102,23 @@ pub fn stage_cache_key(stage: ShaderStage, bytecode_digest: ContentDigest) -> Co
     ContentDigest::from_bytes(*h.finalize().as_bytes())
 }
 
+pub fn emitted_stage_cache_key(
+    stage: ShaderStage,
+    bytecode_digest: ContentDigest,
+    inline_remap: &[(u32, u32)],
+) -> Result<ContentDigest, GfxError> {
+    let mut hasher = blake3::Hasher::new();
+    let mut h = hasher.update(b"uvr-emitted-stage-v1");
+    h = feed_u8(h, stage.rank());
+    h = h.update(bytecode_digest.as_bytes());
+    h = feed_len(h, inline_remap.len())?;
+    for &(old_binding, new_binding) in inline_remap {
+        h = feed_u32(h, old_binding);
+        h = feed_u32(h, new_binding);
+    }
+    Ok(ContentDigest::from_bytes(*h.finalize().as_bytes()))
+}
+
 pub fn layout_cache_key(layout: &PipelineLayoutDesc) -> Result<ContentDigest, GfxError> {
     let mut hasher = blake3::Hasher::new();
     let mut h = hasher.update(b"uvr-layout-v1");

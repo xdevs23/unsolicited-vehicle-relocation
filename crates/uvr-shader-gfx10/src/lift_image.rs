@@ -133,7 +133,6 @@ pub fn lift_mimg(
     pc: usize,
 ) -> Result<(), ShaderError> {
     let texture_binding = ctx.resolve_descriptor_slot(args.srsrc);
-    let sampler_binding = ctx.resolve_descriptor_slot(args.ssamp);
     let dim = image_dim_from_mimg(args.dim);
     let vec4_f32 = IrType::Vector {
         lanes: 4,
@@ -201,6 +200,10 @@ pub fn lift_mimg(
             lift_mimg_atomic(ctx, block, args, texture_binding, dim, pc)?;
         }
         0x20..=0x5F => {
+            let sampler_binding = ctx
+                .inline_samplers
+                .resolve_for_op(block, pc)
+                .unwrap_or_else(|| ctx.resolve_descriptor_slot(args.ssamp));
             lift_mimg_sample_or_gather(
                 ctx,
                 block,

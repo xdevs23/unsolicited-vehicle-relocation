@@ -7,9 +7,9 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use uvr_gfx_core::{
     ContentDigest, DrawVariantKey, FrameOptimizationReport, FramePaceSample, GfxError,
-    GpuFeatureFlags, GraphicsDevice, PipelineCacheStats, PipelineHandle, PipelineResolver,
-    PipelineResolverConfig, PipelineResolverFactory, PipelineStateDescriptor, ResolvedPipeline,
-    StageBytecodeRef, SubmissionTicket,
+    GpuFeatureFlags, GraphicsDevice, InlineSamplerBinding, PipelineCacheStats, PipelineHandle,
+    PipelineResolver, PipelineResolverConfig, PipelineResolverFactory, PipelineStateDescriptor,
+    ResolvedPipeline, StageBytecodeRef, SubmissionTicket,
 };
 use uvr_shader_core::{LoweringTarget, ShaderStageTools};
 
@@ -304,6 +304,7 @@ impl Tier1PipelineResolver {
                         PipelineMetadata {
                             descriptor_slot_count: pipeline.descriptor_slot_count,
                             sampler_slot_count: pipeline.sampler_slot_count,
+                            inline_samplers: pipeline.inline_samplers,
                             compute_workgroup_size: pipeline.compute_workgroup_size,
                         },
                     )
@@ -399,6 +400,13 @@ impl PipelineResolver for Tier1PipelineResolver {
 
     fn pipeline_sampler_slot_count(&self, handle: PipelineHandle) -> Option<u32> {
         self.pipeline_meta(handle, |meta| meta.sampler_slot_count)
+    }
+
+    fn pipeline_inline_samplers(
+        &self,
+        handle: PipelineHandle,
+    ) -> Option<Vec<InlineSamplerBinding>> {
+        self.pipeline_meta(handle, |meta| meta.inline_samplers.clone())
     }
 
     fn compute_workgroup_size(&self, handle: PipelineHandle) -> Option<[u32; 3]> {

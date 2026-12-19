@@ -6,6 +6,7 @@ mod compile;
 mod disk_cache;
 mod gpl_build;
 mod headroom;
+mod inline_samplers;
 mod keys;
 mod resolver;
 mod worker;
@@ -16,6 +17,8 @@ mod tests;
 mod tests_disk_cache;
 #[cfg(test)]
 mod tests_fixtures;
+#[cfg(test)]
+mod tests_inline_samplers;
 #[cfg(test)]
 mod tests_mock;
 #[cfg(test)]

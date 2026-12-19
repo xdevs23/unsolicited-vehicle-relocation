@@ -139,18 +139,8 @@ fn tracks_descriptor_table_buffer_slots_across_arbitrary_sgprs() {
     assert_eq!(
         module.bindings,
         vec![
-            ResourceBinding {
-                set: 0,
-                binding: 0,
-                kind: ResourceKind::StorageBuffer,
-                count: BindingCount::Fixed(1),
-            },
-            ResourceBinding {
-                set: 0,
-                binding: 2,
-                kind: ResourceKind::StorageBuffer,
-                count: BindingCount::Fixed(1),
-            },
+            ResourceBinding::new(0, 0, ResourceKind::StorageBuffer, BindingCount::Fixed(1)),
+            ResourceBinding::new(0, 2, ResourceKind::StorageBuffer, BindingCount::Fixed(1)),
         ]
     );
 }
@@ -183,18 +173,8 @@ fn tracks_descriptor_table_texture_slot_without_table_buffer_binding() {
     assert_eq!(
         module.bindings,
         vec![
-            ResourceBinding {
-                set: 1,
-                binding: 1,
-                kind: ResourceKind::SampledTexture,
-                count: BindingCount::Fixed(1),
-            },
-            ResourceBinding {
-                set: 2,
-                binding: 0,
-                kind: ResourceKind::Sampler,
-                count: BindingCount::Fixed(1),
-            },
+            ResourceBinding::new(1, 1, ResourceKind::SampledTexture, BindingCount::Fixed(1)),
+            ResourceBinding::new(2, 0, ResourceKind::Sampler, BindingCount::Fixed(1)),
         ]
     );
 }
@@ -337,42 +317,12 @@ fn tracks_sampler_table_slots_with_16_byte_stride_while_resources_use_32_byte_st
     assert_eq!(
         module.bindings,
         vec![
-            ResourceBinding {
-                set: 0,
-                binding: 1,
-                kind: ResourceKind::StorageBuffer,
-                count: BindingCount::Fixed(1),
-            },
-            ResourceBinding {
-                set: 1,
-                binding: 2,
-                kind: ResourceKind::SampledTexture,
-                count: BindingCount::Fixed(1),
-            },
-            ResourceBinding {
-                set: 2,
-                binding: 0,
-                kind: ResourceKind::Sampler,
-                count: BindingCount::Fixed(1),
-            },
-            ResourceBinding {
-                set: 2,
-                binding: 1,
-                kind: ResourceKind::Sampler,
-                count: BindingCount::Fixed(1),
-            },
-            ResourceBinding {
-                set: 2,
-                binding: 2,
-                kind: ResourceKind::Sampler,
-                count: BindingCount::Fixed(1),
-            },
-            ResourceBinding {
-                set: 2,
-                binding: 3,
-                kind: ResourceKind::Sampler,
-                count: BindingCount::Fixed(1),
-            },
+            ResourceBinding::new(0, 1, ResourceKind::StorageBuffer, BindingCount::Fixed(1)),
+            ResourceBinding::new(1, 2, ResourceKind::SampledTexture, BindingCount::Fixed(1)),
+            ResourceBinding::new(2, 0, ResourceKind::Sampler, BindingCount::Fixed(1)),
+            ResourceBinding::new(2, 1, ResourceKind::Sampler, BindingCount::Fixed(1)),
+            ResourceBinding::new(2, 2, ResourceKind::Sampler, BindingCount::Fixed(1)),
+            ResourceBinding::new(2, 3, ResourceKind::Sampler, BindingCount::Fixed(1)),
         ]
     );
 }

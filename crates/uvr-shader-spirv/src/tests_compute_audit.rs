@@ -13,12 +13,7 @@ use uvr_shader_core::{
 use crate::tests::{decode_spirv_module, emit_via_registry, target_wave32_max, val, void_op};
 
 pub(super) fn fixed_binding(set: u32, binding: u32, kind: ResourceKind) -> ResourceBinding {
-    ResourceBinding {
-        set,
-        binding,
-        kind,
-        count: BindingCount::Fixed(1),
-    }
+    ResourceBinding::new(set, binding, kind, BindingCount::Fixed(1))
 }
 
 pub(super) fn validate_spirv(words: &[u32]) {

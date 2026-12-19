@@ -10,6 +10,7 @@ role = "implementation"
 layer = "shader"
 
 [dependencies]
+uvr-gfx10-desc.workspace = true
 uvr-registry-core.workspace = true
 uvr-shader-core.workspace = true
 

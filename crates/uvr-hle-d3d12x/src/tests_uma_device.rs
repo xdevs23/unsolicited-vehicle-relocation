@@ -6,9 +6,9 @@ use std::sync::{Arc, Mutex};
 use uvr_bridge_abi::clear_com_vtables;
 use uvr_gfx_core::{
     DrawVariantKey, FrameOptimizationReport, FramePaceSample, GfxError, GraphicsBackendConsumer,
-    GraphicsDevice, PipelineCacheStats, PipelineHandle, PipelineResolver, PipelineResolverConfig,
-    PipelineResolverFactory, PipelineStateDescriptor, PipelineTier, ResolvedPipeline,
-    StageBytecodeRef,
+    GraphicsDevice, InlineSamplerBinding, PipelineCacheStats, PipelineHandle, PipelineResolver,
+    PipelineResolverConfig, PipelineResolverFactory, PipelineStateDescriptor, PipelineTier,
+    ResolvedPipeline, StageBytecodeRef,
 };
 use uvr_guest_mem::GuestBuffer;
 use uvr_runtime_core::ComDispatcher;
@@ -81,6 +81,13 @@ impl PipelineResolver for StaticPipelineResolver {
     }
 
     fn pipeline_sampler_slot_count(&self, _handle: PipelineHandle) -> Option<u32> {
+        None
+    }
+
+    fn pipeline_inline_samplers(
+        &self,
+        _handle: PipelineHandle,
+    ) -> Option<Vec<InlineSamplerBinding>> {
         None
     }
 

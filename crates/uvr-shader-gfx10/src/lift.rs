@@ -9,6 +9,7 @@ use uvr_shader_core::{
 use crate::cfg::{CfgTerminator, ControlFlowGraph};
 use crate::decoder::{DecodedProgram, Gfx10InstKind};
 use crate::descriptor_track::{DescriptorFetchKind, find_descriptor_fetch_pcs, ranges_overlap};
+use crate::inline_sampler::InlineSamplerTracker;
 use crate::ir_dce::eliminate_dead_instructions;
 use crate::lift_atomic::lift_ds_or_flat;
 use crate::lift_bindings::reconcile_bindings;
@@ -34,6 +35,7 @@ pub struct LiftContext<'a> {
     pub descriptor_fetch_pcs: HashMap<usize, DescriptorFetchKind>,
     pub sgpr_descriptor_slot: HashMap<u8, (u32, u8)>,
     pub cse_cache: BlockCseCache,
+    pub inline_samplers: InlineSamplerTracker,
     pub max_vgpr: u8,
 }
 
@@ -106,6 +108,7 @@ impl<'a> LiftContext<'a> {
         cfg: &ControlFlowGraph,
         has_exec_writes: bool,
         descriptor_fetch_pcs: HashMap<usize, DescriptorFetchKind>,
+        inline_samplers: InlineSamplerTracker,
         max_vgpr: u8,
     ) -> Self {
         let preds = cfg.blocks.iter().map(|b| b.preds.clone()).collect();
@@ -117,6 +120,7 @@ impl<'a> LiftContext<'a> {
             descriptor_fetch_pcs,
             sgpr_descriptor_slot: HashMap::new(),
             cse_cache: BlockCseCache::default(),
+            inline_samplers,
             max_vgpr,
         }
     }
@@ -416,6 +420,8 @@ pub fn lift_module(
 ) -> Result<IrModule, ShaderError> {
     let has_exec_writes = program_writes_exec(program);
     let descriptor_fetch_pcs = find_descriptor_fetch_pcs(program);
+    let inline_samplers =
+        InlineSamplerTracker::analyze(program, cfg, &descriptor_fetch_pcs, &container.bindings);
     let max_vgpr = program_max_vgpr(program, container.register_contract.input_vgpr_count);
     let mut ctx = LiftContext::new(
         container,
@@ -423,6 +429,7 @@ pub fn lift_module(
         cfg,
         has_exec_writes,
         descriptor_fetch_pcs,
+        inline_samplers,
         max_vgpr,
     );
     ctx.seed_entry_registers(
@@ -474,6 +481,7 @@ pub fn lift_module(
         ctx.ssa.seal_block(header_id);
     }
 
+    let inline_samplers = ctx.inline_samplers.bindings_by_slot().clone();
     let blocks = ctx.ssa.finish();
     let mut module = IrModule {
         stage: container.stage,
@@ -485,6 +493,6 @@ pub fn lift_module(
         blocks,
     };
     eliminate_dead_instructions(&mut module);
-    module.bindings = reconcile_bindings(&container.bindings, &module.blocks);
+    module.bindings = reconcile_bindings(&container.bindings, &module.blocks, &inline_samplers);
     Ok(module)
 }

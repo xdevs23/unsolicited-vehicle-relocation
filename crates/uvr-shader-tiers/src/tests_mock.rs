@@ -57,6 +57,7 @@ pub struct MockDeviceCounters {
     pub fo_libs_created: usize,
     pub last_vi_elements: Vec<InputElementSummary>,
     pub last_vi_strides: Vec<u32>,
+    pub last_layout_desc: Option<PipelineLayoutDesc>,
     pub last_pr_rasterizer: Option<PipelineRasterizerSummary>,
     pub last_fo_color_formats: Vec<PixelFormat>,
     pub last_link_lib_count: usize,
@@ -278,13 +279,14 @@ impl GraphicsDevice for MockDevice {
     }
     fn create_pipeline_layout(
         &self,
-        _: &PipelineLayoutDesc,
+        desc: &PipelineLayoutDesc,
     ) -> Result<PipelineLayoutHandle, GfxError> {
         let mut g = self
             .counters
             .lock()
             .map_err(|_| GfxError::SynchronizationPoisoned)?;
         g.layouts_created += 1;
+        g.last_layout_desc = Some(desc.clone());
         Ok(PipelineLayoutHandle::new(g.alloc_nz()?))
     }
     fn destroy_pipeline_layout(&self, _: PipelineLayoutHandle) -> Result<(), GfxError> {

@@ -278,18 +278,8 @@ fn reconciles_colliding_explicit_bindings_during_lift() {
         hw_stage: ShaderStage::Fragment,
         bytecode: bytecode.to_vec(),
         bindings: vec![
-            ResourceBinding {
-                set: 0,
-                binding: 0,
-                kind: ResourceKind::UniformBuffer,
-                count: BindingCount::Fixed(1),
-            },
-            ResourceBinding {
-                set: 0,
-                binding: 0,
-                kind: ResourceKind::SampledTexture,
-                count: BindingCount::Fixed(1),
-            },
+            ResourceBinding::new(0, 0, ResourceKind::UniformBuffer, BindingCount::Fixed(1)),
+            ResourceBinding::new(0, 0, ResourceKind::SampledTexture, BindingCount::Fixed(1)),
         ],
         register_contract: RegisterContract {
             user_sgpr_count: 12,
@@ -316,24 +306,9 @@ fn reconciles_colliding_explicit_bindings_during_lift() {
     assert_eq!(
         module.bindings,
         vec![
-            ResourceBinding {
-                set: 0,
-                binding: 0,
-                kind: ResourceKind::StorageBuffer,
-                count: BindingCount::Fixed(1),
-            },
-            ResourceBinding {
-                set: 1,
-                binding: 2,
-                kind: ResourceKind::SampledTexture,
-                count: BindingCount::Fixed(1),
-            },
-            ResourceBinding {
-                set: 2,
-                binding: 1,
-                kind: ResourceKind::Sampler,
-                count: BindingCount::Fixed(1),
-            },
+            ResourceBinding::new(0, 0, ResourceKind::StorageBuffer, BindingCount::Fixed(1)),
+            ResourceBinding::new(1, 2, ResourceKind::SampledTexture, BindingCount::Fixed(1)),
+            ResourceBinding::new(2, 1, ResourceKind::Sampler, BindingCount::Fixed(1)),
         ]
     );
 }

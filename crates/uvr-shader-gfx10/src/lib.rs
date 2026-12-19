@@ -13,6 +13,7 @@ mod cfg_struct;
 mod decoder;
 mod decoder_six;
 mod descriptor_track;
+mod inline_sampler;
 mod ir_dce;
 mod lift;
 mod lift_atomic;
@@ -68,6 +69,10 @@ mod tests_exec_waterfall;
 mod tests_flat_atomics;
 #[cfg(test)]
 mod tests_image_dim;
+#[cfg(test)]
+mod tests_inline_samplers;
+#[cfg(test)]
+mod tests_inline_samplers_cfg;
 #[cfg(test)]
 mod tests_ir_eval;
 #[cfg(test)]

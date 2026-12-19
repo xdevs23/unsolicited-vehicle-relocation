@@ -739,6 +739,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "uvr-gfx10-desc"
+version = "0.1.0"
+dependencies = [
+ "uvr-gfx-core",
+]
+
+[[package]]
 name = "uvr-guest-mem"
 version = "0.1.0"
 dependencies = [
@@ -765,6 +772,7 @@ dependencies = [
  "blake3",
  "uvr-bridge-abi",
  "uvr-gfx-core",
+ "uvr-gfx10-desc",
  "uvr-guest-mem",
  "uvr-registry-core",
  "uvr-runtime-core",
@@ -911,6 +919,7 @@ dependencies = [
 name = "uvr-shader-gfx10"
 version = "0.1.0"
 dependencies = [
+ "uvr-gfx10-desc",
  "uvr-registry-core",
  "uvr-shader-core",
 ]

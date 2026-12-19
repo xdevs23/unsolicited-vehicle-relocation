@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 
-pub use uvr_gfx_core::ShaderStage;
+pub use uvr_gfx_core::{
+    CompareOp, SamplerAddressMode, SamplerBorderColor, SamplerDesc, SamplerFilter, ShaderStage,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum WaveSize {
@@ -51,6 +53,22 @@ pub enum ResourceKind {
     StorageTexture,
     StorageBuffer,
     Sampler,
+    InlineSampler(SamplerDesc),
+}
+
+impl ResourceKind {
+    #[must_use]
+    pub const fn is_sampler(self) -> bool {
+        matches!(self, Self::Sampler | Self::InlineSampler(_))
+    }
+
+    #[must_use]
+    pub const fn inline_sampler(self) -> Option<SamplerDesc> {
+        match self {
+            Self::InlineSampler(desc) => Some(desc),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -65,4 +83,16 @@ pub struct ResourceBinding {
     pub binding: u32,
     pub kind: ResourceKind,
     pub count: BindingCount,
+}
+
+impl ResourceBinding {
+    #[must_use]
+    pub const fn new(set: u32, binding: u32, kind: ResourceKind, count: BindingCount) -> Self {
+        Self {
+            set,
+            binding,
+            kind,
+            count,
+        }
+    }
 }

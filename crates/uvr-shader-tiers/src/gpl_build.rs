@@ -4,19 +4,21 @@ use std::sync::{Mutex, MutexGuard};
 
 use uvr_gfx_core::{
     CompiledShaderStage, ContentDigest, DescriptorBindingKind, DrawVariantKey, GfxError,
-    GraphicsDevice, PipelineErrorKind, PipelineHandle, PipelineKind, PipelineLayoutDesc,
-    PipelineLayoutHandle, PipelineLibraryHandle, PipelineLibraryPart, PipelineLinkMode,
-    PipelineStateDescriptor, PipelineTier, ShaderStage, StageBytecodeRef,
+    GraphicsDevice, InlineSamplerBinding, PipelineErrorKind, PipelineHandle, PipelineKind,
+    PipelineLayoutDesc, PipelineLayoutHandle, PipelineLibraryHandle, PipelineLibraryPart,
+    PipelineLinkMode, PipelineStateDescriptor, PipelineTier, ShaderStage, StageBytecodeRef,
 };
-use uvr_shader_core::{LoweringTarget, ShaderStageTools};
+use uvr_shader_core::{IrModule, LoweringTarget, ShaderStageTools, VertexInputSemantic};
 
 use crate::cache::{LibraryKind, ResolverCache, Tier2BuildTemplate};
 use crate::compile::{
-    CompiledStageEntry, build_pipeline_layout_desc, compile_stage, resolve_vertex_inputs,
+    CompiledStageEntry, LiftedStageEntry, build_pipeline_layout_desc, emit_stage, lift_stage,
+    resolve_vertex_inputs,
 };
+use crate::inline_samplers::assign_pipeline_inline_samplers;
 use crate::keys::{
-    fragment_output_key, fragment_shader_key, layout_cache_key, pre_raster_key, stage_cache_key,
-    vertex_input_key,
+    emitted_stage_cache_key, fragment_output_key, fragment_shader_key, layout_cache_key,
+    pre_raster_key, stage_cache_key, vertex_input_key,
 };
 
 pub struct BuiltPipeline {
@@ -25,6 +27,7 @@ pub struct BuiltPipeline {
     pub tier2_template: Option<Box<Tier2BuildTemplate>>,
     pub descriptor_slot_count: u32,
     pub sampler_slot_count: u32,
+    pub inline_samplers: Vec<InlineSamplerBinding>,
     pub compute_workgroup_size: Option<[u32; 3]>,
 }
 
@@ -61,10 +64,10 @@ struct GplLinkRequest<'a> {
     layout_handle: PipelineLayoutHandle,
 }
 
-fn validate_graphics_stages<'a>(
+fn validate_graphics_stages(
     desc: &PipelineStateDescriptor,
-    stages: &[StageBytecodeRef<'a>],
-) -> Result<(StageBytecodeRef<'a>, bool), GfxError> {
+    stages: &[StageBytecodeRef<'_>],
+) -> Result<bool, GfxError> {
     if desc.kind == PipelineKind::Mesh {
         return Err(GfxError::PipelineFailed {
             reason: PipelineErrorKind::UnsupportedShaderStage {
@@ -89,20 +92,20 @@ fn validate_graphics_stages<'a>(
             });
         }
     }
-    let vs_ref = stages
-        .iter()
-        .copied()
-        .find(|s| s.stage == ShaderStage::Vertex)
-        .ok_or(GfxError::PipelineFailed {
+    if !stages.iter().any(|s| s.stage == ShaderStage::Vertex) {
+        return Err(GfxError::PipelineFailed {
             reason: PipelineErrorKind::MissingRequiredStage {
                 stage: ShaderStage::Vertex,
             },
-        })?;
+        });
+    }
     let only_vs_fs = stages
         .iter()
         .all(|s| matches!(s.stage, ShaderStage::Vertex | ShaderStage::Fragment));
-    Ok((vs_ref, only_vs_fs))
+    Ok(only_vs_fs)
 }
+
+type CompiledStageList = Vec<(ShaderStage, ContentDigest, CompiledStageEntry)>;
 
 impl PipelineBuilder<'_> {
     fn lock_cache(&self) -> Result<MutexGuard<'_, ResolverCache>, GfxError> {
@@ -111,24 +114,47 @@ impl PipelineBuilder<'_> {
             .map_err(|_| GfxError::SynchronizationPoisoned)
     }
 
-    fn get_or_compile_stage(
+    fn get_or_lift_stage(
         &self,
         stage_ref: StageBytecodeRef<'_>,
-    ) -> Result<CompiledStageEntry, GfxError> {
+    ) -> Result<LiftedStageEntry, GfxError> {
         let key = stage_cache_key(stage_ref.stage, stage_ref.digest);
         {
             let cache = self.lock_cache()?;
-            if let Some(existing) = cache.compiled_stages.get(&key) {
+            if let Some(existing) = cache.lifted_stages.get(&key) {
                 return Ok(existing.clone());
             }
         }
-        let compiled = compile_stage(self.tools, self.target, stage_ref)?;
+        let lifted = lift_stage(self.tools, stage_ref)?;
         let mut cache = self.lock_cache()?;
-        if let Some(existing) = cache.compiled_stages.get(&key) {
+        if let Some(existing) = cache.lifted_stages.get(&key) {
             return Ok(existing.clone());
         }
+        cache.lifted_stages.extend([(key, lifted.clone())]);
+        Ok(lifted)
+    }
+
+    fn get_or_emit_stage(
+        &self,
+        stage_ref: StageBytecodeRef<'_>,
+        inline_remap: &[(u32, u32)],
+        module: &IrModule,
+        vertex_inputs: Vec<VertexInputSemantic>,
+    ) -> Result<(ContentDigest, CompiledStageEntry), GfxError> {
+        let key = emitted_stage_cache_key(stage_ref.stage, stage_ref.digest, inline_remap)?;
+        {
+            let cache = self.lock_cache()?;
+            if let Some(existing) = cache.compiled_stages.get(&key) {
+                return Ok((key, existing.clone()));
+            }
+        }
+        let compiled = emit_stage(self.tools, self.target, stage_ref, module, vertex_inputs)?;
+        let mut cache = self.lock_cache()?;
+        if let Some(existing) = cache.compiled_stages.get(&key) {
+            return Ok((key, existing.clone()));
+        }
         cache.compiled_stages.extend([(key, compiled.clone())]);
-        Ok(compiled)
+        Ok((key, compiled))
     }
 
     fn get_or_create_layout(
@@ -292,22 +318,40 @@ impl PipelineBuilder<'_> {
         Ok((handle, libs))
     }
 
+    fn compile_pipeline_stages(
+        &self,
+        stages: &[StageBytecodeRef<'_>],
+    ) -> Result<(CompiledStageList, Vec<InlineSamplerBinding>), GfxError> {
+        let mut lifted_modules = Vec::with_capacity(stages.len());
+        let mut lifted_vertex_inputs = Vec::with_capacity(stages.len());
+        for &stage_ref in stages {
+            let lifted = self.get_or_lift_stage(stage_ref)?;
+            lifted_modules.push(lifted.module);
+            lifted_vertex_inputs.push(lifted.vertex_inputs);
+        }
+        let assigned_inline = assign_pipeline_inline_samplers(&mut lifted_modules)?;
+        let mut compiled_entries = Vec::with_capacity(stages.len());
+        for (((&stage_ref, remap), module), vertex_inputs) in stages
+            .iter()
+            .zip(&assigned_inline.stage_remaps)
+            .zip(&lifted_modules)
+            .zip(lifted_vertex_inputs)
+        {
+            let (emitted_key, entry) =
+                self.get_or_emit_stage(stage_ref, remap, module, vertex_inputs)?;
+            compiled_entries.push((stage_ref.stage, emitted_key, entry));
+        }
+        Ok((compiled_entries, assigned_inline.bindings))
+    }
+
     pub fn build_graphics_pipeline(
         &self,
         desc: &PipelineStateDescriptor,
         variant: &DrawVariantKey,
         stages: &[StageBytecodeRef<'_>],
     ) -> Result<BuiltPipeline, GfxError> {
-        let (vs_ref, only_vs_fs) = validate_graphics_stages(desc, stages)?;
-
-        let mut compiled_entries = Vec::with_capacity(stages.len());
-        for &stage_ref in stages {
-            compiled_entries.push((
-                stage_ref.stage,
-                stage_ref.digest,
-                self.get_or_compile_stage(stage_ref)?,
-            ));
-        }
+        let only_vs_fs = validate_graphics_stages(desc, stages)?;
+        let (compiled_entries, inline_samplers) = self.compile_pipeline_stages(stages)?;
 
         let entry_refs: Vec<&CompiledStageEntry> =
             compiled_entries.iter().map(|(_, _, e)| e).collect();
@@ -335,10 +379,10 @@ impl PipelineBuilder<'_> {
         let effective_variant = resolved_variant.as_ref().unwrap_or(variant);
 
         if self.gpl_active && only_vs_fs {
-            let vs_stage = compiled_entries
+            let (vs_digest, vs_stage) = compiled_entries
                 .iter()
                 .find(|(st, _, _)| *st == ShaderStage::Vertex)
-                .map(|(_, _, entry)| &entry.stage)
+                .map(|(_, emitted_key, entry)| (*emitted_key, &entry.stage))
                 .ok_or(GfxError::PipelineFailed {
                     reason: PipelineErrorKind::MissingRequiredStage {
                         stage: ShaderStage::Vertex,
@@ -347,11 +391,11 @@ impl PipelineBuilder<'_> {
             let fs = compiled_entries
                 .iter()
                 .find(|(st, _, _)| *st == ShaderStage::Fragment)
-                .map(|(_, digest, entry)| (*digest, &entry.stage));
+                .map(|(_, emitted_key, entry)| (*emitted_key, &entry.stage));
             let req = GplLinkRequest {
                 desc: effective_desc,
                 variant: effective_variant,
-                vs_digest: vs_ref.digest,
+                vs_digest,
                 vs_stage,
                 fs,
                 layout_digest,
@@ -376,6 +420,7 @@ impl PipelineBuilder<'_> {
                 tier2_template,
                 descriptor_slot_count,
                 sampler_slot_count,
+                inline_samplers,
                 compute_workgroup_size: None,
             });
         }
@@ -396,6 +441,7 @@ impl PipelineBuilder<'_> {
             tier2_template: None,
             descriptor_slot_count,
             sampler_slot_count,
+            inline_samplers,
             compute_workgroup_size: None,
         })
     }
@@ -420,8 +466,17 @@ impl PipelineBuilder<'_> {
                 });
             }
         }
-        let compiled = self.get_or_compile_stage(stage)?;
+        let lifted = self.get_or_lift_stage(stage)?;
+        let mut modules = [lifted.module];
+        let assigned_inline = assign_pipeline_inline_samplers(&mut modules)?;
+        let (_, compiled) = self.get_or_emit_stage(
+            stage,
+            &assigned_inline.stage_remaps[0],
+            &modules[0],
+            lifted.vertex_inputs,
+        )?;
         let layout_desc = build_pipeline_layout_desc(&[&compiled])?;
+        let inline_samplers = assigned_inline.bindings;
         let (descriptor_slot_count, sampler_slot_count) = layout_slot_counts(&layout_desc);
         let (_, layout_handle) = self.get_or_create_layout(&layout_desc)?;
         let handle = self
@@ -433,6 +488,7 @@ impl PipelineBuilder<'_> {
             tier2_template: None,
             descriptor_slot_count,
             sampler_slot_count,
+            inline_samplers,
             compute_workgroup_size: Some(compiled.workgroup_size),
         })
     }

@@ -87,12 +87,12 @@ fn build_wave_compute_module(wave_size: WaveSize, workgroup_size: [u32; 3]) -> I
         wave_size,
         workgroup_size,
         entry_block: BlockId(0),
-        bindings: vec![ResourceBinding {
-            set: 0,
-            binding: 0,
-            kind: ResourceKind::StorageBuffer,
-            count: BindingCount::Fixed(1),
-        }],
+        bindings: vec![ResourceBinding::new(
+            0,
+            0,
+            ResourceKind::StorageBuffer,
+            BindingCount::Fixed(1),
+        )],
         blocks: vec![IrBlock {
             id: BlockId(0),
             instructions: vec![
@@ -449,12 +449,12 @@ fn emits_structured_loop_with_phi_shared_memory_and_barrier() {
         wave_size: WaveSize::Wave32,
         workgroup_size: [32, 1, 1],
         entry_block: BlockId(0),
-        bindings: vec![ResourceBinding {
-            set: 0,
-            binding: 0,
-            kind: ResourceKind::StorageBuffer,
-            count: BindingCount::Fixed(1),
-        }],
+        bindings: vec![ResourceBinding::new(
+            0,
+            0,
+            ResourceKind::StorageBuffer,
+            BindingCount::Fixed(1),
+        )],
         blocks: build_loop_blocks(u32_t, vec3_u32),
     };
 

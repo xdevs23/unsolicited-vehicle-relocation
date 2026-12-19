@@ -4,11 +4,12 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use uvr_gfx_core::{
     CompiledShaderStage, ContentDigest, DrawVariantKey, GfxError, GraphicsDevice,
-    PipelineCacheStats, PipelineHandle, PipelineLayoutHandle, PipelineLibraryHandle,
-    PipelineStateDescriptor, PipelineTier, ResolvedPipeline, SubmissionTicket,
+    InlineSamplerBinding, PipelineCacheStats, PipelineHandle, PipelineLayoutHandle,
+    PipelineLibraryHandle, PipelineStateDescriptor, PipelineTier, ResolvedPipeline,
+    SubmissionTicket,
 };
 
-use crate::compile::CompiledStageEntry;
+use crate::compile::{CompiledStageEntry, LiftedStageEntry};
 use crate::disk_cache::{StartupCacheData, WinnerRecord};
 use crate::worker::{Tier2Job, WorkerDrain};
 
@@ -71,10 +72,11 @@ pub enum LibraryKind {
     FragmentOutput,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PipelineMetadata {
     pub descriptor_slot_count: u32,
     pub sampler_slot_count: u32,
+    pub inline_samplers: Vec<InlineSamplerBinding>,
     pub compute_workgroup_size: Option<[u32; 3]>,
 }
 
@@ -85,6 +87,7 @@ pub struct RetiredPipeline {
 }
 
 pub struct ResolverCache {
+    pub lifted_stages: BTreeMap<ContentDigest, LiftedStageEntry>,
     pub compiled_stages: BTreeMap<ContentDigest, CompiledStageEntry>,
     pub layouts: BTreeMap<ContentDigest, PipelineLayoutHandle>,
     pub vertex_input_libs: BTreeMap<ContentDigest, PipelineLibraryHandle>,
@@ -161,6 +164,7 @@ impl ResolverCache {
         let warm_winners_loaded = u64::try_from(startup.warm_winners.len()).unwrap_or(u64::MAX);
         let promoted_winners = startup.warm_winners.clone();
         Self {
+            lifted_stages: BTreeMap::new(),
             compiled_stages: BTreeMap::new(),
             layouts: BTreeMap::new(),
             vertex_input_libs: BTreeMap::new(),
@@ -420,7 +424,7 @@ impl ResolverCache {
                 *handle = item.handle;
                 *tier = PipelineTier::Tier2Optimized;
                 *tier2_state = Tier2JobState::Promoted;
-                if let Some(&meta) = self.pipeline_meta.get(&superseded) {
+                if let Some(meta) = self.pipeline_meta.get(&superseded).cloned() {
                     self.pipeline_meta.extend([(item.handle, meta)]);
                 }
                 self.retiring_pipelines.push(RetiredPipeline {

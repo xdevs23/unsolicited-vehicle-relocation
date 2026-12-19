@@ -45,7 +45,7 @@ const fn descriptor_set_for_kind(kind: ResourceKind) -> u32 {
         | ResourceKind::StorageBuffer
         | ResourceKind::RootConstants { .. } => 0,
         ResourceKind::SampledTexture => 1,
-        ResourceKind::Sampler => 2,
+        ResourceKind::Sampler | ResourceKind::InlineSampler(_) => 2,
         ResourceKind::StorageTexture => 3,
     }
 }
@@ -122,12 +122,12 @@ fn decode_psv_bindings(
                 })?;
                 parse_binding_count(raw_count, base_offset.saturating_add(entry + 12))?
             };
-            bindings.push(ResourceBinding {
-                set: descriptor_set_for_kind(kind),
-                binding: lower_bound,
+            bindings.push(ResourceBinding::new(
+                descriptor_set_for_kind(kind),
+                lower_bound,
                 kind,
                 count,
-            });
+            ));
         }
     }
     Ok(bindings)

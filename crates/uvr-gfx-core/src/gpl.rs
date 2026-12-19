@@ -15,6 +15,7 @@ use crate::pipeline::{
     PipelineStateDescriptor, PipelineTopologyClass, ShaderStage,
 };
 use crate::pipeline_enums::{PixelFormat, PrimitiveTopology};
+use crate::sampler::SamplerDesc;
 use crate::sync::SubmissionTicket;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -231,6 +232,13 @@ pub struct StageBytecodeRef<'a> {
     pub bytes: &'a [u8],
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct InlineSamplerBinding {
+    pub set: u32,
+    pub binding: u32,
+    pub desc: SamplerDesc,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ResolvedPipeline {
     pub handle: PipelineHandle,
@@ -269,6 +277,9 @@ pub trait PipelineResolver: Send + Sync {
     fn pipeline_descriptor_slot_count(&self, handle: PipelineHandle) -> Option<u32>;
 
     fn pipeline_sampler_slot_count(&self, handle: PipelineHandle) -> Option<u32>;
+
+    fn pipeline_inline_samplers(&self, handle: PipelineHandle)
+    -> Option<Vec<InlineSamplerBinding>>;
 
     fn compute_workgroup_size(&self, handle: PipelineHandle) -> Option<[u32; 3]>;
 }

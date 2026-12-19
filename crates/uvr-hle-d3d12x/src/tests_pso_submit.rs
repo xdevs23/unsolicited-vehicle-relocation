@@ -7,10 +7,10 @@ use std::sync::{Arc, Mutex};
 use uvr_bridge_abi::{ComInterfaceId, clear_com_vtables};
 use uvr_gfx_core::{
     DrawVariantKey, FrameOptimizationReport, FramePaceSample, GfxError, GraphicsBackendConsumer,
-    GraphicsDevice, PipelineCacheStats, PipelineHandle, PipelineResolver, PipelineResolverConfig,
-    PipelineResolverFactory, PipelineResolverFactoryConsumer, PipelineStateDescriptor,
-    PipelineTier, ResolvedPipeline, ShaderTelemetryConsumer, ShaderTelemetrySource,
-    ShaderTouchEvent, StageBytecodeRef,
+    GraphicsDevice, InlineSamplerBinding, PipelineCacheStats, PipelineHandle, PipelineResolver,
+    PipelineResolverConfig, PipelineResolverFactory, PipelineResolverFactoryConsumer,
+    PipelineStateDescriptor, PipelineTier, ResolvedPipeline, ShaderTelemetryConsumer,
+    ShaderTelemetrySource, ShaderTouchEvent, StageBytecodeRef,
 };
 use uvr_runtime_core::{ComDispatcher, CreatedComObject};
 
@@ -251,6 +251,13 @@ impl PipelineResolver for RecordingResolver {
     }
 
     fn pipeline_sampler_slot_count(&self, _handle: PipelineHandle) -> Option<u32> {
+        None
+    }
+
+    fn pipeline_inline_samplers(
+        &self,
+        _handle: PipelineHandle,
+    ) -> Option<Vec<InlineSamplerBinding>> {
         None
     }
 

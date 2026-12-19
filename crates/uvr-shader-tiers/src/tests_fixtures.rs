@@ -179,12 +179,7 @@ impl ContainerDecoder for StubDecoder {
             stage,
             hw_stage: stage,
             bytecode: raw.to_vec(),
-            bindings: vec![ResourceBinding {
-                set: 0,
-                binding: 0,
-                kind,
-                count: BindingCount::Fixed(1),
-            }],
+            bindings: vec![ResourceBinding::new(0, 0, kind, BindingCount::Fixed(1))],
             register_contract: RegisterContract {
                 user_sgpr_count: 4,
                 input_vgpr_count: 2,

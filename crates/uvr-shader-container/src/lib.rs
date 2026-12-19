@@ -13,6 +13,8 @@ mod tests;
 #[cfg(test)]
 mod tests_console_container;
 #[cfg(test)]
+mod tests_console_container_errors;
+#[cfg(test)]
 mod tests_isg1;
 
 use uvr_registry_core::LayerStore;

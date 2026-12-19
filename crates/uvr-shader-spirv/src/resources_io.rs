@@ -133,7 +133,7 @@ fn declare_samplers(
             .bindings
             .iter()
             .copied()
-            .find(|b| b.binding == idx && b.kind == ResourceKind::Sampler)
+            .find(|b| b.binding == idx && b.kind.is_sampler())
         else {
             return Err(ShaderError::EmissionFailed {
                 stage,

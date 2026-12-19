@@ -127,6 +127,9 @@ mod tests_image_aliasing_and_upgrade;
 mod tests_image_upgrade_hardening;
 #[cfg(test)]
 #[forbid(unsafe_code)]
+mod tests_inline_samplers;
+#[cfg(test)]
+#[forbid(unsafe_code)]
 mod tests_om_state;
 #[cfg(test)]
 #[forbid(unsafe_code)]

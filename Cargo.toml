@@ -18,6 +18,7 @@ members = [
     "crates/uvr-gfx-probe",
     "crates/uvr-gfx-registry",
     "crates/uvr-gfx-vulkan",
+    "crates/uvr-gfx10-desc",
     "crates/uvr-guest-mem",
     "crates/uvr-hle-audio",
     "crates/uvr-hle-d3d12x",
@@ -78,6 +79,7 @@ uvr-bridge-abi = { path = "crates/uvr-bridge-abi" }
 uvr-gfx-core = { path = "crates/uvr-gfx-core" }
 uvr-gfx-registry = { path = "crates/uvr-gfx-registry" }
 uvr-gfx-vulkan = { path = "crates/uvr-gfx-vulkan" }
+uvr-gfx10-desc = { path = "crates/uvr-gfx10-desc" }
 uvr-guest-mem = { path = "crates/uvr-guest-mem" }
 uvr-hle-audio = { path = "crates/uvr-hle-audio" }
 uvr-hle-d3d12x = { path = "crates/uvr-hle-d3d12x" }

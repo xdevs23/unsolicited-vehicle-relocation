@@ -13,6 +13,7 @@ layer = "hle"
 blake3.workspace = true
 uvr-bridge-abi.workspace = true
 uvr-gfx-core.workspace = true
+uvr-gfx10-desc.workspace = true
 uvr-guest-mem.workspace = true
 uvr-registry-core.workspace = true
 uvr-runtime-core.workspace = true

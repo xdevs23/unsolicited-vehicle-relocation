@@ -7,6 +7,7 @@ use uvr_gfx_core::{
     CompareOp, DescriptorResourceRef, GraphicsBackendConsumer, PipelineResolverFactoryConsumer,
     RecordedGpuOp, SamplerAddressMode, SamplerBorderColor, SamplerDesc, SamplerFilter,
 };
+use uvr_gfx10_desc::{decode_gfx10_sampler_descriptor, encode_gfx10_sampler_descriptor};
 use uvr_guest_mem::GuestBuffer;
 use uvr_runtime_core::ComDispatcher;
 
@@ -14,7 +15,6 @@ use crate::D3D12XModule;
 use crate::abi::{D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, D3D12SamplerDesc};
 use crate::descriptor_mem::{SamplerSlotState, decode_raw_sampler_bytes};
 use crate::guids::IID_ID3D12DEVICE;
-use crate::sampler_decode::{decode_gfx10_sampler_descriptor, encode_gfx10_sampler_descriptor};
 use crate::tests::mock_gfx::{MockGpuState, MockGraphicsBackend};
 use crate::tests::render_present_tests::ok_slot;
 use crate::tests::{create_device_with_iid, make_proxy, ptr_u64};

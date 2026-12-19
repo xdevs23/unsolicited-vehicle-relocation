@@ -5,6 +5,7 @@ use uvr_gfx_core::{
     ComponentSwizzle, DescriptorBindingWrite, DescriptorResourceRef, ImageViewSpec, PixelFormat,
     RecordedGpuOp, SamplerAddressMode, SamplerBorderColor, SamplerFilter,
 };
+use uvr_gfx10_desc::decode_gfx10_sampler_descriptor;
 use uvr_runtime_core::ComDispatcher;
 
 use crate::abi::{
@@ -17,9 +18,7 @@ use crate::descriptor_mem::{
     DescriptorSlotState, ResolvedVaTarget, decode_raw_descriptor_bytes_with_va,
 };
 use crate::error::HRESULT_E_INVALIDARG;
-use crate::sampler_decode::{
-    decode_d3d12_sampler_desc, decode_d3d12_static_sampler, decode_gfx10_sampler_descriptor,
-};
+use crate::sampler_decode::{decode_d3d12_sampler_desc, decode_d3d12_static_sampler};
 use crate::srv_decode::{
     D3D12_SRV_DIMENSION_TEXTURE2DARRAY, D3D12ShaderResourceViewDescRaw,
     D3D12UnorderedAccessViewDescRaw, decode_shader_4_component_mapping,

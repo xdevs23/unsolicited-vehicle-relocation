@@ -86,12 +86,12 @@ fn decode_descriptor_table(
         let base_register = read_u32(data, entry + 8, base_offset)?;
         let register_space = read_u32(data, entry + 12, base_offset)?;
         if include {
-            bindings.push(ResourceBinding {
-                set: register_space,
-                binding: base_register,
+            bindings.push(ResourceBinding::new(
+                register_space,
+                base_register,
                 kind,
                 count,
-            });
+            ));
         }
     }
     Ok(())
@@ -119,12 +119,12 @@ fn decode_parameter(
                 ));
             }
             if include {
-                bindings.push(ResourceBinding {
-                    set: register_space,
-                    binding: shader_register,
-                    kind: ResourceKind::RootConstants { num_32bit_values },
-                    count: BindingCount::Fixed(1),
-                });
+                bindings.push(ResourceBinding::new(
+                    register_space,
+                    shader_register,
+                    ResourceKind::RootConstants { num_32bit_values },
+                    BindingCount::Fixed(1),
+                ));
             }
             Ok(())
         }
@@ -145,12 +145,12 @@ fn decode_parameter(
                 _ => ResourceKind::StorageBuffer,
             };
             if include {
-                bindings.push(ResourceBinding {
-                    set: register_space,
-                    binding: shader_register,
+                bindings.push(ResourceBinding::new(
+                    register_space,
+                    shader_register,
                     kind,
-                    count: BindingCount::Fixed(1),
-                });
+                    BindingCount::Fixed(1),
+                ));
             }
             Ok(())
         }
@@ -198,12 +198,12 @@ fn decode_static_samplers(
         let include =
             visibility_matches_stage(visibility, stage, base_offset.saturating_add(entry + 48))?;
         if include {
-            bindings.push(ResourceBinding {
-                set: register_space,
-                binding: shader_register,
-                kind: ResourceKind::Sampler,
-                count: BindingCount::Fixed(1),
-            });
+            bindings.push(ResourceBinding::new(
+                register_space,
+                shader_register,
+                ResourceKind::Sampler,
+                BindingCount::Fixed(1),
+            ));
         }
     }
     Ok(())

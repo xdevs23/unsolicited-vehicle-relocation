@@ -50,12 +50,12 @@ fn lifts_llvm_assembled_vertex_shader_with_smem_pos0_and_param0_exports() {
         stage: ShaderStage::Vertex,
         hw_stage: ShaderStage::Vertex,
         bytecode: bytecode.to_vec(),
-        bindings: vec![ResourceBinding {
-            set: 0,
-            binding: 0,
-            kind: ResourceKind::UniformBuffer,
-            count: BindingCount::Fixed(1),
-        }],
+        bindings: vec![ResourceBinding::new(
+            0,
+            0,
+            ResourceKind::UniformBuffer,
+            BindingCount::Fixed(1),
+        )],
         register_contract: plain_contract(8, 2, WaveSize::Wave32, [1, 1, 1]),
         content_digest: [0u8; 32],
     };
@@ -109,18 +109,8 @@ fn lifts_llvm_assembled_fragment_shader_with_vintrp_mimg_fmac_sin_mrt0_and_demot
         hw_stage: ShaderStage::Fragment,
         bytecode: bytecode.to_vec(),
         bindings: vec![
-            ResourceBinding {
-                set: 0,
-                binding: 2,
-                kind: ResourceKind::SampledTexture,
-                count: BindingCount::Fixed(1),
-            },
-            ResourceBinding {
-                set: 0,
-                binding: 1,
-                kind: ResourceKind::Sampler,
-                count: BindingCount::Fixed(1),
-            },
+            ResourceBinding::new(0, 2, ResourceKind::SampledTexture, BindingCount::Fixed(1)),
+            ResourceBinding::new(0, 1, ResourceKind::Sampler, BindingCount::Fixed(1)),
         ],
         register_contract: RegisterContract {
             user_sgpr_count: 12,
@@ -223,12 +213,12 @@ fn lifts_llvm_compute_shader_with_predicated_stores_loop_merge_ordering_and_unif
             stage: ShaderStage::Compute,
             hw_stage: ShaderStage::Compute,
             bytecode: llvm_compute_shader_bytes(wave_size),
-            bindings: vec![ResourceBinding {
-                set: 0,
-                binding: 1,
-                kind: ResourceKind::StorageBuffer,
-                count: BindingCount::Fixed(1),
-            }],
+            bindings: vec![ResourceBinding::new(
+                0,
+                1,
+                ResourceKind::StorageBuffer,
+                BindingCount::Fixed(1),
+            )],
             register_contract: plain_contract(4, 1, wave_size, [64, 1, 1]),
             content_digest: [2u8; 32],
         };

@@ -17,7 +17,8 @@ pub use ir::{
     SubgroupOp, UnaryOp, ValueId,
 };
 pub use stage::{
-    BindingCount, InterpolationMode, RegisterContract, ResourceBinding, ResourceKind, ShaderStage,
+    BindingCount, CompareOp, InterpolationMode, RegisterContract, ResourceBinding, ResourceKind,
+    SamplerAddressMode, SamplerBorderColor, SamplerDesc, SamplerFilter, ShaderStage,
     VertexInputSemantic, WaveSize,
 };
 pub use target::{LoweringFeatureFlags, LoweringTarget};
@@ -143,12 +144,12 @@ mod tests {
             wave_size: WaveSize::Wave32,
             workgroup_size: [64, 1, 1],
             entry_block: entry,
-            bindings: vec![ResourceBinding {
-                set: 0,
-                binding: 1,
-                kind: ResourceKind::StorageBuffer,
-                count: BindingCount::Fixed(1),
-            }],
+            bindings: vec![ResourceBinding::new(
+                0,
+                1,
+                ResourceKind::StorageBuffer,
+                BindingCount::Fixed(1),
+            )],
             blocks: vec![IrBlock {
                 id: entry,
                 instructions: vec![

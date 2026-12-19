@@ -8,9 +8,15 @@ use uvr_gfx_core::{
     StageBytecodeRef,
 };
 use uvr_shader_core::{
-    BindingCount, LoweringTarget, ResourceBinding, ResourceKind, ShaderStageTools,
+    BindingCount, IrModule, LoweringTarget, ResourceBinding, ResourceKind, ShaderStageTools,
     VertexInputSemantic,
 };
+
+#[derive(Debug, Clone)]
+pub struct LiftedStageEntry {
+    pub module: IrModule,
+    pub vertex_inputs: Vec<VertexInputSemantic>,
+}
 
 #[derive(Debug, Clone)]
 pub struct CompiledStageEntry {
@@ -22,11 +28,10 @@ pub struct CompiledStageEntry {
     pub workgroup_size: [u32; 3],
 }
 
-pub fn compile_stage(
+pub fn lift_stage(
     tools: &ShaderStageTools,
-    target: &LoweringTarget,
     stage_ref: StageBytecodeRef<'_>,
-) -> Result<CompiledStageEntry, GfxError> {
+) -> Result<LiftedStageEntry, GfxError> {
     let mut decoded = None;
     let mut last_decode_err = None;
     for decoder in &tools.decoders {
@@ -67,7 +72,20 @@ pub fn compile_stage(
         }
     })?;
 
-    let spv = tools.emitter.emit(&module, target).map_err(|err| {
+    Ok(LiftedStageEntry {
+        module,
+        vertex_inputs: container.register_contract.vertex_inputs,
+    })
+}
+
+pub fn emit_stage(
+    tools: &ShaderStageTools,
+    target: &LoweringTarget,
+    stage_ref: StageBytecodeRef<'_>,
+    module: &IrModule,
+    vertex_inputs: Vec<VertexInputSemantic>,
+) -> Result<CompiledStageEntry, GfxError> {
+    let spv = tools.emitter.emit(module, target).map_err(|err| {
         eprintln!(
             "uvr-shader-tiers: emit failed stage={:?} digest={} err={err}",
             stage_ref.stage, stage_ref.digest
@@ -96,10 +114,10 @@ pub fn compile_stage(
             required_subgroup_size: spv.required_subgroup_size,
             require_full_subgroups: spv.require_full_subgroups,
         },
-        bindings: module.bindings,
+        bindings: module.bindings.clone(),
         image_component_types: spv.image_component_types,
         image_view_kinds: spv.image_view_kinds,
-        vertex_inputs: container.register_contract.vertex_inputs,
+        vertex_inputs,
         workgroup_size: module.workgroup_size,
     })
 }
@@ -166,7 +184,9 @@ pub fn build_pipeline_layout_desc(
                 ResourceKind::StorageBuffer => DescriptorBindingKind::StorageBuffer,
                 ResourceKind::SampledTexture => DescriptorBindingKind::SampledTexture,
                 ResourceKind::StorageTexture => DescriptorBindingKind::StorageTexture,
-                ResourceKind::Sampler => DescriptorBindingKind::Sampler,
+                ResourceKind::Sampler | ResourceKind::InlineSampler(_) => {
+                    DescriptorBindingKind::Sampler
+                }
             };
             let count = match binding.count {
                 BindingCount::Fixed(n) => n.max(1),

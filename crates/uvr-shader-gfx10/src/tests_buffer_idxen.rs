@@ -74,12 +74,7 @@ fn mtbuf(enc: BufferEnc, format: u8) -> [u32; 2] {
 }
 
 fn fixed_binding(binding: u32, kind: ResourceKind) -> ResourceBinding {
-    ResourceBinding {
-        set: 0,
-        binding,
-        kind,
-        count: BindingCount::Fixed(1),
-    }
+    ResourceBinding::new(0, binding, kind, BindingCount::Fixed(1))
 }
 
 fn lift_vertex(words: &[u32], bindings: Vec<ResourceBinding>) -> IrModule {

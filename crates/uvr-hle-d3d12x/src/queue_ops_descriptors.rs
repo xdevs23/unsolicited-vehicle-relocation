@@ -2,7 +2,9 @@
 
 use std::collections::HashMap;
 
-use uvr_gfx_core::{BufferHandle, DescriptorBindingWrite, DescriptorResourceRef, SamplerDesc};
+use uvr_gfx_core::{
+    BufferHandle, DescriptorBindingWrite, DescriptorResourceRef, InlineSamplerBinding, SamplerDesc,
+};
 
 use crate::abi::{D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, descriptor_increment_size};
 use crate::descriptor_mem::{SamplerSlotState, read_heap_slot_sampler};
@@ -295,6 +297,7 @@ fn append_root_view_writes(
 }
 
 pub(crate) struct DescriptorWriteInputs<'a> {
+    pub inline_samplers: &'a [InlineSamplerBinding],
     pub root_views: &'a [BoundRootView],
     pub root_tables: &'a [(u32, u64)],
     pub root_signature: Option<u64>,
@@ -308,7 +311,16 @@ pub(crate) fn build_descriptor_writes(
     desc_cache: &mut DescriptorTableCache,
     inputs: &DescriptorWriteInputs<'_>,
 ) -> Vec<DescriptorBindingWrite> {
-    let mut out = WriteCollector::with_capacity(inputs.root_views.len() + inputs.root_tables.len());
+    let mut out = WriteCollector::with_capacity(
+        inputs.inline_samplers.len() + inputs.root_views.len() + inputs.root_tables.len(),
+    );
+    for entry in inputs.inline_samplers {
+        out.push(
+            entry.set,
+            entry.binding,
+            DescriptorResourceRef::Sampler(entry.desc),
+        );
+    }
     append_root_view_writes(ctx, inputs.root_views, RootViewPass::Resource, &mut out);
 
     let mut slot0_aliases: Vec<(u32, u32, DescriptorResourceRef)> = Vec::new();

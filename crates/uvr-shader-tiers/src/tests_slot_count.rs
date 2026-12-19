@@ -33,58 +33,33 @@ impl ContainerDecoder for MultiBindingDecoder {
             Some(1) => (
                 ShaderStage::Vertex,
                 vec![
-                    ResourceBinding {
-                        set: 0,
-                        binding: 0,
-                        kind: ResourceKind::UniformBuffer,
-                        count: BindingCount::Fixed(1),
-                    },
-                    ResourceBinding {
-                        set: 0,
-                        binding: 4,
-                        kind: ResourceKind::StorageBuffer,
-                        count: BindingCount::Fixed(1),
-                    },
-                    ResourceBinding {
-                        set: 2,
-                        binding: 10,
-                        kind: ResourceKind::Sampler,
-                        count: BindingCount::Fixed(1),
-                    },
+                    ResourceBinding::new(0, 0, ResourceKind::UniformBuffer, BindingCount::Fixed(1)),
+                    ResourceBinding::new(0, 4, ResourceKind::StorageBuffer, BindingCount::Fixed(1)),
+                    ResourceBinding::new(2, 10, ResourceKind::Sampler, BindingCount::Fixed(1)),
                 ],
             ),
             Some(2) => (
                 ShaderStage::Fragment,
                 vec![
-                    ResourceBinding {
-                        set: 1,
-                        binding: 2,
-                        kind: ResourceKind::SampledTexture,
-                        count: BindingCount::Fixed(1),
-                    },
-                    ResourceBinding {
-                        set: 2,
-                        binding: 12,
-                        kind: ResourceKind::Sampler,
-                        count: BindingCount::Fixed(1),
-                    },
+                    ResourceBinding::new(
+                        1,
+                        2,
+                        ResourceKind::SampledTexture,
+                        BindingCount::Fixed(1),
+                    ),
+                    ResourceBinding::new(2, 12, ResourceKind::Sampler, BindingCount::Fixed(1)),
                 ],
             ),
             _ => (
                 ShaderStage::Compute,
                 vec![
-                    ResourceBinding {
-                        set: 3,
-                        binding: 3,
-                        kind: ResourceKind::StorageTexture,
-                        count: BindingCount::Fixed(1),
-                    },
-                    ResourceBinding {
-                        set: 2,
-                        binding: 9,
-                        kind: ResourceKind::Sampler,
-                        count: BindingCount::Fixed(1),
-                    },
+                    ResourceBinding::new(
+                        3,
+                        3,
+                        ResourceKind::StorageTexture,
+                        BindingCount::Fixed(1),
+                    ),
+                    ResourceBinding::new(2, 9, ResourceKind::Sampler, BindingCount::Fixed(1)),
                 ],
             ),
         };
@@ -228,30 +203,10 @@ fn pipeline_layout_desc_preserves_image_component_types_and_distinct_layout_keys
             require_full_subgroups: false,
         },
         bindings: vec![
-            ResourceBinding {
-                set: 0,
-                binding: 0,
-                kind: ResourceKind::UniformBuffer,
-                count: BindingCount::Fixed(1),
-            },
-            ResourceBinding {
-                set: 2,
-                binding: 0,
-                kind: ResourceKind::Sampler,
-                count: BindingCount::Fixed(1),
-            },
-            ResourceBinding {
-                set: 3,
-                binding: 0,
-                kind: ResourceKind::StorageTexture,
-                count: BindingCount::Fixed(1),
-            },
-            ResourceBinding {
-                set: 3,
-                binding: 1,
-                kind: ResourceKind::StorageTexture,
-                count: BindingCount::Fixed(1),
-            },
+            ResourceBinding::new(0, 0, ResourceKind::UniformBuffer, BindingCount::Fixed(1)),
+            ResourceBinding::new(2, 0, ResourceKind::Sampler, BindingCount::Fixed(1)),
+            ResourceBinding::new(3, 0, ResourceKind::StorageTexture, BindingCount::Fixed(1)),
+            ResourceBinding::new(3, 1, ResourceKind::StorageTexture, BindingCount::Fixed(1)),
         ],
         image_component_types: BTreeMap::from([
             ((3, 0), ImageComponentType::Float),
@@ -320,12 +275,12 @@ fn build_pipeline_layout_desc_rejects_conflicting_cross_stage_image_metadata() {
             required_subgroup_size: None,
             require_full_subgroups: false,
         },
-        bindings: vec![ResourceBinding {
-            set: 1,
-            binding: 0,
-            kind: ResourceKind::SampledTexture,
-            count: BindingCount::Fixed(1),
-        }],
+        bindings: vec![ResourceBinding::new(
+            1,
+            0,
+            ResourceKind::SampledTexture,
+            BindingCount::Fixed(1),
+        )],
         image_component_types: component.into_iter().map(|c| ((1, 0), c)).collect(),
         image_view_kinds: view_kind.into_iter().map(|v| ((1, 0), v)).collect(),
         vertex_inputs: Vec::new(),

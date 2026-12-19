@@ -8,6 +8,7 @@ use uvr_gfx_core::{
     PipelineResolverFactoryConsumer, RecordedGpuOp, SamplerAddressMode, SamplerBorderColor,
     SamplerDesc, SamplerFilter,
 };
+use uvr_gfx10_desc::decode_gfx10_sampler_descriptor;
 use uvr_guest_mem::GuestBuffer;
 use uvr_runtime_core::{ComDispatcher, ComInvokeContext, ComInvokeOutcome, CreatedComObject};
 
@@ -23,7 +24,6 @@ use crate::error::HRESULT_S_OK;
 use crate::guids::IID_ID3D12DEVICE;
 use crate::pso_abi::D3D12GraphicsPipelineStateDescRaw;
 use crate::rootsig::{RootSignatureModel, RootSignatureVersion};
-use crate::sampler_decode::decode_gfx10_sampler_descriptor;
 use crate::tests::mock_gfx::{MockGpuState, MockGraphicsBackend};
 use crate::tests::pso_tests::{bytecode_ref, make_dummy_dxbc};
 use crate::tests::render_present_tests::{committed_resource, ok_slot, tex2d_desc};

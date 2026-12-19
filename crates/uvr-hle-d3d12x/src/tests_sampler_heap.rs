@@ -6,11 +6,11 @@ use std::sync::{Arc, Mutex};
 use uvr_bridge_abi::{ComInterfaceId, clear_com_vtables};
 use uvr_gfx_core::{
     DescriptorBindingWrite, DescriptorResourceRef, DrawVariantKey, FrameOptimizationReport,
-    FramePaceSample, GfxError, GraphicsBackendConsumer, GraphicsDevice, PipelineCacheStats,
-    PipelineHandle, PipelineResolver, PipelineResolverConfig, PipelineResolverFactory,
-    PipelineResolverFactoryConsumer, PipelineStateDescriptor, PipelineTier, RecordedGpuOp,
-    ResolvedPipeline, SamplerAddressMode, SamplerBorderColor, SamplerDesc, SamplerFilter,
-    StageBytecodeRef,
+    FramePaceSample, GfxError, GraphicsBackendConsumer, GraphicsDevice, InlineSamplerBinding,
+    PipelineCacheStats, PipelineHandle, PipelineResolver, PipelineResolverConfig,
+    PipelineResolverFactory, PipelineResolverFactoryConsumer, PipelineStateDescriptor,
+    PipelineTier, RecordedGpuOp, ResolvedPipeline, SamplerAddressMode, SamplerBorderColor,
+    SamplerDesc, SamplerFilter, StageBytecodeRef,
 };
 use uvr_guest_mem::GuestBuffer;
 use uvr_runtime_core::{ComDispatcher, ComInvokeContext, ComInvokeOutcome, CreatedComObject};
@@ -360,6 +360,9 @@ impl PipelineResolver for SplitSlotResolver {
     }
     fn pipeline_sampler_slot_count(&self, _: PipelineHandle) -> Option<u32> {
         Some(self.sampler_slots)
+    }
+    fn pipeline_inline_samplers(&self, _: PipelineHandle) -> Option<Vec<InlineSamplerBinding>> {
+        Some(Vec::new())
     }
     fn compute_workgroup_size(&self, _: PipelineHandle) -> Option<[u32; 3]> {
         None
