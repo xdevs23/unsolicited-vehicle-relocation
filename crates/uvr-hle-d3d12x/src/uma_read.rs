@@ -270,7 +270,13 @@ pub(crate) fn append_aligned_uma_slice(
         .checked_add(mask)
         .map(|v| v & !mask)
         .ok_or(D3D12XError::OutOfMemory)?;
+    let final_len = aligned_offset
+        .checked_add(src.len())
+        .ok_or(D3D12XError::OutOfMemory)?;
     let offset_u64 = u64::try_from(aligned_offset).map_err(|_| D3D12XError::OutOfMemory)?;
+    bytes
+        .try_reserve(final_len - bytes.len())
+        .map_err(|_| D3D12XError::OutOfMemory)?;
     bytes.resize(aligned_offset, 0);
     bytes.extend_from_slice(src);
     Ok(offset_u64)

@@ -28,9 +28,12 @@ const KIND_IMAGE_SRV_VIEW: u32 = 7;
 const KIND_IMAGE_UAV_VIEW: u32 = 8;
 const MIN_GFX10_BUFFER_VA: u64 = 0x1_0000;
 const GFX10_VA_HI_MASK: u32 = 0xFFFF;
+const GFX10_BUF_VA_NONCANONICAL_BIT: u32 = 0x8000;
 const GFX10_STRIDE_SHIFT: u32 = 16;
 const GFX10_STRIDE_MASK: u32 = 0x3FFF;
 const GFX10_RSRC_TYPE_SHIFT: u32 = 28;
+const GFX10_BUF_FORMAT_SHIFT: u32 = 12;
+const GFX10_BUF_FORMAT_MASK: u32 = 0x7F;
 const GFX10_BUF_OOB_SELECT_SHIFT: u32 = 28;
 const GFX10_BUF_TYPE_SHIFT: u32 = 30;
 const GFX10_BUF_RESERVED_MASK: u32 = (1 << 27) | (0x3 << 19);
@@ -178,6 +181,12 @@ impl TaggedGuestDescriptor {
     }
 }
 
+fn has_valid_gfx10_dst_sels(w3: u32) -> bool {
+    [0u32, 3, 6, 9]
+        .into_iter()
+        .all(|shift| !matches!((w3 >> shift) & 0x7, 2 | 3))
+}
+
 fn decode_gfx10_buffer_descriptor(
     bytes: [u8; 32],
     resolve_va: impl FnOnce(u64) -> Option<ResolvedVaTarget>,
@@ -186,7 +195,13 @@ fn decode_gfx10_buffer_descriptor(
     let w1 = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
     let w2 = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
     let w3 = u32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]);
-    if w3 == 0 || (w3 >> GFX10_BUF_TYPE_SHIFT) != 0 || (w3 & GFX10_BUF_RESERVED_MASK) != 0 {
+    if w3 == 0
+        || (w1 & GFX10_BUF_VA_NONCANONICAL_BIT) != 0
+        || (w3 >> GFX10_BUF_TYPE_SHIFT) != 0
+        || (w3 & GFX10_BUF_RESERVED_MASK) != 0
+        || ((w3 >> GFX10_BUF_FORMAT_SHIFT) & GFX10_BUF_FORMAT_MASK) == 0
+        || !has_valid_gfx10_dst_sels(w3)
+    {
         return None;
     }
     let gpu_va = (u64::from(w1 & GFX10_VA_HI_MASK) << 32) | u64::from(w0);

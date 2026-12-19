@@ -73,10 +73,11 @@ fn overlapping_aligned_slices_coalesce_into_single_union_span() {
     }
 
     let mut packed_bytes = Vec::new();
-    let offsets = match pack_raw_uma_slices(&slices, align, None, &mut packed_bytes) {
-        Ok(map) => map,
-        Err(err) => panic!("pack_raw_uma_slices failed: {err:?}"),
-    };
+    let offsets =
+        match pack_raw_uma_slices(&slices, align, Some(134_217_728), None, &mut packed_bytes) {
+            Ok(map) => map,
+            Err(err) => panic!("pack_raw_uma_slices failed: {err:?}"),
+        };
 
     let union_size = 32_768usize;
     assert_eq!(packed_bytes.len(), union_size);
@@ -120,7 +121,7 @@ fn unreadable_huge_slice_does_not_poison_overlapping_valid_slice() {
     ]);
 
     let mut packed_bytes = Vec::new();
-    let offsets = match pack_raw_uma_slices(&slices, align, None, &mut packed_bytes) {
+    let offsets = match pack_raw_uma_slices(&slices, align, None, None, &mut packed_bytes) {
         Ok(map) => map,
         Err(err) => panic!("pack_raw_uma_slices failed: {err:?}"),
     };
@@ -157,10 +158,11 @@ fn unaligned_slice_receives_entry_aligned_staging_offset() {
     slices.extend([(aligned_base, aligned_size), (unaligned_va, unaligned_size)]);
 
     let mut packed_bytes = Vec::new();
-    let offsets = match pack_raw_uma_slices(&slices, align, None, &mut packed_bytes) {
-        Ok(map) => map,
-        Err(err) => panic!("pack_raw_uma_slices failed: {err:?}"),
-    };
+    let offsets =
+        match pack_raw_uma_slices(&slices, align, Some(134_217_728), None, &mut packed_bytes) {
+            Ok(map) => map,
+            Err(err) => panic!("pack_raw_uma_slices failed: {err:?}"),
+        };
 
     assert_eq!(offsets.len(), 2);
     let Some(&aligned_off) = offsets.get(&(aligned_base, aligned_size)) else {
@@ -196,7 +198,13 @@ fn span_with_unmapped_interior_hole_falls_back_to_valid_subslices() {
 
     let mut packed_bytes = Vec::new();
     let page_store_ref: &dyn PhysicalPageStore = store.as_ref();
-    let offsets = match pack_raw_uma_slices(&slices, 256, Some(page_store_ref), &mut packed_bytes) {
+    let offsets = match pack_raw_uma_slices(
+        &slices,
+        256,
+        Some(134_217_728),
+        Some(page_store_ref),
+        &mut packed_bytes,
+    ) {
         Ok(map) => map,
         Err(err) => panic!("pack_raw_uma_slices failed: {err:?}"),
     };
@@ -282,4 +290,47 @@ fn execute_command_lists_coalesces_overlapping_raw_uma_vertex_buffers() {
         assert_eq!(bound_offsets, vec![0, 256, 512]);
     }
     h.release();
+}
+
+#[test]
+fn raw_uma_pack_skips_slices_over_max_buffer_size_and_coalesces_valid_overlap() {
+    let backing = make_patterned_guest_buffer(16_384, 0x63);
+    let align = 256usize;
+    let align_u64 = 256u64;
+    let aligned_base = (backing.addr() + align_u64 - 1) & !(align_u64 - 1);
+    let head_pad = expect_usize(aligned_base - backing.addr());
+    let max_buffer_size = Some(2_048u64);
+
+    let mut slices = BTreeSet::new();
+    slices.extend([
+        (aligned_base, 4_096),
+        (aligned_base, 1_536),
+        (aligned_base + 1_024, 1_536),
+        (aligned_base + 4_096, 1_024),
+        (aligned_base + 5_120, 1_024),
+    ]);
+
+    let mut packed_bytes = Vec::new();
+    let offsets =
+        match pack_raw_uma_slices(&slices, align, max_buffer_size, None, &mut packed_bytes) {
+            Ok(map) => map,
+            Err(err) => panic!("pack_raw_uma_slices failed: {err:?}"),
+        };
+
+    assert!(!offsets.contains_key(&(aligned_base, 4_096)));
+    assert_eq!(offsets.len(), 4);
+    assert_eq!(offsets.get(&(aligned_base, 1_536)), Some(&0));
+    assert_eq!(offsets.get(&(aligned_base + 1_024, 1_536)), Some(&1_024));
+    assert_eq!(offsets.get(&(aligned_base + 4_096, 1_024)), Some(&2_560));
+    assert_eq!(offsets.get(&(aligned_base + 5_120, 1_024)), Some(&3_584));
+    assert_eq!(packed_bytes.len(), 4_608);
+
+    let Some(expected_ab) = backing.read_at(head_pad, 2_560) else {
+        panic!("backing read AB failed");
+    };
+    let Some(expected_cd) = backing.read_at(head_pad + 4_096, 2_048) else {
+        panic!("backing read CD failed");
+    };
+    assert_eq!(&packed_bytes[0..2_560], expected_ab.as_slice());
+    assert_eq!(&packed_bytes[2_560..4_608], expected_cd.as_slice());
 }

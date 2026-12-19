@@ -275,6 +275,16 @@ pub(crate) fn pack_uma_image_candidates(
     let packed_list = run_indexed_parallel(candidates, |cand| {
         pack_single_image_candidate(cand, layout_calc, page_store)
     })?;
+    let mut final_len = bytes.len();
+    for packed in packed_list.iter().flatten() {
+        final_len = final_len
+            .checked_next_multiple_of(packed.align)
+            .and_then(|aligned| aligned.checked_add(packed.bytes.len()))
+            .ok_or(D3D12XError::OutOfMemory)?;
+    }
+    bytes
+        .try_reserve(final_len - bytes.len())
+        .map_err(|_| D3D12XError::OutOfMemory)?;
     let mut uploads = Vec::new();
     let mut digest_commits = Vec::new();
     for packed in packed_list.into_iter().flatten() {

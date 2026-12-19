@@ -219,14 +219,18 @@ fn queue_slot31_masks_dirty_u32_args_decodes_all_range_kinds_and_invalidates_dig
     hx.module
         .attach_physical_page_store(Arc::clone(&store) as Arc<dyn PhysicalPageStore>);
 
-    let tex_buf = guest_buf(128 * 1024);
-    assert!(tex_buf.write_at(0, &[0x55; 64]));
-    let other_buf = guest_buf(64 * 1024);
-    assert!(other_buf.write_at(0, &[0x77; 64]));
+    let region = guest_buf(640 * 1024);
+    let aligned_base = (region.addr() + 0xFFFFu64) & !0xFFFFu64;
+    let Ok(tex_offset) = usize::try_from(aligned_base - region.addr()) else {
+        panic!("aligned offset must fit in usize");
+    };
+    let other_offset = tex_offset + 512 * 1024;
+    assert!(region.write_at(tex_offset, &[0x55; 64]));
+    assert!(region.write_at(other_offset, &[0x77; 64]));
 
     let tex_desc = placed_tex_desc(16, 4, 61, 0x100, 0);
-    let tex_res = create_placed_tex(&hx.module, hx.dev, tex_buf.addr(), &tex_desc);
-    let other_res = create_placed_tex(&hx.module, hx.dev, other_buf.addr(), &tex_desc);
+    let tex_res = create_placed_tex(&hx.module, hx.dev, aligned_base, &tex_desc);
+    let other_res = create_placed_tex(&hx.module, hx.dev, aligned_base + 512 * 1024, &tex_desc);
 
     sample_texture_once(&hx, tex_res.handle);
     sample_texture_once(&hx, other_res.handle);
@@ -248,7 +252,7 @@ fn queue_slot31_masks_dirty_u32_args_decodes_all_range_kinds_and_invalidates_dig
     }
 
     let ranges = all_four_raw_ranges();
-    let batch_dst = tex_buf.addr() & !0xFFFFu64;
+    let batch_dst = aligned_base;
     let batches = [D3D12PageMappingBatchRaw {
         destination: batch_dst,
         range_count: 4,
@@ -301,7 +305,7 @@ fn queue_slot31_masks_dirty_u32_args_decodes_all_range_kinds_and_invalidates_dig
 
     release_all(&hx.module, [other_res, tex_res]);
     release_all(&hx.module, hx.owned);
-    drop((other_buf, tex_buf));
+    drop(region);
 }
 
 #[test]

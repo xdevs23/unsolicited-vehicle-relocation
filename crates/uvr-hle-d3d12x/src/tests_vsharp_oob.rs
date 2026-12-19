@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: MIT
 
+#[path = "tests_vsharp_validation.rs"]
+mod vsharp_validation_tests;
+
 use uvr_bridge_abi::ComInterfaceId;
 use uvr_guest_mem::GuestBuffer;
 use uvr_runtime_core::ComDispatcher;

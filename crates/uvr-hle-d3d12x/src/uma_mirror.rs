@@ -86,6 +86,7 @@ struct RectlistCandidate {
 pub(crate) struct UmaStagingSnapshot {
     gpu_device: Arc<dyn GraphicsDevice>,
     entry_align: usize,
+    max_buffer_size: Option<u64>,
     raw_slices: BTreeSet<(u64, u64)>,
     root_view_vas: BTreeSet<u64>,
     rectlist_candidates: Vec<RectlistCandidate>,
@@ -332,11 +333,9 @@ pub(crate) fn snapshot_uma_staging(
     let Some(gpu_device) = tables.gpu_device_for(dev_handle) else {
         return Ok(None);
     };
-    let min_cbv_align = gpu_device
-        .capabilities()
-        .limits
-        .min_uniform_buffer_offset_alignment
-        .get();
+    let limits = &gpu_device.capabilities().limits;
+    let min_cbv_align = limits.min_uniform_buffer_offset_alignment.get();
+    let max_buffer_size = limits.max_buffer_size;
     let entry_align = usize::try_from(min_cbv_align)
         .ok()
         .filter(|a| a.is_power_of_two())
@@ -362,6 +361,7 @@ pub(crate) fn snapshot_uma_staging(
     Ok(Some(UmaStagingSnapshot {
         gpu_device,
         entry_align,
+        max_buffer_size,
         raw_slices,
         root_view_vas,
         rectlist_candidates,
@@ -379,6 +379,7 @@ pub(crate) fn pack_uma_staging(
     let offsets = pack_raw_uma_slices(
         &snapshot.raw_slices,
         snapshot.entry_align,
+        snapshot.max_buffer_size,
         page_store,
         &mut bytes,
     )?;

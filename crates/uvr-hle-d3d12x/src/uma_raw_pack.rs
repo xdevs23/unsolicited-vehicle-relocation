@@ -22,6 +22,7 @@ enum LoadedUmaSpan {
 fn coalesce_readable_raw_spans(
     raw_slices: &BTreeSet<(u64, u64)>,
     entry_align: usize,
+    max_buffer_size: Option<u64>,
     page_store: Option<&dyn PhysicalPageStore>,
 ) -> Result<Vec<RawUmaSpan>, D3D12XError> {
     debug_assert!(entry_align.is_power_of_two());
@@ -29,7 +30,7 @@ fn coalesce_readable_raw_spans(
     let mut aligned_spans: Vec<RawUmaSpan> = Vec::new();
     let mut unaligned_spans: Vec<RawUmaSpan> = Vec::new();
     for &(gpu_va, size) in raw_slices {
-        if size == 0 {
+        if size == 0 || max_buffer_size.is_some_and(|max| size > max) {
             continue;
         }
         let Ok(len) = usize::try_from(size) else {
@@ -93,10 +94,11 @@ fn load_raw_uma_span(
 pub(crate) fn pack_raw_uma_slices(
     raw_slices: &BTreeSet<(u64, u64)>,
     entry_align: usize,
+    max_buffer_size: Option<u64>,
     page_store: Option<&dyn PhysicalPageStore>,
     bytes: &mut Vec<u8>,
 ) -> Result<HashMap<(u64, u64), u64>, D3D12XError> {
-    let spans = coalesce_readable_raw_spans(raw_slices, entry_align, page_store)?;
+    let spans = coalesce_readable_raw_spans(raw_slices, entry_align, max_buffer_size, page_store)?;
     if spans.is_empty() {
         return Ok(HashMap::new());
     }

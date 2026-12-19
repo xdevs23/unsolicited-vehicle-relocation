@@ -50,8 +50,12 @@ fn gfx10_descriptor_type_dispatch_ignores_trailing_bytes_and_preserves_image_sub
     );
 
     let addr256 = va >> 8;
-    let w0 = u32::try_from(addr256 & 0xFFFF_FFFF).unwrap_or(0);
-    let w1 = u32::try_from((addr256 >> 32) & 0xFF).unwrap_or(0);
+    let Ok(w0) = u32::try_from(addr256 & 0xFFFF_FFFF) else {
+        panic!("low 32-bit mask must fit in u32");
+    };
+    let Ok(w1) = u32::try_from((addr256 >> 32) & 0xFF) else {
+        panic!("high 8-bit mask must fit in u32");
+    };
     let identity_swizzle = 4u32 | (5u32 << 3) | (6u32 << 6) | (7u32 << 9);
     let w3_mip = identity_swizzle | (1u32 << 12) | (3u32 << 16) | (13u32 << 28);
     let w4_array = 5u32 | (2u32 << 13);
