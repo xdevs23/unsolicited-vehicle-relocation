@@ -67,6 +67,8 @@ mod tests_sop1_wrexec;
 #[cfg(test)]
 mod tests_sop_scc;
 #[cfg(test)]
+mod tests_ssa;
+#[cfg(test)]
 mod tests_vop3_ops;
 #[cfg(test)]
 mod tests_vop_swap;

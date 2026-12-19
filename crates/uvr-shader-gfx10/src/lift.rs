@@ -471,13 +471,14 @@ pub fn lift_module(
         ctx.ssa.seal_block(header_id);
     }
 
+    let blocks = ctx.ssa.finish();
     Ok(IrModule {
         stage: container.stage,
         hw_stage: container.hw_stage,
         wave_size: program.wave_size,
         workgroup_size: container.register_contract.workgroup_size,
         entry_block: BlockId(0),
-        bindings: reconcile_bindings(&container.bindings, &ctx.ssa.blocks),
-        blocks: ctx.ssa.blocks,
+        bindings: reconcile_bindings(&container.bindings, &blocks),
+        blocks,
     })
 }

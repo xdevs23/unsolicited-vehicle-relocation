@@ -2,102 +2,85 @@
 
 use uvr_shader_core::{ImageOffset, ImageSampleLod, IrOp, ValueId};
 
-fn sub_val(val: &mut ValueId, old: ValueId, new: ValueId) {
-    if *val == old {
-        *val = new;
-    }
-}
-
-fn sub_opt_val(val: &mut Option<ValueId>, old: ValueId, new: ValueId) {
+fn map_opt_val(val: &mut Option<ValueId>, map: &mut impl FnMut(&mut ValueId)) {
     if let Some(inner) = val {
-        sub_val(inner, old, new);
+        map(inner);
     }
 }
 
-fn replace_uses_in_image_op(op: &mut IrOp, old: ValueId, new: ValueId) {
-    match op {
-        IrOp::ImageSample {
-            coords, lod, dref, ..
-        } => {
-            sub_val(coords, old, new);
-            match lod {
-                ImageSampleLod::Implicit => {}
-                ImageSampleLod::Explicit(v) | ImageSampleLod::Bias(v) => sub_val(v, old, new),
-                ImageSampleLod::Grad { dx, dy } => {
-                    sub_val(dx, old, new);
-                    sub_val(dy, old, new);
-                }
-            }
-            sub_opt_val(dref, old, new);
+fn map_image_sample(
+    coords: &mut ValueId,
+    lod: &mut ImageSampleLod,
+    dref: &mut Option<ValueId>,
+    map: &mut impl FnMut(&mut ValueId),
+) {
+    map(coords);
+    match lod {
+        ImageSampleLod::Implicit => {}
+        ImageSampleLod::Explicit(v) | ImageSampleLod::Bias(v) => map(v),
+        ImageSampleLod::Grad { dx, dy } => {
+            map(dx);
+            map(dy);
         }
-        IrOp::ImageGather {
-            coords,
-            dref,
-            offset,
-            ..
-        } => {
-            sub_val(coords, old, new);
-            sub_opt_val(dref, old, new);
-            if let ImageOffset::Dynamic(off) = offset {
-                sub_val(off, old, new);
-            }
-        }
-        IrOp::ImageQuerySize { lod, .. } => sub_val(lod, old, new),
-        IrOp::ImageLoad { coords, sample, .. } => {
-            sub_val(coords, old, new);
-            sub_opt_val(sample, old, new);
-        }
-        IrOp::ImageStore {
-            coords,
-            sample,
-            value,
-            predicate,
-            ..
-        }
-        | IrOp::ImageAtomic {
-            coords,
-            sample,
-            value,
-            predicate,
-            ..
-        } => {
-            sub_val(coords, old, new);
-            sub_opt_val(sample, old, new);
-            sub_val(value, old, new);
-            sub_opt_val(predicate, old, new);
-        }
-        IrOp::ImageAtomicCompareExchange {
-            coords,
-            sample,
-            comparator,
-            value,
-            predicate,
-            ..
-        } => {
-            sub_val(coords, old, new);
-            sub_opt_val(sample, old, new);
-            sub_val(comparator, old, new);
-            sub_val(value, old, new);
-            sub_opt_val(predicate, old, new);
-        }
-        _ => {}
+    }
+    map_opt_val(dref, map);
+}
+
+fn map_image_gather(
+    coords: &mut ValueId,
+    dref: &mut Option<ValueId>,
+    offset: &mut ImageOffset,
+    map: &mut impl FnMut(&mut ValueId),
+) {
+    map(coords);
+    map_opt_val(dref, map);
+    if let ImageOffset::Dynamic(off) = offset {
+        map(off);
     }
 }
 
-fn replace_uses_in_mem_op(op: &mut IrOp, old: ValueId, new: ValueId) {
+fn map_image_rw(
+    coords: &mut ValueId,
+    sample: &mut Option<ValueId>,
+    comparator: Option<&mut ValueId>,
+    value: &mut ValueId,
+    predicate: &mut Option<ValueId>,
+    map: &mut impl FnMut(&mut ValueId),
+) {
+    map(coords);
+    map_opt_val(sample, map);
+    if let Some(cmp) = comparator {
+        map(cmp);
+    }
+    map(value);
+    map_opt_val(predicate, map);
+}
+
+fn map_mem_rw(
+    byte_offset: &mut ValueId,
+    comparator: Option<&mut ValueId>,
+    value: &mut ValueId,
+    predicate: &mut Option<ValueId>,
+    map: &mut impl FnMut(&mut ValueId),
+) {
+    map(byte_offset);
+    if let Some(cmp) = comparator {
+        map(cmp);
+    }
+    map(value);
+    map_opt_val(predicate, map);
+}
+
+fn map_mem_and_image_op(op: &mut IrOp, map: &mut impl FnMut(&mut ValueId)) {
     match op {
-        IrOp::Demote { predicate } => sub_opt_val(predicate, old, new),
         IrOp::StoreOutput {
             value, predicate, ..
         }
         | IrOp::StoreBuiltIn {
             value, predicate, ..
         } => {
-            sub_val(value, old, new);
-            sub_opt_val(predicate, old, new);
-        }
-        IrOp::BufferLoad { byte_offset, .. } | IrOp::SharedLoad { byte_offset } => {
-            sub_val(byte_offset, old, new);
+            map(value);
+            map_opt_val(predicate, map);
         }
         IrOp::BufferStore {
             byte_offset,
@@ -121,11 +104,7 @@ fn replace_uses_in_mem_op(op: &mut IrOp, old: ValueId, new: ValueId) {
             value,
             predicate,
             ..
-        } => {
-            sub_val(byte_offset, old, new);
-            sub_val(value, old, new);
-            sub_opt_val(predicate, old, new);
-        }
+        } => map_mem_rw(byte_offset, None, value, predicate, map),
         IrOp::BufferAtomicCompareExchange {
             byte_offset,
             comparator,
@@ -138,39 +117,92 @@ fn replace_uses_in_mem_op(op: &mut IrOp, old: ValueId, new: ValueId) {
             comparator,
             value,
             predicate,
-        } => {
-            sub_val(byte_offset, old, new);
-            sub_val(comparator, old, new);
-            sub_val(value, old, new);
-            sub_opt_val(predicate, old, new);
+        } => map_mem_rw(byte_offset, Some(comparator), value, predicate, map),
+        IrOp::ImageSample {
+            coords, lod, dref, ..
+        } => map_image_sample(coords, lod, dref, map),
+        IrOp::ImageGather {
+            coords,
+            dref,
+            offset,
+            ..
+        } => map_image_gather(coords, dref, offset, map),
+        IrOp::ImageLoad { coords, sample, .. } => {
+            map(coords);
+            map_opt_val(sample, map);
         }
-        _ => replace_uses_in_image_op(op, old, new),
+        IrOp::ImageStore {
+            coords,
+            sample,
+            value,
+            predicate,
+            ..
+        }
+        | IrOp::ImageAtomic {
+            coords,
+            sample,
+            value,
+            predicate,
+            ..
+        } => map_image_rw(coords, sample, None, value, predicate, map),
+        IrOp::ImageAtomicCompareExchange {
+            coords,
+            sample,
+            comparator,
+            value,
+            predicate,
+            ..
+        } => map_image_rw(coords, sample, Some(comparator), value, predicate, map),
+        _ => {}
     }
 }
 
-pub fn replace_uses_in_op(op: &mut IrOp, old: ValueId, new: ValueId) {
+pub fn map_uses_in_op(op: &mut IrOp, map: &mut impl FnMut(&mut ValueId)) {
     match op {
-        IrOp::Unary { value, .. } | IrOp::Convert { value } | IrOp::Bitcast { value } => {
-            sub_val(value, old, new);
+        IrOp::Const { .. }
+        | IrOp::LoadInput { .. }
+        | IrOp::LoadBuiltIn { .. }
+        | IrOp::Barrier { .. }
+        | IrOp::LoopMerge { .. }
+        | IrOp::Branch { .. }
+        | IrOp::Return
+        | IrOp::Unreachable => {}
+        IrOp::Unary { value, .. }
+        | IrOp::Convert { value }
+        | IrOp::Bitcast { value }
+        | IrOp::Extract { vector: value, .. }
+        | IrOp::BranchConditional { cond: value, .. }
+        | IrOp::BufferLoad {
+            byte_offset: value, ..
         }
-        IrOp::Binary { lhs, rhs, .. } | IrOp::Compare { lhs, rhs, .. } => {
-            sub_val(lhs, old, new);
-            sub_val(rhs, old, new);
-        }
-        IrOp::Fma { a, b, c } => {
-            sub_val(a, old, new);
-            sub_val(b, old, new);
-            sub_val(c, old, new);
-        }
-        IrOp::BitFieldExtract {
-            value,
-            offset,
-            count,
+        | IrOp::SharedLoad { byte_offset: value }
+        | IrOp::ImageQuerySize { lod: value, .. } => map(value),
+        IrOp::Demote { predicate } => map_opt_val(predicate, map),
+        IrOp::Binary { lhs, rhs, .. }
+        | IrOp::Compare { lhs, rhs, .. }
+        | IrOp::Insert {
+            vector: lhs,
+            element: rhs,
             ..
         } => {
-            sub_val(value, old, new);
-            sub_val(offset, old, new);
-            sub_val(count, old, new);
+            map(lhs);
+            map(rhs);
+        }
+        IrOp::Fma { a, b, c }
+        | IrOp::Select {
+            cond: a,
+            if_true: b,
+            if_false: c,
+        }
+        | IrOp::BitFieldExtract {
+            value: a,
+            offset: b,
+            count: c,
+            ..
+        } => {
+            map(a);
+            map(b);
+            map(c);
         }
         IrOp::BitFieldInsert {
             base,
@@ -178,43 +210,34 @@ pub fn replace_uses_in_op(op: &mut IrOp, old: ValueId, new: ValueId) {
             offset,
             count,
         } => {
-            sub_val(base, old, new);
-            sub_val(insert, old, new);
-            sub_val(offset, old, new);
-            sub_val(count, old, new);
+            map(base);
+            map(insert);
+            map(offset);
+            map(count);
         }
-        IrOp::Select {
-            cond,
-            if_true,
-            if_false,
-        } => {
-            sub_val(cond, old, new);
-            sub_val(if_true, old, new);
-            sub_val(if_false, old, new);
-        }
-        IrOp::Construct { elements } => {
+        IrOp::Construct { elements } | IrOp::Subgroup { args: elements, .. } => {
             for elem in elements {
-                sub_val(elem, old, new);
+                map(elem);
             }
-        }
-        IrOp::Extract { vector, .. } => sub_val(vector, old, new),
-        IrOp::Insert {
-            vector, element, ..
-        } => {
-            sub_val(vector, old, new);
-            sub_val(element, old, new);
         }
         IrOp::Phi { incoming } => {
             for (_, v) in incoming {
-                sub_val(v, old, new);
+                map(v);
             }
         }
-        IrOp::Subgroup { args, .. } => {
-            for arg in args {
-                sub_val(arg, old, new);
-            }
-        }
-        IrOp::BranchConditional { cond, .. } => sub_val(cond, old, new),
-        _ => replace_uses_in_mem_op(op, old, new),
+        IrOp::StoreOutput { .. }
+        | IrOp::StoreBuiltIn { .. }
+        | IrOp::BufferStore { .. }
+        | IrOp::BufferAtomic { .. }
+        | IrOp::SharedStore { .. }
+        | IrOp::SharedAtomic { .. }
+        | IrOp::BufferAtomicCompareExchange { .. }
+        | IrOp::SharedAtomicCompareExchange { .. }
+        | IrOp::ImageSample { .. }
+        | IrOp::ImageGather { .. }
+        | IrOp::ImageLoad { .. }
+        | IrOp::ImageStore { .. }
+        | IrOp::ImageAtomic { .. }
+        | IrOp::ImageAtomicCompareExchange { .. } => map_mem_and_image_op(op, map),
     }
 }
