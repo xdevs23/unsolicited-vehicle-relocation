@@ -75,6 +75,10 @@ impl PipelineResolver for ComputeWorkgroupResolver {
         Ok(0)
     }
 
+    fn persist_cache_snapshot(&self) -> Result<u64, GfxError> {
+        Ok(0)
+    }
+
     fn persist_cache_on_shutdown(&self) -> Result<u64, GfxError> {
         Ok(0)
     }

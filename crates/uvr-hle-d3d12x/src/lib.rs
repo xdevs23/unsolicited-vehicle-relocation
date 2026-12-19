@@ -175,6 +175,9 @@ mod tests_uma_image_sync;
 mod tests_uma_image_sync_state;
 #[cfg(test)]
 #[forbid(unsafe_code)]
+mod tests_uma_read;
+#[cfg(test)]
+#[forbid(unsafe_code)]
 mod tests_uma_skip;
 #[cfg(test)]
 #[forbid(unsafe_code)]

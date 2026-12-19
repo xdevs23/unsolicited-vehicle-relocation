@@ -345,8 +345,31 @@ fn write_file_atomic(target: &Path, data: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
+#[must_use]
+pub fn digest_non_empty(bytes: &[u8]) -> Option<[u8; DIGEST_LEN]> {
+    (!bytes.is_empty()).then(|| *blake3::hash(bytes).as_bytes())
+}
+
+#[must_use]
+pub fn digest_winners(winners: &BTreeMap<ContentDigest, WinnerRecord>) -> Option<[u8; DIGEST_LEN]> {
+    if winners.is_empty() {
+        return None;
+    }
+    let mut hasher = blake3::Hasher::new();
+    let mut h = &mut hasher;
+    for (key, record) in winners {
+        h = h
+            .update(key.as_bytes())
+            .update(&[record.strategy.to_tag()])
+            .update(&record.build_us.to_le_bytes());
+    }
+    Some(*h.finalize().as_bytes())
+}
+
+#[derive(Default)]
 pub struct StartupCacheData {
     pub loaded_vkcache_bytes: u64,
+    pub loaded_vkcache_digest: Option<[u8; DIGEST_LEN]>,
     pub warm_winners: BTreeMap<ContentDigest, WinnerRecord>,
 }
 
@@ -355,34 +378,37 @@ pub fn load_startup_cache(cache_dir: &Path, device: &dyn GraphicsDevice) -> Star
     let identity = device.capabilities().pipeline_cache_id;
     let paths = cache_paths_for(cache_dir, &identity);
 
-    let loaded_vkcache_bytes = match fs::read(&paths.vkcache) {
+    let (loaded_vkcache_bytes, loaded_vkcache_digest) = match fs::read(&paths.vkcache) {
         Ok(raw) => match decode_vkcache(&identity, &raw) {
             Ok(payload) if !payload.is_empty() => match device.import_pipeline_cache(payload) {
-                Ok(()) => u64::try_from(payload.len()).unwrap_or(u64::MAX),
+                Ok(()) => (
+                    u64::try_from(payload.len()).unwrap_or(u64::MAX),
+                    digest_non_empty(payload),
+                ),
                 Err(err) => {
                     eprintln!(
                         "uvr-shader-tiers: ignoring unusable pipeline cache {}: {err}",
                         paths.vkcache.display()
                     );
-                    0
+                    (0, None)
                 }
             },
-            Ok(_) => 0,
+            Ok(_) => (0, None),
             Err(reason) => {
                 eprintln!(
                     "uvr-shader-tiers: rejecting pipeline cache {}: {reason}",
                     paths.vkcache.display()
                 );
-                0
+                (0, None)
             }
         },
-        Err(err) if err.kind() == ErrorKind::NotFound => 0,
+        Err(err) if err.kind() == ErrorKind::NotFound => (0, None),
         Err(err) => {
             eprintln!(
                 "uvr-shader-tiers: failed reading pipeline cache {}: {err}",
                 paths.vkcache.display()
             );
-            0
+            (0, None)
         }
     };
 
@@ -409,6 +435,7 @@ pub fn load_startup_cache(cache_dir: &Path, device: &dyn GraphicsDevice) -> Star
 
     StartupCacheData {
         loaded_vkcache_bytes,
+        loaded_vkcache_digest,
         warm_winners,
     }
 }

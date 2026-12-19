@@ -148,6 +148,18 @@ unsafe fn process_vm_transfer(
 }
 
 #[cfg(target_os = "linux")]
+#[must_use]
+pub fn os_page_size() -> usize {
+    rustix::param::page_size()
+}
+
+#[cfg(not(target_os = "linux"))]
+#[must_use]
+pub fn os_page_size() -> usize {
+    4096
+}
+
+#[cfg(target_os = "linux")]
 pub(crate) fn try_read_prefix_raw(raw: usize, out: &mut [u8]) -> Result<usize, GuestMemError> {
     // SAFETY: `out.as_mut_ptr()` points to `out.len()` writable bytes for this call.
     unsafe { process_vm_transfer(raw, out.as_mut_ptr(), out.len(), VmTransferDirection::Read) }

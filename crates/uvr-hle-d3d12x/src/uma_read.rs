@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: MIT
 
 use uvr_guest_mem::{
-    GuestMemError, try_read_into, try_read_into_partial, try_read_slice, validate_range,
+    GuestMemError, try_read_into, try_read_prefix, try_read_slice, validate_range,
 };
 use uvr_runtime_core::{ApiStatus, PhysicalPageStore, RuntimeError};
 
+use crate::buffer_page_sync::BUFFER_SYNC_PAGE_LEN;
 use crate::error::D3D12XError;
 
 fn filter_unreadable<T>(err: GuestMemError, unreadable_value: T) -> Result<T, D3D12XError> {
@@ -123,6 +124,86 @@ pub(crate) fn read_live_uma_page(
     }
 }
 
+fn find_readable_chunk_prefix(
+    store: &dyn PhysicalPageStore,
+    chunk_va: u64,
+    dst: &mut [u8],
+) -> Result<usize, D3D12XError> {
+    if dst.len() <= 1
+        || !store
+            .read_virtual_range(chunk_va, &mut dst[..1])
+            .map_err(|err| map_page_store_read_err(chunk_va, &err))?
+    {
+        return Ok(0);
+    }
+    let mut lo = 1usize;
+    let mut hi = dst.len() - 1;
+    while lo < hi {
+        let mid = lo + (hi - lo).div_ceil(2);
+        if store
+            .read_virtual_range(chunk_va, &mut dst[..mid])
+            .map_err(|err| map_page_store_read_err(chunk_va, &err))?
+        {
+            lo = mid;
+        } else {
+            hi = mid.saturating_sub(1);
+        }
+    }
+    if store
+        .read_virtual_range(chunk_va, &mut dst[..lo])
+        .map_err(|err| map_page_store_read_err(chunk_va, &err))?
+    {
+        Ok(lo)
+    } else {
+        Ok(0)
+    }
+}
+
+fn read_page_store_chunked(
+    store: &dyn PhysicalPageStore,
+    addr: u64,
+    len: usize,
+    allow_partial: bool,
+) -> Result<Option<Vec<u8>>, D3D12XError> {
+    if allow_partial {
+        let mut probe = [0u8; 1];
+        if !store
+            .read_virtual_range(addr, &mut probe)
+            .map_err(|err| map_page_store_read_err(addr, &err))?
+        {
+            return Ok(None);
+        }
+    }
+    let mut buf = Vec::new();
+    let mut chunk_cap = BUFFER_SYNC_PAGE_LEN;
+    while buf.len() < len {
+        let done = buf.len();
+        let remaining = len - done;
+        let chunk = chunk_cap.min(remaining);
+        let chunk_va = u64::try_from(done)
+            .ok()
+            .and_then(|off| addr.checked_add(off))
+            .ok_or(D3D12XError::InvalidArgument)?;
+        buf.try_reserve(chunk)
+            .map_err(|_| D3D12XError::OutOfMemory)?;
+        buf.resize(done + chunk, 0);
+        if store
+            .read_virtual_range(chunk_va, &mut buf[done..done + chunk])
+            .map_err(|err| map_page_store_read_err(chunk_va, &err))?
+        {
+            chunk_cap = chunk.saturating_mul(2);
+            continue;
+        }
+        if !allow_partial {
+            return Ok(None);
+        }
+        let readable = find_readable_chunk_prefix(store, chunk_va, &mut buf[done..done + chunk])?;
+        buf.truncate(done + readable);
+        return Ok((!buf.is_empty()).then_some(buf));
+    }
+    Ok((!buf.is_empty()).then_some(buf))
+}
+
 pub(crate) fn read_live_uma_bytes(
     addr: u64,
     len: usize,
@@ -134,15 +215,7 @@ pub(crate) fn read_live_uma_bytes(
             let Some(store) = page_store else {
                 return Ok(None);
             };
-            let mut buf = Vec::new();
-            buf.try_reserve_exact(len)
-                .map_err(|_| D3D12XError::OutOfMemory)?;
-            buf.resize(len, 0);
-            match store.read_virtual_range(addr, &mut buf) {
-                Ok(true) => Ok(Some(buf)),
-                Ok(false) => Ok(None),
-                Err(err) => Err(map_page_store_read_err(addr, &err)),
-            }
+            read_page_store_chunked(store, addr, len, false)
         }
         Some(LiveUmaSource::HostProcess) => {
             // SAFETY: `try_read_slice` performs kernel-validated reading (`process_vm_readv` on Linux) on guest UMA range `[addr, addr + len)`.
@@ -152,52 +225,6 @@ pub(crate) fn read_live_uma_bytes(
                 Err(err) => filter_unreadable(err, None),
             }
         }
-    }
-}
-
-fn read_page_store_prefix(
-    store: &dyn PhysicalPageStore,
-    addr: u64,
-    max_len: usize,
-) -> Result<Option<Vec<u8>>, D3D12XError> {
-    let mut probe = [0u8; 1];
-    if !store
-        .read_virtual_range(addr, &mut probe)
-        .map_err(|err| map_page_store_read_err(addr, &err))?
-    {
-        return Ok(None);
-    }
-    let mut buf = Vec::new();
-    buf.try_reserve_exact(max_len)
-        .map_err(|_| D3D12XError::OutOfMemory)?;
-    buf.resize(max_len, 0);
-    if store
-        .read_virtual_range(addr, &mut buf)
-        .map_err(|err| map_page_store_read_err(addr, &err))?
-    {
-        return Ok(Some(buf));
-    }
-    let mut lo = 1usize;
-    let mut hi = max_len.saturating_sub(1);
-    while lo < hi {
-        let mid = lo + (hi - lo).div_ceil(2);
-        if store
-            .read_virtual_range(addr, &mut buf[..mid])
-            .map_err(|err| map_page_store_read_err(addr, &err))?
-        {
-            lo = mid;
-        } else {
-            hi = mid.saturating_sub(1);
-        }
-    }
-    buf.truncate(lo);
-    if store
-        .read_virtual_range(addr, &mut buf)
-        .map_err(|err| map_page_store_read_err(addr, &err))?
-    {
-        Ok(Some(buf))
-    } else {
-        Ok(None)
     }
 }
 
@@ -219,21 +246,14 @@ pub(crate) fn read_live_uma_bounded(
         return Ok(None);
     }
     if let Some(store) = page_store
-        && let Some(bytes) = read_page_store_prefix(store, addr, max_span)?
+        && let Some(bytes) = read_page_store_chunked(store, addr, max_span, true)?
     {
         return Ok(Some(bytes));
     }
-    let mut buf = Vec::new();
-    buf.try_reserve_exact(max_span)
-        .map_err(|_| D3D12XError::OutOfMemory)?;
-    buf.resize(max_span, 0);
-    // SAFETY: `try_read_into_partial` performs kernel-validated reading (`process_vm_readv` on Linux) on guest UMA address `addr` without faulting on unmapped trailing pages.
-    match unsafe { try_read_into_partial(addr, &mut buf) } {
-        Ok(0) => Ok(None),
-        Ok(read_len) => {
-            buf.truncate(read_len);
-            Ok(Some(buf))
-        }
+    // SAFETY: `try_read_prefix` performs kernel-validated streaming reads (`process_vm_readv` on Linux) on guest UMA address `addr` without faulting on unmapped trailing pages.
+    match unsafe { try_read_prefix(addr, max_span) } {
+        Ok(bytes) if !bytes.is_empty() => Ok(Some(bytes)),
+        Ok(_) => Ok(None),
         Err(err) => filter_unreadable(err, None),
     }
 }

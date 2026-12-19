@@ -233,21 +233,20 @@ fn try_read_slice_reads_valid_memory_and_rejects_unmapped_without_faulting() {
 }
 
 #[cfg(target_os = "linux")]
-mod linux_pages {
+pub(crate) mod linux_pages {
     use std::ffi::c_void;
     use std::ptr;
 
     use super::ptr_u64;
+    use crate::os_page_size;
 
-    const SC_PAGESIZE: i32 = 30;
-    pub(super) const PROT_NONE: i32 = 0x0;
-    pub(super) const PROT_READ: i32 = 0x1;
-    pub(super) const PROT_WRITE: i32 = 0x2;
+    pub(crate) const PROT_NONE: i32 = 0x0;
+    pub(crate) const PROT_READ: i32 = 0x1;
+    pub(crate) const PROT_WRITE: i32 = 0x2;
     const MAP_PRIVATE: i32 = 0x02;
     const MAP_ANONYMOUS: i32 = 0x20;
 
     unsafe extern "C" {
-        fn sysconf(name: i32) -> i64;
         fn mmap(
             addr: *mut c_void,
             length: usize,
@@ -260,23 +259,16 @@ mod linux_pages {
         fn munmap(addr: *mut c_void, length: usize) -> i32;
     }
 
-    pub(super) struct MappedPages {
+    pub(crate) struct MappedPages {
         base: *mut c_void,
         page_size: usize,
         total_len: usize,
     }
 
     impl MappedPages {
-        pub(super) fn new(page_count: usize, prot: i32) -> Self {
-            // SAFETY: `sysconf(_SC_PAGESIZE)` takes a valid POSIX constant.
-            let raw_page_size = unsafe { sysconf(SC_PAGESIZE) };
-            assert!(
-                raw_page_size > 0,
-                "sysconf(_SC_PAGESIZE) failed with {raw_page_size}"
-            );
-            let Ok(page_size) = usize::try_from(raw_page_size) else {
-                panic!("sysconf(_SC_PAGESIZE) out of usize range: {raw_page_size}");
-            };
+        pub(crate) fn new(page_count: usize, prot: i32) -> Self {
+            let page_size = os_page_size();
+            assert!(page_size > 0, "os_page_size returned zero");
             let total_len = page_size * page_count;
             // SAFETY: Anonymous private mapping of `page_count` pages for test isolation.
             let base = unsafe {
@@ -297,15 +289,15 @@ mod linux_pages {
             }
         }
 
-        pub(super) fn addr(&self) -> u64 {
+        pub(crate) fn addr(&self) -> u64 {
             ptr_u64(self.base)
         }
 
-        pub(super) const fn page_size(&self) -> usize {
+        pub(crate) const fn page_size(&self) -> usize {
             self.page_size
         }
 
-        pub(super) fn protect_page(&self, page_index: usize, prot: i32) {
+        pub(crate) fn protect_page(&self, page_index: usize, prot: i32) {
             let offset = page_index * self.page_size;
             assert!(offset + self.page_size <= self.total_len);
             // SAFETY: `offset + page_size <= total_len` stays inside the mapping owned by `self`.

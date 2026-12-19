@@ -172,6 +172,7 @@ struct RecordingResolver {
     graphics_calls: Arc<AtomicUsize>,
     frame_samples: Arc<Mutex<Vec<FramePaceSample>>>,
     flushes: Arc<AtomicUsize>,
+    snapshot_persists: Arc<AtomicUsize>,
     shutdown_persists: Arc<AtomicUsize>,
 }
 
@@ -231,6 +232,11 @@ impl PipelineResolver for RecordingResolver {
         Ok(0)
     }
 
+    fn persist_cache_snapshot(&self) -> Result<u64, GfxError> {
+        assert!(self.snapshot_persists.fetch_add(1, Ordering::SeqCst) < usize::MAX);
+        Ok(0)
+    }
+
     fn persist_cache_on_shutdown(&self) -> Result<u64, GfxError> {
         assert!(self.shutdown_persists.fetch_add(1, Ordering::SeqCst) < usize::MAX);
         Ok(0)
@@ -257,6 +263,7 @@ struct RecordingResolverFactory {
     graphics_calls: Arc<AtomicUsize>,
     frame_samples: Arc<Mutex<Vec<FramePaceSample>>>,
     flushes: Arc<AtomicUsize>,
+    snapshot_persists: Arc<AtomicUsize>,
     shutdown_persists: Arc<AtomicUsize>,
 }
 
@@ -270,6 +277,7 @@ impl PipelineResolverFactory for RecordingResolverFactory {
             graphics_calls: Arc::clone(&self.graphics_calls),
             frame_samples: Arc::clone(&self.frame_samples),
             flushes: Arc::clone(&self.flushes),
+            snapshot_persists: Arc::clone(&self.snapshot_persists),
             shutdown_persists: Arc::clone(&self.shutdown_persists),
         }))
     }
@@ -301,11 +309,13 @@ fn pipeline_resolver_runs_lazily_on_execute_command_lists_not_on_pso_create() {
     let graphics_calls = Arc::new(AtomicUsize::new(0));
     let frame_samples = Arc::new(Mutex::new(Vec::new()));
     let flushes = Arc::new(AtomicUsize::new(0));
+    let snapshot_persists = Arc::new(AtomicUsize::new(0));
     let shutdown_persists = Arc::new(AtomicUsize::new(0));
     module.attach_pipeline_resolver_factory(Arc::new(RecordingResolverFactory {
         graphics_calls: Arc::clone(&graphics_calls),
         frame_samples: Arc::clone(&frame_samples),
         flushes: Arc::clone(&flushes),
+        snapshot_persists: Arc::clone(&snapshot_persists),
         shutdown_persists: Arc::clone(&shutdown_persists),
     }));
 
@@ -350,6 +360,7 @@ fn pipeline_resolver_runs_lazily_on_execute_command_lists_not_on_pso_create() {
         HRESULT_S_OK
     );
     assert_eq!(graphics_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(snapshot_persists.load(Ordering::SeqCst), 1);
     assert_eq!(
         single_resolved_handle(&module, dev.handle),
         PipelineHandle::new(NonZeroU64::MIN)
@@ -367,6 +378,7 @@ fn pipeline_resolver_runs_lazily_on_execute_command_lists_not_on_pso_create() {
         HRESULT_S_OK
     );
     assert_eq!(graphics_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(snapshot_persists.load(Ordering::SeqCst), 1);
     assert_eq!(
         single_resolved_handle(&module, dev.handle),
         PipelineHandle::new(NonZeroU64::MIN.saturating_add(1))

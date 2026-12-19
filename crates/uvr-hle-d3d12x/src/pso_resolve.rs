@@ -288,6 +288,7 @@ fn apply_resolved_outcomes(
     outcomes: Vec<JobOutcome>,
 ) {
     let mut newly_resolved = Vec::new();
+    let mut any_newly_compiled = false;
     for (job_idx, maybe_result) in outcomes {
         let Some(result) = maybe_result else {
             continue;
@@ -296,6 +297,7 @@ fn apply_resolved_outcomes(
         match result {
             Ok(outcome) => {
                 if !outcome.cache_hit {
+                    any_newly_compiled = true;
                     inner.record_dx_metric(DxMetricKind::ShaderCompiled, 1);
                 }
                 let descriptor_slots = resolver.pipeline_descriptor_slot_count(outcome.handle);
@@ -344,6 +346,9 @@ fn apply_resolved_outcomes(
                     .extend([(entry.handle, local_size)]);
             }
         }
+    }
+    if any_newly_compiled && let Err(err) = resolver.persist_cache_snapshot() {
+        eprintln!("uvr-hle-d3d12x: incremental pipeline cache snapshot failed: {err}");
     }
 }
 

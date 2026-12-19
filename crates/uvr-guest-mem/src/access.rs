@@ -5,7 +5,7 @@ use std::ptr;
 use std::slice;
 
 use crate::error::GuestMemError;
-use crate::vm_io::try_read_prefix_raw;
+use crate::vm_io::{os_page_size, try_read_prefix_raw};
 
 #[must_use]
 pub const fn arg_u32(val: u64) -> u32 {
@@ -237,6 +237,44 @@ pub unsafe fn try_read_into(addr: u64, out: &mut [u8]) -> Result<(), GuestMemErr
     Ok(())
 }
 
+fn try_read_chunked(addr: u64, len: usize, allow_partial: bool) -> Result<Vec<u8>, GuestMemError> {
+    if len == 0 {
+        return Ok(Vec::new());
+    }
+    let raw = validate_range(addr, len)?;
+    let mut out = Vec::new();
+    let mut chunk_cap = os_page_size().max(1);
+    while out.len() < len {
+        let done = out.len();
+        let remaining = len - done;
+        let chunk = chunk_cap.min(remaining);
+        let chunk_raw = raw
+            .checked_add(done)
+            .ok_or(GuestMemError::AddressOverflow)?;
+        out.try_reserve(chunk)
+            .map_err(|_| GuestMemError::AllocationFailed)?;
+        out.resize(done + chunk, 0);
+        match try_read_prefix_raw(chunk_raw, &mut out[done..done + chunk]) {
+            Ok(copied) if copied == chunk => {
+                chunk_cap = chunk.saturating_mul(2);
+            }
+            Ok(copied) => {
+                if allow_partial && done + copied > 0 {
+                    out.truncate(done + copied);
+                    return Ok(out);
+                }
+                return Err(GuestMemError::UnreadableMemory);
+            }
+            Err(GuestMemError::UnreadableMemory) if allow_partial && done > 0 => {
+                out.truncate(done);
+                return Ok(out);
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(out)
+}
+
 /// # Safety
 ///
 /// When `len > 0`, `addr` must target guest memory in the current process (not arbitrary host
@@ -244,18 +282,17 @@ pub unsafe fn try_read_into(addr: u64, out: &mut [u8]) -> Result<(), GuestMemErr
 /// be concurrently mutated without synchronization. Pages in the range need not be mapped or
 /// readable.
 pub unsafe fn try_read_slice(addr: u64, len: usize) -> Result<Vec<u8>, GuestMemError> {
-    if len == 0 {
-        return Ok(Vec::new());
-    }
-    let raw = validate_range(addr, len)?;
-    let mut out = Vec::new();
-    out.try_reserve_exact(len)
-        .map_err(|_| GuestMemError::AllocationFailed)?;
-    out.resize(len, 0);
-    if try_read_prefix_raw(raw, &mut out)? != len {
-        return Err(GuestMemError::UnreadableMemory);
-    }
-    Ok(out)
+    try_read_chunked(addr, len, false)
+}
+
+/// # Safety
+///
+/// When `max_len > 0`, `addr` must target guest memory in the current process (not arbitrary host
+/// memory or MMIO with read side effects) and any readable bytes in `[addr, addr + max_len)` must
+/// not be concurrently mutated without synchronization. Pages in the range need not be mapped or
+/// readable.
+pub unsafe fn try_read_prefix(addr: u64, max_len: usize) -> Result<Vec<u8>, GuestMemError> {
+    try_read_chunked(addr, max_len, true)
 }
 
 /// # Safety

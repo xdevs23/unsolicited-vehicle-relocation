@@ -5,7 +5,8 @@ mod linux {
     use std::ffi::c_void;
     use std::ptr;
 
-    const SC_PAGESIZE: i32 = 30;
+    use uvr_guest_mem::os_page_size;
+
     const PROT_NONE: i32 = 0x0;
     const PROT_READ: i32 = 0x1;
     const PROT_WRITE: i32 = 0x2;
@@ -13,7 +14,6 @@ mod linux {
     const MAP_ANONYMOUS: i32 = 0x20;
 
     unsafe extern "C" {
-        fn sysconf(name: i32) -> i64;
         fn mmap(
             addr: *mut c_void,
             length: usize,
@@ -34,15 +34,8 @@ mod linux {
 
     impl GuardedPages {
         pub(crate) fn new(page_count: usize) -> Self {
-            // SAFETY: Unavoidable because Rust std has no safe API for `PROT_NONE` interior pages; `sysconf(_SC_PAGESIZE)` takes a valid POSIX constant.
-            let raw_page_size = unsafe { sysconf(SC_PAGESIZE) };
-            assert!(
-                raw_page_size > 0,
-                "sysconf(_SC_PAGESIZE) failed with {raw_page_size}"
-            );
-            let Ok(page_size) = usize::try_from(raw_page_size) else {
-                panic!("sysconf(_SC_PAGESIZE) out of usize range: {raw_page_size}");
-            };
+            let page_size = os_page_size();
+            assert!(page_size > 0, "os_page_size returned zero");
             let Some(total_len) = page_size.checked_mul(page_count) else {
                 panic!("page_count overflowed total mapping length");
             };

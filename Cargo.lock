@@ -742,6 +742,7 @@ dependencies = [
 name = "uvr-guest-mem"
 version = "0.1.0"
 dependencies = [
+ "rustix",
  "uvr-bridge-abi",
 ]
 

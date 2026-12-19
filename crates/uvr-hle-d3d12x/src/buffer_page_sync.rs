@@ -12,7 +12,7 @@ use crate::parallel_work::{run_indexed_parallel, worker_count};
 use crate::state::ObjectTables;
 use crate::uma_read::{LiveUmaSource, probe_live_uma_region, read_live_uma_page};
 
-const BUFFER_SYNC_PAGE_LEN: usize = 4096;
+pub(crate) const BUFFER_SYNC_PAGE_LEN: usize = 4096;
 pub(crate) const BUFFER_SYNC_PAGE_SIZE: u64 = BUFFER_SYNC_PAGE_LEN as u64;
 
 pub type PersistentFlushJob = (Arc<dyn GraphicsDevice>, BufferHandle, u64, Vec<u8>);

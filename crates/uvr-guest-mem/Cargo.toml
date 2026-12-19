@@ -12,5 +12,8 @@ layer = "runtime"
 [dependencies]
 uvr-bridge-abi.workspace = true
 
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix.workspace = true
+
 [lints]
 workspace = true

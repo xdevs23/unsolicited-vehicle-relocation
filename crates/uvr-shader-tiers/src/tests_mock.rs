@@ -35,6 +35,16 @@ pub enum MockLtoBehavior {
 }
 
 #[derive(Default)]
+pub enum MockExportBehavior {
+    #[default]
+    Normal,
+    GateOnCall {
+        target_call: usize,
+        open: bool,
+    },
+}
+
+#[derive(Default)]
 pub struct MockDeviceCounters {
     pub next_id: u64,
     pub wait_idle_calls: usize,
@@ -60,6 +70,9 @@ pub struct MockDeviceCounters {
     pub memory_pressure: Option<MemoryPressure>,
     pub exported_cache_blob: Vec<u8>,
     pub imported_cache_blobs: Vec<Vec<u8>>,
+    pub export_calls: usize,
+    pub export_behavior: MockExportBehavior,
+    pub export_cv: Arc<Condvar>,
     pub lto_cv: Arc<Condvar>,
     pub ticket_mode: MockTicketMode,
     pub lto_behavior: MockLtoBehavior,
@@ -248,6 +261,7 @@ impl GraphicsDevice for MockDevice {
             .lock()
             .map_err(|_| GfxError::SynchronizationPoisoned)?;
         g.wait_idle_calls += 1;
+        g.export_cv.notify_all();
         Ok(())
     }
     fn reclaim_memory(&self, _: u64) -> Result<ReclaimOutcome, GfxError> {
@@ -397,11 +411,27 @@ impl GraphicsDevice for MockDevice {
         Ok(())
     }
     fn export_pipeline_cache(&self) -> Result<Vec<u8>, GfxError> {
-        let g = self
+        let mut g = self
             .counters
             .lock()
             .map_err(|_| GfxError::SynchronizationPoisoned)?;
-        Ok(g.exported_cache_blob.clone())
+        g.export_calls += 1;
+        let current_call = g.export_calls;
+        let blob = g.exported_cache_blob.clone();
+        let export_cv = Arc::clone(&g.export_cv);
+        export_cv.notify_all();
+        while matches!(
+            g.export_behavior,
+            MockExportBehavior::GateOnCall {
+                target_call,
+                open: false
+            } if target_call == current_call
+        ) {
+            g = export_cv
+                .wait(g)
+                .map_err(|_| GfxError::SynchronizationPoisoned)?;
+        }
+        Ok(blob)
     }
     fn import_pipeline_cache(&self, data: &[u8]) -> Result<(), GfxError> {
         let mut g = self

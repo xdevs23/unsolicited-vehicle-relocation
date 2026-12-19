@@ -91,7 +91,9 @@ impl TelemetrySink for RecordingTelemetrySink {
 
 struct StubResolver {
     fail_graphics: bool,
+    cache_hit: bool,
     calls: AtomicUsize,
+    snapshot_persists: AtomicUsize,
     barrier: Option<Barrier>,
     leaders: AtomicUsize,
     threads: Mutex<HashSet<ThreadId>>,
@@ -101,20 +103,26 @@ impl StubResolver {
     fn new(fail_graphics: bool) -> Self {
         Self {
             fail_graphics,
+            cache_hit: false,
             calls: AtomicUsize::new(0),
+            snapshot_persists: AtomicUsize::new(0),
             barrier: None,
             leaders: AtomicUsize::new(0),
             threads: Mutex::new(HashSet::new()),
         }
     }
 
+    fn with_cache_hit(cache_hit: bool) -> Self {
+        Self {
+            cache_hit,
+            ..Self::new(false)
+        }
+    }
+
     fn with_barrier(count: usize) -> Self {
         Self {
-            fail_graphics: false,
-            calls: AtomicUsize::new(0),
             barrier: Some(Barrier::new(count)),
-            leaders: AtomicUsize::new(0),
-            threads: Mutex::new(HashSet::new()),
+            ..Self::new(false)
         }
     }
 
@@ -153,7 +161,7 @@ impl PipelineResolver for StubResolver {
             handle,
             tier: PipelineTier::Tier1FastLinked,
             gpl_fast_linked: true,
-            cache_hit: false,
+            cache_hit: self.cache_hit,
         })
     }
 
@@ -166,7 +174,7 @@ impl PipelineResolver for StubResolver {
             handle: self.next_handle(),
             tier: PipelineTier::Tier1Monolithic,
             gpl_fast_linked: false,
-            cache_hit: false,
+            cache_hit: self.cache_hit,
         })
     }
 
@@ -178,6 +186,11 @@ impl PipelineResolver for StubResolver {
     }
 
     fn flush_and_persist_cache(&self) -> Result<u64, GfxError> {
+        Ok(0)
+    }
+
+    fn persist_cache_snapshot(&self) -> Result<u64, GfxError> {
+        assert!(self.snapshot_persists.fetch_add(1, Ordering::SeqCst) < usize::MAX);
         Ok(0)
     }
 
@@ -452,4 +465,33 @@ fn resolve_compiles_multiple_unresolved_pipelines_concurrently() {
         Err(err) => panic!("threads lock poisoned: {err}"),
     };
     assert_eq!(distinct_threads, expected_workers);
+}
+
+#[test]
+fn resolve_snapshots_pipeline_cache_only_when_newly_compiled() {
+    let inner = D3D12XInner::new();
+    let jobs = vec![
+        make_job(
+            PipelineKind::Graphics,
+            [0x21, 0x22, 0x23, 0x24],
+            true,
+            false,
+            PrimitiveTopology::TriangleList,
+        ),
+        make_job(
+            PipelineKind::Compute,
+            [0x31, 0x32, 0x33, 0x34],
+            true,
+            false,
+            PrimitiveTopology::Undefined,
+        ),
+    ];
+
+    let compiled = StubResolver::with_cache_hit(false);
+    resolve_submitted_pipelines(&inner, 0, &compiled, &jobs);
+    assert_eq!(compiled.snapshot_persists.load(Ordering::SeqCst), 1);
+
+    let cached = StubResolver::with_cache_hit(true);
+    resolve_submitted_pipelines(&inner, 0, &cached, &jobs);
+    assert_eq!(cached.snapshot_persists.load(Ordering::SeqCst), 0);
 }
