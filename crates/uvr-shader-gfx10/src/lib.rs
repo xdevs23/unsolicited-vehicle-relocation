@@ -41,6 +41,7 @@ mod ssa;
 mod ssa_fold;
 mod ssa_phi;
 mod ssa_rewrite;
+mod vop_arity;
 mod wave_detect;
 
 #[cfg(test)]

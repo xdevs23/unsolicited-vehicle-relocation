@@ -17,6 +17,7 @@ use crate::opcodes::{
     SOPK_OP_WAITCNT_VSCNT, VOP_READFIRSTLANE_B32, VOP3_READLANE_B32,
 };
 use crate::operand::{SMEM_SOFFSET_NULL, ScalarDst, SrcOperand};
+use crate::vop_arity::vop_src_count;
 
 pub const DESCRIPTOR_SLOT_STRIDE_BYTES: u32 = 32;
 pub const SAMPLER_SLOT_STRIDE_BYTES: u32 = 16;
@@ -200,9 +201,13 @@ fn inst_reads_scalar_range(kind: &Gfx10InstKind, start: u8, end: u8) -> bool {
             src_reads_range(*src0, w0, start, end) || src_reads_range(*src1, w1, start, end)
         }
         Gfx10InstKind::Vop {
-            src0, src1, src2, ..
+            op,
+            src0,
+            src1,
+            src2,
+            ..
         } => {
-            src_reads_range(*src0, 1, start, end)
+            (vop_src_count(*op) >= 1 && src_reads_range(*src0, 1, start, end))
                 || src1.is_some_and(|s| src_reads_range(s, 1, start, end))
                 || src2.is_some_and(|s| src_reads_range(s, 1, start, end))
         }
@@ -211,7 +216,7 @@ fn inst_reads_scalar_range(kind: &Gfx10InstKind, start: u8, end: u8) -> bool {
         } => {
             src_reads_range(*src0, 1, start, end)
                 || src_reads_range(*src1, 1, start, end)
-                || src_reads_range(*src2, 1, start, end)
+                || src2.is_some_and(|s| src_reads_range(s, 1, start, end))
         }
         Gfx10InstKind::Smem {
             op, sbase, soffset, ..

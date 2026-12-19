@@ -21,7 +21,7 @@ pub struct Vop3pArgs {
     pub vdst: u8,
     pub src0: SrcOperand,
     pub src1: SrcOperand,
-    pub src2: SrcOperand,
+    pub src2: Option<SrcOperand>,
     pub clamp: bool,
     pub opsel: u8,
     pub opsel_hi: u8,
@@ -71,10 +71,20 @@ fn eval_fma_mix_src(
     ctx.apply_src_mods(block, val, ScalarType::F32, mods)
 }
 
-fn lift_fma_mix(ctx: &mut LiftContext<'_>, block: BlockId, args: &Vop3pArgs) {
+fn require_vop3p_src2(args: &Vop3pArgs, pc: usize) -> Result<SrcOperand, ShaderError> {
+    let Some(src2) = args.src2 else {
+        return Err(ShaderError::UnsupportedInstruction {
+            opcode: u32::from(args.op),
+            offset: pc,
+        });
+    };
+    Ok(src2)
+}
+
+fn lift_fma_mix(ctx: &mut LiftContext<'_>, block: BlockId, args: &Vop3pArgs, src2: SrcOperand) {
     let a = eval_fma_mix_src(ctx, block, args.src0, 0, args);
     let b = eval_fma_mix_src(ctx, block, args.src1, 1, args);
-    let c = eval_fma_mix_src(ctx, block, args.src2, 2, args);
+    let c = eval_fma_mix_src(ctx, block, src2, 2, args);
     let mut res = ctx.ssa.emit(
         block,
         IrType::Scalar(ScalarType::F32),
@@ -141,7 +151,13 @@ fn unpack_16_halves(
     }
 }
 
-fn lift_dot2_int(ctx: &mut LiftContext<'_>, block: BlockId, args: &Vop3pArgs, signed: bool) {
+fn lift_dot2_int(
+    ctx: &mut LiftContext<'_>,
+    block: BlockId,
+    args: &Vop3pArgs,
+    src2: SrcOperand,
+    signed: bool,
+) {
     let sc = if signed {
         ScalarType::I32
     } else {
@@ -149,7 +165,7 @@ fn lift_dot2_int(ctx: &mut LiftContext<'_>, block: BlockId, args: &Vop3pArgs, si
     };
     let raw0 = ctx.eval_src(block, args.src0, ScalarType::U32);
     let raw1 = ctx.eval_src(block, args.src1, ScalarType::U32);
-    let acc = ctx.eval_src(block, args.src2, sc);
+    let acc = ctx.eval_src(block, src2, sc);
     let (a_lo, a_hi) = unpack_16_halves(ctx, block, raw0, signed);
     let (b_lo, b_hi) = unpack_16_halves(ctx, block, raw1, signed);
     let a0 = if (args.opsel & 1) != 0 { a_hi } else { a_lo };
@@ -200,17 +216,20 @@ pub fn lift_vop3p(
         args.op,
         VOP3P_FMA_MIX_F32 | VOP3P_FMA_MIXLO_F16 | VOP3P_FMA_MIXHI_F16
     ) {
-        lift_fma_mix(ctx, block, args);
+        let src2 = require_vop3p_src2(args, pc)?;
+        lift_fma_mix(ctx, block, args, src2);
         return Ok(());
     }
     if matches!(args.op, VOP3P_DOT2_I32_I16 | VOP3P_DOT2_U32_U16) {
-        lift_dot2_int(ctx, block, args, args.op == VOP3P_DOT2_I32_I16);
+        let src2 = require_vop3p_src2(args, pc)?;
+        lift_dot2_int(ctx, block, args, src2, args.op == VOP3P_DOT2_I32_I16);
         return Ok(());
     }
     let raw0 = ctx.eval_src(block, args.src0, ScalarType::U32);
     let raw1 = ctx.eval_src(block, args.src1, ScalarType::U32);
     if args.op == VOP3P_PK_FMA_F16 {
-        let raw2 = ctx.eval_src(block, args.src2, ScalarType::U32);
+        let src2 = require_vop3p_src2(args, pc)?;
+        let raw2 = ctx.eval_src(block, src2, ScalarType::U32);
         let ty = IrType::Vector {
             lanes: 2,
             scalar: ScalarType::F16,

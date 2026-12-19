@@ -280,6 +280,13 @@ pub enum TrailingWordKind {
     Dpp8 { fi: bool },
 }
 
+impl TrailingWordKind {
+    #[must_use]
+    pub const fn is_ext(self) -> bool {
+        matches!(self, Self::Sdwa | Self::Dpp16 | Self::Dpp8 { .. })
+    }
+}
+
 #[must_use]
 pub const fn trailing_word_kind(code: u16) -> TrailingWordKind {
     match code {

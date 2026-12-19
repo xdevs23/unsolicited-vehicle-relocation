@@ -13,6 +13,7 @@ use crate::operand::{
     SRC_LITERAL, ScalarDst, SrcOperand, TrailingWordKind, Vop3Modifiers, decode_sdst, decode_src9,
     field_u8, field_u16, trailing_word_kind,
 };
+use crate::vop_arity::vop_src_count;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FlatSegment {
@@ -64,7 +65,7 @@ pub enum Gfx10InstKind {
         vdst: u8,
         src0: SrcOperand,
         src1: SrcOperand,
-        src2: SrcOperand,
+        src2: Option<SrcOperand>,
         clamp: bool,
         opsel: u8,
         opsel_hi: u8,
@@ -175,23 +176,26 @@ impl<'a> WordCursor<'a> {
         Self { bytes, offset: 0 }
     }
 
-    pub fn read_word(&mut self) -> Result<u32, ShaderError> {
-        let end = self
-            .offset
+    fn next_word_end(&self) -> Result<usize, ShaderError> {
+        self.offset
             .checked_add(4)
+            .filter(|&end| end <= self.bytes.len())
             .ok_or(ShaderError::DecodeFailed {
                 offset: self.offset,
                 reason: DecodeErrorKind::TruncatedInstruction,
-            })?;
-        let slice = self
-            .bytes
-            .get(self.offset..end)
-            .ok_or(ShaderError::DecodeFailed {
-                offset: self.offset,
-                reason: DecodeErrorKind::TruncatedInstruction,
-            })?;
+            })
+    }
+
+    pub fn read_word(&mut self) -> Result<u32, ShaderError> {
+        let end = self.next_word_end()?;
+        let slice = &self.bytes[self.offset..end];
         self.offset = end;
         Ok(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
+    }
+
+    fn skip_word(&mut self) -> Result<(), ShaderError> {
+        self.offset = self.next_word_end()?;
+        Ok(())
     }
 
     const fn has_remaining(&self) -> bool {
@@ -208,11 +212,7 @@ fn read_trailing_for_src(
     cursor: &mut WordCursor<'_>,
     code: u16,
 ) -> Result<Option<u32>, ShaderError> {
-    if trailing_word_kind(code) == TrailingWordKind::None {
-        Ok(None)
-    } else {
-        Ok(Some(cursor.read_word()?))
-    }
+    read_literal_if(cursor, trailing_word_kind(code) != TrailingWordKind::None)
 }
 
 fn read_literal_if(
@@ -304,9 +304,17 @@ fn decode_vop1(
     w0: u32,
     pc: usize,
 ) -> Result<Gfx10InstKind, ShaderError> {
-    let s0 = field_u16(w0, 0, 0x1FF);
-    let ext = read_trailing_for_src(cursor, s0)?;
     let op = VOP1_BASE + u16::from(field_u8(w0, 9, 0xFF));
+    let s0 = field_u16(w0, 0, 0x1FF);
+    let src0 = if vop_src_count(op) >= 1 {
+        let ext = read_trailing_for_src(cursor, s0)?;
+        decode_src9(s0, ext, true, w0, pc)?
+    } else {
+        if trailing_word_kind(s0).is_ext() {
+            cursor.skip_word()?;
+        }
+        SrcOperand::Null
+    };
     let raw_dst = field_u8(w0, 17, 0xFF);
     let sdst = if op == VOP_READFIRSTLANE_B32 {
         Some(decode_sdst(raw_dst & 0x7F, w0, pc)?)
@@ -317,7 +325,7 @@ fn decode_vop1(
         op,
         vdst: raw_dst,
         sdst,
-        src0: decode_src9(s0, ext, true, w0, pc)?,
+        src0,
         src1: None,
         src2: None,
         literal: None,
@@ -360,10 +368,7 @@ fn decode_vop2(
     let needs_mandatory_lit = vop2_requires_trailing_literal(op);
     let s0_trailing_kind = trailing_word_kind(s0);
     let (ext, mandatory_lit, allow_ext) = if needs_mandatory_lit {
-        if matches!(
-            s0_trailing_kind,
-            TrailingWordKind::Sdwa | TrailingWordKind::Dpp16 | TrailingWordKind::Dpp8 { .. }
-        ) {
+        if s0_trailing_kind.is_ext() {
             return Err(ShaderError::UnsupportedInstruction {
                 opcode: w0,
                 offset: pc,

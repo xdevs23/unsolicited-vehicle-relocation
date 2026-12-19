@@ -12,6 +12,7 @@ use crate::opcodes::{
     SOPC_OP_BITCMP1_B64, VOP3_MBCNT_HI_U32_B32, VOP3_READLANE_B32, VOP3_WRITELANE_B32,
 };
 use crate::operand::{ScalarDst, SrcOperand};
+use crate::vop_arity::vop_src_count;
 
 const WAVE32_LANES: u32 = WaveSize::Wave32.lanes();
 
@@ -123,13 +124,13 @@ fn inst_requires_wave64(kind: &Gfx10InstKind) -> bool {
                 || (matches!(*op, VOP3_READLANE_B32 | VOP3_WRITELANE_B32)
                     && is_const_lane_at_least_w32(*src1))
                 || sdst.is_some_and(is_exec_hi_dst)
-                || is_exec_hi_src(*src0)
+                || (vop_src_count(*op) >= 1 && is_exec_hi_src(*src0))
                 || src1.is_some_and(is_exec_hi_src)
                 || src2.is_some_and(is_exec_hi_src)
         }
         Gfx10InstKind::Vop3p {
             src0, src1, src2, ..
-        } => is_exec_hi_src(*src0) || is_exec_hi_src(*src1) || is_exec_hi_src(*src2),
+        } => is_exec_hi_src(*src0) || is_exec_hi_src(*src1) || src2.is_some_and(is_exec_hi_src),
         Gfx10InstKind::Mubuf { soffset, .. } | Gfx10InstKind::Mtbuf { soffset, .. } => {
             is_exec_hi_src(*soffset)
         }

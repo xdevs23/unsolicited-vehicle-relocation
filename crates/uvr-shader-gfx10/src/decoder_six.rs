@@ -8,9 +8,10 @@ use crate::opcodes::{
     VOP_SWAP_B32, VOP2_BASE, VOP3_READLANE_B32, is_vop3b_opcode, vopc_writes_exec,
 };
 use crate::operand::{
-    OutputModifier, SRC_LITERAL, ScalarDst, SrcModifiers, Vop3Modifiers, decode_sdst, decode_src9,
-    field_u8, field_u16,
+    OutputModifier, SRC_LITERAL, ScalarDst, SrcModifiers, SrcOperand, Vop3Modifiers, decode_sdst,
+    decode_src9, field_u8, field_u16,
 };
+use crate::vop_arity::{vop_src_count, vop3p_src_count};
 
 fn signed_21(raw: u32) -> i32 {
     let masked = raw & 0x001F_FFFF;
@@ -86,10 +87,14 @@ fn decode_vop3(
         });
     }
     let w1 = cursor.read_word()?;
+    let arity = vop_src_count(op);
     let s0 = field_u16(w1, 0, 0x1FF);
     let s1 = field_u16(w1, 9, 0x1FF);
     let s2 = field_u16(w1, 18, 0x1FF);
-    let lit = if s0 == SRC_LITERAL || s1 == SRC_LITERAL || s2 == SRC_LITERAL {
+    let needs_lit = (arity >= 1 && s0 == SRC_LITERAL)
+        || (arity >= 2 && s1 == SRC_LITERAL)
+        || (arity >= 3 && s2 == SRC_LITERAL);
+    let lit = if needs_lit {
         Some(cursor.read_word()?)
     } else {
         None
@@ -134,13 +139,25 @@ fn decode_vop3(
         opsel: if vop3b { 0 } else { field_u8(w0, 11, 0xF) },
     };
 
+    let src0 = if arity >= 1 {
+        decode_src9(s0, lit, false, w0, pc)?
+    } else {
+        SrcOperand::Null
+    };
+    let src1 = (arity >= 2)
+        .then(|| decode_src9(s1, lit, false, w0, pc))
+        .transpose()?;
+    let src2 = (arity >= 3)
+        .then(|| decode_src9(s2, lit, false, w0, pc))
+        .transpose()?;
+
     Ok(Gfx10InstKind::Vop {
         op,
         vdst,
         sdst,
-        src0: decode_src9(s0, lit, false, w0, pc)?,
-        src1: Some(decode_src9(s1, lit, false, w0, pc)?),
-        src2: Some(decode_src9(s2, lit, false, w0, pc)?),
+        src0,
+        src1,
+        src2,
         literal: lit,
         modifiers,
     })
@@ -157,22 +174,28 @@ fn decode_vop3p(
             offset: pc,
         });
     }
+    let op = field_u8(w0, 16, 0x7F);
+    let arity = vop3p_src_count(op);
     let w1 = cursor.read_word()?;
     let s0 = field_u16(w1, 0, 0x1FF);
     let s1 = field_u16(w1, 9, 0x1FF);
     let s2 = field_u16(w1, 18, 0x1FF);
-    let lit = if s0 == SRC_LITERAL || s1 == SRC_LITERAL || s2 == SRC_LITERAL {
+    let needs_lit = s0 == SRC_LITERAL || s1 == SRC_LITERAL || (arity >= 3 && s2 == SRC_LITERAL);
+    let lit = if needs_lit {
         Some(cursor.read_word()?)
     } else {
         None
     };
     let opsel_hi = field_u8(w1, 27, 0x3) | (field_u8(w0, 14, 0x1) << 2);
+    let src2 = (arity >= 3)
+        .then(|| decode_src9(s2, lit, false, w0, pc))
+        .transpose()?;
     Ok(Gfx10InstKind::Vop3p {
-        op: field_u8(w0, 16, 0x7F),
+        op,
         vdst: field_u8(w0, 0, 0xFF),
         src0: decode_src9(s0, lit, false, w0, pc)?,
         src1: decode_src9(s1, lit, false, w0, pc)?,
-        src2: decode_src9(s2, lit, false, w0, pc)?,
+        src2,
         clamp: ((w0 >> 15) & 1) != 0,
         opsel: field_u8(w0, 11, 0x7),
         opsel_hi,
