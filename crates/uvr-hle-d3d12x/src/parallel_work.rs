@@ -5,6 +5,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::error::D3D12XError;
 
+pub(crate) fn worker_count() -> NonZeroUsize {
+    std::thread::available_parallelism().unwrap_or(NonZeroUsize::MIN)
+}
+
 pub(crate) fn run_indexed_parallel<T, R, F>(items: &[T], work: F) -> Result<Vec<R>, D3D12XError>
 where
     T: Sync,
@@ -14,9 +18,8 @@ where
     if items.is_empty() {
         return Ok(Vec::new());
     }
-    let max_workers = std::thread::available_parallelism().map_or(1, NonZeroUsize::get);
-    let worker_count = max_workers.min(items.len());
-    if items.len() <= 1 || worker_count <= 1 {
+    let workers = worker_count().get().min(items.len());
+    if items.len() <= 1 || workers <= 1 {
         let mut out = Vec::with_capacity(items.len());
         for item in items {
             out.push(work(item)?);
@@ -28,8 +31,8 @@ where
     let mut worker_panicked = false;
     let work_ref = &work;
     std::thread::scope(|scope| {
-        let mut handles = Vec::with_capacity(worker_count);
-        for _ in 0..worker_count {
+        let mut handles = Vec::with_capacity(workers);
+        for _ in 0..workers {
             let next_ref = &next_idx;
             handles.push(scope.spawn(move || {
                 let mut local = Vec::new();

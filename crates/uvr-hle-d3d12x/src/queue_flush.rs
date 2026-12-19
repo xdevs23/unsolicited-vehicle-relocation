@@ -10,7 +10,7 @@ pub(crate) use crate::buffer_page_sync::{
     BUFFER_SYNC_PAGE_SIZE, BufferFlushCandidate, BufferPageDigestCommit, BufferPageRun,
     BufferRunData, PersistentFlushJob, ResolvedSourceFlushes, SourceFlushSnapshot,
     bump_buffer_dirty_generation, coalesce_page_ranges, commit_uma_buffer_digests,
-    resolve_source_flushes, snapshot_prev_page_digests, subtract_page_ranges,
+    resolve_source_flushes, subtract_page_ranges,
 };
 use crate::descriptor_table_cache::DescriptorTableCache;
 use crate::error::D3D12XError;
@@ -159,9 +159,7 @@ impl FlushCollector<'_> {
             let baseline_only = subtract_page_ranges(&item.baseline_pages, &item.upload_pages);
             let sync = dev_sync.and_then(|map| map.get(&item.gpu_buffer));
             let dirty_generation = sync.map_or(0, |s| s.dirty_generation);
-            let prev_digests = sync.map_or_else(HashMap::new, |s| {
-                snapshot_prev_page_digests(&s.page_digests, &item.upload_pages, &baseline_only)
-            });
+            let prev_digests = sync.map(|s| Arc::clone(&s.page_digests));
             let mut runs = Vec::with_capacity(item.upload_pages.len() + baseline_only.len());
             let iter = item
                 .upload_pages

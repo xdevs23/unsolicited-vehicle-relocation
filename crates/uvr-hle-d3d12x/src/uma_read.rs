@@ -7,9 +7,9 @@ use uvr_runtime_core::{ApiStatus, PhysicalPageStore, RuntimeError};
 
 use crate::error::D3D12XError;
 
-fn filter_unreadable_uma_error(err: GuestMemError) -> Result<Option<Vec<u8>>, D3D12XError> {
+fn filter_unreadable<T>(err: GuestMemError, unreadable_value: T) -> Result<T, D3D12XError> {
     match err {
-        GuestMemError::UnreadableMemory => Ok(None),
+        GuestMemError::UnreadableMemory => Ok(unreadable_value),
         other => Err(D3D12XError::from(other)),
     }
 }
@@ -29,16 +29,22 @@ fn map_page_store_read_err(addr: u64, err: &RuntimeError) -> D3D12XError {
     }
 }
 
-pub(crate) fn read_live_uma_bytes(
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LiveUmaSource {
+    PageStore,
+    HostProcess,
+}
+
+pub(crate) fn probe_live_uma_region(
     addr: u64,
     len: usize,
     page_store: Option<&dyn PhysicalPageStore>,
-) -> Result<Option<Vec<u8>>, D3D12XError> {
+) -> Result<Option<LiveUmaSource>, D3D12XError> {
     if len == 0 {
         return Ok(None);
     }
     if let Err(err) = validate_range(addr, len) {
-        return filter_unreadable_uma_error(err);
+        return filter_unreadable(err, None);
     }
     let Some(last_addr) = u64::try_from(len - 1)
         .ok()
@@ -59,31 +65,93 @@ pub(crate) fn read_live_uma_bytes(
         {
             return Ok(None);
         }
-        let mut buf = Vec::new();
-        buf.try_reserve_exact(len)
-            .map_err(|_| D3D12XError::OutOfMemory)?;
-        buf.resize(len, 0);
-        return match store.read_virtual_range(addr, &mut buf) {
-            Ok(true) => Ok(Some(buf)),
-            Ok(false) => Ok(None),
-            Err(err) => Err(map_page_store_read_err(addr, &err)),
-        };
+        return Ok(Some(LiveUmaSource::PageStore));
     }
     // SAFETY: `try_read_into` performs kernel-validated reading (`process_vm_readv` on Linux) on guest UMA address `addr` without faulting on unmapped pages.
     if let Err(err) = unsafe { try_read_into(addr, &mut probe) } {
-        return filter_unreadable_uma_error(err);
+        return filter_unreadable(err, None);
     }
     if last_addr != addr {
         // SAFETY: `try_read_into` performs kernel-validated reading (`process_vm_readv` on Linux) on guest UMA tail address `last_addr` without faulting on unmapped pages.
         if let Err(err) = unsafe { try_read_into(last_addr, &mut probe) } {
-            return filter_unreadable_uma_error(err);
+            return filter_unreadable(err, None);
         }
     }
-    // SAFETY: `try_read_slice` performs kernel-validated reading (`process_vm_readv` on Linux) on guest UMA range `[addr, addr + len)`.
-    match unsafe { try_read_slice(addr, len) } {
-        Ok(bytes) if !bytes.is_empty() => Ok(Some(bytes)),
-        Ok(_) => Ok(None),
-        Err(err) => filter_unreadable_uma_error(err),
+    Ok(Some(LiveUmaSource::HostProcess))
+}
+
+pub(crate) fn probe_live_uma_endpoints(
+    addr: u64,
+    len: usize,
+    page_store: Option<&dyn PhysicalPageStore>,
+) -> Result<bool, D3D12XError> {
+    Ok(probe_live_uma_region(addr, len, page_store)?.is_some())
+}
+
+pub(crate) fn read_live_uma_page(
+    source: LiveUmaSource,
+    addr: u64,
+    dst: &mut [u8],
+    page_store: Option<&dyn PhysicalPageStore>,
+) -> Result<bool, D3D12XError> {
+    if dst.is_empty() {
+        return Ok(false);
+    }
+    if let Err(err) = validate_range(addr, dst.len()) {
+        return filter_unreadable(err, false);
+    }
+    match source {
+        LiveUmaSource::PageStore => {
+            let Some(store) = page_store else {
+                return Ok(false);
+            };
+            if !store
+                .read_virtual_range(addr, dst)
+                .map_err(|err| map_page_store_read_err(addr, &err))?
+            {
+                dst.fill(0);
+            }
+            Ok(true)
+        }
+        LiveUmaSource::HostProcess => {
+            // SAFETY: Unavoidable for reading guest virtual memory outside Rust ownership; `try_read_into` uses kernel-validated `process_vm_readv` on Linux so unmapped pages return `UnreadableMemory` instead of faulting.
+            match unsafe { try_read_into(addr, dst) } {
+                Ok(()) => Ok(true),
+                Err(err) => filter_unreadable(err, false),
+            }
+        }
+    }
+}
+
+pub(crate) fn read_live_uma_bytes(
+    addr: u64,
+    len: usize,
+    page_store: Option<&dyn PhysicalPageStore>,
+) -> Result<Option<Vec<u8>>, D3D12XError> {
+    match probe_live_uma_region(addr, len, page_store)? {
+        None => Ok(None),
+        Some(LiveUmaSource::PageStore) => {
+            let Some(store) = page_store else {
+                return Ok(None);
+            };
+            let mut buf = Vec::new();
+            buf.try_reserve_exact(len)
+                .map_err(|_| D3D12XError::OutOfMemory)?;
+            buf.resize(len, 0);
+            match store.read_virtual_range(addr, &mut buf) {
+                Ok(true) => Ok(Some(buf)),
+                Ok(false) => Ok(None),
+                Err(err) => Err(map_page_store_read_err(addr, &err)),
+            }
+        }
+        Some(LiveUmaSource::HostProcess) => {
+            // SAFETY: `try_read_slice` performs kernel-validated reading (`process_vm_readv` on Linux) on guest UMA range `[addr, addr + len)`.
+            match unsafe { try_read_slice(addr, len) } {
+                Ok(bytes) if !bytes.is_empty() => Ok(Some(bytes)),
+                Ok(_) => Ok(None),
+                Err(err) => filter_unreadable(err, None),
+            }
+        }
     }
 }
 
@@ -142,7 +210,7 @@ pub(crate) fn read_live_uma_bounded(
         return Ok(None);
     }
     if let Err(err) = validate_range(addr, 1) {
-        return filter_unreadable_uma_error(err);
+        return filter_unreadable(err, None);
     }
     let max_span = usize::try_from(u64::MAX - addr)
         .map_or(max_len, |rem| max_len.min(rem))
@@ -166,7 +234,7 @@ pub(crate) fn read_live_uma_bounded(
             buf.truncate(read_len);
             Ok(Some(buf))
         }
-        Err(err) => filter_unreadable_uma_error(err),
+        Err(err) => filter_unreadable(err, None),
     }
 }
 

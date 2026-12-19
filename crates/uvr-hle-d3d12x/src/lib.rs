@@ -118,6 +118,8 @@ mod tests_cmdlist_x;
 #[forbid(unsafe_code)]
 mod tests_copy_resource;
 #[cfg(test)]
+mod tests_guarded_pages;
+#[cfg(test)]
 #[forbid(unsafe_code)]
 mod tests_image_aliasing_and_upgrade;
 #[cfg(test)]
@@ -186,6 +188,8 @@ mod uma_image_pack;
 mod uma_image_sync;
 #[forbid(unsafe_code)]
 mod uma_mirror;
+#[forbid(unsafe_code)]
+mod uma_raw_pack;
 mod uma_read;
 #[forbid(unsafe_code)]
 mod uma_staging_pool;

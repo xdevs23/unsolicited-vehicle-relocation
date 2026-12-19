@@ -17,6 +17,7 @@ use crate::uma_image_sync::{
     ImageDigestCommit, PendingImageUpload, UmaImageCandidate, pack_uma_image_candidates,
     snapshot_uma_image_candidates,
 };
+use crate::uma_raw_pack::pack_raw_uma_slices;
 use crate::uma_read::{append_aligned_uma_slice, read_live_uma_bounded, read_live_uma_bytes};
 
 const MIN_UMA_SLICE_ALIGN: usize = 16;
@@ -375,17 +376,12 @@ pub(crate) fn pack_uma_staging(
     let page_store = inner.physical_page_store();
     let layout_calc = inner.surface_layout_calculator();
     let mut bytes = Vec::new();
-    let mut entries = Vec::with_capacity(snapshot.raw_slices.len());
-    for (gpu_va, size) in snapshot.raw_slices {
-        let Ok(len) = usize::try_from(size) else {
-            continue;
-        };
-        let Some(slice_bytes) = read_live_uma_bytes(gpu_va, len, page_store)? else {
-            continue;
-        };
-        let offset_u64 = append_aligned_uma_slice(&mut bytes, snapshot.entry_align, &slice_bytes)?;
-        entries.push(((gpu_va, size), offset_u64));
-    }
+    let offsets = pack_raw_uma_slices(
+        &snapshot.raw_slices,
+        snapshot.entry_align,
+        page_store,
+        &mut bytes,
+    )?;
     let mut root_view_entries = Vec::with_capacity(snapshot.root_view_vas.len());
     for gpu_va in snapshot.root_view_vas {
         let Some(slice_bytes) = read_live_uma_bounded(gpu_va, MAX_ROOT_VIEW_UMA_BYTES, page_store)?
@@ -418,7 +414,7 @@ pub(crate) fn pack_uma_staging(
         gpu_device: snapshot.gpu_device,
         packed: PackedUmaStaging {
             bytes,
-            offsets: entries.into_iter().collect(),
+            offsets,
             root_view_offsets: root_view_entries.into_iter().collect(),
             rectlist_draws,
             image_uploads: images.uploads,

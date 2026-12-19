@@ -122,7 +122,7 @@ pub fn alloc_guest_arena(
 #[derive(Default)]
 pub struct BufferSyncState {
     pub dirty_generation: u64,
-    pub page_digests: HashMap<u64, [u8; 32]>,
+    pub page_digests: Arc<HashMap<u64, [u8; 32]>>,
 }
 
 #[derive(Default, Clone, Copy)]
