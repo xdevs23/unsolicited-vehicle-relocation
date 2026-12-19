@@ -279,12 +279,23 @@ fn wave64_compute_non_power_of_two_and_2d_sub_wave32_workgroups_pin_wave32() {
 
 #[test]
 fn wave64_lane_index_takes_precedence_over_active_lanes_and_allows_low_const_broadcast() {
+    let mut narrowing_only = target_wave32_max();
+    narrowing_only
+        .subgroup_controls
+        .remove(SubgroupControlFlags::COMPUTE_FULL_SUBGROUPS);
     for op in [SubgroupOp::Broadcast, SubgroupOp::Shuffle] {
         let module = wave64_compute_module([32, 1, 1], lane_indexed_body(op));
         assert_eq!(
-            emit_via_registry(&module, &target_wave32_max()),
+            emit_via_registry(&module, &narrowing_only),
             Err(unsupported_wave_lowering(ShaderStage::Compute))
         );
+        let emulated = match emit_via_registry(&module, &target_wave32_max()) {
+            Ok(b) => b,
+            Err(err) => panic!("expected [32,1,1] {op:?} to use padded emulation, got {err}"),
+        };
+        assert_eq!(emulated.workgroup_x_divisor, 2);
+        assert_eq!(extract_local_size(&emulated.words), Some([32, 1, 1]));
+        validate_spirv(&emulated.words);
     }
     let lane_index_then_active = vec![
         val(0, U32_T, IrOp::Const { bits: 7 }),
@@ -333,9 +344,15 @@ fn wave64_lane_index_takes_precedence_over_active_lanes_and_allows_low_const_bro
     for body in [lane_index_then_active, active_then_lane_index] {
         let module = wave64_compute_module([32, 1, 1], body);
         assert_eq!(
-            emit_via_registry(&module, &target_wave32_max()),
+            emit_via_registry(&module, &narrowing_only),
             Err(unsupported_wave_lowering(ShaderStage::Compute))
         );
+        let emulated = match emit_via_registry(&module, &target_wave32_max()) {
+            Ok(b) => b,
+            Err(err) => panic!("expected [32,1,1] cross-half op to emulate cleanly, got {err}"),
+        };
+        assert_eq!(emulated.workgroup_x_divisor, 2);
+        validate_spirv(&emulated.words);
     }
     let low_broadcast = wave64_compute_module([32, 1, 1], const_broadcast_body(5));
     let bin = match emit_via_registry(&low_broadcast, &target_wave32_max()) {
@@ -343,16 +360,30 @@ fn wave64_lane_index_takes_precedence_over_active_lanes_and_allows_low_const_bro
         Err(err) => panic!("expected const broadcast lane < 32 to narrow, got {err}"),
     };
     assert_eq!(bin.required_subgroup_size, Some(32));
+    assert_eq!(bin.workgroup_x_divisor, 1);
     validate_spirv(&bin.words);
 }
 
 #[test]
-fn wave64_workgroup_larger_than_one_wave32_subgroup_is_rejected() {
+fn wave64_workgroup_larger_than_one_wave32_subgroup_requires_full_subgroups_for_padded_emulation() {
+    let mut narrowing_only = target_wave32_max();
+    narrowing_only
+        .subgroup_controls
+        .remove(SubgroupControlFlags::COMPUTE_FULL_SUBGROUPS);
     let module = wave64_compute_module([48, 1, 1], lane_scoped_body());
     assert_eq!(
-        emit_via_registry(&module, &target_wave32_max()),
+        emit_via_registry(&module, &narrowing_only),
         Err(unsupported_wave_lowering(ShaderStage::Compute))
     );
+    let bin = match emit_via_registry(&module, &target_wave32_max()) {
+        Ok(b) => b,
+        Err(err) => panic!("expected [48,1,1] to emulate with padded tail, got {err}"),
+    };
+    assert_eq!(bin.required_subgroup_size, Some(32));
+    assert!(bin.require_full_subgroups);
+    assert_eq!(bin.workgroup_x_divisor, 2);
+    assert_eq!(extract_local_size(&bin.words), Some([32, 1, 1]));
+    validate_spirv(&bin.words);
 }
 
 #[test]

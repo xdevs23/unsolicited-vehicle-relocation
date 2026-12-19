@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: MIT
 
-use spirv::{LoopControl, MemorySemantics, Scope, SelectionControl, StorageClass, Word};
-use uvr_shader_core::{AtomicOp, EmissionErrorKind, IrOp, ScalarType, ShaderError, ValueId};
+use spirv::{LoopControl, MemorySemantics, Scope, StorageClass, Word};
+use uvr_shader_core::{
+    AtomicOp, EmissionErrorKind, IrOp, IrType, ScalarType, ShaderError, ValueId,
+};
 
 use crate::cfg_order::atomic_uses_cas_loop;
 use crate::emit_ops::Emitter;
@@ -287,40 +289,6 @@ impl Emitter<'_> {
             .map_err(|_| self.err(EmissionErrorKind::BuilderFailed))
     }
 
-    fn emit_predicated_u32<F>(
-        &mut self,
-        pred: Option<Word>,
-        mut body: F,
-    ) -> Result<Word, ShaderError>
-    where
-        F: FnMut(&mut Self) -> Result<Word, ShaderError>,
-    {
-        let Some(cond) = pred else {
-            return body(self);
-        };
-        let u32_ty = self.types.scalar_ty(&mut self.builder, ScalarType::U32);
-        let zero = self.types.const_u32(&mut self.builder, 0);
-        let pre_label = self.current_label;
-        let then_label = self.builder.id();
-        let merge_label = self.builder.id();
-        self.builder
-            .selection_merge(merge_label, SelectionControl::NONE)
-            .map_err(|_| self.err(EmissionErrorKind::BuilderFailed))?;
-        self.builder
-            .branch_conditional(cond, then_label, merge_label, [])
-            .map_err(|_| self.err(EmissionErrorKind::BuilderFailed))?;
-        self.begin_atomic_block(then_label)?;
-        let atomic_res = body(self)?;
-        let then_exit = self.current_label;
-        self.builder
-            .branch(merge_label)
-            .map_err(|_| self.err(EmissionErrorKind::BuilderFailed))?;
-        self.begin_atomic_block(merge_label)?;
-        self.builder
-            .phi(u32_ty, None, [(atomic_res, then_exit), (zero, pre_label)])
-            .map_err(|_| self.err(EmissionErrorKind::BuilderFailed))
-    }
-
     fn emit_atomic_action(
         &mut self,
         target: AtomicTarget,
@@ -340,23 +308,22 @@ impl Emitter<'_> {
         let pred_v = predicate
             .map(|p| self.lookup(p).map(|(_, v)| v))
             .transpose()?;
-        let dual = addr_v.is_dual()
-            || sample_v.is_some_and(EmittedValue::is_dual)
-            || val_v.is_dual()
-            || cmp_v.is_some_and(EmittedValue::is_dual)
-            || pred_v.is_some_and(EmittedValue::is_dual);
+        let pred_v = self.mask_opt_pred_with_padded_active(pred_v)?;
+        let dual = self.plan.wave_lowering.is_emulate_wave64();
         let emit_half = |this: &mut Self, pick: fn(EmittedValue) -> Word| {
             let loc = AtomicAddr {
                 addr: pick(addr_v),
                 sample: sample_v.map(pick),
             };
-            this.emit_predicated_u32(pred_v.map(pick), |inner| match action {
-                AtomicAction::Op(op) => inner.emit_atomic_word(op, target, loc, pick(val_v)),
-                AtomicAction::CompareExchange(_) => {
-                    let cmp_word = cmp_v
-                        .map(pick)
-                        .ok_or_else(|| inner.err(EmissionErrorKind::UnsupportedOperation))?;
-                    inner.emit_cas_word(target, loc, cmp_word, pick(val_v))
+            this.emit_predicated_value(pred_v.map(pick), IrType::Scalar(ScalarType::U32), |inner| {
+                match action {
+                    AtomicAction::Op(op) => inner.emit_atomic_word(op, target, loc, pick(val_v)),
+                    AtomicAction::CompareExchange(_) => {
+                        let cmp_word = cmp_v
+                            .map(pick)
+                            .ok_or_else(|| inner.err(EmissionErrorKind::UnsupportedOperation))?;
+                        inner.emit_cas_word(target, loc, cmp_word, pick(val_v))
+                    }
                 }
             })
         };

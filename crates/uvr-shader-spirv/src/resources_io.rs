@@ -425,6 +425,9 @@ pub fn declare_io_and_builtins(
             need_loaded_builtins.push(BuiltInKind::LocalInvocationId);
         }
     }
+    if plan.wave_lowering.padded_tail_threads().is_some() {
+        need_loaded_builtins.push(BuiltInKind::LocalInvocationId);
+    }
     if plan.usage.subgroup_usage.full_ops {
         need_loaded_builtins.push(BuiltInKind::SubgroupLocalInvocationId);
     }

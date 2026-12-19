@@ -50,6 +50,7 @@ impl Emitter<'_> {
         pred: EmittedValue,
         result_type: IrType,
     ) -> Result<EmittedValue, ShaderError> {
+        let pred = self.mask_pred_with_padded_active(pred)?;
         let u32_ty = self.types.scalar_ty(&mut self.builder, ScalarType::U32);
         let vec4_u32 = self
             .types
@@ -90,7 +91,7 @@ impl Emitter<'_> {
                 Ok(EmittedValue::Single(id))
             }
             2 => {
-                let pred = self.arg_value(args, 1)?;
+                let pred = self.mask_pred_with_padded_active(self.arg_value(args, 1)?)?;
                 let u32_ty = self.types.scalar_ty(&mut self.builder, ScalarType::U32);
                 let bool_ty = self.types.scalar_ty(&mut self.builder, ScalarType::Bool);
                 let vec4_u32 = self
@@ -210,7 +211,7 @@ impl Emitter<'_> {
                 self.emit_w64_ballot(scope, pred, result_type)
             }
             SubgroupOp::Any => {
-                let pred = self.arg_value(args, 0)?;
+                let pred = self.mask_pred_with_padded_active(self.arg_value(args, 0)?)?;
                 let bool_ty = self.types.scalar_ty(&mut self.builder, ScalarType::Bool);
                 let lo = self
                     .builder
@@ -227,8 +228,21 @@ impl Emitter<'_> {
                 Ok(EmittedValue::Single(combined))
             }
             SubgroupOp::All => {
-                let pred = self.arg_value(args, 0)?;
+                let raw_pred = self.arg_value(args, 0)?;
                 let bool_ty = self.types.scalar_ty(&mut self.builder, ScalarType::Bool);
+                let pred = if let Some(active) = self.padded_active_mask {
+                    self.emit_lane_2(raw_pred, active, |this, pv, av| {
+                        let inactive = this
+                            .builder
+                            .logical_not(bool_ty, None, av)
+                            .map_err(|_| this.err(EmissionErrorKind::BuilderFailed))?;
+                        this.builder
+                            .logical_or(bool_ty, None, inactive, pv)
+                            .map_err(|_| this.err(EmissionErrorKind::BuilderFailed))
+                    })?
+                } else {
+                    raw_pred
+                };
                 let lo = self
                     .builder
                     .group_non_uniform_all(bool_ty, None, scope, pred.lo())

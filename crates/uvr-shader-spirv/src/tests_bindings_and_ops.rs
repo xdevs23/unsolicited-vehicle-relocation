@@ -3,8 +3,8 @@
 use rspirv::dr::Operand;
 use spirv::{Decoration, Op};
 use uvr_shader_core::{
-    AtomicOp, BinaryOp, BlockId, ImageDim, ImageOffset, ImageSampleLod, IrBlock, IrModule, IrOp,
-    IrType, ResourceKind, ScalarType, ShaderStage, SubgroupOp, UnaryOp, ValueId, WaveSize,
+    AtomicOp, BinaryOp, BlockId, ImageDim, ImageOffset, ImageSampleLod, IrBlock, IrInst, IrModule,
+    IrOp, IrType, ResourceKind, ScalarType, ShaderStage, SubgroupOp, UnaryOp, ValueId, WaveSize,
 };
 
 use crate::tests::{decode_spirv_module, emit_via_registry, target_wave32_max, val, void_op};
@@ -14,11 +14,18 @@ fn vec_ty(lanes: u8, scalar: ScalarType) -> IrType {
     IrType::Vector { lanes, scalar }
 }
 
+fn splat_vec(id: u32, lanes: u8, scalar: ScalarType, elem: u32) -> IrInst {
+    val(
+        id,
+        vec_ty(lanes, scalar),
+        IrOp::Construct {
+            elements: vec![ValueId(elem); usize::from(lanes)],
+        },
+    )
+}
+
 fn build_binding_zero_compute_module() -> IrModule {
     let u32_t = IrType::Scalar(ScalarType::U32);
-    let f32_t = IrType::Scalar(ScalarType::F32);
-    let uv_ty = vec_ty(2, ScalarType::F32);
-    let icoord_ty = vec_ty(2, ScalarType::U32);
     let texel_ty = vec_ty(4, ScalarType::F32);
     IrModule {
         stage: ShaderStage::Compute,
@@ -44,21 +51,14 @@ fn build_binding_zero_compute_module() -> IrModule {
                         byte_offset: ValueId(0),
                     },
                 ),
-                val(2, f32_t, IrOp::Convert { value: ValueId(1) }),
                 val(
-                    3,
-                    uv_ty,
-                    IrOp::Construct {
-                        elements: vec![ValueId(2), ValueId(2)],
-                    },
+                    2,
+                    IrType::Scalar(ScalarType::F32),
+                    IrOp::Convert { value: ValueId(1) },
                 ),
-                val(
-                    4,
-                    icoord_ty,
-                    IrOp::Construct {
-                        elements: vec![ValueId(0), ValueId(0)],
-                    },
-                ),
+                splat_vec(3, 2, ScalarType::F32, 2),
+                splat_vec(4, 2, ScalarType::U32, 0),
+                splat_vec(8, 3, ScalarType::U32, 0),
                 val(
                     5,
                     texel_ty,
@@ -93,8 +93,8 @@ fn build_binding_zero_compute_module() -> IrModule {
                 ),
                 void_op(IrOp::ImageStore {
                     texture_binding: 0,
-                    dim: ImageDim::D2,
-                    coords: ValueId(4),
+                    dim: ImageDim::D2Array,
+                    coords: ValueId(8),
                     sample: None,
                     value: ValueId(7),
                     predicate: None,

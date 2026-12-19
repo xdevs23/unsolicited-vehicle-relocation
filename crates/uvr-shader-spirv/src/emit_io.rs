@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 
-use spirv::Word;
+use spirv::{GlslStd450Op as GLOp, Word};
 use uvr_shader_core::{BuiltInKind, EmissionErrorKind, IrType, ScalarType, ShaderError, ValueId};
 
 use crate::emit_ops::Emitter;
@@ -215,6 +215,28 @@ impl Emitter<'_> {
         Ok((origin[0], origin[1], origin[2]))
     }
 
+    fn emit_emulated_linear_pair(
+        &mut self,
+        lx: Word,
+        layout: EmulateWorkgroupLayout,
+    ) -> Result<(Word, Word), ShaderError> {
+        let (p_lo, p_hi) = self.emit_emulated_lane_pair_from_x(lx)?;
+        match layout {
+            EmulateWorkgroupLayout::PaddedLinearized3D { total_threads } => {
+                let u32_ty = self.types.scalar_ty(&mut self.builder, ScalarType::U32);
+                let max_idx = self
+                    .types
+                    .const_u32(&mut self.builder, total_threads.saturating_sub(1));
+                let lo = self.glsl_ext_inst(u32_ty, GLOp::UMin, &[p_lo, max_idx])?;
+                let hi = self.glsl_ext_inst(u32_ty, GLOp::UMin, &[p_hi, max_idx])?;
+                Ok((lo, hi))
+            }
+            EmulateWorkgroupLayout::SplitX | EmulateWorkgroupLayout::Linearized3D => {
+                Ok((p_lo, p_hi))
+            }
+        }
+    }
+
     fn emit_emulated_local_id_components(
         &mut self,
         layout: EmulateWorkgroupLayout,
@@ -225,7 +247,7 @@ impl Emitter<'_> {
             .builder
             .composite_extract(u32_ty, None, lid, [0])
             .map_err(|_| self.err(EmissionErrorKind::BuilderFailed))?;
-        let (p_lo, p_hi) = self.emit_emulated_lane_pair_from_x(lx)?;
+        let (p_lo, p_hi) = self.emit_emulated_linear_pair(lx, layout)?;
         match layout {
             EmulateWorkgroupLayout::SplitX => {
                 let ly = self
@@ -245,7 +267,8 @@ impl Emitter<'_> {
                     z_hi: lz,
                 })
             }
-            EmulateWorkgroupLayout::Linearized3D => {
+            EmulateWorkgroupLayout::Linearized3D
+            | EmulateWorkgroupLayout::PaddedLinearized3D { .. } => {
                 let wg_x = self
                     .types
                     .const_u32(&mut self.builder, self.module.workgroup_size[0].max(1));
@@ -310,14 +333,37 @@ impl Emitter<'_> {
         Ok(EmittedValue::Dual { lo, hi })
     }
 
+    pub(crate) fn emit_padded_active_mask(
+        &mut self,
+        total_threads: u32,
+    ) -> Result<EmittedValue, ShaderError> {
+        let bool_ty = self.types.scalar_ty(&mut self.builder, ScalarType::Bool);
+        let lx = self.load_hw_local_id_x()?;
+        let (p_lo, p_hi) = self.emit_emulated_lane_pair_from_x(lx)?;
+        let limit = self.types.const_u32(&mut self.builder, total_threads);
+        let lo = self
+            .builder
+            .u_less_than(bool_ty, None, p_lo, limit)
+            .map_err(|_| self.err(EmissionErrorKind::BuilderFailed))?;
+        let hi = self
+            .builder
+            .u_less_than(bool_ty, None, p_hi, limit)
+            .map_err(|_| self.err(EmissionErrorKind::BuilderFailed))?;
+        Ok(EmittedValue::Dual { lo, hi })
+    }
+
     fn emit_emulated_local_index(
         &mut self,
         layout: EmulateWorkgroupLayout,
     ) -> Result<EmittedValue, ShaderError> {
         let u32_ty = self.types.scalar_ty(&mut self.builder, ScalarType::U32);
-        if layout == EmulateWorkgroupLayout::Linearized3D {
+        if matches!(
+            layout,
+            EmulateWorkgroupLayout::Linearized3D
+                | EmulateWorkgroupLayout::PaddedLinearized3D { .. }
+        ) {
             let flat = self.load_hw_local_id_x()?;
-            let (lo, hi) = self.emit_emulated_lane_pair_from_x(flat)?;
+            let (lo, hi) = self.emit_emulated_linear_pair(flat, layout)?;
             return Ok(EmittedValue::Dual { lo, hi });
         }
         let c = self.emit_emulated_local_id_components(layout)?;

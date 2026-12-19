@@ -29,6 +29,8 @@ mod types;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
+mod tests_alu;
+#[cfg(test)]
 mod tests_bindings_and_ops;
 #[cfg(test)]
 mod tests_compute_audit;
@@ -45,11 +47,15 @@ mod tests_image_query;
 #[cfg(test)]
 mod tests_image_validation;
 #[cfg(test)]
+mod tests_spirv_audit;
+#[cfg(test)]
 mod tests_storage_image;
 #[cfg(test)]
 mod tests_wave64_emulation;
 #[cfg(test)]
 mod tests_wave64_narrowing;
+#[cfg(test)]
+mod tests_wave64_padded;
 
 use uvr_registry_core::LayerStore;
 use uvr_shader_core::{

@@ -22,9 +22,9 @@ fn ssbo_binding(binding: u32) -> ResourceBinding {
 }
 
 #[test]
-fn rejects_non_wave64_multiple_total_workgroup_under_emulation() {
+fn rejects_zero_dimension_workgroup_under_wave64_emulation() {
     let target = target_wave32_max();
-    for wg in [[65, 1, 1], [0, 1, 1], [8, 0, 1]] {
+    for wg in [[0, 1, 1], [8, 0, 1]] {
         let module = IrModule {
             stage: ShaderStage::Compute,
             hw_stage: ShaderStage::Compute,

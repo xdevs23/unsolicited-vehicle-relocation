@@ -3,9 +3,9 @@
 use rspirv::dr::Operand;
 use spirv::{ExecutionMode, Op};
 use uvr_shader_core::{
-    BinaryOp, BlockId, BuiltInKind, ComparePredicate, EmissionErrorKind, IrBlock, IrInst, IrModule,
-    IrOp, IrType, MemoryScope, ResourceBinding, ResourceKind, ScalarType, ShaderError, ShaderStage,
-    SubgroupOp, ValueId, WaveSize,
+    AtomicOp, BinaryOp, BlockId, BuiltInKind, ComparePredicate, EmissionErrorKind, IrBlock, IrInst,
+    IrModule, IrOp, IrType, MemoryScope, ResourceBinding, ResourceKind, ScalarType, ShaderError,
+    ShaderStage, SubgroupOp, ValueId, WaveSize,
 };
 
 use crate::tests::{decode_spirv_module, emit_via_registry, target_wave32_max, val, void_op};
@@ -433,4 +433,53 @@ fn native_broadcast_rejects_const_lane_at_or_above_subgroup_size() {
             })
         );
     }
+}
+
+#[test]
+fn split_x_wave64_emulation_emits_two_atomics_for_uniform_unpredicated_atomic() {
+    let module = make_module(
+        ShaderStage::Compute,
+        WaveSize::Wave64,
+        [64, 1, 1],
+        vec![fixed_binding(0, 0, ResourceKind::StorageBuffer)],
+        vec![blk(
+            0,
+            vec![
+                val(0, U32_T, IrOp::Const { bits: 0 }),
+                val(1, U32_T, IrOp::Const { bits: 1 }),
+                val(2, U32_T, IrOp::Const { bits: 2 }),
+                sub_op(3, U32_T, SubgroupOp::LaneId, &[]),
+                val(
+                    4,
+                    U32_T,
+                    IrOp::BufferAtomic {
+                        op: AtomicOp::Add,
+                        binding_index: 0,
+                        byte_offset: ValueId(0),
+                        value: ValueId(1),
+                        predicate: None,
+                    },
+                ),
+                bin_u(5, U32_T, BinaryOp::Shl, 3, 2),
+                void_op(IrOp::BufferStore {
+                    binding_index: 0,
+                    byte_offset: ValueId(5),
+                    value: ValueId(4),
+                    predicate: None,
+                }),
+                void_op(IrOp::Return),
+            ],
+        )],
+    );
+    let bin = match emit_via_registry(&module, &target_wave32_max()) {
+        Ok(b) => b,
+        Err(err) => panic!("expected SplitX uniform atomic to emit cleanly, got {err}"),
+    };
+    assert_eq!(extract_local_size(&bin.words), Some([32, 1, 1]));
+    let atomic_count = collect_body_ops(&bin.words)
+        .into_iter()
+        .filter(|&op| op == Op::AtomicIAdd)
+        .count();
+    assert_eq!(atomic_count, 2);
+    validate_spirv(&bin.words);
 }

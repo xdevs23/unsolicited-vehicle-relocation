@@ -276,7 +276,7 @@ impl Emitter<'_> {
             .map_err(|_| self.err(EmissionErrorKind::BuilderFailed)),
             BinaryOp::Min => {
                 let gl_op = if is_float {
-                    GLOp::FMin
+                    GLOp::NMin
                 } else if is_signed {
                     GLOp::SMin
                 } else {
@@ -286,7 +286,7 @@ impl Emitter<'_> {
             }
             BinaryOp::Max => {
                 let gl_op = if is_float {
-                    GLOp::FMax
+                    GLOp::NMax
                 } else if is_signed {
                     GLOp::SMax
                 } else {

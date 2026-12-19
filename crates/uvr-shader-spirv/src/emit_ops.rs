@@ -44,6 +44,7 @@ pub struct Emitter<'a> {
     pub current_block: BlockId,
     pub current_label: Word,
     pub pending_phis: Vec<PendingPhi>,
+    pub padded_active_mask: Option<EmittedValue>,
 }
 
 impl Emitter<'_> {
@@ -84,6 +85,31 @@ impl Emitter<'_> {
         self.builder
             .ext_inst(res_ty, None, ext, op as u32, ops)
             .map_err(|_| self.err(EmissionErrorKind::BuilderFailed))
+    }
+
+    pub fn mask_pred_with_padded_active(
+        &mut self,
+        pred: EmittedValue,
+    ) -> Result<EmittedValue, ShaderError> {
+        let Some(active) = self.padded_active_mask else {
+            return Ok(pred);
+        };
+        let bool_ty = self.types.scalar_ty(&mut self.builder, ScalarType::Bool);
+        self.emit_lane_2(pred, active, |this, pv, av| {
+            this.builder
+                .logical_and(bool_ty, None, pv, av)
+                .map_err(|_| this.err(EmissionErrorKind::BuilderFailed))
+        })
+    }
+
+    pub fn mask_opt_pred_with_padded_active(
+        &mut self,
+        pred: Option<EmittedValue>,
+    ) -> Result<Option<EmittedValue>, ShaderError> {
+        match pred {
+            Some(p) => self.mask_pred_with_padded_active(p).map(Some),
+            None => Ok(self.padded_active_mask),
+        }
     }
 
     pub fn emit_lane_1<F>(&mut self, a: EmittedValue, mut f: F) -> Result<EmittedValue, ShaderError>
@@ -136,27 +162,31 @@ impl Emitter<'_> {
         }
     }
 
+    pub(crate) fn emit_const_word(
+        &mut self,
+        bits: u64,
+        result_type: IrType,
+    ) -> Result<Word, ShaderError> {
+        match result_type {
+            IrType::Scalar(s) => Ok(self.types.const_scalar(&mut self.builder, s, bits)),
+            IrType::Vector { lanes, scalar } => {
+                let elem = self.types.const_scalar(&mut self.builder, scalar, bits);
+                let vec_ty = self.types.vector_ty(&mut self.builder, lanes, scalar)?;
+                Ok(self
+                    .builder
+                    .constant_composite(vec_ty, vec![elem; usize::from(lanes)]))
+            }
+            IrType::Void => Err(self.err(EmissionErrorKind::UnsupportedOperation)),
+        }
+    }
+
     fn emit_const_op(
         &mut self,
         bits: u64,
         result_type: IrType,
     ) -> Result<EmittedValue, ShaderError> {
-        match result_type {
-            IrType::Scalar(s) => Ok(EmittedValue::Single(self.types.const_scalar(
-                &mut self.builder,
-                s,
-                bits,
-            ))),
-            IrType::Vector { lanes, scalar } => {
-                let elem = self.types.const_scalar(&mut self.builder, scalar, bits);
-                let vec_ty = self.types.vector_ty(&mut self.builder, lanes, scalar)?;
-                let comp = self
-                    .builder
-                    .constant_composite(vec_ty, vec![elem; usize::from(lanes)]);
-                Ok(EmittedValue::Single(comp))
-            }
-            IrType::Void => Err(self.err(EmissionErrorKind::UnsupportedOperation)),
-        }
+        self.emit_const_word(bits, result_type)
+            .map(EmittedValue::Single)
     }
 
     fn emit_bitfield_insert(
@@ -297,15 +327,15 @@ impl Emitter<'_> {
             }),
             IrOp::ImageQuerySize {
                 texture_binding,
+                dim,
                 lod,
-                ..
-            } => self.emit_image_query_size(*texture_binding, *lod, result_type),
+            } => self.emit_image_query_size(*texture_binding, *dim, *lod, result_type),
             IrOp::ImageLoad {
                 texture_binding,
+                dim,
                 coords,
                 sample,
-                ..
-            } => self.emit_image_load(*texture_binding, *coords, *sample, result_type),
+            } => self.emit_image_load(*texture_binding, *dim, *coords, *sample, result_type),
             IrOp::SharedLoad { byte_offset } => self.emit_shared_load(*byte_offset, result_type),
             IrOp::LoadInput { location, .. } => self.emit_load_input(*location, result_type),
             IrOp::LoadBuiltIn(kind) => self.emit_load_builtin(*kind, result_type),

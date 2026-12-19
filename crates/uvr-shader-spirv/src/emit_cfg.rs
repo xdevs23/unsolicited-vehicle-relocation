@@ -256,10 +256,19 @@ impl Emitter<'_> {
         self.current_label = entry;
 
         self.emit_block_phis(block)?;
+        if block.id == self.module.entry_block
+            && let Some(total_threads) = self.plan.wave_lowering.padded_tail_threads()
+        {
+            self.padded_active_mask = Some(self.emit_padded_active_mask(total_threads)?);
+        }
 
         let loop_merge_info = find_block_loop_merge(block);
-        let split_loop_header =
-            loop_merge_info.is_some() && block_splits_inline(block, self.plan.use_demote_ext());
+        let split_loop_header = loop_merge_info.is_some()
+            && block_splits_inline(
+                block,
+                self.plan.use_demote_ext(),
+                self.plan.wave_lowering.padded_tail_threads().is_some(),
+            );
         let mut synthetic_continue: Option<Word> = None;
         let mut emitted_loop_merge = false;
 
@@ -413,8 +422,9 @@ pub fn emit_module(module: &IrModule, target: &LoweringTarget) -> Result<SpirvBi
         entry_labels.extend([(block.id, label)]);
     }
 
+    let has_padded_tail = plan.wave_lowering.padded_tail_threads().is_some();
     let dual_values = if plan.wave_lowering.is_emulate_wave64() {
-        compute_dual_values(module)
+        compute_dual_values(module, has_padded_tail)
     } else {
         BTreeSet::new()
     };
@@ -445,6 +455,7 @@ pub fn emit_module(module: &IrModule, target: &LoweringTarget) -> Result<SpirvBi
         current_block: module.entry_block,
         current_label: 0,
         pending_phis: Vec::new(),
+        padded_active_mask: None,
     };
 
     for block in ordered_blocks {

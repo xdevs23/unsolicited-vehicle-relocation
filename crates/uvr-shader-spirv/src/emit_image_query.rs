@@ -3,6 +3,7 @@
 use spirv::Word;
 use uvr_shader_core::{EmissionErrorKind, ImageDim, IrType, ScalarType, ShaderError, ValueId};
 
+use crate::emit_image_rw::TextureTarget;
 use crate::emit_ops::Emitter;
 use crate::resources::{SampledTextureVar, StorageTextureVar};
 use crate::types::EmittedValue;
@@ -68,26 +69,55 @@ impl Emitter<'_> {
     pub fn emit_image_query_size(
         &mut self,
         texture_binding: u32,
+        op_dim: ImageDim,
         lod: ValueId,
         result_type: IrType,
     ) -> Result<EmittedValue, ShaderError> {
-        let sampled = self
-            .resources
-            .sampled_textures
-            .get(&texture_binding)
-            .copied();
-        let storage = self
-            .resources
-            .storage_textures
-            .get(&texture_binding)
-            .copied();
         let u32_ty = self.types.scalar_ty(&mut self.builder, ScalarType::U32);
-        if let Some(SampledTextureVar {
-            var, image_ty, dim, ..
-        }) = sampled
-        {
-            let sz_ty = self.query_size_type(dim)?;
-            if dim.is_msaa() {
+        match self.resolve_texture_for_dim(texture_binding, op_dim)? {
+            TextureTarget::Sampled(SampledTextureVar {
+                var, image_ty, dim, ..
+            }) => {
+                let sz_ty = self.query_size_type(dim)?;
+                if dim.is_msaa() {
+                    let img = self
+                        .builder
+                        .load(image_ty, None, var, None, [])
+                        .map_err(|_| self.err(EmissionErrorKind::BuilderFailed))?;
+                    let sz = self
+                        .builder
+                        .image_query_size(sz_ty, None, img)
+                        .map_err(|_| self.err(EmissionErrorKind::BuilderFailed))?;
+                    let sample_count = self
+                        .builder
+                        .image_query_samples(u32_ty, None, img)
+                        .map_err(|_| self.err(EmissionErrorKind::BuilderFailed))?;
+                    let raw = self.assemble_query_vec4(dim, sz, sample_count)?;
+                    let adapted = self.adapt_image_result(ScalarType::U32, result_type, raw)?;
+                    return Ok(EmittedValue::Single(adapted));
+                }
+                let (_, lod_v) = self.lookup(lod)?;
+                self.emit_lane_1(lod_v, |this, lod_w| {
+                    let img = this
+                        .builder
+                        .load(image_ty, None, var, None, [])
+                        .map_err(|_| this.err(EmissionErrorKind::BuilderFailed))?;
+                    let sz = this
+                        .builder
+                        .image_query_size_lod(sz_ty, None, img, lod_w)
+                        .map_err(|_| this.err(EmissionErrorKind::BuilderFailed))?;
+                    let levels = this
+                        .builder
+                        .image_query_levels(u32_ty, None, img)
+                        .map_err(|_| this.err(EmissionErrorKind::BuilderFailed))?;
+                    let raw = this.assemble_query_vec4(dim, sz, levels)?;
+                    this.adapt_image_result(ScalarType::U32, result_type, raw)
+                })
+            }
+            TextureTarget::Storage(StorageTextureVar {
+                var, image_ty, dim, ..
+            }) => {
+                let sz_ty = self.query_size_type(dim)?;
                 let img = self
                     .builder
                     .load(image_ty, None, var, None, [])
@@ -96,58 +126,17 @@ impl Emitter<'_> {
                     .builder
                     .image_query_size(sz_ty, None, img)
                     .map_err(|_| self.err(EmissionErrorKind::BuilderFailed))?;
-                let sample_count = self
-                    .builder
-                    .image_query_samples(u32_ty, None, img)
-                    .map_err(|_| self.err(EmissionErrorKind::BuilderFailed))?;
-                let raw = self.assemble_query_vec4(dim, sz, sample_count)?;
+                let fourth = if dim.is_msaa() {
+                    self.builder
+                        .image_query_samples(u32_ty, None, img)
+                        .map_err(|_| self.err(EmissionErrorKind::BuilderFailed))?
+                } else {
+                    self.types.const_u32(&mut self.builder, 1)
+                };
+                let raw = self.assemble_query_vec4(dim, sz, fourth)?;
                 let adapted = self.adapt_image_result(ScalarType::U32, result_type, raw)?;
-                return Ok(EmittedValue::Single(adapted));
+                Ok(EmittedValue::Single(adapted))
             }
-            let (_, lod_v) = self.lookup(lod)?;
-            return self.emit_lane_1(lod_v, |this, lod_w| {
-                let img = this
-                    .builder
-                    .load(image_ty, None, var, None, [])
-                    .map_err(|_| this.err(EmissionErrorKind::BuilderFailed))?;
-                let sz = this
-                    .builder
-                    .image_query_size_lod(sz_ty, None, img, lod_w)
-                    .map_err(|_| this.err(EmissionErrorKind::BuilderFailed))?;
-                let levels = this
-                    .builder
-                    .image_query_levels(u32_ty, None, img)
-                    .map_err(|_| this.err(EmissionErrorKind::BuilderFailed))?;
-                let raw = this.assemble_query_vec4(dim, sz, levels)?;
-                this.adapt_image_result(ScalarType::U32, result_type, raw)
-            });
         }
-        if let Some(StorageTextureVar {
-            var, image_ty, dim, ..
-        }) = storage
-        {
-            let sz_ty = self.query_size_type(dim)?;
-            let img = self
-                .builder
-                .load(image_ty, None, var, None, [])
-                .map_err(|_| self.err(EmissionErrorKind::BuilderFailed))?;
-            let sz = self
-                .builder
-                .image_query_size(sz_ty, None, img)
-                .map_err(|_| self.err(EmissionErrorKind::BuilderFailed))?;
-            let fourth = if dim.is_msaa() {
-                self.builder
-                    .image_query_samples(u32_ty, None, img)
-                    .map_err(|_| self.err(EmissionErrorKind::BuilderFailed))?
-            } else {
-                self.types.const_u32(&mut self.builder, 1)
-            };
-            let raw = self.assemble_query_vec4(dim, sz, fourth)?;
-            let adapted = self.adapt_image_result(ScalarType::U32, result_type, raw)?;
-            return Ok(EmittedValue::Single(adapted));
-        }
-        Err(self.err(EmissionErrorKind::InvalidBindingIndex {
-            binding_index: texture_binding,
-        }))
     }
 }

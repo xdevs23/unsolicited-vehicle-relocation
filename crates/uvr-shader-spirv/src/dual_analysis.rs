@@ -53,16 +53,6 @@ fn image_sample_dual(
     dual.contains(&coords) || lod_is_dual(lod, dual) || opt_is_dual(dref, dual)
 }
 
-fn image_access_dual(
-    is_msaa: bool,
-    ids: &[ValueId],
-    sample: Option<ValueId>,
-    predicate: Option<ValueId>,
-    dual: &BTreeSet<ValueId>,
-) -> bool {
-    any_dual(ids, dual) || (is_msaa && opt_is_dual(sample, dual)) || opt_is_dual(predicate, dual)
-}
-
 fn image_op_produces_dual(op: &IrOp, dual: &BTreeSet<ValueId>) -> bool {
     match op {
         IrOp::ImageQuerySize { dim, lod, .. } => !dim.is_msaa() && dual.contains(lod),
@@ -71,30 +61,7 @@ fn image_op_produces_dual(op: &IrOp, dual: &BTreeSet<ValueId>) -> bool {
             coords,
             sample,
             ..
-        } => image_access_dual(dim.is_msaa(), &[*coords], *sample, None, dual),
-        IrOp::ImageAtomic {
-            dim,
-            coords,
-            sample,
-            value,
-            predicate,
-            ..
-        } => image_access_dual(dim.is_msaa(), &[*coords, *value], *sample, *predicate, dual),
-        IrOp::ImageAtomicCompareExchange {
-            dim,
-            coords,
-            sample,
-            comparator,
-            value,
-            predicate,
-            ..
-        } => image_access_dual(
-            dim.is_msaa(),
-            &[*coords, *comparator, *value],
-            *sample,
-            *predicate,
-            dual,
-        ),
+        } => dual.contains(coords) || (dim.is_msaa() && opt_is_dual(*sample, dual)),
         IrOp::ImageSample {
             coords, lod, dref, ..
         } => image_sample_dual(*coords, *lod, *dref, dual),
@@ -112,41 +79,11 @@ fn image_op_produces_dual(op: &IrOp, dual: &BTreeSet<ValueId>) -> bool {
     }
 }
 
-fn atomic_op_produces_dual(op: &IrOp, dual: &BTreeSet<ValueId>) -> bool {
-    match op {
-        IrOp::BufferAtomic {
-            byte_offset,
-            value,
-            predicate,
-            ..
-        }
-        | IrOp::SharedAtomic {
-            byte_offset,
-            value,
-            predicate,
-            ..
-        } => any_dual(&[*byte_offset, *value], dual) || opt_is_dual(*predicate, dual),
-        IrOp::BufferAtomicCompareExchange {
-            byte_offset,
-            comparator,
-            value,
-            predicate,
-            ..
-        }
-        | IrOp::SharedAtomicCompareExchange {
-            byte_offset,
-            comparator,
-            value,
-            predicate,
-        } => any_dual(&[*byte_offset, *comparator, *value], dual) || opt_is_dual(*predicate, dual),
-        _ => false,
-    }
-}
-
 fn op_produces_dual(
     op: &IrOp,
     dual: &BTreeSet<ValueId>,
     reachable_blocks: &BTreeSet<BlockId>,
+    has_padded_tail: bool,
 ) -> bool {
     match op {
         IrOp::LoadBuiltIn(kind) => matches!(
@@ -163,8 +100,8 @@ fn op_produces_dual(
         | IrOp::Extract { vector: value, .. }
         | IrOp::BufferLoad {
             byte_offset: value, ..
-        }
-        | IrOp::SharedLoad { byte_offset: value } => dual.contains(value),
+        } => dual.contains(value),
+        IrOp::SharedLoad { byte_offset } => has_padded_tail || dual.contains(byte_offset),
         IrOp::Binary { lhs, rhs, .. }
         | IrOp::Compare { lhs, rhs, .. }
         | IrOp::Insert {
@@ -197,11 +134,11 @@ fn op_produces_dual(
         IrOp::BufferAtomic { .. }
         | IrOp::SharedAtomic { .. }
         | IrOp::BufferAtomicCompareExchange { .. }
-        | IrOp::SharedAtomicCompareExchange { .. } => atomic_op_produces_dual(op, dual),
+        | IrOp::SharedAtomicCompareExchange { .. }
+        | IrOp::ImageAtomic { .. }
+        | IrOp::ImageAtomicCompareExchange { .. } => true,
         IrOp::ImageQuerySize { .. }
         | IrOp::ImageLoad { .. }
-        | IrOp::ImageAtomic { .. }
-        | IrOp::ImageAtomicCompareExchange { .. }
         | IrOp::ImageSample { .. }
         | IrOp::ImageGather { .. } => image_op_produces_dual(op, dual),
         IrOp::Const { .. }
@@ -222,7 +159,7 @@ fn op_produces_dual(
 }
 
 #[must_use]
-pub fn compute_dual_values(module: &IrModule) -> BTreeSet<ValueId> {
+pub fn compute_dual_values(module: &IrModule, has_padded_tail: bool) -> BTreeSet<ValueId> {
     let blocks = order_blocks_rpo(module);
     let reachable_blocks: BTreeSet<BlockId> = blocks.iter().map(|b| b.id).collect();
     let mut dual = BTreeSet::new();
@@ -233,7 +170,7 @@ pub fn compute_dual_values(module: &IrModule) -> BTreeSet<ValueId> {
             for inst in &block.instructions {
                 if let Some(res_id) = inst.result
                     && !dual.contains(&res_id)
-                    && op_produces_dual(&inst.op, &dual, &reachable_blocks)
+                    && op_produces_dual(&inst.op, &dual, &reachable_blocks, has_padded_tail)
                 {
                     changed |= dual.insert(res_id);
                 }

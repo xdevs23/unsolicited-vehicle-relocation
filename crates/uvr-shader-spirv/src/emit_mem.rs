@@ -45,6 +45,51 @@ impl Emitter<'_> {
         Ok(())
     }
 
+    pub(crate) fn emit_predicated_value<F>(
+        &mut self,
+        pred: Option<Word>,
+        result_type: IrType,
+        mut body: F,
+    ) -> Result<Word, ShaderError>
+    where
+        F: FnMut(&mut Self) -> Result<Word, ShaderError>,
+    {
+        let Some(cond) = pred else {
+            return body(self);
+        };
+        let res_ty = self.types.ir_type(&mut self.builder, result_type)?;
+        let zero = self.emit_const_word(0, result_type)?;
+        let pre_label = self.current_label;
+        let then_label = self.builder.id();
+        let merge_label = self.builder.id();
+        self.builder
+            .selection_merge(merge_label, SelectionControl::NONE)
+            .map_err(|_| self.err(EmissionErrorKind::BuilderFailed))?;
+        self.builder
+            .branch_conditional(cond, then_label, merge_label, [])
+            .map_err(|_| self.err(EmissionErrorKind::BuilderFailed))?;
+        let entered = self
+            .builder
+            .begin_block(Some(then_label))
+            .map_err(|_| self.err(EmissionErrorKind::BuilderFailed))?;
+        debug_assert_eq!(entered, then_label);
+        self.current_label = then_label;
+        let val = body(self)?;
+        let then_exit = self.current_label;
+        self.builder
+            .branch(merge_label)
+            .map_err(|_| self.err(EmissionErrorKind::BuilderFailed))?;
+        let merged = self
+            .builder
+            .begin_block(Some(merge_label))
+            .map_err(|_| self.err(EmissionErrorKind::BuilderFailed))?;
+        debug_assert_eq!(merged, merge_label);
+        self.current_label = merge_label;
+        self.builder
+            .phi(res_ty, None, [(val, then_exit), (zero, pre_label)])
+            .map_err(|_| self.err(EmissionErrorKind::BuilderFailed))
+    }
+
     fn load_buffer_u32_word(
         &mut self,
         bvar: BufferVar,
@@ -173,6 +218,7 @@ impl Emitter<'_> {
             Some(p) => Some(self.lookup(p)?.1),
             None => None,
         };
+        let pred_v = self.mask_opt_pred_with_padded_active(pred_v)?;
         let dual = off_v.is_dual() || val_v.is_dual() || pred_v.is_some_and(EmittedValue::is_dual);
         self.emit_predicated(pred_v.map(EmittedValue::lo), |this| {
             this.store_typed_to_u32_fn(
@@ -247,6 +293,13 @@ impl Emitter<'_> {
         result_type: IrType,
     ) -> Result<EmittedValue, ShaderError> {
         let (_, off_val) = self.lookup(byte_offset)?;
+        if let Some(active) = self.padded_active_mask {
+            return self.emit_lane_2(off_val, active, |this, off, pred| {
+                this.emit_predicated_value(Some(pred), result_type, |inner| {
+                    inner.load_typed_from_u32_fn(off, result_type, Self::load_shared_u32)
+                })
+            });
+        }
         self.emit_lane_1(off_val, |this, off| {
             this.load_typed_from_u32_fn(off, result_type, Self::load_shared_u32)
         })
@@ -264,6 +317,7 @@ impl Emitter<'_> {
             Some(p) => Some(self.lookup(p)?.1),
             None => None,
         };
+        let pred_v = self.mask_opt_pred_with_padded_active(pred_v)?;
         let dual = off_v.is_dual() || val_v.is_dual() || pred_v.is_some_and(EmittedValue::is_dual);
         self.emit_predicated(pred_v.map(EmittedValue::lo), |this| {
             this.store_typed_to_u32_fn(

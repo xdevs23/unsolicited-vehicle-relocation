@@ -13,6 +13,7 @@ use crate::types::{WAVE32_LANES, WAVE64_LANES};
 pub enum EmulateWorkgroupLayout {
     SplitX,
     Linearized3D,
+    PaddedLinearized3D { total_threads: u32 },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -27,6 +28,16 @@ impl WaveLowering {
     #[must_use]
     pub const fn is_emulate_wave64(self) -> bool {
         matches!(self, Self::EmulateWave64OnWave32(_))
+    }
+
+    #[must_use]
+    pub const fn padded_tail_threads(self) -> Option<u32> {
+        match self {
+            Self::EmulateWave64OnWave32(EmulateWorkgroupLayout::PaddedLinearized3D {
+                total_threads,
+            }) => Some(total_threads),
+            _ => None,
+        }
     }
 
     #[must_use]
@@ -126,6 +137,28 @@ fn compute_emulate_layout(workgroup_size: [u32; 3]) -> Option<(EmulateWorkgroupL
     None
 }
 
+fn compute_padded_emulate_layout(
+    workgroup_size: [u32; 3],
+) -> Option<(EmulateWorkgroupLayout, [u32; 3])> {
+    let total_threads = workgroup_thread_count(workgroup_size)?;
+    let num_waves = total_threads.div_ceil(WAVE64_LANES);
+    let local_x = num_waves.checked_mul(WAVE32_LANES)?;
+    Some((
+        EmulateWorkgroupLayout::PaddedLinearized3D { total_threads },
+        [local_x, 1, 1],
+    ))
+}
+
+const fn emulate_wave64_plan(layout: EmulateWorkgroupLayout, local_size: [u32; 3]) -> WavePlan {
+    WavePlan {
+        lowering: WaveLowering::EmulateWave64OnWave32(layout),
+        required_subgroup_size: Some(WAVE32_LANES),
+        require_full_subgroups: true,
+        workgroup_x_divisor: WAVE64_LANES / WAVE32_LANES,
+        local_size,
+    }
+}
+
 fn resolve_wave64_narrowing(
     module: &IrModule,
     target: &LoweringTarget,
@@ -209,25 +242,27 @@ fn resolve_wave64_fallback(
         && min_sub <= WAVE32_LANES
         && WAVE32_LANES <= max_sub;
 
-    if stage == ShaderStage::Compute
+    let can_emulate = stage == ShaderStage::Compute
         && can_pin_wave32_full
-        && target.subgroup_operations.contains(emu_ops)
-        && let Some((layout, local_size)) = compute_emulate_layout(module.workgroup_size)
+        && target.subgroup_operations.contains(emu_ops);
+
+    if can_emulate && let Some((layout, local_size)) = compute_emulate_layout(module.workgroup_size)
     {
         usage.subgroup_ops = emu_ops;
-        return Some(WavePlan {
-            lowering: WaveLowering::EmulateWave64OnWave32(layout),
-            required_subgroup_size: Some(WAVE32_LANES),
-            require_full_subgroups: true,
-            workgroup_x_divisor: WAVE64_LANES / WAVE32_LANES,
-            local_size,
-        });
+        return Some(emulate_wave64_plan(layout, local_size));
     }
 
     if let Some(plan) =
         resolve_wave64_narrowing(module, target, usage, min_sub, max_sub, can_require_size)
     {
         return Some(plan);
+    }
+
+    if can_emulate
+        && let Some((layout, local_size)) = compute_padded_emulate_layout(module.workgroup_size)
+    {
+        usage.subgroup_ops = emu_ops;
+        return Some(emulate_wave64_plan(layout, local_size));
     }
 
     if stage != ShaderStage::Compute

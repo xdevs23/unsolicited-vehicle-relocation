@@ -52,23 +52,21 @@ enum SampleCheck {
     MatchDim(Option<ValueId>),
 }
 
-fn record_texture_usage(
+fn validate_coord_and_sample(
     ctx: &ScanCtx<'_>,
-    map: &mut BTreeMap<u32, TextureUsage>,
-    texture_binding: u32,
+    dim: ImageDim,
     coords: ValueId,
     sample_check: SampleCheck,
-    entry: TextureUsage,
 ) -> Result<(), ShaderError> {
     let coord_ty = require_val_type(ctx.val_types, ctx.block_id, coords)?;
-    if coord_lanes_from_type(coord_ty) != Some(entry.dim.coord_lanes()) {
+    if coord_lanes_from_type(coord_ty) != Some(dim.coord_lanes()) {
         return Err(ShaderError::InvalidIr {
             block: ctx.block_id,
             reason: IrErrorKind::TypeMismatch,
         });
     }
     if let SampleCheck::MatchDim(sample) = sample_check {
-        if sample.is_some() != entry.dim.is_msaa() {
+        if sample.is_some() != dim.is_msaa() {
             return Err(ShaderError::InvalidIr {
                 block: ctx.block_id,
                 reason: IrErrorKind::TypeMismatch,
@@ -84,6 +82,18 @@ fn record_texture_usage(
             }
         }
     }
+    Ok(())
+}
+
+fn record_texture_usage(
+    ctx: &ScanCtx<'_>,
+    map: &mut BTreeMap<u32, TextureUsage>,
+    texture_binding: u32,
+    coords: ValueId,
+    sample_check: SampleCheck,
+    entry: TextureUsage,
+) -> Result<(), ShaderError> {
+    validate_coord_and_sample(ctx, entry.dim, coords, sample_check)?;
     if let Some(existing) = map.get_mut(&texture_binding) {
         if existing.dim != entry.dim {
             return Err(ShaderError::InvalidIr {
@@ -167,14 +177,14 @@ fn scan_storage_image_op(
 }
 
 pub(crate) struct ImageScanScratch {
-    loaded_blocks: BTreeMap<u32, BlockId>,
-    queried_textures: BTreeMap<u32, (ImageDim, BlockId)>,
+    loaded_textures: BTreeMap<u32, Vec<(TextureUsage, BlockId)>>,
+    queried_textures: BTreeMap<u32, Vec<(ImageDim, BlockId)>>,
 }
 
 impl ImageScanScratch {
     pub(crate) fn new() -> Self {
         Self {
-            loaded_blocks: BTreeMap::new(),
+            loaded_textures: BTreeMap::new(),
             queried_textures: BTreeMap::new(),
         }
     }
@@ -237,23 +247,18 @@ pub(crate) fn scan_image_op(
             sample,
         } => {
             let sampled_scalar = sampled_scalar_from_type(ctx.stage, result_type)?;
-            record_texture_usage(
-                ctx,
-                &mut usage.loaded_textures,
-                texture_binding,
-                coords,
-                SampleCheck::MatchDim(sample),
-                TextureUsage {
-                    dim,
-                    sampled_scalar,
-                    uses_dref: false,
-                    is_atomic: false,
-                },
-            )?;
-            if !scratch.loaded_blocks.contains_key(&texture_binding) {
-                scratch
-                    .loaded_blocks
-                    .extend([(texture_binding, ctx.block_id)]);
+            validate_coord_and_sample(ctx, dim, coords, SampleCheck::MatchDim(sample))?;
+            let entries = scratch.loaded_textures.entry(texture_binding).or_default();
+            if !entries.iter().any(|(tex, _)| tex.dim == dim) {
+                entries.push((
+                    TextureUsage {
+                        dim,
+                        sampled_scalar,
+                        uses_dref: false,
+                        is_atomic: false,
+                    },
+                    ctx.block_id,
+                ));
             }
             Ok(true)
         }
@@ -270,17 +275,9 @@ pub(crate) fn scan_image_op(
                 });
             }
             usage.image_caps.image_query = true;
-            if let Some(&(prev_dim, _)) = scratch.queried_textures.get(&texture_binding) {
-                if prev_dim != dim {
-                    return Err(ShaderError::InvalidIr {
-                        block: ctx.block_id,
-                        reason: IrErrorKind::TypeMismatch,
-                    });
-                }
-            } else {
-                scratch
-                    .queried_textures
-                    .extend([(texture_binding, (dim, ctx.block_id))]);
+            let entries = scratch.queried_textures.entry(texture_binding).or_default();
+            if !entries.iter().any(|&(prev_dim, _)| prev_dim == dim) {
+                entries.push((dim, ctx.block_id));
             }
             Ok(true)
         }
@@ -304,53 +301,94 @@ pub(crate) fn resolve_loaded_texture_binding(
         })
 }
 
+enum DeclaredTextureMatch {
+    NoneDeclared,
+    Unique,
+    Mismatch,
+    Ambiguous,
+}
+
+fn match_declared_texture_dim(
+    usage: &ModuleUsage,
+    binding_idx: u32,
+    dim: ImageDim,
+) -> DeclaredTextureMatch {
+    let sampled = usage.sampled_textures.get(&binding_idx);
+    let storage = usage.storage_textures.get(&binding_idx);
+    if sampled.is_none() && storage.is_none() {
+        return DeclaredTextureMatch::NoneDeclared;
+    }
+    match (
+        sampled.is_some_and(|t| t.dim == dim),
+        storage.is_some_and(|t| t.dim == dim),
+    ) {
+        (true, true) => DeclaredTextureMatch::Ambiguous,
+        (true, false) | (false, true) => DeclaredTextureMatch::Unique,
+        (false, false) => DeclaredTextureMatch::Mismatch,
+    }
+}
+
 pub(crate) fn finalize_image_usage(
     module: &IrModule,
     usage: &mut ModuleUsage,
     scratch: ImageScanScratch,
 ) -> Result<(), ShaderError> {
-    for (&binding_idx, loaded_tex) in &usage.loaded_textures {
-        let primary = usage
-            .sampled_textures
-            .get(&binding_idx)
-            .or_else(|| usage.storage_textures.get(&binding_idx));
-        if let Some(existing) = primary
-            && existing.dim != loaded_tex.dim
-        {
-            let block = scratch
-                .loaded_blocks
-                .get(&binding_idx)
-                .copied()
-                .unwrap_or(module.entry_block);
-            return Err(ShaderError::InvalidIr {
-                block,
-                reason: IrErrorKind::TypeMismatch,
-            });
+    for (binding_idx, entries) in scratch.loaded_textures {
+        for (loaded_tex, block) in entries {
+            match match_declared_texture_dim(usage, binding_idx, loaded_tex.dim) {
+                DeclaredTextureMatch::Unique => {}
+                DeclaredTextureMatch::Mismatch | DeclaredTextureMatch::Ambiguous => {
+                    return Err(ShaderError::InvalidIr {
+                        block,
+                        reason: IrErrorKind::TypeMismatch,
+                    });
+                }
+                DeclaredTextureMatch::NoneDeclared => {
+                    if let Some(existing) = usage.loaded_textures.get(&binding_idx) {
+                        if existing.dim != loaded_tex.dim {
+                            return Err(ShaderError::InvalidIr {
+                                block,
+                                reason: IrErrorKind::TypeMismatch,
+                            });
+                        }
+                    } else {
+                        usage.loaded_textures.extend([(binding_idx, loaded_tex)]);
+                    }
+                }
+            }
         }
     }
-    for (binding_idx, (dim, block)) in scratch.queried_textures {
-        let existing = usage
-            .sampled_textures
-            .get(&binding_idx)
-            .or_else(|| usage.storage_textures.get(&binding_idx))
-            .or_else(|| usage.loaded_textures.get(&binding_idx));
-        if let Some(tex) = existing {
-            if tex.dim != dim {
-                return Err(ShaderError::InvalidIr {
-                    block,
-                    reason: IrErrorKind::TypeMismatch,
-                });
+    for (binding_idx, entries) in scratch.queried_textures {
+        for (dim, block) in entries {
+            match match_declared_texture_dim(usage, binding_idx, dim) {
+                DeclaredTextureMatch::Unique => {}
+                DeclaredTextureMatch::Mismatch | DeclaredTextureMatch::Ambiguous => {
+                    return Err(ShaderError::InvalidIr {
+                        block,
+                        reason: IrErrorKind::TypeMismatch,
+                    });
+                }
+                DeclaredTextureMatch::NoneDeclared => {
+                    if let Some(existing) = usage.loaded_textures.get(&binding_idx) {
+                        if existing.dim != dim {
+                            return Err(ShaderError::InvalidIr {
+                                block,
+                                reason: IrErrorKind::TypeMismatch,
+                            });
+                        }
+                    } else {
+                        usage.loaded_textures.extend([(
+                            binding_idx,
+                            TextureUsage {
+                                dim,
+                                sampled_scalar: ScalarType::F32,
+                                uses_dref: false,
+                                is_atomic: false,
+                            },
+                        )]);
+                    }
+                }
             }
-        } else {
-            usage.loaded_textures.extend([(
-                binding_idx,
-                TextureUsage {
-                    dim,
-                    sampled_scalar: ScalarType::F32,
-                    uses_dref: false,
-                    is_atomic: false,
-                },
-            )]);
         }
     }
 
