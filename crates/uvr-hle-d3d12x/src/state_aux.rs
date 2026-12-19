@@ -20,6 +20,7 @@ use crate::state::{ObjectMeta, ObjectTables};
 pub struct PendingFenceSignal {
     pub value: u64,
     pub tickets: Vec<SubmissionTicket>,
+    pub required_write_seq: u64,
 }
 
 pub struct DeferredFenceSignal {
@@ -28,6 +29,7 @@ pub struct DeferredFenceSignal {
     pub remaining_waits: Vec<(u64, u64)>,
     pub gpu_tickets: Vec<SubmissionTicket>,
     pub gpu_device: Option<Arc<dyn GraphicsDevice>>,
+    pub required_write_seq: u64,
 }
 
 pub struct FenceState {

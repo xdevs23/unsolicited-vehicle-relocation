@@ -252,6 +252,7 @@ pub struct CommandQueueState {
     pub last_ticket: Option<SubmissionTicket>,
     pub pending_waits: Vec<SubmissionTicket>,
     pub pending_fence_waits: Vec<(u64, u64)>,
+    pub last_write_seq: u64,
 }
 
 pub struct CommandAllocatorState {

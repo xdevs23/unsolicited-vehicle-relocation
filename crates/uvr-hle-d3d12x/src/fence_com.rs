@@ -77,7 +77,12 @@ pub(crate) fn apply_completed_gpu_signal(
     sig_val: u64,
 ) {
     let effects = match inner.lock_tables() {
-        Ok(mut tables) => advance_fence_and_cascade(&mut tables, fence_handle, sig_val),
+        Ok(mut tables) => advance_fence_and_cascade(
+            &mut tables,
+            fence_handle,
+            sig_val,
+            inner.completed_write_seq(),
+        ),
         Err(err) => {
             eprintln!("uvr-hle-d3d12x: fence completion lock failed: {err}");
             FenceAdvanceEffects::default()
@@ -150,13 +155,14 @@ fn fence_get_completed_value(inner: &Arc<D3D12XInner>, handle: u64) -> ComCallOu
         if !tables.fences.contains_key(&handle) {
             return com_ok(u64::MAX);
         }
-        let effects = match refresh_fence_and_cascade(&mut tables, handle) {
-            Ok(effects) => effects,
-            Err(err) => {
-                eprintln!("uvr-hle-d3d12x: GetCompletedValue GPU query failed: {err}");
-                return com_ok(u64::MAX);
-            }
-        };
+        let effects =
+            match refresh_fence_and_cascade(&mut tables, handle, inner.completed_write_seq()) {
+                Ok(effects) => effects,
+                Err(err) => {
+                    eprintln!("uvr-hle-d3d12x: GetCompletedValue GPU query failed: {err}");
+                    return com_ok(u64::MAX);
+                }
+            };
         let completed = tables
             .fences
             .get(&handle)
@@ -184,7 +190,7 @@ fn fence_get_completed_value_ptr(inner: &Arc<D3D12XInner>, handle: u64) -> ComCa
             return com_ok(0);
         };
         let effects = if has_pending {
-            match refresh_fence_and_cascade(&mut tables, handle) {
+            match refresh_fence_and_cascade(&mut tables, handle, inner.completed_write_seq()) {
                 Ok(effects) => effects,
                 Err(err) => {
                     eprintln!("uvr-hle-d3d12x: GetCompletedValuePtrX GPU query failed: {err}");
@@ -218,10 +224,11 @@ fn wait_fence_synchronously(
             return com_err(&D3D12XError::UnknownHandle { handle });
         };
         let gpu_dev = tables.gpu_device_for(dev_handle);
-        let effects = match refresh_fence_and_cascade(&mut tables, handle) {
-            Ok(effects) => effects,
-            Err(err) => return com_err(&err),
-        };
+        let effects =
+            match refresh_fence_and_cascade(&mut tables, handle, inner.completed_write_seq()) {
+                Ok(effects) => effects,
+                Err(err) => return com_err(&err),
+            };
         let Some(fence) = tables.fences.get(&handle) else {
             return com_err(&D3D12XError::UnknownHandle { handle });
         };
@@ -234,6 +241,9 @@ fn wait_fence_synchronously(
                 .iter()
                 .find(|sig| sig.value >= target_value)
                 .and_then(|sig| {
+                    if inner.has_pending_write_values(sig.required_write_seq) {
+                        return None;
+                    }
                     gpu_dev
                         .as_ref()
                         .map(|dev| (Arc::clone(dev), sig.value, sig.tickets.clone()))
@@ -259,7 +269,12 @@ fn wait_fence_synchronously(
                     Ok(guard) => guard,
                     Err(err) => return com_err(&err),
                 };
-                advance_fence_and_cascade(&mut tables_after, handle, sig_val)
+                advance_fence_and_cascade(
+                    &mut tables_after,
+                    handle,
+                    sig_val,
+                    inner.completed_write_seq(),
+                )
             };
             inner.notify_fences();
             dispatch_fence_effects(inner, extra_effects);
@@ -273,6 +288,11 @@ fn wait_fence_synchronously(
             drop(tables);
             dispatch_fence_effects(inner, effects);
             continue;
+        }
+
+        if inner.is_fence_worker_shut_down() {
+            drop(tables);
+            return com_err(&D3D12XError::DeviceRemoved);
         }
 
         let waited = match inner.wait_fences(tables) {
@@ -303,10 +323,11 @@ fn fence_set_event_on_completion(
             return com_err(&D3D12XError::UnknownHandle { handle });
         };
         let gpu_dev = tables.gpu_device_for(dev_handle);
-        let mut effects = match refresh_fence_and_cascade(&mut tables, handle) {
-            Ok(effects) => effects,
-            Err(err) => return com_err(&err),
-        };
+        let mut effects =
+            match refresh_fence_and_cascade(&mut tables, handle, inner.completed_write_seq()) {
+                Ok(effects) => effects,
+                Err(err) => return com_err(&err),
+            };
         let Some(fence) = tables.fences.get_mut(&handle) else {
             return com_err(&D3D12XError::UnknownHandle { handle });
         };
@@ -318,11 +339,11 @@ fn fence_set_event_on_completion(
                 .pending_signals
                 .iter()
                 .find(|sig| sig.value >= target_value)
-                && let Some(dev) = gpu_dev
+                && (gpu_dev.is_some() || inner.has_pending_write_values(sig.required_write_seq))
             {
                 effects
                     .worker_jobs
-                    .push((handle, dev, sig.value, sig.tickets.clone()));
+                    .push((handle, gpu_dev, sig.value, sig.tickets.clone()));
             }
             (false, effects)
         }
@@ -345,7 +366,7 @@ fn fence_cpu_signal(inner: &Arc<D3D12XInner>, handle: u64, args: &[u64]) -> ComC
         if !tables.fences.contains_key(&handle) {
             return com_err(&D3D12XError::UnknownHandle { handle });
         }
-        advance_fence_and_cascade(&mut tables, handle, value)
+        advance_fence_and_cascade(&mut tables, handle, value, inner.completed_write_seq())
     };
     inner.notify_fences();
     dispatch_fence_effects(inner, effects);

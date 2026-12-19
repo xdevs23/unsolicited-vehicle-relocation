@@ -12,7 +12,12 @@ use crate::state::{
     D3D12XInner, DeferredFenceSignal, FenceState, ObjectTables, PendingFenceSignal,
 };
 
-pub(crate) type FenceWorkerJob = (u64, Arc<dyn GraphicsDevice>, u64, Vec<SubmissionTicket>);
+pub(crate) type FenceWorkerJob = (
+    u64,
+    Option<Arc<dyn GraphicsDevice>>,
+    u64,
+    Vec<SubmissionTicket>,
+);
 
 #[derive(Default)]
 pub(crate) struct FenceAdvanceEffects {
@@ -87,6 +92,7 @@ pub(crate) fn attach_deferred_signal(
     tables: &mut ObjectTables,
     mut deferred: DeferredFenceSignal,
     effects: &mut FenceAdvanceEffects,
+    completed_write_seq: u64,
 ) -> Result<Option<(u64, u64)>, D3D12XError> {
     let waits = std::mem::take(&mut deferred.remaining_waits);
     let mut wait_iter = waits.into_iter();
@@ -103,6 +109,7 @@ pub(crate) fn attach_deferred_signal(
             .find(|sig| sig.value >= wait_val)
         {
             deferred.gpu_tickets.extend_from_slice(&sig.tickets);
+            deferred.required_write_seq = deferred.required_write_seq.max(sig.required_write_seq);
             continue;
         }
         deferred.remaining_waits = wait_iter.collect();
@@ -112,26 +119,28 @@ pub(crate) fn attach_deferred_signal(
         return Ok(None);
     }
 
-    if let Some(dev) = deferred.gpu_device {
-        let incomplete =
-            collect_incomplete_wait_tickets(dev.as_ref(), None, &deferred.gpu_tickets)?;
-        if !incomplete.is_empty() {
-            if let Some(target) = tables.fences.get_mut(&deferred.target_fence)
-                && target.completed_value() < deferred.target_value
-            {
-                target.pending_signals.push(PendingFenceSignal {
-                    value: deferred.target_value,
-                    tickets: incomplete.clone(),
-                });
-                effects.worker_jobs.push((
-                    deferred.target_fence,
-                    dev,
-                    deferred.target_value,
-                    incomplete,
-                ));
-            }
-            return Ok(None);
+    let incomplete = if let Some(dev) = deferred.gpu_device.as_ref() {
+        collect_incomplete_wait_tickets(dev.as_ref(), None, &deferred.gpu_tickets)?
+    } else {
+        Vec::new()
+    };
+    if !incomplete.is_empty() || completed_write_seq < deferred.required_write_seq {
+        if let Some(target) = tables.fences.get_mut(&deferred.target_fence)
+            && target.completed_value() < deferred.target_value
+        {
+            target.pending_signals.push(PendingFenceSignal {
+                value: deferred.target_value,
+                tickets: incomplete.clone(),
+                required_write_seq: deferred.required_write_seq,
+            });
+            effects.worker_jobs.push((
+                deferred.target_fence,
+                deferred.gpu_device,
+                deferred.target_value,
+                incomplete,
+            ));
         }
+        return Ok(None);
     }
     Ok(Some((deferred.target_fence, deferred.target_value)))
 }
@@ -140,6 +149,7 @@ pub(crate) fn advance_fence_and_cascade(
     tables: &mut ObjectTables,
     initial_fence: u64,
     value: u64,
+    completed_write_seq: u64,
 ) -> FenceAdvanceEffects {
     let mut effects = FenceAdvanceEffects::default();
     let mut queue = VecDeque::from([(initial_fence, value)]);
@@ -157,7 +167,7 @@ pub(crate) fn advance_fence_and_cascade(
             drain_satisfied_triggers(fence)
         };
         for deferred in triggers {
-            match attach_deferred_signal(tables, deferred, &mut effects) {
+            match attach_deferred_signal(tables, deferred, &mut effects, completed_write_seq) {
                 Ok(Some(ready)) => queue.push_back(ready),
                 Ok(None) => {}
                 Err(err) => {
@@ -172,6 +182,7 @@ pub(crate) fn advance_fence_and_cascade(
 pub(crate) fn refresh_fence_and_cascade(
     tables: &mut ObjectTables,
     handle: u64,
+    completed_write_seq: u64,
 ) -> Result<FenceAdvanceEffects, D3D12XError> {
     let Some(dev_handle) = tables.fences.get(&handle).map(|f| f.device_handle) else {
         return Ok(FenceAdvanceEffects::default());
@@ -183,33 +194,34 @@ pub(crate) fn refresh_fence_and_cascade(
         };
         let prev = fence.completed_value();
         let mut completed = prev;
-        if let Some(dev) = gpu_dev.as_ref() {
-            let pending = std::mem::take(&mut fence.pending_signals);
-            let mut remaining = Vec::with_capacity(pending.len());
-            for sig in pending {
-                let mut all_done = true;
+        let pending = std::mem::take(&mut fence.pending_signals);
+        let mut remaining = Vec::with_capacity(pending.len());
+        for sig in pending {
+            let mut all_done = completed_write_seq >= sig.required_write_seq;
+            if all_done && let Some(dev) = gpu_dev.as_ref() {
                 for &ticket in &sig.tickets {
                     if !dev.is_ticket_completed(ticket)? {
                         all_done = false;
                         break;
                     }
                 }
-                if all_done {
-                    completed = completed.max(sig.value);
-                } else {
-                    remaining.push(sig);
-                }
             }
-            fence.pending_signals = remaining;
-        } else {
-            for sig in fence.pending_signals.drain(..) {
+            if all_done {
                 completed = completed.max(sig.value);
+            } else {
+                remaining.push(sig);
             }
         }
+        fence.pending_signals = remaining;
         (prev, completed)
     };
     if completed > prev {
-        Ok(advance_fence_and_cascade(tables, handle, completed))
+        Ok(advance_fence_and_cascade(
+            tables,
+            handle,
+            completed,
+            completed_write_seq,
+        ))
     } else if let Some(fence) = tables.fences.get_mut(&handle) {
         Ok(FenceAdvanceEffects {
             advanced_any: false,

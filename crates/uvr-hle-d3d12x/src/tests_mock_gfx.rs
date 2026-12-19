@@ -23,6 +23,7 @@ pub enum TicketWaitMode {
     #[default]
     Immediate,
     Deferred,
+    DeferredHeld,
 }
 
 #[derive(Default)]
@@ -289,9 +290,15 @@ impl GraphicsDevice for MockGraphicsDevice {
         guard.wait_ticket_calls += 1;
         let cv = Arc::clone(&guard.wait_cv);
         cv.notify_all();
-        if guard.ticket_wait_mode == TicketWaitMode::Deferred {
+        if matches!(
+            guard.ticket_wait_mode,
+            TicketWaitMode::Deferred | TicketWaitMode::DeferredHeld
+        ) {
             let waited = cv
-                .wait_while(guard, |st| !st.is_ticket_done(ticket))
+                .wait_while(guard, |st| {
+                    !st.is_ticket_done(ticket)
+                        || st.ticket_wait_mode == TicketWaitMode::DeferredHeld
+                })
                 .map_err(|_| GfxError::SynchronizationPoisoned)?;
             drop(waited);
         } else {

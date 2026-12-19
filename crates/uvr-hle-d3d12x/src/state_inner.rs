@@ -286,10 +286,36 @@ impl D3D12XInner {
         self.fence_cv.notify_all();
     }
 
+    pub(crate) fn sync_and_notify_fences(&self) {
+        if let Ok(tables) = self.lock_tables() {
+            drop(tables);
+        }
+        self.notify_fences();
+    }
+
+    #[must_use]
+    pub(crate) fn is_fence_worker_shut_down(&self) -> bool {
+        self.fence_worker.is_shut_down()
+    }
+
+    #[must_use]
+    pub(crate) fn completed_write_seq(&self) -> u64 {
+        self.fence_worker.completed_write_seq()
+    }
+
+    #[must_use]
+    pub(crate) fn has_pending_write_values(&self, required_seq: u64) -> bool {
+        self.fence_worker.has_pending_write_values(required_seq)
+    }
+
+    pub(crate) fn mark_write_values_completed(&self, seq: u64) -> bool {
+        self.fence_worker.mark_write_values_completed(seq)
+    }
+
     pub(crate) fn enqueue_gpu_fence_signal(
         self: &Arc<Self>,
         fence_handle: u64,
-        gpu_dev: Arc<dyn GraphicsDevice>,
+        gpu_dev: Option<Arc<dyn GraphicsDevice>>,
         sig_val: u64,
         tickets: Vec<SubmissionTicket>,
     ) {
@@ -297,23 +323,28 @@ impl D3D12XInner {
             .enqueue_fence_signal(self, fence_handle, gpu_dev, sig_val, tickets);
     }
 
+    #[must_use]
     pub(crate) fn enqueue_gpu_value_writes(
         self: &Arc<Self>,
-        gpu_dev: Arc<dyn GraphicsDevice>,
-        ticket: SubmissionTicket,
+        gpu_dev: Option<Arc<dyn GraphicsDevice>>,
+        tickets: Vec<SubmissionTicket>,
         writes: Vec<PendingValueWrite>,
-    ) {
+    ) -> Option<u64> {
         self.fence_worker
-            .enqueue_value_writes(self, gpu_dev, ticket, writes);
+            .enqueue_value_writes(self, gpu_dev, tickets, writes)
     }
 
     pub(crate) fn shutdown_fence_worker(&self) {
-        self.fence_worker.shutdown();
+        let (first_shutdown, handle) = self.fence_worker.begin_shutdown();
+        if first_shutdown {
+            self.sync_and_notify_fences();
+        }
+        GpuFenceCompletionWorker::finish_shutdown(handle);
     }
 }
 
 impl Drop for D3D12XInner {
     fn drop(&mut self) {
-        self.fence_worker.shutdown();
+        self.shutdown_fence_worker();
     }
 }

@@ -18,7 +18,9 @@ use crate::queue_flush::commit_uma_buffer_digests;
 use crate::queue_submit_prepare::{
     ExecutionContext, PreparedExecution, prepare_execution_submission,
 };
-use crate::queue_write_value::{apply_value_writes, collect_recorded_value_writes};
+use crate::queue_write_value::{
+    PendingValueWrite, apply_value_writes, collect_recorded_value_writes,
+};
 use crate::state::D3D12XInner;
 use crate::uma_image_sync::{commit_gpu_written_images, commit_uma_image_digests};
 use crate::uma_staging_pool::{
@@ -59,14 +61,17 @@ fn commit_submitted_state(
     queue_handle: u64,
     dev_handle: u64,
     ticket: SubmissionTicket,
-    wait_count: usize,
+    consumed_waits: &[SubmissionTicket],
     prepared: &PreparedExecution,
 ) -> Result<(), D3D12XError> {
     let mut tables = inner.lock_tables()?;
     if let Some(queue) = tables.command_queues.get_mut(&queue_handle) {
         queue.last_ticket = Some(ticket);
-        let drain_n = wait_count.min(queue.pending_waits.len());
-        drop(queue.pending_waits.drain(..drain_n));
+        queue.pending_waits.retain(|pending| {
+            !consumed_waits
+                .iter()
+                .any(|consumed| consumed.role == pending.role && consumed.point >= pending.point)
+        });
     }
     if let Some(staging_buf) = prepared.active_staging {
         mark_uma_staging_in_flight(&mut tables, dev_handle, staging_buf, ticket);
@@ -112,7 +117,6 @@ fn execute_prepared_submission(
 
     let mut submitted = None;
     if let Some(sub) = prepared.submission.take() {
-        let wait_count = sub.waits.len();
         let ticket = sub
             .gpu_dev
             .submit_ops(sub.role, &sub.gpu_ops, &sub.waits)
@@ -126,13 +130,52 @@ fn execute_prepared_submission(
             queue_handle,
             dev_handle,
             ticket,
-            wait_count,
+            &sub.waits,
             &prepared,
         )?;
         staging_guard.disarm();
     }
     drop(staging_guard);
     Ok(submitted)
+}
+
+fn dispatch_recorded_value_writes(
+    inner: &Arc<D3D12XInner>,
+    queue_handle: u64,
+    submitted: Option<SubmittedGpuWork>,
+    value_writes: Vec<PendingValueWrite>,
+) -> Result<(), D3D12XError> {
+    let queue_write_seq = {
+        let tables = inner.lock_tables()?;
+        tables
+            .command_queues
+            .get(&queue_handle)
+            .map_or(0, |q| q.last_write_seq)
+    };
+    let enqueued_seq = if let Some(work) = submitted {
+        match work.gpu_dev.is_ticket_completed(work.ticket) {
+            Ok(true) if !inner.has_pending_write_values(queue_write_seq) => {
+                apply_value_writes(&value_writes);
+                None
+            }
+            Ok(true | false) => {
+                inner.enqueue_gpu_value_writes(Some(work.gpu_dev), vec![work.ticket], value_writes)
+            }
+            Err(err) => return Err(D3D12XError::from(err)),
+        }
+    } else if inner.has_pending_write_values(queue_write_seq) {
+        inner.enqueue_gpu_value_writes(None, Vec::new(), value_writes)
+    } else {
+        apply_value_writes(&value_writes);
+        None
+    };
+    if let Some(seq) = enqueued_seq {
+        let mut tables = inner.lock_tables()?;
+        if let Some(queue) = tables.command_queues.get_mut(&queue_handle) {
+            queue.last_write_seq = queue.last_write_seq.max(seq);
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn queue_execute_command_lists(
@@ -207,18 +250,10 @@ pub(crate) fn queue_execute_command_lists(
     };
     let submitted_ticket = submitted.as_ref().map(|work| work.ticket);
     let value_writes = collect_recorded_value_writes(&recorded_ops, live_guest_mem);
-    if !value_writes.is_empty() {
-        if let Some(work) = submitted {
-            match work.gpu_dev.is_ticket_completed(work.ticket) {
-                Ok(true) => apply_value_writes(&value_writes),
-                Ok(false) => {
-                    inner.enqueue_gpu_value_writes(work.gpu_dev, work.ticket, value_writes);
-                }
-                Err(err) => return com_err(&D3D12XError::from(err)),
-            }
-        } else {
-            apply_value_writes(&value_writes);
-        }
+    if !value_writes.is_empty()
+        && let Err(err) = dispatch_recorded_value_writes(inner, handle, submitted, value_writes)
+    {
+        return com_err(&err);
     }
 
     if let Err(err) = record_and_dispatch_touches(inner, &submitted_touches) {
@@ -239,4 +274,100 @@ pub(crate) fn queue_execute_command_lists(
         0,
     );
     com_ok(HRESULT_S_OK)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::num::NonZeroU64;
+
+    use uvr_gfx_core::{QueueRole, SubmissionTicket, TimelinePoint};
+
+    use crate::abi::D3D12CommandQueueDesc;
+    use crate::fence_cascade::dedup_tickets_by_role;
+    use crate::queue_submit::commit_submitted_state;
+    use crate::queue_submit_prepare::PreparedExecution;
+    use crate::state::{CommandQueueState, D3D12XInner, ObjectMeta, insert_unique};
+
+    fn make_ticket(role: QueueRole, point: u64) -> SubmissionTicket {
+        let Some(nz) = NonZeroU64::new(point) else {
+            panic!("test ticket point must be non-zero");
+        };
+        SubmissionTicket {
+            role,
+            point: TimelinePoint::new(nz),
+        }
+    }
+
+    #[test]
+    fn commit_submitted_state_preserves_newer_same_role_and_added_role_pending_waits() {
+        let inner = D3D12XInner::new();
+        let dev_handle = 1;
+        let queue_handle = 2;
+        let initial_waits = vec![
+            make_ticket(QueueRole::Graphics, 5),
+            make_ticket(QueueRole::Transfer, 2),
+        ];
+        {
+            let Ok(mut tables) = inner.lock_tables() else {
+                panic!("tables lock poisoned");
+            };
+            let res = insert_unique(
+                &mut tables.command_queues,
+                queue_handle,
+                CommandQueueState {
+                    meta: ObjectMeta::default(),
+                    device_handle: dev_handle,
+                    desc: D3D12CommandQueueDesc::default(),
+                    last_ticket: None,
+                    pending_waits: initial_waits.clone(),
+                    pending_fence_waits: Vec::new(),
+                    last_write_seq: 0,
+                },
+            );
+            assert!(res.is_ok());
+
+            if let Some(queue) = tables.command_queues.get_mut(&queue_handle) {
+                queue.pending_waits =
+                    dedup_tickets_by_role(queue.pending_waits.iter().copied().chain([
+                        make_ticket(QueueRole::Graphics, 8),
+                        make_ticket(QueueRole::Compute, 3),
+                    ]));
+            }
+        }
+
+        let submitted_ticket = make_ticket(QueueRole::Graphics, 9);
+        let prepared = PreparedExecution {
+            active_staging: None,
+            obsolete_staging: None,
+            flushes: Vec::new(),
+            digest_commits: Vec::new(),
+            buffer_digest_commits: Vec::new(),
+            gpu_written_images: Vec::new(),
+            submission: None,
+        };
+        let commit_res = commit_submitted_state(
+            &inner,
+            queue_handle,
+            dev_handle,
+            submitted_ticket,
+            &initial_waits,
+            &prepared,
+        );
+        assert!(commit_res.is_ok());
+
+        let Ok(tables) = inner.lock_tables() else {
+            panic!("tables lock poisoned");
+        };
+        let Some(queue) = tables.command_queues.get(&queue_handle) else {
+            panic!("missing queue after commit");
+        };
+        assert_eq!(queue.last_ticket, Some(submitted_ticket));
+        assert_eq!(
+            queue.pending_waits,
+            vec![
+                make_ticket(QueueRole::Graphics, 8),
+                make_ticket(QueueRole::Compute, 3),
+            ]
+        );
+    }
 }

@@ -93,7 +93,11 @@ pub(crate) fn notify_graphics_frame_boundary(
     }
 }
 
-pub(crate) fn resolve_pending_fence_waits(tables: &mut ObjectTables, queue_handle: u64) {
+pub(crate) fn resolve_pending_fence_waits(
+    tables: &mut ObjectTables,
+    queue_handle: u64,
+    completed_write_seq: u64,
+) {
     let Some(pending) = tables
         .command_queues
         .get_mut(&queue_handle)
@@ -106,6 +110,7 @@ pub(crate) fn resolve_pending_fence_waits(tables: &mut ObjectTables, queue_handl
     }
     let mut resolved_tickets = Vec::new();
     let mut unresolved = Vec::new();
+    let mut required_write_seq = 0u64;
     for (fence_handle, target_value) in pending {
         let Some(fence) = tables.fences.get(&fence_handle) else {
             continue;
@@ -119,6 +124,10 @@ pub(crate) fn resolve_pending_fence_waits(tables: &mut ObjectTables, queue_handl
             .find(|sig| sig.value >= target_value)
         {
             resolved_tickets.extend_from_slice(&sig.tickets);
+            if completed_write_seq < sig.required_write_seq {
+                required_write_seq = required_write_seq.max(sig.required_write_seq);
+                unresolved.push((fence_handle, target_value));
+            }
         } else {
             unresolved.push((fence_handle, target_value));
         }
@@ -129,6 +138,7 @@ pub(crate) fn resolve_pending_fence_waits(tables: &mut ObjectTables, queue_handl
                 dedup_tickets_by_role(queue.pending_waits.iter().copied().chain(resolved_tickets));
             queue.pending_waits = merged;
         }
+        queue.last_write_seq = queue.last_write_seq.max(required_write_seq);
         queue.pending_fence_waits = unresolved;
     }
 }
@@ -151,14 +161,16 @@ fn queue_signal(inner: &Arc<D3D12XInner>, handle: u64, args: &[u64]) -> ComCallO
         if !tables.command_queues.contains_key(&handle) {
             return com_err(&D3D12XError::UnknownHandle { handle });
         }
-        resolve_pending_fence_waits(&mut tables, handle);
-        let Some((dev_handle, last_ticket, pending_waits, pending_fence_waits)) =
+        let completed_write_seq = inner.completed_write_seq();
+        resolve_pending_fence_waits(&mut tables, handle, completed_write_seq);
+        let Some((dev_handle, last_ticket, pending_waits, pending_fence_waits, required_write_seq)) =
             tables.command_queues.get(&handle).map(|q| {
                 (
                     q.device_handle,
                     q.last_ticket,
                     q.pending_waits.clone(),
                     q.pending_fence_waits.clone(),
+                    q.last_write_seq,
                 )
             })
         else {
@@ -168,7 +180,34 @@ fn queue_signal(inner: &Arc<D3D12XInner>, handle: u64, args: &[u64]) -> ComCallO
             return com_ok(HRESULT_E_INVALIDARG);
         }
         let gpu_dev = tables.gpu_device_for(dev_handle);
-        if !pending_fence_waits.is_empty() {
+        if pending_fence_waits.is_empty() {
+            let tickets = match gpu_dev.as_ref() {
+                Some(dev) => {
+                    match collect_incomplete_wait_tickets(dev.as_ref(), last_ticket, &pending_waits)
+                    {
+                        Ok(tickets) => tickets,
+                        Err(err) => return com_err(&D3D12XError::from(err)),
+                    }
+                }
+                None => Vec::new(),
+            };
+            if !tickets.is_empty() || completed_write_seq < required_write_seq {
+                if let Some(fence) = tables.fences.get_mut(&fence_handle) {
+                    fence.pending_signals.push(PendingFenceSignal {
+                        value,
+                        tickets: tickets.clone(),
+                        required_write_seq,
+                    });
+                }
+                FenceAdvanceEffects {
+                    advanced_any: false,
+                    ready_events: Vec::new(),
+                    worker_jobs: vec![(fence_handle, gpu_dev, value, tickets)],
+                }
+            } else {
+                advance_fence_and_cascade(&mut tables, fence_handle, value, completed_write_seq)
+            }
+        } else {
             let mut effects = FenceAdvanceEffects::default();
             let deferred = DeferredFenceSignal {
                 target_fence: fence_handle,
@@ -176,10 +215,12 @@ fn queue_signal(inner: &Arc<D3D12XInner>, handle: u64, args: &[u64]) -> ComCallO
                 remaining_waits: pending_fence_waits,
                 gpu_tickets: dedup_tickets_by_role(last_ticket.into_iter().chain(pending_waits)),
                 gpu_device: gpu_dev,
+                required_write_seq,
             };
-            match attach_deferred_signal(&mut tables, deferred, &mut effects) {
+            match attach_deferred_signal(&mut tables, deferred, &mut effects, completed_write_seq) {
                 Ok(Some((fh, val))) => {
-                    let cascaded = advance_fence_and_cascade(&mut tables, fh, val);
+                    let cascaded =
+                        advance_fence_and_cascade(&mut tables, fh, val, completed_write_seq);
                     effects.advanced_any |= cascaded.advanced_any;
                     effects.ready_events.extend(cascaded.ready_events);
                     effects.worker_jobs.extend(cascaded.worker_jobs);
@@ -188,26 +229,6 @@ fn queue_signal(inner: &Arc<D3D12XInner>, handle: u64, args: &[u64]) -> ComCallO
                 Ok(None) => effects,
                 Err(err) => return com_err(&err),
             }
-        } else if let Some(dev) = gpu_dev {
-            match collect_incomplete_wait_tickets(dev.as_ref(), last_ticket, &pending_waits) {
-                Ok(tickets) if !tickets.is_empty() => {
-                    if let Some(fence) = tables.fences.get_mut(&fence_handle) {
-                        fence.pending_signals.push(PendingFenceSignal {
-                            value,
-                            tickets: tickets.clone(),
-                        });
-                    }
-                    FenceAdvanceEffects {
-                        advanced_any: false,
-                        ready_events: Vec::new(),
-                        worker_jobs: vec![(fence_handle, dev, value, tickets)],
-                    }
-                }
-                Ok(_) => advance_fence_and_cascade(&mut tables, fence_handle, value),
-                Err(err) => return com_err(&D3D12XError::from(err)),
-            }
-        } else {
-            advance_fence_and_cascade(&mut tables, fence_handle, value)
         }
     };
 
@@ -235,20 +256,10 @@ fn queue_wait(inner: &D3D12XInner, handle: u64, args: &[u64]) -> ComCallOutcome 
         return com_ok(HRESULT_E_INVALIDARG);
     };
     if fence.completed_value() < value {
-        let wait_tickets = fence
-            .pending_signals
-            .iter()
-            .find(|sig| sig.value >= value)
-            .map(|sig| sig.tickets.clone());
         if let Some(queue) = tables.command_queues.get_mut(&handle) {
-            if let Some(tickets) = wait_tickets {
-                let merged =
-                    dedup_tickets_by_role(queue.pending_waits.iter().copied().chain(tickets));
-                queue.pending_waits = merged;
-            } else {
-                queue.pending_fence_waits.push((fence_handle, value));
-            }
+            queue.pending_fence_waits.push((fence_handle, value));
         }
+        resolve_pending_fence_waits(&mut tables, handle, inner.completed_write_seq());
     }
     com_ok(HRESULT_S_OK)
 }

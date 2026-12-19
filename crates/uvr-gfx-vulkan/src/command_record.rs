@@ -9,7 +9,9 @@ use uvr_gfx_core::{
 };
 
 use crate::buffer::BufferTable;
-use crate::command_barrier::{ImageTransition, record_memory_barrier, transition_image_layout};
+use crate::command_barrier::{
+    ImageTransition, inter_submission_barrier, record_memory_barrier, transition_image_layout,
+};
 use crate::command_clear::{
     record_clear_color, record_clear_color_subresource, record_clear_depth_stencil,
     record_clear_depth_stencil_subresource,
@@ -416,6 +418,16 @@ pub fn record_command_ops(
         touched_pipelines: Vec::new(),
         layouts: HashMap::new(),
     };
+
+    if let Some(barrier) = inter_submission_barrier(args.ops) {
+        record_memory_barrier(
+            rec.device,
+            rec.cmd_buf,
+            rec.use_sync2,
+            rec.transfer_only,
+            barrier,
+        );
+    }
 
     for (idx, op) in args.ops.iter().enumerate() {
         let upcoming = args.ops.get(idx + 1..).unwrap_or(&[]);

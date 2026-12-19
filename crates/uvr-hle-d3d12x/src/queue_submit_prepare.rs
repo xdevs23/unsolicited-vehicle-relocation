@@ -247,7 +247,7 @@ pub(crate) fn prepare_execution_submission(
             handle: ctx.queue_handle,
         });
     }
-    resolve_pending_fence_waits(&mut tables, ctx.queue_handle);
+    resolve_pending_fence_waits(&mut tables, ctx.queue_handle, inner.completed_write_seq());
     let waits = tables
         .command_queues
         .get(&ctx.queue_handle)

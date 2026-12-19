@@ -1,7 +1,19 @@
 // SPDX-License-Identifier: MIT
 
 use ash::vk;
-use uvr_gfx_core::{BarrierStage, MemoryBarrierOp};
+use uvr_gfx_core::{BarrierStage, MemoryBarrierOp, RecordedGpuOp};
+
+#[must_use]
+pub const fn inter_submission_barrier(ops: &[RecordedGpuOp]) -> Option<MemoryBarrierOp> {
+    if ops.is_empty() {
+        None
+    } else {
+        Some(MemoryBarrierOp {
+            src_stage: BarrierStage::All,
+            dst_stage: BarrierStage::All,
+        })
+    }
+}
 
 #[derive(Clone, Copy)]
 pub struct ImageTransition {
@@ -303,9 +315,9 @@ pub fn transition_image_layout(
 #[cfg(test)]
 mod tests {
     use ash::vk;
-    use uvr_gfx_core::BarrierStage;
+    use uvr_gfx_core::{BarrierStage, MemoryBarrierOp, RecordedGpuOp};
 
-    use crate::command_barrier::{map_stage_v1, map_stage_v2};
+    use crate::command_barrier::{inter_submission_barrier, map_stage_v1, map_stage_v2};
 
     #[test]
     fn transfer_only_queue_filters_non_transfer_barrier_stages() {
@@ -339,6 +351,32 @@ mod tests {
         assert_eq!(
             map_stage_v1(BarrierStage::Compute, false).0,
             vk::PipelineStageFlags::COMPUTE_SHADER
+        );
+    }
+
+    #[test]
+    fn inter_submission_barrier_emits_all_stage_barrier_only_for_non_empty_batches() {
+        assert_eq!(inter_submission_barrier(&[]), None);
+        assert_eq!(
+            inter_submission_barrier(&[RecordedGpuOp::EndRendering]),
+            Some(MemoryBarrierOp {
+                src_stage: BarrierStage::All,
+                dst_stage: BarrierStage::All,
+            })
+        );
+        assert_eq!(
+            map_stage_v2(BarrierStage::All, false),
+            (
+                vk::PipelineStageFlags2::ALL_COMMANDS,
+                vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE,
+            )
+        );
+        assert_eq!(
+            map_stage_v1(BarrierStage::All, false),
+            (
+                vk::PipelineStageFlags::ALL_COMMANDS,
+                vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE,
+            )
         );
     }
 }

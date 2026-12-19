@@ -43,6 +43,7 @@ pub fn create_command_queue(
         last_ticket: None,
         pending_waits: Vec::new(),
         pending_fence_waits: Vec::new(),
+        last_write_seq: 0,
     };
     if let Err(err) = insert_unique(&mut tables.command_queues, handle, state) {
         return com_err(&err);
