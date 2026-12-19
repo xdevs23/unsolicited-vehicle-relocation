@@ -4,10 +4,10 @@ use uvr_shader_core::{DecodeErrorKind, ShaderError, WaveSize};
 
 use crate::decoder_six::decode_six_bit_encoding;
 use crate::opcodes::{
-    SOP1_OP_SETPC_B64, SOP1_OP_SWAPPC_B64, SOPK_OP_SETREG_IMM32_B32, SOPP_OP_BRANCH,
-    SOPP_OP_CBRANCH_EXECNZ, SOPP_OP_CBRANCH_SCC0, SOPP_OP_CODE_END, VOP_ADD_CO_CI_U32,
-    VOP_READFIRSTLANE_B32, VOP_SUB_CO_CI_U32, VOP_SUBREV_CO_CI_U32, VOP1_BASE, VOP2_BASE,
-    is_sopp_endpgm, vop2_requires_trailing_literal, vopc_writes_exec,
+    SOPK_OP_SETREG_IMM32_B32, SOPP_OP_BRANCH, SOPP_OP_CBRANCH_EXECNZ, SOPP_OP_CBRANCH_SCC0,
+    SOPP_OP_CODE_END, VOP_ADD_CO_CI_U32, VOP_READFIRSTLANE_B32, VOP_SUB_CO_CI_U32,
+    VOP_SUBREV_CO_CI_U32, VOP1_BASE, VOP2_BASE, is_sopp_endpgm, vop2_requires_trailing_literal,
+    vopc_writes_exec,
 };
 use crate::operand::{
     SRC_LITERAL, ScalarDst, SrcOperand, TrailingWordKind, Vop3Modifiers, decode_sdst, decode_src9,
@@ -457,13 +457,11 @@ pub fn decode_program(bytes: &[u8], wave_size: WaveSize) -> Result<DecodedProgra
     let mut instructions = Vec::new();
     let mut max_branch_target_pc = 0usize;
     let mut prev_was_endpgm = false;
-    let mut has_indirect_jump = false;
 
     while cursor.has_remaining() {
         let pc = cursor.offset;
         let w0 = cursor.read_word()?;
-        let past_final_endpgm = prev_was_endpgm && pc > max_branch_target_pc;
-        if past_final_endpgm && (w0 == u32::MAX || !has_indirect_jump) {
+        if prev_was_endpgm && pc > max_branch_target_pc {
             break;
         }
         let kind = decode_one(&mut cursor, w0, pc)?;
@@ -480,10 +478,6 @@ pub fn decode_program(bytes: &[u8], wave_size: WaveSize) -> Result<DecodedProgra
             }
         }
         prev_was_endpgm = matches!(kind, Gfx10InstKind::Sopp { op, .. } if is_sopp_endpgm(op));
-        has_indirect_jump |= matches!(
-            kind,
-            Gfx10InstKind::Sop1 { op, .. } if matches!(op, SOP1_OP_SETPC_B64 | SOP1_OP_SWAPPC_B64)
-        );
         let byte_len = cursor.offset - pc;
         instructions.push(DecodedInst { pc, byte_len, kind });
     }

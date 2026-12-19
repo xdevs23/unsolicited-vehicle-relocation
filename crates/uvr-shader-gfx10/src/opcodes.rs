@@ -105,6 +105,7 @@ pub const SOP2_OP_LSHR_B32: u8 = 0x20;
 pub const SOP2_OP_LSHR_B64: u8 = 0x21;
 pub const SOP2_OP_ASHR_I32: u8 = 0x22;
 pub const SOP2_OP_ASHR_I64: u8 = 0x23;
+pub const SOP2_OP_BFM_B32: u8 = 0x24;
 pub const SOP2_OP_MUL_I32: u8 = 0x26;
 pub const SOP2_OP_BFE_U32: u8 = 0x27;
 pub const SOP2_OP_BFE_I32: u8 = 0x28;
@@ -233,6 +234,7 @@ pub const VOP3_MAX3_U32: u16 = 0x156;
 pub const VOP3_MED3_F32: u16 = 0x157;
 pub const VOP3_MED3_I32: u16 = 0x158;
 pub const VOP3_MED3_U32: u16 = 0x159;
+pub const VOP3_CVT_PK_U8_F32: u16 = 0x15E;
 pub const VOP3_MUL_LO_U32: u16 = 0x169;
 pub const VOP3_MUL_HI_U32: u16 = 0x16A;
 pub const VOP3_MUL_HI_I32: u16 = 0x16C;
@@ -243,13 +245,17 @@ pub const VOP3_MAD_U64_U32: u16 = 0x176;
 pub const VOP3_LSHLREV_B64: u16 = 0x2FF;
 pub const VOP3_LSHRREV_B64: u16 = 0x300;
 pub const VOP3_ASHRREV_I64: u16 = 0x301;
+pub const VOP3_LSHRREV_B16: u16 = 0x307;
 pub const VOP3_PACK_B32_F16: u16 = 0x311;
 pub const VOP3_BCNT_U32_B32: u16 = 0x364;
 pub const VOP3_PERM_B32: u16 = 0x344;
+pub const VOP3_XAD_U32: u16 = 0x345;
 pub const VOP3_LSHL_ADD_U32: u16 = 0x346;
 pub const VOP3_ADD_LSHL_U32: u16 = 0x347;
+pub const VOP3_MIN3_F16: u16 = 0x351;
 pub const VOP3_READLANE_B32: u16 = 0x360;
 pub const VOP3_WRITELANE_B32: u16 = 0x361;
+pub const VOP3_BFM_B32: u16 = 0x363;
 pub const VOP3_MBCNT_LO_U32_B32: u16 = 0x365;
 pub const VOP3_MBCNT_HI_U32_B32: u16 = 0x366;
 pub const VOP3_ADD3_U32: u16 = 0x36D;
@@ -277,6 +283,9 @@ pub const VOP3P_DOT2_U32_U16: u8 = 0x15;
 pub const VOP3P_FMA_MIX_F32: u8 = 0x20;
 pub const VOP3P_FMA_MIXLO_F16: u8 = 0x21;
 pub const VOP3P_FMA_MIXHI_F16: u8 = 0x22;
+
+pub const MIMG_OP_IMAGE_BVH_INTERSECT_RAY: u8 = 0xE6;
+pub const MIMG_OP_IMAGE_BVH64_INTERSECT_RAY: u8 = 0xE7;
 
 #[must_use]
 pub const fn is_sopp_endpgm(op: u8) -> bool {

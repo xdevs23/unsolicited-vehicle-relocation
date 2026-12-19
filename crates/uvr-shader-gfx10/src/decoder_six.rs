@@ -4,8 +4,8 @@ use uvr_shader_core::ShaderError;
 
 use crate::decoder::{FlatSegment, Gfx10InstKind, WordCursor};
 use crate::opcodes::{
-    VOP_READFIRSTLANE_B32, VOP_SWAP_B32, VOP2_BASE, VOP3_READLANE_B32, is_vop3b_opcode,
-    vopc_writes_exec,
+    MIMG_OP_IMAGE_BVH_INTERSECT_RAY, MIMG_OP_IMAGE_BVH64_INTERSECT_RAY, VOP_READFIRSTLANE_B32,
+    VOP_SWAP_B32, VOP2_BASE, VOP3_READLANE_B32, is_vop3b_opcode, vopc_writes_exec,
 };
 use crate::operand::{
     OutputModifier, SRC_LITERAL, ScalarDst, SrcModifiers, Vop3Modifiers, decode_sdst, decode_src9,
@@ -27,6 +27,12 @@ fn signed_12(raw: u32) -> i16 {
 const fn expected_mimg_addr_count(op: u8, dim: u8, a16: bool) -> Option<usize> {
     if op == 0x0E {
         return Some(1);
+    }
+    if op == MIMG_OP_IMAGE_BVH_INTERSECT_RAY {
+        return Some(if a16 { 8 } else { 11 });
+    }
+    if op == MIMG_OP_IMAGE_BVH64_INTERSECT_RAY {
+        return Some(if a16 { 9 } else { 12 });
     }
     let base: usize = match dim {
         0 => 1,

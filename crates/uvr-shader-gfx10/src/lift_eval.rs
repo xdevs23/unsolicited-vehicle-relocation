@@ -136,6 +136,57 @@ impl LiftContext<'_> {
         (lo32, hi32)
     }
 
+    pub fn emit_bfm_u32(&mut self, block: BlockId, width: ValueId, offset: ValueId) -> ValueId {
+        let u32_ty = IrType::Scalar(ScalarType::U32);
+        let mask31 = self.ssa.emit_const(block, ScalarType::U32, 0x1F);
+        let one = self.ssa.emit_const(block, ScalarType::U32, 1);
+        let masked_width = self.ssa.emit(
+            block,
+            u32_ty,
+            IrOp::Binary {
+                op: BinaryOp::BitAnd,
+                lhs: width,
+                rhs: mask31,
+            },
+        );
+        let masked_offset = self.ssa.emit(
+            block,
+            u32_ty,
+            IrOp::Binary {
+                op: BinaryOp::BitAnd,
+                lhs: offset,
+                rhs: mask31,
+            },
+        );
+        let shifted_one = self.ssa.emit(
+            block,
+            u32_ty,
+            IrOp::Binary {
+                op: BinaryOp::Shl,
+                lhs: one,
+                rhs: masked_width,
+            },
+        );
+        let low_bits = self.ssa.emit(
+            block,
+            u32_ty,
+            IrOp::Binary {
+                op: BinaryOp::Sub,
+                lhs: shifted_one,
+                rhs: one,
+            },
+        );
+        self.ssa.emit(
+            block,
+            u32_ty,
+            IrOp::Binary {
+                op: BinaryOp::Shl,
+                lhs: low_bits,
+                rhs: masked_offset,
+            },
+        )
+    }
+
     pub fn eval_src(&mut self, block: BlockId, src: SrcOperand, expected: ScalarType) -> ValueId {
         if is_64bit_scalar(expected) {
             return self.eval_src_64(block, src, expected);

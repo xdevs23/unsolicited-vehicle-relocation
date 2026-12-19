@@ -8,30 +8,22 @@ use crate::lift::LiftContext;
 use crate::lift_scalar::{
     combine_bitwise, emit_scc_nonzero, emit_scc_signed_add_overflow, emit_scc_signed_sub_overflow,
 };
-use crate::lift_vop_ext::emit_cmp;
+use crate::lift_vop_ext::{emit_bin, emit_cmp};
 use crate::opcodes::{
     SOP2_OP_ADD_I32, SOP2_OP_ADD_U32, SOP2_OP_ADDC_U32, SOP2_OP_AND_B32, SOP2_OP_ASHR_I32,
-    SOP2_OP_ASHR_I64, SOP2_OP_BFE_I32, SOP2_OP_BFE_U32, SOP2_OP_CSELECT_B32, SOP2_OP_CSELECT_B64,
-    SOP2_OP_LSHL_B32, SOP2_OP_LSHL_B64, SOP2_OP_LSHL1_ADD_U32, SOP2_OP_LSHL4_ADD_U32,
-    SOP2_OP_LSHR_B32, SOP2_OP_LSHR_B64, SOP2_OP_MAX_I32, SOP2_OP_MAX_U32, SOP2_OP_MIN_I32,
-    SOP2_OP_MIN_U32, SOP2_OP_MUL_HI_I32, SOP2_OP_MUL_HI_U32, SOP2_OP_MUL_I32, SOP2_OP_SUB_I32,
-    SOP2_OP_SUB_U32, SOP2_OP_SUBB_U32, SOP2_OP_XNOR_B64, SOPC_OP_BITCMP0_B32, SOPC_OP_BITCMP0_B64,
-    SOPC_OP_BITCMP1_B32, SOPC_OP_BITCMP1_B64,
+    SOP2_OP_ASHR_I64, SOP2_OP_BFE_I32, SOP2_OP_BFE_U32, SOP2_OP_BFM_B32, SOP2_OP_CSELECT_B32,
+    SOP2_OP_CSELECT_B64, SOP2_OP_LSHL_B32, SOP2_OP_LSHL_B64, SOP2_OP_LSHL1_ADD_U32,
+    SOP2_OP_LSHL4_ADD_U32, SOP2_OP_LSHR_B32, SOP2_OP_LSHR_B64, SOP2_OP_MAX_I32, SOP2_OP_MAX_U32,
+    SOP2_OP_MIN_I32, SOP2_OP_MIN_U32, SOP2_OP_MUL_HI_I32, SOP2_OP_MUL_HI_U32, SOP2_OP_MUL_I32,
+    SOP2_OP_SUB_I32, SOP2_OP_SUB_U32, SOP2_OP_SUBB_U32, SOP2_OP_XNOR_B64, SOPC_OP_BITCMP0_B32,
+    SOPC_OP_BITCMP0_B64, SOPC_OP_BITCMP1_B32, SOPC_OP_BITCMP1_B64,
 };
 use crate::operand::{ScalarDst, SrcOperand};
 use crate::ssa::RegKey;
 
 fn mask_shift_u32(ctx: &mut LiftContext<'_>, block: BlockId, amt: ValueId, mask: u64) -> ValueId {
     let m = ctx.ssa.emit_const(block, ScalarType::U32, mask);
-    ctx.ssa.emit(
-        block,
-        IrType::Scalar(ScalarType::U32),
-        IrOp::Binary {
-            op: BinaryOp::BitAnd,
-            lhs: amt,
-            rhs: m,
-        },
-    )
+    emit_bin(ctx, block, ScalarType::U32, BinaryOp::BitAnd, amt, m)
 }
 
 fn lift_sop2_add_sub_carry(
@@ -348,6 +340,12 @@ pub fn lift_sop2(
                 ctx.write_sdst(block, sdst, res);
             }
             emit_scc_nonzero(ctx, block, res, sc);
+        }
+        SOP2_OP_BFM_B32 => {
+            let width = ctx.eval_src(block, src0, ScalarType::U32);
+            let offset = ctx.eval_src(block, src1, ScalarType::U32);
+            let val = ctx.emit_bfm_u32(block, width, offset);
+            ctx.write_sdst(block, sdst, val);
         }
         SOP2_OP_BFE_U32 | SOP2_OP_BFE_I32 => {
             let (sc, val) = lift_sop2_bfe(ctx, block, op == SOP2_OP_BFE_I32, src0, src1);

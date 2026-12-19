@@ -12,9 +12,11 @@ use crate::cfg_merge::annotate_loops_and_selections;
 use crate::cfg_struct::{rebuild_edges, reindex_blocks_rpo};
 use crate::decoder::decode_program;
 use crate::opcodes::{
-    SOPP_OP_CBRANCH_SCC0, SOPP_OP_CBRANCH_SCC1, SOPP_OP_CODE_END, SOPP_OP_ENDPGM, SOPP_OP_NOP,
+    SOP1_OP_GETPC_B64, SOP1_OP_SETPC_B64, SOP1_OP_SWAPPC_B64, SOPP_OP_CBRANCH_SCC0,
+    SOPP_OP_CBRANCH_SCC1, SOPP_OP_CODE_END, SOPP_OP_ENDPGM, SOPP_OP_NOP,
 };
 use crate::register;
+use crate::tests_exec_waterfall::sop1;
 
 fn words_to_bytes(words: &[u32]) -> Vec<u8> {
     let mut out = Vec::with_capacity(words.len() * 4);
@@ -151,6 +153,25 @@ fn stops_decoding_at_code_end_and_trailing_all_ones_padding_after_endpgm() {
         panic!("constant table after the final s_endpgm must not be decoded");
     };
     assert_eq!(prog3.instructions.len(), 4);
+
+    let indirect_with_constant_table = words_to_bytes(&[
+        sop1(SOP1_OP_GETPC_B64, 0, 0),
+        sop1(SOP1_OP_SETPC_B64, 0, 0),
+        sop1(SOP1_OP_SWAPPC_B64, 2, 0),
+        sopp(SOPP_OP_CBRANCH_SCC0, 1),
+        sopp(SOPP_OP_ENDPGM, 0),
+        sopp(SOPP_OP_NOP, 0),
+        sopp(SOPP_OP_ENDPGM, 0),
+        sopp(SOPP_OP_ENDPGM, 0),
+        0x0000_0008,
+        0x0000_0001,
+        0xFFFF_FFFF,
+        0x0000_0000,
+    ]);
+    let Ok(prog4) = decode_program(&indirect_with_constant_table, WaveSize::Wave32) else {
+        panic!("constant table after final s_endpgm with indirect jumps must not be decoded");
+    };
+    assert_eq!(prog4.instructions.len(), 7);
 }
 
 fn cfg_block(id: u32, terminator: CfgTerminator) -> CfgBlock {

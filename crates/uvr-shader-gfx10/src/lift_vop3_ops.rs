@@ -8,6 +8,7 @@ use crate::lift::LiftContext;
 use crate::lift_vector::VopArgs;
 use crate::lift_vector::emit_ballot_masked;
 use crate::lift_vop_ext::{emit_bin, emit_cmp, emit_sel};
+use crate::lift_vop3_bit_and_cvt::lift_vop3_bit_and_cvt;
 use crate::opcodes::{
     VOP3_ALIGNBIT_B32, VOP3_ALIGNBYTE_B32, VOP3_ASHRREV_I64, VOP3_BCNT_U32_B32, VOP3_CUBEID_F32,
     VOP3_CUBEMA_F32, VOP3_CUBESC_F32, VOP3_CUBETC_F32, VOP3_LSHLREV_B64, VOP3_LSHRREV_B64,
@@ -397,7 +398,7 @@ pub fn lift_vop3_ops(ctx: &mut LiftContext<'_>, block: BlockId, args: &VopArgs) 
             return lift_vop3_cube_f32(ctx, block, args);
         }
         VOP3_MAD_U64_U32 => lift_vop3_mad_u64_u32(ctx, block, args),
-        _ => return false,
+        _ => return lift_vop3_bit_and_cvt(ctx, block, args),
     }
     true
 }

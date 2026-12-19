@@ -4,12 +4,12 @@ use uvr_shader_core::{DecodeErrorKind, ShaderError, WaveSize};
 
 use crate::decoder::{FlatSegment, Gfx10InstKind, decode_program};
 use crate::opcodes::{
-    SOP2_OP_MUL_HI_I32, SOP2_OP_MUL_HI_U32, SOPK_OP_SETREG_IMM32_B32, SOPP_OP_CODE_END,
-    SOPP_OP_DENORM_MODE, SOPP_OP_ENDPGM, SOPP_OP_ROUND_MODE, SOPP_OP_WAITCNT_DEPCTR,
-    VOP_ASHRREV_I32, VOP_CVT_F32_U32, VOP_CVT_PKRTZ_F16_F32, VOP_FMAAK_F32, VOP_FMAMK_F32,
-    VOP_LSHLREV_B32, VOP_MAC_F32, VOP_MADAK_F32, VOP_MADMK_F32, VOP_READFIRSTLANE_B32,
-    VOP3_ADD_LSHL_U32, VOP3_FMA_F16, VOP3_FMA_F32, VOP3_LSHL_ADD_U32, VOP3_LSHL_OR_B32,
-    VOP3_READLANE_B32, decode_vopc_op,
+    MIMG_OP_IMAGE_BVH_INTERSECT_RAY, MIMG_OP_IMAGE_BVH64_INTERSECT_RAY, SOP2_OP_MUL_HI_I32,
+    SOP2_OP_MUL_HI_U32, SOPK_OP_SETREG_IMM32_B32, SOPP_OP_CODE_END, SOPP_OP_DENORM_MODE,
+    SOPP_OP_ENDPGM, SOPP_OP_ROUND_MODE, SOPP_OP_WAITCNT_DEPCTR, VOP_ASHRREV_I32, VOP_CVT_F32_U32,
+    VOP_CVT_PKRTZ_F16_F32, VOP_FMAAK_F32, VOP_FMAMK_F32, VOP_LSHLREV_B32, VOP_MAC_F32,
+    VOP_MADAK_F32, VOP_MADMK_F32, VOP_READFIRSTLANE_B32, VOP3_ADD_LSHL_U32, VOP3_FMA_F16,
+    VOP3_FMA_F32, VOP3_LSHL_ADD_U32, VOP3_LSHL_OR_B32, VOP3_READLANE_B32, decode_vopc_op,
 };
 use crate::operand::{
     InlineFloatKind, OutputModifier, SMEM_SOFFSET_NULL, SRC_DPP8_FI0, SRC_DPP16, SRC_LITERAL,
@@ -428,4 +428,66 @@ fn rejects_invalid_sdwa_in_sop_or_vop3_bad_vop3p_si_vopc_and_truncation() {
     assert_eq!(InlineFloatKind::Inv2Pi.f16_bits(), 0x3118);
     assert_eq!(InlineFloatKind::Inv2Pi.f32_bits(), 0x3E22_F983);
     assert_eq!(InlineFloatKind::Inv2Pi.f64_bits(), 0x3FC4_5F30_6DC9_C882);
+}
+
+fn encode_mimg_nsa(op: u8, dmask: u8, vdata: u8, vaddrs: &[u8], a16: bool) -> Vec<u32> {
+    let Some((&first_reg, extra_regs)) = vaddrs.split_first() else {
+        panic!("MIMG encoding requires at least one address VGPR");
+    };
+    let mut extra_words = Vec::new();
+    for chunk in extra_regs.chunks(4) {
+        let mut bytes = [0u8; 4];
+        for (slot, &reg) in bytes.iter_mut().zip(chunk) {
+            *slot = reg;
+        }
+        extra_words.push(u32::from_le_bytes(bytes));
+    }
+    let Ok(nsa_dwords) = u32::try_from(extra_words.len()) else {
+        panic!("NSA dword count overflow");
+    };
+    assert!(nsa_dwords <= 3);
+    let w0 = (0x3Cu32 << 26)
+        | (u32::from(op & 0x7F) << 18)
+        | (u32::from(dmask & 0xF) << 8)
+        | (nsa_dwords << 1)
+        | u32::from((op >> 7) & 1);
+    let w1 = (u32::from(a16) << 30) | (u32::from(vdata) << 8) | u32::from(first_reg);
+    let mut words = Vec::with_capacity(2 + extra_words.len());
+    words.push(w0);
+    words.push(w1);
+    words.extend(extra_words);
+    words
+}
+
+#[test]
+fn decodes_bvh_intersect_ray_exact_nsa_addr_counts() {
+    let vaddrs11 = [17, 4, 1, 2, 3, 6, 9, 11, 8, 10, 12];
+    let vaddrs12 = [17, 18, 4, 1, 2, 3, 6, 9, 11, 8, 10, 12];
+    let expected: &[(u8, bool, &[u8])] = &[
+        (MIMG_OP_IMAGE_BVH_INTERSECT_RAY, false, &vaddrs11),
+        (MIMG_OP_IMAGE_BVH_INTERSECT_RAY, true, &vaddrs11[..8]),
+        (MIMG_OP_IMAGE_BVH64_INTERSECT_RAY, false, &vaddrs12),
+        (MIMG_OP_IMAGE_BVH64_INTERSECT_RAY, true, &vaddrs12[..9]),
+    ];
+    let mut words = Vec::new();
+    for &(op, a16, regs) in expected {
+        words.extend_from_slice(&encode_mimg_nsa(op, 0xF, 17, regs, a16));
+    }
+    words.push(sopp(SOPP_OP_ENDPGM, 0));
+
+    let Ok(prog) = decode_program(&words_to_bytes(&words), WaveSize::Wave32) else {
+        panic!("BVH intersect MIMG encodings must decode");
+    };
+    assert_eq!(prog.instructions.len(), expected.len() + 1);
+    for (inst, &(exp_op, exp_a16, exp_regs)) in prog.instructions.iter().zip(expected) {
+        assert!(matches!(
+            &inst.kind,
+            Gfx10InstKind::Mimg {
+                op,
+                a16,
+                vaddrs,
+                ..
+            } if *op == exp_op && *a16 == exp_a16 && vaddrs.as_slice() == exp_regs
+        ));
+    }
 }

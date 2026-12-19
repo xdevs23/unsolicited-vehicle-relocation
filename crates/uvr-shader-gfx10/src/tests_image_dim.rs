@@ -9,7 +9,9 @@ use uvr_shader_core::{
     WaveSize,
 };
 
-use crate::opcodes::SOPP_OP_ENDPGM;
+use crate::opcodes::{
+    MIMG_OP_IMAGE_BVH_INTERSECT_RAY, MIMG_OP_IMAGE_BVH64_INTERSECT_RAY, SOPP_OP_ENDPGM,
+};
 use crate::register;
 
 fn words_to_bytes(words: &[u32]) -> Vec<u8> {
@@ -371,5 +373,21 @@ fn lifts_mimg_atomic_and_cmpswap_with_exact_dim_and_msaa_sample() {
             assert_eq!(types.get(&coords), Some(&expected_coords));
             assert_eq!(sample.is_some(), expected_dim.is_msaa());
         }
+    }
+}
+
+#[test]
+fn rejects_unsupported_mimg_bvh_intersect_ray_opcodes() {
+    for op in [
+        MIMG_OP_IMAGE_BVH_INTERSECT_RAY,
+        MIMG_OP_IMAGE_BVH64_INTERSECT_RAY,
+    ] {
+        let mut words = Vec::new();
+        words.extend_from_slice(&mimg(op, 0xF, 0, 4, 0, 0, 0));
+        words.push(sopp(SOPP_OP_ENDPGM, 0));
+        assert!(matches!(
+            try_lift_words(ShaderStage::Compute, &words),
+            Err(ShaderError::UnsupportedInstruction { .. })
+        ));
     }
 }

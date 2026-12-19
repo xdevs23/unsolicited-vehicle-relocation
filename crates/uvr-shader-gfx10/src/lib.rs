@@ -29,6 +29,7 @@ mod lift_sop2;
 mod lift_sopk;
 mod lift_vector;
 mod lift_vop3;
+mod lift_vop3_bit_and_cvt;
 mod lift_vop3_ops;
 mod lift_vop3p;
 mod lift_vop_ext;
@@ -65,6 +66,8 @@ mod tests_flat_atomics;
 #[cfg(test)]
 mod tests_image_dim;
 #[cfg(test)]
+mod tests_ir_eval;
+#[cfg(test)]
 mod tests_ops_extended;
 #[cfg(test)]
 mod tests_shaders;
@@ -74,6 +77,8 @@ mod tests_sop1_wrexec;
 mod tests_sop_scc;
 #[cfg(test)]
 mod tests_ssa;
+#[cfg(test)]
+mod tests_vop3_bit_and_cvt;
 #[cfg(test)]
 mod tests_vop3_ops;
 #[cfg(test)]
