@@ -39,18 +39,14 @@ pub struct LiftContext<'a> {
     pub max_vgpr: u8,
 }
 
-fn is_exec_dst(dst: ScalarDst) -> bool {
-    matches!(dst, ScalarDst::ExecLo | ScalarDst::ExecHi)
-}
-
 fn program_writes_exec(program: &DecodedProgram) -> bool {
     program.instructions.iter().any(|inst| match &inst.kind {
-        Gfx10InstKind::Sop1 { op, sdst, .. } => is_exec_dst(*sdst) || sop1_writes_exec(*op),
+        Gfx10InstKind::Sop1 { op, sdst, .. } => sdst.is_exec() || sop1_writes_exec(*op),
         Gfx10InstKind::Sop2 { sdst, .. }
         | Gfx10InstKind::Sopk { sdst, .. }
-        | Gfx10InstKind::Smem { sdata: sdst, .. } => is_exec_dst(*sdst),
+        | Gfx10InstKind::Smem { sdata: sdst, .. } => sdst.is_exec(),
         Gfx10InstKind::Vop { op, sdst, .. } => {
-            sdst.is_some_and(is_exec_dst)
+            sdst.is_some_and(ScalarDst::is_exec)
                 || (*op < VOP2_BASE && u8::try_from(*op).is_ok_and(vopc_writes_exec))
         }
         _ => false,
@@ -465,6 +461,9 @@ pub fn lift_module(
         };
 
         for inst in &program.instructions[cfg_block.inst_start..body_end] {
+            if cfg.folded_execz_pcs.contains(&inst.pc) {
+                continue;
+            }
             ctx.lift_instruction(cfg_block.id, &inst.kind, inst.pc)?;
         }
 

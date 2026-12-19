@@ -226,6 +226,13 @@ pub enum ScalarDst {
     ExecHi,
 }
 
+impl ScalarDst {
+    #[must_use]
+    pub const fn is_exec(self) -> bool {
+        matches!(self, Self::ExecLo | Self::ExecHi)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum OutputModifier {
     None,

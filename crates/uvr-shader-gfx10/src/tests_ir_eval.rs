@@ -3,7 +3,8 @@
 use std::collections::BTreeMap;
 
 use uvr_shader_core::{
-    BinaryOp, ComparePredicate, IrModule, IrOp, IrType, ScalarType, SubgroupOp, UnaryOp, ValueId,
+    BinaryOp, ComparePredicate, IrInst, IrModule, IrOp, IrType, ScalarType, SubgroupOp, UnaryOp,
+    ValueId,
 };
 
 #[derive(Clone)]
@@ -261,103 +262,118 @@ fn eval_bitcast(src_ty: IrType, dst_ty: IrType, value: &EvalValue) -> EvalValue 
     }
 }
 
+fn eval_inst(inst: &IrInst, vals: &BTreeMap<ValueId, (IrType, EvalValue)>) -> EvalValue {
+    let get = |id: ValueId| -> &(IrType, EvalValue) {
+        let Some(entry) = vals.get(&id) else {
+            panic!("missing SSA value {id:?}");
+        };
+        entry
+    };
+    match inst.op {
+        IrOp::Const { bits } => EvalValue::Scalar(bits),
+        IrOp::Bitcast { value } => {
+            let (src_ty, ref src_val) = *get(value);
+            eval_bitcast(src_ty, inst.result_type, src_val)
+        }
+        IrOp::Convert { value } => {
+            let (src_ty, ref src_val) = *get(value);
+            EvalValue::Scalar(eval_convert(
+                scalar_of(src_ty),
+                scalar_of(inst.result_type),
+                src_val.as_scalar(),
+            ))
+        }
+        IrOp::Unary { op, value } => {
+            let v = get(value).1.as_scalar();
+            EvalValue::Scalar(eval_unary(op, scalar_of(inst.result_type), v))
+        }
+        IrOp::Binary { op, lhs, rhs } => {
+            let (l, r) = (get(lhs).1.as_scalar(), get(rhs).1.as_scalar());
+            EvalValue::Scalar(eval_binary(op, scalar_of(inst.result_type), l, r))
+        }
+        IrOp::Compare {
+            predicate,
+            lhs,
+            rhs,
+        } => {
+            let (lt, ref lv) = *get(lhs);
+            let rv = get(rhs).1.as_scalar();
+            EvalValue::Scalar(eval_compare(predicate, scalar_of(lt), lv.as_scalar(), rv))
+        }
+        IrOp::Select {
+            cond,
+            if_true,
+            if_false,
+        } => {
+            if get(cond).1.as_scalar() != 0 {
+                get(if_true).1.clone()
+            } else {
+                get(if_false).1.clone()
+            }
+        }
+        IrOp::Subgroup {
+            op: SubgroupOp::Ballot,
+            ref args,
+        } => EvalValue::Scalar(u64::from(
+            args.first().is_some_and(|&arg| get(arg).1.as_scalar() != 0),
+        )),
+        IrOp::Subgroup {
+            op: SubgroupOp::LaneId,
+            ..
+        } => EvalValue::Scalar(0),
+        IrOp::LoadBuiltIn(_) => match inst.result_type {
+            IrType::Scalar(_) => EvalValue::Scalar(0),
+            IrType::Vector { lanes, .. } => EvalValue::Vector(vec![0; usize::from(lanes)]),
+            IrType::Void => panic!("LoadBuiltIn cannot have void type"),
+        },
+        IrOp::Construct { ref elements } => {
+            EvalValue::Vector(elements.iter().map(|&id| get(id).1.as_scalar()).collect())
+        }
+        IrOp::Extract { vector, index } => {
+            let EvalValue::Vector(ref lanes) = get(vector).1 else {
+                panic!("Extract operand must be a vector");
+            };
+            let Ok(lane_idx) = usize::try_from(index) else {
+                panic!("Extract index {index} overflow");
+            };
+            let Some(&lane) = lanes.get(lane_idx) else {
+                panic!(
+                    "Extract index {index} out of bounds for len {}",
+                    lanes.len()
+                );
+            };
+            EvalValue::Scalar(lane)
+        }
+        ref other => panic!("unexpected IR op {other:?}"),
+    }
+}
+
 pub(crate) fn eval_module(module: &IrModule) -> BTreeMap<u32, u64> {
     let mut vals: BTreeMap<ValueId, (IrType, EvalValue)> = BTreeMap::new();
     let mut stores: BTreeMap<u32, u64> = BTreeMap::new();
     for inst in &module.blocks[0].instructions {
-        let get = |id: ValueId| -> &(IrType, EvalValue) {
-            let Some(entry) = vals.get(&id) else {
-                panic!("missing SSA value {id:?}");
-            };
-            entry
-        };
         if let IrOp::BufferStore {
-            byte_offset, value, ..
+            byte_offset,
+            value,
+            predicate,
+            ..
         } = inst.op
         {
-            let off = as_u32(get(byte_offset).1.as_scalar());
-            let val = get(value).1.as_scalar();
-            stores.extend([(off, val)]);
+            let get = |id: ValueId| -> &(IrType, EvalValue) {
+                let Some(entry) = vals.get(&id) else {
+                    panic!("missing SSA value {id:?}");
+                };
+                entry
+            };
+            if predicate.is_none_or(|pred| get(pred).1.as_scalar() != 0) {
+                let off = as_u32(get(byte_offset).1.as_scalar());
+                let val = get(value).1.as_scalar();
+                stores.extend([(off, val)]);
+            }
             continue;
         }
         let Some(res_id) = inst.result else { continue };
-        let out = match inst.op {
-            IrOp::Const { bits } => EvalValue::Scalar(bits),
-            IrOp::Bitcast { value } => {
-                let (src_ty, ref src_val) = *get(value);
-                eval_bitcast(src_ty, inst.result_type, src_val)
-            }
-            IrOp::Convert { value } => {
-                let (src_ty, ref src_val) = *get(value);
-                EvalValue::Scalar(eval_convert(
-                    scalar_of(src_ty),
-                    scalar_of(inst.result_type),
-                    src_val.as_scalar(),
-                ))
-            }
-            IrOp::Unary { op, value } => {
-                let v = get(value).1.as_scalar();
-                EvalValue::Scalar(eval_unary(op, scalar_of(inst.result_type), v))
-            }
-            IrOp::Binary { op, lhs, rhs } => {
-                let (l, r) = (get(lhs).1.as_scalar(), get(rhs).1.as_scalar());
-                EvalValue::Scalar(eval_binary(op, scalar_of(inst.result_type), l, r))
-            }
-            IrOp::Compare {
-                predicate,
-                lhs,
-                rhs,
-            } => {
-                let (lt, ref lv) = *get(lhs);
-                let rv = get(rhs).1.as_scalar();
-                EvalValue::Scalar(eval_compare(predicate, scalar_of(lt), lv.as_scalar(), rv))
-            }
-            IrOp::Select {
-                cond,
-                if_true,
-                if_false,
-            } => {
-                if get(cond).1.as_scalar() != 0 {
-                    get(if_true).1.clone()
-                } else {
-                    get(if_false).1.clone()
-                }
-            }
-            IrOp::Subgroup {
-                op: SubgroupOp::Ballot,
-                ref args,
-            } => EvalValue::Scalar(u64::from(
-                args.first().is_some_and(|&arg| get(arg).1.as_scalar() != 0),
-            )),
-            IrOp::Subgroup {
-                op: SubgroupOp::LaneId,
-                ..
-            } => EvalValue::Scalar(0),
-            IrOp::LoadBuiltIn(_) => match inst.result_type {
-                IrType::Scalar(_) => EvalValue::Scalar(0),
-                IrType::Vector { lanes, .. } => EvalValue::Vector(vec![0; usize::from(lanes)]),
-                IrType::Void => panic!("LoadBuiltIn cannot have void type"),
-            },
-            IrOp::Construct { ref elements } => {
-                EvalValue::Vector(elements.iter().map(|&id| get(id).1.as_scalar()).collect())
-            }
-            IrOp::Extract { vector, index } => {
-                let EvalValue::Vector(ref lanes) = get(vector).1 else {
-                    panic!("Extract operand must be a vector");
-                };
-                let Ok(lane_idx) = usize::try_from(index) else {
-                    panic!("Extract index {index} overflow");
-                };
-                let Some(&lane) = lanes.get(lane_idx) else {
-                    panic!(
-                        "Extract index {index} out of bounds for len {}",
-                        lanes.len()
-                    );
-                };
-                EvalValue::Scalar(lane)
-            }
-            ref other => panic!("unexpected IR op {other:?}"),
-        };
+        let out = eval_inst(inst, &vals);
         vals.extend([(res_id, (inst.result_type, out))]);
     }
     stores

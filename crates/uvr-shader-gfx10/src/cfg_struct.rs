@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use uvr_shader_core::{BlockId, IrErrorKind, ShaderError};
 
@@ -96,6 +96,7 @@ fn append_referenced_merge_blocks(blocks: &[CfgBlock], rpo: &mut Vec<usize>) {
 pub fn reindex_blocks_rpo(
     blocks: &[CfgBlock],
     back_edge_preds: BTreeMap<BlockId, Vec<BlockId>>,
+    folded_execz_pcs: HashSet<usize>,
 ) -> Result<ControlFlowGraph, ShaderError> {
     let succs = collect_succs(blocks);
     let mut rpo = compute_rpo_from_succs(&succs);
@@ -178,5 +179,6 @@ pub fn reindex_blocks_rpo(
     Ok(ControlFlowGraph {
         blocks: out_blocks,
         back_edge_preds: out_back_edges,
+        folded_execz_pcs,
     })
 }

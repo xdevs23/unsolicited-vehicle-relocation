@@ -5,20 +5,19 @@ use uvr_shader_core::{
     UnaryOp, ValueId,
 };
 
+use crate::descriptor_track::{BitwiseOp, sop1_is_64bit};
 use crate::lift::LiftContext;
 use crate::lift_sop1_wrexec::lift_sop1_wrexec;
 use crate::lift_vop_ext::{emit_bin, emit_cmp, emit_sel};
 use crate::opcodes::{
-    SOP1_OP_ABS_I32, SOP1_OP_AND_SAVEEXEC_B32, SOP1_OP_AND_SAVEEXEC_B64, SOP1_OP_BC0_I32_B32,
-    SOP1_OP_BC0_I32_B64, SOP1_OP_BC1_I32_B32, SOP1_OP_BC1_I32_B64, SOP1_OP_BITSET0_B32,
-    SOP1_OP_BITSET0_B64, SOP1_OP_BITSET1_B32, SOP1_OP_BITSET1_B64, SOP1_OP_BREV_B32,
-    SOP1_OP_CMOV_B32, SOP1_OP_CMOV_B64, SOP1_OP_FF1_I32_B32, SOP1_OP_FF1_I32_B64,
-    SOP1_OP_FLBIT_I32_B32, SOP1_OP_FLBIT_I32_B64, SOP1_OP_GETPC_B64, SOP1_OP_MOV_B32,
-    SOP1_OP_MOV_B64, SOP1_OP_NOT_B32, SOP1_OP_NOT_B64, SOP1_OP_SETPC_B64, SOP1_OP_SWAPPC_B64,
-    SOP1_OP_WQM_B32, SOP1_OP_WQM_B64, SOP1_OP_XNOR_SAVEEXEC_B32, SOP1_OP_XNOR_SAVEEXEC_B64,
-    SOPP_OP_BARRIER, SOPP_OP_CLAUSE, SOPP_OP_DENORM_MODE, SOPP_OP_INST_PREFETCH, SOPP_OP_NOP,
-    SOPP_OP_ROUND_MODE, SOPP_OP_SENDMSG, SOPP_OP_SETHALT, SOPP_OP_SETPRIO, SOPP_OP_SLEEP,
-    SOPP_OP_WAITCNT, SOPP_OP_WAITCNT_DEPCTR,
+    SOP1_OP_ABS_I32, SOP1_OP_BC0_I32_B32, SOP1_OP_BC0_I32_B64, SOP1_OP_BC1_I32_B32,
+    SOP1_OP_BC1_I32_B64, SOP1_OP_BITSET0_B32, SOP1_OP_BITSET0_B64, SOP1_OP_BITSET1_B32,
+    SOP1_OP_BITSET1_B64, SOP1_OP_BREV_B32, SOP1_OP_CMOV_B32, SOP1_OP_CMOV_B64, SOP1_OP_FF1_I32_B32,
+    SOP1_OP_FF1_I32_B64, SOP1_OP_FLBIT_I32_B32, SOP1_OP_FLBIT_I32_B64, SOP1_OP_GETPC_B64,
+    SOP1_OP_MOV_B32, SOP1_OP_MOV_B64, SOP1_OP_NOT_B32, SOP1_OP_NOT_B64, SOP1_OP_SETPC_B64,
+    SOP1_OP_SWAPPC_B64, SOP1_OP_WQM_B32, SOP1_OP_WQM_B64, SOPP_OP_BARRIER, SOPP_OP_CLAUSE,
+    SOPP_OP_DENORM_MODE, SOPP_OP_INST_PREFETCH, SOPP_OP_NOP, SOPP_OP_ROUND_MODE, SOPP_OP_SENDMSG,
+    SOPP_OP_SETHALT, SOPP_OP_SETPRIO, SOPP_OP_SLEEP, SOPP_OP_WAITCNT, SOPP_OP_WAITCNT_DEPCTR,
 };
 use crate::operand::{ScalarDst, SrcOperand};
 use crate::ssa::RegKey;
@@ -137,23 +136,23 @@ pub fn emit_scc_signed_sub_overflow(
     ctx.ssa.write_reg(RegKey::Scc, block, overflow);
 }
 
-pub fn combine_bitwise(
+pub(crate) fn combine_bitwise(
     ctx: &mut LiftContext<'_>,
     block: BlockId,
     scalar: ScalarType,
     lhs: ValueId,
     rhs: ValueId,
-    kind: u8,
+    op: BitwiseOp,
 ) -> ValueId {
-    let (bop, negate_rhs, negate_output) = match kind {
-        0 => (BinaryOp::BitAnd, false, false),
-        1 => (BinaryOp::BitOr, false, false),
-        2 => (BinaryOp::BitXor, false, false),
-        3 => (BinaryOp::BitAnd, true, false),
-        4 => (BinaryOp::BitOr, true, false),
-        5 => (BinaryOp::BitAnd, false, true),
-        6 => (BinaryOp::BitOr, false, true),
-        _ => (BinaryOp::BitXor, false, true),
+    let (bop, negate_rhs, negate_output) = match op {
+        BitwiseOp::And => (BinaryOp::BitAnd, false, false),
+        BitwiseOp::Or => (BinaryOp::BitOr, false, false),
+        BitwiseOp::Xor => (BinaryOp::BitXor, false, false),
+        BitwiseOp::Andn2 => (BinaryOp::BitAnd, true, false),
+        BitwiseOp::Orn2 => (BinaryOp::BitOr, true, false),
+        BitwiseOp::Nand => (BinaryOp::BitAnd, false, true),
+        BitwiseOp::Nor => (BinaryOp::BitOr, false, true),
+        BitwiseOp::Xnor => (BinaryOp::BitXor, false, true),
     };
     let effective_rhs = if negate_rhs {
         emit_unary(ctx, block, scalar, UnaryOp::Not, rhs)
@@ -175,31 +174,27 @@ fn lift_sop1_saveexec(
     sdst: ScalarDst,
     src0: SrcOperand,
 ) -> bool {
-    match op {
-        SOP1_OP_AND_SAVEEXEC_B64..=SOP1_OP_XNOR_SAVEEXEC_B64 => {
-            let kind = op - SOP1_OP_AND_SAVEEXEC_B64;
-            let old_exec = ctx.read_pair_u64(block, RegKey::ExecLo, RegKey::ExecHi);
-            ctx.write_sdst_pair64(block, sdst, old_exec);
-            let rhs = ctx.eval_src(block, src0, ScalarType::U64);
-            let new_exec = combine_bitwise(ctx, block, ScalarType::U64, rhs, old_exec, kind);
-            let (lo, hi) = ctx.split_u64(block, new_exec);
-            ctx.ssa.write_reg(RegKey::ExecLo, block, lo);
-            ctx.ssa.write_reg(RegKey::ExecHi, block, hi);
-            emit_scc_nonzero(ctx, block, new_exec, ScalarType::U64);
-            true
-        }
-        SOP1_OP_AND_SAVEEXEC_B32..=SOP1_OP_XNOR_SAVEEXEC_B32 => {
-            let kind = op - SOP1_OP_AND_SAVEEXEC_B32;
-            let old_exec = ctx.ssa.read_reg(RegKey::ExecLo, block);
-            ctx.write_sdst(block, sdst, old_exec);
-            let rhs = ctx.eval_src(block, src0, ScalarType::U32);
-            let new_exec = combine_bitwise(ctx, block, ScalarType::U32, rhs, old_exec, kind);
-            ctx.ssa.write_reg(RegKey::ExecLo, block, new_exec);
-            emit_scc_nonzero(ctx, block, new_exec, ScalarType::U32);
-            true
-        }
-        _ => false,
+    let Some(bit_op) = BitwiseOp::from_saveexec(op) else {
+        return false;
+    };
+    if sop1_is_64bit(op) {
+        let old_exec = ctx.read_pair_u64(block, RegKey::ExecLo, RegKey::ExecHi);
+        ctx.write_sdst_pair64(block, sdst, old_exec);
+        let rhs = ctx.eval_src(block, src0, ScalarType::U64);
+        let new_exec = combine_bitwise(ctx, block, ScalarType::U64, rhs, old_exec, bit_op);
+        let (lo, hi) = ctx.split_u64(block, new_exec);
+        ctx.ssa.write_reg(RegKey::ExecLo, block, lo);
+        ctx.ssa.write_reg(RegKey::ExecHi, block, hi);
+        emit_scc_nonzero(ctx, block, new_exec, ScalarType::U64);
+    } else {
+        let old_exec = ctx.ssa.read_reg(RegKey::ExecLo, block);
+        ctx.write_sdst(block, sdst, old_exec);
+        let rhs = ctx.eval_src(block, src0, ScalarType::U32);
+        let new_exec = combine_bitwise(ctx, block, ScalarType::U32, rhs, old_exec, bit_op);
+        ctx.ssa.write_reg(RegKey::ExecLo, block, new_exec);
+        emit_scc_nonzero(ctx, block, new_exec, ScalarType::U32);
     }
+    true
 }
 
 fn lift_sop1_cmov(

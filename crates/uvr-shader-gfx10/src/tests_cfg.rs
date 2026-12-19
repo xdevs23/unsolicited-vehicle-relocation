@@ -332,3 +332,37 @@ fn structurizes_diamond_crossing_shared_tail_and_lifts_cleanly() {
             .any(|i| matches!(i.op, IrOp::Phi { .. }))
     }));
 }
+
+#[test]
+fn linearized_cfg_merge_assigns_unique_merges_for_deep_shared_merge_chain() {
+    let depth = 256i16;
+    let Ok(expected_merges) = usize::try_from(depth) else {
+        panic!("depth must fit in usize");
+    };
+    let mut words = Vec::with_capacity(expected_merges + 2);
+    for idx in 0..depth {
+        let offset = depth - idx;
+        words.push(sopp(SOPP_OP_CBRANCH_SCC0, offset));
+    }
+    words.push(sopp(SOPP_OP_NOP, 0));
+    words.push(sopp(SOPP_OP_ENDPGM, 0));
+
+    let bytes = words_to_bytes(&words);
+    let Ok(prog) = decode_program(&bytes, WaveSize::Wave32) else {
+        panic!("deep shared-merge chain must decode");
+    };
+    let Ok(cfg) = build_cfg(&prog) else {
+        panic!("deep shared-merge chain CFG must build");
+    };
+    let mut seen_merges = BTreeSet::new();
+    for block in &cfg.blocks {
+        if let CfgTerminator::CondBranch {
+            merge_block: Some(merge),
+            ..
+        } = block.terminator
+        {
+            assert!(seen_merges.insert(merge));
+        }
+    }
+    assert_eq!(seen_merges.len(), expected_merges);
+}

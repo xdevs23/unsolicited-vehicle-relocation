@@ -2,6 +2,7 @@
 
 use uvr_shader_core::{BlockId, ScalarType};
 
+use crate::descriptor_track::BitwiseOp;
 use crate::lift::LiftContext;
 use crate::lift_scalar::{combine_bitwise, emit_scc_nonzero};
 use crate::opcodes::{
@@ -37,7 +38,7 @@ pub fn lift_sop1_wrexec(
     } else {
         (src, old_exec)
     };
-    let new_exec = combine_bitwise(ctx, block, scalar, lhs, rhs, 3);
+    let new_exec = combine_bitwise(ctx, block, scalar, lhs, rhs, BitwiseOp::Andn2);
     if wide {
         ctx.write_sdst_pair64(block, sdst, new_exec);
         let (lo, hi) = ctx.split_u64(block, new_exec);

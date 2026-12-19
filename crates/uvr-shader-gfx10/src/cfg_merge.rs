@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use uvr_shader_core::{BlockId, IrErrorKind, ShaderError};
 
@@ -143,7 +143,7 @@ fn resolve_redirected_merge(
     idx: usize,
     orig_m: BlockId,
     idom: &[usize],
-    redirected_merges: &BTreeMap<(usize, BlockId), (BlockId, Vec<bool>)>,
+    redirected_merges: &BTreeMap<(usize, BlockId), (BlockId, Vec<usize>)>,
 ) -> BlockId {
     let mut walk = idx;
     while walk != 0 {
@@ -152,7 +152,7 @@ fn resolve_redirected_merge(
             break;
         }
         if let Some((landing, region)) = redirected_merges.get(&(parent, orig_m))
-            && region.get(idx).copied().unwrap_or(false)
+            && region.binary_search(&idx).is_ok()
         {
             return *landing;
         }
@@ -163,8 +163,6 @@ fn resolve_redirected_merge(
 
 fn push_synthetic_block(
     blocks: &mut Vec<CfgBlock>,
-    landing_owner: &mut Vec<Option<usize>>,
-    owner: usize,
     terminator: CfgTerminator,
 ) -> Result<BlockId, ShaderError> {
     let landing_id = block_id_from_usize(blocks.len())?;
@@ -178,21 +176,14 @@ fn push_synthetic_block(
         loop_header: None,
         cfg_route_write: None,
     });
-    landing_owner.push(Some(owner));
     Ok(landing_id)
 }
 
 fn push_unreachable_merge(
     blocks: &mut Vec<CfgBlock>,
     state: &mut MergeState,
-    owner: usize,
 ) -> Result<BlockId, ShaderError> {
-    let unreach_id = push_synthetic_block(
-        blocks,
-        &mut state.landing_owner,
-        owner,
-        CfgTerminator::Unreachable,
-    )?;
+    let unreach_id = push_synthetic_block(blocks, CfgTerminator::Unreachable)?;
     let inserted = state.used_merges.insert(unreach_id);
     debug_assert!(inserted);
     Ok(unreach_id)
@@ -201,7 +192,7 @@ fn push_unreachable_merge(
 struct LoopMergeInfo {
     merge: Option<usize>,
     continue_block: usize,
-    body: Vec<bool>,
+    body: Vec<usize>,
 }
 
 struct MergeContext<'a> {
@@ -218,20 +209,22 @@ fn build_construct_region(
     ctx: &MergeContext<'_>,
     header: usize,
     merge_idx: usize,
-    extra: Option<&[bool]>,
-) -> Vec<bool> {
-    let mut region = extra.map_or_else(|| vec![false; ctx.orig_len], <[bool]>::to_vec);
+    extra: Option<&[usize]>,
+) -> Vec<usize> {
+    let mut region = extra.map_or_else(Vec::new, <[usize]>::to_vec);
     ctx.dom_tree
         .for_each_dominated_excluding(header, Some(merge_idx), |node| {
-            region[node] = true;
+            region.push(node);
         });
+    region.sort_unstable();
+    region.dedup();
     region
 }
 
 struct MergeState {
     used_merges: BTreeSet<BlockId>,
-    redirected_merges: BTreeMap<(usize, BlockId), (BlockId, Vec<bool>)>,
-    landing_owner: Vec<Option<usize>>,
+    redirected_merges: BTreeMap<(usize, BlockId), (BlockId, Vec<usize>)>,
+    owner_landings: HashMap<usize, Vec<usize>>,
 }
 
 fn claim_or_redirect_merge(
@@ -240,7 +233,7 @@ fn claim_or_redirect_merge(
     ctx: &MergeContext<'_>,
     idx: usize,
     orig_m_idx: usize,
-    region: Vec<bool>,
+    extra: Option<&[usize]>,
 ) -> Result<BlockId, ShaderError> {
     let orig_m = block_id_from_usize(orig_m_idx)?;
     let target_m = resolve_redirected_merge(idx, orig_m, ctx.idom, &state.redirected_merges);
@@ -250,25 +243,25 @@ fn claim_or_redirect_merge(
     {
         return Ok(target_m);
     }
+    let region = build_construct_region(ctx, idx, orig_m_idx, extra);
     let landing_idx = blocks.len();
-    let landing_id = push_synthetic_block(
-        blocks,
-        &mut state.landing_owner,
-        idx,
-        CfgTerminator::Branch { target: target_m },
-    )?;
+    let landing_id = push_synthetic_block(blocks, CfgTerminator::Branch { target: target_m })?;
     let mut redirected_any = false;
-    for cand in 0..landing_idx {
-        let owned = if cand < ctx.orig_len {
-            region[cand]
-        } else {
-            state.landing_owner[cand].is_some_and(|owner| region[owner])
-        };
-        if owned {
-            redirected_any |= redirect_edge(&mut blocks[cand], target_m, landing_id);
+    for &node in &region {
+        redirected_any |= redirect_edge(&mut blocks[node], target_m, landing_id);
+        if let Some(landings) = state.owner_landings.get(&node) {
+            for &cand in landings {
+                redirected_any |= redirect_edge(&mut blocks[cand], target_m, landing_id);
+            }
         }
     }
-    if !redirected_any {
+    if redirected_any {
+        state
+            .owner_landings
+            .entry(idx)
+            .or_default()
+            .push(landing_idx);
+    } else {
         blocks[landing_idx].terminator = CfgTerminator::Unreachable;
     }
     let prev = state
@@ -359,7 +352,7 @@ fn assign_unique_merges(
     let mut state = MergeState {
         used_merges: BTreeSet::new(),
         redirected_merges: BTreeMap::new(),
-        landing_owner: vec![None; ctx.orig_len],
+        owner_landings: HashMap::new(),
     };
     for block in blocks.iter().take(ctx.orig_len) {
         if let Some(info) = block.loop_header {
@@ -379,10 +372,16 @@ fn assign_unique_merges(
                 });
             };
             let assigned_merge = if let Some(orig_m_idx) = loop_info.merge {
-                let region = build_construct_region(ctx, idx, orig_m_idx, Some(&loop_info.body));
-                claim_or_redirect_merge(blocks, &mut state, ctx, idx, orig_m_idx, region)?
+                claim_or_redirect_merge(
+                    blocks,
+                    &mut state,
+                    ctx,
+                    idx,
+                    orig_m_idx,
+                    Some(&loop_info.body),
+                )?
             } else {
-                push_unreachable_merge(blocks, &mut state, idx)?
+                push_unreachable_merge(blocks, &mut state)?
             };
             blocks[idx].loop_header = Some(LoopHeaderInfo {
                 merge_block: assigned_merge,
@@ -409,10 +408,9 @@ fn assign_unique_merges(
             if m_idx == idx {
                 continue;
             }
-            let region = build_construct_region(ctx, idx, m_idx, None);
-            claim_or_redirect_merge(blocks, &mut state, ctx, idx, m_idx, region)?
+            claim_or_redirect_merge(blocks, &mut state, ctx, idx, m_idx, None)?
         } else {
-            push_unreachable_merge(blocks, &mut state, idx)?
+            push_unreachable_merge(blocks, &mut state)?
         };
         if let CfgTerminator::CondBranch { merge_block, .. } = &mut blocks[idx].terminator {
             *merge_block = Some(assigned_merge);
@@ -467,12 +465,17 @@ pub fn annotate_loops_and_selections(
         });
         let prev_preds = back_edge_preds.insert(header_id, vec![latch_id]);
         debug_assert!(prev_preds.is_none());
+        let body: Vec<usize> = in_body
+            .iter()
+            .enumerate()
+            .filter_map(|(node, &present)| present.then_some(node))
+            .collect();
         let prev_loop = loops.insert(
             h,
             LoopMergeInfo {
                 merge: merge_opt,
                 continue_block: latch_idx,
-                body: in_body,
+                body,
             },
         );
         debug_assert!(prev_loop.is_none());

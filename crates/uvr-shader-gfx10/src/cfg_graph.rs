@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use uvr_shader_core::{BlockId, IrErrorKind, ShaderError};
 
@@ -54,6 +54,7 @@ pub struct CfgBlock {
 pub struct ControlFlowGraph {
     pub blocks: Vec<CfgBlock>,
     pub back_edge_preds: BTreeMap<BlockId, Vec<BlockId>>,
+    pub folded_execz_pcs: HashSet<usize>,
 }
 
 pub fn block_id_from_usize(idx: usize) -> Result<BlockId, ShaderError> {

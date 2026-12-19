@@ -15,6 +15,27 @@ const SOPP_OP_ENDPGM: u8 = 0x01;
 const SOPP_OP_BRANCH: u8 = 0x02;
 const SOPP_OP_CBRANCH_SCC0: u8 = 0x04;
 const SOPP_OP_CBRANCH_SCC1: u8 = 0x05;
+const SOPP_OP_CBRANCH_EXECZ: u8 = 0x08;
+const SOP1_OP_MOV_B32: u8 = 0x03;
+const SOP1_OP_MOV_B64: u8 = 0x04;
+const SOP1_OP_AND_SAVEEXEC_B64: u8 = 0x24;
+const SRC_VCC_LO: u8 = 106;
+const SRC_EXEC_LO: u8 = 126;
+const SRC_INLINE_1: u8 = 129;
+
+fn sop1(op: u8, sdst: u8, src0: u8) -> u32 {
+    (0x17Du32 << 23) | (u32::from(sdst & 0x7F) << 16) | (u32::from(op) << 8) | u32::from(src0)
+}
+
+fn vop2_add_nc_u32(vdst: u8, vsrc1: u8, src0: u16) -> u32 {
+    (0x25u32 << 25) | (u32::from(vdst) << 17) | (u32::from(vsrc1) << 9) | u32::from(src0 & 0x1FF)
+}
+
+fn mubuf_store_dword(vdata: u8, offset: u16) -> [u32; 2] {
+    let w0 = (0x38u32 << 26) | (0x1Cu32 << 18) | u32::from(offset & 0x0FFF);
+    let w1 = (128u32 << 24) | (u32::from(vdata) << 8);
+    [w0, w1]
+}
 
 fn sopp(op: u8, simm16: i16) -> u32 {
     (0x17Fu32 << 23) | (u32::from(op) << 16) | u32::from(u16::from_ne_bytes(simm16.to_ne_bytes()))
@@ -366,4 +387,31 @@ fn validates_spirv_for_200_cascading_shared_tail_stages() {
     }
     words.push(sopp(SOPP_OP_ENDPGM, 0));
     lift_emit_and_validate(&words);
+}
+
+#[test]
+fn validates_spirv_for_folded_execz_compute_shaders() {
+    let mut flat = vec![
+        sop1(SOP1_OP_MOV_B32, 0, SRC_EXEC_LO),
+        sop1(SOP1_OP_MOV_B32, SRC_EXEC_LO, SRC_INLINE_1),
+        sopp(SOPP_OP_CBRANCH_EXECZ, 3),
+        vop2_add_nc_u32(0, 0, 256),
+    ];
+    flat.extend_from_slice(&mubuf_store_dword(0, 0));
+    flat.push(sop1(SOP1_OP_MOV_B32, SRC_EXEC_LO, 0));
+    flat.push(sopp(SOPP_OP_ENDPGM, 0));
+    lift_emit_and_validate(&flat);
+
+    let mut nested = vec![
+        sop1(SOP1_OP_MOV_B64, 0, SRC_EXEC_LO),
+        sopp(SOPP_OP_CBRANCH_EXECZ, 6),
+        sop1(SOP1_OP_AND_SAVEEXEC_B64, 2, SRC_VCC_LO),
+        sopp(SOPP_OP_CBRANCH_EXECZ, 3),
+        vop2_add_nc_u32(0, 0, 256),
+    ];
+    nested.extend_from_slice(&mubuf_store_dword(0, 0));
+    nested.push(sop1(SOP1_OP_MOV_B64, SRC_EXEC_LO, 2));
+    nested.push(sop1(SOP1_OP_MOV_B64, SRC_EXEC_LO, 0));
+    nested.push(sopp(SOPP_OP_ENDPGM, 0));
+    lift_emit_and_validate(&nested);
 }

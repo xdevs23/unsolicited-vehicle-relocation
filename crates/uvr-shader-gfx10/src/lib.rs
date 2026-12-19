@@ -3,12 +3,15 @@
 
 mod cfg;
 mod cfg_dom;
+mod cfg_execz_fold;
 mod cfg_graph;
 mod cfg_ladder;
 mod cfg_ladder_scope;
 mod cfg_merge;
 mod cfg_reduce;
 mod cfg_route;
+mod cfg_scalar_effects;
+mod cfg_scalar_liveness;
 mod cfg_struct;
 mod decoder;
 mod decoder_six;
@@ -48,6 +51,8 @@ mod wave_detect;
 mod tests_buffer_idxen;
 #[cfg(test)]
 mod tests_cfg;
+#[cfg(test)]
+mod tests_cfg_execz_fold;
 #[cfg(test)]
 mod tests_cfg_irreducible;
 #[cfg(test)]

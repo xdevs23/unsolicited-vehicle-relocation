@@ -4,7 +4,10 @@ use uvr_shader_core::{
     BinaryOp, BlockId, IrOp, IrType, ResourceKind, ScalarType, ShaderError, SubgroupOp, ValueId,
 };
 
-use crate::descriptor_track::record_descriptor_slots;
+use crate::descriptor_track::{
+    DS_OP_BPERMUTE_B32, DS_OP_SWIZZLE_B32, record_descriptor_slots, smem_is_cache_op,
+    smem_load_dwords, smem_uses_buffer_descriptor,
+};
 use crate::lift::LiftContext;
 use crate::lift_atomic::{
     is_buffer_atomic32_op, lift_ds_atomic, lift_flat_atomic, lift_mubuf_atomic,
@@ -83,20 +86,16 @@ pub fn lift_smem(
     args: &SmemArgs,
     pc: usize,
 ) -> Result<(), ShaderError> {
-    let dwords: u8 = match args.op {
-        0x00 | 0x08 => 1,
-        0x01 | 0x09 => 2,
-        0x02 | 0x0A => 4,
-        0x03 | 0x0B => 8,
-        0x04 | 0x0C => 16,
-        0x1F | 0x20 | 0x22 => return Ok(()),
-        _ => {
-            return Err(ShaderError::UnsupportedInstruction {
-                opcode: u32::from(args.op),
-                offset: pc,
-            });
-        }
-    };
+    if smem_is_cache_op(args.op) {
+        return Ok(());
+    }
+    let dwords = smem_load_dwords(args.op);
+    if dwords == 0 {
+        return Err(ShaderError::UnsupportedInstruction {
+            opcode: u32::from(args.op),
+            offset: pc,
+        });
+    }
 
     if let Some(kind) = ctx.descriptor_fetch_pcs.get(&pc).copied()
         && let ScalarDst::Sgpr(dst) = args.sdata
@@ -113,7 +112,7 @@ pub fn lift_smem(
         base_off = add_u32(ctx, block, base_off, soff);
     }
 
-    let binding_index = if (0x08..=0x0C).contains(&args.op) {
+    let binding_index = if smem_uses_buffer_descriptor(args.op) {
         ctx.resolve_descriptor_slot(args.sbase)
     } else {
         u32::from(args.sbase / 4)
@@ -405,7 +404,7 @@ pub fn lift_ds(
     args: &DsArgs,
     pc: usize,
 ) -> Result<(), ShaderError> {
-    if args.op == 0x35 {
+    if args.op == DS_OP_SWIZZLE_B32 {
         let v = ctx.ssa.read_reg(RegKey::Vgpr(args.addr), block);
         let swizzled = ctx.ssa.emit(
             block,
@@ -424,7 +423,7 @@ pub fn lift_ds(
     }
     let addr = ctx.ssa.read_reg(RegKey::Vgpr(args.addr), block);
     let combined_off = u32::from(args.offset0) | (u32::from(args.offset1) << 8);
-    if args.op == 0xB3 {
+    if args.op == DS_OP_BPERMUTE_B32 {
         lift_ds_bpermute(ctx, block, args, addr, combined_off);
         return Ok(());
     }

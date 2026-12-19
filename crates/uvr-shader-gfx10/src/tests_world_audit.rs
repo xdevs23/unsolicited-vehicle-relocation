@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MIT
 
+use std::collections::HashSet;
+
 use uvr_registry_core::LayerStore;
 use uvr_shader_core::{
     AtomicOp, BinaryOp, BlockId, DecodedContainer, IrModule, IrOp, IsaLifterSlot, RegisterContract,
@@ -248,7 +250,7 @@ fn reindexes_post_loop_selection_sharing_outer_merge_without_unknown_block_error
     else {
         panic!("multi-exit loop with post-loop selection must annotate");
     };
-    let Ok(cfg) = reindex_blocks_rpo(&blocks, back_edges) else {
+    let Ok(cfg) = reindex_blocks_rpo(&blocks, back_edges, HashSet::new()) else {
         panic!("reindexing after synthetic merge insertion must not fail with unknown block");
     };
     assert!(cfg.blocks.len() >= 7);

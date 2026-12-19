@@ -6,15 +6,15 @@ use uvr_shader_core::WaveSize;
 
 use crate::decoder::{DecodedProgram, Gfx10InstKind};
 use crate::opcodes::{
-    SOP1_OP_AND_SAVEEXEC_B64, SOP1_OP_ANDN1_WREXEC_B64, SOP1_OP_ANDN2_WREXEC_B64,
-    SOP1_OP_BC0_I32_B64, SOP1_OP_BC1_I32_B64, SOP1_OP_BITSET0_B32, SOP1_OP_BITSET0_B64,
-    SOP1_OP_BITSET1_B32, SOP1_OP_BITSET1_B64, SOP1_OP_CMOV_B32, SOP1_OP_CMOV_B64,
-    SOP1_OP_FF1_I32_B64, SOP1_OP_FLBIT_I32_B64, SOP1_OP_GETPC_B64, SOP1_OP_MOV_B64,
-    SOP1_OP_NOT_B64, SOP1_OP_SETPC_B64, SOP1_OP_SWAPPC_B64, SOP1_OP_WQM_B64,
-    SOP1_OP_XNOR_SAVEEXEC_B64, SOP2_OP_AND_B32, SOP2_OP_ASHR_I64, SOP2_OP_CSELECT_B64,
-    SOP2_OP_LSHL_B64, SOP2_OP_LSHR_B64, SOP2_OP_XNOR_B64, SOPK_OP_ADDK_I32, SOPK_OP_CMOVK_I32,
-    SOPK_OP_GETREG_B32, SOPK_OP_MOVK_I32, SOPK_OP_MULK_I32, SOPK_OP_SETREG_IMM32_B32,
-    SOPK_OP_WAITCNT_VSCNT, VOP_READFIRSTLANE_B32, VOP3_READLANE_B32,
+    SOP1_OP_AND_SAVEEXEC_B32, SOP1_OP_AND_SAVEEXEC_B64, SOP1_OP_ANDN1_WREXEC_B64,
+    SOP1_OP_ANDN2_WREXEC_B64, SOP1_OP_BC0_I32_B64, SOP1_OP_BC1_I32_B64, SOP1_OP_BITSET0_B32,
+    SOP1_OP_BITSET0_B64, SOP1_OP_BITSET1_B32, SOP1_OP_BITSET1_B64, SOP1_OP_CMOV_B32,
+    SOP1_OP_CMOV_B64, SOP1_OP_FF1_I32_B64, SOP1_OP_FLBIT_I32_B64, SOP1_OP_GETPC_B64,
+    SOP1_OP_MOV_B64, SOP1_OP_NOT_B64, SOP1_OP_SETPC_B64, SOP1_OP_SWAPPC_B64, SOP1_OP_WQM_B64,
+    SOP1_OP_XNOR_SAVEEXEC_B32, SOP1_OP_XNOR_SAVEEXEC_B64, SOP2_OP_AND_B32, SOP2_OP_ASHR_I64,
+    SOP2_OP_CSELECT_B64, SOP2_OP_LSHL_B64, SOP2_OP_LSHR_B64, SOP2_OP_XNOR_B64, SOPK_OP_ADDK_I32,
+    SOPK_OP_CMOVK_I32, SOPK_OP_GETREG_B32, SOPK_OP_MOVK_I32, SOPK_OP_MULK_I32,
+    SOPK_OP_SETREG_IMM32_B32, SOPK_OP_WAITCNT_VSCNT, VOP_READFIRSTLANE_B32, VOP3_READLANE_B32,
 };
 use crate::operand::{SMEM_SOFFSET_NULL, ScalarDst, SrcOperand};
 use crate::vop_arity::vop_src_count;
@@ -22,6 +22,73 @@ use crate::vop_arity::vop_src_count;
 pub const DESCRIPTOR_SLOT_STRIDE_BYTES: u32 = 32;
 pub const SAMPLER_SLOT_STRIDE_BYTES: u32 = 16;
 pub(crate) const GFX10_SGPR_COUNT: usize = 106;
+pub(crate) const DS_OP_SWIZZLE_B32: u8 = 0x35;
+pub(crate) const DS_OP_BPERMUTE_B32: u8 = 0xB3;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BitwiseOp {
+    And,
+    Or,
+    Xor,
+    Andn2,
+    Orn2,
+    Nand,
+    Nor,
+    Xnor,
+}
+
+impl BitwiseOp {
+    const fn from_index(idx: u8) -> Option<Self> {
+        match idx {
+            0 => Some(Self::And),
+            1 => Some(Self::Or),
+            2 => Some(Self::Xor),
+            3 => Some(Self::Andn2),
+            4 => Some(Self::Orn2),
+            5 => Some(Self::Nand),
+            6 => Some(Self::Nor),
+            7 => Some(Self::Xnor),
+            _ => None,
+        }
+    }
+
+    pub(crate) const fn from_sop2(op: u8) -> Option<Self> {
+        if op >= SOP2_OP_AND_B32 && op <= SOP2_OP_XNOR_B64 {
+            Self::from_index((op - SOP2_OP_AND_B32) / 2)
+        } else {
+            None
+        }
+    }
+
+    pub(crate) const fn from_saveexec(op: u8) -> Option<Self> {
+        if op >= SOP1_OP_AND_SAVEEXEC_B64 && op <= SOP1_OP_XNOR_SAVEEXEC_B64 {
+            Self::from_index(op - SOP1_OP_AND_SAVEEXEC_B64)
+        } else if op >= SOP1_OP_AND_SAVEEXEC_B32 && op <= SOP1_OP_XNOR_SAVEEXEC_B32 {
+            Self::from_index(op - SOP1_OP_AND_SAVEEXEC_B32)
+        } else {
+            None
+        }
+    }
+}
+
+pub(crate) const fn wave_size_lane_dwords(wave_size: WaveSize) -> u8 {
+    match wave_size {
+        WaveSize::Wave32 => 1,
+        WaveSize::Wave64 => 2,
+    }
+}
+
+pub(crate) const fn smem_uses_buffer_descriptor(op: u8) -> bool {
+    matches!(op, 0x08..=0x0C)
+}
+
+pub(crate) const fn smem_is_cache_op(op: u8) -> bool {
+    matches!(op, 0x1F | 0x20 | 0x22)
+}
+
+pub(crate) const fn mimg_uses_sampler(op: u8) -> bool {
+    matches!(op, 0x20..=0x7F)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DescriptorFetchKind {
@@ -75,7 +142,7 @@ pub const fn smem_load_dwords(op: u8) -> u8 {
     }
 }
 
-const fn sop1_is_64bit(op: u8) -> bool {
+pub(crate) const fn sop1_is_64bit(op: u8) -> bool {
     matches!(
         op,
         SOP1_OP_MOV_B64
@@ -93,7 +160,7 @@ const fn sop1_is_64bit(op: u8) -> bool {
     )
 }
 
-const fn sop2_is_64bit(op: u8) -> bool {
+pub(crate) const fn sop2_is_64bit(op: u8) -> bool {
     matches!(
         op,
         SOP2_OP_CSELECT_B64 | SOP2_OP_LSHL_B64 | SOP2_OP_LSHR_B64 | SOP2_OP_ASHR_I64
@@ -121,11 +188,7 @@ const fn sdst_in_range(dst: ScalarDst, width: u8, start: u8, end: u8) -> bool {
 
 const fn inst_uses_resource_descriptor(kind: &Gfx10InstKind, dst: u8) -> bool {
     match kind {
-        Gfx10InstKind::Smem {
-            op: 0x08..=0x0C,
-            sbase,
-            ..
-        } => *sbase == dst,
+        Gfx10InstKind::Smem { op, sbase, .. } if smem_uses_buffer_descriptor(*op) => *sbase == dst,
         Gfx10InstKind::Mubuf { srsrc, .. }
         | Gfx10InstKind::Mtbuf { srsrc, .. }
         | Gfx10InstKind::Mimg { srsrc, .. } => *srsrc == dst,
@@ -136,13 +199,11 @@ const fn inst_uses_resource_descriptor(kind: &Gfx10InstKind, dst: u8) -> bool {
 const fn inst_uses_sampler_descriptor(kind: &Gfx10InstKind, dst: u8, dwords: u8) -> bool {
     matches!(
         kind,
-        Gfx10InstKind::Mimg {
-            op: 0x20..=0x7F,
-            ssamp,
-            ..
-        } if *ssamp >= dst
-            && *ssamp < dst.saturating_add(dwords)
-            && (*ssamp - dst).is_multiple_of(4)
+        Gfx10InstKind::Mimg { op, ssamp, .. }
+            if mimg_uses_sampler(*op)
+                && *ssamp >= dst
+                && *ssamp < dst.saturating_add(dwords)
+                && (*ssamp - dst).is_multiple_of(4)
     )
 }
 
@@ -260,12 +321,10 @@ pub fn inst_written_sgpr_range(kind: &Gfx10InstKind, wave_size: WaveSize) -> Opt
         Gfx10InstKind::Smem { op, sdata, .. } => (*sdata, smem_load_dwords(*op)),
         Gfx10InstKind::Vop { op, sdst, .. } => {
             let dst = (*sdst)?;
-            let width = if wave_size == WaveSize::Wave64
-                && !matches!(*op, VOP_READFIRSTLANE_B32 | VOP3_READLANE_B32)
-            {
-                2
-            } else {
+            let width = if matches!(*op, VOP_READFIRSTLANE_B32 | VOP3_READLANE_B32) {
                 1
+            } else {
+                wave_size_lane_dwords(wave_size)
             };
             (dst, width)
         }

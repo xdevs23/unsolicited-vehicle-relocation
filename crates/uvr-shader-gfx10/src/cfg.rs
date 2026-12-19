@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: MIT
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use uvr_shader_core::{BlockId, DecodeErrorKind, IrErrorKind, ShaderError};
 
 use crate::cfg_dom::{compute_dominators, compute_post_dominators, verify_reducible};
+use crate::cfg_execz_fold::find_foldable_execz_branches;
 use crate::cfg_graph::compute_rpo_from_succs;
 use crate::cfg_ladder::structurize_with_guard_ladders;
 use crate::cfg_merge::{
@@ -23,12 +24,12 @@ pub use crate::cfg_graph::{
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SoppBranchKind {
+pub(crate) enum SoppBranchKind {
     Unconditional,
     Conditional(BranchCondKind),
 }
 
-const fn classify_sopp_branch(op: u8) -> Option<SoppBranchKind> {
+pub(crate) const fn classify_sopp_branch(op: u8) -> Option<SoppBranchKind> {
     match op {
         SOPP_OP_BRANCH => Some(SoppBranchKind::Unconditional),
         SOPP_OP_CBRANCH_SCC0 => Some(SoppBranchKind::Conditional(BranchCondKind::Scc0)),
@@ -41,7 +42,7 @@ const fn classify_sopp_branch(op: u8) -> Option<SoppBranchKind> {
     }
 }
 
-fn resolve_branch_target(
+pub(crate) fn resolve_branch_target(
     pc: usize,
     simm16: i16,
     pc_to_idx: &BTreeMap<usize, usize>,
@@ -68,7 +69,16 @@ fn resolve_branch_target(
         })
 }
 
-enum RawTerm {
+pub(crate) fn build_pc_to_idx(program: &DecodedProgram) -> BTreeMap<usize, usize> {
+    let mut pc_to_idx = BTreeMap::new();
+    for (idx, inst) in program.instructions.iter().enumerate() {
+        let prev = pc_to_idx.insert(inst.pc, idx);
+        debug_assert!(prev.is_none());
+    }
+    pc_to_idx
+}
+
+pub(crate) enum RawTerm {
     Branch(usize),
     CondBranch {
         cond: BranchCondKind,
@@ -79,10 +89,16 @@ enum RawTerm {
     Missing,
 }
 
-struct RawBlock {
-    inst_start: usize,
-    inst_end: usize,
-    term: RawTerm,
+pub(crate) struct RawBlock {
+    pub(crate) inst_start: usize,
+    pub(crate) inst_end: usize,
+    pub(crate) term: RawTerm,
+}
+
+pub(crate) struct RawBlockMap {
+    pub(crate) blocks: Vec<RawBlock>,
+    pub(crate) start_to_block: BTreeMap<usize, usize>,
+    pub(crate) entry_is_branch_target: bool,
 }
 
 fn classify_block_terminator(
@@ -93,7 +109,8 @@ fn classify_block_terminator(
     pc_to_idx: &BTreeMap<usize, usize>,
     start_to_block: &BTreeMap<usize, usize>,
 ) -> Result<RawTerm, ShaderError> {
-    let last_inst = &program.instructions[inst_end - 1];
+    let last_idx = inst_end - 1;
+    let last_inst = &program.instructions[last_idx];
     let fallthrough = if block_idx + 1 < leader_count {
         RawTerm::Branch(block_idx + 1)
     } else {
@@ -104,7 +121,15 @@ fn classify_block_terminator(
     };
     if let Some(branch_kind) = classify_sopp_branch(op) {
         let target_inst = resolve_branch_target(last_inst.pc, simm16, pc_to_idx)?;
-        let target_block = start_to_block[&target_inst];
+        let block_id = block_id_from_usize(block_idx)?;
+        let Some(&target_block) = start_to_block.get(&target_inst) else {
+            return Err(ShaderError::InvalidIr {
+                block: block_id,
+                reason: IrErrorKind::InvalidBranchTarget {
+                    target_block: block_id,
+                },
+            });
+        };
         return Ok(match branch_kind {
             SoppBranchKind::Unconditional => RawTerm::Branch(target_block),
             SoppBranchKind::Conditional(cond) => {
@@ -126,26 +151,20 @@ fn classify_block_terminator(
     Ok(fallthrough)
 }
 
-fn discover_raw_blocks(program: &DecodedProgram) -> Result<Vec<RawBlock>, ShaderError> {
-    if program.instructions.is_empty() {
-        return Err(ShaderError::DecodeFailed {
-            offset: 0,
-            reason: DecodeErrorKind::EmptyProgram,
-        });
-    }
-
-    let mut pc_to_idx = BTreeMap::new();
-    for (idx, inst) in program.instructions.iter().enumerate() {
-        let prev = pc_to_idx.insert(inst.pc, idx);
-        debug_assert!(prev.is_none());
-    }
-
+pub(crate) fn discover_raw_block_map(
+    program: &DecodedProgram,
+    pc_to_idx: &BTreeMap<usize, usize>,
+    folded_execz: &HashSet<usize>,
+) -> Result<RawBlockMap, ShaderError> {
     let mut leaders = vec![0usize];
     let mut entry_is_branch_target = false;
     for (idx, inst) in program.instructions.iter().enumerate() {
+        if folded_execz.contains(&idx) {
+            continue;
+        }
         if let Gfx10InstKind::Sopp { op, simm16 } = inst.kind {
             if classify_sopp_branch(op).is_some() {
-                let target_idx = resolve_branch_target(inst.pc, simm16, &pc_to_idx)?;
+                let target_idx = resolve_branch_target(inst.pc, simm16, pc_to_idx)?;
                 if target_idx == 0 {
                     entry_is_branch_target = true;
                 }
@@ -167,7 +186,7 @@ fn discover_raw_blocks(program: &DecodedProgram) -> Result<Vec<RawBlock>, Shader
         debug_assert!(prev.is_none());
     }
 
-    let mut raw_blocks = Vec::with_capacity(leaders.len() + usize::from(entry_is_branch_target));
+    let mut blocks = Vec::with_capacity(leaders.len() + usize::from(entry_is_branch_target));
     for (block_idx, &inst_start) in leaders.iter().enumerate() {
         let inst_end = leaders
             .get(block_idx + 1)
@@ -178,15 +197,33 @@ fn discover_raw_blocks(program: &DecodedProgram) -> Result<Vec<RawBlock>, Shader
             block_idx,
             inst_end,
             leaders.len(),
-            &pc_to_idx,
+            pc_to_idx,
             &start_to_block,
         )?;
-        raw_blocks.push(RawBlock {
+        blocks.push(RawBlock {
             inst_start,
             inst_end,
             term,
         });
     }
+
+    Ok(RawBlockMap {
+        blocks,
+        start_to_block,
+        entry_is_branch_target,
+    })
+}
+
+fn discover_raw_blocks(
+    program: &DecodedProgram,
+    pc_to_idx: &BTreeMap<usize, usize>,
+    folded_execz: &HashSet<usize>,
+) -> Result<Vec<RawBlock>, ShaderError> {
+    let RawBlockMap {
+        blocks: mut raw_blocks,
+        entry_is_branch_target,
+        ..
+    } = discover_raw_block_map(program, pc_to_idx, folded_execz)?;
 
     if entry_is_branch_target {
         for block in &mut raw_blocks {
@@ -333,7 +370,7 @@ fn reindex_and_analyze(
     succs_idx: &mut Vec<Vec<usize>>,
     idom: &mut Vec<usize>,
 ) -> Result<(), ShaderError> {
-    *blocks = reindex_blocks_rpo(blocks, BTreeMap::new())?.blocks;
+    *blocks = reindex_blocks_rpo(blocks, BTreeMap::new(), HashSet::new())?.blocks;
     (*preds_idx, *succs_idx) = rebuild_edges(blocks);
     *idom = compute_dominators(blocks.len(), preds_idx)?;
     Ok(())
@@ -372,7 +409,15 @@ fn reduce_and_normalize_latches(
 }
 
 pub fn build_cfg(program: &DecodedProgram) -> Result<ControlFlowGraph, ShaderError> {
-    let raw_blocks = discover_raw_blocks(program)?;
+    if program.instructions.is_empty() {
+        return Err(ShaderError::DecodeFailed {
+            offset: 0,
+            reason: DecodeErrorKind::EmptyProgram,
+        });
+    }
+    let pc_to_idx = build_pc_to_idx(program);
+    let folded_execz = find_foldable_execz_branches(program, &pc_to_idx)?;
+    let raw_blocks = discover_raw_blocks(program, &pc_to_idx, &folded_execz)?;
     let mut blocks = build_initial_rpo_blocks(&raw_blocks)?;
     unify_endpgm_blocks(&mut blocks)?;
     let mut next_route_slot = 0u32;
@@ -422,12 +467,17 @@ pub fn build_cfg(program: &DecodedProgram) -> Result<ControlFlowGraph, ShaderErr
     let back_edge_preds =
         annotate_loops_and_selections(&mut blocks, &preds_idx, &succs_idx, &idom, &post_dom)?;
 
+    let folded_execz_pcs = folded_execz
+        .into_iter()
+        .map(|idx| program.instructions[idx].pc)
+        .collect();
     if blocks.len() == orig_len {
         Ok(ControlFlowGraph {
             blocks,
             back_edge_preds,
+            folded_execz_pcs,
         })
     } else {
-        reindex_blocks_rpo(&blocks, back_edge_preds)
+        reindex_blocks_rpo(&blocks, back_edge_preds, folded_execz_pcs)
     }
 }
