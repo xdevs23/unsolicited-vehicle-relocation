@@ -38,6 +38,19 @@ pub struct LoopHeaderInfo {
     pub continue_block: BlockId,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CfgRouteWrite {
+    Always {
+        slot: u32,
+        value: u32,
+    },
+    CondEdge {
+        slot: u32,
+        true_value: Option<u32>,
+        false_value: Option<u32>,
+    },
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CfgBlock {
     pub id: BlockId,
@@ -47,7 +60,7 @@ pub struct CfgBlock {
     pub succs: Vec<BlockId>,
     pub terminator: CfgTerminator,
     pub loop_header: Option<LoopHeaderInfo>,
-    pub cfg_route_write: Option<(u32, u32)>,
+    pub cfg_route_writes: Vec<CfgRouteWrite>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

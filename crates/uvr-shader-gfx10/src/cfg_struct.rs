@@ -159,7 +159,7 @@ pub fn reindex_blocks_rpo(
             succs: Vec::new(),
             terminator,
             loop_header,
-            cfg_route_write: old.cfg_route_write,
+            cfg_route_writes: old.cfg_route_writes.clone(),
         });
     }
     let (reindexed_preds, reindexed_succs) = rebuild_edges(&mut out_blocks);

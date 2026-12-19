@@ -20,7 +20,7 @@ use crate::opcodes::{
 };
 
 pub use crate::cfg_graph::{
-    BranchCondKind, CfgBlock, CfgTerminator, ControlFlowGraph, block_id_from_usize,
+    BranchCondKind, CfgBlock, CfgRouteWrite, CfgTerminator, ControlFlowGraph, block_id_from_usize,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -331,7 +331,7 @@ fn build_initial_rpo_blocks(raw_blocks: &[RawBlock]) -> Result<Vec<CfgBlock>, Sh
             succs: Vec::new(),
             terminator,
             loop_header: None,
-            cfg_route_write: None,
+            cfg_route_writes: Vec::new(),
         });
     }
     Ok(blocks)
@@ -359,7 +359,7 @@ fn unify_endpgm_blocks(blocks: &mut Vec<CfgBlock>) -> Result<(), ShaderError> {
         succs: Vec::new(),
         terminator: CfgTerminator::Endpgm,
         loop_header: None,
-        cfg_route_write: None,
+        cfg_route_writes: Vec::new(),
     });
     Ok(())
 }

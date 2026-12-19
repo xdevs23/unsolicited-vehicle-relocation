@@ -21,7 +21,7 @@ fn adds_zero_blocks_for_already_structured_diamond_and_while_loop() {
         sopp(SOPP_OP_ENDPGM, 0),
     ]);
     assert_eq!(diamond.blocks.len(), 4);
-    assert!(diamond.blocks.iter().all(|b| b.cfg_route_write.is_none()));
+    assert!(diamond.blocks.iter().all(|b| b.cfg_route_writes.is_empty()));
 
     let simple_while = build_and_verify(&[
         sopp(SOPP_OP_NOP, 0),
@@ -34,7 +34,7 @@ fn adds_zero_blocks_for_already_structured_diamond_and_while_loop() {
         simple_while
             .blocks
             .iter()
-            .all(|b| b.cfg_route_write.is_none())
+            .all(|b| b.cfg_route_writes.is_empty())
     );
     assert_eq!(simple_while.back_edge_preds.len(), 1);
 
@@ -53,7 +53,7 @@ fn adds_zero_blocks_for_already_structured_diamond_and_while_loop() {
         while_with_diamond
             .blocks
             .iter()
-            .all(|b| b.cfg_route_write.is_none())
+            .all(|b| b.cfg_route_writes.is_empty())
     );
     assert_eq!(while_with_diamond.back_edge_preds.len(), 1);
 }
@@ -120,7 +120,7 @@ fn structurizes_nested_multi_exit_loops_and_in_loop_join_with_break() {
         in_loop_join_break
             .blocks
             .iter()
-            .all(|b| b.cfg_route_write.is_none())
+            .all(|b| b.cfg_route_writes.is_empty())
     );
 }
 

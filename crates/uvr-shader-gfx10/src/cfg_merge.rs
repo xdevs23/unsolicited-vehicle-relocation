@@ -71,7 +71,7 @@ pub fn normalize_loop_latches(
             succs: Vec::new(),
             terminator: CfgTerminator::Branch { target: header_id },
             loop_header: None,
-            cfg_route_write: None,
+            cfg_route_writes: Vec::new(),
         });
         for latch in latches {
             let redirected = redirect_edge(&mut blocks[latch], header_id, cont_id);
@@ -123,7 +123,7 @@ pub fn split_selection_loop_headers(
         let orig = blocks[h].clone();
         blocks[h].inst_end = blocks[h].inst_start;
         blocks[h].terminator = CfgTerminator::Branch { target: body_id };
-        blocks[h].cfg_route_write = None;
+        blocks[h].cfg_route_writes.clear();
         blocks.push(CfgBlock {
             id: body_id,
             inst_start: orig.inst_start,
@@ -132,7 +132,7 @@ pub fn split_selection_loop_headers(
             succs: Vec::new(),
             terminator: orig.terminator,
             loop_header: None,
-            cfg_route_write: orig.cfg_route_write,
+            cfg_route_writes: orig.cfg_route_writes,
         });
         changed = true;
     }
@@ -174,7 +174,7 @@ fn push_synthetic_block(
         succs: Vec::new(),
         terminator,
         loop_header: None,
-        cfg_route_write: None,
+        cfg_route_writes: Vec::new(),
     });
     Ok(landing_id)
 }

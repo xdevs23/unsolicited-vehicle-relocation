@@ -5,7 +5,7 @@ use uvr_shader_core::ShaderError;
 use crate::cfg_graph::{
     CfgBlock, UNVISITED, block_id_from_usize, induced_subgraph_succs, strongly_connected_components,
 };
-use crate::cfg_route::{allocate_route_slot, emit_route_dispatch_and_trampolines};
+use crate::cfg_route::{allocate_route_slot, emit_route_dispatch};
 
 fn find_multi_entry_cycle(preds: &[Vec<usize>], succs: &[Vec<usize>]) -> Option<Vec<usize>> {
     let mut position = vec![UNVISITED; succs.len()];
@@ -71,6 +71,6 @@ pub(crate) fn dispatch_cycle_entries(
     sources.sort_unstable();
     sources.dedup();
     let slot = allocate_route_slot(next_route_slot, block_id_from_usize(blocks.len())?)?;
-    emit_route_dispatch_and_trampolines(blocks, &sources, &entries, slot)?;
+    emit_route_dispatch(blocks, &sources, &entries, slot)?;
     Ok(true)
 }

@@ -21,6 +21,7 @@ mod ir_dce;
 mod lift;
 mod lift_atomic;
 mod lift_bindings;
+mod lift_cfg;
 mod lift_ds_permute;
 mod lift_eval;
 mod lift_exp;
@@ -57,6 +58,10 @@ mod tests_cfg_execz_fold;
 mod tests_cfg_irreducible;
 #[cfg(test)]
 mod tests_cfg_ladder;
+#[cfg(test)]
+mod tests_cfg_route;
+#[cfg(test)]
+mod tests_cfg_route_pipeline;
 #[cfg(test)]
 mod tests_cfg_support;
 #[cfg(test)]

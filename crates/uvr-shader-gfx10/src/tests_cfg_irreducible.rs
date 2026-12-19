@@ -4,10 +4,10 @@ use std::collections::BTreeSet;
 
 use uvr_shader_core::BlockId;
 
-use crate::cfg::{BranchCondKind, CfgTerminator};
+use crate::cfg::{BranchCondKind, CfgRouteWrite, CfgTerminator};
 use crate::cfg_dom::compute_dominators;
 use crate::cfg_ladder::structurize_with_guard_ladders;
-use crate::cfg_route::emit_route_dispatch_and_trampolines;
+use crate::cfg_route::emit_route_dispatch;
 use crate::cfg_struct::rebuild_edges;
 use crate::opcodes::{
     SOPP_OP_BRANCH, SOPP_OP_CBRANCH_SCC0, SOPP_OP_CBRANCH_SCC1, SOPP_OP_ENDPGM, SOPP_OP_NOP,
@@ -26,7 +26,7 @@ fn structures_two_entry_loop_with_exact_route_values() {
         sopp(SOPP_OP_ENDPGM, 0),
     ]);
     assert_eq!(cfg.back_edge_preds.len(), 1);
-    assert!(find_lifted_block(&cfg, 1, 2).cfg_route_write.is_some());
+    assert_eq!(find_lifted_block(&cfg, 1, 2).cfg_route_writes.len(), 1);
     assert_route(&cfg, (0, 1), EdgeSide::True, (2, 3), true);
     assert_route(&cfg, (0, 1), EdgeSide::False, (1, 2), true);
     assert_route(&cfg, (1, 2), EdgeSide::Unconditional, (2, 3), true);
@@ -237,34 +237,52 @@ fn structurizes_multiple_disjoint_shared_tail_regions_in_single_round() {
 }
 
 #[test]
-fn places_direct_route_write_on_plain_unconditional_branch_source() {
+fn places_direct_route_writes_without_trampolines_across_multiple_rounds() {
     let mut blocks = vec![
         cfg_block(0, CfgTerminator::Branch { target: BlockId(2) }),
         cfg_block(1, CfgTerminator::Branch { target: BlockId(3) }),
         cfg_block(2, CfgTerminator::Endpgm),
         cfg_block(3, CfgTerminator::Endpgm),
+        cfg_block(4, CfgTerminator::Branch { target: BlockId(5) }),
+        cfg_block(5, CfgTerminator::Endpgm),
     ];
-    blocks[1].cfg_route_write = Some((7, 9));
-    if let Err(err) = emit_route_dispatch_and_trampolines(&mut blocks, &[0, 1], &[2, 3], 0) {
-        panic!("route dispatch emission must succeed: {err}");
+    if let Err(err) = emit_route_dispatch(&mut blocks, &[0, 1], &[2, 3], 0) {
+        panic!("first route dispatch round must succeed: {err}");
     }
-    assert_eq!(blocks[0].cfg_route_write, Some((0, 0)));
+    assert_eq!(blocks.len(), 7);
+    if let Err(err) = emit_route_dispatch(&mut blocks, &[1, 4], &[6, 5], 1) {
+        panic!("second route dispatch round must succeed: {err}");
+    }
+    assert_eq!(blocks.len(), 8);
+    assert_eq!(
+        blocks[0].cfg_route_writes,
+        vec![CfgRouteWrite::Always { slot: 0, value: 0 }]
+    );
     assert_eq!(
         blocks[0].terminator,
-        CfgTerminator::Branch { target: BlockId(4) }
+        CfgTerminator::Branch { target: BlockId(6) }
     );
-    assert_eq!(blocks[1].cfg_route_write, Some((7, 9)));
+    assert_eq!(
+        blocks[1].cfg_route_writes,
+        vec![
+            CfgRouteWrite::Always { slot: 0, value: 1 },
+            CfgRouteWrite::Always { slot: 1, value: 0 },
+        ]
+    );
     assert_eq!(
         blocks[1].terminator,
-        CfgTerminator::Branch { target: BlockId(5) }
+        CfgTerminator::Branch { target: BlockId(7) }
     );
-    assert_eq!(blocks[5].cfg_route_write, Some((0, 1)));
     assert_eq!(
-        blocks[5].terminator,
-        CfgTerminator::Branch { target: BlockId(4) }
+        blocks[4].cfg_route_writes,
+        vec![CfgRouteWrite::Always { slot: 1, value: 1 }]
     );
     assert_eq!(
         blocks[4].terminator,
+        CfgTerminator::Branch { target: BlockId(7) }
+    );
+    assert_eq!(
+        blocks[6].terminator,
         CfgTerminator::CondBranch {
             cond: BranchCondKind::CfgRouteEq { slot: 0, value: 0 },
             true_target: BlockId(2),
@@ -272,4 +290,37 @@ fn places_direct_route_write_on_plain_unconditional_branch_source() {
             merge_block: None,
         }
     );
+    assert_eq!(
+        blocks[7].terminator,
+        CfgTerminator::CondBranch {
+            cond: BranchCondKind::CfgRouteEq { slot: 1, value: 0 },
+            true_target: BlockId(6),
+            false_target: BlockId(5),
+            merge_block: None,
+        }
+    );
+    assert_route_in_blocks(
+        &blocks,
+        &blocks[0],
+        EdgeSide::Unconditional,
+        BlockId(2),
+        true,
+    );
+    assert_route_in_blocks(
+        &blocks,
+        &blocks[1],
+        EdgeSide::Unconditional,
+        BlockId(3),
+        true,
+    );
+    assert_route_in_blocks(
+        &blocks,
+        &blocks[4],
+        EdgeSide::Unconditional,
+        BlockId(5),
+        true,
+    );
+
+    assert!(emit_route_dispatch(&mut blocks, &[0], &[], 2).is_err());
+    assert!(emit_route_dispatch(&mut blocks, &[0], &[2], 2).is_err());
 }

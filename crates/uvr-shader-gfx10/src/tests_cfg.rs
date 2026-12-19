@@ -146,7 +146,7 @@ fn annotates_nested_selections_in_rpo_even_with_out_of_order_block_indices() {
             succs: Vec::new(),
             terminator: CfgTerminator::Branch { target: BlockId(3) },
             loop_header: None,
-            cfg_route_write: None,
+            cfg_route_writes: Vec::new(),
         },
         CfgBlock {
             id: BlockId(1),
@@ -161,7 +161,7 @@ fn annotates_nested_selections_in_rpo_even_with_out_of_order_block_indices() {
                 merge_block: None,
             },
             loop_header: None,
-            cfg_route_write: None,
+            cfg_route_writes: Vec::new(),
         },
         CfgBlock {
             id: BlockId(2),
@@ -171,7 +171,7 @@ fn annotates_nested_selections_in_rpo_even_with_out_of_order_block_indices() {
             succs: Vec::new(),
             terminator: CfgTerminator::Branch { target: BlockId(4) },
             loop_header: None,
-            cfg_route_write: None,
+            cfg_route_writes: Vec::new(),
         },
         CfgBlock {
             id: BlockId(3),
@@ -186,7 +186,7 @@ fn annotates_nested_selections_in_rpo_even_with_out_of_order_block_indices() {
                 merge_block: None,
             },
             loop_header: None,
-            cfg_route_write: None,
+            cfg_route_writes: Vec::new(),
         },
         CfgBlock {
             id: BlockId(4),
@@ -196,7 +196,7 @@ fn annotates_nested_selections_in_rpo_even_with_out_of_order_block_indices() {
             succs: Vec::new(),
             terminator: CfgTerminator::Endpgm,
             loop_header: None,
-            cfg_route_write: None,
+            cfg_route_writes: Vec::new(),
         },
     ];
     let (preds, succs) = rebuild_edges(&mut blocks);

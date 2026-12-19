@@ -4,7 +4,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use uvr_shader_core::{BlockId, DecodedContainer, IrOp, RegisterContract, ShaderStage, WaveSize};
 
-use crate::cfg::{BranchCondKind, CfgBlock, CfgTerminator, ControlFlowGraph, build_cfg};
+use crate::cfg::{
+    BranchCondKind, CfgBlock, CfgRouteWrite, CfgTerminator, ControlFlowGraph, build_cfg,
+};
 use crate::cfg_dom::{compute_dominators, dominates, verify_reducible};
 use crate::cfg_struct::rebuild_edges;
 use crate::decoder::decode_program;
@@ -40,7 +42,7 @@ pub(super) fn cfg_block(id: u32, terminator: CfgTerminator) -> CfgBlock {
         succs: Vec::new(),
         terminator,
         loop_header: None,
-        cfg_route_write: None,
+        cfg_route_writes: Vec::new(),
     }
 }
 
@@ -69,15 +71,40 @@ pub(super) fn find_lifted_block(
     owner
 }
 
+fn apply_route_writes(routes: &mut BTreeMap<u32, u32>, writes: &[CfgRouteWrite], side: EdgeSide) {
+    for &write in writes {
+        match write {
+            CfgRouteWrite::Always { slot, value } => {
+                routes.extend([(slot, value)]);
+            }
+            CfgRouteWrite::CondEdge {
+                slot,
+                true_value,
+                false_value,
+            } => {
+                let edge_val = match side {
+                    EdgeSide::True => true_value,
+                    EdgeSide::False => false_value,
+                    EdgeSide::Unconditional => {
+                        panic!("CondEdge route write on unconditional edge")
+                    }
+                };
+                if let Some(value) = edge_val {
+                    routes.extend([(slot, value)]);
+                }
+            }
+        }
+    }
+}
+
 fn follow_routed_edge(
     blocks: &[CfgBlock],
     start: BlockId,
-    initial_write: Option<(u32, u32)>,
+    initial_writes: &[CfgRouteWrite],
+    initial_side: EdgeSide,
 ) -> (BlockId, bool) {
     let mut routes: BTreeMap<u32, u32> = BTreeMap::new();
-    if let Some((slot, value)) = initial_write {
-        routes.extend([(slot, value)]);
-    }
+    apply_route_writes(&mut routes, initial_writes, initial_side);
     let mut current = start;
     let mut saw_dispatch = false;
     let max_steps = blocks.len().saturating_mul(2).max(1);
@@ -86,11 +113,13 @@ fn follow_routed_edge(
         if block.inst_start < block.inst_end {
             return (current, saw_dispatch);
         }
-        if let Some((slot, value)) = block.cfg_route_write {
-            routes.extend([(slot, value)]);
-        }
         match block.terminator {
             CfgTerminator::Branch { target } => {
+                apply_route_writes(
+                    &mut routes,
+                    &block.cfg_route_writes,
+                    EdgeSide::Unconditional,
+                );
                 current = target;
             }
             CfgTerminator::CondBranch {
@@ -103,11 +132,14 @@ fn follow_routed_edge(
                     panic!("route dispatch on slot {slot} reached without stored route value");
                 };
                 saw_dispatch = true;
-                current = if stored == value {
-                    true_target
+                let taken = stored == value;
+                let side = if taken {
+                    EdgeSide::True
                 } else {
-                    false_target
+                    EdgeSide::False
                 };
+                apply_route_writes(&mut routes, &block.cfg_route_writes, side);
+                current = if taken { true_target } else { false_target };
             }
             CfgTerminator::Endpgm => return (current, saw_dispatch),
             CfgTerminator::CondBranch { .. } | CfgTerminator::Unreachable => {
@@ -134,7 +166,8 @@ pub(super) fn assert_route_in_blocks(
             src_block.id, src_block.terminator
         ),
     };
-    let (reached, saw_dispatch) = follow_routed_edge(blocks, next, src_block.cfg_route_write);
+    let (reached, saw_dispatch) =
+        follow_routed_edge(blocks, next, &src_block.cfg_route_writes, side);
     assert_eq!(reached, expected_dst);
     assert_eq!(saw_dispatch, expect_dispatch);
 }

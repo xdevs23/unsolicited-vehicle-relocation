@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 
 use uvr_shader_core::{
-    BlockId, DecodedContainer, InterpolationMode, IrModule, IrOp, ScalarType, ShaderError, WaveSize,
+    BlockId, DecodedContainer, InterpolationMode, IrModule, ShaderError, WaveSize,
 };
 
 use crate::cfg::{CfgTerminator, ControlFlowGraph};
@@ -13,6 +13,7 @@ use crate::inline_sampler::InlineSamplerTracker;
 use crate::ir_dce::eliminate_dead_instructions;
 use crate::lift_atomic::lift_ds_or_flat;
 use crate::lift_bindings::reconcile_bindings;
+use crate::lift_cfg::emit_cfg_terminator;
 use crate::lift_exp::{ExpArgs, lift_exp, lift_vintrp};
 use crate::lift_image::{MimgArgs, lift_mimg};
 use crate::lift_lanes::BlockCseCache;
@@ -27,7 +28,7 @@ use crate::opcodes::{
     vopc_writes_exec,
 };
 use crate::operand::{ScalarDst, SrcOperand};
-use crate::ssa::{RegKey, SsaBuilder};
+use crate::ssa::SsaBuilder;
 
 pub struct LiftContext<'a> {
     pub container: &'a DecodedContainer,
@@ -368,47 +369,6 @@ impl<'a> LiftContext<'a> {
     }
 }
 
-fn emit_cfg_terminator(ctx: &mut LiftContext<'_>, cfg_block: &crate::cfg::CfgBlock) {
-    let cond_val = match cfg_block.terminator {
-        CfgTerminator::CondBranch { cond, .. } => Some(ctx.eval_branch_cond(cfg_block.id, cond)),
-        CfgTerminator::Branch { .. } | CfgTerminator::Endpgm | CfgTerminator::Unreachable => None,
-    };
-    if let Some(loop_info) = cfg_block.loop_header {
-        ctx.ssa.emit_void(
-            cfg_block.id,
-            IrOp::LoopMerge {
-                merge_block: loop_info.merge_block,
-                continue_block: loop_info.continue_block,
-            },
-        );
-    }
-    match cfg_block.terminator {
-        CfgTerminator::Branch { target } => {
-            ctx.ssa.emit_void(cfg_block.id, IrOp::Branch { target });
-        }
-        CfgTerminator::CondBranch {
-            true_target,
-            false_target,
-            merge_block,
-            ..
-        } => {
-            if let Some(cond) = cond_val {
-                ctx.ssa.emit_void(
-                    cfg_block.id,
-                    IrOp::BranchConditional {
-                        cond,
-                        true_target,
-                        false_target,
-                        merge_block,
-                    },
-                );
-            }
-        }
-        CfgTerminator::Endpgm => ctx.ssa.emit_void(cfg_block.id, IrOp::Return),
-        CfgTerminator::Unreachable => ctx.ssa.emit_void(cfg_block.id, IrOp::Unreachable),
-    }
-}
-
 pub fn lift_module(
     container: &DecodedContainer,
     program: &DecodedProgram,
@@ -467,13 +427,7 @@ pub fn lift_module(
             ctx.lift_instruction(cfg_block.id, &inst.kind, inst.pc)?;
         }
 
-        if let Some((slot, val)) = cfg_block.cfg_route_write {
-            let route_val = ctx.ssa.emit_const(ScalarType::U32, u64::from(val));
-            ctx.ssa
-                .write_reg(RegKey::CfgRoute(slot), cfg_block.id, route_val);
-        }
-
-        emit_cfg_terminator(&mut ctx, cfg_block);
+        emit_cfg_terminator(&mut ctx, cfg_block)?;
     }
 
     for &header_id in cfg.back_edge_preds.keys() {

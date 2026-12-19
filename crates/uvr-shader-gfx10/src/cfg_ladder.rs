@@ -3,7 +3,9 @@
 use uvr_shader_core::{BlockId, IrErrorKind, ShaderError};
 
 use crate::cfg_dom::DomTree;
-use crate::cfg_graph::{BranchCondKind, CfgBlock, CfgTerminator, block_id_from_usize};
+use crate::cfg_graph::{
+    BranchCondKind, CfgBlock, CfgRouteWrite, CfgTerminator, block_id_from_usize,
+};
 use crate::cfg_ladder_scope::{LoopForest, ScopeTree};
 use crate::cfg_route::{allocate_route_slot, redirect_block_routed_edges};
 
@@ -35,7 +37,7 @@ impl LadderEmitter<'_> {
     fn push_synthetic(
         &mut self,
         terminator: CfgTerminator,
-        cfg_route_write: Option<(u32, u32)>,
+        cfg_route_writes: Vec<CfgRouteWrite>,
     ) -> Result<BlockId, ShaderError> {
         let id = block_id_from_usize(self.blocks.len())?;
         self.blocks.push(CfgBlock {
@@ -46,7 +48,7 @@ impl LadderEmitter<'_> {
             succs: Vec::new(),
             terminator,
             loop_header: None,
-            cfg_route_write,
+            cfg_route_writes,
         });
         self.changed = true;
         Ok(id)
@@ -68,7 +70,7 @@ impl LadderEmitter<'_> {
             false_target,
             merge_block: None,
         };
-        self.push_synthetic(term, None)
+        self.push_synthetic(term, Vec::new())
     }
 
     fn resolve_loop_exit(
@@ -101,7 +103,10 @@ impl LadderEmitter<'_> {
                     CfgTerminator::Branch {
                         target: fallthrough,
                     },
-                    Some((slot, exit_id.0)),
+                    vec![CfgRouteWrite::Always {
+                        slot,
+                        value: exit_id.0,
+                    }],
                 )
                 .map(Some);
         }
@@ -109,7 +114,7 @@ impl LadderEmitter<'_> {
             CfgTerminator::Branch {
                 target: fallthrough,
             },
-            None,
+            Vec::new(),
         )
         .map(Some)
     }

@@ -3,8 +3,8 @@
 use std::collections::BTreeMap;
 
 use uvr_shader_core::{
-    BinaryOp, ComparePredicate, IrInst, IrModule, IrOp, IrType, ScalarType, SubgroupOp, UnaryOp,
-    ValueId,
+    BinaryOp, BlockId, ComparePredicate, IrInst, IrModule, IrOp, IrType, ScalarType, SubgroupOp,
+    UnaryOp, ValueId,
 };
 
 #[derive(Clone)]
@@ -109,6 +109,7 @@ fn scalar_of(ty: IrType) -> ScalarType {
 
 fn eval_unary(op: UnaryOp, scalar: ScalarType, v: u64) -> u64 {
     match (op, scalar) {
+        (UnaryOp::Not, ScalarType::Bool) => u64::from(v == 0),
         (UnaryOp::Not, ScalarType::U32) => u64::from(!as_u32(v)),
         (UnaryOp::BitCount, ScalarType::U32) => u64::from(as_u32(v).count_ones()),
         (UnaryOp::Abs, ScalarType::F32) => u64::from(as_f32(v).abs().to_bits()),
@@ -351,32 +352,97 @@ fn eval_inst(inst: &IrInst, vals: &BTreeMap<ValueId, (IrType, EvalValue)>) -> Ev
 pub(crate) fn eval_module(module: &IrModule) -> BTreeMap<u32, u64> {
     let mut vals: BTreeMap<ValueId, (IrType, EvalValue)> = BTreeMap::new();
     let mut stores: BTreeMap<u32, u64> = BTreeMap::new();
-    for inst in &module.blocks[0].instructions {
-        if let IrOp::BufferStore {
-            byte_offset,
-            value,
-            predicate,
-            ..
-        } = inst.op
-        {
-            let get = |id: ValueId| -> &(IrType, EvalValue) {
-                let Some(entry) = vals.get(&id) else {
-                    panic!("missing SSA value {id:?}");
-                };
-                entry
+    let mut cur_block = module.entry_block;
+    let mut prev_block: Option<BlockId> = None;
+    let max_steps = module.blocks.len().saturating_mul(64).max(64);
+    for _ in 0..max_steps {
+        let Ok(block_idx) = usize::try_from(cur_block.0) else {
+            panic!("block id {cur_block:?} overflow");
+        };
+        let Some(block) = module.blocks.get(block_idx) else {
+            panic!("missing block {cur_block:?}");
+        };
+        let mut phi_updates = Vec::new();
+        let mut body_start = 0usize;
+        for inst in &block.instructions {
+            let IrOp::Phi { ref incoming } = inst.op else {
+                break;
             };
-            if predicate.is_none_or(|pred| get(pred).1.as_scalar() != 0) {
-                let off = as_u32(get(byte_offset).1.as_scalar());
-                let val = get(value).1.as_scalar();
-                stores.extend([(off, val)]);
-            }
-            continue;
+            let Some(pred) = prev_block else {
+                panic!("Phi in entry block {cur_block:?} without predecessor");
+            };
+            let Some(&(_, src_val)) = incoming.iter().find(|&&(b, _)| b == pred) else {
+                panic!("Phi in {cur_block:?} missing incoming edge from {pred:?}");
+            };
+            let Some(res_id) = inst.result else {
+                panic!("Phi must define a result");
+            };
+            let Some(entry) = vals.get(&src_val) else {
+                panic!("missing SSA value {src_val:?} for Phi in {cur_block:?}");
+            };
+            phi_updates.push((res_id, entry.clone()));
+            body_start += 1;
         }
-        let Some(res_id) = inst.result else { continue };
-        let out = eval_inst(inst, &vals);
-        vals.extend([(res_id, (inst.result_type, out))]);
+        vals.extend(phi_updates);
+
+        let mut next_block = None;
+        for inst in &block.instructions[body_start..] {
+            match inst.op {
+                IrOp::BufferStore {
+                    byte_offset,
+                    value,
+                    predicate,
+                    ..
+                } => {
+                    let get = |id: ValueId| -> &(IrType, EvalValue) {
+                        let Some(entry) = vals.get(&id) else {
+                            panic!("missing SSA value {id:?}");
+                        };
+                        entry
+                    };
+                    if predicate.is_none_or(|pred| get(pred).1.as_scalar() != 0) {
+                        let off = as_u32(get(byte_offset).1.as_scalar());
+                        let val = get(value).1.as_scalar();
+                        stores.extend([(off, val)]);
+                    }
+                }
+                IrOp::LoopMerge { .. } => {}
+                IrOp::Branch { target } => {
+                    next_block = Some(target);
+                    break;
+                }
+                IrOp::BranchConditional {
+                    cond,
+                    true_target,
+                    false_target,
+                    ..
+                } => {
+                    let Some(entry) = vals.get(&cond) else {
+                        panic!("missing SSA condition {cond:?}");
+                    };
+                    next_block = Some(if entry.1.as_scalar() != 0 {
+                        true_target
+                    } else {
+                        false_target
+                    });
+                    break;
+                }
+                IrOp::Return => return stores,
+                IrOp::Unreachable => panic!("reached Unreachable in block {cur_block:?}"),
+                _ => {
+                    let Some(res_id) = inst.result else { continue };
+                    let out = eval_inst(inst, &vals);
+                    vals.extend([(res_id, (inst.result_type, out))]);
+                }
+            }
+        }
+        let Some(target) = next_block else {
+            return stores;
+        };
+        prev_block = Some(cur_block);
+        cur_block = target;
     }
-    stores
+    panic!("eval_module exceeded {max_steps} block steps");
 }
 
 pub(crate) fn stored(stores: &BTreeMap<u32, u64>, offset: u32) -> u64 {

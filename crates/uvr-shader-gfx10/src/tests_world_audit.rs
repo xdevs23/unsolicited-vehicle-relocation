@@ -191,7 +191,7 @@ fn cfg_block(id: u32, terminator: CfgTerminator) -> CfgBlock {
         succs: Vec::new(),
         terminator,
         loop_header: None,
-        cfg_route_write: None,
+        cfg_route_writes: Vec::new(),
     }
 }
 
