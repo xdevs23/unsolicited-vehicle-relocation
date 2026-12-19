@@ -242,6 +242,7 @@ fn placed_srv_buffer_resolves_raw_uma_va_and_existing_placed_buffer() {
         resource_handle: placed_buf.handle,
         offset: 64 + 128,
         size: 512,
+        is_uav: false,
     };
     assert_eq!(
         tracked_desc(&fx.module, fx.dev.handle, fx.slot_cpu(1)),

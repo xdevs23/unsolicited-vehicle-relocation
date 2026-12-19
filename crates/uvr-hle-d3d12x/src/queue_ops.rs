@@ -7,34 +7,38 @@ use uvr_gfx_core::{
     RecordedGpuOp, RenderingPassOp,
 };
 
+use crate::descriptor_table_cache::DescriptorTableCache;
 use crate::queue_ops_copy::translate_copy_op;
-use crate::queue_ops_descriptors::collect_table_descriptors;
 use crate::queue_ops_draw::{DrawTranslateCtx, emit_dispatch_ops, emit_draw_ops};
 use crate::state::{CbvSrvUavDescriptor, ObjectTables, RecordedCmdOp, RecordedDrawState};
 use crate::uma_mirror::UmaStagingView;
 
 pub(crate) struct TranslatedOps {
-    pub gpu_ops: Vec<RecordedGpuOp>,
-    pub gpu_written_images: Vec<ImageHandle>,
+    pub ops: Vec<RecordedGpuOp>,
+    pub written_images: Vec<ImageHandle>,
 }
 
 #[derive(Default)]
-pub(crate) struct WrittenImages {
-    seen: HashSet<ImageHandle>,
-    list: Vec<ImageHandle>,
+pub(crate) struct WrittenResources {
+    seen_images: HashSet<ImageHandle>,
+    images: Vec<ImageHandle>,
 }
 
-impl WrittenImages {
-    pub(crate) fn push(&mut self, img: ImageHandle) {
-        if self.seen.insert(img) {
-            self.list.push(img);
+impl WrittenResources {
+    pub(crate) fn push_image(&mut self, img: ImageHandle) {
+        if self.seen_images.insert(img) {
+            self.images.push(img);
         }
     }
 }
 
-fn push_written_resource_image(tables: &ObjectTables, res_handle: u64, out: &mut WrittenImages) {
+fn push_written_resource_image(
+    tables: &ObjectTables,
+    res_handle: u64,
+    written: &mut WrittenResources,
+) {
     if let Some(img) = tables.resources.get(&res_handle).and_then(|r| r.gpu_image) {
-        out.push(img);
+        written.push_image(img);
     }
 }
 
@@ -42,7 +46,7 @@ fn translate_clear_or_barrier_op(
     tables: &ObjectTables,
     op: &RecordedCmdOp,
     gpu_ops: &mut Vec<RecordedGpuOp>,
-    gpu_written_images: &mut WrittenImages,
+    written: &mut WrittenResources,
 ) {
     match op {
         RecordedCmdOp::ClearColor {
@@ -52,7 +56,7 @@ fn translate_clear_or_barrier_op(
             rects,
         } => {
             if let Some(image) = tables.resources.get(resource).and_then(|r| r.gpu_image) {
-                gpu_written_images.push(image);
+                written.push_image(image);
                 gpu_ops.push(RecordedGpuOp::ClearColorImage(ClearColorOp {
                     image,
                     view_format: *view_format,
@@ -68,7 +72,7 @@ fn translate_clear_or_barrier_op(
             rects,
         } => {
             if let Some(image) = tables.resources.get(resource).and_then(|r| r.gpu_image) {
-                gpu_written_images.push(image);
+                written.push_image(image);
                 gpu_ops.push(RecordedGpuOp::ClearDepthStencilImage(ClearDepthStencilOp {
                     image,
                     depth: *depth,
@@ -90,56 +94,53 @@ fn translate_clear_or_barrier_op(
     }
 }
 
-fn collect_uav_table_writes(
+fn collect_uav_image_writes(
     tables: &ObjectTables,
-    dev_handle: u64,
+    desc_cache: &mut DescriptorTableCache,
     root_tables: &[(u32, u64)],
     live_guest_mem: bool,
     slot_limit: Option<u32>,
-    gpu_written_images: &mut WrittenImages,
+    written: &mut WrittenResources,
 ) {
     for &(_, base_gpu_handle) in root_tables {
-        for (_, desc) in collect_table_descriptors(
-            tables,
-            dev_handle,
-            base_gpu_handle,
-            live_guest_mem,
-            slot_limit,
-        ) {
+        let descriptors =
+            desc_cache.get_or_scan(tables, base_gpu_handle, live_guest_mem, slot_limit);
+        for &(_, desc) in descriptors.as_ref() {
             if let CbvSrvUavDescriptor::Image {
                 resource_handle,
                 is_uav: true,
                 ..
             } = desc
             {
-                push_written_resource_image(tables, resource_handle, gpu_written_images);
+                push_written_resource_image(tables, resource_handle, written);
             }
         }
     }
 }
 
-fn collect_draw_written_images(
+fn collect_draw_written_resources(
     tables: &ObjectTables,
     dev_handle: u64,
+    desc_cache: &mut DescriptorTableCache,
     state: &RecordedDrawState,
     live_guest_mem: bool,
-    gpu_written_images: &mut WrittenImages,
+    written: &mut WrittenResources,
 ) {
     for res_h in state.rtv_resources.iter().flatten() {
-        push_written_resource_image(tables, *res_h, gpu_written_images);
+        push_written_resource_image(tables, *res_h, written);
     }
     if let Some(dsv_h) = state.dsv_resource {
-        push_written_resource_image(tables, dsv_h, gpu_written_images);
+        push_written_resource_image(tables, dsv_h, written);
     }
     let slot_limit =
         tables.resolved_pipeline_slot_limit(dev_handle, state.pipeline_digest, &state.variant);
-    collect_uav_table_writes(
+    collect_uav_image_writes(
         tables,
-        dev_handle,
+        desc_cache,
         &state.root_tables,
         live_guest_mem,
         slot_limit,
-        gpu_written_images,
+        written,
     );
 }
 
@@ -193,9 +194,10 @@ pub(crate) fn translate_recorded_ops(
     recorded_ops: &[RecordedCmdOp],
     uma_staging: Option<UmaStagingView<'_>>,
     live_guest_mem: bool,
+    desc_cache: &mut DescriptorTableCache,
 ) -> TranslatedOps {
     let mut gpu_ops = Vec::with_capacity(recorded_ops.len());
-    let mut gpu_written_images = WrittenImages::default();
+    let mut written = WrittenResources::default();
     let mut active_pass: Option<RenderingPassOp> = None;
     for (op_index, op) in recorded_ops.iter().enumerate() {
         if matches!(op, RecordedCmdOp::WriteValue { .. }) {
@@ -205,18 +207,20 @@ pub(crate) fn translate_recorded_ops(
             let ctx = DrawTranslateCtx::new(tables, dev_handle, uma_staging, live_guest_mem);
             if emit_draw_ops(
                 ctx,
+                desc_cache,
                 op_index,
                 state,
                 draw_cmd,
                 &mut active_pass,
                 &mut gpu_ops,
             ) {
-                collect_draw_written_images(
+                collect_draw_written_resources(
                     tables,
                     dev_handle,
+                    desc_cache,
                     state,
                     live_guest_mem,
-                    &mut gpu_written_images,
+                    &mut written,
                 );
             }
             continue;
@@ -225,33 +229,33 @@ pub(crate) fn translate_recorded_ops(
         match op {
             RecordedCmdOp::Dispatch(state) => {
                 let ctx = DrawTranslateCtx::new(tables, dev_handle, uma_staging, live_guest_mem);
-                if emit_dispatch_ops(ctx, state, &mut gpu_ops) {
+                if emit_dispatch_ops(ctx, desc_cache, state, &mut gpu_ops) {
                     let slot_limit = tables.resolved_pipeline_slot_limit(
                         dev_handle,
                         state.pipeline_digest,
                         &state.variant,
                     );
-                    collect_uav_table_writes(
+                    collect_uav_image_writes(
                         tables,
-                        dev_handle,
+                        desc_cache,
                         &state.root_tables,
                         live_guest_mem,
                         slot_limit,
-                        &mut gpu_written_images,
+                        &mut written,
                     );
                 }
             }
             RecordedCmdOp::ClearColor { .. }
             | RecordedCmdOp::ClearDepthStencil { .. }
             | RecordedCmdOp::MemoryBarrier { .. } => {
-                translate_clear_or_barrier_op(tables, op, &mut gpu_ops, &mut gpu_written_images);
+                translate_clear_or_barrier_op(tables, op, &mut gpu_ops, &mut written);
             }
-            _ => translate_copy_op(tables, op, &mut gpu_ops, &mut gpu_written_images),
+            _ => translate_copy_op(tables, op, &mut gpu_ops, &mut written),
         }
     }
     close_active_pass(&mut active_pass, &mut gpu_ops);
     TranslatedOps {
-        gpu_ops,
-        gpu_written_images: gpu_written_images.list,
+        ops: gpu_ops,
+        written_images: written.images,
     }
 }

@@ -5,6 +5,8 @@ mod abi;
 #[forbid(unsafe_code)]
 mod abi_cmd;
 mod blob_com;
+#[forbid(unsafe_code)]
+mod buffer_page_sync;
 mod cmdlist_bind;
 mod cmdlist_bundle;
 mod cmdlist_com;
@@ -14,6 +16,8 @@ mod cmdlist_render;
 #[forbid(unsafe_code)]
 mod cmdlist_upload;
 mod descriptor_mem;
+#[forbid(unsafe_code)]
+mod descriptor_table_cache;
 mod device_com;
 mod device_descriptors;
 mod device_descriptors_copy;
@@ -25,6 +29,8 @@ mod device_views;
 mod error;
 mod exports;
 #[forbid(unsafe_code)]
+mod fence_cascade;
+#[forbid(unsafe_code)]
 mod fence_com;
 #[forbid(unsafe_code)]
 mod fence_worker;
@@ -32,6 +38,8 @@ mod fence_worker;
 mod guids;
 mod heap_com;
 mod object_com;
+#[forbid(unsafe_code)]
+mod parallel_work;
 mod pso_abi;
 #[forbid(unsafe_code)]
 mod pso_abi_types;
@@ -60,6 +68,8 @@ mod queue_ops_draw;
 mod queue_page_mappings;
 mod queue_present;
 mod queue_submit;
+#[forbid(unsafe_code)]
+mod queue_submit_prepare;
 mod queue_write_value;
 #[forbid(unsafe_code)]
 mod rectlist;
@@ -127,6 +137,9 @@ mod tests_placed_srv;
 mod tests_pso_metrics;
 #[cfg(test)]
 #[forbid(unsafe_code)]
+mod tests_queue_sync;
+#[cfg(test)]
+#[forbid(unsafe_code)]
 mod tests_render_pass_batching;
 #[cfg(test)]
 #[forbid(unsafe_code)]
@@ -151,6 +164,9 @@ mod tests_srv_views;
 mod tests_state_invariants;
 #[cfg(test)]
 #[forbid(unsafe_code)]
+mod tests_submit_pipeline;
+#[cfg(test)]
+#[forbid(unsafe_code)]
 mod tests_uma_image_sync;
 #[cfg(test)]
 #[forbid(unsafe_code)]
@@ -164,6 +180,8 @@ mod tests_uma_staging_pool;
 #[cfg(test)]
 #[forbid(unsafe_code)]
 mod tests_write_value;
+#[forbid(unsafe_code)]
+mod uma_image_pack;
 #[forbid(unsafe_code)]
 mod uma_image_sync;
 #[forbid(unsafe_code)]

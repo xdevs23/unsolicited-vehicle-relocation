@@ -461,6 +461,7 @@ fn create_fence(inner: &D3D12XInner, device_handle: u64, args: &[u64]) -> ComCal
         completed_value_cell: Box::new(AtomicU64::new(initial_value)),
         pending_signals: Vec::new(),
         pending_events: Vec::new(),
+        pending_triggers: Vec::new(),
     };
     if let Err(err) = insert_unique(&mut tables.fences, handle, state) {
         return com_err(&err);

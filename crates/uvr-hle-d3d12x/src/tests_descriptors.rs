@@ -156,6 +156,7 @@ fn assert_copied_views(
             resource_handle: cb_h,
             offset: 256,
             size: 512,
+            is_uav: false,
         },
         CbvSrvUavDescriptor::Image {
             resource_handle: tex_h,
@@ -166,6 +167,7 @@ fn assert_copied_views(
             resource_handle: rw_h,
             offset: 0,
             size: rw_size,
+            is_uav: false,
         },
         CbvSrvUavDescriptor::Image {
             resource_handle: tex_h,
@@ -176,6 +178,7 @@ fn assert_copied_views(
             resource_handle: rw_h,
             offset: 0,
             size: rw_size,
+            is_uav: true,
         },
     ];
     for (idx, exp) in expected.iter().enumerate() {

@@ -1,23 +1,25 @@
 // SPDX-License-Identifier: MIT
 
-use std::collections::BTreeSet;
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use uvr_gfx_core::{BufferHandle, GraphicsDevice};
-use uvr_runtime_core::PhysicalPageStore;
 
 use crate::abi::{format_block_dim, format_bytes_per_element};
+pub(crate) use crate::buffer_page_sync::{
+    BUFFER_SYNC_PAGE_SIZE, BufferFlushCandidate, BufferPageDigestCommit, BufferPageRun,
+    BufferRunData, PersistentFlushJob, ResolvedSourceFlushes, SourceFlushSnapshot,
+    bump_buffer_dirty_generation, coalesce_page_ranges, commit_uma_buffer_digests,
+    resolve_source_flushes, snapshot_prev_page_digests, subtract_page_ranges,
+};
+use crate::descriptor_table_cache::DescriptorTableCache;
 use crate::error::D3D12XError;
-use crate::queue_ops_descriptors::collect_table_descriptors;
 use crate::state::{
     BoundIndexBuffer, BufferSource, CbvSrvUavDescriptor, ObjectTables, RecordedBufferImageCopy,
     RecordedCmdOp, RootBindingView, RootViewSource, TableScanLimit,
 };
-use crate::uma_read::read_live_uma_bytes;
 
 const D3D12_MAX_ROOT_CBV_BYTES: u64 = 4096 * 16;
-
-pub type PersistentFlushJob = (Arc<dyn GraphicsDevice>, BufferHandle, u64, Vec<u8>);
 
 fn buffer_image_copy_bytes(tables: &ObjectTables, copy: &RecordedBufferImageCopy) -> Option<u64> {
     let format = tables.resources.get(&copy.image_resource)?.desc.format;
@@ -32,45 +34,74 @@ fn buffer_image_copy_bytes(tables: &ObjectTables, copy: &RecordedBufferImageCopy
     cols.checked_mul(bpe)?.checked_mul(rows)?.checked_mul(depth)
 }
 
+struct PendingBufferSync {
+    res_handle: u64,
+    gpu_device: Arc<dyn GraphicsDevice>,
+    gpu_buffer: BufferHandle,
+    byte_size: u64,
+    upload_pages: Vec<(u64, u64)>,
+    baseline_pages: Vec<(u64, u64)>,
+}
+
 struct FlushCollector<'a> {
     tables: &'a ObjectTables,
     dev_handle: u64,
     live_guest_mem: bool,
-    page_store: Option<&'a dyn PhysicalPageStore>,
-    seen: BTreeSet<(u64, u64, u64)>,
-    flushes: Vec<PersistentFlushJob>,
+    desc_cache: &'a mut DescriptorTableCache,
+    by_buffer: HashMap<BufferHandle, usize>,
+    pending: Vec<PendingBufferSync>,
 }
 
 impl FlushCollector<'_> {
-    fn push(&mut self, handle: u64, offset: u64, size: Option<u64>) -> Result<(), D3D12XError> {
+    fn push_range(
+        &mut self,
+        handle: u64,
+        offset: u64,
+        size: Option<u64>,
+        upload: bool,
+    ) -> Result<(), D3D12XError> {
         let Some(res) = self.tables.resources.get(&handle) else {
             return Ok(());
         };
         let (Some(gdev), Some(gbuf)) = (res.gpu_device.as_ref(), res.gpu_buffer) else {
             return Ok(());
         };
+        let has_mapped_backing = res.map_count > 0 && res.cpu_backing.is_some();
+        let has_live_uma = res.is_uma_backed && res.cpu_backing.is_none() && res.gpu_va != 0;
+        if !has_mapped_backing && !has_live_uma {
+            return Ok(());
+        }
         let offset = offset.min(res.byte_size);
         let remaining = res.byte_size.saturating_sub(offset);
         let eff_len = size.map_or(remaining, |s| s.min(remaining));
-        if eff_len == 0 || !self.seen.insert((handle, offset, eff_len)) {
+        if eff_len == 0 {
             return Ok(());
         }
-        let offset_usize = usize::try_from(offset).map_err(|_| D3D12XError::InvalidArgument)?;
-        let eff_len_usize = usize::try_from(eff_len).map_err(|_| D3D12XError::OutOfMemory)?;
-        if res.map_count > 0
-            && let Some(backing) = res.cpu_backing.as_ref()
-            && let Some(bytes) = backing.read_at(offset_usize, eff_len_usize)
-            && !bytes.is_empty()
-        {
-            self.flushes.push((Arc::clone(gdev), gbuf, offset, bytes));
-        } else if res.is_uma_backed && res.cpu_backing.is_none() && res.gpu_va != 0 {
-            let src_addr = res
-                .gpu_va
-                .checked_add(offset)
-                .ok_or(D3D12XError::InvalidArgument)?;
-            if let Some(bytes) = read_live_uma_bytes(src_addr, eff_len_usize, self.page_store)? {
-                self.flushes.push((Arc::clone(gdev), gbuf, offset, bytes));
-            }
+        let end_byte = offset
+            .checked_add(eff_len)
+            .ok_or(D3D12XError::InvalidArgument)?;
+        let start_page = offset / BUFFER_SYNC_PAGE_SIZE;
+        let end_page = (end_byte - 1) / BUFFER_SYNC_PAGE_SIZE + 1;
+        let idx = if let Some(existing) = self.by_buffer.get(&gbuf).copied() {
+            existing
+        } else {
+            let next = self.pending.len();
+            self.pending.push(PendingBufferSync {
+                res_handle: handle,
+                gpu_device: Arc::clone(gdev),
+                gpu_buffer: gbuf,
+                byte_size: res.byte_size,
+                upload_pages: Vec::new(),
+                baseline_pages: Vec::new(),
+            });
+            self.by_buffer.extend([(gbuf, next)]);
+            next
+        };
+        let entry = &mut self.pending[idx];
+        if upload {
+            entry.upload_pages.push((start_page, end_page));
+        } else {
+            entry.baseline_pages.push((start_page, end_page));
         }
         Ok(())
     }
@@ -78,7 +109,7 @@ impl FlushCollector<'_> {
     fn push_root_bindings(&mut self, bindings: RootBindingView<'_>) -> Result<(), D3D12XError> {
         for view in bindings.root_views {
             if let RootViewSource::Resource { handle, offset } = view.source {
-                self.push(handle, offset, Some(D3D12_MAX_ROOT_CBV_BYTES))?;
+                self.push_range(handle, offset, Some(D3D12_MAX_ROOT_CBV_BYTES), true)?;
             }
         }
         let slot_limit = match self.tables.effective_table_slot_limit(
@@ -91,61 +122,177 @@ impl FlushCollector<'_> {
             TableScanLimit::Unbounded => None,
         };
         for &(_, base_gpu_handle) in bindings.root_tables {
-            for (_, desc) in collect_table_descriptors(
+            let descriptors = self.desc_cache.get_or_scan(
                 self.tables,
-                self.dev_handle,
                 base_gpu_handle,
                 self.live_guest_mem,
                 slot_limit,
-            ) {
+            );
+            for &(_, desc) in descriptors.as_ref() {
                 if let CbvSrvUavDescriptor::Buffer {
                     resource_handle,
                     offset,
                     size,
+                    ..
                 } = desc
                 {
-                    self.push(resource_handle, offset, (size > 0).then_some(size))?;
+                    self.push_range(resource_handle, offset, (size > 0).then_some(size), true)?;
                 }
             }
         }
         Ok(())
     }
+
+    fn build_candidates(self) -> Result<Vec<BufferFlushCandidate>, D3D12XError> {
+        let mut candidates = Vec::with_capacity(self.pending.len());
+        let dev_sync = self
+            .tables
+            .devices
+            .get(&self.dev_handle)
+            .map(|dev| &dev.buffer_sync);
+        for mut item in self.pending {
+            let Some(res) = self.tables.resources.get(&item.res_handle) else {
+                continue;
+            };
+            coalesce_page_ranges(&mut item.upload_pages);
+            coalesce_page_ranges(&mut item.baseline_pages);
+            let baseline_only = subtract_page_ranges(&item.baseline_pages, &item.upload_pages);
+            let sync = dev_sync.and_then(|map| map.get(&item.gpu_buffer));
+            let dirty_generation = sync.map_or(0, |s| s.dirty_generation);
+            let prev_digests = sync.map_or_else(HashMap::new, |s| {
+                snapshot_prev_page_digests(&s.page_digests, &item.upload_pages, &baseline_only)
+            });
+            let mut runs = Vec::with_capacity(item.upload_pages.len() + baseline_only.len());
+            let iter = item
+                .upload_pages
+                .into_iter()
+                .map(|r| (r, true))
+                .chain(baseline_only.into_iter().map(|r| (r, false)));
+            for ((start_page, end_page), upload) in iter {
+                let aligned_start = start_page
+                    .checked_mul(BUFFER_SYNC_PAGE_SIZE)
+                    .ok_or(D3D12XError::InvalidArgument)?;
+                let aligned_end = end_page
+                    .saturating_mul(BUFFER_SYNC_PAGE_SIZE)
+                    .min(item.byte_size);
+                if aligned_end <= aligned_start {
+                    continue;
+                }
+                let data = if res.map_count > 0
+                    && let Some(backing) = res.cpu_backing.as_ref()
+                {
+                    let start_usize =
+                        usize::try_from(aligned_start).map_err(|_| D3D12XError::InvalidArgument)?;
+                    let len_usize = usize::try_from(aligned_end - aligned_start)
+                        .map_err(|_| D3D12XError::OutOfMemory)?;
+                    let Some(bytes) = backing.read_at(start_usize, len_usize) else {
+                        continue;
+                    };
+                    BufferRunData::PreRead(bytes)
+                } else if res.is_uma_backed && res.cpu_backing.is_none() && res.gpu_va != 0 {
+                    BufferRunData::LiveUma {
+                        base_addr: res.gpu_va,
+                    }
+                } else {
+                    continue;
+                };
+                runs.push(BufferPageRun {
+                    start_page,
+                    end_page,
+                    upload,
+                    data,
+                });
+            }
+            if !runs.is_empty() {
+                candidates.push(BufferFlushCandidate {
+                    gpu_device: item.gpu_device,
+                    gpu_buffer: item.gpu_buffer,
+                    byte_size: item.byte_size,
+                    dirty_generation,
+                    prev_digests,
+                    runs,
+                });
+            }
+        }
+        Ok(candidates)
+    }
 }
 
-pub fn collect_mapped_source_flushes(
+pub(crate) fn snapshot_source_flushes(
     tables: &ObjectTables,
     dev_handle: u64,
     recorded_ops: &[RecordedCmdOp],
     live_guest_mem: bool,
-    page_store: Option<&dyn PhysicalPageStore>,
-) -> Result<Vec<PersistentFlushJob>, D3D12XError> {
+    desc_cache: &mut DescriptorTableCache,
+) -> Result<SourceFlushSnapshot, D3D12XError> {
     let mut collector = FlushCollector {
         tables,
         dev_handle,
         live_guest_mem,
-        page_store,
-        seen: BTreeSet::new(),
-        flushes: Vec::new(),
+        desc_cache,
+        by_buffer: HashMap::new(),
+        pending: Vec::new(),
     };
     for op in recorded_ops {
         match op {
             RecordedCmdOp::CopyBufferRegion {
+                dst_resource,
+                dst_offset,
                 src_resource,
                 src_offset,
                 num_bytes,
-                ..
-            } => collector.push(*src_resource, *src_offset, Some(*num_bytes))?,
-            RecordedCmdOp::CopyResource { src_resource, .. } => {
-                collector.push(*src_resource, 0, None)?;
+            } => {
+                collector.push_range(*src_resource, *src_offset, Some(*num_bytes), true)?;
+                if tables
+                    .resources
+                    .get(src_resource)
+                    .and_then(|r| r.gpu_buffer)
+                    .is_some()
+                {
+                    collector.push_range(*dst_resource, *dst_offset, Some(*num_bytes), false)?;
+                }
+            }
+            RecordedCmdOp::CopyResource {
+                dst_resource,
+                src_resource,
+            } => {
+                collector.push_range(*src_resource, 0, None, true)?;
+                if let (Some(src), Some(dst)) = (
+                    tables.resources.get(src_resource),
+                    tables.resources.get(dst_resource),
+                ) && src.gpu_image.is_none()
+                    && dst.gpu_image.is_none()
+                    && src.gpu_buffer.is_some()
+                    && dst.gpu_buffer.is_some()
+                {
+                    let copy_size = src.byte_size.min(dst.byte_size);
+                    collector.push_range(*dst_resource, 0, Some(copy_size), false)?;
+                }
             }
             RecordedCmdOp::CopyBufferToImage(copy) => {
                 let size = buffer_image_copy_bytes(tables, copy);
-                collector.push(copy.buffer_resource, copy.buffer_offset, size)?;
+                collector.push_range(copy.buffer_resource, copy.buffer_offset, size, true)?;
+            }
+            RecordedCmdOp::CopyImageToBuffer(copy) => {
+                if tables
+                    .resources
+                    .get(&copy.image_resource)
+                    .and_then(|r| r.gpu_image)
+                    .is_some()
+                {
+                    let size = buffer_image_copy_bytes(tables, copy);
+                    collector.push_range(copy.buffer_resource, copy.buffer_offset, size, false)?;
+                }
             }
             RecordedCmdOp::Draw { state, .. } | RecordedCmdOp::DrawIndexed { state, .. } => {
                 for vb in state.vertex_buffers.iter().flatten() {
                     if let BufferSource::Resource { handle, offset } = vb.source {
-                        collector.push(handle, offset, (vb.size > 0).then_some(vb.size))?;
+                        collector.push_range(
+                            handle,
+                            offset,
+                            (vb.size > 0).then_some(vb.size),
+                            true,
+                        )?;
                     }
                 }
                 if let Some(BoundIndexBuffer {
@@ -154,20 +301,21 @@ pub fn collect_mapped_source_flushes(
                     ..
                 }) = state.index_buffer
                 {
-                    collector.push(handle, offset, (size > 0).then_some(size))?;
+                    collector.push_range(handle, offset, (size > 0).then_some(size), true)?;
                 }
                 collector.push_root_bindings(state.root_bindings())?;
             }
             RecordedCmdOp::Dispatch(state) => {
                 collector.push_root_bindings(state.root_bindings())?;
             }
-            RecordedCmdOp::CopyImageToBuffer(_)
-            | RecordedCmdOp::CopyImage { .. }
+            RecordedCmdOp::CopyImage { .. }
             | RecordedCmdOp::ClearColor { .. }
             | RecordedCmdOp::ClearDepthStencil { .. }
             | RecordedCmdOp::MemoryBarrier { .. }
             | RecordedCmdOp::WriteValue { .. } => {}
         }
     }
-    Ok(collector.flushes)
+    Ok(SourceFlushSnapshot {
+        candidates: collector.build_candidates()?,
+    })
 }

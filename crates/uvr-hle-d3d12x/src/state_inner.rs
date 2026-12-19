@@ -291,10 +291,10 @@ impl D3D12XInner {
         fence_handle: u64,
         gpu_dev: Arc<dyn GraphicsDevice>,
         sig_val: u64,
-        ticket: SubmissionTicket,
+        tickets: Vec<SubmissionTicket>,
     ) {
         self.fence_worker
-            .enqueue_fence_signal(self, fence_handle, gpu_dev, sig_val, ticket);
+            .enqueue_fence_signal(self, fence_handle, gpu_dev, sig_val, tickets);
     }
 
     pub(crate) fn enqueue_gpu_value_writes(

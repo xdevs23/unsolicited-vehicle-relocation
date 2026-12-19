@@ -26,7 +26,6 @@ enum MaterializePlan {
         gpu_device: Arc<dyn GraphicsDevice>,
         byte_size: u64,
         heap_props: D3D12HeapProperties,
-        is_uma_backed: bool,
     },
     CreateImage {
         device_handle: u64,
@@ -57,7 +56,6 @@ struct ResourceSnapshot {
     byte_size: u64,
     heap_props: D3D12HeapProperties,
     is_placed: bool,
-    is_uma_backed: bool,
     gpu_va: u64,
     backing_flags: ResourceBackingFlags,
     gpu_device: Arc<dyn GraphicsDevice>,
@@ -69,7 +67,7 @@ fn prepare_buffer_materialization(
     snap: ResourceSnapshot,
 ) -> MaterializePlan {
     if snap.is_placed && snap.gpu_va != 0 {
-        let role = map_memory_role(&snap.heap_props, snap.is_uma_backed);
+        let role = map_memory_role(&snap.heap_props);
         if let Some(aliased_buf) = find_and_retain_aliased_buffer(
             tables,
             snap.device_handle,
@@ -93,7 +91,6 @@ fn prepare_buffer_materialization(
         gpu_device: snap.gpu_device,
         byte_size: snap.byte_size,
         heap_props: snap.heap_props,
-        is_uma_backed: snap.is_uma_backed,
     }
 }
 
@@ -203,7 +200,6 @@ fn prepare_materialization(tables: &mut ObjectTables, resource_handle: u64) -> M
                 byte_size: res.byte_size,
                 heap_props: res.heap_props,
                 is_placed: res.is_placed,
-                is_uma_backed: res.is_uma_backed,
                 gpu_va: res.gpu_va,
                 backing_flags: res.backing_flags,
                 gpu_device,
@@ -360,7 +356,7 @@ fn commit_materialized_backing(
             is_placed: res.is_placed,
             gpu_va: res.gpu_va,
             byte_size: res.byte_size,
-            role: map_memory_role(&res.heap_props, res.is_uma_backed),
+            role: map_memory_role(&res.heap_props),
             desc: res.desc,
             used_as_dsv: res.backing_flags.used_as_dsv(),
         })
@@ -405,14 +401,8 @@ pub(crate) fn ensure_resource_backing_gpu(
                 gpu_device,
                 byte_size,
                 heap_props,
-                is_uma_backed,
             } => {
-                let buf = create_backing_gpu_buffer(
-                    Some(&gpu_device),
-                    byte_size,
-                    &heap_props,
-                    is_uma_backed,
-                );
+                let buf = create_backing_gpu_buffer(Some(&gpu_device), byte_size, &heap_props);
                 (device_handle, gpu_device, Some(buf), None)
             }
             MaterializePlan::CreateImage {

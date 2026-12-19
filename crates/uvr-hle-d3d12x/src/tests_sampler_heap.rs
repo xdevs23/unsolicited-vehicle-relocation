@@ -22,8 +22,8 @@ use crate::abi::{
     D3D12DescriptorHeapDesc, D3D12ResourceDesc, D3D12SamplerDesc, DxgiSampleDesc,
     descriptor_increment_size,
 };
+use crate::descriptor_table_cache::DescriptorTableCache;
 use crate::guids::IID_ID3D12DEVICE;
-use crate::queue_ops_descriptors::collect_table_descriptors;
 use crate::state::CbvSrvUavDescriptor;
 use crate::tests::mock_gfx::{MockGpuState, MockGraphicsBackend};
 use crate::tests::render_present_tests::ok_slot;
@@ -285,13 +285,14 @@ fn bounded_descriptor_table_scan_skips_non_descriptor_slots_and_reads_following_
         Ok(g) => g,
         Err(err) => panic!("tables poisoned: {err}"),
     };
+    let mut cache = DescriptorTableCache::new(&tables, dev.handle);
     assert_eq!(
-        collect_table_descriptors(&tables, dev.handle, srv_gpu, true, None),
-        Vec::new()
+        cache.get_or_scan(&tables, srv_gpu, true, None).as_ref(),
+        &[]
     );
     assert_eq!(
-        collect_table_descriptors(&tables, dev.handle, srv_gpu, true, Some(4)),
-        vec![(
+        cache.get_or_scan(&tables, srv_gpu, true, Some(4)).as_ref(),
+        &[(
             1,
             CbvSrvUavDescriptor::Image {
                 resource_handle: tex.handle,

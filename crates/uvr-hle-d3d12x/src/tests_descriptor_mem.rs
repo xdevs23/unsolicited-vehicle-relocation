@@ -18,8 +18,8 @@ use crate::abi::{
     D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
     D3D12ConstantBufferViewDesc, D3D12DescriptorHeapDesc, descriptor_increment_size,
 };
+use crate::descriptor_table_cache::DescriptorTableCache;
 use crate::error::HRESULT_S_OK;
-use crate::queue_ops_descriptors::collect_table_descriptors;
 use crate::state::CbvSrvUavDescriptor;
 use crate::tests::mock_gfx::MockGpuState;
 use crate::tests::render_present_tests::ok_slot;
@@ -134,14 +134,17 @@ fn assert_live_memcpy_results(
             panic!("tables lock poisoned");
         };
         assert_eq!(
-            collect_table_descriptors(&t, dev_h, ring_gpu, true, None),
-            vec![
+            DescriptorTableCache::new(&t, dev_h)
+                .get_or_scan(&t, ring_gpu, true, None)
+                .as_ref(),
+            &[
                 (
                     0,
                     CbvSrvUavDescriptor::Buffer {
                         resource_handle: cb_h,
                         offset: 128,
                         size: 256,
+                        is_uav: false,
                     },
                 ),
                 (
@@ -355,8 +358,10 @@ fn assert_copied_live_views(
         Some(&expected_srv)
     );
     assert_eq!(
-        collect_table_descriptors(&t, dev_h, dst_shader, true, None),
-        vec![(0, expected_cbv), (2, expected_srv)]
+        DescriptorTableCache::new(&t, dev_h)
+            .get_or_scan(&t, dst_shader, true, None)
+            .as_ref(),
+        &[(0, expected_cbv), (2, expected_srv)]
     );
 }
 
@@ -435,6 +440,7 @@ fn copy_descriptors_and_simple_copy_live_guest_memory_bytes() {
             resource_handle: cb_buf.handle,
             offset: 64,
             size: 512,
+            is_uav: false,
         },
         CbvSrvUavDescriptor::Image {
             resource_handle: srv_tex.handle,

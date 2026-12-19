@@ -4,10 +4,13 @@ use std::num::NonZeroU64;
 use std::sync::Arc;
 
 use uvr_bridge_abi::ComInterfaceId;
-use uvr_gfx_core::GraphicsDevice;
 use uvr_runtime_core::ComCallOutcome;
 
 use crate::error::{D3D12XError, HRESULT_S_OK};
+use crate::fence_cascade::{
+    FenceAdvanceEffects, advance_fence_and_cascade, dispatch_fence_effects,
+    refresh_fence_and_cascade,
+};
 use crate::guids::{COMMAND_ALLOCATOR_IIDS, FENCE_IIDS};
 use crate::object_com::{ObjectSlotTarget, com_err, com_not_impl, com_ok, handle_object_slot};
 use crate::state::{D3D12XInner, FenceState};
@@ -45,48 +48,6 @@ pub fn invoke_command_allocator(
     com_not_impl()
 }
 
-pub(crate) fn drain_satisfied_events(fence: &mut FenceState) -> Vec<NonZeroU64> {
-    let mut ready = Vec::new();
-    let completed = fence.completed_value();
-    fence.pending_events.retain(|&(target, ev_handle)| {
-        if target <= completed {
-            ready.push(ev_handle);
-            false
-        } else {
-            true
-        }
-    });
-    ready
-}
-
-fn refresh_fence_completion(
-    fence: &mut FenceState,
-    gpu_device: Option<&Arc<dyn GraphicsDevice>>,
-) -> Result<(bool, Vec<NonZeroU64>), D3D12XError> {
-    let prev = fence.completed_value();
-    let mut completed = prev;
-    if let Some(dev) = gpu_device {
-        let mut remaining = Vec::new();
-        for &(val, ticket) in &fence.pending_signals {
-            if dev.is_ticket_completed(ticket)? {
-                completed = completed.max(val);
-            } else {
-                remaining.push((val, ticket));
-            }
-        }
-        fence.pending_signals = remaining;
-    } else {
-        for (val, _) in fence.pending_signals.drain(..) {
-            completed = completed.max(val);
-        }
-    }
-    if completed > prev {
-        fence.set_completed_value(completed);
-    }
-    let advanced = completed > prev;
-    Ok((advanced, drain_satisfied_events(fence)))
-}
-
 pub(crate) fn signal_events(inner: &D3D12XInner, events: &[NonZeroU64]) {
     if events.is_empty() {
         return;
@@ -110,23 +71,20 @@ pub(crate) fn signal_events(inner: &D3D12XInner, events: &[NonZeroU64]) {
     }
 }
 
-pub(crate) fn apply_completed_gpu_signal(inner: &D3D12XInner, fence_handle: u64, sig_val: u64) {
-    let ready_events = match inner.lock_tables() {
-        Ok(mut tables) => {
-            if let Some(fence) = tables.fences.get_mut(&fence_handle) {
-                fence.advance_completed_value(sig_val);
-                drain_satisfied_events(fence)
-            } else {
-                Vec::new()
-            }
-        }
+pub(crate) fn apply_completed_gpu_signal(
+    inner: &Arc<D3D12XInner>,
+    fence_handle: u64,
+    sig_val: u64,
+) {
+    let effects = match inner.lock_tables() {
+        Ok(mut tables) => advance_fence_and_cascade(&mut tables, fence_handle, sig_val),
         Err(err) => {
             eprintln!("uvr-hle-d3d12x: fence completion lock failed: {err}");
-            Vec::new()
+            FenceAdvanceEffects::default()
         }
     };
     inner.notify_fences();
-    signal_events(inner, &ready_events);
+    dispatch_fence_effects(inner, effects);
 }
 
 pub fn invoke_fence(
@@ -180,8 +138,8 @@ fn fence_get_creation_flags(inner: &D3D12XInner, handle: u64) -> ComCallOutcome 
     com_ok(u64::from(fence.flags))
 }
 
-fn fence_get_completed_value(inner: &D3D12XInner, handle: u64) -> ComCallOutcome {
-    let (completed, advanced, ready_events) = {
+fn fence_get_completed_value(inner: &Arc<D3D12XInner>, handle: u64) -> ComCallOutcome {
+    let (completed, effects) = {
         let mut tables = match inner.lock_tables() {
             Ok(guard) => guard,
             Err(err) => {
@@ -189,30 +147,28 @@ fn fence_get_completed_value(inner: &D3D12XInner, handle: u64) -> ComCallOutcome
                 return com_ok(u64::MAX);
             }
         };
-        let Some(dev_handle) = tables.fences.get(&handle).map(|f| f.device_handle) else {
+        if !tables.fences.contains_key(&handle) {
             return com_ok(u64::MAX);
-        };
-        let gpu_dev = tables.gpu_device_for(dev_handle);
-        let Some(fence) = tables.fences.get_mut(&handle) else {
-            return com_ok(u64::MAX);
-        };
-        match refresh_fence_completion(fence, gpu_dev.as_ref()) {
-            Ok((adv, events)) => (fence.completed_value(), adv, events),
+        }
+        let effects = match refresh_fence_and_cascade(&mut tables, handle) {
+            Ok(effects) => effects,
             Err(err) => {
                 eprintln!("uvr-hle-d3d12x: GetCompletedValue GPU query failed: {err}");
                 return com_ok(u64::MAX);
             }
-        }
+        };
+        let completed = tables
+            .fences
+            .get(&handle)
+            .map_or(u64::MAX, FenceState::completed_value);
+        (completed, effects)
     };
-    if advanced {
-        inner.notify_fences();
-    }
-    signal_events(inner, &ready_events);
+    dispatch_fence_effects(inner, effects);
     com_ok(completed)
 }
 
-fn fence_get_completed_value_ptr(inner: &D3D12XInner, handle: u64) -> ComCallOutcome {
-    let (ptr, advanced, ready_events) = {
+fn fence_get_completed_value_ptr(inner: &Arc<D3D12XInner>, handle: u64) -> ComCallOutcome {
+    let (ptr, effects) = {
         let mut tables = match inner.lock_tables() {
             Ok(guard) => guard,
             Err(err) => {
@@ -220,34 +176,39 @@ fn fence_get_completed_value_ptr(inner: &D3D12XInner, handle: u64) -> ComCallOut
                 return com_ok(0);
             }
         };
-        let Some(dev_handle) = tables.fences.get(&handle).map(|f| f.device_handle) else {
+        let Some(has_pending) = tables
+            .fences
+            .get(&handle)
+            .map(|f| !f.pending_signals.is_empty())
+        else {
             return com_ok(0);
         };
-        let gpu_dev = tables.gpu_device_for(dev_handle);
-        let Some(fence) = tables.fences.get_mut(&handle) else {
-            return com_ok(0);
-        };
-        let (adv, events) = if fence.pending_signals.is_empty() {
-            (false, Vec::new())
-        } else {
-            match refresh_fence_completion(fence, gpu_dev.as_ref()) {
-                Ok(res) => res,
+        let effects = if has_pending {
+            match refresh_fence_and_cascade(&mut tables, handle) {
+                Ok(effects) => effects,
                 Err(err) => {
                     eprintln!("uvr-hle-d3d12x: GetCompletedValuePtrX GPU query failed: {err}");
-                    (false, Vec::new())
+                    FenceAdvanceEffects::default()
                 }
             }
+        } else {
+            FenceAdvanceEffects::default()
         };
-        (fence.completed_value_ptr(), adv, events)
+        let ptr = tables
+            .fences
+            .get(&handle)
+            .map_or(0, FenceState::completed_value_ptr);
+        (ptr, effects)
     };
-    if advanced {
-        inner.notify_fences();
-    }
-    signal_events(inner, &ready_events);
+    dispatch_fence_effects(inner, effects);
     com_ok(ptr)
 }
 
-fn wait_fence_synchronously(inner: &D3D12XInner, handle: u64, target_value: u64) -> ComCallOutcome {
+fn wait_fence_synchronously(
+    inner: &Arc<D3D12XInner>,
+    handle: u64,
+    target_value: u64,
+) -> ComCallOutcome {
     loop {
         let mut tables = match inner.lock_tables() {
             Ok(guard) => guard,
@@ -257,12 +218,12 @@ fn wait_fence_synchronously(inner: &D3D12XInner, handle: u64, target_value: u64)
             return com_err(&D3D12XError::UnknownHandle { handle });
         };
         let gpu_dev = tables.gpu_device_for(dev_handle);
-        let Some(fence) = tables.fences.get_mut(&handle) else {
-            return com_err(&D3D12XError::UnknownHandle { handle });
-        };
-        let (advanced, ready_events) = match refresh_fence_completion(fence, gpu_dev.as_ref()) {
-            Ok(res) => res,
+        let effects = match refresh_fence_and_cascade(&mut tables, handle) {
+            Ok(effects) => effects,
             Err(err) => return com_err(&err),
+        };
+        let Some(fence) = tables.fences.get(&handle) else {
+            return com_err(&D3D12XError::UnknownHandle { handle });
         };
         let completed_now = fence.completed_value() >= target_value;
         let pending_gpu = if completed_now {
@@ -271,62 +232,49 @@ fn wait_fence_synchronously(inner: &D3D12XInner, handle: u64, target_value: u64)
             fence
                 .pending_signals
                 .iter()
-                .copied()
-                .find(|&(val, _)| val >= target_value)
-                .and_then(|(sig_val, ticket)| {
+                .find(|sig| sig.value >= target_value)
+                .and_then(|sig| {
                     gpu_dev
                         .as_ref()
-                        .map(|dev| (Arc::clone(dev), sig_val, ticket))
+                        .map(|dev| (Arc::clone(dev), sig.value, sig.tickets.clone()))
                 })
         };
 
         if completed_now {
             drop(tables);
-            if advanced {
-                inner.notify_fences();
-            }
-            signal_events(inner, &ready_events);
+            dispatch_fence_effects(inner, effects);
             return com_ok(HRESULT_S_OK);
         }
 
-        if let Some((dev, sig_val, ticket)) = pending_gpu {
+        if let Some((dev, sig_val, tickets)) = pending_gpu {
             drop(tables);
-            if advanced {
-                inner.notify_fences();
+            dispatch_fence_effects(inner, effects);
+            for ticket in tickets {
+                if let Err(err) = dev.wait_ticket(ticket) {
+                    return com_err(&D3D12XError::from(err));
+                }
             }
-            signal_events(inner, &ready_events);
-            if let Err(err) = dev.wait_ticket(ticket) {
-                return com_err(&D3D12XError::from(err));
-            }
-            let extra_events = {
+            let extra_effects = {
                 let mut tables_after = match inner.lock_tables() {
                     Ok(guard) => guard,
                     Err(err) => return com_err(&err),
                 };
-                if let Some(f) = tables_after.fences.get_mut(&handle) {
-                    f.advance_completed_value(sig_val);
-                    drain_satisfied_events(f)
-                } else {
-                    Vec::new()
-                }
+                advance_fence_and_cascade(&mut tables_after, handle, sig_val)
             };
             inner.notify_fences();
-            signal_events(inner, &extra_events);
+            dispatch_fence_effects(inner, extra_effects);
             return com_ok(HRESULT_S_OK);
         }
 
-        if !ready_events.is_empty() {
+        if effects.advanced_any
+            || !effects.ready_events.is_empty()
+            || !effects.worker_jobs.is_empty()
+        {
             drop(tables);
-            if advanced {
-                inner.notify_fences();
-            }
-            signal_events(inner, &ready_events);
+            dispatch_fence_effects(inner, effects);
             continue;
         }
 
-        if advanced {
-            inner.notify_fences();
-        }
         let waited = match inner.wait_fences(tables) {
             Ok(guard) => guard,
             Err(err) => return com_err(&err),
@@ -346,7 +294,7 @@ fn fence_set_event_on_completion(
         return wait_fence_synchronously(inner, handle, target_value);
     };
 
-    let (ready_now, advanced, wait_job, ready_events) = {
+    let (ready_now, mut effects) = {
         let mut tables = match inner.lock_tables() {
             Ok(guard) => guard,
             Err(err) => return com_err(&err),
@@ -355,58 +303,51 @@ fn fence_set_event_on_completion(
             return com_err(&D3D12XError::UnknownHandle { handle });
         };
         let gpu_dev = tables.gpu_device_for(dev_handle);
+        let mut effects = match refresh_fence_and_cascade(&mut tables, handle) {
+            Ok(effects) => effects,
+            Err(err) => return com_err(&err),
+        };
         let Some(fence) = tables.fences.get_mut(&handle) else {
             return com_err(&D3D12XError::UnknownHandle { handle });
         };
-        let (adv, events) = match refresh_fence_completion(fence, gpu_dev.as_ref()) {
-            Ok(res) => res,
-            Err(err) => return com_err(&err),
-        };
         if fence.completed_value() >= target_value {
-            (true, adv, None, events)
+            (true, effects)
         } else {
             fence.pending_events.push((target_value, event_handle));
-            let job = fence
+            if let Some(sig) = fence
                 .pending_signals
                 .iter()
-                .copied()
-                .find(|&(val, _)| val >= target_value)
-                .and_then(|(sig_val, ticket)| gpu_dev.map(|dev| (dev, sig_val, ticket)));
-            (false, adv, job, events)
+                .find(|sig| sig.value >= target_value)
+                && let Some(dev) = gpu_dev
+            {
+                effects
+                    .worker_jobs
+                    .push((handle, dev, sig.value, sig.tickets.clone()));
+            }
+            (false, effects)
         }
     };
 
-    if advanced {
-        inner.notify_fences();
-    }
-    signal_events(inner, &ready_events);
-
     if ready_now {
-        signal_events(inner, &[event_handle]);
-        return com_ok(HRESULT_S_OK);
+        effects.ready_events.push(event_handle);
     }
-
-    if let Some((gpu_dev, sig_val, ticket)) = wait_job {
-        inner.enqueue_gpu_fence_signal(handle, gpu_dev, sig_val, ticket);
-    }
-
+    dispatch_fence_effects(inner, effects);
     com_ok(HRESULT_S_OK)
 }
 
-fn fence_cpu_signal(inner: &D3D12XInner, handle: u64, args: &[u64]) -> ComCallOutcome {
+fn fence_cpu_signal(inner: &Arc<D3D12XInner>, handle: u64, args: &[u64]) -> ComCallOutcome {
     let value = args.first().copied().unwrap_or(0);
-    let ready_events = {
+    let effects = {
         let mut tables = match inner.lock_tables() {
             Ok(guard) => guard,
             Err(err) => return com_err(&err),
         };
-        let Some(fence) = tables.fences.get_mut(&handle) else {
+        if !tables.fences.contains_key(&handle) {
             return com_err(&D3D12XError::UnknownHandle { handle });
-        };
-        fence.advance_completed_value(value);
-        drain_satisfied_events(fence)
+        }
+        advance_fence_and_cascade(&mut tables, handle, value)
     };
     inner.notify_fences();
-    signal_events(inner, &ready_events);
+    dispatch_fence_effects(inner, effects);
     com_ok(HRESULT_S_OK)
 }

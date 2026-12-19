@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: MIT
 
+use std::collections::HashMap;
 use std::num::NonZeroU64;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use uvr_gfx_core::{
-    ContentDigest, DrawVariantKey, PipelineStateDescriptor, SamplerDesc, SubmissionTicket,
+    ContentDigest, DrawVariantKey, GraphicsDevice, PipelineStateDescriptor, SamplerDesc,
+    SubmissionTicket,
 };
 use uvr_guest_mem::GuestBuffer;
 
@@ -15,13 +17,27 @@ use crate::rootsig::RootSignatureModel;
 use crate::rootsig_arena::build_guest_desc_arena;
 use crate::state::{ObjectMeta, ObjectTables};
 
+pub struct PendingFenceSignal {
+    pub value: u64,
+    pub tickets: Vec<SubmissionTicket>,
+}
+
+pub struct DeferredFenceSignal {
+    pub target_fence: u64,
+    pub target_value: u64,
+    pub remaining_waits: Vec<(u64, u64)>,
+    pub gpu_tickets: Vec<SubmissionTicket>,
+    pub gpu_device: Option<Arc<dyn GraphicsDevice>>,
+}
+
 pub struct FenceState {
     pub meta: ObjectMeta,
     pub device_handle: u64,
     pub flags: u32,
     pub completed_value_cell: Box<AtomicU64>,
-    pub pending_signals: Vec<(u64, SubmissionTicket)>,
+    pub pending_signals: Vec<PendingFenceSignal>,
     pub pending_events: Vec<(u64, NonZeroU64)>,
+    pub pending_triggers: Vec<(u64, DeferredFenceSignal)>,
 }
 
 impl FenceState {
@@ -37,7 +53,7 @@ impl FenceState {
     pub fn advance_completed_value(&mut self, value: u64) {
         let next = self.completed_value().max(value);
         self.set_completed_value(next);
-        self.pending_signals.retain(|&(val, _)| val > next);
+        self.pending_signals.retain(|sig| sig.value > next);
     }
 
     #[must_use]
@@ -101,6 +117,12 @@ pub fn alloc_guest_arena(
         return Err(D3D12XError::OutOfMemory);
     }
     Ok(buf)
+}
+
+#[derive(Default)]
+pub struct BufferSyncState {
+    pub dirty_generation: u64,
+    pub page_digests: HashMap<u64, [u8; 32]>,
 }
 
 #[derive(Default, Clone, Copy)]

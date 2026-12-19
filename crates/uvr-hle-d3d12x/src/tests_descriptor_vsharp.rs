@@ -25,9 +25,9 @@ use crate::abi::{
 use crate::descriptor_mem::{
     DescriptorSlotState, ResolvedVaTarget, decode_raw_descriptor_bytes_with_va,
 };
+use crate::descriptor_table_cache::DescriptorTableCache;
 use crate::error::HRESULT_S_OK;
 use crate::guids::IID_ID3D12DEVICE;
-use crate::queue_ops_descriptors::collect_table_descriptors;
 use crate::state::CbvSrvUavDescriptor;
 use crate::tests::mock_gfx::{MockGpuState, MockGraphicsBackend, MockPresentSurfaceProvider};
 use crate::tests::render_present_tests::ok_slot;
@@ -213,6 +213,7 @@ fn decode_gfx10_vsharp_with_stride_zero_stride_and_vertex_rejection() {
             resource_handle: 77,
             offset: 128,
             size: 480,
+            is_uav: false,
         }))
     );
 
@@ -309,12 +310,14 @@ fn mixed_table_bounded_scan_skips_zeroed_and_non_descriptor_slots_while_unbounde
                     resource_handle: mapped_buf.handle,
                     offset: 64,
                     size: 480,
+                    is_uav: false,
                 },
             ),
         ];
+        let mut cache = DescriptorTableCache::new(&t, dev.handle);
         assert_eq!(
-            collect_table_descriptors(&t, dev.handle, ring_gpu, true, Some(3)),
-            expected
+            cache.get_or_scan(&t, ring_gpu, true, Some(3)).as_ref(),
+            expected.as_slice()
         );
         let mut expected_all = expected.clone();
         expected_all.push((
@@ -323,16 +326,14 @@ fn mixed_table_bounded_scan_skips_zeroed_and_non_descriptor_slots_while_unbounde
                 resource_handle: mapped_buf.handle,
                 offset: 256,
                 size: 128,
+                is_uav: false,
             },
         ));
         assert_eq!(
-            collect_table_descriptors(&t, dev.handle, ring_gpu, true, Some(6)),
-            expected_all
+            cache.get_or_scan(&t, ring_gpu, true, Some(6)).as_ref(),
+            expected_all.as_slice()
         );
-        assert_eq!(
-            collect_table_descriptors(&t, dev.handle, ring_gpu, true, None),
-            Vec::new()
-        );
+        assert_eq!(cache.get_or_scan(&t, ring_gpu, true, None).as_ref(), &[]);
     }
 
     let uma_va = 0x0000_7000_1234_0000u64;
@@ -342,8 +343,10 @@ fn mixed_table_bounded_scan_skips_zeroed_and_non_descriptor_slots_while_unbounde
             panic!("tables lock poisoned");
         };
         assert_eq!(
-            collect_table_descriptors(&t, dev.handle, ring_gpu, true, Some(3)),
-            vec![
+            DescriptorTableCache::new(&t, dev.handle)
+                .get_or_scan(&t, ring_gpu, true, Some(3))
+                .as_ref(),
+            &[
                 (
                     1,
                     CbvSrvUavDescriptor::Image {

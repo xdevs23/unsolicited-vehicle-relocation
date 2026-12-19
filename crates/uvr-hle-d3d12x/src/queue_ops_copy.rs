@@ -7,7 +7,7 @@ use crate::abi::{
     D3D12_RESOURCE_DIMENSION_TEXTURE3D, D3D12ResourceDesc, effective_mip_levels,
     format_block_extent,
 };
-use crate::queue_ops::WrittenImages;
+use crate::queue_ops::WrittenResources;
 use crate::resource_subresource::mip_dimensions;
 use crate::state::{ObjectTables, RecordedBufferImageCopy, RecordedCmdOp};
 
@@ -37,6 +37,9 @@ fn copy_cpu_mirror(
         return;
     };
     if let Some(dst) = tables.resources.get_mut(&dst_handle) {
+        if dst.is_uma_backed && dst.cpu_backing.is_none() && dst.gpu_va != 0 {
+            return;
+        }
         if dst.cpu_backing.is_none()
             && let Ok(dst_len) = usize::try_from(dst.byte_size)
             && let Ok(buf) = GuestBuffer::new_zeroed(dst_len)
@@ -107,7 +110,7 @@ fn translate_copy_resource(
     dst_resource: u64,
     src_resource: u64,
     gpu_ops: &mut Vec<RecordedGpuOp>,
-    gpu_written_images: &mut WrittenImages,
+    written: &mut WrittenResources,
 ) {
     let image_pair = match (
         tables.resources.get(&src_resource),
@@ -122,7 +125,7 @@ fn translate_copy_resource(
     if let Some((src_img, src_desc, dst_img, dst_desc)) = image_pair {
         let copies = collect_copy_resource_image_ops(src_img, &src_desc, dst_img, &dst_desc);
         if !copies.is_empty() {
-            gpu_written_images.push(dst_img);
+            written.push_image(dst_img);
             for copy_op in copies {
                 gpu_ops.push(RecordedGpuOp::CopyImage(copy_op));
             }
@@ -182,7 +185,7 @@ pub(crate) fn translate_copy_op(
     tables: &mut ObjectTables,
     op: &RecordedCmdOp,
     gpu_ops: &mut Vec<RecordedGpuOp>,
-    gpu_written_images: &mut WrittenImages,
+    written: &mut WrittenResources,
 ) {
     match op {
         RecordedCmdOp::CopyBufferRegion {
@@ -222,16 +225,10 @@ pub(crate) fn translate_copy_op(
         RecordedCmdOp::CopyResource {
             dst_resource,
             src_resource,
-        } => translate_copy_resource(
-            tables,
-            *dst_resource,
-            *src_resource,
-            gpu_ops,
-            gpu_written_images,
-        ),
+        } => translate_copy_resource(tables, *dst_resource, *src_resource, gpu_ops, written),
         RecordedCmdOp::CopyBufferToImage(copy) => {
             if let Some(op) = translate_buffer_image_copy(tables, *copy) {
-                gpu_written_images.push(op.image);
+                written.push_image(op.image);
                 gpu_ops.push(RecordedGpuOp::CopyBufferToImage(op));
             }
         }
@@ -255,7 +252,7 @@ pub(crate) fn translate_copy_op(
                 tables.resources.get(src_image).and_then(|r| r.gpu_image),
                 tables.resources.get(dst_image).and_then(|r| r.gpu_image),
             ) {
-                gpu_written_images.push(dst);
+                written.push_image(dst);
                 gpu_ops.push(RecordedGpuOp::CopyImage(ImageCopyOp {
                     src,
                     src_mip: *src_mip,

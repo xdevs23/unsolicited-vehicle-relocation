@@ -115,6 +115,7 @@ pub fn handle_create_cbv(
                     resource_handle: entry.resource_handle,
                     offset,
                     size: u64::from(desc.size_in_bytes),
+                    is_uav: false,
                 })
             } else if desc.size_in_bytes > 0 {
                 Some(CbvSrvUavDescriptor::RawUmaBuffer {
@@ -226,6 +227,7 @@ pub fn handle_create_srv_or_uav(
                 resource_handle,
                 offset,
                 size,
+                is_uav,
             })
         } else {
             let view = if is_uav {

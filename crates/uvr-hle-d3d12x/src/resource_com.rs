@@ -19,6 +19,7 @@ use crate::guids::RESOURCE_IIDS;
 use crate::object_com::{
     ObjectSlotTarget, com_err, com_not_impl, com_ok, handle_object_slot, write_sret,
 };
+use crate::queue_flush::bump_buffer_dirty_generation;
 use crate::resource_materialize::ensure_resource_backing_gpu;
 use crate::resource_subresource::{write_buffer_subresource, write_image_subresource};
 use crate::state::{D3D12XInner, ResourceState};
@@ -223,6 +224,9 @@ fn resource_unmap(inner: &D3D12XInner, handle: u64, args: &[u64]) -> ComCallOutc
         };
         let is_image = res.desc.dimension != D3D12_RESOURCE_DIMENSION_BUFFER;
         let dirty_image = res.gpu_image.map(|img| (res.device_handle, img));
+        let dirty_buffer = (!is_image)
+            .then(|| res.gpu_buffer.map(|buf| (res.device_handle, buf)))
+            .flatten();
         let gpu_device = res.gpu_device.clone();
         let slice_job = match build_unmap_buffer_upload(res, written_range) {
             Ok(job) => job,
@@ -231,6 +235,11 @@ fn resource_unmap(inner: &D3D12XInner, handle: u64, args: &[u64]) -> ComCallOutc
         res.map_count = next_map_count;
         if is_image && dirty_image.is_none() && written_range.is_none_or(|r| r.end > r.begin) {
             res.backing_flags.set_pending_cpu_image_dirty();
+        }
+        if let Some((dev_handle, buf)) = dirty_buffer
+            && written_range.is_none_or(|r| r.end > r.begin)
+        {
+            bump_buffer_dirty_generation(&mut tables, dev_handle, buf);
         }
         if let Some((dev_handle, img)) = dirty_image {
             let is_gpu_written = tables
@@ -383,16 +392,19 @@ fn resource_write_subresource(inner: &D3D12XInner, handle: u64, args: &[u64]) ->
             Err(D3D12XError::InvalidArgument) => return com_ok(HRESULT_E_INVALIDARG),
             Err(err) => return com_err(&err),
         };
+        let dev_handle = res.device_handle;
+        let existing_buf = res.gpu_buffer;
+        let gpu_dev = res.gpu_device.clone();
         let needs_materialize = !data.is_empty()
-            && res.gpu_buffer.is_none()
-            && res.gpu_device.is_some()
+            && existing_buf.is_none()
+            && gpu_dev.is_some()
             && !res.backing_flags.backing_failed();
-        (
-            data,
-            res.gpu_device.clone(),
-            res.gpu_buffer,
-            needs_materialize,
-        )
+        if !data.is_empty()
+            && let Some(buf) = existing_buf
+        {
+            bump_buffer_dirty_generation(&mut tables, dev_handle, buf);
+        }
+        (data, gpu_dev, existing_buf, needs_materialize)
     };
     let (gpu_device, gpu_buffer) = if needs_materialize {
         if let Err(err) = ensure_resource_backing_gpu(inner, handle) {

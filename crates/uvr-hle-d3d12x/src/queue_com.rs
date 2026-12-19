@@ -11,7 +11,10 @@ use uvr_runtime_core::ComCallOutcome;
 
 use crate::abi::D3D12CommandQueueDesc;
 use crate::error::{D3D12XError, HRESULT_E_INVALIDARG, HRESULT_E_POINTER, HRESULT_S_OK};
-use crate::fence_com::{drain_satisfied_events, signal_events};
+use crate::fence_cascade::{
+    FenceAdvanceEffects, advance_fence_and_cascade, attach_deferred_signal,
+    collect_incomplete_wait_tickets, dedup_tickets_by_role, dispatch_fence_effects,
+};
 use crate::guids::COMMAND_QUEUE_IIDS;
 use crate::object_com::{
     ObjectSlotTarget, com_err, com_ok, handle_object_slot, log_trap_slot, write_sret,
@@ -20,7 +23,7 @@ use crate::queue_clock::queue_clock_ticks_ns;
 use crate::queue_page_mappings::queue_copy_page_mappings_batch_x;
 use crate::queue_present::queue_present_x;
 use crate::queue_submit::queue_execute_command_lists;
-use crate::state::D3D12XInner;
+use crate::state::{D3D12XInner, DeferredFenceSignal, ObjectTables, PendingFenceSignal};
 
 pub fn invoke_command_queue(
     inner: &Arc<D3D12XInner>,
@@ -90,6 +93,46 @@ pub(crate) fn notify_graphics_frame_boundary(
     }
 }
 
+pub(crate) fn resolve_pending_fence_waits(tables: &mut ObjectTables, queue_handle: u64) {
+    let Some(pending) = tables
+        .command_queues
+        .get_mut(&queue_handle)
+        .map(|q| std::mem::take(&mut q.pending_fence_waits))
+    else {
+        return;
+    };
+    if pending.is_empty() {
+        return;
+    }
+    let mut resolved_tickets = Vec::new();
+    let mut unresolved = Vec::new();
+    for (fence_handle, target_value) in pending {
+        let Some(fence) = tables.fences.get(&fence_handle) else {
+            continue;
+        };
+        if fence.completed_value() >= target_value {
+            continue;
+        }
+        if let Some(sig) = fence
+            .pending_signals
+            .iter()
+            .find(|sig| sig.value >= target_value)
+        {
+            resolved_tickets.extend_from_slice(&sig.tickets);
+        } else {
+            unresolved.push((fence_handle, target_value));
+        }
+    }
+    if let Some(queue) = tables.command_queues.get_mut(&queue_handle) {
+        if !resolved_tickets.is_empty() {
+            let merged =
+                dedup_tickets_by_role(queue.pending_waits.iter().copied().chain(resolved_tickets));
+            queue.pending_waits = merged;
+        }
+        queue.pending_fence_waits = unresolved;
+    }
+}
+
 fn queue_signal(inner: &Arc<D3D12XInner>, handle: u64, args: &[u64]) -> ComCallOutcome {
     let fence_ptr = args.first().copied().unwrap_or(0);
     let value = args.get(1).copied().unwrap_or(0);
@@ -100,45 +143,75 @@ fn queue_signal(inner: &Arc<D3D12XInner>, handle: u64, args: &[u64]) -> ComCallO
         return com_ok(HRESULT_E_INVALIDARG);
     };
 
-    let (ready_events, waiter_job) = {
+    let effects = {
         let mut tables = match inner.lock_tables() {
             Ok(guard) => guard,
             Err(err) => return com_err(&err),
         };
-        let Some((dev_handle, last_ticket)) = tables
-            .command_queues
-            .get(&handle)
-            .map(|q| (q.device_handle, q.last_ticket))
+        if !tables.command_queues.contains_key(&handle) {
+            return com_err(&D3D12XError::UnknownHandle { handle });
+        }
+        resolve_pending_fence_waits(&mut tables, handle);
+        let Some((dev_handle, last_ticket, pending_waits, pending_fence_waits)) =
+            tables.command_queues.get(&handle).map(|q| {
+                (
+                    q.device_handle,
+                    q.last_ticket,
+                    q.pending_waits.clone(),
+                    q.pending_fence_waits.clone(),
+                )
+            })
         else {
             return com_err(&D3D12XError::UnknownHandle { handle });
         };
-        let gpu_dev = tables.gpu_device_for(dev_handle);
-        let Some(fence) = tables.fences.get_mut(&fence_handle) else {
+        if !tables.fences.contains_key(&fence_handle) {
             return com_ok(HRESULT_E_INVALIDARG);
-        };
-        if let (Some(dev), Some(ticket)) = (gpu_dev, last_ticket) {
-            match dev.is_ticket_completed(ticket) {
-                Ok(true) => {
-                    fence.advance_completed_value(value);
-                    (drain_satisfied_events(fence), None)
+        }
+        let gpu_dev = tables.gpu_device_for(dev_handle);
+        if !pending_fence_waits.is_empty() {
+            let mut effects = FenceAdvanceEffects::default();
+            let deferred = DeferredFenceSignal {
+                target_fence: fence_handle,
+                target_value: value,
+                remaining_waits: pending_fence_waits,
+                gpu_tickets: dedup_tickets_by_role(last_ticket.into_iter().chain(pending_waits)),
+                gpu_device: gpu_dev,
+            };
+            match attach_deferred_signal(&mut tables, deferred, &mut effects) {
+                Ok(Some((fh, val))) => {
+                    let cascaded = advance_fence_and_cascade(&mut tables, fh, val);
+                    effects.advanced_any |= cascaded.advanced_any;
+                    effects.ready_events.extend(cascaded.ready_events);
+                    effects.worker_jobs.extend(cascaded.worker_jobs);
+                    effects
                 }
-                Ok(false) => {
-                    fence.pending_signals.push((value, ticket));
-                    (Vec::new(), Some((dev, value, ticket)))
+                Ok(None) => effects,
+                Err(err) => return com_err(&err),
+            }
+        } else if let Some(dev) = gpu_dev {
+            match collect_incomplete_wait_tickets(dev.as_ref(), last_ticket, &pending_waits) {
+                Ok(tickets) if !tickets.is_empty() => {
+                    if let Some(fence) = tables.fences.get_mut(&fence_handle) {
+                        fence.pending_signals.push(PendingFenceSignal {
+                            value,
+                            tickets: tickets.clone(),
+                        });
+                    }
+                    FenceAdvanceEffects {
+                        advanced_any: false,
+                        ready_events: Vec::new(),
+                        worker_jobs: vec![(fence_handle, dev, value, tickets)],
+                    }
                 }
+                Ok(_) => advance_fence_and_cascade(&mut tables, fence_handle, value),
                 Err(err) => return com_err(&D3D12XError::from(err)),
             }
         } else {
-            fence.advance_completed_value(value);
-            (drain_satisfied_events(fence), None)
+            advance_fence_and_cascade(&mut tables, fence_handle, value)
         }
     };
 
-    inner.notify_fences();
-    signal_events(inner, &ready_events);
-    if let Some((gpu_dev, sig_val, ticket)) = waiter_job {
-        inner.enqueue_gpu_fence_signal(fence_handle, gpu_dev, sig_val, ticket);
-    }
+    dispatch_fence_effects(inner, effects);
     com_ok(HRESULT_S_OK)
 }
 
@@ -161,17 +234,21 @@ fn queue_wait(inner: &D3D12XInner, handle: u64, args: &[u64]) -> ComCallOutcome 
     let Some(fence) = tables.fences.get(&fence_handle) else {
         return com_ok(HRESULT_E_INVALIDARG);
     };
-    let wait_ticket = (fence.completed_value() < value)
-        .then(|| {
-            fence
-                .pending_signals
-                .iter()
-                .find(|&&(val, _)| val >= value)
-                .map(|&(_, ticket)| ticket)
-        })
-        .flatten();
-    if let (Some(ticket), Some(queue)) = (wait_ticket, tables.command_queues.get_mut(&handle)) {
-        queue.pending_waits.push(ticket);
+    if fence.completed_value() < value {
+        let wait_tickets = fence
+            .pending_signals
+            .iter()
+            .find(|sig| sig.value >= value)
+            .map(|sig| sig.tickets.clone());
+        if let Some(queue) = tables.command_queues.get_mut(&handle) {
+            if let Some(tickets) = wait_tickets {
+                let merged =
+                    dedup_tickets_by_role(queue.pending_waits.iter().copied().chain(tickets));
+                queue.pending_waits = merged;
+            } else {
+                queue.pending_fence_waits.push((fence_handle, value));
+            }
+        }
     }
     com_ok(HRESULT_S_OK)
 }

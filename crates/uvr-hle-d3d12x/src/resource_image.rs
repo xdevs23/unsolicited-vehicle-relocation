@@ -154,11 +154,10 @@ pub(crate) fn images_can_alias_with_dsv(
 }
 
 #[must_use]
-pub(crate) fn map_memory_role(heap_props: &D3D12HeapProperties, is_uma_backed: bool) -> MemoryRole {
+pub(crate) const fn map_memory_role(heap_props: &D3D12HeapProperties) -> MemoryRole {
     match heap_props.heap_type {
         D3D12_HEAP_TYPE_UPLOAD => MemoryRole::Upload,
         D3D12_HEAP_TYPE_READBACK => MemoryRole::Readback,
-        _ if is_uma_backed => MemoryRole::Upload,
         _ => MemoryRole::GpuOnly,
     }
 }
@@ -181,7 +180,7 @@ pub(crate) fn find_and_retain_aliased_buffer(
                 && r.gpu_va == gpu_va
                 && r.byte_size == byte_size
                 && r.desc.dimension == D3D12_RESOURCE_DIMENSION_BUFFER
-                && map_memory_role(&r.heap_props, r.is_uma_backed) == role)
+                && map_memory_role(&r.heap_props) == role)
                 .then_some((res_h, r.gpu_buffer?))
         })
         .min_by_key(|&(res_h, _)| res_h)
@@ -260,7 +259,7 @@ pub(crate) fn sibling_image_usage_flags(
 
 #[must_use]
 pub(crate) fn release_buffer_ref(dev: &mut DeviceState, buf: BufferHandle) -> bool {
-    match dev.buffer_refcounts.entry(buf) {
+    let last = match dev.buffer_refcounts.entry(buf) {
         Entry::Occupied(mut entry) => {
             if *entry.get() <= 1 {
                 entry.remove() <= 1
@@ -270,7 +269,11 @@ pub(crate) fn release_buffer_ref(dev: &mut DeviceState, buf: BufferHandle) -> bo
             }
         }
         Entry::Vacant(_) => true,
+    };
+    if last {
+        drop(dev.buffer_sync.remove(&buf));
     }
+    last
 }
 
 #[must_use]
@@ -343,7 +346,6 @@ pub(crate) fn create_backing_gpu_buffer(
     gpu_device: Option<&Arc<dyn GraphicsDevice>>,
     byte_size: u64,
     heap_props: &D3D12HeapProperties,
-    is_uma_backed: bool,
 ) -> BackingCreateOutcome<BufferHandle> {
     let Some(dev) = gpu_device else {
         return BackingCreateOutcome::TransientFailure;
@@ -360,7 +362,7 @@ pub(crate) fn create_backing_gpu_buffer(
             | BufferUsageFlags::VERTEX
             | BufferUsageFlags::INDEX
             | BufferUsageFlags::INDIRECT,
-        role: map_memory_role(heap_props, is_uma_backed),
+        role: map_memory_role(heap_props),
     };
     match dev.create_buffer(&buf_desc) {
         Ok(bh) => BackingCreateOutcome::Created(bh),

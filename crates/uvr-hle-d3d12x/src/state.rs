@@ -21,9 +21,9 @@ use crate::error::D3D12XError;
 use crate::guids::Guid;
 use crate::pso_record::ShaderBytecodeStore;
 pub use crate::state_aux::{
-    BlobState, CommandSignatureState, DeserializerState, FenceState, PipelineState, QueryHeapState,
-    ResourceBackingFlags, RootSignatureState, TableScanLimit, VersionedDeserializerState,
-    alloc_guest_arena,
+    BlobState, BufferSyncState, CommandSignatureState, DeferredFenceSignal, DeserializerState,
+    FenceState, PendingFenceSignal, PipelineState, QueryHeapState, ResourceBackingFlags,
+    RootSignatureState, TableScanLimit, VersionedDeserializerState, alloc_guest_arena,
 };
 pub use crate::state_inner::D3D12XInner;
 pub use crate::state_ops::{
@@ -113,6 +113,7 @@ pub struct DeviceState {
     pub present_count: u64,
     pub uma_staging_slots: Vec<UmaStagingSlot>,
     pub buffer_refcounts: HashMap<BufferHandle, usize>,
+    pub buffer_sync: HashMap<BufferHandle, BufferSyncState>,
     pub image_refcounts: HashMap<ImageHandle, usize>,
     pub image_sync: HashMap<ImageHandle, ImageSyncState>,
 }
@@ -170,6 +171,7 @@ impl DeviceState {
             present_count: 0,
             uma_staging_slots: Vec::new(),
             buffer_refcounts: HashMap::new(),
+            buffer_sync: HashMap::new(),
             image_refcounts: HashMap::new(),
             image_sync: HashMap::new(),
         }
@@ -249,6 +251,7 @@ pub struct CommandQueueState {
     pub desc: D3D12CommandQueueDesc,
     pub last_ticket: Option<SubmissionTicket>,
     pub pending_waits: Vec<SubmissionTicket>,
+    pub pending_fence_waits: Vec<(u64, u64)>,
 }
 
 pub struct CommandAllocatorState {

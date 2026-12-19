@@ -71,6 +71,7 @@ fn decode_gfx10_buffer_descriptor_honors_oob_select_resource_level_and_add_tid()
             resource_handle: 42,
             offset: 256,
             size: 3840,
+            is_uav: false,
         }))
     );
     let oob3 = encode_vsharp_bytes(va, 64, 512, base_w3 | (3u32 << 28));

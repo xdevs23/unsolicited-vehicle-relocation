@@ -23,6 +23,7 @@ const KIND_RAW_UMA_BUFFER: u32 = 2;
 const KIND_IMAGE_SRV: u32 = 3;
 const KIND_IMAGE_UAV: u32 = 4;
 const KIND_NULL: u32 = 5;
+const KIND_BUFFER_UAV: u32 = 6;
 const KIND_IMAGE_SRV_VIEW: u32 = 7;
 const KIND_IMAGE_UAV_VIEW: u32 = 8;
 const MIN_GFX10_BUFFER_VA: u64 = 0x1_0000;
@@ -90,7 +91,11 @@ impl TaggedGuestDescriptor {
                 resource_handle,
                 offset,
                 size,
-            }) => Self::new(KIND_BUFFER, resource_handle, offset, size),
+                is_uav,
+            }) => {
+                let kind = if is_uav { KIND_BUFFER_UAV } else { KIND_BUFFER };
+                Self::new(kind, resource_handle, offset, size)
+            }
             Some(CbvSrvUavDescriptor::RawUmaBuffer { gpu_va, size }) => {
                 Self::new(KIND_RAW_UMA_BUFFER, gpu_va, size, 0)
             }
@@ -139,11 +144,14 @@ impl TaggedGuestDescriptor {
             return None;
         }
         match self.kind {
-            KIND_BUFFER => Some(DescriptorSlotState::Valid(CbvSrvUavDescriptor::Buffer {
-                resource_handle: self.field0,
-                offset: self.field1,
-                size: self.field2,
-            })),
+            KIND_BUFFER | KIND_BUFFER_UAV => {
+                Some(DescriptorSlotState::Valid(CbvSrvUavDescriptor::Buffer {
+                    resource_handle: self.field0,
+                    offset: self.field1,
+                    size: self.field2,
+                    is_uav: self.kind == KIND_BUFFER_UAV,
+                }))
+            }
             KIND_RAW_UMA_BUFFER => Some(DescriptorSlotState::Valid(
                 CbvSrvUavDescriptor::RawUmaBuffer {
                     gpu_va: self.field0,
@@ -199,6 +207,7 @@ fn decode_gfx10_buffer_descriptor(
             resource_handle: target.resource_handle,
             offset: target.offset,
             size,
+            is_uav: false,
         }));
     }
     if w2 == 0 {
@@ -224,6 +233,7 @@ fn decode_gfx10_buffer_descriptor(
             resource_handle: target.resource_handle,
             offset: target.offset,
             size: byte_size,
+            is_uav: false,
         },
         None => CbvSrvUavDescriptor::RawUmaBuffer {
             gpu_va,

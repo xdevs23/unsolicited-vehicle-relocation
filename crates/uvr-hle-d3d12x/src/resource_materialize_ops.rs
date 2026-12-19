@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 
+use crate::descriptor_table_cache::DescriptorTableCache;
 use crate::error::D3D12XError;
-use crate::queue_ops_descriptors::collect_table_descriptors;
 use crate::resource_image_upgrade::resource_needs_image_upgrade;
 use crate::resource_materialize::{ensure_resource_backing_gpu, mark_resource_attachment_usage};
 use crate::state::{
@@ -14,6 +14,7 @@ fn collect_root_binding_resources(
     dev_handle: u64,
     bindings: RootBindingView<'_>,
     live_guest_mem: bool,
+    desc_cache: &mut DescriptorTableCache,
     out: &mut Vec<u64>,
 ) {
     for view in bindings.root_views {
@@ -31,13 +32,9 @@ fn collect_root_binding_resources(
         TableScanLimit::Unbounded => None,
     };
     for &(_, base_gpu_handle) in bindings.root_tables {
-        for (_, desc) in collect_table_descriptors(
-            tables,
-            dev_handle,
-            base_gpu_handle,
-            live_guest_mem,
-            slot_limit,
-        ) {
+        let descriptors =
+            desc_cache.get_or_scan(tables, base_gpu_handle, live_guest_mem, slot_limit);
+        for &(_, desc) in descriptors.as_ref() {
             match desc {
                 CbvSrvUavDescriptor::Buffer {
                     resource_handle, ..
@@ -58,6 +55,7 @@ fn collect_unmaterialized_ops_resources(
     live_guest_mem: bool,
 ) -> Vec<u64> {
     let mut handles = Vec::new();
+    let mut desc_cache = DescriptorTableCache::new(tables, dev_handle);
     for op in recorded_ops {
         match op {
             RecordedCmdOp::CopyBufferRegion {
@@ -118,6 +116,7 @@ fn collect_unmaterialized_ops_resources(
                     dev_handle,
                     state.root_bindings(),
                     live_guest_mem,
+                    &mut desc_cache,
                     &mut handles,
                 );
             }
@@ -127,6 +126,7 @@ fn collect_unmaterialized_ops_resources(
                     dev_handle,
                     state.root_bindings(),
                     live_guest_mem,
+                    &mut desc_cache,
                     &mut handles,
                 );
             }

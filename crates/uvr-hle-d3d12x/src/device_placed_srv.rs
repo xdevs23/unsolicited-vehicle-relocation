@@ -70,6 +70,7 @@ fn handle_buffer_placed_srv(
             resource_handle,
             offset: base_offset.saturating_add(srv_offset),
             size: srv_size,
+            is_uav: false,
         })
     } else if srv_size > 0 {
         placed_srv

@@ -6,7 +6,8 @@ use uvr_gfx_core::{
     RenderingPassOp, ScissorOp, VertexBufferBind, ViewportOp,
 };
 
-use crate::queue_ops_descriptors::build_descriptor_writes;
+use crate::descriptor_table_cache::DescriptorTableCache;
+use crate::queue_ops_descriptors::{DescriptorWriteInputs, build_descriptor_writes};
 use crate::state::{
     BoundRootView, BoundVertexBuffer, BufferSource, ObjectTables, RecordedDispatchState,
     RecordedDrawState,
@@ -119,6 +120,7 @@ struct RootBindingInputs<'a> {
 
 fn build_root_descriptor_writes(
     ctx: DrawTranslateCtx<'_>,
+    desc_cache: &mut DescriptorTableCache,
     inputs: &RootBindingInputs<'_>,
 ) -> Vec<DescriptorBindingWrite> {
     let (resource_slot_limit, sampler_slot_limit) =
@@ -133,12 +135,15 @@ fn build_root_descriptor_writes(
             });
     build_descriptor_writes(
         ctx,
-        inputs.root_views,
-        inputs.root_tables,
-        inputs.root_signature,
-        inputs.bound_sampler_heap,
-        resource_slot_limit,
-        sampler_slot_limit,
+        desc_cache,
+        &DescriptorWriteInputs {
+            root_views: inputs.root_views,
+            root_tables: inputs.root_tables,
+            root_signature: inputs.root_signature,
+            bound_sampler_heap: inputs.bound_sampler_heap,
+            resource_slot_limit,
+            sampler_slot_limit,
+        },
     )
 }
 
@@ -248,6 +253,7 @@ fn build_rendering_pass(
 
 pub(crate) fn emit_draw_ops(
     ctx: DrawTranslateCtx<'_>,
+    desc_cache: &mut DescriptorTableCache,
     op_index: usize,
     state: &RecordedDrawState,
     draw_cmd: RecordedGpuOp,
@@ -274,7 +280,7 @@ pub(crate) fn emit_draw_ops(
         root_signature: state.root_signature,
         bound_sampler_heap: state.bound_sampler_heap,
     };
-    let writes = build_root_descriptor_writes(ctx, &root_inputs);
+    let writes = build_root_descriptor_writes(ctx, desc_cache, &root_inputs);
     let can_continue = active_pass.as_ref() == Some(&pass)
         && !descriptors_overlap_pass_attachments(&pass, &writes);
     if !can_continue {
@@ -330,6 +336,7 @@ pub(crate) fn emit_draw_ops(
 
 pub(crate) fn emit_dispatch_ops(
     ctx: DrawTranslateCtx<'_>,
+    desc_cache: &mut DescriptorTableCache,
     state: &RecordedDispatchState,
     gpu_ops: &mut Vec<RecordedGpuOp>,
 ) -> bool {
@@ -364,7 +371,7 @@ pub(crate) fn emit_dispatch_ops(
         root_signature: state.root_signature,
         bound_sampler_heap: state.bound_sampler_heap,
     };
-    let writes = build_root_descriptor_writes(ctx, &root_inputs);
+    let writes = build_root_descriptor_writes(ctx, desc_cache, &root_inputs);
     emit_root_bindings_with_writes(&root_inputs, writes, gpu_ops);
     gpu_ops.push(RecordedGpuOp::Dispatch(DispatchOp {
         group_x,

@@ -17,7 +17,7 @@ enum GpuCompletionAction {
 
 struct GpuCompletionJob {
     gpu_dev: Arc<dyn GraphicsDevice>,
-    ticket: SubmissionTicket,
+    tickets: Vec<SubmissionTicket>,
     action: GpuCompletionAction,
 }
 
@@ -52,13 +52,13 @@ impl GpuFenceCompletionWorker {
         fence_handle: u64,
         gpu_dev: Arc<dyn GraphicsDevice>,
         sig_val: u64,
-        ticket: SubmissionTicket,
+        tickets: Vec<SubmissionTicket>,
     ) {
         self.enqueue_job(
             inner,
             GpuCompletionJob {
                 gpu_dev,
-                ticket,
+                tickets,
                 action: GpuCompletionAction::SignalFence {
                     fence_handle,
                     sig_val,
@@ -78,7 +78,7 @@ impl GpuFenceCompletionWorker {
             inner,
             GpuCompletionJob {
                 gpu_dev,
-                ticket,
+                tickets: vec![ticket],
                 action: GpuCompletionAction::WriteValues(writes),
             },
         );
@@ -87,7 +87,7 @@ impl GpuFenceCompletionWorker {
     fn enqueue_job(&self, inner: &Arc<D3D12XInner>, job: GpuCompletionJob) {
         if let Some(fallback) = self.try_enqueue(inner, job) {
             let completed =
-                wait_for_gpu_ticket(&fallback.gpu_dev, fallback.ticket, &fallback.action);
+                wait_for_gpu_tickets(&fallback.gpu_dev, &fallback.tickets, &fallback.action);
             apply_gpu_completion(inner, fallback.action, completed);
         }
     }
@@ -165,28 +165,30 @@ fn log_ticket_wait_failure(action: &GpuCompletionAction, phase: &str, err: &GfxE
     }
 }
 
-fn wait_for_gpu_ticket(
+fn wait_for_gpu_tickets(
     gpu_dev: &Arc<dyn GraphicsDevice>,
-    ticket: SubmissionTicket,
+    tickets: &[SubmissionTicket],
     action: &GpuCompletionAction,
 ) -> bool {
-    match gpu_dev.is_ticket_completed(ticket) {
-        Ok(true) => true,
-        Ok(false) => match gpu_dev.wait_ticket(ticket) {
-            Ok(()) => true,
-            Err(err) => {
-                log_ticket_wait_failure(action, "wait", &err);
-                false
+    for &ticket in tickets {
+        match gpu_dev.is_ticket_completed(ticket) {
+            Ok(true) => {}
+            Ok(false) => {
+                if let Err(err) = gpu_dev.wait_ticket(ticket) {
+                    log_ticket_wait_failure(action, "wait", &err);
+                    return false;
+                }
             }
-        },
-        Err(err) => {
-            log_ticket_wait_failure(action, "status check", &err);
-            false
+            Err(err) => {
+                log_ticket_wait_failure(action, "status check", &err);
+                return false;
+            }
         }
     }
+    true
 }
 
-fn apply_gpu_completion(inner: &D3D12XInner, action: GpuCompletionAction, completed: bool) {
+fn apply_gpu_completion(inner: &Arc<D3D12XInner>, action: GpuCompletionAction, completed: bool) {
     match action {
         GpuCompletionAction::SignalFence {
             fence_handle,
@@ -229,7 +231,7 @@ fn fence_worker_loop(
             }
         };
 
-        let completed = wait_for_gpu_ticket(&job.gpu_dev, job.ticket, &job.action);
+        let completed = wait_for_gpu_tickets(&job.gpu_dev, &job.tickets, &job.action);
         if queue.0.lock().is_ok_and(|state| state.shutdown) {
             return;
         }

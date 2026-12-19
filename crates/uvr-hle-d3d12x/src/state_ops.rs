@@ -89,6 +89,7 @@ pub enum CbvSrvUavDescriptor {
         resource_handle: u64,
         offset: u64,
         size: u64,
+        is_uav: bool,
     },
     RawUmaBuffer {
         gpu_va: u64,
