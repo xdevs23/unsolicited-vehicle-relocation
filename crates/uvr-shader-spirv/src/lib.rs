@@ -13,6 +13,7 @@ mod emit_cfg;
 mod emit_image;
 mod emit_image_query;
 mod emit_image_rw;
+mod emit_image_sample;
 mod emit_io;
 mod emit_mem;
 mod emit_mem_typed;
@@ -22,7 +23,10 @@ mod emit_subgroup_w64;
 mod policy;
 mod policy_scan;
 mod policy_scan_image;
+mod policy_wave;
 mod resources;
+mod resources_caps;
+mod resources_images;
 mod resources_io;
 mod types;
 
@@ -46,6 +50,8 @@ mod tests_image_msaa;
 mod tests_image_query;
 #[cfg(test)]
 mod tests_image_validation;
+#[cfg(test)]
+mod tests_sampler_heap;
 #[cfg(test)]
 mod tests_spirv_audit;
 #[cfg(test)]

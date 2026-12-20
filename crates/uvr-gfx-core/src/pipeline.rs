@@ -10,6 +10,7 @@ use crate::pipeline_enums::{
     BlendFactor, BlendOp, CompareOp, CullMode, FillMode, LogicOp, PixelFormat, PrimitiveTopology,
     StencilOp,
 };
+use crate::root_layout::RootArgumentLayout;
 
 bitflags! {
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -272,6 +273,7 @@ pub struct PipelineStateDescriptor {
     pub stages: PipelineStageMask,
     pub stage_digests: Vec<(ShaderStage, ContentDigest)>,
     pub root_signature_digest: Option<ContentDigest>,
+    pub root_argument_layout: Option<RootArgumentLayout>,
     pub color_formats: Vec<PixelFormat>,
     pub depth_format: PixelFormat,
     pub sample_count: u32,
@@ -417,6 +419,7 @@ mod tests {
             stages: PipelineStageMask::VERTEX | PipelineStageMask::FRAGMENT,
             stage_digests: Vec::new(),
             root_signature_digest: None,
+            root_argument_layout: None,
             color_formats: vec![PixelFormat::Rgba8Unorm],
             depth_format: PixelFormat::Unknown,
             sample_count: 1,

@@ -258,6 +258,7 @@ pub(super) fn make_job(
         stages: PipelineStageMask::empty(),
         stage_digests: stages.iter().map(|(s, d, _)| (*s, *d)).collect(),
         root_signature_digest: None,
+        root_argument_layout: None,
         color_formats: defaults.color_formats,
         depth_format: defaults.depth_format,
         sample_count: defaults.sample_count,

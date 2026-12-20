@@ -2,7 +2,7 @@
 
 use uvr_shader_core::{
     BindingCount, ContainerErrorKind, InterpolationMode, ResourceBinding, ResourceKind,
-    ShaderError, ShaderStage, VertexInputSemantic, WaveSize,
+    SAMPLER_HEAP_DESCRIPTOR_SET, ShaderError, ShaderStage, VertexInputSemantic, WaveSize,
 };
 
 use crate::io::{invalid, parse_binding_count, read_u32, read_usize_u32};
@@ -47,6 +47,7 @@ const fn descriptor_set_for_kind(kind: ResourceKind) -> u32 {
         ResourceKind::SampledTexture => 1,
         ResourceKind::Sampler | ResourceKind::InlineSampler(_) => 2,
         ResourceKind::StorageTexture => 3,
+        ResourceKind::SamplerHeap => SAMPLER_HEAP_DESCRIPTOR_SET,
     }
 }
 

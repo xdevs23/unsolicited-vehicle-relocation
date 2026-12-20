@@ -26,6 +26,8 @@ mod tests_inline_samplers;
 #[cfg(test)]
 mod tests_mock;
 #[cfg(test)]
+mod tests_sampler_heap;
+#[cfg(test)]
 mod tests_slot_count;
 #[cfg(test)]
 mod tests_tier2;

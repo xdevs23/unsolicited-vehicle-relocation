@@ -74,7 +74,7 @@ fn cond_branch_evaluates_route_eq_before_overwriting_same_slot() {
         );
 
         let cfg = build_cfg_from_blocks(blocks);
-        let Ok(module) = lift_module(&test_container(bytes), &program, &cfg) else {
+        let Ok(module) = lift_module(&test_container(bytes), &program, &cfg, None) else {
             panic!("lifted module must succeed");
         };
         let insts = &module.blocks[1].instructions;
@@ -172,7 +172,7 @@ fn cond_branch_routing_true_and_false_arms_separately_on_same_slot() {
         );
 
         let cfg = build_cfg_from_blocks(blocks);
-        let Ok(module) = lift_module(&test_container(bytes), &program, &cfg) else {
+        let Ok(module) = lift_module(&test_container(bytes), &program, &cfg, None) else {
             panic!("lifted module must succeed");
         };
         let select_count = module.blocks[1]
@@ -338,7 +338,7 @@ fn split_selection_loop_header_moves_cond_route_writes_into_body_and_evaluates()
         assert_eq!(split_header.cfg_route_writes, Vec::new());
         assert_eq!(cfg.blocks[block_index(split_header.id)].id, split_header.id);
 
-        let Ok(module) = lift_module(&test_container(bytes), &program, &cfg) else {
+        let Ok(module) = lift_module(&test_container(bytes), &program, &cfg, None) else {
             panic!("split selection loop header CFG must lift");
         };
         let stores = eval_module(&module);
@@ -379,7 +379,7 @@ fn collapsed_cond_branch_with_merge_block_returns_invalid_branch_target() {
         endpgm_block(1, 2, 3),
     ];
     let cfg = build_cfg_from_blocks(blocks);
-    let err = lift_module(&test_container(bytes), &program, &cfg);
+    let err = lift_module(&test_container(bytes), &program, &cfg, None);
     assert!(matches!(
         err,
         Err(ShaderError::InvalidIr {

@@ -3,7 +3,8 @@
 use uvr_shader_core::{BinaryOp, BlockId, IrOp, IrType, ScalarType, SubgroupOp, ValueId};
 
 use crate::lift::LiftContext;
-use crate::lift_mem::{DsArgs, add_byte_stride};
+use crate::lift_ds::DsArgs;
+use crate::lift_mem::add_byte_stride;
 use crate::lift_vop_ext::emit_bin;
 use crate::ssa::RegKey;
 

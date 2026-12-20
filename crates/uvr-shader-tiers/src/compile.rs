@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use uvr_gfx_core::{
     CompiledShaderStage, DescriptorBindingKind, DescriptorBindingSpec, GfxError,
     ImageComponentType, ImageViewKind, InputElementSummary, PipelineErrorKind, PipelineLayoutDesc,
-    StageBytecodeRef,
+    RootArgumentLayout, StageBytecodeRef,
 };
 use uvr_shader_core::{
     BindingCount, IrModule, LoweringTarget, ResourceBinding, ResourceKind, ShaderStageTools,
@@ -22,6 +22,7 @@ pub struct LiftedStageEntry {
 pub struct CompiledStageEntry {
     pub stage: CompiledShaderStage,
     pub bindings: Vec<ResourceBinding>,
+    pub root_push_constant_bytes: u32,
     pub image_component_types: BTreeMap<(u32, u32), ImageComponentType>,
     pub image_view_kinds: BTreeMap<(u32, u32), ImageViewKind>,
     pub vertex_inputs: Vec<VertexInputSemantic>,
@@ -31,6 +32,7 @@ pub struct CompiledStageEntry {
 pub fn lift_stage(
     tools: &ShaderStageTools,
     stage_ref: StageBytecodeRef<'_>,
+    root_layout: Option<&RootArgumentLayout>,
 ) -> Result<LiftedStageEntry, GfxError> {
     let mut decoded = None;
     let mut last_decode_err = None;
@@ -60,7 +62,7 @@ pub fn lift_stage(
         });
     };
 
-    let module = tools.lifter.lift(&container).map_err(|err| {
+    let module = tools.lifter.lift(&container, root_layout).map_err(|err| {
         eprintln!(
             "uvr-shader-tiers: lift failed stage={:?} digest={} err={err}",
             stage_ref.stage, stage_ref.digest
@@ -106,6 +108,16 @@ pub fn emit_stage(
         });
     }
 
+    let root_push_constant_bytes = module
+        .root_argument_layout
+        .total_push_constant_dwords()
+        .and_then(|dwords| dwords.checked_mul(4))
+        .ok_or(GfxError::PipelineFailed {
+            reason: PipelineErrorKind::ShaderCompilationFailed {
+                stage: stage_ref.stage,
+            },
+        })?;
+
     Ok(CompiledStageEntry {
         stage: CompiledShaderStage {
             stage: spv.stage,
@@ -115,6 +127,7 @@ pub fn emit_stage(
             require_full_subgroups: spv.require_full_subgroups,
         },
         bindings: module.bindings.clone(),
+        root_push_constant_bytes,
         image_component_types: spv.image_component_types,
         image_view_kinds: spv.image_view_kinds,
         vertex_inputs,
@@ -172,6 +185,7 @@ pub fn build_pipeline_layout_desc(
     let mut push_constant_bytes = 0u32;
 
     for entry in entries {
+        push_constant_bytes = push_constant_bytes.max(entry.root_push_constant_bytes);
         let stage_mask = entry.stage.stage.to_stage_mask();
         for binding in &entry.bindings {
             let kind = match binding.kind {
@@ -184,9 +198,9 @@ pub fn build_pipeline_layout_desc(
                 ResourceKind::StorageBuffer => DescriptorBindingKind::StorageBuffer,
                 ResourceKind::SampledTexture => DescriptorBindingKind::SampledTexture,
                 ResourceKind::StorageTexture => DescriptorBindingKind::StorageTexture,
-                ResourceKind::Sampler | ResourceKind::InlineSampler(_) => {
-                    DescriptorBindingKind::Sampler
-                }
+                ResourceKind::Sampler
+                | ResourceKind::InlineSampler(_)
+                | ResourceKind::SamplerHeap => DescriptorBindingKind::Sampler,
             };
             let count = match binding.count {
                 BindingCount::Fixed(n) => n.max(1),

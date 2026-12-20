@@ -3,7 +3,7 @@
 use uvr_registry_core::LayerStore;
 use uvr_shader_core::{
     BindingCount, DecodedContainer, IrModule, IrOp, IsaLifterSlot, RegisterContract,
-    ResourceBinding, ResourceKind, ShaderStage, WaveSize,
+    ResourceBinding, ResourceKind, SamplerRef, ShaderStage, WaveSize,
 };
 
 use crate::opcodes::{SOP1_OP_MOV_B32, SOP2_OP_ADD_U32, SOPP_OP_ENDPGM};
@@ -101,6 +101,7 @@ fn lift_fragment(words: &[u32]) -> IrModule {
             vertex_inputs: Vec::new(),
             fragment_attr_locations: Vec::new(),
         },
+        user_sgpr_layout: uvr_shader_core::UserSgprLayout::default(),
         content_digest: [12u8; 32],
     };
     let mut store = LayerStore::new();
@@ -108,7 +109,7 @@ fn lift_fragment(words: &[u32]) -> IrModule {
     let Ok(lifter) = store.one::<IsaLifterSlot>() else {
         panic!("gfx10 lifter must be registered");
     };
-    match lifter.lift(&container) {
+    match lifter.lift(&container, None) {
         Ok(module) => module,
         Err(err) => panic!("expected shader to lift cleanly, got {err}"),
     }
@@ -161,7 +162,7 @@ fn tracks_descriptor_table_texture_slot_without_table_buffer_binding() {
         i.op,
         IrOp::ImageSample {
             texture_binding: 1,
-            sampler_binding: 0,
+            sampler: SamplerRef::Binding(0),
             ..
         }
     )));
@@ -297,7 +298,7 @@ fn tracks_sampler_table_slots_with_16_byte_stride_while_resources_use_32_byte_st
         .filter_map(|i| match i.op {
             IrOp::ImageSample {
                 texture_binding,
-                sampler_binding,
+                sampler: SamplerRef::Binding(sampler_binding),
                 ..
             } => Some((texture_binding, sampler_binding)),
             _ => None,
@@ -357,7 +358,7 @@ fn tracks_merged_multi_sampler_s_load_dwordx8_and_dwordx16_sub_slots() {
         .filter_map(|i| match i.op {
             IrOp::ImageSample {
                 texture_binding,
-                sampler_binding,
+                sampler: SamplerRef::Binding(sampler_binding),
                 ..
             } => Some((texture_binding, sampler_binding)),
             _ => None,

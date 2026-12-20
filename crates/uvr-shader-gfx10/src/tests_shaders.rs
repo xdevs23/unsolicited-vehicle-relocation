@@ -4,7 +4,7 @@ use uvr_registry_core::LayerStore;
 use uvr_shader_core::{
     BinaryOp, BindingCount, BuiltInKind, DecodedContainer, ImageSampleLod, InterpolationMode, IrOp,
     IrType, IsaLifterSlot, MemoryScope, RegisterContract, ResourceBinding, ResourceKind,
-    ScalarType, ShaderStage, SubgroupOp, UnaryOp, WaveSize,
+    SamplerRef, ScalarType, ShaderStage, SubgroupOp, UnaryOp, WaveSize,
 };
 
 use crate::register;
@@ -15,7 +15,7 @@ fn lift_with_registered(container: &DecodedContainer) -> uvr_shader_core::IrModu
     let Ok(lifter) = store.one::<IsaLifterSlot>() else {
         panic!("gfx10 lifter must be registered");
     };
-    match lifter.lift(container) {
+    match lifter.lift(container, None) {
         Ok(module) => module,
         Err(err) => panic!("expected GFX10.3 shader to lift cleanly, got {err}"),
     }
@@ -58,6 +58,7 @@ fn lifts_llvm_assembled_vertex_shader_with_smem_pos0_and_param0_exports() {
             BindingCount::Fixed(1),
         )],
         register_contract: plain_contract(8, 2, WaveSize::Wave32, [1, 1, 1]),
+        user_sgpr_layout: uvr_shader_core::UserSgprLayout::default(),
         content_digest: [0u8; 32],
     };
 
@@ -123,6 +124,7 @@ fn lifts_llvm_assembled_fragment_shader_with_vintrp_mimg_fmac_sin_mrt0_and_demot
             vertex_inputs: Vec::new(),
             fragment_attr_locations: Vec::new(),
         },
+        user_sgpr_layout: uvr_shader_core::UserSgprLayout::default(),
         content_digest: [1u8; 32],
     };
 
@@ -156,7 +158,7 @@ fn lifts_llvm_assembled_fragment_shader_with_vintrp_mimg_fmac_sin_mrt0_and_demot
         i.op,
         IrOp::ImageSample {
             texture_binding: 2,
-            sampler_binding: 1,
+            sampler: SamplerRef::Binding(1),
             lod: ImageSampleLod::Implicit,
             ..
         }
@@ -222,6 +224,7 @@ fn lifts_llvm_compute_shader_with_predicated_stores_loop_merge_ordering_and_unif
                 BindingCount::Fixed(1),
             )],
             register_contract: plain_contract(4, 1, wave_size, [64, 1, 1]),
+            user_sgpr_layout: uvr_shader_core::UserSgprLayout::default(),
             content_digest: [2u8; 32],
         };
 
@@ -315,6 +318,7 @@ fn lifts_clz_carry_mul24_and_64bit_scalar_pair_ops_in_wave32() {
         bytecode,
         bindings: Vec::new(),
         register_contract: plain_contract(10, 4, WaveSize::Wave32, [32, 1, 1]),
+        user_sgpr_layout: uvr_shader_core::UserSgprLayout::default(),
         content_digest: [3u8; 32],
     };
 
@@ -366,6 +370,7 @@ fn exp_vm_with_modified_exec_demotes_inactive_lanes_for_null_and_mrt0() {
         bytecode,
         bindings: Vec::new(),
         register_contract: plain_contract(4, 4, WaveSize::Wave32, [1, 1, 1]),
+        user_sgpr_layout: uvr_shader_core::UserSgprLayout::default(),
         content_digest: [digest; 32],
     };
 
@@ -462,6 +467,7 @@ fn remaps_fragment_vintrp_attr_through_fragment_attr_locations() {
             vertex_inputs: Vec::new(),
             fragment_attr_locations,
         },
+        user_sgpr_layout: uvr_shader_core::UserSgprLayout::default(),
         content_digest: [7u8; 32],
     };
 

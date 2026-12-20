@@ -2,7 +2,7 @@
 
 use uvr_shader_core::{
     ContainerErrorKind, DecodedContainer, InterpolationMode, RegisterContract, ResourceBinding,
-    ResourceKind, ShaderError, ShaderStage, WaveSize,
+    ResourceKind, ShaderError, ShaderStage, UserSgprLayout, WaveSize,
 };
 
 use crate::io::{XDAT_MAGIC, invalid, parse_binding_count, read_u16, read_u32};
@@ -273,6 +273,7 @@ pub fn decode_xdat(
             vertex_inputs: Vec::new(),
             fragment_attr_locations: Vec::new(),
         },
+        user_sgpr_layout: UserSgprLayout::default(),
         content_digest,
     })
 }

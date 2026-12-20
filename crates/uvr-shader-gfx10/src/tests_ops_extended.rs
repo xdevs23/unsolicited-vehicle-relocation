@@ -4,7 +4,8 @@ use uvr_registry_core::LayerStore;
 use uvr_shader_core::{
     AtomicOp, BinaryOp, BindingCount, ComparePredicate, DecodedContainer, ImageConstOffset,
     ImageDim, ImageOffset, ImageSampleLod, IrModule, IrOp, IrType, IsaLifterSlot, RegisterContract,
-    ResourceBinding, ResourceKind, ScalarType, ShaderError, ShaderStage, UnaryOp, WaveSize,
+    ResourceBinding, ResourceKind, SamplerRef, ScalarType, ShaderError, ShaderStage, UnaryOp,
+    WaveSize,
 };
 
 use crate::register;
@@ -29,6 +30,7 @@ fn try_lift_program(
             vertex_inputs: Vec::new(),
             fragment_attr_locations: Vec::new(),
         },
+        user_sgpr_layout: uvr_shader_core::UserSgprLayout::default(),
         content_digest: [0x22u8; 32],
     };
     let mut store = LayerStore::new();
@@ -36,7 +38,7 @@ fn try_lift_program(
     let Ok(lifter) = store.one::<IsaLifterSlot>() else {
         panic!("gfx10 lifter must be registered");
     };
-    lifter.lift(&container)
+    lifter.lift(&container, None)
 }
 
 fn lift_program(stage: ShaderStage, bytecode: &[u8], bindings: Vec<ResourceBinding>) -> IrModule {
@@ -134,7 +136,7 @@ fn lifts_mimg_gather4_sample_dref_grad_bias_and_const_offset_without_dropping_se
         i.op,
         IrOp::ImageGather {
             texture_binding: 0,
-            sampler_binding: 0,
+            sampler: SamplerRef::Binding(0),
             component: 1,
             dref: None,
             offset: ImageOffset::Const([1, -2]),
@@ -145,7 +147,7 @@ fn lifts_mimg_gather4_sample_dref_grad_bias_and_const_offset_without_dropping_se
         i.op,
         IrOp::ImageGather {
             texture_binding: 0,
-            sampler_binding: 0,
+            sampler: SamplerRef::Binding(0),
             component: 0,
             dref: None,
             offset: ImageOffset::None,

@@ -53,6 +53,7 @@ fn make_container(words: &[u32], declared_wave: WaveSize) -> DecodedContainer {
             vertex_inputs: Vec::new(),
             fragment_attr_locations: Vec::new(),
         },
+        user_sgpr_layout: uvr_shader_core::UserSgprLayout::default(),
         content_digest: [0x77u8; 32],
     }
 }
@@ -64,7 +65,7 @@ fn lift_via_registry(words: &[u32], declared_wave: WaveSize) -> Result<IrModule,
     let Ok(lifter) = store.one::<IsaLifterSlot>() else {
         panic!("gfx10 lifter must be registered");
     };
-    lifter.lift(&container)
+    lifter.lift(&container, None)
 }
 
 #[test]
@@ -214,7 +215,7 @@ fn readlane_rejects_out_of_bounds_const_lane_in_wave32_and_wave64() {
         Err(err) => panic!("cfg failed: {err}"),
     };
     assert_eq!(
-        lift_module(&container_32, &prog_32, &cfg_32),
+        lift_module(&container_32, &prog_32, &cfg_32, None),
         Err(ShaderError::UnsupportedInstruction {
             opcode: u32::from(VOP3_READLANE_B32),
             offset: 0,

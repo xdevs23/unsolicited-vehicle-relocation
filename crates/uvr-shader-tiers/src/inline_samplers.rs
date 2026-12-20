@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use uvr_gfx_core::{GfxError, InlineSamplerBinding, SamplerDesc};
-use uvr_shader_core::{BindingCount, IrModule, IrOp, ResourceBinding, ResourceKind};
+use uvr_shader_core::{BindingCount, IrModule, IrOp, ResourceBinding, ResourceKind, SamplerRef};
 
 pub const INLINE_SAMPLER_SET: u32 = 2;
 
@@ -68,10 +68,12 @@ fn rewrite_stage_inline_samplers(
         for inst in &mut block.instructions {
             match &mut inst.op {
                 IrOp::ImageSample {
-                    sampler_binding, ..
+                    sampler: SamplerRef::Binding(sampler_binding),
+                    ..
                 }
                 | IrOp::ImageGather {
-                    sampler_binding, ..
+                    sampler: SamplerRef::Binding(sampler_binding),
+                    ..
                 } => {
                     if let Some(&assigned_slot) = remap.get(sampler_binding) {
                         *sampler_binding = assigned_slot;

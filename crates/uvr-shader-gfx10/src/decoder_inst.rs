@@ -140,6 +140,7 @@ pub enum Gfx10InstKind {
         vaddrs: Vec<u8>,
         srsrc: u8,
         ssamp: u8,
+        r128: bool,
         unorm: bool,
         glc: bool,
         a16: bool,

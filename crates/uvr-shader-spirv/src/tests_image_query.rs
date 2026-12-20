@@ -38,6 +38,7 @@ fn build_dynamic_gather_module() -> IrModule {
             fixed_binding(1, 0, ResourceKind::SampledTexture),
             fixed_binding(2, 0, ResourceKind::Sampler),
         ],
+        root_argument_layout: uvr_shader_core::RootArgumentLayout::default(),
         blocks: vec![IrBlock {
             id: BlockId(0),
             instructions: vec![
@@ -89,7 +90,7 @@ fn build_dynamic_gather_module() -> IrModule {
                     vec4_t,
                     IrOp::ImageGather {
                         texture_binding: 0,
-                        sampler_binding: 0,
+                        sampler: uvr_shader_core::SamplerRef::Binding(0),
                         dim: ImageDim::D2,
                         coords: ValueId(7),
                         component: 1,
@@ -102,7 +103,7 @@ fn build_dynamic_gather_module() -> IrModule {
                     vec4_t,
                     IrOp::ImageGather {
                         texture_binding: 0,
-                        sampler_binding: 0,
+                        sampler: uvr_shader_core::SamplerRef::Binding(0),
                         dim: ImageDim::D2,
                         coords: ValueId(7),
                         component: 0,
@@ -148,6 +149,7 @@ fn emits_valid_spirv_for_image_query_size_on_sampled_1d_2d_3d_and_storage() {
             fixed_binding(1, 2, ResourceKind::SampledTexture),
             fixed_binding(3, 3, ResourceKind::StorageTexture),
         ],
+        root_argument_layout: uvr_shader_core::RootArgumentLayout::default(),
         blocks: vec![IrBlock {
             id: BlockId(0),
             instructions: vec![

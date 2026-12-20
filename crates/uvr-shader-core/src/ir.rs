@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 
 use crate::stage::{InterpolationMode, ResourceBinding, ShaderStage, WaveSize};
+use crate::user_data::RootArgumentLayout;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ValueId(pub u32);
@@ -213,6 +214,21 @@ pub enum ImageSampleLod {
     Grad { dx: ValueId, dy: ValueId },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum IndexUniformity {
+    DrawUniform,
+    NonUniform,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SamplerRef {
+    Binding(u32),
+    Heap {
+        index: ValueId,
+        uniformity: IndexUniformity,
+    },
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IrOp {
     Const {
@@ -305,7 +321,7 @@ pub enum IrOp {
     },
     ImageSample {
         texture_binding: u32,
-        sampler_binding: u32,
+        sampler: SamplerRef,
         dim: ImageDim,
         coords: ValueId,
         lod: ImageSampleLod,
@@ -314,7 +330,7 @@ pub enum IrOp {
     },
     ImageGather {
         texture_binding: u32,
-        sampler_binding: u32,
+        sampler: SamplerRef,
         dim: ImageDim,
         coords: ValueId,
         component: u32,
@@ -378,6 +394,10 @@ pub enum IrOp {
         value: ValueId,
         predicate: Option<ValueId>,
     },
+    LoadRootConstant {
+        parameter: u32,
+        dword: u32,
+    },
     LoadInput {
         location: u32,
         interpolation: InterpolationMode,
@@ -438,5 +458,6 @@ pub struct IrModule {
     pub workgroup_size: [u32; 3],
     pub entry_block: BlockId,
     pub bindings: Vec<ResourceBinding>,
+    pub root_argument_layout: RootArgumentLayout,
     pub blocks: Vec<IrBlock>,
 }

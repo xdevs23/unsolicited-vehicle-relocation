@@ -6,10 +6,9 @@ use uvr_shader_core::{
 
 use crate::decoder::Gfx10InstKind;
 use crate::lift::LiftContext;
+use crate::lift_ds::{DsArgs, lift_ds};
 use crate::lift_image::{MimgArgs, build_coord_and_sample};
-use crate::lift_mem::{
-    BufferArgs, DsArgs, FlatArgs, add_byte_stride, compute_buffer_offset, lift_ds, lift_flat,
-};
+use crate::lift_mem::{BufferArgs, FlatArgs, add_byte_stride, compute_buffer_offset, lift_flat};
 use crate::ssa::RegKey;
 
 const fn classify_buffer_atomic32(op: u8) -> Option<AtomicOp> {

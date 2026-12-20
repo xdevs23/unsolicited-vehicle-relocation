@@ -3,6 +3,7 @@
 
 mod console_container;
 mod dxbc;
+mod fssm_user_data;
 mod io;
 mod psv0;
 mod rts0;
@@ -14,6 +15,8 @@ mod tests;
 mod tests_console_container;
 #[cfg(test)]
 mod tests_console_container_errors;
+#[cfg(test)]
+mod tests_fssm_user_data;
 #[cfg(test)]
 mod tests_isg1;
 

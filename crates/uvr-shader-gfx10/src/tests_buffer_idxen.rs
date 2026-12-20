@@ -93,6 +93,7 @@ fn lift_vertex(words: &[u32], bindings: Vec<ResourceBinding>) -> IrModule {
             vertex_inputs: Vec::new(),
             fragment_attr_locations: Vec::new(),
         },
+        user_sgpr_layout: uvr_shader_core::UserSgprLayout::default(),
         content_digest: [13u8; 32],
     };
     let mut store = LayerStore::new();
@@ -100,7 +101,7 @@ fn lift_vertex(words: &[u32], bindings: Vec<ResourceBinding>) -> IrModule {
     let Ok(lifter) = store.one::<IsaLifterSlot>() else {
         panic!("gfx10 lifter must be registered");
     };
-    match lifter.lift(&container) {
+    match lifter.lift(&container, None) {
         Ok(module) => module,
         Err(err) => panic!("expected buffer idxen shader to lift cleanly, got {err}"),
     }

@@ -32,6 +32,7 @@ fn rejects_zero_dimension_workgroup_under_wave64_emulation() {
             workgroup_size: wg,
             entry_block: BlockId(0),
             bindings: Vec::new(),
+            root_argument_layout: uvr_shader_core::RootArgumentLayout::default(),
             blocks: vec![IrBlock {
                 id: BlockId(0),
                 instructions: vec![
@@ -67,6 +68,7 @@ fn rejects_divergent_dual_branch_under_wave64_emulation() {
         workgroup_size: [64, 1, 1],
         entry_block: BlockId(0),
         bindings: Vec::new(),
+        root_argument_layout: uvr_shader_core::RootArgumentLayout::default(),
         blocks: vec![
             IrBlock {
                 id: BlockId(0),
@@ -126,6 +128,7 @@ fn build_split_loop_header_module() -> IrModule {
         workgroup_size: [32, 1, 1],
         entry_block: BlockId(0),
         bindings: vec![ssbo_binding(0)],
+        root_argument_layout: uvr_shader_core::RootArgumentLayout::default(),
         blocks: vec![
             IrBlock {
                 id: BlockId(2),
@@ -237,6 +240,7 @@ fn widened_f16_rcp_uses_one_f32_and_f32_to_f16_quantizes() {
         workgroup_size: [32, 1, 1],
         entry_block: BlockId(0),
         bindings: vec![ssbo_binding(0)],
+        root_argument_layout: uvr_shader_core::RootArgumentLayout::default(),
         blocks: vec![IrBlock {
             id: BlockId(0),
             instructions: vec![
@@ -316,6 +320,7 @@ fn widened_u16_to_i16_bitcast_sign_extends_and_i16_to_u16_masks() {
         workgroup_size: [32, 1, 1],
         entry_block: BlockId(0),
         bindings: vec![ssbo_binding(0)],
+        root_argument_layout: uvr_shader_core::RootArgumentLayout::default(),
         blocks: vec![IrBlock {
             id: BlockId(0),
             instructions: vec![
@@ -363,6 +368,7 @@ fn rejects_device_execution_barrier_and_unsupported_stages() {
         workgroup_size: [32, 1, 1],
         entry_block: BlockId(0),
         bindings: Vec::new(),
+        root_argument_layout: uvr_shader_core::RootArgumentLayout::default(),
         blocks: vec![IrBlock {
             id: BlockId(0),
             instructions: vec![
@@ -396,6 +402,7 @@ fn rejects_device_execution_barrier_and_unsupported_stages() {
             workgroup_size: [32, 1, 1],
             entry_block: BlockId(0),
             bindings: Vec::new(),
+            root_argument_layout: uvr_shader_core::RootArgumentLayout::default(),
             blocks: vec![IrBlock {
                 id: BlockId(0),
                 instructions: vec![void_op(IrOp::Return)],
@@ -421,6 +428,7 @@ fn marks_readonly_ssbo_nonwritable_and_rejects_undefined_output_value() {
         workgroup_size: [32, 1, 1],
         entry_block: BlockId(0),
         bindings: vec![ssbo_binding(0), ssbo_binding(1)],
+        root_argument_layout: uvr_shader_core::RootArgumentLayout::default(),
         blocks: vec![IrBlock {
             id: BlockId(0),
             instructions: vec![
@@ -459,6 +467,7 @@ fn marks_readonly_ssbo_nonwritable_and_rejects_undefined_output_value() {
         workgroup_size: [1, 1, 1],
         entry_block: BlockId(0),
         bindings: Vec::new(),
+        root_argument_layout: uvr_shader_core::RootArgumentLayout::default(),
         blocks: vec![IrBlock {
             id: BlockId(0),
             instructions: vec![

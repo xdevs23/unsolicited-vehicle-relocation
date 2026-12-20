@@ -49,6 +49,7 @@ pub(super) fn test_container(bytecode: Vec<u8>) -> DecodedContainer {
             vertex_inputs: Vec::new(),
             fragment_attr_locations: Vec::new(),
         },
+        user_sgpr_layout: uvr_shader_core::UserSgprLayout::default(),
         content_digest: [0x33u8; 32],
     }
 }
@@ -190,7 +191,7 @@ fn cond_branch_routing_both_edges_to_different_targets_emits_select_without_tram
         );
 
         let cfg = build_cfg_from_blocks(blocks);
-        let Ok(module) = lift_module(&test_container(bytes), &program, &cfg) else {
+        let Ok(module) = lift_module(&test_container(bytes), &program, &cfg, None) else {
             panic!("lifted module must succeed");
         };
         assert!(
@@ -264,7 +265,7 @@ fn cond_branch_routing_single_edge_preserves_other_arm_route_via_select() {
         );
 
         let cfg = build_cfg_from_blocks(blocks);
-        let Ok(module) = lift_module(&test_container(bytes), &program, &cfg) else {
+        let Ok(module) = lift_module(&test_container(bytes), &program, &cfg, None) else {
             panic!("lifted module must succeed");
         };
         assert!(
@@ -318,7 +319,7 @@ fn cond_branch_collapsing_both_routed_edges_to_same_dest_emits_branch_with_selec
             }]
         ));
 
-        let Ok(module) = lift_module(&test_container(bytes), &program, &cfg) else {
+        let Ok(module) = lift_module(&test_container(bytes), &program, &cfg, None) else {
             panic!("irreducible two-entry loop must lift");
         };
         assert!(
@@ -416,7 +417,7 @@ fn multiple_routing_rounds_accumulate_writes_on_same_cond_branch_without_trampol
         );
 
         let cfg = build_cfg_from_blocks(blocks);
-        let Ok(module) = lift_module(&test_container(bytes), &program, &cfg) else {
+        let Ok(module) = lift_module(&test_container(bytes), &program, &cfg, None) else {
             panic!("multi-round routed CFG must lift");
         };
         assert!(matches!(

@@ -39,6 +39,7 @@ fn build_binding_zero_compute_module() -> IrModule {
             fixed_binding(2, 0, ResourceKind::Sampler),
             fixed_binding(3, 0, ResourceKind::StorageTexture),
         ],
+        root_argument_layout: uvr_shader_core::RootArgumentLayout::default(),
         blocks: vec![IrBlock {
             id: BlockId(0),
             instructions: vec![
@@ -64,7 +65,7 @@ fn build_binding_zero_compute_module() -> IrModule {
                     texel_ty,
                     IrOp::ImageSample {
                         texture_binding: 0,
-                        sampler_binding: 0,
+                        sampler: uvr_shader_core::SamplerRef::Binding(0),
                         dim: ImageDim::D2,
                         coords: ValueId(3),
                         lod: ImageSampleLod::Implicit,
@@ -154,6 +155,7 @@ fn emits_storage_only_image_load_and_store_on_same_binding_zero() {
         workgroup_size: [32, 1, 1],
         entry_block: BlockId(0),
         bindings: vec![fixed_binding(0, 0, ResourceKind::StorageTexture)],
+        root_argument_layout: uvr_shader_core::RootArgumentLayout::default(),
         blocks: vec![IrBlock {
             id: BlockId(0),
             instructions: vec![
@@ -227,7 +229,7 @@ fn gather_insts() -> Vec<uvr_shader_core::IrInst> {
             texel_ty,
             IrOp::ImageGather {
                 texture_binding: 0,
-                sampler_binding: 0,
+                sampler: uvr_shader_core::SamplerRef::Binding(0),
                 dim: ImageDim::D2,
                 coords: ValueId(4),
                 component: 1,
@@ -240,7 +242,7 @@ fn gather_insts() -> Vec<uvr_shader_core::IrInst> {
             texel_ty,
             IrOp::ImageGather {
                 texture_binding: 0,
-                sampler_binding: 0,
+                sampler: uvr_shader_core::SamplerRef::Binding(0),
                 dim: ImageDim::D2,
                 coords: ValueId(4),
                 component: 0,
@@ -327,6 +329,7 @@ fn build_gather_and_atomic_module() -> IrModule {
             fixed_binding(1, 0, ResourceKind::SampledTexture),
             fixed_binding(2, 0, ResourceKind::Sampler),
         ],
+        root_argument_layout: uvr_shader_core::RootArgumentLayout::default(),
         blocks: vec![IrBlock {
             id: BlockId(0),
             instructions,
@@ -366,6 +369,7 @@ fn emits_vertex_ubyte_unpack_convert_and_clamp_sequence() {
         workgroup_size: [1, 1, 1],
         entry_block: BlockId(0),
         bindings: vec![fixed_binding(0, 0, ResourceKind::StorageBuffer)],
+        root_argument_layout: uvr_shader_core::RootArgumentLayout::default(),
         blocks: vec![IrBlock {
             id: BlockId(0),
             instructions: vec![
@@ -464,6 +468,7 @@ fn emits_vec4_fragment_input_load_with_extract_for_vintrp_interface() {
         workgroup_size: [1, 1, 1],
         entry_block: BlockId(0),
         bindings: Vec::new(),
+        root_argument_layout: uvr_shader_core::RootArgumentLayout::default(),
         blocks: vec![IrBlock {
             id: BlockId(0),
             instructions: vec![

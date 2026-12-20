@@ -16,6 +16,7 @@ pub mod pipeline;
 pub mod pipeline_enums;
 pub mod pixel_format;
 pub mod presentation;
+pub mod root_layout;
 pub mod sampler;
 pub mod sync;
 
@@ -79,6 +80,9 @@ pub use presentation::{
     PresentSurfaceProvider, PresentSurfaceProviderConsumer, PresentSurfaceProviderConsumerSlot,
     PresentSurfaceProviderSlot, PresentTarget, SurfaceExtent, SurfaceFormatKind,
     SurfaceHandleOwner, SwapchainConfig, SwapchainInfo, WindowHandle,
+};
+pub use root_layout::{
+    RootArgumentKind, RootArgumentLayout, SAMPLER_HEAP_BINDING, SAMPLER_HEAP_DESCRIPTOR_SET,
 };
 pub use sampler::{SamplerAddressMode, SamplerBorderColor, SamplerDesc, SamplerFilter};
 pub use sync::{SubmissionTicket, TimelinePoint};

@@ -1,0 +1,133 @@
+// SPDX-License-Identifier: MIT
+
+use rspirv::dr::Builder;
+use spirv::Capability;
+use uvr_gfx_core::SubgroupOperationFlags;
+use uvr_shader_core::{ImageDim, IrModule, ResourceKind, ShaderStage};
+
+use crate::policy::LoweringPlan;
+
+fn emit_image_capabilities(builder: &mut Builder, module: &IrModule, plan: &LoweringPlan) {
+    let mut need_sampled_1d = plan
+        .usage
+        .sampled_textures
+        .values()
+        .any(|tex| tex.dim.is_1d());
+    let mut need_image_1d = plan
+        .usage
+        .storage_textures
+        .values()
+        .any(|tex| tex.dim.is_1d());
+    let mut need_image_ms_array = plan
+        .usage
+        .storage_textures
+        .values()
+        .any(|tex| tex.dim == ImageDim::D2MsaaArray);
+    for (&binding_idx, tex) in &plan.usage.loaded_textures {
+        if plan.usage.sampled_textures.contains_key(&binding_idx)
+            || plan.usage.storage_textures.contains_key(&binding_idx)
+        {
+            continue;
+        }
+        match crate::policy_scan::resolve_loaded_texture_binding(&module.bindings, binding_idx) {
+            Some(b) if b.kind == ResourceKind::SampledTexture => {
+                need_sampled_1d |= tex.dim.is_1d();
+            }
+            Some(_) => {
+                need_image_1d |= tex.dim.is_1d();
+                need_image_ms_array |= tex.dim == ImageDim::D2MsaaArray;
+            }
+            None => {}
+        }
+    }
+    if need_sampled_1d {
+        builder.capability(Capability::Sampled1D);
+    }
+    if need_image_1d {
+        builder.capability(Capability::Image1D);
+    }
+    if plan.use_storage_image_multisample() {
+        builder.capability(Capability::StorageImageMultisample);
+        if need_image_ms_array {
+            builder.capability(Capability::ImageMSArray);
+        }
+    }
+    if plan.usage.image_caps.dynamic_gather_offset {
+        builder.capability(Capability::ImageGatherExtended);
+    }
+    if plan.usage.image_caps.image_query {
+        builder.capability(Capability::ImageQuery);
+    }
+    if plan.use_formatless_storage_image() {
+        builder.capability(Capability::StorageImageReadWithoutFormat);
+        builder.capability(Capability::StorageImageWriteWithoutFormat);
+    }
+    if plan.usage.sampler_heap.is_used() || module.bindings.iter().any(|b| b.kind.is_sampler_heap())
+    {
+        builder.capability(Capability::RuntimeDescriptorArray);
+    }
+    if plan.usage.sampler_heap.is_used() {
+        builder.capability(Capability::SampledImageArrayDynamicIndexing);
+    }
+    if plan.usage.sampler_heap.is_non_uniform() {
+        builder.capability(Capability::ShaderNonUniform);
+        builder.capability(Capability::SampledImageArrayNonUniformIndexing);
+    }
+}
+
+pub fn emit_capabilities_and_extensions(
+    builder: &mut Builder,
+    module: &IrModule,
+    plan: &LoweringPlan,
+) {
+    builder.capability(Capability::Shader);
+    match module.stage {
+        ShaderStage::TessellationControl | ShaderStage::TessellationEvaluation => {
+            builder.capability(Capability::Tessellation);
+        }
+        ShaderStage::Geometry => {
+            builder.capability(Capability::Geometry);
+        }
+        ShaderStage::Task | ShaderStage::Mesh => {
+            builder.extension("SPV_EXT_mesh_shader");
+            builder.capability(Capability::MeshShadingEXT);
+        }
+        ShaderStage::Vertex | ShaderStage::Fragment | ShaderStage::Compute => {}
+    }
+
+    if plan.native_f16() {
+        builder.capability(Capability::Float16);
+    }
+    if plan.native_i16() {
+        builder.capability(Capability::Int16);
+    }
+    if plan.native_f64() {
+        builder.capability(Capability::Float64);
+    }
+    if plan.native_i64() {
+        builder.capability(Capability::Int64);
+    }
+    if plan.use_demote_ext() {
+        builder.extension("SPV_EXT_demote_to_helper_invocation");
+        builder.capability(Capability::DemoteToHelperInvocation);
+    }
+
+    let sg = plan.usage.subgroup_ops;
+    if sg.contains(SubgroupOperationFlags::BASIC) || plan.wave_lowering.is_emulate_wave64() {
+        builder.capability(Capability::GroupNonUniform);
+    }
+    if sg.contains(SubgroupOperationFlags::VOTE) {
+        builder.capability(Capability::GroupNonUniformVote);
+    }
+    if sg.contains(SubgroupOperationFlags::BALLOT) {
+        builder.capability(Capability::GroupNonUniformBallot);
+    }
+    if sg.contains(SubgroupOperationFlags::SHUFFLE) {
+        builder.capability(Capability::GroupNonUniformShuffle);
+    }
+    if sg.contains(SubgroupOperationFlags::QUAD) {
+        builder.capability(Capability::GroupNonUniformQuad);
+    }
+
+    emit_image_capabilities(builder, module, plan);
+}

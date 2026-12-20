@@ -229,6 +229,7 @@ fn decode_mimg(cursor: &mut WordCursor<'_>, w0: u32) -> Result<Gfx10InstKind, Sh
         vaddrs,
         srsrc: field_u8(w1, 16, 0x1F) * 4,
         ssamp: field_u8(w1, 21, 0x1F) * 4,
+        r128: ((w0 >> 15) & 1) != 0,
         unorm: ((w0 >> 12) & 1) != 0,
         glc: ((w0 >> 13) & 1) != 0,
         a16,

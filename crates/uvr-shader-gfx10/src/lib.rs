@@ -18,6 +18,8 @@ mod cfg_struct;
 mod decoder;
 mod decoder_inst;
 mod decoder_six;
+mod descriptor_flow;
+mod descriptor_flow_lattice;
 mod descriptor_track;
 mod inline_sampler;
 mod ir_dce;
@@ -26,6 +28,7 @@ mod lift_atomic;
 mod lift_bindings;
 mod lift_cfg;
 mod lift_dpp;
+mod lift_ds;
 mod lift_ds_permute;
 mod lift_eval;
 mod lift_exp;
@@ -45,10 +48,13 @@ mod lift_vop3p;
 mod lift_vop_ext;
 mod opcodes;
 mod operand;
+mod program_scan;
+mod root_user_data;
 mod ssa;
 mod ssa_fold;
 mod ssa_phi;
 mod ssa_rewrite;
+mod uniformity;
 mod vop_arity;
 mod wave_detect;
 
@@ -101,7 +107,13 @@ mod tests_ir_eval;
 #[cfg(test)]
 mod tests_ir_shrink;
 #[cfg(test)]
+mod tests_lift_bindings;
+#[cfg(test)]
 mod tests_ops_extended;
+#[cfg(test)]
+mod tests_sampler_heap;
+#[cfg(test)]
+mod tests_sampler_heap_edge;
 #[cfg(test)]
 mod tests_shaders;
 #[cfg(test)]
@@ -124,12 +136,18 @@ mod tests_wave_eval;
 mod tests_world_audit;
 
 use uvr_registry_core::LayerStore;
-use uvr_shader_core::{DecodedContainer, IrModule, IsaLifter, IsaLifterSlot, ShaderError};
+use uvr_shader_core::{
+    DecodedContainer, IrModule, IsaLifter, IsaLifterSlot, RootArgumentLayout, ShaderError,
+};
 
 struct Gfx10IsaLifter;
 
 impl IsaLifter for Gfx10IsaLifter {
-    fn lift(&self, container: &DecodedContainer) -> Result<IrModule, ShaderError> {
+    fn lift(
+        &self,
+        container: &DecodedContainer,
+        root_layout: Option<&RootArgumentLayout>,
+    ) -> Result<IrModule, ShaderError> {
         let mut program =
             decoder::decode_program(&container.bytecode, container.register_contract.wave_size)?;
         program.wave_size = wave_detect::detect_effective_wave_size(
@@ -137,7 +155,7 @@ impl IsaLifter for Gfx10IsaLifter {
             container.register_contract.wave_size,
         );
         let cfg = cfg::build_cfg(&program)?;
-        lift::lift_module(container, &program, &cfg)
+        lift::lift_module(container, &program, &cfg, root_layout)
     }
 }
 

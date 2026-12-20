@@ -338,6 +338,7 @@ pub(crate) fn build_pipeline_descriptor(
         stages,
         stage_digests,
         root_signature_digest,
+        root_argument_layout: None,
         color_formats: parsed.color_formats,
         depth_format: parsed.depth_format,
         sample_count: parsed.sample_count,

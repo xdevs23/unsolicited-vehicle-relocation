@@ -55,12 +55,18 @@ pub enum ResourceKind {
     StorageBuffer,
     Sampler,
     InlineSampler(SamplerDesc),
+    SamplerHeap,
 }
 
 impl ResourceKind {
     #[must_use]
     pub const fn is_sampler(self) -> bool {
         matches!(self, Self::Sampler | Self::InlineSampler(_))
+    }
+
+    #[must_use]
+    pub const fn is_sampler_heap(self) -> bool {
+        matches!(self, Self::SamplerHeap)
     }
 
     #[must_use]

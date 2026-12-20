@@ -1,0 +1,47 @@
+// SPDX-License-Identifier: MIT
+
+pub use uvr_gfx_core::{
+    RootArgumentKind, RootArgumentLayout, SAMPLER_HEAP_BINDING, SAMPLER_HEAP_DESCRIPTOR_SET,
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum UserSgprContent {
+    RootConstants {
+        parameter: u32,
+        dword_offset: u32,
+        count_dwords: u32,
+    },
+    DescriptorTable {
+        parameter: u32,
+    },
+    RootDescriptor {
+        parameter: u32,
+    },
+    ResourceHeapBase,
+    SamplerHeapBase,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct UserSgprSlot {
+    pub first_sgpr: u8,
+    pub content: UserSgprContent,
+}
+
+impl UserSgprSlot {
+    #[must_use]
+    pub const fn sgpr_count(&self) -> u32 {
+        match self.content {
+            UserSgprContent::RootConstants { count_dwords, .. } => count_dwords,
+            UserSgprContent::RootDescriptor { .. } => 2,
+            UserSgprContent::DescriptorTable { .. }
+            | UserSgprContent::ResourceHeapBase
+            | UserSgprContent::SamplerHeapBase => 1,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct UserSgprLayout {
+    pub slots: Vec<UserSgprSlot>,
+    pub spilled_slots: Vec<UserSgprSlot>,
+}

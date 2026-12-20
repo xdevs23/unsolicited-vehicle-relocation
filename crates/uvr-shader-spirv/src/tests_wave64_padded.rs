@@ -40,6 +40,7 @@ fn compute_wave64(
         workgroup_size,
         entry_block: BlockId(0),
         bindings,
+        root_argument_layout: uvr_shader_core::RootArgumentLayout::default(),
         blocks,
     }
 }

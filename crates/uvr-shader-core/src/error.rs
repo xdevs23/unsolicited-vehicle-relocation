@@ -41,6 +41,14 @@ pub enum IrErrorKind {
         min_supported: u32,
         max_supported: u32,
     },
+    ConflictingDescriptorSource,
+    InvalidRootConstantParameter {
+        parameter: u32,
+    },
+    InvalidSamplerHeapOffset {
+        offset: i32,
+    },
+    ScalarReadOfDescriptorHandle,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -51,7 +59,10 @@ pub enum EmissionErrorKind {
     UnsupportedWaveLowering,
     UnsupportedPrecision,
     UnsupportedStage,
+    UnsupportedSamplerHeapIndexing,
     InvalidBindingIndex { binding_index: u32 },
+    InvalidRootConstantBinding { parameter: u32, dword: u32 },
+    ConflictingRootConstantBindings,
     InvalidOperandCount,
     InvalidBlockStructure,
     BuilderFailed,
@@ -172,6 +183,26 @@ fn fmt_ir_error(f: &mut fmt::Formatter<'_>, block: BlockId, reason: IrErrorKind)
                 block.0
             )
         }
+        IrErrorKind::ConflictingDescriptorSource => {
+            write!(f, "conflicting descriptor source in block {}", block.0)
+        }
+        IrErrorKind::InvalidRootConstantParameter { parameter } => {
+            write!(
+                f,
+                "invalid root constant parameter {parameter} in block {}",
+                block.0
+            )
+        }
+        IrErrorKind::InvalidSamplerHeapOffset { offset } => {
+            write!(
+                f,
+                "unaligned sampler heap offset {offset} in block {}",
+                block.0
+            )
+        }
+        IrErrorKind::ScalarReadOfDescriptorHandle => {
+            write!(f, "scalar read of descriptor handle in block {}", block.0)
+        }
     }
 }
 
@@ -211,10 +242,28 @@ fn fmt_emission_error(
         EmissionErrorKind::UnsupportedStage => {
             write!(f, "failed to emit {stage} shader: unsupported shader stage")
         }
+        EmissionErrorKind::UnsupportedSamplerHeapIndexing => {
+            write!(
+                f,
+                "failed to emit {stage} shader: target GPU lacks sampler heap indexing support"
+            )
+        }
         EmissionErrorKind::InvalidBindingIndex { binding_index } => {
             write!(
                 f,
                 "failed to emit {stage} shader: binding index {binding_index} is missing or incompatible"
+            )
+        }
+        EmissionErrorKind::InvalidRootConstantBinding { parameter, dword } => {
+            write!(
+                f,
+                "failed to emit {stage} shader: root constant parameter {parameter} dword {dword} is invalid"
+            )
+        }
+        EmissionErrorKind::ConflictingRootConstantBindings => {
+            write!(
+                f,
+                "failed to emit {stage} shader: IR mixes legacy root constant buffer binding with root constant loads"
             )
         }
         EmissionErrorKind::InvalidOperandCount => {

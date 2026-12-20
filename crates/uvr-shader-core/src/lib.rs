@@ -9,12 +9,13 @@ pub mod error;
 pub mod ir;
 pub mod stage;
 pub mod target;
+pub mod user_data;
 
 pub use error::{ContainerErrorKind, DecodeErrorKind, EmissionErrorKind, IrErrorKind, ShaderError};
 pub use ir::{
     AtomicOp, BinaryOp, BlockId, BuiltInKind, ComparePredicate, ImageConstOffset, ImageDim,
-    ImageOffset, ImageSampleLod, IrBlock, IrInst, IrModule, IrOp, IrType, MemoryScope, ScalarType,
-    SubgroupOp, UnaryOp, ValueId,
+    ImageOffset, ImageSampleLod, IndexUniformity, IrBlock, IrInst, IrModule, IrOp, IrType,
+    MemoryScope, SamplerRef, ScalarType, SubgroupOp, UnaryOp, ValueId,
 };
 pub use stage::{
     BindingCount, CompareOp, InterpolationMode, RegisterContract, ResourceBinding, ResourceKind,
@@ -22,6 +23,10 @@ pub use stage::{
     VertexInputSemantic, WaveSize,
 };
 pub use target::{LoweringFeatureFlags, LoweringTarget};
+pub use user_data::{
+    RootArgumentKind, RootArgumentLayout, SAMPLER_HEAP_BINDING, SAMPLER_HEAP_DESCRIPTOR_SET,
+    UserSgprContent, UserSgprLayout, UserSgprSlot,
+};
 use uvr_gfx_core::{ImageComponentType, ImageViewKind, PipelineResolverFactory};
 use uvr_registry_core::{Capability, LayerStore, RegistryError};
 
@@ -32,6 +37,7 @@ pub struct DecodedContainer {
     pub bytecode: Vec<u8>,
     pub bindings: Vec<ResourceBinding>,
     pub register_contract: RegisterContract,
+    pub user_sgpr_layout: UserSgprLayout,
     pub content_digest: [u8; 32],
 }
 
@@ -53,7 +59,11 @@ pub trait ContainerDecoder: Send + Sync {
 }
 
 pub trait IsaLifter: Send + Sync {
-    fn lift(&self, container: &DecodedContainer) -> Result<IrModule, ShaderError>;
+    fn lift(
+        &self,
+        container: &DecodedContainer,
+        root_layout: Option<&RootArgumentLayout>,
+    ) -> Result<IrModule, ShaderError>;
 }
 
 pub trait SpirvEmitter: Send + Sync {
@@ -150,6 +160,7 @@ mod tests {
                 ResourceKind::StorageBuffer,
                 BindingCount::Fixed(1),
             )],
+            root_argument_layout: crate::RootArgumentLayout::default(),
             blocks: vec![IrBlock {
                 id: entry,
                 instructions: vec![

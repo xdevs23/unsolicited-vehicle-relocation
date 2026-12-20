@@ -74,7 +74,7 @@ fn sample_module(
             result_type: vec4_f32,
             op: IrOp::ImageSample {
                 texture_binding: 0,
-                sampler_binding,
+                sampler: uvr_shader_core::SamplerRef::Binding(sampler_binding),
                 dim: ImageDim::D2,
                 coords: ValueId(0),
                 lod: ImageSampleLod::Implicit,
@@ -89,7 +89,7 @@ fn sample_module(
                 result_type: vec4_f32,
                 op: IrOp::ImageGather {
                     texture_binding: 0,
-                    sampler_binding,
+                    sampler: uvr_shader_core::SamplerRef::Binding(sampler_binding),
                     dim: ImageDim::D2,
                     coords: ValueId(0),
                     component: 0,
@@ -112,6 +112,7 @@ fn sample_module(
         workgroup_size: [1, 1, 1],
         entry_block: BlockId(0),
         bindings,
+        root_argument_layout: uvr_shader_core::RootArgumentLayout::default(),
         blocks: vec![IrBlock {
             id: BlockId(0),
             instructions,
@@ -125,10 +126,12 @@ fn sampler_op_bindings(module: &IrModule) -> Vec<u32> {
         .iter()
         .filter_map(|inst| match inst.op {
             IrOp::ImageSample {
-                sampler_binding, ..
+                sampler: uvr_shader_core::SamplerRef::Binding(sampler_binding),
+                ..
             }
             | IrOp::ImageGather {
-                sampler_binding, ..
+                sampler: uvr_shader_core::SamplerRef::Binding(sampler_binding),
+                ..
             } => Some(sampler_binding),
             _ => None,
         })
@@ -175,6 +178,7 @@ impl ContainerDecoder for MultiStageSamplerDecoder {
                 vertex_inputs: Vec::new(),
                 fragment_attr_locations: Vec::new(),
             },
+            user_sgpr_layout: uvr_shader_core::UserSgprLayout::default(),
             content_digest: *blake3::hash(raw).as_bytes(),
         })
     }
@@ -183,7 +187,11 @@ impl ContainerDecoder for MultiStageSamplerDecoder {
 struct MultiStageSamplerLifter;
 
 impl IsaLifter for MultiStageSamplerLifter {
-    fn lift(&self, container: &DecodedContainer) -> Result<IrModule, ShaderError> {
+    fn lift(
+        &self,
+        container: &DecodedContainer,
+        _: Option<&uvr_shader_core::RootArgumentLayout>,
+    ) -> Result<IrModule, ShaderError> {
         let slots: Vec<u32> = container
             .bindings
             .iter()

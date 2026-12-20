@@ -3,12 +3,12 @@
 use std::collections::BTreeMap;
 
 use uvr_shader_core::{
-    BlockId, EmissionErrorKind, ImageDim, ImageOffset, IrErrorKind, IrModule, IrOp, IrType,
-    LoweringFeatureFlags, ResourceBinding, ResourceKind, ScalarType, ShaderError, ShaderStage,
-    ValueId,
+    BlockId, EmissionErrorKind, ImageDim, ImageOffset, IndexUniformity, IrErrorKind, IrModule,
+    IrOp, IrType, LoweringFeatureFlags, ResourceBinding, ResourceKind, SamplerRef, ScalarType,
+    ShaderError, ShaderStage, ValueId,
 };
 
-use crate::policy_scan::{ModuleUsage, ScanCtx, TextureUsage, require_val_type};
+use crate::policy_scan::{ModuleUsage, SamplerHeapUsage, ScanCtx, TextureUsage, require_val_type};
 
 const fn coord_lanes_from_type(ty: IrType) -> Option<u8> {
     match ty {
@@ -190,6 +190,36 @@ impl ImageScanScratch {
     }
 }
 
+fn scan_sampler_ref(
+    ctx: &ScanCtx<'_>,
+    usage: &mut ModuleUsage,
+    sampler: SamplerRef,
+) -> Result<(), ShaderError> {
+    match sampler {
+        SamplerRef::Binding(slot) => {
+            usage.samplers.extend([slot]);
+        }
+        SamplerRef::Heap { index, uniformity } => {
+            let idx_ty = require_val_type(ctx.val_types, ctx.block_id, index)?;
+            if !is_int32_scalar(idx_ty) {
+                return Err(ShaderError::InvalidIr {
+                    block: ctx.block_id,
+                    reason: IrErrorKind::TypeMismatch,
+                });
+            }
+            usage
+                .feature_needs
+                .insert(LoweringFeatureFlags::SAMPLER_HEAP_INDEXING);
+            if uniformity == IndexUniformity::NonUniform {
+                usage.sampler_heap = SamplerHeapUsage::NonUniform;
+            } else if usage.sampler_heap == SamplerHeapUsage::Unused {
+                usage.sampler_heap = SamplerHeapUsage::DrawUniform;
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn scan_image_op(
     ctx: &ScanCtx<'_>,
     usage: &mut ModuleUsage,
@@ -200,7 +230,7 @@ pub(crate) fn scan_image_op(
     match *op {
         IrOp::ImageSample {
             texture_binding,
-            sampler_binding,
+            sampler,
             dim,
             coords,
             dref,
@@ -208,7 +238,7 @@ pub(crate) fn scan_image_op(
         }
         | IrOp::ImageGather {
             texture_binding,
-            sampler_binding,
+            sampler,
             dim,
             coords,
             dref,
@@ -237,7 +267,7 @@ pub(crate) fn scan_image_op(
             ) {
                 usage.image_caps.dynamic_gather_offset = true;
             }
-            usage.samplers.extend([sampler_binding]);
+            scan_sampler_ref(ctx, usage, sampler)?;
             Ok(true)
         }
         IrOp::ImageLoad {

@@ -4,8 +4,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use uvr_gfx_core::SubgroupOperationFlags;
 use uvr_shader_core::{
-    BlockId, BuiltInKind, ImageDim, InterpolationMode, IrErrorKind, IrModule, IrOp, IrType,
-    LoweringFeatureFlags, ScalarType, ShaderError, ShaderStage, SubgroupOp, ValueId,
+    BlockId, BuiltInKind, EmissionErrorKind, ImageDim, InterpolationMode, IrErrorKind, IrModule,
+    IrOp, IrType, LoweringFeatureFlags, RootArgumentLayout, ScalarType, ShaderError, ShaderStage,
+    SubgroupOp, ValueId,
 };
 
 pub(crate) use crate::policy_scan_image::resolve_loaded_texture_binding;
@@ -49,6 +50,26 @@ pub struct SubgroupUsage {
     pub cross_half: CrossHalfUsage,
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum SamplerHeapUsage {
+    #[default]
+    Unused,
+    DrawUniform,
+    NonUniform,
+}
+
+impl SamplerHeapUsage {
+    #[must_use]
+    pub const fn is_used(self) -> bool {
+        !matches!(self, Self::Unused)
+    }
+
+    #[must_use]
+    pub const fn is_non_uniform(self) -> bool {
+        matches!(self, Self::NonUniform)
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct ModuleUsage {
     pub subgroup_ops: SubgroupOperationFlags,
@@ -66,6 +87,8 @@ pub struct ModuleUsage {
     pub loaded_textures: BTreeMap<u32, TextureUsage>,
     pub storage_textures: BTreeMap<u32, TextureUsage>,
     pub samplers: BTreeSet<u32>,
+    pub sampler_heap: SamplerHeapUsage,
+    pub uses_root_constants: bool,
 }
 
 fn note_ir_type(usage: &mut ModuleUsage, ty: IrType) {
@@ -188,6 +211,7 @@ fn is_const_at_least_w32(const_ints: &BTreeMap<ValueId, (ScalarType, u64)>, id: 
 pub(crate) struct ScanCtx<'a> {
     pub(crate) stage: ShaderStage,
     pub(crate) block_id: BlockId,
+    pub(crate) root_layout: &'a RootArgumentLayout,
     pub(crate) val_types: &'a BTreeMap<ValueId, IrType>,
     pub(crate) lane_ids: &'a BTreeSet<ValueId>,
     pub(crate) const_ints: &'a BTreeMap<ValueId, (ScalarType, u64)>,
@@ -228,6 +252,22 @@ fn scan_op(
         | IrOp::SharedAtomic { .. }
         | IrOp::SharedAtomicCompareExchange { .. } => {
             usage.uses_shared_memory = true;
+        }
+        IrOp::LoadRootConstant { parameter, dword } => {
+            if ctx
+                .root_layout
+                .resolve_push_dword(*parameter, *dword)
+                .is_none()
+            {
+                return Err(ShaderError::EmissionFailed {
+                    stage: ctx.stage,
+                    reason: EmissionErrorKind::InvalidRootConstantBinding {
+                        parameter: *parameter,
+                        dword: *dword,
+                    },
+                });
+            }
+            usage.uses_root_constants = true;
         }
         IrOp::LoadInput {
             location,
@@ -301,10 +341,16 @@ pub fn scan_module(module: &IrModule) -> Result<ModuleUsage, ShaderError> {
             }
         }
     }
+    if module.bindings.iter().any(|b| b.kind.is_sampler_heap()) {
+        usage
+            .feature_needs
+            .insert(LoweringFeatureFlags::SAMPLER_HEAP_INDEXING);
+    }
     for block in &module.blocks {
         let ctx = ScanCtx {
             stage: module.stage,
             block_id: block.id,
+            root_layout: &module.root_argument_layout,
             val_types: &val_types,
             lane_ids: &lane_ids,
             const_ints: &const_ints,

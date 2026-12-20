@@ -3,15 +3,17 @@
 use std::collections::BTreeMap;
 
 use rspirv::dr::{Builder, Operand};
-use spirv::{Capability, Decoration, ExecutionMode, ExecutionModel, StorageClass, Word};
-use uvr_gfx_core::{ImageComponentType, ImageViewKind, SubgroupOperationFlags};
+use spirv::{Decoration, ExecutionMode, ExecutionModel, StorageClass, Word};
+use uvr_gfx_core::{ImageComponentType, ImageViewKind};
 use uvr_shader_core::{
     BuiltInKind, EmissionErrorKind, ImageDim, IrModule, IrType, ResourceBinding, ResourceKind,
     ScalarType, ShaderError, ShaderStage,
 };
 
 use crate::policy::LoweringPlan;
-use crate::resources_io::{declare_images_and_samplers, declare_io_and_builtins};
+pub use crate::resources_caps::emit_capabilities_and_extensions;
+use crate::resources_images::declare_images_and_samplers;
+use crate::resources_io::declare_io_and_builtins;
 use crate::types::TypeCache;
 
 #[derive(Debug, Clone, Copy)]
@@ -53,6 +55,8 @@ pub struct Resources {
     pub image_component_types: BTreeMap<(u32, u32), ImageComponentType>,
     pub image_view_kinds: BTreeMap<(u32, u32), ImageViewKind>,
     pub samplers: BTreeMap<u32, (Word, Word)>,
+    pub sampler_heap: Option<(Word, Word)>,
+    pub push_constant_var: Option<Word>,
     pub shared_var: Option<Word>,
     pub inputs: BTreeMap<u32, InterfaceVar>,
     pub outputs: BTreeMap<u32, InterfaceVar>,
@@ -95,120 +99,6 @@ impl Resources {
             .extend([(key, scalar_to_image_component_type(scalar))]);
         self.image_view_kinds
             .extend([(key, image_dim_to_view_kind(dim))]);
-    }
-}
-
-pub fn emit_capabilities_and_extensions(
-    builder: &mut Builder,
-    module: &IrModule,
-    plan: &LoweringPlan,
-) {
-    builder.capability(Capability::Shader);
-    match module.stage {
-        ShaderStage::TessellationControl | ShaderStage::TessellationEvaluation => {
-            builder.capability(Capability::Tessellation);
-        }
-        ShaderStage::Geometry => {
-            builder.capability(Capability::Geometry);
-        }
-        ShaderStage::Task | ShaderStage::Mesh => {
-            builder.extension("SPV_EXT_mesh_shader");
-            builder.capability(Capability::MeshShadingEXT);
-        }
-        ShaderStage::Vertex | ShaderStage::Fragment | ShaderStage::Compute => {}
-    }
-
-    if plan.native_f16() {
-        builder.capability(Capability::Float16);
-    }
-    if plan.native_i16() {
-        builder.capability(Capability::Int16);
-    }
-    if plan.native_f64() {
-        builder.capability(Capability::Float64);
-    }
-    if plan.native_i64() {
-        builder.capability(Capability::Int64);
-    }
-    if plan.use_demote_ext() {
-        builder.extension("SPV_EXT_demote_to_helper_invocation");
-        builder.capability(Capability::DemoteToHelperInvocation);
-    }
-
-    let sg = plan.usage.subgroup_ops;
-    if sg.contains(SubgroupOperationFlags::BASIC) || plan.wave_lowering.is_emulate_wave64() {
-        builder.capability(Capability::GroupNonUniform);
-    }
-    if sg.contains(SubgroupOperationFlags::VOTE) {
-        builder.capability(Capability::GroupNonUniformVote);
-    }
-    if sg.contains(SubgroupOperationFlags::BALLOT) {
-        builder.capability(Capability::GroupNonUniformBallot);
-    }
-    if sg.contains(SubgroupOperationFlags::SHUFFLE) {
-        builder.capability(Capability::GroupNonUniformShuffle);
-    }
-    if sg.contains(SubgroupOperationFlags::QUAD) {
-        builder.capability(Capability::GroupNonUniformQuad);
-    }
-
-    emit_image_capabilities(builder, module, plan);
-}
-
-fn emit_image_capabilities(builder: &mut Builder, module: &IrModule, plan: &LoweringPlan) {
-    let mut need_sampled_1d = plan
-        .usage
-        .sampled_textures
-        .values()
-        .any(|tex| tex.dim.is_1d());
-    let mut need_image_1d = plan
-        .usage
-        .storage_textures
-        .values()
-        .any(|tex| tex.dim.is_1d());
-    let mut need_image_ms_array = plan
-        .usage
-        .storage_textures
-        .values()
-        .any(|tex| tex.dim == ImageDim::D2MsaaArray);
-    for (&binding_idx, tex) in &plan.usage.loaded_textures {
-        if plan.usage.sampled_textures.contains_key(&binding_idx)
-            || plan.usage.storage_textures.contains_key(&binding_idx)
-        {
-            continue;
-        }
-        match crate::policy_scan::resolve_loaded_texture_binding(&module.bindings, binding_idx) {
-            Some(b) if b.kind == ResourceKind::SampledTexture => {
-                need_sampled_1d |= tex.dim.is_1d();
-            }
-            Some(_) => {
-                need_image_1d |= tex.dim.is_1d();
-                need_image_ms_array |= tex.dim == ImageDim::D2MsaaArray;
-            }
-            None => {}
-        }
-    }
-    if need_sampled_1d {
-        builder.capability(Capability::Sampled1D);
-    }
-    if need_image_1d {
-        builder.capability(Capability::Image1D);
-    }
-    if plan.use_storage_image_multisample() {
-        builder.capability(Capability::StorageImageMultisample);
-        if need_image_ms_array {
-            builder.capability(Capability::ImageMSArray);
-        }
-    }
-    if plan.usage.image_caps.dynamic_gather_offset {
-        builder.capability(Capability::ImageGatherExtended);
-    }
-    if plan.usage.image_caps.image_query {
-        builder.capability(Capability::ImageQuery);
-    }
-    if plan.use_formatless_storage_image() {
-        builder.capability(Capability::StorageImageReadWithoutFormat);
-        builder.capability(Capability::StorageImageWriteWithoutFormat);
     }
 }
 
@@ -327,6 +217,52 @@ fn declare_push_constants(
     var
 }
 
+fn resolve_push_constant_dwords(
+    module: &IrModule,
+    plan: &LoweringPlan,
+    res: &Resources,
+) -> Result<u32, ShaderError> {
+    let stage = module.stage;
+    if plan.usage.uses_root_constants
+        && module
+            .bindings
+            .iter()
+            .any(|b| matches!(b.kind, ResourceKind::RootConstants { .. }))
+    {
+        return Err(ShaderError::EmissionFailed {
+            stage,
+            reason: EmissionErrorKind::ConflictingRootConstantBindings,
+        });
+    }
+    let mut push_constant_dwords = if plan.usage.uses_root_constants {
+        module
+            .root_argument_layout
+            .total_push_constant_dwords()
+            .ok_or(ShaderError::EmissionFailed {
+                stage,
+                reason: EmissionErrorKind::InvalidRootConstantBinding {
+                    parameter: 0,
+                    dword: 0,
+                },
+            })?
+    } else {
+        0
+    };
+    for &idx in &plan.usage.read_buffers {
+        if res.read_buffers.contains_key(&idx) {
+            continue;
+        }
+        if let Some(ResourceBinding {
+            kind: ResourceKind::RootConstants { num_32bit_values },
+            ..
+        }) = find_buffer_binding(&module.bindings, idx, false)
+        {
+            push_constant_dwords = push_constant_dwords.max(num_32bit_values.max(1));
+        }
+    }
+    Ok(push_constant_dwords)
+}
+
 fn declare_buffers(
     builder: &mut Builder,
     types: &mut TypeCache,
@@ -346,6 +282,16 @@ fn declare_buffers(
         res.write_buffers.extend([(idx, var)]);
         res.read_buffers
             .extend([(idx, BufferVar::StorageBuffer(var))]);
+    }
+    let push_constant_dwords = resolve_push_constant_dwords(module, plan, res)?;
+    if push_constant_dwords > 0 {
+        let var = declare_push_constants(
+            builder,
+            types,
+            push_constant_dwords,
+            &mut res.interface_vars,
+        );
+        res.push_constant_var = Some(var);
     }
     for &idx in &plan.usage.read_buffers {
         if res.read_buffers.contains_key(&idx) {
@@ -373,13 +319,13 @@ fn declare_buffers(
                 )?;
                 BufferVar::UniformBuffer(var)
             }
-            ResourceKind::RootConstants { num_32bit_values } => {
-                let var = declare_push_constants(
-                    builder,
-                    types,
-                    num_32bit_values,
-                    &mut res.interface_vars,
-                );
+            ResourceKind::RootConstants { .. } => {
+                let Some(var) = res.push_constant_var else {
+                    return Err(ShaderError::EmissionFailed {
+                        stage,
+                        reason: EmissionErrorKind::InvalidBindingIndex { binding_index: idx },
+                    });
+                };
                 BufferVar::PushConstant(var)
             }
             _ => {

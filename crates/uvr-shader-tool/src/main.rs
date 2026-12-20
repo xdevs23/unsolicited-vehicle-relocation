@@ -183,6 +183,8 @@ where
             features.remove(LoweringFeatureFlags::INT16);
         } else if arg == "--no-demote" {
             features.remove(LoweringFeatureFlags::DEMOTE_TO_HELPER);
+        } else if arg == "--no-sampler-heap" {
+            features.remove(LoweringFeatureFlags::SAMPLER_HEAP_INDEXING);
         } else if arg.to_str().is_some_and(|s| s.starts_with("--")) {
             return Err(ToolError::Args(ArgError::UnknownFlag {
                 flag: arg.to_string_lossy().into_owned(),
@@ -272,7 +274,7 @@ fn run(opts: &CliOptions) -> Result<(), ToolError> {
     let Some(lifter) = lifters.first() else {
         return Err(ToolError::NoLifterRegistered);
     };
-    let module = lifter.lift(&container).map_err(ToolError::Shader)?;
+    let module = lifter.lift(&container, None).map_err(ToolError::Shader)?;
 
     let inst_count: usize = module.blocks.iter().map(|b| b.instructions.len()).sum();
     if let Some(emit) = &opts.emit {
@@ -328,7 +330,7 @@ fn main() -> ExitCode {
         Err(err) => {
             report_error(&err);
             eprintln!(
-                "usage: uvr-shader-tool <shader-container-path> [--emit-spirv <out.spv> --subgroup-size N --subgroup-min N --subgroup-max N --max-shared-bytes N --max-ubo-bytes N] [--no-fp16] [--no-int16] [--no-demote]"
+                "usage: uvr-shader-tool <shader-container-path> [--emit-spirv <out.spv> --subgroup-size N --subgroup-min N --subgroup-max N --max-shared-bytes N --max-ubo-bytes N] [--no-fp16] [--no-int16] [--no-demote] [--no-sampler-heap]"
             );
             return ExitCode::from(2);
         }
@@ -344,6 +346,10 @@ fn main() -> ExitCode {
 
 #[cfg(test)]
 mod tests_cfg_spirv;
+#[cfg(test)]
+mod tests_sampler_heap_spirv;
+#[cfg(test)]
+mod tests_spirv_support;
 
 #[cfg(test)]
 mod tests {

@@ -7,8 +7,8 @@ use uvr_registry_core::LayerStore;
 use uvr_shader_core::{
     BindingCount, BlockId, CompareOp, DecodedContainer, ImageDim, ImageSampleLod, IrBlock, IrInst,
     IrModule, IrOp, IrType, IsaLifterSlot, RegisterContract, ResourceBinding, ResourceKind,
-    SamplerAddressMode, SamplerBorderColor, SamplerDesc, SamplerFilter, ScalarType, ShaderStage,
-    ValueId, WaveSize,
+    SamplerAddressMode, SamplerBorderColor, SamplerDesc, SamplerFilter, SamplerRef, ScalarType,
+    ShaderStage, ValueId, WaveSize,
 };
 
 use crate::lift_bindings::reconcile_bindings;
@@ -165,6 +165,7 @@ pub(crate) fn lift_fragment(words: &[u32], bindings: Vec<ResourceBinding>) -> Ir
             vertex_inputs: Vec::new(),
             fragment_attr_locations: Vec::new(),
         },
+        user_sgpr_layout: uvr_shader_core::UserSgprLayout::default(),
         content_digest: [21u8; 32],
     };
     let mut store = LayerStore::new();
@@ -172,7 +173,7 @@ pub(crate) fn lift_fragment(words: &[u32], bindings: Vec<ResourceBinding>) -> Ir
     let Ok(lifter) = store.one::<IsaLifterSlot>() else {
         panic!("gfx10 lifter must be registered");
     };
-    match lifter.lift(&container) {
+    match lifter.lift(&container, None) {
         Ok(module) => module,
         Err(err) => panic!("expected shader to lift cleanly, got {err}"),
     }
@@ -198,7 +199,8 @@ fn decodes_inline_static_sampler_and_deduplicates_identical_descriptors() {
         .iter()
         .filter_map(|inst| match inst.op {
             IrOp::ImageSample {
-                sampler_binding, ..
+                sampler: SamplerRef::Binding(sampler_binding),
+                ..
             } => Some(sampler_binding),
             _ => None,
         })
@@ -241,7 +243,8 @@ fn separates_inline_samplers_from_dynamic_table_samplers_without_collision() {
         .iter()
         .filter_map(|inst| match inst.op {
             IrOp::ImageSample {
-                sampler_binding, ..
+                sampler: SamplerRef::Binding(sampler_binding),
+                ..
             } => Some(sampler_binding),
             _ => None,
         })
@@ -375,7 +378,7 @@ fn reconcile_bindings_keeps_inline_samplers_on_set2_and_never_attaches_to_other_
                 },
                 op: IrOp::ImageSample {
                     texture_binding: 0,
-                    sampler_binding: 0,
+                    sampler: SamplerRef::Binding(0),
                     dim: ImageDim::D2,
                     coords: ValueId(0),
                     lod: ImageSampleLod::Implicit,

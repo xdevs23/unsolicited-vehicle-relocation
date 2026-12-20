@@ -271,10 +271,11 @@ pub(super) fn build_and_verify(words: &[u32]) -> ControlFlowGraph {
             vertex_inputs: Vec::new(),
             fragment_attr_locations: Vec::new(),
         },
+        user_sgpr_layout: uvr_shader_core::UserSgprLayout::default(),
         content_digest: [0u8; 32],
     };
     assert_dense_reducible_cfg(&cfg);
-    let Ok(module) = lift_module(&container, &prog, &cfg) else {
+    let Ok(module) = lift_module(&container, &prog, &cfg, None) else {
         panic!("restructured CFG must lift to IR");
     };
     for (&header, latches) in &cfg.back_edge_preds {

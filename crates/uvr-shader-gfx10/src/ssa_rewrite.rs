@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 
-use uvr_shader_core::{ImageOffset, ImageSampleLod, IrOp, ValueId};
+use uvr_shader_core::{ImageOffset, ImageSampleLod, IrOp, SamplerRef, ValueId};
 
 fn map_opt_val(val: &mut Option<ValueId>, map: &mut impl FnMut(&mut ValueId)) {
     if let Some(inner) = val {
@@ -8,12 +8,20 @@ fn map_opt_val(val: &mut Option<ValueId>, map: &mut impl FnMut(&mut ValueId)) {
     }
 }
 
+fn map_sampler_ref(sampler: &mut SamplerRef, map: &mut impl FnMut(&mut ValueId)) {
+    if let SamplerRef::Heap { index, .. } = sampler {
+        map(index);
+    }
+}
+
 fn map_image_sample(
+    sampler: &mut SamplerRef,
     coords: &mut ValueId,
     lod: &mut ImageSampleLod,
     dref: &mut Option<ValueId>,
     map: &mut impl FnMut(&mut ValueId),
 ) {
+    map_sampler_ref(sampler, map);
     map(coords);
     match lod {
         ImageSampleLod::Implicit => {}
@@ -27,11 +35,13 @@ fn map_image_sample(
 }
 
 fn map_image_gather(
+    sampler: &mut SamplerRef,
     coords: &mut ValueId,
     dref: &mut Option<ValueId>,
     offset: &mut ImageOffset,
     map: &mut impl FnMut(&mut ValueId),
 ) {
+    map_sampler_ref(sampler, map);
     map(coords);
     map_opt_val(dref, map);
     if let ImageOffset::Dynamic(off) = offset {
@@ -119,14 +129,19 @@ fn map_mem_and_image_op(op: &mut IrOp, map: &mut impl FnMut(&mut ValueId)) {
             predicate,
         } => map_mem_rw(byte_offset, Some(comparator), value, predicate, map),
         IrOp::ImageSample {
-            coords, lod, dref, ..
-        } => map_image_sample(coords, lod, dref, map),
+            sampler,
+            coords,
+            lod,
+            dref,
+            ..
+        } => map_image_sample(sampler, coords, lod, dref, map),
         IrOp::ImageGather {
+            sampler,
             coords,
             dref,
             offset,
             ..
-        } => map_image_gather(coords, dref, offset, map),
+        } => map_image_gather(sampler, coords, dref, offset, map),
         IrOp::ImageLoad { coords, sample, .. } => {
             map(coords);
             map_opt_val(sample, map);
@@ -160,6 +175,7 @@ fn map_mem_and_image_op(op: &mut IrOp, map: &mut impl FnMut(&mut ValueId)) {
 pub fn map_uses_in_op(op: &mut IrOp, map: &mut impl FnMut(&mut ValueId)) {
     match op {
         IrOp::Const { .. }
+        | IrOp::LoadRootConstant { .. }
         | IrOp::LoadInput { .. }
         | IrOp::LoadBuiltIn { .. }
         | IrOp::Barrier { .. }

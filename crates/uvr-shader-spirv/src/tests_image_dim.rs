@@ -35,6 +35,7 @@ pub(super) fn single_block_module(
         workgroup_size: [wg_x, 1, 1],
         entry_block: BlockId(0),
         bindings,
+        root_argument_layout: uvr_shader_core::RootArgumentLayout::default(),
         blocks: vec![IrBlock {
             id: BlockId(0),
             instructions,
@@ -51,7 +52,7 @@ pub(super) fn sample_op(
 ) -> IrOp {
     IrOp::ImageSample {
         texture_binding,
-        sampler_binding: 0,
+        sampler: uvr_shader_core::SamplerRef::Binding(0),
         dim,
         coords,
         lod,
@@ -92,7 +93,7 @@ fn build_sampled_non_msaa_tail() -> [IrInst; 5] {
             texel_ty,
             IrOp::ImageGather {
                 texture_binding: 5,
-                sampler_binding: 0,
+                sampler: uvr_shader_core::SamplerRef::Binding(0),
                 dim: ImageDim::D2Array,
                 coords: ValueId(2),
                 component: 0,
@@ -105,7 +106,7 @@ fn build_sampled_non_msaa_tail() -> [IrInst; 5] {
             texel_ty,
             IrOp::ImageGather {
                 texture_binding: 3,
-                sampler_binding: 0,
+                sampler: uvr_shader_core::SamplerRef::Binding(0),
                 dim: ImageDim::Cube,
                 coords: ValueId(2),
                 component: 2,
@@ -442,7 +443,7 @@ fn emits_valid_spirv_for_inline_sampler_alongside_dynamic_sampler() {
                 vec4_f32,
                 IrOp::ImageSample {
                     texture_binding: 0,
-                    sampler_binding: 0,
+                    sampler: uvr_shader_core::SamplerRef::Binding(0),
                     dim: ImageDim::D2,
                     coords: ValueId(1),
                     lod: ImageSampleLod::Implicit,
@@ -455,7 +456,7 @@ fn emits_valid_spirv_for_inline_sampler_alongside_dynamic_sampler() {
                 vec4_f32,
                 IrOp::ImageSample {
                     texture_binding: 0,
-                    sampler_binding: 1,
+                    sampler: uvr_shader_core::SamplerRef::Binding(1),
                     dim: ImageDim::D2,
                     coords: ValueId(1),
                     lod: ImageSampleLod::Implicit,

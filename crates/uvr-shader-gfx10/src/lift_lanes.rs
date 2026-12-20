@@ -9,6 +9,7 @@ use crate::cfg::BranchCondKind;
 use crate::lift::LiftContext;
 use crate::lift_dpp::and_opt_bool;
 use crate::operand::ScalarDst;
+use crate::root_user_data::seed_root_constant_sgprs;
 use crate::ssa::RegKey;
 
 impl LiftContext<'_> {
@@ -368,6 +369,7 @@ impl LiftContext<'_> {
             let zero = self.ssa.emit_const(ScalarType::U32, 0);
             self.ssa.write_reg(RegKey::Sgpr(reg), entry, zero);
         }
+        seed_root_constant_sgprs(self, entry);
 
         let input_vgprs = self.container.register_contract.input_vgpr_count;
         match self.container.stage {

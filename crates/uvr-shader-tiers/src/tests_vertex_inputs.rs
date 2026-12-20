@@ -49,6 +49,7 @@ impl ContainerDecoder for VertexSemanticDecoder {
                 vertex_inputs,
                 fragment_attr_locations: Vec::new(),
             },
+            user_sgpr_layout: uvr_shader_core::UserSgprLayout::default(),
             content_digest: *blake3::hash(raw).as_bytes(),
         })
     }

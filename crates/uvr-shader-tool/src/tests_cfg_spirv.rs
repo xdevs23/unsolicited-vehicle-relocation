@@ -1,32 +1,20 @@
 // SPDX-License-Identifier: MIT
 
-use std::ffi::OsStr;
-use std::io::{self, Write};
-use std::process::{Command, Stdio};
-
-use uvr_gfx_core::{PipelineStageMask, SubgroupControlFlags, SubgroupOperationFlags};
 use uvr_shader_core::{
-    DecodedContainer, IsaLifterSlot, LoweringFeatureFlags, LoweringTarget, RegisterContract,
-    ShaderStage, SpirvEmitterSlot, WaveSize,
+    DecodedContainer, IsaLifterSlot, RegisterContract, ShaderStage, SpirvEmitterSlot,
+    UserSgprLayout, WaveSize,
 };
 
-const SOPP_OP_NOP: u8 = 0x00;
-const SOPP_OP_ENDPGM: u8 = 0x01;
-const SOPP_OP_BRANCH: u8 = 0x02;
-const SOPP_OP_CBRANCH_SCC0: u8 = 0x04;
-const SOPP_OP_CBRANCH_SCC1: u8 = 0x05;
-const SOPP_OP_CBRANCH_EXECZ: u8 = 0x08;
-const SOP1_OP_MOV_B32: u8 = 0x03;
-const SOP1_OP_MOV_B64: u8 = 0x04;
-const SOP1_OP_AND_SAVEEXEC_B64: u8 = 0x24;
+use crate::tests_spirv_support::{
+    SOP1_OP_AND_SAVEEXEC_B64, SOP1_OP_MOV_B32, SOP1_OP_MOV_B64, SOPP_OP_BRANCH,
+    SOPP_OP_CBRANCH_EXECZ, SOPP_OP_CBRANCH_SCC0, SOPP_OP_CBRANCH_SCC1, SOPP_OP_ENDPGM, SOPP_OP_NOP,
+    default_target, sop1, sopp, validate_spirv, words_to_bytes,
+};
+
 const SRC_VCC_LO: u8 = 106;
 const SRC_EXEC_LO: u8 = 126;
 const SRC_INLINE_1: u8 = 129;
 const SPIRV_OP_SELECTION_MERGE: u32 = 247;
-
-fn sop1(op: u8, sdst: u8, src0: u8) -> u32 {
-    (0x17Du32 << 23) | (u32::from(sdst & 0x7F) << 16) | (u32::from(op) << 8) | u32::from(src0)
-}
 
 fn vop2_add_nc_u32(vdst: u8, vsrc1: u8, src0: u16) -> u32 {
     (0x25u32 << 25) | (u32::from(vdst) << 17) | (u32::from(vsrc1) << 9) | u32::from(src0 & 0x1FF)
@@ -36,18 +24,6 @@ fn mubuf_store_dword(vdata: u8, offset: u16) -> [u32; 2] {
     let w0 = (0x38u32 << 26) | (0x1Cu32 << 18) | u32::from(offset & 0x0FFF);
     let w1 = (128u32 << 24) | (u32::from(vdata) << 8);
     [w0, w1]
-}
-
-fn sopp(op: u8, simm16: i16) -> u32 {
-    (0x17Fu32 << 23) | (u32::from(op) << 16) | u32::from(u16::from_ne_bytes(simm16.to_ne_bytes()))
-}
-
-fn words_to_bytes(words: &[u32]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(words.len() * 4);
-    for &w in words {
-        out.extend_from_slice(&w.to_le_bytes());
-    }
-    out
 }
 
 fn compute_container(words: &[u32]) -> DecodedContainer {
@@ -66,60 +42,8 @@ fn compute_container(words: &[u32]) -> DecodedContainer {
             vertex_inputs: Vec::new(),
             fragment_attr_locations: Vec::new(),
         },
+        user_sgpr_layout: UserSgprLayout::default(),
         content_digest: [0u8; 32],
-    }
-}
-
-fn default_target() -> LoweringTarget {
-    LoweringTarget {
-        subgroup_size: 32,
-        subgroup_min_size: Some(32),
-        subgroup_max_size: Some(64),
-        max_compute_workgroup_subgroups: None,
-        max_compute_shared_memory_bytes: 65536,
-        max_uniform_buffer_bytes: 65536,
-        subgroup_supported_stages: PipelineStageMask::all(),
-        subgroup_required_size_stages: PipelineStageMask::COMPUTE,
-        subgroup_quad_operations_in_all_stages: true,
-        subgroup_operations: SubgroupOperationFlags::all(),
-        subgroup_controls: SubgroupControlFlags::SIZE_CONTROL
-            | SubgroupControlFlags::COMPUTE_FULL_SUBGROUPS,
-        features: LoweringFeatureFlags::all(),
-    }
-}
-
-fn validate_spirv(words: &[u32]) {
-    let explicit_bin = std::env::var_os("SPIRV_VAL_BIN");
-    let program = explicit_bin
-        .as_deref()
-        .unwrap_or_else(|| OsStr::new("spirv-val"));
-    let mut child = match Command::new(program)
-        .args(["--target-env", "vulkan1.2", "-"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-    {
-        Ok(child) => child,
-        Err(err) if explicit_bin.is_none() && err.kind() == io::ErrorKind::NotFound => return,
-        Err(err) => panic!(
-            "failed spawning spirv-val ({}): {err}",
-            program.to_string_lossy()
-        ),
-    };
-    if let Some(mut stdin) = child.stdin.take() {
-        let bytes = words_to_bytes(words);
-        if let Err(err) = stdin.write_all(&bytes) {
-            panic!("failed writing SPIR-V to spirv-val: {err}");
-        }
-    }
-    match child.wait_with_output() {
-        Ok(out) => assert!(
-            out.status.success(),
-            "spirv-val failed: {}",
-            String::from_utf8_lossy(&out.stderr)
-        ),
-        Err(err) => panic!("failed waiting on spirv-val: {err}"),
     }
 }
 
@@ -150,7 +74,7 @@ fn lift_emit_validated(words: &[u32]) -> Vec<u32> {
         panic!("SPIR-V emitter must be registered in shader registry");
     };
     let container = compute_container(words);
-    let module = match lifter.lift(&container) {
+    let module = match lifter.lift(&container, None) {
         Ok(module) => module,
         Err(err) => panic!("GFX10 shader must lift to structured IR: {err}"),
     };

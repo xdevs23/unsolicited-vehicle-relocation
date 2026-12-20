@@ -293,7 +293,7 @@ impl Emitter<'_> {
             | IrOp::ImageAtomicCompareExchange { .. } => self.emit_atomic_value_op(op),
             IrOp::ImageSample {
                 texture_binding,
-                sampler_binding,
+                sampler,
                 coords,
                 lod,
                 dref,
@@ -301,7 +301,7 @@ impl Emitter<'_> {
                 ..
             } => self.emit_image_sample(&ImageSampleArgs {
                 texture_binding: *texture_binding,
-                sampler_binding: *sampler_binding,
+                sampler: *sampler,
                 coords: *coords,
                 lod: *lod,
                 dref: *dref,
@@ -310,7 +310,7 @@ impl Emitter<'_> {
             }),
             IrOp::ImageGather {
                 texture_binding,
-                sampler_binding,
+                sampler,
                 coords,
                 component,
                 dref,
@@ -318,7 +318,7 @@ impl Emitter<'_> {
                 ..
             } => self.emit_image_gather(&ImageGatherArgs {
                 texture_binding: *texture_binding,
-                sampler_binding: *sampler_binding,
+                sampler: *sampler,
                 coords: *coords,
                 component: *component,
                 dref: *dref,
@@ -337,6 +337,9 @@ impl Emitter<'_> {
                 sample,
             } => self.emit_image_load(*texture_binding, *dim, *coords, *sample, result_type),
             IrOp::SharedLoad { byte_offset } => self.emit_shared_load(*byte_offset, result_type),
+            IrOp::LoadRootConstant { parameter, dword } => {
+                self.emit_load_root_constant(*parameter, *dword, result_type)
+            }
             IrOp::LoadInput { location, .. } => self.emit_load_input(*location, result_type),
             IrOp::LoadBuiltIn(kind) => self.emit_load_builtin(*kind, result_type),
             _ => Err(self.err(EmissionErrorKind::UnsupportedOperation)),

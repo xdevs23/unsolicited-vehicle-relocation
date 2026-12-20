@@ -74,6 +74,7 @@ fn lift_fragment(words: &[u32]) -> IrModule {
             vertex_inputs: Vec::new(),
             fragment_attr_locations: Vec::new(),
         },
+        user_sgpr_layout: uvr_shader_core::UserSgprLayout::default(),
         content_digest: [9u8; 32],
     };
     let mut store = LayerStore::new();
@@ -81,7 +82,7 @@ fn lift_fragment(words: &[u32]) -> IrModule {
     let Ok(lifter) = store.one::<IsaLifterSlot>() else {
         panic!("gfx10 lifter must be registered");
     };
-    match lifter.lift(&container) {
+    match lifter.lift(&container, None) {
         Ok(module) => module,
         Err(err) => panic!("expected console shader to lift cleanly, got {err}"),
     }
@@ -314,6 +315,7 @@ fn reconciles_colliding_explicit_bindings_during_lift() {
             vertex_inputs: Vec::new(),
             fragment_attr_locations: Vec::new(),
         },
+        user_sgpr_layout: uvr_shader_core::UserSgprLayout::default(),
         content_digest: [10u8; 32],
     };
 
@@ -322,7 +324,7 @@ fn reconciles_colliding_explicit_bindings_during_lift() {
     let Ok(lifter) = store.one::<IsaLifterSlot>() else {
         panic!("gfx10 lifter must be registered");
     };
-    let module = match lifter.lift(&container) {
+    let module = match lifter.lift(&container, None) {
         Ok(module) => module,
         Err(err) => panic!("expected console shader to lift cleanly, got {err}"),
     };
@@ -396,6 +398,7 @@ fn seeds_vertex_fetch_shader_inputs_into_vgprs_without_scalar_location_conflicts
             vertex_inputs: Vec::new(),
             fragment_attr_locations: Vec::new(),
         },
+        user_sgpr_layout: uvr_shader_core::UserSgprLayout::default(),
         content_digest: [11u8; 32],
     };
 
@@ -404,7 +407,7 @@ fn seeds_vertex_fetch_shader_inputs_into_vgprs_without_scalar_location_conflicts
     let Ok(lifter) = store.one::<IsaLifterSlot>() else {
         panic!("gfx10 lifter must be registered");
     };
-    let module = match lifter.lift(&container) {
+    let module = match lifter.lift(&container, None) {
         Ok(module) => module,
         Err(err) => panic!("expected vertex fetch shader to lift cleanly, got {err}"),
     };

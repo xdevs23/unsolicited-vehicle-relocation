@@ -65,6 +65,7 @@ const fn is_side_effecting(op: &IrOp) -> bool {
         | IrOp::ImageQuerySize { .. }
         | IrOp::ImageLoad { .. }
         | IrOp::SharedLoad { .. }
+        | IrOp::LoadRootConstant { .. }
         | IrOp::LoadInput { .. }
         | IrOp::LoadBuiltIn(_) => false,
     }

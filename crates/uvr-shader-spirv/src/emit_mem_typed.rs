@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: MIT
 
-use spirv::{GlslStd450Op as GLOp, Word};
+use spirv::{GlslStd450Op as GLOp, StorageClass, Word};
 use uvr_shader_core::{EmissionErrorKind, IrType, ScalarType, ShaderError};
 
 use crate::emit_ops::Emitter;
+use crate::types::EmittedValue;
 
 const fn scalar_byte_stride(scalar: ScalarType) -> Result<u32, EmissionErrorKind> {
     match scalar {
@@ -383,5 +384,37 @@ impl Emitter<'_> {
             }
             IrType::Void => Err(self.err(EmissionErrorKind::UnsupportedOperation)),
         }
+    }
+
+    pub fn emit_load_root_constant(
+        &mut self,
+        parameter: u32,
+        dword: u32,
+        result_type: IrType,
+    ) -> Result<EmittedValue, ShaderError> {
+        let invalid =
+            || self.err(EmissionErrorKind::InvalidRootConstantBinding { parameter, dword });
+        let var = self.resources.push_constant_var.ok_or_else(invalid)?;
+        let word_offset = self
+            .module
+            .root_argument_layout
+            .resolve_push_dword(parameter, dword)
+            .ok_or_else(invalid)?;
+        let u32_ty = self.types.scalar_ty(&mut self.builder, ScalarType::U32);
+        let c0 = self.types.const_u32(&mut self.builder, 0);
+        let idx = self.types.const_u32(&mut self.builder, word_offset);
+        let ptr_ty = self
+            .types
+            .pointer_ty(&mut self.builder, StorageClass::PushConstant, u32_ty);
+        let ptr = self
+            .builder
+            .access_chain(ptr_ty, None, var, [c0, idx])
+            .map_err(|_| self.err(EmissionErrorKind::BuilderFailed))?;
+        let raw = self
+            .builder
+            .load(u32_ty, None, ptr, None, [])
+            .map_err(|_| self.err(EmissionErrorKind::BuilderFailed))?;
+        let val = self.emit_bitcast_word(IrType::Scalar(ScalarType::U32), result_type, raw)?;
+        Ok(EmittedValue::Single(val))
     }
 }

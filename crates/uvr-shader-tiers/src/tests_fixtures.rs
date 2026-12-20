@@ -190,6 +190,7 @@ impl ContainerDecoder for StubDecoder {
                 vertex_inputs: Vec::new(),
                 fragment_attr_locations: Vec::new(),
             },
+            user_sgpr_layout: uvr_shader_core::UserSgprLayout::default(),
             content_digest: *blake3::hash(raw).as_bytes(),
         })
     }
@@ -197,7 +198,11 @@ impl ContainerDecoder for StubDecoder {
 
 struct StubLifter(Arc<AtomicUsize>);
 impl IsaLifter for StubLifter {
-    fn lift(&self, container: &DecodedContainer) -> Result<IrModule, ShaderError> {
+    fn lift(
+        &self,
+        container: &DecodedContainer,
+        root_layout: Option<&uvr_shader_core::RootArgumentLayout>,
+    ) -> Result<IrModule, ShaderError> {
         assert!(self.0.fetch_add(1, Ordering::SeqCst) < usize::MAX);
         Ok(IrModule {
             stage: container.stage,
@@ -206,6 +211,7 @@ impl IsaLifter for StubLifter {
             workgroup_size: [64, 1, 1],
             entry_block: BlockId(0),
             bindings: container.bindings.clone(),
+            root_argument_layout: root_layout.cloned().unwrap_or_default(),
             blocks: vec![IrBlock {
                 id: BlockId(0),
                 instructions: Vec::new(),
@@ -289,6 +295,7 @@ pub fn make_graphics_desc(
             (ShaderStage::Fragment, fs_digest),
         ],
         root_signature_digest: None,
+        root_argument_layout: None,
         color_formats: vec![PixelFormat::Rgba8Unorm],
         depth_format: PixelFormat::Unknown,
         sample_count: 1,

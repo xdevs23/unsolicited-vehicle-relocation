@@ -7,6 +7,7 @@ use uvr_shader_core::{BlockId, ResourceBinding, SamplerDesc, WaveSize};
 
 use crate::cfg::ControlFlowGraph;
 use crate::decoder::{DecodedProgram, Gfx10InstKind};
+use crate::descriptor_flow::DescriptorFlowAnalysis;
 use crate::descriptor_track::{
     DescriptorFetchKind, GFX10_SGPR_COUNT, SAMPLER_SLOT_STRIDE_BYTES, inst_written_sgpr_range,
     smem_load_dwords,
@@ -215,6 +216,7 @@ fn compute_first_inline_slot(
     program: &DecodedProgram,
     cfg: &ControlFlowGraph,
     descriptor_fetch_pcs: &HashMap<usize, DescriptorFetchKind>,
+    descriptor_flow: &DescriptorFlowAnalysis,
     explicit_bindings: &[ResourceBinding],
     inline_pcs: &HashMap<(BlockId, usize), SamplerDesc>,
 ) -> u32 {
@@ -230,7 +232,9 @@ fn compute_first_inline_slot(
     }
 
     for inst in &program.instructions {
-        if descriptor_fetch_pcs.get(&inst.pc) != Some(&DescriptorFetchKind::Sampler16) {
+        if descriptor_flow.is_sampler_heap_fetch(inst.pc)
+            || descriptor_fetch_pcs.get(&inst.pc) != Some(&DescriptorFetchKind::Sampler16)
+        {
             continue;
         }
         if let Gfx10InstKind::Smem { op, offset, .. } = inst.kind {
@@ -253,6 +257,7 @@ fn compute_first_inline_slot(
                 ..
             } = inst.kind
                 && !inline_pcs.contains_key(&(block.id, inst.pc))
+                && !descriptor_flow.is_sampler_heap_mimg(block.id, inst.pc)
             {
                 record_dynamic(u32::from(ssamp / 4));
             }
@@ -275,6 +280,7 @@ impl InlineSamplerTracker {
         program: &DecodedProgram,
         cfg: &ControlFlowGraph,
         descriptor_fetch_pcs: &HashMap<usize, DescriptorFetchKind>,
+        descriptor_flow: &DescriptorFlowAnalysis,
         explicit_bindings: &[ResourceBinding],
     ) -> Self {
         let inline_pcs = find_inline_sampler_pcs(program, cfg);
@@ -282,6 +288,7 @@ impl InlineSamplerTracker {
             program,
             cfg,
             descriptor_fetch_pcs,
+            descriptor_flow,
             explicit_bindings,
             &inline_pcs,
         );

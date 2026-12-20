@@ -124,6 +124,7 @@ fn build_graphics_descriptor(
             (ShaderStage::Fragment, fs_digest),
         ],
         root_signature_digest: None,
+        root_argument_layout: None,
         color_formats: vec![PixelFormat::Rgba8Unorm],
         depth_format: PixelFormat::Unknown,
         sample_count: 1,

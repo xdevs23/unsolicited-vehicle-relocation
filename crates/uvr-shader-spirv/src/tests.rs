@@ -93,6 +93,7 @@ fn build_wave_compute_module(wave_size: WaveSize, workgroup_size: [u32; 3]) -> I
             ResourceKind::StorageBuffer,
             BindingCount::Fixed(1),
         )],
+        root_argument_layout: uvr_shader_core::RootArgumentLayout::default(),
         blocks: vec![IrBlock {
             id: BlockId(0),
             instructions: vec![
@@ -215,6 +216,7 @@ fn rejects_wave64_cross_half_subgroup_in_fragment_on_wave32_gpu() {
         workgroup_size: [1, 1, 1],
         entry_block: BlockId(0),
         bindings: Vec::new(),
+        root_argument_layout: uvr_shader_core::RootArgumentLayout::default(),
         blocks: vec![IrBlock {
             id: BlockId(0),
             instructions: vec![
@@ -256,6 +258,7 @@ fn widens_fp16_and_falls_back_from_demote_to_kill_when_device_lacks_features() {
         workgroup_size: [1, 1, 1],
         entry_block: BlockId(0),
         bindings: Vec::new(),
+        root_argument_layout: uvr_shader_core::RootArgumentLayout::default(),
         blocks: vec![IrBlock {
             id: BlockId(0),
             instructions: vec![
@@ -455,6 +458,7 @@ fn emits_structured_loop_with_phi_shared_memory_and_barrier() {
             ResourceKind::StorageBuffer,
             BindingCount::Fixed(1),
         )],
+        root_argument_layout: uvr_shader_core::RootArgumentLayout::default(),
         blocks: build_loop_blocks(u32_t, vec3_u32),
     };
 

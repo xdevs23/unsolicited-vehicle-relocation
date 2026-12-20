@@ -2,7 +2,7 @@
 
 use uvr_shader_core::{
     BinaryOp, BlockId, ImageConstOffset, ImageDim, ImageOffset, ImageSampleLod, IrOp, IrType,
-    ScalarType, ShaderError, ShaderStage, ValueId,
+    SamplerRef, ScalarType, ShaderError, ShaderStage, ValueId,
 };
 
 use crate::lift::LiftContext;
@@ -230,7 +230,7 @@ pub fn lift_mimg_sample_or_gather(
     block: BlockId,
     args: &MimgArgs<'_>,
     texture_binding: u32,
-    sampler_binding: u32,
+    sampler: SamplerRef,
     dim: ImageDim,
     pc: usize,
 ) -> Result<(), ShaderError> {
@@ -285,7 +285,7 @@ pub fn lift_mimg_sample_or_gather(
             vec4_f32,
             IrOp::ImageGather {
                 texture_binding,
-                sampler_binding,
+                sampler,
                 dim,
                 coords,
                 component,
@@ -312,7 +312,7 @@ pub fn lift_mimg_sample_or_gather(
         dref_present,
         IrOp::ImageSample {
             texture_binding,
-            sampler_binding,
+            sampler,
             dim,
             coords,
             lod,

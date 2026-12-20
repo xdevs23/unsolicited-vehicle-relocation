@@ -3,8 +3,8 @@
 use rspirv::dr::Operand;
 use spirv::{ImageOperands, Word};
 use uvr_shader_core::{
-    EmissionErrorKind, ImageConstOffset, ImageDim, ImageOffset, ImageSampleLod, IrType, ScalarType,
-    ShaderError, ShaderStage, ValueId,
+    EmissionErrorKind, ImageConstOffset, ImageDim, ImageOffset, ImageSampleLod, IrType, SamplerRef,
+    ScalarType, ShaderError, ShaderStage, ValueId,
 };
 
 use crate::emit_ops::Emitter;
@@ -30,7 +30,7 @@ impl ResolvedSampleLod {
 
 pub struct ImageSampleArgs {
     pub texture_binding: u32,
-    pub sampler_binding: u32,
+    pub sampler: SamplerRef,
     pub coords: ValueId,
     pub lod: ImageSampleLod,
     pub dref: Option<ValueId>,
@@ -48,7 +48,7 @@ struct SampleLaneInputs {
 
 pub struct ImageGatherArgs {
     pub texture_binding: u32,
-    pub sampler_binding: u32,
+    pub sampler: SamplerRef,
     pub coords: ValueId,
     pub component: u32,
     pub dref: Option<ValueId>,
@@ -152,36 +152,6 @@ impl Emitter<'_> {
         }
     }
 
-    fn load_sampled_image(
-        &mut self,
-        texture_binding: u32,
-        sampler_binding: u32,
-    ) -> Result<(Word, SampledTextureVar), ShaderError> {
-        let Some(&tex) = self.resources.sampled_textures.get(&texture_binding) else {
-            return Err(self.err(EmissionErrorKind::InvalidBindingIndex {
-                binding_index: texture_binding,
-            }));
-        };
-        let Some(&(samp_var, samp_ty)) = self.resources.samplers.get(&sampler_binding) else {
-            return Err(self.err(EmissionErrorKind::InvalidBindingIndex {
-                binding_index: sampler_binding,
-            }));
-        };
-        let tex_loaded = self
-            .builder
-            .load(tex.image_ty, None, tex.var, None, [])
-            .map_err(|_| self.err(EmissionErrorKind::BuilderFailed))?;
-        let samp_loaded = self
-            .builder
-            .load(samp_ty, None, samp_var, None, [])
-            .map_err(|_| self.err(EmissionErrorKind::BuilderFailed))?;
-        let sampled_img = self
-            .builder
-            .sampled_image(tex.sampled_image_ty, None, tex_loaded, samp_loaded)
-            .map_err(|_| self.err(EmissionErrorKind::BuilderFailed))?;
-        Ok((sampled_img, tex))
-    }
-
     fn emit_sample_lane(
         &mut self,
         sampled_img: Word,
@@ -272,8 +242,7 @@ impl Emitter<'_> {
         &mut self,
         args: &ImageSampleArgs,
     ) -> Result<EmittedValue, ShaderError> {
-        let (sampled_img, tex) =
-            self.load_sampled_image(args.texture_binding, args.sampler_binding)?;
+        let (sampled_img, tex) = self.load_sampled_image(args.texture_binding, args.sampler)?;
         if tex.dim.is_msaa() {
             return Err(self.err(EmissionErrorKind::UnsupportedOperation));
         }
@@ -315,12 +284,13 @@ impl Emitter<'_> {
                 ResolvedSampleLod::Grad(dx, dy) => (Some(pick(dx)), Some(pick(dy)), false, true),
             }
         };
-        let dual = coord_v.is_dual()
+        let dual = sampled_img.is_dual()
+            || coord_v.is_dual()
             || resolved_lod.is_dual()
             || dref_v.is_some_and(EmittedValue::is_dual);
         if dual {
             let lo = self.emit_sample_lane(
-                sampled_img,
+                sampled_img.lo(),
                 tex,
                 SampleLaneInputs {
                     coord_w: coord_v.lo(),
@@ -331,7 +301,7 @@ impl Emitter<'_> {
                 args.result_type,
             )?;
             let hi = self.emit_sample_lane(
-                sampled_img,
+                sampled_img.hi(),
                 tex,
                 SampleLaneInputs {
                     coord_w: coord_v.hi(),
@@ -344,7 +314,7 @@ impl Emitter<'_> {
             Ok(EmittedValue::Dual { lo, hi })
         } else {
             let res = self.emit_sample_lane(
-                sampled_img,
+                sampled_img.lo(),
                 tex,
                 SampleLaneInputs {
                     coord_w: coord_v.lo(),
@@ -362,8 +332,7 @@ impl Emitter<'_> {
         &mut self,
         args: &ImageGatherArgs,
     ) -> Result<EmittedValue, ShaderError> {
-        let (sampled_img, tex) =
-            self.load_sampled_image(args.texture_binding, args.sampler_binding)?;
+        let (sampled_img, tex) = self.load_sampled_image(args.texture_binding, args.sampler)?;
         if !matches!(tex.dim, ImageDim::D2 | ImageDim::D2Array | ImageDim::Cube) {
             return Err(self.err(EmissionErrorKind::UnsupportedOperation));
         }
@@ -391,6 +360,7 @@ impl Emitter<'_> {
             .types
             .const_u32(&mut self.builder, args.component.min(3));
         let gather_one = |this: &mut Self,
+                          img: Word,
                           c: Word,
                           d: Option<Word>,
                           off: Option<Word>|
@@ -401,20 +371,22 @@ impl Emitter<'_> {
             };
             let raw = if let Some(dref_w) = d {
                 this.builder
-                    .image_dref_gather(vec4_ty, None, sampled_img, c, dref_w, opt_mask, ops)
+                    .image_dref_gather(vec4_ty, None, img, c, dref_w, opt_mask, ops)
                     .map_err(|_| this.err(EmissionErrorKind::BuilderFailed))?
             } else {
                 this.builder
-                    .image_gather(vec4_ty, None, sampled_img, c, comp_id, opt_mask, ops)
+                    .image_gather(vec4_ty, None, img, c, comp_id, opt_mask, ops)
                     .map_err(|_| this.err(EmissionErrorKind::BuilderFailed))?
             };
             this.adapt_image_result(tex.sampled_scalar, args.result_type, raw)
         };
-        let dual = coord_v.is_dual()
+        let dual = sampled_img.is_dual()
+            || coord_v.is_dual()
             || dref_v.is_some_and(EmittedValue::is_dual)
             || off_val.is_some_and(EmittedValue::is_dual);
         let lo = gather_one(
             self,
+            sampled_img.lo(),
             coord_v.lo(),
             dref_v.map(EmittedValue::lo),
             off_val.map(EmittedValue::lo),
@@ -422,6 +394,7 @@ impl Emitter<'_> {
         if dual {
             let hi = gather_one(
                 self,
+                sampled_img.hi(),
                 coord_v.hi(),
                 dref_v.map(EmittedValue::hi),
                 off_val.map(EmittedValue::hi),

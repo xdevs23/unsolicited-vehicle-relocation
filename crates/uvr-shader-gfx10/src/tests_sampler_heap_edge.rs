@@ -1,0 +1,208 @@
+// SPDX-License-Identifier: MIT
+
+use uvr_shader_core::{
+    IndexUniformity, IrErrorKind, IrOp, SamplerRef, ShaderError, UserSgprContent,
+};
+
+use crate::descriptor_flow::DescriptorHeapKind;
+use crate::descriptor_flow_lattice::{ConflictSources, SgprOrigin, meet_origin};
+use crate::opcodes::{
+    SOP1_OP_MOV_B32, SOP1_OP_MOV_B64, SOPP_OP_BRANCH, SOPP_OP_CBRANCH_VCCZ, SOPP_OP_ENDPGM,
+};
+use crate::operand::SMEM_SOFFSET_NULL;
+use crate::tests_inline_samplers::{exp_mrt, mimg_sample, smem, sop1, sopp};
+use crate::tests_sampler_heap::{sampler_heap_user_layout, smem_soff, try_lift_fragment};
+
+const VOPC_OP_CMP_EQ_U32: u8 = 0xC2;
+
+fn vopc(op: u8, src0: u16, vsrc1: u8) -> u32 {
+    (0x3Eu32 << 25) | (u32::from(op) << 17) | (u32::from(vsrc1) << 9) | u32::from(src0 & 0x1FF)
+}
+
+#[test]
+fn lifts_x8_sampler_heap_fetch_and_s_mov_b64_handle_copy() {
+    let (user_sgprs, layout) = sampler_heap_user_layout();
+    let mut words = vec![
+        sop1(SOP1_OP_MOV_B32, 16, 11),
+        sop1(SOP1_OP_MOV_B32, 17, 0x80),
+    ];
+    words.extend_from_slice(&smem(0x03, 24, 8, 0x20));
+    words.extend_from_slice(&smem_soff(0x03, 0, 16, SMEM_SOFFSET_NULL, 0x20));
+    words.push(sop1(SOP1_OP_MOV_B64, 32, 4));
+    words.push(sop1(SOP1_OP_MOV_B64, 34, 6));
+    words.extend_from_slice(&mimg_sample(0xF, 1, 0, 0, 24, 0));
+    words.extend_from_slice(&mimg_sample(0xF, 1, 4, 0, 24, 32));
+    words.extend_from_slice(&exp_mrt(0, [0, 1, 2, 3], false));
+    words.extend_from_slice(&exp_mrt(1, [4, 5, 6, 7], true));
+    words.push(sopp(SOPP_OP_ENDPGM, 0));
+
+    let Ok(module) = try_lift_fragment(&words, user_sgprs, layout, None) else {
+        panic!("x8 sampler heap fetch + s_mov_b64 copy must lift");
+    };
+    let heap_samples: Vec<_> = module
+        .blocks
+        .iter()
+        .flat_map(|b| &b.instructions)
+        .filter(|i| {
+            matches!(
+                i.op,
+                IrOp::ImageSample {
+                    sampler: SamplerRef::Heap {
+                        uniformity: IndexUniformity::DrawUniform,
+                        ..
+                    },
+                    ..
+                }
+            )
+        })
+        .collect();
+    assert_eq!(heap_samples.len(), 2);
+}
+
+#[test]
+fn classifies_vcc_divergent_diamond_phi_sampler_heap_index_as_non_uniform() {
+    let (user_sgprs, layout) = sampler_heap_user_layout();
+    let mut words = vec![
+        sop1(SOP1_OP_MOV_B32, 16, 11),
+        sop1(SOP1_OP_MOV_B32, 17, 0x80),
+    ];
+    words.extend_from_slice(&smem(0x03, 20, 8, 0x20));
+    words.push(vopc(VOPC_OP_CMP_EQ_U32, 0x80, 0));
+    words.push(sopp(SOPP_OP_CBRANCH_VCCZ, 3));
+    words.extend_from_slice(&smem_soff(0x02, 0, 16, SMEM_SOFFSET_NULL, 0x00));
+    words.push(sopp(SOPP_OP_BRANCH, 2));
+    words.extend_from_slice(&smem_soff(0x02, 0, 16, SMEM_SOFFSET_NULL, 0x10));
+    words.extend_from_slice(&mimg_sample(0xF, 1, 0, 0, 20, 0));
+    words.extend_from_slice(&exp_mrt(0, [0, 1, 2, 3], true));
+    words.push(sopp(SOPP_OP_ENDPGM, 0));
+
+    let Ok(module) = try_lift_fragment(&words, user_sgprs, layout, None) else {
+        panic!("vcc-divergent phi sampler heap shader must lift");
+    };
+    assert!(
+        module
+            .blocks
+            .iter()
+            .flat_map(|b| &b.instructions)
+            .any(|i| matches!(i.op, IrOp::Phi { .. }))
+    );
+    assert!(
+        module
+            .blocks
+            .iter()
+            .flat_map(|b| &b.instructions)
+            .any(|i| matches!(
+                i.op,
+                IrOp::ImageSample {
+                    sampler: SamplerRef::Heap {
+                        uniformity: IndexUniformity::NonUniform,
+                        ..
+                    },
+                    ..
+                }
+            ))
+    );
+}
+
+#[test]
+fn rejects_non_zero_heap_high_sgpr_bad_width_negative_null_offset_and_srsrc_overlap() {
+    let (user_sgprs, layout) = sampler_heap_user_layout();
+
+    let mut bad_hi = vec![sop1(SOP1_OP_MOV_B32, 16, 11), sop1(SOP1_OP_MOV_B32, 17, 9)];
+    bad_hi.extend_from_slice(&smem(0x03, 20, 8, 0x20));
+    bad_hi.extend_from_slice(&smem_soff(0x02, 0, 16, SMEM_SOFFSET_NULL, 0x10));
+    bad_hi.extend_from_slice(&mimg_sample(0xF, 1, 0, 0, 20, 0));
+    bad_hi.extend_from_slice(&exp_mrt(0, [0, 1, 2, 3], true));
+    bad_hi.push(sopp(SOPP_OP_ENDPGM, 0));
+    assert!(matches!(
+        try_lift_fragment(&bad_hi, user_sgprs, layout.clone(), None),
+        Err(ShaderError::InvalidIr {
+            reason: IrErrorKind::ConflictingDescriptorSource,
+            ..
+        })
+    ));
+
+    let mut bad_width = vec![
+        sop1(SOP1_OP_MOV_B32, 16, 11),
+        sop1(SOP1_OP_MOV_B32, 17, 0x80),
+    ];
+    bad_width.extend_from_slice(&smem_soff(0x00, 0, 16, SMEM_SOFFSET_NULL, 0x10));
+    bad_width.push(sopp(SOPP_OP_ENDPGM, 0));
+    assert!(matches!(
+        try_lift_fragment(&bad_width, user_sgprs, layout.clone(), None),
+        Err(ShaderError::InvalidIr {
+            reason: IrErrorKind::ConflictingDescriptorSource,
+            ..
+        })
+    ));
+
+    let neg16_21bit = u32::from_ne_bytes((-16i32).to_ne_bytes()) & 0x001F_FFFF;
+    let mut neg_off = vec![
+        sop1(SOP1_OP_MOV_B32, 16, 11),
+        sop1(SOP1_OP_MOV_B32, 17, 0x80),
+    ];
+    neg_off.extend_from_slice(&smem(0x03, 20, 8, 0x20));
+    neg_off.extend_from_slice(&smem_soff(0x02, 0, 16, SMEM_SOFFSET_NULL, neg16_21bit));
+    neg_off.extend_from_slice(&mimg_sample(0xF, 1, 0, 0, 20, 0));
+    neg_off.extend_from_slice(&exp_mrt(0, [0, 1, 2, 3], true));
+    neg_off.push(sopp(SOPP_OP_ENDPGM, 0));
+    assert!(matches!(
+        try_lift_fragment(&neg_off, user_sgprs, layout.clone(), None),
+        Err(ShaderError::InvalidIr {
+            reason: IrErrorKind::InvalidSamplerHeapOffset { offset: -16 },
+            ..
+        })
+    ));
+
+    let mut partial_srsrc = vec![
+        sop1(SOP1_OP_MOV_B32, 16, 11),
+        sop1(SOP1_OP_MOV_B32, 17, 0x80),
+    ];
+    partial_srsrc.extend_from_slice(&smem_soff(0x02, 24, 16, SMEM_SOFFSET_NULL, 0x10));
+    partial_srsrc.extend_from_slice(&mimg_sample(0xF, 1, 0, 0, 20, 24));
+    partial_srsrc.extend_from_slice(&exp_mrt(0, [0, 1, 2, 3], true));
+    partial_srsrc.push(sopp(SOPP_OP_ENDPGM, 0));
+    assert!(matches!(
+        try_lift_fragment(&partial_srsrc, user_sgprs, layout, None),
+        Err(ShaderError::InvalidIr {
+            reason: IrErrorKind::ConflictingDescriptorSource,
+            ..
+        })
+    ));
+}
+
+#[test]
+fn meet_origin_is_commutative_associative_and_idempotent() {
+    let samples = [
+        SgprOrigin::Unvisited,
+        SgprOrigin::Const(0),
+        SgprOrigin::Const(7),
+        SgprOrigin::UserBase(UserSgprContent::SamplerHeapBase),
+        SgprOrigin::UserBase(UserSgprContent::DescriptorTable { parameter: 0 }),
+        SgprOrigin::TableFetch {
+            parameter: 0,
+            slot: 1,
+        },
+        SgprOrigin::HeapFetch {
+            heap: DescriptorHeapKind::Sampler,
+            lane: 0,
+        },
+        SgprOrigin::Unknown,
+        SgprOrigin::Conflict(ConflictSources::CONST),
+        SgprOrigin::Conflict(ConflictSources::SAMPLER_HEAP_BASE.union(ConflictSources::UNKNOWN)),
+    ];
+    for &a in &samples {
+        assert_eq!(meet_origin(a, a), a);
+        assert_eq!(meet_origin(SgprOrigin::Unvisited, a), a);
+        assert_eq!(meet_origin(a, SgprOrigin::Unvisited), a);
+        for &b in &samples {
+            assert_eq!(meet_origin(a, b), meet_origin(b, a));
+            for &c in &samples {
+                assert_eq!(
+                    meet_origin(meet_origin(a, b), c),
+                    meet_origin(a, meet_origin(b, c))
+                );
+            }
+        }
+    }
+}

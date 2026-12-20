@@ -186,13 +186,37 @@ const fn sdst_in_range(dst: ScalarDst, width: u8, start: u8, end: u8) -> bool {
     }
 }
 
-const fn inst_uses_resource_descriptor(kind: &Gfx10InstKind, dst: u8) -> bool {
+pub(crate) const fn inst_resource_descriptor_range(kind: &Gfx10InstKind) -> Option<(u8, u8)> {
     match kind {
-        Gfx10InstKind::Smem { op, sbase, .. } if smem_uses_buffer_descriptor(*op) => *sbase == dst,
-        Gfx10InstKind::Mubuf { srsrc, .. }
-        | Gfx10InstKind::Mtbuf { srsrc, .. }
-        | Gfx10InstKind::Mimg { srsrc, .. } => *srsrc == dst,
-        _ => false,
+        Gfx10InstKind::Smem { op, sbase, .. } if smem_uses_buffer_descriptor(*op) => {
+            Some((*sbase, sbase.saturating_add(4)))
+        }
+        Gfx10InstKind::Mubuf { srsrc, .. } | Gfx10InstKind::Mtbuf { srsrc, .. } => {
+            Some((*srsrc, srsrc.saturating_add(4)))
+        }
+        Gfx10InstKind::Mimg { srsrc, r128, .. } => {
+            let dwords = if *r128 { 4 } else { 8 };
+            Some((*srsrc, srsrc.saturating_add(dwords)))
+        }
+        _ => None,
+    }
+}
+
+pub(crate) const fn inst_uses_resource_descriptor(
+    kind: &Gfx10InstKind,
+    start: u8,
+    end: u8,
+) -> bool {
+    match inst_resource_descriptor_range(kind) {
+        Some((r_start, r_end)) => ranges_overlap(r_start, r_end, start, end),
+        None => false,
+    }
+}
+
+const fn inst_matches_resource_descriptor_base(kind: &Gfx10InstKind, dst: u8) -> bool {
+    match inst_resource_descriptor_range(kind) {
+        Some((r_start, _)) => r_start == dst,
+        None => false,
     }
 }
 
@@ -207,7 +231,7 @@ const fn inst_uses_sampler_descriptor(kind: &Gfx10InstKind, dst: u8, dwords: u8)
     )
 }
 
-fn inst_reads_scalar_range(kind: &Gfx10InstKind, start: u8, end: u8) -> bool {
+pub(crate) fn inst_reads_scalar_range(kind: &Gfx10InstKind, start: u8, end: u8) -> bool {
     match kind {
         Gfx10InstKind::Sopc { op, src0, src1 } => {
             let width = if matches!(op, 18 | 19) { 2 } else { 1 };
@@ -372,7 +396,7 @@ pub fn find_descriptor_fetch_pcs(program: &DecodedProgram) -> HashMap<usize, Des
         let mut used_as_sampler = false;
         let mut used_as_scalar_data = false;
         for later in &program.instructions[idx + 1..] {
-            if inst_uses_resource_descriptor(&later.kind, *dst) {
+            if inst_matches_resource_descriptor_base(&later.kind, *dst) {
                 used_as_resource = true;
             }
             if inst_uses_sampler_descriptor(&later.kind, *dst, dwords) {

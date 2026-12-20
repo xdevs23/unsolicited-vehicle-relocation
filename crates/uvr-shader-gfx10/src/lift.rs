@@ -3,11 +3,13 @@
 use std::collections::HashMap;
 
 use uvr_shader_core::{
-    BlockId, DecodedContainer, InterpolationMode, IrModule, IrType, ShaderError, ValueId, WaveSize,
+    BlockId, DecodedContainer, InterpolationMode, IrModule, IrType, RootArgumentLayout,
+    ShaderError, ValueId, WaveSize,
 };
 
 use crate::cfg::ControlFlowGraph;
 use crate::decoder::{DecodedProgram, Gfx10InstKind};
+use crate::descriptor_flow::{DescriptorFlowAnalysis, analyze_descriptor_flow};
 use crate::descriptor_track::{DescriptorFetchKind, find_descriptor_fetch_pcs, ranges_overlap};
 use crate::inline_sampler::InlineSamplerTracker;
 use crate::ir_dce::eliminate_dead_instructions;
@@ -23,11 +25,12 @@ use crate::lift_sop2::{lift_sop2, lift_sopc};
 use crate::lift_sopk::lift_sopk;
 use crate::lift_vector::{VopArgs, lift_vop};
 use crate::lift_vop3p::{Vop3pArgs, lift_vop3p};
-use crate::opcodes::{
-    SOP1_OP_SWAPPC_B64, VOP_SWAP_B32, VOP2_BASE, sop1_writes_exec, vopc_writes_exec,
+use crate::program_scan::{
+    program_has_fetch_shader, program_has_vintrp, program_max_vgpr, program_writes_exec,
 };
-use crate::operand::{ScalarDst, SrcOperand};
+use crate::root_user_data::resolve_effective_root_layout;
 use crate::ssa::SsaBuilder;
+use crate::uniformity::resolve_sampler_heap_uniformity;
 
 #[derive(Default)]
 pub struct BlockCseCache {
@@ -77,6 +80,7 @@ pub struct LiftContext<'a> {
     pub container: &'a DecodedContainer,
     pub ssa: SsaBuilder,
     pub descriptor_fetch_pcs: HashMap<usize, DescriptorFetchKind>,
+    pub descriptor_flow: DescriptorFlowAnalysis,
     pub sgpr_descriptor_slot: HashMap<u8, (u32, u8)>,
     pub cse_cache: BlockCseCache,
     pub inline_samplers: InlineSamplerTracker,
@@ -84,85 +88,33 @@ pub struct LiftContext<'a> {
     pub active_dpp: Option<ActiveDpp>,
 }
 
-fn program_writes_exec(program: &DecodedProgram) -> bool {
-    program.instructions.iter().any(|inst| match &inst.kind {
-        Gfx10InstKind::Sop1 { op, sdst, .. } => sdst.is_exec() || sop1_writes_exec(*op),
-        Gfx10InstKind::Sop2 { sdst, .. }
-        | Gfx10InstKind::Sopk { sdst, .. }
-        | Gfx10InstKind::Smem { sdata: sdst, .. } => sdst.is_exec(),
-        Gfx10InstKind::Vop { op, sdst, .. } => {
-            sdst.is_some_and(ScalarDst::is_exec)
-                || (*op < VOP2_BASE && u8::try_from(*op).is_ok_and(vopc_writes_exec))
-        }
-        _ => false,
-    })
-}
-
-fn program_has_vintrp(program: &DecodedProgram) -> bool {
-    program
-        .instructions
-        .iter()
-        .any(|inst| matches!(inst.kind, Gfx10InstKind::Vintrp { .. }))
-}
-
-fn program_has_fetch_shader(program: &DecodedProgram) -> bool {
-    program.instructions.iter().any(|inst| {
-        matches!(
-            inst.kind,
-            Gfx10InstKind::Sop1 {
-                op: SOP1_OP_SWAPPC_B64,
-                ..
-            }
-        )
-    })
-}
-
-fn program_max_vgpr(program: &DecodedProgram, input_vgprs: u8) -> u8 {
-    let mut max_v = input_vgprs.saturating_sub(1);
-    for inst in &program.instructions {
-        match &inst.kind {
-            Gfx10InstKind::Vop { op, vdst, src0, .. } => {
-                max_v = max_v.max(*vdst);
-                if *op == VOP_SWAP_B32
-                    && let SrcOperand::Vgpr(src_v) = *src0
-                {
-                    max_v = max_v.max(src_v);
-                }
-            }
-            Gfx10InstKind::Vop3p { vdst, .. }
-            | Gfx10InstKind::Vintrp { vdst, .. }
-            | Gfx10InstKind::Ds { vdst, .. }
-            | Gfx10InstKind::Flat { vdst, .. } => max_v = max_v.max(*vdst),
-            Gfx10InstKind::Mubuf { vdata, .. }
-            | Gfx10InstKind::Mtbuf { vdata, .. }
-            | Gfx10InstKind::Mimg { vdata, .. } => max_v = max_v.max(vdata.saturating_add(3)),
-            _ => {}
-        }
-    }
-    max_v
+struct LiftInit {
+    has_exec_writes: bool,
+    descriptor_fetch_pcs: HashMap<usize, DescriptorFetchKind>,
+    descriptor_flow: DescriptorFlowAnalysis,
+    inline_samplers: InlineSamplerTracker,
+    max_vgpr: u8,
 }
 
 impl<'a> LiftContext<'a> {
-    pub fn new(
+    fn new(
         container: &'a DecodedContainer,
         wave_size: WaveSize,
         cfg: &ControlFlowGraph,
-        has_exec_writes: bool,
-        descriptor_fetch_pcs: HashMap<usize, DescriptorFetchKind>,
-        inline_samplers: InlineSamplerTracker,
-        max_vgpr: u8,
+        init: LiftInit,
     ) -> Self {
         let preds = cfg.blocks.iter().map(|b| b.preds.clone()).collect();
         let mut ssa = SsaBuilder::new(preds, wave_size);
-        ssa.set_exec_modified(has_exec_writes);
+        ssa.set_exec_modified(init.has_exec_writes);
         Self {
             container,
             ssa,
-            descriptor_fetch_pcs,
+            descriptor_fetch_pcs: init.descriptor_fetch_pcs,
+            descriptor_flow: init.descriptor_flow,
             sgpr_descriptor_slot: HashMap::new(),
             cse_cache: BlockCseCache::default(),
-            inline_samplers,
-            max_vgpr,
+            inline_samplers: init.inline_samplers,
+            max_vgpr: init.max_vgpr,
             active_dpp: None,
         }
     }
@@ -423,20 +375,31 @@ pub fn lift_module(
     container: &DecodedContainer,
     program: &DecodedProgram,
     cfg: &ControlFlowGraph,
+    root_layout: Option<&RootArgumentLayout>,
 ) -> Result<IrModule, ShaderError> {
+    let effective_root_layout = resolve_effective_root_layout(container, root_layout)?;
     let has_exec_writes = program_writes_exec(program);
     let descriptor_fetch_pcs = find_descriptor_fetch_pcs(program);
-    let inline_samplers =
-        InlineSamplerTracker::analyze(program, cfg, &descriptor_fetch_pcs, &container.bindings);
+    let descriptor_flow = analyze_descriptor_flow(container, program, cfg)?;
+    let inline_samplers = InlineSamplerTracker::analyze(
+        program,
+        cfg,
+        &descriptor_fetch_pcs,
+        &descriptor_flow,
+        &container.bindings,
+    );
     let max_vgpr = program_max_vgpr(program, container.register_contract.input_vgpr_count);
     let mut ctx = LiftContext::new(
         container,
         program.wave_size,
         cfg,
-        has_exec_writes,
-        descriptor_fetch_pcs,
-        inline_samplers,
-        max_vgpr,
+        LiftInit {
+            has_exec_writes,
+            descriptor_fetch_pcs,
+            descriptor_flow,
+            inline_samplers,
+            max_vgpr,
+        },
     );
     ctx.seed_entry_registers(
         program_has_vintrp(program),
@@ -464,7 +427,8 @@ pub fn lift_module(
     }
 
     let inline_samplers = ctx.inline_samplers.bindings_by_slot().clone();
-    let blocks = ctx.ssa.finish();
+    let mut blocks = ctx.ssa.finish();
+    resolve_sampler_heap_uniformity(&mut blocks);
     let mut module = IrModule {
         stage: container.stage,
         hw_stage: container.hw_stage,
@@ -472,6 +436,7 @@ pub fn lift_module(
         workgroup_size: container.register_contract.workgroup_size,
         entry_block: BlockId(0),
         bindings: Vec::new(),
+        root_argument_layout: effective_root_layout,
         blocks,
     };
     eliminate_dead_instructions(&mut module);

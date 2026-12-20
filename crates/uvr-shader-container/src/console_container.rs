@@ -4,9 +4,11 @@ use std::io::Read;
 
 use flate2::read::ZlibDecoder;
 use uvr_shader_core::{
-    ContainerErrorKind, DecodedContainer, RegisterContract, ShaderError, ShaderStage, WaveSize,
+    ContainerErrorKind, DecodedContainer, RegisterContract, ShaderError, ShaderStage,
+    UserSgprLayout, WaveSize,
 };
 
+use crate::fssm_user_data::parse_fssm_user_data;
 use crate::io::{XDAT_MAGIC, invalid, read_u32, read_u64, read_usize_u32};
 
 const DXIL_MAGIC: &[u8; 4] = b"DXIL";
@@ -43,6 +45,7 @@ struct FssmRegisterMetadata {
     user_sgpr_count: u8,
     input_vgpr_count: u8,
     workgroup_id_enables: [bool; 3],
+    user_sgpr_layout: UserSgprLayout,
 }
 
 enum InnerBinary<'a> {
@@ -221,10 +224,13 @@ fn parse_fssm_register_metadata(
 ) -> Result<FssmRegisterMetadata, ShaderError> {
     if stage == ShaderStage::Compute {
         if code_off < FSSM_COMPUTE_RSRC2_END || fssm.len() < FSSM_COMPUTE_RSRC2_END {
+            let user_sgpr_layout =
+                parse_fssm_user_data(fssm, stage, DEFAULT_USER_SGPR_COUNT, code_off, base_offset)?;
             return Ok(FssmRegisterMetadata {
                 user_sgpr_count: DEFAULT_USER_SGPR_COUNT,
                 input_vgpr_count: DEFAULT_COMPUTE_INPUT_VGPR_COUNT,
                 workgroup_id_enables: [false; 3],
+                user_sgpr_layout,
             });
         }
         let rsrc2 = read_u32(fssm, FSSM_COMPUTE_RSRC2_OFFSET, base_offset)?;
@@ -242,10 +248,13 @@ fn parse_fssm_register_metadata(
         ];
         let tidig_comp_cnt = ((rsrc2 >> 11) & 3).to_le_bytes()[0];
         let input_vgpr_count = tidig_comp_cnt.saturating_add(1).min(3);
+        let user_sgpr_layout =
+            parse_fssm_user_data(fssm, stage, user_sgpr_count, code_off, base_offset)?;
         return Ok(FssmRegisterMetadata {
             user_sgpr_count,
             input_vgpr_count,
             workgroup_id_enables,
+            user_sgpr_layout,
         });
     }
 
@@ -257,10 +266,13 @@ fn parse_fssm_register_metadata(
             ContainerErrorKind::MalformedHeader,
         ));
     }
+    let user_sgpr_layout =
+        parse_fssm_user_data(fssm, stage, user_sgpr_count, code_off, base_offset)?;
     Ok(FssmRegisterMetadata {
         user_sgpr_count,
         input_vgpr_count: DEFAULT_INPUT_VGPR_COUNT,
         workgroup_id_enables: [false; 3],
+        user_sgpr_layout,
     })
 }
 
@@ -414,6 +426,7 @@ pub fn decode_console_dxil(
             vertex_inputs: Vec::new(),
             fragment_attr_locations: Vec::new(),
         },
+        user_sgpr_layout: metadata.user_sgpr_layout,
         content_digest,
     })
 }

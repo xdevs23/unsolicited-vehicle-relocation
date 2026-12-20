@@ -3,7 +3,8 @@
 use std::collections::BTreeSet;
 
 use uvr_shader_core::{
-    BlockId, BuiltInKind, ImageOffset, ImageSampleLod, IrModule, IrOp, SubgroupOp, ValueId,
+    BlockId, BuiltInKind, ImageOffset, ImageSampleLod, IrModule, IrOp, SamplerRef, SubgroupOp,
+    ValueId,
 };
 
 use crate::cfg_order::order_blocks_rpo;
@@ -44,13 +45,21 @@ fn any_dual(ids: &[ValueId], dual: &BTreeSet<ValueId>) -> bool {
     ids.iter().any(|id| dual.contains(id))
 }
 
+fn sampler_is_dual(sampler: SamplerRef, dual: &BTreeSet<ValueId>) -> bool {
+    matches!(sampler, SamplerRef::Heap { index, .. } if dual.contains(&index))
+}
+
 fn image_sample_dual(
+    sampler: SamplerRef,
     coords: ValueId,
     lod: ImageSampleLod,
     dref: Option<ValueId>,
     dual: &BTreeSet<ValueId>,
 ) -> bool {
-    dual.contains(&coords) || lod_is_dual(lod, dual) || opt_is_dual(dref, dual)
+    sampler_is_dual(sampler, dual)
+        || dual.contains(&coords)
+        || lod_is_dual(lod, dual)
+        || opt_is_dual(dref, dual)
 }
 
 fn image_op_produces_dual(op: &IrOp, dual: &BTreeSet<ValueId>) -> bool {
@@ -63,15 +72,21 @@ fn image_op_produces_dual(op: &IrOp, dual: &BTreeSet<ValueId>) -> bool {
             ..
         } => dual.contains(coords) || (dim.is_msaa() && opt_is_dual(*sample, dual)),
         IrOp::ImageSample {
-            coords, lod, dref, ..
-        } => image_sample_dual(*coords, *lod, *dref, dual),
+            sampler,
+            coords,
+            lod,
+            dref,
+            ..
+        } => image_sample_dual(*sampler, *coords, *lod, *dref, dual),
         IrOp::ImageGather {
+            sampler,
             coords,
             dref,
             offset,
             ..
         } => {
-            dual.contains(coords)
+            sampler_is_dual(*sampler, dual)
+                || dual.contains(coords)
                 || opt_is_dual(*dref, dual)
                 || matches!(offset, ImageOffset::Dynamic(id) if dual.contains(id))
         }
@@ -142,6 +157,7 @@ fn op_produces_dual(
         | IrOp::ImageSample { .. }
         | IrOp::ImageGather { .. } => image_op_produces_dual(op, dual),
         IrOp::Const { .. }
+        | IrOp::LoadRootConstant { .. }
         | IrOp::LoadInput { .. }
         | IrOp::BufferStore { .. }
         | IrOp::ImageStore { .. }

@@ -102,6 +102,7 @@ fn lift_compute(words: &[u32]) -> IrModule {
             vertex_inputs: Vec::new(),
             fragment_attr_locations: Vec::new(),
         },
+        user_sgpr_layout: uvr_shader_core::UserSgprLayout::default(),
         content_digest: [0x10u8; 32],
     };
     let mut store = LayerStore::new();
@@ -109,7 +110,7 @@ fn lift_compute(words: &[u32]) -> IrModule {
     let Ok(lifter) = store.one::<IsaLifterSlot>() else {
         panic!("gfx10 lifter must be registered");
     };
-    match lifter.lift(&container) {
+    match lifter.lift(&container, None) {
         Ok(module) => module,
         Err(err) => panic!("expected compute shader to lift cleanly, got {err}"),
     }

@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 
-use uvr_shader_core::{BlockId, ImageDim, IrOp, IrType, ScalarType, ShaderError, ValueId};
+use uvr_shader_core::{
+    BlockId, ImageDim, IndexUniformity, IrOp, IrType, SamplerRef, ScalarType, ShaderError, ValueId,
+};
 
 use crate::lift::LiftContext;
 use crate::lift_atomic::lift_mimg_atomic;
@@ -200,19 +202,18 @@ pub fn lift_mimg(
             lift_mimg_atomic(ctx, block, args, texture_binding, dim, pc)?;
         }
         0x20..=0x5F => {
-            let sampler_binding = ctx
-                .inline_samplers
-                .resolve_for_op(block, pc)
-                .unwrap_or_else(|| ctx.resolve_descriptor_slot(args.ssamp));
-            lift_mimg_sample_or_gather(
-                ctx,
-                block,
-                args,
-                texture_binding,
-                sampler_binding,
-                dim,
-                pc,
-            )?;
+            let sampler = if let Some(slot) = ctx.inline_samplers.resolve_for_op(block, pc) {
+                SamplerRef::Binding(slot)
+            } else if ctx.descriptor_flow.is_sampler_heap_mimg(block, pc) {
+                let index = ctx.ssa.read_reg(RegKey::Sgpr(args.ssamp), block);
+                SamplerRef::Heap {
+                    index,
+                    uniformity: IndexUniformity::NonUniform,
+                }
+            } else {
+                SamplerRef::Binding(ctx.resolve_descriptor_slot(args.ssamp))
+            };
+            lift_mimg_sample_or_gather(ctx, block, args, texture_binding, sampler, dim, pc)?;
         }
         _ => {
             return Err(ShaderError::UnsupportedInstruction {

@@ -4,7 +4,8 @@ use uvr_gfx_core::{
     ContentDigest, DescriptorBindingKind, DrawVariantKey, GfxError, ImageComponentType,
     ImageViewKind, IndexStripCut, InputElementSummary, PipelineBlendSummary,
     PipelineDepthStencilSummary, PipelineLayoutDesc, PipelineRasterizerSummary,
-    PipelineStateDescriptor, PipelineTopologyClass, PixelFormat, PrimitiveTopology, ShaderStage,
+    PipelineStateDescriptor, PipelineTopologyClass, PixelFormat, PrimitiveTopology,
+    RootArgumentKind, RootArgumentLayout, ShaderStage,
 };
 
 fn feed_u8(h: &mut blake3::Hasher, value: u8) -> &mut blake3::Hasher {
@@ -93,24 +94,65 @@ const fn image_view_kind_tag(kind: Option<ImageViewKind>) -> u8 {
     }
 }
 
-#[must_use]
-pub fn stage_cache_key(stage: ShaderStage, bytecode_digest: ContentDigest) -> ContentDigest {
+fn feed_root_argument_layout<'a>(
+    h: &'a mut blake3::Hasher,
+    layout: Option<&RootArgumentLayout>,
+) -> Result<&'a mut blake3::Hasher, GfxError> {
+    match layout {
+        None => Ok(feed_u8(h, 0)),
+        Some(layout) => {
+            let params = layout.parameters();
+            let mut h = feed_u8(h, 1);
+            h = feed_len(h, params.len())?;
+            for &param in params {
+                match param {
+                    RootArgumentKind::DescriptorTable => {
+                        h = feed_u8(h, 0);
+                    }
+                    RootArgumentKind::RootConstants { num_32bit_values } => {
+                        h = feed_u8(h, 1);
+                        h = feed_u32(h, num_32bit_values);
+                    }
+                    RootArgumentKind::RootCbv => {
+                        h = feed_u8(h, 2);
+                    }
+                    RootArgumentKind::RootSrv => {
+                        h = feed_u8(h, 3);
+                    }
+                    RootArgumentKind::RootUav => {
+                        h = feed_u8(h, 4);
+                    }
+                }
+            }
+            Ok(h)
+        }
+    }
+}
+
+pub fn stage_cache_key(
+    stage: ShaderStage,
+    bytecode_digest: ContentDigest,
+    root_layout: Option<&RootArgumentLayout>,
+) -> Result<ContentDigest, GfxError> {
     let mut hasher = blake3::Hasher::new();
-    let mut h = hasher.update(b"uvr-stage-v1");
+    let mut h = hasher.update(b"uvr-stage-v2");
     h = feed_u8(h, stage.rank());
     h = h.update(bytecode_digest.as_bytes());
-    ContentDigest::from_bytes(*h.finalize().as_bytes())
+    h = feed_root_argument_layout(h, root_layout)?;
+    Ok(ContentDigest::from_bytes(*h.finalize().as_bytes()))
 }
 
 pub fn emitted_stage_cache_key(
     stage: ShaderStage,
     bytecode_digest: ContentDigest,
+    root_layout: Option<&RootArgumentLayout>,
     inline_remap: &[(u32, u32)],
 ) -> Result<ContentDigest, GfxError> {
     let mut hasher = blake3::Hasher::new();
-    let mut h = hasher.update(b"uvr-emitted-stage-v1");
+    let mut h = hasher.update(b"uvr-emitted-stage-v2");
     h = feed_u8(h, stage.rank());
     h = h.update(bytecode_digest.as_bytes());
+    h = feed_root_argument_layout(h, root_layout)?;
     h = feed_len(h, inline_remap.len())?;
     for &(old_binding, new_binding) in inline_remap {
         h = feed_u32(h, old_binding);

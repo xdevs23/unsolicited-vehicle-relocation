@@ -120,7 +120,7 @@ fn rejects_illegal_image_dim_combinations_in_spirv_emitter() {
         ),
         IrOp::ImageGather {
             texture_binding: 0,
-            sampler_binding: 0,
+            sampler: uvr_shader_core::SamplerRef::Binding(0),
             dim: ImageDim::Cube,
             coords: ValueId(4),
             component: 0,
@@ -129,7 +129,7 @@ fn rejects_illegal_image_dim_combinations_in_spirv_emitter() {
         },
         IrOp::ImageGather {
             texture_binding: 0,
-            sampler_binding: 0,
+            sampler: uvr_shader_core::SamplerRef::Binding(0),
             dim: ImageDim::Cube,
             coords: ValueId(4),
             component: 0,
@@ -138,7 +138,7 @@ fn rejects_illegal_image_dim_combinations_in_spirv_emitter() {
         },
         IrOp::ImageGather {
             texture_binding: 0,
-            sampler_binding: 0,
+            sampler: uvr_shader_core::SamplerRef::Binding(0),
             dim: ImageDim::D1Array,
             coords: ValueId(3),
             component: 0,

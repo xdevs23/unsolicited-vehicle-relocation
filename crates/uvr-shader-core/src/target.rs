@@ -2,8 +2,8 @@
 
 use bitflags::bitflags;
 use uvr_gfx_core::{
-    GpuCapabilities, GpuFeatureFlags, PipelineStageMask, SubgroupControlFlags,
-    SubgroupOperationFlags,
+    GpuCapabilities, GpuFeatureFlags, PipelineStageMask, SAMPLER_HEAP_DESCRIPTOR_SET,
+    SubgroupControlFlags, SubgroupOperationFlags,
 };
 
 bitflags! {
@@ -16,6 +16,7 @@ bitflags! {
         const INT64 = 1 << 4;
         const STORAGE_IMAGE_FORMATLESS = 1 << 5;
         const STORAGE_IMAGE_MULTISAMPLE = 1 << 6;
+        const SAMPLER_HEAP_INDEXING = 1 << 7;
     }
 }
 
@@ -68,6 +69,13 @@ impl LoweringTarget {
                 features.insert(lowering_flag);
             }
         }
+        if caps
+            .features
+            .contains(GpuFeatureFlags::SAMPLER_HEAP_INDEXING)
+            && caps.limits.max_bound_descriptor_sets > SAMPLER_HEAP_DESCRIPTOR_SET
+        {
+            features.insert(LoweringFeatureFlags::SAMPLER_HEAP_INDEXING);
+        }
 
         Self {
             subgroup_size: caps.subgroup.size,
@@ -115,5 +123,109 @@ impl LoweringTarget {
     pub const fn supports_storage_image_multisample(&self) -> bool {
         self.features
             .contains(LoweringFeatureFlags::STORAGE_IMAGE_MULTISAMPLE)
+    }
+
+    #[must_use]
+    pub const fn supports_sampler_heap_indexing(&self) -> bool {
+        self.features
+            .contains(LoweringFeatureFlags::SAMPLER_HEAP_INDEXING)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use uvr_gfx_core::{
+        Alignment, ApiVersion, DeviceKind, DeviceLimits, DriverIdentity, GpuCapabilities,
+        GpuFeatureFlags, PipelineCacheIdentity, PipelineStageMask, SAMPLER_HEAP_DESCRIPTOR_SET,
+        SubgroupCapabilities, SubgroupControlFlags, SubgroupOperationFlags,
+    };
+
+    use super::LoweringTarget;
+
+    fn make_caps(features: GpuFeatureFlags, max_bound_descriptor_sets: u32) -> GpuCapabilities {
+        let Ok(align_64) = Alignment::new(64) else {
+            panic!("64 is a valid power-of-two alignment");
+        };
+        GpuCapabilities {
+            device_name: String::from("test-gpu"),
+            device_kind: DeviceKind::Discrete,
+            vendor_id: 0,
+            device_id: 0,
+            device_uuid: [0; 16],
+            api_version: ApiVersion {
+                major: 1,
+                minor: 3,
+                patch: 0,
+            },
+            driver: DriverIdentity {
+                name: String::from("test"),
+                info: String::new(),
+                version: 1,
+                driver_uuid: [0; 16],
+            },
+            pipeline_cache_id: PipelineCacheIdentity {
+                vendor_id: 0,
+                device_id: 0,
+                cache_uuid: [0; 16],
+                driver_version: 1,
+            },
+            pipeline_cache_probe: None,
+            subgroup: SubgroupCapabilities {
+                size: 32,
+                min_size: Some(32),
+                max_size: Some(64),
+                max_compute_workgroup_subgroups: None,
+                supported_stages: PipelineStageMask::all(),
+                required_size_stages: PipelineStageMask::COMPUTE,
+                quad_operations_in_all_stages: true,
+                operations: SubgroupOperationFlags::all(),
+                controls: SubgroupControlFlags::SIZE_CONTROL,
+            },
+            limits: DeviceLimits {
+                buffer_image_granularity: align_64,
+                non_coherent_atom_size: align_64,
+                min_memory_map_alignment: align_64,
+                min_uniform_buffer_offset_alignment: align_64,
+                min_storage_buffer_offset_alignment: align_64,
+                min_texel_buffer_offset_alignment: align_64,
+                optimal_buffer_copy_offset_alignment: align_64,
+                optimal_buffer_copy_row_pitch_alignment: align_64,
+                max_memory_allocation_count: 1024,
+                max_memory_allocation_size: 1 << 30,
+                max_buffer_size: Some(1 << 30),
+                max_compute_shared_memory_size: 32_768,
+                max_uniform_buffer_range: 65_536,
+                max_storage_buffer_range: 134_217_728,
+                max_bound_descriptor_sets,
+                max_push_constants_size: 256,
+            },
+            queue_families: Vec::new(),
+            memory_heaps: Vec::new(),
+            memory_types: Vec::new(),
+            memory_budgets: None,
+            memory_pressure: None,
+            features,
+        }
+    }
+
+    #[test]
+    fn sampler_heap_indexing_requires_dedicated_gpu_flag_and_set_limit() {
+        let desc_only = LoweringTarget::from_gpu_capabilities(&make_caps(
+            GpuFeatureFlags::DESCRIPTOR_INDEXING,
+            32,
+        ));
+        assert!(!desc_only.supports_sampler_heap_indexing());
+
+        let too_few_sets = LoweringTarget::from_gpu_capabilities(&make_caps(
+            GpuFeatureFlags::DESCRIPTOR_INDEXING | GpuFeatureFlags::SAMPLER_HEAP_INDEXING,
+            SAMPLER_HEAP_DESCRIPTOR_SET,
+        ));
+        assert!(!too_few_sets.supports_sampler_heap_indexing());
+
+        let enabled = LoweringTarget::from_gpu_capabilities(&make_caps(
+            GpuFeatureFlags::SAMPLER_HEAP_INDEXING,
+            SAMPLER_HEAP_DESCRIPTOR_SET + 1,
+        ));
+        assert!(enabled.supports_sampler_heap_indexing());
     }
 }
