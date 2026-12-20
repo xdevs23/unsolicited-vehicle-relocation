@@ -51,6 +51,8 @@ mod tests_spirv_audit;
 #[cfg(test)]
 mod tests_storage_image;
 #[cfg(test)]
+mod tests_storage_image_rw;
+#[cfg(test)]
 mod tests_wave64_emulation;
 #[cfg(test)]
 mod tests_wave64_narrowing;

@@ -22,7 +22,7 @@ const fn is_int32_scalar(ty: IrType) -> bool {
     matches!(ty, IrType::Scalar(ScalarType::I32 | ScalarType::U32))
 }
 
-const fn sampled_scalar_from_type(
+pub(crate) const fn sampled_scalar_from_type(
     stage: ShaderStage,
     ty: IrType,
 ) -> Result<ScalarType, ShaderError> {

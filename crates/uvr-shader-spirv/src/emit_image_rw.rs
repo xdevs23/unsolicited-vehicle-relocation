@@ -2,9 +2,12 @@
 
 use rspirv::dr::Operand;
 use spirv::{ImageOperands, Word};
-use uvr_shader_core::{EmissionErrorKind, ImageDim, IrErrorKind, IrType, ShaderError, ValueId};
+use uvr_shader_core::{
+    EmissionErrorKind, ImageDim, IrErrorKind, IrType, ScalarType, ShaderError, ValueId,
+};
 
 use crate::emit_ops::Emitter;
+use crate::policy_scan_image::sampled_scalar_from_type;
 use crate::resources::{SampledTextureVar, StorageTextureVar};
 use crate::types::EmittedValue;
 
@@ -92,7 +95,7 @@ impl Emitter<'_> {
         let sample_v = self.lookup_msaa_sample(dim, sample)?;
         let vec4_ty = self.types.vector_ty(&mut self.builder, 4, sampled_scalar)?;
         let load_one = |this: &mut Self, c: Word, s: Option<Word>| -> Result<Word, ShaderError> {
-            let raw = match target {
+            match target {
                 TextureTarget::Sampled(SampledTextureVar { var, image_ty, .. }) => {
                     let img = this
                         .builder
@@ -106,9 +109,11 @@ impl Emitter<'_> {
                             vec![Operand::IdRef(this.types.const_u32(&mut this.builder, 0))],
                         )
                     };
-                    this.builder
+                    let raw = this
+                        .builder
                         .image_fetch(vec4_ty, None, img, c, opt_mask, ops)
-                        .map_err(|_| this.err(EmissionErrorKind::BuilderFailed))?
+                        .map_err(|_| this.err(EmissionErrorKind::BuilderFailed))?;
+                    this.adapt_image_result(sampled_scalar, result_type, raw)
                 }
                 TextureTarget::Storage(StorageTextureVar { var, image_ty, .. }) => {
                     let img = this
@@ -116,18 +121,62 @@ impl Emitter<'_> {
                         .load(image_ty, None, var, None, [])
                         .map_err(|_| this.err(EmissionErrorKind::BuilderFailed))?;
                     let (opt_mask, ops) = sample_image_operands(s);
-                    this.builder
+                    let raw = this
+                        .builder
                         .image_read(vec4_ty, None, img, c, opt_mask, ops)
-                        .map_err(|_| this.err(EmissionErrorKind::BuilderFailed))?
+                        .map_err(|_| this.err(EmissionErrorKind::BuilderFailed))?;
+                    this.adapt_storage_image_read(sampled_scalar, result_type, raw)
                 }
-            };
-            this.adapt_image_result(sampled_scalar, result_type, raw)
+            }
         };
         if let Some(sv) = sample_v {
             self.emit_lane_2(coord_v, sv, |this, c, s| load_one(this, c, Some(s)))
         } else {
             self.emit_lane_1(coord_v, |this, c| load_one(this, c, None))
         }
+    }
+
+    fn adapt_storage_image_read(
+        &mut self,
+        sampled_scalar: ScalarType,
+        result_type: IrType,
+        raw: Word,
+    ) -> Result<Word, ShaderError> {
+        let target_scalar = sampled_scalar_from_type(self.stage, result_type)?;
+        let word = if target_scalar == sampled_scalar {
+            raw
+        } else {
+            let dst_vec4_ty = self.types.vector_ty(&mut self.builder, 4, target_scalar)?;
+            self.builder
+                .bitcast(dst_vec4_ty, None, raw)
+                .map_err(|_| self.err(EmissionErrorKind::BuilderFailed))?
+        };
+        self.adapt_image_result(target_scalar, result_type, word)
+    }
+
+    fn adapt_image_store_texel(
+        &mut self,
+        val_ty: IrType,
+        target_scalar: ScalarType,
+        word: Word,
+    ) -> Result<Word, ShaderError> {
+        let mid_scalar = sampled_scalar_from_type(self.stage, val_ty)?;
+        let with_scalar = |scalar: ScalarType| match val_ty {
+            IrType::Scalar(_) => IrType::Scalar(scalar),
+            IrType::Vector { lanes, .. } => IrType::Vector { lanes, scalar },
+            IrType::Void => IrType::Void,
+        };
+        let mid_ty = with_scalar(mid_scalar);
+        let widened = self.emit_convert_word(val_ty, mid_ty, word)?;
+        if mid_scalar == target_scalar {
+            return Ok(widened);
+        }
+        let dst_ty = self
+            .types
+            .ir_type(&mut self.builder, with_scalar(target_scalar))?;
+        self.builder
+            .bitcast(dst_ty, None, widened)
+            .map_err(|_| self.err(EmissionErrorKind::BuilderFailed))
     }
 
     pub fn emit_image_store(
@@ -139,7 +188,10 @@ impl Emitter<'_> {
         predicate: Option<ValueId>,
     ) -> Result<(), ShaderError> {
         let Some(&StorageTextureVar {
-            var, image_ty, dim, ..
+            var,
+            image_ty,
+            dim,
+            sampled_scalar,
         }) = self.resources.storage_textures.get(&texture_binding)
         else {
             return Err(self.err(EmissionErrorKind::InvalidBindingIndex {
@@ -148,7 +200,10 @@ impl Emitter<'_> {
         };
         let (_, coord_v) = self.lookup(coords)?;
         let sample_v = self.lookup_msaa_sample(dim, sample)?;
-        let (_, val_v) = self.lookup(value)?;
+        let (val_ty, val_v) = self.lookup(value)?;
+        let val_v = self.emit_lane_1(val_v, |this, w| {
+            this.adapt_image_store_texel(val_ty, sampled_scalar, w)
+        })?;
         let pred_v = match predicate {
             Some(p) => Some(self.lookup(p)?.1),
             None => None,

@@ -13,7 +13,17 @@ use crate::tests::{
 };
 use crate::tests_compute_audit::{fixed_binding, validate_spirv};
 
-fn storage_image_formats(words: &[u32]) -> Vec<ImageFormat> {
+pub(crate) const U32_T: IrType = IrType::Scalar(ScalarType::U32);
+pub(crate) const UVEC2_T: IrType = IrType::Vector {
+    lanes: 2,
+    scalar: ScalarType::U32,
+};
+pub(crate) const VEC4_F32: IrType = IrType::Vector {
+    lanes: 4,
+    scalar: ScalarType::F32,
+};
+
+pub(crate) fn storage_image_formats(words: &[u32]) -> Vec<ImageFormat> {
     let spv = decode_spirv_module(words);
     spv.types_global_values
         .iter()
@@ -29,15 +39,6 @@ fn storage_image_formats(words: &[u32]) -> Vec<ImageFormat> {
 }
 
 fn build_storage_load_store_and_atomic_module() -> IrModule {
-    let u32_t = IrType::Scalar(ScalarType::U32);
-    let uvec2_t = IrType::Vector {
-        lanes: 2,
-        scalar: ScalarType::U32,
-    };
-    let vec4_f32 = IrType::Vector {
-        lanes: 4,
-        scalar: ScalarType::F32,
-    };
     IrModule {
         stage: ShaderStage::Compute,
         hw_stage: ShaderStage::Compute,
@@ -51,18 +52,18 @@ fn build_storage_load_store_and_atomic_module() -> IrModule {
         blocks: vec![IrBlock {
             id: BlockId(0),
             instructions: vec![
-                val(0, u32_t, IrOp::Const { bits: 0 }),
-                val(1, u32_t, IrOp::Const { bits: 1 }),
+                val(0, U32_T, IrOp::Const { bits: 0 }),
+                val(1, U32_T, IrOp::Const { bits: 1 }),
                 val(
                     2,
-                    uvec2_t,
+                    UVEC2_T,
                     IrOp::Construct {
                         elements: vec![ValueId(0), ValueId(1)],
                     },
                 ),
                 val(
                     3,
-                    vec4_f32,
+                    VEC4_F32,
                     IrOp::ImageLoad {
                         texture_binding: 0,
                         dim: ImageDim::D2,
@@ -80,7 +81,7 @@ fn build_storage_load_store_and_atomic_module() -> IrModule {
                 }),
                 val(
                     4,
-                    u32_t,
+                    U32_T,
                     IrOp::ImageAtomic {
                         op: AtomicOp::Add,
                         texture_binding: 1,
@@ -158,49 +159,54 @@ fn emits_formatless_unknown_for_non_atomic_storage_images_and_keeps_atomic_r32ui
     );
 }
 
-#[test]
-fn emits_formatless_unknown_for_read_only_storage_image() {
-    let u32_t = IrType::Scalar(ScalarType::U32);
-    let uvec2_t = IrType::Vector {
-        lanes: 2,
-        scalar: ScalarType::U32,
-    };
-    let vec4_f32 = IrType::Vector {
-        lanes: 4,
-        scalar: ScalarType::F32,
-    };
-    let read_only_mod = IrModule {
+pub(crate) fn storage_compute_module(
+    wave_size: WaveSize,
+    workgroup_x: u32,
+    binding: u32,
+    instructions: Vec<uvr_shader_core::IrInst>,
+) -> IrModule {
+    IrModule {
         stage: ShaderStage::Compute,
         hw_stage: ShaderStage::Compute,
-        wave_size: WaveSize::Wave32,
-        workgroup_size: [32, 1, 1],
+        wave_size,
+        workgroup_size: [workgroup_x, 1, 1],
         entry_block: BlockId(0),
-        bindings: vec![fixed_binding(3, 0, ResourceKind::StorageTexture)],
+        bindings: vec![fixed_binding(3, binding, ResourceKind::StorageTexture)],
         blocks: vec![IrBlock {
             id: BlockId(0),
-            instructions: vec![
-                val(0, u32_t, IrOp::Const { bits: 0 }),
-                val(
-                    1,
-                    uvec2_t,
-                    IrOp::Construct {
-                        elements: vec![ValueId(0), ValueId(0)],
-                    },
-                ),
-                val(
-                    2,
-                    vec4_f32,
-                    IrOp::ImageLoad {
-                        texture_binding: 0,
-                        dim: ImageDim::D2,
-                        coords: ValueId(1),
-                        sample: None,
-                    },
-                ),
-                void_op(IrOp::Return),
-            ],
+            instructions,
         }],
-    };
+    }
+}
+
+#[test]
+fn emits_formatless_unknown_for_read_only_storage_image() {
+    let read_only_mod = storage_compute_module(
+        WaveSize::Wave32,
+        32,
+        0,
+        vec![
+            val(0, U32_T, IrOp::Const { bits: 0 }),
+            val(
+                1,
+                UVEC2_T,
+                IrOp::Construct {
+                    elements: vec![ValueId(0), ValueId(0)],
+                },
+            ),
+            val(
+                2,
+                VEC4_F32,
+                IrOp::ImageLoad {
+                    texture_binding: 0,
+                    dim: ImageDim::D2,
+                    coords: ValueId(1),
+                    sample: None,
+                },
+            ),
+            void_op(IrOp::Return),
+        ],
+    );
     let Ok(read_bin) = emit_via_registry(&read_only_mod, &target_wave32_max()) else {
         panic!("read-only storage image shader must emit");
     };
@@ -222,47 +228,36 @@ fn emits_formatless_unknown_for_read_only_storage_image() {
 
 #[test]
 fn keeps_r32ui_without_formatless_caps_for_atomic_only_storage_image() {
-    let u32_t = IrType::Scalar(ScalarType::U32);
-    let uvec2_t = IrType::Vector {
-        lanes: 2,
-        scalar: ScalarType::U32,
-    };
-    let atomic_only_mod = IrModule {
-        stage: ShaderStage::Compute,
-        hw_stage: ShaderStage::Compute,
-        wave_size: WaveSize::Wave32,
-        workgroup_size: [32, 1, 1],
-        entry_block: BlockId(0),
-        bindings: vec![fixed_binding(3, 0, ResourceKind::StorageTexture)],
-        blocks: vec![IrBlock {
-            id: BlockId(0),
-            instructions: vec![
-                val(0, u32_t, IrOp::Const { bits: 0 }),
-                val(1, u32_t, IrOp::Const { bits: 1 }),
-                val(
-                    2,
-                    uvec2_t,
-                    IrOp::Construct {
-                        elements: vec![ValueId(0), ValueId(0)],
-                    },
-                ),
-                val(
-                    3,
-                    u32_t,
-                    IrOp::ImageAtomic {
-                        op: AtomicOp::Add,
-                        texture_binding: 0,
-                        dim: ImageDim::D2,
-                        coords: ValueId(2),
-                        sample: None,
-                        value: ValueId(1),
-                        predicate: None,
-                    },
-                ),
-                void_op(IrOp::Return),
-            ],
-        }],
-    };
+    let atomic_only_mod = storage_compute_module(
+        WaveSize::Wave32,
+        32,
+        0,
+        vec![
+            val(0, U32_T, IrOp::Const { bits: 0 }),
+            val(1, U32_T, IrOp::Const { bits: 1 }),
+            val(
+                2,
+                UVEC2_T,
+                IrOp::Construct {
+                    elements: vec![ValueId(0), ValueId(0)],
+                },
+            ),
+            val(
+                3,
+                U32_T,
+                IrOp::ImageAtomic {
+                    op: AtomicOp::Add,
+                    texture_binding: 0,
+                    dim: ImageDim::D2,
+                    coords: ValueId(2),
+                    sample: None,
+                    value: ValueId(1),
+                    predicate: None,
+                },
+            ),
+            void_op(IrOp::Return),
+        ],
+    );
     let Ok(atomic_bin) = emit_via_registry(&atomic_only_mod, &target_wave32_max()) else {
         panic!("atomic-only storage image shader must emit");
     };
@@ -288,53 +283,42 @@ fn keeps_r32ui_without_formatless_caps_for_atomic_only_storage_image() {
 
 #[test]
 fn reports_sint_component_type_for_signed_storage_image_store() {
-    let u32_t = IrType::Scalar(ScalarType::U32);
-    let uvec2_t = IrType::Vector {
-        lanes: 2,
-        scalar: ScalarType::U32,
-    };
     let ivec4_t = IrType::Vector {
         lanes: 4,
         scalar: ScalarType::I32,
     };
-    let sint_mod = IrModule {
-        stage: ShaderStage::Compute,
-        hw_stage: ShaderStage::Compute,
-        wave_size: WaveSize::Wave32,
-        workgroup_size: [32, 1, 1],
-        entry_block: BlockId(0),
-        bindings: vec![fixed_binding(3, 2, ResourceKind::StorageTexture)],
-        blocks: vec![IrBlock {
-            id: BlockId(0),
-            instructions: vec![
-                val(0, u32_t, IrOp::Const { bits: 0 }),
-                val(
-                    1,
-                    uvec2_t,
-                    IrOp::Construct {
-                        elements: vec![ValueId(0), ValueId(0)],
-                    },
-                ),
-                val(2, IrType::Scalar(ScalarType::I32), IrOp::Const { bits: 1 }),
-                val(
-                    3,
-                    ivec4_t,
-                    IrOp::Construct {
-                        elements: vec![ValueId(2), ValueId(2), ValueId(2), ValueId(2)],
-                    },
-                ),
-                void_op(IrOp::ImageStore {
-                    texture_binding: 2,
-                    dim: ImageDim::D2,
-                    coords: ValueId(1),
-                    sample: None,
-                    value: ValueId(3),
-                    predicate: None,
-                }),
-                void_op(IrOp::Return),
-            ],
-        }],
-    };
+    let sint_mod = storage_compute_module(
+        WaveSize::Wave32,
+        32,
+        2,
+        vec![
+            val(0, U32_T, IrOp::Const { bits: 0 }),
+            val(
+                1,
+                UVEC2_T,
+                IrOp::Construct {
+                    elements: vec![ValueId(0), ValueId(0)],
+                },
+            ),
+            val(2, IrType::Scalar(ScalarType::I32), IrOp::Const { bits: 1 }),
+            val(
+                3,
+                ivec4_t,
+                IrOp::Construct {
+                    elements: vec![ValueId(2); 4],
+                },
+            ),
+            void_op(IrOp::ImageStore {
+                texture_binding: 2,
+                dim: ImageDim::D2,
+                coords: ValueId(1),
+                sample: None,
+                value: ValueId(3),
+                predicate: None,
+            }),
+            void_op(IrOp::Return),
+        ],
+    );
     let Ok(bin) = emit_via_registry(&sint_mod, &target_wave32_max()) else {
         panic!("sint storage image shader must emit");
     };
