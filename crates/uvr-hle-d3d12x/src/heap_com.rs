@@ -1,19 +1,22 @@
 // SPDX-License-Identifier: MIT
 
 use uvr_bridge_abi::ComInterfaceId;
+use uvr_gfx_core::D3D12_MAX_SHADER_VISIBLE_SAMPLER_HEAP_SIZE;
 use uvr_guest_mem::read_unaligned;
-use uvr_runtime_core::ComCallOutcome;
+use uvr_runtime_core::{ComCallOutcome, ComCallbackRequest, ComInvokeContext, ComInvokeOutcome};
 
 use crate::abi::{
-    D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT, D3D12DescriptorHeapDesc, D3D12HeapDesc,
+    D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+    D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, D3D12DescriptorHeapDesc, D3D12HeapDesc,
+    XALLOC_D3D_DESCRIPTOR_HEAP_ATTRS, align_up_u64, descriptor_increment_size,
 };
 use crate::device_com::check_out_slot;
-use crate::error::{D3D12XError, HRESULT_E_INVALIDARG};
+use crate::error::{D3D12XError, HRESULT_E_INVALIDARG, HRESULT_E_OUTOFMEMORY};
 use crate::guids::{DESCRIPTOR_HEAP_IIDS, HEAP_IIDS};
 use crate::object_com::{
     ObjectSlotTarget, com_created, com_err, com_not_impl, com_ok, handle_object_slot, write_sret,
 };
-use crate::state::{D3D12XInner, HeapState, ObjectMeta, insert_unique};
+use crate::state::{D3D12XInner, DescriptorHeapState, HeapState, ObjectMeta, insert_unique};
 
 pub fn create_heap(
     inner: &D3D12XInner,
@@ -119,6 +122,111 @@ pub fn invoke_heap(inner: &D3D12XInner, handle: u64, slot: u16, args: &[u64]) ->
         return outcome;
     }
     com_not_impl()
+}
+
+pub fn create_descriptor_heap(
+    inner: &D3D12XInner,
+    device_handle: u64,
+    args: &[u64],
+    ctx: ComInvokeContext,
+) -> ComInvokeOutcome {
+    let out_arg = match check_out_slot(args, 2) {
+        Ok(idx) => idx,
+        Err(outcome) => return ComInvokeOutcome::Completed(outcome),
+    };
+    let desc_ptr = args.first().copied().unwrap_or(0);
+    // SAFETY: Caller passed `desc_ptr` as `const D3D12_DESCRIPTOR_HEAP_DESC *`.
+    let Ok(desc) = (unsafe { read_unaligned::<D3D12DescriptorHeapDesc>(desc_ptr) }) else {
+        return ComInvokeOutcome::Completed(com_ok(HRESULT_E_INVALIDARG));
+    };
+    let shader_visible = (desc.flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE) != 0;
+    if desc.heap_type == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER
+        && shader_visible
+        && desc.num_descriptors > D3D12_MAX_SHADER_VISIBLE_SAMPLER_HEAP_SIZE
+    {
+        return ComInvokeOutcome::Completed(com_ok(HRESULT_E_INVALIDARG));
+    }
+    let increment = descriptor_increment_size(desc.heap_type);
+    let raw_span = u64::from(desc.num_descriptors) * u64::from(increment);
+
+    let mut tables = match inner.lock_tables() {
+        Ok(guard) => guard,
+        Err(err) => return ComInvokeOutcome::Completed(com_err(&err)),
+    };
+    let Some(dev) = tables.devices.get_mut(&device_handle) else {
+        return ComInvokeOutcome::Completed(com_err(&D3D12XError::UnknownHandle {
+            handle: device_handle,
+        }));
+    };
+    if raw_span > 0 && ctx.has_host_allocator && ctx.host_alloc_result.is_none() {
+        return ComInvokeOutcome::Callback(ComCallbackRequest::AllocateGuestMemory {
+            size: raw_span,
+            attributes: XALLOC_D3D_DESCRIPTOR_HEAP_ATTRS,
+        });
+    }
+
+    let (cpu_start, cpu_end, gpu_start, host_alloc) = match ctx.host_alloc_result {
+        Some(0) => return ComInvokeOutcome::Completed(com_ok(HRESULT_E_OUTOFMEMORY)),
+        Some(ptr) => {
+            let Some(end) = ptr.checked_add(raw_span) else {
+                return ComInvokeOutcome::Completed(com_err(&D3D12XError::VaSpaceExhausted));
+            };
+            let gpu_start = if shader_visible { ptr } else { 0 };
+            (
+                ptr,
+                end,
+                gpu_start,
+                Some((ptr, XALLOC_D3D_DESCRIPTOR_HEAP_ATTRS)),
+            )
+        }
+        None => {
+            let span = u64::from(desc.num_descriptors.max(1)).saturating_mul(u64::from(increment));
+            let Some(aligned_span) = align_up_u64(span, 4096) else {
+                return ComInvokeOutcome::Completed(com_err(&D3D12XError::VaSpaceExhausted));
+            };
+            let cpu_start = dev.next_cpu_desc_ptr;
+            let Some(next_cpu) = cpu_start.checked_add(aligned_span) else {
+                return ComInvokeOutcome::Completed(com_err(&D3D12XError::VaSpaceExhausted));
+            };
+            dev.next_cpu_desc_ptr = next_cpu;
+            let gpu_start = if shader_visible {
+                let start = dev.next_gpu_desc_ptr;
+                let Some(gpu_end) = start.checked_add(aligned_span) else {
+                    return ComInvokeOutcome::Completed(com_err(&D3D12XError::VaSpaceExhausted));
+                };
+                dev.next_gpu_desc_ptr = gpu_end;
+                start
+            } else {
+                0
+            };
+            (cpu_start, next_cpu, gpu_start, None)
+        }
+    };
+
+    let handle = match tables.alloc_handle() {
+        Ok(h) => h,
+        Err(err) => return ComInvokeOutcome::Completed(com_err(&err)),
+    };
+    let state = DescriptorHeapState {
+        meta: ObjectMeta::default(),
+        device_handle,
+        desc,
+        cpu_start,
+        cpu_end,
+        gpu_start,
+        host_alloc,
+        gpu_device: None,
+        gpu_sampler_heap_set: None,
+        synced_samplers: Vec::new(),
+    };
+    if let Err(err) = insert_unique(&mut tables.descriptor_heaps, handle, state) {
+        return ComInvokeOutcome::Completed(com_err(&err));
+    }
+    ComInvokeOutcome::Completed(com_created(
+        ComInterfaceId::D3D12DescriptorHeap,
+        handle,
+        out_arg,
+    ))
 }
 
 pub fn invoke_descriptor_heap(

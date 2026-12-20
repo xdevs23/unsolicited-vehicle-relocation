@@ -13,6 +13,7 @@ use crate::error::VulkanError;
 use crate::image::ImageTable;
 use crate::pipeline_table::PipelineTable;
 use crate::sampler::{SamplerCache, SamplerDeviceCaps};
+use crate::sampler_heap_set::SamplerHeapSetPool;
 use crate::sync::{CompletionEngine, QueueStep};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -194,6 +195,7 @@ pub struct SubmitResources<'a> {
     pub buffers: &'a mut BufferTable,
     pub images: &'a mut ImageTable,
     pub pipelines: &'a PipelineTable,
+    pub sampler_heaps: &'a mut SamplerHeapSetPool,
 }
 
 pub struct CommandSubmitter {
@@ -260,6 +262,15 @@ impl CommandSubmitter {
         })
     }
 
+    #[must_use]
+    pub const fn default_sampler(&self) -> vk::Sampler {
+        self.default_sampler
+    }
+
+    pub fn samplers_and_caps(&mut self) -> (&mut SamplerCache, SamplerDeviceCaps) {
+        (&mut self.samplers, self.sampler_caps)
+    }
+
     pub fn submit_ops(
         &mut self,
         ctx: &AllocatorContext<'_>,
@@ -280,6 +291,9 @@ impl CommandSubmitter {
         resources
             .pipelines
             .drain_retired(ctx.device, ctx.completion)?;
+        resources
+            .sampler_heaps
+            .drain_retired(ctx.device, ctx.completion)?;
         let slot = match pool.acquire_slot(ctx.device, ctx.completion)? {
             QueueStep::Done(slot) => slot,
             QueueStep::Wait(ticket) => return Ok(QueueStep::Wait(ticket)),
@@ -288,6 +302,7 @@ impl CommandSubmitter {
 
         let mut args = RecordCommandArgs {
             device: ctx.device,
+            capabilities: ctx.capabilities,
             completion: ctx.completion,
             cmd_buf,
             use_sync2,
@@ -297,6 +312,7 @@ impl CommandSubmitter {
             default_sampler,
             samplers: &mut self.samplers,
             sampler_caps,
+            sampler_heaps: resources.sampler_heaps,
             descriptor_arena: &mut slot.descriptor_arena,
             buffers: resources.buffers,
             images: resources.images,
@@ -320,6 +336,9 @@ impl CommandSubmitter {
         }
         for handle in outcome.touched_images {
             resources.images.record_ticket(handle, ticket);
+        }
+        for handle in outcome.touched_sampler_heaps {
+            resources.sampler_heaps.record_ticket(handle, ticket);
         }
         resources
             .pipelines

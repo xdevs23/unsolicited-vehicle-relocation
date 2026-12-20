@@ -12,8 +12,9 @@ use uvr_gfx_core::{
     ObserverId, PipelineCacheIdentity, PipelineHandle, PipelineLayoutDesc, PipelineLayoutHandle,
     PipelineLibraryHandle, PipelineLibraryPart, PipelineLinkMode, PipelineRasterizerSummary,
     PipelineStageMask, PipelineStateDescriptor, PixelFormat, QueueRole, ReclaimOutcome,
-    RecordedGpuOp, StagingUploadResult, SubgroupCapabilities, SubgroupControlFlags,
-    SubgroupOperationFlags, SubmissionTicket, Swapchain, SwapchainConfig,
+    RecordedGpuOp, SamplerHeapSetHandle, SamplerHeapUpdate, StagingUploadResult,
+    SubgroupCapabilities, SubgroupControlFlags, SubgroupOperationFlags, SubmissionTicket,
+    Swapchain, SwapchainConfig,
 };
 
 #[derive(Default)]
@@ -191,6 +192,8 @@ impl MockDevice {
                     max_storage_buffer_range: 134_217_728,
                     max_bound_descriptor_sets: 32,
                     max_push_constants_size: 256,
+                    max_descriptor_set_update_after_bind_samplers: 2048,
+                    max_per_stage_descriptor_update_after_bind_samplers: 2048,
                 },
                 queue_families: Vec::new(),
                 memory_heaps: Vec::new(),
@@ -235,6 +238,19 @@ impl GraphicsDevice for MockDevice {
         Err(GfxError::DeviceUnavailable)
     }
     fn destroy_image(&self, _: ImageHandle) -> Result<(), GfxError> {
+        Ok(())
+    }
+    fn create_sampler_heap_set(&self, _: u32) -> Result<SamplerHeapSetHandle, GfxError> {
+        Err(GfxError::DeviceUnavailable)
+    }
+    fn update_sampler_heap_set(
+        &self,
+        _: SamplerHeapSetHandle,
+        _: &[SamplerHeapUpdate],
+    ) -> Result<(), GfxError> {
+        Ok(())
+    }
+    fn destroy_sampler_heap_set(&self, _: SamplerHeapSetHandle) -> Result<(), GfxError> {
         Ok(())
     }
     fn upload_buffer(

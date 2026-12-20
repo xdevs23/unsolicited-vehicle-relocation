@@ -72,6 +72,7 @@ pub struct PipelineMetadata {
     pub descriptor_slot_count: u32,
     pub sampler_slot_count: u32,
     pub inline_samplers: Vec<InlineSamplerBinding>,
+    pub uses_sampler_heap: bool,
     pub compute_workgroup_size: Option<[u32; 3]>,
 }
 

@@ -5,7 +5,8 @@ use std::slice;
 
 use ash::vk;
 use uvr_gfx_core::{
-    BindDescriptorsOp, DescriptorBindingKind, DescriptorBindingSpec, DescriptorResourceRef,
+    BindDescriptorsOp, DescriptorBindingKind, DescriptorBindingShape, DescriptorBindingSpec,
+    DescriptorResourceRef,
 };
 
 use crate::command_descriptors::{
@@ -310,6 +311,9 @@ fn backfill_missing_descriptors(
 ) {
     let mut written = WrittenBindings::from_payloads(set_count, payloads);
     for spec in bindings {
+        if spec.shape != DescriptorBindingShape::Fixed {
+            continue;
+        }
         let Ok(set_idx) = usize::try_from(spec.set) else {
             continue;
         };
@@ -344,11 +348,21 @@ pub fn record_bind_descriptors(
         return Ok(());
     }
     let set_count = bundle.set_layouts.len();
+    let mut is_variable_set = vec![false; set_count];
     let mut type_counts = [0u32; DESCRIPTOR_TYPE_COUNT];
     for spec in &bundle.bindings {
-        if usize::try_from(spec.set).is_ok_and(|s| s < set_count) {
-            let slot = descriptor_kind_slot(spec.kind);
-            type_counts[slot] = type_counts[slot].saturating_add(spec.count.max(1));
+        if let Ok(set_idx) = usize::try_from(spec.set)
+            && set_idx < set_count
+        {
+            match spec.shape {
+                DescriptorBindingShape::VariableUpdateAfterBind { .. } => {
+                    is_variable_set[set_idx] = true;
+                }
+                DescriptorBindingShape::Fixed => {
+                    let slot = descriptor_kind_slot(spec.kind);
+                    type_counts[slot] = type_counts[slot].saturating_add(spec.count.max(1));
+                }
+            }
         }
     }
 
@@ -358,9 +372,39 @@ pub fn record_bind_descriptors(
         transition_resolved_descriptor_images(rec, &resolved, &[])?;
     }
 
-    let sets = rec
+    let mut fixed_indices = Vec::with_capacity(set_count);
+    let mut fixed_layouts = Vec::with_capacity(set_count);
+    for (set_idx, &layout) in bundle.set_layouts.iter().enumerate() {
+        if !is_variable_set[set_idx] {
+            fixed_indices.push(set_idx);
+            fixed_layouts.push(layout);
+        }
+    }
+    let fixed_sets = rec
         .descriptor_arena
-        .allocate_sets(rec.device, &bundle.set_layouts, type_counts)?;
+        .allocate_sets(rec.device, &fixed_layouts, type_counts)?;
+
+    let mut sets = vec![vk::DescriptorSet::null(); set_count];
+    for (set_idx, set) in fixed_indices.into_iter().zip(fixed_sets) {
+        sets[set_idx] = set;
+    }
+    for (set_idx, &variable) in is_variable_set.iter().enumerate() {
+        if !variable {
+            continue;
+        }
+        let vk_set = if let Some(heap_handle) = bind.sampler_heap {
+            let set = rec.sampler_heaps.get_set(heap_handle)?;
+            rec.touched_sampler_heaps.push(heap_handle);
+            set
+        } else {
+            rec.sampler_heaps.get_or_create_fallback(
+                rec.device,
+                rec.capabilities,
+                rec.default_sampler,
+            )?
+        };
+        sets[set_idx] = vk_set;
+    }
 
     let mut payloads = collect_descriptor_payloads(rec, &resolved, sets.len())?;
     backfill_missing_descriptors(

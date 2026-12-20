@@ -67,8 +67,12 @@ pub(super) fn mock_caps() -> GpuCapabilities {
             max_storage_buffer_range: 134_217_728,
             max_bound_descriptor_sets: 32,
             max_push_constants_size: 256,
+            max_descriptor_set_update_after_bind_samplers: 2048,
+            max_per_stage_descriptor_update_after_bind_samplers: 2048,
         },
-        features: GpuFeatureFlags::TIMELINE_SEMAPHORE | GpuFeatureFlags::MESH_SHADERS,
+        features: GpuFeatureFlags::TIMELINE_SEMAPHORE
+            | GpuFeatureFlags::MESH_SHADERS
+            | GpuFeatureFlags::SAMPLER_HEAP_INDEXING,
         queue_families: Vec::new(),
         memory_heaps: Vec::new(),
         memory_types: Vec::new(),

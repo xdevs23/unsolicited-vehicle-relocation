@@ -6,12 +6,12 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use uvr_gfx_core::{
-    ContentDigest, DrawVariantKey, GraphicsDevice, PipelineStateDescriptor, SamplerDesc,
-    SubmissionTicket,
+    ContentDigest, DrawVariantKey, GraphicsDevice, PipelineStateDescriptor, RootArgumentLayout,
+    SamplerDesc, SamplerHeapSetHandle, SubmissionTicket,
 };
 use uvr_guest_mem::GuestBuffer;
 
-use crate::abi::D3D12QueryHeapDesc;
+use crate::abi::{D3D12DescriptorHeapDesc, D3D12QueryHeapDesc};
 use crate::error::D3D12XError;
 use crate::rootsig::RootSignatureModel;
 use crate::rootsig_arena::build_guest_desc_arena;
@@ -70,7 +70,32 @@ pub struct RootSignatureState {
     pub device_handle: u64,
     pub parameter_count: usize,
     pub digest: ContentDigest,
+    pub root_argument_layout: RootArgumentLayout,
     pub static_samplers: Vec<(u32, SamplerDesc)>,
+}
+
+pub struct DescriptorHeapState {
+    pub meta: ObjectMeta,
+    pub device_handle: u64,
+    pub desc: D3D12DescriptorHeapDesc,
+    pub cpu_start: u64,
+    pub cpu_end: u64,
+    pub gpu_start: u64,
+    pub host_alloc: Option<(u64, u64)>,
+    pub gpu_device: Option<Arc<dyn GraphicsDevice>>,
+    pub gpu_sampler_heap_set: Option<SamplerHeapSetHandle>,
+    pub synced_samplers: Vec<Option<SamplerDesc>>,
+}
+
+impl Drop for DescriptorHeapState {
+    fn drop(&mut self) {
+        if let (Some(gpu_dev), Some(handle)) =
+            (self.gpu_device.take(), self.gpu_sampler_heap_set.take())
+            && let Err(err) = gpu_dev.destroy_sampler_heap_set(handle)
+        {
+            eprintln!("uvr-hle-d3d12x: failed destroying GPU sampler heap set on drop: {err}");
+        }
+    }
 }
 
 pub struct PipelineState {

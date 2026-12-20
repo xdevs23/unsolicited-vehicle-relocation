@@ -2,9 +2,9 @@
 
 use ash::vk;
 use uvr_gfx_core::{
-    DeviceKind, DriverIdentity, GfxError, GfxOperation, GpuCapabilities, MemoryBudget,
-    MemoryHeapInfo, MemoryTypeInfo, PipelineCacheIdentity, ProbeFailureKind, QueueCapabilityFlags,
-    QueueFamilyInfo, QueueRole,
+    DeviceKind, DeviceLimits, DriverIdentity, GfxError, GfxOperation, GpuCapabilities,
+    MemoryBudget, MemoryHeapInfo, MemoryTypeInfo, PipelineCacheIdentity, ProbeFailureKind,
+    QueueCapabilityFlags, QueueFamilyInfo, QueueRole,
 };
 
 use crate::error::VulkanError;
@@ -255,10 +255,17 @@ fn probe_single_device(
             .contains(SupportedFeatureMask::MAINTENANCE5),
     );
 
+    let limits = map_device_limits(
+        &queried_props.core.limits,
+        queried_props.vk11.max_memory_allocation_size,
+        &queried_props.vk12,
+        queried_props.vk13.map(|v| v.max_buffer_size),
+    )?;
     let features = assemble_feature_flags(
         instance.extensions(),
         &plan,
         queried_props.flags,
+        &limits,
         sync_fd_export,
         &memory.heaps,
         &memory.types,
@@ -271,8 +278,14 @@ fn probe_single_device(
             .enabled_features
             .contains(SupportedFeatureMask::SAMPLER_MIRROR_CLAMP_TO_EDGE),
     };
-    let capabilities =
-        build_gpu_capabilities(&queried_props, &plan, queue_families, memory, features)?;
+    let capabilities = build_gpu_capabilities(
+        &queried_props,
+        &plan,
+        limits,
+        queue_families,
+        memory,
+        features,
+    );
 
     Ok(Some(ProbedDevice {
         physical_device,
@@ -293,15 +306,11 @@ struct MemoryInventory {
 fn build_gpu_capabilities(
     queried_props: &ExtendedProperties,
     plan: &ResolvedDevicePlan,
+    limits: DeviceLimits,
     queue_families: Vec<QueueFamilyInfo>,
     memory: MemoryInventory,
     features: uvr_gfx_core::GpuFeatureFlags,
-) -> Result<GpuCapabilities, GfxError> {
-    let limits = map_device_limits(
-        &queried_props.core.limits,
-        queried_props.vk11.max_memory_allocation_size,
-        queried_props.vk13.map(|v| v.max_buffer_size),
-    )?;
+) -> GpuCapabilities {
     let subgroup = build_subgroup_capabilities(queried_props, plan.enabled_features);
     let memory_pressure = derive_memory_pressure(&memory.heaps, memory.budgets.as_deref());
 
@@ -321,7 +330,7 @@ fn build_gpu_capabilities(
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_default();
 
-    Ok(GpuCapabilities {
+    GpuCapabilities {
         device_name,
         device_kind: map_device_kind(queried_props.core.device_type),
         vendor_id: queried_props.core.vendor_id,
@@ -349,7 +358,7 @@ fn build_gpu_capabilities(
         memory_budgets: memory.budgets,
         memory_pressure,
         features,
-    })
+    }
 }
 
 fn query_queue_families(

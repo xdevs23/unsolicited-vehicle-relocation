@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MIT
 
+use std::borrow::Cow;
+
 use ash::vk;
 use uvr_gfx_core::{
     BindDescriptorsOp, ImageHandle, PushConstantsOp, RecordedGpuOp, RenderingAttachment,
@@ -234,32 +236,46 @@ pub fn record_bind_vertex_buffers(
     Ok(())
 }
 
+pub(crate) fn prepare_push_constant_payload(
+    push_constant_bytes: u32,
+    offset: u32,
+    data: &[u8],
+) -> Option<Cow<'_, [u8]>> {
+    if push_constant_bytes == 0 || offset >= push_constant_bytes || !offset.is_multiple_of(4) {
+        return None;
+    }
+    let avail = usize::try_from(push_constant_bytes - offset).ok()? & !3usize;
+    if avail == 0 {
+        return None;
+    }
+    if data.len() >= avail {
+        return Some(Cow::Borrowed(&data[..avail]));
+    }
+    let copy_len = data.len() & !3usize;
+    let mut padded = vec![0u8; avail];
+    padded[..copy_len].copy_from_slice(&data[..copy_len]);
+    Some(Cow::Owned(padded))
+}
+
 pub fn record_push_constants(
     rec: &mut RecordState<'_>,
     push: &PushConstantsOp,
 ) -> Result<(), VulkanError> {
     let bundle = rec.pipelines.lookup_pipeline_bundle(push.pipeline)?;
-    if push.data.is_empty()
-        || bundle.push_constant_bytes == 0
-        || push.offset >= bundle.push_constant_bytes
-        || !push.offset.is_multiple_of(4)
-    {
+    let Some(payload) =
+        prepare_push_constant_payload(bundle.push_constant_bytes, push.offset, &push.data)
+    else {
         return Ok(());
-    }
-    let avail = usize::try_from(bundle.push_constant_bytes - push.offset).unwrap_or(0);
-    let len = (push.data.len().min(avail)) & !3usize;
-    if len == 0 {
-        return Ok(());
-    }
+    };
     rec.touched_pipelines.push(push.pipeline);
-    // SAFETY: `rec.cmd_buf` is recording, `bundle.layout` is live, and `[offset, offset+len)` is 4-byte aligned within declared range.
+    // SAFETY: `rec.cmd_buf` is recording, `bundle.layout` is live, and `[offset, offset+payload.len())` is 4-byte aligned within declared range.
     unsafe {
         rec.device.cmd_push_constants(
             rec.cmd_buf,
             bundle.layout,
             vk::ShaderStageFlags::ALL_GRAPHICS | vk::ShaderStageFlags::COMPUTE,
             push.offset,
-            &push.data[..len],
+            &payload,
         );
     }
     Ok(())
@@ -271,9 +287,10 @@ mod tests {
 
     use ash::vk;
     use uvr_gfx_core::{
-        BarrierStage, BindDescriptorsOp, DescriptorBindingKind, DescriptorBindingSpec,
-        DescriptorBindingWrite, DescriptorResourceRef, DrawOp, ImageComponentType, ImageHandle,
-        ImageViewKind, MemoryBarrierOp, PipelineHandle, PipelineStageMask, RecordedGpuOp,
+        BarrierStage, BindDescriptorsOp, DescriptorBindingKind, DescriptorBindingShape,
+        DescriptorBindingSpec, DescriptorBindingWrite, DescriptorResourceRef, DrawOp,
+        ImageComponentType, ImageHandle, ImageViewKind, MemoryBarrierOp, PipelineHandle,
+        PipelineStageMask, RecordedGpuOp,
     };
 
     use crate::command_descriptors::resolve_descriptor_bindings;
@@ -300,6 +317,7 @@ mod tests {
             kind,
             count: 1,
             stages: PipelineStageMask::FRAGMENT,
+            shape: DescriptorBindingShape::Fixed,
             image_component_type: Some(ImageComponentType::Float),
             image_view_kind: Some(ImageViewKind::Dim2D),
         }
@@ -339,6 +357,7 @@ mod tests {
                 pipeline: p_storage,
                 is_compute: false,
                 writes: vec![img_write(3, 0, tex_b), img_write(1, 0, tex_a)],
+                sampler_heap: None,
             }),
             RecordedGpuOp::Draw(DrawOp {
                 vertex_count: 3,
@@ -354,6 +373,7 @@ mod tests {
                     img_write(1, 1, tex_c),
                     img_write(1, 2, att_color),
                 ],
+                sampler_heap: None,
             }),
             RecordedGpuOp::Draw(DrawOp {
                 vertex_count: 3,
@@ -366,6 +386,7 @@ mod tests {
                 pipeline: p_sampled,
                 is_compute: false,
                 writes: vec![img_write(1, 0, tex_after)],
+                sampler_heap: None,
             }),
         ];
 
@@ -407,6 +428,7 @@ mod tests {
                 pipeline: p_sampled,
                 is_compute: false,
                 writes: vec![img_write(1, 0, tex_a)],
+                sampler_heap: None,
             }),
             RecordedGpuOp::MemoryBarrier(MemoryBarrierOp {
                 src_stage: BarrierStage::Graphics,
@@ -416,6 +438,7 @@ mod tests {
                 pipeline: p_sampled,
                 is_compute: false,
                 writes: vec![img_write(1, 0, tex_after)],
+                sampler_heap: None,
             }),
         ];
         let stopped_transitions =

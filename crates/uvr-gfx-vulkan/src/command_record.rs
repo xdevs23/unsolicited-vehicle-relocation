@@ -4,8 +4,9 @@ use std::collections::HashMap;
 
 use ash::vk;
 use uvr_gfx_core::{
-    BufferHandle, DescriptorBindingKind, GfxOperation, ImageHandle, IndexBufferBind,
-    PipelineHandle, RecordedGpuOp, ScissorOp, SubmissionTicket, ViewportOp,
+    BufferHandle, DescriptorBindingKind, GfxOperation, GpuCapabilities, ImageHandle,
+    IndexBufferBind, PipelineHandle, RecordedGpuOp, SamplerHeapSetHandle, ScissorOp,
+    SubmissionTicket, ViewportOp,
 };
 
 use crate::buffer::BufferTable;
@@ -28,6 +29,7 @@ use crate::image::ImageTable;
 use crate::pipeline_table::PipelineTable;
 use crate::queue_tickets::QueueTicketSet;
 use crate::sampler::{SamplerCache, SamplerDeviceCaps};
+use crate::sampler_heap_set::SamplerHeapSetPool;
 use crate::sync::CompletionEngine;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -72,6 +74,7 @@ impl BufferDescriptorLimits {
 
 pub struct RecordCommandArgs<'a> {
     pub device: &'a ash::Device,
+    pub capabilities: &'a GpuCapabilities,
     pub completion: &'a CompletionEngine,
     pub cmd_buf: vk::CommandBuffer,
     pub use_sync2: bool,
@@ -81,6 +84,7 @@ pub struct RecordCommandArgs<'a> {
     pub default_sampler: vk::Sampler,
     pub samplers: &'a mut SamplerCache,
     pub sampler_caps: SamplerDeviceCaps,
+    pub sampler_heaps: &'a mut SamplerHeapSetPool,
     pub descriptor_arena: &'a mut DescriptorPoolArena,
     pub buffers: &'a BufferTable,
     pub images: &'a mut ImageTable,
@@ -94,11 +98,13 @@ pub struct RecordedBatchOutcome {
     pub touched_buffers: Vec<BufferHandle>,
     pub touched_images: Vec<ImageHandle>,
     pub touched_pipelines: Vec<PipelineHandle>,
+    pub touched_sampler_heaps: Vec<SamplerHeapSetHandle>,
     pub final_layouts: HashMap<ImageHandle, vk::ImageLayout>,
 }
 
 pub struct RecordState<'a> {
     pub device: &'a ash::Device,
+    pub capabilities: &'a GpuCapabilities,
     pub completion: &'a CompletionEngine,
     pub cmd_buf: vk::CommandBuffer,
     pub use_sync2: bool,
@@ -108,6 +114,7 @@ pub struct RecordState<'a> {
     pub default_sampler: vk::Sampler,
     pub samplers: &'a mut SamplerCache,
     pub sampler_caps: SamplerDeviceCaps,
+    pub sampler_heaps: &'a mut SamplerHeapSetPool,
     pub descriptor_arena: &'a mut DescriptorPoolArena,
     pub buffers: &'a BufferTable,
     pub images: &'a mut ImageTable,
@@ -117,6 +124,7 @@ pub struct RecordState<'a> {
     pub touched_buffers: Vec<BufferHandle>,
     pub touched_images: Vec<ImageHandle>,
     pub touched_pipelines: Vec<PipelineHandle>,
+    pub touched_sampler_heaps: Vec<SamplerHeapSetHandle>,
     pub layouts: HashMap<ImageHandle, vk::ImageLayout>,
 }
 
@@ -398,6 +406,7 @@ pub fn record_command_ops(
 
     let mut rec = RecordState {
         device: args.device,
+        capabilities: args.capabilities,
         completion: args.completion,
         cmd_buf: args.cmd_buf,
         use_sync2: args.use_sync2,
@@ -407,6 +416,7 @@ pub fn record_command_ops(
         default_sampler: args.default_sampler,
         samplers: args.samplers,
         sampler_caps: args.sampler_caps,
+        sampler_heaps: args.sampler_heaps,
         descriptor_arena: args.descriptor_arena,
         buffers: args.buffers,
         images: args.images,
@@ -416,6 +426,7 @@ pub fn record_command_ops(
         touched_buffers: Vec::new(),
         touched_images: Vec::new(),
         touched_pipelines: Vec::new(),
+        touched_sampler_heaps: Vec::new(),
         layouts: HashMap::new(),
     };
 
@@ -445,45 +456,11 @@ pub fn record_command_ops(
         touched_buffers: rec.touched_buffers,
         touched_images: rec.touched_images,
         touched_pipelines: rec.touched_pipelines,
+        touched_sampler_heaps: rec.touched_sampler_heaps,
         final_layouts: rec.layouts,
     })
 }
 
 #[cfg(test)]
-mod tests {
-    use ash::vk;
-    use uvr_gfx_core::{GfxOperation, ViewportOp};
-
-    use crate::command_record::{reject_if_transfer_only, to_vk_viewport};
-    use crate::error::VulkanError;
-
-    #[test]
-    fn transfer_only_rejects_pipeline_operations() {
-        assert!(reject_if_transfer_only(false).is_ok());
-        assert!(matches!(
-            reject_if_transfer_only(true),
-            Err(VulkanError::Driver {
-                operation: GfxOperation::RecordCommands,
-                result: vk::Result::ERROR_FEATURE_NOT_PRESENT,
-            })
-        ));
-    }
-
-    #[test]
-    fn viewport_flips_y_with_negative_height() {
-        let vp = to_vk_viewport(ViewportOp {
-            x: 10.0,
-            y: 20.0,
-            width: 1920.0,
-            height: 1080.0,
-            min_depth: 0.0,
-            max_depth: 1.0,
-        });
-        assert_eq!(vp.x.to_bits(), 10.0f32.to_bits());
-        assert_eq!(vp.y.to_bits(), 1100.0f32.to_bits());
-        assert_eq!(vp.width.to_bits(), 1920.0f32.to_bits());
-        assert_eq!(vp.height.to_bits(), (-1080.0f32).to_bits());
-        assert_eq!(vp.min_depth.to_bits(), 0.0f32.to_bits());
-        assert_eq!(vp.max_depth.to_bits(), 1.0f32.to_bits());
-    }
-}
+#[path = "command_record_tests.rs"]
+mod tests;

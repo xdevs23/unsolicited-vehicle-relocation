@@ -223,13 +223,13 @@ fn pipeline_layout_desc_preserves_image_component_types_and_distinct_layout_keys
     let atomic_entry = make_stage(ImageComponentType::Uint, ImageViewKind::Dim2D);
     let float_entry = make_stage(ImageComponentType::Float, ImageViewKind::Dim2D);
     let vol_entry = make_stage(ImageComponentType::Float, ImageViewKind::Dim3D);
-    let Ok(atomic_layout) = build_pipeline_layout_desc(&[&atomic_entry]) else {
+    let Ok(atomic_layout) = build_pipeline_layout_desc(&[&atomic_entry], false) else {
         panic!("expected valid atomic pipeline layout desc");
     };
-    let Ok(float_layout) = build_pipeline_layout_desc(&[&float_entry]) else {
+    let Ok(float_layout) = build_pipeline_layout_desc(&[&float_entry], false) else {
         panic!("expected valid float pipeline layout desc");
     };
-    let Ok(vol_layout) = build_pipeline_layout_desc(&[&vol_entry]) else {
+    let Ok(vol_layout) = build_pipeline_layout_desc(&[&vol_entry], false) else {
         panic!("expected valid 3d pipeline layout desc");
     };
     assert_eq!(atomic_layout.bindings[0].image_component_type, None);
@@ -302,7 +302,7 @@ fn build_pipeline_layout_desc_rejects_conflicting_cross_stage_image_metadata() {
         Some(ImageViewKind::Dim2D),
     );
     assert_eq!(
-        build_pipeline_layout_desc(&[&vs_float, &fs_uint]),
+        build_pipeline_layout_desc(&[&vs_float, &fs_uint], false),
         Err(GfxError::PipelineFailed {
             reason: PipelineErrorKind::IncompatibleBindings { set: 1, binding: 0 },
         })
@@ -314,7 +314,7 @@ fn build_pipeline_layout_desc_rejects_conflicting_cross_stage_image_metadata() {
         Some(ImageViewKind::Dim3D),
     );
     assert_eq!(
-        build_pipeline_layout_desc(&[&vs_float, &fs_3d]),
+        build_pipeline_layout_desc(&[&vs_float, &fs_3d], false),
         Err(GfxError::PipelineFailed {
             reason: PipelineErrorKind::IncompatibleBindings { set: 1, binding: 0 },
         })
@@ -325,7 +325,7 @@ fn build_pipeline_layout_desc_rejects_conflicting_cross_stage_image_metadata() {
         Some(ImageComponentType::Uint),
         Some(ImageViewKind::Dim2D),
     );
-    let Ok(matched) = build_pipeline_layout_desc(&[&vs_uint, &fs_uint]) else {
+    let Ok(matched) = build_pipeline_layout_desc(&[&vs_uint, &fs_uint], false) else {
         panic!("matching cross-stage metadata must merge");
     };
     assert_eq!(
@@ -347,7 +347,7 @@ fn build_pipeline_layout_desc_rejects_conflicting_cross_stage_image_metadata() {
         Some(ImageComponentType::Sint),
         Some(ImageViewKind::Dim2DArray),
     );
-    let Ok(filled) = build_pipeline_layout_desc(&[&vs_none, &frag_signed]) else {
+    let Ok(filled) = build_pipeline_layout_desc(&[&vs_none, &frag_signed], false) else {
         panic!("unspecified stage metadata must adopt sibling stage metadata");
     };
     assert_eq!(

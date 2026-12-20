@@ -3,12 +3,12 @@
 use std::sync::Arc;
 
 use uvr_bridge_abi::ComInterfaceId;
-use uvr_gfx_core::{BufferHandle, GraphicsDevice, ImageHandle};
+use uvr_gfx_core::{BufferHandle, GraphicsDevice, ImageHandle, SamplerHeapSetHandle};
 use uvr_runtime_core::HostFreeRequest;
 
 use crate::abi::{
     D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, D3D12_DESCRIPTOR_HEAP_TYPE_DSV,
-    D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
+    D3D12_DESCRIPTOR_HEAP_TYPE_RTV, D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER,
 };
 use crate::resource_image::{release_buffer_ref, release_image_ref};
 use crate::state::{D3D12XInner, DeviceState, ObjectTables};
@@ -36,10 +36,42 @@ impl ResourceGpuCleanup {
 
 pub(crate) enum ReleaseCleanup {
     Resource(ResourceGpuCleanup),
+    SamplerHeapSet {
+        device: Arc<dyn GraphicsDevice>,
+        handle: Option<SamplerHeapSetHandle>,
+    },
     Device {
         dev: Box<DeviceState>,
         placed_resources: Vec<ResourceGpuCleanup>,
     },
+}
+
+impl ReleaseCleanup {
+    pub(crate) fn run(self) {
+        match self {
+            Self::Resource(cleanup) => cleanup.destroy(),
+            Self::SamplerHeapSet { device, handle } => {
+                if let Some(handle) = handle
+                    && let Err(err) = device.destroy_sampler_heap_set(handle)
+                {
+                    eprintln!(
+                        "uvr-hle-d3d12x: destroy GPU sampler heap set on Release failed: {err}"
+                    );
+                }
+                drop(device);
+            }
+            Self::Device {
+                mut dev,
+                placed_resources,
+            } => {
+                for cleanup in &placed_resources {
+                    cleanup.destroy();
+                }
+                dev.destroy_uma_staging();
+                drop(dev);
+            }
+        }
+    }
 }
 
 pub(crate) struct ReleaseOutcome {
@@ -167,33 +199,39 @@ fn remove_device(tables: &mut ObjectTables, handle: u64) -> ReleaseOutcome {
 }
 
 fn remove_descriptor_heap(tables: &mut ObjectTables, handle: u64) -> ReleaseOutcome {
-    let host_free = if let Some(heap) = tables.descriptor_heaps.remove(&handle) {
-        if let Some(dev) = tables.devices.get_mut(&heap.device_handle) {
-            match heap.desc.heap_type {
-                D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV => {
-                    dev.cbv_srv_uav_views
-                        .retain(|&h, _| h < heap.cpu_start || h >= heap.cpu_end);
-                }
-                D3D12_DESCRIPTOR_HEAP_TYPE_RTV => {
-                    dev.rtv_views
-                        .retain(|&h, _| h < heap.cpu_start || h >= heap.cpu_end);
-                }
-                D3D12_DESCRIPTOR_HEAP_TYPE_DSV => {
-                    dev.dsv_views
-                        .retain(|&h, _| h < heap.cpu_start || h >= heap.cpu_end);
-                }
-                _ => {}
-            }
-        }
-        heap.host_alloc
-            .map(|(ptr, attributes)| HostFreeRequest { ptr, attributes })
-    } else {
-        None
+    let Some(mut heap) = tables.descriptor_heaps.remove(&handle) else {
+        return ReleaseOutcome::empty();
     };
-    ReleaseOutcome {
-        cleanup: None,
-        host_free,
+    if let Some(dev) = tables.devices.get_mut(&heap.device_handle) {
+        match heap.desc.heap_type {
+            D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV => {
+                dev.cbv_srv_uav_views
+                    .retain(|&h, _| h < heap.cpu_start || h >= heap.cpu_end);
+            }
+            D3D12_DESCRIPTOR_HEAP_TYPE_RTV => {
+                dev.rtv_views
+                    .retain(|&h, _| h < heap.cpu_start || h >= heap.cpu_end);
+            }
+            D3D12_DESCRIPTOR_HEAP_TYPE_DSV => {
+                dev.dsv_views
+                    .retain(|&h, _| h < heap.cpu_start || h >= heap.cpu_end);
+            }
+            D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER => {
+                dev.sampler_views
+                    .retain(|&h, _| h < heap.cpu_start || h >= heap.cpu_end);
+            }
+            _ => {}
+        }
     }
+    let handle = heap.gpu_sampler_heap_set.take();
+    let cleanup = heap
+        .gpu_device
+        .take()
+        .map(|device| ReleaseCleanup::SamplerHeapSet { device, handle });
+    let host_free = heap
+        .host_alloc
+        .map(|(ptr, attributes)| HostFreeRequest { ptr, attributes });
+    ReleaseOutcome { cleanup, host_free }
 }
 
 pub(crate) fn remove_com_object(

@@ -93,6 +93,10 @@ impl PipelineResolver for StaticPipelineResolver {
         None
     }
 
+    fn pipeline_uses_sampler_heap(&self, _handle: PipelineHandle) -> bool {
+        false
+    }
+
     fn compute_workgroup_size(&self, _handle: PipelineHandle) -> Option<[u32; 3]> {
         None
     }

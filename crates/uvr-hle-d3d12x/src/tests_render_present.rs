@@ -25,7 +25,7 @@ use crate::error::HRESULT_S_OK;
 use crate::guids::IID_ID3D12DEVICE;
 use crate::pso_abi::{D3D12ComputePipelineStateDescRaw, D3D12GraphicsPipelineStateDescRaw};
 use crate::tests::mock_gfx::{MockGpuState, MockGraphicsBackend, MockPresentSurfaceProvider};
-use crate::tests::pso_tests::{bytecode_ref, make_dummy_dxbc};
+use crate::tests::pso_tests::{bytecode_ref, create_test_root_sig, make_dummy_dxbc};
 use crate::tests::uma_device_tests::StaticPipelineResolverFactory;
 use crate::tests::{create_com_obj, create_device_with_iid, make_proxy, ptr_u64};
 
@@ -134,6 +134,7 @@ struct RenderScene {
     rtv_h: u64,
     dsv_h: u64,
     comp_pso: CreatedComObject,
+    root_sig: CreatedComObject,
     queue: CreatedComObject,
     cmd: CreatedComObject,
     owned: Vec<CreatedComObject>,
@@ -218,9 +219,10 @@ fn setup_render_scene() -> RenderScene {
             ptr_u64(&raw mut out_slot),
         ],
     );
+    let root_sig = create_test_root_sig(&module, dev);
     let owned = vec![
-        cmd, alloc, queue, comp_pso, gfx_pso, dsv_heap, rtv_heap, ib_res, vb_res, upload, ds, rt,
-        dev,
+        cmd, alloc, queue, root_sig, comp_pso, gfx_pso, dsv_heap, rtv_heap, ib_res, vb_res, upload,
+        ds, rt, dev,
     ];
     RenderScene {
         module,
@@ -232,6 +234,7 @@ fn setup_render_scene() -> RenderScene {
         rtv_h,
         dsv_h,
         comp_pso,
+        root_sig,
         queue,
         cmd,
         owned,
@@ -352,6 +355,13 @@ fn record_draw_and_dispatch(scene: &RenderScene) {
         &[0, 1, ptr_u64(&raw const vbv)],
     );
     ok_slot(&scene.module, scene.cmd, 47, &[ptr_u64(&raw const ibv)]);
+    let rs_proxy = make_proxy(ComInterfaceId::D3D12RootSignature, scene.root_sig.handle);
+    ok_slot(
+        &scene.module,
+        scene.cmd,
+        34,
+        &[ptr_u64(&raw const rs_proxy)],
+    );
     let constants = [0x1122_3344u32, 0x5566_7788u32];
     ok_slot(
         &scene.module,
@@ -367,6 +377,12 @@ fn record_draw_and_dispatch(scene: &RenderScene) {
         scene.cmd,
         25,
         &[ptr_u64(&raw const comp_pso_proxy)],
+    );
+    ok_slot(
+        &scene.module,
+        scene.cmd,
+        33,
+        &[ptr_u64(&raw const rs_proxy)],
     );
     ok_slot(&scene.module, scene.cmd, 37, &[0, 0xCAFE_BABEu32.into(), 0]);
     ok_slot(&scene.module, scene.cmd, 14, &[4, 2, 1]);

@@ -15,6 +15,7 @@ use crate::queue_flush::{
 };
 use crate::queue_ops::translate_recorded_ops;
 use crate::resource_materialize::materialize_recorded_ops_resources;
+use crate::sampler_heap_sync::sync_bound_sampler_heaps;
 use crate::state::{D3D12XInner, ObjectTables, RecordedCmdOp};
 use crate::uma_image_sync::{ImageDigestCommit, emit_uma_image_upload_prefix};
 use crate::uma_mirror::{UmaStagingPrep, UmaStagingView, pack_uma_staging, snapshot_uma_staging};
@@ -119,6 +120,7 @@ fn translate_prepared_execution(
     if let Some(prep) = uma_prep.as_ref() {
         emit_uma_image_upload_prefix(active_staging, &prep.packed.image_uploads, &mut gpu_ops);
     }
+    sync_bound_sampler_heaps(tables, ctx.dev_handle, ctx.recorded_ops, ctx.live_guest_mem)?;
     let translated = translate_recorded_ops(
         tables,
         ctx.dev_handle,

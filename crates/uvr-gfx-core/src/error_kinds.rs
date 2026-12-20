@@ -239,6 +239,11 @@ pub enum PipelineErrorKind {
     TooManyDescriptorSets {
         set_index: u32,
     },
+    InvalidVariableDescriptorBinding {
+        set: u32,
+        binding: u32,
+        max_count: u32,
+    },
     PushConstantSizeOutOfRange {
         bytes: u32,
     },
@@ -316,6 +321,16 @@ impl fmt::Display for PipelineErrorKind {
                 write!(
                     f,
                     "descriptor set index {set_index} exceeds supported layout limit"
+                )
+            }
+            Self::InvalidVariableDescriptorBinding {
+                set,
+                binding,
+                max_count,
+            } => {
+                write!(
+                    f,
+                    "invalid variable descriptor binding at set {set} binding {binding} (max_count={max_count})"
                 )
             }
             Self::PushConstantSizeOutOfRange { bytes } => {

@@ -32,43 +32,37 @@ use crate::tests::{create_com_obj, create_device_with_iid, make_proxy, ptr_u64};
 use crate::tests_samplers::{build_draw_fixture, create_live_sampler_heap, ok_live};
 
 fn expected_bound_heap_sampler_writes() -> Vec<DescriptorBindingWrite> {
+    let base = SamplerDesc {
+        mag_filter: SamplerFilter::Linear,
+        min_filter: SamplerFilter::Linear,
+        mipmap_mode: SamplerFilter::Linear,
+        address_u: SamplerAddressMode::Repeat,
+        address_v: SamplerAddressMode::Repeat,
+        address_w: SamplerAddressMode::Repeat,
+        mip_lod_bias_bits: 0.0f32.to_bits(),
+        anisotropy_enable: false,
+        max_anisotropy: 1,
+        compare_op: None,
+        min_lod_bits: 0.0f32.to_bits(),
+        max_lod_bits: 8.0f32.to_bits(),
+        border_color: SamplerBorderColor::OpaqueBlack,
+    };
     vec![
         DescriptorBindingWrite {
             set: 2,
             binding: 1,
-            resource: DescriptorResourceRef::Sampler(SamplerDesc {
-                mag_filter: SamplerFilter::Linear,
-                min_filter: SamplerFilter::Linear,
-                mipmap_mode: SamplerFilter::Linear,
-                address_u: SamplerAddressMode::Repeat,
-                address_v: SamplerAddressMode::Repeat,
-                address_w: SamplerAddressMode::Repeat,
-                mip_lod_bias_bits: 0.0f32.to_bits(),
-                anisotropy_enable: false,
-                max_anisotropy: 1,
-                compare_op: None,
-                min_lod_bits: 0.0f32.to_bits(),
-                max_lod_bits: 8.0f32.to_bits(),
-                border_color: SamplerBorderColor::OpaqueBlack,
-            }),
+            resource: DescriptorResourceRef::Sampler(base),
         },
         DescriptorBindingWrite {
             set: 2,
             binding: 3,
             resource: DescriptorResourceRef::Sampler(SamplerDesc {
-                mag_filter: SamplerFilter::Linear,
-                min_filter: SamplerFilter::Linear,
                 mipmap_mode: SamplerFilter::Nearest,
                 address_u: SamplerAddressMode::ClampToEdge,
                 address_v: SamplerAddressMode::ClampToEdge,
                 address_w: SamplerAddressMode::ClampToEdge,
-                mip_lod_bias_bits: 0.0f32.to_bits(),
-                anisotropy_enable: false,
-                max_anisotropy: 1,
-                compare_op: None,
-                min_lod_bits: 0.0f32.to_bits(),
                 max_lod_bits: 2.0f32.to_bits(),
-                border_color: SamplerBorderColor::OpaqueBlack,
+                ..base
             }),
         },
     ]
@@ -365,6 +359,9 @@ impl PipelineResolver for SplitSlotResolver {
     }
     fn pipeline_inline_samplers(&self, _: PipelineHandle) -> Option<Vec<InlineSamplerBinding>> {
         Some(Vec::new())
+    }
+    fn pipeline_uses_sampler_heap(&self, _: PipelineHandle) -> bool {
+        false
     }
     fn compute_workgroup_size(&self, _: PipelineHandle) -> Option<[u32; 3]> {
         None

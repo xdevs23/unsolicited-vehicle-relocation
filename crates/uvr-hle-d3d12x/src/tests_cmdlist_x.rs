@@ -102,6 +102,10 @@ impl PipelineResolver for ComputeWorkgroupResolver {
         None
     }
 
+    fn pipeline_uses_sampler_heap(&self, _: PipelineHandle) -> bool {
+        false
+    }
+
     fn compute_workgroup_size(&self, _: PipelineHandle) -> Option<[u32; 3]> {
         self.local_size
     }

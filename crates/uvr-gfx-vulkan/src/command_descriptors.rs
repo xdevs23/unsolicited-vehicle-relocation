@@ -4,8 +4,8 @@ use std::collections::BTreeMap;
 
 use ash::vk;
 use uvr_gfx_core::{
-    DescriptorBindingKind, DescriptorBindingSpec, DescriptorBindingWrite, DescriptorResourceRef,
-    ImageComponentType, ImageHandle, ImageViewKind, ImageViewSpec,
+    DescriptorBindingKind, DescriptorBindingShape, DescriptorBindingSpec, DescriptorBindingWrite,
+    DescriptorResourceRef, ImageComponentType, ImageHandle, ImageViewKind, ImageViewSpec,
 };
 
 use crate::command_record::RecordState;
@@ -142,7 +142,11 @@ pub fn resolve_descriptor_bindings(
         Option<ImageComponentType>,
     ) -> bool,
 ) -> Vec<ResolvedDescriptorBinding> {
-    let mut specs: Vec<DescriptorBindingSpec> = bundle_bindings.to_vec();
+    let mut specs: Vec<DescriptorBindingSpec> = bundle_bindings
+        .iter()
+        .copied()
+        .filter(|spec| spec.shape == DescriptorBindingShape::Fixed)
+        .collect();
     specs.sort_by_key(|spec| (spec.set, spec.binding));
     specs.dedup_by_key(|spec| (spec.set, spec.binding));
 

@@ -252,6 +252,56 @@ fn collect_vk10_feature_mask(core: &vk::PhysicalDeviceFeatures) -> SupportedFeat
             core.vertex_pipeline_stores_and_atomics == vk::TRUE,
             SupportedFeatureMask::VERTEX_PIPELINE_STORES_AND_ATOMICS,
         ),
+        (
+            core.shader_sampled_image_array_dynamic_indexing == vk::TRUE,
+            SupportedFeatureMask::SHADER_SAMPLED_IMAGE_ARRAY_DYNAMIC_INDEXING,
+        ),
+    ];
+    for (condition, flag) in entries {
+        if condition {
+            mask.insert(flag);
+        }
+    }
+    mask
+}
+
+fn collect_vk13_feature_mask(
+    vk13: &vk::PhysicalDeviceVulkan13Features<'_>,
+) -> SupportedFeatureMask {
+    let mut mask = SupportedFeatureMask::empty();
+    let entries = [
+        (
+            vk13.synchronization2 == vk::TRUE,
+            SupportedFeatureMask::SYNCHRONIZATION2,
+        ),
+        (
+            vk13.dynamic_rendering == vk::TRUE,
+            SupportedFeatureMask::DYNAMIC_RENDERING,
+        ),
+        (
+            vk13.shader_demote_to_helper_invocation == vk::TRUE,
+            SupportedFeatureMask::SHADER_DEMOTE_TO_HELPER,
+        ),
+        (
+            vk13.pipeline_creation_cache_control == vk::TRUE,
+            SupportedFeatureMask::PIPELINE_CREATION_CACHE_CONTROL,
+        ),
+        (
+            vk13.maintenance4 == vk::TRUE,
+            SupportedFeatureMask::MAINTENANCE4,
+        ),
+        (
+            vk13.subgroup_size_control == vk::TRUE,
+            SupportedFeatureMask::SUBGROUP_SIZE_CONTROL,
+        ),
+        (
+            vk13.compute_full_subgroups == vk::TRUE,
+            SupportedFeatureMask::COMPUTE_FULL_SUBGROUPS,
+        ),
+        (
+            vk13.robust_image_access == vk::TRUE,
+            SupportedFeatureMask::ROBUST_IMAGE_ACCESS,
+        ),
     ];
     for (condition, flag) in entries {
         if condition {
@@ -267,96 +317,77 @@ fn collect_core_feature_mask(
     has_v13: bool,
 ) -> SupportedFeatureMask {
     let mut mask = collect_vk10_feature_mask(&raw.core);
-    let entries = [
-        (
-            has_v12 && raw.vk12.timeline_semaphore == vk::TRUE,
-            SupportedFeatureMask::TIMELINE_SEMAPHORE,
-        ),
-        (
-            has_v12 && raw.vk12.buffer_device_address == vk::TRUE,
-            SupportedFeatureMask::BUFFER_DEVICE_ADDRESS,
-        ),
-        (
-            has_v12 && raw.vk12.descriptor_indexing == vk::TRUE,
-            SupportedFeatureMask::DESCRIPTOR_INDEXING,
-        ),
-        (
-            has_v12 && raw.vk12.shader_sampled_image_array_non_uniform_indexing == vk::TRUE,
-            SupportedFeatureMask::SHADER_SAMPLED_IMAGE_ARRAY_NON_UNIFORM_INDEXING,
-        ),
-        (
-            has_v12 && raw.vk12.shader_storage_buffer_array_non_uniform_indexing == vk::TRUE,
-            SupportedFeatureMask::SHADER_STORAGE_BUFFER_ARRAY_NON_UNIFORM_INDEXING,
-        ),
-        (
-            has_v12 && raw.vk12.shader_storage_image_array_non_uniform_indexing == vk::TRUE,
-            SupportedFeatureMask::SHADER_STORAGE_IMAGE_ARRAY_NON_UNIFORM_INDEXING,
-        ),
-        (
-            has_v12 && raw.vk12.descriptor_binding_partially_bound == vk::TRUE,
-            SupportedFeatureMask::DESCRIPTOR_BINDING_PARTIALLY_BOUND,
-        ),
-        (
-            has_v12 && raw.vk12.descriptor_binding_variable_descriptor_count == vk::TRUE,
-            SupportedFeatureMask::DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT,
-        ),
-        (
-            has_v12 && raw.vk12.runtime_descriptor_array == vk::TRUE,
-            SupportedFeatureMask::RUNTIME_DESCRIPTOR_ARRAY,
-        ),
-        (
-            has_v12 && raw.vk12.scalar_block_layout == vk::TRUE,
-            SupportedFeatureMask::SCALAR_BLOCK_LAYOUT,
-        ),
-        (
-            has_v12 && raw.vk12.shader_float16 == vk::TRUE,
-            SupportedFeatureMask::SHADER_FLOAT16,
-        ),
-        (
-            has_v12 && raw.vk12.sampler_mirror_clamp_to_edge == vk::TRUE,
-            SupportedFeatureMask::SAMPLER_MIRROR_CLAMP_TO_EDGE,
-        ),
-        (
-            has_v12 && raw.vk11.storage_buffer16_bit_access == vk::TRUE,
-            SupportedFeatureMask::STORAGE_BUFFER_16BIT_ACCESS,
-        ),
-        (
-            has_v13 && raw.vk13.synchronization2 == vk::TRUE,
-            SupportedFeatureMask::SYNCHRONIZATION2,
-        ),
-        (
-            has_v13 && raw.vk13.dynamic_rendering == vk::TRUE,
-            SupportedFeatureMask::DYNAMIC_RENDERING,
-        ),
-        (
-            has_v13 && raw.vk13.shader_demote_to_helper_invocation == vk::TRUE,
-            SupportedFeatureMask::SHADER_DEMOTE_TO_HELPER,
-        ),
-        (
-            has_v13 && raw.vk13.pipeline_creation_cache_control == vk::TRUE,
-            SupportedFeatureMask::PIPELINE_CREATION_CACHE_CONTROL,
-        ),
-        (
-            has_v13 && raw.vk13.maintenance4 == vk::TRUE,
-            SupportedFeatureMask::MAINTENANCE4,
-        ),
-        (
-            has_v13 && raw.vk13.subgroup_size_control == vk::TRUE,
-            SupportedFeatureMask::SUBGROUP_SIZE_CONTROL,
-        ),
-        (
-            has_v13 && raw.vk13.compute_full_subgroups == vk::TRUE,
-            SupportedFeatureMask::COMPUTE_FULL_SUBGROUPS,
-        ),
-        (
-            has_v13 && raw.vk13.robust_image_access == vk::TRUE,
-            SupportedFeatureMask::ROBUST_IMAGE_ACCESS,
-        ),
-    ];
-    for (condition, flag) in entries {
-        if condition {
-            mask.insert(flag);
+    if has_v12 {
+        let vk12_entries = [
+            (
+                raw.vk12.timeline_semaphore == vk::TRUE,
+                SupportedFeatureMask::TIMELINE_SEMAPHORE,
+            ),
+            (
+                raw.vk12.buffer_device_address == vk::TRUE,
+                SupportedFeatureMask::BUFFER_DEVICE_ADDRESS,
+            ),
+            (
+                raw.vk12.descriptor_indexing == vk::TRUE,
+                SupportedFeatureMask::DESCRIPTOR_INDEXING,
+            ),
+            (
+                raw.vk12.shader_sampled_image_array_non_uniform_indexing == vk::TRUE,
+                SupportedFeatureMask::SHADER_SAMPLED_IMAGE_ARRAY_NON_UNIFORM_INDEXING,
+            ),
+            (
+                raw.vk12.shader_storage_buffer_array_non_uniform_indexing == vk::TRUE,
+                SupportedFeatureMask::SHADER_STORAGE_BUFFER_ARRAY_NON_UNIFORM_INDEXING,
+            ),
+            (
+                raw.vk12.shader_storage_image_array_non_uniform_indexing == vk::TRUE,
+                SupportedFeatureMask::SHADER_STORAGE_IMAGE_ARRAY_NON_UNIFORM_INDEXING,
+            ),
+            (
+                raw.vk12.descriptor_binding_partially_bound == vk::TRUE,
+                SupportedFeatureMask::DESCRIPTOR_BINDING_PARTIALLY_BOUND,
+            ),
+            (
+                raw.vk12.descriptor_binding_variable_descriptor_count == vk::TRUE,
+                SupportedFeatureMask::DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT,
+            ),
+            (
+                raw.vk12.descriptor_binding_sampled_image_update_after_bind == vk::TRUE,
+                SupportedFeatureMask::DESCRIPTOR_BINDING_SAMPLED_IMAGE_UPDATE_AFTER_BIND,
+            ),
+            (
+                raw.vk12.descriptor_binding_update_unused_while_pending == vk::TRUE,
+                SupportedFeatureMask::DESCRIPTOR_BINDING_UPDATE_UNUSED_WHILE_PENDING,
+            ),
+            (
+                raw.vk12.runtime_descriptor_array == vk::TRUE,
+                SupportedFeatureMask::RUNTIME_DESCRIPTOR_ARRAY,
+            ),
+            (
+                raw.vk12.scalar_block_layout == vk::TRUE,
+                SupportedFeatureMask::SCALAR_BLOCK_LAYOUT,
+            ),
+            (
+                raw.vk12.shader_float16 == vk::TRUE,
+                SupportedFeatureMask::SHADER_FLOAT16,
+            ),
+            (
+                raw.vk12.sampler_mirror_clamp_to_edge == vk::TRUE,
+                SupportedFeatureMask::SAMPLER_MIRROR_CLAMP_TO_EDGE,
+            ),
+            (
+                raw.vk11.storage_buffer16_bit_access == vk::TRUE,
+                SupportedFeatureMask::STORAGE_BUFFER_16BIT_ACCESS,
+            ),
+        ];
+        for (condition, flag) in vk12_entries {
+            if condition {
+                mask.insert(flag);
+            }
         }
+    }
+    if has_v13 {
+        mask.insert(collect_vk13_feature_mask(&raw.vk13));
     }
     mask
 }

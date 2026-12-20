@@ -203,6 +203,9 @@ bitflags! {
         const SHADER_STORAGE_IMAGE_MULTISAMPLE = 1 << 53;
         const FRAGMENT_STORES_AND_ATOMICS = 1 << 54;
         const VERTEX_PIPELINE_STORES_AND_ATOMICS = 1 << 55;
+        const DESCRIPTOR_BINDING_SAMPLED_IMAGE_UPDATE_AFTER_BIND = 1 << 56;
+        const SHADER_SAMPLED_IMAGE_ARRAY_DYNAMIC_INDEXING = 1 << 57;
+        const DESCRIPTOR_BINDING_UPDATE_UNUSED_WHILE_PENDING = 1 << 58;
     }
 }
 
@@ -357,6 +360,7 @@ pub fn map_queue_capabilities(flags: vk::QueueFlags) -> QueueCapabilityFlags {
 pub fn map_device_limits(
     limits: &vk::PhysicalDeviceLimits,
     max_memory_allocation_size: u64,
+    vk12: &vk::PhysicalDeviceVulkan12Properties<'_>,
     max_buffer_size: Option<u64>,
 ) -> Result<DeviceLimits, GfxError> {
     let min_map_align = u64::try_from(limits.min_memory_map_alignment)
@@ -388,5 +392,9 @@ pub fn map_device_limits(
         max_storage_buffer_range: limits.max_storage_buffer_range,
         max_bound_descriptor_sets: limits.max_bound_descriptor_sets,
         max_push_constants_size: limits.max_push_constants_size,
+        max_descriptor_set_update_after_bind_samplers: vk12
+            .max_descriptor_set_update_after_bind_samplers,
+        max_per_stage_descriptor_update_after_bind_samplers: vk12
+            .max_per_stage_descriptor_update_after_bind_samplers,
     })
 }

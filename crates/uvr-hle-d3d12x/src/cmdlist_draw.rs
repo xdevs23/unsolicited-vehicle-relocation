@@ -10,15 +10,18 @@ use uvr_gfx_core::{
 use uvr_guest_mem::{arg_u32_at, read_unaligned};
 use uvr_runtime_core::{ComCallOutcome, DxMetricKind};
 
-use crate::abi::{D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, D3D12IndexBufferView, D3D12VertexBufferView};
+use crate::abi::{
+    D3D12_COMMAND_LIST_TYPE_BUNDLE, D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, D3D12IndexBufferView,
+    D3D12VertexBufferView,
+};
 use crate::cmdlist_com::require_open_cmd;
 use crate::error::{D3D12XError, HRESULT_E_INVALIDARG, HRESULT_S_OK};
 use crate::object_com::{com_err, com_ok};
 use crate::pso_enums::{decode_dxgi_format, decode_primitive_topology};
 use crate::state::{
-    BoundIndexBuffer, BoundVertexBuffer, BufferSource, CommandListState, D3D12XInner,
-    DescriptorHeapState, ObjectTables, RecordedCmdOp, RecordedDispatchState, RecordedDrawState,
-    RecordedTouch,
+    BoundIndexBuffer, BoundVertexBuffer, BufferSource, BundleRootConstantOverlay, CommandListState,
+    D3D12XInner, DescriptorHeapState, ObjectTables, RecordedCmdOp, RecordedDispatchState,
+    RecordedDrawState, RecordedTouch,
 };
 use crate::va_map::GpuVaMap;
 
@@ -106,6 +109,12 @@ fn push_recorded_draw_op(
     args: &[u64],
 ) {
     let pipeline_digest = pso_descriptor.pipeline_digest;
+    let is_bundle = cmd.list_type == D3D12_COMMAND_LIST_TYPE_BUNDLE;
+    let gfx_overlay = if is_bundle {
+        cmd.graphics_root_constant_overlay.clone()
+    } else {
+        BundleRootConstantOverlay::default()
+    };
     match mode {
         DrawTouchMode::GraphicsNonIndexed => {
             let draw_state = Box::new(RecordedDrawState {
@@ -121,6 +130,7 @@ fn push_recorded_draw_op(
                 vertex_buffers: cmd.bound_vertex_buffers.clone(),
                 index_buffer: None,
                 root_constants: cmd.graphics_root_constants.clone(),
+                root_constant_overlay: gfx_overlay,
                 root_views: cmd.graphics_root_views.clone(),
                 root_tables: cmd.graphics_root_tables.clone(),
                 root_signature: cmd.bound_graphics_root_sig,
@@ -148,6 +158,7 @@ fn push_recorded_draw_op(
                 vertex_buffers: cmd.bound_vertex_buffers.clone(),
                 index_buffer: cmd.bound_index_buffer,
                 root_constants: cmd.graphics_root_constants.clone(),
+                root_constant_overlay: gfx_overlay,
                 root_views: cmd.graphics_root_views.clone(),
                 root_tables: cmd.graphics_root_tables.clone(),
                 root_signature: cmd.bound_graphics_root_sig,
@@ -166,10 +177,16 @@ fn push_recorded_draw_op(
         DrawTouchMode::Compute {
             use_thread_dimensions,
         } => {
+            let comp_overlay = if is_bundle {
+                cmd.compute_root_constant_overlay.clone()
+            } else {
+                BundleRootConstantOverlay::default()
+            };
             let dispatch_state = Box::new(RecordedDispatchState {
                 pipeline_digest,
                 variant,
                 root_constants: cmd.compute_root_constants.clone(),
+                root_constant_overlay: comp_overlay,
                 root_views: cmd.compute_root_views.clone(),
                 root_tables: cmd.compute_root_tables.clone(),
                 root_signature: cmd.bound_compute_root_sig,

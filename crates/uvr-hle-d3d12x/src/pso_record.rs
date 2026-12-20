@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use uvr_gfx_core::{
     ContentDigest, IndexStripCut, PipelineKind, PipelineStageMask, PipelineStateDescriptor,
-    PipelineTopologyClass, ShaderContainerSummary, ShaderStage,
+    PipelineTopologyClass, RootArgumentLayout, ShaderContainerSummary, ShaderStage,
 };
 
 use crate::error::D3D12XError;
@@ -318,6 +318,7 @@ fn compute_pipeline_digest(
 pub(crate) fn build_pipeline_descriptor(
     mut parsed: ParsedPipelineDesc,
     root_signature_digest: Option<ContentDigest>,
+    root_argument_layout: Option<RootArgumentLayout>,
     shader_store: &mut ShaderBytecodeStore,
 ) -> Result<PipelineStateDescriptor, D3D12XError> {
     let raw_stages = std::mem::take(&mut parsed.stage_bytecodes);
@@ -338,7 +339,7 @@ pub(crate) fn build_pipeline_descriptor(
         stages,
         stage_digests,
         root_signature_digest,
-        root_argument_layout: None,
+        root_argument_layout,
         color_formats: parsed.color_formats,
         depth_format: parsed.depth_format,
         sample_count: parsed.sample_count,

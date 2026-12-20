@@ -3,9 +3,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use uvr_gfx_core::{
-    CompiledShaderStage, DescriptorBindingKind, DescriptorBindingSpec, GfxError,
-    ImageComponentType, ImageViewKind, InputElementSummary, PipelineErrorKind, PipelineLayoutDesc,
-    RootArgumentLayout, StageBytecodeRef,
+    CompiledShaderStage, D3D12_MAX_SHADER_VISIBLE_SAMPLER_HEAP_SIZE, DescriptorBindingKind,
+    DescriptorBindingShape, DescriptorBindingSpec, GfxError, ImageComponentType, ImageViewKind,
+    InputElementSummary, PipelineErrorKind, PipelineLayoutDesc, PipelineStageMask,
+    RootArgumentLayout, SAMPLER_HEAP_BINDING, SAMPLER_HEAP_DESCRIPTOR_SET, StageBytecodeRef,
+    sampler_heap_stage_mask,
 };
 use uvr_shader_core::{
     BindingCount, IrModule, LoweringTarget, ResourceBinding, ResourceKind, ShaderStageTools,
@@ -178,8 +180,80 @@ pub fn resolve_vertex_inputs(
     (matched, resolved_strides)
 }
 
+fn binding_spec_for_resource(
+    entry: &CompiledStageEntry,
+    stage_mask: PipelineStageMask,
+    binding: &ResourceBinding,
+    mesh_shaders: bool,
+    push_constant_bytes: &mut u32,
+) -> Option<DescriptorBindingSpec> {
+    let (set, slot, kind, count, stages, shape) = match binding.kind {
+        ResourceKind::RootConstants { num_32bit_values } => {
+            let bytes = num_32bit_values.max(1).saturating_mul(4);
+            *push_constant_bytes = (*push_constant_bytes).max(bytes);
+            return None;
+        }
+        ResourceKind::SamplerHeap => (
+            SAMPLER_HEAP_DESCRIPTOR_SET,
+            SAMPLER_HEAP_BINDING,
+            DescriptorBindingKind::Sampler,
+            D3D12_MAX_SHADER_VISIBLE_SAMPLER_HEAP_SIZE,
+            sampler_heap_stage_mask(mesh_shaders),
+            DescriptorBindingShape::VariableUpdateAfterBind {
+                max_count: D3D12_MAX_SHADER_VISIBLE_SAMPLER_HEAP_SIZE,
+            },
+        ),
+        other => {
+            let kind = match other {
+                ResourceKind::UniformBuffer => DescriptorBindingKind::UniformBuffer,
+                ResourceKind::StorageBuffer => DescriptorBindingKind::StorageBuffer,
+                ResourceKind::SampledTexture => DescriptorBindingKind::SampledTexture,
+                ResourceKind::StorageTexture => DescriptorBindingKind::StorageTexture,
+                ResourceKind::Sampler | ResourceKind::InlineSampler(_) => {
+                    DescriptorBindingKind::Sampler
+                }
+                ResourceKind::RootConstants { .. } | ResourceKind::SamplerHeap => return None,
+            };
+            let count = match binding.count {
+                BindingCount::Fixed(n) => n.max(1),
+                BindingCount::Unbounded => 1,
+            };
+            (
+                binding.set,
+                binding.binding,
+                kind,
+                count,
+                stage_mask,
+                DescriptorBindingShape::Fixed,
+            )
+        }
+    };
+    let key = (set, slot);
+    let is_image = matches!(
+        kind,
+        DescriptorBindingKind::SampledTexture | DescriptorBindingKind::StorageTexture
+    );
+    let image_component_type = is_image
+        .then(|| entry.image_component_types.get(&key).copied())
+        .flatten();
+    let image_view_kind = is_image
+        .then(|| entry.image_view_kinds.get(&key).copied())
+        .flatten();
+    Some(DescriptorBindingSpec {
+        set,
+        binding: slot,
+        kind,
+        count,
+        stages,
+        shape,
+        image_component_type,
+        image_view_kind,
+    })
+}
+
 pub fn build_pipeline_layout_desc(
     entries: &[&CompiledStageEntry],
+    mesh_shaders: bool,
 ) -> Result<PipelineLayoutDesc, GfxError> {
     let mut bindings_map: BTreeMap<(u32, u32), DescriptorBindingSpec> = BTreeMap::new();
     let mut push_constant_bytes = 0u32;
@@ -188,76 +262,47 @@ pub fn build_pipeline_layout_desc(
         push_constant_bytes = push_constant_bytes.max(entry.root_push_constant_bytes);
         let stage_mask = entry.stage.stage.to_stage_mask();
         for binding in &entry.bindings {
-            let kind = match binding.kind {
-                ResourceKind::RootConstants { num_32bit_values } => {
-                    let bytes = num_32bit_values.max(1).saturating_mul(4);
-                    push_constant_bytes = push_constant_bytes.max(bytes);
-                    continue;
-                }
-                ResourceKind::UniformBuffer => DescriptorBindingKind::UniformBuffer,
-                ResourceKind::StorageBuffer => DescriptorBindingKind::StorageBuffer,
-                ResourceKind::SampledTexture => DescriptorBindingKind::SampledTexture,
-                ResourceKind::StorageTexture => DescriptorBindingKind::StorageTexture,
-                ResourceKind::Sampler
-                | ResourceKind::InlineSampler(_)
-                | ResourceKind::SamplerHeap => DescriptorBindingKind::Sampler,
+            let Some(spec) = binding_spec_for_resource(
+                entry,
+                stage_mask,
+                binding,
+                mesh_shaders,
+                &mut push_constant_bytes,
+            ) else {
+                continue;
             };
-            let count = match binding.count {
-                BindingCount::Fixed(n) => n.max(1),
-                BindingCount::Unbounded => 1,
-            };
-            let key = (binding.set, binding.binding);
-            let is_image = matches!(
-                kind,
-                DescriptorBindingKind::SampledTexture | DescriptorBindingKind::StorageTexture
-            );
-            let component_type = is_image
-                .then(|| entry.image_component_types.get(&key).copied())
-                .flatten();
-            let view_kind = is_image
-                .then(|| entry.image_view_kinds.get(&key).copied())
-                .flatten();
+            let key = (spec.set, spec.binding);
             if let Some(existing) = bindings_map.get_mut(&key) {
                 let component_conflict = matches!(
-                    (existing.image_component_type, component_type),
+                    (existing.image_component_type, spec.image_component_type),
                     (Some(prev), Some(next)) if prev != next
                 );
                 let view_kind_conflict = matches!(
-                    (existing.image_view_kind, view_kind),
+                    (existing.image_view_kind, spec.image_view_kind),
                     (Some(prev), Some(next)) if prev != next
                 );
-                if existing.kind != kind
-                    || existing.count != count
+                if existing.kind != spec.kind
+                    || existing.count != spec.count
+                    || existing.shape != spec.shape
                     || component_conflict
                     || view_kind_conflict
                 {
                     return Err(GfxError::PipelineFailed {
                         reason: PipelineErrorKind::IncompatibleBindings {
-                            set: binding.set,
-                            binding: binding.binding,
+                            set: spec.set,
+                            binding: spec.binding,
                         },
                     });
                 }
-                existing.stages |= stage_mask;
+                existing.stages |= spec.stages;
                 if existing.image_component_type.is_none() {
-                    existing.image_component_type = component_type;
+                    existing.image_component_type = spec.image_component_type;
                 }
                 if existing.image_view_kind.is_none() {
-                    existing.image_view_kind = view_kind;
+                    existing.image_view_kind = spec.image_view_kind;
                 }
             } else {
-                bindings_map.extend([(
-                    key,
-                    DescriptorBindingSpec {
-                        set: binding.set,
-                        binding: binding.binding,
-                        kind,
-                        count,
-                        stages: stage_mask,
-                        image_component_type: component_type,
-                        image_view_kind: view_kind,
-                    },
-                )]);
+                bindings_map.extend([(key, spec)]);
             }
         }
     }

@@ -2,8 +2,8 @@
 
 use ash::vk::{self, Handle};
 use uvr_gfx_core::{
-    DescriptorBindingKind, DescriptorBindingSpec, ImageComponentType, ImageViewKind,
-    PipelineStageMask,
+    DescriptorBindingKind, DescriptorBindingShape, DescriptorBindingSpec, ImageComponentType,
+    ImageViewKind, PipelineStageMask,
 };
 
 use crate::command_descriptor_bind::{
@@ -23,6 +23,7 @@ fn spec(set: u32, binding: u32, kind: DescriptorBindingKind, count: u32) -> Desc
         kind,
         count,
         stages: PipelineStageMask::FRAGMENT,
+        shape: DescriptorBindingShape::Fixed,
         image_component_type: is_image.then_some(ImageComponentType::Float),
         image_view_kind: is_image.then_some(ImageViewKind::Dim2D),
     }
@@ -398,4 +399,22 @@ fn backfills_low_and_high_bindings_without_duplicates() {
         DescriptorPayload::Image(info) => assert_eq!(info.sampler, default_sampler),
         DescriptorPayload::Buffer(_) => panic!("expected sampler payload"),
     }
+}
+
+#[test]
+fn backfill_skips_variable_update_after_bind_bindings() {
+    let default_sampler = vk::Sampler::from_raw(77);
+    let variable_spec = DescriptorBindingSpec {
+        set: 4,
+        binding: 0,
+        kind: DescriptorBindingKind::Sampler,
+        count: 2048,
+        stages: PipelineStageMask::ALL_GRAPHICS | PipelineStageMask::COMPUTE,
+        shape: DescriptorBindingShape::VariableUpdateAfterBind { max_count: 2048 },
+        image_component_type: None,
+        image_view_kind: None,
+    };
+    let mut payloads = Vec::new();
+    backfill_missing_descriptors(&[variable_spec], 5, default_sampler, true, &mut payloads);
+    assert_eq!(payloads.len(), 0);
 }

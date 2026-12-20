@@ -55,67 +55,54 @@ struct EnabledCoreFeatures {
 
 fn select_core_feature_mask(sup: SupportedFeatureMask, enable_v13: bool) -> SupportedFeatureMask {
     let mut enabled = SupportedFeatureMask::empty();
-    let desc_idx = sup.contains(SupportedFeatureMask::DESCRIPTOR_INDEXING);
-    let base_pairs = [
-        (SupportedFeatureMask::TIMELINE_SEMAPHORE, true),
-        (SupportedFeatureMask::BUFFER_DEVICE_ADDRESS, true),
-        (SupportedFeatureMask::DESCRIPTOR_INDEXING, true),
-        (
-            SupportedFeatureMask::SHADER_SAMPLED_IMAGE_ARRAY_NON_UNIFORM_INDEXING,
-            desc_idx,
-        ),
-        (
-            SupportedFeatureMask::SHADER_STORAGE_BUFFER_ARRAY_NON_UNIFORM_INDEXING,
-            desc_idx,
-        ),
-        (
-            SupportedFeatureMask::SHADER_STORAGE_IMAGE_ARRAY_NON_UNIFORM_INDEXING,
-            desc_idx,
-        ),
-        (
-            SupportedFeatureMask::DESCRIPTOR_BINDING_PARTIALLY_BOUND,
-            desc_idx,
-        ),
-        (
-            SupportedFeatureMask::DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT,
-            desc_idx,
-        ),
-        (SupportedFeatureMask::RUNTIME_DESCRIPTOR_ARRAY, desc_idx),
-        (SupportedFeatureMask::SCALAR_BLOCK_LAYOUT, true),
-        (SupportedFeatureMask::SHADER_FLOAT16, true),
-        (SupportedFeatureMask::SHADER_INT16, true),
-        (SupportedFeatureMask::STORAGE_BUFFER_16BIT_ACCESS, true),
-        (SupportedFeatureMask::SHADER_FLOAT64, true),
-        (SupportedFeatureMask::SHADER_INT64, true),
-        (SupportedFeatureMask::FILL_MODE_NON_SOLID, true),
-        (SupportedFeatureMask::DUAL_SRC_BLEND, true),
-        (SupportedFeatureMask::INDEPENDENT_BLEND, true),
-        (SupportedFeatureMask::DEPTH_BIAS_CLAMP, true),
-        (SupportedFeatureMask::DEPTH_CLAMP, true),
-        (SupportedFeatureMask::DEPTH_BOUNDS, true),
-        (SupportedFeatureMask::LOGIC_OP, true),
-        (SupportedFeatureMask::SAMPLER_ANISOTROPY, true),
-        (SupportedFeatureMask::SAMPLER_MIRROR_CLAMP_TO_EDGE, true),
-        (SupportedFeatureMask::ROBUST_BUFFER_ACCESS, true),
-        (SupportedFeatureMask::SHADER_IMAGE_GATHER_EXTENDED, true),
-        (
-            SupportedFeatureMask::SHADER_STORAGE_IMAGE_READ_WITHOUT_FORMAT,
-            true,
-        ),
-        (
-            SupportedFeatureMask::SHADER_STORAGE_IMAGE_WRITE_WITHOUT_FORMAT,
-            true,
-        ),
-        (SupportedFeatureMask::SHADER_STORAGE_IMAGE_MULTISAMPLE, true),
-        (SupportedFeatureMask::FRAGMENT_STORES_AND_ATOMICS, true),
-        (
-            SupportedFeatureMask::VERTEX_PIPELINE_STORES_AND_ATOMICS,
-            true,
-        ),
+    let unconditional = [
+        SupportedFeatureMask::TIMELINE_SEMAPHORE,
+        SupportedFeatureMask::BUFFER_DEVICE_ADDRESS,
+        SupportedFeatureMask::DESCRIPTOR_INDEXING,
+        SupportedFeatureMask::SCALAR_BLOCK_LAYOUT,
+        SupportedFeatureMask::SHADER_FLOAT16,
+        SupportedFeatureMask::SHADER_INT16,
+        SupportedFeatureMask::STORAGE_BUFFER_16BIT_ACCESS,
+        SupportedFeatureMask::SHADER_FLOAT64,
+        SupportedFeatureMask::SHADER_INT64,
+        SupportedFeatureMask::FILL_MODE_NON_SOLID,
+        SupportedFeatureMask::DUAL_SRC_BLEND,
+        SupportedFeatureMask::INDEPENDENT_BLEND,
+        SupportedFeatureMask::DEPTH_BIAS_CLAMP,
+        SupportedFeatureMask::DEPTH_CLAMP,
+        SupportedFeatureMask::DEPTH_BOUNDS,
+        SupportedFeatureMask::LOGIC_OP,
+        SupportedFeatureMask::SAMPLER_ANISOTROPY,
+        SupportedFeatureMask::SAMPLER_MIRROR_CLAMP_TO_EDGE,
+        SupportedFeatureMask::ROBUST_BUFFER_ACCESS,
+        SupportedFeatureMask::SHADER_IMAGE_GATHER_EXTENDED,
+        SupportedFeatureMask::SHADER_STORAGE_IMAGE_READ_WITHOUT_FORMAT,
+        SupportedFeatureMask::SHADER_STORAGE_IMAGE_WRITE_WITHOUT_FORMAT,
+        SupportedFeatureMask::SHADER_STORAGE_IMAGE_MULTISAMPLE,
+        SupportedFeatureMask::FRAGMENT_STORES_AND_ATOMICS,
+        SupportedFeatureMask::VERTEX_PIPELINE_STORES_AND_ATOMICS,
+        SupportedFeatureMask::SHADER_SAMPLED_IMAGE_ARRAY_DYNAMIC_INDEXING,
     ];
-    for (flag, gate) in base_pairs {
-        if gate && sup.contains(flag) {
+    for flag in unconditional {
+        if sup.contains(flag) {
             enabled.insert(flag);
+        }
+    }
+    if sup.contains(SupportedFeatureMask::DESCRIPTOR_INDEXING) {
+        let desc_idx_flags = [
+            SupportedFeatureMask::SHADER_SAMPLED_IMAGE_ARRAY_NON_UNIFORM_INDEXING,
+            SupportedFeatureMask::SHADER_STORAGE_BUFFER_ARRAY_NON_UNIFORM_INDEXING,
+            SupportedFeatureMask::SHADER_STORAGE_IMAGE_ARRAY_NON_UNIFORM_INDEXING,
+            SupportedFeatureMask::DESCRIPTOR_BINDING_PARTIALLY_BOUND,
+            SupportedFeatureMask::DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT,
+            SupportedFeatureMask::DESCRIPTOR_BINDING_SAMPLED_IMAGE_UPDATE_AFTER_BIND,
+            SupportedFeatureMask::DESCRIPTOR_BINDING_UPDATE_UNUSED_WHILE_PENDING,
+            SupportedFeatureMask::RUNTIME_DESCRIPTOR_ARRAY,
+        ];
+        for flag in desc_idx_flags {
+            if sup.contains(flag) {
+                enabled.insert(flag);
+            }
         }
     }
     if enable_v13 {
@@ -171,6 +158,9 @@ fn enable_core_features(sup: SupportedFeatureMask, enable_v13: bool) -> EnabledC
         )
         .vertex_pipeline_stores_and_atomics(
             enabled.contains(SupportedFeatureMask::VERTEX_PIPELINE_STORES_AND_ATOMICS),
+        )
+        .shader_sampled_image_array_dynamic_indexing(
+            enabled.contains(SupportedFeatureMask::SHADER_SAMPLED_IMAGE_ARRAY_DYNAMIC_INDEXING),
         );
 
     let vk11 = vk::PhysicalDeviceVulkan11Features::default().storage_buffer16_bit_access(
@@ -196,6 +186,13 @@ fn enable_core_features(sup: SupportedFeatureMask, enable_v13: bool) -> EnabledC
         )
         .descriptor_binding_variable_descriptor_count(
             enabled.contains(SupportedFeatureMask::DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT),
+        )
+        .descriptor_binding_sampled_image_update_after_bind(
+            enabled
+                .contains(SupportedFeatureMask::DESCRIPTOR_BINDING_SAMPLED_IMAGE_UPDATE_AFTER_BIND),
+        )
+        .descriptor_binding_update_unused_while_pending(
+            enabled.contains(SupportedFeatureMask::DESCRIPTOR_BINDING_UPDATE_UNUSED_WHILE_PENDING),
         )
         .runtime_descriptor_array(enabled.contains(SupportedFeatureMask::RUNTIME_DESCRIPTOR_ARRAY))
         .scalar_block_layout(enabled.contains(SupportedFeatureMask::SCALAR_BLOCK_LAYOUT))

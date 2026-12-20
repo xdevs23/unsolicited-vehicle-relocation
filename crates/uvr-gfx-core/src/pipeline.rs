@@ -23,6 +23,11 @@ bitflags! {
         const MESH = 1 << 5;
         const FRAGMENT = 1 << 6;
         const COMPUTE = 1 << 7;
+        const ALL_GRAPHICS = Self::VERTEX.bits()
+            | Self::TESSELLATION_CONTROL.bits()
+            | Self::TESSELLATION_EVALUATION.bits()
+            | Self::GEOMETRY.bits()
+            | Self::FRAGMENT.bits();
     }
 }
 
@@ -379,118 +384,4 @@ pub struct ShaderTelemetrySourceSlot;
 
 impl Capability for ShaderTelemetrySourceSlot {
     type Object = Box<dyn ShaderTelemetrySource>;
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{
-        ContentDigest, DepthStencilFlags, DrawVariantKey, IndexStripCut, PipelineBlendSummary,
-        PipelineDepthStencilSummary, PipelineKind, PipelineRasterizerSummary, PipelineStageMask,
-        PipelineStateDescriptor, PipelineStreamOutputSummary, PipelineTopologyClass,
-        PipelineViewInstancingSummary, RasterizerFlags, RenderTargetBlendSummary, StencilOpSummary,
-    };
-    use crate::pipeline_enums::{
-        BlendFactor, BlendOp, CompareOp, CullMode, FillMode, LogicOp, PixelFormat,
-        PrimitiveTopology, StencilOp,
-    };
-
-    fn sample_descriptor(cull_mode: CullMode) -> PipelineStateDescriptor {
-        let rt_blend = RenderTargetBlendSummary {
-            blend_enable: false,
-            logic_op_enable: false,
-            src_blend: BlendFactor::One,
-            dst_blend: BlendFactor::Zero,
-            blend_op: BlendOp::Add,
-            src_blend_alpha: BlendFactor::One,
-            dst_blend_alpha: BlendFactor::Zero,
-            blend_op_alpha: BlendOp::Add,
-            logic_op: LogicOp::Noop,
-            write_mask: 0x0F,
-        };
-        let stencil = StencilOpSummary {
-            fail_op: StencilOp::Keep,
-            depth_fail_op: StencilOp::Keep,
-            pass_op: StencilOp::Keep,
-            func: CompareOp::Always,
-        };
-        PipelineStateDescriptor {
-            pipeline_digest: ContentDigest::from_bytes([0x11; 32]),
-            kind: PipelineKind::Graphics,
-            stages: PipelineStageMask::VERTEX | PipelineStageMask::FRAGMENT,
-            stage_digests: Vec::new(),
-            root_signature_digest: None,
-            root_argument_layout: None,
-            color_formats: vec![PixelFormat::Rgba8Unorm],
-            depth_format: PixelFormat::Unknown,
-            sample_count: 1,
-            sample_quality: 0,
-            topology_class: PipelineTopologyClass::Triangle,
-            strip_cut: IndexStripCut::Disabled,
-            blend: PipelineBlendSummary {
-                alpha_to_coverage_enable: false,
-                independent_blend_enable: false,
-                render_targets: [rt_blend; 8],
-            },
-            rasterizer: PipelineRasterizerSummary {
-                fill_mode: FillMode::Solid,
-                cull_mode,
-                depth_bias: -2,
-                depth_bias_clamp_bits: 0x3F80_0000,
-                slope_scaled_depth_bias_bits: 0x3F00_0000,
-                forced_sample_count: 0,
-                conservative_raster: 0,
-                flags: RasterizerFlags::FRONT_COUNTER_CLOCKWISE
-                    | RasterizerFlags::DEPTH_CLIP_ENABLE,
-            },
-            depth_stencil: PipelineDepthStencilSummary {
-                depth_func: CompareOp::Less,
-                stencil_read_mask: 0xFF,
-                stencil_write_mask: 0xFF,
-                front_face: stencil,
-                back_face: stencil,
-                flags: DepthStencilFlags::empty(),
-            },
-            input_elements: Vec::new(),
-            stream_output: PipelineStreamOutputSummary::default(),
-            view_instancing: PipelineViewInstancingSummary::default(),
-            sample_mask: u32::MAX,
-            flags: 0,
-        }
-    }
-
-    #[test]
-    fn effective_rasterizer_disables_culling_only_for_rect_list() {
-        let back_desc = sample_descriptor(CullMode::Back);
-        let front_desc = sample_descriptor(CullMode::Front);
-        let rect_variant = DrawVariantKey {
-            primitive_topology: PrimitiveTopology::RectList,
-            ..DrawVariantKey::default()
-        };
-        let tri_variant = DrawVariantKey {
-            primitive_topology: PrimitiveTopology::TriangleList,
-            ..DrawVariantKey::default()
-        };
-
-        let rect_back = back_desc.effective_rasterizer(&rect_variant);
-        assert_eq!(rect_back.cull_mode, CullMode::None);
-        assert_eq!(
-            rect_back,
-            PipelineRasterizerSummary {
-                cull_mode: CullMode::None,
-                ..back_desc.rasterizer
-            }
-        );
-
-        let rect_front = front_desc.effective_rasterizer(&rect_variant);
-        assert_eq!(rect_front.cull_mode, CullMode::None);
-
-        assert_eq!(
-            back_desc.effective_rasterizer(&tri_variant),
-            back_desc.rasterizer
-        );
-        assert_eq!(
-            front_desc.effective_rasterizer(&tri_variant),
-            front_desc.rasterizer
-        );
-    }
 }

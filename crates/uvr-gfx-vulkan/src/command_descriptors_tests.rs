@@ -3,9 +3,9 @@
 use std::num::NonZeroU64;
 
 use uvr_gfx_core::{
-    BufferHandle, DescriptorBindingKind, DescriptorBindingSpec, DescriptorBindingWrite,
-    DescriptorResourceRef, ImageComponentType, ImageHandle, ImageViewKind, PipelineStageMask,
-    SamplerAddressMode, SamplerDesc, SamplerFilter,
+    BufferHandle, DescriptorBindingKind, DescriptorBindingShape, DescriptorBindingSpec,
+    DescriptorBindingWrite, DescriptorResourceRef, ImageComponentType, ImageHandle, ImageViewKind,
+    PipelineStageMask, SamplerAddressMode, SamplerDesc, SamplerFilter,
 };
 
 use crate::command_descriptors::{ResolvedDescriptorBinding, resolve_descriptor_bindings};
@@ -65,6 +65,7 @@ fn spec(set: u32, binding: u32, kind: DescriptorBindingKind) -> DescriptorBindin
         kind,
         count: 1,
         stages: PipelineStageMask::FRAGMENT,
+        shape: DescriptorBindingShape::Fixed,
         image_component_type: default_component(kind),
         image_view_kind: default_view_kind(kind),
     }

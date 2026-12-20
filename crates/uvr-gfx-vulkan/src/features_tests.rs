@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 
-use uvr_gfx_core::GpuFeatureFlags;
+use uvr_gfx_core::{Alignment, DeviceLimits, GpuFeatureFlags};
 
 use crate::ext_features::{
     VK_EXT_VERTEX_ATTRIBUTE_ROBUSTNESS_EXTENSION_NAME, VK_KHR_MAINTENANCE_9_EXTENSION_NAME,
@@ -11,11 +11,39 @@ use crate::instance::InstanceExtensionSet;
 use crate::mapping::{DeviceExtensionSet, SupportedFeatureMask, VK_API_1_2, VK_API_1_3};
 use crate::probe_queries::ExtendedPropertyFlags;
 
+fn default_test_limits() -> DeviceLimits {
+    let Ok(align_64) = Alignment::new(64) else {
+        panic!("64 is power of two");
+    };
+    DeviceLimits {
+        buffer_image_granularity: align_64,
+        non_coherent_atom_size: align_64,
+        min_memory_map_alignment: align_64,
+        min_uniform_buffer_offset_alignment: align_64,
+        min_storage_buffer_offset_alignment: align_64,
+        min_texel_buffer_offset_alignment: align_64,
+        optimal_buffer_copy_offset_alignment: align_64,
+        optimal_buffer_copy_row_pitch_alignment: align_64,
+        max_memory_allocation_count: 1024,
+        max_memory_allocation_size: 1 << 30,
+        max_buffer_size: Some(1 << 30),
+        max_compute_shared_memory_size: 32_768,
+        max_uniform_buffer_range: 65_536,
+        max_storage_buffer_range: 134_217_728,
+        max_bound_descriptor_sets: 8,
+        max_push_constants_size: 256,
+        max_descriptor_set_update_after_bind_samplers: 2048,
+        max_per_stage_descriptor_update_after_bind_samplers: 2048,
+    }
+}
+
 fn assemble_flags(plan: &ResolvedDevicePlan) -> GpuFeatureFlags {
+    let limits = default_test_limits();
     assemble_feature_flags(
         InstanceExtensionSet::empty(),
         plan,
         ExtendedPropertyFlags::empty(),
+        &limits,
         false,
         &[],
         &[],

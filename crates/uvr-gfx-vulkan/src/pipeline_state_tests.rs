@@ -3,9 +3,9 @@
 use ash::vk;
 use uvr_gfx_core::{
     Alignment, ApiVersion, BlendFactor, BlendOp, CompareOp, CompiledShaderStage, CullMode,
-    DepthStencilFlags, DescriptorBindingKind, DescriptorBindingSpec, DeviceKind, DeviceLimits,
-    DriverIdentity, FillMode, GfxError, GpuCapabilities, GpuFeatureFlags, IndexStripCut,
-    InputElementSummary, LogicOp, PipelineBlendSummary, PipelineCacheIdentity,
+    DepthStencilFlags, DescriptorBindingKind, DescriptorBindingShape, DescriptorBindingSpec,
+    DeviceKind, DeviceLimits, DriverIdentity, FillMode, GfxError, GpuCapabilities, GpuFeatureFlags,
+    IndexStripCut, InputElementSummary, LogicOp, PipelineBlendSummary, PipelineCacheIdentity,
     PipelineDepthStencilSummary, PipelineErrorKind, PipelineLayoutDesc, PipelineRasterizerSummary,
     PipelineStageMask, PipelineTopologyClass, PixelFormat, PrimitiveTopology, RasterizerFlags,
     RenderTargetBlendSummary, ShaderStage, StencilOp, StencilOpSummary, SubgroupCapabilities,
@@ -77,6 +77,8 @@ fn test_caps(features: GpuFeatureFlags) -> GpuCapabilities {
             max_storage_buffer_range: 134_217_728,
             max_bound_descriptor_sets: 4,
             max_push_constants_size: 128,
+            max_descriptor_set_update_after_bind_samplers: 2048,
+            max_per_stage_descriptor_update_after_bind_samplers: 2048,
         },
         queue_families: Vec::new(),
         memory_heaps: Vec::new(),
@@ -418,6 +420,7 @@ fn vertex_input_and_layout_limits_validate_strictly() {
             kind: DescriptorBindingKind::UniformBuffer,
             count: 1,
             stages: PipelineStageMask::VERTEX,
+            shape: DescriptorBindingShape::Fixed,
             image_component_type: None,
             image_view_kind: None,
         }],
@@ -444,37 +447,20 @@ fn vertex_input_and_layout_limits_validate_strictly() {
 
 #[test]
 fn build_vertex_input_data_uses_shader_location_and_chains_append_aligned_offsets() {
+    let elem = |name: &str, format: PixelFormat, loc: u32| InputElementSummary {
+        semantic_name: String::from(name),
+        semantic_index: 0,
+        format,
+        input_slot: 0,
+        aligned_byte_offset: None,
+        per_instance: false,
+        instance_step_rate: 0,
+        shader_location: Some(loc),
+    };
     let reordered = [
-        InputElementSummary {
-            semantic_name: String::from("POSITION"),
-            semantic_index: 0,
-            format: PixelFormat::Rgb32Float,
-            input_slot: 0,
-            aligned_byte_offset: None,
-            per_instance: false,
-            instance_step_rate: 0,
-            shader_location: Some(0),
-        },
-        InputElementSummary {
-            semantic_name: String::from("COLOR"),
-            semantic_index: 0,
-            format: PixelFormat::Rgba8Unorm,
-            input_slot: 0,
-            aligned_byte_offset: None,
-            per_instance: false,
-            instance_step_rate: 0,
-            shader_location: Some(2),
-        },
-        InputElementSummary {
-            semantic_name: String::from("TEXCOORD"),
-            semantic_index: 0,
-            format: PixelFormat::Rg32Float,
-            input_slot: 0,
-            aligned_byte_offset: None,
-            per_instance: false,
-            instance_step_rate: 0,
-            shader_location: Some(1),
-        },
+        elem("POSITION", PixelFormat::Rgb32Float, 0),
+        elem("COLOR", PixelFormat::Rgba8Unorm, 2),
+        elem("TEXCOORD", PixelFormat::Rg32Float, 1),
     ];
     let vi = match build_vertex_input_data(
         &reordered,

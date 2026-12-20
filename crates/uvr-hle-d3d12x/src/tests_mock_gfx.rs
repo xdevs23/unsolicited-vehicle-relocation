@@ -15,9 +15,9 @@ use uvr_gfx_core::{
     PipelineLayoutDesc, PipelineLayoutHandle, PipelineLibraryHandle, PipelineLibraryPart,
     PipelineLinkMode, PipelineStateDescriptor, PixelFormat, PresentModeKind,
     PresentSurfaceProvider, PresentTarget, PresentationFailureKind, QueueRole, ReclaimOutcome,
-    RecordedGpuOp, StagingUploadResult, SubmissionTicket, SurfaceExtent, SurfaceFormatKind,
-    SurfaceHandleOwner, Swapchain, SwapchainConfig, SwapchainInfo, TimelinePoint, UploadRoute,
-    WindowHandle,
+    RecordedGpuOp, SamplerHeapSetHandle, SamplerHeapUpdate, StagingUploadResult, SubmissionTicket,
+    SurfaceExtent, SurfaceFormatKind, SurfaceHandleOwner, Swapchain, SwapchainConfig,
+    SwapchainInfo, TimelinePoint, UploadRoute, WindowHandle,
 };
 
 use self::caps::mock_caps;
@@ -34,6 +34,7 @@ pub enum TicketWaitMode {
 pub struct MockGpuState {
     pub next_buf: u64,
     pub next_img: u64,
+    pub next_sampler_heap: u64,
     pub next_point: u64,
     pub created_buffers: usize,
     pub created_buffer_roles: Vec<(BufferHandle, MemoryRole)>,
@@ -43,6 +44,9 @@ pub struct MockGpuState {
     pub destroyed_images: usize,
     pub created_image_usages: Vec<(ImageHandle, ImageUsageFlags)>,
     pub created_image_formats: Vec<(ImageHandle, PixelFormat)>,
+    pub created_sampler_heaps: Vec<(SamplerHeapSetHandle, u32)>,
+    pub sampler_heap_updates: Vec<(SamplerHeapSetHandle, Vec<SamplerHeapUpdate>)>,
+    pub destroyed_sampler_heaps: Vec<SamplerHeapSetHandle>,
     pub fail_next_alloc_oom: u32,
     pub presented_images: Vec<ImageHandle>,
     pub open_requests: Vec<bool>,
@@ -242,6 +246,34 @@ impl GraphicsDevice for MockGraphicsDevice {
 
     fn destroy_image(&self, _handle: ImageHandle) -> Result<(), GfxError> {
         self.lock()?.destroyed_images += 1;
+        Ok(())
+    }
+
+    fn create_sampler_heap_set(
+        &self,
+        descriptor_count: u32,
+    ) -> Result<SamplerHeapSetHandle, GfxError> {
+        let mut guard = self.lock()?;
+        guard.next_sampler_heap += 1;
+        let id = NonZeroU64::new(guard.next_sampler_heap).ok_or(GfxError::HandleSpaceExhausted)?;
+        let handle = SamplerHeapSetHandle::new(id);
+        guard.created_sampler_heaps.push((handle, descriptor_count));
+        Ok(handle)
+    }
+
+    fn update_sampler_heap_set(
+        &self,
+        handle: SamplerHeapSetHandle,
+        updates: &[SamplerHeapUpdate],
+    ) -> Result<(), GfxError> {
+        self.lock()?
+            .sampler_heap_updates
+            .push((handle, updates.to_vec()));
+        Ok(())
+    }
+
+    fn destroy_sampler_heap_set(&self, handle: SamplerHeapSetHandle) -> Result<(), GfxError> {
+        self.lock()?.destroyed_sampler_heaps.push(handle);
         Ok(())
     }
 

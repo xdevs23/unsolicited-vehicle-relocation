@@ -6,12 +6,14 @@ use uvr_gfx_core::{ScissorOp, ViewportOp};
 use uvr_guest_mem::{arg_u32_at, read_f32_slice, read_slice, read_unaligned, validate_range};
 use uvr_runtime_core::{ComCallOutcome, DxMetricKind};
 
-use crate::abi::{D3D12Rect, D3D12Viewport};
+use crate::abi::{D3D12_COMMAND_LIST_TYPE_BUNDLE, D3D12Rect, D3D12Viewport};
 use crate::cmdlist_com::require_open_cmd;
 use crate::error::{D3D12XError, HRESULT_E_INVALIDARG, HRESULT_S_OK};
 use crate::object_com::{com_err, com_ok};
 use crate::resource_materialize::mark_resource_attachment_usage;
-use crate::state::{D3D12XInner, RecordedCmdOp};
+use crate::state::{D3D12XInner, ObjectTables, RecordedCmdOp};
+
+const D3D12_MAX_ROOT_SIGNATURE_DWORDS: u32 = 64;
 
 pub(crate) enum ClearRectTarget {
     Full,
@@ -217,33 +219,162 @@ fn write_root_constants(
     Ok(())
 }
 
-pub(crate) fn cmd_set_root_32bit_constant(
+#[derive(Clone, Copy)]
+enum RootConstantTarget {
+    Bound { flat_offset: usize },
+    DeferredBundle,
+    Ignore,
+}
+
+fn max_bundle_root_constant_dwords(tables: &ObjectTables, device_handle: u64) -> u32 {
+    tables
+        .devices
+        .get(&device_handle)
+        .and_then(|dev| dev.gpu_device.as_ref())
+        .map_or(D3D12_MAX_ROOT_SIGNATURE_DWORDS, |gpu| {
+            gpu.capabilities().limits.max_push_constants_size / 4
+        })
+}
+
+fn resolve_root_constant_target(
+    tables: &ObjectTables,
+    handle: u64,
+    graphics: bool,
+    root_param_index: u32,
+    dest_offset: u32,
+    count: u32,
+) -> Result<RootConstantTarget, ComCallOutcome> {
+    let Some(cmd) = tables.command_lists.get(&handle) else {
+        return Err(com_err(&D3D12XError::UnknownHandle { handle }));
+    };
+    if cmd.closed {
+        return Err(com_err(&D3D12XError::InvalidArgument));
+    }
+    let bound_rs = if graphics {
+        cmd.bound_graphics_root_sig
+    } else {
+        cmd.bound_compute_root_sig
+    };
+    let Some(rs_handle) = bound_rs else {
+        if cmd.list_type == D3D12_COMMAND_LIST_TYPE_BUNDLE {
+            let max_dwords = max_bundle_root_constant_dwords(tables, cmd.device_handle);
+            if dest_offset
+                .checked_add(count)
+                .is_none_or(|end| end > max_dwords)
+            {
+                return Err(com_ok(HRESULT_E_INVALIDARG));
+            }
+            return Ok(RootConstantTarget::DeferredBundle);
+        }
+        return Ok(RootConstantTarget::Ignore);
+    };
+    let Some(rs) = tables.root_signatures.get(&rs_handle) else {
+        return Err(com_ok(HRESULT_E_INVALIDARG));
+    };
+    let layout = &rs.root_argument_layout;
+    let (Some(push_offset), Some(param_count)) = (
+        layout.push_offset_dwords(root_param_index),
+        layout.constant_count(root_param_index),
+    ) else {
+        return Err(com_ok(HRESULT_E_INVALIDARG));
+    };
+    if dest_offset
+        .checked_add(count)
+        .is_none_or(|end| end > param_count)
+    {
+        return Err(com_ok(HRESULT_E_INVALIDARG));
+    }
+    let Some(flat_offset) = push_offset
+        .checked_add(dest_offset)
+        .and_then(|off| usize::try_from(off).ok())
+    else {
+        return Err(com_ok(HRESULT_E_INVALIDARG));
+    };
+    Ok(RootConstantTarget::Bound { flat_offset })
+}
+
+fn record_root_constant_values(
     inner: &D3D12XInner,
     handle: u64,
-    args: &[u64],
     graphics: bool,
+    root_param_index: u32,
+    dest_offset: u32,
+    values: &[u32],
 ) -> ComCallOutcome {
-    let src_data = arg_u32_at(args, 1).unwrap_or(0);
-    let Ok(dest_offset) = usize::try_from(arg_u32_at(args, 2).unwrap_or(0)) else {
+    let Ok(count) = u32::try_from(values.len()) else {
         return com_ok(HRESULT_E_INVALIDARG);
     };
     let mut tables = match inner.lock_tables() {
         Ok(guard) => guard,
         Err(err) => return com_err(&err),
     };
+    let target = match resolve_root_constant_target(
+        &tables,
+        handle,
+        graphics,
+        root_param_index,
+        dest_offset,
+        count,
+    ) {
+        Ok(t) => t,
+        Err(outcome) => return outcome,
+    };
+    if values.is_empty() {
+        return com_ok(HRESULT_S_OK);
+    }
     let cmd = match require_open_cmd(tables.command_lists.get_mut(&handle), handle) {
         Ok(c) => c,
         Err(outcome) => return outcome,
     };
-    let target = if graphics {
-        &mut cmd.graphics_root_constants
+    let is_bundle = cmd.list_type == D3D12_COMMAND_LIST_TYPE_BUNDLE;
+    let (constants, overlay) = if graphics {
+        (
+            &mut cmd.graphics_root_constants,
+            &mut cmd.graphics_root_constant_overlay,
+        )
     } else {
-        &mut cmd.compute_root_constants
+        (
+            &mut cmd.compute_root_constants,
+            &mut cmd.compute_root_constant_overlay,
+        )
     };
-    match write_root_constants(target, dest_offset, &[src_data]) {
-        Ok(()) => com_ok(HRESULT_S_OK),
-        Err(err) => com_err(&err),
+    match target {
+        RootConstantTarget::Bound { flat_offset } => {
+            if let Err(err) = write_root_constants(constants, flat_offset, values) {
+                return com_err(&err);
+            }
+            if is_bundle {
+                overlay.record_written(flat_offset, values);
+            }
+            com_ok(HRESULT_S_OK)
+        }
+        RootConstantTarget::DeferredBundle => {
+            overlay.record_deferred(root_param_index, dest_offset, values.to_vec());
+            com_ok(HRESULT_S_OK)
+        }
+        RootConstantTarget::Ignore => com_ok(HRESULT_S_OK),
     }
+}
+
+pub(crate) fn cmd_set_root_32bit_constant(
+    inner: &D3D12XInner,
+    handle: u64,
+    args: &[u64],
+    graphics: bool,
+) -> ComCallOutcome {
+    let (Some(root_param_index), Some(dest_offset)) = (arg_u32_at(args, 0), arg_u32_at(args, 2))
+    else {
+        return com_ok(HRESULT_E_INVALIDARG);
+    };
+    let src_data = arg_u32_at(args, 1).unwrap_or(0);
+    record_root_constant_values(
+        inner,
+        handle,
+        graphics,
+        root_param_index,
+        dest_offset,
+        &[src_data],
+    )
 }
 
 pub(crate) fn cmd_set_root_32bit_constants(
@@ -252,52 +383,58 @@ pub(crate) fn cmd_set_root_32bit_constants(
     args: &[u64],
     graphics: bool,
 ) -> ComCallOutcome {
-    let count = arg_u32_at(args, 1).unwrap_or(0);
-    let src_ptr = args.get(2).copied().unwrap_or(0);
-    let Ok(dest_offset) = usize::try_from(arg_u32_at(args, 3).unwrap_or(0)) else {
+    let (Some(root_param_index), Some(count), Some(dest_offset)) = (
+        arg_u32_at(args, 0),
+        arg_u32_at(args, 1),
+        arg_u32_at(args, 3),
+    ) else {
         return com_ok(HRESULT_E_INVALIDARG);
     };
-    let values = if count == 0 {
-        Vec::new()
-    } else {
-        if src_ptr == 0 {
-            return com_ok(HRESULT_E_INVALIDARG);
+    let src_ptr = args.get(2).copied().unwrap_or(0);
+    if count > 0 && src_ptr == 0 {
+        return com_ok(HRESULT_E_INVALIDARG);
+    }
+    let target = {
+        let tables = match inner.lock_tables() {
+            Ok(guard) => guard,
+            Err(err) => return com_err(&err),
+        };
+        match resolve_root_constant_target(
+            &tables,
+            handle,
+            graphics,
+            root_param_index,
+            dest_offset,
+            count,
+        ) {
+            Ok(t) => t,
+            Err(outcome) => return outcome,
         }
-        let Some(byte_len) = usize::try_from(count).ok().and_then(|c| c.checked_mul(4)) else {
-            return com_ok(HRESULT_E_INVALIDARG);
-        };
-        // SAFETY: Caller passed `pSrcData` with `count` readable 32-bit constants.
-        let Ok(bytes) = (unsafe { read_slice(src_ptr, byte_len) }) else {
-            return com_ok(HRESULT_E_INVALIDARG);
-        };
-        bytes
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|&chunk| u32::from_le_bytes(chunk))
-            .collect()
     };
-
-    let mut tables = match inner.lock_tables() {
-        Ok(guard) => guard,
-        Err(err) => return com_err(&err),
-    };
-    let cmd = match require_open_cmd(tables.command_lists.get_mut(&handle), handle) {
-        Ok(c) => c,
-        Err(outcome) => return outcome,
-    };
-    if values.is_empty() {
+    if count == 0 || matches!(target, RootConstantTarget::Ignore) {
         return com_ok(HRESULT_S_OK);
     }
-    let target = if graphics {
-        &mut cmd.graphics_root_constants
-    } else {
-        &mut cmd.compute_root_constants
+    let Some(byte_len) = usize::try_from(count).ok().and_then(|c| c.checked_mul(4)) else {
+        return com_ok(HRESULT_E_INVALIDARG);
     };
-    match write_root_constants(target, dest_offset, &values) {
-        Ok(()) => com_ok(HRESULT_S_OK),
-        Err(err) => com_err(&err),
-    }
+    // SAFETY: Caller passed `pSrcData` with `count` readable 32-bit constants, and `count` was bounds-checked above before reading.
+    let Ok(bytes) = (unsafe { read_slice(src_ptr, byte_len) }) else {
+        return com_ok(HRESULT_E_INVALIDARG);
+    };
+    let values: Vec<u32> = bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|&chunk| u32::from_le_bytes(chunk))
+        .collect();
+    record_root_constant_values(
+        inner,
+        handle,
+        graphics,
+        root_param_index,
+        dest_offset,
+        &values,
+    )
 }
 
 pub(crate) fn cmd_clear_render_target_view(

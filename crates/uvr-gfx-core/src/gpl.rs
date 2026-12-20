@@ -76,6 +76,27 @@ impl fmt::Display for PipelineHandle {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct SamplerHeapSetHandle(NonZeroU64);
+
+impl SamplerHeapSetHandle {
+    #[must_use]
+    pub const fn new(value: NonZeroU64) -> Self {
+        Self(value)
+    }
+
+    #[must_use]
+    pub const fn get(self) -> u64 {
+        self.0.get()
+    }
+}
+
+impl fmt::Display for SamplerHeapSetHandle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "sampler_heap_set#{}", self.0)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CreatedPipeline {
     pub handle: PipelineHandle,
@@ -116,6 +137,21 @@ pub enum ImageViewKind {
     Cube,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum DescriptorBindingShape {
+    #[default]
+    Fixed,
+    VariableUpdateAfterBind {
+        max_count: u32,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct SamplerHeapUpdate {
+    pub index: u32,
+    pub sampler: SamplerDesc,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct DescriptorBindingSpec {
     pub set: u32,
@@ -123,6 +159,7 @@ pub struct DescriptorBindingSpec {
     pub kind: DescriptorBindingKind,
     pub count: u32,
     pub stages: PipelineStageMask,
+    pub shape: DescriptorBindingShape,
     pub image_component_type: Option<ImageComponentType>,
     pub image_view_kind: Option<ImageViewKind>,
 }
@@ -294,6 +331,8 @@ pub trait PipelineResolver: Send + Sync {
 
     fn pipeline_inline_samplers(&self, handle: PipelineHandle)
     -> Option<Vec<InlineSamplerBinding>>;
+
+    fn pipeline_uses_sampler_heap(&self, handle: PipelineHandle) -> bool;
 
     fn compute_workgroup_size(&self, handle: PipelineHandle) -> Option<[u32; 3]>;
 }

@@ -3,10 +3,10 @@
 use std::sync::{Mutex, MutexGuard};
 
 use uvr_gfx_core::{
-    CompiledShaderStage, ContentDigest, DrawVariantKey, GfxError, GraphicsDevice,
-    InlineSamplerBinding, PipelineErrorKind, PipelineHandle, PipelineKind, PipelineLayoutDesc,
-    PipelineLayoutHandle, PipelineStateDescriptor, PipelineTier, RootArgumentLayout, ShaderStage,
-    StageBytecodeRef,
+    CompiledShaderStage, ContentDigest, DescriptorBindingShape, DrawVariantKey, GfxError,
+    GpuFeatureFlags, GraphicsDevice, InlineSamplerBinding, PipelineErrorKind, PipelineHandle,
+    PipelineKind, PipelineLayoutDesc, PipelineLayoutHandle, PipelineStateDescriptor, PipelineTier,
+    RootArgumentLayout, ShaderStage, StageBytecodeRef,
 };
 use uvr_shader_core::{
     IrModule, LoweringTarget, ResourceKind, ShaderStageTools, VertexInputSemantic,
@@ -29,7 +29,17 @@ pub struct BuiltPipeline {
     pub descriptor_slot_count: u32,
     pub sampler_slot_count: u32,
     pub inline_samplers: Vec<InlineSamplerBinding>,
+    pub uses_sampler_heap: bool,
     pub compute_workgroup_size: Option<[u32; 3]>,
+}
+
+fn layout_uses_sampler_heap(layout: &PipelineLayoutDesc) -> bool {
+    layout.bindings.iter().any(|b| {
+        matches!(
+            b.shape,
+            DescriptorBindingShape::VariableUpdateAfterBind { .. }
+        )
+    })
 }
 
 fn stage_slot_counts(entries: &[&CompiledStageEntry]) -> (u32, u32) {
@@ -102,6 +112,13 @@ fn validate_graphics_stages(
 type CompiledStageList = Vec<(ShaderStage, ContentDigest, CompiledStageEntry)>;
 
 impl PipelineBuilder<'_> {
+    fn supports_mesh_shaders(&self) -> bool {
+        self.device
+            .capabilities()
+            .features
+            .contains(GpuFeatureFlags::MESH_SHADERS)
+    }
+
     fn lock_cache(&self) -> Result<MutexGuard<'_, ResolverCache>, GfxError> {
         self.cache
             .lock()
@@ -223,7 +240,8 @@ impl PipelineBuilder<'_> {
 
         let entry_refs: Vec<&CompiledStageEntry> =
             compiled_entries.iter().map(|(_, _, e)| e).collect();
-        let layout_desc = build_pipeline_layout_desc(&entry_refs)?;
+        let layout_desc = build_pipeline_layout_desc(&entry_refs, self.supports_mesh_shaders())?;
+        let uses_sampler_heap = layout_uses_sampler_heap(&layout_desc);
         let (descriptor_slot_count, sampler_slot_count) = stage_slot_counts(&entry_refs);
         let (layout_digest, layout_handle) = self.get_or_create_layout(&layout_desc)?;
 
@@ -290,6 +308,7 @@ impl PipelineBuilder<'_> {
                 descriptor_slot_count,
                 sampler_slot_count,
                 inline_samplers,
+                uses_sampler_heap,
                 compute_workgroup_size: None,
             });
         }
@@ -312,6 +331,7 @@ impl PipelineBuilder<'_> {
             descriptor_slot_count,
             sampler_slot_count,
             inline_samplers,
+            uses_sampler_heap,
             compute_workgroup_size: None,
         })
     }
@@ -347,7 +367,8 @@ impl PipelineBuilder<'_> {
             &modules[0],
             lifted.vertex_inputs,
         )?;
-        let layout_desc = build_pipeline_layout_desc(&[&compiled])?;
+        let layout_desc = build_pipeline_layout_desc(&[&compiled], self.supports_mesh_shaders())?;
+        let uses_sampler_heap = layout_uses_sampler_heap(&layout_desc);
         let inline_samplers = assigned_inline.bindings;
         let (descriptor_slot_count, sampler_slot_count) = stage_slot_counts(&[&compiled]);
         let (_, layout_handle) = self.get_or_create_layout(&layout_desc)?;
@@ -362,6 +383,7 @@ impl PipelineBuilder<'_> {
             descriptor_slot_count,
             sampler_slot_count,
             inline_samplers,
+            uses_sampler_heap,
             compute_workgroup_size: Some(compiled.workgroup_size),
         })
     }

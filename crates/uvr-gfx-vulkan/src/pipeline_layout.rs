@@ -4,12 +4,13 @@ use std::collections::BTreeMap;
 
 use ash::vk;
 use uvr_gfx_core::{
-    DescriptorBindingSpec, GfxError, GfxOperation, GpuCapabilities, PipelineErrorKind,
-    PipelineLayoutDesc,
+    DescriptorBindingKind, DescriptorBindingShape, DescriptorBindingSpec, GfxError, GfxOperation,
+    GpuCapabilities, GpuFeatureFlags, PipelineErrorKind, PipelineLayoutDesc, PipelineStageMask,
 };
 
 use crate::error::VulkanError;
 use crate::pipeline_formats::{map_descriptor_type, map_stage_mask};
+use crate::sampler_heap_set::SAMPLER_HEAP_BINDING_FLAGS;
 
 pub struct TempPipelineCacheGuard<'a> {
     pub device: &'a ash::Device,
@@ -48,6 +49,56 @@ pub fn destroy_set_layouts(device: &ash::Device, set_layouts: &[vk::DescriptorSe
     }
 }
 
+fn validate_uab_sampler_totals(
+    caps: &GpuCapabilities,
+    bindings: &[DescriptorBindingSpec],
+    var_sampler: (u32, u32, u32),
+) -> Result<(), VulkanError> {
+    const ALL_STAGES: [PipelineStageMask; 8] = [
+        PipelineStageMask::VERTEX,
+        PipelineStageMask::TESSELLATION_CONTROL,
+        PipelineStageMask::TESSELLATION_EVALUATION,
+        PipelineStageMask::GEOMETRY,
+        PipelineStageMask::TASK,
+        PipelineStageMask::MESH,
+        PipelineStageMask::FRAGMENT,
+        PipelineStageMask::COMPUTE,
+    ];
+    let mut total_samplers = 0u64;
+    let mut per_stage = [0u64; 8];
+    for spec in bindings {
+        if spec.kind != DescriptorBindingKind::Sampler {
+            continue;
+        }
+        let count = match spec.shape {
+            DescriptorBindingShape::Fixed => u64::from(spec.count.max(1)),
+            DescriptorBindingShape::VariableUpdateAfterBind { max_count } => u64::from(max_count),
+        };
+        total_samplers = total_samplers.saturating_add(count);
+        for (idx, stage) in ALL_STAGES.iter().enumerate() {
+            if spec.stages.contains(*stage) {
+                per_stage[idx] = per_stage[idx].saturating_add(count);
+            }
+        }
+    }
+    let max_set = u64::from(caps.limits.max_descriptor_set_update_after_bind_samplers);
+    let max_stage = u64::from(
+        caps.limits
+            .max_per_stage_descriptor_update_after_bind_samplers,
+    );
+    if total_samplers > max_set || per_stage.into_iter().any(|count| count > max_stage) {
+        let (set, binding, max_count) = var_sampler;
+        return Err(pipe_err(
+            PipelineErrorKind::InvalidVariableDescriptorBinding {
+                set,
+                binding,
+                max_count,
+            },
+        ));
+    }
+    Ok(())
+}
+
 pub fn validate_pipeline_layout_limits(
     caps: &GpuCapabilities,
     desc: &PipelineLayoutDesc,
@@ -59,14 +110,91 @@ pub fn validate_pipeline_layout_limits(
             bytes: desc.push_constant_bytes,
         }));
     }
+    let uab_limit = caps
+        .limits
+        .max_descriptor_set_update_after_bind_samplers
+        .min(
+            caps.limits
+                .max_per_stage_descriptor_update_after_bind_samplers,
+        );
+    let mut set_variable: BTreeMap<u32, (u32, u32)> = BTreeMap::new();
+    let mut set_max_binding: BTreeMap<u32, (u32, usize)> = BTreeMap::new();
+    let mut var_sampler: Option<(u32, u32, u32)> = None;
     for spec in &desc.bindings {
         if spec.set >= caps.limits.max_bound_descriptor_sets {
             return Err(pipe_err(PipelineErrorKind::TooManyDescriptorSets {
                 set_index: spec.set,
             }));
         }
+        if let Some((max_b, count_at_max)) = set_max_binding.get_mut(&spec.set) {
+            if spec.binding > *max_b {
+                *max_b = spec.binding;
+                *count_at_max = 1;
+            } else if spec.binding == *max_b {
+                *count_at_max += 1;
+            }
+        } else {
+            set_max_binding.extend([(spec.set, (spec.binding, 1))]);
+        }
+        if let DescriptorBindingShape::VariableUpdateAfterBind { max_count } = spec.shape {
+            if !caps
+                .features
+                .contains(GpuFeatureFlags::SAMPLER_HEAP_INDEXING)
+            {
+                return Err(pipe_err(PipelineErrorKind::UnsupportedFeature {
+                    feature: GpuFeatureFlags::SAMPLER_HEAP_INDEXING,
+                }));
+            }
+            if max_count == 0 || max_count > uab_limit {
+                return Err(pipe_err(
+                    PipelineErrorKind::InvalidVariableDescriptorBinding {
+                        set: spec.set,
+                        binding: spec.binding,
+                        max_count,
+                    },
+                ));
+            }
+            if set_variable
+                .insert(spec.set, (spec.binding, max_count))
+                .is_some()
+            {
+                return Err(pipe_err(
+                    PipelineErrorKind::InvalidVariableDescriptorBinding {
+                        set: spec.set,
+                        binding: spec.binding,
+                        max_count,
+                    },
+                ));
+            }
+            if spec.kind == DescriptorBindingKind::Sampler && var_sampler.is_none() {
+                var_sampler = Some((spec.set, spec.binding, max_count));
+            }
+        }
+    }
+    for (set, (var_binding, max_count)) in set_variable {
+        let Some(&(max_binding, count_at_max)) = set_max_binding.get(&set) else {
+            continue;
+        };
+        if var_binding != max_binding || count_at_max != 1 {
+            return Err(pipe_err(
+                PipelineErrorKind::InvalidVariableDescriptorBinding {
+                    set,
+                    binding: var_binding,
+                    max_count,
+                },
+            ));
+        }
+    }
+    if let Some(var_sampler) = var_sampler {
+        validate_uab_sampler_totals(caps, &desc.bindings, var_sampler)?;
     }
     Ok(())
+}
+
+struct PerSetBindings {
+    bindings: Vec<vk::DescriptorSetLayoutBinding<'static>>,
+    flags: Vec<vk::DescriptorBindingFlags>,
+    has_variable: bool,
 }
 
 pub fn create_raw_pipeline_layout(
@@ -76,25 +204,60 @@ pub fn create_raw_pipeline_layout(
 ) -> Result<(vk::PipelineLayout, Vec<vk::DescriptorSetLayout>), VulkanError> {
     validate_pipeline_layout_limits(caps, desc)?;
 
-    let mut per_set: BTreeMap<u32, Vec<vk::DescriptorSetLayoutBinding<'static>>> = BTreeMap::new();
+    let mut per_set: BTreeMap<u32, PerSetBindings> = BTreeMap::new();
     let mut max_set: Option<u32> = None;
     for spec in &desc.bindings {
         max_set = Some(max_set.map_or(spec.set, |cur| cur.max(spec.set)));
+        let (descriptor_count, binding_flags, is_variable) = match spec.shape {
+            DescriptorBindingShape::Fixed => (
+                spec.count.max(1),
+                vk::DescriptorBindingFlags::empty(),
+                false,
+            ),
+            DescriptorBindingShape::VariableUpdateAfterBind { max_count } => {
+                (max_count, SAMPLER_HEAP_BINDING_FLAGS, true)
+            }
+        };
         let binding = vk::DescriptorSetLayoutBinding::default()
             .binding(spec.binding)
             .descriptor_type(map_descriptor_type(spec.kind))
-            .descriptor_count(spec.count.max(1))
+            .descriptor_count(descriptor_count)
             .stage_flags(map_stage_mask(spec.stages));
-        per_set.entry(spec.set).or_default().push(binding);
+        let entry = per_set.entry(spec.set).or_insert_with(|| PerSetBindings {
+            bindings: Vec::new(),
+            flags: Vec::new(),
+            has_variable: false,
+        });
+        entry.bindings.push(binding);
+        entry.flags.push(binding_flags);
+        entry.has_variable |= is_variable;
     }
 
     let mut set_layouts = Vec::new();
     if let Some(highest) = max_set {
         for set_idx in 0..=highest {
-            let bindings = per_set.get(&set_idx).map_or(&[][..], Vec::as_slice);
-            let set_info = vk::DescriptorSetLayoutCreateInfo::default().bindings(bindings);
-            // SAFETY: `device` is live and `bindings` stays valid across `create_descriptor_set_layout`.
-            let set_layout = match unsafe { device.create_descriptor_set_layout(&set_info, None) } {
+            let set_layout_res = if let Some(entry) = per_set.get(&set_idx) {
+                if entry.has_variable {
+                    let mut flags_info = vk::DescriptorSetLayoutBindingFlagsCreateInfo::default()
+                        .binding_flags(&entry.flags);
+                    let set_info = vk::DescriptorSetLayoutCreateInfo::default()
+                        .flags(vk::DescriptorSetLayoutCreateFlags::UPDATE_AFTER_BIND_POOL)
+                        .bindings(&entry.bindings)
+                        .push_next(&mut flags_info);
+                    // SAFETY: `device` is live and `entry.bindings`, `entry.flags`, and `flags_info` outlive `set_info`.
+                    unsafe { device.create_descriptor_set_layout(&set_info, None) }
+                } else {
+                    let set_info =
+                        vk::DescriptorSetLayoutCreateInfo::default().bindings(&entry.bindings);
+                    // SAFETY: `device` is live and `entry.bindings` stays valid across `create_descriptor_set_layout`.
+                    unsafe { device.create_descriptor_set_layout(&set_info, None) }
+                }
+            } else {
+                let set_info = vk::DescriptorSetLayoutCreateInfo::default();
+                // SAFETY: `device` is live and empty `DescriptorSetLayoutCreateInfo` borrows nothing.
+                unsafe { device.create_descriptor_set_layout(&set_info, None) }
+            };
+            let set_layout = match set_layout_res {
                 Ok(layout) => layout,
                 Err(err) => {
                     destroy_set_layouts(device, &set_layouts);

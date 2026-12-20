@@ -3,7 +3,7 @@
 use uvr_gfx_core::{
     BindDescriptorsOp, BufferHandle, DescriptorBindingWrite, DescriptorResourceRef, DispatchOp,
     ImageHandle, IndexBufferBind, PipelineHandle, PixelFormat, PushConstantsOp, RecordedGpuOp,
-    RenderingPassOp, ScissorOp, VertexBufferBind, ViewportOp,
+    RenderingPassOp, SamplerHeapSetHandle, ScissorOp, VertexBufferBind, ViewportOp,
 };
 
 use crate::descriptor_table_cache::DescriptorTableCache;
@@ -38,8 +38,16 @@ impl<'a> DrawTranslateCtx<'a> {
     }
 }
 
-fn push_constants_bytes(constants: &[u32]) -> Vec<u8> {
-    constants.iter().flat_map(|w| w.to_le_bytes()).collect()
+fn push_constants_bytes(constants: &[u32], total_dwords: usize) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(total_dwords.saturating_mul(4));
+    for &word in constants {
+        bytes.extend_from_slice(&word.to_le_bytes());
+    }
+    let target_bytes = total_dwords.saturating_mul(4);
+    if bytes.len() < target_bytes {
+        bytes.resize(target_bytes, 0);
+    }
+    bytes
 }
 
 fn resolve_buffer_source(
@@ -112,6 +120,7 @@ struct RootBindingInputs<'a> {
     pipeline: PipelineHandle,
     is_compute: bool,
     root_constants: &'a [u32],
+    declared_push_dwords: usize,
     root_views: &'a [BoundRootView],
     root_tables: &'a [(u32, u64)],
     root_signature: Option<u64>,
@@ -122,21 +131,25 @@ fn build_root_descriptor_writes(
     ctx: DrawTranslateCtx<'_>,
     desc_cache: &mut DescriptorTableCache,
     inputs: &RootBindingInputs<'_>,
-) -> Vec<DescriptorBindingWrite> {
-    let (resource_slot_limit, sampler_slot_limit, inline_samplers) = ctx
+) -> (Vec<DescriptorBindingWrite>, Option<SamplerHeapSetHandle>) {
+    let (resource_slot_limit, sampler_slot_limit, inline_samplers, uses_sampler_heap) = ctx
         .tables
         .devices
         .get(&ctx.dev_handle)
-        .map_or((None, None, &[][..]), |dev| {
+        .map_or((None, None, &[][..], false), |dev| {
             (
                 dev.pipeline_descriptor_slots.get(&inputs.pipeline).copied(),
                 dev.pipeline_sampler_slots.get(&inputs.pipeline).copied(),
                 dev.pipeline_inline_samplers
                     .get(&inputs.pipeline)
                     .map_or(&[][..], Vec::as_slice),
+                dev.pipeline_uses_sampler_heap
+                    .get(&inputs.pipeline)
+                    .copied()
+                    .unwrap_or(false),
             )
         });
-    build_descriptor_writes(
+    let writes = build_descriptor_writes(
         ctx,
         desc_cache,
         &DescriptorWriteInputs {
@@ -147,27 +160,52 @@ fn build_root_descriptor_writes(
             bound_sampler_heap: inputs.bound_sampler_heap,
             resource_slot_limit,
             sampler_slot_limit,
+            uses_sampler_heap,
         },
-    )
+    );
+    let sampler_heap = uses_sampler_heap
+        .then_some(inputs.bound_sampler_heap)
+        .flatten()
+        .and_then(|h| ctx.tables.descriptor_heaps.get(&h))
+        .and_then(|heap| heap.gpu_sampler_heap_set);
+    (writes, sampler_heap)
 }
 
 fn emit_root_bindings_with_writes(
     inputs: &RootBindingInputs<'_>,
     writes: Vec<DescriptorBindingWrite>,
+    sampler_heap: Option<SamplerHeapSetHandle>,
     gpu_ops: &mut Vec<RecordedGpuOp>,
 ) {
-    if !inputs.root_constants.is_empty() {
+    let total_dwords = inputs.root_constants.len().max(inputs.declared_push_dwords);
+    if total_dwords > 0 {
         gpu_ops.push(RecordedGpuOp::PushConstants(PushConstantsOp {
             pipeline: inputs.pipeline,
             offset: 0,
-            data: push_constants_bytes(inputs.root_constants),
+            data: push_constants_bytes(inputs.root_constants, total_dwords),
         }));
     }
     gpu_ops.push(RecordedGpuOp::BindDescriptors(BindDescriptorsOp {
         pipeline: inputs.pipeline,
         is_compute: inputs.is_compute,
         writes,
+        sampler_heap,
     }));
+}
+
+fn declared_push_constant_dwords(
+    tables: &ObjectTables,
+    root_signature: Option<u64>,
+    fallback_layout: Option<&uvr_gfx_core::RootArgumentLayout>,
+) -> usize {
+    let layout = root_signature
+        .and_then(|rs_h| tables.root_signatures.get(&rs_h))
+        .map(|rs| &rs.root_argument_layout)
+        .or(fallback_layout);
+    layout
+        .and_then(uvr_gfx_core::RootArgumentLayout::total_push_constant_dwords)
+        .and_then(|dwords| usize::try_from(dwords).ok())
+        .unwrap_or(0)
 }
 
 fn descriptors_overlap_pass_attachments(
@@ -275,16 +313,22 @@ pub(crate) fn emit_draw_ops(
         return false;
     };
     let (width, height) = (pass.width, pass.height);
+    let declared_push_dwords = declared_push_constant_dwords(
+        ctx.tables,
+        state.root_signature,
+        state.pso_descriptor.root_argument_layout.as_ref(),
+    );
     let root_inputs = RootBindingInputs {
         pipeline,
         is_compute: false,
         root_constants: &state.root_constants,
+        declared_push_dwords,
         root_views: &state.root_views,
         root_tables: &state.root_tables,
         root_signature: state.root_signature,
         bound_sampler_heap: state.bound_sampler_heap,
     };
-    let writes = build_root_descriptor_writes(ctx, desc_cache, &root_inputs);
+    let (writes, sampler_heap) = build_root_descriptor_writes(ctx, desc_cache, &root_inputs);
     let can_continue = active_pass.as_ref() == Some(&pass)
         && !descriptors_overlap_pass_attachments(&pass, &writes);
     if !can_continue {
@@ -333,7 +377,7 @@ pub(crate) fn emit_draw_ops(
             index_32bit: ib.index_32bit,
         }));
     }
-    emit_root_bindings_with_writes(&root_inputs, writes, gpu_ops);
+    emit_root_bindings_with_writes(&root_inputs, writes, sampler_heap, gpu_ops);
     gpu_ops.push(draw_cmd);
     true
 }
@@ -366,17 +410,20 @@ pub(crate) fn emit_dispatch_ops(
         [state.group_x, state.group_y, state.group_z]
     };
     gpu_ops.push(RecordedGpuOp::BindComputePipeline(pipeline));
+    let declared_push_dwords =
+        declared_push_constant_dwords(ctx.tables, state.root_signature, None);
     let root_inputs = RootBindingInputs {
         pipeline,
         is_compute: true,
         root_constants: &state.root_constants,
+        declared_push_dwords,
         root_views: &state.root_views,
         root_tables: &state.root_tables,
         root_signature: state.root_signature,
         bound_sampler_heap: state.bound_sampler_heap,
     };
-    let writes = build_root_descriptor_writes(ctx, desc_cache, &root_inputs);
-    emit_root_bindings_with_writes(&root_inputs, writes, gpu_ops);
+    let (writes, sampler_heap) = build_root_descriptor_writes(ctx, desc_cache, &root_inputs);
+    emit_root_bindings_with_writes(&root_inputs, writes, sampler_heap, gpu_ops);
     gpu_ops.push(RecordedGpuOp::Dispatch(DispatchOp {
         group_x,
         group_y,

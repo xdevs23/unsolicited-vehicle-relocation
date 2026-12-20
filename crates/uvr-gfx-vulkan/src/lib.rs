@@ -57,6 +57,7 @@ mod probe_queries;
 #[forbid(unsafe_code)]
 mod queue_tickets;
 mod sampler;
+mod sampler_heap_set;
 mod slab;
 mod staging;
 mod staging_cursor;

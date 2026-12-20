@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT
 
 use uvr_gfx_core::{
-    ContentDigest, DescriptorBindingKind, DrawVariantKey, GfxError, ImageComponentType,
-    ImageViewKind, IndexStripCut, InputElementSummary, PipelineBlendSummary,
+    ContentDigest, DescriptorBindingKind, DescriptorBindingShape, DrawVariantKey, GfxError,
+    ImageComponentType, ImageViewKind, IndexStripCut, InputElementSummary, PipelineBlendSummary,
     PipelineDepthStencilSummary, PipelineLayoutDesc, PipelineRasterizerSummary,
     PipelineStateDescriptor, PipelineTopologyClass, PixelFormat, PrimitiveTopology,
     RootArgumentKind, RootArgumentLayout, ShaderStage,
@@ -163,7 +163,7 @@ pub fn emitted_stage_cache_key(
 
 pub fn layout_cache_key(layout: &PipelineLayoutDesc) -> Result<ContentDigest, GfxError> {
     let mut hasher = blake3::Hasher::new();
-    let mut h = hasher.update(b"uvr-layout-v1");
+    let mut h = hasher.update(b"uvr-layout-v2");
     h = feed_u32(h, layout.push_constant_bytes);
     h = feed_len(h, layout.bindings.len())?;
     for b in &layout.bindings {
@@ -172,6 +172,13 @@ pub fn layout_cache_key(layout: &PipelineLayoutDesc) -> Result<ContentDigest, Gf
         h = feed_u8(h, binding_kind_tag(b.kind));
         h = feed_u32(h, b.count);
         h = feed_u32(h, b.stages.bits());
+        h = match b.shape {
+            DescriptorBindingShape::Fixed => feed_u8(h, 0),
+            DescriptorBindingShape::VariableUpdateAfterBind { max_count } => {
+                let h = feed_u8(h, 1);
+                feed_u32(h, max_count)
+            }
+        };
         h = feed_u8(h, image_component_type_tag(b.image_component_type));
         h = feed_u8(h, image_view_kind_tag(b.image_view_kind));
     }

@@ -3,7 +3,9 @@
 use std::sync::Arc;
 
 use uvr_bridge_abi::ComInterfaceId;
-use uvr_gfx_core::{PipelineKind, PipelineStateDescriptor, PixelFormat, PrimitiveTopology};
+use uvr_gfx_core::{
+    PipelineKind, PipelineStateDescriptor, PixelFormat, PrimitiveTopology, RootArgumentLayout,
+};
 use uvr_guest_mem::read_com_proxy_handle;
 use uvr_runtime_core::ComCallOutcome;
 
@@ -12,8 +14,18 @@ use crate::cmdlist_draw::{find_bound_sampler_heap, trim_trailing_zeros};
 use crate::error::{D3D12XError, HRESULT_E_INVALIDARG, HRESULT_S_OK};
 use crate::object_com::{com_err, com_ok};
 use crate::state::{
-    CommandListState, D3D12XInner, ObjectTables, RecordedCmdOp, RecordedDrawState, RecordedTouch,
+    BoundRootView, BundleRootConstantOverlay, CommandListState, D3D12XInner, ObjectTables,
+    RecordedCmdOp, RecordedDispatchState, RecordedDrawState, RecordedTouch,
+    apply_root_constant_overlay,
 };
+
+struct BundleRootBindPointSnapshot {
+    signature: Option<u64>,
+    constants: Vec<u32>,
+    constant_overlay: BundleRootConstantOverlay,
+    views: Vec<BoundRootView>,
+    tables: Vec<(u32, u64)>,
+}
 
 struct BundleSnapshot {
     ops: Vec<RecordedCmdOp>,
@@ -26,6 +38,96 @@ struct BundleSnapshot {
     index_format: Option<PixelFormat>,
     stencil_ref: Option<u32>,
     blend_factor: Option<[f32; 4]>,
+    graphics: BundleRootBindPointSnapshot,
+    compute: BundleRootBindPointSnapshot,
+}
+
+#[derive(Clone, Copy)]
+struct CallerRootBindPoint<'a> {
+    signature: Option<u64>,
+    layout: Option<&'a RootArgumentLayout>,
+    constants: &'a [u32],
+    views: &'a [BoundRootView],
+    tables: &'a [(u32, u64)],
+}
+
+struct RootBindPointRefs<'a> {
+    signature: &'a mut Option<u64>,
+    constants: &'a mut Vec<u32>,
+    views: &'a mut Vec<BoundRootView>,
+    tables: &'a mut Vec<(u32, u64)>,
+}
+
+fn overlay_root_tables(base: &[(u32, u64)], overlay: &[(u32, u64)]) -> Vec<(u32, u64)> {
+    let mut merged = base.to_vec();
+    for &(param, handle) in overlay {
+        merged.retain(|&(existing, _)| existing != param);
+        merged.push((param, handle));
+    }
+    merged
+}
+
+fn overlay_root_views(base: &[BoundRootView], overlay: &[BoundRootView]) -> Vec<BoundRootView> {
+    let mut merged = base.to_vec();
+    for &view in overlay {
+        merged.retain(|existing| existing.param_index != view.param_index);
+        merged.push(view);
+    }
+    merged
+}
+
+fn merge_root_tables_into(target: &mut Vec<(u32, u64)>, overlay: Vec<(u32, u64)>) {
+    for (param, handle) in overlay {
+        target.retain(|&(existing, _)| existing != param);
+        target.push((param, handle));
+    }
+}
+
+fn merge_root_views_into(target: &mut Vec<BoundRootView>, overlay: Vec<BoundRootView>) {
+    for view in overlay {
+        target.retain(|existing| existing.param_index != view.param_index);
+        target.push(view);
+    }
+}
+
+impl RootBindPointRefs<'_> {
+    fn inherit_caller(
+        &mut self,
+        overlay: &mut BundleRootConstantOverlay,
+        caller: CallerRootBindPoint<'_>,
+    ) -> Result<(), D3D12XError> {
+        let inherits_caller = self.signature.is_none() || *self.signature == caller.signature;
+        if self.signature.is_none() {
+            *self.signature = caller.signature;
+        }
+        if inherits_caller {
+            let mut merged = caller.constants.to_vec();
+            apply_root_constant_overlay(&mut merged, overlay, caller.layout)?;
+            *self.constants = merged;
+            *self.tables = overlay_root_tables(caller.tables, self.tables);
+            *self.views = overlay_root_views(caller.views, self.views);
+        }
+        overlay.clear();
+        Ok(())
+    }
+
+    fn apply_bundle(
+        &mut self,
+        caller_layout: Option<&RootArgumentLayout>,
+        snap: BundleRootBindPointSnapshot,
+    ) -> Result<(), D3D12XError> {
+        if snap.signature.is_none() || snap.signature == *self.signature {
+            apply_root_constant_overlay(self.constants, &snap.constant_overlay, caller_layout)?;
+            merge_root_tables_into(self.tables, snap.tables);
+            merge_root_views_into(self.views, snap.views);
+        } else if let Some(rs) = snap.signature {
+            *self.signature = Some(rs);
+            *self.constants = snap.constants;
+            *self.tables = snap.tables;
+            *self.views = snap.views;
+        }
+        Ok(())
+    }
 }
 
 fn inherit_caller_state_into_touch(touch: &mut RecordedTouch, cmd: &CommandListState) {
@@ -77,7 +179,8 @@ fn inherit_caller_state_into_draw(
     state: &mut RecordedDrawState,
     cmd: &CommandListState,
     caller_sampler_heap: Option<u64>,
-) {
+    caller_gfx_layout: Option<&RootArgumentLayout>,
+) -> Result<(), D3D12XError> {
     if state.rtv_resources.is_empty() && !cmd.bound_rtv_resources.is_empty() {
         state.rtv_resources.clone_from(&cmd.bound_rtv_resources);
         state
@@ -104,20 +207,70 @@ fn inherit_caller_state_into_draw(
     if state.bound_sampler_heap.is_none() {
         state.bound_sampler_heap = caller_sampler_heap;
     }
+    let mut target = RootBindPointRefs {
+        signature: &mut state.root_signature,
+        constants: &mut state.root_constants,
+        views: &mut state.root_views,
+        tables: &mut state.root_tables,
+    };
+    target.inherit_caller(
+        &mut state.root_constant_overlay,
+        CallerRootBindPoint {
+            signature: cmd.bound_graphics_root_sig,
+            layout: caller_gfx_layout,
+            constants: &cmd.graphics_root_constants,
+            views: &cmd.graphics_root_views,
+            tables: &cmd.graphics_root_tables,
+        },
+    )
+}
+
+fn inherit_caller_state_into_dispatch(
+    state: &mut RecordedDispatchState,
+    cmd: &CommandListState,
+    caller_sampler_heap: Option<u64>,
+    caller_comp_layout: Option<&RootArgumentLayout>,
+) -> Result<(), D3D12XError> {
+    if state.bound_sampler_heap.is_none() {
+        state.bound_sampler_heap = caller_sampler_heap;
+    }
+    let mut target = RootBindPointRefs {
+        signature: &mut state.root_signature,
+        constants: &mut state.root_constants,
+        views: &mut state.root_views,
+        tables: &mut state.root_tables,
+    };
+    target.inherit_caller(
+        &mut state.root_constant_overlay,
+        CallerRootBindPoint {
+            signature: cmd.bound_compute_root_sig,
+            layout: caller_comp_layout,
+            constants: &cmd.compute_root_constants,
+            views: &cmd.compute_root_views,
+            tables: &cmd.compute_root_tables,
+        },
+    )
 }
 
 fn apply_bundle_final_state(
     cmd: &mut CommandListState,
     caller_sampler_heap: Option<u64>,
+    caller_gfx_layout: Option<&RootArgumentLayout>,
+    caller_comp_layout: Option<&RootArgumentLayout>,
     snap: BundleSnapshot,
 ) -> Result<(), D3D12XError> {
     for mut op in snap.ops {
         match &mut op {
             RecordedCmdOp::Draw { state, .. } | RecordedCmdOp::DrawIndexed { state, .. } => {
-                inherit_caller_state_into_draw(state, cmd, caller_sampler_heap);
+                inherit_caller_state_into_draw(state, cmd, caller_sampler_heap, caller_gfx_layout)?;
             }
-            RecordedCmdOp::Dispatch(state) if state.bound_sampler_heap.is_none() => {
-                state.bound_sampler_heap = caller_sampler_heap;
+            RecordedCmdOp::Dispatch(state) => {
+                inherit_caller_state_into_dispatch(
+                    state,
+                    cmd,
+                    caller_sampler_heap,
+                    caller_comp_layout,
+                )?;
             }
             _ => {}
         }
@@ -143,6 +296,20 @@ fn apply_bundle_final_state(
     if let Some(blend_factor) = snap.blend_factor {
         cmd.blend_factor = Some(blend_factor);
     }
+    let mut gfx_target = RootBindPointRefs {
+        signature: &mut cmd.bound_graphics_root_sig,
+        constants: &mut cmd.graphics_root_constants,
+        views: &mut cmd.graphics_root_views,
+        tables: &mut cmd.graphics_root_tables,
+    };
+    gfx_target.apply_bundle(caller_gfx_layout, snap.graphics)?;
+    let mut comp_target = RootBindPointRefs {
+        signature: &mut cmd.bound_compute_root_sig,
+        constants: &mut cmd.compute_root_constants,
+        views: &mut cmd.compute_root_views,
+        tables: &mut cmd.compute_root_tables,
+    };
+    comp_target.apply_bundle(caller_comp_layout, snap.compute)?;
     for (lo, hi) in snap.vertex_slot_ranges_set {
         let zero_end = hi.min(cmd.vertex_strides.len());
         if lo < zero_end {
@@ -201,10 +368,25 @@ pub(crate) fn cmd_execute_bundle(inner: &D3D12XInner, handle: u64, args: &[u64])
         index_format: bundle.index_format,
         stencil_ref: bundle.stencil_ref,
         blend_factor: bundle.blend_factor,
+        graphics: BundleRootBindPointSnapshot {
+            signature: bundle.bound_graphics_root_sig,
+            constants: bundle.graphics_root_constants.clone(),
+            constant_overlay: bundle.graphics_root_constant_overlay.clone(),
+            views: bundle.graphics_root_views.clone(),
+            tables: bundle.graphics_root_tables.clone(),
+        },
+        compute: BundleRootBindPointSnapshot {
+            signature: bundle.bound_compute_root_sig,
+            constants: bundle.compute_root_constants.clone(),
+            constant_overlay: bundle.compute_root_constant_overlay.clone(),
+            views: bundle.compute_root_views.clone(),
+            tables: bundle.compute_root_tables.clone(),
+        },
     };
     let ObjectTables {
         command_lists,
         descriptor_heaps,
+        root_signatures,
         ..
     } = &mut *tables;
     let cmd = match require_open_cmd(command_lists.get_mut(&handle), handle) {
@@ -213,7 +395,21 @@ pub(crate) fn cmd_execute_bundle(inner: &D3D12XInner, handle: u64, args: &[u64])
     };
     let caller_sampler_heap =
         find_bound_sampler_heap(descriptor_heaps, &cmd.bound_descriptor_heaps);
-    match apply_bundle_final_state(cmd, caller_sampler_heap, snap) {
+    let caller_gfx_layout = cmd
+        .bound_graphics_root_sig
+        .and_then(|rs| root_signatures.get(&rs))
+        .map(|rs| &rs.root_argument_layout);
+    let caller_comp_layout = cmd
+        .bound_compute_root_sig
+        .and_then(|rs| root_signatures.get(&rs))
+        .map(|rs| &rs.root_argument_layout);
+    match apply_bundle_final_state(
+        cmd,
+        caller_sampler_heap,
+        caller_gfx_layout,
+        caller_comp_layout,
+        snap,
+    ) {
         Ok(()) => com_ok(HRESULT_S_OK),
         Err(err) => com_err(&err),
     }

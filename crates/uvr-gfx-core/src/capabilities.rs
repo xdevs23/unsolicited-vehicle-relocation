@@ -120,6 +120,8 @@ pub struct DeviceLimits {
     pub max_storage_buffer_range: u32,
     pub max_bound_descriptor_sets: u32,
     pub max_push_constants_size: u32,
+    pub max_descriptor_set_update_after_bind_samplers: u32,
+    pub max_per_stage_descriptor_update_after_bind_samplers: u32,
 }
 
 bitflags! {

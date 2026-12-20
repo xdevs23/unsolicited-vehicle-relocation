@@ -7,6 +7,7 @@ use crate::capabilities::GpuFeatureFlags;
 pub use crate::error_kinds::{
     DriverStatus, GfxOperation, PipelineErrorKind, PresentationFailureKind, ProbeFailureKind,
 };
+use crate::gpl::SamplerHeapSetHandle;
 use crate::image::ImageHandle;
 use crate::memory::{BufferHandle, MemoryRole, ObserverId};
 use crate::pipeline_enums::PixelFormat;
@@ -47,6 +48,17 @@ pub enum GfxError {
     },
     InvalidImageHandle {
         handle: ImageHandle,
+    },
+    InvalidSamplerHeapSetHandle {
+        handle: SamplerHeapSetHandle,
+    },
+    InvalidSamplerHeapSize {
+        descriptor_count: u32,
+        max_count: u32,
+    },
+    SamplerHeapIndexOutOfBounds {
+        index: u32,
+        descriptor_count: u32,
     },
     InvalidImageUsage {
         handle: ImageHandle,
@@ -198,6 +210,20 @@ impl GfxError {
                 f,
                 "device memory allocation count limit reached ({live_allocations}/{max_allocations})"
             )),
+            Self::InvalidSamplerHeapSize {
+                descriptor_count,
+                max_count,
+            } => Some(write!(
+                f,
+                "invalid sampler heap size {descriptor_count} (supported range: 1..={max_count})"
+            )),
+            Self::SamplerHeapIndexOutOfBounds {
+                index,
+                descriptor_count,
+            } => Some(write!(
+                f,
+                "sampler heap index {index} out of bounds for heap size {descriptor_count}"
+            )),
             _ => None,
         }
     }
@@ -227,7 +253,9 @@ impl fmt::Display for GfxError {
             | Self::BufferSizeLimitExceeded { .. }
             | Self::UploadOutOfBounds { .. }
             | Self::OverlappingBufferCopy { .. }
-            | Self::AllocationCountLimitReached { .. } => Ok(()),
+            | Self::AllocationCountLimitReached { .. }
+            | Self::InvalidSamplerHeapSize { .. }
+            | Self::SamplerHeapIndexOutOfBounds { .. } => Ok(()),
             Self::CapabilityProbeFailed { detail } => fmt::Display::fmt(detail, f),
             Self::DriverCallFailed { operation, status } => {
                 write!(f, "driver call failed during {operation}: {status}")
@@ -249,6 +277,9 @@ impl fmt::Display for GfxError {
             }
             Self::InvalidBufferHandle { handle } => write!(f, "invalid buffer handle: {handle}"),
             Self::InvalidImageHandle { handle } => write!(f, "invalid image handle {handle}"),
+            Self::InvalidSamplerHeapSetHandle { handle } => {
+                write!(f, "invalid sampler heap set handle {handle}")
+            }
             Self::InvalidImageUsage { handle } => {
                 write!(f, "image {handle} lacks required usage flags for operation")
             }

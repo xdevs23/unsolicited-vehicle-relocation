@@ -109,12 +109,14 @@ pub(crate) fn cmd_set_root_signature(
             cmd.graphics_root_views.clear();
             cmd.graphics_root_tables.clear();
             cmd.graphics_root_constants.clear();
+            cmd.graphics_root_constant_overlay.clear();
             cmd.bound_graphics_root_sig = rs_handle;
         }
     } else if cmd.bound_compute_root_sig != rs_handle {
         cmd.compute_root_views.clear();
         cmd.compute_root_tables.clear();
         cmd.compute_root_constants.clear();
+        cmd.compute_root_constant_overlay.clear();
         cmd.bound_compute_root_sig = rs_handle;
     }
     com_ok(HRESULT_S_OK)

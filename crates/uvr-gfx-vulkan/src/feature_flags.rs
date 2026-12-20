@@ -2,7 +2,8 @@
 
 use ash::vk;
 use uvr_gfx_core::{
-    GpuFeatureFlags, MemoryHeapInfo, MemoryPropertyFlags, MemoryTypeInfo, PipelineStageMask,
+    D3D12_MAX_SHADER_VISIBLE_SAMPLER_HEAP_SIZE, DeviceLimits, GpuFeatureFlags, MemoryHeapInfo,
+    MemoryPropertyFlags, MemoryTypeInfo, PipelineStageMask, SAMPLER_HEAP_DESCRIPTOR_SET,
     SubgroupCapabilities, SubgroupControlFlags,
 };
 
@@ -191,15 +192,37 @@ fn map_enabled_feature_flags(enabled: SupportedFeatureMask) -> GpuFeatureFlags {
     flags
 }
 
+const SAMPLER_HEAP_REQUIRED_FEATURES: SupportedFeatureMask =
+    SupportedFeatureMask::DESCRIPTOR_INDEXING
+        .union(SupportedFeatureMask::RUNTIME_DESCRIPTOR_ARRAY)
+        .union(SupportedFeatureMask::DESCRIPTOR_BINDING_PARTIALLY_BOUND)
+        .union(SupportedFeatureMask::DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT)
+        .union(SupportedFeatureMask::DESCRIPTOR_BINDING_SAMPLED_IMAGE_UPDATE_AFTER_BIND)
+        .union(SupportedFeatureMask::DESCRIPTOR_BINDING_UPDATE_UNUSED_WHILE_PENDING)
+        .union(SupportedFeatureMask::SHADER_SAMPLED_IMAGE_ARRAY_DYNAMIC_INDEXING)
+        .union(SupportedFeatureMask::SHADER_SAMPLED_IMAGE_ARRAY_NON_UNIFORM_INDEXING);
+
 pub fn assemble_feature_flags(
     inst_exts: InstanceExtensionSet,
     plan: &ResolvedDevicePlan,
     prop_flags: ExtendedPropertyFlags,
+    limits: &DeviceLimits,
     sync_fd_export: bool,
     memory_heaps: &[MemoryHeapInfo],
     memory_types: &[MemoryTypeInfo],
 ) -> GpuFeatureFlags {
     let mut flags = map_enabled_feature_flags(plan.enabled_features);
+    if plan
+        .enabled_features
+        .contains(SAMPLER_HEAP_REQUIRED_FEATURES)
+        && limits.max_bound_descriptor_sets > SAMPLER_HEAP_DESCRIPTOR_SET
+        && limits.max_descriptor_set_update_after_bind_samplers
+            >= D3D12_MAX_SHADER_VISIBLE_SAMPLER_HEAP_SIZE
+        && limits.max_per_stage_descriptor_update_after_bind_samplers
+            >= D3D12_MAX_SHADER_VISIBLE_SAMPLER_HEAP_SIZE
+    {
+        flags.insert(GpuFeatureFlags::SAMPLER_HEAP_INDEXING);
+    }
     let unified = !memory_heaps.is_empty()
         && memory_heaps.iter().all(|h| h.device_local)
         && memory_types.iter().any(|t| {

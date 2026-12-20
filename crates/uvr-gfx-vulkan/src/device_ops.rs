@@ -8,7 +8,8 @@ use uvr_gfx_core::{
     ImageHandle, MemoryBudgetSnapshot, MemoryPoolStats, ObserverId, PipelineHandle,
     PipelineLayoutDesc, PipelineLayoutHandle, PipelineLibraryHandle, PipelineLibraryPart,
     PipelineLinkMode, PipelineStateDescriptor, PressureCause, QueueRole, ReclaimOutcome,
-    RecordedGpuOp, StagingUploadResult, SubmissionTicket, Swapchain, SwapchainConfig,
+    RecordedGpuOp, SamplerHeapSetHandle, SamplerHeapUpdate, StagingUploadResult, SubmissionTicket,
+    Swapchain, SwapchainConfig,
 };
 
 use crate::allocator::AllocatorContext;
@@ -119,6 +120,41 @@ impl GraphicsDevice for VulkanDevice {
         })
     }
 
+    fn create_sampler_heap_set(
+        &self,
+        descriptor_count: u32,
+    ) -> Result<SamplerHeapSetHandle, GfxError> {
+        self.inner.with_memory_state(|ctx, subsystem| {
+            subsystem.sampler_heaps.create(
+                ctx.device,
+                ctx.capabilities,
+                subsystem.commands.default_sampler(),
+                descriptor_count,
+            )
+        })
+    }
+
+    fn update_sampler_heap_set(
+        &self,
+        handle: SamplerHeapSetHandle,
+        updates: &[SamplerHeapUpdate],
+    ) -> Result<(), GfxError> {
+        self.inner.with_memory_state(|ctx, subsystem| {
+            let (samplers, sampler_caps) = subsystem.commands.samplers_and_caps();
+            subsystem
+                .sampler_heaps
+                .update(ctx.device, samplers, sampler_caps, handle, updates)
+        })
+    }
+
+    fn destroy_sampler_heap_set(&self, handle: SamplerHeapSetHandle) -> Result<(), GfxError> {
+        self.inner.with_memory_state(|ctx, subsystem| {
+            subsystem
+                .sampler_heaps
+                .destroy(ctx.device, ctx.completion, handle)
+        })
+    }
+
     fn upload_buffer(
         &self,
         dst: BufferHandle,
@@ -168,6 +204,7 @@ impl GraphicsDevice for VulkanDevice {
                 buffers: &mut subsystem.buffers,
                 images: &mut subsystem.images,
                 pipelines,
+                sampler_heaps: &mut subsystem.sampler_heaps,
             };
             subsystem
                 .commands

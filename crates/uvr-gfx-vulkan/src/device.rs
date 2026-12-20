@@ -20,6 +20,7 @@ use crate::mapping::{DeviceExtensionSet, SupportedFeatureMask};
 use crate::pipeline_table::PipelineTable;
 use crate::pressure::{PendingPressureEvent, PressureMonitor, build_heap_pressures};
 use crate::probe::{ProbedDevice, QueueSelection, query_memory_budgets};
+use crate::sampler_heap_set::SamplerHeapSetPool;
 use crate::staging::StagingRing;
 use crate::sync::CompletionEngine;
 
@@ -29,6 +30,7 @@ pub struct MemorySubsystem {
     pub images: ImageTable,
     pub staging: StagingRing,
     pub commands: CommandSubmitter,
+    pub sampler_heaps: SamplerHeapSetPool,
 }
 
 pub struct VulkanDeviceInner {
@@ -197,7 +199,9 @@ impl Drop for VulkanDeviceInner {
             images,
             staging,
             commands,
+            sampler_heaps,
         } = guard;
+        sampler_heaps.destroy_all(&self.device);
         commands.destroy(&self.device);
         images.destroy_all(&self.device, allocator);
         buffers.destroy_all(&self.device, allocator);
@@ -324,6 +328,7 @@ fn init_subsystems(
         images: ImageTable::new(),
         staging,
         commands,
+        sampler_heaps: SamplerHeapSetPool::new(),
     };
     Ok((completion, memory, pipelines))
 }

@@ -310,6 +310,7 @@ impl Tier1PipelineResolver {
                                 descriptor_slot_count: pipeline.descriptor_slot_count,
                                 sampler_slot_count: pipeline.sampler_slot_count,
                                 inline_samplers: pipeline.inline_samplers,
+                                uses_sampler_heap: pipeline.uses_sampler_heap,
                                 compute_workgroup_size: pipeline.compute_workgroup_size,
                             },
                         },
@@ -412,6 +413,11 @@ impl PipelineResolver for Tier1PipelineResolver {
         handle: PipelineHandle,
     ) -> Option<Vec<InlineSamplerBinding>> {
         self.pipeline_meta(handle, |meta| meta.inline_samplers.clone())
+    }
+
+    fn pipeline_uses_sampler_heap(&self, handle: PipelineHandle) -> bool {
+        self.pipeline_meta(handle, |meta| meta.uses_sampler_heap)
+            .unwrap_or(false)
     }
 
     fn compute_workgroup_size(&self, handle: PipelineHandle) -> Option<[u32; 3]> {

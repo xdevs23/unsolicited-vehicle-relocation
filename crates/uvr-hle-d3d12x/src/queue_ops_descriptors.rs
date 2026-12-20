@@ -304,6 +304,7 @@ pub(crate) struct DescriptorWriteInputs<'a> {
     pub bound_sampler_heap: Option<u64>,
     pub resource_slot_limit: Option<u32>,
     pub sampler_slot_limit: Option<u32>,
+    pub uses_sampler_heap: bool,
 }
 
 pub(crate) fn build_descriptor_writes(
@@ -369,7 +370,9 @@ pub(crate) fn build_descriptor_writes(
     {
         append_sampler_writes(&mut out, rs.static_samplers.iter().copied());
     }
-    if let Some(heap_handle) = inputs.bound_sampler_heap {
+    if !inputs.uses_sampler_heap
+        && let Some(heap_handle) = inputs.bound_sampler_heap
+    {
         let bound_heap_limit = match inputs.sampler_slot_limit {
             Some(limit) => Some(limit),
             None if has_explicit_sampler_table => Some(max_table_sampler_slots),

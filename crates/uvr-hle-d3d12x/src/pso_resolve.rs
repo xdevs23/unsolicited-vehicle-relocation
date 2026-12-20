@@ -204,6 +204,7 @@ struct ResolvedPipelineEntry {
     descriptor_slots: Option<u32>,
     sampler_slots: Option<u32>,
     inline_samplers: Option<Vec<InlineSamplerBinding>>,
+    uses_sampler_heap: bool,
     workgroup_size: Option<[u32; 3]>,
 }
 
@@ -309,6 +310,7 @@ fn apply_resolved_outcomes(
                 let descriptor_slots = resolver.pipeline_descriptor_slot_count(outcome.handle);
                 let sampler_slots = resolver.pipeline_sampler_slot_count(outcome.handle);
                 let inline_samplers = resolver.pipeline_inline_samplers(outcome.handle);
+                let uses_sampler_heap = resolver.pipeline_uses_sampler_heap(outcome.handle);
                 let workgroup_size = resolver.compute_workgroup_size(outcome.handle);
                 newly_resolved.push(ResolvedPipelineEntry {
                     key: (job.descriptor.pipeline_digest, job.variant.clone()),
@@ -316,6 +318,7 @@ fn apply_resolved_outcomes(
                     descriptor_slots,
                     sampler_slots,
                     inline_samplers,
+                    uses_sampler_heap,
                     workgroup_size,
                 });
             }
@@ -355,6 +358,8 @@ fn apply_resolved_outcomes(
                 dev.pipeline_inline_samplers
                     .extend([(entry.handle, inline_samplers)]);
             }
+            dev.pipeline_uses_sampler_heap
+                .extend([(entry.handle, entry.uses_sampler_heap)]);
             if let Some(local_size) = entry.workgroup_size {
                 dev.pipeline_workgroup_sizes
                     .extend([(entry.handle, local_size)]);

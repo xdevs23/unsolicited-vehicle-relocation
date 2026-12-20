@@ -1,7 +1,21 @@
 // SPDX-License-Identifier: MIT
 
+use crate::pipeline::PipelineStageMask;
+
 pub const SAMPLER_HEAP_DESCRIPTOR_SET: u32 = 4;
 pub const SAMPLER_HEAP_BINDING: u32 = 0;
+pub const D3D12_MAX_SHADER_VISIBLE_SAMPLER_HEAP_SIZE: u32 = 2048;
+
+#[must_use]
+pub const fn sampler_heap_stage_mask(mesh_shaders: bool) -> PipelineStageMask {
+    let base = PipelineStageMask::ALL_GRAPHICS.union(PipelineStageMask::COMPUTE);
+    if mesh_shaders {
+        base.union(PipelineStageMask::TASK)
+            .union(PipelineStageMask::MESH)
+    } else {
+        base
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum RootArgumentKind {
@@ -79,7 +93,18 @@ impl RootArgumentLayout {
 
 #[cfg(test)]
 mod tests {
-    use super::{RootArgumentKind, RootArgumentLayout};
+    use super::{RootArgumentKind, RootArgumentLayout, sampler_heap_stage_mask};
+    use crate::pipeline::PipelineStageMask;
+
+    #[test]
+    fn sampler_heap_stage_mask_includes_task_and_mesh_only_when_enabled() {
+        let base = PipelineStageMask::ALL_GRAPHICS | PipelineStageMask::COMPUTE;
+        assert_eq!(sampler_heap_stage_mask(false), base);
+        assert_eq!(
+            sampler_heap_stage_mask(true),
+            base | PipelineStageMask::TASK | PipelineStageMask::MESH
+        );
+    }
 
     #[test]
     fn root_argument_layout_computes_counts_and_push_offsets() {

@@ -1,11 +1,105 @@
 // SPDX-License-Identifier: MIT
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use uvr_gfx_core::{
     BarrierStage, ContentDigest, DrawVariantKey, ImageViewSpec, PipelineStateDescriptor,
-    PixelFormat, ScissorOp, ViewportOp,
+    PixelFormat, RootArgumentLayout, ScissorOp, ViewportOp,
 };
+
+use crate::error::D3D12XError;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeferredRootConstantWrite {
+    pub root_param_index: u32,
+    pub dest_offset: u32,
+    pub values: Vec<u32>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BundleRootConstantOverlay {
+    pub written_dwords: BTreeMap<usize, u32>,
+    pub deferred_writes: Vec<DeferredRootConstantWrite>,
+}
+
+impl BundleRootConstantOverlay {
+    pub fn clear(&mut self) {
+        self.written_dwords.clear();
+        self.deferred_writes.clear();
+    }
+
+    pub fn record_written(&mut self, flat_offset: usize, values: &[u32]) {
+        for (idx, &val) in values.iter().enumerate() {
+            if let Some(slot) = flat_offset.checked_add(idx) {
+                self.written_dwords.extend([(slot, val)]);
+            }
+        }
+    }
+
+    pub fn record_deferred(&mut self, root_param_index: u32, dest_offset: u32, values: Vec<u32>) {
+        if !values.is_empty() {
+            self.deferred_writes.push(DeferredRootConstantWrite {
+                root_param_index,
+                dest_offset,
+                values,
+            });
+        }
+    }
+}
+
+pub fn apply_root_constant_overlay(
+    target: &mut Vec<u32>,
+    overlay: &BundleRootConstantOverlay,
+    root_layout: Option<&RootArgumentLayout>,
+) -> Result<(), D3D12XError> {
+    for (&slot, &val) in &overlay.written_dwords {
+        let end = slot.checked_add(1).ok_or(D3D12XError::InvalidArgument)?;
+        if target.len() < end {
+            target
+                .try_reserve(end - target.len())
+                .map_err(|_| D3D12XError::OutOfMemory)?;
+            target.resize(end, 0);
+        }
+        target[slot] = val;
+    }
+    if let Some(layout) = root_layout {
+        for write in &overlay.deferred_writes {
+            let Some(push_offset) = layout.push_offset_dwords(write.root_param_index) else {
+                continue;
+            };
+            let Some(param_count) = layout.constant_count(write.root_param_index) else {
+                continue;
+            };
+            let Ok(count) = u32::try_from(write.values.len()) else {
+                continue;
+            };
+            let Some(end_in_param) = write.dest_offset.checked_add(count) else {
+                continue;
+            };
+            if end_in_param > param_count {
+                continue;
+            }
+            let Some(flat_offset) = push_offset
+                .checked_add(write.dest_offset)
+                .and_then(|off| usize::try_from(off).ok())
+            else {
+                continue;
+            };
+            let end = flat_offset
+                .checked_add(write.values.len())
+                .ok_or(D3D12XError::InvalidArgument)?;
+            if target.len() < end {
+                target
+                    .try_reserve(end - target.len())
+                    .map_err(|_| D3D12XError::OutOfMemory)?;
+                target.resize(end, 0);
+            }
+            target[flat_offset..end].copy_from_slice(&write.values);
+        }
+    }
+    Ok(())
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RtvDescriptor {
@@ -116,6 +210,7 @@ pub struct RecordedDrawState {
     pub vertex_buffers: Vec<Option<BoundVertexBuffer>>,
     pub index_buffer: Option<BoundIndexBuffer>,
     pub root_constants: Vec<u32>,
+    pub root_constant_overlay: BundleRootConstantOverlay,
     pub root_views: Vec<BoundRootView>,
     pub root_tables: Vec<(u32, u64)>,
     pub root_signature: Option<u64>,
@@ -127,6 +222,7 @@ pub struct RecordedDispatchState {
     pub pipeline_digest: ContentDigest,
     pub variant: DrawVariantKey,
     pub root_constants: Vec<u32>,
+    pub root_constant_overlay: BundleRootConstantOverlay,
     pub root_views: Vec<BoundRootView>,
     pub root_tables: Vec<(u32, u64)>,
     pub root_signature: Option<u64>,

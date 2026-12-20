@@ -95,7 +95,11 @@ mod rootsig_arena;
 mod rootsig_dxbc;
 mod rootsig_guest;
 #[forbid(unsafe_code)]
+mod rootsig_rts0;
+#[forbid(unsafe_code)]
 mod sampler_decode;
+#[forbid(unsafe_code)]
+mod sampler_heap_sync;
 #[forbid(unsafe_code)]
 mod srv_decode;
 #[forbid(unsafe_code)]
@@ -108,6 +112,9 @@ mod state_inner;
 mod state_ops;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+#[forbid(unsafe_code)]
+mod tests_bundle_root_state;
 #[cfg(test)]
 #[forbid(unsafe_code)]
 mod tests_clear_copy_aliasing;
@@ -158,6 +165,9 @@ mod tests_sampler_encode;
 #[cfg(test)]
 #[forbid(unsafe_code)]
 mod tests_sampler_heap;
+#[cfg(test)]
+#[forbid(unsafe_code)]
+mod tests_sampler_heap_sync;
 #[cfg(test)]
 #[forbid(unsafe_code)]
 mod tests_samplers;
@@ -235,7 +245,7 @@ use crate::fence_com::{invoke_command_allocator, invoke_fence};
 use crate::heap_com::{invoke_descriptor_heap, invoke_heap};
 use crate::object_com::com_not_impl;
 use crate::queue_com::invoke_command_queue;
-use crate::release::{ReleaseCleanup, remove_com_object};
+use crate::release::remove_com_object;
 use crate::resource_com::invoke_resource;
 use crate::state::D3D12XInner;
 
@@ -461,19 +471,8 @@ impl ComDispatcher for D3D12XModule {
             };
             remove_com_object(&mut tables, iface_id, handle, &self.inner)
         };
-        match outcome.cleanup {
-            Some(ReleaseCleanup::Resource(cleanup)) => cleanup.destroy(),
-            Some(ReleaseCleanup::Device {
-                mut dev,
-                placed_resources,
-            }) => {
-                for cleanup in &placed_resources {
-                    cleanup.destroy();
-                }
-                dev.destroy_uma_staging();
-                drop(dev);
-            }
-            None => {}
+        if let Some(cleanup) = outcome.cleanup {
+            cleanup.run();
         }
         outcome.host_free
     }

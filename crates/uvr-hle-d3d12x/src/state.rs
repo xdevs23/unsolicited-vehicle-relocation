@@ -15,22 +15,24 @@ use uvr_gfx_core::{
 use uvr_guest_mem::GuestBuffer;
 
 use crate::abi::{
-    D3D12CommandQueueDesc, D3D12DescriptorHeapDesc, D3D12HeapDesc, D3D12HeapProperties, D3D12Luid,
-    D3D12ResourceDesc, effective_mip_levels,
+    D3D12CommandQueueDesc, D3D12HeapDesc, D3D12HeapProperties, D3D12Luid, D3D12ResourceDesc,
+    effective_mip_levels,
 };
 use crate::error::D3D12XError;
 use crate::guids::Guid;
 use crate::pso_record::ShaderBytecodeStore;
 pub use crate::state_aux::{
-    BlobState, BufferSyncState, CommandSignatureState, DeferredFenceSignal, DeserializerState,
-    FenceState, PendingFenceSignal, PipelineState, QueryHeapState, ResourceBackingFlags,
-    RootSignatureState, TableScanLimit, VersionedDeserializerState, alloc_guest_arena,
+    BlobState, BufferSyncState, CommandSignatureState, DeferredFenceSignal, DescriptorHeapState,
+    DeserializerState, FenceState, PendingFenceSignal, PipelineState, QueryHeapState,
+    ResourceBackingFlags, RootSignatureState, TableScanLimit, VersionedDeserializerState,
+    alloc_guest_arena,
 };
 pub use crate::state_inner::D3D12XInner;
 pub use crate::state_ops::{
-    BoundIndexBuffer, BoundRootView, BoundVertexBuffer, BufferSource, CbvSrvUavDescriptor,
-    DsvDescriptor, RecordedBufferImageCopy, RecordedCmdOp, RecordedDispatchState,
-    RecordedDrawState, RecordedTouch, RootBindingView, RootViewSource, RtvDescriptor,
+    BoundIndexBuffer, BoundRootView, BoundVertexBuffer, BufferSource, BundleRootConstantOverlay,
+    CbvSrvUavDescriptor, DsvDescriptor, RecordedBufferImageCopy, RecordedCmdOp,
+    RecordedDispatchState, RecordedDrawState, RecordedTouch, RootBindingView, RootViewSource,
+    RtvDescriptor, apply_root_constant_overlay,
 };
 use crate::va_map::GpuVaMap;
 
@@ -109,6 +111,7 @@ pub struct DeviceState {
     pub pipeline_descriptor_slots: HashMap<PipelineHandle, u32>,
     pub pipeline_sampler_slots: HashMap<PipelineHandle, u32>,
     pub pipeline_inline_samplers: HashMap<PipelineHandle, Vec<InlineSamplerBinding>>,
+    pub pipeline_uses_sampler_heap: HashMap<PipelineHandle, bool>,
     pub pipeline_workgroup_sizes: HashMap<PipelineHandle, [u32; 3]>,
     pub last_frame_instant: Option<Instant>,
     pub next_frame_token: u64,
@@ -168,6 +171,7 @@ impl DeviceState {
             pipeline_descriptor_slots: HashMap::new(),
             pipeline_sampler_slots: HashMap::new(),
             pipeline_inline_samplers: HashMap::new(),
+            pipeline_uses_sampler_heap: HashMap::new(),
             pipeline_workgroup_sizes: HashMap::new(),
             last_frame_instant: None,
             next_frame_token: 1,
@@ -238,16 +242,6 @@ pub struct ResourceState {
     pub host_alloc: Option<(u64, u64)>,
 }
 
-pub struct DescriptorHeapState {
-    pub meta: ObjectMeta,
-    pub device_handle: u64,
-    pub desc: D3D12DescriptorHeapDesc,
-    pub cpu_start: u64,
-    pub cpu_end: u64,
-    pub gpu_start: u64,
-    pub host_alloc: Option<(u64, u64)>,
-}
-
 pub struct CommandQueueState {
     pub meta: ObjectMeta,
     pub device_handle: u64,
@@ -300,6 +294,8 @@ pub struct CommandListState {
     pub bound_index_buffer: Option<BoundIndexBuffer>,
     pub graphics_root_constants: Vec<u32>,
     pub compute_root_constants: Vec<u32>,
+    pub graphics_root_constant_overlay: BundleRootConstantOverlay,
+    pub compute_root_constant_overlay: BundleRootConstantOverlay,
     pub graphics_root_views: Vec<BoundRootView>,
     pub compute_root_views: Vec<BoundRootView>,
     pub graphics_root_tables: Vec<(u32, u64)>,
@@ -348,6 +344,8 @@ impl CommandListState {
             bound_index_buffer: None,
             graphics_root_constants: Vec::new(),
             compute_root_constants: Vec::new(),
+            graphics_root_constant_overlay: BundleRootConstantOverlay::default(),
+            compute_root_constant_overlay: BundleRootConstantOverlay::default(),
             graphics_root_views: Vec::new(),
             compute_root_views: Vec::new(),
             graphics_root_tables: Vec::new(),
@@ -382,6 +380,8 @@ impl CommandListState {
         self.bound_index_buffer = None;
         self.graphics_root_constants.clear();
         self.compute_root_constants.clear();
+        self.graphics_root_constant_overlay.clear();
+        self.compute_root_constant_overlay.clear();
         self.graphics_root_views.clear();
         self.compute_root_views.clear();
         self.graphics_root_tables.clear();

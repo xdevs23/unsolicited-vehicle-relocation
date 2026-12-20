@@ -4,15 +4,9 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 
 use uvr_bridge_abi::ComInterfaceId;
-use uvr_guest_mem::{arg_u32_at, read_slice, read_unaligned, write_u64};
-use uvr_runtime_core::{
-    ComCallOutcome, ComCallbackRequest, ComInvokeContext, ComInvokeOutcome, DxMetricKind,
-};
+use uvr_guest_mem::{arg_u32_at, read_slice, write_u64};
+use uvr_runtime_core::{ComCallOutcome, ComInvokeContext, ComInvokeOutcome, DxMetricKind};
 
-use crate::abi::{
-    D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, D3D12DescriptorHeapDesc,
-    XALLOC_D3D_DESCRIPTOR_HEAP_ATTRS, align_up_u64, descriptor_increment_size,
-};
 use crate::device_descriptors::{
     handle_create_cbv, handle_create_rtv_or_dsv, handle_create_sampler, handle_create_srv_or_uav,
 };
@@ -33,10 +27,10 @@ use crate::device_views::{
 };
 use crate::error::{
     D3D12XError, HRESULT_D3D12_ERROR_DRIVER_VERSION_MISMATCH, HRESULT_E_INVALIDARG,
-    HRESULT_E_OUTOFMEMORY, HRESULT_E_POINTER, HRESULT_S_OK,
+    HRESULT_E_POINTER, HRESULT_S_OK,
 };
 use crate::guids::DEVICE_IIDS;
-use crate::heap_com::create_heap;
+use crate::heap_com::{create_descriptor_heap, create_heap};
 use crate::object_com::{
     ObjectSlotTarget, com_created, com_err, com_ok, handle_object_slot, log_trap_slot,
 };
@@ -49,8 +43,7 @@ use crate::rootsig::RootSignatureModel;
 use crate::rootsig_dxbc::extract_rts0_payload;
 use crate::sampler_decode::decode_d3d12_static_sampler;
 use crate::state::{
-    D3D12XInner, DescriptorHeapState, FenceState, ObjectMeta, PipelineState, RootSignatureState,
-    insert_unique,
+    D3D12XInner, FenceState, ObjectMeta, PipelineState, RootSignatureState, insert_unique,
 };
 
 fn invoke_device_object_slot(
@@ -192,102 +185,6 @@ pub(crate) fn check_out_slot(args: &[u64], out_idx: usize) -> Result<u16, ComCal
     u16::try_from(out_idx).map_err(|_| com_ok(HRESULT_E_INVALIDARG))
 }
 
-fn create_descriptor_heap(
-    inner: &D3D12XInner,
-    device_handle: u64,
-    args: &[u64],
-    ctx: ComInvokeContext,
-) -> ComInvokeOutcome {
-    let out_arg = match check_out_slot(args, 2) {
-        Ok(idx) => idx,
-        Err(outcome) => return ComInvokeOutcome::Completed(outcome),
-    };
-    let desc_ptr = args.first().copied().unwrap_or(0);
-    // SAFETY: Caller passed `desc_ptr` as `const D3D12_DESCRIPTOR_HEAP_DESC *`.
-    let Ok(desc) = (unsafe { read_unaligned::<D3D12DescriptorHeapDesc>(desc_ptr) }) else {
-        return ComInvokeOutcome::Completed(com_ok(HRESULT_E_INVALIDARG));
-    };
-    let increment = descriptor_increment_size(desc.heap_type);
-    let raw_span = u64::from(desc.num_descriptors) * u64::from(increment);
-
-    let mut tables = match inner.lock_tables() {
-        Ok(guard) => guard,
-        Err(err) => return ComInvokeOutcome::Completed(com_err(&err)),
-    };
-    let Some(dev) = tables.devices.get_mut(&device_handle) else {
-        return ComInvokeOutcome::Completed(com_err(&D3D12XError::UnknownHandle {
-            handle: device_handle,
-        }));
-    };
-    let shader_visible = (desc.flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE) != 0;
-    if raw_span > 0 && ctx.has_host_allocator && ctx.host_alloc_result.is_none() {
-        return ComInvokeOutcome::Callback(ComCallbackRequest::AllocateGuestMemory {
-            size: raw_span,
-            attributes: XALLOC_D3D_DESCRIPTOR_HEAP_ATTRS,
-        });
-    }
-
-    let (cpu_start, cpu_end, gpu_start, host_alloc) = match ctx.host_alloc_result {
-        Some(0) => return ComInvokeOutcome::Completed(com_ok(HRESULT_E_OUTOFMEMORY)),
-        Some(ptr) => {
-            let Some(end) = ptr.checked_add(raw_span) else {
-                return ComInvokeOutcome::Completed(com_err(&D3D12XError::VaSpaceExhausted));
-            };
-            let gpu_start = if shader_visible { ptr } else { 0 };
-            (
-                ptr,
-                end,
-                gpu_start,
-                Some((ptr, XALLOC_D3D_DESCRIPTOR_HEAP_ATTRS)),
-            )
-        }
-        None => {
-            let span = u64::from(desc.num_descriptors.max(1)).saturating_mul(u64::from(increment));
-            let Some(aligned_span) = align_up_u64(span, 4096) else {
-                return ComInvokeOutcome::Completed(com_err(&D3D12XError::VaSpaceExhausted));
-            };
-            let cpu_start = dev.next_cpu_desc_ptr;
-            let Some(next_cpu) = cpu_start.checked_add(aligned_span) else {
-                return ComInvokeOutcome::Completed(com_err(&D3D12XError::VaSpaceExhausted));
-            };
-            dev.next_cpu_desc_ptr = next_cpu;
-            let gpu_start = if shader_visible {
-                let start = dev.next_gpu_desc_ptr;
-                let Some(gpu_end) = start.checked_add(aligned_span) else {
-                    return ComInvokeOutcome::Completed(com_err(&D3D12XError::VaSpaceExhausted));
-                };
-                dev.next_gpu_desc_ptr = gpu_end;
-                start
-            } else {
-                0
-            };
-            (cpu_start, next_cpu, gpu_start, None)
-        }
-    };
-
-    let handle = match tables.alloc_handle() {
-        Ok(h) => h,
-        Err(err) => return ComInvokeOutcome::Completed(com_err(&err)),
-    };
-    let state = DescriptorHeapState {
-        meta: ObjectMeta::default(),
-        device_handle,
-        desc,
-        cpu_start,
-        cpu_end,
-        gpu_start,
-        host_alloc,
-    };
-    if let Err(err) = insert_unique(&mut tables.descriptor_heaps, handle, state) {
-        return ComInvokeOutcome::Completed(com_err(&err));
-    }
-    ComInvokeOutcome::Completed(com_created(
-        ComInterfaceId::D3D12DescriptorHeap,
-        handle,
-        out_arg,
-    ))
-}
-
 fn create_root_signature(inner: &D3D12XInner, device_handle: u64, args: &[u64]) -> ComCallOutcome {
     let out_arg = match check_out_slot(args, 4) {
         Ok(idx) => idx,
@@ -316,6 +213,14 @@ fn create_root_signature(inner: &D3D12XInner, device_handle: u64, args: &[u64]) 
         Err(err) => return com_err(&D3D12XError::from(err)),
     };
 
+    let root_argument_layout = model.to_root_argument_layout();
+    let Some(total_push_bytes) = root_argument_layout
+        .total_push_constant_dwords()
+        .and_then(|dwords| dwords.checked_mul(4))
+    else {
+        return com_ok(HRESULT_E_INVALIDARG);
+    };
+
     let mut static_samplers = Vec::with_capacity(model.static_samplers.len());
     for s in &model.static_samplers {
         let Some(decoded) = decode_d3d12_static_sampler(s) else {
@@ -328,6 +233,14 @@ fn create_root_signature(inner: &D3D12XInner, device_handle: u64, args: &[u64]) 
         Ok(guard) => guard,
         Err(err) => return com_err(&err),
     };
+    if let Some(gpu_dev) = tables
+        .devices
+        .get(&device_handle)
+        .and_then(|dev| dev.gpu_device.as_ref())
+        && gpu_dev.capabilities().limits.max_push_constants_size < total_push_bytes
+    {
+        return com_ok(HRESULT_E_INVALIDARG);
+    }
     let handle = match tables.alloc_handle() {
         Ok(h) => h,
         Err(err) => return com_err(&err),
@@ -337,6 +250,7 @@ fn create_root_signature(inner: &D3D12XInner, device_handle: u64, args: &[u64]) 
         device_handle,
         parameter_count: model.parameters.len(),
         digest,
+        root_argument_layout,
         static_samplers,
     };
     if let Err(err) = insert_unique(&mut tables.root_signatures, handle, state) {
@@ -395,7 +309,7 @@ fn create_pipeline_state(
         Ok(guard) => guard,
         Err(err) => return com_err(&err),
     };
-    let root_sig_digest = match parsed.root_signature_handle {
+    let (root_sig_digest, root_argument_layout) = match parsed.root_signature_handle {
         Some(rs_handle) => {
             let Some(rs) = tables.root_signatures.get(&rs_handle) else {
                 return com_ok(HRESULT_E_INVALIDARG);
@@ -403,15 +317,19 @@ fn create_pipeline_state(
             if rs.device_handle != device_handle {
                 return com_ok(HRESULT_E_INVALIDARG);
             }
-            Some(rs.digest)
+            (Some(rs.digest), Some(rs.root_argument_layout.clone()))
         }
-        None => None,
+        None => (None, None),
     };
-    let descriptor =
-        match build_pipeline_descriptor(parsed, root_sig_digest, &mut tables.shader_store) {
-            Ok(desc) => Arc::new(desc),
-            Err(err) => return com_err(&err),
-        };
+    let descriptor = match build_pipeline_descriptor(
+        parsed,
+        root_sig_digest,
+        root_argument_layout,
+        &mut tables.shader_store,
+    ) {
+        Ok(desc) => Arc::new(desc),
+        Err(err) => return com_err(&err),
+    };
     let mut cached_blob = Vec::new();
     cached_blob.extend_from_slice(b"UVRPSO01");
     cached_blob.extend_from_slice(descriptor.pipeline_digest.as_bytes());
