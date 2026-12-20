@@ -13,6 +13,8 @@ mod com_wasapi;
 pub mod manifest;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_d3d12;
 
 pub use abi::{
     BRIDGE_ABI_VERSION, BRIDGE_OP_COUNT, BridgeOp, BridgeStatus, COM_INVOKE_FLAG_COM_ALLOC_DONE,
