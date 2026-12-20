@@ -22,6 +22,7 @@ use crate::lift_exp::{ExpArgs, lift_exp, lift_vintrp, lift_vintrp_f16};
 use crate::lift_image::{MimgArgs, lift_mimg};
 use crate::lift_mem::{BufferArgs, SmemArgs, lift_mtbuf, lift_mubuf, lift_smem};
 use crate::lift_scalar::{lift_sop1, lift_sopp_body};
+use crate::lift_sdwa::ActiveSdwa;
 use crate::lift_sop2::{lift_sop2, lift_sopc};
 use crate::lift_sopk::lift_sopk;
 use crate::lift_vector::{VopArgs, lift_vop};
@@ -45,6 +46,7 @@ pub struct LiftContext<'a> {
     pub inline_samplers: InlineSamplerTracker,
     pub max_vgpr: u8,
     pub active_dpp: Option<ActiveDpp>,
+    pub active_sdwa: Option<ActiveSdwa>,
     pub cur_cfg_block: BlockId,
     pub(crate) active_loop_header: Option<ActiveLoopHeader>,
 }
@@ -81,6 +83,7 @@ impl<'a> LiftContext<'a> {
             inline_samplers: init.inline_samplers,
             max_vgpr: init.max_vgpr,
             active_dpp: None,
+            active_sdwa: None,
             cur_cfg_block: BlockId(0),
             active_loop_header: None,
         }

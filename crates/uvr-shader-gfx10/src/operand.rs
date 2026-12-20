@@ -2,6 +2,8 @@
 
 use uvr_shader_core::ShaderError;
 
+pub use crate::operand_sdwa::{SdwaBaseOperand, SdwaCtrl, SdwaDstCtrl, SdwaDstUnused, SdwaSel};
+
 pub const SRC_SDWA: u16 = 249;
 pub const SRC_DPP16: u16 = 250;
 pub const SRC_LITERAL: u16 = 255;
@@ -69,25 +71,6 @@ impl InlineFloatKind {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct SdwaSrcCtrl {
-    pub sel: u8,
-    pub sext: bool,
-    pub mods: SrcModifiers,
-    pub is_sgpr: bool,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct SdwaCtrl {
-    pub src0: u8,
-    pub dst_sel: u8,
-    pub dst_unused: u8,
-    pub clamp: bool,
-    pub omod: OutputModifier,
-    pub src0_ctrl: SdwaSrcCtrl,
-    pub src1_ctrl: SdwaSrcCtrl,
-}
-
 #[must_use]
 pub const fn field_u8(word: u32, shift: u32, mask: u32) -> u8 {
     ((word >> shift) & mask).to_le_bytes()[0]
@@ -97,37 +80,6 @@ pub const fn field_u8(word: u32, shift: u32, mask: u32) -> u8 {
 pub const fn field_u16(word: u32, shift: u32, mask: u32) -> u16 {
     let bytes = ((word >> shift) & mask).to_le_bytes();
     u16::from_le_bytes([bytes[0], bytes[1]])
-}
-
-impl SdwaCtrl {
-    #[must_use]
-    pub const fn from_word(word: u32) -> Self {
-        Self {
-            src0: field_u8(word, 0, 0xFF),
-            dst_sel: field_u8(word, 8, 0x7),
-            dst_unused: field_u8(word, 11, 0x3),
-            clamp: ((word >> 13) & 1) != 0,
-            omod: OutputModifier::from_bits(field_u8(word, 14, 0x3)),
-            src0_ctrl: SdwaSrcCtrl {
-                sel: field_u8(word, 16, 0x7),
-                sext: ((word >> 19) & 1) != 0,
-                mods: SrcModifiers {
-                    neg: ((word >> 20) & 1) != 0,
-                    abs: ((word >> 21) & 1) != 0,
-                },
-                is_sgpr: ((word >> 23) & 1) != 0,
-            },
-            src1_ctrl: SdwaSrcCtrl {
-                sel: field_u8(word, 24, 0x7),
-                sext: ((word >> 27) & 1) != 0,
-                mods: SrcModifiers {
-                    neg: ((word >> 28) & 1) != 0,
-                    abs: ((word >> 29) & 1) != 0,
-                },
-                is_sgpr: ((word >> 31) & 1) != 0,
-            },
-        }
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -330,17 +282,12 @@ pub fn decode_src9(
     raw_word: u32,
     offset: usize,
 ) -> Result<SrcOperand, ShaderError> {
+    if let Ok(code_u8) = u8::try_from(code)
+        && let Some(base) = SdwaBaseOperand::from_scalar_code(code_u8)
+    {
+        return Ok(base.to_src_operand());
+    }
     match code {
-        0..=105 => Ok(SrcOperand::Sgpr(u8::try_from(code).unwrap_or(0))),
-        106 => Ok(SrcOperand::VccLo),
-        107 => Ok(SrcOperand::VccHi),
-        108..=123 => Ok(SrcOperand::Ttmp(u8::try_from(code - 108).unwrap_or(0))),
-        124 => Ok(SrcOperand::M0),
-        125 => Ok(SrcOperand::Null),
-        126 => Ok(SrcOperand::ExecLo),
-        127 => Ok(SrcOperand::ExecHi),
-        128..=192 => Ok(SrcOperand::InlineInt(i32::from(code) - 128)),
-        193..=208 => Ok(SrcOperand::InlineInt(192 - i32::from(code))),
         233 | 234 if allow_ext => {
             let word = trailing.ok_or(ShaderError::UnsupportedInstruction {
                 opcode: raw_word,
@@ -348,21 +295,17 @@ pub fn decode_src9(
             })?;
             Ok(SrcOperand::Dpp8(Dpp8Ctrl::from_word(word, code == 234)))
         }
-        240 => Ok(SrcOperand::InlineFloat(InlineFloatKind::PosHalf)),
-        241 => Ok(SrcOperand::InlineFloat(InlineFloatKind::NegHalf)),
-        242 => Ok(SrcOperand::InlineFloat(InlineFloatKind::PosOne)),
-        243 => Ok(SrcOperand::InlineFloat(InlineFloatKind::NegOne)),
-        244 => Ok(SrcOperand::InlineFloat(InlineFloatKind::PosTwo)),
-        245 => Ok(SrcOperand::InlineFloat(InlineFloatKind::NegTwo)),
-        246 => Ok(SrcOperand::InlineFloat(InlineFloatKind::PosFour)),
-        247 => Ok(SrcOperand::InlineFloat(InlineFloatKind::NegFour)),
-        248 => Ok(SrcOperand::InlineFloat(InlineFloatKind::Inv2Pi)),
         249 if allow_ext => {
             let word = trailing.ok_or(ShaderError::UnsupportedInstruction {
                 opcode: raw_word,
                 offset,
             })?;
-            Ok(SrcOperand::Sdwa(SdwaCtrl::from_word(word)))
+            SdwaCtrl::from_word(word).map(SrcOperand::Sdwa).ok_or(
+                ShaderError::UnsupportedInstruction {
+                    opcode: raw_word,
+                    offset,
+                },
+            )
         }
         250 if allow_ext => {
             let word = trailing.ok_or(ShaderError::UnsupportedInstruction {
@@ -371,9 +314,6 @@ pub fn decode_src9(
             })?;
             Ok(SrcOperand::Dpp16(Dpp16Ctrl::from_word(word)))
         }
-        251 => Ok(SrcOperand::Vccz),
-        252 => Ok(SrcOperand::Execz),
-        253 => Ok(SrcOperand::Scc),
         254 => Ok(SrcOperand::LdsDirect),
         255 => {
             let word = trailing.ok_or(ShaderError::UnsupportedInstruction {

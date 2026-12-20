@@ -13,7 +13,7 @@ use crate::opcodes::{
 };
 use crate::operand::{
     InlineFloatKind, OutputModifier, SMEM_SOFFSET_NULL, SRC_DPP8_FI0, SRC_DPP16, SRC_LITERAL,
-    SRC_SDWA, ScalarDst, SrcOperand,
+    SRC_SDWA, ScalarDst, SdwaBaseOperand, SrcOperand,
 };
 
 fn words_to_bytes(words: &[u32]) -> Vec<u8> {
@@ -283,7 +283,7 @@ fn decodes_mandatory_literal_sdwa_dpp_vop3_modifiers_and_code_end() {
         Gfx10InstKind::Vop {
             src0: SrcOperand::Sdwa(ctrl),
             ..
-        } if ctrl.src0 == 5 && ctrl.clamp && ctrl.src0_ctrl.mods.neg
+        } if ctrl.src0 == SdwaBaseOperand::Vgpr(5) && ctrl.clamp && ctrl.src0_ctrl.mods.neg
     ));
     assert!(matches!(
         prog.instructions[3].kind,

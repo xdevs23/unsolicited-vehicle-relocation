@@ -8,6 +8,7 @@ use uvr_shader_core::{
 use crate::cfg::BranchCondKind;
 use crate::lift::LiftContext;
 use crate::lift_dpp::and_opt_bool;
+use crate::lift_sdwa::apply_sdwa_dst;
 use crate::operand::ScalarDst;
 use crate::root_user_data::seed_root_constant_sgprs;
 use crate::ssa::RegKey;
@@ -217,7 +218,10 @@ impl LiftContext<'_> {
         Some(self.cached_exec_lane_predicate(block))
     }
 
-    fn write_vgpr_u32(&mut self, block: BlockId, vdst: u8, u32_val: ValueId) {
+    fn write_vgpr_u32(&mut self, block: BlockId, vdst: u8, mut u32_val: ValueId) {
+        if let Some(dst) = self.active_sdwa.and_then(|s| s.dst) {
+            u32_val = apply_sdwa_dst(self, block, vdst, u32_val, dst);
+        }
         let exec_pred = self.active_lane_predicate(block);
         let dpp_pred = self.active_dpp_write_mask();
         if let Some(write_pred) = and_opt_bool(self, block, exec_pred, dpp_pred) {

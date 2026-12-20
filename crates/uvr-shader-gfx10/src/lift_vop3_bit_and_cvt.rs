@@ -44,7 +44,9 @@ fn eval_src_u16_in_u32(
     src: SrcOperand,
     select_high: bool,
 ) -> ValueId {
-    if let Some(bits) = inline_half16_bits(src, select_high) {
+    if ctx.active_sdwa.is_none()
+        && let Some(bits) = inline_half16_bits(src, select_high)
+    {
         return ctx.ssa.emit_const(ScalarType::U32, bits);
     }
     let raw = ctx.eval_src(block, src, ScalarType::U32);
@@ -67,7 +69,9 @@ pub(crate) fn eval_src_int16_in_32(
     if !signed {
         return eval_src_u16_in_u32(ctx, block, src, select_high);
     }
-    if let Some(bits) = inline_half16_bits(src, select_high) {
+    if ctx.active_sdwa.is_none()
+        && let Some(bits) = inline_half16_bits(src, select_high)
+    {
         let low16 = (bits & 0xFFFF).to_le_bytes();
         let sext = i32::from(i16::from_le_bytes([low16[0], low16[1]]));
         return ctx
@@ -98,7 +102,9 @@ pub(crate) fn eval_src_f16_opsel(
     select_high: bool,
     mods: SrcModifiers,
 ) -> ValueId {
-    let f16_val = if let Some(bits) = inline_half16_bits(src, select_high) {
+    let f16_val = if ctx.active_sdwa.is_none()
+        && let Some(bits) = inline_half16_bits(src, select_high)
+    {
         ctx.ssa.emit_const(ScalarType::F16, bits)
     } else if select_high {
         let raw = ctx.eval_src(block, src, ScalarType::U32);

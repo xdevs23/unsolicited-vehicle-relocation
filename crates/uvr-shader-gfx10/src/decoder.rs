@@ -14,8 +14,8 @@ use crate::opcodes::{
     vop2_requires_trailing_literal, vopc_writes_exec,
 };
 use crate::operand::{
-    SRC_LITERAL, ScalarDst, SrcOperand, TrailingWordKind, Vop3Modifiers, decode_sdst, decode_src9,
-    field_u8, field_u16, trailing_word_kind,
+    SRC_LITERAL, ScalarDst, SdwaBaseOperand, SrcOperand, TrailingWordKind, Vop3Modifiers,
+    decode_sdst, decode_src9, field_u8, field_u16, trailing_word_kind,
 };
 use crate::vop_arity::vop_src_count;
 
@@ -190,6 +190,26 @@ fn decode_vop1(
     })
 }
 
+fn decode_vop_src1(
+    src0: SrcOperand,
+    raw_src1: u8,
+    w0: u32,
+    pc: usize,
+) -> Result<SrcOperand, ShaderError> {
+    if let SrcOperand::Sdwa(ctrl) = src0
+        && ctrl.src1_ctrl.is_sgpr
+    {
+        SdwaBaseOperand::from_scalar_code(raw_src1)
+            .map(SdwaBaseOperand::to_src_operand)
+            .ok_or(ShaderError::UnsupportedInstruction {
+                opcode: w0,
+                offset: pc,
+            })
+    } else {
+        Ok(SrcOperand::Vgpr(raw_src1))
+    }
+}
+
 fn decode_vopc(
     cursor: &mut WordCursor<'_>,
     w0: u32,
@@ -198,17 +218,24 @@ fn decode_vopc(
     let s0 = field_u16(w0, 0, 0x1FF);
     let ext = read_trailing_for_src(cursor, s0)?;
     let op_u8 = field_u8(w0, 17, 0xFF);
+    let src0 = decode_src9(s0, ext, true, w0, pc)?;
     let sdst = if vopc_writes_exec(op_u8) {
         None
+    } else if let SrcOperand::Sdwa(_) = src0
+        && let Some(sdwa_word) = ext
+        && ((sdwa_word >> 15) & 1) != 0
+    {
+        Some(decode_sdst(field_u8(sdwa_word, 8, 0x7F), w0, pc)?)
     } else {
         Some(ScalarDst::VccLo)
     };
+    let src1 = decode_vop_src1(src0, field_u8(w0, 9, 0xFF), w0, pc)?;
     Ok(Gfx10InstKind::Vop {
         op: u16::from(op_u8),
         vdst: 0,
         sdst,
-        src0: decode_src9(s0, ext, true, w0, pc)?,
-        src1: Some(SrcOperand::Vgpr(field_u8(w0, 9, 0xFF))),
+        src0,
+        src1: Some(src1),
         src2: None,
         literal: None,
         modifiers: Vop3Modifiers::default(),
@@ -249,12 +276,14 @@ fn decode_vop2(
     } else {
         None
     };
+    let src0 = decode_src9(s0, ext, allow_ext, w0, pc)?;
+    let src1 = decode_vop_src1(src0, field_u8(w0, 9, 0xFF), w0, pc)?;
     Ok(Gfx10InstKind::Vop {
         op: unified_op,
         vdst: field_u8(w0, 17, 0xFF),
         sdst,
-        src0: decode_src9(s0, ext, allow_ext, w0, pc)?,
-        src1: Some(SrcOperand::Vgpr(field_u8(w0, 9, 0xFF))),
+        src0,
+        src1: Some(src1),
         src2: None,
         literal: mandatory_lit,
         modifiers: Vop3Modifiers::default(),

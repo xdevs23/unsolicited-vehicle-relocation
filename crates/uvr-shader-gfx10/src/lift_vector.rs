@@ -9,7 +9,8 @@ use uvr_shader_core::{
 
 use crate::lift::LiftContext;
 use crate::lift_dpp::lower_dpp_src;
-use crate::lift_vop_ext::{emit_bin, eval_vopc_class};
+use crate::lift_sdwa::lower_sdwa_src;
+use crate::lift_vop_ext::{emit_bin, emit_cmp, emit_sel, eval_vopc_class};
 use crate::lift_vop3::lift_vop_special;
 use crate::lift_vop3_bit_and_cvt::{eval_src_f16_opsel, eval_src_int16_in_32};
 use crate::lift_vop3_ops::lift_vop3_ops;
@@ -159,37 +160,17 @@ fn lift_vop_carry(ctx: &mut LiftContext<'_>, block: BlockId, args: &VopArgs) -> 
         VOP_SUBREV_CO_CI_U32 => (true, true, true),
         _ => return false,
     };
-    let u32_ty = IrType::Scalar(ScalarType::U32);
-    let bool_ty = IrType::Scalar(ScalarType::Bool);
     let s1 = args.src1.unwrap_or(SrcOperand::Null);
     let a = ctx.eval_src(block, args.src0, ScalarType::U32);
     let b = ctx.eval_src(block, s1, ScalarType::U32);
     let (lhs, rhs) = if reverse { (b, a) } else { (a, b) };
     let bop = if is_sub { BinaryOp::Sub } else { BinaryOp::Add };
 
-    let step1 = ctx
-        .ssa
-        .emit(block, u32_ty, IrOp::Binary { op: bop, lhs, rhs });
+    let step1 = emit_bin(ctx, block, ScalarType::U32, bop, lhs, rhs);
     let c1 = if is_sub {
-        ctx.ssa.emit(
-            block,
-            bool_ty,
-            IrOp::Compare {
-                predicate: ComparePredicate::Lt,
-                lhs,
-                rhs,
-            },
-        )
+        emit_cmp(ctx, block, ComparePredicate::Lt, lhs, rhs)
     } else {
-        ctx.ssa.emit(
-            block,
-            bool_ty,
-            IrOp::Compare {
-                predicate: ComparePredicate::Lt,
-                lhs: step1,
-                rhs: lhs,
-            },
-        )
+        emit_cmp(ctx, block, ComparePredicate::Lt, step1, lhs)
     };
 
     let (result, carry_out) = if has_carry_in {
@@ -200,45 +181,13 @@ fn lift_vop_carry(ctx: &mut LiftContext<'_>, block: BlockId, args: &VopArgs) -> 
         };
         let ci_bool = ctx.emit_lane_mask_bit(block, ci_mask);
         let ci_u32 = ctx.bool_to_u32(block, ci_bool);
-        let step2 = ctx.ssa.emit(
-            block,
-            u32_ty,
-            IrOp::Binary {
-                op: bop,
-                lhs: step1,
-                rhs: ci_u32,
-            },
-        );
+        let step2 = emit_bin(ctx, block, ScalarType::U32, bop, step1, ci_u32);
         let c2 = if is_sub {
-            ctx.ssa.emit(
-                block,
-                bool_ty,
-                IrOp::Compare {
-                    predicate: ComparePredicate::Lt,
-                    lhs: step1,
-                    rhs: ci_u32,
-                },
-            )
+            emit_cmp(ctx, block, ComparePredicate::Lt, step1, ci_u32)
         } else {
-            ctx.ssa.emit(
-                block,
-                bool_ty,
-                IrOp::Compare {
-                    predicate: ComparePredicate::Lt,
-                    lhs: step2,
-                    rhs: step1,
-                },
-            )
+            emit_cmp(ctx, block, ComparePredicate::Lt, step2, step1)
         };
-        let combined = ctx.ssa.emit(
-            block,
-            bool_ty,
-            IrOp::Binary {
-                op: BinaryOp::BitOr,
-                lhs: c1,
-                rhs: c2,
-            },
-        );
+        let combined = emit_bin(ctx, block, ScalarType::Bool, BinaryOp::BitOr, c1, c2);
         (step2, combined)
     } else {
         (step1, c1)
@@ -340,21 +289,24 @@ fn lift_vop_binary(
         BinaryOp::Shl | BinaryOp::ShrLogical | BinaryOp::ShrArith
     ) {
         let mask = ctx.ssa.emit_const(scalar, 0x1F);
-        rhs = ctx.ssa.emit(
-            block,
-            IrType::Scalar(scalar),
-            IrOp::Binary {
-                op: BinaryOp::BitAnd,
-                lhs: rhs,
-                rhs: mask,
-            },
-        );
+        rhs = emit_bin(ctx, block, scalar, BinaryOp::BitAnd, rhs, mask);
     }
-    let res = ctx.ssa.emit(
-        block,
-        IrType::Scalar(scalar),
-        IrOp::Binary { op: bop, lhs, rhs },
-    );
+    let mut res = emit_bin(ctx, block, scalar, bop, lhs, rhs);
+    if args.modifiers.clamp {
+        res = match args.op {
+            VOP_ADD_NC_U32 => {
+                let overflow = emit_cmp(ctx, block, ComparePredicate::Lt, res, lhs);
+                let max = ctx.ssa.emit_const(ScalarType::U32, u64::from(u32::MAX));
+                emit_sel(ctx, block, ScalarType::U32, overflow, max, res)
+            }
+            VOP_SUB_NC_U32 | VOP_SUBREV_NC_U32 => {
+                let underflow = emit_cmp(ctx, block, ComparePredicate::Lt, lhs, rhs);
+                let zero = ctx.ssa.emit_const(ScalarType::U32, 0);
+                emit_sel(ctx, block, ScalarType::U32, underflow, zero, res)
+            }
+            _ => res,
+        };
+    }
     let out = ctx.apply_output_mods(
         block,
         res,
@@ -365,7 +317,7 @@ fn lift_vop_binary(
     ctx.write_vgpr(block, args.vdst, out);
 }
 
-const fn classify_vop_binary(op: u16) -> Option<(ScalarType, BinaryOp, bool)> {
+pub(crate) const fn classify_vop_binary(op: u16) -> Option<(ScalarType, BinaryOp, bool)> {
     match op {
         VOP_ADD_F32 => Some((ScalarType::F32, BinaryOp::Add, false)),
         VOP_SUB_F32 => Some((ScalarType::F32, BinaryOp::Sub, false)),
@@ -400,7 +352,7 @@ const fn classify_vop_binary(op: u16) -> Option<(ScalarType, BinaryOp, bool)> {
     }
 }
 
-const fn classify_vop_unary(op: u16) -> Option<(ScalarType, UnaryOp, bool)> {
+pub(crate) const fn classify_vop_unary(op: u16) -> Option<(ScalarType, UnaryOp, bool)> {
     match op {
         VOP_RCP_F32 | VOP_RCP_IFLAG_F32 => Some((ScalarType::F32, UnaryOp::Rcp, false)),
         VOP_RSQ_F32 => Some((ScalarType::F32, UnaryOp::Rsq, false)),
@@ -476,6 +428,17 @@ pub fn lift_vop(
             opcode: u32::from(args.op),
             offset: pc,
         });
+    }
+    if let Some(lowered) = lower_sdwa_src(ctx, block, args, pc)? {
+        let mut sdwa_args = args.clone();
+        sdwa_args.modifiers.src[0] = lowered.src0_mods;
+        sdwa_args.modifiers.src[1] = lowered.src1_mods;
+        sdwa_args.modifiers.omod = lowered.omod;
+        sdwa_args.modifiers.clamp = lowered.clamp;
+        ctx.active_sdwa = Some(lowered.active);
+        let res = lift_vop_body(ctx, block, &sdwa_args, pc);
+        ctx.active_sdwa = None;
+        return res;
     }
     if let Some(lowered) = lower_dpp_src(ctx, block, args.src0, args.op, pc)? {
         let mut dpp_args = args.clone();

@@ -106,6 +106,7 @@ pub(crate) fn eval_unary(op: UnaryOp, scalar: ScalarType, v: u64) -> u64 {
         (UnaryOp::BitCount, ScalarType::U32) => u64::from(as_u32(v).count_ones()),
         (UnaryOp::Abs, ScalarType::F32) => u64::from(as_f32(v).abs().to_bits()),
         (UnaryOp::Neg, ScalarType::F32) => u64::from((-as_f32(v)).to_bits()),
+        (UnaryOp::Saturate, ScalarType::F32) => u64::from(as_f32(v).clamp(0.0, 1.0).to_bits()),
         (UnaryOp::Abs, ScalarType::F16) => v & 0x7FFF,
         (UnaryOp::Neg, ScalarType::F16) => (v ^ 0x8000) & 0xFFFF,
         (UnaryOp::Saturate, ScalarType::F16) => {
@@ -121,6 +122,7 @@ pub(crate) fn eval_binary(op: BinaryOp, scalar: ScalarType, lhs: u64, rhs: u64) 
             let (a, b) = (as_f32(lhs), as_f32(rhs));
             let res = match op {
                 BinaryOp::Add => a + b,
+                BinaryOp::Sub => a - b,
                 BinaryOp::Mul => a * b,
                 BinaryOp::Min => a.min(b),
                 BinaryOp::Max => a.max(b),
@@ -131,6 +133,8 @@ pub(crate) fn eval_binary(op: BinaryOp, scalar: ScalarType, lhs: u64, rhs: u64) 
         ScalarType::F16 => {
             let (a, b) = (f16_to_f32(as_u16(lhs)), f16_to_f32(as_u16(rhs)));
             let res = match op {
+                BinaryOp::Add => a + b,
+                BinaryOp::Sub => a - b,
                 BinaryOp::Min => a.min(b),
                 BinaryOp::Max => a.max(b),
                 BinaryOp::Mul => a * b,

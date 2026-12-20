@@ -115,9 +115,7 @@ impl ScalarBits {
                 self.set(BIT_VCC_HI);
             }
             SrcOperand::Scc => self.set(BIT_SCC),
-            SrcOperand::Sdwa(ctrl) if ctrl.src0_ctrl.is_sgpr => {
-                self.add_raw_scalar_code(ctrl.src0);
-            }
+            SrcOperand::Sdwa(ctrl) => self.add_src(ctrl.src0.to_src_operand(), width),
             _ => {}
         }
     }

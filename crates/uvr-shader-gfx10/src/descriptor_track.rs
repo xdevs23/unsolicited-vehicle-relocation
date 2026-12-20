@@ -167,14 +167,10 @@ pub(crate) const fn sop2_is_64bit(op: u8) -> bool {
     ) || (matches!(op, SOP2_OP_AND_B32..=SOP2_OP_XNOR_B64) && (op & 1) == 1)
 }
 
-fn src_reads_range(src: SrcOperand, width: u8, start: u8, end: u8) -> bool {
+const fn src_reads_range(src: SrcOperand, width: u8, start: u8, end: u8) -> bool {
     match src {
         SrcOperand::Sgpr(reg) => ranges_overlap(reg, reg.saturating_add(width), start, end),
-        SrcOperand::Sdwa(ctrl)
-            if ctrl.src0_ctrl.is_sgpr && usize::from(ctrl.src0) < GFX10_SGPR_COUNT =>
-        {
-            ranges_overlap(ctrl.src0, ctrl.src0.saturating_add(1), start, end)
-        }
+        SrcOperand::Sdwa(ctrl) => src_reads_range(ctrl.src0.to_src_operand(), width, start, end),
         _ => false,
     }
 }

@@ -40,6 +40,7 @@ mod lift_image_sample;
 mod lift_lanes;
 mod lift_mem;
 mod lift_scalar;
+mod lift_sdwa;
 mod lift_sop1_wrexec;
 mod lift_sop2;
 mod lift_sopk;
@@ -51,6 +52,7 @@ mod lift_vop3p;
 mod lift_vop_ext;
 mod opcodes;
 mod operand;
+mod operand_sdwa;
 mod program_scan;
 mod root_user_data;
 mod root_user_data_sampler;
@@ -125,6 +127,8 @@ mod tests_sampler_heap;
 mod tests_sampler_heap_edge;
 #[cfg(test)]
 mod tests_saveexec_aliasing;
+#[cfg(test)]
+mod tests_sdwa;
 #[cfg(test)]
 mod tests_shaders;
 #[cfg(test)]

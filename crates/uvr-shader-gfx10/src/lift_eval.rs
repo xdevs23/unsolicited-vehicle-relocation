@@ -207,6 +207,16 @@ impl LiftContext<'_> {
         if is_64bit_scalar(expected) {
             return self.eval_src_64(block, src, expected);
         }
+        if let Some(sdwa) = self.active_sdwa {
+            if matches!(src, SrcOperand::Sdwa(_)) {
+                return self.ensure_scalar(block, sdwa.src0_raw_u32, expected);
+            }
+            if let Some((s1_op, raw1)) = sdwa.src1
+                && src == s1_op
+            {
+                return self.ensure_scalar(block, raw1, expected);
+            }
+        }
         let raw = match src {
             SrcOperand::Sgpr(reg) => self.ssa.read_reg(RegKey::Sgpr(reg), block),
             SrcOperand::Vgpr(reg) => self.ssa.read_reg(RegKey::Vgpr(reg), block),
@@ -228,7 +238,7 @@ impl LiftContext<'_> {
                 let cond = self.eval_mask_is_zero(block, true);
                 self.bool_to_u32(block, cond)
             }
-            SrcOperand::Null | SrcOperand::LdsDirect => {
+            SrcOperand::Null | SrcOperand::LdsDirect | SrcOperand::Sdwa(_) => {
                 return self.ssa.emit_const(expected, 0);
             }
             SrcOperand::InlineInt(val) => {
@@ -245,8 +255,11 @@ impl LiftContext<'_> {
             SrcOperand::Literal(bits) => {
                 return self.ssa.emit_const(expected, u64::from(bits));
             }
-            SrcOperand::Sdwa(_) | SrcOperand::Dpp16(_) | SrcOperand::Dpp8(_) => {
-                return self.eval_ext_src(block, src, expected);
+            SrcOperand::Dpp16(_) | SrcOperand::Dpp8(_) => {
+                return match self.active_dpp {
+                    Some(dpp) => self.ensure_scalar(block, dpp.src0_raw_u32, expected),
+                    None => self.ssa.emit_const(expected, 0),
+                };
             }
         };
         self.ensure_scalar(block, raw, expected)
@@ -287,29 +300,6 @@ impl LiftContext<'_> {
             _ => return self.ssa.emit_const(expected, 0),
         };
         self.ensure_scalar(block, raw_u64, expected)
-    }
-
-    fn eval_ext_src(&mut self, block: BlockId, src: SrcOperand, expected: ScalarType) -> ValueId {
-        match src {
-            SrcOperand::Sdwa(ctrl) => {
-                let key = if ctrl.src0_ctrl.is_sgpr {
-                    RegKey::Sgpr(ctrl.src0)
-                } else {
-                    RegKey::Vgpr(ctrl.src0)
-                };
-                let val = self.ssa.read_reg(key, block);
-                let typed = self.ensure_scalar(block, val, expected);
-                self.apply_src_mods(block, typed, expected, ctrl.src0_ctrl.mods)
-            }
-            SrcOperand::Dpp16(_) | SrcOperand::Dpp8(_) => {
-                if let Some(dpp) = self.active_dpp {
-                    self.ensure_scalar(block, dpp.src0_raw_u32, expected)
-                } else {
-                    self.ssa.emit_const(expected, 0)
-                }
-            }
-            _ => self.ssa.emit_const(expected, 0),
-        }
     }
 
     pub fn bool_to_u32(&mut self, block: BlockId, cond: ValueId) -> ValueId {
@@ -399,7 +389,7 @@ impl LiftContext<'_> {
                 },
             );
         }
-        if clamp {
+        if clamp && matches!(scalar, ScalarType::F16 | ScalarType::F32 | ScalarType::F64) {
             val = self.ssa.emit(
                 block,
                 IrType::Scalar(scalar),

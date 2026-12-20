@@ -2,12 +2,12 @@
 
 use std::collections::BTreeMap;
 
-use uvr_shader_core::{
-    BinaryOp, BuiltInKind, ComparePredicate, IrInst, IrModule, IrOp, IrType, ScalarType,
-    SubgroupOp, UnaryOp, ValueId,
-};
+use uvr_shader_core::{BuiltInKind, IrInst, IrModule, IrOp, IrType, SubgroupOp, ValueId};
 
-use crate::tests_ir_eval::{as_f32, as_u32};
+use crate::tests_ir_eval::as_u32;
+use crate::tests_ir_eval_ops::{
+    eval_binary, eval_bitfield_extract, eval_compare, eval_convert, eval_unary, scalar_of,
+};
 
 #[derive(Clone)]
 enum LaneVal {
@@ -22,66 +22,6 @@ impl LaneVal {
             Self::Vec3(_) => panic!("expected scalar per-lane value"),
         }
     }
-}
-
-fn scalar_of(ty: IrType) -> ScalarType {
-    match ty {
-        IrType::Scalar(sc) | IrType::Vector { scalar: sc, .. } => sc,
-        IrType::Void => panic!("void has no scalar type"),
-    }
-}
-
-fn eval_wave_bin(op: BinaryOp, sc: ScalarType, a: u64, b: u64) -> u64 {
-    match sc {
-        ScalarType::F32 => {
-            let (fa, fb) = (as_f32(a), as_f32(b));
-            let res = match op {
-                BinaryOp::Add => fa + fb,
-                BinaryOp::Sub => fa - fb,
-                BinaryOp::Mul => fa * fb,
-                other => panic!("unexpected f32 op {other:?}"),
-            };
-            u64::from(res.to_bits())
-        }
-        ScalarType::Bool => u64::from(match op {
-            BinaryOp::BitAnd => a != 0 && b != 0,
-            BinaryOp::BitOr => a != 0 || b != 0,
-            other => panic!("unexpected bool op {other:?}"),
-        }),
-        ScalarType::U32 | ScalarType::I32 => {
-            let (ua, ub) = (as_u32(a), as_u32(b));
-            u64::from(match op {
-                BinaryOp::Add => ua.wrapping_add(ub),
-                BinaryOp::Sub => ua.wrapping_sub(ub),
-                BinaryOp::BitAnd => ua & ub,
-                BinaryOp::BitOr => ua | ub,
-                BinaryOp::BitXor => ua ^ ub,
-                BinaryOp::Shl => ua.wrapping_shl(ub),
-                BinaryOp::ShrLogical => ua.wrapping_shr(ub),
-                other => panic!("unexpected u32 op {other:?}"),
-            })
-        }
-        ScalarType::U64 => match op {
-            BinaryOp::BitAnd => a & b,
-            BinaryOp::BitOr => a | b,
-            BinaryOp::Shl => a.checked_shl(as_u32(b)).unwrap_or(0),
-            BinaryOp::ShrLogical => a.checked_shr(as_u32(b)).unwrap_or(0),
-            other => panic!("unexpected u64 op {other:?}"),
-        },
-        other => panic!("unexpected binary scalar {other:?}"),
-    }
-}
-
-fn eval_wave_cmp(predicate: ComparePredicate, sc: ScalarType, a: u64, b: u64) -> u64 {
-    let matched = match (sc, predicate) {
-        (ScalarType::U32, ComparePredicate::Eq) => as_u32(a) == as_u32(b),
-        (ScalarType::U32, ComparePredicate::Ne) => as_u32(a) != as_u32(b),
-        (ScalarType::U32, ComparePredicate::Lt) => as_u32(a) < as_u32(b),
-        (ScalarType::U32, ComparePredicate::Ge) => as_u32(a) >= as_u32(b),
-        (ScalarType::U64, ComparePredicate::Ne) => a != b,
-        other => panic!("unexpected cmp {other:?}"),
-    };
-    u64::from(matched)
 }
 
 fn eval_wave_subgroup(
@@ -124,6 +64,33 @@ fn eval_wave_subgroup(
     }
 }
 
+fn eval_wave_bfe(
+    value: ValueId,
+    offset: ValueId,
+    count: ValueId,
+    signed: bool,
+    lanes: usize,
+    vals: &BTreeMap<ValueId, (IrType, LaneVal)>,
+) -> LaneVal {
+    let (v, o, c) = (
+        vals[&value].1.lanes(),
+        vals[&offset].1.lanes(),
+        vals[&count].1.lanes(),
+    );
+    LaneVal::Scalar(
+        (0..lanes)
+            .map(|i| {
+                u64::from(eval_bitfield_extract(
+                    as_u32(v[i]),
+                    as_u32(o[i]),
+                    as_u32(c[i]),
+                    signed,
+                ))
+            })
+            .collect(),
+    )
+}
+
 fn eval_wave_inst(
     inst: &IrInst,
     lanes: usize,
@@ -135,15 +102,13 @@ fn eval_wave_inst(
         IrOp::Const { bits } => LaneVal::Scalar(vec![bits; lanes]),
         IrOp::Bitcast { value } => vals[&value].1.clone(),
         IrOp::Convert { value } => {
+            let (src_ty, ref src_val) = vals[&value];
+            let src = scalar_of(src_ty);
             let dst = scalar_of(inst.result_type);
-            let mapped = vals[&value]
-                .1
+            let mapped = src_val
                 .lanes()
                 .iter()
-                .map(|&v| match dst {
-                    ScalarType::U64 | ScalarType::U32 => u64::from(as_u32(v)),
-                    other => panic!("unexpected convert to {other:?}"),
-                })
+                .map(|&v| eval_convert(src, dst, v))
                 .collect();
             LaneVal::Scalar(mapped)
         }
@@ -153,11 +118,7 @@ fn eval_wave_inst(
                 .1
                 .lanes()
                 .iter()
-                .map(|&v| match (op, sc) {
-                    (UnaryOp::Abs, ScalarType::F32) => u64::from(as_f32(v).abs().to_bits()),
-                    (UnaryOp::Neg, ScalarType::F32) => u64::from((-as_f32(v)).to_bits()),
-                    other => panic!("unexpected unary {other:?}"),
-                })
+                .map(|&v| eval_unary(op, sc, v))
                 .collect();
             LaneVal::Scalar(mapped)
         }
@@ -166,7 +127,7 @@ fn eval_wave_inst(
             let (l, r) = (vals[&lhs].1.lanes(), vals[&rhs].1.lanes());
             LaneVal::Scalar(
                 (0..lanes)
-                    .map(|i| eval_wave_bin(op, sc, l[i], r[i]))
+                    .map(|i| eval_binary(op, sc, l[i], r[i]))
                     .collect(),
             )
         }
@@ -180,10 +141,16 @@ fn eval_wave_inst(
             let sc = scalar_of(lt);
             LaneVal::Scalar(
                 (0..lanes)
-                    .map(|i| eval_wave_cmp(predicate, sc, l[i], r[i]))
+                    .map(|i| eval_compare(predicate, sc, l[i], r[i]))
                     .collect(),
             )
         }
+        IrOp::BitFieldExtract {
+            value,
+            offset,
+            count,
+            signed,
+        } => eval_wave_bfe(value, offset, count, signed, lanes, vals),
         IrOp::Select {
             cond,
             if_true,
