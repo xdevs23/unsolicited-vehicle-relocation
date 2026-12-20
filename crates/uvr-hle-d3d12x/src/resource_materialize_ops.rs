@@ -6,12 +6,11 @@ use crate::resource_image_upgrade::resource_needs_image_upgrade;
 use crate::resource_materialize::{ensure_resource_backing_gpu, mark_resource_attachment_usage};
 use crate::state::{
     BoundIndexBuffer, BufferSource, CbvSrvUavDescriptor, D3D12XInner, ObjectTables, RecordedCmdOp,
-    RootBindingView, RootViewSource, TableScanLimit,
+    RootBindingView, RootViewSource,
 };
 
 fn collect_root_binding_resources(
     tables: &ObjectTables,
-    dev_handle: u64,
     bindings: RootBindingView<'_>,
     live_guest_mem: bool,
     desc_cache: &mut DescriptorTableCache,
@@ -22,30 +21,15 @@ fn collect_root_binding_resources(
             out.push(handle);
         }
     }
-    let slot_limit = match tables.effective_table_slot_limit(
-        dev_handle,
-        bindings.pipeline_digest,
-        bindings.variant,
-    ) {
-        TableScanLimit::Skip => return,
-        TableScanLimit::Bounded(n) => Some(n),
-        TableScanLimit::Unbounded => None,
-    };
-    for &(_, base_gpu_handle) in bindings.root_tables {
-        let descriptors =
-            desc_cache.get_or_scan(tables, base_gpu_handle, live_guest_mem, slot_limit);
-        for &(_, desc) in descriptors.as_ref() {
-            match desc {
-                CbvSrvUavDescriptor::Buffer {
-                    resource_handle, ..
-                }
-                | CbvSrvUavDescriptor::Image {
-                    resource_handle, ..
-                } => out.push(resource_handle),
-                CbvSrvUavDescriptor::RawUmaBuffer { .. } => {}
-            }
+    desc_cache.visit_resource_tables(tables, bindings, live_guest_mem, |desc| match desc {
+        CbvSrvUavDescriptor::Buffer {
+            resource_handle, ..
         }
-    }
+        | CbvSrvUavDescriptor::Image {
+            resource_handle, ..
+        } => out.push(resource_handle),
+        CbvSrvUavDescriptor::RawUmaBuffer { .. } => {}
+    });
 }
 
 fn collect_unmaterialized_ops_resources(
@@ -113,7 +97,6 @@ fn collect_unmaterialized_ops_resources(
                 }
                 collect_root_binding_resources(
                     tables,
-                    dev_handle,
                     state.root_bindings(),
                     live_guest_mem,
                     &mut desc_cache,
@@ -123,7 +106,6 @@ fn collect_unmaterialized_ops_resources(
             RecordedCmdOp::Dispatch(state) => {
                 collect_root_binding_resources(
                     tables,
-                    dev_handle,
                     state.root_bindings(),
                     live_guest_mem,
                     &mut desc_cache,

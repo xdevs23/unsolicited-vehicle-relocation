@@ -10,7 +10,9 @@ use uvr_gfx_core::{
 use crate::descriptor_table_cache::DescriptorTableCache;
 use crate::queue_ops_copy::translate_copy_op;
 use crate::queue_ops_draw::{DrawTranslateCtx, emit_dispatch_ops, emit_draw_ops};
-use crate::state::{CbvSrvUavDescriptor, ObjectTables, RecordedCmdOp, RecordedDrawState};
+use crate::state::{
+    CbvSrvUavDescriptor, ObjectTables, RecordedCmdOp, RecordedDrawState, RootBindingView,
+};
 use crate::uma_mirror::UmaStagingView;
 
 pub(crate) struct TranslatedOps {
@@ -97,30 +99,24 @@ fn translate_clear_or_barrier_op(
 fn collect_uav_image_writes(
     tables: &ObjectTables,
     desc_cache: &mut DescriptorTableCache,
-    root_tables: &[(u32, u64)],
+    bindings: RootBindingView<'_>,
     live_guest_mem: bool,
-    slot_limit: Option<u32>,
     written: &mut WrittenResources,
 ) {
-    for &(_, base_gpu_handle) in root_tables {
-        let descriptors =
-            desc_cache.get_or_scan(tables, base_gpu_handle, live_guest_mem, slot_limit);
-        for &(_, desc) in descriptors.as_ref() {
-            if let CbvSrvUavDescriptor::Image {
-                resource_handle,
-                is_uav: true,
-                ..
-            } = desc
-            {
-                push_written_resource_image(tables, resource_handle, written);
-            }
+    desc_cache.visit_resource_tables(tables, bindings, live_guest_mem, |desc| {
+        if let CbvSrvUavDescriptor::Image {
+            resource_handle,
+            is_uav: true,
+            ..
+        } = desc
+        {
+            push_written_resource_image(tables, resource_handle, written);
         }
-    }
+    });
 }
 
 fn collect_draw_written_resources(
     tables: &ObjectTables,
-    dev_handle: u64,
     desc_cache: &mut DescriptorTableCache,
     state: &RecordedDrawState,
     live_guest_mem: bool,
@@ -132,14 +128,11 @@ fn collect_draw_written_resources(
     if let Some(dsv_h) = state.dsv_resource {
         push_written_resource_image(tables, dsv_h, written);
     }
-    let slot_limit =
-        tables.resolved_pipeline_slot_limit(dev_handle, state.pipeline_digest, &state.variant);
     collect_uav_image_writes(
         tables,
         desc_cache,
-        &state.root_tables,
+        state.root_bindings(),
         live_guest_mem,
-        slot_limit,
         written,
     );
 }
@@ -216,7 +209,6 @@ pub(crate) fn translate_recorded_ops(
             ) {
                 collect_draw_written_resources(
                     tables,
-                    dev_handle,
                     desc_cache,
                     state,
                     live_guest_mem,
@@ -230,17 +222,11 @@ pub(crate) fn translate_recorded_ops(
             RecordedCmdOp::Dispatch(state) => {
                 let ctx = DrawTranslateCtx::new(tables, dev_handle, uma_staging, live_guest_mem);
                 if emit_dispatch_ops(ctx, desc_cache, state, &mut gpu_ops) {
-                    let slot_limit = tables.resolved_pipeline_slot_limit(
-                        dev_handle,
-                        state.pipeline_digest,
-                        &state.variant,
-                    );
                     collect_uav_image_writes(
                         tables,
                         desc_cache,
-                        &state.root_tables,
+                        state.root_bindings(),
                         live_guest_mem,
-                        slot_limit,
                         &mut written,
                     );
                 }

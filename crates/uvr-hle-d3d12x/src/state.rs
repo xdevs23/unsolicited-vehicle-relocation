@@ -25,7 +25,7 @@ pub use crate::state_aux::{
     BlobState, BufferSyncState, CommandSignatureState, DeferredFenceSignal, DescriptorHeapState,
     DeserializerState, FenceState, PendingFenceSignal, PipelineState, QueryHeapState,
     ResourceBackingFlags, RootSignatureState, TableScanLimit, VersionedDeserializerState,
-    alloc_guest_arena,
+    alloc_guest_arena, resource_table_scan_limit, table_scan_limit,
 };
 pub use crate::state_inner::D3D12XInner;
 pub use crate::state_ops::{

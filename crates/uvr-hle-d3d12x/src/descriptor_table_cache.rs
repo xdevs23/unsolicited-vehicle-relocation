@@ -8,7 +8,9 @@ use crate::abi::{
     descriptor_increment_size,
 };
 use crate::descriptor_mem::{DescriptorSlotState, read_heap_slot_descriptor};
-use crate::state::{CbvSrvUavDescriptor, DescriptorHeapState, ObjectTables};
+use crate::state::{
+    CbvSrvUavDescriptor, DescriptorHeapState, ObjectTables, RootBindingView, TableScanLimit,
+};
 
 type TableCacheKey = (u64, Option<u32>);
 type CachedTableEntries = Arc<[(u32, CbvSrvUavDescriptor)]>;
@@ -197,6 +199,65 @@ impl DescriptorTableCache {
             }
         }
         entries
+    }
+
+    pub(crate) fn scan_with_limit(
+        &mut self,
+        tables: &ObjectTables,
+        base_gpu_handle: u64,
+        live_guest_mem: bool,
+        limit: TableScanLimit,
+    ) -> Option<CachedTableEntries> {
+        let slot_limit = match limit {
+            TableScanLimit::Skip => return None,
+            TableScanLimit::Bounded(n) => Some(n),
+            TableScanLimit::Unbounded => None,
+        };
+        Some(self.get_or_scan(tables, base_gpu_handle, live_guest_mem, slot_limit))
+    }
+
+    pub(crate) fn try_visit_resource_tables<E>(
+        &mut self,
+        tables: &ObjectTables,
+        bindings: RootBindingView<'_>,
+        live_guest_mem: bool,
+        mut visit: impl FnMut(CbvSrvUavDescriptor) -> Result<(), E>,
+    ) -> Result<(), E> {
+        let Some(plan) = tables.resource_table_scan_plan(self.dev_handle, bindings) else {
+            return Ok(());
+        };
+        for &(param_idx, base_gpu_handle) in bindings.root_tables {
+            let Some(descriptors) = self.scan_with_limit(
+                tables,
+                base_gpu_handle,
+                live_guest_mem,
+                plan.limit_for_param(param_idx),
+            ) else {
+                continue;
+            };
+            for &(_, desc) in descriptors.as_ref() {
+                visit(desc)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn visit_resource_tables(
+        &mut self,
+        tables: &ObjectTables,
+        bindings: RootBindingView<'_>,
+        live_guest_mem: bool,
+        mut visit: impl FnMut(CbvSrvUavDescriptor),
+    ) {
+        let Ok(()) = self.try_visit_resource_tables::<std::convert::Infallible>(
+            tables,
+            bindings,
+            live_guest_mem,
+            |desc| {
+                visit(desc);
+                Ok(())
+            },
+        );
     }
 
     pub(crate) fn get_or_scan(

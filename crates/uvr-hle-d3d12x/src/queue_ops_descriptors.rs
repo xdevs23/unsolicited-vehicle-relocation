@@ -13,6 +13,7 @@ use crate::descriptor_table_cache::DescriptorTableCache;
 use crate::queue_ops_draw::DrawTranslateCtx;
 use crate::state::{
     BoundRootView, CbvSrvUavDescriptor, DescriptorHeapState, ObjectTables, RootViewSource,
+    resource_table_scan_limit, table_scan_limit,
 };
 use crate::uma_mirror::UmaStagingView;
 
@@ -329,22 +330,6 @@ fn append_resource_table_entries(
     }
 }
 
-fn table_scan_limit(
-    layout: &RootArgumentLayout,
-    param_idx: u32,
-    table_limits: Option<&[(u32, u32)]>,
-) -> Option<u32> {
-    if let Some(limits) = table_limits {
-        return Some(
-            limits
-                .iter()
-                .find_map(|&(param, count)| (param == param_idx).then_some(count))
-                .unwrap_or(0),
-        );
-    }
-    layout.table_slot_count(param_idx).flatten()
-}
-
 fn append_root_tables(
     ctx: DrawTranslateCtx<'_>,
     desc_cache: &mut DescriptorTableCache,
@@ -355,65 +340,58 @@ fn append_root_tables(
     let mut has_explicit_sampler_table = false;
     let mut max_table_sampler_slots = 0u32;
     for &(param_idx, base_gpu_handle) in inputs.root_tables {
-        if let Some(layout) = root_layout {
-            match layout.table_is_sampler(param_idx) {
-                Some(false) => {
-                    let limit = table_scan_limit(layout, param_idx, inputs.table_slot_limits);
-                    if limit == Some(0) {
-                        continue;
-                    }
-                    let descriptors = desc_cache.get_or_scan(
-                        ctx.tables,
-                        base_gpu_handle,
-                        ctx.live_guest_mem,
-                        limit,
-                    );
-                    append_resource_table_entries(
-                        ctx,
-                        descriptors.as_ref(),
-                        Some((layout, param_idx)),
-                        out,
-                    );
-                }
-                Some(true) => {
-                    let limit =
-                        table_scan_limit(layout, param_idx, inputs.sampler_table_slot_limits);
-                    if let Some(visited) = append_table_samplers(
-                        ctx,
-                        desc_cache,
-                        base_gpu_handle,
-                        limit,
-                        Some((layout, param_idx)),
-                        out,
-                    ) {
-                        has_explicit_sampler_table = true;
-                        max_table_sampler_slots = max_table_sampler_slots.max(visited);
-                    }
-                }
-                None => {}
-            }
-        } else {
-            let descriptors = desc_cache.get_or_scan(
-                ctx.tables,
-                base_gpu_handle,
-                ctx.live_guest_mem,
-                inputs.resource_slot_limit,
-            );
-            if !descriptors.is_empty() {
-                append_resource_table_entries(ctx, descriptors.as_ref(), None, out);
-                continue;
-            }
+        if let Some(layout) = root_layout
+            && layout.table_is_sampler(param_idx) == Some(true)
+        {
+            let limit = table_scan_limit(layout, param_idx, inputs.sampler_table_slot_limits);
             if let Some(visited) = append_table_samplers(
                 ctx,
                 desc_cache,
                 base_gpu_handle,
-                inputs.sampler_slot_limit,
-                None,
+                limit,
+                Some((layout, param_idx)),
                 out,
             ) {
                 has_explicit_sampler_table = true;
                 max_table_sampler_slots = max_table_sampler_slots.max(visited);
             }
+            continue;
+        }
+        let scan_limit = resource_table_scan_limit(
+            root_layout,
+            param_idx,
+            inputs.table_slot_limits,
+            inputs.resource_slot_limit,
+        );
+        let descriptors =
+            desc_cache.scan_with_limit(ctx.tables, base_gpu_handle, ctx.live_guest_mem, scan_limit);
+        if let Some(layout) = root_layout {
+            if let Some(descriptors) = descriptors {
+                append_resource_table_entries(
+                    ctx,
+                    descriptors.as_ref(),
+                    Some((layout, param_idx)),
+                    out,
+                );
+            }
+            continue;
+        }
+        if let Some(descriptors) = descriptors
+            && !descriptors.is_empty()
+        {
+            append_resource_table_entries(ctx, descriptors.as_ref(), None, out);
+            continue;
+        }
+        if let Some(visited) = append_table_samplers(
+            ctx,
+            desc_cache,
+            base_gpu_handle,
+            inputs.sampler_slot_limit,
+            None,
+            out,
+        ) {
+            has_explicit_sampler_table = true;
+            max_table_sampler_slots = max_table_sampler_slots.max(visited);
         }
     }
     (has_explicit_sampler_table, max_table_sampler_slots)
@@ -424,12 +402,9 @@ pub(crate) fn build_descriptor_writes(
     desc_cache: &mut DescriptorTableCache,
     inputs: &DescriptorWriteInputs<'_>,
 ) -> Vec<DescriptorBindingWrite> {
-    let root_layout = inputs.pso_root_layout.or_else(|| {
-        inputs
-            .root_signature
-            .and_then(|h| ctx.tables.root_signatures.get(&h))
-            .map(|rs| &rs.root_argument_layout)
-    });
+    let root_layout = ctx
+        .tables
+        .resolve_root_argument_layout(inputs.root_signature, inputs.pso_root_layout);
     let mut out = WriteCollector::with_capacity(
         inputs.inline_samplers.len() + inputs.root_views.len() + inputs.root_tables.len(),
     );

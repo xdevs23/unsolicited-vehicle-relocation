@@ -6,8 +6,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use uvr_gfx_core::{
-    ContentDigest, DrawVariantKey, GraphicsDevice, PipelineStateDescriptor, RootArgumentLayout,
-    SamplerDesc, SamplerHeapSetHandle, SubmissionTicket,
+    ContentDigest, GraphicsDevice, PipelineStateDescriptor, RootArgumentLayout, SamplerDesc,
+    SamplerHeapSetHandle, SubmissionTicket,
 };
 use uvr_guest_mem::GuestBuffer;
 
@@ -15,7 +15,7 @@ use crate::abi::{D3D12DescriptorHeapDesc, D3D12QueryHeapDesc};
 use crate::error::D3D12XError;
 use crate::rootsig::RootSignatureModel;
 use crate::rootsig_arena::build_guest_desc_arena;
-use crate::state::{ObjectMeta, ObjectTables};
+use crate::state::{ObjectMeta, ObjectTables, RootBindingView};
 
 pub struct PendingFenceSignal {
     pub value: u64,
@@ -206,48 +206,101 @@ pub enum TableScanLimit {
     Unbounded,
 }
 
+#[must_use]
+pub fn table_scan_limit(
+    layout: &RootArgumentLayout,
+    param_idx: u32,
+    table_limits: Option<&[(u32, u32)]>,
+) -> Option<u32> {
+    if let Some(limits) = table_limits {
+        return Some(
+            limits
+                .iter()
+                .find_map(|&(param, count)| (param == param_idx).then_some(count))
+                .unwrap_or(0),
+        );
+    }
+    layout.table_slot_count(param_idx).flatten()
+}
+
+#[must_use]
+pub fn resource_table_scan_limit(
+    root_layout: Option<&RootArgumentLayout>,
+    param_idx: u32,
+    table_limits: Option<&[(u32, u32)]>,
+    legacy_slot_limit: Option<u32>,
+) -> TableScanLimit {
+    let limit = if let Some(layout) = root_layout {
+        if layout.table_is_sampler(param_idx) != Some(false) {
+            return TableScanLimit::Skip;
+        }
+        table_scan_limit(layout, param_idx, table_limits)
+    } else {
+        legacy_slot_limit
+    };
+    match limit {
+        Some(0) => TableScanLimit::Skip,
+        Some(n) => TableScanLimit::Bounded(n),
+        None => TableScanLimit::Unbounded,
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct ResourceTableScanPlan<'a> {
+    root_layout: Option<&'a RootArgumentLayout>,
+    table_slot_limits: Option<&'a [(u32, u32)]>,
+    legacy_slot_limit: Option<u32>,
+}
+
+impl ResourceTableScanPlan<'_> {
+    #[must_use]
+    pub fn limit_for_param(self, param_idx: u32) -> TableScanLimit {
+        resource_table_scan_limit(
+            self.root_layout,
+            param_idx,
+            self.table_slot_limits,
+            self.legacy_slot_limit,
+        )
+    }
+}
+
 impl ObjectTables {
     #[must_use]
-    pub fn is_pipeline_resolved(
-        &self,
-        device_handle: u64,
-        pipeline_digest: ContentDigest,
-        variant: &DrawVariantKey,
-    ) -> bool {
-        self.devices.get(&device_handle).is_some_and(|dev| {
-            dev.resolved_pipelines
-                .contains_key(&(pipeline_digest, variant.clone()))
+    pub fn resolve_root_argument_layout<'a>(
+        &'a self,
+        root_signature: Option<u64>,
+        pso_root_layout: Option<&'a RootArgumentLayout>,
+    ) -> Option<&'a RootArgumentLayout> {
+        pso_root_layout.or_else(|| {
+            root_signature
+                .and_then(|h| self.root_signatures.get(&h))
+                .map(|rs| &rs.root_argument_layout)
         })
     }
 
     #[must_use]
-    pub fn effective_table_slot_limit(
-        &self,
+    pub fn resource_table_scan_plan<'a>(
+        &'a self,
         device_handle: u64,
-        pipeline_digest: ContentDigest,
-        variant: &DrawVariantKey,
-    ) -> TableScanLimit {
-        if !self.is_pipeline_resolved(device_handle, pipeline_digest, variant) {
-            return TableScanLimit::Skip;
-        }
-        match self.resolved_pipeline_slot_limit(device_handle, pipeline_digest, variant) {
-            Some(limit) => TableScanLimit::Bounded(limit),
-            None => TableScanLimit::Unbounded,
-        }
-    }
-
-    #[must_use]
-    pub fn resolved_pipeline_slot_limit(
-        &self,
-        device_handle: u64,
-        pipeline_digest: ContentDigest,
-        variant: &DrawVariantKey,
-    ) -> Option<u32> {
+        bindings: RootBindingView<'a>,
+    ) -> Option<ResourceTableScanPlan<'a>> {
         let dev = self.devices.get(&device_handle)?;
         let pipeline = dev
             .resolved_pipelines
-            .get(&(pipeline_digest, variant.clone()))
+            .get(&(bindings.pipeline_digest, bindings.variant.clone()))
             .copied()?;
-        dev.pipeline_descriptor_slots.get(&pipeline).copied()
+        Some(ResourceTableScanPlan {
+            root_layout: self
+                .resolve_root_argument_layout(bindings.root_signature, bindings.pso_root_layout),
+            table_slot_limits: dev
+                .pipeline_table_slot_limits
+                .get(&pipeline)
+                .map(Vec::as_slice),
+            legacy_slot_limit: dev.pipeline_descriptor_slots.get(&pipeline).copied(),
+        })
     }
 }
+
+#[cfg(test)]
+#[path = "tests_per_param_table_scan.rs"]
+mod tests;

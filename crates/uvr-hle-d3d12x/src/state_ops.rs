@@ -137,6 +137,8 @@ pub struct RootBindingView<'a> {
     pub variant: &'a DrawVariantKey,
     pub root_views: &'a [BoundRootView],
     pub root_tables: &'a [(u32, u64)],
+    pub root_signature: Option<u64>,
+    pub pso_root_layout: Option<&'a RootArgumentLayout>,
 }
 
 impl RecordedDrawState {
@@ -147,6 +149,8 @@ impl RecordedDrawState {
             variant: &self.variant,
             root_views: &self.root_views,
             root_tables: &self.root_tables,
+            root_signature: self.root_signature,
+            pso_root_layout: self.pso_descriptor.root_argument_layout.as_ref(),
         }
     }
 }
@@ -159,6 +163,8 @@ impl RecordedDispatchState {
             variant: &self.variant,
             root_views: &self.root_views,
             root_tables: &self.root_tables,
+            root_signature: self.root_signature,
+            pso_root_layout: self.pso_root_layout.as_ref(),
         }
     }
 }

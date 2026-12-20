@@ -11,7 +11,7 @@ use crate::error::D3D12XError;
 use crate::rectlist::expand_rectlist_vertices;
 use crate::state::{
     BoundIndexBuffer, BufferSource, CbvSrvUavDescriptor, D3D12XInner, ObjectTables, RecordedCmdOp,
-    RootBindingView, RootViewSource, TableScanLimit,
+    RootBindingView, RootViewSource,
 };
 use crate::uma_image_sync::{
     ImageDigestCommit, PendingImageUpload, UmaImageCandidate, pack_uma_image_candidates,
@@ -95,7 +95,6 @@ pub(crate) struct UmaStagingSnapshot {
 
 fn collect_table_raw_uma_slices(
     tables: &ObjectTables,
-    dev_handle: u64,
     bindings: RootBindingView<'_>,
     live_guest_mem: bool,
     desc_cache: &mut DescriptorTableCache,
@@ -109,32 +108,18 @@ fn collect_table_raw_uma_slices(
             root_view_vas.extend([gpu_va]);
         }
     }
-    let slot_limit = match tables.effective_table_slot_limit(
-        dev_handle,
-        bindings.pipeline_digest,
-        bindings.variant,
-    ) {
-        TableScanLimit::Skip => return,
-        TableScanLimit::Bounded(n) => Some(n),
-        TableScanLimit::Unbounded => None,
-    };
-    for &(_, base_gpu_handle) in bindings.root_tables {
-        let descriptors =
-            desc_cache.get_or_scan(tables, base_gpu_handle, live_guest_mem, slot_limit);
-        for &(_, desc) in descriptors.as_ref() {
-            if let CbvSrvUavDescriptor::RawUmaBuffer { gpu_va, size } = desc
-                && gpu_va != 0
-                && size > 0
-            {
-                slices.extend([(gpu_va, size)]);
-            }
+    desc_cache.visit_resource_tables(tables, bindings, live_guest_mem, |desc| {
+        if let CbvSrvUavDescriptor::RawUmaBuffer { gpu_va, size } = desc
+            && gpu_va != 0
+            && size > 0
+        {
+            slices.extend([(gpu_va, size)]);
         }
-    }
+    });
 }
 
 fn collect_raw_uma_slices(
     tables: &ObjectTables,
-    dev_handle: u64,
     recorded_ops: &[RecordedCmdOp],
     live_guest_mem: bool,
     desc_cache: &mut DescriptorTableCache,
@@ -163,7 +148,6 @@ fn collect_raw_uma_slices(
                 }
                 collect_table_raw_uma_slices(
                     tables,
-                    dev_handle,
                     state.root_bindings(),
                     live_guest_mem,
                     desc_cache,
@@ -174,7 +158,6 @@ fn collect_raw_uma_slices(
             RecordedCmdOp::Dispatch(state) => {
                 collect_table_raw_uma_slices(
                     tables,
-                    dev_handle,
                     state.root_bindings(),
                     live_guest_mem,
                     desc_cache,
@@ -341,7 +324,7 @@ pub(crate) fn snapshot_uma_staging(
         .filter(|a| a.is_power_of_two())
         .map_or(MIN_UMA_SLICE_ALIGN, |a| a.max(MIN_UMA_SLICE_ALIGN));
     let (raw_slices, root_view_vas) =
-        collect_raw_uma_slices(tables, dev_handle, recorded_ops, live_guest_mem, desc_cache);
+        collect_raw_uma_slices(tables, recorded_ops, live_guest_mem, desc_cache);
     let rectlist_candidates = snapshot_rectlist_draws(tables, recorded_ops, live_guest_mem);
     let image_candidates = snapshot_uma_image_candidates(
         tables,

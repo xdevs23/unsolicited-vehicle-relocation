@@ -16,7 +16,7 @@ use crate::descriptor_table_cache::DescriptorTableCache;
 use crate::error::D3D12XError;
 use crate::state::{
     BoundIndexBuffer, BufferSource, CbvSrvUavDescriptor, ObjectTables, RecordedBufferImageCopy,
-    RecordedCmdOp, RootBindingView, RootViewSource, TableScanLimit,
+    RecordedCmdOp, RootBindingView, RootViewSource,
 };
 
 const D3D12_MAX_ROOT_CBV_BYTES: u64 = 4096 * 16;
@@ -47,7 +47,6 @@ struct FlushCollector<'a> {
     tables: &'a ObjectTables,
     dev_handle: u64,
     live_guest_mem: bool,
-    desc_cache: &'a mut DescriptorTableCache,
     by_buffer: HashMap<BufferHandle, usize>,
     pending: Vec<PendingBufferSync>,
 }
@@ -106,41 +105,28 @@ impl FlushCollector<'_> {
         Ok(())
     }
 
-    fn push_root_bindings(&mut self, bindings: RootBindingView<'_>) -> Result<(), D3D12XError> {
+    fn push_root_bindings(
+        &mut self,
+        desc_cache: &mut DescriptorTableCache,
+        bindings: RootBindingView<'_>,
+    ) -> Result<(), D3D12XError> {
         for view in bindings.root_views {
             if let RootViewSource::Resource { handle, offset } = view.source {
                 self.push_range(handle, offset, Some(D3D12_MAX_ROOT_CBV_BYTES), true)?;
             }
         }
-        let slot_limit = match self.tables.effective_table_slot_limit(
-            self.dev_handle,
-            bindings.pipeline_digest,
-            bindings.variant,
-        ) {
-            TableScanLimit::Skip => return Ok(()),
-            TableScanLimit::Bounded(n) => Some(n),
-            TableScanLimit::Unbounded => None,
-        };
-        for &(_, base_gpu_handle) in bindings.root_tables {
-            let descriptors = self.desc_cache.get_or_scan(
-                self.tables,
-                base_gpu_handle,
-                self.live_guest_mem,
-                slot_limit,
-            );
-            for &(_, desc) in descriptors.as_ref() {
-                if let CbvSrvUavDescriptor::Buffer {
-                    resource_handle,
-                    offset,
-                    size,
-                    ..
-                } = desc
-                {
-                    self.push_range(resource_handle, offset, (size > 0).then_some(size), true)?;
-                }
+        desc_cache.try_visit_resource_tables(self.tables, bindings, self.live_guest_mem, |desc| {
+            if let CbvSrvUavDescriptor::Buffer {
+                resource_handle,
+                offset,
+                size,
+                ..
+            } = desc
+            {
+                self.push_range(resource_handle, offset, (size > 0).then_some(size), true)?;
             }
-        }
-        Ok(())
+            Ok(())
+        })
     }
 
     fn build_candidates(self) -> Result<Vec<BufferFlushCandidate>, D3D12XError> {
@@ -227,7 +213,6 @@ pub(crate) fn snapshot_source_flushes(
         tables,
         dev_handle,
         live_guest_mem,
-        desc_cache,
         by_buffer: HashMap::new(),
         pending: Vec::new(),
     };
@@ -301,10 +286,10 @@ pub(crate) fn snapshot_source_flushes(
                 {
                     collector.push_range(handle, offset, (size > 0).then_some(size), true)?;
                 }
-                collector.push_root_bindings(state.root_bindings())?;
+                collector.push_root_bindings(desc_cache, state.root_bindings())?;
             }
             RecordedCmdOp::Dispatch(state) => {
-                collector.push_root_bindings(state.root_bindings())?;
+                collector.push_root_bindings(desc_cache, state.root_bindings())?;
             }
             RecordedCmdOp::CopyImage { .. }
             | RecordedCmdOp::ClearColor { .. }

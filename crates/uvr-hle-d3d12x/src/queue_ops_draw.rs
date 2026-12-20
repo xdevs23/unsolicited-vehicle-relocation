@@ -214,12 +214,8 @@ fn declared_push_constant_dwords(
     root_signature: Option<u64>,
     pso_layout: Option<&uvr_gfx_core::RootArgumentLayout>,
 ) -> usize {
-    let layout = pso_layout.or_else(|| {
-        root_signature
-            .and_then(|rs_h| tables.root_signatures.get(&rs_h))
-            .map(|rs| &rs.root_argument_layout)
-    });
-    layout
+    tables
+        .resolve_root_argument_layout(root_signature, pso_layout)
         .and_then(uvr_gfx_core::RootArgumentLayout::total_push_constant_dwords)
         .and_then(|dwords| usize::try_from(dwords).ok())
         .unwrap_or(0)

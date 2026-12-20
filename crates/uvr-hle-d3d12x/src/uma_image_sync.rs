@@ -15,7 +15,6 @@ use crate::descriptor_table_cache::DescriptorTableCache;
 use crate::error::D3D12XError;
 use crate::state::{
     CbvSrvUavDescriptor, ObjectTables, RecordedCmdOp, RootBindingView, RootViewSource,
-    TableScanLimit,
 };
 use crate::uma_image_pack::required_image_source_bytes;
 pub(crate) use crate::uma_image_pack::{
@@ -69,7 +68,6 @@ pub(crate) struct PackedUmaImages {
 
 fn collect_pipeline_source_images(
     tables: &ObjectTables,
-    dev_handle: u64,
     bindings: RootBindingView<'_>,
     live_guest_mem: bool,
     desc_cache: &mut DescriptorTableCache,
@@ -85,34 +83,20 @@ fn collect_pipeline_source_images(
             out.push(handle);
         }
     }
-    let slot_limit = match tables.effective_table_slot_limit(
-        dev_handle,
-        bindings.pipeline_digest,
-        bindings.variant,
-    ) {
-        TableScanLimit::Skip => return,
-        TableScanLimit::Bounded(n) => Some(n),
-        TableScanLimit::Unbounded => None,
-    };
-    for &(_, base_gpu_handle) in bindings.root_tables {
-        let descriptors =
-            desc_cache.get_or_scan(tables, base_gpu_handle, live_guest_mem, slot_limit);
-        for &(_, desc) in descriptors.as_ref() {
-            if let CbvSrvUavDescriptor::Image {
-                resource_handle,
-                is_uav: false,
-                ..
-            } = desc
-            {
-                out.push(resource_handle);
-            }
+    desc_cache.visit_resource_tables(tables, bindings, live_guest_mem, |desc| {
+        if let CbvSrvUavDescriptor::Image {
+            resource_handle,
+            is_uav: false,
+            ..
+        } = desc
+        {
+            out.push(resource_handle);
         }
-    }
+    });
 }
 
 fn collect_source_image_handles(
     tables: &ObjectTables,
-    dev_handle: u64,
     recorded_ops: &[RecordedCmdOp],
     live_guest_mem: bool,
     desc_cache: &mut DescriptorTableCache,
@@ -152,7 +136,6 @@ fn collect_source_image_handles(
         if let Some(bindings) = bindings {
             collect_pipeline_source_images(
                 tables,
-                dev_handle,
                 bindings,
                 live_guest_mem,
                 desc_cache,
@@ -174,7 +157,7 @@ pub(crate) fn snapshot_uma_image_candidates(
     desc_cache: &mut DescriptorTableCache,
 ) -> Result<Vec<UmaImageCandidate>, D3D12XError> {
     let res_handles =
-        collect_source_image_handles(tables, dev_handle, recorded_ops, live_guest_mem, desc_cache);
+        collect_source_image_handles(tables, recorded_ops, live_guest_mem, desc_cache);
     let image_sync_map = tables.devices.get(&dev_handle).map(|dev| &dev.image_sync);
     let mut candidates = Vec::with_capacity(res_handles.len());
     let mut seen_images: HashSet<ImageHandle> = HashSet::with_capacity(res_handles.len());
