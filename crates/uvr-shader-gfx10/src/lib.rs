@@ -123,6 +123,8 @@ mod tests_sampler_heap;
 #[cfg(test)]
 mod tests_sampler_heap_edge;
 #[cfg(test)]
+mod tests_saveexec_aliasing;
+#[cfg(test)]
 mod tests_shaders;
 #[cfg(test)]
 mod tests_sop1_wrexec;

@@ -102,6 +102,7 @@ pub(crate) fn eval_unary(op: UnaryOp, scalar: ScalarType, v: u64) -> u64 {
     match (op, scalar) {
         (UnaryOp::Not, ScalarType::Bool) => u64::from(v == 0),
         (UnaryOp::Not, ScalarType::U32) => u64::from(!as_u32(v)),
+        (UnaryOp::Not, ScalarType::U64) => !v,
         (UnaryOp::BitCount, ScalarType::U32) => u64::from(as_u32(v).count_ones()),
         (UnaryOp::Abs, ScalarType::F32) => u64::from(as_f32(v).abs().to_bits()),
         (UnaryOp::Neg, ScalarType::F32) => u64::from((-as_f32(v)).to_bits()),
@@ -172,6 +173,7 @@ pub(crate) fn eval_binary(op: BinaryOp, scalar: ScalarType, lhs: u64, rhs: u64) 
             BinaryOp::Max => lhs.max(rhs),
             BinaryOp::BitAnd => lhs & rhs,
             BinaryOp::BitOr => lhs | rhs,
+            BinaryOp::BitXor => lhs ^ rhs,
             BinaryOp::Shl => {
                 let shift = as_u32(rhs);
                 if shift < 64 { lhs << shift } else { 0 }

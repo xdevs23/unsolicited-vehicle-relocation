@@ -179,18 +179,18 @@ fn lift_sop1_saveexec(
     };
     if sop1_is_64bit(op) {
         let old_exec = ctx.read_pair_u64(block, RegKey::ExecLo, RegKey::ExecHi);
-        ctx.write_sdst_pair64(block, sdst, old_exec);
         let rhs = ctx.eval_src(block, src0, ScalarType::U64);
         let new_exec = combine_bitwise(ctx, block, ScalarType::U64, rhs, old_exec, bit_op);
+        ctx.write_sdst_pair64(block, sdst, old_exec);
         let (lo, hi) = ctx.split_u64(block, new_exec);
         ctx.ssa.write_reg(RegKey::ExecLo, block, lo);
         ctx.ssa.write_reg(RegKey::ExecHi, block, hi);
         emit_scc_nonzero(ctx, block, new_exec, ScalarType::U64);
     } else {
         let old_exec = ctx.ssa.read_reg(RegKey::ExecLo, block);
-        ctx.write_sdst(block, sdst, old_exec);
         let rhs = ctx.eval_src(block, src0, ScalarType::U32);
         let new_exec = combine_bitwise(ctx, block, ScalarType::U32, rhs, old_exec, bit_op);
+        ctx.write_sdst(block, sdst, old_exec);
         ctx.ssa.write_reg(RegKey::ExecLo, block, new_exec);
         emit_scc_nonzero(ctx, block, new_exec, ScalarType::U32);
     }
