@@ -6,6 +6,7 @@ use crate::descriptor_track::{DS_OP_BPERMUTE_B32, DS_OP_SWIZZLE_B32};
 use crate::lift::LiftContext;
 use crate::lift_atomic::lift_ds_atomic;
 use crate::lift_ds_permute::lift_ds_bpermute;
+use crate::lift_ds_sub_dword::lift_ds_sub_dword;
 use crate::lift_mem::add_byte_stride;
 use crate::ssa::RegKey;
 
@@ -96,6 +97,9 @@ pub fn lift_ds(
         return Ok(());
     }
     if lift_ds_atomic(ctx, block, args, addr, combined_off) {
+        return Ok(());
+    }
+    if lift_ds_sub_dword(ctx, block, args, addr, combined_off) {
         return Ok(());
     }
 

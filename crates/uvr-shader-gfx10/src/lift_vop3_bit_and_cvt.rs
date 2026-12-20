@@ -74,7 +74,7 @@ fn eval_src_f16_opsel(
     ctx.apply_src_mods(block, f16_val, ScalarType::F16, mods)
 }
 
-fn write_vgpr_half16(
+pub(crate) fn write_vgpr_half16(
     ctx: &mut LiftContext<'_>,
     block: BlockId,
     vdst: u8,

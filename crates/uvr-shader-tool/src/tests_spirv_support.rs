@@ -90,6 +90,16 @@ pub fn v_mov_b32_sgpr(vdst: u8, sgpr: u8) -> u32 {
     0x7E00_0200 | (u32::from(vdst) << 17) | u32::from(sgpr)
 }
 
+pub fn vop1_mov_lit(vdst: u8, lit: u32) -> [u32; 2] {
+    [0x7E00_02FFu32 | (u32::from(vdst) << 17), lit]
+}
+
+pub fn mubuf_store_dword(vdata: u8, offset: u16) -> [u32; 2] {
+    let w0 = (0x38u32 << 26) | (0x1Cu32 << 18) | u32::from(offset & 0x0FFF);
+    let w1 = (0x80u32 << 24) | (u32::from(vdata) << 8);
+    [w0, w1]
+}
+
 pub fn target_with_features(features: LoweringFeatureFlags) -> LoweringTarget {
     LoweringTarget {
         subgroup_size: 32,

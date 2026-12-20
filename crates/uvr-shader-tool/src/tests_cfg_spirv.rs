@@ -8,7 +8,7 @@ use uvr_shader_core::{
 use crate::tests_spirv_support::{
     SOP1_OP_AND_SAVEEXEC_B64, SOP1_OP_MOV_B32, SOP1_OP_MOV_B64, SOPP_OP_BRANCH,
     SOPP_OP_CBRANCH_EXECZ, SOPP_OP_CBRANCH_SCC0, SOPP_OP_CBRANCH_SCC1, SOPP_OP_ENDPGM, SOPP_OP_NOP,
-    default_target, sop1, sopp, validate_spirv, words_to_bytes,
+    default_target, mubuf_store_dword, sop1, sopp, validate_spirv, words_to_bytes,
 };
 
 const SRC_VCC_LO: u8 = 106;
@@ -18,12 +18,6 @@ const SPIRV_OP_SELECTION_MERGE: u32 = 247;
 
 fn vop2_add_nc_u32(vdst: u8, vsrc1: u8, src0: u16) -> u32 {
     (0x25u32 << 25) | (u32::from(vdst) << 17) | (u32::from(vsrc1) << 9) | u32::from(src0 & 0x1FF)
-}
-
-fn mubuf_store_dword(vdata: u8, offset: u16) -> [u32; 2] {
-    let w0 = (0x38u32 << 26) | (0x1Cu32 << 18) | u32::from(offset & 0x0FFF);
-    let w1 = (128u32 << 24) | (u32::from(vdata) << 8);
-    [w0, w1]
 }
 
 fn compute_container(words: &[u32]) -> DecodedContainer {

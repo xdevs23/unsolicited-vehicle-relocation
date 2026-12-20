@@ -32,6 +32,7 @@ mod lift_dispatch;
 mod lift_dpp;
 mod lift_ds;
 mod lift_ds_permute;
+mod lift_ds_sub_dword;
 mod lift_eval;
 mod lift_exp;
 mod lift_image;
@@ -96,6 +97,8 @@ mod tests_dpp;
 #[cfg(test)]
 mod tests_ds_bpermute;
 #[cfg(test)]
+mod tests_ds_sub_dword;
+#[cfg(test)]
 mod tests_exec_waterfall;
 #[cfg(test)]
 mod tests_flat_atomics;
@@ -107,6 +110,8 @@ mod tests_inline_samplers;
 mod tests_inline_samplers_cfg;
 #[cfg(test)]
 mod tests_ir_eval;
+#[cfg(test)]
+mod tests_ir_eval_ops;
 #[cfg(test)]
 mod tests_ir_shrink;
 #[cfg(test)]
