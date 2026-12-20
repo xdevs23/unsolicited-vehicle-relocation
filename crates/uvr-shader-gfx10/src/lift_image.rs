@@ -4,10 +4,14 @@ use uvr_shader_core::{
     BlockId, ImageDim, IndexUniformity, IrOp, IrType, SamplerRef, ScalarType, ShaderError, ValueId,
 };
 
+use crate::decoder::Gfx10InstKind;
+use crate::descriptor_track::mimg_srsrc_dwords;
 use crate::lift::LiftContext;
 use crate::lift_atomic::lift_mimg_atomic;
+use crate::lift_bvh::lift_mimg_bvh_intersect_ray;
 use crate::lift_dispatch::dispatch_bindings;
 use crate::lift_image_sample::{SamplerChoices, lift_mimg_sample_or_gather};
+use crate::opcodes::{MIMG_OP_IMAGE_BVH_INTERSECT_RAY, MIMG_OP_IMAGE_BVH64_INTERSECT_RAY};
 use crate::ssa::RegKey;
 
 pub struct MimgArgs<'a> {
@@ -20,6 +24,41 @@ pub struct MimgArgs<'a> {
     pub ssamp: u8,
     pub r128: bool,
     pub glc: bool,
+    pub a16: bool,
+}
+
+impl<'a> MimgArgs<'a> {
+    #[must_use]
+    pub fn from_inst(inst: &'a Gfx10InstKind) -> Option<Self> {
+        let Gfx10InstKind::Mimg {
+            op,
+            dmask,
+            dim,
+            vdata,
+            vaddrs,
+            srsrc,
+            ssamp,
+            r128,
+            glc,
+            a16,
+            ..
+        } = inst
+        else {
+            return None;
+        };
+        Some(Self {
+            op: *op,
+            dmask: *dmask,
+            dim: *dim,
+            vdata: *vdata,
+            vaddrs,
+            srsrc: *srsrc,
+            ssamp: *ssamp,
+            r128: *r128,
+            glc: *glc,
+            a16: *a16,
+        })
+    }
 }
 
 const fn image_dim_from_mimg(dim: u8) -> ImageDim {
@@ -243,7 +282,7 @@ pub fn lift_mimg(
     args: &MimgArgs<'_>,
     pc: usize,
 ) -> Result<(), ShaderError> {
-    let srsrc_dwords = if args.r128 { 4 } else { 8 };
+    let srsrc_dwords = mimg_srsrc_dwords(args.op, args.r128);
     let dim = image_dim_from_mimg(args.dim);
     let resolve = |ctx: &LiftContext<'_>, access: ResourceHeapImageAccess| {
         ctx.resolve_descriptor_slots_in_group(
@@ -255,6 +294,10 @@ pub fn lift_mimg(
     };
 
     match args.op {
+        MIMG_OP_IMAGE_BVH_INTERSECT_RAY | MIMG_OP_IMAGE_BVH64_INTERSECT_RAY => {
+            let bvh_bindings = ctx.resolve_descriptor_slots(pc, args.srsrc, srsrc_dwords)?;
+            lift_mimg_bvh_intersect_ray(ctx, cur_block, args, &bvh_bindings)?;
+        }
         0x00 | 0x01 | 0x80 => {
             let texture_bindings = resolve(ctx, ResourceHeapImageAccess::Sampled)?;
             lift_mimg_load(ctx, cur_block, args, &texture_bindings, dim)?;

@@ -60,7 +60,7 @@ pub(crate) struct ActiveLoopHeader {
     pub(crate) synthetic_continue: Option<BlockId>,
 }
 
-fn ensure_loop_header_pre_split(
+pub(crate) fn ensure_loop_header_pre_split(
     ctx: &mut LiftContext<'_>,
     cur_block: &mut BlockId,
 ) -> Result<(), ShaderError> {

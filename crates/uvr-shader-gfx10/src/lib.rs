@@ -28,6 +28,8 @@ mod ir_dce;
 mod lift;
 mod lift_atomic;
 mod lift_bindings;
+mod lift_bvh;
+mod lift_bvh_intersect;
 mod lift_cfg;
 mod lift_dispatch;
 mod lift_dpp;
@@ -68,6 +70,8 @@ mod wave_detect;
 
 #[cfg(test)]
 mod tests_buffer_idxen;
+#[cfg(test)]
+mod tests_bvh;
 #[cfg(test)]
 mod tests_cfg;
 #[cfg(test)]

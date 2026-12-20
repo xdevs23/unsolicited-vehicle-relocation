@@ -6,11 +6,12 @@ use uvr_shader_core::WaveSize;
 
 use crate::decoder_inst::{DecodedProgram, Gfx10InstKind};
 use crate::opcodes::{
-    SOP1_OP_AND_SAVEEXEC_B32, SOP1_OP_AND_SAVEEXEC_B64, SOP1_OP_ANDN1_WREXEC_B64,
-    SOP1_OP_ANDN2_WREXEC_B64, SOP1_OP_BC0_I32_B64, SOP1_OP_BC1_I32_B64, SOP1_OP_BITSET0_B32,
-    SOP1_OP_BITSET0_B64, SOP1_OP_BITSET1_B32, SOP1_OP_BITSET1_B64, SOP1_OP_CMOV_B32,
-    SOP1_OP_CMOV_B64, SOP1_OP_FF1_I32_B64, SOP1_OP_FLBIT_I32_B64, SOP1_OP_GETPC_B64,
-    SOP1_OP_MOV_B64, SOP1_OP_NOT_B64, SOP1_OP_SETPC_B64, SOP1_OP_SWAPPC_B64, SOP1_OP_WQM_B64,
+    MIMG_OP_IMAGE_BVH_INTERSECT_RAY, MIMG_OP_IMAGE_BVH64_INTERSECT_RAY, SOP1_OP_AND_SAVEEXEC_B32,
+    SOP1_OP_AND_SAVEEXEC_B64, SOP1_OP_ANDN1_WREXEC_B64, SOP1_OP_ANDN2_WREXEC_B64,
+    SOP1_OP_BC0_I32_B64, SOP1_OP_BC1_I32_B64, SOP1_OP_BITSET0_B32, SOP1_OP_BITSET0_B64,
+    SOP1_OP_BITSET1_B32, SOP1_OP_BITSET1_B64, SOP1_OP_CMOV_B32, SOP1_OP_CMOV_B64,
+    SOP1_OP_FF1_I32_B64, SOP1_OP_FLBIT_I32_B64, SOP1_OP_GETPC_B64, SOP1_OP_MOV_B64,
+    SOP1_OP_NOT_B64, SOP1_OP_SETPC_B64, SOP1_OP_SWAPPC_B64, SOP1_OP_WQM_B64,
     SOP1_OP_XNOR_SAVEEXEC_B32, SOP1_OP_XNOR_SAVEEXEC_B64, SOP2_OP_AND_B32, SOP2_OP_ASHR_I64,
     SOP2_OP_CSELECT_B64, SOP2_OP_LSHL_B64, SOP2_OP_LSHR_B64, SOP2_OP_XNOR_B64, SOPK_OP_ADDK_I32,
     SOPK_OP_CMOVK_I32, SOPK_OP_GETREG_B32, SOPK_OP_MOVK_I32, SOPK_OP_MULK_I32,
@@ -88,6 +89,21 @@ pub(crate) const fn smem_is_cache_op(op: u8) -> bool {
 
 pub(crate) const fn mimg_uses_sampler(op: u8) -> bool {
     matches!(op, 0x20..=0x7F)
+}
+
+pub(crate) const fn mimg_is_bvh_intersect(op: u8) -> bool {
+    matches!(
+        op,
+        MIMG_OP_IMAGE_BVH_INTERSECT_RAY | MIMG_OP_IMAGE_BVH64_INTERSECT_RAY
+    )
+}
+
+pub(crate) const fn mimg_srsrc_dwords(op: u8, r128: bool) -> u8 {
+    if r128 || mimg_is_bvh_intersect(op) {
+        4
+    } else {
+        8
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -190,8 +206,10 @@ pub(crate) const fn inst_resource_descriptor_range(kind: &Gfx10InstKind) -> Opti
         Gfx10InstKind::Mubuf { srsrc, .. } | Gfx10InstKind::Mtbuf { srsrc, .. } => {
             Some((*srsrc, srsrc.saturating_add(4)))
         }
-        Gfx10InstKind::Mimg { srsrc, r128, .. } => {
-            let dwords = if *r128 { 4 } else { 8 };
+        Gfx10InstKind::Mimg {
+            op, srsrc, r128, ..
+        } => {
+            let dwords = mimg_srsrc_dwords(*op, *r128);
             Some((*srsrc, srsrc.saturating_add(dwords)))
         }
         _ => None,

@@ -345,6 +345,8 @@ fn main() -> ExitCode {
 }
 
 #[cfg(test)]
+mod tests_bvh_spirv;
+#[cfg(test)]
 mod tests_cfg_spirv;
 #[cfg(test)]
 mod tests_ds_sub_dword_spirv;

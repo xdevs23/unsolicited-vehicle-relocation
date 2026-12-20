@@ -10,7 +10,8 @@ use crate::descriptor_flow_lattice::{
     ConflictSources, SgprFlowState, SgprOrigin, table_stride_bytes,
 };
 use crate::descriptor_track::{
-    mimg_uses_sampler, smem_is_cache_op, smem_load_dwords, smem_uses_buffer_descriptor,
+    mimg_srsrc_dwords, mimg_uses_sampler, smem_is_cache_op, smem_load_dwords,
+    smem_uses_buffer_descriptor,
 };
 use crate::operand::{SMEM_SOFFSET_NULL, ScalarDst};
 
@@ -308,7 +309,7 @@ pub(crate) fn record_inst_descriptor_resolutions(
             r128,
             ..
         } => {
-            record(srsrc, if r128 { 4 } else { 8 });
+            record(srsrc, mimg_srsrc_dwords(op, r128));
             if mimg_uses_sampler(op) && is_table_sampler {
                 record(ssamp, 4);
             }

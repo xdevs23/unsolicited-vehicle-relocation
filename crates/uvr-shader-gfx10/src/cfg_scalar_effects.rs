@@ -5,7 +5,7 @@ use uvr_shader_core::{ScalarType, WaveSize};
 use crate::cfg_scalar_liveness::{BIT_M0, BIT_SCC, BIT_VCC_HI, BIT_VCC_LO, ScalarBits};
 use crate::decoder_inst::Gfx10InstKind;
 use crate::descriptor_track::{
-    GFX10_SGPR_COUNT, mimg_uses_sampler, smem_is_cache_op, smem_load_dwords,
+    GFX10_SGPR_COUNT, mimg_srsrc_dwords, mimg_uses_sampler, smem_is_cache_op, smem_load_dwords,
     smem_uses_buffer_descriptor, sop1_is_64bit, sop2_is_64bit, wave_size_lane_dwords,
 };
 use crate::opcodes::{
@@ -441,9 +441,13 @@ pub(crate) fn inst_scalar_effects(kind: &Gfx10InstKind, wave_size: WaveSize) -> 
             reads.add_src(*soffset, 1);
         }
         Gfx10InstKind::Mimg {
-            op, srsrc, ssamp, ..
+            op,
+            srsrc,
+            ssamp,
+            r128,
+            ..
         } => {
-            reads.set_range(0, *srsrc, 8, GFX10_SGPR_COUNT);
+            reads.set_range(0, *srsrc, mimg_srsrc_dwords(*op, *r128), GFX10_SGPR_COUNT);
             if mimg_uses_sampler(*op) {
                 reads.set_range(0, *ssamp, 4, GFX10_SGPR_COUNT);
             }

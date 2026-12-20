@@ -169,33 +169,12 @@ impl<'a> LiftContext<'a> {
                 lift_vintrp_f16(self, *cur_block, *args);
                 Ok(())
             }
-            Gfx10InstKind::Mimg {
-                op,
-                dmask,
-                dim,
-                vdata,
-                vaddrs,
-                srsrc,
-                ssamp,
-                r128,
-                glc,
-                ..
-            } => lift_mimg(
-                self,
-                cur_block,
-                &MimgArgs {
-                    op: *op,
-                    dmask: *dmask,
-                    dim: *dim,
-                    vdata: *vdata,
-                    vaddrs,
-                    srsrc: *srsrc,
-                    ssamp: *ssamp,
-                    r128: *r128,
-                    glc: *glc,
-                },
-                pc,
-            ),
+            Gfx10InstKind::Mimg { .. } => {
+                if let Some(args) = MimgArgs::from_inst(inst) {
+                    lift_mimg(self, cur_block, &args, pc)?;
+                }
+                Ok(())
+            }
             Gfx10InstKind::Exp {
                 en,
                 target,

@@ -202,8 +202,13 @@ pub(crate) fn eval_compare(
         ScalarType::F32 => {
             let (a, b) = (as_f32(lhs), as_f32(rhs));
             match predicate {
-                ComparePredicate::Lt => a < b,
+                ComparePredicate::Lt | ComparePredicate::OrderedLt => a < b,
+                ComparePredicate::Le | ComparePredicate::OrderedLe => a <= b,
+                ComparePredicate::Gt | ComparePredicate::OrderedGt => a > b,
                 ComparePredicate::Ge | ComparePredicate::OrderedGe => a >= b,
+                ComparePredicate::Ne | ComparePredicate::OrderedNe => {
+                    a.partial_cmp(&b).is_some_and(|ord| !ord.is_eq())
+                }
                 other => panic!("unexpected float predicate {other:?}"),
             }
         }
@@ -246,6 +251,7 @@ pub(crate) fn eval_convert(src: ScalarType, dst: ScalarType, bits: u64) -> u64 {
     match (src, dst) {
         (ScalarType::F32, ScalarType::U32) => u64::from(f32_bits_to_u32(as_u32(bits))),
         (ScalarType::F32, ScalarType::F16) => u64::from(f32_to_f16(as_f32(bits))),
+        (ScalarType::F16, ScalarType::F32) => u64::from(f16_to_f32(as_u16(bits)).to_bits()),
         (ScalarType::U32, ScalarType::U16) | (ScalarType::U16, ScalarType::U32) => bits & 0xFFFF,
         (ScalarType::U32, ScalarType::U64)
         | (ScalarType::U64, ScalarType::U32)
