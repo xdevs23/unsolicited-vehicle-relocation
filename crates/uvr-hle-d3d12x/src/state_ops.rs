@@ -10,23 +10,21 @@ use uvr_gfx_core::{
 
 use crate::error::D3D12XError;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DeferredRootConstantWrite {
-    pub root_param_index: u32,
-    pub dest_offset: u32,
-    pub values: Vec<u32>,
-}
-
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct BundleRootConstantOverlay {
     pub written_dwords: BTreeMap<usize, u32>,
-    pub deferred_writes: Vec<DeferredRootConstantWrite>,
+    pub deferred_writes: BTreeMap<(u32, u32), u32>,
 }
 
 impl BundleRootConstantOverlay {
     pub fn clear(&mut self) {
         self.written_dwords.clear();
         self.deferred_writes.clear();
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.written_dwords.is_empty() && self.deferred_writes.is_empty()
     }
 
     pub fn record_written(&mut self, flat_offset: usize, values: &[u32]) {
@@ -37,13 +35,15 @@ impl BundleRootConstantOverlay {
         }
     }
 
-    pub fn record_deferred(&mut self, root_param_index: u32, dest_offset: u32, values: Vec<u32>) {
-        if !values.is_empty() {
-            self.deferred_writes.push(DeferredRootConstantWrite {
-                root_param_index,
-                dest_offset,
-                values,
-            });
+    pub fn record_deferred(&mut self, root_param_index: u32, dest_offset: u32, values: &[u32]) {
+        for (idx, &val) in values.iter().enumerate() {
+            let Ok(idx_u32) = u32::try_from(idx) else {
+                break;
+            };
+            if let Some(slot) = dest_offset.checked_add(idx_u32) {
+                self.deferred_writes
+                    .extend([((root_param_index, slot), val)]);
+            }
         }
     }
 }
@@ -64,30 +64,24 @@ pub fn apply_root_constant_overlay(
         target[slot] = val;
     }
     if let Some(layout) = root_layout {
-        for write in &overlay.deferred_writes {
-            let Some(push_offset) = layout.push_offset_dwords(write.root_param_index) else {
+        for (&(root_param_index, dest_offset), &val) in &overlay.deferred_writes {
+            let Some(push_offset) = layout.push_offset_dwords(root_param_index) else {
                 continue;
             };
-            let Some(param_count) = layout.constant_count(write.root_param_index) else {
+            let Some(param_count) = layout.constant_count(root_param_index) else {
                 continue;
             };
-            let Ok(count) = u32::try_from(write.values.len()) else {
-                continue;
-            };
-            let Some(end_in_param) = write.dest_offset.checked_add(count) else {
-                continue;
-            };
-            if end_in_param > param_count {
+            if dest_offset >= param_count {
                 continue;
             }
             let Some(flat_offset) = push_offset
-                .checked_add(write.dest_offset)
+                .checked_add(dest_offset)
                 .and_then(|off| usize::try_from(off).ok())
             else {
                 continue;
             };
             let end = flat_offset
-                .checked_add(write.values.len())
+                .checked_add(1)
                 .ok_or(D3D12XError::InvalidArgument)?;
             if target.len() < end {
                 target
@@ -95,7 +89,7 @@ pub fn apply_root_constant_overlay(
                     .map_err(|_| D3D12XError::OutOfMemory)?;
                 target.resize(end, 0);
             }
-            target[flat_offset..end].copy_from_slice(&write.values);
+            target[flat_offset] = val;
         }
     }
     Ok(())
@@ -206,6 +200,7 @@ pub enum CbvSrvUavDescriptor {
 pub struct RecordedDrawState {
     pub pipeline_digest: ContentDigest,
     pub variant: DrawVariantKey,
+    pub topology_set: bool,
     pub pso_descriptor: Arc<PipelineStateDescriptor>,
     pub rtv_resources: Vec<Option<u64>>,
     pub dsv_resource: Option<u64>,

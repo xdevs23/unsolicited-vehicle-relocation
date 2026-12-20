@@ -491,3 +491,6 @@ fn bundle_compute_dispatch_inherits_and_carries_back_root_sig_constants_tables_a
 
     release_draw(&module, &draw, &[bundle, bundle_alloc, cs_pso, rs, dev]);
 }
+
+#[path = "tests_embedded_root_constants.rs"]
+mod embedded_root_constants;

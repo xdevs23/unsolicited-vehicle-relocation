@@ -222,11 +222,10 @@ fn write_root_constants(
 #[derive(Clone, Copy)]
 enum RootConstantTarget {
     Bound { flat_offset: usize },
-    DeferredBundle,
-    Ignore,
+    Deferred,
 }
 
-fn max_bundle_root_constant_dwords(tables: &ObjectTables, device_handle: u64) -> u32 {
+fn max_deferred_root_constant_dwords(tables: &ObjectTables, device_handle: u64) -> u32 {
     tables
         .devices
         .get(&device_handle)
@@ -256,17 +255,14 @@ fn resolve_root_constant_target(
         cmd.bound_compute_root_sig
     };
     let Some(rs_handle) = bound_rs else {
-        if cmd.list_type == D3D12_COMMAND_LIST_TYPE_BUNDLE {
-            let max_dwords = max_bundle_root_constant_dwords(tables, cmd.device_handle);
-            if dest_offset
-                .checked_add(count)
-                .is_none_or(|end| end > max_dwords)
-            {
-                return Err(com_ok(HRESULT_E_INVALIDARG));
-            }
-            return Ok(RootConstantTarget::DeferredBundle);
+        let max_dwords = max_deferred_root_constant_dwords(tables, cmd.device_handle);
+        if dest_offset
+            .checked_add(count)
+            .is_none_or(|end| end > max_dwords)
+        {
+            return Err(com_ok(HRESULT_E_INVALIDARG));
         }
-        return Ok(RootConstantTarget::Ignore);
+        return Ok(RootConstantTarget::Deferred);
     };
     let Some(rs) = tables.root_signatures.get(&rs_handle) else {
         return Err(com_ok(HRESULT_E_INVALIDARG));
@@ -348,11 +344,10 @@ fn record_root_constant_values(
             }
             com_ok(HRESULT_S_OK)
         }
-        RootConstantTarget::DeferredBundle => {
-            overlay.record_deferred(root_param_index, dest_offset, values.to_vec());
+        RootConstantTarget::Deferred => {
+            overlay.record_deferred(root_param_index, dest_offset, values);
             com_ok(HRESULT_S_OK)
         }
-        RootConstantTarget::Ignore => com_ok(HRESULT_S_OK),
     }
 }
 
@@ -362,11 +357,13 @@ pub(crate) fn cmd_set_root_32bit_constant(
     args: &[u64],
     graphics: bool,
 ) -> ComCallOutcome {
-    let (Some(root_param_index), Some(dest_offset)) = (arg_u32_at(args, 0), arg_u32_at(args, 2))
-    else {
+    let (Some(root_param_index), Some(src_data), Some(dest_offset)) = (
+        arg_u32_at(args, 0),
+        arg_u32_at(args, 1),
+        arg_u32_at(args, 2),
+    ) else {
         return com_ok(HRESULT_E_INVALIDARG);
     };
-    let src_data = arg_u32_at(args, 1).unwrap_or(0);
     record_root_constant_values(
         inner,
         handle,
@@ -383,23 +380,23 @@ pub(crate) fn cmd_set_root_32bit_constants(
     args: &[u64],
     graphics: bool,
 ) -> ComCallOutcome {
-    let (Some(root_param_index), Some(count), Some(dest_offset)) = (
+    let (Some(root_param_index), Some(count), Some(&src_ptr), Some(dest_offset)) = (
         arg_u32_at(args, 0),
         arg_u32_at(args, 1),
+        args.get(2),
         arg_u32_at(args, 3),
     ) else {
         return com_ok(HRESULT_E_INVALIDARG);
     };
-    let src_ptr = args.get(2).copied().unwrap_or(0);
     if count > 0 && src_ptr == 0 {
         return com_ok(HRESULT_E_INVALIDARG);
     }
-    let target = {
+    {
         let tables = match inner.lock_tables() {
             Ok(guard) => guard,
             Err(err) => return com_err(&err),
         };
-        match resolve_root_constant_target(
+        if let Err(outcome) = resolve_root_constant_target(
             &tables,
             handle,
             graphics,
@@ -407,11 +404,10 @@ pub(crate) fn cmd_set_root_32bit_constants(
             dest_offset,
             count,
         ) {
-            Ok(t) => t,
-            Err(outcome) => return outcome,
+            return outcome;
         }
-    };
-    if count == 0 || matches!(target, RootConstantTarget::Ignore) {
+    }
+    if count == 0 {
         return com_ok(HRESULT_S_OK);
     }
     let Some(byte_len) = usize::try_from(count).ok().and_then(|c| c.checked_mul(4)) else {

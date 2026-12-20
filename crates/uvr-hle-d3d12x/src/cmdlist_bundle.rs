@@ -47,6 +47,7 @@ struct CallerRootBindPoint<'a> {
     signature: Option<u64>,
     layout: Option<&'a RootArgumentLayout>,
     constants: &'a [u32],
+    overlay: &'a BundleRootConstantOverlay,
     views: &'a [BoundRootView],
     tables: &'a [(u32, u64)],
 }
@@ -106,23 +107,38 @@ impl RootBindPointRefs<'_> {
             *self.constants = merged;
             *self.tables = overlay_root_tables(caller.tables, self.tables);
             *self.views = overlay_root_views(caller.views, self.views);
+            if caller.layout.is_none() {
+                let mut combined = caller.overlay.clone();
+                combined.deferred_writes.extend(&overlay.deferred_writes);
+                *overlay = combined;
+            } else {
+                overlay.clear();
+            }
+        } else {
+            overlay.clear();
         }
-        overlay.clear();
         Ok(())
     }
 
     fn apply_bundle(
         &mut self,
         caller_layout: Option<&RootArgumentLayout>,
+        caller_overlay: &mut BundleRootConstantOverlay,
         snap: BundleRootBindPointSnapshot,
     ) -> Result<(), D3D12XError> {
         if snap.signature.is_none() || snap.signature == *self.signature {
             apply_root_constant_overlay(self.constants, &snap.constant_overlay, caller_layout)?;
+            if caller_layout.is_none() && snap.signature.is_none() {
+                caller_overlay
+                    .deferred_writes
+                    .extend(&snap.constant_overlay.deferred_writes);
+            }
             merge_root_tables_into(self.tables, snap.tables);
             merge_root_views_into(self.views, snap.views);
         } else if let Some(rs) = snap.signature {
             *self.signature = Some(rs);
             *self.constants = snap.constants;
+            caller_overlay.clear();
             *self.tables = snap.tables;
             *self.views = snap.views;
         }
@@ -192,6 +208,12 @@ fn inherit_caller_state_into_draw(
         state.dsv_resource = cmd.bound_dsv_resource;
         state.variant.bound_dsv_format = cmd.bound_dsv_format;
     }
+    if !state.topology_set
+        && let Some(topo) = cmd.primitive_topology
+    {
+        state.variant.primitive_topology = topo;
+        state.topology_set = true;
+    }
     if state.viewport.is_none() {
         state.viewport = cmd.viewport;
     }
@@ -219,6 +241,7 @@ fn inherit_caller_state_into_draw(
             signature: cmd.bound_graphics_root_sig,
             layout: caller_gfx_layout,
             constants: &cmd.graphics_root_constants,
+            overlay: &cmd.graphics_root_constant_overlay,
             views: &cmd.graphics_root_views,
             tables: &cmd.graphics_root_tables,
         },
@@ -246,6 +269,7 @@ fn inherit_caller_state_into_dispatch(
             signature: cmd.bound_compute_root_sig,
             layout: caller_comp_layout,
             constants: &cmd.compute_root_constants,
+            overlay: &cmd.compute_root_constant_overlay,
             views: &cmd.compute_root_views,
             tables: &cmd.compute_root_tables,
         },
@@ -302,14 +326,22 @@ fn apply_bundle_final_state(
         views: &mut cmd.graphics_root_views,
         tables: &mut cmd.graphics_root_tables,
     };
-    gfx_target.apply_bundle(caller_gfx_layout, snap.graphics)?;
+    gfx_target.apply_bundle(
+        caller_gfx_layout,
+        &mut cmd.graphics_root_constant_overlay,
+        snap.graphics,
+    )?;
     let mut comp_target = RootBindPointRefs {
         signature: &mut cmd.bound_compute_root_sig,
         constants: &mut cmd.compute_root_constants,
         views: &mut cmd.compute_root_views,
         tables: &mut cmd.compute_root_tables,
     };
-    comp_target.apply_bundle(caller_comp_layout, snap.compute)?;
+    comp_target.apply_bundle(
+        caller_comp_layout,
+        &mut cmd.compute_root_constant_overlay,
+        snap.compute,
+    )?;
     for (lo, hi) in snap.vertex_slot_ranges_set {
         let zero_end = hi.min(cmd.vertex_strides.len());
         if lo < zero_end {

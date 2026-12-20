@@ -1,16 +1,19 @@
 // SPDX-License-Identifier: MIT
 
+use std::borrow::Cow;
+
 use uvr_gfx_core::{
     BindDescriptorsOp, BufferHandle, DescriptorBindingWrite, DescriptorResourceRef, DispatchOp,
     ImageHandle, IndexBufferBind, PipelineHandle, PixelFormat, PushConstantsOp, RecordedGpuOp,
-    RenderingPassOp, SamplerHeapSetHandle, ScissorOp, VertexBufferBind, ViewportOp,
+    RenderingPassOp, RootArgumentLayout, SamplerHeapSetHandle, ScissorOp, VertexBufferBind,
+    ViewportOp,
 };
 
 use crate::descriptor_table_cache::DescriptorTableCache;
 use crate::queue_ops_descriptors::{DescriptorWriteInputs, build_descriptor_writes};
 use crate::state::{
-    BoundRootView, BoundVertexBuffer, BufferSource, ObjectTables, RecordedDispatchState,
-    RecordedDrawState,
+    BoundRootView, BoundVertexBuffer, BufferSource, BundleRootConstantOverlay, ObjectTables,
+    RecordedDispatchState, RecordedDrawState, apply_root_constant_overlay,
 };
 use crate::uma_mirror::UmaStagingView;
 
@@ -209,6 +212,27 @@ fn emit_root_bindings_with_writes(
     }));
 }
 
+fn resolve_push_constants<'a>(
+    tables: &ObjectTables,
+    root_signature: Option<u64>,
+    pso_layout: Option<&RootArgumentLayout>,
+    base: &'a [u32],
+    overlay: &BundleRootConstantOverlay,
+) -> Option<Cow<'a, [u32]>> {
+    if overlay.is_empty() {
+        return Some(Cow::Borrowed(base));
+    }
+    let layout = tables.resolve_root_argument_layout(root_signature, pso_layout);
+    let mut merged = base.to_vec();
+    match apply_root_constant_overlay(&mut merged, overlay, layout) {
+        Ok(()) => Some(Cow::Owned(merged)),
+        Err(err) => {
+            eprintln!("uvr-hle-d3d12x: failed to resolve deferred root constants: {err}");
+            None
+        }
+    }
+}
+
 fn declared_push_constant_dwords(
     tables: &ObjectTables,
     root_signature: Option<u64>,
@@ -331,10 +355,19 @@ pub(crate) fn emit_draw_ops(
         state.root_signature,
         state.pso_descriptor.root_argument_layout.as_ref(),
     );
+    let Some(resolved_constants) = resolve_push_constants(
+        ctx.tables,
+        state.root_signature,
+        state.pso_descriptor.root_argument_layout.as_ref(),
+        &state.root_constants,
+        &state.root_constant_overlay,
+    ) else {
+        return false;
+    };
     let root_inputs = RootBindingInputs {
         pipeline,
         is_compute: false,
-        root_constants: &state.root_constants,
+        root_constants: resolved_constants.as_ref(),
         declared_push_dwords,
         root_views: &state.root_views,
         root_tables: &state.root_tables,
@@ -429,10 +462,19 @@ pub(crate) fn emit_dispatch_ops(
         state.root_signature,
         state.pso_root_layout.as_ref(),
     );
+    let Some(resolved_constants) = resolve_push_constants(
+        ctx.tables,
+        state.root_signature,
+        state.pso_root_layout.as_ref(),
+        &state.root_constants,
+        &state.root_constant_overlay,
+    ) else {
+        return false;
+    };
     let root_inputs = RootBindingInputs {
         pipeline,
         is_compute: true,
-        root_constants: &state.root_constants,
+        root_constants: resolved_constants.as_ref(),
         declared_push_dwords,
         root_views: &state.root_views,
         root_tables: &state.root_tables,

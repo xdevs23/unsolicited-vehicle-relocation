@@ -10,18 +10,15 @@ use uvr_gfx_core::{
 use uvr_guest_mem::{arg_u32_at, read_unaligned};
 use uvr_runtime_core::{ComCallOutcome, DxMetricKind};
 
-use crate::abi::{
-    D3D12_COMMAND_LIST_TYPE_BUNDLE, D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, D3D12IndexBufferView,
-    D3D12VertexBufferView,
-};
+use crate::abi::{D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, D3D12IndexBufferView, D3D12VertexBufferView};
 use crate::cmdlist_com::require_open_cmd;
 use crate::error::{D3D12XError, HRESULT_E_INVALIDARG, HRESULT_S_OK};
 use crate::object_com::{com_err, com_ok};
 use crate::pso_enums::{decode_dxgi_format, decode_primitive_topology};
 use crate::state::{
-    BoundIndexBuffer, BoundVertexBuffer, BufferSource, BundleRootConstantOverlay, CommandListState,
-    D3D12XInner, DescriptorHeapState, ObjectTables, RecordedCmdOp, RecordedDispatchState,
-    RecordedDrawState, RecordedTouch,
+    BoundIndexBuffer, BoundVertexBuffer, BufferSource, CommandListState, D3D12XInner,
+    DescriptorHeapState, ObjectTables, RecordedCmdOp, RecordedDispatchState, RecordedDrawState,
+    RecordedTouch,
 };
 use crate::va_map::GpuVaMap;
 
@@ -109,17 +106,13 @@ fn push_recorded_draw_op(
     args: &[u64],
 ) {
     let pipeline_digest = pso_descriptor.pipeline_digest;
-    let is_bundle = cmd.list_type == D3D12_COMMAND_LIST_TYPE_BUNDLE;
-    let gfx_overlay = if is_bundle {
-        cmd.graphics_root_constant_overlay.clone()
-    } else {
-        BundleRootConstantOverlay::default()
-    };
+    let gfx_overlay = cmd.graphics_root_constant_overlay.clone();
     match mode {
         DrawTouchMode::GraphicsNonIndexed => {
             let draw_state = Box::new(RecordedDrawState {
                 pipeline_digest,
                 variant,
+                topology_set: cmd.primitive_topology.is_some(),
                 pso_descriptor,
                 rtv_resources: cmd.bound_rtv_resources.clone(),
                 dsv_resource: cmd.bound_dsv_resource,
@@ -148,6 +141,7 @@ fn push_recorded_draw_op(
             let draw_state = Box::new(RecordedDrawState {
                 pipeline_digest,
                 variant,
+                topology_set: cmd.primitive_topology.is_some(),
                 pso_descriptor,
                 rtv_resources: cmd.bound_rtv_resources.clone(),
                 dsv_resource: cmd.bound_dsv_resource,
@@ -177,11 +171,7 @@ fn push_recorded_draw_op(
         DrawTouchMode::Compute {
             use_thread_dimensions,
         } => {
-            let comp_overlay = if is_bundle {
-                cmd.compute_root_constant_overlay.clone()
-            } else {
-                BundleRootConstantOverlay::default()
-            };
+            let comp_overlay = cmd.compute_root_constant_overlay.clone();
             let dispatch_state = Box::new(RecordedDispatchState {
                 pipeline_digest,
                 variant,
