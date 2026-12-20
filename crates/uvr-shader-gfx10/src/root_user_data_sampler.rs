@@ -5,6 +5,7 @@ use std::collections::BTreeSet;
 use uvr_shader_core::{DecodedContainer, UserSgprContent, WaveSize};
 
 use crate::cfg::ControlFlowGraph;
+use crate::cfg_flow::solve_routed_flow;
 use crate::decoder::{DecodedProgram, Gfx10InstKind};
 use crate::descriptor_track::{
     GFX10_SGPR_COUNT, inst_written_sgpr_range, mimg_uses_sampler, smem_load_dwords,
@@ -15,16 +16,16 @@ use crate::operand::{SMEM_SOFFSET_NULL, ScalarDst, SrcOperand};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ParamOrigin {
-    Unvisited,
     Const,
     TableBase(u32),
     TableFetch(u32),
     Unknown,
 }
 
+type ParamState = [ParamOrigin; GFX10_SGPR_COUNT];
+
 const fn meet_param_origin(a: ParamOrigin, b: ParamOrigin) -> ParamOrigin {
     match (a, b) {
-        (ParamOrigin::Unvisited, other) | (other, ParamOrigin::Unvisited) => other,
         (ParamOrigin::Const, ParamOrigin::Const) => ParamOrigin::Const,
         (ParamOrigin::TableBase(p1), ParamOrigin::TableBase(p2)) if p1 == p2 => {
             ParamOrigin::TableBase(p1)
@@ -34,6 +35,10 @@ const fn meet_param_origin(a: ParamOrigin, b: ParamOrigin) -> ParamOrigin {
         }
         _ => ParamOrigin::Unknown,
     }
+}
+
+fn meet_param_states(a: &ParamState, b: &ParamState) -> ParamState {
+    std::array::from_fn(|reg| meet_param_origin(a[reg], b[reg]))
 }
 
 fn eval_param_src32(src: SrcOperand, state: &[ParamOrigin; GFX10_SGPR_COUNT]) -> ParamOrigin {
@@ -177,57 +182,20 @@ pub(crate) fn detect_sampler_table_parameters(
             *entry_slot = ParamOrigin::TableBase(parameter);
         }
     }
-    let block_count = cfg.blocks.len();
-    let mut entry_states = vec![[ParamOrigin::Unvisited; GFX10_SGPR_COUNT]; block_count];
-    let mut exit_states = vec![[ParamOrigin::Unvisited; GFX10_SGPR_COUNT]; block_count];
-    let mut visited = vec![false; block_count];
-
-    let mut changed = true;
-    while changed {
-        changed = false;
-        for (idx, block) in cfg.blocks.iter().enumerate() {
-            let mut next_entry = if idx == 0 {
-                entry
-            } else {
-                [ParamOrigin::Unvisited; GFX10_SGPR_COUNT]
-            };
-            let mut has_input = idx == 0;
-            for &pred in &block.preds {
-                if let Ok(pred_idx) = usize::try_from(pred.0)
-                    && pred_idx < block_count
-                    && visited[pred_idx]
-                {
-                    has_input = true;
-                    for reg in 0..GFX10_SGPR_COUNT {
-                        next_entry[reg] =
-                            meet_param_origin(next_entry[reg], exit_states[pred_idx][reg]);
-                    }
-                }
-            }
-            if !has_input || (visited[idx] && next_entry == entry_states[idx]) {
+    let entry_states = solve_routed_flow(cfg, entry, meet_param_states, |idx, cur| {
+        let block = &cfg.blocks[idx];
+        for inst in &program.instructions[block.inst_start..block.body_end] {
+            if cfg.folded_execz_pcs.contains(&inst.pc) {
                 continue;
             }
-            entry_states[idx] = next_entry;
-            visited[idx] = true;
-            let mut cur = next_entry;
-            for inst in &program.instructions[block.inst_start..block.body_end] {
-                if cfg.folded_execz_pcs.contains(&inst.pc) {
-                    continue;
-                }
-                step_param_inst(&inst.kind, program.wave_size, &mut cur);
-            }
-            if cur != exit_states[idx] {
-                exit_states[idx] = cur;
-                changed = true;
-            }
+            step_param_inst(&inst.kind, program.wave_size, cur);
         }
-    }
+    });
 
     for (idx, block) in cfg.blocks.iter().enumerate() {
-        if !visited[idx] {
+        let Some(mut cur) = entry_states[idx] else {
             continue;
-        }
-        let mut cur = entry_states[idx];
+        };
         for inst in &program.instructions[block.inst_start..block.body_end] {
             if cfg.folded_execz_pcs.contains(&inst.pc) {
                 continue;

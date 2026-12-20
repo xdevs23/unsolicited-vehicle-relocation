@@ -6,6 +6,7 @@ use uvr_gfx10_desc::decode_gfx10_inline_sampler_descriptor;
 use uvr_shader_core::{BlockId, ResourceBinding, SamplerDesc, WaveSize};
 
 use crate::cfg::ControlFlowGraph;
+use crate::cfg_flow::solve_routed_flow;
 use crate::decoder::{DecodedProgram, Gfx10InstKind};
 use crate::descriptor_flow::{DescriptorFlowAnalysis, ResolvedBindings};
 use crate::descriptor_track::{
@@ -17,7 +18,6 @@ use crate::operand::{ScalarDst, SrcOperand};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SgprConst {
-    Unvisited,
     Known(u32),
     Unknown,
 }
@@ -26,10 +26,13 @@ type SgprState = [SgprConst; GFX10_SGPR_COUNT];
 
 const fn meet_value(a: SgprConst, b: SgprConst) -> SgprConst {
     match (a, b) {
-        (SgprConst::Unvisited, other) | (other, SgprConst::Unvisited) => other,
         (SgprConst::Known(x), SgprConst::Known(y)) if x == y => SgprConst::Known(x),
         _ => SgprConst::Unknown,
     }
+}
+
+fn meet_const_states(a: &SgprState, b: &SgprState) -> SgprState {
+    std::array::from_fn(|reg| meet_value(a[reg], b[reg]))
 }
 
 fn eval_const_src32(src: SrcOperand, state: &SgprState) -> SgprConst {
@@ -144,57 +147,23 @@ fn find_inline_sampler_pcs(
     program: &DecodedProgram,
     cfg: &ControlFlowGraph,
 ) -> HashMap<(BlockId, usize), SamplerDesc> {
-    let block_count = cfg.blocks.len();
-    let mut entry_states = vec![[SgprConst::Unvisited; GFX10_SGPR_COUNT]; block_count];
-    let mut exit_states = vec![[SgprConst::Unvisited; GFX10_SGPR_COUNT]; block_count];
-    let mut visited = vec![false; block_count];
-
-    let mut changed = true;
-    while changed {
-        changed = false;
-        for (idx, block) in cfg.blocks.iter().enumerate() {
-            let mut next_entry = if idx == 0 {
-                [SgprConst::Unknown; GFX10_SGPR_COUNT]
-            } else {
-                [SgprConst::Unvisited; GFX10_SGPR_COUNT]
-            };
-            let mut has_input = idx == 0;
-            for &pred in &block.preds {
-                let Ok(pred_idx) = usize::try_from(pred.0) else {
-                    continue;
-                };
-                if pred_idx < block_count && visited[pred_idx] {
-                    has_input = true;
-                    for reg in 0..GFX10_SGPR_COUNT {
-                        next_entry[reg] = meet_value(next_entry[reg], exit_states[pred_idx][reg]);
-                    }
-                }
-            }
-            if !has_input {
-                continue;
-            }
-            if visited[idx] && next_entry == entry_states[idx] {
-                continue;
-            }
-            entry_states[idx] = next_entry;
-            visited[idx] = true;
-            let mut cur = next_entry;
+    let entry_states = solve_routed_flow(
+        cfg,
+        [SgprConst::Unknown; GFX10_SGPR_COUNT],
+        meet_const_states,
+        |idx, cur| {
+            let block = &cfg.blocks[idx];
             for inst in &program.instructions[block.inst_start..block.inst_end] {
-                step_inst(&inst.kind, program.wave_size, &mut cur);
+                step_inst(&inst.kind, program.wave_size, cur);
             }
-            if cur != exit_states[idx] {
-                exit_states[idx] = cur;
-                changed = true;
-            }
-        }
-    }
+        },
+    );
 
     let mut inline_pcs = HashMap::new();
     for (idx, block) in cfg.blocks.iter().enumerate() {
-        if !visited[idx] {
+        let Some(mut cur) = entry_states[idx] else {
             continue;
-        }
-        let mut cur = entry_states[idx];
+        };
         for inst in &program.instructions[block.inst_start..block.inst_end] {
             if let Gfx10InstKind::Mimg {
                 op: op @ 0x20..=0x5F,

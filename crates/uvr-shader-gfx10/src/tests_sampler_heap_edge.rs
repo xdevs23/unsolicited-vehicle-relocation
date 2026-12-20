@@ -175,7 +175,6 @@ fn rejects_non_zero_heap_high_sgpr_bad_width_negative_null_offset_and_srsrc_over
 fn meet_origin_is_commutative_associative_and_idempotent() {
     use std::collections::BTreeSet;
     let samples = [
-        SgprOrigin::Unvisited,
         SgprOrigin::Const(0),
         SgprOrigin::Const(7),
         SgprOrigin::UserBase(UserSgprContent::SamplerHeapBase),
@@ -211,8 +210,6 @@ fn meet_origin_is_commutative_associative_and_idempotent() {
     ];
     for a in &samples {
         assert_eq!(meet_origin(a, a), *a);
-        assert_eq!(meet_origin(&SgprOrigin::Unvisited, a), *a);
-        assert_eq!(meet_origin(a, &SgprOrigin::Unvisited), *a);
         for b in &samples {
             assert_eq!(meet_origin(a, b), meet_origin(b, a));
             for c in &samples {

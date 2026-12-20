@@ -75,7 +75,6 @@ pub(crate) fn table_stride_dwords(root_layout: &RootArgumentLayout, parameter: u
 
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub(crate) enum SgprOrigin {
-    Unvisited,
     Const(u32),
     UserBase(UserSgprContent),
     RootDescriptorLo {
@@ -104,8 +103,8 @@ pub(crate) enum SgprOrigin {
 
 pub(crate) type SgprFlowState = [SgprOrigin; GFX10_SGPR_COUNT];
 
-pub(crate) fn unvisited_flow_state() -> SgprFlowState {
-    std::array::from_fn(|_| SgprOrigin::Unvisited)
+pub(crate) fn meet_flow_states(a: &SgprFlowState, b: &SgprFlowState) -> SgprFlowState {
+    std::array::from_fn(|reg| meet_origin(&a[reg], &b[reg]))
 }
 
 const fn origin_source_flag(origin: &SgprOrigin) -> ConflictSources {
@@ -140,7 +139,7 @@ const fn origin_source_flag(origin: &SgprOrigin) -> ConflictSources {
             heap: DescriptorHeapKind::Resource,
             ..
         } => ConflictSources::RESOURCE_HEAP_FETCH,
-        SgprOrigin::Unknown | SgprOrigin::Unvisited => ConflictSources::UNKNOWN,
+        SgprOrigin::Unknown => ConflictSources::UNKNOWN,
         SgprOrigin::Conflict(flags) => *flags,
     }
 }
@@ -172,10 +171,7 @@ fn push_table_candidates(
 }
 
 pub(crate) fn meet_origin(a: &SgprOrigin, b: &SgprOrigin) -> SgprOrigin {
-    if *a == SgprOrigin::Unvisited {
-        return b.clone();
-    }
-    if *b == SgprOrigin::Unvisited || a == b {
+    if a == b {
         return a.clone();
     }
     let mut merged = BTreeSet::new();

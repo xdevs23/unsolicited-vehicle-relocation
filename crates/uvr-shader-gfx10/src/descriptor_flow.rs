@@ -7,17 +7,18 @@ use uvr_shader_core::{
 };
 
 use crate::cfg::ControlFlowGraph;
+use crate::cfg_flow::solve_routed_flow;
 use crate::decoder::{DecodedProgram, Gfx10InstKind};
 use crate::descriptor_flow_lattice::{
-    ConflictSources, FlowStepEnv, SgprFlowState, SgprOrigin, build_entry_state, meet_origin,
-    step_flow_inst, unvisited_flow_state,
+    ConflictSources, FlowStepEnv, SgprFlowState, SgprOrigin, build_entry_state, meet_flow_states,
+    step_flow_inst,
 };
 use crate::descriptor_flow_resolve::{
     DescriptorOriginResolution, record_inst_descriptor_resolutions, validate_smem_table_fetch,
 };
 use crate::descriptor_track::{
-    GFX10_SGPR_COUNT, inst_reads_scalar_range, inst_uses_resource_descriptor, mimg_uses_sampler,
-    smem_is_cache_op, smem_load_dwords, smem_uses_buffer_descriptor,
+    inst_reads_scalar_range, inst_uses_resource_descriptor, mimg_uses_sampler, smem_is_cache_op,
+    smem_load_dwords, smem_uses_buffer_descriptor,
 };
 use crate::opcodes::{SOP1_OP_MOV_B32, SOP1_OP_MOV_B64};
 use crate::operand::ScalarDst;
@@ -357,62 +358,23 @@ fn solve_descriptor_flow_states(
     program: &DecodedProgram,
     cfg: &ControlFlowGraph,
     root_layout: &RootArgumentLayout,
-) -> (Vec<SgprFlowState>, Vec<bool>) {
-    let block_count = cfg.blocks.len();
+) -> Vec<Option<SgprFlowState>> {
     let entry_init = build_entry_state(container);
-    let mut entry_states: Vec<SgprFlowState> =
-        (0..block_count).map(|_| unvisited_flow_state()).collect();
-    let mut exit_states: Vec<SgprFlowState> =
-        (0..block_count).map(|_| unvisited_flow_state()).collect();
-    let mut visited = vec![false; block_count];
-
-    let mut changed = true;
-    while changed {
-        changed = false;
-        for (idx, block) in cfg.blocks.iter().enumerate() {
-            let mut next_entry = if idx == 0 {
-                entry_init.clone()
-            } else {
-                unvisited_flow_state()
-            };
-            let mut has_input = idx == 0;
-            for &pred in &block.preds {
-                let Ok(pred_idx) = usize::try_from(pred.0) else {
-                    continue;
-                };
-                if pred_idx < block_count && visited[pred_idx] {
-                    has_input = true;
-                    for reg in 0..GFX10_SGPR_COUNT {
-                        next_entry[reg] =
-                            meet_origin(&next_entry[reg], &exit_states[pred_idx][reg]);
-                    }
-                }
-            }
-            if !has_input || (visited[idx] && next_entry == entry_states[idx]) {
+    let env = FlowStepEnv {
+        wave_size: program.wave_size,
+        root_layout,
+        spilled_slots: &container.user_sgpr_layout.spilled_slots,
+    };
+    solve_routed_flow(cfg, entry_init, meet_flow_states, |idx, cur| {
+        let block = &cfg.blocks[idx];
+        let mut none_out = None;
+        for inst in &program.instructions[block.inst_start..block.body_end] {
+            if cfg.folded_execz_pcs.contains(&inst.pc) {
                 continue;
             }
-            entry_states[idx].clone_from(&next_entry);
-            visited[idx] = true;
-            let mut cur = next_entry;
-            let mut none_out = None;
-            let env = FlowStepEnv {
-                wave_size: program.wave_size,
-                root_layout,
-                spilled_slots: &container.user_sgpr_layout.spilled_slots,
-            };
-            for inst in &program.instructions[block.inst_start..block.body_end] {
-                if cfg.folded_execz_pcs.contains(&inst.pc) {
-                    continue;
-                }
-                step_flow_inst(&inst.kind, env, &mut cur, block.id, inst.pc, &mut none_out);
-            }
-            if cur != exit_states[idx] {
-                exit_states[idx] = cur;
-                changed = true;
-            }
+            step_flow_inst(&inst.kind, env, cur, block.id, inst.pc, &mut none_out);
         }
-    }
-    (entry_states, visited)
+    })
 }
 
 pub fn analyze_descriptor_flow(
@@ -421,14 +383,12 @@ pub fn analyze_descriptor_flow(
     cfg: &ControlFlowGraph,
     root_layout: &RootArgumentLayout,
 ) -> Result<DescriptorFlowAnalysis, ShaderError> {
-    let (entry_states, visited) =
-        solve_descriptor_flow_states(container, program, cfg, root_layout);
+    let entry_states = solve_descriptor_flow_states(container, program, cfg, root_layout);
     let mut analysis = DescriptorFlowAnalysis::default();
     for (idx, block) in cfg.blocks.iter().enumerate() {
-        if !visited[idx] {
+        let Some(mut cur) = entry_states[idx].clone() else {
             continue;
-        }
-        let mut cur = entry_states[idx].clone();
+        };
         for inst in &program.instructions[block.inst_start..block.body_end] {
             if cfg.folded_execz_pcs.contains(&inst.pc) {
                 continue;

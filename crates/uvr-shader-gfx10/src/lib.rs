@@ -4,6 +4,7 @@
 mod cfg;
 mod cfg_dom;
 mod cfg_execz_fold;
+mod cfg_flow;
 mod cfg_graph;
 mod cfg_ladder;
 mod cfg_ladder_scope;
@@ -93,6 +94,8 @@ mod tests_compute_ops;
 mod tests_console_ops;
 #[cfg(test)]
 mod tests_decode;
+#[cfg(test)]
+mod tests_descriptor_flow_conflicts;
 #[cfg(test)]
 mod tests_descriptor_track;
 #[cfg(test)]
