@@ -3,19 +3,20 @@
 use std::collections::HashMap;
 
 use uvr_shader_core::{
-    BlockId, DecodedContainer, InterpolationMode, IrModule, IrType, RootArgumentLayout,
+    BlockId, DecodedContainer, InterpolationMode, IrErrorKind, IrModule, RootArgumentLayout,
     ShaderError, ValueId, WaveSize,
 };
 
 use crate::cfg::ControlFlowGraph;
 use crate::decoder::{DecodedProgram, Gfx10InstKind};
-use crate::descriptor_flow::{DescriptorFlowAnalysis, analyze_descriptor_flow};
+use crate::descriptor_flow::{DescriptorFlowAnalysis, ResolvedBindings, analyze_descriptor_flow};
 use crate::descriptor_track::{DescriptorFetchKind, find_descriptor_fetch_pcs, ranges_overlap};
 use crate::inline_sampler::InlineSamplerTracker;
 use crate::ir_dce::eliminate_dead_instructions;
 use crate::lift_atomic::lift_ds_or_flat;
 use crate::lift_bindings::reconcile_bindings;
 use crate::lift_cfg::emit_cfg_terminator;
+use crate::lift_dispatch::{ActiveLoopHeader, BlockCseCache};
 use crate::lift_dpp::ActiveDpp;
 use crate::lift_exp::{ExpArgs, lift_exp, lift_vintrp};
 use crate::lift_image::{MimgArgs, lift_mimg};
@@ -32,66 +33,26 @@ use crate::root_user_data::resolve_effective_root_layout;
 use crate::ssa::SsaBuilder;
 use crate::uniformity::resolve_sampler_heap_uniformity;
 
-#[derive(Default)]
-pub struct BlockCseCache {
-    pub active_lane: Option<(Option<ValueId>, Option<ValueId>, ValueId)>,
-    pair_to_u64: HashMap<(ValueId, ValueId), ValueId>,
-    u64_to_pair: HashMap<ValueId, (ValueId, ValueId)>,
-    bitcasts: HashMap<(ValueId, IrType), ValueId>,
-}
-
-impl BlockCseCache {
-    pub fn clear(&mut self) {
-        self.active_lane = None;
-        self.pair_to_u64.clear();
-        self.u64_to_pair.clear();
-        self.bitcasts.clear();
-    }
-
-    #[must_use]
-    pub fn get_pair_u64(&self, lo: ValueId, hi: ValueId) -> Option<ValueId> {
-        self.pair_to_u64.get(&(lo, hi)).copied()
-    }
-
-    pub fn record_pair_u64(&mut self, lo: ValueId, hi: ValueId, packed: ValueId) {
-        self.pair_to_u64.extend([((lo, hi), packed)]);
-    }
-
-    #[must_use]
-    pub fn get_u64_pair(&self, val: ValueId) -> Option<(ValueId, ValueId)> {
-        self.u64_to_pair.get(&val).copied()
-    }
-
-    pub fn record_u64_pair(&mut self, val: ValueId, pair: (ValueId, ValueId)) {
-        self.u64_to_pair.extend([(val, pair)]);
-    }
-
-    #[must_use]
-    pub fn get_bitcast(&self, val: ValueId, ty: IrType) -> Option<ValueId> {
-        self.bitcasts.get(&(val, ty)).copied()
-    }
-
-    pub fn record_bitcast(&mut self, val: ValueId, ty: IrType, result: ValueId) {
-        self.bitcasts.extend([((val, ty), result)]);
-    }
-}
-
 pub struct LiftContext<'a> {
     pub container: &'a DecodedContainer,
     pub ssa: SsaBuilder,
     pub descriptor_fetch_pcs: HashMap<usize, DescriptorFetchKind>,
     pub descriptor_flow: DescriptorFlowAnalysis,
+    pub resource_heap_fallback_base: u32,
     pub sgpr_descriptor_slot: HashMap<u8, (u32, u8)>,
     pub cse_cache: BlockCseCache,
     pub inline_samplers: InlineSamplerTracker,
     pub max_vgpr: u8,
     pub active_dpp: Option<ActiveDpp>,
+    pub cur_cfg_block: BlockId,
+    pub(crate) active_loop_header: Option<ActiveLoopHeader>,
 }
 
 struct LiftInit {
     has_exec_writes: bool,
     descriptor_fetch_pcs: HashMap<usize, DescriptorFetchKind>,
     descriptor_flow: DescriptorFlowAnalysis,
+    resource_heap_fallback_base: u32,
     inline_samplers: InlineSamplerTracker,
     max_vgpr: u8,
 }
@@ -111,11 +72,14 @@ impl<'a> LiftContext<'a> {
             ssa,
             descriptor_fetch_pcs: init.descriptor_fetch_pcs,
             descriptor_flow: init.descriptor_flow,
+            resource_heap_fallback_base: init.resource_heap_fallback_base,
             sgpr_descriptor_slot: HashMap::new(),
             cse_cache: BlockCseCache::default(),
             inline_samplers: init.inline_samplers,
             max_vgpr: init.max_vgpr,
             active_dpp: None,
+            cur_cfg_block: BlockId(0),
+            active_loop_header: None,
         }
     }
 
@@ -124,10 +88,39 @@ impl<'a> LiftContext<'a> {
         self.active_dpp.and_then(|dpp| dpp.write_mask)
     }
 
-    pub fn resolve_descriptor_slot(&self, base_sgpr: u8) -> u32 {
-        self.sgpr_descriptor_slot
-            .get(&base_sgpr)
-            .map_or_else(|| u32::from(base_sgpr / 4), |&(slot, _)| slot)
+    pub fn resolve_descriptor_slots(
+        &self,
+        pc: usize,
+        base_sgpr: u8,
+        dwords: u8,
+    ) -> Result<Vec<u32>, ShaderError> {
+        let block = self.cur_cfg_block;
+        match self
+            .descriptor_flow
+            .resolve_descriptor_bindings(block, pc, base_sgpr, dwords)?
+        {
+            ResolvedBindings::Single(binding) => return Ok(vec![binding]),
+            ResolvedBindings::Multi(bindings) => return Ok(bindings),
+            ResolvedBindings::Fallback => {}
+        }
+        if !self.container.user_sgpr_layout.slots.is_empty()
+            && self
+                .descriptor_flow
+                .is_resource_heap_descriptor(block, pc, base_sgpr, dwords)
+        {
+            let binding = self
+                .resource_heap_fallback_base
+                .checked_add(u32::from(base_sgpr / 4))
+                .ok_or(ShaderError::InvalidIr {
+                    block,
+                    reason: IrErrorKind::DescriptorBindingOverflow,
+                })?;
+            return Ok(vec![binding]);
+        }
+        Ok(vec![self.sgpr_descriptor_slot.get(&base_sgpr).map_or_else(
+            || u32::from(base_sgpr / 4),
+            |&(slot, _)| slot,
+        )])
     }
 
     pub fn clear_descriptor_slot_range(&mut self, base: u8, count: u8) {
@@ -156,7 +149,7 @@ impl<'a> LiftContext<'a> {
 
     fn lift_image_or_exp(
         &mut self,
-        block: BlockId,
+        cur_block: &mut BlockId,
         inst: &Gfx10InstKind,
         pc: usize,
     ) -> Result<(), ShaderError> {
@@ -168,7 +161,7 @@ impl<'a> LiftContext<'a> {
                 attr_chan,
                 ..
             } => {
-                lift_vintrp(self, block, *op, *vdst, *attr, *attr_chan);
+                lift_vintrp(self, *cur_block, *op, *vdst, *attr, *attr_chan);
                 Ok(())
             }
             Gfx10InstKind::Mimg {
@@ -179,11 +172,12 @@ impl<'a> LiftContext<'a> {
                 vaddrs,
                 srsrc,
                 ssamp,
+                r128,
                 glc,
                 ..
             } => lift_mimg(
                 self,
-                block,
+                cur_block,
                 &MimgArgs {
                     op: *op,
                     dmask: *dmask,
@@ -192,6 +186,7 @@ impl<'a> LiftContext<'a> {
                     vaddrs,
                     srsrc: *srsrc,
                     ssamp: *ssamp,
+                    r128: *r128,
                     glc: *glc,
                 },
                 pc,
@@ -206,7 +201,7 @@ impl<'a> LiftContext<'a> {
             } => {
                 lift_exp(
                     self,
-                    block,
+                    *cur_block,
                     &ExpArgs {
                         en: *en,
                         target: *target,
@@ -218,13 +213,13 @@ impl<'a> LiftContext<'a> {
                 );
                 Ok(())
             }
-            _ => lift_ds_or_flat(self, block, inst, pc),
+            _ => lift_ds_or_flat(self, *cur_block, inst, pc),
         }
     }
 
     fn lift_mem_instruction(
         &mut self,
-        block: BlockId,
+        cur_block: &mut BlockId,
         inst: &Gfx10InstKind,
         pc: usize,
     ) -> Result<(), ShaderError> {
@@ -238,7 +233,7 @@ impl<'a> LiftContext<'a> {
                 ..
             } => lift_smem(
                 self,
-                block,
+                cur_block,
                 &SmemArgs {
                     op: *op,
                     sdata: *sdata,
@@ -286,34 +281,38 @@ impl<'a> LiftContext<'a> {
                     glc,
                 };
                 if is_mubuf {
-                    lift_mubuf(self, block, &args, pc)
+                    lift_mubuf(self, cur_block, &args, pc)
                 } else {
-                    lift_mtbuf(self, block, &args, pc)
+                    lift_mtbuf(self, cur_block, &args, pc)
                 }
             }
-            _ => self.lift_image_or_exp(block, inst, pc),
+            _ => self.lift_image_or_exp(cur_block, inst, pc),
         }
     }
 
     fn lift_instruction(
         &mut self,
-        block: BlockId,
+        cur_block: &mut BlockId,
         inst: &Gfx10InstKind,
         pc: usize,
     ) -> Result<(), ShaderError> {
         match inst {
-            Gfx10InstKind::Sopp { op, .. } => lift_sopp_body(self, block, *op, pc),
-            Gfx10InstKind::Sopc { op, src0, src1 } => lift_sopc(self, block, *op, *src0, *src1, pc),
-            Gfx10InstKind::Sop1 { op, sdst, src0 } => lift_sop1(self, block, *op, *sdst, *src0, pc),
+            Gfx10InstKind::Sopp { op, .. } => lift_sopp_body(self, *cur_block, *op, pc),
+            Gfx10InstKind::Sopc { op, src0, src1 } => {
+                lift_sopc(self, *cur_block, *op, *src0, *src1, pc)
+            }
+            Gfx10InstKind::Sop1 { op, sdst, src0 } => {
+                lift_sop1(self, *cur_block, *op, *sdst, *src0, pc)
+            }
             Gfx10InstKind::Sopk {
                 op, sdst, simm16, ..
-            } => lift_sopk(self, block, *op, *sdst, *simm16, pc),
+            } => lift_sopk(self, *cur_block, *op, *sdst, *simm16, pc),
             Gfx10InstKind::Sop2 {
                 op,
                 sdst,
                 src0,
                 src1,
-            } => lift_sop2(self, block, *op, *sdst, *src0, *src1, pc),
+            } => lift_sop2(self, *cur_block, *op, *sdst, *src0, *src1, pc),
             Gfx10InstKind::Vop {
                 op,
                 vdst,
@@ -325,7 +324,7 @@ impl<'a> LiftContext<'a> {
                 modifiers,
             } => lift_vop(
                 self,
-                block,
+                *cur_block,
                 &VopArgs {
                     op: *op,
                     vdst: *vdst,
@@ -351,7 +350,7 @@ impl<'a> LiftContext<'a> {
                 neg_hi,
             } => lift_vop3p(
                 self,
-                block,
+                *cur_block,
                 &Vop3pArgs {
                     op: *op,
                     vdst: *vdst,
@@ -366,7 +365,7 @@ impl<'a> LiftContext<'a> {
                 },
                 pc,
             ),
-            _ => self.lift_mem_instruction(block, inst, pc),
+            _ => self.lift_mem_instruction(cur_block, inst, pc),
         }
     }
 }
@@ -377,10 +376,31 @@ pub fn lift_module(
     cfg: &ControlFlowGraph,
     root_layout: Option<&RootArgumentLayout>,
 ) -> Result<IrModule, ShaderError> {
-    let effective_root_layout = resolve_effective_root_layout(container, root_layout)?;
+    let effective_root_layout =
+        resolve_effective_root_layout(container, program, cfg, root_layout)?;
+    let total_bounded = effective_root_layout
+        .total_bounded_resource_bindings()
+        .ok_or(ShaderError::InvalidIr {
+            block: BlockId(0),
+            reason: IrErrorKind::DescriptorBindingOverflow,
+        })?;
     let has_exec_writes = program_writes_exec(program);
     let descriptor_fetch_pcs = find_descriptor_fetch_pcs(program);
-    let descriptor_flow = analyze_descriptor_flow(container, program, cfg)?;
+    let descriptor_flow = analyze_descriptor_flow(container, program, cfg, &effective_root_layout)?;
+    let resource_heap_fallback_base = if effective_root_layout.has_unbounded_resource_table() {
+        match descriptor_flow.max_resolved_resource_binding() {
+            Some(max_b) => max_b
+                .checked_add(1)
+                .ok_or(ShaderError::InvalidIr {
+                    block: BlockId(0),
+                    reason: IrErrorKind::DescriptorBindingOverflow,
+                })?
+                .max(total_bounded),
+            None => total_bounded,
+        }
+    } else {
+        total_bounded
+    };
     let inline_samplers = InlineSamplerTracker::analyze(
         program,
         cfg,
@@ -397,6 +417,7 @@ pub fn lift_module(
             has_exec_writes,
             descriptor_fetch_pcs,
             descriptor_flow,
+            resource_heap_fallback_base,
             inline_samplers,
             max_vgpr,
         },
@@ -408,18 +429,27 @@ pub fn lift_module(
 
     for cfg_block in &cfg.blocks {
         ctx.cse_cache.clear();
+        ctx.cur_cfg_block = cfg_block.id;
+        ctx.active_loop_header = cfg_block.loop_header.map(|info| ActiveLoopHeader {
+            header_block: cfg_block.id,
+            merge_block: info.merge_block,
+            continue_block: info.continue_block,
+            split_done: false,
+            synthetic_continue: None,
+        });
         if !cfg.back_edge_preds.contains_key(&cfg_block.id) {
             ctx.ssa.seal_block(cfg_block.id);
         }
 
+        let mut cur_block = cfg_block.id;
         for inst in &program.instructions[cfg_block.inst_start..cfg_block.body_end] {
             if cfg.folded_execz_pcs.contains(&inst.pc) {
                 continue;
             }
-            ctx.lift_instruction(cfg_block.id, &inst.kind, inst.pc)?;
+            ctx.lift_instruction(&mut cur_block, &inst.kind, inst.pc)?;
         }
 
-        emit_cfg_terminator(&mut ctx, cfg_block)?;
+        emit_cfg_terminator(&mut ctx, cfg_block, cur_block)?;
     }
 
     for &header_id in cfg.back_edge_preds.keys() {

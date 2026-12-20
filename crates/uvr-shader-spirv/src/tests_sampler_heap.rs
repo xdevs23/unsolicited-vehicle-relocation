@@ -69,7 +69,10 @@ fn sampler_heap_module(uniformity: IndexUniformity) -> IrModule {
             ),
         ],
         root_argument_layout: RootArgumentLayout::new(vec![
-            RootArgumentKind::DescriptorTable,
+            RootArgumentKind::DescriptorTable {
+                num_descriptors: Some(2),
+                is_sampler: false,
+            },
             RootArgumentKind::RootConstants {
                 num_32bit_values: 2,
             },

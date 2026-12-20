@@ -123,23 +123,101 @@ impl RootSignatureModel {
         decode_rts0_payload(rts0)
     }
 
-    #[must_use]
-    pub fn to_root_argument_layout(&self) -> RootArgumentLayout {
-        RootArgumentLayout::new(
-            self.parameters
-                .iter()
-                .map(|param| match param.kind {
-                    RootParameterKind::DescriptorTable(_) => RootArgumentKind::DescriptorTable,
-                    RootParameterKind::Constants {
-                        num_32bit_values, ..
-                    } => RootArgumentKind::RootConstants { num_32bit_values },
-                    RootParameterKind::Cbv { .. } => RootArgumentKind::RootCbv,
-                    RootParameterKind::Srv { .. } => RootArgumentKind::RootSrv,
-                    RootParameterKind::Uav { .. } => RootArgumentKind::RootUav,
-                })
-                .collect(),
-        )
+    pub fn to_root_argument_layout(&self) -> Result<RootArgumentLayout, RootSigErrorKind> {
+        let mut params = Vec::with_capacity(self.parameters.len());
+        let mut has_unbounded_resource = false;
+        let mut has_unbounded_sampler = false;
+        for param in &self.parameters {
+            let kind = match &param.kind {
+                RootParameterKind::DescriptorTable(ranges) => {
+                    let table = descriptor_table_kind(ranges)?;
+                    if let RootArgumentKind::DescriptorTable {
+                        num_descriptors: None,
+                        is_sampler,
+                    } = table
+                    {
+                        let slot = if is_sampler {
+                            &mut has_unbounded_sampler
+                        } else {
+                            &mut has_unbounded_resource
+                        };
+                        if *slot {
+                            return Err(RootSigErrorKind::DuplicateUnboundedDescriptorTable);
+                        }
+                        *slot = true;
+                    }
+                    table
+                }
+                RootParameterKind::Constants {
+                    num_32bit_values, ..
+                } => RootArgumentKind::RootConstants {
+                    num_32bit_values: *num_32bit_values,
+                },
+                RootParameterKind::Cbv { .. } => RootArgumentKind::RootCbv,
+                RootParameterKind::Srv { .. } => RootArgumentKind::RootSrv,
+                RootParameterKind::Uav { .. } => RootArgumentKind::RootUav,
+            };
+            params.push(kind);
+        }
+        let mut static_sampler_slot_end = 0u32;
+        for sampler in &self.static_samplers {
+            let end = sampler
+                .shader_register
+                .checked_add(1)
+                .ok_or(RootSigErrorKind::SizeOverflow)?;
+            static_sampler_slot_end = static_sampler_slot_end.max(end);
+        }
+        Ok(RootArgumentLayout::new(params).with_static_sampler_slot_end(static_sampler_slot_end))
     }
+}
+
+fn descriptor_table_kind(
+    ranges: &[DescriptorRangeModel],
+) -> Result<RootArgumentKind, RootSigErrorKind> {
+    let Some(first) = ranges.first() else {
+        return Ok(RootArgumentKind::DescriptorTable {
+            num_descriptors: Some(0),
+            is_sampler: false,
+        });
+    };
+    if first.range_type > D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER {
+        return Err(RootSigErrorKind::InvalidRangeType {
+            range_type: first.range_type,
+        });
+    }
+    let is_sampler = first.range_type == D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER;
+    let mut cursor: Option<u32> = Some(0);
+    let mut max_end = 0u32;
+    let mut unbounded = false;
+    for range in ranges {
+        if range.range_type > D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER {
+            return Err(RootSigErrorKind::InvalidRangeType {
+                range_type: range.range_type,
+            });
+        }
+        if (range.range_type == D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER) != is_sampler {
+            return Err(RootSigErrorKind::MixedDescriptorTableRangeTypes);
+        }
+        let start = if range.offset_in_descriptors_from_table_start == u32::MAX {
+            cursor.ok_or(RootSigErrorKind::SizeOverflow)?
+        } else {
+            range.offset_in_descriptors_from_table_start
+        };
+        if range.num_descriptors == u32::MAX {
+            unbounded = true;
+            cursor = None;
+        } else {
+            let end = start
+                .checked_add(range.num_descriptors)
+                .ok_or(RootSigErrorKind::SizeOverflow)?;
+            max_end = max_end.max(end);
+            cursor = Some(end);
+        }
+    }
+    Ok(RootArgumentKind::DescriptorTable {
+        num_descriptors: (!unbounded).then_some(max_end),
+        is_sampler,
+    })
 }
 
 fn convert_param_kind(kind: &RootParameterKind, strip: bool, upgrading: bool) -> RootParameterKind {

@@ -221,6 +221,7 @@ pub struct RecordedDrawState {
 pub struct RecordedDispatchState {
     pub pipeline_digest: ContentDigest,
     pub variant: DrawVariantKey,
+    pub pso_root_layout: Option<RootArgumentLayout>,
     pub root_constants: Vec<u32>,
     pub root_constant_overlay: BundleRootConstantOverlay,
     pub root_views: Vec<BoundRootView>,

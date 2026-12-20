@@ -1,18 +1,24 @@
 // SPDX-License-Identifier: MIT
 
-use uvr_shader_core::{DecodedContainer, UserSgprContent, WaveSize};
+use std::collections::BTreeSet;
+
+use uvr_shader_core::{BlockId, DecodedContainer, RootArgumentLayout, UserSgprContent, WaveSize};
 
 use crate::decoder::Gfx10InstKind;
-use crate::descriptor_flow::{DescriptorFlowAnalysis, DescriptorHeapKind};
+use crate::descriptor_flow::{DescriptorFlowAnalysis, DescriptorHeapKind, TableFetchInfo};
 use crate::descriptor_track::{
-    GFX10_SGPR_COUNT, SAMPLER_SLOT_STRIDE_BYTES, inst_written_sgpr_range, smem_load_dwords,
-    smem_uses_buffer_descriptor,
+    DESCRIPTOR_SLOT_STRIDE_BYTES, GFX10_SGPR_COUNT, SAMPLER_SLOT_STRIDE_BYTES,
+    inst_written_sgpr_range, smem_load_dwords, smem_uses_buffer_descriptor,
 };
 use crate::opcodes::{SOP1_OP_MOV_B32, SOP1_OP_MOV_B64, SOPK_OP_MOVK_I32};
 use crate::operand::{SMEM_SOFFSET_NULL, ScalarDst, SrcOperand};
 
+const RESOURCE_TABLE_STRIDE_DWORDS: u8 = 8;
+const SAMPLER_TABLE_STRIDE_DWORDS: u8 = 4;
+const MAX_TABLE_CANDIDATES: usize = 16;
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) struct ConflictSources(u8);
+pub(crate) struct ConflictSources(u16);
 
 impl ConflictSources {
     pub(crate) const CONST: Self = Self(1 << 0);
@@ -23,6 +29,7 @@ impl ConflictSources {
     pub(crate) const SAMPLER_HEAP_FETCH: Self = Self(1 << 5);
     pub(crate) const RESOURCE_HEAP_FETCH: Self = Self(1 << 6);
     pub(crate) const UNKNOWN: Self = Self(1 << 7);
+    pub(crate) const ROOT_DESCRIPTOR: Self = Self(1 << 8);
 
     #[must_use]
     pub(crate) const fn union(self, other: Self) -> Self {
@@ -35,20 +42,56 @@ impl ConflictSources {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) fn table_stride_bytes(root_layout: &RootArgumentLayout, parameter: u32) -> u32 {
+    if root_layout.table_is_sampler(parameter) == Some(true) {
+        SAMPLER_SLOT_STRIDE_BYTES
+    } else {
+        DESCRIPTOR_SLOT_STRIDE_BYTES
+    }
+}
+
+pub(crate) fn table_stride_dwords(root_layout: &RootArgumentLayout, parameter: u32) -> u8 {
+    if root_layout.table_is_sampler(parameter) == Some(true) {
+        SAMPLER_TABLE_STRIDE_DWORDS
+    } else {
+        RESOURCE_TABLE_STRIDE_DWORDS
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
 pub(crate) enum SgprOrigin {
     Unvisited,
     Const(u32),
     UserBase(UserSgprContent),
-    TableFetch { parameter: u32, slot: u32 },
-    HeapFetch { heap: DescriptorHeapKind, lane: u8 },
+    RootDescriptorLo {
+        parameter: u32,
+    },
+    RootDescriptorHi {
+        parameter: u32,
+    },
+    TableFetch {
+        parameter: u32,
+        slot: u32,
+    },
+    TableSet {
+        entries: BTreeSet<(u32, u32)>,
+        has_unknown: bool,
+    },
+    HeapFetch {
+        heap: DescriptorHeapKind,
+        lane: u8,
+    },
     Unknown,
     Conflict(ConflictSources),
 }
 
 pub(crate) type SgprFlowState = [SgprOrigin; GFX10_SGPR_COUNT];
 
-const fn origin_source_flag(origin: SgprOrigin) -> ConflictSources {
+pub(crate) fn unvisited_flow_state() -> SgprFlowState {
+    std::array::from_fn(|_| SgprOrigin::Unvisited)
+}
+
+const fn origin_source_flag(origin: &SgprOrigin) -> ConflictSources {
     match origin {
         SgprOrigin::Const(_) => ConflictSources::CONST,
         SgprOrigin::UserBase(UserSgprContent::SamplerHeapBase) => {
@@ -57,8 +100,18 @@ const fn origin_source_flag(origin: SgprOrigin) -> ConflictSources {
         SgprOrigin::UserBase(UserSgprContent::ResourceHeapBase) => {
             ConflictSources::RESOURCE_HEAP_BASE
         }
+        SgprOrigin::UserBase(UserSgprContent::RootDescriptor { .. })
+        | SgprOrigin::RootDescriptorLo { .. }
+        | SgprOrigin::RootDescriptorHi { .. } => ConflictSources::ROOT_DESCRIPTOR,
         SgprOrigin::UserBase(_) => ConflictSources::USER_OTHER,
         SgprOrigin::TableFetch { .. } => ConflictSources::TABLE_FETCH,
+        SgprOrigin::TableSet { has_unknown, .. } => {
+            if *has_unknown {
+                ConflictSources::TABLE_FETCH.union(ConflictSources::UNKNOWN)
+            } else {
+                ConflictSources::TABLE_FETCH
+            }
+        }
         SgprOrigin::HeapFetch {
             heap: DescriptorHeapKind::Sampler,
             ..
@@ -68,16 +121,67 @@ const fn origin_source_flag(origin: SgprOrigin) -> ConflictSources {
             ..
         } => ConflictSources::RESOURCE_HEAP_FETCH,
         SgprOrigin::Unknown | SgprOrigin::Unvisited => ConflictSources::UNKNOWN,
-        SgprOrigin::Conflict(flags) => flags,
+        SgprOrigin::Conflict(flags) => *flags,
     }
 }
 
-pub(crate) fn meet_origin(a: SgprOrigin, b: SgprOrigin) -> SgprOrigin {
-    if a == SgprOrigin::Unvisited {
-        return b;
+fn push_table_candidates(
+    origin: &SgprOrigin,
+    out: &mut BTreeSet<(u32, u32)>,
+    has_unknown: &mut bool,
+) -> bool {
+    match origin {
+        SgprOrigin::TableFetch { parameter, slot } => {
+            out.extend([(*parameter, *slot)]);
+            true
+        }
+        SgprOrigin::TableSet {
+            entries,
+            has_unknown: u,
+        } => {
+            out.extend(entries.iter().copied());
+            *has_unknown |= *u;
+            true
+        }
+        SgprOrigin::Unknown => {
+            *has_unknown = true;
+            true
+        }
+        _ => false,
     }
-    if b == SgprOrigin::Unvisited || a == b {
-        return a;
+}
+
+pub(crate) fn meet_origin(a: &SgprOrigin, b: &SgprOrigin) -> SgprOrigin {
+    if *a == SgprOrigin::Unvisited {
+        return b.clone();
+    }
+    if *b == SgprOrigin::Unvisited || a == b {
+        return a.clone();
+    }
+    let mut merged = BTreeSet::new();
+    let mut has_unknown = false;
+    if push_table_candidates(a, &mut merged, &mut has_unknown)
+        && push_table_candidates(b, &mut merged, &mut has_unknown)
+        && !merged.is_empty()
+    {
+        if merged.len() > MAX_TABLE_CANDIDATES {
+            let flags = if has_unknown {
+                ConflictSources::TABLE_FETCH.union(ConflictSources::UNKNOWN)
+            } else {
+                ConflictSources::TABLE_FETCH
+            };
+            return SgprOrigin::Conflict(flags);
+        }
+        if !has_unknown
+            && merged.len() == 1
+            && let Some(&(parameter, slot)) = merged.iter().next()
+        {
+            return SgprOrigin::TableFetch { parameter, slot };
+        }
+        return SgprOrigin::TableSet {
+            entries: merged,
+            has_unknown,
+        };
     }
     SgprOrigin::Conflict(origin_source_flag(a).union(origin_source_flag(b)))
 }
@@ -90,7 +194,7 @@ fn eval_src32(src: SrcOperand, state: &SgprFlowState) -> SgprOrigin {
         SrcOperand::Null => SgprOrigin::Const(0),
         SrcOperand::Sgpr(reg) => state
             .get(usize::from(reg))
-            .copied()
+            .cloned()
             .unwrap_or(SgprOrigin::Unknown),
         _ => SgprOrigin::Unknown,
     }
@@ -117,11 +221,11 @@ fn eval_src64(src: SrcOperand, state: &SgprFlowState) -> (SgprOrigin, SgprOrigin
         SrcOperand::Sgpr(reg) => {
             let lo = state
                 .get(usize::from(reg))
-                .copied()
+                .cloned()
                 .unwrap_or(SgprOrigin::Unknown);
             let hi = state
                 .get(usize::from(reg.saturating_add(1)))
-                .copied()
+                .cloned()
                 .unwrap_or(SgprOrigin::Unknown);
             (lo, hi)
         }
@@ -130,7 +234,7 @@ fn eval_src64(src: SrcOperand, state: &SgprFlowState) -> (SgprOrigin, SgprOrigin
 }
 
 pub(crate) fn build_entry_state(container: &DecodedContainer) -> SgprFlowState {
-    let mut entry = [SgprOrigin::Unknown; GFX10_SGPR_COUNT];
+    let mut entry: SgprFlowState = std::array::from_fn(|_| SgprOrigin::Unknown);
     let hw_limit = u32::from(container.register_contract.user_sgpr_count);
     for slot in &container.user_sgpr_layout.slots {
         let count = slot.sgpr_count();
@@ -144,7 +248,15 @@ pub(crate) fn build_entry_state(container: &DecodedContainer) -> SgprFlowState {
             if let Ok(reg) = usize::try_from(u32::from(slot.first_sgpr).saturating_add(i))
                 && reg < GFX10_SGPR_COUNT
             {
-                entry[reg] = SgprOrigin::UserBase(slot.content);
+                entry[reg] = match slot.content {
+                    UserSgprContent::RootDescriptor { parameter } if i == 0 => {
+                        SgprOrigin::RootDescriptorLo { parameter }
+                    }
+                    UserSgprContent::RootDescriptor { parameter } => {
+                        SgprOrigin::RootDescriptorHi { parameter }
+                    }
+                    other => SgprOrigin::UserBase(other),
+                };
             }
         }
     }
@@ -175,7 +287,9 @@ fn fill_lanes(
 
 fn step_smem_descriptor_load(
     load: SmemFlowLoad,
+    root_layout: &RootArgumentLayout,
     state: &mut SgprFlowState,
+    block: BlockId,
     pc: usize,
     analysis: &mut Option<&mut DescriptorFlowAnalysis>,
 ) {
@@ -188,11 +302,11 @@ fn step_smem_descriptor_load(
     } = load;
     let lo = state
         .get(usize::from(sbase))
-        .copied()
+        .cloned()
         .unwrap_or(SgprOrigin::Unknown);
     let hi = state
         .get(usize::from(sbase.saturating_add(1)))
-        .copied()
+        .cloned()
         .unwrap_or(SgprOrigin::Unknown);
     match (lo, hi) {
         (SgprOrigin::UserBase(UserSgprContent::SamplerHeapBase), SgprOrigin::Const(0))
@@ -206,23 +320,47 @@ fn step_smem_descriptor_load(
                 lane: lane % 4,
             });
         }
-        (SgprOrigin::UserBase(UserSgprContent::ResourceHeapBase), SgprOrigin::Const(0))
+        (SgprOrigin::UserBase(UserSgprContent::ResourceHeapBase), SgprOrigin::Const(_))
             if matches!(dwords, 4 | 8 | 16) =>
         {
+            if let Some(out) = analysis.as_mut() {
+                out.record_resource_heap_fetch(pc);
+            }
             fill_lanes(state, dst, dwords, |lane| SgprOrigin::HeapFetch {
                 heap: DescriptorHeapKind::Resource,
                 lane: lane % 8,
             });
         }
         (
-            SgprOrigin::UserBase(UserSgprContent::DescriptorTable { parameter }),
-            SgprOrigin::Const(0),
+            SgprOrigin::UserBase(UserSgprContent::DescriptorTable { parameter, .. }),
+            SgprOrigin::Const(_),
         ) if soffset == SMEM_SOFFSET_NULL => {
-            if let Ok(byte_off) = u32::try_from(offset) {
-                let base_slot = byte_off / SAMPLER_SLOT_STRIDE_BYTES;
+            let stride = table_stride_bytes(root_layout, parameter);
+            if let Ok(byte_off) = u32::try_from(offset)
+                && byte_off.is_multiple_of(stride)
+            {
+                let base_slot = byte_off / stride;
+                let slot_dwords = table_stride_dwords(root_layout, parameter);
+                if let Some(out) = analysis.as_mut() {
+                    let desc_count = (dwords / slot_dwords).max(1);
+                    let bindings = (0..desc_count)
+                        .map(|idx| {
+                            root_layout
+                                .table_binding(parameter, base_slot.saturating_add(u32::from(idx)))
+                        })
+                        .collect();
+                    out.record_table_fetch(
+                        block,
+                        pc,
+                        TableFetchInfo {
+                            slot_dwords,
+                            bindings,
+                        },
+                    );
+                }
                 fill_lanes(state, dst, dwords, |lane| SgprOrigin::TableFetch {
                     parameter,
-                    slot: base_slot.saturating_add(u32::from(lane / 4)),
+                    slot: base_slot.saturating_add(u32::from(lane / slot_dwords)),
                 });
             } else {
                 fill_lanes(state, dst, dwords, |_| SgprOrigin::Unknown);
@@ -235,7 +373,9 @@ fn step_smem_descriptor_load(
 pub(crate) fn step_flow_inst(
     kind: &Gfx10InstKind,
     wave_size: WaveSize,
+    root_layout: &RootArgumentLayout,
     state: &mut SgprFlowState,
+    block: BlockId,
     pc: usize,
     analysis: &mut Option<&mut DescriptorFlowAnalysis>,
 ) {
@@ -289,7 +429,9 @@ pub(crate) fn step_flow_inst(
                     soffset: *soffset,
                     offset: *offset,
                 },
+                root_layout,
                 state,
+                block,
                 pc,
                 analysis,
             );

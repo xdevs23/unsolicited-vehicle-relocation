@@ -4,6 +4,10 @@
 mod guest_mem_tests;
 #[path = "tests_root_sig_invalidation.rs"]
 mod root_sig_invalidation_tests;
+#[path = "tests_descriptor_tables_edge.rs"]
+mod table_binding_edge_tests;
+#[path = "tests_descriptor_tables.rs"]
+mod table_binding_tests;
 #[path = "tests_descriptor_vsharp.rs"]
 mod vsharp_descriptor_tests;
 
@@ -380,11 +384,6 @@ fn assert_table_bind_ops(
                     offset: 0,
                     range: srv_buf.1,
                 },
-            },
-            DescriptorBindingWrite {
-                set: 1,
-                binding: 2,
-                resource: srv_img
             },
         ]
     );

@@ -350,6 +350,8 @@ mod tests_cfg_spirv;
 mod tests_sampler_heap_spirv;
 #[cfg(test)]
 mod tests_spirv_support;
+#[cfg(test)]
+mod tests_table_dispatch_spirv;
 
 #[cfg(test)]
 mod tests {

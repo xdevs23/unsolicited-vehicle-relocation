@@ -13,6 +13,7 @@ pub enum UserSgprContent {
     },
     DescriptorTable {
         parameter: u32,
+        max_dword_offset: u32,
     },
     RootDescriptor {
         parameter: u32,

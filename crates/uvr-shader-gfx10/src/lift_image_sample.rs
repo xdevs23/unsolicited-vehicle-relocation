@@ -6,10 +6,49 @@ use uvr_shader_core::{
 };
 
 use crate::lift::LiftContext;
+use crate::lift_dispatch::dispatch_bindings;
 use crate::lift_image::{
     MimgArgs, build_coord_vector, read_vaddr_scalar, unpack_dmask_to_vgprs, vaddr_reg_at,
 };
 use crate::ssa::RegKey;
+
+pub enum SamplerChoices {
+    Fixed(SamplerRef),
+    Table(Vec<u32>),
+}
+
+fn dispatch_texture_and_sampler(
+    ctx: &mut LiftContext<'_>,
+    cur_block: &mut BlockId,
+    args: &MimgArgs<'_>,
+    texture_bindings: &[u32],
+    sampler_choices: &SamplerChoices,
+    mut emit_pair: impl FnMut(&mut LiftContext<'_>, BlockId, u32, SamplerRef) -> Result<(), ShaderError>,
+) -> Result<(), ShaderError> {
+    dispatch_bindings(
+        ctx,
+        cur_block,
+        args.srsrc,
+        texture_bindings,
+        |ctx, blk, texture_binding| match sampler_choices {
+            SamplerChoices::Fixed(sampler) => emit_pair(ctx, *blk, texture_binding, *sampler),
+            SamplerChoices::Table(sampler_bindings) => dispatch_bindings(
+                ctx,
+                blk,
+                args.ssamp,
+                sampler_bindings,
+                |ctx, s_blk, sampler_slot| {
+                    emit_pair(
+                        ctx,
+                        *s_blk,
+                        texture_binding,
+                        SamplerRef::Binding(sampler_slot),
+                    )
+                },
+            ),
+        },
+    )
+}
 
 fn sign_extend_6(raw: u32) -> i32 {
     let [byte, ..] = (raw & 0x3F).to_le_bytes();
@@ -225,12 +264,63 @@ fn resolve_sample_offsets(
     }
 }
 
+#[derive(Clone, Copy)]
+struct GatherOperands {
+    dim: ImageDim,
+    coords: ValueId,
+    dref: Option<ValueId>,
+    offset: ImageOffset,
+}
+
+fn emit_mimg_gather(
+    ctx: &mut LiftContext<'_>,
+    cur_block: &mut BlockId,
+    args: &MimgArgs<'_>,
+    texture_bindings: &[u32],
+    sampler_choices: &SamplerChoices,
+    gather: GatherOperands,
+) -> Result<(), ShaderError> {
+    let component = if args.dmask == 0 {
+        0
+    } else {
+        args.dmask.trailing_zeros().min(3)
+    };
+    let vec4_f32 = IrType::Vector {
+        lanes: 4,
+        scalar: ScalarType::F32,
+    };
+    dispatch_texture_and_sampler(
+        ctx,
+        cur_block,
+        args,
+        texture_bindings,
+        sampler_choices,
+        |ctx, blk, texture_binding, sampler| {
+            let gathered = ctx.ssa.emit(
+                blk,
+                vec4_f32,
+                IrOp::ImageGather {
+                    texture_binding,
+                    sampler,
+                    dim: gather.dim,
+                    coords: gather.coords,
+                    component,
+                    dref: gather.dref,
+                    offset: gather.offset,
+                },
+            );
+            unpack_dmask_to_vgprs(ctx, blk, gathered, 0xF, args.vdata, ScalarType::F32);
+            Ok(())
+        },
+    )
+}
+
 pub fn lift_mimg_sample_or_gather(
     ctx: &mut LiftContext<'_>,
-    block: BlockId,
+    cur_block: &mut BlockId,
     args: &MimgArgs<'_>,
-    texture_binding: u32,
-    sampler: SamplerRef,
+    texture_bindings: &[u32],
+    sampler_choices: &SamplerChoices,
     dim: ImageDim,
     pc: usize,
 ) -> Result<(), ShaderError> {
@@ -249,11 +339,11 @@ pub fn lift_mimg_sample_or_gather(
     let has_bias = sub == 5;
     let has_derivs = !is_gather && sub == 2;
     let (sample_offset, gather_offset) =
-        resolve_sample_offsets(ctx, block, args, dim, is_gather, has_offset, pc)?;
+        resolve_sample_offsets(ctx, *cur_block, args, dim, is_gather, has_offset, pc)?;
     let dref = has_compare.then(|| {
         read_vaddr_scalar(
             ctx,
-            block,
+            *cur_block,
             args.vaddrs,
             u8::from(has_offset) + u8::from(has_bias),
             ScalarType::F32,
@@ -264,37 +354,26 @@ pub fn lift_mimg_sample_or_gather(
     let coord_start = deriv_start + if has_derivs { 2 * grad_dims } else { 0 };
     let coords = build_coord_vector(
         ctx,
-        block,
+        *cur_block,
         args.vaddrs,
         coord_start,
         coord_lanes,
         ScalarType::F32,
     );
     if is_gather {
-        let component = if args.dmask == 0 {
-            0
-        } else {
-            args.dmask.trailing_zeros().min(3)
-        };
-        let vec4_f32 = IrType::Vector {
-            lanes: 4,
-            scalar: ScalarType::F32,
-        };
-        let gathered = ctx.ssa.emit(
-            block,
-            vec4_f32,
-            IrOp::ImageGather {
-                texture_binding,
-                sampler,
+        return emit_mimg_gather(
+            ctx,
+            cur_block,
+            args,
+            texture_bindings,
+            sampler_choices,
+            GatherOperands {
                 dim,
                 coords,
-                component,
                 dref,
                 offset: gather_offset,
             },
         );
-        unpack_dmask_to_vgprs(ctx, block, gathered, 0xF, args.vdata, ScalarType::F32);
-        return Ok(());
     }
     let layout = SampleLayout {
         sub,
@@ -303,22 +382,31 @@ pub fn lift_mimg_sample_or_gather(
         grad_dims,
         coord_end: coord_start.wrapping_add(coord_lanes),
     };
-    let lod = resolve_sample_lod(ctx, block, args, &layout, pc)?;
+    let lod = resolve_sample_lod(ctx, *cur_block, args, &layout, pc)?;
     let dref_present = dref.is_some();
-    emit_sample_result(
+    dispatch_texture_and_sampler(
         ctx,
-        block,
+        cur_block,
         args,
-        dref_present,
-        IrOp::ImageSample {
-            texture_binding,
-            sampler,
-            dim,
-            coords,
-            lod,
-            dref,
-            const_offset: sample_offset,
+        texture_bindings,
+        sampler_choices,
+        |ctx, blk, texture_binding, sampler| {
+            emit_sample_result(
+                ctx,
+                blk,
+                args,
+                dref_present,
+                IrOp::ImageSample {
+                    texture_binding,
+                    sampler,
+                    dim,
+                    coords,
+                    lod,
+                    dref,
+                    const_offset: sample_offset,
+                },
+            );
+            Ok(())
         },
-    );
-    Ok(())
+    )
 }

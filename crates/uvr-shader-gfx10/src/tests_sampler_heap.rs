@@ -90,7 +90,10 @@ pub(crate) fn sampler_heap_user_layout() -> (u8, UserSgprLayout) {
             slots: vec![
                 UserSgprSlot {
                     first_sgpr: 8,
-                    content: UserSgprContent::DescriptorTable { parameter: 0 },
+                    content: UserSgprContent::DescriptorTable {
+                        parameter: 0,
+                        max_dword_offset: 8,
+                    },
                 },
                 UserSgprSlot {
                     first_sgpr: 9,
@@ -155,7 +158,10 @@ fn lifts_draw_uniform_dynamic_sampler_heap_backed_by_root_constant() {
     assert_eq!(
         module.root_argument_layout,
         RootArgumentLayout::new(vec![
-            RootArgumentKind::DescriptorTable,
+            RootArgumentKind::DescriptorTable {
+                num_descriptors: Some(2),
+                is_sampler: false,
+            },
             RootArgumentKind::RootConstants {
                 num_32bit_values: 2
             },
@@ -244,7 +250,10 @@ fn lifts_root_constant_with_nonzero_dword_offset_feeding_s_buffer_load() {
         slots: vec![
             UserSgprSlot {
                 first_sgpr: 4,
-                content: UserSgprContent::DescriptorTable { parameter: 0 },
+                content: UserSgprContent::DescriptorTable {
+                    parameter: 0,
+                    max_dword_offset: 0,
+                },
             },
             UserSgprSlot {
                 first_sgpr: 6,
@@ -281,8 +290,14 @@ fn lifts_root_constant_with_nonzero_dword_offset_feeding_s_buffer_load() {
     assert_eq!(module.root_argument_layout.push_offset_dwords(2), Some(0));
 
     let too_small = RootArgumentLayout::new(vec![
-        RootArgumentKind::DescriptorTable,
-        RootArgumentKind::DescriptorTable,
+        RootArgumentKind::DescriptorTable {
+            num_descriptors: Some(1),
+            is_sampler: false,
+        },
+        RootArgumentKind::DescriptorTable {
+            num_descriptors: Some(0),
+            is_sampler: false,
+        },
         RootArgumentKind::RootConstants {
             num_32bit_values: 6,
         },
@@ -321,7 +336,7 @@ fn rejects_conflicting_sampler_sources_unaligned_offset_scalar_read_and_invalid_
     assert!(matches!(
         try_lift_fragment(&conflict, user_sgprs, layout.clone(), None),
         Err(ShaderError::InvalidIr {
-            reason: IrErrorKind::ConflictingDescriptorSource,
+            reason: IrErrorKind::ConflictingDescriptorSource { .. },
             ..
         })
     ));
@@ -361,7 +376,10 @@ fn rejects_conflicting_sampler_sources_unaligned_offset_scalar_read_and_invalid_
     ));
 
     let bad_root = RootArgumentLayout::new(vec![
-        RootArgumentKind::DescriptorTable,
+        RootArgumentKind::DescriptorTable {
+            num_descriptors: Some(2),
+            is_sampler: false,
+        },
         RootArgumentKind::RootConstants {
             num_32bit_values: 1,
         },

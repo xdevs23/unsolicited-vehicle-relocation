@@ -20,6 +20,7 @@ mod decoder_inst;
 mod decoder_six;
 mod descriptor_flow;
 mod descriptor_flow_lattice;
+mod descriptor_flow_resolve;
 mod descriptor_track;
 mod inline_sampler;
 mod ir_dce;
@@ -27,6 +28,7 @@ mod lift;
 mod lift_atomic;
 mod lift_bindings;
 mod lift_cfg;
+mod lift_dispatch;
 mod lift_dpp;
 mod lift_ds;
 mod lift_ds_permute;
@@ -50,6 +52,7 @@ mod opcodes;
 mod operand;
 mod program_scan;
 mod root_user_data;
+mod root_user_data_sampler;
 mod ssa;
 mod ssa_fold;
 mod ssa_phi;
@@ -122,6 +125,10 @@ mod tests_sop1_wrexec;
 mod tests_sop_scc;
 #[cfg(test)]
 mod tests_ssa;
+#[cfg(test)]
+mod tests_table_bindings;
+#[cfg(test)]
+mod tests_table_dispatch;
 #[cfg(test)]
 mod tests_vop3_bit_and_cvt;
 #[cfg(test)]

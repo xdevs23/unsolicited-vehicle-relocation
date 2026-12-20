@@ -4,6 +4,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 
 use uvr_bridge_abi::ComInterfaceId;
+use uvr_gfx_core::{ContentDigest, RootArgumentLayout, ShaderStage};
 use uvr_guest_mem::{arg_u32_at, read_slice, write_u64};
 use uvr_runtime_core::{ComCallOutcome, ComInvokeContext, ComInvokeOutcome, DxMetricKind};
 
@@ -213,7 +214,10 @@ fn create_root_signature(inner: &D3D12XInner, device_handle: u64, args: &[u64]) 
         Err(err) => return com_err(&D3D12XError::from(err)),
     };
 
-    let root_argument_layout = model.to_root_argument_layout();
+    let root_argument_layout = match model.to_root_argument_layout() {
+        Ok(layout) => layout,
+        Err(err) => return com_err(&D3D12XError::from(err)),
+    };
     let Some(total_push_bytes) = root_argument_layout
         .total_push_constant_dwords()
         .and_then(|dwords| dwords.checked_mul(4))
@@ -257,6 +261,21 @@ fn create_root_signature(inner: &D3D12XInner, device_handle: u64, args: &[u64]) 
         return com_err(&err);
     }
     com_created(ComInterfaceId::D3D12RootSignature, handle, out_arg)
+}
+
+fn extract_embedded_root_signature(
+    stage_bytecodes: &[(ShaderStage, Vec<u8>)],
+) -> Result<Option<(ContentDigest, RootArgumentLayout)>, D3D12XError> {
+    for (_, bytes) in stage_bytecodes {
+        let Ok(rts0_bytes) = extract_rts0_payload(bytes) else {
+            continue;
+        };
+        let digest = blake3_digest(rts0_bytes);
+        let model = RootSignatureModel::deserialize_dxbc(bytes)?;
+        let layout = model.to_root_argument_layout()?;
+        return Ok(Some((digest, layout)));
+    }
+    Ok(None)
 }
 
 #[derive(Clone, Copy)]
@@ -319,7 +338,11 @@ fn create_pipeline_state(
             }
             (Some(rs.digest), Some(rs.root_argument_layout.clone()))
         }
-        None => (None, None),
+        None => match extract_embedded_root_signature(&parsed.stage_bytecodes) {
+            Ok(Some((digest, layout))) => (Some(digest), Some(layout)),
+            Ok(None) => (None, None),
+            Err(err) => return com_err(&err),
+        },
     };
     let descriptor = match build_pipeline_descriptor(
         parsed,

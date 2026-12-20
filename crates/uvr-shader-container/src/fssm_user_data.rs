@@ -17,6 +17,7 @@ const FSSM_USER_DATA_RECORD_LEN: usize = 20;
 
 const MAX_SGPR_COUNT: u32 = 106;
 const SPILLED_SLOT_MIN_SGPR: u8 = 16;
+const MAX_DESCRIPTOR_TABLE_DWORD_OFFSET: u32 = 8_000_000;
 
 const SENTINEL_NONE_32: u64 = 0xDEAD_BEEF;
 const SENTINEL_NONE_64: u64 = 0xDEAD_BEEF_DEAD_BEEF;
@@ -65,11 +66,12 @@ fn decode_record_content(
             }))
         }
         KIND_DESCRIPTOR_TABLE => {
-            if size_dwords != 1 {
+            if size_dwords != 1 || dword_offset > MAX_DESCRIPTOR_TABLE_DWORD_OFFSET {
                 return Err(invalid(rec_err_off, ContainerErrorKind::MalformedHeader));
             }
             Ok(Some(UserSgprContent::DescriptorTable {
                 parameter: root_param,
+                max_dword_offset: dword_offset,
             }))
         }
         KIND_RESOURCE_HEAP_BASE => {
@@ -94,11 +96,28 @@ fn insert_validated_slot(
     content: UserSgprContent,
     rec_err_off: usize,
 ) -> Result<(), ShaderError> {
-    if let Some(&existing) = target.get(&first_sgpr) {
-        if existing != content || !matches!(content, UserSgprContent::DescriptorTable { .. }) {
-            return Err(invalid(rec_err_off, ContainerErrorKind::MalformedHeader));
+    if let Some(existing) = target.get_mut(&first_sgpr) {
+        match (*existing, content) {
+            (
+                UserSgprContent::DescriptorTable {
+                    parameter: existing_param,
+                    max_dword_offset: existing_offset,
+                },
+                UserSgprContent::DescriptorTable {
+                    parameter,
+                    max_dword_offset,
+                },
+            ) if existing_param == parameter => {
+                *existing = UserSgprContent::DescriptorTable {
+                    parameter,
+                    max_dword_offset: existing_offset.max(max_dword_offset),
+                };
+                return Ok(());
+            }
+            _ => {
+                return Err(invalid(rec_err_off, ContainerErrorKind::MalformedHeader));
+            }
         }
-        return Ok(());
     }
     let prev = target.insert(first_sgpr, content);
     debug_assert!(prev.is_none());

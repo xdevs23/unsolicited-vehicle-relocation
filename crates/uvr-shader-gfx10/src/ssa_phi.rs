@@ -37,6 +37,10 @@ impl PhiStore {
         self.phi_users.push(Vec::new());
     }
 
+    pub fn push_block(&mut self) {
+        self.block_phis.push(Vec::new());
+    }
+
     #[must_use]
     pub fn resolve(&self, mut val: ValueId) -> ValueId {
         while let Some(next) = val_idx(val).and_then(|i| self.redirects.get(i).copied().flatten()) {

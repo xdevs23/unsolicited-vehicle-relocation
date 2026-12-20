@@ -185,6 +185,7 @@ fn push_recorded_draw_op(
             let dispatch_state = Box::new(RecordedDispatchState {
                 pipeline_digest,
                 variant,
+                pso_root_layout: pso_descriptor.root_argument_layout.clone(),
                 root_constants: cmd.compute_root_constants.clone(),
                 root_constant_overlay: comp_overlay,
                 root_views: cmd.compute_root_views.clone(),

@@ -4,11 +4,13 @@ use uvr_shader_core::{
     BinaryOp, BlockId, IrOp, IrType, ResourceKind, ScalarType, ShaderError, ValueId,
 };
 
+use crate::descriptor_flow::ResolvedBindings;
 use crate::descriptor_track::{
     record_descriptor_slots, smem_is_cache_op, smem_load_dwords, smem_uses_buffer_descriptor,
 };
 use crate::lift::LiftContext;
 use crate::lift_atomic::{is_buffer_atomic32_op, lift_flat_atomic, lift_mubuf_atomic};
+use crate::lift_dispatch::dispatch_bindings;
 use crate::operand::{SMEM_SOFFSET_NULL, ScalarDst, SrcOperand};
 use crate::root_user_data::lift_sampler_heap_fetch;
 use crate::ssa::RegKey;
@@ -69,7 +71,7 @@ pub fn add_byte_stride(
 
 pub fn lift_smem(
     ctx: &mut LiftContext<'_>,
-    block: BlockId,
+    cur_block: &mut BlockId,
     args: &SmemArgs,
     pc: usize,
 ) -> Result<(), ShaderError> {
@@ -87,7 +89,32 @@ pub fn lift_smem(
     if ctx.descriptor_flow.is_sampler_heap_fetch(pc)
         && let ScalarDst::Sgpr(dst) = args.sdata
     {
-        return lift_sampler_heap_fetch(ctx, block, args, dst, dwords);
+        return lift_sampler_heap_fetch(ctx, *cur_block, args, dst, dwords);
+    }
+
+    if let Some(info) = ctx.descriptor_flow.table_fetch_info(ctx.cur_cfg_block, pc)
+        && let ScalarDst::Sgpr(dst) = args.sdata
+    {
+        let slot_dwords = info.slot_dwords;
+        let bindings = info.bindings.clone();
+        ctx.clear_descriptor_slot_range(dst, dwords);
+        for (idx, maybe_binding) in bindings.into_iter().enumerate() {
+            if let Some(binding) = maybe_binding
+                && let Ok(idx_u8) = u8::try_from(idx)
+            {
+                let reg = dst.wrapping_add(idx_u8.wrapping_mul(slot_dwords));
+                let val = ctx.ssa.emit_const(ScalarType::U32, u64::from(binding));
+                ctx.ssa.write_reg(RegKey::Sgpr(reg), *cur_block, val);
+            }
+        }
+        return Ok(());
+    }
+
+    if ctx.descriptor_flow.is_resource_heap_fetch(pc)
+        && let ScalarDst::Sgpr(dst) = args.sdata
+    {
+        ctx.clear_descriptor_slot_range(dst, dwords);
+        return Ok(());
     }
 
     if let Some(kind) = ctx.descriptor_fetch_pcs.get(&pc).copied()
@@ -101,14 +128,23 @@ pub fn lift_smem(
     let imm_u32 = u32::from_ne_bytes(args.offset.to_ne_bytes());
     let mut base_off = ctx.ssa.emit_const(ScalarType::U32, u64::from(imm_u32));
     if args.soffset != SMEM_SOFFSET_NULL {
-        let soff = ctx.ssa.read_reg(RegKey::Sgpr(args.soffset), block);
-        base_off = add_u32(ctx, block, base_off, soff);
+        let soff = ctx.ssa.read_reg(RegKey::Sgpr(args.soffset), *cur_block);
+        base_off = add_u32(ctx, *cur_block, base_off, soff);
     }
 
-    let binding_index = if smem_uses_buffer_descriptor(args.op) {
-        ctx.resolve_descriptor_slot(args.sbase)
+    let bindings = if smem_uses_buffer_descriptor(args.op) {
+        ctx.resolve_descriptor_slots(pc, args.sbase, 4)?
     } else {
-        u32::from(args.sbase / 4)
+        match ctx.descriptor_flow.resolve_descriptor_bindings(
+            ctx.cur_cfg_block,
+            pc,
+            args.sbase,
+            2,
+        )? {
+            ResolvedBindings::Single(binding) => vec![binding],
+            ResolvedBindings::Multi(bindings) => bindings,
+            ResolvedBindings::Fallback => vec![u32::from(args.sbase / 4)],
+        }
     };
     let base_reg = match args.sdata {
         ScalarDst::Sgpr(reg) => {
@@ -117,20 +153,28 @@ pub fn lift_smem(
         }
         _ => 0,
     };
-    for lane in 0..dwords {
-        let off = add_byte_stride(ctx, block, base_off, u32::from(lane) * 4);
-        let loaded = ctx.ssa.emit(
-            block,
-            IrType::Scalar(ScalarType::U32),
-            IrOp::BufferLoad {
-                binding_index,
-                byte_offset: off,
-            },
-        );
-        ctx.ssa
-            .write_reg(RegKey::Sgpr(base_reg.wrapping_add(lane)), block, loaded);
-    }
-    Ok(())
+    dispatch_bindings(
+        ctx,
+        cur_block,
+        args.sbase,
+        &bindings,
+        |ctx, blk, binding_index| {
+            for lane in 0..dwords {
+                let off = add_byte_stride(ctx, *blk, base_off, u32::from(lane) * 4);
+                let loaded = ctx.ssa.emit(
+                    *blk,
+                    IrType::Scalar(ScalarType::U32),
+                    IrOp::BufferLoad {
+                        binding_index,
+                        byte_offset: off,
+                    },
+                );
+                ctx.ssa
+                    .write_reg(RegKey::Sgpr(base_reg.wrapping_add(lane)), *blk, loaded);
+            }
+            Ok(())
+        },
+    )
 }
 
 fn buffer_index_stride_bytes(ctx: &LiftContext<'_>, binding_index: u32, dwords: u8) -> u32 {
@@ -183,49 +227,71 @@ pub fn compute_buffer_offset(
 
 fn lift_buffer_io(
     ctx: &mut LiftContext<'_>,
-    block: BlockId,
+    cur_block: &mut BlockId,
     args: &BufferArgs,
     is_store: bool,
     dwords: u8,
-) {
-    let binding_index = ctx.resolve_descriptor_slot(args.srsrc);
-    let base_off = compute_buffer_offset(ctx, block, args, binding_index, dwords);
+    pc: usize,
+) -> Result<(), ShaderError> {
+    let bindings = ctx.resolve_descriptor_slots(pc, args.srsrc, 4)?;
     let predicate = if is_store {
-        ctx.active_lane_predicate(block)
+        ctx.active_lane_predicate(*cur_block)
     } else {
         None
     };
-    for lane in 0..dwords {
-        let off = add_byte_stride(ctx, block, base_off, u32::from(lane) * 4);
-        let vreg = args.vdata.wrapping_add(lane);
-        if is_store {
-            let val = ctx.ssa.read_reg(RegKey::Vgpr(vreg), block);
-            ctx.ssa.emit_void(
-                block,
-                IrOp::BufferStore {
-                    binding_index,
-                    byte_offset: off,
-                    value: val,
-                    predicate,
-                },
-            );
-        } else {
-            let val = ctx.ssa.emit(
-                block,
-                IrType::Scalar(ScalarType::U32),
-                IrOp::BufferLoad {
-                    binding_index,
-                    byte_offset: off,
-                },
-            );
-            ctx.write_vgpr(block, vreg, val);
-        }
-    }
+    let store_vals: Vec<ValueId> = if is_store {
+        (0..dwords)
+            .map(|lane| {
+                ctx.ssa
+                    .read_reg(RegKey::Vgpr(args.vdata.wrapping_add(lane)), *cur_block)
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let shared_off = (!args.idxen).then(|| compute_buffer_offset(ctx, *cur_block, args, 0, dwords));
+    dispatch_bindings(
+        ctx,
+        cur_block,
+        args.srsrc,
+        &bindings,
+        |ctx, blk, binding_index| {
+            let base_off = shared_off
+                .unwrap_or_else(|| compute_buffer_offset(ctx, *blk, args, binding_index, dwords));
+            for lane in 0..dwords {
+                let off = add_byte_stride(ctx, *blk, base_off, u32::from(lane) * 4);
+                let vreg = args.vdata.wrapping_add(lane);
+                if is_store {
+                    let val = store_vals[usize::from(lane)];
+                    ctx.ssa.emit_void(
+                        *blk,
+                        IrOp::BufferStore {
+                            binding_index,
+                            byte_offset: off,
+                            value: val,
+                            predicate,
+                        },
+                    );
+                } else {
+                    let val = ctx.ssa.emit(
+                        *blk,
+                        IrType::Scalar(ScalarType::U32),
+                        IrOp::BufferLoad {
+                            binding_index,
+                            byte_offset: off,
+                        },
+                    );
+                    ctx.write_vgpr(*blk, vreg, val);
+                }
+            }
+            Ok(())
+        },
+    )
 }
 
 pub fn lift_mubuf(
     ctx: &mut LiftContext<'_>,
-    block: BlockId,
+    cur_block: &mut BlockId,
     args: &BufferArgs,
     pc: usize,
 ) -> Result<(), ShaderError> {
@@ -233,7 +299,7 @@ pub fn lift_mubuf(
         return Ok(());
     }
     if is_buffer_atomic32_op(args.op) {
-        return lift_mubuf_atomic(ctx, block, args, pc);
+        return lift_mubuf_atomic(ctx, cur_block, args, pc);
     }
     let (is_store, dwords) = match args.op {
         0x00 | 0x08 | 0x0A | 0x0C => (false, 1u8),
@@ -251,13 +317,12 @@ pub fn lift_mubuf(
             });
         }
     };
-    lift_buffer_io(ctx, block, args, is_store, dwords);
-    Ok(())
+    lift_buffer_io(ctx, cur_block, args, is_store, dwords, pc)
 }
 
 pub fn lift_mtbuf(
     ctx: &mut LiftContext<'_>,
-    block: BlockId,
+    cur_block: &mut BlockId,
     args: &BufferArgs,
     pc: usize,
 ) -> Result<(), ShaderError> {
@@ -277,8 +342,7 @@ pub fn lift_mtbuf(
             });
         }
     };
-    lift_buffer_io(ctx, block, args, is_store, dwords);
-    Ok(())
+    lift_buffer_io(ctx, cur_block, args, is_store, dwords, pc)
 }
 
 pub fn lift_flat(

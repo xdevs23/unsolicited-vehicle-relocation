@@ -119,6 +119,7 @@ fn decodes_all_six_fssm_user_data_kinds_and_deduplicates_descriptor_tables() {
         &[
             rec(0x4, 0, 0, 0, 7),
             rec(0x6, 0, 1, 13, 0),
+            rec(0x3, 40, 1, 8, 0),
             rec(0x3, 8, 1, 8, 0),
             rec(0x3, 0, 1, 8, 0),
             rec(0x0, 2, 2, 9, 1),
@@ -141,7 +142,10 @@ fn decodes_all_six_fssm_user_data_kinds_and_deduplicates_descriptor_tables() {
             },
             UserSgprSlot {
                 first_sgpr: 8,
-                content: UserSgprContent::DescriptorTable { parameter: 0 },
+                content: UserSgprContent::DescriptorTable {
+                    parameter: 0,
+                    max_dword_offset: 40,
+                },
             },
             UserSgprSlot {
                 first_sgpr: 9,
@@ -220,7 +224,10 @@ fn decodes_spilled_compute_slots_and_rejects_gap_or_zero_limit_or_reserved_loc_b
         parsed.user_sgpr_layout.slots,
         vec![UserSgprSlot {
             first_sgpr: 2,
-            content: UserSgprContent::DescriptorTable { parameter: 0 },
+            content: UserSgprContent::DescriptorTable {
+                parameter: 0,
+                max_dword_offset: 0,
+            },
         }]
     );
     assert_eq!(
@@ -325,6 +332,7 @@ fn rejects_oob_table_range_sgpr_overflow_unknown_kind_and_invalid_sizes() {
         rec(0x0, u32::MAX, 1, 4, 0),
         rec(0x1, 0, 1, 4, 0),
         rec(0x3, 0, 2, 4, 0),
+        rec(0x3, 8_000_001, 1, 4, 0),
         rec(0x4, 0, 1, 0, 0),
         rec(0x5, 0, 2, 4, 0),
         rec(0x6, 0, 2, 4, 0),
@@ -339,4 +347,44 @@ fn rejects_oob_table_range_sgpr_overflow_unknown_kind_and_invalid_sizes() {
             })
         ));
     }
+}
+
+#[test]
+fn accumulates_descriptor_table_max_dword_offset_across_multiple_tables_and_offsets() {
+    let fssm = encode_fssm_with_user_data(
+        10,
+        None,
+        None,
+        &[
+            rec(0x3, 0, 1, 4, 0),
+            rec(0x3, 688, 1, 4, 0),
+            rec(0x3, 1568, 1, 4, 0),
+            rec(0x3, 128, 1, 4, 0),
+            rec(0x3, 40, 1, 5, 1),
+            rec(0x3, 0, 1, 5, 1),
+            rec(0x3, 16, 1, 5, 1),
+        ],
+    );
+    let Ok(parsed) = decode_fssm(&fssm) else {
+        panic!("multi-table FSSM user data must decode");
+    };
+    assert_eq!(
+        parsed.user_sgpr_layout.slots,
+        vec![
+            UserSgprSlot {
+                first_sgpr: 4,
+                content: UserSgprContent::DescriptorTable {
+                    parameter: 0,
+                    max_dword_offset: 1568,
+                },
+            },
+            UserSgprSlot {
+                first_sgpr: 5,
+                content: UserSgprContent::DescriptorTable {
+                    parameter: 1,
+                    max_dword_offset: 40,
+                },
+            },
+        ]
+    );
 }

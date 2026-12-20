@@ -3,7 +3,8 @@
 use std::collections::BTreeMap;
 
 use uvr_shader_core::{
-    BinaryOp, BlockId, IrBlock, IrInst, IrOp, IrType, ScalarType, SubgroupOp, ValueId, WaveSize,
+    BinaryOp, BlockId, IrBlock, IrErrorKind, IrInst, IrOp, IrType, ScalarType, ShaderError,
+    SubgroupOp, ValueId, WaveSize,
 };
 
 pub use crate::ssa_fold::RegKey;
@@ -350,6 +351,46 @@ impl SsaBuilder {
             incoming.push((pred, val));
         }
         self.phis.set_operands_and_collapse(phi, incoming)
+    }
+
+    pub fn alloc_block(
+        &mut self,
+        preds: Vec<BlockId>,
+        sealed: bool,
+    ) -> Result<BlockId, ShaderError> {
+        let id =
+            u32::try_from(self.blocks.len())
+                .map(BlockId)
+                .map_err(|_| ShaderError::InvalidIr {
+                    block: BlockId(0),
+                    reason: IrErrorKind::DescriptorBindingOverflow,
+                })?;
+        self.blocks.push(IrBlock {
+            id,
+            instructions: Vec::new(),
+        });
+        self.preds.push(preds);
+        self.current_def.push(BTreeMap::new());
+        self.sealed.push(sealed);
+        self.incomplete_phis.push(Vec::new());
+        self.phis.push_block();
+        Ok(id)
+    }
+
+    pub fn set_block_preds(&mut self, block: BlockId, preds: Vec<BlockId>) {
+        let idx = block_idx(block);
+        debug_assert!(!self.sealed[idx]);
+        self.preds[idx] = preds;
+    }
+
+    pub fn replace_pred(&mut self, block: BlockId, old_pred: BlockId, new_pred: BlockId) {
+        let idx = block_idx(block);
+        debug_assert!(!self.sealed[idx]);
+        for pred in &mut self.preds[idx] {
+            if *pred == old_pred {
+                *pred = new_pred;
+            }
+        }
     }
 
     pub fn seal_block(&mut self, block: BlockId) {

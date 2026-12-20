@@ -102,25 +102,6 @@ fn sampler_heap_excluded_from_sampler_slot_count_and_root_push_constants_propaga
                 }
     }));
 
-    let layout_a = RootArgumentLayout::new(vec![RootArgumentKind::RootConstants {
-        num_32bit_values: 2,
-    }]);
-    let layout_b = RootArgumentLayout::new(vec![
-        RootArgumentKind::DescriptorTable,
-        RootArgumentKind::RootConstants {
-            num_32bit_values: 2,
-        },
-    ]);
-    let digest = ContentDigest::from_bytes([0x42; 32]);
-    assert_ne!(
-        stage_cache_key(ShaderStage::Fragment, digest, Some(&layout_a)),
-        stage_cache_key(ShaderStage::Fragment, digest, Some(&layout_b))
-    );
-    assert_ne!(
-        emitted_stage_cache_key(ShaderStage::Fragment, digest, Some(&layout_a), &[]),
-        emitted_stage_cache_key(ShaderStage::Fragment, digest, None, &[])
-    );
-
     let mut store = LayerStore::new();
     register(&mut store);
     let Ok(compilers) = store.all::<PipelineCompilerSlot>() else {
@@ -145,7 +126,11 @@ fn sampler_heap_excluded_from_sampler_slot_count_and_root_push_constants_propaga
     desc.kind = PipelineKind::Compute;
     desc.stages = PipelineStageMask::COMPUTE;
     desc.stage_digests = vec![(ShaderStage::Compute, cs_digest)];
-    desc.root_argument_layout = Some(layout_a);
+    desc.root_argument_layout = Some(RootArgumentLayout::new(vec![
+        RootArgumentKind::RootConstants {
+            num_32bit_values: 2,
+        },
+    ]));
     let Ok(pipeline) = resolver.resolve_compute(
         &desc,
         StageBytecodeRef {
@@ -317,4 +302,41 @@ fn pipeline_uses_sampler_heap_persists_across_tier2_swap() {
     assert_eq!(promoted.tier, PipelineTier::Tier2Optimized);
     assert_ne!(promoted.handle, first.handle);
     assert!(resolver.pipeline_uses_sampler_heap(promoted.handle));
+}
+
+#[test]
+fn stage_cache_key_distinguishes_descriptor_table_size_and_heap_class() {
+    let digest = ContentDigest::from_bytes([0x42; 32]);
+    let constants_only = RootArgumentLayout::new(vec![RootArgumentKind::RootConstants {
+        num_32bit_values: 2,
+    }]);
+    let res4 = RootArgumentLayout::new(vec![RootArgumentKind::DescriptorTable {
+        num_descriptors: Some(4),
+        is_sampler: false,
+    }]);
+    let res8 = RootArgumentLayout::new(vec![RootArgumentKind::DescriptorTable {
+        num_descriptors: Some(8),
+        is_sampler: false,
+    }]);
+    let res_unbounded = RootArgumentLayout::new(vec![RootArgumentKind::DescriptorTable {
+        num_descriptors: None,
+        is_sampler: false,
+    }]);
+    let samp4 = RootArgumentLayout::new(vec![RootArgumentKind::DescriptorTable {
+        num_descriptors: Some(4),
+        is_sampler: true,
+    }]);
+    let k_rc = stage_cache_key(ShaderStage::Fragment, digest, Some(&constants_only));
+    let k_res4 = stage_cache_key(ShaderStage::Fragment, digest, Some(&res4));
+    let k_res8 = stage_cache_key(ShaderStage::Fragment, digest, Some(&res8));
+    let k_unb = stage_cache_key(ShaderStage::Fragment, digest, Some(&res_unbounded));
+    let k_samp4 = stage_cache_key(ShaderStage::Fragment, digest, Some(&samp4));
+    assert_ne!(k_rc, k_res4);
+    assert_ne!(k_res4, k_res8);
+    assert_ne!(k_res4, k_unb);
+    assert_ne!(k_res4, k_samp4);
+    assert_ne!(
+        emitted_stage_cache_key(ShaderStage::Fragment, digest, Some(&constants_only), &[]),
+        emitted_stage_cache_key(ShaderStage::Fragment, digest, None, &[])
+    );
 }

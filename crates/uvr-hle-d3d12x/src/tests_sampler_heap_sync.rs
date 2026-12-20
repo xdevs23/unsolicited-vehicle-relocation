@@ -190,7 +190,10 @@ fn assert_pso_root_layout(
         RootArgumentKind::RootConstants {
             num_32bit_values: 2,
         },
-        RootArgumentKind::DescriptorTable,
+        RootArgumentKind::DescriptorTable {
+            num_descriptors: Some(4),
+            is_sampler: false,
+        },
         RootArgumentKind::RootConstants {
             num_32bit_values: 4,
         },

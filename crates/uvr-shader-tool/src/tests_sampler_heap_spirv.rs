@@ -23,7 +23,10 @@ fn sampler_heap_layout() -> (u8, UserSgprLayout) {
             slots: vec![
                 UserSgprSlot {
                     first_sgpr: 8,
-                    content: UserSgprContent::DescriptorTable { parameter: 0 },
+                    content: UserSgprContent::DescriptorTable {
+                        parameter: 0,
+                        max_dword_offset: 8,
+                    },
                 },
                 UserSgprSlot {
                     first_sgpr: 9,
@@ -214,7 +217,10 @@ fn validates_root_constant_arithmetic_push_constant_spirv() {
         slots: vec![
             UserSgprSlot {
                 first_sgpr: 4,
-                content: UserSgprContent::DescriptorTable { parameter: 0 },
+                content: UserSgprContent::DescriptorTable {
+                    parameter: 0,
+                    max_dword_offset: 0,
+                },
             },
             UserSgprSlot {
                 first_sgpr: 6,

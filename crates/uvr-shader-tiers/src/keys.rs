@@ -103,11 +103,23 @@ fn feed_root_argument_layout<'a>(
         Some(layout) => {
             let params = layout.parameters();
             let mut h = feed_u8(h, 1);
+            h = feed_u32(h, layout.static_sampler_slot_end());
             h = feed_len(h, params.len())?;
             for &param in params {
                 match param {
-                    RootArgumentKind::DescriptorTable => {
+                    RootArgumentKind::DescriptorTable {
+                        num_descriptors,
+                        is_sampler,
+                    } => {
                         h = feed_u8(h, 0);
+                        h = feed_bool(h, is_sampler);
+                        h = match num_descriptors {
+                            Some(count) => {
+                                let h = feed_u8(h, 1);
+                                feed_u32(h, count)
+                            }
+                            None => feed_u8(h, 0),
+                        };
                     }
                     RootArgumentKind::RootConstants { num_32bit_values } => {
                         h = feed_u8(h, 1);
@@ -135,7 +147,7 @@ pub fn stage_cache_key(
     root_layout: Option<&RootArgumentLayout>,
 ) -> Result<ContentDigest, GfxError> {
     let mut hasher = blake3::Hasher::new();
-    let mut h = hasher.update(b"uvr-stage-v2");
+    let mut h = hasher.update(b"uvr-stage-v3");
     h = feed_u8(h, stage.rank());
     h = h.update(bytecode_digest.as_bytes());
     h = feed_root_argument_layout(h, root_layout)?;
@@ -149,7 +161,7 @@ pub fn emitted_stage_cache_key(
     inline_remap: &[(u32, u32)],
 ) -> Result<ContentDigest, GfxError> {
     let mut hasher = blake3::Hasher::new();
-    let mut h = hasher.update(b"uvr-emitted-stage-v2");
+    let mut h = hasher.update(b"uvr-emitted-stage-v3");
     h = feed_u8(h, stage.rank());
     h = h.update(bytecode_digest.as_bytes());
     h = feed_root_argument_layout(h, root_layout)?;

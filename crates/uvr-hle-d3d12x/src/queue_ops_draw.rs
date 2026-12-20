@@ -124,6 +124,7 @@ struct RootBindingInputs<'a> {
     root_views: &'a [BoundRootView],
     root_tables: &'a [(u32, u64)],
     root_signature: Option<u64>,
+    pso_root_layout: Option<&'a uvr_gfx_core::RootArgumentLayout>,
     bound_sampler_heap: Option<u64>,
 }
 
@@ -157,6 +158,7 @@ fn build_root_descriptor_writes(
             root_views: inputs.root_views,
             root_tables: inputs.root_tables,
             root_signature: inputs.root_signature,
+            pso_root_layout: inputs.pso_root_layout,
             bound_sampler_heap: inputs.bound_sampler_heap,
             resource_slot_limit,
             sampler_slot_limit,
@@ -196,12 +198,13 @@ fn emit_root_bindings_with_writes(
 fn declared_push_constant_dwords(
     tables: &ObjectTables,
     root_signature: Option<u64>,
-    fallback_layout: Option<&uvr_gfx_core::RootArgumentLayout>,
+    pso_layout: Option<&uvr_gfx_core::RootArgumentLayout>,
 ) -> usize {
-    let layout = root_signature
-        .and_then(|rs_h| tables.root_signatures.get(&rs_h))
-        .map(|rs| &rs.root_argument_layout)
-        .or(fallback_layout);
+    let layout = pso_layout.or_else(|| {
+        root_signature
+            .and_then(|rs_h| tables.root_signatures.get(&rs_h))
+            .map(|rs| &rs.root_argument_layout)
+    });
     layout
         .and_then(uvr_gfx_core::RootArgumentLayout::total_push_constant_dwords)
         .and_then(|dwords| usize::try_from(dwords).ok())
@@ -326,6 +329,7 @@ pub(crate) fn emit_draw_ops(
         root_views: &state.root_views,
         root_tables: &state.root_tables,
         root_signature: state.root_signature,
+        pso_root_layout: state.pso_descriptor.root_argument_layout.as_ref(),
         bound_sampler_heap: state.bound_sampler_heap,
     };
     let (writes, sampler_heap) = build_root_descriptor_writes(ctx, desc_cache, &root_inputs);
@@ -410,8 +414,11 @@ pub(crate) fn emit_dispatch_ops(
         [state.group_x, state.group_y, state.group_z]
     };
     gpu_ops.push(RecordedGpuOp::BindComputePipeline(pipeline));
-    let declared_push_dwords =
-        declared_push_constant_dwords(ctx.tables, state.root_signature, None);
+    let declared_push_dwords = declared_push_constant_dwords(
+        ctx.tables,
+        state.root_signature,
+        state.pso_root_layout.as_ref(),
+    );
     let root_inputs = RootBindingInputs {
         pipeline,
         is_compute: true,
@@ -420,6 +427,7 @@ pub(crate) fn emit_dispatch_ops(
         root_views: &state.root_views,
         root_tables: &state.root_tables,
         root_signature: state.root_signature,
+        pso_root_layout: state.pso_root_layout.as_ref(),
         bound_sampler_heap: state.bound_sampler_heap,
     };
     let (writes, sampler_heap) = build_root_descriptor_writes(ctx, desc_cache, &root_inputs);

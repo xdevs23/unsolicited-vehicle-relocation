@@ -3,7 +3,8 @@
 use std::collections::HashMap;
 
 use uvr_gfx_core::{
-    BufferHandle, DescriptorBindingWrite, DescriptorResourceRef, InlineSamplerBinding, SamplerDesc,
+    BufferHandle, DescriptorBindingWrite, DescriptorResourceRef, InlineSamplerBinding,
+    RootArgumentLayout, SamplerDesc,
 };
 
 use crate::abi::{D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, descriptor_increment_size};
@@ -72,6 +73,7 @@ struct SamplerScanConfig<'a> {
     scan_slots: u32,
     live_guest_mem: bool,
     stop_on_empty: bool,
+    table_layout: Option<(&'a RootArgumentLayout, u32)>,
 }
 
 fn scan_sampler_slots_into(
@@ -90,7 +92,12 @@ fn scan_sampler_slots_into(
         return;
     }
     for slot_idx in 0..cfg.scan_slots {
-        if !cfg.stop_on_empty && out.contains(2, slot_idx) {
+        let Some(binding) = cfg.table_layout.map_or(Some(slot_idx), |(layout, param)| {
+            layout.table_binding(param, slot_idx)
+        }) else {
+            break;
+        };
+        if !cfg.stop_on_empty && out.contains(2, binding) {
             if let Some(visited) = max_visited.as_deref_mut() {
                 *visited = slot_idx.saturating_add(1);
             }
@@ -118,7 +125,7 @@ fn scan_sampler_slots_into(
                 if let Some(visited) = max_visited.as_deref_mut() {
                     *visited = slot_idx.saturating_add(1);
                 }
-                out.push(2, slot_idx, DescriptorResourceRef::Sampler(desc));
+                out.push(2, binding, DescriptorResourceRef::Sampler(desc));
             }
             Some(SamplerSlotState::Zeroed) | None => {
                 if cfg.stop_on_empty {
@@ -130,20 +137,19 @@ fn scan_sampler_slots_into(
 }
 
 fn append_table_samplers(
-    tables: &ObjectTables,
-    dev_handle: u64,
+    ctx: DrawTranslateCtx<'_>,
     desc_cache: &DescriptorTableCache,
     base_gpu_handle: u64,
-    live_guest_mem: bool,
     slot_limit: Option<u32>,
+    table_layout: Option<(&RootArgumentLayout, u32)>,
     out: &mut WriteCollector,
 ) -> Option<u32> {
     if slot_limit == Some(0) {
         return Some(0);
     }
-    let dev = tables.devices.get(&dev_handle)?;
+    let dev = ctx.tables.devices.get(&ctx.dev_handle)?;
     let (heap, base_cpu, remaining_slots) =
-        desc_cache.find_sampler_heap(tables, base_gpu_handle)?;
+        desc_cache.find_sampler_heap(ctx.tables, base_gpu_handle)?;
     let scan_slots = slot_limit.map_or(remaining_slots, |limit| remaining_slots.min(limit));
     let mut visited = 0u32;
     scan_sampler_slots_into(
@@ -152,8 +158,9 @@ fn append_table_samplers(
             sampler_views: &dev.sampler_views,
             base_cpu,
             scan_slots,
-            live_guest_mem,
+            live_guest_mem: ctx.live_guest_mem,
             stop_on_empty: slot_limit.is_none(),
+            table_layout,
         },
         out,
         Some(&mut visited),
@@ -162,23 +169,22 @@ fn append_table_samplers(
 }
 
 fn append_bound_sampler_heap(
-    tables: &ObjectTables,
-    dev_handle: u64,
+    ctx: DrawTranslateCtx<'_>,
     heap_handle: u64,
-    live_guest_mem: bool,
     slot_limit: Option<u32>,
     out: &mut WriteCollector,
 ) {
     if slot_limit == Some(0) {
         return;
     }
-    let Some(dev) = tables.devices.get(&dev_handle) else {
+    let Some(dev) = ctx.tables.devices.get(&ctx.dev_handle) else {
         return;
     };
-    let Some(heap) = tables.descriptor_heaps.get(&heap_handle) else {
+    let Some(heap) = ctx.tables.descriptor_heaps.get(&heap_handle) else {
         return;
     };
-    if heap.device_handle != dev_handle || heap.desc.heap_type != D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER
+    if heap.device_handle != ctx.dev_handle
+        || heap.desc.heap_type != D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER
     {
         return;
     }
@@ -194,8 +200,9 @@ fn append_bound_sampler_heap(
             sampler_views: &dev.sampler_views,
             base_cpu: heap.cpu_start,
             scan_slots,
-            live_guest_mem,
+            live_guest_mem: ctx.live_guest_mem,
             stop_on_empty: false,
+            table_layout: None,
         },
         out,
         None,
@@ -214,7 +221,7 @@ fn resolve_descriptor_resource(
     tables: &ObjectTables,
     uma_staging: Option<UmaStagingView<'_>>,
     desc: CbvSrvUavDescriptor,
-) -> Option<(u32, DescriptorResourceRef, bool)> {
+) -> Option<(u32, DescriptorResourceRef)> {
     match desc {
         CbvSrvUavDescriptor::Buffer {
             resource_handle,
@@ -230,11 +237,11 @@ fn resolve_descriptor_resource(
             } else {
                 size.min(remaining).max(1)
             };
-            Some((0, buf_ref(buffer, offset, range), true))
+            Some((0, buf_ref(buffer, offset, range)))
         }
         CbvSrvUavDescriptor::RawUmaBuffer { gpu_va, size } => {
             let (buffer, offset) = uma_staging?.resolve(gpu_va, size)?;
-            Some((0, buf_ref(buffer, offset, size.max(1)), true))
+            Some((0, buf_ref(buffer, offset, size.max(1))))
         }
         CbvSrvUavDescriptor::Image {
             resource_handle,
@@ -243,7 +250,7 @@ fn resolve_descriptor_resource(
         } => {
             let image = tables.resources.get(&resource_handle)?.gpu_image?;
             let set = if is_uav { 3 } else { 1 };
-            Some((set, DescriptorResourceRef::Image { image, view }, !is_uav))
+            Some((set, DescriptorResourceRef::Image { image, view }))
         }
     }
 }
@@ -266,10 +273,20 @@ enum RootViewPass {
 fn append_root_view_writes(
     ctx: DrawTranslateCtx<'_>,
     root_views: &[BoundRootView],
+    root_layout: Option<&RootArgumentLayout>,
     pass: RootViewPass,
     out: &mut WriteCollector,
 ) {
     for view in root_views {
+        let binding = match root_layout {
+            Some(layout) => {
+                let Some(b) = layout.root_descriptor_binding(view.param_index) else {
+                    continue;
+                };
+                b
+            }
+            None => view.param_index,
+        };
         let resolved = match (pass, view.source) {
             (RootViewPass::Resource, RootViewSource::Resource { handle, offset }) => {
                 ctx.tables.resources.get(&handle).and_then(|res| {
@@ -291,7 +308,7 @@ fn append_root_view_writes(
             _ => None,
         };
         if let Some((set, resource)) = resolved {
-            out.push(set, view.param_index, resource);
+            out.push(set, binding, resource);
         }
     }
 }
@@ -301,10 +318,124 @@ pub(crate) struct DescriptorWriteInputs<'a> {
     pub root_views: &'a [BoundRootView],
     pub root_tables: &'a [(u32, u64)],
     pub root_signature: Option<u64>,
+    pub pso_root_layout: Option<&'a RootArgumentLayout>,
     pub bound_sampler_heap: Option<u64>,
     pub resource_slot_limit: Option<u32>,
     pub sampler_slot_limit: Option<u32>,
     pub uses_sampler_heap: bool,
+}
+
+fn append_resource_table_entries(
+    ctx: DrawTranslateCtx<'_>,
+    descriptors: &[(u32, CbvSrvUavDescriptor)],
+    table_layout: Option<(&RootArgumentLayout, u32)>,
+    out: &mut WriteCollector,
+) {
+    for &(slot_idx, desc) in descriptors {
+        let Some(binding) = table_layout.map_or(Some(slot_idx), |(layout, param_idx)| {
+            layout.table_binding(param_idx, slot_idx)
+        }) else {
+            continue;
+        };
+        if let Some((set, resource)) =
+            resolve_descriptor_resource(ctx.tables, ctx.uma_staging, desc)
+        {
+            out.push(set, binding, resource);
+        }
+    }
+}
+
+fn table_scan_limit(
+    layout: &RootArgumentLayout,
+    param_idx: u32,
+    slot_limit: Option<u32>,
+) -> Option<u32> {
+    let Some(base) = layout.table_base_binding(param_idx) else {
+        return Some(0);
+    };
+    let remaining_used = match slot_limit {
+        Some(limit) if limit <= base => return Some(0),
+        Some(limit) => Some(limit - base),
+        None => None,
+    };
+    match layout.table_slot_count(param_idx) {
+        Some(Some(count)) => Some(remaining_used.map_or(count, |rem| count.min(rem))),
+        Some(None) => remaining_used,
+        None => Some(0),
+    }
+}
+
+fn append_root_tables(
+    ctx: DrawTranslateCtx<'_>,
+    desc_cache: &mut DescriptorTableCache,
+    inputs: &DescriptorWriteInputs<'_>,
+    root_layout: Option<&RootArgumentLayout>,
+    out: &mut WriteCollector,
+) -> (bool, u32) {
+    let mut has_explicit_sampler_table = false;
+    let mut max_table_sampler_slots = 0u32;
+    for &(param_idx, base_gpu_handle) in inputs.root_tables {
+        if let Some(layout) = root_layout {
+            match layout.table_is_sampler(param_idx) {
+                Some(false) => {
+                    let limit = table_scan_limit(layout, param_idx, inputs.resource_slot_limit);
+                    if limit == Some(0) {
+                        continue;
+                    }
+                    let descriptors = desc_cache.get_or_scan(
+                        ctx.tables,
+                        base_gpu_handle,
+                        ctx.live_guest_mem,
+                        limit,
+                    );
+                    append_resource_table_entries(
+                        ctx,
+                        descriptors.as_ref(),
+                        Some((layout, param_idx)),
+                        out,
+                    );
+                }
+                Some(true) => {
+                    let limit = table_scan_limit(layout, param_idx, inputs.sampler_slot_limit);
+                    if let Some(visited) = append_table_samplers(
+                        ctx,
+                        desc_cache,
+                        base_gpu_handle,
+                        limit,
+                        Some((layout, param_idx)),
+                        out,
+                    ) {
+                        has_explicit_sampler_table = true;
+                        max_table_sampler_slots = max_table_sampler_slots.max(visited);
+                    }
+                }
+                None => {}
+            }
+        } else {
+            let descriptors = desc_cache.get_or_scan(
+                ctx.tables,
+                base_gpu_handle,
+                ctx.live_guest_mem,
+                inputs.resource_slot_limit,
+            );
+            if !descriptors.is_empty() {
+                append_resource_table_entries(ctx, descriptors.as_ref(), None, out);
+                continue;
+            }
+            if let Some(visited) = append_table_samplers(
+                ctx,
+                desc_cache,
+                base_gpu_handle,
+                inputs.sampler_slot_limit,
+                None,
+                out,
+            ) {
+                has_explicit_sampler_table = true;
+                max_table_sampler_slots = max_table_sampler_slots.max(visited);
+            }
+        }
+    }
+    (has_explicit_sampler_table, max_table_sampler_slots)
 }
 
 pub(crate) fn build_descriptor_writes(
@@ -312,6 +443,12 @@ pub(crate) fn build_descriptor_writes(
     desc_cache: &mut DescriptorTableCache,
     inputs: &DescriptorWriteInputs<'_>,
 ) -> Vec<DescriptorBindingWrite> {
+    let root_layout = inputs.pso_root_layout.or_else(|| {
+        inputs
+            .root_signature
+            .and_then(|h| ctx.tables.root_signatures.get(&h))
+            .map(|rs| &rs.root_argument_layout)
+    });
     let mut out = WriteCollector::with_capacity(
         inputs.inline_samplers.len() + inputs.root_views.len() + inputs.root_tables.len(),
     );
@@ -322,49 +459,22 @@ pub(crate) fn build_descriptor_writes(
             DescriptorResourceRef::Sampler(entry.desc),
         );
     }
-    append_root_view_writes(ctx, inputs.root_views, RootViewPass::Resource, &mut out);
-
-    let mut slot0_aliases: Vec<(u32, u32, DescriptorResourceRef)> = Vec::new();
-    let mut has_explicit_sampler_table = false;
-    let mut max_table_sampler_slots = 0u32;
-    for &(param_idx, base_gpu_handle) in inputs.root_tables {
-        let descriptors = desc_cache.get_or_scan(
-            ctx.tables,
-            base_gpu_handle,
-            ctx.live_guest_mem,
-            inputs.resource_slot_limit,
-        );
-        if !descriptors.is_empty() {
-            for &(slot_idx, desc) in descriptors.as_ref() {
-                let Some((set, resource, allow_param_alias)) =
-                    resolve_descriptor_resource(ctx.tables, ctx.uma_staging, desc)
-                else {
-                    continue;
-                };
-                out.push(set, slot_idx, resource);
-                if slot_idx == 0 && allow_param_alias && param_idx != 0 {
-                    slot0_aliases.push((set, param_idx, resource));
-                }
-            }
-            continue;
-        }
-        if let Some(visited) = append_table_samplers(
-            ctx.tables,
-            ctx.dev_handle,
-            desc_cache,
-            base_gpu_handle,
-            ctx.live_guest_mem,
-            inputs.sampler_slot_limit,
-            &mut out,
-        ) {
-            has_explicit_sampler_table = true;
-            max_table_sampler_slots = max_table_sampler_slots.max(visited);
-        }
-    }
-    for (set, param_idx, resource) in slot0_aliases {
-        out.push(set, param_idx, resource);
-    }
-    append_root_view_writes(ctx, inputs.root_views, RootViewPass::RawUma, &mut out);
+    append_root_view_writes(
+        ctx,
+        inputs.root_views,
+        root_layout,
+        RootViewPass::Resource,
+        &mut out,
+    );
+    let (has_explicit_sampler_table, max_table_sampler_slots) =
+        append_root_tables(ctx, desc_cache, inputs, root_layout, &mut out);
+    append_root_view_writes(
+        ctx,
+        inputs.root_views,
+        root_layout,
+        RootViewPass::RawUma,
+        &mut out,
+    );
     if let Some(rs_handle) = inputs.root_signature
         && let Some(rs) = ctx.tables.root_signatures.get(&rs_handle)
     {
@@ -378,14 +488,7 @@ pub(crate) fn build_descriptor_writes(
             None if has_explicit_sampler_table => Some(max_table_sampler_slots),
             None => None,
         };
-        append_bound_sampler_heap(
-            ctx.tables,
-            ctx.dev_handle,
-            heap_handle,
-            ctx.live_guest_mem,
-            bound_heap_limit,
-            &mut out,
-        );
+        append_bound_sampler_heap(ctx, heap_handle, bound_heap_limit, &mut out);
     }
     out.writes
 }

@@ -15,11 +15,51 @@ use crate::abi::{
     D3D12_DESCRIPTOR_HEAP_TYPE_RTV, D3D12_HEAP_TYPE_UPLOAD,
     D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
 };
+use crate::rootsig::{
+    DescriptorRangeModel, RootParameterKind, RootParameterModel, RootSignatureModel,
+    RootSignatureVersion,
+};
 use crate::state::{BoundRootView, RootViewSource};
 use crate::tests::mock_gfx::MockGpuState;
 use crate::tests::pso_tests::create_test_root_sig;
 use crate::tests::render_present_tests::ok_slot;
-use crate::tests::{make_proxy, ptr_u64};
+use crate::tests::{create_com_obj, make_proxy, ptr_u64};
+use uvr_runtime_core::CreatedComObject;
+
+fn create_table_root_sig(m: &D3D12XModule, dev: CreatedComObject) -> CreatedComObject {
+    let model = RootSignatureModel {
+        version: RootSignatureVersion::V1_1,
+        parameters: vec![RootParameterModel {
+            shader_visibility: 0,
+            kind: RootParameterKind::DescriptorTable(vec![DescriptorRangeModel {
+                range_type: 2,
+                num_descriptors: 1,
+                base_shader_register: 0,
+                register_space: 0,
+                flags: 0,
+                offset_in_descriptors_from_table_start: 0,
+            }]),
+        }],
+        static_samplers: Vec::new(),
+        flags: 0,
+    };
+    let Ok(blob) = model.serialize_dxbc() else {
+        panic!("root signature serialize failed");
+    };
+    let mut out_slot = 0u64;
+    create_com_obj(
+        m,
+        dev,
+        16,
+        &[
+            0,
+            ptr_u64(blob.as_ptr()),
+            u64::try_from(blob.len()).unwrap_or(0),
+            0,
+            ptr_u64(&raw mut out_slot),
+        ],
+    )
+}
 
 struct ExpectedRootState<'a> {
     views: &'a [BoundRootView],
@@ -94,7 +134,7 @@ fn switching_root_signature_clears_stale_bindings_and_same_rs_preserves_them() {
     let buf_a = buf(&m, dev, D3D12_HEAP_TYPE_UPLOAD, 4096, 0);
     let buf_b = buf(&m, dev, D3D12_HEAP_TYPE_UPLOAD, 4096, 0);
     let first_rs = create_test_root_sig(&m, dev);
-    let second_rs = create_test_root_sig(&m, dev);
+    let second_rs = create_table_root_sig(&m, dev);
     let (rtv_heap, rtv_h, _) = heap(&m, dev, D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1, 0);
     let rt_p = make_proxy(ComInterfaceId::D3D12Resource, rt.handle);
     ok_slot(&m, dev, 20, &[ptr_u64(&raw const rt_p), 0, rtv_h]);

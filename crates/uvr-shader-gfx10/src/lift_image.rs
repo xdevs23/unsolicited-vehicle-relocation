@@ -6,7 +6,8 @@ use uvr_shader_core::{
 
 use crate::lift::LiftContext;
 use crate::lift_atomic::lift_mimg_atomic;
-use crate::lift_image_sample::lift_mimg_sample_or_gather;
+use crate::lift_dispatch::dispatch_bindings;
+use crate::lift_image_sample::{SamplerChoices, lift_mimg_sample_or_gather};
 use crate::ssa::RegKey;
 
 pub struct MimgArgs<'a> {
@@ -17,6 +18,7 @@ pub struct MimgArgs<'a> {
     pub vaddrs: &'a [u8],
     pub srsrc: u8,
     pub ssamp: u8,
+    pub r128: bool,
     pub glc: bool,
 }
 
@@ -128,24 +130,26 @@ pub fn unpack_dmask_to_vgprs(
     }
 }
 
-pub fn lift_mimg(
+fn lift_mimg_load(
     ctx: &mut LiftContext<'_>,
-    block: BlockId,
+    cur_block: &mut BlockId,
     args: &MimgArgs<'_>,
-    pc: usize,
+    texture_bindings: &[u32],
+    dim: ImageDim,
 ) -> Result<(), ShaderError> {
-    let texture_binding = ctx.resolve_descriptor_slot(args.srsrc);
-    let dim = image_dim_from_mimg(args.dim);
     let vec4_f32 = IrType::Vector {
         lanes: 4,
         scalar: ScalarType::F32,
     };
-
-    match args.op {
-        0x00 | 0x01 | 0x80 => {
-            let (coords, sample) = build_coord_and_sample(ctx, block, args.vaddrs, dim);
+    let (coords, sample) = build_coord_and_sample(ctx, *cur_block, args.vaddrs, dim);
+    dispatch_bindings(
+        ctx,
+        cur_block,
+        args.srsrc,
+        texture_bindings,
+        |ctx, blk, texture_binding| {
             let loaded = ctx.ssa.emit(
-                block,
+                *blk,
                 vec4_f32,
                 IrOp::ImageLoad {
                     texture_binding,
@@ -154,40 +158,43 @@ pub fn lift_mimg(
                     sample,
                 },
             );
-            unpack_dmask_to_vgprs(ctx, block, loaded, args.dmask, args.vdata, ScalarType::F32);
-        }
-        0x0E => {
-            let lod = read_vaddr_scalar(ctx, block, args.vaddrs, 0, ScalarType::U32);
-            let resinfo_ty = IrType::Vector {
-                lanes: 4,
-                scalar: ScalarType::U32,
-            };
-            let queried = ctx.ssa.emit(
-                block,
-                resinfo_ty,
-                IrOp::ImageQuerySize {
-                    texture_binding,
-                    dim,
-                    lod,
-                },
-            );
-            unpack_dmask_to_vgprs(ctx, block, queried, args.dmask, args.vdata, ScalarType::U32);
-        }
-        0x08 | 0x09 => {
-            let (coords, sample) = build_coord_and_sample(ctx, block, args.vaddrs, dim);
-            let mut elems = Vec::with_capacity(4);
-            for lane in 0..4u8 {
-                let v = ctx
-                    .ssa
-                    .read_reg(RegKey::Vgpr(args.vdata.wrapping_add(lane)), block);
-                elems.push(ctx.ensure_scalar(block, v, ScalarType::F32));
-            }
-            let value = ctx
-                .ssa
-                .emit(block, vec4_f32, IrOp::Construct { elements: elems });
-            let predicate = ctx.active_lane_predicate(block);
+            unpack_dmask_to_vgprs(ctx, *blk, loaded, args.dmask, args.vdata, ScalarType::F32);
+            Ok(())
+        },
+    )
+}
+
+fn lift_mimg_store(
+    ctx: &mut LiftContext<'_>,
+    cur_block: &mut BlockId,
+    args: &MimgArgs<'_>,
+    texture_bindings: &[u32],
+    dim: ImageDim,
+) -> Result<(), ShaderError> {
+    let vec4_f32 = IrType::Vector {
+        lanes: 4,
+        scalar: ScalarType::F32,
+    };
+    let (coords, sample) = build_coord_and_sample(ctx, *cur_block, args.vaddrs, dim);
+    let mut elems = Vec::with_capacity(4);
+    for lane in 0..4u8 {
+        let v = ctx
+            .ssa
+            .read_reg(RegKey::Vgpr(args.vdata.wrapping_add(lane)), *cur_block);
+        elems.push(ctx.ensure_scalar(*cur_block, v, ScalarType::F32));
+    }
+    let value = ctx
+        .ssa
+        .emit(*cur_block, vec4_f32, IrOp::Construct { elements: elems });
+    let predicate = ctx.active_lane_predicate(*cur_block);
+    dispatch_bindings(
+        ctx,
+        cur_block,
+        args.srsrc,
+        texture_bindings,
+        |ctx, blk, texture_binding| {
             ctx.ssa.emit_void(
-                block,
+                *blk,
                 IrOp::ImageStore {
                     texture_binding,
                     dim,
@@ -197,23 +204,72 @@ pub fn lift_mimg(
                     predicate,
                 },
             );
+            Ok(())
+        },
+    )
+}
+
+pub fn lift_mimg(
+    ctx: &mut LiftContext<'_>,
+    cur_block: &mut BlockId,
+    args: &MimgArgs<'_>,
+    pc: usize,
+) -> Result<(), ShaderError> {
+    let srsrc_dwords = if args.r128 { 4 } else { 8 };
+    let texture_bindings = ctx.resolve_descriptor_slots(pc, args.srsrc, srsrc_dwords)?;
+    let dim = image_dim_from_mimg(args.dim);
+
+    match args.op {
+        0x00 | 0x01 | 0x80 => lift_mimg_load(ctx, cur_block, args, &texture_bindings, dim)?,
+        0x0E => {
+            let lod = read_vaddr_scalar(ctx, *cur_block, args.vaddrs, 0, ScalarType::U32);
+            let resinfo_ty = IrType::Vector {
+                lanes: 4,
+                scalar: ScalarType::U32,
+            };
+            dispatch_bindings(
+                ctx,
+                cur_block,
+                args.srsrc,
+                &texture_bindings,
+                |ctx, blk, texture_binding| {
+                    let queried = ctx.ssa.emit(
+                        *blk,
+                        resinfo_ty,
+                        IrOp::ImageQuerySize {
+                            texture_binding,
+                            dim,
+                            lod,
+                        },
+                    );
+                    unpack_dmask_to_vgprs(
+                        ctx,
+                        *blk,
+                        queried,
+                        args.dmask,
+                        args.vdata,
+                        ScalarType::U32,
+                    );
+                    Ok(())
+                },
+            )?;
         }
-        0x0F..=0x1C => {
-            lift_mimg_atomic(ctx, block, args, texture_binding, dim, pc)?;
-        }
+        0x08 | 0x09 => lift_mimg_store(ctx, cur_block, args, &texture_bindings, dim)?,
+        0x0F..=0x1C => lift_mimg_atomic(ctx, cur_block, args, &texture_bindings, dim, pc)?,
         0x20..=0x5F => {
-            let sampler = if let Some(slot) = ctx.inline_samplers.resolve_for_op(block, pc) {
-                SamplerRef::Binding(slot)
-            } else if ctx.descriptor_flow.is_sampler_heap_mimg(block, pc) {
-                let index = ctx.ssa.read_reg(RegKey::Sgpr(args.ssamp), block);
-                SamplerRef::Heap {
+            let cfg_block = ctx.cur_cfg_block;
+            let sampler = if let Some(slot) = ctx.inline_samplers.resolve_for_op(cfg_block, pc) {
+                SamplerChoices::Fixed(SamplerRef::Binding(slot))
+            } else if ctx.descriptor_flow.is_sampler_heap_mimg(cfg_block, pc) {
+                let index = ctx.ssa.read_reg(RegKey::Sgpr(args.ssamp), *cur_block);
+                SamplerChoices::Fixed(SamplerRef::Heap {
                     index,
                     uniformity: IndexUniformity::NonUniform,
-                }
+                })
             } else {
-                SamplerRef::Binding(ctx.resolve_descriptor_slot(args.ssamp))
+                SamplerChoices::Table(ctx.resolve_descriptor_slots(pc, args.ssamp, 4)?)
             };
-            lift_mimg_sample_or_gather(ctx, block, args, texture_binding, sampler, dim, pc)?;
+            lift_mimg_sample_or_gather(ctx, cur_block, args, &texture_bindings, &sampler, dim, pc)?;
         }
         _ => {
             return Err(ShaderError::UnsupportedInstruction {

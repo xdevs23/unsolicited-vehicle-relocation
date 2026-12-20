@@ -117,7 +117,7 @@ fn rejects_non_zero_heap_high_sgpr_bad_width_negative_null_offset_and_srsrc_over
     assert!(matches!(
         try_lift_fragment(&bad_hi, user_sgprs, layout.clone(), None),
         Err(ShaderError::InvalidIr {
-            reason: IrErrorKind::ConflictingDescriptorSource,
+            reason: IrErrorKind::ConflictingDescriptorSource { .. },
             ..
         })
     ));
@@ -131,7 +131,7 @@ fn rejects_non_zero_heap_high_sgpr_bad_width_negative_null_offset_and_srsrc_over
     assert!(matches!(
         try_lift_fragment(&bad_width, user_sgprs, layout.clone(), None),
         Err(ShaderError::InvalidIr {
-            reason: IrErrorKind::ConflictingDescriptorSource,
+            reason: IrErrorKind::ConflictingDescriptorSource { .. },
             ..
         })
     ));
@@ -165,7 +165,7 @@ fn rejects_non_zero_heap_high_sgpr_bad_width_negative_null_offset_and_srsrc_over
     assert!(matches!(
         try_lift_fragment(&partial_srsrc, user_sgprs, layout, None),
         Err(ShaderError::InvalidIr {
-            reason: IrErrorKind::ConflictingDescriptorSource,
+            reason: IrErrorKind::ConflictingDescriptorSource { .. },
             ..
         })
     ));
@@ -173,15 +173,33 @@ fn rejects_non_zero_heap_high_sgpr_bad_width_negative_null_offset_and_srsrc_over
 
 #[test]
 fn meet_origin_is_commutative_associative_and_idempotent() {
+    use std::collections::BTreeSet;
     let samples = [
         SgprOrigin::Unvisited,
         SgprOrigin::Const(0),
         SgprOrigin::Const(7),
         SgprOrigin::UserBase(UserSgprContent::SamplerHeapBase),
-        SgprOrigin::UserBase(UserSgprContent::DescriptorTable { parameter: 0 }),
+        SgprOrigin::UserBase(UserSgprContent::DescriptorTable {
+            parameter: 0,
+            max_dword_offset: 8,
+        }),
+        SgprOrigin::RootDescriptorLo { parameter: 1 },
+        SgprOrigin::RootDescriptorHi { parameter: 1 },
         SgprOrigin::TableFetch {
             parameter: 0,
             slot: 1,
+        },
+        SgprOrigin::TableFetch {
+            parameter: 0,
+            slot: 2,
+        },
+        SgprOrigin::TableSet {
+            entries: BTreeSet::from([(0, 1), (0, 3)]),
+            has_unknown: false,
+        },
+        SgprOrigin::TableSet {
+            entries: BTreeSet::from([(0, 1)]),
+            has_unknown: true,
         },
         SgprOrigin::HeapFetch {
             heap: DescriptorHeapKind::Sampler,
@@ -191,16 +209,16 @@ fn meet_origin_is_commutative_associative_and_idempotent() {
         SgprOrigin::Conflict(ConflictSources::CONST),
         SgprOrigin::Conflict(ConflictSources::SAMPLER_HEAP_BASE.union(ConflictSources::UNKNOWN)),
     ];
-    for &a in &samples {
-        assert_eq!(meet_origin(a, a), a);
-        assert_eq!(meet_origin(SgprOrigin::Unvisited, a), a);
-        assert_eq!(meet_origin(a, SgprOrigin::Unvisited), a);
-        for &b in &samples {
+    for a in &samples {
+        assert_eq!(meet_origin(a, a), *a);
+        assert_eq!(meet_origin(&SgprOrigin::Unvisited, a), *a);
+        assert_eq!(meet_origin(a, &SgprOrigin::Unvisited), *a);
+        for b in &samples {
             assert_eq!(meet_origin(a, b), meet_origin(b, a));
-            for &c in &samples {
+            for c in &samples {
                 assert_eq!(
-                    meet_origin(meet_origin(a, b), c),
-                    meet_origin(a, meet_origin(b, c))
+                    meet_origin(&meet_origin(a, b), c),
+                    meet_origin(a, &meet_origin(b, c))
                 );
             }
         }

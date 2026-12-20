@@ -15,15 +15,19 @@ use uvr_runtime_core::{ComDispatcher, ComInvokeContext, ComInvokeOutcome, Create
 use crate::D3D12XModule;
 use crate::abi::{
     D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
-    D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, D3D12_HEAP_TYPE_DEFAULT,
-    D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12CommandQueueDesc, D3D12DescriptorHeapDesc,
-    D3D12SamplerDesc, D3D12StaticSamplerDescRaw, descriptor_increment_size,
+    D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER,
+    D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12CommandQueueDesc,
+    D3D12DescriptorHeapDesc, D3D12SamplerDesc, D3D12StaticSamplerDescRaw,
+    descriptor_increment_size,
 };
 use crate::descriptor_mem::{SamplerSlotState, decode_raw_sampler_bytes};
 use crate::error::HRESULT_S_OK;
 use crate::guids::IID_ID3D12DEVICE;
 use crate::pso_abi::D3D12GraphicsPipelineStateDescRaw;
-use crate::rootsig::{RootSignatureModel, RootSignatureVersion};
+use crate::rootsig::{
+    DescriptorRangeModel, RootParameterKind, RootParameterModel, RootSignatureModel,
+    RootSignatureVersion,
+};
 use crate::tests::mock_gfx::{MockGpuState, MockGraphicsBackend};
 use crate::tests::pso_tests::{bytecode_ref, make_dummy_dxbc};
 use crate::tests::render_present_tests::{committed_resource, ok_slot, tex2d_desc};
@@ -192,7 +196,17 @@ fn create_static_sampler_root_sig(
     };
     let rs_model = RootSignatureModel {
         version: RootSignatureVersion::V1_0,
-        parameters: Vec::new(),
+        parameters: vec![RootParameterModel {
+            shader_visibility: 0,
+            kind: RootParameterKind::DescriptorTable(vec![DescriptorRangeModel {
+                range_type: D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER,
+                num_descriptors: 3,
+                base_shader_register: 0,
+                register_space: 0,
+                flags: 0,
+                offset_in_descriptors_from_table_start: 0,
+            }]),
+        }],
         static_samplers: vec![static_sampler_raw],
         flags: 0,
     };
@@ -218,7 +232,7 @@ fn expected_sampler_writes() -> Vec<DescriptorBindingWrite> {
     vec![
         DescriptorBindingWrite {
             set: 2,
-            binding: 0,
+            binding: 6,
             resource: DescriptorResourceRef::Sampler(SamplerDesc {
                 mag_filter: SamplerFilter::Nearest,
                 min_filter: SamplerFilter::Nearest,
@@ -237,7 +251,7 @@ fn expected_sampler_writes() -> Vec<DescriptorBindingWrite> {
         },
         DescriptorBindingWrite {
             set: 2,
-            binding: 1,
+            binding: 7,
             resource: DescriptorResourceRef::Sampler(SamplerDesc {
                 mag_filter: SamplerFilter::Linear,
                 min_filter: SamplerFilter::Linear,
@@ -256,7 +270,7 @@ fn expected_sampler_writes() -> Vec<DescriptorBindingWrite> {
         },
         DescriptorBindingWrite {
             set: 2,
-            binding: 2,
+            binding: 8,
             resource: DescriptorResourceRef::Sampler(SamplerDesc {
                 mag_filter: SamplerFilter::Linear,
                 min_filter: SamplerFilter::Linear,

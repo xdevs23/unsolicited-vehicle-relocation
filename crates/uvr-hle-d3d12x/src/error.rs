@@ -29,6 +29,8 @@ pub enum RootSigErrorKind {
     OutOfBoundsOffset { offset: usize, size: usize },
     InvalidParameterType { param_type: u32 },
     InvalidRangeType { range_type: u32 },
+    MixedDescriptorTableRangeTypes,
+    DuplicateUnboundedDescriptorTable,
     SizeOverflow,
 }
 
@@ -53,6 +55,12 @@ impl fmt::Display for RootSigErrorKind {
             }
             Self::InvalidRangeType { range_type } => {
                 write!(f, "invalid descriptor range type {range_type}")
+            }
+            Self::MixedDescriptorTableRangeTypes => {
+                f.write_str("descriptor table mixes sampler and CBV/SRV/UAV descriptor range types")
+            }
+            Self::DuplicateUnboundedDescriptorTable => {
+                f.write_str("root signature declares multiple unbounded descriptor tables in the same namespace")
             }
             Self::SizeOverflow => f.write_str("root signature byte size overflow"),
         }

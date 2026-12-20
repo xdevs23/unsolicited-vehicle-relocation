@@ -1,20 +1,157 @@
 // SPDX-License-Identifier: MIT
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use uvr_shader_core::{
     BinaryOp, BlockId, DecodedContainer, IrErrorKind, IrOp, IrType, RootArgumentKind,
     RootArgumentLayout, ScalarType, ShaderError, UserSgprContent,
 };
 
+use crate::cfg::ControlFlowGraph;
+use crate::decoder::DecodedProgram;
 use crate::descriptor_track::GFX10_SGPR_COUNT;
 use crate::lift::LiftContext;
 use crate::lift_mem::{SmemArgs, add_u32};
 use crate::operand::SMEM_SOFFSET_NULL;
+use crate::root_user_data_sampler::detect_sampler_table_parameters;
 use crate::ssa::RegKey;
+
+fn validate_slot_against_layout(
+    content: UserSgprContent,
+    layout: &RootArgumentLayout,
+) -> Result<(), ShaderError> {
+    match content {
+        UserSgprContent::RootConstants {
+            parameter,
+            dword_offset,
+            count_dwords,
+        } => {
+            let valid = dword_offset
+                .checked_add(count_dwords)
+                .zip(layout.constant_count(parameter))
+                .is_some_and(|(needed, avail)| needed <= avail);
+            if !valid {
+                return Err(ShaderError::InvalidIr {
+                    block: BlockId(0),
+                    reason: IrErrorKind::InvalidRootConstantParameter { parameter },
+                });
+            }
+        }
+        UserSgprContent::DescriptorTable { parameter, .. } => {
+            if layout.table_is_sampler(parameter).is_none() {
+                return Err(ShaderError::InvalidIr {
+                    block: BlockId(0),
+                    reason: IrErrorKind::InvalidDescriptorTableParameter { parameter },
+                });
+            }
+        }
+        UserSgprContent::RootDescriptor { parameter } => {
+            if layout.root_descriptor_binding(parameter).is_none() {
+                return Err(ShaderError::InvalidIr {
+                    block: BlockId(0),
+                    reason: IrErrorKind::InvalidRootDescriptorParameter { parameter },
+                });
+            }
+        }
+        UserSgprContent::ResourceHeapBase | UserSgprContent::SamplerHeapBase => {}
+    }
+    Ok(())
+}
+
+fn record_synthesized_param(
+    params: &mut BTreeMap<u32, RootArgumentKind>,
+    content: UserSgprContent,
+    sampler_params: &BTreeSet<u32>,
+) -> Result<(), ShaderError> {
+    match content {
+        UserSgprContent::RootConstants {
+            parameter,
+            dword_offset,
+            count_dwords,
+        } => {
+            let Some(needed) = dword_offset.checked_add(count_dwords) else {
+                return Err(ShaderError::InvalidIr {
+                    block: BlockId(0),
+                    reason: IrErrorKind::InvalidRootConstantParameter { parameter },
+                });
+            };
+            match params.get_mut(&parameter) {
+                Some(RootArgumentKind::RootConstants { num_32bit_values }) => {
+                    *num_32bit_values = (*num_32bit_values).max(needed);
+                }
+                Some(_) => {
+                    return Err(ShaderError::InvalidIr {
+                        block: BlockId(0),
+                        reason: IrErrorKind::InvalidRootConstantParameter { parameter },
+                    });
+                }
+                None => {
+                    params.extend([(
+                        parameter,
+                        RootArgumentKind::RootConstants {
+                            num_32bit_values: needed,
+                        },
+                    )]);
+                }
+            }
+        }
+        UserSgprContent::DescriptorTable {
+            parameter,
+            max_dword_offset,
+        } => {
+            let is_sampler = sampler_params.contains(&parameter);
+            let stride_dwords = if is_sampler { 4u32 } else { 8u32 };
+            let Some(max_slot_count) = (max_dword_offset / stride_dwords).checked_add(1) else {
+                return Err(ShaderError::InvalidIr {
+                    block: BlockId(0),
+                    reason: IrErrorKind::InvalidDescriptorTableParameter { parameter },
+                });
+            };
+            match params.get_mut(&parameter) {
+                Some(RootArgumentKind::DescriptorTable {
+                    num_descriptors: Some(count),
+                    is_sampler: existing_sampler,
+                }) if *existing_sampler == is_sampler => {
+                    *count = (*count).max(max_slot_count);
+                }
+                Some(_) => {
+                    return Err(ShaderError::InvalidIr {
+                        block: BlockId(0),
+                        reason: IrErrorKind::InvalidDescriptorTableParameter { parameter },
+                    });
+                }
+                None => {
+                    params.extend([(
+                        parameter,
+                        RootArgumentKind::DescriptorTable {
+                            num_descriptors: Some(max_slot_count),
+                            is_sampler,
+                        },
+                    )]);
+                }
+            }
+        }
+        UserSgprContent::RootDescriptor { parameter } => match params.get(&parameter) {
+            Some(RootArgumentKind::RootSrv) => {}
+            Some(_) => {
+                return Err(ShaderError::InvalidIr {
+                    block: BlockId(0),
+                    reason: IrErrorKind::InvalidRootDescriptorParameter { parameter },
+                });
+            }
+            None => {
+                params.extend([(parameter, RootArgumentKind::RootSrv)]);
+            }
+        },
+        UserSgprContent::ResourceHeapBase | UserSgprContent::SamplerHeapBase => {}
+    }
+    Ok(())
+}
 
 pub fn resolve_effective_root_layout(
     container: &DecodedContainer,
+    program: &DecodedProgram,
+    cfg: &ControlFlowGraph,
     root_layout: Option<&RootArgumentLayout>,
 ) -> Result<RootArgumentLayout, ShaderError> {
     let all_slots = container
@@ -25,46 +162,17 @@ pub fn resolve_effective_root_layout(
 
     if let Some(layout) = root_layout {
         for slot in all_slots {
-            if let UserSgprContent::RootConstants {
-                parameter,
-                dword_offset,
-                count_dwords,
-            } = slot.content
-            {
-                let valid = dword_offset
-                    .checked_add(count_dwords)
-                    .zip(layout.constant_count(parameter))
-                    .is_some_and(|(needed, avail)| needed <= avail);
-                if !valid {
-                    return Err(ShaderError::InvalidIr {
-                        block: BlockId(0),
-                        reason: IrErrorKind::InvalidRootConstantParameter { parameter },
-                    });
-                }
-            }
+            validate_slot_against_layout(slot.content, layout)?;
         }
         return Ok(layout.clone());
     }
 
-    let mut rc_counts: BTreeMap<u32, u32> = BTreeMap::new();
+    let sampler_params = detect_sampler_table_parameters(container, program, cfg);
+    let mut params_by_index: BTreeMap<u32, RootArgumentKind> = BTreeMap::new();
     for slot in all_slots {
-        if let UserSgprContent::RootConstants {
-            parameter,
-            dword_offset,
-            count_dwords,
-        } = slot.content
-        {
-            let Some(needed) = dword_offset.checked_add(count_dwords) else {
-                return Err(ShaderError::InvalidIr {
-                    block: BlockId(0),
-                    reason: IrErrorKind::InvalidRootConstantParameter { parameter },
-                });
-            };
-            let entry = rc_counts.entry(parameter).or_insert(0);
-            *entry = (*entry).max(needed);
-        }
+        record_synthesized_param(&mut params_by_index, slot.content, &sampler_params)?;
     }
-    let Some(&max_param) = rc_counts.keys().next_back() else {
+    let Some(&max_param) = params_by_index.keys().next_back() else {
         return Ok(RootArgumentLayout::default());
     };
     let Ok(len) = usize::try_from(max_param.saturating_add(1)) else {
@@ -77,11 +185,15 @@ pub fn resolve_effective_root_layout(
     };
     let mut parameters = Vec::with_capacity(len);
     for param in 0..=max_param {
-        if let Some(&num_32bit_values) = rc_counts.get(&param) {
-            parameters.push(RootArgumentKind::RootConstants { num_32bit_values });
-        } else {
-            parameters.push(RootArgumentKind::DescriptorTable);
-        }
+        let kind =
+            params_by_index
+                .get(&param)
+                .copied()
+                .unwrap_or(RootArgumentKind::DescriptorTable {
+                    num_descriptors: Some(0),
+                    is_sampler: false,
+                });
+        parameters.push(kind);
     }
     Ok(RootArgumentLayout::new(parameters))
 }

@@ -41,9 +41,26 @@ pub enum IrErrorKind {
         min_supported: u32,
         max_supported: u32,
     },
-    ConflictingDescriptorSource,
+    ConflictingDescriptorSource {
+        pc: usize,
+        base_sgpr: u8,
+    },
+    DescriptorBindingOverflow,
     InvalidRootConstantParameter {
         parameter: u32,
+    },
+    InvalidDescriptorTableParameter {
+        parameter: u32,
+    },
+    InvalidRootDescriptorParameter {
+        parameter: u32,
+    },
+    InvalidDescriptorTableSlot {
+        parameter: u32,
+        slot: u32,
+    },
+    InvalidDescriptorTableOffset {
+        offset: i32,
     },
     InvalidSamplerHeapOffset {
         offset: i32,
@@ -183,13 +200,48 @@ fn fmt_ir_error(f: &mut fmt::Formatter<'_>, block: BlockId, reason: IrErrorKind)
                 block.0
             )
         }
-        IrErrorKind::ConflictingDescriptorSource => {
-            write!(f, "conflicting descriptor source in block {}", block.0)
+        IrErrorKind::ConflictingDescriptorSource { pc, base_sgpr } => {
+            write!(
+                f,
+                "conflicting descriptor source for s{base_sgpr} at pc 0x{pc:x} in block {}",
+                block.0
+            )
+        }
+        IrErrorKind::DescriptorBindingOverflow => {
+            write!(f, "descriptor binding space overflow in block {}", block.0)
         }
         IrErrorKind::InvalidRootConstantParameter { parameter } => {
             write!(
                 f,
                 "invalid root constant parameter {parameter} in block {}",
+                block.0
+            )
+        }
+        IrErrorKind::InvalidDescriptorTableParameter { parameter } => {
+            write!(
+                f,
+                "invalid descriptor table parameter {parameter} in block {}",
+                block.0
+            )
+        }
+        IrErrorKind::InvalidRootDescriptorParameter { parameter } => {
+            write!(
+                f,
+                "invalid root descriptor parameter {parameter} in block {}",
+                block.0
+            )
+        }
+        IrErrorKind::InvalidDescriptorTableSlot { parameter, slot } => {
+            write!(
+                f,
+                "invalid descriptor table slot {slot} for parameter {parameter} in block {}",
+                block.0
+            )
+        }
+        IrErrorKind::InvalidDescriptorTableOffset { offset } => {
+            write!(
+                f,
+                "invalid descriptor table offset {offset} in block {}",
                 block.0
             )
         }

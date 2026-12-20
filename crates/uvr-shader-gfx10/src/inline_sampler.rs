@@ -7,7 +7,7 @@ use uvr_shader_core::{BlockId, ResourceBinding, SamplerDesc, WaveSize};
 
 use crate::cfg::ControlFlowGraph;
 use crate::decoder::{DecodedProgram, Gfx10InstKind};
-use crate::descriptor_flow::DescriptorFlowAnalysis;
+use crate::descriptor_flow::{DescriptorFlowAnalysis, ResolvedBindings};
 use crate::descriptor_track::{
     DescriptorFetchKind, GFX10_SGPR_COUNT, SAMPLER_SLOT_STRIDE_BYTES, inst_written_sgpr_range,
     smem_load_dwords,
@@ -233,6 +233,7 @@ fn compute_first_inline_slot(
 
     for inst in &program.instructions {
         if descriptor_flow.is_sampler_heap_fetch(inst.pc)
+            || descriptor_flow.is_table_fetch(inst.pc)
             || descriptor_fetch_pcs.get(&inst.pc) != Some(&DescriptorFetchKind::Sampler16)
         {
             continue;
@@ -259,7 +260,17 @@ fn compute_first_inline_slot(
                 && !inline_pcs.contains_key(&(block.id, inst.pc))
                 && !descriptor_flow.is_sampler_heap_mimg(block.id, inst.pc)
             {
-                record_dynamic(u32::from(ssamp / 4));
+                match descriptor_flow.resolve_descriptor_bindings(block.id, inst.pc, ssamp, 4) {
+                    Ok(ResolvedBindings::Single(binding)) => record_dynamic(binding),
+                    Ok(ResolvedBindings::Multi(bindings)) => {
+                        for binding in bindings {
+                            record_dynamic(binding);
+                        }
+                    }
+                    Ok(ResolvedBindings::Fallback) | Err(_) => {
+                        record_dynamic(u32::from(ssamp / 4));
+                    }
+                }
             }
         }
     }
