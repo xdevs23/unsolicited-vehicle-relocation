@@ -43,6 +43,7 @@ fn lift_compute(bytecode: &[u8]) -> IrModule {
             input_vgpr_count: 4,
             wave_size: WaveSize::Wave32,
             workgroup_size: [64, 1, 1],
+            workgroup_id_enables: [false; 3],
             interpolants: Vec::new(),
             vertex_inputs: Vec::new(),
             fragment_attr_locations: Vec::new(),

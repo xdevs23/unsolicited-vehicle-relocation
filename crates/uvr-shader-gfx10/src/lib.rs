@@ -25,6 +25,7 @@ mod lift;
 mod lift_atomic;
 mod lift_bindings;
 mod lift_cfg;
+mod lift_dpp;
 mod lift_ds_permute;
 mod lift_eval;
 mod lift_exp;
@@ -82,6 +83,8 @@ mod tests_decode;
 #[cfg(test)]
 mod tests_descriptor_track;
 #[cfg(test)]
+mod tests_dpp;
+#[cfg(test)]
 mod tests_ds_bpermute;
 #[cfg(test)]
 mod tests_exec_waterfall;
@@ -115,6 +118,8 @@ mod tests_vop3_ops;
 mod tests_vop_swap;
 #[cfg(test)]
 mod tests_wave_detect;
+#[cfg(test)]
+mod tests_wave_eval;
 #[cfg(test)]
 mod tests_world_audit;
 

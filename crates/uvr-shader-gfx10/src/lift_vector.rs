@@ -8,7 +8,8 @@ use uvr_shader_core::{
 };
 
 use crate::lift::LiftContext;
-use crate::lift_vop_ext::eval_vopc_class;
+use crate::lift_dpp::lower_dpp_src;
+use crate::lift_vop_ext::{emit_bin, eval_vopc_class};
 use crate::lift_vop3::lift_vop_special;
 use crate::lift_vop3_ops::lift_vop3_ops;
 use crate::opcodes::{
@@ -16,17 +17,19 @@ use crate::opcodes::{
     VOP_BFREV_B32, VOP_CEIL_F16, VOP_CEIL_F32, VOP_COS_F16, VOP_COS_F32, VOP_EXP_F16, VOP_EXP_F32,
     VOP_FFBH_U32, VOP_FFBL_B32, VOP_FLOOR_F16, VOP_FLOOR_F32, VOP_FRACT_F16, VOP_FRACT_F32,
     VOP_LOG_F16, VOP_LOG_F32, VOP_LSHLREV_B32, VOP_LSHRREV_B32, VOP_MAX_F16, VOP_MAX_F32,
-    VOP_MAX_I32, VOP_MAX_U32, VOP_MIN_F16, VOP_MIN_F32, VOP_MIN_I32, VOP_MIN_U32, VOP_MUL_F16,
-    VOP_MUL_F32, VOP_MUL_I32_I24, VOP_MUL_LEGACY_F32, VOP_MUL_U32_U24, VOP_NOT_B32, VOP_OR_B32,
-    VOP_RCP_F16, VOP_RCP_F32, VOP_RCP_IFLAG_F32, VOP_RNDNE_F16, VOP_RNDNE_F32, VOP_RSQ_F16,
-    VOP_RSQ_F32, VOP_SIN_F16, VOP_SIN_F32, VOP_SQRT_F16, VOP_SQRT_F32, VOP_SUB_CO_CI_U32,
-    VOP_SUB_F16, VOP_SUB_F32, VOP_SUB_NC_U32, VOP_SUBREV_CO_CI_U32, VOP_SUBREV_F16, VOP_SUBREV_F32,
-    VOP_SUBREV_NC_U32, VOP_TRUNC_F16, VOP_TRUNC_F32, VOP_XOR_B32, VOP2_BASE, VOP3_ADD_CO_U32,
+    VOP_MAX_I32, VOP_MAX_U32, VOP_MIN_F16, VOP_MIN_F32, VOP_MIN_I32, VOP_MIN_U32, VOP_MOVRELD_B32,
+    VOP_MOVRELS_B32, VOP_MOVRELSD_B32, VOP_MUL_F16, VOP_MUL_F32, VOP_MUL_I32_I24,
+    VOP_MUL_LEGACY_F32, VOP_MUL_U32_U24, VOP_NOT_B32, VOP_OR_B32, VOP_RCP_F16, VOP_RCP_F32,
+    VOP_RCP_IFLAG_F32, VOP_RNDNE_F16, VOP_RNDNE_F32, VOP_RSQ_F16, VOP_RSQ_F32, VOP_SIN_F16,
+    VOP_SIN_F32, VOP_SQRT_F16, VOP_SQRT_F32, VOP_SUB_CO_CI_U32, VOP_SUB_F16, VOP_SUB_F32,
+    VOP_SUB_NC_U32, VOP_SUBREV_CO_CI_U32, VOP_SUBREV_F16, VOP_SUBREV_F32, VOP_SUBREV_NC_U32,
+    VOP_SWAP_B32, VOP_TRUNC_F16, VOP_TRUNC_F32, VOP_XOR_B32, VOP2_BASE, VOP3_ADD_CO_U32,
     VOP3_MUL_HI_I32, VOP3_MUL_HI_U32, VOP3_MUL_LO_U32, VOP3_SUB_CO_U32, VOP3_SUBREV_CO_U32,
     VopcKind, decode_vopc_op,
 };
 use crate::operand::{ScalarDst, SrcOperand, Vop3Modifiers};
 
+#[derive(Clone)]
 pub struct VopArgs {
     pub op: u16,
     pub vdst: u8,
@@ -43,13 +46,17 @@ pub(crate) fn emit_ballot_masked(
     block: BlockId,
     cond: ValueId,
 ) -> ValueId {
+    let gated = match ctx.active_dpp_write_mask() {
+        Some(mask) => emit_bin(ctx, block, ScalarType::Bool, BinaryOp::BitAnd, cond, mask),
+        None => cond,
+    };
     let mask_scalar = ctx.ssa.lane_mask_scalar();
     let raw = ctx.ssa.emit(
         block,
         IrType::Scalar(mask_scalar),
         IrOp::Subgroup {
             op: SubgroupOp::Ballot,
-            args: vec![cond],
+            args: vec![gated],
         },
     );
     ctx.mask_ballot_with_exec(block, raw)
@@ -90,9 +97,17 @@ fn lift_vopc(
             (emit_ballot_masked(ctx, block, cmp), writes_exec)
         }
         VopcKind::ConstBool { value, writes_exec } => {
-            let bits = if value { ctx.ssa.full_exec_bits() } else { 0 };
-            let raw = ctx.ssa.emit_const(mask_scalar, bits);
-            (ctx.mask_ballot_with_exec(block, raw), writes_exec)
+            let masked = if value {
+                if let Some(mask) = ctx.active_dpp_write_mask() {
+                    emit_ballot_masked(ctx, block, mask)
+                } else {
+                    let raw = ctx.ssa.emit_const(mask_scalar, ctx.ssa.full_exec_bits());
+                    ctx.mask_ballot_with_exec(block, raw)
+                }
+            } else {
+                ctx.ssa.emit_const(mask_scalar, 0)
+            };
+            (masked, writes_exec)
         }
         VopcKind::Class {
             scalar,
@@ -215,92 +230,26 @@ fn lift_vop_carry(ctx: &mut LiftContext<'_>, block: BlockId, args: &VopArgs) -> 
 fn lift_vop_mul24(ctx: &mut LiftContext<'_>, block: BlockId, args: &VopArgs) -> bool {
     match args.op {
         VOP_MUL_U32_U24 => {
-            let u32_ty = IrType::Scalar(ScalarType::U32);
             let s1 = args.src1.unwrap_or(SrcOperand::Null);
             let a = ctx.eval_src(block, args.src0, ScalarType::U32);
             let b = ctx.eval_src(block, s1, ScalarType::U32);
             let mask24 = ctx.ssa.emit_const(ScalarType::U32, 0x00FF_FFFF);
-            let ma = ctx.ssa.emit(
-                block,
-                u32_ty,
-                IrOp::Binary {
-                    op: BinaryOp::BitAnd,
-                    lhs: a,
-                    rhs: mask24,
-                },
-            );
-            let mb = ctx.ssa.emit(
-                block,
-                u32_ty,
-                IrOp::Binary {
-                    op: BinaryOp::BitAnd,
-                    lhs: b,
-                    rhs: mask24,
-                },
-            );
-            let res = ctx.ssa.emit(
-                block,
-                u32_ty,
-                IrOp::Binary {
-                    op: BinaryOp::Mul,
-                    lhs: ma,
-                    rhs: mb,
-                },
-            );
+            let ma = emit_bin(ctx, block, ScalarType::U32, BinaryOp::BitAnd, a, mask24);
+            let mb = emit_bin(ctx, block, ScalarType::U32, BinaryOp::BitAnd, b, mask24);
+            let res = emit_bin(ctx, block, ScalarType::U32, BinaryOp::Mul, ma, mb);
             ctx.write_vgpr(block, args.vdst, res);
             true
         }
         VOP_MUL_I32_I24 => {
-            let i32_ty = IrType::Scalar(ScalarType::I32);
             let s1 = args.src1.unwrap_or(SrcOperand::Null);
             let a = ctx.eval_src(block, args.src0, ScalarType::I32);
             let b = ctx.eval_src(block, s1, ScalarType::I32);
             let sh8 = ctx.ssa.emit_const(ScalarType::I32, 8);
-            let a_sh = ctx.ssa.emit(
-                block,
-                i32_ty,
-                IrOp::Binary {
-                    op: BinaryOp::Shl,
-                    lhs: a,
-                    rhs: sh8,
-                },
-            );
-            let a_sext = ctx.ssa.emit(
-                block,
-                i32_ty,
-                IrOp::Binary {
-                    op: BinaryOp::ShrArith,
-                    lhs: a_sh,
-                    rhs: sh8,
-                },
-            );
-            let b_sh = ctx.ssa.emit(
-                block,
-                i32_ty,
-                IrOp::Binary {
-                    op: BinaryOp::Shl,
-                    lhs: b,
-                    rhs: sh8,
-                },
-            );
-            let b_sext = ctx.ssa.emit(
-                block,
-                i32_ty,
-                IrOp::Binary {
-                    op: BinaryOp::ShrArith,
-                    lhs: b_sh,
-                    rhs: sh8,
-                },
-            );
-            let res = ctx.ssa.emit(
-                block,
-                i32_ty,
-                IrOp::Binary {
-                    op: BinaryOp::Mul,
-                    lhs: a_sext,
-                    rhs: b_sext,
-                },
-            );
+            let a_sh = emit_bin(ctx, block, ScalarType::I32, BinaryOp::Shl, a, sh8);
+            let a_sext = emit_bin(ctx, block, ScalarType::I32, BinaryOp::ShrArith, a_sh, sh8);
+            let b_sh = emit_bin(ctx, block, ScalarType::I32, BinaryOp::Shl, b, sh8);
+            let b_sext = emit_bin(ctx, block, ScalarType::I32, BinaryOp::ShrArith, b_sh, sh8);
+            let res = emit_bin(ctx, block, ScalarType::I32, BinaryOp::Mul, a_sext, b_sext);
             ctx.write_vgpr(block, args.vdst, res);
             true
         }
@@ -462,7 +411,7 @@ const fn classify_vop_unary(op: u16) -> Option<(ScalarType, UnaryOp, bool)> {
     }
 }
 
-pub fn lift_vop(
+fn lift_vop_body(
     ctx: &mut LiftContext<'_>,
     block: BlockId,
     args: &VopArgs,
@@ -486,4 +435,33 @@ pub fn lift_vop(
         return Ok(());
     }
     lift_vop_special(ctx, block, args, pc)
+}
+
+pub fn lift_vop(
+    ctx: &mut LiftContext<'_>,
+    block: BlockId,
+    args: &VopArgs,
+    pc: usize,
+) -> Result<(), ShaderError> {
+    if matches!(args.src0, SrcOperand::Dpp16(_) | SrcOperand::Dpp8(_))
+        && matches!(
+            args.op,
+            VOP_SWAP_B32 | VOP_MOVRELS_B32 | VOP_MOVRELSD_B32 | VOP_MOVRELD_B32
+        )
+    {
+        return Err(ShaderError::UnsupportedInstruction {
+            opcode: u32::from(args.op),
+            offset: pc,
+        });
+    }
+    if let Some(lowered) = lower_dpp_src(ctx, block, args.src0, args.op, pc)? {
+        let mut dpp_args = args.clone();
+        dpp_args.modifiers.src[0] = lowered.src0_mods;
+        dpp_args.modifiers.src[1] = lowered.src1_mods;
+        ctx.active_dpp = Some(lowered.active);
+        let res = lift_vop_body(ctx, block, &dpp_args, pc);
+        ctx.active_dpp = None;
+        return res;
+    }
+    lift_vop_body(ctx, block, args, pc)
 }

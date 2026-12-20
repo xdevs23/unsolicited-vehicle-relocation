@@ -65,6 +65,7 @@ fn try_lift_words(stage: ShaderStage, words: &[u32]) -> Result<IrModule, ShaderE
             input_vgpr_count: 8,
             wave_size: WaveSize::Wave32,
             workgroup_size: [64, 1, 1],
+            workgroup_id_enables: [false; 3],
             interpolants: Vec::new(),
             vertex_inputs: Vec::new(),
             fragment_attr_locations: Vec::new(),

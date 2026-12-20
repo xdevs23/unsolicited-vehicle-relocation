@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 
 use uvr_shader_core::{
-    BlockId, DecodedContainer, InterpolationMode, IrModule, ShaderError, WaveSize,
+    BlockId, DecodedContainer, InterpolationMode, IrModule, IrType, ShaderError, ValueId, WaveSize,
 };
 
 use crate::cfg::ControlFlowGraph;
@@ -14,9 +14,9 @@ use crate::ir_dce::eliminate_dead_instructions;
 use crate::lift_atomic::lift_ds_or_flat;
 use crate::lift_bindings::reconcile_bindings;
 use crate::lift_cfg::emit_cfg_terminator;
+use crate::lift_dpp::ActiveDpp;
 use crate::lift_exp::{ExpArgs, lift_exp, lift_vintrp};
 use crate::lift_image::{MimgArgs, lift_mimg};
-use crate::lift_lanes::BlockCseCache;
 use crate::lift_mem::{BufferArgs, SmemArgs, lift_mtbuf, lift_mubuf, lift_smem};
 use crate::lift_scalar::{lift_sop1, lift_sopp_body};
 use crate::lift_sop2::{lift_sop2, lift_sopc};
@@ -29,6 +29,50 @@ use crate::opcodes::{
 use crate::operand::{ScalarDst, SrcOperand};
 use crate::ssa::SsaBuilder;
 
+#[derive(Default)]
+pub struct BlockCseCache {
+    pub active_lane: Option<(Option<ValueId>, Option<ValueId>, ValueId)>,
+    pair_to_u64: HashMap<(ValueId, ValueId), ValueId>,
+    u64_to_pair: HashMap<ValueId, (ValueId, ValueId)>,
+    bitcasts: HashMap<(ValueId, IrType), ValueId>,
+}
+
+impl BlockCseCache {
+    pub fn clear(&mut self) {
+        self.active_lane = None;
+        self.pair_to_u64.clear();
+        self.u64_to_pair.clear();
+        self.bitcasts.clear();
+    }
+
+    #[must_use]
+    pub fn get_pair_u64(&self, lo: ValueId, hi: ValueId) -> Option<ValueId> {
+        self.pair_to_u64.get(&(lo, hi)).copied()
+    }
+
+    pub fn record_pair_u64(&mut self, lo: ValueId, hi: ValueId, packed: ValueId) {
+        self.pair_to_u64.extend([((lo, hi), packed)]);
+    }
+
+    #[must_use]
+    pub fn get_u64_pair(&self, val: ValueId) -> Option<(ValueId, ValueId)> {
+        self.u64_to_pair.get(&val).copied()
+    }
+
+    pub fn record_u64_pair(&mut self, val: ValueId, pair: (ValueId, ValueId)) {
+        self.u64_to_pair.extend([(val, pair)]);
+    }
+
+    #[must_use]
+    pub fn get_bitcast(&self, val: ValueId, ty: IrType) -> Option<ValueId> {
+        self.bitcasts.get(&(val, ty)).copied()
+    }
+
+    pub fn record_bitcast(&mut self, val: ValueId, ty: IrType, result: ValueId) {
+        self.bitcasts.extend([((val, ty), result)]);
+    }
+}
+
 pub struct LiftContext<'a> {
     pub container: &'a DecodedContainer,
     pub ssa: SsaBuilder,
@@ -37,6 +81,7 @@ pub struct LiftContext<'a> {
     pub cse_cache: BlockCseCache,
     pub inline_samplers: InlineSamplerTracker,
     pub max_vgpr: u8,
+    pub active_dpp: Option<ActiveDpp>,
 }
 
 fn program_writes_exec(program: &DecodedProgram) -> bool {
@@ -118,7 +163,13 @@ impl<'a> LiftContext<'a> {
             cse_cache: BlockCseCache::default(),
             inline_samplers,
             max_vgpr,
+            active_dpp: None,
         }
+    }
+
+    #[must_use]
+    pub fn active_dpp_write_mask(&self) -> Option<ValueId> {
+        self.active_dpp.and_then(|dpp| dpp.write_mask)
     }
 
     pub fn resolve_descriptor_slot(&self, base_sgpr: u8) -> u32 {

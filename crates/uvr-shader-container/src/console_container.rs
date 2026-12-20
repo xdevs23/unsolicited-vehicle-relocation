@@ -29,9 +29,21 @@ const FSSM_HEADER_LEN: usize = 0xF0;
 const FSSM_SUPPORTED_VERSION: u32 = 0x0101;
 const FSSM_CODE_END_SENTINEL: u64 = 0xDEAD_BEEF_DEAD_BEEF;
 const FSSM_PROLOGUE_LEN: usize = 0x28;
+const FSSM_GFX_USER_SGPR_OFFSET: usize = 0xD4;
+const FSSM_COMPUTE_RSRC2_OFFSET: usize = 0x138;
+const FSSM_COMPUTE_RSRC2_END: usize = 0x140;
 
 const DEFAULT_USER_SGPR_COUNT: u8 = 16;
+const MAX_COMPUTE_USER_SGPR_COUNT: u8 = 16;
+const MAX_GFX_USER_SGPR_COUNT: u8 = 32;
+const DEFAULT_COMPUTE_INPUT_VGPR_COUNT: u8 = 3;
 const DEFAULT_INPUT_VGPR_COUNT: u8 = 4;
+
+struct FssmRegisterMetadata {
+    user_sgpr_count: u8,
+    input_vgpr_count: u8,
+    workgroup_id_enables: [bool; 3],
+}
 
 enum InnerBinary<'a> {
     CompressedXbch(&'a [u8], usize),
@@ -201,7 +213,62 @@ fn inflate_xbch(xbch: &[u8], base_offset: usize) -> Result<Vec<u8>, ShaderError>
     Ok(inflated)
 }
 
-fn extract_fssm_bytecode(fssm: &[u8], base_offset: usize) -> Result<Vec<u8>, ShaderError> {
+fn parse_fssm_register_metadata(
+    fssm: &[u8],
+    stage: ShaderStage,
+    code_off: usize,
+    base_offset: usize,
+) -> Result<FssmRegisterMetadata, ShaderError> {
+    if stage == ShaderStage::Compute {
+        if code_off < FSSM_COMPUTE_RSRC2_END || fssm.len() < FSSM_COMPUTE_RSRC2_END {
+            return Ok(FssmRegisterMetadata {
+                user_sgpr_count: DEFAULT_USER_SGPR_COUNT,
+                input_vgpr_count: DEFAULT_COMPUTE_INPUT_VGPR_COUNT,
+                workgroup_id_enables: [false; 3],
+            });
+        }
+        let rsrc2 = read_u32(fssm, FSSM_COMPUTE_RSRC2_OFFSET, base_offset)?;
+        let user_sgpr_count = ((rsrc2 >> 1) & 0x1F).to_le_bytes()[0];
+        if user_sgpr_count > MAX_COMPUTE_USER_SGPR_COUNT {
+            return Err(invalid(
+                base_offset.saturating_add(FSSM_COMPUTE_RSRC2_OFFSET),
+                ContainerErrorKind::MalformedHeader,
+            ));
+        }
+        let workgroup_id_enables = [
+            ((rsrc2 >> 7) & 1) != 0,
+            ((rsrc2 >> 8) & 1) != 0,
+            ((rsrc2 >> 9) & 1) != 0,
+        ];
+        let tidig_comp_cnt = ((rsrc2 >> 11) & 3).to_le_bytes()[0];
+        let input_vgpr_count = tidig_comp_cnt.saturating_add(1).min(3);
+        return Ok(FssmRegisterMetadata {
+            user_sgpr_count,
+            input_vgpr_count,
+            workgroup_id_enables,
+        });
+    }
+
+    let word = read_u32(fssm, FSSM_GFX_USER_SGPR_OFFSET, base_offset)?;
+    let user_sgpr_count = ((word >> 16) & 0xFF).to_le_bytes()[0];
+    if user_sgpr_count > MAX_GFX_USER_SGPR_COUNT {
+        return Err(invalid(
+            base_offset.saturating_add(FSSM_GFX_USER_SGPR_OFFSET),
+            ContainerErrorKind::MalformedHeader,
+        ));
+    }
+    Ok(FssmRegisterMetadata {
+        user_sgpr_count,
+        input_vgpr_count: DEFAULT_INPUT_VGPR_COUNT,
+        workgroup_id_enables: [false; 3],
+    })
+}
+
+fn extract_fssm_metadata(
+    fssm: &[u8],
+    stage: ShaderStage,
+    base_offset: usize,
+) -> Result<(Vec<u8>, FssmRegisterMetadata), ShaderError> {
     if fssm.len() < FSSM_HEADER_LEN {
         return Err(invalid(base_offset, ContainerErrorKind::TruncatedHeader));
     }
@@ -294,7 +361,8 @@ fn extract_fssm_bytecode(fssm: &[u8], base_offset: usize) -> Result<Vec<u8>, Sha
             ContainerErrorKind::MalformedHeader,
         ));
     }
-    Ok(fssm[isa_start..code_end].to_vec())
+    let metadata = parse_fssm_register_metadata(fssm, stage, code_off, base_offset)?;
+    Ok((fssm[isa_start..code_end].to_vec(), metadata))
 }
 
 pub fn decode_console_dxil(
@@ -321,13 +389,13 @@ pub fn decode_console_dxil(
         ));
     }
 
-    let bytecode = match locate_inner_binary(data, base_offset)? {
+    let (bytecode, metadata) = match locate_inner_binary(data, base_offset)? {
         InnerBinary::CompressedXbch(xbch, xbch_offset) => {
             let inflated = inflate_xbch(xbch, xbch_offset)?;
-            extract_fssm_bytecode(&inflated, xbch_offset)?
+            extract_fssm_metadata(&inflated, stage, xbch_offset)?
         }
         InnerBinary::UncompressedFssm(fssm, fssm_offset) => {
-            extract_fssm_bytecode(fssm, fssm_offset)?
+            extract_fssm_metadata(fssm, stage, fssm_offset)?
         }
     };
 
@@ -337,10 +405,11 @@ pub fn decode_console_dxil(
         bytecode,
         bindings: Vec::new(),
         register_contract: RegisterContract {
-            user_sgpr_count: DEFAULT_USER_SGPR_COUNT,
-            input_vgpr_count: DEFAULT_INPUT_VGPR_COUNT,
+            user_sgpr_count: metadata.user_sgpr_count,
+            input_vgpr_count: metadata.input_vgpr_count,
             wave_size: WaveSize::Wave32,
             workgroup_size: [1, 1, 1],
+            workgroup_id_enables: metadata.workgroup_id_enables,
             interpolants: Vec::new(),
             vertex_inputs: Vec::new(),
             fragment_attr_locations: Vec::new(),

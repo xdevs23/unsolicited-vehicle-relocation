@@ -268,6 +268,7 @@ pub fn decode_xdat(
             input_vgpr_count,
             wave_size,
             workgroup_size,
+            workgroup_id_enables: [false; 3],
             interpolants,
             vertex_inputs: Vec::new(),
             fragment_attr_locations: Vec::new(),

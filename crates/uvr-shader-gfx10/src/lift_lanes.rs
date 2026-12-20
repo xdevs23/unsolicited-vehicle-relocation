@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-use std::collections::HashMap;
-
 use uvr_shader_core::{
     BinaryOp, BlockId, BuiltInKind, ComparePredicate, InterpolationMode, IrOp, IrType, ScalarType,
     ShaderStage, UnaryOp, ValueId, WaveSize,
@@ -9,52 +7,9 @@ use uvr_shader_core::{
 
 use crate::cfg::BranchCondKind;
 use crate::lift::LiftContext;
+use crate::lift_dpp::and_opt_bool;
 use crate::operand::ScalarDst;
 use crate::ssa::RegKey;
-
-#[derive(Default)]
-pub struct BlockCseCache {
-    active_lane: Option<(Option<ValueId>, Option<ValueId>, ValueId)>,
-    pair_to_u64: HashMap<(ValueId, ValueId), ValueId>,
-    u64_to_pair: HashMap<ValueId, (ValueId, ValueId)>,
-    bitcasts: HashMap<(ValueId, IrType), ValueId>,
-}
-
-impl BlockCseCache {
-    pub fn clear(&mut self) {
-        self.active_lane = None;
-        self.pair_to_u64.clear();
-        self.u64_to_pair.clear();
-        self.bitcasts.clear();
-    }
-
-    #[must_use]
-    pub fn get_pair_u64(&self, lo: ValueId, hi: ValueId) -> Option<ValueId> {
-        self.pair_to_u64.get(&(lo, hi)).copied()
-    }
-
-    pub fn record_pair_u64(&mut self, lo: ValueId, hi: ValueId, packed: ValueId) {
-        self.pair_to_u64.extend([((lo, hi), packed)]);
-    }
-
-    #[must_use]
-    pub fn get_u64_pair(&self, val: ValueId) -> Option<(ValueId, ValueId)> {
-        self.u64_to_pair.get(&val).copied()
-    }
-
-    pub fn record_u64_pair(&mut self, val: ValueId, pair: (ValueId, ValueId)) {
-        self.u64_to_pair.extend([(val, pair)]);
-    }
-
-    #[must_use]
-    pub fn get_bitcast(&self, val: ValueId, ty: IrType) -> Option<ValueId> {
-        self.bitcasts.get(&(val, ty)).copied()
-    }
-
-    pub fn record_bitcast(&mut self, val: ValueId, ty: IrType, result: ValueId) {
-        self.bitcasts.extend([((val, ty), result)]);
-    }
-}
 
 impl LiftContext<'_> {
     pub fn read_exec_mask(&mut self, block: BlockId) -> ValueId {
@@ -163,17 +118,21 @@ impl LiftContext<'_> {
         }
     }
 
-    pub fn emit_lane_mask_bit(&mut self, block: BlockId, mask: ValueId) -> ValueId {
-        let mask_scalar = self.ssa.lane_mask_scalar();
+    fn emit_mask_bit_with_shift(
+        &mut self,
+        block: BlockId,
+        mask: ValueId,
+        shift: ValueId,
+        mask_scalar: ScalarType,
+    ) -> ValueId {
         let mask_val = self.ensure_scalar(block, mask, mask_scalar);
-        let lane = self.emit_lane_id_for_mask(mask_scalar);
         let shifted = self.ssa.emit(
             block,
             IrType::Scalar(mask_scalar),
             IrOp::Binary {
                 op: BinaryOp::ShrLogical,
                 lhs: mask_val,
-                rhs: lane,
+                rhs: shift,
             },
         );
         let one = self.ssa.emit_const(mask_scalar, 1);
@@ -196,6 +155,31 @@ impl LiftContext<'_> {
                 rhs: zero,
             },
         )
+    }
+
+    pub fn emit_lane_mask_bit(&mut self, block: BlockId, mask: ValueId) -> ValueId {
+        let mask_scalar = self.ssa.lane_mask_scalar();
+        let lane = self.emit_lane_id_for_mask(mask_scalar);
+        self.emit_mask_bit_with_shift(block, mask, lane, mask_scalar)
+    }
+
+    pub fn emit_mask_bit_at_lane(
+        &mut self,
+        block: BlockId,
+        mask: ValueId,
+        lane_u32: ValueId,
+    ) -> ValueId {
+        let mask_scalar = self.ssa.lane_mask_scalar();
+        let shift = if mask_scalar == ScalarType::U64 {
+            self.ssa.emit(
+                block,
+                IrType::Scalar(ScalarType::U64),
+                IrOp::Convert { value: lane_u32 },
+            )
+        } else {
+            lane_u32
+        };
+        self.emit_mask_bit_with_shift(block, mask, shift, mask_scalar)
     }
 
     fn cached_exec_lane_predicate(&mut self, block: BlockId) -> ValueId {
@@ -233,13 +217,15 @@ impl LiftContext<'_> {
     }
 
     fn write_vgpr_u32(&mut self, block: BlockId, vdst: u8, u32_val: ValueId) {
-        if let Some(active) = self.active_lane_predicate(block) {
+        let exec_pred = self.active_lane_predicate(block);
+        let dpp_pred = self.active_dpp_write_mask();
+        if let Some(write_pred) = and_opt_bool(self, block, exec_pred, dpp_pred) {
             let old_val = self.ssa.read_reg(RegKey::Vgpr(vdst), block);
             let merged = self.ssa.emit(
                 block,
                 IrType::Scalar(ScalarType::U32),
                 IrOp::Select {
-                    cond: active,
+                    cond: write_pred,
                     if_true: u32_val,
                     if_false: old_val,
                 },
@@ -320,6 +306,56 @@ impl LiftContext<'_> {
         }
     }
 
+    fn seed_compute_inputs(&mut self, entry: BlockId, input_vgprs: u8) {
+        let enables = self.container.register_contract.workgroup_id_enables;
+        if enables.into_iter().any(|enabled| enabled) {
+            let wgid = self.ssa.emit(
+                entry,
+                IrType::Vector {
+                    lanes: 3,
+                    scalar: ScalarType::U32,
+                },
+                IrOp::LoadBuiltIn(BuiltInKind::WorkgroupId),
+            );
+            let mut next_sgpr = self.container.register_contract.user_sgpr_count;
+            for (axis, enabled) in [(0u32, enables[0]), (1, enables[1]), (2, enables[2])] {
+                if enabled {
+                    let comp = self.ssa.emit(
+                        entry,
+                        IrType::Scalar(ScalarType::U32),
+                        IrOp::Extract {
+                            vector: wgid,
+                            index: axis,
+                        },
+                    );
+                    self.ssa.write_reg(RegKey::Sgpr(next_sgpr), entry, comp);
+                    next_sgpr = next_sgpr.saturating_add(1);
+                }
+            }
+        }
+        if input_vgprs > 0 {
+            let lid = self.ssa.emit(
+                entry,
+                IrType::Vector {
+                    lanes: 3,
+                    scalar: ScalarType::U32,
+                },
+                IrOp::LoadBuiltIn(BuiltInKind::LocalInvocationId),
+            );
+            for reg in 0..input_vgprs.min(3) {
+                let comp = self.ssa.emit(
+                    entry,
+                    IrType::Scalar(ScalarType::U32),
+                    IrOp::Extract {
+                        vector: lid,
+                        index: u32::from(reg),
+                    },
+                );
+                self.ssa.write_reg(RegKey::Vgpr(reg), entry, comp);
+            }
+        }
+    }
+
     pub fn seed_entry_registers(&mut self, has_vintrp: bool, has_fetch_shader: bool) {
         let entry = BlockId(0);
         let zero_u32 = self.ssa.emit_const(ScalarType::U32, 0);
@@ -366,29 +402,7 @@ impl LiftContext<'_> {
                     self.ssa.write_reg(RegKey::Vgpr(reg), entry, val);
                 }
             }
-            ShaderStage::Compute => {
-                if input_vgprs > 0 {
-                    let lid = self.ssa.emit(
-                        entry,
-                        IrType::Vector {
-                            lanes: 3,
-                            scalar: ScalarType::U32,
-                        },
-                        IrOp::LoadBuiltIn(BuiltInKind::LocalInvocationId),
-                    );
-                    for reg in 0..input_vgprs.min(3) {
-                        let comp = self.ssa.emit(
-                            entry,
-                            IrType::Scalar(ScalarType::U32),
-                            IrOp::Extract {
-                                vector: lid,
-                                index: u32::from(reg),
-                            },
-                        );
-                        self.ssa.write_reg(RegKey::Vgpr(reg), entry, comp);
-                    }
-                }
-            }
+            ShaderStage::Compute => self.seed_compute_inputs(entry, input_vgprs),
             ShaderStage::Fragment if has_vintrp => {
                 for reg in 0..input_vgprs {
                     self.ssa.write_reg(RegKey::Vgpr(reg), entry, zero_u32);

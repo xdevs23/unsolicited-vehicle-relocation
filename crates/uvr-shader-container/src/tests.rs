@@ -207,6 +207,7 @@ fn decodes_standalone_xdat_and_computes_deterministic_blake3_digest() {
             input_vgpr_count: 3,
             wave_size: WaveSize::Wave32,
             workgroup_size: [1, 1, 1],
+            workgroup_id_enables: [false; 3],
             interpolants: vec![
                 (0, InterpolationMode::Smooth),
                 (1, InterpolationMode::Flat),

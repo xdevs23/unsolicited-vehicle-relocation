@@ -44,6 +44,7 @@ impl ContainerDecoder for VertexSemanticDecoder {
                 input_vgpr_count: 4,
                 wave_size: WaveSize::Wave32,
                 workgroup_size: [1, 1, 1],
+                workgroup_id_enables: [false; 3],
                 interpolants: Vec::new(),
                 vertex_inputs,
                 fragment_attr_locations: Vec::new(),

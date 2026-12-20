@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 
-use uvr_shader_core::{BinaryOp, BlockId, IrOp, IrType, ScalarType, SubgroupOp, UnaryOp, ValueId};
+use uvr_shader_core::{BinaryOp, BlockId, IrOp, IrType, ScalarType, UnaryOp, ValueId};
 
 use crate::lift::LiftContext;
 use crate::operand::{OutputModifier, SrcModifiers, SrcOperand};
@@ -301,33 +301,12 @@ impl LiftContext<'_> {
                 let typed = self.ensure_scalar(block, val, expected);
                 self.apply_src_mods(block, typed, expected, ctrl.src0_ctrl.mods)
             }
-            SrcOperand::Dpp16(ctrl) => {
-                let val = self.ssa.read_reg(RegKey::Vgpr(ctrl.src0), block);
-                let typed = self.ensure_scalar(block, val, expected);
-                let shifted = self.ssa.emit(
-                    block,
-                    IrType::Scalar(expected),
-                    IrOp::Subgroup {
-                        op: SubgroupOp::QuadSwapX,
-                        args: vec![typed],
-                    },
-                );
-                self.apply_src_mods(block, shifted, expected, ctrl.src0_mods)
-            }
-            SrcOperand::Dpp8(ctrl) => {
-                let val = self.ssa.read_reg(RegKey::Vgpr(ctrl.src0), block);
-                let typed = self.ensure_scalar(block, val, expected);
-                let lane = self
-                    .ssa
-                    .emit_const(ScalarType::U32, u64::from(ctrl.lane_sel[0]));
-                self.ssa.emit(
-                    block,
-                    IrType::Scalar(expected),
-                    IrOp::Subgroup {
-                        op: SubgroupOp::Shuffle,
-                        args: vec![typed, lane],
-                    },
-                )
+            SrcOperand::Dpp16(_) | SrcOperand::Dpp8(_) => {
+                if let Some(dpp) = self.active_dpp {
+                    self.ensure_scalar(block, dpp.src0_raw_u32, expected)
+                } else {
+                    self.ssa.emit_const(expected, 0)
+                }
             }
             _ => self.ssa.emit_const(expected, 0),
         }

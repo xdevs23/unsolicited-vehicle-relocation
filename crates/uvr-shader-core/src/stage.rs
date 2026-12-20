@@ -40,6 +40,7 @@ pub struct RegisterContract {
     pub input_vgpr_count: u8,
     pub wave_size: WaveSize,
     pub workgroup_size: [u32; 3],
+    pub workgroup_id_enables: [bool; 3],
     pub interpolants: Vec<(u32, InterpolationMode)>,
     pub vertex_inputs: Vec<VertexInputSemantic>,
     pub fragment_attr_locations: Vec<u32>,
