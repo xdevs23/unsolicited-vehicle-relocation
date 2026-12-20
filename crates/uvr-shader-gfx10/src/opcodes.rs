@@ -98,6 +98,7 @@ pub const SOP2_OP_MAX_U32: u8 = 0x09;
 pub const SOP2_OP_CSELECT_B32: u8 = 0x0A;
 pub const SOP2_OP_CSELECT_B64: u8 = 0x0B;
 pub const SOP2_OP_AND_B32: u8 = 0x0E;
+pub const SOP2_OP_OR_B32: u8 = 0x10;
 pub const SOP2_OP_XNOR_B64: u8 = 0x1D;
 pub const SOP2_OP_LSHL_B32: u8 = 0x1E;
 pub const SOP2_OP_LSHL_B64: u8 = 0x1F;

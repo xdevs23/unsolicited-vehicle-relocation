@@ -234,6 +234,7 @@ fn compute_first_inline_slot(
     for inst in &program.instructions {
         if descriptor_flow.is_sampler_heap_fetch(inst.pc)
             || descriptor_flow.is_table_fetch(inst.pc)
+            || descriptor_flow.is_spill_fetch(inst.pc)
             || descriptor_fetch_pcs.get(&inst.pc) != Some(&DescriptorFetchKind::Sampler16)
         {
             continue;

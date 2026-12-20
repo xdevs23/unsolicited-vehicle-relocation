@@ -3,7 +3,8 @@
 use std::collections::BTreeMap;
 
 use uvr_shader_core::{
-    ContainerErrorKind, ShaderError, ShaderStage, UserSgprContent, UserSgprLayout, UserSgprSlot,
+    COMPUTE_SPILL_TABLE_FIRST_SGPR, ContainerErrorKind, ShaderError, ShaderStage, UserSgprContent,
+    UserSgprLayout, UserSgprSlot,
 };
 
 use crate::io::{invalid, read_u32, read_u64};
@@ -16,7 +17,6 @@ const FSSM_USER_DATA_MIN_HEADER: usize = 0xFC;
 const FSSM_USER_DATA_RECORD_LEN: usize = 20;
 
 const MAX_SGPR_COUNT: u32 = 106;
-const SPILLED_SLOT_MIN_SGPR: u8 = 16;
 const MAX_DESCRIPTOR_TABLE_DWORD_OFFSET: u32 = 8_000_000;
 
 const SENTINEL_NONE_32: u64 = 0xDEAD_BEEF;
@@ -221,7 +221,7 @@ pub(crate) fn parse_fssm_user_data(
             insert_validated_slot(&mut hw_slots, first_sgpr, content, rec_err_off)?;
         } else if stage == ShaderStage::Compute
             && total_limit > hw_limit
-            && first_sgpr >= SPILLED_SLOT_MIN_SGPR
+            && first_sgpr >= COMPUTE_SPILL_TABLE_FIRST_SGPR
             && end_sgpr <= total_limit
         {
             insert_validated_slot(&mut spilled_slots, first_sgpr, content, rec_err_off)?;

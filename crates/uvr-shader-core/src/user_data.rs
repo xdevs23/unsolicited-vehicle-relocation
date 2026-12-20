@@ -6,6 +6,8 @@ pub use uvr_gfx_core::{
     decode_resource_binding, resource_heap_fallback_binding,
 };
 
+pub const COMPUTE_SPILL_TABLE_FIRST_SGPR: u8 = 16;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum UserSgprContent {
     RootConstants {

@@ -100,6 +100,26 @@ fn try_lift_smem_descriptor_fetch(
         }
         return Ok(true);
     }
+    if let Some(info) = ctx.descriptor_flow.spill_fetch_info(ctx.cur_cfg_block, pc) {
+        let root_constants = info.root_constants.clone();
+        ctx.clear_descriptor_slot_range(dst, dwords);
+        for (lane, entry) in root_constants.into_iter().enumerate() {
+            let Ok(lane_u8) = u8::try_from(lane) else {
+                break;
+            };
+            let reg = dst.wrapping_add(lane_u8);
+            let val = match entry {
+                Some((parameter, dword)) => ctx.ssa.emit(
+                    block,
+                    IrType::Scalar(ScalarType::U32),
+                    IrOp::LoadRootConstant { parameter, dword },
+                ),
+                None => ctx.ssa.emit_const(ScalarType::U32, 0),
+            };
+            ctx.ssa.write_reg(RegKey::Sgpr(reg), block, val);
+        }
+        return Ok(true);
+    }
     if ctx.descriptor_flow.is_resource_heap_fetch(pc) {
         ctx.clear_descriptor_slot_range(dst, dwords);
         return Ok(true);

@@ -54,6 +54,7 @@ mod operand;
 mod program_scan;
 mod root_user_data;
 mod root_user_data_sampler;
+mod spill_table;
 mod ssa;
 mod ssa_fold;
 mod ssa_phi;
@@ -130,6 +131,8 @@ mod tests_shaders;
 mod tests_sop1_wrexec;
 #[cfg(test)]
 mod tests_sop_scc;
+#[cfg(test)]
+mod tests_spill_table;
 #[cfg(test)]
 mod tests_ssa;
 #[cfg(test)]

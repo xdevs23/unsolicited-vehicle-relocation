@@ -2,7 +2,9 @@
 
 use std::collections::BTreeSet;
 
-use uvr_shader_core::{BlockId, DecodedContainer, RootArgumentLayout, UserSgprContent, WaveSize};
+use uvr_shader_core::{
+    BlockId, DecodedContainer, RootArgumentLayout, UserSgprContent, UserSgprSlot, WaveSize,
+};
 
 use crate::decoder::Gfx10InstKind;
 use crate::descriptor_flow::{DescriptorFlowAnalysis, DescriptorHeapKind, TableFetchInfo};
@@ -10,8 +12,20 @@ use crate::descriptor_track::{
     DESCRIPTOR_SLOT_STRIDE_BYTES, GFX10_SGPR_COUNT, SAMPLER_SLOT_STRIDE_BYTES,
     inst_written_sgpr_range, smem_load_dwords, smem_uses_buffer_descriptor,
 };
-use crate::opcodes::{SOP1_OP_MOV_B32, SOP1_OP_MOV_B64, SOPK_OP_MOVK_I32};
+use crate::opcodes::{
+    SOP1_OP_MOV_B32, SOP1_OP_MOV_B64, SOP2_OP_AND_B32, SOP2_OP_OR_B32, SOPK_OP_MOVK_I32,
+};
 use crate::operand::{SMEM_SOFFSET_NULL, ScalarDst, SrcOperand};
+use crate::spill_table::{
+    SpillLoadSite, eval_sop2_bitwise_origin, seed_spill_table_pointer, step_smem_spill_load,
+};
+
+#[derive(Clone, Copy)]
+pub(crate) struct FlowStepEnv<'a> {
+    pub(crate) wave_size: WaveSize,
+    pub(crate) root_layout: &'a RootArgumentLayout,
+    pub(crate) spilled_slots: &'a [UserSgprSlot],
+}
 
 const RESOURCE_TABLE_STRIDE_DWORDS: u8 = 8;
 const SAMPLER_TABLE_STRIDE_DWORDS: u8 = 4;
@@ -30,6 +44,7 @@ impl ConflictSources {
     pub(crate) const RESOURCE_HEAP_FETCH: Self = Self(1 << 6);
     pub(crate) const UNKNOWN: Self = Self(1 << 7);
     pub(crate) const ROOT_DESCRIPTOR: Self = Self(1 << 8);
+    pub(crate) const SPILL_TABLE_PTR: Self = Self(1 << 9);
 
     #[must_use]
     pub(crate) const fn union(self, other: Self) -> Self {
@@ -69,6 +84,8 @@ pub(crate) enum SgprOrigin {
     RootDescriptorHi {
         parameter: u32,
     },
+    SpillTablePtrLo,
+    SpillTablePtrHi,
     TableFetch {
         parameter: u32,
         slot: u32,
@@ -103,6 +120,9 @@ const fn origin_source_flag(origin: &SgprOrigin) -> ConflictSources {
         SgprOrigin::UserBase(UserSgprContent::RootDescriptor { .. })
         | SgprOrigin::RootDescriptorLo { .. }
         | SgprOrigin::RootDescriptorHi { .. } => ConflictSources::ROOT_DESCRIPTOR,
+        SgprOrigin::SpillTablePtrLo | SgprOrigin::SpillTablePtrHi => {
+            ConflictSources::SPILL_TABLE_PTR
+        }
         SgprOrigin::UserBase(_) => ConflictSources::USER_OTHER,
         SgprOrigin::TableFetch { .. } => ConflictSources::TABLE_FETCH,
         SgprOrigin::TableSet { has_unknown, .. } => {
@@ -260,6 +280,7 @@ pub(crate) fn build_entry_state(container: &DecodedContainer) -> SgprFlowState {
             }
         }
     }
+    seed_spill_table_pointer(container, &mut entry);
     entry
 }
 
@@ -272,7 +293,7 @@ struct SmemFlowLoad {
     offset: i32,
 }
 
-fn fill_lanes(
+pub(crate) fn fill_lanes(
     state: &mut SgprFlowState,
     dst: u8,
     dwords: u8,
@@ -287,7 +308,7 @@ fn fill_lanes(
 
 fn step_smem_descriptor_load(
     load: SmemFlowLoad,
-    root_layout: &RootArgumentLayout,
+    env: FlowStepEnv<'_>,
     state: &mut SgprFlowState,
     block: BlockId,
     pc: usize,
@@ -309,6 +330,22 @@ fn step_smem_descriptor_load(
         .cloned()
         .unwrap_or(SgprOrigin::Unknown);
     match (lo, hi) {
+        (SgprOrigin::SpillTablePtrLo, SgprOrigin::SpillTablePtrHi)
+            if soffset == SMEM_SOFFSET_NULL && !env.spilled_slots.is_empty() =>
+        {
+            step_smem_spill_load(
+                SpillLoadSite {
+                    block,
+                    pc,
+                    dst,
+                    dwords,
+                    offset,
+                },
+                env.spilled_slots,
+                state,
+                analysis,
+            );
+        }
         (SgprOrigin::UserBase(UserSgprContent::SamplerHeapBase), SgprOrigin::Const(0))
             if matches!(dwords, 4 | 8) =>
         {
@@ -334,18 +371,18 @@ fn step_smem_descriptor_load(
         (
             SgprOrigin::UserBase(UserSgprContent::DescriptorTable { parameter, .. }),
             SgprOrigin::Const(_),
-        ) if soffset == SMEM_SOFFSET_NULL => {
-            let stride = table_stride_bytes(root_layout, parameter);
+        ) if soffset == SMEM_SOFFSET_NULL && matches!(dwords, 4 | 8 | 16) => {
+            let stride = table_stride_bytes(env.root_layout, parameter);
             if let Ok(byte_off) = u32::try_from(offset)
                 && byte_off.is_multiple_of(stride)
             {
                 let base_slot = byte_off / stride;
-                let slot_dwords = table_stride_dwords(root_layout, parameter);
+                let slot_dwords = table_stride_dwords(env.root_layout, parameter);
                 if let Some(out) = analysis.as_mut() {
                     let desc_count = (dwords / slot_dwords).max(1);
                     let bindings = (0..desc_count)
                         .map(|idx| {
-                            root_layout
+                            env.root_layout
                                 .table_binding(parameter, base_slot.saturating_add(u32::from(idx)))
                         })
                         .collect();
@@ -372,8 +409,7 @@ fn step_smem_descriptor_load(
 
 pub(crate) fn step_flow_inst(
     kind: &Gfx10InstKind,
-    wave_size: WaveSize,
-    root_layout: &RootArgumentLayout,
+    env: FlowStepEnv<'_>,
     state: &mut SgprFlowState,
     block: BlockId,
     pc: usize,
@@ -413,6 +449,18 @@ pub(crate) fn step_flow_inst(
                 *slot = hi;
             }
         }
+        Gfx10InstKind::Sop2 {
+            op: op @ (SOP2_OP_AND_B32 | SOP2_OP_OR_B32),
+            sdst: ScalarDst::Sgpr(reg),
+            src0,
+            src1,
+        } => {
+            let val =
+                eval_sop2_bitwise_origin(*op, eval_src32(*src0, state), eval_src32(*src1, state));
+            if let Some(slot) = state.get_mut(usize::from(*reg)) {
+                *slot = val;
+            }
+        }
         Gfx10InstKind::Smem {
             op,
             sdata: ScalarDst::Sgpr(dst),
@@ -420,7 +468,9 @@ pub(crate) fn step_flow_inst(
             soffset,
             offset,
             ..
-        } if !smem_uses_buffer_descriptor(*op) && matches!(smem_load_dwords(*op), 4 | 8 | 16) => {
+        } if !smem_uses_buffer_descriptor(*op)
+            && matches!(smem_load_dwords(*op), 1 | 2 | 4 | 8 | 16) =>
+        {
             step_smem_descriptor_load(
                 SmemFlowLoad {
                     dst: *dst,
@@ -429,7 +479,7 @@ pub(crate) fn step_flow_inst(
                     soffset: *soffset,
                     offset: *offset,
                 },
-                root_layout,
+                env,
                 state,
                 block,
                 pc,
@@ -437,7 +487,7 @@ pub(crate) fn step_flow_inst(
             );
         }
         _ => {
-            if let Some((start, end)) = inst_written_sgpr_range(kind, wave_size) {
+            if let Some((start, end)) = inst_written_sgpr_range(kind, env.wave_size) {
                 for reg in start..end {
                     if let Some(slot) = state.get_mut(usize::from(reg)) {
                         *slot = SgprOrigin::Unknown;

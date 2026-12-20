@@ -9,8 +9,8 @@ use uvr_shader_core::{
 use crate::cfg::ControlFlowGraph;
 use crate::decoder::{DecodedProgram, Gfx10InstKind};
 use crate::descriptor_flow_lattice::{
-    ConflictSources, SgprFlowState, SgprOrigin, build_entry_state, meet_origin, step_flow_inst,
-    unvisited_flow_state,
+    ConflictSources, FlowStepEnv, SgprFlowState, SgprOrigin, build_entry_state, meet_origin,
+    step_flow_inst, unvisited_flow_state,
 };
 use crate::descriptor_flow_resolve::{
     DescriptorOriginResolution, record_inst_descriptor_resolutions, validate_smem_table_fetch,
@@ -21,6 +21,7 @@ use crate::descriptor_track::{
 };
 use crate::opcodes::{SOP1_OP_MOV_B32, SOP1_OP_MOV_B64};
 use crate::operand::ScalarDst;
+use crate::spill_table::{SpillFetchInfo, validate_smem_spill_fetch};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DescriptorHeapKind {
@@ -53,6 +54,8 @@ pub struct DescriptorFlowAnalysis {
     sampler_heap_fetch_pcs: HashSet<usize>,
     table_fetch_pcs: HashSet<usize>,
     table_fetches: HashMap<(BlockId, usize), TableFetchInfo>,
+    spill_fetch_pcs: HashSet<usize>,
+    spill_fetches: HashMap<(BlockId, usize), SpillFetchInfo>,
     resource_heap_fetch_pcs: HashSet<usize>,
     mimg_sampler_sources: HashMap<(BlockId, usize), MimgSamplerSource>,
     descriptor_resolutions: HashMap<(BlockId, usize, u8, u8), DescriptorOriginResolution>,
@@ -66,6 +69,11 @@ impl DescriptorFlowAnalysis {
     pub(crate) fn record_table_fetch(&mut self, block: BlockId, pc: usize, info: TableFetchInfo) {
         self.table_fetch_pcs.extend([pc]);
         self.table_fetches.extend([((block, pc), info)]);
+    }
+
+    pub(crate) fn record_spill_fetch(&mut self, block: BlockId, pc: usize, info: SpillFetchInfo) {
+        self.spill_fetch_pcs.extend([pc]);
+        self.spill_fetches.extend([((block, pc), info)]);
     }
 
     pub(crate) fn record_resource_heap_fetch(&mut self, pc: usize) {
@@ -94,6 +102,15 @@ impl DescriptorFlowAnalysis {
 
     pub(crate) fn table_fetch_info(&self, block: BlockId, pc: usize) -> Option<&TableFetchInfo> {
         self.table_fetches.get(&(block, pc))
+    }
+
+    pub(crate) fn spill_fetch_info(&self, block: BlockId, pc: usize) -> Option<&SpillFetchInfo> {
+        self.spill_fetches.get(&(block, pc))
+    }
+
+    #[must_use]
+    pub fn is_spill_fetch(&self, pc: usize) -> bool {
+        self.spill_fetch_pcs.contains(&pc)
     }
 
     #[must_use]
@@ -378,19 +395,16 @@ fn solve_descriptor_flow_states(
             visited[idx] = true;
             let mut cur = next_entry;
             let mut none_out = None;
+            let env = FlowStepEnv {
+                wave_size: program.wave_size,
+                root_layout,
+                spilled_slots: &container.user_sgpr_layout.spilled_slots,
+            };
             for inst in &program.instructions[block.inst_start..block.body_end] {
                 if cfg.folded_execz_pcs.contains(&inst.pc) {
                     continue;
                 }
-                step_flow_inst(
-                    &inst.kind,
-                    program.wave_size,
-                    root_layout,
-                    &mut cur,
-                    block.id,
-                    inst.pc,
-                    &mut none_out,
-                );
+                step_flow_inst(&inst.kind, env, &mut cur, block.id, inst.pc, &mut none_out);
             }
             if cur != exit_states[idx] {
                 exit_states[idx] = cur;
@@ -421,6 +435,13 @@ pub fn analyze_descriptor_flow(
             }
             validate_smem_heap_fetch(block.id, inst.pc, &inst.kind, &cur)?;
             validate_smem_table_fetch(block.id, &inst.kind, root_layout, &cur)?;
+            validate_smem_spill_fetch(
+                block.id,
+                inst.pc,
+                &inst.kind,
+                &container.user_sgpr_layout.spilled_slots,
+                &cur,
+            )?;
             validate_sampler_heap_reads(block.id, inst.pc, &inst.kind, &cur)?;
             if let Gfx10InstKind::Mimg { op, ssamp, .. } = inst.kind
                 && mimg_uses_sampler(op)
@@ -449,15 +470,12 @@ pub fn analyze_descriptor_flow(
                 &mut analysis,
             );
             let mut out_ref = Some(&mut analysis);
-            step_flow_inst(
-                &inst.kind,
-                program.wave_size,
+            let env = FlowStepEnv {
+                wave_size: program.wave_size,
                 root_layout,
-                &mut cur,
-                block.id,
-                inst.pc,
-                &mut out_ref,
-            );
+                spilled_slots: &container.user_sgpr_layout.spilled_slots,
+            };
+            step_flow_inst(&inst.kind, env, &mut cur, block.id, inst.pc, &mut out_ref);
         }
     }
 
