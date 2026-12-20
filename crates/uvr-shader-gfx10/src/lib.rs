@@ -9,6 +9,7 @@ mod cfg_ladder;
 mod cfg_ladder_scope;
 mod cfg_long_jump;
 mod cfg_merge;
+mod cfg_merge_exit;
 mod cfg_reduce;
 mod cfg_route;
 mod cfg_scalar_effects;
@@ -64,6 +65,8 @@ mod tests_cfg_ladder;
 mod tests_cfg_long_jump;
 #[cfg(test)]
 mod tests_cfg_long_jump_edge;
+#[cfg(test)]
+mod tests_cfg_merge_exit;
 #[cfg(test)]
 mod tests_cfg_route;
 #[cfg(test)]

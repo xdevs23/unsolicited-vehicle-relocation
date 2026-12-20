@@ -344,9 +344,9 @@ fn prevents_execz_fold_across_setpc_interior_target() {
                 0,
                 CfgTerminator::CondBranch {
                     cond: BranchCondKind::Scc0,
-                    true_target: BlockId(4),
+                    true_target: BlockId(3),
                     false_target: BlockId(1),
-                    merge_block: Some(BlockId(5)),
+                    merge_block: Some(BlockId(4)),
                 },
             ),
             (
@@ -355,26 +355,25 @@ fn prevents_execz_fold_across_setpc_interior_target() {
                 1,
                 CfgTerminator::CondBranch {
                     cond: BranchCondKind::Execz,
-                    true_target: BlockId(3),
+                    true_target: BlockId(4),
                     false_target: BlockId(2),
-                    merge_block: Some(BlockId(3)),
+                    merge_block: None,
                 },
             ),
-            (2, 3, 3, CfgTerminator::Branch { target: BlockId(3) }),
-            (0, 0, 0, CfgTerminator::Branch { target: BlockId(5) }),
-            (5, 9, 8, CfgTerminator::Branch { target: BlockId(5) }),
+            (2, 3, 3, CfgTerminator::Branch { target: BlockId(4) }),
+            (5, 9, 8, CfgTerminator::Branch { target: BlockId(4) }),
             (
                 0,
                 0,
                 0,
                 CfgTerminator::CondBranch {
                     cond: BranchCondKind::CfgRouteEq { slot: 0, value: 4 },
-                    true_target: BlockId(6),
-                    false_target: BlockId(7),
-                    merge_block: Some(BlockId(7)),
+                    true_target: BlockId(5),
+                    false_target: BlockId(6),
+                    merge_block: Some(BlockId(6)),
                 },
             ),
-            (3, 4, 4, CfgTerminator::Branch { target: BlockId(7) }),
+            (3, 4, 4, CfgTerminator::Branch { target: BlockId(6) }),
             (4, 5, 4, CfgTerminator::Endpgm),
         ]
     );

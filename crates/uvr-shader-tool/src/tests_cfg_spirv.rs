@@ -22,6 +22,7 @@ const SOP1_OP_AND_SAVEEXEC_B64: u8 = 0x24;
 const SRC_VCC_LO: u8 = 106;
 const SRC_EXEC_LO: u8 = 126;
 const SRC_INLINE_1: u8 = 129;
+const SPIRV_OP_SELECTION_MERGE: u32 = 247;
 
 fn sop1(op: u8, sdst: u8, src0: u8) -> u32 {
     (0x17Du32 << 23) | (u32::from(sdst & 0x7F) << 16) | (u32::from(op) << 8) | u32::from(src0)
@@ -121,7 +122,25 @@ fn validate_spirv(words: &[u32]) {
     }
 }
 
-fn lift_emit_and_validate(words: &[u32]) {
+fn count_selection_merges(spv_words: &[u32]) -> usize {
+    assert!(spv_words.len() >= 5);
+    let mut idx = 5;
+    let mut count = 0;
+    while idx < spv_words.len() {
+        let word = spv_words[idx];
+        let Ok(len) = usize::try_from(word >> 16) else {
+            panic!("SPIR-V instruction word count must fit in usize");
+        };
+        assert!(len >= 1 && idx + len <= spv_words.len());
+        if (word & 0xFFFF) == SPIRV_OP_SELECTION_MERGE {
+            count += 1;
+        }
+        idx += len;
+    }
+    count
+}
+
+fn lift_emit_validated(words: &[u32]) -> Vec<u32> {
     let store = uvr_shader_registry::build_store();
     let Ok(lifter) = store.one::<IsaLifterSlot>() else {
         panic!("ISA lifter must be registered in shader registry");
@@ -139,6 +158,11 @@ fn lift_emit_and_validate(words: &[u32]) {
         Err(err) => panic!("structured IR must emit valid SPIR-V: {err}"),
     };
     validate_spirv(&spv.words);
+    spv.words
+}
+
+fn lift_emit_and_validate(words: &[u32]) {
+    assert!(lift_emit_validated(words).len() >= 5);
 }
 
 #[test]
@@ -414,4 +438,61 @@ fn validates_spirv_for_folded_execz_compute_shaders() {
     nested.push(sop1(SOP1_OP_MOV_B64, SRC_EXEC_LO, 0));
     nested.push(sopp(SOPP_OP_ENDPGM, 0));
     lift_emit_and_validate(&nested);
+}
+
+#[test]
+fn validates_spirv_for_elided_nested_selection_exits_and_cascading_chains() {
+    let spv = lift_emit_validated(&[
+        sopp(SOPP_OP_CBRANCH_SCC0, 2),
+        sopp(SOPP_OP_CBRANCH_SCC1, 1),
+        sopp(SOPP_OP_NOP, 0),
+        sopp(SOPP_OP_ENDPGM, 0),
+    ]);
+    assert_eq!(count_selection_merges(&spv), 1);
+
+    let spv = lift_emit_validated(&[
+        sopp(SOPP_OP_CBRANCH_SCC0, 5),
+        sopp(SOPP_OP_CBRANCH_SCC1, 2),
+        sopp(SOPP_OP_CBRANCH_SCC0, 3),
+        sopp(SOPP_OP_BRANCH, 2),
+        sopp(SOPP_OP_NOP, 0),
+        sopp(SOPP_OP_NOP, 0),
+        sopp(SOPP_OP_ENDPGM, 0),
+    ]);
+    assert_eq!(count_selection_merges(&spv), 2);
+
+    let depth = 64i16;
+    let Ok(capacity) = usize::try_from(depth + 2) else {
+        panic!("chain depth must fit in usize");
+    };
+    let mut chain = Vec::with_capacity(capacity);
+    for idx in 0..depth {
+        chain.push(sopp(SOPP_OP_CBRANCH_SCC0, depth - idx));
+    }
+    chain.push(sopp(SOPP_OP_NOP, 0));
+    chain.push(sopp(SOPP_OP_ENDPGM, 0));
+    assert_eq!(count_selection_merges(&lift_emit_validated(&chain)), 1);
+}
+
+#[test]
+fn validates_spirv_for_elided_loop_break_and_continue_exits() {
+    let spv = lift_emit_validated(&[
+        sopp(SOPP_OP_NOP, 0),
+        sopp(SOPP_OP_BRANCH, 0),
+        sopp(SOPP_OP_CBRANCH_SCC0, 3),
+        sopp(SOPP_OP_CBRANCH_SCC1, 1),
+        sopp(SOPP_OP_NOP, 0),
+        sopp(SOPP_OP_BRANCH, -6),
+        sopp(SOPP_OP_ENDPGM, 0),
+    ]);
+    assert_eq!(count_selection_merges(&spv), 0);
+
+    let spv = lift_emit_validated(&[
+        sopp(SOPP_OP_NOP, 0),
+        sopp(SOPP_OP_BRANCH, 0),
+        sopp(SOPP_OP_CBRANCH_SCC1, 1),
+        sopp(SOPP_OP_NOP, 0),
+        sopp(SOPP_OP_BRANCH, -5),
+    ]);
+    assert_eq!(count_selection_merges(&spv), 0);
 }

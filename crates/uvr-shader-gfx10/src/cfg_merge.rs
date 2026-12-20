@@ -10,6 +10,7 @@ use crate::cfg_dom::{
 use crate::cfg_graph::{
     CfgBlock, CfgTerminator, LoopHeaderInfo, block_id_from_usize, compute_rpo_from_succs,
 };
+use crate::cfg_merge_exit::{AssignedConstruct, can_elide_selection_merge, choose_selection_merge};
 
 pub fn redirect_edge(block: &mut CfgBlock, old_target: BlockId, new_target: BlockId) -> bool {
     let mut changed = false;
@@ -176,20 +177,20 @@ fn push_unreachable_merge(
     Ok(unreach_id)
 }
 
-struct LoopMergeInfo {
-    merge: Option<usize>,
-    continue_block: usize,
-    body: Vec<usize>,
+pub(crate) struct LoopMergeInfo {
+    pub(crate) merge: Option<usize>,
+    pub(crate) continue_block: usize,
+    pub(crate) body: Vec<usize>,
 }
 
-struct MergeContext<'a> {
-    orig_len: usize,
-    preds_idx: &'a [Vec<usize>],
-    succs_idx: &'a [Vec<usize>],
-    idom: &'a [usize],
-    dom_tree: &'a DomTree,
-    post_dom: &'a [Option<usize>],
-    loops: &'a BTreeMap<usize, LoopMergeInfo>,
+pub(crate) struct MergeContext<'a> {
+    pub(crate) orig_len: usize,
+    pub(crate) preds_idx: &'a [Vec<usize>],
+    pub(crate) succs_idx: &'a [Vec<usize>],
+    pub(crate) idom: &'a [usize],
+    pub(crate) dom_tree: &'a DomTree,
+    pub(crate) post_dom: &'a [Option<usize>],
+    pub(crate) loops: &'a BTreeMap<usize, LoopMergeInfo>,
 }
 
 fn build_construct_region(
@@ -212,6 +213,7 @@ struct MergeState {
     used_merges: BTreeSet<BlockId>,
     redirected_merges: BTreeMap<(usize, BlockId), (BlockId, Vec<usize>)>,
     owner_landings: HashMap<usize, Vec<usize>>,
+    constructs: Vec<Option<AssignedConstruct>>,
 }
 
 fn claim_or_redirect_merge(
@@ -260,77 +262,6 @@ fn claim_or_redirect_merge(
     Ok(landing_id)
 }
 
-fn find_enclosing_loop<'a>(idx: usize, ctx: &'a MergeContext<'_>) -> Option<&'a LoopMergeInfo> {
-    let mut walk = idx;
-    while walk != 0 {
-        let parent = ctx.idom[walk];
-        if parent == walk {
-            break;
-        }
-        if let Some(info) = ctx.loops.get(&parent) {
-            let past_merge = info.merge.is_some_and(|m| {
-                ctx.dom_tree.dominates(parent, m) && ctx.dom_tree.dominates(m, idx)
-            });
-            if !past_merge {
-                return Some(info);
-            }
-        }
-        walk = parent;
-    }
-    None
-}
-
-fn choose_selection_merge(
-    idx: usize,
-    ctx: &MergeContext<'_>,
-) -> Result<Option<usize>, ShaderError> {
-    let pdom = ctx.post_dom[idx];
-    let Some(enclosing) = find_enclosing_loop(idx, ctx) else {
-        return Ok(pdom);
-    };
-    let loop_merge = enclosing.merge;
-    let loop_continue = enclosing.continue_block;
-    let mut non_loop_exit = None;
-    let mut ambiguous_non_loop_exit = false;
-    let mut has_nested_join = false;
-    ctx.dom_tree.for_each_dominated_excluding(idx, pdom, |u| {
-        if u != idx && u != loop_continue && ctx.dom_tree.is_forward_join(u, &ctx.preds_idx[u]) {
-            has_nested_join = true;
-        }
-        for &v in &ctx.succs_idx[u] {
-            if !ctx.dom_tree.dominates(v, u)
-                && !ctx.dom_tree.dominates(idx, v)
-                && Some(v) != loop_merge
-                && v != loop_continue
-            {
-                match non_loop_exit {
-                    None => non_loop_exit = Some(v),
-                    Some(prev) if prev != v => ambiguous_non_loop_exit = true,
-                    Some(_) => {}
-                }
-            }
-        }
-    });
-    if ambiguous_non_loop_exit {
-        return Err(ShaderError::InvalidIr {
-            block: block_id_from_usize(idx)?,
-            reason: IrErrorKind::IrreducibleControlFlow,
-        });
-    }
-    if let Some(exit) = non_loop_exit {
-        return Ok(Some(exit));
-    }
-    if let Some(m) = pdom {
-        let is_loop_break_target = Some(m) == loop_merge;
-        let is_hijacked_continue =
-            m == loop_continue && (!ctx.dom_tree.dominates(idx, m) || has_nested_join);
-        if is_loop_break_target || is_hijacked_continue {
-            return Ok(None);
-        }
-    }
-    Ok(pdom)
-}
-
 fn assign_unique_merges(
     blocks: &mut Vec<CfgBlock>,
     ctx: &MergeContext<'_>,
@@ -340,6 +271,7 @@ fn assign_unique_merges(
         used_merges: BTreeSet::new(),
         redirected_merges: BTreeMap::new(),
         owner_landings: HashMap::new(),
+        constructs: vec![None; ctx.orig_len],
     };
     for block in blocks.iter().take(ctx.orig_len) {
         if let Some(info) = block.loop_header {
@@ -374,6 +306,11 @@ fn assign_unique_merges(
                 merge_block: assigned_merge,
                 continue_block: info.continue_block,
             });
+            state.constructs[idx] = Some(AssignedConstruct::Loop {
+                orig_merge: loop_info.merge,
+                effective_merge: assigned_merge,
+                continue_block: info.continue_block,
+            });
             continue;
         }
 
@@ -391,17 +328,37 @@ fn assign_unique_merges(
         if true_target == false_target {
             continue;
         }
-        let assigned_merge = if let Some(m_idx) = choose_selection_merge(idx, ctx)? {
+        if can_elide_selection_merge(
+            idx,
+            true_target,
+            false_target,
+            ctx.idom,
+            ctx.dom_tree,
+            &state.constructs,
+        ) {
+            continue;
+        }
+        let (orig_merge, assigned_merge) = if let Some(m_idx) = choose_selection_merge(idx, ctx)? {
             if m_idx == idx {
                 continue;
             }
-            claim_or_redirect_merge(blocks, &mut state, ctx, idx, m_idx, None)?
+            (
+                Some(m_idx),
+                claim_or_redirect_merge(blocks, &mut state, ctx, idx, m_idx, None)?,
+            )
         } else {
-            push_unreachable_merge(blocks, &mut state)?
+            (
+                ctx.post_dom[idx],
+                push_unreachable_merge(blocks, &mut state)?,
+            )
         };
         if let CfgTerminator::CondBranch { merge_block, .. } = &mut blocks[idx].terminator {
             *merge_block = Some(assigned_merge);
         }
+        state.constructs[idx] = Some(AssignedConstruct::Selection {
+            orig_merge,
+            effective_merge: assigned_merge,
+        });
     }
     Ok(())
 }

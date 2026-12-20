@@ -80,8 +80,10 @@ fn inserts_entry_preheader_and_keeps_loop_header_without_selection_merge() {
 #[test]
 fn assigns_unique_merge_blocks_for_nested_selections_sharing_ipdom() {
     let bytes = words_to_bytes(&[
-        sopp(SOPP_OP_CBRANCH_SCC0, 2),
-        sopp(SOPP_OP_CBRANCH_SCC1, 1),
+        sopp(SOPP_OP_CBRANCH_SCC0, 4),
+        sopp(SOPP_OP_CBRANCH_SCC1, 2),
+        sopp(SOPP_OP_NOP, 0),
+        sopp(SOPP_OP_BRANCH, 1),
         sopp(SOPP_OP_NOP, 0),
         sopp(SOPP_OP_ENDPGM, 0),
     ]);
@@ -144,7 +146,7 @@ fn annotates_nested_selections_in_rpo_even_with_out_of_order_block_indices() {
             CfgTerminator::CondBranch {
                 cond: BranchCondKind::Scc1,
                 true_target: BlockId(2),
-                false_target: BlockId(4),
+                false_target: BlockId(5),
                 merge_block: None,
             },
         ),
@@ -159,10 +161,11 @@ fn annotates_nested_selections_in_rpo_even_with_out_of_order_block_indices() {
             },
         ),
         CfgBlock::synthetic(BlockId(4), CfgTerminator::Endpgm),
+        CfgBlock::synthetic(BlockId(5), CfgTerminator::Branch { target: BlockId(4) }),
     ];
     let (preds, succs) = rebuild_edges(&mut blocks);
-    let idom = [0usize, 3, 1, 0, 3];
-    let post_dom = [Some(3usize), Some(4), Some(4), Some(4), None];
+    let idom = [0usize, 3, 1, 0, 3, 1];
+    let post_dom = [Some(3usize), Some(4), Some(4), Some(4), None, Some(4)];
     let Ok(_) = annotate_loops_and_selections(&mut blocks, &preds, &succs, &idom, &post_dom) else {
         panic!("out-of-order nested selections must annotate cleanly");
     };
@@ -193,6 +196,57 @@ fn annotates_nested_selections_in_rpo_even_with_out_of_order_block_indices() {
 }
 
 #[test]
+fn elides_nested_selection_merge_in_rpo_even_with_out_of_order_block_indices() {
+    let mut blocks = vec![
+        CfgBlock::synthetic(BlockId(0), CfgTerminator::Branch { target: BlockId(3) }),
+        CfgBlock::synthetic(
+            BlockId(1),
+            CfgTerminator::CondBranch {
+                cond: BranchCondKind::Scc1,
+                true_target: BlockId(2),
+                false_target: BlockId(4),
+                merge_block: None,
+            },
+        ),
+        CfgBlock::synthetic(BlockId(2), CfgTerminator::Branch { target: BlockId(4) }),
+        CfgBlock::synthetic(
+            BlockId(3),
+            CfgTerminator::CondBranch {
+                cond: BranchCondKind::Scc0,
+                true_target: BlockId(1),
+                false_target: BlockId(4),
+                merge_block: None,
+            },
+        ),
+        CfgBlock::synthetic(BlockId(4), CfgTerminator::Endpgm),
+    ];
+    let (preds, succs) = rebuild_edges(&mut blocks);
+    let idom = [0usize, 3, 1, 0, 3];
+    let post_dom = [Some(3usize), Some(4), Some(4), Some(4), None];
+    let Ok(_) = annotate_loops_and_selections(&mut blocks, &preds, &succs, &idom, &post_dom) else {
+        panic!("out-of-order nested selections must annotate cleanly");
+    };
+
+    assert_eq!(blocks.len(), 5);
+    assert!(matches!(
+        blocks[3].terminator,
+        CfgTerminator::CondBranch {
+            merge_block: Some(BlockId(4)),
+            ..
+        }
+    ));
+    assert!(matches!(
+        blocks[1].terminator,
+        CfgTerminator::CondBranch {
+            true_target: BlockId(2),
+            false_target: BlockId(4),
+            merge_block: None,
+            ..
+        }
+    ));
+}
+
+#[test]
 fn skips_selection_merge_for_degenerate_identical_target_branch() {
     let bytes = words_to_bytes(&[sopp(SOPP_OP_CBRANCH_SCC0, 0), sopp(SOPP_OP_ENDPGM, 0)]);
     let Ok(prog) = decode_program(&bytes, WaveSize::Wave32) else {
@@ -210,6 +264,49 @@ fn skips_selection_merge_for_degenerate_identical_target_branch() {
             ..
         } if true_target == false_target
     ));
+}
+
+fn exits_enclosing_construct(
+    blocks: &[CfgBlock],
+    idom: &[usize],
+    idx: usize,
+    true_target: BlockId,
+    false_target: BlockId,
+) -> bool {
+    let mut walk = idx;
+    while walk != 0 {
+        let parent = idom[walk];
+        if parent == walk {
+            break;
+        }
+        if let Some(loop_info) = blocks[parent].loop_header {
+            let Ok(merge_idx) = usize::try_from(loop_info.merge_block.0) else {
+                panic!(
+                    "enclosing loop merge {:?} must fit in usize",
+                    loop_info.merge_block
+                );
+            };
+            if !dominates(idom, merge_idx, idx) {
+                return true_target == loop_info.merge_block
+                    || false_target == loop_info.merge_block
+                    || true_target == loop_info.continue_block
+                    || false_target == loop_info.continue_block;
+            }
+        } else if let CfgTerminator::CondBranch {
+            merge_block: Some(enclosing_merge),
+            ..
+        } = blocks[parent].terminator
+        {
+            let Ok(merge_idx) = usize::try_from(enclosing_merge.0) else {
+                panic!("enclosing selection merge {enclosing_merge:?} must fit in usize");
+            };
+            if !dominates(idom, merge_idx, idx) {
+                return true_target == enclosing_merge || false_target == enclosing_merge;
+            }
+        }
+        walk = parent;
+    }
+    false
 }
 
 #[test]
@@ -249,7 +346,11 @@ fn structurizes_diamond_crossing_shared_tail_and_lifts_cleanly() {
         };
         assert_ne!(true_target, false_target);
         let Some(merge_id) = merge_block else {
-            panic!("selection header {idx} must have a merge block");
+            assert!(
+                exits_enclosing_construct(&cfg.blocks, &idom, idx, true_target, false_target),
+                "unmerged conditional branch {idx} must exit directly to enclosing construct"
+            );
+            continue;
         };
         assert_ne!(merge_id, block.id);
         assert!(seen_merges.insert(merge_id));
@@ -300,10 +401,12 @@ fn linearized_cfg_merge_assigns_unique_merges_for_deep_shared_merge_chain() {
     let Ok(expected_merges) = usize::try_from(depth) else {
         panic!("depth must fit in usize");
     };
-    let mut words = Vec::with_capacity(expected_merges + 2);
+    let end_pc = depth * 2 + 1;
+    let mut words = Vec::with_capacity(expected_merges * 2 + 2);
     for idx in 0..depth {
-        let offset = depth - idx;
-        words.push(sopp(SOPP_OP_CBRANCH_SCC0, offset));
+        let branch_pc = idx * 2 + 1;
+        words.push(sopp(SOPP_OP_CBRANCH_SCC0, 1));
+        words.push(sopp(SOPP_OP_BRANCH, end_pc - branch_pc - 1));
     }
     words.push(sopp(SOPP_OP_NOP, 0));
     words.push(sopp(SOPP_OP_ENDPGM, 0));
