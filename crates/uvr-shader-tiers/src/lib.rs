@@ -11,6 +11,7 @@ mod headroom;
 mod inline_samplers;
 mod keys;
 mod resolver;
+mod snapshot_worker;
 mod worker;
 
 #[cfg(test)]
@@ -29,6 +30,8 @@ mod tests_mock;
 mod tests_sampler_heap;
 #[cfg(test)]
 mod tests_slot_count;
+#[cfg(test)]
+mod tests_snapshot_worker;
 #[cfg(test)]
 mod tests_tier2;
 #[cfg(test)]

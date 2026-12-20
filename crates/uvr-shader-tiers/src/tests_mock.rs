@@ -5,17 +5,17 @@ use std::num::NonZeroU64;
 use std::sync::{Arc, Condvar, Mutex};
 
 use uvr_gfx_core::{
-    Alignment, ApiVersion, BufferDesc, BufferHandle, CompiledShaderStage, CreatedPipeline,
-    CreatedPipelineLibrary, DeviceKind, DeviceLimits, DrawVariantKey, DriverIdentity, GfxError,
-    GpuCapabilities, GpuFeatureFlags, GpuPressureObserver, GraphicsDevice, ImageDesc, ImageHandle,
-    InputElementSummary, MemoryBudget, MemoryBudgetSnapshot, MemoryPoolStats, MemoryPressure,
-    ObserverId, PipelineCacheIdentity, PipelineHandle, PipelineLayoutDesc, PipelineLayoutHandle,
-    PipelineLibraryHandle, PipelineLibraryPart, PipelineLinkMode, PipelineRasterizerSummary,
-    PipelineStageMask, PipelineStateDescriptor, PixelFormat, QueueRole, ReclaimOutcome,
-    RecordedGpuOp, SamplerHeapSetHandle, SamplerHeapUpdate, StagingUploadResult,
-    SubgroupCapabilities, SubgroupControlFlags, SubgroupOperationFlags, SubmissionTicket,
-    Swapchain, SwapchainConfig,
+    BufferDesc, BufferHandle, CompiledShaderStage, CreatedPipeline, CreatedPipelineLibrary,
+    DrawVariantKey, GfxError, GpuCapabilities, GpuFeatureFlags, GpuPressureObserver,
+    GraphicsDevice, ImageDesc, ImageHandle, InputElementSummary, MemoryBudget,
+    MemoryBudgetSnapshot, MemoryPoolStats, MemoryPressure, ObserverId, PipelineCacheIdentity,
+    PipelineHandle, PipelineLayoutDesc, PipelineLayoutHandle, PipelineLibraryHandle,
+    PipelineLibraryPart, PipelineLinkMode, PipelineRasterizerSummary, PipelineStateDescriptor,
+    PixelFormat, QueueRole, ReclaimOutcome, RecordedGpuOp, SamplerHeapSetHandle, SamplerHeapUpdate,
+    StagingUploadResult, SubmissionTicket, Swapchain, SwapchainConfig,
 };
+
+use crate::tests_fixtures::mock_gpu_capabilities;
 
 #[derive(Default)]
 pub enum MockTicketMode {
@@ -39,10 +39,18 @@ pub enum MockLtoBehavior {
 pub enum MockExportBehavior {
     #[default]
     Normal,
+    Panic,
     GateOnCall {
         target_call: usize,
         open: bool,
     },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MockDeviceEvent {
+    ExportStart,
+    ExportEnd,
+    WaitIdle,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -82,6 +90,9 @@ pub struct MockDeviceCounters {
     pub exported_cache_blob: Vec<u8>,
     pub imported_cache_blobs: Vec<Vec<u8>>,
     pub export_calls: usize,
+    pub export_in_flight: usize,
+    pub wait_idle_during_export: bool,
+    pub lifecycle_events: Vec<MockDeviceEvent>,
     pub export_behavior: MockExportBehavior,
     pub export_cv: Arc<Condvar>,
     pub lto_cv: Arc<Condvar>,
@@ -136,72 +147,12 @@ impl MockDevice {
         features: GpuFeatureFlags,
         pipeline_cache_id: PipelineCacheIdentity,
     ) -> (Arc<Self>, Arc<Mutex<MockDeviceCounters>>) {
-        let Ok(align_64) = Alignment::new(64) else {
-            panic!("64 is a power of two");
-        };
         let counters = Arc::new(Mutex::new(MockDeviceCounters {
             exported_cache_blob: b"MOCK-VK-PIPELINE-CACHE-V1".to_vec(),
             ..MockDeviceCounters::default()
         }));
         let dev = Arc::new(Self {
-            caps: GpuCapabilities {
-                device_name: String::from("MockTier1"),
-                device_kind: DeviceKind::Discrete,
-                vendor_id: pipeline_cache_id.vendor_id,
-                device_id: pipeline_cache_id.device_id,
-                device_uuid: [0x42; 16],
-                api_version: ApiVersion {
-                    major: 1,
-                    minor: 3,
-                    patch: 0,
-                },
-                driver: DriverIdentity {
-                    name: String::from("mock"),
-                    info: String::from("1.0"),
-                    version: pipeline_cache_id.driver_version,
-                    driver_uuid: [0; 16],
-                },
-                pipeline_cache_id,
-                pipeline_cache_probe: None,
-                subgroup: SubgroupCapabilities {
-                    size: 32,
-                    min_size: Some(16),
-                    max_size: Some(32),
-                    max_compute_workgroup_subgroups: Some(32),
-                    supported_stages: PipelineStageMask::all(),
-                    required_size_stages: PipelineStageMask::COMPUTE,
-                    quad_operations_in_all_stages: true,
-                    operations: SubgroupOperationFlags::BASIC,
-                    controls: SubgroupControlFlags::SIZE_CONTROL
-                        | SubgroupControlFlags::COMPUTE_FULL_SUBGROUPS,
-                },
-                limits: DeviceLimits {
-                    buffer_image_granularity: align_64,
-                    non_coherent_atom_size: align_64,
-                    min_memory_map_alignment: align_64,
-                    min_uniform_buffer_offset_alignment: align_64,
-                    min_storage_buffer_offset_alignment: align_64,
-                    min_texel_buffer_offset_alignment: align_64,
-                    optimal_buffer_copy_offset_alignment: align_64,
-                    optimal_buffer_copy_row_pitch_alignment: align_64,
-                    max_memory_allocation_count: 1024,
-                    max_memory_allocation_size: 1 << 30,
-                    max_buffer_size: Some(1 << 30),
-                    max_compute_shared_memory_size: 32_768,
-                    max_uniform_buffer_range: 65_536,
-                    max_storage_buffer_range: 134_217_728,
-                    max_bound_descriptor_sets: 32,
-                    max_push_constants_size: 256,
-                    max_descriptor_set_update_after_bind_samplers: 2048,
-                    max_per_stage_descriptor_update_after_bind_samplers: 2048,
-                },
-                queue_families: Vec::new(),
-                memory_heaps: Vec::new(),
-                memory_types: Vec::new(),
-                memory_budgets: None,
-                memory_pressure: None,
-                features,
-            },
+            caps: mock_gpu_capabilities(features, pipeline_cache_id),
             counters: Arc::clone(&counters),
         });
         (dev, counters)
@@ -287,7 +238,11 @@ impl GraphicsDevice for MockDevice {
             .counters
             .lock()
             .map_err(|_| GfxError::SynchronizationPoisoned)?;
+        if g.export_in_flight > 0 {
+            g.wait_idle_during_export = true;
+        }
         g.wait_idle_calls += 1;
+        g.lifecycle_events.push(MockDeviceEvent::WaitIdle);
         g.export_cv.notify_all();
         Ok(())
     }
@@ -470,7 +425,15 @@ impl GraphicsDevice for MockDevice {
             .counters
             .lock()
             .map_err(|_| GfxError::SynchronizationPoisoned)?;
+        if matches!(g.export_behavior, MockExportBehavior::Panic) {
+            g.export_calls += 1;
+            g.export_cv.notify_all();
+            drop(g);
+            panic!("simulated export_pipeline_cache panic");
+        }
         g.export_calls += 1;
+        g.export_in_flight += 1;
+        g.lifecycle_events.push(MockDeviceEvent::ExportStart);
         let current_call = g.export_calls;
         let blob = g.exported_cache_blob.clone();
         let export_cv = Arc::clone(&g.export_cv);
@@ -486,6 +449,8 @@ impl GraphicsDevice for MockDevice {
                 .wait(g)
                 .map_err(|_| GfxError::SynchronizationPoisoned)?;
         }
+        g.export_in_flight -= 1;
+        g.lifecycle_events.push(MockDeviceEvent::ExportEnd);
         Ok(blob)
     }
     fn import_pipeline_cache(&self, data: &[u8]) -> Result<(), GfxError> {

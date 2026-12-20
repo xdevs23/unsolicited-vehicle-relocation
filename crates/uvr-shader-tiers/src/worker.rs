@@ -14,6 +14,13 @@ use crate::disk_cache::Tier2Strategy;
 
 const LOWEST_LINUX_NICE: i32 = 19;
 
+pub(crate) fn lower_current_thread_priority(worker_name: &str) {
+    let tid = rustix::thread::gettid();
+    if let Err(err) = rustix::process::setpriority_process(Some(tid), LOWEST_LINUX_NICE) {
+        eprintln!("uvr-shader-tiers: failed lowering {worker_name} scheduling priority: {err}");
+    }
+}
+
 pub struct Tier2Job {
     pub key: ContentDigest,
     pub layout: PipelineLayoutHandle,
@@ -177,10 +184,7 @@ fn build_tier2_pipeline(
 
 fn run_worker_loop(device: &Arc<dyn GraphicsDevice>, shared: &Arc<WorkerShared>) {
     let exit_guard = WorkerExitGuard { shared };
-    let tid = rustix::thread::gettid();
-    if let Err(err) = rustix::process::setpriority_process(Some(tid), LOWEST_LINUX_NICE) {
-        eprintln!("uvr-shader-tiers: failed lowering tier2 worker scheduling priority: {err}");
-    }
+    lower_current_thread_priority("tier2 worker");
 
     loop {
         let job = {

@@ -93,6 +93,7 @@ pub(super) struct StubResolver {
     driver_cache_hit: bool,
     pub(super) calls: AtomicUsize,
     pub(super) snapshot_persists: AtomicUsize,
+    pub(super) snapshot_schedules: AtomicUsize,
     barrier: Option<Barrier>,
     pub(super) leaders: AtomicUsize,
     pub(super) threads: Mutex<HashSet<ThreadId>>,
@@ -106,6 +107,7 @@ impl StubResolver {
             driver_cache_hit: false,
             calls: AtomicUsize::new(0),
             snapshot_persists: AtomicUsize::new(0),
+            snapshot_schedules: AtomicUsize::new(0),
             barrier: None,
             leaders: AtomicUsize::new(0),
             threads: Mutex::new(HashSet::new()),
@@ -201,6 +203,11 @@ impl PipelineResolver for StubResolver {
     fn persist_cache_snapshot(&self) -> Result<u64, GfxError> {
         assert!(self.snapshot_persists.fetch_add(1, Ordering::SeqCst) < usize::MAX);
         Ok(0)
+    }
+
+    fn schedule_cache_snapshot(&self) -> Result<(), GfxError> {
+        assert!(self.snapshot_schedules.fetch_add(1, Ordering::SeqCst) < usize::MAX);
+        Ok(())
     }
 
     fn persist_cache_on_shutdown(&self) -> Result<u64, GfxError> {

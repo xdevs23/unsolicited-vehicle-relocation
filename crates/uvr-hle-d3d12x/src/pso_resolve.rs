@@ -381,8 +381,8 @@ fn apply_resolved_outcomes(
             }
         }
     }
-    if any_newly_compiled && let Err(err) = resolver.persist_cache_snapshot() {
-        eprintln!("uvr-hle-d3d12x: incremental pipeline cache snapshot failed: {err}");
+    if any_newly_compiled && let Err(err) = resolver.schedule_cache_snapshot() {
+        eprintln!("uvr-hle-d3d12x: incremental pipeline cache snapshot schedule failed: {err}");
     }
 }
 

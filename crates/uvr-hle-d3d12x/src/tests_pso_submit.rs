@@ -173,6 +173,7 @@ struct RecordingResolver {
     frame_samples: Arc<Mutex<Vec<FramePaceSample>>>,
     flushes: Arc<AtomicUsize>,
     snapshot_persists: Arc<AtomicUsize>,
+    snapshot_schedules: Arc<AtomicUsize>,
     shutdown_persists: Arc<AtomicUsize>,
 }
 
@@ -189,17 +190,17 @@ impl PipelineResolver for RecordingResolver {
         let Some(handle_id) = next_id else {
             return Err(GfxError::HandleSpaceExhausted);
         };
-        let swapped = prev > 0;
+        let (tier, gpl_fast_linked, cache_hit, driver_cache_hit) = match prev {
+            0 => (PipelineTier::Tier1FastLinked, true, false, false),
+            1 => (PipelineTier::Tier2Optimized, false, true, false),
+            _ => (PipelineTier::Tier1FastLinked, true, false, true),
+        };
         Ok(ResolvedPipeline {
             handle: PipelineHandle::new(handle_id),
-            tier: if swapped {
-                PipelineTier::Tier2Optimized
-            } else {
-                PipelineTier::Tier1FastLinked
-            },
-            gpl_fast_linked: !swapped,
-            cache_hit: swapped,
-            driver_cache_hit: false,
+            tier,
+            gpl_fast_linked,
+            cache_hit,
+            driver_cache_hit,
         })
     }
 
@@ -237,6 +238,11 @@ impl PipelineResolver for RecordingResolver {
     fn persist_cache_snapshot(&self) -> Result<u64, GfxError> {
         assert!(self.snapshot_persists.fetch_add(1, Ordering::SeqCst) < usize::MAX);
         Ok(0)
+    }
+
+    fn schedule_cache_snapshot(&self) -> Result<(), GfxError> {
+        assert!(self.snapshot_schedules.fetch_add(1, Ordering::SeqCst) < usize::MAX);
+        Ok(())
     }
 
     fn persist_cache_on_shutdown(&self) -> Result<u64, GfxError> {
@@ -288,6 +294,7 @@ struct RecordingResolverFactory {
     frame_samples: Arc<Mutex<Vec<FramePaceSample>>>,
     flushes: Arc<AtomicUsize>,
     snapshot_persists: Arc<AtomicUsize>,
+    snapshot_schedules: Arc<AtomicUsize>,
     shutdown_persists: Arc<AtomicUsize>,
 }
 
@@ -302,6 +309,7 @@ impl PipelineResolverFactory for RecordingResolverFactory {
             frame_samples: Arc::clone(&self.frame_samples),
             flushes: Arc::clone(&self.flushes),
             snapshot_persists: Arc::clone(&self.snapshot_persists),
+            snapshot_schedules: Arc::clone(&self.snapshot_schedules),
             shutdown_persists: Arc::clone(&self.shutdown_persists),
         }))
     }
@@ -322,6 +330,22 @@ fn single_resolved_handle(module: &D3D12XModule, dev_handle: u64) -> PipelineHan
     handle
 }
 
+fn execute_single_cmd_list(module: &D3D12XModule, queue: CreatedComObject, cmd: CreatedComObject) {
+    let cmd_proxy = make_proxy(ComInterfaceId::D3D12GraphicsCommandList, cmd.handle);
+    let lists = [ptr_u64(&raw const cmd_proxy)];
+    assert_eq!(
+        module
+            .invoke_com(
+                queue.iface_id,
+                queue.handle,
+                10,
+                &[1, ptr_u64(lists.as_ptr())]
+            )
+            .return_value,
+        HRESULT_S_OK
+    );
+}
+
 #[test]
 fn pipeline_resolver_runs_lazily_on_execute_command_lists_not_on_pso_create() {
     clear_com_vtables();
@@ -334,12 +358,14 @@ fn pipeline_resolver_runs_lazily_on_execute_command_lists_not_on_pso_create() {
     let frame_samples = Arc::new(Mutex::new(Vec::new()));
     let flushes = Arc::new(AtomicUsize::new(0));
     let snapshot_persists = Arc::new(AtomicUsize::new(0));
+    let snapshot_schedules = Arc::new(AtomicUsize::new(0));
     let shutdown_persists = Arc::new(AtomicUsize::new(0));
     module.attach_pipeline_resolver_factory(Arc::new(RecordingResolverFactory {
         graphics_calls: Arc::clone(&graphics_calls),
         frame_samples: Arc::clone(&frame_samples),
         flushes: Arc::clone(&flushes),
         snapshot_persists: Arc::clone(&snapshot_persists),
+        snapshot_schedules: Arc::clone(&snapshot_schedules),
         shutdown_persists: Arc::clone(&shutdown_persists),
     }));
 
@@ -370,49 +396,38 @@ fn pipeline_resolver_runs_lazily_on_execute_command_lists_not_on_pso_create() {
     let cmd = record_single_draw_cmd(&module, dev, alloc, pso);
     assert_eq!(graphics_calls.load(Ordering::SeqCst), 0);
 
-    let cmd_proxy = make_proxy(ComInterfaceId::D3D12GraphicsCommandList, cmd.handle);
-    let lists = [ptr_u64(&raw const cmd_proxy)];
-    assert_eq!(
-        module
-            .invoke_com(
-                queue.iface_id,
-                queue.handle,
-                10,
-                &[1, ptr_u64(lists.as_ptr())]
-            )
-            .return_value,
-        HRESULT_S_OK
-    );
+    execute_single_cmd_list(&module, queue, cmd);
     assert_eq!(graphics_calls.load(Ordering::SeqCst), 1);
-    assert_eq!(snapshot_persists.load(Ordering::SeqCst), 1);
+    assert_eq!(snapshot_schedules.load(Ordering::SeqCst), 1);
+    assert_eq!(snapshot_persists.load(Ordering::SeqCst), 0);
     assert_eq!(
         single_resolved_handle(&module, dev.handle),
         PipelineHandle::new(NonZeroU64::MIN)
     );
 
-    assert_eq!(
-        module
-            .invoke_com(
-                queue.iface_id,
-                queue.handle,
-                10,
-                &[1, ptr_u64(lists.as_ptr())]
-            )
-            .return_value,
-        HRESULT_S_OK
-    );
+    execute_single_cmd_list(&module, queue, cmd);
     assert_eq!(graphics_calls.load(Ordering::SeqCst), 2);
-    assert_eq!(snapshot_persists.load(Ordering::SeqCst), 1);
+    assert_eq!(snapshot_schedules.load(Ordering::SeqCst), 1);
+    assert_eq!(snapshot_persists.load(Ordering::SeqCst), 0);
     assert_eq!(
         single_resolved_handle(&module, dev.handle),
         PipelineHandle::new(NonZeroU64::MIN.saturating_add(1))
+    );
+
+    execute_single_cmd_list(&module, queue, cmd);
+    assert_eq!(graphics_calls.load(Ordering::SeqCst), 3);
+    assert_eq!(snapshot_schedules.load(Ordering::SeqCst), 2);
+    assert_eq!(snapshot_persists.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        single_resolved_handle(&module, dev.handle),
+        PipelineHandle::new(NonZeroU64::MIN.saturating_add(2))
     );
 
     let samples = match frame_samples.lock() {
         Ok(g) => g.clone(),
         Err(err) => panic!("frame samples poisoned: {err}"),
     };
-    assert_eq!(samples.len(), 2);
+    assert_eq!(samples.len(), 3);
     assert!(samples[0].frame_duration_ns.is_none());
     assert!(samples[0].latest_gpu_ticket.is_some());
     assert!(samples[1].latest_gpu_ticket.is_some());

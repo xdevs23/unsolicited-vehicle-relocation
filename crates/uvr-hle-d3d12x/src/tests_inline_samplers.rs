@@ -72,6 +72,10 @@ impl PipelineResolver for InlineSamplerResolver {
         Ok(0)
     }
 
+    fn schedule_cache_snapshot(&self) -> Result<(), GfxError> {
+        Ok(())
+    }
+
     fn persist_cache_on_shutdown(&self) -> Result<u64, GfxError> {
         Ok(0)
     }

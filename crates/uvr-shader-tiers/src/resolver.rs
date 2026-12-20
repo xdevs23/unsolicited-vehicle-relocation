@@ -2,7 +2,6 @@
 
 use std::collections::HashSet;
 use std::mem;
-use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use uvr_gfx_core::{
@@ -16,12 +15,11 @@ use uvr_shader_core::{LoweringTarget, ShaderStageTools};
 use crate::cache::{
     CacheInsertOutcome, PipelineCacheKind, PipelineMetadata, ReadyPipelineInsert, ResolverCache,
 };
-use crate::disk_cache::{
-    StartupCacheData, digest_non_empty, digest_winners, load_startup_cache, persist_disk_cache,
-};
+use crate::disk_cache::{StartupCacheData, digest_winners, load_startup_cache};
 use crate::gpl_build::{BuiltPipeline, PipelineBuilder};
 use crate::headroom::HeadroomTracker;
 use crate::keys::{compute_pipeline_key, graphics_pipeline_key};
+use crate::snapshot_worker::{CacheSnapshotContext, CacheSnapshotWorker, PersistedCacheState};
 use crate::worker::{Tier2Job, Tier2Worker, WorkerDrain};
 
 pub struct Tier1ResolverFactory {
@@ -51,21 +49,15 @@ impl PipelineResolverFactory for Tier1ResolverFactory {
     }
 }
 
-struct PersistedCacheState {
-    last_vkcache_digest: Option<[u8; 32]>,
-    last_winners_digest: Option<[u8; 32]>,
-}
-
 pub struct Tier1PipelineResolver {
     device: Arc<dyn GraphicsDevice>,
     tools: Arc<ShaderStageTools>,
     target: LoweringTarget,
     gpl_active: bool,
-    cache_dir: Option<PathBuf>,
     headroom: Mutex<HeadroomTracker>,
     worker: Option<Tier2Worker>,
-    persist_state: Mutex<PersistedCacheState>,
-    cache: Mutex<ResolverCache>,
+    snapshot_worker: Option<CacheSnapshotWorker>,
+    cache: Arc<Mutex<ResolverCache>>,
 }
 
 impl Tier1PipelineResolver {
@@ -85,36 +77,43 @@ impl Tier1PipelineResolver {
             .map_or_else(StartupCacheData::default, |dir| {
                 load_startup_cache(dir, device.as_ref())
             });
-        let persist_state = PersistedCacheState {
-            last_vkcache_digest: startup.loaded_vkcache_digest,
-            last_winners_digest: digest_winners(&startup.warm_winners),
-        };
+        let persist_state = PersistedCacheState::new(
+            startup.loaded_vkcache_digest,
+            digest_winners(&startup.warm_winners),
+        );
+        let cache = Arc::new(Mutex::new(ResolverCache::new(
+            gpl_active,
+            config.enable_tier2,
+            startup,
+        )));
         let worker = if config.enable_tier2 {
             Some(Tier2Worker::spawn(Arc::clone(&device))?)
         } else {
             None
+        };
+        let snapshot_worker = match &config.cache_dir {
+            Some(cache_dir) => Some(CacheSnapshotWorker::spawn(CacheSnapshotContext::new(
+                Arc::clone(&device),
+                cache_dir.clone(),
+                Arc::new(Mutex::new(persist_state)),
+                Arc::clone(&cache),
+            ))?),
+            None => None,
         };
         Ok(Self {
             device,
             tools,
             target,
             gpl_active,
-            cache_dir: config.cache_dir.clone(),
             headroom: Mutex::new(HeadroomTracker::new()),
             worker,
-            persist_state: Mutex::new(persist_state),
-            cache: Mutex::new(ResolverCache::new(gpl_active, config.enable_tier2, startup)),
+            snapshot_worker,
+            cache,
         })
     }
 
     fn lock_cache(&self) -> Result<MutexGuard<'_, ResolverCache>, GfxError> {
         self.cache
-            .lock()
-            .map_err(|_| GfxError::SynchronizationPoisoned)
-    }
-
-    fn lock_persist_state(&self) -> Result<MutexGuard<'_, PersistedCacheState>, GfxError> {
-        self.persist_state
             .lock()
             .map_err(|_| GfxError::SynchronizationPoisoned)
     }
@@ -142,7 +141,7 @@ impl Tier1PipelineResolver {
             target: &self.target,
             gpl_active: self.gpl_active,
             capture_tier2_template: self.worker.is_some(),
-            cache: &self.cache,
+            cache: self.cache.as_ref(),
         }
     }
 
@@ -214,40 +213,6 @@ impl Tier1PipelineResolver {
         })
     }
 
-    fn write_cache_snapshot(&self) -> Result<u64, GfxError> {
-        let Some(cache_dir) = &self.cache_dir else {
-            return Ok(0);
-        };
-        let mut persist_state = self.lock_persist_state()?;
-        let winners = {
-            let cache = self.lock_cache()?;
-            cache.promoted_winners.clone()
-        };
-        let vkcache_bytes = self.device.export_pipeline_cache()?;
-        let vkcache_digest = digest_non_empty(&vkcache_bytes);
-        let winners_digest = digest_winners(&winners);
-        if vkcache_digest == persist_state.last_vkcache_digest
-            && winners_digest == persist_state.last_winners_digest
-        {
-            return Ok(0);
-        }
-        let saved_bytes = persist_disk_cache(
-            cache_dir,
-            &self.device.capabilities().pipeline_cache_id,
-            &vkcache_bytes,
-            &winners,
-        )?;
-        if vkcache_digest.is_some() {
-            persist_state.last_vkcache_digest = vkcache_digest;
-        }
-        if winners_digest.is_some() {
-            persist_state.last_winners_digest = winners_digest;
-        }
-        let mut cache = self.lock_cache()?;
-        cache.stats.disk_cache_saved_bytes = saved_bytes;
-        Ok(saved_bytes)
-    }
-
     fn persist_cache_with_mode(&self, drain_pending: bool) -> Result<u64, GfxError> {
         let drain = match &self.worker {
             Some(worker) if drain_pending => worker.flush_and_drain()?,
@@ -273,7 +238,7 @@ impl Tier1PipelineResolver {
             }
         }
 
-        self.write_cache_snapshot()
+        self.persist_cache_snapshot()
     }
 
     fn resolve_or_cache<F>(
@@ -390,7 +355,17 @@ impl PipelineResolver for Tier1PipelineResolver {
     }
 
     fn persist_cache_snapshot(&self) -> Result<u64, GfxError> {
-        self.write_cache_snapshot()
+        match &self.snapshot_worker {
+            Some(worker) => worker.write_snapshot_sync(),
+            None => Ok(0),
+        }
+    }
+
+    fn schedule_cache_snapshot(&self) -> Result<(), GfxError> {
+        match &self.snapshot_worker {
+            Some(worker) => worker.schedule(),
+            None => Ok(()),
+        }
     }
 
     fn persist_cache_on_shutdown(&self) -> Result<u64, GfxError> {
@@ -441,6 +416,9 @@ impl PipelineResolver for Tier1PipelineResolver {
 
 impl Drop for Tier1PipelineResolver {
     fn drop(&mut self) {
+        if let Some(snapshot_worker) = self.snapshot_worker.as_mut() {
+            snapshot_worker.shutdown_and_join();
+        }
         let unapplied = self
             .worker
             .as_mut()
@@ -456,7 +434,7 @@ impl Drop for Tier1PipelineResolver {
                 );
             }
         }
-        let cache = match self.cache.get_mut() {
+        let mut cache = match self.cache.lock() {
             Ok(c) => c,
             Err(poisoned) => poisoned.into_inner(),
         };

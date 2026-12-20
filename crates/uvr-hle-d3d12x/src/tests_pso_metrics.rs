@@ -234,11 +234,18 @@ fn resolve_snapshots_pipeline_cache_only_when_newly_compiled() {
 
     let compiled = StubResolver::with_cache_hit(false);
     resolve_submitted_pipelines(&inner, 0, &compiled, &jobs);
-    assert_eq!(compiled.snapshot_persists.load(Ordering::SeqCst), 1);
+    assert_eq!(compiled.snapshot_schedules.load(Ordering::SeqCst), 1);
+    assert_eq!(compiled.snapshot_persists.load(Ordering::SeqCst), 0);
 
     let cached = StubResolver::with_cache_hit(true);
     resolve_submitted_pipelines(&inner, 0, &cached, &jobs);
+    assert_eq!(cached.snapshot_schedules.load(Ordering::SeqCst), 0);
     assert_eq!(cached.snapshot_persists.load(Ordering::SeqCst), 0);
+
+    let driver_cached = StubResolver::with_driver_cache_hit(true);
+    resolve_submitted_pipelines(&inner, 0, &driver_cached, &jobs);
+    assert_eq!(driver_cached.snapshot_schedules.load(Ordering::SeqCst), 1);
+    assert_eq!(driver_cached.snapshot_persists.load(Ordering::SeqCst), 0);
 }
 
 #[test]
@@ -267,7 +274,8 @@ fn resolve_records_shader_cache_hit_for_driver_and_memory_hits() {
     resolve_submitted_pipelines(&inner_driver, 0, &driver_hit, &jobs);
     assert_eq!(sink_driver.count_metric(DxMetricKind::ShaderCompiled), 2);
     assert_eq!(sink_driver.count_metric(DxMetricKind::ShaderCacheHit), 2);
-    assert_eq!(driver_hit.snapshot_persists.load(Ordering::SeqCst), 1);
+    assert_eq!(driver_hit.snapshot_schedules.load(Ordering::SeqCst), 1);
+    assert_eq!(driver_hit.snapshot_persists.load(Ordering::SeqCst), 0);
 
     let inner_mem = D3D12XInner::new();
     let sink_mem = Arc::new(RecordingTelemetrySink::new(true));
@@ -276,6 +284,7 @@ fn resolve_records_shader_cache_hit_for_driver_and_memory_hits() {
     resolve_submitted_pipelines(&inner_mem, 0, &mem_hit, &jobs);
     assert_eq!(sink_mem.count_metric(DxMetricKind::ShaderCompiled), 2);
     assert_eq!(sink_mem.count_metric(DxMetricKind::ShaderCacheHit), 2);
+    assert_eq!(mem_hit.snapshot_schedules.load(Ordering::SeqCst), 0);
     assert_eq!(mem_hit.snapshot_persists.load(Ordering::SeqCst), 0);
 
     let resubmitted = vec![

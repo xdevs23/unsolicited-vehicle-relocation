@@ -7,12 +7,15 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use uvr_gfx_core::{
-    BlendFactor, BlendOp, CompareOp, ContentDigest, CullMode, DepthStencilFlags, DrawVariantKey,
-    FillMode, IndexStripCut, LogicOp, PipelineBlendSummary, PipelineDepthStencilSummary,
-    PipelineKind, PipelineRasterizerSummary, PipelineResolver, PipelineResolverConfig,
-    PipelineStageMask, PipelineStateDescriptor, PipelineStreamOutputSummary, PipelineTopologyClass,
-    PipelineViewInstancingSummary, PixelFormat, PrimitiveTopology, RasterizerFlags,
-    RenderTargetBlendSummary, ShaderStage, StageBytecodeRef, StencilOp, StencilOpSummary,
+    Alignment, ApiVersion, BlendFactor, BlendOp, CompareOp, ContentDigest, CullMode,
+    DepthStencilFlags, DeviceKind, DeviceLimits, DrawVariantKey, DriverIdentity, FillMode,
+    GpuCapabilities, GpuFeatureFlags, IndexStripCut, LogicOp, PipelineBlendSummary,
+    PipelineCacheIdentity, PipelineDepthStencilSummary, PipelineKind, PipelineRasterizerSummary,
+    PipelineResolver, PipelineResolverConfig, PipelineStageMask, PipelineStateDescriptor,
+    PipelineStreamOutputSummary, PipelineTopologyClass, PipelineViewInstancingSummary, PixelFormat,
+    PrimitiveTopology, RasterizerFlags, RenderTargetBlendSummary, ShaderStage, StageBytecodeRef,
+    StencilOp, StencilOpSummary, SubgroupCapabilities, SubgroupControlFlags,
+    SubgroupOperationFlags,
 };
 use uvr_registry_core::LayerStore;
 use uvr_shader_core::{
@@ -330,5 +333,72 @@ pub fn make_graphics_desc(
         view_instancing: PipelineViewInstancingSummary::default(),
         sample_mask: u32::MAX,
         flags: 0,
+    }
+}
+
+pub fn mock_gpu_capabilities(
+    features: GpuFeatureFlags,
+    pipeline_cache_id: PipelineCacheIdentity,
+) -> GpuCapabilities {
+    let Ok(align_64) = Alignment::new(64) else {
+        panic!("64 is a power of two");
+    };
+    GpuCapabilities {
+        device_name: String::from("MockTier1"),
+        device_kind: DeviceKind::Discrete,
+        vendor_id: pipeline_cache_id.vendor_id,
+        device_id: pipeline_cache_id.device_id,
+        device_uuid: [0x42; 16],
+        api_version: ApiVersion {
+            major: 1,
+            minor: 3,
+            patch: 0,
+        },
+        driver: DriverIdentity {
+            name: String::from("mock"),
+            info: String::from("1.0"),
+            version: pipeline_cache_id.driver_version,
+            driver_uuid: [0; 16],
+        },
+        pipeline_cache_id,
+        pipeline_cache_probe: None,
+        subgroup: SubgroupCapabilities {
+            size: 32,
+            min_size: Some(16),
+            max_size: Some(32),
+            max_compute_workgroup_subgroups: Some(32),
+            supported_stages: PipelineStageMask::all(),
+            required_size_stages: PipelineStageMask::COMPUTE,
+            quad_operations_in_all_stages: true,
+            operations: SubgroupOperationFlags::BASIC,
+            controls: SubgroupControlFlags::SIZE_CONTROL
+                | SubgroupControlFlags::COMPUTE_FULL_SUBGROUPS,
+        },
+        limits: DeviceLimits {
+            buffer_image_granularity: align_64,
+            non_coherent_atom_size: align_64,
+            min_memory_map_alignment: align_64,
+            min_uniform_buffer_offset_alignment: align_64,
+            min_storage_buffer_offset_alignment: align_64,
+            min_texel_buffer_offset_alignment: align_64,
+            optimal_buffer_copy_offset_alignment: align_64,
+            optimal_buffer_copy_row_pitch_alignment: align_64,
+            max_memory_allocation_count: 1024,
+            max_memory_allocation_size: 1 << 30,
+            max_buffer_size: Some(1 << 30),
+            max_compute_shared_memory_size: 32_768,
+            max_uniform_buffer_range: 65_536,
+            max_storage_buffer_range: 134_217_728,
+            max_bound_descriptor_sets: 32,
+            max_push_constants_size: 256,
+            max_descriptor_set_update_after_bind_samplers: 2048,
+            max_per_stage_descriptor_update_after_bind_samplers: 2048,
+        },
+        queue_families: Vec::new(),
+        memory_heaps: Vec::new(),
+        memory_types: Vec::new(),
+        memory_budgets: None,
+        memory_pressure: None,
+        features,
     }
 }

@@ -321,6 +321,8 @@ pub trait PipelineResolver: Send + Sync {
 
     fn persist_cache_snapshot(&self) -> Result<u64, GfxError>;
 
+    fn schedule_cache_snapshot(&self) -> Result<(), GfxError>;
+
     fn persist_cache_on_shutdown(&self) -> Result<u64, GfxError>;
 
     fn stats(&self) -> Result<PipelineCacheStats, GfxError>;

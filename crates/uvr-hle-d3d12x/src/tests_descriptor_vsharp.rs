@@ -162,6 +162,9 @@ impl PipelineResolver for FixedSlotResolver {
     fn persist_cache_snapshot(&self) -> Result<u64, GfxError> {
         Ok(0)
     }
+    fn schedule_cache_snapshot(&self) -> Result<(), GfxError> {
+        Ok(())
+    }
     fn persist_cache_on_shutdown(&self) -> Result<u64, GfxError> {
         Ok(0)
     }
