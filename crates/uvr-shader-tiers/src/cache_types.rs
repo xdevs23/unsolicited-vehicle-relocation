@@ -71,6 +71,8 @@ pub enum LibraryKind {
 pub struct PipelineMetadata {
     pub descriptor_slot_count: u32,
     pub sampler_slot_count: u32,
+    pub table_slot_limits: Vec<(u32, u32)>,
+    pub sampler_table_slot_limits: Vec<(u32, u32)>,
     pub inline_samplers: Vec<InlineSamplerBinding>,
     pub uses_sampler_heap: bool,
     pub compute_workgroup_size: Option<[u32; 3]>,

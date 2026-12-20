@@ -73,39 +73,36 @@ impl PipelineResolver for ComputeWorkgroupResolver {
     fn on_frame_boundary(&self, _: FramePaceSample) -> Result<FrameOptimizationReport, GfxError> {
         Ok(FrameOptimizationReport::default())
     }
-
     fn flush_and_persist_cache(&self) -> Result<u64, GfxError> {
         Ok(0)
     }
-
     fn persist_cache_snapshot(&self) -> Result<u64, GfxError> {
         Ok(0)
     }
-
     fn persist_cache_on_shutdown(&self) -> Result<u64, GfxError> {
         Ok(0)
     }
-
     fn stats(&self) -> Result<PipelineCacheStats, GfxError> {
         Ok(PipelineCacheStats::default())
     }
-
     fn pipeline_descriptor_slot_count(&self, _: PipelineHandle) -> Option<u32> {
         None
     }
-
     fn pipeline_sampler_slot_count(&self, _: PipelineHandle) -> Option<u32> {
         None
     }
-
+    fn pipeline_table_slot_limits(&self, _: PipelineHandle) -> Option<Vec<(u32, u32)>> {
+        None
+    }
+    fn pipeline_sampler_table_slot_limits(&self, _: PipelineHandle) -> Option<Vec<(u32, u32)>> {
+        None
+    }
     fn pipeline_inline_samplers(&self, _: PipelineHandle) -> Option<Vec<InlineSamplerBinding>> {
         None
     }
-
     fn pipeline_uses_sampler_heap(&self, _: PipelineHandle) -> bool {
         false
     }
-
     fn compute_workgroup_size(&self, _: PipelineHandle) -> Option<[u32; 3]> {
         self.local_size
     }

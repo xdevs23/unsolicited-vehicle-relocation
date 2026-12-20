@@ -162,6 +162,16 @@ fn pipeline_descriptor_slot_count_returns_max_non_sampler_binding_plus_one() {
     };
     assert_eq!(g_tier2.tier, PipelineTier::Tier2Optimized);
     assert_slot_counts(resolver.as_ref(), g_tier2.handle, Some(5), Some(13));
+    assert_eq!(
+        resolver.pipeline_table_slot_limits(g_tier2.handle),
+        Some(vec![(0, 1), (2, 1), (4, 1)])
+    );
+    assert_eq!(
+        resolver.pipeline_sampler_table_slot_limits(g_tier2.handle),
+        Some(vec![(10, 1), (12, 1)])
+    );
+    assert_eq!(resolver.pipeline_table_slot_limits(missing), None);
+    assert_eq!(resolver.pipeline_sampler_table_slot_limits(missing), None);
 
     let mut cs_desc = make_graphics_desc(31, false, cs_digest, cs_digest);
     cs_desc.kind = PipelineKind::Compute;

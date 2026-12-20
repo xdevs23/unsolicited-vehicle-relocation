@@ -329,6 +329,11 @@ pub trait PipelineResolver: Send + Sync {
 
     fn pipeline_sampler_slot_count(&self, handle: PipelineHandle) -> Option<u32>;
 
+    fn pipeline_table_slot_limits(&self, handle: PipelineHandle) -> Option<Vec<(u32, u32)>>;
+
+    fn pipeline_sampler_table_slot_limits(&self, handle: PipelineHandle)
+    -> Option<Vec<(u32, u32)>>;
+
     fn pipeline_inline_samplers(&self, handle: PipelineHandle)
     -> Option<Vec<InlineSamplerBinding>>;
 

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use uvr_gfx_core::{
     BufferHandle, DescriptorBindingWrite, DescriptorResourceRef, InlineSamplerBinding,
@@ -16,45 +16,40 @@ use crate::state::{
 };
 use crate::uma_mirror::UmaStagingView;
 
-struct WriteCollector {
-    writes: Vec<DescriptorBindingWrite>,
+pub(crate) struct WriteCollector {
+    pub(crate) writes: Vec<DescriptorBindingWrite>,
     low_bits: [u64; 4],
+    high_keys: HashSet<(u32, u32)>,
 }
 
 impl WriteCollector {
-    fn with_capacity(cap: usize) -> Self {
+    pub(crate) fn with_capacity(cap: usize) -> Self {
         Self {
             writes: Vec::with_capacity(cap),
             low_bits: [0; 4],
+            high_keys: HashSet::new(),
         }
     }
 
     fn bit_slot(set: u32, binding: u32) -> Option<(usize, u64)> {
         let set_idx = usize::try_from(set).ok()?;
-        (set_idx < 4 && binding < 64).then_some((set_idx, 1u64 << binding))
+        (set_idx < 4 && binding < 64).then(|| (set_idx, 1u64 << binding))
     }
 
-    fn contains(&self, set: u32, binding: u32) -> bool {
+    pub(crate) fn contains(&self, set: u32, binding: u32) -> bool {
         Self::bit_slot(set, binding).map_or_else(
-            || {
-                self.writes
-                    .iter()
-                    .any(|w| w.set == set && w.binding == binding)
-            },
+            || self.high_keys.contains(&(set, binding)),
             |(idx, bit)| (self.low_bits[idx] & bit) != 0,
         )
     }
 
-    fn push(&mut self, set: u32, binding: u32, resource: DescriptorResourceRef) {
+    pub(crate) fn push(&mut self, set: u32, binding: u32, resource: DescriptorResourceRef) {
         let fresh = if let Some((idx, bit)) = Self::bit_slot(set, binding) {
             let is_new = (self.low_bits[idx] & bit) == 0;
             self.low_bits[idx] |= bit;
             is_new
         } else {
-            !self
-                .writes
-                .iter()
-                .any(|w| w.set == set && w.binding == binding)
+            self.high_keys.insert((set, binding))
         };
         if fresh {
             self.writes.push(DescriptorBindingWrite {
@@ -255,15 +250,6 @@ fn resolve_descriptor_resource(
     }
 }
 
-fn append_sampler_writes(
-    out: &mut WriteCollector,
-    samplers: impl IntoIterator<Item = (u32, SamplerDesc)>,
-) {
-    for (binding, sampler) in samplers {
-        out.push(2, binding, DescriptorResourceRef::Sampler(sampler));
-    }
-}
-
 #[derive(Clone, Copy)]
 enum RootViewPass {
     Resource,
@@ -278,14 +264,10 @@ fn append_root_view_writes(
     out: &mut WriteCollector,
 ) {
     for view in root_views {
-        let binding = match root_layout {
-            Some(layout) => {
-                let Some(b) = layout.root_descriptor_binding(view.param_index) else {
-                    continue;
-                };
-                b
-            }
-            None => view.param_index,
+        let Some(binding) = root_layout.map_or(Some(view.param_index), |layout| {
+            layout.root_descriptor_binding(view.param_index)
+        }) else {
+            continue;
         };
         let resolved = match (pass, view.source) {
             (RootViewPass::Resource, RootViewSource::Resource { handle, offset }) => {
@@ -322,6 +304,8 @@ pub(crate) struct DescriptorWriteInputs<'a> {
     pub bound_sampler_heap: Option<u64>,
     pub resource_slot_limit: Option<u32>,
     pub sampler_slot_limit: Option<u32>,
+    pub table_slot_limits: Option<&'a [(u32, u32)]>,
+    pub sampler_table_slot_limits: Option<&'a [(u32, u32)]>,
     pub uses_sampler_heap: bool,
 }
 
@@ -348,21 +332,17 @@ fn append_resource_table_entries(
 fn table_scan_limit(
     layout: &RootArgumentLayout,
     param_idx: u32,
-    slot_limit: Option<u32>,
+    table_limits: Option<&[(u32, u32)]>,
 ) -> Option<u32> {
-    let Some(base) = layout.table_base_binding(param_idx) else {
-        return Some(0);
-    };
-    let remaining_used = match slot_limit {
-        Some(limit) if limit <= base => return Some(0),
-        Some(limit) => Some(limit - base),
-        None => None,
-    };
-    match layout.table_slot_count(param_idx) {
-        Some(Some(count)) => Some(remaining_used.map_or(count, |rem| count.min(rem))),
-        Some(None) => remaining_used,
-        None => Some(0),
+    if let Some(limits) = table_limits {
+        return Some(
+            limits
+                .iter()
+                .find_map(|&(param, count)| (param == param_idx).then_some(count))
+                .unwrap_or(0),
+        );
     }
+    layout.table_slot_count(param_idx).flatten()
 }
 
 fn append_root_tables(
@@ -378,7 +358,7 @@ fn append_root_tables(
         if let Some(layout) = root_layout {
             match layout.table_is_sampler(param_idx) {
                 Some(false) => {
-                    let limit = table_scan_limit(layout, param_idx, inputs.resource_slot_limit);
+                    let limit = table_scan_limit(layout, param_idx, inputs.table_slot_limits);
                     if limit == Some(0) {
                         continue;
                     }
@@ -396,7 +376,8 @@ fn append_root_tables(
                     );
                 }
                 Some(true) => {
-                    let limit = table_scan_limit(layout, param_idx, inputs.sampler_slot_limit);
+                    let limit =
+                        table_scan_limit(layout, param_idx, inputs.sampler_table_slot_limits);
                     if let Some(visited) = append_table_samplers(
                         ctx,
                         desc_cache,
@@ -478,7 +459,9 @@ pub(crate) fn build_descriptor_writes(
     if let Some(rs_handle) = inputs.root_signature
         && let Some(rs) = ctx.tables.root_signatures.get(&rs_handle)
     {
-        append_sampler_writes(&mut out, rs.static_samplers.iter().copied());
+        for &(binding, sampler) in &rs.static_samplers {
+            out.push(2, binding, DescriptorResourceRef::Sampler(sampler));
+        }
     }
     if !inputs.uses_sampler_heap
         && let Some(heap_handle) = inputs.bound_sampler_heap

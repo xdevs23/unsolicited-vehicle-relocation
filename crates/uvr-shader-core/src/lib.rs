@@ -24,8 +24,10 @@ pub use stage::{
 };
 pub use target::{LoweringFeatureFlags, LoweringTarget};
 pub use user_data::{
+    D3D12_MAX_ROOT_COST, DESCRIPTOR_BINDING_PARAM_STRIDE, RESOURCE_HEAP_FALLBACK_LANES,
     RootArgumentKind, RootArgumentLayout, SAMPLER_HEAP_BINDING, SAMPLER_HEAP_DESCRIPTOR_SET,
-    UserSgprContent, UserSgprLayout, UserSgprSlot,
+    UserSgprContent, UserSgprLayout, UserSgprSlot, decode_resource_binding,
+    resource_heap_fallback_binding,
 };
 use uvr_gfx_core::{ImageComponentType, ImageViewKind, PipelineResolverFactory};
 use uvr_registry_core::{Capability, LayerStore, RegistryError};

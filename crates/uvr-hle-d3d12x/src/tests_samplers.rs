@@ -4,9 +4,9 @@ use std::sync::{Arc, Mutex};
 
 use uvr_bridge_abi::{ComInterfaceId, clear_com_vtables};
 use uvr_gfx_core::{
-    CompareOp, DescriptorBindingWrite, DescriptorResourceRef, GraphicsBackendConsumer,
-    PipelineResolverFactoryConsumer, RecordedGpuOp, SamplerAddressMode, SamplerBorderColor,
-    SamplerDesc, SamplerFilter,
+    CompareOp, DESCRIPTOR_BINDING_PARAM_STRIDE, DescriptorBindingWrite, DescriptorResourceRef,
+    GraphicsBackendConsumer, PipelineResolverFactoryConsumer, RecordedGpuOp, SamplerAddressMode,
+    SamplerBorderColor, SamplerDesc, SamplerFilter,
 };
 use uvr_gfx10_desc::decode_gfx10_sampler_descriptor;
 use uvr_guest_mem::GuestBuffer;
@@ -251,7 +251,7 @@ fn expected_sampler_writes() -> Vec<DescriptorBindingWrite> {
         },
         DescriptorBindingWrite {
             set: 2,
-            binding: 7,
+            binding: 6 + DESCRIPTOR_BINDING_PARAM_STRIDE,
             resource: DescriptorResourceRef::Sampler(SamplerDesc {
                 mag_filter: SamplerFilter::Linear,
                 min_filter: SamplerFilter::Linear,
@@ -270,7 +270,7 @@ fn expected_sampler_writes() -> Vec<DescriptorBindingWrite> {
         },
         DescriptorBindingWrite {
             set: 2,
-            binding: 8,
+            binding: 6 + 2 * DESCRIPTOR_BINDING_PARAM_STRIDE,
             resource: DescriptorResourceRef::Sampler(SamplerDesc {
                 mag_filter: SamplerFilter::Linear,
                 min_filter: SamplerFilter::Linear,

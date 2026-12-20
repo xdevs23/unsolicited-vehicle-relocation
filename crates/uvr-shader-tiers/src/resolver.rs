@@ -309,6 +309,8 @@ impl Tier1PipelineResolver {
                             metadata: PipelineMetadata {
                                 descriptor_slot_count: pipeline.descriptor_slot_count,
                                 sampler_slot_count: pipeline.sampler_slot_count,
+                                table_slot_limits: pipeline.table_slot_limits,
+                                sampler_table_slot_limits: pipeline.sampler_table_slot_limits,
                                 inline_samplers: pipeline.inline_samplers,
                                 uses_sampler_heap: pipeline.uses_sampler_heap,
                                 compute_workgroup_size: pipeline.compute_workgroup_size,
@@ -406,6 +408,17 @@ impl PipelineResolver for Tier1PipelineResolver {
 
     fn pipeline_sampler_slot_count(&self, handle: PipelineHandle) -> Option<u32> {
         self.pipeline_meta(handle, |meta| meta.sampler_slot_count)
+    }
+
+    fn pipeline_table_slot_limits(&self, handle: PipelineHandle) -> Option<Vec<(u32, u32)>> {
+        self.pipeline_meta(handle, |meta| meta.table_slot_limits.clone())
+    }
+
+    fn pipeline_sampler_table_slot_limits(
+        &self,
+        handle: PipelineHandle,
+    ) -> Option<Vec<(u32, u32)>> {
+        self.pipeline_meta(handle, |meta| meta.sampler_table_slot_limits.clone())
     }
 
     fn pipeline_inline_samplers(

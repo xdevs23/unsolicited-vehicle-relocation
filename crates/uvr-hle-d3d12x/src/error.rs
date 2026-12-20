@@ -30,7 +30,7 @@ pub enum RootSigErrorKind {
     InvalidParameterType { param_type: u32 },
     InvalidRangeType { range_type: u32 },
     MixedDescriptorTableRangeTypes,
-    DuplicateUnboundedDescriptorTable,
+    TooManyParameters { count: usize, max: u32 },
     SizeOverflow,
 }
 
@@ -59,8 +59,11 @@ impl fmt::Display for RootSigErrorKind {
             Self::MixedDescriptorTableRangeTypes => {
                 f.write_str("descriptor table mixes sampler and CBV/SRV/UAV descriptor range types")
             }
-            Self::DuplicateUnboundedDescriptorTable => {
-                f.write_str("root signature declares multiple unbounded descriptor tables in the same namespace")
+            Self::TooManyParameters { count, max } => {
+                write!(
+                    f,
+                    "root signature has {count} parameters, exceeding limit {max}"
+                )
             }
             Self::SizeOverflow => f.write_str("root signature byte size overflow"),
         }

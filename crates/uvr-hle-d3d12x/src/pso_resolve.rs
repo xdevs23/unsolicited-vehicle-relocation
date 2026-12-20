@@ -203,6 +203,8 @@ struct ResolvedPipelineEntry {
     handle: PipelineHandle,
     descriptor_slots: Option<u32>,
     sampler_slots: Option<u32>,
+    table_slot_limits: Option<Vec<(u32, u32)>>,
+    sampler_table_slot_limits: Option<Vec<(u32, u32)>>,
     inline_samplers: Option<Vec<InlineSamplerBinding>>,
     uses_sampler_heap: bool,
     workgroup_size: Option<[u32; 3]>,
@@ -309,6 +311,9 @@ fn apply_resolved_outcomes(
                 }
                 let descriptor_slots = resolver.pipeline_descriptor_slot_count(outcome.handle);
                 let sampler_slots = resolver.pipeline_sampler_slot_count(outcome.handle);
+                let table_slot_limits = resolver.pipeline_table_slot_limits(outcome.handle);
+                let sampler_table_slot_limits =
+                    resolver.pipeline_sampler_table_slot_limits(outcome.handle);
                 let inline_samplers = resolver.pipeline_inline_samplers(outcome.handle);
                 let uses_sampler_heap = resolver.pipeline_uses_sampler_heap(outcome.handle);
                 let workgroup_size = resolver.compute_workgroup_size(outcome.handle);
@@ -317,6 +322,8 @@ fn apply_resolved_outcomes(
                     handle: outcome.handle,
                     descriptor_slots,
                     sampler_slots,
+                    table_slot_limits,
+                    sampler_table_slot_limits,
                     inline_samplers,
                     uses_sampler_heap,
                     workgroup_size,
@@ -351,6 +358,14 @@ fn apply_resolved_outcomes(
             if let Some(sampler_slots) = entry.sampler_slots {
                 dev.pipeline_sampler_slots
                     .extend([(entry.handle, sampler_slots)]);
+            }
+            if let Some(table_slot_limits) = entry.table_slot_limits {
+                dev.pipeline_table_slot_limits
+                    .extend([(entry.handle, table_slot_limits)]);
+            }
+            if let Some(sampler_table_slot_limits) = entry.sampler_table_slot_limits {
+                dev.pipeline_sampler_table_slot_limits
+                    .extend([(entry.handle, sampler_table_slot_limits)]);
             }
             if let Some(inline_samplers) = entry.inline_samplers
                 && !inline_samplers.is_empty()

@@ -1,8 +1,11 @@
 // SPDX-License-Identifier: MIT
 
+use std::collections::BTreeSet;
+
 use uvr_shader_core::{
-    DecodedContainer, IsaLifterSlot, RegisterContract, ShaderStage, SpirvEmitterSlot,
-    UserSgprContent, UserSgprLayout, UserSgprSlot, WaveSize,
+    DESCRIPTOR_BINDING_PARAM_STRIDE, DecodedContainer, IsaLifterSlot, RegisterContract,
+    RootArgumentKind, RootArgumentLayout, ShaderStage, SpirvEmitterSlot, UserSgprContent,
+    UserSgprLayout, UserSgprSlot, WaveSize,
 };
 
 use crate::tests_spirv_support::{
@@ -21,7 +24,12 @@ fn mimg_op(op: u8, dmask: u8, dim: u8, vdata: u8, vaddr: u8, srsrc: u8) -> [u32;
     [w0, w1]
 }
 
-fn emit_and_validate(words: &[u32], user_sgpr_count: u8, user_sgpr_layout: UserSgprLayout) {
+fn emit_and_validate(
+    words: &[u32],
+    user_sgpr_count: u8,
+    user_sgpr_layout: UserSgprLayout,
+    root_layout: Option<&RootArgumentLayout>,
+) -> BTreeSet<u32> {
     let store = uvr_shader_registry::build_store();
     let Ok(lifter) = store.one::<IsaLifterSlot>() else {
         panic!("lifter must be registered");
@@ -47,13 +55,14 @@ fn emit_and_validate(words: &[u32], user_sgpr_count: u8, user_sgpr_layout: UserS
         user_sgpr_layout,
         content_digest: [0x55; 32],
     };
-    let Ok(module) = lifter.lift(&container, None) else {
+    let Ok(module) = lifter.lift(&container, root_layout) else {
         panic!("multi-candidate shader must lift");
     };
     let Ok(spv) = emitter.emit(&module, &default_target()) else {
         panic!("multi-candidate shader must emit SPIR-V");
     };
     validate_spirv(&spv.words);
+    module.bindings.iter().map(|b| b.binding).collect()
 }
 
 #[test]
@@ -78,7 +87,17 @@ fn validates_if_else_image_store_and_three_way_image_load_multi_table_dispatch_s
     if_else_store.extend_from_slice(&smem_soff(0x03, 0, 28, SMEM_SOFFSET_NULL, 0x60));
     if_else_store.extend_from_slice(&mimg_op(0x08, 0xF, 1, 0, 0, 0));
     if_else_store.push(sopp(SOPP_OP_ENDPGM, 0));
-    emit_and_validate(&if_else_store, 30, layout.clone());
+    let minimal_rs = RootArgumentLayout::new(vec![RootArgumentKind::DescriptorTable {
+        num_descriptors: Some(1),
+        is_sampler: false,
+    }]);
+    assert_eq!(
+        emit_and_validate(&if_else_store, 30, layout.clone(), Some(&minimal_rs)),
+        BTreeSet::from([
+            2 * DESCRIPTOR_BINDING_PARAM_STRIDE,
+            3 * DESCRIPTOR_BINDING_PARAM_STRIDE,
+        ])
+    );
 
     let mut three_way_load = vec![
         sop1(SOP1_OP_MOV_B32, 29, 0x80),
@@ -94,5 +113,12 @@ fn validates_if_else_image_store_and_three_way_image_load_multi_table_dispatch_s
     three_way_load.extend_from_slice(&mimg_op(0x00, 0xF, 1, 0, 0, 0));
     three_way_load.extend_from_slice(&exp_mrt(0, [0, 1, 2, 3], true));
     three_way_load.push(sopp(SOPP_OP_ENDPGM, 0));
-    emit_and_validate(&three_way_load, 30, layout);
+    assert_eq!(
+        emit_and_validate(&three_way_load, 30, layout, None),
+        BTreeSet::from([
+            DESCRIPTOR_BINDING_PARAM_STRIDE,
+            2 * DESCRIPTOR_BINDING_PARAM_STRIDE,
+            3 * DESCRIPTOR_BINDING_PARAM_STRIDE,
+        ])
+    );
 }

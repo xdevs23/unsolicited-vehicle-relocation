@@ -4,13 +4,13 @@ use std::num::NonZeroU64;
 
 use uvr_bridge_abi::ComInterfaceId;
 use uvr_gfx_core::{
-    DescriptorResourceRef, PipelineHandle, RootArgumentKind, RootArgumentLayout,
-    SamplerAddressMode, SamplerDesc, SamplerFilter,
+    DESCRIPTOR_BINDING_PARAM_STRIDE, DescriptorResourceRef, PipelineHandle, RootArgumentKind,
+    RootArgumentLayout, SamplerAddressMode, SamplerDesc, SamplerFilter,
 };
 use uvr_runtime_core::{ComDispatcher, CreatedComObject};
 
 use super::table_binding_tests::{
-    buf_write, create_rs_from_model, create_valid_rs, make_sampler_desc, range, submitted_binds,
+    buf_write, create_valid_rs, make_sampler_desc, range, submitted_binds,
 };
 use super::{buf, create_cbv, create_exec_objects, heap, setup_mock, tex};
 use crate::abi::{
@@ -19,7 +19,6 @@ use crate::abi::{
     D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER, D3D12_HEAP_TYPE_UPLOAD,
     D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12StaticSamplerDescRaw, descriptor_increment_size,
 };
-use crate::error::{HRESULT_E_INVALIDARG, RootSigErrorKind};
 use crate::pso_abi::D3D12GraphicsPipelineStateDescRaw;
 use crate::rootsig::{
     RootParameterKind, RootParameterModel, RootSignatureModel, RootSignatureVersion,
@@ -119,7 +118,11 @@ fn static_samplers_and_sampler_tables_do_not_collide_in_set_2() {
         bindings,
         vec![
             (3, SamplerFilter::Linear, SamplerAddressMode::Repeat),
-            (4, SamplerFilter::Linear, SamplerAddressMode::Repeat),
+            (
+                3 + DESCRIPTOR_BINDING_PARAM_STRIDE,
+                SamplerFilter::Linear,
+                SamplerAddressMode::Repeat
+            ),
             (2, SamplerFilter::Nearest, SamplerAddressMode::ClampToEdge),
         ]
     );
@@ -132,7 +135,7 @@ fn static_samplers_and_sampler_tables_do_not_collide_in_set_2() {
 }
 
 #[test]
-fn create_root_signature_rejects_duplicate_unbounded_tables_per_namespace() {
+fn multiple_unbounded_tables_per_namespace_succeed_without_collision() {
     let dup_res = RootSignatureModel {
         version: RootSignatureVersion::V1_1,
         parameters: vec![
@@ -148,9 +151,18 @@ fn create_root_signature_rejects_duplicate_unbounded_tables_per_namespace() {
         static_samplers: Vec::new(),
         flags: 0,
     };
+    let Ok(res_layout) = dup_res.to_root_argument_layout() else {
+        panic!("multiple unbounded resource tables must succeed");
+    };
+    assert_eq!(res_layout.table_binding(0, 0), Some(0));
+    assert_eq!(res_layout.table_binding(1, 0), Some(1));
     assert_eq!(
-        dup_res.to_root_argument_layout(),
-        Err(RootSigErrorKind::DuplicateUnboundedDescriptorTable)
+        res_layout.table_binding(0, 5),
+        Some(5 * DESCRIPTOR_BINDING_PARAM_STRIDE)
+    );
+    assert_eq!(
+        res_layout.table_binding(1, 5),
+        Some(5 * DESCRIPTOR_BINDING_PARAM_STRIDE + 1)
     );
 
     let dup_samp = RootSignatureModel {
@@ -176,47 +188,26 @@ fn create_root_signature_rejects_duplicate_unbounded_tables_per_namespace() {
         static_samplers: Vec::new(),
         flags: 0,
     };
+    let Ok(samp_layout) = dup_samp.to_root_argument_layout() else {
+        panic!("multiple unbounded sampler tables must succeed");
+    };
+    assert_eq!(samp_layout.table_binding(0, 0), Some(0));
+    assert_eq!(samp_layout.table_binding(1, 0), Some(1));
     assert_eq!(
-        dup_samp.to_root_argument_layout(),
-        Err(RootSigErrorKind::DuplicateUnboundedDescriptorTable)
+        samp_layout.table_binding(1, 2),
+        Some(2 * DESCRIPTOR_BINDING_PARAM_STRIDE + 1)
     );
 
-    let one_each = RootSignatureModel {
-        version: RootSignatureVersion::V1_1,
-        parameters: vec![
-            RootParameterModel {
-                shader_visibility: 0,
-                kind: RootParameterKind::DescriptorTable(vec![range(0, u32::MAX, 0)]),
-            },
-            RootParameterModel {
-                shader_visibility: 0,
-                kind: RootParameterKind::DescriptorTable(vec![range(
-                    D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER,
-                    u32::MAX,
-                    0,
-                )]),
-            },
-        ],
-        static_samplers: Vec::new(),
-        flags: 0,
-    };
-
     let (m, _mock, dev) = setup_mock();
-    let (hr_res, obj_res) = create_rs_from_model(&m, dev, &dup_res);
-    assert_eq!(hr_res, HRESULT_E_INVALIDARG);
-    assert!(obj_res.is_none());
-
-    let (hr_samp, obj_samp) = create_rs_from_model(&m, dev, &dup_samp);
-    assert_eq!(hr_samp, HRESULT_E_INVALIDARG);
-    assert!(obj_samp.is_none());
-
-    let valid_rs = create_valid_rs(&m, dev, &one_each);
-    m.release_com(valid_rs.iface_id, valid_rs.handle);
+    let rs_res = create_valid_rs(&m, dev, &dup_res);
+    let rs_samp = create_valid_rs(&m, dev, &dup_samp);
+    m.release_com(rs_samp.iface_id, rs_samp.handle);
+    m.release_com(rs_res.iface_id, rs_res.handle);
     m.release_com(dev.iface_id, dev.handle);
 }
 
 #[test]
-fn bounded_table_scan_is_clamped_to_resource_slot_limit_and_skips_unused_trailing_table() {
+fn table_slot_limits_allow_slots_beyond_declared_count_and_skip_unused_table() {
     let (m, mock, dev) = setup_mock();
     let rt = tex(&m, dev, 32, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
     let (rtv_heap, rtv_h, _) = heap(&m, dev, D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1, 0);
@@ -251,7 +242,7 @@ fn bounded_table_scan_is_clamped_to_resource_slot_limit_and_skips_unused_trailin
         parameters: vec![
             RootParameterModel {
                 shader_visibility: 0,
-                kind: RootParameterKind::DescriptorTable(vec![range(2, 4, 0)]),
+                kind: RootParameterKind::DescriptorTable(vec![range(2, 1, 0)]),
             },
             RootParameterModel {
                 shader_visibility: 0,
@@ -281,8 +272,8 @@ fn bounded_table_scan_is_clamped_to_resource_slot_limit_and_skips_unused_trailin
             panic!("missing device");
         };
         dev_state
-            .pipeline_descriptor_slots
-            .extend([(PipelineHandle::new(NonZeroU64::MIN), 2)]);
+            .pipeline_table_slot_limits
+            .extend([(PipelineHandle::new(NonZeroU64::MIN), vec![(0, 3)])]);
     }
 
     let cmd_p = make_proxy(ComInterfaceId::D3D12GraphicsCommandList, cmd.handle);
@@ -295,7 +286,8 @@ fn bounded_table_scan_is_clamped_to_resource_slot_limit_and_skips_unused_trailin
         binds[0].writes,
         vec![
             buf_write(&m, 0, bufs[0].handle, 256),
-            buf_write(&m, 1, bufs[1].handle, 256),
+            buf_write(&m, DESCRIPTOR_BINDING_PARAM_STRIDE, bufs[1].handle, 256),
+            buf_write(&m, 2 * DESCRIPTOR_BINDING_PARAM_STRIDE, bufs[2].handle, 256),
         ]
     );
 
@@ -436,9 +428,9 @@ fn pso_without_root_signature_uses_embedded_rts0_consistently_with_runtime() {
         binds[0].writes,
         vec![
             buf_write(&m, 0, bufs[0].handle, 256),
-            buf_write(&m, 1, bufs[1].handle, 256),
-            buf_write(&m, 2, bufs[2].handle, 256),
-            buf_write(&m, 3, bufs[3].handle, 256),
+            buf_write(&m, DESCRIPTOR_BINDING_PARAM_STRIDE, bufs[1].handle, 256),
+            buf_write(&m, 1, bufs[2].handle, 256),
+            buf_write(&m, DESCRIPTOR_BINDING_PARAM_STRIDE + 1, bufs[3].handle, 256),
         ]
     );
 

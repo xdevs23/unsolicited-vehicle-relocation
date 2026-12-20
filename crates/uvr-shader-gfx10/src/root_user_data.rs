@@ -148,6 +148,22 @@ fn record_synthesized_param(
     Ok(())
 }
 
+pub fn find_legacy_resource_table_param(
+    container: &DecodedContainer,
+    root_layout: Option<&RootArgumentLayout>,
+) -> Option<u32> {
+    if !container.user_sgpr_layout.slots.is_empty()
+        || !container.user_sgpr_layout.spilled_slots.is_empty()
+    {
+        return None;
+    }
+    let layout = root_layout?;
+    (0..layout.parameters().len()).find_map(|idx| {
+        let param = u32::try_from(idx).ok()?;
+        (layout.table_is_sampler(param) == Some(false)).then_some(param)
+    })
+}
+
 pub fn resolve_effective_root_layout(
     container: &DecodedContainer,
     program: &DecodedProgram,

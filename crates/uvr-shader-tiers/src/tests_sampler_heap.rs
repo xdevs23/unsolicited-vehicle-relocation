@@ -3,7 +3,8 @@
 use std::collections::BTreeMap;
 
 use uvr_gfx_core::{
-    CompiledShaderStage, ContentDigest, D3D12_MAX_SHADER_VISIBLE_SAMPLER_HEAP_SIZE,
+    CompiledShaderStage, ContentDigest, D3D12_MAX_ROOT_COST,
+    D3D12_MAX_SHADER_VISIBLE_SAMPLER_HEAP_SIZE, DESCRIPTOR_BINDING_PARAM_STRIDE,
     DescriptorBindingKind, DescriptorBindingShape, DescriptorBindingSpec, PipelineKind,
     PipelineLayoutDesc, PipelineResolver, PipelineResolverConfig, PipelineStageMask, PipelineTier,
     RootArgumentKind, RootArgumentLayout, SAMPLER_HEAP_BINDING, SAMPLER_HEAP_DESCRIPTOR_SET,
@@ -338,5 +339,146 @@ fn stage_cache_key_distinguishes_descriptor_table_size_and_heap_class() {
     assert_ne!(
         emitted_stage_cache_key(ShaderStage::Fragment, digest, Some(&constants_only), &[]),
         emitted_stage_cache_key(ShaderStage::Fragment, digest, None, &[])
+    );
+}
+
+struct InterleavedBindingDecoder;
+
+impl ContainerDecoder for InterleavedBindingDecoder {
+    fn format_name(&self) -> &'static str {
+        "interleaved_binding"
+    }
+
+    fn decode(&self, raw: &[u8]) -> Result<DecodedContainer, ShaderError> {
+        let inline_desc = uvr_shader_core::SamplerDesc {
+            mag_filter: uvr_shader_core::SamplerFilter::Linear,
+            min_filter: uvr_shader_core::SamplerFilter::Linear,
+            mipmap_mode: uvr_shader_core::SamplerFilter::Nearest,
+            address_u: uvr_shader_core::SamplerAddressMode::ClampToEdge,
+            address_v: uvr_shader_core::SamplerAddressMode::ClampToEdge,
+            address_w: uvr_shader_core::SamplerAddressMode::ClampToEdge,
+            mip_lod_bias_bits: 0,
+            anisotropy_enable: false,
+            max_anisotropy: 1,
+            compare_op: None,
+            min_lod_bits: 0,
+            max_lod_bits: 0,
+            border_color: uvr_shader_core::SamplerBorderColor::TransparentBlack,
+        };
+        let bindings = vec![
+            ResourceBinding::new(
+                0,
+                2 * DESCRIPTOR_BINDING_PARAM_STRIDE,
+                ResourceKind::UniformBuffer,
+                BindingCount::Fixed(1),
+            ),
+            ResourceBinding::new(
+                0,
+                D3D12_MAX_ROOT_COST + 6,
+                ResourceKind::StorageBuffer,
+                BindingCount::Fixed(1),
+            ),
+            ResourceBinding::new(
+                1,
+                5 * DESCRIPTOR_BINDING_PARAM_STRIDE + 1,
+                ResourceKind::SampledTexture,
+                BindingCount::Fixed(1),
+            ),
+            ResourceBinding::new(2, 2, ResourceKind::Sampler, BindingCount::Fixed(1)),
+            ResourceBinding::new(
+                2,
+                6 + 3 * DESCRIPTOR_BINDING_PARAM_STRIDE + 4,
+                ResourceKind::Sampler,
+                BindingCount::Fixed(1),
+            ),
+            ResourceBinding::new(
+                2,
+                99,
+                ResourceKind::InlineSampler(inline_desc),
+                BindingCount::Fixed(1),
+            ),
+        ];
+        Ok(DecodedContainer {
+            stage: ShaderStage::Compute,
+            hw_stage: ShaderStage::Compute,
+            bytecode: raw.to_vec(),
+            bindings,
+            register_contract: RegisterContract {
+                user_sgpr_count: 4,
+                input_vgpr_count: 1,
+                wave_size: WaveSize::Wave32,
+                workgroup_size: [64, 1, 1],
+                workgroup_id_enables: [false; 3],
+                interpolants: Vec::new(),
+                vertex_inputs: Vec::new(),
+                fragment_attr_locations: Vec::new(),
+            },
+            user_sgpr_layout: UserSgprLayout::default(),
+            content_digest: *blake3::hash(raw).as_bytes(),
+        })
+    }
+}
+
+#[test]
+fn pipeline_table_slot_limits_decode_interleaved_bindings_and_skip_static_and_inline_samplers() {
+    let mut store = LayerStore::new();
+    register(&mut store);
+    let Ok(compiler) = store.one::<PipelineCompilerSlot>() else {
+        panic!("expected compiler");
+    };
+    let (mut tools, _) = build_tools();
+    tools.decoders = vec![Box::new(InterleavedBindingDecoder)];
+    let factory = compiler.build_resolver_factory(tools);
+    let (device, _) = MockDevice::new(false);
+    let Ok(resolver) = factory.create_resolver(device, &tier2_test_config()) else {
+        panic!("resolver must build");
+    };
+
+    let cs_bytes = [7u8, 0x07];
+    let cs_digest = ContentDigest::from_bytes(*blake3::hash(&cs_bytes).as_bytes());
+    let mut cs_desc = make_graphics_desc(40, false, cs_digest, cs_digest);
+    cs_desc.kind = PipelineKind::Compute;
+    cs_desc.stages = PipelineStageMask::COMPUTE;
+    cs_desc.stage_digests = vec![(ShaderStage::Compute, cs_digest)];
+    cs_desc.root_argument_layout = Some(
+        RootArgumentLayout::new(vec![
+            RootArgumentKind::DescriptorTable {
+                num_descriptors: Some(1),
+                is_sampler: false,
+            },
+            RootArgumentKind::DescriptorTable {
+                num_descriptors: Some(1),
+                is_sampler: false,
+            },
+            RootArgumentKind::RootCbv,
+            RootArgumentKind::RootSrv,
+            RootArgumentKind::DescriptorTable {
+                num_descriptors: Some(1),
+                is_sampler: true,
+            },
+        ])
+        .with_static_sampler_slot_end(6),
+    );
+    let Ok(pipeline) = resolver.resolve_compute(
+        &cs_desc,
+        StageBytecodeRef {
+            stage: ShaderStage::Compute,
+            digest: cs_digest,
+            bytes: &cs_bytes,
+        },
+    ) else {
+        panic!("compute resolve failed");
+    };
+    assert_eq!(
+        resolver.pipeline_table_slot_limits(pipeline.handle),
+        Some(vec![(0, 3), (1, 6)])
+    );
+    assert_eq!(
+        resolver.pipeline_sampler_table_slot_limits(pipeline.handle),
+        Some(vec![(4, 4)])
+    );
+    assert_eq!(
+        resolver.pipeline_sampler_slot_count(pipeline.handle),
+        Some(3)
     );
 }

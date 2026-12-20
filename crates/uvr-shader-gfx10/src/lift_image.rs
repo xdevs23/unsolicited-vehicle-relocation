@@ -267,7 +267,7 @@ pub fn lift_mimg(
                     uniformity: IndexUniformity::NonUniform,
                 })
             } else {
-                SamplerChoices::Table(ctx.resolve_descriptor_slots(pc, args.ssamp, 4)?)
+                SamplerChoices::Table(ctx.resolve_sampler_slots(pc, args.ssamp)?)
             };
             lift_mimg_sample_or_gather(ctx, cur_block, args, &texture_bindings, &sampler, dim, pc)?;
         }

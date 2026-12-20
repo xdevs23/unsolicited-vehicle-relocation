@@ -256,6 +256,17 @@ impl PipelineResolver for RecordingResolver {
         None
     }
 
+    fn pipeline_table_slot_limits(&self, _handle: PipelineHandle) -> Option<Vec<(u32, u32)>> {
+        None
+    }
+
+    fn pipeline_sampler_table_slot_limits(
+        &self,
+        _handle: PipelineHandle,
+    ) -> Option<Vec<(u32, u32)>> {
+        None
+    }
+
     fn pipeline_inline_samplers(
         &self,
         _handle: PipelineHandle,

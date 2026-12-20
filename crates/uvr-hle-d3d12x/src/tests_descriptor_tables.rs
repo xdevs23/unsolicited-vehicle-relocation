@@ -4,8 +4,9 @@ use std::sync::{Arc, Mutex};
 
 use uvr_bridge_abi::ComInterfaceId;
 use uvr_gfx_core::{
-    BindDescriptorsOp, BufferHandle, DescriptorBindingWrite, DescriptorResourceRef, RecordedGpuOp,
-    RootArgumentKind, RootArgumentLayout, SamplerAddressMode, SamplerDesc, SamplerFilter,
+    BindDescriptorsOp, BufferHandle, DESCRIPTOR_BINDING_PARAM_STRIDE, DescriptorBindingWrite,
+    DescriptorResourceRef, RecordedGpuOp, RootArgumentKind, RootArgumentLayout, SamplerAddressMode,
+    SamplerDesc, SamplerFilter,
 };
 use uvr_runtime_core::{ComDispatcher, CreatedComObject};
 
@@ -281,13 +282,13 @@ fn multi_table_and_root_cbv_bind_to_disjoint_offsets_without_table_overrun() {
     let binds = submitted_binds(&mock);
     assert_eq!(binds.len(), 1);
     let expected = vec![
-        buf_write(&m, 6, bufs[8].handle, 512),
+        buf_write(&m, 2, bufs[8].handle, 512),
         buf_write(&m, 0, bufs[0].handle, 256),
-        buf_write(&m, 1, bufs[1].handle, 256),
-        buf_write(&m, 2, bufs[2].handle, 256),
-        buf_write(&m, 3, bufs[3].handle, 256),
-        buf_write(&m, 4, bufs[4].handle, 256),
-        buf_write(&m, 5, bufs[5].handle, 256),
+        buf_write(&m, DESCRIPTOR_BINDING_PARAM_STRIDE, bufs[1].handle, 256),
+        buf_write(&m, 2 * DESCRIPTOR_BINDING_PARAM_STRIDE, bufs[2].handle, 256),
+        buf_write(&m, 3 * DESCRIPTOR_BINDING_PARAM_STRIDE, bufs[3].handle, 256),
+        buf_write(&m, 1, bufs[4].handle, 256),
+        buf_write(&m, DESCRIPTOR_BINDING_PARAM_STRIDE + 1, bufs[5].handle, 256),
     ];
     assert_eq!(binds[0].writes, expected);
 
@@ -431,7 +432,7 @@ fn sampler_tables_and_resource_tables_use_independent_binding_namespaces() {
         binds[0].writes,
         vec![
             buf_write(&m, 0, cb.handle, 256),
-            sampler_write(0, SamplerFilter::Nearest, SamplerAddressMode::ClampToEdge),
+            sampler_write(1, SamplerFilter::Nearest, SamplerAddressMode::ClampToEdge),
             sampler_write(2, SamplerFilter::Linear, SamplerAddressMode::Repeat),
         ]
     );
@@ -441,4 +442,47 @@ fn sampler_tables_and_resource_tables_use_independent_binding_namespaces() {
     ] {
         m.release_com(obj.iface_id, obj.handle);
     }
+}
+
+#[test]
+fn write_collector_deduplicates_sparse_high_bindings_without_shift_overflow() {
+    use std::num::NonZeroU64;
+
+    use crate::queue_ops_descriptors::WriteCollector;
+
+    let mut collector = WriteCollector::with_capacity(4);
+    let buf_res = DescriptorResourceRef::Buffer {
+        buffer: BufferHandle::new(NonZeroU64::MIN),
+        offset: 0,
+        range: 256,
+    };
+    let samp_res = sampler_write(0, SamplerFilter::Linear, SamplerAddressMode::Repeat).resource;
+
+    collector.push(0, 0, buf_res);
+    collector.push(0, 0, buf_res);
+    collector.push(0, 64, buf_res);
+    collector.push(0, 128, buf_res);
+    collector.push(0, 128, buf_res);
+    collector.push(1, 11_840, buf_res);
+    collector.push(1, 11_840, buf_res);
+    collector.push(2, 134, samp_res);
+    collector.push(4, 0, samp_res);
+    collector.push(4, 0, samp_res);
+
+    assert!(collector.contains(0, 0));
+    assert!(collector.contains(0, 64));
+    assert!(collector.contains(0, 128));
+    assert!(collector.contains(1, 11_840));
+    assert!(collector.contains(2, 134));
+    assert!(collector.contains(4, 0));
+    assert!(!collector.contains(0, 63));
+    assert!(!collector.contains(0, 192));
+    assert_eq!(
+        collector
+            .writes
+            .iter()
+            .map(|w| (w.set, w.binding))
+            .collect::<Vec<_>>(),
+        vec![(0, 0), (0, 64), (0, 128), (1, 11_840), (2, 134), (4, 0)]
+    );
 }

@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: MIT
 
 pub use uvr_gfx_core::{
+    D3D12_MAX_ROOT_COST, DESCRIPTOR_BINDING_PARAM_STRIDE, RESOURCE_HEAP_FALLBACK_LANES,
     RootArgumentKind, RootArgumentLayout, SAMPLER_HEAP_BINDING, SAMPLER_HEAP_DESCRIPTOR_SET,
+    decode_resource_binding, resource_heap_fallback_binding,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

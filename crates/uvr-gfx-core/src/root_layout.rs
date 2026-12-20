@@ -5,6 +5,26 @@ use crate::pipeline::PipelineStageMask;
 pub const SAMPLER_HEAP_DESCRIPTOR_SET: u32 = 4;
 pub const SAMPLER_HEAP_BINDING: u32 = 0;
 pub const D3D12_MAX_SHADER_VISIBLE_SAMPLER_HEAP_SIZE: u32 = 2048;
+pub const D3D12_MAX_ROOT_COST: u32 = 64;
+pub const RESOURCE_HEAP_FALLBACK_LANES: u32 = 27;
+pub const DESCRIPTOR_BINDING_PARAM_STRIDE: u32 = D3D12_MAX_ROOT_COST + RESOURCE_HEAP_FALLBACK_LANES;
+
+#[must_use]
+pub const fn resource_heap_fallback_binding(sgpr_quad: u32) -> Option<u32> {
+    if sgpr_quad >= RESOURCE_HEAP_FALLBACK_LANES {
+        return None;
+    }
+    Some(D3D12_MAX_ROOT_COST + sgpr_quad)
+}
+
+#[must_use]
+pub const fn decode_resource_binding(binding: u32) -> Option<(u32, u32)> {
+    let lane = binding % DESCRIPTOR_BINDING_PARAM_STRIDE;
+    if lane >= D3D12_MAX_ROOT_COST {
+        return None;
+    }
+    Some((lane, binding / DESCRIPTOR_BINDING_PARAM_STRIDE))
+}
 
 #[must_use]
 pub const fn sampler_heap_stage_mask(mesh_shaders: bool) -> PipelineStageMask {
@@ -110,100 +130,31 @@ impl RootArgumentLayout {
             })
     }
 
-    fn resolve_namespace_base(&self, target_idx: usize, is_sampler: bool) -> Option<u32> {
-        let mut cursor = if is_sampler {
-            self.static_sampler_slot_end
-        } else {
-            0
-        };
-        let mut target_base: Option<u32> = None;
-        let mut unbounded_idx: Option<usize> = None;
-        for (idx, &kind) in self.parameters.iter().enumerate() {
-            match kind {
-                RootArgumentKind::DescriptorTable {
-                    num_descriptors: Some(count),
-                    is_sampler: table_is_sampler,
-                } if table_is_sampler == is_sampler => {
-                    if idx == target_idx {
-                        target_base = Some(cursor);
-                    }
-                    cursor = cursor.checked_add(count)?;
-                }
-                RootArgumentKind::DescriptorTable {
-                    num_descriptors: None,
-                    is_sampler: table_is_sampler,
-                } if table_is_sampler == is_sampler => {
-                    if unbounded_idx.is_some() {
-                        return None;
-                    }
-                    unbounded_idx = Some(idx);
-                }
-                RootArgumentKind::RootCbv
-                | RootArgumentKind::RootSrv
-                | RootArgumentKind::RootUav
-                    if !is_sampler =>
-                {
-                    if idx == target_idx {
-                        target_base = Some(cursor);
-                    }
-                    cursor = cursor.checked_add(1)?;
-                }
-                _ => {}
-            }
-        }
-        if let Some(base) = target_base {
-            Some(base)
-        } else if unbounded_idx == Some(target_idx) {
-            Some(cursor)
-        } else {
-            None
-        }
-    }
-
     #[must_use]
-    pub fn table_base_binding(&self, parameter: u32) -> Option<u32> {
+    pub fn table_binding(&self, parameter: u32, slot: u32) -> Option<u32> {
+        if parameter >= D3D12_MAX_ROOT_COST {
+            return None;
+        }
         let idx = usize::try_from(parameter).ok()?;
         let RootArgumentKind::DescriptorTable { is_sampler, .. } = *self.parameters.get(idx)?
         else {
             return None;
         };
-        self.resolve_namespace_base(idx, is_sampler)
-    }
-
-    #[must_use]
-    pub fn has_unbounded_resource_table(&self) -> bool {
-        self.parameters.iter().any(|&kind| {
-            matches!(
-                kind,
-                RootArgumentKind::DescriptorTable {
-                    num_descriptors: None,
-                    is_sampler: false,
-                }
-            )
-        })
-    }
-
-    #[must_use]
-    pub fn table_binding(&self, parameter: u32, slot: u32) -> Option<u32> {
-        let idx = usize::try_from(parameter).ok()?;
-        let RootArgumentKind::DescriptorTable {
-            num_descriptors,
-            is_sampler,
-        } = *self.parameters.get(idx)?
-        else {
-            return None;
-        };
-        if let Some(count) = num_descriptors
-            && slot >= count
-        {
-            return None;
+        let encoded = slot
+            .checked_mul(DESCRIPTOR_BINDING_PARAM_STRIDE)?
+            .checked_add(parameter)?;
+        if is_sampler {
+            self.static_sampler_slot_end.checked_add(encoded)
+        } else {
+            Some(encoded)
         }
-        let base = self.resolve_namespace_base(idx, is_sampler)?;
-        base.checked_add(slot)
     }
 
     #[must_use]
     pub fn table_is_sampler(&self, parameter: u32) -> Option<bool> {
+        if parameter >= D3D12_MAX_ROOT_COST {
+            return None;
+        }
         let idx = usize::try_from(parameter).ok()?;
         match *self.parameters.get(idx)? {
             RootArgumentKind::DescriptorTable { is_sampler, .. } => Some(is_sampler),
@@ -213,6 +164,9 @@ impl RootArgumentLayout {
 
     #[must_use]
     pub fn table_slot_count(&self, parameter: u32) -> Option<Option<u32>> {
+        if parameter >= D3D12_MAX_ROOT_COST {
+            return None;
+        }
         let idx = usize::try_from(parameter).ok()?;
         match *self.parameters.get(idx)? {
             RootArgumentKind::DescriptorTable {
@@ -224,36 +178,37 @@ impl RootArgumentLayout {
 
     #[must_use]
     pub fn root_descriptor_binding(&self, parameter: u32) -> Option<u32> {
+        if parameter >= D3D12_MAX_ROOT_COST {
+            return None;
+        }
         let idx = usize::try_from(parameter).ok()?;
         match *self.parameters.get(idx)? {
             RootArgumentKind::RootCbv | RootArgumentKind::RootSrv | RootArgumentKind::RootUav => {
-                self.resolve_namespace_base(idx, false)
+                Some(parameter)
             }
             _ => None,
         }
     }
 
     #[must_use]
-    pub fn total_bounded_resource_bindings(&self) -> Option<u32> {
-        self.parameters
-            .iter()
-            .try_fold(0u32, |acc, kind| match *kind {
-                RootArgumentKind::DescriptorTable {
-                    num_descriptors: Some(count),
-                    is_sampler: false,
-                } => acc.checked_add(count),
-                RootArgumentKind::RootCbv
-                | RootArgumentKind::RootSrv
-                | RootArgumentKind::RootUav => acc.checked_add(1),
-                _ => Some(acc),
-            })
+    pub const fn decode_sampler_binding(&self, binding: u32) -> Option<(u32, u32)> {
+        match binding.checked_sub(self.static_sampler_slot_end) {
+            Some(encoded) => decode_resource_binding(encoded),
+            None => None,
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{RootArgumentKind, RootArgumentLayout, sampler_heap_stage_mask};
+    use super::{
+        D3D12_MAX_ROOT_COST, DESCRIPTOR_BINDING_PARAM_STRIDE, RESOURCE_HEAP_FALLBACK_LANES,
+        RootArgumentKind, RootArgumentLayout, decode_resource_binding,
+        resource_heap_fallback_binding, sampler_heap_stage_mask,
+    };
     use crate::pipeline::PipelineStageMask;
+
+    const STRIDE: u32 = DESCRIPTOR_BINDING_PARAM_STRIDE;
 
     #[test]
     fn sampler_heap_stage_mask_includes_task_and_mesh_only_when_enabled() {
@@ -329,10 +284,10 @@ mod tests {
     }
 
     #[test]
-    fn table_and_root_descriptor_bindings_are_disjoint_across_tables_and_namespaces() {
+    fn interleaved_table_and_root_descriptor_bindings_are_disjoint_and_invertible() {
         let layout = RootArgumentLayout::new(vec![
             RootArgumentKind::DescriptorTable {
-                num_descriptors: Some(197),
+                num_descriptors: Some(1),
                 is_sampler: false,
             },
             RootArgumentKind::DescriptorTable {
@@ -359,71 +314,48 @@ mod tests {
         assert_eq!(layout.table_is_sampler(2), Some(true));
         assert_eq!(layout.table_is_sampler(3), None);
         assert_eq!(layout.table_is_sampler(4), None);
-        assert_eq!(layout.table_slot_count(0), Some(Some(197)));
+        assert_eq!(layout.table_slot_count(0), Some(Some(1)));
         assert_eq!(layout.table_slot_count(1), Some(Some(6)));
         assert_eq!(layout.table_slot_count(4), None);
 
         assert_eq!(layout.table_binding(0, 0), Some(0));
-        assert_eq!(layout.table_binding(0, 86), Some(86));
-        assert_eq!(layout.table_binding(0, 196), Some(196));
-        assert_eq!(layout.table_binding(0, 197), None);
+        assert_eq!(layout.table_binding(0, 2), Some(2 * STRIDE));
+        assert_eq!(layout.table_binding(0, 86), Some(86 * STRIDE));
+        assert_eq!(decode_resource_binding(86 * STRIDE), Some((0, 86)));
 
-        assert_eq!(layout.table_binding(1, 0), Some(197));
-        assert_eq!(layout.table_binding(1, 5), Some(202));
-        assert_eq!(layout.table_binding(1, 6), None);
+        assert_eq!(layout.table_binding(1, 0), Some(1));
+        assert_eq!(layout.table_binding(1, 5), Some(5 * STRIDE + 1));
+        assert_eq!(decode_resource_binding(5 * STRIDE + 1), Some((1, 5)));
 
-        assert_eq!(layout.table_binding(2, 0), Some(0));
-        assert_eq!(layout.table_binding(2, 3), Some(3));
-        assert_eq!(layout.table_binding(2, 4), None);
-
-        assert_eq!(layout.table_binding(5, 0), Some(4));
-        assert_eq!(layout.table_binding(5, 1), Some(5));
-        assert_eq!(layout.table_binding(5, 2), None);
+        assert_eq!(layout.table_binding(2, 0), Some(2));
+        assert_eq!(layout.table_binding(2, 3), Some(3 * STRIDE + 2));
+        assert_eq!(layout.table_binding(5, 0), Some(5));
+        assert_eq!(layout.table_binding(5, 1), Some(STRIDE + 5));
 
         assert_eq!(layout.root_descriptor_binding(0), None);
         assert_eq!(layout.root_descriptor_binding(3), None);
-        assert_eq!(layout.root_descriptor_binding(4), Some(203));
-        assert_eq!(layout.root_descriptor_binding(6), Some(204));
-        assert_eq!(layout.root_descriptor_binding(7), Some(205));
-        assert_eq!(layout.total_bounded_resource_bindings(), Some(206));
+        assert_eq!(layout.root_descriptor_binding(4), Some(4));
+        assert_eq!(layout.root_descriptor_binding(6), Some(6));
+        assert_eq!(layout.root_descriptor_binding(7), Some(7));
+        assert_eq!(decode_resource_binding(4), Some((4, 0)));
+
+        assert_eq!(resource_heap_fallback_binding(0), Some(D3D12_MAX_ROOT_COST));
+        assert_eq!(
+            resource_heap_fallback_binding(RESOURCE_HEAP_FALLBACK_LANES - 1),
+            Some(STRIDE - 1)
+        );
+        assert_eq!(
+            resource_heap_fallback_binding(RESOURCE_HEAP_FALLBACK_LANES),
+            None
+        );
+        assert_eq!(decode_resource_binding(D3D12_MAX_ROOT_COST), None);
+        assert_eq!(decode_resource_binding(STRIDE - 1), None);
+        assert_eq!(decode_resource_binding(STRIDE + D3D12_MAX_ROOT_COST), None);
     }
 
     #[test]
-    fn unbounded_tables_follow_bounded_in_each_namespace_and_reject_duplicate_unbounded() {
-        let valid = RootArgumentLayout::new(vec![
-            RootArgumentKind::DescriptorTable {
-                num_descriptors: None,
-                is_sampler: false,
-            },
-            RootArgumentKind::DescriptorTable {
-                num_descriptors: Some(4),
-                is_sampler: false,
-            },
-            RootArgumentKind::DescriptorTable {
-                num_descriptors: None,
-                is_sampler: true,
-            },
-            RootArgumentKind::RootCbv,
-            RootArgumentKind::DescriptorTable {
-                num_descriptors: Some(3),
-                is_sampler: true,
-            },
-        ]);
-
-        assert_eq!(valid.table_slot_count(0), Some(None));
-        assert_eq!(valid.table_binding(1, 0), Some(0));
-        assert_eq!(valid.table_binding(1, 3), Some(3));
-        assert_eq!(valid.root_descriptor_binding(3), Some(4));
-        assert_eq!(valid.table_binding(0, 0), Some(5));
-        assert_eq!(valid.table_binding(0, 100), Some(105));
-        assert_eq!(valid.total_bounded_resource_bindings(), Some(5));
-
-        assert_eq!(valid.table_binding(4, 0), Some(0));
-        assert_eq!(valid.table_binding(4, 2), Some(2));
-        assert_eq!(valid.table_binding(2, 0), Some(3));
-        assert_eq!(valid.table_binding(2, 10), Some(13));
-
-        let dup_resource_unbounded = RootArgumentLayout::new(vec![
+    fn multiple_unbounded_tables_are_disjoint_and_root_cost_and_overflow_are_rejected() {
+        let multi_unbounded = RootArgumentLayout::new(vec![
             RootArgumentKind::DescriptorTable {
                 num_descriptors: None,
                 is_sampler: false,
@@ -432,16 +364,6 @@ mod tests {
                 num_descriptors: None,
                 is_sampler: false,
             },
-            RootArgumentKind::DescriptorTable {
-                num_descriptors: Some(2),
-                is_sampler: true,
-            },
-        ]);
-        assert_eq!(dup_resource_unbounded.table_binding(0, 0), None);
-        assert_eq!(dup_resource_unbounded.table_binding(1, 0), None);
-        assert_eq!(dup_resource_unbounded.table_binding(2, 1), Some(1));
-
-        let dup_sampler_unbounded = RootArgumentLayout::new(vec![
             RootArgumentKind::DescriptorTable {
                 num_descriptors: None,
                 is_sampler: true,
@@ -451,23 +373,51 @@ mod tests {
                 is_sampler: true,
             },
         ]);
-        assert_eq!(dup_sampler_unbounded.table_binding(0, 0), None);
-        assert_eq!(dup_sampler_unbounded.table_binding(1, 0), None);
 
-        let overflow = RootArgumentLayout::new(vec![
+        assert_eq!(multi_unbounded.table_binding(0, 0), Some(0));
+        assert_eq!(multi_unbounded.table_binding(1, 0), Some(1));
+        assert_eq!(multi_unbounded.table_binding(0, 100), Some(100 * STRIDE));
+        assert_eq!(
+            multi_unbounded.table_binding(1, 100),
+            Some(100 * STRIDE + 1)
+        );
+        assert_eq!(multi_unbounded.table_binding(2, 0), Some(2));
+        assert_eq!(multi_unbounded.table_binding(3, 0), Some(3));
+        assert_eq!(multi_unbounded.table_binding(2, 10), Some(10 * STRIDE + 2));
+        assert_eq!(multi_unbounded.table_binding(3, 10), Some(10 * STRIDE + 3));
+        assert_eq!(
+            multi_unbounded.table_binding(0, (u32::MAX / STRIDE) + 1),
+            None
+        );
+
+        let mut oversized = vec![
             RootArgumentKind::DescriptorTable {
-                num_descriptors: Some(u32::MAX),
+                num_descriptors: Some(1),
                 is_sampler: false,
-            },
-            RootArgumentKind::RootCbv,
-        ]);
-        assert_eq!(overflow.table_binding(0, 0), None);
-        assert_eq!(overflow.root_descriptor_binding(1), None);
-        assert_eq!(overflow.total_bounded_resource_bindings(), None);
+            };
+            usize::try_from(D3D12_MAX_ROOT_COST).unwrap_or(64)
+        ];
+        oversized.push(RootArgumentKind::DescriptorTable {
+            num_descriptors: Some(1),
+            is_sampler: false,
+        });
+        oversized.push(RootArgumentKind::RootCbv);
+        let oversized_layout = RootArgumentLayout::new(oversized);
+        assert_eq!(
+            oversized_layout.table_binding(D3D12_MAX_ROOT_COST - 1, 0),
+            Some(D3D12_MAX_ROOT_COST - 1)
+        );
+        assert_eq!(oversized_layout.table_binding(D3D12_MAX_ROOT_COST, 0), None);
+        assert_eq!(oversized_layout.table_is_sampler(D3D12_MAX_ROOT_COST), None);
+        assert_eq!(oversized_layout.table_slot_count(D3D12_MAX_ROOT_COST), None);
+        assert_eq!(
+            oversized_layout.root_descriptor_binding(D3D12_MAX_ROOT_COST + 1),
+            None
+        );
     }
 
     #[test]
-    fn static_sampler_slot_end_offsets_sampler_tables_without_affecting_resources() {
+    fn static_sampler_slot_end_offsets_sampler_tables_and_round_trips_decoding() {
         let layout = RootArgumentLayout::new(vec![
             RootArgumentKind::DescriptorTable {
                 num_descriptors: Some(4),
@@ -485,14 +435,27 @@ mod tests {
         .with_static_sampler_slot_end(6);
 
         assert_eq!(layout.static_sampler_slot_end(), 6);
-        assert_eq!(layout.table_base_binding(0), Some(0));
         assert_eq!(layout.table_binding(0, 0), Some(0));
-        assert_eq!(layout.table_base_binding(1), Some(6));
-        assert_eq!(layout.table_binding(1, 0), Some(6));
-        assert_eq!(layout.table_binding(1, 1), Some(7));
-        assert_eq!(layout.table_binding(1, 2), None);
-        assert_eq!(layout.table_base_binding(2), Some(8));
+        assert_eq!(layout.table_binding(0, 3), Some(3 * STRIDE));
+        assert_eq!(layout.table_binding(1, 0), Some(7));
+        assert_eq!(layout.table_binding(1, 1), Some(6 + STRIDE + 1));
+        assert_eq!(layout.table_binding(1, 2), Some(6 + 2 * STRIDE + 1));
         assert_eq!(layout.table_binding(2, 0), Some(8));
-        assert!(!layout.has_unbounded_resource_table());
+        assert_eq!(layout.decode_sampler_binding(5), None);
+        assert_eq!(layout.decode_sampler_binding(7), Some((1, 0)));
+        assert_eq!(
+            layout.decode_sampler_binding(6 + 2 * STRIDE + 1),
+            Some((1, 2))
+        );
+        assert_eq!(layout.decode_sampler_binding(8), Some((2, 0)));
+        assert_eq!(layout.decode_sampler_binding(6 + D3D12_MAX_ROOT_COST), None);
+
+        let overflow = RootArgumentLayout::new(vec![RootArgumentKind::DescriptorTable {
+            num_descriptors: Some(1),
+            is_sampler: true,
+        }])
+        .with_static_sampler_slot_end(u32::MAX);
+        assert_eq!(overflow.table_binding(0, 0), Some(u32::MAX));
+        assert_eq!(overflow.table_binding(0, 1), None);
     }
 }

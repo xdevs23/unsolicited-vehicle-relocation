@@ -6,7 +6,8 @@ use uvr_shader_core::{
 
 use crate::descriptor_flow::ResolvedBindings;
 use crate::descriptor_track::{
-    record_descriptor_slots, smem_is_cache_op, smem_load_dwords, smem_uses_buffer_descriptor,
+    DescriptorFetchKind, record_descriptor_slots, smem_is_cache_op, smem_load_dwords,
+    smem_uses_buffer_descriptor,
 };
 use crate::lift::LiftContext;
 use crate::lift_atomic::{is_buffer_atomic32_op, lift_flat_atomic, lift_mubuf_atomic};
@@ -69,6 +70,57 @@ pub fn add_byte_stride(
     add_u32(ctx, block, base, step)
 }
 
+fn try_lift_smem_descriptor_fetch(
+    ctx: &mut LiftContext<'_>,
+    block: BlockId,
+    args: &SmemArgs,
+    dwords: u8,
+    pc: usize,
+) -> Result<bool, ShaderError> {
+    let ScalarDst::Sgpr(dst) = args.sdata else {
+        return Ok(false);
+    };
+    if ctx.descriptor_flow.is_sampler_heap_fetch(pc) {
+        lift_sampler_heap_fetch(ctx, block, args, dst, dwords)?;
+        return Ok(true);
+    }
+    if let Some(info) = ctx.descriptor_flow.table_fetch_info(ctx.cur_cfg_block, pc) {
+        let slot_dwords = info.slot_dwords;
+        let bindings = info.bindings.clone();
+        ctx.clear_descriptor_slot_range(dst, dwords);
+        for (idx, maybe_binding) in bindings.into_iter().enumerate() {
+            if let Some(binding) = maybe_binding
+                && let Ok(idx_u8) = u8::try_from(idx)
+            {
+                let reg = dst.wrapping_add(idx_u8.wrapping_mul(slot_dwords));
+                let val = ctx.ssa.emit_const(ScalarType::U32, u64::from(binding));
+                ctx.ssa.write_reg(RegKey::Sgpr(reg), block, val);
+            }
+        }
+        return Ok(true);
+    }
+    if ctx.descriptor_flow.is_resource_heap_fetch(pc) {
+        ctx.clear_descriptor_slot_range(dst, dwords);
+        return Ok(true);
+    }
+    if let Some(kind) = ctx.descriptor_fetch_pcs.get(&pc).copied() {
+        let slot = u32::try_from(args.offset).unwrap_or(0) / kind.stride_bytes();
+        let mapped_slot = match kind {
+            DescriptorFetchKind::Resource32 => ctx.map_legacy_resource_slot(slot)?,
+            DescriptorFetchKind::Sampler16 => slot,
+        };
+        record_descriptor_slots(
+            &mut ctx.sgpr_descriptor_slot,
+            dst,
+            dwords,
+            kind,
+            mapped_slot,
+        );
+        return Ok(true);
+    }
+    Ok(false)
+}
+
 pub fn lift_smem(
     ctx: &mut LiftContext<'_>,
     cur_block: &mut BlockId,
@@ -85,43 +137,7 @@ pub fn lift_smem(
             offset: pc,
         });
     }
-
-    if ctx.descriptor_flow.is_sampler_heap_fetch(pc)
-        && let ScalarDst::Sgpr(dst) = args.sdata
-    {
-        return lift_sampler_heap_fetch(ctx, *cur_block, args, dst, dwords);
-    }
-
-    if let Some(info) = ctx.descriptor_flow.table_fetch_info(ctx.cur_cfg_block, pc)
-        && let ScalarDst::Sgpr(dst) = args.sdata
-    {
-        let slot_dwords = info.slot_dwords;
-        let bindings = info.bindings.clone();
-        ctx.clear_descriptor_slot_range(dst, dwords);
-        for (idx, maybe_binding) in bindings.into_iter().enumerate() {
-            if let Some(binding) = maybe_binding
-                && let Ok(idx_u8) = u8::try_from(idx)
-            {
-                let reg = dst.wrapping_add(idx_u8.wrapping_mul(slot_dwords));
-                let val = ctx.ssa.emit_const(ScalarType::U32, u64::from(binding));
-                ctx.ssa.write_reg(RegKey::Sgpr(reg), *cur_block, val);
-            }
-        }
-        return Ok(());
-    }
-
-    if ctx.descriptor_flow.is_resource_heap_fetch(pc)
-        && let ScalarDst::Sgpr(dst) = args.sdata
-    {
-        ctx.clear_descriptor_slot_range(dst, dwords);
-        return Ok(());
-    }
-
-    if let Some(kind) = ctx.descriptor_fetch_pcs.get(&pc).copied()
-        && let ScalarDst::Sgpr(dst) = args.sdata
-    {
-        let slot = u32::try_from(args.offset).unwrap_or(0) / kind.stride_bytes();
-        record_descriptor_slots(&mut ctx.sgpr_descriptor_slot, dst, dwords, kind, slot);
+    if try_lift_smem_descriptor_fetch(ctx, *cur_block, args, dwords, pc)? {
         return Ok(());
     }
 
@@ -143,7 +159,9 @@ pub fn lift_smem(
         )? {
             ResolvedBindings::Single(binding) => vec![binding],
             ResolvedBindings::Multi(bindings) => bindings,
-            ResolvedBindings::Fallback => vec![u32::from(args.sbase / 4)],
+            ResolvedBindings::Fallback => {
+                vec![ctx.map_legacy_resource_slot(u32::from(args.sbase / 4))?]
+            }
         }
     };
     let base_reg = match args.sdata {

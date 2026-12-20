@@ -2,6 +2,7 @@
 
 use std::mem::{offset_of, size_of};
 
+use uvr_gfx_core::D3D12_MAX_ROOT_COST;
 use uvr_runtime_core::{ApiModule, ApiStatus, ComDispatcher, CreatedComObject, SymbolKey};
 
 use crate::D3D12XModule;
@@ -25,7 +26,7 @@ use crate::rootsig::{
 };
 use crate::rootsig_arena::build_guest_desc_arena;
 use crate::rootsig_dxbc::compute_dxbc_digest;
-use crate::tests::ptr_u64;
+use crate::tests::{create_device_with_iid, ptr_u64};
 
 #[test]
 fn d3d12_abi_structs_match_msvc_x64_sizes_and_offsets() {
@@ -424,4 +425,57 @@ fn dxbc_digest_matches_spec_for_short_and_long_tails_and_upgrades_v10_flags() {
         panic!("expected cbv");
     };
     assert_eq!(flags, D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE);
+}
+
+#[test]
+fn rejects_root_signature_with_more_than_64_parameters() {
+    let make_model = |count: usize| RootSignatureModel {
+        version: RootSignatureVersion::V1_1,
+        parameters: (0..count)
+            .map(|idx| RootParameterModel {
+                shader_visibility: 0,
+                kind: RootParameterKind::Cbv {
+                    shader_register: u32::try_from(idx).unwrap_or(0),
+                    register_space: 0,
+                    flags: 0,
+                },
+            })
+            .collect(),
+        static_samplers: Vec::new(),
+        flags: 0,
+    };
+
+    let max_params = usize::try_from(D3D12_MAX_ROOT_COST).unwrap_or(64);
+    assert!(make_model(max_params).to_root_argument_layout().is_ok());
+
+    let oversized = make_model(max_params + 1);
+    assert_eq!(
+        oversized.to_root_argument_layout(),
+        Err(RootSigErrorKind::TooManyParameters {
+            count: max_params + 1,
+            max: D3D12_MAX_ROOT_COST,
+        })
+    );
+
+    let Ok(blob) = oversized.serialize_dxbc() else {
+        panic!("65-parameter DXBC serialization failed");
+    };
+    let module = D3D12XModule::new();
+    let dev = create_device_with_iid(&module, IID_ID3D12DEVICE);
+    let mut rs_out = 0u64;
+    let create = module.invoke_com(
+        dev.iface_id,
+        dev.handle,
+        16,
+        &[
+            0,
+            ptr_u64(blob.as_ptr()),
+            u64::try_from(blob.len()).unwrap_or(0),
+            0,
+            ptr_u64(&raw mut rs_out),
+        ],
+    );
+    assert_eq!(create.return_value, HRESULT_E_INVALIDARG);
+    assert!(create.created_object.is_none());
+    module.release_com(dev.iface_id, dev.handle);
 }

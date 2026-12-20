@@ -133,14 +133,25 @@ fn build_root_descriptor_writes(
     desc_cache: &mut DescriptorTableCache,
     inputs: &RootBindingInputs<'_>,
 ) -> (Vec<DescriptorBindingWrite>, Option<SamplerHeapSetHandle>) {
-    let (resource_slot_limit, sampler_slot_limit, inline_samplers, uses_sampler_heap) = ctx
-        .tables
-        .devices
-        .get(&ctx.dev_handle)
-        .map_or((None, None, &[][..], false), |dev| {
+    let (
+        resource_slot_limit,
+        sampler_slot_limit,
+        table_slot_limits,
+        sampler_table_slot_limits,
+        inline_samplers,
+        uses_sampler_heap,
+    ) = ctx.tables.devices.get(&ctx.dev_handle).map_or(
+        (None, None, None, None, &[][..], false),
+        |dev| {
             (
                 dev.pipeline_descriptor_slots.get(&inputs.pipeline).copied(),
                 dev.pipeline_sampler_slots.get(&inputs.pipeline).copied(),
+                dev.pipeline_table_slot_limits
+                    .get(&inputs.pipeline)
+                    .map(Vec::as_slice),
+                dev.pipeline_sampler_table_slot_limits
+                    .get(&inputs.pipeline)
+                    .map(Vec::as_slice),
                 dev.pipeline_inline_samplers
                     .get(&inputs.pipeline)
                     .map_or(&[][..], Vec::as_slice),
@@ -149,7 +160,8 @@ fn build_root_descriptor_writes(
                     .copied()
                     .unwrap_or(false),
             )
-        });
+        },
+    );
     let writes = build_descriptor_writes(
         ctx,
         desc_cache,
@@ -162,6 +174,8 @@ fn build_root_descriptor_writes(
             bound_sampler_heap: inputs.bound_sampler_heap,
             resource_slot_limit,
             sampler_slot_limit,
+            table_slot_limits,
+            sampler_table_slot_limits,
             uses_sampler_heap,
         },
     );

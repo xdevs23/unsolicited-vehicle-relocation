@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: MIT
 
+use std::collections::BTreeMap;
 use std::sync::{Mutex, MutexGuard};
 
 use uvr_gfx_core::{
     CompiledShaderStage, ContentDigest, DescriptorBindingShape, DrawVariantKey, GfxError,
     GpuFeatureFlags, GraphicsDevice, InlineSamplerBinding, PipelineErrorKind, PipelineHandle,
     PipelineKind, PipelineLayoutDesc, PipelineLayoutHandle, PipelineStateDescriptor, PipelineTier,
-    RootArgumentLayout, ShaderStage, StageBytecodeRef,
+    RootArgumentLayout, ShaderStage, StageBytecodeRef, decode_resource_binding,
 };
 use uvr_shader_core::{
     IrModule, LoweringTarget, ResourceKind, ShaderStageTools, VertexInputSemantic,
@@ -28,6 +29,8 @@ pub struct BuiltPipeline {
     pub tier2_template: Option<Box<Tier2BuildTemplate>>,
     pub descriptor_slot_count: u32,
     pub sampler_slot_count: u32,
+    pub table_slot_limits: Vec<(u32, u32)>,
+    pub sampler_table_slot_limits: Vec<(u32, u32)>,
     pub inline_samplers: Vec<InlineSamplerBinding>,
     pub uses_sampler_heap: bool,
     pub compute_workgroup_size: Option<[u32; 3]>,
@@ -42,21 +45,76 @@ fn layout_uses_sampler_heap(layout: &PipelineLayoutDesc) -> bool {
     })
 }
 
-fn stage_slot_counts(entries: &[&CompiledStageEntry]) -> (u32, u32) {
-    entries
-        .iter()
-        .flat_map(|entry| entry.bindings.iter())
-        .fold((0u32, 0u32), |(desc, samp), b| {
+struct StageSlotSummary {
+    descriptor_slot_count: u32,
+    sampler_slot_count: u32,
+    table_slot_limits: Vec<(u32, u32)>,
+    sampler_table_slot_limits: Vec<(u32, u32)>,
+}
+
+fn stage_slot_counts(
+    entries: &[&CompiledStageEntry],
+    root_layout: Option<&RootArgumentLayout>,
+) -> StageSlotSummary {
+    let mut descriptor_slot_count = 0u32;
+    let mut sampler_slot_count = 0u32;
+    let mut table_limits: BTreeMap<u32, u32> = BTreeMap::new();
+    let mut sampler_table_limits: BTreeMap<u32, u32> = BTreeMap::new();
+
+    for entry in entries {
+        for b in &entry.bindings {
             let next = b.binding.saturating_add(1);
             match b.kind {
-                ResourceKind::RootConstants { .. } | ResourceKind::SamplerHeap => (desc, samp),
-                ResourceKind::Sampler | ResourceKind::InlineSampler(_) => (desc, samp.max(next)),
+                ResourceKind::RootConstants { .. } | ResourceKind::SamplerHeap => {}
+                ResourceKind::InlineSampler(_) => {
+                    if root_layout.is_none() {
+                        sampler_slot_count = sampler_slot_count.max(next);
+                    }
+                }
+                ResourceKind::Sampler => {
+                    if b.set == 2 {
+                        if let Some(layout) = root_layout {
+                            if b.binding < layout.static_sampler_slot_end() {
+                                sampler_slot_count = sampler_slot_count.max(next);
+                            } else if let Some((param, slot)) =
+                                layout.decode_sampler_binding(b.binding)
+                            {
+                                let cur = sampler_table_limits.entry(param).or_insert(0);
+                                *cur = (*cur).max(slot.saturating_add(1));
+                            }
+                        } else {
+                            sampler_slot_count = sampler_slot_count.max(next);
+                            if let Some((param, slot)) = decode_resource_binding(b.binding) {
+                                let cur = sampler_table_limits.entry(param).or_insert(0);
+                                *cur = (*cur).max(slot.saturating_add(1));
+                            }
+                        }
+                    } else if root_layout.is_none() {
+                        sampler_slot_count = sampler_slot_count.max(next);
+                    }
+                }
                 ResourceKind::UniformBuffer
                 | ResourceKind::StorageBuffer
                 | ResourceKind::SampledTexture
-                | ResourceKind::StorageTexture => (desc.max(next), samp),
+                | ResourceKind::StorageTexture => {
+                    descriptor_slot_count = descriptor_slot_count.max(next);
+                    if matches!(b.set, 0 | 1 | 3)
+                        && let Some((param, slot)) = decode_resource_binding(b.binding)
+                    {
+                        let cur = table_limits.entry(param).or_insert(0);
+                        *cur = (*cur).max(slot.saturating_add(1));
+                    }
+                }
             }
-        })
+        }
+    }
+
+    StageSlotSummary {
+        descriptor_slot_count,
+        sampler_slot_count,
+        table_slot_limits: table_limits.into_iter().collect(),
+        sampler_table_slot_limits: sampler_table_limits.into_iter().collect(),
+    }
 }
 
 pub struct PipelineBuilder<'a> {
@@ -242,7 +300,7 @@ impl PipelineBuilder<'_> {
             compiled_entries.iter().map(|(_, _, e)| e).collect();
         let layout_desc = build_pipeline_layout_desc(&entry_refs, self.supports_mesh_shaders())?;
         let uses_sampler_heap = layout_uses_sampler_heap(&layout_desc);
-        let (descriptor_slot_count, sampler_slot_count) = stage_slot_counts(&entry_refs);
+        let slots = stage_slot_counts(&entry_refs, desc.root_argument_layout.as_ref());
         let (layout_digest, layout_handle) = self.get_or_create_layout(&layout_desc)?;
 
         let vs_inputs = compiled_entries
@@ -305,8 +363,10 @@ impl PipelineBuilder<'_> {
                 tier: PipelineTier::Tier1FastLinked,
                 driver_cache_hit: linked.driver_cache_hit,
                 tier2_template,
-                descriptor_slot_count,
-                sampler_slot_count,
+                descriptor_slot_count: slots.descriptor_slot_count,
+                sampler_slot_count: slots.sampler_slot_count,
+                table_slot_limits: slots.table_slot_limits,
+                sampler_table_slot_limits: slots.sampler_table_slot_limits,
                 inline_samplers,
                 uses_sampler_heap,
                 compute_workgroup_size: None,
@@ -328,8 +388,10 @@ impl PipelineBuilder<'_> {
             tier: PipelineTier::Tier1Monolithic,
             driver_cache_hit: created.driver_cache_hit,
             tier2_template: None,
-            descriptor_slot_count,
-            sampler_slot_count,
+            descriptor_slot_count: slots.descriptor_slot_count,
+            sampler_slot_count: slots.sampler_slot_count,
+            table_slot_limits: slots.table_slot_limits,
+            sampler_table_slot_limits: slots.sampler_table_slot_limits,
             inline_samplers,
             uses_sampler_heap,
             compute_workgroup_size: None,
@@ -370,7 +432,7 @@ impl PipelineBuilder<'_> {
         let layout_desc = build_pipeline_layout_desc(&[&compiled], self.supports_mesh_shaders())?;
         let uses_sampler_heap = layout_uses_sampler_heap(&layout_desc);
         let inline_samplers = assigned_inline.bindings;
-        let (descriptor_slot_count, sampler_slot_count) = stage_slot_counts(&[&compiled]);
+        let slots = stage_slot_counts(&[&compiled], root_layout);
         let (_, layout_handle) = self.get_or_create_layout(&layout_desc)?;
         let created = self
             .device
@@ -380,8 +442,10 @@ impl PipelineBuilder<'_> {
             tier: PipelineTier::Tier1Monolithic,
             driver_cache_hit: created.driver_cache_hit,
             tier2_template: None,
-            descriptor_slot_count,
-            sampler_slot_count,
+            descriptor_slot_count: slots.descriptor_slot_count,
+            sampler_slot_count: slots.sampler_slot_count,
+            table_slot_limits: slots.table_slot_limits,
+            sampler_table_slot_limits: slots.sampler_table_slot_limits,
             inline_samplers,
             uses_sampler_heap,
             compute_workgroup_size: Some(compiled.workgroup_size),

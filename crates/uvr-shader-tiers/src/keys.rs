@@ -147,7 +147,7 @@ pub fn stage_cache_key(
     root_layout: Option<&RootArgumentLayout>,
 ) -> Result<ContentDigest, GfxError> {
     let mut hasher = blake3::Hasher::new();
-    let mut h = hasher.update(b"uvr-stage-v3");
+    let mut h = hasher.update(b"uvr-stage-v4");
     h = feed_u8(h, stage.rank());
     h = h.update(bytecode_digest.as_bytes());
     h = feed_root_argument_layout(h, root_layout)?;
@@ -161,7 +161,7 @@ pub fn emitted_stage_cache_key(
     inline_remap: &[(u32, u32)],
 ) -> Result<ContentDigest, GfxError> {
     let mut hasher = blake3::Hasher::new();
-    let mut h = hasher.update(b"uvr-emitted-stage-v3");
+    let mut h = hasher.update(b"uvr-emitted-stage-v4");
     h = feed_u8(h, stage.rank());
     h = h.update(bytecode_digest.as_bytes());
     h = feed_root_argument_layout(h, root_layout)?;

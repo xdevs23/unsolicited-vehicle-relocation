@@ -86,6 +86,17 @@ impl PipelineResolver for StaticPipelineResolver {
         None
     }
 
+    fn pipeline_table_slot_limits(&self, _handle: PipelineHandle) -> Option<Vec<(u32, u32)>> {
+        None
+    }
+
+    fn pipeline_sampler_table_slot_limits(
+        &self,
+        _handle: PipelineHandle,
+    ) -> Option<Vec<(u32, u32)>> {
+        None
+    }
+
     fn pipeline_inline_samplers(
         &self,
         _handle: PipelineHandle,
@@ -103,6 +114,97 @@ impl PipelineResolver for StaticPipelineResolver {
 }
 
 pub(crate) struct StaticPipelineResolverFactory;
+
+struct SplitSlotResolver {
+    descriptor_slots: u32,
+    sampler_slots: u32,
+}
+
+impl PipelineResolver for SplitSlotResolver {
+    fn resolve_graphics(
+        &self,
+        _: &PipelineStateDescriptor,
+        _: &DrawVariantKey,
+        _: &[StageBytecodeRef<'_>],
+    ) -> Result<ResolvedPipeline, GfxError> {
+        Ok(ResolvedPipeline {
+            handle: PipelineHandle::new(NonZeroU64::MIN),
+            tier: PipelineTier::Tier1Monolithic,
+            gpl_fast_linked: false,
+            cache_hit: false,
+            driver_cache_hit: false,
+        })
+    }
+
+    fn resolve_compute(
+        &self,
+        _: &PipelineStateDescriptor,
+        _: StageBytecodeRef<'_>,
+    ) -> Result<ResolvedPipeline, GfxError> {
+        Ok(ResolvedPipeline {
+            handle: PipelineHandle::new(NonZeroU64::MIN),
+            tier: PipelineTier::Tier1Monolithic,
+            gpl_fast_linked: false,
+            cache_hit: false,
+            driver_cache_hit: false,
+        })
+    }
+
+    fn on_frame_boundary(&self, _: FramePaceSample) -> Result<FrameOptimizationReport, GfxError> {
+        Ok(FrameOptimizationReport::default())
+    }
+    fn flush_and_persist_cache(&self) -> Result<u64, GfxError> {
+        Ok(0)
+    }
+    fn persist_cache_snapshot(&self) -> Result<u64, GfxError> {
+        Ok(0)
+    }
+    fn persist_cache_on_shutdown(&self) -> Result<u64, GfxError> {
+        Ok(0)
+    }
+    fn stats(&self) -> Result<PipelineCacheStats, GfxError> {
+        Ok(PipelineCacheStats::default())
+    }
+    fn pipeline_descriptor_slot_count(&self, _: PipelineHandle) -> Option<u32> {
+        Some(self.descriptor_slots)
+    }
+    fn pipeline_sampler_slot_count(&self, _: PipelineHandle) -> Option<u32> {
+        Some(self.sampler_slots)
+    }
+    fn pipeline_table_slot_limits(&self, _: PipelineHandle) -> Option<Vec<(u32, u32)>> {
+        None
+    }
+    fn pipeline_sampler_table_slot_limits(&self, _: PipelineHandle) -> Option<Vec<(u32, u32)>> {
+        None
+    }
+    fn pipeline_inline_samplers(&self, _: PipelineHandle) -> Option<Vec<InlineSamplerBinding>> {
+        Some(Vec::new())
+    }
+    fn pipeline_uses_sampler_heap(&self, _: PipelineHandle) -> bool {
+        false
+    }
+    fn compute_workgroup_size(&self, _: PipelineHandle) -> Option<[u32; 3]> {
+        None
+    }
+}
+
+pub(crate) struct SplitSlotResolverFactory {
+    pub descriptor_slots: u32,
+    pub sampler_slots: u32,
+}
+
+impl PipelineResolverFactory for SplitSlotResolverFactory {
+    fn create_resolver(
+        &self,
+        _: Arc<dyn GraphicsDevice>,
+        _: &PipelineResolverConfig,
+    ) -> Result<Arc<dyn PipelineResolver>, GfxError> {
+        Ok(Arc::new(SplitSlotResolver {
+            descriptor_slots: self.descriptor_slots,
+            sampler_slots: self.sampler_slots,
+        }))
+    }
+}
 
 impl PipelineResolverFactory for StaticPipelineResolverFactory {
     fn create_resolver(

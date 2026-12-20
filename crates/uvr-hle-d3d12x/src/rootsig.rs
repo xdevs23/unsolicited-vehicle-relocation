@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 
-use uvr_gfx_core::{RootArgumentKind, RootArgumentLayout};
+use uvr_gfx_core::{D3D12_MAX_ROOT_COST, RootArgumentKind, RootArgumentLayout};
 
 use crate::abi::{
     D3D_ROOT_SIGNATURE_VERSION_1_0, D3D_ROOT_SIGNATURE_VERSION_1_1,
@@ -124,30 +124,18 @@ impl RootSignatureModel {
     }
 
     pub fn to_root_argument_layout(&self) -> Result<RootArgumentLayout, RootSigErrorKind> {
+        let max_params =
+            usize::try_from(D3D12_MAX_ROOT_COST).map_err(|_| RootSigErrorKind::SizeOverflow)?;
+        if self.parameters.len() > max_params {
+            return Err(RootSigErrorKind::TooManyParameters {
+                count: self.parameters.len(),
+                max: D3D12_MAX_ROOT_COST,
+            });
+        }
         let mut params = Vec::with_capacity(self.parameters.len());
-        let mut has_unbounded_resource = false;
-        let mut has_unbounded_sampler = false;
         for param in &self.parameters {
             let kind = match &param.kind {
-                RootParameterKind::DescriptorTable(ranges) => {
-                    let table = descriptor_table_kind(ranges)?;
-                    if let RootArgumentKind::DescriptorTable {
-                        num_descriptors: None,
-                        is_sampler,
-                    } = table
-                    {
-                        let slot = if is_sampler {
-                            &mut has_unbounded_sampler
-                        } else {
-                            &mut has_unbounded_resource
-                        };
-                        if *slot {
-                            return Err(RootSigErrorKind::DuplicateUnboundedDescriptorTable);
-                        }
-                        *slot = true;
-                    }
-                    table
-                }
+                RootParameterKind::DescriptorTable(ranges) => descriptor_table_kind(ranges)?,
                 RootParameterKind::Constants {
                     num_32bit_values, ..
                 } => RootArgumentKind::RootConstants {

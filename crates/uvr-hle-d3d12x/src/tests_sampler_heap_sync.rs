@@ -83,6 +83,12 @@ impl PipelineResolver for SamplerHeapPipelineResolver {
     fn pipeline_sampler_slot_count(&self, _: PipelineHandle) -> Option<u32> {
         Some(0)
     }
+    fn pipeline_table_slot_limits(&self, _: PipelineHandle) -> Option<Vec<(u32, u32)>> {
+        None
+    }
+    fn pipeline_sampler_table_slot_limits(&self, _: PipelineHandle) -> Option<Vec<(u32, u32)>> {
+        None
+    }
     fn pipeline_inline_samplers(&self, _: PipelineHandle) -> Option<Vec<InlineSamplerBinding>> {
         Some(Vec::new())
     }

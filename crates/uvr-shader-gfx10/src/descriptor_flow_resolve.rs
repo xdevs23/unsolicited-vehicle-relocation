@@ -283,10 +283,10 @@ pub(crate) fn record_inst_descriptor_resolutions(
 ) {
     let is_table_sampler =
         analysis.mimg_sampler_source(block, pc) == Some(MimgSamplerSource::TableBinding);
-    let mut record = |base_sgpr: u8, dwords: u8, is_sampler: bool| {
+    let mut record = |base_sgpr: u8, dwords: u8| {
         if let Some(res) = resolve_sgpr_descriptor_origin(state, base_sgpr, dwords, pc, root_layout)
         {
-            analysis.record_descriptor_resolution(block, pc, base_sgpr, dwords, is_sampler, res);
+            analysis.record_descriptor_resolution(block, pc, base_sgpr, dwords, res);
         }
     };
     match *kind {
@@ -296,10 +296,10 @@ pub(crate) fn record_inst_descriptor_resolutions(
             } else {
                 2
             };
-            record(sbase, dwords, false);
+            record(sbase, dwords);
         }
         Gfx10InstKind::Mubuf { srsrc, .. } | Gfx10InstKind::Mtbuf { srsrc, .. } => {
-            record(srsrc, 4, false);
+            record(srsrc, 4);
         }
         Gfx10InstKind::Mimg {
             op,
@@ -308,9 +308,9 @@ pub(crate) fn record_inst_descriptor_resolutions(
             r128,
             ..
         } => {
-            record(srsrc, if r128 { 4 } else { 8 }, false);
+            record(srsrc, if r128 { 4 } else { 8 });
             if mimg_uses_sampler(op) && is_table_sampler {
-                record(ssamp, 4, true);
+                record(ssamp, 4);
             }
         }
         _ => {}

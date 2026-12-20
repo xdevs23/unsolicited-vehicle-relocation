@@ -88,6 +88,14 @@ impl PipelineResolver for InlineSamplerResolver {
         Some(self.sampler_slots)
     }
 
+    fn pipeline_table_slot_limits(&self, _: PipelineHandle) -> Option<Vec<(u32, u32)>> {
+        None
+    }
+
+    fn pipeline_sampler_table_slot_limits(&self, _: PipelineHandle) -> Option<Vec<(u32, u32)>> {
+        None
+    }
+
     fn pipeline_inline_samplers(&self, _: PipelineHandle) -> Option<Vec<InlineSamplerBinding>> {
         Some(self.inline_samplers.clone())
     }

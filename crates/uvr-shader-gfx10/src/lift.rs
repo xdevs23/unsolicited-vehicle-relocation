@@ -4,7 +4,7 @@ use std::collections::HashMap;
 
 use uvr_shader_core::{
     BlockId, DecodedContainer, InterpolationMode, IrErrorKind, IrModule, RootArgumentLayout,
-    ShaderError, ValueId, WaveSize,
+    ShaderError, ValueId, WaveSize, resource_heap_fallback_binding,
 };
 
 use crate::cfg::ControlFlowGraph;
@@ -29,7 +29,7 @@ use crate::lift_vop3p::{Vop3pArgs, lift_vop3p};
 use crate::program_scan::{
     program_has_fetch_shader, program_has_vintrp, program_max_vgpr, program_writes_exec,
 };
-use crate::root_user_data::resolve_effective_root_layout;
+use crate::root_user_data::{find_legacy_resource_table_param, resolve_effective_root_layout};
 use crate::ssa::SsaBuilder;
 use crate::uniformity::resolve_sampler_heap_uniformity;
 
@@ -38,7 +38,8 @@ pub struct LiftContext<'a> {
     pub ssa: SsaBuilder,
     pub descriptor_fetch_pcs: HashMap<usize, DescriptorFetchKind>,
     pub descriptor_flow: DescriptorFlowAnalysis,
-    pub resource_heap_fallback_base: u32,
+    pub root_layout: RootArgumentLayout,
+    pub legacy_resource_table_param: Option<u32>,
     pub sgpr_descriptor_slot: HashMap<u8, (u32, u8)>,
     pub cse_cache: BlockCseCache,
     pub inline_samplers: InlineSamplerTracker,
@@ -52,7 +53,8 @@ struct LiftInit {
     has_exec_writes: bool,
     descriptor_fetch_pcs: HashMap<usize, DescriptorFetchKind>,
     descriptor_flow: DescriptorFlowAnalysis,
-    resource_heap_fallback_base: u32,
+    root_layout: RootArgumentLayout,
+    legacy_resource_table_param: Option<u32>,
     inline_samplers: InlineSamplerTracker,
     max_vgpr: u8,
 }
@@ -72,7 +74,8 @@ impl<'a> LiftContext<'a> {
             ssa,
             descriptor_fetch_pcs: init.descriptor_fetch_pcs,
             descriptor_flow: init.descriptor_flow,
-            resource_heap_fallback_base: init.resource_heap_fallback_base,
+            root_layout: init.root_layout,
+            legacy_resource_table_param: init.legacy_resource_table_param,
             sgpr_descriptor_slot: HashMap::new(),
             cse_cache: BlockCseCache::default(),
             inline_samplers: init.inline_samplers,
@@ -86,6 +89,18 @@ impl<'a> LiftContext<'a> {
     #[must_use]
     pub fn active_dpp_write_mask(&self) -> Option<ValueId> {
         self.active_dpp.and_then(|dpp| dpp.write_mask)
+    }
+
+    pub fn map_legacy_resource_slot(&self, slot: u32) -> Result<u32, ShaderError> {
+        let Some(param_idx) = self.legacy_resource_table_param else {
+            return Ok(slot);
+        };
+        self.root_layout
+            .table_binding(param_idx, slot)
+            .ok_or(ShaderError::InvalidIr {
+                block: self.cur_cfg_block,
+                reason: IrErrorKind::DescriptorBindingOverflow,
+            })
     }
 
     pub fn resolve_descriptor_slots(
@@ -103,24 +118,42 @@ impl<'a> LiftContext<'a> {
             ResolvedBindings::Multi(bindings) => return Ok(bindings),
             ResolvedBindings::Fallback => {}
         }
-        if !self.container.user_sgpr_layout.slots.is_empty()
-            && self
-                .descriptor_flow
-                .is_resource_heap_descriptor(block, pc, base_sgpr, dwords)
+        if self
+            .descriptor_flow
+            .is_resource_heap_descriptor(block, pc, base_sgpr, dwords)
         {
-            let binding = self
-                .resource_heap_fallback_base
-                .checked_add(u32::from(base_sgpr / 4))
-                .ok_or(ShaderError::InvalidIr {
+            let binding = resource_heap_fallback_binding(u32::from(base_sgpr / 4)).ok_or(
+                ShaderError::InvalidIr {
                     block,
                     reason: IrErrorKind::DescriptorBindingOverflow,
-                })?;
+                },
+            )?;
             return Ok(vec![binding]);
         }
-        Ok(vec![self.sgpr_descriptor_slot.get(&base_sgpr).map_or_else(
-            || u32::from(base_sgpr / 4),
-            |&(slot, _)| slot,
-        )])
+        if let Some(&(slot, _)) = self.sgpr_descriptor_slot.get(&base_sgpr) {
+            return Ok(vec![slot]);
+        }
+        Ok(vec![
+            self.map_legacy_resource_slot(u32::from(base_sgpr / 4))?,
+        ])
+    }
+
+    pub fn resolve_sampler_slots(&self, pc: usize, base_sgpr: u8) -> Result<Vec<u32>, ShaderError> {
+        match self.descriptor_flow.resolve_descriptor_bindings(
+            self.cur_cfg_block,
+            pc,
+            base_sgpr,
+            4,
+        )? {
+            ResolvedBindings::Single(binding) => Ok(vec![binding]),
+            ResolvedBindings::Multi(bindings) => Ok(bindings),
+            ResolvedBindings::Fallback => {
+                Ok(vec![self.sgpr_descriptor_slot.get(&base_sgpr).map_or_else(
+                    || u32::from(base_sgpr / 4),
+                    |&(slot, _)| slot,
+                )])
+            }
+        }
     }
 
     pub fn clear_descriptor_slot_range(&mut self, base: u8, count: u8) {
@@ -378,29 +411,10 @@ pub fn lift_module(
 ) -> Result<IrModule, ShaderError> {
     let effective_root_layout =
         resolve_effective_root_layout(container, program, cfg, root_layout)?;
-    let total_bounded = effective_root_layout
-        .total_bounded_resource_bindings()
-        .ok_or(ShaderError::InvalidIr {
-            block: BlockId(0),
-            reason: IrErrorKind::DescriptorBindingOverflow,
-        })?;
+    let legacy_resource_table_param = find_legacy_resource_table_param(container, root_layout);
     let has_exec_writes = program_writes_exec(program);
     let descriptor_fetch_pcs = find_descriptor_fetch_pcs(program);
     let descriptor_flow = analyze_descriptor_flow(container, program, cfg, &effective_root_layout)?;
-    let resource_heap_fallback_base = if effective_root_layout.has_unbounded_resource_table() {
-        match descriptor_flow.max_resolved_resource_binding() {
-            Some(max_b) => max_b
-                .checked_add(1)
-                .ok_or(ShaderError::InvalidIr {
-                    block: BlockId(0),
-                    reason: IrErrorKind::DescriptorBindingOverflow,
-                })?
-                .max(total_bounded),
-            None => total_bounded,
-        }
-    } else {
-        total_bounded
-    };
     let inline_samplers = InlineSamplerTracker::analyze(
         program,
         cfg,
@@ -417,7 +431,8 @@ pub fn lift_module(
             has_exec_writes,
             descriptor_fetch_pcs,
             descriptor_flow,
-            resource_heap_fallback_base,
+            root_layout: effective_root_layout,
+            legacy_resource_table_param,
             inline_samplers,
             max_vgpr,
         },
@@ -457,6 +472,7 @@ pub fn lift_module(
     }
 
     let inline_samplers = ctx.inline_samplers.bindings_by_slot().clone();
+    let root_argument_layout = ctx.root_layout;
     let mut blocks = ctx.ssa.finish();
     resolve_sampler_heap_uniformity(&mut blocks);
     let mut module = IrModule {
@@ -466,7 +482,7 @@ pub fn lift_module(
         workgroup_size: container.register_contract.workgroup_size,
         entry_block: BlockId(0),
         bindings: Vec::new(),
-        root_argument_layout: effective_root_layout,
+        root_argument_layout,
         blocks,
     };
     eliminate_dead_instructions(&mut module);

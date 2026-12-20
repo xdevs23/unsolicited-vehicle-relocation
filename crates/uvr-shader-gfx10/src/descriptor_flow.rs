@@ -56,7 +56,6 @@ pub struct DescriptorFlowAnalysis {
     resource_heap_fetch_pcs: HashSet<usize>,
     mimg_sampler_sources: HashMap<(BlockId, usize), MimgSamplerSource>,
     descriptor_resolutions: HashMap<(BlockId, usize, u8, u8), DescriptorOriginResolution>,
-    max_resolved_resource_binding: Option<u32>,
 }
 
 impl DescriptorFlowAnalysis {
@@ -79,25 +78,8 @@ impl DescriptorFlowAnalysis {
         pc: usize,
         base_sgpr: u8,
         dwords: u8,
-        is_sampler: bool,
         resolution: DescriptorOriginResolution,
     ) {
-        if !is_sampler {
-            match &resolution {
-                DescriptorOriginResolution::Single(b) => {
-                    self.max_resolved_resource_binding =
-                        Some(self.max_resolved_resource_binding.map_or(*b, |m| m.max(*b)));
-                }
-                DescriptorOriginResolution::Multi(bindings) => {
-                    for &b in bindings {
-                        self.max_resolved_resource_binding =
-                            Some(self.max_resolved_resource_binding.map_or(b, |m| m.max(b)));
-                    }
-                }
-                DescriptorOriginResolution::ResourceHeap | DescriptorOriginResolution::Error(_) => {
-                }
-            }
-        }
         self.descriptor_resolutions
             .extend([((block, pc, base_sgpr, dwords), resolution)]);
     }
@@ -112,11 +94,6 @@ impl DescriptorFlowAnalysis {
 
     pub(crate) fn table_fetch_info(&self, block: BlockId, pc: usize) -> Option<&TableFetchInfo> {
         self.table_fetches.get(&(block, pc))
-    }
-
-    #[must_use]
-    pub const fn max_resolved_resource_binding(&self) -> Option<u32> {
-        self.max_resolved_resource_binding
     }
 
     #[must_use]

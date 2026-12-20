@@ -1,16 +1,12 @@
 // SPDX-License-Identifier: MIT
 
-use std::num::NonZeroU64;
 use std::sync::{Arc, Mutex};
 
 use uvr_bridge_abi::{ComInterfaceId, clear_com_vtables};
 use uvr_gfx_core::{
-    DescriptorBindingWrite, DescriptorResourceRef, DrawVariantKey, FrameOptimizationReport,
-    FramePaceSample, GfxError, GraphicsBackendConsumer, GraphicsDevice, InlineSamplerBinding,
-    PipelineCacheStats, PipelineHandle, PipelineResolver, PipelineResolverConfig,
-    PipelineResolverFactory, PipelineResolverFactoryConsumer, PipelineStateDescriptor,
-    PipelineTier, RecordedGpuOp, ResolvedPipeline, SamplerAddressMode, SamplerBorderColor,
-    SamplerDesc, SamplerFilter, StageBytecodeRef,
+    DescriptorBindingWrite, DescriptorResourceRef, GraphicsBackendConsumer,
+    PipelineResolverFactoryConsumer, RecordedGpuOp, SamplerAddressMode, SamplerBorderColor,
+    SamplerDesc, SamplerFilter,
 };
 use uvr_guest_mem::GuestBuffer;
 use uvr_runtime_core::{ComDispatcher, ComInvokeContext, ComInvokeOutcome, CreatedComObject};
@@ -27,6 +23,7 @@ use crate::guids::IID_ID3D12DEVICE;
 use crate::state::CbvSrvUavDescriptor;
 use crate::tests::mock_gfx::{MockGpuState, MockGraphicsBackend};
 use crate::tests::render_present_tests::ok_slot;
+pub(crate) use crate::tests::uma_device_tests::SplitSlotResolverFactory;
 use crate::tests::uma_device_tests::StaticPipelineResolverFactory;
 use crate::tests::{create_com_obj, create_device_with_iid, make_proxy, ptr_u64};
 use crate::tests_samplers::{build_draw_fixture, create_live_sampler_heap, ok_live};
@@ -299,91 +296,6 @@ fn bounded_descriptor_table_scan_skips_non_descriptor_slots_and_reads_following_
     module.release_com(tex.iface_id, tex.handle);
     module.release_com(heap.iface_id, heap.handle);
     module.release_com(dev.iface_id, dev.handle);
-}
-
-struct SplitSlotResolver {
-    descriptor_slots: u32,
-    sampler_slots: u32,
-}
-
-impl PipelineResolver for SplitSlotResolver {
-    fn resolve_graphics(
-        &self,
-        _: &PipelineStateDescriptor,
-        _: &DrawVariantKey,
-        _: &[StageBytecodeRef<'_>],
-    ) -> Result<ResolvedPipeline, GfxError> {
-        Ok(ResolvedPipeline {
-            handle: PipelineHandle::new(NonZeroU64::MIN),
-            tier: PipelineTier::Tier1Monolithic,
-            gpl_fast_linked: false,
-            cache_hit: false,
-            driver_cache_hit: false,
-        })
-    }
-
-    fn resolve_compute(
-        &self,
-        _: &PipelineStateDescriptor,
-        _: StageBytecodeRef<'_>,
-    ) -> Result<ResolvedPipeline, GfxError> {
-        Ok(ResolvedPipeline {
-            handle: PipelineHandle::new(NonZeroU64::MIN),
-            tier: PipelineTier::Tier1Monolithic,
-            gpl_fast_linked: false,
-            cache_hit: false,
-            driver_cache_hit: false,
-        })
-    }
-
-    fn on_frame_boundary(&self, _: FramePaceSample) -> Result<FrameOptimizationReport, GfxError> {
-        Ok(FrameOptimizationReport::default())
-    }
-    fn flush_and_persist_cache(&self) -> Result<u64, GfxError> {
-        Ok(0)
-    }
-    fn persist_cache_snapshot(&self) -> Result<u64, GfxError> {
-        Ok(0)
-    }
-    fn persist_cache_on_shutdown(&self) -> Result<u64, GfxError> {
-        Ok(0)
-    }
-    fn stats(&self) -> Result<PipelineCacheStats, GfxError> {
-        Ok(PipelineCacheStats::default())
-    }
-    fn pipeline_descriptor_slot_count(&self, _: PipelineHandle) -> Option<u32> {
-        Some(self.descriptor_slots)
-    }
-    fn pipeline_sampler_slot_count(&self, _: PipelineHandle) -> Option<u32> {
-        Some(self.sampler_slots)
-    }
-    fn pipeline_inline_samplers(&self, _: PipelineHandle) -> Option<Vec<InlineSamplerBinding>> {
-        Some(Vec::new())
-    }
-    fn pipeline_uses_sampler_heap(&self, _: PipelineHandle) -> bool {
-        false
-    }
-    fn compute_workgroup_size(&self, _: PipelineHandle) -> Option<[u32; 3]> {
-        None
-    }
-}
-
-pub(crate) struct SplitSlotResolverFactory {
-    pub descriptor_slots: u32,
-    pub sampler_slots: u32,
-}
-
-impl PipelineResolverFactory for SplitSlotResolverFactory {
-    fn create_resolver(
-        &self,
-        _: Arc<dyn GraphicsDevice>,
-        _: &PipelineResolverConfig,
-    ) -> Result<Arc<dyn PipelineResolver>, GfxError> {
-        Ok(Arc::new(SplitSlotResolver {
-            descriptor_slots: self.descriptor_slots,
-            sampler_slots: self.sampler_slots,
-        }))
-    }
 }
 
 pub(crate) fn sampler_desc_with_address(address: u32, filter: u32) -> D3D12SamplerDesc {
