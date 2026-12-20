@@ -35,6 +35,8 @@ mod fence_com;
 #[forbid(unsafe_code)]
 mod fence_worker;
 #[forbid(unsafe_code)]
+mod global_va_table;
+#[forbid(unsafe_code)]
 mod guids;
 mod heap_com;
 mod object_com;
@@ -195,9 +197,6 @@ mod tests_uma_read;
 #[cfg(test)]
 #[forbid(unsafe_code)]
 mod tests_uma_skip;
-#[cfg(test)]
-#[forbid(unsafe_code)]
-mod tests_uma_staging_pool;
 #[cfg(test)]
 #[forbid(unsafe_code)]
 mod tests_write_value;

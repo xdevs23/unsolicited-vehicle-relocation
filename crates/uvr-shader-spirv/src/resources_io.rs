@@ -7,6 +7,7 @@ use uvr_shader_core::{
 };
 
 use crate::policy::LoweringPlan;
+use crate::policy_scan::HelperInvocationUsage;
 use crate::resources::{InterfaceVar, Resources};
 use crate::types::TypeCache;
 
@@ -220,6 +221,19 @@ pub fn declare_io_and_builtins(
             &mut res.interface_vars,
         )?;
         res.stored_builtins.extend([(kind, pair)]);
+    }
+
+    if plan.usage.helper_invocation == HelperInvocationUsage::FragmentInput {
+        let bool_ty = types.scalar_ty(builder, ScalarType::Bool);
+        let ptr_ty = types.pointer_ty(builder, StorageClass::Input, bool_ty);
+        let var = builder.variable(ptr_ty, None, StorageClass::Input, None);
+        builder.decorate(
+            var,
+            Decoration::BuiltIn,
+            [Operand::BuiltIn(BuiltIn::HelperInvocation)],
+        );
+        res.interface_vars.push(var);
+        res.helper_invocation_var = Some(var);
     }
 
     Ok(())

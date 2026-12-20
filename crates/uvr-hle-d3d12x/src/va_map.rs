@@ -241,6 +241,13 @@ impl GpuVaMap {
         }
     }
 
+    pub fn all_entries(&self) -> impl Iterator<Item = (&GpuVaEntry, bool)> {
+        self.entries
+            .values()
+            .map(|entry| (entry, true))
+            .chain(self.placed.values().map(|entry| (entry, false)))
+    }
+
     #[must_use]
     pub fn resolve(&self, gpu_va: u64) -> Option<(&GpuVaEntry, u64)> {
         if let Some((&base, entry)) = self.entries.range(..=gpu_va).next_back()

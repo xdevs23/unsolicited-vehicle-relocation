@@ -56,6 +56,7 @@ pub enum ResourceKind {
     Sampler,
     InlineSampler(SamplerDesc),
     SamplerHeap,
+    GlobalVaTable,
 }
 
 impl ResourceKind {
@@ -67,6 +68,11 @@ impl ResourceKind {
     #[must_use]
     pub const fn is_sampler_heap(self) -> bool {
         matches!(self, Self::SamplerHeap)
+    }
+
+    #[must_use]
+    pub const fn is_global_va_table(self) -> bool {
+        matches!(self, Self::GlobalVaTable)
     }
 
     #[must_use]

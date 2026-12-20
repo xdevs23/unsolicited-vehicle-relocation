@@ -9,7 +9,10 @@ pub const SRC_DPP16: u16 = 250;
 pub const SRC_LITERAL: u16 = 255;
 pub const SRC_DPP8_FI0: u16 = 233;
 pub const SRC_DPP8_FI1: u16 = 234;
+pub const SMEM_SOFFSET_M0: u8 = 0x7C;
 pub const SMEM_SOFFSET_NULL: u8 = 0x7D;
+pub const FLAT_SADDR_OFF: u8 = 0x7D;
+pub const FLAT_SADDR_OFF_LEGACY: u8 = 0x7F;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum InlineFloatKind {

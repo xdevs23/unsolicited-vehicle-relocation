@@ -8,6 +8,58 @@ use crate::lift_vop_ext::emit_bin;
 use crate::lift_vop3_bit_and_cvt::write_vgpr_half16;
 use crate::ssa::RegKey;
 
+#[derive(Clone, Copy)]
+pub(crate) enum SubDwordWidth {
+    B8,
+    B16,
+}
+
+impl SubDwordWidth {
+    pub(crate) const fn bits(self) -> u64 {
+        match self {
+            Self::B8 => 8,
+            Self::B16 => 16,
+        }
+    }
+
+    pub(crate) const fn value_mask(self) -> u64 {
+        match self {
+            Self::B8 => 0xFF,
+            Self::B16 => 0xFFFF,
+        }
+    }
+
+    pub(crate) const fn byte_lane_mask(self) -> u64 {
+        match self {
+            Self::B8 => 3,
+            Self::B16 => 2,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum SubDwordDst {
+    Full32,
+    D16Lo,
+    D16Hi,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct SubDwordReadSpec {
+    pub(crate) width: SubDwordWidth,
+    pub(crate) signed: bool,
+    pub(crate) dst: SubDwordDst,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum SubDwordOp {
+    Write {
+        width: SubDwordWidth,
+        src_high: bool,
+    },
+    Read(SubDwordReadSpec),
+}
+
 pub(crate) const FLAT_OP_LOAD_UBYTE: u8 = 0x08;
 pub(crate) const FLAT_OP_LOAD_SBYTE: u8 = 0x09;
 pub(crate) const FLAT_OP_LOAD_USHORT: u8 = 0x0A;
@@ -23,56 +75,79 @@ pub(crate) const FLAT_OP_LOAD_SBYTE_D16_HI: u8 = 0x23;
 pub(crate) const FLAT_OP_LOAD_SHORT_D16: u8 = 0x24;
 pub(crate) const FLAT_OP_LOAD_SHORT_D16_HI: u8 = 0x25;
 
-#[derive(Clone, Copy)]
-enum SubDwordWidth {
-    B8,
-    B16,
-}
-
-impl SubDwordWidth {
-    const fn bits(self) -> u64 {
-        match self {
-            Self::B8 => 8,
-            Self::B16 => 16,
-        }
+pub(crate) const fn classify_flat_sub_dword(op: u8) -> Option<SubDwordOp> {
+    use SubDwordDst::{D16Hi, D16Lo, Full32};
+    use SubDwordOp::{Read, Write};
+    use SubDwordWidth::{B8, B16};
+    match op {
+        FLAT_OP_LOAD_UBYTE => Some(Read(SubDwordReadSpec {
+            width: B8,
+            signed: false,
+            dst: Full32,
+        })),
+        FLAT_OP_LOAD_SBYTE => Some(Read(SubDwordReadSpec {
+            width: B8,
+            signed: true,
+            dst: Full32,
+        })),
+        FLAT_OP_LOAD_USHORT => Some(Read(SubDwordReadSpec {
+            width: B16,
+            signed: false,
+            dst: Full32,
+        })),
+        FLAT_OP_LOAD_SSHORT => Some(Read(SubDwordReadSpec {
+            width: B16,
+            signed: true,
+            dst: Full32,
+        })),
+        FLAT_OP_STORE_BYTE => Some(Write {
+            width: B8,
+            src_high: false,
+        }),
+        FLAT_OP_STORE_BYTE_D16_HI => Some(Write {
+            width: B8,
+            src_high: true,
+        }),
+        FLAT_OP_STORE_SHORT => Some(Write {
+            width: B16,
+            src_high: false,
+        }),
+        FLAT_OP_STORE_SHORT_D16_HI => Some(Write {
+            width: B16,
+            src_high: true,
+        }),
+        FLAT_OP_LOAD_UBYTE_D16 => Some(Read(SubDwordReadSpec {
+            width: B8,
+            signed: false,
+            dst: D16Lo,
+        })),
+        FLAT_OP_LOAD_UBYTE_D16_HI => Some(Read(SubDwordReadSpec {
+            width: B8,
+            signed: false,
+            dst: D16Hi,
+        })),
+        FLAT_OP_LOAD_SBYTE_D16 => Some(Read(SubDwordReadSpec {
+            width: B8,
+            signed: true,
+            dst: D16Lo,
+        })),
+        FLAT_OP_LOAD_SBYTE_D16_HI => Some(Read(SubDwordReadSpec {
+            width: B8,
+            signed: true,
+            dst: D16Hi,
+        })),
+        FLAT_OP_LOAD_SHORT_D16 => Some(Read(SubDwordReadSpec {
+            width: B16,
+            signed: false,
+            dst: D16Lo,
+        })),
+        FLAT_OP_LOAD_SHORT_D16_HI => Some(Read(SubDwordReadSpec {
+            width: B16,
+            signed: false,
+            dst: D16Hi,
+        })),
+        _ => None,
     }
-
-    const fn value_mask(self) -> u64 {
-        match self {
-            Self::B8 => 0xFF,
-            Self::B16 => 0xFFFF,
-        }
-    }
-
-    const fn byte_lane_mask(self) -> u64 {
-        match self {
-            Self::B8 => 3,
-            Self::B16 => 2,
-        }
-    }
-}
-
-#[derive(Clone, Copy)]
-enum SubDwordDst {
-    Full32,
-    D16Lo,
-    D16Hi,
-}
-
-#[derive(Clone, Copy)]
-struct SubDwordReadSpec {
-    width: SubDwordWidth,
-    signed: bool,
-    dst: SubDwordDst,
-}
-
-#[derive(Clone, Copy)]
-enum SubDwordOp {
-    Write {
-        width: SubDwordWidth,
-        src_high: bool,
-    },
-    Read(SubDwordReadSpec),
 }
 
 const fn classify_sub_dword_ds(op: u8) -> Option<SubDwordOp> {
@@ -178,15 +253,14 @@ fn align_dword_and_bit_shift(
     (aligned_off, bit_shift)
 }
 
-fn prepare_sub_dword_write_masks(
+pub(crate) fn prepare_write_masks_for_shift(
     ctx: &mut LiftContext<'_>,
     block: BlockId,
-    byte_off: ValueId,
+    bit_shift: ValueId,
     data_reg: u8,
     width: SubDwordWidth,
     src_high: bool,
-) -> (ValueId, ValueId, ValueId) {
-    let (aligned_off, bit_shift) = align_dword_and_bit_shift(ctx, block, byte_off, width);
+) -> (ValueId, ValueId) {
     let raw = ctx.ssa.read_reg(RegKey::Vgpr(data_reg), block);
     let src = if src_high {
         let c16 = ctx.ssa.emit_const(ScalarType::U32, 16);
@@ -220,7 +294,7 @@ fn prepare_sub_dword_write_masks(
         masked,
         bit_shift,
     );
-    (aligned_off, clear_mask, shifted_val)
+    (clear_mask, shifted_val)
 }
 
 fn emit_ds_sub_dword_write(
@@ -231,8 +305,9 @@ fn emit_ds_sub_dword_write(
     width: SubDwordWidth,
     src_high: bool,
 ) {
-    let (aligned_off, clear_mask, shifted_val) =
-        prepare_sub_dword_write_masks(ctx, block, byte_off, data0, width, src_high);
+    let (aligned_off, bit_shift) = align_dword_and_bit_shift(ctx, block, byte_off, width);
+    let (clear_mask, shifted_val) =
+        prepare_write_masks_for_shift(ctx, block, bit_shift, data0, width, src_high);
     let predicate = ctx.active_lane_predicate(block);
     ctx.ssa.emit_void(
         block,
@@ -254,7 +329,7 @@ fn emit_ds_sub_dword_write(
     );
 }
 
-fn extract_and_write_sub_dword(
+pub(crate) fn extract_and_write_sub_dword(
     ctx: &mut LiftContext<'_>,
     block: BlockId,
     word: ValueId,
@@ -349,135 +424,6 @@ pub fn lift_ds_sub_dword(
         }
         SubDwordOp::Read(spec) => {
             emit_ds_sub_dword_read(ctx, block, byte_off, args.vdst, spec);
-        }
-    }
-    true
-}
-
-const fn classify_flat_sub_dword(op: u8) -> Option<SubDwordOp> {
-    use SubDwordDst::{D16Hi, D16Lo, Full32};
-    use SubDwordOp::{Read, Write};
-    use SubDwordWidth::{B8, B16};
-    match op {
-        FLAT_OP_LOAD_UBYTE => Some(Read(SubDwordReadSpec {
-            width: B8,
-            signed: false,
-            dst: Full32,
-        })),
-        FLAT_OP_LOAD_SBYTE => Some(Read(SubDwordReadSpec {
-            width: B8,
-            signed: true,
-            dst: Full32,
-        })),
-        FLAT_OP_LOAD_USHORT => Some(Read(SubDwordReadSpec {
-            width: B16,
-            signed: false,
-            dst: Full32,
-        })),
-        FLAT_OP_LOAD_SSHORT => Some(Read(SubDwordReadSpec {
-            width: B16,
-            signed: true,
-            dst: Full32,
-        })),
-        FLAT_OP_STORE_BYTE => Some(Write {
-            width: B8,
-            src_high: false,
-        }),
-        FLAT_OP_STORE_BYTE_D16_HI => Some(Write {
-            width: B8,
-            src_high: true,
-        }),
-        FLAT_OP_STORE_SHORT => Some(Write {
-            width: B16,
-            src_high: false,
-        }),
-        FLAT_OP_STORE_SHORT_D16_HI => Some(Write {
-            width: B16,
-            src_high: true,
-        }),
-        FLAT_OP_LOAD_UBYTE_D16 => Some(Read(SubDwordReadSpec {
-            width: B8,
-            signed: false,
-            dst: D16Lo,
-        })),
-        FLAT_OP_LOAD_UBYTE_D16_HI => Some(Read(SubDwordReadSpec {
-            width: B8,
-            signed: false,
-            dst: D16Hi,
-        })),
-        FLAT_OP_LOAD_SBYTE_D16 => Some(Read(SubDwordReadSpec {
-            width: B8,
-            signed: true,
-            dst: D16Lo,
-        })),
-        FLAT_OP_LOAD_SBYTE_D16_HI => Some(Read(SubDwordReadSpec {
-            width: B8,
-            signed: true,
-            dst: D16Hi,
-        })),
-        FLAT_OP_LOAD_SHORT_D16 => Some(Read(SubDwordReadSpec {
-            width: B16,
-            signed: false,
-            dst: D16Lo,
-        })),
-        FLAT_OP_LOAD_SHORT_D16_HI => Some(Read(SubDwordReadSpec {
-            width: B16,
-            signed: false,
-            dst: D16Hi,
-        })),
-        _ => None,
-    }
-}
-
-pub fn lift_flat_sub_dword(
-    ctx: &mut LiftContext<'_>,
-    block: BlockId,
-    op: u8,
-    vdst: u8,
-    data: u8,
-    byte_off: ValueId,
-) -> bool {
-    let Some(sub_op) = classify_flat_sub_dword(op) else {
-        return false;
-    };
-    match sub_op {
-        SubDwordOp::Read(spec) => {
-            let (aligned_off, bit_shift) =
-                align_dword_and_bit_shift(ctx, block, byte_off, spec.width);
-            let word = ctx.ssa.emit(
-                block,
-                IrType::Scalar(ScalarType::U32),
-                IrOp::BufferLoad {
-                    binding_index: 0,
-                    byte_offset: aligned_off,
-                },
-            );
-            extract_and_write_sub_dword(ctx, block, word, bit_shift, vdst, spec);
-        }
-        SubDwordOp::Write { width, src_high } => {
-            let (aligned_off, clear_mask, shifted_val) =
-                prepare_sub_dword_write_masks(ctx, block, byte_off, data, width, src_high);
-            let predicate = ctx.active_lane_predicate(block);
-            ctx.ssa.emit_void(
-                block,
-                IrOp::BufferAtomic {
-                    op: AtomicOp::And,
-                    binding_index: 0,
-                    byte_offset: aligned_off,
-                    value: clear_mask,
-                    predicate,
-                },
-            );
-            ctx.ssa.emit_void(
-                block,
-                IrOp::BufferAtomic {
-                    op: AtomicOp::Or,
-                    binding_index: 0,
-                    byte_offset: aligned_off,
-                    value: shifted_val,
-                    predicate,
-                },
-            );
         }
     }
     true

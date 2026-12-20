@@ -29,6 +29,9 @@ const fn is_side_effecting(op: &IrOp) -> bool {
         IrOp::BufferStore { .. }
         | IrOp::BufferAtomic { .. }
         | IrOp::BufferAtomicCompareExchange { .. }
+        | IrOp::GlobalStore { .. }
+        | IrOp::GlobalAtomic { .. }
+        | IrOp::GlobalAtomicCompareExchange { .. }
         | IrOp::ImageStore { .. }
         | IrOp::ImageAtomic { .. }
         | IrOp::ImageAtomicCompareExchange { .. }
@@ -60,6 +63,7 @@ const fn is_side_effecting(op: &IrOp) -> bool {
         | IrOp::Insert { .. }
         | IrOp::Phi { .. }
         | IrOp::BufferLoad { .. }
+        | IrOp::GlobalLoad { .. }
         | IrOp::ImageSample { .. }
         | IrOp::ImageGather { .. }
         | IrOp::ImageQuerySize { .. }
@@ -67,7 +71,8 @@ const fn is_side_effecting(op: &IrOp) -> bool {
         | IrOp::SharedLoad { .. }
         | IrOp::LoadRootConstant { .. }
         | IrOp::LoadInput { .. }
-        | IrOp::LoadBuiltIn(_) => false,
+        | IrOp::LoadBuiltIn(_)
+        | IrOp::IsHelperInvocation => false,
     }
 }
 

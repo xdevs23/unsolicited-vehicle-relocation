@@ -8,7 +8,8 @@ use crate::opcodes::{SOPP_OP_ENDPGM, VOP_MOV_B32};
 use crate::tests_exec_waterfall::{lift_compute, mubuf_store_dword, sopp, vop1};
 
 const FLAT_SADDR_NULL: u32 = 0x7F;
-const ADDRESS: u32 = 0x0000_1000;
+const ADDRESS_LO: u32 = 0x0000_1000;
+const ADDRESS_HI: u32 = 0x0000_0004;
 const DATA: u32 = 0x0000_00FF;
 const COMPARATOR: u32 = 0x0000_00F0;
 const PRESERVED_VDST: u32 = 0xCAFE_BABE;
@@ -32,13 +33,14 @@ fn lift_flat_atomic(op: u8, glc: bool) -> Vec<IrInst> {
 
 fn lift_flat_segment_atomic(op: u8, segment: u32, glc: bool) -> Vec<IrInst> {
     let mut words = Vec::new();
-    words.extend_from_slice(&vop1_mov_lit(0, ADDRESS));
-    words.extend_from_slice(&vop1_mov_lit(1, DATA));
-    words.extend_from_slice(&vop1_mov_lit(2, COMPARATOR));
-    words.extend_from_slice(&vop1_mov_lit(3, PRESERVED_VDST));
-    words.extend_from_slice(&flat_segment(op, 3, 0, 1, segment, glc));
-    words.push(vop1(VOP_MOV_B32, 4, 256 + 3));
-    words.extend_from_slice(&mubuf_store_dword(4, 0));
+    words.extend_from_slice(&vop1_mov_lit(0, ADDRESS_LO));
+    words.extend_from_slice(&vop1_mov_lit(1, ADDRESS_HI));
+    words.extend_from_slice(&vop1_mov_lit(2, DATA));
+    words.extend_from_slice(&vop1_mov_lit(3, COMPARATOR));
+    words.extend_from_slice(&vop1_mov_lit(4, PRESERVED_VDST));
+    words.extend_from_slice(&flat_segment(op, 4, 0, 2, segment, glc));
+    words.push(vop1(VOP_MOV_B32, 5, 256 + 4));
+    words.extend_from_slice(&mubuf_store_dword(5, 0));
     words.push(sopp(SOPP_OP_ENDPGM, 0));
     lift_compute(&words, WaveSize::Wave32).blocks[0]
         .instructions
@@ -74,20 +76,19 @@ fn lifts_flat_32bit_atomics_and_returns_the_previous_value() {
         let table = defs(&ops);
         let atomic = ops
             .iter()
-            .find(|inst| matches!(inst.op, IrOp::BufferAtomic { .. }))
-            .unwrap_or_else(|| panic!("flat opcode {op:#04x} must lift to a buffer atomic"));
-        let IrOp::BufferAtomic {
+            .find(|inst| matches!(inst.op, IrOp::GlobalAtomic { .. }))
+            .unwrap_or_else(|| panic!("flat opcode {op:#04x} must lift to a global atomic"));
+        let IrOp::GlobalAtomic {
             op: lifted,
-            binding_index,
+            addr,
             value,
             predicate,
-            ..
         } = atomic.op
         else {
-            panic!("flat opcode {op:#04x} must lift to a buffer atomic");
+            panic!("flat opcode {op:#04x} must lift to a global atomic");
         };
         assert_eq!(lifted, expected, "flat opcode {op:#04x}");
-        assert_eq!(binding_index, 0);
+        assert_eq!(table[&addr].result_type, IrType::Scalar(ScalarType::U64));
         assert_eq!(predicate, None);
         assert_eq!(
             table[&value].op,
@@ -134,22 +135,21 @@ fn flat_and_global_atomics_without_glc_preserve_vdst() {
 }
 
 #[test]
-fn lifts_global_segment_atomic_add_as_buffer_atomic() {
+fn lifts_global_segment_atomic_add_as_global_atomic() {
     let ops = lift_flat_segment_atomic(0x32, 2, true);
     let atomic = ops
         .iter()
         .find(|inst| {
             matches!(
                 inst.op,
-                IrOp::BufferAtomic {
+                IrOp::GlobalAtomic {
                     op: AtomicOp::Add,
-                    binding_index: 0,
                     predicate: None,
                     ..
                 }
             )
         })
-        .unwrap_or_else(|| panic!("global atomic add must lift to a buffer atomic"));
+        .unwrap_or_else(|| panic!("global atomic add must lift to a global atomic"));
     let stored = ops
         .iter()
         .find_map(|inst| match inst.op {
@@ -166,22 +166,22 @@ fn lifts_flat_atomic_cmpswap_with_comparator_in_second_data_register() {
     let table = defs(&ops);
     let atomic = ops
         .iter()
-        .find(|inst| matches!(inst.op, IrOp::BufferAtomicCompareExchange { .. }))
-        .unwrap_or_else(|| panic!("flat cmpswap must lift to a compare exchange"));
-    let IrOp::BufferAtomicCompareExchange {
-        comparator, value, ..
+        .find(|inst| matches!(inst.op, IrOp::GlobalAtomicCompareExchange { .. }))
+        .unwrap_or_else(|| panic!("flat cmpswap must lift to a global compare exchange"));
+    let IrOp::GlobalAtomicCompareExchange {
+        expected, desired, ..
     } = atomic.op
     else {
-        panic!("flat cmpswap must lift to a compare exchange");
+        panic!("flat cmpswap must lift to a global compare exchange");
     };
     assert_eq!(
-        table[&comparator].op,
+        table[&expected].op,
         IrOp::Const {
             bits: u64::from(COMPARATOR)
         }
     );
     assert_eq!(
-        table[&value].op,
+        table[&desired].op,
         IrOp::Const {
             bits: u64::from(DATA)
         }

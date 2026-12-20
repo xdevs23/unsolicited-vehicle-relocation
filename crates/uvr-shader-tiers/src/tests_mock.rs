@@ -185,6 +185,9 @@ impl GraphicsDevice for MockDevice {
     fn destroy_buffer(&self, _: BufferHandle) -> Result<(), GfxError> {
         Ok(())
     }
+    fn buffer_device_address(&self, _: BufferHandle) -> Result<u64, GfxError> {
+        Err(GfxError::DeviceUnavailable)
+    }
     fn create_image(&self, _: &ImageDesc) -> Result<ImageHandle, GfxError> {
         Err(GfxError::DeviceUnavailable)
     }

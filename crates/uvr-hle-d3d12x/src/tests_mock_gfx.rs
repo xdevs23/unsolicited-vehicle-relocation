@@ -8,19 +8,20 @@ use std::num::NonZeroU64;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 
 use uvr_gfx_core::{
-    BufferDesc, BufferHandle, ColorSpacePreference, CompiledShaderStage, CreatedPipeline,
-    CreatedPipelineLibrary, DeviceOpenRequest, DisplayHandle, DrawVariantKey, GfxError,
-    GpuCapabilities, GpuPressureObserver, GraphicsBackend, GraphicsDevice, ImageDesc, ImageHandle,
-    ImageUsageFlags, MemoryBudgetSnapshot, MemoryPoolStats, MemoryRole, ObserverId, PipelineHandle,
-    PipelineLayoutDesc, PipelineLayoutHandle, PipelineLibraryHandle, PipelineLibraryPart,
-    PipelineLinkMode, PipelineStateDescriptor, PixelFormat, PresentModeKind,
-    PresentSurfaceProvider, PresentTarget, PresentationFailureKind, QueueRole, ReclaimOutcome,
-    RecordedGpuOp, SamplerHeapSetHandle, SamplerHeapUpdate, StagingUploadResult, SubmissionTicket,
-    SurfaceExtent, SurfaceFormatKind, SurfaceHandleOwner, Swapchain, SwapchainConfig,
-    SwapchainInfo, TimelinePoint, UploadRoute, WindowHandle,
+    BufferDesc, BufferHandle, BufferUsageFlags, ColorSpacePreference, CompiledShaderStage,
+    CreatedPipeline, CreatedPipelineLibrary, DeviceOpenRequest, DisplayHandle, DrawVariantKey,
+    GfxError, GpuCapabilities, GpuFeatureFlags, GpuPressureObserver, GraphicsBackend,
+    GraphicsDevice, ImageDesc, ImageHandle, ImageUsageFlags, MemoryBudgetSnapshot, MemoryPoolStats,
+    MemoryRole, ObserverId, PipelineHandle, PipelineLayoutDesc, PipelineLayoutHandle,
+    PipelineLibraryHandle, PipelineLibraryPart, PipelineLinkMode, PipelineStateDescriptor,
+    PixelFormat, PresentModeKind, PresentSurfaceProvider, PresentTarget, PresentationFailureKind,
+    QueueRole, ReclaimOutcome, RecordedGpuOp, SamplerHeapSetHandle, SamplerHeapUpdate,
+    StagingUploadResult, SubmissionTicket, SurfaceExtent, SurfaceFormatKind, SurfaceHandleOwner,
+    Swapchain, SwapchainConfig, SwapchainInfo, TimelinePoint, UploadRoute, WindowHandle,
 };
 
-use self::caps::mock_caps;
+pub use self::caps::BdaSupport;
+use self::caps::{mock_caps, mock_caps_with_bda};
 
 #[derive(Default, Clone, Copy, PartialEq, Eq)]
 pub enum TicketWaitMode {
@@ -38,6 +39,8 @@ pub struct MockGpuState {
     pub next_point: u64,
     pub created_buffers: usize,
     pub created_buffer_roles: Vec<(BufferHandle, MemoryRole)>,
+    pub created_buffer_usages: Vec<(BufferHandle, BufferUsageFlags)>,
+    pub bda_support: BdaSupport,
     pub destroyed_buffers: usize,
     pub destroyed_buffer_handles: Vec<BufferHandle>,
     pub created_images: usize,
@@ -156,6 +159,16 @@ impl MockGraphicsDevice {
         guard.next_buf += 1;
         NonZeroU64::new(guard.next_buf).ok_or(GfxError::HandleSpaceExhausted)
     }
+
+    fn require_bda(&self) -> Result<(), GfxError> {
+        self.caps
+            .features
+            .contains(GpuFeatureFlags::BUFFER_DEVICE_ADDRESS)
+            .then_some(())
+            .ok_or(GfxError::UnsupportedFeature {
+                missing: GpuFeatureFlags::BUFFER_DEVICE_ADDRESS,
+            })
+    }
 }
 
 impl GraphicsDevice for MockGraphicsDevice {
@@ -198,6 +211,9 @@ impl GraphicsDevice for MockGraphicsDevice {
     }
 
     fn create_buffer(&self, desc: &BufferDesc) -> Result<BufferHandle, GfxError> {
+        if desc.usage.contains(BufferUsageFlags::DEVICE_ADDRESS) {
+            self.require_bda()?;
+        }
         let mut guard = self.lock()?;
         if guard.fail_next_alloc_oom > 0 {
             guard.fail_next_alloc_oom -= 1;
@@ -211,6 +227,7 @@ impl GraphicsDevice for MockGraphicsDevice {
         let id = NonZeroU64::new(guard.next_buf).ok_or(GfxError::HandleSpaceExhausted)?;
         let handle = BufferHandle::new(id);
         guard.created_buffer_roles.push((handle, desc.role));
+        guard.created_buffer_usages.push((handle, desc.usage));
         Ok(handle)
     }
 
@@ -219,6 +236,11 @@ impl GraphicsDevice for MockGraphicsDevice {
         guard.destroyed_buffers += 1;
         guard.destroyed_buffer_handles.push(handle);
         Ok(())
+    }
+
+    fn buffer_device_address(&self, handle: BufferHandle) -> Result<u64, GfxError> {
+        self.require_bda()?;
+        Ok(0x0001_0000_0000_0000u64.wrapping_add(handle.get().wrapping_mul(0x0010_0000)))
     }
 
     fn create_image(&self, desc: &ImageDesc) -> Result<ImageHandle, GfxError> {
@@ -467,9 +489,10 @@ impl GraphicsBackend for MockGraphicsBackend {
         if request.enable_presentation && guard.fail_presentation_open {
             return Err(GfxError::DeviceUnavailable);
         }
+        let enable_bda = guard.bda_support == BdaSupport::Enabled;
         drop(guard);
         Ok(Arc::new(MockGraphicsDevice {
-            caps: mock_caps(),
+            caps: mock_caps_with_bda(enable_bda),
             state: Arc::clone(&self.state),
         }))
     }

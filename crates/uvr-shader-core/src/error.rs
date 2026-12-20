@@ -77,6 +77,7 @@ pub enum EmissionErrorKind {
     UnsupportedPrecision,
     UnsupportedStage,
     UnsupportedSamplerHeapIndexing,
+    UnsupportedGlobalMemory,
     InvalidBindingIndex { binding_index: u32 },
     InvalidRootConstantBinding { parameter: u32, dword: u32 },
     ConflictingRootConstantBindings,
@@ -298,6 +299,12 @@ fn fmt_emission_error(
             write!(
                 f,
                 "failed to emit {stage} shader: target GPU lacks sampler heap indexing support"
+            )
+        }
+        EmissionErrorKind::UnsupportedGlobalMemory => {
+            write!(
+                f,
+                "failed to emit {stage} shader: target GPU lacks buffer device address support for global memory"
             )
         }
         EmissionErrorKind::InvalidBindingIndex { binding_index } => {

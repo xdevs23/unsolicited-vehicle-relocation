@@ -38,6 +38,7 @@ mod lift_ds_permute;
 mod lift_ds_sub_dword;
 mod lift_eval;
 mod lift_exp;
+mod lift_global;
 mod lift_image;
 mod lift_image_sample;
 mod lift_lanes;
@@ -112,6 +113,8 @@ mod tests_ds_sub_dword;
 mod tests_exec_waterfall;
 #[cfg(test)]
 mod tests_flat_atomics;
+#[cfg(test)]
+mod tests_global_va;
 #[cfg(test)]
 mod tests_image_dim;
 #[cfg(test)]

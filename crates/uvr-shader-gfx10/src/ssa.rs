@@ -203,6 +203,38 @@ impl SsaBuilder {
         });
     }
 
+    pub fn alloc_explicit_phi(&mut self, block: BlockId, ty: IrType) -> ValueId {
+        let id = self.alloc_value(ty);
+        let idx = block_idx(block);
+        self.blocks[idx].instructions.push(IrInst {
+            result: Some(id),
+            result_type: ty,
+            op: IrOp::Phi {
+                incoming: Vec::new(),
+            },
+        });
+        id
+    }
+
+    pub fn set_explicit_phi_incoming(
+        &mut self,
+        block: BlockId,
+        phi: ValueId,
+        incoming: Vec<(BlockId, ValueId)>,
+    ) {
+        let idx = block_idx(block);
+        if let Some(inst) = self.blocks[idx]
+            .instructions
+            .iter_mut()
+            .find(|inst| inst.result == Some(phi))
+            && let IrOp::Phi {
+                incoming: ref mut dst,
+            } = inst.op
+        {
+            *dst = incoming;
+        }
+    }
+
     pub fn emit_const(&mut self, scalar: ScalarType, bits: u64) -> ValueId {
         if let Some(id) = self.fold.get_const(scalar, bits) {
             return id;

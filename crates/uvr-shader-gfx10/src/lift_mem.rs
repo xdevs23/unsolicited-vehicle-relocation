@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MIT
 
 use uvr_shader_core::{
-    BinaryOp, BlockId, IrOp, IrType, ResourceKind, ScalarType, ShaderError, ValueId,
+    BinaryOp, BlockId, IrErrorKind, IrOp, IrType, ResourceKind, ScalarType, ShaderError, ValueId,
+    resource_heap_fallback_binding,
 };
 
 use crate::descriptor_flow::ResolvedBindings;
@@ -10,10 +11,10 @@ use crate::descriptor_track::{
     smem_uses_buffer_descriptor,
 };
 use crate::lift::LiftContext;
-use crate::lift_atomic::{is_buffer_atomic32_op, lift_flat_atomic, lift_mubuf_atomic};
+use crate::lift_atomic::{is_buffer_atomic32_op, lift_mubuf_atomic};
 use crate::lift_dispatch::dispatch_bindings;
-use crate::lift_ds_sub_dword::lift_flat_sub_dword;
-use crate::operand::{SMEM_SOFFSET_NULL, ScalarDst, SrcOperand};
+use crate::lift_global::try_lift_smem_global_load;
+use crate::operand::{SMEM_SOFFSET_M0, SMEM_SOFFSET_NULL, ScalarDst, SrcOperand};
 use crate::root_user_data::lift_sampler_heap_fetch;
 use crate::ssa::RegKey;
 
@@ -34,15 +35,6 @@ pub struct BufferArgs {
     pub offset: u16,
     pub offen: bool,
     pub idxen: bool,
-    pub glc: bool,
-}
-
-pub struct FlatArgs {
-    pub op: u8,
-    pub vdst: u8,
-    pub addr: u8,
-    pub data: u8,
-    pub offset: i32,
     pub glc: bool,
 }
 
@@ -162,12 +154,16 @@ pub fn lift_smem(
         return Ok(());
     }
 
-    let imm_u32 = u32::from_ne_bytes(args.offset.to_ne_bytes());
-    let mut base_off = ctx.ssa.emit_const(ScalarType::U32, u64::from(imm_u32));
-    if args.soffset != SMEM_SOFFSET_NULL {
-        let soff = ctx.ssa.read_reg(RegKey::Sgpr(args.soffset), *cur_block);
-        base_off = add_u32(ctx, *cur_block, base_off, soff);
-    }
+    let base_reg = match args.sdata {
+        ScalarDst::Sgpr(reg) => reg,
+        ScalarDst::Null => return Ok(()),
+        _ => {
+            return Err(ShaderError::UnsupportedInstruction {
+                opcode: u32::from(args.op),
+                offset: pc,
+            });
+        }
+    };
 
     let bindings = if smem_uses_buffer_descriptor(args.op) {
         ctx.resolve_descriptor_slots(pc, args.sbase, 4)?
@@ -181,17 +177,44 @@ pub fn lift_smem(
             ResolvedBindings::Single(binding) => vec![binding],
             ResolvedBindings::Multi(bindings) => bindings,
             ResolvedBindings::Fallback => {
-                vec![ctx.map_legacy_resource_slot(u32::from(args.sbase / 4))?]
+                if ctx.descriptor_flow.is_resource_heap_descriptor(
+                    ctx.cur_cfg_block,
+                    pc,
+                    args.sbase,
+                    2,
+                ) {
+                    let binding = resource_heap_fallback_binding(u32::from(args.sbase / 4)).ok_or(
+                        ShaderError::InvalidIr {
+                            block: ctx.cur_cfg_block,
+                            reason: IrErrorKind::DescriptorBindingOverflow,
+                        },
+                    )?;
+                    vec![binding]
+                } else if let Some(&(slot, _)) = ctx.sgpr_descriptor_slot.get(&args.sbase) {
+                    vec![slot]
+                } else if try_lift_smem_global_load(ctx, *cur_block, args, base_reg, dwords, pc)? {
+                    ctx.clear_descriptor_slot_range(base_reg, dwords);
+                    return Ok(());
+                } else {
+                    vec![ctx.map_legacy_resource_slot(u32::from(args.sbase / 4))?]
+                }
             }
         }
     };
-    let base_reg = match args.sdata {
-        ScalarDst::Sgpr(reg) => {
-            ctx.clear_descriptor_slot_range(reg, dwords);
-            reg
-        }
-        _ => 0,
-    };
+
+    ctx.clear_descriptor_slot_range(base_reg, dwords);
+
+    let imm_u32 = u32::from_ne_bytes(args.offset.to_ne_bytes());
+    let mut base_off = ctx.ssa.emit_const(ScalarType::U32, u64::from(imm_u32));
+    if args.soffset != SMEM_SOFFSET_NULL {
+        let soff_reg = if args.soffset == SMEM_SOFFSET_M0 {
+            RegKey::M0
+        } else {
+            RegKey::Sgpr(args.soffset)
+        };
+        let soff = ctx.ssa.read_reg(soff_reg, *cur_block);
+        base_off = add_u32(ctx, *cur_block, base_off, soff);
+    }
     dispatch_bindings(
         ctx,
         cur_block,
@@ -382,70 +405,4 @@ pub fn lift_mtbuf(
         }
     };
     lift_buffer_io(ctx, cur_block, args, is_store, dwords, pc)
-}
-
-pub fn lift_flat(
-    ctx: &mut LiftContext<'_>,
-    block: BlockId,
-    args: &FlatArgs,
-    pc: usize,
-) -> Result<(), ShaderError> {
-    let vaddr = ctx.ssa.read_reg(RegKey::Vgpr(args.addr), block);
-    let imm_bits = u32::from_ne_bytes(args.offset.to_ne_bytes());
-    let imm = ctx.ssa.emit_const(ScalarType::U32, u64::from(imm_bits));
-    let base_off = add_u32(ctx, block, vaddr, imm);
-    if lift_flat_sub_dword(ctx, block, args.op, args.vdst, args.data, base_off) {
-        return Ok(());
-    }
-    let (is_store, dwords) = match args.op {
-        0x30..=0x40 => return lift_flat_atomic(ctx, block, args, base_off, pc),
-        0x0C => (false, 1u8),
-        0x0D => (false, 2),
-        0x0F => (false, 3),
-        0x0E => (false, 4),
-        0x1C => (true, 1),
-        0x1D => (true, 2),
-        0x1F => (true, 3),
-        0x1E => (true, 4),
-        _ => {
-            return Err(ShaderError::UnsupportedInstruction {
-                opcode: u32::from(args.op),
-                offset: pc,
-            });
-        }
-    };
-    let predicate = if is_store {
-        ctx.active_lane_predicate(block)
-    } else {
-        None
-    };
-
-    for lane in 0..dwords {
-        let off = add_byte_stride(ctx, block, base_off, u32::from(lane) * 4);
-        if is_store {
-            let val = ctx
-                .ssa
-                .read_reg(RegKey::Vgpr(args.data.wrapping_add(lane)), block);
-            ctx.ssa.emit_void(
-                block,
-                IrOp::BufferStore {
-                    binding_index: 0,
-                    byte_offset: off,
-                    value: val,
-                    predicate,
-                },
-            );
-        } else {
-            let val = ctx.ssa.emit(
-                block,
-                IrType::Scalar(ScalarType::U32),
-                IrOp::BufferLoad {
-                    binding_index: 0,
-                    byte_offset: off,
-                },
-            );
-            ctx.write_vgpr(block, args.vdst.wrapping_add(lane), val);
-        }
-    }
-    Ok(())
 }

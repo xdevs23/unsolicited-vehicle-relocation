@@ -6,7 +6,8 @@ use rspirv::dr::{Builder, Operand};
 use spirv::{Decoration, ExecutionMode, ExecutionModel, StorageClass, Word};
 use uvr_gfx_core::{ImageComponentType, ImageViewKind};
 use uvr_shader_core::{
-    BuiltInKind, EmissionErrorKind, ImageDim, IrModule, IrType, ResourceBinding, ResourceKind,
+    BindingCount, BuiltInKind, EmissionErrorKind, GLOBAL_VA_TABLE_BINDING,
+    GLOBAL_VA_TABLE_DESCRIPTOR_SET, ImageDim, IrModule, IrType, ResourceBinding, ResourceKind,
     ScalarType, ShaderError, ShaderStage,
 };
 
@@ -58,11 +59,13 @@ pub struct Resources {
     pub sampler_heap: Option<(Word, Word)>,
     pub push_constant_var: Option<Word>,
     pub shared_var: Option<Word>,
+    pub global_va_table_var: Option<Word>,
     pub inputs: BTreeMap<u32, InterfaceVar>,
     pub outputs: BTreeMap<u32, InterfaceVar>,
     pub loaded_builtins: BTreeMap<BuiltInKind, (Word, IrType)>,
     pub stored_builtins: BTreeMap<BuiltInKind, (Word, IrType)>,
     pub subgroup_local_id_var: Option<Word>,
+    pub helper_invocation_var: Option<Word>,
     pub interface_vars: Vec<Word>,
 }
 
@@ -349,6 +352,17 @@ pub fn declare_resources(
     let mut res = Resources::default();
     declare_buffers(builder, types, module, plan, &mut res)?;
     declare_images_and_samplers(builder, types, module, plan, &mut res)?;
+
+    if plan.usage.uses_global_memory {
+        let binding = ResourceBinding::new(
+            GLOBAL_VA_TABLE_DESCRIPTOR_SET,
+            GLOBAL_VA_TABLE_BINDING,
+            ResourceKind::GlobalVaTable,
+            BindingCount::Fixed(1),
+        );
+        let var = declare_storage_buffer(builder, types, binding, true, &mut res.interface_vars);
+        res.global_va_table_var = Some(var);
+    }
 
     if plan.usage.uses_shared_memory {
         let u32_ty = types.scalar_ty(builder, ScalarType::U32);

@@ -1,6 +1,11 @@
 // SPDX-License-Identifier: MIT
 
-use uvr_shader_core::{BinaryOp, ComparePredicate, IrType, ScalarType, UnaryOp};
+use std::collections::BTreeMap;
+
+use uvr_shader_core::{
+    AtomicOp, BinaryOp, BuiltInKind, ComparePredicate, IrInst, IrOp, IrType, ScalarType,
+    SubgroupOp, UnaryOp, ValueId,
+};
 
 #[derive(Clone)]
 pub(crate) enum EvalValue {
@@ -303,4 +308,150 @@ pub(crate) fn eval_bitfield_extract(value: u32, offset: u32, count: u32, signed:
     } else {
         (value >> offset) & ((1u32 << count) - 1)
     }
+}
+
+pub(crate) fn eval_atomic_u32(op: AtomicOp, old: u32, rhs: u32) -> u32 {
+    match op {
+        AtomicOp::Exchange => rhs,
+        AtomicOp::Add => old.wrapping_add(rhs),
+        AtomicOp::Sub => old.wrapping_sub(rhs),
+        AtomicOp::And => old & rhs,
+        AtomicOp::Or => old | rhs,
+        AtomicOp::Xor => old ^ rhs,
+        other => panic!("unexpected atomic op {other:?}"),
+    }
+}
+
+pub(crate) fn lookup_val(
+    vals: &BTreeMap<ValueId, (IrType, EvalValue)>,
+    id: ValueId,
+) -> &(IrType, EvalValue) {
+    let Some(entry) = vals.get(&id) else {
+        panic!("missing SSA value {id:?}");
+    };
+    entry
+}
+
+pub(crate) fn eval_inst(
+    inst: &IrInst,
+    lane_id: u32,
+    vals: &BTreeMap<ValueId, (IrType, EvalValue)>,
+) -> EvalValue {
+    match inst.op {
+        IrOp::Const { bits } => EvalValue::Scalar(bits),
+        IrOp::Bitcast { value } => {
+            let (src_ty, ref src_val) = *lookup_val(vals, value);
+            eval_bitcast(src_ty, inst.result_type, src_val)
+        }
+        IrOp::Convert { value } => {
+            let (src_ty, ref src_val) = *lookup_val(vals, value);
+            EvalValue::Scalar(eval_convert(
+                scalar_of(src_ty),
+                scalar_of(inst.result_type),
+                src_val.as_scalar(),
+            ))
+        }
+        IrOp::Unary { op, value } => {
+            let v = lookup_val(vals, value).1.as_scalar();
+            EvalValue::Scalar(eval_unary(op, scalar_of(inst.result_type), v))
+        }
+        IrOp::Binary { op, lhs, rhs } => {
+            let (l, r) = (
+                lookup_val(vals, lhs).1.as_scalar(),
+                lookup_val(vals, rhs).1.as_scalar(),
+            );
+            EvalValue::Scalar(eval_binary(op, scalar_of(inst.result_type), l, r))
+        }
+        IrOp::Compare {
+            predicate,
+            lhs,
+            rhs,
+        } => {
+            let (lt, ref lv) = *lookup_val(vals, lhs);
+            let rv = lookup_val(vals, rhs).1.as_scalar();
+            EvalValue::Scalar(eval_compare(predicate, scalar_of(lt), lv.as_scalar(), rv))
+        }
+        IrOp::Select {
+            cond,
+            if_true,
+            if_false,
+        } => {
+            if lookup_val(vals, cond).1.as_scalar() != 0 {
+                lookup_val(vals, if_true).1.clone()
+            } else {
+                lookup_val(vals, if_false).1.clone()
+            }
+        }
+        IrOp::BitFieldExtract {
+            value,
+            offset,
+            count,
+            signed,
+        } => EvalValue::Scalar(u64::from(eval_bitfield_extract(
+            as_u32(lookup_val(vals, value).1.as_scalar()),
+            as_u32(lookup_val(vals, offset).1.as_scalar()),
+            as_u32(lookup_val(vals, count).1.as_scalar()),
+            signed,
+        ))),
+        IrOp::Subgroup {
+            op: SubgroupOp::Ballot,
+            ref args,
+        } => {
+            let bit = u64::from(
+                args.first()
+                    .is_some_and(|&arg| lookup_val(vals, arg).1.as_scalar() != 0),
+            );
+            EvalValue::Scalar(bit << lane_id)
+        }
+        IrOp::Subgroup {
+            op: SubgroupOp::All,
+            ref args,
+        } => {
+            let ok = args
+                .first()
+                .is_some_and(|&arg| lookup_val(vals, arg).1.as_scalar() != 0);
+            EvalValue::Scalar(u64::from(ok))
+        }
+        IrOp::Subgroup {
+            op: SubgroupOp::LaneId,
+            ..
+        } => EvalValue::Scalar(u64::from(lane_id)),
+        IrOp::LoadBuiltIn(BuiltInKind::LocalInvocationId) => {
+            EvalValue::Vector(vec![u64::from(lane_id), 0, 0])
+        }
+        IrOp::IsHelperInvocation => EvalValue::Scalar(0),
+        IrOp::LoadBuiltIn(_) => match inst.result_type {
+            IrType::Scalar(_) => EvalValue::Scalar(0),
+            IrType::Vector { lanes, .. } => EvalValue::Vector(vec![0; usize::from(lanes)]),
+            IrType::Void => panic!("LoadBuiltIn cannot have void type"),
+        },
+        IrOp::Construct { ref elements } => EvalValue::Vector(
+            elements
+                .iter()
+                .map(|&id| lookup_val(vals, id).1.as_scalar())
+                .collect(),
+        ),
+        IrOp::Extract { vector, index } => eval_extract(vector, index, vals),
+        ref other => panic!("unexpected IR op {other:?}"),
+    }
+}
+
+pub(crate) fn eval_extract(
+    vector: ValueId,
+    index: u32,
+    vals: &BTreeMap<ValueId, (IrType, EvalValue)>,
+) -> EvalValue {
+    let Some((_, EvalValue::Vector(lanes))) = vals.get(&vector) else {
+        panic!("Extract operand must be a vector");
+    };
+    let Ok(lane_idx) = usize::try_from(index) else {
+        panic!("Extract index {index} overflow");
+    };
+    let Some(&lane) = lanes.get(lane_idx) else {
+        panic!(
+            "Extract index {index} out of bounds for len {}",
+            lanes.len()
+        );
+    };
+    EvalValue::Scalar(lane)
 }

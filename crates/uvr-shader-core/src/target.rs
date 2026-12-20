@@ -2,8 +2,8 @@
 
 use bitflags::bitflags;
 use uvr_gfx_core::{
-    GpuCapabilities, GpuFeatureFlags, PipelineStageMask, SAMPLER_HEAP_DESCRIPTOR_SET,
-    SubgroupControlFlags, SubgroupOperationFlags,
+    GLOBAL_VA_TABLE_DESCRIPTOR_SET, GpuCapabilities, GpuFeatureFlags, PipelineStageMask,
+    SAMPLER_HEAP_DESCRIPTOR_SET, SubgroupControlFlags, SubgroupOperationFlags,
 };
 
 bitflags! {
@@ -17,6 +17,7 @@ bitflags! {
         const STORAGE_IMAGE_FORMATLESS = 1 << 5;
         const STORAGE_IMAGE_MULTISAMPLE = 1 << 6;
         const SAMPLER_HEAP_INDEXING = 1 << 7;
+        const BUFFER_DEVICE_ADDRESS = 1 << 8;
     }
 }
 
@@ -76,6 +77,14 @@ impl LoweringTarget {
         {
             features.insert(LoweringFeatureFlags::SAMPLER_HEAP_INDEXING);
         }
+        if caps
+            .features
+            .contains(GpuFeatureFlags::BUFFER_DEVICE_ADDRESS)
+            && caps.features.contains(GpuFeatureFlags::SHADER_INT64)
+            && caps.limits.max_bound_descriptor_sets > GLOBAL_VA_TABLE_DESCRIPTOR_SET
+        {
+            features.insert(LoweringFeatureFlags::BUFFER_DEVICE_ADDRESS);
+        }
 
         Self {
             subgroup_size: caps.subgroup.size,
@@ -130,14 +139,21 @@ impl LoweringTarget {
         self.features
             .contains(LoweringFeatureFlags::SAMPLER_HEAP_INDEXING)
     }
+
+    #[must_use]
+    pub const fn supports_buffer_device_address(&self) -> bool {
+        self.features
+            .contains(LoweringFeatureFlags::BUFFER_DEVICE_ADDRESS)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use uvr_gfx_core::{
-        Alignment, ApiVersion, DeviceKind, DeviceLimits, DriverIdentity, GpuCapabilities,
-        GpuFeatureFlags, PipelineCacheIdentity, PipelineStageMask, SAMPLER_HEAP_DESCRIPTOR_SET,
-        SubgroupCapabilities, SubgroupControlFlags, SubgroupOperationFlags,
+        Alignment, ApiVersion, DeviceKind, DeviceLimits, DriverIdentity,
+        GLOBAL_VA_TABLE_DESCRIPTOR_SET, GpuCapabilities, GpuFeatureFlags, PipelineCacheIdentity,
+        PipelineStageMask, SAMPLER_HEAP_DESCRIPTOR_SET, SubgroupCapabilities, SubgroupControlFlags,
+        SubgroupOperationFlags,
     };
 
     use super::LoweringTarget;
@@ -229,5 +245,30 @@ mod tests {
             SAMPLER_HEAP_DESCRIPTOR_SET + 1,
         ));
         assert!(enabled.supports_sampler_heap_indexing());
+    }
+
+    #[test]
+    fn buffer_device_address_requires_bda_int64_and_set_limit() {
+        let no_int64 = LoweringTarget::from_gpu_capabilities(&make_caps(
+            GpuFeatureFlags::BUFFER_DEVICE_ADDRESS,
+            32,
+        ));
+        assert!(!no_int64.supports_buffer_device_address());
+
+        let no_bda =
+            LoweringTarget::from_gpu_capabilities(&make_caps(GpuFeatureFlags::SHADER_INT64, 32));
+        assert!(!no_bda.supports_buffer_device_address());
+
+        let too_few_sets = LoweringTarget::from_gpu_capabilities(&make_caps(
+            GpuFeatureFlags::BUFFER_DEVICE_ADDRESS | GpuFeatureFlags::SHADER_INT64,
+            GLOBAL_VA_TABLE_DESCRIPTOR_SET,
+        ));
+        assert!(!too_few_sets.supports_buffer_device_address());
+
+        let enabled = LoweringTarget::from_gpu_capabilities(&make_caps(
+            GpuFeatureFlags::BUFFER_DEVICE_ADDRESS | GpuFeatureFlags::SHADER_INT64,
+            GLOBAL_VA_TABLE_DESCRIPTOR_SET + 1,
+        ));
+        assert!(enabled.supports_buffer_device_address());
     }
 }

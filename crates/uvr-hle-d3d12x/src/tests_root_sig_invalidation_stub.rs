@@ -93,6 +93,10 @@ impl PipelineResolver for TableLimitsResolver {
         false
     }
 
+    fn pipeline_uses_global_va_table(&self, _: PipelineHandle) -> bool {
+        false
+    }
+
     fn compute_workgroup_size(&self, _: PipelineHandle) -> Option<[u32; 3]> {
         None
     }

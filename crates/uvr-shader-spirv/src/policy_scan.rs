@@ -70,12 +70,21 @@ impl SamplerHeapUsage {
     }
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum HelperInvocationUsage {
+    #[default]
+    Unused,
+    FragmentInput,
+}
+
 #[derive(Debug, Default)]
 pub struct ModuleUsage {
     pub subgroup_ops: SubgroupOperationFlags,
     pub subgroup_usage: SubgroupUsage,
     pub feature_needs: LoweringFeatureFlags,
     pub uses_shared_memory: bool,
+    pub uses_global_memory: bool,
+    pub helper_invocation: HelperInvocationUsage,
     pub image_caps: ImageCapabilityUsage,
     pub inputs: BTreeMap<u32, (IrType, InterpolationMode)>,
     pub outputs: BTreeMap<u32, IrType>,
@@ -247,6 +256,15 @@ fn scan_op(
         | IrOp::BufferAtomicCompareExchange { binding_index, .. } => {
             usage.write_buffers.extend([*binding_index]);
         }
+        IrOp::GlobalLoad { .. }
+        | IrOp::GlobalStore { .. }
+        | IrOp::GlobalAtomic { .. }
+        | IrOp::GlobalAtomicCompareExchange { .. } => {
+            usage.uses_global_memory = true;
+            usage
+                .feature_needs
+                .insert(LoweringFeatureFlags::BUFFER_DEVICE_ADDRESS | LoweringFeatureFlags::INT64);
+        }
         IrOp::SharedLoad { .. }
         | IrOp::SharedStore { .. }
         | IrOp::SharedAtomic { .. }
@@ -302,6 +320,11 @@ fn scan_op(
                 usage.stored_builtins.extend([(*kind, ty)]);
             }
         }
+        IrOp::IsHelperInvocation => {
+            if ctx.stage == ShaderStage::Fragment {
+                usage.helper_invocation = HelperInvocationUsage::FragmentInput;
+            }
+        }
         IrOp::Demote { .. } => {
             usage
                 .feature_needs
@@ -345,6 +368,12 @@ pub fn scan_module(module: &IrModule) -> Result<ModuleUsage, ShaderError> {
         usage
             .feature_needs
             .insert(LoweringFeatureFlags::SAMPLER_HEAP_INDEXING);
+    }
+    if module.bindings.iter().any(|b| b.kind.is_global_va_table()) {
+        usage.uses_global_memory = true;
+        usage
+            .feature_needs
+            .insert(LoweringFeatureFlags::BUFFER_DEVICE_ADDRESS | LoweringFeatureFlags::INT64);
     }
     for block in &module.blocks {
         let ctx = ScanCtx {

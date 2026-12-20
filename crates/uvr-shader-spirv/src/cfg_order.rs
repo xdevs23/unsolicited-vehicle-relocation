@@ -30,6 +30,10 @@ pub fn block_splits_inline(block: &IrBlock, use_demote_ext: bool, has_padded_tai
             predicate.is_some() || has_padded_tail || atomic_uses_cas_loop(*op)
         }
         IrOp::SharedLoad { .. } => has_padded_tail,
+        IrOp::GlobalLoad { .. }
+        | IrOp::GlobalStore { .. }
+        | IrOp::GlobalAtomic { .. }
+        | IrOp::GlobalAtomicCompareExchange { .. } => true,
         IrOp::Demote { predicate } => predicate.is_some() || !use_demote_ext,
         _ => false,
     })

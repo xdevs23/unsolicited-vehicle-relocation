@@ -81,53 +81,8 @@ fn map_mem_rw(
     map_opt_val(predicate, map);
 }
 
-fn map_mem_and_image_op(op: &mut IrOp, map: &mut impl FnMut(&mut ValueId)) {
+fn map_image_op(op: &mut IrOp, map: &mut impl FnMut(&mut ValueId)) {
     match op {
-        IrOp::StoreOutput {
-            value, predicate, ..
-        }
-        | IrOp::StoreBuiltIn {
-            value, predicate, ..
-        } => {
-            map(value);
-            map_opt_val(predicate, map);
-        }
-        IrOp::BufferStore {
-            byte_offset,
-            value,
-            predicate,
-            ..
-        }
-        | IrOp::BufferAtomic {
-            byte_offset,
-            value,
-            predicate,
-            ..
-        }
-        | IrOp::SharedStore {
-            byte_offset,
-            value,
-            predicate,
-        }
-        | IrOp::SharedAtomic {
-            byte_offset,
-            value,
-            predicate,
-            ..
-        } => map_mem_rw(byte_offset, None, value, predicate, map),
-        IrOp::BufferAtomicCompareExchange {
-            byte_offset,
-            comparator,
-            value,
-            predicate,
-            ..
-        }
-        | IrOp::SharedAtomicCompareExchange {
-            byte_offset,
-            comparator,
-            value,
-            predicate,
-        } => map_mem_rw(byte_offset, Some(comparator), value, predicate, map),
         IrOp::ImageSample {
             sampler,
             coords,
@@ -172,12 +127,81 @@ fn map_mem_and_image_op(op: &mut IrOp, map: &mut impl FnMut(&mut ValueId)) {
     }
 }
 
+fn map_mem_and_image_op(op: &mut IrOp, map: &mut impl FnMut(&mut ValueId)) {
+    match op {
+        IrOp::StoreOutput {
+            value, predicate, ..
+        }
+        | IrOp::StoreBuiltIn {
+            value, predicate, ..
+        } => {
+            map(value);
+            map_opt_val(predicate, map);
+        }
+        IrOp::BufferStore {
+            byte_offset,
+            value,
+            predicate,
+            ..
+        }
+        | IrOp::BufferAtomic {
+            byte_offset,
+            value,
+            predicate,
+            ..
+        }
+        | IrOp::SharedStore {
+            byte_offset,
+            value,
+            predicate,
+        }
+        | IrOp::SharedAtomic {
+            byte_offset,
+            value,
+            predicate,
+            ..
+        }
+        | IrOp::GlobalStore {
+            addr: byte_offset,
+            value,
+            predicate,
+        }
+        | IrOp::GlobalAtomic {
+            addr: byte_offset,
+            value,
+            predicate,
+            ..
+        } => map_mem_rw(byte_offset, None, value, predicate, map),
+        IrOp::BufferAtomicCompareExchange {
+            byte_offset,
+            comparator,
+            value,
+            predicate,
+            ..
+        }
+        | IrOp::SharedAtomicCompareExchange {
+            byte_offset,
+            comparator,
+            value,
+            predicate,
+        }
+        | IrOp::GlobalAtomicCompareExchange {
+            addr: byte_offset,
+            expected: comparator,
+            desired: value,
+            predicate,
+        } => map_mem_rw(byte_offset, Some(comparator), value, predicate, map),
+        _ => map_image_op(op, map),
+    }
+}
+
 pub fn map_uses_in_op(op: &mut IrOp, map: &mut impl FnMut(&mut ValueId)) {
     match op {
         IrOp::Const { .. }
         | IrOp::LoadRootConstant { .. }
         | IrOp::LoadInput { .. }
         | IrOp::LoadBuiltIn { .. }
+        | IrOp::IsHelperInvocation
         | IrOp::Barrier { .. }
         | IrOp::LoopMerge { .. }
         | IrOp::Branch { .. }
@@ -191,6 +215,7 @@ pub fn map_uses_in_op(op: &mut IrOp, map: &mut impl FnMut(&mut ValueId)) {
         | IrOp::BufferLoad {
             byte_offset: value, ..
         }
+        | IrOp::GlobalLoad { addr: value }
         | IrOp::SharedLoad { byte_offset: value }
         | IrOp::ImageQuerySize { lod: value, .. } => map(value),
         IrOp::Demote { predicate } => map_opt_val(predicate, map),
@@ -245,9 +270,12 @@ pub fn map_uses_in_op(op: &mut IrOp, map: &mut impl FnMut(&mut ValueId)) {
         | IrOp::StoreBuiltIn { .. }
         | IrOp::BufferStore { .. }
         | IrOp::BufferAtomic { .. }
+        | IrOp::GlobalStore { .. }
+        | IrOp::GlobalAtomic { .. }
         | IrOp::SharedStore { .. }
         | IrOp::SharedAtomic { .. }
         | IrOp::BufferAtomicCompareExchange { .. }
+        | IrOp::GlobalAtomicCompareExchange { .. }
         | IrOp::SharedAtomicCompareExchange { .. }
         | IrOp::ImageSample { .. }
         | IrOp::ImageGather { .. }

@@ -37,6 +37,17 @@ struct ComputeWorkgroupResolver {
     local_size: Option<[u32; 3]>,
 }
 
+fn dummy_resolved(raw: u64) -> Result<ResolvedPipeline, GfxError> {
+    let nz = NonZeroU64::new(raw).ok_or(GfxError::HandleSpaceExhausted)?;
+    Ok(ResolvedPipeline {
+        handle: PipelineHandle::new(nz),
+        tier: PipelineTier::Tier1Monolithic,
+        gpl_fast_linked: false,
+        cache_hit: false,
+        driver_cache_hit: false,
+    })
+}
+
 impl PipelineResolver for ComputeWorkgroupResolver {
     fn resolve_graphics(
         &self,
@@ -44,13 +55,7 @@ impl PipelineResolver for ComputeWorkgroupResolver {
         _: &DrawVariantKey,
         _: &[StageBytecodeRef<'_>],
     ) -> Result<ResolvedPipeline, GfxError> {
-        Ok(ResolvedPipeline {
-            handle: PipelineHandle::new(NonZeroU64::MIN),
-            tier: PipelineTier::Tier1Monolithic,
-            gpl_fast_linked: false,
-            cache_hit: false,
-            driver_cache_hit: false,
-        })
+        dummy_resolved(1)
     }
 
     fn resolve_compute(
@@ -58,16 +63,7 @@ impl PipelineResolver for ComputeWorkgroupResolver {
         _: &PipelineStateDescriptor,
         _: StageBytecodeRef<'_>,
     ) -> Result<ResolvedPipeline, GfxError> {
-        let Some(two) = NonZeroU64::new(2) else {
-            return Err(GfxError::HandleSpaceExhausted);
-        };
-        Ok(ResolvedPipeline {
-            handle: PipelineHandle::new(two),
-            tier: PipelineTier::Tier1Monolithic,
-            gpl_fast_linked: false,
-            cache_hit: false,
-            driver_cache_hit: false,
-        })
+        dummy_resolved(2)
     }
 
     fn on_frame_boundary(&self, _: FramePaceSample) -> Result<FrameOptimizationReport, GfxError> {
@@ -104,6 +100,9 @@ impl PipelineResolver for ComputeWorkgroupResolver {
         None
     }
     fn pipeline_uses_sampler_heap(&self, _: PipelineHandle) -> bool {
+        false
+    }
+    fn pipeline_uses_global_va_table(&self, _: PipelineHandle) -> bool {
         false
     }
     fn compute_workgroup_size(&self, _: PipelineHandle) -> Option<[u32; 3]> {

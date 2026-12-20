@@ -207,6 +207,7 @@ struct ResolvedPipelineEntry {
     sampler_table_slot_limits: Option<Vec<(u32, u32)>>,
     inline_samplers: Option<Vec<InlineSamplerBinding>>,
     uses_sampler_heap: bool,
+    uses_global_va_table: bool,
     workgroup_size: Option<[u32; 3]>,
 }
 
@@ -316,6 +317,7 @@ fn apply_resolved_outcomes(
                     resolver.pipeline_sampler_table_slot_limits(outcome.handle);
                 let inline_samplers = resolver.pipeline_inline_samplers(outcome.handle);
                 let uses_sampler_heap = resolver.pipeline_uses_sampler_heap(outcome.handle);
+                let uses_global_va_table = resolver.pipeline_uses_global_va_table(outcome.handle);
                 let workgroup_size = resolver.compute_workgroup_size(outcome.handle);
                 newly_resolved.push(ResolvedPipelineEntry {
                     key: (job.descriptor.pipeline_digest, job.variant.clone()),
@@ -326,6 +328,7 @@ fn apply_resolved_outcomes(
                     sampler_table_slot_limits,
                     inline_samplers,
                     uses_sampler_heap,
+                    uses_global_va_table,
                     workgroup_size,
                 });
             }
@@ -375,6 +378,8 @@ fn apply_resolved_outcomes(
             }
             dev.pipeline_uses_sampler_heap
                 .extend([(entry.handle, entry.uses_sampler_heap)]);
+            dev.pipeline_uses_global_va_table
+                .extend([(entry.handle, entry.uses_global_va_table)]);
             if let Some(local_size) = entry.workgroup_size {
                 dev.pipeline_workgroup_sizes
                     .extend([(entry.handle, local_size)]);

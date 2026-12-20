@@ -319,6 +319,26 @@ pub enum IrOp {
         value: ValueId,
         predicate: Option<ValueId>,
     },
+    GlobalLoad {
+        addr: ValueId,
+    },
+    GlobalStore {
+        addr: ValueId,
+        value: ValueId,
+        predicate: Option<ValueId>,
+    },
+    GlobalAtomic {
+        op: AtomicOp,
+        addr: ValueId,
+        value: ValueId,
+        predicate: Option<ValueId>,
+    },
+    GlobalAtomicCompareExchange {
+        addr: ValueId,
+        expected: ValueId,
+        desired: ValueId,
+        predicate: Option<ValueId>,
+    },
     ImageSample {
         texture_binding: u32,
         sampler: SamplerRef,
@@ -408,6 +428,7 @@ pub enum IrOp {
         predicate: Option<ValueId>,
     },
     LoadBuiltIn(BuiltInKind),
+    IsHelperInvocation,
     StoreBuiltIn {
         kind: BuiltInKind,
         value: ValueId,

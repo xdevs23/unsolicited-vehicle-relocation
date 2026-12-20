@@ -1,10 +1,14 @@
 // SPDX-License-Identifier: MIT
 
 pub use uvr_gfx_core::{
-    D3D12_MAX_ROOT_COST, DESCRIPTOR_BINDING_PARAM_STRIDE, RESOURCE_HEAP_FALLBACK_LANES,
-    RootArgumentKind, RootArgumentLayout, SAMPLER_HEAP_BINDING, SAMPLER_HEAP_DESCRIPTOR_SET,
-    decode_resource_binding, resource_heap_fallback_binding,
-    resource_heap_fallback_binding_in_group,
+    D3D12_MAX_ROOT_COST, DESCRIPTOR_BINDING_PARAM_STRIDE, GLOBAL_VA_TABLE_BINDING,
+    GLOBAL_VA_TABLE_DESCRIPTOR_SET, GLOBAL_VA_TABLE_ENTRY_BYTES, GLOBAL_VA_TABLE_ENTRY_DWORDS,
+    GLOBAL_VA_TABLE_ENTRY_GUEST_END_DWORD, GLOBAL_VA_TABLE_ENTRY_GUEST_START_DWORD,
+    GLOBAL_VA_TABLE_ENTRY_HOST_DELTA_DWORD, GLOBAL_VA_TABLE_HEADER_BYTES,
+    GLOBAL_VA_TABLE_HEADER_DWORDS, GLOBAL_VA_TABLE_HEADER_ENTRY_COUNT_DWORD, GlobalVaTableEntry,
+    GlobalVaTableHeader, RESOURCE_HEAP_FALLBACK_LANES, RootArgumentKind, RootArgumentLayout,
+    SAMPLER_HEAP_BINDING, SAMPLER_HEAP_DESCRIPTOR_SET, decode_resource_binding,
+    resource_heap_fallback_binding, resource_heap_fallback_binding_in_group,
 };
 
 pub const COMPUTE_SPILL_TABLE_FIRST_SGPR: u8 = 16;

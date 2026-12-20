@@ -14,6 +14,7 @@ pub(crate) use crate::buffer_page_sync::{
 };
 use crate::descriptor_table_cache::DescriptorTableCache;
 use crate::error::D3D12XError;
+use crate::global_va_table::recorded_ops_use_global_va_table;
 use crate::state::{
     BoundIndexBuffer, BufferSource, CbvSrvUavDescriptor, ObjectTables, RecordedBufferImageCopy,
     RecordedCmdOp, RootBindingView, RootViewSource,
@@ -127,6 +128,24 @@ impl FlushCollector<'_> {
             }
             Ok(())
         })
+    }
+
+    fn push_global_va_buffers(
+        &mut self,
+        recorded_ops: &[RecordedCmdOp],
+    ) -> Result<(), D3D12XError> {
+        if !recorded_ops_use_global_va_table(self.tables, self.dev_handle, recorded_ops) {
+            return Ok(());
+        }
+        let Some(dev) = self.tables.devices.get(&self.dev_handle) else {
+            return Ok(());
+        };
+        for (entry, _) in dev.va_map.all_entries() {
+            if entry.buffer.is_some() {
+                self.push_range(entry.resource_handle, 0, None, true)?;
+            }
+        }
+        Ok(())
     }
 
     fn build_candidates(self) -> Result<Vec<BufferFlushCandidate>, D3D12XError> {
@@ -298,6 +317,7 @@ pub(crate) fn snapshot_source_flushes(
             | RecordedCmdOp::WriteValue { .. } => {}
         }
     }
+    collector.push_global_va_buffers(recorded_ops)?;
     Ok(SourceFlushSnapshot {
         candidates: collector.build_candidates()?,
     })

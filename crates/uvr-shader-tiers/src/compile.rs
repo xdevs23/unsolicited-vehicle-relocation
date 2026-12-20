@@ -4,7 +4,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use uvr_gfx_core::{
     CompiledShaderStage, D3D12_MAX_SHADER_VISIBLE_SAMPLER_HEAP_SIZE, DescriptorBindingKind,
-    DescriptorBindingShape, DescriptorBindingSpec, GfxError, ImageComponentType, ImageViewKind,
+    DescriptorBindingShape, DescriptorBindingSpec, GLOBAL_VA_TABLE_BINDING,
+    GLOBAL_VA_TABLE_DESCRIPTOR_SET, GfxError, ImageComponentType, ImageViewKind,
     InputElementSummary, PipelineErrorKind, PipelineLayoutDesc, PipelineStageMask,
     RootArgumentLayout, SAMPLER_HEAP_BINDING, SAMPLER_HEAP_DESCRIPTOR_SET, StageBytecodeRef,
     sampler_heap_stage_mask,
@@ -203,6 +204,14 @@ fn binding_spec_for_resource(
                 max_count: D3D12_MAX_SHADER_VISIBLE_SAMPLER_HEAP_SIZE,
             },
         ),
+        ResourceKind::GlobalVaTable => (
+            GLOBAL_VA_TABLE_DESCRIPTOR_SET,
+            GLOBAL_VA_TABLE_BINDING,
+            DescriptorBindingKind::StorageBuffer,
+            1,
+            stage_mask,
+            DescriptorBindingShape::Fixed,
+        ),
         other => {
             let kind = match other {
                 ResourceKind::UniformBuffer => DescriptorBindingKind::UniformBuffer,
@@ -212,7 +221,9 @@ fn binding_spec_for_resource(
                 ResourceKind::Sampler | ResourceKind::InlineSampler(_) => {
                     DescriptorBindingKind::Sampler
                 }
-                ResourceKind::RootConstants { .. } | ResourceKind::SamplerHeap => return None,
+                ResourceKind::RootConstants { .. }
+                | ResourceKind::SamplerHeap
+                | ResourceKind::GlobalVaTable => return None,
             };
             let count = match binding.count {
                 BindingCount::Fixed(n) => n.max(1),

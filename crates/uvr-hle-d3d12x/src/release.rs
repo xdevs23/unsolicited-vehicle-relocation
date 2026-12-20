@@ -125,6 +125,14 @@ pub(crate) fn remove_resource(tables: &mut ObjectTables, handle: u64) -> Release
         {
             destroy_buffer = None;
         }
+        if let Some(buf) = destroy_buffer
+            && let Some(gpu_dev) = res.gpu_device.as_ref()
+            && dev
+                .global_va_table
+                .maybe_defer_destroy(gpu_dev.as_ref(), buf)
+        {
+            destroy_buffer = None;
+        }
         if let Some(img) = res.gpu_image
             && !release_image_ref(dev, img)
         {

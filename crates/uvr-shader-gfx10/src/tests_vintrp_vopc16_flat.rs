@@ -26,7 +26,9 @@ use crate::opcodes::{
 use crate::operand::OutputModifier;
 use crate::register;
 use crate::tests_exec_waterfall::{lift_compute, mubuf_store_dword, sop1, sopp, vop1};
-use crate::tests_ir_eval::{as_u32, eval_module, eval_module_with_buffer, stored, vop1_mov_lit};
+use crate::tests_ir_eval::{
+    as_u32, eval_module, eval_module_with_global_mem, stored, vop1_mov_lit,
+};
 
 const VGPR0: u16 = 256;
 const VGPR1: u16 = 257;
@@ -378,31 +380,32 @@ fn lifts_u16_and_i16_vopc_e32_and_e64_with_opsel_and_vcmpx_exec_write() {
 fn lifts_flat_and_global_sub_dword_loads_d16_and_stores() {
     let mut words = Vec::new();
     words.extend_from_slice(&vop1_mov_lit(0, 0x100));
-    words.extend_from_slice(&flat_inst(2, FLAT_LOAD_UBYTE, 1, 0, 0, 0));
-    words.extend_from_slice(&flat_inst(2, FLAT_LOAD_SBYTE, 2, 0, 0, 0));
-    words.extend_from_slice(&flat_inst(2, FLAT_LOAD_SBYTE, 3, 0, 0, 1));
-    words.extend_from_slice(&flat_inst(2, FLAT_LOAD_USHORT, 4, 0, 0, 0));
-    words.extend_from_slice(&flat_inst(2, FLAT_LOAD_SSHORT, 5, 0, 0, 0));
-    words.extend_from_slice(&flat_inst(0, FLAT_LOAD_USHORT, 6, 0, 0, 2));
-    words.extend_from_slice(&flat_inst(1, FLAT_LOAD_SSHORT, 7, 0, 0, -4));
+    words.extend_from_slice(&vop1_mov_lit(1, 0));
+    words.extend_from_slice(&flat_inst(2, FLAT_LOAD_UBYTE, 2, 0, 0, 0));
+    words.extend_from_slice(&flat_inst(2, FLAT_LOAD_SBYTE, 3, 0, 0, 0));
+    words.extend_from_slice(&flat_inst(2, FLAT_LOAD_SBYTE, 4, 0, 0, 1));
+    words.extend_from_slice(&flat_inst(2, FLAT_LOAD_USHORT, 5, 0, 0, 0));
+    words.extend_from_slice(&flat_inst(2, FLAT_LOAD_SSHORT, 6, 0, 0, 0));
+    words.extend_from_slice(&flat_inst(0, FLAT_LOAD_USHORT, 7, 0, 0, 2));
+    words.extend_from_slice(&flat_inst(2, FLAT_LOAD_SSHORT, 8, 0, 0, -4));
 
-    for reg in 8u8..=13 {
+    for reg in 9u8..=14 {
         words.extend_from_slice(&vop1_mov_lit(reg, 0x1234_5678));
     }
-    words.extend_from_slice(&flat_inst(2, FLAT_LOAD_UBYTE_D16, 8, 0, 0, 0));
-    words.extend_from_slice(&flat_inst(2, FLAT_LOAD_UBYTE_D16_HI, 9, 0, 0, 3));
-    words.extend_from_slice(&flat_inst(2, FLAT_LOAD_SBYTE_D16, 10, 0, 0, 0));
-    words.extend_from_slice(&flat_inst(2, FLAT_LOAD_SBYTE_D16_HI, 11, 0, 0, 0));
-    words.extend_from_slice(&flat_inst(2, FLAT_LOAD_SHORT_D16, 12, 0, 0, 2));
-    words.extend_from_slice(&flat_inst(2, FLAT_LOAD_SHORT_D16_HI, 13, 0, 0, 0));
+    words.extend_from_slice(&flat_inst(2, FLAT_LOAD_UBYTE_D16, 9, 0, 0, 0));
+    words.extend_from_slice(&flat_inst(2, FLAT_LOAD_UBYTE_D16_HI, 10, 0, 0, 3));
+    words.extend_from_slice(&flat_inst(2, FLAT_LOAD_SBYTE_D16, 11, 0, 0, 0));
+    words.extend_from_slice(&flat_inst(2, FLAT_LOAD_SBYTE_D16_HI, 12, 0, 0, 0));
+    words.extend_from_slice(&flat_inst(2, FLAT_LOAD_SHORT_D16, 13, 0, 0, 2));
+    words.extend_from_slice(&flat_inst(2, FLAT_LOAD_SHORT_D16_HI, 14, 0, 0, 0));
 
-    words.extend_from_slice(&vop1_mov_lit(14, 0xABCD_EF99));
-    words.extend_from_slice(&flat_inst(2, FLAT_STORE_BYTE, 0, 0, 14, 8));
-    words.extend_from_slice(&flat_inst(2, FLAT_STORE_BYTE_D16_HI, 0, 0, 14, 9));
-    words.extend_from_slice(&flat_inst(2, FLAT_STORE_SHORT, 0, 0, 14, 10));
-    words.extend_from_slice(&flat_inst(2, FLAT_STORE_SHORT_D16_HI, 0, 0, 14, 12));
+    words.extend_from_slice(&vop1_mov_lit(15, 0xABCD_EF99));
+    words.extend_from_slice(&flat_inst(2, FLAT_STORE_BYTE, 0, 0, 15, 8));
+    words.extend_from_slice(&flat_inst(2, FLAT_STORE_BYTE_D16_HI, 0, 0, 15, 9));
+    words.extend_from_slice(&flat_inst(2, FLAT_STORE_SHORT, 0, 0, 15, 10));
+    words.extend_from_slice(&flat_inst(2, FLAT_STORE_SHORT_D16_HI, 0, 0, 15, 12));
 
-    for (idx, reg) in (1u8..=13).enumerate() {
+    for (idx, reg) in (2u8..=14).enumerate() {
         let Ok(off) = u16::try_from(idx * 4) else {
             panic!("offset overflow");
         };
@@ -410,14 +413,29 @@ fn lifts_flat_and_global_sub_dword_loads_d16_and_stores() {
     }
     words.push(sopp(SOPP_OP_ENDPGM, 0));
 
+    let module = lift_compute(&words, WaveSize::Wave32);
+    assert!(module.blocks.iter().any(|b| {
+        b.instructions
+            .iter()
+            .any(|i| matches!(i.op, IrOp::GlobalLoad { .. }))
+    }));
+    assert!(module.blocks.iter().any(|b| {
+        b.instructions
+            .iter()
+            .any(|i| matches!(i.op, IrOp::GlobalAtomicCompareExchange { .. }))
+    }));
+    assert!(!module.blocks.iter().any(|b| {
+        b.instructions
+            .iter()
+            .any(|i| matches!(i.op, IrOp::GlobalAtomic { .. }))
+    }));
     let initial = BTreeMap::from([
-        (0xFCu32, 0x0000_8002u32),
+        (0xFCu64, 0x0000_8002u32),
         (0x100, 0xF07F_8085),
         (0x108, 0x1122_3344),
         (0x10C, 0x5566_7788),
     ]);
-    let (stores, buffer) =
-        eval_module_with_buffer(&lift_compute(&words, WaveSize::Wave32), initial);
+    let (stores, global_mem) = eval_module_with_global_mem(&module, initial);
     assert_eq!(as_u32(stored(&stores, 0)), 0x0000_0085);
     assert_eq!(as_u32(stored(&stores, 4)), 0xFFFF_FF85);
     assert_eq!(as_u32(stored(&stores, 8)), 0xFFFF_FF80);
@@ -433,6 +451,6 @@ fn lifts_flat_and_global_sub_dword_loads_d16_and_stores() {
     assert_eq!(as_u32(stored(&stores, 44)), 0x1234_F07F);
     assert_eq!(as_u32(stored(&stores, 48)), 0x8085_5678);
 
-    assert_eq!(buffer.get(&0x108), Some(&0xEF99_CD99));
-    assert_eq!(buffer.get(&0x10C), Some(&0x5566_ABCD));
+    assert_eq!(global_mem.get(&0x108), Some(&0xEF99_CD99));
+    assert_eq!(global_mem.get(&0x10C), Some(&0x5566_ABCD));
 }

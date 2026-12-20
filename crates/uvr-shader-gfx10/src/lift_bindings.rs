@@ -3,9 +3,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use uvr_shader_core::{
-    BindingCount, IrBlock, IrErrorKind, IrOp, ResourceBinding, ResourceKind, SAMPLER_HEAP_BINDING,
-    SAMPLER_HEAP_DESCRIPTOR_SET, SamplerDesc, SamplerRef, ShaderError,
-    resource_heap_fallback_binding_in_group,
+    BindingCount, GLOBAL_VA_TABLE_BINDING, GLOBAL_VA_TABLE_DESCRIPTOR_SET, IrBlock, IrErrorKind,
+    IrOp, ResourceBinding, ResourceKind, SAMPLER_HEAP_BINDING, SAMPLER_HEAP_DESCRIPTOR_SET,
+    SamplerDesc, SamplerRef, ShaderError, resource_heap_fallback_binding_in_group,
 };
 
 use crate::descriptor_flow::ResolvedBindings;
@@ -66,6 +66,7 @@ struct UsedBindings {
     loaded_textures: BTreeSet<u32>,
     samplers: BTreeSet<u32>,
     uses_sampler_heap: bool,
+    uses_global_va_table: bool,
     storage_textures: BTreeSet<u32>,
 }
 
@@ -81,6 +82,12 @@ fn collect_used_bindings(blocks: &[IrBlock]) -> UsedBindings {
                 | IrOp::BufferAtomic { binding_index, .. }
                 | IrOp::BufferAtomicCompareExchange { binding_index, .. } => {
                     usage.write_buffers.extend([binding_index]);
+                }
+                IrOp::GlobalLoad { .. }
+                | IrOp::GlobalStore { .. }
+                | IrOp::GlobalAtomic { .. }
+                | IrOp::GlobalAtomicCompareExchange { .. } => {
+                    usage.uses_global_va_table = true;
                 }
                 IrOp::ImageLoad {
                     texture_binding, ..
@@ -214,6 +221,25 @@ fn explicit_bindings_valid(
     })
 }
 
+fn append_special_bindings(bindings: &mut Vec<ResourceBinding>, usage: &UsedBindings) {
+    if usage.uses_sampler_heap && !bindings.iter().any(|b| b.kind.is_sampler_heap()) {
+        bindings.push(ResourceBinding::new(
+            SAMPLER_HEAP_DESCRIPTOR_SET,
+            SAMPLER_HEAP_BINDING,
+            ResourceKind::SamplerHeap,
+            BindingCount::Unbounded,
+        ));
+    }
+    if usage.uses_global_va_table && !bindings.iter().any(|b| b.kind.is_global_va_table()) {
+        bindings.push(ResourceBinding::new(
+            GLOBAL_VA_TABLE_DESCRIPTOR_SET,
+            GLOBAL_VA_TABLE_BINDING,
+            ResourceKind::GlobalVaTable,
+            BindingCount::Fixed(1),
+        ));
+    }
+}
+
 pub fn reconcile_bindings(
     explicit: &[ResourceBinding],
     blocks: &[IrBlock],
@@ -246,14 +272,7 @@ pub fn reconcile_bindings(
                 ));
             }
         }
-        if usage.uses_sampler_heap && !reconciled.iter().any(|b| b.kind.is_sampler_heap()) {
-            reconciled.push(ResourceBinding::new(
-                SAMPLER_HEAP_DESCRIPTOR_SET,
-                SAMPLER_HEAP_BINDING,
-                ResourceKind::SamplerHeap,
-                BindingCount::Unbounded,
-            ));
-        }
+        append_special_bindings(&mut reconciled, &usage);
         return reconciled;
     }
 
@@ -297,13 +316,6 @@ pub fn reconcile_bindings(
             BindingCount::Fixed(1),
         ));
     }
-    if usage.uses_sampler_heap {
-        bindings.push(ResourceBinding::new(
-            SAMPLER_HEAP_DESCRIPTOR_SET,
-            SAMPLER_HEAP_BINDING,
-            ResourceKind::SamplerHeap,
-            BindingCount::Unbounded,
-        ));
-    }
+    append_special_bindings(&mut bindings, &usage);
     bindings
 }

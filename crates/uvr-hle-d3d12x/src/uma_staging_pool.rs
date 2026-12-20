@@ -3,7 +3,8 @@
 use std::num::NonZeroU64;
 
 use uvr_gfx_core::{
-    BufferDesc, BufferHandle, BufferUsageFlags, GraphicsDevice, MemoryRole, SubmissionTicket,
+    BufferDesc, BufferHandle, BufferUsageFlags, GpuFeatureFlags, GraphicsDevice, MemoryRole,
+    SubmissionTicket,
 };
 
 use crate::error::D3D12XError;
@@ -71,14 +72,22 @@ pub(crate) fn create_uma_staging_buffer(
     byte_size: u64,
 ) -> Result<BufferHandle, D3D12XError> {
     let size = NonZeroU64::new(byte_size).ok_or(D3D12XError::InvalidArgument)?;
+    let mut usage = BufferUsageFlags::VERTEX
+        | BufferUsageFlags::INDEX
+        | BufferUsageFlags::UNIFORM
+        | BufferUsageFlags::STORAGE
+        | BufferUsageFlags::TRANSFER_SRC
+        | BufferUsageFlags::TRANSFER_DST;
+    if gpu_device
+        .capabilities()
+        .features
+        .contains(GpuFeatureFlags::BUFFER_DEVICE_ADDRESS)
+    {
+        usage |= BufferUsageFlags::DEVICE_ADDRESS;
+    }
     let desc = BufferDesc {
         size,
-        usage: BufferUsageFlags::VERTEX
-            | BufferUsageFlags::INDEX
-            | BufferUsageFlags::UNIFORM
-            | BufferUsageFlags::STORAGE
-            | BufferUsageFlags::TRANSFER_SRC
-            | BufferUsageFlags::TRANSFER_DST,
+        usage,
         role: MemoryRole::Upload,
     };
     gpu_device.create_buffer(&desc).map_err(D3D12XError::from)
@@ -201,3 +210,7 @@ pub(crate) fn destroy_uma_staging_buffer(gpu_device: &dyn GraphicsDevice, buffer
         eprintln!("uvr-hle-d3d12x: destroy UMA staging buffer failed: {err}");
     }
 }
+
+#[cfg(test)]
+#[path = "tests_uma_staging_pool.rs"]
+mod tests;

@@ -7,6 +7,7 @@ pub mod capabilities;
 pub mod command;
 pub mod error;
 mod error_kinds;
+pub mod global_va_table;
 pub mod gpl;
 pub mod hud;
 pub mod image;
@@ -39,6 +40,13 @@ pub use command::{
 pub use error::{
     DriverStatus, GfxError, GfxOperation, PipelineErrorKind, PresentationFailureKind,
     ProbeFailureKind,
+};
+pub use global_va_table::{
+    GLOBAL_VA_TABLE_BINDING, GLOBAL_VA_TABLE_DESCRIPTOR_SET, GLOBAL_VA_TABLE_ENTRY_BYTES,
+    GLOBAL_VA_TABLE_ENTRY_DWORDS, GLOBAL_VA_TABLE_ENTRY_GUEST_END_DWORD,
+    GLOBAL_VA_TABLE_ENTRY_GUEST_START_DWORD, GLOBAL_VA_TABLE_ENTRY_HOST_DELTA_DWORD,
+    GLOBAL_VA_TABLE_HEADER_BYTES, GLOBAL_VA_TABLE_HEADER_DWORDS,
+    GLOBAL_VA_TABLE_HEADER_ENTRY_COUNT_DWORD, GlobalVaTableEntry, GlobalVaTableHeader,
 };
 pub use gpl::{
     CompiledShaderStage, CreatedPipeline, CreatedPipelineLibrary, DescriptorBindingKind,
@@ -109,6 +117,7 @@ pub trait GraphicsDevice: Send + Sync {
     fn memory_stats(&self) -> Result<MemoryPoolStats, GfxError>;
     fn create_buffer(&self, desc: &BufferDesc) -> Result<BufferHandle, GfxError>;
     fn destroy_buffer(&self, handle: BufferHandle) -> Result<(), GfxError>;
+    fn buffer_device_address(&self, handle: BufferHandle) -> Result<u64, GfxError>;
     fn create_image(&self, desc: &ImageDesc) -> Result<ImageHandle, GfxError>;
     fn destroy_image(&self, handle: ImageHandle) -> Result<(), GfxError>;
     fn create_sampler_heap_set(

@@ -278,6 +278,7 @@ impl Tier1PipelineResolver {
                                 sampler_table_slot_limits: pipeline.sampler_table_slot_limits,
                                 inline_samplers: pipeline.inline_samplers,
                                 uses_sampler_heap: pipeline.uses_sampler_heap,
+                                uses_global_va_table: pipeline.uses_global_va_table,
                                 compute_workgroup_size: pipeline.compute_workgroup_size,
                             },
                         },
@@ -405,6 +406,11 @@ impl PipelineResolver for Tier1PipelineResolver {
 
     fn pipeline_uses_sampler_heap(&self, handle: PipelineHandle) -> bool {
         self.pipeline_meta(handle, |meta| meta.uses_sampler_heap)
+            .unwrap_or(false)
+    }
+
+    fn pipeline_uses_global_va_table(&self, handle: PipelineHandle) -> bool {
+        self.pipeline_meta(handle, |meta| meta.uses_global_va_table)
             .unwrap_or(false)
     }
 

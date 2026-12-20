@@ -8,6 +8,7 @@ use uvr_gfx_core::{
 
 use crate::descriptor_table_cache::DescriptorTableCache;
 use crate::error::D3D12XError;
+use crate::global_va_table::{GlobalVaTableReservation, sync_global_va_table};
 use crate::queue_com::resolve_pending_fence_waits;
 use crate::queue_flush::{
     BufferPageDigestCommit, PersistentFlushJob, ResolvedSourceFlushes, resolve_source_flushes,
@@ -38,6 +39,8 @@ pub(crate) struct PreparedExecution {
     pub digest_commits: Vec<ImageDigestCommit>,
     pub buffer_digest_commits: Vec<BufferPageDigestCommit>,
     pub gpu_written_images: Vec<ImageHandle>,
+    pub global_va_table_reservation: Option<GlobalVaTableReservation>,
+    pub obsolete_global_va_buffers: Option<(Arc<dyn GraphicsDevice>, Vec<BufferHandle>)>,
     pub submission: Option<GpuSubmission>,
 }
 
@@ -73,6 +76,7 @@ fn uma_prep_staging_bytes(uma_prep: Option<&UmaStagingPrep>) -> Option<u64> {
     let prep = uma_prep?;
     let has_refs = !prep.packed.offsets.is_empty()
         || !prep.packed.root_view_offsets.is_empty()
+        || !prep.packed.global_va_raw_offsets.is_empty()
         || !prep.packed.rectlist_draws.is_empty()
         || !prep.packed.image_uploads.is_empty();
     if prep.packed.bytes.is_empty() || !has_refs {
@@ -121,11 +125,24 @@ fn translate_prepared_execution(
         emit_uma_image_upload_prefix(active_staging, &prep.packed.image_uploads, &mut gpu_ops);
     }
     sync_bound_sampler_heaps(tables, ctx.dev_handle, ctx.recorded_ops, ctx.live_guest_mem)?;
+    let global_va_sync = sync_global_va_table(
+        tables,
+        ctx.dev_handle,
+        ctx.recorded_ops,
+        active_staging,
+        uma_prep.as_ref(),
+        &mut flushes,
+    )?;
+    let global_va_binding = global_va_sync
+        .reservation
+        .as_ref()
+        .map(GlobalVaTableReservation::binding);
     let translated = translate_recorded_ops(
         tables,
         ctx.dev_handle,
         ctx.recorded_ops,
         uma_view,
+        global_va_binding,
         ctx.live_guest_mem,
         desc_cache,
     );
@@ -151,6 +168,8 @@ fn translate_prepared_execution(
         digest_commits,
         buffer_digest_commits: resolved_flushes.digest_commits,
         gpu_written_images: translated.written_images,
+        global_va_table_reservation: global_va_sync.reservation,
+        obsolete_global_va_buffers: global_va_sync.retired_buffers,
         submission,
     })
 }

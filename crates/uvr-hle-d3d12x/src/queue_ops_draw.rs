@@ -22,6 +22,7 @@ pub(crate) struct DrawTranslateCtx<'a> {
     pub tables: &'a ObjectTables,
     pub dev_handle: u64,
     pub uma_staging: Option<UmaStagingView<'a>>,
+    pub global_va_table: Option<(BufferHandle, u64)>,
     pub live_guest_mem: bool,
 }
 
@@ -30,12 +31,14 @@ impl<'a> DrawTranslateCtx<'a> {
         tables: &'a ObjectTables,
         dev_handle: u64,
         uma_staging: Option<UmaStagingView<'a>>,
+        global_va_table: Option<(BufferHandle, u64)>,
         live_guest_mem: bool,
     ) -> Self {
         Self {
             tables,
             dev_handle,
             uma_staging,
+            global_va_table,
             live_guest_mem,
         }
     }
@@ -136,50 +139,42 @@ fn build_root_descriptor_writes(
     desc_cache: &mut DescriptorTableCache,
     inputs: &RootBindingInputs<'_>,
 ) -> (Vec<DescriptorBindingWrite>, Option<SamplerHeapSetHandle>) {
-    let (
-        resource_slot_limit,
-        sampler_slot_limit,
-        table_slot_limits,
-        sampler_table_slot_limits,
-        inline_samplers,
-        uses_sampler_heap,
-    ) = ctx.tables.devices.get(&ctx.dev_handle).map_or(
-        (None, None, None, None, &[][..], false),
-        |dev| {
-            (
-                dev.pipeline_descriptor_slots.get(&inputs.pipeline).copied(),
-                dev.pipeline_sampler_slots.get(&inputs.pipeline).copied(),
-                dev.pipeline_table_slot_limits
-                    .get(&inputs.pipeline)
-                    .map(Vec::as_slice),
-                dev.pipeline_sampler_table_slot_limits
-                    .get(&inputs.pipeline)
-                    .map(Vec::as_slice),
-                dev.pipeline_inline_samplers
-                    .get(&inputs.pipeline)
-                    .map_or(&[][..], Vec::as_slice),
-                dev.pipeline_uses_sampler_heap
-                    .get(&inputs.pipeline)
-                    .copied()
-                    .unwrap_or(false),
-            )
-        },
-    );
+    let dev = ctx.tables.devices.get(&ctx.dev_handle);
+    let uses_sampler_heap = dev
+        .and_then(|d| d.pipeline_uses_sampler_heap.get(&inputs.pipeline).copied())
+        .unwrap_or(false);
+    let global_va_table = dev
+        .filter(|d| {
+            d.pipeline_uses_global_va_table
+                .get(&inputs.pipeline)
+                .copied()
+                .unwrap_or(false)
+        })
+        .and(ctx.global_va_table);
     let writes = build_descriptor_writes(
         ctx,
         desc_cache,
         &DescriptorWriteInputs {
-            inline_samplers,
+            inline_samplers: dev
+                .and_then(|d| d.pipeline_inline_samplers.get(&inputs.pipeline))
+                .map_or(&[][..], Vec::as_slice),
             root_views: inputs.root_views,
             root_tables: inputs.root_tables,
             root_signature: inputs.root_signature,
             pso_root_layout: inputs.pso_root_layout,
             bound_sampler_heap: inputs.bound_sampler_heap,
-            resource_slot_limit,
-            sampler_slot_limit,
-            table_slot_limits,
-            sampler_table_slot_limits,
+            resource_slot_limit: dev
+                .and_then(|d| d.pipeline_descriptor_slots.get(&inputs.pipeline).copied()),
+            sampler_slot_limit: dev
+                .and_then(|d| d.pipeline_sampler_slots.get(&inputs.pipeline).copied()),
+            table_slot_limits: dev
+                .and_then(|d| d.pipeline_table_slot_limits.get(&inputs.pipeline))
+                .map(Vec::as_slice),
+            sampler_table_slot_limits: dev
+                .and_then(|d| d.pipeline_sampler_table_slot_limits.get(&inputs.pipeline))
+                .map(Vec::as_slice),
             uses_sampler_heap,
+            global_va_table,
         },
     );
     let sampler_heap = uses_sampler_heap

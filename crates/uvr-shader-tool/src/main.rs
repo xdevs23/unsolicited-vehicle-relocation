@@ -185,6 +185,8 @@ where
             features.remove(LoweringFeatureFlags::DEMOTE_TO_HELPER);
         } else if arg == "--no-sampler-heap" {
             features.remove(LoweringFeatureFlags::SAMPLER_HEAP_INDEXING);
+        } else if arg == "--no-bda" {
+            features.remove(LoweringFeatureFlags::BUFFER_DEVICE_ADDRESS);
         } else if arg.to_str().is_some_and(|s| s.starts_with("--")) {
             return Err(ToolError::Args(ArgError::UnknownFlag {
                 flag: arg.to_string_lossy().into_owned(),
@@ -330,7 +332,7 @@ fn main() -> ExitCode {
         Err(err) => {
             report_error(&err);
             eprintln!(
-                "usage: uvr-shader-tool <shader-container-path> [--emit-spirv <out.spv> --subgroup-size N --subgroup-min N --subgroup-max N --max-shared-bytes N --max-ubo-bytes N] [--no-fp16] [--no-int16] [--no-demote] [--no-sampler-heap]"
+                "usage: uvr-shader-tool <shader-container-path> [--emit-spirv <out.spv> --subgroup-size N --subgroup-min N --subgroup-max N --max-shared-bytes N --max-ubo-bytes N] [--no-fp16] [--no-int16] [--no-demote] [--no-sampler-heap] [--no-bda]"
             );
             return ExitCode::from(2);
         }
@@ -350,6 +352,8 @@ mod tests_bvh_spirv;
 mod tests_cfg_spirv;
 #[cfg(test)]
 mod tests_ds_sub_dword_spirv;
+#[cfg(test)]
+mod tests_global_va_spirv;
 #[cfg(test)]
 mod tests_sampler_heap_spirv;
 #[cfg(test)]

@@ -23,6 +23,8 @@ mod tests_driver_cache_hit;
 #[cfg(test)]
 mod tests_fixtures;
 #[cfg(test)]
+mod tests_global_va;
+#[cfg(test)]
 mod tests_inline_samplers;
 #[cfg(test)]
 mod tests_mock;

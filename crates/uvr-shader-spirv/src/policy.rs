@@ -105,6 +105,17 @@ fn validate_required_target_features(
     usage: &ModuleUsage,
     target: &LoweringTarget,
 ) -> Result<(), ShaderError> {
+    if (usage.uses_global_memory
+        || usage
+            .feature_needs
+            .contains(LoweringFeatureFlags::BUFFER_DEVICE_ADDRESS))
+        && !target.supports_buffer_device_address()
+    {
+        return Err(ShaderError::EmissionFailed {
+            stage,
+            reason: EmissionErrorKind::UnsupportedGlobalMemory,
+        });
+    }
     if usage.feature_needs.contains(LoweringFeatureFlags::FLOAT64) && !target.supports_float64() {
         return Err(ShaderError::EmissionFailed {
             stage,

@@ -116,7 +116,9 @@ fn op_produces_dual(
         | IrOp::BufferLoad {
             byte_offset: value, ..
         } => dual.contains(value),
-        IrOp::SharedLoad { byte_offset } => has_padded_tail || dual.contains(byte_offset),
+        IrOp::SharedLoad { byte_offset } | IrOp::GlobalLoad { addr: byte_offset } => {
+            has_padded_tail || dual.contains(byte_offset)
+        }
         IrOp::Binary { lhs, rhs, .. }
         | IrOp::Compare { lhs, rhs, .. }
         | IrOp::Insert {
@@ -148,8 +150,10 @@ fn op_produces_dual(
             .any(|(pred, id)| reachable_blocks.contains(pred) && dual.contains(id)),
         IrOp::BufferAtomic { .. }
         | IrOp::SharedAtomic { .. }
+        | IrOp::GlobalAtomic { .. }
         | IrOp::BufferAtomicCompareExchange { .. }
         | IrOp::SharedAtomicCompareExchange { .. }
+        | IrOp::GlobalAtomicCompareExchange { .. }
         | IrOp::ImageAtomic { .. }
         | IrOp::ImageAtomicCompareExchange { .. } => true,
         IrOp::ImageQuerySize { .. }
@@ -159,7 +163,9 @@ fn op_produces_dual(
         IrOp::Const { .. }
         | IrOp::LoadRootConstant { .. }
         | IrOp::LoadInput { .. }
+        | IrOp::IsHelperInvocation
         | IrOp::BufferStore { .. }
+        | IrOp::GlobalStore { .. }
         | IrOp::ImageStore { .. }
         | IrOp::SharedStore { .. }
         | IrOp::StoreOutput { .. }

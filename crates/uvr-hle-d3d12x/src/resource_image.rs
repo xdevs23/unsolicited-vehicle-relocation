@@ -5,8 +5,8 @@ use std::num::{NonZeroU32, NonZeroU64};
 use std::sync::Arc;
 
 use uvr_gfx_core::{
-    BufferDesc, BufferHandle, BufferUsageFlags, GfxError, GraphicsDevice, ImageDesc,
-    ImageDimension, ImageHandle, ImageUsageFlags, MemoryRole, PixelFormat,
+    BufferDesc, BufferHandle, BufferUsageFlags, GfxError, GpuFeatureFlags, GraphicsDevice,
+    ImageDesc, ImageDimension, ImageHandle, ImageUsageFlags, MemoryRole, PixelFormat,
 };
 
 use crate::abi::{
@@ -353,15 +353,23 @@ pub(crate) fn create_backing_gpu_buffer(
     let Some(size_nz) = NonZeroU64::new(byte_size) else {
         return BackingCreateOutcome::PermanentFailure;
     };
+    let mut usage = BufferUsageFlags::TRANSFER_SRC
+        | BufferUsageFlags::TRANSFER_DST
+        | BufferUsageFlags::UNIFORM
+        | BufferUsageFlags::STORAGE
+        | BufferUsageFlags::VERTEX
+        | BufferUsageFlags::INDEX
+        | BufferUsageFlags::INDIRECT;
+    if dev
+        .capabilities()
+        .features
+        .contains(GpuFeatureFlags::BUFFER_DEVICE_ADDRESS)
+    {
+        usage |= BufferUsageFlags::DEVICE_ADDRESS;
+    }
     let buf_desc = BufferDesc {
         size: size_nz,
-        usage: BufferUsageFlags::TRANSFER_SRC
-            | BufferUsageFlags::TRANSFER_DST
-            | BufferUsageFlags::UNIFORM
-            | BufferUsageFlags::STORAGE
-            | BufferUsageFlags::VERTEX
-            | BufferUsageFlags::INDEX
-            | BufferUsageFlags::INDIRECT,
+        usage,
         role: map_memory_role(heap_props),
     };
     match dev.create_buffer(&buf_desc) {

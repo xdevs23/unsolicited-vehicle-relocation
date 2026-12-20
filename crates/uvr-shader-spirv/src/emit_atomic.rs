@@ -219,15 +219,14 @@ impl Emitter<'_> {
         Ok(observed)
     }
 
-    fn emit_atomic_word(
+    pub(crate) fn emit_atomic_word_at_ptr(
         &mut self,
         op: AtomicOp,
-        target: AtomicTarget,
-        loc: AtomicAddr,
+        ptr: Word,
+        scope_kind: Scope,
         val: Word,
     ) -> Result<Word, ShaderError> {
         let u32_ty = self.types.scalar_ty(&mut self.builder, ScalarType::U32);
-        let (ptr, scope_kind) = self.emit_atomic_ptr(target, loc)?;
         let scope = self.types.scope_const(&mut self.builder, scope_kind);
         let sem = self
             .types
@@ -271,15 +270,14 @@ impl Emitter<'_> {
         .map_err(|_| self.err(EmissionErrorKind::BuilderFailed))
     }
 
-    fn emit_cas_word(
+    pub(crate) fn emit_cas_word_at_ptr(
         &mut self,
-        target: AtomicTarget,
-        loc: AtomicAddr,
+        ptr: Word,
+        scope_kind: Scope,
         cmp: Word,
         val: Word,
     ) -> Result<Word, ShaderError> {
         let u32_ty = self.types.scalar_ty(&mut self.builder, ScalarType::U32);
-        let (ptr, scope_kind) = self.emit_atomic_ptr(target, loc)?;
         let scope = self.types.scope_const(&mut self.builder, scope_kind);
         let sem = self
             .types
@@ -287,6 +285,28 @@ impl Emitter<'_> {
         self.builder
             .atomic_compare_exchange(u32_ty, None, ptr, scope, sem, sem, val, cmp)
             .map_err(|_| self.err(EmissionErrorKind::BuilderFailed))
+    }
+
+    fn emit_atomic_word(
+        &mut self,
+        op: AtomicOp,
+        target: AtomicTarget,
+        loc: AtomicAddr,
+        val: Word,
+    ) -> Result<Word, ShaderError> {
+        let (ptr, scope_kind) = self.emit_atomic_ptr(target, loc)?;
+        self.emit_atomic_word_at_ptr(op, ptr, scope_kind, val)
+    }
+
+    fn emit_cas_word(
+        &mut self,
+        target: AtomicTarget,
+        loc: AtomicAddr,
+        cmp: Word,
+        val: Word,
+    ) -> Result<Word, ShaderError> {
+        let (ptr, scope_kind) = self.emit_atomic_ptr(target, loc)?;
+        self.emit_cas_word_at_ptr(ptr, scope_kind, cmp, val)
     }
 
     fn emit_atomic_action(

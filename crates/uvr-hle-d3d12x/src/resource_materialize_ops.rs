@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: MIT
 
+use crate::abi::D3D12_RESOURCE_DIMENSION_BUFFER;
 use crate::descriptor_table_cache::DescriptorTableCache;
 use crate::error::D3D12XError;
+use crate::global_va_table::recorded_ops_use_global_va_table;
 use crate::resource_image_upgrade::resource_needs_image_upgrade;
 use crate::resource_materialize::{ensure_resource_backing_gpu, mark_resource_attachment_usage};
 use crate::state::{
@@ -30,6 +32,30 @@ fn collect_root_binding_resources(
         } => out.push(resource_handle),
         CbvSrvUavDescriptor::RawUmaBuffer { .. } => {}
     });
+}
+
+fn push_unmaterialized_global_va_buffers(
+    tables: &ObjectTables,
+    dev_handle: u64,
+    recorded_ops: &[RecordedCmdOp],
+    handles: &mut Vec<u64>,
+) {
+    if !recorded_ops_use_global_va_table(tables, dev_handle, recorded_ops) {
+        return;
+    }
+    let Some(dev) = tables.devices.get(&dev_handle) else {
+        return;
+    };
+    for (entry, _) in dev.va_map.all_entries() {
+        if entry.buffer.is_none()
+            && tables
+                .resources
+                .get(&entry.resource_handle)
+                .is_some_and(|r| r.desc.dimension == D3D12_RESOURCE_DIMENSION_BUFFER)
+        {
+            handles.push(entry.resource_handle);
+        }
+    }
 }
 
 fn collect_unmaterialized_ops_resources(
@@ -115,6 +141,7 @@ fn collect_unmaterialized_ops_resources(
             RecordedCmdOp::MemoryBarrier { .. } | RecordedCmdOp::WriteValue { .. } => {}
         }
     }
+    push_unmaterialized_global_va_buffers(tables, dev_handle, recorded_ops, &mut handles);
     handles.retain(|h| {
         tables.resources.get(h).is_some_and(|r| {
             r.gpu_device.is_some()

@@ -315,6 +315,27 @@ impl BufferTable {
             .ok_or_else(|| VulkanError::from(GfxError::InvalidBufferHandle { handle }))
     }
 
+    pub fn device_address(
+        &self,
+        device: &ash::Device,
+        handle: BufferHandle,
+    ) -> Result<u64, VulkanError> {
+        let record = self
+            .buffers
+            .get(&handle)
+            .ok_or(GfxError::InvalidBufferHandle { handle })?;
+        if !record.usage.contains(BufferUsageFlags::DEVICE_ADDRESS) {
+            return Err(VulkanError::from(GfxError::UnsupportedFeature {
+                missing: GpuFeatureFlags::BUFFER_DEVICE_ADDRESS,
+            }));
+        }
+        let info = vk::BufferDeviceAddressInfo::default().buffer(record.buffer);
+        // SAFETY: `device` is a live logical device with `bufferDeviceAddress` enabled (verified
+        // at buffer creation whenever `BufferUsageFlags::DEVICE_ADDRESS` is present), and
+        // `record.buffer` was created with `SHADER_DEVICE_ADDRESS` and bound to `DEVICE_ADDRESS` memory.
+        Ok(unsafe { device.get_buffer_device_address(&info) })
+    }
+
     pub fn record_ticket(&mut self, handle: BufferHandle, ticket: SubmissionTicket) {
         if let Some(record) = self.buffers.get_mut(&handle) {
             record.tickets.record(ticket);

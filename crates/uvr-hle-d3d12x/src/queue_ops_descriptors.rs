@@ -3,8 +3,8 @@
 use std::collections::{HashMap, HashSet};
 
 use uvr_gfx_core::{
-    BufferHandle, DescriptorBindingWrite, DescriptorResourceRef, InlineSamplerBinding,
-    RootArgumentLayout, SamplerDesc,
+    BufferHandle, DescriptorBindingWrite, DescriptorResourceRef, GLOBAL_VA_TABLE_BINDING,
+    GLOBAL_VA_TABLE_DESCRIPTOR_SET, InlineSamplerBinding, RootArgumentLayout, SamplerDesc,
 };
 
 use crate::abi::{D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, descriptor_increment_size};
@@ -308,6 +308,7 @@ pub(crate) struct DescriptorWriteInputs<'a> {
     pub table_slot_limits: Option<&'a [(u32, u32)]>,
     pub sampler_table_slot_limits: Option<&'a [(u32, u32)]>,
     pub uses_sampler_heap: bool,
+    pub global_va_table: Option<(BufferHandle, u64)>,
 }
 
 fn append_resource_table_entries(
@@ -447,6 +448,13 @@ pub(crate) fn build_descriptor_writes(
             None => None,
         };
         append_bound_sampler_heap(ctx, heap_handle, bound_heap_limit, &mut out);
+    }
+    if let Some((buffer, range)) = inputs.global_va_table {
+        out.push(
+            GLOBAL_VA_TABLE_DESCRIPTOR_SET,
+            GLOBAL_VA_TABLE_BINDING,
+            buf_ref(buffer, 0, range),
+        );
     }
     out.writes
 }

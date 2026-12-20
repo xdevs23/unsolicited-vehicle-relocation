@@ -104,8 +104,11 @@ pub fn emit_capabilities_and_extensions(
     if plan.native_f64() {
         builder.capability(Capability::Float64);
     }
-    if plan.native_i64() {
+    if plan.native_i64() || plan.usage.uses_global_memory {
         builder.capability(Capability::Int64);
+    }
+    if plan.usage.uses_global_memory {
+        builder.capability(Capability::PhysicalStorageBufferAddresses);
     }
     if plan.use_demote_ext() {
         builder.extension("SPV_EXT_demote_to_helper_invocation");

@@ -8,6 +8,7 @@ use uvr_runtime_core::PhysicalPageStore;
 
 use crate::descriptor_table_cache::DescriptorTableCache;
 use crate::error::D3D12XError;
+use crate::global_va_table::collect_raw_uma_global_va_candidates;
 use crate::rectlist::expand_rectlist_vertices;
 use crate::state::{
     BoundIndexBuffer, BufferSource, CbvSrvUavDescriptor, D3D12XInner, ObjectTables, RecordedCmdOp,
@@ -61,6 +62,7 @@ pub(crate) struct PackedUmaStaging {
     pub bytes: Vec<u8>,
     pub offsets: HashMap<(u64, u64), u64>,
     pub root_view_offsets: HashMap<u64, (u64, u64)>,
+    pub global_va_raw_offsets: HashMap<u64, (u64, u64)>,
     pub rectlist_draws: HashMap<usize, u64>,
     pub image_uploads: Vec<PendingImageUpload>,
     pub image_digest_commits: Vec<ImageDigestCommit>,
@@ -89,6 +91,7 @@ pub(crate) struct UmaStagingSnapshot {
     max_buffer_size: Option<u64>,
     raw_slices: BTreeSet<(u64, u64)>,
     root_view_vas: BTreeSet<u64>,
+    global_va_raw_vas: BTreeSet<u64>,
     rectlist_candidates: Vec<RectlistCandidate>,
     image_candidates: Vec<UmaImageCandidate>,
 }
@@ -325,6 +328,8 @@ pub(crate) fn snapshot_uma_staging(
         .map_or(MIN_UMA_SLICE_ALIGN, |a| a.max(MIN_UMA_SLICE_ALIGN));
     let (raw_slices, root_view_vas) =
         collect_raw_uma_slices(tables, recorded_ops, live_guest_mem, desc_cache);
+    let global_va_raw_vas =
+        collect_raw_uma_global_va_candidates(tables, dev_handle, recorded_ops, live_guest_mem);
     let rectlist_candidates = snapshot_rectlist_draws(tables, recorded_ops, live_guest_mem);
     let image_candidates = snapshot_uma_image_candidates(
         tables,
@@ -336,6 +341,7 @@ pub(crate) fn snapshot_uma_staging(
     )?;
     if raw_slices.is_empty()
         && root_view_vas.is_empty()
+        && global_va_raw_vas.is_empty()
         && rectlist_candidates.is_empty()
         && image_candidates.is_empty()
     {
@@ -347,6 +353,7 @@ pub(crate) fn snapshot_uma_staging(
         max_buffer_size,
         raw_slices,
         root_view_vas,
+        global_va_raw_vas,
         rectlist_candidates,
         image_candidates,
     }))
@@ -379,6 +386,16 @@ pub(crate) fn pack_uma_staging(
         let len_u64 = u64::try_from(slice_bytes.len()).map_err(|_| D3D12XError::OutOfMemory)?;
         root_view_entries.push((gpu_va, (offset_u64, len_u64)));
     }
+    let mut global_va_raw_offsets = HashMap::with_capacity(snapshot.global_va_raw_vas.len());
+    for gpu_va in snapshot.global_va_raw_vas {
+        let Some(slice_bytes) = read_live_uma_bounded(gpu_va, MAX_ROOT_VIEW_UMA_BYTES, page_store)?
+        else {
+            continue;
+        };
+        let offset_u64 = append_aligned_uma_slice(&mut bytes, snapshot.entry_align, &slice_bytes)?;
+        let len_u64 = u64::try_from(slice_bytes.len()).map_err(|_| D3D12XError::OutOfMemory)?;
+        global_va_raw_offsets.extend([(gpu_va, (offset_u64, len_u64))]);
+    }
     let rectlist_draws = pack_rectlist_candidates(
         snapshot.rectlist_candidates,
         snapshot.entry_align,
@@ -400,6 +417,7 @@ pub(crate) fn pack_uma_staging(
             bytes,
             offsets,
             root_view_offsets: root_view_entries.into_iter().collect(),
+            global_va_raw_offsets,
             rectlist_draws,
             image_uploads: images.uploads,
             image_digest_commits: images.digest_commits,

@@ -3,8 +3,8 @@
 use std::collections::HashSet;
 
 use uvr_gfx_core::{
-    ClearColorOp, ClearDepthStencilOp, DrawIndexedOp, DrawOp, ImageHandle, MemoryBarrierOp,
-    RecordedGpuOp, RenderingPassOp,
+    BufferHandle, ClearColorOp, ClearDepthStencilOp, DrawIndexedOp, DrawOp, ImageHandle,
+    MemoryBarrierOp, RecordedGpuOp, RenderingPassOp,
 };
 
 use crate::descriptor_table_cache::DescriptorTableCache;
@@ -186,6 +186,7 @@ pub(crate) fn translate_recorded_ops(
     dev_handle: u64,
     recorded_ops: &[RecordedCmdOp],
     uma_staging: Option<UmaStagingView<'_>>,
+    global_va_table: Option<(BufferHandle, u64)>,
     live_guest_mem: bool,
     desc_cache: &mut DescriptorTableCache,
 ) -> TranslatedOps {
@@ -197,7 +198,13 @@ pub(crate) fn translate_recorded_ops(
             continue;
         }
         if let Some((state, draw_cmd)) = extract_draw_cmd(op) {
-            let ctx = DrawTranslateCtx::new(tables, dev_handle, uma_staging, live_guest_mem);
+            let ctx = DrawTranslateCtx::new(
+                tables,
+                dev_handle,
+                uma_staging,
+                global_va_table,
+                live_guest_mem,
+            );
             if emit_draw_ops(
                 ctx,
                 desc_cache,
@@ -220,7 +227,13 @@ pub(crate) fn translate_recorded_ops(
         close_active_pass(&mut active_pass, &mut gpu_ops);
         match op {
             RecordedCmdOp::Dispatch(state) => {
-                let ctx = DrawTranslateCtx::new(tables, dev_handle, uma_staging, live_guest_mem);
+                let ctx = DrawTranslateCtx::new(
+                    tables,
+                    dev_handle,
+                    uma_staging,
+                    global_va_table,
+                    live_guest_mem,
+                );
                 if emit_dispatch_ops(ctx, desc_cache, state, &mut gpu_ops) {
                     collect_uav_image_writes(
                         tables,

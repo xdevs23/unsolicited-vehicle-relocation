@@ -45,6 +45,7 @@ pub struct Emitter<'a> {
     pub current_label: Word,
     pub pending_phis: Vec<PendingPhi>,
     pub padded_active_mask: Option<EmittedValue>,
+    pub resolve_global_va_fn: Option<Word>,
 }
 
 impl Emitter<'_> {
@@ -285,6 +286,19 @@ impl Emitter<'_> {
                 binding_index,
                 byte_offset,
             } => self.emit_buffer_load(*binding_index, *byte_offset, result_type),
+            IrOp::GlobalLoad { addr } => self.emit_global_load(*addr, result_type),
+            IrOp::GlobalAtomic {
+                op: atomic_op,
+                addr,
+                value,
+                predicate,
+            } => self.emit_global_atomic(*atomic_op, *addr, *value, *predicate),
+            IrOp::GlobalAtomicCompareExchange {
+                addr,
+                expected,
+                desired,
+                predicate,
+            } => self.emit_global_atomic_cmpxchg(*addr, *expected, *desired, *predicate),
             IrOp::BufferAtomic { .. }
             | IrOp::BufferAtomicCompareExchange { .. }
             | IrOp::SharedAtomic { .. }
@@ -342,6 +356,7 @@ impl Emitter<'_> {
             }
             IrOp::LoadInput { location, .. } => self.emit_load_input(*location, result_type),
             IrOp::LoadBuiltIn(kind) => self.emit_load_builtin(*kind, result_type),
+            IrOp::IsHelperInvocation => self.emit_is_helper_invocation(result_type),
             _ => Err(self.err(EmissionErrorKind::UnsupportedOperation)),
         }
     }

@@ -248,6 +248,10 @@ impl PipelineResolver for StubResolver {
         false
     }
 
+    fn pipeline_uses_global_va_table(&self, _handle: PipelineHandle) -> bool {
+        false
+    }
+
     fn compute_workgroup_size(&self, _handle: PipelineHandle) -> Option<[u32; 3]> {
         None
     }

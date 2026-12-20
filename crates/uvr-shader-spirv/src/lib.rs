@@ -10,6 +10,8 @@ mod emit_atomic_float;
 mod emit_cast;
 mod emit_cast_pack;
 mod emit_cfg;
+mod emit_global;
+mod emit_global_va_table;
 mod emit_image;
 mod emit_image_query;
 mod emit_image_rw;
@@ -40,6 +42,8 @@ mod tests_bindings_and_ops;
 mod tests_compute_audit;
 #[cfg(test)]
 mod tests_exec_waterfall;
+#[cfg(test)]
+mod tests_global_va;
 #[cfg(test)]
 mod tests_hardening;
 #[cfg(test)]

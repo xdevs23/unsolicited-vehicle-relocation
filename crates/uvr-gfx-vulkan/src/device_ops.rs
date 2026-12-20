@@ -106,6 +106,12 @@ impl GraphicsDevice for VulkanDevice {
         })
     }
 
+    fn buffer_device_address(&self, handle: BufferHandle) -> Result<u64, GfxError> {
+        self.inner.with_memory_state(|ctx, subsystem| {
+            subsystem.buffers.device_address(ctx.device, handle)
+        })
+    }
+
     fn create_image(&self, desc: &ImageDesc) -> Result<ImageHandle, GfxError> {
         self.inner.with_memory_state(|ctx, subsystem| {
             subsystem.images.create(ctx, &mut subsystem.allocator, desc)

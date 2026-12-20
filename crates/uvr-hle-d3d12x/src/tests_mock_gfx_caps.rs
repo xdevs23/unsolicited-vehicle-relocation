@@ -6,7 +6,18 @@ use uvr_gfx_core::{
     SubgroupControlFlags, SubgroupOperationFlags,
 };
 
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+pub enum BdaSupport {
+    #[default]
+    Enabled,
+    Disabled,
+}
+
 pub(super) fn mock_caps() -> GpuCapabilities {
+    mock_caps_with_bda(true)
+}
+
+pub(super) fn mock_caps_with_bda(enable_bda: bool) -> GpuCapabilities {
     let Ok(align_256) = Alignment::new(256) else {
         panic!("256 is power of two");
     };
@@ -70,9 +81,16 @@ pub(super) fn mock_caps() -> GpuCapabilities {
             max_descriptor_set_update_after_bind_samplers: 2048,
             max_per_stage_descriptor_update_after_bind_samplers: 2048,
         },
-        features: GpuFeatureFlags::TIMELINE_SEMAPHORE
-            | GpuFeatureFlags::MESH_SHADERS
-            | GpuFeatureFlags::SAMPLER_HEAP_INDEXING,
+        features: if enable_bda {
+            GpuFeatureFlags::TIMELINE_SEMAPHORE
+                | GpuFeatureFlags::MESH_SHADERS
+                | GpuFeatureFlags::SAMPLER_HEAP_INDEXING
+                | GpuFeatureFlags::BUFFER_DEVICE_ADDRESS
+        } else {
+            GpuFeatureFlags::TIMELINE_SEMAPHORE
+                | GpuFeatureFlags::MESH_SHADERS
+                | GpuFeatureFlags::SAMPLER_HEAP_INDEXING
+        },
         queue_families: Vec::new(),
         memory_heaps: Vec::new(),
         memory_types: Vec::new(),

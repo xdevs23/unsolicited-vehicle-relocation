@@ -197,7 +197,7 @@ impl<'a> LiftContext<'a> {
                 );
                 Ok(())
             }
-            _ => lift_ds_or_flat(self, *cur_block, inst, pc),
+            _ => lift_ds_or_flat(self, cur_block, inst, pc),
         }
     }
 

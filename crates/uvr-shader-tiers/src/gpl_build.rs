@@ -4,7 +4,8 @@ use std::collections::BTreeMap;
 use std::sync::{Mutex, MutexGuard};
 
 use uvr_gfx_core::{
-    CompiledShaderStage, ContentDigest, DescriptorBindingShape, DrawVariantKey, GfxError,
+    CompiledShaderStage, ContentDigest, DescriptorBindingKind, DescriptorBindingShape,
+    DrawVariantKey, GLOBAL_VA_TABLE_BINDING, GLOBAL_VA_TABLE_DESCRIPTOR_SET, GfxError,
     GpuFeatureFlags, GraphicsDevice, InlineSamplerBinding, PipelineErrorKind, PipelineHandle,
     PipelineKind, PipelineLayoutDesc, PipelineLayoutHandle, PipelineStateDescriptor, PipelineTier,
     RootArgumentLayout, ShaderStage, StageBytecodeRef, decode_resource_binding,
@@ -33,6 +34,7 @@ pub struct BuiltPipeline {
     pub sampler_table_slot_limits: Vec<(u32, u32)>,
     pub inline_samplers: Vec<InlineSamplerBinding>,
     pub uses_sampler_heap: bool,
+    pub uses_global_va_table: bool,
     pub compute_workgroup_size: Option<[u32; 3]>,
 }
 
@@ -42,6 +44,14 @@ fn layout_uses_sampler_heap(layout: &PipelineLayoutDesc) -> bool {
             b.shape,
             DescriptorBindingShape::VariableUpdateAfterBind { .. }
         )
+    })
+}
+
+fn layout_uses_global_va_table(layout: &PipelineLayoutDesc) -> bool {
+    layout.bindings.iter().any(|b| {
+        b.set == GLOBAL_VA_TABLE_DESCRIPTOR_SET
+            && b.binding == GLOBAL_VA_TABLE_BINDING
+            && b.kind == DescriptorBindingKind::StorageBuffer
     })
 }
 
@@ -65,7 +75,9 @@ fn stage_slot_counts(
         for b in &entry.bindings {
             let next = b.binding.saturating_add(1);
             match b.kind {
-                ResourceKind::RootConstants { .. } | ResourceKind::SamplerHeap => {}
+                ResourceKind::RootConstants { .. }
+                | ResourceKind::SamplerHeap
+                | ResourceKind::GlobalVaTable => {}
                 ResourceKind::InlineSampler(_) => {
                     if root_layout.is_none() {
                         sampler_slot_count = sampler_slot_count.max(next);
@@ -168,6 +180,27 @@ fn validate_graphics_stages(
 }
 
 type CompiledStageList = Vec<(ShaderStage, ContentDigest, CompiledStageEntry)>;
+
+fn apply_vertex_input_semantics(
+    desc: &PipelineStateDescriptor,
+    variant: &DrawVariantKey,
+    compiled_entries: &CompiledStageList,
+) -> (Option<PipelineStateDescriptor>, Option<DrawVariantKey>) {
+    let vs_inputs = compiled_entries
+        .iter()
+        .find(|(st, _, _)| *st == ShaderStage::Vertex)
+        .map_or(&[][..], |(_, _, entry)| entry.vertex_inputs.as_slice());
+    if vs_inputs.is_empty() || desc.input_elements.is_empty() {
+        return (None, None);
+    }
+    let (input_elements, vertex_strides) =
+        resolve_vertex_inputs(&desc.input_elements, &variant.vertex_strides, vs_inputs);
+    let mut next_desc = desc.clone();
+    next_desc.input_elements = input_elements;
+    let mut next_variant = variant.clone();
+    next_variant.vertex_strides = vertex_strides;
+    (Some(next_desc), Some(next_variant))
+}
 
 impl PipelineBuilder<'_> {
     fn supports_mesh_shaders(&self) -> bool {
@@ -300,25 +333,11 @@ impl PipelineBuilder<'_> {
             compiled_entries.iter().map(|(_, _, e)| e).collect();
         let layout_desc = build_pipeline_layout_desc(&entry_refs, self.supports_mesh_shaders())?;
         let uses_sampler_heap = layout_uses_sampler_heap(&layout_desc);
+        let uses_global_va_table = layout_uses_global_va_table(&layout_desc);
         let slots = stage_slot_counts(&entry_refs, desc.root_argument_layout.as_ref());
         let (layout_digest, layout_handle) = self.get_or_create_layout(&layout_desc)?;
-
-        let vs_inputs = compiled_entries
-            .iter()
-            .find(|(st, _, _)| *st == ShaderStage::Vertex)
-            .map_or(&[][..], |(_, _, entry)| entry.vertex_inputs.as_slice());
         let (resolved_desc, resolved_variant) =
-            if !vs_inputs.is_empty() && !desc.input_elements.is_empty() {
-                let (input_elements, vertex_strides) =
-                    resolve_vertex_inputs(&desc.input_elements, &variant.vertex_strides, vs_inputs);
-                let mut next_desc = desc.clone();
-                next_desc.input_elements = input_elements;
-                let mut next_variant = variant.clone();
-                next_variant.vertex_strides = vertex_strides;
-                (Some(next_desc), Some(next_variant))
-            } else {
-                (None, None)
-            };
+            apply_vertex_input_semantics(desc, variant, &compiled_entries);
         let effective_desc = resolved_desc.as_ref().unwrap_or(desc);
         let effective_variant = resolved_variant.as_ref().unwrap_or(variant);
 
@@ -369,6 +388,7 @@ impl PipelineBuilder<'_> {
                 sampler_table_slot_limits: slots.sampler_table_slot_limits,
                 inline_samplers,
                 uses_sampler_heap,
+                uses_global_va_table,
                 compute_workgroup_size: None,
             });
         }
@@ -394,6 +414,7 @@ impl PipelineBuilder<'_> {
             sampler_table_slot_limits: slots.sampler_table_slot_limits,
             inline_samplers,
             uses_sampler_heap,
+            uses_global_va_table,
             compute_workgroup_size: None,
         })
     }
@@ -431,6 +452,7 @@ impl PipelineBuilder<'_> {
         )?;
         let layout_desc = build_pipeline_layout_desc(&[&compiled], self.supports_mesh_shaders())?;
         let uses_sampler_heap = layout_uses_sampler_heap(&layout_desc);
+        let uses_global_va_table = layout_uses_global_va_table(&layout_desc);
         let inline_samplers = assigned_inline.bindings;
         let slots = stage_slot_counts(&[&compiled], root_layout);
         let (_, layout_handle) = self.get_or_create_layout(&layout_desc)?;
@@ -448,6 +470,7 @@ impl PipelineBuilder<'_> {
             sampler_table_slot_limits: slots.sampler_table_slot_limits,
             inline_samplers,
             uses_sampler_heap,
+            uses_global_va_table,
             compute_workgroup_size: Some(compiled.workgroup_size),
         })
     }

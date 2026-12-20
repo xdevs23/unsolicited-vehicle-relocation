@@ -8,8 +8,9 @@ use crate::decoder::Gfx10InstKind;
 use crate::lift::LiftContext;
 use crate::lift_dispatch::dispatch_bindings;
 use crate::lift_ds::{DsArgs, lift_ds};
+use crate::lift_global::{FlatArgs, lift_flat};
 use crate::lift_image::{MimgArgs, build_coord_and_sample};
-use crate::lift_mem::{BufferArgs, FlatArgs, add_byte_stride, compute_buffer_offset, lift_flat};
+use crate::lift_mem::{BufferArgs, add_byte_stride, compute_buffer_offset};
 use crate::ssa::RegKey;
 
 const fn classify_buffer_atomic32(op: u8) -> Option<AtomicOp> {
@@ -308,23 +309,22 @@ pub fn lift_flat_atomic(
     ctx: &mut LiftContext<'_>,
     block: BlockId,
     args: &FlatArgs,
-    byte_offset: ValueId,
+    addr: ValueId,
     pc: usize,
 ) -> Result<(), ShaderError> {
     let predicate = ctx.active_lane_predicate(block);
     let old = if args.op == 0x31 {
-        let comparator = ctx
+        let expected = ctx
             .ssa
             .read_reg(RegKey::Vgpr(args.data.wrapping_add(1)), block);
-        let value = ctx.ssa.read_reg(RegKey::Vgpr(args.data), block);
+        let desired = ctx.ssa.read_reg(RegKey::Vgpr(args.data), block);
         ctx.ssa.emit(
             block,
             IrType::Scalar(ScalarType::U32),
-            IrOp::BufferAtomicCompareExchange {
-                binding_index: 0,
-                byte_offset,
-                comparator,
-                value,
+            IrOp::GlobalAtomicCompareExchange {
+                addr,
+                expected,
+                desired,
                 predicate,
             },
         )
@@ -333,10 +333,9 @@ pub fn lift_flat_atomic(
         ctx.ssa.emit(
             block,
             IrType::Scalar(ScalarType::U32),
-            IrOp::BufferAtomic {
+            IrOp::GlobalAtomic {
                 op: atomic_op,
-                binding_index: 0,
-                byte_offset,
+                addr,
                 value,
                 predicate,
             },
@@ -355,7 +354,7 @@ pub fn lift_flat_atomic(
 
 pub fn lift_ds_or_flat(
     ctx: &mut LiftContext<'_>,
-    block: BlockId,
+    cur_block: &mut BlockId,
     inst: &Gfx10InstKind,
     pc: usize,
 ) -> Result<(), ShaderError> {
@@ -371,7 +370,7 @@ pub fn lift_ds_or_flat(
             ..
         } => lift_ds(
             ctx,
-            block,
+            *cur_block,
             &DsArgs {
                 op,
                 vdst,
@@ -384,21 +383,24 @@ pub fn lift_ds_or_flat(
             pc,
         ),
         Gfx10InstKind::Flat {
+            segment,
             op,
             vdst,
             addr,
             data,
+            saddr,
             offset,
             glc,
-            ..
         } => lift_flat(
             ctx,
-            block,
+            cur_block,
             &FlatArgs {
+                segment,
                 op,
                 vdst,
                 addr,
                 data,
+                saddr,
                 offset,
                 glc,
             },

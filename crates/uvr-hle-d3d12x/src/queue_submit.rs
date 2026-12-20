@@ -9,6 +9,9 @@ use uvr_runtime_core::{ComCallOutcome, DxMetricKind};
 
 use crate::abi::{D3D12_COMMAND_LIST_TYPE_COMPUTE, D3D12_COMMAND_LIST_TYPE_COPY};
 use crate::error::{D3D12XError, HRESULT_S_OK};
+use crate::global_va_table::{
+    GlobalVaTableReservation, GlobalVaTableReservationGuard, destroy_global_va_table_buffers,
+};
 use crate::object_com::{com_err, com_ok};
 use crate::pso_resolve::{
     collect_submitted_pipeline_jobs, record_and_dispatch_touches, resolve_submitted_pipelines,
@@ -85,6 +88,11 @@ fn commit_submitted_state(
     if !prepared.gpu_written_images.is_empty() {
         commit_gpu_written_images(&mut tables, dev_handle, &prepared.gpu_written_images);
     }
+    if let Some(reservation) = &prepared.global_va_table_reservation
+        && let Some(dev) = tables.devices.get_mut(&dev_handle)
+    {
+        dev.global_va_table.commit_reservation(reservation, ticket);
+    }
     Ok(())
 }
 
@@ -101,9 +109,20 @@ fn execute_prepared_submission(
 ) -> Result<Option<SubmittedGpuWork>, D3D12XError> {
     let mut staging_guard =
         UmaStagingReservationGuard::new(inner, dev_handle, prepared.active_staging);
+    let mut va_table_guard = GlobalVaTableReservationGuard::new(
+        inner,
+        dev_handle,
+        prepared
+            .global_va_table_reservation
+            .as_ref()
+            .map(GlobalVaTableReservation::release_token),
+    );
 
     if let Some((gdev, old_buf)) = prepared.obsolete_staging.take() {
         destroy_uma_staging_buffer(gdev.as_ref(), old_buf);
+    }
+    if let Some((gdev, old_bufs)) = prepared.obsolete_global_va_buffers.take() {
+        destroy_global_va_table_buffers(gdev.as_ref(), &old_bufs);
     }
 
     for (gdev, gbuf, offset, bytes) in std::mem::take(&mut prepared.flushes) {
@@ -134,7 +153,9 @@ fn execute_prepared_submission(
             &prepared,
         )?;
         staging_guard.disarm();
+        va_table_guard.disarm();
     }
+    drop(va_table_guard);
     drop(staging_guard);
     Ok(submitted)
 }
@@ -343,6 +364,8 @@ mod tests {
             digest_commits: Vec::new(),
             buffer_digest_commits: Vec::new(),
             gpu_written_images: Vec::new(),
+            global_va_table_reservation: None,
+            obsolete_global_va_buffers: None,
             submission: None,
         };
         let commit_res = commit_submitted_state(

@@ -341,6 +341,8 @@ pub trait PipelineResolver: Send + Sync {
 
     fn pipeline_uses_sampler_heap(&self, handle: PipelineHandle) -> bool;
 
+    fn pipeline_uses_global_va_table(&self, handle: PipelineHandle) -> bool;
+
     fn compute_workgroup_size(&self, handle: PipelineHandle) -> Option<[u32; 3]>;
 }
 

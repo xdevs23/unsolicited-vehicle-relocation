@@ -428,6 +428,11 @@ impl Emitter<'_> {
                 value,
                 predicate,
             } => self.emit_buffer_store(*binding_index, *byte_offset, *value, *predicate)?,
+            IrOp::GlobalStore {
+                addr,
+                value,
+                predicate,
+            } => self.emit_global_store(*addr, *value, *predicate)?,
             IrOp::ImageStore {
                 texture_binding,
                 coords,

@@ -12,6 +12,7 @@ use uvr_shader_core::{
 
 use crate::cfg_order::{block_splits_inline, find_block_loop_merge, order_blocks_rpo};
 use crate::dual_analysis::compute_dual_values;
+use crate::emit_global_va_table::maybe_emit_resolve_global_va_fn;
 use crate::emit_ops::{Emitter, PendingPhi, PhiHalf};
 use crate::policy::plan_lowering;
 use crate::resources::{
@@ -395,32 +396,38 @@ pub fn emit_module(module: &IrModule, target: &LoweringTarget) -> Result<SpirvBi
     builder.set_version(1, 5);
     emit_capabilities_and_extensions(&mut builder, module, &plan);
     let glsl_ext = builder.ext_inst_import("GLSL.std.450");
-    builder.memory_model(AddressingModel::Logical, MemoryModel::GLSL450);
+    let addr_model = if plan.usage.uses_global_memory {
+        AddressingModel::PhysicalStorageBuffer64
+    } else {
+        AddressingModel::Logical
+    };
+    builder.memory_model(addr_model, MemoryModel::GLSL450);
 
     let mut types = TypeCache::new(stage, plan.native_f16(), plan.native_i16(), glsl_ext);
     let resources = declare_resources(&mut builder, &mut types, module, &plan)?;
+    let resolve_global_va_fn = maybe_emit_resolve_global_va_fn(
+        &mut builder,
+        &mut types,
+        stage,
+        resources.global_va_table_var,
+    )?;
 
+    let fail = || ShaderError::EmissionFailed {
+        stage,
+        reason: EmissionErrorKind::BuilderFailed,
+    };
     let void_ty = types.void_ty(&mut builder);
     let fn_ty = builder.type_function(void_ty, []);
     let entry_fn = builder
         .begin_function(void_ty, None, FunctionControl::NONE, fn_ty)
-        .map_err(|_| ShaderError::EmissionFailed {
-            stage,
-            reason: EmissionErrorKind::BuilderFailed,
-        })?;
-    let Some(fn_idx) = builder.selected_function() else {
-        return Err(ShaderError::EmissionFailed {
-            stage,
-            reason: EmissionErrorKind::BuilderFailed,
-        });
-    };
+        .map_err(|_| fail())?;
+    let fn_idx = builder.selected_function().ok_or_else(fail)?;
 
     let ordered_blocks = order_blocks_rpo(module);
-    let mut entry_labels = BTreeMap::new();
-    for block in &ordered_blocks {
-        let label = builder.id();
-        entry_labels.extend([(block.id, label)]);
-    }
+    let entry_labels: BTreeMap<BlockId, Word> = ordered_blocks
+        .iter()
+        .map(|b| (b.id, builder.id()))
+        .collect();
 
     let has_padded_tail = plan.wave_lowering.padded_tail_threads().is_some();
     let dual_values = if plan.wave_lowering.is_emulate_wave64() {
@@ -456,6 +463,7 @@ pub fn emit_module(module: &IrModule, target: &LoweringTarget) -> Result<SpirvBi
         current_label: 0,
         pending_phis: Vec::new(),
         padded_active_mask: None,
+        resolve_global_va_fn,
     };
 
     for block in ordered_blocks {
@@ -463,14 +471,7 @@ pub fn emit_module(module: &IrModule, target: &LoweringTarget) -> Result<SpirvBi
     }
 
     emitter.patch_phis(fn_idx)?;
-
-    emitter
-        .builder
-        .end_function()
-        .map_err(|_| ShaderError::EmissionFailed {
-            stage,
-            reason: EmissionErrorKind::BuilderFailed,
-        })?;
+    emitter.builder.end_function().map_err(|_| fail())?;
 
     let exec_model = execution_model_for_stage(stage);
     emitter.builder.entry_point(
