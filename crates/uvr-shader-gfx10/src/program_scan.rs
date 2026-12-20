@@ -21,10 +21,12 @@ pub fn program_writes_exec(program: &DecodedProgram) -> bool {
 }
 
 pub fn program_has_vintrp(program: &DecodedProgram) -> bool {
-    program
-        .instructions
-        .iter()
-        .any(|inst| matches!(inst.kind, Gfx10InstKind::Vintrp { .. }))
+    program.instructions.iter().any(|inst| {
+        matches!(
+            inst.kind,
+            Gfx10InstKind::Vintrp { .. } | Gfx10InstKind::VintrpF16(_)
+        )
+    })
 }
 
 pub fn program_has_fetch_shader(program: &DecodedProgram) -> bool {
@@ -51,6 +53,7 @@ pub fn program_max_vgpr(program: &DecodedProgram, input_vgprs: u8) -> u8 {
                     max_v = max_v.max(src_v);
                 }
             }
+            Gfx10InstKind::VintrpF16(args) => max_v = max_v.max(args.vdst),
             Gfx10InstKind::Vop3p { vdst, .. }
             | Gfx10InstKind::Vintrp { vdst, .. }
             | Gfx10InstKind::Ds { vdst, .. }

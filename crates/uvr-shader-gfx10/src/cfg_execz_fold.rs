@@ -259,6 +259,7 @@ impl RegionState {
             } => self.step_vop(*op, *sdst, *src0, *src1, *src2, &effects),
             Gfx10InstKind::Vop3p { .. }
             | Gfx10InstKind::Vintrp { .. }
+            | Gfx10InstKind::VintrpF16(_)
             | Gfx10InstKind::Mubuf { .. }
             | Gfx10InstKind::Mtbuf { .. }
             | Gfx10InstKind::Mimg { .. }

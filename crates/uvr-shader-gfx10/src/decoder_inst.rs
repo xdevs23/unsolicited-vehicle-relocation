@@ -6,7 +6,26 @@ use crate::opcodes::{
     SOPP_OP_BRANCH, SOPP_OP_CBRANCH_EXECNZ, SOPP_OP_CBRANCH_EXECZ, SOPP_OP_CBRANCH_SCC0,
     SOPP_OP_CBRANCH_SCC1, SOPP_OP_CBRANCH_VCCNZ, SOPP_OP_CBRANCH_VCCZ,
 };
-use crate::operand::{ScalarDst, SrcOperand, Vop3Modifiers};
+use crate::operand::{OutputModifier, ScalarDst, SrcOperand, Vop3Modifiers};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VintrpF16Op {
+    P1ll,
+    P1lv,
+    P2,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VintrpF16Args {
+    pub op: VintrpF16Op,
+    pub vdst: u8,
+    pub attr: u8,
+    pub attr_chan: u8,
+    pub high: bool,
+    pub dst_hi: bool,
+    pub clamp: bool,
+    pub omod: OutputModifier,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SoppBranchCond {
@@ -101,6 +120,7 @@ pub enum Gfx10InstKind {
         attr_chan: u8,
         vsrc: u8,
     },
+    VintrpF16(VintrpF16Args),
     Smem {
         op: u8,
         sdata: ScalarDst,

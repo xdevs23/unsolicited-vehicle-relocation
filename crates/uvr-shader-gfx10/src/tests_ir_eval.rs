@@ -147,6 +147,7 @@ pub(crate) struct LaneEval {
     lane_id: u32,
     vals: BTreeMap<ValueId, (IrType, EvalValue)>,
     stores: BTreeMap<u32, u64>,
+    buffer: BTreeMap<u32, u32>,
     cur_block: BlockId,
     prev_block: Option<BlockId>,
     inst_idx: usize,
@@ -161,6 +162,7 @@ impl LaneEval {
             lane_id,
             vals: BTreeMap::new(),
             stores: BTreeMap::new(),
+            buffer: BTreeMap::new(),
             cur_block: entry_block,
             prev_block: None,
             inst_idx: 0,
@@ -215,6 +217,45 @@ impl LaneEval {
         }
         self.record_scalar(inst, u64::from(old));
         StepOutcome::SharedAtomic(op)
+    }
+
+    fn exec_buffer_atomic(
+        &mut self,
+        inst: &IrInst,
+        op: AtomicOp,
+        byte_offset: ValueId,
+        value: ValueId,
+        predicate: Option<ValueId>,
+    ) -> StepOutcome {
+        let mut old = 0u32;
+        if self.is_active(predicate) {
+            let off = self.aligned_shared_offset(byte_offset, "BufferAtomic");
+            old = self.buffer.get(&off).copied().unwrap_or(0);
+            let rhs = as_u32(lookup_val(&self.vals, value).1.as_scalar());
+            let next = match op {
+                AtomicOp::And => old & rhs,
+                AtomicOp::Or => old | rhs,
+                other => panic!("unexpected buffer atomic op {other:?}"),
+            };
+            self.buffer.extend([(off, next)]);
+        }
+        self.record_scalar(inst, u64::from(old));
+        StepOutcome::Continued
+    }
+
+    fn exec_buffer_store(
+        &mut self,
+        byte_offset: ValueId,
+        value: ValueId,
+        predicate: Option<ValueId>,
+    ) -> StepOutcome {
+        if self.is_active(predicate) {
+            let off = as_u32(lookup_val(&self.vals, byte_offset).1.as_scalar());
+            let val = lookup_val(&self.vals, value).1.as_scalar();
+            self.stores.extend([(off, val)]);
+            self.buffer.extend([(off, as_u32(val))]);
+        }
+        StepOutcome::Continued
     }
 
     fn resolve_block_phis(&mut self, block: &IrBlock, max_steps: usize) {
@@ -299,19 +340,25 @@ impl LaneEval {
                 value,
                 predicate,
             } => self.exec_shared_atomic(inst, op, byte_offset, value, predicate, shared),
+            IrOp::BufferLoad { byte_offset, .. } => {
+                let off = self.aligned_shared_offset(byte_offset, "BufferLoad");
+                let word = self.buffer.get(&off).copied().unwrap_or(0);
+                self.record_scalar(inst, u64::from(word));
+                StepOutcome::Continued
+            }
+            IrOp::BufferAtomic {
+                op,
+                byte_offset,
+                value,
+                predicate,
+                ..
+            } => self.exec_buffer_atomic(inst, op, byte_offset, value, predicate),
             IrOp::BufferStore {
                 byte_offset,
                 value,
                 predicate,
                 ..
-            } => {
-                if self.is_active(predicate) {
-                    let off = as_u32(lookup_val(&self.vals, byte_offset).1.as_scalar());
-                    let val = lookup_val(&self.vals, value).1.as_scalar();
-                    self.stores.extend([(off, val)]);
-                }
-                StepOutcome::Continued
-            }
+            } => self.exec_buffer_store(byte_offset, value, predicate),
             IrOp::LoopMerge { .. } => StepOutcome::Continued,
             IrOp::Branch { target } => {
                 self.jump_to(target);
@@ -376,6 +423,17 @@ pub(crate) fn eval_module_with_shared(
     let mut shared = BTreeMap::new();
     lane.run(module, &mut shared);
     (lane.stores, shared)
+}
+
+pub(crate) fn eval_module_with_buffer(
+    module: &IrModule,
+    initial_buffer: BTreeMap<u32, u32>,
+) -> (BTreeMap<u32, u64>, BTreeMap<u32, u32>) {
+    let mut lane = LaneEval::new(module.entry_block, 0);
+    lane.buffer = initial_buffer;
+    let mut shared = BTreeMap::new();
+    lane.run(module, &mut shared);
+    (lane.stores, lane.buffer)
 }
 
 pub(crate) fn eval_module(module: &IrModule) -> BTreeMap<u32, u64> {

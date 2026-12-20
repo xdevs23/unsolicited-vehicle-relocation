@@ -4,7 +4,9 @@ use uvr_shader_core::{
     BlockId, BuiltInKind, IrOp, IrType, ScalarType, ShaderStage, UnaryOp, ValueId,
 };
 
+use crate::decoder::{VintrpF16Args, VintrpF16Op};
 use crate::lift::LiftContext;
+use crate::lift_vop3_bit_and_cvt::write_vgpr_half16;
 use crate::ssa::RegKey;
 
 pub struct ExpArgs {
@@ -14,6 +16,22 @@ pub struct ExpArgs {
     pub done: bool,
     pub vm: bool,
     pub vsrc: [u8; 4],
+}
+
+fn load_fragment_attr_vec4(ctx: &mut LiftContext<'_>, block: BlockId, attr: u8) -> ValueId {
+    let location = ctx.resolve_fragment_attr_location(attr);
+    let interpolation = ctx.interpolant_mode(location);
+    ctx.ssa.emit(
+        block,
+        IrType::Vector {
+            lanes: 4,
+            scalar: ScalarType::F32,
+        },
+        IrOp::LoadInput {
+            location,
+            interpolation,
+        },
+    )
 }
 
 pub fn lift_vintrp(
@@ -27,19 +45,7 @@ pub fn lift_vintrp(
     if op == 0 {
         return;
     }
-    let location = ctx.resolve_fragment_attr_location(attr);
-    let interpolation = ctx.interpolant_mode(location);
-    let vec4 = ctx.ssa.emit(
-        block,
-        IrType::Vector {
-            lanes: 4,
-            scalar: ScalarType::F32,
-        },
-        IrOp::LoadInput {
-            location,
-            interpolation,
-        },
-    );
+    let vec4 = load_fragment_attr_vec4(ctx, block, attr);
     let val = ctx.ssa.emit(
         block,
         IrType::Scalar(ScalarType::F32),
@@ -49,6 +55,55 @@ pub fn lift_vintrp(
         },
     );
     ctx.write_vgpr(block, vdst, val);
+}
+
+pub fn lift_vintrp_f16(ctx: &mut LiftContext<'_>, block: BlockId, args: VintrpF16Args) {
+    if args.op != VintrpF16Op::P2 {
+        return;
+    }
+    let vec4 = load_fragment_attr_vec4(ctx, block, args.attr);
+    let f16_val = if args.attr_chan < 2 {
+        let index = u32::from(args.attr_chan) * 2 + u32::from(args.high);
+        let f32_val = ctx.ssa.emit(
+            block,
+            IrType::Scalar(ScalarType::F32),
+            IrOp::Extract {
+                vector: vec4,
+                index,
+            },
+        );
+        ctx.ssa.emit(
+            block,
+            IrType::Scalar(ScalarType::F16),
+            IrOp::Convert { value: f32_val },
+        )
+    } else {
+        let f32_val = ctx.ssa.emit(
+            block,
+            IrType::Scalar(ScalarType::F32),
+            IrOp::Extract {
+                vector: vec4,
+                index: u32::from(args.attr_chan),
+            },
+        );
+        let raw_u32 = ctx.ensure_scalar(block, f32_val, ScalarType::U32);
+        let vec2_f16 = IrType::Vector {
+            lanes: 2,
+            scalar: ScalarType::F16,
+        };
+        let pair = ctx.emit_bitcast(block, vec2_f16, raw_u32);
+        ctx.ssa.emit(
+            block,
+            IrType::Scalar(ScalarType::F16),
+            IrOp::Extract {
+                vector: pair,
+                index: u32::from(args.high),
+            },
+        )
+    };
+    let out = ctx.apply_output_mods(block, f16_val, ScalarType::F16, args.omod, args.clamp);
+    let out_u32 = ctx.ensure_scalar(block, out, ScalarType::U32);
+    write_vgpr_half16(ctx, block, args.vdst, out_u32, args.dst_hi);
 }
 
 fn build_exp_vec4(ctx: &mut LiftContext<'_>, block: BlockId, args: &ExpArgs) -> ValueId {

@@ -354,6 +354,8 @@ mod tests_sampler_heap_spirv;
 mod tests_spirv_support;
 #[cfg(test)]
 mod tests_table_dispatch_spirv;
+#[cfg(test)]
+mod tests_vintrp_vopc16_flat_spirv;
 
 #[cfg(test)]
 mod tests {

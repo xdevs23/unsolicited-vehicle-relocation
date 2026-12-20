@@ -136,6 +136,7 @@ fn inst_requires_wave64(kind: &Gfx10InstKind) -> bool {
         }
         Gfx10InstKind::Sopp { .. }
         | Gfx10InstKind::Vintrp { .. }
+        | Gfx10InstKind::VintrpF16(_)
         | Gfx10InstKind::Mimg { .. }
         | Gfx10InstKind::Ds { .. }
         | Gfx10InstKind::Flat { .. }

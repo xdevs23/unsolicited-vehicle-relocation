@@ -12,6 +12,7 @@ use crate::descriptor_track::{
 use crate::lift::LiftContext;
 use crate::lift_atomic::{is_buffer_atomic32_op, lift_flat_atomic, lift_mubuf_atomic};
 use crate::lift_dispatch::dispatch_bindings;
+use crate::lift_ds_sub_dword::lift_flat_sub_dword;
 use crate::operand::{SMEM_SOFFSET_NULL, ScalarDst, SrcOperand};
 use crate::root_user_data::lift_sampler_heap_fetch;
 use crate::ssa::RegKey;
@@ -373,6 +374,9 @@ pub fn lift_flat(
     let imm_bits = u32::from_ne_bytes(args.offset.to_ne_bytes());
     let imm = ctx.ssa.emit_const(ScalarType::U32, u64::from(imm_bits));
     let base_off = add_u32(ctx, block, vaddr, imm);
+    if lift_flat_sub_dword(ctx, block, args.op, args.vdst, args.data, base_off) {
+        return Ok(());
+    }
     let (is_store, dwords) = match args.op {
         0x30..=0x40 => return lift_flat_atomic(ctx, block, args, base_off, pc),
         0x0C => (false, 1u8),

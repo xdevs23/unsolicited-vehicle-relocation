@@ -137,6 +137,8 @@ mod tests_table_bindings;
 #[cfg(test)]
 mod tests_table_dispatch;
 #[cfg(test)]
+mod tests_vintrp_vopc16_flat;
+#[cfg(test)]
 mod tests_vop3_bit_and_cvt;
 #[cfg(test)]
 mod tests_vop3_ops;

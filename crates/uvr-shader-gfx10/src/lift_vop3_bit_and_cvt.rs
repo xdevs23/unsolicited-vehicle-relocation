@@ -21,11 +21,14 @@ fn inline_half16_bits(src: SrcOperand, select_high: bool) -> Option<u64> {
         } else {
             u64::from(kind.f16_bits())
         }),
-        SrcOperand::InlineInt(val) => Some(if select_high {
-            0
-        } else {
-            u64::from(u32::from_ne_bytes(val.to_ne_bytes()) & 0xFFFF)
-        }),
+        SrcOperand::InlineInt(val) => {
+            let bits = u32::from_ne_bytes(val.to_ne_bytes());
+            Some(u64::from(if select_high {
+                bits >> 16
+            } else {
+                bits & 0xFFFF
+            }))
+        }
         SrcOperand::Literal(bits) => Some(u64::from(if select_high {
             bits >> 16
         } else {
@@ -54,7 +57,41 @@ fn eval_src_u16_in_u32(
     }
 }
 
-fn eval_src_f16_opsel(
+pub(crate) fn eval_src_int16_in_32(
+    ctx: &mut LiftContext<'_>,
+    block: BlockId,
+    src: SrcOperand,
+    select_high: bool,
+    signed: bool,
+) -> ValueId {
+    if !signed {
+        return eval_src_u16_in_u32(ctx, block, src, select_high);
+    }
+    if let Some(bits) = inline_half16_bits(src, select_high) {
+        let low16 = (bits & 0xFFFF).to_le_bytes();
+        let sext = i32::from(i16::from_le_bytes([low16[0], low16[1]]));
+        return ctx
+            .ssa
+            .emit_const(ScalarType::I32, u64::from(sext.cast_unsigned()));
+    }
+    let raw = ctx.eval_src(block, src, ScalarType::I32);
+    let offset = ctx
+        .ssa
+        .emit_const(ScalarType::U32, if select_high { 16 } else { 0 });
+    let count = ctx.ssa.emit_const(ScalarType::U32, 16);
+    ctx.ssa.emit(
+        block,
+        IrType::Scalar(ScalarType::I32),
+        IrOp::BitFieldExtract {
+            value: raw,
+            offset,
+            count,
+            signed: true,
+        },
+    )
+}
+
+pub(crate) fn eval_src_f16_opsel(
     ctx: &mut LiftContext<'_>,
     block: BlockId,
     src: SrcOperand,

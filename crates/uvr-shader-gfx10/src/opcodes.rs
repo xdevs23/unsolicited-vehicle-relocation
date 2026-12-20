@@ -248,6 +248,8 @@ pub const VOP3_ASHRREV_I64: u16 = 0x301;
 pub const VOP3_LSHRREV_B16: u16 = 0x307;
 pub const VOP3_PACK_B32_F16: u16 = 0x311;
 pub const VOP3_BCNT_U32_B32: u16 = 0x364;
+pub const VOP3_INTERP_P1LL_F16: u16 = 0x342;
+pub const VOP3_INTERP_P1LV_F16: u16 = 0x343;
 pub const VOP3_PERM_B32: u16 = 0x344;
 pub const VOP3_XAD_U32: u16 = 0x345;
 pub const VOP3_LSHL_ADD_U32: u16 = 0x346;
@@ -255,6 +257,7 @@ pub const VOP3_ADD_LSHL_U32: u16 = 0x347;
 pub const VOP3_MIN3_F16: u16 = 0x351;
 pub const VOP3_MAX3_F16: u16 = 0x354;
 pub const VOP3_MED3_F16: u16 = 0x357;
+pub const VOP3_INTERP_P2_F16: u16 = 0x35A;
 pub const VOP3_READLANE_B32: u16 = 0x360;
 pub const VOP3_WRITELANE_B32: u16 = 0x361;
 pub const VOP3_BFM_B32: u16 = 0x363;
@@ -402,41 +405,53 @@ const fn decode_float_vopc(scalar: ScalarType, cond: u8, writes_exec: bool) -> O
     }
 }
 
+const fn decode_int_vopc(scalar: ScalarType, cond: u8, writes_exec: bool) -> Option<VopcKind> {
+    match cond {
+        0 => Some(VopcKind::ConstBool {
+            value: false,
+            writes_exec,
+        }),
+        7 => Some(VopcKind::ConstBool {
+            value: true,
+            writes_exec,
+        }),
+        _ => match int_vopc_predicate(cond) {
+            Some(predicate) => Some(VopcKind::Compare {
+                scalar,
+                predicate,
+                writes_exec,
+            }),
+            None => None,
+        },
+    }
+}
+
 #[must_use]
 pub const fn decode_vopc_op(op: u8) -> Option<VopcKind> {
+    let writes_exec = (op & 0x10) != 0;
     match op {
-        0x00..=0x0F => decode_float_vopc(ScalarType::F32, op & 0x0F, false),
-        0x10..=0x1F => decode_float_vopc(ScalarType::F32, op & 0x0F, true),
-        0x20..=0x2F => decode_float_vopc(ScalarType::F64, op & 0x0F, false),
-        0x30..=0x3F => decode_float_vopc(ScalarType::F64, op & 0x0F, true),
-        0xC8..=0xCF => decode_float_vopc(ScalarType::F16, op & 0x07, false),
-        0xD8..=0xDF => decode_float_vopc(ScalarType::F16, op & 0x07, true),
-        0xE8..=0xEF => decode_float_vopc(ScalarType::F16, 8 + (op & 0x07), false),
-        0xF8..=0xFF => decode_float_vopc(ScalarType::F16, 8 + (op & 0x07), true),
-        0x88 => Some(VopcKind::Class {
-            scalar: ScalarType::F32,
-            writes_exec: false,
+        0x00..=0x1F => decode_float_vopc(ScalarType::F32, op & 0x0F, writes_exec),
+        0x20..=0x3F => decode_float_vopc(ScalarType::F64, op & 0x0F, writes_exec),
+        0xC8..=0xCF | 0xD8..=0xDF => decode_float_vopc(ScalarType::F16, op & 0x07, writes_exec),
+        0xE8..=0xEF | 0xF8..=0xFF => {
+            decode_float_vopc(ScalarType::F16, 8 + (op & 0x07), writes_exec)
+        }
+        0x88 | 0x98 | 0xA8 | 0xB8 | 0x8F | 0x9F => Some(VopcKind::Class {
+            scalar: match op & 0x2F {
+                0x08 => ScalarType::F32,
+                0x28 => ScalarType::F64,
+                _ => ScalarType::F16,
+            },
+            writes_exec,
         }),
-        0x98 => Some(VopcKind::Class {
-            scalar: ScalarType::F32,
-            writes_exec: true,
-        }),
-        0xA8 => Some(VopcKind::Class {
-            scalar: ScalarType::F64,
-            writes_exec: false,
-        }),
-        0xB8 => Some(VopcKind::Class {
-            scalar: ScalarType::F64,
-            writes_exec: true,
-        }),
-        0x8F => Some(VopcKind::Class {
-            scalar: ScalarType::F16,
-            writes_exec: false,
-        }),
-        0x9F => Some(VopcKind::Class {
-            scalar: ScalarType::F16,
-            writes_exec: true,
-        }),
+        0x89..=0x8E | 0x99..=0x9E | 0xA9..=0xAE | 0xB9..=0xBE => {
+            let scalar = if (op & 0x20) == 0 {
+                ScalarType::I16
+            } else {
+                ScalarType::U16
+            };
+            decode_int_vopc(scalar, op & 0x07, writes_exec)
+        }
         0x80..=0x87
         | 0x90..=0x97
         | 0xA0..=0xA7
@@ -445,34 +460,13 @@ pub const fn decode_vopc_op(op: u8) -> Option<VopcKind> {
         | 0xD0..=0xD7
         | 0xE0..=0xE7
         | 0xF0..=0xF7 => {
-            let writes_exec = (op & 0x10) != 0;
             let scalar = match op & 0x60 {
                 0x00 => ScalarType::I32,
                 0x20 => ScalarType::I64,
                 0x40 => ScalarType::U32,
                 _ => ScalarType::U64,
             };
-            let cond = op & 0x07;
-            if cond == 0 {
-                return Some(VopcKind::ConstBool {
-                    value: false,
-                    writes_exec,
-                });
-            }
-            if cond == 7 {
-                return Some(VopcKind::ConstBool {
-                    value: true,
-                    writes_exec,
-                });
-            }
-            match int_vopc_predicate(cond) {
-                Some(predicate) => Some(VopcKind::Compare {
-                    scalar,
-                    predicate,
-                    writes_exec,
-                }),
-                None => None,
-            }
+            decode_int_vopc(scalar, op & 0x07, writes_exec)
         }
         _ => None,
     }

@@ -19,7 +19,9 @@ use crate::operand::{
 };
 use crate::vop_arity::vop_src_count;
 
-pub use crate::decoder_inst::{DecodedInst, DecodedProgram, FlatSegment, Gfx10InstKind};
+pub use crate::decoder_inst::{
+    DecodedInst, DecodedProgram, FlatSegment, Gfx10InstKind, VintrpF16Args, VintrpF16Op,
+};
 
 pub struct WordCursor<'a> {
     bytes: &'a [u8],

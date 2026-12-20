@@ -454,7 +454,7 @@ pub(crate) fn inst_scalar_effects(kind: &Gfx10InstKind, wave_size: WaveSize) -> 
                 reads.set_range(0, *saddr, 2, GFX10_SGPR_COUNT);
             }
         }
-        Gfx10InstKind::Vintrp { .. } | Gfx10InstKind::Exp { .. } => {}
+        Gfx10InstKind::Vintrp { .. } | Gfx10InstKind::VintrpF16(_) | Gfx10InstKind::Exp { .. } => {}
     }
 
     InstScalarEffects {

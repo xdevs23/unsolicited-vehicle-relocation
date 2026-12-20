@@ -11,6 +11,7 @@ use crate::lift::LiftContext;
 use crate::lift_dpp::lower_dpp_src;
 use crate::lift_vop_ext::{emit_bin, eval_vopc_class};
 use crate::lift_vop3::lift_vop_special;
+use crate::lift_vop3_bit_and_cvt::{eval_src_f16_opsel, eval_src_int16_in_32};
 use crate::lift_vop3_ops::lift_vop3_ops;
 use crate::opcodes::{
     VOP_ADD_CO_CI_U32, VOP_ADD_F16, VOP_ADD_F32, VOP_ADD_NC_U32, VOP_AND_B32, VOP_ASHRREV_I32,
@@ -83,8 +84,30 @@ fn lift_vopc(
             writes_exec,
         } => {
             let s1 = args.src1.unwrap_or(SrcOperand::Null);
-            let lhs = ctx.eval_src_mod(block, args.src0, scalar, args.modifiers.src[0]);
-            let rhs = ctx.eval_src_mod(block, s1, scalar, args.modifiers.src[1]);
+            let opsel = args.modifiers.opsel;
+            let (lhs, rhs) = match scalar {
+                ScalarType::U16 | ScalarType::I16 => {
+                    let signed = scalar == ScalarType::I16;
+                    (
+                        eval_src_int16_in_32(ctx, block, args.src0, opsel & 0x1 != 0, signed),
+                        eval_src_int16_in_32(ctx, block, s1, opsel & 0x2 != 0, signed),
+                    )
+                }
+                ScalarType::F16 => (
+                    eval_src_f16_opsel(
+                        ctx,
+                        block,
+                        args.src0,
+                        opsel & 0x1 != 0,
+                        args.modifiers.src[0],
+                    ),
+                    eval_src_f16_opsel(ctx, block, s1, opsel & 0x2 != 0, args.modifiers.src[1]),
+                ),
+                _ => (
+                    ctx.eval_src_mod(block, args.src0, scalar, args.modifiers.src[0]),
+                    ctx.eval_src_mod(block, s1, scalar, args.modifiers.src[1]),
+                ),
+            };
             let cmp = ctx.ssa.emit(
                 block,
                 IrType::Scalar(ScalarType::Bool),

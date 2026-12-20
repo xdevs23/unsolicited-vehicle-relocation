@@ -2,10 +2,11 @@
 
 use uvr_shader_core::ShaderError;
 
-use crate::decoder::{FlatSegment, Gfx10InstKind, WordCursor};
+use crate::decoder::{FlatSegment, Gfx10InstKind, VintrpF16Args, VintrpF16Op, WordCursor};
 use crate::opcodes::{
     MIMG_OP_IMAGE_BVH_INTERSECT_RAY, MIMG_OP_IMAGE_BVH64_INTERSECT_RAY, VOP_READFIRSTLANE_B32,
-    VOP_SWAP_B32, VOP2_BASE, VOP3_READLANE_B32, is_vop3b_opcode, vopc_writes_exec,
+    VOP_SWAP_B32, VOP2_BASE, VOP3_INTERP_P1LL_F16, VOP3_INTERP_P1LV_F16, VOP3_INTERP_P2_F16,
+    VOP3_READLANE_B32, is_vop3b_opcode, vopc_writes_exec,
 };
 use crate::operand::{
     OutputModifier, SRC_LITERAL, ScalarDst, SrcModifiers, SrcOperand, Vop3Modifiers, decode_sdst,
@@ -74,6 +75,40 @@ const fn expected_mimg_addr_count(op: u8, dim: u8, a16: bool) -> Option<usize> {
     Some(if a16 { total.div_ceil(2) } else { total })
 }
 
+fn decode_vop3_vintrp_f16(
+    op: u16,
+    w0: u32,
+    w1: u32,
+    pc: usize,
+) -> Result<Option<Gfx10InstKind>, ShaderError> {
+    let Some(interp_op) = (match op {
+        VOP3_INTERP_P1LL_F16 => Some(VintrpF16Op::P1ll),
+        VOP3_INTERP_P1LV_F16 => Some(VintrpF16Op::P1lv),
+        VOP3_INTERP_P2_F16 => Some(VintrpF16Op::P2),
+        _ => None,
+    }) else {
+        return Ok(None);
+    };
+    let abs_bits = field_u8(w0, 8, 0x7);
+    let neg_bits = field_u8(w1, 29, 0x7);
+    if abs_bits != 0 || neg_bits != 0 {
+        return Err(ShaderError::UnsupportedInstruction {
+            opcode: u32::from(op),
+            offset: pc,
+        });
+    }
+    Ok(Some(Gfx10InstKind::VintrpF16(VintrpF16Args {
+        op: interp_op,
+        vdst: field_u8(w0, 0, 0xFF),
+        attr: field_u8(w1, 0, 0x3F),
+        attr_chan: field_u8(w1, 6, 0x3),
+        high: ((w1 >> 8) & 1) != 0,
+        dst_hi: ((w0 >> 14) & 1) != 0,
+        clamp: ((w0 >> 15) & 1) != 0,
+        omod: OutputModifier::from_bits(field_u8(w1, 27, 0x3)),
+    })))
+}
+
 fn decode_vop3(
     cursor: &mut WordCursor<'_>,
     w0: u32,
@@ -87,6 +122,9 @@ fn decode_vop3(
         });
     }
     let w1 = cursor.read_word()?;
+    if let Some(inst) = decode_vop3_vintrp_f16(op, w0, w1, pc)? {
+        return Ok(inst);
+    }
     let arity = vop_src_count(op);
     let s0 = field_u16(w1, 0, 0x1FF);
     let s1 = field_u16(w1, 9, 0x1FF);

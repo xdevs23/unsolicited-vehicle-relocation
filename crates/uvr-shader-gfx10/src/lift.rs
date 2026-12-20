@@ -18,7 +18,7 @@ use crate::lift_bindings::reconcile_bindings;
 use crate::lift_cfg::emit_cfg_terminator;
 use crate::lift_dispatch::{ActiveLoopHeader, BlockCseCache};
 use crate::lift_dpp::ActiveDpp;
-use crate::lift_exp::{ExpArgs, lift_exp, lift_vintrp};
+use crate::lift_exp::{ExpArgs, lift_exp, lift_vintrp, lift_vintrp_f16};
 use crate::lift_image::{MimgArgs, lift_mimg};
 use crate::lift_mem::{BufferArgs, SmemArgs, lift_mtbuf, lift_mubuf, lift_smem};
 use crate::lift_scalar::{lift_sop1, lift_sopp_body};
@@ -195,6 +195,10 @@ impl<'a> LiftContext<'a> {
                 ..
             } => {
                 lift_vintrp(self, *cur_block, *op, *vdst, *attr, *attr_chan);
+                Ok(())
+            }
+            Gfx10InstKind::VintrpF16(args) => {
+                lift_vintrp_f16(self, *cur_block, *args);
                 Ok(())
             }
             Gfx10InstKind::Mimg {

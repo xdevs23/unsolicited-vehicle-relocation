@@ -209,8 +209,22 @@ pub(crate) fn eval_compare(
                 ComparePredicate::Eq => a == b,
                 ComparePredicate::Ne => a != b,
                 ComparePredicate::Lt => a < b,
+                ComparePredicate::Le => a <= b,
+                ComparePredicate::Gt => a > b,
                 ComparePredicate::Ge => a >= b,
                 other => panic!("unexpected unsigned predicate {other:?}"),
+            }
+        }
+        ScalarType::I32 => {
+            let (a, b) = (as_u32(lhs).cast_signed(), as_u32(rhs).cast_signed());
+            match predicate {
+                ComparePredicate::Eq => a == b,
+                ComparePredicate::Ne => a != b,
+                ComparePredicate::Lt => a < b,
+                ComparePredicate::Le => a <= b,
+                ComparePredicate::Gt => a > b,
+                ComparePredicate::Ge => a >= b,
+                other => panic!("unexpected signed predicate {other:?}"),
             }
         }
         ScalarType::U64 => match predicate {
@@ -227,6 +241,7 @@ pub(crate) fn eval_compare(
 pub(crate) fn eval_convert(src: ScalarType, dst: ScalarType, bits: u64) -> u64 {
     match (src, dst) {
         (ScalarType::F32, ScalarType::U32) => u64::from(f32_bits_to_u32(as_u32(bits))),
+        (ScalarType::F32, ScalarType::F16) => u64::from(f32_to_f16(as_f32(bits))),
         (ScalarType::U32, ScalarType::U16) | (ScalarType::U16, ScalarType::U32) => bits & 0xFFFF,
         (ScalarType::U32, ScalarType::U64)
         | (ScalarType::U64, ScalarType::U32)
