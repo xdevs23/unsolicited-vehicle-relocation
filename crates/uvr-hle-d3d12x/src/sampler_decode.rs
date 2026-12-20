@@ -2,7 +2,7 @@
 
 use uvr_gfx_core::{CompareOp, SamplerAddressMode, SamplerBorderColor, SamplerDesc, SamplerFilter};
 
-use crate::abi::{D3D12SamplerDesc, D3D12StaticSamplerDescRaw};
+use crate::abi::{D3D12ConsoleSamplerDesc, D3D12SamplerDesc, D3D12StaticSamplerDescRaw};
 use crate::pso_enums::decode_compare_op;
 
 const D3D12_ANISOTROPIC_FILTERING_BIT: u32 = 0x40;
@@ -76,29 +76,123 @@ fn decode_d3d12_sampler_compare_op(raw: u32) -> Option<CompareOp> {
     (raw != 0).then(|| decode_compare_op(raw).ok()).flatten()
 }
 
-#[must_use]
-pub(crate) fn decode_d3d12_sampler_desc(raw: &D3D12SamplerDesc) -> Option<SamplerDesc> {
-    let (min_filter, mag_filter, mipmap_mode, anisotropy_enable, is_comparison) =
-        decode_d3d12_filter(raw.filter);
-    let compare_op = if is_comparison {
-        Some(decode_d3d12_sampler_compare_op(raw.comparison_func)?)
+struct DecodedSamplerParts {
+    mag_filter: SamplerFilter,
+    min_filter: SamplerFilter,
+    mipmap_mode: SamplerFilter,
+    anisotropy_enable: bool,
+    is_comparison: bool,
+    comparison_func: u32,
+    address: [u32; 3],
+    mip_lod_bias_bits: u32,
+    max_anisotropy: u32,
+    min_lod_bits: u32,
+    max_lod_bits: u32,
+    border_color: SamplerBorderColor,
+}
+
+fn build_sampler_desc(parts: &DecodedSamplerParts) -> Option<SamplerDesc> {
+    let compare_op = if parts.is_comparison {
+        Some(decode_d3d12_sampler_compare_op(parts.comparison_func)?)
     } else {
         None
     };
     Some(SamplerDesc {
+        mag_filter: parts.mag_filter,
+        min_filter: parts.min_filter,
+        mipmap_mode: parts.mipmap_mode,
+        address_u: decode_d3d12_address_mode(parts.address[0]),
+        address_v: decode_d3d12_address_mode(parts.address[1]),
+        address_w: decode_d3d12_address_mode(parts.address[2]),
+        mip_lod_bias_bits: parts.mip_lod_bias_bits,
+        anisotropy_enable: parts.anisotropy_enable,
+        max_anisotropy: clamp_anisotropy_u8(parts.max_anisotropy),
+        compare_op,
+        min_lod_bits: parts.min_lod_bits,
+        max_lod_bits: parts.max_lod_bits,
+        border_color: parts.border_color,
+    })
+}
+
+#[must_use]
+pub(crate) fn decode_d3d12_sampler_desc(raw: &D3D12SamplerDesc) -> Option<SamplerDesc> {
+    let (min_filter, mag_filter, mipmap_mode, anisotropy_enable, is_comparison) =
+        decode_d3d12_filter(raw.filter);
+    build_sampler_desc(&DecodedSamplerParts {
         mag_filter,
         min_filter,
         mipmap_mode,
-        address_u: decode_d3d12_address_mode(raw.address_u),
-        address_v: decode_d3d12_address_mode(raw.address_v),
-        address_w: decode_d3d12_address_mode(raw.address_w),
-        mip_lod_bias_bits: raw.mip_lod_bias.to_bits(),
         anisotropy_enable,
-        max_anisotropy: clamp_anisotropy_u8(raw.max_anisotropy),
-        compare_op,
+        is_comparison,
+        comparison_func: raw.comparison_func,
+        address: [raw.address_u, raw.address_v, raw.address_w],
+        mip_lod_bias_bits: raw.mip_lod_bias.to_bits(),
+        max_anisotropy: raw.max_anisotropy,
         min_lod_bits: raw.min_lod.to_bits(),
         max_lod_bits: raw.max_lod.to_bits(),
         border_color: decode_d3d12_float_border_color(raw.border_color),
+    })
+}
+
+const fn decode_console_xy_filter(raw: u32) -> Option<(SamplerFilter, bool)> {
+    match raw {
+        0 | 2 => Some((SamplerFilter::Nearest, false)),
+        1 => Some((SamplerFilter::Linear, false)),
+        3 => Some((SamplerFilter::Linear, true)),
+        _ => None,
+    }
+}
+
+const fn decode_console_mip_filter(raw: u32) -> Option<(SamplerFilter, bool)> {
+    match raw {
+        0 => Some((SamplerFilter::Nearest, false)),
+        1 => Some((SamplerFilter::Nearest, true)),
+        2 => Some((SamplerFilter::Linear, true)),
+        _ => None,
+    }
+}
+
+const fn validate_console_z_filter(raw: u32) -> Option<()> {
+    match raw {
+        0..=2 => Some(()),
+        _ => None,
+    }
+}
+
+const fn decode_console_filter_reduction(raw: u32) -> Option<bool> {
+    match raw {
+        0 | 2 | 3 => Some(false),
+        D3D12_FILTER_REDUCTION_TYPE_COMPARISON => Some(true),
+        _ => None,
+    }
+}
+
+#[must_use]
+pub(crate) fn decode_console_sampler_desc(raw: &D3D12ConsoleSamplerDesc) -> Option<SamplerDesc> {
+    let is_comparison = decode_console_filter_reduction(raw.filter_reduction)?;
+    let (mag_filter, mag_aniso) = decode_console_xy_filter(raw.mag_filter)?;
+    let (min_filter, min_aniso) = decode_console_xy_filter(raw.min_filter)?;
+    let (mipmap_mode, mip_enabled) = decode_console_mip_filter(raw.mip_filter)?;
+    validate_console_z_filter(raw.z_filter)?;
+    let min_lod_bits = raw.min_lod.to_bits();
+    let max_lod_bits = if mip_enabled {
+        raw.max_lod.to_bits()
+    } else {
+        min_lod_bits
+    };
+    build_sampler_desc(&DecodedSamplerParts {
+        mag_filter,
+        min_filter,
+        mipmap_mode,
+        anisotropy_enable: mag_aniso || min_aniso,
+        is_comparison,
+        comparison_func: raw.comparison_func,
+        address: [raw.address_u, raw.address_v, raw.address_w],
+        mip_lod_bias_bits: raw.mip_lod_bias.to_bits(),
+        max_anisotropy: raw.max_anisotropy,
+        min_lod_bits,
+        max_lod_bits,
+        border_color: decode_d3d12_static_border_color(raw.border_color),
     })
 }
 
@@ -106,22 +200,16 @@ pub(crate) fn decode_d3d12_sampler_desc(raw: &D3D12SamplerDesc) -> Option<Sample
 pub(crate) fn decode_d3d12_static_sampler(raw: &D3D12StaticSamplerDescRaw) -> Option<SamplerDesc> {
     let (min_filter, mag_filter, mipmap_mode, anisotropy_enable, is_comparison) =
         decode_d3d12_filter(raw.filter);
-    let compare_op = if is_comparison {
-        Some(decode_d3d12_sampler_compare_op(raw.comparison_func)?)
-    } else {
-        None
-    };
-    Some(SamplerDesc {
+    build_sampler_desc(&DecodedSamplerParts {
         mag_filter,
         min_filter,
         mipmap_mode,
-        address_u: decode_d3d12_address_mode(raw.address_u),
-        address_v: decode_d3d12_address_mode(raw.address_v),
-        address_w: decode_d3d12_address_mode(raw.address_w),
-        mip_lod_bias_bits: raw.mip_lod_bias_bits,
         anisotropy_enable,
-        max_anisotropy: clamp_anisotropy_u8(raw.max_anisotropy),
-        compare_op,
+        is_comparison,
+        comparison_func: raw.comparison_func,
+        address: [raw.address_u, raw.address_v, raw.address_w],
+        mip_lod_bias_bits: raw.mip_lod_bias_bits,
+        max_anisotropy: raw.max_anisotropy,
         min_lod_bits: raw.min_lod_bits,
         max_lod_bits: raw.max_lod_bits,
         border_color: decode_d3d12_static_border_color(raw.border_color),

@@ -95,6 +95,27 @@ pub struct D3D12SamplerDesc {
 const _: () = assert!(size_of::<D3D12SamplerDesc>() == 52);
 
 #[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct D3D12ConsoleSamplerDesc {
+    pub filter_reduction: u32,
+    pub mag_filter: u32,
+    pub min_filter: u32,
+    pub mip_filter: u32,
+    pub z_filter: u32,
+    pub mip_lod_bias: f32,
+    pub address_u: u32,
+    pub address_v: u32,
+    pub address_w: u32,
+    pub min_lod: f32,
+    pub max_lod: f32,
+    pub border_color: u32,
+    pub comparison_func: u32,
+    pub max_anisotropy: u32,
+}
+
+const _: () = assert!(size_of::<D3D12ConsoleSamplerDesc>() == 56);
+
+#[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
 pub struct D3D12PresentPlaneParameters {
     pub token: u64,

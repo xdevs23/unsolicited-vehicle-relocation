@@ -123,6 +123,9 @@ mod tests_clear_copy_aliasing;
 mod tests_cmdlist_x;
 #[cfg(test)]
 #[forbid(unsafe_code)]
+mod tests_console_samplers;
+#[cfg(test)]
+#[forbid(unsafe_code)]
 mod tests_copy_resource;
 #[cfg(test)]
 mod tests_guarded_pages;

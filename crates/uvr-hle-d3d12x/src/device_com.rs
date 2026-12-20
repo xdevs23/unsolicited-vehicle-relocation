@@ -9,7 +9,8 @@ use uvr_guest_mem::{arg_u32_at, read_slice, write_u64};
 use uvr_runtime_core::{ComCallOutcome, ComInvokeContext, ComInvokeOutcome, DxMetricKind};
 
 use crate::device_descriptors::{
-    handle_create_cbv, handle_create_rtv_or_dsv, handle_create_sampler, handle_create_srv_or_uav,
+    SamplerDescAbi, handle_create_cbv, handle_create_rtv_or_dsv, handle_create_sampler,
+    handle_create_srv_or_uav,
 };
 use crate::device_descriptors_copy::{handle_copy_descriptors, handle_copy_descriptors_simple};
 use crate::device_placed_srv::handle_create_placed_srv_x;
@@ -114,7 +115,17 @@ pub fn invoke_device(
         19 => handle_create_srv_or_uav(inner, handle, args, true, ctx.has_host_allocator),
         20 => handle_create_rtv_or_dsv(inner, handle, args, false),
         21 => handle_create_rtv_or_dsv(inner, handle, args, true),
-        22 | 61 => handle_create_sampler(inner, handle, args, ctx.has_host_allocator),
+        22 | 61 => handle_create_sampler(
+            inner,
+            handle,
+            args,
+            if slot == 61 {
+                SamplerDescAbi::Console
+            } else {
+                SamplerDescAbi::Pc
+            },
+            ctx.has_host_allocator,
+        ),
         23 => handle_copy_descriptors(inner, handle, args, ctx.has_host_allocator),
         24 => handle_copy_descriptors_simple(inner, handle, args, ctx.has_host_allocator),
         34 | 35 | 37 | 40 | 46 | 50 | 65 | 71 | 74 | 78 | 79 | 111 | 130 => com_ok(HRESULT_S_OK),

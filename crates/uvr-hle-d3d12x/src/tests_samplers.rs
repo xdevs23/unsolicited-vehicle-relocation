@@ -17,7 +17,7 @@ use crate::abi::{
     D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
     D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER,
     D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12CommandQueueDesc,
-    D3D12DescriptorHeapDesc, D3D12SamplerDesc, D3D12StaticSamplerDescRaw,
+    D3D12ConsoleSamplerDesc, D3D12DescriptorHeapDesc, D3D12SamplerDesc, D3D12StaticSamplerDescRaw,
     descriptor_increment_size,
 };
 use crate::descriptor_mem::{SamplerSlotState, decode_raw_sampler_bytes};
@@ -356,17 +356,21 @@ fn populate_sampler_heaps(
     dst_mem: &GuestBuffer,
     inc: u64,
 ) {
-    let point_clamp = D3D12SamplerDesc {
-        filter: 0x00,
+    let point_clamp = D3D12ConsoleSamplerDesc {
+        filter_reduction: 0,
+        mag_filter: 2,
+        min_filter: 2,
+        mip_filter: 1,
+        z_filter: 1,
+        mip_lod_bias: 0.25,
         address_u: 3,
         address_v: 3,
         address_w: 3,
-        mip_lod_bias: 0.25,
-        max_anisotropy: 1,
-        comparison_func: 1,
-        border_color: [0.0, 0.0, 0.0, 1.0],
         min_lod: 0.0,
         max_lod: 8.0,
+        border_color: 1,
+        comparison_func: 1,
+        max_anisotropy: 1,
     };
     ok_live(
         module,

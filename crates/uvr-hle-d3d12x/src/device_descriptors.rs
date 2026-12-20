@@ -6,13 +6,16 @@ use uvr_bridge_abi::ComInterfaceId;
 use uvr_guest_mem::{read_com_proxy_handle, read_u32, read_unaligned};
 use uvr_runtime_core::ComCallOutcome;
 
-use crate::abi::{D3D12_RESOURCE_DIMENSION_BUFFER, D3D12ConstantBufferViewDesc, D3D12SamplerDesc};
+use crate::abi::{
+    D3D12_RESOURCE_DIMENSION_BUFFER, D3D12ConsoleSamplerDesc, D3D12ConstantBufferViewDesc,
+    D3D12SamplerDesc,
+};
 use crate::descriptor_mem::{write_guest_descriptor, write_guest_sampler_descriptor};
 use crate::error::{HRESULT_E_INVALIDARG, HRESULT_S_OK};
 use crate::object_com::{com_err, com_ok};
 use crate::pso_enums::decode_dxgi_format;
 use crate::resource_materialize::mark_resource_attachment_usage;
-use crate::sampler_decode::decode_d3d12_sampler_desc;
+use crate::sampler_decode::{decode_console_sampler_desc, decode_d3d12_sampler_desc};
 use crate::srv_decode::{
     D3D12ShaderResourceViewDescRaw, D3D12UnorderedAccessViewDescRaw, decode_buffer_srv_range,
     decode_buffer_uav_range, decode_image_srv_view, decode_image_uav_view,
@@ -137,10 +140,27 @@ pub fn handle_create_cbv(
     com_ok(HRESULT_S_OK)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SamplerDescAbi {
+    Pc,
+    Console,
+}
+
+unsafe fn read_and_decode_sampler<T: Copy>(
+    desc_ptr: u64,
+    decode: fn(&T) -> Option<uvr_gfx_core::SamplerDesc>,
+) -> Option<uvr_gfx_core::SamplerDesc> {
+    // SAFETY: Caller upholds the COM `CreateSampler`/`CreateSamplerX` ABI contract that `desc_ptr`
+    // points to `size_of::<T>()` readable bytes of guest memory for the selected descriptor layout.
+    let raw = unsafe { read_unaligned::<T>(desc_ptr) }.ok()?;
+    decode(&raw)
+}
+
 pub fn handle_create_sampler(
     inner: &D3D12XInner,
     device_handle: u64,
     args: &[u64],
+    abi: SamplerDescAbi,
     live_guest_mem: bool,
 ) -> ComCallOutcome {
     let desc_ptr = args.first().copied().unwrap_or(0);
@@ -149,11 +169,28 @@ pub fn handle_create_sampler(
         return com_ok(HRESULT_S_OK);
     }
     let sampler = if desc_ptr != 0 {
-        // SAFETY: Caller passed `pDesc` as `const D3D12_SAMPLER_DESC *`.
-        let Ok(raw) = (unsafe { read_unaligned::<D3D12SamplerDesc>(desc_ptr) }) else {
-            return com_ok(HRESULT_E_INVALIDARG);
+        let decoded = match abi {
+            SamplerDescAbi::Pc => {
+                // SAFETY: `CreateSampler` (slot 22) ABI passes a guest `const D3D12_SAMPLER_DESC *`
+                // covering 52 readable bytes; `read_unaligned` is required because guest memory is
+                // passed by raw `u64` address without Rust alignment guarantees.
+                unsafe {
+                    read_and_decode_sampler::<D3D12SamplerDesc>(desc_ptr, decode_d3d12_sampler_desc)
+                }
+            }
+            SamplerDescAbi::Console => {
+                // SAFETY: `CreateSamplerX` (slot 61) ABI passes a guest 56-byte console sampler
+                // descriptor pointer; `read_unaligned` is required because guest memory is passed
+                // by raw `u64` address without Rust alignment guarantees.
+                unsafe {
+                    read_and_decode_sampler::<D3D12ConsoleSamplerDesc>(
+                        desc_ptr,
+                        decode_console_sampler_desc,
+                    )
+                }
+            }
         };
-        let Some(decoded) = decode_d3d12_sampler_desc(&raw) else {
+        let Some(decoded) = decoded else {
             return com_ok(HRESULT_E_INVALIDARG);
         };
         Some(decoded)
