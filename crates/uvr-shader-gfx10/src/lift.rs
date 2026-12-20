@@ -4,7 +4,7 @@ use std::collections::HashMap;
 
 use uvr_shader_core::{
     BlockId, DecodedContainer, InterpolationMode, IrErrorKind, IrModule, RootArgumentLayout,
-    ShaderError, ValueId, WaveSize, resource_heap_fallback_binding,
+    ShaderError, ValueId, WaveSize,
 };
 
 use crate::cfg::ControlFlowGraph;
@@ -104,41 +104,6 @@ impl<'a> LiftContext<'a> {
                 block: self.cur_cfg_block,
                 reason: IrErrorKind::DescriptorBindingOverflow,
             })
-    }
-
-    pub fn resolve_descriptor_slots(
-        &self,
-        pc: usize,
-        base_sgpr: u8,
-        dwords: u8,
-    ) -> Result<Vec<u32>, ShaderError> {
-        let block = self.cur_cfg_block;
-        match self
-            .descriptor_flow
-            .resolve_descriptor_bindings(block, pc, base_sgpr, dwords)?
-        {
-            ResolvedBindings::Single(binding) => return Ok(vec![binding]),
-            ResolvedBindings::Multi(bindings) => return Ok(bindings),
-            ResolvedBindings::Fallback => {}
-        }
-        if self
-            .descriptor_flow
-            .is_resource_heap_descriptor(block, pc, base_sgpr, dwords)
-        {
-            let binding = resource_heap_fallback_binding(u32::from(base_sgpr / 4)).ok_or(
-                ShaderError::InvalidIr {
-                    block,
-                    reason: IrErrorKind::DescriptorBindingOverflow,
-                },
-            )?;
-            return Ok(vec![binding]);
-        }
-        if let Some(&(slot, _)) = self.sgpr_descriptor_slot.get(&base_sgpr) {
-            return Ok(vec![slot]);
-        }
-        Ok(vec![
-            self.map_legacy_resource_slot(u32::from(base_sgpr / 4))?,
-        ])
     }
 
     pub fn resolve_sampler_slots(&self, pc: usize, base_sgpr: u8) -> Result<Vec<u32>, ShaderError> {

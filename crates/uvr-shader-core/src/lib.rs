@@ -28,6 +28,7 @@ pub use user_data::{
     RESOURCE_HEAP_FALLBACK_LANES, RootArgumentKind, RootArgumentLayout, SAMPLER_HEAP_BINDING,
     SAMPLER_HEAP_DESCRIPTOR_SET, UserSgprContent, UserSgprLayout, UserSgprSlot,
     decode_resource_binding, resource_heap_fallback_binding,
+    resource_heap_fallback_binding_in_group,
 };
 use uvr_gfx_core::{ImageComponentType, ImageViewKind, PipelineResolverFactory};
 use uvr_registry_core::{Capability, LayerStore, RegistryError};

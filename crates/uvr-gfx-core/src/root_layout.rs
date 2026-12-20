@@ -10,11 +10,19 @@ pub const RESOURCE_HEAP_FALLBACK_LANES: u32 = 27;
 pub const DESCRIPTOR_BINDING_PARAM_STRIDE: u32 = D3D12_MAX_ROOT_COST + RESOURCE_HEAP_FALLBACK_LANES;
 
 #[must_use]
-pub const fn resource_heap_fallback_binding(sgpr_quad: u32) -> Option<u32> {
+pub const fn resource_heap_fallback_binding_in_group(sgpr_quad: u32, group: u32) -> Option<u32> {
     if sgpr_quad >= RESOURCE_HEAP_FALLBACK_LANES {
         return None;
     }
-    Some(D3D12_MAX_ROOT_COST + sgpr_quad)
+    let Some(base) = group.checked_mul(DESCRIPTOR_BINDING_PARAM_STRIDE) else {
+        return None;
+    };
+    base.checked_add(D3D12_MAX_ROOT_COST + sgpr_quad)
+}
+
+#[must_use]
+pub const fn resource_heap_fallback_binding(sgpr_quad: u32) -> Option<u32> {
+    resource_heap_fallback_binding_in_group(sgpr_quad, 0)
 }
 
 #[must_use]
@@ -204,7 +212,8 @@ mod tests {
     use super::{
         D3D12_MAX_ROOT_COST, DESCRIPTOR_BINDING_PARAM_STRIDE, RESOURCE_HEAP_FALLBACK_LANES,
         RootArgumentKind, RootArgumentLayout, decode_resource_binding,
-        resource_heap_fallback_binding, sampler_heap_stage_mask,
+        resource_heap_fallback_binding, resource_heap_fallback_binding_in_group,
+        sampler_heap_stage_mask,
     };
     use crate::pipeline::PipelineStageMask;
 
@@ -348,6 +357,19 @@ mod tests {
             resource_heap_fallback_binding(RESOURCE_HEAP_FALLBACK_LANES),
             None
         );
+        assert_eq!(
+            resource_heap_fallback_binding_in_group(0, 1),
+            Some(STRIDE + D3D12_MAX_ROOT_COST)
+        );
+        let last_grouped =
+            resource_heap_fallback_binding_in_group(RESOURCE_HEAP_FALLBACK_LANES - 1, 14);
+        assert_eq!(last_grouped, Some(15 * STRIDE - 1));
+        assert_eq!(last_grouped.and_then(decode_resource_binding), None);
+        assert_eq!(
+            resource_heap_fallback_binding_in_group(RESOURCE_HEAP_FALLBACK_LANES, 1),
+            None
+        );
+        assert_eq!(resource_heap_fallback_binding_in_group(0, u32::MAX), None);
         assert_eq!(decode_resource_binding(D3D12_MAX_ROOT_COST), None);
         assert_eq!(decode_resource_binding(STRIDE - 1), None);
         assert_eq!(decode_resource_binding(STRIDE + D3D12_MAX_ROOT_COST), None);

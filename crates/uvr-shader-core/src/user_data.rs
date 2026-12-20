@@ -4,6 +4,7 @@ pub use uvr_gfx_core::{
     D3D12_MAX_ROOT_COST, DESCRIPTOR_BINDING_PARAM_STRIDE, RESOURCE_HEAP_FALLBACK_LANES,
     RootArgumentKind, RootArgumentLayout, SAMPLER_HEAP_BINDING, SAMPLER_HEAP_DESCRIPTOR_SET,
     decode_resource_binding, resource_heap_fallback_binding,
+    resource_heap_fallback_binding_in_group,
 };
 
 pub const COMPUTE_SPILL_TABLE_FIRST_SGPR: u8 = 16;

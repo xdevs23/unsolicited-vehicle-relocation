@@ -87,7 +87,8 @@ pub use root_layout::{
     D3D12_MAX_ROOT_COST, D3D12_MAX_SHADER_VISIBLE_SAMPLER_HEAP_SIZE,
     DESCRIPTOR_BINDING_PARAM_STRIDE, RESOURCE_HEAP_FALLBACK_LANES, RootArgumentKind,
     RootArgumentLayout, SAMPLER_HEAP_BINDING, SAMPLER_HEAP_DESCRIPTOR_SET, decode_resource_binding,
-    resource_heap_fallback_binding, sampler_heap_stage_mask,
+    resource_heap_fallback_binding, resource_heap_fallback_binding_in_group,
+    sampler_heap_stage_mask,
 };
 pub use sampler::{SamplerAddressMode, SamplerBorderColor, SamplerDesc, SamplerFilter};
 pub use sync::{SubmissionTicket, TimelinePoint};

@@ -4,8 +4,8 @@ use std::collections::BTreeSet;
 
 use uvr_shader_core::{
     DESCRIPTOR_BINDING_PARAM_STRIDE, DecodedContainer, IsaLifterSlot, RegisterContract,
-    RootArgumentKind, RootArgumentLayout, ShaderStage, SpirvEmitterSlot, UserSgprContent,
-    UserSgprLayout, UserSgprSlot, WaveSize,
+    ResourceKind, RootArgumentKind, RootArgumentLayout, ShaderStage, SpirvEmitterSlot,
+    UserSgprContent, UserSgprLayout, UserSgprSlot, WaveSize, decode_resource_binding,
 };
 
 use crate::tests_spirv_support::{
@@ -22,6 +22,19 @@ fn mimg_op(op: u8, dmask: u8, dim: u8, vdata: u8, vaddr: u8, srsrc: u8) -> [u32;
         | (u32::from(dim & 0x7) << 3);
     let w1 = (u32::from((srsrc / 4) & 0x1F) << 16) | (u32::from(vdata) << 8) | u32::from(vaddr);
     [w0, w1]
+}
+
+fn mimg_sample_op(
+    op: u8,
+    dmask: u8,
+    dim: u8,
+    vdata: u8,
+    vaddr: u8,
+    srsrc: u8,
+    ssamp: u8,
+) -> [u32; 2] {
+    let [w0, w1] = mimg_op(op, dmask, dim, vdata, vaddr, srsrc);
+    [w0, w1 | (u32::from((ssamp / 4) & 0x1F) << 21)]
 }
 
 fn emit_and_validate(
@@ -121,4 +134,99 @@ fn validates_if_else_image_store_and_three_way_image_load_multi_table_dispatch_s
             3 * DESCRIPTOR_BINDING_PARAM_STRIDE,
         ])
     );
+}
+
+#[test]
+fn validates_reused_resource_heap_sgpr_across_mixed_image_dims_and_rw_modes_spirv() {
+    let user_layout = UserSgprLayout {
+        slots: vec![
+            UserSgprSlot {
+                first_sgpr: 5,
+                content: UserSgprContent::DescriptorTable {
+                    parameter: 0,
+                    max_dword_offset: 12,
+                },
+            },
+            UserSgprSlot {
+                first_sgpr: 6,
+                content: UserSgprContent::ResourceHeapBase,
+            },
+        ],
+        spilled_slots: Vec::new(),
+    };
+    let root_layout = RootArgumentLayout::new(vec![RootArgumentKind::DescriptorTable {
+        num_descriptors: Some(4),
+        is_sampler: true,
+    }]);
+
+    let mut words = vec![
+        sop1(SOP1_OP_MOV_B32, 18, 5),
+        sop1(SOP1_OP_MOV_B32, 19, 0x80),
+        sop1(SOP1_OP_MOV_B32, 20, 6),
+        sop1(SOP1_OP_MOV_B32, 21, 0x80),
+    ];
+    words.extend_from_slice(&smem_soff(0x02, 32, 18, SMEM_SOFFSET_NULL, 0));
+    words.extend_from_slice(&smem_soff(0x03, 24, 20, SMEM_SOFFSET_NULL, 0));
+    words.extend_from_slice(&mimg_sample_op(0x27, 0x1, 1, 8, 0, 24, 32));
+    words.extend_from_slice(&mimg_sample_op(0x2F, 0x1, 1, 9, 0, 24, 32));
+    words.extend_from_slice(&mimg_sample_op(0x27, 0x1, 5, 10, 0, 24, 32));
+    words.extend_from_slice(&mimg_sample_op(0x2F, 0x1, 5, 11, 0, 24, 32));
+    words.extend_from_slice(&mimg_op(0x08, 0xF, 1, 8, 0, 24));
+    words.extend_from_slice(&mimg_op(0x00, 0x1, 1, 12, 0, 24));
+    words.extend_from_slice(&mimg_op(0x0E, 0x1, 1, 13, 0, 24));
+    words.extend_from_slice(&mimg_op(0x08, 0xF, 1, 12, 0, 24));
+    words.extend_from_slice(&mimg_op(0x11, 0x1, 1, 12, 0, 24));
+    words.push(sopp(SOPP_OP_ENDPGM, 0));
+
+    let store = uvr_shader_registry::build_store();
+    let Ok(lifter) = store.one::<IsaLifterSlot>() else {
+        panic!("lifter must be registered");
+    };
+    let Ok(emitter) = store.one::<SpirvEmitterSlot>() else {
+        panic!("emitter must be registered");
+    };
+    let container = DecodedContainer {
+        stage: ShaderStage::Compute,
+        hw_stage: ShaderStage::Compute,
+        bytecode: words_to_bytes(&words),
+        bindings: Vec::new(),
+        register_contract: RegisterContract {
+            user_sgpr_count: 8,
+            input_vgpr_count: 4,
+            wave_size: WaveSize::Wave32,
+            workgroup_size: [8, 8, 1],
+            workgroup_id_enables: [true, true, false],
+            interpolants: Vec::new(),
+            vertex_inputs: Vec::new(),
+            fragment_attr_locations: Vec::new(),
+        },
+        user_sgpr_layout: user_layout,
+        content_digest: [0x66; 32],
+    };
+    let Ok(module) = lifter.lift(&container, Some(&root_layout)) else {
+        panic!("compute shader with reused resource heap SGPR must lift");
+    };
+    let Ok(spv) = emitter.emit(&module, &default_target()) else {
+        panic!("compute shader with reused resource heap SGPR must emit SPIR-V");
+    };
+    validate_spirv(&spv.words);
+
+    let sampled_bindings: BTreeSet<u32> = module
+        .bindings
+        .iter()
+        .filter(|b| b.kind == ResourceKind::SampledTexture)
+        .map(|b| b.binding)
+        .collect();
+    let storage_bindings: BTreeSet<u32> = module
+        .bindings
+        .iter()
+        .filter(|b| b.kind == ResourceKind::StorageTexture)
+        .map(|b| b.binding)
+        .collect();
+    assert_eq!(sampled_bindings.len(), 2);
+    assert_eq!(storage_bindings.len(), 1);
+    assert!(sampled_bindings.is_disjoint(&storage_bindings));
+    for binding in sampled_bindings.union(&storage_bindings) {
+        assert_eq!(decode_resource_binding(*binding), None);
+    }
 }

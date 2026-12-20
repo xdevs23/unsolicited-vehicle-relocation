@@ -5,9 +5,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use uvr_gfx10_desc::encode_gfx10_sampler_descriptor;
 use uvr_registry_core::LayerStore;
 use uvr_shader_core::{
-    D3D12_MAX_ROOT_COST, DecodedContainer, IrErrorKind, IrOp, IsaLifterSlot, RegisterContract,
-    ResourceKind, RootArgumentKind, RootArgumentLayout, ShaderError, ShaderStage, UserSgprContent,
-    UserSgprLayout, UserSgprSlot, WaveSize,
+    DecodedContainer, IrErrorKind, IrOp, IsaLifterSlot, RegisterContract, ResourceKind,
+    RootArgumentKind, RootArgumentLayout, ShaderError, ShaderStage, UserSgprContent,
+    UserSgprLayout, UserSgprSlot, WaveSize, resource_heap_fallback_binding_in_group,
 };
 
 use crate::cfg::{BranchCondKind, CfgTerminator, build_cfg};
@@ -291,7 +291,9 @@ fn separates_resource_heap_from_table_across_guard_ladder_and_still_rejects_same
     let Ok(module) = try_lift_fragment(&clean_words, 11, user_layout.clone(), None) else {
         panic!("resource-heap path guarded by CfgRouteEq must lift cleanly");
     };
-    let expected_binding = D3D12_MAX_ROOT_COST + (16 / 4);
+    let Some(expected_binding) = resource_heap_fallback_binding_in_group(16 / 4, 2) else {
+        panic!("sgpr quad 4 sampled D2 fallback binding must exist");
+    };
     assert!(module.blocks.iter().flat_map(|b| &b.instructions).any(|i| {
         matches!(
             i.op,

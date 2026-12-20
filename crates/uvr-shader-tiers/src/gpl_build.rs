@@ -97,12 +97,12 @@ fn stage_slot_counts(
                 | ResourceKind::StorageBuffer
                 | ResourceKind::SampledTexture
                 | ResourceKind::StorageTexture => {
-                    descriptor_slot_count = descriptor_slot_count.max(next);
-                    if matches!(b.set, 0 | 1 | 3)
-                        && let Some((param, slot)) = decode_resource_binding(b.binding)
-                    {
-                        let cur = table_limits.entry(param).or_insert(0);
-                        *cur = (*cur).max(slot.saturating_add(1));
+                    if let Some((param, slot)) = decode_resource_binding(b.binding) {
+                        descriptor_slot_count = descriptor_slot_count.max(next);
+                        if matches!(b.set, 0 | 1 | 3) {
+                            let cur = table_limits.entry(param).or_insert(0);
+                            *cur = (*cur).max(slot.saturating_add(1));
+                        }
                     }
                 }
             }

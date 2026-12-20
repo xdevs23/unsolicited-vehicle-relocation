@@ -3,9 +3,60 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use uvr_shader_core::{
-    BindingCount, IrBlock, IrOp, ResourceBinding, ResourceKind, SAMPLER_HEAP_BINDING,
-    SAMPLER_HEAP_DESCRIPTOR_SET, SamplerDesc, SamplerRef,
+    BindingCount, IrBlock, IrErrorKind, IrOp, ResourceBinding, ResourceKind, SAMPLER_HEAP_BINDING,
+    SAMPLER_HEAP_DESCRIPTOR_SET, SamplerDesc, SamplerRef, ShaderError,
+    resource_heap_fallback_binding_in_group,
 };
+
+use crate::descriptor_flow::ResolvedBindings;
+use crate::lift::LiftContext;
+
+impl LiftContext<'_> {
+    pub fn resolve_descriptor_slots(
+        &self,
+        pc: usize,
+        base_sgpr: u8,
+        dwords: u8,
+    ) -> Result<Vec<u32>, ShaderError> {
+        self.resolve_descriptor_slots_in_group(pc, base_sgpr, dwords, 0)
+    }
+
+    pub(crate) fn resolve_descriptor_slots_in_group(
+        &self,
+        pc: usize,
+        base_sgpr: u8,
+        dwords: u8,
+        fallback_group: u32,
+    ) -> Result<Vec<u32>, ShaderError> {
+        let block = self.cur_cfg_block;
+        match self
+            .descriptor_flow
+            .resolve_descriptor_bindings(block, pc, base_sgpr, dwords)?
+        {
+            ResolvedBindings::Single(binding) => return Ok(vec![binding]),
+            ResolvedBindings::Multi(bindings) => return Ok(bindings),
+            ResolvedBindings::Fallback => {}
+        }
+        if self
+            .descriptor_flow
+            .is_resource_heap_descriptor(block, pc, base_sgpr, dwords)
+        {
+            let binding =
+                resource_heap_fallback_binding_in_group(u32::from(base_sgpr / 4), fallback_group)
+                    .ok_or(ShaderError::InvalidIr {
+                    block,
+                    reason: IrErrorKind::DescriptorBindingOverflow,
+                })?;
+            return Ok(vec![binding]);
+        }
+        if let Some(&(slot, _)) = self.sgpr_descriptor_slot.get(&base_sgpr) {
+            return Ok(vec![slot]);
+        }
+        Ok(vec![
+            self.map_legacy_resource_slot(u32::from(base_sgpr / 4))?,
+        ])
+    }
+}
 
 #[derive(Default)]
 struct UsedBindings {
