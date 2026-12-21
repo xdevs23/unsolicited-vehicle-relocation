@@ -106,6 +106,11 @@ fn collect_used_bindings(blocks: &[IrBlock]) -> UsedBindings {
                     texture_binding,
                     sampler,
                     ..
+                }
+                | IrOp::ImageQueryLod {
+                    texture_binding,
+                    sampler,
+                    ..
                 } => {
                     usage.sampled_textures.extend([texture_binding]);
                     match sampler {

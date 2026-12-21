@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 
-use uvr_shader_core::{ContainerErrorKind, DecodedContainer, ResourceBinding, ShaderError};
+use uvr_shader_core::{
+    ContainerErrorKind, DecodedContainer, ResourceBinding, ShaderError, ShaderStage,
+};
 
 use crate::console_container::decode_console_dxil;
 use crate::io::{XDAT_MAGIC, invalid, read_u32};
@@ -352,7 +354,17 @@ pub fn decode_dxbc(raw: &[u8], content_digest: [u8; 32]) -> Result<DecodedContai
             if let Some((psv0_payload, psv0_offset)) = scanned.psv0 {
                 let psv = decode_psv0(psv0_payload, psv0_offset, container.stage)?;
                 if let Some(workgroup_size) = psv.workgroup_size {
-                    container.register_contract.workgroup_size = workgroup_size;
+                    if container.stage == ShaderStage::Mesh {
+                        if let Some(mesh) = container.register_contract.mesh.as_mut() {
+                            let psv_threads = workgroup_size[0]
+                                .saturating_mul(workgroup_size[1])
+                                .saturating_mul(workgroup_size[2]);
+                            mesh.mesh_stride =
+                                psv_threads.max(mesh.max_vertices).max(mesh.max_primitives);
+                        }
+                    } else {
+                        container.register_contract.workgroup_size = workgroup_size;
+                    }
                 }
                 if let Some(wave_size) = psv.wave_size {
                     container.register_contract.wave_size = wave_size;

@@ -219,6 +219,7 @@ fn emits_valid_spirv_for_cas_loop_atomics_shared_atomics_and_image_atomics() {
             fixed_binding(3, 0, ResourceKind::StorageTexture),
         ],
         root_argument_layout: uvr_shader_core::RootArgumentLayout::default(),
+        mesh: None,
         blocks: vec![
             IrBlock {
                 id: BlockId(0),
@@ -281,6 +282,7 @@ fn build_bias_sample_module(stage: ShaderStage) -> IrModule {
             fixed_binding(2, 0, ResourceKind::Sampler),
         ],
         root_argument_layout: uvr_shader_core::RootArgumentLayout::default(),
+        mesh: None,
         blocks: vec![IrBlock {
             id: BlockId(0),
             instructions: vec![
@@ -333,6 +335,7 @@ fn emits_valid_spirv_for_dref_grad_const_offset_and_rejects_bias_in_compute() {
             fixed_binding(2, 0, ResourceKind::Sampler),
         ],
         root_argument_layout: uvr_shader_core::RootArgumentLayout::default(),
+        mesh: None,
         blocks: vec![IrBlock {
             id: BlockId(0),
             instructions: vec![
@@ -427,6 +430,7 @@ fn emits_valid_spirv_for_early_return_selection_with_unreachable_merge() {
         entry_block: BlockId(0),
         bindings: Vec::new(),
         root_argument_layout: uvr_shader_core::RootArgumentLayout::default(),
+        mesh: None,
         blocks: vec![
             IrBlock {
                 id: BlockId(0),

@@ -7,14 +7,15 @@ use spirv::{Decoration, ExecutionMode, ExecutionModel, StorageClass, Word};
 use uvr_gfx_core::{ImageComponentType, ImageViewKind};
 use uvr_shader_core::{
     BindingCount, BuiltInKind, EmissionErrorKind, GLOBAL_VA_TABLE_BINDING,
-    GLOBAL_VA_TABLE_DESCRIPTOR_SET, ImageDim, IrModule, IrType, ResourceBinding, ResourceKind,
-    ScalarType, ShaderError, ShaderStage,
+    GLOBAL_VA_TABLE_DESCRIPTOR_SET, ImageDim, IrModule, IrType, MeshOutputTopology,
+    ResourceBinding, ResourceKind, ScalarType, ShaderError, ShaderStage,
 };
 
 use crate::policy::LoweringPlan;
 pub use crate::resources_caps::emit_capabilities_and_extensions;
 use crate::resources_images::declare_images_and_samplers;
 use crate::resources_io::declare_io_and_builtins;
+use crate::resources_mesh::{MeshResources, declare_mesh_resources};
 use crate::types::TypeCache;
 
 #[derive(Debug, Clone, Copy)]
@@ -65,7 +66,9 @@ pub struct Resources {
     pub loaded_builtins: BTreeMap<BuiltInKind, (Word, IrType)>,
     pub stored_builtins: BTreeMap<BuiltInKind, (Word, IrType)>,
     pub subgroup_local_id_var: Option<Word>,
+    pub subgroup_size_var: Option<Word>,
     pub helper_invocation_var: Option<Word>,
+    pub mesh: Option<MeshResources>,
     pub interface_vars: Vec<Word>,
 }
 
@@ -376,6 +379,7 @@ pub fn declare_resources(
     }
 
     declare_io_and_builtins(builder, types, module, plan, &mut res)?;
+    declare_mesh_resources(builder, types, module, plan, &mut res)?;
     Ok(res)
 }
 
@@ -396,15 +400,35 @@ pub const fn execution_model_for_stage(stage: ShaderStage) -> ExecutionModel {
 pub fn emit_execution_modes(
     builder: &mut Builder,
     entry_fn: Word,
-    stage: ShaderStage,
+    module: &IrModule,
     plan: &LoweringPlan,
 ) {
-    match stage {
+    match module.stage {
         ShaderStage::Fragment => {
             builder.execution_mode(entry_fn, ExecutionMode::OriginUpperLeft, []);
         }
-        ShaderStage::Compute | ShaderStage::Task | ShaderStage::Mesh => {
+        ShaderStage::Compute | ShaderStage::Task => {
             builder.execution_mode(entry_fn, ExecutionMode::LocalSize, plan.local_size);
+        }
+        ShaderStage::Mesh => {
+            builder.execution_mode(entry_fn, ExecutionMode::LocalSize, plan.local_size);
+            if let Some(mesh) = module.mesh.as_ref() {
+                builder.execution_mode(
+                    entry_fn,
+                    ExecutionMode::OutputVertices,
+                    [mesh.max_vertices],
+                );
+                builder.execution_mode(
+                    entry_fn,
+                    ExecutionMode::OutputPrimitivesEXT,
+                    [mesh.max_primitives],
+                );
+                let topo_mode = match mesh.topology {
+                    MeshOutputTopology::Lines => ExecutionMode::OutputLinesEXT,
+                    MeshOutputTopology::Triangles => ExecutionMode::OutputTrianglesEXT,
+                };
+                builder.execution_mode(entry_fn, topo_mode, []);
+            }
         }
         ShaderStage::Vertex
         | ShaderStage::TessellationControl

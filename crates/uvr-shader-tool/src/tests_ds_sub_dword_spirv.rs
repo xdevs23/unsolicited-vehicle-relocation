@@ -115,6 +115,7 @@ fn validate_compute_sub_dword(
             interpolants: Vec::new(),
             vertex_inputs: Vec::new(),
             fragment_attr_locations: Vec::new(),
+            mesh: None,
         },
         user_sgpr_layout: UserSgprLayout::default(),
         content_digest: [0x66; 32],

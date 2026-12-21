@@ -333,7 +333,7 @@ fn lift_vop_permlane(ctx: &mut LiftContext<'_>, block: BlockId, args: &VopArgs, 
         block,
         IrType::Scalar(ScalarType::U32),
         IrOp::Subgroup {
-            op: SubgroupOp::Shuffle,
+            op: SubgroupOp::IntraHalfShuffle,
             args: vec![val, src_lane],
         },
     );

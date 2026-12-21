@@ -16,7 +16,6 @@ fn decodes_remaining_console_shader_stages() {
         (2u16, ShaderStage::Geometry),
         (3, ShaderStage::TessellationControl),
         (4, ShaderStage::TessellationEvaluation),
-        (13, ShaderStage::Mesh),
         (14, ShaderStage::Task),
     ];
     for (stage_code, expected) in cases {
@@ -27,6 +26,14 @@ fn decodes_remaining_console_shader_stages() {
         assert_eq!(parsed.stage, expected);
         assert_eq!(parsed.hw_stage, expected);
     }
+
+    let mesh_fssm = crate::tests_fssm_mesh::encode_mesh_fssm_default(&isa);
+    let mesh_dxil = encode_console_dxil(13, &[(0x0C, &mesh_fssm)]);
+    let Ok(parsed_mesh) = decode_container(&encode_dxbc(&[(b"DXIL", &mesh_dxil)])) else {
+        panic!("stage code 13 must decode");
+    };
+    assert_eq!(parsed_mesh.stage, ShaderStage::Mesh);
+    assert_eq!(parsed_mesh.hw_stage, ShaderStage::Mesh);
 
     let bad_stage = encode_console_dxil(99, &[(0x0C, &fssm)]);
     assert!(matches!(

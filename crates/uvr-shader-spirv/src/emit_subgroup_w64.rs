@@ -7,6 +7,24 @@ use crate::emit_ops::Emitter;
 use crate::types::{EmittedValue, WAVE32_LANES, WAVE32_MASK};
 
 impl Emitter<'_> {
+    fn shuffle_within_half(
+        &mut self,
+        scope: Word,
+        res_ty: Word,
+        val: Word,
+        lane_idx: Word,
+    ) -> Result<Word, ShaderError> {
+        let u32_ty = self.types.scalar_ty(&mut self.builder, ScalarType::U32);
+        let lane_mask = self.types.const_u32(&mut self.builder, WAVE32_MASK);
+        let lane_mod = self
+            .builder
+            .bitwise_and(u32_ty, None, lane_idx, lane_mask)
+            .map_err(|_| self.err(EmissionErrorKind::BuilderFailed))?;
+        self.builder
+            .group_non_uniform_shuffle(res_ty, None, scope, val, lane_mod)
+            .map_err(|_| self.err(EmissionErrorKind::BuilderFailed))
+    }
+
     fn shuffle_across_halves(
         &mut self,
         scope: Word,
@@ -270,6 +288,14 @@ impl Emitter<'_> {
                     let id = self.shuffle_across_halves(scope, res_ty, val, lane.lo())?;
                     Ok(EmittedValue::Single(id))
                 }
+            }
+            SubgroupOp::IntraHalfShuffle => {
+                let val = self.arg_value(args, 0)?;
+                let lane = self.arg_value(args, 1)?;
+                let res_ty = self.types.ir_type(&mut self.builder, result_type)?;
+                self.emit_lane_2(val, lane, |this, v, l| {
+                    this.shuffle_within_half(scope, res_ty, v, l)
+                })
             }
             SubgroupOp::QuadSwapX
             | SubgroupOp::QuadSwapY

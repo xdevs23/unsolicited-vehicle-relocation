@@ -18,11 +18,7 @@ use crate::tests_ir_eval::{as_f32, as_u32, eval_module_with_buffer, f32_to_f16, 
 const INVALID_NODE: u32 = 0xFFFF_FFFF;
 
 fn words_to_bytes(words: &[u32]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(words.len() * 4);
-    for &w in words {
-        out.extend_from_slice(&w.to_le_bytes());
-    }
-    out
+    words.iter().flat_map(|w| w.to_le_bytes()).collect()
 }
 
 fn sopp(op: u8, simm16: i16) -> u32 {
@@ -94,6 +90,7 @@ fn lift_compute(words: &[u32]) -> IrModule {
             interpolants: Vec::new(),
             vertex_inputs: Vec::new(),
             fragment_attr_locations: Vec::new(),
+            mesh: None,
         },
         user_sgpr_layout: UserSgprLayout::default(),
         content_digest: [0x61u8; 32],

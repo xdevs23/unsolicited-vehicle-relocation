@@ -4,7 +4,7 @@ use rspirv::dr::Operand;
 use spirv::{Capability, Op};
 use uvr_shader_core::{
     BinaryOp, BlockId, ImageDim, ImageOffset, IrBlock, IrModule, IrOp, IrType, ResourceKind,
-    ScalarType, ShaderStage, SubgroupOp, ValueId, WaveSize,
+    RootArgumentLayout, SamplerRef, ScalarType, ShaderStage, SubgroupOp, ValueId, WaveSize,
 };
 
 use crate::tests::{decode_spirv_module, emit_via_registry, target_wave32_max, val, void_op};
@@ -39,6 +39,7 @@ fn build_dynamic_gather_module() -> IrModule {
             fixed_binding(2, 0, ResourceKind::Sampler),
         ],
         root_argument_layout: uvr_shader_core::RootArgumentLayout::default(),
+        mesh: None,
         blocks: vec![IrBlock {
             id: BlockId(0),
             instructions: vec![
@@ -150,6 +151,7 @@ fn emits_valid_spirv_for_image_query_size_on_sampled_1d_2d_3d_and_storage() {
             fixed_binding(3, 3, ResourceKind::StorageTexture),
         ],
         root_argument_layout: uvr_shader_core::RootArgumentLayout::default(),
+        mesh: None,
         blocks: vec![IrBlock {
             id: BlockId(0),
             instructions: vec![
@@ -215,4 +217,96 @@ fn emits_valid_spirv_for_image_query_size_on_sampled_1d_2d_3d_and_storage() {
         ops.iter().filter(|&&op| op == Op::ImageQuerySize).count(),
         1
     );
+}
+
+#[test]
+fn emits_and_validates_fragment_image_query_lod() {
+    let f32_ty = IrType::Scalar(ScalarType::F32);
+    let vec2_f32 = IrType::Vector {
+        lanes: 2,
+        scalar: ScalarType::F32,
+    };
+    let vec4_f32 = IrType::Vector {
+        lanes: 4,
+        scalar: ScalarType::F32,
+    };
+    let module = IrModule {
+        stage: ShaderStage::Fragment,
+        hw_stage: ShaderStage::Fragment,
+        wave_size: WaveSize::Wave32,
+        workgroup_size: [1, 1, 1],
+        entry_block: BlockId(0),
+        bindings: vec![
+            fixed_binding(0, 0, ResourceKind::SampledTexture),
+            fixed_binding(0, 1, ResourceKind::Sampler),
+        ],
+        root_argument_layout: RootArgumentLayout::default(),
+        mesh: None,
+        blocks: vec![IrBlock {
+            id: BlockId(0),
+            instructions: vec![
+                val(
+                    0,
+                    f32_ty,
+                    IrOp::Const {
+                        bits: u64::from(0.5_f32.to_bits()),
+                    },
+                ),
+                val(
+                    1,
+                    vec2_f32,
+                    IrOp::Construct {
+                        elements: vec![ValueId(0), ValueId(0)],
+                    },
+                ),
+                val(
+                    2,
+                    vec2_f32,
+                    IrOp::ImageQueryLod {
+                        texture_binding: 0,
+                        sampler: SamplerRef::Binding(1),
+                        dim: ImageDim::D2Array,
+                        coords: ValueId(1),
+                    },
+                ),
+                val(
+                    3,
+                    f32_ty,
+                    IrOp::Extract {
+                        vector: ValueId(2),
+                        index: 0,
+                    },
+                ),
+                val(
+                    4,
+                    f32_ty,
+                    IrOp::Extract {
+                        vector: ValueId(2),
+                        index: 1,
+                    },
+                ),
+                val(
+                    5,
+                    vec4_f32,
+                    IrOp::Construct {
+                        elements: vec![ValueId(3), ValueId(4), ValueId(0), ValueId(0)],
+                    },
+                ),
+                void_op(IrOp::StoreOutput {
+                    location: 0,
+                    value: ValueId(5),
+                    predicate: None,
+                }),
+                void_op(IrOp::Return),
+            ],
+        }],
+    };
+
+    let Ok(bin) = emit_via_registry(&module, &target_wave32_max()) else {
+        panic!("fragment ImageQueryLod must emit cleanly");
+    };
+    validate_spirv(&bin.words);
+    assert!(has_capability(&bin.words, Capability::ImageQuery));
+    let ops = collect_body_ops(&bin.words);
+    assert_eq!(ops.iter().filter(|&&op| op == Op::ImageQueryLod).count(), 1);
 }

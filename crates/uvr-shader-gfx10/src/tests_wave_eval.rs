@@ -45,9 +45,10 @@ fn eval_wave_subgroup(
             }
             LaneVal::Scalar(vec![mask; lanes])
         }
-        SubgroupOp::Shuffle => {
+        SubgroupOp::Shuffle | SubgroupOp::IntraHalfShuffle => {
             let src = vals[&args[0]].1.lanes();
             let idx = vals[&args[1]].1.lanes();
+            let intra_half = op == SubgroupOp::IntraHalfShuffle;
             let out = (0..lanes)
                 .map(|lane| {
                     let target = usize::try_from(as_u32(idx[lane])).unwrap_or(lanes);
@@ -55,6 +56,13 @@ fn eval_wave_subgroup(
                         target < lanes,
                         "shuffle target {target} out of wave {lanes}"
                     );
+                    if intra_half {
+                        assert_eq!(
+                            target / 32,
+                            lane / 32,
+                            "intra-half shuffle crossed 32-lane boundary: {lane} -> {target}"
+                        );
+                    }
                     src[target]
                 })
                 .collect();

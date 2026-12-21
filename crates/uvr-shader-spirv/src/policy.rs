@@ -151,20 +151,52 @@ fn validate_required_target_features(
     Ok(())
 }
 
-pub fn plan_lowering(
-    module: &IrModule,
-    target: &LoweringTarget,
-) -> Result<LoweringPlan, ShaderError> {
+fn validate_stage_and_mesh(module: &IrModule, target: &LoweringTarget) -> Result<(), ShaderError> {
     let stage = module.stage;
     if !matches!(
         stage,
-        ShaderStage::Vertex | ShaderStage::Fragment | ShaderStage::Compute
+        ShaderStage::Vertex | ShaderStage::Fragment | ShaderStage::Compute | ShaderStage::Mesh
     ) {
         return Err(ShaderError::EmissionFailed {
             stage,
             reason: EmissionErrorKind::UnsupportedStage,
         });
     }
+    if stage == ShaderStage::Mesh {
+        if !target.supports_mesh_shaders() {
+            return Err(ShaderError::EmissionFailed {
+                stage,
+                reason: EmissionErrorKind::UnsupportedStage,
+            });
+        }
+        let Some(mesh) = module.mesh.as_ref() else {
+            return Err(ShaderError::EmissionFailed {
+                stage,
+                reason: EmissionErrorKind::UnsupportedStage,
+            });
+        };
+        if mesh.threads == 0
+            || mesh.max_vertices == 0
+            || mesh.max_primitives == 0
+            || mesh.threads > 1024
+            || mesh.max_vertices > 1023
+            || mesh.max_primitives > 1023
+        {
+            return Err(ShaderError::EmissionFailed {
+                stage,
+                reason: EmissionErrorKind::UnsupportedOperation,
+            });
+        }
+    }
+    Ok(())
+}
+
+pub fn plan_lowering(
+    module: &IrModule,
+    target: &LoweringTarget,
+) -> Result<LoweringPlan, ShaderError> {
+    let stage = module.stage;
+    validate_stage_and_mesh(module, target)?;
     if module.blocks.is_empty() {
         return Err(ShaderError::EmissionFailed {
             stage,
@@ -179,7 +211,7 @@ pub fn plan_lowering(
     }
 
     let mut usage = scan_module(module)?;
-    if usage.uses_shared_memory && stage != ShaderStage::Compute {
+    if usage.uses_shared_memory && !matches!(stage, ShaderStage::Compute | ShaderStage::Mesh) {
         return Err(ShaderError::EmissionFailed {
             stage,
             reason: EmissionErrorKind::UnsupportedStage,
@@ -219,7 +251,12 @@ pub fn plan_lowering(
     }
 
     let active_features = usage.feature_needs.intersection(target.features);
-    let shared_mem_words = (target.max_compute_shared_memory_bytes / 4).max(1);
+    let shared_mem_words = match module.mesh.as_ref() {
+        Some(mesh) if stage == ShaderStage::Mesh && mesh.lds_bytes > 0 => {
+            mesh.lds_bytes.div_ceil(4).max(1)
+        }
+        _ => (target.max_compute_shared_memory_bytes / 4).max(1),
+    };
     let uniform_vec4_count = (target.max_uniform_buffer_bytes / 16).max(1);
 
     Ok(LoweringPlan {

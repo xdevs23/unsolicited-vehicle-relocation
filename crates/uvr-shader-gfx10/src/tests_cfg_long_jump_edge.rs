@@ -36,7 +36,7 @@ fn resets_decoder_scalar_state_at_forward_sopp_join_target() {
     let Ok(program) = decode_program(&bytes, WaveSize::Wave32) else {
         panic!("stale SGPR across forward SOPP join must not decode trailing padding");
     };
-    assert_eq!(program.instructions.len(), 7);
+    assert_eq!(program.instructions.len(), 6);
     assert!(matches!(
         build_cfg(&program),
         Err(ShaderError::DecodeFailed {
@@ -66,7 +66,7 @@ fn resets_decoder_scalar_state_at_forward_setpc_target() {
     let Ok(program) = decode_program(&bytes, WaveSize::Wave32) else {
         panic!("stale SGPR across forward setpc target must not decode trailing padding");
     };
-    assert_eq!(program.instructions.len(), 9);
+    assert_eq!(program.instructions.len(), 5);
     assert!(matches!(
         build_cfg(&program),
         Err(ShaderError::DecodeFailed {
@@ -159,7 +159,7 @@ fn rejects_scc_clobber_and_checks_carry_operand_forms() {
         cfg.blocks[0].terminator,
         CfgTerminator::Branch { target: BlockId(1) }
     );
-    assert_eq!(cfg.blocks[1].inst_start, 5);
+    assert_eq!(cfg.blocks[1].inst_start, 4);
     assert_eq!(cfg.blocks[1].terminator, CfgTerminator::Endpgm);
 
     let mismatched_carry = [

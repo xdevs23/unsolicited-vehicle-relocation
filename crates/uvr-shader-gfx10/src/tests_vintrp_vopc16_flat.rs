@@ -114,6 +114,7 @@ fn lift_fragment(
             interpolants,
             vertex_inputs: Vec::new(),
             fragment_attr_locations,
+            mesh: None,
         },
         user_sgpr_layout: UserSgprLayout::default(),
         content_digest: [0x33; 32],

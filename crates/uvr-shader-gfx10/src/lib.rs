@@ -36,6 +36,7 @@ mod lift_dpp;
 mod lift_ds;
 mod lift_ds_permute;
 mod lift_ds_sub_dword;
+mod lift_entry;
 mod lift_eval;
 mod lift_exp;
 mod lift_global;
@@ -129,6 +130,8 @@ mod tests_ir_eval_ops;
 mod tests_ir_shrink;
 #[cfg(test)]
 mod tests_lift_bindings;
+#[cfg(test)]
+mod tests_mesh;
 #[cfg(test)]
 mod tests_ops_extended;
 #[cfg(test)]

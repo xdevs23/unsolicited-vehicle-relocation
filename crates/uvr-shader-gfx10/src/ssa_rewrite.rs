@@ -83,6 +83,12 @@ fn map_mem_rw(
 
 fn map_image_op(op: &mut IrOp, map: &mut impl FnMut(&mut ValueId)) {
     match op {
+        IrOp::ImageQueryLod {
+            sampler, coords, ..
+        } => {
+            map_sampler_ref(sampler, map);
+            map(coords);
+        }
         IrOp::ImageSample {
             sampler,
             coords,
@@ -134,6 +140,14 @@ fn map_mem_and_image_op(op: &mut IrOp, map: &mut impl FnMut(&mut ValueId)) {
         }
         | IrOp::StoreBuiltIn {
             value, predicate, ..
+        }
+        | IrOp::StoreMeshPosition { value, predicate }
+        | IrOp::StoreMeshOutput {
+            value, predicate, ..
+        }
+        | IrOp::StoreMeshPrimitive {
+            packed_indices: value,
+            predicate,
         } => {
             map(value);
             map_opt_val(predicate, map);
@@ -225,6 +239,10 @@ pub fn map_uses_in_op(op: &mut IrOp, map: &mut impl FnMut(&mut ValueId)) {
             vector: lhs,
             element: rhs,
             ..
+        }
+        | IrOp::SetMeshOutputs {
+            vertex_count: lhs,
+            primitive_count: rhs,
         } => {
             map(lhs);
             map(rhs);
@@ -268,6 +286,9 @@ pub fn map_uses_in_op(op: &mut IrOp, map: &mut impl FnMut(&mut ValueId)) {
         }
         IrOp::StoreOutput { .. }
         | IrOp::StoreBuiltIn { .. }
+        | IrOp::StoreMeshPosition { .. }
+        | IrOp::StoreMeshOutput { .. }
+        | IrOp::StoreMeshPrimitive { .. }
         | IrOp::BufferStore { .. }
         | IrOp::BufferAtomic { .. }
         | IrOp::GlobalStore { .. }
@@ -279,6 +300,7 @@ pub fn map_uses_in_op(op: &mut IrOp, map: &mut impl FnMut(&mut ValueId)) {
         | IrOp::SharedAtomicCompareExchange { .. }
         | IrOp::ImageSample { .. }
         | IrOp::ImageGather { .. }
+        | IrOp::ImageQueryLod { .. }
         | IrOp::ImageLoad { .. }
         | IrOp::ImageStore { .. }
         | IrOp::ImageAtomic { .. }

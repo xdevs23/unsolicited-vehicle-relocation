@@ -22,11 +22,11 @@ use crate::opcodes::{
     SOPK_OP_ADDK_I32, SOPK_OP_CMOVK_I32, SOPK_OP_CMPK_EQ_I32, SOPK_OP_CMPK_LE_U32,
     SOPK_OP_GETREG_B32, SOPK_OP_MOVK_I32, SOPK_OP_MULK_I32, SOPK_OP_SETREG_B32,
     SOPK_OP_SETREG_IMM32_B32, SOPK_OP_WAITCNT_VSCNT, SOPP_OP_CBRANCH_SCC0, SOPP_OP_CBRANCH_SCC1,
-    SOPP_OP_CBRANCH_VCCNZ, SOPP_OP_CBRANCH_VCCZ, VOP_ADD_CO_CI_U32, VOP_CNDMASK_B32,
-    VOP_CVT_F32_F64, VOP_MOVRELD_B32, VOP_MOVRELS_B32, VOP_MOVRELSD_B32, VOP_READFIRSTLANE_B32,
-    VOP_SUB_CO_CI_U32, VOP_SUBREV_CO_CI_U32, VOP2_BASE, VOP3_ASHRREV_I64, VOP3_LSHLREV_B64,
-    VOP3_LSHRREV_B64, VOP3_MAD_U64_U32, VOP3_READLANE_B32, VopcKind, decode_vopc_op,
-    is_vop3b_opcode, sop1_writes_exec, vopc_writes_exec,
+    SOPP_OP_CBRANCH_VCCNZ, SOPP_OP_CBRANCH_VCCZ, SOPP_OP_SENDMSG, VOP_ADD_CO_CI_U32,
+    VOP_CNDMASK_B32, VOP_CVT_F32_F64, VOP_MOVRELD_B32, VOP_MOVRELS_B32, VOP_MOVRELSD_B32,
+    VOP_READFIRSTLANE_B32, VOP_SUB_CO_CI_U32, VOP_SUBREV_CO_CI_U32, VOP2_BASE, VOP3_ASHRREV_I64,
+    VOP3_LSHLREV_B64, VOP3_LSHRREV_B64, VOP3_MAD_U64_U32, VOP3_READLANE_B32, VopcKind,
+    decode_vopc_op, is_vop3b_opcode, sop1_writes_exec, vopc_writes_exec,
 };
 use crate::operand::{SMEM_SOFFSET_NULL, ScalarDst, SrcOperand};
 use crate::vop_arity::vop_src_count;
@@ -381,6 +381,7 @@ pub(crate) fn inst_scalar_effects(kind: &Gfx10InstKind, wave_size: WaveSize) -> 
                 reads.set(BIT_VCC_LO);
                 reads.set(BIT_VCC_HI);
             }
+            SOPP_OP_SENDMSG => reads.set(BIT_M0),
             _ => {}
         },
         Gfx10InstKind::Sopc { op, src0, src1 } => {

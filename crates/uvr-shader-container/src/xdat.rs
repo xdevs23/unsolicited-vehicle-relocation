@@ -272,6 +272,7 @@ pub fn decode_xdat(
             interpolants,
             vertex_inputs: Vec::new(),
             fragment_attr_locations: Vec::new(),
+            mesh: None,
         },
         user_sgpr_layout: UserSgprLayout::default(),
         content_digest,

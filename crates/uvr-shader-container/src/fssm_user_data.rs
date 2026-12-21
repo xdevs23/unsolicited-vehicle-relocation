@@ -7,16 +7,16 @@ use uvr_shader_core::{
     UserSgprLayout, UserSgprSlot,
 };
 
+use crate::console_container::{FSSM_PREFIX_LEN, MAX_SGPR_COUNT, MESH_USER_SGPR_BASE};
 use crate::io::{invalid, read_u32, read_u64};
 
-const FSSM_PREFIX_LEN: usize = 16;
-const FSSM_USER_DATA_LIMIT_OFFSET: usize = 0xD4;
-const FSSM_USER_DATA_OFFSET_FIELD: usize = 0xE8;
-const FSSM_USER_DATA_COUNT_FIELD: usize = 0xF8;
-const FSSM_USER_DATA_MIN_HEADER: usize = 0xFC;
+const RECORD_USER_DATA_LIMIT_REL: usize = 0x14;
+const RECORD_USER_DATA_OFFSET_REL: usize = 0x28;
+const RECORD_USER_DATA_COUNT_REL: usize = 0x38;
+const RECORD_USER_DATA_MIN_END: usize = 0x3C;
 const FSSM_USER_DATA_RECORD_LEN: usize = 20;
 
-const MAX_SGPR_COUNT: u32 = 106;
+const MAX_SGPR_COUNT_U32: u32 = MAX_SGPR_COUNT as u32;
 const MAX_DESCRIPTOR_TABLE_DWORD_OFFSET: u32 = 8_000_000;
 
 const SENTINEL_NONE_32: u64 = 0xDEAD_BEEF;
@@ -150,20 +150,28 @@ pub(crate) fn parse_fssm_user_data(
     fssm: &[u8],
     stage: ShaderStage,
     hardware_user_sgpr_count: u8,
-    code_off: usize,
+    record_offset: usize,
+    code_start: usize,
     base_offset: usize,
 ) -> Result<UserSgprLayout, ShaderError> {
-    if fssm.len() < FSSM_USER_DATA_MIN_HEADER || code_off < FSSM_USER_DATA_MIN_HEADER {
+    let Some(min_header_end) = record_offset.checked_add(RECORD_USER_DATA_MIN_END) else {
+        return Ok(UserSgprLayout::default());
+    };
+    if fssm.len() < min_header_end || code_start < min_header_end {
         return Ok(UserSgprLayout::default());
     }
 
-    let table_off_raw = read_u64(fssm, FSSM_USER_DATA_OFFSET_FIELD, base_offset)?;
-    let entry_count = read_u32(fssm, FSSM_USER_DATA_COUNT_FIELD, base_offset)?;
+    let limit_field = record_offset + RECORD_USER_DATA_LIMIT_REL;
+    let offset_field = record_offset + RECORD_USER_DATA_OFFSET_REL;
+    let count_field = record_offset + RECORD_USER_DATA_COUNT_REL;
+
+    let table_off_raw = read_u64(fssm, offset_field, base_offset)?;
+    let entry_count = read_u32(fssm, count_field, base_offset)?;
     if entry_count == 0 || is_no_user_data_table_offset(table_off_raw) {
         return Ok(UserSgprLayout::default());
     }
 
-    let err_off = base_offset.saturating_add(FSSM_USER_DATA_OFFSET_FIELD);
+    let err_off = base_offset.saturating_add(offset_field);
     let table_rel = usize::try_from(table_off_raw)
         .map_err(|_| invalid(err_off, ContainerErrorKind::MalformedHeader))?;
     let table_start = table_rel
@@ -171,7 +179,7 @@ pub(crate) fn parse_fssm_user_data(
         .ok_or_else(|| invalid(err_off, ContainerErrorKind::MalformedHeader))?;
     let count_usize = usize::try_from(entry_count).map_err(|_| {
         invalid(
-            base_offset.saturating_add(FSSM_USER_DATA_COUNT_FIELD),
+            base_offset.saturating_add(count_field),
             ContainerErrorKind::MalformedHeader,
         )
     })?;
@@ -185,10 +193,15 @@ pub(crate) fn parse_fssm_user_data(
         return Err(invalid(err_off, ContainerErrorKind::MalformedHeader));
     }
 
-    let d4_word = read_u32(fssm, FSSM_USER_DATA_LIMIT_OFFSET, base_offset)?;
+    let d4_word = read_u32(fssm, limit_field, base_offset)?;
     let d4_limit = ((d4_word >> 16) & 0xFF).to_le_bytes()[0];
     let hw_limit = u32::from(hardware_user_sgpr_count);
     let total_limit = u32::from(d4_limit);
+    let user_sgpr_base = if stage == ShaderStage::Mesh {
+        MESH_USER_SGPR_BASE
+    } else {
+        0
+    };
 
     let mut hw_slots: BTreeMap<u8, UserSgprContent> = BTreeMap::new();
     let mut spilled_slots: BTreeMap<u8, UserSgprContent> = BTreeMap::new();
@@ -202,7 +215,7 @@ pub(crate) fn parse_fssm_user_data(
         if (loc >> 24) != 0 {
             return Err(invalid(rec_err_off, ContainerErrorKind::MalformedHeader));
         }
-        let first_sgpr = (loc & 0xFF).to_le_bytes()[0];
+        let user_index = (loc & 0xFF).to_le_bytes()[0];
         let root_param = (loc >> 8) & 0xFFFF;
 
         let Some(content) =
@@ -211,20 +224,27 @@ pub(crate) fn parse_fssm_user_data(
             continue;
         };
 
-        let end_sgpr = u32::from(first_sgpr)
+        let user_end = u32::from(user_index)
             .checked_add(size_dwords)
             .ok_or_else(|| invalid(rec_err_off, ContainerErrorKind::MalformedHeader))?;
-        if end_sgpr > MAX_SGPR_COUNT {
-            return Err(invalid(rec_err_off, ContainerErrorKind::MalformedHeader));
-        }
-        if end_sgpr <= hw_limit {
+        if user_end <= hw_limit {
+            let first_sgpr = user_index
+                .checked_add(user_sgpr_base)
+                .ok_or_else(|| invalid(rec_err_off, ContainerErrorKind::MalformedHeader))?;
+            let hw_end = u32::from(first_sgpr)
+                .checked_add(size_dwords)
+                .ok_or_else(|| invalid(rec_err_off, ContainerErrorKind::MalformedHeader))?;
+            if hw_end > MAX_SGPR_COUNT_U32 {
+                return Err(invalid(rec_err_off, ContainerErrorKind::MalformedHeader));
+            }
             insert_validated_slot(&mut hw_slots, first_sgpr, content, rec_err_off)?;
         } else if stage == ShaderStage::Compute
             && total_limit > hw_limit
-            && first_sgpr >= COMPUTE_SPILL_TABLE_FIRST_SGPR
-            && end_sgpr <= total_limit
+            && user_index >= COMPUTE_SPILL_TABLE_FIRST_SGPR
+            && user_end <= total_limit
+            && user_end <= MAX_SGPR_COUNT_U32
         {
-            insert_validated_slot(&mut spilled_slots, first_sgpr, content, rec_err_off)?;
+            insert_validated_slot(&mut spilled_slots, user_index, content, rec_err_off)?;
         } else {
             return Err(invalid(rec_err_off, ContainerErrorKind::MalformedHeader));
         }

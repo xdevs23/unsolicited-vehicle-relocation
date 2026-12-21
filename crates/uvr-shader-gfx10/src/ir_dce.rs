@@ -14,6 +14,7 @@ const fn subgroup_has_side_effects(op: SubgroupOp) -> bool {
         | SubgroupOp::Broadcast
         | SubgroupOp::BroadcastFirst
         | SubgroupOp::Shuffle
+        | SubgroupOp::IntraHalfShuffle
         | SubgroupOp::QuadSwapX
         | SubgroupOp::QuadSwapY
         | SubgroupOp::QuadSwapDiagonal
@@ -40,6 +41,10 @@ const fn is_side_effecting(op: &IrOp) -> bool {
         | IrOp::SharedAtomicCompareExchange { .. }
         | IrOp::StoreOutput { .. }
         | IrOp::StoreBuiltIn { .. }
+        | IrOp::SetMeshOutputs { .. }
+        | IrOp::StoreMeshPosition { .. }
+        | IrOp::StoreMeshOutput { .. }
+        | IrOp::StoreMeshPrimitive { .. }
         | IrOp::Barrier { .. }
         | IrOp::LoopMerge { .. }
         | IrOp::Branch { .. }
@@ -67,6 +72,7 @@ const fn is_side_effecting(op: &IrOp) -> bool {
         | IrOp::ImageSample { .. }
         | IrOp::ImageGather { .. }
         | IrOp::ImageQuerySize { .. }
+        | IrOp::ImageQueryLod { .. }
         | IrOp::ImageLoad { .. }
         | IrOp::SharedLoad { .. }
         | IrOp::LoadRootConstant { .. }

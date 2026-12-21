@@ -40,6 +40,7 @@ fn build_binding_zero_compute_module() -> IrModule {
             fixed_binding(3, 0, ResourceKind::StorageTexture),
         ],
         root_argument_layout: uvr_shader_core::RootArgumentLayout::default(),
+        mesh: None,
         blocks: vec![IrBlock {
             id: BlockId(0),
             instructions: vec![
@@ -156,6 +157,7 @@ fn emits_storage_only_image_load_and_store_on_same_binding_zero() {
         entry_block: BlockId(0),
         bindings: vec![fixed_binding(0, 0, ResourceKind::StorageTexture)],
         root_argument_layout: uvr_shader_core::RootArgumentLayout::default(),
+        mesh: None,
         blocks: vec![IrBlock {
             id: BlockId(0),
             instructions: vec![
@@ -330,6 +332,7 @@ fn build_gather_and_atomic_module() -> IrModule {
             fixed_binding(2, 0, ResourceKind::Sampler),
         ],
         root_argument_layout: uvr_shader_core::RootArgumentLayout::default(),
+        mesh: None,
         blocks: vec![IrBlock {
             id: BlockId(0),
             instructions,
@@ -370,6 +373,7 @@ fn emits_vertex_ubyte_unpack_convert_and_clamp_sequence() {
         entry_block: BlockId(0),
         bindings: vec![fixed_binding(0, 0, ResourceKind::StorageBuffer)],
         root_argument_layout: uvr_shader_core::RootArgumentLayout::default(),
+        mesh: None,
         blocks: vec![IrBlock {
             id: BlockId(0),
             instructions: vec![
@@ -469,6 +473,7 @@ fn emits_vec4_fragment_input_load_with_extract_for_vintrp_interface() {
         entry_block: BlockId(0),
         bindings: Vec::new(),
         root_argument_layout: uvr_shader_core::RootArgumentLayout::default(),
+        mesh: None,
         blocks: vec![IrBlock {
             id: BlockId(0),
             instructions: vec![

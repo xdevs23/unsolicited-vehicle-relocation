@@ -157,6 +157,7 @@ fn try_lift_compute(words: &[u32], wave_size: WaveSize) -> Result<IrModule, Shad
             interpolants: Vec::new(),
             vertex_inputs: Vec::new(),
             fragment_attr_locations: Vec::new(),
+            mesh: None,
         },
         user_sgpr_layout: UserSgprLayout::default(),
         content_digest: [0x66u8; 32],

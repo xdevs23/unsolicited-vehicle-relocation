@@ -29,6 +29,7 @@ fn try_lift_program(
             interpolants: Vec::new(),
             vertex_inputs: Vec::new(),
             fragment_attr_locations: Vec::new(),
+            mesh: None,
         },
         user_sgpr_layout: uvr_shader_core::UserSgprLayout::default(),
         content_digest: [0x22u8; 32],
@@ -458,24 +459,9 @@ fn lifts_v_perm_b32_with_exact_semantics_for_all_selector_classes() {
             0x0704_0200u32,
             0x8855_3311u32,
         ),
-        (
-            0x0010_8000u32,
-            0x8000_7F00u32,
-            0x0B0A_0908u32,
-            0x00FF_FF00u32,
-        ),
-        (
-            0x8000_0000u32,
-            0x0000_8000u32,
-            0x0B0A_0908u32,
-            0xFF00_00FFu32,
-        ),
-        (
-            0x1122_3344u32,
-            0x5566_7788u32,
-            0xFF0D_0C01u32,
-            0xFFFF_0077u32,
-        ),
+        (0x0010_8000, 0x8000_7F00, 0x0B0A_0908, 0x00FF_FF00),
+        (0x8000_0000, 0x0000_8000, 0x0B0A_0908, 0xFF00_00FF),
+        (0x1122_3344, 0x5566_7788, 0xFF0D_0C01, 0xFFFF_0077),
     ];
     for (src0, src1, src2, expected) in cases {
         let mut bytecode = Vec::new();

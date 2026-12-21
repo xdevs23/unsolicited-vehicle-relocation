@@ -129,6 +129,46 @@ fn declare_builtin_var(
     Ok((var, ir_ty))
 }
 
+fn declare_optional_subgroup_and_helper_builtins(
+    builder: &mut Builder,
+    types: &mut TypeCache,
+    stage: ShaderStage,
+    plan: &LoweringPlan,
+    res: &mut Resources,
+) {
+    if plan.usage.subgroup_usage.full_ops
+        && !plan.wave_lowering.is_emulate_wave64()
+        && plan.required_subgroup_size.is_none()
+    {
+        let u32_ty = types.scalar_ty(builder, ScalarType::U32);
+        let ptr_ty = types.pointer_ty(builder, StorageClass::Input, u32_ty);
+        let var = builder.variable(ptr_ty, None, StorageClass::Input, None);
+        builder.decorate(
+            var,
+            Decoration::BuiltIn,
+            [Operand::BuiltIn(BuiltIn::SubgroupSize)],
+        );
+        if stage == ShaderStage::Fragment {
+            builder.decorate(var, Decoration::Flat, []);
+        }
+        res.interface_vars.push(var);
+        res.subgroup_size_var = Some(var);
+    }
+
+    if plan.usage.helper_invocation == HelperInvocationUsage::FragmentInput {
+        let bool_ty = types.scalar_ty(builder, ScalarType::Bool);
+        let ptr_ty = types.pointer_ty(builder, StorageClass::Input, bool_ty);
+        let var = builder.variable(ptr_ty, None, StorageClass::Input, None);
+        builder.decorate(
+            var,
+            Decoration::BuiltIn,
+            [Operand::BuiltIn(BuiltIn::HelperInvocation)],
+        );
+        res.interface_vars.push(var);
+        res.helper_invocation_var = Some(var);
+    }
+}
+
 pub fn declare_io_and_builtins(
     builder: &mut Builder,
     types: &mut TypeCache,
@@ -223,18 +263,6 @@ pub fn declare_io_and_builtins(
         res.stored_builtins.extend([(kind, pair)]);
     }
 
-    if plan.usage.helper_invocation == HelperInvocationUsage::FragmentInput {
-        let bool_ty = types.scalar_ty(builder, ScalarType::Bool);
-        let ptr_ty = types.pointer_ty(builder, StorageClass::Input, bool_ty);
-        let var = builder.variable(ptr_ty, None, StorageClass::Input, None);
-        builder.decorate(
-            var,
-            Decoration::BuiltIn,
-            [Operand::BuiltIn(BuiltIn::HelperInvocation)],
-        );
-        res.interface_vars.push(var);
-        res.helper_invocation_var = Some(var);
-    }
-
+    declare_optional_subgroup_and_helper_builtins(builder, types, stage, plan, res);
     Ok(())
 }

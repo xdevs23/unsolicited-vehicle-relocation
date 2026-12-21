@@ -73,6 +73,7 @@ fn lift_emit(
             interpolants: Vec::new(),
             vertex_inputs: Vec::new(),
             fragment_attr_locations: Vec::new(),
+            mesh: None,
         },
         user_sgpr_layout,
         content_digest: [0x77; 32],

@@ -281,7 +281,9 @@ impl<'a> LiftContext<'a> {
         pc: usize,
     ) -> Result<(), ShaderError> {
         match inst {
-            Gfx10InstKind::Sopp { op, .. } => lift_sopp_body(self, *cur_block, *op, pc),
+            Gfx10InstKind::Sopp { op, simm16 } => {
+                lift_sopp_body(self, *cur_block, *op, *simm16, pc)
+            }
             Gfx10InstKind::Sopc { op, src0, src1 } => {
                 lift_sopc(self, *cur_block, *op, *src0, *src1, pc)
             }
@@ -434,6 +436,7 @@ pub fn lift_module(
         entry_block: BlockId(0),
         bindings: Vec::new(),
         root_argument_layout,
+        mesh: container.register_contract.mesh.clone(),
         blocks,
     };
     eliminate_dead_instructions(&mut module);

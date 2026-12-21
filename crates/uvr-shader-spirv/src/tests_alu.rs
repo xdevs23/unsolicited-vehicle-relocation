@@ -20,6 +20,7 @@ fn float_min_and_max_emit_glsl_nmin_and_nmax() {
         entry_block: BlockId(0),
         bindings: Vec::new(),
         root_argument_layout: uvr_shader_core::RootArgumentLayout::default(),
+        mesh: None,
         blocks: vec![IrBlock {
             id: BlockId(0),
             instructions: vec![

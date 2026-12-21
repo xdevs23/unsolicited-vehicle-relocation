@@ -19,17 +19,20 @@ mod emit_image_sample;
 mod emit_io;
 mod emit_mem;
 mod emit_mem_typed;
+mod emit_mesh;
 mod emit_ops;
 mod emit_subgroup;
 mod emit_subgroup_w64;
 mod policy;
 mod policy_scan;
+mod policy_scan_broadcast;
 mod policy_scan_image;
 mod policy_wave;
 mod resources;
 mod resources_caps;
 mod resources_images;
 mod resources_io;
+mod resources_mesh;
 mod types;
 
 #[cfg(test)]
@@ -55,6 +58,8 @@ mod tests_image_query;
 #[cfg(test)]
 mod tests_image_validation;
 #[cfg(test)]
+mod tests_mesh;
+#[cfg(test)]
 mod tests_sampler_heap;
 #[cfg(test)]
 mod tests_spirv_audit;
@@ -68,6 +73,8 @@ mod tests_wave64_emulation;
 mod tests_wave64_narrowing;
 #[cfg(test)]
 mod tests_wave64_padded;
+#[cfg(test)]
+mod tests_wave64_reduction;
 
 use uvr_registry_core::LayerStore;
 use uvr_shader_core::{

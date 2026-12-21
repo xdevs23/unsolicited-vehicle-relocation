@@ -220,6 +220,50 @@ fn scan_sampler_ref(
     Ok(())
 }
 
+fn scan_image_query_lod(
+    ctx: &ScanCtx<'_>,
+    usage: &mut ModuleUsage,
+    texture_binding: u32,
+    sampler: SamplerRef,
+    dim: ImageDim,
+    coords: ValueId,
+) -> Result<bool, ShaderError> {
+    if ctx.stage != ShaderStage::Fragment || dim.is_msaa() {
+        return Err(ShaderError::EmissionFailed {
+            stage: ctx.stage,
+            reason: EmissionErrorKind::UnsupportedOperation,
+        });
+    }
+    let coord_ty = require_val_type(ctx.val_types, ctx.block_id, coords)?;
+    if coord_lanes_from_type(coord_ty) != Some(dim.grad_lanes()) {
+        return Err(ShaderError::InvalidIr {
+            block: ctx.block_id,
+            reason: IrErrorKind::TypeMismatch,
+        });
+    }
+    if let Some(existing) = usage.sampled_textures.get(&texture_binding) {
+        if existing.dim != dim {
+            return Err(ShaderError::InvalidIr {
+                block: ctx.block_id,
+                reason: IrErrorKind::TypeMismatch,
+            });
+        }
+    } else {
+        usage.sampled_textures.extend([(
+            texture_binding,
+            TextureUsage {
+                dim,
+                sampled_scalar: ScalarType::F32,
+                uses_dref: false,
+                is_atomic: false,
+            },
+        )]);
+    }
+    usage.image_caps.image_query = true;
+    scan_sampler_ref(ctx, usage, sampler)?;
+    Ok(true)
+}
+
 pub(crate) fn scan_image_op(
     ctx: &ScanCtx<'_>,
     usage: &mut ModuleUsage,
@@ -311,6 +355,12 @@ pub(crate) fn scan_image_op(
             }
             Ok(true)
         }
+        IrOp::ImageQueryLod {
+            texture_binding,
+            sampler,
+            dim,
+            coords,
+        } => scan_image_query_lod(ctx, usage, texture_binding, sampler, dim, coords),
         _ => scan_storage_image_op(ctx, usage, op),
     }
 }

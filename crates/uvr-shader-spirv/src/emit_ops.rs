@@ -344,6 +344,12 @@ impl Emitter<'_> {
                 dim,
                 lod,
             } => self.emit_image_query_size(*texture_binding, *dim, *lod, result_type),
+            IrOp::ImageQueryLod {
+                texture_binding,
+                sampler,
+                dim,
+                coords,
+            } => self.emit_image_query_lod(*texture_binding, *sampler, *dim, *coords, result_type),
             IrOp::ImageLoad {
                 texture_binding,
                 dim,
@@ -364,6 +370,7 @@ impl Emitter<'_> {
     pub fn emit_value_op(
         &mut self,
         op: &IrOp,
+        result_id: Option<ValueId>,
         result_type: IrType,
     ) -> Result<EmittedValue, ShaderError> {
         match op {
@@ -438,7 +445,9 @@ impl Emitter<'_> {
             IrOp::Extract { .. } | IrOp::Insert { .. } => {
                 self.emit_extract_or_insert(op, result_type)
             }
-            IrOp::Subgroup { op: sub_op, args } => self.emit_subgroup(*sub_op, args, result_type),
+            IrOp::Subgroup { op: sub_op, args } => {
+                self.emit_subgroup(result_id, *sub_op, args, result_type)
+            }
             _ => self.emit_resource_value_op(op, result_type),
         }
     }

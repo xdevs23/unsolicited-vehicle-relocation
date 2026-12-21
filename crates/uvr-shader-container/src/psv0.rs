@@ -150,18 +150,19 @@ pub fn decode_psv0(
     }
 
     let runtime_info = &payload[4..runtime_info_end];
-    let workgroup_size =
-        if stage == ShaderStage::Compute && runtime_info.len() >= PSV_RUNTIME_INFO2_LEN {
-            let info_base = base_offset.saturating_add(4);
-            let dims = [
-                read_u32(runtime_info, 36, info_base)?,
-                read_u32(runtime_info, 40, info_base)?,
-                read_u32(runtime_info, 44, info_base)?,
-            ];
-            if dims.contains(&0) { None } else { Some(dims) }
-        } else {
-            None
-        };
+    let workgroup_size = if matches!(stage, ShaderStage::Compute | ShaderStage::Mesh)
+        && runtime_info.len() >= PSV_RUNTIME_INFO2_LEN
+    {
+        let info_base = base_offset.saturating_add(4);
+        let dims = [
+            read_u32(runtime_info, 36, info_base)?,
+            read_u32(runtime_info, 40, info_base)?,
+            read_u32(runtime_info, 44, info_base)?,
+        ];
+        if dims.contains(&0) { None } else { Some(dims) }
+    } else {
+        None
+    };
 
     let wave_size = if runtime_info.len() >= PSV_RUNTIME_INFO0_LEN && runtime_info[16] == 64 {
         Some(WaveSize::Wave64)

@@ -7,6 +7,8 @@ use std::sync::Arc;
 
 pub mod error;
 pub mod ir;
+mod ir_image;
+mod ir_uses;
 pub mod stage;
 pub mod target;
 pub mod user_data;
@@ -18,9 +20,9 @@ pub use ir::{
     MemoryScope, SamplerRef, ScalarType, SubgroupOp, UnaryOp, ValueId,
 };
 pub use stage::{
-    BindingCount, CompareOp, InterpolationMode, RegisterContract, ResourceBinding, ResourceKind,
-    SamplerAddressMode, SamplerBorderColor, SamplerDesc, SamplerFilter, ShaderStage,
-    VertexInputSemantic, WaveSize,
+    BindingCount, CompareOp, InterpolationMode, MeshContract, MeshOutputParam, MeshOutputTopology,
+    RegisterContract, ResourceBinding, ResourceKind, SamplerAddressMode, SamplerBorderColor,
+    SamplerDesc, SamplerFilter, ShaderStage, VertexInputSemantic, WaveSize,
 };
 pub use target::{LoweringFeatureFlags, LoweringTarget};
 pub use user_data::{
@@ -169,6 +171,7 @@ mod tests {
                 BindingCount::Fixed(1),
             )],
             root_argument_layout: crate::RootArgumentLayout::default(),
+            mesh: None,
             blocks: vec![IrBlock {
                 id: entry,
                 instructions: vec![
@@ -239,6 +242,7 @@ mod tests {
             interpolants: vec![(0, InterpolationMode::Smooth)],
             vertex_inputs: Vec::new(),
             fragment_attr_locations: Vec::new(),
+            mesh: None,
         };
         assert_eq!(contract.wave_size, WaveSize::Wave32);
     }

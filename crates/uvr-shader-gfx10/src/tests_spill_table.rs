@@ -95,6 +95,7 @@ fn lifts_compute_spilled_root_descriptors_and_root_constants_without_binding0_co
             interpolants: Vec::new(),
             vertex_inputs: Vec::new(),
             fragment_attr_locations: Vec::new(),
+            mesh: None,
         },
         user_sgpr_layout: UserSgprLayout {
             slots: Vec::new(),
@@ -200,6 +201,7 @@ fn lifts_1_and_2_dword_spill_loads_and_rejects_unaligned_or_masked_zero_spill_lo
             interpolants: Vec::new(),
             vertex_inputs: Vec::new(),
             fragment_attr_locations: Vec::new(),
+            mesh: None,
         },
         user_sgpr_layout: UserSgprLayout {
             slots: Vec::new(),

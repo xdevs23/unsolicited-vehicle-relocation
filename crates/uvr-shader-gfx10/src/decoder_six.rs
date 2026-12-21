@@ -129,9 +129,7 @@ fn decode_vop3(
     let s0 = field_u16(w1, 0, 0x1FF);
     let s1 = field_u16(w1, 9, 0x1FF);
     let s2 = field_u16(w1, 18, 0x1FF);
-    let needs_lit = (arity >= 1 && s0 == SRC_LITERAL)
-        || (arity >= 2 && s1 == SRC_LITERAL)
-        || (arity >= 3 && s2 == SRC_LITERAL);
+    let needs_lit = s0 == SRC_LITERAL || s1 == SRC_LITERAL || s2 == SRC_LITERAL;
     let lit = if needs_lit {
         Some(cursor.read_word()?)
     } else {
@@ -218,7 +216,7 @@ fn decode_vop3p(
     let s0 = field_u16(w1, 0, 0x1FF);
     let s1 = field_u16(w1, 9, 0x1FF);
     let s2 = field_u16(w1, 18, 0x1FF);
-    let needs_lit = s0 == SRC_LITERAL || s1 == SRC_LITERAL || (arity >= 3 && s2 == SRC_LITERAL);
+    let needs_lit = s0 == SRC_LITERAL || s1 == SRC_LITERAL || s2 == SRC_LITERAL;
     let lit = if needs_lit {
         Some(cursor.read_word()?)
     } else {

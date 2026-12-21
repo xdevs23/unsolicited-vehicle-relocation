@@ -410,3 +410,82 @@ pub fn lift_mimg_sample_or_gather(
         },
     )
 }
+
+pub fn lift_mimg_get_lod(
+    ctx: &mut LiftContext<'_>,
+    cur_block: &mut BlockId,
+    args: &MimgArgs<'_>,
+    texture_bindings: &[u32],
+    sampler_choices: &SamplerChoices,
+    dim: ImageDim,
+    pc: usize,
+) -> Result<(), ShaderError> {
+    if dim.is_msaa() || ctx.container.stage != ShaderStage::Fragment {
+        return Err(ShaderError::UnsupportedInstruction {
+            opcode: u32::from(args.op),
+            offset: pc,
+        });
+    }
+    let coords = build_coord_vector(
+        ctx,
+        *cur_block,
+        args.vaddrs,
+        0,
+        dim.grad_lanes(),
+        ScalarType::F32,
+    );
+    let vec2_f32 = IrType::Vector {
+        lanes: 2,
+        scalar: ScalarType::F32,
+    };
+    let f32_ty = IrType::Scalar(ScalarType::F32);
+    let vec4_f32 = IrType::Vector {
+        lanes: 4,
+        scalar: ScalarType::F32,
+    };
+    dispatch_texture_and_sampler(
+        ctx,
+        cur_block,
+        args,
+        texture_bindings,
+        sampler_choices,
+        |ctx, blk, texture_binding, sampler| {
+            let lod_vec2 = ctx.ssa.emit(
+                blk,
+                vec2_f32,
+                IrOp::ImageQueryLod {
+                    texture_binding,
+                    sampler,
+                    dim,
+                    coords,
+                },
+            );
+            let lod_x = ctx.ssa.emit(
+                blk,
+                f32_ty,
+                IrOp::Extract {
+                    vector: lod_vec2,
+                    index: 0,
+                },
+            );
+            let lod_y = ctx.ssa.emit(
+                blk,
+                f32_ty,
+                IrOp::Extract {
+                    vector: lod_vec2,
+                    index: 1,
+                },
+            );
+            let zero = ctx.ssa.emit_const(ScalarType::F32, 0);
+            let vec4 = ctx.ssa.emit(
+                blk,
+                vec4_f32,
+                IrOp::Construct {
+                    elements: vec![lod_x, lod_y, zero, zero],
+                },
+            );
+            unpack_dmask_to_vgprs(ctx, blk, vec4, args.dmask, args.vdata, ScalarType::F32);
+            Ok(())
+        },
+    )
+}

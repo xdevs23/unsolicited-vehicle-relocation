@@ -3,12 +3,12 @@
 use uvr_registry_core::LayerStore;
 use uvr_shader_core::{
     BuiltInKind, DecodedContainer, IrModule, IrOp, IsaLifterSlot, RegisterContract, ShaderError,
-    ShaderStage, WaveSize,
+    ShaderStage, SubgroupOp, WaveSize,
 };
 
 use crate::opcodes::{
     SOPP_OP_ENDPGM, VOP_ADD_F32, VOP_ADD_NC_U32, VOP_MOV_B32, VOP_MOVRELD_B32, VOP_MOVRELS_B32,
-    VOP_MOVRELSD_B32, VOP2_BASE,
+    VOP_MOVRELSD_B32, VOP2_BASE, VOP3_PERMLANE16_B32, VOP3_PERMLANEX16_B32,
 };
 use crate::operand::{SRC_DPP8_FI0, SRC_DPP8_FI1, SRC_DPP16};
 use crate::register;
@@ -68,6 +68,7 @@ fn try_lift_compute(
             interpolants: Vec::new(),
             vertex_inputs: Vec::new(),
             fragment_attr_locations: Vec::new(),
+            mesh: None,
         },
         user_sgpr_layout: uvr_shader_core::UserSgprLayout::default(),
         content_digest: [0x55u8; 32],
@@ -358,5 +359,60 @@ fn rejects_dpp_on_movrel_instructions() {
                 })
             );
         }
+    }
+}
+
+fn vop3_enc(op: u16, vdst: u8, src0: u16, src1: u16, src2: u16) -> [u32; 2] {
+    let w0 = (0x35u32 << 26) | (u32::from(op & 0x3FF) << 16) | u32::from(vdst);
+    let w1 =
+        (u32::from(src2 & 0x1FF) << 18) | (u32::from(src1 & 0x1FF) << 9) | u32::from(src0 & 0x1FF);
+    [w0, w1]
+}
+
+fn collect_shuffle_ops(module: &IrModule) -> (usize, usize) {
+    let mut intra = 0usize;
+    let mut cross = 0usize;
+    for inst in module.blocks.iter().flat_map(|b| &b.instructions) {
+        match inst.op {
+            IrOp::Subgroup {
+                op: SubgroupOp::IntraHalfShuffle,
+                ..
+            } => intra += 1,
+            IrOp::Subgroup {
+                op: SubgroupOp::Shuffle,
+                ..
+            } => cross += 1,
+            _ => {}
+        }
+    }
+    (intra, cross)
+}
+
+#[test]
+fn emits_intra_half_shuffle_for_dpp_and_permlane_ops() {
+    let mut words = vec![
+        vop1(VOP_MOV_B32, 1, SRC_DPP16),
+        dpp16_word(0, 0x0B1, true, true, 0, 0xF, 0xF),
+        vop1(VOP_MOV_B32, 2, SRC_DPP16),
+        dpp16_word(1, 0x111, true, true, 0, 0xF, 0xF),
+        vop1(VOP_MOV_B32, 3, SRC_DPP8_FI1),
+        dpp8_word(2, [1, 0, 3, 2, 5, 4, 7, 6]),
+    ];
+    words.extend_from_slice(&vop3_enc(VOP3_PERMLANE16_B32, 4, 256 + 3, 128, 128));
+    words.extend_from_slice(&vop3_enc(VOP3_PERMLANEX16_B32, 5, 256 + 4, 128, 128));
+    words.extend_from_slice(&mubuf_store_dword(5, 0));
+    words.push(sopp(SOPP_OP_ENDPGM, 0));
+
+    let module = lift_ok(&words, WaveSize::Wave64);
+    let (intra, cross) = collect_shuffle_ops(&module);
+    assert_eq!(intra, 5);
+    assert_eq!(cross, 0);
+
+    let stores = eval_wave(&module, u64::MAX, [0, 0, 0]);
+    for (lane, &actual) in stores[&0].iter().enumerate().take(64) {
+        let Ok(expected) = u32::try_from(((lane ^ 16) & !15) | 1) else {
+            panic!("lane index overflow");
+        };
+        assert_eq!(actual, expected);
     }
 }

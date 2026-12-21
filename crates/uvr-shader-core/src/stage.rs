@@ -34,6 +34,30 @@ pub struct VertexInputSemantic {
     pub register: u32,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum MeshOutputTopology {
+    Lines,
+    Triangles,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct MeshOutputParam {
+    pub param: u8,
+    pub row: u8,
+    pub per_primitive: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MeshContract {
+    pub threads: u32,
+    pub max_vertices: u32,
+    pub max_primitives: u32,
+    pub topology: MeshOutputTopology,
+    pub lds_bytes: u32,
+    pub mesh_stride: u32,
+    pub outputs: Vec<MeshOutputParam>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RegisterContract {
     pub user_sgpr_count: u8,
@@ -44,6 +68,7 @@ pub struct RegisterContract {
     pub interpolants: Vec<(u32, InterpolationMode)>,
     pub vertex_inputs: Vec<VertexInputSemantic>,
     pub fragment_attr_locations: Vec<u32>,
+    pub mesh: Option<MeshContract>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

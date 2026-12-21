@@ -21,9 +21,11 @@ pub fn block_splits_inline(block: &IrBlock, use_demote_ext: bool, has_padded_tai
         | IrOp::SharedAtomicCompareExchange { predicate, .. } => {
             predicate.is_some() || has_padded_tail
         }
-        IrOp::StoreOutput { predicate, .. } | IrOp::StoreBuiltIn { predicate, .. } => {
-            predicate.is_some()
-        }
+        IrOp::StoreOutput { predicate, .. }
+        | IrOp::StoreBuiltIn { predicate, .. }
+        | IrOp::StoreMeshPosition { predicate, .. }
+        | IrOp::StoreMeshOutput { predicate, .. }
+        | IrOp::StoreMeshPrimitive { predicate, .. } => predicate.is_some(),
         IrOp::BufferAtomic { op, predicate, .. }
         | IrOp::SharedAtomic { op, predicate, .. }
         | IrOp::ImageAtomic { op, predicate, .. } => {

@@ -12,7 +12,7 @@ const fn scalar_of(ty: IrType) -> Option<ScalarType> {
     }
 }
 
-const fn is_float(s: ScalarType) -> bool {
+pub(crate) const fn is_float(s: ScalarType) -> bool {
     matches!(s, ScalarType::F16 | ScalarType::F32 | ScalarType::F64)
 }
 
@@ -24,7 +24,7 @@ const fn is_unsigned_int(s: ScalarType) -> bool {
     matches!(s, ScalarType::U16 | ScalarType::U32 | ScalarType::U64)
 }
 
-const fn bit_width(s: ScalarType) -> u32 {
+pub(crate) const fn bit_width(s: ScalarType) -> u32 {
     match s {
         ScalarType::Bool => 1,
         ScalarType::I16 | ScalarType::U16 | ScalarType::F16 => 16,

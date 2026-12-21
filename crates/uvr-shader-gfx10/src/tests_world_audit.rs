@@ -14,7 +14,7 @@ use crate::cfg_merge::annotate_loops_and_selections;
 use crate::cfg_struct::{rebuild_edges, reindex_blocks_rpo};
 use crate::decoder::decode_program;
 use crate::opcodes::{
-    SOP1_OP_GETPC_B64, SOP1_OP_SETPC_B64, SOP1_OP_SWAPPC_B64, SOPP_OP_CBRANCH_SCC0,
+    SOP1_OP_GETPC_B64, SOP1_OP_SETPC_B64, SOP1_OP_SWAPPC_B64, SOPP_OP_BRANCH, SOPP_OP_CBRANCH_SCC0,
     SOPP_OP_CBRANCH_SCC1, SOPP_OP_CODE_END, SOPP_OP_ENDPGM, SOPP_OP_NOP,
 };
 use crate::register;
@@ -47,6 +47,7 @@ fn lift_compute(bytecode: &[u8]) -> IrModule {
             interpolants: Vec::new(),
             vertex_inputs: Vec::new(),
             fragment_attr_locations: Vec::new(),
+            mesh: None,
         },
         user_sgpr_layout: uvr_shader_core::UserSgprLayout::default(),
         content_digest: [0x33u8; 32],
@@ -101,7 +102,7 @@ fn lifts_newly_observed_3d_world_vop_sop_ds_mimg_and_vop3p_opcodes() {
     assert!(ops.iter().any(|i| matches!(
         i.op,
         IrOp::Subgroup {
-            op: SubgroupOp::Shuffle,
+            op: SubgroupOp::IntraHalfShuffle,
             ..
         }
     )));
@@ -181,7 +182,23 @@ fn stops_decoding_at_code_end_and_trailing_all_ones_padding_after_endpgm() {
     let Ok(prog4) = decode_program(&indirect_with_constant_table, WaveSize::Wave32) else {
         panic!("constant table after final s_endpgm with indirect jumps must not be decoded");
     };
-    assert_eq!(prog4.instructions.len(), 7);
+    assert_eq!(prog4.instructions.len(), 2);
+
+    let branch_over_embedded_data = words_to_bytes(&[
+        sopp(SOPP_OP_BRANCH, 5),
+        0x0000_0000,
+        0xE250_4AF8,
+        0xC224_6952,
+        0xA570_E70A,
+        0x9DF9_4AE6,
+        sopp(SOPP_OP_ENDPGM, 0),
+    ]);
+    let Ok(prog5) = decode_program(&branch_over_embedded_data, WaveSize::Wave32) else {
+        panic!("unconditional branch must skip unreachable embedded metadata bytes");
+    };
+    assert_eq!(prog5.instructions.len(), 2);
+    assert_eq!(prog5.instructions[0].pc, 0);
+    assert_eq!(prog5.instructions[1].pc, 24);
 }
 
 fn cfg_block(id: u32, terminator: CfgTerminator) -> CfgBlock {

@@ -10,7 +10,7 @@ use crate::lift::LiftContext;
 use crate::lift_atomic::lift_mimg_atomic;
 use crate::lift_bvh::lift_mimg_bvh_intersect_ray;
 use crate::lift_dispatch::dispatch_bindings;
-use crate::lift_image_sample::{SamplerChoices, lift_mimg_sample_or_gather};
+use crate::lift_image_sample::{SamplerChoices, lift_mimg_get_lod, lift_mimg_sample_or_gather};
 use crate::opcodes::{MIMG_OP_IMAGE_BVH_INTERSECT_RAY, MIMG_OP_IMAGE_BVH64_INTERSECT_RAY};
 use crate::ssa::RegKey;
 
@@ -344,7 +344,7 @@ pub fn lift_mimg(
             let texture_bindings = resolve(ctx, ResourceHeapImageAccess::Storage)?;
             lift_mimg_atomic(ctx, cur_block, args, &texture_bindings, dim, pc)?;
         }
-        0x20..=0x5F => {
+        0x20..=0x60 => {
             let texture_bindings = resolve(ctx, ResourceHeapImageAccess::Sampled)?;
             let cfg_block = ctx.cur_cfg_block;
             let sampler = if let Some(slot) = ctx.inline_samplers.resolve_for_op(cfg_block, pc) {
@@ -358,7 +358,19 @@ pub fn lift_mimg(
             } else {
                 SamplerChoices::Table(ctx.resolve_sampler_slots(pc, args.ssamp)?)
             };
-            lift_mimg_sample_or_gather(ctx, cur_block, args, &texture_bindings, &sampler, dim, pc)?;
+            if args.op == 0x60 {
+                lift_mimg_get_lod(ctx, cur_block, args, &texture_bindings, &sampler, dim, pc)?;
+            } else {
+                lift_mimg_sample_or_gather(
+                    ctx,
+                    cur_block,
+                    args,
+                    &texture_bindings,
+                    &sampler,
+                    dim,
+                    pc,
+                )?;
+            }
         }
         _ => {
             return Err(ShaderError::UnsupportedInstruction {

@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: MIT
 
 use spirv::Word;
-use uvr_shader_core::{EmissionErrorKind, ImageDim, IrType, ScalarType, ShaderError, ValueId};
+use uvr_shader_core::{
+    EmissionErrorKind, ImageDim, IrType, SamplerRef, ScalarType, ShaderError, ShaderStage, ValueId,
+};
 
 use crate::emit_image_rw::TextureTarget;
 use crate::emit_ops::Emitter;
@@ -137,6 +139,47 @@ impl Emitter<'_> {
                 let adapted = self.adapt_image_result(ScalarType::U32, result_type, raw)?;
                 Ok(EmittedValue::Single(adapted))
             }
+        }
+    }
+
+    pub fn emit_image_query_lod(
+        &mut self,
+        texture_binding: u32,
+        sampler: SamplerRef,
+        op_dim: ImageDim,
+        coords: ValueId,
+        result_type: IrType,
+    ) -> Result<EmittedValue, ShaderError> {
+        if self.stage != ShaderStage::Fragment || op_dim.is_msaa() {
+            return Err(self.err(EmissionErrorKind::UnsupportedOperation));
+        }
+        let (sampled_img, tex) = self.load_sampled_image(texture_binding, sampler)?;
+        if tex.dim != op_dim {
+            return Err(self.err(EmissionErrorKind::UnsupportedOperation));
+        }
+        let (_, coord_v) = self.lookup(coords)?;
+        let vec2_f32_ty = self
+            .types
+            .vector_ty(&mut self.builder, 2, ScalarType::F32)?;
+        let src_ty = IrType::Vector {
+            lanes: 2,
+            scalar: ScalarType::F32,
+        };
+        let emit_lane =
+            |this: &mut Self, img_w: Word, coord_w: Word| -> Result<Word, ShaderError> {
+                let raw = this
+                    .builder
+                    .image_query_lod(vec2_f32_ty, None, img_w, coord_w)
+                    .map_err(|_| this.err(EmissionErrorKind::BuilderFailed))?;
+                this.emit_convert_word(src_ty, result_type, raw)
+            };
+        if sampled_img.is_dual() || coord_v.is_dual() {
+            let lo = emit_lane(self, sampled_img.lo(), coord_v.lo())?;
+            let hi = emit_lane(self, sampled_img.hi(), coord_v.hi())?;
+            Ok(EmittedValue::Dual { lo, hi })
+        } else {
+            let res = emit_lane(self, sampled_img.lo(), coord_v.lo())?;
+            Ok(EmittedValue::Single(res))
         }
     }
 }

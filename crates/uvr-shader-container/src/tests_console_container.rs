@@ -243,6 +243,7 @@ fn decodes_console_vertex_xbch_with_psv0_resource_mapping() {
             ],
             vertex_inputs: Vec::new(),
             fragment_attr_locations: Vec::new(),
+            mesh: None,
         }
     );
     assert_eq!(

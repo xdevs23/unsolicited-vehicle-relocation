@@ -32,6 +32,7 @@ fn build_predicated_broadcast_first_module(wave_size: WaveSize) -> IrModule {
         entry_block: BlockId(0),
         bindings: vec![fixed_binding(0, 0, ResourceKind::StorageBuffer)],
         root_argument_layout: uvr_shader_core::RootArgumentLayout::default(),
+        mesh: None,
         blocks: vec![IrBlock {
             id: BlockId(0),
             instructions: vec![
@@ -211,6 +212,7 @@ fn build_signed_overflow_module() -> IrModule {
         entry_block: BlockId(0),
         bindings: vec![fixed_binding(0, 0, ResourceKind::StorageBuffer)],
         root_argument_layout: uvr_shader_core::RootArgumentLayout::default(),
+        mesh: None,
         blocks: vec![IrBlock {
             id: BlockId(0),
             instructions: vec![

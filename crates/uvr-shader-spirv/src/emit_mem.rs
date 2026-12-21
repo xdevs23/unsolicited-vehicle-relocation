@@ -456,6 +456,23 @@ impl Emitter<'_> {
                 value,
                 predicate,
             } => self.emit_store_builtin(*kind, *value, *predicate)?,
+            IrOp::SetMeshOutputs {
+                vertex_count,
+                primitive_count,
+            } => self.emit_set_mesh_outputs(*vertex_count, *primitive_count)?,
+            IrOp::StoreMeshPosition { value, predicate } => {
+                self.emit_store_mesh_position(*value, *predicate)?;
+            }
+            IrOp::StoreMeshOutput {
+                location,
+                value,
+                predicate,
+                ..
+            } => self.emit_store_mesh_output(*location, *value, *predicate)?,
+            IrOp::StoreMeshPrimitive {
+                packed_indices,
+                predicate,
+            } => self.emit_store_mesh_primitive(*packed_indices, *predicate)?,
             IrOp::Barrier { execution, memory } => self.emit_barrier(*execution, *memory)?,
             IrOp::Demote { predicate } => self.emit_demote(*predicate)?,
             _ => return Ok(false),

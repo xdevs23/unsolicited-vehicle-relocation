@@ -362,6 +362,8 @@ mod tests_spirv_support;
 mod tests_table_dispatch_spirv;
 #[cfg(test)]
 mod tests_vintrp_vopc16_flat_spirv;
+#[cfg(test)]
+mod tests_wave64_fragment_spirv;
 
 #[cfg(test)]
 mod tests {

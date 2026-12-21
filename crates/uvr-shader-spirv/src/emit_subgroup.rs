@@ -1,10 +1,13 @@
 // SPDX-License-Identifier: MIT
 
 use spirv::{GlslStd450Op as GLOp, Scope, Word};
-use uvr_shader_core::{EmissionErrorKind, IrType, ScalarType, ShaderError, SubgroupOp, ValueId};
+use uvr_shader_core::{
+    EmissionErrorKind, IrType, ScalarType, ShaderError, SubgroupOp, ValueId, WaveSize,
+};
 
 use crate::emit_ops::Emitter;
 use crate::policy::WaveLowering;
+use crate::policy_scan_broadcast::NarrowBroadcastIdentity;
 use crate::types::{EmittedValue, WAVE32_LANES, WAVE64_LANES};
 
 impl Emitter<'_> {
@@ -35,8 +38,22 @@ impl Emitter<'_> {
         lane_val >= u64::from(eff_subgroup_size)
     }
 
+    fn emit_narrow_broadcast_identity(
+        &mut self,
+        identity: NarrowBroadcastIdentity,
+        result_type: IrType,
+    ) -> Result<EmittedValue, ShaderError> {
+        match identity {
+            NarrowBroadcastIdentity::SelfValue(val_id) => Ok(self.lookup(val_id)?.1),
+            NarrowBroadcastIdentity::ConstBits(bits) => self
+                .emit_const_word(bits, result_type)
+                .map(EmittedValue::Single),
+        }
+    }
+
     pub fn emit_subgroup(
         &mut self,
+        result_id: Option<ValueId>,
         op: SubgroupOp,
         args: &[ValueId],
         result_type: IrType,
@@ -44,7 +61,7 @@ impl Emitter<'_> {
         if self.plan.wave_lowering.is_emulate_wave64() {
             return self.emit_subgroup_wave64_on_32(op, args, result_type);
         }
-        self.emit_subgroup_native(op, args, result_type)
+        self.emit_subgroup_native(result_id, op, args, result_type)
     }
 
     pub(crate) fn load_hw_subgroup_lane_id(&mut self) -> Result<Word, ShaderError> {
@@ -222,8 +239,29 @@ impl Emitter<'_> {
         }
     }
 
+    fn guard_intra_half_lane(&mut self, lane: Word) -> Result<Word, ShaderError> {
+        let Some(sg_size_var) = self.resources.subgroup_size_var else {
+            return Ok(lane);
+        };
+        let u32_ty = self.types.scalar_ty(&mut self.builder, ScalarType::U32);
+        let bool_ty = self.types.scalar_ty(&mut self.builder, ScalarType::Bool);
+        let sg_size = self
+            .builder
+            .load(u32_ty, None, sg_size_var, None, [])
+            .map_err(|_| self.err(EmissionErrorKind::BuilderFailed))?;
+        let hw_lane = self.load_hw_subgroup_lane_id()?;
+        let in_bounds = self
+            .builder
+            .u_less_than(bool_ty, None, lane, sg_size)
+            .map_err(|_| self.err(EmissionErrorKind::BuilderFailed))?;
+        self.builder
+            .select(u32_ty, None, in_bounds, lane, hw_lane)
+            .map_err(|_| self.err(EmissionErrorKind::BuilderFailed))
+    }
+
     fn emit_subgroup_native(
         &mut self,
+        result_id: Option<ValueId>,
         op: SubgroupOp,
         args: &[ValueId],
         result_type: IrType,
@@ -236,9 +274,17 @@ impl Emitter<'_> {
                 self.emit_native_ballot(scope, pred, result_type)
             }
             SubgroupOp::Broadcast => {
+                let eff_sg = self.effective_native_subgroup_size();
+                if self.module.wave_size == WaveSize::Wave64
+                    && eff_sg <= WAVE32_LANES
+                    && let Some(res_id) = result_id
+                    && let Some(&identity) =
+                        self.plan.usage.narrow_broadcast_identities.get(&res_id)
+                {
+                    return self.emit_narrow_broadcast_identity(identity, result_type);
+                }
                 let val = self.arg_single(args, 0)?;
                 let lane = self.arg_single(args, 1)?;
-                let eff_sg = self.effective_native_subgroup_size();
                 if let Some(&lane_id) = args.get(1)
                     && self.is_const_lane_out_of_bounds(lane_id, eff_sg)
                 {
@@ -254,9 +300,14 @@ impl Emitter<'_> {
             SubgroupOp::BroadcastFirst => {
                 self.emit_native_broadcast_first(scope, args, result_type)
             }
-            SubgroupOp::Shuffle => {
+            SubgroupOp::Shuffle | SubgroupOp::IntraHalfShuffle => {
                 let val = self.arg_single(args, 0)?;
-                let lane = self.arg_single(args, 1)?;
+                let raw_lane = self.arg_single(args, 1)?;
+                let lane = if op == SubgroupOp::IntraHalfShuffle {
+                    self.guard_intra_half_lane(raw_lane)?
+                } else {
+                    raw_lane
+                };
                 let res_ty = self.types.ir_type(&mut self.builder, result_type)?;
                 let id = self
                     .builder

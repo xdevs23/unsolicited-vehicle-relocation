@@ -50,6 +50,7 @@ fn build_storage_load_store_and_atomic_module() -> IrModule {
             fixed_binding(3, 1, ResourceKind::StorageTexture),
         ],
         root_argument_layout: uvr_shader_core::RootArgumentLayout::default(),
+        mesh: None,
         blocks: vec![IrBlock {
             id: BlockId(0),
             instructions: vec![
@@ -174,6 +175,7 @@ pub(crate) fn storage_compute_module(
         entry_block: BlockId(0),
         bindings: vec![fixed_binding(3, binding, ResourceKind::StorageTexture)],
         root_argument_layout: uvr_shader_core::RootArgumentLayout::default(),
+        mesh: None,
         blocks: vec![IrBlock {
             id: BlockId(0),
             instructions,

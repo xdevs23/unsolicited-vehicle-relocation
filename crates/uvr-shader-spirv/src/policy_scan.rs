@@ -4,11 +4,12 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use uvr_gfx_core::SubgroupOperationFlags;
 use uvr_shader_core::{
-    BlockId, BuiltInKind, EmissionErrorKind, ImageDim, InterpolationMode, IrErrorKind, IrModule,
-    IrOp, IrType, LoweringFeatureFlags, RootArgumentLayout, ScalarType, ShaderError, ShaderStage,
-    SubgroupOp, ValueId,
+    BlockId, BuiltInKind, EmissionErrorKind, ImageDim, InterpolationMode, IrErrorKind, IrInst,
+    IrModule, IrOp, IrType, LoweringFeatureFlags, RootArgumentLayout, ScalarType, ShaderError,
+    ShaderStage, SubgroupOp, ValueId,
 };
 
+use crate::policy_scan_broadcast::{NarrowBroadcastIdentity, collect_narrow_broadcast_identities};
 pub(crate) use crate::policy_scan_image::resolve_loaded_texture_binding;
 use crate::policy_scan_image::{ImageScanScratch, finalize_image_usage, scan_image_op};
 use crate::types::WAVE32_LANES;
@@ -77,6 +78,13 @@ pub enum HelperInvocationUsage {
     FragmentInput,
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct MeshOutputUsage {
+    pub position: bool,
+    pub primitives: bool,
+    pub set_mesh_outputs: bool,
+}
+
 #[derive(Debug, Default)]
 pub struct ModuleUsage {
     pub subgroup_ops: SubgroupOperationFlags,
@@ -88,6 +96,8 @@ pub struct ModuleUsage {
     pub image_caps: ImageCapabilityUsage,
     pub inputs: BTreeMap<u32, (IrType, InterpolationMode)>,
     pub outputs: BTreeMap<u32, IrType>,
+    pub mesh_outputs: BTreeMap<u32, bool>,
+    pub mesh_usage: MeshOutputUsage,
     pub loaded_builtins: BTreeMap<BuiltInKind, IrType>,
     pub stored_builtins: BTreeMap<BuiltInKind, IrType>,
     pub read_buffers: BTreeSet<u32>,
@@ -98,6 +108,7 @@ pub struct ModuleUsage {
     pub samplers: BTreeSet<u32>,
     pub sampler_heap: SamplerHeapUsage,
     pub uses_root_constants: bool,
+    pub narrow_broadcast_identities: BTreeMap<ValueId, NarrowBroadcastIdentity>,
 }
 
 fn note_ir_type(usage: &mut ModuleUsage, ty: IrType) {
@@ -132,6 +143,7 @@ pub(crate) fn require_val_type(
 fn scan_subgroup_op(
     ctx: &ScanCtx<'_>,
     usage: &mut ModuleUsage,
+    result: Option<ValueId>,
     sub_op: SubgroupOp,
     args: &[ValueId],
 ) {
@@ -157,7 +169,9 @@ fn scan_subgroup_op(
                 .get(1)
                 .and_then(|&lane| const_uint_value(ctx.const_ints, lane))
                 .is_some_and(|lane| lane < u64::from(WAVE32_LANES));
-            let kind = if below_w32 {
+            let narrow_reduction =
+                result.is_some_and(|id| usage.narrow_broadcast_identities.contains_key(&id));
+            let kind = if below_w32 || narrow_reduction {
                 CrossHalfUsage::ActiveLanes
             } else {
                 CrossHalfUsage::LaneIndex
@@ -186,6 +200,12 @@ fn scan_subgroup_op(
                 .subgroup_ops
                 .insert(SubgroupOperationFlags::BASIC | SubgroupOperationFlags::SHUFFLE);
         }
+        SubgroupOp::IntraHalfShuffle => {
+            usage.subgroup_usage.full_ops = true;
+            usage
+                .subgroup_ops
+                .insert(SubgroupOperationFlags::BASIC | SubgroupOperationFlags::SHUFFLE);
+        }
         SubgroupOp::Any | SubgroupOp::All => {
             usage.subgroup_usage.full_ops = true;
             usage
@@ -203,7 +223,10 @@ fn scan_subgroup_op(
     }
 }
 
-fn const_uint_value(const_ints: &BTreeMap<ValueId, (ScalarType, u64)>, id: ValueId) -> Option<u64> {
+pub(crate) fn const_uint_value(
+    const_ints: &BTreeMap<ValueId, (ScalarType, u64)>,
+    id: ValueId,
+) -> Option<u64> {
     let &(scalar, bits) = const_ints.get(&id)?;
     match scalar {
         ScalarType::U16 | ScalarType::I16 => Some(bits & 0xFFFF),
@@ -226,18 +249,111 @@ pub(crate) struct ScanCtx<'a> {
     pub(crate) const_ints: &'a BTreeMap<ValueId, (ScalarType, u64)>,
 }
 
+fn require_non_void(ctx: &ScanCtx<'_>, id: ValueId) -> Result<(), ShaderError> {
+    let ty = require_val_type(ctx.val_types, ctx.block_id, id)?;
+    if ty == IrType::Void {
+        return Err(ShaderError::InvalidIr {
+            block: ctx.block_id,
+            reason: IrErrorKind::TypeMismatch,
+        });
+    }
+    Ok(())
+}
+
+fn scan_io_op(
+    ctx: &ScanCtx<'_>,
+    usage: &mut ModuleUsage,
+    op: &IrOp,
+    result_type: IrType,
+) -> Result<(), ShaderError> {
+    match op {
+        IrOp::LoadInput {
+            location,
+            interpolation,
+        } => {
+            if !usage.inputs.contains_key(location) {
+                usage
+                    .inputs
+                    .extend([(*location, (result_type, *interpolation))]);
+            }
+        }
+        IrOp::StoreOutput {
+            location, value, ..
+        } => {
+            let ty = require_val_type(ctx.val_types, ctx.block_id, *value)?;
+            if !usage.outputs.contains_key(location) {
+                usage.outputs.extend([(*location, ty)]);
+            }
+        }
+        IrOp::LoadBuiltIn(kind) => {
+            if *kind == BuiltInKind::SubgroupLocalInvocationId {
+                usage.subgroup_usage.full_ops = true;
+                usage.subgroup_ops.insert(SubgroupOperationFlags::BASIC);
+            }
+            if !usage.loaded_builtins.contains_key(kind) {
+                usage.loaded_builtins.extend([(*kind, result_type)]);
+            }
+        }
+        IrOp::StoreBuiltIn { kind, value, .. } => {
+            let ty = require_val_type(ctx.val_types, ctx.block_id, *value)?;
+            if !usage.stored_builtins.contains_key(kind) {
+                usage.stored_builtins.extend([(*kind, ty)]);
+            }
+        }
+        IrOp::SetMeshOutputs {
+            vertex_count,
+            primitive_count,
+        } => {
+            require_non_void(ctx, *vertex_count)?;
+            require_non_void(ctx, *primitive_count)?;
+            usage.mesh_usage.set_mesh_outputs = true;
+        }
+        IrOp::StoreMeshPosition { value, .. } => {
+            require_non_void(ctx, *value)?;
+            usage.mesh_usage.position = true;
+        }
+        IrOp::StoreMeshOutput {
+            location,
+            per_primitive,
+            value,
+            ..
+        } => {
+            require_non_void(ctx, *value)?;
+            if let Some(&existing) = usage.mesh_outputs.get(location) {
+                if existing != *per_primitive {
+                    return Err(ShaderError::EmissionFailed {
+                        stage: ctx.stage,
+                        reason: EmissionErrorKind::UnsupportedOperation,
+                    });
+                }
+            } else {
+                usage.mesh_outputs.extend([(*location, *per_primitive)]);
+            }
+        }
+        IrOp::StoreMeshPrimitive { packed_indices, .. } => {
+            require_non_void(ctx, *packed_indices)?;
+            usage.mesh_usage.primitives = true;
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 fn scan_op(
     ctx: &ScanCtx<'_>,
     usage: &mut ModuleUsage,
     image_scratch: &mut ImageScanScratch,
-    op: &IrOp,
-    result_type: IrType,
+    inst: &IrInst,
 ) -> Result<(), ShaderError> {
+    let op = &inst.op;
+    let result_type = inst.result_type;
     if scan_image_op(ctx, usage, image_scratch, op, result_type)? {
         return Ok(());
     }
     match op {
-        IrOp::Subgroup { op: sub_op, args } => scan_subgroup_op(ctx, usage, *sub_op, args),
+        IrOp::Subgroup { op: sub_op, args } => {
+            scan_subgroup_op(ctx, usage, inst.result, *sub_op, args);
+        }
         IrOp::Compare { lhs, rhs, .. } => {
             if (ctx.lane_ids.contains(lhs) && is_const_at_least_w32(ctx.const_ints, *rhs))
                 || (ctx.lane_ids.contains(rhs) && is_const_at_least_w32(ctx.const_ints, *lhs))
@@ -287,39 +403,14 @@ fn scan_op(
             }
             usage.uses_root_constants = true;
         }
-        IrOp::LoadInput {
-            location,
-            interpolation,
-        } => {
-            if !usage.inputs.contains_key(location) {
-                usage
-                    .inputs
-                    .extend([(*location, (result_type, *interpolation))]);
-            }
-        }
-        IrOp::StoreOutput {
-            location, value, ..
-        } => {
-            let ty = require_val_type(ctx.val_types, ctx.block_id, *value)?;
-            if !usage.outputs.contains_key(location) {
-                usage.outputs.extend([(*location, ty)]);
-            }
-        }
-        IrOp::LoadBuiltIn(kind) => {
-            if *kind == BuiltInKind::SubgroupLocalInvocationId {
-                usage.subgroup_usage.full_ops = true;
-                usage.subgroup_ops.insert(SubgroupOperationFlags::BASIC);
-            }
-            if !usage.loaded_builtins.contains_key(kind) {
-                usage.loaded_builtins.extend([(*kind, result_type)]);
-            }
-        }
-        IrOp::StoreBuiltIn { kind, value, .. } => {
-            let ty = require_val_type(ctx.val_types, ctx.block_id, *value)?;
-            if !usage.stored_builtins.contains_key(kind) {
-                usage.stored_builtins.extend([(*kind, ty)]);
-            }
-        }
+        IrOp::LoadInput { .. }
+        | IrOp::StoreOutput { .. }
+        | IrOp::LoadBuiltIn(_)
+        | IrOp::StoreBuiltIn { .. }
+        | IrOp::SetMeshOutputs { .. }
+        | IrOp::StoreMeshPosition { .. }
+        | IrOp::StoreMeshOutput { .. }
+        | IrOp::StoreMeshPrimitive { .. } => scan_io_op(ctx, usage, op, result_type)?,
         IrOp::IsHelperInvocation => {
             if ctx.stage == ShaderStage::Fragment {
                 usage.helper_invocation = HelperInvocationUsage::FragmentInput;
@@ -375,6 +466,7 @@ pub fn scan_module(module: &IrModule) -> Result<ModuleUsage, ShaderError> {
             .feature_needs
             .insert(LoweringFeatureFlags::BUFFER_DEVICE_ADDRESS | LoweringFeatureFlags::INT64);
     }
+    usage.narrow_broadcast_identities = collect_narrow_broadcast_identities(module, &const_ints);
     for block in &module.blocks {
         let ctx = ScanCtx {
             stage: module.stage,
@@ -385,15 +477,19 @@ pub fn scan_module(module: &IrModule) -> Result<ModuleUsage, ShaderError> {
             const_ints: &const_ints,
         };
         for inst in &block.instructions {
-            scan_op(
-                &ctx,
-                &mut usage,
-                &mut image_scratch,
-                &inst.op,
-                inst.result_type,
-            )?;
+            scan_op(&ctx, &mut usage, &mut image_scratch, inst)?;
         }
     }
     finalize_image_usage(module, &mut usage, image_scratch)?;
+    if module.stage == ShaderStage::Mesh
+        && !usage
+            .loaded_builtins
+            .contains_key(&BuiltInKind::LocalInvocationIndex)
+    {
+        usage.loaded_builtins.extend([(
+            BuiltInKind::LocalInvocationIndex,
+            IrType::Scalar(ScalarType::U32),
+        )]);
+    }
     Ok(usage)
 }

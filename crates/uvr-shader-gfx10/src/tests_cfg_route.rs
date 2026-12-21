@@ -48,6 +48,7 @@ pub(super) fn test_container(bytecode: Vec<u8>) -> DecodedContainer {
             interpolants: Vec::new(),
             vertex_inputs: Vec::new(),
             fragment_attr_locations: Vec::new(),
+            mesh: None,
         },
         user_sgpr_layout: uvr_shader_core::UserSgprLayout::default(),
         content_digest: [0x33u8; 32],

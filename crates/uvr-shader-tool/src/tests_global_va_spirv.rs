@@ -68,6 +68,7 @@ fn build_global_compute_container(
             interpolants: Vec::new(),
             vertex_inputs: Vec::new(),
             fragment_attr_locations: Vec::new(),
+            mesh: None,
         },
         user_sgpr_layout: UserSgprLayout {
             slots: vec![UserSgprSlot {
@@ -237,6 +238,7 @@ fn validates_fragment_sub_dword_global_store_with_helper_invocation_guard() {
             interpolants: Vec::new(),
             vertex_inputs: Vec::new(),
             fragment_attr_locations: Vec::new(),
+            mesh: None,
         },
         user_sgpr_layout: UserSgprLayout::default(),
         content_digest: [0xA5; 32],

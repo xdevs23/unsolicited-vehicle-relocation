@@ -194,6 +194,7 @@ impl ContainerDecoder for StubDecoder {
                 interpolants: Vec::new(),
                 vertex_inputs: Vec::new(),
                 fragment_attr_locations: Vec::new(),
+                mesh: None,
             },
             user_sgpr_layout: uvr_shader_core::UserSgprLayout::default(),
             content_digest: *blake3::hash(raw).as_bytes(),
@@ -217,6 +218,7 @@ impl IsaLifter for StubLifter {
             entry_block: BlockId(0),
             bindings: container.bindings.clone(),
             root_argument_layout: root_layout.cloned().unwrap_or_default(),
+            mesh: None,
             blocks: vec![IrBlock {
                 id: BlockId(0),
                 instructions: Vec::new(),

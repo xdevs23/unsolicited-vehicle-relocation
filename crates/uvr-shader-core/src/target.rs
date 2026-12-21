@@ -18,6 +18,7 @@ bitflags! {
         const STORAGE_IMAGE_MULTISAMPLE = 1 << 6;
         const SAMPLER_HEAP_INDEXING = 1 << 7;
         const BUFFER_DEVICE_ADDRESS = 1 << 8;
+        const MESH_SHADERS = 1 << 9;
     }
 }
 
@@ -63,6 +64,10 @@ impl LoweringTarget {
             (
                 GpuFeatureFlags::STORAGE_IMAGE_MULTISAMPLE,
                 LoweringFeatureFlags::STORAGE_IMAGE_MULTISAMPLE,
+            ),
+            (
+                GpuFeatureFlags::MESH_SHADERS,
+                LoweringFeatureFlags::MESH_SHADERS,
             ),
         ];
         for (gpu_flag, lowering_flag) in pairs {
@@ -144,6 +149,11 @@ impl LoweringTarget {
     pub const fn supports_buffer_device_address(&self) -> bool {
         self.features
             .contains(LoweringFeatureFlags::BUFFER_DEVICE_ADDRESS)
+    }
+
+    #[must_use]
+    pub const fn supports_mesh_shaders(&self) -> bool {
+        self.features.contains(LoweringFeatureFlags::MESH_SHADERS)
     }
 }
 

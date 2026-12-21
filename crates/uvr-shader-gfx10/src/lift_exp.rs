@@ -164,8 +164,64 @@ fn build_exp_vec4(ctx: &mut LiftContext<'_>, block: BlockId, args: &ExpArgs) -> 
     )
 }
 
+fn lift_mesh_exp(
+    ctx: &mut LiftContext<'_>,
+    block: BlockId,
+    args: &ExpArgs,
+    predicate: Option<ValueId>,
+) {
+    match args.target {
+        12 => {
+            let vec4 = build_exp_vec4(ctx, block, args);
+            ctx.ssa.emit_void(
+                block,
+                IrOp::StoreMeshPosition {
+                    value: vec4,
+                    predicate,
+                },
+            );
+        }
+        20 => {
+            let raw = ctx.ssa.read_reg(RegKey::Vgpr(args.vsrc[0]), block);
+            let packed_indices = ctx.ensure_scalar(block, raw, ScalarType::U32);
+            ctx.ssa.emit_void(
+                block,
+                IrOp::StoreMeshPrimitive {
+                    packed_indices,
+                    predicate,
+                },
+            );
+        }
+        32..=63 => {
+            let param_idx = args.target - 32;
+            let per_primitive = ctx
+                .container
+                .register_contract
+                .mesh
+                .as_ref()
+                .and_then(|m| m.outputs.iter().find(|o| o.param == param_idx))
+                .is_some_and(|o| o.per_primitive);
+            let vec4 = build_exp_vec4(ctx, block, args);
+            ctx.ssa.emit_void(
+                block,
+                IrOp::StoreMeshOutput {
+                    location: u32::from(param_idx),
+                    per_primitive,
+                    value: vec4,
+                    predicate,
+                },
+            );
+        }
+        _ => {}
+    }
+}
+
 pub fn lift_exp(ctx: &mut LiftContext<'_>, block: BlockId, args: &ExpArgs) {
     let predicate = ctx.active_lane_predicate(block);
+    if ctx.container.stage == ShaderStage::Mesh {
+        lift_mesh_exp(ctx, block, args, predicate);
+        return;
+    }
     if ctx.container.stage == ShaderStage::Fragment
         && args.vm
         && args.done

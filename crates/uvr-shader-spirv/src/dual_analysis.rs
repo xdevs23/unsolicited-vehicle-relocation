@@ -38,6 +38,7 @@ fn subgroup_op_produces_dual(
         SubgroupOp::Broadcast | SubgroupOp::Shuffle => {
             args.get(1).is_some_and(|lane| dual.contains(lane))
         }
+        SubgroupOp::IntraHalfShuffle => any_dual(args, dual),
     }
 }
 
@@ -65,6 +66,9 @@ fn image_sample_dual(
 fn image_op_produces_dual(op: &IrOp, dual: &BTreeSet<ValueId>) -> bool {
     match op {
         IrOp::ImageQuerySize { dim, lod, .. } => !dim.is_msaa() && dual.contains(lod),
+        IrOp::ImageQueryLod {
+            sampler, coords, ..
+        } => sampler_is_dual(*sampler, dual) || dual.contains(coords),
         IrOp::ImageLoad {
             dim,
             coords,
@@ -157,6 +161,7 @@ fn op_produces_dual(
         | IrOp::ImageAtomic { .. }
         | IrOp::ImageAtomicCompareExchange { .. } => true,
         IrOp::ImageQuerySize { .. }
+        | IrOp::ImageQueryLod { .. }
         | IrOp::ImageLoad { .. }
         | IrOp::ImageSample { .. }
         | IrOp::ImageGather { .. } => image_op_produces_dual(op, dual),
@@ -170,6 +175,10 @@ fn op_produces_dual(
         | IrOp::SharedStore { .. }
         | IrOp::StoreOutput { .. }
         | IrOp::StoreBuiltIn { .. }
+        | IrOp::SetMeshOutputs { .. }
+        | IrOp::StoreMeshPosition { .. }
+        | IrOp::StoreMeshOutput { .. }
+        | IrOp::StoreMeshPrimitive { .. }
         | IrOp::Barrier { .. }
         | IrOp::LoopMerge { .. }
         | IrOp::Branch { .. }

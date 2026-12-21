@@ -237,7 +237,7 @@ impl Emitter<'_> {
                 Ok(true)
             }
             other => {
-                let emitted = self.emit_value_op(other, inst.result_type)?;
+                let emitted = self.emit_value_op(other, inst.result, inst.result_type)?;
                 if let Some(res_id) = inst.result {
                     self.values.extend([(res_id, (inst.result_type, emitted))]);
                 }
@@ -418,7 +418,7 @@ pub fn emit_module(module: &IrModule, target: &LoweringTarget) -> Result<SpirvBi
     };
     let void_ty = types.void_ty(&mut builder);
     let fn_ty = builder.type_function(void_ty, []);
-    let entry_fn = builder
+    let body_fn = builder
         .begin_function(void_ty, None, FunctionControl::NONE, fn_ty)
         .map_err(|_| fail())?;
     let fn_idx = builder.selected_function().ok_or_else(fail)?;
@@ -472,7 +472,7 @@ pub fn emit_module(module: &IrModule, target: &LoweringTarget) -> Result<SpirvBi
 
     emitter.patch_phis(fn_idx)?;
     emitter.builder.end_function().map_err(|_| fail())?;
-
+    let entry_fn = emitter.finalize_entry_fn(body_fn, void_ty, fn_ty)?;
     let exec_model = execution_model_for_stage(stage);
     emitter.builder.entry_point(
         exec_model,
@@ -480,7 +480,7 @@ pub fn emit_module(module: &IrModule, target: &LoweringTarget) -> Result<SpirvBi
         "main",
         emitter.resources.interface_vars.clone(),
     );
-    emit_execution_modes(&mut emitter.builder, entry_fn, stage, &plan);
+    emit_execution_modes(&mut emitter.builder, entry_fn, module, &plan);
 
     let words = emitter.builder.module().assemble();
     Ok(SpirvBinary {

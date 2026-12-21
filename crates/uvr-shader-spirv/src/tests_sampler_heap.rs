@@ -77,6 +77,7 @@ fn sampler_heap_module(uniformity: IndexUniformity) -> IrModule {
                 num_32bit_values: 2,
             },
         ]),
+        mesh: None,
         blocks: vec![IrBlock {
             id: BlockId(0),
             instructions: vec![

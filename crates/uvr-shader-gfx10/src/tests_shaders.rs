@@ -36,6 +36,7 @@ fn plain_contract(
         interpolants: Vec::new(),
         vertex_inputs: Vec::new(),
         fragment_attr_locations: Vec::new(),
+        mesh: None,
     }
 }
 
@@ -123,6 +124,7 @@ fn lifts_llvm_assembled_fragment_shader_with_vintrp_mimg_fmac_sin_mrt0_and_demot
             interpolants: vec![(0, InterpolationMode::NoPerspective)],
             vertex_inputs: Vec::new(),
             fragment_attr_locations: Vec::new(),
+            mesh: None,
         },
         user_sgpr_layout: uvr_shader_core::UserSgprLayout::default(),
         content_digest: [1u8; 32],
@@ -466,6 +468,7 @@ fn remaps_fragment_vintrp_attr_through_fragment_attr_locations() {
             interpolants,
             vertex_inputs: Vec::new(),
             fragment_attr_locations,
+            mesh: None,
         },
         user_sgpr_layout: uvr_shader_core::UserSgprLayout::default(),
         content_digest: [7u8; 32],

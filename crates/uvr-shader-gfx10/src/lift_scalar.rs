@@ -2,7 +2,7 @@
 
 use uvr_shader_core::{
     BinaryOp, BlockId, ComparePredicate, IrOp, IrType, MemoryScope, ScalarType, ShaderError,
-    UnaryOp, ValueId,
+    ShaderStage, UnaryOp, ValueId,
 };
 
 use crate::descriptor_track::{BitwiseOp, sop1_is_64bit};
@@ -39,6 +39,7 @@ pub fn lift_sopp_body(
     ctx: &mut LiftContext<'_>,
     block: BlockId,
     op: u8,
+    simm16: i16,
     pc: usize,
 ) -> Result<(), ShaderError> {
     match op {
@@ -52,6 +53,39 @@ pub fn lift_sopp_body(
             );
             Ok(())
         }
+        SOPP_OP_SENDMSG => {
+            if ctx.container.stage == ShaderStage::Mesh && (simm16 & 0xF) == 9 {
+                let m0 = ctx.ssa.read_reg(RegKey::M0, block);
+                let mask_10 = ctx.ssa.emit_const(ScalarType::U32, 0x3FF);
+                let vertex_count =
+                    emit_bin(ctx, block, ScalarType::U32, BinaryOp::BitAnd, m0, mask_10);
+                let shift_12 = ctx.ssa.emit_const(ScalarType::U32, 12);
+                let shifted = emit_bin(
+                    ctx,
+                    block,
+                    ScalarType::U32,
+                    BinaryOp::ShrLogical,
+                    m0,
+                    shift_12,
+                );
+                let primitive_count = emit_bin(
+                    ctx,
+                    block,
+                    ScalarType::U32,
+                    BinaryOp::BitAnd,
+                    shifted,
+                    mask_10,
+                );
+                ctx.ssa.emit_void(
+                    block,
+                    IrOp::SetMeshOutputs {
+                        vertex_count,
+                        primitive_count,
+                    },
+                );
+            }
+            Ok(())
+        }
         SOPP_OP_NOP
         | SOPP_OP_WAITCNT
         | SOPP_OP_WAITCNT_DEPCTR
@@ -60,7 +94,6 @@ pub fn lift_sopp_body(
         | SOPP_OP_SETHALT
         | SOPP_OP_SLEEP
         | SOPP_OP_SETPRIO
-        | SOPP_OP_SENDMSG
         | SOPP_OP_ROUND_MODE
         | SOPP_OP_DENORM_MODE => Ok(()),
         other => Err(ShaderError::UnsupportedInstruction {

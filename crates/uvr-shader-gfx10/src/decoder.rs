@@ -1,12 +1,9 @@
 // SPDX-License-Identifier: MIT
 
-use std::cmp::Reverse;
-use std::collections::BinaryHeap;
-
 use uvr_shader_core::{DecodeErrorKind, ShaderError, WaveSize};
 
 use crate::cfg_long_jump::{ConstScalarState, StepResult};
-use crate::decoder_inst::classify_sopp_branch;
+use crate::decoder_inst::{SoppBranchKind, classify_sopp_branch};
 use crate::decoder_six::decode_six_bit_encoding;
 use crate::opcodes::{
     SOPK_OP_SETREG_IMM32_B32, SOPP_OP_CODE_END, VOP_ADD_CO_CI_U32, VOP_READFIRSTLANE_B32,
@@ -29,8 +26,8 @@ pub struct WordCursor<'a> {
 }
 
 impl<'a> WordCursor<'a> {
-    const fn new(bytes: &'a [u8]) -> Self {
-        Self { bytes, offset: 0 }
+    const fn at(bytes: &'a [u8], offset: usize) -> Self {
+        Self { bytes, offset }
     }
 
     fn next_word_end(&self) -> Result<usize, ShaderError> {
@@ -53,10 +50,6 @@ impl<'a> WordCursor<'a> {
     fn skip_word(&mut self) -> Result<(), ShaderError> {
         self.offset = self.next_word_end()?;
         Ok(())
-    }
-
-    const fn has_remaining(&self) -> bool {
-        self.offset < self.bytes.len()
     }
 }
 
@@ -330,6 +323,13 @@ fn decode_one(
     })
 }
 
+fn resolve_sopp_target(pc: usize, simm16: i16, len: usize) -> Option<usize> {
+    let target = i64::try_from(pc).ok()? + 4 + i64::from(simm16) * 4;
+    usize::try_from(target)
+        .ok()
+        .filter(|&t| t < len && t.is_multiple_of(4))
+}
+
 pub fn decode_program(bytes: &[u8], wave_size: WaveSize) -> Result<DecodedProgram, ShaderError> {
     if bytes.is_empty() {
         return Err(ShaderError::DecodeFailed {
@@ -344,55 +344,80 @@ pub fn decode_program(bytes: &[u8], wave_size: WaveSize) -> Result<DecodedProgra
         });
     }
 
-    let mut cursor = WordCursor::new(bytes);
+    let word_count = bytes.len() / 4;
+    let mut visited = vec![false; word_count];
     let mut instructions = Vec::new();
-    let mut max_branch_target_pc = 0usize;
-    let mut prev_was_endpgm = false;
-    let mut scalar_state = ConstScalarState::new();
-    let mut pending_joins = BinaryHeap::new();
+    let mut pending = vec![0usize];
 
-    while cursor.has_remaining() {
-        let pc = cursor.offset;
-        let w0 = cursor.read_word()?;
-        if prev_was_endpgm && pc > max_branch_target_pc {
-            break;
-        }
-        let mut reached_join = false;
-        while pending_joins.peek().is_some_and(|&Reverse(t)| t <= pc) {
-            reached_join |= pending_joins.pop() == Some(Reverse(pc));
-        }
-        if reached_join {
-            scalar_state.reset();
-        }
-        let kind = decode_one(&mut cursor, w0, pc)?;
-        if let Gfx10InstKind::Sopp { op, simm16 } = kind {
-            if op == SOPP_OP_CODE_END {
+    while let Some(mut pc) = pending.pop() {
+        let mut scalar_state = ConstScalarState::new();
+        while pc < bytes.len() {
+            let slot = pc / 4;
+            if visited[slot] {
                 break;
             }
-            if classify_sopp_branch(op).is_some()
-                && let Some(target_pc) = i64::try_from(pc)
-                    .ok()
-                    .and_then(|p| usize::try_from(p + 4 + i64::from(simm16) * 4).ok())
-            {
-                max_branch_target_pc = max_branch_target_pc.max(target_pc);
-                if target_pc > pc {
-                    pending_joins.push(Reverse(target_pc));
+            visited[slot] = true;
+            let mut cursor = WordCursor::at(bytes, pc);
+            let w0 = cursor.read_word()?;
+            let kind = decode_one(&mut cursor, w0, pc)?;
+            if matches!(kind, Gfx10InstKind::Sopp { op, .. } if op == SOPP_OP_CODE_END) {
+                break;
+            }
+            let sopp_info = match kind {
+                Gfx10InstKind::Sopp { op, simm16 } => Some((op, simm16)),
+                _ => None,
+            };
+            let next_pc = cursor.offset;
+            let inst = DecodedInst {
+                pc,
+                byte_len: next_pc - pc,
+                kind,
+            };
+            let step = scalar_state.step_or_setpc(&inst, wave_size);
+            instructions.push(inst);
+
+            if let StepResult::Setpc(raw_opt) = step {
+                if let Some(target_pc) = raw_opt
+                    .and_then(|raw| usize::try_from(raw).ok())
+                    .filter(|&t| t < bytes.len() && t.is_multiple_of(4))
+                {
+                    pending.push(target_pc);
+                }
+                break;
+            }
+            if let Some((op, simm16)) = sopp_info {
+                if is_sopp_endpgm(op) {
+                    break;
+                }
+                match classify_sopp_branch(op) {
+                    Some(SoppBranchKind::Unconditional) => {
+                        if let Some(target_pc) = resolve_sopp_target(pc, simm16, bytes.len()) {
+                            pending.push(target_pc);
+                        }
+                        break;
+                    }
+                    Some(SoppBranchKind::Conditional(_)) => {
+                        if let Some(target_pc) = resolve_sopp_target(pc, simm16, bytes.len()) {
+                            pending.push(target_pc);
+                        }
+                    }
+                    None => {}
                 }
             }
+            pc = next_pc;
         }
-        prev_was_endpgm = matches!(kind, Gfx10InstKind::Sopp { op, .. } if is_sopp_endpgm(op));
-        let byte_len = cursor.offset - pc;
-        let inst = DecodedInst { pc, byte_len, kind };
-        if let StepResult::Setpc(Some(raw_target)) = scalar_state.step_or_setpc(&inst, wave_size)
-            && let Ok(target_pc) = usize::try_from(raw_target)
-            && target_pc < bytes.len()
-        {
-            max_branch_target_pc = max_branch_target_pc.max(target_pc);
-            if target_pc > pc {
-                pending_joins.push(Reverse(target_pc));
-            }
-        }
-        instructions.push(inst);
+    }
+
+    instructions.sort_unstable_by_key(|inst| inst.pc);
+    if let Some(pair) = instructions
+        .windows(2)
+        .find(|w| w[0].pc + w[0].byte_len > w[1].pc)
+    {
+        let target_pc = i64::try_from(pair[1].pc).unwrap_or(-1);
+        return Err(ShaderError::DecodeFailed {
+            offset: pair[1].pc,
+            reason: DecodeErrorKind::InvalidBranchOffset { target_pc },
+        });
     }
 
     Ok(DecodedProgram {

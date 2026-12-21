@@ -101,6 +101,7 @@ fn lift_compute(words: &[u32]) -> IrModule {
             interpolants: Vec::new(),
             vertex_inputs: Vec::new(),
             fragment_attr_locations: Vec::new(),
+            mesh: None,
         },
         user_sgpr_layout: uvr_shader_core::UserSgprLayout::default(),
         content_digest: [0x10u8; 32],
@@ -338,25 +339,27 @@ fn unused_exec_hi_operand_slots_do_not_force_wave64() {
 }
 
 #[test]
-fn two_source_vop3_and_vop3p_do_not_consume_literal_for_unused_src2() {
+fn two_source_vop3_and_vop3p_consume_literal_for_unused_src2_without_decoding_operand() {
     let mov = vop1(0x01, 5, SRC_VGPR0);
     let end = sopp(SOPP_OP_ENDPGM, 0);
+    let max_lit = 0x1234_5678u32;
     let max = vop3(VOP_MAX_F32, 2, false, SRC_VGPR0, SRC_VGPR1, SRC_LITERAL);
-    let max_prog = decode_words(&[max[0], max[1], mov, end]);
-    assert_follows_with_mov(&max_prog, 8, 5);
+    let max_prog = decode_words(&[max[0], max[1], max_lit, mov, end]);
+    assert_follows_with_mov(&max_prog, 12, 5);
     assert!(matches!(
         max_prog.instructions[0].kind,
         Gfx10InstKind::Vop {
             op: VOP_MAX_F32,
             src2: None,
-            literal: None,
+            literal: Some(raw),
             ..
-        }
+        } if raw == max_lit
     ));
 
+    let pk_lit = 0x8765_4321u32;
     let pk = vop3p(VOP3P_PK_ADD_F16, 3, SRC_VGPR0, SRC_VGPR1, SRC_LITERAL);
-    let packed_prog = decode_words(&[pk[0], pk[1], mov, end]);
-    assert_follows_with_mov(&packed_prog, 8, 5);
+    let packed_prog = decode_words(&[pk[0], pk[1], pk_lit, mov, end]);
+    assert_follows_with_mov(&packed_prog, 12, 5);
     assert!(matches!(
         packed_prog.instructions[0].kind,
         Gfx10InstKind::Vop3p {

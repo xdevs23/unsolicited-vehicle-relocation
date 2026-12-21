@@ -100,6 +100,7 @@ fn lift_fragment(words: &[u32]) -> IrModule {
             interpolants: Vec::new(),
             vertex_inputs: Vec::new(),
             fragment_attr_locations: Vec::new(),
+            mesh: None,
         },
         user_sgpr_layout: uvr_shader_core::UserSgprLayout::default(),
         content_digest: [12u8; 32],
