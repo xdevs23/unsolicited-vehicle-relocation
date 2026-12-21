@@ -287,6 +287,7 @@ fn rejects_subgroup_image_and_stage_violations() {
                         lod: ImageSampleLod::Implicit,
                         dref: None,
                         const_offset: None,
+                        min_lod: None,
                     },
                 ),
                 void_op(IrOp::Return),
@@ -318,6 +319,50 @@ fn rejects_subgroup_image_and_stage_violations() {
             block: BlockId(0),
             inst_index: 0,
             stage: ShaderStage::Compute,
+        })
+    );
+}
+
+#[test]
+fn rejects_non_f32_image_sample_min_lod() {
+    let f32_t = IrType::Scalar(ScalarType::F32);
+    let u32_t = IrType::Scalar(ScalarType::U32);
+    let vec2_f32 = IrType::Vector {
+        lanes: 2,
+        scalar: ScalarType::F32,
+    };
+    let module = module_with_blocks(
+        BlockId(0),
+        vec![IrBlock {
+            id: BlockId(0),
+            instructions: vec![
+                load_flat(0, vec2_f32, 0),
+                load_flat(1, u32_t, 1),
+                val(
+                    2,
+                    f32_t,
+                    IrOp::ImageSample {
+                        texture_binding: 0,
+                        sampler: SamplerRef::Binding(0),
+                        dim: ImageDim::D2,
+                        coords: ValueId(0),
+                        lod: ImageSampleLod::Implicit,
+                        dref: None,
+                        const_offset: None,
+                        min_lod: Some(ValueId(1)),
+                    },
+                ),
+                void_op(IrOp::Return),
+            ],
+        }],
+    );
+    assert_eq!(
+        verify_module(&module),
+        Err(IrVerifyError::TypeMismatch {
+            block: BlockId(0),
+            inst_index: 2,
+            expected: f32_t,
+            actual: u32_t,
         })
     );
 }

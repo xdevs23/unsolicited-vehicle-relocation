@@ -184,6 +184,10 @@ const ENABLED_FEATURE_PAIRS: &[(SupportedFeatureMask, GpuFeatureFlags)] = &[
         SupportedFeatureMask::DRAW_INDIRECT_COUNT,
         GpuFeatureFlags::DRAW_INDIRECT_COUNT,
     ),
+    (
+        SupportedFeatureMask::SHADER_RESOURCE_MIN_LOD,
+        GpuFeatureFlags::SHADER_RESOURCE_MIN_LOD,
+    ),
 ];
 
 fn map_enabled_feature_flags(enabled: SupportedFeatureMask) -> GpuFeatureFlags {

@@ -81,6 +81,7 @@ fn sample_module(
                 lod: ImageSampleLod::Implicit,
                 dref: None,
                 const_offset: None,
+                min_lod: None,
             },
         });
         next_val += 1;

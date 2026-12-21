@@ -320,6 +320,7 @@ impl Emitter<'_> {
                 lod,
                 dref,
                 const_offset,
+                min_lod,
                 ..
             } => self.emit_image_sample(&ImageSampleArgs {
                 texture_binding: *texture_binding,
@@ -328,6 +329,7 @@ impl Emitter<'_> {
                 lod: *lod,
                 dref: *dref,
                 const_offset: *const_offset,
+                min_lod: *min_lod,
                 result_type,
             }),
             IrOp::ImageGather {

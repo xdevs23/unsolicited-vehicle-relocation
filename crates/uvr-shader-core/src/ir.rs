@@ -276,6 +276,7 @@ pub enum IrOp {
         lod: ImageSampleLod,
         dref: Option<ValueId>,
         const_offset: Option<ImageConstOffset>,
+        min_lod: Option<ValueId>,
     },
     ImageGather {
         texture_binding: u32,

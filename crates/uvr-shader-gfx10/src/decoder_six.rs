@@ -49,11 +49,12 @@ pub(crate) const fn expected_mimg_addr_count(op: u8, dim: u8, a16: bool) -> Opti
         _ => 2,
     };
     if op == 0x60 {
-        return Some(if a16 {
-            grad_dims.div_ceil(2)
-        } else {
-            grad_dims
-        });
+        let lod_dims: usize = match dim {
+            0 | 4 => 1,
+            2 | 3 => 3,
+            _ => 2,
+        };
+        return Some(if a16 { lod_dims.div_ceil(2) } else { lod_dims });
     }
     let extra: usize = match op {
         0x00 | 0x08 | 0x0F..=0x1C | 0x80 => 0,

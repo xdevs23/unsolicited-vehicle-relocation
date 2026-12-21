@@ -385,6 +385,7 @@ fn reconcile_bindings_keeps_inline_samplers_on_set2_and_never_attaches_to_other_
                     lod: ImageSampleLod::Implicit,
                     dref: None,
                     const_offset: None,
+                    min_lod: None,
                 },
             },
             IrInst {

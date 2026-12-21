@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: MIT
 
 use rspirv::dr::Operand;
-use spirv::{Capability, Op};
+use spirv::{Capability, ImageOperands, Op};
 use uvr_shader_core::{
-    BinaryOp, BlockId, ImageDim, ImageOffset, IrBlock, IrModule, IrOp, IrType, ResourceKind,
-    RootArgumentLayout, SamplerRef, ScalarType, ShaderStage, SubgroupOp, ValueId, WaveSize,
+    BinaryOp, BlockId, EmissionErrorKind, ImageConstOffset, ImageDim, ImageOffset, ImageSampleLod,
+    IrBlock, IrModule, IrOp, IrType, LoweringFeatureFlags, ResourceKind, RootArgumentLayout,
+    SamplerRef, ScalarType, ShaderError, ShaderStage, SubgroupOp, ValueId, WaveSize,
 };
 
 use crate::tests::{decode_spirv_module, emit_via_registry, target_wave32_max, val, void_op};
@@ -309,4 +310,134 @@ fn emits_and_validates_fragment_image_query_lod() {
     assert!(has_capability(&bin.words, Capability::ImageQuery));
     let ops = collect_body_ops(&bin.words);
     assert_eq!(ops.iter().filter(|&&op| op == Op::ImageQueryLod).count(), 1);
+}
+
+fn build_min_lod_fragment_module() -> IrModule {
+    let f32_ty = IrType::Scalar(ScalarType::F32);
+    let vec2_f32 = vec_ty(2, ScalarType::F32);
+    let vec4_f32 = vec_ty(4, ScalarType::F32);
+    let sample = |id, ty, lod, dref, const_offset| {
+        val(
+            id,
+            ty,
+            IrOp::ImageSample {
+                texture_binding: 0,
+                sampler: SamplerRef::Binding(0),
+                dim: ImageDim::D2,
+                coords: ValueId(2),
+                lod,
+                dref,
+                const_offset,
+                min_lod: Some(ValueId(1)),
+            },
+        )
+    };
+    let store = |location, id| {
+        void_op(IrOp::StoreOutput {
+            location,
+            value: ValueId(id),
+            predicate: None,
+        })
+    };
+    IrModule {
+        stage: ShaderStage::Fragment,
+        hw_stage: ShaderStage::Fragment,
+        wave_size: WaveSize::Wave32,
+        workgroup_size: [1, 1, 1],
+        entry_block: BlockId(0),
+        bindings: vec![
+            fixed_binding(1, 0, ResourceKind::SampledTexture),
+            fixed_binding(2, 0, ResourceKind::Sampler),
+        ],
+        root_argument_layout: RootArgumentLayout::default(),
+        mesh: None,
+        blocks: vec![IrBlock {
+            id: BlockId(0),
+            instructions: vec![
+                val(
+                    0,
+                    f32_ty,
+                    IrOp::Const {
+                        bits: u64::from(0.5_f32.to_bits()),
+                    },
+                ),
+                val(
+                    1,
+                    f32_ty,
+                    IrOp::Const {
+                        bits: u64::from(2.0_f32.to_bits()),
+                    },
+                ),
+                val(
+                    2,
+                    vec2_f32,
+                    IrOp::Construct {
+                        elements: vec![ValueId(0), ValueId(0)],
+                    },
+                ),
+                sample(3, vec4_f32, ImageSampleLod::Implicit, None, None),
+                sample(4, vec4_f32, ImageSampleLod::Bias(ValueId(0)), None, None),
+                sample(
+                    5,
+                    vec4_f32,
+                    ImageSampleLod::Grad {
+                        dx: ValueId(2),
+                        dy: ValueId(2),
+                    },
+                    None,
+                    Some(ImageConstOffset::D2([1, -2])),
+                ),
+                sample(
+                    6,
+                    f32_ty,
+                    ImageSampleLod::Grad {
+                        dx: ValueId(2),
+                        dy: ValueId(2),
+                    },
+                    Some(ValueId(0)),
+                    Some(ImageConstOffset::D2([1, -2])),
+                ),
+                store(0, 3),
+                store(1, 4),
+                store(2, 5),
+                store(3, 6),
+                void_op(IrOp::Return),
+            ],
+        }],
+    }
+}
+
+#[test]
+fn emits_valid_spirv_min_lod_capability_and_rejects_without_feature() {
+    let module = build_min_lod_fragment_module();
+
+    let Ok(bin) = emit_via_registry(&module, &target_wave32_max()) else {
+        panic!("fragment ImageSample with min_lod must emit cleanly");
+    };
+    validate_spirv(&bin.words);
+    assert!(has_capability(&bin.words, Capability::MinLod));
+    let decoded = decode_spirv_module(&bin.words);
+    let min_lod_count = decoded
+        .functions
+        .iter()
+        .flat_map(|f| f.blocks.iter().flat_map(|b| &b.instructions))
+        .filter(|inst| {
+            inst.operands.iter().any(|op| {
+                matches!(op, Operand::ImageOperands(mask) if mask.contains(ImageOperands::MIN_LOD))
+            })
+        })
+        .count();
+    assert_eq!(min_lod_count, 4);
+
+    let mut no_min_lod_target = target_wave32_max();
+    no_min_lod_target
+        .features
+        .remove(LoweringFeatureFlags::SHADER_RESOURCE_MIN_LOD);
+    assert!(matches!(
+        emit_via_registry(&module, &no_min_lod_target),
+        Err(ShaderError::EmissionFailed {
+            reason: EmissionErrorKind::UnsupportedMinLod,
+            ..
+        })
+    ));
 }

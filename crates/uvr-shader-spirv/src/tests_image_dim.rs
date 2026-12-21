@@ -59,6 +59,7 @@ pub(super) fn sample_op(
         lod,
         dref: None,
         const_offset,
+        min_lod: None,
     }
 }
 
@@ -450,6 +451,7 @@ fn emits_valid_spirv_for_inline_sampler_alongside_dynamic_sampler() {
                     lod: ImageSampleLod::Implicit,
                     dref: None,
                     const_offset: None,
+                    min_lod: None,
                 },
             ),
             val(
@@ -463,6 +465,7 @@ fn emits_valid_spirv_for_inline_sampler_alongside_dynamic_sampler() {
                     lod: ImageSampleLod::Implicit,
                     dref: None,
                     const_offset: None,
+                    min_lod: None,
                 },
             ),
             void_op(IrOp::StoreOutput {

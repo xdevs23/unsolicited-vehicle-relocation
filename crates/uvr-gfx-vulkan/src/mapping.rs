@@ -210,6 +210,7 @@ bitflags! {
         const MULTI_DRAW_INDIRECT = 1 << 60;
         const DRAW_INDIRECT_COUNT = 1 << 61;
         const DRAW_INDIRECT_FIRST_INSTANCE = 1 << 62;
+        const SHADER_RESOURCE_MIN_LOD = 1 << 63;
     }
 }
 

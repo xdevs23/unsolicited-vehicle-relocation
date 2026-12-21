@@ -35,6 +35,7 @@ pub struct ImageSampleArgs {
     pub lod: ImageSampleLod,
     pub dref: Option<ValueId>,
     pub const_offset: Option<ImageConstOffset>,
+    pub min_lod: Option<ValueId>,
     pub result_type: IrType,
 }
 
@@ -44,6 +45,7 @@ struct SampleLaneInputs {
     lod_words: (Option<Word>, Option<Word>, bool, bool),
     dref_w: Option<Word>,
     off_const: Option<Word>,
+    min_lod_w: Option<Word>,
 }
 
 pub struct ImageGatherArgs {
@@ -170,7 +172,7 @@ impl Emitter<'_> {
             return Err(self.err(EmissionErrorKind::UnsupportedOperation));
         }
 
-        let mut operands = Vec::with_capacity(3);
+        let mut operands = Vec::with_capacity(4);
         let mut mask = ImageOperands::NONE;
         if is_bias && let Some(b) = lod_a {
             mask |= ImageOperands::BIAS;
@@ -187,6 +189,13 @@ impl Emitter<'_> {
         if let Some(off_id) = lane.off_const {
             mask |= ImageOperands::CONST_OFFSET;
             operands.push(Operand::IdRef(off_id));
+        }
+        if let Some(min_lod_id) = lane.min_lod_w {
+            if mask.contains(ImageOperands::LOD) {
+                return Err(self.err(EmissionErrorKind::UnsupportedOperation));
+            }
+            mask |= ImageOperands::MIN_LOD;
+            operands.push(Operand::IdRef(min_lod_id));
         }
         let opt_mask = (!mask.is_empty()).then_some(mask);
 
@@ -242,6 +251,9 @@ impl Emitter<'_> {
         &mut self,
         args: &ImageSampleArgs,
     ) -> Result<EmittedValue, ShaderError> {
+        if args.min_lod.is_some() && !self.plan.use_min_lod() {
+            return Err(self.err(EmissionErrorKind::UnsupportedMinLod));
+        }
         let (sampled_img, tex) = self.load_sampled_image(args.texture_binding, args.sampler)?;
         if tex.dim.is_msaa() {
             return Err(self.err(EmissionErrorKind::UnsupportedOperation));
@@ -275,6 +287,10 @@ impl Emitter<'_> {
             Some(d) => Some(self.lookup(d)?.1),
             None => None,
         };
+        let min_lod_v = match args.min_lod {
+            Some(m) => Some(self.lookup(m)?.1),
+            None => None,
+        };
         let lod_pair = |hi: bool| -> (Option<Word>, Option<Word>, bool, bool) {
             let pick = |v: EmittedValue| if hi { v.hi() } else { v.lo() };
             match resolved_lod {
@@ -287,7 +303,8 @@ impl Emitter<'_> {
         let dual = sampled_img.is_dual()
             || coord_v.is_dual()
             || resolved_lod.is_dual()
-            || dref_v.is_some_and(EmittedValue::is_dual);
+            || dref_v.is_some_and(EmittedValue::is_dual)
+            || min_lod_v.is_some_and(EmittedValue::is_dual);
         if dual {
             let lo = self.emit_sample_lane(
                 sampled_img.lo(),
@@ -297,6 +314,7 @@ impl Emitter<'_> {
                     lod_words: lod_pair(false),
                     dref_w: dref_v.map(EmittedValue::lo),
                     off_const,
+                    min_lod_w: min_lod_v.map(EmittedValue::lo),
                 },
                 args.result_type,
             )?;
@@ -308,6 +326,7 @@ impl Emitter<'_> {
                     lod_words: lod_pair(true),
                     dref_w: dref_v.map(EmittedValue::hi),
                     off_const,
+                    min_lod_w: min_lod_v.map(EmittedValue::hi),
                 },
                 args.result_type,
             )?;
@@ -321,6 +340,7 @@ impl Emitter<'_> {
                     lod_words: lod_pair(false),
                     dref_w: dref_v.map(EmittedValue::lo),
                     off_const,
+                    min_lod_w: min_lod_v.map(EmittedValue::lo),
                 },
                 args.result_type,
             )?;

@@ -119,6 +119,12 @@ impl LoweringPlan {
         self.active_features
             .contains(LoweringFeatureFlags::STORAGE_IMAGE_MULTISAMPLE)
     }
+
+    #[must_use]
+    pub const fn use_min_lod(&self) -> bool {
+        self.active_features
+            .contains(LoweringFeatureFlags::SHADER_RESOURCE_MIN_LOD)
+    }
 }
 
 fn validate_required_target_features(
@@ -167,6 +173,16 @@ fn validate_required_target_features(
         return Err(ShaderError::EmissionFailed {
             stage,
             reason: EmissionErrorKind::UnsupportedSamplerHeapIndexing,
+        });
+    }
+    if usage
+        .feature_needs
+        .contains(LoweringFeatureFlags::SHADER_RESOURCE_MIN_LOD)
+        && !target.supports_shader_resource_min_lod()
+    {
+        return Err(ShaderError::EmissionFailed {
+            stage,
+            reason: EmissionErrorKind::UnsupportedMinLod,
         });
     }
     Ok(())

@@ -77,6 +77,7 @@ pub enum EmissionErrorKind {
     UnsupportedPrecision,
     UnsupportedStage,
     UnsupportedSamplerHeapIndexing,
+    UnsupportedMinLod,
     UnsupportedGlobalMemory,
     InvalidBindingIndex { binding_index: u32 },
     InvalidRootConstantBinding { parameter: u32, dword: u32 },
@@ -299,6 +300,12 @@ fn fmt_emission_error(
             write!(
                 f,
                 "failed to emit {stage} shader: target GPU lacks sampler heap indexing support"
+            )
+        }
+        EmissionErrorKind::UnsupportedMinLod => {
+            write!(
+                f,
+                "failed to emit {stage} shader: target GPU lacks shader resource min lod support"
             )
         }
         EmissionErrorKind::UnsupportedGlobalMemory => {

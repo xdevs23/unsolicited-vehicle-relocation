@@ -19,6 +19,7 @@ fn visit_image_sample(
     coords: ValueId,
     lod: ImageSampleLod,
     dref: Option<ValueId>,
+    min_lod: Option<ValueId>,
     visit: &mut impl FnMut(ValueId),
 ) {
     visit_sampler_ref(sampler, visit);
@@ -32,6 +33,7 @@ fn visit_image_sample(
         }
     }
     visit_opt(dref, visit);
+    visit_opt(min_lod, visit);
 }
 
 fn visit_image_gather(
@@ -90,8 +92,9 @@ fn visit_image_op_uses(op: &IrOp, visit: &mut impl FnMut(ValueId)) {
             coords,
             lod,
             dref,
+            min_lod,
             ..
-        } => visit_image_sample(*sampler, *coords, *lod, *dref, visit),
+        } => visit_image_sample(*sampler, *coords, *lod, *dref, *min_lod, visit),
         IrOp::ImageGather {
             sampler,
             coords,

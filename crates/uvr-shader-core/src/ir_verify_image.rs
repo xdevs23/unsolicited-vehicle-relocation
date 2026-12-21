@@ -3,7 +3,8 @@
 use std::collections::BTreeMap;
 
 use crate::ir::{
-    BlockId, ImageDim, ImageOffset, ImageSampleLod, IrInst, IrOp, SamplerRef, ValueId,
+    BlockId, ImageDim, ImageOffset, ImageSampleLod, IrInst, IrOp, IrType, SamplerRef, ScalarType,
+    ValueId,
 };
 use crate::ir_cfg::{is_float_scalar, is_int_scalar, type_lanes, type_scalar};
 use crate::ir_verify::DefSite;
@@ -97,6 +98,7 @@ fn verify_image_sample_and_gather(
             coords,
             lod,
             dref,
+            min_lod,
             ..
         } => {
             require_sampler_ref(defs, block, idx, *sampler)?;
@@ -113,6 +115,23 @@ fn verify_image_sample_and_gather(
             }
             if let Some(d) = *dref {
                 require_scalar_float(defs, block, idx, d)?;
+            }
+            if let Some(min_lod_id) = *min_lod {
+                let Some(def) = defs.get(&min_lod_id) else {
+                    return Err(IrVerifyError::UndefinedValue {
+                        block,
+                        value: min_lod_id,
+                    });
+                };
+                let expected = IrType::Scalar(ScalarType::F32);
+                if def.ty != expected {
+                    return Err(IrVerifyError::TypeMismatch {
+                        block,
+                        inst_index: idx,
+                        expected,
+                        actual: def.ty,
+                    });
+                }
             }
             Ok(())
         }

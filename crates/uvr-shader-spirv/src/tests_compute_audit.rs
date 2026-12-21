@@ -305,6 +305,7 @@ fn build_bias_sample_module(stage: ShaderStage) -> IrModule {
                         lod: ImageSampleLod::Bias(ValueId(0)),
                         dref: None,
                         const_offset: None,
+                        min_lod: None,
                     },
                 ),
                 void_op(IrOp::Return),
@@ -313,8 +314,7 @@ fn build_bias_sample_module(stage: ShaderStage) -> IrModule {
     }
 }
 
-#[test]
-fn emits_valid_spirv_for_dref_grad_const_offset_and_rejects_bias_in_compute() {
+fn build_dref_grad_compute_module() -> IrModule {
     let f32_t = IrType::Scalar(ScalarType::F32);
     let uv_t = IrType::Vector {
         lanes: 2,
@@ -324,7 +324,7 @@ fn emits_valid_spirv_for_dref_grad_const_offset_and_rejects_bias_in_compute() {
         lanes: 4,
         scalar: ScalarType::F32,
     };
-    let module = IrModule {
+    IrModule {
         stage: ShaderStage::Compute,
         hw_stage: ShaderStage::Compute,
         wave_size: WaveSize::Wave32,
@@ -358,6 +358,7 @@ fn emits_valid_spirv_for_dref_grad_const_offset_and_rejects_bias_in_compute() {
                         lod: ImageSampleLod::Explicit(ValueId(0)),
                         dref: Some(ValueId(0)),
                         const_offset: Some(ImageConstOffset::D2([1, -2])),
+                        min_lod: None,
                     },
                 ),
                 val(
@@ -374,6 +375,7 @@ fn emits_valid_spirv_for_dref_grad_const_offset_and_rejects_bias_in_compute() {
                         },
                         dref: None,
                         const_offset: Some(ImageConstOffset::D2([-1, 2])),
+                        min_lod: None,
                     },
                 ),
                 val(
@@ -392,7 +394,12 @@ fn emits_valid_spirv_for_dref_grad_const_offset_and_rejects_bias_in_compute() {
                 void_op(IrOp::Return),
             ],
         }],
-    };
+    }
+}
+
+#[test]
+fn emits_valid_spirv_for_dref_grad_const_offset_and_rejects_bias_in_compute() {
+    let module = build_dref_grad_compute_module();
     let Ok(bin) = emit_via_registry(&module, &target_wave32_max()) else {
         panic!("compute dref, grad, and dref gather must emit");
     };

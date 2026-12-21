@@ -44,6 +44,7 @@ fn remap_image_op_uses(op: &mut IrOp, map: &mut impl FnMut(ValueId) -> ValueId) 
             coords,
             lod,
             dref,
+            min_lod,
             ..
         } => {
             remap_sampler(sampler, map);
@@ -57,6 +58,7 @@ fn remap_image_op_uses(op: &mut IrOp, map: &mut impl FnMut(ValueId) -> ValueId) 
                 }
             }
             remap_opt(dref, map);
+            remap_opt(min_lod, map);
         }
         IrOp::ImageGather {
             sampler,

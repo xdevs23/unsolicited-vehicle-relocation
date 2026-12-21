@@ -7,15 +7,16 @@ use uvr_shader_core::{
 
 use crate::descriptor_flow::ResolvedBindings;
 use crate::descriptor_track::{
-    DescriptorFetchKind, record_descriptor_slots, smem_is_cache_op, smem_load_dwords,
-    smem_uses_buffer_descriptor,
+    DescriptorFetchKind, mubuf_is_cache_op, record_descriptor_slots, smem_is_cache_op,
+    smem_load_dwords, smem_uses_buffer_descriptor,
 };
 use crate::lift::LiftContext;
 use crate::lift_atomic::{is_buffer_atomic32_op, lift_mubuf_atomic};
 use crate::lift_dispatch::dispatch_bindings;
 use crate::lift_ds_sub_dword::{
-    SubDwordOp, SubDwordReadSpec, align_dword_and_bit_shift, classify_flat_sub_dword,
-    extract_and_write_sub_dword,
+    FLAT_OP_LOAD_SBYTE, FLAT_OP_LOAD_SHORT_D16_HI, FLAT_OP_LOAD_SSHORT, FLAT_OP_LOAD_UBYTE,
+    FLAT_OP_LOAD_UBYTE_D16, FLAT_OP_LOAD_USHORT, SubDwordOp, SubDwordReadSpec,
+    align_dword_and_bit_shift, classify_flat_sub_dword, extract_and_write_sub_dword,
 };
 use crate::lift_global::try_lift_smem_global_load;
 use crate::operand::{SMEM_SOFFSET_M0, SMEM_SOFFSET_NULL, ScalarDst, SrcOperand};
@@ -409,19 +410,25 @@ pub fn lift_mubuf(
     args: &BufferArgs,
     pc: usize,
 ) -> Result<(), ShaderError> {
-    if matches!(args.op, 0x71 | 0x72) {
+    if mubuf_is_cache_op(args.op) {
         return Ok(());
     }
     if is_buffer_atomic32_op(args.op) {
         return lift_mubuf_atomic(ctx, cur_block, args, pc);
     }
-    if matches!(args.op, 0x09 | 0x0B | 0x20..=0x25)
-        && let Some(SubDwordOp::Read(spec)) = classify_flat_sub_dword(args.op)
+    if matches!(
+        args.op,
+        FLAT_OP_LOAD_UBYTE
+            | FLAT_OP_LOAD_SBYTE
+            | FLAT_OP_LOAD_USHORT
+            | FLAT_OP_LOAD_SSHORT
+            | FLAT_OP_LOAD_UBYTE_D16..=FLAT_OP_LOAD_SHORT_D16_HI
+    ) && let Some(SubDwordOp::Read(spec)) = classify_flat_sub_dword(args.op)
     {
         return lift_mubuf_sub_dword_load(ctx, cur_block, args, spec, pc);
     }
     let (is_store, dwords) = match args.op {
-        0x00 | 0x08 | 0x0A | 0x0C => (false, 1u8),
+        0x00 | 0x0C => (false, 1u8),
         0x01 | 0x0D => (false, 2),
         0x02 | 0x0F => (false, 3),
         0x03 | 0x0E => (false, 4),

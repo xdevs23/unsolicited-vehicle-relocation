@@ -180,6 +180,27 @@ pub(crate) fn eval_binary(op: BinaryOp, scalar: ScalarType, lhs: u64, rhs: u64) 
     }
 }
 
+fn eval_float_cmp(predicate: ComparePredicate, ord: Option<std::cmp::Ordering>) -> bool {
+    match predicate {
+        ComparePredicate::OrderedEq => ord.is_some_and(std::cmp::Ordering::is_eq),
+        ComparePredicate::Lt | ComparePredicate::OrderedLt => {
+            ord.is_some_and(std::cmp::Ordering::is_lt)
+        }
+        ComparePredicate::Le | ComparePredicate::OrderedLe => {
+            ord.is_some_and(std::cmp::Ordering::is_le)
+        }
+        ComparePredicate::Gt | ComparePredicate::OrderedGt => {
+            ord.is_some_and(std::cmp::Ordering::is_gt)
+        }
+        ComparePredicate::Ge | ComparePredicate::OrderedGe => {
+            ord.is_some_and(std::cmp::Ordering::is_ge)
+        }
+        ComparePredicate::Ne | ComparePredicate::OrderedNe => ord.is_some_and(|o| !o.is_eq()),
+        ComparePredicate::UnorderedNe => ord.is_none_or(|o| !o.is_eq()),
+        other => panic!("unexpected float predicate {other:?}"),
+    }
+}
+
 pub(crate) fn eval_compare(
     predicate: ComparePredicate,
     scalar: ScalarType,
@@ -187,22 +208,17 @@ pub(crate) fn eval_compare(
     rhs: u64,
 ) -> u64 {
     let matches = match scalar {
+        ScalarType::F16 => {
+            let (a, b) = (f16_to_f32(as_u16(lhs)), f16_to_f32(as_u16(rhs)));
+            eval_float_cmp(predicate, a.partial_cmp(&b))
+        }
         ScalarType::F32 => {
             let (a, b) = (as_f32(lhs), as_f32(rhs));
-            match predicate {
-                ComparePredicate::OrderedEq => {
-                    a.partial_cmp(&b).is_some_and(std::cmp::Ordering::is_eq)
-                }
-                ComparePredicate::Lt | ComparePredicate::OrderedLt => a < b,
-                ComparePredicate::Le | ComparePredicate::OrderedLe => a <= b,
-                ComparePredicate::Gt | ComparePredicate::OrderedGt => a > b,
-                ComparePredicate::Ge | ComparePredicate::OrderedGe => a >= b,
-                ComparePredicate::Ne | ComparePredicate::OrderedNe => {
-                    a.partial_cmp(&b).is_some_and(|ord| !ord.is_eq())
-                }
-                ComparePredicate::UnorderedNe => a.partial_cmp(&b).is_none_or(|ord| !ord.is_eq()),
-                other => panic!("unexpected float predicate {other:?}"),
-            }
+            eval_float_cmp(predicate, a.partial_cmp(&b))
+        }
+        ScalarType::F64 => {
+            let (a, b) = (f64::from_bits(lhs), f64::from_bits(rhs));
+            eval_float_cmp(predicate, a.partial_cmp(&b))
         }
         ScalarType::U32 => {
             let (a, b) = (as_u32(lhs), as_u32(rhs));

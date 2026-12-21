@@ -58,6 +58,9 @@ fn emit_image_capabilities(builder: &mut Builder, module: &IrModule, plan: &Lowe
     if plan.usage.image_caps.image_query {
         builder.capability(Capability::ImageQuery);
     }
+    if plan.use_min_lod() {
+        builder.capability(Capability::MinLod);
+    }
     if plan.use_formatless_storage_image() {
         builder.capability(Capability::StorageImageReadWithoutFormat);
         builder.capability(Capability::StorageImageWriteWithoutFormat);

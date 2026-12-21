@@ -55,12 +55,14 @@ fn image_sample_dual(
     coords: ValueId,
     lod: ImageSampleLod,
     dref: Option<ValueId>,
+    min_lod: Option<ValueId>,
     dual: &BTreeSet<ValueId>,
 ) -> bool {
     sampler_is_dual(sampler, dual)
         || dual.contains(&coords)
         || lod_is_dual(lod, dual)
         || opt_is_dual(dref, dual)
+        || opt_is_dual(min_lod, dual)
 }
 
 fn image_op_produces_dual(op: &IrOp, dual: &BTreeSet<ValueId>) -> bool {
@@ -80,8 +82,9 @@ fn image_op_produces_dual(op: &IrOp, dual: &BTreeSet<ValueId>) -> bool {
             coords,
             lod,
             dref,
+            min_lod,
             ..
-        } => image_sample_dual(*sampler, *coords, *lod, *dref, dual),
+        } => image_sample_dual(*sampler, *coords, *lod, *dref, *min_lod, dual),
         IrOp::ImageGather {
             sampler,
             coords,

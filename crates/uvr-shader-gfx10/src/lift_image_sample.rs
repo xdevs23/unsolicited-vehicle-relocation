@@ -327,7 +327,7 @@ pub fn lift_mimg_sample_or_gather(
     let is_gather = args.op >= 0x40;
     let sub = args.op & 0x07;
     let gather_dim_ok = matches!(dim, ImageDim::D2 | ImageDim::D2Array | ImageDim::Cube);
-    if dim.is_msaa() || (is_gather && (matches!(sub, 2 | 3) || !gather_dim_ok)) {
+    if dim.is_msaa() || (is_gather && (matches!(sub, 1 | 2 | 3 | 5 | 6) || !gather_dim_ok)) {
         return Err(ShaderError::UnsupportedInstruction {
             opcode: u32::from(args.op),
             offset: pc,
@@ -383,6 +383,15 @@ pub fn lift_mimg_sample_or_gather(
         coord_end: coord_start.wrapping_add(coord_lanes),
     };
     let lod = resolve_sample_lod(ctx, *cur_block, args, &layout, pc)?;
+    let min_lod = matches!(sub, 1 | 3 | 6).then(|| {
+        read_vaddr_scalar(
+            ctx,
+            *cur_block,
+            args.vaddrs,
+            layout.coord_end,
+            ScalarType::F32,
+        )
+    });
     let dref_present = dref.is_some();
     dispatch_texture_and_sampler(
         ctx,
@@ -404,6 +413,7 @@ pub fn lift_mimg_sample_or_gather(
                     lod,
                     dref,
                     const_offset: sample_offset,
+                    min_lod,
                 },
             );
             Ok(())
@@ -434,13 +444,9 @@ pub fn lift_mimg_get_lod(
         dim.grad_lanes(),
         ScalarType::F32,
     );
-    let vec2_f32 = IrType::Vector {
-        lanes: 2,
-        scalar: ScalarType::F32,
-    };
     let f32_ty = IrType::Scalar(ScalarType::F32);
-    let vec4_f32 = IrType::Vector {
-        lanes: 4,
+    let vec_f32 = |lanes| IrType::Vector {
+        lanes,
         scalar: ScalarType::F32,
     };
     dispatch_texture_and_sampler(
@@ -452,7 +458,7 @@ pub fn lift_mimg_get_lod(
         |ctx, blk, texture_binding, sampler| {
             let lod_vec2 = ctx.ssa.emit(
                 blk,
-                vec2_f32,
+                vec_f32(2),
                 IrOp::ImageQueryLod {
                     texture_binding,
                     sampler,
@@ -479,7 +485,7 @@ pub fn lift_mimg_get_lod(
             let zero = ctx.ssa.emit_const(ScalarType::F32, 0);
             let vec4 = ctx.ssa.emit(
                 blk,
-                vec4_f32,
+                vec_f32(4),
                 IrOp::Construct {
                     elements: vec![lod_x, lod_y, zero, zero],
                 },

@@ -1,13 +1,14 @@
 // SPDX-License-Identifier: MIT
 
 use uvr_shader_core::{
-    BindingCount, DecodedContainer, IsaLifterSlot, RegisterContract, ResourceBinding, ResourceKind,
-    ShaderStage, SpirvEmitterSlot, UserSgprLayout, WaveSize,
+    BindingCount, DecodedContainer, EmissionErrorKind, IsaLifterSlot, LoweringFeatureFlags,
+    RegisterContract, ResourceBinding, ResourceKind, ShaderError, ShaderStage, SpirvEmitterSlot,
+    UserSgprLayout, WaveSize,
 };
 
 use crate::tests_spirv_support::{
-    SOP1_OP_MOV_B32, SOPP_OP_ENDPGM, default_target, mubuf_store_dword, sop1, sopp, validate_spirv,
-    vop1_mov_lit, words_to_bytes,
+    SOP1_OP_MOV_B32, SOPP_OP_ENDPGM, default_target, exp_mrt, mubuf_store_dword, sop1, sopp,
+    validate_spirv, vop1_mov_lit, words_to_bytes,
 };
 
 const DST_EXEC_LO: u8 = 126;
@@ -140,4 +141,82 @@ fn validates_all_sub_dword_ds_opcodes_in_wave32_and_wave64_spirv() {
     validate_compute_sub_dword(WaveSize::Wave64, [64, 1, 1], false, false);
     validate_compute_sub_dword(WaveSize::Wave64, [64, 1, 1], true, true);
     validate_compute_sub_dword(WaveSize::Wave64, [48, 1, 1], true, true);
+}
+
+fn mimg_op(op: u8, dmask: u8, dim: u8, vdata: u8, vaddr: u8, srsrc: u8, ssamp: u8) -> [u32; 2] {
+    let w0 = (0x3Cu32 << 26)
+        | (u32::from(op & 0x7F) << 18)
+        | (u32::from(dmask & 0xF) << 8)
+        | (u32::from(dim & 0x7) << 3)
+        | u32::from((op >> 7) & 1);
+    let w1 = (u32::from((ssamp / 4) & 0x1F) << 21)
+        | (u32::from((srsrc / 4) & 0x1F) << 16)
+        | (u32::from(vdata) << 8)
+        | u32::from(vaddr);
+    [w0, w1]
+}
+
+#[test]
+fn validates_clamped_mimg_samples_end_to_end_with_spirv_val() {
+    let mut words = Vec::new();
+    words.extend_from_slice(&vop1_mov_lit(0, 0x3F00_0000));
+    words.extend_from_slice(&vop1_mov_lit(1, 0x3E80_0000));
+    words.extend_from_slice(&vop1_mov_lit(2, 0x3E00_0000));
+    words.extend_from_slice(&vop1_mov_lit(3, 0x3D80_0000));
+    words.extend_from_slice(&vop1_mov_lit(4, 0x3F40_0000));
+    words.extend_from_slice(&vop1_mov_lit(5, 0x3F20_0000));
+    words.extend_from_slice(&vop1_mov_lit(6, 0x4000_0000));
+    words.extend_from_slice(&mimg_op(0x21, 0xF, 1, 8, 4, 0, 0));
+    words.extend_from_slice(&mimg_op(0x23, 0xF, 1, 12, 0, 0, 0));
+    words.extend_from_slice(&mimg_op(0x26, 0xF, 1, 16, 3, 0, 0));
+    words.extend_from_slice(&vop1_mov_lit(0, 0x0000_3E01));
+    words.extend_from_slice(&mimg_op(0x3B, 0x1, 1, 20, 0, 0, 0));
+    words.extend_from_slice(&exp_mrt(0, [8, 12, 16, 20], true));
+    words.push(sopp(SOPP_OP_ENDPGM, 0));
+
+    let store = uvr_shader_registry::build_store();
+    let Ok(lifter) = store.one::<IsaLifterSlot>() else {
+        panic!("lifter must be registered");
+    };
+    let Ok(emitter) = store.one::<SpirvEmitterSlot>() else {
+        panic!("emitter must be registered");
+    };
+    let container = DecodedContainer {
+        stage: ShaderStage::Fragment,
+        hw_stage: ShaderStage::Fragment,
+        bytecode: words_to_bytes(&words),
+        bindings: Vec::new(),
+        register_contract: RegisterContract {
+            user_sgpr_count: 16,
+            input_vgpr_count: 8,
+            wave_size: WaveSize::Wave32,
+            workgroup_size: [64, 1, 1],
+            workgroup_id_enables: [false; 3],
+            interpolants: Vec::new(),
+            vertex_inputs: Vec::new(),
+            fragment_attr_locations: Vec::new(),
+            mesh: None,
+        },
+        user_sgpr_layout: UserSgprLayout::default(),
+        content_digest: [0x67; 32],
+    };
+    let Ok(module) = lifter.lift(&container, None) else {
+        panic!("clamped MIMG fragment shader must lift");
+    };
+    let Ok(spv) = emitter.emit(&module, &default_target()) else {
+        panic!("clamped MIMG fragment shader must emit SPIR-V");
+    };
+    validate_spirv(&spv.words);
+
+    let mut no_min_lod = default_target();
+    no_min_lod
+        .features
+        .remove(LoweringFeatureFlags::SHADER_RESOURCE_MIN_LOD);
+    assert!(matches!(
+        emitter.emit(&module, &no_min_lod),
+        Err(ShaderError::EmissionFailed {
+            reason: EmissionErrorKind::UnsupportedMinLod,
+            ..
+        })
+    ));
 }

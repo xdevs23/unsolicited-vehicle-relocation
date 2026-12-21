@@ -19,6 +19,7 @@ fn map_image_sample(
     coords: &mut ValueId,
     lod: &mut ImageSampleLod,
     dref: &mut Option<ValueId>,
+    min_lod: &mut Option<ValueId>,
     map: &mut impl FnMut(&mut ValueId),
 ) {
     map_sampler_ref(sampler, map);
@@ -32,6 +33,7 @@ fn map_image_sample(
         }
     }
     map_opt_val(dref, map);
+    map_opt_val(min_lod, map);
 }
 
 fn map_image_gather(
@@ -94,8 +96,9 @@ fn map_image_op(op: &mut IrOp, map: &mut impl FnMut(&mut ValueId)) {
             coords,
             lod,
             dref,
+            min_lod,
             ..
-        } => map_image_sample(sampler, coords, lod, dref, map),
+        } => map_image_sample(sampler, coords, lod, dref, min_lod, map),
         IrOp::ImageGather {
             sampler,
             coords,

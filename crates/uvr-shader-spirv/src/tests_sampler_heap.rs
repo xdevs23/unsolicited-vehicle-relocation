@@ -108,6 +108,7 @@ fn sampler_heap_module(uniformity: IndexUniformity) -> IrModule {
                         lod: ImageSampleLod::Implicit,
                         dref: None,
                         const_offset: None,
+                        min_lod: None,
                     },
                 },
                 IrInst {

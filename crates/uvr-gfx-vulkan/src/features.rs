@@ -86,6 +86,7 @@ fn select_core_feature_mask(sup: SupportedFeatureMask, enable_v13: bool) -> Supp
         SupportedFeatureMask::MULTI_DRAW_INDIRECT,
         SupportedFeatureMask::DRAW_INDIRECT_COUNT,
         SupportedFeatureMask::DRAW_INDIRECT_FIRST_INSTANCE,
+        SupportedFeatureMask::SHADER_RESOURCE_MIN_LOD,
     ];
     for flag in unconditional {
         if sup.contains(flag) {
@@ -130,47 +131,39 @@ fn select_core_feature_mask(sup: SupportedFeatureMask, enable_v13: bool) -> Supp
 }
 
 fn enable_core_features(sup: SupportedFeatureMask, enable_v13: bool) -> EnabledCoreFeatures {
+    use SupportedFeatureMask as F;
     let enabled = select_core_feature_mask(sup, enable_v13);
 
     let core = vk::PhysicalDeviceFeatures::default()
-        .shader_int16(enabled.contains(SupportedFeatureMask::SHADER_INT16))
-        .shader_float64(enabled.contains(SupportedFeatureMask::SHADER_FLOAT64))
-        .shader_int64(enabled.contains(SupportedFeatureMask::SHADER_INT64))
-        .fill_mode_non_solid(enabled.contains(SupportedFeatureMask::FILL_MODE_NON_SOLID))
-        .dual_src_blend(enabled.contains(SupportedFeatureMask::DUAL_SRC_BLEND))
-        .independent_blend(enabled.contains(SupportedFeatureMask::INDEPENDENT_BLEND))
-        .depth_bias_clamp(enabled.contains(SupportedFeatureMask::DEPTH_BIAS_CLAMP))
-        .depth_clamp(enabled.contains(SupportedFeatureMask::DEPTH_CLAMP))
-        .depth_bounds(enabled.contains(SupportedFeatureMask::DEPTH_BOUNDS))
-        .logic_op(enabled.contains(SupportedFeatureMask::LOGIC_OP))
-        .sampler_anisotropy(enabled.contains(SupportedFeatureMask::SAMPLER_ANISOTROPY))
-        .robust_buffer_access(enabled.contains(SupportedFeatureMask::ROBUST_BUFFER_ACCESS))
-        .shader_image_gather_extended(
-            enabled.contains(SupportedFeatureMask::SHADER_IMAGE_GATHER_EXTENDED),
-        )
+        .shader_int16(enabled.contains(F::SHADER_INT16))
+        .shader_float64(enabled.contains(F::SHADER_FLOAT64))
+        .shader_int64(enabled.contains(F::SHADER_INT64))
+        .fill_mode_non_solid(enabled.contains(F::FILL_MODE_NON_SOLID))
+        .dual_src_blend(enabled.contains(F::DUAL_SRC_BLEND))
+        .independent_blend(enabled.contains(F::INDEPENDENT_BLEND))
+        .depth_bias_clamp(enabled.contains(F::DEPTH_BIAS_CLAMP))
+        .depth_clamp(enabled.contains(F::DEPTH_CLAMP))
+        .depth_bounds(enabled.contains(F::DEPTH_BOUNDS))
+        .logic_op(enabled.contains(F::LOGIC_OP))
+        .sampler_anisotropy(enabled.contains(F::SAMPLER_ANISOTROPY))
+        .robust_buffer_access(enabled.contains(F::ROBUST_BUFFER_ACCESS))
+        .shader_image_gather_extended(enabled.contains(F::SHADER_IMAGE_GATHER_EXTENDED))
         .shader_storage_image_read_without_format(
-            enabled.contains(SupportedFeatureMask::SHADER_STORAGE_IMAGE_READ_WITHOUT_FORMAT),
+            enabled.contains(F::SHADER_STORAGE_IMAGE_READ_WITHOUT_FORMAT),
         )
         .shader_storage_image_write_without_format(
-            enabled.contains(SupportedFeatureMask::SHADER_STORAGE_IMAGE_WRITE_WITHOUT_FORMAT),
+            enabled.contains(F::SHADER_STORAGE_IMAGE_WRITE_WITHOUT_FORMAT),
         )
-        .shader_storage_image_multisample(
-            enabled.contains(SupportedFeatureMask::SHADER_STORAGE_IMAGE_MULTISAMPLE),
-        )
-        .fragment_stores_and_atomics(
-            enabled.contains(SupportedFeatureMask::FRAGMENT_STORES_AND_ATOMICS),
-        )
-        .vertex_pipeline_stores_and_atomics(
-            enabled.contains(SupportedFeatureMask::VERTEX_PIPELINE_STORES_AND_ATOMICS),
-        )
+        .shader_storage_image_multisample(enabled.contains(F::SHADER_STORAGE_IMAGE_MULTISAMPLE))
+        .fragment_stores_and_atomics(enabled.contains(F::FRAGMENT_STORES_AND_ATOMICS))
+        .vertex_pipeline_stores_and_atomics(enabled.contains(F::VERTEX_PIPELINE_STORES_AND_ATOMICS))
         .shader_sampled_image_array_dynamic_indexing(
-            enabled.contains(SupportedFeatureMask::SHADER_SAMPLED_IMAGE_ARRAY_DYNAMIC_INDEXING),
+            enabled.contains(F::SHADER_SAMPLED_IMAGE_ARRAY_DYNAMIC_INDEXING),
         )
-        .multi_viewport(enabled.contains(SupportedFeatureMask::MULTI_VIEWPORT))
-        .multi_draw_indirect(enabled.contains(SupportedFeatureMask::MULTI_DRAW_INDIRECT))
-        .draw_indirect_first_instance(
-            enabled.contains(SupportedFeatureMask::DRAW_INDIRECT_FIRST_INSTANCE),
-        );
+        .multi_viewport(enabled.contains(F::MULTI_VIEWPORT))
+        .multi_draw_indirect(enabled.contains(F::MULTI_DRAW_INDIRECT))
+        .draw_indirect_first_instance(enabled.contains(F::DRAW_INDIRECT_FIRST_INSTANCE))
+        .shader_resource_min_lod(enabled.contains(F::SHADER_RESOURCE_MIN_LOD));
 
     let vk11 = vk::PhysicalDeviceVulkan11Features::default().storage_buffer16_bit_access(
         enabled.contains(SupportedFeatureMask::STORAGE_BUFFER_16BIT_ACCESS),

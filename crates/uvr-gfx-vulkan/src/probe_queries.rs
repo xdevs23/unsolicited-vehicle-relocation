@@ -181,96 +181,59 @@ pub fn query_supported_features(
 }
 
 fn collect_vk10_feature_mask(core: &vk::PhysicalDeviceFeatures) -> SupportedFeatureMask {
-    let mut mask = SupportedFeatureMask::empty();
+    use SupportedFeatureMask as F;
+    let mut mask = F::empty();
     let entries = [
+        (core.shader_int16, F::SHADER_INT16),
+        (core.shader_float64, F::SHADER_FLOAT64),
+        (core.shader_int64, F::SHADER_INT64),
+        (core.fill_mode_non_solid, F::FILL_MODE_NON_SOLID),
+        (core.dual_src_blend, F::DUAL_SRC_BLEND),
+        (core.independent_blend, F::INDEPENDENT_BLEND),
+        (core.depth_bias_clamp, F::DEPTH_BIAS_CLAMP),
+        (core.depth_clamp, F::DEPTH_CLAMP),
+        (core.depth_bounds, F::DEPTH_BOUNDS),
+        (core.logic_op, F::LOGIC_OP),
+        (core.sampler_anisotropy, F::SAMPLER_ANISOTROPY),
+        (core.robust_buffer_access, F::ROBUST_BUFFER_ACCESS),
         (
-            core.shader_int16 == vk::TRUE,
-            SupportedFeatureMask::SHADER_INT16,
+            core.shader_image_gather_extended,
+            F::SHADER_IMAGE_GATHER_EXTENDED,
         ),
         (
-            core.shader_float64 == vk::TRUE,
-            SupportedFeatureMask::SHADER_FLOAT64,
+            core.shader_storage_image_read_without_format,
+            F::SHADER_STORAGE_IMAGE_READ_WITHOUT_FORMAT,
         ),
         (
-            core.shader_int64 == vk::TRUE,
-            SupportedFeatureMask::SHADER_INT64,
+            core.shader_storage_image_write_without_format,
+            F::SHADER_STORAGE_IMAGE_WRITE_WITHOUT_FORMAT,
         ),
         (
-            core.fill_mode_non_solid == vk::TRUE,
-            SupportedFeatureMask::FILL_MODE_NON_SOLID,
+            core.shader_storage_image_multisample,
+            F::SHADER_STORAGE_IMAGE_MULTISAMPLE,
         ),
         (
-            core.dual_src_blend == vk::TRUE,
-            SupportedFeatureMask::DUAL_SRC_BLEND,
+            core.fragment_stores_and_atomics,
+            F::FRAGMENT_STORES_AND_ATOMICS,
         ),
         (
-            core.independent_blend == vk::TRUE,
-            SupportedFeatureMask::INDEPENDENT_BLEND,
+            core.vertex_pipeline_stores_and_atomics,
+            F::VERTEX_PIPELINE_STORES_AND_ATOMICS,
         ),
         (
-            core.depth_bias_clamp == vk::TRUE,
-            SupportedFeatureMask::DEPTH_BIAS_CLAMP,
+            core.shader_sampled_image_array_dynamic_indexing,
+            F::SHADER_SAMPLED_IMAGE_ARRAY_DYNAMIC_INDEXING,
         ),
+        (core.multi_viewport, F::MULTI_VIEWPORT),
+        (core.multi_draw_indirect, F::MULTI_DRAW_INDIRECT),
         (
-            core.depth_clamp == vk::TRUE,
-            SupportedFeatureMask::DEPTH_CLAMP,
+            core.draw_indirect_first_instance,
+            F::DRAW_INDIRECT_FIRST_INSTANCE,
         ),
-        (
-            core.depth_bounds == vk::TRUE,
-            SupportedFeatureMask::DEPTH_BOUNDS,
-        ),
-        (core.logic_op == vk::TRUE, SupportedFeatureMask::LOGIC_OP),
-        (
-            core.sampler_anisotropy == vk::TRUE,
-            SupportedFeatureMask::SAMPLER_ANISOTROPY,
-        ),
-        (
-            core.robust_buffer_access == vk::TRUE,
-            SupportedFeatureMask::ROBUST_BUFFER_ACCESS,
-        ),
-        (
-            core.shader_image_gather_extended == vk::TRUE,
-            SupportedFeatureMask::SHADER_IMAGE_GATHER_EXTENDED,
-        ),
-        (
-            core.shader_storage_image_read_without_format == vk::TRUE,
-            SupportedFeatureMask::SHADER_STORAGE_IMAGE_READ_WITHOUT_FORMAT,
-        ),
-        (
-            core.shader_storage_image_write_without_format == vk::TRUE,
-            SupportedFeatureMask::SHADER_STORAGE_IMAGE_WRITE_WITHOUT_FORMAT,
-        ),
-        (
-            core.shader_storage_image_multisample == vk::TRUE,
-            SupportedFeatureMask::SHADER_STORAGE_IMAGE_MULTISAMPLE,
-        ),
-        (
-            core.fragment_stores_and_atomics == vk::TRUE,
-            SupportedFeatureMask::FRAGMENT_STORES_AND_ATOMICS,
-        ),
-        (
-            core.vertex_pipeline_stores_and_atomics == vk::TRUE,
-            SupportedFeatureMask::VERTEX_PIPELINE_STORES_AND_ATOMICS,
-        ),
-        (
-            core.shader_sampled_image_array_dynamic_indexing == vk::TRUE,
-            SupportedFeatureMask::SHADER_SAMPLED_IMAGE_ARRAY_DYNAMIC_INDEXING,
-        ),
-        (
-            core.multi_viewport == vk::TRUE,
-            SupportedFeatureMask::MULTI_VIEWPORT,
-        ),
-        (
-            core.multi_draw_indirect == vk::TRUE,
-            SupportedFeatureMask::MULTI_DRAW_INDIRECT,
-        ),
-        (
-            core.draw_indirect_first_instance == vk::TRUE,
-            SupportedFeatureMask::DRAW_INDIRECT_FIRST_INSTANCE,
-        ),
+        (core.shader_resource_min_lod, F::SHADER_RESOURCE_MIN_LOD),
     ];
-    for (condition, flag) in entries {
-        if condition {
+    for (enabled, flag) in entries {
+        if enabled == vk::TRUE {
             mask.insert(flag);
         }
     }

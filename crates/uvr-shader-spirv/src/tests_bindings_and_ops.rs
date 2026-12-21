@@ -89,6 +89,7 @@ fn build_binding_zero_compute_module() -> IrModule {
                     lod: ImageSampleLod::Implicit,
                     dref: None,
                     const_offset: None,
+                    min_lod: None,
                 },
             ),
             val(

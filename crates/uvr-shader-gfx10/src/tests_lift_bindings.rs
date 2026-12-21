@@ -64,6 +64,7 @@ fn preserves_valid_explicit_bindings_verbatim() {
                     lod: ImageSampleLod::Implicit,
                     dref: None,
                     const_offset: None,
+                    min_lod: None,
                 },
             ),
             inst(None, IrType::Void, IrOp::Return),
@@ -123,6 +124,7 @@ fn synthesizes_four_set_layout_for_colliding_and_missing_sgpr_bindings() {
                     lod: ImageSampleLod::Implicit,
                     dref: None,
                     const_offset: None,
+                    min_lod: None,
                 },
             ),
             inst(
@@ -227,6 +229,7 @@ fn rejects_storage_texture_only_explicit_binding_for_image_sample_and_separates_
                     lod: ImageSampleLod::Implicit,
                     dref: None,
                     const_offset: None,
+                    min_lod: None,
                 },
             ),
             inst(

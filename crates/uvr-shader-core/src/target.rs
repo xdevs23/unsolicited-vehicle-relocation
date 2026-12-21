@@ -24,6 +24,7 @@ bitflags! {
         const DUAL_SRC_BLEND = 1 << 10;
         const GRAPHICS_PIPELINE_LIBRARY = 1 << 11;
         const GPL_FAST_LINKING = 1 << 12;
+        const SHADER_RESOURCE_MIN_LOD = 1 << 13;
     }
 }
 
@@ -81,6 +82,10 @@ impl LoweringTarget {
             (
                 GpuFeatureFlags::GPL_FAST_LINKING,
                 LoweringFeatureFlags::GPL_FAST_LINKING,
+            ),
+            (
+                GpuFeatureFlags::SHADER_RESOURCE_MIN_LOD,
+                LoweringFeatureFlags::SHADER_RESOURCE_MIN_LOD,
             ),
         ];
         for (gpu_flag, lowering_flag) in pairs {
@@ -184,6 +189,12 @@ impl LoweringTarget {
     pub const fn supports_gpl_fast_linking(&self) -> bool {
         self.features
             .contains(LoweringFeatureFlags::GPL_FAST_LINKING)
+    }
+
+    #[must_use]
+    pub const fn supports_shader_resource_min_lod(&self) -> bool {
+        self.features
+            .contains(LoweringFeatureFlags::SHADER_RESOURCE_MIN_LOD)
     }
 
     #[must_use]
@@ -358,5 +369,12 @@ pub(crate) mod tests {
             GLOBAL_VA_TABLE_DESCRIPTOR_SET + 1,
         ));
         assert!(enabled.supports_buffer_device_address());
+        assert!(!enabled.supports_shader_resource_min_lod());
+
+        let min_lod = LoweringTarget::from_gpu_capabilities(&make_caps(
+            GpuFeatureFlags::SHADER_RESOURCE_MIN_LOD,
+            32,
+        ));
+        assert!(min_lod.supports_shader_resource_min_lod());
     }
 }

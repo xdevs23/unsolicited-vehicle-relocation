@@ -303,10 +303,11 @@ bitflags! {
         const MULTI_DRAW_INDIRECT = 1 << 43;
         const DRAW_INDIRECT_COUNT = 1 << 44;
         const TASK_SHADERS = 1 << 45;
+        const SHADER_RESOURCE_MIN_LOD = 1 << 46;
     }
 }
 
-const GPU_FEATURE_LABELS: [(GpuFeatureFlags, &str); 46] = [
+const GPU_FEATURE_LABELS: [(GpuFeatureFlags, &str); 47] = [
     (GpuFeatureFlags::UNIFIED_MEMORY, "unified_memory"),
     (GpuFeatureFlags::DESCRIPTOR_INDEXING, "descriptor_indexing"),
     (GpuFeatureFlags::MESH_SHADERS, "mesh_shaders"),
@@ -398,6 +399,10 @@ const GPU_FEATURE_LABELS: [(GpuFeatureFlags, &str); 46] = [
     (GpuFeatureFlags::MULTI_DRAW_INDIRECT, "multi_draw_indirect"),
     (GpuFeatureFlags::DRAW_INDIRECT_COUNT, "draw_indirect_count"),
     (GpuFeatureFlags::TASK_SHADERS, "task_shaders"),
+    (
+        GpuFeatureFlags::SHADER_RESOURCE_MIN_LOD,
+        "shader_resource_min_lod",
+    ),
 ];
 
 impl fmt::Display for GpuFeatureFlags {
