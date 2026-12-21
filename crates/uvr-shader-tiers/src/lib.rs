@@ -1,9 +1,12 @@
 // SPDX-License-Identifier: MIT
 #![forbid(unsafe_code)]
 
+mod bin_io;
 mod cache;
 mod cache_actor;
+mod cache_actor_state;
 mod cache_types;
+mod codec;
 mod compile;
 mod disk_cache;
 mod gpl_build;
@@ -11,8 +14,12 @@ mod gpl_link;
 mod headroom;
 mod inline_samplers;
 mod keys;
+mod observed_cache;
 mod resolver;
 mod snapshot_worker;
+mod stage_cache;
+mod stage_codec;
+mod stage_slots;
 mod worker;
 
 #[cfg(test)]
@@ -40,6 +47,8 @@ mod tests_mock;
 #[cfg(test)]
 mod tests_mock_actor;
 #[cfg(test)]
+mod tests_observed_cache;
+#[cfg(test)]
 mod tests_sampler_heap;
 #[cfg(test)]
 mod tests_slot_count;
@@ -52,17 +61,39 @@ mod tests_vertex_inputs;
 
 use std::sync::Arc;
 
-use uvr_gfx_core::PipelineResolverFactory;
+use uvr_gfx_core::{
+    GfxError, GraphicsDevice, PipelineResolver, PipelineResolverConfig, PipelineResolverFactory,
+};
 use uvr_registry_core::LayerStore;
 use uvr_shader_core::{PipelineCompiler, PipelineCompilerSlot, ShaderStageTools};
 
-use crate::resolver::Tier1ResolverFactory;
+use crate::resolver::Tier1PipelineResolver;
+
+struct Tier1ResolverFactory {
+    tools: Arc<ShaderStageTools>,
+}
+
+impl PipelineResolverFactory for Tier1ResolverFactory {
+    fn create_resolver(
+        &self,
+        device: Arc<dyn GraphicsDevice>,
+        config: &PipelineResolverConfig,
+    ) -> Result<Arc<dyn PipelineResolver>, GfxError> {
+        Ok(Arc::new(Tier1PipelineResolver::new(
+            device,
+            Arc::clone(&self.tools),
+            config,
+        )?))
+    }
+}
 
 struct Tier1PipelineCompiler;
 
 impl PipelineCompiler for Tier1PipelineCompiler {
     fn build_resolver_factory(&self, tools: ShaderStageTools) -> Arc<dyn PipelineResolverFactory> {
-        Arc::new(Tier1ResolverFactory::new(tools))
+        Arc::new(Tier1ResolverFactory {
+            tools: Arc::new(tools),
+        })
     }
 }
 

@@ -1,28 +1,32 @@
 // SPDX-License-Identifier: MIT
 
-use std::collections::BTreeMap;
+use std::path::Path;
 
 use uvr_gfx_core::{
-    BUFFER_STRIDE_TABLE_BINDING, BUFFER_STRIDE_TABLE_DESCRIPTOR_SET, CompiledShaderStage,
-    ContentDigest, DescriptorBindingKind, DescriptorBindingShape, DrawVariantKey,
-    GLOBAL_VA_TABLE_BINDING, GLOBAL_VA_TABLE_DESCRIPTOR_SET, GfxError, GpuFeatureFlags,
-    GraphicsDevice, InlineSamplerBinding, PipelineErrorKind, PipelineHandle, PipelineLayoutDesc,
+    CompiledShaderStage, ContentDigest, DrawVariantKey, GfxError, GpuFeatureFlags, GraphicsDevice,
+    InlineSamplerBinding, PipelineErrorKind, PipelineHandle, PipelineLayoutDesc,
     PipelineLayoutHandle, PipelineStateDescriptor, PipelineTier, RootArgumentLayout, ShaderStage,
-    StageBytecodeRef, decode_resource_binding,
+    StageBytecodeRef,
 };
-use uvr_shader_core::{
-    IrModule, LoweringTarget, ResourceKind, ShaderStageTools, VertexInputSemantic,
-};
+use uvr_shader_core::{IrModule, LoweringTarget, ShaderStageTools, VertexInputSemantic};
 
 use crate::cache::{PipelineMetadata, Tier2BuildTemplate};
 use crate::cache_actor::{CacheStore, map_actor_ask_error};
 use crate::compile::{
     CompiledStageEntry, LiftedStageEntry, build_pipeline_layout_desc, emit_stage, lift_stage,
-    resolve_vertex_inputs, validate_graphics_stages,
+    validate_graphics_stages,
 };
 use crate::gpl_link::{GplLinkRequest, link_gpl_graphics};
 use crate::inline_samplers::assign_pipeline_inline_samplers;
 use crate::keys::{emitted_stage_cache_key, layout_cache_key, stage_cache_key};
+use crate::stage_cache::{
+    PersistedCompiledVariant, STAGE_COMPILER_VERSION, StageArtifact, StageArtifactKey,
+    load_stage_artifact,
+};
+use crate::stage_slots::{
+    CompiledStageList, apply_vertex_input_semantics, layout_uses_buffer_stride_table,
+    layout_uses_global_va_table, layout_uses_sampler_heap, stage_slot_counts,
+};
 
 pub struct BuiltPipeline {
     pub handle: PipelineHandle,
@@ -32,136 +36,15 @@ pub struct BuiltPipeline {
     pub metadata: PipelineMetadata,
 }
 
-fn layout_uses_sampler_heap(layout: &PipelineLayoutDesc) -> bool {
-    layout.bindings.iter().any(|b| {
-        matches!(
-            b.shape,
-            DescriptorBindingShape::VariableUpdateAfterBind { .. }
-        )
-    })
-}
-
-fn layout_uses_global_va_table(layout: &PipelineLayoutDesc) -> bool {
-    layout.bindings.iter().any(|b| {
-        b.set == GLOBAL_VA_TABLE_DESCRIPTOR_SET
-            && b.binding == GLOBAL_VA_TABLE_BINDING
-            && b.kind == DescriptorBindingKind::StorageBuffer
-    })
-}
-
-fn layout_uses_buffer_stride_table(layout: &PipelineLayoutDesc) -> bool {
-    layout.bindings.iter().any(|b| {
-        b.set == BUFFER_STRIDE_TABLE_DESCRIPTOR_SET
-            && b.binding == BUFFER_STRIDE_TABLE_BINDING
-            && b.kind == DescriptorBindingKind::StorageBuffer
-    })
-}
-
-struct StageSlotSummary {
-    descriptor_slot_count: u32,
-    sampler_slot_count: u32,
-    table_slot_limits: Vec<(u32, u32)>,
-    sampler_table_slot_limits: Vec<(u32, u32)>,
-}
-
-fn stage_slot_counts(
-    entries: &[&CompiledStageEntry],
-    root_layout: Option<&RootArgumentLayout>,
-) -> StageSlotSummary {
-    let mut descriptor_slot_count = 0u32;
-    let mut sampler_slot_count = 0u32;
-    let mut table_limits: BTreeMap<u32, u32> = BTreeMap::new();
-    let mut sampler_table_limits: BTreeMap<u32, u32> = BTreeMap::new();
-
-    for entry in entries {
-        for b in &entry.bindings {
-            let next = b.binding.saturating_add(1);
-            match b.kind {
-                ResourceKind::RootConstants { .. }
-                | ResourceKind::SamplerHeap
-                | ResourceKind::GlobalVaTable
-                | ResourceKind::BufferStrideTable => {}
-                ResourceKind::InlineSampler(_) => {
-                    if root_layout.is_none() {
-                        sampler_slot_count = sampler_slot_count.max(next);
-                    }
-                }
-                ResourceKind::Sampler => {
-                    if b.set == 2 {
-                        if let Some(layout) = root_layout {
-                            if b.binding < layout.static_sampler_slot_end() {
-                                sampler_slot_count = sampler_slot_count.max(next);
-                            } else if let Some((param, slot)) =
-                                layout.decode_sampler_binding(b.binding)
-                            {
-                                let cur = sampler_table_limits.entry(param).or_insert(0);
-                                *cur = (*cur).max(slot.saturating_add(1));
-                            }
-                        } else {
-                            sampler_slot_count = sampler_slot_count.max(next);
-                            if let Some((param, slot)) = decode_resource_binding(b.binding) {
-                                let cur = sampler_table_limits.entry(param).or_insert(0);
-                                *cur = (*cur).max(slot.saturating_add(1));
-                            }
-                        }
-                    } else if root_layout.is_none() {
-                        sampler_slot_count = sampler_slot_count.max(next);
-                    }
-                }
-                ResourceKind::UniformBuffer
-                | ResourceKind::StorageBuffer
-                | ResourceKind::SampledTexture
-                | ResourceKind::StorageTexture => {
-                    if let Some((param, slot)) = decode_resource_binding(b.binding) {
-                        descriptor_slot_count = descriptor_slot_count.max(next);
-                        if matches!(b.set, 0 | 1 | 3) {
-                            let cur = table_limits.entry(param).or_insert(0);
-                            *cur = (*cur).max(slot.saturating_add(1));
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    StageSlotSummary {
-        descriptor_slot_count,
-        sampler_slot_count,
-        table_slot_limits: table_limits.into_iter().collect(),
-        sampler_table_slot_limits: sampler_table_limits.into_iter().collect(),
-    }
-}
-
 pub struct PipelineBuilder<'a> {
     pub device: &'a dyn GraphicsDevice,
     pub tools: &'a ShaderStageTools,
     pub target: &'a LoweringTarget,
+    pub target_fingerprint: ContentDigest,
+    pub cache_dir: Option<&'a Path>,
     pub gpl_active: bool,
     pub capture_tier2_template: bool,
     pub cache: &'a CacheStore,
-}
-
-type CompiledStageList = Vec<(ShaderStage, ContentDigest, CompiledStageEntry)>;
-
-fn apply_vertex_input_semantics(
-    desc: &PipelineStateDescriptor,
-    variant: &DrawVariantKey,
-    compiled_entries: &CompiledStageList,
-) -> (Option<PipelineStateDescriptor>, Option<DrawVariantKey>) {
-    let vs_inputs = compiled_entries
-        .iter()
-        .find(|(st, _, _)| *st == ShaderStage::Vertex)
-        .map_or(&[][..], |(_, _, entry)| entry.vertex_inputs.as_slice());
-    if vs_inputs.is_empty() || desc.input_elements.is_empty() {
-        return (None, None);
-    }
-    let (input_elements, vertex_strides) =
-        resolve_vertex_inputs(&desc.input_elements, &variant.vertex_strides, vs_inputs);
-    let mut next_desc = desc.clone();
-    next_desc.input_elements = input_elements;
-    let mut next_variant = variant.clone();
-    next_variant.vertex_strides = vertex_strides;
-    (Some(next_desc), Some(next_variant))
 }
 
 impl PipelineBuilder<'_> {
@@ -191,6 +74,78 @@ impl PipelineBuilder<'_> {
             .map_err(|err| map_actor_ask_error("cache", err))
     }
 
+    fn load_disk_compiled_stage(
+        &self,
+        stage_digest: ContentDigest,
+        emitted_key: ContentDigest,
+    ) -> Result<Option<CompiledStageEntry>, GfxError> {
+        let Some(cache_dir) = self.cache_dir else {
+            return Ok(None);
+        };
+        let identity = self.device.capabilities().pipeline_cache_id;
+        let key = StageArtifactKey {
+            stage_digest,
+            target_fingerprint: self.target_fingerprint,
+            compiler_version: STAGE_COMPILER_VERSION,
+        };
+        let Some(artifact) = load_stage_artifact(cache_dir, &identity, key) else {
+            return Ok(None);
+        };
+        let mut matched = None;
+        for variant in artifact.compiled_variants {
+            let stored = self
+                .cache
+                .insert_compiled_stage(variant.emitted_key, variant.entry)
+                .map_err(|err| map_actor_ask_error("cache", err))?;
+            if variant.emitted_key == emitted_key {
+                matched = Some(stored);
+            }
+        }
+        Ok(matched)
+    }
+
+    fn try_cached_stages_without_lift(
+        &self,
+        stages: &[StageBytecodeRef<'_>],
+        root_layout: Option<&RootArgumentLayout>,
+        dual_src_blend: bool,
+    ) -> Result<Option<CompiledStageList>, GfxError> {
+        if self.cache_dir.is_none() {
+            return Ok(None);
+        }
+        let mut out = Vec::with_capacity(stages.len());
+        for &stage_ref in stages {
+            let stage_dual_src = stage_ref.stage == ShaderStage::Fragment && dual_src_blend;
+            let key = emitted_stage_cache_key(
+                stage_ref.stage,
+                stage_ref.digest,
+                root_layout,
+                &[],
+                stage_dual_src,
+            )?;
+            let found = match self
+                .cache
+                .get_compiled_stage(key)
+                .map_err(|err| map_actor_ask_error("cache", err))?
+            {
+                Some(entry) => Some(entry),
+                None => self.load_disk_compiled_stage(stage_ref.digest, key)?,
+            };
+            let Some(entry) = found else {
+                return Ok(None);
+            };
+            if entry
+                .bindings
+                .iter()
+                .any(|b| b.kind.inline_sampler().is_some())
+            {
+                return Ok(None);
+            }
+            out.push((stage_ref.stage, key, entry));
+        }
+        Ok(Some(out))
+    }
+
     fn get_or_emit_stage(
         &self,
         stage_ref: StageBytecodeRef<'_>,
@@ -215,12 +170,28 @@ impl PipelineBuilder<'_> {
         {
             return Ok((key, existing));
         }
+        if let Some(from_disk) = self.load_disk_compiled_stage(stage_ref.digest, key)? {
+            return Ok((key, from_disk));
+        }
         let target = self.target.with_dual_src_blend(stage_dual_src);
         let compiled = emit_stage(self.tools, &target, stage_ref, module, vertex_inputs)?;
         let stored = self
             .cache
             .insert_compiled_stage(key, compiled)
             .map_err(|err| map_actor_ask_error("cache", err))?;
+        if self.cache_dir.is_some() {
+            self.cache.record_stage_artifact(&StageArtifact {
+                stage: stage_ref.stage,
+                stage_digest: stage_ref.digest,
+                target_fingerprint: self.target_fingerprint,
+                compiler_version: STAGE_COMPILER_VERSION,
+                raw_bytecode: stage_ref.bytes.to_vec(),
+                compiled_variants: vec![PersistedCompiledVariant {
+                    emitted_key: key,
+                    entry: stored.clone(),
+                }],
+            });
+        }
         Ok((key, stored))
     }
 
@@ -263,6 +234,11 @@ impl PipelineBuilder<'_> {
         root_layout: Option<&RootArgumentLayout>,
         dual_src_blend: bool,
     ) -> Result<(CompiledStageList, Vec<InlineSamplerBinding>), GfxError> {
+        if let Some(cached) =
+            self.try_cached_stages_without_lift(stages, root_layout, dual_src_blend)?
+        {
+            return Ok((cached, Vec::new()));
+        }
         let mut lifted_modules = Vec::with_capacity(stages.len());
         let mut lifted_vertex_inputs = Vec::with_capacity(stages.len());
         for &stage_ref in stages {
@@ -423,22 +399,21 @@ impl PipelineBuilder<'_> {
             }
         }
         let root_layout = desc.root_argument_layout.as_ref();
-        let lifted = self.get_or_lift_stage(stage, root_layout)?;
-        let mut modules = [lifted.module];
-        let assigned_inline = assign_pipeline_inline_samplers(&mut modules)?;
-        let (_, compiled) = self.get_or_emit_stage(
-            stage,
-            root_layout,
-            &assigned_inline.stage_remaps[0],
-            &modules[0],
-            lifted.vertex_inputs,
-            false,
-        )?;
+        let (compiled_entries, inline_samplers) =
+            self.compile_pipeline_stages(&[stage], root_layout, false)?;
+        let (_, _, compiled) =
+            compiled_entries
+                .into_iter()
+                .next()
+                .ok_or(GfxError::PipelineFailed {
+                    reason: PipelineErrorKind::MissingRequiredStage {
+                        stage: ShaderStage::Compute,
+                    },
+                })?;
         let layout_desc = build_pipeline_layout_desc(&[&compiled], self.supports_mesh_shaders())?;
         let uses_sampler_heap = layout_uses_sampler_heap(&layout_desc);
         let uses_global_va_table = layout_uses_global_va_table(&layout_desc);
         let uses_buffer_stride_table = layout_uses_buffer_stride_table(&layout_desc);
-        let inline_samplers = assigned_inline.bindings;
         let slots = stage_slot_counts(&[&compiled], root_layout);
         let (_, layout_handle) = self.get_or_create_layout(&layout_desc)?;
         let created = self

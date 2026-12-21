@@ -12,16 +12,18 @@ use uvr_gfx_core::{
     ContentDigest, GfxError, GraphicsDevice, PipelineCacheIdentity, PipelineErrorKind,
 };
 
+use crate::observed_cache::{ObservedPipelineMap, load_observed_manifest};
+
 const VKCACHE_MAGIC: [u8; 4] = *b"UVRC";
 const VKCACHE_VERSION: u32 = 1;
 const WINNERS_MAGIC: [u8; 4] = *b"UVR2";
 const WINNERS_VERSION: u32 = 1;
-const DIGEST_LEN: usize = blake3::OUT_LEN;
+pub(crate) const DIGEST_LEN: usize = blake3::OUT_LEN;
 const ENTRY_LEN: usize = DIGEST_LEN + size_of::<u8>() + size_of::<u64>();
 
 static TEMP_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
 
-fn cache_serialization_err() -> GfxError {
+pub(crate) fn cache_serialization_err() -> GfxError {
     GfxError::PipelineFailed {
         reason: PipelineErrorKind::CacheSerializationFailed,
     }
@@ -88,6 +90,8 @@ pub struct WinnerRecord {
 pub struct CachePaths {
     pub vkcache: PathBuf,
     pub winners: PathBuf,
+    pub observed: PathBuf,
+    pub stages_dir: PathBuf,
 }
 
 #[must_use]
@@ -105,6 +109,8 @@ pub fn cache_paths_for(cache_dir: &Path, identity: &PipelineCacheIdentity) -> Ca
     CachePaths {
         vkcache: cache_dir.join(format!("{stem}.vkcache")),
         winners: cache_dir.join(format!("{stem}.winners")),
+        observed: cache_dir.join(format!("{stem}.observed")),
+        stages_dir: cache_dir.join(format!("{stem}.stages")),
     }
 }
 
@@ -118,7 +124,7 @@ fn read_u64_le(slice: &[u8]) -> Option<u64> {
     Some(u64::from_le_bytes(arr))
 }
 
-fn write_envelope_prefix(
+pub(crate) fn write_envelope_prefix(
     buf: &mut Vec<u8>,
     magic: [u8; 4],
     version: u32,
@@ -134,7 +140,7 @@ fn write_envelope_prefix(
     buf.extend_from_slice(&count_or_len.to_le_bytes());
 }
 
-fn decode_envelope<'a>(
+pub(crate) fn decode_envelope<'a>(
     expected_magic: [u8; 4],
     expected_version: u32,
     expected_identity: &PipelineCacheIdentity,
@@ -305,7 +311,7 @@ fn cleanup_stale_temp_files(cache_dir: &Path) {
     }
 }
 
-fn write_file_atomic(target: &Path, data: &[u8]) -> io::Result<()> {
+pub(crate) fn write_file_atomic(target: &Path, data: &[u8]) -> io::Result<()> {
     let Some(parent) = target.parent() else {
         return Err(io::Error::new(
             ErrorKind::InvalidInput,
@@ -371,12 +377,14 @@ pub struct StartupCacheData {
     pub loaded_vkcache_bytes: u64,
     pub loaded_vkcache_digest: Option<[u8; DIGEST_LEN]>,
     pub warm_winners: BTreeMap<ContentDigest, WinnerRecord>,
+    pub observed_pipelines: ObservedPipelineMap,
 }
 
 pub fn load_startup_cache(cache_dir: &Path, device: &dyn GraphicsDevice) -> StartupCacheData {
     cleanup_stale_temp_files(cache_dir);
     let identity = device.capabilities().pipeline_cache_id;
     let paths = cache_paths_for(cache_dir, &identity);
+    cleanup_stale_temp_files(&paths.stages_dir);
 
     let (loaded_vkcache_bytes, loaded_vkcache_digest) = match fs::read(&paths.vkcache) {
         Ok(raw) => match decode_vkcache(&identity, &raw) {
@@ -433,10 +441,13 @@ pub fn load_startup_cache(cache_dir: &Path, device: &dyn GraphicsDevice) -> Star
         }
     };
 
+    let observed_pipelines = load_observed_manifest(cache_dir, &identity);
+
     StartupCacheData {
         loaded_vkcache_bytes,
         loaded_vkcache_digest,
         warm_winners,
+        observed_pipelines,
     }
 }
 

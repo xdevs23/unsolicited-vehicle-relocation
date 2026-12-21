@@ -1,27 +1,30 @@
 // SPDX-License-Identifier: MIT
 
 use std::collections::HashSet;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use uvr_actor::Latest;
 use uvr_gfx_core::{
     ContentDigest, DrawVariantKey, FrameOptimizationReport, FramePaceSample, GfxError,
     GpuFeatureFlags, GraphicsDevice, InlineSamplerBinding, PipelineCacheStats, PipelineHandle,
-    PipelineResolver, PipelineResolverConfig, PipelineResolverFactory, PipelineStateDescriptor,
-    ResolvedPipeline, StageBytecodeRef, SubmissionTicket,
+    PipelineResolver, PipelineResolverConfig, PipelineStateDescriptor, ResolvedPipeline,
+    StageBytecodeRef, SubmissionTicket,
 };
 use uvr_shader_core::{LoweringTarget, ShaderStageTools};
 
+use crate::bin_io::lowering_target_fingerprint;
 use crate::cache::{
     CacheInsertOutcome, PipelineCacheKind, PipelineMetadata, ReadyPipelineInsert, ResolverCache,
     destroy_teardown_handles,
 };
 use crate::cache_actor::CacheStore;
-use crate::cache_types::{map_actor_ask_error, map_actor_spawn_error};
+use crate::cache_types::{ObservedPipelineInput, map_actor_ask_error, map_actor_spawn_error};
 use crate::disk_cache::{StartupCacheData, digest_winners, load_startup_cache};
 use crate::gpl_build::{BuiltPipeline, PipelineBuilder};
 use crate::headroom::{HeadroomMonitor, read_cpu_ticks};
 use crate::keys::{compute_pipeline_key, graphics_pipeline_key};
+use crate::observed_cache::digest_observed_manifest;
 use crate::snapshot_worker::{
     CacheSnapshotContext, CacheSnapshotWorker, PersistedCacheState, SnapshotWorkerError,
 };
@@ -34,37 +37,12 @@ fn map_snapshot_error(err: SnapshotWorkerError) -> GfxError {
     }
 }
 
-pub struct Tier1ResolverFactory {
-    tools: Arc<ShaderStageTools>,
-}
-
-impl Tier1ResolverFactory {
-    #[must_use]
-    pub fn new(tools: ShaderStageTools) -> Self {
-        Self {
-            tools: Arc::new(tools),
-        }
-    }
-}
-
-impl PipelineResolverFactory for Tier1ResolverFactory {
-    fn create_resolver(
-        &self,
-        device: Arc<dyn GraphicsDevice>,
-        config: &PipelineResolverConfig,
-    ) -> Result<Arc<dyn PipelineResolver>, GfxError> {
-        Ok(Arc::new(Tier1PipelineResolver::new(
-            device,
-            Arc::clone(&self.tools),
-            config,
-        )?))
-    }
-}
-
 pub struct Tier1PipelineResolver {
     device: Arc<dyn GraphicsDevice>,
     tools: Arc<ShaderStageTools>,
     target: LoweringTarget,
+    target_fingerprint: ContentDigest,
+    cache_dir: Option<PathBuf>,
     gpl_active: bool,
     headroom: HeadroomMonitor,
     worker: Option<Tier2Worker>,
@@ -80,6 +58,7 @@ impl Tier1PipelineResolver {
     ) -> Result<Self, GfxError> {
         let caps = device.capabilities();
         let target = LoweringTarget::from_gpu_capabilities(caps);
+        let target_fingerprint = lowering_target_fingerprint(&target);
         let gpl_active = caps.features.contains(
             GpuFeatureFlags::GRAPHICS_PIPELINE_LIBRARY | GpuFeatureFlags::GPL_FAST_LINKING,
         );
@@ -92,6 +71,7 @@ impl Tier1PipelineResolver {
         let persist_state = PersistedCacheState::new(
             startup.loaded_vkcache_digest,
             digest_winners(&startup.warm_winners),
+            digest_observed_manifest(&startup.observed_pipelines),
         );
         let disk_cache_saved_bytes = Latest::new(0);
         let cache = CacheStore::spawn(
@@ -109,13 +89,16 @@ impl Tier1PipelineResolver {
         };
         let snapshot_worker = match &config.cache_dir {
             Some(cache_dir) => Some(
-                CacheSnapshotWorker::spawn(CacheSnapshotContext::new(
-                    Arc::clone(&device),
-                    cache_dir.clone(),
+                CacheSnapshotWorker::spawn(CacheSnapshotContext {
+                    device: Arc::clone(&device),
+                    cache_dir: cache_dir.clone(),
+                    target_fingerprint,
                     persist_state,
-                    cache.winners_reader(),
-                    disk_cache_saved_bytes,
-                ))
+                    winners: cache.winners_reader(),
+                    observed: cache.observed_reader(),
+                    pending_stages: cache.pending_stages_cell(),
+                    saved_bytes: disk_cache_saved_bytes,
+                })
                 .map_err(|err| map_actor_spawn_error("snapshot worker", &err))?,
             ),
             None => None,
@@ -124,6 +107,8 @@ impl Tier1PipelineResolver {
             device,
             tools,
             target,
+            target_fingerprint,
+            cache_dir: config.cache_dir.clone(),
             gpl_active,
             headroom: HeadroomMonitor::new(),
             worker,
@@ -145,6 +130,8 @@ impl Tier1PipelineResolver {
             device: self.device.as_ref(),
             tools: self.tools.as_ref(),
             target: &self.target,
+            target_fingerprint: self.target_fingerprint,
+            cache_dir: self.cache_dir.as_deref(),
             gpl_active: self.gpl_active,
             capture_tier2_template: self.worker.is_some(),
             cache: &self.cache,
@@ -258,6 +245,7 @@ impl Tier1PipelineResolver {
         &self,
         kind: PipelineCacheKind,
         pipe_key: ContentDigest,
+        observed: Option<ObservedPipelineInput>,
         build: F,
     ) -> Result<ResolvedPipeline, GfxError>
     where
@@ -286,6 +274,7 @@ impl Tier1PipelineResolver {
                         driver_cache_hit: pipeline.driver_cache_hit,
                         tier2_template: pipeline.tier2_template,
                         metadata: pipeline.metadata,
+                        observed,
                     },
                 ) {
                     Ok(outcome) => outcome,
@@ -343,7 +332,12 @@ impl PipelineResolver for Tier1PipelineResolver {
         stages: &[StageBytecodeRef<'_>],
     ) -> Result<ResolvedPipeline, GfxError> {
         let pipe_key = graphics_pipeline_key(desc, variant)?;
-        self.resolve_or_cache(PipelineCacheKind::Graphics, pipe_key, || {
+        let observed = self.cache_dir.is_some().then(|| ObservedPipelineInput {
+            desc: desc.clone(),
+            variant: Some(variant.clone()),
+            stage_digests: stages.iter().map(|s| (s.stage, s.digest)).collect(),
+        });
+        self.resolve_or_cache(PipelineCacheKind::Graphics, pipe_key, observed, || {
             self.builder()
                 .build_graphics_pipeline(desc, variant, stages)
         })
@@ -355,7 +349,12 @@ impl PipelineResolver for Tier1PipelineResolver {
         stage: StageBytecodeRef<'_>,
     ) -> Result<ResolvedPipeline, GfxError> {
         let pipe_key = compute_pipeline_key(desc, stage.digest);
-        self.resolve_or_cache(PipelineCacheKind::Compute, pipe_key, || {
+        let observed = self.cache_dir.is_some().then(|| ObservedPipelineInput {
+            desc: desc.clone(),
+            variant: None,
+            stage_digests: vec![(stage.stage, stage.digest)],
+        });
+        self.resolve_or_cache(PipelineCacheKind::Compute, pipe_key, observed, || {
             self.builder().build_compute_pipeline(desc, stage)
         })
     }

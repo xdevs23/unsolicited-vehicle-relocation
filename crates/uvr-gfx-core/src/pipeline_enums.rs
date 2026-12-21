@@ -20,6 +20,15 @@ impl FillMode {
             Self::Solid => 1,
         }
     }
+
+    #[must_use]
+    pub const fn from_tag(tag: u8) -> Option<Self> {
+        match tag {
+            0 => Some(Self::Wireframe),
+            1 => Some(Self::Solid),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
@@ -37,6 +46,16 @@ impl CullMode {
             Self::None => 0,
             Self::Front => 1,
             Self::Back => 2,
+        }
+    }
+
+    #[must_use]
+    pub const fn from_tag(tag: u8) -> Option<Self> {
+        match tag {
+            0 => Some(Self::None),
+            1 => Some(Self::Front),
+            2 => Some(Self::Back),
+            _ => None,
         }
     }
 }
@@ -66,6 +85,21 @@ impl CompareOp {
             Self::NotEqual => 5,
             Self::GreaterOrEqual => 6,
             Self::Always => 7,
+        }
+    }
+
+    #[must_use]
+    pub const fn from_tag(tag: u8) -> Option<Self> {
+        match tag {
+            0 => Some(Self::Never),
+            1 => Some(Self::Less),
+            2 => Some(Self::Equal),
+            3 => Some(Self::LessOrEqual),
+            4 => Some(Self::Greater),
+            5 => Some(Self::NotEqual),
+            6 => Some(Self::GreaterOrEqual),
+            7 => Some(Self::Always),
+            _ => None,
         }
     }
 }
@@ -127,6 +161,32 @@ impl BlendFactor {
             Self::InvAlphaFactor => 18,
         }
     }
+
+    #[must_use]
+    pub const fn from_tag(tag: u8) -> Option<Self> {
+        match tag {
+            0 => Some(Self::Zero),
+            1 => Some(Self::One),
+            2 => Some(Self::SrcColor),
+            3 => Some(Self::InvSrcColor),
+            4 => Some(Self::SrcAlpha),
+            5 => Some(Self::InvSrcAlpha),
+            6 => Some(Self::DstAlpha),
+            7 => Some(Self::InvDstAlpha),
+            8 => Some(Self::DstColor),
+            9 => Some(Self::InvDstColor),
+            10 => Some(Self::SrcAlphaSat),
+            11 => Some(Self::BlendFactor),
+            12 => Some(Self::InvBlendFactor),
+            13 => Some(Self::Src1Color),
+            14 => Some(Self::InvSrc1Color),
+            15 => Some(Self::Src1Alpha),
+            16 => Some(Self::InvSrc1Alpha),
+            17 => Some(Self::AlphaFactor),
+            18 => Some(Self::InvAlphaFactor),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
@@ -148,6 +208,18 @@ impl BlendOp {
             Self::RevSubtract => 2,
             Self::Min => 3,
             Self::Max => 4,
+        }
+    }
+
+    #[must_use]
+    pub const fn from_tag(tag: u8) -> Option<Self> {
+        match tag {
+            0 => Some(Self::Add),
+            1 => Some(Self::Subtract),
+            2 => Some(Self::RevSubtract),
+            3 => Some(Self::Min),
+            4 => Some(Self::Max),
+            _ => None,
         }
     }
 }
@@ -195,6 +267,29 @@ impl LogicOp {
             Self::OrInverted => 15,
         }
     }
+
+    #[must_use]
+    pub const fn from_tag(tag: u8) -> Option<Self> {
+        match tag {
+            0 => Some(Self::Clear),
+            1 => Some(Self::Set),
+            2 => Some(Self::Copy),
+            3 => Some(Self::CopyInverted),
+            4 => Some(Self::Noop),
+            5 => Some(Self::Invert),
+            6 => Some(Self::And),
+            7 => Some(Self::Nand),
+            8 => Some(Self::Or),
+            9 => Some(Self::Nor),
+            10 => Some(Self::Xor),
+            11 => Some(Self::Equiv),
+            12 => Some(Self::AndReverse),
+            13 => Some(Self::AndInverted),
+            14 => Some(Self::OrReverse),
+            15 => Some(Self::OrInverted),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
@@ -222,6 +317,21 @@ impl StencilOp {
             Self::Invert => 5,
             Self::IncrWrap => 6,
             Self::DecrWrap => 7,
+        }
+    }
+
+    #[must_use]
+    pub const fn from_tag(tag: u8) -> Option<Self> {
+        match tag {
+            0 => Some(Self::Keep),
+            1 => Some(Self::Zero),
+            2 => Some(Self::Replace),
+            3 => Some(Self::IncrSat),
+            4 => Some(Self::DecrSat),
+            5 => Some(Self::Invert),
+            6 => Some(Self::IncrWrap),
+            7 => Some(Self::DecrWrap),
+            _ => None,
         }
     }
 }
@@ -259,6 +369,25 @@ impl PrimitiveTopology {
             Self::TriangleStripAdj => (9, 0),
             Self::PatchList(count) => (10, count),
             Self::RectList => (11, 0),
+        }
+    }
+
+    #[must_use]
+    pub const fn from_tag(kind: u8, count: u8) -> Option<Self> {
+        match (kind, count) {
+            (0, 0) => Some(Self::Undefined),
+            (1, 0) => Some(Self::PointList),
+            (2, 0) => Some(Self::LineList),
+            (3, 0) => Some(Self::LineStrip),
+            (4, 0) => Some(Self::TriangleList),
+            (5, 0) => Some(Self::TriangleStrip),
+            (6, 0) => Some(Self::LineListAdj),
+            (7, 0) => Some(Self::LineStripAdj),
+            (8, 0) => Some(Self::TriangleListAdj),
+            (9, 0) => Some(Self::TriangleStripAdj),
+            (10, c) => Some(Self::PatchList(c)),
+            (11, 0) => Some(Self::RectList),
+            _ => None,
         }
     }
 }

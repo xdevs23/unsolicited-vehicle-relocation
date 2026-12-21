@@ -251,6 +251,7 @@ fn cache_store_shutdown_and_take_handles_returns_error_after_actor_stop() {
                     driver_cache_hit: false,
                     tier2_template: None,
                     metadata: empty_metadata(),
+                    observed: None,
                 },
             )
             .is_ok()
@@ -308,6 +309,8 @@ fn insert_failure_after_cache_stop_destroys_fresh_handles_without_leaks() {
             device: &wrapper,
             tools: &tools,
             target: &target,
+            target_fingerprint: ContentDigest::default(),
+            cache_dir: None,
             gpl_active: true,
             capture_tier2_template: false,
             cache: &cache,
@@ -357,6 +360,7 @@ fn take_retiring_pipelines_cleans_pipeline_meta_and_preserves_newer_tickets() {
                         driver_cache_hit: false,
                         tier2_template: None,
                         metadata: empty_metadata(),
+                        observed: None,
                     },
                 )
                 .is_ok()

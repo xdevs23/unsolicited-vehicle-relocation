@@ -18,6 +18,9 @@ pub use crate::cache_types::{
 use crate::cache_types::{maybe_take_tier2_job, published_entry_for_slot};
 use crate::compile::{CompiledStageEntry, LiftedStageEntry};
 use crate::disk_cache::{StartupCacheData, WinnerRecord};
+use crate::observed_cache::{
+    ObservedPipelineMap, initial_next_observed_ordinal, record_observed_entry,
+};
 use crate::worker::WorkerDrain;
 
 pub struct ResolverCache {
@@ -34,6 +37,8 @@ pub struct ResolverCache {
     pub pipeline_meta: PublishedMap<PipelineHandle, PipelineMetadata>,
     pub warm_winners: BTreeMap<ContentDigest, WinnerRecord>,
     pub promoted_winners: BTreeMap<ContentDigest, WinnerRecord>,
+    pub observed_pipelines: ObservedPipelineMap,
+    pub next_observed_ordinal: u64,
     pub retiring_pipelines: Vec<RetiredPipeline>,
     pub next_retirement_seq: u64,
     pub enable_tier2: bool,
@@ -45,6 +50,7 @@ impl ResolverCache {
     pub fn new(gpl_active: bool, enable_tier2: bool, startup: StartupCacheData) -> Self {
         let warm_winners_loaded = u64::try_from(startup.warm_winners.len()).unwrap_or(u64::MAX);
         let promoted_winners = startup.warm_winners.clone();
+        let next_observed_ordinal = initial_next_observed_ordinal(&startup.observed_pipelines);
         Self {
             lifted_stages: BTreeMap::new(),
             compiled_stages: BTreeMap::new(),
@@ -59,6 +65,8 @@ impl ResolverCache {
             pipeline_meta: PublishedMap::new(),
             warm_winners: startup.warm_winners,
             promoted_winners,
+            observed_pipelines: startup.observed_pipelines,
+            next_observed_ordinal,
             retiring_pipelines: Vec::new(),
             next_retirement_seq: 0,
             enable_tier2,
@@ -149,6 +157,9 @@ impl ResolverCache {
                 ..
             } => {
                 *touch_count = touch_count.saturating_add(1);
+                if let Some(obs) = self.observed_pipelines.get_mut(&(kind, key)) {
+                    obs.hit_count = obs.hit_count.saturating_add(1);
+                }
                 let resolved = resolved_from_slot(*handle, *tier, true, false);
                 self.stats.cache_hits = self.stats.cache_hits.saturating_add(1);
                 let tier2_job = maybe_take_tier2_job(
@@ -187,6 +198,17 @@ impl ResolverCache {
         key: ContentDigest,
         insert: ReadyPipelineInsert,
     ) -> CacheInsertOutcome {
+        if let Some(obs) = &insert.observed {
+            record_observed_entry(
+                &mut self.observed_pipelines,
+                &mut self.next_observed_ordinal,
+                kind,
+                key,
+                &obs.desc,
+                obs.variant.as_ref(),
+                &obs.stage_digests,
+            );
+        }
         let is_warm = kind == PipelineCacheKind::Graphics && self.warm_winners.contains_key(&key);
         let enable_tier2 = self.enable_tier2 && kind == PipelineCacheKind::Graphics;
         let map = match kind {

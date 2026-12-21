@@ -4,11 +4,18 @@ use uvr_actor::{AskError, SendError, SpawnError};
 use uvr_gfx_core::{
     CompiledShaderStage, ContentDigest, DrawVariantKey, DriverStatus, GfxError, GfxOperation,
     GraphicsDevice, InlineSamplerBinding, PipelineHandle, PipelineLayoutHandle,
-    PipelineLibraryHandle, PipelineStateDescriptor, PipelineTier, ResolvedPipeline,
+    PipelineLibraryHandle, PipelineStateDescriptor, PipelineTier, ResolvedPipeline, ShaderStage,
     SubmissionTicket,
 };
 
 use crate::worker::Tier2Job;
+
+#[derive(Debug, Clone)]
+pub struct ObservedPipelineInput {
+    pub desc: PipelineStateDescriptor,
+    pub variant: Option<DrawVariantKey>,
+    pub stage_digests: Vec<(ShaderStage, ContentDigest)>,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum PipelineCacheKind {
@@ -97,6 +104,7 @@ pub struct ReadyPipelineInsert {
     pub driver_cache_hit: bool,
     pub tier2_template: Option<Box<Tier2BuildTemplate>>,
     pub metadata: PipelineMetadata,
+    pub observed: Option<ObservedPipelineInput>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

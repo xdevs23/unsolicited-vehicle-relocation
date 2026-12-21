@@ -7,13 +7,21 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use uvr_actor::{
-    Actor, ActorHandle, AskError, Coalesce, ConsistentReader, DeliveryMode, Flow, Intake, Latest,
-    ReplySender, SpawnError, WeakActorHandle, spawn_coalescing_with_weak, spawn_with_weak,
+    Actor, ActorHandle, AskError, Coalesce, ConsistentCell, ConsistentReader, DeliveryMode, Flow,
+    Intake, Latest, ReplySender, SpawnError, WeakActorHandle, spawn_coalescing_with_weak,
+    spawn_with_weak,
 };
 use uvr_gfx_core::{ContentDigest, GfxError, GraphicsDevice};
 
 use crate::cache_types::send_error_to_ask_error;
 use crate::disk_cache::{WinnerRecord, digest_non_empty, digest_winners, persist_disk_cache};
+use crate::observed_cache::{
+    ObservedPipelineMap, digest_observed_manifest, persist_observed_manifest,
+};
+use crate::stage_cache::{
+    StageArtifact, collect_protected_stage_hashes, enforce_storage_budget,
+    merge_with_existing_stage_artifact, persist_stage_artifact, record_pending_stage_artifact,
+};
 use crate::worker::lower_current_thread_priority;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -41,70 +49,98 @@ impl Error for SnapshotWorkerError {
 }
 
 pub struct PersistedCacheState {
-    last_vkcache_digest: Option<[u8; 32]>,
-    last_winners_digest: Option<[u8; 32]>,
+    vkcache: Option<[u8; 32]>,
+    winners: Option<[u8; 32]>,
+    observed: Option<[u8; 32]>,
 }
 
 impl PersistedCacheState {
     #[must_use]
     pub const fn new(
-        last_vkcache_digest: Option<[u8; 32]>,
-        last_winners_digest: Option<[u8; 32]>,
+        vkcache: Option<[u8; 32]>,
+        winners: Option<[u8; 32]>,
+        observed: Option<[u8; 32]>,
     ) -> Self {
         Self {
-            last_vkcache_digest,
-            last_winners_digest,
+            vkcache,
+            winners,
+            observed,
         }
     }
 }
 
 pub struct CacheSnapshotContext {
-    device: Arc<dyn GraphicsDevice>,
-    cache_dir: PathBuf,
-    persist_state: PersistedCacheState,
-    winners: ConsistentReader<BTreeMap<ContentDigest, WinnerRecord>>,
-    saved_bytes: Latest<u64>,
+    pub device: Arc<dyn GraphicsDevice>,
+    pub cache_dir: PathBuf,
+    pub target_fingerprint: ContentDigest,
+    pub persist_state: PersistedCacheState,
+    pub winners: ConsistentReader<BTreeMap<ContentDigest, WinnerRecord>>,
+    pub observed: ConsistentReader<ObservedPipelineMap>,
+    pub pending_stages: ConsistentCell<BTreeMap<ContentDigest, StageArtifact>>,
+    pub saved_bytes: Latest<u64>,
 }
 
 impl CacheSnapshotContext {
-    #[must_use]
-    pub fn new(
-        device: Arc<dyn GraphicsDevice>,
-        cache_dir: PathBuf,
-        persist_state: PersistedCacheState,
-        winners: ConsistentReader<BTreeMap<ContentDigest, WinnerRecord>>,
-        saved_bytes: Latest<u64>,
-    ) -> Self {
-        Self {
-            device,
-            cache_dir,
-            persist_state,
-            winners,
-            saved_bytes,
-        }
-    }
-
     pub fn write_snapshot(&mut self) -> Result<u64, GfxError> {
         let winners = self.winners.read();
+        let observed = self.observed.read();
+        let pending_stages = self
+            .pending_stages
+            .modify(|cur| (BTreeMap::new(), cur.clone()));
         let vkcache_bytes = self.device.export_pipeline_cache()?;
         let vkcache_digest = digest_non_empty(&vkcache_bytes);
         let winners_digest = digest_winners(&winners);
-        if vkcache_digest == self.persist_state.last_vkcache_digest
-            && winners_digest == self.persist_state.last_winners_digest
-        {
+        let observed_digest = digest_observed_manifest(&observed);
+        let vk_changed = vkcache_digest != self.persist_state.vkcache;
+        let winners_changed = winners_digest != self.persist_state.winners;
+        let observed_changed = observed_digest != self.persist_state.observed;
+        if !vk_changed && !winners_changed && !observed_changed && pending_stages.is_empty() {
             return Ok(0);
         }
-        let saved_bytes = persist_disk_cache(
-            &self.cache_dir,
-            &self.device.capabilities().pipeline_cache_id,
-            &vkcache_bytes,
-            &winners,
-        )?;
+        let identity = self.device.capabilities().pipeline_cache_id;
+        let result = (|| -> Result<u64, GfxError> {
+            let mut saved_bytes = if vk_changed || winners_changed {
+                persist_disk_cache(&self.cache_dir, &identity, &vkcache_bytes, &winners)?
+            } else {
+                0
+            };
+            if observed_changed && !observed.is_empty() {
+                let obs_bytes = persist_observed_manifest(&self.cache_dir, &identity, &observed)?;
+                saved_bytes = saved_bytes.saturating_add(obs_bytes);
+            }
+            if !pending_stages.is_empty() {
+                for artifact in pending_stages.values() {
+                    let merged =
+                        merge_with_existing_stage_artifact(&self.cache_dir, &identity, artifact);
+                    let art_bytes = persist_stage_artifact(&self.cache_dir, &identity, &merged)?;
+                    saved_bytes = saved_bytes.saturating_add(art_bytes);
+                }
+                let protected = collect_protected_stage_hashes(&observed, self.target_fingerprint);
+                if let Err(err) = enforce_storage_budget(&self.cache_dir, &identity, &protected) {
+                    eprintln!(
+                        "uvr-shader-tiers: failed enforcing stage cache storage budget: {err}"
+                    );
+                }
+            }
+            Ok(saved_bytes)
+        })();
+        let saved_bytes = match result {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                for artifact in pending_stages.values() {
+                    record_pending_stage_artifact(&self.pending_stages, artifact);
+                }
+                return Err(err);
+            }
+        };
         if vkcache_digest.is_some() {
-            self.persist_state.last_vkcache_digest = vkcache_digest;
+            self.persist_state.vkcache = vkcache_digest;
         }
         if winners_digest.is_some() {
-            self.persist_state.last_winners_digest = winners_digest;
+            self.persist_state.winners = winners_digest;
+        }
+        if observed_digest.is_some() {
+            self.persist_state.observed = observed_digest;
         }
         if self.saved_bytes.publish(saved_bytes) == 0 {
             eprintln!("uvr-shader-tiers: snapshot saved-bytes version wrapped to zero");

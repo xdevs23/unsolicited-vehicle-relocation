@@ -294,6 +294,7 @@ fn tier2_worker_drop_destroys_unapplied_and_dead_worker_resets_pending() {
                         compiled_stages: Vec::new(),
                     })),
                     metadata: empty_metadata(),
+                    observed: None,
                 },
             )
             .is_ok()

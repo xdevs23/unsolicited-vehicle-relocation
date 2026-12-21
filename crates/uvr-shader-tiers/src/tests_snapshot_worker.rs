@@ -5,7 +5,7 @@ use std::fs;
 use std::thread;
 
 use uvr_actor::{AskError, ConsistentCell, Latest, reply_channel};
-use uvr_gfx_core::{GpuFeatureFlags, PipelineCacheIdentity, PipelineResolverConfig};
+use uvr_gfx_core::{ContentDigest, GpuFeatureFlags, PipelineCacheIdentity, PipelineResolverConfig};
 
 use crate::disk_cache::{cache_paths_for, decode_vkcache, encode_vkcache};
 use crate::snapshot_worker::{CacheSnapshotContext, CacheSnapshotWorker, PersistedCacheState};
@@ -295,13 +295,17 @@ fn schedule_returns_actor_stopped_after_worker_exit_or_panic() {
     let id = sample_identity(5);
     let (dev_stop, _) = MockDevice::with_identity(gpl_features(), id);
     let winners_stop = ConsistentCell::new(BTreeMap::new());
-    let context_stop = CacheSnapshotContext::new(
-        dev_stop,
-        temp_stop.path.clone(),
-        PersistedCacheState::new(None, None),
-        winners_stop.reader(),
-        Latest::new(0),
-    );
+    let observed_stop = ConsistentCell::new(BTreeMap::new());
+    let context_stop = CacheSnapshotContext {
+        device: dev_stop,
+        cache_dir: temp_stop.path.clone(),
+        target_fingerprint: ContentDigest::default(),
+        persist_state: PersistedCacheState::new(None, None, None),
+        winners: winners_stop.reader(),
+        observed: observed_stop.reader(),
+        pending_stages: ConsistentCell::new(BTreeMap::new()),
+        saved_bytes: Latest::new(0),
+    };
     let worker_stop = match CacheSnapshotWorker::spawn(context_stop) {
         Ok(w) => w,
         Err(err) => panic!("spawn snapshot worker failed: {err}"),
@@ -313,13 +317,17 @@ fn schedule_returns_actor_stopped_after_worker_exit_or_panic() {
     let (dev_panic, counters_panic) = MockDevice::with_identity(gpl_features(), id);
     set_export_behavior(&counters_panic, MockExportBehavior::Panic);
     let winners_panic = ConsistentCell::new(BTreeMap::new());
-    let context_panic = CacheSnapshotContext::new(
-        dev_panic,
-        temp_panic.path.clone(),
-        PersistedCacheState::new(None, None),
-        winners_panic.reader(),
-        Latest::new(0),
-    );
+    let observed_panic = ConsistentCell::new(BTreeMap::new());
+    let context_panic = CacheSnapshotContext {
+        device: dev_panic,
+        cache_dir: temp_panic.path.clone(),
+        target_fingerprint: ContentDigest::default(),
+        persist_state: PersistedCacheState::new(None, None, None),
+        winners: winners_panic.reader(),
+        observed: observed_panic.reader(),
+        pending_stages: ConsistentCell::new(BTreeMap::new()),
+        saved_bytes: Latest::new(0),
+    };
     let worker_panic = match CacheSnapshotWorker::spawn(context_panic) {
         Ok(w) => w,
         Err(err) => panic!("spawn panicking snapshot worker failed: {err}"),

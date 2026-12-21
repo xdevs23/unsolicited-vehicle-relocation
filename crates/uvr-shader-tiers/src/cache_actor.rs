@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use uvr_actor::{
-    Actor, ActorHandle, AskError, ConsistentCell, ConsistentReader, Flow, Intake, LatestReader,
+    ActorHandle, AskError, ConsistentCell, ConsistentReader, Intake, LatestReader,
     PublishedMapReader, ReplySender, SpawnError, spawn,
 };
 use uvr_gfx_core::{
@@ -18,232 +18,13 @@ use crate::cache::{
     PipelineMetadata, PublishedPipeline, ReadyPipelineInsert, ResolverCache, TeardownHandles,
     WorkerDrainOutcome, resolved_from_slot,
 };
+use crate::cache_actor_state::{CacheActor, CacheMessage, PipelineCacheMsg, StageCacheMsg};
 pub(crate) use crate::cache_types::map_actor_ask_error;
 use crate::compile::{CompiledStageEntry, LiftedStageEntry};
 use crate::disk_cache::WinnerRecord;
+use crate::observed_cache::ObservedPipelineMap;
+use crate::stage_cache::{StageArtifact, record_pending_stage_artifact};
 use crate::worker::WorkerDrain;
-
-enum StageCacheMsg {
-    GetLiftedStage(ContentDigest, ReplySender<Option<LiftedStageEntry>>),
-    InsertLiftedStage(
-        ContentDigest,
-        Box<LiftedStageEntry>,
-        ReplySender<LiftedStageEntry>,
-    ),
-    GetCompiledStage(ContentDigest, ReplySender<Option<CompiledStageEntry>>),
-    InsertCompiledStage(
-        ContentDigest,
-        Box<CompiledStageEntry>,
-        ReplySender<CompiledStageEntry>,
-    ),
-    GetLayout(ContentDigest, ReplySender<Option<PipelineLayoutHandle>>),
-    InsertLayout(
-        ContentDigest,
-        PipelineLayoutHandle,
-        ReplySender<Option<PipelineLayoutHandle>>,
-    ),
-    GetLibrary(
-        LibraryKind,
-        ContentDigest,
-        ReplySender<Option<PipelineLibraryHandle>>,
-    ),
-    InsertLibrary(
-        LibraryKind,
-        ContentDigest,
-        PipelineLibraryHandle,
-        ReplySender<Result<PipelineLibraryHandle, PipelineLibraryHandle>>,
-    ),
-}
-
-enum PipelineCacheMsg {
-    LookupPipeline(
-        PipelineCacheKind,
-        ContentDigest,
-        ReplySender<Option<CacheLookupOutcome>>,
-    ),
-    InsertPipelineReady(
-        PipelineCacheKind,
-        ContentDigest,
-        Box<ReadyPipelineInsert>,
-        ReplySender<CacheInsertOutcome>,
-    ),
-    RecordPipelineFailure(PipelineCacheKind, ContentDigest, GfxError, ReplySender<()>),
-    MarkTier2EnqueueFailed(ContentDigest, ReplySender<()>),
-    RetiringTickets(ReplySender<HashSet<SubmissionTicket>>),
-    FinishFrameBoundary {
-        completed_tickets: HashSet<SubmissionTicket>,
-        drain: WorkerDrain,
-        latest_gpu_ticket: Option<SubmissionTicket>,
-        reply: ReplySender<FrameBoundaryOutcome>,
-    },
-    ApplyWorkerDrain(
-        WorkerDrain,
-        Option<SubmissionTicket>,
-        ReplySender<WorkerDrainOutcome>,
-    ),
-    TakeRetiringPipelinesThrough(u64, ReplySender<Vec<PipelineHandle>>),
-}
-
-enum CacheMessage {
-    Stage(StageCacheMsg),
-    Pipeline(Box<PipelineCacheMsg>),
-    ShutdownAndTakeHandles(ReplySender<TeardownHandles>),
-}
-
-struct CacheActor {
-    cache: ResolverCache,
-    stats: ConsistentCell<PipelineCacheStats>,
-    winners: ConsistentCell<BTreeMap<ContentDigest, WinnerRecord>>,
-}
-
-impl CacheActor {
-    fn publish_stats(&self) {
-        let current = self.cache.stats;
-        self.stats.modify(|_| (current, ()));
-    }
-
-    fn publish_winners(&self) {
-        let current = self.cache.promoted_winners.clone();
-        self.winners.modify(|_| (current, ()));
-    }
-
-    fn handle_stage(&mut self, message: StageCacheMsg) {
-        match message {
-            StageCacheMsg::GetLiftedStage(key, reply) => {
-                reply.send(self.cache.lifted_stages.get(&key).cloned());
-            }
-            StageCacheMsg::InsertLiftedStage(key, entry, reply) => {
-                if let Some(existing) = self.cache.lifted_stages.get(&key) {
-                    reply.send(existing.clone());
-                } else {
-                    let inserted = *entry;
-                    self.cache.lifted_stages.extend([(key, inserted.clone())]);
-                    reply.send(inserted);
-                }
-            }
-            StageCacheMsg::GetCompiledStage(key, reply) => {
-                reply.send(self.cache.compiled_stages.get(&key).cloned());
-            }
-            StageCacheMsg::InsertCompiledStage(key, entry, reply) => {
-                if let Some(existing) = self.cache.compiled_stages.get(&key) {
-                    reply.send(existing.clone());
-                } else {
-                    let inserted = *entry;
-                    self.cache.compiled_stages.extend([(key, inserted.clone())]);
-                    reply.send(inserted);
-                }
-            }
-            StageCacheMsg::GetLayout(key, reply) => {
-                reply.send(self.cache.layouts.get(&key).copied());
-            }
-            StageCacheMsg::InsertLayout(key, handle, reply) => {
-                if let Some(&existing) = self.cache.layouts.get(&key) {
-                    reply.send(Some(existing));
-                } else {
-                    self.cache.layouts.extend([(key, handle)]);
-                    reply.send(None);
-                }
-            }
-            StageCacheMsg::GetLibrary(kind, key, reply) => {
-                reply.send(self.cache.lookup_library(kind, key));
-            }
-            StageCacheMsg::InsertLibrary(kind, key, handle, reply) => {
-                let result = self.cache.insert_library(kind, key, handle);
-                if result.is_ok() {
-                    self.publish_stats();
-                }
-                reply.send(result);
-            }
-        }
-    }
-
-    fn handle_pipeline(&mut self, message: PipelineCacheMsg) {
-        match message {
-            PipelineCacheMsg::LookupPipeline(kind, key, reply) => {
-                let outcome = self.cache.lookup_pipeline(kind, key);
-                if outcome.is_some() {
-                    self.publish_stats();
-                }
-                reply.send(outcome);
-            }
-            PipelineCacheMsg::InsertPipelineReady(kind, key, insert, reply) => {
-                let outcome = self.cache.insert_pipeline_ready(kind, key, *insert);
-                self.publish_stats();
-                reply.send(outcome);
-            }
-            PipelineCacheMsg::RecordPipelineFailure(kind, key, err, reply) => {
-                self.cache.record_pipeline_failure(kind, key, err);
-                reply.send(());
-            }
-            PipelineCacheMsg::MarkTier2EnqueueFailed(key, reply) => {
-                self.cache.mark_tier2_enqueue_failed(key);
-                self.publish_stats();
-                reply.send(());
-            }
-            PipelineCacheMsg::RetiringTickets(reply) => {
-                let tickets = self
-                    .cache
-                    .retiring_pipelines
-                    .iter()
-                    .filter_map(|entry| entry.retire_after)
-                    .collect();
-                reply.send(tickets);
-            }
-            PipelineCacheMsg::FinishFrameBoundary {
-                completed_tickets,
-                drain,
-                latest_gpu_ticket,
-                reply,
-            } => {
-                let ready_retired = self.cache.drain_completed_retirements(&completed_tickets);
-                let (completed_swaps, discarded) =
-                    self.cache.apply_worker_drain(drain, latest_gpu_ticket);
-                if completed_swaps > 0 {
-                    self.publish_winners();
-                }
-                self.publish_stats();
-                reply.send(FrameBoundaryOutcome {
-                    ready_retired,
-                    completed_swaps,
-                    discarded,
-                    queued_tier2_jobs: self.cache.stats.tier2_pending,
-                });
-            }
-            PipelineCacheMsg::ApplyWorkerDrain(drain, retire_after, reply) => {
-                let (completed_swaps, discarded) =
-                    self.cache.apply_worker_drain(drain, retire_after);
-                if completed_swaps > 0 {
-                    self.publish_winners();
-                }
-                self.publish_stats();
-                reply.send(WorkerDrainOutcome {
-                    discarded,
-                    retiring_watermark: self.cache.next_retirement_seq,
-                });
-            }
-            PipelineCacheMsg::TakeRetiringPipelinesThrough(max_seq, reply) => {
-                let handles = self.cache.take_retiring_pipelines_through(max_seq);
-                reply.send(handles);
-            }
-        }
-    }
-}
-
-impl Actor for CacheActor {
-    type Message = CacheMessage;
-
-    fn handle(&mut self, message: Self::Message) -> Flow {
-        match message {
-            CacheMessage::Stage(msg) => self.handle_stage(msg),
-            CacheMessage::Pipeline(msg) => self.handle_pipeline(*msg),
-            CacheMessage::ShutdownAndTakeHandles(reply) => {
-                reply.send(self.cache.take_teardown_handles());
-                return Flow::Stop;
-            }
-        }
-        Flow::Continue
-    }
-}
 
 pub struct CacheStore {
     handle: ActorHandle<CacheMessage>,
@@ -251,6 +32,8 @@ pub struct CacheStore {
     pipeline_meta: PublishedMapReader<PipelineHandle, PipelineMetadata>,
     stats: ConsistentReader<PipelineCacheStats>,
     winners: ConsistentReader<BTreeMap<ContentDigest, WinnerRecord>>,
+    observed: ConsistentReader<ObservedPipelineMap>,
+    pending_stages: ConsistentCell<BTreeMap<ContentDigest, StageArtifact>>,
     fast_cache_hits: AtomicU64,
     disk_cache_saved_bytes: LatestReader<u64>,
 }
@@ -264,12 +47,15 @@ impl CacheStore {
         let pipeline_meta = cache.pipeline_meta.reader();
         let stats_cell = ConsistentCell::new(cache.stats);
         let winners_cell = ConsistentCell::new(cache.promoted_winners.clone());
+        let observed_cell = ConsistentCell::new(cache.observed_pipelines.clone());
         let stats = stats_cell.reader();
         let winners = winners_cell.reader();
+        let observed = observed_cell.reader();
         let actor = CacheActor {
             cache,
             stats: stats_cell,
             winners: winners_cell,
+            observed: observed_cell,
         };
         let handle = spawn("uvr-shader-cache", Intake::unbounded(), actor)?;
         Ok(Self {
@@ -278,6 +64,8 @@ impl CacheStore {
             pipeline_meta,
             stats,
             winners,
+            observed,
+            pending_stages: ConsistentCell::new(BTreeMap::new()),
             fast_cache_hits: AtomicU64::new(0),
             disk_cache_saved_bytes,
         })
@@ -319,6 +107,20 @@ impl CacheStore {
     #[must_use]
     pub fn winners_reader(&self) -> ConsistentReader<BTreeMap<ContentDigest, WinnerRecord>> {
         self.winners.clone()
+    }
+
+    #[must_use]
+    pub fn observed_reader(&self) -> ConsistentReader<ObservedPipelineMap> {
+        self.observed.clone()
+    }
+
+    #[must_use]
+    pub fn pending_stages_cell(&self) -> ConsistentCell<BTreeMap<ContentDigest, StageArtifact>> {
+        self.pending_stages.clone()
+    }
+
+    pub fn record_stage_artifact(&self, artifact: &StageArtifact) {
+        record_pending_stage_artifact(&self.pending_stages, artifact);
     }
 
     fn ask_stage<R, F>(&self, build: F) -> Result<R, AskError>

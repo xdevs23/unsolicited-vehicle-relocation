@@ -105,7 +105,7 @@ pub struct LiftedStageEntry {
     pub vertex_inputs: Vec<VertexInputSemantic>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CompiledStageEntry {
     pub stage: CompiledShaderStage,
     pub bindings: Vec<ResourceBinding>,

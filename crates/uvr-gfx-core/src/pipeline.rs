@@ -110,6 +110,21 @@ impl ShaderStage {
     }
 
     #[must_use]
+    pub const fn from_rank(rank: u8) -> Option<Self> {
+        match rank {
+            0 => Some(Self::Vertex),
+            1 => Some(Self::TessellationControl),
+            2 => Some(Self::TessellationEvaluation),
+            3 => Some(Self::Geometry),
+            4 => Some(Self::Task),
+            5 => Some(Self::Mesh),
+            6 => Some(Self::Fragment),
+            7 => Some(Self::Compute),
+            _ => None,
+        }
+    }
+
+    #[must_use]
     pub const fn to_stage_mask(self) -> PipelineStageMask {
         match self {
             Self::Vertex => PipelineStageMask::VERTEX,
