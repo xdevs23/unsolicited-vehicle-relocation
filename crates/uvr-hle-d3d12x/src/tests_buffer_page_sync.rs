@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: MIT
 
+#[path = "tests_buffer_page_sync_batch.rs"]
+mod batch_tests;
+
 use std::collections::HashMap;
 use std::num::{NonZeroU64, NonZeroUsize};
 use std::sync::Arc;
@@ -18,7 +21,6 @@ use crate::state::{DeviceState, ObjectTables};
 use crate::tests::mock_gfx::{MockGpuHandle, MockGraphicsBackend};
 #[cfg(target_os = "linux")]
 use crate::tests_guarded_pages::GuardedPages;
-use crate::tests_page_mappings::MockPageStore;
 
 type ChunkOutput = (Vec<PersistentFlushJob>, Vec<BufferPageDigestCommit>);
 
@@ -284,67 +286,6 @@ fn non_page_multiple_tail_and_unreadable_tail_behave_accurately() {
     let oob = resolve_ok(&oob_snap, None);
     assert!(oob.flushes.is_empty());
     assert!(oob.digest_commits.is_empty());
-}
-
-#[test]
-fn page_store_unbacked_middle_page_zero_fills_without_host_fallback() {
-    let gpu_device = make_mock_device();
-    let gpu_buffer = buffer_handle(10);
-    let page_bytes = expect_usize(BUFFER_SYNC_PAGE_SIZE);
-    let total_bytes = 4 * page_bytes;
-    let host_mem = GuestBuffer::new_zeroed(total_bytes)
-        .unwrap_or_else(|err| panic!("guest buffer alloc failed: {err}"));
-    assert!(host_mem.write_at(0, &vec![0xEEu8; total_bytes]));
-    let base_va = host_mem.addr();
-
-    let store = MockPageStore::new();
-    let p0 = vec![0x11u8; page_bytes];
-    let p2 = vec![0x33u8; page_bytes];
-    let p3 = vec![0x44u8; page_bytes];
-    store.set_virtual_range(base_va, p0.clone());
-    store.set_virtual_range(base_va + 2 * BUFFER_SYNC_PAGE_SIZE, p2.clone());
-    store.set_virtual_range(base_va + 3 * BUFFER_SYNC_PAGE_SIZE, p3.clone());
-    let store_ref: &dyn PhysicalPageStore = store.as_ref();
-
-    let snap = make_live_snapshot(
-        &gpu_device,
-        gpu_buffer,
-        base_va,
-        expect_u64(total_bytes),
-        None,
-    );
-    let mut expected = Vec::with_capacity(total_bytes);
-    expected.extend_from_slice(&p0);
-    expected.extend_from_slice(&vec![0u8; page_bytes]);
-    expected.extend_from_slice(&p2);
-    expected.extend_from_slice(&p3);
-
-    let resolved = resolve_ok(&snap, Some(store_ref));
-    let (chunk_count, split_resolved) = resolve_with_workers(&snap, Some(store_ref), 4);
-    assert_eq!(chunk_count, 4);
-    for out in [&resolved, &split_resolved] {
-        assert_eq!(out.flushes.len(), 1);
-        assert_eq!(out.flushes[0].2, 0);
-        assert_eq!(out.flushes[0].3, expected);
-        assert_eq!(out.digest_commits.len(), 4);
-        assert_eq!(out.digest_commits[1].page_idx, 1);
-        assert_eq!(
-            out.digest_commits[1].digest,
-            *blake3::hash(&vec![0u8; page_bytes]).as_bytes()
-        );
-    }
-
-    let digests = Arc::new(collect_digests(&resolved.digest_commits));
-    let repeat_snap = make_live_snapshot(
-        &gpu_device,
-        gpu_buffer,
-        base_va,
-        expect_u64(total_bytes),
-        Some(digests),
-    );
-    let repeat = resolve_ok(&repeat_snap, Some(store_ref));
-    assert!(repeat.flushes.is_empty());
-    assert!(repeat.digest_commits.is_empty());
 }
 
 #[test]

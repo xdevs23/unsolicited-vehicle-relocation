@@ -36,6 +36,13 @@ pub(crate) enum LiveUmaSource {
     HostProcess,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LiveUmaBatchRead {
+    Complete,
+    FallbackPerPage,
+    Unreadable,
+}
+
 pub(crate) fn probe_live_uma_region(
     addr: u64,
     len: usize,
@@ -87,6 +94,41 @@ pub(crate) fn probe_live_uma_endpoints(
     page_store: Option<&dyn PhysicalPageStore>,
 ) -> Result<bool, D3D12XError> {
     Ok(probe_live_uma_region(addr, len, page_store)?.is_some())
+}
+
+pub(crate) fn read_live_uma_batch(
+    source: LiveUmaSource,
+    addr: u64,
+    dst: &mut [u8],
+    page_store: Option<&dyn PhysicalPageStore>,
+) -> Result<LiveUmaBatchRead, D3D12XError> {
+    if dst.is_empty() {
+        return Ok(LiveUmaBatchRead::Unreadable);
+    }
+    if let Err(err) = validate_range(addr, dst.len()) {
+        return filter_unreadable(err, LiveUmaBatchRead::FallbackPerPage);
+    }
+    match source {
+        LiveUmaSource::PageStore => {
+            let Some(store) = page_store else {
+                return Ok(LiveUmaBatchRead::Unreadable);
+            };
+            if !store
+                .read_virtual_range(addr, dst)
+                .map_err(|err| map_page_store_read_err(addr, &err))?
+            {
+                dst.fill(0);
+            }
+            Ok(LiveUmaBatchRead::Complete)
+        }
+        LiveUmaSource::HostProcess => {
+            // SAFETY: Unavoidable for reading guest virtual memory outside Rust ownership; `try_read_into` uses kernel-validated `process_vm_readv` on Linux so unmapped pages return `UnreadableMemory` instead of faulting.
+            match unsafe { try_read_into(addr, dst) } {
+                Ok(()) => Ok(LiveUmaBatchRead::Complete),
+                Err(err) => filter_unreadable(err, LiveUmaBatchRead::FallbackPerPage),
+            }
+        }
+    }
 }
 
 pub(crate) fn read_live_uma_page(

@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: MIT
 
+#[path = "buffer_page_sync_resolve.rs"]
+mod resolve;
+
 use std::collections::HashMap;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
@@ -7,10 +10,11 @@ use std::sync::Arc;
 use uvr_gfx_core::{BufferHandle, GraphicsDevice};
 use uvr_runtime_core::PhysicalPageStore;
 
+use self::resolve::{adjacent_flush_bytes, resolve_chunk};
 use crate::error::D3D12XError;
-use crate::parallel_work::{run_indexed_parallel, worker_count};
+use crate::parallel_work::{run_indexed_parallel, run_indexed_parallel_with_workers, worker_count};
 use crate::state::ObjectTables;
-use crate::uma_read::{LiveUmaSource, probe_live_uma_region, read_live_uma_page};
+use crate::uma_read::{LiveUmaSource, probe_live_uma_region};
 
 pub(crate) const BUFFER_SYNC_PAGE_LEN: usize = 4096;
 pub(crate) const BUFFER_SYNC_PAGE_SIZE: u64 = BUFFER_SYNC_PAGE_LEN as u64;
@@ -126,32 +130,6 @@ pub(crate) fn subtract_page_ranges(
     out
 }
 
-fn adjacent_flush_bytes(
-    flushes: &mut [PersistentFlushJob],
-    gpu_buffer: BufferHandle,
-    offset: u64,
-) -> Option<&mut Vec<u8>> {
-    let (_, last_buf, last_off, last_bytes) = flushes.last_mut()?;
-    let last_end = u64::try_from(last_bytes.len())
-        .ok()
-        .and_then(|len| last_off.checked_add(len))?;
-    (*last_buf == gpu_buffer && last_end == offset).then_some(last_bytes)
-}
-
-fn append_flush_span(
-    flushes: &mut Vec<PersistentFlushJob>,
-    gpu_device: &Arc<dyn GraphicsDevice>,
-    gpu_buffer: BufferHandle,
-    offset: u64,
-    data: &[u8],
-) {
-    if let Some(last_bytes) = adjacent_flush_bytes(flushes, gpu_buffer, offset) {
-        last_bytes.extend_from_slice(data);
-        return;
-    }
-    flushes.push((Arc::clone(gpu_device), gpu_buffer, offset, data.to_vec()));
-}
-
 fn merge_flush_job(flushes: &mut Vec<PersistentFlushJob>, job: PersistentFlushJob) {
     let (gpu_device, gpu_buffer, offset, mut data) = job;
     if let Some(last_bytes) = adjacent_flush_bytes(flushes, gpu_buffer, offset) {
@@ -161,154 +139,11 @@ fn merge_flush_job(flushes: &mut Vec<PersistentFlushJob>, job: PersistentFlushJo
     flushes.push((gpu_device, gpu_buffer, offset, data));
 }
 
-fn process_page_bytes(
-    cand: &BufferFlushCandidate,
-    upload: bool,
-    page_idx: u64,
-    page_start: u64,
-    page_slice: &[u8],
-    flushes: &mut Vec<PersistentFlushJob>,
-    commits: &mut Vec<BufferPageDigestCommit>,
-) {
-    let digest = *blake3::hash(page_slice).as_bytes();
-    if cand
-        .prev_digests
-        .as_ref()
-        .and_then(|map| map.get(&page_idx))
-        == Some(&digest)
-    {
-        return;
-    }
-    commits.push(BufferPageDigestCommit {
-        buffer: cand.gpu_buffer,
-        dirty_generation: cand.dirty_generation,
-        page_idx,
-        digest,
-    });
-    if upload {
-        append_flush_span(
-            flushes,
-            &cand.gpu_device,
-            cand.gpu_buffer,
-            page_start,
-            page_slice,
-        );
-    }
-}
-
-fn resolve_pre_read_chunk(
-    chunk: &BufferSyncChunk<'_>,
-    run_start_page: u64,
-    bytes: &[u8],
-    flushes: &mut Vec<PersistentFlushJob>,
-    commits: &mut Vec<BufferPageDigestCommit>,
-) -> Result<(), D3D12XError> {
-    let run_start_byte = run_start_page
-        .checked_mul(BUFFER_SYNC_PAGE_SIZE)
-        .ok_or(D3D12XError::InvalidArgument)?;
-    for page_idx in chunk.start_page..chunk.end_page {
-        let page_start = page_idx
-            .checked_mul(BUFFER_SYNC_PAGE_SIZE)
-            .ok_or(D3D12XError::InvalidArgument)?;
-        let page_end = page_start
-            .saturating_add(BUFFER_SYNC_PAGE_SIZE)
-            .min(chunk.cand.byte_size);
-        if page_end <= page_start {
-            break;
-        }
-        let rel_start =
-            usize::try_from(page_start - run_start_byte).map_err(|_| D3D12XError::OutOfMemory)?;
-        let rel_end = usize::try_from(page_end - run_start_byte)
-            .map_err(|_| D3D12XError::OutOfMemory)?
-            .min(bytes.len());
-        let Some(page_slice) = bytes.get(rel_start..rel_end) else {
-            break;
-        };
-        if page_slice.is_empty() {
-            break;
-        }
-        process_page_bytes(
-            chunk.cand,
-            chunk.upload,
-            page_idx,
-            page_start,
-            page_slice,
-            flushes,
-            commits,
-        );
-    }
-    Ok(())
-}
-
-fn resolve_live_uma_chunk(
-    chunk: &BufferSyncChunk<'_>,
+struct LiveProbeRequest {
+    run_slot: usize,
     base_addr: u64,
-    source: LiveUmaSource,
-    page_store: Option<&dyn PhysicalPageStore>,
-    flushes: &mut Vec<PersistentFlushJob>,
-    commits: &mut Vec<BufferPageDigestCommit>,
-) -> Result<(), D3D12XError> {
-    let mut page_buf = [0u8; BUFFER_SYNC_PAGE_LEN];
-    for page_idx in chunk.start_page..chunk.end_page {
-        let page_start = page_idx
-            .checked_mul(BUFFER_SYNC_PAGE_SIZE)
-            .ok_or(D3D12XError::InvalidArgument)?;
-        let page_end = page_start
-            .saturating_add(BUFFER_SYNC_PAGE_SIZE)
-            .min(chunk.cand.byte_size);
-        let Some(page_len_u64) = page_end.checked_sub(page_start) else {
-            break;
-        };
-        if page_len_u64 == 0 {
-            break;
-        }
-        let page_len = usize::try_from(page_len_u64).map_err(|_| D3D12XError::OutOfMemory)?;
-        let Some(page_slice) = page_buf.get_mut(..page_len) else {
-            break;
-        };
-        let src_addr = base_addr
-            .checked_add(page_start)
-            .ok_or(D3D12XError::InvalidArgument)?;
-        if read_live_uma_page(source, src_addr, page_slice, page_store)? {
-            process_page_bytes(
-                chunk.cand,
-                chunk.upload,
-                page_idx,
-                page_start,
-                page_slice,
-                flushes,
-                commits,
-            );
-        }
-    }
-    Ok(())
-}
-
-fn resolve_chunk(
-    chunk: &BufferSyncChunk<'_>,
-    page_store: Option<&dyn PhysicalPageStore>,
-) -> Result<(Vec<PersistentFlushJob>, Vec<BufferPageDigestCommit>), D3D12XError> {
-    let mut flushes = Vec::new();
-    let mut commits = Vec::new();
-    match chunk.source {
-        ChunkSource::PreRead {
-            run_start_page,
-            bytes,
-        } => {
-            resolve_pre_read_chunk(chunk, run_start_page, bytes, &mut flushes, &mut commits)?;
-        }
-        ChunkSource::LiveUma { base_addr, source } => {
-            resolve_live_uma_chunk(
-                chunk,
-                base_addr,
-                source,
-                page_store,
-                &mut flushes,
-                &mut commits,
-            )?;
-        }
-    }
-    Ok((flushes, commits))
+    src_addr: u64,
+    len: usize,
 }
 
 fn collect_sync_chunks<'a>(
@@ -316,19 +151,23 @@ fn collect_sync_chunks<'a>(
     page_store: Option<&dyn PhysicalPageStore>,
     workers: NonZeroUsize,
 ) -> Result<Vec<BufferSyncChunk<'a>>, D3D12XError> {
-    let mut active_runs = Vec::new();
-    let mut total_pages = 0u64;
+    let mut pending_runs = Vec::new();
+    let mut run_sources = Vec::new();
+    let mut live_probes = Vec::new();
     for cand in candidates {
         for run in &cand.runs {
             let run_pages = run.end_page.saturating_sub(run.start_page);
             if run_pages == 0 {
                 continue;
             }
-            let source = match &run.data {
-                BufferRunData::PreRead(pre) => ChunkSource::PreRead {
-                    run_start_page: run.start_page,
-                    bytes: pre.as_slice(),
-                },
+            match &run.data {
+                BufferRunData::PreRead(pre) => {
+                    pending_runs.push((cand, run, run_pages));
+                    run_sources.push(Some(ChunkSource::PreRead {
+                        run_start_page: run.start_page,
+                        bytes: pre.as_slice(),
+                    }));
+                }
                 BufferRunData::LiveUma { base_addr } => {
                     let aligned_start = run
                         .start_page
@@ -342,19 +181,42 @@ fn collect_sync_chunks<'a>(
                         continue;
                     };
                     let len = usize::try_from(len_u64).map_err(|_| D3D12XError::OutOfMemory)?;
+                    if len == 0 {
+                        continue;
+                    }
                     let src_addr = base_addr
                         .checked_add(aligned_start)
                         .ok_or(D3D12XError::InvalidArgument)?;
-                    let Some(live_source) = probe_live_uma_region(src_addr, len, page_store)?
-                    else {
-                        continue;
-                    };
-                    ChunkSource::LiveUma {
+                    let run_slot = pending_runs.len();
+                    pending_runs.push((cand, run, run_pages));
+                    run_sources.push(None);
+                    live_probes.push(LiveProbeRequest {
+                        run_slot,
                         base_addr: *base_addr,
-                        source: live_source,
-                    }
+                        src_addr,
+                        len,
+                    });
                 }
-            };
+            }
+        }
+    }
+    if !live_probes.is_empty() {
+        let probed = run_indexed_parallel_with_workers(&live_probes, workers, |req| {
+            probe_live_uma_region(req.src_addr, req.len, page_store)
+        })?;
+        for (req, live_source) in live_probes.iter().zip(probed) {
+            if let Some(source) = live_source {
+                run_sources[req.run_slot] = Some(ChunkSource::LiveUma {
+                    base_addr: req.base_addr,
+                    source,
+                });
+            }
+        }
+    }
+    let mut active_runs = Vec::with_capacity(pending_runs.len());
+    let mut total_pages = 0u64;
+    for ((cand, run, run_pages), source) in pending_runs.into_iter().zip(run_sources) {
+        if let Some(source) = source {
             total_pages = total_pages.saturating_add(run_pages);
             active_runs.push((cand, run, source));
         }
