@@ -15,6 +15,8 @@ mod command_transfer;
 #[forbid(unsafe_code)]
 mod command_transfer_validate;
 mod command_viewport;
+#[forbid(unsafe_code)]
+mod depth_copy_stage;
 mod descriptor_arena;
 mod device;
 mod device_create;

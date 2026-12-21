@@ -14,6 +14,7 @@ use uvr_gfx_core::{
 
 use crate::allocator::AllocatorContext;
 use crate::command_pool::SubmitResources;
+use crate::depth_copy_stage::stage_cross_format_depth_copies;
 use crate::device::{MemorySubsystem, VulkanDevice};
 use crate::error::VulkanError;
 use crate::mapping::DeviceExtensionSet;
@@ -207,6 +208,7 @@ impl GraphicsDevice for VulkanDevice {
         let pipelines = self.inner.pipelines();
         let mesh_shader = self.inner.mesh_shader();
         self.run_queue_step(|ctx, subsystem| {
+            let staged_ops = stage_cross_format_depth_copies(ctx, subsystem, ops)?;
             let mut resources = SubmitResources {
                 buffers: &mut subsystem.buffers,
                 images: &mut subsystem.images,
@@ -214,9 +216,13 @@ impl GraphicsDevice for VulkanDevice {
                 sampler_heaps: &mut subsystem.sampler_heaps,
                 mesh_shader,
             };
-            subsystem
-                .commands
-                .submit_ops(ctx, &mut resources, role, ops, wait_tickets)
+            subsystem.commands.submit_ops(
+                ctx,
+                &mut resources,
+                role,
+                staged_ops.as_ref(),
+                wait_tickets,
+            )
         })
     }
 

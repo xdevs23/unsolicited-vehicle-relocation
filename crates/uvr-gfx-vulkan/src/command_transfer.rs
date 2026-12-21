@@ -164,45 +164,12 @@ pub fn record_buffer_image_copy(
     Ok(())
 }
 
-fn offset_end(
-    start: vk::Offset3D,
-    extent: vk::Extent3D,
-    handle: ImageHandle,
-) -> Result<vk::Offset3D, VulkanError> {
-    let oob = || VulkanError::from(GfxError::ImageCopyOutOfBounds { handle });
-    let add = |origin: i32, size: u32| -> Result<i32, VulkanError> {
-        let delta = i32::try_from(size).map_err(|_| oob())?;
-        origin.checked_add(delta).ok_or_else(oob)
-    };
-    Ok(vk::Offset3D {
-        x: add(start.x, extent.width)?,
-        y: add(start.y, extent.height)?,
-        z: add(start.z, extent.depth)?,
-    })
-}
-
-fn build_depth_blit_region(
-    region: vk::ImageCopy,
-    src_handle: ImageHandle,
-    dst_handle: ImageHandle,
-) -> Result<vk::ImageBlit, VulkanError> {
-    let src_end = offset_end(region.src_offset, region.extent, src_handle)?;
-    let dst_end = offset_end(region.dst_offset, region.extent, dst_handle)?;
-    Ok(vk::ImageBlit::default()
-        .src_subresource(region.src_subresource)
-        .src_offsets([region.src_offset, src_end])
-        .dst_subresource(region.dst_subresource)
-        .dst_offsets([region.dst_offset, dst_end]))
-}
-
 pub fn record_image_copy(rec: &mut RecordState<'_>, copy: ImageCopyOp) -> Result<(), VulkanError> {
     rec.close_render_pass();
     let src = rec.images.get(copy.src)?;
     let dst = rec.images.get(copy.dst)?;
     let src_img = src.image;
     let dst_img = dst.image;
-    let src_vk_format = src.vk_format;
-    let dst_vk_format = dst.vk_format;
     let src_aspect = copy_aspect(src.aspect);
     let dst_aspect = copy_aspect(dst.aspect);
     let src_target = ImageCopyTarget::from_record(copy.src, src, src_aspect)?;
@@ -225,9 +192,6 @@ pub fn record_image_copy(rec: &mut RecordState<'_>, copy: ImageCopyOp) -> Result
         dst_aspect,
         copy.src == copy.dst || src_img == dst_img,
     )?;
-    let cross_format_depth = src_vk_format != dst_vk_format
-        && src_aspect == vk::ImageAspectFlags::DEPTH
-        && dst_aspect == vk::ImageAspectFlags::DEPTH;
     let (src_layout, dst_layout) = if copy.src == copy.dst {
         rec.transition_image(copy.src, vk::ImageLayout::GENERAL)?;
         (vk::ImageLayout::GENERAL, vk::ImageLayout::GENERAL)
@@ -239,32 +203,16 @@ pub fn record_image_copy(rec: &mut RecordState<'_>, copy: ImageCopyOp) -> Result
             vk::ImageLayout::TRANSFER_DST_OPTIMAL,
         )
     };
-    if cross_format_depth {
-        let blit = build_depth_blit_region(region, copy.src, copy.dst)?;
-        // SAFETY: `rec.cmd_buf` is recording outside any render pass, both depth images were transitioned above, and `Filter::NEAREST` is valid for depth blits.
-        unsafe {
-            rec.device.cmd_blit_image(
-                rec.cmd_buf,
-                src_img,
-                src_layout,
-                dst_img,
-                dst_layout,
-                &[blit],
-                vk::Filter::NEAREST,
-            );
-        }
-    } else {
-        // SAFETY: `rec.cmd_buf` is recording outside any render pass and both images were transitioned above.
-        unsafe {
-            rec.device.cmd_copy_image(
-                rec.cmd_buf,
-                src_img,
-                src_layout,
-                dst_img,
-                dst_layout,
-                &[region],
-            );
-        }
+    // SAFETY: `rec.cmd_buf` is recording outside any render pass and both images were transitioned above.
+    unsafe {
+        rec.device.cmd_copy_image(
+            rec.cmd_buf,
+            src_img,
+            src_layout,
+            dst_img,
+            dst_layout,
+            &[region],
+        );
     }
     Ok(())
 }

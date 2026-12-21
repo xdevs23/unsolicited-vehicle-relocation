@@ -4,7 +4,8 @@ use std::sync::{Arc, Mutex};
 
 use ash::vk;
 use uvr_gfx_core::{
-    DeviceOpenRequest, GfxError, GpuCapabilities, GpuFeatureFlags, PressureCause, QueueRole,
+    BufferHandle, DeviceOpenRequest, GfxError, GpuCapabilities, GpuFeatureFlags, PressureCause,
+    QueueRole,
 };
 
 use crate::allocator::{AllocatorContext, VulkanAllocator};
@@ -31,6 +32,7 @@ pub struct MemorySubsystem {
     pub staging: StagingRing,
     pub commands: CommandSubmitter,
     pub sampler_heaps: SamplerHeapSetPool,
+    pub depth_copy_scratch: Option<(BufferHandle, u64)>,
 }
 
 pub struct VulkanDeviceInner {
@@ -206,7 +208,9 @@ impl Drop for VulkanDeviceInner {
             staging,
             commands,
             sampler_heaps,
+            depth_copy_scratch,
         } = guard;
+        *depth_copy_scratch = None;
         sampler_heaps.destroy_all(&self.device);
         commands.destroy(&self.device);
         images.destroy_all(&self.device, allocator);
@@ -347,6 +351,7 @@ fn init_subsystems(
         staging,
         commands,
         sampler_heaps: SamplerHeapSetPool::new(),
+        depth_copy_scratch: None,
     };
     Ok((completion, memory, pipelines))
 }
