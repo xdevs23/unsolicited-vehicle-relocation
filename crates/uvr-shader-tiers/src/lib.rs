@@ -37,6 +37,8 @@ mod tests_async_graphics;
 #[cfg(test)]
 mod tests_async_graphics_hardening;
 #[cfg(test)]
+mod tests_boot_prewarm;
+#[cfg(test)]
 mod tests_buffer_stride;
 #[cfg(test)]
 mod tests_cache_actor;

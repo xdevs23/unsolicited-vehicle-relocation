@@ -8,9 +8,9 @@ use std::sync::atomic::Ordering;
 use uvr_actor::Latest;
 use uvr_gfx_core::{
     ContentDigest, DrawVariantKey, FramePaceSample, GpuFeatureFlags, PipelineCacheIdentity,
-    PipelineHandle, PipelineKind, PipelineResolver, PipelineResolverConfig, PipelineStageMask,
-    PipelineStateDescriptor, PipelineTier, PrimitiveTopology, ShaderStage, StageBytecodeOwned,
-    StageBytecodeRef,
+    PipelineCacheStats, PipelineHandle, PipelineKind, PipelineResolver, PipelineResolverConfig,
+    PipelineStageMask, PipelineStateDescriptor, PipelineTier, PrimitiveTopology, ShaderStage,
+    StageBytecodeOwned, StageBytecodeRef,
 };
 
 use crate::cache::{PipelineCacheKind, PipelineInsertOrigin, ReadyPipelineInsert, ResolverCache};
@@ -22,6 +22,7 @@ use crate::tests_cache_actor::empty_metadata;
 use crate::tests_fixtures::{SampleGraphicsInput, TempCacheDir, build_tools, make_graphics_desc};
 use crate::tests_inline_samplers::build_inline_sampler_tools;
 use crate::tests_mock::MockDevice;
+use crate::worker::HeadroomRegime;
 
 fn sample_identity(driver_version: u32) -> PipelineCacheIdentity {
     PipelineCacheIdentity {
@@ -63,6 +64,13 @@ fn owned_stages(stages: &[StageBytecodeRef<'_>]) -> Vec<StageBytecodeOwned> {
             bytes: Arc::from(s.bytes),
         })
         .collect()
+}
+
+fn resolver_stats(resolver: &Tier1PipelineResolver) -> PipelineCacheStats {
+    match resolver.stats() {
+        Ok(s) => s,
+        Err(err) => panic!("stats failed: {err}"),
+    }
 }
 
 #[test]
@@ -109,12 +117,14 @@ fn observed_graphics_and_compute_prewarm_on_startup_and_hit_with_zero_sync_compi
         Ok(r) => r,
         Err(err) => panic!("warm resolver failed: {err}"),
     };
+    assert!(
+        warm.apply_frame_boundary(None, HeadroomRegime::Boot)
+            .is_ok()
+    );
+    assert_eq!(resolver_stats(&warm).prewarm_queued, 2);
     assert!(warm.flush_and_persist_cache().is_ok());
 
-    let pre_draw_stats = match warm.stats() {
-        Ok(s) => s,
-        Err(err) => panic!("warm stats failed: {err}"),
-    };
+    let pre_draw_stats = resolver_stats(&warm);
     assert_eq!(pre_draw_stats.prewarm_queued, 2);
     assert_eq!(pre_draw_stats.prewarm_completed, 2);
     assert_eq!(pre_draw_stats.prewarm_hits, 0);
@@ -144,11 +154,7 @@ fn observed_graphics_and_compute_prewarm_on_startup_and_hit_with_zero_sync_compi
     assert_eq!(snap_after_draw.fast_links, 1);
     assert_eq!(snap_after_draw.compute_created, 1);
 
-    let post_draw_stats = match warm.stats() {
-        Ok(s) => s,
-        Err(err) => panic!("post-draw stats failed: {err}"),
-    };
-    assert_eq!(post_draw_stats.prewarm_hits, 2);
+    assert_eq!(resolver_stats(&warm).prewarm_hits, 2);
 
     let repeat_cs = match warm.resolve_compute(&cs_desc, cs_stage) {
         Ok(r) => r,
@@ -156,11 +162,7 @@ fn observed_graphics_and_compute_prewarm_on_startup_and_hit_with_zero_sync_compi
     };
     assert!(repeat_cs.cache_hit);
     assert_eq!(repeat_cs.handle, warm_cs.handle);
-    let repeat_stats = match warm.stats() {
-        Ok(s) => s,
-        Err(err) => panic!("repeat stats failed: {err}"),
-    };
-    assert_eq!(repeat_stats.prewarm_hits, 2);
+    assert_eq!(resolver_stats(&warm).prewarm_hits, 2);
     assert!(warm.flush_and_persist_cache().is_ok());
 
     let persisted = load_observed_manifest(&temp.path, &id);
@@ -425,36 +427,4 @@ fn graphics_registration_hint_preserves_cross_stage_inline_sampler_remap() {
             .is_ok()
     );
     assert_eq!(emitted.read().len(), 2);
-}
-
-#[test]
-fn async_graphics_skips_speculative_graphics_registration_warm_but_warms_compute() {
-    let id = sample_identity(6);
-    let config = PipelineResolverConfig {
-        enable_tier2: false,
-        cache_dir: None,
-        async_graphics_compile: true,
-    };
-    let (dev, counters) = MockDevice::with_identity(gpl_features(), id);
-    let (tools, counts) = build_tools();
-    let resolver = match Tier1PipelineResolver::new(dev, Arc::new(tools), &config) {
-        Ok(r) => r,
-        Err(err) => panic!("resolver failed: {err}"),
-    };
-
-    let gfx = SampleGraphicsInput::new(82);
-    let gfx_stages = gfx.stages();
-    resolver.hint_pipeline_registered(&Arc::new(gfx.desc.clone()), &owned_stages(&gfx_stages));
-    assert!(resolver.flush_and_persist_cache().is_ok());
-    assert_eq!(counts.emits.load(Ordering::SeqCst), 0);
-
-    let (cs_desc, cs_bytes, cs_digest) = sample_compute_input(83);
-    let cs_stage = StageBytecodeRef {
-        stage: ShaderStage::Compute,
-        digest: cs_digest,
-        bytes: &cs_bytes,
-    };
-    resolver.hint_pipeline_registered(&Arc::new(cs_desc), &owned_stages(&[cs_stage]));
-    assert!(resolver.flush_and_persist_cache().is_ok());
-    assert_eq!(counters.snapshot().compute_created, 1);
 }

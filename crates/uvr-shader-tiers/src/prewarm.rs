@@ -20,7 +20,7 @@ use crate::keys::compute_pipeline_key;
 use crate::observed_cache::ObservedPipelineEntry;
 use crate::snapshot_worker::CacheSnapshotWorker;
 use crate::stage_cache::{StageArtifactKey, load_stage_artifact, stage_compiler_fingerprint};
-use crate::worker::{CompileJob, CompileKey, CompilePriority, CompileWorkerPool};
+use crate::worker::{CompileJob, CompileKey, CompilePriority, CompileWorkerPool, PsoWarmKind};
 
 #[derive(Clone)]
 pub(crate) struct PrewarmContext {
@@ -31,7 +31,6 @@ pub(crate) struct PrewarmContext {
     pub(crate) cache_dir: Option<PathBuf>,
     pub(crate) gpl_active: bool,
     pub(crate) enable_tier2: bool,
-    pub(crate) async_graphics_compile: bool,
     pub(crate) cache: Arc<CacheStore>,
     pub(crate) snapshot_worker: Option<Arc<CacheSnapshotWorker>>,
 }
@@ -279,6 +278,22 @@ fn execute_compute_registration_warm(
     }
 }
 
+fn execute_graphics_stage_registration_warm(
+    ctx: &PrewarmContext,
+    desc: &PipelineStateDescriptor,
+    stages: &[StageBytecodeOwned],
+) {
+    let stage_refs: Vec<StageBytecodeRef<'_>> =
+        stages.iter().map(StageBytecodeOwned::as_ref).collect();
+    match ctx.builder(false).warm_pipeline_stages(
+        &stage_refs,
+        desc.root_argument_layout.as_ref(),
+        desc.blend.uses_dual_src_blend(),
+    ) {
+        Ok(()) | Err(_) => {}
+    }
+}
+
 pub(crate) fn schedule_pso_registration_hint(
     ctx: &PrewarmContext,
     worker: &CompileWorkerPool,
@@ -296,7 +311,7 @@ pub(crate) fn schedule_pso_registration_hint(
         {
             return;
         }
-        let result = worker.try_enqueue_pso_warm(|| {
+        let result = worker.try_enqueue_pso_warm(PsoWarmKind::Compute, || {
             let job_ctx = ctx.clone();
             let owned_desc = Arc::clone(desc);
             let cs_digest = cs.digest;
@@ -329,34 +344,24 @@ pub(crate) fn schedule_pso_registration_hint(
         return;
     }
 
-    if ctx.async_graphics_compile || stages.is_empty() {
+    if stages.is_empty() {
         return;
     }
     let pso_digest = desc.pipeline_digest;
-    let result = worker.try_enqueue_pso_warm(|| {
+    let result = worker.try_enqueue_pso_warm(PsoWarmKind::SpeculativeGraphicsStages, || {
         let job_ctx = ctx.clone();
         let owned_desc = Arc::clone(desc);
         let owned_stages = stages.to_vec();
         CompileJob {
             key: CompileKey::PsoStages(pso_digest),
-            priority: CompilePriority::PsoRegistrationWarm,
+            priority: CompilePriority::SpeculativeGraphicsStageWarm,
             secondary_rank: 0,
             tertiary_rank: 0,
             tier2_key: None,
             counts_as_prewarm_pipeline: false,
             pso_warm_permit: None,
             work: Box::new(move || {
-                let stage_refs: Vec<StageBytecodeRef<'_>> =
-                    owned_stages.iter().map(StageBytecodeOwned::as_ref).collect();
-                if let Err(err) = job_ctx.builder(false).warm_pipeline_stages(
-                    &stage_refs,
-                    owned_desc.root_argument_layout.as_ref(),
-                    owned_desc.blend.uses_dual_src_blend(),
-                ) {
-                    eprintln!(
-                        "uvr-shader-tiers: graphics stage registration warm skipped for {pso_digest}: {err}"
-                    );
-                }
+                execute_graphics_stage_registration_warm(&job_ctx, &owned_desc, &owned_stages);
                 None
             }),
         }

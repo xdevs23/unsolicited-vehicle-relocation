@@ -51,16 +51,18 @@ pub enum CompilePriority {
     ObservedPrewarm,
     PsoRegistrationWarm,
     Tier2Optimize,
+    SpeculativeGraphicsStageWarm,
 }
 
 impl CompilePriority {
-    pub const COUNT: usize = 4;
+    pub const COUNT: usize = 5;
 
     pub const DISPATCH_ORDER: [Self; Self::COUNT] = [
         Self::UrgentAsyncDraw,
         Self::ObservedPrewarm,
         Self::PsoRegistrationWarm,
         Self::Tier2Optimize,
+        Self::SpeculativeGraphicsStageWarm,
     ];
 
     const fn same(self, other: Self) -> bool {
@@ -70,7 +72,15 @@ impl CompilePriority {
                 | (Self::ObservedPrewarm, Self::ObservedPrewarm)
                 | (Self::PsoRegistrationWarm, Self::PsoRegistrationWarm)
                 | (Self::Tier2Optimize, Self::Tier2Optimize)
+                | (
+                    Self::SpeculativeGraphicsStageWarm,
+                    Self::SpeculativeGraphicsStageWarm
+                )
         )
+    }
+
+    const fn single_worker_limit(worker_count: usize) -> usize {
+        if worker_count > 0 { 1 } else { 0 }
     }
 
     #[must_use]
@@ -106,19 +116,13 @@ impl CompilePriority {
         if self.same(Self::UrgentAsyncDraw) {
             return match regime {
                 HeadroomRegime::Boot | HeadroomRegime::Open { .. } => worker_count,
-                HeadroomRegime::Tight => {
-                    if worker_count > 0 {
-                        1
-                    } else {
-                        0
-                    }
-                }
+                HeadroomRegime::Tight => Self::single_worker_limit(worker_count),
             };
         }
         match regime {
             HeadroomRegime::Boot => {
                 if self.allowed_during_boot() {
-                    worker_count
+                    Self::single_worker_limit(worker_count)
                 } else {
                     0
                 }
@@ -156,6 +160,12 @@ pub enum HeadroomRegime {
     Boot,
     Open { concurrency: usize },
     Tight,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PsoWarmKind {
+    Compute,
+    SpeculativeGraphicsStages,
 }
 
 pub(crate) struct PsoWarmPermit {

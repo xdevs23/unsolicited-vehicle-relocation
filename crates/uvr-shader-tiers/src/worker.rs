@@ -14,8 +14,8 @@ use crate::worker_coord::{CompileCoordinatorActor, CoordCounters};
 pub(crate) use crate::worker_coord::{CoordMessage, JobOutcome, WorkerBuildMsg};
 use crate::worker_exec::{run_tier2_work, spawn_worker_actors};
 pub use crate::worker_types::{
-    CompileJob, CompileKey, CompilePriority, CompletedTier2, HeadroomRegime, Tier2Job, WorkerDrain,
-    derive_pool_worker_count,
+    CompileJob, CompileKey, CompilePriority, CompletedTier2, HeadroomRegime, PsoWarmKind, Tier2Job,
+    WorkerDrain, derive_pool_worker_count,
 };
 pub(crate) use crate::worker_types::{PsoWarmPermit, lower_current_thread_priority};
 
@@ -81,7 +81,8 @@ pub struct CompileWorkerPool {
     device: Arc<dyn GraphicsDevice>,
     coord: ActorHandle<CoordMessage>,
     workers: Vec<ActorHandle<WorkerBuildMsg>>,
-    pso_warm_reserved: Arc<AtomicUsize>,
+    compute_warm_reserved: Arc<AtomicUsize>,
+    graphics_stage_warm_reserved: Arc<AtomicUsize>,
     counters: CoordCounters,
 }
 
@@ -97,7 +98,8 @@ impl CompileWorkerPool {
         let count = worker_count.get();
         let workers = spawn_worker_actors(&device, count)?;
         let idle_workers: VecDeque<usize> = (0..count).collect();
-        let pso_warm_reserved = Arc::new(AtomicUsize::new(0));
+        let compute_warm_reserved = Arc::new(AtomicUsize::new(0));
+        let graphics_stage_warm_reserved = Arc::new(AtomicUsize::new(0));
         let counters = CoordCounters::default();
         let coord_device = Arc::clone(&device);
         let coord_workers = workers.clone();
@@ -131,7 +133,8 @@ impl CompileWorkerPool {
             device,
             coord,
             workers,
-            pso_warm_reserved,
+            compute_warm_reserved,
+            graphics_stage_warm_reserved,
             counters,
         })
     }
@@ -180,10 +183,14 @@ impl CompileWorkerPool {
 
     pub fn try_enqueue_pso_warm(
         &self,
+        kind: PsoWarmKind,
         build_job: impl FnOnce() -> CompileJob,
     ) -> Result<bool, AskError> {
-        let Some(permit) = PsoWarmPermit::try_acquire(&self.pso_warm_reserved, self.workers.len())
-        else {
+        let counter = match kind {
+            PsoWarmKind::Compute => &self.compute_warm_reserved,
+            PsoWarmKind::SpeculativeGraphicsStages => &self.graphics_stage_warm_reserved,
+        };
+        let Some(permit) = PsoWarmPermit::try_acquire(counter, self.workers.len()) else {
             return Ok(false);
         };
         let mut job = build_job();

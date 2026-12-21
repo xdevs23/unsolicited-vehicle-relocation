@@ -10,7 +10,9 @@ use uvr_gfx_core::{ContentDigest, GraphicsDevice};
 
 use crate::cache_types::PipelineCacheKind;
 use crate::tests_mock::MockDevice;
-use crate::worker::{CompileJob, CompileKey, CompilePriority, CompileWorkerPool, HeadroomRegime};
+use crate::worker::{
+    CompileJob, CompileKey, CompilePriority, CompileWorkerPool, HeadroomRegime, PsoWarmKind,
+};
 
 fn digest(tag: u8) -> ContentDigest {
     ContentDigest::from_bytes([tag; 32])
@@ -114,6 +116,7 @@ fn priority_ordering_dispatches_all_three_lanes_in_strict_order() {
     let release_tx = hold_single_worker(&pool, 0);
     let order = ConsistentCell::new(Vec::<CompilePriority>::new());
     let lanes_reverse = [
+        (4u8, CompilePriority::SpeculativeGraphicsStageWarm),
         (1u8, CompilePriority::Tier2Optimize),
         (2u8, CompilePriority::PsoRegistrationWarm),
         (3u8, CompilePriority::ObservedPrewarm),
@@ -148,6 +151,7 @@ fn priority_ordering_dispatches_all_three_lanes_in_strict_order() {
             CompilePriority::ObservedPrewarm,
             CompilePriority::PsoRegistrationWarm,
             CompilePriority::Tier2Optimize,
+            CompilePriority::SpeculativeGraphicsStageWarm,
         ]
     );
     assert_eq!(pool.prewarm_queued_count(), 1);
@@ -235,6 +239,8 @@ fn boot_and_tight_regimes_gate_lanes_and_lower_worker_priority() {
     let (boot_tx, boot_rx) = reply_channel();
     let tier2_ran = Arc::new(AtomicUsize::new(0));
     let tier2_flag = Arc::clone(&tier2_ran);
+    let spec_ran = Arc::new(AtomicUsize::new(0));
+    let spec_flag = Arc::clone(&spec_ran);
     assert_eq!(
         pool.enqueue(task_job(
             CompileKey::Pipeline(PipelineCacheKind::Graphics, digest(30)),
@@ -243,6 +249,18 @@ fn boot_and_tight_regimes_gate_lanes_and_lower_worker_priority() {
             false,
             move || {
                 assert!(tier2_flag.fetch_add(1, Ordering::SeqCst) < usize::MAX);
+            },
+        )),
+        Ok(())
+    );
+    assert_eq!(
+        pool.enqueue(task_job(
+            CompileKey::PsoStages(digest(29)),
+            CompilePriority::SpeculativeGraphicsStageWarm,
+            1,
+            false,
+            move || {
+                assert!(spec_flag.fetch_add(1, Ordering::SeqCst) < usize::MAX);
             },
         )),
         Ok(())
@@ -269,6 +287,7 @@ fn boot_and_tight_regimes_gate_lanes_and_lower_worker_priority() {
         assert_eq!(worker_nice, Some(19));
     }
     assert_eq!(tier2_ran.load(Ordering::SeqCst), 0);
+    assert_eq!(spec_ran.load(Ordering::SeqCst), 0);
 
     assert!(pool.set_regime_and_drain(HeadroomRegime::Tight).is_ok());
     let tight_prewarm_ran = Arc::new(AtomicUsize::new(0));
@@ -289,6 +308,7 @@ fn boot_and_tight_regimes_gate_lanes_and_lower_worker_priority() {
     assert_eq!(tight_prewarm_ran.load(Ordering::SeqCst), 0);
     assert!(pool.flush_and_drain().is_ok());
     assert_eq!(tier2_ran.load(Ordering::SeqCst), 1);
+    assert_eq!(spec_ran.load(Ordering::SeqCst), 1);
     assert_eq!(tight_prewarm_ran.load(Ordering::SeqCst), 1);
 }
 
@@ -304,10 +324,10 @@ fn atomic_pso_warm_cap_blocks_burst_and_releases_permits_on_completion() {
         let mut bytes = [0u8; 32];
         bytes[0..2].copy_from_slice(&idx.to_le_bytes());
         let done = Arc::clone(&executed);
-        match pool.try_enqueue_pso_warm(|| {
+        match pool.try_enqueue_pso_warm(PsoWarmKind::SpeculativeGraphicsStages, || {
             task_job(
                 CompileKey::PsoStages(ContentDigest::from_bytes(bytes)),
-                CompilePriority::PsoRegistrationWarm,
+                CompilePriority::SpeculativeGraphicsStageWarm,
                 0,
                 false,
                 move || {
@@ -326,10 +346,10 @@ fn atomic_pso_warm_cap_blocks_burst_and_releases_permits_on_completion() {
     assert!(pool.flush_and_drain().is_ok());
     assert_eq!(executed.load(Ordering::SeqCst), 2);
 
-    let after = pool.try_enqueue_pso_warm(|| {
+    let after = pool.try_enqueue_pso_warm(PsoWarmKind::SpeculativeGraphicsStages, || {
         task_job(
             CompileKey::PsoStages(digest(0xEE)),
-            CompilePriority::PsoRegistrationWarm,
+            CompilePriority::SpeculativeGraphicsStageWarm,
             0,
             false,
             || {},
