@@ -2,7 +2,22 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use uvr_shader_core::{AtomicOp, BlockId, IrBlock, IrModule, IrOp};
+use uvr_shader_core::{AtomicOp, BlockId, IrBlock, IrModule, IrOp, IrType, ScalarType, ValueId};
+
+pub fn collect_const_scalars(ordered_blocks: &[&IrBlock]) -> BTreeMap<ValueId, (ScalarType, u64)> {
+    let mut const_ints = BTreeMap::new();
+    for block in ordered_blocks {
+        for inst in &block.instructions {
+            if let Some(res_id) = inst.result
+                && let IrOp::Const { bits } = inst.op
+                && let IrType::Scalar(scalar) = inst.result_type
+            {
+                const_ints.extend([(res_id, (scalar, bits))]);
+            }
+        }
+    }
+    const_ints
+}
 
 pub(crate) const fn atomic_uses_cas_loop(op: AtomicOp) -> bool {
     matches!(
@@ -11,7 +26,12 @@ pub(crate) const fn atomic_uses_cas_loop(op: AtomicOp) -> bool {
     )
 }
 
-pub fn block_splits_inline(block: &IrBlock, use_demote_ext: bool, has_padded_tail: bool) -> bool {
+pub fn block_splits_inline(
+    block: &IrBlock,
+    use_demote_ext: bool,
+    has_padded_tail: bool,
+    select_splits_inline: bool,
+) -> bool {
     block.instructions.iter().any(|inst| match &inst.op {
         IrOp::BufferStore { predicate, .. }
         | IrOp::BufferAtomicCompareExchange { predicate, .. }
@@ -37,6 +57,7 @@ pub fn block_splits_inline(block: &IrBlock, use_demote_ext: bool, has_padded_tai
         | IrOp::GlobalAtomic { .. }
         | IrOp::GlobalAtomicCompareExchange { .. } => true,
         IrOp::Demote { predicate } => predicate.is_some() || !use_demote_ext,
+        IrOp::Select { .. } => select_splits_inline,
         _ => false,
     })
 }

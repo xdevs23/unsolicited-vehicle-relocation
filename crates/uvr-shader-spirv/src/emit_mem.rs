@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 
 use rspirv::dr::{InsertPoint, Instruction};
-use spirv::{MemorySemantics, Op, Scope, SelectionControl, StorageClass, Word};
+use spirv::{MemorySemantics, Op, Scope, StorageClass, Word};
 use uvr_shader_core::{
     EmissionErrorKind, IrOp, IrType, MemoryScope, ScalarType, ShaderError, ValueId,
 };
@@ -27,7 +27,7 @@ impl Emitter<'_> {
         let then_label = self.builder.id();
         let merge_label = self.builder.id();
         self.builder
-            .selection_merge(merge_label, SelectionControl::NONE)
+            .selection_merge(merge_label, self.plan.guarded_selection_control)
             .map_err(|_| self.err(EmissionErrorKind::BuilderFailed))?;
         self.builder
             .branch_conditional(cond, then_label, merge_label, [])
@@ -75,7 +75,7 @@ impl Emitter<'_> {
         let then_label = self.builder.id();
         let merge_label = self.builder.id();
         self.builder
-            .selection_merge(merge_label, SelectionControl::NONE)
+            .selection_merge(merge_label, self.plan.guarded_selection_control)
             .map_err(|_| self.err(EmissionErrorKind::BuilderFailed))?;
         self.builder
             .branch_conditional(cond, then_label, merge_label, [])
@@ -410,7 +410,7 @@ impl Emitter<'_> {
         let kill_label = self.builder.id();
         let merge_label = self.builder.id();
         self.builder
-            .selection_merge(merge_label, SelectionControl::NONE)
+            .selection_merge(merge_label, self.plan.guarded_selection_control)
             .map_err(|_| self.err(EmissionErrorKind::BuilderFailed))?;
         self.builder
             .branch_conditional(cond, kill_label, merge_label, [])

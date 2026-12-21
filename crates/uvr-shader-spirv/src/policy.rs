@@ -1,9 +1,14 @@
 // SPDX-License-Identifier: MIT
 
+use std::collections::BTreeSet;
+
+use spirv::{LoopControl, SelectionControl};
 use uvr_shader_core::{
-    EmissionErrorKind, IrModule, LoweringFeatureFlags, LoweringTarget, ShaderError, ShaderStage,
+    BranchLoweringPolicy, EmissionErrorKind, IrModule, LoopControlPolicy, LoweringFeatureFlags,
+    LoweringProfile, LoweringTarget, SelectLoweringPolicy, ShaderError, ShaderStage, ValueId,
 };
 
+use crate::policy_precision::{compute_relaxed_precision, scan_packed_16bit_vectors};
 use crate::policy_scan::{ModuleUsage, scan_module};
 use crate::policy_wave::resolve_wave_lowering;
 
@@ -57,10 +62,20 @@ pub struct LoweringPlan {
     pub shared_mem_words: u32,
     pub uniform_vec4_count: u32,
     pub active_features: LoweringFeatureFlags,
+    pub selection_control: SelectionControl,
+    pub guarded_selection_control: SelectionControl,
+    pub loop_control: LoopControl,
+    pub select_lowering: SelectLoweringPolicy,
+    pub relaxed_outputs: BTreeSet<u32>,
+    pub relaxed_values: BTreeSet<ValueId>,
     pub usage: ModuleUsage,
 }
 
 impl LoweringPlan {
+    #[must_use]
+    pub const fn select_splits_inline(&self) -> bool {
+        matches!(self.select_lowering, SelectLoweringPolicy::StructuredBranch)
+    }
     #[must_use]
     pub const fn native_f16(&self) -> bool {
         self.active_features.contains(LoweringFeatureFlags::FLOAT16)
@@ -197,10 +212,60 @@ fn validate_stage_and_mesh(module: &IrModule, target: &LoweringTarget) -> Result
     Ok(())
 }
 
-pub fn plan_lowering(
+fn resolve_active_features(
     module: &IrModule,
-    target: &LoweringTarget,
+    usage: &ModuleUsage,
+    profile: &LoweringProfile,
+) -> LoweringFeatureFlags {
+    let packed = scan_packed_16bit_vectors(module);
+    let mut active_features = usage.feature_needs.intersection(profile.target.features);
+    if !profile.precision.native_f16()
+        || (packed.float_vectors && !profile.precision.packed_16bit_math())
+    {
+        active_features.remove(LoweringFeatureFlags::FLOAT16);
+    }
+    if !profile.precision.native_i16()
+        || (packed.int_vectors && !profile.precision.packed_16bit_math())
+    {
+        active_features.remove(LoweringFeatureFlags::INT16);
+    }
+    if !profile.control_flow.prefer_demote_to_helper {
+        active_features.remove(LoweringFeatureFlags::DEMOTE_TO_HELPER);
+    }
+    if module.stage == ShaderStage::Fragment && profile.target.dual_src_blend() {
+        active_features.insert(LoweringFeatureFlags::DUAL_SRC_BLEND);
+    }
+    active_features
+}
+
+const fn resolve_control_hints(
+    profile: &LoweringProfile,
+) -> (SelectionControl, SelectionControl, LoopControl) {
+    let (selection_control, guarded_selection_control) = match profile.control_flow.branch_lowering
+    {
+        BranchLoweringPolicy::DriverDefault => (SelectionControl::NONE, SelectionControl::NONE),
+        BranchLoweringPolicy::PreferPredicatedSelect => {
+            (SelectionControl::FLATTEN, SelectionControl::NONE)
+        }
+        BranchLoweringPolicy::PreferStructuredBranch => (
+            SelectionControl::DONT_FLATTEN,
+            SelectionControl::DONT_FLATTEN,
+        ),
+    };
+    let loop_control = match profile.control_flow.loop_control {
+        LoopControlPolicy::DriverDefault => LoopControl::NONE,
+        LoopControlPolicy::DontUnroll => LoopControl::DONT_UNROLL,
+        LoopControlPolicy::PreferUnroll => LoopControl::UNROLL,
+    };
+    (selection_control, guarded_selection_control, loop_control)
+}
+
+pub fn plan_lowering_with_profile(
+    module: &IrModule,
+    raw_profile: &LoweringProfile,
 ) -> Result<LoweringPlan, ShaderError> {
+    let profile = raw_profile.sanitized();
+    let target = &profile.target;
     let stage = module.stage;
     validate_stage_and_mesh(module, target)?;
     if module.blocks.is_empty() {
@@ -234,11 +299,10 @@ pub fn plan_lowering(
         });
     }
 
-    let wave = resolve_wave_lowering(module, target, &mut usage)?;
+    let wave = resolve_wave_lowering(module, &profile, &mut usage)?;
     validate_required_target_features(stage, &usage, target)?;
 
     let local_size = wave.local_size;
-
     if stage == ShaderStage::Compute
         && let Some(max_subgroups) = target.max_compute_workgroup_subgroups
     {
@@ -256,10 +320,15 @@ pub fn plan_lowering(
         }
     }
 
-    let mut active_features = usage.feature_needs.intersection(target.features);
-    if stage == ShaderStage::Fragment && target.dual_src_blend() {
-        active_features.insert(LoweringFeatureFlags::DUAL_SRC_BLEND);
-    }
+    let active_features = resolve_active_features(module, &usage, &profile);
+    let (selection_control, guarded_selection_control, loop_control) =
+        resolve_control_hints(&profile);
+    let relaxed = compute_relaxed_precision(
+        module,
+        &usage,
+        profile.precision,
+        active_features.contains(LoweringFeatureFlags::FLOAT16),
+    );
     let shared_mem_words = match module.mesh.as_ref() {
         Some(mesh) if stage == ShaderStage::Mesh && mesh.lds_bytes > 0 => {
             mesh.lds_bytes.div_ceil(4).max(1)
@@ -277,6 +346,12 @@ pub fn plan_lowering(
         shared_mem_words,
         uniform_vec4_count,
         active_features,
+        selection_control,
+        guarded_selection_control,
+        loop_control,
+        select_lowering: profile.control_flow.select_lowering,
+        relaxed_outputs: relaxed.outputs,
+        relaxed_values: relaxed.values,
         usage,
     })
 }

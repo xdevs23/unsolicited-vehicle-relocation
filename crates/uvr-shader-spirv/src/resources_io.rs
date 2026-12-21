@@ -208,6 +208,9 @@ pub fn declare_io_and_builtins(
         } else {
             builder.decorate(var, Decoration::Location, [Operand::LiteralBit32(location)]);
         }
+        if stage == ShaderStage::Fragment && plan.relaxed_outputs.contains(&location) {
+            builder.decorate(var, Decoration::RelaxedPrecision, []);
+        }
         res.interface_vars.push(var);
         res.outputs
             .extend([(location, InterfaceVar { var, var_ir_ty })]);

@@ -4,18 +4,20 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use rspirv::binary::Assemble;
 use rspirv::dr::{Builder, Operand};
-use spirv::{AddressingModel, FunctionControl, LoopControl, MemoryModel, SelectionControl, Word};
+use spirv::{AddressingModel, FunctionControl, MemoryModel, Word};
 use uvr_shader_core::{
-    BlockId, EmissionErrorKind, IrBlock, IrErrorKind, IrModule, IrOp, IrType, LoweringTarget,
-    ShaderError, SpirvBinary,
+    BlockId, EmissionErrorKind, IrBlock, IrErrorKind, IrModule, IrOp, LoweringProfile, ShaderError,
+    SpirvBinary,
 };
 
-use crate::cfg_order::{block_splits_inline, find_block_loop_merge, order_blocks_rpo};
+use crate::cfg_order::{
+    block_splits_inline, collect_const_scalars, find_block_loop_merge, order_blocks_rpo,
+};
 use crate::dual_analysis::compute_dual_values;
 use crate::emit_buffer_stride_table::emit_table_lookup_helpers;
 use crate::emit_global::collect_u64_add_const;
 use crate::emit_ops::{Emitter, PendingPhi, PhiHalf};
-use crate::policy::plan_lowering;
+use crate::policy::plan_lowering_with_profile;
 use crate::resources::{
     declare_resources, emit_capabilities_and_extensions, emit_execution_modes,
     execution_model_for_stage,
@@ -48,6 +50,29 @@ impl Emitter<'_> {
             .extend([((src_block, target_block), self.current_label)]);
     }
 
+    fn push_pending_phi(
+        &mut self,
+        block_id: BlockId,
+        block_index: usize,
+        phi_ty: Word,
+        incoming: &[(BlockId, uvr_shader_core::ValueId)],
+        half: Option<PhiHalf>,
+    ) -> Result<Word, ShaderError> {
+        let word = self
+            .builder
+            .phi(phi_ty, None, [])
+            .map_err(|_| self.err(EmissionErrorKind::BuilderFailed))?;
+        let inst_index = self.current_block_inst_len(block_index)? - 1;
+        self.pending_phis.push(PendingPhi {
+            block_id,
+            block_index,
+            inst_index,
+            incoming: incoming.to_vec(),
+            half,
+        });
+        Ok(word)
+    }
+
     fn emit_block_phis(&mut self, block: &IrBlock) -> Result<(), ShaderError> {
         let emulate = self.plan.wave_lowering.is_emulate_wave64();
         for inst in &block.instructions {
@@ -61,51 +86,29 @@ impl Emitter<'_> {
             let Some(block_index) = self.builder.selected_block() else {
                 return Err(self.err(EmissionErrorKind::BuilderFailed));
             };
-            if emulate && self.dual_values.contains(&result_id) {
-                let lo = self
-                    .builder
-                    .phi(phi_ty, None, [])
-                    .map_err(|_| self.err(EmissionErrorKind::BuilderFailed))?;
-                let lo_idx = self.current_block_inst_len(block_index)? - 1;
-                self.pending_phis.push(PendingPhi {
-                    block_id: block.id,
+            let emitted = if emulate && self.dual_values.contains(&result_id) {
+                let lo = self.push_pending_phi(
+                    block.id,
                     block_index,
-                    inst_index: lo_idx,
-                    incoming: incoming.clone(),
-                    half: Some(PhiHalf::Lo),
-                });
-                let hi = self
-                    .builder
-                    .phi(phi_ty, None, [])
-                    .map_err(|_| self.err(EmissionErrorKind::BuilderFailed))?;
-                let hi_idx = self.current_block_inst_len(block_index)? - 1;
-                self.pending_phis.push(PendingPhi {
-                    block_id: block.id,
+                    phi_ty,
+                    incoming,
+                    Some(PhiHalf::Lo),
+                )?;
+                let hi = self.push_pending_phi(
+                    block.id,
                     block_index,
-                    inst_index: hi_idx,
-                    incoming: incoming.clone(),
-                    half: Some(PhiHalf::Hi),
-                });
-                self.values
-                    .extend([(result_id, (inst.result_type, EmittedValue::Dual { lo, hi }))]);
+                    phi_ty,
+                    incoming,
+                    Some(PhiHalf::Hi),
+                )?;
+                EmittedValue::Dual { lo, hi }
             } else {
-                let phi_word = self
-                    .builder
-                    .phi(phi_ty, None, [])
-                    .map_err(|_| self.err(EmissionErrorKind::BuilderFailed))?;
-                let inst_index = self.current_block_inst_len(block_index)? - 1;
-                self.pending_phis.push(PendingPhi {
-                    block_id: block.id,
-                    block_index,
-                    inst_index,
-                    incoming: incoming.clone(),
-                    half: None,
-                });
-                self.values.extend([(
-                    result_id,
-                    (inst.result_type, EmittedValue::Single(phi_word)),
-                )]);
-            }
+                let phi_word =
+                    self.push_pending_phi(block.id, block_index, phi_ty, incoming, None)?;
+                EmittedValue::Single(phi_word)
+            };
+            self.values
+                .extend([(result_id, (inst.result_type, emitted))]);
         }
         Ok(())
     }
@@ -166,7 +169,7 @@ impl Emitter<'_> {
             let merge_label = self.entry_label(merge_blk)?;
             if merge_label != self.current_label {
                 self.builder
-                    .selection_merge(merge_label, SelectionControl::NONE)
+                    .selection_merge(merge_label, self.plan.selection_control)
                     .map_err(|_| self.err(EmissionErrorKind::BuilderFailed))?;
             }
         }
@@ -196,7 +199,7 @@ impl Emitter<'_> {
                     let merge_label = self.entry_label(*merge_block)?;
                     let cont_label = self.entry_label(*continue_block)?;
                     self.builder
-                        .loop_merge(merge_label, cont_label, LoopControl::NONE, [])
+                        .loop_merge(merge_label, cont_label, self.plan.loop_control, [])
                         .map_err(|_| self.err(EmissionErrorKind::BuilderFailed))?;
                     *emitted_loop_merge = true;
                 }
@@ -240,6 +243,7 @@ impl Emitter<'_> {
             other => {
                 let emitted = self.emit_value_op(other, inst.result, inst.result_type)?;
                 if let Some(res_id) = inst.result {
+                    self.decorate_relaxed_result(res_id, other, emitted);
                     self.values.extend([(res_id, (inst.result_type, emitted))]);
                 }
                 Ok(false)
@@ -272,6 +276,7 @@ impl Emitter<'_> {
                 block,
                 self.plan.use_demote_ext(),
                 self.plan.wave_lowering.padded_tail_threads().is_some(),
+                self.plan.select_splits_inline(),
             );
         let mut synthetic_continue: Option<Word> = None;
         let mut emitted_loop_merge = false;
@@ -289,7 +294,7 @@ impl Emitter<'_> {
                 self.entry_label(cont_blk)?
             };
             self.builder
-                .loop_merge(merge_label, cont_label, LoopControl::NONE, [])
+                .loop_merge(merge_label, cont_label, self.plan.loop_control, [])
                 .map_err(|_| self.err(EmissionErrorKind::BuilderFailed))?;
             self.builder
                 .branch(body_label)
@@ -392,8 +397,11 @@ impl Emitter<'_> {
     }
 }
 
-pub fn emit_module(module: &IrModule, target: &LoweringTarget) -> Result<SpirvBinary, ShaderError> {
-    let plan = plan_lowering(module, target)?;
+pub fn emit_module_with_profile(
+    module: &IrModule,
+    profile: &LoweringProfile,
+) -> Result<SpirvBinary, ShaderError> {
+    let plan = plan_lowering_with_profile(module, profile)?;
     let stage = module.stage;
     let mut builder = Builder::new();
     builder.set_version(1, 5);
@@ -434,17 +442,7 @@ pub fn emit_module(module: &IrModule, target: &LoweringTarget) -> Result<SpirvBi
     } else {
         BTreeSet::new()
     };
-    let mut const_ints = BTreeMap::new();
-    for block in &ordered_blocks {
-        for inst in &block.instructions {
-            if let Some(res_id) = inst.result
-                && let IrOp::Const { bits } = inst.op
-                && let IrType::Scalar(scalar) = inst.result_type
-            {
-                const_ints.extend([(res_id, (scalar, bits))]);
-            }
-        }
-    }
+    let const_ints = collect_const_scalars(&ordered_blocks);
     let u64_add_const = collect_u64_add_const(&ordered_blocks, &const_ints);
 
     let mut emitter = Emitter {

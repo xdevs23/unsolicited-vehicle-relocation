@@ -25,6 +25,7 @@ mod emit_ops;
 mod emit_subgroup;
 mod emit_subgroup_w64;
 mod policy;
+mod policy_precision;
 mod policy_scan;
 mod policy_scan_broadcast;
 mod policy_scan_image;
@@ -65,6 +66,12 @@ mod tests_image_validation;
 #[cfg(test)]
 mod tests_mesh;
 #[cfg(test)]
+mod tests_profile_control_flow;
+#[cfg(test)]
+mod tests_profile_precision;
+#[cfg(test)]
+mod tests_profile_subgroup;
+#[cfg(test)]
 mod tests_sampler_heap;
 #[cfg(test)]
 mod tests_spirv_audit;
@@ -83,14 +90,23 @@ mod tests_wave64_reduction;
 
 use uvr_registry_core::LayerStore;
 use uvr_shader_core::{
-    IrModule, LoweringTarget, ShaderError, SpirvBinary, SpirvEmitter, SpirvEmitterSlot,
+    IrModule, LoweringProfile, LoweringTarget, ShaderError, SpirvBinary, SpirvEmitter,
+    SpirvEmitterSlot,
 };
 
 struct SpirvIrEmitter;
 
 impl SpirvEmitter for SpirvIrEmitter {
     fn emit(&self, module: &IrModule, target: &LoweringTarget) -> Result<SpirvBinary, ShaderError> {
-        emit_cfg::emit_module(module, target)
+        emit_cfg::emit_module_with_profile(module, &LoweringProfile::from_target(*target))
+    }
+
+    fn emit_with_profile(
+        &self,
+        module: &IrModule,
+        profile: &LoweringProfile,
+    ) -> Result<SpirvBinary, ShaderError> {
+        emit_cfg::emit_module_with_profile(module, profile)
     }
 }
 
