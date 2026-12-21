@@ -14,6 +14,10 @@ mod mailbox;
 #[forbid(unsafe_code)]
 mod once;
 #[forbid(unsafe_code)]
+mod persistent_map;
+#[forbid(unsafe_code)]
+mod persistent_node;
+#[forbid(unsafe_code)]
 mod pool;
 #[forbid(unsafe_code)]
 mod pool_types;
@@ -39,6 +43,7 @@ pub use error::{AskError, DrainPushError, PoolClosedError, SendError, SpawnError
 pub use fork_join::{default_parallelism, fork_join, fork_join_all};
 pub use mailbox::{Backpressure, Coalesce, DeliveryMode, Intake, MergeQueue};
 pub use once::OnceInit;
+pub use persistent_map::{MapEntry, MapIter, OccupiedMapEntry, PersistentMap, VacantMapEntry};
 pub use pool::{PriorityPool, PriorityPoolHandle};
 pub use pool_types::{HeadroomGate, PoolMetrics, Priority, UnlimitedHeadroom};
 pub use reactor::{

@@ -1,11 +1,10 @@
 // SPDX-License-Identifier: MIT
 
-use std::collections::btree_map::Entry;
 use std::mem::size_of;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use uvr_actor::PublishedMap;
+use uvr_actor::{MapEntry as Entry, PublishedMap};
 use uvr_bridge_abi::ComInterfaceId;
 use uvr_guest_mem::{arg_u32_at, read_aligned, validate_ptr_alignment, write_aligned};
 use uvr_runtime_core::{

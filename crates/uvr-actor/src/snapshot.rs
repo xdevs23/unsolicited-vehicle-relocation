@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: MIT
 
 use std::borrow::Borrow;
-use std::collections::BTreeMap;
 use std::ops::Deref;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
+use crate::persistent_map::{MapIter, PersistentMap};
 use crate::sync::{lock_unpoisoned, read_unpoisoned, write_unpoisoned};
 
 struct LatestInner<T> {
@@ -249,7 +249,7 @@ impl<T> ConsistentReader<T> {
 }
 
 pub struct MapSnapshot<K, V> {
-    snapshot: Snapshot<BTreeMap<K, Arc<V>>>,
+    snapshot: Snapshot<PersistentMap<K, Arc<V>>>,
 }
 
 impl<K, V> Clone for MapSnapshot<K, V> {
@@ -285,14 +285,24 @@ impl<K, V> MapSnapshot<K, V> {
         self.snapshot.get(key)
     }
 
-    pub fn iter(&self) -> std::collections::btree_map::Iter<'_, K, Arc<V>> {
+    #[must_use]
+    pub fn contains_key<Q>(&self, key: &Q) -> bool
+    where
+        K: Borrow<Q> + Ord,
+        Q: Ord + ?Sized,
+    {
+        self.snapshot.contains_key(key)
+    }
+
+    #[must_use]
+    pub fn iter(&self) -> MapIter<'_, K, Arc<V>> {
         self.snapshot.iter()
     }
 }
 
 impl<'a, K, V> IntoIterator for &'a MapSnapshot<K, V> {
     type Item = (&'a K, &'a Arc<V>);
-    type IntoIter = std::collections::btree_map::Iter<'a, K, Arc<V>>;
+    type IntoIter = MapIter<'a, K, Arc<V>>;
 
     fn into_iter(self) -> Self::IntoIter {
         self.iter()
@@ -300,7 +310,7 @@ impl<'a, K, V> IntoIterator for &'a MapSnapshot<K, V> {
 }
 
 pub struct PublishedMap<K, V> {
-    cell: ConsistentCell<BTreeMap<K, Arc<V>>>,
+    cell: ConsistentCell<PersistentMap<K, Arc<V>>>,
 }
 
 impl<K, V> Clone for PublishedMap<K, V> {
@@ -327,7 +337,7 @@ where
     #[must_use]
     pub fn new() -> Self {
         Self {
-            cell: ConsistentCell::new(BTreeMap::new()),
+            cell: ConsistentCell::new(PersistentMap::new()),
         }
     }
 
@@ -345,6 +355,15 @@ where
         Q: Ord + ?Sized,
     {
         self.cell.read().get(key).map(Arc::clone)
+    }
+
+    #[must_use]
+    pub fn contains_key<Q>(&self, key: &Q) -> bool
+    where
+        K: Borrow<Q>,
+        Q: Ord + ?Sized,
+    {
+        self.cell.read().contains_key(key)
     }
 
     #[must_use]
@@ -374,12 +393,12 @@ where
     }
 
     pub fn clear(&self) {
-        self.cell.modify(|_| (BTreeMap::new(), ()));
+        self.cell.modify(|_| (PersistentMap::new(), ()));
     }
 
     pub fn modify<F, R>(&self, update: F) -> R
     where
-        F: FnOnce(&mut BTreeMap<K, Arc<V>>) -> R,
+        F: FnOnce(&mut PersistentMap<K, Arc<V>>) -> R,
     {
         self.cell.modify(|current| {
             let mut next = current.clone();
@@ -397,7 +416,7 @@ where
 }
 
 pub struct PublishedMapReader<K, V> {
-    reader: ConsistentReader<BTreeMap<K, Arc<V>>>,
+    reader: ConsistentReader<PersistentMap<K, Arc<V>>>,
 }
 
 impl<K, V> Clone for PublishedMapReader<K, V> {
@@ -423,6 +442,15 @@ impl<K, V> PublishedMapReader<K, V> {
         Q: Ord + ?Sized,
     {
         self.reader.read().get(key).map(Arc::clone)
+    }
+
+    #[must_use]
+    pub fn contains_key<Q>(&self, key: &Q) -> bool
+    where
+        K: Borrow<Q> + Ord,
+        Q: Ord + ?Sized,
+    {
+        self.reader.read().contains_key(key)
     }
 
     #[must_use]

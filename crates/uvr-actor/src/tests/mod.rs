@@ -2,6 +2,7 @@
 
 mod actor;
 mod mailbox;
+mod persistent_map;
 mod pool;
 mod reactor;
 mod ring;
