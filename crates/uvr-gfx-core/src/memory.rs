@@ -107,6 +107,13 @@ impl fmt::Display for ObserverId {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct BufferUploadSlice<'a> {
+    pub dst: BufferHandle,
+    pub dst_offset: u64,
+    pub data: &'a [u8],
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StagingUploadResult {
     pub ticket: Option<SubmissionTicket>,

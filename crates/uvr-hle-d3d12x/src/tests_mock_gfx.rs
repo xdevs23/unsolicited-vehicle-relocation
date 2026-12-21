@@ -10,16 +10,17 @@ use std::num::NonZeroU64;
 use std::sync::Arc;
 
 use uvr_gfx_core::{
-    BufferDesc, BufferHandle, BufferUsageFlags, ColorSpacePreference, CompiledShaderStage,
-    CreatedPipeline, CreatedPipelineLibrary, DeviceOpenRequest, DisplayHandle, DrawVariantKey,
-    GfxError, GpuCapabilities, GpuFeatureFlags, GpuPressureObserver, GraphicsBackend,
-    GraphicsDevice, ImageDesc, ImageHandle, ImageUsageFlags, MemoryBudgetSnapshot, MemoryPoolStats,
-    MemoryRole, ObserverId, PipelineHandle, PipelineLayoutDesc, PipelineLayoutHandle,
-    PipelineLibraryHandle, PipelineLibraryPart, PipelineLinkMode, PipelineStateDescriptor,
-    PipelineTimestampSample, PixelFormat, PresentModeKind, PresentSurfaceProvider, PresentTarget,
-    PresentationFailureKind, QueueRole, ReclaimOutcome, RecordedGpuOp, SamplerHeapSetHandle,
-    SamplerHeapUpdate, StagingUploadResult, SubmissionTicket, SurfaceExtent, SurfaceFormatKind,
-    SurfaceHandleOwner, Swapchain, SwapchainConfig, SwapchainInfo, UploadRoute, WindowHandle,
+    BufferDesc, BufferHandle, BufferUploadSlice, BufferUsageFlags, ColorSpacePreference,
+    CompiledShaderStage, CreatedPipeline, CreatedPipelineLibrary, DeviceOpenRequest, DisplayHandle,
+    DrawVariantKey, GfxError, GpuCapabilities, GpuFeatureFlags, GpuPressureObserver,
+    GraphicsBackend, GraphicsDevice, ImageDesc, ImageHandle, ImageUsageFlags, MemoryBudgetSnapshot,
+    MemoryPoolStats, MemoryRole, ObserverId, PipelineHandle, PipelineLayoutDesc,
+    PipelineLayoutHandle, PipelineLibraryHandle, PipelineLibraryPart, PipelineLinkMode,
+    PipelineStateDescriptor, PipelineTimestampSample, PixelFormat, PresentModeKind,
+    PresentSurfaceProvider, PresentTarget, PresentationFailureKind, QueueRole, ReclaimOutcome,
+    RecordedGpuOp, SamplerHeapSetHandle, SamplerHeapUpdate, StagingUploadResult, SubmissionTicket,
+    SurfaceExtent, SurfaceFormatKind, SurfaceHandleOwner, Swapchain, SwapchainConfig,
+    SwapchainInfo, UploadRoute, WindowHandle,
 };
 
 pub use self::actor::MockGpuHandle;
@@ -42,6 +43,7 @@ pub struct MockGpuState {
     pub next_sampler_heap: u64,
     pub next_point: u64,
     pub created_buffers: usize,
+    pub create_buffers_batch_sizes: Vec<usize>,
     pub created_buffer_roles: Vec<(BufferHandle, MemoryRole)>,
     pub created_buffer_usages: Vec<(BufferHandle, BufferUsageFlags)>,
     pub bda_support: BdaSupport,
@@ -61,6 +63,7 @@ pub struct MockGpuState {
     pub fail_presentation_open: bool,
     pub fail_unorm_swapchain: bool,
     pub uploads: Vec<(BufferHandle, u64, Vec<u8>)>,
+    pub upload_buffers_batch_sizes: Vec<usize>,
     pub submitted_ops: Vec<RecordedGpuOp>,
     pub submitted_waits: Vec<Vec<SubmissionTicket>>,
     pub fail_next_upload_count: u32,
@@ -155,6 +158,13 @@ impl MockGraphicsDevice {
             .ask(|reply| MockGpuMsg::Resource(MockResourceMsg::NextId(reply)))
     }
 
+    fn next_pipeline(&self) -> Result<CreatedPipeline, GfxError> {
+        Ok(CreatedPipeline {
+            handle: PipelineHandle::new(self.next_id()?),
+            driver_cache_hit: false,
+        })
+    }
+
     fn require_bda(&self) -> Result<(), GfxError> {
         self.caps
             .features
@@ -210,6 +220,19 @@ impl GraphicsDevice for MockGraphicsDevice {
         }
         self.state
             .ask(|reply| MockGpuMsg::Resource(MockResourceMsg::CreateBuffer(*desc, reply)))
+    }
+
+    fn create_buffers(
+        &self,
+        descs: &[BufferDesc],
+    ) -> Result<Vec<Result<BufferHandle, GfxError>>, GfxError> {
+        let bda = self
+            .caps
+            .features
+            .contains(GpuFeatureFlags::BUFFER_DEVICE_ADDRESS);
+        Ok(self.state.ask(|reply| {
+            MockGpuMsg::Resource(MockResourceMsg::CreateBuffers(descs.to_vec(), bda, reply))
+        }))
     }
 
     fn destroy_buffer(&self, handle: BufferHandle) -> Result<(), GfxError> {
@@ -291,6 +314,19 @@ impl GraphicsDevice for MockGraphicsDevice {
             bytes_copied: u64::try_from(data.len()).unwrap_or(0),
             route: UploadRoute::DirectWrite,
         })
+    }
+
+    fn upload_buffers(
+        &self,
+        uploads: &[BufferUploadSlice<'_>],
+    ) -> Result<Vec<Result<StagingUploadResult, GfxError>>, GfxError> {
+        let owned: Vec<(BufferHandle, u64, Vec<u8>)> = uploads
+            .iter()
+            .map(|u| (u.dst, u.dst_offset, u.data.to_vec()))
+            .collect();
+        Ok(self
+            .state
+            .ask(|reply| MockGpuMsg::Execution(MockExecutionMsg::UploadBuffers(owned, reply))))
     }
 
     fn submit_ops(
@@ -378,10 +414,7 @@ impl GraphicsDevice for MockGraphicsDevice {
         _layout: PipelineLayoutHandle,
         _mode: PipelineLinkMode,
     ) -> Result<CreatedPipeline, GfxError> {
-        Ok(CreatedPipeline {
-            handle: PipelineHandle::new(self.next_id()?),
-            driver_cache_hit: false,
-        })
+        self.next_pipeline()
     }
 
     fn create_monolithic_graphics_pipeline(
@@ -391,10 +424,7 @@ impl GraphicsDevice for MockGraphicsDevice {
         _stages: &[CompiledShaderStage],
         _layout: PipelineLayoutHandle,
     ) -> Result<CreatedPipeline, GfxError> {
-        Ok(CreatedPipeline {
-            handle: PipelineHandle::new(self.next_id()?),
-            driver_cache_hit: false,
-        })
+        self.next_pipeline()
     }
 
     fn create_compute_pipeline(
@@ -402,10 +432,7 @@ impl GraphicsDevice for MockGraphicsDevice {
         _stage: &CompiledShaderStage,
         _layout: PipelineLayoutHandle,
     ) -> Result<CreatedPipeline, GfxError> {
-        Ok(CreatedPipeline {
-            handle: PipelineHandle::new(self.next_id()?),
-            driver_cache_hit: false,
-        })
+        self.next_pipeline()
     }
 
     fn destroy_pipeline(&self, _handle: PipelineHandle) -> Result<(), GfxError> {

@@ -3,13 +3,13 @@
 use std::sync::Arc;
 
 use uvr_gfx_core::{
-    BufferDesc, BufferHandle, CompiledShaderStage, CreatedPipeline, CreatedPipelineLibrary,
-    DrawVariantKey, GfxError, GpuCapabilities, GpuPressureObserver, GraphicsDevice, ImageDesc,
-    ImageHandle, MemoryBudgetSnapshot, MemoryPoolStats, ObserverId, PipelineHandle,
-    PipelineLayoutDesc, PipelineLayoutHandle, PipelineLibraryHandle, PipelineLibraryPart,
-    PipelineLinkMode, PipelineStateDescriptor, PipelineTimestampSample, PressureCause, QueueRole,
-    ReclaimOutcome, RecordedGpuOp, SamplerHeapSetHandle, SamplerHeapUpdate, StagingUploadResult,
-    SubmissionTicket, Swapchain, SwapchainConfig,
+    BufferDesc, BufferHandle, BufferUploadSlice, CompiledShaderStage, CreatedPipeline,
+    CreatedPipelineLibrary, DrawVariantKey, GfxError, GpuCapabilities, GpuPressureObserver,
+    GraphicsDevice, ImageDesc, ImageHandle, MemoryBudgetSnapshot, MemoryPoolStats, ObserverId,
+    PipelineHandle, PipelineLayoutDesc, PipelineLayoutHandle, PipelineLibraryHandle,
+    PipelineLibraryPart, PipelineLinkMode, PipelineStateDescriptor, PipelineTimestampSample,
+    PressureCause, QueueRole, ReclaimOutcome, RecordedGpuOp, SamplerHeapSetHandle,
+    SamplerHeapUpdate, StagingUploadResult, SubmissionTicket, Swapchain, SwapchainConfig,
 };
 
 use crate::device::VulkanDevice;
@@ -17,6 +17,7 @@ use crate::device_memory::{SubmitStepOutcome, UploadStepOutcome};
 use crate::mapping::DeviceExtensionSet;
 use crate::pressure::derive_memory_pressure;
 use crate::probe::query_memory_budgets;
+use crate::staging_batch::{OwnedBufferUpload, UploadBatchState, UploadBatchStepOutcome};
 use crate::swapchain::VulkanSwapchain;
 
 impl GraphicsDevice for VulkanDevice {
@@ -52,6 +53,17 @@ impl GraphicsDevice for VulkanDevice {
 
     fn create_buffer(&self, desc: &BufferDesc) -> Result<BufferHandle, GfxError> {
         let outcome = self.inner.memory_actor().create_buffer(*desc)?;
+        self.inner.finish_memory_op(outcome)
+    }
+
+    fn create_buffers(
+        &self,
+        descs: &[BufferDesc],
+    ) -> Result<Vec<Result<BufferHandle, GfxError>>, GfxError> {
+        if descs.is_empty() {
+            return Ok(Vec::new());
+        }
+        let outcome = self.inner.memory_actor().create_buffers(Box::from(descs))?;
         self.inner.finish_memory_op(outcome)
     }
 
@@ -129,6 +141,65 @@ impl GraphicsDevice for VulkanDevice {
                         .wait_ticket(ticket)
                         .map_err(GfxError::from)?;
                     owned_data = data;
+                }
+            }
+        }
+    }
+
+    fn upload_buffers(
+        &self,
+        uploads: &[BufferUploadSlice<'_>],
+    ) -> Result<Vec<Result<StagingUploadResult, GfxError>>, GfxError> {
+        if uploads.is_empty() {
+            return Ok(Vec::new());
+        }
+        let atom_size = self
+            .inner
+            .capabilities()
+            .limits
+            .non_coherent_atom_size
+            .get();
+        let mut owned = Vec::with_capacity(uploads.len());
+        for upload in uploads {
+            let len_u64 =
+                u64::try_from(upload.data.len()).map_err(|_| GfxError::UploadOutOfBounds {
+                    offset: upload.dst_offset,
+                    len: u64::MAX,
+                    buffer_size: 0,
+                })?;
+            owned.push(OwnedBufferUpload {
+                dst: upload.dst,
+                dst_offset: upload.dst_offset,
+                data: Box::from(upload.data),
+                len_u64,
+            });
+        }
+        let mut state = UploadBatchState::new(owned);
+
+        loop {
+            let outcome = self
+                .inner
+                .memory_actor()
+                .upload_buffers_step(state, atom_size)?;
+            match self.inner.finish_memory_op(outcome)? {
+                UploadBatchStepOutcome::Done(results) => return Ok(results),
+                UploadBatchStepOutcome::Wait {
+                    ticket,
+                    state: mut pending,
+                } => {
+                    if let Err(err) = self
+                        .inner
+                        .completion()
+                        .wait_ticket(ticket)
+                        .map_err(GfxError::from)
+                    {
+                        if pending.completed_results().is_empty() {
+                            return Err(err);
+                        }
+                        pending.fail_remaining(&err);
+                        return Ok(pending.into_results());
+                    }
+                    state = pending;
                 }
             }
         }

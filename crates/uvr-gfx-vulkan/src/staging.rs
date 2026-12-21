@@ -1,25 +1,18 @@
 // SPDX-License-Identifier: MIT
 
 use ash::vk;
-use uvr_gfx_core::{
-    BufferHandle, BufferUsageFlags, GfxError, GfxOperation, MemoryRole, PressureCause,
-    StagingUploadResult, SubmissionTicket, UploadRoute,
-};
+use uvr_gfx_core::{GfxError, GfxOperation, SubmissionTicket};
 
 use crate::allocator::{AllocatorContext, VulkanAllocator};
-use crate::buffer::{BufferTable, create_raw_buffer};
 use crate::error::VulkanError;
 use crate::memory_select::align_up;
 use crate::queue_tickets::QueueTicketSet;
-use crate::slab::MemoryAllocation;
-use crate::staging_cursor::{RingCursor, SlotAttempt};
-use crate::sync::{CompletionEngine, QueueStep};
-
-struct ActiveRing {
-    buffer: vk::Buffer,
-    allocation: MemoryAllocation,
-    cursor: RingCursor,
-}
+use crate::staging_alloc::{
+    ActiveRing, compute_auto_grow_cap, is_oom_error, retire_ring_buffer,
+    try_allocate_ring_with_fallback,
+};
+use crate::staging_cursor::{RingBatchBuilder, SlotAttempt};
+use crate::sync::CompletionEngine;
 
 struct CommandSlot {
     cmd_buf: vk::CommandBuffer,
@@ -99,6 +92,179 @@ impl StagingRing {
         })
     }
 
+    pub fn min_slot_bytes(&self, len: u64) -> Result<u64, VulkanError> {
+        align_up(len, self.atom_size.max(self.copy_align)).ok_or_else(|| {
+            VulkanError::from(GfxError::OutOfDeviceMemory {
+                requested_bytes: len,
+                available_bytes: None,
+            })
+        })
+    }
+
+    #[must_use]
+    pub fn active_capacity(&self) -> u64 {
+        self.active
+            .as_ref()
+            .map_or(0, |ring| ring.cursor.capacity())
+    }
+
+    #[must_use]
+    pub fn auto_grow_cap(&self, ctx: &AllocatorContext<'_>) -> u64 {
+        compute_auto_grow_cap(ctx, self.atom_size)
+    }
+
+    pub fn ensure_ring_for_batch(
+        &mut self,
+        ctx: &AllocatorContext<'_>,
+        allocator: &mut VulkanAllocator,
+        min_needed: u64,
+        desired_bytes: u64,
+        allow_opportunistic_grow: bool,
+        growth_capped: &mut bool,
+    ) -> Result<(), VulkanError> {
+        let current_cap = self.active_capacity();
+        if self.active.is_none() || min_needed > current_cap {
+            let auto_cap = self.auto_grow_cap(ctx).max(min_needed);
+            let grown = current_cap.saturating_mul(2);
+            let next_pow2 = min_needed.checked_next_power_of_two().unwrap_or(min_needed);
+            let raw_target = if desired_bytes > min_needed {
+                desired_bytes
+                    .min(auto_cap)
+                    .max(grown.min(auto_cap))
+                    .max(min_needed)
+            } else {
+                grown.max(next_pow2)
+            };
+            let target_cap =
+                align_up(raw_target, self.atom_size).ok_or(GfxError::OutOfDeviceMemory {
+                    requested_bytes: raw_target,
+                    available_bytes: None,
+                })?;
+            let (new_ring, capped) = try_allocate_ring_with_fallback(
+                ctx,
+                allocator,
+                target_cap,
+                min_needed,
+                self.atom_size,
+            )?;
+            if capped {
+                *growth_capped = true;
+            }
+            if let Some(old_ring) = self.active.replace(new_ring) {
+                retire_ring_buffer(ctx.device, allocator, old_ring)?;
+            }
+            return Ok(());
+        }
+
+        if !allow_opportunistic_grow || *growth_capped || desired_bytes <= current_cap {
+            return Ok(());
+        }
+        let is_idle = self
+            .active
+            .as_ref()
+            .is_some_and(|ring| ring.cursor.in_flight_bytes() == 0);
+        if !is_idle {
+            return Ok(());
+        }
+        let auto_cap = self.auto_grow_cap(ctx);
+        if current_cap >= auto_cap {
+            return Ok(());
+        }
+        let raw_target = desired_bytes.min(auto_cap);
+        let Some(target_cap) = align_up(raw_target, self.atom_size) else {
+            return Ok(());
+        };
+        let Some(floor_cap) = align_up(current_cap.saturating_add(1), self.atom_size) else {
+            return Ok(());
+        };
+        if target_cap < floor_cap {
+            return Ok(());
+        }
+        match try_allocate_ring_with_fallback(ctx, allocator, target_cap, floor_cap, self.atom_size)
+        {
+            Ok((new_ring, capped)) => {
+                if capped {
+                    *growth_capped = true;
+                }
+                if let Some(old_ring) = self.active.replace(new_ring) {
+                    retire_ring_buffer(ctx.device, allocator, old_ring)?;
+                }
+                Ok(())
+            }
+            Err(err) if is_oom_error(&err) => {
+                *growth_capped = true;
+                Ok(())
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    pub(crate) fn begin_batch(&self) -> Result<RingBatchBuilder, VulkanError> {
+        let Some(ring) = self.active.as_ref() else {
+            return Err(VulkanError::from(GfxError::OutOfDeviceMemory {
+                requested_bytes: 0,
+                available_bytes: None,
+            }));
+        };
+        Ok(ring.cursor.begin_batch())
+    }
+
+    pub(crate) fn reserve_and_write_in_batch(
+        &mut self,
+        device: &ash::Device,
+        batch: &mut RingBatchBuilder,
+        data: &[u8],
+        len: u64,
+    ) -> Result<SlotAttempt, VulkanError> {
+        let Some(ring) = self.active.as_mut() else {
+            return Err(VulkanError::from(GfxError::OutOfDeviceMemory {
+                requested_bytes: len,
+                available_bytes: None,
+            }));
+        };
+        let attempt = ring
+            .cursor
+            .reserve_in_batch(batch, len, self.copy_align, self.atom_size)?;
+        if let SlotAttempt::Reserved { phys_offset } = attempt {
+            ring.allocation
+                .write_and_flush(device, phys_offset, data, self.atom_size)?;
+        }
+        Ok(attempt)
+    }
+
+    pub(crate) fn submit_batch_copies(
+        &mut self,
+        ctx: &AllocatorContext<'_>,
+        batch: RingBatchBuilder,
+        copies: &[BufferCopySpec],
+        wait_tickets: QueueTicketSet,
+    ) -> Result<SubmissionTicket, VulkanError> {
+        let Some(ring) = self.active.as_ref() else {
+            return Err(VulkanError::from(GfxError::OutOfDeviceMemory {
+                requested_bytes: 0,
+                available_bytes: None,
+            }));
+        };
+        if ring.cursor.ring_id() != batch.ring_id() {
+            return Err(VulkanError::from(GfxError::AllocatorStateCorrupted));
+        }
+        let src_buffer = ring.buffer;
+        let queue_role = ctx.completion.transfer_queue_role();
+        let slot_idx = self.acquire_command_slot(ctx.device, ctx.completion)?;
+        let cmd_buf = self.cmd_slots[slot_idx].cmd_buf;
+        self.record_copies(ctx.device, cmd_buf, src_buffer, copies)?;
+
+        let ticket =
+            ctx.completion
+                .submit_command_buffer_with_waits(queue_role, cmd_buf, wait_tickets)?;
+
+        self.cmd_slots[slot_idx].in_flight = Some(ticket);
+        if let Some(ring) = self.active.as_mut() {
+            ring.cursor.commit_built_batch(ticket, batch)?;
+        }
+        Ok(ticket)
+    }
+
     pub fn try_upload_staged(
         &mut self,
         ctx: &AllocatorContext<'_>,
@@ -113,85 +279,41 @@ impl StagingRing {
             len: u64::MAX,
             buffer_size: 0,
         })?;
-        let queue_role = ctx.completion.transfer_queue_role();
 
         self.reclaim_completed_batches(ctx.completion)?;
-        let min_needed = align_up(len, self.atom_size.max(self.copy_align)).ok_or(
-            GfxError::OutOfDeviceMemory {
-                requested_bytes: len,
-                available_bytes: None,
-            },
+        let min_needed = self.min_slot_bytes(len)?;
+        let mut growth_capped = false;
+        self.ensure_ring_for_batch(
+            ctx,
+            allocator,
+            min_needed,
+            min_needed,
+            false,
+            &mut growth_capped,
         )?;
 
-        let needs_alloc = match self.active.as_ref() {
-            None => true,
-            Some(ring) => min_needed > ring.cursor.capacity(),
-        };
-        if needs_alloc {
-            let grown = self
-                .active
-                .as_ref()
-                .map_or(0, |ring| ring.cursor.capacity().saturating_mul(2));
-            let next_pow2 = min_needed.checked_next_power_of_two().unwrap_or(min_needed);
-            let target_cap = align_up(grown.max(next_pow2), self.atom_size).ok_or(
-                GfxError::OutOfDeviceMemory {
-                    requested_bytes: next_pow2,
-                    available_bytes: None,
-                },
-            )?;
-
-            let new_ring = allocate_ring_buffer(ctx, allocator, target_cap)?;
-            if let Some(old_ring) = self.active.replace(new_ring) {
-                retire_ring_buffer(ctx.device, allocator, old_ring)?;
-            }
-        }
-
-        let Some(ring) = self.active.as_mut() else {
-            return Err(VulkanError::from(GfxError::OutOfDeviceMemory {
-                requested_bytes: len,
-                available_bytes: None,
-            }));
-        };
-        let (src_buffer, phys_offset, batch_end) =
-            match ring
-                .cursor
-                .reserve_slot(len, self.copy_align, self.atom_size)?
-            {
-                SlotAttempt::Reserved {
-                    phys_offset,
-                    batch_end,
-                } => (ring.buffer, phys_offset, batch_end),
+        let mut batch = self.begin_batch()?;
+        let phys_offset =
+            match self.reserve_and_write_in_batch(ctx.device, &mut batch, data, len)? {
+                SlotAttempt::Reserved { phys_offset } => phys_offset,
                 SlotAttempt::WaitRequired(oldest) => {
                     return Ok(StagedUploadAttempt::WaitRequired(oldest));
                 }
+                SlotAttempt::BatchFull => {
+                    return Err(VulkanError::from(GfxError::OutOfDeviceMemory {
+                        requested_bytes: len,
+                        available_bytes: Some(self.active_capacity()),
+                    }));
+                }
             };
 
-        ring.allocation
-            .write_and_flush(ctx.device, phys_offset, data, self.atom_size)?;
-
-        let slot_idx = self.acquire_command_slot(ctx.device, ctx.completion)?;
-        let cmd_buf = self.cmd_slots[slot_idx].cmd_buf;
-        self.record_copy(
-            ctx.device,
-            cmd_buf,
-            BufferCopySpec {
-                src_buffer,
-                src_offset: phys_offset,
-                dst_buffer,
-                dst_offset,
-                size: len,
-            },
-        )?;
-
-        let ticket =
-            ctx.completion
-                .submit_command_buffer_with_waits(queue_role, cmd_buf, wait_tickets)?;
-
-        self.cmd_slots[slot_idx].in_flight = Some(ticket);
-        if let Some(ring) = self.active.as_mut() {
-            ring.cursor.commit_batch(ticket, batch_end);
-        }
-
+        let spec = BufferCopySpec {
+            src_offset: phys_offset,
+            dst_buffer,
+            dst_offset,
+            size: len,
+        };
+        let ticket = self.submit_batch_copies(ctx, batch, &[spec], wait_tickets)?;
         Ok(StagedUploadAttempt::Completed {
             ticket,
             bytes_copied: len,
@@ -275,11 +397,12 @@ impl StagingRing {
         Ok(idx)
     }
 
-    fn record_copy(
+    fn record_copies(
         &self,
         device: &ash::Device,
         cmd_buf: vk::CommandBuffer,
-        spec: BufferCopySpec,
+        src_buffer: vk::Buffer,
+        specs: &[BufferCopySpec],
     ) -> Result<(), VulkanError> {
         let begin_info = vk::CommandBufferBeginInfo::default()
             .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
@@ -287,24 +410,26 @@ impl StagingRing {
         unsafe { device.begin_command_buffer(cmd_buf, &begin_info) }
             .map_err(|err| VulkanError::driver(GfxOperation::RecordCommands, err))?;
 
-        if self.use_sync2 {
-            let regions = [vk::BufferCopy2::default()
-                .src_offset(spec.src_offset)
-                .dst_offset(spec.dst_offset)
-                .size(spec.size)];
-            let copy_info = vk::CopyBufferInfo2::default()
-                .src_buffer(spec.src_buffer)
-                .dst_buffer(spec.dst_buffer)
-                .regions(&regions);
-            // SAFETY: `cmd_buf` is recording, `src_buffer` has `TRANSFER_SRC`, `dst_buffer` has `TRANSFER_DST`, and copy bounds were validated.
-            unsafe { device.cmd_copy_buffer2(cmd_buf, &copy_info) };
-        } else {
-            let regions = [vk::BufferCopy::default()
-                .src_offset(spec.src_offset)
-                .dst_offset(spec.dst_offset)
-                .size(spec.size)];
-            // SAFETY: `cmd_buf` is recording, `src_buffer` has `TRANSFER_SRC`, `dst_buffer` has `TRANSFER_DST`, and copy bounds were validated.
-            unsafe { device.cmd_copy_buffer(cmd_buf, spec.src_buffer, spec.dst_buffer, &regions) };
+        for &spec in specs {
+            if self.use_sync2 {
+                let regions = [vk::BufferCopy2::default()
+                    .src_offset(spec.src_offset)
+                    .dst_offset(spec.dst_offset)
+                    .size(spec.size)];
+                let copy_info = vk::CopyBufferInfo2::default()
+                    .src_buffer(src_buffer)
+                    .dst_buffer(spec.dst_buffer)
+                    .regions(&regions);
+                // SAFETY: `cmd_buf` is recording, `src_buffer` has `TRANSFER_SRC`, `dst_buffer` has `TRANSFER_DST`, and copy bounds were validated.
+                unsafe { device.cmd_copy_buffer2(cmd_buf, &copy_info) };
+            } else {
+                let regions = [vk::BufferCopy::default()
+                    .src_offset(spec.src_offset)
+                    .dst_offset(spec.dst_offset)
+                    .size(spec.size)];
+                // SAFETY: `cmd_buf` is recording, `src_buffer` has `TRANSFER_SRC`, `dst_buffer` has `TRANSFER_DST`, and copy bounds were validated.
+                unsafe { device.cmd_copy_buffer(cmd_buf, src_buffer, spec.dst_buffer, &regions) };
+            }
         }
 
         // SAFETY: `cmd_buf` is currently recording and has no open render pass.
@@ -314,141 +439,9 @@ impl StagingRing {
 }
 
 #[derive(Clone, Copy)]
-struct BufferCopySpec {
-    src_buffer: vk::Buffer,
-    src_offset: u64,
-    dst_buffer: vk::Buffer,
-    dst_offset: u64,
-    size: u64,
-}
-
-fn allocate_ring_buffer(
-    ctx: &AllocatorContext<'_>,
-    allocator: &mut VulkanAllocator,
-    capacity: u64,
-) -> Result<ActiveRing, VulkanError> {
-    let buffer = create_raw_buffer(
-        ctx.device,
-        capacity,
-        vk::BufferUsageFlags::TRANSFER_SRC,
-        ctx.queue_families,
-    )?;
-    let allocation = match allocator.allocate_for_buffer(ctx, buffer, MemoryRole::Upload, false) {
-        Ok(alloc) => alloc,
-        Err(err) => {
-            // SAFETY: `buffer` was just created and allocation failed before binding.
-            unsafe { ctx.device.destroy_buffer(buffer, None) };
-            return Err(err);
-        }
-    };
-    // SAFETY: `buffer` and `allocation.memory` belong to `ctx.device` and `allocation.offset` is aligned.
-    if let Err(err) = unsafe {
-        ctx.device
-            .bind_buffer_memory(buffer, allocation.memory, allocation.offset)
-    } {
-        // SAFETY: `buffer` failed binding and must be destroyed before freeing memory.
-        unsafe { ctx.device.destroy_buffer(buffer, None) };
-        let freed = allocator.free_allocation(ctx.device, allocation)?;
-        if freed > 0 {
-            allocator.queue_pressure_event(PressureCause::AllocationEvent, None, false);
-        }
-        return Err(VulkanError::driver(GfxOperation::BindBufferMemory, err));
-    }
-
-    Ok(ActiveRing {
-        buffer,
-        allocation,
-        cursor: RingCursor::new(capacity),
-    })
-}
-
-pub struct UploadRequest<'a> {
-    pub dst: BufferHandle,
+pub struct BufferCopySpec {
+    pub src_offset: u64,
+    pub dst_buffer: vk::Buffer,
     pub dst_offset: u64,
-    pub data: &'a [u8],
-    pub len_u64: u64,
-    pub atom_size: u64,
-}
-
-pub fn execute_upload_step(
-    ctx: &AllocatorContext<'_>,
-    allocator: &mut VulkanAllocator,
-    buffers: &mut BufferTable,
-    staging: &mut StagingRing,
-    req: &UploadRequest<'_>,
-) -> Result<QueueStep<StagingUploadResult>, VulkanError> {
-    let target = buffers.upload_target(req.dst, req.dst_offset, req.len_u64)?;
-    if target.route == UploadRoute::StagedCopy
-        && !target.usage.contains(BufferUsageFlags::TRANSFER_DST)
-    {
-        return Err(VulkanError::from(GfxError::InvalidBufferUsage));
-    }
-    if req.len_u64 == 0 {
-        return Ok(QueueStep::Done(StagingUploadResult {
-            ticket: None,
-            bytes_copied: 0,
-            route: target.route,
-        }));
-    }
-
-    match target.route {
-        UploadRoute::DirectWrite => {
-            if let Some(ticket) = target.tickets.first_pending(ctx.completion)? {
-                return Ok(QueueStep::Wait(ticket));
-            }
-            buffers.clear_completed_tickets(req.dst, ctx.completion)?;
-            buffers.write_direct(ctx.device, req.dst, req.dst_offset, req.data, req.atom_size)?;
-            Ok(QueueStep::Done(StagingUploadResult {
-                ticket: None,
-                bytes_copied: req.len_u64,
-                route: UploadRoute::DirectWrite,
-            }))
-        }
-        UploadRoute::StagedCopy => {
-            let pending = target.tickets.pending_tickets(ctx.completion)?;
-            match staging.try_upload_staged(
-                ctx,
-                allocator,
-                target.buffer,
-                req.dst_offset,
-                req.data,
-                pending,
-            )? {
-                StagedUploadAttempt::Completed {
-                    ticket,
-                    bytes_copied,
-                } => {
-                    buffers.record_ticket(req.dst, ticket);
-                    Ok(QueueStep::Done(StagingUploadResult {
-                        ticket: Some(ticket),
-                        bytes_copied,
-                        route: UploadRoute::StagedCopy,
-                    }))
-                }
-                StagedUploadAttempt::WaitRequired(oldest) => Ok(QueueStep::Wait(oldest)),
-            }
-        }
-    }
-}
-
-fn retire_ring_buffer(
-    device: &ash::Device,
-    allocator: &mut VulkanAllocator,
-    ring: ActiveRing,
-) -> Result<(), VulkanError> {
-    if let Some(last) = ring.cursor.last_ticket() {
-        allocator.retire_resource(
-            Some(ring.buffer),
-            ring.allocation,
-            QueueTicketSet::from_slice(&[last]),
-        );
-    } else {
-        // SAFETY: `ring.cursor` has no in-flight batches, so no GPU submission references `ring.buffer`.
-        unsafe { device.destroy_buffer(ring.buffer, None) };
-        let freed = allocator.free_allocation(device, ring.allocation)?;
-        if freed > 0 {
-            allocator.queue_pressure_event(PressureCause::AllocationEvent, None, false);
-        }
-    }
-    Ok(())
+    pub size: u64,
 }

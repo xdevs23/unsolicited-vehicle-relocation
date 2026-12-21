@@ -26,6 +26,7 @@ use crate::release::ReleaseOutcome;
 use crate::resource_image::{BackingCreateOutcome, ImageCommitOutcome, MaterializeStep};
 use crate::resource_image_upgrade::ImageUpgradeCommit;
 use crate::resource_materialize::MaterializePlan;
+use crate::resource_materialize_batch::{BufferBatchCommitEntry, BufferBatchCommitOutcome};
 use crate::state::{
     BlobState, DeserializerState, DeviceState, RecordedCmdOp, RecordedTouch,
     VersionedDeserializerState,
@@ -171,12 +172,20 @@ pub(crate) enum MaterializeTablesMsg {
         resource_handle: u64,
         reply: ReplySender<MaterializePlan>,
     },
+    PrepareBatch {
+        resource_handles: Vec<u64>,
+        reply: ReplySender<Vec<(u64, MaterializePlan)>>,
+    },
     CommitBacking {
         resource_handle: u64,
         device_handle: u64,
         created_buffer: Option<BackingCreateOutcome<BufferHandle>>,
         created_image: Option<BackingCreateOutcome<(ImageHandle, ImageUsageFlags)>>,
         reply: ReplySender<(Option<BufferHandle>, Option<ImageHandle>, MaterializeStep)>,
+    },
+    CommitBuffersBatch {
+        entries: Vec<BufferBatchCommitEntry>,
+        reply: ReplySender<BufferBatchCommitOutcome>,
     },
     CommitImageUpgrade {
         commit: ImageUpgradeCommit,

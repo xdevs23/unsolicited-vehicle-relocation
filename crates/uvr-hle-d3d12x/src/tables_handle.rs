@@ -18,6 +18,7 @@ use crate::release::ReleaseOutcome;
 use crate::resource_image::{BackingCreateOutcome, ImageCommitOutcome, MaterializeStep};
 use crate::resource_image_upgrade::ImageUpgradeCommit;
 use crate::resource_materialize::MaterializePlan;
+use crate::resource_materialize_batch::{BufferBatchCommitEntry, BufferBatchCommitOutcome};
 use crate::state::{
     BlobState, DeserializerState, DeviceState, RecordedCmdOp, VersionedDeserializerState,
 };
@@ -333,6 +334,18 @@ impl D3D12TablesHandle {
         })
     }
 
+    pub(crate) fn prepare_materializations(
+        &self,
+        resource_handles: Vec<u64>,
+    ) -> Result<Vec<(u64, MaterializePlan)>, D3D12XError> {
+        self.ask(|reply| {
+            TablesMsg::Materialize(MaterializeTablesMsg::PrepareBatch {
+                resource_handles,
+                reply,
+            })
+        })
+    }
+
     pub(crate) fn commit_materialized_backing(
         &self,
         resource_handle: u64,
@@ -348,6 +361,15 @@ impl D3D12TablesHandle {
                 created_image,
                 reply,
             })
+        })
+    }
+
+    pub(crate) fn commit_materialized_buffers(
+        &self,
+        entries: Vec<BufferBatchCommitEntry>,
+    ) -> Result<BufferBatchCommitOutcome, D3D12XError> {
+        self.ask(|reply| {
+            TablesMsg::Materialize(MaterializeTablesMsg::CommitBuffersBatch { entries, reply })
         })
     }
 

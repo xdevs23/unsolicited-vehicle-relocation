@@ -27,6 +27,7 @@ use crate::pipeline_table::PipelineTable;
 use crate::pressure::PendingPressureEvent;
 use crate::sampler_heap_set::SamplerHeapSetPool;
 use crate::staging::StagingRing;
+use crate::staging_batch::{UploadBatchState, UploadBatchStepOutcome};
 use crate::sync::CompletionEngine;
 
 pub struct MemorySubsystem {
@@ -144,6 +145,13 @@ impl MemoryActorHandle {
         self.ask_memory(|reply| MemoryCommand::CreateBuffer { desc, reply })
     }
 
+    pub(crate) fn create_buffers(
+        &self,
+        descs: Box<[BufferDesc]>,
+    ) -> Result<MemoryOpOutcome<Vec<Result<BufferHandle, GfxError>>>, GfxError> {
+        self.ask_memory(|reply| MemoryCommand::CreateBuffers { descs, reply })
+    }
+
     pub(crate) fn destroy_buffer(
         &self,
         handle: BufferHandle,
@@ -215,6 +223,18 @@ impl MemoryActorHandle {
             dst_offset,
             data,
             len_u64,
+            atom_size,
+            reply,
+        })
+    }
+
+    pub(crate) fn upload_buffers_step(
+        &self,
+        state: UploadBatchState,
+        atom_size: u64,
+    ) -> Result<MemoryOpOutcome<UploadBatchStepOutcome>, GfxError> {
+        self.ask_memory(|reply| MemoryCommand::UploadBuffersStep {
+            state,
             atom_size,
             reply,
         })

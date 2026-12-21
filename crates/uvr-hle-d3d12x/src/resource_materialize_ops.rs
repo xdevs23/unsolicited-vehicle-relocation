@@ -8,6 +8,7 @@ use crate::error::D3D12XError;
 use crate::global_va_table::recorded_ops_use_global_va_table;
 use crate::resource_image_upgrade::resource_needs_image_upgrade;
 use crate::resource_materialize::{ensure_resource_backing_gpu, mark_resource_attachment_usage};
+use crate::resource_materialize_batch::materialize_resource_batch;
 use crate::state::{
     BoundIndexBuffer, BufferSource, CbvSrvUavDescriptor, D3D12XInner, ObjectTables, RecordedCmdOp,
     RecordedDrawState, RecordedIndirectTarget, RootBindingView, RootViewSource,
@@ -229,8 +230,9 @@ pub(crate) fn materialize_recorded_ops_resources(
         inner
             .tables
             .collect_unmaterialized_ops(dev_handle, recorded_ops, live_guest_mem)?;
-    for handle in pending {
-        ensure_resource_backing_gpu(inner, handle)?;
+    match pending.as_slice() {
+        [] => Ok(()),
+        [handle] => ensure_resource_backing_gpu(inner, *handle),
+        _ => materialize_resource_batch(inner, pending),
     }
-    Ok(())
 }

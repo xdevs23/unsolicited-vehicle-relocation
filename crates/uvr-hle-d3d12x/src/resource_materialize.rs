@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use uvr_gfx_core::{BufferHandle, GraphicsDevice, ImageHandle, ImageUsageFlags};
+use uvr_gfx_core::{BufferHandle, GraphicsDevice, ImageHandle, ImageUsageFlags, MemoryRole};
 
 use crate::abi::{D3D12_RESOURCE_DIMENSION_BUFFER, D3D12HeapProperties, D3D12ResourceDesc};
 use crate::error::D3D12XError;
@@ -26,10 +26,13 @@ pub(crate) enum MaterializePlan {
         gpu_device: Arc<dyn GraphicsDevice>,
         byte_size: u64,
         heap_props: D3D12HeapProperties,
+        is_placed: bool,
+        gpu_va: u64,
     },
     CreateImage {
         device_handle: u64,
         gpu_device: Arc<dyn GraphicsDevice>,
+        gpu_va: u64,
         desc: D3D12ResourceDesc,
         hints: ImageUsageHints,
     },
@@ -61,36 +64,79 @@ struct ResourceSnapshot {
     gpu_device: Arc<dyn GraphicsDevice>,
 }
 
+fn attach_buffer_to_resource(
+    tables: &mut ObjectTables,
+    device_handle: u64,
+    resource_handle: u64,
+    gpu_va: u64,
+    is_placed: bool,
+    buffer: BufferHandle,
+) {
+    if let Some(res) = tables.resources.get_mut(&resource_handle) {
+        res.gpu_buffer = Some(buffer);
+    }
+    if let Some(dev) = tables.devices.get_mut(&device_handle) {
+        dev.va_map
+            .set_buffer(gpu_va, resource_handle, is_placed, buffer);
+    }
+}
+
+pub(crate) fn try_attach_aliased_placed_buffer(
+    tables: &mut ObjectTables,
+    device_handle: u64,
+    resource_handle: u64,
+    is_placed: bool,
+    gpu_va: u64,
+    byte_size: u64,
+    role: MemoryRole,
+) -> bool {
+    if !is_placed || gpu_va == 0 {
+        return false;
+    }
+    let Some(aliased_buf) = find_and_retain_aliased_buffer(
+        tables,
+        device_handle,
+        resource_handle,
+        gpu_va,
+        byte_size,
+        role,
+    ) else {
+        return false;
+    };
+    attach_buffer_to_resource(
+        tables,
+        device_handle,
+        resource_handle,
+        gpu_va,
+        is_placed,
+        aliased_buf,
+    );
+    true
+}
+
 fn prepare_buffer_materialization(
     tables: &mut ObjectTables,
     resource_handle: u64,
     snap: ResourceSnapshot,
 ) -> MaterializePlan {
-    if snap.is_placed && snap.gpu_va != 0 {
-        let role = map_memory_role(&snap.heap_props);
-        if let Some(aliased_buf) = find_and_retain_aliased_buffer(
-            tables,
-            snap.device_handle,
-            resource_handle,
-            snap.gpu_va,
-            snap.byte_size,
-            role,
-        ) {
-            if let Some(res) = tables.resources.get_mut(&resource_handle) {
-                res.gpu_buffer = Some(aliased_buf);
-            }
-            if let Some(dev) = tables.devices.get_mut(&snap.device_handle) {
-                dev.va_map
-                    .set_buffer(snap.gpu_va, resource_handle, snap.is_placed, aliased_buf);
-            }
-            return MaterializePlan::AlreadyReady;
-        }
+    if try_attach_aliased_placed_buffer(
+        tables,
+        snap.device_handle,
+        resource_handle,
+        snap.is_placed,
+        snap.gpu_va,
+        snap.byte_size,
+        map_memory_role(&snap.heap_props),
+    ) {
+        return MaterializePlan::AlreadyReady;
     }
     MaterializePlan::CreateBuffer {
         device_handle: snap.device_handle,
         gpu_device: snap.gpu_device,
         byte_size: snap.byte_size,
         heap_props: snap.heap_props,
+        is_placed: snap.is_placed,
+        gpu_va: snap.gpu_va,
     }
 }
 
@@ -176,6 +222,7 @@ fn prepare_image_materialization(
     MaterializePlan::CreateImage {
         device_handle: snap.device_handle,
         gpu_device: snap.gpu_device,
+        gpu_va: snap.gpu_va,
         desc: snap.desc,
         hints: own_hints.union(sibling_hints),
     }
@@ -243,35 +290,29 @@ fn commit_created_buffer(
 ) -> Option<BufferHandle> {
     match outcome {
         BackingCreateOutcome::Created(buf) => {
-            let (installed, discard) = if target.is_placed
-                && target.gpu_va != 0
-                && let Some(aliased) = find_and_retain_aliased_buffer(
-                    tables,
-                    target.device_handle,
-                    target.resource_handle,
-                    target.gpu_va,
-                    target.byte_size,
-                    target.role,
-                ) {
-                (aliased, Some(buf))
-            } else {
-                if let Some(dev) = tables.devices.get_mut(&target.device_handle) {
-                    dev.buffer_refcounts.extend([(buf, 1)]);
-                }
-                (buf, None)
-            };
-            if let Some(res) = tables.resources.get_mut(&target.resource_handle) {
-                res.gpu_buffer = Some(installed);
+            if try_attach_aliased_placed_buffer(
+                tables,
+                target.device_handle,
+                target.resource_handle,
+                target.is_placed,
+                target.gpu_va,
+                target.byte_size,
+                target.role,
+            ) {
+                return Some(buf);
             }
             if let Some(dev) = tables.devices.get_mut(&target.device_handle) {
-                dev.va_map.set_buffer(
-                    target.gpu_va,
-                    target.resource_handle,
-                    target.is_placed,
-                    installed,
-                );
+                dev.buffer_refcounts.extend([(buf, 1)]);
             }
-            discard
+            attach_buffer_to_resource(
+                tables,
+                target.device_handle,
+                target.resource_handle,
+                target.gpu_va,
+                target.is_placed,
+                buf,
+            );
+            None
         }
         BackingCreateOutcome::PermanentFailure => {
             if let Some(res) = tables.resources.get_mut(&target.resource_handle) {
@@ -382,59 +423,65 @@ pub(crate) fn commit_materialized_backing(
     (None, None, MaterializeStep::Done)
 }
 
+pub(crate) fn execute_materialize_plan(
+    inner: &D3D12XInner,
+    resource_handle: u64,
+    plan: MaterializePlan,
+) -> Result<MaterializeStep, D3D12XError> {
+    let (device_handle, gpu_device, created_buffer, created_image) = match plan {
+        MaterializePlan::AlreadyReady => return Ok(MaterializeStep::Done),
+        MaterializePlan::UpgradeImage(upgrade) => {
+            return execute_image_upgrade(inner, resource_handle, &upgrade);
+        }
+        MaterializePlan::CreateBuffer {
+            device_handle,
+            gpu_device,
+            byte_size,
+            heap_props,
+            ..
+        } => {
+            let buf = create_backing_gpu_buffer(Some(&gpu_device), byte_size, &heap_props);
+            (device_handle, gpu_device, Some(buf), None)
+        }
+        MaterializePlan::CreateImage {
+            device_handle,
+            gpu_device,
+            desc,
+            hints,
+            ..
+        } => {
+            let img = create_backing_gpu_image(&inner.services, Some(&gpu_device), &desc, hints);
+            (device_handle, gpu_device, None, Some(img))
+        }
+    };
+
+    let (discard_buf, discard_img, step) = match inner.tables.commit_materialized_backing(
+        resource_handle,
+        device_handle,
+        created_buffer,
+        created_image,
+    ) {
+        Ok(outcome) => outcome,
+        Err(err) => {
+            let buf = created_buffer.and_then(BackingCreateOutcome::into_created);
+            let img = created_image
+                .and_then(BackingCreateOutcome::into_created)
+                .map(|(i, _)| i);
+            destroy_backing_gpu(Some(&gpu_device), buf, img);
+            return Err(err);
+        }
+    };
+    destroy_backing_gpu(Some(&gpu_device), discard_buf, discard_img);
+    Ok(step)
+}
+
 pub(crate) fn ensure_resource_backing_gpu(
     inner: &D3D12XInner,
     resource_handle: u64,
 ) -> Result<(), D3D12XError> {
     loop {
         let plan = inner.tables.prepare_materialization(resource_handle)?;
-        let (device_handle, gpu_device, created_buffer, created_image) = match plan {
-            MaterializePlan::AlreadyReady => return Ok(()),
-            MaterializePlan::UpgradeImage(upgrade) => {
-                match execute_image_upgrade(inner, resource_handle, &upgrade)? {
-                    MaterializeStep::Done => return Ok(()),
-                    MaterializeStep::Retry => continue,
-                }
-            }
-            MaterializePlan::CreateBuffer {
-                device_handle,
-                gpu_device,
-                byte_size,
-                heap_props,
-            } => {
-                let buf = create_backing_gpu_buffer(Some(&gpu_device), byte_size, &heap_props);
-                (device_handle, gpu_device, Some(buf), None)
-            }
-            MaterializePlan::CreateImage {
-                device_handle,
-                gpu_device,
-                desc,
-                hints,
-            } => {
-                let img =
-                    create_backing_gpu_image(&inner.services, Some(&gpu_device), &desc, hints);
-                (device_handle, gpu_device, None, Some(img))
-            }
-        };
-
-        let (discard_buf, discard_img, step) = match inner.tables.commit_materialized_backing(
-            resource_handle,
-            device_handle,
-            created_buffer,
-            created_image,
-        ) {
-            Ok(outcome) => outcome,
-            Err(err) => {
-                let buf = created_buffer.and_then(BackingCreateOutcome::into_created);
-                let img = created_image
-                    .and_then(BackingCreateOutcome::into_created)
-                    .map(|(i, _)| i);
-                destroy_backing_gpu(Some(&gpu_device), buf, img);
-                return Err(err);
-            }
-        };
-        destroy_backing_gpu(Some(&gpu_device), discard_buf, discard_img);
-        if step == MaterializeStep::Done {
+        if execute_materialize_plan(inner, resource_handle, plan)? == MaterializeStep::Done {
             return Ok(());
         }
     }

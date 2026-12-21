@@ -80,9 +80,9 @@ pub use image::{
 };
 pub use input::{WindowKeySink, WindowKeySinkConsumer, WindowKeySinkConsumerSlot};
 pub use memory::{
-    BufferDesc, BufferHandle, BufferUsageFlags, GpuPressureObserver, GpuPressureObserverSlot,
-    HeapPressure, HostPressureSample, MemoryPoolStats, MemoryRole, ObserverId, PressureCause,
-    PressureReport, ReclaimOutcome, StagingUploadResult, UploadRoute,
+    BufferDesc, BufferHandle, BufferUploadSlice, BufferUsageFlags, GpuPressureObserver,
+    GpuPressureObserverSlot, HeapPressure, HostPressureSample, MemoryPoolStats, MemoryRole,
+    ObserverId, PressureCause, PressureReport, ReclaimOutcome, StagingUploadResult, UploadRoute,
 };
 pub use pipeline::{
     ContentDigest, DepthStencilFlags, DrawSequence, DrawVariantKey, IndexStripCut,
@@ -130,6 +130,16 @@ pub trait GraphicsDevice: Send + Sync {
     fn create_swapchain(&self, config: &SwapchainConfig) -> Result<Box<dyn Swapchain>, GfxError>;
     fn memory_stats(&self) -> Result<MemoryPoolStats, GfxError>;
     fn create_buffer(&self, desc: &BufferDesc) -> Result<BufferHandle, GfxError>;
+    fn create_buffers(
+        &self,
+        descs: &[BufferDesc],
+    ) -> Result<Vec<Result<BufferHandle, GfxError>>, GfxError> {
+        let mut results = Vec::with_capacity(descs.len());
+        for desc in descs {
+            results.push(self.create_buffer(desc));
+        }
+        Ok(results)
+    }
     fn destroy_buffer(&self, handle: BufferHandle) -> Result<(), GfxError>;
     fn buffer_device_address(&self, handle: BufferHandle) -> Result<u64, GfxError>;
     fn create_image(&self, desc: &ImageDesc) -> Result<ImageHandle, GfxError>;
@@ -150,6 +160,16 @@ pub trait GraphicsDevice: Send + Sync {
         dst_offset: u64,
         data: &[u8],
     ) -> Result<StagingUploadResult, GfxError>;
+    fn upload_buffers(
+        &self,
+        uploads: &[BufferUploadSlice<'_>],
+    ) -> Result<Vec<Result<StagingUploadResult, GfxError>>, GfxError> {
+        let mut results = Vec::with_capacity(uploads.len());
+        for upload in uploads {
+            results.push(self.upload_buffer(upload.dst, upload.dst_offset, upload.data));
+        }
+        Ok(results)
+    }
     fn submit_ops(
         &self,
         role: QueueRole,

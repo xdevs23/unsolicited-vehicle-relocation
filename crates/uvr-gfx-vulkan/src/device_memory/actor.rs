@@ -4,15 +4,16 @@ use std::sync::Arc;
 
 use uvr_actor::{Actor, Flow, ReplySender};
 use uvr_gfx_core::{
-    BufferDesc, BufferHandle, ImageDesc, ImageHandle, MemoryPoolStats, PipelineTimestampSample,
-    QueueRole, ReclaimOutcome, RecordedGpuOp, SamplerHeapSetHandle, SamplerHeapUpdate,
-    SubmissionTicket,
+    BufferDesc, BufferHandle, GfxError, ImageDesc, ImageHandle, MemoryPoolStats,
+    PipelineTimestampSample, QueueRole, ReclaimOutcome, RecordedGpuOp, SamplerHeapSetHandle,
+    SamplerHeapUpdate, SubmissionTicket,
 };
 
 use super::backend::MemoryBackend;
 use super::{MemoryOpOutcome, PresentBlitCommand, SubmitStepOutcome, UploadStepOutcome};
 use crate::error::VulkanError;
 use crate::pipeline_table::PipelineTable;
+use crate::staging_batch::{UploadBatchState, UploadBatchStepOutcome};
 
 pub(super) enum MemoryCommand {
     OwnAllocatedByHeap {
@@ -24,6 +25,10 @@ pub(super) enum MemoryCommand {
     CreateBuffer {
         desc: BufferDesc,
         reply: ReplySender<MemoryOpOutcome<BufferHandle>>,
+    },
+    CreateBuffers {
+        descs: Box<[BufferDesc]>,
+        reply: ReplySender<MemoryOpOutcome<Vec<Result<BufferHandle, GfxError>>>>,
     },
     DestroyBuffer {
         handle: BufferHandle,
@@ -61,6 +66,11 @@ pub(super) enum MemoryCommand {
         len_u64: u64,
         atom_size: u64,
         reply: ReplySender<MemoryOpOutcome<UploadStepOutcome>>,
+    },
+    UploadBuffersStep {
+        state: UploadBatchState,
+        atom_size: u64,
+        reply: ReplySender<MemoryOpOutcome<UploadBatchStepOutcome>>,
     },
     SubmitOpsStep {
         role: QueueRole,
@@ -131,6 +141,9 @@ impl<B: MemoryBackend> Actor for MemoryActor<B> {
             MemoryCommand::CreateBuffer { desc, reply } => {
                 reply.send(self.backend.create_buffer(desc));
             }
+            MemoryCommand::CreateBuffers { descs, reply } => {
+                reply.send(self.backend.create_buffers(descs));
+            }
             MemoryCommand::DestroyBuffer { handle, reply } => {
                 reply.send(self.backend.destroy_buffer(handle));
             }
@@ -166,6 +179,11 @@ impl<B: MemoryBackend> Actor for MemoryActor<B> {
                 self.backend
                     .upload_buffer_step(dst, dst_offset, data, len_u64, atom_size),
             ),
+            MemoryCommand::UploadBuffersStep {
+                state,
+                atom_size,
+                reply,
+            } => reply.send(self.backend.upload_buffers_step(state, atom_size)),
             MemoryCommand::SubmitOpsStep {
                 role,
                 ops,

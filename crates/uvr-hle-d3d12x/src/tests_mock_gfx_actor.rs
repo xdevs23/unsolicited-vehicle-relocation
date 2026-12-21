@@ -7,8 +7,9 @@ use std::num::NonZeroU64;
 
 use uvr_actor::{Actor, Flow, ReplyReceiver, ReplySender, reply_channel};
 use uvr_gfx_core::{
-    BufferDesc, BufferHandle, ColorSpacePreference, GfxError, ImageDesc, ImageHandle, QueueRole,
-    RecordedGpuOp, SamplerHeapSetHandle, SamplerHeapUpdate, SubmissionTicket, TimelinePoint,
+    BufferDesc, BufferHandle, BufferUsageFlags, ColorSpacePreference, GfxError, GpuFeatureFlags,
+    ImageDesc, ImageHandle, QueueRole, RecordedGpuOp, SamplerHeapSetHandle, SamplerHeapUpdate,
+    StagingUploadResult, SubmissionTicket, TimelinePoint, UploadRoute,
 };
 
 pub use self::handle::MockGpuHandle;
@@ -50,6 +51,11 @@ pub(super) enum MockResourceMsg {
     PresentImage(ImageHandle, ReplySender<()>),
     NextId(ReplySender<Result<NonZeroU64, GfxError>>),
     CreateBuffer(BufferDesc, ReplySender<Result<BufferHandle, GfxError>>),
+    CreateBuffers(
+        Vec<BufferDesc>,
+        bool,
+        ReplySender<Vec<Result<BufferHandle, GfxError>>>,
+    ),
     DestroyBuffer(BufferHandle, ReplySender<()>),
     RecordBdaQuery(BufferHandle, ReplySender<()>),
     CreateImage(ImageDesc, ReplySender<Result<ImageHandle, GfxError>>),
@@ -69,6 +75,10 @@ pub(super) enum MockExecutionMsg {
         u64,
         Vec<u8>,
         ReplySender<Result<(), GfxError>>,
+    ),
+    UploadBuffers(
+        Vec<MockUpload>,
+        ReplySender<Vec<Result<StagingUploadResult, GfxError>>>,
     ),
     SubmitOps(
         QueueRole,
@@ -94,6 +104,26 @@ struct MockGpuActor {
 }
 
 impl MockGpuActor {
+    fn alloc_mock_buffer(&mut self, desc: BufferDesc) -> Result<BufferHandle, GfxError> {
+        if self.state.fail_next_alloc_oom > 0 {
+            self.state.fail_next_alloc_oom -= 1;
+            return Err(GfxError::OutOfDeviceMemory {
+                requested_bytes: desc.size.get(),
+                available_bytes: Some(0),
+            });
+        }
+        self.state.next_buf += 1;
+        self.state.created_buffers += 1;
+        NonZeroU64::new(self.state.next_buf)
+            .ok_or(GfxError::HandleSpaceExhausted)
+            .map(|id| {
+                let handle = BufferHandle::new(id);
+                self.state.created_buffer_roles.push((handle, desc.role));
+                self.state.created_buffer_usages.push((handle, desc.usage));
+                handle
+            })
+    }
+
     fn new(state: MockGpuState) -> Self {
         Self {
             state,
@@ -208,26 +238,22 @@ impl MockGpuActor {
                 );
             }
             MockResourceMsg::CreateBuffer(desc, reply) => {
-                if self.state.fail_next_alloc_oom > 0 {
-                    self.state.fail_next_alloc_oom -= 1;
-                    reply.send(Err(GfxError::OutOfDeviceMemory {
-                        requested_bytes: desc.size.get(),
-                        available_bytes: Some(0),
-                    }));
-                    return;
-                }
-                self.state.next_buf += 1;
-                self.state.created_buffers += 1;
-                reply.send(
-                    NonZeroU64::new(self.state.next_buf)
-                        .ok_or(GfxError::HandleSpaceExhausted)
-                        .map(|id| {
-                            let handle = BufferHandle::new(id);
-                            self.state.created_buffer_roles.push((handle, desc.role));
-                            self.state.created_buffer_usages.push((handle, desc.usage));
-                            handle
-                        }),
-                );
+                reply.send(self.alloc_mock_buffer(desc));
+            }
+            MockResourceMsg::CreateBuffers(descs, has_bda, reply) => {
+                self.state.create_buffers_batch_sizes.push(descs.len());
+                let results = descs
+                    .into_iter()
+                    .map(|desc| {
+                        if desc.usage.contains(BufferUsageFlags::DEVICE_ADDRESS) && !has_bda {
+                            return Err(GfxError::UnsupportedFeature {
+                                missing: GpuFeatureFlags::BUFFER_DEVICE_ADDRESS,
+                            });
+                        }
+                        self.alloc_mock_buffer(desc)
+                    })
+                    .collect();
+                reply.send(results);
             }
             MockResourceMsg::DestroyBuffer(handle, reply) => {
                 self.state.destroyed_buffers += 1;
@@ -282,6 +308,29 @@ impl MockGpuActor {
         }
     }
 
+    fn handle_upload_buffers(
+        &mut self,
+        uploads: Vec<MockUpload>,
+    ) -> Vec<Result<StagingUploadResult, GfxError>> {
+        self.state.upload_buffers_batch_sizes.push(uploads.len());
+        let mut results = Vec::with_capacity(uploads.len());
+        for (dst, dst_offset, data) in uploads {
+            if self.state.fail_next_upload_count > 0 {
+                self.state.fail_next_upload_count -= 1;
+                results.push(Err(GfxError::DeviceUnavailable));
+            } else {
+                let bytes_copied = u64::try_from(data.len()).unwrap_or(0);
+                self.state.uploads.push((dst, dst_offset, data));
+                results.push(Ok(StagingUploadResult {
+                    ticket: None,
+                    bytes_copied,
+                    route: UploadRoute::DirectWrite,
+                }));
+            }
+        }
+        results
+    }
+
     fn handle_execution(&mut self, msg: MockExecutionMsg) {
         match msg {
             MockExecutionMsg::CreateSamplerHeap(descriptor_count, reply) => {
@@ -314,6 +363,9 @@ impl MockGpuActor {
                     self.state.uploads.push((dst, dst_offset, data));
                     reply.send(Ok(()));
                 }
+            }
+            MockExecutionMsg::UploadBuffers(uploads, reply) => {
+                reply.send(self.handle_upload_buffers(uploads));
             }
             MockExecutionMsg::SubmitOps(role, ops, waits, reply) => {
                 if self.state.fail_next_submit {

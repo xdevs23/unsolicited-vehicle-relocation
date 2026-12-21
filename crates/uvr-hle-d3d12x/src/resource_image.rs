@@ -48,7 +48,7 @@ impl<T> BackingCreateOutcome<T> {
     }
 }
 
-const fn is_permanent_backing_error(err: &GfxError) -> bool {
+pub(crate) const fn is_permanent_backing_error(err: &GfxError) -> bool {
     matches!(
         err,
         GfxError::UnsupportedImageFormat { .. }
@@ -344,17 +344,12 @@ pub(crate) fn image_desc_from_d3d12(
     })
 }
 
-pub(crate) fn create_backing_gpu_buffer(
-    gpu_device: Option<&Arc<dyn GraphicsDevice>>,
+pub(crate) fn buffer_desc_for_backing(
+    dev: &dyn GraphicsDevice,
     byte_size: u64,
     heap_props: &D3D12HeapProperties,
-) -> BackingCreateOutcome<BufferHandle> {
-    let Some(dev) = gpu_device else {
-        return BackingCreateOutcome::TransientFailure;
-    };
-    let Some(size_nz) = NonZeroU64::new(byte_size) else {
-        return BackingCreateOutcome::PermanentFailure;
-    };
+) -> Option<BufferDesc> {
+    let size_nz = NonZeroU64::new(byte_size)?;
     let mut usage = BufferUsageFlags::TRANSFER_SRC
         | BufferUsageFlags::TRANSFER_DST
         | BufferUsageFlags::UNIFORM
@@ -369,12 +364,17 @@ pub(crate) fn create_backing_gpu_buffer(
     {
         usage |= BufferUsageFlags::DEVICE_ADDRESS;
     }
-    let buf_desc = BufferDesc {
+    Some(BufferDesc {
         size: size_nz,
         usage,
         role: map_memory_role(heap_props),
-    };
-    match dev.create_buffer(&buf_desc) {
+    })
+}
+
+pub(crate) fn backing_outcome_from_buffer_result(
+    res: Result<BufferHandle, GfxError>,
+) -> BackingCreateOutcome<BufferHandle> {
+    match res {
         Ok(bh) => BackingCreateOutcome::Created(bh),
         Err(err) => {
             eprintln!("uvr-hle-d3d12x: GPU buffer allocation fallback ({err})");
@@ -385,6 +385,20 @@ pub(crate) fn create_backing_gpu_buffer(
             }
         }
     }
+}
+
+pub(crate) fn create_backing_gpu_buffer(
+    gpu_device: Option<&Arc<dyn GraphicsDevice>>,
+    byte_size: u64,
+    heap_props: &D3D12HeapProperties,
+) -> BackingCreateOutcome<BufferHandle> {
+    let Some(dev) = gpu_device else {
+        return BackingCreateOutcome::TransientFailure;
+    };
+    let Some(buf_desc) = buffer_desc_for_backing(dev.as_ref(), byte_size, heap_props) else {
+        return BackingCreateOutcome::PermanentFailure;
+    };
+    backing_outcome_from_buffer_result(dev.create_buffer(&buf_desc))
 }
 
 pub(crate) fn create_backing_gpu_image(

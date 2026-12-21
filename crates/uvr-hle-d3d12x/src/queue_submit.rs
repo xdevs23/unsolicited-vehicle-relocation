@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use uvr_bridge_abi::ComInterfaceId;
-use uvr_gfx_core::{GraphicsDevice, QueueRole, SubmissionTicket};
+use uvr_gfx_core::{BufferUploadSlice, GfxError, GraphicsDevice, QueueRole, SubmissionTicket};
 use uvr_guest_mem::{arg_u32_at, read_com_proxy_handle, read_u64};
 use uvr_runtime_core::{ComCallOutcome, DxMetricKind};
 
@@ -22,7 +22,7 @@ use crate::pso_resolve::{
     resolve_submitted_pipelines,
 };
 use crate::queue_com::notify_graphics_frame_boundary;
-use crate::queue_flush::commit_uma_buffer_digests;
+use crate::queue_flush::{PersistentFlushJob, commit_uma_buffer_digests};
 use crate::queue_submit_prepare::{PreparedExecution, prepare_execution_submission};
 use crate::queue_write_value::{
     PendingValueWrite, apply_value_writes, collect_recorded_value_writes,
@@ -124,6 +124,59 @@ fn commit_submitted_state(
     })
 }
 
+fn flush_prepared_buffers(
+    inner: &D3D12XInner,
+    flushes: &[PersistentFlushJob],
+) -> Result<(), D3D12XError> {
+    let mut start = 0usize;
+    while start < flushes.len() {
+        let gdev = &flushes[start].0;
+        let mut end = start + 1;
+        while end < flushes.len() && Arc::ptr_eq(gdev, &flushes[end].0) {
+            end += 1;
+        }
+        let group = &flushes[start..end];
+        let mut slices = Vec::with_capacity(group.len());
+        for (_, gbuf, offset, bytes) in group {
+            slices.push(BufferUploadSlice {
+                dst: *gbuf,
+                dst_offset: *offset,
+                data: bytes.as_slice(),
+            });
+        }
+        let uploaded = gdev.upload_buffers(&slices).map_err(D3D12XError::from)?;
+        let len_mismatch = uploaded.len() != slices.len();
+        let mut upload_count = 0u64;
+        let mut total_bytes = 0u64;
+        let mut first_err: Option<GfxError> = None;
+        for result in uploaded {
+            match result {
+                Ok(res) => {
+                    upload_count = upload_count.saturating_add(1);
+                    total_bytes = total_bytes.saturating_add(res.bytes_copied);
+                }
+                Err(err) => {
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                }
+            }
+        }
+        if upload_count > 0 {
+            inner.record_dx_metric(DxMetricKind::UmaUpload, upload_count);
+            inner.record_dx_metric(DxMetricKind::UmaUploadBytes, total_bytes);
+        }
+        if let Some(err) = first_err {
+            return Err(D3D12XError::from(err));
+        }
+        if len_mismatch {
+            return Err(D3D12XError::from(GfxError::AllocatorStateCorrupted));
+        }
+        start = end;
+    }
+    Ok(())
+}
+
 struct SubmittedGpuWork {
     gpu_dev: Arc<dyn GraphicsDevice>,
     ticket: SubmissionTicket,
@@ -164,14 +217,7 @@ fn execute_prepared_submission(
         destroy_buffer_stride_table_buffer(gdev.as_ref(), old_buf);
     }
 
-    for (gdev, gbuf, offset, bytes) in std::mem::take(&mut prepared.flushes) {
-        let byte_len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
-        if let Err(err) = gdev.upload_buffer(gbuf, offset, &bytes) {
-            return Err(D3D12XError::from(err));
-        }
-        inner.record_dx_metric(DxMetricKind::UmaUpload, 1);
-        inner.record_dx_metric(DxMetricKind::UmaUploadBytes, byte_len);
-    }
+    flush_prepared_buffers(inner, &std::mem::take(&mut prepared.flushes))?;
 
     let mut submitted = None;
     if let Some(sub) = prepared.submission.take() {

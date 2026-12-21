@@ -20,6 +20,7 @@ use super::{
 use crate::error::VulkanError;
 use crate::pipeline_table::PipelineTable;
 use crate::pressure::PendingPressureEvent;
+use crate::staging_batch::{OwnedBufferUpload, UploadBatchState, UploadBatchStepOutcome};
 
 struct FakeMemoryBackend {
     own_allocated: Vec<u64>,
@@ -76,6 +77,23 @@ impl MemoryBackend for FakeMemoryBackend {
 
     fn create_buffer(&mut self, _desc: BufferDesc) -> MemoryOpOutcome<BufferHandle> {
         self.take_outcome(Ok(BufferHandle::new(NonZeroU64::MIN)))
+    }
+
+    fn create_buffers(
+        &mut self,
+        descs: Box<[BufferDesc]>,
+    ) -> MemoryOpOutcome<Vec<Result<BufferHandle, GfxError>>> {
+        let mut out = Vec::with_capacity(descs.len());
+        for (idx, desc) in descs.iter().enumerate() {
+            if desc.usage.is_empty() {
+                out.push(Err(GfxError::InvalidBufferUsage));
+            } else {
+                let raw = u64::try_from(idx + 1).unwrap_or(1);
+                let handle = BufferHandle::new(NonZeroU64::new(raw).unwrap_or(NonZeroU64::MIN));
+                out.push(Ok(handle));
+            }
+        }
+        self.take_outcome(Ok(out))
     }
 
     fn destroy_buffer(&mut self, _handle: BufferHandle) -> MemoryOpOutcome<()> {
@@ -141,6 +159,38 @@ impl MemoryBackend for FakeMemoryBackend {
                 }),
             })))
         }
+    }
+
+    fn upload_buffers_step(
+        &mut self,
+        mut state: UploadBatchState,
+        _atom_size: u64,
+    ) -> MemoryOpOutcome<UploadBatchStepOutcome> {
+        let ticket = SubmissionTicket {
+            role: QueueRole::Transfer,
+            point: TimelinePoint::new(NonZeroU64::MIN),
+        };
+        if self.upload_waits_remaining > 0
+            && let Some(upload) = state.next_upload()
+        {
+            self.upload_waits_remaining -= 1;
+            let len = upload.len_u64;
+            state.record_next_result(Ok(StagingUploadResult {
+                route: UploadRoute::StagedCopy,
+                bytes_copied: len,
+                ticket: Some(ticket),
+            }));
+            return self.take_outcome(Ok(UploadBatchStepOutcome::Wait { ticket, state }));
+        }
+        while let Some(upload) = state.next_upload() {
+            let len = upload.len_u64;
+            state.record_next_result(Ok(StagingUploadResult {
+                route: UploadRoute::StagedCopy,
+                bytes_copied: len,
+                ticket: Some(ticket),
+            }));
+        }
+        self.take_outcome(Ok(UploadBatchStepOutcome::Done(state.into_results())))
     }
 
     fn submit_ops_step(
@@ -305,4 +355,87 @@ fn memory_actor_panic_waits_device_idle_before_destroying_subsystem() {
     assert_eq!(handle.handle.wait_stopped(), Ok(()));
     assert_eq!(destroy_calls.load(Ordering::Acquire), 1);
     assert!(waited_idle.load(Ordering::Acquire));
+}
+
+#[test]
+fn memory_actor_batches_create_buffers_and_resumes_upload_buffers_step() {
+    let backend = FakeMemoryBackend::new();
+    let Ok(raw_handle) = spawn(
+        "uvr-test-mem-batch",
+        Intake::unbounded(),
+        MemoryActor::new(backend),
+    ) else {
+        panic!("memory actor must spawn");
+    };
+    let handle = MemoryActorHandle { handle: raw_handle };
+
+    let descs = Box::from([
+        BufferDesc {
+            size: NonZeroU64::MIN,
+            usage: BufferUsageFlags::TRANSFER_DST,
+            role: MemoryRole::GpuOnly,
+        },
+        BufferDesc {
+            size: NonZeroU64::MIN,
+            usage: BufferUsageFlags::empty(),
+            role: MemoryRole::GpuOnly,
+        },
+        BufferDesc {
+            size: NonZeroU64::MIN,
+            usage: BufferUsageFlags::STORAGE,
+            role: MemoryRole::Upload,
+        },
+    ]);
+    let Ok(created) = handle.create_buffers(descs) else {
+        panic!("create_buffers ask must succeed");
+    };
+    assert_eq!(created.pressure_events.len(), 1);
+    let Ok(items) = created.result else {
+        panic!("create_buffers result must be Ok");
+    };
+    assert_eq!(items.len(), 3);
+    assert!(items[0].is_ok());
+    assert_eq!(items[1], Err(GfxError::InvalidBufferUsage));
+    assert!(items[2].is_ok());
+
+    let state = UploadBatchState::new(vec![
+        OwnedBufferUpload {
+            dst: BufferHandle::new(NonZeroU64::MIN),
+            dst_offset: 0,
+            data: Box::from([1u8, 2, 3, 4].as_slice()),
+            len_u64: 4,
+        },
+        OwnedBufferUpload {
+            dst: BufferHandle::new(NonZeroU64::MIN),
+            dst_offset: 4,
+            data: Box::from([5u8, 6, 7, 8, 9, 10].as_slice()),
+            len_u64: 6,
+        },
+    ]);
+    let Ok(first) = handle.upload_buffers_step(state, 64) else {
+        panic!("first upload_buffers_step ask must succeed");
+    };
+    let Ok(UploadBatchStepOutcome::Wait { state: resumed, .. }) = first.result else {
+        panic!("expected Wait with partial progress");
+    };
+    assert_eq!(resumed.next_index(), 1);
+    assert_eq!(resumed.completed_results().len(), 1);
+    assert_eq!(
+        resumed.completed_results()[0]
+            .as_ref()
+            .map(|r| r.bytes_copied),
+        Ok(4)
+    );
+
+    let Ok(second) = handle.upload_buffers_step(resumed, 64) else {
+        panic!("second upload_buffers_step ask must succeed");
+    };
+    let Ok(UploadBatchStepOutcome::Done(done)) = second.result else {
+        panic!("expected Done on second step");
+    };
+    assert_eq!(done.len(), 2);
+    assert_eq!(done[0].as_ref().map(|r| r.bytes_copied), Ok(4));
+    assert_eq!(done[1].as_ref().map(|r| r.bytes_copied), Ok(6));
+
+    handle.shutdown();
 }

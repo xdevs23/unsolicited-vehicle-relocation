@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 
 use uvr_gfx_core::{
-    BufferDesc, BufferHandle, GfxActorRole, ImageDesc, ImageHandle, MemoryPoolStats,
+    BufferDesc, BufferHandle, GfxActorRole, GfxError, ImageDesc, ImageHandle, MemoryPoolStats,
     PipelineTimestampSample, PressureCause, QueueRole, ReclaimOutcome, RecordedGpuOp,
     SamplerHeapSetHandle, SamplerHeapUpdate, SubmissionTicket,
 };
@@ -15,7 +15,8 @@ use crate::command_pool::SubmitResources;
 use crate::depth_copy_stage::stage_cross_format_depth_copies;
 use crate::error::VulkanError;
 use crate::pipeline_table::PipelineTable;
-use crate::staging::{UploadRequest, execute_upload_step};
+use crate::staging_batch::{UploadBatchState, UploadBatchStepOutcome};
+use crate::staging_upload::{UploadRequest, execute_upload_batch_step, execute_upload_step};
 use crate::swapchain_present::execute_present_blit_on_memory;
 use crate::sync::QueueStep;
 
@@ -23,6 +24,10 @@ pub(super) trait MemoryBackend: Send + 'static {
     fn own_allocated_by_heap(&mut self) -> Result<Vec<u64>, VulkanError>;
     fn memory_stats(&mut self) -> MemoryOpOutcome<MemoryPoolStats>;
     fn create_buffer(&mut self, desc: BufferDesc) -> MemoryOpOutcome<BufferHandle>;
+    fn create_buffers(
+        &mut self,
+        descs: Box<[BufferDesc]>,
+    ) -> MemoryOpOutcome<Vec<Result<BufferHandle, GfxError>>>;
     fn destroy_buffer(&mut self, handle: BufferHandle) -> MemoryOpOutcome<()>;
     fn buffer_device_address(&mut self, handle: BufferHandle) -> Result<u64, VulkanError>;
     fn create_image(&mut self, desc: ImageDesc) -> MemoryOpOutcome<ImageHandle>;
@@ -46,6 +51,11 @@ pub(super) trait MemoryBackend: Send + 'static {
         len_u64: u64,
         atom_size: u64,
     ) -> MemoryOpOutcome<UploadStepOutcome>;
+    fn upload_buffers_step(
+        &mut self,
+        state: UploadBatchState,
+        atom_size: u64,
+    ) -> MemoryOpOutcome<UploadBatchStepOutcome>;
     fn submit_ops_step(
         &mut self,
         role: QueueRole,
@@ -136,6 +146,23 @@ impl MemoryBackend for VulkanMemoryBackend {
             subsystem
                 .buffers
                 .create(ctx, &mut subsystem.allocator, &desc)
+        })
+    }
+
+    fn create_buffers(
+        &mut self,
+        descs: Box<[BufferDesc]>,
+    ) -> MemoryOpOutcome<Vec<Result<BufferHandle, GfxError>>> {
+        self.run_with_pressure(|ctx, subsystem| {
+            let mut results = Vec::with_capacity(descs.len());
+            for desc in &descs {
+                let res = subsystem
+                    .buffers
+                    .create(ctx, &mut subsystem.allocator, desc)
+                    .map_err(GfxError::from);
+                results.push(res);
+            }
+            Ok(results)
         })
     }
 
@@ -243,6 +270,23 @@ impl MemoryBackend for VulkanMemoryBackend {
                 QueueStep::Done(result) => Ok(UploadStepOutcome::Done(result)),
                 QueueStep::Wait(ticket) => Ok(UploadStepOutcome::Wait { ticket, data }),
             }
+        })
+    }
+
+    fn upload_buffers_step(
+        &mut self,
+        state: UploadBatchState,
+        atom_size: u64,
+    ) -> MemoryOpOutcome<UploadBatchStepOutcome> {
+        self.run_with_pressure(|ctx, subsystem| {
+            execute_upload_batch_step(
+                ctx,
+                &mut subsystem.allocator,
+                &mut subsystem.buffers,
+                &mut subsystem.staging,
+                state,
+                atom_size,
+            )
         })
     }
 

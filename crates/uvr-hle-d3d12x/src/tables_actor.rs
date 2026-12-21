@@ -27,6 +27,7 @@ use crate::resource_com::{
 };
 use crate::resource_image_upgrade::commit_image_upgrade;
 use crate::resource_materialize::{commit_materialized_backing, prepare_materialization};
+use crate::resource_materialize_batch::{commit_materialized_buffers, prepare_materializations};
 use crate::resource_materialize_ops::collect_unmaterialized_ops_resources;
 use crate::state::{ObjectTables, insert_unique, try_insert_unique};
 use crate::state_services::D3D12XServices;
@@ -373,6 +374,15 @@ impl D3D12TablesActor {
             } => {
                 reply.send(prepare_materialization(&mut self.tables, resource_handle));
             }
+            MaterializeTablesMsg::PrepareBatch {
+                resource_handles,
+                reply,
+            } => {
+                reply.send(prepare_materializations(
+                    &mut self.tables,
+                    &resource_handles,
+                ));
+            }
             MaterializeTablesMsg::CommitBacking {
                 resource_handle,
                 device_handle,
@@ -387,6 +397,9 @@ impl D3D12TablesActor {
                     created_buffer,
                     created_image,
                 ));
+            }
+            MaterializeTablesMsg::CommitBuffersBatch { entries, reply } => {
+                reply.send(commit_materialized_buffers(&mut self.tables, entries));
             }
             MaterializeTablesMsg::CommitImageUpgrade {
                 commit,
