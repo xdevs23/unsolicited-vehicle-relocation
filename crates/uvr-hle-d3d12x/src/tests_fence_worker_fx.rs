@@ -268,7 +268,7 @@ pub(super) fn wait_for_fence_value(
         match module
             .inner
             .tables
-            .poll_or_register_fence_wait(fence.handle, u64::MAX)
+            .poll_or_register_fence_wait(fence.handle, target)
         {
             Ok(FenceWaitStep::WaitForNotification { notify }) => {
                 if let Err(err) = notify.recv() {

@@ -265,7 +265,7 @@ fn assert_first_dispatch_table_and_flushes(
 #[test]
 fn bda_enabled_flushes_root_const_va_mirrors_raw_uma_binds_set5_and_caches() {
     let f = setup_dispatch_fixture(false);
-    let Ok(backing) = GuestBuffer::new_zeroed(131_072) else {
+    let Ok(backing) = GuestBuffer::new_zeroed(196_608) else {
         panic!("backing alloc failed");
     };
     let raw_offset = 73_728usize;
