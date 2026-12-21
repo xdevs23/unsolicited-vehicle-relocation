@@ -148,6 +148,8 @@ impl XAudio2Module {
             voice.advance_clock(now, engine_running);
             voice.queued_buffers.clear();
             voice.phase_q32 = 0;
+            voice.common.filter_state.reset();
+            voice.common.output_filter_state.reset();
             if let SourceCodec::Xma2(decoder) = &mut voice.codec {
                 decoder.reset();
             }

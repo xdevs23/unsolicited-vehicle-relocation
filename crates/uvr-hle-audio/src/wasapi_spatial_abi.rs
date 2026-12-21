@@ -12,6 +12,89 @@ use crate::wasapi_abi::{
 };
 use crate::wasapi_guids::{KSDATAFORMAT_SUBTYPE_IEEE_FLOAT, KSDATAFORMAT_SUBTYPE_PCM};
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct StereoGains {
+    pub(crate) left: f32,
+    pub(crate) right: f32,
+}
+
+impl StereoGains {
+    pub(crate) const ZERO: Self = Self {
+        left: 0.0,
+        right: 0.0,
+    };
+
+    #[must_use]
+    pub(crate) const fn new(left: f32, right: f32) -> Self {
+        Self { left, right }
+    }
+
+    #[must_use]
+    pub(crate) fn scale(self, factor: f32) -> Self {
+        Self {
+            left: self.left * factor,
+            right: self.right * factor,
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn equal_power_pan(pan: f32) -> Self {
+        let angle = (pan.clamp(-1.0, 1.0) + 1.0) * FRAC_PI_4;
+        Self {
+            left: angle.cos().max(0.0),
+            right: angle.sin().max(0.0),
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn is_close_to(self, other: Self) -> bool {
+        (self.left - other.left).abs() <= f32::EPSILON
+            && (self.right - other.right).abs() <= f32::EPSILON
+    }
+
+    #[must_use]
+    pub(crate) fn ramp_equal_power(start: Self, target: Self, progress: f32) -> Self {
+        let t = progress.clamp(0.0, 1.0);
+        if t == 0.0 {
+            return start;
+        }
+        if t >= 1.0 {
+            return target;
+        }
+        let r0 = start.left.hypot(start.right);
+        let r1 = target.left.hypot(target.right);
+        let radius = r0 + (r1 - r0) * t;
+        if radius == 0.0 {
+            return Self::ZERO;
+        }
+        let theta0 = if r0 > 0.0 {
+            start.right.atan2(start.left)
+        } else {
+            target.right.atan2(target.left)
+        };
+        let theta1 = if r1 > 0.0 {
+            target.right.atan2(target.left)
+        } else {
+            theta0
+        };
+        let theta = theta0 + (theta1 - theta0) * t;
+        Self {
+            left: (radius * theta.cos()).max(0.0),
+            right: (radius * theta.sin()).max(0.0),
+        }
+    }
+}
+
+#[must_use]
+fn dynamic_downmix_gains(pos: (f32, f32, f32)) -> StereoGains {
+    let (pos_x, pos_y, pos_z) = pos;
+    let dist = pos_x.hypot(pos_z).hypot(pos_y);
+    if !dist.is_finite() || dist == 0.0 {
+        return StereoGains::new(FRAC_1_SQRT_2, FRAC_1_SQRT_2);
+    }
+    StereoGains::equal_power_pan(pos_x / dist)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u32)]
 pub(crate) enum AudioObjectType {
@@ -99,42 +182,34 @@ impl AudioObjectType {
     }
 
     #[must_use]
-    pub(crate) fn downmix_gains(self, pos: (f32, f32, f32), volume: f32) -> (f32, f32) {
+    pub(crate) fn downmix_gains(self, pos: (f32, f32, f32), volume: f32) -> StereoGains {
         let gain = if volume.is_finite() {
             volume.clamp(0.0, 1.0)
         } else {
             0.0
         };
-        let (left, right) = match self {
-            Self::FrontLeft
-            | Self::SideLeft
+        let base = match self {
+            Self::Dynamic => dynamic_downmix_gains(pos),
+            Self::FrontLeft => StereoGains::new(1.0, 0.0),
+            Self::FrontRight => StereoGains::new(0.0, 1.0),
+            Self::FrontCenter | Self::LowFrequency => {
+                StereoGains::new(FRAC_1_SQRT_2, FRAC_1_SQRT_2)
+            }
+            Self::SideLeft
             | Self::BackLeft
             | Self::TopFrontLeft
             | Self::TopBackLeft
             | Self::BottomFrontLeft
-            | Self::BottomBackLeft => (1.0, 0.0),
-            Self::FrontRight
-            | Self::SideRight
+            | Self::BottomBackLeft => StereoGains::new(FRAC_1_SQRT_2, 0.0),
+            Self::SideRight
             | Self::BackRight
             | Self::TopFrontRight
             | Self::TopBackRight
             | Self::BottomFrontRight
-            | Self::BottomBackRight => (0.0, 1.0),
-            Self::Dynamic => {
-                let horiz = pos.0.hypot(pos.2);
-                let pan = if horiz > 1.0e-6 && horiz.is_finite() {
-                    (pos.0 / horiz).clamp(-1.0, 1.0)
-                } else {
-                    0.0
-                };
-                let angle = (pan + 1.0) * FRAC_PI_4;
-                (angle.cos(), angle.sin())
-            }
-            Self::FrontCenter | Self::LowFrequency | Self::BackCenter => {
-                (FRAC_1_SQRT_2, FRAC_1_SQRT_2)
-            }
+            | Self::BottomBackRight => StereoGains::new(0.0, FRAC_1_SQRT_2),
+            Self::BackCenter => StereoGains::new(0.5, 0.5),
         };
-        (left * gain, right * gain)
+        base.scale(gain)
     }
 }
 

@@ -47,8 +47,20 @@ pub fn decode_ms_adpcm_to_f32(
     channels: u16,
     block_align: u16,
 ) -> Result<Vec<f32>, AudioCodecError> {
+    decode_ms_adpcm_with_coefficients_to_f32(input, channels, block_align, &MS_ADPCM_COEFFICIENTS)
+}
+
+pub fn decode_ms_adpcm_with_coefficients_to_f32(
+    input: &[u8],
+    channels: u16,
+    block_align: u16,
+    coefficients: &[(i32, i32)],
+) -> Result<Vec<f32>, AudioCodecError> {
     if channels == 0 {
         return Err(AudioCodecError::InvalidChannelCount { channels });
+    }
+    if coefficients.is_empty() {
+        return Err(AudioCodecError::InvalidCoefficientTable);
     }
     let ch = usize::from(channels);
     let min_block = ch.saturating_mul(HEADER_BYTES_PER_CHANNEL);
@@ -62,12 +74,17 @@ pub fn decode_ms_adpcm_to_f32(
         if block.len() < min_block {
             break;
         }
-        decode_ms_adpcm_block(block, ch, &mut out);
+        decode_ms_adpcm_block(block, ch, coefficients, &mut out)?;
     }
     Ok(out)
 }
 
-fn decode_ms_adpcm_block(block: &[u8], channels: usize, out: &mut Vec<f32>) {
+fn decode_ms_adpcm_block(
+    block: &[u8],
+    channels: usize,
+    coefficients: &[(i32, i32)],
+    out: &mut Vec<f32>,
+) -> Result<(), AudioCodecError> {
     let mut states = Vec::with_capacity(channels);
     let pred_off = 0usize;
     let delta_off = channels;
@@ -76,8 +93,12 @@ fn decode_ms_adpcm_block(block: &[u8], channels: usize, out: &mut Vec<f32>) {
     let data_off = channels * HEADER_BYTES_PER_CHANNEL;
 
     for c in 0..channels {
-        let pred_idx = usize::from(block[pred_off + c]).min(MS_ADPCM_COEFFICIENTS.len() - 1);
-        let (coeff1, coeff2) = MS_ADPCM_COEFFICIENTS[pred_idx];
+        let raw_pred = block[pred_off + c];
+        let Some(&(coeff1, coeff2)) = coefficients.get(usize::from(raw_pred)) else {
+            return Err(AudioCodecError::InvalidPredictorIndex {
+                predictor_index: raw_pred,
+            });
+        };
         let delta = i32::from(i16::from_le_bytes([
             block[delta_off + c * 2],
             block[delta_off + c * 2 + 1],
@@ -126,4 +147,5 @@ fn decode_ms_adpcm_block(block: &[u8], channels: usize, out: &mut Vec<f32>) {
     if rem != 0 {
         out.truncate(out.len() - rem);
     }
+    Ok(())
 }

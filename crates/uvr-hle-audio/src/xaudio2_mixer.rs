@@ -197,6 +197,9 @@ pub(crate) fn render_voice_frames(
         return;
     }
     let step_q32 = compute_step_q32(voice.common.sample_rate, voice.frequency_ratio);
+    let in_filter = crate::xaudio2_filter::ResolvedFilter::from_parameters(voice.common.filter);
+    let out_filter =
+        crate::xaudio2_filter::ResolvedFilter::from_parameters(voice.common.output_filter);
     let voice_gain = if voice.common.volume.is_finite() {
         voice.common.volume
     } else {
@@ -255,14 +258,23 @@ pub(crate) fn render_voice_frames(
             let s1 = next[c];
             frame_buf[c] = s0 + (s1 - s0) * frac;
         }
+        voice
+            .common
+            .filter_state
+            .process_frame(in_filter, frame_buf);
         let (left, right) = mix_frame_to_stereo(
             frame_buf,
             &voice.common.channel_volumes,
             matrix_entry,
             total_gain,
         );
-        out_stereo.push(left);
-        out_stereo.push(right);
+        let mut stereo_frame = [left, right];
+        voice
+            .common
+            .output_filter_state
+            .process_frame(out_filter, &mut stereo_frame);
+        out_stereo.push(stereo_frame[0]);
+        out_stereo.push(stereo_frame[1]);
 
         voice.phase_q32 = voice.phase_q32.saturating_add(step_q32);
         let whole = usize::try_from(voice.phase_q32 >> 32).unwrap_or(0);

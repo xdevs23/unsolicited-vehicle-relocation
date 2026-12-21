@@ -88,6 +88,9 @@ impl PipeWireError {
                     }
                 }
                 AudioCodecError::InvalidBlockAlign { .. }
+                | AudioCodecError::InvalidCoefficientTable
+                | AudioCodecError::InvalidStepIndex { .. }
+                | AudioCodecError::InvalidPredictorIndex { .. }
                 | AudioCodecError::InvalidFrameSlice
                 | AudioCodecError::EmptyOpusPacket
                 | AudioCodecError::OpusInitFailed { .. }

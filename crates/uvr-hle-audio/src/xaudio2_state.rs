@@ -6,7 +6,8 @@ use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 use std::time::Instant;
 
 use uvr_audio_codec::{
-    PcmSampleFormat, Xma2StreamDecoder, decode_ms_adpcm_to_f32, decode_pcm_to_f32,
+    PcmSampleFormat, Xma2StreamDecoder, decode_console_ima_adpcm_to_f32, decode_ima_adpcm_to_f32,
+    decode_ms_adpcm_to_f32, decode_pcm_to_f32,
 };
 use uvr_bridge_abi::ComInterfaceId;
 use uvr_runtime_core::{AudioBackend, AudioFormat};
@@ -14,9 +15,11 @@ use uvr_runtime_core::{AudioBackend, AudioFormat};
 use crate::error::AudioError;
 use crate::xaudio2_abi::{
     Guid, KSDATAFORMAT_SUBTYPE_IEEE_FLOAT, KSDATAFORMAT_SUBTYPE_PCM, WAVE_FORMAT_ADPCM,
-    WAVE_FORMAT_EXTENSIBLE, WAVE_FORMAT_IEEE_FLOAT, WAVE_FORMAT_PCM, WAVE_FORMAT_XMA2,
-    WaveFormatEx, XAudio2FilterParameters,
+    WAVE_FORMAT_CONSOLE_IMA_ADPCM, WAVE_FORMAT_EXTENSIBLE, WAVE_FORMAT_IEEE_FLOAT,
+    WAVE_FORMAT_IMA_ADPCM, WAVE_FORMAT_PCM, WAVE_FORMAT_XMA2, WaveFormatEx,
+    XAudio2FilterParameters,
 };
+use crate::xaudio2_filter::VoiceFilterState;
 use crate::xaudio2_mixer::{MixerThread, QueuedAudioBuffer, advance_voice_at};
 
 const XAUDIO2_HANDLE_PREFIX: u64 = 0x5841_0000_0000_0000;
@@ -32,6 +35,8 @@ pub(crate) struct VoiceCommonState {
     pub(crate) volume: f32,
     pub(crate) filter: XAudio2FilterParameters,
     pub(crate) output_filter: XAudio2FilterParameters,
+    pub(crate) filter_state: VoiceFilterState,
+    pub(crate) output_filter_state: VoiceFilterState,
     pub(crate) channel_volumes: Vec<f32>,
     pub(crate) output_matrices: HashMap<u64, (u32, u32, Vec<f32>)>,
 }
@@ -55,6 +60,8 @@ impl VoiceCommonState {
             volume: 1.0,
             filter: XAudio2FilterParameters::default(),
             output_filter: XAudio2FilterParameters::default(),
+            filter_state: VoiceFilterState::default(),
+            output_filter_state: VoiceFilterState::default(),
             channel_volumes,
             output_matrices: HashMap::new(),
         })
@@ -68,6 +75,8 @@ pub(crate) struct MasteringVoiceState {
 pub(crate) enum SourceCodec {
     Pcm(PcmSampleFormat),
     Adpcm { block_align: u16 },
+    ImaAdpcm { block_align: u16 },
+    ConsoleImaAdpcm,
     Xma2(Xma2StreamDecoder),
 }
 
@@ -84,6 +93,12 @@ impl SourceCodec {
                 decode_ms_adpcm_to_f32(raw_bytes, channels, *block_align)
                     .map_err(|_| AudioError::InvalidArgument)
             }
+            Self::ImaAdpcm { block_align } => {
+                decode_ima_adpcm_to_f32(raw_bytes, channels, *block_align)
+                    .map_err(|_| AudioError::InvalidArgument)
+            }
+            Self::ConsoleImaAdpcm => decode_console_ima_adpcm_to_f32(raw_bytes, channels)
+                .map_err(|_| AudioError::InvalidArgument),
             Self::Xma2(decoder) => Ok(decoder.decode_packets_f32(raw_bytes)),
         }
     }
@@ -330,6 +345,23 @@ pub(crate) fn validate_wave_format(
                     block_align: wfx.block_align,
                 },
             )
+        }
+        WAVE_FORMAT_IMA_ADPCM => {
+            if wfx.block_align == 0 || (wfx.bits_per_sample != 0 && wfx.bits_per_sample != 4) {
+                return Err(AudioError::InvalidArgument);
+            }
+            (
+                4,
+                SourceCodec::ImaAdpcm {
+                    block_align: wfx.block_align,
+                },
+            )
+        }
+        WAVE_FORMAT_CONSOLE_IMA_ADPCM => {
+            if wfx.bits_per_sample != 0 && wfx.bits_per_sample != 4 {
+                return Err(AudioError::InvalidArgument);
+            }
+            (4, SourceCodec::ConsoleImaAdpcm)
         }
         WAVE_FORMAT_XMA2 => {
             let bits = if wfx.bits_per_sample == 0 {

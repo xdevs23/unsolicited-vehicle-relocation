@@ -15,7 +15,7 @@ use crate::wasapi_guids::{IID_ISPATIALAUDIOOBJECT, IID_ISPATIALAUDIOOBJECTBASE};
 use crate::wasapi_io::{
     com_error, com_hresult, com_not_impl, query_simple_interface, write_u32_outcome,
 };
-use crate::wasapi_spatial_abi::AudioObjectType;
+use crate::wasapi_spatial_abi::{AudioObjectType, StereoGains};
 
 pub(crate) struct SpatialObjectInner {
     pub(crate) object_type: AudioObjectType,
@@ -25,6 +25,7 @@ pub(crate) struct SpatialObjectInner {
     pub(crate) end_of_stream_frames: Option<u32>,
     pub(crate) position: (f32, f32, f32),
     pub(crate) volume: f32,
+    pub(crate) last_gains: Option<StereoGains>,
     pub(crate) buffer: GuestBuffer,
 }
 

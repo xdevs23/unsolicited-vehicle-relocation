@@ -161,6 +161,9 @@ impl XAudio2Module {
         is_output: bool,
         args: &[u64],
     ) -> ComCallOutcome {
+        if matches!(kind, VoiceKind::Mastering) {
+            return com_hresult(XAUDIO2_E_INVALID_CALL);
+        }
         let ptr_idx = usize::from(is_output);
         let Some(&params_ptr) = args.get(ptr_idx) else {
             return com_hresult(HRESULT_E_INVALIDARG);
@@ -171,18 +174,27 @@ impl XAudio2Module {
             Err(err) => return com_error(&AudioError::from(err)),
         };
         let params = XAudio2FilterParameters::from_le_bytes(raw);
-        let mut tables = match self.inner.lock_tables() {
-            Ok(guard) => guard,
-            Err(err) => return com_error(&err),
-        };
-        let Some(voice) = common_mut(&mut tables, kind, handle) else {
-            return com_error(&AudioError::InvalidHandle);
-        };
-        if is_output {
-            voice.output_filter = params;
-        } else {
-            voice.filter = params;
+        if !crate::xaudio2_filter::validate_filter_parameters(params) {
+            return com_hresult(HRESULT_E_INVALIDARG);
         }
+        let now = Instant::now();
+        let mut rendered = Vec::new();
+        {
+            let mut tables = match self.inner.lock_tables() {
+                Ok(guard) => guard,
+                Err(err) => return com_error(&err),
+            };
+            pump_affected_voices(&mut tables, kind, handle, now, &mut rendered);
+            let Some(voice) = common_mut(&mut tables, kind, handle) else {
+                return com_error(&AudioError::InvalidHandle);
+            };
+            if is_output {
+                voice.output_filter = params;
+            } else {
+                voice.filter = params;
+            }
+        }
+        self.inner.submit_rendered(&rendered);
         com_hresult(HRESULT_S_OK)
     }
 

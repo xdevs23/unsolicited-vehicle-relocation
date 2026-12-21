@@ -31,6 +31,8 @@ mod tests_xapu;
 mod tests_xaudio2;
 #[cfg(test)]
 mod tests_xaudio2_codec;
+#[cfg(test)]
+mod tests_xaudio2_filter;
 mod wasapi;
 mod wasapi_abi;
 mod wasapi_client;
@@ -54,6 +56,7 @@ mod xapu_exec;
 mod xaudio2;
 #[forbid(unsafe_code)]
 mod xaudio2_abi;
+mod xaudio2_filter;
 #[forbid(unsafe_code)]
 mod xaudio2_mixer;
 mod xaudio2_source;

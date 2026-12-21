@@ -9,6 +9,8 @@ pub(crate) const DEFAULT_CHANNELS: u16 = 2;
 pub(crate) const WAVE_FORMAT_PCM: u16 = 0x0001;
 pub(crate) const WAVE_FORMAT_ADPCM: u16 = 0x0002;
 pub(crate) const WAVE_FORMAT_IEEE_FLOAT: u16 = 0x0003;
+pub(crate) const WAVE_FORMAT_IMA_ADPCM: u16 = 0x0011;
+pub(crate) const WAVE_FORMAT_CONSOLE_IMA_ADPCM: u16 = 0x0069;
 pub(crate) const WAVE_FORMAT_XMA2: u16 = 0x0166;
 pub(crate) const WAVE_FORMAT_EXTENSIBLE: u16 = 0xFFFE;
 

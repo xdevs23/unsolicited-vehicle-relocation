@@ -13,7 +13,7 @@ use crate::wasapi_abi::WaveSampleEncoding;
 use crate::wasapi_constants::SPTLAUDCLNT_E_OUT_OF_ORDER;
 use crate::wasapi_io::{com_error, com_hresult};
 use crate::wasapi_pacer::{OwnedEventHandle, QuantumPacer};
-use crate::wasapi_spatial_abi::AudioObjectType;
+use crate::wasapi_spatial_abi::{AudioObjectType, StereoGains};
 use crate::wasapi_spatial_object::SpatialObjectInner;
 
 pub(crate) struct SpatialStreamInner {
@@ -144,12 +144,21 @@ pub(crate) fn end_spatial_update_pass(
             return true;
         };
         if let Some(raw) = obj.buffer.read_at(0, byte_len) {
-            let (gain_l, gain_r) = obj.object_type.downmix_gains(obj.position, obj.volume);
-            if let Err(err) = mix_spatial_object(&raw, obj.encoding, gain_l, gain_r, &mut mix) {
+            let target_gains = obj.object_type.downmix_gains(obj.position, obj.volume);
+            let start_gains = obj.last_gains.unwrap_or(target_gains);
+            if let Err(err) = mix_spatial_object(
+                &raw,
+                obj.encoding,
+                start_gains,
+                target_gains,
+                quantum,
+                &mut mix,
+            ) {
                 eprintln!("uvr-hle-audio: spatial object PCM decode failed: {err}");
                 mix_err = Some(com_hresult(HRESULT_E_FAIL));
                 return true;
             }
+            obj.last_gains = Some(target_gains);
         }
         if obj.end_of_stream_frames.is_some() {
             obj.active = false;
@@ -217,23 +226,45 @@ pub(crate) fn has_active_static(
     Ok(found)
 }
 
+#[must_use]
+fn ramp_progress(idx: usize, quantum: usize) -> f32 {
+    let Some(last) = quantum.checked_sub(1).filter(|&n| n > 0) else {
+        return 1.0;
+    };
+    let clamped = idx.min(last);
+    if let (Ok(num), Ok(den)) = (u16::try_from(clamped), u16::try_from(last)) {
+        return f32::from(num) / f32::from(den);
+    }
+    1.0
+}
+
 fn mix_spatial_object(
     raw: &[u8],
     encoding: WaveSampleEncoding,
-    gain_l: f32,
-    gain_r: f32,
+    start_gains: StereoGains,
+    target_gains: StereoGains,
+    quantum: usize,
     mix: &mut [f32],
 ) -> Result<(), AudioCodecError> {
     let samples = decode_pcm_to_f32(raw, encoding.pcm_format(), 1)?;
+    let constant_gains = start_gains.is_close_to(target_gains);
     for (idx, &sample) in samples.iter().enumerate() {
-        let Some(dst_idx) = idx.checked_mul(2) else {
+        let Some(dst_left) = idx.checked_mul(2) else {
             break;
         };
-        if dst_idx + 1 >= mix.len() {
+        let Some(dst_right) = dst_left.checked_add(1) else {
+            break;
+        };
+        if dst_right >= mix.len() {
             break;
         }
-        mix[dst_idx] += sample * gain_l;
-        mix[dst_idx + 1] += sample * gain_r;
+        let gains = if constant_gains {
+            target_gains
+        } else {
+            StereoGains::ramp_equal_power(start_gains, target_gains, ramp_progress(idx, quantum))
+        };
+        mix[dst_left] += sample * gains.left;
+        mix[dst_right] += sample * gains.right;
     }
     Ok(())
 }

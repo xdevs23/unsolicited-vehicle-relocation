@@ -431,6 +431,7 @@ impl WasapiModule {
                 end_of_stream_frames: None,
                 position: obj_type.default_position(),
                 volume: 1.0,
+                last_gains: None,
                 buffer,
             }));
             stream.objects.push(Arc::downgrade(&obj_arc));
