@@ -299,7 +299,10 @@ pub(crate) fn record_inst_descriptor_resolutions(
             };
             record(sbase, dwords);
         }
-        Gfx10InstKind::Mubuf { srsrc, .. } | Gfx10InstKind::Mtbuf { srsrc, .. } => {
+        Gfx10InstKind::Mubuf { op, srsrc, .. } if !matches!(op, 0x71 | 0x72) => {
+            record(srsrc, 4);
+        }
+        Gfx10InstKind::Mtbuf { srsrc, .. } => {
             record(srsrc, 4);
         }
         Gfx10InstKind::Mimg {

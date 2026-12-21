@@ -9,18 +9,19 @@ use uvr_shader_core::{
 use crate::cfg::ControlFlowGraph;
 use crate::cfg_flow::solve_routed_flow;
 use crate::decoder::{DecodedProgram, Gfx10InstKind};
+use crate::descriptor_flow_handle::validate_sampler_heap_access;
 use crate::descriptor_flow_lattice::{
-    ConflictSources, FlowStepEnv, SgprFlowState, SgprOrigin, build_entry_state, meet_flow_states,
-    step_flow_inst,
+    ConflictSources, FlowStepEnv, SgprFlowState, SgprOrigin, build_entry_state, step_flow_inst,
 };
 use crate::descriptor_flow_resolve::{
     DescriptorOriginResolution, record_inst_descriptor_resolutions, validate_smem_table_fetch,
 };
-use crate::descriptor_track::{
-    inst_reads_scalar_range, inst_uses_resource_descriptor, mimg_uses_sampler, smem_is_cache_op,
-    smem_load_dwords, smem_uses_buffer_descriptor,
+use crate::descriptor_flow_vgpr::{
+    DescriptorFlowState, meet_descriptor_flow_states, step_handle_transport,
 };
-use crate::opcodes::{SOP1_OP_MOV_B32, SOP1_OP_MOV_B64};
+use crate::descriptor_track::{
+    mimg_uses_sampler, smem_is_cache_op, smem_load_dwords, smem_uses_buffer_descriptor,
+};
 use crate::operand::ScalarDst;
 use crate::spill_table::{SpillFetchInfo, validate_smem_spill_fetch};
 
@@ -173,17 +174,6 @@ impl DescriptorFlowAnalysis {
     }
 }
 
-const fn is_clean_sgpr_copy(kind: &Gfx10InstKind) -> bool {
-    matches!(
-        kind,
-        Gfx10InstKind::Sop1 {
-            op: SOP1_OP_MOV_B32 | SOP1_OP_MOV_B64,
-            sdst: ScalarDst::Sgpr(_),
-            ..
-        }
-    )
-}
-
 const fn origin_reaches_sampler_heap_base(origin: &SgprOrigin) -> bool {
     match origin {
         SgprOrigin::UserBase(UserSgprContent::SamplerHeapBase) => true,
@@ -229,45 +219,6 @@ fn validate_smem_heap_fetch(
                 base_sgpr: sbase,
             },
         });
-    }
-    Ok(())
-}
-
-fn validate_sampler_heap_reads(
-    block: BlockId,
-    pc: usize,
-    kind: &Gfx10InstKind,
-    state: &SgprFlowState,
-) -> Result<(), ShaderError> {
-    if is_clean_sgpr_copy(kind) {
-        return Ok(());
-    }
-    for (reg_idx, origin) in state.iter().enumerate() {
-        if !matches!(
-            origin,
-            SgprOrigin::HeapFetch {
-                heap: DescriptorHeapKind::Sampler,
-                ..
-            }
-        ) {
-            continue;
-        }
-        let Ok(reg) = u8::try_from(reg_idx) else {
-            continue;
-        };
-        let reg_end = reg.saturating_add(1);
-        if inst_reads_scalar_range(kind, reg, reg_end) {
-            return Err(ShaderError::InvalidIr {
-                block,
-                reason: IrErrorKind::ScalarReadOfDescriptorHandle,
-            });
-        }
-        if inst_uses_resource_descriptor(kind, reg, reg_end) {
-            return Err(ShaderError::InvalidIr {
-                block,
-                reason: IrErrorKind::ConflictingDescriptorSource { pc, base_sgpr: reg },
-            });
-        }
     }
     Ok(())
 }
@@ -353,26 +304,39 @@ fn classify_mimg_sampler(
     Ok(MimgSamplerSource::TableBinding)
 }
 
+fn step_descriptor_flow_inst(
+    kind: &Gfx10InstKind,
+    env: FlowStepEnv<'_>,
+    state: &mut DescriptorFlowState,
+    block: BlockId,
+    pc: usize,
+    analysis: &mut Option<&mut DescriptorFlowAnalysis>,
+) {
+    if !step_handle_transport(kind, env.wave_size, state) {
+        step_flow_inst(kind, env, &mut state.sgprs, block, pc, analysis);
+    }
+}
+
 fn solve_descriptor_flow_states(
     container: &DecodedContainer,
     program: &DecodedProgram,
     cfg: &ControlFlowGraph,
     root_layout: &RootArgumentLayout,
-) -> Vec<Option<SgprFlowState>> {
-    let entry_init = build_entry_state(container);
+) -> Vec<Option<DescriptorFlowState>> {
+    let entry_init = DescriptorFlowState::from_sgprs(build_entry_state(container));
     let env = FlowStepEnv {
         wave_size: program.wave_size,
         root_layout,
         spilled_slots: &container.user_sgpr_layout.spilled_slots,
     };
-    solve_routed_flow(cfg, entry_init, meet_flow_states, |idx, cur| {
+    solve_routed_flow(cfg, entry_init, meet_descriptor_flow_states, |idx, cur| {
         let block = &cfg.blocks[idx];
         let mut none_out = None;
         for inst in &program.instructions[block.inst_start..block.body_end] {
             if cfg.folded_execz_pcs.contains(&inst.pc) {
                 continue;
             }
-            step_flow_inst(&inst.kind, env, cur, block.id, inst.pc, &mut none_out);
+            step_descriptor_flow_inst(&inst.kind, env, cur, block.id, inst.pc, &mut none_out);
         }
     })
 }
@@ -393,20 +357,20 @@ pub fn analyze_descriptor_flow(
             if cfg.folded_execz_pcs.contains(&inst.pc) {
                 continue;
             }
-            validate_smem_heap_fetch(block.id, inst.pc, &inst.kind, &cur)?;
-            validate_smem_table_fetch(block.id, &inst.kind, root_layout, &cur)?;
+            validate_smem_heap_fetch(block.id, inst.pc, &inst.kind, &cur.sgprs)?;
+            validate_smem_table_fetch(block.id, &inst.kind, root_layout, &cur.sgprs)?;
             validate_smem_spill_fetch(
                 block.id,
                 inst.pc,
                 &inst.kind,
                 &container.user_sgpr_layout.spilled_slots,
-                &cur,
+                &cur.sgprs,
             )?;
-            validate_sampler_heap_reads(block.id, inst.pc, &inst.kind, &cur)?;
+            validate_sampler_heap_access(block.id, inst.pc, &inst.kind, &cur, program.wave_size)?;
             if let Gfx10InstKind::Mimg { op, ssamp, .. } = inst.kind
                 && mimg_uses_sampler(op)
             {
-                let source = classify_mimg_sampler(block.id, inst.pc, ssamp, &cur)?;
+                let source = classify_mimg_sampler(block.id, inst.pc, ssamp, &cur.sgprs)?;
                 if let Some(prev) = analysis
                     .mimg_sampler_sources
                     .insert((block.id, inst.pc), source)
@@ -426,7 +390,7 @@ pub fn analyze_descriptor_flow(
                 inst.pc,
                 &inst.kind,
                 root_layout,
-                &cur,
+                &cur.sgprs,
                 &mut analysis,
             );
             let mut out_ref = Some(&mut analysis);
@@ -435,7 +399,7 @@ pub fn analyze_descriptor_flow(
                 root_layout,
                 spilled_slots: &container.user_sgpr_layout.spilled_slots,
             };
-            step_flow_inst(&inst.kind, env, &mut cur, block.id, inst.pc, &mut out_ref);
+            step_descriptor_flow_inst(&inst.kind, env, &mut cur, block.id, inst.pc, &mut out_ref);
         }
     }
 

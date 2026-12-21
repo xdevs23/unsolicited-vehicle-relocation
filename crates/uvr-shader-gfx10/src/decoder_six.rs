@@ -26,7 +26,7 @@ fn signed_12(raw: u32) -> i16 {
     i16::from_le_bytes((val << 4).to_le_bytes()) >> 4
 }
 
-const fn expected_mimg_addr_count(op: u8, dim: u8, a16: bool) -> Option<usize> {
+pub(crate) const fn expected_mimg_addr_count(op: u8, dim: u8, a16: bool) -> Option<usize> {
     if op == 0x0E {
         return Some(1);
     }
@@ -48,6 +48,13 @@ const fn expected_mimg_addr_count(op: u8, dim: u8, a16: bool) -> Option<usize> {
         2 => 3,
         _ => 2,
     };
+    if op == 0x60 {
+        return Some(if a16 {
+            grad_dims.div_ceil(2)
+        } else {
+            grad_dims
+        });
+    }
     let extra: usize = match op {
         0x00 | 0x08 | 0x0F..=0x1C | 0x80 => 0,
         0x01 | 0x09 => 1,

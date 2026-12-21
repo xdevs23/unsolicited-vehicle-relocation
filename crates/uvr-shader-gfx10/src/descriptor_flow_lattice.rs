@@ -202,7 +202,7 @@ pub(crate) fn meet_origin(a: &SgprOrigin, b: &SgprOrigin) -> SgprOrigin {
     SgprOrigin::Conflict(origin_source_flag(a).union(origin_source_flag(b)))
 }
 
-fn eval_src32(src: SrcOperand, state: &SgprFlowState) -> SgprOrigin {
+pub(crate) fn eval_src32(src: SrcOperand, state: &SgprFlowState) -> SgprOrigin {
     match src {
         SrcOperand::Literal(bits) => SgprOrigin::Const(bits),
         SrcOperand::InlineInt(val) => SgprOrigin::Const(u32::from_ne_bytes(val.to_ne_bytes())),
@@ -216,7 +216,7 @@ fn eval_src32(src: SrcOperand, state: &SgprFlowState) -> SgprOrigin {
     }
 }
 
-fn eval_src64(src: SrcOperand, state: &SgprFlowState) -> (SgprOrigin, SgprOrigin) {
+pub(crate) fn eval_src64(src: SrcOperand, state: &SgprFlowState) -> (SgprOrigin, SgprOrigin) {
     match src {
         SrcOperand::InlineInt(val) => {
             let [b0, b1, b2, b3, b4, b5, b6, b7] = i64::from(val).to_le_bytes();

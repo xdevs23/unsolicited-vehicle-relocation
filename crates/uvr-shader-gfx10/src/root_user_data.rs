@@ -293,6 +293,7 @@ pub fn lift_sampler_heap_fetch(
         )
     };
     let sampler_count = dwords / 4;
+    let zero = ctx.ssa.emit_const(ScalarType::U32, 0);
     for idx in 0..sampler_count {
         let val = if idx == 0 {
             base_index
@@ -303,6 +304,10 @@ pub fn lift_sampler_heap_fetch(
         let reg = dst.wrapping_add(idx.wrapping_mul(4));
         ctx.clear_descriptor_slot_range(reg, 4);
         ctx.ssa.write_reg(RegKey::Sgpr(reg), block, val);
+        for lane in 1..4u8 {
+            ctx.ssa
+                .write_reg(RegKey::Sgpr(reg.wrapping_add(lane)), block, zero);
+        }
     }
     Ok(())
 }

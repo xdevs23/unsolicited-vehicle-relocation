@@ -4,7 +4,7 @@ use std::collections::HashMap;
 
 use uvr_shader_core::WaveSize;
 
-use crate::decoder_inst::{DecodedProgram, Gfx10InstKind};
+use crate::decoder_inst::{DecodedProgram, FlatSegment, Gfx10InstKind};
 use crate::opcodes::{
     MIMG_OP_IMAGE_BVH_INTERSECT_RAY, MIMG_OP_IMAGE_BVH64_INTERSECT_RAY, SOP1_OP_AND_SAVEEXEC_B32,
     SOP1_OP_AND_SAVEEXEC_B64, SOP1_OP_ANDN1_WREXEC_B64, SOP1_OP_ANDN2_WREXEC_B64,
@@ -251,9 +251,10 @@ pub(crate) const fn inst_resource_descriptor_range(kind: &Gfx10InstKind) -> Opti
         Gfx10InstKind::Smem { op, sbase, .. } if smem_uses_buffer_descriptor(*op) => {
             Some((*sbase, sbase.saturating_add(4)))
         }
-        Gfx10InstKind::Mubuf { srsrc, .. } | Gfx10InstKind::Mtbuf { srsrc, .. } => {
+        Gfx10InstKind::Mubuf { op, srsrc, .. } if !matches!(*op, 0x71 | 0x72) => {
             Some((*srsrc, srsrc.saturating_add(4)))
         }
+        Gfx10InstKind::Mtbuf { srsrc, .. } => Some((*srsrc, srsrc.saturating_add(4))),
         Gfx10InstKind::Mimg {
             op, srsrc, r128, ..
         } => {
@@ -349,6 +350,9 @@ pub(crate) fn inst_reads_scalar_range(kind: &Gfx10InstKind, start: u8, end: u8) 
         Gfx10InstKind::Smem {
             op, sbase, soffset, ..
         } => {
+            if smem_is_cache_op(*op) {
+                return false;
+            }
             let reads_soffset = *soffset != SMEM_SOFFSET_NULL
                 && usize::from(*soffset) < GFX10_SGPR_COUNT
                 && ranges_overlap(*soffset, soffset.saturating_add(1), start, end);
@@ -356,11 +360,13 @@ pub(crate) fn inst_reads_scalar_range(kind: &Gfx10InstKind, start: u8, end: u8) 
                 && ranges_overlap(*sbase, sbase.saturating_add(2), start, end);
             reads_soffset || reads_sbase
         }
-        Gfx10InstKind::Mubuf { soffset, .. } | Gfx10InstKind::Mtbuf { soffset, .. } => {
-            src_reads_range(*soffset, 1, start, end)
+        Gfx10InstKind::Mubuf { op, soffset, .. } => {
+            !matches!(*op, 0x71 | 0x72) && src_reads_range(*soffset, 1, start, end)
         }
-        Gfx10InstKind::Flat { saddr, .. } => {
-            usize::from(*saddr) < GFX10_SGPR_COUNT
+        Gfx10InstKind::Mtbuf { soffset, .. } => src_reads_range(*soffset, 1, start, end),
+        Gfx10InstKind::Flat { segment, saddr, .. } => {
+            *segment != FlatSegment::Flat
+                && usize::from(*saddr) < GFX10_SGPR_COUNT
                 && ranges_overlap(*saddr, saddr.saturating_add(2), start, end)
         }
         _ => false,
