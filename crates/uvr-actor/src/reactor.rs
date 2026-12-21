@@ -5,6 +5,7 @@ use std::sync::{Arc, OnceLock};
 use std::thread;
 
 use crate::actor::Flow;
+use crate::affinity::restore_host_affinity;
 use crate::error::{AskError, SendError, SpawnError, WaitError};
 use crate::handle::{MailboxExitGuard, MailboxHandle, WeakMailboxHandle, validate_thread_name};
 use crate::mailbox::{DeliveryMode, DrainOutcome, Intake, Mailbox, MailboxPort};
@@ -229,6 +230,7 @@ where
 
     let mailbox_for_thread = Arc::clone(&mailbox);
     let spawn_result = thread::Builder::new().name(name.to_owned()).spawn(move || {
+        restore_host_affinity();
         mailbox_for_thread.register_owner_thread(thread::current().id());
         let exit_guard = MailboxExitGuard::new(Arc::clone(&mailbox_for_thread));
         run_reactor_loop(backend, &mailbox_for_thread);

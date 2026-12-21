@@ -2,6 +2,7 @@
 
 #[forbid(unsafe_code)]
 mod actor;
+mod affinity;
 mod drain_queue;
 #[forbid(unsafe_code)]
 mod error;
@@ -40,7 +41,7 @@ pub use actor::{
 };
 pub use drain_queue::{DrainQueue, DrainReceiver, DrainSender};
 pub use error::{AskError, DrainPushError, PoolClosedError, SendError, SpawnError, WaitError};
-pub use fork_join::{default_parallelism, fork_join, fork_join_all};
+pub use fork_join::{default_parallelism, fork_join, fork_join_all, fork_join_indexed};
 pub use mailbox::{Backpressure, Coalesce, DeliveryMode, Intake, MergeQueue};
 pub use once::OnceInit;
 pub use persistent_map::{MapEntry, MapIter, OccupiedMapEntry, PersistentMap, VacantMapEntry};

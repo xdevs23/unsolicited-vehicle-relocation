@@ -4,6 +4,7 @@ use std::hash::Hash;
 use std::sync::Arc;
 use std::thread;
 
+use crate::affinity::restore_host_affinity;
 use crate::error::{AskError, SendError, SpawnError, WaitError};
 use crate::handle::{MailboxExitGuard, MailboxHandle, WeakMailboxHandle, validate_thread_name};
 use crate::mailbox::{Coalesce, DeliveryMode, Intake, Mailbox, MailboxPort};
@@ -123,6 +124,7 @@ where
 
     let mailbox_for_thread = Arc::clone(&mailbox);
     let spawn_result = thread::Builder::new().name(name.to_owned()).spawn(move || {
+        restore_host_affinity();
         mailbox_for_thread.register_owner_thread(thread::current().id());
         let exit_guard = MailboxExitGuard::new(Arc::clone(&mailbox_for_thread));
         let mut actor = build(weak);

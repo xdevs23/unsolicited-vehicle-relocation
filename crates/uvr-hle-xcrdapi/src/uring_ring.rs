@@ -3,16 +3,14 @@
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io;
-use std::num::NonZeroUsize;
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::thread;
 
 use io_uring::{IoUring, opcode, types};
 use rustix::event::PollFlags;
 use rustix::io::{Errno, write};
-use uvr_actor::ReactorWaker;
+use uvr_actor::{ReactorWaker, default_parallelism};
 use uvr_runtime_core::ApiStatus;
 
 use crate::abi::DSTORAGE_MIN_QUEUE_CAPACITY;
@@ -61,7 +59,7 @@ impl ReactorWaker for EventFdWaker {
 }
 
 pub(crate) fn derive_ring_entries() -> u32 {
-    let parallelism = thread::available_parallelism().map_or(1, NonZeroUsize::get);
+    let parallelism = default_parallelism().get();
     let scaled = parallelism.saturating_mul(16).next_power_of_two();
     let min_entries = usize::from(DSTORAGE_MIN_QUEUE_CAPACITY);
     let chosen = scaled.max(min_entries);

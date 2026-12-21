@@ -6,6 +6,7 @@ use std::panic::{self, AssertUnwindSafe};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 
+use crate::affinity::restore_host_affinity;
 use crate::error::{PoolClosedError, SpawnError};
 use crate::fork_join::default_parallelism;
 use crate::handle::validate_thread_name;
@@ -351,7 +352,10 @@ impl PriorityPool {
             let shared_worker = Arc::clone(&shared);
             let spawned = thread::Builder::new()
                 .name(format!("{name}-{index}"))
-                .spawn(move || worker_loop(&shared_worker));
+                .spawn(move || {
+                    restore_host_affinity();
+                    worker_loop(&shared_worker);
+                });
             match spawned {
                 Ok(handle) => handles.push(handle),
                 Err(source) => {

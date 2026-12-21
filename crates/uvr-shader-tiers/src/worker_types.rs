@@ -4,10 +4,9 @@ use std::cmp::Ordering;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
-use std::thread;
 use std::time::Duration;
 
-use uvr_actor::{ReplySender, WeakActorHandle};
+use uvr_actor::{ReplySender, WeakActorHandle, default_parallelism};
 use uvr_gfx_core::{ContentDigest, PipelineHandle};
 use uvr_shader_core::LoweringProfile;
 
@@ -27,7 +26,7 @@ pub(crate) fn lower_current_thread_priority(worker_name: &str) {
 
 #[must_use]
 pub fn derive_pool_worker_count() -> NonZeroUsize {
-    let parallelism = thread::available_parallelism().map_or(1, NonZeroUsize::get);
+    let parallelism = default_parallelism().get();
     let background = parallelism.saturating_sub(1).max(1);
     NonZeroUsize::new(background).unwrap_or(NonZeroUsize::MIN)
 }

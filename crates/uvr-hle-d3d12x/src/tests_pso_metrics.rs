@@ -4,7 +4,6 @@
 mod fixtures;
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
@@ -193,9 +192,7 @@ fn resolve_skips_activity_and_metrics_when_metrics_disabled() {
 #[test]
 fn resolve_compiles_multiple_unresolved_pipelines_concurrently() {
     let inner = D3D12XInner::new();
-    let expected_workers = std::thread::available_parallelism()
-        .map_or(1, NonZeroUsize::get)
-        .min(2);
+    let expected_workers = uvr_actor::default_parallelism().get().min(2);
     let resolver = StubResolver::with_barrier(expected_workers);
     let jobs = vec![
         make_job(
@@ -348,9 +345,7 @@ fn async_graphics_runs_on_submit_thread_without_fake_activity_while_compute_stay
     let inner = D3D12XInner::new();
     let sink = Arc::new(RecordingTelemetrySink::new(true));
     inner.attach_runtime_telemetry(Arc::clone(&sink) as Arc<dyn TelemetrySink>);
-    let expected_workers = std::thread::available_parallelism()
-        .map_or(1, NonZeroUsize::get)
-        .min(2);
+    let expected_workers = uvr_actor::default_parallelism().get().min(2);
     let resolver = StubResolver::with_async_graphics_and_compute_barrier(expected_workers);
     let submit_thread = std::thread::current().id();
     let jobs = vec![

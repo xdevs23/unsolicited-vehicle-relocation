@@ -3,7 +3,7 @@
 use std::collections::BTreeSet;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use uvr_gfx_core::{
     ContentDigest, DrawVariantKey, GfxError, GraphicsResolveOutcome, PipelineKind,
@@ -254,43 +254,48 @@ struct ParallelJobBatch<'a> {
     next_batch_index: &'a AtomicU32,
 }
 
+fn run_pipeline_jobs_sequential(batch: &ParallelJobBatch<'_>) -> Vec<JobOutcome> {
+    batch
+        .job_indices
+        .iter()
+        .map(|&job_idx| {
+            let outcome = execute_pipeline_job(
+                batch.inner,
+                batch.resolver,
+                &batch.jobs[job_idx],
+                batch.track_activity,
+                batch.batch_total,
+                batch.next_batch_index,
+            );
+            (job_idx, outcome)
+        })
+        .collect()
+}
+
 fn run_pipeline_jobs_parallel(batch: &ParallelJobBatch<'_>) -> Vec<JobOutcome> {
-    let next_pos = AtomicUsize::new(0);
-    let mut merged = Vec::with_capacity(batch.job_indices.len());
-    std::thread::scope(|scope| {
-        let mut handles = Vec::with_capacity(batch.worker_count);
-        for _ in 0..batch.worker_count {
-            let next_pos_ref = &next_pos;
-            handles.push(scope.spawn(move || {
-                let mut local = Vec::new();
-                loop {
-                    let pos = next_pos_ref.fetch_add(1, Ordering::Relaxed);
-                    let Some(&job_idx) = batch.job_indices.get(pos) else {
-                        break;
-                    };
-                    let outcome = execute_pipeline_job(
-                        batch.inner,
-                        batch.resolver,
-                        &batch.jobs[job_idx],
-                        batch.track_activity,
-                        batch.batch_total,
-                        batch.next_batch_index,
-                    );
-                    local.push((job_idx, outcome));
-                }
-                local
-            }));
+    let Some(workers) = NonZeroUsize::new(batch.worker_count) else {
+        return run_pipeline_jobs_sequential(batch);
+    };
+    match uvr_actor::fork_join_indexed(batch.job_indices.len(), workers, |pos| {
+        let job_idx = batch.job_indices[pos];
+        let outcome = execute_pipeline_job(
+            batch.inner,
+            batch.resolver,
+            &batch.jobs[job_idx],
+            batch.track_activity,
+            batch.batch_total,
+            batch.next_batch_index,
+        );
+        (job_idx, outcome)
+    }) {
+        Ok(outcomes) => outcomes,
+        Err(err) => {
+            eprintln!(
+                "uvr-hle-d3d12x: parallel pipeline compile spawn failed, running sequentially: {err}"
+            );
+            run_pipeline_jobs_sequential(batch)
         }
-        for handle in handles {
-            match handle.join() {
-                Ok(local) => merged.extend(local),
-                Err(_) => {
-                    eprintln!("uvr-hle-d3d12x: pipeline compile worker thread panicked");
-                }
-            }
-        }
-    });
-    merged
+    }
 }
 
 fn apply_resolved_outcomes(
@@ -413,7 +418,7 @@ pub fn resolve_submitted_pipelines(
         } else {
             0
         };
-        let max_workers = std::thread::available_parallelism().map_or(1, NonZeroUsize::get);
+        let max_workers = uvr_actor::default_parallelism().get();
         let worker_count = max_workers.min(unresolved_sync);
         if worker_count <= 1 {
             for job_idx in sync_indices {

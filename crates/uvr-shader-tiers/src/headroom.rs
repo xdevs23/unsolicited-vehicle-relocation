@@ -1,10 +1,7 @@
 // SPDX-License-Identifier: MIT
 
-use std::num::NonZeroUsize;
-use std::thread;
-
 use procfs::CurrentSI;
-use uvr_actor::ConsistentCell;
+use uvr_actor::{ConsistentCell, default_parallelism};
 use uvr_gfx_core::{FramePaceSample, MemoryPressure};
 
 use crate::worker_types::HeadroomRegime;
@@ -89,7 +86,7 @@ pub struct HeadroomTracker {
 impl HeadroomTracker {
     #[must_use]
     pub fn new() -> Self {
-        let cores = thread::available_parallelism().map_or(1, NonZeroUsize::get);
+        let cores = default_parallelism().get();
         Self {
             prev_cpu: None,
             last_idle_cores: None,
