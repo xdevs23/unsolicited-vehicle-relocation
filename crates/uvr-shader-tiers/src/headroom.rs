@@ -4,7 +4,8 @@ use std::num::NonZeroUsize;
 use std::thread;
 
 use procfs::CurrentSI;
-use uvr_gfx_core::{FramePaceSample, GfxError, GraphicsDevice, MemoryPressure};
+use uvr_actor::ConsistentCell;
+use uvr_gfx_core::{FramePaceSample, MemoryPressure};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CpuTickSample {
@@ -71,6 +72,7 @@ pub fn evaluate_headroom_decision(
     memory_ok && frame_ok && cpu_has_idle
 }
 
+#[derive(Debug, Clone, Copy)]
 pub struct HeadroomTracker {
     prev_cpu: Option<CpuTickSample>,
     last_cpu_has_headroom: bool,
@@ -132,19 +134,33 @@ impl HeadroomTracker {
             cpu_has_idle,
         )
     }
+}
 
-    pub fn evaluate(
-        &mut self,
+pub struct HeadroomMonitor {
+    state: ConsistentCell<HeadroomTracker>,
+}
+
+impl HeadroomMonitor {
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            state: ConsistentCell::new(HeadroomTracker::new()),
+        }
+    }
+
+    #[must_use]
+    pub fn evaluate_with_samples(
+        &self,
         sample: FramePaceSample,
-        device: &dyn GraphicsDevice,
-    ) -> Result<bool, GfxError> {
-        let budget_snapshot = device.refresh_memory_budgets()?;
-        let cpu_sample = read_cpu_ticks();
-        Ok(self.evaluate_with_samples(
-            sample,
-            budget_snapshot.budgets.is_some(),
-            budget_snapshot.pressure,
-            cpu_sample,
-        ))
+        budgets_reported: bool,
+        pressure: Option<MemoryPressure>,
+        cpu_sample: Option<CpuTickSample>,
+    ) -> bool {
+        self.state.modify(|current| {
+            let mut next = *current;
+            let allowed =
+                next.evaluate_with_samples(sample, budgets_reported, pressure, cpu_sample);
+            (next, allowed)
+        })
     }
 }

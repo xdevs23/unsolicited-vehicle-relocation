@@ -35,13 +35,7 @@ fn verify_mismatch_corrupt_vkcache_and_cleanup(
     };
     assert_eq!(mismatch_stats.disk_cache_loaded_bytes, 0);
     assert_eq!(mismatch_stats.warm_winners_loaded, 0);
-    {
-        let c = match counters_mismatch.lock() {
-            Ok(g) => g,
-            Err(err) => panic!("mismatch counters poisoned: {err}"),
-        };
-        assert_eq!(c.imported_cache_blobs.len(), 0);
-    }
+    assert_eq!(counters_mismatch.snapshot().imported_cache_blobs.len(), 0);
     drop(mismatch);
 
     let paths = cache_paths_for(temp_dir, &id_a);
@@ -71,13 +65,7 @@ fn verify_mismatch_corrupt_vkcache_and_cleanup(
     assert_eq!(corrupt_stats.disk_cache_loaded_bytes, 0);
     assert_eq!(corrupt_stats.warm_winners_loaded, 0);
     assert!(!stale_tmp.exists());
-    {
-        let c = match counters_corrupt.lock() {
-            Ok(g) => g,
-            Err(err) => panic!("corrupt counters poisoned: {err}"),
-        };
-        assert_eq!(c.imported_cache_blobs.len(), 0);
-    }
+    assert_eq!(counters_corrupt.snapshot().imported_cache_blobs.len(), 0);
     assert!(
         corrupt
             .resolve_graphics(&input.desc, &input.variant, &stages)
@@ -132,13 +120,7 @@ fn disk_cache_round_trips_rejects_corrupt_vkcache_before_import_and_cleans_temps
         Err(err) => panic!("cold flush failed: {err}"),
     };
     assert!(saved_bytes > 0);
-    {
-        let c = match counters_cold.lock() {
-            Ok(g) => g,
-            Err(err) => panic!("cold counters poisoned: {err}"),
-        };
-        assert_eq!(c.lto_links, 1);
-    }
+    assert_eq!(counters_cold.snapshot().lto_links, 1);
     drop(cold);
 
     let (dev_warm, counters_warm) = MockDevice::with_identity(features, id_a);
@@ -162,10 +144,7 @@ fn disk_cache_round_trips_rejects_corrupt_vkcache_before_import_and_cleans_temps
     };
     assert_eq!(warm_promoted.tier, PipelineTier::Tier2Optimized);
     {
-        let c = match counters_warm.lock() {
-            Ok(g) => g,
-            Err(err) => panic!("warm counters poisoned: {err}"),
-        };
+        let c = counters_warm.snapshot();
         assert_eq!(c.imported_cache_blobs.len(), 1);
         assert_eq!(c.lto_links, 1);
     }
@@ -197,13 +176,7 @@ fn persist_cache_snapshot_writes_reloadable_vkcache_without_wait_idle() {
     let (dev_no_dir, counters_no_dir) = MockDevice::with_identity(features, id);
     let no_dir = create_resolver_with(dev_no_dir, &no_dir_config);
     assert_eq!(no_dir.persist_cache_snapshot(), Ok(0));
-    {
-        let c = match counters_no_dir.lock() {
-            Ok(g) => g,
-            Err(err) => panic!("no-dir counters poisoned: {err}"),
-        };
-        assert_eq!(c.wait_idle_calls, 0);
-    }
+    assert_eq!(counters_no_dir.snapshot().wait_idle_calls, 0);
     drop(no_dir);
 
     let config = PipelineResolverConfig {
@@ -227,10 +200,7 @@ fn persist_cache_snapshot_writes_reloadable_vkcache_without_wait_idle() {
     };
     assert_eq!(cold_stats.disk_cache_saved_bytes, saved_bytes);
     {
-        let c = match counters_cold.lock() {
-            Ok(g) => g,
-            Err(err) => panic!("cold counters poisoned: {err}"),
-        };
+        let c = counters_cold.snapshot();
         assert_eq!(c.wait_idle_calls, 0);
         assert_eq!(c.pipelines_destroyed, 0);
     }
@@ -244,10 +214,7 @@ fn persist_cache_snapshot_writes_reloadable_vkcache_without_wait_idle() {
     };
     assert!(warm_stats.disk_cache_loaded_bytes > 0);
     {
-        let c = match counters_warm.lock() {
-            Ok(g) => g,
-            Err(err) => panic!("warm counters poisoned: {err}"),
-        };
+        let c = counters_warm.snapshot();
         assert_eq!(c.imported_cache_blobs.len(), 1);
         assert_eq!(c.imported_cache_blobs[0], c.exported_cache_blob);
     }
@@ -294,13 +261,7 @@ fn persist_cache_snapshot_skips_disk_rewrite_when_unchanged_on_repeat_and_warm_b
         Err(err) => panic!("cold stats failed: {err}"),
     };
     assert_eq!(cold_stats.disk_cache_saved_bytes, initial_saved);
-    {
-        let c = match counters_cold.lock() {
-            Ok(g) => g,
-            Err(err) => panic!("cold counters poisoned: {err}"),
-        };
-        assert_eq!(c.export_calls, 2);
-    }
+    assert_eq!(counters_cold.snapshot().export_calls, 2);
     drop(cold);
 
     let (dev_warm, counters_warm) = MockDevice::with_identity(features, id);
@@ -314,13 +275,10 @@ fn persist_cache_snapshot_skips_disk_rewrite_when_unchanged_on_repeat_and_warm_b
     assert_eq!(warm.persist_cache_snapshot(), Ok(0));
 
     let updated_blob = b"MOCK-VK-PIPELINE-CACHE-V2-GROWTH".to_vec();
-    {
-        let mut c = match counters_warm.lock() {
-            Ok(g) => g,
-            Err(err) => panic!("warm counters poisoned: {err}"),
-        };
-        c.exported_cache_blob.clone_from(&updated_blob);
-    }
+    let updated_blob_for_mock = updated_blob.clone();
+    counters_warm.update(move |c| {
+        c.exported_cache_blob = updated_blob_for_mock;
+    });
     let updated_saved = match warm.persist_cache_snapshot() {
         Ok(n) => n,
         Err(err) => panic!("updated snapshot failed: {err}"),
@@ -369,14 +327,14 @@ fn verify_persisted_vkcache_and_reload(
 
     let (dev_warm, counters_warm) = MockDevice::with_identity(features, id);
     let warm = create_resolver_with(dev_warm, config);
-    {
-        let mut c = match counters_warm.lock() {
-            Ok(g) => g,
-            Err(err) => panic!("warm counters poisoned: {err}"),
-        };
-        assert_eq!(c.imported_cache_blobs, vec![expected_blob.to_vec()]);
-        c.exported_cache_blob = expected_blob.to_vec();
-    }
+    assert_eq!(
+        counters_warm.snapshot().imported_cache_blobs,
+        vec![expected_blob.to_vec()]
+    );
+    let expected_owned = expected_blob.to_vec();
+    counters_warm.update(move |c| {
+        c.exported_cache_blob = expected_owned;
+    });
     assert_eq!(warm.persist_cache_snapshot(), Ok(0));
 }
 
@@ -401,57 +359,34 @@ fn concurrent_persist_cache_snapshot_and_shutdown_serialize_without_stale_rollba
     let (dev, counters) = MockDevice::with_identity(features, id);
     let stale_blob = b"STALE-SNAPSHOT-V1".to_vec();
     let latest_blob = b"LATEST-SHUTDOWN-V2-EXTENDED".to_vec();
-    {
-        let mut c = match counters.lock() {
-            Ok(g) => g,
-            Err(err) => panic!("counters poisoned: {err}"),
-        };
-        c.exported_cache_blob.clone_from(&stale_blob);
+    let stale_blob_init = stale_blob.clone();
+    counters.update(move |c| {
+        c.exported_cache_blob = stale_blob_init;
         c.export_behavior = MockExportBehavior::GateOnCall {
             target_call: 1,
             open: false,
         };
-    }
+    });
     let resolver = create_resolver_with(dev, &config);
 
     let snapshot_resolver = Arc::clone(&resolver);
     let snapshot_thread = thread::spawn(move || snapshot_resolver.persist_cache_snapshot());
-    {
-        let mut c = match counters.lock() {
-            Ok(g) => g,
-            Err(err) => panic!("counters poisoned: {err}"),
-        };
-        let cv = Arc::clone(&c.export_cv);
-        while c.export_calls < 1 {
-            c = match cv.wait(c) {
-                Ok(g) => g,
-                Err(err) => panic!("export_cv wait poisoned: {err}"),
-            };
-        }
-        c.exported_cache_blob.clone_from(&latest_blob);
-    }
+    counters.wait_for_export_calls(1);
+    let latest_blob_next = latest_blob.clone();
+    counters.update(move |c| {
+        c.exported_cache_blob = latest_blob_next;
+    });
 
     let shutdown_resolver = Arc::clone(&resolver);
     let shutdown_thread = thread::spawn(move || shutdown_resolver.persist_cache_on_shutdown());
-    {
-        let mut c = match counters.lock() {
-            Ok(g) => g,
-            Err(err) => panic!("counters poisoned: {err}"),
-        };
-        let cv = Arc::clone(&c.export_cv);
-        while c.wait_idle_calls < 1 {
-            c = match cv.wait(c) {
-                Ok(g) => g,
-                Err(err) => panic!("export_cv wait poisoned: {err}"),
-            };
-        }
-        assert_eq!(c.export_calls, 1);
+    counters.wait_for_wait_idle_calls(1);
+    assert_eq!(counters.snapshot().export_calls, 1);
+    counters.update(|c| {
         c.export_behavior = MockExportBehavior::GateOnCall {
             target_call: 1,
             open: true,
         };
-        cv.notify_all();
-    }
+    });
 
     let snapshot_res = match snapshot_thread.join() {
         Ok(res) => res,

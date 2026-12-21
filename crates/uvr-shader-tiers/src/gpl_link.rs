@@ -1,14 +1,13 @@
 // SPDX-License-Identifier: MIT
 
-use std::sync::Mutex;
-
 use uvr_gfx_core::{
     CompiledShaderStage, ContentDigest, DrawVariantKey, GfxError, GraphicsDevice, PipelineHandle,
     PipelineLayoutHandle, PipelineLibraryHandle, PipelineLibraryPart, PipelineLinkMode,
     PipelineStateDescriptor,
 };
 
-use crate::cache::{LibraryKind, ResolverCache};
+use crate::cache::LibraryKind;
+use crate::cache_actor::{CacheStore, map_actor_ask_error};
 use crate::keys::{fragment_output_key, fragment_shader_key, pre_raster_key, vertex_input_key};
 
 pub struct GplLinkRequest<'a> {
@@ -41,29 +40,33 @@ struct ResolvedLibrary {
 
 fn get_or_create_library(
     device: &dyn GraphicsDevice,
-    cache: &Mutex<ResolverCache>,
+    cache: &CacheStore,
     kind: LibraryKind,
     key: ContentDigest,
     part: &PipelineLibraryPart,
     layout: PipelineLayoutHandle,
 ) -> Result<ResolvedLibrary, GfxError> {
+    if let Some(handle) = cache
+        .get_library(kind, key)
+        .map_err(|err| map_actor_ask_error("cache", err))?
     {
-        let guard = cache
-            .lock()
-            .map_err(|_| GfxError::SynchronizationPoisoned)?;
-        if let Some(handle) = guard.lookup_library(kind, key) {
-            return Ok(ResolvedLibrary {
-                handle,
-                source: LibraryLoadSource::InMemory,
-            });
-        }
+        return Ok(ResolvedLibrary {
+            handle,
+            source: LibraryLoadSource::InMemory,
+        });
     }
     let created = device.create_graphics_pipeline_library(part, layout)?;
-    let insert_res = {
-        let mut guard = cache
-            .lock()
-            .map_err(|_| GfxError::SynchronizationPoisoned)?;
-        guard.insert_library(kind, key, created.handle)
+    let insert_res = match cache.insert_library(kind, key, created.handle) {
+        Ok(res) => res,
+        Err(err) => {
+            if let Err(destroy_err) = device.destroy_pipeline_library(created.handle) {
+                eprintln!(
+                    "uvr-shader-tiers: failed destroying library {} after cache error: {destroy_err}",
+                    created.handle
+                );
+            }
+            return Err(map_actor_ask_error("cache", err));
+        }
     };
     match insert_res {
         Ok(inserted) => Ok(ResolvedLibrary {
@@ -91,7 +94,7 @@ fn get_or_create_library(
 
 fn resolve_non_shader_libraries(
     device: &dyn GraphicsDevice,
-    cache: &Mutex<ResolverCache>,
+    cache: &CacheStore,
     req: &GplLinkRequest<'_>,
     color_formats: Vec<uvr_gfx_core::PixelFormat>,
     depth_format: uvr_gfx_core::PixelFormat,
@@ -147,7 +150,7 @@ fn resolve_non_shader_libraries(
 
 pub fn link_gpl_graphics(
     device: &dyn GraphicsDevice,
-    cache: &Mutex<ResolverCache>,
+    cache: &CacheStore,
     req: &GplLinkRequest<'_>,
 ) -> Result<LinkedGplPipeline, GfxError> {
     let (color_formats, depth_format) = req.desc.effective_render_target_formats(req.variant);

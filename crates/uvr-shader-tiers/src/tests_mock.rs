@@ -1,128 +1,33 @@
 // SPDX-License-Identifier: MIT
 
-use std::collections::HashSet;
-use std::num::NonZeroU64;
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::Arc;
+use std::thread;
 
 use uvr_gfx_core::{
     BufferDesc, BufferHandle, CompiledShaderStage, CreatedPipeline, CreatedPipelineLibrary,
     DrawVariantKey, GfxError, GpuCapabilities, GpuFeatureFlags, GpuPressureObserver,
-    GraphicsDevice, ImageDesc, ImageHandle, InputElementSummary, MemoryBudget,
-    MemoryBudgetSnapshot, MemoryPoolStats, MemoryPressure, ObserverId, PipelineCacheIdentity,
-    PipelineHandle, PipelineLayoutDesc, PipelineLayoutHandle, PipelineLibraryHandle,
-    PipelineLibraryPart, PipelineLinkMode, PipelineRasterizerSummary, PipelineStateDescriptor,
-    PixelFormat, QueueRole, ReclaimOutcome, RecordedGpuOp, SamplerHeapSetHandle, SamplerHeapUpdate,
+    GraphicsDevice, ImageDesc, ImageHandle, MemoryBudgetSnapshot, MemoryPoolStats, ObserverId,
+    PipelineCacheIdentity, PipelineHandle, PipelineLayoutDesc, PipelineLayoutHandle,
+    PipelineLibraryHandle, PipelineLibraryPart, PipelineLinkMode, PipelineStateDescriptor,
+    QueueRole, ReclaimOutcome, RecordedGpuOp, SamplerHeapSetHandle, SamplerHeapUpdate,
     StagingUploadResult, SubmissionTicket, Swapchain, SwapchainConfig,
 };
 
+use crate::cache_actor::map_actor_ask_error;
 use crate::tests_fixtures::mock_gpu_capabilities;
-
-#[derive(Default)]
-pub enum MockTicketMode {
-    #[default]
-    AlwaysCompleted,
-    Explicit(HashSet<SubmissionTicket>),
-}
-
-#[derive(Default)]
-pub enum MockLtoBehavior {
-    #[default]
-    Normal,
-    Panic,
-    GateOnCall {
-        target_call: usize,
-        open: bool,
-    },
-}
-
-#[derive(Default)]
-pub enum MockExportBehavior {
-    #[default]
-    Normal,
-    Panic,
-    GateOnCall {
-        target_call: usize,
-        open: bool,
-    },
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MockDeviceEvent {
-    ExportStart,
-    ExportEnd,
-    WaitIdle,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum MockCacheHitKind {
-    PreRasterLibrary,
-    FragmentShaderLibrary,
-    LinkedGraphics,
-    MonolithicGraphics,
-    Compute,
-}
-
-#[derive(Default)]
-pub struct MockDeviceCounters {
-    pub next_id: u64,
-    pub wait_idle_calls: usize,
-    pub wait_idle_before_first_destroy: bool,
-    pub layouts_created: usize,
-    pub layouts_destroyed: usize,
-    pub vi_libs_created: usize,
-    pub pr_libs_created: usize,
-    pub fs_libs_created: usize,
-    pub fo_libs_created: usize,
-    pub last_vi_elements: Vec<InputElementSummary>,
-    pub last_vi_strides: Vec<u32>,
-    pub last_layout_desc: Option<PipelineLayoutDesc>,
-    pub last_pr_rasterizer: Option<PipelineRasterizerSummary>,
-    pub last_fo_color_formats: Vec<PixelFormat>,
-    pub last_link_lib_count: usize,
-    pub libs_destroyed: usize,
-    pub fast_links: usize,
-    pub lto_links: usize,
-    pub monolithic_created: usize,
-    pub compute_created: usize,
-    pub pipelines_destroyed: usize,
-    pub memory_budgets: Option<Vec<MemoryBudget>>,
-    pub memory_pressure: Option<MemoryPressure>,
-    pub exported_cache_blob: Vec<u8>,
-    pub imported_cache_blobs: Vec<Vec<u8>>,
-    pub export_calls: usize,
-    pub export_in_flight: usize,
-    pub wait_idle_during_export: bool,
-    pub lifecycle_events: Vec<MockDeviceEvent>,
-    pub export_behavior: MockExportBehavior,
-    pub export_cv: Arc<Condvar>,
-    pub lto_cv: Arc<Condvar>,
-    pub ticket_mode: MockTicketMode,
-    pub lto_behavior: MockLtoBehavior,
-    pub gate_cv: Arc<Condvar>,
-    pub driver_cache_hits: HashSet<MockCacheHitKind>,
-}
-
-impl MockDeviceCounters {
-    fn alloc_nz(&mut self) -> Result<NonZeroU64, GfxError> {
-        self.next_id += 1;
-        NonZeroU64::new(self.next_id).ok_or(GfxError::HandleSpaceExhausted)
-    }
-
-    fn note_destroy(&mut self) {
-        if self.pipelines_destroyed == 0 && self.libs_destroyed == 0 && self.layouts_destroyed == 0
-        {
-            self.wait_idle_before_first_destroy = self.wait_idle_calls > 0;
-        }
-    }
-}
+use crate::tests_mock_actor::{ExportAction, LinkAction};
+pub use crate::tests_mock_actor::{
+    MockCacheHitKind, MockCountersHandle, MockDeviceCounters, MockDeviceEvent, MockExportBehavior,
+    MockLtoBehavior, MockTicketMode,
+};
 
 pub struct MockDevice {
     caps: GpuCapabilities,
-    counters: Arc<Mutex<MockDeviceCounters>>,
+    counters: MockCountersHandle,
 }
 
 impl MockDevice {
-    pub fn new(gpl: bool) -> (Arc<Self>, Arc<Mutex<MockDeviceCounters>>) {
+    pub fn new(gpl: bool) -> (Arc<Self>, MockCountersHandle) {
         let mut features = GpuFeatureFlags::TIMELINE_SEMAPHORE | GpuFeatureFlags::DYNAMIC_RENDERING;
         if gpl {
             features |=
@@ -131,7 +36,7 @@ impl MockDevice {
         Self::with_features(features)
     }
 
-    pub fn with_features(features: GpuFeatureFlags) -> (Arc<Self>, Arc<Mutex<MockDeviceCounters>>) {
+    pub fn with_features(features: GpuFeatureFlags) -> (Arc<Self>, MockCountersHandle) {
         Self::with_identity(
             features,
             PipelineCacheIdentity {
@@ -146,14 +51,14 @@ impl MockDevice {
     pub fn with_identity(
         features: GpuFeatureFlags,
         pipeline_cache_id: PipelineCacheIdentity,
-    ) -> (Arc<Self>, Arc<Mutex<MockDeviceCounters>>) {
-        let counters = Arc::new(Mutex::new(MockDeviceCounters {
+    ) -> (Arc<Self>, MockCountersHandle) {
+        let counters = MockCountersHandle::spawn(MockDeviceCounters {
             exported_cache_blob: b"MOCK-VK-PIPELINE-CACHE-V1".to_vec(),
             ..MockDeviceCounters::default()
-        }));
+        });
         let dev = Arc::new(Self {
             caps: mock_gpu_capabilities(features, pipeline_cache_id),
-            counters: Arc::clone(&counters),
+            counters: counters.clone(),
         });
         (dev, counters)
     }
@@ -164,13 +69,11 @@ impl GraphicsDevice for MockDevice {
         &self.caps
     }
     fn refresh_memory_budgets(&self) -> Result<MemoryBudgetSnapshot, GfxError> {
-        let g = self
-            .counters
-            .lock()
-            .map_err(|_| GfxError::SynchronizationPoisoned)?;
-        Ok(MemoryBudgetSnapshot {
-            budgets: g.memory_budgets.clone(),
-            pressure: g.memory_pressure,
+        self.counters.run_fallible(|g| {
+            Ok(MemoryBudgetSnapshot {
+                budgets: g.memory_budgets.clone(),
+                pressure: g.memory_pressure,
+            })
         })
     }
     fn create_swapchain(&self, _: &SwapchainConfig) -> Result<Box<dyn Swapchain>, GfxError> {
@@ -224,30 +127,16 @@ impl GraphicsDevice for MockDevice {
         Err(GfxError::DeviceUnavailable)
     }
     fn is_ticket_completed(&self, ticket: SubmissionTicket) -> Result<bool, GfxError> {
-        let g = self
-            .counters
-            .lock()
-            .map_err(|_| GfxError::SynchronizationPoisoned)?;
-        match &g.ticket_mode {
+        self.counters.run_fallible(move |g| match &g.ticket_mode {
             MockTicketMode::AlwaysCompleted => Ok(true),
             MockTicketMode::Explicit(completed) => Ok(completed.contains(&ticket)),
-        }
+        })
     }
     fn wait_ticket(&self, _: SubmissionTicket) -> Result<(), GfxError> {
         Ok(())
     }
     fn wait_idle(&self) -> Result<(), GfxError> {
-        let mut g = self
-            .counters
-            .lock()
-            .map_err(|_| GfxError::SynchronizationPoisoned)?;
-        if g.export_in_flight > 0 {
-            g.wait_idle_during_export = true;
-        }
-        g.wait_idle_calls += 1;
-        g.lifecycle_events.push(MockDeviceEvent::WaitIdle);
-        g.export_cv.notify_all();
-        Ok(())
+        self.counters.wait_idle()
     }
     fn reclaim_memory(&self, _: u64) -> Result<ReclaimOutcome, GfxError> {
         Ok(ReclaimOutcome::default())
@@ -265,73 +154,67 @@ impl GraphicsDevice for MockDevice {
         &self,
         desc: &PipelineLayoutDesc,
     ) -> Result<PipelineLayoutHandle, GfxError> {
-        let mut g = self
-            .counters
-            .lock()
-            .map_err(|_| GfxError::SynchronizationPoisoned)?;
-        g.layouts_created += 1;
-        g.last_layout_desc = Some(desc.clone());
-        Ok(PipelineLayoutHandle::new(g.alloc_nz()?))
+        let desc = desc.clone();
+        self.counters.run_fallible(move |g| {
+            g.layouts_created += 1;
+            g.last_layout_desc = Some(desc);
+            Ok(PipelineLayoutHandle::new(g.alloc_nz()?))
+        })
     }
     fn destroy_pipeline_layout(&self, _: PipelineLayoutHandle) -> Result<(), GfxError> {
-        let mut g = self
-            .counters
-            .lock()
-            .map_err(|_| GfxError::SynchronizationPoisoned)?;
-        g.note_destroy();
-        g.layouts_destroyed += 1;
-        Ok(())
+        self.counters.run_fallible(|g| {
+            g.note_destroy();
+            g.layouts_destroyed += 1;
+            Ok(())
+        })
     }
     fn create_graphics_pipeline_library(
         &self,
         part: &PipelineLibraryPart,
         _: PipelineLayoutHandle,
     ) -> Result<CreatedPipelineLibrary, GfxError> {
-        let mut g = self
-            .counters
-            .lock()
-            .map_err(|_| GfxError::SynchronizationPoisoned)?;
-        let driver_cache_hit = match part {
-            PipelineLibraryPart::VertexInput {
-                input_elements,
-                vertex_strides,
-                ..
-            } => {
-                g.vi_libs_created += 1;
-                g.last_vi_elements.clone_from(input_elements);
-                g.last_vi_strides.clone_from(vertex_strides);
-                false
-            }
-            PipelineLibraryPart::PreRasterization { rasterizer, .. } => {
-                g.pr_libs_created += 1;
-                g.last_pr_rasterizer = Some(*rasterizer);
-                g.driver_cache_hits
-                    .contains(&MockCacheHitKind::PreRasterLibrary)
-            }
-            PipelineLibraryPart::FragmentShader { .. } => {
-                g.fs_libs_created += 1;
-                g.driver_cache_hits
-                    .contains(&MockCacheHitKind::FragmentShaderLibrary)
-            }
-            PipelineLibraryPart::FragmentOutput { color_formats, .. } => {
-                g.fo_libs_created += 1;
-                g.last_fo_color_formats.clone_from(color_formats);
-                false
-            }
-        };
-        Ok(CreatedPipelineLibrary {
-            handle: PipelineLibraryHandle::new(g.alloc_nz()?),
-            driver_cache_hit,
+        let part = part.clone();
+        self.counters.run_fallible(move |g| {
+            let driver_cache_hit = match &part {
+                PipelineLibraryPart::VertexInput {
+                    input_elements,
+                    vertex_strides,
+                    ..
+                } => {
+                    g.vi_libs_created += 1;
+                    g.last_vi_elements.clone_from(input_elements);
+                    g.last_vi_strides.clone_from(vertex_strides);
+                    false
+                }
+                PipelineLibraryPart::PreRasterization { rasterizer, .. } => {
+                    g.pr_libs_created += 1;
+                    g.last_pr_rasterizer = Some(*rasterizer);
+                    g.driver_cache_hits
+                        .contains(&MockCacheHitKind::PreRasterLibrary)
+                }
+                PipelineLibraryPart::FragmentShader { .. } => {
+                    g.fs_libs_created += 1;
+                    g.driver_cache_hits
+                        .contains(&MockCacheHitKind::FragmentShaderLibrary)
+                }
+                PipelineLibraryPart::FragmentOutput { color_formats, .. } => {
+                    g.fo_libs_created += 1;
+                    g.last_fo_color_formats.clone_from(color_formats);
+                    false
+                }
+            };
+            Ok(CreatedPipelineLibrary {
+                handle: PipelineLibraryHandle::new(g.alloc_nz()?),
+                driver_cache_hit,
+            })
         })
     }
     fn destroy_pipeline_library(&self, _: PipelineLibraryHandle) -> Result<(), GfxError> {
-        let mut g = self
-            .counters
-            .lock()
-            .map_err(|_| GfxError::SynchronizationPoisoned)?;
-        g.note_destroy();
-        g.libs_destroyed += 1;
-        Ok(())
+        self.counters.run_fallible(|g| {
+            g.note_destroy();
+            g.libs_destroyed += 1;
+            Ok(())
+        })
     }
     fn link_graphics_pipeline(
         &self,
@@ -339,42 +222,17 @@ impl GraphicsDevice for MockDevice {
         _layout: PipelineLayoutHandle,
         mode: PipelineLinkMode,
     ) -> Result<CreatedPipeline, GfxError> {
-        let mut g = self
-            .counters
-            .lock()
-            .map_err(|_| GfxError::SynchronizationPoisoned)?;
-        match mode {
-            PipelineLinkMode::FastLink => g.fast_links += 1,
-            PipelineLinkMode::LinkTimeOptimized => {
-                if matches!(g.lto_behavior, MockLtoBehavior::Panic) {
-                    drop(g);
-                    panic!("simulated LTO worker panic");
+        match self.counters.link_graphics(libraries.len(), mode)? {
+            LinkAction::Panic => panic!("simulated LTO worker panic"),
+            LinkAction::Proceed { created, gate } => {
+                if let Some(gate_rx) = gate {
+                    gate_rx
+                        .recv()
+                        .map_err(|err| map_actor_ask_error("mock link gate", err))?;
                 }
-                g.lto_links += 1;
-                g.lto_cv.notify_all();
-                let current_call = g.lto_links;
-                let gate_cv = Arc::clone(&g.gate_cv);
-                while matches!(
-                    g.lto_behavior,
-                    MockLtoBehavior::GateOnCall {
-                        target_call,
-                        open: false
-                    } if target_call == current_call
-                ) {
-                    g = gate_cv
-                        .wait(g)
-                        .map_err(|_| GfxError::SynchronizationPoisoned)?;
-                }
+                created
             }
         }
-        g.last_link_lib_count = libraries.len();
-        let driver_cache_hit = g
-            .driver_cache_hits
-            .contains(&MockCacheHitKind::LinkedGraphics);
-        Ok(CreatedPipeline {
-            handle: PipelineHandle::new(g.alloc_nz()?),
-            driver_cache_hit,
-        })
     }
     fn create_monolithic_graphics_pipeline(
         &self,
@@ -383,19 +241,19 @@ impl GraphicsDevice for MockDevice {
         _: &[CompiledShaderStage],
         _: PipelineLayoutHandle,
     ) -> Result<CreatedPipeline, GfxError> {
-        let mut g = self
-            .counters
-            .lock()
-            .map_err(|_| GfxError::SynchronizationPoisoned)?;
-        g.monolithic_created += 1;
-        g.last_vi_elements.clone_from(&desc.input_elements);
-        g.last_vi_strides.clone_from(&variant.vertex_strides);
-        let driver_cache_hit = g
-            .driver_cache_hits
-            .contains(&MockCacheHitKind::MonolithicGraphics);
-        Ok(CreatedPipeline {
-            handle: PipelineHandle::new(g.alloc_nz()?),
-            driver_cache_hit,
+        let elements = desc.input_elements.clone();
+        let strides = variant.vertex_strides.clone();
+        self.counters.run_fallible(move |g| {
+            g.monolithic_created += 1;
+            g.last_vi_elements = elements;
+            g.last_vi_strides = strides;
+            let driver_cache_hit = g
+                .driver_cache_hits
+                .contains(&MockCacheHitKind::MonolithicGraphics);
+            Ok(CreatedPipeline {
+                handle: PipelineHandle::new(g.alloc_nz()?),
+                driver_cache_hit,
+            })
         })
     }
     fn create_compute_pipeline(
@@ -403,65 +261,43 @@ impl GraphicsDevice for MockDevice {
         _: &CompiledShaderStage,
         _: PipelineLayoutHandle,
     ) -> Result<CreatedPipeline, GfxError> {
-        let mut g = self
-            .counters
-            .lock()
-            .map_err(|_| GfxError::SynchronizationPoisoned)?;
-        g.compute_created += 1;
-        let driver_cache_hit = g.driver_cache_hits.contains(&MockCacheHitKind::Compute);
-        Ok(CreatedPipeline {
-            handle: PipelineHandle::new(g.alloc_nz()?),
-            driver_cache_hit,
+        self.counters.run_fallible(|g| {
+            g.compute_created += 1;
+            let driver_cache_hit = g.driver_cache_hits.contains(&MockCacheHitKind::Compute);
+            Ok(CreatedPipeline {
+                handle: PipelineHandle::new(g.alloc_nz()?),
+                driver_cache_hit,
+            })
         })
     }
     fn destroy_pipeline(&self, _: PipelineHandle) -> Result<(), GfxError> {
-        let mut g = self
-            .counters
-            .lock()
-            .map_err(|_| GfxError::SynchronizationPoisoned)?;
-        g.note_destroy();
-        g.pipelines_destroyed += 1;
-        Ok(())
+        self.counters.run_fallible(|g| {
+            g.note_destroy();
+            g.pipelines_destroyed += 1;
+            Ok(())
+        })
     }
     fn export_pipeline_cache(&self) -> Result<Vec<u8>, GfxError> {
-        let mut g = self
-            .counters
-            .lock()
-            .map_err(|_| GfxError::SynchronizationPoisoned)?;
-        if matches!(g.export_behavior, MockExportBehavior::Panic) {
-            g.export_calls += 1;
-            g.export_cv.notify_all();
-            drop(g);
-            panic!("simulated export_pipeline_cache panic");
+        let tid = rustix::thread::gettid();
+        let nice = rustix::process::getpriority_process(Some(tid)).ok();
+        match self.counters.export_start(thread::current().id(), nice)? {
+            ExportAction::Panic => panic!("simulated export_pipeline_cache panic"),
+            ExportAction::Proceed { blob, gate } => {
+                if let Some(gate_rx) = gate {
+                    gate_rx
+                        .recv()
+                        .map_err(|err| map_actor_ask_error("mock export gate", err))?;
+                }
+                self.counters.export_end()?;
+                Ok(blob)
+            }
         }
-        g.export_calls += 1;
-        g.export_in_flight += 1;
-        g.lifecycle_events.push(MockDeviceEvent::ExportStart);
-        let current_call = g.export_calls;
-        let blob = g.exported_cache_blob.clone();
-        let export_cv = Arc::clone(&g.export_cv);
-        export_cv.notify_all();
-        while matches!(
-            g.export_behavior,
-            MockExportBehavior::GateOnCall {
-                target_call,
-                open: false
-            } if target_call == current_call
-        ) {
-            g = export_cv
-                .wait(g)
-                .map_err(|_| GfxError::SynchronizationPoisoned)?;
-        }
-        g.export_in_flight -= 1;
-        g.lifecycle_events.push(MockDeviceEvent::ExportEnd);
-        Ok(blob)
     }
     fn import_pipeline_cache(&self, data: &[u8]) -> Result<(), GfxError> {
-        let mut g = self
-            .counters
-            .lock()
-            .map_err(|_| GfxError::SynchronizationPoisoned)?;
-        g.imported_cache_blobs.push(data.to_vec());
-        Ok(())
+        let data = data.to_vec();
+        self.counters.run_fallible(move |g| {
+            g.imported_cache_blobs.push(data);
+            Ok(())
+        })
     }
 }

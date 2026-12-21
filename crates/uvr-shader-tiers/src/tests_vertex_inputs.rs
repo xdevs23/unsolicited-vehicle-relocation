@@ -166,10 +166,7 @@ fn resolves_reordered_pso_elements_against_vs_isg1_semantics_and_preserves_offse
         if let Err(err) = resolver.resolve_graphics(&gfx_desc, &variant, &stages) {
             panic!("graphics resolve failed: {err}");
         }
-        let guard = match counters.lock() {
-            Ok(g) => g,
-            Err(err) => panic!("mock counters poisoned: {err}"),
-        };
+        let guard = counters.snapshot();
         assert_eq!(guard.last_vi_elements, matched_elements);
         assert_eq!(guard.last_vi_strides, vec![36]);
     }

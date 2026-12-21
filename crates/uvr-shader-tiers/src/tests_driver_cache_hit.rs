@@ -1,14 +1,12 @@
 // SPDX-License-Identifier: MIT
 
-use std::sync::Mutex;
-
 use uvr_gfx_core::{
     ContentDigest, DrawVariantKey, PipelineKind, PipelineResolverConfig, PipelineStageMask,
     PipelineStateDescriptor, PrimitiveTopology, ShaderStage, StageBytecodeRef,
 };
 
 use crate::tests_fixtures::{create_resolver_with, make_graphics_desc};
-use crate::tests_mock::{MockCacheHitKind, MockDevice, MockDeviceCounters};
+use crate::tests_mock::{MockCacheHitKind, MockCountersHandle, MockDevice};
 
 fn make_compute_desc(tag: u8, cs_digest: ContentDigest) -> PipelineStateDescriptor {
     let mut desc = make_graphics_desc(tag, false, cs_digest, cs_digest);
@@ -47,13 +45,12 @@ fn stage_ref(stage: ShaderStage, bytes: &[u8]) -> StageBytecodeRef<'_> {
     }
 }
 
-fn set_driver_hits(counters: &Mutex<MockDeviceCounters>, hits: &[MockCacheHitKind]) {
-    let mut g = match counters.lock() {
-        Ok(guard) => guard,
-        Err(err) => panic!("counters poisoned: {err}"),
-    };
-    g.driver_cache_hits.clear();
-    g.driver_cache_hits.extend(hits.iter().copied());
+fn set_driver_hits(counters: &MockCountersHandle, hits: &[MockCacheHitKind]) {
+    let hits = hits.to_vec();
+    counters.update(move |g| {
+        g.driver_cache_hits.clear();
+        g.driver_cache_hits.extend(hits);
+    });
 }
 
 #[test]

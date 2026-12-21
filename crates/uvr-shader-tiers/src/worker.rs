@@ -1,15 +1,20 @@
 // SPDX-License-Identifier: MIT
 
 use std::mem;
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
-use std::thread::{self, JoinHandle};
+use std::panic::{self, AssertUnwindSafe};
+use std::sync::Arc;
 use std::time::Instant;
 
+use uvr_actor::{
+    Actor, ActorHandle, AskError, Flow, Intake, ReplySender, SpawnError, WeakActorHandle,
+    spawn_with_weak,
+};
 use uvr_gfx_core::{
     CompiledShaderStage, ContentDigest, DrawVariantKey, GfxError, GraphicsDevice, PipelineHandle,
     PipelineLayoutHandle, PipelineLibraryHandle, PipelineLinkMode, PipelineStateDescriptor,
 };
 
+use crate::cache_types::send_error_to_ask_error;
 use crate::disk_cache::Tier2Strategy;
 
 const LOWEST_LINUX_NICE: i32 = 19;
@@ -45,97 +50,58 @@ pub struct WorkerDrain {
     pub cancelled: Vec<ContentDigest>,
 }
 
-struct WorkerState {
-    pending: Vec<Tier2Job>,
-    in_flight: usize,
-    ready_swaps: Vec<CompletedTier2>,
-    failed_keys: Vec<ContentDigest>,
-    headroom_open: bool,
-    flush_waiters: usize,
-    shutdown: bool,
-    worker_exited: bool,
+enum JobOutcome {
+    Built(CompletedTier2),
+    Failed(GfxError),
+    Panicked,
 }
 
-impl WorkerState {
-    fn new() -> Self {
-        Self {
-            pending: Vec::new(),
-            in_flight: 0,
-            ready_swaps: Vec::new(),
-            failed_keys: Vec::new(),
-            headroom_open: false,
-            flush_waiters: 0,
-            shutdown: false,
-            worker_exited: false,
-        }
-    }
-
-    fn take_drain(&mut self) -> WorkerDrain {
-        WorkerDrain {
-            completed: mem::take(&mut self.ready_swaps),
-            failed: mem::take(&mut self.failed_keys),
-            cancelled: Vec::new(),
-        }
-    }
+enum Tier2Message {
+    Enqueue(Box<Tier2Job>),
+    SetHeadroomAndDrain {
+        headroom_open: bool,
+        reply: ReplySender<WorkerDrain>,
+    },
+    FlushAndDrain {
+        reply: ReplySender<WorkerDrain>,
+    },
+    CancelPendingAndWait {
+        reply: ReplySender<WorkerDrain>,
+    },
+    JobFinished {
+        key: ContentDigest,
+        outcome: JobOutcome,
+    },
+    Shutdown {
+        reply: ReplySender<Vec<CompletedTier2>>,
+    },
 }
 
-struct WorkerShared {
-    state: Mutex<WorkerState>,
-    work_cv: Condvar,
-    done_cv: Condvar,
+struct Tier2BuildMsg {
+    job: Box<Tier2Job>,
+    weak_coord: WeakActorHandle<Tier2Message>,
 }
 
-struct InFlightGuard<'a> {
-    shared: &'a WorkerShared,
-    job_key: ContentDigest,
+struct JobCompletionGuard {
+    weak_coord: WeakActorHandle<Tier2Message>,
+    key: ContentDigest,
     disarmed: bool,
 }
 
-impl Drop for InFlightGuard<'_> {
+impl Drop for JobCompletionGuard {
     fn drop(&mut self) {
         if self.disarmed {
             return;
         }
-        let mut state = match self.shared.state.lock() {
-            Ok(g) => g,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        state.in_flight = state.in_flight.saturating_sub(1);
-        state.failed_keys.push(self.job_key);
-        self.shared.done_cv.notify_all();
-    }
-}
-
-struct WorkerExitGuard<'a> {
-    shared: &'a WorkerShared,
-}
-
-impl Drop for WorkerExitGuard<'_> {
-    fn drop(&mut self) {
-        let mut state = match self.shared.state.lock() {
-            Ok(g) => g,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        let state = &mut *state;
-        state.worker_exited = true;
-        state
-            .failed_keys
-            .extend(state.pending.drain(..).map(|job| job.key));
-        self.shared.done_cv.notify_all();
-    }
-}
-
-struct FlushWaiterGuard<'a> {
-    shared: &'a WorkerShared,
-}
-
-impl Drop for FlushWaiterGuard<'_> {
-    fn drop(&mut self) {
-        let mut state = match self.shared.state.lock() {
-            Ok(g) => g,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        state.flush_waiters = state.flush_waiters.saturating_sub(1);
+        if let Err(err) = self.weak_coord.tell(Tier2Message::JobFinished {
+            key: self.key,
+            outcome: JobOutcome::Panicked,
+        }) {
+            eprintln!(
+                "uvr-shader-tiers: failed reporting panicked tier2 job {}: {err}",
+                self.key
+            );
+        }
     }
 }
 
@@ -182,216 +148,327 @@ fn build_tier2_pipeline(
     Ok((created.handle, Tier2Strategy::Monolithic))
 }
 
-fn run_worker_loop(device: &Arc<dyn GraphicsDevice>, shared: &Arc<WorkerShared>) {
-    let exit_guard = WorkerExitGuard { shared };
-    lower_current_thread_priority("tier2 worker");
-
-    loop {
-        let job = {
-            let Ok(mut state) = shared.state.lock() else {
-                break;
-            };
-            while !state.shutdown
-                && (state.pending.is_empty() || (!state.headroom_open && state.flush_waiters == 0))
-            {
-                let Ok(next) = shared.work_cv.wait(state) else {
-                    return;
-                };
-                state = next;
-            }
-            if state.shutdown {
-                break;
-            }
-            let Some(job) = pop_highest_priority(&mut state.pending) else {
-                continue;
-            };
-            state.in_flight = state.in_flight.saturating_add(1);
-            job
-        };
-
-        let mut in_flight_guard = InFlightGuard {
-            shared,
-            job_key: job.key,
-            disarmed: false,
-        };
-        let started = Instant::now();
-        let build_result = build_tier2_pipeline(device.as_ref(), &job);
-        let build_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
-
-        let Ok(mut state) = shared.state.lock() else {
-            in_flight_guard.disarmed = true;
-            drop(in_flight_guard);
-            if let Ok((handle, _)) = build_result
-                && let Err(err) = device.destroy_pipeline(handle)
-            {
-                eprintln!(
-                    "uvr-shader-tiers: failed destroying orphaned tier2 pipeline {handle}: {err}"
-                );
-            }
-            break;
-        };
-        state.in_flight = state.in_flight.saturating_sub(1);
-        in_flight_guard.disarmed = true;
-        drop(in_flight_guard);
-
-        match build_result {
-            Ok((handle, strategy)) => {
-                if state.shutdown {
-                    if state.in_flight == 0 {
-                        shared.done_cv.notify_all();
-                    }
-                    drop(state);
-                    if let Err(err) = device.destroy_pipeline(handle) {
-                        eprintln!(
-                            "uvr-shader-tiers: failed destroying shutdown tier2 pipeline {handle}: {err}"
-                        );
-                    }
-                    break;
-                }
-                state.ready_swaps.push(CompletedTier2 {
-                    key: job.key,
-                    handle,
-                    build_us,
-                    strategy,
-                });
-            }
-            Err(err) => {
-                eprintln!(
-                    "uvr-shader-tiers: tier2 optimization failed for {}: {err}",
-                    job.key
-                );
-                state.failed_keys.push(job.key);
-            }
+fn run_tier2_job(
+    device: &Arc<dyn GraphicsDevice>,
+    weak_coord: &WeakActorHandle<Tier2Message>,
+    job: &Tier2Job,
+) {
+    let mut guard = JobCompletionGuard {
+        weak_coord: weak_coord.clone(),
+        key: job.key,
+        disarmed: false,
+    };
+    let started = Instant::now();
+    let outcome = match panic::catch_unwind(AssertUnwindSafe(|| {
+        build_tier2_pipeline(device.as_ref(), job)
+    })) {
+        Ok(Ok((handle, strategy))) => {
+            let build_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+            JobOutcome::Built(CompletedTier2 {
+                key: job.key,
+                handle,
+                build_us,
+                strategy,
+            })
         }
-        if state.in_flight == 0 {
-            shared.done_cv.notify_all();
+        Ok(Err(err)) => JobOutcome::Failed(err),
+        Err(_) => {
+            eprintln!(
+                "uvr-shader-tiers: tier2 optimization panicked for {}",
+                job.key
+            );
+            JobOutcome::Panicked
+        }
+    };
+    guard.disarmed = true;
+    drop(guard);
+
+    if let Err(send_err) = weak_coord.tell(Tier2Message::JobFinished {
+        key: job.key,
+        outcome,
+    }) && let Tier2Message::JobFinished {
+        outcome: JobOutcome::Built(completed),
+        ..
+    } = send_err.into_inner()
+        && let Err(err) = device.destroy_pipeline(completed.handle)
+    {
+        eprintln!(
+            "uvr-shader-tiers: failed destroying orphaned tier2 pipeline {}: {err}",
+            completed.handle
+        );
+    }
+}
+
+struct Tier2BuildActor {
+    device: Arc<dyn GraphicsDevice>,
+}
+
+impl Actor for Tier2BuildActor {
+    type Message = Tier2BuildMsg;
+
+    fn handle(&mut self, message: Self::Message) -> Flow {
+        run_tier2_job(&self.device, &message.weak_coord, &message.job);
+        Flow::Continue
+    }
+}
+
+struct Tier2CoordinatorActor {
+    device: Arc<dyn GraphicsDevice>,
+    builder: ActorHandle<Tier2BuildMsg>,
+    weak_self: WeakActorHandle<Tier2Message>,
+    pending: Vec<Tier2Job>,
+    in_flight: usize,
+    ready_swaps: Vec<CompletedTier2>,
+    failed_keys: Vec<ContentDigest>,
+    headroom_open: bool,
+    flush_waiters: Vec<ReplySender<WorkerDrain>>,
+    cancel_waiters: Vec<(Vec<ContentDigest>, ReplySender<WorkerDrain>)>,
+    shutting_down: bool,
+    shutdown_waiters: Vec<ReplySender<Vec<CompletedTier2>>>,
+}
+
+impl Tier2CoordinatorActor {
+    fn take_drain(&mut self) -> WorkerDrain {
+        WorkerDrain {
+            completed: mem::take(&mut self.ready_swaps),
+            failed: mem::take(&mut self.failed_keys),
+            cancelled: Vec::new(),
         }
     }
-    drop(exit_guard);
+
+    fn maybe_dispatch_next(&mut self) {
+        while self.in_flight == 0
+            && !self.shutting_down
+            && self.cancel_waiters.is_empty()
+            && (self.headroom_open || !self.flush_waiters.is_empty())
+        {
+            let Some(job) = pop_highest_priority(&mut self.pending) else {
+                break;
+            };
+            let job_key = job.key;
+            self.in_flight = self.in_flight.saturating_add(1);
+            if let Err(err) = self.builder.tell(Tier2BuildMsg {
+                job: Box::new(job),
+                weak_coord: self.weak_self.clone(),
+            }) {
+                eprintln!(
+                    "uvr-shader-tiers: failed dispatching tier2 job {job_key} to build actor: {err}"
+                );
+                self.in_flight = self.in_flight.saturating_sub(1);
+                self.failed_keys.push(job_key);
+            }
+        }
+    }
+
+    fn resolve_waiters(&mut self) -> Flow {
+        if self.shutting_down && self.in_flight == 0 {
+            for (cancelled, reply) in self.cancel_waiters.drain(..) {
+                reply.send(WorkerDrain {
+                    completed: Vec::new(),
+                    failed: Vec::new(),
+                    cancelled,
+                });
+            }
+            for reply in self.flush_waiters.drain(..) {
+                reply.send(WorkerDrain::default());
+            }
+            let mut first = Some(mem::take(&mut self.ready_swaps));
+            for reply in self.shutdown_waiters.drain(..) {
+                reply.send(first.take().unwrap_or_default());
+            }
+            return Flow::Stop;
+        }
+
+        if self.in_flight == 0 && !self.cancel_waiters.is_empty() {
+            let mut extra_cancelled: Vec<ContentDigest> =
+                self.pending.drain(..).map(|job| job.key).collect();
+            let waiters = mem::take(&mut self.cancel_waiters);
+            let mut first_drain = Some(self.take_drain());
+            for (mut cancelled, reply) in waiters {
+                let mut drain = first_drain.take().unwrap_or_default();
+                if !extra_cancelled.is_empty() {
+                    cancelled.append(&mut extra_cancelled);
+                }
+                drain.cancelled.extend(cancelled);
+                reply.send(drain);
+            }
+        }
+
+        self.maybe_dispatch_next();
+
+        if self.in_flight == 0 && self.pending.is_empty() && !self.flush_waiters.is_empty() {
+            let waiters = mem::take(&mut self.flush_waiters);
+            let mut first_drain = Some(self.take_drain());
+            for reply in waiters {
+                reply.send(first_drain.take().unwrap_or_default());
+            }
+        }
+        Flow::Continue
+    }
+}
+
+impl Actor for Tier2CoordinatorActor {
+    type Message = Tier2Message;
+
+    fn handle(&mut self, message: Self::Message) -> Flow {
+        match message {
+            Tier2Message::Enqueue(job) => {
+                if self.shutting_down {
+                    self.failed_keys.push(job.key);
+                } else {
+                    self.pending.push(*job);
+                }
+            }
+            Tier2Message::SetHeadroomAndDrain {
+                headroom_open,
+                reply,
+            } => {
+                self.headroom_open = headroom_open;
+                let drain = self.take_drain();
+                reply.send(drain);
+            }
+            Tier2Message::FlushAndDrain { reply } => {
+                self.flush_waiters.push(reply);
+            }
+            Tier2Message::CancelPendingAndWait { reply } => {
+                self.headroom_open = false;
+                let cancelled: Vec<ContentDigest> =
+                    self.pending.drain(..).map(|job| job.key).collect();
+                self.cancel_waiters.push((cancelled, reply));
+            }
+            Tier2Message::JobFinished { key, outcome } => {
+                self.in_flight = self.in_flight.saturating_sub(1);
+                match outcome {
+                    JobOutcome::Built(completed) => {
+                        self.ready_swaps.push(completed);
+                    }
+                    JobOutcome::Failed(err) => {
+                        eprintln!("uvr-shader-tiers: tier2 optimization failed for {key}: {err}");
+                        self.failed_keys.push(key);
+                    }
+                    JobOutcome::Panicked => {
+                        self.failed_keys.push(key);
+                    }
+                }
+            }
+            Tier2Message::Shutdown { reply } => {
+                self.shutting_down = true;
+                self.pending.clear();
+                self.shutdown_waiters.push(reply);
+            }
+        }
+        self.resolve_waiters()
+    }
+
+    fn on_stop(&mut self) {
+        for item in self.ready_swaps.drain(..) {
+            if let Err(err) = self.device.destroy_pipeline(item.handle) {
+                eprintln!(
+                    "uvr-shader-tiers: failed destroying uncollected tier2 pipeline {}: {err}",
+                    item.handle
+                );
+            }
+        }
+    }
 }
 
 pub struct Tier2Worker {
-    shared: Arc<WorkerShared>,
-    thread: Option<JoinHandle<()>>,
+    device: Arc<dyn GraphicsDevice>,
+    coord: ActorHandle<Tier2Message>,
+    builder: ActorHandle<Tier2BuildMsg>,
 }
 
 impl Tier2Worker {
-    pub fn spawn(device: Arc<dyn GraphicsDevice>) -> Result<Self, GfxError> {
-        let shared = Arc::new(WorkerShared {
-            state: Mutex::new(WorkerState::new()),
-            work_cv: Condvar::new(),
-            done_cv: Condvar::new(),
-        });
-        let worker_shared = Arc::clone(&shared);
-        let thread = thread::Builder::new()
-            .name(String::from("uvr-tier2-opt"))
-            .spawn(move || run_worker_loop(&device, &worker_shared))
-            .map_err(|_| GfxError::CompletionActorStopped)?;
+    pub fn spawn(device: Arc<dyn GraphicsDevice>) -> Result<Self, SpawnError> {
+        let build_device = Arc::clone(&device);
+        let builder = spawn_with_weak("uvr-tier2-opt", Intake::unbounded(), move |_| {
+            lower_current_thread_priority("tier2 worker");
+            Tier2BuildActor {
+                device: build_device,
+            }
+        })?;
+        let coord_device = Arc::clone(&device);
+        let coord_builder = builder.clone();
+        let coord = match spawn_with_weak(
+            "uvr-tier2-coord",
+            Intake::unbounded(),
+            move |weak_self| Tier2CoordinatorActor {
+                device: coord_device,
+                builder: coord_builder,
+                weak_self,
+                pending: Vec::new(),
+                in_flight: 0,
+                ready_swaps: Vec::new(),
+                failed_keys: Vec::new(),
+                headroom_open: false,
+                flush_waiters: Vec::new(),
+                cancel_waiters: Vec::new(),
+                shutting_down: false,
+                shutdown_waiters: Vec::new(),
+            },
+        ) {
+            Ok(coord) => coord,
+            Err(err) => {
+                if let Err(wait_err) = builder.stop_and_wait() {
+                    eprintln!(
+                        "uvr-shader-tiers: failed stopping tier2 build actor after spawn error: {wait_err}"
+                    );
+                }
+                return Err(err);
+            }
+        };
         Ok(Self {
-            shared,
-            thread: Some(thread),
+            device,
+            coord,
+            builder,
         })
     }
 
-    fn lock_state(&self) -> Result<MutexGuard<'_, WorkerState>, GfxError> {
-        self.shared
-            .state
-            .lock()
-            .map_err(|_| GfxError::SynchronizationPoisoned)
+    pub fn enqueue(&self, job: Tier2Job) -> Result<(), AskError> {
+        self.coord
+            .tell(Tier2Message::Enqueue(Box::new(job)))
+            .map_err(|err| send_error_to_ask_error(&err))
     }
 
-    pub fn enqueue(&self, job: Tier2Job) -> Result<(), GfxError> {
-        let mut state = self.lock_state()?;
-        if state.shutdown || state.worker_exited {
-            state.failed_keys.push(job.key);
-            return Ok(());
-        }
-        state.pending.push(job);
-        if state.headroom_open || state.flush_waiters > 0 {
-            self.shared.work_cv.notify_one();
-        }
-        Ok(())
+    pub fn set_headroom_and_drain(&self, headroom_open: bool) -> Result<WorkerDrain, AskError> {
+        self.coord.ask(|reply| Tier2Message::SetHeadroomAndDrain {
+            headroom_open,
+            reply,
+        })
     }
 
-    pub fn set_headroom_and_drain(&self, headroom_open: bool) -> Result<WorkerDrain, GfxError> {
-        let mut state = self.lock_state()?;
-        state.headroom_open = headroom_open;
-        let drain = state.take_drain();
-        if (state.headroom_open || state.flush_waiters > 0) && !state.pending.is_empty() {
-            self.shared.work_cv.notify_one();
-        }
-        Ok(drain)
+    pub fn flush_and_drain(&self) -> Result<WorkerDrain, AskError> {
+        self.coord
+            .ask(|reply| Tier2Message::FlushAndDrain { reply })
     }
 
-    pub fn flush_and_drain(&self) -> Result<WorkerDrain, GfxError> {
-        {
-            let mut state = self.lock_state()?;
-            if state.shutdown || state.worker_exited {
-                return Ok(state.take_drain());
-            }
-            state.flush_waiters = state.flush_waiters.saturating_add(1);
-            self.shared.work_cv.notify_all();
-        }
-        let flush_guard = FlushWaiterGuard {
-            shared: &self.shared,
-        };
-        let drain = {
-            let mut state = self.lock_state()?;
-            while !state.shutdown
-                && !state.worker_exited
-                && (!state.pending.is_empty() || state.in_flight > 0)
-            {
-                state = self
-                    .shared
-                    .done_cv
-                    .wait(state)
-                    .map_err(|_| GfxError::SynchronizationPoisoned)?;
-            }
-            state.take_drain()
-        };
-        drop(flush_guard);
-        Ok(drain)
+    pub fn cancel_pending_and_wait_in_flight(&self) -> Result<WorkerDrain, AskError> {
+        self.coord
+            .ask(|reply| Tier2Message::CancelPendingAndWait { reply })
     }
 
-    pub fn cancel_pending_and_wait_in_flight(&self) -> Result<WorkerDrain, GfxError> {
-        let mut state = self.lock_state()?;
-        state.headroom_open = false;
-        let mut cancelled: Vec<ContentDigest> =
-            state.pending.drain(..).map(|job| job.key).collect();
-        while !state.shutdown && !state.worker_exited && state.in_flight > 0 {
-            state = self
-                .shared
-                .done_cv
-                .wait(state)
-                .map_err(|_| GfxError::SynchronizationPoisoned)?;
-        }
-        cancelled.extend(state.pending.drain(..).map(|job| job.key));
-        let mut drain = state.take_drain();
-        drain.cancelled.extend(cancelled);
-        Ok(drain)
-    }
-
-    pub fn shutdown_and_join(&mut self) -> Vec<CompletedTier2> {
-        {
-            let mut state = match self.shared.state.lock() {
-                Ok(g) => g,
-                Err(poisoned) => poisoned.into_inner(),
+    pub fn shutdown_and_join(&self) -> Vec<CompletedTier2> {
+        let unapplied = if self.coord.is_closed() {
+            Vec::new()
+        } else {
+            let unapplied = match self.coord.ask(|reply| Tier2Message::Shutdown { reply }) {
+                Ok(unapplied) => unapplied,
+                Err(err) => {
+                    eprintln!(
+                        "uvr-shader-tiers: failed collecting unapplied tier2 pipelines on shutdown: {err}"
+                    );
+                    Vec::new()
+                }
             };
-            state.shutdown = true;
-            state.pending.clear();
-            self.shared.work_cv.notify_all();
-            self.shared.done_cv.notify_all();
-        }
-        if let Some(handle) = self.thread.take()
-            && let Err(err) = handle.join()
-        {
-            eprintln!("uvr-shader-tiers: tier2 worker thread panicked: {err:?}");
-        }
-        let mut state = match self.shared.state.lock() {
-            Ok(g) => g,
-            Err(poisoned) => poisoned.into_inner(),
+            if let Err(err) = self.coord.wait_stopped() {
+                eprintln!("uvr-shader-tiers: failed waiting for tier2 coordinator shutdown: {err}");
+            }
+            unapplied
         };
-        mem::take(&mut state.ready_swaps)
+        if let Err(err) = self.builder.stop_and_wait() {
+            eprintln!("uvr-shader-tiers: failed stopping tier2 build actor: {err}");
+        }
+        unapplied
     }
 }
 
@@ -399,10 +476,19 @@ impl Drop for Tier2Worker {
     fn drop(&mut self) {
         let unapplied = self.shutdown_and_join();
         if !unapplied.is_empty() {
-            eprintln!(
-                "uvr-shader-tiers: tier2 worker dropped with {} unapplied pipelines",
-                unapplied.len()
-            );
+            if let Err(err) = self.device.wait_idle() {
+                eprintln!(
+                    "uvr-shader-tiers: failed waiting for device idle before destroying unapplied tier2 pipelines: {err}"
+                );
+            }
+            for item in unapplied {
+                if let Err(err) = self.device.destroy_pipeline(item.handle) {
+                    eprintln!(
+                        "uvr-shader-tiers: failed destroying unapplied tier2 pipeline {}: {err}",
+                        item.handle
+                    );
+                }
+            }
         }
     }
 }

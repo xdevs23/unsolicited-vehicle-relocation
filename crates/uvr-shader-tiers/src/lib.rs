@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 
 mod cache;
+mod cache_actor;
 mod cache_types;
 mod compile;
 mod disk_cache;
@@ -17,6 +18,10 @@ mod worker;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
+mod tests_actor_concurrency;
+#[cfg(test)]
+mod tests_cache_actor;
+#[cfg(test)]
 mod tests_disk_cache;
 #[cfg(test)]
 mod tests_driver_cache_hit;
@@ -30,6 +35,8 @@ mod tests_inline_samplers;
 mod tests_mesh;
 #[cfg(test)]
 mod tests_mock;
+#[cfg(test)]
+mod tests_mock_actor;
 #[cfg(test)]
 mod tests_sampler_heap;
 #[cfg(test)]

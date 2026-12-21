@@ -1,19 +1,24 @@
 // SPDX-License-Identifier: MIT
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
+use std::sync::Arc;
 
+use uvr_actor::PublishedMap;
 use uvr_gfx_core::{
-    ContentDigest, GfxError, GraphicsDevice, PipelineCacheStats, PipelineHandle,
-    PipelineLayoutHandle, PipelineLibraryHandle, PipelineTier, ResolvedPipeline, SubmissionTicket,
+    ContentDigest, GfxError, PipelineCacheStats, PipelineHandle, PipelineLayoutHandle,
+    PipelineLibraryHandle, PipelineTier, SubmissionTicket,
 };
 
 pub use crate::cache_types::{
-    CacheInsertOutcome, CacheLookupOutcome, LibraryKind, PipelineCacheKind, PipelineMetadata,
-    PipelineSlot, ReadyPipelineInsert, RetiredPipeline, Tier2BuildTemplate, Tier2JobState,
+    CacheInsertOutcome, CacheLookupOutcome, FrameBoundaryOutcome, LibraryKind, PipelineCacheKind,
+    PipelineMetadata, PipelineSlot, PublishedPipeline, ReadyPipelineInsert, RetiredPipeline,
+    TeardownHandles, Tier2BuildTemplate, Tier2JobState, WorkerDrainOutcome,
+    destroy_teardown_handles, resolved_from_slot,
 };
+use crate::cache_types::{maybe_take_tier2_job, published_entry_for_slot};
 use crate::compile::{CompiledStageEntry, LiftedStageEntry};
 use crate::disk_cache::{StartupCacheData, WinnerRecord};
-use crate::worker::{Tier2Job, WorkerDrain};
+use crate::worker::WorkerDrain;
 
 pub struct ResolverCache {
     pub lifted_stages: BTreeMap<ContentDigest, LiftedStageEntry>,
@@ -25,68 +30,14 @@ pub struct ResolverCache {
     pub fragment_output_libs: BTreeMap<ContentDigest, PipelineLibraryHandle>,
     pub linked_pipelines: BTreeMap<ContentDigest, PipelineSlot>,
     pub compute_pipelines: BTreeMap<ContentDigest, PipelineSlot>,
-    pub pipeline_meta: HashMap<PipelineHandle, PipelineMetadata>,
+    pub published_pipelines: PublishedMap<(PipelineCacheKind, ContentDigest), PublishedPipeline>,
+    pub pipeline_meta: PublishedMap<PipelineHandle, PipelineMetadata>,
     pub warm_winners: BTreeMap<ContentDigest, WinnerRecord>,
     pub promoted_winners: BTreeMap<ContentDigest, WinnerRecord>,
     pub retiring_pipelines: Vec<RetiredPipeline>,
+    pub next_retirement_seq: u64,
     pub enable_tier2: bool,
     pub stats: PipelineCacheStats,
-}
-
-fn resolved_from_slot(
-    handle: PipelineHandle,
-    tier: PipelineTier,
-    cache_hit: bool,
-    driver_cache_hit: bool,
-) -> ResolvedPipeline {
-    ResolvedPipeline {
-        handle,
-        tier,
-        gpl_fast_linked: tier == PipelineTier::Tier1FastLinked,
-        cache_hit,
-        driver_cache_hit,
-    }
-}
-
-fn maybe_take_tier2_job(
-    enable_tier2: bool,
-    is_warm_winner: bool,
-    key: ContentDigest,
-    slot: &mut PipelineSlot,
-    tier2_pending: &mut u64,
-) -> Option<Box<Tier2Job>> {
-    if !enable_tier2 {
-        return None;
-    }
-    let PipelineSlot::Ready {
-        tier,
-        touch_count,
-        tier2_state,
-        tier2_template,
-        ..
-    } = slot
-    else {
-        return None;
-    };
-    if *tier != PipelineTier::Tier1FastLinked || *tier2_state != Tier2JobState::Idle {
-        return None;
-    }
-    let threshold = if is_warm_winner { 1 } else { 2 };
-    if *touch_count < threshold {
-        return None;
-    }
-    let template = tier2_template.take()?;
-    *tier2_state = Tier2JobState::Queued;
-    *tier2_pending = tier2_pending.saturating_add(1);
-    Some(Box::new(Tier2Job {
-        key,
-        layout: template.layout,
-        gpl_libraries: template.gpl_libraries,
-        desc: template.desc,
-        variant: template.variant,
-        compiled_stages: template.compiled_stages,
-        touch_count: *touch_count,
-    }))
 }
 
 impl ResolverCache {
@@ -104,10 +55,12 @@ impl ResolverCache {
             fragment_output_libs: BTreeMap::new(),
             linked_pipelines: BTreeMap::new(),
             compute_pipelines: BTreeMap::new(),
-            pipeline_meta: HashMap::new(),
+            published_pipelines: PublishedMap::new(),
+            pipeline_meta: PublishedMap::new(),
             warm_winners: startup.warm_winners,
             promoted_winners,
             retiring_pipelines: Vec::new(),
+            next_retirement_seq: 0,
             enable_tier2,
             stats: PipelineCacheStats {
                 gpl_active,
@@ -116,6 +69,17 @@ impl ResolverCache {
                 ..PipelineCacheStats::default()
             },
         }
+    }
+
+    fn publish_pipeline(
+        &self,
+        kind: PipelineCacheKind,
+        key: ContentDigest,
+        entry: PublishedPipeline,
+    ) {
+        let published = Arc::new(entry);
+        self.published_pipelines
+            .modify(|map| map.extend([((kind, key), published)]));
     }
 
     #[must_use]
@@ -177,7 +141,7 @@ impl ResolverCache {
             PipelineCacheKind::Compute => &mut self.compute_pipelines,
         };
         let slot = map.get_mut(&key)?;
-        match slot {
+        let (outcome, publish_entry) = match slot {
             PipelineSlot::Ready {
                 handle,
                 tier,
@@ -194,16 +158,27 @@ impl ResolverCache {
                     slot,
                     &mut self.stats.tier2_pending,
                 );
-                Some(CacheLookupOutcome {
-                    result: Ok(resolved),
-                    tier2_job,
-                })
+                let publish_entry = published_entry_for_slot(self.enable_tier2, kind, slot);
+                (
+                    CacheLookupOutcome {
+                        result: Ok(resolved),
+                        tier2_job,
+                    },
+                    publish_entry,
+                )
             }
-            PipelineSlot::Failed(err) => Some(CacheLookupOutcome {
-                result: Err(err.clone()),
-                tier2_job: None,
-            }),
+            PipelineSlot::Failed(err) => (
+                CacheLookupOutcome {
+                    result: Err(err.clone()),
+                    tier2_job: None,
+                },
+                None,
+            ),
+        };
+        if let Some(entry) = publish_entry {
+            self.publish_pipeline(kind, key, entry);
         }
+        Some(outcome)
     }
 
     pub fn insert_pipeline_ready(
@@ -236,6 +211,10 @@ impl ResolverCache {
                 existing_slot,
                 &mut self.stats.tier2_pending,
             );
+            let publish_entry = published_entry_for_slot(self.enable_tier2, kind, existing_slot);
+            if let Some(entry) = publish_entry {
+                self.publish_pipeline(kind, key, entry);
+            }
             return CacheInsertOutcome::Existing {
                 resolved,
                 tier2_job,
@@ -256,9 +235,15 @@ impl ResolverCache {
             &mut new_slot,
             &mut self.stats.tier2_pending,
         );
+        let publish_entry = published_entry_for_slot(self.enable_tier2, kind, &new_slot);
         map.extend([(key, new_slot)]);
+        let handle = insert.handle;
+        let metadata = Arc::new(insert.metadata);
         self.pipeline_meta
-            .extend([(insert.handle, insert.metadata)]);
+            .modify(|meta| meta.extend([(handle, metadata)]));
+        if let Some(entry) = publish_entry {
+            self.publish_pipeline(kind, key, entry);
+        }
         match kind {
             PipelineCacheKind::Graphics if insert.tier == PipelineTier::Tier1FastLinked => {
                 self.stats.fast_linked_pipelines =
@@ -296,7 +281,26 @@ impl ResolverCache {
             PipelineCacheKind::Compute => &mut self.compute_pipelines,
         };
         if !map.contains_key(&key) {
+            let published = PublishedPipeline::Failed(err.clone());
             map.extend([(key, PipelineSlot::Failed(err))]);
+            self.publish_pipeline(kind, key, published);
+        }
+    }
+
+    pub fn mark_tier2_enqueue_failed(&mut self, key: ContentDigest) {
+        self.stats.tier2_pending = self.stats.tier2_pending.saturating_sub(1);
+        let publish_entry = if let Some(slot) = self.linked_pipelines.get_mut(&key) {
+            if let PipelineSlot::Ready { tier2_state, .. } = slot
+                && *tier2_state == Tier2JobState::Queued
+            {
+                *tier2_state = Tier2JobState::Failed;
+            }
+            published_entry_for_slot(self.enable_tier2, PipelineCacheKind::Graphics, slot)
+        } else {
+            None
+        };
+        if let Some(entry) = publish_entry {
+            self.publish_pipeline(PipelineCacheKind::Graphics, key, entry);
         }
     }
 
@@ -318,9 +322,26 @@ impl ResolverCache {
         });
         if !ready.is_empty() {
             self.pipeline_meta
-                .retain(|handle, _| !ready.contains(handle));
+                .modify(|meta| meta.retain(|handle, _| !ready.contains(handle)));
         }
         ready
+    }
+
+    pub fn take_retiring_pipelines_through(&mut self, max_seq: u64) -> Vec<PipelineHandle> {
+        let mut taken = Vec::new();
+        self.retiring_pipelines.retain(|entry| {
+            if entry.seq <= max_seq {
+                taken.push(entry.handle);
+                false
+            } else {
+                true
+            }
+        });
+        if !taken.is_empty() {
+            self.pipeline_meta
+                .modify(|meta| meta.retain(|handle, _| !taken.contains(handle)));
+        }
+        taken
     }
 
     pub fn apply_worker_drain(
@@ -361,10 +382,22 @@ impl ResolverCache {
                 *handle = item.handle;
                 *tier = PipelineTier::Tier2Optimized;
                 *tier2_state = Tier2JobState::Promoted;
-                if let Some(meta) = self.pipeline_meta.get(&superseded).cloned() {
-                    self.pipeline_meta.extend([(item.handle, meta)]);
+                if let Some(meta) = self.pipeline_meta.get(&superseded) {
+                    let promoted_handle = item.handle;
+                    self.pipeline_meta
+                        .modify(|map| map.extend([(promoted_handle, meta)]));
                 }
+                self.publish_pipeline(
+                    PipelineCacheKind::Graphics,
+                    item.key,
+                    PublishedPipeline::Ready {
+                        handle: item.handle,
+                        tier: PipelineTier::Tier2Optimized,
+                    },
+                );
+                self.next_retirement_seq = self.next_retirement_seq.saturating_add(1);
                 self.retiring_pipelines.push(RetiredPipeline {
+                    seq: self.next_retirement_seq,
                     handle: superseded,
                     retire_after,
                 });
@@ -385,52 +418,46 @@ impl ResolverCache {
         (completed_swaps, discarded)
     }
 
-    pub fn destroy_all(&mut self, device: &dyn GraphicsDevice) {
-        for retired in self.retiring_pipelines.drain(..) {
-            if let Err(err) = device.destroy_pipeline(retired.handle) {
-                eprintln!(
-                    "uvr-shader-tiers: failed destroying retired pipeline {}: {err}",
-                    retired.handle
-                );
-            }
-        }
+    pub fn take_teardown_handles(&mut self) -> TeardownHandles {
+        let mut pipelines: Vec<PipelineHandle> = self
+            .retiring_pipelines
+            .drain(..)
+            .map(|retired| retired.handle)
+            .collect();
         for slot in self
             .linked_pipelines
             .values()
             .chain(self.compute_pipelines.values())
         {
-            if let PipelineSlot::Ready { handle, .. } = slot
-                && let Err(err) = device.destroy_pipeline(*handle)
-            {
-                eprintln!("uvr-shader-tiers: failed destroying pipeline {handle}: {err}");
+            if let PipelineSlot::Ready { handle, .. } = slot {
+                pipelines.push(*handle);
             }
         }
         self.linked_pipelines.clear();
         self.compute_pipelines.clear();
+        self.published_pipelines.clear();
         self.pipeline_meta.clear();
 
-        for handle in self
+        let libraries: Vec<PipelineLibraryHandle> = self
             .vertex_input_libs
             .values()
             .chain(self.pre_raster_libs.values())
             .chain(self.fragment_shader_libs.values())
             .chain(self.fragment_output_libs.values())
             .copied()
-        {
-            if let Err(err) = device.destroy_pipeline_library(handle) {
-                eprintln!("uvr-shader-tiers: failed destroying library {handle}: {err}");
-            }
-        }
+            .collect();
         self.vertex_input_libs.clear();
         self.pre_raster_libs.clear();
         self.fragment_shader_libs.clear();
         self.fragment_output_libs.clear();
 
-        for handle in self.layouts.values().copied() {
-            if let Err(err) = device.destroy_pipeline_layout(handle) {
-                eprintln!("uvr-shader-tiers: failed destroying layout {handle}: {err}");
-            }
-        }
+        let layouts: Vec<PipelineLayoutHandle> = self.layouts.values().copied().collect();
         self.layouts.clear();
+
+        TeardownHandles {
+            pipelines,
+            libraries,
+            layouts,
+        }
     }
 }

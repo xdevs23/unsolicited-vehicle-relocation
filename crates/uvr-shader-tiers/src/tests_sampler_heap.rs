@@ -21,7 +21,7 @@ use crate::keys::{emitted_stage_cache_key, layout_cache_key, stage_cache_key};
 use crate::register;
 use crate::resolver::Tier1PipelineResolver;
 use crate::tests_fixtures::{
-    SampleGraphicsInput, build_tools, make_graphics_desc, tier2_test_config, wait_for_lto_count,
+    SampleGraphicsInput, build_tools, make_graphics_desc, tier2_test_config,
 };
 use crate::tests_mock::MockDevice;
 
@@ -263,7 +263,7 @@ impl ContainerDecoder for SamplerHeapGraphicsDecoder {
 fn pipeline_uses_sampler_heap_persists_across_tier2_swap() {
     let (mut tools, _) = build_tools();
     tools.decoders = vec![Box::new(SamplerHeapGraphicsDecoder)];
-    let (device, counters) = MockDevice::new(true);
+    let (device, _) = MockDevice::new(true);
     let Ok(resolver) =
         Tier1PipelineResolver::new(device, std::sync::Arc::new(tools), &tier2_test_config())
     else {
@@ -285,18 +285,7 @@ fn pipeline_uses_sampler_heap_persists_across_tier2_swap() {
     };
     assert_eq!(second.handle, first.handle);
 
-    let report = match resolver.apply_frame_boundary(None, true) {
-        Ok(r) => r,
-        Err(err) => panic!("apply_frame_boundary(headroom=true) failed: {err}"),
-    };
-    assert!(report.headroom_available);
-    wait_for_lto_count(&counters, 1);
-
-    let swap_report = match resolver.apply_frame_boundary(None, true) {
-        Ok(r) => r,
-        Err(err) => panic!("apply_frame_boundary swap failed: {err}"),
-    };
-    assert_eq!(swap_report.completed_swaps, 1);
+    assert_eq!(resolver.flush_and_persist_cache(), Ok(0));
 
     let promoted = match resolver.resolve_graphics(&input.desc, &input.variant, &stages) {
         Ok(r) => r,

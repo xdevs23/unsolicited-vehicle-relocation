@@ -3,8 +3,8 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
 
 use uvr_gfx_core::{
     Alignment, ApiVersion, BlendFactor, BlendOp, CompareOp, ContentDigest, CullMode,
@@ -26,7 +26,7 @@ use uvr_shader_core::{
 
 use crate::register;
 use crate::resolver::Tier1PipelineResolver;
-use crate::tests_mock::{MockDevice, MockDeviceCounters};
+use crate::tests_mock::{MockCountersHandle, MockDevice};
 
 static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -141,18 +141,8 @@ pub fn create_tier1_resolver_with(
     }
 }
 
-pub fn wait_for_lto_count(counters: &Arc<Mutex<MockDeviceCounters>>, target: usize) {
-    let mut guard = match counters.lock() {
-        Ok(g) => g,
-        Err(err) => panic!("counters poisoned: {err}"),
-    };
-    let cv = Arc::clone(&guard.lto_cv);
-    while guard.lto_links < target {
-        guard = match cv.wait(guard) {
-            Ok(g) => g,
-            Err(err) => panic!("lto_cv wait poisoned: {err}"),
-        };
-    }
+pub fn wait_for_lto_count(counters: &MockCountersHandle, target: usize) {
+    counters.wait_for_lto_count(target);
 }
 
 pub struct CountingTools {

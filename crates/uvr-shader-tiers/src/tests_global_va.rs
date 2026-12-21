@@ -17,7 +17,7 @@ use crate::compile::{CompiledStageEntry, build_pipeline_layout_desc};
 use crate::register;
 use crate::resolver::Tier1PipelineResolver;
 use crate::tests_fixtures::{
-    SampleGraphicsInput, build_tools, make_graphics_desc, tier2_test_config, wait_for_lto_count,
+    SampleGraphicsInput, build_tools, make_graphics_desc, tier2_test_config,
 };
 use crate::tests_mock::MockDevice;
 
@@ -186,7 +186,7 @@ fn global_va_table_maps_to_set5_storage_buffer_and_sets_pipeline_flag() {
 fn pipeline_uses_global_va_table_persists_across_tier2_swap() {
     let (mut tools, _) = build_tools();
     tools.decoders = vec![Box::new(GlobalVaGraphicsDecoder)];
-    let (dev, counters) = MockDevice::new(true);
+    let (dev, _) = MockDevice::new(true);
     let Ok(resolver) =
         Tier1PipelineResolver::new(dev, std::sync::Arc::new(tools), &tier2_test_config())
     else {
@@ -205,16 +205,7 @@ fn pipeline_uses_global_va_table_persists_across_tier2_swap() {
     };
     assert_eq!(second.handle, first.handle);
 
-    let Ok(report) = resolver.apply_frame_boundary(None, true) else {
-        panic!("frame boundary with headroom must succeed");
-    };
-    assert!(report.headroom_available);
-    wait_for_lto_count(&counters, 1);
-
-    let Ok(swap_report) = resolver.apply_frame_boundary(None, true) else {
-        panic!("swap frame boundary must succeed");
-    };
-    assert_eq!(swap_report.completed_swaps, 1);
+    assert_eq!(resolver.flush_and_persist_cache(), Ok(0));
 
     let Ok(promoted) = resolver.resolve_graphics(&sample.desc, &sample.variant, &stages) else {
         panic!("promoted graphics resolve must succeed");

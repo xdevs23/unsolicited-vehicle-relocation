@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: MIT
 
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
+use uvr_actor::ConsistentCell;
 use uvr_gfx_core::{
     ContentDigest, DescriptorBindingKind, DrawVariantKey, InlineSamplerBinding, PipelineHandle,
     PipelineKind, PipelineResolver, PipelineStageMask, PipelineTier, PrimitiveTopology,
@@ -20,7 +21,7 @@ use uvr_shader_core::{
 use crate::inline_samplers::assign_pipeline_inline_samplers;
 use crate::register;
 use crate::tests_fixtures::{make_graphics_desc, tier2_test_config};
-use crate::tests_mock::{MockDevice, MockDeviceCounters};
+use crate::tests_mock::{MockCountersHandle, MockDevice};
 
 fn sampler_desc(address: SamplerAddressMode) -> SamplerDesc {
     SamplerDesc {
@@ -206,7 +207,7 @@ impl IsaLifter for MultiStageSamplerLifter {
     }
 }
 
-type EmittedStageLog = Arc<Mutex<Vec<(ShaderStage, Vec<u32>)>>>;
+type EmittedStageLog = ConsistentCell<Vec<(ShaderStage, Vec<u32>)>>;
 
 struct RecordingEmitter {
     emitted: EmittedStageLog,
@@ -214,11 +215,12 @@ struct RecordingEmitter {
 
 impl SpirvEmitter for RecordingEmitter {
     fn emit(&self, module: &IrModule, _: &LoweringTarget) -> Result<SpirvBinary, ShaderError> {
-        let mut guard = match self.emitted.lock() {
-            Ok(g) => g,
-            Err(err) => panic!("emitted mutex poisoned: {err}"),
-        };
-        guard.push((module.stage, sampler_op_bindings(module)));
+        let entry = (module.stage, sampler_op_bindings(module));
+        self.emitted.modify(|prev| {
+            let mut next = prev.clone();
+            next.push(entry);
+            (next, ())
+        });
         Ok(SpirvBinary {
             stage: module.stage,
             words: vec![0x0723_0203, 0x0001_0500, 0, 1, 0],
@@ -234,7 +236,7 @@ impl SpirvEmitter for RecordingEmitter {
 
 struct TestResolverHarness {
     resolver: Arc<dyn PipelineResolver>,
-    counters: Arc<Mutex<MockDeviceCounters>>,
+    counters: MockCountersHandle,
     emitted: EmittedStageLog,
 }
 
@@ -263,12 +265,12 @@ fn create_recording_resolver(gpl: bool) -> TestResolverHarness {
     let Ok(compiler) = store.one::<PipelineCompilerSlot>() else {
         panic!("tier1 pipeline compiler must be registered");
     };
-    let emitted = Arc::new(Mutex::new(Vec::new()));
+    let emitted = ConsistentCell::new(Vec::new());
     let tools = ShaderStageTools {
         decoders: vec![Box::new(MultiStageSamplerDecoder)],
         lifter: Box::new(MultiStageSamplerLifter),
         emitter: Box::new(RecordingEmitter {
-            emitted: Arc::clone(&emitted),
+            emitted: emitted.clone(),
         }),
     };
     let factory = compiler.build_resolver_factory(tools);
@@ -381,10 +383,7 @@ fn resolves_cross_stage_inline_samplers_and_gpl_cache_isolation() {
         Some(vec![inline_entry(1, clamp)])
     );
     {
-        let c = match harness.counters.lock() {
-            Ok(g) => g,
-            Err(err) => panic!("counters poisoned: {err}"),
-        };
+        let c = harness.counters.snapshot();
         let Some(layout) = &c.last_layout_desc else {
             panic!("expected recorded pipeline layout");
         };
@@ -423,10 +422,7 @@ fn resolves_cross_stage_inline_samplers_and_gpl_cache_isolation() {
         Some(vec![inline_entry(0, clamp)])
     );
 
-    let pr_before = match harness.counters.lock() {
-        Ok(g) => g.pr_libs_created,
-        Err(err) => panic!("counters poisoned: {err}"),
-    };
+    let pr_before = harness.counters.snapshot().pr_libs_created;
     let shifted_pipe = harness.resolve_gfx(44, vs_clamp, fs_dyn);
     assert_eq!(
         harness
@@ -434,15 +430,9 @@ fn resolves_cross_stage_inline_samplers_and_gpl_cache_isolation() {
             .pipeline_inline_samplers(shifted_pipe.handle),
         Some(vec![inline_entry(1, clamp)])
     );
-    let pr_after = match harness.counters.lock() {
-        Ok(g) => g.pr_libs_created,
-        Err(err) => panic!("counters poisoned: {err}"),
-    };
+    let pr_after = harness.counters.snapshot().pr_libs_created;
     assert_eq!(pr_after, pr_before + 1);
-    let log = match harness.emitted.lock() {
-        Ok(g) => g,
-        Err(err) => panic!("emitted poisoned: {err}"),
-    };
+    let log = harness.emitted.read();
     assert!(log.contains(&(ShaderStage::Vertex, vec![0])));
     assert!(log.contains(&(ShaderStage::Vertex, vec![1])));
 }

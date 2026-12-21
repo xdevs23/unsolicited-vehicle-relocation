@@ -2,7 +2,6 @@
 
 use std::collections::HashSet;
 use std::num::NonZeroU64;
-use std::sync::{Arc, Mutex};
 
 use uvr_gfx_core::{
     FramePaceSample, MemoryPressure, PipelineResolver, PipelineResolverConfig, PipelineTier,
@@ -14,20 +13,17 @@ use crate::tests_fixtures::{
     SampleGraphicsInput, create_resolver_with, create_tier1_resolver_with, tier2_test_config,
     wait_for_lto_count,
 };
-use crate::tests_mock::{MockDevice, MockDeviceCounters, MockLtoBehavior, MockTicketMode};
+use crate::tests_mock::{MockCountersHandle, MockDevice, MockLtoBehavior, MockTicketMode};
 
 struct GateReleaseGuard {
-    counters: Arc<Mutex<MockDeviceCounters>>,
+    counters: MockCountersHandle,
 }
 
 impl Drop for GateReleaseGuard {
     fn drop(&mut self) {
-        let mut c = match self.counters.lock() {
-            Ok(g) => g,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        c.lto_behavior = MockLtoBehavior::Normal;
-        c.gate_cv.notify_all();
+        self.counters.try_update(|c| {
+            c.lto_behavior = MockLtoBehavior::Normal;
+        });
     }
 }
 
@@ -94,10 +90,7 @@ fn tier2_disabled_performs_zero_promotions_and_preserves_tier1() {
     assert_eq!(stats.tier2_swapped, 0);
     assert_eq!(stats.tier2_pending, 0);
 
-    let c = match counters.lock() {
-        Ok(g) => g,
-        Err(err) => panic!("counters poisoned: {err}"),
-    };
+    let c = counters.snapshot();
     assert_eq!(c.fast_links, 1);
     assert_eq!(c.lto_links, 0);
 }
@@ -236,10 +229,7 @@ fn headroom_denial_blocks_dispatch_until_recovered() {
     assert!(!over_budget.headroom_available);
     assert_eq!(over_budget.queued_tier2_jobs, 1);
 
-    match counters.lock() {
-        Ok(mut g) => g.memory_pressure = Some(MemoryPressure::Critical),
-        Err(err) => panic!("counters poisoned: {err}"),
-    }
+    counters.update(|g| g.memory_pressure = Some(MemoryPressure::Critical));
     let critical_mem = match resolver.on_frame_boundary(FramePaceSample {
         frame_duration_ns: nz(4_000_000),
         target_frame_ns: nz(16_666_667),
@@ -250,13 +240,7 @@ fn headroom_denial_blocks_dispatch_until_recovered() {
     };
     assert!(!critical_mem.headroom_available);
     assert_eq!(critical_mem.queued_tier2_jobs, 1);
-    {
-        let c = match counters.lock() {
-            Ok(g) => g,
-            Err(err) => panic!("counters poisoned: {err}"),
-        };
-        assert_eq!(c.lto_links, 0);
-    }
+    assert_eq!(counters.snapshot().lto_links, 0);
 
     let recovered = match resolver.apply_frame_boundary(None, true) {
         Ok(r) => r,
@@ -288,19 +272,16 @@ fn touch_graphics(
 #[test]
 fn hot_pipeline_swaps_and_retires_only_after_gpu_ticket_completes() {
     let (device, counters) = MockDevice::new(true);
-    match counters.lock() {
-        Ok(mut g) => {
-            g.ticket_mode = MockTicketMode::Explicit(HashSet::new());
-            g.lto_behavior = MockLtoBehavior::GateOnCall {
-                target_call: 2,
-                open: false,
-            };
-        }
-        Err(err) => panic!("counters poisoned: {err}"),
-    }
+    counters.update(|g| {
+        g.ticket_mode = MockTicketMode::Explicit(HashSet::new());
+        g.lto_behavior = MockLtoBehavior::GateOnCall {
+            target_call: 2,
+            open: false,
+        };
+    });
     let resolver = create_tier1_resolver_with(device, &tier2_test_config());
     let gate_guard = GateReleaseGuard {
-        counters: Arc::clone(&counters),
+        counters: counters.clone(),
     };
     let hot_a = SampleGraphicsInput::new(3);
     let hot_b = SampleGraphicsInput::new(4);
@@ -336,34 +317,19 @@ fn hot_pipeline_swaps_and_retires_only_after_gpu_ticket_completes() {
         Err(err) => panic!("in-flight boundary failed: {err}"),
     };
     assert_eq!(still_in_flight.retired_handles, 0);
-    {
-        let c = match counters.lock() {
-            Ok(g) => g,
-            Err(err) => panic!("counters poisoned: {err}"),
-        };
-        assert_eq!(c.pipelines_destroyed, 0);
-    }
+    assert_eq!(counters.snapshot().pipelines_destroyed, 0);
 
-    match counters.lock() {
-        Ok(mut g) => {
-            if let MockTicketMode::Explicit(completed) = &mut g.ticket_mode {
-                completed.extend([swap_ticket]);
-            }
+    counters.update(move |g| {
+        if let MockTicketMode::Explicit(completed) = &mut g.ticket_mode {
+            completed.extend([swap_ticket]);
         }
-        Err(err) => panic!("counters poisoned: {err}"),
-    }
+    });
     let retired_report = match resolver.apply_frame_boundary(Some(graphics_ticket(12)), true) {
         Ok(r) => r,
         Err(err) => panic!("retired boundary failed: {err}"),
     };
     assert_eq!(retired_report.retired_handles, 1);
-    {
-        let c = match counters.lock() {
-            Ok(g) => g,
-            Err(err) => panic!("counters poisoned: {err}"),
-        };
-        assert_eq!(c.pipelines_destroyed, 1);
-    }
+    assert_eq!(counters.snapshot().pipelines_destroyed, 1);
     drop(gate_guard);
 
     let stats = match resolver.stats() {
@@ -377,10 +343,7 @@ fn hot_pipeline_swaps_and_retires_only_after_gpu_ticket_completes() {
 #[test]
 fn worker_panic_does_not_hang_flush_and_shutdown_cancels_unstarted_jobs() {
     let (panic_dev, panic_counters) = MockDevice::new(true);
-    match panic_counters.lock() {
-        Ok(mut g) => g.lto_behavior = MockLtoBehavior::Panic,
-        Err(err) => panic!("counters poisoned: {err}"),
-    }
+    panic_counters.update(|g| g.lto_behavior = MockLtoBehavior::Panic);
     let resolver = create_resolver_with(panic_dev, &tier2_test_config());
     let in1 = SampleGraphicsInput::new(10);
     let in2 = SampleGraphicsInput::new(11);
@@ -419,9 +382,5 @@ fn worker_panic_does_not_hang_flush_and_shutdown_cancels_unstarted_jobs() {
             .is_ok()
     );
     assert_eq!(shut_resolver.persist_cache_on_shutdown(), Ok(0));
-    let c = match shut_counters.lock() {
-        Ok(g) => g,
-        Err(err) => panic!("counters poisoned: {err}"),
-    };
-    assert_eq!(c.lto_links, 0);
+    assert_eq!(shut_counters.snapshot().lto_links, 0);
 }

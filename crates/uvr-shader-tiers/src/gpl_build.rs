@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: MIT
 
 use std::collections::BTreeMap;
-use std::sync::{Mutex, MutexGuard};
 
 use uvr_gfx_core::{
     CompiledShaderStage, ContentDigest, DescriptorBindingKind, DescriptorBindingShape,
@@ -14,7 +13,8 @@ use uvr_shader_core::{
     IrModule, LoweringTarget, ResourceKind, ShaderStageTools, VertexInputSemantic,
 };
 
-use crate::cache::{ResolverCache, Tier2BuildTemplate};
+use crate::cache::Tier2BuildTemplate;
+use crate::cache_actor::{CacheStore, map_actor_ask_error};
 use crate::compile::{
     CompiledStageEntry, LiftedStageEntry, build_pipeline_layout_desc, emit_stage, lift_stage,
     resolve_vertex_inputs, validate_graphics_stages,
@@ -135,7 +135,7 @@ pub struct PipelineBuilder<'a> {
     pub target: &'a LoweringTarget,
     pub gpl_active: bool,
     pub capture_tier2_template: bool,
-    pub cache: &'a Mutex<ResolverCache>,
+    pub cache: &'a CacheStore,
 }
 
 type CompiledStageList = Vec<(ShaderStage, ContentDigest, CompiledStageEntry)>;
@@ -169,31 +169,23 @@ impl PipelineBuilder<'_> {
             .contains(GpuFeatureFlags::MESH_SHADERS)
     }
 
-    fn lock_cache(&self) -> Result<MutexGuard<'_, ResolverCache>, GfxError> {
-        self.cache
-            .lock()
-            .map_err(|_| GfxError::SynchronizationPoisoned)
-    }
-
     fn get_or_lift_stage(
         &self,
         stage_ref: StageBytecodeRef<'_>,
         root_layout: Option<&RootArgumentLayout>,
     ) -> Result<LiftedStageEntry, GfxError> {
         let key = stage_cache_key(stage_ref.stage, stage_ref.digest, root_layout)?;
+        if let Some(existing) = self
+            .cache
+            .get_lifted_stage(key)
+            .map_err(|err| map_actor_ask_error("cache", err))?
         {
-            let cache = self.lock_cache()?;
-            if let Some(existing) = cache.lifted_stages.get(&key) {
-                return Ok(existing.clone());
-            }
+            return Ok(existing);
         }
         let lifted = lift_stage(self.tools, stage_ref, root_layout)?;
-        let mut cache = self.lock_cache()?;
-        if let Some(existing) = cache.lifted_stages.get(&key) {
-            return Ok(existing.clone());
-        }
-        cache.lifted_stages.extend([(key, lifted.clone())]);
-        Ok(lifted)
+        self.cache
+            .insert_lifted_stage(key, lifted)
+            .map_err(|err| map_actor_ask_error("cache", err))
     }
 
     fn get_or_emit_stage(
@@ -213,20 +205,20 @@ impl PipelineBuilder<'_> {
             inline_remap,
             stage_dual_src,
         )?;
+        if let Some(existing) = self
+            .cache
+            .get_compiled_stage(key)
+            .map_err(|err| map_actor_ask_error("cache", err))?
         {
-            let cache = self.lock_cache()?;
-            if let Some(existing) = cache.compiled_stages.get(&key) {
-                return Ok((key, existing.clone()));
-            }
+            return Ok((key, existing));
         }
         let target = self.target.with_dual_src_blend(stage_dual_src);
         let compiled = emit_stage(self.tools, &target, stage_ref, module, vertex_inputs)?;
-        let mut cache = self.lock_cache()?;
-        if let Some(existing) = cache.compiled_stages.get(&key) {
-            return Ok((key, existing.clone()));
-        }
-        cache.compiled_stages.extend([(key, compiled.clone())]);
-        Ok((key, compiled))
+        let stored = self
+            .cache
+            .insert_compiled_stage(key, compiled)
+            .map_err(|err| map_actor_ask_error("cache", err))?;
+        Ok((key, stored))
     }
 
     fn get_or_create_layout(
@@ -234,20 +226,23 @@ impl PipelineBuilder<'_> {
         layout_desc: &PipelineLayoutDesc,
     ) -> Result<(ContentDigest, PipelineLayoutHandle), GfxError> {
         let key = layout_cache_key(layout_desc)?;
+        if let Some(handle) = self
+            .cache
+            .get_layout(key)
+            .map_err(|err| map_actor_ask_error("cache", err))?
         {
-            let cache = self.lock_cache()?;
-            if let Some(&handle) = cache.layouts.get(&key) {
-                return Ok((key, handle));
-            }
+            return Ok((key, handle));
         }
         let handle = self.device.create_pipeline_layout(layout_desc)?;
-        let winner = {
-            let mut cache = self.lock_cache()?;
-            if let Some(&existing) = cache.layouts.get(&key) {
-                Some(existing)
-            } else {
-                cache.layouts.extend([(key, handle)]);
-                None
+        let winner = match self.cache.insert_layout(key, handle) {
+            Ok(winner) => winner,
+            Err(err) => {
+                if let Err(destroy_err) = self.device.destroy_pipeline_layout(handle) {
+                    eprintln!(
+                        "uvr-shader-tiers: failed destroying layout {handle} after cache error: {destroy_err}"
+                    );
+                }
+                return Err(map_actor_ask_error("cache", err));
             }
         };
         if let Some(existing) = winner {

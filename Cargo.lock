@@ -959,6 +959,7 @@ dependencies = [
  "blake3",
  "procfs",
  "rustix",
+ "uvr-actor",
  "uvr-gfx-core",
  "uvr-registry-core",
  "uvr-shader-core",

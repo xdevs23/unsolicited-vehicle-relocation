@@ -100,10 +100,7 @@ fn gpl_shares_shader_libraries_across_blend_permutations_and_waits_idle_before_d
     assert_eq!(stats.cache_hits, 1);
 
     drop(resolver);
-    let c = match dev_counters.lock() {
-        Ok(g) => g,
-        Err(err) => panic!("counters poisoned: {err}"),
-    };
+    let c = dev_counters.snapshot();
     assert_eq!(c.wait_idle_calls, 1);
     assert!(c.wait_idle_before_first_destroy);
     assert_eq!(c.layouts_created, 1);
@@ -159,10 +156,7 @@ fn depth_only_pipeline_links_four_libraries_and_preserves_empty_color_formats() 
     };
     assert!(res.gpl_fast_linked);
 
-    let c = match dev_counters.lock() {
-        Ok(g) => g,
-        Err(err) => panic!("counters poisoned: {err}"),
-    };
+    let c = dev_counters.snapshot();
     assert_eq!(c.vi_libs_created, 1);
     assert_eq!(c.pr_libs_created, 1);
     assert_eq!(c.fs_libs_created, 1);
@@ -332,10 +326,7 @@ fn falls_back_to_monolithic_without_fast_linking_and_caches_compute() {
     assert_eq!(stats.cache_hits, 2);
 
     drop(resolver);
-    let c = match dev_counters.lock() {
-        Ok(g) => g,
-        Err(err) => panic!("counters poisoned: {err}"),
-    };
+    let c = dev_counters.snapshot();
     assert_eq!(c.monolithic_created, 1);
     assert_eq!(c.compute_created, 1);
     assert_eq!(c.pipelines_destroyed, 2);
@@ -407,10 +398,7 @@ fn rect_list_disables_culling_and_separates_pre_raster_library_from_triangle_lis
     };
     assert!(tri_res.gpl_fast_linked);
     {
-        let c = match dev_counters.lock() {
-            Ok(g) => g,
-            Err(err) => panic!("counters poisoned: {err}"),
-        };
+        let c = dev_counters.snapshot();
         assert_eq!(c.pr_libs_created, 1);
         assert_eq!(
             c.last_pr_rasterizer.map(|r| r.cull_mode),
@@ -424,10 +412,7 @@ fn rect_list_disables_culling_and_separates_pre_raster_library_from_triangle_lis
     };
     assert!(rect_res.gpl_fast_linked);
     assert_ne!(tri_res.handle, rect_res.handle);
-    let c = match dev_counters.lock() {
-        Ok(g) => g,
-        Err(err) => panic!("counters poisoned: {err}"),
-    };
+    let c = dev_counters.snapshot();
     assert_eq!(c.pr_libs_created, 2);
     assert_eq!(
         c.last_pr_rasterizer.map(|r| r.cull_mode),

@@ -13,7 +13,7 @@ use uvr_shader_core::PipelineCompilerSlot;
 
 use crate::register;
 use crate::tests_fixtures::{CountingTools, build_tools, make_graphics_desc, tier2_test_config};
-use crate::tests_mock::{MockDevice, MockDeviceCounters};
+use crate::tests_mock::{MockCountersHandle, MockDevice};
 
 fn make_mesh_desc(
     tag: u8,
@@ -41,11 +41,7 @@ fn digest_of(bytes: &[u8]) -> ContentDigest {
 
 fn build_resolver(
     features: GpuFeatureFlags,
-) -> (
-    Arc<dyn PipelineResolver>,
-    Arc<std::sync::Mutex<MockDeviceCounters>>,
-    CountingTools,
-) {
+) -> (Arc<dyn PipelineResolver>, MockCountersHandle, CountingTools) {
     let mut store = LayerStore::new();
     register(&mut store);
     let compiler = match store.one::<PipelineCompilerSlot>() {
@@ -119,10 +115,7 @@ fn mesh_pipeline_resolves_monolithically_and_gates_mesh_capability() {
     assert_eq!(mesh_res.tier, PipelineTier::Tier1Monolithic);
     assert!(!mesh_res.cache_hit);
     assert_eq!(counts.emits.load(Ordering::SeqCst), 2);
-    let c = match mesh_only_counters.lock() {
-        Ok(g) => g,
-        Err(err) => panic!("counters poisoned: {err}"),
-    };
+    let c = mesh_only_counters.snapshot();
     assert_eq!(c.monolithic_created, 1);
     assert_eq!(c.fast_links, 0);
     assert_eq!(c.pr_libs_created, 0);
@@ -192,10 +185,7 @@ fn task_mesh_pipeline_gates_task_capability_and_rejects_invalid_stages() {
     assert!(!task_mesh_res.gpl_fast_linked);
     assert_eq!(task_mesh_res.tier, PipelineTier::Tier1Monolithic);
     assert_eq!(full_counts.emits.load(Ordering::SeqCst), 3);
-    let c = match full_counters.lock() {
-        Ok(g) => g,
-        Err(err) => panic!("counters poisoned: {err}"),
-    };
+    let c = full_counters.snapshot();
     assert_eq!(c.monolithic_created, 1);
     assert_eq!(c.fast_links, 0);
 }
