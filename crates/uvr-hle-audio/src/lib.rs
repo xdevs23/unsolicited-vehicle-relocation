@@ -6,7 +6,9 @@ mod chad;
 #[forbid(unsafe_code)]
 mod error;
 mod shape;
+mod shape_cmd;
 mod shape_xma;
+mod shape_xma_ctx;
 #[forbid(unsafe_code)]
 mod sink;
 #[cfg(test)]
@@ -14,7 +16,11 @@ mod tests;
 #[cfg(test)]
 mod tests_audio_pipeline;
 #[cfg(test)]
+mod tests_chad;
+#[cfg(test)]
 mod tests_shape_xma;
+#[cfg(test)]
+mod tests_shape_xma_edges;
 #[cfg(test)]
 mod tests_wasapi;
 #[cfg(test)]
@@ -27,6 +33,8 @@ mod tests_wasapi_lifecycle;
 mod tests_wasapi_spatial_lifecycle;
 #[cfg(test)]
 mod tests_xapu;
+#[cfg(test)]
+mod tests_xapu_pcm;
 #[cfg(test)]
 mod tests_xaudio2;
 #[cfg(test)]

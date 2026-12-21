@@ -47,17 +47,89 @@ pub fn parse_xma2_packet_header(packet: &[u8]) -> Option<Xma2PacketHeader> {
     })
 }
 
-#[derive(Clone, Copy)]
-struct PacketBitCursor<'a> {
-    stream: &'a [u8],
+trait PacketReader {
+    fn packet_count(&self) -> usize;
+    fn read_header(&mut self, packet_idx: usize) -> Option<Xma2PacketHeader>;
+    fn read_byte(&mut self, packet_idx: usize, byte_in_packet: usize) -> Option<u8>;
+}
+
+struct SlicePackets<'a>(&'a [u8]);
+
+impl PacketReader for SlicePackets<'_> {
+    fn packet_count(&self) -> usize {
+        self.0.len() / XMA2_PACKET_BYTES
+    }
+
+    fn read_header(&mut self, packet_idx: usize) -> Option<Xma2PacketHeader> {
+        let start = packet_idx.checked_mul(XMA2_PACKET_BYTES)?;
+        parse_xma2_packet_header(self.0.get(start..)?)
+    }
+
+    fn read_byte(&mut self, packet_idx: usize, byte_in_packet: usize) -> Option<u8> {
+        let offset = packet_idx
+            .checked_mul(XMA2_PACKET_BYTES)?
+            .checked_add(byte_in_packet)?;
+        self.0.get(offset).copied()
+    }
+}
+
+struct CallbackPackets<'a, F> {
+    count: usize,
+    buf: &'a mut [u8; XMA2_PACKET_BYTES],
+    loaded: Option<usize>,
+    read_packet: F,
+}
+
+impl<F> CallbackPackets<'_, F>
+where
+    F: FnMut(usize, &mut [u8; XMA2_PACKET_BYTES]) -> bool,
+{
+    fn ensure_loaded(&mut self, packet_idx: usize) -> bool {
+        if self.loaded == Some(packet_idx) {
+            return true;
+        }
+        if packet_idx >= self.count || !(self.read_packet)(packet_idx, self.buf) {
+            self.loaded = None;
+            return false;
+        }
+        self.loaded = Some(packet_idx);
+        true
+    }
+}
+
+impl<F> PacketReader for CallbackPackets<'_, F>
+where
+    F: FnMut(usize, &mut [u8; XMA2_PACKET_BYTES]) -> bool,
+{
+    fn packet_count(&self) -> usize {
+        self.count
+    }
+
+    fn read_header(&mut self, packet_idx: usize) -> Option<Xma2PacketHeader> {
+        if !self.ensure_loaded(packet_idx) {
+            return None;
+        }
+        parse_xma2_packet_header(self.buf)
+    }
+
+    fn read_byte(&mut self, packet_idx: usize, byte_in_packet: usize) -> Option<u8> {
+        if !self.ensure_loaded(packet_idx) {
+            return None;
+        }
+        self.buf.get(byte_in_packet).copied()
+    }
+}
+
+struct PacketBitCursor<R> {
+    reader: R,
     packet_count: usize,
     packet_idx: usize,
     bit_in_packet: usize,
 }
 
-impl<'a> PacketBitCursor<'a> {
-    fn new(stream: &'a [u8], bit_offset: usize) -> Option<Self> {
-        let packet_count = stream.len() / XMA2_PACKET_BYTES;
+impl<R: PacketReader> PacketBitCursor<R> {
+    fn new(reader: R, bit_offset: usize) -> Option<Self> {
+        let packet_count = reader.packet_count();
         if packet_count == 0 {
             return None;
         }
@@ -67,7 +139,7 @@ impl<'a> PacketBitCursor<'a> {
         }
         let bit_in_packet = (bit_offset % XMA2_PACKET_BITS).max(XMA2_PACKET_HEADER_BITS);
         Some(Self {
-            stream,
+            reader,
             packet_count,
             packet_idx,
             bit_in_packet,
@@ -80,8 +152,7 @@ impl<'a> PacketBitCursor<'a> {
 
     fn read_bit(&mut self) -> Option<u8> {
         if self.bit_in_packet >= XMA2_PACKET_BITS {
-            let pkt_start = self.packet_idx.checked_mul(XMA2_PACKET_BYTES)?;
-            let header = parse_xma2_packet_header(&self.stream[pkt_start..])?;
+            let header = self.reader.read_header(self.packet_idx)?;
             let advance = usize::from(header.packet_skip_count).checked_add(1)?;
             self.packet_idx = self.packet_idx.checked_add(advance)?;
             if self.packet_idx >= self.packet_count {
@@ -89,10 +160,9 @@ impl<'a> PacketBitCursor<'a> {
             }
             self.bit_in_packet = XMA2_PACKET_HEADER_BITS;
         }
-        let global_bit = self.global_bit();
-        let byte_idx = global_bit / 8;
-        let bit_shift = 7 - (global_bit % 8);
-        let byte = *self.stream.get(byte_idx)?;
+        let byte_idx = self.bit_in_packet / 8;
+        let bit_shift = 7 - (self.bit_in_packet % 8);
+        let byte = self.reader.read_byte(self.packet_idx, byte_idx)?;
         self.bit_in_packet += 1;
         Some((byte >> bit_shift) & 1)
     }
@@ -107,37 +177,39 @@ impl<'a> PacketBitCursor<'a> {
     }
 }
 
-pub fn extract_xma2_frame(
-    stream: &[u8],
-    bit_offset: usize,
+fn set_bit(buf: &mut [u8], bit_idx: usize) {
+    buf[bit_idx / 8] |= 1u8 << (7 - (bit_idx % 8));
+}
+
+fn extract_frame_from_cursor<R: PacketReader>(
+    cursor: &mut PacketBitCursor<R>,
     out_frame: &mut Vec<u8>,
 ) -> Option<Xma2FrameSpan> {
-    out_frame.clear();
-    let mut cursor = PacketBitCursor::new(stream, bit_offset)?;
     let start_bit = cursor.global_bit();
-    let mut peek = cursor;
-    let raw_len = peek.read_u16_bits(FRAME_LENGTH_BITS)?;
+    let raw_len = cursor.read_u16_bits(FRAME_LENGTH_BITS)?;
     if raw_len == XMA2_FRAME_END_SENTINEL || usize::from(raw_len) < FRAME_LENGTH_BITS {
         return None;
     }
     let bit_len = usize::from(raw_len);
-    let out_bytes = bit_len.div_ceil(8);
-    out_frame.resize(out_bytes, 0);
-
-    for bit_idx in 0..bit_len {
-        let bit = cursor.read_bit()?;
-        if bit != 0 {
-            out_frame[bit_idx / 8] |= 1u8 << (7 - (bit_idx % 8));
+    out_frame.resize(bit_len.div_ceil(8), 0);
+    for bit_idx in 0..FRAME_LENGTH_BITS {
+        if ((raw_len >> (FRAME_LENGTH_BITS - 1 - bit_idx)) & 1) != 0 {
+            set_bit(out_frame, bit_idx);
+        }
+    }
+    for bit_idx in FRAME_LENGTH_BITS..bit_len {
+        if cursor.read_bit()? != 0 {
+            set_bit(out_frame, bit_idx);
         }
     }
 
-    let mut next_probe = cursor;
-    let next_bit = match next_probe.read_u16_bits(FRAME_LENGTH_BITS) {
+    let after_frame_bit = cursor.global_bit();
+    let next_bit = match cursor.read_u16_bits(FRAME_LENGTH_BITS) {
         Some(next_len)
             if next_len != XMA2_FRAME_END_SENTINEL
                 && usize::from(next_len) >= FRAME_LENGTH_BITS =>
         {
-            Some(cursor.global_bit())
+            Some(after_frame_bit)
         }
         _ => None,
     };
@@ -147,6 +219,34 @@ pub fn extract_xma2_frame(
         bit_len,
         next_bit,
     })
+}
+
+pub fn extract_xma2_frame(
+    stream: &[u8],
+    bit_offset: usize,
+    out_frame: &mut Vec<u8>,
+) -> Option<Xma2FrameSpan> {
+    out_frame.clear();
+    let mut cursor = PacketBitCursor::new(SlicePackets(stream), bit_offset)?;
+    extract_frame_from_cursor(&mut cursor, out_frame)
+}
+
+pub fn extract_xma2_frame_with_packets(
+    packet_count: usize,
+    bit_offset: usize,
+    packet_buf: &mut [u8; XMA2_PACKET_BYTES],
+    out_frame: &mut Vec<u8>,
+    read_packet: impl FnMut(usize, &mut [u8; XMA2_PACKET_BYTES]) -> bool,
+) -> Option<Xma2FrameSpan> {
+    out_frame.clear();
+    let reader = CallbackPackets {
+        count: packet_count,
+        buf: packet_buf,
+        loaded: None,
+        read_packet,
+    };
+    let mut cursor = PacketBitCursor::new(reader, bit_offset)?;
+    extract_frame_from_cursor(&mut cursor, out_frame)
 }
 
 fn read_frame_length_header(frame_bytes: &[u8], bit_len: usize) -> Option<usize> {

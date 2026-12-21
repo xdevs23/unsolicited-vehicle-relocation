@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MIT
 
+use std::ops::Range;
+
 use uvr_audio_codec::{OpusStreamDecoder, PitchResampler};
 use uvr_guest_mem::{read_bytes, read_slice, write_slice};
 use uvr_runtime_core::OUTPUT_SAMPLE_RATE_HZ;
@@ -60,6 +62,10 @@ impl XApuStream {
     }
 }
 
+fn hresult_code(code: u64) -> u32 {
+    u32::try_from(code).unwrap_or(u32::MAX)
+}
+
 pub(crate) fn execute_xapu_command(
     conn: &mut XApuConnection,
     cmd_ptr: u64,
@@ -76,13 +82,13 @@ pub(crate) fn execute_xapu_command(
             let activate = XApuActivateCommand::from_le_bytes(raw);
             let slot = &mut conn.streams[stream_idx];
             if slot.is_some() {
-                result.error = u32::try_from(XAPU_E_ALREADY_ACTIVE).unwrap_or(u32::MAX);
+                result.error = hresult_code(XAPU_E_ALREADY_ACTIVE);
             } else if let Some(stream) =
                 XApuStream::new(conn.process, activate.channels, activate.start_pitch)
             {
                 *slot = Some(stream);
             } else {
-                result.error = u32::try_from(HRESULT_E_INVALIDARG).unwrap_or(u32::MAX);
+                result.error = hresult_code(HRESULT_E_INVALIDARG);
             }
         }
         XAPU_CMD_DEACTIVATE => {
@@ -123,7 +129,7 @@ enum ProcessOutput {
 }
 
 fn read_xapu_input_bytes(conn: &XApuConnection, cmd: XApuProcessCommand) -> Result<Vec<u8>, u32> {
-    let bad_packet = u32::try_from(XAPU_E_BAD_PACKET).unwrap_or(u32::MAX);
+    let bad_packet = hresult_code(XAPU_E_BAD_PACKET);
     let in_len = usize::try_from(cmd.input_length).unwrap_or(usize::MAX);
     if in_len > MAX_XAPU_PACKET_BYTES {
         return Err(bad_packet);
@@ -139,6 +145,49 @@ fn read_xapu_input_bytes(conn: &XApuConnection, cmd: XApuProcessCommand) -> Resu
     unsafe { read_slice(cmd.input_ptr, in_len) }.map_err(|_| bad_packet)
 }
 
+fn frame_sample_range(
+    sample_len: usize,
+    channels: usize,
+    cmd: XApuProcessCommand,
+) -> Result<Range<usize>, u32> {
+    let bad_packet = hresult_code(XAPU_E_BAD_PACKET);
+    let total_frames = sample_len / channels;
+    let first = usize::try_from(cmd.first_frame).map_err(|_| bad_packet)?;
+    if first > total_frames {
+        return Err(bad_packet);
+    }
+    let want = if cmd.frame_count > 0 {
+        let count = usize::try_from(cmd.frame_count).map_err(|_| bad_packet)?;
+        let end = first.checked_add(count).ok_or(bad_packet)?;
+        if end > total_frames {
+            return Err(bad_packet);
+        }
+        count
+    } else {
+        total_frames - first
+    };
+    let start = first.checked_mul(channels).ok_or(bad_packet)?;
+    let end = (first + want).checked_mul(channels).ok_or(bad_packet)?;
+    Ok(start..end)
+}
+
+fn has_more_output(
+    converter: &PitchResampler,
+    max_frames: usize,
+    flush: bool,
+    pitch_ramp: f32,
+    target_pitch: f32,
+) -> bool {
+    if max_frames == 0 {
+        return false;
+    }
+    if flush {
+        converter.pending_frames() > 0
+    } else {
+        converter.can_produce(max_frames, pitch_ramp, target_pitch)
+    }
+}
+
 fn run_stream_stage(
     conn: &mut XApuConnection,
     stream_idx: usize,
@@ -149,7 +198,7 @@ fn run_stream_stage(
     let options = conn.options;
     let chunk_frames = conn.chunk_frames;
     let Some(stream) = conn.streams[stream_idx].as_mut() else {
-        result.error = u32::try_from(XAPU_E_INVALID_STREAM).unwrap_or(u32::MAX);
+        result.error = hresult_code(XAPU_E_INVALID_STREAM);
         return None;
     };
     let ch = stream.channels;
@@ -159,28 +208,22 @@ fn run_stream_stage(
                 .decode_f32_into(input_bytes, &mut conn.pcm_scratch)
                 .is_err()
             {
-                result.error = u32::try_from(XAPU_E_BAD_PACKET).unwrap_or(u32::MAX);
+                result.error = hresult_code(XAPU_E_BAD_PACKET);
                 return None;
             }
-            let total_frames = conn.pcm_scratch.len() / ch;
-            let first = usize::try_from(cmd.first_frame)
-                .unwrap_or(total_frames)
-                .min(total_frames);
-            let want = if cmd.frame_count > 0 {
-                usize::try_from(cmd.frame_count)
-                    .unwrap_or(0)
-                    .min(total_frames.saturating_sub(first))
-            } else {
-                total_frames.saturating_sub(first)
+            let range = match frame_sample_range(conn.pcm_scratch.len(), ch, cmd) {
+                Ok(range) => range,
+                Err(code) => {
+                    result.error = code;
+                    return None;
+                }
             };
-            let start = first * ch;
-            let end = (first + want) * ch;
             if let Some(converter) = &mut stream.converter {
-                converter.push_interleaved(&conn.pcm_scratch[start..end]);
+                converter.push_interleaved(&conn.pcm_scratch[range]);
             } else {
                 return Some(ProcessOutput::Direct {
-                    start,
-                    end,
+                    start: range.start,
+                    end: range.end,
                     channels: ch,
                 });
             }
@@ -188,20 +231,34 @@ fn run_stream_stage(
             return Some(ProcessOutput::NeedMoreInput);
         }
     } else if let Some(converter) = &mut stream.converter {
+        if !input_bytes.len().is_multiple_of(4 * ch) {
+            result.error = hresult_code(XAPU_E_BAD_PACKET);
+            return None;
+        }
         let pcm = decode_xapu_float_input(
             input_bytes,
             ch,
             (options & XAPU_CONN_OPT_DEINTERLEAVED_INPUT) != 0,
         );
-        converter.push_interleaved(&pcm);
+        let range = match frame_sample_range(pcm.len(), ch, cmd) {
+            Ok(range) => range,
+            Err(code) => {
+                result.error = code;
+                return None;
+            }
+        };
+        if !range.is_empty() {
+            converter.push_interleaved(&pcm[range]);
+        }
     }
 
     let converter = stream.converter.as_mut()?;
     let flush = (cmd.id.options & XAPU_CMD_OPT_FLUSH) != 0;
+    let max_output_frames = usize::try_from(cmd.output_length).unwrap_or(0) / (ch * 4);
     let max_frames = if chunk_frames > 0 {
-        chunk_frames
+        chunk_frames.min(max_output_frames)
     } else {
-        usize::try_from(cmd.output_length).unwrap_or(0) / (ch * 4)
+        max_output_frames
     };
     let produced = converter.produce(
         max_frames,
@@ -211,8 +268,13 @@ fn run_stream_stage(
         &mut conn.convert_scratch,
     );
     result.pitch = converter.current_pitch();
-    let more_ready =
-        max_frames > 0 && converter.can_produce(max_frames, 0.0, converter.current_pitch());
+    let more_ready = has_more_output(
+        converter,
+        max_frames,
+        flush,
+        cmd.pitch_ramp,
+        cmd.target_pitch,
+    );
     Some(ProcessOutput::Converted {
         produced,
         channels: ch,
@@ -231,7 +293,13 @@ fn process_xapu_stream(
     result.input_length = cmd.input_length;
     result.output_ptr = cmd.output_ptr;
     if conn.streams[stream_idx].is_none() {
-        result.error = u32::try_from(XAPU_E_INVALID_STREAM).unwrap_or(u32::MAX);
+        result.error = hresult_code(XAPU_E_INVALID_STREAM);
+        return;
+    }
+    if cmd.output_length > 0
+        && !conn.contains_memory_range(cmd.output_ptr, u64::from(cmd.output_length))
+    {
+        result.error = hresult_code(HRESULT_E_INVALIDARG);
         return;
     }
     let input_bytes = match read_xapu_input_bytes(conn, cmd) {
@@ -256,7 +324,6 @@ fn process_xapu_stream(
             channels,
         } => {
             write_xapu_pcm_output(
-                conn,
                 &conn.pcm_scratch[start..end],
                 OutputLayout {
                     channels,
@@ -284,7 +351,6 @@ fn process_xapu_stream(
         } => {
             if produced > 0 {
                 write_xapu_pcm_output(
-                    conn,
                     &conn.convert_scratch,
                     OutputLayout {
                         channels,
@@ -344,14 +410,13 @@ struct OutputLayout {
 }
 
 fn write_xapu_pcm_output(
-    conn: &XApuConnection,
     interleaved: &[f32],
     layout: OutputLayout,
     output_ptr: u64,
     output_length: u32,
     result: &mut XApuResult,
 ) {
-    if output_ptr == 0 || output_length == 0 {
+    if output_length == 0 {
         return;
     }
     let channels = layout.channels;
@@ -384,17 +449,33 @@ fn write_xapu_pcm_output(
         }
         buf
     };
-    let out_len_u64 = u64::try_from(out_bytes.len()).unwrap_or(u64::MAX);
-    if !conn.contains_memory_range(output_ptr, out_len_u64) {
-        result.error = u32::try_from(HRESULT_E_INVALIDARG).unwrap_or(u32::MAX);
-        return;
-    }
-    // SAFETY: `[output_ptr, output_ptr + out_bytes.len())` was verified inside the connection's
-    // live writable `MappedApuRegion` above.
+    // SAFETY: `[output_ptr, output_ptr + output_length)` was verified inside the connection's
+    // live writable `MappedApuRegion` in `process_xapu_stream`, and `out_bytes.len() <= output_length`.
     if unsafe { write_slice(output_ptr, &out_bytes) }.is_err() {
-        result.error = u32::try_from(HRESULT_E_INVALIDARG).unwrap_or(u32::MAX);
+        result.error = hresult_code(HRESULT_E_INVALIDARG);
         return;
     }
     result.frames = u32::try_from(frames).unwrap_or(u32::MAX);
     result.output_length = u32::try_from(out_bytes.len()).unwrap_or(u32::MAX);
+}
+
+#[cfg(test)]
+mod tests {
+    use uvr_audio_codec::{AudioCodecError, PitchResampler};
+
+    use super::has_more_output;
+
+    #[test]
+    fn readiness_matches_actual_required_frames_and_pitch_ramp() -> Result<(), AudioCodecError> {
+        let mut resampler = PitchResampler::new(1, 1.0)?;
+        let samples = vec![0.25f32; 50];
+        resampler.push_interleaved(&samples);
+        assert!(!has_more_output(&resampler, 100, false, 0.0, 1.0));
+        assert!(has_more_output(&resampler, 100, true, 0.0, 1.0));
+        assert!(!has_more_output(&resampler, 0, true, 0.0, 1.0));
+        assert!(has_more_output(&resampler, 25, false, 0.0, 1.0));
+        assert!(!has_more_output(&resampler, 30, false, 0.0, 2.0));
+        assert!(has_more_output(&resampler, 30, false, 0.001, 2.0));
+        Ok(())
+    }
 }

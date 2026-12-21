@@ -4,20 +4,16 @@ use std::collections::{BTreeMap, VecDeque};
 use std::mem::{align_of, offset_of, size_of};
 use std::time::Instant;
 
-use uvr_guest_mem::{arg_u32_at, read_aligned, read_bytes, write_aligned, write_bytes};
-use uvr_runtime_core::{ApiStatus, ComCallOutcome};
+use uvr_guest_mem::{read_aligned, write_aligned};
 
-use crate::acphal::{AcpHalInner, AcpHalState};
 use crate::apu_mmap::{MappedApuRegion, ShapeRegionEntry};
-use crate::error::{
-    AudioError, HRESULT_E_FAIL, HRESULT_E_INVALIDARG, HRESULT_E_NOTIMPL, HRESULT_S_OK,
-};
+use crate::error::AudioError;
 use crate::shape_xma::ShapeXmaTable;
 
 const SHAPE_KIND_COUNT: usize = 6;
 const SHAPE_XMA_KIND_INDEX: usize = 4;
 pub(crate) const SHAPE_CONTEXT_STRIDES: [u64; SHAPE_KIND_COUNT] = [32, 256, 256, 16, 64, 256];
-const ACP_HAL_COMMAND_QUEUE_CAPACITY: u32 = 4096;
+pub(crate) const ACP_HAL_COMMAND_QUEUE_CAPACITY: u32 = 4096;
 
 pub(crate) const ACP_CMD_LOAD_FLOWGRAPH: u32 = 1;
 pub(crate) const ACP_CMD_REGISTER_MESSAGES: u32 = 2;
@@ -70,12 +66,12 @@ impl AcpMessage {
 }
 
 pub(crate) struct AcpHalSession {
-    connected: bool,
-    message_mask: u32,
-    message_capacity: usize,
+    pub(crate) connected: bool,
+    pub(crate) message_mask: u32,
+    pub(crate) message_capacity: usize,
     dropped: u32,
-    frame_counter: u32,
-    messages: VecDeque<AcpMessage>,
+    pub(crate) frame_counter: u32,
+    pub(crate) messages: VecDeque<AcpMessage>,
     since: Instant,
 }
 
@@ -93,7 +89,7 @@ impl AcpHalSession {
         }
     }
 
-    fn post_message(&mut self, kind: u32, payload: &[u8]) {
+    pub(crate) fn post_message(&mut self, kind: u32, payload: &[u8]) {
         if (self.message_mask & kind) == 0 {
             return;
         }
@@ -238,215 +234,4 @@ pub(crate) fn release_shape_context_block(
         drop(removed);
     }
     Ok(())
-}
-
-const fn acp_com_hresult(return_value: u64) -> ComCallOutcome {
-    ComCallOutcome {
-        status: ApiStatus::Ok,
-        return_value,
-        created_object: None,
-    }
-}
-
-fn read_cmd_word(data_ptr: u64, word_index: usize) -> Option<u32> {
-    if data_ptr == 0 {
-        return None;
-    }
-    let off = u64::try_from(word_index.checked_mul(4)?).ok()?;
-    let addr = data_ptr.checked_add(off)?;
-    // SAFETY: `read_bytes::<4>` checks non-null and non-overflowing bounds; caller owns command payload.
-    let bytes = unsafe { read_bytes::<4>(addr) }.ok()?;
-    Some(u32::from_le_bytes(bytes))
-}
-
-fn write_apu_notification(state: &AcpHalState, notification_apu: u32) {
-    if notification_apu == 0 || !notification_apu.is_multiple_of(4) {
-        return;
-    }
-    let Some(va) = state.resolve_apu_va_range(notification_apu, 4) else {
-        return;
-    };
-    // SAFETY: `va` is verified inside a live writable APU heap `MappedApuRegion` with 4-byte alignment.
-    if unsafe { write_aligned::<u32>(va, 1) }.is_err() {
-        eprintln!("uvr-hle-audio: failed to write ACP command notification word");
-    }
-}
-
-fn encode_command_completed_payload(command: u32, id: u64, frame: u32) -> [u8; 16] {
-    let mut payload = [0u8; 16];
-    payload[0..4].copy_from_slice(&command.to_le_bytes());
-    payload[4..12].copy_from_slice(&id.to_le_bytes());
-    payload[12..16].copy_from_slice(&frame.to_le_bytes());
-    payload
-}
-
-fn handle_submit_command(state: &mut AcpHalState, handle: u64, args: &[u64]) -> ComCallOutcome {
-    let Some(command) = arg_u32_at(args, 0) else {
-        return acp_com_hresult(HRESULT_E_INVALIDARG);
-    };
-    let command_id = args.get(1).copied().unwrap_or(0);
-    let data_ptr = args.get(3).copied().unwrap_or(0);
-    let notification_apu = arg_u32_at(args, 4).unwrap_or(0);
-
-    match command {
-        ACP_CMD_REGISTER_MESSAGES => {
-            if let Some(session) = state.hal_sessions.get_mut(&handle) {
-                session.message_mask |= read_cmd_word(data_ptr, 0).unwrap_or(0);
-            }
-        }
-        ACP_CMD_UNREGISTER_MESSAGES => {
-            if let Some(session) = state.hal_sessions.get_mut(&handle) {
-                session.message_mask &= !read_cmd_word(data_ptr, 0).unwrap_or(0);
-            }
-        }
-        ACP_CMD_LOAD_FLOWGRAPH => {
-            let fg_id = read_cmd_word(data_ptr, 1).unwrap_or(0);
-            if let Some(session) = state.hal_sessions.get_mut(&handle) {
-                session.post_message(ACP_MSG_FLOWGRAPH_COMPLETED, &fg_id.to_le_bytes());
-            }
-        }
-        ACP_CMD_ENABLE_XMA => {
-            if let Some(idx) = read_cmd_word(data_ptr, 0)
-                && let Some(xma) = state.xma_table.as_mut()
-            {
-                xma.enable(idx, &state.heaps);
-            }
-        }
-        ACP_CMD_DISABLE_XMA => {
-            if let Some(idx) = read_cmd_word(data_ptr, 0)
-                && let Some(xma) = state.xma_table.as_mut()
-            {
-                xma.disable(idx);
-            }
-        }
-        ACP_CMD_ENABLE_XMAS | ACP_CMD_DISABLE_XMAS => {
-            if let Some(xma) = state.xma_table.as_mut() {
-                let count = xma.slot_count();
-                for idx in 0..count {
-                    let word = read_cmd_word(data_ptr, idx / 32).unwrap_or(0);
-                    if (word & (1u32 << (idx % 32))) != 0
-                        && let Ok(idx_u32) = u32::try_from(idx)
-                    {
-                        if command == ACP_CMD_ENABLE_XMAS {
-                            xma.enable(idx_u32, &state.heaps);
-                        } else {
-                            xma.disable(idx_u32);
-                        }
-                    }
-                }
-            }
-        }
-        ACP_CMD_ADVANCE_XMA_READ => {
-            let idx = read_cmd_word(data_ptr, 0).unwrap_or(u32::MAX);
-            let blocks = read_cmd_word(data_ptr, 1).unwrap_or(0);
-            if let Some(xma) = state.xma_table.as_mut() {
-                xma.advance_read(idx, blocks, &state.heaps);
-            }
-        }
-        _ => {}
-    }
-
-    if command_id != 0
-        && let Some(session) = state.hal_sessions.get_mut(&handle)
-    {
-        session.frame_counter = session.frame_counter.wrapping_add(1);
-        let payload = encode_command_completed_payload(command, command_id, session.frame_counter);
-        session.post_message(ACP_MSG_COMMAND_COMPLETED, &payload);
-    }
-    write_apu_notification(state, notification_apu);
-    acp_com_hresult(HRESULT_S_OK)
-}
-
-pub(crate) fn dispatch_acphal_com(
-    inner: &AcpHalInner,
-    handle: u64,
-    slot: u16,
-    args: &[u64],
-) -> ComCallOutcome {
-    let Ok(mut state) = inner.lock_state() else {
-        return acp_com_hresult(HRESULT_E_FAIL);
-    };
-    if !state.hal_sessions.contains_key(&handle) {
-        return acp_com_hresult(HRESULT_E_INVALIDARG);
-    }
-    match slot {
-        0 => {
-            let (Some(cmd_len), Some(msg_len)) = (arg_u32_at(args, 0), arg_u32_at(args, 1)) else {
-                return acp_com_hresult(HRESULT_E_INVALIDARG);
-            };
-            if cmd_len == 0 || msg_len == 0 {
-                return acp_com_hresult(HRESULT_E_INVALIDARG);
-            }
-            let Ok(capacity) = usize::try_from(msg_len) else {
-                return acp_com_hresult(HRESULT_E_INVALIDARG);
-            };
-            if let Some(session) = state.hal_sessions.get_mut(&handle) {
-                session.connected = true;
-                session.message_capacity = capacity;
-            }
-            acp_com_hresult(HRESULT_S_OK)
-        }
-        1 => {
-            if let Some(session) = state.hal_sessions.get_mut(&handle) {
-                if !session.connected {
-                    return acp_com_hresult(HRESULT_E_FAIL);
-                }
-                session.post_message(ACP_MSG_DISCONNECTED, &[]);
-                session.connected = false;
-            }
-            acp_com_hresult(HRESULT_S_OK)
-        }
-        2 => handle_submit_command(&mut state, handle, args),
-        3 => {
-            let Some(&out_ptr) = args.first() else {
-                return acp_com_hresult(0);
-            };
-            if out_ptr == 0 {
-                return acp_com_hresult(0);
-            }
-            let next_msg = state
-                .hal_sessions
-                .get_mut(&handle)
-                .and_then(|session| session.messages.pop_front());
-            let Some(msg) = next_msg else {
-                return acp_com_hresult(0);
-            };
-            let bytes = msg.to_le_bytes();
-            // SAFETY: `out_ptr` is non-null; `write_bytes::<28>` checks non-null and
-            // non-overflowing bounds, and the caller guarantees writable `AcpMessage` storage.
-            if unsafe { write_bytes(out_ptr, &bytes) }.is_err() {
-                if let Some(session) = state.hal_sessions.get_mut(&handle) {
-                    session.messages.push_front(msg);
-                }
-                return acp_com_hresult(0);
-            }
-            acp_com_hresult(1)
-        }
-        4 => {
-            let count = state
-                .hal_sessions
-                .get(&handle)
-                .and_then(|session| u64::try_from(session.messages.len()).ok())
-                .unwrap_or(0);
-            acp_com_hresult(count)
-        }
-        5 => {
-            drop(state.hal_sessions.remove(&handle));
-            acp_com_hresult(0)
-        }
-        6 => {
-            if let Some(&out_ptr) = args.first()
-                && out_ptr != 0
-            {
-                // SAFETY: Caller passes a writable `UINT32 *` out pointer for `IAcpHal` queue capacity query.
-                if unsafe { write_aligned::<u32>(out_ptr, ACP_HAL_COMMAND_QUEUE_CAPACITY) }.is_err()
-                {
-                    return acp_com_hresult(HRESULT_E_INVALIDARG);
-                }
-            }
-            acp_com_hresult(HRESULT_S_OK)
-        }
-        7..=10 => acp_com_hresult(HRESULT_S_OK),
-        _ => acp_com_hresult(HRESULT_E_NOTIMPL),
-    }
 }

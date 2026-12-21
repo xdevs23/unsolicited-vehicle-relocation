@@ -99,8 +99,9 @@ impl ChadModule {
         // arrives as a raw integer address. `write_aligned` verifies non-null, alignment, and
         // non-overflowing bounds; the caller guarantees writable `u64` storage for this call.
         if let Err(err) = unsafe { write_aligned::<u64>(out_handle_ptr, handle) } {
-            if let Ok(mut tables) = self.inner.lock_tables() {
-                tables.connections.retain(|&id, _| id != handle);
+            match self.inner.lock_tables() {
+                Ok(mut tables) => drop(tables.connections.remove(&handle)),
+                Err(lock_err) => report_error(&lock_err),
             }
             return call_error(&AudioError::from(err));
         }
@@ -194,8 +195,9 @@ impl ChadModule {
     }
 
     fn rollback_stream(&self, stream_handle: u64) {
-        if let Ok(mut tables) = self.inner.lock_tables() {
-            drop(tables.streams.remove(&stream_handle));
+        match self.inner.lock_tables() {
+            Ok(mut tables) => drop(tables.streams.remove(&stream_handle)),
+            Err(err) => report_error(&err),
         }
     }
 

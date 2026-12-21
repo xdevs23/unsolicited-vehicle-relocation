@@ -23,7 +23,7 @@ pub(crate) fn ptr_u64<T>(ptr: *const T) -> u64 {
     }
 }
 
-fn guest_addr_usize(addr: u64) -> usize {
+pub(crate) fn guest_addr_usize(addr: u64) -> usize {
     let Ok(raw) = usize::try_from(addr) else {
         panic!("guest address {addr:#x} does not fit in usize");
     };

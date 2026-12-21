@@ -2,6 +2,7 @@
 
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap};
+use std::num::NonZeroU64;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -11,7 +12,7 @@ use uvr_runtime_core::{
     ApiModule, ApiStatus, CallOutcome, ComCallOutcome, ComDispatcher, CreatedComObject, SymbolKey,
 };
 
-use crate::apu_mmap::{ApuBlock, ApuHeap, MappedApuRegion, ShapeRegionEntry};
+use crate::apu_mmap::{ApuBlock, ApuHeap, MappedApuRegion, PowerOfTwoAlignment, ShapeRegionEntry};
 use crate::error::{
     AudioError, HRESULT_E_INVALIDARG, HRESULT_E_NOTIMPL, HRESULT_S_OK, report_error,
 };
@@ -37,49 +38,36 @@ impl AcpHalState {
         if apu_addr == 0 || byte_len == 0 {
             return None;
         }
-        for heap in &self.heaps {
-            if let Some(va) = heap.apu_to_va(apu_addr)
-                && heap.region.contains_range(va, byte_len)
-            {
-                return Some(va);
-            }
-        }
-        for entry in self.shape_regions.values() {
-            if let Some(va) = entry.apu_to_va(apu_addr)
-                && entry.region.contains_range(va, byte_len)
-            {
-                return Some(va);
-            }
-        }
-        None
+        self.heaps
+            .iter()
+            .find_map(|h| {
+                let va = h.apu_to_va(apu_addr)?;
+                h.region.contains_range(va, byte_len).then_some(va)
+            })
+            .or_else(|| {
+                self.shape_regions.values().find_map(|e| {
+                    let va = e.apu_to_va(apu_addr)?;
+                    e.region.contains_range(va, byte_len).then_some(va)
+                })
+            })
     }
 
     fn va_to_apu(&self, va: u64) -> Option<u32> {
-        for heap in &self.heaps {
-            if let Some(apu) = heap.va_to_apu(va) {
-                return Some(apu);
-            }
-        }
-        for entry in self.shape_regions.values() {
-            if let Some(apu) = entry.va_to_apu(va) {
-                return Some(apu);
-            }
-        }
-        None
+        self.heaps
+            .iter()
+            .find_map(|h| h.va_to_apu(va))
+            .or_else(|| self.shape_regions.values().find_map(|e| e.va_to_apu(va)))
     }
 
     fn apu_to_va(&self, apu_addr: u32) -> Option<u64> {
-        for heap in &self.heaps {
-            if let Some(va) = heap.apu_to_va(apu_addr) {
-                return Some(va);
-            }
-        }
-        for entry in self.shape_regions.values() {
-            if let Some(va) = entry.apu_to_va(apu_addr) {
-                return Some(va);
-            }
-        }
-        None
+        self.heaps
+            .iter()
+            .find_map(|h| h.apu_to_va(apu_addr))
+            .or_else(|| {
+                self.shape_regions
+                    .values()
+                    .find_map(|e| e.apu_to_va(apu_addr))
+            })
     }
 }
 
@@ -225,6 +213,9 @@ impl AcpHalModule {
         let Some(total) = u64::from(cached).checked_add(u64::from(non_cached)) else {
             return call_error(&AudioError::Overflow);
         };
+        if total == 0 {
+            return call_error(&AudioError::InvalidArgument);
+        }
         let region = match MappedApuRegion::allocate(total) {
             Ok(region) => region,
             Err(err) => return call_error(&err),
@@ -262,18 +253,19 @@ impl AcpHalModule {
         {
             return call_error(&AudioError::from(err));
         }
-        let size = u64::from(size_u32);
-        if size == 0 {
+        let Some(size) = NonZeroU64::new(u64::from(size_u32)) else {
             return call_error(&AudioError::InvalidArgument);
-        }
-        let alignment = if align_u32 == 0 {
+        };
+        let alignment_raw = if align_u32 == 0 {
             DEFAULT_APU_ALIGNMENT
         } else {
             u64::from(align_u32)
         };
-        if !alignment.is_power_of_two() {
-            return call_error(&AudioError::InvalidAlignment { alignment });
-        }
+        let Some(alignment) = PowerOfTwoAlignment::new(alignment_raw) else {
+            return call_error(&AudioError::InvalidAlignment {
+                alignment: alignment_raw,
+            });
+        };
 
         let (va, phys_u32) = {
             let mut state = match self.inner.lock_state() {
@@ -327,11 +319,15 @@ impl AcpHalModule {
     }
 
     fn rollback_apu_alloc(&self, va: u64) {
-        if let Ok(mut state) = self.inner.lock_state()
-            && let Some(block) = state.allocations.remove(&va)
-            && let Some(heap) = state.heaps.get_mut(block.heap_index)
-        {
-            heap.release(block.raw_start, block.raw_size);
+        match self.inner.lock_state() {
+            Ok(mut state) => {
+                if let Some(block) = state.allocations.remove(&va)
+                    && let Some(heap) = state.heaps.get_mut(block.heap_index)
+                {
+                    heap.release(block.raw_start, block.raw_size);
+                }
+            }
+            Err(err) => report_error(&err),
         }
     }
 
@@ -440,14 +436,16 @@ impl ComDispatcher for AcpHalModule {
                 created_object: None,
             };
         }
-        crate::shape::dispatch_acphal_com(&self.inner, handle, slot, args)
+        crate::shape_cmd::dispatch_acphal_com(&self.inner, handle, slot, args)
     }
 
     fn release_com(&self, iface_id: u32, handle: u64) {
-        if iface_id == ComInterfaceId::AcpHal.as_u32()
-            && let Ok(mut state) = self.inner.lock_state()
-        {
-            state.hal_sessions.retain(|&id, _| id != handle);
+        if iface_id != ComInterfaceId::AcpHal.as_u32() {
+            return;
+        }
+        match self.inner.lock_state() {
+            Ok(mut state) => drop(state.hal_sessions.remove(&handle)),
+            Err(err) => report_error(&err),
         }
     }
 }

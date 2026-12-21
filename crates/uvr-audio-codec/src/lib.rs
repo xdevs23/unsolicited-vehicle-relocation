@@ -29,5 +29,6 @@ pub use pcm::{PcmSampleFormat, decode_pcm_to_f32, f32_to_i16_sample};
 pub use xma2::{
     XMA2_FRAME_END_SENTINEL, XMA2_FRAME_SAMPLES, XMA2_PACKET_BITS, XMA2_PACKET_BYTES,
     XMA2_PACKET_HEADER_BITS, XMA2_SUBFRAME_SAMPLES, XMA2_SUBFRAMES_PER_FRAME, Xma2FrameSpan,
-    Xma2PacketHeader, Xma2StreamDecoder, extract_xma2_frame, parse_xma2_packet_header,
+    Xma2PacketHeader, Xma2StreamDecoder, extract_xma2_frame, extract_xma2_frame_with_packets,
+    parse_xma2_packet_header,
 };

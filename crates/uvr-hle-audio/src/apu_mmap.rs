@@ -5,6 +5,7 @@ compile_error!("uvr-hle-audio requires x86_64 Linux");
 
 use std::ffi::c_void;
 use std::io;
+use std::num::NonZeroU64;
 use std::ptr;
 use std::sync::OnceLock;
 
@@ -159,10 +160,27 @@ pub(crate) struct FreeRange {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PowerOfTwoAlignment(u64);
+
+impl PowerOfTwoAlignment {
+    pub(crate) const fn new(value: u64) -> Option<Self> {
+        if value.is_power_of_two() {
+            Some(Self(value))
+        } else {
+            None
+        }
+    }
+
+    pub(crate) const fn mask(self) -> u64 {
+        self.0 - 1
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ApuBlock {
     pub(crate) heap_index: usize,
     pub(crate) raw_start: u64,
-    pub(crate) raw_size: u64,
+    pub(crate) raw_size: NonZeroU64,
 }
 
 pub(crate) struct ShapeRegionEntry {
@@ -227,8 +245,13 @@ impl ApuHeap {
         self.region.base().checked_add(offset)
     }
 
-    pub(crate) fn allocate(&mut self, size: u64, alignment: u64) -> Option<(u64, u32)> {
-        let mask = alignment - 1;
+    pub(crate) fn allocate(
+        &mut self,
+        size: NonZeroU64,
+        alignment: PowerOfTwoAlignment,
+    ) -> Option<(u64, u32)> {
+        let size = size.get();
+        let mask = alignment.mask();
         for idx in 0..self.free_ranges.len() {
             let range = self.free_ranges[idx];
             let aligned = range.start.checked_add(mask)? & !mask;
@@ -263,7 +286,8 @@ impl ApuHeap {
         None
     }
 
-    pub(crate) fn release(&mut self, start: u64, size: u64) {
+    pub(crate) fn release(&mut self, start: u64, size: NonZeroU64) {
+        let size = size.get();
         let insert_pos = self
             .free_ranges
             .partition_point(|range| range.start < start);
