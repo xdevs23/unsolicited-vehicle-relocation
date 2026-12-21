@@ -33,6 +33,14 @@ pub enum ArchCheckError {
         path: PathBuf,
         source: io::Error,
     },
+    ReadDirectory {
+        path: PathBuf,
+        source: io::Error,
+    },
+    ReadSource {
+        path: PathBuf,
+        source: io::Error,
+    },
     ParseManifest {
         path: PathBuf,
         source: toml::de::Error,
@@ -46,6 +54,9 @@ pub enum ArchCheckError {
     MissingManifestParent {
         path: PathBuf,
     },
+    NonUtf8Path {
+        path: PathBuf,
+    },
     MissingResolveGraph,
 }
 
@@ -55,6 +66,12 @@ impl fmt::Display for ArchCheckError {
             Self::InvalidArgs { reason } => write!(f, "invalid arguments: {reason}"),
             Self::ReadManifest { path, source } => {
                 write!(f, "failed to read manifest {}: {source}", path.display())
+            }
+            Self::ReadDirectory { path, source } => {
+                write!(f, "failed to read directory {}: {source}", path.display())
+            }
+            Self::ReadSource { path, source } => {
+                write!(f, "failed to read source file {}: {source}", path.display())
             }
             Self::ParseManifest { path, source } => {
                 write!(f, "failed to parse manifest {}: {source}", path.display())
@@ -72,6 +89,9 @@ impl fmt::Display for ArchCheckError {
                     path.display()
                 )
             }
+            Self::NonUtf8Path { path } => {
+                write!(f, "non-UTF-8 path encountered: {}", path.display())
+            }
             Self::MissingResolveGraph => {
                 f.write_str("cargo metadata output did not include a dependency resolve graph")
             }
@@ -83,11 +103,14 @@ impl Error for ArchCheckError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
             Self::InvalidArgs { reason } => Some(reason),
-            Self::ReadManifest { source, .. } => Some(source),
+            Self::ReadManifest { source, .. }
+            | Self::ReadDirectory { source, .. }
+            | Self::ReadSource { source, .. } => Some(source),
             Self::ParseManifest { source, .. } => Some(source),
             Self::LoadCargoMetadata { source } => Some(source),
             Self::MissingWorkspaceSection { .. }
             | Self::MissingManifestParent { .. }
+            | Self::NonUtf8Path { .. }
             | Self::MissingResolveGraph => None,
         }
     }

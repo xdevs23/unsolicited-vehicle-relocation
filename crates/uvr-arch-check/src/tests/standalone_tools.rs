@@ -10,7 +10,7 @@ use super::{TempWorkspace, standard_member_toml};
 
 fn workspace_with_excluded_tool() -> String {
     String::from(
-        "[workspace]\nresolver = \"2\"\nexclude = [\"tools/standalone-tool\", \"tools/no-manifest\"]\nmembers = [\"crates/alpha-core\"]\n\n[workspace.package]\nversion = \"0.1.0\"\nedition = \"2024\"\nlicense = \"MIT\"\n\n[workspace.dependencies]\n\n[workspace.lints.rust]\nunsafe_op_in_unsafe_fn = \"deny\"\nunused_results = \"deny\"\n\n[workspace.lints.clippy]\nall = { level = \"deny\", priority = -1 }\nunwrap_used = \"deny\"\n",
+        "[workspace]\nresolver = \"2\"\nexclude = [\"tools/standalone-tool\", \"tools/no-manifest\"]\nmembers = [\"crates/alpha-core\"]\n\n[workspace.package]\nversion = \"0.1.0\"\nedition = \"2024\"\nlicense = \"MIT\"\n\n[workspace.dependencies]\n\n[workspace.lints.rust]\nunsafe_op_in_unsafe_fn = \"deny\"\nunused_results = \"deny\"\n\n[workspace.lints.clippy]\nall = { level = \"deny\", priority = -1 }\nunwrap_used = \"deny\"\ndisallowed_types = \"deny\"\ndisallowed_methods = \"deny\"\n",
     )
 }
 
@@ -24,7 +24,7 @@ fn clean_excluded_standalone_tool_passes() {
     );
     ws.write_file(
         "tools/standalone-tool/Cargo.toml",
-        "[workspace]\n\n[package]\nname = \"standalone-tool\"\nversion = \"0.1.0\"\nedition = \"2024\"\nlicense = \"MIT\"\n\n[dependencies]\nserde = { version = \"=1.0.230\", features = [\"derive\"] }\nserde_json = \"=1.0.157\"\n\n[dev-dependencies]\nlocal-helper = { path = \"../local-helper\" }\n\n[lints.rust]\nunsafe_op_in_unsafe_fn = \"deny\"\nunused_results = { level = \"deny\", priority = 0 }\n\n[lints.clippy]\nall = { level = \"deny\", priority = -1 }\nunwrap_used = \"deny\"\n",
+        "[workspace]\n\n[package]\nname = \"standalone-tool\"\nversion = \"0.1.0\"\nedition = \"2024\"\nlicense = \"MIT\"\n\n[dependencies]\nserde = { version = \"=1.0.230\", features = [\"derive\"] }\nserde_json = \"=1.0.157\"\n\n[dev-dependencies]\nlocal-helper = { path = \"../local-helper\" }\n\n[lints.rust]\nunsafe_op_in_unsafe_fn = \"deny\"\nunused_results = { level = \"deny\", priority = 0 }\n\n[lints.clippy]\nall = { level = \"deny\", priority = -1 }\nunwrap_used = \"deny\"\ndisallowed_types = \"deny\"\ndisallowed_methods = \"deny\"\n",
     );
 
     let verdict = ws.check();
@@ -41,7 +41,7 @@ fn rejects_excluded_standalone_tool_with_non_exact_dependencies() {
     );
     ws.write_file(
         "tools/standalone-tool/Cargo.toml",
-        "[workspace]\n\n[package]\nname = \"standalone-tool\"\nversion = \"0.1.0\"\nedition = \"2024\"\nlicense = \"MIT\"\n\n[dependencies]\nserde = \"1.0\"\n\n[build-dependencies]\nbuild-git = { git = \"https://example.invalid/build.git\" }\n\n[dev-dependencies]\ndev-caret = { version = \"^2.0.0\" }\n\n[target.'cfg(unix)'.dependencies]\nunix-partial = \"=0.5\"\n\n[lints.rust]\nunsafe_op_in_unsafe_fn = \"deny\"\nunused_results = \"deny\"\n\n[lints.clippy]\nall = { level = \"deny\", priority = -1 }\nunwrap_used = \"deny\"\n",
+        "[workspace]\n\n[package]\nname = \"standalone-tool\"\nversion = \"0.1.0\"\nedition = \"2024\"\nlicense = \"MIT\"\n\n[dependencies]\nserde = \"1.0\"\n\n[build-dependencies]\nbuild-git = { git = \"https://example.invalid/build.git\" }\n\n[dev-dependencies]\ndev-caret = { version = \"^2.0.0\" }\n\n[target.'cfg(unix)'.dependencies]\nunix-partial = \"=0.5\"\n\n[lints.rust]\nunsafe_op_in_unsafe_fn = \"deny\"\nunused_results = \"deny\"\n\n[lints.clippy]\nall = { level = \"deny\", priority = -1 }\nunwrap_used = \"deny\"\ndisallowed_types = \"deny\"\ndisallowed_methods = \"deny\"\n",
     );
 
     let Ok(CheckVerdict::Violations(violations)) = ws.check() else {
@@ -96,7 +96,7 @@ fn rejects_excluded_standalone_tool_with_drifted_or_missing_lints() {
     );
     ws.write_file(
         "tools/standalone-tool/Cargo.toml",
-        "[workspace]\n\n[package]\nname = \"standalone-tool\"\nversion = \"0.1.0\"\nedition = \"2024\"\nlicense = \"MIT\"\n\n[dependencies]\nserde_json = \"=1.0.157\"\n\n[lints.rust]\nunsafe_op_in_unsafe_fn = \"warn\"\n\n[lints.clippy]\nall = { level = \"deny\", priority = -1 }\nunwrap_used = \"deny\"\nextra_silence = \"allow\"\n",
+        "[workspace]\n\n[package]\nname = \"standalone-tool\"\nversion = \"0.1.0\"\nedition = \"2024\"\nlicense = \"MIT\"\n\n[dependencies]\nserde_json = \"=1.0.157\"\n\n[lints.rust]\nunsafe_op_in_unsafe_fn = \"warn\"\n\n[lints.clippy]\nall = { level = \"deny\", priority = -1 }\nunwrap_used = \"deny\"\ndisallowed_types = \"deny\"\ndisallowed_methods = \"deny\"\nextra_silence = \"allow\"\n",
     );
 
     let Ok(CheckVerdict::Violations(violations)) = ws.check() else {

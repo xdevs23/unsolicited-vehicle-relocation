@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: MIT
 
 use std::fmt;
+use std::path::PathBuf;
 
 use uvr_registry_gen::{CrateLayer, CrateRole};
 
-use crate::manifest::NormalizedLintConfig;
+use crate::manifest::{LintLevel, NormalizedLintConfig};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum InheritedField {
@@ -112,6 +113,70 @@ pub enum UvrMetadataViolation {
     Invalid(toml::de::Error),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum SuppressionAttribute {
+    Allow,
+    Expect,
+}
+
+impl fmt::Display for SuppressionAttribute {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let label = match self {
+            Self::Allow => "allow",
+            Self::Expect => "expect",
+        };
+        f.write_str(label)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ForbiddenClippyLint {
+    DisallowedTypes,
+    DisallowedMethods,
+    DisallowedType,
+    DisallowedMethod,
+    ClippyAll,
+    ClippyStyle,
+    ClippyRestriction,
+    ClippyPedantic,
+    Warnings,
+    Deprecated,
+}
+
+impl fmt::Display for ForbiddenClippyLint {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let label = match self {
+            Self::DisallowedTypes => "clippy::disallowed_types",
+            Self::DisallowedMethods => "clippy::disallowed_methods",
+            Self::DisallowedType => "clippy::disallowed_type",
+            Self::DisallowedMethod => "clippy::disallowed_method",
+            Self::ClippyAll => "clippy::all",
+            Self::ClippyStyle => "clippy::style",
+            Self::ClippyRestriction => "clippy::restriction",
+            Self::ClippyPedantic => "clippy::pedantic",
+            Self::Warnings => "warnings",
+            Self::Deprecated => "deprecated",
+        };
+        f.write_str(label)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ClippyBanKind {
+    DisallowedType,
+    DisallowedMethod,
+}
+
+impl fmt::Display for ClippyBanKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let label = match self {
+            Self::DisallowedType => "disallowed-types",
+            Self::DisallowedMethod => "disallowed-methods",
+        };
+        f.write_str(label)
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum Violation {
     NonExactWorkspaceDependency {
@@ -182,169 +247,28 @@ pub enum Violation {
         test_support_crate: String,
         kind: NonDevDepKind,
     },
-}
-
-impl fmt::Display for VersionPinViolation {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::MissingVersion => f.write_str("must specify an exact `=` version requirement"),
-            Self::NonExactVersion { requirement } => write!(
-                f,
-                "uses non-exact version requirement \"{requirement}\"; use `=X.Y.Z`"
-            ),
-            Self::GitDependency => {
-                f.write_str("uses a git source instead of an exact `=` version requirement")
-            }
-        }
-    }
-}
-
-impl fmt::Display for UvrMetadataViolation {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Missing => f.write_str("is missing [package.metadata.uvr] (`role`, `layer`)"),
-            Self::Invalid(err) => write!(f, "has invalid [package.metadata.uvr]: {err}"),
-        }
-    }
-}
-
-impl Violation {
-    fn fmt_boundary(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::CoreDependsOnForbiddenRole {
-                core_crate,
-                forbidden_crate,
-                forbidden_role,
-                path,
-            } => write!(
-                f,
-                "core crate {core_crate} depends on {forbidden_role} crate {forbidden_crate} via {}",
-                path.join(" -> ")
-            ),
-            Self::ImplementationDependsOnForbiddenRole {
-                implementation_crate,
-                dependency_crate,
-                dependency_role,
-                path,
-            } => write!(
-                f,
-                "implementation crate {implementation_crate} must not depend on {dependency_role} crate {dependency_crate} via {}",
-                path.join(" -> ")
-            ),
-            Self::ImplementationRegistryLayerMismatch {
-                implementation_crate,
-                implementation_layer,
-                registry_crate,
-                registry_layer,
-            } => write!(
-                f,
-                "implementation crate {implementation_crate} (layer {implementation_layer}) is registered in registry crate {registry_crate} of mismatched layer {registry_layer}"
-            ),
-            Self::ImplementationRegistryCount {
-                implementation_crate,
-                layer,
-                matching_registries,
-            } => write!(
-                f,
-                "implementation crate {implementation_crate} (layer {layer}) must be a direct dependency of exactly one matching registry crate, found {} ({})",
-                matching_registries.len(),
-                if matching_registries.is_empty() {
-                    String::from("none")
-                } else {
-                    matching_registries.join(", ")
-                }
-            ),
-            Self::RegistryDependsOnForbiddenRole {
-                registry_crate,
-                dependency_crate,
-                dependency_role,
-                kind,
-            } => write!(
-                f,
-                "registry crate {registry_crate} must not depend on {dependency_role} crate {dependency_crate} under [{kind}]"
-            ),
-            Self::CompositionDependsOnImplementation {
-                composition_crate,
-                implementation_crate,
-                path,
-            } => write!(
-                f,
-                "composition crate {composition_crate} must not depend on implementation crate {implementation_crate} outside a registry via {}",
-                path.join(" -> ")
-            ),
-            Self::TestSupportInNonDevDependency {
-                crate_name,
-                test_support_crate,
-                kind,
-            } => write!(
-                f,
-                "crate {crate_name} lists test-support crate {test_support_crate} under [{kind}] (allowed only in [dev-dependencies])"
-            ),
-            Self::NonExactWorkspaceDependency { .. }
-            | Self::StandaloneToolNonExactDependency { .. }
-            | Self::StandaloneToolLintMismatch { .. }
-            | Self::NonWorkspaceMemberDependency { .. }
-            | Self::MissingWorkspaceInheritance { .. }
-            | Self::InvalidUvrMetadata { .. } => Ok(()),
-        }
-    }
-}
-
-impl fmt::Display for Violation {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::NonExactWorkspaceDependency { dependency, reason } => {
-                write!(f, "[workspace.dependencies] entry {dependency} {reason}")
-            }
-            Self::StandaloneToolNonExactDependency {
-                tool_name,
-                dependency,
-                section,
-                reason,
-            } => write!(
-                f,
-                "standalone tool {tool_name} entry {dependency} under {section} {reason}"
-            ),
-            Self::StandaloneToolLintMismatch {
-                tool_name,
-                group,
-                lint,
-                reason,
-            } => match reason {
-                LintMismatchKind::Missing { expected } => write!(
-                    f,
-                    "standalone tool {tool_name} is missing [lints.{group}].{lint} = {expected} from [workspace.lints.{group}]"
-                ),
-                LintMismatchKind::Unexpected { actual } => write!(
-                    f,
-                    "standalone tool {tool_name} defines unexpected [lints.{group}].{lint} = {actual} absent from [workspace.lints.{group}]"
-                ),
-                LintMismatchKind::Different { expected, actual } => write!(
-                    f,
-                    "standalone tool {tool_name} sets [lints.{group}].{lint} = {actual}, expected {expected} to match [workspace.lints.{group}]"
-                ),
-            },
-            Self::NonWorkspaceMemberDependency {
-                crate_name,
-                dependency,
-                section,
-            } => write!(
-                f,
-                "crate {crate_name} declares {dependency} under {section} without `workspace = true`"
-            ),
-            Self::MissingWorkspaceInheritance { crate_name, field } => {
-                write!(f, "crate {crate_name} must inherit {field}")
-            }
-            Self::InvalidUvrMetadata { crate_name, reason } => {
-                write!(f, "crate {crate_name} {reason}")
-            }
-            Self::CoreDependsOnForbiddenRole { .. }
-            | Self::ImplementationDependsOnForbiddenRole { .. }
-            | Self::ImplementationRegistryLayerMismatch { .. }
-            | Self::ImplementationRegistryCount { .. }
-            | Self::RegistryDependsOnForbiddenRole { .. }
-            | Self::CompositionDependsOnImplementation { .. }
-            | Self::TestSupportInNonDevDependency { .. } => self.fmt_boundary(f),
-        }
-    }
+    UnauthorizedClippyConfig {
+        path: PathBuf,
+    },
+    MissingRequiredClippyConfig {
+        path: PathBuf,
+    },
+    MissingMandatoryClippyBan {
+        path: PathBuf,
+        kind: ClippyBanKind,
+        item: String,
+    },
+    MissingOrWeakWorkspaceLockBanLint {
+        lint: String,
+        actual: Option<LintLevel>,
+    },
+    StaleLockMigrationAllowlistEntry {
+        path: PathBuf,
+    },
+    ForbiddenLockBanSuppression {
+        path: PathBuf,
+        line: usize,
+        attribute: SuppressionAttribute,
+        lint: ForbiddenClippyLint,
+    },
 }

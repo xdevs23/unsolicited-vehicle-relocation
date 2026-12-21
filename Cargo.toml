@@ -7,6 +7,7 @@ members = [
     "crates/controller-evdev",
     "crates/controller-hid-054c",
     "crates/controller-registry",
+    "crates/uvr-actor",
     "crates/uvr-arch-check",
     "crates/uvr-audio-codec",
     "crates/uvr-audio-pipewire",
@@ -73,6 +74,7 @@ serde_json = "=1.0.157"
 signal-hook = "=0.4.6"
 spirv = "=0.4.0"
 toml = "=1.2.3"
+uvr-actor = { path = "crates/uvr-actor" }
 uvr-audio-codec = { path = "crates/uvr-audio-codec" }
 uvr-audio-pipewire = { path = "crates/uvr-audio-pipewire" }
 uvr-bridge-abi = { path = "crates/uvr-bridge-abi" }
@@ -119,3 +121,5 @@ undocumented_unsafe_blocks = "deny"
 let_underscore_must_use = "deny"
 unwrap_used = "deny"
 expect_used = "deny"
+disallowed_types = "deny"
+disallowed_methods = "deny"

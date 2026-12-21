@@ -188,6 +188,7 @@ let
     fileset = lib.fileset.unions [
       ../Cargo.toml
       ../Cargo.lock
+      ../clippy.toml
       ../crates
       ../tools/uvr-mir-check/Cargo.toml
     ];
@@ -240,6 +241,11 @@ let
     meta.mainProgram = "uvr-mir-check";
   };
 
+  clippyConfigDir = lib.fileset.toSource {
+    root = ./..;
+    fileset = ../clippy.toml;
+  };
+
   mirCheckClippy =
     pkgs.runCommand "uvr-mir-check-clippy"
       {
@@ -250,6 +256,7 @@ let
           pkgs.stdenv.cc
         ];
         RUSTC_BOOTSTRAP = "1";
+        CLIPPY_CONF_DIR = "${clippyConfigDir}";
       }
       ''
         export CARGO_HOME="$TMPDIR/cargo-home"

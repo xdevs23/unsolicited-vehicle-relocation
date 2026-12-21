@@ -2,9 +2,12 @@
 
 mod boundaries;
 mod graph;
+pub mod lock_ban;
+mod lock_ban_scan;
 mod manifest_checks;
 mod standalone_tools;
 pub mod violations;
+mod violations_fmt;
 
 use std::path::PathBuf;
 
@@ -16,6 +19,7 @@ use boundaries::{
     check_registry_boundaries,
 };
 use graph::{build_workspace_graph, load_metadata};
+use lock_ban::check_lock_ban;
 use manifest_checks::check_workspace_dependencies;
 use standalone_tools::check_standalone_tools;
 pub use violations::Violation;
@@ -25,9 +29,10 @@ pub struct CheckConfig {
     pub manifest_path: Option<PathBuf>,
     pub offline: bool,
     pub locked: bool,
+    pub lock_migration_allowlist: &'static [&'static str],
 }
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub enum CheckVerdict {
     Pass,
     Violations(Vec<Violation>),
@@ -55,6 +60,13 @@ pub fn check_workspace(config: &CheckConfig) -> Result<CheckVerdict, ArchCheckEr
     check_implementation_boundaries(&graph, &mut violations);
     check_registry_boundaries(&graph, &mut violations);
     check_composition_and_test_support(&graph, &mut violations);
+    check_lock_ban(
+        workspace_root,
+        &workspace,
+        &metadata,
+        config.lock_migration_allowlist,
+        &mut violations,
+    )?;
 
     if violations.is_empty() {
         Ok(CheckVerdict::Pass)

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 
 mod boundaries;
+mod lock_ban;
 mod manifest;
 mod standalone_tools;
 
@@ -9,6 +10,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::error::ArchCheckError;
+use crate::rules::lock_ban::{MANDATORY_DISALLOWED_METHODS, MANDATORY_DISALLOWED_TYPES};
 use crate::rules::{CheckConfig, CheckVerdict, check_workspace};
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -36,7 +38,21 @@ impl TempWorkspace {
                 raw_root.display()
             );
         };
-        Self { root }
+        let ws = Self { root };
+        ws.write_file("clippy.toml", &standard_clippy_toml());
+        ws
+    }
+
+    pub(super) fn root(&self) -> &std::path::Path {
+        &self.root
+    }
+
+    pub(super) fn remove_file(&self, rel: &str) {
+        let path = self.root.join(rel);
+        let removed = fs::remove_file(&path);
+        let Ok(()) = removed else {
+            panic!("failed to remove {}: {removed:?}", path.display());
+        };
     }
 
     pub(super) fn write_file(&self, rel: &str, content: &str) {
@@ -66,10 +82,18 @@ impl TempWorkspace {
     }
 
     pub(super) fn check(&self) -> Result<CheckVerdict, ArchCheckError> {
+        self.check_with_allowlist(&[])
+    }
+
+    pub(super) fn check_with_allowlist(
+        &self,
+        lock_migration_allowlist: &'static [&'static str],
+    ) -> Result<CheckVerdict, ArchCheckError> {
         check_workspace(&CheckConfig {
             manifest_path: Some(self.manifest_path()),
             offline: true,
             locked: false,
+            lock_migration_allowlist,
         })
     }
 }
@@ -96,7 +120,24 @@ pub(super) fn standard_workspace_toml(members: &[&str], extra_deps: &str) -> Str
     }
     out.push_str("]\n\n[workspace.package]\nversion = \"0.1.0\"\nedition = \"2024\"\nlicense = \"MIT\"\n\n[workspace.dependencies]\n");
     out.push_str(extra_deps);
-    out.push_str("\n[workspace.lints.rust]\nunused_results = \"deny\"\n");
+    out.push_str("\n[workspace.lints.rust]\nunused_results = \"deny\"\n\n[workspace.lints.clippy]\ndisallowed_types = \"deny\"\ndisallowed_methods = \"deny\"\n");
+    out
+}
+
+pub(super) fn standard_clippy_toml() -> String {
+    let mut out = String::from("disallowed-types = [\n");
+    for item in MANDATORY_DISALLOWED_TYPES {
+        out.push_str("    \"");
+        out.push_str(item);
+        out.push_str("\",\n");
+    }
+    out.push_str("]\ndisallowed-methods = [\n");
+    for item in MANDATORY_DISALLOWED_METHODS {
+        out.push_str("    \"");
+        out.push_str(item);
+        out.push_str("\",\n");
+    }
+    out.push_str("]\n");
     out
 }
 

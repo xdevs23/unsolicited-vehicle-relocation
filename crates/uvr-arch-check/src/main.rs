@@ -13,6 +13,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use error::{ArchCheckError, ArgError};
+use rules::lock_ban::TEMPORARY_LOCK_MIGRATION_ALLOWLIST;
 use rules::{CheckConfig, CheckVerdict, check_workspace};
 
 fn parse_args<I>(args: I) -> Result<CheckConfig, ArchCheckError>
@@ -47,6 +48,7 @@ where
         manifest_path,
         offline,
         locked,
+        lock_migration_allowlist: TEMPORARY_LOCK_MIGRATION_ALLOWLIST,
     })
 }
 

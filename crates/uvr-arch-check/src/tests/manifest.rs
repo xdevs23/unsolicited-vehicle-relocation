@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use crate::error::{ArchCheckError, ArgError};
+use crate::rules::lock_ban::TEMPORARY_LOCK_MIGRATION_ALLOWLIST;
 use crate::rules::violations::{
     DependencySection, InheritedField, UvrMetadataViolation, VersionPinViolation, Violation,
 };
@@ -77,6 +78,9 @@ fn clean_workspace_passes() {
 
     let verdict = ws.check();
     assert!(matches!(verdict, Ok(CheckVerdict::Pass)), "{verdict:?}");
+    for allowlisted in TEMPORARY_LOCK_MIGRATION_ALLOWLIST {
+        ws.write_file(allowlisted, "disallowed-types = []\n");
+    }
     assert_eq!(
         run([
             OsString::from("--manifest-path"),
@@ -335,6 +339,7 @@ fn reports_could_not_tell_for_invalid_args_or_broken_workspace() {
             manifest_path: Some(missing.clone()),
             offline: true,
             locked: false,
+            lock_migration_allowlist: &[],
         }),
         Err(ArchCheckError::LoadCargoMetadata { .. })
     ));
