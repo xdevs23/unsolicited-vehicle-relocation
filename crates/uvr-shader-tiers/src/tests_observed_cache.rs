@@ -323,7 +323,7 @@ fn stage_artifact_round_trips_and_invalidates_on_target_compiler_or_corruption()
     );
     let key = artifact.key();
 
-    let saved = match persist_stage_artifact(&temp.path, &id, &artifact) {
+    let saved = match persist_stage_artifact(&temp.path, &id, &artifact, true) {
         Ok(bytes) => bytes,
         Err(err) => panic!("persist stage artifact failed: {err}"),
     };
@@ -433,7 +433,7 @@ fn storage_budget_prunes_unprotected_stages_first_and_queries_statvfs() {
             target_fp,
             stage_compiler_fingerprint(),
         );
-        assert!(persist_stage_artifact(&temp.path, &id, &art).is_ok());
+        assert!(persist_stage_artifact(&temp.path, &id, &art, true).is_ok());
         artifacts.push(art);
     }
 

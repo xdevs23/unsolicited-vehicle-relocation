@@ -311,33 +311,34 @@ fn cleanup_stale_temp_files(cache_dir: &Path) {
     }
 }
 
-pub(crate) fn write_file_atomic(target: &Path, data: &[u8]) -> io::Result<()> {
-    let Some(parent) = target.parent() else {
-        return Err(io::Error::new(
-            ErrorKind::InvalidInput,
-            "cache target has no parent directory",
-        ));
-    };
-    let Some(file_name) = target.file_name().and_then(|n| n.to_str()) else {
-        return Err(io::Error::new(
-            ErrorKind::InvalidInput,
-            "cache target has no valid file name",
-        ));
-    };
-    fs::create_dir_all(parent)?;
-    let pid = std::process::id();
-    let seq = TEMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp_path = parent.join(format!(".{file_name}.tmp.{pid}.{seq}"));
+pub(crate) fn sync_directory(dir: &Path) -> io::Result<()> {
+    File::open(dir)?.sync_all()
+}
 
-    let write_res = (|| -> io::Result<()> {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp_path)?;
-        file.write_all(data)?;
-        file.sync_all()?;
-        Ok(())
-    })();
+pub(crate) fn write_file_atomic_with_dir_sync(
+    target: &Path,
+    data: &[u8],
+    sync_parent_dir: bool,
+) -> io::Result<()> {
+    let parent = target
+        .parent()
+        .ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, "cache target has no parent"))?;
+    let file_name = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, "invalid cache file name"))?;
+    fs::create_dir_all(parent)?;
+    let seq = TEMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = parent.join(format!(".{file_name}.tmp.{}.{seq}", std::process::id()));
+
+    let write_res = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp_path)
+        .and_then(|mut file| {
+            file.write_all(data)?;
+            file.sync_all()
+        });
     if let Err(err) = write_res {
         remove_temp_file(&tmp_path);
         return Err(err);
@@ -346,9 +347,14 @@ pub(crate) fn write_file_atomic(target: &Path, data: &[u8]) -> io::Result<()> {
         remove_temp_file(&tmp_path);
         return Err(err);
     }
-    let dir = File::open(parent)?;
-    dir.sync_all()?;
+    if sync_parent_dir {
+        sync_directory(parent)?;
+    }
     Ok(())
+}
+
+pub(crate) fn write_file_atomic(target: &Path, data: &[u8]) -> io::Result<()> {
+    write_file_atomic_with_dir_sync(target, data, true)
 }
 
 #[must_use]

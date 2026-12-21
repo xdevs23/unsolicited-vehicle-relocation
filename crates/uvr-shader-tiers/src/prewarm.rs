@@ -34,13 +34,14 @@ pub(crate) struct PrewarmContext {
 }
 
 impl PrewarmContext {
-    fn builder(&self) -> PipelineBuilder<'_> {
+    fn builder(&self, persist_stage_artifacts: bool) -> PipelineBuilder<'_> {
         PipelineBuilder {
             device: self.device.as_ref(),
             tools: self.tools.as_ref(),
             target: &self.target,
             target_fingerprint: self.target_fingerprint,
             cache_dir: self.cache_dir.as_deref(),
+            persist_stage_artifacts,
             gpl_active: self.gpl_active,
             capture_tier2_template: self.enable_tier2,
             cache: &self.cache,
@@ -172,7 +173,7 @@ fn execute_observed_prewarm(
         loaded_stages.push((stage, stage_digest, artifact.raw_bytecode));
     }
 
-    let builder = ctx.builder();
+    let builder = ctx.builder(true);
     let built = match (kind, &entry.variant) {
         (PipelineCacheKind::Compute, None) => {
             let Some((stage, digest, bytes)) = loaded_stages
@@ -261,7 +262,7 @@ fn execute_compute_registration_warm(
         digest: stage_digest,
         bytes: bytecode,
     };
-    match ctx.builder().build_compute_pipeline(desc, stage_ref) {
+    match ctx.builder(true).build_compute_pipeline(desc, stage_ref) {
         Ok(pipeline) => ctx.insert_prewarmed(PipelineCacheKind::Compute, pipe_key, pipeline, false),
         Err(err) => {
             eprintln!(
@@ -340,21 +341,14 @@ pub(crate) fn schedule_pso_registration_hint(
             work: Box::new(move || {
                 let stage_refs: Vec<StageBytecodeRef<'_>> =
                     owned_stages.iter().map(StageBytecodeOwned::as_ref).collect();
-                match job_ctx.builder().warm_pipeline_stages(
+                if let Err(err) = job_ctx.builder(false).warm_pipeline_stages(
                     &stage_refs,
                     owned_desc.root_argument_layout.as_ref(),
                     owned_desc.blend.uses_dual_src_blend(),
                 ) {
-                    Ok(()) => {
-                        if job_ctx.cache.has_pending_stage_artifacts() {
-                            job_ctx.schedule_snapshot_if_needed("after graphics stage warm");
-                        }
-                    }
-                    Err(err) => {
-                        eprintln!(
-                            "uvr-shader-tiers: graphics stage registration warm skipped for {pso_digest}: {err}"
-                        );
-                    }
+                    eprintln!(
+                        "uvr-shader-tiers: graphics stage registration warm skipped for {pso_digest}: {err}"
+                    );
                 }
                 None
             }),

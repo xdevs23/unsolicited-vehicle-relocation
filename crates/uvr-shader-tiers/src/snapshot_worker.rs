@@ -25,7 +25,7 @@ use crate::observed_cache::{
 };
 use crate::stage_cache::{
     collect_protected_stage_hashes, enforce_storage_budget, merge_with_existing_stage_artifact,
-    persist_stage_artifact,
+    persist_stage_artifact, sync_stage_cache_dir,
 };
 use crate::worker::lower_current_thread_priority;
 
@@ -121,11 +121,23 @@ impl CacheSnapshotContext {
         }
         let identity = self.device.capabilities().pipeline_cache_id;
         let result = (|| -> Result<u64, GfxError> {
-            let mut saved_bytes = if vk_changed || winners_changed {
-                persist_disk_cache(&self.cache_dir, &identity, &vkcache_bytes, &winners)?
-            } else {
-                0
-            };
+            let mut saved_bytes = 0u64;
+            if !pending_stages.is_empty() {
+                for artifact in pending_stages.values() {
+                    let merged =
+                        merge_with_existing_stage_artifact(&self.cache_dir, &identity, artifact);
+                    let art_bytes =
+                        persist_stage_artifact(&self.cache_dir, &identity, &merged, false)?;
+                    saved_bytes = saved_bytes.saturating_add(art_bytes);
+                }
+                sync_stage_cache_dir(&self.cache_dir, &identity)?;
+                let protected = collect_protected_stage_hashes(&observed, self.target_fingerprint);
+                if let Err(err) = enforce_storage_budget(&self.cache_dir, &identity, &protected) {
+                    eprintln!(
+                        "uvr-shader-tiers: failed enforcing stage cache storage budget: {err}"
+                    );
+                }
+            }
             if observed_changed {
                 if observed.is_empty() {
                     let paths = cache_paths_for(&self.cache_dir, &identity);
@@ -144,19 +156,10 @@ impl CacheSnapshotContext {
                     saved_bytes = saved_bytes.saturating_add(obs_bytes);
                 }
             }
-            if !pending_stages.is_empty() {
-                for artifact in pending_stages.values() {
-                    let merged =
-                        merge_with_existing_stage_artifact(&self.cache_dir, &identity, artifact);
-                    let art_bytes = persist_stage_artifact(&self.cache_dir, &identity, &merged)?;
-                    saved_bytes = saved_bytes.saturating_add(art_bytes);
-                }
-                let protected = collect_protected_stage_hashes(&observed, self.target_fingerprint);
-                if let Err(err) = enforce_storage_budget(&self.cache_dir, &identity, &protected) {
-                    eprintln!(
-                        "uvr-shader-tiers: failed enforcing stage cache storage budget: {err}"
-                    );
-                }
+            if vk_changed || winners_changed {
+                let vk_bytes =
+                    persist_disk_cache(&self.cache_dir, &identity, &vkcache_bytes, &winners)?;
+                saved_bytes = saved_bytes.saturating_add(vk_bytes);
             }
             Ok(saved_bytes)
         })();

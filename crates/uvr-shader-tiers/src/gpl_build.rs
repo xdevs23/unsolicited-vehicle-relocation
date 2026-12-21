@@ -21,7 +21,7 @@ use crate::inline_samplers::assign_pipeline_inline_samplers;
 use crate::keys::{emitted_stage_cache_key, layout_cache_key, stage_cache_key};
 use crate::stage_cache::{
     PersistedCompiledVariant, StageArtifact, StageArtifactKey, load_stage_artifact,
-    stage_compiler_fingerprint,
+    stage_artifact_path, stage_compiler_fingerprint,
 };
 use crate::stage_slots::{
     CompiledStageList, apply_vertex_input_semantics, layout_uses_buffer_stride_table,
@@ -52,6 +52,7 @@ pub struct PipelineBuilder<'a> {
     pub target: &'a LoweringTarget,
     pub target_fingerprint: ContentDigest,
     pub cache_dir: Option<&'a Path>,
+    pub persist_stage_artifacts: bool,
     pub gpl_active: bool,
     pub capture_tier2_template: bool,
     pub cache: &'a CacheStore,
@@ -111,6 +112,45 @@ impl PipelineBuilder<'_> {
             .map_err(|err| map_actor_ask_error("cache", err))
     }
 
+    fn record_stage_if_persistent(
+        &self,
+        stage_ref: StageBytecodeRef<'_>,
+        emitted_key: ContentDigest,
+        entry: &CompiledStageEntry,
+        only_if_missing_on_disk: bool,
+    ) {
+        let (true, Some(cache_dir)) = (self.persist_stage_artifacts, self.cache_dir) else {
+            return;
+        };
+        let compiler_fingerprint = stage_compiler_fingerprint();
+        let key = StageArtifactKey {
+            stage_digest: stage_ref.digest,
+            target_fingerprint: self.target_fingerprint,
+            compiler_fingerprint,
+        };
+        if only_if_missing_on_disk
+            && stage_artifact_path(
+                cache_dir,
+                &self.device.capabilities().pipeline_cache_id,
+                key,
+            )
+            .exists()
+        {
+            return;
+        }
+        self.cache.record_stage_artifact(StageArtifact {
+            stage: stage_ref.stage,
+            stage_digest: stage_ref.digest,
+            target_fingerprint: self.target_fingerprint,
+            compiler_fingerprint,
+            raw_bytecode: stage_ref.bytes.to_vec(),
+            compiled_variants: vec![PersistedCompiledVariant {
+                emitted_key,
+                entry: entry.clone(),
+            }],
+        });
+    }
+
     fn try_cached_stages_without_lift(
         &self,
         stages: &[StageBytecodeRef<'_>],
@@ -151,6 +191,9 @@ impl PipelineBuilder<'_> {
             {
                 return Ok(None);
             }
+            if !disk_loaded[idx] {
+                self.record_stage_if_persistent(stage_ref, key, &entry, true);
+            }
             out.push((stage_ref.stage, key, entry));
         }
         Ok(Some(out))
@@ -173,6 +216,7 @@ impl PipelineBuilder<'_> {
             .get_compiled_stage(key)
             .map_err(|err| map_actor_ask_error("cache", err))?
         {
+            self.record_stage_if_persistent(req.stage_ref, key, &existing, true);
             return Ok((key, existing));
         }
         if !req.disk_already_loaded
@@ -192,19 +236,7 @@ impl PipelineBuilder<'_> {
             .cache
             .insert_compiled_stage(key, compiled)
             .map_err(|err| map_actor_ask_error("cache", err))?;
-        if self.cache_dir.is_some() {
-            self.cache.record_stage_artifact(StageArtifact {
-                stage: req.stage_ref.stage,
-                stage_digest: req.stage_ref.digest,
-                target_fingerprint: self.target_fingerprint,
-                compiler_fingerprint: stage_compiler_fingerprint(),
-                raw_bytecode: req.stage_ref.bytes.to_vec(),
-                compiled_variants: vec![PersistedCompiledVariant {
-                    emitted_key: key,
-                    entry: stored.clone(),
-                }],
-            });
-        }
+        self.record_stage_if_persistent(req.stage_ref, key, &stored, false);
         Ok((key, stored))
     }
 
@@ -322,6 +354,17 @@ impl PipelineBuilder<'_> {
             apply_vertex_input_semantics(desc, variant, &compiled_entries);
         let effective_desc = resolved_desc.as_ref().unwrap_or(desc);
         let effective_variant = resolved_variant.as_ref().unwrap_or(variant);
+        let metadata = PipelineMetadata {
+            descriptor_slot_count: slots.descriptor_slot_count,
+            sampler_slot_count: slots.sampler_slot_count,
+            table_slot_limits: slots.table_slot_limits,
+            sampler_table_slot_limits: slots.sampler_table_slot_limits,
+            inline_samplers,
+            uses_sampler_heap,
+            uses_global_va_table,
+            uses_buffer_stride_table,
+            compute_workgroup_size: None,
+        };
 
         if self.gpl_active && only_vs_fs {
             let (vs_digest, vs_stage) = compiled_entries
@@ -364,17 +407,7 @@ impl PipelineBuilder<'_> {
                 tier: PipelineTier::Tier1FastLinked,
                 driver_cache_hit: linked.driver_cache_hit,
                 tier2_template,
-                metadata: PipelineMetadata {
-                    descriptor_slot_count: slots.descriptor_slot_count,
-                    sampler_slot_count: slots.sampler_slot_count,
-                    table_slot_limits: slots.table_slot_limits,
-                    sampler_table_slot_limits: slots.sampler_table_slot_limits,
-                    inline_samplers,
-                    uses_sampler_heap,
-                    uses_global_va_table,
-                    uses_buffer_stride_table,
-                    compute_workgroup_size: None,
-                },
+                metadata,
             });
         }
 
@@ -393,17 +426,7 @@ impl PipelineBuilder<'_> {
             tier: PipelineTier::Tier1Monolithic,
             driver_cache_hit: created.driver_cache_hit,
             tier2_template: None,
-            metadata: PipelineMetadata {
-                descriptor_slot_count: slots.descriptor_slot_count,
-                sampler_slot_count: slots.sampler_slot_count,
-                table_slot_limits: slots.table_slot_limits,
-                sampler_table_slot_limits: slots.sampler_table_slot_limits,
-                inline_samplers,
-                uses_sampler_heap,
-                uses_global_va_table,
-                uses_buffer_stride_table,
-                compute_workgroup_size: None,
-            },
+            metadata,
         })
     }
 

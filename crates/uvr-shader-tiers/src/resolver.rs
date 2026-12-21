@@ -159,6 +159,7 @@ impl Tier1PipelineResolver {
             target: &self.target,
             target_fingerprint: self.target_fingerprint,
             cache_dir: self.cache_dir.as_deref(),
+            persist_stage_artifacts: true,
             gpl_active: self.gpl_active,
             capture_tier2_template: self.enable_tier2,
             cache: &self.cache,

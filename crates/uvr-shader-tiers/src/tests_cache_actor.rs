@@ -313,6 +313,7 @@ fn insert_failure_after_cache_stop_destroys_fresh_handles_without_leaks() {
             target: &target,
             target_fingerprint: ContentDigest::default(),
             cache_dir: None,
+            persist_stage_artifacts: false,
             gpl_active: true,
             capture_tier2_template: false,
             cache: &cache,

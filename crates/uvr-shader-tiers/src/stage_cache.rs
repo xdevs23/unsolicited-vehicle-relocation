@@ -12,8 +12,8 @@ use uvr_gfx_core::{ContentDigest, GfxError, PipelineCacheIdentity, ShaderStage};
 use crate::bin_io::{BinReader, BinWriter};
 use crate::compile::CompiledStageEntry;
 use crate::disk_cache::{
-    CacheDecodeFailure, cache_paths_for, cache_serialization_err, decode_envelope,
-    write_file_atomic,
+    CacheDecodeFailure, cache_paths_for, cache_serialization_err, decode_envelope, sync_directory,
+    write_file_atomic_with_dir_sync,
 };
 use crate::observed_cache::{ObservedPipelineMap, finish_envelope};
 use crate::stage_codec::{decode_compiled_stage, encode_compiled_stage};
@@ -199,10 +199,11 @@ pub fn persist_stage_artifact(
     cache_dir: &Path,
     identity: &PipelineCacheIdentity,
     artifact: &StageArtifact,
+    sync_parent_dir: bool,
 ) -> Result<u64, GfxError> {
     let path = stage_artifact_path(cache_dir, identity, artifact.key());
     let encoded = encode_stage_artifact(identity, artifact)?;
-    write_file_atomic(&path, &encoded).map_err(|err| {
+    write_file_atomic_with_dir_sync(&path, &encoded, sync_parent_dir).map_err(|err| {
         eprintln!(
             "uvr-shader-tiers: failed persisting stage artifact {}: {err}",
             path.display()
@@ -210,6 +211,20 @@ pub fn persist_stage_artifact(
         cache_serialization_err()
     })?;
     Ok(u64::try_from(encoded.len()).unwrap_or(u64::MAX))
+}
+
+pub fn sync_stage_cache_dir(
+    cache_dir: &Path,
+    identity: &PipelineCacheIdentity,
+) -> Result<(), GfxError> {
+    let paths = cache_paths_for(cache_dir, identity);
+    sync_directory(&paths.stages_dir).map_err(|err| {
+        eprintln!(
+            "uvr-shader-tiers: failed syncing stage cache dir {}: {err}",
+            paths.stages_dir.display()
+        );
+        cache_serialization_err()
+    })
 }
 
 fn optional_file_size(path: &Path) -> io::Result<u64> {
