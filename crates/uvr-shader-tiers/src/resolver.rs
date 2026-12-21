@@ -19,7 +19,9 @@ use crate::cache::{
     destroy_teardown_handles,
 };
 use crate::cache_actor::CacheStore;
-use crate::cache_types::{ObservedPipelineInput, map_actor_ask_error, map_actor_spawn_error};
+use crate::cache_types::{
+    ObservedPipelineInput, destroy_pipeline_handles, map_actor_ask_error, map_actor_spawn_error,
+};
 use crate::disk_cache::{StartupCacheData, digest_winners, load_startup_cache};
 use crate::gpl_build::{BuiltPipeline, PipelineBuilder};
 use crate::headroom::{HeadroomMonitor, read_cpu_ticks};
@@ -28,7 +30,7 @@ use crate::observed_cache::digest_observed_manifest;
 use crate::snapshot_worker::{
     CacheSnapshotContext, CacheSnapshotWorker, PersistedCacheState, SnapshotWorkerError,
 };
-use crate::worker::{Tier2Job, Tier2Worker, WorkerDrain};
+use crate::worker::{CompileWorkerPool, HeadroomRegime, Tier2Job, WorkerDrain};
 
 fn map_snapshot_error(err: SnapshotWorkerError) -> GfxError {
     match err {
@@ -44,8 +46,9 @@ pub struct Tier1PipelineResolver {
     target_fingerprint: ContentDigest,
     cache_dir: Option<PathBuf>,
     gpl_active: bool,
+    enable_tier2: bool,
     headroom: HeadroomMonitor,
-    worker: Option<Tier2Worker>,
+    worker: Option<CompileWorkerPool>,
     snapshot_worker: Option<CacheSnapshotWorker>,
     cache: CacheStore,
 }
@@ -81,8 +84,8 @@ impl Tier1PipelineResolver {
         .map_err(|err| map_actor_spawn_error("cache", &err))?;
         let worker = if config.enable_tier2 {
             Some(
-                Tier2Worker::spawn(Arc::clone(&device))
-                    .map_err(|err| map_actor_spawn_error("tier2 worker", &err))?,
+                CompileWorkerPool::spawn(Arc::clone(&device))
+                    .map_err(|err| map_actor_spawn_error("compile worker pool", &err))?,
             )
         } else {
             None
@@ -110,6 +113,7 @@ impl Tier1PipelineResolver {
             target_fingerprint,
             cache_dir: config.cache_dir.clone(),
             gpl_active,
+            enable_tier2: config.enable_tier2,
             headroom: HeadroomMonitor::new(),
             worker,
             snapshot_worker,
@@ -133,7 +137,7 @@ impl Tier1PipelineResolver {
             target_fingerprint: self.target_fingerprint,
             cache_dir: self.cache_dir.as_deref(),
             gpl_active: self.gpl_active,
-            capture_tier2_template: self.worker.is_some(),
+            capture_tier2_template: self.enable_tier2,
             cache: &self.cache,
         }
     }
@@ -141,8 +145,10 @@ impl Tier1PipelineResolver {
     fn enqueue_optional_job(&self, job: Option<Box<Tier2Job>>) {
         if let (Some(worker), Some(job)) = (&self.worker, job) {
             let key = job.key;
-            if let Err(err) = worker.enqueue(*job) {
-                eprintln!("uvr-shader-tiers: tier2 worker unavailable while queueing {key}: {err}");
+            if let Err(err) = worker.enqueue_tier2(*job) {
+                eprintln!(
+                    "uvr-shader-tiers: compile worker unavailable while queueing {key}: {err}"
+                );
                 if let Err(cache_err) = self.cache.mark_tier2_enqueue_failed(key) {
                     eprintln!(
                         "uvr-shader-tiers: failed marking tier2 enqueue failure for {key}: {cache_err}"
@@ -150,18 +156,6 @@ impl Tier1PipelineResolver {
                 }
             }
         }
-    }
-
-    fn destroy_pipeline_handles(&self, handles: &[PipelineHandle]) -> u64 {
-        let mut destroyed = 0u64;
-        for &handle in handles {
-            if let Err(err) = self.device.destroy_pipeline(handle) {
-                eprintln!("uvr-shader-tiers: failed destroying retired pipeline {handle}: {err}");
-            } else {
-                destroyed = destroyed.saturating_add(1);
-            }
-        }
-        destroyed
     }
 
     fn collect_completed_retirement_tickets(&self) -> Result<HashSet<SubmissionTicket>, GfxError> {
@@ -181,12 +175,13 @@ impl Tier1PipelineResolver {
     pub(crate) fn apply_frame_boundary(
         &self,
         latest_gpu_ticket: Option<SubmissionTicket>,
-        headroom_available: bool,
+        regime: HeadroomRegime,
     ) -> Result<FrameOptimizationReport, GfxError> {
+        let headroom_available = matches!(regime, HeadroomRegime::Open { .. });
         let drain = match &self.worker {
             Some(worker) => worker
-                .set_headroom_and_drain(headroom_available)
-                .map_err(|err| map_actor_ask_error("tier2 worker", err))?,
+                .set_regime_and_drain(regime)
+                .map_err(|err| map_actor_ask_error("compile worker pool", err))?,
             None => WorkerDrain::default(),
         };
         let completed_tickets = self.collect_completed_retirement_tickets()?;
@@ -194,13 +189,13 @@ impl Tier1PipelineResolver {
             .cache
             .finish_frame_boundary(completed_tickets, drain, latest_gpu_ticket)
             .map_err(|err| map_actor_ask_error("cache", err))?;
-        let retired_handles = self.destroy_pipeline_handles(&outcome.ready_retired);
-        let discarded_count = self.destroy_pipeline_handles(&outcome.discarded);
+        let retired = destroy_pipeline_handles(&outcome.ready_retired, self.device.as_ref());
+        let discarded = destroy_pipeline_handles(&outcome.discarded, self.device.as_ref());
         Ok(FrameOptimizationReport {
             headroom_available,
             queued_tier2_jobs: outcome.queued_tier2_jobs,
             completed_swaps: outcome.completed_swaps,
-            retired_handles: retired_handles.saturating_add(discarded_count),
+            retired_handles: retired.saturating_add(discarded),
         })
     }
 
@@ -365,13 +360,24 @@ impl PipelineResolver for Tier1PipelineResolver {
     ) -> Result<FrameOptimizationReport, GfxError> {
         let budget_snapshot = self.device.refresh_memory_budgets()?;
         let cpu_sample = read_cpu_ticks();
-        let headroom_available = self.headroom.evaluate_with_samples(
+        let decision = self.headroom.evaluate_decision_with_samples(
             sample,
             budget_snapshot.budgets.is_some(),
             budget_snapshot.pressure,
             cpu_sample,
         );
-        self.apply_frame_boundary(sample.latest_gpu_ticket, headroom_available)
+        let regime = if decision.headroom_available {
+            let max_workers = self
+                .worker
+                .as_ref()
+                .map_or(1, CompileWorkerPool::worker_count);
+            HeadroomRegime::Open {
+                concurrency: decision.idle_cores.clamp(1, max_workers),
+            }
+        } else {
+            HeadroomRegime::Tight
+        };
+        self.apply_frame_boundary(sample.latest_gpu_ticket, regime)
     }
 
     fn flush_and_persist_cache(&self) -> Result<u64, GfxError> {
@@ -457,7 +463,7 @@ impl Drop for Tier1PipelineResolver {
         let unapplied = self
             .worker
             .as_ref()
-            .map_or_else(Vec::new, Tier2Worker::shutdown_and_join);
+            .map_or_else(Vec::new, CompileWorkerPool::shutdown_and_join);
         if let Err(err) = self.device.wait_idle() {
             eprintln!("uvr-shader-tiers: failed waiting for device idle before teardown: {err}");
         }

@@ -21,6 +21,8 @@ mod stage_cache;
 mod stage_codec;
 mod stage_slots;
 mod worker;
+mod worker_exec;
+mod worker_types;
 
 #[cfg(test)]
 mod tests;
@@ -58,6 +60,8 @@ mod tests_snapshot_worker;
 mod tests_tier2;
 #[cfg(test)]
 mod tests_vertex_inputs;
+#[cfg(test)]
+mod tests_worker_pool;
 
 use std::sync::Arc;
 

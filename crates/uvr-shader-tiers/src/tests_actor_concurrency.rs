@@ -17,7 +17,7 @@ use crate::disk_cache::StartupCacheData;
 use crate::tests_cache_actor::empty_metadata;
 use crate::tests_fixtures::{SampleGraphicsInput, TempCacheDir, create_resolver_with};
 use crate::tests_mock::{MockDevice, MockLtoBehavior};
-use crate::worker::{Tier2Job, Tier2Worker};
+use crate::worker::{CompileWorkerPool, HeadroomRegime, Tier2Job};
 
 fn nz(v: u64) -> NonZeroU64 {
     let Some(nz) = NonZeroU64::new(v) else {
@@ -119,17 +119,21 @@ fn cancel_pending_and_wait_racing_flush_and_drain() {
             open: false,
         };
     });
-    let worker_a = match Tier2Worker::spawn(Arc::clone(&dev_a) as Arc<dyn GraphicsDevice>) {
+    let worker_a = match CompileWorkerPool::spawn(Arc::clone(&dev_a) as Arc<dyn GraphicsDevice>) {
         Ok(w) => Arc::new(w),
-        Err(err) => panic!("failed spawning tier2 worker A: {err}"),
+        Err(err) => panic!("failed spawning compile pool A: {err}"),
     };
     let job1 = sample_tier2_job(51, 10);
     let job2 = sample_tier2_job(52, 5);
     let key1 = job1.key;
     let key2 = job2.key;
-    assert_eq!(worker_a.enqueue(job1), Ok(()));
-    assert_eq!(worker_a.enqueue(job2), Ok(()));
-    assert!(worker_a.set_headroom_and_drain(true).is_ok());
+    assert_eq!(worker_a.enqueue_tier2(job1), Ok(()));
+    assert_eq!(worker_a.enqueue_tier2(job2), Ok(()));
+    assert!(
+        worker_a
+            .set_regime_and_drain(HeadroomRegime::Open { concurrency: 1 })
+            .is_ok()
+    );
     counters_a.wait_for_lto_count(1);
 
     let (f_tx, f_rx) = reply_channel();
@@ -191,13 +195,17 @@ fn cancel_pending_and_wait_racing_shutdown() {
             open: false,
         };
     });
-    let worker_b = match Tier2Worker::spawn(Arc::clone(&dev_b) as Arc<dyn GraphicsDevice>) {
+    let worker_b = match CompileWorkerPool::spawn(Arc::clone(&dev_b) as Arc<dyn GraphicsDevice>) {
         Ok(w) => Arc::new(w),
-        Err(err) => panic!("failed spawning tier2 worker B: {err}"),
+        Err(err) => panic!("failed spawning compile pool B: {err}"),
     };
-    assert_eq!(worker_b.enqueue(sample_tier2_job(53, 10)), Ok(()));
-    assert_eq!(worker_b.enqueue(sample_tier2_job(54, 5)), Ok(()));
-    assert!(worker_b.set_headroom_and_drain(true).is_ok());
+    assert_eq!(worker_b.enqueue_tier2(sample_tier2_job(53, 10)), Ok(()));
+    assert_eq!(worker_b.enqueue_tier2(sample_tier2_job(54, 5)), Ok(()));
+    assert!(
+        worker_b
+            .set_regime_and_drain(HeadroomRegime::Open { concurrency: 1 })
+            .is_ok()
+    );
     counters_b.wait_for_lto_count(1);
 
     let (cs_tx, cs_rx) = reply_channel();
@@ -242,12 +250,16 @@ fn cancel_pending_and_wait_racing_shutdown() {
 #[test]
 fn tier2_worker_drop_destroys_unapplied_and_dead_worker_resets_pending() {
     let (dev, counters) = MockDevice::new(true);
-    let worker = match Tier2Worker::spawn(Arc::clone(&dev) as Arc<dyn GraphicsDevice>) {
+    let worker = match CompileWorkerPool::spawn(Arc::clone(&dev) as Arc<dyn GraphicsDevice>) {
         Ok(w) => w,
-        Err(err) => panic!("failed spawning tier2 worker: {err}"),
+        Err(err) => panic!("failed spawning compile pool: {err}"),
     };
-    assert_eq!(worker.enqueue(sample_tier2_job(71, 8)), Ok(()));
-    assert!(worker.set_headroom_and_drain(true).is_ok());
+    assert_eq!(worker.enqueue_tier2(sample_tier2_job(71, 8)), Ok(()));
+    assert!(
+        worker
+            .set_regime_and_drain(HeadroomRegime::Open { concurrency: 1 })
+            .is_ok()
+    );
     counters.wait_for_lto_count(1);
     drop(worker);
     let snap = counters.snapshot();
@@ -256,13 +268,13 @@ fn tier2_worker_drop_destroys_unapplied_and_dead_worker_resets_pending() {
     assert!(snap.wait_idle_calls >= 1);
 
     let (stopped_dev, _) = MockDevice::new(true);
-    let stopped_worker = match Tier2Worker::spawn(stopped_dev as Arc<dyn GraphicsDevice>) {
+    let stopped_worker = match CompileWorkerPool::spawn(stopped_dev as Arc<dyn GraphicsDevice>) {
         Ok(w) => w,
-        Err(err) => panic!("failed spawning tier2 worker: {err}"),
+        Err(err) => panic!("failed spawning compile pool: {err}"),
     };
     assert!(stopped_worker.shutdown_and_join().is_empty());
     assert_eq!(
-        stopped_worker.enqueue(sample_tier2_job(73, 2)),
+        stopped_worker.enqueue_tier2(sample_tier2_job(73, 2)),
         Err(AskError::ActorStopped)
     );
 

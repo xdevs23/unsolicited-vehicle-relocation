@@ -8,12 +8,13 @@ use uvr_gfx_core::{
     QueueRole, SubmissionTicket, TimelinePoint,
 };
 
-use crate::headroom::{CpuTickSample, HeadroomTracker, evaluate_cpu_headroom};
+use crate::headroom::{CpuTickSample, HeadroomTracker, evaluate_cpu_idle_cores};
 use crate::tests_fixtures::{
     SampleGraphicsInput, create_resolver_with, create_tier1_resolver_with, tier2_test_config,
     wait_for_lto_count,
 };
 use crate::tests_mock::{MockCountersHandle, MockDevice, MockLtoBehavior, MockTicketMode};
+use crate::worker::HeadroomRegime;
 
 struct GateReleaseGuard {
     counters: MockCountersHandle,
@@ -95,6 +96,24 @@ fn tier2_disabled_performs_zero_promotions_and_preserves_tier1() {
     assert_eq!(c.lto_links, 0);
 }
 
+fn eval_headroom(
+    tracker: &mut HeadroomTracker,
+    duration_ns: Option<u64>,
+    target_ns: Option<u64>,
+    budgets: bool,
+    pressure: Option<MemoryPressure>,
+    cpu: Option<CpuTickSample>,
+) -> bool {
+    let sample = FramePaceSample {
+        frame_duration_ns: duration_ns.and_then(nz),
+        target_frame_ns: target_ns.and_then(nz),
+        latest_gpu_ticket: None,
+    };
+    tracker
+        .evaluate_decision_with_samples(sample, budgets, pressure, cpu)
+        .headroom_available
+}
+
 #[test]
 fn headroom_enforces_frame_baseline_memory_pressure_and_cpu_core_idle() {
     let t0 = CpuTickSample {
@@ -109,83 +128,77 @@ fn headroom_enforces_frame_baseline_memory_pressure_and_cpu_core_idle() {
         total: 200,
         idle: 75,
     };
-    assert!(!evaluate_cpu_headroom(None, Some(t0), 4, false));
-    assert!(!evaluate_cpu_headroom(Some(t0), Some(t0), 4, false));
-    assert!(evaluate_cpu_headroom(Some(t0), Some(t0), 4, true));
-    assert!(!evaluate_cpu_headroom(Some(t0), Some(busy), 4, true));
-    assert!(evaluate_cpu_headroom(
-        Some(t0),
-        Some(idle_one_core),
-        4,
-        false
-    ));
+    assert_eq!(evaluate_cpu_idle_cores(None, Some(t0), 4, 0), 0);
+    assert_eq!(evaluate_cpu_idle_cores(Some(t0), Some(t0), 4, 0), 0);
+    assert_eq!(evaluate_cpu_idle_cores(Some(t0), Some(t0), 4, 1), 1);
+    assert_eq!(evaluate_cpu_idle_cores(Some(t0), Some(busy), 4, 1), 0);
+    assert_eq!(
+        evaluate_cpu_idle_cores(Some(t0), Some(idle_one_core), 4, 0),
+        1
+    );
 
     let mut tracker = HeadroomTracker::new();
-    let sample_none = FramePaceSample {
-        frame_duration_ns: None,
-        target_frame_ns: nz(16_666_667),
-        latest_gpu_ticket: None,
-    };
-    assert!(!tracker.evaluate_with_samples(
-        sample_none,
-        false,
-        Some(MemoryPressure::Nominal),
-        Some(CpuTickSample { total: 0, idle: 0 }),
-    ));
+    let nom = Some(MemoryPressure::Nominal);
+    let zero_cpu = Some(CpuTickSample { total: 0, idle: 0 });
     let full_idle = Some(CpuTickSample {
         total: 1_000,
         idle: 1_000,
     });
-    let first_untargeted = FramePaceSample {
-        frame_duration_ns: nz(10_000_000),
-        target_frame_ns: None,
-        latest_gpu_ticket: None,
-    };
-    assert!(!tracker.evaluate_with_samples(
-        first_untargeted,
+    assert!(!eval_headroom(
+        &mut tracker,
+        None,
+        Some(16_666_667),
         false,
-        Some(MemoryPressure::Nominal),
-        full_idle,
+        nom,
+        zero_cpu
     ));
-    let second_untargeted = FramePaceSample {
-        frame_duration_ns: nz(9_000_000),
-        target_frame_ns: None,
-        latest_gpu_ticket: None,
-    };
-    assert!(tracker.evaluate_with_samples(
-        second_untargeted,
+    assert!(!eval_headroom(
+        &mut tracker,
+        Some(10_000_000),
+        None,
         false,
-        Some(MemoryPressure::Nominal),
-        full_idle,
+        nom,
+        full_idle
     ));
-    let spike_untargeted = FramePaceSample {
-        frame_duration_ns: nz(20_000_000),
-        target_frame_ns: None,
-        latest_gpu_ticket: None,
-    };
-    assert!(!tracker.evaluate_with_samples(
-        spike_untargeted,
+    assert!(eval_headroom(
+        &mut tracker,
+        Some(9_000_000),
+        None,
         false,
-        Some(MemoryPressure::Nominal),
-        full_idle,
+        nom,
+        full_idle
     ));
-    let targeted_fast = FramePaceSample {
-        frame_duration_ns: nz(4_000_000),
-        target_frame_ns: nz(16_666_667),
-        latest_gpu_ticket: None,
-    };
-    assert!(!tracker.evaluate_with_samples(targeted_fast, true, None, full_idle));
-    assert!(!tracker.evaluate_with_samples(
-        targeted_fast,
+    assert!(!eval_headroom(
+        &mut tracker,
+        Some(20_000_000),
+        None,
+        false,
+        nom,
+        full_idle
+    ));
+    assert!(!eval_headroom(
+        &mut tracker,
+        Some(4_000_000),
+        Some(16_666_667),
+        true,
+        None,
+        full_idle
+    ));
+    assert!(!eval_headroom(
+        &mut tracker,
+        Some(4_000_000),
+        Some(16_666_667),
         true,
         Some(MemoryPressure::Elevated),
         full_idle,
     ));
-    assert!(tracker.evaluate_with_samples(
-        targeted_fast,
+    assert!(eval_headroom(
+        &mut tracker,
+        Some(4_000_000),
+        Some(16_666_667),
         true,
-        Some(MemoryPressure::Nominal),
-        full_idle,
+        nom,
+        full_idle
     ));
 }
 
@@ -242,10 +255,11 @@ fn headroom_denial_blocks_dispatch_until_recovered() {
     assert_eq!(critical_mem.queued_tier2_jobs, 1);
     assert_eq!(counters.snapshot().lto_links, 0);
 
-    let recovered = match resolver.apply_frame_boundary(None, true) {
-        Ok(r) => r,
-        Err(err) => panic!("recovered frame boundary failed: {err}"),
-    };
+    let recovered =
+        match resolver.apply_frame_boundary(None, HeadroomRegime::Open { concurrency: 1 }) {
+            Ok(r) => r,
+            Err(err) => panic!("recovered frame boundary failed: {err}"),
+        };
     assert!(recovered.headroom_available);
     wait_for_lto_count(&counters, 1);
 }
@@ -291,7 +305,11 @@ fn hot_pipeline_swaps_and_retires_only_after_gpu_ticket_completes() {
     let a2 = touch_graphics(&resolver, &hot_a, 1);
     assert_eq!(a2.handle, a1.handle);
 
-    assert!(resolver.apply_frame_boundary(None, true).is_ok());
+    assert!(
+        resolver
+            .apply_frame_boundary(None, HeadroomRegime::Open { concurrency: 1 })
+            .is_ok()
+    );
     wait_for_lto_count(&counters, 1);
 
     let b2 = touch_graphics(&resolver, &hot_b, 2);
@@ -299,7 +317,9 @@ fn hot_pipeline_swaps_and_retires_only_after_gpu_ticket_completes() {
     wait_for_lto_count(&counters, 2);
 
     let swap_ticket = graphics_ticket(10);
-    let swap_report = match resolver.apply_frame_boundary(Some(swap_ticket), true) {
+    let swap_report = match resolver
+        .apply_frame_boundary(Some(swap_ticket), HeadroomRegime::Open { concurrency: 1 })
+    {
         Ok(r) => r,
         Err(err) => panic!("swap frame boundary failed: {err}"),
     };
@@ -312,7 +332,10 @@ fn hot_pipeline_swaps_and_retires_only_after_gpu_ticket_completes() {
     assert!(after_swap.cache_hit);
     assert_ne!(after_swap.handle, a1.handle);
 
-    let still_in_flight = match resolver.apply_frame_boundary(Some(graphics_ticket(11)), true) {
+    let still_in_flight = match resolver.apply_frame_boundary(
+        Some(graphics_ticket(11)),
+        HeadroomRegime::Open { concurrency: 1 },
+    ) {
         Ok(r) => r,
         Err(err) => panic!("in-flight boundary failed: {err}"),
     };
@@ -324,7 +347,10 @@ fn hot_pipeline_swaps_and_retires_only_after_gpu_ticket_completes() {
             completed.extend([swap_ticket]);
         }
     });
-    let retired_report = match resolver.apply_frame_boundary(Some(graphics_ticket(12)), true) {
+    let retired_report = match resolver.apply_frame_boundary(
+        Some(graphics_ticket(12)),
+        HeadroomRegime::Open { concurrency: 1 },
+    ) {
         Ok(r) => r,
         Err(err) => panic!("retired boundary failed: {err}"),
     };

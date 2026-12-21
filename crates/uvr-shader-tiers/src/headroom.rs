@@ -13,6 +13,12 @@ pub struct CpuTickSample {
     pub idle: u64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HeadroomDecision {
+    pub headroom_available: bool,
+    pub idle_cores: usize,
+}
+
 #[must_use]
 pub fn read_cpu_ticks() -> Option<CpuTickSample> {
     let stats = procfs::KernelStats::current().ok()?;
@@ -33,21 +39,25 @@ pub fn read_cpu_ticks() -> Option<CpuTickSample> {
 }
 
 #[must_use]
-pub fn evaluate_cpu_headroom(
+pub fn evaluate_cpu_idle_cores(
     prev: Option<CpuTickSample>,
     curr: Option<CpuTickSample>,
     cores: u64,
-    last_cpu_has_headroom: bool,
-) -> bool {
+    last_idle_cores: usize,
+) -> usize {
     let (Some(prev), Some(curr)) = (prev, curr) else {
-        return false;
+        return 0;
     };
     let total_delta = curr.total.saturating_sub(prev.total);
     if total_delta == 0 {
-        return last_cpu_has_headroom;
+        return last_idle_cores;
     }
     let idle_delta = curr.idle.saturating_sub(prev.idle);
-    idle_delta.saturating_mul(cores) >= total_delta
+    let idle_cores_u64 = idle_delta
+        .saturating_mul(cores)
+        .checked_div(total_delta)
+        .unwrap_or(0);
+    usize::try_from(idle_cores_u64).unwrap_or(usize::MAX)
 }
 
 #[must_use]
@@ -75,7 +85,7 @@ pub fn evaluate_headroom_decision(
 #[derive(Debug, Clone, Copy)]
 pub struct HeadroomTracker {
     prev_cpu: Option<CpuTickSample>,
-    last_cpu_has_headroom: bool,
+    last_idle_cores: usize,
     cores: u64,
     frame_baseline_ns: Option<u64>,
 }
@@ -86,37 +96,37 @@ impl HeadroomTracker {
         let cores = thread::available_parallelism().map_or(1, NonZeroUsize::get);
         Self {
             prev_cpu: None,
-            last_cpu_has_headroom: false,
+            last_idle_cores: 0,
             cores: u64::try_from(cores).unwrap_or(u64::MAX),
             frame_baseline_ns: None,
         }
     }
 
-    fn update_cpu_headroom(&mut self, curr: Option<CpuTickSample>) -> bool {
-        let has_idle =
-            evaluate_cpu_headroom(self.prev_cpu, curr, self.cores, self.last_cpu_has_headroom);
+    fn update_cpu_idle_cores(&mut self, curr: Option<CpuTickSample>) -> usize {
+        let idle_cores =
+            evaluate_cpu_idle_cores(self.prev_cpu, curr, self.cores, self.last_idle_cores);
         if let Some(sample) = curr {
             let total_advanced = self
                 .prev_cpu
                 .is_some_and(|prev| sample.total.saturating_sub(prev.total) > 0);
             if total_advanced {
-                self.last_cpu_has_headroom = has_idle;
+                self.last_idle_cores = idle_cores;
                 self.prev_cpu = Some(sample);
             } else if self.prev_cpu.is_none() {
                 self.prev_cpu = Some(sample);
             }
         }
-        has_idle
+        idle_cores
     }
 
     #[must_use]
-    pub fn evaluate_with_samples(
+    pub fn evaluate_decision_with_samples(
         &mut self,
         sample: FramePaceSample,
         budgets_reported: bool,
         pressure: Option<MemoryPressure>,
         cpu_sample: Option<CpuTickSample>,
-    ) -> bool {
+    ) -> HeadroomDecision {
         let prior_baseline_ns = self.frame_baseline_ns;
         if let Some(frame_ns) = sample.frame_duration_ns {
             let duration = frame_ns.get();
@@ -125,14 +135,22 @@ impl HeadroomTracker {
                 Some(prev) => prev.midpoint(duration),
             });
         }
-        let cpu_has_idle = self.update_cpu_headroom(cpu_sample);
-        evaluate_headroom_decision(
+        let idle_cores = self.update_cpu_idle_cores(cpu_sample);
+        let headroom_available = evaluate_headroom_decision(
             sample,
             prior_baseline_ns,
             budgets_reported,
             pressure,
-            cpu_has_idle,
-        )
+            idle_cores >= 1,
+        );
+        HeadroomDecision {
+            headroom_available,
+            idle_cores: if headroom_available {
+                idle_cores.max(1)
+            } else {
+                0
+            },
+        }
     }
 }
 
@@ -149,18 +167,18 @@ impl HeadroomMonitor {
     }
 
     #[must_use]
-    pub fn evaluate_with_samples(
+    pub fn evaluate_decision_with_samples(
         &self,
         sample: FramePaceSample,
         budgets_reported: bool,
         pressure: Option<MemoryPressure>,
         cpu_sample: Option<CpuTickSample>,
-    ) -> bool {
+    ) -> HeadroomDecision {
         self.state.modify(|current| {
             let mut next = *current;
-            let allowed =
-                next.evaluate_with_samples(sample, budgets_reported, pressure, cpu_sample);
-            (next, allowed)
+            let decision =
+                next.evaluate_decision_with_samples(sample, budgets_reported, pressure, cpu_sample);
+            (next, decision)
         })
     }
 }

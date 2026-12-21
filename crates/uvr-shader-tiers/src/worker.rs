@@ -1,65 +1,35 @@
 // SPDX-License-Identifier: MIT
 
+use std::collections::{BTreeMap, VecDeque};
 use std::mem;
-use std::panic::{self, AssertUnwindSafe};
+use std::num::NonZeroUsize;
 use std::sync::Arc;
-use std::time::Instant;
 
 use uvr_actor::{
     Actor, ActorHandle, AskError, Flow, Intake, ReplySender, SpawnError, WeakActorHandle,
     spawn_with_weak,
 };
-use uvr_gfx_core::{
-    CompiledShaderStage, ContentDigest, DrawVariantKey, GfxError, GraphicsDevice, PipelineHandle,
-    PipelineLayoutHandle, PipelineLibraryHandle, PipelineLinkMode, PipelineStateDescriptor,
+use uvr_gfx_core::{ContentDigest, GraphicsDevice};
+
+use crate::cache_types::{PipelineCacheKind, send_error_to_ask_error};
+use crate::worker_exec::{CompileWorkerActor, run_tier2_work};
+pub(crate) use crate::worker_types::lower_current_thread_priority;
+pub use crate::worker_types::{
+    CompileJob, CompileKey, CompilePriority, CompletedTier2, HeadroomRegime, Tier2Job, WorkerDrain,
+    derive_pool_worker_count,
 };
 
-use crate::cache_types::send_error_to_ask_error;
-use crate::disk_cache::Tier2Strategy;
-
-const LOWEST_LINUX_NICE: i32 = 19;
-
-pub(crate) fn lower_current_thread_priority(worker_name: &str) {
-    let tid = rustix::thread::gettid();
-    if let Err(err) = rustix::process::setpriority_process(Some(tid), LOWEST_LINUX_NICE) {
-        eprintln!("uvr-shader-tiers: failed lowering {worker_name} scheduling priority: {err}");
-    }
-}
-
-pub struct Tier2Job {
-    pub key: ContentDigest,
-    pub layout: PipelineLayoutHandle,
-    pub gpl_libraries: Option<[PipelineLibraryHandle; 4]>,
-    pub desc: PipelineStateDescriptor,
-    pub variant: DrawVariantKey,
-    pub compiled_stages: Vec<CompiledShaderStage>,
-    pub touch_count: u64,
-}
-
-pub struct CompletedTier2 {
-    pub key: ContentDigest,
-    pub handle: PipelineHandle,
-    pub build_us: u64,
-    pub strategy: Tier2Strategy,
-}
-
-#[derive(Default)]
-pub struct WorkerDrain {
-    pub completed: Vec<CompletedTier2>,
-    pub failed: Vec<ContentDigest>,
-    pub cancelled: Vec<ContentDigest>,
-}
-
-enum JobOutcome {
-    Built(CompletedTier2),
-    Failed(GfxError),
+pub(crate) enum JobOutcome {
+    Tier2Built(CompletedTier2),
+    Tier2Failed(ContentDigest),
+    TaskDone,
     Panicked,
 }
 
-enum Tier2Message {
-    Enqueue(Box<Tier2Job>),
-    SetHeadroomAndDrain {
-        headroom_open: bool,
+pub(crate) enum CoordMessage {
+    Enqueue(Box<CompileJob>),
+    SetRegimeAndDrain {
+        regime: HeadroomRegime,
         reply: ReplySender<WorkerDrain>,
     },
     FlushAndDrain {
@@ -69,7 +39,9 @@ enum Tier2Message {
         reply: ReplySender<WorkerDrain>,
     },
     JobFinished {
-        key: ContentDigest,
+        worker_idx: usize,
+        key: CompileKey,
+        tier2_key: Option<ContentDigest>,
         outcome: JobOutcome,
     },
     Shutdown {
@@ -77,157 +49,33 @@ enum Tier2Message {
     },
 }
 
-struct Tier2BuildMsg {
-    job: Box<Tier2Job>,
-    weak_coord: WeakActorHandle<Tier2Message>,
+pub(crate) struct WorkerBuildMsg {
+    pub(crate) worker_idx: usize,
+    pub(crate) job: Box<CompileJob>,
+    pub(crate) weak_coord: WeakActorHandle<CoordMessage>,
 }
 
-struct JobCompletionGuard {
-    weak_coord: WeakActorHandle<Tier2Message>,
-    key: ContentDigest,
-    disarmed: bool,
+struct InFlightEntry {
+    has_tier2: bool,
 }
 
-impl Drop for JobCompletionGuard {
-    fn drop(&mut self) {
-        if self.disarmed {
-            return;
-        }
-        if let Err(err) = self.weak_coord.tell(Tier2Message::JobFinished {
-            key: self.key,
-            outcome: JobOutcome::Panicked,
-        }) {
-            eprintln!(
-                "uvr-shader-tiers: failed reporting panicked tier2 job {}: {err}",
-                self.key
-            );
-        }
-    }
-}
-
-fn pop_highest_priority(pending: &mut Vec<Tier2Job>) -> Option<Tier2Job> {
-    let mut best_idx: Option<usize> = None;
-    for (idx, job) in pending.iter().enumerate() {
-        let is_better = match best_idx {
-            None => true,
-            Some(best) => {
-                let current_best = &pending[best];
-                job.touch_count > current_best.touch_count
-                    || (job.touch_count == current_best.touch_count && job.key < current_best.key)
-            }
-        };
-        if is_better {
-            best_idx = Some(idx);
-        }
-    }
-    best_idx.map(|idx| pending.swap_remove(idx))
-}
-
-fn build_tier2_pipeline(
-    device: &dyn GraphicsDevice,
-    job: &Tier2Job,
-) -> Result<(PipelineHandle, Tier2Strategy), GfxError> {
-    if let Some(libs) = job.gpl_libraries {
-        match device.link_graphics_pipeline(&libs, job.layout, PipelineLinkMode::LinkTimeOptimized)
-        {
-            Ok(created) => return Ok((created.handle, Tier2Strategy::LinkTimeOptimized)),
-            Err(err) => {
-                eprintln!(
-                    "uvr-shader-tiers: LTO link failed for {}, trying monolithic fallback: {err}",
-                    job.key
-                );
-            }
-        }
-    }
-    let created = device.create_monolithic_graphics_pipeline(
-        &job.desc,
-        &job.variant,
-        &job.compiled_stages,
-        job.layout,
-    )?;
-    Ok((created.handle, Tier2Strategy::Monolithic))
-}
-
-fn run_tier2_job(
-    device: &Arc<dyn GraphicsDevice>,
-    weak_coord: &WeakActorHandle<Tier2Message>,
-    job: &Tier2Job,
-) {
-    let mut guard = JobCompletionGuard {
-        weak_coord: weak_coord.clone(),
-        key: job.key,
-        disarmed: false,
-    };
-    let started = Instant::now();
-    let outcome = match panic::catch_unwind(AssertUnwindSafe(|| {
-        build_tier2_pipeline(device.as_ref(), job)
-    })) {
-        Ok(Ok((handle, strategy))) => {
-            let build_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
-            JobOutcome::Built(CompletedTier2 {
-                key: job.key,
-                handle,
-                build_us,
-                strategy,
-            })
-        }
-        Ok(Err(err)) => JobOutcome::Failed(err),
-        Err(_) => {
-            eprintln!(
-                "uvr-shader-tiers: tier2 optimization panicked for {}",
-                job.key
-            );
-            JobOutcome::Panicked
-        }
-    };
-    guard.disarmed = true;
-    drop(guard);
-
-    if let Err(send_err) = weak_coord.tell(Tier2Message::JobFinished {
-        key: job.key,
-        outcome,
-    }) && let Tier2Message::JobFinished {
-        outcome: JobOutcome::Built(completed),
-        ..
-    } = send_err.into_inner()
-        && let Err(err) = device.destroy_pipeline(completed.handle)
-    {
-        eprintln!(
-            "uvr-shader-tiers: failed destroying orphaned tier2 pipeline {}: {err}",
-            completed.handle
-        );
-    }
-}
-
-struct Tier2BuildActor {
+struct CompileCoordinatorActor {
     device: Arc<dyn GraphicsDevice>,
-}
-
-impl Actor for Tier2BuildActor {
-    type Message = Tier2BuildMsg;
-
-    fn handle(&mut self, message: Self::Message) -> Flow {
-        run_tier2_job(&self.device, &message.weak_coord, &message.job);
-        Flow::Continue
-    }
-}
-
-struct Tier2CoordinatorActor {
-    device: Arc<dyn GraphicsDevice>,
-    builder: ActorHandle<Tier2BuildMsg>,
-    weak_self: WeakActorHandle<Tier2Message>,
-    pending: Vec<Tier2Job>,
-    in_flight: usize,
+    workers: Vec<ActorHandle<WorkerBuildMsg>>,
+    idle_workers: VecDeque<usize>,
+    weak_self: WeakActorHandle<CoordMessage>,
+    pending: BTreeMap<CompileKey, CompileJob>,
+    in_flight: BTreeMap<CompileKey, InFlightEntry>,
     ready_swaps: Vec<CompletedTier2>,
     failed_keys: Vec<ContentDigest>,
-    headroom_open: bool,
+    regime: HeadroomRegime,
     flush_waiters: Vec<ReplySender<WorkerDrain>>,
     cancel_waiters: Vec<(Vec<ContentDigest>, ReplySender<WorkerDrain>)>,
     shutting_down: bool,
     shutdown_waiters: Vec<ReplySender<Vec<CompletedTier2>>>,
 }
 
-impl Tier2CoordinatorActor {
+impl CompileCoordinatorActor {
     fn take_drain(&mut self) -> WorkerDrain {
         WorkerDrain {
             completed: mem::take(&mut self.ready_swaps),
@@ -236,32 +84,121 @@ impl Tier2CoordinatorActor {
         }
     }
 
-    fn maybe_dispatch_next(&mut self) {
-        while self.in_flight == 0
-            && !self.shutting_down
-            && self.cancel_waiters.is_empty()
-            && (self.headroom_open || !self.flush_waiters.is_empty())
+    fn enqueue_job(&mut self, job: CompileJob) {
+        if self.shutting_down {
+            if let Some(t2_key) = job.tier2_key {
+                self.failed_keys.push(t2_key);
+            }
+            return;
+        }
+        if let Some(existing) = self.pending.get_mut(&job.key) {
+            if job.tier2_key.is_some() && existing.tier2_key.is_none() {
+                *existing = job;
+            } else if existing.tier2_key.is_some() && job.tier2_key.is_none() {
+                return;
+            } else {
+                if job.priority > existing.priority {
+                    existing.priority = job.priority;
+                }
+                existing.secondary_rank = existing.secondary_rank.max(job.secondary_rank);
+                existing.tertiary_rank = existing.tertiary_rank.max(job.tertiary_rank);
+            }
+            return;
+        }
+        if let Some(active) = self.in_flight.get(&job.key)
+            && (job.tier2_key.is_none() || active.has_tier2)
         {
-            let Some(job) = pop_highest_priority(&mut self.pending) else {
+            return;
+        }
+        self.pending.extend([(job.key, job)]);
+    }
+
+    fn pop_next_eligible(&mut self) -> Option<CompileJob> {
+        let active = self.in_flight.len();
+        let flushing = !self.flush_waiters.is_empty();
+        let worker_count = self.workers.len();
+        for priority in CompilePriority::DISPATCH_ORDER {
+            let limit = priority.concurrency_limit(self.regime, worker_count, flushing);
+            if active >= limit {
+                continue;
+            }
+            let mut best: Option<(CompileKey, u64, u64)> = None;
+            for (&key, job) in &self.pending {
+                if job.priority != priority || self.in_flight.contains_key(&key) {
+                    continue;
+                }
+                let is_better = match best {
+                    None => true,
+                    Some((best_key, best_sec, best_ter)) => {
+                        (job.secondary_rank, job.tertiary_rank) > (best_sec, best_ter)
+                            || ((job.secondary_rank, job.tertiary_rank) == (best_sec, best_ter)
+                                && key < best_key)
+                    }
+                };
+                if is_better {
+                    best = Some((key, job.secondary_rank, job.tertiary_rank));
+                }
+            }
+            if let Some((best_key, _, _)) = best {
+                return self.pending.remove(&best_key);
+            }
+        }
+        None
+    }
+
+    fn maybe_dispatch_next(&mut self) {
+        while !self.idle_workers.is_empty() && !self.shutting_down && self.cancel_waiters.is_empty()
+        {
+            let Some(job) = self.pop_next_eligible() else {
                 break;
             };
-            let job_key = job.key;
-            self.in_flight = self.in_flight.saturating_add(1);
-            if let Err(err) = self.builder.tell(Tier2BuildMsg {
+            let Some(worker_idx) = self.idle_workers.pop_front() else {
+                self.pending.extend([(job.key, job)]);
+                break;
+            };
+            let key = job.key;
+            let tier2_key = job.tier2_key;
+            self.in_flight.extend([(
+                key,
+                InFlightEntry {
+                    has_tier2: tier2_key.is_some(),
+                },
+            )]);
+            if let Err(err) = self.workers[worker_idx].tell(WorkerBuildMsg {
+                worker_idx,
                 job: Box::new(job),
                 weak_coord: self.weak_self.clone(),
             }) {
                 eprintln!(
-                    "uvr-shader-tiers: failed dispatching tier2 job {job_key} to build actor: {err}"
+                    "uvr-shader-tiers: failed dispatching compile job {} to worker {worker_idx}: {err}",
+                    key.1
                 );
-                self.in_flight = self.in_flight.saturating_sub(1);
-                self.failed_keys.push(job_key);
+                if self.in_flight.remove(&key).is_none() {
+                    eprintln!(
+                        "uvr-shader-tiers: compile job {} missing on dispatch error",
+                        key.1
+                    );
+                }
+                self.idle_workers.push_back(worker_idx);
+                if let Some(t2_key) = tier2_key {
+                    self.failed_keys.push(t2_key);
+                }
             }
         }
     }
 
+    fn drain_pending_tier2_keys(&mut self) -> Vec<ContentDigest> {
+        let keys: Vec<ContentDigest> = self
+            .pending
+            .values()
+            .filter_map(|job| job.tier2_key)
+            .collect();
+        self.pending.clear();
+        keys
+    }
+
     fn resolve_waiters(&mut self) -> Flow {
-        if self.shutting_down && self.in_flight == 0 {
+        if self.shutting_down && self.in_flight.is_empty() {
             for (cancelled, reply) in self.cancel_waiters.drain(..) {
                 reply.send(WorkerDrain {
                     completed: Vec::new(),
@@ -279,9 +216,8 @@ impl Tier2CoordinatorActor {
             return Flow::Stop;
         }
 
-        if self.in_flight == 0 && !self.cancel_waiters.is_empty() {
-            let mut extra_cancelled: Vec<ContentDigest> =
-                self.pending.drain(..).map(|job| job.key).collect();
+        if self.in_flight.is_empty() && !self.cancel_waiters.is_empty() {
+            let mut extra_cancelled = self.drain_pending_tier2_keys();
             let waiters = mem::take(&mut self.cancel_waiters);
             let mut first_drain = Some(self.take_drain());
             for (mut cancelled, reply) in waiters {
@@ -296,7 +232,7 @@ impl Tier2CoordinatorActor {
 
         self.maybe_dispatch_next();
 
-        if self.in_flight == 0 && self.pending.is_empty() && !self.flush_waiters.is_empty() {
+        if self.in_flight.is_empty() && self.pending.is_empty() && !self.flush_waiters.is_empty() {
             let waiters = mem::take(&mut self.flush_waiters);
             let mut first_drain = Some(self.take_drain());
             for reply in waiters {
@@ -307,51 +243,50 @@ impl Tier2CoordinatorActor {
     }
 }
 
-impl Actor for Tier2CoordinatorActor {
-    type Message = Tier2Message;
+impl Actor for CompileCoordinatorActor {
+    type Message = CoordMessage;
 
     fn handle(&mut self, message: Self::Message) -> Flow {
         match message {
-            Tier2Message::Enqueue(job) => {
-                if self.shutting_down {
-                    self.failed_keys.push(job.key);
-                } else {
-                    self.pending.push(*job);
-                }
-            }
-            Tier2Message::SetHeadroomAndDrain {
-                headroom_open,
-                reply,
-            } => {
-                self.headroom_open = headroom_open;
+            CoordMessage::Enqueue(job) => self.enqueue_job(*job),
+            CoordMessage::SetRegimeAndDrain { regime, reply } => {
+                self.regime = regime;
                 let drain = self.take_drain();
                 reply.send(drain);
             }
-            Tier2Message::FlushAndDrain { reply } => {
+            CoordMessage::FlushAndDrain { reply } => {
                 self.flush_waiters.push(reply);
             }
-            Tier2Message::CancelPendingAndWait { reply } => {
-                self.headroom_open = false;
-                let cancelled: Vec<ContentDigest> =
-                    self.pending.drain(..).map(|job| job.key).collect();
+            CoordMessage::CancelPendingAndWait { reply } => {
+                self.regime = HeadroomRegime::Tight;
+                let cancelled = self.drain_pending_tier2_keys();
                 self.cancel_waiters.push((cancelled, reply));
             }
-            Tier2Message::JobFinished { key, outcome } => {
-                self.in_flight = self.in_flight.saturating_sub(1);
+            CoordMessage::JobFinished {
+                worker_idx,
+                key,
+                tier2_key,
+                outcome,
+            } => {
+                if self.in_flight.remove(&key).is_none() {
+                    eprintln!(
+                        "uvr-shader-tiers: finished compile job {} not tracked",
+                        key.1
+                    );
+                }
+                self.idle_workers.push_back(worker_idx);
                 match outcome {
-                    JobOutcome::Built(completed) => {
-                        self.ready_swaps.push(completed);
-                    }
-                    JobOutcome::Failed(err) => {
-                        eprintln!("uvr-shader-tiers: tier2 optimization failed for {key}: {err}");
-                        self.failed_keys.push(key);
-                    }
+                    JobOutcome::Tier2Built(completed) => self.ready_swaps.push(completed),
+                    JobOutcome::Tier2Failed(failed_key) => self.failed_keys.push(failed_key),
+                    JobOutcome::TaskDone => {}
                     JobOutcome::Panicked => {
-                        self.failed_keys.push(key);
+                        if let Some(t2_key) = tier2_key {
+                            self.failed_keys.push(t2_key);
+                        }
                     }
                 }
             }
-            Tier2Message::Shutdown { reply } => {
+            CoordMessage::Shutdown { reply } => {
                 self.shutting_down = true;
                 self.pending.clear();
                 self.shutdown_waiters.push(reply);
@@ -372,35 +307,61 @@ impl Actor for Tier2CoordinatorActor {
     }
 }
 
-pub struct Tier2Worker {
+pub struct CompileWorkerPool {
     device: Arc<dyn GraphicsDevice>,
-    coord: ActorHandle<Tier2Message>,
-    builder: ActorHandle<Tier2BuildMsg>,
+    coord: ActorHandle<CoordMessage>,
+    workers: Vec<ActorHandle<WorkerBuildMsg>>,
 }
 
-impl Tier2Worker {
+impl CompileWorkerPool {
     pub fn spawn(device: Arc<dyn GraphicsDevice>) -> Result<Self, SpawnError> {
-        let build_device = Arc::clone(&device);
-        let builder = spawn_with_weak("uvr-tier2-opt", Intake::unbounded(), move |_| {
-            lower_current_thread_priority("tier2 worker");
-            Tier2BuildActor {
-                device: build_device,
+        Self::spawn_with_workers(device, derive_pool_worker_count())
+    }
+
+    pub fn spawn_with_workers(
+        device: Arc<dyn GraphicsDevice>,
+        worker_count: NonZeroUsize,
+    ) -> Result<Self, SpawnError> {
+        let count = worker_count.get();
+        let mut workers = Vec::with_capacity(count);
+        for idx in 0..count {
+            let worker_device = Arc::clone(&device);
+            let name = format!("uvr-compile-{idx}");
+            match spawn_with_weak(&name, Intake::unbounded(), move |_| {
+                lower_current_thread_priority("compile worker");
+                CompileWorkerActor {
+                    device: worker_device,
+                }
+            }) {
+                Ok(handle) => workers.push(handle),
+                Err(err) => {
+                    for handle in workers {
+                        if let Err(wait_err) = handle.stop_and_wait() {
+                            eprintln!(
+                                "uvr-shader-tiers: failed stopping compile worker after spawn error: {wait_err}"
+                            );
+                        }
+                    }
+                    return Err(err);
+                }
             }
-        })?;
+        }
+        let idle_workers: VecDeque<usize> = (0..count).collect();
         let coord_device = Arc::clone(&device);
-        let coord_builder = builder.clone();
+        let coord_workers = workers.clone();
         let coord = match spawn_with_weak(
-            "uvr-tier2-coord",
+            "uvr-compile-coord",
             Intake::unbounded(),
-            move |weak_self| Tier2CoordinatorActor {
+            move |weak_self| CompileCoordinatorActor {
                 device: coord_device,
-                builder: coord_builder,
+                workers: coord_workers,
+                idle_workers,
                 weak_self,
-                pending: Vec::new(),
-                in_flight: 0,
+                pending: BTreeMap::new(),
+                in_flight: BTreeMap::new(),
                 ready_swaps: Vec::new(),
                 failed_keys: Vec::new(),
-                headroom_open: false,
+                regime: HeadroomRegime::Boot,
                 flush_waiters: Vec::new(),
                 cancel_waiters: Vec::new(),
                 shutting_down: false,
@@ -409,10 +370,12 @@ impl Tier2Worker {
         ) {
             Ok(coord) => coord,
             Err(err) => {
-                if let Err(wait_err) = builder.stop_and_wait() {
-                    eprintln!(
-                        "uvr-shader-tiers: failed stopping tier2 build actor after spawn error: {wait_err}"
-                    );
+                for handle in workers {
+                    if let Err(wait_err) = handle.stop_and_wait() {
+                        eprintln!(
+                            "uvr-shader-tiers: failed stopping compile worker after coord spawn error: {wait_err}"
+                        );
+                    }
                 }
                 return Err(err);
             }
@@ -420,38 +383,55 @@ impl Tier2Worker {
         Ok(Self {
             device,
             coord,
-            builder,
+            workers,
         })
     }
 
-    pub fn enqueue(&self, job: Tier2Job) -> Result<(), AskError> {
+    #[must_use]
+    pub fn worker_count(&self) -> usize {
+        self.workers.len()
+    }
+
+    pub fn enqueue(&self, job: CompileJob) -> Result<(), AskError> {
         self.coord
-            .tell(Tier2Message::Enqueue(Box::new(job)))
+            .tell(CoordMessage::Enqueue(Box::new(job)))
             .map_err(|err| send_error_to_ask_error(&err))
     }
 
-    pub fn set_headroom_and_drain(&self, headroom_open: bool) -> Result<WorkerDrain, AskError> {
-        self.coord.ask(|reply| Tier2Message::SetHeadroomAndDrain {
-            headroom_open,
-            reply,
+    pub fn enqueue_tier2(&self, job: Tier2Job) -> Result<(), AskError> {
+        let key = job.key;
+        let touch_count = job.touch_count;
+        let device = Arc::clone(&self.device);
+        self.enqueue(CompileJob {
+            key: (PipelineCacheKind::Graphics, key),
+            priority: CompilePriority::Tier2Optimize,
+            secondary_rank: touch_count,
+            tertiary_rank: 0,
+            tier2_key: Some(key),
+            work: Box::new(move || Some(run_tier2_work(device.as_ref(), &job))),
         })
+    }
+
+    pub fn set_regime_and_drain(&self, regime: HeadroomRegime) -> Result<WorkerDrain, AskError> {
+        self.coord
+            .ask(|reply| CoordMessage::SetRegimeAndDrain { regime, reply })
     }
 
     pub fn flush_and_drain(&self) -> Result<WorkerDrain, AskError> {
         self.coord
-            .ask(|reply| Tier2Message::FlushAndDrain { reply })
+            .ask(|reply| CoordMessage::FlushAndDrain { reply })
     }
 
     pub fn cancel_pending_and_wait_in_flight(&self) -> Result<WorkerDrain, AskError> {
         self.coord
-            .ask(|reply| Tier2Message::CancelPendingAndWait { reply })
+            .ask(|reply| CoordMessage::CancelPendingAndWait { reply })
     }
 
     pub fn shutdown_and_join(&self) -> Vec<CompletedTier2> {
         let unapplied = if self.coord.is_closed() {
             Vec::new()
         } else {
-            let unapplied = match self.coord.ask(|reply| Tier2Message::Shutdown { reply }) {
+            let unapplied = match self.coord.ask(|reply| CoordMessage::Shutdown { reply }) {
                 Ok(unapplied) => unapplied,
                 Err(err) => {
                     eprintln!(
@@ -461,18 +441,22 @@ impl Tier2Worker {
                 }
             };
             if let Err(err) = self.coord.wait_stopped() {
-                eprintln!("uvr-shader-tiers: failed waiting for tier2 coordinator shutdown: {err}");
+                eprintln!(
+                    "uvr-shader-tiers: failed waiting for compile coordinator shutdown: {err}"
+                );
             }
             unapplied
         };
-        if let Err(err) = self.builder.stop_and_wait() {
-            eprintln!("uvr-shader-tiers: failed stopping tier2 build actor: {err}");
+        for worker in &self.workers {
+            if let Err(err) = worker.stop_and_wait() {
+                eprintln!("uvr-shader-tiers: failed stopping compile worker: {err}");
+            }
         }
         unapplied
     }
 }
 
-impl Drop for Tier2Worker {
+impl Drop for CompileWorkerPool {
     fn drop(&mut self) {
         let unapplied = self.shutdown_and_join();
         if !unapplied.is_empty() {

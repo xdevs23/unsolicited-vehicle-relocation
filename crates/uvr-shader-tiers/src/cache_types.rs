@@ -149,6 +149,18 @@ pub fn resolved_from_slot(
     }
 }
 
+pub fn destroy_pipeline_handles(handles: &[PipelineHandle], device: &dyn GraphicsDevice) -> u64 {
+    let mut destroyed = 0u64;
+    for &handle in handles {
+        if let Err(err) = device.destroy_pipeline(handle) {
+            eprintln!("uvr-shader-tiers: failed destroying retired pipeline {handle}: {err}");
+        } else {
+            destroyed = destroyed.saturating_add(1);
+        }
+    }
+    destroyed
+}
+
 pub fn destroy_teardown_handles(handles: TeardownHandles, device: &dyn GraphicsDevice) {
     for handle in handles.pipelines {
         if let Err(err) = device.destroy_pipeline(handle) {
