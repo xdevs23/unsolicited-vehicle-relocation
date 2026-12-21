@@ -41,23 +41,25 @@ pub(crate) fn create_queue_sync_state(
     })
 }
 
+pub(crate) fn destroy_semaphore_if_valid(device: &ash::Device, sem: vk::Semaphore) {
+    if sem != vk::Semaphore::null() {
+        // SAFETY: All actors and submissions referencing `sem` have completed before destruction.
+        unsafe { device.destroy_semaphore(sem, None) };
+    }
+}
+
 pub(crate) fn destroy_queue_binary_semaphores(device: &ash::Device, state: &mut QueueSyncState) {
     if let Some(binary) = state.export_binary_sem.take() {
-        // SAFETY: Queue actor has stopped or queue is idle before destroying owned binary semaphores.
-        unsafe { device.destroy_semaphore(binary, None) };
+        destroy_semaphore_if_valid(device, binary);
     }
     for retired in state.retired_binary_sems.drain(..) {
-        // SAFETY: Queue is idle or completion actors have stopped before destroying retired semaphores.
-        unsafe { device.destroy_semaphore(retired, None) };
+        destroy_semaphore_if_valid(device, retired);
     }
 }
 
 pub(crate) fn destroy_queue_sync_state(device: &ash::Device, state: &mut QueueSyncState) {
-    if state.timeline_sem != vk::Semaphore::null() {
-        // SAFETY: Completion actors have stopped and all submissions completed before destroying device semaphores.
-        unsafe { device.destroy_semaphore(state.timeline_sem, None) };
-        state.timeline_sem = vk::Semaphore::null();
-    }
+    let timeline = std::mem::replace(&mut state.timeline_sem, vk::Semaphore::null());
+    destroy_semaphore_if_valid(device, timeline);
     destroy_queue_binary_semaphores(device, state);
 }
 

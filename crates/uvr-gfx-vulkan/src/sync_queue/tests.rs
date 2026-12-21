@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MIT
 
+mod lifecycle;
+
 use std::num::NonZeroU64;
 use std::os::fd::OwnedFd;
 use std::sync::Arc;
@@ -13,9 +15,10 @@ use uvr_actor::{
 };
 use uvr_gfx_core::{GfxError, GfxOperation, QueueRole, SubmissionTicket, TimelinePoint};
 
+use super::fallback::finish_submit_outcome;
 use super::{
     QueueActor, QueueCommand, QueueOps, QueuePresentRequest, QueueSyncState, SyncFdExportResult,
-    finish_submit_outcome, take_and_stop_queue_actor,
+    take_and_stop_queue_actor,
 };
 use crate::error::VulkanError;
 use crate::sync_tracker::CompletionTracker;
@@ -81,6 +84,7 @@ struct FakeQueueOps {
     recreate_result: ConsistentCell<Result<u64, vk::Result>>,
     wait_timeline_result: ConsistentCell<Result<(), vk::Result>>,
     destroyed: ConsistentCell<Vec<u64>>,
+    waited_timelines: ConsistentCell<Vec<(u64, u64)>>,
     wait_queue_idle_calls: Arc<AtomicUsize>,
     panic_on_submit: Arc<AtomicBool>,
     timeline_gate: Option<ActorHandle<GateCommand>>,
@@ -95,6 +99,7 @@ impl FakeQueueOps {
             recreate_result: ConsistentCell::new(Ok(99)),
             wait_timeline_result: ConsistentCell::new(Ok(())),
             destroyed: ConsistentCell::new(Vec::new()),
+            waited_timelines: ConsistentCell::new(Vec::new()),
             wait_queue_idle_calls: Arc::new(AtomicUsize::new(0)),
             panic_on_submit: Arc::new(AtomicBool::new(false)),
             timeline_gate: None,
@@ -104,7 +109,10 @@ impl FakeQueueOps {
 }
 
 impl QueueOps for FakeQueueOps {
-    fn submit(&self, _use_sync2: bool, _raw: &RawQueueSubmit) -> Result<(), VulkanError> {
+    fn submit(&self, use_sync2: bool, raw: &RawQueueSubmit) -> Result<(), VulkanError> {
+        assert!(use_sync2);
+        assert_ne!(raw.queue, vk::Queue::null());
+        assert_ne!(raw.timeline_sem, vk::Semaphore::null());
         assert!(
             !self.panic_on_submit.load(Ordering::Acquire),
             "simulated queue submit panic"
@@ -114,14 +122,22 @@ impl QueueOps for FakeQueueOps {
 
     fn present(
         &self,
-        _swapchain_loader: &ash::khr::swapchain::Device,
-        _queue: vk::Queue,
-        _request: QueuePresentRequest,
+        swapchain_loader: &ash::khr::swapchain::Device,
+        queue: vk::Queue,
+        request: QueuePresentRequest,
     ) -> Result<bool, VulkanError> {
+        assert_ne!(queue, vk::Queue::null());
+        assert_ne!(request.swapchain, vk::SwapchainKHR::null());
+        assert_ne!(
+            swapchain_loader.fp().queue_present_khr as usize,
+            0,
+            "swapchain loader must expose queue_present_khr"
+        );
         Ok(false)
     }
 
-    fn wait_queue_idle(&self, _queue: vk::Queue) -> Result<(), VulkanError> {
+    fn wait_queue_idle(&self, queue: vk::Queue) -> Result<(), VulkanError> {
+        assert_ne!(queue, vk::Queue::null());
         if let Some(gate) = &self.idle_gate {
             assert_eq!(gate.ask(|reply| GateCommand::Arrive { reply }), Ok(()));
         }
@@ -132,36 +148,49 @@ impl QueueOps for FakeQueueOps {
 
     fn wait_timeline(
         &self,
-        _timeline_sem: vk::Semaphore,
-        _point: TimelinePoint,
+        timeline_sem: vk::Semaphore,
+        point: TimelinePoint,
     ) -> Result<(), VulkanError> {
+        assert_ne!(timeline_sem, vk::Semaphore::null());
         if let Some(gate) = &self.timeline_gate {
             assert_eq!(gate.ask(|reply| GateCommand::Arrive { reply }), Ok(()));
         }
+        assert!(
+            !self.destroyed.read().contains(&timeline_sem.as_raw()),
+            "timeline semaphore must remain live during fallback wait"
+        );
+        self.waited_timelines.modify(|cur| {
+            let mut next = cur.clone();
+            next.push((timeline_sem.as_raw(), point.get()));
+            (next, ())
+        });
         (*self.wait_timeline_result.read())
             .map_err(|err| VulkanError::driver(GfxOperation::WaitIdle, err))
     }
 
     fn try_confirm_timeline(
         &self,
-        _timeline_sem: vk::Semaphore,
+        timeline_sem: vk::Semaphore,
         point: TimelinePoint,
     ) -> Option<TimelinePoint> {
+        assert_ne!(timeline_sem, vk::Semaphore::null());
+        assert!(!self.destroyed.read().contains(&timeline_sem.as_raw()));
         Some(point)
     }
 
     fn confirm_timeline(
         &self,
-        _timeline_sem: vk::Semaphore,
+        timeline_sem: vk::Semaphore,
         point: TimelinePoint,
     ) -> Option<TimelinePoint> {
+        assert_ne!(timeline_sem, vk::Semaphore::null());
+        assert!(!self.destroyed.read().contains(&timeline_sem.as_raw()));
         Some(point)
     }
 
-    fn export_sync_fd(
-        &self,
-        _binary_sem: vk::Semaphore,
-    ) -> Result<SyncFdExportResult, VulkanError> {
+    fn export_sync_fd(&self, binary_sem: vk::Semaphore) -> Result<SyncFdExportResult, VulkanError> {
+        assert_ne!(binary_sem, vk::Semaphore::null());
+        assert!(!self.destroyed.read().contains(&binary_sem.as_raw()));
         match *self.export_result.read() {
             Ok(()) => Ok(SyncFdExportResult::AlreadySignaled),
             Err(err) => Err(VulkanError::driver(GfxOperation::ExportSemaphoreFd, err)),
@@ -170,10 +199,13 @@ impl QueueOps for FakeQueueOps {
 
     fn enqueue_uring(
         &self,
-        _role: QueueRole,
-        _point: TimelinePoint,
-        _fd: OwnedFd,
+        role: QueueRole,
+        point: TimelinePoint,
+        fd: OwnedFd,
     ) -> Result<(), VulkanError> {
+        assert!(matches!(role, QueueRole::Graphics | QueueRole::Transfer));
+        assert!(point.get() > 0);
+        drop(fd);
         Ok(())
     }
 
@@ -244,14 +276,14 @@ fn queue_actor_propagates_export_and_recreate_errors_and_cleans_up_on_panic() {
     let export_cell = ops.export_result.clone();
     let recreate_cell = ops.recreate_result.clone();
 
-    let actor = QueueActor {
+    let actor = QueueActor::new(
         ops,
-        role: QueueRole::Graphics,
-        use_sync2: true,
-        state: Some(make_state(10, Some(20))),
-        tracker: Arc::clone(&tracker),
-        last_submitted: Arc::new(AtomicU64::new(0)),
-    };
+        QueueRole::Graphics,
+        true,
+        make_state(10, Some(20)),
+        Arc::clone(&tracker),
+        Arc::new(AtomicU64::new(0)),
+    );
     let Ok(handle) = spawn("uvr-test-queue", Intake::unbounded(), actor) else {
         panic!("queue actor must spawn");
     };
@@ -321,14 +353,14 @@ fn queue_actor_unwinds_and_destroys_owned_binary_semaphores_on_panic() {
     let mut state = make_state(10, Some(30));
     state.retired_binary_sems.push(vk::Semaphore::from_raw(31));
 
-    let actor = QueueActor {
+    let actor = QueueActor::new(
         ops,
-        role: QueueRole::Graphics,
-        use_sync2: true,
-        state: Some(state),
+        QueueRole::Graphics,
+        true,
+        state,
         tracker,
-        last_submitted: Arc::new(AtomicU64::new(0)),
-    };
+        Arc::new(AtomicU64::new(0)),
+    );
     let Ok(handle) = spawn("uvr-test-queue-panic", Intake::unbounded(), actor) else {
         panic!("queue actor must spawn");
     };
@@ -366,14 +398,14 @@ fn fallback_timeline_wait_runs_off_actor_without_blocking_subsequent_submits() {
     let destroyed_reader = ops.destroyed.reader();
     let last_submitted = Arc::new(AtomicU64::new(0));
 
-    let actor = QueueActor {
+    let actor = QueueActor::new(
         ops,
-        role: QueueRole::Graphics,
-        use_sync2: true,
-        state: Some(make_state(10, Some(40))),
-        tracker: Arc::clone(&tracker),
-        last_submitted: Arc::clone(&last_submitted),
-    };
+        QueueRole::Graphics,
+        true,
+        make_state(10, Some(40)),
+        Arc::clone(&tracker),
+        Arc::clone(&last_submitted),
+    );
     let Ok(handle) = spawn("uvr-test-queue-off-actor", Intake::unbounded(), actor) else {
         panic!("queue actor must spawn");
     };
@@ -410,76 +442,5 @@ fn fallback_timeline_wait_runs_off_actor_without_blocking_subsequent_submits() {
     assert_eq!(*destroyed_reader.read(), vec![40]);
     assert!(take_and_stop_queue_actor(&handle, QueueRole::Graphics).is_some());
     assert_eq!(gate.stop_and_wait(), Ok(()));
-    tracker.shutdown();
-}
-
-#[test]
-fn independent_graphics_and_transfer_wait_idle_do_not_cross_block_actors() {
-    let Ok(tracker) = CompletionTracker::new() else {
-        panic!("tracker must spawn");
-    };
-    let tracker = Arc::new(tracker);
-
-    let (xfer_gate, xfer_arrived) = spawn_gate();
-    let gfx_ops = FakeQueueOps::new(false);
-    let mut xfer_ops = FakeQueueOps::new(false);
-    xfer_ops.idle_gate = Some(xfer_gate.clone());
-    let gfx_idle_calls = Arc::clone(&gfx_ops.wait_queue_idle_calls);
-    let xfer_idle_calls = Arc::clone(&xfer_ops.wait_queue_idle_calls);
-
-    let Ok(gfx_handle) = spawn(
-        "uvr-test-gfx",
-        Intake::unbounded(),
-        QueueActor {
-            ops: gfx_ops.clone(),
-            role: QueueRole::Graphics,
-            use_sync2: true,
-            state: Some(make_state(1, None)),
-            tracker: Arc::clone(&tracker),
-            last_submitted: Arc::new(AtomicU64::new(0)),
-        },
-    ) else {
-        panic!("graphics queue actor must spawn");
-    };
-    let Ok(xfer_handle) = spawn(
-        "uvr-test-xfer",
-        Intake::unbounded(),
-        QueueActor {
-            ops: xfer_ops,
-            role: QueueRole::Transfer,
-            use_sync2: true,
-            state: Some(make_state(2, None)),
-            tracker: Arc::clone(&tracker),
-            last_submitted: Arc::new(AtomicU64::new(0)),
-        },
-    ) else {
-        panic!("transfer queue actor must spawn");
-    };
-
-    thread::scope(|scope| {
-        let xh = xfer_handle.clone();
-        let xfer_wait = scope.spawn(move || xh.ask(|reply| QueueCommand::WaitIdle { reply }));
-
-        assert_eq!(xfer_arrived.recv(), Ok(()));
-
-        let gfx_submit = submit_and_finish(&gfx_handle, &gfx_ops, &tracker);
-        assert!(gfx_submit.is_ok());
-        assert!(matches!(
-            gfx_handle.ask(|reply| QueueCommand::WaitIdle { reply }),
-            Ok(Ok(()))
-        ));
-
-        assert!(xfer_gate.tell(GateCommand::Release).is_ok());
-        let Ok(xfer_res) = xfer_wait.join() else {
-            panic!("transfer wait thread must join");
-        };
-        assert!(matches!(xfer_res, Ok(Ok(()))));
-    });
-    assert_eq!(gfx_idle_calls.load(Ordering::Acquire), 1);
-    assert_eq!(xfer_idle_calls.load(Ordering::Acquire), 1);
-
-    assert!(take_and_stop_queue_actor(&gfx_handle, QueueRole::Graphics).is_some());
-    assert!(take_and_stop_queue_actor(&xfer_handle, QueueRole::Transfer).is_some());
-    assert_eq!(xfer_gate.stop_and_wait(), Ok(()));
     tracker.shutdown();
 }

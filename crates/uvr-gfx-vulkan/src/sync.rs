@@ -13,8 +13,8 @@ use crate::instance::VulkanInstance;
 use crate::queue_tickets::QueueTicketSet;
 use crate::sync_queue::{
     QueueActorPairSpec, QueueCommand, QueuePresentRequest, SyncFdExporter, create_queue_sync_state,
-    destroy_queue_binary_semaphores, destroy_queue_sync_state, finish_vulkan_submit_outcome,
-    spawn_queue_actor_pair, take_and_stop_queue_actor,
+    destroy_queue_binary_semaphores, destroy_queue_sync_state, destroy_semaphore_if_valid,
+    finish_vulkan_submit_outcome, spawn_queue_actor_pair, take_and_stop_queue_actor,
 };
 use crate::sync_tracker::CompletionTracker;
 use crate::sync_uring::UringCompletionActor;
@@ -33,13 +33,6 @@ const fn normalize_queue_role(role: QueueRole, has_transfer: bool) -> QueueRole 
     match role {
         QueueRole::Transfer if has_transfer => QueueRole::Transfer,
         QueueRole::Graphics | QueueRole::Compute | QueueRole::Transfer => QueueRole::Graphics,
-    }
-}
-
-fn destroy_semaphore_if_valid(device: &ash::Device, sem: vk::Semaphore) {
-    if sem != vk::Semaphore::null() {
-        // SAFETY: All actors and submissions referencing `sem` have completed before destruction.
-        unsafe { device.destroy_semaphore(sem, None) };
     }
 }
 
