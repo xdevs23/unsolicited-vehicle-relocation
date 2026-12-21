@@ -3,18 +3,70 @@
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io;
-use std::os::fd::AsRawFd;
+use std::num::NonZeroUsize;
+use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::thread;
 
 use io_uring::{IoUring, opcode, types};
+use rustix::event::PollFlags;
+use rustix::io::{Errno, write};
+use uvr_actor::ReactorWaker;
 use uvr_runtime_core::ApiStatus;
 
+use crate::abi::DSTORAGE_MIN_QUEUE_CAPACITY;
 use crate::error::XcrdError;
 use crate::finalize::complete_job_outcome;
 use crate::status::CompletionHub;
 use crate::uring_actor::JobCompletionMeta;
 
 pub(crate) const CANCEL_CQE_TOKEN: u64 = 0;
+pub(crate) const WAKE_CQE_TOKEN: u64 = 1;
+pub(crate) const FIRST_READ_TOKEN: u64 = 2;
+
+fn increment_atomic_counter(counter: &AtomicU64) {
+    if counter.fetch_add(1, Ordering::Relaxed) == u64::MAX {
+        counter.store(u64::MAX, Ordering::Relaxed);
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct EventFdWaker {
+    fd: Arc<OwnedFd>,
+    wake_errors: Arc<AtomicU64>,
+}
+
+impl EventFdWaker {
+    pub(crate) fn new(fd: Arc<OwnedFd>, wake_errors: Arc<AtomicU64>) -> Self {
+        Self { fd, wake_errors }
+    }
+}
+
+impl ReactorWaker for EventFdWaker {
+    fn wake(&self) {
+        let one = 1u64.to_ne_bytes();
+        match write(&self.fd, &one) {
+            Ok(written) => {
+                if written != one.len() {
+                    increment_atomic_counter(&self.wake_errors);
+                }
+            }
+            Err(Errno::AGAIN) => {}
+            Err(_) => {
+                increment_atomic_counter(&self.wake_errors);
+            }
+        }
+    }
+}
+
+pub(crate) fn derive_ring_entries() -> u32 {
+    let parallelism = thread::available_parallelism().map_or(1, NonZeroUsize::get);
+    let scaled = parallelism.saturating_mul(16).next_power_of_two();
+    let min_entries = usize::from(DSTORAGE_MIN_QUEUE_CAPACITY);
+    let chosen = scaled.max(min_entries);
+    u32::try_from(chosen).unwrap_or(u32::from(DSTORAGE_MIN_QUEUE_CAPACITY))
+}
 
 pub(crate) struct InFlightRead {
     pub(crate) file: Arc<File>,
@@ -34,8 +86,8 @@ pub(crate) struct ActorRingState {
 pub(crate) fn alloc_token(next_token: &mut u64, in_flight: &HashMap<u64, InFlightRead>) -> u64 {
     loop {
         let candidate = *next_token;
-        *next_token = next_token.wrapping_add(1).max(1);
-        if candidate != CANCEL_CQE_TOKEN && !in_flight.contains_key(&candidate) {
+        *next_token = next_token.wrapping_add(1).max(FIRST_READ_TOKEN);
+        if candidate >= FIRST_READ_TOKEN && !in_flight.contains_key(&candidate) {
             return candidate;
         }
     }
@@ -47,6 +99,32 @@ pub(crate) fn allocate_read_buffer(len: usize) -> Result<Box<[u8]>, XcrdError> {
         .map_err(|source| XcrdError::AllocationCapacity { source })?;
     vec.resize(len, 0u8);
     Ok(vec.into_boxed_slice())
+}
+
+fn ensure_sq_space(ring: &mut IoUring) -> Result<(), XcrdError> {
+    if ring.submission().is_full() {
+        let submitted = ring
+            .submit()
+            .map_err(|source| XcrdError::RingSubmit { source })?;
+        if submitted == 0 && ring.submission().is_full() {
+            return Err(XcrdError::RingSubmit {
+                source: io::Error::new(io::ErrorKind::WouldBlock, "submission queue full"),
+            });
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn push_wake_poll_sqe(ring: &mut IoUring, wake_fd: RawFd) -> Result<(), XcrdError> {
+    ensure_sq_space(ring)?;
+    let sqe = opcode::PollAdd::new(types::Fd(wake_fd), u32::from(PollFlags::IN.bits()))
+        .build()
+        .user_data(WAKE_CQE_TOKEN);
+    // SAFETY: `PollAdd` references no user memory buffers and `wake_fd` remains open for the
+    // lifetime of `UringReactor`, which drops `ring` before `wake_fd`.
+    unsafe { ring.submission().push(&sqe) }.map_err(|_| XcrdError::RingSubmit {
+        source: io::Error::new(io::ErrorKind::WouldBlock, "wake poll submission failed"),
+    })
 }
 
 pub(crate) fn push_read_sqe(
@@ -66,16 +144,7 @@ pub(crate) fn push_read_sqe(
         .build()
         .user_data(token);
 
-    if ring.submission().is_full() {
-        let submitted = ring
-            .submit()
-            .map_err(|source| XcrdError::RingSubmit { source })?;
-        if submitted == 0 && ring.submission().is_full() {
-            return Err(XcrdError::RingSubmit {
-                source: io::Error::new(io::ErrorKind::WouldBlock, "submission queue full"),
-            });
-        }
-    }
+    ensure_sq_space(ring)?;
 
     // SAFETY: `io_uring::squeue::SubmissionQueue::push` requires `entry.read_buf` and `entry.file` to remain alive at stable addresses until the matching CQE is reaped; `entry` stays owned inside `in_flight` (heap-boxed buffer + `Arc<File>`) and `ring` is torn down before `in_flight` drops.
     unsafe { ring.submission().push(&sqe) }.map_err(|_| XcrdError::RingSubmit {
@@ -87,6 +156,7 @@ pub(crate) fn cancel_and_drain_in_flight(
     state: &mut ActorRingState,
     fail_hresult: u64,
     fail_status: ApiStatus,
+    is_cancelled: bool,
     completions: &CompletionHub,
 ) {
     let mut cancel_issued: HashSet<u64> = HashSet::new();
@@ -99,12 +169,14 @@ pub(crate) fn cancel_and_drain_in_flight(
                 cqe_buf.push((cqe.user_data(), cqe.result()));
             }
             for (token, _) in cqe_buf.drain(..) {
-                if token != CANCEL_CQE_TOKEN
+                if token >= FIRST_READ_TOKEN
                     && let Some(entry) = state.in_flight.remove(&token)
                 {
+                    let cancelled = is_cancelled || entry.meta.cancelled.load(Ordering::Acquire);
                     complete_job_outcome(
                         &entry.meta,
                         Err((fail_hresult, fail_status)),
+                        cancelled,
                         completions,
                     );
                 }
@@ -135,7 +207,12 @@ pub(crate) fn cancel_and_drain_in_flight(
             }
 
             match ring.submit_and_wait(1) {
-                Ok(_) => {}
+                Ok(submitted) => {
+                    if submitted == 0 && ring.completion().is_empty() && state.in_flight.is_empty()
+                    {
+                        break;
+                    }
+                }
                 Err(err)
                     if matches!(
                         err.kind(),
@@ -151,7 +228,13 @@ pub(crate) fn cancel_and_drain_in_flight(
     if !state.in_flight.is_empty() {
         drop(state.ring.take());
         for (_, entry) in state.in_flight.drain() {
-            complete_job_outcome(&entry.meta, Err((fail_hresult, fail_status)), completions);
+            let cancelled = is_cancelled || entry.meta.cancelled.load(Ordering::Acquire);
+            complete_job_outcome(
+                &entry.meta,
+                Err((fail_hresult, fail_status)),
+                cancelled,
+                completions,
+            );
         }
     }
 }

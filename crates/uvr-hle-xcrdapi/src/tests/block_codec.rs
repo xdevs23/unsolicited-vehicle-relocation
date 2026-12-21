@@ -11,9 +11,11 @@ use uvr_runtime_core::{BcPackFormat, DecompressionCodec};
 
 use crate::decompress::{
     BLOCK_STREAM_FLAG_INTERLEAVED, BLOCK_STREAM_FLAG_PLANAR, BLOCK_STREAM_MAGIC,
-    BLOCK_STREAM_VERSION, decompress,
+    BLOCK_STREAM_VERSION,
 };
 use crate::error::{DecompressErrorKind, XcrdError};
+
+use super::decompress;
 
 use super::len_u32;
 

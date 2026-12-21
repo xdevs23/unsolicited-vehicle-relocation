@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT
 
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
-use std::sync::{Arc, OnceLock};
 
 use uvr_bridge_abi::ComInterfaceId;
 use uvr_guest_mem::{GuestMemError, read_aligned, read_u64_slice};
@@ -17,6 +17,7 @@ use crate::com::OpenedFile;
 use crate::error::{HRESULT_E_INVALIDARG, HRESULT_E_OUTOFMEMORY, XcrdError};
 use crate::factory::log_xcrd_error;
 use crate::queue::{QueueState, StagedRequest, read_memory_source, resolve_com_proxy_handle};
+use crate::status::LateSlot;
 use crate::uring_actor::{JobDestination, JobSource};
 
 const PHYSICAL_PAGE_BYTES: usize = 65_536;
@@ -127,7 +128,7 @@ fn read_physical_memory_source(
     pfn_array_ptr: u64,
     first_page_offset: usize,
     len: usize,
-    page_store: &OnceLock<Arc<dyn PhysicalPageStore>>,
+    page_store: &LateSlot<dyn PhysicalPageStore>,
 ) -> Result<Box<[u8]>, u64> {
     if first_page_offset >= PHYSICAL_PAGE_BYTES {
         return Err(HRESULT_E_INVALIDARG);
@@ -164,7 +165,7 @@ fn build_console_x_staged_request(
     queue: &QueueState,
     req_ptr: u64,
     files: &HashMap<u64, Option<OpenedFile>>,
-    page_store: &OnceLock<Arc<dyn PhysicalPageStore>>,
+    page_store: &LateSlot<dyn PhysicalPageStore>,
 ) -> Result<StagedRequest, u64> {
     // SAFETY: Caller passes a `const DSTORAGE_REQUEST *` (console ABI) pointer valid for the duration of `EnqueueRequest`.
     let req =
@@ -267,7 +268,7 @@ fn build_staged_request(
     queue: &QueueState,
     req_ptr: u64,
     files: &HashMap<u64, Option<OpenedFile>>,
-    page_store: &OnceLock<Arc<dyn PhysicalPageStore>>,
+    page_store: &LateSlot<dyn PhysicalPageStore>,
 ) -> Result<StagedRequest, u64> {
     if queue.closed {
         return Err(HRESULT_E_INVALIDARG);
@@ -282,7 +283,7 @@ pub fn stage_request(
     queue: &mut QueueState,
     req_ptr: u64,
     files: &HashMap<u64, Option<OpenedFile>>,
-    page_store: &OnceLock<Arc<dyn PhysicalPageStore>>,
+    page_store: &LateSlot<dyn PhysicalPageStore>,
 ) -> bool {
     let staged = match build_staged_request(queue, req_ptr, files, page_store) {
         Ok(req) => req,

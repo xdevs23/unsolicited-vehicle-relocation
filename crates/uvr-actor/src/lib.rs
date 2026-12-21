@@ -11,7 +11,11 @@ mod handle;
 #[forbid(unsafe_code)]
 mod mailbox;
 #[forbid(unsafe_code)]
+mod once;
+#[forbid(unsafe_code)]
 mod pool;
+#[forbid(unsafe_code)]
+mod pool_types;
 #[forbid(unsafe_code)]
 mod reactor;
 #[forbid(unsafe_code)]
@@ -32,9 +36,9 @@ pub use actor::{
 pub use error::{AskError, PoolClosedError, SendError, SpawnError, WaitError};
 pub use fork_join::{default_parallelism, fork_join, fork_join_all};
 pub use mailbox::{Backpressure, Coalesce, DeliveryMode, Intake, MergeQueue};
-pub use pool::{
-    HeadroomGate, PoolMetrics, Priority, PriorityPool, PriorityPoolHandle, UnlimitedHeadroom,
-};
+pub use once::OnceInit;
+pub use pool::{PriorityPool, PriorityPoolHandle};
+pub use pool_types::{HeadroomGate, PoolMetrics, Priority, UnlimitedHeadroom};
 pub use reactor::{
     ReactorBackend, ReactorHandle, ReactorWaker, WeakReactorHandle, spawn_reactor,
     spawn_reactor_with_weak,

@@ -3,6 +3,8 @@
 mod abi;
 mod com;
 mod com_iid;
+mod coordinator;
+mod coordinator_queue;
 mod decompress;
 mod error;
 mod factory;
@@ -31,7 +33,7 @@ pub use error::{DecompressErrorKind, XcrdError};
 
 impl PhysicalPageStoreConsumer for XcrdModule {
     fn attach_physical_page_store(&self, store: Arc<dyn PhysicalPageStore>) {
-        if self.inner.page_store.set(store).is_err() {
+        if !self.inner.page_store.set(store) {
             eprintln!("uvr-hle-xcrdapi: physical page store already attached");
         }
     }
@@ -39,7 +41,7 @@ impl PhysicalPageStoreConsumer for XcrdModule {
 
 impl CarrierHostConsumer for XcrdModule {
     fn attach_carrier_host(&self, host: Arc<dyn CarrierHost>) {
-        if self.inner.carrier_host.set(host).is_err() {
+        if !self.inner.carrier_host.set(host) {
             eprintln!("uvr-hle-xcrdapi: carrier host already attached");
         }
     }
@@ -47,7 +49,7 @@ impl CarrierHostConsumer for XcrdModule {
 
 impl FenceSignalSinkConsumer for XcrdModule {
     fn attach_fence_signal_sink(&self, sink: Arc<dyn FenceSignalSink>) {
-        if self.inner.fence_sink.set(sink).is_err() {
+        if !self.inner.fence_sink.set(sink) {
             eprintln!("uvr-hle-xcrdapi: fence signal sink already attached");
         }
     }
@@ -55,7 +57,7 @@ impl FenceSignalSinkConsumer for XcrdModule {
 
 impl TelemetryConsumer for XcrdModule {
     fn attach_telemetry(&self, sink: Arc<dyn TelemetrySink>) {
-        if self.inner.telemetry.set(sink).is_err() {
+        if !self.inner.telemetry.set(sink) {
             eprintln!("uvr-hle-xcrdapi: telemetry sink already attached");
         }
     }

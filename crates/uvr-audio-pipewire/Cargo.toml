@@ -10,6 +10,8 @@ role = "implementation"
 layer = "hle"
 
 [dependencies]
+rustix.workspace = true
+uvr-actor.workspace = true
 uvr-audio-codec.workspace = true
 uvr-registry-core.workspace = true
 uvr-runtime-core.workspace = true

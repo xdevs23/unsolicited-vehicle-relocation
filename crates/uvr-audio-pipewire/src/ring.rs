@@ -53,30 +53,38 @@ impl AudioMixRing {
         self.mixed_since_silent_clock = false;
     }
 
+    #[must_use]
+    pub(crate) fn has_audio(&self) -> bool {
+        self.voices.values().any(|queue| !queue.is_empty())
+    }
+
     pub(crate) fn mix_into(&mut self, out_stereo_f32: &mut [f32]) -> usize {
         let usable = out_stereo_f32.len() - (out_stereo_f32.len() % STEREO_CHANNELS);
-        let out = &mut out_stereo_f32[..usable];
-        out.fill(0.0);
         if usable == 0 {
             return 0;
         }
-        let mut drained_any = false;
+        let mut max_taken = 0usize;
+        for queue in self.voices.values() {
+            max_taken = max_taken.max(queue.len().min(usable));
+        }
+        let mixed_samples = max_taken - (max_taken % STEREO_CHANNELS);
+        if mixed_samples == 0 {
+            return 0;
+        }
+        let out = &mut out_stereo_f32[..mixed_samples];
+        out.fill(0.0);
         for queue in self.voices.values_mut() {
-            let take = queue.len().min(usable);
-            if take > 0 {
-                drained_any = true;
-            }
+            let take = queue.len().min(mixed_samples);
             for (dst, sample) in out[..take].iter_mut().zip(queue.drain(..take)) {
                 *dst += sample;
             }
         }
-        if drained_any {
-            self.mixed_since_silent_clock = true;
-        }
+        self.voices.retain(|_, queue| !queue.is_empty());
+        self.mixed_since_silent_clock = true;
         for sample in out.iter_mut() {
             *sample = sample.clamp(-1.0, 1.0);
         }
-        usable / STEREO_CHANNELS
+        mixed_samples / STEREO_CHANNELS
     }
 
     pub(crate) fn drain_silent_clock(&mut self, now: Instant) {

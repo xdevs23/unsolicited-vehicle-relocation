@@ -1,16 +1,17 @@
 // SPDX-License-Identifier: MIT
 
 use std::panic;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::thread;
 
 use crate::sync::lock_unpoisoned;
 use crate::{
-    AskError, HeadroomGate, PoolClosedError, PoolMetrics, Priority, PriorityPool,
+    AskError, HeadroomGate, OnceInit, PoolClosedError, PoolMetrics, Priority, PriorityPool,
     PriorityPoolHandle, SpawnError, default_parallelism, fork_join, fork_join_all,
 };
 
-use super::{Signal, TestBarrier, TestError, non_zero};
+use super::{Signal, TestBarrier, TestError, join_thread, non_zero};
 
 struct ToggleGate {
     allow_background: Arc<AtomicBool>,
@@ -292,5 +293,66 @@ fn priority_pool_survives_panicking_jobs_and_panicking_reentrant_gate() -> Resul
     let gated_metrics = gated_pool.metrics();
     assert!(gated_metrics.panicked_gates >= 1);
     assert_eq!(gated_metrics.panicked_workers, 0);
+    Ok(())
+}
+
+#[test]
+fn priority_pool_drain_and_shutdown_completes_all_queued_jobs() -> Result<(), TestError> {
+    let pool = PriorityPool::with_workers("drain-shutdown-pool", non_zero(1))?;
+    let entered = Arc::new(TestBarrier::new(2));
+    let release = Arc::new(TestBarrier::new(2));
+    let completed = Arc::new(AtomicUsize::new(0));
+
+    let entered_ref = Arc::clone(&entered);
+    let release_ref = Arc::clone(&release);
+    pool.submit(Priority::High, move || {
+        entered_ref.wait();
+        release_ref.wait();
+    })?;
+    entered.wait();
+
+    let total_queued = 32_usize;
+    for _ in 0..total_queued {
+        let completed_ref = Arc::clone(&completed);
+        pool.submit(Priority::High, move || {
+            assert!(completed_ref.fetch_add(1, Ordering::AcqRel) < total_queued);
+        })?;
+    }
+
+    let handle = pool.handle();
+    let drainer = thread::spawn(move || {
+        pool.drain_and_shutdown();
+    });
+    release.wait();
+    join_thread(drainer, "drain_and_shutdown")?;
+
+    assert_eq!(completed.load(Ordering::Acquire), total_queued);
+    assert_eq!(handle.submit(Priority::High, || {}), Err(PoolClosedError));
+    Ok(())
+}
+
+#[test]
+fn once_init_initializes_strictly_once_under_concurrency() -> Result<(), TestError> {
+    let cell: Arc<OnceInit<usize>> = Arc::new(OnceInit::new());
+    assert_eq!(cell.get(), None);
+    let init_calls = Arc::new(AtomicUsize::new(0));
+    let barrier = Arc::new(TestBarrier::new(4));
+
+    let mut threads = Vec::new();
+    for _ in 0..4 {
+        let cell_ref = Arc::clone(&cell);
+        let calls_ref = Arc::clone(&init_calls);
+        let barrier_ref = Arc::clone(&barrier);
+        threads.push(thread::spawn(move || {
+            barrier_ref.wait();
+            *cell_ref.get_or_init(|| calls_ref.fetch_add(1, Ordering::AcqRel) + 100)
+        }));
+    }
+
+    for thread_handle in threads {
+        assert_eq!(join_thread(thread_handle, "once_init")?, 100);
+    }
+    assert_eq!(init_calls.load(Ordering::Acquire), 1);
+    assert_eq!(cell.get(), Some(&100));
     Ok(())
 }

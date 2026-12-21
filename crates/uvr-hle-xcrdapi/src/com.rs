@@ -1,32 +1,32 @@
 // SPDX-License-Identifier: MIT
 
-use std::collections::HashMap;
-use std::collections::hash_map::Entry;
 use std::fs::File;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
+use uvr_actor::{
+    ActorHandle, Intake, PublishedMap, PublishedMapReader, ReplySender, spawn_with_weak,
+};
 use uvr_bridge_abi::ComInterfaceId;
 use uvr_guest_mem::arg_u32_at;
 use uvr_runtime_core::{
     ApiModule, ApiStatus, CallOutcome, CarrierHost, ComCallOutcome, ComDispatcher,
-    CreatedComObject, FenceSignalSink, IoMetricKind, IoStreamer, PhysicalPageStore, RuntimeError,
+    CreatedComObject, FenceSignalSink, IoStreamer, PhysicalPageStore, RuntimeError,
     StreamCompletion, StreamRequest, SymbolKey, TelemetrySink,
 };
 
 use crate::abi::{
-    DSTORAGE_DEFAULT_STAGING_BUFFER_SIZE, IID_IDSTORAGE_FACTORY, IID_IDSTORAGE_FACTORY_X2,
-    IID_IDSTORAGE_STATUS_ARRAY, IID_IDSTORAGE_STATUS_ARRAY_X, IID_IUNKNOWN,
+    IID_IDSTORAGE_FACTORY, IID_IDSTORAGE_FACTORY_X2, IID_IDSTORAGE_STATUS_ARRAY,
+    IID_IDSTORAGE_STATUS_ARRAY_X, IID_IUNKNOWN,
 };
 use crate::com_iid::{handle_query_interface, read_accepted_iid};
+use crate::coordinator::{CoordinatorCommand, CoordinatorDeps, QueueCommand, XcrdCoordinator};
 use crate::error::{HRESULT_E_INVALIDARG, HRESULT_E_NOTIMPL, HRESULT_S_OK, XcrdError};
-use crate::finalize::complete_job_outcome;
-use crate::queue::{QueueState, read_memory_source};
-use crate::status::{CompletionHub, StatusArrayState};
-use crate::uring_actor::{ActorJob, JobCompletionMeta, JobDestination, JobSource, UringActor};
+use crate::queue::read_memory_source;
+use crate::status::{CompletionHub, LateSlot, StatusArrayState};
+use crate::uring_actor::{ActorJob, JobCompletionMeta, JobDestination, JobSource};
 
 pub const XCRDAPI_DLL_NAME: &str = "xcrdapi.dll";
-const HANDLE_TAG_PREFIX: u64 = 0x5556_0000_0000_0000;
 
 pub(crate) struct FactoryState {
     pub(crate) debug_flags: u32,
@@ -38,108 +38,80 @@ pub(crate) struct OpenedFile {
     pub(crate) path: Arc<str>,
 }
 
-pub(crate) struct ObjectTables {
-    pub(crate) factories: HashMap<u64, FactoryState>,
-    pub(crate) files: HashMap<u64, Option<OpenedFile>>,
-    pub(crate) status_arrays: HashMap<u64, Arc<StatusArrayState>>,
-    pub(crate) queues: HashMap<u64, QueueState>,
-}
-
 pub(crate) struct XcrdInner {
-    next_handle: AtomicU64,
-    next_request_id: AtomicU64,
-    tables: Mutex<ObjectTables>,
-    actor: Mutex<Option<UringActor>>,
-    completions: Arc<CompletionHub>,
-    pub(crate) page_store: Arc<OnceLock<Arc<dyn PhysicalPageStore>>>,
-    pub(crate) carrier_host: Arc<OnceLock<Arc<dyn CarrierHost>>>,
-    pub(crate) fence_sink: Arc<OnceLock<Arc<dyn FenceSignalSink>>>,
-    pub(crate) telemetry: Arc<OnceLock<Arc<dyn TelemetrySink>>>,
+    coordinator: Option<ActorHandle<CoordinatorCommand>>,
+    status_arrays: PublishedMapReader<u64, StatusArrayState>,
+    completions: CompletionHub,
+    pub(crate) page_store: LateSlot<dyn PhysicalPageStore>,
+    pub(crate) carrier_host: LateSlot<dyn CarrierHost>,
+    pub(crate) fence_sink: LateSlot<dyn FenceSignalSink>,
+    pub(crate) telemetry: LateSlot<dyn TelemetrySink>,
 }
 
 impl XcrdInner {
     fn new() -> Self {
-        Self {
-            next_handle: AtomicU64::new(1),
-            next_request_id: AtomicU64::new(1),
-            tables: Mutex::new(ObjectTables {
-                factories: HashMap::new(),
-                files: HashMap::new(),
-                status_arrays: HashMap::new(),
-                queues: HashMap::new(),
-            }),
-            actor: Mutex::new(None),
-            completions: Arc::new(CompletionHub::new()),
-            page_store: Arc::new(OnceLock::new()),
-            carrier_host: Arc::new(OnceLock::new()),
-            fence_sink: Arc::new(OnceLock::new()),
-            telemetry: Arc::new(OnceLock::new()),
-        }
-    }
-
-    pub(crate) fn alloc_handle(&self, iface: ComInterfaceId) -> u64 {
-        let seq = self.next_handle.fetch_add(1, Ordering::Relaxed);
-        HANDLE_TAG_PREFIX | (u64::from(iface.as_u32()) << 40) | (seq & 0x00FF_FFFF_FFFF)
-    }
-
-    pub(crate) fn alloc_request_id(&self) -> u64 {
-        self.next_request_id.fetch_add(1, Ordering::Relaxed)
-    }
-
-    pub(crate) fn lock_tables(&self) -> Result<MutexGuard<'_, ObjectTables>, XcrdError> {
-        self.tables.lock().map_err(|_| XcrdError::StatePoisoned)
-    }
-
-    fn fail_jobs(&self, jobs: impl IntoIterator<Item = ActorJob>, err: &XcrdError) {
-        let hresult = err.to_hresult();
-        let status = err.to_api_status();
-        for job in jobs {
-            complete_job_outcome(&job.meta, Err((hresult, status)), &self.completions);
-        }
-    }
-
-    pub(crate) fn submit_jobs(&self, mut jobs: Vec<ActorJob>) -> Result<(), XcrdError> {
-        if jobs.is_empty() {
-            return Ok(());
-        }
-        if let Some(sink) = self.telemetry.get()
-            && sink.metrics_enabled()
-        {
-            let count = u64::try_from(jobs.len()).unwrap_or(u64::MAX);
-            sink.record_io(IoMetricKind::InflightStart, count, 0);
-            for job in &mut jobs {
-                job.meta.inflight_recorded = true;
-            }
-        }
-        let Ok(mut guard) = self.actor.lock() else {
-            let err = XcrdError::StatePoisoned;
-            self.fail_jobs(jobs, &err);
-            return Err(err);
+        let status_arrays = PublishedMap::new();
+        let status_reader = status_arrays.reader();
+        let completions = CompletionHub::new();
+        let page_store = LateSlot::new();
+        let carrier_host = LateSlot::new();
+        let fence_sink = LateSlot::new();
+        let telemetry = LateSlot::new();
+        let deps = CoordinatorDeps {
+            status_arrays,
+            completions: completions.clone(),
+            page_store: page_store.clone(),
+            carrier_host: carrier_host.clone(),
+            fence_sink: fence_sink.clone(),
+            telemetry: telemetry.clone(),
         };
-        if guard.is_none() {
-            match UringActor::spawn(Arc::clone(&self.completions), &self.page_store) {
-                Ok(actor) => *guard = Some(actor),
+        let coordinator =
+            match spawn_with_weak("uvr-xcrd-coord", Intake::unbounded(), move |weak| {
+                XcrdCoordinator::new(weak, deps)
+            }) {
+                Ok(handle) => Some(handle),
                 Err(err) => {
-                    self.fail_jobs(jobs, &err);
-                    return Err(err);
+                    eprintln!("uvr-hle-xcrdapi: failed to spawn coordinator actor: {err}");
+                    None
                 }
-            }
-        }
-        let mut iter = jobs.into_iter();
-        while let Some(job) = iter.next() {
-            let submit_res = if let Some(actor) = guard.as_ref() {
-                actor.submit(job)
-            } else {
-                Err(Box::new((job, XcrdError::WorkerExited)))
             };
-            if let Err(failed) = submit_res {
-                let (unsent, err) = *failed;
-                *guard = None;
-                self.fail_jobs(std::iter::once(unsent).chain(iter), &err);
-                return Err(err);
-            }
+        Self {
+            coordinator,
+            status_arrays: status_reader,
+            completions,
+            page_store,
+            carrier_host,
+            fence_sink,
+            telemetry,
         }
-        Ok(())
+    }
+
+    pub(crate) fn ask<R, F>(&self, build: F) -> Result<R, XcrdError>
+    where
+        F: FnOnce(ReplySender<R>) -> CoordinatorCommand,
+        R: Send + 'static,
+    {
+        let Some(handle) = self.coordinator.as_ref() else {
+            return Err(XcrdError::ActorStopped);
+        };
+        handle.ask(build).map_err(|_| XcrdError::ActorStopped)
+    }
+
+    pub(crate) fn tell(&self, command: CoordinatorCommand) -> Result<(), XcrdError> {
+        let Some(handle) = self.coordinator.as_ref() else {
+            return Err(XcrdError::ActorStopped);
+        };
+        handle.tell(command).map_err(|_| XcrdError::ActorStopped)
+    }
+}
+
+impl Drop for XcrdInner {
+    fn drop(&mut self) {
+        if let Some(handle) = self.coordinator.take()
+            && let Err(err) = handle.stop_and_wait()
+        {
+            eprintln!("uvr-hle-xcrdapi: failed waiting for coordinator shutdown: {err}");
+        }
     }
 }
 
@@ -194,13 +166,11 @@ impl XcrdModule {
                 let Ok(index) = usize::try_from(idx_u32) else {
                     return com_hresult(1);
                 };
-                let state = {
-                    let Ok(tables) = self.inner.lock_tables() else {
-                        return com_hresult(1);
-                    };
-                    tables.status_arrays.get(&handle).map(Arc::clone)
-                };
-                let complete = state.is_none_or(|s| s.is_complete(index));
+                let complete = self
+                    .inner
+                    .status_arrays
+                    .get(&handle)
+                    .is_none_or(|state| state.is_complete(index));
                 com_hresult(u64::from(complete))
             }
             4 => {
@@ -210,13 +180,11 @@ impl XcrdModule {
                 let Ok(index) = usize::try_from(idx_u32) else {
                     return com_hresult(HRESULT_E_INVALIDARG);
                 };
-                let state = {
-                    let Ok(tables) = self.inner.lock_tables() else {
-                        return com_hresult(XcrdError::StatePoisoned.to_hresult());
-                    };
-                    tables.status_arrays.get(&handle).map(Arc::clone)
-                };
-                let hr = state.map_or(HRESULT_E_INVALIDARG, |s| s.hresult(index));
+                let hr = self
+                    .inner
+                    .status_arrays
+                    .get(&handle)
+                    .map_or(HRESULT_E_INVALIDARG, |state| state.hresult(index));
                 com_hresult(hr)
             }
             _ => com_not_impl(),
@@ -281,28 +249,15 @@ impl ApiModule for XcrdModule {
         } else {
             ComInterfaceId::DStorageFactory
         };
-        let Ok(mut tables) = self.inner.lock_tables() else {
+        let Ok(handle) = self
+            .inner
+            .ask(|reply| CoordinatorCommand::CreateFactory { iface, reply })
+        else {
             return CallOutcome {
                 status: ApiStatus::Fault,
-                return_value: XcrdError::StatePoisoned.to_hresult(),
+                return_value: XcrdError::ActorStopped.to_hresult(),
                 created_object: None,
             };
-        };
-        let handle = self.inner.alloc_handle(iface);
-        let handle = match tables.factories.entry(handle) {
-            Entry::Vacant(vacant) => *vacant
-                .insert_entry(FactoryState {
-                    debug_flags: 0,
-                    staging_buffer_size: DSTORAGE_DEFAULT_STAGING_BUFFER_SIZE,
-                })
-                .key(),
-            Entry::Occupied(mut occupied) => {
-                *occupied.get_mut() = FactoryState {
-                    debug_flags: 0,
-                    staging_buffer_size: DSTORAGE_DEFAULT_STAGING_BUFFER_SIZE,
-                };
-                *occupied.key()
-            }
         };
         CallOutcome {
             status: ApiStatus::Ok,
@@ -359,39 +314,20 @@ impl ComDispatcher for XcrdModule {
         let Some(iface) = XcrdInterface::from_raw(iface_id) else {
             return;
         };
-        let gate = {
-            let Ok(mut tables) = self.inner.lock_tables() else {
-                return;
-            };
-            match iface {
-                XcrdInterface::Factory | XcrdInterface::FactoryX => {
-                    tables.factories.retain(|&id, _| id != handle);
-                    None
-                }
-                XcrdInterface::File => {
-                    if let Some(removed) = tables.files.remove(&handle) {
-                        drop(removed);
-                    }
-                    None
-                }
-                XcrdInterface::StatusArray => {
-                    if let Some(removed) = tables.status_arrays.remove(&handle) {
-                        drop(removed);
-                    }
-                    None
-                }
-                XcrdInterface::Queue => tables.queues.remove(&handle).map(|mut queue| {
-                    queue.closed = true;
-                    let (barriers, seqs) = queue.cancel_all();
-                    (barriers, seqs, queue.in_flight_gate)
-                }),
-            }
+        let result = match iface {
+            XcrdInterface::Factory | XcrdInterface::FactoryX => self
+                .inner
+                .tell(CoordinatorCommand::ReleaseFactory { handle }),
+            XcrdInterface::File => self.inner.tell(CoordinatorCommand::ReleaseFile { handle }),
+            XcrdInterface::StatusArray => self
+                .inner
+                .tell(CoordinatorCommand::ReleaseStatusArray { handle }),
+            XcrdInterface::Queue => self.inner.ask(|reply| {
+                CoordinatorCommand::Queue(QueueCommand::ReleaseQueue { handle, reply })
+            }),
         };
-        if let Some((barriers, seqs, gate)) = gate {
-            for seq in seqs {
-                barriers.complete_seq(seq, crate::error::HRESULT_E_ABORT);
-            }
-            gate.wait_drained();
+        if let Err(err) = result {
+            eprintln!("uvr-hle-xcrdapi: release_com failed: {err}");
         }
     }
 }
@@ -413,16 +349,15 @@ impl IoStreamer for XcrdModule {
                 codec: request.codec,
                 destination: JobDestination::VirtualAddress(request.destination_address),
                 cancelled: Arc::new(AtomicBool::new(false)),
-                queue_barriers: None,
-                queue_errors: None,
-                queue_in_flight: None,
+                queue_target: None,
                 notify_hub: true,
                 inflight_recorded: false,
-                telemetry: Arc::clone(&self.inner.telemetry),
+                telemetry: self.inner.telemetry.clone(),
             },
         };
         self.inner
-            .submit_jobs(vec![job])
+            .ask(|reply| CoordinatorCommand::SubmitStreamJob { job, reply })
+            .and_then(|res| res)
             .map_err(XcrdError::into_runtime_error)
     }
 

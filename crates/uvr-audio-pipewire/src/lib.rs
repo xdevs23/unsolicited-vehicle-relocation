@@ -5,9 +5,13 @@ mod backend;
 #[forbid(unsafe_code)]
 mod error;
 mod ffi_abi;
+mod ffi_callbacks;
 mod ffi_stream;
 #[forbid(unsafe_code)]
+mod reactor;
+#[forbid(unsafe_code)]
 mod ring;
+mod rt_process;
 #[forbid(unsafe_code)]
 mod spa;
 #[cfg(test)]

@@ -2,6 +2,7 @@
 
 mod block_codec;
 mod console_x_options;
+mod event_waiter;
 mod factory_x;
 mod physical_pages;
 mod semantics;
@@ -11,13 +12,13 @@ mod streaming;
 use std::fs;
 use std::mem::size_of;
 use std::path::PathBuf;
-use std::sync::Once;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use uvr_actor::OnceInit;
 use uvr_bridge_abi::{ComInterfaceId, ComProxyHeader, ComVtblEntry, register_com_vtables};
 use uvr_registry_core::LayerStore;
 use uvr_runtime_core::{
-    ApiModule, ApiModuleSlot, ApiStatus, ComDispatcher, ComDispatcherSlot,
+    ApiModule, ApiModuleSlot, ApiStatus, ComDispatcher, ComDispatcherSlot, DecompressionCodec,
     PhysicalPageStoreConsumerSlot, SymbolKey,
 };
 
@@ -28,8 +29,16 @@ use crate::abi::{
     DStorageQueueInfo, DStorageRequest, Guid, IID_IDSTORAGE_FACTORY, IID_IDSTORAGE_FILE,
     IID_IDSTORAGE_QUEUE, IID_IDSTORAGE_STATUS_ARRAY, IID_IUNKNOWN, translate_win32_path,
 };
-use crate::error::{HRESULT_E_NOINTERFACE, HRESULT_S_OK};
+use crate::error::{HRESULT_E_NOINTERFACE, HRESULT_S_OK, XcrdError};
 use crate::{XCRDAPI_DLL_NAME, XcrdModule, register};
+
+pub(super) fn decompress(
+    input: &[u8],
+    expected_uncompressed_len: usize,
+    codec: DecompressionCodec,
+) -> Result<Vec<u8>, XcrdError> {
+    crate::decompress::decompress(input, expected_uncompressed_len, codec)
+}
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -88,7 +97,6 @@ pub(super) fn utf16_nul(text: &str) -> Vec<u16> {
     out
 }
 
-static REGISTER_TEST_VTBLS: Once = Once::new();
 static TEST_VTBL_STORAGE: [[u64; 1]; 6] = [[1], [2], [3], [4], [5], [6]];
 
 pub(super) fn test_vtbl_addr(iface: ComInterfaceId) -> u64 {
@@ -106,8 +114,10 @@ pub(super) fn test_vtbl_addr(iface: ComInterfaceId) -> u64 {
     ptr_u64(TEST_VTBL_STORAGE[idx].as_ptr())
 }
 
+static TEST_VTABLES_INIT: OnceInit<()> = OnceInit::new();
+
 pub(super) fn ensure_test_vtables_registered() {
-    REGISTER_TEST_VTBLS.call_once(|| {
+    let () = *TEST_VTABLES_INIT.get_or_init(|| {
         let entries = [
             ComVtblEntry {
                 iface_id: ComInterfaceId::DStorageFactory.as_u32(),

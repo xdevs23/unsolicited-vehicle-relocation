@@ -18,8 +18,8 @@ use crate::abi::{
 };
 use crate::com::{OpenedFile, XcrdModule, com_created, com_hresult, com_not_impl};
 use crate::com_iid::{check_iid_and_ppv, handle_query_interface, read_accepted_iid};
+use crate::coordinator::CoordinatorCommand;
 use crate::error::{HRESULT_E_INVALIDARG, HRESULT_E_POINTER, HRESULT_S_OK, XcrdError};
-use crate::queue::QueueState;
 use crate::queue_request::QueueAbiKind;
 use crate::status::StatusArrayState;
 
@@ -96,25 +96,24 @@ impl XcrdModule {
         if !valid_source || desc.capacity == 0 || desc.capacity > DSTORAGE_MAX_QUEUE_CAPACITY {
             return com_hresult(HRESULT_E_INVALIDARG);
         }
-        let Ok(mut tables) = self.inner.lock_tables() else {
-            return com_hresult(XcrdError::StatePoisoned.to_hresult());
-        };
-        if !tables.factories.contains_key(&factory_handle) {
-            return com_hresult(HRESULT_E_INVALIDARG);
-        }
         let abi = if riid == IID_IDSTORAGE_QUEUE_X2 {
             QueueAbiKind::ConsoleX
         } else {
             default_abi
         };
         let auto_submit = allow_auto_submit_field && desc.device_ptr != 0;
-        let queue_handle = self.inner.alloc_handle(ComInterfaceId::DStorageQueue);
-        if let Some(prev) = tables
-            .queues
-            .insert(queue_handle, QueueState::new(desc, abi, auto_submit))
-        {
-            drop(prev);
-        }
+        let Ok(queue_handle) = self.inner.ask(|reply| CoordinatorCommand::CreateQueue {
+            factory_handle,
+            desc,
+            abi,
+            auto_submit,
+            reply,
+        }) else {
+            return com_hresult(XcrdError::ActorStopped.to_hresult());
+        };
+        let Some(queue_handle) = queue_handle else {
+            return com_hresult(HRESULT_E_INVALIDARG);
+        };
         com_created(ComInterfaceId::DStorageQueue, queue_handle, 2)
     }
 
@@ -154,20 +153,23 @@ impl XcrdModule {
                 return com_hresult(err.to_hresult());
             }
         };
-        let Ok(mut tables) = self.inner.lock_tables() else {
-            return com_hresult(XcrdError::StatePoisoned.to_hresult());
-        };
-        if !tables.factories.contains_key(&factory_handle) {
-            return com_hresult(HRESULT_E_INVALIDARG);
-        }
-        let file_handle = self.inner.alloc_handle(ComInterfaceId::DStorageFile);
         let opened = OpenedFile {
             file,
             path: Arc::from(host_path.to_string_lossy()),
         };
-        if let Some(prev) = tables.files.insert(file_handle, Some(opened)) {
-            drop(prev);
-        }
+        let Ok(file_handle) = self
+            .inner
+            .ask(|reply| CoordinatorCommand::RegisterOpenedFile {
+                factory_handle,
+                opened,
+                reply,
+            })
+        else {
+            return com_hresult(XcrdError::ActorStopped.to_hresult());
+        };
+        let Some(file_handle) = file_handle else {
+            return com_hresult(HRESULT_E_INVALIDARG);
+        };
         com_created(ComInterfaceId::DStorageFile, file_handle, 2)
     }
 
@@ -203,16 +205,19 @@ impl XcrdModule {
                 return com_hresult(err.to_hresult());
             }
         };
-        let Ok(mut tables) = self.inner.lock_tables() else {
-            return com_hresult(XcrdError::StatePoisoned.to_hresult());
+        let Ok(status_handle) = self
+            .inner
+            .ask(|reply| CoordinatorCommand::RegisterStatusArray {
+                factory_handle,
+                state,
+                reply,
+            })
+        else {
+            return com_hresult(XcrdError::ActorStopped.to_hresult());
         };
-        if !tables.factories.contains_key(&factory_handle) {
+        let Some(status_handle) = status_handle else {
             return com_hresult(HRESULT_E_INVALIDARG);
-        }
-        let status_handle = self.inner.alloc_handle(ComInterfaceId::DStorageStatusArray);
-        if let Some(prev) = tables.status_arrays.insert(status_handle, state) {
-            drop(prev);
-        }
+        };
         com_created(ComInterfaceId::DStorageStatusArray, status_handle, 3)
     }
 
@@ -224,10 +229,16 @@ impl XcrdModule {
         let Some(flags) = arg_u32_at(args, 0) else {
             return com_hresult(HRESULT_E_INVALIDARG);
         };
-        if let Ok(mut tables) = self.inner.lock_tables()
-            && let Some(factory) = tables.factories.get_mut(&factory_handle)
+        if self
+            .inner
+            .ask(|reply| CoordinatorCommand::SetDebugFlags {
+                factory_handle,
+                flags,
+                reply,
+            })
+            .is_err()
         {
-            factory.debug_flags = flags;
+            eprintln!("uvr-hle-xcrdapi: coordinator stopped during SetDebugFlags");
         }
         com_hresult(HRESULT_S_OK)
     }
@@ -243,13 +254,19 @@ impl XcrdModule {
         if size == 0 {
             return com_hresult(HRESULT_E_INVALIDARG);
         }
-        let Ok(mut tables) = self.inner.lock_tables() else {
-            return com_hresult(XcrdError::StatePoisoned.to_hresult());
+        let Ok(updated) = self
+            .inner
+            .ask(|reply| CoordinatorCommand::SetStagingBufferSize {
+                factory_handle,
+                size,
+                reply,
+            })
+        else {
+            return com_hresult(XcrdError::ActorStopped.to_hresult());
         };
-        let Some(factory) = tables.factories.get_mut(&factory_handle) else {
+        if !updated {
             return com_hresult(HRESULT_E_INVALIDARG);
-        };
-        factory.staging_buffer_size = size;
+        }
         com_hresult(HRESULT_S_OK)
     }
 
@@ -263,10 +280,12 @@ impl XcrdModule {
                 &self.inner.telemetry,
             ),
             3 => {
-                if let Ok(mut tables) = self.inner.lock_tables()
-                    && let Some(entry) = tables.files.get_mut(&handle)
+                if self
+                    .inner
+                    .ask(|reply| CoordinatorCommand::CloseFile { handle, reply })
+                    .is_err()
                 {
-                    *entry = None;
+                    eprintln!("uvr-hle-xcrdapi: coordinator stopped during CloseFile");
                 }
                 com_hresult(HRESULT_S_OK)
             }
@@ -282,14 +301,14 @@ impl XcrdModule {
         if info_ptr == 0 {
             return com_hresult(HRESULT_E_POINTER);
         }
-        let file = {
-            let Ok(tables) = self.inner.lock_tables() else {
-                return com_hresult(XcrdError::StatePoisoned.to_hresult());
-            };
-            match tables.files.get(&handle) {
-                Some(Some(opened)) => Arc::clone(&opened.file),
-                _ => return com_hresult(HRESULT_E_INVALIDARG),
-            }
+        let Ok(file) = self
+            .inner
+            .ask(|reply| CoordinatorCommand::GetFile { handle, reply })
+        else {
+            return com_hresult(XcrdError::ActorStopped.to_hresult());
+        };
+        let Some(file) = file else {
+            return com_hresult(HRESULT_E_INVALIDARG);
         };
         let meta = match file.metadata() {
             Ok(m) => m,

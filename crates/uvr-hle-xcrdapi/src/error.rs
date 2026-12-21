@@ -92,7 +92,7 @@ pub enum XcrdError {
         source: TryReserveError,
     },
     OutOfMemory,
-    StatePoisoned,
+    ActorStopped,
     Cancelled,
     HandleNotFound,
     PhysicalPageStoreUnavailable,
@@ -133,7 +133,7 @@ impl XcrdError {
             | Self::OutOfBounds { .. }
             | Self::DecompressionFailed { .. }
             | Self::ZlibDecode { .. }
-            | Self::StatePoisoned
+            | Self::ActorStopped
             | Self::HandleNotFound
             | Self::PhysicalPageStoreUnavailable => HRESULT_E_FAIL,
         }
@@ -162,7 +162,7 @@ impl XcrdError {
             | Self::ZlibDecode { .. }
             | Self::Cancelled
             | Self::PhysicalPageStoreUnavailable => ApiStatus::IoFailure,
-            Self::StatePoisoned => ApiStatus::Fault,
+            Self::ActorStopped => ApiStatus::Fault,
         }
     }
 
@@ -202,7 +202,7 @@ impl fmt::Display for XcrdError {
                 write!(f, "buffer allocation failed: {source}")
             }
             Self::OutOfMemory => f.write_str("buffer allocation failed"),
-            Self::StatePoisoned => f.write_str("xcrdapi internal lock poisoned"),
+            Self::ActorStopped => f.write_str("xcrdapi internal actor stopped"),
             Self::Cancelled => f.write_str("storage request cancelled"),
             Self::HandleNotFound => f.write_str("unknown COM object handle"),
             Self::PhysicalPageStoreUnavailable => {
@@ -230,7 +230,7 @@ impl Error for XcrdError {
             | Self::OutOfBounds { .. }
             | Self::DecompressionFailed { .. }
             | Self::OutOfMemory
-            | Self::StatePoisoned
+            | Self::ActorStopped
             | Self::Cancelled
             | Self::HandleNotFound
             | Self::PhysicalPageStoreUnavailable => None,

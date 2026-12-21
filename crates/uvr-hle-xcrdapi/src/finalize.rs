@@ -1,38 +1,24 @@
 // SPDX-License-Identifier: MIT
 
 use std::io;
-use std::num::NonZeroUsize;
-use std::sync::atomic::Ordering;
-use std::sync::mpsc::{self, Receiver, SyncSender};
-use std::sync::{Arc, Mutex, OnceLock};
-use std::thread::{self, JoinHandle};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering, fence};
 
+use uvr_actor::{Priority, PriorityPool, ReactorWaker, SpawnError};
 use uvr_guest_mem::write_slice;
 use uvr_runtime_core::{
     ApiStatus, DecompressionCodec, IoMetricKind, PhysicalPageStore, StreamCompletion,
 };
 
-use crate::abi::DSTORAGE_COMMAND_TYPE_REQUEST;
+use crate::coordinator::CoordinatorCommand;
 use crate::decompress::decompress;
 use crate::error::{HRESULT_S_OK, XcrdError};
 use crate::factory::log_xcrd_error;
-use crate::status::CompletionHub;
+use crate::status::{CompletionHub, LateSlot};
 use crate::uring_actor::{JobCompletionMeta, JobDestination};
-
-struct FinalizeTask {
-    meta: JobCompletionMeta,
-    raw: Box<[u8]>,
-}
+use crate::uring_ring::EventFdWaker;
 
 pub(crate) fn complete_job_outcome(
-    meta: &JobCompletionMeta,
-    result: Result<u64, (u64, ApiStatus)>,
-    completions: &CompletionHub,
-) {
-    complete_job_outcome_inner(meta, result, false, completions);
-}
-
-fn complete_job_outcome_inner(
     meta: &JobCompletionMeta,
     result: Result<u64, (u64, ApiStatus)>,
     is_cancelled: bool,
@@ -42,17 +28,18 @@ fn complete_job_outcome_inner(
         Ok(written) => (HRESULT_S_OK, ApiStatus::Ok, written),
         Err((hr, st)) => (hr, st, 0),
     };
-    if hresult != HRESULT_S_OK
-        && !is_cancelled
-        && let Some(errors) = meta.queue_errors.as_ref()
+    if let Some(target) = meta.queue_target.as_ref()
+        && target
+            .coordinator
+            .tell(CoordinatorCommand::CompleteJob {
+                queue_handle: target.queue_handle,
+                seq: meta.seq,
+                hresult,
+                is_cancelled,
+            })
+            .is_err()
     {
-        errors.record_failure(hresult, DSTORAGE_COMMAND_TYPE_REQUEST);
-    }
-    if let Some(barriers) = meta.queue_barriers.as_ref() {
-        barriers.complete_seq(meta.seq, hresult);
-    }
-    if let Some(gate) = meta.queue_in_flight.as_ref() {
-        gate.finish_one();
+        eprintln!("uvr-hle-xcrdapi: coordinator stopped before recording job completion");
     }
     if meta.inflight_recorded
         && let Some(sink) = meta.telemetry.get()
@@ -75,14 +62,14 @@ pub(crate) fn complete_job(
 ) {
     let is_cancelled = matches!(result, Err(XcrdError::Cancelled));
     let mapped = result.map_err(|err| (err.to_hresult(), err.to_api_status()));
-    complete_job_outcome_inner(meta, mapped, is_cancelled, completions);
+    complete_job_outcome(meta, mapped, is_cancelled, completions);
 }
 
 pub(crate) fn finalize_payload(
     meta: &JobCompletionMeta,
     raw: &[u8],
     completions: &CompletionHub,
-    page_store: &OnceLock<Arc<dyn PhysicalPageStore>>,
+    page_store: &LateSlot<dyn PhysicalPageStore>,
 ) {
     if meta.cancelled.load(Ordering::Acquire) {
         complete_job(meta, Err(XcrdError::Cancelled), completions);
@@ -144,92 +131,87 @@ pub(crate) fn finalize_payload(
     complete_job(meta, Ok(written), completions);
 }
 
-fn run_finalize_worker(
-    rx: &Mutex<Receiver<FinalizeTask>>,
-    completions: &CompletionHub,
-    page_store: &OnceLock<Arc<dyn PhysicalPageStore>>,
-) {
-    loop {
-        let task = {
-            let Ok(guard) = rx.lock() else {
-                break;
-            };
-            guard.recv().ok()
-        };
-        let Some(task) = task else {
-            break;
-        };
-        finalize_payload(&task.meta, &task.raw, completions, page_store);
+struct FinalizeSlotGuard {
+    in_flight: Arc<AtomicUsize>,
+    wake_on_release: Arc<AtomicBool>,
+    wake: EventFdWaker,
+}
+
+impl Drop for FinalizeSlotGuard {
+    fn drop(&mut self) {
+        if self.in_flight.fetch_sub(1, Ordering::AcqRel) == 0 {
+            self.in_flight.store(0, Ordering::Release);
+        }
+        fence(Ordering::SeqCst);
+        if self.wake_on_release.swap(false, Ordering::AcqRel) {
+            self.wake.wake();
+        }
     }
 }
 
 pub(crate) struct FinalizePool {
-    tx: Option<SyncSender<FinalizeTask>>,
-    workers: Vec<JoinHandle<()>>,
-    completions: Arc<CompletionHub>,
-    page_store: Arc<OnceLock<Arc<dyn PhysicalPageStore>>>,
+    pool: PriorityPool,
+    completions: CompletionHub,
+    page_store: LateSlot<dyn PhysicalPageStore>,
+    in_flight: Arc<AtomicUsize>,
+    wake_on_release: Arc<AtomicBool>,
+    wake: EventFdWaker,
 }
 
 impl FinalizePool {
     pub(crate) fn spawn(
-        queue_depth: usize,
-        completions: &Arc<CompletionHub>,
-        page_store: &Arc<OnceLock<Arc<dyn PhysicalPageStore>>>,
+        completions: CompletionHub,
+        page_store: LateSlot<dyn PhysicalPageStore>,
+        wake_on_release: Arc<AtomicBool>,
+        wake: EventFdWaker,
     ) -> Result<Self, XcrdError> {
-        let worker_count = thread::available_parallelism().map_or(1, NonZeroUsize::get);
-        let (tx, rx) = mpsc::sync_channel::<FinalizeTask>(queue_depth.max(1));
-        let shared_rx = Arc::new(Mutex::new(rx));
-        let mut pool = Self {
-            tx: Some(tx),
-            workers: Vec::with_capacity(worker_count),
-            completions: Arc::clone(completions),
-            page_store: Arc::clone(page_store),
-        };
-        for _ in 0..worker_count {
-            let worker_rx = Arc::clone(&shared_rx);
-            let worker_hub = Arc::clone(completions);
-            let worker_store = Arc::clone(page_store);
-            let handle = thread::Builder::new()
-                .name(String::from("uvr-xcrd-decomp"))
-                .spawn(move || run_finalize_worker(&worker_rx, &worker_hub, &worker_store))
-                .map_err(|source| XcrdError::Io {
-                    operation: "spawn finalize worker",
-                    source,
-                })?;
-            pool.workers.push(handle);
-        }
-        Ok(pool)
+        let pool = PriorityPool::new("uvr-xcrd-decomp").map_err(|err| match err {
+            SpawnError::InvalidName => XcrdError::InvalidArgument,
+            SpawnError::ThreadSpawn { source } => XcrdError::Io {
+                operation: "spawn finalize pool",
+                source,
+            },
+        })?;
+        Ok(Self {
+            pool,
+            completions,
+            page_store,
+            in_flight: Arc::new(AtomicUsize::new(0)),
+            wake_on_release,
+            wake,
+        })
+    }
+
+    #[must_use]
+    pub(crate) fn in_flight_count(&self) -> usize {
+        self.in_flight.load(Ordering::Acquire)
     }
 
     pub(crate) fn submit(&self, meta: JobCompletionMeta, raw: Box<[u8]>) {
-        if let Some(sender) = self.tx.as_ref() {
-            if let Err(err) = sender.send(FinalizeTask { meta, raw }) {
-                let task = err.0;
-                finalize_payload(&task.meta, &task.raw, &self.completions, &self.page_store);
-            }
-        } else {
-            finalize_payload(&meta, &raw, &self.completions, &self.page_store);
+        if self.in_flight.fetch_add(1, Ordering::AcqRel) == usize::MAX {
+            self.in_flight.store(usize::MAX, Ordering::Release);
+        }
+        let guard = FinalizeSlotGuard {
+            in_flight: Arc::clone(&self.in_flight),
+            wake_on_release: Arc::clone(&self.wake_on_release),
+            wake: self.wake.clone(),
+        };
+        let completions = self.completions.clone();
+        let page_store = self.page_store.clone();
+        if self
+            .pool
+            .submit(Priority::High, move || {
+                let slot_guard = guard;
+                finalize_payload(&meta, &raw, &completions, &page_store);
+                drop(slot_guard);
+            })
+            .is_err()
+        {
+            eprintln!("uvr-hle-xcrdapi: finalize pool shut down before accepting task");
         }
     }
 
-    pub(crate) fn shutdown(mut self) {
-        self.join_all();
-    }
-
-    fn join_all(&mut self) {
-        if let Some(sender) = self.tx.take() {
-            drop(sender);
-        }
-        for worker in self.workers.drain(..) {
-            if worker.join().is_err() {
-                eprintln!("uvr-hle-xcrdapi: finalize worker panicked during shutdown");
-            }
-        }
-    }
-}
-
-impl Drop for FinalizePool {
-    fn drop(&mut self) {
-        self.join_all();
+    pub(crate) fn shutdown(self) {
+        self.pool.drain_and_shutdown();
     }
 }

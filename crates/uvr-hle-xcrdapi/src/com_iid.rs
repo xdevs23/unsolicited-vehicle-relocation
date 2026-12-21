@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-use std::sync::{Arc, OnceLock};
-
 use uvr_bridge_abi::ComInterfaceId;
 use uvr_guest_mem::{read_aligned, write_aligned};
 use uvr_runtime_core::{ComCallOutcome, MissingApiEvent, MissingApiKind, TelemetrySink};
@@ -9,8 +7,9 @@ use uvr_runtime_core::{ComCallOutcome, MissingApiEvent, MissingApiKind, Telemetr
 use crate::abi::Guid;
 use crate::com::{com_created, com_hresult};
 use crate::error::{HRESULT_E_INVALIDARG, HRESULT_E_NOINTERFACE, HRESULT_E_POINTER};
+use crate::status::LateSlot;
 
-fn report_unknown_riid(telemetry: &OnceLock<Arc<dyn TelemetrySink>>, riid: Guid) {
+fn report_unknown_riid(telemetry: &LateSlot<dyn TelemetrySink>, riid: Guid) {
     if let Some(sink) = telemetry.get()
         && sink.metrics_enabled()
     {
@@ -29,7 +28,7 @@ pub(crate) fn read_accepted_iid(
     riid_ptr: u64,
     ppv_ptr: u64,
     accepted: &[Guid],
-    telemetry: &OnceLock<Arc<dyn TelemetrySink>>,
+    telemetry: &LateSlot<dyn TelemetrySink>,
 ) -> Result<Guid, u64> {
     if ppv_ptr == 0 {
         return Err(HRESULT_E_POINTER);
@@ -49,7 +48,7 @@ pub(crate) fn check_iid_and_ppv(
     riid_ptr: u64,
     ppv_ptr: u64,
     accepted: &[Guid],
-    telemetry: &OnceLock<Arc<dyn TelemetrySink>>,
+    telemetry: &LateSlot<dyn TelemetrySink>,
 ) -> Result<(), u64> {
     read_accepted_iid(riid_ptr, ppv_ptr, accepted, telemetry).map(|_| ())
 }
@@ -59,7 +58,7 @@ pub(crate) fn handle_query_interface(
     handle: u64,
     args: &[u64],
     accepted: &[Guid],
-    telemetry: &OnceLock<Arc<dyn TelemetrySink>>,
+    telemetry: &LateSlot<dyn TelemetrySink>,
 ) -> ComCallOutcome {
     let (Some(&riid_ptr), Some(&ppv_ptr)) = (args.first(), args.get(1)) else {
         return com_hresult(HRESULT_E_INVALIDARG);

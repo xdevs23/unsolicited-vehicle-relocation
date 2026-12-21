@@ -2,9 +2,9 @@
 #![forbid(unsafe_code)]
 
 use std::io::Read;
-use std::sync::OnceLock;
 
 use flate2::bufread::ZlibDecoder;
+use uvr_actor::OnceInit;
 use uvr_runtime_core::{BcPackFormat, DecompressionCodec};
 
 use crate::error::{DecompressErrorKind, XcrdError};
@@ -252,15 +252,24 @@ fn decompress_block_compressed(input: &[u8], expected_len: usize) -> Result<Vec<
     }
 }
 
-static BC1_TABLES: OnceLock<(bcpack::bc1::Window, bcpack::bc1::QuadTable)> = OnceLock::new();
+struct Bc1Tables {
+    window: bcpack::bc1::Window,
+    quads: bcpack::bc1::QuadTable,
+}
 
-fn bc1_tables() -> &'static (bcpack::bc1::Window, bcpack::bc1::QuadTable) {
-    BC1_TABLES.get_or_init(|| {
-        (
-            bcpack::bc1::Window::default_table(),
-            bcpack::bc1::QuadTable::default_table(),
-        )
-    })
+impl Bc1Tables {
+    fn build() -> Self {
+        Self {
+            window: bcpack::bc1::Window::default_table(),
+            quads: bcpack::bc1::QuadTable::default_table(),
+        }
+    }
+}
+
+static BC1_TABLES: OnceInit<Bc1Tables> = OnceInit::new();
+
+fn bc1_tables() -> &'static Bc1Tables {
+    BC1_TABLES.get_or_init(Bc1Tables::build)
 }
 
 const fn bcpack_mode(format: BcPackFormat) -> bcpack::format::Mode {
@@ -310,9 +319,9 @@ fn decompress_bcpack(
         };
     }
     let blocks = expected_len / block_bytes;
+    let tables = bc1_tables();
     let decoded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let (window, quads) = bc1_tables();
-        bcpack::decode_chunk(mode, input, blocks, window, quads)
+        bcpack::decode_chunk(mode, input, blocks, &tables.window, &tables.quads)
     }))
     .map_err(|_| XcrdError::DecompressionFailed {
         codec,
@@ -331,7 +340,7 @@ fn decompress_bcpack(
     Ok(decoded.blocks)
 }
 
-pub fn decompress(
+pub(crate) fn decompress(
     input: &[u8],
     expected_uncompressed_len: usize,
     codec: DecompressionCodec,

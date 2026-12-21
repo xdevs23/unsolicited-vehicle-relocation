@@ -14,6 +14,7 @@ bcpack.workspace = true
 flate2.workspace = true
 io-uring.workspace = true
 rustix.workspace = true
+uvr-actor.workspace = true
 uvr-bridge-abi.workspace = true
 uvr-guest-mem.workspace = true
 uvr-registry-core.workspace = true

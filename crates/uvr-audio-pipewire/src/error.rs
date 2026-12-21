@@ -18,7 +18,7 @@ pub enum PipeWireError {
     StreamCreateFailed,
     StreamConnectFailed { code: i32 },
     LoopStartFailed { code: i32 },
-    LockPoisoned,
+    ReactorUnavailable,
     Codec { source: AudioCodecError },
 }
 
@@ -33,7 +33,7 @@ impl PipeWireError {
             | Self::StreamCreateFailed
             | Self::StreamConnectFailed { .. }
             | Self::LoopStartFailed { .. }
-            | Self::LockPoisoned
+            | Self::ReactorUnavailable
             | Self::Codec { .. } => false,
         }
     }
@@ -64,7 +64,10 @@ impl PipeWireError {
                 operation: "pw_thread_loop_start",
                 code: Some(*code),
             },
-            Self::LockPoisoned => AudioBackendFailure::LockPoisoned,
+            Self::ReactorUnavailable => AudioBackendFailure::OperationFailed {
+                operation: "pipewire_reactor",
+                code: None,
+            },
             Self::Codec { source } => match source {
                 AudioCodecError::InvalidSampleRate { sample_rate_hz } => {
                     AudioBackendFailure::InvalidFormat {
@@ -124,7 +127,7 @@ impl fmt::Display for PipeWireError {
             Self::LoopStartFailed { code } => {
                 write!(f, "pw_thread_loop_start failed with code {code}")
             }
-            Self::LockPoisoned => f.write_str("PipeWire audio backend lock poisoned"),
+            Self::ReactorUnavailable => f.write_str("PipeWire control reactor is unavailable"),
             Self::Codec { source } => {
                 write!(f, "PipeWire audio decode/conversion failed: {source}")
             }
@@ -144,7 +147,7 @@ impl Error for PipeWireError {
             | Self::StreamCreateFailed
             | Self::StreamConnectFailed { .. }
             | Self::LoopStartFailed { .. }
-            | Self::LockPoisoned => None,
+            | Self::ReactorUnavailable => None,
         }
     }
 }

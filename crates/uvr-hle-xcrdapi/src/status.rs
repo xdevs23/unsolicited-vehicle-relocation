@@ -3,22 +3,54 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::num::NonZeroU64;
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
+use uvr_actor::{Actor, ActorHandle, ConsistentCell, Flow, Intake, ReplySender, spawn};
 use uvr_runtime_core::{CarrierHost, FenceSignalSink, StreamCompletion};
 
 use crate::abi::DStorageErrorRecord;
 use crate::error::{HRESULT_E_INVALIDARG, HRESULT_E_PENDING, HRESULT_S_OK, XcrdError};
 
-#[derive(Debug, Clone, Copy)]
-struct StatusSlot {
-    completed: bool,
-    hresult: u64,
+const PENDING_BIT: u64 = 1u64 << 63;
+const PENDING_SLOT_VALUE: u64 = PENDING_BIT | HRESULT_E_PENDING;
+const HRESULT_MASK: u64 = 0x0000_0000_FFFF_FFFF;
+
+pub(crate) struct LateSlot<T: ?Sized> {
+    cell: ConsistentCell<Option<Arc<T>>>,
+}
+
+impl<T: ?Sized> Clone for LateSlot<T> {
+    fn clone(&self) -> Self {
+        Self {
+            cell: self.cell.clone(),
+        }
+    }
+}
+
+impl<T: ?Sized> LateSlot<T> {
+    #[must_use]
+    pub(crate) fn new() -> Self {
+        Self {
+            cell: ConsistentCell::new(None),
+        }
+    }
+
+    pub(crate) fn set(&self, value: Arc<T>) -> bool {
+        self.cell.modify(|current| match current {
+            Some(existing) => (Some(Arc::clone(existing)), false),
+            None => (Some(value), true),
+        })
+    }
+
+    #[must_use]
+    pub(crate) fn get(&self) -> Option<Arc<T>> {
+        self.cell.read().as_ref().map(Arc::clone)
+    }
 }
 
 pub struct StatusArrayState {
-    slots: Mutex<Vec<StatusSlot>>,
-    ready: Condvar,
+    slots: Box<[AtomicU64]>,
 }
 
 impl StatusArrayState {
@@ -30,65 +62,43 @@ impl StatusArrayState {
         slots
             .try_reserve_exact(capacity)
             .map_err(|source| XcrdError::AllocationCapacity { source })?;
-        slots.resize(
-            capacity,
-            StatusSlot {
-                completed: true,
-                hresult: HRESULT_S_OK,
-            },
-        );
+        for _ in 0..capacity {
+            slots.push(AtomicU64::new(HRESULT_S_OK));
+        }
         Ok(Self {
-            slots: Mutex::new(slots),
-            ready: Condvar::new(),
+            slots: slots.into_boxed_slice(),
         })
     }
 
-    fn lock_slots(&self) -> Result<MutexGuard<'_, Vec<StatusSlot>>, XcrdError> {
-        self.slots.lock().map_err(|_| XcrdError::StatePoisoned)
-    }
-
     pub fn reset_slot(&self, index: usize) -> Result<(), XcrdError> {
-        let mut guard = self.lock_slots()?;
-        let slot = guard.get_mut(index).ok_or(XcrdError::InvalidArgument)?;
-        slot.completed = false;
-        slot.hresult = HRESULT_E_PENDING;
+        let slot = self.slots.get(index).ok_or(XcrdError::InvalidArgument)?;
+        slot.store(PENDING_SLOT_VALUE, Ordering::Release);
         Ok(())
     }
 
     pub fn mark_complete(&self, index: usize, hresult: u64) {
-        if let Ok(mut guard) = self.slots.lock()
-            && let Some(slot) = guard.get_mut(index)
-        {
-            slot.completed = true;
-            slot.hresult = hresult;
-            self.ready.notify_all();
+        if let Some(slot) = self.slots.get(index) {
+            slot.store(hresult & HRESULT_MASK, Ordering::Release);
         }
     }
 
     #[must_use]
     pub fn is_complete(&self, index: usize) -> bool {
         self.slots
-            .lock()
-            .ok()
-            .and_then(|guard| guard.get(index).map(|slot| slot.completed))
-            .unwrap_or(true)
+            .get(index)
+            .is_none_or(|slot| (slot.load(Ordering::Acquire) & PENDING_BIT) == 0)
     }
 
     #[must_use]
     pub fn hresult(&self, index: usize) -> u64 {
-        self.slots
-            .lock()
-            .ok()
-            .and_then(|guard| {
-                guard.get(index).map(|slot| {
-                    if slot.completed {
-                        slot.hresult
-                    } else {
-                        HRESULT_E_PENDING
-                    }
-                })
-            })
-            .unwrap_or(HRESULT_E_INVALIDARG)
+        self.slots.get(index).map_or(HRESULT_E_INVALIDARG, |slot| {
+            let raw = slot.load(Ordering::Acquire);
+            if (raw & PENDING_BIT) != 0 {
+                HRESULT_E_PENDING
+            } else {
+                raw
+            }
+        })
     }
 }
 
@@ -119,50 +129,42 @@ pub struct StagedBarrier {
     pub action: BarrierAction,
 }
 
-struct BarrierTrackerInner {
+pub struct QueueBarrierTracker {
     completed_watermark: u64,
     completed_ahead: BTreeSet<u64>,
     failed_seqs: BTreeMap<u64, u64>,
     active_barriers: VecDeque<StagedBarrier>,
 }
 
-pub struct QueueBarrierTracker {
-    dispatch_lock: Mutex<()>,
-    inner: Mutex<BarrierTrackerInner>,
-}
-
 impl QueueBarrierTracker {
     #[must_use]
     pub const fn new() -> Self {
         Self {
-            dispatch_lock: Mutex::new(()),
-            inner: Mutex::new(BarrierTrackerInner {
-                completed_watermark: 0,
-                completed_ahead: BTreeSet::new(),
-                failed_seqs: BTreeMap::new(),
-                active_barriers: VecDeque::new(),
-            }),
+            completed_watermark: 0,
+            completed_ahead: BTreeSet::new(),
+            failed_seqs: BTreeMap::new(),
+            active_barriers: VecDeque::new(),
         }
     }
 
-    fn flush_ready(inner: &mut BarrierTrackerInner) -> Vec<(BarrierAction, u64)> {
+    fn flush_ready(&mut self) -> Vec<(BarrierAction, u64)> {
         let mut ready = Vec::new();
-        while let Some(front) = inner.active_barriers.front() {
-            if front.end_seq > inner.completed_watermark {
+        while let Some(front) = self.active_barriers.front() {
+            if front.end_seq > self.completed_watermark {
                 break;
             }
-            let Some(barrier) = inner.active_barriers.pop_front() else {
+            let Some(barrier) = self.active_barriers.pop_front() else {
                 break;
             };
             let hr = if matches!(barrier.action, BarrierAction::Status { .. })
                 && barrier.end_seq > barrier.start_seq
             {
-                let first_err = inner
+                let first_err = self
                     .failed_seqs
                     .range((barrier.start_seq.saturating_add(1))..=barrier.end_seq)
                     .next()
                     .map_or(HRESULT_S_OK, |(_, &err_hr)| err_hr);
-                inner.failed_seqs = inner
+                self.failed_seqs = self
                     .failed_seqs
                     .split_off(&(barrier.end_seq.saturating_add(1)));
                 first_err
@@ -222,229 +224,178 @@ impl QueueBarrierTracker {
         }
     }
 
-    pub fn activate_barriers(&self, barriers: Vec<StagedBarrier>) {
+    pub fn activate_barriers(&mut self, barriers: Vec<StagedBarrier>) {
         if barriers.is_empty() {
             return;
         }
-        let dispatch_guard = self.dispatch_lock.lock();
-        let ready = if let Ok(mut guard) = self.inner.lock() {
-            guard.active_barriers.extend(barriers);
-            Self::flush_ready(&mut guard)
-        } else {
-            barriers
-                .into_iter()
-                .filter_map(|b| match b.action {
-                    BarrierAction::Status { .. } => {
-                        Some((b.action, XcrdError::StatePoisoned.to_hresult()))
-                    }
-                    BarrierAction::Event { event_handle, .. } => {
-                        eprintln!(
-                            "uvr-hle-xcrdapi: dropped host event 0x{:x} on poisoned barrier tracker",
-                            event_handle.get()
-                        );
-                        None
-                    }
-                    BarrierAction::FenceSignal {
-                        fence_handle,
-                        value,
-                        ..
-                    } => {
-                        eprintln!(
-                            "uvr-hle-xcrdapi: dropped fence signal 0x{fence_handle:x}={value} on poisoned barrier tracker"
-                        );
-                        None
-                    }
-                })
-                .collect()
-        };
+        self.active_barriers.extend(barriers);
+        let ready = self.flush_ready();
         Self::notify_ready(ready);
-        drop(dispatch_guard);
     }
 
-    pub fn complete_seq(&self, seq: u64, hresult: u64) {
+    pub fn complete_seq(&mut self, seq: u64, hresult: u64) {
         if seq == 0 {
             return;
         }
-        let dispatch_guard = self.dispatch_lock.lock();
-        let ready = if let Ok(mut guard) = self.inner.lock() {
-            if hresult != HRESULT_S_OK {
-                guard.failed_seqs.extend([(seq, hresult)]);
-            }
-            if seq == guard.completed_watermark.saturating_add(1) {
-                guard.completed_watermark = seq;
-                loop {
-                    let next = guard.completed_watermark.saturating_add(1);
-                    if !guard.completed_ahead.remove(&next) {
-                        break;
-                    }
-                    guard.completed_watermark = next;
+        if hresult != HRESULT_S_OK {
+            self.failed_seqs.extend([(seq, hresult)]);
+        }
+        if seq == self.completed_watermark.saturating_add(1) {
+            self.completed_watermark = seq;
+            loop {
+                let next = self.completed_watermark.saturating_add(1);
+                if !self.completed_ahead.remove(&next) {
+                    break;
                 }
-            } else if seq > guard.completed_watermark {
-                guard.completed_ahead.extend([seq]);
+                self.completed_watermark = next;
             }
-            Self::flush_ready(&mut guard)
-        } else {
-            Vec::new()
-        };
+        } else if seq > self.completed_watermark {
+            self.completed_ahead.extend([seq]);
+        }
+        let ready = self.flush_ready();
         Self::notify_ready(ready);
-        drop(dispatch_guard);
     }
 }
 
 pub struct QueueErrorTracker {
-    record: Mutex<DStorageErrorRecord>,
+    record: DStorageErrorRecord,
 }
 
 impl QueueErrorTracker {
     #[must_use]
     pub const fn new() -> Self {
         Self {
-            record: Mutex::new(DStorageErrorRecord {
+            record: DStorageErrorRecord {
                 failure_count: 0,
                 pad0: 0,
                 first_failure_hresult: 0,
                 first_failure_command_type: 0,
-            }),
+            },
         }
     }
 
-    pub fn record_failure(&self, hresult: u64, command_type: u32) {
-        if let Ok(mut guard) = self.record.lock() {
-            if guard.failure_count == 0 {
-                guard.first_failure_hresult = hresult_low_u32(hresult).cast_signed();
-                guard.first_failure_command_type = command_type;
-            }
-            guard.failure_count = guard.failure_count.saturating_add(1);
+    pub fn record_failure(&mut self, hresult: u64, command_type: u32) {
+        if self.record.failure_count == 0 {
+            self.record.first_failure_hresult = hresult_low_u32(hresult).cast_signed();
+            self.record.first_failure_command_type = command_type;
         }
+        self.record.failure_count = self.record.failure_count.saturating_add(1);
     }
 
-    pub fn restore_if_empty(&self, record: DStorageErrorRecord) {
-        if record.failure_count == 0 {
-            return;
-        }
-        if let Ok(mut guard) = self.record.lock()
-            && guard.failure_count == 0
-        {
-            *guard = record;
+    pub fn restore_if_empty(&mut self, record: DStorageErrorRecord) {
+        if record.failure_count != 0 && self.record.failure_count == 0 {
+            self.record = record;
         }
     }
 
     #[must_use]
-    pub fn take_record(&self) -> DStorageErrorRecord {
-        let empty = DStorageErrorRecord {
+    pub fn take_record(&mut self) -> DStorageErrorRecord {
+        let snapshot = self.record;
+        self.record = DStorageErrorRecord {
             failure_count: 0,
             pad0: 0,
             first_failure_hresult: 0,
             first_failure_command_type: 0,
         };
-        if let Ok(mut guard) = self.record.lock() {
-            let snapshot = *guard;
-            *guard = empty;
-            snapshot
-        } else {
-            empty
-        }
+        snapshot
     }
 }
 
-pub struct QueueInFlightGate {
-    pending: Mutex<usize>,
-    drained: Condvar,
+enum CompletionHubCommand {
+    Push(StreamCompletion),
+    WaitNext(ReplySender<Option<StreamCompletion>>),
+    Close,
 }
 
-impl QueueInFlightGate {
-    #[must_use]
-    pub const fn new() -> Self {
-        Self {
-            pending: Mutex::new(0),
-            drained: Condvar::new(),
-        }
-    }
-
-    #[must_use]
-    pub fn pending_count(&self) -> Option<usize> {
-        self.pending.lock().ok().map(|guard| *guard)
-    }
-
-    pub fn add_in_flight(&self, count: usize) {
-        if count == 0 {
-            return;
-        }
-        if let Ok(mut guard) = self.pending.lock() {
-            *guard = guard.saturating_add(count);
-        }
-    }
-
-    pub fn finish_one(&self) {
-        if let Ok(mut guard) = self.pending.lock() {
-            *guard = guard.saturating_sub(1);
-            if *guard == 0 {
-                self.drained.notify_all();
-            }
-        }
-    }
-
-    pub fn wait_drained(&self) {
-        if let Ok(mut guard) = self.pending.lock() {
-            while *guard > 0 {
-                match self.drained.wait(guard) {
-                    Ok(next) => guard = next,
-                    Err(_) => break,
-                }
-            }
-        }
-    }
-}
-
-struct CompletionHubInner {
+struct CompletionHubActor {
     queue: VecDeque<StreamCompletion>,
+    waiters: VecDeque<ReplySender<Option<StreamCompletion>>>,
     closed: bool,
 }
 
+impl Actor for CompletionHubActor {
+    type Message = CompletionHubCommand;
+
+    fn handle(&mut self, message: Self::Message) -> Flow {
+        match message {
+            CompletionHubCommand::Push(item) => {
+                if let Some(waiter) = self.waiters.pop_front() {
+                    waiter.send(Some(item));
+                } else {
+                    self.queue.push_back(item);
+                }
+            }
+            CompletionHubCommand::WaitNext(reply) => {
+                if let Some(item) = self.queue.pop_front() {
+                    reply.send(Some(item));
+                } else if self.closed {
+                    reply.send(None);
+                } else {
+                    self.waiters.push_back(reply);
+                }
+            }
+            CompletionHubCommand::Close => {
+                self.closed = true;
+                for waiter in self.waiters.drain(..) {
+                    waiter.send(None);
+                }
+            }
+        }
+        Flow::Continue
+    }
+
+    fn on_stop(&mut self) {
+        for waiter in self.waiters.drain(..) {
+            waiter.send(None);
+        }
+    }
+}
+
+#[derive(Clone)]
 pub struct CompletionHub {
-    inner: Mutex<CompletionHubInner>,
-    ready: Condvar,
+    handle: Option<ActorHandle<CompletionHubCommand>>,
 }
 
 impl CompletionHub {
     #[must_use]
-    pub const fn new() -> Self {
-        Self {
-            inner: Mutex::new(CompletionHubInner {
-                queue: VecDeque::new(),
-                closed: false,
-            }),
-            ready: Condvar::new(),
-        }
+    pub fn new() -> Self {
+        let actor = CompletionHubActor {
+            queue: VecDeque::new(),
+            waiters: VecDeque::new(),
+            closed: false,
+        };
+        let handle = match spawn("uvr-xcrd-hub", Intake::unbounded(), actor) {
+            Ok(handle) => Some(handle),
+            Err(err) => {
+                eprintln!("uvr-hle-xcrdapi: failed to spawn completion hub actor: {err}");
+                None
+            }
+        };
+        Self { handle }
     }
 
     pub fn push(&self, completion: StreamCompletion) {
-        if let Ok(mut guard) = self.inner.lock() {
-            guard.queue.push_back(completion);
-            self.ready.notify_one();
+        if let Some(handle) = &self.handle
+            && handle.tell(CompletionHubCommand::Push(completion)).is_err()
+        {
+            eprintln!("uvr-hle-xcrdapi: completion hub stopped before accepting completion");
         }
     }
 
     pub fn close(&self) {
-        if let Ok(mut guard) = self.inner.lock() {
-            guard.closed = true;
-            self.ready.notify_all();
+        if let Some(handle) = &self.handle
+            && handle.tell(CompletionHubCommand::Close).is_err()
+        {
+            handle.stop();
         }
     }
 
     pub fn wait_next(&self) -> Result<Option<StreamCompletion>, XcrdError> {
-        let mut guard = self.inner.lock().map_err(|_| XcrdError::StatePoisoned)?;
-        loop {
-            if let Some(item) = guard.queue.pop_front() {
-                return Ok(Some(item));
-            }
-            if guard.closed {
-                return Ok(None);
-            }
-            guard = self
-                .ready
-                .wait(guard)
-                .map_err(|_| XcrdError::StatePoisoned)?;
-        }
+        let Some(handle) = &self.handle else {
+            return Err(XcrdError::ActorStopped);
+        };
+        handle
+            .ask(CompletionHubCommand::WaitNext)
+            .map_err(|_| XcrdError::ActorStopped)
     }
 }

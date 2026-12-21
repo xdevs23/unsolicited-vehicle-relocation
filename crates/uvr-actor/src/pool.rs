@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-use std::cmp::Ordering;
 use std::collections::VecDeque;
 use std::num::NonZeroUsize;
 use std::panic::{self, AssertUnwindSafe};
@@ -10,92 +9,17 @@ use std::thread::{self, JoinHandle};
 use crate::error::{PoolClosedError, SpawnError};
 use crate::fork_join::default_parallelism;
 use crate::handle::validate_thread_name;
+use crate::pool_types::{HeadroomGate, PRIORITY_COUNT, PoolMetrics, Priority, UnlimitedHeadroom};
 use crate::reply::{ReplyReceiver, reply_channel};
 use crate::sync::{lock_unpoisoned, wait_unpoisoned};
 
-const PRIORITY_COUNT: usize = 4;
-
 type BoxedJob = Box<dyn FnOnce() + Send + 'static>;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum Priority {
-    Critical,
-    High,
-    Normal,
-    Background,
-}
-
-impl Priority {
-    pub const DISPATCH_ORDER: [Self; PRIORITY_COUNT] =
-        [Self::Critical, Self::High, Self::Normal, Self::Background];
-
-    #[must_use]
-    pub const fn weight(self) -> u8 {
-        match self {
-            Self::Background => 0,
-            Self::Normal => 1,
-            Self::High => 2,
-            Self::Critical => 3,
-        }
-    }
-
-    #[must_use]
-    pub const fn lane_index(self) -> usize {
-        match self {
-            Self::Critical => 0,
-            Self::High => 1,
-            Self::Normal => 2,
-            Self::Background => 3,
-        }
-    }
-}
-
-impl Ord for Priority {
-    fn cmp(&self, other: &Self) -> Ordering {
-        self.weight().cmp(&other.weight())
-    }
-}
-
-impl PartialOrd for Priority {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct PoolMetrics {
-    pub worker_count: usize,
-    pub active_workers: usize,
-    pub active_by_priority: [usize; PRIORITY_COUNT],
-    pub queued_by_priority: [usize; PRIORITY_COUNT],
-    pub panicked_jobs: usize,
-    pub panicked_gates: usize,
-    pub panicked_workers: usize,
-}
-
-impl PoolMetrics {
-    #[must_use]
-    pub const fn active_for(self, priority: Priority) -> usize {
-        self.active_by_priority[priority.lane_index()]
-    }
-
-    #[must_use]
-    pub const fn queued_for(self, priority: Priority) -> usize {
-        self.queued_by_priority[priority.lane_index()]
-    }
-}
-
-pub trait HeadroomGate: Send + Sync + 'static {
-    fn permit(&self, priority: Priority, metrics: PoolMetrics) -> bool;
-}
-
-#[derive(Debug, Clone, Copy, Default)]
-pub struct UnlimitedHeadroom;
-
-impl HeadroomGate for UnlimitedHeadroom {
-    fn permit(&self, _: Priority, _: PoolMetrics) -> bool {
-        true
-    }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ShutdownMode {
+    Running,
+    Draining,
+    Closed,
 }
 
 struct PoolState {
@@ -107,7 +31,7 @@ struct PoolState {
     panicked_gates: usize,
     panicked_workers: usize,
     change_epoch: u64,
-    closed: bool,
+    shutdown: ShutdownMode,
 }
 
 impl PoolState {
@@ -121,8 +45,12 @@ impl PoolState {
             panicked_gates: 0,
             panicked_workers: 0,
             change_epoch: 0,
-            closed: false,
+            shutdown: ShutdownMode::Running,
         }
+    }
+
+    fn has_queued_jobs(&self) -> bool {
+        self.lanes.iter().any(|lane| !lane.is_empty())
     }
 
     fn bump_epoch(&mut self) {
@@ -195,7 +123,7 @@ struct PoolShared {
 impl PoolShared {
     fn submit_boxed(&self, priority: Priority, job: BoxedJob) -> Result<(), PoolClosedError> {
         let mut state = lock_unpoisoned(&self.state);
-        if state.closed {
+        if state.shutdown != ShutdownMode::Running {
             return Err(PoolClosedError);
         }
         state.lanes[priority.lane_index()].push_back(job);
@@ -212,10 +140,20 @@ impl PoolShared {
         self.wake.notify_all();
     }
 
+    fn begin_drain(&self) {
+        let mut state = lock_unpoisoned(&self.state);
+        if state.shutdown == ShutdownMode::Running {
+            state.shutdown = ShutdownMode::Draining;
+            state.bump_epoch();
+        }
+        drop(state);
+        self.wake.notify_all();
+    }
+
     fn shutdown(&self) {
         let remaining = {
             let mut state = lock_unpoisoned(&self.state);
-            state.closed = true;
+            state.shutdown = ShutdownMode::Closed;
             state.bump_epoch();
             state.drain_all_jobs()
         };
@@ -274,7 +212,7 @@ fn evaluate_gate_outside_lock(
 fn take_next_job(shared: &PoolShared) -> Option<(Priority, BoxedJob)> {
     let mut state = lock_unpoisoned(&shared.state);
     loop {
-        if state.closed {
+        if state.shutdown == ShutdownMode::Closed {
             return None;
         }
         if let Some(taken) = state.pop_lane(Priority::Critical) {
@@ -283,6 +221,9 @@ fn take_next_job(shared: &PoolShared) -> Option<(Priority, BoxedJob)> {
 
         let eligible = state.eligible_gated_lanes();
         if !eligible.iter().any(|&ready| ready) {
+            if state.shutdown == ShutdownMode::Draining && !state.has_queued_jobs() {
+                return None;
+            }
             state = wait_unpoisoned(&shared.wake, state);
             continue;
         }
@@ -297,7 +238,7 @@ fn take_next_job(shared: &PoolShared) -> Option<(Priority, BoxedJob)> {
         state = lock_unpoisoned(&shared.state);
         state.panicked_gates += gate_panics;
 
-        if state.closed {
+        if state.shutdown == ShutdownMode::Closed {
             return None;
         }
         if let Some(taken) = state.pop_lane(Priority::Critical) {
@@ -308,6 +249,9 @@ fn take_next_job(shared: &PoolShared) -> Option<(Priority, BoxedJob)> {
                 return Some(taken);
             }
             continue;
+        }
+        if state.shutdown == ShutdownMode::Draining && !state.has_queued_jobs() {
+            return None;
         }
         if state.change_epoch == observed_epoch {
             state = wait_unpoisoned(&shared.wake, state);
@@ -469,15 +413,24 @@ impl PriorityPool {
     pub fn shutdown(&self) {
         self.handle.shared.shutdown();
     }
-}
 
-impl Drop for PriorityPool {
-    fn drop(&mut self) {
-        self.handle.shared.shutdown();
+    pub fn drain_and_shutdown(mut self) {
+        self.handle.shared.begin_drain();
+        self.join_workers();
+    }
+
+    fn join_workers(&mut self) {
         for handle in self.workers.drain(..) {
             if handle.join().is_err() {
                 self.handle.shared.record_worker_panic();
             }
         }
+    }
+}
+
+impl Drop for PriorityPool {
+    fn drop(&mut self) {
+        self.handle.shared.shutdown();
+        self.join_workers();
     }
 }

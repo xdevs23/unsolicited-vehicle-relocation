@@ -3,7 +3,6 @@
 use std::fs;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::thread;
 
 use uvr_bridge_abi::{ComInterfaceId, ComProxyHeader};
 use uvr_runtime_core::{ApiStatus, ComDispatcher, DecompressionCodec};
@@ -14,18 +13,21 @@ use crate::abi::{
     DSTORAGE_MAX_QUEUE_CAPACITY, DSTORAGE_SOURCE_FILE, DSTORAGE_SOURCE_MEMORY, DStorageErrorRecord,
     DStorageQueueDesc, DStorageRequest, IID_IDSTORAGE_QUEUE2,
 };
-use crate::decompress::decompress;
 use crate::error::{
     DecompressErrorKind, HRESULT_E_ABORT, HRESULT_E_INVALIDARG, HRESULT_E_NOTIMPL,
     HRESULT_E_PENDING, HRESULT_S_OK, XcrdError,
 };
 use crate::queue::{QueueState, resolve_com_proxy_handle};
-use crate::status::{BarrierAction, QueueBarrierTracker, StagedBarrier, StatusArrayState};
+use crate::status::{
+    BarrierAction, LateSlot, QueueBarrierTracker, StagedBarrier, StatusArrayState,
+};
 
 use super::block_codec::build_codec_fixtures;
+use super::event_waiter::TestEventRouter;
 use super::{
-    TempDir, create_factory, create_queue, create_status_array, ensure_test_vtables_registered,
-    len_u32, make_file_request, make_proxy, mut_ptr_u64, open_file, ptr_u64, test_vtbl_addr,
+    TempDir, create_factory, create_queue, create_status_array, decompress,
+    ensure_test_vtables_registered, len_u32, make_file_request, make_proxy, mut_ptr_u64, open_file,
+    ptr_u64, test_vtbl_addr,
 };
 
 const GARBAGE_HIGH_32: u64 = 0xDEAD_BEEF_0000_0000;
@@ -76,7 +78,7 @@ fn multi_submit_and_out_of_order_status_barriers_wait_for_earlier_reads() {
         Ok(arr) => Arc::new(arr),
         Err(err) => panic!("StatusArrayState::new failed: {err}"),
     };
-    let tracker = QueueBarrierTracker::new();
+    let mut tracker = QueueBarrierTracker::new();
 
     assert!(status.reset_slot(0).is_ok());
     assert!(status.reset_slot(1).is_ok());
@@ -132,6 +134,7 @@ fn cross_submit_status_barrier_waits_for_previously_submitted_read() {
         panic!("write failed: {err}");
     }
     let module = XcrdModule::new();
+    let events = TestEventRouter::attach(&module);
     let factory = create_factory(&module);
     let win_path = format!("Z:{}", file_path.display().to_string().replace('/', "\\"));
     let file_handle = open_file(&module, factory, &win_path);
@@ -168,17 +171,13 @@ fn cross_submit_status_barrier_waits_for_previously_submitted_read() {
             .return_value,
         HRESULT_S_OK
     );
+    events.submit_and_wait(&module, queue, false);
     assert_eq!(
-        module.invoke_com(q_id, queue, 6, &[]).return_value,
-        HRESULT_S_OK
+        module
+            .invoke_com(st_id, status_handle, 3, &[0])
+            .return_value,
+        1
     );
-    while module
-        .invoke_com(st_id, status_handle, 3, &[0])
-        .return_value
-        == 0
-    {
-        thread::yield_now();
-    }
     assert_eq!(
         module
             .invoke_com(st_id, status_handle, 4, &[0])
@@ -196,6 +195,7 @@ fn cross_submit_status_barrier_waits_for_previously_submitted_read() {
 #[test]
 fn win64_upper_32_bit_garbage_is_masked_and_out_of_range_status_completes() {
     let module = XcrdModule::new();
+    let events = TestEventRouter::attach(&module);
     let factory = create_factory(&module);
     let fac_id = ComInterfaceId::DStorageFactory.as_u32();
     let q_id = ComInterfaceId::DStorageQueue.as_u32();
@@ -238,17 +238,13 @@ fn win64_upper_32_bit_garbage_is_masked_and_out_of_range_status_completes() {
             .return_value,
         HRESULT_S_OK
     );
+    events.submit_and_wait(&module, queue, false);
     assert_eq!(
-        module.invoke_com(q_id, queue, 6, &[]).return_value,
-        HRESULT_S_OK
+        module
+            .invoke_com(st_id, status_handle, 3, &[GARBAGE_HIGH_32 | 2])
+            .return_value,
+        1
     );
-    while module
-        .invoke_com(st_id, status_handle, 3, &[GARBAGE_HIGH_32 | 2])
-        .return_value
-        == 0
-    {
-        thread::yield_now();
-    }
     assert_eq!(
         module
             .invoke_com(st_id, status_handle, 4, &[GARBAGE_HIGH_32 | 2])
@@ -395,20 +391,19 @@ fn zlib_trailing_bytes_inflight_cancel_queue2_and_unimplemented_slots() {
     let mut dst = [0u8; 9];
     let req = make_memory_request(src, &mut dst, 0xABCD_0001);
     let files = std::collections::HashMap::new();
-    let page_store = std::sync::OnceLock::new();
-    let telemetry = std::sync::Arc::new(std::sync::OnceLock::new());
+    let page_store = LateSlot::new();
+    let telemetry = LateSlot::new();
     assert!(!crate::queue_request::stage_request(
         &mut qstate,
         ptr_u64(&raw const req),
         &files,
         &page_store,
     ));
-    let (jobs, _, _) = qstate.drain_for_submit(|| 1, &telemetry);
+    let (jobs, _) = qstate.drain_for_submit(0, None, || 1, &telemetry);
     assert_eq!(jobs.len(), 1);
     assert!(!jobs[0].meta.cancelled.load(Ordering::Acquire));
-    let (barriers, seqs) = qstate.cancel_with_tag(0xFFFF_0000, 0xABCD_0000);
+    let seqs = qstate.cancel_with_tag(0xFFFF_0000, 0xABCD_0000);
     assert_eq!(seqs, [] as [u64; 0]);
-    drop(barriers);
     assert!(jobs[0].meta.cancelled.load(Ordering::Acquire));
 
     let req2 = make_memory_request(src, &mut dst, 0x1111_0001);
@@ -424,12 +419,11 @@ fn zlib_trailing_bytes_inflight_cancel_queue2_and_unimplemented_slots() {
         &files,
         &page_store,
     ));
-    let (jobs2, _, _) = qstate.drain_for_submit(|| 2, &telemetry);
+    let (jobs2, _) = qstate.drain_for_submit(0, None, || 2, &telemetry);
     assert_eq!(jobs2.len(), 2);
     assert!(!jobs2[0].meta.cancelled.load(Ordering::Acquire));
-    let (barriers2, seqs2) = qstate.cancel_all();
+    let seqs2 = qstate.cancel_all();
     assert_eq!(seqs2, [] as [u64; 0]);
-    drop(barriers2);
     assert!(jobs2[0].meta.cancelled.load(Ordering::Acquire));
     assert!(jobs2[1].meta.cancelled.load(Ordering::Acquire));
 }

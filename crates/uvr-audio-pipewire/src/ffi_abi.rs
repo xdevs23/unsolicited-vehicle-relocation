@@ -4,20 +4,24 @@
 compile_error!("uvr-audio-pipewire requires x86_64 Linux");
 
 use std::ffi::{CStr, c_char, c_int, c_void};
-use std::mem::{offset_of, size_of};
+use std::mem::{align_of, offset_of, size_of};
 use std::ptr;
-use std::sync::OnceLock;
+
+use uvr_actor::OnceInit;
 
 use crate::error::PipeWireError;
 
 const RTLD_LAZY: c_int = 0x0001;
 const RTLD_LOCAL: c_int = 0x0000;
 
-// SAFETY: Standard POSIX dynamic linker entry points provided by libc on Linux x86_64;
+static PIPEWIRE_LIB: OnceInit<Result<PipeWireLib, LibraryLoadError>> = OnceInit::new();
+
+// SAFETY: Standard POSIX dynamic linker entry points provided by libc;
 // no safe std API dynamically opens `libpipewire-0.3.so.0` at runtime.
 unsafe extern "C" {
     fn dlopen(filename: *const c_char, flags: c_int) -> *mut c_void;
     fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+    fn dlclose(handle: *mut c_void) -> c_int;
 }
 
 #[repr(C)]
@@ -155,6 +159,7 @@ pub(crate) type PwStreamDequeueBufferFn = unsafe extern "C" fn(*mut PwStream) ->
 pub(crate) type PwStreamQueueBufferFn = unsafe extern "C" fn(*mut PwStream, *mut PwBuffer) -> c_int;
 pub(crate) type PwStreamDestroyFn = unsafe extern "C" fn(*mut PwStream);
 
+#[derive(Clone, Copy)]
 pub(crate) struct PipeWireLib {
     pub(crate) init: PwInitFn,
     pub(crate) thread_loop_new: PwThreadLoopNewFn,
@@ -173,13 +178,13 @@ pub(crate) struct PipeWireLib {
 }
 
 #[derive(Clone, Copy)]
-enum LibraryLoadError {
+pub(crate) enum LibraryLoadError {
     LibraryUnavailable,
     MissingSymbol { symbol: &'static str },
 }
 
 impl LibraryLoadError {
-    const fn into_pipewire_error(self) -> PipeWireError {
+    pub(crate) const fn into_pipewire_error(self) -> PipeWireError {
         match self {
             Self::LibraryUnavailable => PipeWireError::LibraryUnavailable,
             Self::MissingSymbol { symbol } => PipeWireError::MissingSymbol { symbol },
@@ -187,97 +192,87 @@ impl LibraryLoadError {
     }
 }
 
-static PIPEWIRE_LIB: OnceLock<Result<PipeWireLib, LibraryLoadError>> = OnceLock::new();
+#[repr(C)]
+union RawSymbol<T: Copy> {
+    raw: *mut c_void,
+    func: T,
+}
 
-fn resolve_raw_symbol(
+/// # Safety
+/// `handle` must be a valid non-null handle returned by `dlopen`, and `T` must be a C ABI
+/// function pointer type whose signature exactly matches the exported symbol named by `name`.
+unsafe fn load_symbol<T: Copy>(
     handle: *mut c_void,
     name: &'static CStr,
-) -> Result<*mut c_void, LibraryLoadError> {
-    // SAFETY: `handle` is a valid non-null `dlopen` handle for `libpipewire-0.3.so.0` and `name`
-    // is a static NUL-terminated ASCII symbol name.
-    let ptr = unsafe { dlsym(handle, name.as_ptr()) };
-    if ptr.is_null() {
+) -> Result<T, LibraryLoadError> {
+    const {
+        assert!(size_of::<T>() == size_of::<*mut c_void>());
+        assert!(align_of::<T>() == align_of::<*mut c_void>());
+    }
+    // SAFETY: Caller guarantees `handle` is a valid non-null `dlopen` handle, and `name` is a
+    // static NUL-terminated C string.
+    let raw = unsafe { dlsym(handle, name.as_ptr()) };
+    if raw.is_null() {
         return Err(LibraryLoadError::MissingSymbol {
             symbol: name.to_str().unwrap_or("unknown"),
         });
     }
-    Ok(ptr)
+    // SAFETY: `raw` is a non-null function symbol returned by POSIX `dlsym` whose C ABI matches
+    // `T` per caller contract, and the compile-time assertion above verifies `T` has identical
+    // size and alignment to `*mut c_void`.
+    Ok(unsafe { RawSymbol::<T> { raw }.func })
 }
 
-macro_rules! load_pw_fn {
-    ($handle:expr, $name:literal, $ty:ty) => {{
-        let raw = resolve_raw_symbol($handle, $name)?;
-        // SAFETY: `raw` is a non-null function symbol resolved from `libpipewire-0.3.so.0` whose
-        // C ABI signature was verified against PipeWire 0.3 headers.
-        unsafe { std::mem::transmute::<*mut c_void, $ty>(raw) }
-    }};
+fn load_symbols(handle: *mut c_void) -> Result<PipeWireLib, LibraryLoadError> {
+    // SAFETY: `handle` is a valid non-null `dlopen` handle for `libpipewire-0.3.so.0`, and each
+    // `Pw*Fn` alias matches the PipeWire 0.3 C ABI for the named symbol.
+    unsafe {
+        Ok(PipeWireLib {
+            init: load_symbol(handle, c"pw_init")?,
+            thread_loop_new: load_symbol(handle, c"pw_thread_loop_new")?,
+            thread_loop_start: load_symbol(handle, c"pw_thread_loop_start")?,
+            thread_loop_stop: load_symbol(handle, c"pw_thread_loop_stop")?,
+            thread_loop_destroy: load_symbol(handle, c"pw_thread_loop_destroy")?,
+            thread_loop_get_loop: load_symbol(handle, c"pw_thread_loop_get_loop")?,
+            thread_loop_lock: load_symbol(handle, c"pw_thread_loop_lock")?,
+            thread_loop_unlock: load_symbol(handle, c"pw_thread_loop_unlock")?,
+            properties_new_dict: load_symbol(handle, c"pw_properties_new_dict")?,
+            stream_new_simple: load_symbol(handle, c"pw_stream_new_simple")?,
+            stream_connect: load_symbol(handle, c"pw_stream_connect")?,
+            stream_dequeue_buffer: load_symbol(handle, c"pw_stream_dequeue_buffer")?,
+            stream_queue_buffer: load_symbol(handle, c"pw_stream_queue_buffer")?,
+            stream_destroy: load_symbol(handle, c"pw_stream_destroy")?,
+        })
+    }
 }
 
 impl PipeWireLib {
-    pub(crate) fn load() -> Result<&'static Self, PipeWireError> {
-        let result = PIPEWIRE_LIB.get_or_init(|| {
-            // SAFETY: Static NUL-terminated SONAME passed to POSIX `dlopen`; handle stays resident
-            // for process lifetime so PipeWire's internal one-time `pw_init` state stays valid.
-            let handle =
-                unsafe { dlopen(c"libpipewire-0.3.so.0".as_ptr(), RTLD_LAZY | RTLD_LOCAL) };
-            if handle.is_null() {
-                return Err(LibraryLoadError::LibraryUnavailable);
+    pub(crate) fn load() -> Result<Self, LibraryLoadError> {
+        *PIPEWIRE_LIB.get_or_init(Self::load_uncached)
+    }
+
+    fn load_uncached() -> Result<Self, LibraryLoadError> {
+        // SAFETY: Static NUL-terminated SONAME passed to POSIX `dlopen`; on success the handle
+        // stays resident for process lifetime so PipeWire's one-time `pw_init` state stays valid.
+        let handle = unsafe { dlopen(c"libpipewire-0.3.so.0".as_ptr(), RTLD_LAZY | RTLD_LOCAL) };
+        if handle.is_null() {
+            return Err(LibraryLoadError::LibraryUnavailable);
+        }
+        match load_symbols(handle) {
+            Ok(lib) => {
+                // SAFETY: `pw_init(NULL, NULL)` is called at most once per process via
+                // `PIPEWIRE_LIB`.
+                unsafe { (lib.init)(ptr::null_mut(), ptr::null_mut()) };
+                Ok(lib)
             }
-            let lib = Self {
-                init: load_pw_fn!(handle, c"pw_init", PwInitFn),
-                thread_loop_new: load_pw_fn!(handle, c"pw_thread_loop_new", PwThreadLoopNewFn),
-                thread_loop_start: load_pw_fn!(
-                    handle,
-                    c"pw_thread_loop_start",
-                    PwThreadLoopStartFn
-                ),
-                thread_loop_stop: load_pw_fn!(handle, c"pw_thread_loop_stop", PwThreadLoopStopFn),
-                thread_loop_destroy: load_pw_fn!(
-                    handle,
-                    c"pw_thread_loop_destroy",
-                    PwThreadLoopDestroyFn
-                ),
-                thread_loop_get_loop: load_pw_fn!(
-                    handle,
-                    c"pw_thread_loop_get_loop",
-                    PwThreadLoopGetLoopFn
-                ),
-                thread_loop_lock: load_pw_fn!(handle, c"pw_thread_loop_lock", PwThreadLoopLockFn),
-                thread_loop_unlock: load_pw_fn!(
-                    handle,
-                    c"pw_thread_loop_unlock",
-                    PwThreadLoopUnlockFn
-                ),
-                properties_new_dict: load_pw_fn!(
-                    handle,
-                    c"pw_properties_new_dict",
-                    PwPropertiesNewDictFn
-                ),
-                stream_new_simple: load_pw_fn!(
-                    handle,
-                    c"pw_stream_new_simple",
-                    PwStreamNewSimpleFn
-                ),
-                stream_connect: load_pw_fn!(handle, c"pw_stream_connect", PwStreamConnectFn),
-                stream_dequeue_buffer: load_pw_fn!(
-                    handle,
-                    c"pw_stream_dequeue_buffer",
-                    PwStreamDequeueBufferFn
-                ),
-                stream_queue_buffer: load_pw_fn!(
-                    handle,
-                    c"pw_stream_queue_buffer",
-                    PwStreamQueueBufferFn
-                ),
-                stream_destroy: load_pw_fn!(handle, c"pw_stream_destroy", PwStreamDestroyFn),
-            };
-            // SAFETY: `pw_init(NULL, NULL)` initializes PipeWire once per process.
-            unsafe { (lib.init)(ptr::null_mut(), ptr::null_mut()) };
-            Ok(lib)
-        });
-        match result {
-            Ok(lib) => Ok(lib),
-            Err(err) => Err(err.into_pipewire_error()),
+            Err(err) => {
+                // SAFETY: `handle` was opened above and no symbols were retained from it.
+                let close_rc = unsafe { dlclose(handle) };
+                if close_rc != 0 {
+                    eprintln!("uvr-audio-pipewire: dlclose failed with code {close_rc}");
+                }
+                Err(err)
+            }
         }
     }
 }

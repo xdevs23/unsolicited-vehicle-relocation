@@ -3,10 +3,11 @@
 use std::collections::HashMap;
 use std::fs;
 use std::io::Write;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use flate2::Compression;
 use flate2::write::ZlibEncoder;
+use uvr_actor::ConsistentCell;
 use uvr_bridge_abi::ComInterfaceId;
 use uvr_runtime_core::{
     ApiStatus, ComDispatcher, PageMappingBatch, PhysicalPageStore, PhysicalPageStoreConsumer,
@@ -22,6 +23,7 @@ use crate::abi::{
 };
 use crate::error::{HRESULT_E_INVALIDARG, HRESULT_S_OK};
 
+use super::event_waiter::TestEventRouter;
 use super::factory_x::{create_factory_x2, create_queue_x2, create_status_array_x};
 use super::{TempDir, len_u32, make_proxy, mut_ptr_u64, ptr_u64, utf16_nul};
 
@@ -44,7 +46,7 @@ const fn zero_request_x(options: u64) -> DStorageRequestX {
 }
 
 struct MockPhysicalPageStore {
-    pages: Mutex<HashMap<u64, Vec<u8>>>,
+    pages: ConsistentCell<HashMap<u64, Vec<u8>>>,
 }
 
 impl MockPhysicalPageStore {
@@ -55,15 +57,13 @@ impl MockPhysicalPageStore {
             assert!(prev.is_none());
         }
         Arc::new(Self {
-            pages: Mutex::new(map),
+            pages: ConsistentCell::new(map),
         })
     }
 
     fn read_page(&self, pfn: u64) -> Vec<u8> {
-        let Ok(guard) = self.pages.lock() else {
-            panic!("mock page store lock poisoned");
-        };
-        match guard.get(&pfn) {
+        let snapshot = self.pages.read();
+        match snapshot.get(&pfn) {
             Some(bytes) => bytes.clone(),
             None => panic!("missing mock pfn {pfn}"),
         }
@@ -86,35 +86,38 @@ impl PhysicalPageStore for MockPhysicalPageStore {
                 status: ApiStatus::InvalidArgument,
             });
         }
-        let Ok(mut guard) = self.pages.lock() else {
-            return Err(RuntimeError::Api {
-                module: "mock-xmem",
-                status: ApiStatus::Fault,
-            });
-        };
-        let mut cursor = 0usize;
-        for (idx, &pfn) in pfns.iter().enumerate() {
-            if cursor >= data.len() {
-                break;
+        self.pages.modify(|current| {
+            let mut next = current.clone();
+            let mut cursor = 0usize;
+            for (idx, &pfn) in pfns.iter().enumerate() {
+                if cursor >= data.len() {
+                    break;
+                }
+                let Some(page) = next.get_mut(&pfn) else {
+                    return (
+                        current.clone(),
+                        Err(RuntimeError::Api {
+                            module: "mock-xmem",
+                            status: ApiStatus::InvalidArgument,
+                        }),
+                    );
+                };
+                let off = if idx == 0 { first_page_offset } else { 0 };
+                let chunk = (PAGE_64K - off).min(data.len() - cursor);
+                page[off..off + chunk].copy_from_slice(&data[cursor..cursor + chunk]);
+                cursor += chunk;
             }
-            let Some(page) = guard.get_mut(&pfn) else {
-                return Err(RuntimeError::Api {
-                    module: "mock-xmem",
-                    status: ApiStatus::InvalidArgument,
-                });
-            };
-            let off = if idx == 0 { first_page_offset } else { 0 };
-            let chunk = (PAGE_64K - off).min(data.len() - cursor);
-            page[off..off + chunk].copy_from_slice(&data[cursor..cursor + chunk]);
-            cursor += chunk;
-        }
-        if cursor != data.len() {
-            return Err(RuntimeError::Api {
-                module: "mock-xmem",
-                status: ApiStatus::InvalidArgument,
-            });
-        }
-        Ok(())
+            if cursor != data.len() {
+                return (
+                    current.clone(),
+                    Err(RuntimeError::Api {
+                        module: "mock-xmem",
+                        status: ApiStatus::InvalidArgument,
+                    }),
+                );
+            }
+            (next, Ok(()))
+        })
     }
 
     fn read_pages(
@@ -132,18 +135,13 @@ impl PhysicalPageStore for MockPhysicalPageStore {
                 status: ApiStatus::InvalidArgument,
             });
         }
-        let Ok(guard) = self.pages.lock() else {
-            return Err(RuntimeError::Api {
-                module: "mock-xmem",
-                status: ApiStatus::Fault,
-            });
-        };
+        let snapshot = self.pages.read();
         let mut cursor = 0usize;
         for (idx, &pfn) in pfns.iter().enumerate() {
             if cursor >= out.len() {
                 break;
             }
-            let Some(page) = guard.get(&pfn) else {
+            let Some(page) = snapshot.get(&pfn) else {
                 return Err(RuntimeError::Api {
                     module: "mock-xmem",
                     status: ApiStatus::InvalidArgument,
@@ -198,18 +196,42 @@ fn open_file_x(module: &XcrdModule, factory: u64, win_path: &str) -> u64 {
     }
 }
 
-fn wait_status_slot(module: &XcrdModule, status_handle: u64, slot: u64) -> u64 {
+fn enqueue_and_wait(
+    module: &XcrdModule,
+    events: &TestEventRouter,
+    queue_handle: u64,
+    status_handle: u64,
+    status_proxy: &uvr_bridge_abi::ComProxyHeader,
+    slot: u64,
+    req: &DStorageRequestX,
+) {
+    let q_iface = ComInterfaceId::DStorageQueue.as_u32();
     let s_iface = ComInterfaceId::DStorageStatusArray.as_u32();
-    while module
-        .invoke_com(s_iface, status_handle, 3, &[slot])
-        .return_value
-        == 0
-    {
-        std::hint::spin_loop();
-    }
-    module
-        .invoke_com(s_iface, status_handle, 4, &[slot])
-        .return_value
+    assert_eq!(
+        module
+            .invoke_com(q_iface, queue_handle, 3, &[ptr_u64(req)])
+            .return_value,
+        HRESULT_S_OK
+    );
+    assert_eq!(
+        module
+            .invoke_com(q_iface, queue_handle, 4, &[ptr_u64(status_proxy), slot])
+            .return_value,
+        HRESULT_S_OK
+    );
+    events.submit_and_wait(module, queue_handle, true);
+    assert_eq!(
+        module
+            .invoke_com(s_iface, status_handle, 3, &[slot])
+            .return_value,
+        1
+    );
+    assert_eq!(
+        module
+            .invoke_com(s_iface, status_handle, 4, &[slot])
+            .return_value,
+        HRESULT_S_OK
+    );
 }
 
 #[test]
@@ -288,30 +310,6 @@ fn assert_physical_pages_match(
     assert!(actual[offset + expected.len()..].iter().all(|&b| b == 0));
 }
 
-fn enqueue_and_wait(
-    module: &XcrdModule,
-    queue_handle: u64,
-    status_handle: u64,
-    status_proxy: &uvr_bridge_abi::ComProxyHeader,
-    slot: u64,
-    req: &DStorageRequestX,
-) {
-    let q_iface = ComInterfaceId::DStorageQueue.as_u32();
-    assert_eq!(
-        module
-            .invoke_com(q_iface, queue_handle, 3, &[ptr_u64(req)])
-            .return_value,
-        HRESULT_S_OK
-    );
-    assert_eq!(
-        module
-            .invoke_com(q_iface, queue_handle, 4, &[ptr_u64(status_proxy), slot])
-            .return_value,
-        HRESULT_S_OK
-    );
-    assert_eq!(wait_status_slot(module, status_handle, slot), HRESULT_S_OK);
-}
-
 #[test]
 fn console_x_destination_is_physical_pages_uncompressed_and_zlib_multi_page() {
     let dest_pfns = [0x100u64, 0x200, 0x300];
@@ -319,6 +317,7 @@ fn console_x_destination_is_physical_pages_uncompressed_and_zlib_multi_page() {
     let store = MockPhysicalPageStore::with_pfns(&[0x100, 0x200, 0x300, 0x400, 0x500, 0x600]);
 
     let module = XcrdModule::new();
+    let events = TestEventRouter::attach(&module);
     module.attach_physical_page_store(Arc::clone(&store) as Arc<dyn PhysicalPageStore>);
 
     let fac_x_id = ComInterfaceId::DStorageFactoryX.as_u32();
@@ -362,6 +361,7 @@ fn console_x_destination_is_physical_pages_uncompressed_and_zlib_multi_page() {
     };
     enqueue_and_wait(
         &module,
+        &events,
         queue_handle,
         status_handle,
         &status_proxy,
@@ -380,6 +380,7 @@ fn console_x_destination_is_physical_pages_uncompressed_and_zlib_multi_page() {
     };
     enqueue_and_wait(
         &module,
+        &events,
         queue_handle,
         status_handle,
         &status_proxy,
@@ -416,6 +417,7 @@ fn console_x_source_is_physical_pages_copies_and_decompresses_into_physical_dest
     );
 
     let module = XcrdModule::new();
+    let events = TestEventRouter::attach(&module);
     module.attach_physical_page_store(Arc::clone(&store) as Arc<dyn PhysicalPageStore>);
 
     let fac_x_id = ComInterfaceId::DStorageFactoryX.as_u32();
@@ -440,7 +442,15 @@ fn console_x_source_is_physical_pages_copies_and_decompresses_into_physical_dest
                 | DSTORAGE_X_SOURCE_PHYSICAL_PAGES_BIT,
         )
     };
-    enqueue_and_wait(&module, queue_handle, status_handle, &status_proxy, 0, &req);
+    enqueue_and_wait(
+        &module,
+        &events,
+        queue_handle,
+        status_handle,
+        &status_proxy,
+        0,
+        &req,
+    );
     assert_physical_pages_match(&store, &dst_pfns, dst_offset, &payload);
 
     module.release_com(s_iface, status_handle);

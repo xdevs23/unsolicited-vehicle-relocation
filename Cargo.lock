@@ -654,6 +654,8 @@ dependencies = [
 name = "uvr-audio-pipewire"
 version = "0.1.0"
 dependencies = [
+ "rustix",
+ "uvr-actor",
  "uvr-audio-codec",
  "uvr-registry-core",
  "uvr-runtime-core",
@@ -831,6 +833,7 @@ dependencies = [
  "flate2",
  "io-uring",
  "rustix",
+ "uvr-actor",
  "uvr-bridge-abi",
  "uvr-guest-mem",
  "uvr-registry-core",

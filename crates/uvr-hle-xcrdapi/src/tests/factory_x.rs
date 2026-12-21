@@ -18,6 +18,7 @@ use crate::abi::{
 };
 use crate::error::{HRESULT_E_INVALIDARG, HRESULT_E_NOINTERFACE, HRESULT_S_OK};
 
+use super::event_waiter::InflightDoneWaiter;
 use super::{TempDir, len_u32, make_proxy, mut_ptr_u64, ptr_u64, utf16_nul};
 
 pub(super) fn create_factory_x2(module: &XcrdModule) -> u64 {
@@ -254,6 +255,7 @@ pub(super) fn create_status_array_x(module: &XcrdModule, factory: u64, capacity:
 #[test]
 fn console_x_queue1_decodes_swapped_request_layout_and_auto_submits() {
     let module = XcrdModule::new();
+    let waiter = InflightDoneWaiter::attach(&module);
     let fac_x_id = ComInterfaceId::DStorageFactoryX.as_u32();
     let factory = create_factory_x2(&module);
     let mut out_slot = 0u64;
@@ -333,13 +335,14 @@ fn console_x_queue1_decodes_swapped_request_layout_and_auto_submits() {
         HRESULT_S_OK
     );
 
-    while module
-        .invoke_com(s_iface, status_handle, 3, &[0])
-        .return_value
-        == 0
-    {
-        std::hint::spin_loop();
-    }
+    let qinfo = waiter.wait_one_and_sync(&module, queue_handle);
+    assert_eq!(qinfo.empty_slot_count, DSTORAGE_MIN_QUEUE_CAPACITY);
+    assert_eq!(
+        module
+            .invoke_com(s_iface, status_handle, 3, &[0])
+            .return_value,
+        1
+    );
     assert_eq!(
         module
             .invoke_com(s_iface, status_handle, 4, &[0])
@@ -378,6 +381,7 @@ fn read_queue_error_record(module: &XcrdModule, queue: u64) -> DStorageErrorReco
 #[test]
 fn console_x_rejects_zero_or_undersized_destination_without_writing() {
     let module = XcrdModule::new();
+    let waiter = InflightDoneWaiter::attach(&module);
     let fac_x_id = ComInterfaceId::DStorageFactoryX.as_u32();
     let q_iface = ComInterfaceId::DStorageQueue.as_u32();
     let s_iface = ComInterfaceId::DStorageStatusArray.as_u32();
@@ -458,13 +462,14 @@ fn console_x_rejects_zero_or_undersized_destination_without_writing() {
             .return_value,
         HRESULT_S_OK
     );
-    while module
-        .invoke_com(s_iface, status_handle, 3, &[0])
-        .return_value
-        == 0
-    {
-        std::hint::spin_loop();
-    }
+    let qinfo = waiter.wait_one_and_sync(&module, queue_handle);
+    assert_eq!(qinfo.empty_slot_count, DSTORAGE_MIN_QUEUE_CAPACITY);
+    assert_eq!(
+        module
+            .invoke_com(s_iface, status_handle, 3, &[0])
+            .return_value,
+        1
+    );
     assert_eq!(
         module
             .invoke_com(s_iface, status_handle, 4, &[0])

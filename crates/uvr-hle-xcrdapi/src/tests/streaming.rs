@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 
 use std::fs;
+use std::sync::Arc;
 use std::thread;
 
 use uvr_bridge_abi::{ComInterfaceId, ComProxyHeader};
@@ -9,15 +10,16 @@ use uvr_runtime_core::{ComDispatcher, DecompressionCodec};
 use crate::XcrdModule;
 use crate::abi::{
     DSTORAGE_COMPRESSION_FORMAT_BLOCK_COMPRESSED, DSTORAGE_COMPRESSION_FORMAT_NONE,
-    DSTORAGE_COMPRESSION_FORMAT_ZLIB, DSTORAGE_SOURCE_FILE, DStorageErrorRecord, DStorageRequest,
+    DSTORAGE_COMPRESSION_FORMAT_ZLIB, DSTORAGE_SOURCE_FILE, DSTORAGE_SOURCE_MEMORY,
+    DStorageErrorRecord, DStorageRequest,
 };
-use crate::decompress::decompress;
 use crate::error::{DecompressErrorKind, HRESULT_E_ABORT, HRESULT_S_OK, XcrdError};
 
 use super::block_codec::{CodecFixtures, build_codec_fixtures};
+use super::event_waiter::{RecordedSignal, TestEventRouter, make_recording_module};
 use super::{
-    TempDir, create_factory, create_queue, create_status_array, len_u32, make_file_request,
-    make_proxy, mut_ptr_u64, open_file, ptr_u64,
+    TempDir, create_factory, create_queue, create_status_array, decompress, len_u32,
+    make_file_request, make_proxy, mut_ptr_u64, open_file, ptr_u64,
 };
 
 fn enqueue_batch_with_status(
@@ -48,17 +50,18 @@ fn enqueue_batch_with_status(
     }
 }
 
-fn submit_and_wait_status(module: &XcrdModule, queue: u64, status: u64, slots: u64) {
+fn submit_and_wait_status(
+    module: &XcrdModule,
+    events: &TestEventRouter,
+    queue: u64,
+    status: u64,
+    slots: u64,
+) {
     let q_id = ComInterfaceId::DStorageQueue.as_u32();
     let st_id = ComInterfaceId::DStorageStatusArray.as_u32();
-    assert_eq!(
-        module.invoke_com(q_id, queue, 6, &[]).return_value,
-        HRESULT_S_OK
-    );
+    events.submit_and_wait(module, queue, false);
     for idx in 0..slots {
-        while module.invoke_com(st_id, status, 3, &[idx]).return_value == 0 {
-            thread::yield_now();
-        }
+        assert_eq!(module.invoke_com(st_id, status, 3, &[idx]).return_value, 1);
     }
     assert_eq!(
         module.invoke_com(q_id, queue, 8, &[]).return_value,
@@ -92,6 +95,7 @@ fn io_uring_reads_raw_zlib_and_block_compressed_archives() {
     }
 
     let module = XcrdModule::new();
+    let events = TestEventRouter::attach(&module);
     let factory = create_factory(&module);
     let win_path = format!(
         "Z:{}",
@@ -148,7 +152,7 @@ fn io_uring_reads_raw_zlib_and_block_compressed_archives() {
     ];
 
     enqueue_batch_with_status(&module, queue, &status_proxy, &reqs);
-    submit_and_wait_status(&module, queue, status, 4);
+    submit_and_wait_status(&module, &events, queue, status, 4);
 
     let st_id = ComInterfaceId::DStorageStatusArray.as_u32();
     for idx in 0..4u64 {
@@ -180,6 +184,7 @@ fn cancellation_by_tag_and_corrupt_stream_errors() {
     }
 
     let module = XcrdModule::new();
+    let events = TestEventRouter::attach(&module);
     let factory = create_factory(&module);
     let win_path = format!("Z:{}", file_path.display().to_string().replace('/', "\\"));
     let file_handle = open_file(&module, factory, &win_path);
@@ -229,7 +234,7 @@ fn cancellation_by_tag_and_corrupt_stream_errors() {
             .return_value,
         HRESULT_S_OK
     );
-    submit_and_wait_status(&module, queue, status, 3);
+    submit_and_wait_status(&module, &events, queue, status, 3);
 
     let st_id = ComInterfaceId::DStorageStatusArray.as_u32();
     assert_eq!(cancelled_dst, [0xEEu8; 16]);
@@ -277,6 +282,7 @@ fn cancellation_by_tag_and_corrupt_stream_errors() {
 
 fn run_backpressure_worker(
     module: &XcrdModule,
+    events: &TestEventRouter,
     factory: u64,
     file_handle: u64,
     worker_idx: usize,
@@ -316,7 +322,7 @@ fn run_backpressure_worker(
             .return_value,
         HRESULT_S_OK
     );
-    submit_and_wait_status(module, queue, status, 1);
+    submit_and_wait_status(module, events, queue, status, 1);
 
     assert_eq!(module.invoke_com(st_id, status, 3, &[0]).return_value, 1);
     assert_eq!(
@@ -349,6 +355,7 @@ fn concurrent_multi_request_backpressure() {
     }
 
     let module = XcrdModule::new();
+    let events = TestEventRouter::attach(&module);
     let factory = create_factory(&module);
     let win_path = format!("Z:{}", file_path.display().to_string().replace('/', "\\"));
     let file_handle = open_file(&module, factory, &win_path);
@@ -356,9 +363,11 @@ fn concurrent_multi_request_backpressure() {
     let mut threads = Vec::new();
     for worker_idx in 0..4usize {
         let mod_clone = module.clone();
+        let events_clone = Arc::clone(&events);
         threads.push(thread::spawn(move || {
             run_backpressure_worker(
                 &mod_clone,
+                &events_clone,
                 factory,
                 file_handle,
                 worker_idx,
@@ -372,5 +381,96 @@ fn concurrent_multi_request_backpressure() {
     }
 
     module.release_com(ComInterfaceId::DStorageFile.as_u32(), file_handle);
+    module.release_com(ComInterfaceId::DStorageFactory.as_u32(), factory);
+}
+
+#[test]
+fn close_queue_signals_staged_fence_event_and_status_barriers() {
+    let (module, log, rx) = make_recording_module(None, None);
+    let factory = create_factory(&module);
+    let queue = create_queue(&module, factory, u64::from(DSTORAGE_SOURCE_MEMORY));
+    let status_handle = create_status_array(&module, factory, 1);
+    let status_proxy = make_proxy(ComInterfaceId::DStorageStatusArray, status_handle);
+    let fence_proxy = make_proxy(ComInterfaceId::D3D12Fence, 0xD3D1_2000_0000_00AA);
+    let q_id = ComInterfaceId::DStorageQueue.as_u32();
+    let st_id = ComInterfaceId::DStorageStatusArray.as_u32();
+
+    let src = b"UNSUBMITTED_DATA";
+    let mut dst = [0x55u8; 16];
+    let req = DStorageRequest {
+        options: u64::from(DSTORAGE_COMPRESSION_FORMAT_NONE)
+            | (u64::from(DSTORAGE_SOURCE_MEMORY) << 8),
+        source_file_or_ptr: ptr_u64(src.as_ptr()),
+        source_offset_or_size: u64::from(len_u32(src.len())),
+        source_size: 0,
+        source_pad: 0,
+        dest_buffer: mut_ptr_u64(dst.as_mut_ptr()),
+        dest_size: len_u32(dst.len()),
+        dest_reserved: [0; 7],
+        uncompressed_size: len_u32(dst.len()),
+        uncompressed_pad: 0,
+        cancellation_tag: 0,
+        name_ptr: 0,
+    };
+    assert_eq!(
+        module
+            .invoke_com(q_id, queue, 3, &[ptr_u64(&raw const req)])
+            .return_value,
+        HRESULT_S_OK
+    );
+    assert_eq!(
+        module
+            .invoke_com(q_id, queue, 5, &[ptr_u64(&raw const fence_proxy), 99])
+            .return_value,
+        HRESULT_S_OK
+    );
+    assert_eq!(
+        module
+            .invoke_com(q_id, queue, 12, &[0xABCD_1234])
+            .return_value,
+        HRESULT_S_OK
+    );
+    assert_eq!(
+        module
+            .invoke_com(q_id, queue, 4, &[ptr_u64(&raw const status_proxy), 0])
+            .return_value,
+        HRESULT_S_OK
+    );
+    assert_eq!(
+        module.invoke_com(q_id, queue, 8, &[]).return_value,
+        HRESULT_S_OK
+    );
+    loop {
+        match rx.recv() {
+            Ok(RecordedSignal::Event(0xABCD_1234)) => break,
+            Ok(_) => {}
+            Err(err) => panic!("recording channel closed before close event: {err}"),
+        }
+    }
+    assert_eq!(dst, [0x55u8; 16]);
+    assert_eq!(
+        module
+            .invoke_com(st_id, status_handle, 3, &[0])
+            .return_value,
+        1
+    );
+    assert_eq!(
+        module
+            .invoke_com(st_id, status_handle, 4, &[0])
+            .return_value,
+        HRESULT_E_ABORT
+    );
+    assert_eq!(
+        log.take(),
+        vec![
+            RecordedSignal::Fence {
+                handle: 0xD3D1_2000_0000_00AA,
+                value: 99,
+            },
+            RecordedSignal::Event(0xABCD_1234),
+        ]
+    );
+    module.release_com(q_id, queue);
+    module.release_com(st_id, status_handle);
     module.release_com(ComInterfaceId::DStorageFactory.as_u32(), factory);
 }

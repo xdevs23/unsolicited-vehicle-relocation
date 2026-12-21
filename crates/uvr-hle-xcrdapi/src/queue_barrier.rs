@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: MIT
 #![forbid(unsafe_code)]
 
-use std::collections::HashMap;
 use std::num::NonZeroU64;
 use std::sync::Arc;
 
+use uvr_actor::PublishedMap;
 use uvr_bridge_abi::ComInterfaceId;
 use uvr_runtime_core::{CarrierHost, FenceSignalSink};
 
@@ -19,7 +19,7 @@ fn try_stage_status(
     queue: &mut QueueState,
     status_proxy_ptr: u64,
     index: usize,
-    status_arrays: &HashMap<u64, Arc<StatusArrayState>>,
+    status_arrays: &PublishedMap<u64, StatusArrayState>,
 ) -> Result<(), u64> {
     if queue.closed {
         return Err(HRESULT_E_INVALIDARG);
@@ -44,7 +44,7 @@ fn try_stage_status(
         start_seq,
         end_seq,
         action: BarrierAction::Status {
-            status_array: Arc::clone(status_array),
+            status_array,
             slot_index: index,
         },
     });
@@ -55,7 +55,7 @@ pub fn stage_status(
     queue: &mut QueueState,
     status_proxy_ptr: u64,
     index: usize,
-    status_arrays: &HashMap<u64, Arc<StatusArrayState>>,
+    status_arrays: &PublishedMap<u64, StatusArrayState>,
 ) {
     if queue.closed {
         return;
