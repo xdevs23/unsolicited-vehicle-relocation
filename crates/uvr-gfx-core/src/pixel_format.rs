@@ -3,83 +3,122 @@
 
 use std::fmt;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
-pub enum PixelFormat {
-    #[default]
-    Unknown,
-    Rgba32Float,
-    Rgba32Uint,
-    Rgba32Sint,
-    Rgb32Float,
-    Rgb32Uint,
-    Rgb32Sint,
-    Rgba16Float,
-    Rgba16Unorm,
-    Rgba16Uint,
-    Rgba16Snorm,
-    Rgba16Sint,
-    Rg32Float,
-    Rg32Uint,
-    Rg32Sint,
-    D32FloatS8X24Uint,
-    Rgb10A2Unorm,
-    Rgb10A2Uint,
-    R11G11B10Float,
-    Rgba8Unorm,
-    Rgba8UnormSrgb,
-    Rgba8Uint,
-    Rgba8Snorm,
-    Rgba8Sint,
-    Rg16Float,
-    Rg16Unorm,
-    Rg16Uint,
-    Rg16Snorm,
-    Rg16Sint,
-    D32Float,
-    R32Float,
-    R32Uint,
-    R32Sint,
-    D24UnormS8Uint,
-    Rg8Unorm,
-    Rg8Uint,
-    Rg8Snorm,
-    Rg8Sint,
-    R16Float,
-    D16Unorm,
-    R16Unorm,
-    R16Uint,
-    R16Snorm,
-    R16Sint,
-    R8Unorm,
-    R8Uint,
-    R8Snorm,
-    R8Sint,
-    Bgra8Unorm,
-    Bgra8UnormSrgb,
-    A8Unorm,
-    B5G6R5Unorm,
-    B5G5R5A1Unorm,
-    B4G4R4A4Unorm,
-    D16UnormS8Uint,
-    Bc1Unorm,
-    Bc1UnormSrgb,
-    Bc2Unorm,
-    Bc2UnormSrgb,
-    Bc3Unorm,
-    Bc3UnormSrgb,
-    Bc4Unorm,
-    Bc4Snorm,
-    Bc5Unorm,
-    Bc5Snorm,
-    Bc6hUf16,
-    Bc6hSf16,
-    Bc7Unorm,
-    Bc7UnormSrgb,
-    Rgb9E5Ufloat,
-    R32FloatX8X24Typeless,
-    X32TypelessG8X24Uint,
-    R24UnormX8Typeless,
-    X24TypelessG8Uint,
+macro_rules! pixel_format_enum {
+    (
+        $(#[$meta:meta])*
+        pub enum $name:ident : $tag_ty:ty {
+            $(
+                $(#[$var_meta:meta])*
+                $variant:ident = $tag:literal,
+            )+
+        }
+    ) => {
+        $(#[$meta])*
+        pub enum $name {
+            $(
+                $(#[$var_meta])*
+                $variant,
+            )+
+        }
+
+        impl $name {
+            #[must_use]
+            pub const fn tag(self) -> $tag_ty {
+                match self {
+                    $(Self::$variant => $tag,)+
+                }
+            }
+
+            #[must_use]
+            pub const fn from_tag(tag: $tag_ty) -> Option<Self> {
+                match tag {
+                    $($tag => Some(Self::$variant),)+
+                    _ => None,
+                }
+            }
+        }
+    };
+}
+
+pixel_format_enum! {
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+    pub enum PixelFormat : u16 {
+        #[default]
+        Unknown = 0,
+        Rgba32Float = 1,
+        Rgba32Uint = 2,
+        Rgba32Sint = 3,
+        Rgb32Float = 4,
+        Rgb32Uint = 5,
+        Rgb32Sint = 6,
+        Rgba16Float = 7,
+        Rgba16Unorm = 8,
+        Rgba16Uint = 9,
+        Rgba16Snorm = 10,
+        Rgba16Sint = 11,
+        Rg32Float = 12,
+        Rg32Uint = 13,
+        Rg32Sint = 14,
+        D32FloatS8X24Uint = 15,
+        Rgb10A2Unorm = 16,
+        Rgb10A2Uint = 17,
+        R11G11B10Float = 18,
+        Rgba8Unorm = 19,
+        Rgba8UnormSrgb = 20,
+        Rgba8Uint = 21,
+        Rgba8Snorm = 22,
+        Rgba8Sint = 23,
+        Rg16Float = 24,
+        Rg16Unorm = 25,
+        Rg16Uint = 26,
+        Rg16Snorm = 27,
+        Rg16Sint = 28,
+        D32Float = 29,
+        R32Float = 30,
+        R32Uint = 31,
+        R32Sint = 32,
+        D24UnormS8Uint = 33,
+        Rg8Unorm = 34,
+        Rg8Uint = 35,
+        Rg8Snorm = 36,
+        Rg8Sint = 37,
+        R16Float = 38,
+        D16Unorm = 39,
+        R16Unorm = 40,
+        R16Uint = 41,
+        R16Snorm = 42,
+        R16Sint = 43,
+        R8Unorm = 44,
+        R8Uint = 45,
+        R8Snorm = 46,
+        R8Sint = 47,
+        Bgra8Unorm = 48,
+        Bgra8UnormSrgb = 49,
+        A8Unorm = 50,
+        B5G6R5Unorm = 51,
+        B5G5R5A1Unorm = 52,
+        B4G4R4A4Unorm = 53,
+        D16UnormS8Uint = 54,
+        Bc1Unorm = 55,
+        Bc1UnormSrgb = 56,
+        Bc2Unorm = 57,
+        Bc2UnormSrgb = 58,
+        Bc3Unorm = 59,
+        Bc3UnormSrgb = 60,
+        Bc4Unorm = 61,
+        Bc4Snorm = 62,
+        Bc5Unorm = 63,
+        Bc5Snorm = 64,
+        Bc6hUf16 = 65,
+        Bc6hSf16 = 66,
+        Bc7Unorm = 67,
+        Bc7UnormSrgb = 68,
+        Rgb9E5Ufloat = 69,
+        R32FloatX8X24Typeless = 70,
+        X32TypelessG8X24Uint = 71,
+        R24UnormX8Typeless = 72,
+        X24TypelessG8Uint = 73,
+    }
 }
 
 impl PixelFormat {
@@ -228,167 +267,6 @@ impl PixelFormat {
             _ => None,
         }
     }
-
-    #[must_use]
-    pub const fn tag(self) -> u16 {
-        match self {
-            Self::Unknown => 0,
-            Self::Rgba32Float => 1,
-            Self::Rgba32Uint => 2,
-            Self::Rgba32Sint => 3,
-            Self::Rgb32Float => 4,
-            Self::Rgb32Uint => 5,
-            Self::Rgb32Sint => 6,
-            Self::Rgba16Float => 7,
-            Self::Rgba16Unorm => 8,
-            Self::Rgba16Uint => 9,
-            Self::Rgba16Snorm => 10,
-            Self::Rgba16Sint => 11,
-            Self::Rg32Float => 12,
-            Self::Rg32Uint => 13,
-            Self::Rg32Sint => 14,
-            Self::D32FloatS8X24Uint => 15,
-            Self::Rgb10A2Unorm => 16,
-            Self::Rgb10A2Uint => 17,
-            Self::R11G11B10Float => 18,
-            Self::Rgba8Unorm => 19,
-            Self::Rgba8UnormSrgb => 20,
-            Self::Rgba8Uint => 21,
-            Self::Rgba8Snorm => 22,
-            Self::Rgba8Sint => 23,
-            Self::Rg16Float => 24,
-            Self::Rg16Unorm => 25,
-            Self::Rg16Uint => 26,
-            Self::Rg16Snorm => 27,
-            Self::Rg16Sint => 28,
-            Self::D32Float => 29,
-            Self::R32Float => 30,
-            Self::R32Uint => 31,
-            Self::R32Sint => 32,
-            Self::D24UnormS8Uint => 33,
-            Self::Rg8Unorm => 34,
-            Self::Rg8Uint => 35,
-            Self::Rg8Snorm => 36,
-            Self::Rg8Sint => 37,
-            Self::R16Float => 38,
-            Self::D16Unorm => 39,
-            Self::R16Unorm => 40,
-            Self::R16Uint => 41,
-            Self::R16Snorm => 42,
-            Self::R16Sint => 43,
-            Self::R8Unorm => 44,
-            Self::R8Uint => 45,
-            Self::R8Snorm => 46,
-            Self::R8Sint => 47,
-            Self::Bgra8Unorm => 48,
-            Self::Bgra8UnormSrgb => 49,
-            Self::A8Unorm => 50,
-            Self::B5G6R5Unorm => 51,
-            Self::B5G5R5A1Unorm => 52,
-            Self::B4G4R4A4Unorm => 53,
-            Self::D16UnormS8Uint => 54,
-            Self::Bc1Unorm => 55,
-            Self::Bc1UnormSrgb => 56,
-            Self::Bc2Unorm => 57,
-            Self::Bc2UnormSrgb => 58,
-            Self::Bc3Unorm => 59,
-            Self::Bc3UnormSrgb => 60,
-            Self::Bc4Unorm => 61,
-            Self::Bc4Snorm => 62,
-            Self::Bc5Unorm => 63,
-            Self::Bc5Snorm => 64,
-            Self::Bc6hUf16 => 65,
-            Self::Bc6hSf16 => 66,
-            Self::Bc7Unorm => 67,
-            Self::Bc7UnormSrgb => 68,
-            Self::Rgb9E5Ufloat => 69,
-            Self::R32FloatX8X24Typeless => 70,
-            Self::X32TypelessG8X24Uint => 71,
-            Self::R24UnormX8Typeless => 72,
-            Self::X24TypelessG8Uint => 73,
-        }
-    }
-
-    #[must_use]
-    pub fn from_tag(tag: u16) -> Option<Self> {
-        const BY_TAG: [PixelFormat; 74] = [
-            PixelFormat::Unknown,
-            PixelFormat::Rgba32Float,
-            PixelFormat::Rgba32Uint,
-            PixelFormat::Rgba32Sint,
-            PixelFormat::Rgb32Float,
-            PixelFormat::Rgb32Uint,
-            PixelFormat::Rgb32Sint,
-            PixelFormat::Rgba16Float,
-            PixelFormat::Rgba16Unorm,
-            PixelFormat::Rgba16Uint,
-            PixelFormat::Rgba16Snorm,
-            PixelFormat::Rgba16Sint,
-            PixelFormat::Rg32Float,
-            PixelFormat::Rg32Uint,
-            PixelFormat::Rg32Sint,
-            PixelFormat::D32FloatS8X24Uint,
-            PixelFormat::Rgb10A2Unorm,
-            PixelFormat::Rgb10A2Uint,
-            PixelFormat::R11G11B10Float,
-            PixelFormat::Rgba8Unorm,
-            PixelFormat::Rgba8UnormSrgb,
-            PixelFormat::Rgba8Uint,
-            PixelFormat::Rgba8Snorm,
-            PixelFormat::Rgba8Sint,
-            PixelFormat::Rg16Float,
-            PixelFormat::Rg16Unorm,
-            PixelFormat::Rg16Uint,
-            PixelFormat::Rg16Snorm,
-            PixelFormat::Rg16Sint,
-            PixelFormat::D32Float,
-            PixelFormat::R32Float,
-            PixelFormat::R32Uint,
-            PixelFormat::R32Sint,
-            PixelFormat::D24UnormS8Uint,
-            PixelFormat::Rg8Unorm,
-            PixelFormat::Rg8Uint,
-            PixelFormat::Rg8Snorm,
-            PixelFormat::Rg8Sint,
-            PixelFormat::R16Float,
-            PixelFormat::D16Unorm,
-            PixelFormat::R16Unorm,
-            PixelFormat::R16Uint,
-            PixelFormat::R16Snorm,
-            PixelFormat::R16Sint,
-            PixelFormat::R8Unorm,
-            PixelFormat::R8Uint,
-            PixelFormat::R8Snorm,
-            PixelFormat::R8Sint,
-            PixelFormat::Bgra8Unorm,
-            PixelFormat::Bgra8UnormSrgb,
-            PixelFormat::A8Unorm,
-            PixelFormat::B5G6R5Unorm,
-            PixelFormat::B5G5R5A1Unorm,
-            PixelFormat::B4G4R4A4Unorm,
-            PixelFormat::D16UnormS8Uint,
-            PixelFormat::Bc1Unorm,
-            PixelFormat::Bc1UnormSrgb,
-            PixelFormat::Bc2Unorm,
-            PixelFormat::Bc2UnormSrgb,
-            PixelFormat::Bc3Unorm,
-            PixelFormat::Bc3UnormSrgb,
-            PixelFormat::Bc4Unorm,
-            PixelFormat::Bc4Snorm,
-            PixelFormat::Bc5Unorm,
-            PixelFormat::Bc5Snorm,
-            PixelFormat::Bc6hUf16,
-            PixelFormat::Bc6hSf16,
-            PixelFormat::Bc7Unorm,
-            PixelFormat::Bc7UnormSrgb,
-            PixelFormat::Rgb9E5Ufloat,
-            PixelFormat::R32FloatX8X24Typeless,
-            PixelFormat::X32TypelessG8X24Uint,
-            PixelFormat::R24UnormX8Typeless,
-            PixelFormat::X24TypelessG8Uint,
-        ];
-        BY_TAG.get(usize::from(tag)).copied()
-    }
 }
 
 impl fmt::Display for PixelFormat {
@@ -458,12 +336,14 @@ mod tests {
         ];
         for (offset, fmt) in new_formats.into_iter().enumerate() {
             assert_eq!(usize::from(fmt.tag()), 50 + offset);
+            assert_eq!(PixelFormat::from_tag(fmt.tag()), Some(fmt));
         }
         for bc in &new_formats[5..] {
             assert_eq!(bc.byte_size(), None);
             assert!(!bc.has_stencil());
             assert!(!bc.is_depth_stencil());
         }
+        assert_eq!(PixelFormat::from_tag(u16::MAX), None);
     }
 
     #[test]
