@@ -138,6 +138,8 @@ mod tests_ir_eval_float;
 #[cfg(test)]
 mod tests_ir_eval_ops;
 #[cfg(test)]
+mod tests_ir_lane_fold;
+#[cfg(test)]
 mod tests_ir_shrink;
 #[cfg(test)]
 mod tests_lift_bindings;
