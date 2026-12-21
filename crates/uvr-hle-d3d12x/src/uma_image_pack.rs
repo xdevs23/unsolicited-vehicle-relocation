@@ -1,16 +1,21 @@
 // SPDX-License-Identifier: MIT
 
 use std::borrow::Cow;
+use std::cmp::Reverse;
+use std::num::NonZeroUsize;
 
+use uvr_actor::fork_join_all;
 use uvr_gfx_core::ImageHandle;
-use uvr_runtime_core::{PhysicalPageStore, SurfaceLayoutCalculator};
+use uvr_runtime_core::{
+    LinearSubresourcePitch, PhysicalPageStore, RuntimeError, SurfaceDesc, SurfaceLayoutCalculator,
+};
 
 use crate::abi::{
     D3D12_RESOURCE_DIMENSION_TEXTURE3D, D3D12ResourceDesc, effective_mip_levels,
     format_block_extent, format_bytes_per_element,
 };
 use crate::error::D3D12XError;
-use crate::parallel_work::run_indexed_parallel;
+use crate::parallel_work::{run_indexed_parallel_with_workers, worker_count};
 use crate::resource_alloc::{is_linear_texture_layout, resolve_surface_desc_for_resource};
 use crate::resource_subresource::{
     append_tight_linear_rows, compute_linear_subresource_layout, mip_dimensions,
@@ -39,6 +44,22 @@ struct PackedSingleImage {
     bytes: Vec<u8>,
     uploads: Vec<PendingImageUpload>,
     digest_commit: ImageDigestCommit,
+}
+
+struct TiledSubresourceJob {
+    subresource: u32,
+    row_pitch: u64,
+    slice_pitch: u64,
+    dst_start: usize,
+    dst_len: usize,
+}
+
+struct TiledDetilePlan {
+    surface_desc: SurfaceDesc,
+    jobs: Vec<TiledSubresourceJob>,
+    base_len: usize,
+    total_detile_bytes: usize,
+    max_sub_bytes: usize,
 }
 
 const fn image_staging_align(bpe: usize) -> Option<usize> {
@@ -136,41 +157,158 @@ fn pack_linear_image(
     Some(())
 }
 
+fn try_detile_jobs_parallel(
+    calc: &dyn SurfaceLayoutCalculator,
+    plan: &TiledDetilePlan,
+    src_bytes: &[u8],
+    dst_bytes: &mut [u8],
+    workers: NonZeroUsize,
+) -> Result<Option<()>, RuntimeError> {
+    let mut split_cursor = plan.base_len;
+    let mut rest = dst_bytes;
+    let mut work_items = Vec::with_capacity(plan.jobs.len());
+    for job in &plan.jobs {
+        let pad = job.dst_start - split_cursor;
+        let (_, after_pad) = rest.split_at_mut(pad);
+        let (sub_dst, tail) = after_pad.split_at_mut(job.dst_len);
+        split_cursor = job.dst_start + job.dst_len;
+        rest = tail;
+        work_items.push((job, sub_dst));
+    }
+    work_items.sort_unstable_by_key(|(job, _)| Reverse(job.dst_len));
+    let Ok(results) = fork_join_all(work_items, workers, |(job, sub_dst)| {
+        calc.detile_subresource_with_workers(
+            &plan.surface_desc,
+            job.subresource,
+            src_bytes,
+            sub_dst,
+            LinearSubresourcePitch {
+                row_pitch: job.row_pitch,
+                slice_pitch: job.slice_pitch,
+            },
+            NonZeroUsize::MIN,
+        )
+    }) else {
+        return Ok(None);
+    };
+    for result in results {
+        result?;
+    }
+    Ok(Some(()))
+}
+
+fn detile_tiled_jobs(
+    calc: &dyn SurfaceLayoutCalculator,
+    plan: &TiledDetilePlan,
+    src_bytes: &[u8],
+    dst_bytes: &mut [u8],
+    inner_workers: NonZeroUsize,
+) -> Result<(), RuntimeError> {
+    let sub_workers = if inner_workers.get() > 1
+        && plan.jobs.len() > 1
+        && plan.max_sub_bytes <= plan.total_detile_bytes / 2
+    {
+        if try_detile_jobs_parallel(calc, plan, src_bytes, dst_bytes, inner_workers)?.is_some() {
+            return Ok(());
+        }
+        NonZeroUsize::MIN
+    } else {
+        inner_workers
+    };
+    for job in &plan.jobs {
+        let start = job.dst_start - plan.base_len;
+        let end = start + job.dst_len;
+        calc.detile_subresource_with_workers(
+            &plan.surface_desc,
+            job.subresource,
+            src_bytes,
+            &mut dst_bytes[start..end],
+            LinearSubresourcePitch {
+                row_pitch: job.row_pitch,
+                slice_pitch: job.slice_pitch,
+            },
+            sub_workers,
+        )?;
+    }
+    Ok(())
+}
+
 fn pack_tiled_image(
     cand: &UmaImageCandidate,
     src_bytes: &[u8],
     calc: &dyn SurfaceLayoutCalculator,
     align: usize,
+    inner_workers: NonZeroUsize,
     bytes: &mut Vec<u8>,
     uploads: &mut Vec<PendingImageUpload>,
-) -> Option<()> {
+) -> Result<Option<()>, RuntimeError> {
     let desc = &cand.desc;
-    let (surface_desc, _) = resolve_surface_desc_for_resource(desc, cand.gpu_va, Some(calc))?;
+    let Some((surface_desc, _)) = resolve_surface_desc_for_resource(desc, cand.gpu_va, Some(calc))
+    else {
+        return Ok(None);
+    };
     let (block_w, block_h) = format_block_extent(desc.format);
     let bpe = format_bytes_per_element(desc.format);
     let mips = surface_desc.mip_levels.max(1);
     let array_layers = surface_desc.array_layers.max(1);
+    let Some(total_subs) = array_layers
+        .checked_mul(mips)
+        .and_then(|v| usize::try_from(v).ok())
+    else {
+        return Ok(None);
+    };
+    let base_len = bytes.len();
+    let mut cursor = base_len;
+    let mut total_detile_bytes = 0usize;
+    let mut max_sub_bytes = 0usize;
+    let mut jobs = Vec::with_capacity(total_subs);
 
     for array_layer in 0..array_layers {
         for mip in 0..mips {
-            let subresource = array_layer.checked_mul(mips)?.checked_add(mip)?;
-            let (mip_w, mip_h, mip_d) = mip_dimensions(desc, mip)?;
-            let row_pitch = u64::from(mip_w).div_ceil(block_w).checked_mul(bpe)?;
-            let slice_pitch = row_pitch.checked_mul(u64::from(mip_h).div_ceil(block_h))?;
-            let total_len = usize::try_from(slice_pitch.checked_mul(u64::from(mip_d))?).ok()?;
-            let (aligned, buffer_offset) = align_staging_offset(bytes, align)?;
-            let end = aligned.checked_add(total_len)?;
-            bytes.try_reserve(end - bytes.len()).ok()?;
-            bytes.resize(end, 0);
-            calc.detile_subresource(
-                &surface_desc,
+            let Some(subresource) = array_layer
+                .checked_mul(mips)
+                .and_then(|v| v.checked_add(mip))
+            else {
+                return Ok(None);
+            };
+            let Some((mip_w, mip_h, mip_d)) = mip_dimensions(desc, mip) else {
+                return Ok(None);
+            };
+            let Some(row_pitch) = u64::from(mip_w).div_ceil(block_w).checked_mul(bpe) else {
+                return Ok(None);
+            };
+            let Some(slice_pitch) = row_pitch.checked_mul(u64::from(mip_h).div_ceil(block_h))
+            else {
+                return Ok(None);
+            };
+            let Some(total_len) = slice_pitch
+                .checked_mul(u64::from(mip_d))
+                .and_then(|v| usize::try_from(v).ok())
+            else {
+                return Ok(None);
+            };
+            let Some(aligned) = cursor.checked_next_multiple_of(align) else {
+                return Ok(None);
+            };
+            let Ok(buffer_offset) = u64::try_from(aligned) else {
+                return Ok(None);
+            };
+            let Some(end) = aligned.checked_add(total_len) else {
+                return Ok(None);
+            };
+            let Some(next_total) = total_detile_bytes.checked_add(total_len) else {
+                return Ok(None);
+            };
+            cursor = end;
+            total_detile_bytes = next_total;
+            max_sub_bytes = max_sub_bytes.max(total_len);
+            jobs.push(TiledSubresourceJob {
                 subresource,
-                src_bytes,
-                &mut bytes[aligned..end],
                 row_pitch,
                 slice_pitch,
-            )
-            .ok()?;
+                dst_start: aligned,
+                dst_len: total_len,
+            });
             uploads.push(PendingImageUpload {
                 buffer_offset,
                 row_length_texels: 0,
@@ -183,13 +321,33 @@ fn pack_tiled_image(
             });
         }
     }
-    Some(())
+
+    if bytes.try_reserve(cursor - base_len).is_err() {
+        return Ok(None);
+    }
+    bytes.resize(cursor, 0);
+    let plan = TiledDetilePlan {
+        surface_desc,
+        jobs,
+        base_len,
+        total_detile_bytes,
+        max_sub_bytes,
+    };
+    detile_tiled_jobs(
+        calc,
+        &plan,
+        src_bytes,
+        &mut bytes[base_len..cursor],
+        inner_workers,
+    )?;
+    Ok(Some(()))
 }
 
 fn pack_single_image_candidate(
     cand: &UmaImageCandidate,
     layout_calc: Option<&dyn SurfaceLayoutCalculator>,
     page_store: Option<&dyn PhysicalPageStore>,
+    inner_workers: NonZeroUsize,
 ) -> Result<Option<PackedSingleImage>, D3D12XError> {
     let src_bytes: Cow<'_, [u8]> = match &cand.source {
         ImageSourceInput::PreRead(pre) => Cow::Borrowed(pre.as_slice()),
@@ -233,17 +391,27 @@ fn pack_single_image_candidate(
             &mut local_bytes,
             &mut local_uploads,
         )
+    } else if let Some(calc) = layout_calc {
+        match pack_tiled_image(
+            cand,
+            src_bytes.as_ref(),
+            calc,
+            align,
+            inner_workers,
+            &mut local_bytes,
+            &mut local_uploads,
+        ) {
+            Ok(packed) => packed,
+            Err(err) => {
+                eprintln!(
+                    "uvr-hle-d3d12x: tiled image detile failed for va=0x{:x}: {err}",
+                    cand.gpu_va
+                );
+                None
+            }
+        }
     } else {
-        layout_calc.and_then(|calc| {
-            pack_tiled_image(
-                cand,
-                src_bytes.as_ref(),
-                calc,
-                align,
-                &mut local_bytes,
-                &mut local_uploads,
-            )
-        })
+        None
     };
     if packed.is_none() {
         return Ok(None);
@@ -266,14 +434,18 @@ pub(crate) fn pack_uma_image_candidates(
     page_store: Option<&dyn PhysicalPageStore>,
     bytes: &mut Vec<u8>,
 ) -> Result<PackedUmaImages, D3D12XError> {
-    if candidates.is_empty() {
+    let Some(candidate_count) = NonZeroUsize::new(candidates.len()) else {
         return Ok(PackedUmaImages {
             uploads: Vec::new(),
             digest_commits: Vec::new(),
         });
-    }
-    let packed_list = run_indexed_parallel(candidates, |cand| {
-        pack_single_image_candidate(cand, layout_calc, page_store)
+    };
+    let total_workers = worker_count();
+    let outer_workers = total_workers.min(candidate_count);
+    let inner_workers = NonZeroUsize::new((total_workers.get() / outer_workers.get()).max(1))
+        .ok_or(D3D12XError::RuntimeFault)?;
+    let packed_list = run_indexed_parallel_with_workers(candidates, outer_workers, |cand| {
+        pack_single_image_candidate(cand, layout_calc, page_store, inner_workers)
     })?;
     let mut final_len = bytes.len();
     for packed in packed_list.iter().flatten() {
@@ -305,3 +477,7 @@ pub(crate) fn pack_uma_image_candidates(
         digest_commits,
     })
 }
+
+#[cfg(test)]
+#[path = "tests_uma_image_pack.rs"]
+mod tests;
