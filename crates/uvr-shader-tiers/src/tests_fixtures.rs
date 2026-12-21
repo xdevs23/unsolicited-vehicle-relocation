@@ -13,8 +13,8 @@ use uvr_gfx_core::{
     PipelineCacheIdentity, PipelineDepthStencilSummary, PipelineKind, PipelineRasterizerSummary,
     PipelineResolver, PipelineResolverConfig, PipelineStageMask, PipelineStateDescriptor,
     PipelineStreamOutputSummary, PipelineTopologyClass, PipelineViewInstancingSummary, PixelFormat,
-    PrimitiveTopology, RasterizerFlags, RenderTargetBlendSummary, ShaderStage, StageBytecodeRef,
-    StencilOp, StencilOpSummary, SubgroupCapabilities, SubgroupControlFlags,
+    PrimitiveTopology, RasterizerFlags, RenderTargetBlendSummary, ShaderStage, StageBytecodeOwned,
+    StageBytecodeRef, StencilOp, StencilOpSummary, SubgroupCapabilities, SubgroupControlFlags,
     SubgroupOperationFlags,
 };
 use uvr_registry_core::LayerStore;
@@ -103,6 +103,48 @@ impl SampleGraphicsInput {
             },
         ]
     }
+}
+
+pub fn gpl_features() -> GpuFeatureFlags {
+    GpuFeatureFlags::TIMELINE_SEMAPHORE
+        | GpuFeatureFlags::DYNAMIC_RENDERING
+        | GpuFeatureFlags::GRAPHICS_PIPELINE_LIBRARY
+        | GpuFeatureFlags::GPL_FAST_LINKING
+}
+
+pub fn sample_identity(uuid_byte: u8, driver_version: u32) -> PipelineCacheIdentity {
+    PipelineCacheIdentity {
+        vendor_id: 0x1002,
+        device_id: 0x744C,
+        cache_uuid: [uuid_byte; 16],
+        driver_version,
+    }
+}
+
+pub fn owned_stages(stages: &[StageBytecodeRef<'_>]) -> Vec<StageBytecodeOwned> {
+    stages
+        .iter()
+        .map(|s| StageBytecodeOwned {
+            stage: s.stage,
+            digest: s.digest,
+            bytes: Arc::from(s.bytes),
+        })
+        .collect()
+}
+
+pub fn sample_compute_input(tag: u8) -> (PipelineStateDescriptor, [u8; 4], ContentDigest) {
+    let cs_bytes = [3u8, 0xFE, tag, 0x77];
+    let cs_digest = ContentDigest::from_bytes(*blake3::hash(&cs_bytes).as_bytes());
+    let base = make_graphics_desc(tag, false, cs_digest, cs_digest);
+    let desc = PipelineStateDescriptor {
+        pipeline_digest: ContentDigest::from_bytes([tag; 32]),
+        kind: PipelineKind::Compute,
+        stages: PipelineStageMask::COMPUTE,
+        stage_digests: vec![(ShaderStage::Compute, cs_digest)],
+        color_formats: Vec::new(),
+        ..base
+    };
+    (desc, cs_bytes, cs_digest)
 }
 
 pub fn tier2_test_config() -> PipelineResolverConfig {

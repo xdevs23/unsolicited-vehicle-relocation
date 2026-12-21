@@ -219,6 +219,11 @@ fn urgent_async_draw_preempts_lower_lanes_and_promotes_prewarm() {
             Ok(p) => p,
             Err(err) => panic!("spawn pool1 failed: {err}"),
         };
+    assert!(
+        pool1
+            .set_regime_and_drain(HeadroomRegime::Open { concurrency: 1 })
+            .is_ok()
+    );
 
     let (hold_started_tx, hold_started_rx) = reply_channel();
     let (hold_release_tx, hold_release_rx) = reply_channel();
@@ -291,11 +296,6 @@ fn urgent_async_draw_preempts_lower_lanes_and_promotes_prewarm() {
             },
         )),
         Ok(())
-    );
-    assert!(
-        pool1
-            .set_regime_and_drain(HeadroomRegime::Open { concurrency: 1 })
-            .is_ok()
     );
     hold_release_tx.send(());
     assert!(pool1.flush_and_drain().is_ok());

@@ -1,15 +1,14 @@
 // SPDX-License-Identifier: MIT
 
 use std::collections::BTreeMap;
-use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use uvr_actor::{Actor, ActorHandle, Flow, Intake, ReplySender, reply_channel, spawn};
+use uvr_actor::{
+    Actor, ActorHandle, Flow, Intake, ReplyReceiver, ReplySender, reply_channel, spawn,
+};
 use uvr_gfx_core::{
-    ContentDigest, GpuFeatureFlags, GraphicsDevice, PipelineCacheIdentity, PipelineKind,
-    PipelineResolver, PipelineResolverConfig, PipelineStageMask, PipelineStateDescriptor,
-    ShaderStage, StageBytecodeOwned, StageBytecodeRef,
+    ContentDigest, GraphicsDevice, PipelineResolver, PipelineResolverConfig, ShaderStage,
 };
 use uvr_shader_core::{
     IrModule, LoweringTarget, ShaderError, ShaderStageTools, SpirvBinary, SpirvEmitter,
@@ -21,94 +20,100 @@ use crate::disk_cache::cache_paths_for;
 use crate::observed_cache::load_observed_manifest;
 use crate::resolver::Tier1PipelineResolver;
 use crate::stage_cache::{StageArtifactKey, load_stage_artifact, stage_compiler_fingerprint};
-use crate::tests_fixtures::{SampleGraphicsInput, TempCacheDir, build_tools, make_graphics_desc};
+use crate::tests_fixtures::{
+    SampleGraphicsInput, TempCacheDir, build_tools, gpl_features, owned_stages, sample_identity,
+};
 use crate::tests_mock::MockDevice;
+use crate::tests_prewarm::resolver_stats;
+use crate::tests_worker_pool::{digest, spawn_pool, task_job};
 use crate::worker::{
-    CompileJob, CompileKey, CompilePriority, CompileWorkerPool, HeadroomRegime, PsoWarmKind,
+    CompileKey, CompilePriority, CompileWorkerPool, HeadroomRegime, derive_pool_worker_count,
 };
 
-fn digest(tag: u8) -> ContentDigest {
-    ContentDigest::from_bytes([tag; 32])
-}
-
-fn non_zero(n: usize) -> NonZeroUsize {
-    match NonZeroUsize::new(n) {
-        Some(v) => v,
-        None => panic!("expected non-zero worker count"),
+pub(crate) fn while_workers_fenced(
+    pool: &CompileWorkerPool,
+    idle_count: usize,
+    tag_base: u8,
+    check: impl FnOnce(),
+) {
+    let mut started_rxs = Vec::with_capacity(idle_count);
+    let mut go_txs = Vec::with_capacity(idle_count);
+    let mut done_rxs = Vec::with_capacity(idle_count);
+    for offset in 0..idle_count {
+        let (started_tx, started_rx) = reply_channel();
+        let (go_tx, go_rx) = reply_channel();
+        let (done_tx, done_rx) = reply_channel();
+        let tag = tag_base.wrapping_add(u8::try_from(offset).unwrap_or(0));
+        assert_eq!(
+            pool.enqueue(task_job(
+                CompileKey::Pipeline(PipelineCacheKind::Graphics, digest(tag)),
+                CompilePriority::UrgentAsyncDraw,
+                0,
+                false,
+                move || {
+                    started_tx.send(());
+                    assert_eq!(go_rx.recv(), Ok(()));
+                    done_tx.send(());
+                },
+            )),
+            Ok(())
+        );
+        started_rxs.push(started_rx);
+        go_txs.push(go_tx);
+        done_rxs.push(done_rx);
+    }
+    for started_rx in started_rxs {
+        assert_eq!(started_rx.recv(), Ok(()));
+    }
+    check();
+    for go_tx in go_txs {
+        go_tx.send(());
+    }
+    for done_rx in done_rxs {
+        assert_eq!(done_rx.recv(), Ok(()));
     }
 }
 
-fn spawn_pool(workers: usize) -> CompileWorkerPool {
-    let (device, _) = MockDevice::new(true);
-    match CompileWorkerPool::spawn_with_workers(
-        device as Arc<dyn GraphicsDevice>,
-        non_zero(workers),
-    ) {
-        Ok(p) => p,
-        Err(err) => panic!("spawn pool failed: {err}"),
-    }
-}
-
-fn sample_identity(driver_version: u32) -> PipelineCacheIdentity {
-    PipelineCacheIdentity {
-        vendor_id: 0x1002,
-        device_id: 0x744C,
-        cache_uuid: [0xE2; 16],
-        driver_version,
-    }
-}
-
-fn gpl_features() -> GpuFeatureFlags {
-    GpuFeatureFlags::TIMELINE_SEMAPHORE
-        | GpuFeatureFlags::DYNAMIC_RENDERING
-        | GpuFeatureFlags::GRAPHICS_PIPELINE_LIBRARY
-        | GpuFeatureFlags::GPL_FAST_LINKING
-}
-
-fn owned_stages(stages: &[StageBytecodeRef<'_>]) -> Vec<StageBytecodeOwned> {
-    stages
-        .iter()
-        .map(|s| StageBytecodeOwned {
-            stage: s.stage,
-            digest: s.digest,
-            bytes: Arc::from(s.bytes),
-        })
-        .collect()
-}
-
-fn sample_compute_input(tag: u8) -> (PipelineStateDescriptor, [u8; 4], ContentDigest) {
-    let cs_bytes = [3u8, 0xFE, tag, 0x5A];
-    let cs_digest = ContentDigest::from_bytes(*blake3::hash(&cs_bytes).as_bytes());
-    let base = make_graphics_desc(tag, false, cs_digest, cs_digest);
-    let desc = PipelineStateDescriptor {
-        pipeline_digest: ContentDigest::from_bytes([tag; 32]),
-        kind: PipelineKind::Compute,
-        stages: PipelineStageMask::COMPUTE,
-        stage_digests: vec![(ShaderStage::Compute, cs_digest)],
-        color_formats: Vec::new(),
-        ..base
-    };
-    (desc, cs_bytes, cs_digest)
-}
-
-fn task_job(
+fn enqueue_gated(
+    pool: &CompileWorkerPool,
     key: CompileKey,
     priority: CompilePriority,
-    work: impl FnOnce() + Send + 'static,
-) -> CompileJob {
-    CompileJob {
-        key,
-        priority,
-        secondary_rank: 0,
-        tertiary_rank: 0,
-        tier2_key: None,
-        counts_as_prewarm_pipeline: false,
-        pso_warm_permit: None,
-        work: Box::new(move || {
-            work();
-            None
-        }),
-    }
+    counter: Option<&Arc<AtomicUsize>>,
+) -> (ReplyReceiver<()>, ReplySender<()>) {
+    let (started_tx, started_rx) = reply_channel();
+    let (go_tx, go_rx) = reply_channel();
+    let flag = counter.map(Arc::clone);
+    assert_eq!(
+        pool.enqueue(task_job(key, priority, 0, false, move || {
+            if let Some(c) = flag {
+                assert!(c.fetch_add(1, Ordering::SeqCst) < usize::MAX);
+            }
+            started_tx.send(());
+            assert_eq!(go_rx.recv(), Ok(()));
+        })),
+        Ok(())
+    );
+    (started_rx, go_tx)
+}
+
+fn enqueue_counted(
+    pool: &CompileWorkerPool,
+    key: CompileKey,
+    priority: CompilePriority,
+    counts_as_prewarm: bool,
+    counter: &Arc<AtomicUsize>,
+    done_tx: Option<ReplySender<()>>,
+) {
+    let flag = Arc::clone(counter);
+    assert_eq!(
+        pool.enqueue(task_job(key, priority, 0, counts_as_prewarm, move || {
+            assert!(flag.fetch_add(1, Ordering::SeqCst) < usize::MAX);
+            if let Some(tx) = done_tx {
+                tx.send(());
+            }
+        })),
+        Ok(())
+    );
 }
 
 struct NotifyActor {
@@ -156,15 +161,12 @@ impl SpirvEmitter for NotifyingEmitter {
     }
 }
 
-fn build_notifying_tools(
+pub(crate) fn build_notifying_tools(
     target_stage: Option<ShaderStage>,
     target_count: usize,
-) -> (
-    ShaderStageTools,
-    Arc<AtomicUsize>,
-    uvr_actor::ReplyReceiver<()>,
-) {
-    let (mut tools, _) = build_tools();
+) -> (ShaderStageTools, Arc<AtomicUsize>, ReplyReceiver<()>) {
+    let (mut tools, base_counts) = build_tools();
+    assert_eq!(base_counts.emits.load(Ordering::SeqCst), 0);
     let emits = Arc::new(AtomicUsize::new(0));
     let (tx, rx) = reply_channel();
     let notify = match spawn(
@@ -189,66 +191,42 @@ fn build_notifying_tools(
 
 #[test]
 fn boot_observed_prewarm_bounds_concurrency_to_one_and_scales_on_open() {
-    let pool = spawn_pool(3);
-    let (obs1_started_tx, obs1_started_rx) = reply_channel();
-    let (obs1_go_tx, obs1_go_rx) = reply_channel();
-    let (obs2_started_tx, obs2_started_rx) = reply_channel();
-    let (obs2_go_tx, obs2_go_rx) = reply_channel();
-    let (spec_started_tx, spec_started_rx) = reply_channel();
-    let (spec_go_tx, spec_go_rx) = reply_channel();
-
+    let pool = spawn_pool(4);
     let obs2_flag = Arc::new(AtomicUsize::new(0));
-    let obs2_flag_clone = Arc::clone(&obs2_flag);
     let spec_flag = Arc::new(AtomicUsize::new(0));
-    let spec_flag_clone = Arc::clone(&spec_flag);
 
-    assert_eq!(
-        pool.enqueue(task_job(
-            CompileKey::Pipeline(PipelineCacheKind::Graphics, digest(1)),
-            CompilePriority::ObservedPrewarm,
-            move || {
-                obs1_started_tx.send(());
-                assert_eq!(obs1_go_rx.recv(), Ok(()));
-            },
-        )),
-        Ok(())
+    let (obs1_started_rx, obs1_go_tx) = enqueue_gated(
+        &pool,
+        CompileKey::Pipeline(PipelineCacheKind::Graphics, digest(1)),
+        CompilePriority::ObservedPrewarm,
+        None,
     );
-    assert_eq!(
-        pool.enqueue(task_job(
-            CompileKey::Pipeline(PipelineCacheKind::Graphics, digest(2)),
-            CompilePriority::ObservedPrewarm,
-            move || {
-                assert!(obs2_flag_clone.fetch_add(1, Ordering::SeqCst) < usize::MAX);
-                obs2_started_tx.send(());
-                assert_eq!(obs2_go_rx.recv(), Ok(()));
-            },
-        )),
-        Ok(())
+    let (obs2_started_rx, obs2_go_tx) = enqueue_gated(
+        &pool,
+        CompileKey::Pipeline(PipelineCacheKind::Graphics, digest(2)),
+        CompilePriority::ObservedPrewarm,
+        Some(&obs2_flag),
     );
-    assert_eq!(
-        pool.enqueue(task_job(
-            CompileKey::PsoStages(digest(3)),
-            CompilePriority::SpeculativeGraphicsStageWarm,
-            move || {
-                assert!(spec_flag_clone.fetch_add(1, Ordering::SeqCst) < usize::MAX);
-                spec_started_tx.send(());
-                assert_eq!(spec_go_rx.recv(), Ok(()));
-            },
-        )),
-        Ok(())
+    let (spec_started_rx, spec_go_tx) = enqueue_gated(
+        &pool,
+        CompileKey::PsoStages(digest(3)),
+        CompilePriority::SpeculativeGraphicsStageWarm,
+        Some(&spec_flag),
     );
 
     assert_eq!(obs1_started_rx.recv(), Ok(()));
-    assert!(pool.set_regime_and_drain(HeadroomRegime::Boot).is_ok());
-    assert_eq!(obs2_flag.load(Ordering::SeqCst), 0);
-    assert_eq!(spec_flag.load(Ordering::SeqCst), 0);
+    while_workers_fenced(&pool, 3, 0x80, || {
+        assert_eq!(obs2_flag.load(Ordering::SeqCst), 0);
+        assert_eq!(spec_flag.load(Ordering::SeqCst), 0);
+    });
 
     assert!(
-        pool.set_regime_and_drain(HeadroomRegime::Open { concurrency: 3 })
+        pool.set_regime_and_drain(HeadroomRegime::Open { concurrency: 4 })
             .is_ok()
     );
     assert_eq!(obs2_started_rx.recv(), Ok(()));
     assert_eq!(spec_started_rx.recv(), Ok(()));
+    while_workers_fenced(&pool, 1, 0x88, || {});
 
     obs1_go_tx.send(());
     obs2_go_tx.send(());
@@ -257,56 +235,174 @@ fn boot_observed_prewarm_bounds_concurrency_to_one_and_scales_on_open() {
 }
 
 #[test]
-fn speculative_graphics_permits_and_priority_never_starve_compute_warm() {
+fn single_worker_pool_defers_boot_prewarm_for_urgent_draw_until_open() {
+    let pool = spawn_pool(1);
+    let bg_ran = Arc::new(AtomicUsize::new(0));
+    let (done_tx, done_rx) = reply_channel();
+
+    enqueue_counted(
+        &pool,
+        CompileKey::Pipeline(PipelineCacheKind::Graphics, digest(11)),
+        CompilePriority::ObservedPrewarm,
+        true,
+        &bg_ran,
+        None,
+    );
+    enqueue_counted(
+        &pool,
+        CompileKey::Pipeline(PipelineCacheKind::Compute, digest(12)),
+        CompilePriority::PsoRegistrationWarm,
+        true,
+        &bg_ran,
+        Some(done_tx),
+    );
+
+    while_workers_fenced(&pool, 1, 0x90, || {
+        assert_eq!(bg_ran.load(Ordering::SeqCst), 0);
+    });
+
+    assert!(
+        pool.set_regime_and_drain(HeadroomRegime::Open { concurrency: 1 })
+            .is_ok()
+    );
+    assert_eq!(done_rx.recv(), Ok(()));
+    assert!(pool.flush_and_drain().is_ok());
+    assert_eq!(bg_ran.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn tight_regime_urgent_async_draw_is_not_starved_by_in_flight_speculative_warm() {
     let pool = spawn_pool(2);
-    let mut accepted = 0usize;
-    let mut rejected = 0usize;
+    assert!(
+        pool.set_regime_and_drain(HeadroomRegime::Open { concurrency: 2 })
+            .is_ok()
+    );
+
+    let (spec_started_rx, spec_go_tx) = enqueue_gated(
+        &pool,
+        CompileKey::PsoStages(digest(21)),
+        CompilePriority::SpeculativeGraphicsStageWarm,
+        None,
+    );
+    let (spec2_ran_tx, spec2_ran_rx) = reply_channel();
+    let spec2_flag = Arc::new(AtomicUsize::new(0));
+    enqueue_counted(
+        &pool,
+        CompileKey::PsoStages(digest(22)),
+        CompilePriority::SpeculativeGraphicsStageWarm,
+        false,
+        &spec2_flag,
+        Some(spec2_ran_tx),
+    );
+    assert_eq!(spec_started_rx.recv(), Ok(()));
+    while_workers_fenced(&pool, 1, 0x94, || {
+        assert_eq!(spec2_flag.load(Ordering::SeqCst), 0);
+    });
+
+    assert!(pool.set_regime_and_drain(HeadroomRegime::Tight).is_ok());
+
+    let (u1_started_rx, u1_go_tx) = enqueue_gated(
+        &pool,
+        CompileKey::Pipeline(PipelineCacheKind::Graphics, digest(23)),
+        CompilePriority::UrgentAsyncDraw,
+        None,
+    );
+    let (u2_done_tx, u2_done_rx) = reply_channel();
+    let u2_flag = Arc::new(AtomicUsize::new(0));
+    enqueue_counted(
+        &pool,
+        CompileKey::Pipeline(PipelineCacheKind::Graphics, digest(24)),
+        CompilePriority::UrgentAsyncDraw,
+        false,
+        &u2_flag,
+        Some(u2_done_tx),
+    );
+
+    assert_eq!(u1_started_rx.recv(), Ok(()));
+    spec_go_tx.send(());
+    assert!(pool.set_regime_and_drain(HeadroomRegime::Tight).is_ok());
+    assert_eq!(u2_flag.load(Ordering::SeqCst), 0);
+
+    u1_go_tx.send(());
+    assert_eq!(u2_done_rx.recv(), Ok(()));
+    assert!(pool.flush_and_drain().is_ok());
+    assert_eq!(spec2_flag.load(Ordering::SeqCst), 0);
+    assert!(spec2_ran_rx.recv().is_err());
+}
+
+#[test]
+fn speculative_graphics_permits_cap_total_and_flush_drops_pending_speculative() {
+    let pool = spawn_pool(2);
     let spec_ran = Arc::new(AtomicUsize::new(0));
+    let (mut accepted, mut rejected) = (0usize, 0usize);
     for idx in 0u16..64 {
         let mut bytes = [0u8; 32];
         bytes[0..2].copy_from_slice(&idx.to_le_bytes());
-        let counter = Arc::clone(&spec_ran);
-        match pool.try_enqueue_pso_warm(PsoWarmKind::SpeculativeGraphicsStages, || {
-            task_job(
-                CompileKey::PsoStages(ContentDigest::from_bytes(bytes)),
-                CompilePriority::SpeculativeGraphicsStageWarm,
-                move || {
-                    assert!(counter.fetch_add(1, Ordering::SeqCst) < usize::MAX);
-                },
-            )
-        }) {
+        let ran = Arc::clone(&spec_ran);
+        match pool.try_enqueue_warm_job(
+            CompileKey::PsoStages(ContentDigest::from_bytes(bytes)),
+            CompilePriority::SpeculativeGraphicsStageWarm,
+            false,
+            || {
+                Box::new(move || {
+                    assert!(ran.fetch_add(1, Ordering::SeqCst) < usize::MAX);
+                    None
+                })
+            },
+        ) {
             Ok(true) => accepted += 1,
             Ok(false) => rejected += 1,
             Err(err) => panic!("speculative enqueue failed: {err}"),
         }
     }
-    assert_eq!(accepted, 2);
-    assert_eq!(rejected, 62);
-    assert!(pool.set_regime_and_drain(HeadroomRegime::Boot).is_ok());
-    assert_eq!(spec_ran.load(Ordering::SeqCst), 0);
+    assert_eq!((accepted, rejected), (1, 63));
 
-    let (compute_tx, compute_rx) = reply_channel();
-    let compute_accepted = pool.try_enqueue_pso_warm(PsoWarmKind::Compute, || {
-        task_job(
-            CompileKey::Pipeline(PipelineCacheKind::Compute, digest(0xAA)),
-            CompilePriority::PsoRegistrationWarm,
-            move || {
-                compute_tx.send(());
-            },
-        )
-    });
+    let (compute_started_tx, compute_started_rx) = reply_channel();
+    let (compute_go_tx, compute_go_rx) = reply_channel();
+    let compute_accepted = pool.try_enqueue_warm_job(
+        CompileKey::Pipeline(PipelineCacheKind::Compute, digest(0xAA)),
+        CompilePriority::PsoRegistrationWarm,
+        true,
+        || {
+            Box::new(move || {
+                compute_started_tx.send(());
+                assert_eq!(compute_go_rx.recv(), Ok(()));
+                None
+            })
+        },
+    );
     assert_eq!(compute_accepted, Ok(true));
-    assert_eq!(compute_rx.recv(), Ok(()));
+    assert_eq!(compute_started_rx.recv(), Ok(()));
+
+    let extra_compute = pool.try_enqueue_warm_job(
+        CompileKey::Pipeline(PipelineCacheKind::Compute, digest(0xAB)),
+        CompilePriority::PsoRegistrationWarm,
+        true,
+        || Box::new(|| None),
+    );
+    assert_eq!(extra_compute, Ok(false));
+
+    while_workers_fenced(&pool, 1, 0x98, || {
+        assert_eq!(spec_ran.load(Ordering::SeqCst), 0);
+    });
+    compute_go_tx.send(());
+    assert!(pool.flush_and_drain().is_ok());
     assert_eq!(spec_ran.load(Ordering::SeqCst), 0);
 
+    let reused_spec = pool.try_enqueue_warm_job(
+        CompileKey::PsoStages(digest(0xAC)),
+        CompilePriority::SpeculativeGraphicsStageWarm,
+        false,
+        || Box::new(|| None),
+    );
+    assert_eq!(reused_spec, Ok(true));
     assert!(pool.flush_and_drain().is_ok());
-    assert_eq!(spec_ran.load(Ordering::SeqCst), 2);
 }
 
 #[test]
 fn graphics_pso_registration_warms_memory_only_under_async_graphics_when_open() {
     let temp = TempCacheDir::new("prewarm_async_gfx_open");
-    let id = sample_identity(1);
+    let id = sample_identity(0xE2, 1);
     let config = PipelineResolverConfig {
         enable_tier2: false,
         cache_dir: Some(temp.path.clone()),
@@ -325,12 +421,14 @@ fn graphics_pso_registration_warms_memory_only_under_async_graphics_when_open() 
     let stages = gfx.stages();
     resolver.hint_pipeline_registered(&Arc::new(gfx.desc.clone()), &owned_stages(&stages));
 
-    assert!(
-        resolver
-            .apply_frame_boundary(None, HeadroomRegime::Boot)
-            .is_ok()
+    while_workers_fenced(
+        &resolver.worker,
+        derive_pool_worker_count().get(),
+        0xC0,
+        || {
+            assert_eq!(emits.load(Ordering::SeqCst), 0);
+        },
     );
-    assert_eq!(emits.load(Ordering::SeqCst), 0);
 
     assert!(
         resolver
@@ -340,10 +438,7 @@ fn graphics_pso_registration_warms_memory_only_under_async_graphics_when_open() 
     assert_eq!(emits_ready_rx.recv(), Ok(()));
     assert!(resolver.flush_and_persist_cache().is_ok());
 
-    let stats = match resolver.stats() {
-        Ok(s) => s,
-        Err(err) => panic!("stats failed: {err}"),
-    };
+    let stats = resolver_stats(&resolver);
     assert_eq!(emits.load(Ordering::SeqCst), 2);
     assert_eq!(stats.prewarm_queued, 0);
     assert_eq!(stats.prewarm_completed, 0);
@@ -369,49 +464,4 @@ fn graphics_pso_registration_warms_memory_only_under_async_graphics_when_open() 
     assert!(!pipeline.cache_hit);
     assert_eq!(emits.load(Ordering::SeqCst), 2);
     assert_eq!(counters.snapshot().fast_links, 1);
-}
-
-#[test]
-fn speculative_graphics_burst_does_not_starve_compute_registration_in_resolver() {
-    let id = sample_identity(2);
-    let config = PipelineResolverConfig {
-        enable_tier2: false,
-        cache_dir: None,
-        async_graphics_compile: true,
-    };
-    let (dev, counters) = MockDevice::with_identity(gpl_features(), id);
-    let (tools, _, compute_emitted_rx) = build_notifying_tools(Some(ShaderStage::Compute), 1);
-    let resolver = match Tier1PipelineResolver::new(dev, Arc::new(tools), &config) {
-        Ok(r) => r,
-        Err(err) => panic!("resolver failed: {err}"),
-    };
-
-    for idx in 1u8..=64 {
-        let gfx = SampleGraphicsInput::new(idx);
-        let stages = owned_stages(&gfx.stages());
-        resolver.hint_pipeline_registered(&Arc::new(gfx.desc), &stages);
-    }
-
-    let (cs_desc, cs_bytes, cs_digest) = sample_compute_input(0xCC);
-    let cs_stage = StageBytecodeRef {
-        stage: ShaderStage::Compute,
-        digest: cs_digest,
-        bytes: &cs_bytes,
-    };
-    resolver.hint_pipeline_registered(&Arc::new(cs_desc.clone()), &owned_stages(&[cs_stage]));
-
-    assert_eq!(compute_emitted_rx.recv(), Ok(()));
-    assert!(resolver.flush_and_persist_cache().is_ok());
-    assert_eq!(counters.snapshot().compute_created, 1);
-
-    let outcome = match resolver.resolve_compute(&cs_desc, cs_stage) {
-        Ok(r) => r,
-        Err(err) => panic!("resolve_compute failed: {err}"),
-    };
-    assert!(outcome.cache_hit);
-    let stats = match resolver.stats() {
-        Ok(s) => s,
-        Err(err) => panic!("stats failed: {err}"),
-    };
-    assert_eq!(stats.prewarm_hits, 1);
 }

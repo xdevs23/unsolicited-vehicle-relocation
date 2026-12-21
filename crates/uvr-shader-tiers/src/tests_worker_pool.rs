@@ -9,12 +9,11 @@ use uvr_actor::{ConsistentCell, ReplySender, reply_channel};
 use uvr_gfx_core::{ContentDigest, GraphicsDevice};
 
 use crate::cache_types::PipelineCacheKind;
+use crate::tests_boot_prewarm::while_workers_fenced;
 use crate::tests_mock::MockDevice;
-use crate::worker::{
-    CompileJob, CompileKey, CompilePriority, CompileWorkerPool, HeadroomRegime, PsoWarmKind,
-};
+use crate::worker::{CompileJob, CompileKey, CompilePriority, CompileWorkerPool, HeadroomRegime};
 
-fn digest(tag: u8) -> ContentDigest {
+pub(crate) fn digest(tag: u8) -> ContentDigest {
     ContentDigest::from_bytes([tag; 32])
 }
 
@@ -25,8 +24,9 @@ fn non_zero(n: usize) -> NonZeroUsize {
     }
 }
 
-fn spawn_pool(workers: usize) -> CompileWorkerPool {
-    let (device, _) = MockDevice::new(true);
+pub(crate) fn spawn_pool(workers: usize) -> CompileWorkerPool {
+    let (device, counters) = MockDevice::new(true);
+    assert_eq!(counters.snapshot().compute_created, 0);
     match CompileWorkerPool::spawn_with_workers(
         device as Arc<dyn GraphicsDevice>,
         non_zero(workers),
@@ -36,7 +36,7 @@ fn spawn_pool(workers: usize) -> CompileWorkerPool {
     }
 }
 
-fn task_job(
+pub(crate) fn task_job(
     key: CompileKey,
     priority: CompilePriority,
     secondary_rank: u64,
@@ -59,6 +59,10 @@ fn task_job(
 }
 
 fn hold_single_worker(pool: &CompileWorkerPool, tag: u8) -> ReplySender<()> {
+    assert!(
+        pool.set_regime_and_drain(HeadroomRegime::Open { concurrency: 1 })
+            .is_ok()
+    );
     let (started_tx, started_rx) = reply_channel();
     let (release_tx, release_rx) = reply_channel();
     assert_eq!(
@@ -111,19 +115,28 @@ fn enqueue_tag_recorder(
 }
 
 #[test]
-fn priority_ordering_dispatches_all_three_lanes_in_strict_order() {
+fn priority_ordering_dispatches_all_five_lanes_in_strict_order() {
+    for (idx, priority) in CompilePriority::DISPATCH_ORDER.iter().enumerate() {
+        assert_eq!(priority.dispatch_index(), idx);
+    }
     let pool = spawn_pool(1);
     let release_tx = hold_single_worker(&pool, 0);
     let order = ConsistentCell::new(Vec::<CompilePriority>::new());
+    let (spec_done_tx, spec_done_rx) = reply_channel();
     let lanes_reverse = [
         (4u8, CompilePriority::SpeculativeGraphicsStageWarm),
         (1u8, CompilePriority::Tier2Optimize),
         (2u8, CompilePriority::PsoRegistrationWarm),
         (3u8, CompilePriority::ObservedPrewarm),
+        (5u8, CompilePriority::UrgentAsyncDraw),
     ];
     let mut batch = Vec::new();
+    let mut spec_tx = Some(spec_done_tx);
     for (tag, priority) in lanes_reverse {
         let log = order.clone();
+        let notify = (priority == CompilePriority::SpeculativeGraphicsStageWarm)
+            .then(|| spec_tx.take())
+            .flatten();
         batch.push(task_job(
             CompileKey::Pipeline(PipelineCacheKind::Graphics, digest(tag)),
             priority,
@@ -135,25 +148,17 @@ fn priority_ordering_dispatches_all_three_lanes_in_strict_order() {
                     next.push(priority);
                     (next, ())
                 });
+                if let Some(tx) = notify {
+                    tx.send(());
+                }
             },
         ));
     }
     assert_eq!(pool.enqueue_batch(batch), Ok(()));
-    assert!(
-        pool.set_regime_and_drain(HeadroomRegime::Open { concurrency: 1 })
-            .is_ok()
-    );
     release_tx.send(());
+    assert_eq!(spec_done_rx.recv(), Ok(()));
     assert!(pool.flush_and_drain().is_ok());
-    assert_eq!(
-        *order.read(),
-        vec![
-            CompilePriority::ObservedPrewarm,
-            CompilePriority::PsoRegistrationWarm,
-            CompilePriority::Tier2Optimize,
-            CompilePriority::SpeculativeGraphicsStageWarm,
-        ]
-    );
+    assert_eq!(*order.read(), CompilePriority::DISPATCH_ORDER.to_vec());
     assert_eq!(pool.prewarm_queued_count(), 1);
 }
 
@@ -286,8 +291,10 @@ fn boot_and_tight_regimes_gate_lanes_and_lower_worker_priority() {
     if caller_nice.is_some_and(|n| n < 19) {
         assert_eq!(worker_nice, Some(19));
     }
-    assert_eq!(tier2_ran.load(Ordering::SeqCst), 0);
-    assert_eq!(spec_ran.load(Ordering::SeqCst), 0);
+    while_workers_fenced(&pool, 2, 0xA0, || {
+        assert_eq!(tier2_ran.load(Ordering::SeqCst), 0);
+        assert_eq!(spec_ran.load(Ordering::SeqCst), 0);
+    });
 
     assert!(pool.set_regime_and_drain(HeadroomRegime::Tight).is_ok());
     let tight_prewarm_ran = Arc::new(AtomicUsize::new(0));
@@ -304,11 +311,12 @@ fn boot_and_tight_regimes_gate_lanes_and_lower_worker_priority() {
         )),
         Ok(())
     );
-    assert!(pool.set_regime_and_drain(HeadroomRegime::Tight).is_ok());
-    assert_eq!(tight_prewarm_ran.load(Ordering::SeqCst), 0);
+    while_workers_fenced(&pool, 1, 0xB0, || {
+        assert_eq!(tight_prewarm_ran.load(Ordering::SeqCst), 0);
+    });
     assert!(pool.flush_and_drain().is_ok());
     assert_eq!(tier2_ran.load(Ordering::SeqCst), 1);
-    assert_eq!(spec_ran.load(Ordering::SeqCst), 1);
+    assert_eq!(spec_ran.load(Ordering::SeqCst), 0);
     assert_eq!(tight_prewarm_ran.load(Ordering::SeqCst), 1);
 }
 
@@ -320,41 +328,49 @@ fn atomic_pso_warm_cap_blocks_burst_and_releases_permits_on_completion() {
     let mut accepted = 0usize;
     let mut rejected = 0usize;
     let executed = Arc::new(AtomicUsize::new(0));
+    let (done_tx, done_rx) = reply_channel();
+    let mut first_done_tx = Some(done_tx);
     for idx in 0u16..500 {
         let mut bytes = [0u8; 32];
         bytes[0..2].copy_from_slice(&idx.to_le_bytes());
         let done = Arc::clone(&executed);
-        match pool.try_enqueue_pso_warm(PsoWarmKind::SpeculativeGraphicsStages, || {
-            task_job(
-                CompileKey::PsoStages(ContentDigest::from_bytes(bytes)),
-                CompilePriority::SpeculativeGraphicsStageWarm,
-                0,
-                false,
-                move || {
+        match pool.try_enqueue_warm_job(
+            CompileKey::PsoStages(ContentDigest::from_bytes(bytes)),
+            CompilePriority::SpeculativeGraphicsStageWarm,
+            false,
+            || {
+                let notify = first_done_tx.take();
+                Box::new(move || {
                     assert!(done.fetch_add(1, Ordering::SeqCst) < usize::MAX);
-                },
-            )
-        }) {
+                    if let Some(tx) = notify {
+                        tx.send(());
+                    }
+                    None
+                })
+            },
+        ) {
             Ok(true) => accepted += 1,
             Ok(false) => rejected += 1,
-            Err(err) => panic!("try_enqueue_pso_warm failed: {err}"),
+            Err(err) => panic!("try_enqueue_warm_job failed: {err}"),
         }
     }
-    assert_eq!(accepted, 2);
-    assert_eq!(rejected, 498);
+    assert_eq!(accepted, 1);
+    assert_eq!(rejected, 499);
 
+    assert!(
+        pool.set_regime_and_drain(HeadroomRegime::Open { concurrency: 2 })
+            .is_ok()
+    );
+    assert_eq!(done_rx.recv(), Ok(()));
     assert!(pool.flush_and_drain().is_ok());
-    assert_eq!(executed.load(Ordering::SeqCst), 2);
+    assert_eq!(executed.load(Ordering::SeqCst), 1);
 
-    let after = pool.try_enqueue_pso_warm(PsoWarmKind::SpeculativeGraphicsStages, || {
-        task_job(
-            CompileKey::PsoStages(digest(0xEE)),
-            CompilePriority::SpeculativeGraphicsStageWarm,
-            0,
-            false,
-            || {},
-        )
-    });
+    let after = pool.try_enqueue_warm_job(
+        CompileKey::PsoStages(digest(0xEE)),
+        CompilePriority::SpeculativeGraphicsStageWarm,
+        false,
+        || Box::new(|| None),
+    );
     assert_eq!(after, Ok(true));
     assert!(pool.flush_and_drain().is_ok());
 }

@@ -10,62 +10,28 @@ use uvr_actor::{Actor, ActorHandle, Flow, ReplySender, WeakActorHandle};
 use uvr_gfx_core::{ContentDigest, GraphicsDevice};
 
 use crate::worker_types::{
-    CompileJob, CompileKey, CompilePriority, CompletedTier2, HeadroomRegime, WorkerDrain,
+    CompileJob, CompileKey, CompilePriority, CompletedTier2, CoordCounters, CoordMessage,
+    HeadroomRegime, JobOutcome, WorkerBuildMsg, WorkerDrain,
 };
 
 type PriorityOrderKey = (Reverse<u64>, Reverse<u64>, CompileKey);
-
-pub(crate) enum JobOutcome {
-    Tier2Built(CompletedTier2),
-    Tier2Failed(ContentDigest),
-    TaskDone,
-    Panicked,
-}
-
-pub(crate) enum CoordMessage {
-    Enqueue(Box<CompileJob>),
-    EnqueueBatch(Vec<CompileJob>),
-    CancelKey(CompileKey),
-    SetRegimeAndDrain {
-        regime: HeadroomRegime,
-        reply: ReplySender<WorkerDrain>,
-    },
-    FlushAndDrain {
-        reply: ReplySender<WorkerDrain>,
-    },
-    CancelPendingAndWait {
-        reply: ReplySender<WorkerDrain>,
-    },
-    JobFinished {
-        worker_idx: usize,
-        key: CompileKey,
-        tier2_key: Option<ContentDigest>,
-        outcome: JobOutcome,
-    },
-    Shutdown {
-        reply: ReplySender<Vec<CompletedTier2>>,
-    },
-}
-
-pub(crate) struct WorkerBuildMsg {
-    pub(crate) worker_idx: usize,
-    pub(crate) job: Box<CompileJob>,
-    pub(crate) weak_coord: WeakActorHandle<CoordMessage>,
-}
 
 struct InFlightEntry {
     priority: CompilePriority,
     has_tier2: bool,
 }
 
-#[derive(Clone, Default)]
-pub(crate) struct CoordCounters {
-    pub(crate) prewarm_queued: Arc<AtomicU64>,
-    pub(crate) async_graphics_queued: Arc<AtomicU64>,
-    pub(crate) async_graphics_failed: Arc<AtomicU64>,
-    pub(crate) async_graphics_cancelled: Arc<AtomicU64>,
-    pub(crate) enqueue_epoch: Arc<AtomicU64>,
-    pub(crate) idle_epoch: Arc<AtomicU64>,
+fn increment_counter(counter: &AtomicU64, label: &str) {
+    if counter.fetch_add(1, Ordering::Release) == u64::MAX {
+        eprintln!("uvr-shader-tiers: {label} counter wrapped");
+    }
+}
+
+fn send_first_or_default<T: Default>(waiters: impl IntoIterator<Item = ReplySender<T>>, value: T) {
+    let mut first = Some(value);
+    for reply in waiters {
+        reply.send(first.take().unwrap_or_default());
+    }
 }
 
 pub(crate) struct CompileCoordinatorActor {
@@ -149,7 +115,10 @@ impl CompileCoordinatorActor {
         }
         for (_, job) in cleared {
             if job.priority == CompilePriority::UrgentAsyncDraw {
-                self.record_async_graphics_cancelled();
+                increment_counter(
+                    &self.counters.async_graphics_cancelled,
+                    "async graphics cancelled",
+                );
             }
         }
     }
@@ -162,20 +131,25 @@ impl CompileCoordinatorActor {
         }
     }
 
-    fn record_job_queued(&self, job: &CompileJob) {
-        if job.counts_as_prewarm_pipeline
-            && self.counters.prewarm_queued.fetch_add(1, Ordering::Release) == u64::MAX
-        {
-            eprintln!("uvr-shader-tiers: prewarm queued counter wrapped");
+    fn drop_pending_speculative_graphics(&mut self) {
+        let lane = CompilePriority::SpeculativeGraphicsStageWarm.dispatch_index();
+        for (_, _, key) in mem::take(&mut self.priority_queues[lane]) {
+            if let Some(job) = self.pending.remove(&key) {
+                self.decrement_prewarm_queued(&job);
+                drop(job);
+            }
         }
-        if job.priority == CompilePriority::UrgentAsyncDraw
-            && self
-                .counters
-                .async_graphics_queued
-                .fetch_add(1, Ordering::Release)
-                == u64::MAX
-        {
-            eprintln!("uvr-shader-tiers: async graphics queued counter wrapped");
+    }
+
+    fn record_job_queued(&self, job: &CompileJob) {
+        if job.counts_as_prewarm_pipeline {
+            increment_counter(&self.counters.prewarm_queued, "prewarm queued");
+        }
+        if job.priority == CompilePriority::UrgentAsyncDraw {
+            increment_counter(
+                &self.counters.async_graphics_queued,
+                "async graphics queued",
+            );
         }
     }
 
@@ -193,33 +167,16 @@ impl CompileCoordinatorActor {
         }
     }
 
-    fn record_async_graphics_failed(&self) {
-        if self
-            .counters
-            .async_graphics_failed
-            .fetch_add(1, Ordering::Release)
-            == u64::MAX
-        {
-            eprintln!("uvr-shader-tiers: async graphics failed counter wrapped");
-        }
-    }
-
-    fn record_async_graphics_cancelled(&self) {
-        if self
-            .counters
-            .async_graphics_cancelled
-            .fetch_add(1, Ordering::Release)
-            == u64::MAX
-        {
-            eprintln!("uvr-shader-tiers: async graphics cancelled counter wrapped");
-        }
-    }
-
     fn enqueue_job(&mut self, job: CompileJob) {
         if self.shutting_down {
             if let Some(t2_key) = job.tier2_key {
                 self.failed_keys.push(t2_key);
             }
+            return;
+        }
+        if !self.flush_waiters.is_empty()
+            && job.priority == CompilePriority::SpeculativeGraphicsStageWarm
+        {
             return;
         }
         if let Some(existing) = self.pending.get(&job.key) {
@@ -232,7 +189,10 @@ impl CompileCoordinatorActor {
             if job.tier2_key.is_some() && prev.tier2_key.is_none() {
                 self.decrement_prewarm_queued(&prev);
                 if prev.priority == CompilePriority::UrgentAsyncDraw {
-                    self.record_async_graphics_cancelled();
+                    increment_counter(
+                        &self.counters.async_graphics_cancelled,
+                        "async graphics cancelled",
+                    );
                 }
                 self.insert_pending(job);
             } else if job.priority == CompilePriority::UrgentAsyncDraw
@@ -268,11 +228,21 @@ impl CompileCoordinatorActor {
 
     fn pop_next_eligible(&mut self) -> Option<CompileJob> {
         let active = self.in_flight.len();
+        let urgent_active = self
+            .in_flight
+            .values()
+            .filter(|entry| entry.priority == CompilePriority::UrgentAsyncDraw)
+            .count();
         let flushing = !self.flush_waiters.is_empty();
         let worker_count = self.workers.len();
         for priority in CompilePriority::DISPATCH_ORDER {
             let limit = priority.concurrency_limit(self.regime, worker_count, flushing);
-            if active >= limit {
+            let lane_active = if priority == CompilePriority::UrgentAsyncDraw {
+                urgent_active
+            } else {
+                active
+            };
+            if lane_active >= limit {
                 continue;
             }
             let lane = priority.dispatch_index();
@@ -327,7 +297,10 @@ impl CompileCoordinatorActor {
                     self.failed_keys.push(t2_key);
                 }
                 if priority == CompilePriority::UrgentAsyncDraw {
-                    self.record_async_graphics_failed();
+                    increment_counter(
+                        &self.counters.async_graphics_failed,
+                        "async graphics failed",
+                    );
                 }
             }
         }
@@ -355,10 +328,8 @@ impl CompileCoordinatorActor {
             for reply in self.flush_waiters.drain(..) {
                 reply.send(WorkerDrain::default());
             }
-            let mut first = Some(mem::take(&mut self.ready_swaps));
-            for reply in self.shutdown_waiters.drain(..) {
-                reply.send(first.take().unwrap_or_default());
-            }
+            let ready = mem::take(&mut self.ready_swaps);
+            send_first_or_default(self.shutdown_waiters.drain(..), ready);
             return Flow::Stop;
         }
 
@@ -380,10 +351,8 @@ impl CompileCoordinatorActor {
 
         if self.in_flight.is_empty() && self.pending.is_empty() && !self.flush_waiters.is_empty() {
             let waiters = mem::take(&mut self.flush_waiters);
-            let mut first_drain = Some(self.take_drain());
-            for reply in waiters {
-                reply.send(first_drain.take().unwrap_or_default());
-            }
+            let drain = self.take_drain();
+            send_first_or_default(waiters, drain);
         }
         let idle_epoch = if self.pending.is_empty()
             && self.in_flight.is_empty()
@@ -426,10 +395,10 @@ impl Actor for CompileCoordinatorActor {
             }
             CoordMessage::SetRegimeAndDrain { regime, reply } => {
                 self.regime = regime;
-                let drain = self.take_drain();
-                reply.send(drain);
+                reply.send(self.take_drain());
             }
             CoordMessage::FlushAndDrain { reply } => {
+                self.drop_pending_speculative_graphics();
                 self.flush_waiters.push(reply);
             }
             CoordMessage::CancelPendingAndWait { reply } => {
@@ -462,7 +431,10 @@ impl Actor for CompileCoordinatorActor {
                         if finished
                             .is_some_and(|entry| entry.priority == CompilePriority::UrgentAsyncDraw)
                         {
-                            self.record_async_graphics_failed();
+                            increment_counter(
+                                &self.counters.async_graphics_failed,
+                                "async graphics failed",
+                            );
                         }
                     }
                 }

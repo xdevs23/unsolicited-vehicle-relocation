@@ -3,21 +3,23 @@
 use std::collections::VecDeque;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use uvr_actor::{ActorHandle, AskError, Intake, SpawnError, WeakActorHandle, spawn_with_weak};
 use uvr_gfx_core::GraphicsDevice;
 
 use crate::cache_actor::CacheStore;
 use crate::cache_types::{PipelineCacheKind, send_error_to_ask_error};
-use crate::worker_coord::{CompileCoordinatorActor, CoordCounters};
-pub(crate) use crate::worker_coord::{CoordMessage, JobOutcome, WorkerBuildMsg};
+use crate::worker_coord::CompileCoordinatorActor;
 use crate::worker_exec::{run_tier2_work, spawn_worker_actors};
 pub use crate::worker_types::{
-    CompileJob, CompileKey, CompilePriority, CompletedTier2, HeadroomRegime, PsoWarmKind, Tier2Job,
-    WorkerDrain, derive_pool_worker_count,
+    CompileJob, CompileKey, CompilePriority, CompileWorkFn, CompletedTier2, HeadroomRegime,
+    Tier2Job, WorkerDrain, derive_pool_worker_count,
 };
-pub(crate) use crate::worker_types::{PsoWarmPermit, lower_current_thread_priority};
+pub(crate) use crate::worker_types::{
+    CoordCounters, CoordMessage, JobOutcome, PsoWarmPermit, WarmPermitAcquisition, WorkerBuildMsg,
+    lower_current_thread_priority,
+};
 
 fn build_tier2_compile_job(device: Arc<dyn GraphicsDevice>, job: Tier2Job) -> CompileJob {
     let key = job.key;
@@ -81,8 +83,7 @@ pub struct CompileWorkerPool {
     device: Arc<dyn GraphicsDevice>,
     coord: ActorHandle<CoordMessage>,
     workers: Vec<ActorHandle<WorkerBuildMsg>>,
-    compute_warm_reserved: Arc<AtomicUsize>,
-    graphics_stage_warm_reserved: Arc<AtomicUsize>,
+    warm_permits: Arc<AtomicU64>,
     counters: CoordCounters,
 }
 
@@ -98,8 +99,7 @@ impl CompileWorkerPool {
         let count = worker_count.get();
         let workers = spawn_worker_actors(&device, count)?;
         let idle_workers: VecDeque<usize> = (0..count).collect();
-        let compute_warm_reserved = Arc::new(AtomicUsize::new(0));
-        let graphics_stage_warm_reserved = Arc::new(AtomicUsize::new(0));
+        let warm_permits = Arc::new(AtomicU64::new(0));
         let counters = CoordCounters::default();
         let coord_device = Arc::clone(&device);
         let coord_workers = workers.clone();
@@ -133,8 +133,7 @@ impl CompileWorkerPool {
             device,
             coord,
             workers,
-            compute_warm_reserved,
-            graphics_stage_warm_reserved,
+            warm_permits,
             counters,
         })
     }
@@ -181,21 +180,28 @@ impl CompileWorkerPool {
         }
     }
 
-    pub fn try_enqueue_pso_warm(
+    pub fn try_enqueue_warm_job(
         &self,
-        kind: PsoWarmKind,
-        build_job: impl FnOnce() -> CompileJob,
+        key: CompileKey,
+        priority: CompilePriority,
+        counts_as_prewarm_pipeline: bool,
+        build_work: impl FnOnce() -> CompileWorkFn,
     ) -> Result<bool, AskError> {
-        let counter = match kind {
-            PsoWarmKind::Compute => &self.compute_warm_reserved,
-            PsoWarmKind::SpeculativeGraphicsStages => &self.graphics_stage_warm_reserved,
-        };
-        let Some(permit) = PsoWarmPermit::try_acquire(counter, self.workers.len()) else {
-            return Ok(false);
-        };
-        let mut job = build_job();
-        job.pso_warm_permit = Some(permit);
-        self.enqueue(job)?;
+        let permit =
+            match PsoWarmPermit::try_acquire(&self.warm_permits, priority, self.workers.len()) {
+                WarmPermitAcquisition::Acquired(permit) => permit,
+                WarmPermitAcquisition::Exhausted => return Ok(false),
+            };
+        self.enqueue(CompileJob {
+            key,
+            priority,
+            secondary_rank: 0,
+            tertiary_rank: 0,
+            tier2_key: None,
+            counts_as_prewarm_pipeline,
+            pso_warm_permit: permit,
+            work: build_work(),
+        })?;
         Ok(true)
     }
 

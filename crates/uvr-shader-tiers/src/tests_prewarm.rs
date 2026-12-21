@@ -7,10 +7,9 @@ use std::sync::atomic::Ordering;
 
 use uvr_actor::Latest;
 use uvr_gfx_core::{
-    ContentDigest, DrawVariantKey, FramePaceSample, GpuFeatureFlags, PipelineCacheIdentity,
-    PipelineCacheStats, PipelineHandle, PipelineKind, PipelineResolver, PipelineResolverConfig,
-    PipelineStageMask, PipelineStateDescriptor, PipelineTier, PrimitiveTopology, ShaderStage,
-    StageBytecodeOwned, StageBytecodeRef,
+    ContentDigest, DrawVariantKey, FramePaceSample, PipelineCacheStats, PipelineHandle,
+    PipelineResolver, PipelineResolverConfig, PipelineTier, PrimitiveTopology, ShaderStage,
+    StageBytecodeRef,
 };
 
 use crate::cache::{PipelineCacheKind, PipelineInsertOrigin, ReadyPipelineInsert, ResolverCache};
@@ -18,55 +17,17 @@ use crate::cache_actor::CacheStore;
 use crate::disk_cache::{StartupCacheData, cache_paths_for};
 use crate::observed_cache::load_observed_manifest;
 use crate::resolver::Tier1PipelineResolver;
+use crate::tests_boot_prewarm::build_notifying_tools;
 use crate::tests_cache_actor::empty_metadata;
-use crate::tests_fixtures::{SampleGraphicsInput, TempCacheDir, build_tools, make_graphics_desc};
+use crate::tests_fixtures::{
+    SampleGraphicsInput, TempCacheDir, build_tools, gpl_features, make_graphics_desc, owned_stages,
+    sample_compute_input, sample_identity,
+};
 use crate::tests_inline_samplers::build_inline_sampler_tools;
 use crate::tests_mock::MockDevice;
 use crate::worker::HeadroomRegime;
 
-fn sample_identity(driver_version: u32) -> PipelineCacheIdentity {
-    PipelineCacheIdentity {
-        vendor_id: 0x1002,
-        device_id: 0x744C,
-        cache_uuid: [0xD1; 16],
-        driver_version,
-    }
-}
-
-fn gpl_features() -> GpuFeatureFlags {
-    GpuFeatureFlags::TIMELINE_SEMAPHORE
-        | GpuFeatureFlags::DYNAMIC_RENDERING
-        | GpuFeatureFlags::GRAPHICS_PIPELINE_LIBRARY
-        | GpuFeatureFlags::GPL_FAST_LINKING
-}
-
-fn sample_compute_input(tag: u8) -> (PipelineStateDescriptor, [u8; 4], ContentDigest) {
-    let cs_bytes = [3u8, 0xFE, tag, 0x77];
-    let cs_digest = ContentDigest::from_bytes(*blake3::hash(&cs_bytes).as_bytes());
-    let base = make_graphics_desc(tag, false, cs_digest, cs_digest);
-    let desc = PipelineStateDescriptor {
-        pipeline_digest: ContentDigest::from_bytes([tag; 32]),
-        kind: PipelineKind::Compute,
-        stages: PipelineStageMask::COMPUTE,
-        stage_digests: vec![(ShaderStage::Compute, cs_digest)],
-        color_formats: Vec::new(),
-        ..base
-    };
-    (desc, cs_bytes, cs_digest)
-}
-
-fn owned_stages(stages: &[StageBytecodeRef<'_>]) -> Vec<StageBytecodeOwned> {
-    stages
-        .iter()
-        .map(|s| StageBytecodeOwned {
-            stage: s.stage,
-            digest: s.digest,
-            bytes: Arc::from(s.bytes),
-        })
-        .collect()
-}
-
-fn resolver_stats(resolver: &Tier1PipelineResolver) -> PipelineCacheStats {
+pub(crate) fn resolver_stats(resolver: &Tier1PipelineResolver) -> PipelineCacheStats {
     match resolver.stats() {
         Ok(s) => s,
         Err(err) => panic!("stats failed: {err}"),
@@ -76,7 +37,7 @@ fn resolver_stats(resolver: &Tier1PipelineResolver) -> PipelineCacheStats {
 #[test]
 fn observed_graphics_and_compute_prewarm_on_startup_and_hit_with_zero_sync_compile() {
     let temp = TempCacheDir::new("prewarm_observed");
-    let id = sample_identity(1);
+    let id = sample_identity(0xD1, 1);
     let config = PipelineResolverConfig {
         enable_tier2: false,
         cache_dir: Some(temp.path.clone()),
@@ -91,7 +52,7 @@ fn observed_graphics_and_compute_prewarm_on_startup_and_hit_with_zero_sync_compi
         bytes: &cs_bytes,
     };
 
-    let (cold_dev, _) = MockDevice::with_identity(gpl_features(), id);
+    let (cold_dev, cold_counters) = MockDevice::with_identity(gpl_features(), id);
     let (cold_tools, cold_counts) = build_tools();
     let cold = match Tier1PipelineResolver::new(cold_dev, Arc::new(cold_tools), &config) {
         Ok(r) => r,
@@ -108,6 +69,9 @@ fn observed_graphics_and_compute_prewarm_on_startup_and_hit_with_zero_sync_compi
     };
     assert!(!cold_cs.cache_hit);
     assert!(cold_counts.emits.load(Ordering::SeqCst) >= 3);
+    let cold_snap = cold_counters.snapshot();
+    assert_eq!(cold_snap.fast_links, 1);
+    assert_eq!(cold_snap.compute_created, 1);
     assert!(cold.flush_and_persist_cache().is_ok());
     drop(cold);
 
@@ -125,7 +89,6 @@ fn observed_graphics_and_compute_prewarm_on_startup_and_hit_with_zero_sync_compi
     assert!(warm.flush_and_persist_cache().is_ok());
 
     let pre_draw_stats = resolver_stats(&warm);
-    assert_eq!(pre_draw_stats.prewarm_queued, 2);
     assert_eq!(pre_draw_stats.prewarm_completed, 2);
     assert_eq!(pre_draw_stats.prewarm_hits, 0);
     assert_eq!(warm_counts.decodes.load(Ordering::SeqCst), 0);
@@ -177,7 +140,7 @@ fn observed_graphics_and_compute_prewarm_on_startup_and_hit_with_zero_sync_compi
 #[test]
 fn compute_registration_hint_prewarms_off_thread_and_persists_observed_on_first_hit() {
     let temp = TempCacheDir::new("prewarm_hint_compute");
-    let id = sample_identity(2);
+    let id = sample_identity(0xD1, 2);
     let config = PipelineResolverConfig {
         enable_tier2: false,
         cache_dir: Some(temp.path.clone()),
@@ -192,13 +155,14 @@ fn compute_registration_hint_prewarms_off_thread_and_persists_observed_on_first_
     };
 
     let (dev, counters) = MockDevice::with_identity(gpl_features(), id);
-    let (tools, _) = build_tools();
+    let (tools, counts) = build_tools();
     let resolver = match Tier1PipelineResolver::new(dev, Arc::new(tools), &config) {
         Ok(r) => r,
         Err(err) => panic!("resolver failed: {err}"),
     };
     resolver.hint_pipeline_registered(&cs_desc_arc, &owned_stages(&[cs_stage]));
     assert!(resolver.flush_and_persist_cache().is_ok());
+    assert_eq!(counts.emits.load(Ordering::SeqCst), 1);
 
     let pre_stats = match resolver.stats() {
         Ok(s) => s,
@@ -231,7 +195,7 @@ fn compute_registration_hint_prewarms_off_thread_and_persists_observed_on_first_
 
 #[test]
 fn graphics_registration_hint_warms_all_stages_together_without_polluting_pipeline_counts() {
-    let id = sample_identity(3);
+    let id = sample_identity(0xD1, 3);
     let config = PipelineResolverConfig {
         enable_tier2: false,
         cache_dir: None,
@@ -247,6 +211,11 @@ fn graphics_registration_hint_warms_all_stages_together_without_polluting_pipeli
     let gfx = SampleGraphicsInput::new(81);
     let stages = gfx.stages();
     let desc_arc = Arc::new(gfx.desc.clone());
+    assert!(
+        resolver
+            .apply_frame_boundary(None, HeadroomRegime::Open { concurrency: 1 })
+            .is_ok()
+    );
     resolver.hint_pipeline_registered(&desc_arc, &owned_stages(&stages));
     assert!(resolver.flush_and_persist_cache().is_ok());
 
@@ -272,7 +241,7 @@ fn graphics_registration_hint_warms_all_stages_together_without_polluting_pipeli
 #[test]
 fn dead_observed_entry_with_missing_stage_artifact_is_pruned_on_boot() {
     let temp = TempCacheDir::new("prewarm_prune_dead");
-    let id = sample_identity(4);
+    let id = sample_identity(0xD1, 4);
     let config = PipelineResolverConfig {
         enable_tier2: false,
         cache_dir: Some(temp.path.clone()),
@@ -285,13 +254,15 @@ fn dead_observed_entry_with_missing_stage_artifact_is_pruned_on_boot() {
         bytes: &cs_bytes,
     };
 
-    let (cold_dev, _) = MockDevice::with_identity(gpl_features(), id);
-    let (cold_tools, _) = build_tools();
+    let (cold_dev, cold_counters) = MockDevice::with_identity(gpl_features(), id);
+    let (cold_tools, cold_counts) = build_tools();
     let cold = match Tier1PipelineResolver::new(cold_dev, Arc::new(cold_tools), &config) {
         Ok(r) => r,
         Err(err) => panic!("cold resolver failed: {err}"),
     };
     assert!(cold.resolve_compute(&cs_desc, cs_stage).is_ok());
+    assert_eq!(cold_counters.snapshot().compute_created, 1);
+    assert_eq!(cold_counts.emits.load(Ordering::SeqCst), 1);
     assert!(cold.flush_and_persist_cache().is_ok());
     drop(cold);
 
@@ -299,8 +270,8 @@ fn dead_observed_entry_with_missing_stage_artifact_is_pruned_on_boot() {
     assert!(paths.observed.exists());
     assert!(fs::remove_dir_all(&paths.stages_dir).is_ok());
 
-    let (warm_dev, _) = MockDevice::with_identity(gpl_features(), id);
-    let (warm_tools, _) = build_tools();
+    let (warm_dev, warm_counters) = MockDevice::with_identity(gpl_features(), id);
+    let (warm_tools, warm_counts) = build_tools();
     let warm = match Tier1PipelineResolver::new(warm_dev, Arc::new(warm_tools), &config) {
         Ok(r) => r,
         Err(err) => panic!("warm resolver failed: {err}"),
@@ -314,6 +285,8 @@ fn dead_observed_entry_with_missing_stage_artifact_is_pruned_on_boot() {
         .is_ok()
     );
     assert!(warm.flush_and_persist_cache().is_ok());
+    assert_eq!(warm_counters.snapshot().compute_created, 0);
+    assert_eq!(warm_counts.emits.load(Ordering::SeqCst), 0);
     drop(warm);
 
     assert!(load_observed_manifest(&temp.path, &id).is_empty());
@@ -354,7 +327,8 @@ fn republishing_unchanged_ready_slot_does_not_reset_prewarm_or_observation_flags
     assert!(first.as_ref().is_some_and(|l| l.needs_observation));
     assert_eq!(cache.stats().prewarm_hits, 1);
 
-    let (cs_desc, _, cs_digest) = sample_compute_input(55);
+    let (cs_desc, cs_bytes, cs_digest) = sample_compute_input(55);
+    assert_eq!(cs_bytes.len(), 4);
     assert!(
         cache
             .insert_pipeline_ready(
@@ -386,13 +360,13 @@ fn republishing_unchanged_ready_slot_does_not_reset_prewarm_or_observation_flags
 
 #[test]
 fn graphics_registration_hint_preserves_cross_stage_inline_sampler_remap() {
-    let id = sample_identity(5);
+    let id = sample_identity(0xD1, 5);
     let config = PipelineResolverConfig {
         enable_tier2: false,
         cache_dir: None,
         async_graphics_compile: false,
     };
-    let (dev, _) = MockDevice::with_identity(gpl_features(), id);
+    let (dev, counters) = MockDevice::with_identity(gpl_features(), id);
     let (tools, emitted) = build_inline_sampler_tools();
     let resolver = match Tier1PipelineResolver::new(dev, Arc::new(tools), &config) {
         Ok(r) => r,
@@ -417,6 +391,11 @@ fn graphics_registration_hint_preserves_cross_stage_inline_sampler_remap() {
         ..DrawVariantKey::default()
     };
 
+    assert!(
+        resolver
+            .apply_frame_boundary(None, HeadroomRegime::Open { concurrency: 1 })
+            .is_ok()
+    );
     resolver.hint_pipeline_registered(&desc, &owned_stages(&[vs, fs]));
     assert!(resolver.flush_and_persist_cache().is_ok());
     assert_eq!(emitted.read().len(), 2);
@@ -427,4 +406,52 @@ fn graphics_registration_hint_preserves_cross_stage_inline_sampler_remap() {
             .is_ok()
     );
     assert_eq!(emitted.read().len(), 2);
+    assert_eq!(counters.snapshot().fast_links, 1);
+}
+
+#[test]
+fn speculative_graphics_burst_does_not_starve_compute_registration_in_resolver() {
+    let id = sample_identity(0xE2, 2);
+    let config = PipelineResolverConfig {
+        enable_tier2: false,
+        cache_dir: None,
+        async_graphics_compile: true,
+    };
+    let (dev, counters) = MockDevice::with_identity(gpl_features(), id);
+    let (tools, emits, compute_emitted_rx) = build_notifying_tools(Some(ShaderStage::Compute), 1);
+    let resolver = match Tier1PipelineResolver::new(dev, Arc::new(tools), &config) {
+        Ok(r) => r,
+        Err(err) => panic!("resolver failed: {err}"),
+    };
+
+    for idx in 1u8..=64 {
+        let gfx = SampleGraphicsInput::new(idx);
+        let stages = owned_stages(&gfx.stages());
+        resolver.hint_pipeline_registered(&Arc::new(gfx.desc), &stages);
+    }
+
+    let (cs_desc, cs_bytes, cs_digest) = sample_compute_input(0xCC);
+    let cs_stage = StageBytecodeRef {
+        stage: ShaderStage::Compute,
+        digest: cs_digest,
+        bytes: &cs_bytes,
+    };
+    resolver.hint_pipeline_registered(&Arc::new(cs_desc.clone()), &owned_stages(&[cs_stage]));
+
+    assert!(
+        resolver
+            .apply_frame_boundary(None, HeadroomRegime::Open { concurrency: 1 })
+            .is_ok()
+    );
+    assert_eq!(compute_emitted_rx.recv(), Ok(()));
+    assert!(resolver.flush_and_persist_cache().is_ok());
+    assert!(emits.load(Ordering::SeqCst) >= 1);
+    assert_eq!(counters.snapshot().compute_created, 1);
+
+    let outcome = match resolver.resolve_compute(&cs_desc, cs_stage) {
+        Ok(r) => r,
+        Err(err) => panic!("resolve_compute failed: {err}"),
+    };
+    assert!(outcome.cache_hit);
+    assert_eq!(resolver_stats(&resolver).prewarm_hits, 1);
 }

@@ -5,8 +5,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use uvr_gfx_core::{
-    ContentDigest, GraphicsDevice, PipelineKind, PipelineStateDescriptor, ShaderStage,
-    StageBytecodeOwned, StageBytecodeRef,
+    ContentDigest, GfxError, GraphicsDevice, PipelineErrorKind, PipelineKind,
+    PipelineStateDescriptor, ShaderStage, StageBytecodeOwned, StageBytecodeRef,
 };
 use uvr_shader_core::{LoweringTarget, ShaderStageTools};
 
@@ -20,7 +20,7 @@ use crate::keys::compute_pipeline_key;
 use crate::observed_cache::ObservedPipelineEntry;
 use crate::snapshot_worker::CacheSnapshotWorker;
 use crate::stage_cache::{StageArtifactKey, load_stage_artifact, stage_compiler_fingerprint};
-use crate::worker::{CompileJob, CompileKey, CompilePriority, CompileWorkerPool, PsoWarmKind};
+use crate::worker::{CompileJob, CompileKey, CompilePriority, CompileWorkerPool};
 
 #[derive(Clone)]
 pub(crate) struct PrewarmContext {
@@ -290,7 +290,19 @@ fn execute_graphics_stage_registration_warm(
         desc.root_argument_layout.as_ref(),
         desc.blend.uses_dual_src_blend(),
     ) {
-        Ok(()) | Err(_) => {}
+        Ok(())
+        | Err(GfxError::PipelineFailed {
+            reason:
+                PipelineErrorKind::ShaderCompilationFailed { .. }
+                | PipelineErrorKind::StageMismatch { .. }
+                | PipelineErrorKind::UnsupportedShaderStage { .. },
+        }) => {}
+        Err(err) => {
+            eprintln!(
+                "uvr-shader-tiers: graphics stage registration warm failed for {}: {err}",
+                desc.pipeline_digest
+            );
+        }
     }
 }
 
@@ -311,20 +323,16 @@ pub(crate) fn schedule_pso_registration_hint(
         {
             return;
         }
-        let result = worker.try_enqueue_pso_warm(PsoWarmKind::Compute, || {
-            let job_ctx = ctx.clone();
-            let owned_desc = Arc::clone(desc);
-            let cs_digest = cs.digest;
-            let owned_bytes = Arc::clone(&cs.bytes);
-            CompileJob {
-                key: CompileKey::Pipeline(PipelineCacheKind::Compute, pipe_key),
-                priority: CompilePriority::PsoRegistrationWarm,
-                secondary_rank: 0,
-                tertiary_rank: 0,
-                tier2_key: None,
-                counts_as_prewarm_pipeline: true,
-                pso_warm_permit: None,
-                work: Box::new(move || {
+        let result = worker.try_enqueue_warm_job(
+            CompileKey::Pipeline(PipelineCacheKind::Compute, pipe_key),
+            CompilePriority::PsoRegistrationWarm,
+            true,
+            || {
+                let job_ctx = ctx.clone();
+                let owned_desc = Arc::clone(desc);
+                let cs_digest = cs.digest;
+                let owned_bytes = Arc::clone(&cs.bytes);
+                Box::new(move || {
                     execute_compute_registration_warm(
                         &job_ctx,
                         pipe_key,
@@ -333,9 +341,9 @@ pub(crate) fn schedule_pso_registration_hint(
                         owned_bytes.as_ref(),
                     );
                     None
-                }),
-            }
-        });
+                })
+            },
+        );
         if let Err(err) = result {
             eprintln!(
                 "uvr-shader-tiers: failed enqueueing compute registration prewarm for {pipe_key}: {err}"
@@ -348,24 +356,20 @@ pub(crate) fn schedule_pso_registration_hint(
         return;
     }
     let pso_digest = desc.pipeline_digest;
-    let result = worker.try_enqueue_pso_warm(PsoWarmKind::SpeculativeGraphicsStages, || {
-        let job_ctx = ctx.clone();
-        let owned_desc = Arc::clone(desc);
-        let owned_stages = stages.to_vec();
-        CompileJob {
-            key: CompileKey::PsoStages(pso_digest),
-            priority: CompilePriority::SpeculativeGraphicsStageWarm,
-            secondary_rank: 0,
-            tertiary_rank: 0,
-            tier2_key: None,
-            counts_as_prewarm_pipeline: false,
-            pso_warm_permit: None,
-            work: Box::new(move || {
+    let result = worker.try_enqueue_warm_job(
+        CompileKey::PsoStages(pso_digest),
+        CompilePriority::SpeculativeGraphicsStageWarm,
+        false,
+        || {
+            let job_ctx = ctx.clone();
+            let owned_desc = Arc::clone(desc);
+            let owned_stages = stages.to_vec();
+            Box::new(move || {
                 execute_graphics_stage_registration_warm(&job_ctx, &owned_desc, &owned_stages);
                 None
-            }),
-        }
-    });
+            })
+        },
+    );
     if let Err(err) = result {
         eprintln!(
             "uvr-shader-tiers: failed enqueueing graphics stage registration warm for {pso_digest}: {err}"

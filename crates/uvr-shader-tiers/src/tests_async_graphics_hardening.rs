@@ -145,6 +145,10 @@ fn cancel_key_preserves_urgent_async_draw_and_in_flight_prewarm_failure_still_ru
             Ok(p) => p,
             Err(err) => panic!("spawn pool failed: {err}"),
         };
+    assert!(
+        pool.set_regime_and_drain(HeadroomRegime::Open { concurrency: 1 })
+            .is_ok()
+    );
 
     let (started_tx, started_rx) = reply_channel();
     let (release_tx, release_rx) = reply_channel();
