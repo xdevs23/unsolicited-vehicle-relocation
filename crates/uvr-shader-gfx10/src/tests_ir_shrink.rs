@@ -3,10 +3,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use uvr_shader_core::{
-    AtomicOp, BinaryOp, BlockId, ComparePredicate, IrModule, IrOp, IrType, ScalarType, SubgroupOp,
-    ValueId, WaveSize,
+    AtomicOp, BinaryOp, BlockId, ComparePredicate, IrBlock, IrInst, IrModule, IrOp, IrType,
+    RootArgumentLayout, ScalarType, ShaderStage, SubgroupOp, ValueId, WaveSize,
 };
 
+use crate::ir_dce::eliminate_dead_instructions;
+use crate::ir_select_fold::fold_select_chains;
 use crate::opcodes::{
     SOP1_OP_AND_SAVEEXEC_B64, SOP1_OP_MOV_B32, SOP1_OP_MOV_B64, SOP2_OP_ADD_U32, SOPP_OP_BARRIER,
     SOPP_OP_CBRANCH_SCC0, SOPP_OP_ENDPGM, VOP_ADD_F32, VOP_ADD_NC_U32, VOP_MOV_B32, VOP_MUL_F32,
@@ -377,4 +379,118 @@ fn eliminates_dead_scc_alu_phis_while_preserving_side_effects_and_ssa() {
         })
         .count();
     assert_eq!(u32_adds, 2);
+}
+
+#[test]
+fn folds_integer_bitor_identities_and_all_ones_saveexec() {
+    let mk = |id, sc, op| IrInst {
+        result: Some(ValueId(id)),
+        result_type: IrType::Scalar(sc),
+        op,
+    };
+    let bitor = |id, sc, l, r| {
+        mk(
+            id,
+            sc,
+            IrOp::Binary {
+                op: BinaryOp::BitOr,
+                lhs: ValueId(l),
+                rhs: ValueId(r),
+            },
+        )
+    };
+    let store = |val, off| IrInst {
+        result: None,
+        result_type: IrType::Void,
+        op: IrOp::BufferStore {
+            binding_index: 0,
+            byte_offset: ValueId(off),
+            value: ValueId(val),
+            predicate: None,
+        },
+    };
+    let mut module = IrModule {
+        stage: ShaderStage::Fragment,
+        hw_stage: ShaderStage::Fragment,
+        wave_size: WaveSize::Wave64,
+        workgroup_size: [1, 1, 1],
+        entry_block: BlockId(0),
+        bindings: Vec::new(),
+        root_argument_layout: RootArgumentLayout::default(),
+        mesh: None,
+        blocks: vec![IrBlock {
+            id: BlockId(0),
+            instructions: vec![
+                mk(0, ScalarType::U32, IrOp::Const { bits: 0 }),
+                mk(1, ScalarType::U32, IrOp::Const { bits: 4 }),
+                mk(
+                    2,
+                    ScalarType::U32,
+                    IrOp::Const {
+                        bits: u64::from(u32::MAX),
+                    },
+                ),
+                mk(3, ScalarType::U64, IrOp::Const { bits: 0 }),
+                mk(4, ScalarType::U64, IrOp::Const { bits: u64::MAX }),
+                mk(
+                    5,
+                    ScalarType::U32,
+                    IrOp::LoadRootConstant {
+                        parameter: 0,
+                        dword: 0,
+                    },
+                ),
+                mk(6, ScalarType::U64, IrOp::Convert { value: ValueId(5) }),
+                bitor(7, ScalarType::U64, 4, 6),
+                bitor(8, ScalarType::U64, 6, 3),
+                bitor(9, ScalarType::U32, 5, 2),
+                bitor(10, ScalarType::U32, 5, 5),
+                mk(11, ScalarType::U32, IrOp::Convert { value: ValueId(7) }),
+                mk(12, ScalarType::U32, IrOp::Convert { value: ValueId(8) }),
+                store(11, 0),
+                store(12, 1),
+                store(9, 0),
+                store(10, 1),
+                IrInst {
+                    result: None,
+                    result_type: IrType::Void,
+                    op: IrOp::Return,
+                },
+            ],
+        }],
+    };
+    fold_select_chains(&mut module);
+    eliminate_dead_instructions(&mut module);
+    assert!(!module.blocks[0].instructions.iter().any(|i| matches!(
+        i.op,
+        IrOp::Binary {
+            op: BinaryOp::BitOr,
+            ..
+        }
+    )));
+}
+
+#[test]
+fn folds_or_saveexec_all_ones_without_u64_bitor() {
+    let mut words = vec![
+        sop1(SOP1_OP_AND_SAVEEXEC_B64 + 1, 6, 193),
+        sop1(SOP1_OP_MOV_B64, 8, SRC_EXEC_LO),
+        sop1(SOP1_OP_MOV_B64, SRC_EXEC_LO, 6),
+        vop1(VOP_MOV_B32, 0, 8),
+    ];
+    words.extend_from_slice(&mubuf_store_dword(0, 0));
+    words.push(sopp(SOPP_OP_ENDPGM, 0));
+    let lifted = lift_compute(&words, WaveSize::Wave64);
+    assert_all_uses_defined(&lifted);
+    assert!(!lifted.blocks[0].instructions.iter().any(|i| {
+        i.result_type == IrType::Scalar(ScalarType::U64)
+            && matches!(
+                i.op,
+                IrOp::Binary {
+                    op: BinaryOp::BitOr,
+                    ..
+                }
+            )
+    }));
+    assert_eq!(as_u32(stored(&eval_module(&lifted), 0)), u32::MAX);
 }

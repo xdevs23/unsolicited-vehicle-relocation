@@ -4,12 +4,17 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use uvr_gfx_core::SubgroupOperationFlags;
 use uvr_shader_core::{
-    BinaryOp, IrInst, IrModule, IrOp, IrType, ScalarType, SubgroupOp, ValueId, WaveSize,
+    BinaryOp, ComparePredicate, IrInst, IrModule, IrOp, IrType, ScalarType, SubgroupOp, ValueId,
+    WaveSize,
 };
 
 use crate::emit_cast::{bit_width, is_float};
 use crate::policy_scan::{ModuleUsage, ScanCtx, const_uint_value};
+use crate::policy_scan_active_mask::{is_active_lane_index, solve_active_masks};
 use crate::types::WAVE32_LANES;
+
+pub(crate) type ConstIntMap = BTreeMap<ValueId, (ScalarType, u64)>;
+pub(crate) const WAVE32_LANE_COUNT: u64 = WAVE32_LANES as u64;
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub enum CrossHalfUsage {
@@ -58,6 +63,16 @@ impl SubgroupUsage {
     }
 }
 
+const fn is_quad_op(op: SubgroupOp) -> bool {
+    matches!(
+        op,
+        SubgroupOp::QuadSwapX
+            | SubgroupOp::QuadSwapY
+            | SubgroupOp::QuadSwapDiagonal
+            | SubgroupOp::QuadBroadcast
+    )
+}
+
 pub(crate) fn scan_subgroup_op(
     ctx: &ScanCtx<'_>,
     usage: &mut ModuleUsage,
@@ -65,335 +80,389 @@ pub(crate) fn scan_subgroup_op(
     sub_op: SubgroupOp,
     args: &[ValueId],
 ) {
-    let sg = &mut usage.subgroup_usage;
-    let ops = match sub_op {
-        SubgroupOp::QuadSwapX
-        | SubgroupOp::QuadSwapY
-        | SubgroupOp::QuadSwapDiagonal
-        | SubgroupOp::QuadBroadcast => {
-            sg.quad_ops = true;
-            SubgroupOperationFlags::BASIC | SubgroupOperationFlags::QUAD
-        }
-        SubgroupOp::Ballot => {
-            sg.note_full_op(WaveWidthSensitivity::WaveWidthDependent);
-            SubgroupOperationFlags::BASIC | SubgroupOperationFlags::BALLOT
-        }
+    let subgroup = &mut usage.subgroup_usage;
+    if is_quad_op(sub_op) {
+        subgroup.quad_ops = true;
+        usage
+            .subgroup_ops
+            .insert(SubgroupOperationFlags::BASIC | SubgroupOperationFlags::QUAD);
+        return;
+    }
+    let (sensitivity, extra_flags) = match sub_op {
+        SubgroupOp::Ballot => (
+            WaveWidthSensitivity::WaveWidthDependent,
+            SubgroupOperationFlags::BALLOT,
+        ),
         SubgroupOp::Broadcast => {
-            sg.note_full_op(WaveWidthSensitivity::WaveWidthDependent);
-            let below_w32 = args
+            let const_lane = args
                 .get(1)
-                .and_then(|&lane| const_uint_value(ctx.const_ints, lane))
-                .is_some_and(|lane| lane < u64::from(WAVE32_LANES));
-            let narrow_reduction =
-                result.is_some_and(|id| usage.narrow_broadcast_identities.contains_key(&id));
-            let kind = if below_w32 || narrow_reduction {
+                .and_then(|&lane| const_uint_value(ctx.const_ints, lane));
+            let within_wave32 = const_lane.is_some_and(|lane| lane < WAVE32_LANE_COUNT)
+                || result.is_some_and(|id| usage.narrow_broadcast_identities.contains_key(&id));
+            let cross_half = if within_wave32 {
                 CrossHalfUsage::ActiveLanes
             } else {
                 CrossHalfUsage::LaneIndex
             };
-            sg.cross_half.note(kind);
-            SubgroupOperationFlags::BASIC | SubgroupOperationFlags::BALLOT
+            subgroup.cross_half.note(cross_half);
+            let flag = if const_lane.is_some() {
+                SubgroupOperationFlags::BALLOT
+            } else {
+                SubgroupOperationFlags::SHUFFLE
+            };
+            (WaveWidthSensitivity::WaveWidthDependent, flag)
         }
         SubgroupOp::BroadcastFirst => {
-            sg.note_full_op(WaveWidthSensitivity::WaveWidthDependent);
-            let mut flags = SubgroupOperationFlags::BASIC | SubgroupOperationFlags::BALLOT;
-            if args.len() >= 2 {
-                flags.insert(SubgroupOperationFlags::SHUFFLE);
-            }
-            flags
+            let extra = if args.len() >= 2 {
+                SubgroupOperationFlags::BALLOT | SubgroupOperationFlags::SHUFFLE
+            } else {
+                SubgroupOperationFlags::BALLOT
+            };
+            (WaveWidthSensitivity::WaveWidthDependent, extra)
         }
         SubgroupOp::Shuffle => {
-            sg.note_full_op(WaveWidthSensitivity::WaveWidthDependent);
-            sg.cross_half.note(CrossHalfUsage::LaneIndex);
-            SubgroupOperationFlags::BASIC | SubgroupOperationFlags::SHUFFLE
+            subgroup.cross_half.note(CrossHalfUsage::LaneIndex);
+            (
+                WaveWidthSensitivity::WaveWidthDependent,
+                SubgroupOperationFlags::SHUFFLE,
+            )
         }
-        SubgroupOp::IntraHalfShuffle => {
-            sg.note_full_op(WaveWidthSensitivity::Invariant);
-            SubgroupOperationFlags::BASIC | SubgroupOperationFlags::SHUFFLE
-        }
+        SubgroupOp::IntraHalfShuffle => (
+            WaveWidthSensitivity::Invariant,
+            SubgroupOperationFlags::SHUFFLE,
+        ),
         SubgroupOp::Any | SubgroupOp::All => {
-            sg.note_full_op(WaveWidthSensitivity::WaveWidthDependent);
-            sg.cross_half.note(CrossHalfUsage::ActiveLanes);
-            SubgroupOperationFlags::BASIC | SubgroupOperationFlags::VOTE
+            subgroup.cross_half.note(CrossHalfUsage::ActiveLanes);
+            (
+                WaveWidthSensitivity::WaveWidthDependent,
+                SubgroupOperationFlags::VOTE,
+            )
         }
-        SubgroupOp::LaneId => {
-            sg.note_full_op(WaveWidthSensitivity::LaneIdOnly);
-            SubgroupOperationFlags::BASIC
-        }
+        SubgroupOp::LaneId => (
+            WaveWidthSensitivity::LaneIdOnly,
+            SubgroupOperationFlags::empty(),
+        ),
+        _ => (
+            WaveWidthSensitivity::Invariant,
+            SubgroupOperationFlags::empty(),
+        ),
     };
-    usage.subgroup_ops.insert(ops);
+    subgroup.note_full_op(sensitivity);
+    usage
+        .subgroup_ops
+        .insert(SubgroupOperationFlags::BASIC | extra_flags);
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NarrowBroadcastIdentity {
     SelfValue(ValueId),
     ConstBits(u64),
+    ActiveLaneShuffle,
 }
 
-const fn ir_scalar(ty: IrType) -> Option<ScalarType> {
+const fn type_shape(ty: IrType) -> Option<(u8, ScalarType)> {
     match ty {
         IrType::Void => None,
-        IrType::Scalar(s) | IrType::Vector { scalar: s, .. } => Some(s),
+        IrType::Scalar(scalar) => Some((1, scalar)),
+        IrType::Vector { lanes, scalar } => Some((lanes, scalar)),
     }
 }
 
 const fn same_shape_and_width(a: IrType, b: IrType) -> bool {
-    match (a, b) {
-        (IrType::Scalar(sa), IrType::Scalar(sb)) => bit_width(sa) == bit_width(sb),
-        (
-            IrType::Vector {
-                lanes: la,
-                scalar: sa,
-            },
-            IrType::Vector {
-                lanes: lb,
-                scalar: sb,
-            },
-        ) => la == lb && bit_width(sa) == bit_width(sb),
-        _ => false,
-    }
-}
-
-fn strip_bitcasts(mut id: ValueId, bitcast_src: &BTreeMap<ValueId, ValueId>) -> ValueId {
-    let mut steps = 0usize;
-    let limit = bitcast_src.len();
-    while let Some(&src) = bitcast_src.get(&id) {
-        if steps >= limit {
-            break;
-        }
-        id = src;
-        steps += 1;
-    }
-    id
-}
-
-fn value_comes_from_intra_half_reduction(root: ValueId, defs: &BTreeMap<ValueId, &IrInst>) -> bool {
-    let mut pending = vec![root];
-    let mut visited = BTreeSet::from([root]);
-    while let Some(id) = pending.pop() {
-        let Some(&inst) = defs.get(&id) else {
-            continue;
-        };
-        match &inst.op {
-            IrOp::Subgroup {
-                op:
-                    SubgroupOp::IntraHalfShuffle
-                    | SubgroupOp::QuadSwapX
-                    | SubgroupOp::QuadSwapY
-                    | SubgroupOp::QuadSwapDiagonal
-                    | SubgroupOp::QuadBroadcast,
-                ..
-            } => return true,
-            IrOp::Bitcast { value } => {
-                if visited.insert(*value) {
-                    pending.push(*value);
-                }
-            }
-            IrOp::Select {
-                if_true, if_false, ..
-            } => {
-                for v in [*if_true, *if_false] {
-                    if visited.insert(v) {
-                        pending.push(v);
-                    }
-                }
-            }
-            IrOp::Binary { lhs, rhs, .. } => {
-                for v in [*lhs, *rhs] {
-                    if visited.insert(v) {
-                        pending.push(v);
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-    false
+    matches!(
+        (type_shape(a), type_shape(b)),
+        (Some((lanes_a, scalar_a)), Some((lanes_b, scalar_b)))
+            if lanes_a == lanes_b && bit_width(scalar_a) == bit_width(scalar_b)
+    )
 }
 
 fn combine_identity(
     op: BinaryOp,
-    broadcast_type: IrType,
-    val_type: IrType,
-    op_type: IrType,
-    val_id: ValueId,
+    broadcast_ty: IrType,
+    value_ty: IrType,
+    op_ty: IrType,
+    value_id: ValueId,
 ) -> Option<NarrowBroadcastIdentity> {
-    if !same_shape_and_width(broadcast_type, op_type) {
+    let (broadcast_lanes, broadcast_scalar) = type_shape(broadcast_ty)?;
+    let (op_lanes, op_scalar) = type_shape(op_ty)?;
+    if broadcast_lanes != op_lanes || bit_width(broadcast_scalar) != bit_width(op_scalar) {
         return None;
     }
-    let broadcast_scalar = ir_scalar(broadcast_type)?;
-    let op_scalar = ir_scalar(op_type)?;
     match op {
-        BinaryOp::Min | BinaryOp::Max => match op_scalar {
-            ScalarType::Bool => None,
-            _ if val_type == broadcast_type => Some(NarrowBroadcastIdentity::SelfValue(val_id)),
-            _ => None,
-        },
-        BinaryOp::BitAnd | BinaryOp::BitOr => {
-            if is_float(op_scalar) || val_type != broadcast_type {
-                None
-            } else {
-                Some(NarrowBroadcastIdentity::SelfValue(val_id))
-            }
+        BinaryOp::Min | BinaryOp::Max
+            if op_scalar != ScalarType::Bool && value_ty == broadcast_ty =>
+        {
+            Some(NarrowBroadcastIdentity::SelfValue(value_id))
         }
-        BinaryOp::Add => match op_scalar {
-            ScalarType::Bool => None,
-            ScalarType::F16 => Some(NarrowBroadcastIdentity::ConstBits(0x8000)),
-            ScalarType::F32 => Some(NarrowBroadcastIdentity::ConstBits(u64::from(
-                (-0.0_f32).to_bits(),
-            ))),
-            ScalarType::F64 => Some(NarrowBroadcastIdentity::ConstBits((-0.0_f64).to_bits())),
-            _ => Some(NarrowBroadcastIdentity::ConstBits(0)),
-        },
-        BinaryOp::BitXor => {
-            if is_float(op_scalar) {
-                None
-            } else {
-                Some(NarrowBroadcastIdentity::ConstBits(0))
-            }
+        BinaryOp::BitAnd | BinaryOp::BitOr if !is_float(op_scalar) && value_ty == broadcast_ty => {
+            Some(NarrowBroadcastIdentity::SelfValue(value_id))
         }
-        BinaryOp::Mul => match op_scalar {
-            ScalarType::I16
-            | ScalarType::U16
-            | ScalarType::I32
-            | ScalarType::U32
-            | ScalarType::I64
-            | ScalarType::U64 => {
-                if is_float(broadcast_scalar) {
-                    None
-                } else {
-                    Some(NarrowBroadcastIdentity::ConstBits(1))
-                }
-            }
-            ScalarType::F16 => Some(NarrowBroadcastIdentity::ConstBits(0x3C00)),
-            ScalarType::F32 => Some(NarrowBroadcastIdentity::ConstBits(u64::from(
-                1.0_f32.to_bits(),
-            ))),
-            ScalarType::F64 => Some(NarrowBroadcastIdentity::ConstBits(1.0_f64.to_bits())),
-            ScalarType::Bool => None,
-        },
-        BinaryOp::Sub
-        | BinaryOp::Div
-        | BinaryOp::Rem
-        | BinaryOp::Shl
-        | BinaryOp::ShrLogical
-        | BinaryOp::ShrArith
-        | BinaryOp::MulLegacy
-        | BinaryOp::MulHigh => None,
+        BinaryOp::Add if op_scalar != ScalarType::Bool => {
+            Some(NarrowBroadcastIdentity::ConstBits(match op_scalar {
+                ScalarType::F16 => 0x8000,
+                ScalarType::F32 => u64::from((-0.0_f32).to_bits()),
+                ScalarType::F64 => (-0.0_f64).to_bits(),
+                _ => 0,
+            }))
+        }
+        BinaryOp::BitXor if !is_float(op_scalar) => Some(NarrowBroadcastIdentity::ConstBits(0)),
+        BinaryOp::Mul
+            if op_scalar != ScalarType::Bool
+                && (!is_float(broadcast_scalar) || is_float(op_scalar)) =>
+        {
+            Some(NarrowBroadcastIdentity::ConstBits(match op_scalar {
+                ScalarType::F16 => 0x3C00,
+                ScalarType::F32 => u64::from(1.0_f32.to_bits()),
+                ScalarType::F64 => 1.0_f64.to_bits(),
+                _ => 1,
+            }))
+        }
+        _ => None,
     }
 }
 
-fn classify_narrow_broadcast(
-    res_id: ValueId,
-    val_id: ValueId,
-    res_type: IrType,
-    defs: &BTreeMap<ValueId, &IrInst>,
-    bitcast_src: &BTreeMap<ValueId, ValueId>,
-    uses: &BTreeMap<ValueId, Vec<&IrInst>>,
-) -> Option<NarrowBroadcastIdentity> {
-    let val_type = defs.get(&val_id)?.result_type;
-    let val_root = strip_bitcasts(val_id, bitcast_src);
-    if !value_comes_from_intra_half_reduction(val_root, defs) {
-        return None;
-    }
-    let mut pending = vec![res_id];
-    let mut visited = BTreeSet::from([res_id]);
-    let mut resolved: Option<NarrowBroadcastIdentity> = None;
+pub(crate) struct BroadcastScanGraph<'a> {
+    pub(crate) defs: BTreeMap<ValueId, &'a IrInst>,
+    pub(crate) uses: BTreeMap<ValueId, Vec<&'a IrInst>>,
+    pub(crate) const_ints: &'a ConstIntMap,
+}
 
-    while let Some(current) = pending.pop() {
-        let current_uses = uses.get(&current)?;
-        if current_uses.is_empty() {
-            return None;
+impl BroadcastScanGraph<'_> {
+    pub(crate) fn other_operand_if_const(
+        &self,
+        lhs: ValueId,
+        rhs: ValueId,
+        expected: u64,
+    ) -> Option<ValueId> {
+        if const_uint_value(self.const_ints, rhs) == Some(expected) {
+            Some(lhs)
+        } else if const_uint_value(self.const_ints, lhs) == Some(expected) {
+            Some(rhs)
+        } else {
+            None
         }
-        for &use_inst in current_uses {
-            match &use_inst.op {
-                IrOp::Bitcast { value } if *value == current => {
-                    let bc_id = use_inst.result?;
-                    if !same_shape_and_width(res_type, use_inst.result_type) {
-                        return None;
-                    }
-                    if visited.insert(bc_id) {
-                        pending.push(bc_id);
-                    }
-                }
-                IrOp::Binary { op, lhs, rhs } => {
-                    let matches_lhs = *lhs == current
-                        && *rhs != current
-                        && strip_bitcasts(*rhs, bitcast_src) == val_root;
-                    let matches_rhs = *rhs == current
-                        && *lhs != current
-                        && strip_bitcasts(*lhs, bitcast_src) == val_root;
-                    if !matches_lhs && !matches_rhs {
-                        return None;
-                    }
-                    let ident =
-                        combine_identity(*op, res_type, val_type, use_inst.result_type, val_id)?;
-                    match resolved {
-                        None => resolved = Some(ident),
-                        Some(prev) if prev == ident => {}
-                        Some(_) => return None,
-                    }
-                }
-                _ => return None,
+    }
+
+    pub(crate) fn binary_operands(
+        &self,
+        id: ValueId,
+        target: BinaryOp,
+    ) -> Option<(ValueId, ValueId)> {
+        match self.defs.get(&id)?.op {
+            IrOp::Binary { op, lhs, rhs } if op == target => Some((lhs, rhs)),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn select_operands(&self, id: ValueId) -> Option<(ValueId, ValueId, ValueId)> {
+        match self.defs.get(&id)?.op {
+            IrOp::Select {
+                cond,
+                if_true,
+                if_false,
+            } => Some((cond, if_true, if_false)),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn compare_ne_zero_operand(&self, cond: ValueId) -> Option<ValueId> {
+        match self.defs.get(&cond)?.op {
+            IrOp::Compare {
+                predicate: ComparePredicate::Ne,
+                lhs,
+                rhs,
+            } => self.other_operand_if_const(lhs, rhs, 0),
+            _ => None,
+        }
+    }
+
+    fn strip_bitcasts(&self, mut id: ValueId) -> ValueId {
+        for _ in 0..self.defs.len() {
+            match self.defs.get(&id).map(|inst| &inst.op) {
+                Some(IrOp::Bitcast { value }) => id = *value,
+                _ => break,
             }
         }
+        id
     }
 
-    resolved
+    fn comes_from_intra_half(&self, root: ValueId) -> bool {
+        let mut pending = vec![root];
+        let mut visited = BTreeSet::from([root]);
+        while let Some(id) = pending.pop() {
+            if let Some(&inst) = self.defs.get(&id) {
+                match &inst.op {
+                    IrOp::Subgroup { op, .. }
+                        if *op == SubgroupOp::IntraHalfShuffle || is_quad_op(*op) =>
+                    {
+                        return true;
+                    }
+                    IrOp::Bitcast { value } if visited.insert(*value) => pending.push(*value),
+                    IrOp::Select {
+                        if_true, if_false, ..
+                    } => {
+                        for operand in [*if_true, *if_false] {
+                            if visited.insert(operand) {
+                                pending.push(operand);
+                            }
+                        }
+                    }
+                    IrOp::Binary { lhs, rhs, .. } => {
+                        for operand in [*lhs, *rhs] {
+                            if visited.insert(operand) {
+                                pending.push(operand);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        false
+    }
+
+    fn select_guarded(&self, value_id: Option<ValueId>, cond: ValueId) -> bool {
+        if matches!(
+            self.const_ints.get(&cond),
+            Some((ScalarType::Bool, bits)) if *bits != 0
+        ) {
+            return true;
+        }
+        let Some(id) = value_id else {
+            return false;
+        };
+        let Some(lane_uses) = self.uses.get(&id).filter(|users| !users.is_empty()) else {
+            return false;
+        };
+        lane_uses.iter().all(|inst| {
+            matches!(
+                inst.op,
+                IrOp::Select {
+                    cond: select_cond,
+                    if_true,
+                    ..
+                } if select_cond == cond && if_true == id
+            )
+        })
+    }
+
+    fn classify_narrow_broadcast(
+        &self,
+        result_id: ValueId,
+        value_id: ValueId,
+        result_ty: IrType,
+    ) -> Option<NarrowBroadcastIdentity> {
+        let value_ty = self.defs.get(&value_id)?.result_type;
+        let value_root = self.strip_bitcasts(value_id);
+        if !self.comes_from_intra_half(value_root) {
+            return None;
+        }
+        let select_input = self
+            .select_operands(value_root)
+            .map(|(cond, if_true, _)| (cond, if_true, self.strip_bitcasts(if_true)));
+        let mut pending = vec![result_id];
+        let mut visited = BTreeSet::from([result_id]);
+        let mut resolved = None;
+        while let Some(current) = pending.pop() {
+            let users = self.uses.get(&current).filter(|users| !users.is_empty())?;
+            for &user in users {
+                match &user.op {
+                    IrOp::Bitcast { value } if *value == current => {
+                        let bitcast_id = user
+                            .result
+                            .filter(|_| same_shape_and_width(result_ty, user.result_type))?;
+                        if visited.insert(bitcast_id) {
+                            pending.push(bitcast_id);
+                        }
+                    }
+                    IrOp::Binary { op, lhs, rhs } if (*lhs == current) ^ (*rhs == current) => {
+                        let other_operand = if *lhs == current { *rhs } else { *lhs };
+                        let other_root = self.strip_bitcasts(other_operand);
+                        let self_value = if other_root == value_root {
+                            value_id
+                        } else if let Some((cond, if_true, inner_root)) = select_input
+                            && other_root == inner_root
+                            && self.select_guarded(user.result, cond)
+                        {
+                            if value_id == value_root {
+                                if_true
+                            } else {
+                                value_id
+                            }
+                        } else {
+                            return None;
+                        };
+                        let identity = combine_identity(
+                            *op,
+                            result_ty,
+                            value_ty,
+                            user.result_type,
+                            self_value,
+                        )?;
+                        if resolved
+                            .replace(identity)
+                            .is_some_and(|prev| prev != identity)
+                        {
+                            return None;
+                        }
+                    }
+                    _ => return None,
+                }
+            }
+        }
+        resolved
+    }
 }
 
 pub(crate) fn collect_narrow_broadcast_identities(
     module: &IrModule,
-    const_ints: &BTreeMap<ValueId, (ScalarType, u64)>,
+    const_ints: &ConstIntMap,
 ) -> BTreeMap<ValueId, NarrowBroadcastIdentity> {
     if module.wave_size != WaveSize::Wave64 {
         return BTreeMap::new();
     }
-
-    let mut candidates = Vec::new();
-    for block in &module.blocks {
-        for inst in &block.instructions {
-            if let Some(res_id) = inst.result
-                && let IrOp::Subgroup {
-                    op: SubgroupOp::Broadcast,
-                    args,
-                } = &inst.op
+    let mut lane32_broadcasts = Vec::new();
+    let mut dynamic_broadcasts = Vec::new();
+    let mut graph = BroadcastScanGraph {
+        defs: BTreeMap::new(),
+        uses: BTreeMap::new(),
+        const_ints,
+    };
+    for inst in module.blocks.iter().flat_map(|block| &block.instructions) {
+        if let Some(result_id) = inst.result {
+            graph.defs.extend([(result_id, inst)]);
+            if let IrOp::Subgroup { op, args } = &inst.op
+                && *op == SubgroupOp::Broadcast
                 && args.len() == 2
-                && const_uint_value(const_ints, args[1]) == Some(u64::from(WAVE32_LANES))
             {
-                candidates.push((res_id, args[0], inst.result_type));
-            }
-        }
-    }
-
-    if candidates.is_empty() {
-        return BTreeMap::new();
-    }
-
-    let mut defs = BTreeMap::new();
-    let mut bitcast_src = BTreeMap::new();
-    let mut uses: BTreeMap<ValueId, Vec<&IrInst>> = BTreeMap::new();
-    for block in &module.blocks {
-        for inst in &block.instructions {
-            if let Some(res_id) = inst.result {
-                defs.extend([(res_id, inst)]);
-                if let IrOp::Bitcast { value } = inst.op {
-                    bitcast_src.extend([(res_id, value)]);
+                match const_uint_value(const_ints, args[1]) {
+                    Some(WAVE32_LANE_COUNT) => {
+                        lane32_broadcasts.push((result_id, args[0], inst.result_type));
+                    }
+                    None => dynamic_broadcasts.push((result_id, args[1])),
+                    _ => {}
                 }
             }
-            inst.op.visit_uses(&mut |used| {
-                uses.entry(used).or_default().push(inst);
-            });
+        }
+        inst.op
+            .visit_uses(&mut |used_id| graph.uses.entry(used_id).or_default().push(inst));
+    }
+    let mut identities: BTreeMap<ValueId, NarrowBroadcastIdentity> = lane32_broadcasts
+        .into_iter()
+        .filter_map(|(result_id, value_id, result_ty)| {
+            graph
+                .classify_narrow_broadcast(result_id, value_id, result_ty)
+                .map(|identity| (result_id, identity))
+        })
+        .collect();
+    if !dynamic_broadcasts.is_empty() {
+        let lane_roots: Vec<ValueId> = dynamic_broadcasts.iter().map(|&(_, lane)| lane).collect();
+        let active_masks = solve_active_masks(&graph, &lane_roots);
+        for (result_id, lane_id) in dynamic_broadcasts {
+            if is_active_lane_index(&graph, lane_id, &active_masks) {
+                identities.extend([(result_id, NarrowBroadcastIdentity::ActiveLaneShuffle)]);
+            }
         }
     }
-
-    let mut out = BTreeMap::new();
-    for (res_id, val_id, res_type) in candidates {
-        if let Some(identity) =
-            classify_narrow_broadcast(res_id, val_id, res_type, &defs, &bitcast_src, &uses)
-        {
-            out.extend([(res_id, identity)]);
-        }
-    }
-    out
+    identities
 }

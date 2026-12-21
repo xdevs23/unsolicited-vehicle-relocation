@@ -299,7 +299,7 @@ fn simplify_binary(
                 None
             }
         }
-        BinaryOp::BitOr if scalar == ScalarType::Bool => {
+        BinaryOp::BitOr => {
             if lhs == rhs || is_zero(r_bits) || is_all_ones(l_bits) {
                 Some(lhs)
             } else if is_zero(l_bits) || is_all_ones(r_bits) {

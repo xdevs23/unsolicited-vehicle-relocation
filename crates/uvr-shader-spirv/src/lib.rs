@@ -29,6 +29,7 @@ mod emit_subgroup_w64;
 mod policy;
 mod policy_precision;
 mod policy_scan;
+mod policy_scan_active_mask;
 mod policy_scan_broadcast;
 mod policy_scan_image;
 mod policy_scan_image_ops;

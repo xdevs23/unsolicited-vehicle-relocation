@@ -156,68 +156,35 @@ fn narrows_wave64_fragment_intra_half_shuffle_and_half_combine_reductions() {
 #[test]
 fn narrows_bitcast_wrapped_u32_broadcast_for_float_add_and_mul_reductions() {
     for op in [BinaryOp::Add, BinaryOp::Mul, BinaryOp::Min, BinaryOp::Max] {
-        let insts = vec![
+        let mut insts = fragment_reduction_body(U32_T, BinaryOp::Add, false)[..5].to_vec();
+        insts.extend([
+            val(5, U32_T, IrOp::Const { bits: 32 }),
             val(
-                0,
-                U32_T,
-                IrOp::LoadInput {
-                    location: 0,
-                    interpolation: InterpolationMode::Flat,
-                },
-            ),
-            val(
-                10,
-                U32_T,
-                IrOp::Subgroup {
-                    op: SubgroupOp::LaneId,
-                    args: Vec::new(),
-                },
-            ),
-            val(11, U32_T, IrOp::Const { bits: 16 }),
-            val(
-                12,
-                U32_T,
-                IrOp::Binary {
-                    op: BinaryOp::BitXor,
-                    lhs: ValueId(10),
-                    rhs: ValueId(11),
-                },
-            ),
-            val(
-                13,
-                U32_T,
-                IrOp::Subgroup {
-                    op: SubgroupOp::IntraHalfShuffle,
-                    args: vec![ValueId(0), ValueId(12)],
-                },
-            ),
-            val(1, U32_T, IrOp::Const { bits: 32 }),
-            val(
-                2,
+                6,
                 U32_T,
                 IrOp::Subgroup {
                     op: SubgroupOp::Broadcast,
-                    args: vec![ValueId(13), ValueId(1)],
+                    args: vec![ValueId(4), ValueId(5)],
                 },
             ),
-            val(3, F32_T, IrOp::Bitcast { value: ValueId(2) }),
-            val(4, F32_T, IrOp::Bitcast { value: ValueId(13) }),
+            val(7, F32_T, IrOp::Bitcast { value: ValueId(6) }),
+            val(8, F32_T, IrOp::Bitcast { value: ValueId(4) }),
             val(
-                5,
+                9,
                 F32_T,
                 IrOp::Binary {
                     op,
-                    lhs: ValueId(3),
-                    rhs: ValueId(4),
+                    lhs: ValueId(7),
+                    rhs: ValueId(8),
                 },
             ),
             void_op(IrOp::StoreOutput {
                 location: 0,
-                value: ValueId(5),
+                value: ValueId(9),
                 predicate: None,
             }),
             void_op(IrOp::Return),
-        ];
+        ]);
         let module = wave64_fragment_module(insts);
         let bin = match emit_via_registry(&module, &target_wave32_max()) {
             Ok(b) => b,
@@ -461,4 +428,72 @@ fn emulates_intra_half_shuffle_locally_per_half_in_wave64_on_wave32_compute() {
     assert_eq!(count_op(&ops, Op::GroupNonUniformShuffle), 2);
     assert_eq!(count_op(&ops, Op::Select), 0);
     validate_spirv(&bin.words);
+}
+
+#[test]
+fn narrows_select_wrapped_wave64_fragment_reduction_and_rejects_unguarded() {
+    let sel = |id, c, t, f| {
+        let op = IrOp::Select {
+            cond: ValueId(c),
+            if_true: ValueId(t),
+            if_false: ValueId(f),
+        };
+        val(id, U32_T, op)
+    };
+    let bcast = |id, v, l| {
+        val(
+            id,
+            U32_T,
+            IrOp::Subgroup {
+                op: SubgroupOp::Broadcast,
+                args: vec![ValueId(v), ValueId(l)],
+            },
+        )
+    };
+    let cmp = IrOp::Compare {
+        predicate: uvr_shader_core::ComparePredicate::Ne,
+        lhs: ValueId(0),
+        rhs: ValueId(2),
+    };
+    let mut base = fragment_reduction_body(U32_T, BinaryOp::BitOr, false)[..5].to_vec();
+    base.extend([
+        val(5, IrType::Scalar(ScalarType::Bool), cmp),
+        sel(6, 5, 4, 0),
+        val(7, U32_T, IrOp::Const { bits: 32 }),
+        bcast(8, 6, 7),
+        val(
+            9,
+            U32_T,
+            IrOp::Binary {
+                op: BinaryOp::BitOr,
+                lhs: ValueId(8),
+                rhs: ValueId(4),
+            },
+        ),
+    ]);
+    let guarded = with_store_and_return(
+        with_tail(
+            base.clone(),
+            vec![
+                sel(10, 5, 9, 0),
+                val(11, U32_T, IrOp::Const { bits: 0 }),
+                bcast(12, 10, 11),
+            ],
+        ),
+        ValueId(12),
+    );
+    let Ok(out) = emit_via_registry(&wave64_fragment_module(guarded), &target_wave32_max()) else {
+        panic!("expected select-wrapped wave64 reduction to narrow");
+    };
+    let ops = collect_body_ops(&out.words);
+    assert_eq!(count_op(&ops, Op::GroupNonUniformBroadcast), 1);
+    validate_spirv(&out.words);
+    let unguarded = wave64_fragment_module(with_store_and_return(base, ValueId(9)));
+    assert_eq!(
+        emit_via_registry(&unguarded, &target_wave32_max()),
+        Err(ShaderError::EmissionFailed {
+            stage: ShaderStage::Fragment,
+            reason: EmissionErrorKind::UnsupportedWaveLowering,
+        })
+    );
 }

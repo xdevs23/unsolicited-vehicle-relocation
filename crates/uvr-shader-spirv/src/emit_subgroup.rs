@@ -25,17 +25,14 @@ impl Emitter<'_> {
         }
     }
 
-    fn is_const_lane_out_of_bounds(&self, lane_id: ValueId, eff_subgroup_size: u32) -> bool {
-        let Some(&(scalar, bits)) = self.const_ints.get(&lane_id) else {
-            return false;
-        };
-        let lane_val = match scalar {
-            ScalarType::U16 | ScalarType::I16 => bits & 0xFFFF,
-            ScalarType::U32 | ScalarType::I32 => bits & 0xFFFF_FFFF,
-            ScalarType::U64 | ScalarType::I64 => bits,
-            _ => return false,
-        };
-        lane_val >= u64::from(eff_subgroup_size)
+    fn const_lane_uint(&self, lane_id: ValueId) -> Option<u64> {
+        let &(scalar, bits) = self.const_ints.get(&lane_id)?;
+        match scalar {
+            ScalarType::U16 | ScalarType::I16 => Some(bits & 0xFFFF),
+            ScalarType::U32 | ScalarType::I32 => Some(bits & 0xFFFF_FFFF),
+            ScalarType::U64 | ScalarType::I64 => Some(bits),
+            _ => None,
+        }
     }
 
     fn emit_narrow_broadcast_identity(
@@ -48,6 +45,9 @@ impl Emitter<'_> {
             NarrowBroadcastIdentity::ConstBits(bits) => self
                 .emit_const_word(bits, result_type)
                 .map(EmittedValue::Single),
+            NarrowBroadcastIdentity::ActiveLaneShuffle => {
+                Err(self.err(EmissionErrorKind::UnsupportedOperation))
+            }
         }
     }
 
@@ -249,16 +249,23 @@ impl Emitter<'_> {
         }
     }
 
-    fn guard_intra_half_lane(&mut self, lane: Word) -> Result<Word, ShaderError> {
+    fn load_subgroup_size(&mut self) -> Result<Option<Word>, ShaderError> {
         let Some(sg_size_var) = self.resources.subgroup_size_var else {
+            return Ok(None);
+        };
+        let u32_ty = self.types.scalar_ty(&mut self.builder, ScalarType::U32);
+        self.builder
+            .load(u32_ty, None, sg_size_var, None, [])
+            .map(Some)
+            .map_err(|_| self.err(EmissionErrorKind::BuilderFailed))
+    }
+
+    fn guard_intra_half_lane(&mut self, lane: Word) -> Result<Word, ShaderError> {
+        let Some(sg_size) = self.load_subgroup_size()? else {
             return Ok(lane);
         };
         let u32_ty = self.types.scalar_ty(&mut self.builder, ScalarType::U32);
         let bool_ty = self.types.scalar_ty(&mut self.builder, ScalarType::Bool);
-        let sg_size = self
-            .builder
-            .load(u32_ty, None, sg_size_var, None, [])
-            .map_err(|_| self.err(EmissionErrorKind::BuilderFailed))?;
         let hw_lane = self.load_hw_subgroup_lane_id()?;
         let in_bounds = self
             .builder
@@ -267,6 +274,83 @@ impl Emitter<'_> {
         self.builder
             .select(u32_ty, None, in_bounds, lane, hw_lane)
             .map_err(|_| self.err(EmissionErrorKind::BuilderFailed))
+    }
+
+    fn guard_dynamic_broadcast_lane(
+        &mut self,
+        lane_id: ValueId,
+        eff_sg: u32,
+    ) -> Result<Word, ShaderError> {
+        let (lane_ir_ty, lane_emitted) = self.lookup(lane_id)?;
+        let u32_ty = self.types.scalar_ty(&mut self.builder, ScalarType::U32);
+        let raw_lane = lane_emitted.lo();
+        let lane_u32 = match self.types.lower_type(lane_ir_ty) {
+            IrType::Scalar(ScalarType::U32) => raw_lane,
+            IrType::Scalar(ScalarType::I32) => self
+                .builder
+                .bitcast(u32_ty, None, raw_lane)
+                .map_err(|_| self.err(EmissionErrorKind::BuilderFailed))?,
+            IrType::Scalar(
+                ScalarType::U16 | ScalarType::I16 | ScalarType::U64 | ScalarType::I64,
+            ) => self
+                .builder
+                .u_convert(u32_ty, None, raw_lane)
+                .map_err(|_| self.err(EmissionErrorKind::BuilderFailed))?,
+            _ => return Err(self.err(EmissionErrorKind::UnsupportedOperation)),
+        };
+        let lane_mask = if let Some(sg_size) = self.load_subgroup_size()? {
+            let one = self.types.const_u32(&mut self.builder, 1);
+            self.builder
+                .i_sub(u32_ty, None, sg_size, one)
+                .map_err(|_| self.err(EmissionErrorKind::BuilderFailed))?
+        } else {
+            self.types
+                .const_u32(&mut self.builder, eff_sg.saturating_sub(1))
+        };
+        self.builder
+            .bitwise_and(u32_ty, None, lane_u32, lane_mask)
+            .map_err(|_| self.err(EmissionErrorKind::BuilderFailed))
+    }
+
+    fn emit_native_broadcast(
+        &mut self,
+        result_id: Option<ValueId>,
+        scope: Word,
+        args: &[ValueId],
+        result_type: IrType,
+    ) -> Result<EmittedValue, ShaderError> {
+        let eff_sg = self.effective_native_subgroup_size();
+        if self.module.wave_size == WaveSize::Wave64
+            && eff_sg <= WAVE32_LANES
+            && let Some(res_id) = result_id
+            && let Some(&identity) = self.plan.usage.narrow_broadcast_identities.get(&res_id)
+            && !matches!(identity, NarrowBroadcastIdentity::ActiveLaneShuffle)
+        {
+            return self.emit_narrow_broadcast_identity(identity, result_type);
+        }
+        let val = self.arg_single(args, 0)?;
+        let &lane_id = args
+            .get(1)
+            .ok_or_else(|| self.err(EmissionErrorKind::InvalidOperandCount))?;
+        let res_ty = self.types.ir_type(&mut self.builder, result_type)?;
+        if let Some(const_lane) = self.const_lane_uint(lane_id) {
+            if const_lane >= u64::from(eff_sg) {
+                return Err(self.err(EmissionErrorKind::UnsupportedWaveLowering));
+            }
+            let lane = self.arg_single(args, 1)?;
+            let id = self
+                .builder
+                .group_non_uniform_broadcast(res_ty, None, scope, val, lane)
+                .map_err(|_| self.err(EmissionErrorKind::BuilderFailed))?;
+            Ok(EmittedValue::Single(id))
+        } else {
+            let lane = self.guard_dynamic_broadcast_lane(lane_id, eff_sg)?;
+            let id = self
+                .builder
+                .group_non_uniform_shuffle(res_ty, None, scope, val, lane)
+                .map_err(|_| self.err(EmissionErrorKind::BuilderFailed))?;
+            Ok(EmittedValue::Single(id))
+        }
     }
 
     fn emit_subgroup_native(
@@ -284,28 +368,7 @@ impl Emitter<'_> {
                 self.emit_native_ballot(scope, pred, result_type)
             }
             SubgroupOp::Broadcast => {
-                let eff_sg = self.effective_native_subgroup_size();
-                if self.module.wave_size == WaveSize::Wave64
-                    && eff_sg <= WAVE32_LANES
-                    && let Some(res_id) = result_id
-                    && let Some(&identity) =
-                        self.plan.usage.narrow_broadcast_identities.get(&res_id)
-                {
-                    return self.emit_narrow_broadcast_identity(identity, result_type);
-                }
-                let val = self.arg_single(args, 0)?;
-                let lane = self.arg_single(args, 1)?;
-                if let Some(&lane_id) = args.get(1)
-                    && self.is_const_lane_out_of_bounds(lane_id, eff_sg)
-                {
-                    return Err(self.err(EmissionErrorKind::UnsupportedWaveLowering));
-                }
-                let res_ty = self.types.ir_type(&mut self.builder, result_type)?;
-                let id = self
-                    .builder
-                    .group_non_uniform_broadcast(res_ty, None, scope, val, lane)
-                    .map_err(|_| self.err(EmissionErrorKind::BuilderFailed))?;
-                Ok(EmittedValue::Single(id))
+                self.emit_native_broadcast(result_id, scope, args, result_type)
             }
             SubgroupOp::BroadcastFirst => {
                 self.emit_native_broadcast_first(scope, args, result_type)
