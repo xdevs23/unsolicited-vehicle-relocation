@@ -43,6 +43,7 @@ pub struct GpuVaMap {
     reserved: BTreeMap<u64, u64>,
     entries: BTreeMap<u64, GpuVaEntry>,
     placed: BTreeMap<(u64, u64), GpuVaEntry>,
+    generation: u64,
 }
 
 impl Default for GpuVaMap {
@@ -58,7 +59,17 @@ impl GpuVaMap {
             reserved: BTreeMap::new(),
             entries: BTreeMap::new(),
             placed: BTreeMap::new(),
+            generation: 0,
         }
+    }
+
+    #[must_use]
+    pub const fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    fn bump_generation(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
     }
 
     pub fn allocate_va(&mut self, size: u64, align: u64) -> Result<u64, D3D12XError> {
@@ -190,6 +201,7 @@ impl GpuVaMap {
                 return Err(D3D12XError::VaSpaceExhausted);
             }
         }
+        self.bump_generation();
         Ok(())
     }
 
@@ -205,6 +217,7 @@ impl GpuVaMap {
                 if slot.insert(entry).resource_handle != entry.resource_handle {
                     return Err(D3D12XError::HandleSpaceExhausted);
                 }
+                self.bump_generation();
                 Ok(())
             }
             Entry::Occupied(_) => Err(D3D12XError::HandleSpaceExhausted),
@@ -213,14 +226,21 @@ impl GpuVaMap {
 
     pub fn remove(&mut self, base_va: u64) -> Option<GpuVaEntry> {
         let removed = self.entries.remove(&base_va);
-        if removed.is_some() && self.reserved.remove(&base_va).is_none() {
-            return removed;
+        if removed.is_some() {
+            self.bump_generation();
+            if self.reserved.remove(&base_va).is_none() {
+                return removed;
+            }
         }
         removed
     }
 
     pub fn remove_placed(&mut self, base_va: u64, resource_handle: u64) -> Option<GpuVaEntry> {
-        self.placed.remove(&(base_va, resource_handle))
+        let removed = self.placed.remove(&(base_va, resource_handle));
+        if removed.is_some() {
+            self.bump_generation();
+        }
+        removed
     }
 
     pub fn set_buffer(
@@ -230,14 +250,18 @@ impl GpuVaMap {
         is_placed: bool,
         buffer: BufferHandle,
     ) {
-        if is_placed {
-            if let Some(entry) = self.placed.get_mut(&(base_va, resource_handle)) {
-                entry.buffer = Some(buffer);
-            }
-        } else if let Some(entry) = self.entries.get_mut(&base_va)
-            && entry.resource_handle == resource_handle
+        let entry = if is_placed {
+            self.placed.get_mut(&(base_va, resource_handle))
+        } else {
+            self.entries
+                .get_mut(&base_va)
+                .filter(|entry| entry.resource_handle == resource_handle)
+        };
+        if let Some(entry) = entry
+            && entry.buffer != Some(buffer)
         {
             entry.buffer = Some(buffer);
+            self.bump_generation();
         }
     }
 

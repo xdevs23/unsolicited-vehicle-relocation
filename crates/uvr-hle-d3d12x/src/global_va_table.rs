@@ -2,155 +2,40 @@
 
 #[path = "global_va_table_pool.rs"]
 mod pool;
+#[path = "global_va_table_spans.rs"]
+mod spans;
 
 use std::borrow::Cow;
-use std::cmp::Reverse;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::hash_map::Entry;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
 use uvr_gfx_core::{
-    BufferHandle, ContentDigest, DrawVariantKey, GLOBAL_VA_TABLE_ENTRY_BYTES,
-    GLOBAL_VA_TABLE_HEADER_BYTES, GlobalVaTableEntry, GlobalVaTableHeader, GpuFeatureFlags,
-    GraphicsDevice, RootArgumentLayout,
+    BufferHandle, ContentDigest, DrawVariantKey, GpuFeatureFlags, GraphicsDevice,
+    RootArgumentLayout,
 };
 
 pub(crate) use self::pool::{
     GlobalVaTableReleaseToken, GlobalVaTableReservation, GlobalVaTableReservationGuard,
     GlobalVaTableState, destroy_global_va_table_buffers,
 };
+pub(crate) use self::spans::{
+    GlobalVaSpan, GlobalVaSpanPriority, MIN_GLOBAL_VA_SPAN_BYTES, global_va_table_byte_size,
+    normalize_global_va_spans, overlay_staging_spans_onto_base, pack_global_va_table,
+};
 use crate::error::D3D12XError;
 use crate::queue_flush::PersistentFlushJob;
 use crate::state::{
-    BundleRootConstantOverlay, ObjectTables, RecordedCmdOp, RecordedIndirectTarget,
+    BundleRootConstantOverlay, DeviceState, ObjectTables, RecordedCmdOp, RecordedIndirectTarget,
     apply_root_constant_overlay,
 };
 use crate::uma_mirror::UmaStagingPrep;
 
 const MIN_RAW_GLOBAL_VA: u64 = 0x1_0000;
-const MIN_GLOBAL_VA_SPAN_BYTES: u64 = 4;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum GlobalVaSpanPriority {
-    Staging(u8),
-    VaMap {
-        is_committed: bool,
-        base_va: u64,
-        resource_handle: u64,
-    },
-}
-
-impl GlobalVaSpanPriority {
-    #[must_use]
-    fn sort_rank(self) -> (u8, bool, u64, u64) {
-        match self {
-            Self::Staging(tier) => (0, false, 0, u64::from(tier)),
-            Self::VaMap {
-                is_committed,
-                base_va,
-                resource_handle,
-            } => (1, is_committed, base_va, resource_handle),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct GlobalVaSpan {
-    pub guest_start: u64,
-    pub guest_end: u64,
-    pub host_delta: u64,
-    pub priority: GlobalVaSpanPriority,
-}
 
 pub(crate) struct GlobalVaTableSync {
     pub reservation: Option<GlobalVaTableReservation>,
     pub retired_buffers: Option<(Arc<dyn GraphicsDevice>, Vec<BufferHandle>)>,
-}
-
-#[must_use]
-pub(crate) fn normalize_global_va_spans(spans: &[GlobalVaSpan]) -> Vec<GlobalVaTableEntry> {
-    let mut ordered: Vec<GlobalVaSpan> = spans
-        .iter()
-        .copied()
-        .filter(|span| {
-            span.guest_end > span.guest_start
-                && span.guest_end - span.guest_start >= MIN_GLOBAL_VA_SPAN_BYTES
-                && span.host_delta.is_multiple_of(4)
-        })
-        .collect();
-    ordered.sort_unstable_by_key(|span| {
-        (
-            Reverse(span.priority.sort_rank()),
-            span.guest_start,
-            Reverse(span.guest_end),
-            span.host_delta,
-        )
-    });
-
-    let mut disjoint: BTreeMap<u64, (u64, u64)> = BTreeMap::new();
-    for span in ordered {
-        let mut cursor = span.guest_start;
-        if let Some((_, &(prev_end, _))) = disjoint.range(..=cursor).next_back()
-            && prev_end > cursor
-        {
-            cursor = prev_end;
-        }
-        while cursor < span.guest_end {
-            let next = disjoint
-                .range(cursor..)
-                .next()
-                .map(|(&s, &(e, _))| (s, e))
-                .filter(|&(s, _)| s < span.guest_end);
-            if let Some((next_start, next_end)) = next {
-                if next_start > cursor && next_start - cursor >= MIN_GLOBAL_VA_SPAN_BYTES {
-                    disjoint.extend([(cursor, (next_start, span.host_delta))]);
-                }
-                cursor = next_end;
-            } else {
-                if span.guest_end - cursor >= MIN_GLOBAL_VA_SPAN_BYTES {
-                    disjoint.extend([(cursor, (span.guest_end, span.host_delta))]);
-                }
-                break;
-            }
-        }
-    }
-
-    let mut out: Vec<GlobalVaTableEntry> = Vec::with_capacity(disjoint.len());
-    for (guest_start, (guest_end, host_delta)) in disjoint {
-        if let Some(prev) = out.last_mut()
-            && prev.guest_end == guest_start
-            && prev.host_delta == host_delta
-        {
-            prev.guest_end = guest_end;
-            continue;
-        }
-        out.push(GlobalVaTableEntry::new(guest_start, guest_end, host_delta));
-    }
-    out
-}
-
-pub(crate) fn global_va_table_byte_size(entry_count: usize) -> Result<u64, D3D12XError> {
-    let entries_bytes = entry_count
-        .checked_mul(GLOBAL_VA_TABLE_ENTRY_BYTES)
-        .ok_or(D3D12XError::OutOfMemory)?;
-    let total = GLOBAL_VA_TABLE_HEADER_BYTES
-        .checked_add(entries_bytes)
-        .ok_or(D3D12XError::OutOfMemory)?;
-    u64::try_from(total).map_err(|_| D3D12XError::OutOfMemory)
-}
-
-pub(crate) fn pack_global_va_table(entries: &[GlobalVaTableEntry]) -> Result<Vec<u8>, D3D12XError> {
-    let count = u32::try_from(entries.len()).map_err(|_| D3D12XError::OutOfMemory)?;
-    let byte_len = usize::try_from(global_va_table_byte_size(entries.len())?)
-        .map_err(|_| D3D12XError::OutOfMemory)?;
-    let mut bytes = Vec::new();
-    bytes
-        .try_reserve(byte_len)
-        .map_err(|_| D3D12XError::OutOfMemory)?;
-    bytes.extend_from_slice(&GlobalVaTableHeader::new(count).to_le_bytes());
-    for entry in entries {
-        bytes.extend_from_slice(&entry.to_le_bytes());
-    }
-    Ok(bytes)
 }
 
 #[must_use]
@@ -340,16 +225,25 @@ fn push_staging_span(
     });
 }
 
-fn collect_device_global_va_spans(
-    tables: &ObjectTables,
-    dev_handle: u64,
+fn resolve_buffer_bda(
+    cache: &mut HashMap<BufferHandle, u64>,
     gpu_dev: &dyn GraphicsDevice,
-    active_staging: Option<BufferHandle>,
-    uma_prep: Option<&UmaStagingPrep>,
-) -> Vec<GlobalVaSpan> {
-    let Some(dev) = tables.devices.get(&dev_handle) else {
-        return Vec::new();
-    };
+    buf: BufferHandle,
+) -> Option<u64> {
+    match cache.entry(buf) {
+        Entry::Occupied(entry) => Some(*entry.get()),
+        Entry::Vacant(slot) => {
+            let bda = gpu_dev.buffer_device_address(buf).ok()?;
+            Some(*slot.insert(bda))
+        }
+    }
+}
+
+fn ensure_cached_base_entries(dev: &mut DeviceState, gpu_dev: &dyn GraphicsDevice) -> u64 {
+    let va_gen = dev.va_map.generation();
+    if dev.global_va_table.cached_base_entries(va_gen).is_some() {
+        return va_gen;
+    }
     let mut spans = Vec::new();
     for (entry, is_committed) in dev.va_map.all_entries() {
         let Some(buf) = entry.buffer else {
@@ -361,7 +255,7 @@ fn collect_device_global_va_spans(
         let Some(guest_end) = entry.base_va.checked_add(entry.size) else {
             continue;
         };
-        let Ok(host_bda) = gpu_dev.buffer_device_address(buf) else {
+        let Some(host_bda) = resolve_buffer_bda(&mut dev.buffer_bda_cache, gpu_dev, buf) else {
             continue;
         };
         let host_delta = host_bda.wrapping_sub(entry.base_va);
@@ -379,8 +273,22 @@ fn collect_device_global_va_spans(
             },
         });
     }
+    let base_entries = normalize_global_va_spans(&spans);
+    dev.global_va_table
+        .set_cached_base_entries(va_gen, base_entries);
+    va_gen
+}
+
+fn collect_staging_global_va_spans(
+    dev: &mut DeviceState,
+    gpu_dev: &dyn GraphicsDevice,
+    active_staging: Option<BufferHandle>,
+    uma_prep: Option<&UmaStagingPrep>,
+) -> Vec<GlobalVaSpan> {
+    let mut spans = Vec::new();
     if let (Some(staging_buf), Some(prep)) = (active_staging, uma_prep)
-        && let Ok(staging_bda) = gpu_dev.buffer_device_address(staging_buf)
+        && let Some(staging_bda) =
+            resolve_buffer_bda(&mut dev.buffer_bda_cache, gpu_dev, staging_buf)
     {
         for (&(guest_va, size), &staging_off) in &prep.packed.offsets {
             push_staging_span(&mut spans, staging_bda, guest_va, staging_off, size, 1);
@@ -435,16 +343,6 @@ pub(crate) fn sync_global_va_table(
         });
     }
 
-    let spans = collect_device_global_va_spans(
-        tables,
-        dev_handle,
-        gpu_dev.as_ref(),
-        active_staging,
-        uma_prep,
-    );
-    let entries = normalize_global_va_spans(&spans);
-    let required_bytes = global_va_table_byte_size(entries.len())?;
-
     let Some(dev) = tables.devices.get_mut(&dev_handle) else {
         destroy_global_va_table_buffers(gpu_dev.as_ref(), &retired);
         return Ok(GlobalVaTableSync {
@@ -452,10 +350,28 @@ pub(crate) fn sync_global_va_table(
             retired_buffers: None,
         });
     };
+    let va_gen = ensure_cached_base_entries(dev, gpu_dev.as_ref());
+    let staging_spans =
+        collect_staging_global_va_spans(dev, gpu_dev.as_ref(), active_staging, uma_prep);
+    let base_entries = dev
+        .global_va_table
+        .cached_base_entries(va_gen)
+        .unwrap_or(&[]);
+    let override_entries = overlay_staging_spans_onto_base(base_entries, &staging_spans);
+    let entry_count = override_entries
+        .as_ref()
+        .map_or(base_entries.len(), Vec::len);
+    let required_bytes = match global_va_table_byte_size(entry_count) {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            destroy_global_va_table_buffers(gpu_dev.as_ref(), &retired);
+            return Err(err);
+        }
+    };
     let (reservation, replaced_buf) =
         match dev
             .global_va_table
-            .reserve_slot(gpu_dev.as_ref(), entries, required_bytes)
+            .reserve_slot(gpu_dev.as_ref(), override_entries, required_bytes)
         {
             Ok(res) => res,
             Err(err) => {

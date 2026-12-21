@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 
+use std::borrow::Cow;
 use std::num::NonZeroU64;
 
 use uvr_gfx_core::{
@@ -98,9 +99,124 @@ pub(crate) struct GlobalVaTableState {
     slots: Vec<GlobalVaTableSlot>,
     active_global_va_tickets: Vec<SubmissionTicket>,
     deferred_destroys: Vec<(Vec<SubmissionTicket>, BufferHandle)>,
+    cached_base: Option<(u64, Vec<GlobalVaTableEntry>)>,
+}
+
+fn reserve_slot_in(
+    slots: &mut Vec<GlobalVaTableSlot>,
+    gpu_dev: &dyn GraphicsDevice,
+    entries: Cow<'_, [GlobalVaTableEntry]>,
+    required_bytes: u64,
+) -> Result<(GlobalVaTableReservation, Option<BufferHandle>), D3D12XError> {
+    for slot in slots.iter_mut() {
+        retain_incomplete_tickets(gpu_dev, &mut slot.in_flight_tickets)?;
+    }
+    let effective_len = required_bytes.max(MIN_GLOBAL_VA_TABLE_BYTES);
+
+    if let Some((slot_idx, slot)) = slots
+        .iter_mut()
+        .enumerate()
+        .find(|(_, slot)| !slot.reserved && slot.last_entries.as_deref() == Some(entries.as_ref()))
+    {
+        slot.reserved = true;
+        slot.active_byte_len = effective_len;
+        return Ok((
+            GlobalVaTableReservation {
+                slot_idx,
+                buffer: slot.buffer,
+                active_byte_len: effective_len,
+                uploaded_entries: None,
+            },
+            None,
+        ));
+    }
+
+    if let Some((slot_idx, slot)) = slots
+        .iter_mut()
+        .enumerate()
+        .filter(|(_, slot)| {
+            !slot.reserved
+                && slot.in_flight_tickets.is_empty()
+                && slot.capacity_bytes >= effective_len
+        })
+        .min_by_key(|(idx, slot)| (slot.capacity_bytes, *idx))
+    {
+        slot.reserved = true;
+        slot.active_byte_len = effective_len;
+        slot.last_entries = None;
+        return Ok((
+            GlobalVaTableReservation {
+                slot_idx,
+                buffer: slot.buffer,
+                active_byte_len: effective_len,
+                uploaded_entries: Some(entries.into_owned()),
+            },
+            None,
+        ));
+    }
+
+    let alloc_bytes = next_table_capacity_bytes(effective_len);
+    let new_buf = create_global_va_table_buffer(gpu_dev, alloc_bytes)?;
+
+    if let Some((slot_idx, slot)) = slots
+        .iter_mut()
+        .enumerate()
+        .filter(|(_, slot)| !slot.reserved && slot.in_flight_tickets.is_empty())
+        .min_by_key(|(idx, slot)| (slot.capacity_bytes, *idx))
+    {
+        let old_buf = std::mem::replace(&mut slot.buffer, new_buf);
+        slot.capacity_bytes = alloc_bytes;
+        slot.active_byte_len = effective_len;
+        slot.reserved = true;
+        slot.last_entries = None;
+        return Ok((
+            GlobalVaTableReservation {
+                slot_idx,
+                buffer: new_buf,
+                active_byte_len: effective_len,
+                uploaded_entries: Some(entries.into_owned()),
+            },
+            Some(old_buf),
+        ));
+    }
+
+    let slot_idx = slots.len();
+    slots.push(GlobalVaTableSlot {
+        buffer: new_buf,
+        capacity_bytes: alloc_bytes,
+        active_byte_len: effective_len,
+        reserved: true,
+        in_flight_tickets: Vec::new(),
+        last_entries: None,
+    });
+    Ok((
+        GlobalVaTableReservation {
+            slot_idx,
+            buffer: new_buf,
+            active_byte_len: effective_len,
+            uploaded_entries: Some(entries.into_owned()),
+        },
+        None,
+    ))
 }
 
 impl GlobalVaTableState {
+    #[must_use]
+    pub(crate) fn cached_base_entries(&self, generation: u64) -> Option<&[GlobalVaTableEntry]> {
+        self.cached_base
+            .as_ref()
+            .filter(|(cached_gen, _)| *cached_gen == generation)
+            .map(|(_, entries)| entries.as_slice())
+    }
+
+    pub(crate) fn set_cached_base_entries(
+        &mut self,
+        generation: u64,
+        entries: Vec<GlobalVaTableEntry>,
+    ) {
+        self.cached_base = Some((generation, entries));
+    }
+
     pub(crate) fn drain_completed_deferred_destroys(
         &mut self,
         gpu_dev: &dyn GraphicsDevice,
@@ -138,99 +254,18 @@ impl GlobalVaTableState {
     pub(crate) fn reserve_slot(
         &mut self,
         gpu_dev: &dyn GraphicsDevice,
-        entries: Vec<GlobalVaTableEntry>,
+        override_entries: Option<Vec<GlobalVaTableEntry>>,
         required_bytes: u64,
     ) -> Result<(GlobalVaTableReservation, Option<BufferHandle>), D3D12XError> {
-        for slot in &mut self.slots {
-            retain_incomplete_tickets(gpu_dev, &mut slot.in_flight_tickets)?;
-        }
-        let effective_len = required_bytes.max(MIN_GLOBAL_VA_TABLE_BYTES);
-
-        if let Some((slot_idx, slot)) = self.slots.iter_mut().enumerate().find(|(_, slot)| {
-            !slot.reserved && slot.last_entries.as_deref() == Some(entries.as_slice())
-        }) {
-            slot.reserved = true;
-            slot.active_byte_len = effective_len;
-            return Ok((
-                GlobalVaTableReservation {
-                    slot_idx,
-                    buffer: slot.buffer,
-                    active_byte_len: effective_len,
-                    uploaded_entries: None,
-                },
-                None,
-            ));
-        }
-
-        if let Some((slot_idx, slot)) = self
-            .slots
-            .iter_mut()
-            .enumerate()
-            .filter(|(_, slot)| {
-                !slot.reserved
-                    && slot.in_flight_tickets.is_empty()
-                    && slot.capacity_bytes >= effective_len
-            })
-            .min_by_key(|(idx, slot)| (slot.capacity_bytes, *idx))
-        {
-            slot.reserved = true;
-            slot.active_byte_len = effective_len;
-            slot.last_entries = None;
-            return Ok((
-                GlobalVaTableReservation {
-                    slot_idx,
-                    buffer: slot.buffer,
-                    active_byte_len: effective_len,
-                    uploaded_entries: Some(entries),
-                },
-                None,
-            ));
-        }
-
-        let alloc_bytes = next_table_capacity_bytes(effective_len);
-        let new_buf = create_global_va_table_buffer(gpu_dev, alloc_bytes)?;
-
-        if let Some((slot_idx, slot)) = self
-            .slots
-            .iter_mut()
-            .enumerate()
-            .filter(|(_, slot)| !slot.reserved && slot.in_flight_tickets.is_empty())
-            .min_by_key(|(idx, slot)| (slot.capacity_bytes, *idx))
-        {
-            let old_buf = std::mem::replace(&mut slot.buffer, new_buf);
-            slot.capacity_bytes = alloc_bytes;
-            slot.active_byte_len = effective_len;
-            slot.reserved = true;
-            slot.last_entries = None;
-            return Ok((
-                GlobalVaTableReservation {
-                    slot_idx,
-                    buffer: new_buf,
-                    active_byte_len: effective_len,
-                    uploaded_entries: Some(entries),
-                },
-                Some(old_buf),
-            ));
-        }
-
-        let slot_idx = self.slots.len();
-        self.slots.push(GlobalVaTableSlot {
-            buffer: new_buf,
-            capacity_bytes: alloc_bytes,
-            active_byte_len: effective_len,
-            reserved: true,
-            in_flight_tickets: Vec::new(),
-            last_entries: None,
-        });
-        Ok((
-            GlobalVaTableReservation {
-                slot_idx,
-                buffer: new_buf,
-                active_byte_len: effective_len,
-                uploaded_entries: Some(entries),
-            },
-            None,
-        ))
+        let entries = match override_entries {
+            Some(owned) => Cow::Owned(owned),
+            None => Cow::Borrowed(
+                self.cached_base
+                    .as_ref()
+                    .map_or(&[][..], |(_, base)| base.as_slice()),
+            ),
+        };
+        reserve_slot_in(&mut self.slots, gpu_dev, entries, required_bytes)
     }
 
     pub(crate) fn commit_reservation(
@@ -266,6 +301,7 @@ impl GlobalVaTableState {
     pub(crate) fn take_all_buffers(&mut self) -> Vec<BufferHandle> {
         let slots = std::mem::take(&mut self.slots);
         self.active_global_va_tickets.clear();
+        self.cached_base = None;
         let deferred = std::mem::take(&mut self.deferred_destroys);
         let mut buffers = Vec::with_capacity(slots.len() + deferred.len());
         buffers.extend(slots.into_iter().map(|slot| slot.buffer));

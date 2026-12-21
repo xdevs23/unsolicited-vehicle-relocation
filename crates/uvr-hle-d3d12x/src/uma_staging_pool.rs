@@ -124,6 +124,7 @@ pub(crate) fn install_uma_staging_buffer(
         .map(|(idx, _)| idx);
     if let Some(idx) = idle_replace_idx {
         let old_buf = dev.uma_staging_slots[idx].buffer;
+        dev.evict_buffer_bda(old_buf);
         dev.uma_staging_slots[idx] = UmaStagingSlot {
             buffer: new_buf,
             capacity: new_cap,

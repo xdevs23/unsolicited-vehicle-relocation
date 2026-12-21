@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MIT
 
+#[path = "tests_global_va_table_cache.rs"]
+mod cache_tests;
 #[path = "tests_global_va_table_fixture.rs"]
 mod fixture;
 #[path = "tests_global_va_table_pool.rs"]

@@ -51,6 +51,7 @@ pub(super) enum MockResourceMsg {
     NextId(ReplySender<Result<NonZeroU64, GfxError>>),
     CreateBuffer(BufferDesc, ReplySender<Result<BufferHandle, GfxError>>),
     DestroyBuffer(BufferHandle, ReplySender<()>),
+    RecordBdaQuery(BufferHandle, ReplySender<()>),
     CreateImage(ImageDesc, ReplySender<Result<ImageHandle, GfxError>>),
     DestroyImage(ReplySender<()>),
 }
@@ -231,6 +232,10 @@ impl MockGpuActor {
             MockResourceMsg::DestroyBuffer(handle, reply) => {
                 self.state.destroyed_buffers += 1;
                 self.state.destroyed_buffer_handles.push(handle);
+                reply.send(());
+            }
+            MockResourceMsg::RecordBdaQuery(handle, reply) => {
+                self.state.bda_query_handles.push(handle);
                 reply.send(());
             }
             MockResourceMsg::CreateImage(desc, reply) => {

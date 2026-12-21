@@ -45,6 +45,7 @@ pub struct MockGpuState {
     pub created_buffer_roles: Vec<(BufferHandle, MemoryRole)>,
     pub created_buffer_usages: Vec<(BufferHandle, BufferUsageFlags)>,
     pub bda_support: BdaSupport,
+    pub bda_query_handles: Vec<BufferHandle>,
     pub destroyed_buffers: usize,
     pub destroyed_buffer_handles: Vec<BufferHandle>,
     pub created_images: usize,
@@ -219,6 +220,8 @@ impl GraphicsDevice for MockGraphicsDevice {
 
     fn buffer_device_address(&self, handle: BufferHandle) -> Result<u64, GfxError> {
         self.require_bda()?;
+        self.state
+            .ask(|reply| MockGpuMsg::Resource(MockResourceMsg::RecordBdaQuery(handle, reply)));
         Ok(0x0001_0000_0000_0000u64.wrapping_add(handle.get().wrapping_mul(0x0010_0000)))
     }
 

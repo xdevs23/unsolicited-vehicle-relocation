@@ -126,6 +126,7 @@ pub struct DeviceState {
     pub(crate) buffer_stride_table: BufferStrideTableState,
     pub buffer_refcounts: HashMap<BufferHandle, usize>,
     pub buffer_sync: HashMap<BufferHandle, BufferSyncState>,
+    pub buffer_bda_cache: HashMap<BufferHandle, u64>,
     pub image_refcounts: HashMap<ImageHandle, usize>,
     pub image_sync: HashMap<ImageHandle, ImageSyncState>,
     pub indirect_diagnostics: IndirectDiagnosticState,
@@ -197,14 +198,22 @@ impl DeviceState {
             buffer_stride_table: BufferStrideTableState::default(),
             buffer_refcounts: HashMap::new(),
             buffer_sync: HashMap::new(),
+            buffer_bda_cache: HashMap::new(),
             image_refcounts: HashMap::new(),
             image_sync: HashMap::new(),
             indirect_diagnostics: IndirectDiagnosticState::default(),
         }
     }
 
+    pub(crate) fn evict_buffer_bda(&mut self, buf: BufferHandle) {
+        if self.buffer_bda_cache.remove(&buf).is_some() {}
+    }
+
     pub fn destroy_uma_staging(&mut self) {
         let slots = std::mem::take(&mut self.uma_staging_slots);
+        for slot in &slots {
+            self.evict_buffer_bda(slot.buffer);
+        }
         let va_table_bufs = self.global_va_table.take_all_buffers();
         let stride_table_bufs = self.buffer_stride_table.take_all_buffers();
         if let Some(gpu_dev) = self.gpu_device.as_ref() {

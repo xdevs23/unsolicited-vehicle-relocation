@@ -273,6 +273,7 @@ pub(crate) fn release_buffer_ref(dev: &mut DeviceState, buf: BufferHandle) -> bo
     };
     if last {
         drop(dev.buffer_sync.remove(&buf));
+        dev.evict_buffer_bda(buf);
     }
     last
 }
