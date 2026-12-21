@@ -281,12 +281,19 @@ pub(crate) struct SwizzleEvalParams {
     pub(crate) pipe_bank_xor: u32,
 }
 
+pub(crate) const SWIZZLE_X_BITS: usize = 10;
+pub(crate) const SWIZZLE_Y_BITS: usize = 10;
+pub(crate) const SWIZZLE_Z_BITS: usize = 12;
+
+const SWIZZLE_X_MASK: u32 = (1 << SWIZZLE_X_BITS) - 1;
+const SWIZZLE_Y_MASK: u32 = (1 << SWIZZLE_Y_BITS) - 1;
+
 fn eval_bits(exprs: &[u32], start_bit: u32, x: u32, y: u32, z: u32) -> u64 {
     let mut out = 0u64;
     for (bit, &mask) in (start_bit..).zip(exprs.iter()) {
-        let parity = (x & (mask & 0x3FF)).count_ones()
-            ^ (y & ((mask >> 10) & 0x3FF)).count_ones()
-            ^ (z & (mask >> 20)).count_ones();
+        let parity = (x & (mask & SWIZZLE_X_MASK)).count_ones()
+            ^ (y & ((mask >> SWIZZLE_X_BITS) & SWIZZLE_Y_MASK)).count_ones()
+            ^ (z & (mask >> (SWIZZLE_X_BITS + SWIZZLE_Y_BITS))).count_ones();
         out |= u64::from(parity & 1) << bit;
     }
     out

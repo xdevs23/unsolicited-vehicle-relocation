@@ -40,9 +40,9 @@ pub use memory::{
     PhysicalPageStoreSlot,
 };
 pub use surface::{
-    SurfaceDesc, SurfaceLayout, SurfaceLayoutCalculator, SurfaceLayoutCalculatorConsumer,
-    SurfaceLayoutCalculatorConsumerSlot, SurfaceLayoutCalculatorSlot, SwizzleMode,
-    TEXTURE_LAYOUT_SWIZZLE_BASE,
+    LinearSubresourcePitch, SurfaceDesc, SurfaceLayout, SurfaceLayoutCalculator,
+    SurfaceLayoutCalculatorConsumer, SurfaceLayoutCalculatorConsumerSlot,
+    SurfaceLayoutCalculatorSlot, SwizzleMode, TEXTURE_LAYOUT_SWIZZLE_BASE,
 };
 pub use telemetry::{
     DxMetricKind, DxTraceEvent, IoMetricKind, MissingApiEvent, MissingApiKind,

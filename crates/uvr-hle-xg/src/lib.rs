@@ -9,7 +9,9 @@ mod layout_abi;
 mod layout_tiled;
 mod subresource_copy;
 mod swizzle;
+mod swizzle_detile;
 mod swizzle_eq;
+mod swizzle_lut;
 #[cfg(test)]
 mod tests;
 mod tile_mode;

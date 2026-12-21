@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: MIT
 #![forbid(unsafe_code)]
 
+use std::num::NonZeroUsize;
+
+use uvr_actor::default_parallelism;
 use uvr_runtime_core::{RuntimeError, SurfaceDesc, SurfaceLayout, SwizzleMode};
 
 use crate::abi::{
@@ -14,7 +17,7 @@ use crate::abi::{
 use crate::error::XgError;
 use crate::format::{FormatInfo, SecondaryPlane};
 use crate::layout::{ComputedTextureLayout, TextureLayoutParams, compute_texture_layout};
-use crate::swizzle::{for_each_subresource_copy_span, prepare_subresource_copy};
+use crate::swizzle::{detile_subresource_slices, prepare_subresource_copy};
 use crate::tile_mode::{TILE_64K_BYTES, TileExtent, TileMode};
 
 fn resolve_layout_swizzle(desc: &XgTextureDesc) -> Result<TileMode, XgError> {
@@ -165,6 +168,26 @@ pub fn detile_surface_subresource(
     linear_row_pitch: u64,
     linear_slice_pitch: u64,
 ) -> Result<(), XgError> {
+    detile_surface_subresource_with_workers(
+        desc,
+        subresource,
+        tiled_src,
+        linear_dst,
+        linear_row_pitch,
+        linear_slice_pitch,
+        default_parallelism(),
+    )
+}
+
+pub fn detile_surface_subresource_with_workers(
+    desc: &SurfaceDesc,
+    subresource: u32,
+    tiled_src: &[u8],
+    linear_dst: &mut [u8],
+    linear_row_pitch: u64,
+    linear_slice_pitch: u64,
+    max_workers: NonZeroUsize,
+) -> Result<(), XgError> {
     let params = params_from_surface_desc(desc);
     let layout = compute_texture_layout(&params)?;
     let per_plane = layout
@@ -195,21 +218,7 @@ pub fn detile_surface_subresource(
             provided: linear_dst.len(),
         });
     }
-    for_each_subresource_copy_span(&layout, plane, &plan, |lin_off, tiled_off, len| {
-        if len == 0 {
-            return Ok(());
-        }
-        let tiled_end = tiled_off.checked_add(len).ok_or(XgError::Overflow)?;
-        let lin_end = lin_off.checked_add(len).ok_or(XgError::Overflow)?;
-        let src_span = tiled_src
-            .get(tiled_off..tiled_end)
-            .ok_or(XgError::OutOfBounds)?;
-        let dst_span = linear_dst
-            .get_mut(lin_off..lin_end)
-            .ok_or(XgError::OutOfBounds)?;
-        dst_span.copy_from_slice(src_span);
-        Ok(())
-    })
+    detile_subresource_slices(&layout, plane, &plan, tiled_src, linear_dst, max_workers)
 }
 
 pub fn suggest_swizzle_mode(desc: &XgTextureDesc) -> Result<SwizzleMode, XgError> {

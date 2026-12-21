@@ -2,6 +2,7 @@
 
 mod com_api;
 mod copy_abi;
+mod detile_diff;
 mod formats;
 mod swizzle_eq;
 mod tile_modes;

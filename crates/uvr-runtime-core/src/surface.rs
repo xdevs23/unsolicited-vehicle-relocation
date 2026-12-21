@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 use uvr_registry_core::Capability;
@@ -169,6 +170,12 @@ pub struct SurfaceLayout {
     pub slice_pitch: u64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LinearSubresourcePitch {
+    pub row_pitch: u64,
+    pub slice_pitch: u64,
+}
+
 pub trait SurfaceLayoutCalculator: Send + Sync {
     fn compute_layout(&self, desc: &SurfaceDesc) -> Result<SurfaceLayout, RuntimeError>;
 
@@ -181,6 +188,25 @@ pub trait SurfaceLayoutCalculator: Send + Sync {
         linear_row_pitch: u64,
         linear_slice_pitch: u64,
     ) -> Result<(), RuntimeError>;
+
+    fn detile_subresource_with_workers(
+        &self,
+        desc: &SurfaceDesc,
+        subresource: u32,
+        tiled_src: &[u8],
+        linear_dst: &mut [u8],
+        linear_pitch: LinearSubresourcePitch,
+        _max_workers: NonZeroUsize,
+    ) -> Result<(), RuntimeError> {
+        self.detile_subresource(
+            desc,
+            subresource,
+            tiled_src,
+            linear_dst,
+            linear_pitch.row_pitch,
+            linear_pitch.slice_pitch,
+        )
+    }
 }
 
 pub struct SurfaceLayoutCalculatorSlot;

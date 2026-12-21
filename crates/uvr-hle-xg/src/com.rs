@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 
 use std::mem::size_of;
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -9,7 +10,8 @@ use uvr_bridge_abi::ComInterfaceId;
 use uvr_guest_mem::{arg_u32_at, read_aligned, validate_ptr_alignment, write_aligned};
 use uvr_runtime_core::{
     ApiModule, ApiStatus, CallOutcome, ComCallOutcome, ComDispatcher, CreatedComObject,
-    RuntimeError, SurfaceDesc, SurfaceLayout, SurfaceLayoutCalculator, SymbolKey,
+    LinearSubresourcePitch, RuntimeError, SurfaceDesc, SurfaceLayout, SurfaceLayoutCalculator,
+    SymbolKey,
 };
 
 use crate::abi::{XG_DLL_NAME, XG_TEXTURE_LAYOUT_SWIZZLE_BASE, XgSubresourceTiling, XgTextureDesc};
@@ -17,8 +19,8 @@ use crate::error::{HRESULT_E_INVALIDARG, HRESULT_E_NOTIMPL, HRESULT_S_OK, XgErro
 use crate::layout::{ComputedTextureLayout, compute_texture_layout};
 use crate::layout_abi::{
     compute_subresource_tiling, compute_surface_layout, compute_tiling_summary,
-    detile_surface_subresource, map_xg_runtime_error, params_from_xg_desc, suggest_swizzle_mode,
-    to_abi_layout,
+    detile_surface_subresource, detile_surface_subresource_with_workers, map_xg_runtime_error,
+    params_from_xg_desc, suggest_swizzle_mode, to_abi_layout,
 };
 use crate::subresource_copy::{copy_subresource_raw, decode_copy_subresource_args};
 use crate::swizzle::{prepare_subresource_copy, texel_element_offset_bytes};
@@ -351,12 +353,12 @@ impl ApiModule for XgModule {
 
     fn invoke(&self, symbol: &SymbolKey, args: &[u64]) -> CallOutcome {
         let SymbolKey::Name(name) = symbol else {
-            return call_not_impl();
+            return call_status(ApiStatus::NotImplemented, HRESULT_E_NOTIMPL);
         };
         match name.as_str() {
             "XGCreateTextureComputer" => self.create_texture_computer(args),
             "XGSuggestSwizzleMode" => Self::suggest_swizzle(args),
-            _ => call_not_impl(),
+            _ => call_status(ApiStatus::NotImplemented, HRESULT_E_NOTIMPL),
         }
     }
 }
@@ -368,7 +370,7 @@ impl ComDispatcher for XgModule {
 
     fn invoke_com(&self, iface_id: u32, handle: u64, slot: u16, args: &[u64]) -> ComCallOutcome {
         if ComInterfaceId::from_u32(iface_id) != Some(ComInterfaceId::XgTextureComputer) {
-            return com_not_impl();
+            return com_status(ApiStatus::NotImplemented, HRESULT_E_NOTIMPL);
         }
         match slot {
             2 => self.get_resource_layout(handle, args),
@@ -380,7 +382,7 @@ impl ComDispatcher for XgModule {
             8 => self.copy_subresource(handle, slot, args, true),
             9 => self.copy_subresource(handle, slot, args, false),
             10 => self.get_resource_tiling(handle, args),
-            _ => com_not_impl(),
+            _ => com_status(ApiStatus::NotImplemented, HRESULT_E_NOTIMPL),
         }
     }
 
@@ -405,16 +407,37 @@ impl SurfaceLayoutCalculator for XgModule {
         subresource: u32,
         tiled_src: &[u8],
         linear_dst: &mut [u8],
-        linear_row_pitch: u64,
-        linear_slice_pitch: u64,
+        row_pitch: u64,
+        slice_pitch: u64,
     ) -> Result<(), RuntimeError> {
         detile_surface_subresource(
             desc,
             subresource,
             tiled_src,
             linear_dst,
-            linear_row_pitch,
-            linear_slice_pitch,
+            row_pitch,
+            slice_pitch,
+        )
+        .map_err(map_xg_runtime_error)
+    }
+
+    fn detile_subresource_with_workers(
+        &self,
+        desc: &SurfaceDesc,
+        subresource: u32,
+        tiled_src: &[u8],
+        linear_dst: &mut [u8],
+        linear_pitch: LinearSubresourcePitch,
+        max_workers: NonZeroUsize,
+    ) -> Result<(), RuntimeError> {
+        detile_surface_subresource_with_workers(
+            desc,
+            subresource,
+            tiled_src,
+            linear_dst,
+            linear_pitch.row_pitch,
+            linear_pitch.slice_pitch,
+            max_workers,
         )
         .map_err(map_xg_runtime_error)
     }
@@ -456,10 +479,6 @@ const fn call_status(status: ApiStatus, return_value: u64) -> CallOutcome {
     }
 }
 
-const fn call_not_impl() -> CallOutcome {
-    call_status(ApiStatus::NotImplemented, HRESULT_E_NOTIMPL)
-}
-
 const fn com_hresult(return_value: u64) -> ComCallOutcome {
     com_status(ApiStatus::Ok, return_value)
 }
@@ -470,8 +489,4 @@ const fn com_status(status: ApiStatus, return_value: u64) -> ComCallOutcome {
         return_value,
         created_object: None,
     }
-}
-
-const fn com_not_impl() -> ComCallOutcome {
-    com_status(ApiStatus::NotImplemented, HRESULT_E_NOTIMPL)
 }

@@ -1,9 +1,13 @@
 // SPDX-License-Identifier: MIT
 #![forbid(unsafe_code)]
 
+use std::num::NonZeroUsize;
+
 use crate::error::XgError;
 use crate::layout::{ComputedTextureLayout, MipLayout};
+use crate::swizzle_detile::detile_tiled_subresource_slices;
 use crate::swizzle_eq::{SwizzleEvalParams, eval_swizzle_offset};
+use crate::swizzle_lut::{RowTileSegment, TiledSubresourceLut};
 use crate::tile_mode::TileMode;
 
 fn tiled_intra_offset_bytes(
@@ -290,12 +294,14 @@ pub fn for_each_subresource_copy_span(
         return Ok(());
     }
 
+    let lut = TiledSubresourceLut::build(layout, plane, plan)?;
     for dz in 0..plan.mip_layout.depth {
-        let z_coord = if layout.is_3d { dz } else { plan.array_slice };
         let dz_usize = usize::try_from(dz).map_err(|_| XgError::Overflow)?;
         let linear_slice_base = dz_usize
             .checked_mul(plan.slice_pitch)
             .ok_or(XgError::Overflow)?;
+        let z_off = lut.z_offset(dz)?;
+        let slice_tile_base = lut.slice_tile_base(dz)?;
         for y in 0..plan.mip_layout.height_elements {
             let y_usize = usize::try_from(y).map_err(|_| XgError::Overflow)?;
             let lin_row_base = linear_slice_base
@@ -305,17 +311,85 @@ pub fn for_each_subresource_copy_span(
                         .ok_or(XgError::Overflow)?,
                 )
                 .ok_or(XgError::Overflow)?;
-            for x in 0..plan.mip_layout.width_elements {
-                let x_usize = usize::try_from(x).map_err(|_| XgError::Overflow)?;
-                let lin_off = lin_row_base
-                    .checked_add(x_usize.checked_mul(plan.bpe).ok_or(XgError::Overflow)?)
-                    .ok_or(XgError::Overflow)?;
-                let tiled_off_u64 =
-                    texel_element_offset_bytes(layout, plane, plan.mip, x, y, z_coord, 0)?;
-                let tiled_off = usize::try_from(tiled_off_u64).map_err(|_| XgError::Overflow)?;
-                copy_span(lin_off, tiled_off, plan.bpe)?;
-            }
+            lut.for_each_row_segment(
+                plan.mip_layout.width_elements,
+                y,
+                slice_tile_base,
+                z_off,
+                |seg| match seg {
+                    RowTileSegment::TailSpan {
+                        tile_base,
+                        intra_offset,
+                        lin_offset,
+                        span_bytes,
+                    } => {
+                        let lin_off = lin_row_base
+                            .checked_add(lin_offset)
+                            .ok_or(XgError::Overflow)?;
+                        let tiled_off = tile_base
+                            .checked_add(intra_offset)
+                            .ok_or(XgError::Overflow)?;
+                        copy_span(lin_off, tiled_off, span_bytes)
+                    }
+                    RowTileSegment::FullTile {
+                        tile_base,
+                        lin_offset,
+                        tile_yz_off,
+                        full_x_offsets,
+                        rem_x_offset,
+                        rem_bytes,
+                    } => {
+                        let mut lin_off = lin_row_base
+                            .checked_add(lin_offset)
+                            .ok_or(XgError::Overflow)?;
+                        for &x_off in full_x_offsets {
+                            let tiled_off = tile_base
+                                .checked_add(usize::from(x_off ^ tile_yz_off))
+                                .ok_or(XgError::Overflow)?;
+                            copy_span(lin_off, tiled_off, lut.run_bytes)?;
+                            lin_off = lin_off
+                                .checked_add(lut.run_bytes)
+                                .ok_or(XgError::Overflow)?;
+                        }
+                        if rem_bytes > 0 {
+                            let tiled_off = tile_base
+                                .checked_add(usize::from(rem_x_offset ^ tile_yz_off))
+                                .ok_or(XgError::Overflow)?;
+                            copy_span(lin_off, tiled_off, rem_bytes)?;
+                        }
+                        Ok(())
+                    }
+                },
+            )?;
         }
     }
     Ok(())
+}
+
+pub(crate) fn detile_subresource_slices(
+    layout: &ComputedTextureLayout,
+    plane: u32,
+    plan: &SubresourceCopyPlan<'_>,
+    tiled_src: &[u8],
+    linear_dst: &mut [u8],
+    max_workers: NonZeroUsize,
+) -> Result<(), XgError> {
+    if plan.row_bytes == 0 {
+        return Ok(());
+    }
+    if layout.swizzle == TileMode::Linear {
+        return for_each_subresource_copy_span(layout, plane, plan, |lin_off, tiled_off, len| {
+            let tiled_end = tiled_off.checked_add(len).ok_or(XgError::Overflow)?;
+            let lin_end = lin_off.checked_add(len).ok_or(XgError::Overflow)?;
+            let src_span = tiled_src
+                .get(tiled_off..tiled_end)
+                .ok_or(XgError::OutOfBounds)?;
+            let dst_span = linear_dst
+                .get_mut(lin_off..lin_end)
+                .ok_or(XgError::OutOfBounds)?;
+            dst_span.copy_from_slice(src_span);
+            Ok(())
+        });
+    }
+    detile_tiled_subresource_slices(layout, plane, plan, tiled_src, linear_dst, max_workers)
 }
