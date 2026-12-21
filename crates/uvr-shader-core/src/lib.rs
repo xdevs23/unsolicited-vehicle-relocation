@@ -7,11 +7,50 @@ use std::sync::Arc;
 
 pub mod error;
 pub mod ir;
+mod ir_cfg;
+mod ir_const_bits;
+mod ir_const_eval;
+mod ir_const_float;
 mod ir_image;
+pub mod ir_opt;
+mod ir_opt_algebra;
+mod ir_opt_algebra_bits;
+mod ir_opt_cfg;
+mod ir_opt_cfg_struct;
+mod ir_opt_gvn;
+mod ir_opt_licm;
+mod ir_opt_local;
+mod ir_opt_mem;
+mod ir_opt_sccp;
+mod ir_rewrite;
 mod ir_uses;
+pub mod ir_verify;
+mod ir_verify_error;
+mod ir_verify_image;
+mod ir_verify_ops;
+mod ir_verify_types;
 pub mod stage;
 pub mod target;
 pub mod user_data;
+
+#[cfg(test)]
+mod tests_ir_equiv;
+#[cfg(test)]
+mod tests_ir_interp;
+#[cfg(test)]
+mod tests_ir_interp_alu;
+#[cfg(test)]
+mod tests_ir_interp_ops;
+#[cfg(test)]
+mod tests_ir_opt;
+#[cfg(test)]
+mod tests_ir_opt_hardening;
+#[cfg(test)]
+mod tests_ir_opt_tier2;
+#[cfg(test)]
+mod tests_ir_verify;
+#[cfg(test)]
+mod tests_ir_verify_hardening;
 
 pub use error::{ContainerErrorKind, DecodeErrorKind, EmissionErrorKind, IrErrorKind, ShaderError};
 pub use ir::{
@@ -19,6 +58,11 @@ pub use ir::{
     ImageOffset, ImageSampleLod, IndexUniformity, IrBlock, IrInst, IrModule, IrOp, IrType,
     MemoryScope, SamplerRef, ScalarType, SubgroupOp, UnaryOp, ValueId,
 };
+pub use ir_opt::{
+    OptimizationConfig, OptimizationPass, OptimizationProfile, OptimizationReport, optimize_module,
+    optimize_module_with_config, profile_passes, run_pass,
+};
+pub use ir_verify::{IrVerifyError, verify_module};
 pub use stage::{
     BindingCount, CompareOp, InterpolationMode, MeshContract, MeshOutputParam, MeshOutputTopology,
     RegisterContract, ResourceBinding, ResourceKind, SamplerAddressMode, SamplerBorderColor,

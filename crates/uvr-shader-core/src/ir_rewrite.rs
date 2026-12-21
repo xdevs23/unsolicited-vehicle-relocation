@@ -1,0 +1,360 @@
+// SPDX-License-Identifier: MIT
+
+use std::collections::BTreeMap;
+
+use crate::ir::{BlockId, ImageOffset, ImageSampleLod, IrModule, IrOp, SamplerRef, ValueId};
+
+fn remap_opt(val: &mut Option<ValueId>, map: &mut impl FnMut(ValueId) -> ValueId) {
+    if let Some(id) = val {
+        *id = map(*id);
+    }
+}
+
+fn remap_sampler(sampler: &mut SamplerRef, map: &mut impl FnMut(ValueId) -> ValueId) {
+    if let SamplerRef::Heap { index, .. } = sampler {
+        *index = map(*index);
+    }
+}
+
+fn remap_mem_rw(
+    addr: &mut ValueId,
+    comparator: Option<&mut ValueId>,
+    value: &mut ValueId,
+    predicate: &mut Option<ValueId>,
+    map: &mut impl FnMut(ValueId) -> ValueId,
+) {
+    *addr = map(*addr);
+    if let Some(cmp) = comparator {
+        *cmp = map(*cmp);
+    }
+    *value = map(*value);
+    remap_opt(predicate, map);
+}
+
+fn remap_image_op_uses(op: &mut IrOp, map: &mut impl FnMut(ValueId) -> ValueId) {
+    match op {
+        IrOp::ImageQueryLod {
+            sampler, coords, ..
+        } => {
+            remap_sampler(sampler, map);
+            *coords = map(*coords);
+        }
+        IrOp::ImageSample {
+            sampler,
+            coords,
+            lod,
+            dref,
+            ..
+        } => {
+            remap_sampler(sampler, map);
+            *coords = map(*coords);
+            match lod {
+                ImageSampleLod::Implicit => {}
+                ImageSampleLod::Explicit(v) | ImageSampleLod::Bias(v) => *v = map(*v),
+                ImageSampleLod::Grad { dx, dy } => {
+                    *dx = map(*dx);
+                    *dy = map(*dy);
+                }
+            }
+            remap_opt(dref, map);
+        }
+        IrOp::ImageGather {
+            sampler,
+            coords,
+            dref,
+            offset,
+            ..
+        } => {
+            remap_sampler(sampler, map);
+            *coords = map(*coords);
+            remap_opt(dref, map);
+            if let ImageOffset::Dynamic(off) = offset {
+                *off = map(*off);
+            }
+        }
+        IrOp::ImageLoad { coords, sample, .. } => {
+            *coords = map(*coords);
+            remap_opt(sample, map);
+        }
+        IrOp::ImageStore {
+            coords,
+            sample,
+            value,
+            predicate,
+            ..
+        }
+        | IrOp::ImageAtomic {
+            coords,
+            sample,
+            value,
+            predicate,
+            ..
+        } => {
+            *coords = map(*coords);
+            remap_opt(sample, map);
+            *value = map(*value);
+            remap_opt(predicate, map);
+        }
+        IrOp::ImageAtomicCompareExchange {
+            coords,
+            sample,
+            comparator,
+            value,
+            predicate,
+            ..
+        } => {
+            *coords = map(*coords);
+            remap_opt(sample, map);
+            *comparator = map(*comparator);
+            *value = map(*value);
+            remap_opt(predicate, map);
+        }
+        _ => {}
+    }
+}
+
+fn remap_mem_op_uses(op: &mut IrOp, map: &mut impl FnMut(ValueId) -> ValueId) {
+    match op {
+        IrOp::StoreOutput {
+            value, predicate, ..
+        }
+        | IrOp::StoreBuiltIn {
+            value, predicate, ..
+        }
+        | IrOp::StoreMeshPosition { value, predicate }
+        | IrOp::StoreMeshOutput {
+            value, predicate, ..
+        }
+        | IrOp::StoreMeshPrimitive {
+            packed_indices: value,
+            predicate,
+        } => {
+            *value = map(*value);
+            remap_opt(predicate, map);
+        }
+        IrOp::BufferStore {
+            byte_offset: addr,
+            value,
+            predicate,
+            ..
+        }
+        | IrOp::BufferAtomic {
+            byte_offset: addr,
+            value,
+            predicate,
+            ..
+        }
+        | IrOp::SharedStore {
+            byte_offset: addr,
+            value,
+            predicate,
+        }
+        | IrOp::SharedAtomic {
+            byte_offset: addr,
+            value,
+            predicate,
+            ..
+        }
+        | IrOp::GlobalStore {
+            addr,
+            value,
+            predicate,
+        }
+        | IrOp::GlobalAtomic {
+            addr,
+            value,
+            predicate,
+            ..
+        } => remap_mem_rw(addr, None, value, predicate, map),
+        IrOp::BufferAtomicCompareExchange {
+            byte_offset: addr,
+            comparator,
+            value,
+            predicate,
+            ..
+        }
+        | IrOp::SharedAtomicCompareExchange {
+            byte_offset: addr,
+            comparator,
+            value,
+            predicate,
+        }
+        | IrOp::GlobalAtomicCompareExchange {
+            addr,
+            expected: comparator,
+            desired: value,
+            predicate,
+        } => remap_mem_rw(addr, Some(comparator), value, predicate, map),
+        _ => {}
+    }
+}
+
+pub(crate) fn remap_op_uses(op: &mut IrOp, map: &mut impl FnMut(ValueId) -> ValueId) {
+    match op {
+        IrOp::Const { .. }
+        | IrOp::BufferStride { .. }
+        | IrOp::LoadRootConstant { .. }
+        | IrOp::LoadInput { .. }
+        | IrOp::LoadBuiltIn(_)
+        | IrOp::IsHelperInvocation
+        | IrOp::Barrier { .. }
+        | IrOp::LoopMerge { .. }
+        | IrOp::Branch { .. }
+        | IrOp::Return
+        | IrOp::Unreachable => {}
+        IrOp::Unary { value, .. }
+        | IrOp::Convert { value }
+        | IrOp::Bitcast { value }
+        | IrOp::Extract { vector: value, .. }
+        | IrOp::BranchConditional { cond: value, .. }
+        | IrOp::BufferLoad {
+            byte_offset: value, ..
+        }
+        | IrOp::GlobalLoad { addr: value }
+        | IrOp::SharedLoad { byte_offset: value }
+        | IrOp::ImageQuerySize { lod: value, .. } => *value = map(*value),
+        IrOp::Demote { predicate } => remap_opt(predicate, map),
+        IrOp::Binary { lhs, rhs, .. }
+        | IrOp::Compare { lhs, rhs, .. }
+        | IrOp::Insert {
+            vector: lhs,
+            element: rhs,
+            ..
+        }
+        | IrOp::SetMeshOutputs {
+            vertex_count: lhs,
+            primitive_count: rhs,
+        } => {
+            *lhs = map(*lhs);
+            *rhs = map(*rhs);
+        }
+        IrOp::Fma { a, b, c }
+        | IrOp::Select {
+            cond: a,
+            if_true: b,
+            if_false: c,
+        }
+        | IrOp::BitFieldExtract {
+            value: a,
+            offset: b,
+            count: c,
+            ..
+        } => {
+            *a = map(*a);
+            *b = map(*b);
+            *c = map(*c);
+        }
+        IrOp::BitFieldInsert {
+            base,
+            insert,
+            offset,
+            count,
+        } => {
+            *base = map(*base);
+            *insert = map(*insert);
+            *offset = map(*offset);
+            *count = map(*count);
+        }
+        IrOp::Construct { elements } | IrOp::Subgroup { args: elements, .. } => {
+            for elem in elements {
+                *elem = map(*elem);
+            }
+        }
+        IrOp::Phi { incoming } => {
+            for (_, val) in incoming {
+                *val = map(*val);
+            }
+        }
+        IrOp::StoreOutput { .. }
+        | IrOp::StoreBuiltIn { .. }
+        | IrOp::StoreMeshPosition { .. }
+        | IrOp::StoreMeshOutput { .. }
+        | IrOp::StoreMeshPrimitive { .. }
+        | IrOp::BufferStore { .. }
+        | IrOp::BufferAtomic { .. }
+        | IrOp::SharedStore { .. }
+        | IrOp::SharedAtomic { .. }
+        | IrOp::GlobalStore { .. }
+        | IrOp::GlobalAtomic { .. }
+        | IrOp::BufferAtomicCompareExchange { .. }
+        | IrOp::SharedAtomicCompareExchange { .. }
+        | IrOp::GlobalAtomicCompareExchange { .. } => remap_mem_op_uses(op, map),
+        IrOp::ImageSample { .. }
+        | IrOp::ImageGather { .. }
+        | IrOp::ImageQueryLod { .. }
+        | IrOp::ImageLoad { .. }
+        | IrOp::ImageStore { .. }
+        | IrOp::ImageAtomic { .. }
+        | IrOp::ImageAtomicCompareExchange { .. } => remap_image_op_uses(op, map),
+    }
+}
+
+pub(crate) fn remap_op_blocks(op: &mut IrOp, map: &mut impl FnMut(BlockId) -> BlockId) {
+    match op {
+        IrOp::Phi { incoming } => {
+            for (pred, _) in incoming {
+                *pred = map(*pred);
+            }
+        }
+        IrOp::LoopMerge {
+            merge_block,
+            continue_block,
+        } => {
+            *merge_block = map(*merge_block);
+            *continue_block = map(*continue_block);
+        }
+        IrOp::Branch { target } => {
+            *target = map(*target);
+        }
+        IrOp::BranchConditional {
+            true_target,
+            false_target,
+            merge_block,
+            ..
+        } => {
+            *true_target = map(*true_target);
+            *false_target = map(*false_target);
+            if let Some(merge) = merge_block {
+                *merge = map(*merge);
+            }
+        }
+        _ => {}
+    }
+}
+
+pub(crate) fn resolve_replacement(
+    replacements: &BTreeMap<ValueId, ValueId>,
+    mut id: ValueId,
+) -> ValueId {
+    let mut steps = 0;
+    while let Some(&next) = replacements.get(&id) {
+        if next == id || steps > replacements.len() {
+            break;
+        }
+        id = next;
+        steps += 1;
+    }
+    id
+}
+
+pub(crate) fn substitute_values(
+    module: &mut IrModule,
+    replacements: &BTreeMap<ValueId, ValueId>,
+) -> bool {
+    if replacements.is_empty() {
+        return false;
+    }
+    let mut changed = false;
+    for block in &mut module.blocks {
+        for inst in &mut block.instructions {
+            remap_op_uses(&mut inst.op, &mut |id| {
+                let resolved = resolve_replacement(replacements, id);
+                if resolved != id {
+                    changed = true;
+                }
+                resolved
+            });
+        }
+    }
+    changed
+}
