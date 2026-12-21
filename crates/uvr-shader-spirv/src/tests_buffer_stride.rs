@@ -273,29 +273,24 @@ fn emits_valid_buffer_stride_table_for_compute_and_graphics_across_wave_modes() 
         assert_eq!(vars.len(), 1);
         assert!(non_writable.contains(&vars[0]));
 
-        assert_eq!(spv.functions.len(), 2);
-        let helper_fn = &spv.functions[0];
-        let mut saw_array_len = false;
-        let mut saw_udiv = false;
-        for blk in &helper_fn.blocks {
+        assert_eq!(spv.functions.len(), 1);
+        let main_fn = &spv.functions[0];
+        let mut saw_loop = false;
+        let mut saw_call = false;
+        let mut saw_select = false;
+        for blk in &main_fn.blocks {
             for inst in &blk.instructions {
                 match inst.class.opcode {
-                    Op::ArrayLength => saw_array_len = true,
-                    Op::UDiv => saw_udiv = true,
+                    Op::LoopMerge => saw_loop = true,
+                    Op::FunctionCall => saw_call = true,
+                    Op::Select => saw_select = true,
                     _ => {}
                 }
             }
         }
-        assert!(saw_array_len);
-        assert!(saw_udiv);
-
-        let main_fn = &spv.functions[1];
-        let saw_call = main_fn
-            .blocks
-            .iter()
-            .flat_map(|b| &b.instructions)
-            .any(|i| i.class.opcode == Op::FunctionCall);
-        assert!(saw_call);
+        assert!(!saw_loop);
+        assert!(!saw_call);
+        assert!(saw_select);
     }
 }
 

@@ -406,7 +406,7 @@ pub fn emit_module(module: &IrModule, target: &LoweringTarget) -> Result<SpirvBi
 
     let mut types = TypeCache::new(stage, plan.native_f16(), plan.native_i16(), glsl_ext);
     let resources = declare_resources(&mut builder, &mut types, module, &plan)?;
-    let (resolve_global_va_fn, resolve_buffer_stride_fn) =
+    let resolve_global_va_fn =
         emit_table_lookup_helpers(&mut builder, &mut types, stage, &resources)?;
 
     let fail = || ShaderError::EmissionFailed {
@@ -461,7 +461,6 @@ pub fn emit_module(module: &IrModule, target: &LoweringTarget) -> Result<SpirvBi
         pending_phis: Vec::new(),
         padded_active_mask: None,
         resolve_global_va_fn,
-        resolve_buffer_stride_fn,
         hoisted_buffer_strides: BTreeMap::new(),
     };
 

@@ -46,7 +46,6 @@ pub struct Emitter<'a> {
     pub pending_phis: Vec<PendingPhi>,
     pub padded_active_mask: Option<EmittedValue>,
     pub resolve_global_va_fn: Option<Word>,
-    pub resolve_buffer_stride_fn: Option<Word>,
     pub hoisted_buffer_strides: BTreeMap<u32, Word>,
 }
 

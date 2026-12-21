@@ -4,7 +4,7 @@
 mod fixture;
 
 use uvr_bridge_abi::ComInterfaceId;
-use uvr_gfx_core::QueueRole;
+use uvr_gfx_core::{BUFFER_STRIDE_TABLE_HEADER_BYTES, QueueRole, lookup_packed_buffer_stride};
 use uvr_guest_mem::GuestBuffer;
 
 use self::fixture::{create_committed_buffer, find_stride_bindings, setup_stride_dispatch_fixture};
@@ -219,7 +219,7 @@ fn dispatch_submission_binds_sorted_deduped_stride_table_only_when_pipeline_uses
     };
     assert_eq!(buf2, buf0);
     assert!(off2 > off0);
-    assert_eq!(len2, 4);
+    assert_eq!(len2, BUFFER_STRIDE_TABLE_HEADER_BYTES as u64);
     assert_eq!(bindings[3], None);
 
     let Some((_, _, _, packed)) = prepared
@@ -229,17 +229,18 @@ fn dispatch_submission_binds_sorted_deduped_stride_table_only_when_pipeline_uses
     else {
         panic!("stride table flush missing");
     };
-    let (Some(b0), Some(b2)) = (
+    let (Some(b0), Some(b1), Some(b2)) = (
         fx.root_layout.table_binding(0, 0),
+        fx.root_layout.table_binding(0, 1),
         fx.root_layout.table_binding(0, 2),
     ) else {
         panic!("table bindings must resolve");
     };
-    assert_eq!(
-        decode_stride_slice(packed, off0, len0),
-        vec![2, b0, 8, b2, 32]
-    );
-    assert_eq!(decode_stride_slice(packed, off2, len2), vec![0]);
+    let words0 = decode_stride_slice(packed, off0, len0);
+    assert_eq!(lookup_packed_buffer_stride(&words0, b0), 8);
+    assert_eq!(lookup_packed_buffer_stride(&words0, b1), 0);
+    assert_eq!(lookup_packed_buffer_stride(&words0, b2), 32);
+    assert_eq!(decode_stride_slice(packed, off2, len2), vec![0, 0]);
 
     if let Some(reservation) = prepared.buffer_stride_table_reservation
         && let Ok(mut tables) = fx.module.inner.lock_tables()
