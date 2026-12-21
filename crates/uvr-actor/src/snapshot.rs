@@ -286,15 +286,6 @@ impl<K, V> MapSnapshot<K, V> {
     }
 
     #[must_use]
-    pub fn contains_key<Q>(&self, key: &Q) -> bool
-    where
-        K: Borrow<Q> + Ord,
-        Q: Ord + ?Sized,
-    {
-        self.snapshot.contains_key(key)
-    }
-
-    #[must_use]
     pub fn iter(&self) -> MapIter<'_, K, Arc<V>> {
         self.snapshot.iter()
     }
@@ -355,15 +346,6 @@ where
         Q: Ord + ?Sized,
     {
         self.cell.read().get(key).map(Arc::clone)
-    }
-
-    #[must_use]
-    pub fn contains_key<Q>(&self, key: &Q) -> bool
-    where
-        K: Borrow<Q>,
-        Q: Ord + ?Sized,
-    {
-        self.cell.read().contains_key(key)
     }
 
     #[must_use]
@@ -442,15 +424,6 @@ impl<K, V> PublishedMapReader<K, V> {
         Q: Ord + ?Sized,
     {
         self.reader.read().get(key).map(Arc::clone)
-    }
-
-    #[must_use]
-    pub fn contains_key<Q>(&self, key: &Q) -> bool
-    where
-        K: Borrow<Q> + Ord,
-        Q: Ord + ?Sized,
-    {
-        self.reader.read().contains_key(key)
     }
 
     #[must_use]

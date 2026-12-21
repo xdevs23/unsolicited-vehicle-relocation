@@ -28,7 +28,10 @@ impl XorShift64 {
 
     fn next_range(&mut self, upper: u32) -> u32 {
         let upper_u64 = u64::from(upper);
-        u32::try_from(self.next_u64() % upper_u64).unwrap_or(0)
+        match u32::try_from(self.next_u64() % upper_u64) {
+            Ok(value) => value,
+            Err(err) => panic!("range conversion failed for upper {upper}: {err}"),
+        }
     }
 }
 
@@ -187,9 +190,9 @@ fn published_map_structural_sharing_avoids_cloning_untouched_subtrees() {
     assert_eq!(snapshots.first().map(crate::MapSnapshot::len), Some(2_000));
     assert_eq!(snapshots.last().map(crate::MapSnapshot::len), Some(2_064));
 
-    assert!(map.contains_key(&0));
-    assert!(map.reader().contains_key(&100_063));
-    assert!(!map.reader().contains_key(&99_999));
+    assert!(map.get(&0).is_some());
+    assert!(map.reader().get(&100_063).is_some());
+    assert!(map.reader().get(&99_999).is_none());
 
     drop(snapshots);
     assert_eq!(Arc::strong_count(&first_value), 2);
@@ -197,14 +200,21 @@ fn published_map_structural_sharing_avoids_cloning_untouched_subtrees() {
     assert_eq!(Arc::strong_count(&first_value), 1);
 }
 
+fn writer_base(writer_id: usize) -> u32 {
+    match u32::try_from(writer_id) {
+        Ok(value) => value * 1_000,
+        Err(err) => panic!("writer id overflow: {err}"),
+    }
+}
+
 #[test]
 fn published_map_concurrent_multi_reader_and_multi_writer_consistency() {
     let map: PublishedMap<u32, u64> = PublishedMap::new();
     let reader = map.reader();
-    let writer_count = 4_u32;
+    let writer_count = 4_usize;
     let reader_count = 4_usize;
     let keys_per_writer = 250_u32;
-    let total_parties = usize::try_from(writer_count).unwrap_or(1) + reader_count;
+    let total_parties = writer_count + reader_count;
     let start = Arc::new(TestBarrier::new(total_parties));
 
     thread::scope(|scope| {
@@ -229,7 +239,6 @@ fn published_map_concurrent_multi_reader_and_multi_writer_consistency() {
                         }
                         assert_eq!(**value, u64::from(*key) * 17 + 3);
                         assert_eq!(snap.get(key).map(|v| **v), Some(**value));
-                        assert!(snap.contains_key(key));
                         prev_key = Some(*key);
                         count += 1;
                     }
@@ -255,7 +264,7 @@ fn published_map_concurrent_multi_reader_and_multi_writer_consistency() {
             let start_ref = Arc::clone(&start);
             writer_handles.push(scope.spawn(move || {
                 start_ref.wait();
-                let base = writer_id * 1_000;
+                let base = writer_base(writer_id);
                 for i in 0..keys_per_writer {
                     let key = base + i;
                     let value = u64::from(key) * 17 + 3;
@@ -287,11 +296,11 @@ fn published_map_concurrent_multi_reader_and_multi_writer_consistency() {
 
     let final_snap = reader.snapshot();
     for writer_id in 0..writer_count {
-        let base = writer_id * 1_000;
+        let base = writer_base(writer_id);
         for i in 0..keys_per_writer {
             let key = base + i;
             let should_exist = i >= 30 && i % 3 != 0;
-            assert_eq!(final_snap.contains_key(&key), should_exist);
+            assert_eq!(final_snap.get(&key).is_some(), should_exist);
             if should_exist {
                 assert_eq!(
                     final_snap.get(&key).map(|v| **v),
@@ -307,16 +316,20 @@ fn published_map_scales_across_twelve_thousand_inserts_and_removals() {
     let map: PublishedMap<u32, u64> = PublishedMap::new();
     let reader = map.reader();
     let count = 12_000_u32;
+    let count_usize = match usize::try_from(count) {
+        Ok(value) => value,
+        Err(err) => panic!("count conversion failed: {err}"),
+    };
 
     for i in 0..count {
         let key = i.wrapping_mul(2_654_435_761);
         assert!(map.insert(key, u64::from(i)).is_none());
     }
-    assert_eq!(map.len(), usize::try_from(count).unwrap_or(0));
-    assert_eq!(reader.len(), usize::try_from(count).unwrap_or(0));
+    assert_eq!(map.len(), count_usize);
+    assert_eq!(reader.len(), count_usize);
 
     let full_snap = reader.snapshot();
-    assert_eq!(full_snap.len(), usize::try_from(count).unwrap_or(0));
+    assert_eq!(full_snap.len(), count_usize);
     let mut prev = None;
     for (key, _) in &full_snap {
         if let Some(p) = prev {
@@ -336,5 +349,5 @@ fn published_map_scales_across_twelve_thousand_inserts_and_removals() {
     }
     assert!(map.is_empty());
     assert!(reader.is_empty());
-    assert_eq!(full_snap.len(), usize::try_from(count).unwrap_or(0));
+    assert_eq!(full_snap.len(), count_usize);
 }
