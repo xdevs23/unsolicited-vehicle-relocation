@@ -430,3 +430,68 @@ fn lifts_mimg_bvh_intersect_ray_opcodes_as_storage_buffer_reads() {
         Err(ShaderError::UnsupportedInstruction { .. })
     ));
 }
+
+#[test]
+fn lifts_mimg_64bit_atomic_umax_and_cmpswap_and_rejects_invalid_dmask() {
+    let mut umax64 = mimg(0x17, 0x3, 1, 4, 0, 0, 0);
+    umax64[0] |= 1 << 13;
+    let mut cmpswap64 = mimg(0x10, 0xF, 1, 8, 0, 0, 0);
+    cmpswap64[0] |= 1 << 13;
+    let mut words = Vec::new();
+    for (reg, lit) in [
+        (4, 0x1111_2222),
+        (5, 0x3333_4444),
+        (8, 0xAAAA_BBBB),
+        (9, 0xCCCC_DDDD),
+        (10, 0x1234_5678),
+        (11, 0x9ABC_DEF0),
+    ] {
+        words.extend_from_slice(&v_mov_b32_lit(reg, lit));
+    }
+    words.extend_from_slice(&umax64);
+    words.extend_from_slice(&mubuf_store_dword(4, 0));
+    words.extend_from_slice(&mubuf_store_dword(5, 4));
+    words.extend_from_slice(&cmpswap64);
+    words.extend_from_slice(&mubuf_store_dword(8, 8));
+    words.extend_from_slice(&mubuf_store_dword(9, 12));
+    words.push(sopp(SOPP_OP_ENDPGM, 0));
+
+    let module = lift_words(ShaderStage::Compute, &words);
+    let types = val_type_map(&module);
+    let ops = &module.blocks[0].instructions;
+    let u64_t = IrType::Scalar(ScalarType::U64);
+    let atomic = ops.iter().find_map(|i| match i.op {
+        IrOp::ImageAtomic {
+            op: AtomicOp::UMax,
+            dim: ImageDim::D2,
+            value,
+            ..
+        } => Some((i.result_type, value)),
+        _ => None,
+    });
+    assert_eq!(atomic.map(|(ty, _)| ty), Some(u64_t));
+    assert_eq!(atomic.and_then(|(_, v)| types.get(&v)), Some(&u64_t));
+
+    let cas = ops.iter().find_map(|i| match i.op {
+        IrOp::ImageAtomicCompareExchange {
+            dim: ImageDim::D2,
+            comparator,
+            value,
+            ..
+        } => Some((i.result_type, value, comparator)),
+        _ => None,
+    });
+    assert_eq!(cas.map(|(ty, _, _)| ty), Some(u64_t));
+    assert_eq!(cas.and_then(|(_, v, _)| types.get(&v)), Some(&u64_t));
+    assert_eq!(cas.and_then(|(_, _, c)| types.get(&c)), Some(&u64_t));
+
+    for (op, bad_dmask) in [(0x17u8, 0x7u8), (0x10u8, 0x1u8)] {
+        let mut bad = Vec::new();
+        bad.extend_from_slice(&mimg(op, bad_dmask, 1, 4, 0, 0, 0));
+        bad.push(sopp(SOPP_OP_ENDPGM, 0));
+        assert!(matches!(
+            try_lift_words(ShaderStage::Compute, &bad),
+            Err(ShaderError::UnsupportedInstruction { .. })
+        ));
+    }
+}

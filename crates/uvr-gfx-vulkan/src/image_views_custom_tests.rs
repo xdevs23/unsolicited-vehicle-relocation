@@ -26,7 +26,10 @@ fn sample_source(
     let alt_color_format = match mutable_view_policy {
         MutableViewPolicy::SrgbSibling(alt)
         | MutableViewPolicy::BitCompatibleWithSrgb([_, alt, _, _]) => Some(alt),
-        MutableViewPolicy::None | MutableViewPolicy::BitCompatibleFamily(_) => None,
+        MutableViewPolicy::None
+        | MutableViewPolicy::AtomicUint64Only
+        | MutableViewPolicy::BitCompatibleFamily(_)
+        | MutableViewPolicy::BitCompatibleWithAtomicUint64(_) => None,
     };
     CustomViewSource {
         handle: ImageHandle::new(NonZeroU64::MIN),
@@ -417,10 +420,10 @@ fn storage_views_reject_incompatible_dimensions() {
                 &vol_3d,
                 None,
                 Some(ImageComponentType::Uint),
-                Some(bad_kind),
+                Some(bad_kind)
             ),
             Ok(ImageViewPlan::Incompatible(
-                ImageViewIncompatibility::ViewTypeMismatch,
+                ImageViewIncompatibility::ViewTypeMismatch
             ))
         );
     }
@@ -429,69 +432,9 @@ fn storage_views_reject_incompatible_dimensions() {
             &vol_3d,
             None,
             Some(ImageComponentType::Uint),
-            Some(ImageViewKind::Dim3D),
+            Some(ImageViewKind::Dim3D)
         ),
         Ok(ImageViewPlan::Default)
-    );
-}
-
-#[test]
-fn sampled_views_reinterpret_component_types_and_view_kinds_safely() {
-    let r32_float = sample_source(
-        PixelFormat::R32Float,
-        vk::Format::R32_SFLOAT,
-        family_policy(vk::Format::R32_SFLOAT),
-        None,
-    );
-    let r32_plan = plan_custom_sampled_view(
-        &r32_float,
-        Some(ImageViewSpec {
-            base_mip: 2,
-            mip_count: 1,
-            swizzle: [ComponentSwizzle::R; 4],
-            ..default_view_spec()
-        }),
-        Some(ImageComponentType::Uint),
-        Some(ImageViewKind::Dim2D),
-    );
-    let Ok(ImageViewPlan::Custom(r32_key)) = r32_plan else {
-        panic!("expected custom sampled view, got {r32_plan:?}");
-    };
-    assert_eq!(r32_key.view_type, vk::ImageViewType::TYPE_2D);
-    assert_eq!(r32_key.format, vk::Format::R32_UINT);
-    assert_eq!(r32_key.base_mip, 2);
-    assert_eq!(r32_key.mip_count, 1);
-    assert_eq!(r32_key.layer_count, 1);
-    assert_eq!(r32_key.swizzle_a, vk::ComponentSwizzle::R);
-
-    let single_2d = CustomViewSource {
-        view_type: vk::ImageViewType::TYPE_2D,
-        array_layers: 1,
-        ..r32_float
-    };
-    let arr_plan = plan_custom_sampled_view(
-        &single_2d,
-        None,
-        Some(ImageComponentType::Float),
-        Some(ImageViewKind::Dim2DArray),
-    );
-    let Ok(ImageViewPlan::Custom(arr_key)) = arr_plan else {
-        panic!("expected 2D array custom view, got {arr_plan:?}");
-    };
-    assert_eq!(arr_key.view_type, vk::ImageViewType::TYPE_2D_ARRAY);
-    assert_eq!(arr_key.layer_count, 1);
-
-    let rgba16_uint = sample_source(
-        PixelFormat::Rgba16Uint,
-        vk::Format::R16G16B16A16_UINT,
-        MutableViewPolicy::None,
-        None,
-    );
-    assert_eq!(
-        plan_custom_sampled_view(&rgba16_uint, None, Some(ImageComponentType::Float), None),
-        Ok(ImageViewPlan::Incompatible(
-            ImageViewIncompatibility::ComponentTypeMismatch,
-        ))
     );
 }
 

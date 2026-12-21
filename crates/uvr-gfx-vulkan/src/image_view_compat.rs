@@ -237,6 +237,9 @@ pub(crate) fn matches_expected_component(
         Some(ImageComponentType::AtomicUint) => {
             aspect == vk::ImageAspectFlags::COLOR && format == vk::Format::R32_UINT
         }
+        Some(ImageComponentType::AtomicUint64) => {
+            aspect == vk::ImageAspectFlags::COLOR && format == vk::Format::R64_UINT
+        }
         Some(req) => vk_format_component_type(format, aspect) == Some(req),
     }
 }

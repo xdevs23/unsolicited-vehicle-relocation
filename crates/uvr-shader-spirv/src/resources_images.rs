@@ -156,13 +156,21 @@ fn declare_storage_texture(
 ) -> StorageTextureVar {
     let (dim, arrayed, ms) = spirv_image_dim(tex.dim);
     let scalar = if tex.is_atomic {
-        ScalarType::U32
+        if tex.sampled_scalar == ScalarType::U64 {
+            ScalarType::U64
+        } else {
+            ScalarType::U32
+        }
     } else {
         tex.sampled_scalar
     };
     let sampled_ty = types.scalar_ty(builder, scalar);
     let format = if tex.is_atomic {
-        ImageFormat::R32ui
+        if scalar == ScalarType::U64 {
+            ImageFormat::R64ui
+        } else {
+            ImageFormat::R32ui
+        }
     } else if formatless {
         ImageFormat::Unknown
     } else {
@@ -250,7 +258,7 @@ pub fn declare_images_and_samplers(
         if res.sampled_textures.contains_key(&idx) || res.storage_textures.contains_key(&idx) {
             continue;
         }
-        match crate::policy_scan::resolve_loaded_texture_binding(&module.bindings, idx) {
+        match crate::policy_scan_image::resolve_loaded_texture_binding(&module.bindings, idx) {
             Some(binding) if binding.kind == ResourceKind::SampledTexture => {
                 let tvar =
                     declare_sampled_texture(builder, types, binding, tex, &mut res.interface_vars);

@@ -78,6 +78,7 @@ pub enum EmissionErrorKind {
     UnsupportedStage,
     UnsupportedSamplerHeapIndexing,
     UnsupportedMinLod,
+    UnsupportedImageInt64Atomics,
     UnsupportedGlobalMemory,
     InvalidBindingIndex { binding_index: u32 },
     InvalidRootConstantBinding { parameter: u32, dword: u32 },
@@ -306,6 +307,12 @@ fn fmt_emission_error(
             write!(
                 f,
                 "failed to emit {stage} shader: target GPU lacks shader resource min lod support"
+            )
+        }
+        EmissionErrorKind::UnsupportedImageInt64Atomics => {
+            write!(
+                f,
+                "failed to emit {stage} shader: target GPU lacks 64-bit storage image atomic support"
             )
         }
         EmissionErrorKind::UnsupportedGlobalMemory => {

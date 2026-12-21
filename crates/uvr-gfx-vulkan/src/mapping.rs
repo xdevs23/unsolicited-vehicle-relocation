@@ -51,6 +51,7 @@ bitflags! {
         const ROBUSTNESS2 = 1 << 18;
         const MAINTENANCE9 = 1 << 19;
         const VERTEX_ATTRIBUTE_ROBUSTNESS = 1 << 20;
+        const SHADER_IMAGE_ATOMIC_INT64 = 1 << 21;
     }
 }
 
@@ -134,6 +135,10 @@ impl DeviceExtensionSet {
                 VK_EXT_VERTEX_ATTRIBUTE_ROBUSTNESS_EXTENSION_NAME,
                 Self::VERTEX_ATTRIBUTE_ROBUSTNESS,
             ),
+            (
+                ash::ext::shader_image_atomic_int64::NAME,
+                Self::SHADER_IMAGE_ATOMIC_INT64,
+            ),
         ];
         for (name, flag) in pairs {
             if names.contains(name) {
@@ -146,7 +151,7 @@ impl DeviceExtensionSet {
 
 bitflags! {
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-    pub struct SupportedFeatureMask: u64 {
+    pub struct SupportedFeatureMask: u128 {
         const TIMELINE_SEMAPHORE = 1 << 0;
         const SYNCHRONIZATION2 = 1 << 1;
         const DYNAMIC_RENDERING = 1 << 2;
@@ -211,6 +216,7 @@ bitflags! {
         const DRAW_INDIRECT_COUNT = 1 << 61;
         const DRAW_INDIRECT_FIRST_INSTANCE = 1 << 62;
         const SHADER_RESOURCE_MIN_LOD = 1 << 63;
+        const SHADER_IMAGE_INT64_ATOMICS = 1 << 64;
     }
 }
 

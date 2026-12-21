@@ -102,6 +102,7 @@ struct RawQueriedFeatures {
     robustness2: vk::PhysicalDeviceRobustness2FeaturesEXT<'static>,
     maintenance9: PhysicalDeviceMaintenance9FeaturesKHR,
     vertex_attr_robustness: PhysicalDeviceVertexAttributeRobustnessFeaturesEXT,
+    shader_image_atomic_int64: vk::PhysicalDeviceShaderImageAtomicInt64FeaturesEXT<'static>,
 }
 
 pub fn query_supported_features(
@@ -149,6 +150,9 @@ pub fn query_supported_features(
         }
         if exts.contains(DeviceExtensionSet::VERTEX_ATTRIBUTE_ROBUSTNESS) {
             features2 = features2.push_next(&mut raw.vertex_attr_robustness);
+        }
+        if exts.contains(DeviceExtensionSet::SHADER_IMAGE_ATOMIC_INT64) {
+            features2 = features2.push_next(&mut raw.shader_image_atomic_int64);
         }
         if exts.contains(DeviceExtensionSet::SWAPCHAIN_MAINTENANCE1) {
             features2 = features2.push_next(&mut raw.swapchain_m1);
@@ -443,6 +447,10 @@ fn collect_extension_feature_mask(raw: &RawQueriedFeatures) -> SupportedFeatureM
         (
             raw.vertex_attr_robustness.vertex_attribute_robustness == vk::TRUE,
             SupportedFeatureMask::VERTEX_ATTRIBUTE_ROBUSTNESS,
+        ),
+        (
+            raw.shader_image_atomic_int64.shader_image_int64_atomics == vk::TRUE,
+            SupportedFeatureMask::SHADER_IMAGE_INT64_ATOMICS,
         ),
     ];
     for (condition, flag) in entries {

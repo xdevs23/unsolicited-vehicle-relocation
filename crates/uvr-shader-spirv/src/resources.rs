@@ -107,7 +107,11 @@ impl Resources {
     ) {
         let key = (binding.set, binding.binding);
         let component = if is_atomic {
-            ImageComponentType::AtomicUint
+            if scalar == ScalarType::U64 {
+                ImageComponentType::AtomicUint64
+            } else {
+                ImageComponentType::AtomicUint
+            }
         } else if uses_dref {
             ImageComponentType::DepthCompare
         } else {

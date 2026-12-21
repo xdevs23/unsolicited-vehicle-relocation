@@ -5,13 +5,14 @@ use std::num::NonZeroU64;
 use ash::vk::{self, Handle};
 use uvr_gfx_core::{
     ComponentSwizzle, GfxError, ImageComponentType, ImageHandle, ImageSubresourceRange,
-    ImageViewSpec, PixelFormat,
+    ImageViewKind, ImageViewSpec, PixelFormat,
 };
 
+use super::{family_policy, sample_source};
 use crate::image_format::MutableViewPolicy;
 use crate::image_views_custom::{
-    CustomViewSource, ImageViewPlan, ResolvedImageViewKey, plan_custom_attachment_view,
-    plan_custom_sampled_view, plan_custom_storage_view,
+    CustomViewSource, ImageViewIncompatibility, ImageViewPlan, ResolvedImageViewKey,
+    plan_custom_attachment_view, plan_custom_sampled_view, plan_custom_storage_view,
 };
 
 fn default_view_spec() -> ImageViewSpec {
@@ -381,5 +382,65 @@ fn incompatible_depth_and_stencil_srv_views_are_rejected() {
         Err(GfxError::UnsupportedImageFormat {
             format: PixelFormat::X24TypelessG8Uint,
         })
+    );
+}
+
+#[test]
+fn sampled_views_reinterpret_component_types_and_view_kinds_safely() {
+    let r32_float = sample_source(
+        PixelFormat::R32Float,
+        vk::Format::R32_SFLOAT,
+        family_policy(vk::Format::R32_SFLOAT),
+        None,
+    );
+    let r32_plan = plan_custom_sampled_view(
+        &r32_float,
+        Some(ImageViewSpec {
+            base_mip: 2,
+            mip_count: 1,
+            swizzle: [ComponentSwizzle::R; 4],
+            ..default_view_spec()
+        }),
+        Some(ImageComponentType::Uint),
+        Some(ImageViewKind::Dim2D),
+    );
+    let Ok(ImageViewPlan::Custom(r32_key)) = r32_plan else {
+        panic!("expected custom sampled view, got {r32_plan:?}");
+    };
+    assert_eq!(r32_key.view_type, vk::ImageViewType::TYPE_2D);
+    assert_eq!(r32_key.format, vk::Format::R32_UINT);
+    assert_eq!(r32_key.base_mip, 2);
+    assert_eq!(r32_key.mip_count, 1);
+    assert_eq!(r32_key.layer_count, 1);
+    assert_eq!(r32_key.swizzle_a, vk::ComponentSwizzle::R);
+
+    let single_2d = CustomViewSource {
+        view_type: vk::ImageViewType::TYPE_2D,
+        array_layers: 1,
+        ..r32_float
+    };
+    let arr_plan = plan_custom_sampled_view(
+        &single_2d,
+        None,
+        Some(ImageComponentType::Float),
+        Some(ImageViewKind::Dim2DArray),
+    );
+    let Ok(ImageViewPlan::Custom(arr_key)) = arr_plan else {
+        panic!("expected 2D array custom view, got {arr_plan:?}");
+    };
+    assert_eq!(arr_key.view_type, vk::ImageViewType::TYPE_2D_ARRAY);
+    assert_eq!(arr_key.layer_count, 1);
+
+    let rgba16_uint = sample_source(
+        PixelFormat::Rgba16Uint,
+        vk::Format::R16G16B16A16_UINT,
+        MutableViewPolicy::None,
+        None,
+    );
+    assert_eq!(
+        plan_custom_sampled_view(&rgba16_uint, None, Some(ImageComponentType::Float), None),
+        Ok(ImageViewPlan::Incompatible(
+            ImageViewIncompatibility::ComponentTypeMismatch,
+        ))
     );
 }

@@ -25,6 +25,7 @@ bitflags! {
         const GRAPHICS_PIPELINE_LIBRARY = 1 << 11;
         const GPL_FAST_LINKING = 1 << 12;
         const SHADER_RESOURCE_MIN_LOD = 1 << 13;
+        const SHADER_IMAGE_INT64_ATOMICS = 1 << 14;
     }
 }
 
@@ -107,6 +108,13 @@ impl LoweringTarget {
             && caps.limits.max_bound_descriptor_sets > GLOBAL_VA_TABLE_DESCRIPTOR_SET
         {
             features.insert(LoweringFeatureFlags::BUFFER_DEVICE_ADDRESS);
+        }
+        if caps
+            .features
+            .contains(GpuFeatureFlags::SHADER_IMAGE_INT64_ATOMICS)
+            && caps.features.contains(GpuFeatureFlags::SHADER_INT64)
+        {
+            features.insert(LoweringFeatureFlags::SHADER_IMAGE_INT64_ATOMICS);
         }
 
         Self {
@@ -195,6 +203,12 @@ impl LoweringTarget {
     pub const fn supports_shader_resource_min_lod(&self) -> bool {
         self.features
             .contains(LoweringFeatureFlags::SHADER_RESOURCE_MIN_LOD)
+    }
+
+    #[must_use]
+    pub const fn supports_shader_image_int64_atomics(&self) -> bool {
+        self.features
+            .contains(LoweringFeatureFlags::SHADER_IMAGE_INT64_ATOMICS)
     }
 
     #[must_use]
@@ -377,5 +391,18 @@ pub(crate) mod tests {
             32,
         ));
         assert!(min_lod.supports_shader_resource_min_lod());
+        assert!(!min_lod.supports_shader_image_int64_atomics());
+
+        let img64_no_int64 = LoweringTarget::from_gpu_capabilities(&make_caps(
+            GpuFeatureFlags::SHADER_IMAGE_INT64_ATOMICS,
+            32,
+        ));
+        assert!(!img64_no_int64.supports_shader_image_int64_atomics());
+
+        let img64_enabled = LoweringTarget::from_gpu_capabilities(&make_caps(
+            GpuFeatureFlags::SHADER_IMAGE_INT64_ATOMICS | GpuFeatureFlags::SHADER_INT64,
+            32,
+        ));
+        assert!(img64_enabled.supports_shader_image_int64_atomics());
     }
 }

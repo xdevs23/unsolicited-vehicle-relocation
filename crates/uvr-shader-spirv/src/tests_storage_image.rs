@@ -4,8 +4,8 @@ use rspirv::dr::Operand;
 use spirv::{Capability, ImageFormat, Op};
 use uvr_gfx_core::{ImageComponentType, ImageViewKind};
 use uvr_shader_core::{
-    AtomicOp, BlockId, ImageDim, IrBlock, IrModule, IrOp, IrType, LoweringFeatureFlags,
-    ResourceKind, ScalarType, ShaderStage, ValueId, WaveSize,
+    AtomicOp, BlockId, EmissionErrorKind, ImageDim, IrBlock, IrModule, IrOp, IrType,
+    LoweringFeatureFlags, ResourceKind, ScalarType, ShaderError, ShaderStage, ValueId, WaveSize,
 };
 
 use crate::tests::{
@@ -334,5 +334,118 @@ fn reports_sint_component_type_for_signed_storage_image_store() {
     assert_eq!(
         bin.image_view_kinds.get(&(3, 2)),
         Some(&ImageViewKind::Dim2D)
+    );
+}
+
+fn has_extension(spv: &rspirv::dr::Module, name: &str) -> bool {
+    spv.extensions.iter().any(|inst| {
+        inst.class.opcode == Op::Extension
+            && inst.operands.first() == Some(&Operand::LiteralString(name.to_owned()))
+    })
+}
+
+#[test]
+fn emits_r64ui_with_int64_image_ext_and_rejects_without_target_feature() {
+    let u64_t = IrType::Scalar(ScalarType::U64);
+    let atomic64_mod = storage_compute_module(
+        WaveSize::Wave32,
+        32,
+        0,
+        vec![
+            val(0, U32_T, IrOp::Const { bits: 0 }),
+            val(
+                1,
+                UVEC2_T,
+                IrOp::Construct {
+                    elements: vec![ValueId(0), ValueId(0)],
+                },
+            ),
+            val(
+                2,
+                u64_t,
+                IrOp::Const {
+                    bits: 0x0102_0304_0506_0708,
+                },
+            ),
+            val(
+                3,
+                u64_t,
+                IrOp::Const {
+                    bits: 0x1112_1314_1516_1718,
+                },
+            ),
+            val(
+                4,
+                u64_t,
+                IrOp::ImageAtomic {
+                    op: AtomicOp::UMax,
+                    texture_binding: 0,
+                    dim: ImageDim::D2,
+                    coords: ValueId(1),
+                    sample: None,
+                    value: ValueId(2),
+                    predicate: None,
+                },
+            ),
+            val(
+                5,
+                u64_t,
+                IrOp::ImageAtomicCompareExchange {
+                    texture_binding: 0,
+                    dim: ImageDim::D2,
+                    coords: ValueId(1),
+                    sample: None,
+                    comparator: ValueId(3),
+                    value: ValueId(4),
+                    predicate: None,
+                },
+            ),
+            val(
+                6,
+                VEC4_F32,
+                IrOp::ImageLoad {
+                    texture_binding: 0,
+                    dim: ImageDim::D2,
+                    coords: ValueId(1),
+                    sample: None,
+                },
+            ),
+            void_op(IrOp::ImageStore {
+                texture_binding: 0,
+                dim: ImageDim::D2,
+                coords: ValueId(1),
+                sample: None,
+                value: ValueId(6),
+                predicate: None,
+            }),
+            void_op(IrOp::Return),
+        ],
+    );
+
+    let Ok(bin) = emit_via_registry(&atomic64_mod, &target_wave32_max()) else {
+        panic!("64-bit storage image atomic shader must emit when feature is enabled");
+    };
+    validate_spirv(&bin.words);
+    let spv = decode_spirv_module(&bin.words);
+    assert!(has_capability(&spv, Capability::Int64));
+    assert!(has_capability(&spv, Capability::Int64Atomics));
+    assert!(has_capability(&spv, Capability::Int64ImageEXT));
+    assert!(has_extension(&spv, "SPV_EXT_shader_image_int64"));
+    assert_eq!(storage_image_formats(&bin.words), vec![ImageFormat::R64ui]);
+    assert_eq!(
+        bin.image_component_types.get(&(3, 0)),
+        Some(&ImageComponentType::AtomicUint64)
+    );
+
+    let mut no_img64 = target_wave32_max();
+    no_img64
+        .features
+        .remove(LoweringFeatureFlags::SHADER_IMAGE_INT64_ATOMICS);
+    assert_eq!(
+        emit_via_registry(&atomic64_mod, &no_img64),
+        Err(ShaderError::EmissionFailed {
+            stage: ShaderStage::Compute,
+            reason: EmissionErrorKind::UnsupportedImageInt64Atomics,
+        })
     );
 }

@@ -322,6 +322,12 @@ fn enable_pipeline_and_utility_extensions(
             SupportedFeatureMask::DYNAMIC_RENDERING,
             ash::khr::dynamic_rendering_local_read::NAME,
         ),
+        (
+            DeviceExtensionSet::SHADER_IMAGE_ATOMIC_INT64,
+            SupportedFeatureMask::SHADER_IMAGE_INT64_ATOMICS,
+            SupportedFeatureMask::SHADER_INT64,
+            ash::ext::shader_image_atomic_int64::NAME,
+        ),
     ];
     for (ext_flag, feat_flag, prereqs, name) in single_ext_features {
         if dev_exts.contains(ext_flag) && sup.contains(feat_flag) && out.features.contains(prereqs)

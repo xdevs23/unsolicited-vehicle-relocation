@@ -70,6 +70,28 @@ fn require_sampler_ref(
     Ok(())
 }
 
+fn require_image_atomic_scalar(
+    defs: &BTreeMap<ValueId, DefSite>,
+    block: BlockId,
+    inst_index: usize,
+    val: ValueId,
+) -> Result<(), IrVerifyError> {
+    let Some(def) = defs.get(&val) else {
+        return Err(IrVerifyError::UndefinedValue { block, value: val });
+    };
+    if !matches!(
+        def.ty,
+        IrType::Scalar(ScalarType::U32 | ScalarType::I32 | ScalarType::U64 | ScalarType::I64)
+    ) {
+        return Err(IrVerifyError::InvalidScalarKind {
+            block,
+            inst_index,
+            actual: def.ty,
+        });
+    }
+    Ok(())
+}
+
 fn verify_image_rw_coords(
     defs: &BTreeMap<ValueId, DefSite>,
     block: BlockId,
@@ -204,6 +226,7 @@ pub(crate) fn verify_image_types(
             ..
         } => {
             verify_image_rw_coords(defs, block, idx, *dim, *coords, *sample)?;
+            require_image_atomic_scalar(defs, block, idx, *value)?;
             verify_atomic_operands(defs, block, idx, inst, *value, None, *predicate)
         }
         IrOp::ImageAtomicCompareExchange {
@@ -216,6 +239,7 @@ pub(crate) fn verify_image_types(
             ..
         } => {
             verify_image_rw_coords(defs, block, idx, *dim, *coords, *sample)?;
+            require_image_atomic_scalar(defs, block, idx, *value)?;
             verify_atomic_operands(
                 defs,
                 block,

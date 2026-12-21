@@ -13,7 +13,6 @@ pub(crate) use crate::policy_scan_broadcast::{
     CrossHalfUsage, NarrowBroadcastIdentity, SubgroupUsage, WaveWidthSensitivity,
 };
 use crate::policy_scan_broadcast::{collect_narrow_broadcast_identities, scan_subgroup_op};
-pub(crate) use crate::policy_scan_image::resolve_loaded_texture_binding;
 use crate::policy_scan_image::{ImageScanScratch, finalize_image_usage, scan_image_op};
 use crate::types::WAVE32_LANES;
 

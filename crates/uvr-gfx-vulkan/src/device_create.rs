@@ -68,6 +68,7 @@ struct ExtensionFeatureChain {
     robustness2: vk::PhysicalDeviceRobustness2FeaturesEXT<'static>,
     maintenance9: PhysicalDeviceMaintenance9FeaturesKHR,
     vertex_attr_robustness: PhysicalDeviceVertexAttributeRobustnessFeaturesEXT,
+    shader_image_atomic_int64: vk::PhysicalDeviceShaderImageAtomicInt64FeaturesEXT<'static>,
 }
 
 impl ExtensionFeatureChain {
@@ -118,6 +119,11 @@ impl ExtensionFeatureChain {
                 .vertex_attribute_robustness(
                     ef.contains(SupportedFeatureMask::VERTEX_ATTRIBUTE_ROBUSTNESS),
                 ),
+            shader_image_atomic_int64:
+                vk::PhysicalDeviceShaderImageAtomicInt64FeaturesEXT::default()
+                    .shader_image_int64_atomics(
+                        ef.contains(SupportedFeatureMask::SHADER_IMAGE_INT64_ATOMICS),
+                    ),
         }
     }
 
@@ -171,6 +177,9 @@ impl ExtensionFeatureChain {
         }
         if ef.contains(SupportedFeatureMask::VERTEX_ATTRIBUTE_ROBUSTNESS) {
             features2 = features2.push_next(&mut self.vertex_attr_robustness);
+        }
+        if ef.contains(SupportedFeatureMask::SHADER_IMAGE_INT64_ATOMICS) {
+            features2 = features2.push_next(&mut self.shader_image_atomic_int64);
         }
         features2
     }

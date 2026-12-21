@@ -125,6 +125,12 @@ impl LoweringPlan {
         self.active_features
             .contains(LoweringFeatureFlags::SHADER_RESOURCE_MIN_LOD)
     }
+
+    #[must_use]
+    pub const fn use_shader_image_int64_atomics(&self) -> bool {
+        self.active_features
+            .contains(LoweringFeatureFlags::SHADER_IMAGE_INT64_ATOMICS)
+    }
 }
 
 fn validate_required_target_features(
@@ -147,6 +153,16 @@ fn validate_required_target_features(
         return Err(ShaderError::EmissionFailed {
             stage,
             reason: EmissionErrorKind::UnsupportedPrecision,
+        });
+    }
+    if usage
+        .feature_needs
+        .contains(LoweringFeatureFlags::SHADER_IMAGE_INT64_ATOMICS)
+        && !target.supports_shader_image_int64_atomics()
+    {
+        return Err(ShaderError::EmissionFailed {
+            stage,
+            reason: EmissionErrorKind::UnsupportedImageInt64Atomics,
         });
     }
     if usage.feature_needs.contains(LoweringFeatureFlags::INT64) && !target.supports_int64() {

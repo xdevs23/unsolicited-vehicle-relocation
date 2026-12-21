@@ -187,7 +187,7 @@ pub fn lift_ds_atomic(
     true
 }
 
-const fn classify_mimg_atomic32(op: u8) -> Option<AtomicOp> {
+const fn classify_mimg_atomic(op: u8) -> Option<AtomicOp> {
     match op {
         0x0F => Some(AtomicOp::Exchange),
         0x11 => Some(AtomicOp::Add),
@@ -213,22 +213,28 @@ pub fn lift_mimg_atomic(
     dim: ImageDim,
     pc: usize,
 ) -> Result<(), ShaderError> {
-    let atomic_kind = if args.op == 0x10 {
-        if args.dmask != 0x3 {
-            return Err(ShaderError::UnsupportedInstruction {
-                opcode: u32::from(args.op),
-                offset: pc,
-            });
+    let (atomic_kind, is_64bit) = if args.op == 0x10 {
+        match args.dmask {
+            0x3 => (None, false),
+            0xF => (None, true),
+            _ => {
+                return Err(ShaderError::UnsupportedInstruction {
+                    opcode: u32::from(args.op),
+                    offset: pc,
+                });
+            }
         }
-        None
-    } else if let Some(op) = classify_mimg_atomic32(args.op) {
-        if args.dmask != 0x1 {
-            return Err(ShaderError::UnsupportedInstruction {
-                opcode: u32::from(args.op),
-                offset: pc,
-            });
+    } else if let Some(op) = classify_mimg_atomic(args.op) {
+        match args.dmask {
+            0x1 => (Some(op), false),
+            0x3 => (Some(op), true),
+            _ => {
+                return Err(ShaderError::UnsupportedInstruction {
+                    opcode: u32::from(args.op),
+                    offset: pc,
+                });
+            }
         }
-        Some(op)
     } else {
         return Err(ShaderError::UnsupportedInstruction {
             opcode: u32::from(args.op),
@@ -237,11 +243,28 @@ pub fn lift_mimg_atomic(
     };
     let predicate = ctx.active_lane_predicate(*cur_block);
     let (coords, sample) = build_coord_and_sample(ctx, *cur_block, args.vaddrs, dim);
-    let value = ctx.ssa.read_reg(RegKey::Vgpr(args.vdata), *cur_block);
-    let comparator = (args.op == 0x10).then(|| {
-        ctx.ssa
-            .read_reg(RegKey::Vgpr(args.vdata.wrapping_add(1)), *cur_block)
-    });
+    let (result_ty, value, comparator) = if is_64bit {
+        let value = ctx.read_pair_u64(
+            *cur_block,
+            RegKey::Vgpr(args.vdata),
+            RegKey::Vgpr(args.vdata.wrapping_add(1)),
+        );
+        let comparator = (args.op == 0x10).then(|| {
+            ctx.read_pair_u64(
+                *cur_block,
+                RegKey::Vgpr(args.vdata.wrapping_add(2)),
+                RegKey::Vgpr(args.vdata.wrapping_add(3)),
+            )
+        });
+        (IrType::Scalar(ScalarType::U64), value, comparator)
+    } else {
+        let value = ctx.ssa.read_reg(RegKey::Vgpr(args.vdata), *cur_block);
+        let comparator = (args.op == 0x10).then(|| {
+            ctx.ssa
+                .read_reg(RegKey::Vgpr(args.vdata.wrapping_add(1)), *cur_block)
+        });
+        (IrType::Scalar(ScalarType::U32), value, comparator)
+    };
     dispatch_bindings(
         ctx,
         cur_block,
@@ -251,7 +274,7 @@ pub fn lift_mimg_atomic(
             let old = match (atomic_kind, comparator) {
                 (None, Some(comp)) => ctx.ssa.emit(
                     *blk,
-                    IrType::Scalar(ScalarType::U32),
+                    result_ty,
                     IrOp::ImageAtomicCompareExchange {
                         texture_binding,
                         dim,
@@ -264,7 +287,7 @@ pub fn lift_mimg_atomic(
                 ),
                 (Some(op), _) => ctx.ssa.emit(
                     *blk,
-                    IrType::Scalar(ScalarType::U32),
+                    result_ty,
                     IrOp::ImageAtomic {
                         op,
                         texture_binding,

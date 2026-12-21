@@ -129,6 +129,7 @@ pub enum ImageComponentType {
     DepthCompare,
     Uint,
     AtomicUint,
+    AtomicUint64,
     Sint,
 }
 
@@ -143,6 +144,7 @@ impl ImageComponentType {
             (Self::AtomicUint, Self::AtomicUint | Self::Uint) | (Self::Uint, Self::AtomicUint) => {
                 Some(Self::AtomicUint)
             }
+            (Self::AtomicUint64, Self::AtomicUint64) => Some(Self::AtomicUint64),
             (Self::Sint, Self::Sint) => Some(Self::Sint),
             _ => None,
         }

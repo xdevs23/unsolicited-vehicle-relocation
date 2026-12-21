@@ -72,6 +72,7 @@ const fn image_component_tag(component: ImageComponentType) -> u8 {
         ImageComponentType::Sint => 3,
         ImageComponentType::DepthCompare => 4,
         ImageComponentType::AtomicUint => 5,
+        ImageComponentType::AtomicUint64 => 6,
     }
 }
 
@@ -82,6 +83,7 @@ const fn image_component_from_tag(tag: u8) -> Option<ImageComponentType> {
         3 => Some(ImageComponentType::Sint),
         4 => Some(ImageComponentType::DepthCompare),
         5 => Some(ImageComponentType::AtomicUint),
+        6 => Some(ImageComponentType::AtomicUint64),
         _ => None,
     }
 }

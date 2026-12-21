@@ -306,10 +306,11 @@ bitflags! {
         const DRAW_INDIRECT_COUNT = 1 << 44;
         const TASK_SHADERS = 1 << 45;
         const SHADER_RESOURCE_MIN_LOD = 1 << 46;
+        const SHADER_IMAGE_INT64_ATOMICS = 1 << 47;
     }
 }
 
-const GPU_FEATURE_LABELS: [(GpuFeatureFlags, &str); 47] = [
+const GPU_FEATURE_LABELS: [(GpuFeatureFlags, &str); 48] = [
     (GpuFeatureFlags::UNIFIED_MEMORY, "unified_memory"),
     (GpuFeatureFlags::DESCRIPTOR_INDEXING, "descriptor_indexing"),
     (GpuFeatureFlags::MESH_SHADERS, "mesh_shaders"),
@@ -404,6 +405,10 @@ const GPU_FEATURE_LABELS: [(GpuFeatureFlags, &str); 47] = [
     (
         GpuFeatureFlags::SHADER_RESOURCE_MIN_LOD,
         "shader_resource_min_lod",
+    ),
+    (
+        GpuFeatureFlags::SHADER_IMAGE_INT64_ATOMICS,
+        "shader_image_int64_atomics",
     ),
 ];
 

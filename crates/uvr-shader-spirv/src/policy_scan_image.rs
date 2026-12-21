@@ -3,14 +3,17 @@
 use std::collections::BTreeMap;
 
 use uvr_shader_core::{
-    BlockId, EmissionErrorKind, ImageDim, ImageOffset, IndexUniformity, IrErrorKind, IrModule,
-    IrOp, IrType, LoweringFeatureFlags, ResourceBinding, ResourceKind, SamplerRef, ScalarType,
-    ShaderError, ShaderStage, ValueId,
+    BlockId, EmissionErrorKind, ImageDim, IrErrorKind, IrModule, IrOp, IrType,
+    LoweringFeatureFlags, ResourceBinding, ResourceKind, ScalarType, ShaderError, ShaderStage,
+    ValueId,
 };
 
-use crate::policy_scan::{ModuleUsage, SamplerHeapUsage, ScanCtx, TextureUsage, require_val_type};
+use crate::policy_scan::{ModuleUsage, ScanCtx, TextureUsage, require_val_type};
+use crate::policy_scan_image_ops::{
+    scan_image_query_lod, scan_sample_or_gather, scan_storage_image_op,
+};
 
-const fn coord_lanes_from_type(ty: IrType) -> Option<u8> {
+pub(crate) const fn coord_lanes_from_type(ty: IrType) -> Option<u8> {
     match ty {
         IrType::Scalar(_) => Some(1),
         IrType::Vector { lanes, .. } => Some(lanes),
@@ -18,7 +21,7 @@ const fn coord_lanes_from_type(ty: IrType) -> Option<u8> {
     }
 }
 
-const fn is_int32_scalar(ty: IrType) -> bool {
+pub(crate) const fn is_int32_scalar(ty: IrType) -> bool {
     matches!(ty, IrType::Scalar(ScalarType::I32 | ScalarType::U32))
 }
 
@@ -47,19 +50,19 @@ pub(crate) const fn sampled_scalar_from_type(
 }
 
 #[derive(Clone, Copy)]
-enum SampleCheck {
+pub(crate) enum SampleCheck {
     None,
     MatchDim(Option<ValueId>),
 }
 
-fn mismatch(block: BlockId) -> ShaderError {
+pub(crate) fn mismatch(block: BlockId) -> ShaderError {
     ShaderError::InvalidIr {
         block,
         reason: IrErrorKind::TypeMismatch,
     }
 }
 
-fn validate_coord_and_sample(
+pub(crate) fn validate_coord_and_sample(
     ctx: &ScanCtx<'_>,
     dim: ImageDim,
     coords: ValueId,
@@ -83,7 +86,7 @@ fn validate_coord_and_sample(
     Ok(())
 }
 
-fn record_texture_usage(
+pub(crate) fn record_texture_usage(
     ctx: &ScanCtx<'_>,
     map: &mut BTreeMap<u32, TextureUsage>,
     texture_binding: u32,
@@ -98,8 +101,11 @@ fn record_texture_usage(
         }
         existing.uses_dref |= entry.uses_dref;
         if entry.is_atomic {
+            if existing.is_atomic && existing.sampled_scalar != entry.sampled_scalar {
+                return Err(mismatch(ctx.block_id));
+            }
             existing.is_atomic = true;
-            existing.sampled_scalar = ScalarType::U32;
+            existing.sampled_scalar = entry.sampled_scalar;
         }
     } else {
         map.extend([(texture_binding, entry)]);
@@ -107,67 +113,76 @@ fn record_texture_usage(
     Ok(())
 }
 
-fn scan_storage_image_op(
-    ctx: &ScanCtx<'_>,
+pub(crate) fn resolve_loaded_texture_binding(
+    bindings: &[ResourceBinding],
+    binding_idx: u32,
+) -> Option<ResourceBinding> {
+    bindings
+        .iter()
+        .copied()
+        .find(|b| b.binding == binding_idx && b.kind == ResourceKind::SampledTexture)
+        .or_else(|| {
+            bindings
+                .iter()
+                .copied()
+                .find(|b| b.binding == binding_idx && b.kind == ResourceKind::StorageTexture)
+        })
+}
+
+enum DeclaredTextureMatch {
+    NoneDeclared,
+    Unique,
+    Mismatch,
+    Ambiguous,
+}
+
+fn match_declared_texture_dim(
+    usage: &ModuleUsage,
+    binding_idx: u32,
+    dim: ImageDim,
+) -> DeclaredTextureMatch {
+    let sampled = usage.sampled_textures.get(&binding_idx);
+    let storage = usage.storage_textures.get(&binding_idx);
+    if sampled.is_none() && storage.is_none() {
+        return DeclaredTextureMatch::NoneDeclared;
+    }
+    match (
+        sampled.is_some_and(|t| t.dim == dim),
+        storage.is_some_and(|t| t.dim == dim),
+    ) {
+        (true, true) => DeclaredTextureMatch::Ambiguous,
+        (true, false) | (false, true) => DeclaredTextureMatch::Unique,
+        (false, false) => DeclaredTextureMatch::Mismatch,
+    }
+}
+
+fn record_fallback_loaded_texture(
     usage: &mut ModuleUsage,
-    op: &IrOp,
-) -> Result<bool, ShaderError> {
-    match *op {
-        IrOp::ImageStore {
-            texture_binding,
-            dim,
-            coords,
-            sample,
-            value,
-            ..
-        } => {
-            let val_ty = require_val_type(ctx.val_types, ctx.block_id, value)?;
-            let sampled_scalar = sampled_scalar_from_type(ctx.stage, val_ty)?;
-            record_texture_usage(
-                ctx,
-                &mut usage.storage_textures,
-                texture_binding,
-                coords,
-                SampleCheck::MatchDim(sample),
-                TextureUsage {
-                    dim,
-                    sampled_scalar,
-                    uses_dref: false,
-                    is_atomic: false,
-                },
-            )?;
-            Ok(true)
+    binding_idx: u32,
+    block: BlockId,
+    loaded_tex: TextureUsage,
+) -> Result<(), ShaderError> {
+    match match_declared_texture_dim(usage, binding_idx, loaded_tex.dim) {
+        DeclaredTextureMatch::Unique => Ok(()),
+        DeclaredTextureMatch::Mismatch | DeclaredTextureMatch::Ambiguous => {
+            Err(ShaderError::InvalidIr {
+                block,
+                reason: IrErrorKind::TypeMismatch,
+            })
         }
-        IrOp::ImageAtomic {
-            texture_binding,
-            dim,
-            coords,
-            sample,
-            ..
+        DeclaredTextureMatch::NoneDeclared => {
+            if let Some(existing) = usage.loaded_textures.get(&binding_idx) {
+                if existing.dim != loaded_tex.dim {
+                    return Err(ShaderError::InvalidIr {
+                        block,
+                        reason: IrErrorKind::TypeMismatch,
+                    });
+                }
+            } else {
+                usage.loaded_textures.extend([(binding_idx, loaded_tex)]);
+            }
+            Ok(())
         }
-        | IrOp::ImageAtomicCompareExchange {
-            texture_binding,
-            dim,
-            coords,
-            sample,
-            ..
-        } => {
-            record_texture_usage(
-                ctx,
-                &mut usage.storage_textures,
-                texture_binding,
-                coords,
-                SampleCheck::MatchDim(sample),
-                TextureUsage {
-                    dim,
-                    sampled_scalar: ScalarType::U32,
-                    uses_dref: false,
-                    is_atomic: true,
-                },
-            )?;
-            Ok(true)
-        }
-        _ => Ok(false),
     }
 }
 
@@ -183,136 +198,6 @@ impl ImageScanScratch {
             queried_textures: BTreeMap::new(),
         }
     }
-}
-
-fn scan_sampler_ref(
-    ctx: &ScanCtx<'_>,
-    usage: &mut ModuleUsage,
-    sampler: SamplerRef,
-) -> Result<(), ShaderError> {
-    match sampler {
-        SamplerRef::Binding(slot) => {
-            usage.samplers.extend([slot]);
-        }
-        SamplerRef::Heap { index, uniformity } => {
-            let idx_ty = require_val_type(ctx.val_types, ctx.block_id, index)?;
-            if !is_int32_scalar(idx_ty) {
-                return Err(mismatch(ctx.block_id));
-            }
-            usage
-                .feature_needs
-                .insert(LoweringFeatureFlags::SAMPLER_HEAP_INDEXING);
-            if uniformity == IndexUniformity::NonUniform {
-                usage.sampler_heap = SamplerHeapUsage::NonUniform;
-            } else if usage.sampler_heap == SamplerHeapUsage::Unused {
-                usage.sampler_heap = SamplerHeapUsage::DrawUniform;
-            }
-        }
-    }
-    Ok(())
-}
-
-fn scan_image_query_lod(
-    ctx: &ScanCtx<'_>,
-    usage: &mut ModuleUsage,
-    texture_binding: u32,
-    sampler: SamplerRef,
-    dim: ImageDim,
-    coords: ValueId,
-) -> Result<bool, ShaderError> {
-    if ctx.stage != ShaderStage::Fragment || dim.is_msaa() {
-        return Err(ShaderError::EmissionFailed {
-            stage: ctx.stage,
-            reason: EmissionErrorKind::UnsupportedOperation,
-        });
-    }
-    let coord_ty = require_val_type(ctx.val_types, ctx.block_id, coords)?;
-    if coord_lanes_from_type(coord_ty) != Some(dim.grad_lanes()) {
-        return Err(mismatch(ctx.block_id));
-    }
-    if let Some(existing) = usage.sampled_textures.get(&texture_binding) {
-        if existing.dim != dim {
-            return Err(mismatch(ctx.block_id));
-        }
-    } else {
-        usage.sampled_textures.extend([(
-            texture_binding,
-            TextureUsage {
-                dim,
-                sampled_scalar: ScalarType::F32,
-                uses_dref: false,
-                is_atomic: false,
-            },
-        )]);
-    }
-    usage.image_caps.image_query = true;
-    scan_sampler_ref(ctx, usage, sampler)?;
-    Ok(true)
-}
-
-fn scan_sample_or_gather(
-    ctx: &ScanCtx<'_>,
-    usage: &mut ModuleUsage,
-    op: &IrOp,
-    result_type: IrType,
-) -> Result<bool, ShaderError> {
-    let &(IrOp::ImageSample {
-        texture_binding,
-        sampler,
-        dim,
-        coords,
-        dref,
-        ..
-    }
-    | IrOp::ImageGather {
-        texture_binding,
-        sampler,
-        dim,
-        coords,
-        dref,
-        ..
-    }) = op
-    else {
-        return Ok(false);
-    };
-    let sampled_scalar = sampled_scalar_from_type(ctx.stage, result_type)?;
-    record_texture_usage(
-        ctx,
-        &mut usage.sampled_textures,
-        texture_binding,
-        coords,
-        SampleCheck::None,
-        TextureUsage {
-            dim,
-            sampled_scalar,
-            uses_dref: dref.is_some(),
-            is_atomic: false,
-        },
-    )?;
-    if let IrOp::ImageSample {
-        min_lod: Some(min_lod_id),
-        ..
-    } = *op
-    {
-        if require_val_type(ctx.val_types, ctx.block_id, min_lod_id)?
-            != IrType::Scalar(ScalarType::F32)
-        {
-            return Err(mismatch(ctx.block_id));
-        }
-        usage
-            .feature_needs
-            .insert(LoweringFeatureFlags::SHADER_RESOURCE_MIN_LOD);
-    } else if matches!(
-        op,
-        IrOp::ImageGather {
-            offset: ImageOffset::Dynamic(_),
-            ..
-        }
-    ) {
-        usage.image_caps.dynamic_gather_offset = true;
-    }
-    scan_sampler_ref(ctx, usage, sampler)?;
-    Ok(true)
 }
 
 pub(crate) fn scan_image_op(
@@ -374,71 +259,6 @@ pub(crate) fn scan_image_op(
     }
 }
 
-pub(crate) fn resolve_loaded_texture_binding(
-    bindings: &[ResourceBinding],
-    binding_idx: u32,
-) -> Option<ResourceBinding> {
-    bindings
-        .iter()
-        .copied()
-        .find(|b| b.binding == binding_idx && b.kind == ResourceKind::SampledTexture)
-        .or_else(|| {
-            bindings
-                .iter()
-                .copied()
-                .find(|b| b.binding == binding_idx && b.kind == ResourceKind::StorageTexture)
-        })
-}
-
-enum DeclaredTextureMatch {
-    NoneDeclared,
-    Unique,
-    Mismatch,
-    Ambiguous,
-}
-
-fn match_declared_texture_dim(
-    usage: &ModuleUsage,
-    binding_idx: u32,
-    dim: ImageDim,
-) -> DeclaredTextureMatch {
-    let sampled = usage.sampled_textures.get(&binding_idx);
-    let storage = usage.storage_textures.get(&binding_idx);
-    if sampled.is_none() && storage.is_none() {
-        return DeclaredTextureMatch::NoneDeclared;
-    }
-    match (
-        sampled.is_some_and(|t| t.dim == dim),
-        storage.is_some_and(|t| t.dim == dim),
-    ) {
-        (true, true) => DeclaredTextureMatch::Ambiguous,
-        (true, false) | (false, true) => DeclaredTextureMatch::Unique,
-        (false, false) => DeclaredTextureMatch::Mismatch,
-    }
-}
-
-fn record_fallback_loaded_texture(
-    usage: &mut ModuleUsage,
-    binding_idx: u32,
-    block: BlockId,
-    loaded_tex: TextureUsage,
-) -> Result<(), ShaderError> {
-    match match_declared_texture_dim(usage, binding_idx, loaded_tex.dim) {
-        DeclaredTextureMatch::Unique => Ok(()),
-        DeclaredTextureMatch::Mismatch | DeclaredTextureMatch::Ambiguous => Err(mismatch(block)),
-        DeclaredTextureMatch::NoneDeclared => {
-            if let Some(existing) = usage.loaded_textures.get(&binding_idx) {
-                if existing.dim != loaded_tex.dim {
-                    return Err(mismatch(block));
-                }
-            } else {
-                usage.loaded_textures.extend([(binding_idx, loaded_tex)]);
-            }
-            Ok(())
-        }
-    }
-}
-
 pub(crate) fn finalize_image_usage(
     module: &IrModule,
     usage: &mut ModuleUsage,
@@ -486,6 +306,14 @@ pub(crate) fn finalize_image_usage(
         usage
             .feature_needs
             .insert(LoweringFeatureFlags::STORAGE_IMAGE_MULTISAMPLE);
+    }
+    if usage
+        .storage_textures
+        .values()
+        .any(|tex| tex.is_atomic && tex.sampled_scalar == ScalarType::U64)
+    {
+        usage.feature_needs |=
+            LoweringFeatureFlags::SHADER_IMAGE_INT64_ATOMICS | LoweringFeatureFlags::INT64;
     }
     Ok(())
 }

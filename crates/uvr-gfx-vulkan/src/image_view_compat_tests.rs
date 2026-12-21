@@ -86,6 +86,21 @@ fn classifies_color_depth_and_stencil_component_types() {
         color,
         Some(ImageComponentType::AtomicUint),
     ));
+    assert!(matches_expected_component(
+        vk::Format::R64_UINT,
+        color,
+        Some(ImageComponentType::AtomicUint64),
+    ));
+    assert!(!matches_expected_component(
+        vk::Format::R32G32_UINT,
+        color,
+        Some(ImageComponentType::AtomicUint64),
+    ));
+    assert!(!matches_expected_component(
+        vk::Format::R32_UINT,
+        color,
+        Some(ImageComponentType::AtomicUint64),
+    ));
 }
 
 #[test]

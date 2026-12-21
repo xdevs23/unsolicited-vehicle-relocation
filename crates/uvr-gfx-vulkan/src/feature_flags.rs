@@ -188,6 +188,10 @@ const ENABLED_FEATURE_PAIRS: &[(SupportedFeatureMask, GpuFeatureFlags)] = &[
         SupportedFeatureMask::SHADER_RESOURCE_MIN_LOD,
         GpuFeatureFlags::SHADER_RESOURCE_MIN_LOD,
     ),
+    (
+        SupportedFeatureMask::SHADER_IMAGE_INT64_ATOMICS,
+        GpuFeatureFlags::SHADER_IMAGE_INT64_ATOMICS,
+    ),
 ];
 
 fn map_enabled_feature_flags(enabled: SupportedFeatureMask) -> GpuFeatureFlags {
@@ -283,3 +287,8 @@ pub fn assemble_feature_flags(
 
     flags
 }
+
+#[cfg(test)]
+#[forbid(unsafe_code)]
+#[path = "feature_flags_tests.rs"]
+mod tests;

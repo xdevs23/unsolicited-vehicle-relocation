@@ -136,12 +136,69 @@ impl Emitter<'_> {
         }
     }
 
+    fn unpack_u64_texel_to_uvec4(&mut self, raw_u64vec4: Word) -> Result<Word, ShaderError> {
+        let u64_ty = self.types.scalar_ty(&mut self.builder, ScalarType::U64);
+        let u32_ty = self.types.scalar_ty(&mut self.builder, ScalarType::U32);
+        let uvec4_ty = self
+            .types
+            .vector_ty(&mut self.builder, 4, ScalarType::U32)?;
+        let texel64 = self
+            .builder
+            .composite_extract(u64_ty, None, raw_u64vec4, [0])
+            .map_err(|_| self.err(EmissionErrorKind::BuilderFailed))?;
+        let lo32 = self
+            .builder
+            .u_convert(u32_ty, None, texel64)
+            .map_err(|_| self.err(EmissionErrorKind::BuilderFailed))?;
+        let sh32 = self.types.const_u64(&mut self.builder, 32);
+        let hi64 = self
+            .builder
+            .shift_right_logical(u64_ty, None, texel64, sh32)
+            .map_err(|_| self.err(EmissionErrorKind::BuilderFailed))?;
+        let hi32 = self
+            .builder
+            .u_convert(u32_ty, None, hi64)
+            .map_err(|_| self.err(EmissionErrorKind::BuilderFailed))?;
+        let zero32 = self.types.const_u32(&mut self.builder, 0);
+        self.builder
+            .composite_construct(uvec4_ty, None, [lo32, hi32, zero32, zero32])
+            .map_err(|_| self.err(EmissionErrorKind::BuilderFailed))
+    }
+
     fn adapt_storage_image_read(
         &mut self,
         sampled_scalar: ScalarType,
         result_type: IrType,
         raw: Word,
     ) -> Result<Word, ShaderError> {
+        if sampled_scalar == ScalarType::U64 {
+            if matches!(
+                result_type,
+                IrType::Scalar(ScalarType::U64 | ScalarType::I64)
+            ) {
+                let u64_ty = self.types.scalar_ty(&mut self.builder, ScalarType::U64);
+                let texel64 = self
+                    .builder
+                    .composite_extract(u64_ty, None, raw, [0])
+                    .map_err(|_| self.err(EmissionErrorKind::BuilderFailed))?;
+                return self.bitcast_atomic_lane(
+                    IrType::Scalar(ScalarType::U64),
+                    result_type,
+                    texel64,
+                );
+            }
+            let target_scalar = sampled_scalar_from_type(self.stage, result_type)?;
+            let uvec4 = self.unpack_u64_texel_to_uvec4(raw)?;
+            let word = if target_scalar == ScalarType::U32 {
+                uvec4
+            } else {
+                let dst_vec4_ty = self.types.vector_ty(&mut self.builder, 4, target_scalar)?;
+                self.builder
+                    .bitcast(dst_vec4_ty, None, uvec4)
+                    .map_err(|_| self.err(EmissionErrorKind::BuilderFailed))?
+            };
+            return self.adapt_image_result(target_scalar, result_type, word);
+        }
         let target_scalar = sampled_scalar_from_type(self.stage, result_type)?;
         let word = if target_scalar == sampled_scalar {
             raw
@@ -154,12 +211,81 @@ impl Emitter<'_> {
         self.adapt_image_result(target_scalar, result_type, word)
     }
 
+    fn pack_to_u64_texel(&mut self, val_ty: IrType, word: Word) -> Result<Word, ShaderError> {
+        let u64_ty = self.types.scalar_ty(&mut self.builder, ScalarType::U64);
+        let u64vec4_ty = self
+            .types
+            .vector_ty(&mut self.builder, 4, ScalarType::U64)?;
+        let zero64 = self.types.const_u64(&mut self.builder, 0);
+        let texel64 = if matches!(val_ty, IrType::Scalar(ScalarType::U64 | ScalarType::I64)) {
+            self.bitcast_atomic_lane(val_ty, IrType::Scalar(ScalarType::U64), word)?
+        } else {
+            let u32_ty = self.types.scalar_ty(&mut self.builder, ScalarType::U32);
+            let mid_scalar = sampled_scalar_from_type(self.stage, val_ty)?;
+            let with_scalar = |scalar: ScalarType| match val_ty {
+                IrType::Scalar(_) => IrType::Scalar(scalar),
+                IrType::Vector { lanes, .. } => IrType::Vector { lanes, scalar },
+                IrType::Void => IrType::Void,
+            };
+            let widened = self.emit_convert_word(val_ty, with_scalar(mid_scalar), word)?;
+            let as_u32 = if mid_scalar == ScalarType::U32 {
+                widened
+            } else {
+                let dst_ty = self
+                    .types
+                    .ir_type(&mut self.builder, with_scalar(ScalarType::U32))?;
+                self.builder
+                    .bitcast(dst_ty, None, widened)
+                    .map_err(|_| self.err(EmissionErrorKind::BuilderFailed))?
+            };
+            match val_ty {
+                IrType::Scalar(_) => self
+                    .builder
+                    .u_convert(u64_ty, None, as_u32)
+                    .map_err(|_| self.err(EmissionErrorKind::BuilderFailed))?,
+                IrType::Vector { lanes, .. } if lanes >= 2 => {
+                    let lo32 = self
+                        .builder
+                        .composite_extract(u32_ty, None, as_u32, [0])
+                        .map_err(|_| self.err(EmissionErrorKind::BuilderFailed))?;
+                    let hi32 = self
+                        .builder
+                        .composite_extract(u32_ty, None, as_u32, [1])
+                        .map_err(|_| self.err(EmissionErrorKind::BuilderFailed))?;
+                    let lo64 = self
+                        .builder
+                        .u_convert(u64_ty, None, lo32)
+                        .map_err(|_| self.err(EmissionErrorKind::BuilderFailed))?;
+                    let hi64 = self
+                        .builder
+                        .u_convert(u64_ty, None, hi32)
+                        .map_err(|_| self.err(EmissionErrorKind::BuilderFailed))?;
+                    let sh32 = self.types.const_u64(&mut self.builder, 32);
+                    let hi_shifted = self
+                        .builder
+                        .shift_left_logical(u64_ty, None, hi64, sh32)
+                        .map_err(|_| self.err(EmissionErrorKind::BuilderFailed))?;
+                    self.builder
+                        .bitwise_or(u64_ty, None, lo64, hi_shifted)
+                        .map_err(|_| self.err(EmissionErrorKind::BuilderFailed))?
+                }
+                _ => return Err(self.err(EmissionErrorKind::UnsupportedOperation)),
+            }
+        };
+        self.builder
+            .composite_construct(u64vec4_ty, None, [texel64, zero64, zero64, zero64])
+            .map_err(|_| self.err(EmissionErrorKind::BuilderFailed))
+    }
+
     fn adapt_image_store_texel(
         &mut self,
         val_ty: IrType,
         target_scalar: ScalarType,
         word: Word,
     ) -> Result<Word, ShaderError> {
+        if target_scalar == ScalarType::U64 {
+            return self.pack_to_u64_texel(val_ty, word);
+        }
         let mid_scalar = sampled_scalar_from_type(self.stage, val_ty)?;
         let with_scalar = |scalar: ScalarType| match val_ty {
             IrType::Scalar(_) => IrType::Scalar(scalar),

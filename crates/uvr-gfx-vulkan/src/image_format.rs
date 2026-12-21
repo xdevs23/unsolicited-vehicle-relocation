@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: MIT
 
 use ash::vk;
-use uvr_gfx_core::{GfxError, ImageDesc, ImageDimension, ImageUsageFlags, PixelFormat};
+use uvr_gfx_core::{
+    GfxError, GpuFeatureFlags, ImageDesc, ImageDimension, ImageUsageFlags, PixelFormat,
+};
 
 use crate::allocator::AllocatorContext;
 use crate::error::VulkanError;
@@ -15,9 +17,17 @@ pub(crate) fn resolve_mutable_view_policy(
     primary: vk::Format,
     usage: vk::ImageUsageFlags,
 ) -> (Option<vk::Format>, MutableViewPolicy) {
-    select_mutable_view_policy(requested, primary, usage, |fmt| {
-        query_optimal_features(ctx, fmt)
-    })
+    let shader_image_int64_atomics = ctx
+        .capabilities
+        .features
+        .contains(GpuFeatureFlags::SHADER_IMAGE_INT64_ATOMICS);
+    select_mutable_view_policy(
+        requested,
+        primary,
+        usage,
+        shader_image_int64_atomics,
+        |fmt| query_optimal_features(ctx, fmt),
+    )
 }
 
 #[must_use]
@@ -72,7 +82,8 @@ pub(crate) const fn vk_format_copy_block_layout(
         | vk::Format::R16G16B16A16_SINT
         | vk::Format::R32G32_SFLOAT
         | vk::Format::R32G32_UINT
-        | vk::Format::R32G32_SINT => Some((8, 1, 1)),
+        | vk::Format::R32G32_SINT
+        | vk::Format::R64_UINT => Some((8, 1, 1)),
         vk::Format::A2B10G10R10_UNORM_PACK32
         | vk::Format::A2B10G10R10_UINT_PACK32
         | vk::Format::B10G11R11_UFLOAT_PACK32

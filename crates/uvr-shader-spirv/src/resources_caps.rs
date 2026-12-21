@@ -29,7 +29,10 @@ fn emit_image_capabilities(builder: &mut Builder, module: &IrModule, plan: &Lowe
         {
             continue;
         }
-        match crate::policy_scan::resolve_loaded_texture_binding(&module.bindings, binding_idx) {
+        match crate::policy_scan_image::resolve_loaded_texture_binding(
+            &module.bindings,
+            binding_idx,
+        ) {
             Some(b) if b.kind == ResourceKind::SampledTexture => {
                 need_sampled_1d |= tex.dim.is_1d();
             }
@@ -64,6 +67,11 @@ fn emit_image_capabilities(builder: &mut Builder, module: &IrModule, plan: &Lowe
     if plan.use_formatless_storage_image() {
         builder.capability(Capability::StorageImageReadWithoutFormat);
         builder.capability(Capability::StorageImageWriteWithoutFormat);
+    }
+    if plan.use_shader_image_int64_atomics() {
+        builder.extension("SPV_EXT_shader_image_int64");
+        builder.capability(Capability::Int64Atomics);
+        builder.capability(Capability::Int64ImageEXT);
     }
     if plan.usage.sampler_heap.is_used() || module.bindings.iter().any(|b| b.kind.is_sampler_heap())
     {
@@ -107,7 +115,7 @@ pub fn emit_capabilities_and_extensions(
     if plan.native_f64() {
         builder.capability(Capability::Float64);
     }
-    if plan.native_i64() || plan.usage.uses_global_memory {
+    if plan.native_i64() || plan.usage.uses_global_memory || plan.use_shader_image_int64_atomics() {
         builder.capability(Capability::Int64);
     }
     if plan.usage.uses_global_memory {
