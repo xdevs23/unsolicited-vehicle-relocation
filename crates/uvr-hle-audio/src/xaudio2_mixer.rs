@@ -1,8 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, Weak};
-use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use uvr_audio_codec::{downmix_frame_to_stereo, ratio_to_q32_clamped};
@@ -12,10 +9,9 @@ pub(crate) use crate::xaudio2_buffer::QueuedAudioBuffer;
 use crate::xaudio2_buffer::drop_finished_front;
 use crate::xaudio2_graph::MAX_QUANTUM_FRAMES;
 use crate::xaudio2_routing::pump_engine_routed_voices;
-use crate::xaudio2_state::{SourceVoiceState, XAudio2Inner, XAudio2Tables};
+use crate::xaudio2_state::{SourceVoiceState, XAudio2Tables};
 use crate::xaudio2_voices::VoiceKind;
 
-const MIXER_QUANTUM: Duration = Duration::from_millis(10);
 const Q32_ONE: u64 = 1u64 << 32;
 const Q32_FRAC_MASK: u64 = 0xFFFF_FFFF;
 const Q32_MIN_FREQ_RATIO: u64 = Q32_ONE / 1024;
@@ -398,91 +394,6 @@ pub(crate) fn pump_affected_voices(
                 }
             }
             pump_engine_routed_voices(tables, engine_handle, now, out, None);
-        }
-    }
-}
-
-pub(crate) struct MixerThread {
-    stop: Arc<AtomicBool>,
-    wake: Arc<(Mutex<bool>, Condvar)>,
-    handle: Option<JoinHandle<()>>,
-}
-
-impl MixerThread {
-    pub(crate) fn spawn(inner: Weak<XAudio2Inner>) -> Option<Self> {
-        let stop = Arc::new(AtomicBool::new(false));
-        let wake = Arc::new((Mutex::new(false), Condvar::new()));
-        let thread_stop = Arc::clone(&stop);
-        let thread_wake = Arc::clone(&wake);
-        let handle = thread::Builder::new()
-            .name(String::from("uvr-xaudio2-mix"))
-            .spawn(move || run_mixer_loop(&inner, &thread_stop, &thread_wake))
-            .ok()?;
-        Some(Self {
-            stop,
-            wake,
-            handle: Some(handle),
-        })
-    }
-
-    pub(crate) fn notify(&self) {
-        if let Ok(mut pending) = self.wake.0.lock() {
-            *pending = true;
-            self.wake.1.notify_one();
-        }
-    }
-
-    pub(crate) fn stop_and_join(&mut self) {
-        self.stop.store(true, Ordering::Release);
-        if let Ok(mut pending) = self.wake.0.lock() {
-            *pending = true;
-            self.wake.1.notify_all();
-        }
-        if let Some(join) = self.handle.take()
-            && join.join().is_err()
-        {
-            eprintln!("uvr-hle-audio: xaudio2 mixer thread panicked");
-        }
-    }
-}
-
-impl Drop for MixerThread {
-    fn drop(&mut self) {
-        self.stop_and_join();
-    }
-}
-
-fn run_mixer_loop(
-    weak_inner: &Weak<XAudio2Inner>,
-    stop: &AtomicBool,
-    wake: &(Mutex<bool>, Condvar),
-) {
-    while !stop.load(Ordering::Acquire) {
-        let Some(inner) = weak_inner.upgrade() else {
-            break;
-        };
-        let has_active = inner.pump_active_voices(Instant::now());
-        drop(inner);
-        let Ok(mut pending) = wake.0.lock() else {
-            break;
-        };
-        if stop.load(Ordering::Acquire) {
-            break;
-        }
-        if *pending {
-            *pending = false;
-            continue;
-        }
-        if has_active {
-            match wake.1.wait_timeout(pending, MIXER_QUANTUM) {
-                Ok((mut guard, _)) => *guard = false,
-                Err(_) => break,
-            }
-        } else {
-            match wake.1.wait(pending) {
-                Ok(mut guard) => *guard = false,
-                Err(_) => break,
-            }
         }
     }
 }

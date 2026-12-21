@@ -1,10 +1,14 @@
 // SPDX-License-Identifier: MIT
 
 mod acphal;
+#[forbid(unsafe_code)]
+mod acphal_actor;
 mod apu_mmap;
 mod chad;
 #[forbid(unsafe_code)]
 mod error;
+#[forbid(unsafe_code)]
+mod reactor_wake;
 mod shape;
 mod shape_cmd;
 mod shape_xma;
@@ -13,6 +17,9 @@ mod shape_xma_ctx;
 mod sink;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+#[forbid(unsafe_code)]
+mod tests_actor_lifecycle;
 #[cfg(test)]
 mod tests_audio_pipeline;
 #[cfg(test)]
@@ -53,8 +60,16 @@ mod tests_xaudio2_submix_edges;
 mod tests_xaudio2_submix_filters;
 mod wasapi;
 mod wasapi_abi;
+#[forbid(unsafe_code)]
+mod wasapi_actor;
+#[forbid(unsafe_code)]
+mod wasapi_actor_client;
+#[forbid(unsafe_code)]
+mod wasapi_actor_spatial;
 mod wasapi_client;
 mod wasapi_client_state;
+#[forbid(unsafe_code)]
+mod wasapi_cmd;
 mod wasapi_constants;
 mod wasapi_device;
 mod wasapi_endpoint;
@@ -70,10 +85,20 @@ mod wasapi_spatial_stream;
 mod xapu;
 #[forbid(unsafe_code)]
 mod xapu_abi;
+#[forbid(unsafe_code)]
+mod xapu_actor;
 mod xapu_exec;
 mod xaudio2;
 #[forbid(unsafe_code)]
 mod xaudio2_abi;
+#[forbid(unsafe_code)]
+mod xaudio2_actor;
+#[forbid(unsafe_code)]
+mod xaudio2_actor_ops;
+#[forbid(unsafe_code)]
+mod xaudio2_actor_routing;
+#[forbid(unsafe_code)]
+mod xaudio2_actor_source;
 #[forbid(unsafe_code)]
 mod xaudio2_buffer;
 #[forbid(unsafe_code)]
@@ -82,6 +107,8 @@ mod xaudio2_filter;
 mod xaudio2_graph;
 #[forbid(unsafe_code)]
 mod xaudio2_mixer;
+#[forbid(unsafe_code)]
+mod xaudio2_mixer_reactor;
 mod xaudio2_perf;
 #[forbid(unsafe_code)]
 mod xaudio2_routing;

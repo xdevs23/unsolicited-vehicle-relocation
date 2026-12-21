@@ -9,6 +9,7 @@ use uvr_runtime_core::{ApiModule, ApiStatus, AudioBackend, ComDispatcher, Symbol
 use crate::error::{HRESULT_E_INVALIDARG, HRESULT_S_OK, XAUDIO2_E_INVALID_CALL};
 use crate::sink::SilentAudioSink;
 use crate::tests::ptr_u64;
+use crate::tests_audio_pipeline::{read_source_state_at, start_source_at};
 use crate::xaudio2::XAudio2Module;
 use crate::xaudio2_abi::{
     Guid, IID_IXAUDIO2, KSDATAFORMAT_SUBTYPE_PCM, WAVE_FORMAT_ADPCM, WAVE_FORMAT_EXTENSIBLE,
@@ -422,31 +423,35 @@ fn xaudio2_source_voice_clock_and_unaligned_state_roundtrip() {
         (1, 0, 0xABCD)
     );
 
+    let base = Instant::now();
+    start_source_at(&xaudio2, src, base);
+    let mid_state = read_source_state_at(&xaudio2, src, base + Duration::from_millis(10));
     assert_eq!(
-        xaudio2.invoke_com(src_id, src, 19, &[0, 0]).return_value,
-        HRESULT_S_OK
+        (mid_state.samples_played, mid_state.buffers_queued),
+        (480, 1)
     );
-    {
-        let mut tables = match xaudio2.inner.lock_tables() {
-            Ok(guard) => guard,
-            Err(err) => panic!("lock failed: {err}"),
-        };
-        let Some(voice) = tables.source_voices.get_mut(&src) else {
-            panic!("source voice missing");
-        };
-        let base = Instant::now();
-        voice.started_at = Some(base);
-        voice.advance_clock(base + Duration::from_millis(10), true);
-        assert_eq!(
-            (voice.completed_samples, voice.queued_buffers.len()),
-            (480, 1)
-        );
-        voice.advance_clock(base + Duration::from_millis(25), true);
-        assert_eq!(
-            (voice.completed_samples, voice.queued_buffers.len()),
-            (1024, 0)
-        );
-    }
+    let drained_state = read_source_state_at(&xaudio2, src, base + Duration::from_millis(25));
+    assert_eq!(
+        (drained_state.samples_played, drained_state.buffers_queued),
+        (1024, 0)
+    );
+    let mut drained_state_raw = [0u8; XAUDIO2_VOICE_STATE_WIRE_SIZE];
+    assert_eq!(
+        xaudio2
+            .invoke_com(
+                src_id,
+                src,
+                25,
+                &[ptr_u64(drained_state_raw.as_mut_ptr()), 0],
+            )
+            .status,
+        ApiStatus::Ok
+    );
+    let wire_state = XAudio2VoiceState::from_le_bytes(drained_state_raw);
+    assert_eq!(
+        (wire_state.samples_played, wire_state.buffers_queued),
+        (1024, 0)
+    );
 
     assert_eq!(
         xaudio2.invoke_com(src_id, src, 22, &[]).return_value,

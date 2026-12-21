@@ -17,10 +17,11 @@ use crate::wasapi::WasapiModule;
 use crate::wasapi_abi::{
     AudioClientShareMode, mix_stereo_48k_f32_extensible_bytes, parse_wasapi_client_format,
 };
+use crate::wasapi_cmd::{AudioClientInitSpec, WasapiClientCommand, WasapiCommand};
 use crate::wasapi_constants::{
-    AUDCLNT_E_ALREADY_INITIALIZED, AUDCLNT_E_NOT_INITIALIZED, AUDCLNT_E_UNSUPPORTED_FORMAT,
-    AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM, AUDCLNT_STREAMFLAGS_EVENTCALLBACK, HRESULT_S_FALSE,
-    WASAPI_QUANTUM_DURATION_100NS, frames_for_100ns, quantum_frames_for_rate,
+    AUDCLNT_E_UNSUPPORTED_FORMAT, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
+    AUDCLNT_STREAMFLAGS_EVENTCALLBACK, HRESULT_S_FALSE, WASAPI_QUANTUM_DURATION_100NS,
+    frames_for_100ns, quantum_frames_for_rate,
 };
 use crate::wasapi_guids::{IID_IAUDIOCLIENT, IID_IAUDIORENDERCLIENT};
 use crate::wasapi_io::{
@@ -53,8 +54,8 @@ impl WasapiModule {
         }
         let outcome = match slot {
             0 => {
-                let exists = match self.inner.lock_tables() {
-                    Ok(t) => t.audio_clients.contains_key(&handle),
+                let exists = match self.inner.has_object(ComInterfaceId::AudioClient, handle) {
+                    Ok(exists) => exists,
                     Err(err) => return completed(com_error(&err)),
                 };
                 // SAFETY: COM `QueryInterface` caller supplies valid `riid` and writable `ppv` pointers.
@@ -138,39 +139,39 @@ impl WasapiModule {
                 }
             }
         };
-        let client_arc = match self.lookup_audio_client(handle) {
-            Ok(arc) => arc,
-            Err(err) => return com_error(&err),
-        };
-        let Ok(mut client) = client_arc.lock() else {
-            return com_error(&AudioError::StatePoisoned);
-        };
-        if client.initialized {
-            return com_hresult(AUDCLNT_E_ALREADY_INITIALIZED);
+        let spec = Box::new(AudioClientInitSpec {
+            event_callback: (stream_flags & AUDCLNT_STREAMFLAGS_EVENTCALLBACK) != 0,
+            format,
+            encoding,
+            block_align,
+            buffer_frames,
+            resampler,
+            render_buffer,
+        });
+        match self.inner.ask(|reply| {
+            WasapiCommand::Client(WasapiClientCommand::Initialize {
+                handle,
+                spec,
+                reply,
+            })
+        }) {
+            Ok(Ok(())) => com_hresult(HRESULT_S_OK),
+            Ok(Err(err)) => err.into_com_outcome(),
+            Err(err) => com_error(&err),
         }
-        client.initialized = true;
-        client.event_callback = (stream_flags & AUDCLNT_STREAMFLAGS_EVENTCALLBACK) != 0;
-        client.format = format;
-        client.encoding = encoding;
-        client.block_align = block_align;
-        client.buffer_frames = buffer_frames;
-        client.resampler = resampler;
-        client.render_buffer = Some(render_buffer);
-        com_hresult(HRESULT_S_OK)
     }
 
     fn audio_client_get_buffer_size(&self, handle: u64, args: &[u64]) -> ComCallOutcome {
         let Some(&out_ptr) = args.first() else {
             return com_hresult(HRESULT_E_INVALIDARG);
         };
-        let client_arc = match self.lookup_audio_client(handle) {
-            Ok(arc) => arc,
+        let frames = match self
+            .inner
+            .ask(|reply| WasapiCommand::Client(WasapiClientCommand::BufferSize { handle, reply }))
+        {
+            Ok(Ok(frames)) => frames,
+            Ok(Err(err)) => return err.into_com_outcome(),
             Err(err) => return com_error(&err),
-        };
-        let frames = match client_arc.lock() {
-            Ok(c) if c.initialized => c.buffer_frames,
-            Ok(_) => return com_hresult(AUDCLNT_E_NOT_INITIALIZED),
-            Err(_) => return com_error(&AudioError::StatePoisoned),
         };
         // SAFETY: COM `GetBufferSize` caller supplies writable `UINT32*` output pointer.
         unsafe { write_u32_outcome(out_ptr, frames) }
@@ -180,14 +181,12 @@ impl WasapiModule {
         let Some(&out_ptr) = args.first() else {
             return com_hresult(HRESULT_E_INVALIDARG);
         };
-        let client_arc = match self.lookup_audio_client(handle) {
-            Ok(arc) => arc,
+        match self.inner.ask(|reply| {
+            WasapiCommand::Client(WasapiClientCommand::IsInitialized { handle, reply })
+        }) {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => return err.into_com_outcome(),
             Err(err) => return com_error(&err),
-        };
-        match client_arc.lock() {
-            Ok(c) if c.initialized => {}
-            Ok(_) => return com_hresult(AUDCLNT_E_NOT_INITIALIZED),
-            Err(_) => return com_error(&AudioError::StatePoisoned),
         }
         // SAFETY: COM `GetStreamLatency` caller supplies writable `REFERENCE_TIME*` output pointer.
         unsafe { write_u64_outcome(out_ptr, WASAPI_QUANTUM_DURATION_100NS) }
@@ -197,14 +196,13 @@ impl WasapiModule {
         let Some(&out_ptr) = args.first() else {
             return com_hresult(HRESULT_E_INVALIDARG);
         };
-        let client_arc = match self.lookup_audio_client(handle) {
-            Ok(arc) => arc,
+        let now = Instant::now();
+        let padding = match self.inner.ask(|reply| {
+            WasapiCommand::Client(WasapiClientCommand::CurrentPadding { handle, now, reply })
+        }) {
+            Ok(Ok(padding)) => padding,
+            Ok(Err(err)) => return err.into_com_outcome(),
             Err(err) => return com_error(&err),
-        };
-        let padding = match client_arc.lock() {
-            Ok(mut c) if c.initialized => c.current_padding(Instant::now()),
-            Ok(_) => return com_hresult(AUDCLNT_E_NOT_INITIALIZED),
-            Err(_) => return com_error(&AudioError::StatePoisoned),
         };
         // SAFETY: COM `GetCurrentPadding` caller supplies writable `UINT32*` output pointer.
         unsafe { write_u32_outcome(out_ptr, padding) }
@@ -224,8 +222,10 @@ impl WasapiModule {
         let Some(share_mode) = AudioClientShareMode::from_raw(raw_mode) else {
             return completed(com_hresult(HRESULT_E_INVALIDARG));
         };
-        if let Err(err) = self.lookup_audio_client(handle) {
-            return completed(com_error(&err));
+        match self.inner.has_object(ComInterfaceId::AudioClient, handle) {
+            Ok(true) => {}
+            Ok(false) => return completed(com_error(&AudioError::InvalidHandle)),
+            Err(err) => return completed(com_error(&err)),
         }
         if closest_ptr != 0 {
             if let Err(err) = validate_ptr_alignment::<u64>(closest_ptr) {
@@ -287,10 +287,14 @@ impl WasapiModule {
         if let Err(err) = validate_ptr_alignment::<u64>(out_ptr) {
             return completed(com_error(&AudioError::from(err)));
         }
-        if let Err(err) = self.lookup_audio_client(handle) {
-            // SAFETY: `out_ptr` was validated non-null and 8-byte aligned above; caller owns `*out_ptr`.
-            unsafe { write_zero_u64(out_ptr) };
-            return completed(com_error(&err));
+        match self.inner.has_object(ComInterfaceId::AudioClient, handle) {
+            Ok(true) => {}
+            Ok(false) => {
+                // SAFETY: `out_ptr` was validated non-null and 8-byte aligned above; caller owns `*out_ptr`.
+                unsafe { write_zero_u64(out_ptr) };
+                return completed(com_error(&AudioError::InvalidHandle));
+            }
+            Err(err) => return completed(com_error(&err)),
         }
         let mix_bytes = mix_stereo_48k_f32_extensible_bytes();
         // SAFETY: When `ctx.com_alloc_result` is `Some(ptr)` and non-zero, carrier allocated `mix_bytes.len()` bytes via `CoTaskMemAlloc`.
@@ -313,8 +317,10 @@ impl WasapiModule {
         let (Some(&default_ptr), Some(&min_ptr)) = (args.first(), args.get(1)) else {
             return com_hresult(HRESULT_E_INVALIDARG);
         };
-        if let Err(err) = self.lookup_audio_client(handle) {
-            return com_error(&err);
+        match self.inner.has_object(ComInterfaceId::AudioClient, handle) {
+            Ok(true) => {}
+            Ok(false) => return com_error(&AudioError::InvalidHandle),
+            Err(err) => return com_error(&err),
         }
         if default_ptr != 0 {
             // SAFETY: COM `GetDevicePeriod` caller supplies writable `REFERENCE_TIME*` when non-null.
@@ -346,37 +352,29 @@ impl WasapiModule {
                 return com_error(&err);
             }
         };
-        let client_arc = match self.lookup_audio_client(handle) {
-            Ok(arc) => arc,
-            Err(err) => {
-                // SAFETY: `out_ptr` was validated non-null and 8-byte aligned above; caller owns `*out_ptr`.
-                unsafe { write_zero_u64(out_ptr) };
-                return com_error(&err);
-            }
-        };
-        match client_arc.lock() {
-            Ok(c) if c.initialized => {}
-            Ok(_) => {
-                // SAFETY: `out_ptr` was validated non-null and 8-byte aligned above; caller owns `*out_ptr`.
-                unsafe { write_zero_u64(out_ptr) };
-                return com_hresult(AUDCLNT_E_NOT_INITIALIZED);
-            }
-            Err(_) => return com_error(&AudioError::StatePoisoned),
-        }
         if riid == IID_IAUDIORENDERCLIENT {
-            let mut tables = match self.inner.lock_tables() {
-                Ok(guard) => guard,
-                Err(err) => return com_error(&err),
+            return match self.inner.ask(|reply| {
+                WasapiCommand::Client(WasapiClientCommand::GetRenderService { handle, reply })
+            }) {
+                Ok(Ok(rc_handle)) => com_created(ComInterfaceId::AudioRenderClient, rc_handle, 1),
+                Ok(Err(err)) => {
+                    // SAFETY: `out_ptr` was validated non-null and 8-byte aligned above; caller owns `*out_ptr`.
+                    unsafe { write_zero_u64(out_ptr) };
+                    err.into_com_outcome()
+                }
+                Err(err) => com_error(&err),
             };
-            let rc_handle = self.inner.alloc_handle(ComInterfaceId::AudioRenderClient);
-            if tables
-                .render_clients
-                .insert(rc_handle, client_arc)
-                .is_some()
-            {
-                return com_error(&AudioError::Overflow);
+        }
+        match self.inner.ask(|reply| {
+            WasapiCommand::Client(WasapiClientCommand::IsInitialized { handle, reply })
+        }) {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => {
+                // SAFETY: `out_ptr` was validated non-null and 8-byte aligned above; caller owns `*out_ptr`.
+                unsafe { write_zero_u64(out_ptr) };
+                return err.into_com_outcome();
             }
-            return com_created(ComInterfaceId::AudioRenderClient, rc_handle, 1);
+            Err(err) => return com_error(&err),
         }
         // SAFETY: `out_ptr` was validated non-null and 8-byte aligned above; caller owns `*out_ptr`.
         unsafe { write_zero_u64(out_ptr) };

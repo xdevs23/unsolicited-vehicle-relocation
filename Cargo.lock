@@ -765,6 +765,8 @@ name = "uvr-hle-audio"
 version = "0.1.0"
 dependencies = [
  "opus-pure",
+ "rustix",
+ "uvr-actor",
  "uvr-audio-codec",
  "uvr-bridge-abi",
  "uvr-guest-mem",

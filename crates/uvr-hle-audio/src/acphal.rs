@@ -1,10 +1,7 @@
 // SPDX-License-Identifier: MIT
 
-use std::collections::hash_map::Entry;
-use std::collections::{BTreeMap, HashMap};
 use std::num::NonZeroU64;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::Arc;
 
 use uvr_bridge_abi::ComInterfaceId;
 use uvr_guest_mem::{arg_u32_at, validate_ptr_alignment, write_aligned, write_u64};
@@ -12,94 +9,15 @@ use uvr_runtime_core::{
     ApiModule, ApiStatus, CallOutcome, ComCallOutcome, ComDispatcher, CreatedComObject, SymbolKey,
 };
 
-use crate::apu_mmap::{ApuBlock, ApuHeap, MappedApuRegion, PowerOfTwoAlignment, ShapeRegionEntry};
+use crate::acphal_actor::{AcpHalCommand, AcpHalInner};
+use crate::apu_mmap::{MappedApuRegion, PowerOfTwoAlignment};
 use crate::error::{
     AudioError, HRESULT_E_INVALIDARG, HRESULT_E_NOTIMPL, HRESULT_S_OK, report_error,
 };
-use crate::shape::{AcpHalSession, allocate_shape_context_block, release_shape_context_block};
-use crate::shape_xma::ShapeXmaTable;
+use crate::shape_cmd::dispatch_acphal_com;
 
 pub(crate) const ACPHAL_DLL_NAME: &str = "acphal.dll";
-const ACP_HANDLE_PREFIX: u64 = 0x4143_5000_0000_0000;
-const APU_ADDR_BASE: u32 = 0x0010_0000;
 const DEFAULT_APU_ALIGNMENT: u64 = 64;
-
-pub(crate) struct AcpHalState {
-    pub(crate) hal_sessions: HashMap<u64, AcpHalSession>,
-    pub(crate) shape_regions: BTreeMap<u64, ShapeRegionEntry>,
-    pub(crate) xma_table: Option<ShapeXmaTable>,
-    pub(crate) heaps: Vec<ApuHeap>,
-    allocations: HashMap<u64, ApuBlock>,
-    next_apu_base: u32,
-}
-
-impl AcpHalState {
-    pub(crate) fn resolve_apu_va_range(&self, apu_addr: u32, byte_len: u64) -> Option<u64> {
-        if apu_addr == 0 || byte_len == 0 {
-            return None;
-        }
-        self.heaps
-            .iter()
-            .find_map(|h| {
-                let va = h.apu_to_va(apu_addr)?;
-                h.region.contains_range(va, byte_len).then_some(va)
-            })
-            .or_else(|| {
-                self.shape_regions.values().find_map(|e| {
-                    let va = e.apu_to_va(apu_addr)?;
-                    e.region.contains_range(va, byte_len).then_some(va)
-                })
-            })
-    }
-
-    fn va_to_apu(&self, va: u64) -> Option<u32> {
-        self.heaps
-            .iter()
-            .find_map(|h| h.va_to_apu(va))
-            .or_else(|| self.shape_regions.values().find_map(|e| e.va_to_apu(va)))
-    }
-
-    fn apu_to_va(&self, apu_addr: u32) -> Option<u64> {
-        self.heaps
-            .iter()
-            .find_map(|h| h.apu_to_va(apu_addr))
-            .or_else(|| {
-                self.shape_regions
-                    .values()
-                    .find_map(|e| e.apu_to_va(apu_addr))
-            })
-    }
-}
-
-pub(crate) struct AcpHalInner {
-    next_handle: AtomicU64,
-    state: Mutex<AcpHalState>,
-}
-
-impl AcpHalInner {
-    fn new() -> Self {
-        Self {
-            next_handle: AtomicU64::new(1),
-            state: Mutex::new(AcpHalState {
-                hal_sessions: HashMap::new(),
-                shape_regions: BTreeMap::new(),
-                xma_table: None,
-                heaps: Vec::new(),
-                allocations: HashMap::new(),
-                next_apu_base: APU_ADDR_BASE,
-            }),
-        }
-    }
-
-    pub(crate) fn lock_state(&self) -> Result<MutexGuard<'_, AcpHalState>, AudioError> {
-        self.state.lock().map_err(|_| AudioError::StatePoisoned)
-    }
-
-    fn alloc_hal_handle(&self) -> u64 {
-        let seq = self.next_handle.fetch_add(1, Ordering::Relaxed);
-        ACP_HANDLE_PREFIX | (seq & 0x0000_00FF_FFFF_FFFF)
-    }
-}
 
 #[derive(Clone)]
 pub(crate) struct AcpHalModule {
@@ -130,16 +48,9 @@ impl AcpHalModule {
         if let Err(err) = unsafe { write_u64(out_ptr, 0) } {
             return call_error(&AudioError::from(err));
         }
-        let handle = {
-            let mut state = match self.inner.lock_state() {
-                Ok(guard) => guard,
-                Err(err) => return call_error(&err),
-            };
-            let candidate = self.inner.alloc_hal_handle();
-            match state.hal_sessions.entry(candidate) {
-                Entry::Vacant(vacant) => *vacant.insert_entry(AcpHalSession::new()).key(),
-                Entry::Occupied(_) => return call_error(&AudioError::Overflow),
-            }
+        let handle = match self.inner.ask(|reply| AcpHalCommand::CreateHal { reply }) {
+            Ok(Ok(handle)) => handle,
+            Ok(Err(err)) | Err(err) => return call_error(&err),
         };
         CallOutcome {
             status: ApiStatus::Ok,
@@ -160,50 +71,26 @@ impl AcpHalModule {
         if desc_ptr == 0 {
             return call_error(&AudioError::NullPointer);
         }
-        let mut state = match self.inner.lock_state() {
-            Ok(guard) => guard,
-            Err(err) => return call_error(&err),
-        };
-        let apu_base = state.next_apu_base;
-        let allocated = match allocate_shape_context_block(desc_ptr, apu_base) {
-            Ok(res) => res,
-            Err(err) => return call_error(&err),
-        };
-        state.next_apu_base = allocated.next_apu_base;
-        if let Some(mapped) = allocated.region {
-            let base = mapped.base();
-            let entry = ShapeRegionEntry {
-                region: mapped,
-                apu_base,
-            };
-            if let Some(existing) = state.shape_regions.insert(base, entry) {
-                drop(existing);
-                return call_error(&AudioError::Overflow);
-            }
+        match self
+            .inner
+            .ask(|reply| AcpHalCommand::AllocateShapeContexts { desc_ptr, reply })
+        {
+            Ok(Ok(())) => call_hresult(HRESULT_S_OK),
+            Ok(Err(err)) | Err(err) => call_error(&err),
         }
-        if let Some(xma_table) = allocated.xma_table {
-            state.xma_table = Some(xma_table);
-        }
-        call_hresult(HRESULT_S_OK)
     }
 
     fn release_shape_contexts(&self, args: &[u64]) -> CallOutcome {
         let Some(&contexts_ptr) = args.first() else {
             return call_hresult(HRESULT_E_INVALIDARG);
         };
-        let mut state = match self.inner.lock_state() {
-            Ok(guard) => guard,
-            Err(err) => return call_error(&err),
-        };
-        let AcpHalState {
-            shape_regions,
-            xma_table,
-            ..
-        } = &mut *state;
-        if let Err(err) = release_shape_context_block(contexts_ptr, shape_regions, xma_table) {
-            return call_error(&err);
+        match self.inner.ask(|reply| AcpHalCommand::ReleaseShapeContexts {
+            contexts_ptr,
+            reply,
+        }) {
+            Ok(Ok(())) => call_hresult(HRESULT_S_OK),
+            Ok(Err(err)) | Err(err) => call_error(&err),
         }
-        call_hresult(HRESULT_S_OK)
     }
 
     fn apu_create_heap(&self, args: &[u64]) -> CallOutcome {
@@ -223,17 +110,14 @@ impl AcpHalModule {
         let Ok(size_u32) = u32::try_from(region.size()) else {
             return call_error(&AudioError::Overflow);
         };
-        let mut state = match self.inner.lock_state() {
-            Ok(guard) => guard,
-            Err(err) => return call_error(&err),
-        };
-        let apu_base = state.next_apu_base;
-        let Some(next_base) = apu_base.checked_add(size_u32) else {
-            return call_error(&AudioError::OutOfMemory);
-        };
-        state.next_apu_base = next_base;
-        state.heaps.push(ApuHeap::new(region, apu_base));
-        call_hresult(HRESULT_S_OK)
+        match self.inner.ask(|reply| AcpHalCommand::CreateHeap {
+            region,
+            size_u32,
+            reply,
+        }) {
+            Ok(Ok(())) => call_hresult(HRESULT_S_OK),
+            Ok(Err(err)) | Err(err) => call_error(&err),
+        }
     }
 
     fn apu_alloc(&self, args: &[u64]) -> CallOutcome {
@@ -267,37 +151,13 @@ impl AcpHalModule {
             });
         };
 
-        let (va, phys_u32) = {
-            let mut state = match self.inner.lock_state() {
-                Ok(guard) => guard,
-                Err(err) => return call_error(&err),
-            };
-            let mut allocated = None;
-            for (heap_index, heap) in state.heaps.iter_mut().enumerate() {
-                if let Some((va, apu_addr)) = heap.allocate(size, alignment) {
-                    allocated = Some((heap_index, va, apu_addr));
-                    break;
-                }
-            }
-            let Some((heap_index, va, apu_addr)) = allocated else {
-                return call_error(&AudioError::OutOfMemory);
-            };
-            match state.allocations.entry(va) {
-                Entry::Vacant(vacant) => {
-                    let recorded_va = *vacant
-                        .insert_entry(ApuBlock {
-                            heap_index,
-                            raw_start: va,
-                            raw_size: size,
-                        })
-                        .key();
-                    (recorded_va, apu_addr)
-                }
-                Entry::Occupied(_) => {
-                    state.heaps[heap_index].release(va, size);
-                    return call_error(&AudioError::Overflow);
-                }
-            }
+        let (va, phys_u32) = match self.inner.ask(|reply| AcpHalCommand::ApuAlloc {
+            size,
+            alignment,
+            reply,
+        }) {
+            Ok(Ok(pair)) => pair,
+            Ok(Err(err)) | Err(err) => return call_error(&err),
         };
 
         // SAFETY: Unavoidable across the C FFI boundary because guest output pointers arrive as
@@ -305,30 +165,17 @@ impl AcpHalModule {
         // bounds; the caller guarantees writable storage for `virtualAddress` and optional
         // `physicalAddress`.
         if let Err(err) = unsafe { write_aligned::<u64>(va_out_ptr, va) } {
-            self.rollback_apu_alloc(va);
+            self.inner.tell(AcpHalCommand::RollbackApuAlloc { va });
             return call_error(&AudioError::from(err));
         }
         if phys_out_ptr != 0 {
             // SAFETY: Validated non-null and 4-byte aligned above; caller guarantees writable `u32`.
             if let Err(err) = unsafe { write_aligned::<u32>(phys_out_ptr, phys_u32) } {
-                self.rollback_apu_alloc(va);
+                self.inner.tell(AcpHalCommand::RollbackApuAlloc { va });
                 return call_error(&AudioError::from(err));
             }
         }
         call_hresult(HRESULT_S_OK)
-    }
-
-    fn rollback_apu_alloc(&self, va: u64) {
-        match self.inner.lock_state() {
-            Ok(mut state) => {
-                if let Some(block) = state.allocations.remove(&va)
-                    && let Some(heap) = state.heaps.get_mut(block.heap_index)
-                {
-                    heap.release(block.raw_start, block.raw_size);
-                }
-            }
-            Err(err) => report_error(&err),
-        }
     }
 
     fn apu_free(&self, args: &[u64]) -> CallOutcome {
@@ -338,28 +185,23 @@ impl AcpHalModule {
         if va == 0 {
             return call_error(&AudioError::NullPointer);
         }
-        let mut state = match self.inner.lock_state() {
-            Ok(guard) => guard,
-            Err(err) => return call_error(&err),
-        };
-        let Some(block) = state.allocations.remove(&va) else {
-            return call_error(&AudioError::InvalidHandle);
-        };
-        if let Some(heap) = state.heaps.get_mut(block.heap_index) {
-            heap.release(block.raw_start, block.raw_size);
+        match self.inner.ask(|reply| AcpHalCommand::ApuFree { va, reply }) {
+            Ok(Ok(())) => call_hresult(HRESULT_S_OK),
+            Ok(Err(err)) | Err(err) => call_error(&err),
         }
-        call_hresult(HRESULT_S_OK)
     }
 
     fn apu_map_virtual_address(&self, args: &[u64]) -> CallOutcome {
         let Some(&va) = args.first() else {
             return call_hresult(0);
         };
-        let state = match self.inner.lock_state() {
-            Ok(guard) => guard,
-            Err(err) => return call_fault_zero(&err),
-        };
-        call_hresult(state.va_to_apu(va).map_or(0, u64::from))
+        match self
+            .inner
+            .ask(|reply| AcpHalCommand::MapVirtualAddress { va, reply })
+        {
+            Ok(apu) => call_hresult(apu),
+            Err(err) => call_fault_zero(&err),
+        }
     }
 
     fn apu_map_apu_address(&self, args: &[u64]) -> CallOutcome {
@@ -369,11 +211,13 @@ impl AcpHalModule {
         let Ok(apu_addr) = u32::try_from(raw_apu) else {
             return call_hresult(0);
         };
-        let state = match self.inner.lock_state() {
-            Ok(guard) => guard,
-            Err(err) => return call_fault_zero(&err),
-        };
-        call_hresult(state.apu_to_va(apu_addr).unwrap_or(0))
+        match self
+            .inner
+            .ask(|reply| AcpHalCommand::MapApuAddress { apu_addr, reply })
+        {
+            Ok(va) => call_hresult(va),
+            Err(err) => call_fault_zero(&err),
+        }
     }
 
     fn apu_is_virtual_address_valid(&self, args: &[u64]) -> CallOutcome {
@@ -388,14 +232,16 @@ impl AcpHalModule {
         {
             return call_hresult(0);
         }
-        let state = match self.inner.lock_state() {
-            Ok(guard) => guard,
-            Err(err) => return call_fault_zero(&err),
-        };
-        let valid = state
-            .va_to_apu(va)
-            .is_some_and(|apu| align_u32 == 0 || apu.is_multiple_of(align_u32));
-        call_hresult(u64::from(valid))
+        match self
+            .inner
+            .ask(|reply| AcpHalCommand::IsVirtualAddressValid {
+                va,
+                align_u32,
+                reply,
+            }) {
+            Ok(valid) => call_hresult(u64::from(valid)),
+            Err(err) => call_fault_zero(&err),
+        }
     }
 }
 
@@ -436,16 +282,18 @@ impl ComDispatcher for AcpHalModule {
                 created_object: None,
             };
         }
-        crate::shape_cmd::dispatch_acphal_com(&self.inner, handle, slot, args)
+        dispatch_acphal_com(&self.inner, handle, slot, args)
     }
 
     fn release_com(&self, iface_id: u32, handle: u64) {
         if iface_id != ComInterfaceId::AcpHal.as_u32() {
             return;
         }
-        match self.inner.lock_state() {
-            Ok(mut state) => drop(state.hal_sessions.remove(&handle)),
-            Err(err) => report_error(&err),
+        if let Err(err) = self
+            .inner
+            .ask(|reply| AcpHalCommand::ReleaseCom { handle, reply })
+        {
+            report_error(&err);
         }
     }
 }

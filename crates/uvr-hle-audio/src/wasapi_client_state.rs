@@ -2,7 +2,7 @@
 #![forbid(unsafe_code)]
 
 use std::num::NonZeroU64;
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use uvr_audio_codec::PitchResampler;
@@ -13,20 +13,18 @@ use uvr_runtime_core::{
 };
 
 use crate::error::{
-    AudioError, HRESULT_E_FAIL, HRESULT_E_INVALIDARG, HRESULT_E_OUTOFMEMORY, HRESULT_S_OK,
+    HRESULT_E_FAIL, HRESULT_E_INVALIDARG, HRESULT_E_OUTOFMEMORY, HRESULT_S_OK, report_error,
 };
-use crate::wasapi::{WasapiInner, WasapiModule};
+use crate::wasapi::WasapiModule;
 use crate::wasapi_abi::WaveSampleEncoding;
-use crate::wasapi_constants::{
-    AUDCLNT_E_EVENTHANDLE_NOT_EXPECTED, AUDCLNT_E_EVENTHANDLE_NOT_SET, AUDCLNT_E_NOT_INITIALIZED,
-    AUDCLNT_E_NOT_STOPPED, HRESULT_S_FALSE, WASAPI_OUTPUT_QUANTUM_FRAMES,
-};
+use crate::wasapi_cmd::{EventHandleCommit, StartPrep, WasapiClientCommand, WasapiCommand};
+use crate::wasapi_constants::WASAPI_OUTPUT_QUANTUM_FRAMES;
 use crate::wasapi_io::{com_error, com_hresult, completed};
 use crate::wasapi_pacer::{OwnedEventHandle, QuantumPacer};
 
 pub(crate) struct AudioClientInner {
     pub(crate) voice_id: u64,
-    wasapi: Weak<WasapiInner>,
+    pub(crate) ref_count: usize,
     pub(crate) initialized: bool,
     pub(crate) event_callback: bool,
     pub(crate) format: AudioFormat,
@@ -45,10 +43,10 @@ pub(crate) struct AudioClientInner {
 
 impl AudioClientInner {
     #[must_use]
-    pub(crate) const fn new(voice_id: u64, wasapi: Weak<WasapiInner>) -> Self {
+    pub(crate) const fn new(voice_id: u64) -> Self {
         Self {
             voice_id,
-            wasapi,
+            ref_count: 1,
             initialized: false,
             event_callback: false,
             format: AudioFormat {
@@ -114,199 +112,114 @@ impl AudioClientInner {
     }
 }
 
-impl Drop for AudioClientInner {
-    fn drop(&mut self) {
-        if let Some(pacer) = self.pacer.take() {
-            pacer.shutdown();
-        }
-        if let Some(wasapi) = self.wasapi.upgrade()
-            && let Ok(backend) = wasapi.backend()
-            && let Err(err) = backend.remove_voice(self.voice_id)
-        {
-            eprintln!("uvr-hle-audio: WASAPI remove_voice on client drop failed: {err}");
-        }
-    }
-}
-
-struct StartCommit {
-    target: Option<(Arc<QuantumPacer>, Arc<OwnedEventHandle>)>,
-    extra: Option<Arc<QuantumPacer>>,
-}
-
 impl WasapiModule {
-    pub(crate) fn lookup_audio_client(
-        &self,
-        handle: u64,
-    ) -> Result<Arc<Mutex<AudioClientInner>>, AudioError> {
-        let tables = self.inner.lock_tables()?;
-        tables
-            .audio_clients
-            .get(&handle)
-            .map(Arc::clone)
-            .ok_or(AudioError::InvalidHandle)
-    }
-
     pub(crate) fn audio_client_start(&self, handle: u64) -> ComInvokeOutcome {
-        if self.inner.is_shutting_down() {
-            return completed(com_hresult(HRESULT_E_FAIL));
-        }
-        let host = match self.inner.carrier_host() {
-            Ok(h) => h,
+        let host = self.inner.carrier_host();
+        let now = Instant::now();
+        let (event_handle, existing_pacer) = match self.inner.ask(|reply| {
+            WasapiCommand::Client(WasapiClientCommand::PrepareStart { handle, now, reply })
+        }) {
+            Ok(Ok(StartPrep::StartedNoEvent)) => return completed(com_hresult(HRESULT_S_OK)),
+            Ok(Ok(StartPrep::NeedsPacer {
+                event_handle,
+                existing_pacer,
+            })) => (event_handle, existing_pacer),
+            Ok(Err(err)) => return completed(err.into_com_outcome()),
             Err(err) => return completed(com_error(&err)),
         };
-        let client_arc = match self.lookup_audio_client(handle) {
-            Ok(arc) => arc,
-            Err(err) => return completed(com_error(&err)),
-        };
-        let (ev_opt, existing_pacer) = {
-            let Ok(client) = client_arc.lock() else {
-                return completed(com_error(&AudioError::StatePoisoned));
-            };
-            if !client.initialized {
-                return completed(com_hresult(AUDCLNT_E_NOT_INITIALIZED));
-            }
-            if client.started {
-                return completed(com_hresult(AUDCLNT_E_NOT_STOPPED));
-            }
-            if client.event_callback && client.event_handle.is_none() {
-                return completed(com_hresult(AUDCLNT_E_EVENTHANDLE_NOT_SET));
-            }
-            (
-                client.event_handle.as_ref().map(Arc::clone),
-                client.pacer.as_ref().map(Arc::clone),
-            )
-        };
-        let spawned_pacer = match (ev_opt, existing_pacer) {
-            (Some(ev), None) => match QuantumPacer::spawn(ev, host) {
-                Ok(pacer) => Some(Arc::new(pacer)),
+
+        let (pacer, newly_spawned) = match existing_pacer {
+            Some(existing) => (existing, false),
+            None => match QuantumPacer::spawn(Arc::clone(&event_handle), host) {
+                Ok(spawned) => (Arc::new(spawned), true),
                 Err(err) => {
                     eprintln!("uvr-hle-audio: {err}");
                     return completed(com_hresult(HRESULT_E_FAIL));
                 }
             },
-            _ => None,
         };
-        let commit = match self.commit_audio_client_start(&client_arc, spawned_pacer) {
-            Ok(commit) => commit,
-            Err(outcome) => return completed(outcome),
-        };
-        if let Some(pacer) = commit.extra {
-            pacer.shutdown();
-        }
-        if let Some((pacer, ev)) = commit.target {
-            if let Err(err) = pacer.start(&ev) {
-                eprintln!("uvr-hle-audio: {err}");
-                return completed(com_hresult(HRESULT_E_FAIL));
-            }
-            return ComInvokeOutcome::Callback(ComCallbackRequest::EnsureEventWorker {
-                return_value: HRESULT_S_OK,
-            });
-        }
-        completed(com_hresult(HRESULT_S_OK))
-    }
 
-    fn commit_audio_client_start(
-        &self,
-        client_arc: &Mutex<AudioClientInner>,
-        spawned_pacer: Option<Arc<QuantumPacer>>,
-    ) -> Result<StartCommit, ComCallOutcome> {
-        let Ok(mut client) = client_arc.lock() else {
-            if let Some(pacer) = spawned_pacer {
-                pacer.shutdown();
+        let commit = match self.inner.ask(|reply| {
+            WasapiCommand::Client(WasapiClientCommand::CommitStart {
+                handle,
+                now: Instant::now(),
+                pacer: Arc::clone(&pacer),
+                reply,
+            })
+        }) {
+            Ok(Ok(commit)) => commit,
+            Ok(Err(err)) => {
+                if newly_spawned {
+                    pacer.shutdown();
+                }
+                return completed(err.into_com_outcome());
             }
-            return Err(com_error(&AudioError::StatePoisoned));
+            Err(err) => {
+                if newly_spawned {
+                    pacer.shutdown();
+                }
+                return completed(com_error(&err));
+            }
         };
-        let early_err = if self.inner.is_shutting_down() {
-            Some(com_hresult(HRESULT_E_FAIL))
-        } else if !client.initialized {
-            Some(com_hresult(AUDCLNT_E_NOT_INITIALIZED))
-        } else if client.started {
-            Some(com_hresult(AUDCLNT_E_NOT_STOPPED))
-        } else if client.event_callback && client.event_handle.is_none() {
-            Some(com_hresult(AUDCLNT_E_EVENTHANDLE_NOT_SET))
-        } else {
-            None
-        };
-        if let Some(outcome) = early_err {
-            drop(client);
-            if let Some(pacer) = spawned_pacer {
-                pacer.shutdown();
-            }
-            return Err(outcome);
+
+        if let Some(extra) = commit.extra_pacer
+            && newly_spawned
+        {
+            extra.shutdown();
         }
-        client.started = true;
-        client.last_drain_at = Some(Instant::now());
-        let mut extra = None;
-        if let Some(new_pacer) = spawned_pacer {
-            if client.pacer.is_none() {
-                client.pacer = Some(new_pacer);
-            } else {
-                extra = Some(new_pacer);
+        drop(pacer);
+
+        if let Err(err) = commit.active_pacer.start(&commit.event_handle) {
+            eprintln!("uvr-hle-audio: {err}");
+            if let Err(rb_err) = self.inner.ask(|reply| {
+                WasapiCommand::Client(WasapiClientCommand::RollbackStart { handle, reply })
+            }) {
+                report_error(&rb_err);
             }
+            return completed(com_hresult(HRESULT_E_FAIL));
         }
-        let target = client
-            .event_handle
-            .as_ref()
-            .map(Arc::clone)
-            .and_then(|ev| client.pacer.as_ref().map(|p| (Arc::clone(p), ev)));
-        Ok(StartCommit { target, extra })
+        ComInvokeOutcome::Callback(ComCallbackRequest::EnsureEventWorker {
+            return_value: HRESULT_S_OK,
+        })
     }
 
     pub(crate) fn audio_client_stop(&self, handle: u64) -> ComCallOutcome {
-        let client_arc = match self.lookup_audio_client(handle) {
-            Ok(arc) => arc,
+        let now = Instant::now();
+        let pacer = match self.inner.ask(|reply| {
+            WasapiCommand::Client(WasapiClientCommand::PrepareStop { handle, now, reply })
+        }) {
+            Ok(Ok(Some(pacer))) => pacer,
+            Ok(Ok(None)) => return com_hresult(HRESULT_S_OK),
+            Ok(Err(err)) => return err.into_com_outcome(),
             Err(err) => return com_error(&err),
         };
-        let pacer_to_stop = {
-            let Ok(mut client) = client_arc.lock() else {
-                return com_error(&AudioError::StatePoisoned);
-            };
-            if !client.initialized {
-                return com_hresult(AUDCLNT_E_NOT_INITIALIZED);
-            }
-            if !client.started {
-                return com_hresult(HRESULT_S_FALSE);
-            }
-            client.advance_playback(Instant::now());
-            client.started = false;
-            client.last_drain_at = None;
-            client.pacer.as_ref().map(Arc::clone)
-        };
-        if let Some(pacer) = pacer_to_stop
-            && let Err(err) = pacer.stop()
-        {
+        if let Err(err) = pacer.stop() {
             eprintln!("uvr-hle-audio: {err}");
             return com_hresult(HRESULT_E_FAIL);
         }
-        com_hresult(HRESULT_S_OK)
+        match self.inner.ask(|reply| {
+            WasapiCommand::Client(WasapiClientCommand::CommitStop {
+                handle,
+                now: Instant::now(),
+                reply,
+            })
+        }) {
+            Ok(Ok(())) => com_hresult(HRESULT_S_OK),
+            Ok(Err(err)) => err.into_com_outcome(),
+            Err(err) => com_error(&err),
+        }
     }
 
     pub(crate) fn audio_client_reset(&self, handle: u64) -> ComCallOutcome {
-        let client_arc = match self.lookup_audio_client(handle) {
-            Ok(arc) => arc,
+        let voice_id = match self
+            .inner
+            .ask(|reply| WasapiCommand::Client(WasapiClientCommand::Reset { handle, reply }))
+        {
+            Ok(Ok(id)) => id,
+            Ok(Err(err)) => return err.into_com_outcome(),
             Err(err) => return com_error(&err),
         };
-        let voice_id = {
-            let Ok(mut client) = client_arc.lock() else {
-                return com_error(&AudioError::StatePoisoned);
-            };
-            if !client.initialized {
-                return com_hresult(AUDCLNT_E_NOT_INITIALIZED);
-            }
-            if client.started {
-                return com_hresult(AUDCLNT_E_NOT_STOPPED);
-            }
-            client.locked_frames = None;
-            client.buffered_frames = 0;
-            client.last_drain_at = None;
-            if let Some(resampler) = client.resampler.as_mut() {
-                resampler.reset();
-            }
-            client.voice_id
-        };
-        if let Ok(backend) = self.inner.backend()
-            && let Err(err) = backend.remove_voice(voice_id)
-        {
+        if let Err(err) = self.inner.backend().remove_voice(voice_id) {
             eprintln!("uvr-hle-audio: WASAPI remove_voice on reset failed: {err}");
         }
         com_hresult(HRESULT_S_OK)
@@ -323,25 +236,14 @@ impl WasapiModule {
         let Some(ev) = NonZeroU64::new(raw_ev) else {
             return com_hresult(HRESULT_E_INVALIDARG);
         };
-        let client_arc = match self.lookup_audio_client(handle) {
-            Ok(arc) => arc,
+        match self.inner.ask(|reply| {
+            WasapiCommand::Client(WasapiClientCommand::CheckEventEligible { handle, reply })
+        }) {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => return err.into_com_outcome(),
             Err(err) => return com_error(&err),
-        };
-        match client_arc.lock() {
-            Ok(client) => {
-                if !client.initialized {
-                    return com_hresult(AUDCLNT_E_NOT_INITIALIZED);
-                }
-                if !client.event_callback {
-                    return com_hresult(AUDCLNT_E_EVENTHANDLE_NOT_EXPECTED);
-                }
-            }
-            Err(_) => return com_error(&AudioError::StatePoisoned),
         }
-        let host = match self.inner.carrier_host() {
-            Ok(h) => h,
-            Err(err) => return com_error(&err),
-        };
+        let host = self.inner.carrier_host();
         let owned = match OwnedEventHandle::acquire(ev, host) {
             Ok(owned) => Arc::new(owned),
             Err(CarrierVmError::OutOfMemory) => return com_hresult(HRESULT_E_OUTOFMEMORY),
@@ -350,33 +252,30 @@ impl WasapiModule {
                 return com_hresult(HRESULT_E_INVALIDARG);
             }
         };
-        let (prev, active_pacer) = {
-            let Ok(mut client) = client_arc.lock() else {
-                drop(owned);
-                return com_error(&AudioError::StatePoisoned);
-            };
-            if !client.initialized {
-                drop(client);
-                drop(owned);
-                return com_hresult(AUDCLNT_E_NOT_INITIALIZED);
+        let mut updated_pacer: Option<Arc<QuantumPacer>> = None;
+        loop {
+            match self.inner.ask(|reply| {
+                WasapiCommand::Client(WasapiClientCommand::CommitEventHandle {
+                    handle,
+                    owned: Arc::clone(&owned),
+                    updated_pacer: updated_pacer.clone(),
+                    reply,
+                })
+            }) {
+                Ok(Ok(EventHandleCommit::Committed { previous })) => {
+                    drop(previous);
+                    return com_hresult(HRESULT_S_OK);
+                }
+                Ok(Ok(EventHandleCommit::UpdatePacer(pacer))) => {
+                    if let Err(err) = pacer.set_event_handle(Arc::clone(&owned)) {
+                        eprintln!("uvr-hle-audio: {err}");
+                        return com_hresult(HRESULT_E_FAIL);
+                    }
+                    updated_pacer = Some(pacer);
+                }
+                Ok(Err(err)) => return err.into_com_outcome(),
+                Err(err) => return com_error(&err),
             }
-            if !client.event_callback {
-                drop(client);
-                drop(owned);
-                return com_hresult(AUDCLNT_E_EVENTHANDLE_NOT_EXPECTED);
-            }
-            let prev = client.event_handle.replace(Arc::clone(&owned));
-            let active_pacer = client.pacer.as_ref().map(Arc::clone);
-            (prev, active_pacer)
-        };
-        if let Some(pacer) = active_pacer
-            && let Err(err) = pacer.set_event_handle(Arc::clone(&owned))
-        {
-            eprintln!("uvr-hle-audio: {err}");
-            drop(prev);
-            return com_hresult(HRESULT_E_FAIL);
         }
-        drop(prev);
-        com_hresult(HRESULT_S_OK)
     }
 }

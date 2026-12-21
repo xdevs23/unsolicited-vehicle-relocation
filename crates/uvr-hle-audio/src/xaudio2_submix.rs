@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-use std::collections::hash_map::Entry;
 use std::time::Instant;
 
 use uvr_bridge_abi::ComInterfaceId;
@@ -10,17 +9,14 @@ use uvr_runtime_core::{ApiStatus, ComCallOutcome, CreatedComObject};
 use crate::error::{
     AudioError, HRESULT_E_INVALIDARG, HRESULT_E_OUTOFMEMORY, HRESULT_S_OK, XAUDIO2_E_INVALID_CALL,
 };
-use crate::xaudio2::{XAudio2Module, com_error, com_hresult, com_not_impl};
+use crate::xaudio2::{XAudio2Module, com_error, com_hresult, com_not_impl, voice_cmd_error};
 use crate::xaudio2_abi::{
     XAUDIO2_MAX_AUDIO_CHANNELS, XAUDIO2_MAX_SAMPLE_RATE, XAUDIO2_MIN_SAMPLE_RATE,
     XAUDIO2_SEND_DESCRIPTOR_WIRE_SIZE, XAUDIO2_SEND_USEFILTER, XAUDIO2_SUBMIX_VOICE_VALID_FLAGS,
     XAUDIO2_VOICE_SENDS_WIRE_SIZE, XAudio2SendDescriptor, XAudio2VoiceSends,
 };
-use crate::xaudio2_graph::{
-    apply_voice_sends, has_live_sender_to, max_destination_voices, validate_and_build_sends,
-};
-use crate::xaudio2_mixer::pump_affected_voices;
-use crate::xaudio2_state::{SubmixVoiceState, VoiceCommonState};
+use crate::xaudio2_actor::{XAudio2Command, XAudio2RoutingCommand};
+use crate::xaudio2_state::VoiceCommonState;
 use crate::xaudio2_voices::VoiceKind;
 
 pub(crate) fn resolve_dest_voice_handle(proxy_addr: u64) -> Result<u64, AudioError> {
@@ -128,43 +124,21 @@ impl XAudio2Module {
         }
         let processing_stage = arg_u32_at(args, 4).unwrap_or(0);
         let send_list_ptr = args.get(5).copied().unwrap_or(0);
-        let mut common = match VoiceCommonState::new(engine_handle, flags, channels, sample_rate) {
+        let common = match VoiceCommonState::new(engine_handle, flags, channels, sample_rate) {
             Ok(common) => common,
             Err(err) => return com_error(&err),
         };
-        let mut tables = match self.inner.lock_tables() {
-            Ok(guard) => guard,
+        let created = match self.inner.ask(|reply| XAudio2Command::CreateSubmixVoice {
+            engine_handle,
+            common,
+            processing_stage,
+            send_list_ptr,
+            reply,
+        }) {
+            Ok(Ok(handle)) => handle,
+            Ok(Err(err)) => return voice_cmd_error(err),
             Err(err) => return com_error(&err),
         };
-        if !tables.engines.contains_key(&engine_handle) {
-            return com_error(&AudioError::InvalidHandle);
-        }
-        let max_sends = max_destination_voices(&tables, engine_handle);
-        let raw_sends = match read_send_list(send_list_ptr, max_sends) {
-            Ok(parsed) => parsed,
-            Err(hr) => return com_hresult(hr),
-        };
-        match validate_and_build_sends(
-            &tables,
-            engine_handle,
-            None,
-            Some(processing_stage),
-            raw_sends,
-        ) {
-            Ok(sends) => common.sends = sends,
-            Err(hr) => return com_hresult(hr),
-        }
-        let handle = self.inner.alloc_handle(ComInterfaceId::XAudio2SubmixVoice);
-        let Entry::Vacant(vacant) = tables.submix_voices.entry(handle) else {
-            return com_error(&AudioError::Overflow);
-        };
-        let created = *vacant
-            .insert_entry(SubmixVoiceState {
-                common,
-                processing_stage,
-                last_pumped_at: None,
-            })
-            .key();
         ComCallOutcome {
             status: ApiStatus::Ok,
             return_value: HRESULT_S_OK,
@@ -191,28 +165,17 @@ impl XAudio2Module {
     }
 
     pub(crate) fn destroy_dest_voice(&self, is_mastering: bool, handle: u64) -> ComCallOutcome {
-        let mut tables = match self.inner.lock_tables() {
-            Ok(guard) => guard,
-            Err(err) => return com_error(&err),
-        };
-        let exists = if is_mastering {
-            tables.mastering_voices.contains_key(&handle)
-        } else {
-            tables.submix_voices.contains_key(&handle)
-        };
-        if !exists {
-            return com_error(&AudioError::InvalidHandle);
+        match self.inner.ask(|reply| {
+            XAudio2Command::Routing(XAudio2RoutingCommand::DestroyDestVoice {
+                is_mastering,
+                handle,
+                reply,
+            })
+        }) {
+            Ok(Ok(())) => com_hresult(HRESULT_S_OK),
+            Ok(Err(err)) => voice_cmd_error(err),
+            Err(err) => com_error(&err),
         }
-        if has_live_sender_to(&tables, handle) {
-            return com_hresult(XAUDIO2_E_INVALID_CALL);
-        }
-        if is_mastering {
-            tables.mastering_voices.retain(|&id, _| id != handle);
-        } else {
-            tables.submix_voices.retain(|&id, _| id != handle);
-        }
-        tables.remove_dest_references(handle);
-        com_hresult(HRESULT_S_OK)
     }
 
     pub(crate) fn voice_set_output_voices(
@@ -221,56 +184,24 @@ impl XAudio2Module {
         handle: u64,
         args: &[u64],
     ) -> ComCallOutcome {
-        let is_submix = match kind {
-            VoiceKind::Source => false,
-            VoiceKind::Submix => true,
-            VoiceKind::Mastering => return com_hresult(XAUDIO2_E_INVALID_CALL),
-        };
+        if matches!(kind, VoiceKind::Mastering) {
+            return com_hresult(XAUDIO2_E_INVALID_CALL);
+        }
         let send_list_ptr = args.first().copied().unwrap_or(0);
         let now = Instant::now();
-        let mut rendered = Vec::new();
-        {
-            let mut tables = match self.inner.lock_tables() {
-                Ok(guard) => guard,
-                Err(err) => return com_error(&err),
-            };
-            let (engine_handle, self_stage) = if is_submix {
-                match tables.submix_voices.get(&handle) {
-                    Some(v) => (v.common.engine_handle, Some(v.processing_stage)),
-                    None => return com_error(&AudioError::InvalidHandle),
-                }
-            } else {
-                match tables.source_voices.get(&handle) {
-                    Some(v) => (v.common.engine_handle, None),
-                    None => return com_error(&AudioError::InvalidHandle),
-                }
-            };
-            let max_sends = max_destination_voices(&tables, engine_handle);
-            let raw_sends = match read_send_list(send_list_ptr, max_sends) {
-                Ok(parsed) => parsed,
-                Err(hr) => return com_hresult(hr),
-            };
-            let built_sends = match validate_and_build_sends(
-                &tables,
-                engine_handle,
-                Some(handle),
-                self_stage,
-                raw_sends,
-            ) {
-                Ok(sends) => sends,
-                Err(hr) => return com_hresult(hr),
-            };
-            pump_affected_voices(&mut tables, kind, handle, now, &mut rendered);
-            let default_master = tables.mastering_for_engine(engine_handle).0;
-            let common = if is_submix {
-                tables.submix_voices.get_mut(&handle).map(|v| &mut v.common)
-            } else {
-                tables.source_voices.get_mut(&handle).map(|v| &mut v.common)
-            };
-            if let Some(voice_common) = common {
-                apply_voice_sends(voice_common, built_sends, default_master);
-            }
-        }
+        let rendered = match self.inner.ask(|reply| {
+            XAudio2Command::Routing(XAudio2RoutingCommand::SetOutputVoices {
+                kind,
+                handle,
+                send_list_ptr,
+                now,
+                reply,
+            })
+        }) {
+            Ok(Ok(rendered)) => rendered,
+            Ok(Err(err)) => return voice_cmd_error(err),
+            Err(err) => return com_error(&err),
+        };
         self.inner.submit_rendered(&rendered);
         self.inner.notify_mixer();
         com_hresult(HRESULT_S_OK)

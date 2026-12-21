@@ -1,47 +1,35 @@
 // SPDX-License-Identifier: MIT
 
-use std::sync::{Arc, Mutex};
+use std::collections::VecDeque;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use uvr_audio_codec::PcmSampleFormat;
 use uvr_bridge_abi::ComInterfaceId;
-use uvr_runtime_core::{AudioBackend, AudioBuffer, ComDispatcher, RuntimeError};
+use uvr_runtime_core::{ApiStatus, AudioBackend, AudioFormat, ComDispatcher};
 
 use crate::error::{HRESULT_E_INVALIDARG, HRESULT_S_OK, XAUDIO2_E_INVALID_CALL};
 use crate::tests::ptr_u64;
+use crate::tests_audio_pipeline::{TestFrameRecorder, pump_active_at, start_source_at};
 use crate::tests_xaudio2_submix::{
-    create_master, create_source, create_submix, make_proxy, new_engine, pump_routed, rms_f64,
-    set_sends, submit_f32, svf_frequency,
+    create_master, create_source, create_submix, make_proxy, new_engine, new_recorded_engine,
+    pump_routed, rms_f64, set_sends, submit_f32, svf_frequency,
 };
 use crate::xaudio2::XAudio2Module;
 use crate::xaudio2_abi::{
-    WAVE_FORMAT_IEEE_FLOAT, WaveFormatEx, XAUDIO2_SEND_USEFILTER, XAUDIO2_VOICE_SENDS_WIRE_SIZE,
-    XAUDIO2_VOICE_USEFILTER, XAudio2FilterParameters, XAudio2SendDescriptor, XAudio2VoiceSends,
+    WAVE_FORMAT_IEEE_FLOAT, WaveFormatEx, XAUDIO2_SEND_USEFILTER, XAUDIO2_VOICE_DETAILS_WIRE_SIZE,
+    XAUDIO2_VOICE_SENDS_WIRE_SIZE, XAUDIO2_VOICE_USEFILTER, XAudio2Buffer, XAudio2FilterParameters,
+    XAudio2SendDescriptor, XAudio2VoiceSends,
 };
+use crate::xaudio2_actor::{XAudio2Command, XAudio2VoiceCommand};
+use crate::xaudio2_buffer::QueuedAudioBuffer;
 use crate::xaudio2_graph::mix_frame_to_channels;
 use crate::xaudio2_routing::pump_engine_routed_voices;
-
-#[derive(Default)]
-struct RecordingBackend {
-    frames: Mutex<Vec<(u64, Vec<f32>)>>,
-}
-
-impl AudioBackend for RecordingBackend {
-    fn submit_buffer(&self, _buffer: AudioBuffer) -> Result<(), RuntimeError> {
-        Ok(())
-    }
-    fn submit_voice_frames(&self, voice_id: u64, frames: &[f32]) -> Result<(), RuntimeError> {
-        if let Ok(mut guard) = self.frames.lock() {
-            guard.push((voice_id, frames.to_vec()));
-        }
-        Ok(())
-    }
-    fn remove_voice(&self, _voice_id: u64) -> Result<(), RuntimeError> {
-        Ok(())
-    }
-    fn flush(&self) -> Result<(), RuntimeError> {
-        Ok(())
-    }
-}
+use crate::xaudio2_state::{
+    EngineState, MasteringVoiceState, SourceCodec, SourceVoiceState, SubmixVoiceState,
+    VoiceCommonState, VoiceSend, XAudio2Tables,
+};
+use crate::xaudio2_voices::VoiceKind;
 
 #[test]
 fn default_channel_mixing_downmixes_and_broadcasts_without_dropping() {
@@ -87,13 +75,12 @@ fn destroy_voice_refuses_while_live_sender_exists() {
         XAUDIO2_E_INVALID_CALL
     );
     xa2.release_com(sub_id, sub);
-    {
-        let tables = match xa2.inner.lock_tables() {
-            Ok(g) => g,
-            Err(err) => panic!("lock: {err}"),
-        };
-        assert!(tables.submix_voices.contains_key(&sub));
-    }
+    let mut details = [0u8; XAUDIO2_VOICE_DETAILS_WIRE_SIZE];
+    assert_eq!(
+        xa2.invoke_com(sub_id, sub, 0, &[ptr_u64(details.as_mut_ptr())])
+            .return_value,
+        HRESULT_S_OK
+    );
 
     assert_eq!(
         xa2.invoke_com(master_id, master, 18, &[]).return_value,
@@ -112,47 +99,90 @@ fn destroy_voice_refuses_while_live_sender_exists() {
     xa2.release_com(ComInterfaceId::XAudio2.as_u32(), eng);
 }
 
+fn make_direct_source(
+    eng: u64,
+    sub: u64,
+    samples: Vec<f32>,
+    started_at: Instant,
+) -> SourceVoiceState {
+    let mut common = match VoiceCommonState::new(eng, 0, 1, 48_000) {
+        Ok(c) => c,
+        Err(err) => panic!("common: {err}"),
+    };
+    common.sends = Some(vec![VoiceSend::new(sub, false)]);
+    let bytes_u32 = u32::try_from(samples.len().saturating_mul(4)).unwrap_or(0);
+    SourceVoiceState {
+        common,
+        format: AudioFormat {
+            sample_rate_hz: 48_000,
+            channels: 1,
+            bits_per_sample: 32,
+        },
+        codec: SourceCodec::Pcm(PcmSampleFormat::F32),
+        started: true,
+        started_at: Some(started_at),
+        completed_samples: 0,
+        queued_buffers: VecDeque::from([QueuedAudioBuffer::from_decoded(
+            XAudio2Buffer {
+                audio_bytes: bytes_u32,
+                ..XAudio2Buffer::default()
+            },
+            samples,
+            1,
+        )]),
+        frequency_ratio: 1.0,
+        max_frequency_ratio: 2.0,
+        phase_q32: 0,
+    }
+}
+
 #[test]
 fn sources_starting_at_different_offsets_align_within_quantum() {
-    let (xa2, eng) = new_engine();
-    let master = create_master(&xa2, eng, 2, 48_000);
-    let sub = create_submix(&xa2, eng, 2, 48_000, 0, 0, 0);
-    let sub_p = make_proxy(ComInterfaceId::XAudio2SubmixVoice, sub);
-    let send = XAudio2SendDescriptor {
-        flags: 0,
-        output_voice: ptr_u64(&raw const sub_p),
+    let (eng, master, sub, early, late) = (1u64, 2u64, 3u64, 4u64, 5u64);
+    let mut tables = XAudio2Tables::new();
+    assert!(
+        tables
+            .engines
+            .insert(eng, EngineState { running: true })
+            .is_none()
+    );
+    let master_common = match VoiceCommonState::new(eng, 0, 2, 48_000) {
+        Ok(c) => c,
+        Err(err) => panic!("master common: {err}"),
     };
-    let early = create_source(&xa2, eng, 1, 2.0);
-    let late = create_source(&xa2, eng, 1, 2.0);
-    assert_eq!(
-        set_sends(&xa2, ComInterfaceId::XAudio2SourceVoice, early, &[send]),
-        HRESULT_S_OK
-    );
-    assert_eq!(
-        set_sends(&xa2, ComInterfaceId::XAudio2SourceVoice, late, &[send]),
-        HRESULT_S_OK
-    );
-    submit_f32(&xa2, early, &[0.25; 10]);
-    submit_f32(&xa2, late, &[0.5; 5]);
+    drop(tables.mastering_voices.insert(
+        master,
+        MasteringVoiceState {
+            common: master_common,
+        },
+    ));
+    let sub_common = match VoiceCommonState::new(eng, 0, 2, 48_000) {
+        Ok(c) => c,
+        Err(err) => panic!("sub common: {err}"),
+    };
+    drop(tables.submix_voices.insert(
+        sub,
+        SubmixVoiceState {
+            common: sub_common,
+            processing_stage: 0,
+            last_pumped_at: None,
+        },
+    ));
 
     let base = Instant::now();
     let ns_for = |f: u64| Duration::from_nanos(f.saturating_mul(1_000_000_000).div_ceil(48_000));
+    drop(
+        tables
+            .source_voices
+            .insert(early, make_direct_source(eng, sub, vec![0.25; 10], base)),
+    );
+    drop(tables.source_voices.insert(
+        late,
+        make_direct_source(eng, sub, vec![0.5; 5], base + ns_for(5)),
+    ));
+
     let mut chunks = Vec::new();
-    {
-        let mut tables = match xa2.inner.lock_tables() {
-            Ok(g) => g,
-            Err(err) => panic!("lock: {err}"),
-        };
-        if let Some(v) = tables.source_voices.get_mut(&early) {
-            v.started = true;
-            v.started_at = Some(base);
-        }
-        if let Some(v) = tables.source_voices.get_mut(&late) {
-            v.started = true;
-            v.started_at = Some(base + ns_for(5));
-        }
-        pump_engine_routed_voices(&mut tables, eng, base + ns_for(10), &mut chunks, None);
-    }
+    pump_engine_routed_voices(&mut tables, eng, base + ns_for(10), &mut chunks, None);
     let stereo: Vec<f32> = chunks.into_iter().flat_map(|(_, pcm)| pcm).collect();
     assert_eq!(stereo.len(), 20);
     for f in 0..5usize {
@@ -161,11 +191,6 @@ fn sources_starting_at_different_offsets_align_within_quantum() {
     for f in 5..10usize {
         assert!((stereo[f * 2] - 0.75).abs() < 1.0e-5, "frame {f}");
     }
-    xa2.release_com(ComInterfaceId::XAudio2SourceVoice.as_u32(), early);
-    xa2.release_com(ComInterfaceId::XAudio2SourceVoice.as_u32(), late);
-    xa2.release_com(ComInterfaceId::XAudio2SubmixVoice.as_u32(), sub);
-    xa2.release_com(ComInterfaceId::XAudio2MasteringVoice.as_u32(), master);
-    xa2.release_com(ComInterfaceId::XAudio2.as_u32(), eng);
 }
 
 #[test]
@@ -245,19 +270,19 @@ fn set_output_voices_preserves_send_filter_and_prunes_matrices() {
         xa2.invoke_com(src_id, src, 10, &set_f).return_value,
         HRESULT_S_OK
     );
-    let id_mat = [1.0f32, 0.0, 0.0, 1.0];
+    let custom_mat = [0.5f32, 0.25, 0.25, 0.5];
     let ok_mat = [
         ptr_u64(&raw const dropped_proxy),
         2,
         2,
-        ptr_u64(id_mat.as_ptr()),
+        ptr_u64(custom_mat.as_ptr()),
         0,
     ];
     let bad_mat = [
         ptr_u64(&raw const dropped_proxy),
         1,
         2,
-        ptr_u64(id_mat.as_ptr()),
+        ptr_u64(custom_mat.as_ptr()),
         0,
     ];
     assert_eq!(
@@ -279,14 +304,18 @@ fn set_output_voices_preserves_send_filter_and_prunes_matrices() {
         HRESULT_S_OK
     );
     assert_eq!(XAudio2FilterParameters::from_le_bytes(got_raw), lp);
-    let has_dropped = match xa2.inner.lock_tables() {
-        Ok(t) => t
-            .source_voices
-            .get(&src)
-            .is_some_and(|v| v.common.output_matrices.contains_key(&dropped)),
-        Err(err) => panic!("lock: {err}"),
-    };
-    assert!(!has_dropped);
+    let mut read_mat = [0.0f32; 4];
+    let query_mat_args = [
+        ptr_u64(&raw const dropped_proxy),
+        2,
+        2,
+        ptr_u64(read_mat.as_mut_ptr()),
+    ];
+    assert_eq!(
+        xa2.invoke_com(src_id, src, 17, &query_mat_args).status,
+        ApiStatus::Ok
+    );
+    assert_eq!(read_mat, [1.0, 0.0, 0.0, 1.0]);
     xa2.release_com(src_id, src);
     xa2.release_com(sub_iface.as_u32(), kept);
     xa2.release_com(sub_iface.as_u32(), dropped);
@@ -296,7 +325,7 @@ fn set_output_voices_preserves_send_filter_and_prunes_matrices() {
 
 #[test]
 fn public_com_start_and_pump_affected_voices_submits_routed_audio() {
-    let recorder = Arc::new(RecordingBackend::default());
+    let recorder = Arc::new(TestFrameRecorder::new());
     let xa2 = XAudio2Module::new(Arc::clone(&recorder) as Arc<dyn AudioBackend>);
     let mut out_eng: u64 = 0;
     let res = uvr_runtime_core::ApiModule::invoke(
@@ -331,25 +360,24 @@ fn public_com_start_and_pump_affected_voices_submits_routed_audio() {
         xa2.invoke_com(src_id, src, 19, &[0, 0]).return_value,
         HRESULT_S_OK
     );
-    match xa2.inner.lock_tables() {
-        Ok(mut t) => {
-            if let Some(voice) = t.source_voices.get_mut(&src) {
-                voice.started_at = voice
-                    .started_at
-                    .and_then(|ts| ts.checked_sub(Duration::from_millis(15)));
-            }
-        }
-        Err(err) => panic!("lock: {err}"),
-    }
-    assert_eq!(
-        xa2.invoke_com(src_id, src, 12, &[u64::from(0.8f32.to_bits()), 0])
-            .return_value,
-        HRESULT_S_OK
-    );
-    let submitted_any = recorder.frames.lock().is_ok_and(|g| {
-        g.iter()
-            .any(|(id, pcm)| *id == master && pcm.iter().any(|&s| s != 0.0))
-    });
+    let after_start = Instant::now();
+    let rendered = match xa2.inner.ask(|reply| {
+        XAudio2Command::Voice(XAudio2VoiceCommand::SetVolume {
+            kind: VoiceKind::Source,
+            handle: src,
+            volume: 0.8,
+            now: after_start + Duration::from_millis(15),
+            reply,
+        })
+    }) {
+        Ok(Ok(rendered)) => rendered,
+        Ok(Err(err)) | Err(err) => panic!("set volume failed: {err}"),
+    };
+    xa2.inner.submit_rendered(&rendered);
+    let submitted_any = recorder
+        .take_chunks()
+        .iter()
+        .any(|(id, pcm)| *id == master && pcm.iter().any(|&s| s != 0.0));
     assert!(submitted_any);
 
     xa2.release_com(src_id, src);
@@ -360,7 +388,7 @@ fn public_com_start_and_pump_affected_voices_submits_routed_audio() {
 
 #[test]
 fn second_mastering_voice_receives_explicit_sends() {
-    let (xa2, eng) = new_engine();
+    let (xa2, eng, recorder) = new_recorded_engine();
     let master1 = create_master(&xa2, eng, 2, 48_000);
     let master2 = create_master(&xa2, eng, 2, 48_000);
     let m2_p = make_proxy(ComInterfaceId::XAudio2MasteringVoice, master2);
@@ -374,25 +402,10 @@ fn second_mastering_voice_receives_explicit_sends() {
         HRESULT_S_OK
     );
     submit_f32(&xa2, src, &[0.5; 4]);
-    let mut chunks = Vec::new();
     let base = Instant::now();
-    {
-        let mut tables = match xa2.inner.lock_tables() {
-            Ok(g) => g,
-            Err(err) => panic!("lock: {err}"),
-        };
-        if let Some(v) = tables.source_voices.get_mut(&src) {
-            v.started = true;
-            v.started_at = Some(base);
-        }
-        pump_engine_routed_voices(
-            &mut tables,
-            eng,
-            base + Duration::from_millis(1),
-            &mut chunks,
-            None,
-        );
-    }
+    start_source_at(&xa2, src, base);
+    assert!(!pump_active_at(&xa2, base + Duration::from_millis(1)));
+    let chunks = recorder.take_chunks();
     assert!(
         chunks
             .iter()
@@ -406,7 +419,7 @@ fn second_mastering_voice_receives_explicit_sends() {
 
 #[test]
 fn submix_resampling_and_filter_tail_drain() {
-    let (xa2, eng) = new_engine();
+    let (xa2, eng, recorder) = new_recorded_engine();
     let sub_24k = create_submix(&xa2, eng, 1, 24_000, XAUDIO2_VOICE_USEFILTER, 0, 0);
     let master = create_master(&xa2, eng, 2, 48_000);
     let sub_p = make_proxy(ComInterfaceId::XAudio2SubmixVoice, sub_24k);
@@ -456,24 +469,10 @@ fn submix_resampling_and_filter_tail_drain() {
         HRESULT_S_OK
     );
     submit_f32(&xa2, src, &[1.0; 96]);
-    assert!(rms_f64(&pump_routed(&xa2, eng, &[src], 96)) > 0.01);
-    let mut tail_chunks = Vec::new();
-    let mut tail_active = false;
-    {
-        let mut tables = match xa2.inner.lock_tables() {
-            Ok(g) => g,
-            Err(err) => panic!("lock: {err}"),
-        };
-        let now = Instant::now() + Duration::from_millis(2);
-        pump_engine_routed_voices(
-            &mut tables,
-            eng,
-            now,
-            &mut tail_chunks,
-            Some(&mut tail_active),
-        );
-    }
-    let tail_pcm: Vec<f32> = tail_chunks.into_iter().flat_map(|(_, pcm)| pcm).collect();
+    let (first_pcm, pumped_at) = pump_routed(&xa2, &recorder, eng, &[src], 96);
+    assert!(rms_f64(&first_pcm) > 0.01);
+    let tail_active = pump_active_at(&xa2, pumped_at + Duration::from_millis(2));
+    let tail_pcm = recorder.take_all_samples();
     assert!(rms_f64(&tail_pcm) > 1.0e-4 || tail_active);
     xa2.release_com(ComInterfaceId::XAudio2SourceVoice.as_u32(), src);
     xa2.release_com(sub_id, sub_24k);

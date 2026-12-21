@@ -1,30 +1,29 @@
 // SPDX-License-Identifier: MIT
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, RwLock};
+use std::sync::Arc;
 use std::time::Instant;
 
+use uvr_actor::{ActorHandle, AskError, ConsistentCell, Intake, ReplySender, spawn};
 use uvr_audio_codec::{
     PcmSampleFormat, Xma2StreamDecoder, decode_console_ima_adpcm_to_f32, decode_ima_adpcm_to_f32,
     decode_ms_adpcm_to_f32, decode_pcm_to_f32,
 };
-use uvr_bridge_abi::ComInterfaceId;
 use uvr_runtime_core::{AudioBackend, AudioFormat};
 
-use crate::error::AudioError;
+use crate::error::{AudioActorRole, AudioError};
 use crate::xaudio2_abi::{
     Guid, KSDATAFORMAT_SUBTYPE_IEEE_FLOAT, KSDATAFORMAT_SUBTYPE_PCM, WAVE_FORMAT_ADPCM,
     WAVE_FORMAT_CONSOLE_IMA_ADPCM, WAVE_FORMAT_EXTENSIBLE, WAVE_FORMAT_IEEE_FLOAT,
     WAVE_FORMAT_IMA_ADPCM, WAVE_FORMAT_PCM, WAVE_FORMAT_XMA2, WaveFormatEx,
     XAudio2FilterParameters,
 };
+use crate::xaudio2_actor::{XAudio2Actor, XAudio2Command};
 use crate::xaudio2_filter::VoiceFilterState;
 use crate::xaudio2_graph::submix_has_filter_tail;
-use crate::xaudio2_mixer::{MixerThread, QueuedAudioBuffer, advance_voice_at};
+use crate::xaudio2_mixer::{QueuedAudioBuffer, advance_voice_at};
+use crate::xaudio2_mixer_reactor::MixerReactorHandle;
 use crate::xaudio2_routing::pump_engine_routed_voices;
-
-const XAUDIO2_HANDLE_PREFIX: u64 = 0x5841_0000_0000_0000;
 
 pub(crate) struct EngineState {
     pub(crate) running: bool,
@@ -160,6 +159,15 @@ pub(crate) struct XAudio2Tables {
 }
 
 impl XAudio2Tables {
+    pub(crate) fn new() -> Self {
+        Self {
+            engines: HashMap::new(),
+            mastering_voices: HashMap::new(),
+            submix_voices: HashMap::new(),
+            source_voices: HashMap::new(),
+        }
+    }
+
     pub(crate) fn is_engine_running(&self, engine_handle: u64) -> bool {
         self.engines
             .get(&engine_handle)
@@ -194,63 +202,162 @@ impl XAudio2Tables {
             drop(submix.common.output_matrices.remove(&dest_handle));
         }
     }
+
+    pub(crate) fn pump_active_voices(&mut self, now: Instant) -> (Vec<(u64, Vec<f32>)>, bool) {
+        let mut rendered = Vec::new();
+        let mut has_active = false;
+        let running_engines: Vec<u64> = self
+            .engines
+            .iter()
+            .filter(|(_, e)| e.running)
+            .map(|(&id, _)| id)
+            .collect();
+        let mut routed_engines: Vec<u64> = Vec::new();
+        let voice_ids: Vec<u64> = self.source_voices.keys().copied().collect();
+        for voice_id in voice_ids {
+            let Some((engine_handle, has_sends)) = self
+                .source_voices
+                .get(&voice_id)
+                .map(|v| (v.common.engine_handle, v.common.sends.is_some()))
+            else {
+                continue;
+            };
+            if !running_engines.contains(&engine_handle) {
+                continue;
+            }
+            if has_sends {
+                if !routed_engines.contains(&engine_handle) {
+                    routed_engines.push(engine_handle);
+                }
+                continue;
+            }
+            let (master_handle, master_gain) = self.mastering_for_engine(engine_handle);
+            let Some(voice) = self.source_voices.get_mut(&voice_id) else {
+                continue;
+            };
+            if !voice.started || voice.queued_buffers.is_empty() {
+                continue;
+            }
+            let mut stereo = Vec::new();
+            advance_voice_at(voice, now, true, master_gain, master_handle, &mut stereo);
+            if master_handle.is_some() && !stereo.is_empty() {
+                rendered.push((voice_id, stereo));
+            }
+            if voice.started && !voice.queued_buffers.is_empty() {
+                has_active = true;
+            }
+        }
+        for submix in self.submix_voices.values() {
+            let eh = submix.common.engine_handle;
+            if running_engines.contains(&eh)
+                && !routed_engines.contains(&eh)
+                && submix_has_filter_tail(submix)
+            {
+                routed_engines.push(eh);
+            }
+        }
+        for engine_handle in routed_engines {
+            pump_engine_routed_voices(
+                self,
+                engine_handle,
+                now,
+                &mut rendered,
+                Some(&mut has_active),
+            );
+        }
+        (rendered, has_active)
+    }
+}
+
+pub(crate) fn submit_rendered_chunks(backend: &dyn AudioBackend, chunks: &[(u64, Vec<f32>)]) {
+    for (voice_handle, stereo) in chunks {
+        if !stereo.is_empty()
+            && let Err(err) = backend.submit_voice_frames(*voice_handle, stereo)
+        {
+            eprintln!("uvr-hle-audio: audio backend submit failed: {err}");
+        }
+    }
+}
+
+pub(crate) fn pump_actor_active_voices(
+    actor: &ActorHandle<XAudio2Command>,
+    backend: &dyn AudioBackend,
+    now: Instant,
+) -> Result<bool, AskError> {
+    let (rendered, has_active) =
+        actor.ask(|reply| XAudio2Command::PumpActiveVoices { now, reply })?;
+    submit_rendered_chunks(backend, &rendered);
+    Ok(has_active)
 }
 
 pub(crate) struct XAudio2Inner {
-    next_handle: AtomicU64,
-    tables: Mutex<XAudio2Tables>,
-    backend: RwLock<Arc<dyn AudioBackend>>,
+    actor: Option<ActorHandle<XAudio2Command>>,
+    backend: ConsistentCell<Arc<dyn AudioBackend>>,
     fallback: Arc<dyn AudioBackend>,
-    mixer: Mutex<Option<MixerThread>>,
+    pub(crate) mixer: ConsistentCell<Option<Arc<MixerReactorHandle>>>,
 }
 
 impl XAudio2Inner {
-    pub(crate) fn new(fallback: Arc<dyn AudioBackend>) -> Self {
-        Self {
-            next_handle: AtomicU64::new(1),
-            tables: Mutex::new(XAudio2Tables {
-                engines: HashMap::new(),
-                mastering_voices: HashMap::new(),
-                submix_voices: HashMap::new(),
-                source_voices: HashMap::new(),
-            }),
-            backend: RwLock::new(Arc::clone(&fallback)),
+    pub(crate) fn new_arc(fallback: Arc<dyn AudioBackend>) -> Arc<Self> {
+        let actor = match spawn("uvr-xaudio2", Intake::unbounded(), XAudio2Actor::new()) {
+            Ok(handle) => Some(handle),
+            Err(err) => {
+                eprintln!("uvr-hle-audio: failed to spawn xaudio2 actor: {err}");
+                None
+            }
+        };
+        Arc::new(Self {
+            actor,
+            backend: ConsistentCell::new(Arc::clone(&fallback)),
             fallback,
-            mixer: Mutex::new(None),
-        }
+            mixer: ConsistentCell::new(None),
+        })
     }
 
-    pub(crate) fn alloc_handle(&self, iface: ComInterfaceId) -> u64 {
-        let seq = self.next_handle.fetch_add(1, Ordering::Relaxed);
-        XAUDIO2_HANDLE_PREFIX | (u64::from(iface.as_u32()) << 40) | (seq & 0x00FF_FFFF_FFFF)
-    }
-
-    pub(crate) fn lock_tables(&self) -> Result<MutexGuard<'_, XAudio2Tables>, AudioError> {
-        self.tables.lock().map_err(|_| AudioError::StatePoisoned)
+    pub(crate) fn ask<R, F>(&self, build: F) -> Result<R, AudioError>
+    where
+        F: FnOnce(ReplySender<R>) -> XAudio2Command,
+        R: Send + 'static,
+    {
+        let Some(actor) = &self.actor else {
+            return Err(AudioError::ActorUnavailable {
+                actor: AudioActorRole::XAudio2,
+            });
+        };
+        actor
+            .ask(build)
+            .map_err(|source| AudioError::ActorAskFailed {
+                actor: AudioActorRole::XAudio2,
+                source,
+            })
     }
 
     pub(crate) fn backend(&self) -> Arc<dyn AudioBackend> {
-        self.backend
-            .read()
-            .map_or_else(|_| Arc::clone(&self.fallback), |guard| Arc::clone(&guard))
+        Arc::clone(&self.backend.read())
     }
 
-    pub(crate) fn attach_backend(self: &Arc<Self>, backend: Arc<dyn AudioBackend>) {
-        if let Ok(mut slot) = self.backend.write() {
-            *slot = backend;
-        }
-        if let Ok(mut mixer_slot) = self.mixer.lock()
-            && mixer_slot.is_none()
+    pub(crate) fn attach_backend(&self, backend: Arc<dyn AudioBackend>) {
+        let prev = self.backend.modify(|cur| (backend, Arc::clone(cur)));
+        drop(prev);
+        if self.mixer.read().is_none()
+            && let Some(actor) = &self.actor
+            && let Some(spawned) =
+                MixerReactorHandle::spawn(actor.downgrade(), self.backend.reader())
         {
-            *mixer_slot = MixerThread::spawn(Arc::downgrade(self));
+            let candidate = Arc::new(spawned);
+            let extra = self.mixer.modify(|cur| match cur {
+                Some(existing) => (Some(Arc::clone(existing)), Some(Arc::clone(&candidate))),
+                None => (Some(Arc::clone(&candidate)), None),
+            });
+            if let Some(unused) = extra {
+                unused.stop_and_wait();
+            }
         }
         self.notify_mixer();
     }
 
     pub(crate) fn notify_mixer(&self) {
-        if let Ok(mixer_slot) = self.mixer.lock()
-            && let Some(mixer) = mixer_slot.as_ref()
-        {
+        if let Some(mixer) = self.mixer.read().as_ref() {
             mixer.notify();
         }
     }
@@ -260,97 +367,18 @@ impl XAudio2Inner {
             return;
         }
         let backend = self.backend();
-        for (voice_handle, stereo) in chunks {
-            if !stereo.is_empty()
-                && let Err(err) = backend.submit_voice_frames(*voice_handle, stereo)
-            {
-                eprintln!("uvr-hle-audio: audio backend submit failed: {err}");
-            }
-        }
-    }
-
-    pub(crate) fn pump_active_voices(&self, now: Instant) -> bool {
-        let mut rendered = Vec::new();
-        let mut has_active = false;
-        if let Ok(mut tables) = self.tables.lock() {
-            let running_engines: Vec<u64> = tables
-                .engines
-                .iter()
-                .filter(|(_, e)| e.running)
-                .map(|(&id, _)| id)
-                .collect();
-            let mut routed_engines: Vec<u64> = Vec::new();
-            let voice_ids: Vec<u64> = tables.source_voices.keys().copied().collect();
-            for voice_id in voice_ids {
-                let Some((engine_handle, has_sends)) = tables
-                    .source_voices
-                    .get(&voice_id)
-                    .map(|v| (v.common.engine_handle, v.common.sends.is_some()))
-                else {
-                    continue;
-                };
-                if !running_engines.contains(&engine_handle) {
-                    continue;
-                }
-                if has_sends {
-                    if !routed_engines.contains(&engine_handle) {
-                        routed_engines.push(engine_handle);
-                    }
-                    continue;
-                }
-                let (master_handle, master_gain) = tables.mastering_for_engine(engine_handle);
-                let Some(voice) = tables.source_voices.get_mut(&voice_id) else {
-                    continue;
-                };
-                if !voice.started || voice.queued_buffers.is_empty() {
-                    continue;
-                }
-                let mut stereo = Vec::new();
-                advance_voice_at(voice, now, true, master_gain, master_handle, &mut stereo);
-                if master_handle.is_some() && !stereo.is_empty() {
-                    rendered.push((voice_id, stereo));
-                }
-                if voice.started && !voice.queued_buffers.is_empty() {
-                    has_active = true;
-                }
-            }
-            for submix in tables.submix_voices.values() {
-                let eh = submix.common.engine_handle;
-                if running_engines.contains(&eh)
-                    && !routed_engines.contains(&eh)
-                    && submix_has_filter_tail(submix)
-                {
-                    routed_engines.push(eh);
-                }
-            }
-            for engine_handle in routed_engines {
-                pump_engine_routed_voices(
-                    &mut tables,
-                    engine_handle,
-                    now,
-                    &mut rendered,
-                    Some(&mut has_active),
-                );
-            }
-        }
-        self.submit_rendered(&rendered);
-        has_active
+        submit_rendered_chunks(backend.as_ref(), chunks);
     }
 
     pub(crate) fn detach_backend(&self) {
-        if let Ok(mut mixer_slot) = self.mixer.lock()
-            && let Some(mut mixer) = mixer_slot.take()
-        {
-            mixer.stop_and_join();
+        let prev_mixer = self.mixer.modify(|cur| (None, cur.clone()));
+        if let Some(mixer) = prev_mixer {
+            mixer.stop_and_wait();
         }
-        let prev = if let Ok(mut slot) = self.backend.write() {
-            Some(std::mem::replace(&mut *slot, Arc::clone(&self.fallback)))
-        } else {
-            None
-        };
-        if let Some(active) = prev
-            && let Err(err) = active.flush()
-        {
+        let prev = self
+            .backend
+            .modify(|cur| (Arc::clone(&self.fallback), Arc::clone(cur)));
+        if let Err(err) = prev.flush() {
             eprintln!("uvr-hle-audio: audio backend flush on shutdown failed: {err}");
         }
     }
@@ -358,10 +386,14 @@ impl XAudio2Inner {
 
 impl Drop for XAudio2Inner {
     fn drop(&mut self) {
-        if let Ok(mut mixer_slot) = self.mixer.lock()
-            && let Some(mut mixer) = mixer_slot.take()
+        let prev_mixer = self.mixer.modify(|cur| (None, cur.clone()));
+        if let Some(mixer) = prev_mixer {
+            mixer.stop_and_wait();
+        }
+        if let Some(actor) = self.actor.take()
+            && let Err(err) = actor.stop_and_wait()
         {
-            mixer.stop_and_join();
+            eprintln!("uvr-hle-audio: xaudio2 actor stop failed: {err}");
         }
     }
 }

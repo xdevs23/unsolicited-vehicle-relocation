@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-use std::collections::VecDeque;
-use std::collections::hash_map::Entry;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -14,7 +12,7 @@ use uvr_runtime_core::{
 
 use crate::error::{
     AudioError, HRESULT_E_INVALIDARG, HRESULT_E_NOINTERFACE, HRESULT_E_NOTIMPL, HRESULT_S_OK,
-    XAUDIO2_E_INVALID_CALL, report_error,
+    report_error,
 };
 use crate::xaudio2_abi::{
     DEFAULT_CHANNELS, DEFAULT_SAMPLE_RATE_HZ, Guid, IID_IUNKNOWN, IID_IXAUDIO2,
@@ -23,15 +21,11 @@ use crate::xaudio2_abi::{
     XAUDIO2_DEFAULT_FREQ_RATIO, XAUDIO2_DLL_NAME, XAUDIO2_MAX_FREQ_RATIO, XAUDIO2_MIN_FREQ_RATIO,
     XAUDIO2_SOURCE_VOICE_VALID_FLAGS,
 };
-use crate::xaudio2_graph::{has_live_sender_to, max_destination_voices, validate_and_build_sends};
-use crate::xaudio2_state::{
-    EngineState, MasteringVoiceState, SourceVoiceState, VoiceCommonState, XAudio2Inner,
-    validate_wave_format,
-};
-use crate::xaudio2_submix::read_send_list;
+use crate::xaudio2_actor::{VoiceCmdError, XAudio2Command};
+use crate::xaudio2_state::{VoiceCommonState, XAudio2Inner, validate_wave_format};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum XAudio2Interface {
+pub(crate) enum XAudio2Interface {
     Engine,
     MasteringVoice,
     SubmixVoice,
@@ -59,7 +53,7 @@ impl XAudio2Module {
     #[must_use]
     pub(crate) fn new(fallback: Arc<dyn AudioBackend>) -> Self {
         Self {
-            inner: Arc::new(XAudio2Inner::new(fallback)),
+            inner: XAudio2Inner::new_arc(fallback),
         }
     }
 
@@ -70,8 +64,11 @@ impl XAudio2Module {
         if let Err(err) = validate_ptr_alignment::<u64>(ppv_ptr) {
             return com_error(&AudioError::from(err));
         }
-        let exists = match self.inner.lock_tables() {
-            Ok(tables) => tables.engines.contains_key(&handle),
+        let exists = match self
+            .inner
+            .ask(|reply| XAudio2Command::EngineExists { handle, reply })
+        {
+            Ok(exists) => exists,
             Err(err) => return com_error(&err),
         };
         if !exists {
@@ -134,20 +131,16 @@ impl XAudio2Module {
             Ok(common) => common,
             Err(err) => return com_error(&err),
         };
-        let mut tables = match self.inner.lock_tables() {
-            Ok(guard) => guard,
-            Err(err) => return com_error(&err),
-        };
-        if !tables.engines.contains_key(&engine_handle) {
-            return com_error(&AudioError::InvalidHandle);
-        }
-        let handle = self
+        let created = match self
             .inner
-            .alloc_handle(ComInterfaceId::XAudio2MasteringVoice);
-        let Entry::Vacant(vacant) = tables.mastering_voices.entry(handle) else {
-            return com_error(&AudioError::Overflow);
+            .ask(|reply| XAudio2Command::CreateMasteringVoice {
+                engine_handle,
+                common,
+                reply,
+            }) {
+            Ok(Ok(handle)) => handle,
+            Ok(Err(err)) | Err(err) => return com_error(&err),
         };
-        let created = *vacant.insert_entry(MasteringVoiceState { common }).key();
         ComCallOutcome {
             status: ApiStatus::Ok,
             return_value: HRESULT_S_OK,
@@ -213,7 +206,7 @@ impl XAudio2Module {
             return com_hresult(HRESULT_E_INVALIDARG);
         };
         let send_list_ptr = args.get(5).copied().unwrap_or(0);
-        let mut common = match VoiceCommonState::new(
+        let common = match VoiceCommonState::new(
             engine_handle,
             flags,
             u32::from(format.channels),
@@ -222,40 +215,19 @@ impl XAudio2Module {
             Ok(common) => common,
             Err(err) => return com_error(&err),
         };
-        let mut tables = match self.inner.lock_tables() {
-            Ok(guard) => guard,
+        let created = match self.inner.ask(|reply| XAudio2Command::CreateSourceVoice {
+            engine_handle,
+            common,
+            format,
+            codec,
+            max_frequency_ratio,
+            send_list_ptr,
+            reply,
+        }) {
+            Ok(Ok(handle)) => handle,
+            Ok(Err(err)) => return voice_cmd_error(err),
             Err(err) => return com_error(&err),
         };
-        if !tables.engines.contains_key(&engine_handle) {
-            return com_error(&AudioError::InvalidHandle);
-        }
-        let max_sends = max_destination_voices(&tables, engine_handle);
-        let raw_sends = match read_send_list(send_list_ptr, max_sends) {
-            Ok(parsed) => parsed,
-            Err(hr) => return com_hresult(hr),
-        };
-        match validate_and_build_sends(&tables, engine_handle, None, None, raw_sends) {
-            Ok(sends) => common.sends = sends,
-            Err(hr) => return com_hresult(hr),
-        }
-        let handle = self.inner.alloc_handle(ComInterfaceId::XAudio2SourceVoice);
-        let Entry::Vacant(vacant) = tables.source_voices.entry(handle) else {
-            return com_error(&AudioError::Overflow);
-        };
-        let created = *vacant
-            .insert_entry(SourceVoiceState {
-                common,
-                format,
-                codec,
-                started: false,
-                started_at: None,
-                completed_samples: 0,
-                queued_buffers: VecDeque::new(),
-                frequency_ratio: 1.0_f32.min(max_frequency_ratio),
-                max_frequency_ratio,
-                phase_q32: 0,
-            })
-            .key();
         ComCallOutcome {
             status: ApiStatus::Ok,
             return_value: HRESULT_S_OK,
@@ -270,30 +242,15 @@ impl XAudio2Module {
 
     fn set_engine_running(&self, handle: u64, running: bool) -> ComCallOutcome {
         let now = Instant::now();
-        let mut stopped_voices = Vec::new();
-        {
-            let mut tables = match self.inner.lock_tables() {
-                Ok(guard) => guard,
-                Err(err) => return com_error(&err),
-            };
-            let Some(engine) = tables.engines.get_mut(&handle) else {
-                return com_error(&AudioError::InvalidHandle);
-            };
-            let was_running = engine.running;
-            engine.running = running;
-            for (&voice_id, voice) in &mut tables.source_voices {
-                if voice.common.engine_handle != handle {
-                    continue;
-                }
-                if was_running && !running {
-                    voice.advance_clock(now, true);
-                    voice.started_at = None;
-                    stopped_voices.push(voice_id);
-                } else if !was_running && running && voice.started {
-                    voice.started_at = Some(now);
-                }
-            }
-        }
+        let stopped_voices = match self.inner.ask(|reply| XAudio2Command::SetEngineRunning {
+            handle,
+            running,
+            now,
+            reply,
+        }) {
+            Ok(Ok(voices)) => voices,
+            Ok(Err(err)) | Err(err) => return com_error(&err),
+        };
         if !stopped_voices.is_empty() {
             let backend = self.inner.backend();
             for voice_id in stopped_voices {
@@ -348,15 +305,13 @@ impl ApiModule for XAudio2Module {
         if let Err(err) = validate_ptr_alignment::<u64>(out_ptr) {
             return call_error(&AudioError::from(err));
         }
-        let mut tables = match self.inner.lock_tables() {
-            Ok(guard) => guard,
-            Err(err) => return call_error(&err),
+        let created = match self
+            .inner
+            .ask(|reply| XAudio2Command::CreateEngine { reply })
+        {
+            Ok(Ok(handle)) => handle,
+            Ok(Err(err)) | Err(err) => return call_error(&err),
         };
-        let handle = self.inner.alloc_handle(ComInterfaceId::XAudio2);
-        let Entry::Vacant(vacant) = tables.engines.entry(handle) else {
-            return call_error(&AudioError::Overflow);
-        };
-        let created = *vacant.insert_entry(EngineState { running: true }).key();
         CallOutcome {
             status: ApiStatus::Ok,
             return_value: HRESULT_S_OK,
@@ -391,34 +346,12 @@ impl ComDispatcher for XAudio2Module {
         let Some(iface) = XAudio2Interface::from_raw(iface_id) else {
             return;
         };
-        match self.inner.lock_tables() {
-            Ok(mut tables) => match iface {
-                XAudio2Interface::Engine => tables.engines.retain(|&id, _| id != handle),
-                XAudio2Interface::MasteringVoice => {
-                    if has_live_sender_to(&tables, handle) {
-                        eprintln!(
-                            "uvr-hle-audio: refusing DestroyVoice on mastering voice {handle:#x} with live senders ({XAUDIO2_E_INVALID_CALL:#x})"
-                        );
-                        return;
-                    }
-                    tables.mastering_voices.retain(|&id, _| id != handle);
-                    tables.remove_dest_references(handle);
-                }
-                XAudio2Interface::SubmixVoice => {
-                    if has_live_sender_to(&tables, handle) {
-                        eprintln!(
-                            "uvr-hle-audio: refusing DestroyVoice on submix voice {handle:#x} with live senders ({XAUDIO2_E_INVALID_CALL:#x})"
-                        );
-                        return;
-                    }
-                    tables.submix_voices.retain(|&id, _| id != handle);
-                    tables.remove_dest_references(handle);
-                }
-                XAudio2Interface::SourceVoice => {
-                    tables.source_voices.retain(|&id, _| id != handle);
-                }
-            },
-            Err(err) => report_error(&err),
+        if let Err(err) = self.inner.ask(|reply| XAudio2Command::ReleaseCom {
+            iface,
+            handle,
+            reply,
+        }) {
+            report_error(&err);
         }
         if iface == XAudio2Interface::SourceVoice
             && let Err(err) = self.inner.backend().remove_voice(handle)
@@ -435,6 +368,13 @@ impl ComDispatcher for XAudio2Module {
 impl AudioBackendConsumer for XAudio2Module {
     fn attach_audio_backend(&self, backend: Arc<dyn AudioBackend>) {
         self.inner.attach_backend(backend);
+    }
+}
+
+pub(crate) fn voice_cmd_error(err: VoiceCmdError) -> ComCallOutcome {
+    match err {
+        VoiceCmdError::Audio(audio_err) => com_error(&audio_err),
+        VoiceCmdError::Hresult(hr) => com_hresult(hr),
     }
 }
 

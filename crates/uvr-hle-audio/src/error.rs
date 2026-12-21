@@ -4,6 +4,7 @@ use std::error::Error;
 use std::fmt;
 use std::io;
 
+use uvr_actor::AskError;
 use uvr_guest_mem::GuestMemError;
 use uvr_runtime_core::{ApiStatus, CarrierVmError};
 
@@ -16,18 +17,52 @@ pub(crate) const HRESULT_E_OUTOFMEMORY: u64 = 0x8007_000E;
 pub(crate) const HRESULT_E_INVALIDARG: u64 = 0x8007_0057;
 pub(crate) const XAUDIO2_E_INVALID_CALL: u64 = 0x8896_0001;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AudioActorRole {
+    XAudio2,
+    Wasapi,
+    XApu,
+    AcpHal,
+    Chad,
+}
+
+impl fmt::Display for AudioActorRole {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let name = match self {
+            Self::XAudio2 => "xaudio2",
+            Self::Wasapi => "wasapi",
+            Self::XApu => "xapu",
+            Self::AcpHal => "acphal",
+            Self::Chad => "chad",
+        };
+        f.write_str(name)
+    }
+}
+
 #[derive(Debug)]
 pub enum AudioError {
     NullPointer,
-    InvalidAlignment { alignment: u64 },
+    InvalidAlignment {
+        alignment: u64,
+    },
     InvalidArgument,
     InvalidHandle,
     OutOfMemory,
     Overflow,
-    StatePoisoned,
+    ActorUnavailable {
+        actor: AudioActorRole,
+    },
+    ActorAskFailed {
+        actor: AudioActorRole,
+        source: AskError,
+    },
     SystemPageSizeUnavailable,
-    MmapFailed { source: io::Error },
-    CarrierEventFailed { source: CarrierVmError },
+    MmapFailed {
+        source: io::Error,
+    },
+    CarrierEventFailed {
+        source: CarrierVmError,
+    },
 }
 
 impl AudioError {
@@ -44,7 +79,8 @@ impl AudioError {
                 source: CarrierVmError::OutOfMemory,
             } => HRESULT_E_OUTOFMEMORY,
             Self::Overflow
-            | Self::StatePoisoned
+            | Self::ActorUnavailable { .. }
+            | Self::ActorAskFailed { .. }
             | Self::SystemPageSizeUnavailable
             | Self::CarrierEventFailed { .. } => HRESULT_E_FAIL,
         }
@@ -53,7 +89,7 @@ impl AudioError {
     #[must_use]
     pub const fn api_status(&self) -> ApiStatus {
         match self {
-            Self::StatePoisoned => ApiStatus::Fault,
+            Self::ActorUnavailable { .. } | Self::ActorAskFailed { .. } => ApiStatus::Fault,
             Self::NullPointer
             | Self::InvalidAlignment { .. }
             | Self::InvalidArgument
@@ -78,7 +114,10 @@ impl fmt::Display for AudioError {
             Self::InvalidHandle => f.write_str("unknown audio HLE handle"),
             Self::OutOfMemory => f.write_str("audio HLE heap or queue capacity exhausted"),
             Self::Overflow => f.write_str("audio HLE address or size overflow"),
-            Self::StatePoisoned => f.write_str("audio HLE internal lock poisoned"),
+            Self::ActorUnavailable { actor } => write!(f, "audio HLE {actor} actor unavailable"),
+            Self::ActorAskFailed { actor, source } => {
+                write!(f, "audio HLE {actor} actor ask failed: {source}")
+            }
             Self::SystemPageSizeUnavailable => {
                 f.write_str("system page size query via sysconf failed")
             }
@@ -93,6 +132,7 @@ impl fmt::Display for AudioError {
 impl Error for AudioError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
+            Self::ActorAskFailed { source, .. } => Some(source),
             Self::MmapFailed { source } => Some(source),
             Self::CarrierEventFailed { source } => Some(source),
             Self::NullPointer
@@ -101,7 +141,7 @@ impl Error for AudioError {
             | Self::InvalidHandle
             | Self::OutOfMemory
             | Self::Overflow
-            | Self::StatePoisoned
+            | Self::ActorUnavailable { .. }
             | Self::SystemPageSizeUnavailable => None,
         }
     }

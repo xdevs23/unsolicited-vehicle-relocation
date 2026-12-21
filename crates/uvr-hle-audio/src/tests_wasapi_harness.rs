@@ -2,9 +2,10 @@
 
 use std::num::NonZeroU64;
 use std::ptr;
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use uvr_actor::{ConsistentCell, ReactorWaker};
 use uvr_bridge_abi::ComInterfaceId;
 use uvr_guest_mem::GuestBuffer;
 use uvr_runtime_core::{
@@ -15,6 +16,7 @@ use uvr_runtime_core::{
 };
 
 use crate::error::HRESULT_S_OK;
+use crate::reactor_wake::EventFdWaker;
 use crate::sink::SilentAudioSink;
 use crate::tests::ptr_u64;
 use crate::wasapi::WasapiModule;
@@ -22,48 +24,42 @@ use crate::wasapi_abi::DataFlow;
 use crate::wasapi_guids::{CLSID_MMDEVICEENUMERATOR, IID_ICLASSFACTORY, IID_IMMDEVICEENUMERATOR};
 
 pub(crate) struct RecordingBackend {
-    submitted: Mutex<Vec<(u64, AudioBuffer)>>,
-    removed: Mutex<Vec<u64>>,
+    submitted: ConsistentCell<Vec<(u64, AudioBuffer)>>,
+    removed: ConsistentCell<Vec<u64>>,
 }
 
 impl RecordingBackend {
     pub(crate) fn new() -> Self {
         Self {
-            submitted: Mutex::new(Vec::new()),
-            removed: Mutex::new(Vec::new()),
+            submitted: ConsistentCell::new(Vec::new()),
+            removed: ConsistentCell::new(Vec::new()),
         }
     }
 
     pub(crate) fn take_buffers(&self) -> Vec<AudioBuffer> {
-        match self.submitted.lock() {
-            Ok(mut guard) => std::mem::take(&mut *guard)
-                .into_iter()
-                .map(|(_, buf)| buf)
-                .collect(),
-            Err(err) => panic!("recording backend lock poisoned: {err}"),
-        }
+        self.submitted
+            .modify(|cur| (Vec::new(), cur.clone()))
+            .into_iter()
+            .map(|(_, buf)| buf)
+            .collect()
     }
 
     pub(crate) fn take_voice_buffers(&self) -> Vec<(u64, AudioBuffer)> {
-        match self.submitted.lock() {
-            Ok(mut guard) => std::mem::take(&mut *guard),
-            Err(err) => panic!("recording backend lock poisoned: {err}"),
-        }
+        self.submitted.modify(|cur| (Vec::new(), cur.clone()))
     }
 
     pub(crate) fn take_removed_voices(&self) -> Vec<u64> {
-        match self.removed.lock() {
-            Ok(mut guard) => std::mem::take(&mut *guard),
-            Err(err) => panic!("recording backend lock poisoned: {err}"),
-        }
+        self.removed.modify(|cur| (Vec::new(), cur.clone()))
     }
 }
 
 impl AudioBackend for RecordingBackend {
     fn submit_buffer(&self, buffer: AudioBuffer) -> Result<(), RuntimeError> {
-        if let Ok(mut guard) = self.submitted.lock() {
-            guard.push((0, buffer));
-        }
+        self.submitted.modify(|cur| {
+            let mut next = cur.clone();
+            next.push((0, buffer));
+            (next, ())
+        });
         Ok(())
     }
 
@@ -87,16 +83,20 @@ impl AudioBackend for RecordingBackend {
             frames,
             samples,
         };
-        if let Ok(mut guard) = self.submitted.lock() {
-            guard.push((voice_id, buffer));
-        }
+        self.submitted.modify(|cur| {
+            let mut next = cur.clone();
+            next.push((voice_id, buffer));
+            (next, ())
+        });
         Ok(())
     }
 
     fn remove_voice(&self, voice_id: u64) -> Result<(), RuntimeError> {
-        if let Ok(mut guard) = self.removed.lock() {
-            guard.push(voice_id);
-        }
+        self.removed.modify(|cur| {
+            let mut next = cur.clone();
+            next.push(voice_id);
+            (next, ())
+        });
         Ok(())
     }
 
@@ -107,56 +107,50 @@ impl AudioBackend for RecordingBackend {
 
 pub(crate) const DUP_HANDLE_OFFSET: u64 = 0x1000_0000;
 
+#[derive(Clone)]
 struct HostLog {
     signals: Vec<NonZeroU64>,
     closed: Vec<NonZeroU64>,
 }
 
 pub(crate) struct RecordingCarrierHost {
-    log: Mutex<HostLog>,
-    wakeup: Condvar,
+    log: ConsistentCell<HostLog>,
+    waker: EventFdWaker,
 }
 
 impl RecordingCarrierHost {
     pub(crate) fn new() -> Self {
+        let waker = match EventFdWaker::new() {
+            Ok(w) => w,
+            Err(err) => panic!("carrier host eventfd creation failed: {err}"),
+        };
         Self {
-            log: Mutex::new(HostLog {
+            log: ConsistentCell::new(HostLog {
                 signals: Vec::new(),
                 closed: Vec::new(),
             }),
-            wakeup: Condvar::new(),
+            waker,
         }
     }
 
     pub(crate) fn signal_count(&self) -> usize {
-        match self.log.lock() {
-            Ok(guard) => guard.signals.len(),
-            Err(err) => panic!("carrier host lock poisoned: {err}"),
-        }
+        self.log.read().signals.len()
     }
 
     pub(crate) fn signaled_handles(&self) -> Vec<NonZeroU64> {
-        match self.log.lock() {
-            Ok(guard) => guard.signals.clone(),
-            Err(err) => panic!("carrier host lock poisoned: {err}"),
-        }
+        self.log.read().signals.clone()
     }
 
     pub(crate) fn closed_handles(&self) -> Vec<NonZeroU64> {
-        match self.log.lock() {
-            Ok(guard) => guard.closed.clone(),
-            Err(err) => panic!("carrier host lock poisoned: {err}"),
-        }
+        self.log.read().closed.clone()
     }
 
     pub(crate) fn wait_for_signals(&self, target_handle: NonZeroU64, min_count: usize) -> usize {
         let deadline = Instant::now() + Duration::from_secs(2);
-        let mut guard = match self.log.lock() {
-            Ok(g) => g,
-            Err(err) => panic!("carrier host lock poisoned: {err}"),
-        };
         loop {
-            let count = guard
+            let count = self
+                .log
+                .read()
                 .signals
                 .iter()
                 .filter(|&&h| h == target_handle)
@@ -169,10 +163,9 @@ impl RecordingCarrierHost {
                 return count;
             }
             let remaining = deadline.saturating_duration_since(now);
-            guard = match self.wakeup.wait_timeout(guard, remaining) {
-                Ok((g, _)) => g,
-                Err(err) => panic!("carrier host wait poisoned: {err}"),
-            };
+            if let Err(err) = self.waker.poll_wait(Some(remaining)) {
+                panic!("carrier host wait failed: {err}");
+            }
         }
     }
 }
@@ -192,10 +185,12 @@ impl CarrierHost for RecordingCarrierHost {
     }
 
     fn signal_event(&self, event_handle: NonZeroU64) -> Result<(), CarrierVmError> {
-        if let Ok(mut guard) = self.log.lock() {
-            guard.signals.push(event_handle);
-            self.wakeup.notify_all();
-        }
+        self.log.modify(|cur| {
+            let mut next = cur.clone();
+            next.signals.push(event_handle);
+            (next, ())
+        });
+        self.waker.wake();
         Ok(())
     }
 
@@ -209,9 +204,11 @@ impl CarrierHost for RecordingCarrierHost {
     }
 
     fn close_handle(&self, handle: NonZeroU64) -> Result<(), CarrierVmError> {
-        if let Ok(mut guard) = self.log.lock() {
-            guard.closed.push(handle);
-        }
+        self.log.modify(|cur| {
+            let mut next = cur.clone();
+            next.closed.push(handle);
+            (next, ())
+        });
         Ok(())
     }
 }

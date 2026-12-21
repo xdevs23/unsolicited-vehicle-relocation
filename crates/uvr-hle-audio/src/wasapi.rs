@@ -1,27 +1,21 @@
 // SPDX-License-Identifier: MIT
 #![forbid(unsafe_code)]
 
-use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, RwLock};
+use std::sync::Arc;
 
+use uvr_actor::{ActorHandle, ConsistentCell, Intake, Latest, ReplySender, spawn};
 use uvr_bridge_abi::ComInterfaceId;
-use uvr_guest_mem::GuestBuffer;
 use uvr_runtime_core::{
     ApiModule, ApiStatus, AudioBackend, AudioBackendConsumer, CallOutcome, CarrierHost,
     CarrierHostConsumer, ComCallOutcome, ComDispatcher, ComInvokeContext, ComInvokeOutcome,
     SymbolKey,
 };
 
-use crate::error::{AudioError, HRESULT_E_NOTIMPL, report_error};
-use crate::wasapi_client_state::AudioClientInner;
+use crate::error::{AudioActorRole, AudioError, HRESULT_E_NOTIMPL, report_error};
+use crate::wasapi_actor::WasapiActor;
+use crate::wasapi_cmd::WasapiCommand;
 use crate::wasapi_constants::{HRESULT_S_FALSE, MMDEVAPI_DLL_NAME};
 use crate::wasapi_io::{call_hresult, com_not_impl, completed};
-use crate::wasapi_pacer::QuantumPacer;
-use crate::wasapi_spatial_mix::SpatialStreamInner;
-use crate::wasapi_spatial_object::SpatialObjectInner;
-
-const WASAPI_HANDLE_PREFIX: u64 = 0x5741_0000_0000_0000;
 
 const fn is_wasapi_interface(iface: ComInterfaceId) -> bool {
     matches!(
@@ -40,181 +34,102 @@ const fn is_wasapi_interface(iface: ComInterfaceId) -> bool {
     )
 }
 
-pub(crate) struct WasapiTables {
-    pub(crate) class_factories: HashSet<u64>,
-    pub(crate) enumerators: HashSet<u64>,
-    pub(crate) collections: HashMap<u64, u32>,
-    pub(crate) devices: HashSet<u64>,
-    pub(crate) property_stores: HashSet<u64>,
-    pub(crate) format_enumerators: HashMap<u64, GuestBuffer>,
-    pub(crate) spatial_clients: HashSet<u64>,
-    pub(crate) spatial_streams: HashMap<u64, Arc<Mutex<SpatialStreamInner>>>,
-    pub(crate) spatial_objects: HashMap<u64, Arc<Mutex<SpatialObjectInner>>>,
-    pub(crate) audio_clients: HashMap<u64, Arc<Mutex<AudioClientInner>>>,
-    pub(crate) render_clients: HashMap<u64, Arc<Mutex<AudioClientInner>>>,
-}
-
-impl WasapiTables {
-    fn new() -> Self {
-        Self {
-            class_factories: HashSet::new(),
-            enumerators: HashSet::new(),
-            collections: HashMap::new(),
-            devices: HashSet::new(),
-            property_stores: HashSet::new(),
-            format_enumerators: HashMap::new(),
-            spatial_clients: HashSet::new(),
-            spatial_streams: HashMap::new(),
-            spatial_objects: HashMap::new(),
-            audio_clients: HashMap::new(),
-            render_clients: HashMap::new(),
-        }
-    }
-}
-
 pub(crate) struct WasapiInner {
-    next_handle: AtomicU64,
-    shutting_down: AtomicBool,
-    tables: Mutex<WasapiTables>,
-    backend: RwLock<Arc<dyn AudioBackend>>,
+    actor: Option<ActorHandle<WasapiCommand>>,
+    backend: ConsistentCell<Arc<dyn AudioBackend>>,
     fallback: Arc<dyn AudioBackend>,
-    carrier_host: RwLock<Option<Arc<dyn CarrierHost>>>,
+    carrier_host: Latest<Option<Arc<dyn CarrierHost>>>,
 }
 
 impl WasapiInner {
     fn new(fallback: Arc<dyn AudioBackend>) -> Self {
-        Self {
-            next_handle: AtomicU64::new(1),
-            shutting_down: AtomicBool::new(false),
-            tables: Mutex::new(WasapiTables::new()),
-            backend: RwLock::new(Arc::clone(&fallback)),
-            fallback,
-            carrier_host: RwLock::new(None),
-        }
-    }
-
-    pub(crate) fn is_shutting_down(&self) -> bool {
-        self.shutting_down.load(Ordering::Acquire)
-    }
-
-    pub(crate) fn alloc_handle(&self, iface: ComInterfaceId) -> u64 {
-        let seq = self.next_handle.fetch_add(1, Ordering::Relaxed);
-        WASAPI_HANDLE_PREFIX | (u64::from(iface.as_u32()) << 40) | (seq & 0x00FF_FFFF_FFFF)
-    }
-
-    pub(crate) fn lock_tables(&self) -> Result<MutexGuard<'_, WasapiTables>, AudioError> {
-        match self.tables.lock() {
-            Ok(guard) => Ok(guard),
+        let backend = ConsistentCell::new(Arc::clone(&fallback));
+        let actor = match spawn(
+            "uvr-wasapi",
+            Intake::unbounded(),
+            WasapiActor::new(backend.reader()),
+        ) {
+            Ok(handle) => Some(handle),
             Err(err) => {
-                eprintln!("uvr-hle-audio: WASAPI tables lock poisoned: {err}");
-                Err(AudioError::StatePoisoned)
-            }
-        }
-    }
-
-    pub(crate) fn backend(&self) -> Result<Arc<dyn AudioBackend>, AudioError> {
-        match self.backend.read() {
-            Ok(guard) => Ok(Arc::clone(&guard)),
-            Err(err) => {
-                eprintln!("uvr-hle-audio: WASAPI audio backend lock poisoned: {err}");
-                Err(AudioError::StatePoisoned)
-            }
-        }
-    }
-
-    pub(crate) fn carrier_host(&self) -> Result<Option<Arc<dyn CarrierHost>>, AudioError> {
-        match self.carrier_host.read() {
-            Ok(guard) => Ok(guard.clone()),
-            Err(err) => {
-                eprintln!("uvr-hle-audio: WASAPI carrier host lock poisoned: {err}");
-                Err(AudioError::StatePoisoned)
-            }
-        }
-    }
-
-    fn shutdown_all(&self) {
-        self.shutting_down.store(true, Ordering::Release);
-        let (streams, clients) = match self.tables.lock() {
-            Ok(tables) => {
-                let streams: Vec<Arc<Mutex<SpatialStreamInner>>> =
-                    tables.spatial_streams.values().map(Arc::clone).collect();
-                let mut clients: Vec<Arc<Mutex<AudioClientInner>>> =
-                    tables.audio_clients.values().map(Arc::clone).collect();
-                clients.extend(tables.render_clients.values().map(Arc::clone));
-                (streams, clients)
-            }
-            Err(err) => {
-                eprintln!("uvr-hle-audio: WASAPI tables lock poisoned during shutdown: {err}");
-                (Vec::new(), Vec::new())
-            }
-        };
-
-        let mut pacers: Vec<Arc<QuantumPacer>> = Vec::new();
-        for stream in &streams {
-            match stream.lock() {
-                Ok(mut inner) => {
-                    inner.started = false;
-                    if let Some(pacer) = inner.pacer.take() {
-                        pacers.push(pacer);
-                    }
-                }
-                Err(err) => {
-                    eprintln!("uvr-hle-audio: spatial stream lock poisoned during shutdown: {err}");
-                }
-            }
-        }
-        for client in &clients {
-            match client.lock() {
-                Ok(mut inner) => {
-                    inner.started = false;
-                    if let Some(pacer) = inner.pacer.take() {
-                        pacers.push(pacer);
-                    }
-                }
-                Err(err) => {
-                    eprintln!("uvr-hle-audio: audio client lock poisoned during shutdown: {err}");
-                }
-            }
-        }
-        for pacer in pacers {
-            pacer.shutdown();
-        }
-        let mut voice_ids: Vec<u64> = Vec::new();
-        for stream in &streams {
-            if let Ok(mut inner) = stream.lock() {
-                voice_ids.push(inner.voice_id);
-                let old_ev = inner.event_handle.take();
-                drop(inner);
-                drop(old_ev);
-            }
-        }
-        for client in &clients {
-            if let Ok(mut inner) = client.lock() {
-                voice_ids.push(inner.voice_id);
-                let old_ev = inner.event_handle.take();
-                drop(inner);
-                drop(old_ev);
-            }
-        }
-
-        let prev = match self.backend.write() {
-            Ok(mut slot) => Some(std::mem::replace(&mut *slot, Arc::clone(&self.fallback))),
-            Err(err) => {
-                eprintln!("uvr-hle-audio: WASAPI backend lock poisoned during shutdown: {err}");
+                eprintln!("uvr-hle-audio: failed to spawn wasapi actor: {err}");
                 None
             }
         };
-        if let Some(active) = prev {
-            for voice_id in voice_ids {
-                if let Err(err) = active.remove_voice(voice_id) {
+        Self {
+            actor,
+            backend,
+            fallback,
+            carrier_host: Latest::new(None),
+        }
+    }
+
+    pub(crate) fn ask<R, F>(&self, build: F) -> Result<R, AudioError>
+    where
+        F: FnOnce(ReplySender<R>) -> WasapiCommand,
+        R: Send + 'static,
+    {
+        let Some(actor) = &self.actor else {
+            return Err(AudioError::ActorUnavailable {
+                actor: AudioActorRole::Wasapi,
+            });
+        };
+        actor
+            .ask(build)
+            .map_err(|source| AudioError::ActorAskFailed {
+                actor: AudioActorRole::Wasapi,
+                source,
+            })
+    }
+
+    pub(crate) fn has_object(
+        &self,
+        iface: ComInterfaceId,
+        handle: u64,
+    ) -> Result<bool, AudioError> {
+        self.ask(|reply| WasapiCommand::HasObject {
+            iface,
+            handle,
+            reply,
+        })
+    }
+
+    pub(crate) fn backend(&self) -> Arc<dyn AudioBackend> {
+        Arc::clone(&self.backend.read())
+    }
+
+    pub(crate) fn carrier_host(&self) -> Option<Arc<dyn CarrierHost>> {
+        self.carrier_host.load().as_ref().as_ref().map(Arc::clone)
+    }
+
+    fn shutdown_all(&self) {
+        let retired = match self.ask(|reply| WasapiCommand::Shutdown { reply }) {
+            Ok(retired) => retired,
+            Err(err) => {
+                report_error(&err);
+                None
+            }
+        };
+        if let Some(resources) = &retired {
+            for pacer in &resources.pacers {
+                pacer.shutdown();
+            }
+        }
+        let prev = self
+            .backend
+            .modify(|cur| (Arc::clone(&self.fallback), Arc::clone(cur)));
+        if let Some(resources) = retired {
+            for voice_id in resources.voice_ids {
+                if let Err(err) = prev.remove_voice(voice_id) {
                     eprintln!(
                         "uvr-hle-audio: WASAPI remove_voice on shutdown failed (0x{voice_id:x}): {err}"
                     );
                 }
             }
-            if let Err(err) = active.flush() {
-                eprintln!("uvr-hle-audio: WASAPI audio backend flush on shutdown failed: {err}");
-            }
+            drop(resources.pacers);
+            drop(resources.events);
+        }
+        if let Err(err) = prev.flush() {
+            eprintln!("uvr-hle-audio: WASAPI audio backend flush on shutdown failed: {err}");
         }
     }
 }
@@ -222,6 +137,11 @@ impl WasapiInner {
 impl Drop for WasapiInner {
     fn drop(&mut self) {
         self.shutdown_all();
+        if let Some(actor) = self.actor.take()
+            && let Err(err) = actor.stop_and_wait()
+        {
+            eprintln!("uvr-hle-audio: wasapi actor stop failed: {err}");
+        }
     }
 }
 
@@ -340,53 +260,24 @@ impl ComDispatcher for WasapiModule {
         let Some(iface) = ComInterfaceId::from_u32(iface_id) else {
             return;
         };
-        let mut released_stream: Option<Arc<Mutex<SpatialStreamInner>>> = None;
-        let mut released_object: Option<Arc<Mutex<SpatialObjectInner>>> = None;
-        let mut released_client: Option<Arc<Mutex<AudioClientInner>>> = None;
-        let mut released_fmt_buf: Option<GuestBuffer> = None;
-        match self.inner.lock_tables() {
-            Ok(mut tables) => match iface {
-                ComInterfaceId::WasapiClassFactory => {
-                    tables.class_factories.retain(|&id| id != handle);
+        match self.inner.ask(|reply| WasapiCommand::ReleaseCom {
+            iface,
+            handle,
+            reply,
+        }) {
+            Ok(Some(retired)) => {
+                if let Some(pacer) = retired.pacer {
+                    pacer.shutdown();
                 }
-                ComInterfaceId::MMDeviceEnumerator => {
-                    tables.enumerators.retain(|&id| id != handle);
+                drop(retired.event);
+                let backend = self.inner.backend();
+                if let Err(err) = backend.remove_voice(retired.voice_id) {
+                    eprintln!("uvr-hle-audio: WASAPI remove_voice on release failed: {err}");
                 }
-                ComInterfaceId::MMDeviceCollection => {
-                    tables.collections.retain(|&id, _| id != handle);
-                }
-                ComInterfaceId::MMDevice => {
-                    tables.devices.retain(|&id| id != handle);
-                }
-                ComInterfaceId::PropertyStore => {
-                    tables.property_stores.retain(|&id| id != handle);
-                }
-                ComInterfaceId::AudioFormatEnumerator => {
-                    released_fmt_buf = tables.format_enumerators.remove(&handle);
-                }
-                ComInterfaceId::SpatialAudioClient => {
-                    tables.spatial_clients.retain(|&id| id != handle);
-                }
-                ComInterfaceId::SpatialAudioObjectRenderStream => {
-                    released_stream = tables.spatial_streams.remove(&handle);
-                }
-                ComInterfaceId::SpatialAudioObject => {
-                    released_object = tables.spatial_objects.remove(&handle);
-                }
-                ComInterfaceId::AudioClient => {
-                    released_client = tables.audio_clients.remove(&handle);
-                }
-                ComInterfaceId::AudioRenderClient => {
-                    released_client = tables.render_clients.remove(&handle);
-                }
-                _ => {}
-            },
+            }
+            Ok(None) => {}
             Err(err) => report_error(&err),
         }
-        drop(released_fmt_buf);
-        drop(released_object);
-        drop(released_stream);
-        drop(released_client);
     }
 
     fn shutdown(&self) {
@@ -396,22 +287,15 @@ impl ComDispatcher for WasapiModule {
 
 impl AudioBackendConsumer for WasapiModule {
     fn attach_audio_backend(&self, backend: Arc<dyn AudioBackend>) {
-        match self.inner.backend.write() {
-            Ok(mut slot) => *slot = backend,
-            Err(err) => {
-                eprintln!("uvr-hle-audio: WASAPI backend lock poisoned on attach: {err}");
-            }
-        }
+        let prev = self.inner.backend.modify(|cur| (backend, Arc::clone(cur)));
+        drop(prev);
     }
 }
 
 impl CarrierHostConsumer for WasapiModule {
     fn attach_carrier_host(&self, host: Arc<dyn CarrierHost>) {
-        match self.inner.carrier_host.write() {
-            Ok(mut slot) => *slot = Some(host),
-            Err(err) => {
-                eprintln!("uvr-hle-audio: WASAPI carrier host lock poisoned on attach: {err}");
-            }
+        if self.inner.carrier_host.publish(Some(host)) == 0 {
+            eprintln!("uvr-hle-audio: wasapi carrier host version wrapped");
         }
     }
 }

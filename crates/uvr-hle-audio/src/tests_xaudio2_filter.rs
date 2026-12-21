@@ -2,7 +2,7 @@
 
 use std::f32::consts::TAU;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use uvr_bridge_abi::{ComInterfaceId, ComProxyHeader};
 use uvr_runtime_core::{ApiModule, AudioBackend, ComDispatcher, SymbolKey};
@@ -10,6 +10,9 @@ use uvr_runtime_core::{ApiModule, AudioBackend, ComDispatcher, SymbolKey};
 use crate::error::HRESULT_S_OK;
 use crate::sink::SilentAudioSink;
 use crate::tests::ptr_u64;
+use crate::tests_audio_pipeline::{
+    TestFrameRecorder, duration_for_frames, pump_active_at, start_source_at,
+};
 use crate::xaudio2::XAudio2Module;
 use crate::xaudio2_abi::{
     WAVE_FORMAT_IEEE_FLOAT, WaveFormatEx, XAUDIO2_FILTER_PARAMETERS_WIRE_SIZE,
@@ -18,8 +21,6 @@ use crate::xaudio2_abi::{
     XAudio2VoiceSends,
 };
 use crate::xaudio2_filter::VoiceFilterState;
-use crate::xaudio2_mixer::render_voice_frames;
-use crate::xaudio2_routing::pump_engine_routed_voices;
 
 const SAMPLE_RATE_HZ: f32 = 48_000.0;
 const FRAME_COUNT: usize = 1920;
@@ -143,8 +144,8 @@ fn render_filtered_mono(
     filter: XAudio2FilterParameters,
     is_output_filter: bool,
 ) -> Vec<f32> {
-    let fallback: Arc<dyn AudioBackend> = Arc::new(SilentAudioSink::new());
-    let xaudio2 = XAudio2Module::new(fallback);
+    let recorder = Arc::new(TestFrameRecorder::new());
+    let xaudio2 = XAudio2Module::new(Arc::clone(&recorder) as Arc<dyn AudioBackend>);
     let (eng, master, src) = setup_voice_with_master(&xaudio2);
     let src_id = ComInterfaceId::XAudio2SourceVoice.as_u32();
 
@@ -189,42 +190,13 @@ fn render_filtered_mono(
         HRESULT_S_OK
     );
 
-    let mut rendered = Vec::new();
-    if is_output_filter {
-        let mut chunks = Vec::new();
-        let base = Instant::now();
-        let nanos = u64::try_from(FRAME_COUNT)
-            .unwrap_or(0)
-            .saturating_mul(1_000_000_000)
-            .div_ceil(48_000);
-        {
-            let mut tables = match xaudio2.inner.lock_tables() {
-                Ok(guard) => guard,
-                Err(err) => panic!("lock failed: {err}"),
-            };
-            if let Some(voice) = tables.source_voices.get_mut(&src) {
-                voice.started = true;
-                voice.started_at = Some(base);
-            }
-            pump_engine_routed_voices(
-                &mut tables,
-                eng,
-                base + Duration::from_nanos(nanos),
-                &mut chunks,
-                None,
-            );
-        }
-        rendered = chunks.into_iter().flat_map(|(_, pcm)| pcm).collect();
-    } else {
-        let mut tables = match xaudio2.inner.lock_tables() {
-            Ok(guard) => guard,
-            Err(err) => panic!("lock failed: {err}"),
-        };
-        let Some(voice) = tables.source_voices.get_mut(&src) else {
-            panic!("missing voice");
-        };
-        render_voice_frames(voice, FRAME_COUNT, 1.0, None, &mut rendered);
-    }
+    let base = Instant::now();
+    start_source_at(&xaudio2, src, base);
+    assert!(!pump_active_at(
+        &xaudio2,
+        base + duration_for_frames(u64::try_from(FRAME_COUNT).unwrap_or(0)),
+    ));
+    let rendered = recorder.take_all_samples();
     xaudio2.release_com(src_id, src);
     xaudio2.release_com(ComInterfaceId::XAudio2MasteringVoice.as_u32(), master);
     xaudio2.release_com(ComInterfaceId::XAudio2.as_u32(), eng);

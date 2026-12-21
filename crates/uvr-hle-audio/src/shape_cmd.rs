@@ -1,16 +1,58 @@
 // SPDX-License-Identifier: MIT
 
+use uvr_actor::ReplySender;
 use uvr_guest_mem::{arg_u32_at, read_bytes, write_aligned, write_bytes};
 use uvr_runtime_core::{ApiStatus, ComCallOutcome};
 
-use crate::acphal::{AcpHalInner, AcpHalState};
+use crate::acphal_actor::{AcpHalCommand, AcpHalInner, AcpHalState};
 use crate::error::{HRESULT_E_FAIL, HRESULT_E_INVALIDARG, HRESULT_E_NOTIMPL, HRESULT_S_OK};
 use crate::shape::{
     ACP_CMD_ADVANCE_XMA_READ, ACP_CMD_DISABLE_XMA, ACP_CMD_DISABLE_XMAS, ACP_CMD_ENABLE_XMA,
     ACP_CMD_ENABLE_XMAS, ACP_CMD_LOAD_FLOWGRAPH, ACP_CMD_REGISTER_MESSAGES,
     ACP_CMD_UNREGISTER_MESSAGES, ACP_HAL_COMMAND_QUEUE_CAPACITY, ACP_MSG_COMMAND_COMPLETED,
-    ACP_MSG_DISCONNECTED, ACP_MSG_FLOWGRAPH_COMPLETED,
+    ACP_MSG_DISCONNECTED, ACP_MSG_FLOWGRAPH_COMPLETED, AcpMessage,
 };
+
+pub(crate) enum AcpHalComCommand {
+    Connect {
+        handle: u64,
+        capacity: usize,
+        reply: ReplySender<u64>,
+    },
+    Disconnect {
+        handle: u64,
+        reply: ReplySender<u64>,
+    },
+    SubmitCommand {
+        handle: u64,
+        command: u32,
+        command_id: u64,
+        data_len: u64,
+        data_ptr: u64,
+        notification_apu: u32,
+        reply: ReplySender<u64>,
+    },
+    PopMessage {
+        handle: u64,
+        reply: ReplySender<Result<Option<AcpMessage>, u64>>,
+    },
+    RestoreMessage {
+        handle: u64,
+        message: AcpMessage,
+    },
+    MessageCount {
+        handle: u64,
+        reply: ReplySender<u64>,
+    },
+    DestroySession {
+        handle: u64,
+        reply: ReplySender<u64>,
+    },
+    SessionExists {
+        handle: u64,
+        reply: ReplySender<bool>,
+    },
+}
 
 const fn acp_com_hresult(return_value: u64) -> ComCallOutcome {
     ComCallOutcome {
@@ -165,34 +207,148 @@ fn run_submit_command(
     Ok(())
 }
 
-fn handle_submit_command(state: &mut AcpHalState, handle: u64, args: &[u64]) -> ComCallOutcome {
-    if !state
-        .hal_sessions
-        .get(&handle)
-        .is_some_and(|session| session.connected)
-    {
-        return acp_com_hresult(HRESULT_E_FAIL);
+pub(crate) fn handle_acphal_com_command(state: &mut AcpHalState, cmd: AcpHalComCommand) {
+    match cmd {
+        AcpHalComCommand::Connect {
+            handle,
+            capacity,
+            reply,
+        } => {
+            let hr = if let Some(session) = state.hal_sessions.get_mut(&handle) {
+                session.connected = true;
+                session.message_capacity = capacity;
+                HRESULT_S_OK
+            } else {
+                HRESULT_E_INVALIDARG
+            };
+            reply.send(hr);
+        }
+        AcpHalComCommand::Disconnect { handle, reply } => {
+            let hr = match state.hal_sessions.get_mut(&handle) {
+                Some(session) if !session.connected => HRESULT_E_FAIL,
+                Some(session) => {
+                    session.post_message(ACP_MSG_DISCONNECTED, &[]);
+                    session.connected = false;
+                    HRESULT_S_OK
+                }
+                None => HRESULT_E_INVALIDARG,
+            };
+            reply.send(hr);
+        }
+        AcpHalComCommand::SubmitCommand {
+            handle,
+            command,
+            command_id,
+            data_len,
+            data_ptr,
+            notification_apu,
+            reply,
+        } => {
+            let hr = match state.hal_sessions.get(&handle) {
+                None => HRESULT_E_INVALIDARG,
+                Some(session) if !session.connected => HRESULT_E_FAIL,
+                Some(_) => match run_submit_command(state, handle, command, data_ptr, data_len) {
+                    Ok(()) => {
+                        if command_id != 0
+                            && let Some(session) = state.hal_sessions.get_mut(&handle)
+                        {
+                            session.frame_counter = session.frame_counter.wrapping_add(1);
+                            let payload = encode_command_completed_payload(
+                                command,
+                                command_id,
+                                session.frame_counter,
+                            );
+                            session.post_message(ACP_MSG_COMMAND_COMPLETED, &payload);
+                        }
+                        write_apu_notification(state, notification_apu);
+                        HRESULT_S_OK
+                    }
+                    Err(hr) => hr,
+                },
+            };
+            reply.send(hr);
+        }
+        AcpHalComCommand::PopMessage { handle, reply } => {
+            let res = match state.hal_sessions.get_mut(&handle) {
+                Some(session) => Ok(session.messages.pop_front()),
+                None => Err(HRESULT_E_INVALIDARG),
+            };
+            reply.send(res);
+        }
+        AcpHalComCommand::RestoreMessage { handle, message } => {
+            if let Some(session) = state.hal_sessions.get_mut(&handle) {
+                session.messages.push_front(message);
+            }
+        }
+        AcpHalComCommand::MessageCount { handle, reply } => {
+            let count = match state.hal_sessions.get(&handle) {
+                Some(session) => u64::try_from(session.messages.len()).unwrap_or(0),
+                None => HRESULT_E_INVALIDARG,
+            };
+            reply.send(count);
+        }
+        AcpHalComCommand::DestroySession { handle, reply } => {
+            let hr = if state.hal_sessions.remove(&handle).is_some() {
+                0
+            } else {
+                HRESULT_E_INVALIDARG
+            };
+            reply.send(hr);
+        }
+        AcpHalComCommand::SessionExists { handle, reply } => {
+            reply.send(state.hal_sessions.contains_key(&handle));
+        }
     }
-    let (Some(command), Some(data_len_u32)) = (arg_u32_at(args, 0), arg_u32_at(args, 2)) else {
-        return acp_com_hresult(HRESULT_E_INVALIDARG);
+}
+
+fn dispatch_acphal_connect(inner: &AcpHalInner, handle: u64, args: &[u64]) -> ComCallOutcome {
+    let (Some(cmd_len), Some(msg_len)) = (arg_u32_at(args, 0), arg_u32_at(args, 1)) else {
+        return check_session_or_hresult(inner, handle, HRESULT_E_INVALIDARG);
     };
-    let command_id = args.get(1).copied().unwrap_or(0);
-    let data_ptr = args.get(3).copied().unwrap_or(0);
-    let notification_apu = arg_u32_at(args, 4).unwrap_or(0);
-
-    if let Err(hr) = run_submit_command(state, handle, command, data_ptr, u64::from(data_len_u32)) {
-        return acp_com_hresult(hr);
+    if cmd_len == 0 || msg_len == 0 {
+        return check_session_or_hresult(inner, handle, HRESULT_E_INVALIDARG);
     }
+    let Ok(capacity) = usize::try_from(msg_len) else {
+        return check_session_or_hresult(inner, handle, HRESULT_E_INVALIDARG);
+    };
+    let hr = inner
+        .ask(|reply| {
+            AcpHalCommand::Com(AcpHalComCommand::Connect {
+                handle,
+                capacity,
+                reply,
+            })
+        })
+        .unwrap_or(HRESULT_E_FAIL);
+    acp_com_hresult(hr)
+}
 
-    if command_id != 0
-        && let Some(session) = state.hal_sessions.get_mut(&handle)
+fn dispatch_acphal_pop_message(inner: &AcpHalInner, handle: u64, args: &[u64]) -> ComCallOutcome {
+    let Some(&out_ptr) = args.first() else {
+        return check_session_or_hresult(inner, handle, 0);
+    };
+    if out_ptr == 0 {
+        return check_session_or_hresult(inner, handle, 0);
+    }
+    let popped = match inner
+        .ask(|reply| AcpHalCommand::Com(AcpHalComCommand::PopMessage { handle, reply }))
     {
-        session.frame_counter = session.frame_counter.wrapping_add(1);
-        let payload = encode_command_completed_payload(command, command_id, session.frame_counter);
-        session.post_message(ACP_MSG_COMMAND_COMPLETED, &payload);
+        Ok(Ok(Some(msg))) => msg,
+        Ok(Ok(None)) => return acp_com_hresult(0),
+        Ok(Err(hr)) => return acp_com_hresult(hr),
+        Err(_) => return acp_com_hresult(HRESULT_E_FAIL),
+    };
+    let bytes = popped.to_le_bytes();
+    // SAFETY: `out_ptr` is non-null; `write_bytes::<28>` checks non-null and
+    // non-overflowing bounds, and the caller guarantees writable `AcpMessage` storage.
+    if unsafe { write_bytes(out_ptr, &bytes) }.is_err() {
+        inner.tell(AcpHalCommand::Com(AcpHalComCommand::RestoreMessage {
+            handle,
+            message: popped,
+        }));
+        return acp_com_hresult(0);
     }
-    write_apu_notification(state, notification_apu);
-    acp_com_hresult(HRESULT_S_OK)
+    acp_com_hresult(1)
 }
 
 pub(crate) fn dispatch_acphal_com(
@@ -201,78 +357,58 @@ pub(crate) fn dispatch_acphal_com(
     slot: u16,
     args: &[u64],
 ) -> ComCallOutcome {
-    let Ok(mut state) = inner.lock_state() else {
-        return acp_com_hresult(HRESULT_E_FAIL);
-    };
-    if !state.hal_sessions.contains_key(&handle) {
-        return acp_com_hresult(HRESULT_E_INVALIDARG);
-    }
     match slot {
-        0 => {
-            let (Some(cmd_len), Some(msg_len)) = (arg_u32_at(args, 0), arg_u32_at(args, 1)) else {
-                return acp_com_hresult(HRESULT_E_INVALIDARG);
-            };
-            if cmd_len == 0 || msg_len == 0 {
-                return acp_com_hresult(HRESULT_E_INVALIDARG);
-            }
-            let Ok(capacity) = usize::try_from(msg_len) else {
-                return acp_com_hresult(HRESULT_E_INVALIDARG);
-            };
-            if let Some(session) = state.hal_sessions.get_mut(&handle) {
-                session.connected = true;
-                session.message_capacity = capacity;
-            }
-            acp_com_hresult(HRESULT_S_OK)
-        }
+        0 => dispatch_acphal_connect(inner, handle, args),
         1 => {
-            if let Some(session) = state.hal_sessions.get_mut(&handle) {
-                if !session.connected {
-                    return acp_com_hresult(HRESULT_E_FAIL);
-                }
-                session.post_message(ACP_MSG_DISCONNECTED, &[]);
-                session.connected = false;
-            }
-            acp_com_hresult(HRESULT_S_OK)
+            let hr = inner
+                .ask(|reply| AcpHalCommand::Com(AcpHalComCommand::Disconnect { handle, reply }))
+                .unwrap_or(HRESULT_E_FAIL);
+            acp_com_hresult(hr)
         }
-        2 => handle_submit_command(&mut state, handle, args),
-        3 => {
-            let Some(&out_ptr) = args.first() else {
-                return acp_com_hresult(0);
+        2 => {
+            let (Some(command), Some(data_len_u32)) = (arg_u32_at(args, 0), arg_u32_at(args, 2))
+            else {
+                return check_session_or_hresult(inner, handle, HRESULT_E_INVALIDARG);
             };
-            if out_ptr == 0 {
-                return acp_com_hresult(0);
-            }
-            let next_msg = state
-                .hal_sessions
-                .get_mut(&handle)
-                .and_then(|session| session.messages.pop_front());
-            let Some(msg) = next_msg else {
-                return acp_com_hresult(0);
-            };
-            let bytes = msg.to_le_bytes();
-            // SAFETY: `out_ptr` is non-null; `write_bytes::<28>` checks non-null and
-            // non-overflowing bounds, and the caller guarantees writable `AcpMessage` storage.
-            if unsafe { write_bytes(out_ptr, &bytes) }.is_err() {
-                if let Some(session) = state.hal_sessions.get_mut(&handle) {
-                    session.messages.push_front(msg);
-                }
-                return acp_com_hresult(0);
-            }
-            acp_com_hresult(1)
+            let command_id = args.get(1).copied().unwrap_or(0);
+            let data_ptr = args.get(3).copied().unwrap_or(0);
+            let notification_apu = arg_u32_at(args, 4).unwrap_or(0);
+            let hr = inner
+                .ask(|reply| {
+                    AcpHalCommand::Com(AcpHalComCommand::SubmitCommand {
+                        handle,
+                        command,
+                        command_id,
+                        data_len: u64::from(data_len_u32),
+                        data_ptr,
+                        notification_apu,
+                        reply,
+                    })
+                })
+                .unwrap_or(HRESULT_E_FAIL);
+            acp_com_hresult(hr)
         }
+        3 => dispatch_acphal_pop_message(inner, handle, args),
         4 => {
-            let count = state
-                .hal_sessions
-                .get(&handle)
-                .and_then(|session| u64::try_from(session.messages.len()).ok())
-                .unwrap_or(0);
+            let count = inner
+                .ask(|reply| AcpHalCommand::Com(AcpHalComCommand::MessageCount { handle, reply }))
+                .unwrap_or(HRESULT_E_FAIL);
             acp_com_hresult(count)
         }
         5 => {
-            drop(state.hal_sessions.remove(&handle));
-            acp_com_hresult(0)
+            let hr = inner
+                .ask(|reply| AcpHalCommand::Com(AcpHalComCommand::DestroySession { handle, reply }))
+                .unwrap_or(HRESULT_E_FAIL);
+            acp_com_hresult(hr)
         }
         6 => {
+            match inner
+                .ask(|reply| AcpHalCommand::Com(AcpHalComCommand::SessionExists { handle, reply }))
+            {
+                Ok(true) => {}
+                Ok(false) => return acp_com_hresult(HRESULT_E_INVALIDARG),
+                Err(_) => return acp_com_hresult(HRESULT_E_FAIL),
+            }
             if let Some(&out_ptr) = args.first()
                 && out_ptr != 0
             {
@@ -284,7 +420,15 @@ pub(crate) fn dispatch_acphal_com(
             }
             acp_com_hresult(HRESULT_S_OK)
         }
-        7..=10 => acp_com_hresult(HRESULT_S_OK),
-        _ => acp_com_hresult(HRESULT_E_NOTIMPL),
+        7..=10 => check_session_or_hresult(inner, handle, HRESULT_S_OK),
+        _ => check_session_or_hresult(inner, handle, HRESULT_E_NOTIMPL),
+    }
+}
+
+fn check_session_or_hresult(inner: &AcpHalInner, handle: u64, hr: u64) -> ComCallOutcome {
+    match inner.ask(|reply| AcpHalCommand::Com(AcpHalComCommand::SessionExists { handle, reply })) {
+        Ok(true) => acp_com_hresult(hr),
+        Ok(false) => acp_com_hresult(HRESULT_E_INVALIDARG),
+        Err(_) => acp_com_hresult(HRESULT_E_FAIL),
     }
 }

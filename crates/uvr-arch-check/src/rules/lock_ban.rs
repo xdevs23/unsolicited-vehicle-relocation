@@ -57,7 +57,6 @@ pub const TEMPORARY_LOCK_MIGRATION_ALLOWLIST: &[&str] = &[
     "crates/controller-core/clippy.toml",
     "crates/controller-hid-054c/clippy.toml",
     "crates/uvr-gfx-probe/clippy.toml",
-    "crates/uvr-hle-audio/clippy.toml",
     "crates/uvr-hle-d3d12x/clippy.toml",
     "crates/uvr-hle-input/clippy.toml",
     "crates/uvr-hle-user/clippy.toml",

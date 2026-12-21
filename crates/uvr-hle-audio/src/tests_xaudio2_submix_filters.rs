@@ -1,22 +1,23 @@
 // SPDX-License-Identifier: MIT
 
 use std::f32::consts::TAU;
+use std::time::Instant;
 
 use uvr_bridge_abi::{ComInterfaceId, ComProxyHeader};
 use uvr_runtime_core::ComDispatcher;
 
 use crate::error::{HRESULT_E_INVALIDARG, HRESULT_S_OK, XAUDIO2_E_INVALID_CALL};
 use crate::tests::ptr_u64;
+use crate::tests_audio_pipeline::{duration_for_frames, pump_active_at, start_source_at};
 use crate::tests_xaudio2_submix::{
     SAMPLE_RATE_HZ, create_master, create_source, create_source_with_flags, create_submix,
-    encode_send_list, make_proxy, new_engine, new_engine_on, pump_routed, rms_f64, set_sends,
-    submit_f32, svf_frequency,
+    encode_send_list, make_proxy, new_engine, new_engine_on, new_recorded_engine, pump_routed,
+    rms_f64, set_sends, submit_f32, svf_frequency,
 };
 use crate::xaudio2_abi::{
-    XAUDIO2_DEFAULT_FREQ_RATIO, XAUDIO2_SEND_USEFILTER, XAUDIO2_VOICE_NOPITCH,
-    XAUDIO2_VOICE_USEFILTER, XAudio2FilterParameters, XAudio2SendDescriptor,
+    XAUDIO2_SEND_USEFILTER, XAUDIO2_VOICE_NOPITCH, XAUDIO2_VOICE_USEFILTER,
+    XAudio2FilterParameters, XAudio2SendDescriptor,
 };
-use crate::xaudio2_mixer::render_voice_frames;
 
 #[test]
 fn set_output_voices_rejects_invalid_stages_duplicates_rates_and_cross_engine() {
@@ -115,7 +116,7 @@ fn set_output_voices_rejects_invalid_stages_duplicates_rates_and_cross_engine() 
 #[test]
 fn submix_zdf_filter_and_send_filter_enforce_flags_and_attenuate() {
     let run = |freq_hz: f32, use_send_filter: bool| -> f64 {
-        let (xa2, eng) = new_engine();
+        let (xa2, eng, recorder) = new_recorded_engine();
         let master = create_master(&xa2, eng, 2, 48_000);
         let sub_flags = if use_send_filter {
             0
@@ -180,7 +181,13 @@ fn submix_zdf_filter_and_send_filter_enforce_flags_and_attenuate() {
             })
             .collect();
         submit_f32(&xa2, src, &samples);
-        let stereo = pump_routed(&xa2, eng, &[src], u64::try_from(frames).unwrap_or(0));
+        let (stereo, _) = pump_routed(
+            &xa2,
+            &recorder,
+            eng,
+            &[src],
+            u64::try_from(frames).unwrap_or(0),
+        );
         let left: Vec<f32> = stereo.into_iter().step_by(2).collect();
         xa2.release_com(src_id, src);
         xa2.release_com(sub_id, sub);
@@ -195,7 +202,8 @@ fn submix_zdf_filter_and_send_filter_enforce_flags_and_attenuate() {
 
 #[test]
 fn frequency_ratio_validates_full_range_nopitch_and_interpolates() {
-    let (xa2, eng) = new_engine();
+    let (xa2, eng, recorder) = new_recorded_engine();
+    let master = create_master(&xa2, eng, 2, 48_000);
     let src_id = ComInterfaceId::XAudio2SourceVoice.as_u32();
     let slow = create_source(&xa2, eng, 1, 0.5);
     let mut got_ratio = 0.0f32;
@@ -211,19 +219,16 @@ fn frequency_ratio_validates_full_range_nopitch_and_interpolates() {
         HRESULT_E_INVALIDARG
     );
     let neg_zero = create_source(&xa2, eng, 1, -0.0);
-    {
-        let tables = match xa2.inner.lock_tables() {
-            Ok(g) => g,
-            Err(err) => panic!("lock: {err}"),
-        };
-        assert_eq!(
-            tables
-                .source_voices
-                .get(&neg_zero)
-                .map(|v| v.max_frequency_ratio),
-            Some(XAUDIO2_DEFAULT_FREQ_RATIO)
-        );
-    }
+    assert_eq!(
+        xa2.invoke_com(src_id, neg_zero, 26, &[u64::from(2.0f32.to_bits()), 0])
+            .return_value,
+        HRESULT_S_OK
+    );
+    assert_eq!(
+        xa2.invoke_com(src_id, neg_zero, 26, &[u64::from(2.1f32.to_bits()), 0])
+            .return_value,
+        HRESULT_E_INVALIDARG
+    );
     let nopitch = create_source_with_flags(&xa2, eng, 1, XAUDIO2_VOICE_NOPITCH, 2.0);
     assert_eq!(
         xa2.invoke_com(src_id, nopitch, 26, &[u64::from(1.5f32.to_bits()), 0])
@@ -247,17 +252,10 @@ fn frequency_ratio_validates_full_range_nopitch_and_interpolates() {
         HRESULT_S_OK
     );
     submit_f32(&xa2, src, &[0.0, 1.0, 2.0, 3.0]);
-    let mut half_out = Vec::new();
-    {
-        let mut tables = match xa2.inner.lock_tables() {
-            Ok(g) => g,
-            Err(err) => panic!("lock: {err}"),
-        };
-        let Some(voice) = tables.source_voices.get_mut(&src) else {
-            panic!("missing voice")
-        };
-        render_voice_frames(voice, 16, 1.0, None, &mut half_out);
-    }
+    let base = Instant::now();
+    start_source_at(&xa2, src, base);
+    assert!(!pump_active_at(&xa2, base + duration_for_frames(16)));
+    let half_out = recorder.take_all_samples();
     let half_left: Vec<f32> = half_out.into_iter().step_by(2).collect();
     let want_half = [0.0f32, 0.5, 1.0, 1.5, 2.0, 2.5, 3.0, 3.0];
     assert_eq!(half_left.len(), want_half.len());
@@ -272,17 +270,10 @@ fn frequency_ratio_validates_full_range_nopitch_and_interpolates() {
     );
     let ramp: Vec<f32> = (0..32u8).map(f32::from).collect();
     submit_f32(&xa2, wide, &ramp);
-    let mut fast_out = Vec::new();
-    {
-        let mut tables = match xa2.inner.lock_tables() {
-            Ok(g) => g,
-            Err(err) => panic!("lock: {err}"),
-        };
-        let Some(voice) = tables.source_voices.get_mut(&wide) else {
-            panic!("missing voice")
-        };
-        render_voice_frames(voice, 10, 1.0, None, &mut fast_out);
-    }
+    let fast_base = Instant::now();
+    start_source_at(&xa2, wide, fast_base);
+    assert!(!pump_active_at(&xa2, fast_base + duration_for_frames(10)));
+    let fast_out = recorder.take_all_samples();
     assert_eq!(
         fast_out.into_iter().step_by(2).collect::<Vec<_>>(),
         [0.0, 16.0]
@@ -290,5 +281,6 @@ fn frequency_ratio_validates_full_range_nopitch_and_interpolates() {
     for h in [slow, neg_zero, nopitch, src, wide] {
         xa2.release_com(src_id, h);
     }
+    xa2.release_com(ComInterfaceId::XAudio2MasteringVoice.as_u32(), master);
     xa2.release_com(ComInterfaceId::XAudio2.as_u32(), eng);
 }

@@ -7,7 +7,8 @@ use std::ffi::c_void;
 use std::io;
 use std::num::NonZeroU64;
 use std::ptr;
-use std::sync::OnceLock;
+
+use uvr_actor::OnceInit;
 
 use crate::error::AudioError;
 
@@ -18,7 +19,7 @@ const MAP_PRIVATE: i32 = 0x02;
 const MAP_ANONYMOUS: i32 = 0x20;
 const MAP_32BIT: i32 = 0x40;
 
-static HOST_PAGE_SIZE: OnceLock<u64> = OnceLock::new();
+static HOST_PAGE_SIZE: OnceInit<u64> = OnceInit::new();
 
 // SAFETY: Standard Linux x86_64 libc symbols linked by std; no safe std equivalents exist for
 // page-aligned anonymous memory mappings (`mmap`, `munmap`, `sysconf`).
@@ -49,12 +50,7 @@ pub(crate) fn host_page_size() -> Result<u64, AudioError> {
         .ok()
         .filter(|&page| page > 0 && page.is_power_of_two())
         .ok_or(AudioError::SystemPageSizeUnavailable)?;
-    if HOST_PAGE_SIZE.set(size).is_err()
-        && let Some(&existing) = HOST_PAGE_SIZE.get()
-    {
-        return Ok(existing);
-    }
-    Ok(size)
+    Ok(*HOST_PAGE_SIZE.get_or_init(|| size))
 }
 
 pub(crate) struct MappedApuRegion {

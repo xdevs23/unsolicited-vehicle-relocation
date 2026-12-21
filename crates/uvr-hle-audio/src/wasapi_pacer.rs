@@ -5,27 +5,41 @@ use std::error::Error;
 use std::fmt;
 use std::io;
 use std::num::NonZeroU64;
-use std::sync::{Arc, Condvar, Mutex};
-use std::thread::{self, JoinHandle};
+use std::sync::Arc;
 use std::time::Instant;
 
+use uvr_actor::{
+    AskError, Flow, Intake, OnceInit, ReactorBackend, ReactorHandle, ReplySender, SpawnError,
+    spawn_reactor,
+};
 use uvr_runtime_core::{CarrierHost, CarrierVmError};
 
+use crate::reactor_wake::EventFdWaker;
 use crate::wasapi_constants::WASAPI_QUANTUM_DURATION;
 
 #[derive(Debug)]
 pub(crate) enum PacerError {
-    SpawnFailed { source: io::Error },
-    StatePoisoned,
+    EventFd { source: io::Error },
+    Spawn { source: SpawnError },
+    Poll { source: Arc<io::Error> },
+    ActorAsk { source: AskError },
 }
 
 impl fmt::Display for PacerError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::SpawnFailed { source } => {
-                write!(f, "failed to spawn WASAPI quantum pacer thread: {source}")
+            Self::EventFd { source } => {
+                write!(f, "failed to create WASAPI quantum pacer eventfd: {source}")
             }
-            Self::StatePoisoned => f.write_str("WASAPI quantum pacer state lock poisoned"),
+            Self::Spawn { source } => {
+                write!(f, "failed to spawn WASAPI quantum pacer reactor: {source}")
+            }
+            Self::Poll { source } => {
+                write!(f, "WASAPI quantum pacer reactor poll failed: {source}")
+            }
+            Self::ActorAsk { source } => {
+                write!(f, "WASAPI quantum pacer ask failed: {source}")
+            }
         }
     }
 }
@@ -33,8 +47,10 @@ impl fmt::Display for PacerError {
 impl Error for PacerError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
-            Self::SpawnFailed { source } => Some(source),
-            Self::StatePoisoned => None,
+            Self::EventFd { source } => Some(source),
+            Self::Spawn { source } => Some(source),
+            Self::Poll { source } => Some(source.as_ref()),
+            Self::ActorAsk { source } => Some(source),
         }
     }
 }
@@ -78,21 +94,134 @@ impl Drop for OwnedEventHandle {
     }
 }
 
-struct PacerState {
-    running: bool,
-    shutdown: bool,
-    event_handle: Arc<OwnedEventHandle>,
+enum PacerCommand {
+    Start {
+        event_handle: Arc<OwnedEventHandle>,
+        reply: ReplySender<()>,
+    },
+    SetEventHandle {
+        event_handle: Arc<OwnedEventHandle>,
+        reply: ReplySender<()>,
+    },
+    Stop {
+        reply: ReplySender<()>,
+    },
 }
 
-struct PacerShared {
-    state: Mutex<PacerState>,
-    wakeup: Condvar,
+enum PacerEvent {
+    Tick,
+}
+
+struct PacerReactor {
+    waker: EventFdWaker,
+    fatal_error: Arc<OnceInit<Arc<io::Error>>>,
+    carrier_host: Option<Arc<dyn CarrierHost>>,
+    running: bool,
+    event_handle: Arc<OwnedEventHandle>,
+    next_tick: Option<Instant>,
+    logged_signal_error: bool,
+}
+
+impl ReactorBackend for PacerReactor {
+    type Command = PacerCommand;
+    type Event = PacerEvent;
+    type Error = io::Error;
+    type Waker = EventFdWaker;
+
+    fn waker(&self) -> Self::Waker {
+        self.waker.clone()
+    }
+
+    fn handle_command(&mut self, command: Self::Command) -> Flow {
+        match command {
+            PacerCommand::Start {
+                event_handle,
+                reply,
+            } => {
+                self.event_handle = event_handle;
+                self.running = true;
+                self.next_tick = None;
+                reply.send(());
+            }
+            PacerCommand::SetEventHandle {
+                event_handle,
+                reply,
+            } => {
+                self.event_handle = event_handle;
+                reply.send(());
+            }
+            PacerCommand::Stop { reply } => {
+                self.running = false;
+                self.next_tick = None;
+                reply.send(());
+            }
+        }
+        Flow::Continue
+    }
+
+    fn wait_events(&mut self, events: &mut Vec<Self::Event>) -> Result<(), Self::Error> {
+        if !self.running {
+            self.next_tick = None;
+            if !self.waker.wait_until(None)? {
+                eprintln!("uvr-hle-audio: unexpected idle timeout in WASAPI pacer");
+            }
+            return Ok(());
+        }
+        let now = Instant::now();
+        let target = match self.next_tick {
+            Some(deadline) => deadline,
+            None => now + WASAPI_QUANTUM_DURATION,
+        };
+        self.next_tick = Some(target);
+        if now < target {
+            let woken = self.waker.wait_until(Some(target))?;
+            if woken && Instant::now() < target {
+                return Ok(());
+            }
+        }
+        if Instant::now() >= target {
+            events.push(PacerEvent::Tick);
+        }
+        Ok(())
+    }
+
+    fn handle_event(&mut self, event: Self::Event) -> Flow {
+        match event {
+            PacerEvent::Tick => {
+                if !self.running {
+                    return Flow::Continue;
+                }
+                let fired_at = Instant::now();
+                let target = self.next_tick.unwrap_or(fired_at);
+                let candidate = target + WASAPI_QUANTUM_DURATION;
+                self.next_tick = Some(if fired_at >= candidate {
+                    fired_at + WASAPI_QUANTUM_DURATION
+                } else {
+                    candidate
+                });
+                if let Some(host) = self.carrier_host.as_deref()
+                    && let Err(err) = host.signal_event(self.event_handle.handle())
+                    && !self.logged_signal_error
+                {
+                    eprintln!("uvr-hle-audio: WASAPI quantum event signal failed: {err}");
+                    self.logged_signal_error = true;
+                }
+            }
+        }
+        Flow::Continue
+    }
+
+    fn handle_error(&mut self, error: Self::Error) -> Flow {
+        let recorded = self.fatal_error.get_or_init(|| Arc::new(error));
+        eprintln!("uvr-hle-audio: WASAPI quantum pacer reactor error: {recorded}");
+        Flow::Stop
+    }
 }
 
 pub(crate) struct QuantumPacer {
     carrier_host: Option<Arc<dyn CarrierHost>>,
-    shared: Arc<PacerShared>,
-    thread: Mutex<Option<JoinHandle<()>>>,
+    handle: ReactorHandle<PacerCommand>,
+    fatal_error: Arc<OnceInit<Arc<io::Error>>>,
 }
 
 impl QuantumPacer {
@@ -100,39 +229,44 @@ impl QuantumPacer {
         event_handle: Arc<OwnedEventHandle>,
         carrier_host: Option<Arc<dyn CarrierHost>>,
     ) -> Result<Self, PacerError> {
-        let shared = Arc::new(PacerShared {
-            state: Mutex::new(PacerState {
-                running: false,
-                shutdown: false,
-                event_handle,
-            }),
-            wakeup: Condvar::new(),
-        });
-        let worker_shared = Arc::clone(&shared);
-        let worker_host = carrier_host.clone();
-        let thread = thread::Builder::new()
-            .name(String::from("uvr-wasapi-pacer"))
-            .spawn(move || pacer_loop(&worker_shared, worker_host.as_deref()))
-            .map_err(|source| PacerError::SpawnFailed { source })?;
+        let waker = EventFdWaker::new().map_err(|source| PacerError::EventFd { source })?;
+        let fatal_error = Arc::new(OnceInit::new());
+        let reactor = PacerReactor {
+            waker,
+            fatal_error: Arc::clone(&fatal_error),
+            carrier_host: carrier_host.clone(),
+            running: false,
+            event_handle,
+            next_tick: None,
+            logged_signal_error: false,
+        };
+        let handle = spawn_reactor("uvr-wasapi-pacer", Intake::unbounded(), reactor)
+            .map_err(|source| PacerError::Spawn { source })?;
         Ok(Self {
             carrier_host,
-            shared,
-            thread: Mutex::new(Some(thread)),
+            handle,
+            fatal_error,
         })
     }
 
-    pub(crate) fn start(&self, event_handle: &Arc<OwnedEventHandle>) -> Result<(), PacerError> {
+    fn map_ask_error(&self, source: AskError) -> PacerError {
+        if matches!(source, AskError::ActorStopped)
+            && let Some(poll_err) = self.fatal_error.get()
         {
-            let Ok(mut state) = self.shared.state.lock() else {
-                return Err(PacerError::StatePoisoned);
+            return PacerError::Poll {
+                source: Arc::clone(poll_err),
             };
-            if state.shutdown {
-                return Ok(());
-            }
-            state.event_handle = Arc::clone(event_handle);
-            state.running = true;
-            self.shared.wakeup.notify_all();
         }
+        PacerError::ActorAsk { source }
+    }
+
+    pub(crate) fn start(&self, event_handle: &Arc<OwnedEventHandle>) -> Result<(), PacerError> {
+        self.handle
+            .ask(|reply| PacerCommand::Start {
+                event_handle: Arc::clone(event_handle),
+                reply,
+            })
+            .map_err(|err| self.map_ask_error(err))?;
         if let Some(host) = self.carrier_host.as_deref()
             && let Err(err) = host.signal_event(event_handle.handle())
         {
@@ -145,46 +279,23 @@ impl QuantumPacer {
         &self,
         event_handle: Arc<OwnedEventHandle>,
     ) -> Result<(), PacerError> {
-        let Ok(mut state) = self.shared.state.lock() else {
-            return Err(PacerError::StatePoisoned);
-        };
-        if !state.shutdown {
-            state.event_handle = event_handle;
-        }
-        Ok(())
+        self.handle
+            .ask(|reply| PacerCommand::SetEventHandle {
+                event_handle,
+                reply,
+            })
+            .map_err(|err| self.map_ask_error(err))
     }
 
     pub(crate) fn stop(&self) -> Result<(), PacerError> {
-        let Ok(mut state) = self.shared.state.lock() else {
-            return Err(PacerError::StatePoisoned);
-        };
-        state.running = false;
-        self.shared.wakeup.notify_all();
-        Ok(())
+        self.handle
+            .ask(|reply| PacerCommand::Stop { reply })
+            .map_err(|err| self.map_ask_error(err))
     }
 
     pub(crate) fn shutdown(&self) {
-        match self.shared.state.lock() {
-            Ok(mut state) => {
-                state.running = false;
-                state.shutdown = true;
-                self.shared.wakeup.notify_all();
-            }
-            Err(err) => {
-                eprintln!("uvr-hle-audio: WASAPI pacer state lock poisoned on shutdown: {err}");
-            }
-        }
-        let join_handle = match self.thread.lock() {
-            Ok(mut slot) => slot.take(),
-            Err(err) => {
-                eprintln!("uvr-hle-audio: WASAPI pacer thread lock poisoned on shutdown: {err}");
-                None
-            }
-        };
-        if let Some(handle) = join_handle
-            && handle.join().is_err()
-        {
-            eprintln!("uvr-hle-audio: WASAPI pacer thread panicked on shutdown");
+        if let Err(err) = self.handle.stop_and_wait() {
+            eprintln!("uvr-hle-audio: WASAPI pacer stop failed: {err}");
         }
     }
 }
@@ -192,75 +303,5 @@ impl QuantumPacer {
 impl Drop for QuantumPacer {
     fn drop(&mut self) {
         self.shutdown();
-    }
-}
-
-fn pacer_loop(shared: &PacerShared, carrier_host: Option<&dyn CarrierHost>) {
-    let mut next_tick: Option<Instant> = None;
-    let mut logged_signal_error = false;
-    let Ok(mut state) = shared.state.lock() else {
-        eprintln!("uvr-hle-audio: WASAPI pacer loop lock poisoned");
-        return;
-    };
-    while !state.shutdown {
-        if !state.running {
-            next_tick = None;
-            state = match shared.wakeup.wait(state) {
-                Ok(guard) => guard,
-                Err(err) => {
-                    eprintln!("uvr-hle-audio: WASAPI pacer wait lock poisoned: {err}");
-                    return;
-                }
-            };
-            continue;
-        }
-        let now = Instant::now();
-        let target = match next_tick {
-            Some(deadline) => deadline,
-            None => now + WASAPI_QUANTUM_DURATION,
-        };
-        if now < target {
-            let remaining = target.saturating_duration_since(now);
-            let (guard, wait_res) = match shared.wakeup.wait_timeout(state, remaining) {
-                Ok(pair) => pair,
-                Err(err) => {
-                    eprintln!("uvr-hle-audio: WASAPI pacer wait_timeout lock poisoned: {err}");
-                    return;
-                }
-            };
-            state = guard;
-            if state.shutdown || !state.running {
-                next_tick = None;
-                continue;
-            }
-            if !wait_res.timed_out() && Instant::now() < target {
-                next_tick = Some(target);
-                continue;
-            }
-        }
-        let fired_at = Instant::now();
-        let candidate = target + WASAPI_QUANTUM_DURATION;
-        next_tick = Some(if fired_at >= candidate {
-            fired_at + WASAPI_QUANTUM_DURATION
-        } else {
-            candidate
-        });
-        let event_handle = Arc::clone(&state.event_handle);
-        drop(state);
-        if let Some(host) = carrier_host
-            && let Err(err) = host.signal_event(event_handle.handle())
-            && !logged_signal_error
-        {
-            eprintln!("uvr-hle-audio: WASAPI quantum event signal failed: {err}");
-            logged_signal_error = true;
-        }
-        drop(event_handle);
-        state = match shared.state.lock() {
-            Ok(guard) => guard,
-            Err(err) => {
-                eprintln!("uvr-hle-audio: WASAPI pacer relock poisoned: {err}");
-                return;
-            }
-        };
     }
 }

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use uvr_bridge_abi::{ComInterfaceId, ComProxyHeader};
 use uvr_runtime_core::{ApiModule, ApiStatus, AudioBackend, ComDispatcher, SymbolKey};
@@ -9,6 +9,7 @@ use uvr_runtime_core::{ApiModule, ApiStatus, AudioBackend, ComDispatcher, Symbol
 use crate::error::{HRESULT_E_INVALIDARG, HRESULT_S_OK};
 use crate::sink::SilentAudioSink;
 use crate::tests::ptr_u64;
+use crate::tests_audio_pipeline::{TestFrameRecorder, duration_for_frames, pump_active_at};
 use crate::xaudio2::XAudio2Module;
 use crate::xaudio2_abi::{
     WAVE_FORMAT_IEEE_FLOAT, WaveFormatEx, XAUDIO2_PERFORMANCE_DATA_WIRE_SIZE,
@@ -16,34 +17,51 @@ use crate::xaudio2_abi::{
     XAUDIO2_VOICE_NOPITCH, XAUDIO2_VOICE_SENDS_WIRE_SIZE, XAUDIO2_VOICE_USEFILTER, XAudio2Buffer,
     XAudio2PerformanceData, XAudio2SendDescriptor, XAudio2VoiceDetails, XAudio2VoiceSends,
 };
-use crate::xaudio2_routing::pump_engine_routed_voices;
+use crate::xaudio2_actor::XAudio2Command;
 
 pub(crate) const SAMPLE_RATE_HZ: f32 = 48_000.0;
 
-pub(crate) fn pump_routed(xa2: &XAudio2Module, eng: u64, srcs: &[u64], frames: u64) -> Vec<f32> {
-    let mut chunks = Vec::new();
-    let base = Instant::now();
-    let nanos = frames.saturating_mul(1_000_000_000).div_ceil(48_000);
-    {
-        let mut tables = match xa2.inner.lock_tables() {
-            Ok(g) => g,
-            Err(err) => panic!("lock failed: {err}"),
-        };
-        for &src in srcs {
-            if let Some(v) = tables.source_voices.get_mut(&src) {
-                v.started = true;
-                v.started_at = Some(base);
-            }
-        }
-        pump_engine_routed_voices(
-            &mut tables,
-            eng,
-            base + Duration::from_nanos(nanos),
-            &mut chunks,
-            None,
+pub(crate) fn new_recorded_engine() -> (XAudio2Module, u64, Arc<TestFrameRecorder>) {
+    let recorder = Arc::new(TestFrameRecorder::new());
+    let xaudio2 = XAudio2Module::new(Arc::clone(&recorder) as Arc<dyn AudioBackend>);
+    let eng = new_engine_on(&xaudio2);
+    (xaudio2, eng, recorder)
+}
+
+pub(crate) fn pump_routed(
+    xa2: &XAudio2Module,
+    recorder: &TestFrameRecorder,
+    eng: u64,
+    srcs: &[u64],
+    frames: u64,
+) -> (Vec<f32>, Instant) {
+    let eng_id = ComInterfaceId::XAudio2.as_u32();
+    let src_id = ComInterfaceId::XAudio2SourceVoice.as_u32();
+    assert_eq!(
+        xa2.invoke_com(eng_id, eng, 9, &[]).return_value,
+        HRESULT_S_OK
+    );
+    for &src in srcs {
+        assert_eq!(
+            xa2.invoke_com(src_id, src, 19, &[0, 0]).return_value,
+            HRESULT_S_OK
         );
     }
-    chunks.into_iter().flat_map(|(_, pcm)| pcm).collect()
+    let base = Instant::now();
+    match xa2.inner.ask(|reply| XAudio2Command::SetEngineRunning {
+        handle: eng,
+        running: true,
+        now: base,
+        reply,
+    }) {
+        Ok(Ok(_)) => {}
+        Ok(Err(err)) | Err(err) => panic!("start engine failed: {err}"),
+    }
+    let target = base + duration_for_frames(frames);
+    let has_more = pump_active_at(xa2, target);
+    let samples = recorder.take_all_samples();
+    assert!(!samples.is_empty() || !has_more);
+    (samples, target)
 }
 
 pub(crate) fn encode_send_list(
@@ -363,7 +381,7 @@ fn submix_voice_creation_details_perf_count_and_destroy() {
 
 #[test]
 fn submix_bus_routing_stage_ordering_and_output_matrix() {
-    let (xa2, eng) = new_engine();
+    let (xa2, eng, recorder) = new_recorded_engine();
     let master = create_master(&xa2, eng, 2, 48_000);
     let sub_a = create_submix(&xa2, eng, 2, 48_000, 0, 0, 0);
     let sub_b = create_submix(&xa2, eng, 2, 48_000, 0, 1, 0);
@@ -432,7 +450,7 @@ fn submix_bus_routing_stage_ordering_and_output_matrix() {
     submit_f32(&xa2, src1, &[0.2, 0.8, 0.2, 0.8]);
     submit_f32(&xa2, src2, &[0.4, 0.0, 0.4, 0.0]);
 
-    let rendered = pump_routed(&xa2, eng, &[src1, src2], 2);
+    let (rendered, _) = pump_routed(&xa2, &recorder, eng, &[src1, src2], 2);
     assert_eq!(rendered.len(), 4);
     let want_l = f32::midpoint(0.8 * 0.5, 0.4) * 0.5;
     let want_r = f32::midpoint(0.2 * 0.5, 0.0) * 0.5;

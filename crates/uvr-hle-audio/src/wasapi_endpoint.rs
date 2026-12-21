@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-use std::sync::{Arc, Mutex};
-
 use uvr_bridge_abi::ComInterfaceId;
 use uvr_guest_mem::{arg_u32_at, read_bytes, validate_ptr_alignment, validate_range};
 use uvr_runtime_core::{ApiStatus, ComCallOutcome, ComInvokeContext, ComInvokeOutcome};
@@ -14,7 +12,7 @@ use crate::wasapi_abi::{
     PKEY_AUDIO_ENDPOINT_FORM_FACTOR, PKEY_DEVICE_FRIENDLY_NAME, PROPERTY_KEY_WIRE_SIZE,
     PROPVARIANT_WIRE_SIZE, PropVariantWire, PropertyKey, encode_utf16_nul,
 };
-use crate::wasapi_client_state::AudioClientInner;
+use crate::wasapi_cmd::WasapiCommand;
 use crate::wasapi_constants::{
     DEVICE_STATE_ACTIVE, ENDPOINT_FORM_FACTOR_SPEAKERS, HRESULT_STG_E_ACCESSDENIED,
     WASAPI_DEVICE_ID, WASAPI_FRIENDLY_NAME,
@@ -48,8 +46,8 @@ impl WasapiModule {
         }
         let outcome = match slot {
             0 => {
-                let exists = match self.inner.lock_tables() {
-                    Ok(t) => t.devices.contains(&handle),
+                let exists = match self.inner.has_object(ComInterfaceId::MMDevice, handle) {
+                    Ok(exists) => exists,
                     Err(err) => return completed(com_error(&err)),
                 };
                 // SAFETY: COM `QueryInterface` caller supplies valid `riid` and writable `ppv` pointers.
@@ -69,9 +67,9 @@ impl WasapiModule {
                 let Some(&out_ptr) = args.first() else {
                     return completed(com_hresult(HRESULT_E_INVALIDARG));
                 };
-                match self.inner.lock_tables() {
-                    Ok(t) if t.devices.contains(&handle) => {}
-                    Ok(_) => return completed(com_error(&AudioError::InvalidHandle)),
+                match self.inner.has_object(ComInterfaceId::MMDevice, handle) {
+                    Ok(true) => {}
+                    Ok(false) => return completed(com_error(&AudioError::InvalidHandle)),
                     Err(err) => return completed(com_error(&err)),
                 }
                 // SAFETY: COM `GetState` caller supplies writable `DWORD*` output pointer.
@@ -89,9 +87,9 @@ impl WasapiModule {
         if let Err(err) = validate_ptr_alignment::<u64>(out_ptr) {
             return completed(com_error(&AudioError::from(err)));
         }
-        match self.inner.lock_tables() {
-            Ok(t) if t.devices.contains(&handle) => {}
-            Ok(_) => {
+        match self.inner.has_object(ComInterfaceId::MMDevice, handle) {
+            Ok(true) => {}
+            Ok(false) => {
                 // SAFETY: `out_ptr` was validated non-null and 8-byte aligned above; caller owns `*out_ptr`.
                 unsafe { write_zero_u64(out_ptr) };
                 return completed(com_error(&AudioError::InvalidHandle));
@@ -131,36 +129,46 @@ impl WasapiModule {
                 return com_error(&err);
             }
         };
-        let mut tables = match self.inner.lock_tables() {
-            Ok(guard) => guard,
-            Err(err) => return com_error(&err),
-        };
-        if !tables.devices.contains(&handle) {
-            // SAFETY: `out_ptr` was validated non-null and 8-byte aligned above; caller owns `*out_ptr`.
-            unsafe { write_zero_u64(out_ptr) };
-            return com_error(&AudioError::InvalidHandle);
-        }
         if iid == IID_ISPATIALAUDIOCLIENT {
-            let client_handle = self.inner.alloc_handle(ComInterfaceId::SpatialAudioClient);
-            if !tables.spatial_clients.insert(client_handle) {
-                return com_error(&AudioError::Overflow);
-            }
-            return com_created(ComInterfaceId::SpatialAudioClient, client_handle, 3);
+            return match self
+                .inner
+                .ask(|reply| WasapiCommand::ActivateSpatialClient {
+                    device_handle: handle,
+                    reply,
+                }) {
+                Ok(Ok(client_handle)) => {
+                    com_created(ComInterfaceId::SpatialAudioClient, client_handle, 3)
+                }
+                Ok(Err(AudioError::InvalidHandle)) => {
+                    // SAFETY: `out_ptr` was validated non-null and 8-byte aligned above; caller owns `*out_ptr`.
+                    unsafe { write_zero_u64(out_ptr) };
+                    com_error(&AudioError::InvalidHandle)
+                }
+                Ok(Err(err)) | Err(err) => com_error(&err),
+            };
         }
         if iid == IID_IAUDIOCLIENT {
-            let client_handle = self.inner.alloc_handle(ComInterfaceId::AudioClient);
-            let client_arc = Arc::new(Mutex::new(AudioClientInner::new(
-                client_handle,
-                Arc::downgrade(&self.inner),
-            )));
-            if tables
-                .audio_clients
-                .insert(client_handle, client_arc)
-                .is_some()
-            {
-                return com_error(&AudioError::Overflow);
+            return match self.inner.ask(|reply| WasapiCommand::ActivateAudioClient {
+                device_handle: handle,
+                reply,
+            }) {
+                Ok(Ok(client_handle)) => com_created(ComInterfaceId::AudioClient, client_handle, 3),
+                Ok(Err(AudioError::InvalidHandle)) => {
+                    // SAFETY: `out_ptr` was validated non-null and 8-byte aligned above; caller owns `*out_ptr`.
+                    unsafe { write_zero_u64(out_ptr) };
+                    com_error(&AudioError::InvalidHandle)
+                }
+                Ok(Err(err)) | Err(err) => com_error(&err),
+            };
+        }
+        match self.inner.has_object(ComInterfaceId::MMDevice, handle) {
+            Ok(true) => {}
+            Ok(false) => {
+                // SAFETY: `out_ptr` was validated non-null and 8-byte aligned above; caller owns `*out_ptr`.
+                unsafe { write_zero_u64(out_ptr) };
+                return com_error(&AudioError::InvalidHandle);
             }
-            return com_created(ComInterfaceId::AudioClient, client_handle, 3);
+            Err(err) => return com_error(&err),
         }
         // SAFETY: `out_ptr` was validated non-null and 8-byte aligned above; caller owns `*out_ptr`.
         unsafe { write_zero_u64(out_ptr) };
@@ -174,20 +182,18 @@ impl WasapiModule {
         if let Err(err) = validate_ptr_alignment::<u64>(out_ptr) {
             return com_error(&AudioError::from(err));
         }
-        let mut tables = match self.inner.lock_tables() {
-            Ok(guard) => guard,
-            Err(err) => return com_error(&err),
-        };
-        if !tables.devices.contains(&handle) {
-            // SAFETY: `out_ptr` was validated non-null and 8-byte aligned above; caller owns `*out_ptr`.
-            unsafe { write_zero_u64(out_ptr) };
-            return com_error(&AudioError::InvalidHandle);
+        match self.inner.ask(|reply| WasapiCommand::OpenPropertyStore {
+            device_handle: handle,
+            reply,
+        }) {
+            Ok(Ok(store_handle)) => com_created(ComInterfaceId::PropertyStore, store_handle, 1),
+            Ok(Err(AudioError::InvalidHandle)) => {
+                // SAFETY: `out_ptr` was validated non-null and 8-byte aligned above; caller owns `*out_ptr`.
+                unsafe { write_zero_u64(out_ptr) };
+                com_error(&AudioError::InvalidHandle)
+            }
+            Ok(Err(err)) | Err(err) => com_error(&err),
         }
-        let store_handle = self.inner.alloc_handle(ComInterfaceId::PropertyStore);
-        if !tables.property_stores.insert(store_handle) {
-            return com_error(&AudioError::Overflow);
-        }
-        com_created(ComInterfaceId::PropertyStore, store_handle, 1)
     }
 
     pub(crate) fn invoke_property_store(
@@ -197,8 +203,8 @@ impl WasapiModule {
         args: &[u64],
         ctx: ComInvokeContext,
     ) -> ComInvokeOutcome {
-        let exists = match self.inner.lock_tables() {
-            Ok(t) => t.property_stores.contains(&handle),
+        let exists = match self.inner.has_object(ComInterfaceId::PropertyStore, handle) {
+            Ok(exists) => exists,
             Err(err) => return completed(com_error(&err)),
         };
         if slot == 5 {

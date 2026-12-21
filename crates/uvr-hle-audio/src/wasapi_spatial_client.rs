@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: MIT
 
 use std::num::NonZeroU64;
-use std::sync::atomic::AtomicBool;
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::Arc;
 
 use uvr_bridge_abi::ComInterfaceId;
 use uvr_guest_mem::{GuestBuffer, arg_u32_at, read_bytes, validate_ptr_alignment, write_f32};
@@ -12,8 +11,9 @@ use crate::error::{
     AudioError, HRESULT_E_INVALIDARG, HRESULT_E_NOINTERFACE, HRESULT_E_OUTOFMEMORY,
     HRESULT_E_POINTER, HRESULT_S_OK,
 };
-use crate::wasapi::{WasapiInner, WasapiModule};
+use crate::wasapi::WasapiModule;
 use crate::wasapi_abi::{PROPVARIANT_WIRE_SIZE, PropVariantWire};
+use crate::wasapi_cmd::{WasapiCommand, WasapiSpatialCommand};
 use crate::wasapi_constants::{
     AUDCLNT_E_UNSUPPORTED_FORMAT, MAX_DYNAMIC_SPATIAL_OBJECTS,
     SPTLAUDCLNT_E_STATIC_OBJECT_NOT_AVAILABLE, SPTLAUDCLNT_E_STREAM_NOT_AVAILABLE,
@@ -43,8 +43,11 @@ impl WasapiModule {
         args: &[u64],
     ) -> ComCallOutcome {
         if slot == 0 {
-            let exists = match self.inner.lock_tables() {
-                Ok(t) => t.format_enumerators.contains_key(&handle),
+            let exists = match self
+                .inner
+                .has_object(ComInterfaceId::AudioFormatEnumerator, handle)
+            {
+                Ok(exists) => exists,
                 Err(err) => return com_error(&err),
             };
             // SAFETY: COM `QueryInterface` caller supplies valid `riid` and writable `ppv` pointers.
@@ -58,12 +61,12 @@ impl WasapiModule {
                 )
             };
         }
-        let fmt_addr = match self.inner.lock_tables() {
-            Ok(t) => match t.format_enumerators.get(&handle) {
-                Some(buf) => buf.addr(),
-                None => return com_error(&AudioError::InvalidHandle),
-            },
-            Err(err) => return com_error(&err),
+        let fmt_addr = match self
+            .inner
+            .ask(|reply| WasapiCommand::FormatEnumeratorAddr { handle, reply })
+        {
+            Ok(Ok(addr)) => addr,
+            Ok(Err(err)) | Err(err) => return com_error(&err),
         };
         match slot {
             3 => match args.first() {
@@ -96,8 +99,11 @@ impl WasapiModule {
         slot: u16,
         args: &[u64],
     ) -> ComCallOutcome {
-        let exists = match self.inner.lock_tables() {
-            Ok(t) => t.spatial_clients.contains(&handle),
+        let exists = match self
+            .inner
+            .has_object(ComInterfaceId::SpatialAudioClient, handle)
+        {
+            Ok(exists) => exists,
             Err(err) => return com_error(&err),
         };
         if slot == 0 {
@@ -152,21 +158,15 @@ impl WasapiModule {
                 return com_error(&AudioError::from(err));
             }
         };
-        let mut tables = match self.inner.lock_tables() {
-            Ok(guard) => guard,
-            Err(err) => return com_error(&err),
-        };
-        let enum_handle = self
+        match self
             .inner
-            .alloc_handle(ComInterfaceId::AudioFormatEnumerator);
-        if tables
-            .format_enumerators
-            .insert(enum_handle, fmt_buf)
-            .is_some()
+            .ask(|reply| WasapiCommand::CreateFormatEnumerator { fmt_buf, reply })
         {
-            return com_error(&AudioError::Overflow);
+            Ok(Ok(enum_handle)) => {
+                com_created(ComInterfaceId::AudioFormatEnumerator, enum_handle, 0)
+            }
+            Ok(Err(err)) | Err(err) => com_error(&err),
         }
-        com_created(ComInterfaceId::AudioFormatEnumerator, enum_handle, 0)
     }
 
     fn spatial_activate_stream(&self, args: &[u64]) -> ComCallOutcome {
@@ -178,20 +178,8 @@ impl WasapiModule {
         if let Err(err) = validate_ptr_alignment::<u64>(out_ptr) {
             return com_error(&AudioError::from(err));
         }
-        let host = match self.inner.carrier_host() {
-            Ok(h) => h,
-            Err(err) => return com_error(&err),
-        };
-        let stream_handle = self
-            .inner
-            .alloc_handle(ComInterfaceId::SpatialAudioObjectRenderStream);
-        let stream_state = match parse_spatial_stream_activation(
-            pv_ptr,
-            riid_ptr,
-            host,
-            stream_handle,
-            Arc::downgrade(&self.inner),
-        ) {
+        let host = self.inner.carrier_host();
+        let stream_state = match parse_spatial_stream_activation(pv_ptr, riid_ptr, host) {
             Ok(state) => state,
             Err(outcome) => {
                 // SAFETY: `out_ptr` was validated non-null and 8-byte aligned above; caller owns `*out_ptr`.
@@ -199,23 +187,22 @@ impl WasapiModule {
                 return outcome;
             }
         };
-        let mut tables = match self.inner.lock_tables() {
-            Ok(guard) => guard,
-            Err(err) => return com_error(&err),
+        let event_guard = stream_state.event_handle.clone();
+        let outcome = match self.inner.ask(|reply| {
+            WasapiCommand::Spatial(WasapiSpatialCommand::ActivateStream {
+                stream: stream_state,
+                reply,
+            })
+        }) {
+            Ok(Ok(stream_handle)) => com_created(
+                ComInterfaceId::SpatialAudioObjectRenderStream,
+                stream_handle,
+                2,
+            ),
+            Ok(Err(err)) | Err(err) => com_error(&err),
         };
-        let stream_arc = Arc::new(Mutex::new(stream_state));
-        if tables
-            .spatial_streams
-            .insert(stream_handle, stream_arc)
-            .is_some()
-        {
-            return com_error(&AudioError::Overflow);
-        }
-        com_created(
-            ComInterfaceId::SpatialAudioObjectRenderStream,
-            stream_handle,
-            2,
-        )
+        drop(event_guard);
+        outcome
     }
 }
 
@@ -223,8 +210,6 @@ fn parse_spatial_stream_activation(
     pv_ptr: u64,
     riid_ptr: u64,
     host: Option<Arc<dyn CarrierHost>>,
-    voice_id: u64,
-    wasapi: Weak<WasapiInner>,
 ) -> Result<SpatialStreamInner, ComCallOutcome> {
     // SAFETY: COM `ActivateSpatialAudioStream` caller supplies readable 16-byte `REFIID` pointer.
     let riid = unsafe { read_guid(riid_ptr) }.map_err(|err| com_error(&err))?;
@@ -279,8 +264,8 @@ fn parse_spatial_stream_activation(
         None => None,
     };
     Ok(SpatialStreamInner {
-        voice_id,
-        wasapi,
+        voice_id: 0,
+        ref_count: 1,
         static_mask: params.static_object_type_mask,
         max_dynamic: params
             .max_dynamic_object_count
@@ -288,10 +273,10 @@ fn parse_spatial_stream_activation(
         encoding,
         quantum_frames: WASAPI_OUTPUT_QUANTUM_FRAMES,
         started: false,
-        updating: Arc::new(AtomicBool::new(false)),
+        updating: false,
         pacer: None,
         event_handle,
-        objects: Vec::new(),
+        object_handles: Vec::new(),
     })
 }
 

@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use uvr_audio_codec::{AudioCodecError, PitchResampler, decode_pcm_to_f32, remix_to_stereo_f32};
@@ -8,14 +7,10 @@ use uvr_bridge_abi::ComInterfaceId;
 use uvr_guest_mem::{arg_u32_at, validate_ptr_alignment};
 use uvr_runtime_core::{AudioFormat, ComCallOutcome, OUTPUT_CHANNELS, OUTPUT_SAMPLE_RATE_HZ};
 
-use crate::error::{AudioError, HRESULT_E_FAIL, HRESULT_E_INVALIDARG, HRESULT_S_OK};
+use crate::error::{AudioError, HRESULT_E_INVALIDARG, HRESULT_S_OK};
 use crate::wasapi::WasapiModule;
 use crate::wasapi_abi::WaveSampleEncoding;
-use crate::wasapi_client_state::AudioClientInner;
-use crate::wasapi_constants::{
-    AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_E_BUFFER_TOO_LARGE, AUDCLNT_E_INVALID_SIZE,
-    AUDCLNT_E_NOT_INITIALIZED, AUDCLNT_E_OUT_OF_ORDER,
-};
+use crate::wasapi_cmd::{WasapiClientCommand, WasapiCommand};
 use crate::wasapi_guids::IID_IAUDIORENDERCLIENT;
 use crate::wasapi_io::{
     com_error, com_hresult, com_not_impl, query_simple_interface, submit_voice_stereo_48k_f32,
@@ -30,7 +25,7 @@ pub(crate) fn pitch_for_sample_rate(src_rate_hz: u32) -> f32 {
     src / f32::from(u16::try_from(OUTPUT_SAMPLE_RATE_HZ).unwrap_or(48_000))
 }
 
-fn resample_stereo_packet(
+pub(crate) fn resample_stereo_packet(
     resampler: &mut PitchResampler,
     stereo_in: &[f32],
     src_rate_hz: u32,
@@ -59,18 +54,6 @@ fn resample_stereo_packet(
 }
 
 impl WasapiModule {
-    fn lookup_render_client(
-        &self,
-        handle: u64,
-    ) -> Result<Arc<Mutex<AudioClientInner>>, AudioError> {
-        let tables = self.inner.lock_tables()?;
-        tables
-            .render_clients
-            .get(&handle)
-            .map(Arc::clone)
-            .ok_or(AudioError::InvalidHandle)
-    }
-
     pub(crate) fn invoke_render_client(
         &self,
         handle: u64,
@@ -79,8 +62,11 @@ impl WasapiModule {
     ) -> ComCallOutcome {
         match slot {
             0 => {
-                let exists = match self.inner.lock_tables() {
-                    Ok(t) => t.render_clients.contains_key(&handle),
+                let exists = match self
+                    .inner
+                    .has_object(ComInterfaceId::AudioRenderClient, handle)
+                {
+                    Ok(exists) => exists,
                     Err(err) => return com_error(&err),
                 };
                 // SAFETY: COM `QueryInterface` caller supplies valid `riid` and writable `ppv` pointers.
@@ -107,47 +93,28 @@ impl WasapiModule {
         if let Err(err) = validate_ptr_alignment::<u64>(out_ptr) {
             return com_error(&AudioError::from(err));
         }
-        let client_arc = match self.lookup_render_client(handle) {
-            Ok(arc) => arc,
-            Err(err) => {
+        let now = Instant::now();
+        let addr = match self.inner.ask(|reply| {
+            WasapiCommand::Client(WasapiClientCommand::RenderGetBuffer {
+                handle,
+                req_frames,
+                now,
+                reply,
+            })
+        }) {
+            Ok(Ok(addr)) => addr,
+            Ok(Err(err)) => {
                 // SAFETY: `out_ptr` was validated non-null and 8-byte aligned above; caller owns `*out_ptr`.
                 unsafe { write_zero_u64(out_ptr) };
-                return com_error(&err);
+                return err.into_com_outcome();
             }
+            Err(err) => return com_error(&err),
         };
-        let addr = {
-            let Ok(mut client) = client_arc.lock() else {
-                return com_error(&AudioError::StatePoisoned);
-            };
-            if client.locked_frames.is_some() {
-                // SAFETY: `out_ptr` was validated non-null and 8-byte aligned above; caller owns `*out_ptr`.
-                unsafe { write_zero_u64(out_ptr) };
-                return com_hresult(AUDCLNT_E_OUT_OF_ORDER);
-            }
-            let Some(buf_addr) = client
-                .render_buffer
-                .as_ref()
-                .map(uvr_guest_mem::GuestBuffer::addr)
-            else {
-                // SAFETY: `out_ptr` was validated non-null and 8-byte aligned above; caller owns `*out_ptr`.
-                unsafe { write_zero_u64(out_ptr) };
-                return com_hresult(AUDCLNT_E_NOT_INITIALIZED);
-            };
-            if req_frames == 0 {
-                // SAFETY: `out_ptr` was validated non-null and 8-byte aligned above; caller owns `*out_ptr`.
-                unsafe { write_zero_u64(out_ptr) };
-                return com_hresult(HRESULT_S_OK);
-            }
-            let padding = client.current_padding(Instant::now());
-            let available = client.buffer_frames.saturating_sub(padding);
-            if req_frames > available {
-                // SAFETY: `out_ptr` was validated non-null and 8-byte aligned above; caller owns `*out_ptr`.
-                unsafe { write_zero_u64(out_ptr) };
-                return com_hresult(AUDCLNT_E_BUFFER_TOO_LARGE);
-            }
-            client.locked_frames = Some(req_frames);
-            buf_addr
-        };
+        if addr == 0 {
+            // SAFETY: `out_ptr` was validated non-null and 8-byte aligned above; caller owns `*out_ptr`.
+            unsafe { write_zero_u64(out_ptr) };
+            return com_hresult(HRESULT_S_OK);
+        }
         // SAFETY: `out_ptr` was validated non-null and 8-byte aligned above; caller owns `*out_ptr`.
         unsafe { write_u64_outcome(out_ptr, addr) }
     }
@@ -156,81 +123,29 @@ impl WasapiModule {
         let (Some(written_frames), Some(flags)) = (arg_u32_at(args, 0), arg_u32_at(args, 1)) else {
             return com_hresult(HRESULT_E_INVALIDARG);
         };
-        let client_arc = match self.lookup_render_client(handle) {
-            Ok(arc) => arc,
+        let now = Instant::now();
+        let submission = match self.inner.ask(|reply| {
+            WasapiCommand::Client(WasapiClientCommand::RenderReleaseBuffer {
+                handle,
+                written_frames,
+                flags,
+                now,
+                reply,
+            })
+        }) {
+            Ok(Ok(sub)) => sub,
+            Ok(Err(err)) => return err.into_com_outcome(),
             Err(err) => return com_error(&err),
         };
-        let submission = {
-            let Ok(mut client) = client_arc.lock() else {
-                return com_error(&AudioError::StatePoisoned);
-            };
-            let Some(requested) = client.locked_frames else {
-                if written_frames == 0 {
-                    return com_hresult(HRESULT_S_OK);
-                }
-                return com_hresult(AUDCLNT_E_OUT_OF_ORDER);
-            };
-            if written_frames > requested {
-                return com_hresult(AUDCLNT_E_INVALID_SIZE);
-            }
-            client.locked_frames = None;
-            if written_frames == 0 {
-                None
-            } else {
-                let Ok(frame_count_usize) = usize::try_from(written_frames) else {
-                    return com_error(&AudioError::Overflow);
-                };
-                let stereo_at_client_rate = if (flags & AUDCLNT_BUFFERFLAGS_SILENT) != 0 {
-                    let Some(sample_count) =
-                        frame_count_usize.checked_mul(usize::from(OUTPUT_CHANNELS))
-                    else {
-                        return com_error(&AudioError::Overflow);
-                    };
-                    vec![0.0f32; sample_count]
-                } else {
-                    let Some(byte_len) =
-                        frame_count_usize.checked_mul(usize::from(client.block_align))
-                    else {
-                        return com_error(&AudioError::Overflow);
-                    };
-                    let Some(raw) = client
-                        .render_buffer
-                        .as_ref()
-                        .and_then(|buf| buf.read_at(0, byte_len))
-                    else {
-                        return com_error(&AudioError::Overflow);
-                    };
-                    match decode_client_bytes_to_stereo(&raw, client.format, client.encoding) {
-                        Ok(stereo) => stereo,
-                        Err(err) => {
-                            eprintln!("uvr-hle-audio: WASAPI format conversion failed: {err}");
-                            return com_hresult(HRESULT_E_FAIL);
-                        }
-                    }
-                };
-                let src_rate_hz = client.format.sample_rate_hz;
-                let stereo_48k = match client.resampler.as_mut() {
-                    Some(resampler) => {
-                        resample_stereo_packet(resampler, &stereo_at_client_rate, src_rate_hz)
-                    }
-                    None => stereo_at_client_rate,
-                };
-                client.record_written_frames(Instant::now(), written_frames);
-                Some((client.voice_id, stereo_48k))
-            }
-        };
         if let Some((voice_id, stereo)) = submission {
-            let backend = match self.inner.backend() {
-                Ok(b) => b,
-                Err(err) => return com_error(&err),
-            };
+            let backend = self.inner.backend();
             submit_voice_stereo_48k_f32(backend.as_ref(), voice_id, &stereo);
         }
         com_hresult(HRESULT_S_OK)
     }
 }
 
-fn decode_client_bytes_to_stereo(
+pub(crate) fn decode_client_bytes_to_stereo(
     raw: &[u8],
     format: AudioFormat,
     encoding: WaveSampleEncoding,

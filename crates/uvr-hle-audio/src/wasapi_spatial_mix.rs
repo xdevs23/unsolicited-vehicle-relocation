@@ -1,14 +1,12 @@
 // SPDX-License-Identifier: MIT
 #![forbid(unsafe_code)]
 
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::collections::HashMap;
 
 use uvr_audio_codec::{AudioCodecError, decode_pcm_to_f32};
 use uvr_runtime_core::ComCallOutcome;
 
 use crate::error::{AudioError, HRESULT_E_FAIL};
-use crate::wasapi::WasapiInner;
 use crate::wasapi_abi::WaveSampleEncoding;
 use crate::wasapi_constants::SPTLAUDCLNT_E_OUT_OF_ORDER;
 use crate::wasapi_io::{com_error, com_hresult};
@@ -16,46 +14,27 @@ use crate::wasapi_pacer::{OwnedEventHandle, QuantumPacer};
 use crate::wasapi_spatial_abi::{AudioObjectType, StereoGains};
 use crate::wasapi_spatial_object::SpatialObjectInner;
 
+use std::sync::Arc;
+
 pub(crate) struct SpatialStreamInner {
     pub(crate) voice_id: u64,
-    pub(crate) wasapi: Weak<WasapiInner>,
+    pub(crate) ref_count: usize,
     pub(crate) static_mask: u32,
     pub(crate) max_dynamic: u32,
     pub(crate) encoding: WaveSampleEncoding,
     pub(crate) quantum_frames: u32,
     pub(crate) started: bool,
-    pub(crate) updating: Arc<AtomicBool>,
+    pub(crate) updating: bool,
     pub(crate) pacer: Option<Arc<QuantumPacer>>,
     pub(crate) event_handle: Option<Arc<OwnedEventHandle>>,
-    pub(crate) objects: Vec<Weak<Mutex<SpatialObjectInner>>>,
-}
-
-impl Drop for SpatialStreamInner {
-    fn drop(&mut self) {
-        self.updating.store(false, Ordering::Release);
-        if let Some(pacer) = self.pacer.take() {
-            pacer.shutdown();
-        }
-        for weak_obj in &self.objects {
-            if let Some(obj_arc) = weak_obj.upgrade()
-                && let Ok(mut obj) = obj_arc.lock()
-            {
-                obj.active = false;
-            }
-        }
-        if let Some(wasapi) = self.wasapi.upgrade()
-            && let Ok(backend) = wasapi.backend()
-            && let Err(err) = backend.remove_voice(self.voice_id)
-        {
-            eprintln!("uvr-hle-audio: spatial remove_voice on drop failed: {err}");
-        }
-    }
+    pub(crate) object_handles: Vec<u64>,
 }
 
 pub(crate) fn begin_spatial_update_pass(
     stream: &mut SpatialStreamInner,
+    objects: &mut HashMap<u64, SpatialObjectInner>,
 ) -> Result<(u32, u32), ComCallOutcome> {
-    if stream.updating.load(Ordering::Acquire) {
+    if stream.updating {
         return Err(com_hresult(SPTLAUDCLNT_E_OUT_OF_ORDER));
     }
     let Ok(qframes_usize) = usize::try_from(stream.quantum_frames) else {
@@ -66,33 +45,22 @@ pub(crate) fn begin_spatial_update_pass(
     };
     let zeros = vec![0u8; bytes_len];
     let mut active_dyn = 0u32;
-    let mut poisoned = false;
-    stream.objects.retain(|weak| {
-        let Some(obj_arc) = weak.upgrade() else {
+    stream.object_handles.retain(|handle| {
+        let Some(obj) = objects.get_mut(handle) else {
             return false;
         };
-        match obj_arc.lock() {
-            Ok(mut obj) => {
-                if obj.active {
-                    if !obj.buffer.write_at(0, &zeros) {
-                        eprintln!("uvr-hle-audio: failed to zero spatial audio object buffer");
-                    }
-                    obj.end_of_stream_frames = None;
-                    if obj.object_type == AudioObjectType::Dynamic {
-                        active_dyn = active_dyn.saturating_add(1);
-                    }
-                }
+        if obj.active {
+            if !obj.buffer.write_at(0, &zeros) {
+                eprintln!("uvr-hle-audio: failed to zero spatial audio object buffer");
             }
-            Err(_) => {
-                poisoned = true;
+            obj.end_of_stream_frames = None;
+            if obj.object_type == AudioObjectType::Dynamic {
+                active_dyn = active_dyn.saturating_add(1);
             }
         }
         true
     });
-    if poisoned {
-        return Err(com_error(&AudioError::StatePoisoned));
-    }
-    stream.updating.store(true, Ordering::Release);
+    stream.updating = true;
     Ok((
         stream.max_dynamic.saturating_sub(active_dyn),
         stream.quantum_frames,
@@ -101,11 +69,12 @@ pub(crate) fn begin_spatial_update_pass(
 
 pub(crate) fn end_spatial_update_pass(
     stream: &mut SpatialStreamInner,
+    objects: &mut HashMap<u64, SpatialObjectInner>,
 ) -> Result<Vec<f32>, ComCallOutcome> {
-    if !stream.updating.load(Ordering::Acquire) {
+    if !stream.updating {
         return Err(com_hresult(SPTLAUDCLNT_E_OUT_OF_ORDER));
     }
-    stream.updating.store(false, Ordering::Release);
+    stream.updating = false;
     let Ok(quantum) = usize::try_from(stream.quantum_frames) else {
         return Err(com_error(&AudioError::Overflow));
     };
@@ -114,18 +83,11 @@ pub(crate) fn end_spatial_update_pass(
     };
     let mut mix = vec![0.0f32; stereo_len];
     let mut mix_err: Option<ComCallOutcome> = None;
-    stream.objects.retain(|weak| {
-        let Some(obj_arc) = weak.upgrade() else {
+    stream.object_handles.retain(|handle| {
+        let Some(obj) = objects.get_mut(handle) else {
             return false;
         };
-        if mix_err.is_some() {
-            return true;
-        }
-        let Ok(mut obj) = obj_arc.lock() else {
-            mix_err = Some(com_error(&AudioError::StatePoisoned));
-            return true;
-        };
-        if !obj.active {
+        if mix_err.is_some() || !obj.active {
             return true;
         }
         let frames = match obj.end_of_stream_frames {
@@ -172,58 +134,38 @@ pub(crate) fn end_spatial_update_pass(
 }
 
 pub(crate) fn count_active_dynamic(
-    objects: &mut Vec<Weak<Mutex<SpatialObjectInner>>>,
+    object_handles: &mut Vec<u64>,
+    objects: &HashMap<u64, SpatialObjectInner>,
 ) -> Result<u32, AudioError> {
     let mut count = 0usize;
-    let mut poisoned = false;
-    objects.retain(|weak| {
-        let Some(obj_arc) = weak.upgrade() else {
+    object_handles.retain(|handle| {
+        let Some(obj) = objects.get(handle) else {
             return false;
         };
-        match obj_arc.lock() {
-            Ok(obj) => {
-                if obj.active && obj.object_type == AudioObjectType::Dynamic {
-                    count = count.saturating_add(1);
-                }
-            }
-            Err(_) => {
-                poisoned = true;
-            }
+        if obj.active && obj.object_type == AudioObjectType::Dynamic {
+            count = count.saturating_add(1);
         }
         true
     });
-    if poisoned {
-        return Err(AudioError::StatePoisoned);
-    }
     u32::try_from(count).map_err(|_| AudioError::Overflow)
 }
 
 pub(crate) fn has_active_static(
-    objects: &mut Vec<Weak<Mutex<SpatialObjectInner>>>,
+    object_handles: &mut Vec<u64>,
+    objects: &HashMap<u64, SpatialObjectInner>,
     obj_type: AudioObjectType,
-) -> Result<bool, AudioError> {
+) -> bool {
     let mut found = false;
-    let mut poisoned = false;
-    objects.retain(|weak| {
-        let Some(obj_arc) = weak.upgrade() else {
+    object_handles.retain(|handle| {
+        let Some(obj) = objects.get(handle) else {
             return false;
         };
-        match obj_arc.lock() {
-            Ok(obj) => {
-                if obj.active && obj.object_type == obj_type {
-                    found = true;
-                }
-            }
-            Err(_) => {
-                poisoned = true;
-            }
+        if obj.active && obj.object_type == obj_type {
+            found = true;
         }
         true
     });
-    if poisoned {
-        return Err(AudioError::StatePoisoned);
-    }
-    Ok(found)
+    found
 }
 
 #[must_use]

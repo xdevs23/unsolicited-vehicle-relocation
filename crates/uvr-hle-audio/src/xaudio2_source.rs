@@ -5,14 +5,10 @@ use std::time::Instant;
 use uvr_guest_mem::{arg_u32_at, read_bytes, read_slice, write_aligned, write_bytes};
 use uvr_runtime_core::ComCallOutcome;
 
-use crate::error::{AudioError, HRESULT_E_INVALIDARG, HRESULT_S_OK, XAUDIO2_E_INVALID_CALL};
-use crate::xaudio2::{XAudio2Module, com_error, com_hresult, com_not_impl};
-use crate::xaudio2_abi::{
-    XAUDIO2_BUFFER_WIRE_SIZE, XAUDIO2_MIN_FREQ_RATIO, XAUDIO2_VOICE_NOPITCH, XAudio2Buffer,
-    XAudio2VoiceState,
-};
-use crate::xaudio2_mixer::{QueuedAudioBuffer, pump_affected_voices};
-use crate::xaudio2_state::SourceCodec;
+use crate::error::{AudioError, HRESULT_E_INVALIDARG, HRESULT_S_OK};
+use crate::xaudio2::{XAudio2Module, com_error, com_hresult, com_not_impl, voice_cmd_error};
+use crate::xaudio2_abi::{XAUDIO2_BUFFER_WIRE_SIZE, XAUDIO2_MIN_FREQ_RATIO, XAudio2Buffer};
+use crate::xaudio2_actor::{XAudio2Command, XAudio2SourceCommand};
 use crate::xaudio2_voices::VoiceKind;
 
 const MAX_XAUDIO2_BUFFER_BYTES: usize = 64 * 1024 * 1024;
@@ -48,31 +44,18 @@ impl XAudio2Module {
             return com_hresult(HRESULT_E_INVALIDARG);
         }
         let now = Instant::now();
-        let mut rendered = Vec::new();
-        {
-            let mut tables = match self.inner.lock_tables() {
-                Ok(guard) => guard,
-                Err(err) => return com_error(&err),
-            };
-            let Some((creation_flags, max_ratio)) = tables
-                .source_voices
-                .get(&handle)
-                .map(|v| (v.common.creation_flags, v.max_frequency_ratio))
-            else {
-                return com_error(&AudioError::InvalidHandle);
-            };
-            if (creation_flags & XAUDIO2_VOICE_NOPITCH) != 0 {
-                return com_hresult(XAUDIO2_E_INVALID_CALL);
-            }
-            if ratio > max_ratio {
-                return com_hresult(HRESULT_E_INVALIDARG);
-            }
-            pump_affected_voices(&mut tables, VoiceKind::Source, handle, now, &mut rendered);
-            let Some(voice) = tables.source_voices.get_mut(&handle) else {
-                return com_error(&AudioError::InvalidHandle);
-            };
-            voice.frequency_ratio = ratio;
-        }
+        let rendered = match self.inner.ask(|reply| {
+            XAudio2Command::Source(XAudio2SourceCommand::SetFrequencyRatio {
+                handle,
+                ratio,
+                now,
+                reply,
+            })
+        }) {
+            Ok(Ok(rendered)) => rendered,
+            Ok(Err(err)) => return voice_cmd_error(err),
+            Err(err) => return com_error(&err),
+        };
         self.inner.submit_rendered(&rendered);
         com_hresult(HRESULT_S_OK)
     }
@@ -81,12 +64,11 @@ impl XAudio2Module {
         let Some(&out_ptr) = args.first() else {
             return com_hresult(0);
         };
-        let ratio = match self.inner.lock_tables() {
-            Ok(tables) => match tables.source_voices.get(&handle) {
-                Some(voice) => voice.frequency_ratio,
-                None => return com_error(&AudioError::InvalidHandle),
-            },
-            Err(err) => return com_error(&err),
+        let ratio = match self.inner.ask(|reply| {
+            XAudio2Command::Source(XAudio2SourceCommand::GetFrequencyRatio { handle, reply })
+        }) {
+            Ok(Ok(ratio)) => ratio,
+            Ok(Err(err)) | Err(err) => return com_error(&err),
         };
         // SAFETY: `write_aligned` verifies non-null, alignment, and non-overflowing bounds; caller owns `float*`.
         match unsafe { write_aligned(out_ptr, ratio) } {
@@ -97,29 +79,16 @@ impl XAudio2Module {
 
     fn source_set_started(&self, handle: u64, started: bool) -> ComCallOutcome {
         let now = Instant::now();
-        {
-            let mut tables = match self.inner.lock_tables() {
-                Ok(guard) => guard,
-                Err(err) => return com_error(&err),
-            };
-            let Some(engine_handle) = tables
-                .source_voices
-                .get(&handle)
-                .map(|v| v.common.engine_handle)
-            else {
-                return com_error(&AudioError::InvalidHandle);
-            };
-            let engine_running = tables.is_engine_running(engine_handle);
-            let Some(voice) = tables.source_voices.get_mut(&handle) else {
-                return com_error(&AudioError::InvalidHandle);
-            };
-            voice.advance_clock(now, engine_running);
-            voice.started = started;
-            voice.started_at = if started && engine_running {
-                Some(now)
-            } else {
-                None
-            };
+        match self.inner.ask(|reply| {
+            XAudio2Command::Source(XAudio2SourceCommand::SetStarted {
+                handle,
+                started,
+                now,
+                reply,
+            })
+        }) {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) | Err(err) => return com_error(&err),
         }
         if started {
             self.inner.notify_mixer();
@@ -131,37 +100,12 @@ impl XAudio2Module {
 
     fn source_flush(&self, handle: u64) -> ComCallOutcome {
         let now = Instant::now();
+        match self
+            .inner
+            .ask(|reply| XAudio2Command::Source(XAudio2SourceCommand::Flush { handle, now, reply }))
         {
-            let mut tables = match self.inner.lock_tables() {
-                Ok(guard) => guard,
-                Err(err) => return com_error(&err),
-            };
-            let Some(engine_handle) = tables
-                .source_voices
-                .get(&handle)
-                .map(|v| v.common.engine_handle)
-            else {
-                return com_error(&AudioError::InvalidHandle);
-            };
-            let engine_running = tables.is_engine_running(engine_handle);
-            let Some(voice) = tables.source_voices.get_mut(&handle) else {
-                return com_error(&AudioError::InvalidHandle);
-            };
-            voice.advance_clock(now, engine_running);
-            voice.queued_buffers.clear();
-            voice.phase_q32 = 0;
-            voice.common.filter_state.reset();
-            if let Some(sends) = &mut voice.common.sends {
-                for send in sends {
-                    send.filter_state.reset();
-                }
-            }
-            if let SourceCodec::Xma2(decoder) = &mut voice.codec {
-                decoder.reset();
-            }
-            if voice.started && engine_running {
-                voice.started_at = Some(now);
-            }
+            Ok(Ok(())) => {}
+            Ok(Err(err)) | Err(err) => return com_error(&err),
         }
         if let Err(err) = self.inner.backend().remove_voice(handle) {
             eprintln!("uvr-hle-audio: audio backend flush failed: {err}");
@@ -170,38 +114,22 @@ impl XAudio2Module {
     }
 
     fn source_discontinuity(&self, handle: u64) -> ComCallOutcome {
-        let mut tables = match self.inner.lock_tables() {
-            Ok(guard) => guard,
-            Err(err) => return com_error(&err),
-        };
-        let Some(voice) = tables.source_voices.get_mut(&handle) else {
-            return com_error(&AudioError::InvalidHandle);
-        };
-        if let Some(last) = voice.queued_buffers.back_mut() {
-            last.end_of_stream = true;
+        match self.inner.ask(|reply| {
+            XAudio2Command::Source(XAudio2SourceCommand::Discontinuity { handle, reply })
+        }) {
+            Ok(Ok(())) => com_hresult(HRESULT_S_OK),
+            Ok(Err(err)) | Err(err) => com_error(&err),
         }
-        com_hresult(HRESULT_S_OK)
     }
 
     fn source_exit_loop(&self, handle: u64) -> ComCallOutcome {
         let now = Instant::now();
-        let mut rendered = Vec::new();
-        {
-            let mut tables = match self.inner.lock_tables() {
-                Ok(guard) => guard,
-                Err(err) => return com_error(&err),
-            };
-            if !tables.source_voices.contains_key(&handle) {
-                return com_error(&AudioError::InvalidHandle);
-            }
-            pump_affected_voices(&mut tables, VoiceKind::Source, handle, now, &mut rendered);
-            let Some(voice) = tables.source_voices.get_mut(&handle) else {
-                return com_error(&AudioError::InvalidHandle);
-            };
-            if let Some(front) = voice.queued_buffers.front_mut() {
-                front.loops_remaining = 0;
-            }
-        }
+        let rendered = match self.inner.ask(|reply| {
+            XAudio2Command::Source(XAudio2SourceCommand::ExitLoop { handle, now, reply })
+        }) {
+            Ok(Ok(rendered)) => rendered,
+            Ok(Err(err)) | Err(err) => return com_error(&err),
+        };
         self.inner.submit_rendered(&rendered);
         com_hresult(HRESULT_S_OK)
     }
@@ -211,26 +139,11 @@ impl XAudio2Module {
             return com_hresult(0);
         };
         let now = Instant::now();
-        let mut rendered = Vec::new();
-        let state = match self.inner.lock_tables() {
-            Ok(mut tables) => {
-                if !tables.source_voices.contains_key(&handle) {
-                    return com_error(&AudioError::InvalidHandle);
-                }
-                pump_affected_voices(&mut tables, VoiceKind::Source, handle, now, &mut rendered);
-                let Some(voice) = tables.source_voices.get(&handle) else {
-                    return com_error(&AudioError::InvalidHandle);
-                };
-                let Ok(buffers_queued) = u32::try_from(voice.queued_buffers.len()) else {
-                    return com_error(&AudioError::Overflow);
-                };
-                XAudio2VoiceState {
-                    current_buffer_context: voice.queued_buffers.front().map_or(0, |b| b.context),
-                    buffers_queued,
-                    samples_played: voice.completed_samples,
-                }
-            }
-            Err(err) => return com_error(&err),
+        let (state, rendered) = match self.inner.ask(|reply| {
+            XAudio2Command::Source(XAudio2SourceCommand::GetState { handle, now, reply })
+        }) {
+            Ok(Ok(pair)) => pair,
+            Ok(Err(err)) | Err(err) => return com_error(&err),
         };
         self.inner.submit_rendered(&rendered);
         let bytes = state.to_le_bytes();
@@ -250,22 +163,17 @@ impl XAudio2Module {
             return com_hresult(HRESULT_E_INVALIDARG);
         }
         let now = Instant::now();
-        let mut rendered = Vec::new();
-        {
-            let mut tables = match self.inner.lock_tables() {
-                Ok(guard) => guard,
-                Err(err) => return com_error(&err),
-            };
-            if !tables.source_voices.contains_key(&handle) {
-                return com_error(&AudioError::InvalidHandle);
-            }
-            pump_affected_voices(&mut tables, VoiceKind::Source, handle, now, &mut rendered);
-            let Some(voice) = tables.source_voices.get_mut(&handle) else {
-                return com_error(&AudioError::InvalidHandle);
-            };
-            voice.common.sample_rate = rate;
-            voice.format.sample_rate_hz = rate;
-        }
+        let rendered = match self.inner.ask(|reply| {
+            XAudio2Command::Source(XAudio2SourceCommand::SetSampleRate {
+                handle,
+                rate,
+                now,
+                reply,
+            })
+        }) {
+            Ok(Ok(rendered)) => rendered,
+            Ok(Err(err)) | Err(err) => return com_error(&err),
+        };
         self.inner.submit_rendered(&rendered);
         com_hresult(HRESULT_S_OK)
     }
@@ -288,42 +196,17 @@ impl XAudio2Module {
         };
 
         let now = Instant::now();
-        let mut rendered = Vec::new();
-        let should_notify = {
-            let mut tables = match self.inner.lock_tables() {
-                Ok(guard) => guard,
-                Err(err) => return com_error(&err),
-            };
-            let Some(engine_handle) = tables
-                .source_voices
-                .get(&handle)
-                .map(|v| v.common.engine_handle)
-            else {
-                return com_error(&AudioError::InvalidHandle);
-            };
-            let engine_running = tables.is_engine_running(engine_handle);
-            pump_affected_voices(&mut tables, VoiceKind::Source, handle, now, &mut rendered);
-            let Some(voice) = tables.source_voices.get_mut(&handle) else {
-                return com_error(&AudioError::InvalidHandle);
-            };
-            if voice.queued_buffers.try_reserve(1).is_err() {
-                return com_error(&AudioError::OutOfMemory);
-            }
-            let src_channels = voice.format.channels;
-            let decoded = if raw_audio.is_empty() {
-                Vec::new()
-            } else {
-                match voice.codec.decode_to_f32(&raw_audio, src_channels) {
-                    Ok(samples) => samples,
-                    Err(err) => return com_error(&err),
-                }
-            };
-            let queued = QueuedAudioBuffer::from_decoded(xbuf, decoded, src_channels);
-            voice.queued_buffers.push_back(queued);
-            if voice.started && engine_running && voice.started_at.is_none() {
-                voice.started_at = Some(now);
-            }
-            voice.started && engine_running
+        let (should_notify, rendered) = match self.inner.ask(|reply| {
+            XAudio2Command::Source(XAudio2SourceCommand::SubmitBuffer {
+                handle,
+                xbuf,
+                raw_audio,
+                now,
+                reply,
+            })
+        }) {
+            Ok(Ok(pair)) => pair,
+            Ok(Err(err)) | Err(err) => return com_error(&err),
         };
         self.inner.submit_rendered(&rendered);
         if should_notify {

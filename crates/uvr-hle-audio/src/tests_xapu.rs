@@ -3,10 +3,11 @@
 use std::f32::consts::TAU;
 use std::num::NonZeroU64;
 use std::ptr;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
 
 use opus_pure::{Application, MAX_PACKET_BYTES, OpusEncoder};
+use uvr_actor::ConsistentCell;
 use uvr_runtime_core::{
     ApiModule, CarrierHost, CarrierHostConsumer, CarrierVmError, SymbolKey, VaReserveMode,
 };
@@ -25,16 +26,16 @@ use crate::xapu_abi::{
 
 struct MockEventHost {
     next_id: AtomicU64,
-    signaled: Mutex<Vec<u64>>,
-    closed: Mutex<Vec<u64>>,
+    signaled: ConsistentCell<Vec<u64>>,
+    closed: ConsistentCell<Vec<u64>>,
 }
 
 impl MockEventHost {
     fn new() -> Self {
         Self {
             next_id: AtomicU64::new(0x100),
-            signaled: Mutex::new(Vec::new()),
-            closed: Mutex::new(Vec::new()),
+            signaled: ConsistentCell::new(Vec::new()),
+            closed: ConsistentCell::new(Vec::new()),
         }
     }
 }
@@ -49,9 +50,11 @@ impl CarrierHost for MockEventHost {
     }
 
     fn signal_event(&self, event_handle: NonZeroU64) -> Result<(), CarrierVmError> {
-        if let Ok(mut list) = self.signaled.lock() {
-            list.push(event_handle.get());
-        }
+        self.signaled.modify(|list| {
+            let mut next = list.clone();
+            next.push(event_handle.get());
+            (next, ())
+        });
         Ok(())
     }
 
@@ -65,9 +68,11 @@ impl CarrierHost for MockEventHost {
     }
 
     fn close_handle(&self, handle: NonZeroU64) -> Result<(), CarrierVmError> {
-        if let Ok(mut list) = self.closed.lock() {
-            list.push(handle.get());
-        }
+        self.closed.modify(|list| {
+            let mut next = list.clone();
+            next.push(handle.get());
+            (next, ())
+        });
         Ok(())
     }
 }
@@ -335,11 +340,8 @@ fn xapu_decodes_opus_in_connection_memory_signals_event_and_layouts_deinterleave
             .return_value,
         HRESULT_S_OK
     );
-    let signaled = host.signaled.lock().map_or(0, |g| g.len());
-    let closed = host
-        .closed
-        .lock()
-        .map_or_else(|_| Vec::new(), |g| g.clone());
+    let signaled = host.signaled.read().len();
+    let closed = host.closed.read().to_vec();
     assert!(signaled >= 4);
     assert_eq!(closed, vec![event_handle]);
 
