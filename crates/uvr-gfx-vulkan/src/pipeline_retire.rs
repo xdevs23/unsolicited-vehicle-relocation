@@ -12,7 +12,7 @@ use uvr_gfx_core::{
 };
 
 use crate::error::VulkanError;
-use crate::pipeline_layout::destroy_set_layouts;
+use crate::pipeline_layout::{destroy_raw_pipeline_cache, destroy_set_layouts};
 use crate::queue_tickets::QueueTicketSet;
 
 fn pipe_err(reason: PipelineErrorKind) -> VulkanError {
@@ -52,8 +52,9 @@ struct RetiredLayout {
 
 #[derive(Default)]
 pub struct ReadyPipelineDestroys {
-    pipelines: Vec<vk::Pipeline>,
-    layouts: Vec<(vk::PipelineLayout, Vec<vk::DescriptorSetLayout>)>,
+    pub(crate) pipelines: Vec<vk::Pipeline>,
+    pub(crate) layouts: Vec<(vk::PipelineLayout, Vec<vk::DescriptorSetLayout>)>,
+    pub(crate) caches: Vec<vk::PipelineCache>,
 }
 
 impl ReadyPipelineDestroys {
@@ -69,6 +70,18 @@ impl ReadyPipelineDestroys {
         self.layouts.push((layout, set_layouts));
     }
 
+    pub fn push_cache(&mut self, cache: vk::PipelineCache) {
+        if cache != vk::PipelineCache::null() {
+            self.caches.push(cache);
+        }
+    }
+
+    pub fn extend(&mut self, other: Self) {
+        self.pipelines.extend(other.pipelines);
+        self.layouts.extend(other.layouts);
+        self.caches.extend(other.caches);
+    }
+
     pub fn destroy_all(self, device: &ash::Device) {
         for pipeline in self.pipelines {
             // SAFETY: All GPU submissions and active pipeline builds referencing `pipeline` have completed.
@@ -82,6 +95,9 @@ impl ReadyPipelineDestroys {
                 device.destroy_pipeline_layout(layout, None);
             }
             destroy_set_layouts(device, &set_layouts);
+        }
+        for cache in self.caches {
+            destroy_raw_pipeline_cache(device, cache);
         }
     }
 }
@@ -157,22 +173,15 @@ impl PipelineRetirementQueue {
         Ok(ready)
     }
 
-    pub fn destroy_all_pipelines(&mut self, device: &ash::Device) {
+    pub fn drain_pipelines_into(&mut self, ready: &mut ReadyPipelineDestroys) {
         for item in self.pipelines.drain(..) {
-            // SAFETY: Device is idle during shutdown before destroying retired pipelines.
-            unsafe {
-                device.destroy_pipeline(item.pipeline, None);
-            }
+            ready.push_pipeline(item.pipeline);
         }
     }
 
-    pub fn destroy_all_layouts(&mut self, device: &ash::Device) {
+    pub fn drain_layouts_into(&mut self, ready: &mut ReadyPipelineDestroys) {
         for item in self.layouts.drain(..) {
-            // SAFETY: Device is idle and all pipelines and libraries were destroyed before retired layouts.
-            unsafe {
-                device.destroy_pipeline_layout(item.layout, None);
-            }
-            destroy_set_layouts(device, &item.set_layouts);
+            ready.push_layout(item.layout, item.set_layouts);
         }
     }
 }
@@ -318,40 +327,25 @@ impl PipelineStores {
         ready
     }
 
-    pub(crate) fn destroy_all(&mut self, device: &ash::Device) {
+    pub(crate) fn take_all_for_destroy(&mut self) -> ReadyPipelineDestroys {
+        let mut ready = ReadyPipelineDestroys::default();
         for (_, entry) in self.pipelines.drain() {
-            // SAFETY: Device is idle during shutdown before destroying remaining pipelines.
-            unsafe {
-                device.destroy_pipeline(entry.pipeline, None);
-            }
+            ready.push_pipeline(entry.pipeline);
         }
-        self.retired.destroy_all_pipelines(device);
+        self.retired.drain_pipelines_into(&mut ready);
         for (_, record) in self.libraries.drain() {
-            // SAFETY: Device is idle and all linked pipelines were destroyed above.
-            unsafe {
-                device.destroy_pipeline(record.pipeline, None);
-            }
+            ready.push_pipeline(record.pipeline);
         }
         for (_, record) in self.draining_libraries.drain() {
-            // SAFETY: Device is idle and all linked pipelines were destroyed above.
-            unsafe {
-                device.destroy_pipeline(record.pipeline, None);
-            }
+            ready.push_pipeline(record.pipeline);
         }
         for (_, record) in self.layouts.drain() {
-            // SAFETY: Device is idle and all pipelines and libraries referencing this layout were destroyed above.
-            unsafe {
-                device.destroy_pipeline_layout(record.layout, None);
-            }
-            destroy_set_layouts(device, &record.set_layouts);
+            ready.push_layout(record.layout, record.set_layouts);
         }
         for (_, record) in self.draining_layouts.drain() {
-            // SAFETY: Device is idle and all pipelines and libraries referencing this layout were destroyed above.
-            unsafe {
-                device.destroy_pipeline_layout(record.layout, None);
-            }
-            destroy_set_layouts(device, &record.set_layouts);
+            ready.push_layout(record.layout, record.set_layouts);
         }
-        self.retired.destroy_all_layouts(device);
+        self.retired.drain_layouts_into(&mut ready);
+        ready
     }
 }

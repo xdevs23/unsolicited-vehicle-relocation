@@ -287,7 +287,9 @@ impl CommandSubmitter {
             (QueueRole::Transfer, Some(transfer)) => (true, transfer),
             _ => (false, &mut self.graphics_pool),
         };
-        resources.pipelines.drain_retired(ctx.completion)?;
+        resources
+            .pipelines
+            .drain_retired(ctx.device, ctx.completion)?;
         resources
             .sampler_heaps
             .drain_retired(ctx.device, ctx.completion)?;

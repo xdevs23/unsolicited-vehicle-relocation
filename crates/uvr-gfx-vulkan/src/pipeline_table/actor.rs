@@ -11,8 +11,8 @@ use uvr_gfx_core::{
 };
 
 use super::bundles::PipelineBundleTable;
-use super::pin::{AcquiredBuildInputs, PipelineTableState, pipe_err};
-use super::scheduler::{PendingCacheAcquire, PinScheduler};
+use super::pin::{AcquiredBuildInputs, PipelineCacheDevice, PipelineTableState, pipe_err};
+use super::scheduler::{ExportCheckout, MergedExportCache, PinScheduler, WorkerCache};
 use crate::error::VulkanError;
 use crate::pipeline_layout::PipelineBundle;
 use crate::pipeline_retire::{
@@ -22,14 +22,10 @@ use crate::queue_tickets::QueueTicketSet;
 use crate::sync::CompletionProbe;
 
 pub(super) enum PipelineTableCommand {
-    AcquireCacheRead {
-        reply: ReplySender<Result<vk::PipelineCache, VulkanError>>,
+    RegisterImportedCache {
+        cache: vk::PipelineCache,
+        reply: ReplySender<Result<(), VulkanError>>,
     },
-    ReleaseCacheRead,
-    AcquireCacheWrite {
-        reply: ReplySender<Result<vk::PipelineCache, VulkanError>>,
-    },
-    ReleaseCacheWrite,
     AcquireBuildPin {
         layout_handle: PipelineLayoutHandle,
         library_handles: Vec<PipelineLibraryHandle>,
@@ -38,6 +34,21 @@ pub(super) enum PipelineTableCommand {
     ReleaseBuildPin {
         layout_handle: PipelineLayoutHandle,
         library_handles: Vec<PipelineLibraryHandle>,
+        worker_cache: Option<WorkerCache>,
+        reply: ReplySender<ReadyPipelineDestroys>,
+    },
+    AcquireCacheExport {
+        reply: ReplySender<Result<ExportCheckout, VulkanError>>,
+    },
+    ReturnExportWorkers {
+        workers: Vec<WorkerCache>,
+    },
+    ReleaseCacheExport {
+        merged_cache: Option<MergedExportCache>,
+        remaining_workers: Vec<WorkerCache>,
+        remaining_unmerged: Vec<vk::PipelineCache>,
+        has_unique_data: bool,
+        reply: ReplySender<ReadyPipelineDestroys>,
     },
     NoteSubmission {
         touched: Vec<PipelineHandle>,
@@ -45,7 +56,7 @@ pub(super) enum PipelineTableCommand {
     },
     DrainRetired {
         probe: CompletionProbe,
-        reply: ReplySender<Result<(), VulkanError>>,
+        reply: ReplySender<Result<ReadyPipelineDestroys, VulkanError>>,
     },
     InsertLayout {
         layout: vk::PipelineLayout,
@@ -78,31 +89,28 @@ pub(super) enum PipelineTableCommand {
         reply: ReplySender<Result<ReadyPipelineDestroys, VulkanError>>,
     },
     DestroyAll {
-        reply: ReplySender<()>,
+        reply: ReplySender<ReadyPipelineDestroys>,
     },
 }
 
-pub(super) struct PipelineTableActor {
-    device: ash::Device,
+pub(super) struct PipelineTableActor<D: PipelineCacheDevice> {
+    device: D,
     state: PipelineTableState,
-    pipeline_cache: vk::PipelineCache,
     bundles: PipelineBundleTable,
     retired_count: Arc<AtomicUsize>,
     scheduler: PinScheduler,
     resources_destroyed: bool,
 }
 
-impl PipelineTableActor {
+impl<D: PipelineCacheDevice> PipelineTableActor<D> {
     pub(super) fn new(
-        device: ash::Device,
-        pipeline_cache: vk::PipelineCache,
+        device: D,
         bundles: PipelineBundleTable,
         retired_count: Arc<AtomicUsize>,
     ) -> Self {
         Self {
             device,
             state: PipelineTableState::new(),
-            pipeline_cache,
             bundles,
             retired_count,
             scheduler: PinScheduler::new(),
@@ -165,10 +173,13 @@ impl PipelineTableActor {
         }
     }
 
-    fn handle_drain_retired(&mut self, probe: &CompletionProbe) -> Result<(), VulkanError> {
+    fn handle_drain_retired(
+        &mut self,
+        probe: &CompletionProbe,
+    ) -> Result<ReadyPipelineDestroys, VulkanError> {
         if self.state.stores.retired.is_empty() {
             self.sync_retired_count();
-            return Ok(());
+            return Ok(ReadyPipelineDestroys::default());
         }
         let ready = self
             .state
@@ -176,8 +187,7 @@ impl PipelineTableActor {
             .retired
             .take_ready(|ticket| probe.is_completed(ticket))?;
         self.sync_retired_count();
-        ready.destroy_all(&self.device);
-        Ok(())
+        Ok(ready)
     }
 
     fn handle_insert_layout(
@@ -257,120 +267,136 @@ impl PipelineTableActor {
         &mut self,
         layout_handle: PipelineLayoutHandle,
         library_handles: &[PipelineLibraryHandle],
+        worker_cache: Option<WorkerCache>,
+        reply: ReplySender<ReadyPipelineDestroys>,
     ) -> Flow {
         let ready = self
             .state
             .stores
             .release_build_pins(layout_handle, library_handles);
         self.sync_retired_count();
-        ready.destroy_all(&self.device);
-        if let Some(reply) = self
-            .scheduler
-            .release_build_pin(&mut self.state, self.pipeline_cache)
-        {
-            return self.finish_destroy_all(reply);
+        let outcome = self.scheduler.release_build_pin(worker_cache, ready);
+        reply.send(outcome.caller_destroys);
+        if let Some(destroy_reply) = outcome.ready_destroy_all {
+            return self.finish_destroy_all(destroy_reply);
         }
         Flow::Continue
     }
 
-    fn finish_destroy_all(&mut self, reply: ReplySender<()>) -> Flow {
-        self.destroy_all_resources();
-        reply.send(());
-        Flow::Stop
+    fn handle_release_cache_export(
+        &mut self,
+        merged_cache: Option<MergedExportCache>,
+        remaining_workers: Vec<WorkerCache>,
+        remaining_unmerged: Vec<vk::PipelineCache>,
+        has_unique_data: bool,
+        reply: ReplySender<ReadyPipelineDestroys>,
+    ) -> Flow {
+        let outcome = self.scheduler.release_cache_export(
+            merged_cache,
+            remaining_workers,
+            remaining_unmerged,
+            has_unique_data,
+        );
+        reply.send(outcome.caller_destroys);
+        if let Some(destroy_reply) = outcome.ready_destroy_all {
+            return self.finish_destroy_all(destroy_reply);
+        }
+        Flow::Continue
     }
 
-    fn destroy_all_resources(&mut self) {
+    fn take_all_resources(&mut self) -> ReadyPipelineDestroys {
         if self.resources_destroyed {
-            return;
+            return ReadyPipelineDestroys::default();
         }
         self.resources_destroyed = true;
-        self.scheduler.fail_all_queued();
         self.bundles.clear();
-        self.state.stores.destroy_all(&self.device);
+        let mut ready = self.state.stores.take_all_for_destroy();
+        self.scheduler.drain_caches_into(&mut ready);
         self.sync_retired_count();
-        if self.pipeline_cache != vk::PipelineCache::null() {
-            // SAFETY: Device is idle and all active cache/build pins have been released before destroying the pipeline cache.
-            unsafe {
-                self.device
-                    .destroy_pipeline_cache(self.pipeline_cache, None);
-            }
-            self.pipeline_cache = vk::PipelineCache::null();
-        }
+        ready
+    }
+
+    fn finish_destroy_all(&mut self, reply: ReplySender<ReadyPipelineDestroys>) -> Flow {
+        let ready = self.take_all_resources();
+        reply.send(ready);
+        Flow::Stop
     }
 
     fn cleanup_on_abrupt_exit(&mut self) {
         if !self.resources_destroyed {
-            // SAFETY: Abrupt exit or unwind must wait for device idle before destroying owned pipeline handles.
-            if let Err(err) = unsafe { self.device.device_wait_idle() } {
+            if let Err(err) = self.device.wait_device_idle_on_abrupt_exit() {
                 eprintln!(
                     "uvr-gfx-vulkan: device_wait_idle failed during pipeline actor teardown: {err}"
                 );
             }
-            self.destroy_all_resources();
+            let ready = self.take_all_resources();
+            self.device.destroy_ready(ready);
         }
         if let Some(reply) = self.scheduler.take_pending_destroy() {
-            reply.send(());
+            reply.send(ReadyPipelineDestroys::default());
         }
     }
 }
 
-impl Drop for PipelineTableActor {
+impl<D: PipelineCacheDevice> Drop for PipelineTableActor<D> {
     fn drop(&mut self) {
         self.cleanup_on_abrupt_exit();
     }
 }
 
-impl Actor for PipelineTableActor {
+impl<D: PipelineCacheDevice> Actor for PipelineTableActor<D> {
     type Message = PipelineTableCommand;
 
     fn handle(&mut self, message: Self::Message) -> Flow {
         match message {
-            PipelineTableCommand::AcquireCacheRead { reply } => {
-                self.scheduler.request_acquire(
-                    &mut self.state,
-                    self.pipeline_cache,
-                    PendingCacheAcquire::ReadOnly(reply),
-                );
-            }
-            PipelineTableCommand::ReleaseCacheRead => {
-                if let Some(reply) = self
-                    .scheduler
-                    .release_cache_read(&mut self.state, self.pipeline_cache)
-                {
-                    return self.finish_destroy_all(reply);
-                }
-            }
-            PipelineTableCommand::AcquireCacheWrite { reply } => {
-                self.scheduler
-                    .request_cache_write(self.pipeline_cache, reply);
-            }
-            PipelineTableCommand::ReleaseCacheWrite => {
-                if let Some(reply) = self
-                    .scheduler
-                    .release_cache_write(&mut self.state, self.pipeline_cache)
-                {
-                    return self.finish_destroy_all(reply);
-                }
+            PipelineTableCommand::RegisterImportedCache { cache, reply } => {
+                reply.send(self.scheduler.register_imported_cache(cache));
             }
             PipelineTableCommand::AcquireBuildPin {
                 layout_handle,
                 library_handles,
                 reply,
             } => {
-                self.scheduler.request_acquire(
+                reply.send(self.scheduler.acquire_build_pin(
                     &mut self.state,
-                    self.pipeline_cache,
-                    PendingCacheAcquire::BuildPin {
-                        layout_handle,
-                        library_handles,
-                        reply,
-                    },
-                );
+                    layout_handle,
+                    &library_handles,
+                ));
             }
             PipelineTableCommand::ReleaseBuildPin {
                 layout_handle,
                 library_handles,
-            } => return self.handle_release_build_pin(layout_handle, &library_handles),
+                worker_cache,
+                reply,
+            } => {
+                return self.handle_release_build_pin(
+                    layout_handle,
+                    &library_handles,
+                    worker_cache,
+                    reply,
+                );
+            }
+            PipelineTableCommand::AcquireCacheExport { reply } => {
+                reply.send(self.scheduler.acquire_cache_export());
+            }
+            PipelineTableCommand::ReturnExportWorkers { workers } => {
+                self.scheduler.return_export_workers(workers);
+            }
+            PipelineTableCommand::ReleaseCacheExport {
+                merged_cache,
+                remaining_workers,
+                remaining_unmerged,
+                has_unique_data,
+                reply,
+            } => {
+                return self.handle_release_cache_export(
+                    merged_cache,
+                    remaining_workers,
+                    remaining_unmerged,
+                    has_unique_data,
+                    reply,
+                );
+            }
             PipelineTableCommand::NoteSubmission { touched, ticket } => {
                 self.handle_note_submission(touched, ticket);
             }

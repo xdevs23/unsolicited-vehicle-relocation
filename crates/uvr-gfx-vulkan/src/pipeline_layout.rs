@@ -12,22 +12,6 @@ use crate::error::VulkanError;
 use crate::pipeline_formats::{map_descriptor_type, map_stage_mask};
 use crate::sampler_heap_set::SAMPLER_HEAP_BINDING_FLAGS;
 
-pub struct TempPipelineCacheGuard<'a> {
-    pub device: &'a ash::Device,
-    pub handle: vk::PipelineCache,
-}
-
-impl Drop for TempPipelineCacheGuard<'_> {
-    fn drop(&mut self) {
-        if self.handle != vk::PipelineCache::null() {
-            // SAFETY: `self.handle` is a temporary cache created by `self.device` and is unreferenced at drop.
-            unsafe {
-                self.device.destroy_pipeline_cache(self.handle, None);
-            }
-        }
-    }
-}
-
 pub struct PipelineBundle {
     pub pipeline: vk::Pipeline,
     pub layout: vk::PipelineLayout,
@@ -308,6 +292,30 @@ pub fn create_raw_pipeline_layout(
     Ok((layout, set_layouts))
 }
 
+pub fn create_raw_pipeline_cache(
+    device: &ash::Device,
+    initial_data: &[u8],
+    operation: GfxOperation,
+) -> Result<vk::PipelineCache, VulkanError> {
+    let info = if initial_data.is_empty() {
+        vk::PipelineCacheCreateInfo::default()
+    } else {
+        vk::PipelineCacheCreateInfo::default().initial_data(initial_data)
+    };
+    // SAFETY: `device` is a live logical device and `initial_data` remains valid during `create_pipeline_cache`.
+    unsafe { device.create_pipeline_cache(&info, None) }
+        .map_err(|err| VulkanError::driver(operation, err))
+}
+
+pub fn destroy_raw_pipeline_cache(device: &ash::Device, cache: vk::PipelineCache) {
+    if cache != vk::PipelineCache::null() {
+        // SAFETY: `cache` is owned by `device` and no active compilation or merge references it.
+        unsafe {
+            device.destroy_pipeline_cache(cache, None);
+        }
+    }
+}
+
 pub fn export_raw_pipeline_cache(
     device: &ash::Device,
     cache: vk::PipelineCache,
@@ -315,34 +323,24 @@ pub fn export_raw_pipeline_cache(
     if cache == vk::PipelineCache::null() {
         return Ok(Vec::new());
     }
-    // SAFETY: `cache` is a live pipeline cache created by `device` protected by shared read lock.
+    // SAFETY: `cache` is a live pipeline cache created by `device` and is either exclusively owned or immutable while pinned.
     unsafe { device.get_pipeline_cache_data(cache) }
         .map_err(|err| VulkanError::driver(GfxOperation::ExportPipelineCache, err))
 }
 
-pub fn merge_raw_pipeline_cache(
+pub fn merge_raw_pipeline_caches(
     device: &ash::Device,
     dst_cache: vk::PipelineCache,
-    data: &[u8],
+    sources: &[vk::PipelineCache],
+    operation: GfxOperation,
 ) -> Result<(), VulkanError> {
-    if data.is_empty() {
+    if sources.is_empty() {
         return Ok(());
     }
-    let info = vk::PipelineCacheCreateInfo::default().initial_data(data);
-    // SAFETY: `device` is a live logical device and `data` remains valid during `create_pipeline_cache`.
-    let src_cache = unsafe { device.create_pipeline_cache(&info, None) }
-        .map_err(|err| VulkanError::driver(GfxOperation::ImportPipelineCache, err))?;
-    let guard = TempPipelineCacheGuard {
-        device,
-        handle: src_cache,
-    };
     if dst_cache == vk::PipelineCache::null() {
         return Err(pipe_err(PipelineErrorKind::CacheSerializationFailed));
     }
-    let sources = [guard.handle];
-    // SAFETY: `dst_cache` is exclusively locked for mutation and `sources` holds a distinct live cache owned by `device`.
-    unsafe { device.merge_pipeline_caches(dst_cache, &sources) }
-        .map_err(|err| VulkanError::driver(GfxOperation::ImportPipelineCache, err))?;
-    drop(guard);
-    Ok(())
+    // SAFETY: `dst_cache` is exclusively held by the caller and every source cache in `sources` is a distinct live cache owned by `device`.
+    unsafe { device.merge_pipeline_caches(dst_cache, sources) }
+        .map_err(|err| VulkanError::driver(operation, err))
 }
