@@ -15,10 +15,9 @@ use crate::opcodes::{
     SOP1_OP_MOV_B64, SOP1_OP_NOT_B64, SOP1_OP_SETPC_B64, SOP1_OP_SWAPPC_B64, SOP1_OP_WQM_B64,
     SOP1_OP_XNOR_SAVEEXEC_B32, SOP1_OP_XNOR_SAVEEXEC_B64, SOP2_OP_AND_B32, SOP2_OP_ASHR_I64,
     SOP2_OP_BFE_I64, SOP2_OP_BFE_U64, SOP2_OP_CSELECT_B64, SOP2_OP_LSHL_B64, SOP2_OP_LSHR_B64,
-    SOP2_OP_XNOR_B64, SOPC_OP_BITCMP0_B64, SOPC_OP_BITCMP1_B64, SOPC_OP_CMP_EQ_U64,
-    SOPC_OP_CMP_LG_U64, SOPK_OP_ADDK_I32, SOPK_OP_CMOVK_I32, SOPK_OP_GETREG_B32, SOPK_OP_MOVK_I32,
+    SOP2_OP_XNOR_B64, SOPK_OP_ADDK_I32, SOPK_OP_CMOVK_I32, SOPK_OP_GETREG_B32, SOPK_OP_MOVK_I32,
     SOPK_OP_MULK_I32, SOPK_OP_SETREG_IMM32_B32, SOPK_OP_WAITCNT_VSCNT, VOP_READFIRSTLANE_B32,
-    VOP3_READLANE_B32,
+    VOP3_READLANE_B32, sopc_src_widths,
 };
 use crate::operand::{SMEM_SOFFSET_NULL, ScalarDst, SrcOperand};
 use crate::vgpr_effects::vop_src_widths;
@@ -81,6 +80,10 @@ pub(crate) const fn wave_size_lane_dwords(wave_size: WaveSize) -> u8 {
         WaveSize::Wave32 => 1,
         WaveSize::Wave64 => 2,
     }
+}
+
+pub(crate) const fn matches_wave_width(is_64: bool, wave_size: WaveSize) -> bool {
+    is_64 == matches!(wave_size, WaveSize::Wave64)
 }
 
 pub(crate) const fn smem_uses_buffer_descriptor(op: u8) -> bool {
@@ -309,13 +312,7 @@ pub(crate) fn inst_reads_scalar_range(
 ) -> bool {
     match kind {
         Gfx10InstKind::Sopc { op, src0, src1 } => {
-            let is_cmp64 = matches!(*op, SOPC_OP_CMP_EQ_U64 | SOPC_OP_CMP_LG_U64);
-            let w0 = if is_cmp64 || matches!(*op, SOPC_OP_BITCMP0_B64 | SOPC_OP_BITCMP1_B64) {
-                2
-            } else {
-                1
-            };
-            let w1 = if is_cmp64 { 2 } else { 1 };
+            let (w0, w1) = sopc_src_widths(*op);
             src_reads_range(*src0, w0, start, end) || src_reads_range(*src1, w1, start, end)
         }
         Gfx10InstKind::Sop1 { op, sdst, src0 } => {

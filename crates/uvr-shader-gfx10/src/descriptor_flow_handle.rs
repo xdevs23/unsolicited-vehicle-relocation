@@ -9,13 +9,15 @@ use crate::descriptor_flow_vgpr::{
     is_exact_sampler_heap_origin, origin_contains_sampler_heap, vop_has_dpp_or_sdwa,
     vop_has_modifiers,
 };
-use crate::descriptor_track::{inst_reads_scalar_range, inst_uses_resource_descriptor};
+use crate::descriptor_track::{
+    DS_OP_BPERMUTE_B32, DS_OP_SWIZZLE_B32, inst_reads_scalar_range, inst_uses_resource_descriptor,
+};
 use crate::opcodes::{
     SOP1_OP_CMOV_B32, SOP1_OP_CMOV_B64, SOP1_OP_MOV_B32, SOP1_OP_MOV_B64, SOP2_OP_CSELECT_B32,
     SOP2_OP_CSELECT_B64, SOPC_OP_CMP_EQ_I32, SOPC_OP_CMP_EQ_U32, SOPC_OP_CMP_EQ_U64,
     SOPC_OP_CMP_LG_I32, SOPC_OP_CMP_LG_U32, SOPC_OP_CMP_LG_U64, VOP_CNDMASK_B32, VOP_MOV_B32,
-    VOP_READFIRSTLANE_B32, VOP_SWAP_B32, VOP2_BASE, VOP3_READLANE_B32, VOP3_WRITELANE_B32,
-    VopcKind, decode_vopc_op,
+    VOP_READFIRSTLANE_B32, VOP_SWAP_B32, VOP2_BASE, VOP3_PERMLANE16_B32, VOP3_PERMLANEX16_B32,
+    VOP3_READLANE_B32, VOP3_WRITELANE_B32, VopcKind, decode_vopc_op,
 };
 use crate::operand::{ScalarDst, SrcOperand};
 use crate::vgpr_effects::inst_reads_vgpr;
@@ -233,7 +235,7 @@ fn classify_clean_vop_lane_op(
         } if !vop_has_modifiers(modifiers)
             && !vop_has_dpp_or_sdwa(src0)
             && !src_touches_sampler_spill(src0, 1, state)
-            && !origin_contains_sampler_heap(state.vgpr(vdst)) =>
+            && !state.vgpr_holds_sampler_in_any_lane(vdst) =>
         {
             const_lane_index(src1, wave_size).map(|lane| CleanHandleOp::WriteLane {
                 vdst,
@@ -256,7 +258,7 @@ fn classify_clean_vop_lane_op(
                     vsrc,
                     lane,
                 }),
-                _ if !origin_contains_sampler_heap(state.vgpr(vsrc))
+                _ if !state.vgpr_holds_sampler_in_any_lane(vsrc)
                     && !origin_contains_sampler_heap(state.spill_lane(vsrc, lane)) =>
                 {
                     Some(CleanHandleOp::ReadLane {
@@ -366,14 +368,31 @@ pub(crate) fn classify_clean_handle_op(
     classify_clean_scalar_op(kind, state).or_else(|| classify_clean_vop_op(kind, state, wave_size))
 }
 
+const fn inst_may_read_inactive_vgpr_lanes(kind: &Gfx10InstKind) -> bool {
+    match *kind {
+        Gfx10InstKind::Vop { op, src0, .. } => {
+            matches!(
+                op,
+                VOP3_READLANE_B32 | VOP3_PERMLANE16_B32 | VOP3_PERMLANEX16_B32
+            ) || matches!(src0, SrcOperand::Dpp16(_) | SrcOperand::Dpp8(_))
+        }
+        Gfx10InstKind::Ds { op, .. } => matches!(op, DS_OP_BPERMUTE_B32 | DS_OP_SWIZZLE_B32),
+        _ => false,
+    }
+}
+
 pub(crate) fn validate_sampler_heap_access(
     block: BlockId,
     pc: usize,
     kind: &Gfx10InstKind,
     state: &DescriptorFlowState,
     wave_size: WaveSize,
+    verified_clean_op: Option<CleanHandleOp>,
 ) -> Result<(), ShaderError> {
-    if classify_clean_handle_op(kind, state, wave_size).is_some() {
+    if verified_clean_op
+        .or_else(|| classify_clean_handle_op(kind, state, wave_size))
+        .is_some()
+    {
         return Ok(());
     }
     for (reg_idx, origin) in state.sgprs.iter().enumerate() {
@@ -397,7 +416,18 @@ pub(crate) fn validate_sampler_heap_access(
             });
         }
     }
-    for &vreg in state.vgprs.keys() {
+    if inst_may_read_inactive_vgpr_lanes(kind) {
+        for vreg in state.any_lane_sampler_vgprs() {
+            if inst_reads_vgpr(kind, vreg) {
+                return Err(ShaderError::InvalidIr {
+                    block,
+                    reason: IrErrorKind::ScalarReadOfDescriptorHandle,
+                });
+            }
+        }
+        return Ok(());
+    }
+    for vreg in state.active_vgpr_keys() {
         if origin_contains_sampler_heap(state.vgpr(vreg)) && inst_reads_vgpr(kind, vreg) {
             return Err(ShaderError::InvalidIr {
                 block,

@@ -1,38 +1,36 @@
 // SPDX-License-Identifier: MIT
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use uvr_shader_core::WaveSize;
 
 use crate::decoder_inst::Gfx10InstKind;
 use crate::descriptor_flow::DescriptorHeapKind;
+use crate::descriptor_flow_exec::{
+    ActiveVgprs, ExecVgprState, is_tracked_vgpr_origin, meet_exec_vgpr_states, update_exec_state,
+};
 use crate::descriptor_flow_handle::{CleanHandleOp, classify_clean_handle_op};
 use crate::descriptor_flow_lattice::{
     ConflictSources, SgprFlowState, SgprOrigin, eval_src32, eval_src64, meet_flow_states,
     meet_origin,
 };
 use crate::descriptor_track::ranges_overlap;
-use crate::opcodes::{
-    SOP1_OP_MOV_B32, SOP1_OP_MOV_B64, VOP2_BASE, sop1_writes_exec, vopc_writes_exec,
-};
-use crate::operand::{OutputModifier, ScalarDst, SrcOperand, Vop3Modifiers};
+use crate::operand::{OutputModifier, SrcOperand, Vop3Modifiers};
 use crate::vgpr_effects::{VgprWriteRange, inst_is_partial_vgpr_write, inst_written_vgpr_range};
 
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub(crate) struct DescriptorFlowState {
     pub(crate) sgprs: SgprFlowState,
-    pub(crate) vgprs: BTreeMap<u8, SgprOrigin>,
+    pub(crate) exec: ExecVgprState,
     pub(crate) spill_lanes: BTreeMap<(u8, u8), SgprOrigin>,
-    pub(crate) exec_may_be_partial: bool,
 }
 
 impl DescriptorFlowState {
     pub(crate) const fn from_sgprs(sgprs: SgprFlowState) -> Self {
         Self {
             sgprs,
-            vgprs: BTreeMap::new(),
+            exec: ExecVgprState::new(),
             spill_lanes: BTreeMap::new(),
-            exec_may_be_partial: false,
         }
     }
 
@@ -43,7 +41,17 @@ impl DescriptorFlowState {
     }
 
     pub(crate) fn vgpr(&self, reg: u8) -> &SgprOrigin {
-        self.vgprs.get(&reg).unwrap_or(&SgprOrigin::Unknown)
+        match &self.exec.active {
+            ActiveVgprs::Empty => &SgprOrigin::Unknown,
+            ActiveVgprs::Active(map) => map.get(&reg).unwrap_or(&SgprOrigin::Unknown),
+        }
+    }
+
+    pub(crate) fn active_vgpr_keys(&self) -> impl Iterator<Item = u8> + '_ {
+        match &self.exec.active {
+            ActiveVgprs::Empty => None.into_iter().flatten(),
+            ActiveVgprs::Active(map) => Some(map.keys().copied()).into_iter().flatten(),
+        }
     }
 
     pub(crate) fn spill_lane(&self, reg: u8, lane: u8) -> &SgprOrigin {
@@ -52,28 +60,49 @@ impl DescriptorFlowState {
             .unwrap_or(&SgprOrigin::Unknown)
     }
 
-    fn set_vgpr_entry(&mut self, reg: u8, origin: SgprOrigin) {
-        if is_tracked_vgpr_origin(&origin) {
-            self.vgprs.extend([(reg, origin)]);
-        } else {
-            self.vgprs.retain(|&k, _| k != reg);
+    pub(crate) fn on_exec_zero(&mut self) {
+        self.exec.active = ActiveVgprs::Empty;
+        self.exec.exec_may_be_zero = true;
+        if let Some(lm) = self.exec.live_mask.as_mut() {
+            lm.subset_of_exec = false;
         }
     }
 
-    fn write_vgpr(&mut self, reg: u8, origin: SgprOrigin) {
-        if self.exec_may_be_partial {
-            let merged = meet_origin(self.vgpr(reg), &origin);
-            self.set_vgpr_entry(reg, merged);
+    pub(crate) const fn on_exec_nonzero(&mut self) {
+        self.exec.exec_may_be_zero = false;
+    }
+
+    fn set_active_vgpr_entry(&mut self, reg: u8, origin: SgprOrigin, const_vgprs: &BTreeSet<u8>) {
+        let ActiveVgprs::Active(map) = &mut self.exec.active else {
+            return;
+        };
+        if is_tracked_vgpr_origin(&origin, reg, const_vgprs) {
+            map.extend([(reg, origin)]);
         } else {
-            self.spill_lanes.retain(|&(v, _), _| v != reg);
-            self.set_vgpr_entry(reg, origin);
+            map.retain(|&k, _| k != reg);
         }
     }
 
-    fn set_spill_lane(&mut self, reg: u8, lane: u8, origin: SgprOrigin) {
-        if let Some(existing) = self.vgprs.get(&reg).cloned() {
+    fn write_vgpr(&mut self, reg: u8, origin: SgprOrigin, const_vgprs: &BTreeSet<u8>) {
+        if matches!(self.exec.active, ActiveVgprs::Empty) {
+            return;
+        }
+        self.spill_lanes.retain(|&(v, _), _| v != reg);
+        self.set_active_vgpr_entry(reg, origin, const_vgprs);
+    }
+
+    fn set_spill_lane(
+        &mut self,
+        reg: u8,
+        lane: u8,
+        origin: SgprOrigin,
+        const_vgprs: &BTreeSet<u8>,
+    ) {
+        if let ActiveVgprs::Active(map) = &self.exec.active
+            && let Some(existing) = map.get(&reg).cloned()
+        {
             let merged = meet_origin(&existing, &origin);
-            self.set_vgpr_entry(reg, merged);
+            self.set_active_vgpr_entry(reg, merged, const_vgprs);
         }
         if origin == SgprOrigin::Unknown {
             self.spill_lanes.retain(|&k, _| k != (reg, lane));
@@ -82,16 +111,26 @@ impl DescriptorFlowState {
         }
     }
 
-    fn overwrite_vgpr_range(&mut self, start: u8, count: u8, partial: bool) {
-        if count == 0 {
+    fn overwrite_vgpr_range(
+        &mut self,
+        start: u8,
+        count: u8,
+        partial: bool,
+        const_vgprs: &BTreeSet<u8>,
+    ) {
+        if count == 0 || matches!(self.exec.active, ActiveVgprs::Empty) {
             return;
         }
         let end = start.saturating_add(count);
-        if partial || self.exec_may_be_partial {
+        if partial {
             for reg in start..end {
-                if let Some(existing) = self.vgprs.get(&reg).cloned() {
+                let existing = match &self.exec.active {
+                    ActiveVgprs::Active(map) => map.get(&reg).cloned(),
+                    ActiveVgprs::Empty => None,
+                };
+                if let Some(existing) = existing {
                     let merged = meet_origin(&existing, &SgprOrigin::Unknown);
-                    self.set_vgpr_entry(reg, merged);
+                    self.set_active_vgpr_entry(reg, merged, const_vgprs);
                 }
             }
             for (&(v, _), val) in &mut self.spill_lanes {
@@ -101,20 +140,28 @@ impl DescriptorFlowState {
             }
             self.spill_lanes.retain(|_, o| *o != SgprOrigin::Unknown);
         } else {
-            self.vgprs
-                .retain(|&v, _| !ranges_overlap(v, v.saturating_add(1), start, end));
+            if let ActiveVgprs::Active(map) = &mut self.exec.active {
+                map.retain(|&v, _| !ranges_overlap(v, v.saturating_add(1), start, end));
+            }
             self.spill_lanes
                 .retain(|&(v, _), _| !ranges_overlap(v, v.saturating_add(1), start, end));
         }
     }
 
-    fn overwrite_vgpr_from(&mut self, base: u8, partial: bool) {
-        if partial || self.exec_may_be_partial {
-            let regs: Vec<u8> = self.vgprs.keys().copied().filter(|&v| v >= base).collect();
+    fn overwrite_vgpr_from(&mut self, base: u8, partial: bool, const_vgprs: &BTreeSet<u8>) {
+        if matches!(self.exec.active, ActiveVgprs::Empty) {
+            return;
+        }
+        if partial {
+            let regs: Vec<u8> = self.active_vgpr_keys().filter(|&v| v >= base).collect();
             for reg in regs {
-                if let Some(existing) = self.vgprs.get(&reg).cloned() {
+                let existing = match &self.exec.active {
+                    ActiveVgprs::Active(map) => map.get(&reg).cloned(),
+                    ActiveVgprs::Empty => None,
+                };
+                if let Some(existing) = existing {
                     let merged = meet_origin(&existing, &SgprOrigin::Unknown);
-                    self.set_vgpr_entry(reg, merged);
+                    self.set_active_vgpr_entry(reg, merged, const_vgprs);
                 }
             }
             for (&(v, _), val) in &mut self.spill_lanes {
@@ -124,7 +171,9 @@ impl DescriptorFlowState {
             }
             self.spill_lanes.retain(|_, o| *o != SgprOrigin::Unknown);
         } else {
-            self.vgprs.retain(|&v, _| v < base);
+            if let ActiveVgprs::Active(map) = &mut self.exec.active {
+                map.retain(|&v, _| v < base);
+            }
             self.spill_lanes.retain(|&(v, _), _| v < base);
         }
     }
@@ -137,6 +186,59 @@ impl DescriptorFlowState {
 
     pub(crate) fn vgpr_holds_sampler_heap(&self, reg: u8) -> bool {
         origin_contains_sampler_heap(self.vgpr(reg)) || self.vgpr_has_sampler_spill(reg)
+    }
+
+    pub(crate) fn vgpr_holds_sampler_in_any_lane(&self, reg: u8) -> bool {
+        let map_has = |vgprs: &ActiveVgprs| match vgprs {
+            ActiveVgprs::Empty => false,
+            ActiveVgprs::Active(map) => map.get(&reg).is_some_and(origin_contains_sampler_heap),
+        };
+        map_has(&self.exec.active)
+            || map_has(&self.exec.untracked)
+            || self.exec.saved.values().any(|f| map_has(&f.inactive_vgprs))
+    }
+
+    pub(crate) fn vgpr_in_any_lane(&self, reg: u8) -> SgprOrigin {
+        let mut merged: Option<SgprOrigin> = None;
+        let mut include = |vgprs: &ActiveVgprs| {
+            if let ActiveVgprs::Active(map) = vgprs {
+                let origin = map.get(&reg).unwrap_or(&SgprOrigin::Unknown);
+                merged = Some(match merged.as_ref() {
+                    Some(prev) => meet_origin(prev, origin),
+                    None => origin.clone(),
+                });
+            }
+        };
+        include(&self.exec.active);
+        include(&self.exec.untracked);
+        for frame in self.exec.saved.values() {
+            include(&frame.inactive_vgprs);
+        }
+        merged.unwrap_or(SgprOrigin::Unknown)
+    }
+
+    pub(crate) fn any_lane_sampler_vgprs(&self) -> BTreeSet<u8> {
+        let mut regs = BTreeSet::new();
+        let mut collect = |vgprs: &ActiveVgprs| {
+            if let ActiveVgprs::Active(map) = vgprs {
+                for (&reg, origin) in map {
+                    if origin_contains_sampler_heap(origin) {
+                        regs.extend([reg]);
+                    }
+                }
+            }
+        };
+        collect(&self.exec.active);
+        collect(&self.exec.untracked);
+        for frame in self.exec.saved.values() {
+            collect(&frame.inactive_vgprs);
+        }
+        for (&(reg, _), origin) in &self.spill_lanes {
+            if origin_contains_sampler_heap(origin) {
+                regs.extend([reg]);
+            }
+        }
+        regs
     }
 }
 
@@ -171,19 +273,10 @@ pub(crate) const fn origin_contains_sampler_heap(origin: &SgprOrigin) -> bool {
     }
 }
 
-const fn is_tracked_vgpr_origin(origin: &SgprOrigin) -> bool {
-    match origin {
-        SgprOrigin::Const(_) | SgprOrigin::Unknown => false,
-        SgprOrigin::Conflict(flags) => flags.intersects(ConflictSources::TRACKED_VGPR_SOURCES),
-        _ => true,
-    }
-}
-
-fn meet_origin_map<K: Ord + Copy>(
-    a: &BTreeMap<K, SgprOrigin>,
-    b: &BTreeMap<K, SgprOrigin>,
-    keep: impl Fn(&SgprOrigin) -> bool,
-) -> BTreeMap<K, SgprOrigin> {
+fn meet_spill_maps(
+    a: &BTreeMap<(u8, u8), SgprOrigin>,
+    b: &BTreeMap<(u8, u8), SgprOrigin>,
+) -> BTreeMap<(u8, u8), SgprOrigin> {
     if a.is_empty() && b.is_empty() {
         return BTreeMap::new();
     }
@@ -191,7 +284,7 @@ fn meet_origin_map<K: Ord + Copy>(
     for (&k, va) in a {
         let vb = b.get(&k).unwrap_or(&SgprOrigin::Unknown);
         let merged = meet_origin(va, vb);
-        if keep(&merged) {
+        if merged != SgprOrigin::Unknown {
             out.extend([(k, merged)]);
         }
     }
@@ -200,7 +293,7 @@ fn meet_origin_map<K: Ord + Copy>(
             continue;
         }
         let merged = meet_origin(&SgprOrigin::Unknown, vb);
-        if keep(&merged) {
+        if merged != SgprOrigin::Unknown {
             out.extend([(k, merged)]);
         }
     }
@@ -210,14 +303,12 @@ fn meet_origin_map<K: Ord + Copy>(
 pub(crate) fn meet_descriptor_flow_states(
     a: &DescriptorFlowState,
     b: &DescriptorFlowState,
+    const_vgprs: &BTreeSet<u8>,
 ) -> DescriptorFlowState {
     DescriptorFlowState {
         sgprs: meet_flow_states(&a.sgprs, &b.sgprs),
-        vgprs: meet_origin_map(&a.vgprs, &b.vgprs, is_tracked_vgpr_origin),
-        spill_lanes: meet_origin_map(&a.spill_lanes, &b.spill_lanes, |o| {
-            *o != SgprOrigin::Unknown
-        }),
-        exec_may_be_partial: a.exec_may_be_partial || b.exec_may_be_partial,
+        exec: meet_exec_vgpr_states(&a.exec, &b.exec, const_vgprs),
+        spill_lanes: meet_spill_maps(&a.spill_lanes, &b.spill_lanes),
     }
 }
 
@@ -275,44 +366,11 @@ fn write_sgpr(state: &mut DescriptorFlowState, reg: u8, val: SgprOrigin) {
     }
 }
 
-fn update_exec_mask_state(
-    kind: &Gfx10InstKind,
-    wave_size: WaveSize,
+fn apply_clean_handle_op(
+    op: CleanHandleOp,
     state: &mut DescriptorFlowState,
-) {
-    let restores_full_exec = match *kind {
-        Gfx10InstKind::Sop1 {
-            op: SOP1_OP_MOV_B32,
-            sdst: ScalarDst::ExecLo,
-            src0: SrcOperand::InlineInt(-1) | SrcOperand::Literal(u32::MAX),
-        } => wave_size == WaveSize::Wave32,
-        Gfx10InstKind::Sop1 {
-            op: SOP1_OP_MOV_B64,
-            sdst: ScalarDst::ExecLo,
-            src0: SrcOperand::InlineInt(-1),
-        } => true,
-        _ => false,
-    };
-    if restores_full_exec {
-        state.exec_may_be_partial = false;
-        return;
-    }
-    let writes_exec = match *kind {
-        Gfx10InstKind::Sop1 { op, sdst, .. } => sop1_writes_exec(op) || sdst.is_exec(),
-        Gfx10InstKind::Sop2 { sdst, .. } | Gfx10InstKind::Sopk { sdst, .. } => sdst.is_exec(),
-        Gfx10InstKind::Smem { sdata, .. } => sdata.is_exec(),
-        Gfx10InstKind::Vop { op, sdst, .. } => {
-            (op < VOP2_BASE && vopc_writes_exec(op.to_le_bytes()[0]))
-                || sdst.is_some_and(ScalarDst::is_exec)
-        }
-        _ => false,
-    };
-    if writes_exec {
-        state.exec_may_be_partial = true;
-    }
-}
-
-fn apply_clean_handle_op(op: CleanHandleOp, state: &mut DescriptorFlowState) -> bool {
+    const_vgprs: &BTreeSet<u8>,
+) -> bool {
     match op {
         CleanHandleOp::ScalarMove | CleanHandleOp::CompareOnly => false,
         CleanHandleOp::ScalarCmov32 { dst, src0 } => {
@@ -345,16 +403,22 @@ fn apply_clean_handle_op(op: CleanHandleOp, state: &mut DescriptorFlowState) -> 
         }
         CleanHandleOp::WriteLane { vdst, src0, lane } => {
             let val = eval_val32(src0, state);
-            state.set_spill_lane(vdst, lane, val);
+            state.set_spill_lane(vdst, lane, val, const_vgprs);
             true
         }
         CleanHandleOp::ReadLane { sdst, vsrc, lane } => {
             if let Some(dst) = sdst {
-                let val = state
-                    .spill_lanes
-                    .get(&(vsrc, lane))
-                    .unwrap_or_else(|| state.vgpr(vsrc))
-                    .clone();
+                let any_lane = state.vgpr_in_any_lane(vsrc);
+                let val = match state.spill_lanes.get(&(vsrc, lane)) {
+                    Some(spilled) => {
+                        if origin_contains_sampler_heap(&any_lane) {
+                            meet_origin(spilled, &any_lane)
+                        } else {
+                            spilled.clone()
+                        }
+                    }
+                    None => any_lane,
+                };
                 write_sgpr(state, dst, val);
             }
             true
@@ -366,19 +430,19 @@ fn apply_clean_handle_op(op: CleanHandleOp, state: &mut DescriptorFlowState) -> 
         }
         CleanHandleOp::VgprMov { vdst, src0 } => {
             let val = eval_val32(src0, state);
-            state.write_vgpr(vdst, val);
+            state.write_vgpr(vdst, val, const_vgprs);
             true
         }
         CleanHandleOp::VgprCndMask { vdst, src0, src1 } => {
             let merged = meet_origin(&eval_val32(src0, state), &eval_val32(src1, state));
-            state.write_vgpr(vdst, merged);
+            state.write_vgpr(vdst, merged, const_vgprs);
             true
         }
         CleanHandleOp::VgprSwap { vdst, src_v } => {
             let a = state.vgpr(vdst).clone();
             let b = state.vgpr(src_v).clone();
-            state.write_vgpr(vdst, b);
-            state.write_vgpr(src_v, a);
+            state.write_vgpr(vdst, b, const_vgprs);
+            state.write_vgpr(src_v, a, const_vgprs);
             true
         }
     }
@@ -388,19 +452,24 @@ pub(crate) fn step_handle_transport(
     kind: &Gfx10InstKind,
     wave_size: WaveSize,
     state: &mut DescriptorFlowState,
+    const_vgprs: &BTreeSet<u8>,
 ) -> bool {
     let handled = classify_clean_handle_op(kind, state, wave_size)
-        .is_some_and(|op| apply_clean_handle_op(op, state));
-    if !handled && (!state.vgprs.is_empty() || !state.spill_lanes.is_empty()) {
+        .is_some_and(|op| apply_clean_handle_op(op, state, const_vgprs));
+    let has_vgprs = matches!(&state.exec.active, ActiveVgprs::Active(m) if !m.is_empty())
+        || !state.spill_lanes.is_empty();
+    if !handled && has_vgprs {
         let partial = inst_is_partial_vgpr_write(kind);
         match inst_written_vgpr_range(kind) {
             VgprWriteRange::None => {}
             VgprWriteRange::Range(start, count) => {
-                state.overwrite_vgpr_range(start, count, partial);
+                state.overwrite_vgpr_range(start, count, partial, const_vgprs);
             }
-            VgprWriteRange::FromBase(base) => state.overwrite_vgpr_from(base, partial),
+            VgprWriteRange::FromBase(base) => {
+                state.overwrite_vgpr_from(base, partial, const_vgprs);
+            }
         }
     }
-    update_exec_mask_state(kind, wave_size, state);
+    update_exec_state(kind, wave_size, &mut state.exec, const_vgprs);
     handled
 }

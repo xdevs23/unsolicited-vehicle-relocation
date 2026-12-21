@@ -148,3 +148,15 @@ pub const fn sop1_writes_exec(op: u8) -> bool {
             | SOP1_OP_ANDN2_WREXEC_B32
     )
 }
+
+#[must_use]
+pub const fn sopc_src_widths(op: u8) -> (u8, u8) {
+    let is_cmp64 = matches!(op, SOPC_OP_CMP_EQ_U64 | SOPC_OP_CMP_LG_U64);
+    let w0 = if is_cmp64 || matches!(op, SOPC_OP_BITCMP0_B64 | SOPC_OP_BITCMP1_B64) {
+        2
+    } else {
+        1
+    };
+    let w1 = if is_cmp64 { 2 } else { 1 };
+    (w0, w1)
+}

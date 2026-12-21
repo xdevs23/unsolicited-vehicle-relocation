@@ -28,7 +28,7 @@ use crate::opcodes::{
     SOPP_OP_CBRANCH_SCC1, SOPP_OP_CBRANCH_VCCNZ, SOPP_OP_CBRANCH_VCCZ, SOPP_OP_SENDMSG,
     VOP_ADD_CO_CI_U32, VOP_CNDMASK_B32, VOP_MOVRELD_B32, VOP_MOVRELS_B32, VOP_MOVRELSD_B32,
     VOP_READFIRSTLANE_B32, VOP_SUB_CO_CI_U32, VOP_SUBREV_CO_CI_U32, VOP2_BASE, VOP3_READLANE_B32,
-    is_vop3b_opcode, sop1_writes_exec, vopc_writes_exec,
+    is_vop3b_opcode, sop1_writes_exec, sopc_src_widths, vopc_writes_exec,
 };
 use crate::operand::{SMEM_SOFFSET_NULL, ScalarDst, SrcOperand};
 use crate::vgpr_effects::vop_src_widths;
@@ -274,6 +274,9 @@ fn vop_effects(
     ) {
         reads.add_sdst(ScalarDst::VccLo, lane_width);
     }
+    if matches!(op, 0x16F | 0x170) {
+        reads.add_sdst(ScalarDst::VccLo, lane_width);
+    }
     if matches!(op, VOP_MOVRELD_B32 | VOP_MOVRELS_B32 | VOP_MOVRELSD_B32) {
         reads.set(BIT_M0);
     }
@@ -342,19 +345,7 @@ pub(crate) fn inst_scalar_effects(kind: &Gfx10InstKind, wave_size: WaveSize) -> 
             _ => {}
         },
         Gfx10InstKind::Sopc { op, src0, src1 } => {
-            let w0 = if matches!(
-                *op,
-                SOPC_OP_CMP_EQ_U64 | SOPC_OP_CMP_LG_U64 | SOPC_OP_BITCMP0_B64 | SOPC_OP_BITCMP1_B64
-            ) {
-                2
-            } else {
-                1
-            };
-            let w1 = if matches!(*op, SOPC_OP_CMP_EQ_U64 | SOPC_OP_CMP_LG_U64) {
-                2
-            } else {
-                1
-            };
+            let (w0, w1) = sopc_src_widths(*op);
             reads.add_src(*src0, w0);
             reads.add_src(*src1, w1);
             must_writes.set(BIT_SCC);

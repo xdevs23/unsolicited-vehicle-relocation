@@ -22,6 +22,8 @@ pub(crate) struct ScalarBits([u64; 2]);
 impl ScalarBits {
     pub(crate) const EMPTY: Self = Self([0, 0]);
     pub(crate) const ALL: Self = Self([u64::MAX, (1u64 << (BIT_COUNT - 64)) - 1]);
+    pub(crate) const VCC: Self =
+        Self([0, (1u64 << (BIT_VCC_LO - 64)) | (1u64 << (BIT_VCC_HI - 64))]);
 
     pub(crate) const fn set(&mut self, bit: usize) {
         if bit < 64 {

@@ -6,16 +6,20 @@ use uvr_shader_core::{
     BlockId, DecodedContainer, IrErrorKind, RootArgumentLayout, ShaderError, UserSgprContent,
 };
 
-use crate::cfg::ControlFlowGraph;
-use crate::cfg_flow::solve_routed_flow;
+use crate::cfg::{CfgTerminator, ControlFlowGraph};
+use crate::cfg_flow::{RoutedFlowResult, solve_routed_flow_routes};
 use crate::decoder::{DecodedProgram, Gfx10InstKind};
-use crate::descriptor_flow_handle::validate_sampler_heap_access;
+use crate::descriptor_flow_cmp128::is_paired_sampler_cmp64_hi;
+use crate::descriptor_flow_exec_facts::apply_cond_edge_exec;
+use crate::descriptor_flow_guard::{VgprGuardAnalysis, analyze_vgpr_guards};
+use crate::descriptor_flow_handle::{CleanHandleOp, validate_sampler_heap_access};
 use crate::descriptor_flow_lattice::{
     ConflictSources, FlowStepEnv, SgprFlowState, SgprOrigin, build_entry_state, step_flow_inst,
 };
 use crate::descriptor_flow_resolve::{
     DescriptorOriginResolution, record_inst_descriptor_resolutions, validate_smem_table_fetch,
 };
+use crate::descriptor_flow_shortcircuit::verified_annihilated_cmp_pcs;
 use crate::descriptor_flow_vgpr::{
     DescriptorFlowState, meet_descriptor_flow_states, step_handle_transport,
 };
@@ -304,15 +308,16 @@ fn classify_mimg_sampler(
     Ok(MimgSamplerSource::TableBinding)
 }
 
-fn step_descriptor_flow_inst(
+pub(crate) fn step_descriptor_flow_inst(
     kind: &Gfx10InstKind,
     env: FlowStepEnv<'_>,
     state: &mut DescriptorFlowState,
     block: BlockId,
     pc: usize,
+    guards: &VgprGuardAnalysis,
     analysis: &mut Option<&mut DescriptorFlowAnalysis>,
 ) {
-    if !step_handle_transport(kind, env.wave_size, state) {
+    if !step_handle_transport(kind, env.wave_size, state, &guards.tracked_const_vgprs) {
         step_flow_inst(kind, env, &mut state.sgprs, block, pc, analysis);
     }
 }
@@ -322,23 +327,53 @@ fn solve_descriptor_flow_states(
     program: &DecodedProgram,
     cfg: &ControlFlowGraph,
     root_layout: &RootArgumentLayout,
-) -> Vec<Option<DescriptorFlowState>> {
+    guards: &VgprGuardAnalysis,
+) -> RoutedFlowResult<DescriptorFlowState> {
     let entry_init = DescriptorFlowState::from_sgprs(build_entry_state(container));
+    let entry_guard_key = guards.project_route_key(0, &entry_init);
     let env = FlowStepEnv {
         wave_size: program.wave_size,
         root_layout,
         spilled_slots: &container.user_sgpr_layout.spilled_slots,
     };
-    solve_routed_flow(cfg, entry_init, meet_descriptor_flow_states, |idx, cur| {
-        let block = &cfg.blocks[idx];
-        let mut none_out = None;
-        for inst in &program.instructions[block.inst_start..block.body_end] {
-            if cfg.folded_execz_pcs.contains(&inst.pc) {
-                continue;
+    let const_vgprs = &guards.tracked_const_vgprs;
+    solve_routed_flow_routes(
+        cfg,
+        entry_init,
+        entry_guard_key,
+        |a, b| meet_descriptor_flow_states(a, b, const_vgprs),
+        |idx, cur| {
+            let block = &cfg.blocks[idx];
+            let mut none_out = None;
+            for inst in &program.instructions[block.inst_start..block.body_end] {
+                if cfg.folded_execz_pcs.contains(&inst.pc) {
+                    continue;
+                }
+                step_descriptor_flow_inst(
+                    &inst.kind,
+                    env,
+                    cur,
+                    block.id,
+                    inst.pc,
+                    guards,
+                    &mut none_out,
+                );
             }
-            step_descriptor_flow_inst(&inst.kind, env, cur, block.id, inst.pc, &mut none_out);
-        }
-    })
+        },
+        |src_idx, side, target_idx, entry_st, exit_st| {
+            if !guards.edge_feasible(src_idx, side, entry_st) {
+                return None;
+            }
+            let mut edge_state = exit_st.clone();
+            if let CfgTerminator::CondBranch { cond, .. } = cfg.blocks[src_idx].terminator
+                && !apply_cond_edge_exec(cond, side, src_idx, guards, &mut edge_state)
+            {
+                return None;
+            }
+            let guard_key = guards.project_route_key(target_idx, &edge_state);
+            Some((edge_state, guard_key))
+        },
+    )
 }
 
 pub fn analyze_descriptor_flow(
@@ -347,13 +382,26 @@ pub fn analyze_descriptor_flow(
     cfg: &ControlFlowGraph,
     root_layout: &RootArgumentLayout,
 ) -> Result<DescriptorFlowAnalysis, ShaderError> {
-    let entry_states = solve_descriptor_flow_states(container, program, cfg, root_layout);
+    let guards = analyze_vgpr_guards(program, cfg);
+    let routed = solve_descriptor_flow_states(container, program, cfg, root_layout, &guards);
+    let env = FlowStepEnv {
+        wave_size: program.wave_size,
+        root_layout,
+        spilled_slots: &container.user_sgpr_layout.spilled_slots,
+    };
+    let annihilated_cmp_pcs = verified_annihilated_cmp_pcs(program, cfg, env, &guards, &routed);
+    let const_vgprs = &guards.tracked_const_vgprs;
     let mut analysis = DescriptorFlowAnalysis::default();
     for (idx, block) in cfg.blocks.iter().enumerate() {
-        let Some(mut cur) = entry_states[idx].clone() else {
+        let Some(mut cur) = routed.states[idx]
+            .iter()
+            .cloned()
+            .reduce(|acc, st| meet_descriptor_flow_states(&acc, &st, const_vgprs))
+        else {
             continue;
         };
-        for inst in &program.instructions[block.inst_start..block.body_end] {
+        let block_insts = &program.instructions[block.inst_start..block.body_end];
+        for (inst_offset, inst) in block_insts.iter().enumerate() {
             if cfg.folded_execz_pcs.contains(&inst.pc) {
                 continue;
             }
@@ -366,7 +414,17 @@ pub fn analyze_descriptor_flow(
                 &container.user_sgpr_layout.spilled_slots,
                 &cur.sgprs,
             )?;
-            validate_sampler_heap_access(block.id, inst.pc, &inst.kind, &cur, program.wave_size)?;
+            let verified_clean_op = (annihilated_cmp_pcs.contains(&inst.pc)
+                || is_paired_sampler_cmp64_hi(block_insts, inst_offset, &cur, program.wave_size))
+            .then_some(CleanHandleOp::CompareOnly);
+            validate_sampler_heap_access(
+                block.id,
+                inst.pc,
+                &inst.kind,
+                &cur,
+                program.wave_size,
+                verified_clean_op,
+            )?;
             if let Gfx10InstKind::Mimg { op, ssamp, .. } = inst.kind
                 && mimg_uses_sampler(op)
             {
@@ -394,12 +452,15 @@ pub fn analyze_descriptor_flow(
                 &mut analysis,
             );
             let mut out_ref = Some(&mut analysis);
-            let env = FlowStepEnv {
-                wave_size: program.wave_size,
-                root_layout,
-                spilled_slots: &container.user_sgpr_layout.spilled_slots,
-            };
-            step_descriptor_flow_inst(&inst.kind, env, &mut cur, block.id, inst.pc, &mut out_ref);
+            step_descriptor_flow_inst(
+                &inst.kind,
+                env,
+                &mut cur,
+                block.id,
+                inst.pc,
+                &guards,
+                &mut out_ref,
+            );
         }
     }
 

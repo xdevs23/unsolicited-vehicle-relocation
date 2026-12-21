@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use uvr_shader_core::{
     DecodedContainer, IndexUniformity, IrErrorKind, IrOp, RegisterContract, SamplerRef,
@@ -8,6 +8,8 @@ use uvr_shader_core::{
 };
 
 use crate::descriptor_flow::DescriptorHeapKind;
+use crate::descriptor_flow_exec::{ActiveVgprs, ExecFrame, ExecVgprState};
+use crate::descriptor_flow_exec_facts::LiveMask;
 use crate::descriptor_flow_lattice::{ConflictSources, SgprOrigin, build_entry_state, meet_origin};
 use crate::descriptor_flow_vgpr::{DescriptorFlowState, meet_descriptor_flow_states};
 use crate::opcodes::{
@@ -226,9 +228,32 @@ fn meet_origin_is_commutative_associative_and_idempotent() {
     }
 }
 
-#[test]
-fn descriptor_flow_state_meet_is_commutative_associative_and_idempotent() {
-    let empty_container = DecodedContainer {
+fn make_exec_frame(
+    v4: SgprOrigin,
+    exec_may_be_zero: bool,
+    covers_live_mask: bool,
+    enclosing: &[u8],
+) -> ExecFrame {
+    ExecFrame {
+        inactive_vgprs: ActiveVgprs::Active(BTreeMap::from([(4, v4)])),
+        exec_may_be_zero,
+        covers_live_mask,
+        enclosing: enclosing.iter().copied().collect(),
+    }
+}
+
+fn make_live_mask(subset_of_exec: bool, scc_is_nonzero: bool, wqm: &[u8]) -> LiveMask {
+    LiveMask {
+        reg: 92,
+        nonzero: true,
+        subset_of_exec,
+        scc_is_nonzero,
+        wqm_regs: wqm.iter().copied().collect(),
+    }
+}
+
+fn empty_fragment_container() -> DecodedContainer {
+    DecodedContainer {
         stage: ShaderStage::Fragment,
         hw_stage: ShaderStage::Fragment,
         bytecode: Vec::new(),
@@ -246,14 +271,13 @@ fn descriptor_flow_state_meet_is_commutative_associative_and_idempotent() {
         },
         user_sgpr_layout: UserSgprLayout::default(),
         content_digest: [0; 32],
-    };
-    let base_sgprs = build_entry_state(&empty_container);
-    let mk_state = |v_org, s_lane, s_org, exec_partial| DescriptorFlowState {
-        sgprs: base_sgprs.clone(),
-        vgprs: BTreeMap::from([(4, v_org)]),
-        spill_lanes: BTreeMap::from([((31, s_lane), s_org)]),
-        exec_may_be_partial: exec_partial,
-    };
+    }
+}
+
+#[test]
+fn descriptor_flow_state_meet_is_commutative_associative_and_idempotent() {
+    let base_sgprs = build_entry_state(&empty_fragment_container());
+    let const_vgprs = BTreeSet::from([5u8]);
     let h0 = SgprOrigin::HeapFetch {
         heap: DescriptorHeapKind::Sampler,
         lane: 0,
@@ -268,21 +292,74 @@ fn descriptor_flow_state_meet_is_commutative_associative_and_idempotent() {
     };
     let samples = [
         DescriptorFlowState::from_sgprs(base_sgprs.clone()),
-        mk_state(h0.clone(), 0, SgprOrigin::Const(0), false),
-        mk_state(t1, 0, h0, true),
-        mk_state(t2, 1, SgprOrigin::Const(7), false),
+        DescriptorFlowState {
+            sgprs: base_sgprs.clone(),
+            exec: ExecVgprState {
+                active: ActiveVgprs::Active(BTreeMap::from([
+                    (4, h0.clone()),
+                    (5, SgprOrigin::Const(0)),
+                ])),
+                saved: BTreeMap::from([(40, make_exec_frame(t1.clone(), false, true, &[]))]),
+                top_save: Some(40),
+                untracked: ActiveVgprs::Empty,
+                has_entry_inactive_lanes: false,
+                exec_may_be_zero: false,
+                live_mask: Some(make_live_mask(true, false, &[1, 2])),
+            },
+            spill_lanes: BTreeMap::from([((31, 0), SgprOrigin::Const(0))]),
+        },
+        DescriptorFlowState {
+            sgprs: base_sgprs.clone(),
+            exec: ExecVgprState {
+                active: ActiveVgprs::Empty,
+                saved: BTreeMap::from([
+                    (40, make_exec_frame(h0.clone(), true, true, &[])),
+                    (42, make_exec_frame(t2.clone(), false, false, &[40])),
+                ]),
+                top_save: Some(42),
+                untracked: ActiveVgprs::Empty,
+                has_entry_inactive_lanes: true,
+                exec_may_be_zero: true,
+                live_mask: Some(make_live_mask(false, true, &[2, 3])),
+            },
+            spill_lanes: BTreeMap::from([((31, 0), h0.clone())]),
+        },
+        DescriptorFlowState {
+            sgprs: base_sgprs,
+            exec: ExecVgprState {
+                active: ActiveVgprs::Active(BTreeMap::from([(4, t2)])),
+                saved: BTreeMap::from([
+                    (28, make_exec_frame(t1.clone(), false, false, &[])),
+                    (40, make_exec_frame(t1, false, false, &[28])),
+                ]),
+                top_save: Some(40),
+                untracked: ActiveVgprs::Active(BTreeMap::from([(4, h0)])),
+                has_entry_inactive_lanes: false,
+                exec_may_be_zero: false,
+                live_mask: None,
+            },
+            spill_lanes: BTreeMap::from([((31, 1), SgprOrigin::Const(7))]),
+        },
     ];
     for a in &samples {
-        assert_eq!(meet_descriptor_flow_states(a, a), *a);
+        assert_eq!(meet_descriptor_flow_states(a, a, &const_vgprs), *a);
         for b in &samples {
             assert_eq!(
-                meet_descriptor_flow_states(a, b),
-                meet_descriptor_flow_states(b, a)
+                meet_descriptor_flow_states(a, b, &const_vgprs),
+                meet_descriptor_flow_states(b, a, &const_vgprs)
             );
             for c in &samples {
                 assert_eq!(
-                    meet_descriptor_flow_states(&meet_descriptor_flow_states(a, b), c),
-                    meet_descriptor_flow_states(a, &meet_descriptor_flow_states(b, c))
+                    meet_descriptor_flow_states(
+                        &meet_descriptor_flow_states(a, b, &const_vgprs),
+                        c,
+                        &const_vgprs,
+                    ),
+                    meet_descriptor_flow_states(
+                        a,
+                        &meet_descriptor_flow_states(b, c, &const_vgprs),
+                        &const_vgprs,
+                    )
                 );
             }
         }

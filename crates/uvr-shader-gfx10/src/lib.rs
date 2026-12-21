@@ -20,9 +20,14 @@ mod decoder;
 mod decoder_inst;
 mod decoder_six;
 mod descriptor_flow;
+mod descriptor_flow_cmp128;
+mod descriptor_flow_exec;
+mod descriptor_flow_exec_facts;
+mod descriptor_flow_guard;
 mod descriptor_flow_handle;
 mod descriptor_flow_lattice;
 mod descriptor_flow_resolve;
+mod descriptor_flow_shortcircuit;
 mod descriptor_flow_vgpr;
 mod descriptor_track;
 mod inline_sampler;
@@ -165,7 +170,11 @@ mod tests_sampler_heap;
 #[cfg(test)]
 mod tests_sampler_heap_edge;
 #[cfg(test)]
+mod tests_sampler_heap_exec;
+#[cfg(test)]
 mod tests_sampler_heap_handles;
+#[cfg(test)]
+mod tests_sampler_heap_soundness;
 #[cfg(test)]
 mod tests_saveexec_aliasing;
 #[cfg(test)]
