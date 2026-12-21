@@ -6,19 +6,22 @@ use uvr_shader_core::WaveSize;
 
 use crate::decoder_inst::{DecodedProgram, FlatSegment, Gfx10InstKind};
 use crate::opcodes::{
-    MIMG_OP_IMAGE_BVH_INTERSECT_RAY, MIMG_OP_IMAGE_BVH64_INTERSECT_RAY, SOP1_OP_AND_SAVEEXEC_B32,
-    SOP1_OP_AND_SAVEEXEC_B64, SOP1_OP_ANDN1_WREXEC_B64, SOP1_OP_ANDN2_WREXEC_B64,
-    SOP1_OP_BC0_I32_B64, SOP1_OP_BC1_I32_B64, SOP1_OP_BITREPLICATE_B64_B32, SOP1_OP_BITSET0_B32,
-    SOP1_OP_BITSET0_B64, SOP1_OP_BITSET1_B32, SOP1_OP_BITSET1_B64, SOP1_OP_CMOV_B32,
-    SOP1_OP_CMOV_B64, SOP1_OP_FF0_I32_B64, SOP1_OP_FF1_I32_B64, SOP1_OP_FLBIT_I32_B64,
-    SOP1_OP_FLBIT_I32_I64, SOP1_OP_GETPC_B64, SOP1_OP_MOV_B64, SOP1_OP_NOT_B64, SOP1_OP_SETPC_B64,
-    SOP1_OP_SWAPPC_B64, SOP1_OP_WQM_B64, SOP1_OP_XNOR_SAVEEXEC_B32, SOP1_OP_XNOR_SAVEEXEC_B64,
-    SOP2_OP_AND_B32, SOP2_OP_ASHR_I64, SOP2_OP_BFE_I64, SOP2_OP_BFE_U64, SOP2_OP_CSELECT_B64,
-    SOP2_OP_LSHL_B64, SOP2_OP_LSHR_B64, SOP2_OP_XNOR_B64, SOPK_OP_ADDK_I32, SOPK_OP_CMOVK_I32,
-    SOPK_OP_GETREG_B32, SOPK_OP_MOVK_I32, SOPK_OP_MULK_I32, SOPK_OP_SETREG_IMM32_B32,
-    SOPK_OP_WAITCNT_VSCNT, VOP_READFIRSTLANE_B32, VOP3_READLANE_B32,
+    MIMG_OP_IMAGE_BVH_INTERSECT_RAY, MIMG_OP_IMAGE_BVH64_INTERSECT_RAY, MUBUF_OP_GL0_INV,
+    MUBUF_OP_GL1_INV, SOP1_OP_AND_SAVEEXEC_B32, SOP1_OP_AND_SAVEEXEC_B64, SOP1_OP_ANDN1_WREXEC_B64,
+    SOP1_OP_ANDN2_WREXEC_B64, SOP1_OP_BC0_I32_B64, SOP1_OP_BC1_I32_B64,
+    SOP1_OP_BITREPLICATE_B64_B32, SOP1_OP_BITSET0_B32, SOP1_OP_BITSET0_B64, SOP1_OP_BITSET1_B32,
+    SOP1_OP_BITSET1_B64, SOP1_OP_CMOV_B32, SOP1_OP_CMOV_B64, SOP1_OP_FF0_I32_B64,
+    SOP1_OP_FF1_I32_B64, SOP1_OP_FLBIT_I32_B64, SOP1_OP_FLBIT_I32_I64, SOP1_OP_GETPC_B64,
+    SOP1_OP_MOV_B64, SOP1_OP_NOT_B64, SOP1_OP_SETPC_B64, SOP1_OP_SWAPPC_B64, SOP1_OP_WQM_B64,
+    SOP1_OP_XNOR_SAVEEXEC_B32, SOP1_OP_XNOR_SAVEEXEC_B64, SOP2_OP_AND_B32, SOP2_OP_ASHR_I64,
+    SOP2_OP_BFE_I64, SOP2_OP_BFE_U64, SOP2_OP_CSELECT_B64, SOP2_OP_LSHL_B64, SOP2_OP_LSHR_B64,
+    SOP2_OP_XNOR_B64, SOPC_OP_BITCMP0_B64, SOPC_OP_BITCMP1_B64, SOPC_OP_CMP_EQ_U64,
+    SOPC_OP_CMP_LG_U64, SOPK_OP_ADDK_I32, SOPK_OP_CMOVK_I32, SOPK_OP_GETREG_B32, SOPK_OP_MOVK_I32,
+    SOPK_OP_MULK_I32, SOPK_OP_SETREG_IMM32_B32, SOPK_OP_WAITCNT_VSCNT, VOP_READFIRSTLANE_B32,
+    VOP3_READLANE_B32,
 };
 use crate::operand::{SMEM_SOFFSET_NULL, ScalarDst, SrcOperand};
+use crate::vgpr_effects::vop_src_widths;
 use crate::vop_arity::vop_src_count;
 
 pub const DESCRIPTOR_SLOT_STRIDE_BYTES: u32 = 32;
@@ -86,6 +89,10 @@ pub(crate) const fn smem_uses_buffer_descriptor(op: u8) -> bool {
 
 pub(crate) const fn smem_is_cache_op(op: u8) -> bool {
     matches!(op, 0x1F | 0x20 | 0x22)
+}
+
+pub(crate) const fn mubuf_is_cache_op(op: u8) -> bool {
+    matches!(op, MUBUF_OP_GL0_INV | MUBUF_OP_GL1_INV)
 }
 
 pub(crate) const fn mimg_uses_sampler(op: u8) -> bool {
@@ -251,7 +258,7 @@ pub(crate) const fn inst_resource_descriptor_range(kind: &Gfx10InstKind) -> Opti
         Gfx10InstKind::Smem { op, sbase, .. } if smem_uses_buffer_descriptor(*op) => {
             Some((*sbase, sbase.saturating_add(4)))
         }
-        Gfx10InstKind::Mubuf { op, srsrc, .. } if !matches!(*op, 0x71 | 0x72) => {
+        Gfx10InstKind::Mubuf { op, srsrc, .. } if !mubuf_is_cache_op(*op) => {
             Some((*srsrc, srsrc.saturating_add(4)))
         }
         Gfx10InstKind::Mtbuf { srsrc, .. } => Some((*srsrc, srsrc.saturating_add(4))),
@@ -294,11 +301,22 @@ const fn inst_uses_sampler_descriptor(kind: &Gfx10InstKind, dst: u8, dwords: u8)
     )
 }
 
-pub(crate) fn inst_reads_scalar_range(kind: &Gfx10InstKind, start: u8, end: u8) -> bool {
+pub(crate) fn inst_reads_scalar_range(
+    kind: &Gfx10InstKind,
+    wave_size: WaveSize,
+    start: u8,
+    end: u8,
+) -> bool {
     match kind {
         Gfx10InstKind::Sopc { op, src0, src1 } => {
-            let width = if matches!(op, 18 | 19) { 2 } else { 1 };
-            src_reads_range(*src0, width, start, end) || src_reads_range(*src1, width, start, end)
+            let is_cmp64 = matches!(*op, SOPC_OP_CMP_EQ_U64 | SOPC_OP_CMP_LG_U64);
+            let w0 = if is_cmp64 || matches!(*op, SOPC_OP_BITCMP0_B64 | SOPC_OP_BITCMP1_B64) {
+                2
+            } else {
+                1
+            };
+            let w1 = if is_cmp64 { 2 } else { 1 };
+            src_reads_range(*src0, w0, start, end) || src_reads_range(*src1, w1, start, end)
         }
         Gfx10InstKind::Sop1 { op, sdst, src0 } => {
             let dst_width = if sop1_is_64bit(*op) { 2 } else { 1 };
@@ -336,9 +354,10 @@ pub(crate) fn inst_reads_scalar_range(kind: &Gfx10InstKind, start: u8, end: u8) 
             src2,
             ..
         } => {
-            (vop_src_count(*op) >= 1 && src_reads_range(*src0, 1, start, end))
-                || src1.is_some_and(|s| src_reads_range(s, 1, start, end))
-                || src2.is_some_and(|s| src_reads_range(s, 1, start, end))
+            let (w0, w1, w2) = vop_src_widths(*op, wave_size_lane_dwords(wave_size));
+            (vop_src_count(*op) >= 1 && src_reads_range(*src0, w0, start, end))
+                || src1.is_some_and(|s| src_reads_range(s, w1, start, end))
+                || src2.is_some_and(|s| src_reads_range(s, w2, start, end))
         }
         Gfx10InstKind::Vop3p {
             src0, src1, src2, ..
@@ -361,7 +380,7 @@ pub(crate) fn inst_reads_scalar_range(kind: &Gfx10InstKind, start: u8, end: u8) 
             reads_soffset || reads_sbase
         }
         Gfx10InstKind::Mubuf { op, soffset, .. } => {
-            !matches!(*op, 0x71 | 0x72) && src_reads_range(*soffset, 1, start, end)
+            !mubuf_is_cache_op(*op) && src_reads_range(*soffset, 1, start, end)
         }
         Gfx10InstKind::Mtbuf { soffset, .. } => src_reads_range(*soffset, 1, start, end),
         Gfx10InstKind::Flat { segment, saddr, .. } => {
@@ -451,7 +470,7 @@ pub fn find_descriptor_fetch_pcs(program: &DecodedProgram) -> HashMap<usize, Des
             if inst_uses_sampler_descriptor(&later.kind, *dst, dwords) {
                 used_as_sampler = true;
             }
-            if inst_reads_scalar_range(&later.kind, *dst, end) {
+            if inst_reads_scalar_range(&later.kind, program.wave_size, *dst, end) {
                 used_as_scalar_data = true;
                 break;
             }

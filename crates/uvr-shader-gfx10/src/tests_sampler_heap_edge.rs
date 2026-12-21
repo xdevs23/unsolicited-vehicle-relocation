@@ -1,11 +1,15 @@
 // SPDX-License-Identifier: MIT
 
+use std::collections::BTreeMap;
+
 use uvr_shader_core::{
-    IndexUniformity, IrErrorKind, IrOp, SamplerRef, ShaderError, UserSgprContent,
+    DecodedContainer, IndexUniformity, IrErrorKind, IrOp, RegisterContract, SamplerRef,
+    ShaderError, ShaderStage, UserSgprContent, UserSgprLayout, WaveSize,
 };
 
 use crate::descriptor_flow::DescriptorHeapKind;
-use crate::descriptor_flow_lattice::{ConflictSources, SgprOrigin, meet_origin};
+use crate::descriptor_flow_lattice::{ConflictSources, SgprOrigin, build_entry_state, meet_origin};
+use crate::descriptor_flow_vgpr::{DescriptorFlowState, meet_descriptor_flow_states};
 use crate::opcodes::{
     SOP1_OP_MOV_B32, SOP1_OP_MOV_B64, SOPP_OP_BRANCH, SOPP_OP_CBRANCH_VCCZ, SOPP_OP_ENDPGM,
 };
@@ -216,6 +220,69 @@ fn meet_origin_is_commutative_associative_and_idempotent() {
                 assert_eq!(
                     meet_origin(&meet_origin(a, b), c),
                     meet_origin(a, &meet_origin(b, c))
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn descriptor_flow_state_meet_is_commutative_associative_and_idempotent() {
+    let empty_container = DecodedContainer {
+        stage: ShaderStage::Fragment,
+        hw_stage: ShaderStage::Fragment,
+        bytecode: Vec::new(),
+        bindings: Vec::new(),
+        register_contract: RegisterContract {
+            user_sgpr_count: 0,
+            input_vgpr_count: 0,
+            wave_size: WaveSize::Wave32,
+            workgroup_size: [1, 1, 1],
+            workgroup_id_enables: [false; 3],
+            interpolants: Vec::new(),
+            vertex_inputs: Vec::new(),
+            fragment_attr_locations: Vec::new(),
+            mesh: None,
+        },
+        user_sgpr_layout: UserSgprLayout::default(),
+        content_digest: [0; 32],
+    };
+    let base_sgprs = build_entry_state(&empty_container);
+    let mk_state = |v_org, s_lane, s_org, exec_partial| DescriptorFlowState {
+        sgprs: base_sgprs.clone(),
+        vgprs: BTreeMap::from([(4, v_org)]),
+        spill_lanes: BTreeMap::from([((31, s_lane), s_org)]),
+        exec_may_be_partial: exec_partial,
+    };
+    let h0 = SgprOrigin::HeapFetch {
+        heap: DescriptorHeapKind::Sampler,
+        lane: 0,
+    };
+    let t1 = SgprOrigin::TableFetch {
+        parameter: 0,
+        slot: 1,
+    };
+    let t2 = SgprOrigin::TableFetch {
+        parameter: 0,
+        slot: 2,
+    };
+    let samples = [
+        DescriptorFlowState::from_sgprs(base_sgprs.clone()),
+        mk_state(h0.clone(), 0, SgprOrigin::Const(0), false),
+        mk_state(t1, 0, h0, true),
+        mk_state(t2, 1, SgprOrigin::Const(7), false),
+    ];
+    for a in &samples {
+        assert_eq!(meet_descriptor_flow_states(a, a), *a);
+        for b in &samples {
+            assert_eq!(
+                meet_descriptor_flow_states(a, b),
+                meet_descriptor_flow_states(b, a)
+            );
+            for c in &samples {
+                assert_eq!(
+                    meet_descriptor_flow_states(&meet_descriptor_flow_states(a, b), c),
+                    meet_descriptor_flow_states(a, &meet_descriptor_flow_states(b, c))
                 );
             }
         }

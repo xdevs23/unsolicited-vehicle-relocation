@@ -199,6 +199,8 @@ pub const VOP3P_FMA_MIXHI_F16: u8 = 0x22;
 
 pub const MIMG_OP_IMAGE_BVH_INTERSECT_RAY: u8 = 0xE6;
 pub const MIMG_OP_IMAGE_BVH64_INTERSECT_RAY: u8 = 0xE7;
+pub const MUBUF_OP_GL0_INV: u8 = 0x71;
+pub const MUBUF_OP_GL1_INV: u8 = 0x72;
 
 pub const DS_MIN_F32: u8 = 0x12;
 pub const DS_MAX_F32: u8 = 0x13;

@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-use std::collections::BTreeMap;
-
 use uvr_registry_core::LayerStore;
 use uvr_shader_core::{
     DecodedContainer, IndexUniformity, IrErrorKind, IrOp, IsaLifterSlot, MeshContract,
@@ -9,14 +7,13 @@ use uvr_shader_core::{
     UserSgprLayout, UserSgprSlot, WaveSize,
 };
 
-use crate::descriptor_flow::DescriptorHeapKind;
-use crate::descriptor_flow_lattice::{SgprOrigin, build_entry_state};
-use crate::descriptor_flow_vgpr::{DescriptorFlowState, meet_descriptor_flow_states};
+use crate::lift_ds_sub_dword::FLAT_OP_LOAD_SHORT_D16_HI;
 use crate::opcodes::{
-    SOP1_OP_AND_SAVEEXEC_B32, SOP1_OP_CMOV_B32, SOP1_OP_CMOV_B64, SOP1_OP_MOV_B32, SOP2_OP_ADD_U32,
-    SOP2_OP_CSELECT_B32, SOP2_OP_CSELECT_B64, SOPP_OP_BRANCH, SOPP_OP_CBRANCH_EXECNZ,
-    SOPP_OP_CBRANCH_SCC0, SOPP_OP_ENDPGM, VOP_ADD_NC_U32, VOP_MOV_B32, VOP3_READLANE_B32,
-    VOP3_WRITELANE_B32,
+    MUBUF_OP_GL0_INV, MUBUF_OP_GL1_INV, SOP1_OP_AND_SAVEEXEC_B32, SOP1_OP_CMOV_B32,
+    SOP1_OP_CMOV_B64, SOP1_OP_MOV_B32, SOP2_OP_ADD_U32, SOP2_OP_CSELECT_B32, SOP2_OP_CSELECT_B64,
+    SOPC_OP_CMP_EQ_U32, SOPC_OP_CMP_EQ_U64, SOPP_OP_BRANCH, SOPP_OP_CBRANCH_EXECNZ,
+    SOPP_OP_CBRANCH_SCC0, SOPP_OP_ENDPGM, VOP_ADD_NC_U32, VOP_MOV_B32, VOP3_INTERP_P2_F16,
+    VOP3_MIN3_F16, VOP3_READLANE_B32, VOP3_WRITELANE_B32, VOP3P_FMA_MIXHI_F16,
 };
 use crate::operand::SMEM_SOFFSET_NULL;
 use crate::register;
@@ -26,12 +23,16 @@ use crate::tests_sampler_heap::{
     v_readfirstlane_b32,
 };
 
-const SOPC_OP_CMP_EQ_U32: u8 = 0x06;
+const VOPC_OP_CMP_EQ_U32: u8 = 0xC2;
+const VOPC_OP_CMP_LT_U64: u8 = 0xE1;
 const VOPC_OP_CMP_EQ_U64: u8 = 0xE2;
 const SOP2_OP_XOR_B32: u8 = 0x12;
 
-fn vop3(op: u16, vdst: u8, src0: u16, src1: u16, src2: u16, neg_bits: u8) -> [u32; 2] {
-    let w0 = (0x35u32 << 26) | (u32::from(op & 0x3FF) << 16) | u32::from(vdst);
+fn vop3(op: u16, vdst: u8, src0: u16, src1: u16, src2: u16, opsel: u8, neg_bits: u8) -> [u32; 2] {
+    let w0 = (0x35u32 << 26)
+        | (u32::from(op & 0x3FF) << 16)
+        | (u32::from(opsel & 0xF) << 11)
+        | u32::from(vdst);
     let w1 = (u32::from(neg_bits & 7) << 29)
         | (u32::from(src2 & 0x1FF) << 18)
         | (u32::from(src1 & 0x1FF) << 9)
@@ -39,8 +40,8 @@ fn vop3(op: u16, vdst: u8, src0: u16, src1: u16, src2: u16, neg_bits: u8) -> [u3
     [w0, w1]
 }
 
-fn v_writelane_b32(vdst: u8, src0: u16, lane: u8) -> [u32; 2] {
-    vop3(VOP3_WRITELANE_B32, vdst, src0, 0x80 + u16::from(lane), 0, 0)
+fn v_writelane_b32(vdst: u8, src0: u16, lane_src1: u16) -> [u32; 2] {
+    vop3(VOP3_WRITELANE_B32, vdst, src0, lane_src1, 0, 0, 0)
 }
 
 fn v_readlane_b32(sdst: u8, vsrc: u8, lane: u8) -> [u32; 2] {
@@ -49,6 +50,7 @@ fn v_readlane_b32(sdst: u8, vsrc: u8, lane: u8) -> [u32; 2] {
         sdst & 0x7F,
         0x100 | u16::from(vsrc),
         0x80 + u16::from(lane),
+        0,
         0,
         0,
     )
@@ -67,14 +69,45 @@ fn smem_cache(op: u8) -> [u32; 2] {
     [(0x3Du32 << 26) | (u32::from(op) << 18), 0]
 }
 
-fn mubuf_cache(op: u8) -> [u32; 2] {
-    [(0x38u32 << 26) | (u32::from(op & 0x7F) << 18), 0]
+fn mubuf_load(op: u8, vdata: u8, srsrc: u8) -> [u32; 2] {
+    let w0 = (0x38u32 << 26) | (u32::from(op & 0x7F) << 18);
+    let w1 = (0x80u32 << 24) | (u32::from(srsrc >> 2) << 16) | (u32::from(vdata) << 8);
+    [w0, w1]
 }
 
 fn flat_load_dword_zero_saddr(vdst: u8, vaddr: u8) -> [u32; 2] {
     let w0 = (0x37u32 << 26) | (0x0Cu32 << 18);
     let w1 = (u32::from(vdst) << 24) | u32::from(vaddr);
     [w0, w1]
+}
+
+fn v_mov_sdwa_preserve_word0(vdst: u8, vsrc: u8) -> [u32; 2] {
+    let w0 = 0x7E00_02F9u32 | (u32::from(vdst) << 17);
+    let w1 = (6u32 << 16) | (2u32 << 11) | (4u32 << 8) | u32::from(vsrc);
+    [w0, w1]
+}
+
+fn vop3p_fma_mixhi_f16(vdst: u8, vsrc0: u8, vsrc1: u8, vsrc2: u8) -> [u32; 2] {
+    let w0 = (0x33u32 << 26) | (u32::from(VOP3P_FMA_MIXHI_F16) << 16) | u32::from(vdst);
+    let w1 = ((0x100 | u32::from(vsrc2)) << 18)
+        | ((0x100 | u32::from(vsrc1)) << 9)
+        | (0x100 | u32::from(vsrc0));
+    [w0, w1]
+}
+
+fn vintrp_p2_f16_hi(vdst: u8) -> [u32; 2] {
+    let w0 = (0x35u32 << 26) | (u32::from(VOP3_INTERP_P2_F16) << 16) | (1 << 14) | u32::from(vdst);
+    [w0, 0]
+}
+
+fn exp_compr_mrt0(en: u8, vsrc: [u8; 4]) -> [u32; 2] {
+    let w0 = (0x3Eu32 << 26) | (1 << 11) | (1 << 10) | u32::from(en & 0xF);
+    [w0, u32::from_le_bytes(vsrc)]
+}
+
+fn mimg_sample_d16(vdata: u8, vaddr: u8, srsrc: u8, ssamp: u8) -> [u32; 2] {
+    let [w0, w1] = mimg_sample(0xF, 1, vdata, vaddr, srsrc, ssamp);
+    [w0, w1 | (1 << 31)]
 }
 
 fn has_heap_sample(
@@ -94,86 +127,92 @@ fn has_heap_sample(
         })
 }
 
+fn sampler_preamble(base_sgpr: u8) -> Vec<u32> {
+    let mut w = vec![
+        sop1(SOP1_OP_MOV_B32, 16, base_sgpr),
+        sop1(SOP1_OP_MOV_B32, 17, 0x80),
+    ];
+    w.extend_from_slice(&smem(0x03, 24, 8, 0x20));
+    w
+}
+
 #[test]
 fn lifts_cselect_and_cmov_between_sampler_heap_handles() {
     let (user_sgprs, layout) = sampler_heap_user_layout();
-    let mut cselect_words = vec![
-        sop1(SOP1_OP_MOV_B32, 16, 11),
-        sop1(SOP1_OP_MOV_B32, 17, 0x80),
-        sopc(SOPC_OP_CMP_EQ_U32, 9, 0x80),
-    ];
-    cselect_words.extend_from_slice(&smem(0x03, 24, 8, 0x20));
-    cselect_words.extend_from_slice(&smem_soff(0x02, 0, 16, SMEM_SOFFSET_NULL, 0x10));
-    cselect_words.extend_from_slice(&smem_soff(0x02, 4, 16, SMEM_SOFFSET_NULL, 0x20));
-    cselect_words.push(sop2(SOP2_OP_CSELECT_B64, 32, 0, 4));
-    cselect_words.push(sop2(SOP2_OP_CSELECT_B32, 34, 2, 6));
-    cselect_words.push(sop2(SOP2_OP_CSELECT_B32, 35, 3, 7));
-    cselect_words.extend_from_slice(&mimg_sample(0xF, 1, 0, 0, 24, 32));
-    cselect_words.extend_from_slice(&exp_mrt(0, [0, 1, 2, 3], true));
-    cselect_words.push(sopp(SOPP_OP_ENDPGM, 0));
-
-    let Ok(module) = try_lift_fragment(&cselect_words, user_sgprs, layout.clone(), None) else {
-        panic!("cselect between sampler heap handles must lift");
-    };
-    assert!(has_heap_sample(&module, Some(IndexUniformity::DrawUniform)));
-
-    let mut cmov_words = vec![
-        sop1(SOP1_OP_MOV_B32, 16, 11),
-        sop1(SOP1_OP_MOV_B32, 17, 0x80),
-        sopc(SOPC_OP_CMP_EQ_U32, 9, 0x80),
-    ];
-    cmov_words.extend_from_slice(&smem(0x03, 24, 8, 0x20));
-    cmov_words.extend_from_slice(&smem_soff(0x02, 0, 16, SMEM_SOFFSET_NULL, 0x10));
-    cmov_words.extend_from_slice(&smem_soff(0x02, 4, 16, SMEM_SOFFSET_NULL, 0x20));
-    cmov_words.push(sop1(SOP1_OP_CMOV_B64, 0, 4));
-    cmov_words.push(sop1(SOP1_OP_CMOV_B32, 2, 6));
-    cmov_words.push(sop1(SOP1_OP_CMOV_B32, 3, 7));
-    cmov_words.extend_from_slice(&mimg_sample(0xF, 1, 0, 0, 24, 0));
-    cmov_words.extend_from_slice(&exp_mrt(0, [0, 1, 2, 3], true));
-    cmov_words.push(sopp(SOPP_OP_ENDPGM, 0));
-
-    let Ok(cmov_mod) = try_lift_fragment(&cmov_words, user_sgprs, layout, None) else {
-        panic!("cmov between sampler heap handles must lift");
-    };
-    assert!(has_heap_sample(&cmov_mod, None));
+    for (name, sel_ops, ssamp, want_u) in [
+        (
+            "cselect",
+            [
+                sop2(SOP2_OP_CSELECT_B64, 32, 0, 4),
+                sop2(SOP2_OP_CSELECT_B32, 34, 2, 6),
+                sop2(SOP2_OP_CSELECT_B32, 35, 3, 7),
+            ],
+            32u8,
+            Some(IndexUniformity::DrawUniform),
+        ),
+        (
+            "cmov",
+            [
+                sop1(SOP1_OP_CMOV_B64, 0, 4),
+                sop1(SOP1_OP_CMOV_B32, 2, 6),
+                sop1(SOP1_OP_CMOV_B32, 3, 7),
+            ],
+            0u8,
+            None,
+        ),
+    ] {
+        let mut w = sampler_preamble(11);
+        w.push(sopc(SOPC_OP_CMP_EQ_U32, 9, 0x80));
+        w.extend_from_slice(&smem_soff(0x02, 0, 16, SMEM_SOFFSET_NULL, 0x10));
+        w.extend_from_slice(&smem_soff(0x02, 4, 16, SMEM_SOFFSET_NULL, 0x20));
+        w.extend_from_slice(&sel_ops);
+        w.extend_from_slice(&mimg_sample(0xF, 1, 0, 0, 24, ssamp));
+        w.extend_from_slice(&exp_mrt(0, [0, 1, 2, 3], true));
+        w.push(sopp(SOPP_OP_ENDPGM, 0));
+        let Ok(module) = try_lift_fragment(&w, user_sgprs, layout.clone(), None) else {
+            panic!("{name} between sampler heap handles must lift");
+        };
+        assert!(has_heap_sample(&module, want_u));
+    }
 }
 
 #[test]
 fn lifts_vgpr_spilled_sampler_heap_handle_in_fragment_and_mesh_stages() {
     let (user_sgprs, layout) = sampler_heap_user_layout();
-    let mut words = vec![
-        sop1(SOP1_OP_MOV_B32, 16, 11),
-        sop1(SOP1_OP_MOV_B32, 17, 0x80),
-    ];
-    words.extend_from_slice(&smem(0x03, 24, 8, 0x20));
+    let mut words = sampler_preamble(11);
     words.extend_from_slice(&smem_soff(0x02, 0, 16, SMEM_SOFFSET_NULL, 0x30));
-    words.extend_from_slice(&v_writelane_b32(31, 9, 0));
+    words.extend_from_slice(&v_writelane_b32(31, 9, 0x80));
     for lane in 0..4u8 {
-        words.extend_from_slice(&v_writelane_b32(31, u16::from(lane), lane + 4));
+        words.extend_from_slice(&v_writelane_b32(
+            31,
+            u16::from(lane),
+            0x84 + u16::from(lane),
+        ));
     }
-    words.push(sop1(SOP1_OP_MOV_B32, 0, 0x81));
-    words.push(sop1(SOP1_OP_MOV_B32, 1, 0x82));
-    words.push(sop2(SOP2_OP_ADD_U32, 2, 0, 1));
+    words.extend_from_slice(&[
+        sop1(SOP1_OP_MOV_B32, 0, 0x81),
+        sop1(SOP1_OP_MOV_B32, 1, 0x82),
+        sop2(SOP2_OP_ADD_U32, 2, 0, 1),
+    ]);
     for lane in 0..4u8 {
         words.extend_from_slice(&v_readlane_b32(32 + lane, 31, lane + 4));
     }
     words.extend_from_slice(&mimg_sample(0xF, 1, 0, 0, 24, 32));
     words.extend_from_slice(&exp_mrt(0, [0, 1, 2, 3], true));
     words.push(sopp(SOPP_OP_ENDPGM, 0));
-
     let Ok(module) = try_lift_fragment(&words, user_sgprs, layout, None) else {
         panic!("vgpr-spilled sampler heap handle must lift in fragment stage");
     };
     assert!(has_heap_sample(&module, None));
 
-    let mut mesh_words = vec![
-        sop1(SOP1_OP_MOV_B32, 16, 10),
-        sop1(SOP1_OP_MOV_B32, 17, 0x80),
-    ];
-    mesh_words.extend_from_slice(&smem(0x03, 24, 8, 0x20));
+    let mut mesh_words = sampler_preamble(10);
     mesh_words.extend_from_slice(&smem_soff(0x02, 0, 16, SMEM_SOFFSET_NULL, 0x10));
     for lane in 0..4u8 {
-        mesh_words.extend_from_slice(&v_writelane_b32(20, u16::from(lane), lane));
+        mesh_words.extend_from_slice(&v_writelane_b32(
+            20,
+            u16::from(lane),
+            0x80 + u16::from(lane),
+        ));
     }
     mesh_words.push(sop1(SOP1_OP_MOV_B32, 0, 0x81));
     for lane in 0..4u8 {
@@ -239,13 +278,11 @@ fn lifts_vgpr_spilled_sampler_heap_handle_in_fragment_and_mesh_stages() {
 #[test]
 fn lifts_waterfall_vgpr_sampler_handle_and_ignores_cache_and_flat_saddr_false_positives() {
     let (user_sgprs, layout) = sampler_heap_user_layout();
-    let mut waterfall = vec![
-        sop1(SOP1_OP_MOV_B32, 16, 11),
-        sop1(SOP1_OP_MOV_B32, 17, 0x80),
+    let mut waterfall = sampler_preamble(11);
+    waterfall.extend_from_slice(&[
         sopc(SOPC_OP_CMP_EQ_U32, 9, 0x80),
-    ];
-    waterfall.extend_from_slice(&smem(0x03, 24, 8, 0x20));
-    waterfall.push(sopp(SOPP_OP_CBRANCH_SCC0, 7));
+        sopp(SOPP_OP_CBRANCH_SCC0, 7),
+    ]);
     waterfall.extend_from_slice(&smem_soff(0x02, 0, 16, SMEM_SOFFSET_NULL, 0x10));
     for i in 0..4u8 {
         waterfall.push(v_mov_b32_sgpr(10 + i, i));
@@ -286,8 +323,8 @@ fn lifts_waterfall_vgpr_sampler_handle_and_ignores_cache_and_flat_saddr_false_po
     cache_and_flat.extend_from_slice(&smem_soff(0x02, 0, 16, SMEM_SOFFSET_NULL, 0x10));
     cache_and_flat.extend_from_slice(&smem_cache(0x1F));
     cache_and_flat.extend_from_slice(&smem_cache(0x20));
-    cache_and_flat.extend_from_slice(&mubuf_cache(0x71));
-    cache_and_flat.extend_from_slice(&mubuf_cache(0x72));
+    cache_and_flat.extend_from_slice(&mubuf_load(MUBUF_OP_GL0_INV, 0, 0));
+    cache_and_flat.extend_from_slice(&mubuf_load(MUBUF_OP_GL1_INV, 0, 0));
     cache_and_flat.extend_from_slice(&flat_load_dword_zero_saddr(8, 0));
     cache_and_flat.extend_from_slice(&mimg_sample(0xF, 1, 0, 0, 24, 0));
     cache_and_flat.extend_from_slice(&exp_mrt(0, [0, 1, 2, 3], true));
@@ -305,61 +342,16 @@ fn sampler_fetch_shader(tail: &[u32]) -> Vec<u32> {
         sop1(SOP1_OP_MOV_B32, 17, 0x80),
     ];
     w.extend_from_slice(&smem_soff(0x02, 0, 16, SMEM_SOFFSET_NULL, 0x10));
+    w.extend_from_slice(&smem_soff(0x02, 4, 16, SMEM_SOFFSET_NULL, 0x20));
     w.extend_from_slice(tail);
     w.push(sopp(SOPP_OP_ENDPGM, 0));
     w
 }
 
-#[test]
-fn still_rejects_arithmetic_export_mixed_select_and_modified_reads_of_sampler_handles() {
+fn assert_rejects_handle_reads(cases: &[(&str, &[u32])]) {
     let (user_sgprs, layout) = sampler_heap_user_layout();
-    let exp4 = exp_mrt(0, [4, 4, 4, 4], true);
-    let exp5 = exp_mrt(0, [5, 5, 5, 5], true);
-    let wl = v_writelane_b32(31, 0, 2);
-    let rl = v_readlane_b32(20, 31, 2);
-    let neg_mov = vop3(VOP_MOV_B32, 4, 0, 0, 0, 1);
-    let cases: [(&str, Vec<u32>); 7] = [
-        (
-            "vgpr_export",
-            sampler_fetch_shader(&[v_mov_b32_sgpr(4, 0), exp4[0], exp4[1]]),
-        ),
-        (
-            "vgpr_arith",
-            sampler_fetch_shader(&[
-                v_mov_b32_sgpr(4, 0),
-                v_add_nc_u32_imm(5, 4, 1),
-                exp5[0],
-                exp5[1],
-            ]),
-        ),
-        (
-            "spill_vgpr_arith",
-            sampler_fetch_shader(&[wl[0], wl[1], v_add_nc_u32_imm(5, 31, 1), exp5[0], exp5[1]]),
-        ),
-        (
-            "spill_reload_arith",
-            sampler_fetch_shader(&[
-                wl[0],
-                wl[1],
-                rl[0],
-                rl[1],
-                sop2(SOP2_OP_ADD_U32, 21, 20, 0x81),
-            ]),
-        ),
-        (
-            "mixed_cselect",
-            sampler_fetch_shader(&[sop2(SOP2_OP_CSELECT_B32, 20, 0, 0x80)]),
-        ),
-        (
-            "cmp_against_const",
-            sampler_fetch_shader(&[sopc(SOPC_OP_CMP_EQ_U32, 0, 0x80)]),
-        ),
-        (
-            "v_mov_with_neg_modifier",
-            sampler_fetch_shader(&[neg_mov[0], neg_mov[1]]),
-        ),
-    ];
-    for (name, words) in cases {
+    for &(name, tail) in cases {
+        let words = sampler_fetch_shader(tail);
         assert!(
             matches!(
                 try_lift_fragment(&words, user_sgprs, layout.clone(), None),
@@ -374,82 +366,131 @@ fn still_rejects_arithmetic_export_mixed_select_and_modified_reads_of_sampler_ha
 }
 
 #[test]
-fn descriptor_flow_state_meet_is_commutative_associative_and_idempotent() {
-    let empty_container = DecodedContainer {
-        stage: ShaderStage::Fragment,
-        hw_stage: ShaderStage::Fragment,
-        bytecode: Vec::new(),
-        bindings: Vec::new(),
-        register_contract: RegisterContract {
-            user_sgpr_count: 0,
-            input_vgpr_count: 0,
-            wave_size: WaveSize::Wave32,
-            workgroup_size: [1, 1, 1],
-            workgroup_id_enables: [false; 3],
-            interpolants: Vec::new(),
-            vertex_inputs: Vec::new(),
-            fragment_attr_locations: Vec::new(),
-            mesh: None,
-        },
-        user_sgpr_layout: UserSgprLayout::default(),
-        content_digest: [0; 32],
-    };
-    let base_sgprs = build_entry_state(&empty_container);
-    let samples = [
-        DescriptorFlowState::from_sgprs(base_sgprs.clone()),
-        DescriptorFlowState {
-            sgprs: base_sgprs.clone(),
-            vgprs: BTreeMap::from([(
-                4,
-                SgprOrigin::HeapFetch {
-                    heap: DescriptorHeapKind::Sampler,
-                    lane: 0,
-                },
-            )]),
-            spill_lanes: BTreeMap::from([((31, 0), SgprOrigin::Const(0))]),
-        },
-        DescriptorFlowState {
-            sgprs: base_sgprs.clone(),
-            vgprs: BTreeMap::from([(
-                4,
-                SgprOrigin::TableFetch {
-                    parameter: 0,
-                    slot: 1,
-                },
-            )]),
-            spill_lanes: BTreeMap::from([(
-                (31, 0),
-                SgprOrigin::HeapFetch {
-                    heap: DescriptorHeapKind::Sampler,
-                    lane: 0,
-                },
-            )]),
-        },
-        DescriptorFlowState {
-            sgprs: base_sgprs,
-            vgprs: BTreeMap::from([(
-                4,
-                SgprOrigin::TableFetch {
-                    parameter: 0,
-                    slot: 2,
-                },
-            )]),
-            spill_lanes: BTreeMap::from([((31, 1), SgprOrigin::Const(7))]),
-        },
-    ];
-    for a in &samples {
-        assert_eq!(meet_descriptor_flow_states(a, a), *a);
-        for b in &samples {
-            assert_eq!(
-                meet_descriptor_flow_states(a, b),
-                meet_descriptor_flow_states(b, a)
-            );
-            for c in &samples {
-                assert_eq!(
-                    meet_descriptor_flow_states(&meet_descriptor_flow_states(a, b), c),
-                    meet_descriptor_flow_states(a, &meet_descriptor_flow_states(b, c))
-                );
-            }
-        }
-    }
+fn rejects_unsafe_scalar_vgpr_spill_and_conflict_reads_of_sampler_handles() {
+    let exp4 = exp_mrt(0, [4, 4, 4, 4], true);
+    let exp5 = exp_mrt(0, [5, 5, 5, 5], true);
+    let wl = v_writelane_b32(31, 0, 0x82);
+    let dyn_wl = v_writelane_b32(31, 9, 10);
+    let whole_wl = v_writelane_b32(4, 9, 0x80);
+    let rl = v_readlane_b32(20, 31, 2);
+    let neg_mov = vop3(VOP_MOV_B32, 4, 0, 0, 0, 0, 1);
+    let mv4 = v_mov_b32_sgpr(4, 0);
+    let add54 = v_add_nc_u32_imm(5, 4, 1);
+    assert_rejects_handle_reads(&[
+        ("vgpr_export", &[mv4, exp4[0], exp4[1]]),
+        ("vgpr_arith", &[mv4, add54, exp5[0], exp5[1]]),
+        (
+            "spill_vgpr_arith",
+            &[wl[0], wl[1], v_add_nc_u32_imm(5, 31, 1), exp5[0], exp5[1]],
+        ),
+        (
+            "spill_reload_arith",
+            &[
+                wl[0],
+                wl[1],
+                rl[0],
+                rl[1],
+                sop2(SOP2_OP_ADD_U32, 21, 20, 0x81),
+            ],
+        ),
+        ("mixed_cselect", &[sop2(SOP2_OP_CSELECT_B32, 20, 0, 0x80)]),
+        ("cmp_against_const", &[sopc(SOPC_OP_CMP_EQ_U32, 0, 0x80)]),
+        ("v_mov_with_neg_modifier", &[neg_mov[0], neg_mov[1]]),
+        (
+            "branch_merged_conflict_launder",
+            &[
+                sopc(SOPC_OP_CMP_EQ_U32, 9, 0x80),
+                sopp(SOPP_OP_CBRANCH_SCC0, 1),
+                sop1(SOP1_OP_MOV_B32, 0, 9),
+                sop2(SOP2_OP_ADD_U32, 20, 0, 0x81),
+            ],
+        ),
+        (
+            "writelane_on_whole_vgpr_handle",
+            &[mv4, whole_wl[0], whole_wl[1], add54],
+        ),
+        (
+            "dynamic_lane_writelane_on_spill",
+            &[wl[0], wl[1], dyn_wl[0], dyn_wl[1]],
+        ),
+    ]);
+}
+
+#[test]
+fn rejects_exec_partial_write_width_and_lane_compare_bypasses() {
+    let sdwa_pres = v_mov_sdwa_preserve_word0(4, 1);
+    let opsel_hi = vop3(VOP3_MIN3_F16, 4, 0x101, 0x102, 0x103, 0x8, 0);
+    let d16_buf = mubuf_load(FLAT_OP_LOAD_SHORT_D16_HI, 4, 8);
+    let vintrp_hi = vintrp_p2_f16_hi(4);
+    let mix_hi = vop3p_fma_mixhi_f16(4, 1, 2, 3);
+    let compr_exp = exp_compr_mrt0(0b0100, [0, 4, 0, 0]);
+    let mimg_d16 = mimg_sample_d16(4, 0, 24, 0);
+    let tex_load = smem(0x03, 24, 8, 0x20);
+    let mv4 = v_mov_b32_sgpr(4, 0);
+    let add54 = v_add_nc_u32_imm(5, 4, 1);
+    assert_rejects_handle_reads(&[
+        (
+            "exec_masked_overwrite",
+            &[
+                mv4,
+                sop1(SOP1_OP_AND_SAVEEXEC_B32, 40, 0x6A),
+                v_mov_b32_sgpr(4, 0x80),
+                sop1(SOP1_OP_MOV_B32, 0x7E, 0xC1),
+                add54,
+            ],
+        ),
+        (
+            "sdwa_preserve_overwrite",
+            &[mv4, sdwa_pres[0], sdwa_pres[1]],
+        ),
+        ("vop3_opsel_hi_overwrite", &[mv4, opsel_hi[0], opsel_hi[1]]),
+        (
+            "d16_mubuf_partial_overwrite",
+            &[mv4, d16_buf[0], d16_buf[1]],
+        ),
+        (
+            "vintrp_f16_hi_partial_overwrite",
+            &[mv4, vintrp_hi[0], vintrp_hi[1]],
+        ),
+        (
+            "vop3p_fma_mixhi_partial_overwrite",
+            &[mv4, mix_hi[0], mix_hi[1]],
+        ),
+        (
+            "compressed_exp_pair1_read",
+            &[mv4, compr_exp[0], compr_exp[1]],
+        ),
+        (
+            "sgpr_64bit_high_half_read",
+            &[
+                sop1(SOP1_OP_MOV_B32, 2, 0x80),
+                vopc(VOPC_OP_CMP_LT_U64, 2, 0),
+            ],
+        ),
+        ("scalar_lane2_3_cmp64", &[sopc(SOPC_OP_CMP_EQ_U64, 2, 6)]),
+        ("scalar_lane2_cmp32", &[sopc(SOPC_OP_CMP_EQ_U32, 2, 6)]),
+        (
+            "vgpr_lane2_cmp32",
+            &[v_mov_b32_sgpr(12, 6), vopc(VOPC_OP_CMP_EQ_U32, 2, 12)],
+        ),
+        (
+            "vgpr_lane2_3_cmp64",
+            &[
+                v_mov_b32_sgpr(12, 6),
+                v_mov_b32_sgpr(13, 7),
+                vopc(VOPC_OP_CMP_EQ_U64, 2, 12),
+            ],
+        ),
+        (
+            "d16_mimg_does_not_clear_vdata_plus_2",
+            &[
+                tex_load[0],
+                tex_load[1],
+                v_mov_b32_sgpr(6, 0),
+                mimg_d16[0],
+                mimg_d16[1],
+                v_add_nc_u32_imm(7, 6, 1),
+            ],
+        ),
+    ]);
 }

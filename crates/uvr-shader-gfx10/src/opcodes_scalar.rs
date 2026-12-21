@@ -84,10 +84,17 @@ pub const SOP1_OP_XNOR_SAVEEXEC_B32: u8 = 0x43;
 pub const SOP1_OP_ANDN1_WREXEC_B32: u8 = 0x46;
 pub const SOP1_OP_ANDN2_WREXEC_B32: u8 = 0x47;
 
+pub const SOPC_OP_CMP_EQ_I32: u8 = 0x00;
+pub const SOPC_OP_CMP_LG_I32: u8 = 0x01;
+pub const SOPC_OP_CMP_EQ_U32: u8 = 0x06;
+pub const SOPC_OP_CMP_LG_U32: u8 = 0x07;
+pub const SOPC_OP_CMP_LE_U32: u8 = 0x0B;
 pub const SOPC_OP_BITCMP0_B32: u8 = 0x0C;
 pub const SOPC_OP_BITCMP1_B32: u8 = 0x0D;
 pub const SOPC_OP_BITCMP0_B64: u8 = 0x0E;
 pub const SOPC_OP_BITCMP1_B64: u8 = 0x0F;
+pub const SOPC_OP_CMP_EQ_U64: u8 = 0x12;
+pub const SOPC_OP_CMP_LG_U64: u8 = 0x13;
 
 pub const SOP2_OP_ADD_U32: u8 = 0x00;
 pub const SOP2_OP_SUB_U32: u8 = 0x01;

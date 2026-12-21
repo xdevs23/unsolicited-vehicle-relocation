@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 
-use uvr_shader_core::{ScalarType, WaveSize};
+use uvr_shader_core::WaveSize;
 
 use crate::cfg_scalar_liveness::{BIT_M0, BIT_SCC, BIT_VCC_HI, BIT_VCC_LO, ScalarBits};
 use crate::decoder_inst::Gfx10InstKind;
@@ -21,22 +21,18 @@ use crate::opcodes::{
     SOP2_OP_BFM_B32, SOP2_OP_CSELECT_B32, SOP2_OP_CSELECT_B64, SOP2_OP_LSHL1_ADD_U32,
     SOP2_OP_LSHL4_ADD_U32, SOP2_OP_MUL_HI_I32, SOP2_OP_MUL_HI_U32, SOP2_OP_MUL_I32,
     SOP2_OP_SUBB_U32, SOPC_OP_BITCMP0_B32, SOPC_OP_BITCMP0_B64, SOPC_OP_BITCMP1_B32,
-    SOPC_OP_BITCMP1_B64, SOPK_OP_ADDK_I32, SOPK_OP_CMOVK_I32, SOPK_OP_CMPK_EQ_I32,
+    SOPC_OP_BITCMP1_B64, SOPC_OP_CMP_EQ_I32, SOPC_OP_CMP_EQ_U64, SOPC_OP_CMP_LE_U32,
+    SOPC_OP_CMP_LG_U64, SOPK_OP_ADDK_I32, SOPK_OP_CMOVK_I32, SOPK_OP_CMPK_EQ_I32,
     SOPK_OP_CMPK_LE_U32, SOPK_OP_GETREG_B32, SOPK_OP_MOVK_I32, SOPK_OP_MULK_I32,
     SOPK_OP_SETREG_B32, SOPK_OP_SETREG_IMM32_B32, SOPK_OP_WAITCNT_VSCNT, SOPP_OP_CBRANCH_SCC0,
     SOPP_OP_CBRANCH_SCC1, SOPP_OP_CBRANCH_VCCNZ, SOPP_OP_CBRANCH_VCCZ, SOPP_OP_SENDMSG,
-    VOP_ADD_CO_CI_U32, VOP_CNDMASK_B32, VOP_CVT_F32_F64, VOP_MOVRELD_B32, VOP_MOVRELS_B32,
-    VOP_MOVRELSD_B32, VOP_READFIRSTLANE_B32, VOP_SUB_CO_CI_U32, VOP_SUBREV_CO_CI_U32, VOP2_BASE,
-    VOP3_ASHRREV_I64, VOP3_LSHLREV_B64, VOP3_LSHRREV_B64, VOP3_MAD_U64_U32, VOP3_READLANE_B32,
-    VopcKind, decode_vopc_op, is_vop3b_opcode, sop1_writes_exec, vopc_writes_exec,
+    VOP_ADD_CO_CI_U32, VOP_CNDMASK_B32, VOP_MOVRELD_B32, VOP_MOVRELS_B32, VOP_MOVRELSD_B32,
+    VOP_READFIRSTLANE_B32, VOP_SUB_CO_CI_U32, VOP_SUBREV_CO_CI_U32, VOP2_BASE, VOP3_READLANE_B32,
+    is_vop3b_opcode, sop1_writes_exec, vopc_writes_exec,
 };
 use crate::operand::{SMEM_SOFFSET_NULL, ScalarDst, SrcOperand};
+use crate::vgpr_effects::vop_src_widths;
 use crate::vop_arity::vop_src_count;
-
-const SOPC_OP_CMP_EQ_I32: u8 = 0x00;
-const SOPC_OP_CMP_LE_U32: u8 = 0x0B;
-const SOPC_OP_CMP_EQ_U64: u8 = 0x12;
-const SOPC_OP_CMP_LG_U64: u8 = 0x13;
 
 pub(crate) struct InstScalarEffects {
     pub(crate) reads: ScalarBits,
@@ -113,45 +109,6 @@ pub(crate) const fn is_known_sopc(op: u8) -> bool {
                 | SOPC_OP_BITCMP0_B64
                 | SOPC_OP_BITCMP1_B64
     )
-}
-
-const fn vop_src_widths(op: u16, lane_width: u8) -> (u8, u8, u8) {
-    if op < VOP2_BASE {
-        return match decode_vopc_op(op.to_le_bytes()[0]) {
-            Some(
-                VopcKind::Compare {
-                    scalar: ScalarType::F64 | ScalarType::I64 | ScalarType::U64,
-                    ..
-                }
-                | VopcKind::FloatOrdered {
-                    scalar: ScalarType::F64,
-                    ..
-                },
-            ) => (2, 2, 1),
-            Some(VopcKind::Class {
-                scalar: ScalarType::F64,
-                ..
-            }) => (2, 1, 1),
-            _ => (1, 1, 1),
-        };
-    }
-    let w0 = if op == VOP_CVT_F32_F64 { 2 } else { 1 };
-    let w1 = if matches!(op, VOP3_LSHLREV_B64 | VOP3_LSHRREV_B64 | VOP3_ASHRREV_I64) {
-        2
-    } else {
-        1
-    };
-    let w2 = if op == VOP3_MAD_U64_U32 {
-        2
-    } else if matches!(
-        op,
-        VOP_CNDMASK_B32 | VOP_ADD_CO_CI_U32 | VOP_SUB_CO_CI_U32 | VOP_SUBREV_CO_CI_U32
-    ) {
-        lane_width
-    } else {
-        1
-    };
-    (w0, w1, w2)
 }
 
 fn sop1_effects(op: u8, sdst: ScalarDst, src0: SrcOperand) -> InstScalarEffects {

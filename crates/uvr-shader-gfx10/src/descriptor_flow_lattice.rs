@@ -45,6 +45,16 @@ impl ConflictSources {
     pub(crate) const UNKNOWN: Self = Self(1 << 7);
     pub(crate) const ROOT_DESCRIPTOR: Self = Self(1 << 8);
     pub(crate) const SPILL_TABLE_PTR: Self = Self(1 << 9);
+    pub(crate) const TRACKED_VGPR_SOURCES: Self = Self(
+        Self::USER_OTHER.0
+            | Self::SAMPLER_HEAP_BASE.0
+            | Self::RESOURCE_HEAP_BASE.0
+            | Self::TABLE_FETCH.0
+            | Self::SAMPLER_HEAP_FETCH.0
+            | Self::RESOURCE_HEAP_FETCH.0
+            | Self::ROOT_DESCRIPTOR.0
+            | Self::SPILL_TABLE_PTR.0,
+    );
 
     #[must_use]
     pub(crate) const fn union(self, other: Self) -> Self {
@@ -54,6 +64,11 @@ impl ConflictSources {
     #[must_use]
     pub(crate) const fn contains(self, flag: Self) -> bool {
         (self.0 & flag.0) == flag.0
+    }
+
+    #[must_use]
+    pub(crate) const fn intersects(self, other: Self) -> bool {
+        (self.0 & other.0) != 0
     }
 }
 
@@ -202,16 +217,28 @@ pub(crate) fn meet_origin(a: &SgprOrigin, b: &SgprOrigin) -> SgprOrigin {
     SgprOrigin::Conflict(origin_source_flag(a).union(origin_source_flag(b)))
 }
 
+fn get_sgpr(state: &SgprFlowState, reg: u8) -> SgprOrigin {
+    state
+        .get(usize::from(reg))
+        .cloned()
+        .unwrap_or(SgprOrigin::Unknown)
+}
+
+fn split_const64(bits: u64) -> (SgprOrigin, SgprOrigin) {
+    let [b0, b1, b2, b3, b4, b5, b6, b7] = bits.to_le_bytes();
+    (
+        SgprOrigin::Const(u32::from_le_bytes([b0, b1, b2, b3])),
+        SgprOrigin::Const(u32::from_le_bytes([b4, b5, b6, b7])),
+    )
+}
+
 pub(crate) fn eval_src32(src: SrcOperand, state: &SgprFlowState) -> SgprOrigin {
     match src {
         SrcOperand::Literal(bits) => SgprOrigin::Const(bits),
         SrcOperand::InlineInt(val) => SgprOrigin::Const(u32::from_ne_bytes(val.to_ne_bytes())),
         SrcOperand::InlineFloat(kind) => SgprOrigin::Const(kind.f32_bits()),
         SrcOperand::Null => SgprOrigin::Const(0),
-        SrcOperand::Sgpr(reg) => state
-            .get(usize::from(reg))
-            .cloned()
-            .unwrap_or(SgprOrigin::Unknown),
+        SrcOperand::Sgpr(reg) => get_sgpr(state, reg),
         _ => SgprOrigin::Unknown,
     }
 }
@@ -219,32 +246,12 @@ pub(crate) fn eval_src32(src: SrcOperand, state: &SgprFlowState) -> SgprOrigin {
 pub(crate) fn eval_src64(src: SrcOperand, state: &SgprFlowState) -> (SgprOrigin, SgprOrigin) {
     match src {
         SrcOperand::InlineInt(val) => {
-            let [b0, b1, b2, b3, b4, b5, b6, b7] = i64::from(val).to_le_bytes();
-            (
-                SgprOrigin::Const(u32::from_le_bytes([b0, b1, b2, b3])),
-                SgprOrigin::Const(u32::from_le_bytes([b4, b5, b6, b7])),
-            )
+            split_const64(u64::from_ne_bytes(i64::from(val).to_ne_bytes()))
         }
-        SrcOperand::InlineFloat(kind) => {
-            let [b0, b1, b2, b3, b4, b5, b6, b7] = kind.f64_bits().to_le_bytes();
-            (
-                SgprOrigin::Const(u32::from_le_bytes([b0, b1, b2, b3])),
-                SgprOrigin::Const(u32::from_le_bytes([b4, b5, b6, b7])),
-            )
-        }
+        SrcOperand::InlineFloat(kind) => split_const64(kind.f64_bits()),
         SrcOperand::Literal(bits) => (SgprOrigin::Const(bits), SgprOrigin::Const(0)),
         SrcOperand::Null => (SgprOrigin::Const(0), SgprOrigin::Const(0)),
-        SrcOperand::Sgpr(reg) => {
-            let lo = state
-                .get(usize::from(reg))
-                .cloned()
-                .unwrap_or(SgprOrigin::Unknown);
-            let hi = state
-                .get(usize::from(reg.saturating_add(1)))
-                .cloned()
-                .unwrap_or(SgprOrigin::Unknown);
-            (lo, hi)
-        }
+        SrcOperand::Sgpr(reg) => (get_sgpr(state, reg), get_sgpr(state, reg.saturating_add(1))),
         _ => (SgprOrigin::Unknown, SgprOrigin::Unknown),
     }
 }
@@ -317,14 +324,8 @@ fn step_smem_descriptor_load(
         soffset,
         offset,
     } = load;
-    let lo = state
-        .get(usize::from(sbase))
-        .cloned()
-        .unwrap_or(SgprOrigin::Unknown);
-    let hi = state
-        .get(usize::from(sbase.saturating_add(1)))
-        .cloned()
-        .unwrap_or(SgprOrigin::Unknown);
+    let lo = get_sgpr(state, sbase);
+    let hi = get_sgpr(state, sbase.saturating_add(1));
     match (lo, hi) {
         (SgprOrigin::SpillTablePtrLo, SgprOrigin::SpillTablePtrHi)
             if soffset == SMEM_SOFFSET_NULL && !env.spilled_slots.is_empty() =>
@@ -403,6 +404,12 @@ fn step_smem_descriptor_load(
     }
 }
 
+fn set_sgpr(state: &mut SgprFlowState, reg: u8, val: SgprOrigin) {
+    if let Some(slot) = state.get_mut(usize::from(reg)) {
+        *slot = val;
+    }
+}
+
 pub(crate) fn step_flow_inst(
     kind: &Gfx10InstKind,
     env: FlowStepEnv<'_>,
@@ -417,20 +424,18 @@ pub(crate) fn step_flow_inst(
             sdst: ScalarDst::Sgpr(reg),
             simm16,
             ..
-        } => {
-            if let Some(slot) = state.get_mut(usize::from(*reg)) {
-                *slot = SgprOrigin::Const(u32::from_ne_bytes(i32::from(*simm16).to_ne_bytes()));
-            }
-        }
+        } => set_sgpr(
+            state,
+            *reg,
+            SgprOrigin::Const(u32::from_ne_bytes(i32::from(*simm16).to_ne_bytes())),
+        ),
         Gfx10InstKind::Sop1 {
             op: SOP1_OP_MOV_B32,
             sdst: ScalarDst::Sgpr(reg),
             src0,
         } => {
             let val = eval_src32(*src0, state);
-            if let Some(slot) = state.get_mut(usize::from(*reg)) {
-                *slot = val;
-            }
+            set_sgpr(state, *reg, val);
         }
         Gfx10InstKind::Sop1 {
             op: SOP1_OP_MOV_B64,
@@ -438,12 +443,8 @@ pub(crate) fn step_flow_inst(
             src0,
         } => {
             let (lo, hi) = eval_src64(*src0, state);
-            if let Some(slot) = state.get_mut(usize::from(*reg)) {
-                *slot = lo;
-            }
-            if let Some(slot) = state.get_mut(usize::from(reg.saturating_add(1))) {
-                *slot = hi;
-            }
+            set_sgpr(state, *reg, lo);
+            set_sgpr(state, reg.saturating_add(1), hi);
         }
         Gfx10InstKind::Sop2 {
             op: op @ (SOP2_OP_AND_B32 | SOP2_OP_OR_B32),
@@ -453,9 +454,7 @@ pub(crate) fn step_flow_inst(
         } => {
             let val =
                 eval_sop2_bitwise_origin(*op, eval_src32(*src0, state), eval_src32(*src1, state));
-            if let Some(slot) = state.get_mut(usize::from(*reg)) {
-                *slot = val;
-            }
+            set_sgpr(state, *reg, val);
         }
         Gfx10InstKind::Smem {
             op,
