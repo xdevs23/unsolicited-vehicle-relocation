@@ -13,6 +13,7 @@ use crate::descriptor_flow::{DescriptorFlowAnalysis, ResolvedBindings, analyze_d
 use crate::descriptor_track::{DescriptorFetchKind, find_descriptor_fetch_pcs, ranges_overlap};
 use crate::inline_sampler::InlineSamplerTracker;
 use crate::ir_dce::eliminate_dead_instructions;
+use crate::ir_lane_fold::fold_lane_mask_bits;
 use crate::lift_atomic::lift_ds_or_flat;
 use crate::lift_bindings::reconcile_bindings;
 use crate::lift_cfg::emit_cfg_terminator;
@@ -439,6 +440,7 @@ pub fn lift_module(
         mesh: container.register_contract.mesh.clone(),
         blocks,
     };
+    fold_lane_mask_bits(&mut module);
     eliminate_dead_instructions(&mut module);
     module.bindings = reconcile_bindings(&container.bindings, &module.blocks, &inline_samplers);
     Ok(module)

@@ -25,6 +25,7 @@ mod descriptor_flow_resolve;
 mod descriptor_track;
 mod inline_sampler;
 mod ir_dce;
+mod ir_lane_fold;
 mod lift;
 mod lift_atomic;
 mod lift_bindings;
