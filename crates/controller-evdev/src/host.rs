@@ -2,45 +2,55 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
 use std::io;
-use std::os::fd::{AsRawFd, OwnedFd, RawFd};
-use std::path::{Path, PathBuf};
+use std::os::fd::{AsFd, AsRawFd, OwnedFd, RawFd};
+use std::path::PathBuf;
 
-use controller_core::sys::{
-    ENOTDIR, O_CLOEXEC, O_NONBLOCK, O_RDONLY, is_device_gone_error, open_fd, read_fd, truncate_utf8,
-};
+use controller_core::sys::{is_device_gone_error, read_fd};
 use controller_core::{HostConfig, HostEvent, HostModule};
 
+use crate::ff_host::{FdHostFfIo, HostFfIo, HostFfState};
+use crate::host_probe::{
+    is_missing_path_error, parse_event_node_index, probe_evdev_node, resolve_physical_key,
+};
 use crate::protocol::{
-    AbsAxisSpec, EvdevDescriptor, EvdevEvent, encode_descriptor, encode_events, is_allowed_event,
-    is_gamepad_device,
+    EvdevDescriptor, EvdevEvent, decode_guest_msg, encode_descriptor, encode_events,
+    is_allowed_event,
 };
 use crate::uapi::{
-    ALLOWED_ABS_CODES, ALLOWED_KEY_CODES, EV_ABS, EV_KEY, EV_SYN, MAX_DEVICE_NAME_BYTES,
-    SYN_DROPPED, SYN_REPORT, decode_input_event_bytes, query_abs_bits, query_abs_state,
-    query_ev_bits, query_input_id, query_key_bits, query_key_state, query_name,
+    EV_ABS, EV_KEY, EV_SYN, INPUT_EVENT_SIZE, SYN_DROPPED, SYN_REPORT, decode_input_event_bytes,
+    query_abs_state, query_key_state,
 };
 
 pub const MODULE_ID: &str = "evdev";
 pub const MODULE_PRIORITY: u32 = 10;
-const EVDEV_READ_BATCH: usize = 24 * 64;
+const EVDEV_READ_MAX_EVENTS: usize = 64;
+const EVDEV_READ_BATCH: usize = INPUT_EVENT_SIZE * EVDEV_READ_MAX_EVENTS;
 
-struct TrackedEvdev {
-    node: String,
-    fd: OwnedFd,
-    descriptor: EvdevDescriptor,
-    pending_syn: bool,
+pub(crate) struct TrackedEvdev {
+    pub(crate) node: String,
+    pub(crate) fd: OwnedFd,
+    pub(crate) descriptor: EvdevDescriptor,
+    pub(crate) pending_syn: bool,
+    pub(crate) ff: Option<HostFfState>,
+    pub(crate) logged_payload_error: bool,
+    pub(crate) logged_ff_error: bool,
+}
+
+impl Drop for TrackedEvdev {
+    fn drop(&mut self) {
+        if let Some(ref mut ff) = self.ff {
+            let mut ff_io = FdHostFfIo(self.fd.as_fd());
+            ff.erase_all(&mut ff_io);
+        }
+    }
 }
 
 pub struct EvdevHostModule {
     input_dir: PathBuf,
     sys_root: PathBuf,
-    devices: BTreeMap<u32, TrackedEvdev>,
-    nodes: HashSet<String>,
+    pub(crate) devices: BTreeMap<u32, TrackedEvdev>,
+    pub(crate) nodes: HashSet<String>,
     logged_probe_errors: HashSet<String>,
-}
-
-fn is_missing_path_error(err: &io::Error) -> bool {
-    err.kind() == io::ErrorKind::NotFound || err.raw_os_error() == Some(ENOTDIR)
 }
 
 impl EvdevHostModule {
@@ -55,105 +65,7 @@ impl EvdevHostModule {
         }
     }
 
-    fn log_probe_error(&mut self, node: &str, path: &Path, err: &io::Error) {
-        if !is_missing_path_error(err) && self.logged_probe_errors.insert(node.to_owned()) {
-            eprintln!("evdev: unable to probe {}: {err}", path.display());
-        }
-    }
-
-    fn probe_node(&mut self, node: &str) -> Option<(OwnedFd, EvdevDescriptor)> {
-        let path = self.input_dir.join(node);
-        let fd = match open_fd(&path, O_RDONLY | O_NONBLOCK | O_CLOEXEC, 0) {
-            Ok(fd) => fd,
-            Err(err) => {
-                self.log_probe_error(node, &path, &err);
-                return None;
-            }
-        };
-        let ev_bits = match query_ev_bits(fd.as_raw_fd()) {
-            Ok(bits) => bits,
-            Err(err) => {
-                self.log_probe_error(node, &path, &err);
-                return None;
-            }
-        };
-        if !ev_bits.contains(&EV_KEY) || !ev_bits.contains(&EV_ABS) {
-            return None;
-        }
-        let key_bits = match query_key_bits(fd.as_raw_fd()) {
-            Ok(bits) => bits,
-            Err(err) => {
-                self.log_probe_error(node, &path, &err);
-                return None;
-            }
-        };
-        let abs_bits = match query_abs_bits(fd.as_raw_fd()) {
-            Ok(bits) => bits,
-            Err(err) => {
-                self.log_probe_error(node, &path, &err);
-                return None;
-            }
-        };
-        if !is_gamepad_device(&key_bits, &abs_bits) {
-            return None;
-        }
-        let input_id = match query_input_id(fd.as_raw_fd()) {
-            Ok(id) => id,
-            Err(err) => {
-                self.log_probe_error(node, &path, &err);
-                return None;
-            }
-        };
-        let name = match query_name(fd.as_raw_fd()) {
-            Ok(name) if !name.is_empty() => name,
-            Ok(_) => truncate_utf8(node, MAX_DEVICE_NAME_BYTES),
-            Err(err) => {
-                if !is_missing_path_error(&err) {
-                    eprintln!("evdev: failed to query name for {node}: {err}");
-                }
-                truncate_utf8(node, MAX_DEVICE_NAME_BYTES)
-            }
-        };
-        let key_codes: Vec<u16> = ALLOWED_KEY_CODES
-            .iter()
-            .copied()
-            .filter(|code| key_bits.contains(code))
-            .collect();
-        let mut abs_axes = Vec::new();
-        for &code in &ALLOWED_ABS_CODES {
-            if abs_bits.contains(&code) {
-                let info = match query_abs_state(fd.as_raw_fd(), code) {
-                    Ok(info) => info,
-                    Err(err) => {
-                        self.log_probe_error(node, &path, &err);
-                        return None;
-                    }
-                };
-                abs_axes.push(AbsAxisSpec {
-                    code,
-                    value: info.value,
-                    minimum: info.minimum,
-                    maximum: info.maximum,
-                    fuzz: info.fuzz,
-                    flat: info.flat,
-                    resolution: info.resolution,
-                });
-            }
-        }
-        self.logged_probe_errors.retain(|n| n != node);
-        let descriptor = EvdevDescriptor {
-            bustype: input_id.bustype,
-            vendor: input_id.vendor,
-            product: input_id.product,
-            version: input_id.version,
-            name,
-            key_codes,
-            abs_axes,
-        };
-        Some((fd, descriptor))
-    }
-
-    fn remove_tracked(&mut self, device_id: u32) {
+    pub(crate) fn remove_tracked(&mut self, device_id: u32) {
         if let Some(tracked) = self.devices.remove(&device_id) {
             let removed = self.nodes.remove(&tracked.node);
             if !removed {
@@ -161,43 +73,42 @@ impl EvdevHostModule {
             }
         }
     }
-}
 
-#[must_use]
-pub(crate) fn parse_event_node_index(name: &str) -> Option<u32> {
-    let suffix = name.strip_prefix("event")?;
-    if suffix.is_empty() || !suffix.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    suffix.parse::<u32>().ok()
-}
-
-#[must_use]
-fn resolve_physical_key(sys_root: &Path, node: &str) -> Option<String> {
-    let base = sys_root.join("class/input").join(node);
-    let parent_link = base.join("device/device");
-    match fs::canonicalize(&parent_link) {
-        Ok(path) => return Some(path.to_string_lossy().into_owned()),
-        Err(err) if !is_missing_path_error(&err) => {
-            eprintln!(
-                "evdev: failed to resolve physical key {}: {err}",
-                parent_link.display()
-            );
-        }
-        Err(_) => {}
-    }
-    let device_link = base.join("device");
-    match fs::canonicalize(&device_link) {
-        Ok(path) => Some(path.to_string_lossy().into_owned()),
-        Err(err) => {
-            if !is_missing_path_error(&err) {
-                eprintln!(
-                    "evdev: failed to resolve physical key {}: {err}",
-                    device_link.display()
-                );
+    fn list_event_nodes(&self) -> Option<Vec<(u32, String)>> {
+        let entries = match fs::read_dir(&self.input_dir) {
+            Ok(entries) => entries,
+            Err(err) => {
+                if !is_missing_path_error(&err) {
+                    eprintln!(
+                        "evdev: failed to read directory {}: {err}",
+                        self.input_dir.display()
+                    );
+                }
+                return None;
             }
-            None
+        };
+        let mut candidates: Vec<(u32, String)> = Vec::new();
+        for entry in entries {
+            match entry {
+                Ok(entry) => {
+                    if let Some(name) = entry.file_name().to_str()
+                        && let Some(index) = parse_event_node_index(name)
+                    {
+                        candidates.push((index, name.to_owned()));
+                    }
+                }
+                Err(err) => {
+                    if !is_missing_path_error(&err) {
+                        eprintln!(
+                            "evdev: failed to read entry in {}: {err}",
+                            self.input_dir.display()
+                        );
+                    }
+                }
+            }
         }
+        candidates.sort_by_key(|(idx, _)| *idx);
+        Some(candidates)
     }
 }
 
@@ -207,7 +118,7 @@ pub(crate) fn filter_raw_events(
     mut pending_syn: bool,
 ) -> (Vec<EvdevEvent>, bool, bool) {
     let mut forwarded = Vec::new();
-    for chunk in raw_bytes.as_chunks::<24>().0 {
+    for chunk in raw_bytes.as_chunks::<INPUT_EVENT_SIZE>().0 {
         let (ev_type, code, value) = decode_input_event_bytes(chunk);
         if ev_type == EV_SYN {
             if code == SYN_DROPPED {
@@ -311,6 +222,50 @@ fn build_initial_key_events(
     events
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PayloadOutcome {
+    Handled,
+    DeviceGone,
+}
+
+pub(crate) fn apply_tracked_guest_payload<I: HostFfIo>(
+    ff: Option<&mut HostFfState>,
+    logged_payload_error: &mut bool,
+    logged_ff_error: &mut bool,
+    device_id: u32,
+    payload: &[u8],
+    ff_io: &mut I,
+) -> PayloadOutcome {
+    let msg = match decode_guest_msg(payload) {
+        Ok(msg) => msg,
+        Err(err) => {
+            if !*logged_payload_error {
+                *logged_payload_error = true;
+                eprintln!("evdev: invalid guest payload for device {device_id}: {err}");
+            }
+            return PayloadOutcome::Handled;
+        }
+    };
+    *logged_payload_error = false;
+    let Some(ff) = ff else {
+        return PayloadOutcome::Handled;
+    };
+    match ff.apply_msg(ff_io, msg) {
+        Ok(()) => {
+            *logged_ff_error = false;
+            PayloadOutcome::Handled
+        }
+        Err(err) if is_device_gone_error(&err) => PayloadOutcome::DeviceGone,
+        Err(err) => {
+            if !*logged_ff_error {
+                *logged_ff_error = true;
+                eprintln!("evdev: force feedback failed for device {device_id}: {err}");
+            }
+            PayloadOutcome::Handled
+        }
+    }
+}
+
 impl HostModule for EvdevHostModule {
     fn id(&self) -> &'static str {
         MODULE_ID
@@ -342,39 +297,9 @@ impl HostModule for EvdevHostModule {
             events.push(HostEvent::DeviceRemoved { device_id: id });
         }
 
-        let entries = match fs::read_dir(&self.input_dir) {
-            Ok(entries) => entries,
-            Err(err) => {
-                if !is_missing_path_error(&err) {
-                    eprintln!(
-                        "evdev: failed to read directory {}: {err}",
-                        self.input_dir.display()
-                    );
-                }
-                return events;
-            }
+        let Some(candidates) = self.list_event_nodes() else {
+            return events;
         };
-        let mut candidates: Vec<(u32, String)> = Vec::new();
-        for entry in entries {
-            match entry {
-                Ok(entry) => {
-                    if let Some(name) = entry.file_name().to_str()
-                        && let Some(index) = parse_event_node_index(name)
-                    {
-                        candidates.push((index, name.to_owned()));
-                    }
-                }
-                Err(err) => {
-                    if !is_missing_path_error(&err) {
-                        eprintln!(
-                            "evdev: failed to read entry in {}: {err}",
-                            self.input_dir.display()
-                        );
-                    }
-                }
-            }
-        }
-        candidates.sort_by_key(|(idx, _)| *idx);
         let present: HashSet<&str> = candidates.iter().map(|(_, n)| n.as_str()).collect();
         self.logged_probe_errors
             .retain(|node| present.contains(node.as_str()));
@@ -389,7 +314,9 @@ impl HostModule for EvdevHostModule {
             {
                 continue;
             }
-            let Some((fd, descriptor)) = self.probe_node(&node) else {
+            let Some((fd, descriptor)) =
+                probe_evdev_node(&self.input_dir, &node, &mut self.logged_probe_errors)
+            else {
                 continue;
             };
             let encoded = match encode_descriptor(&descriptor) {
@@ -402,17 +329,22 @@ impl HostModule for EvdevHostModule {
             let device_id = alloc_id();
             let raw_fd = fd.as_raw_fd();
             let initial_events = build_initial_key_events(raw_fd, &node, &descriptor);
+            let ff = descriptor.ff_effects_max.map(HostFfState::new);
             self.nodes.extend(std::iter::once(node.clone()));
-            let replaced = self.devices.insert(
+            if let Some(replaced) = self.devices.insert(
                 device_id,
                 TrackedEvdev {
                     node,
                     fd,
                     descriptor,
                     pending_syn: false,
+                    ff,
+                    logged_payload_error: false,
+                    logged_ff_error: false,
                 },
-            );
-            drop(replaced);
+            ) {
+                drop(replaced);
+            }
             events.push(HostEvent::DeviceAdded {
                 device_id,
                 fd: raw_fd,
@@ -495,67 +427,27 @@ impl HostModule for EvdevHostModule {
         }
     }
 
-    fn on_guest_payload(&mut self, _device_id: u32, _payload: &[u8]) -> Vec<HostEvent> {
+    fn on_guest_payload(&mut self, device_id: u32, payload: &[u8]) -> Vec<HostEvent> {
+        let Some(tracked) = self.devices.get_mut(&device_id) else {
+            return Vec::new();
+        };
+        let mut ff_io = FdHostFfIo(tracked.fd.as_fd());
+        if apply_tracked_guest_payload(
+            tracked.ff.as_mut(),
+            &mut tracked.logged_payload_error,
+            &mut tracked.logged_ff_error,
+            device_id,
+            payload,
+            &mut ff_io,
+        ) == PayloadOutcome::DeviceGone
+        {
+            self.remove_tracked(device_id);
+            return vec![HostEvent::DeviceRemoved { device_id }];
+        }
         Vec::new()
     }
 
     fn remove_device(&mut self, device_id: u32) {
         self.remove_tracked(device_id);
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use std::fmt::Write as _;
-    use std::fs;
-    use std::os::unix::fs::symlink;
-    use std::path::PathBuf;
-
-    use controller_core::sys::fill_random;
-
-    use super::resolve_physical_key;
-
-    #[test]
-    fn evdev_resolves_canonical_sysfs_physical_key() {
-        let mut nonce = [0u8; 8];
-        assert!(fill_random(&mut nonce).is_ok());
-        let mut hex = String::with_capacity(16);
-        for b in nonce {
-            assert!(write!(hex, "{b:02x}").is_ok());
-        }
-        let root = std::env::temp_dir().join(format!("uvr-evdev-physkey-{hex}"));
-        let hid_dev = root.join("devices/pci0/usb1/0003:054C:0CE6.0001");
-        let input_dev = hid_dev.join("input/input9");
-        let input_class = root.join("class/input/event7");
-        assert!(fs::create_dir_all(&input_dev).is_ok());
-        assert!(fs::create_dir_all(&input_class).is_ok());
-        assert!(symlink(&hid_dev, input_dev.join("device")).is_ok());
-        assert!(symlink(&input_dev, input_class.join("device")).is_ok());
-
-        let key = resolve_physical_key(&root, "event7");
-        let expected: Option<PathBuf> = fs::canonicalize(&hid_dev).ok();
-        assert!(key.is_some());
-        assert_eq!(
-            key.as_deref(),
-            expected.as_ref().map(|p| p.to_string_lossy()).as_deref()
-        );
-
-        let fallback_dev = root.join("devices/virtual/input/input10");
-        let fallback_class = root.join("class/input/event8");
-        assert!(fs::create_dir_all(&fallback_dev).is_ok());
-        assert!(fs::create_dir_all(&fallback_class).is_ok());
-        assert!(symlink(&fallback_dev, fallback_class.join("device")).is_ok());
-        let fallback_key = resolve_physical_key(&root, "event8");
-        let expected_fallback: Option<PathBuf> = fs::canonicalize(&fallback_dev).ok();
-        assert_eq!(
-            fallback_key.as_deref(),
-            expected_fallback
-                .as_ref()
-                .map(|p| p.to_string_lossy())
-                .as_deref()
-        );
-
-        assert!(resolve_physical_key(&root, "event99").is_none());
-        assert!(fs::remove_dir_all(&root).is_ok());
     }
 }

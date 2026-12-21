@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 use crate::error::ProtocolError;
 
-pub const PROTOCOL_VERSION: u8 = 2;
+pub const PROTOCOL_VERSION: u8 = 3;
 pub const TOKEN_LENGTH: usize = 32;
 pub const FRAME_HEADER_BYTES: usize = 3;
 pub const HELLO_PAYLOAD_BYTES: usize = 1 + TOKEN_LENGTH;

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io;
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 
@@ -89,6 +89,7 @@ fn handle_host_frames(
     modules: &mut [Box<dyn GuestModule>],
     outbound: &mut OutboundBuffer,
     devices: &mut BTreeMap<u32, TrackedGuestDevice>,
+    backpressured: &mut HashSet<u32>,
 ) -> Result<FlushOutcome, CoreError> {
     for frame in frames {
         match frame {
@@ -99,6 +100,7 @@ fn handle_host_frames(
             } => {
                 if let Some(previous) = devices.remove(&device_id) {
                     modules[previous.module_idx].remove_device(device_id);
+                    backpressured.retain(|&id| id != device_id);
                 }
                 let Some(&module_idx) = available.get(module_id.as_str()) else {
                     eprintln!(
@@ -137,6 +139,7 @@ fn handle_host_frames(
                     eprintln!("controller-core: host payload failed for device {device_id}: {err}");
                     if let Some(removed) = devices.remove(&device_id) {
                         modules[removed.module_idx].remove_device(device_id);
+                        backpressured.retain(|&id| id != device_id);
                     }
                     if outbound.enqueue_frame(&Frame::DeviceRejected { device_id }, conn_fd)?
                         == FlushOutcome::PeerClosed
@@ -148,6 +151,7 @@ fn handle_host_frames(
             Frame::DeviceRemove { device_id } => {
                 if let Some(removed) = devices.remove(&device_id) {
                     modules[removed.module_idx].remove_device(device_id);
+                    backpressured.retain(|&id| id != device_id);
                 }
             }
             other => {
@@ -167,6 +171,7 @@ fn handle_guest_devices_ready(
     modules: &mut [Box<dyn GuestModule>],
     outbound: &mut OutboundBuffer,
     devices: &mut BTreeMap<u32, TrackedGuestDevice>,
+    backpressured: &mut HashSet<u32>,
 ) -> Result<FlushOutcome, CoreError> {
     for (offset, &(device_id, module_idx)) in polled_devices.iter().enumerate() {
         if ready_fds[offset].revents == 0 || !devices.contains_key(&device_id) {
@@ -176,8 +181,20 @@ fn handle_guest_devices_ready(
             Ok(payloads) => {
                 for payload in payloads {
                     let frame = Frame::GuestToHost { device_id, payload };
-                    if outbound.enqueue_frame(&frame, conn_fd)? == FlushOutcome::PeerClosed {
-                        return Ok(FlushOutcome::PeerClosed);
+                    match outbound.enqueue_frame(&frame, conn_fd) {
+                        Ok(FlushOutcome::PeerClosed) => return Ok(FlushOutcome::PeerClosed),
+                        Ok(FlushOutcome::Open) => {
+                            backpressured.retain(|&id| id != device_id);
+                        }
+                        Err(CoreError::OutboundBufferFull) => {
+                            if backpressured.insert(device_id) {
+                                eprintln!(
+                                    "controller-core: outbound buffer full; dropping guest notification for device {device_id}"
+                                );
+                            }
+                            break;
+                        }
+                        Err(err) => return Err(err),
                     }
                 }
             }
@@ -185,6 +202,7 @@ fn handle_guest_devices_ready(
                 eprintln!("controller-core: guest device {device_id} failed: {err}");
                 if let Some(removed) = devices.remove(&device_id) {
                     modules[removed.module_idx].remove_device(device_id);
+                    backpressured.retain(|&id| id != device_id);
                 }
                 if outbound.enqueue_frame(&Frame::DeviceRejected { device_id }, conn_fd)?
                     == FlushOutcome::PeerClosed
@@ -207,6 +225,7 @@ fn run_guest_loop(
     stop_signal: Option<&SignalWatcher>,
 ) -> Result<(), CoreError> {
     let mut recv_buf = [0u8; 4096];
+    let mut backpressured: HashSet<u32> = HashSet::new();
 
     loop {
         let mut poll_list = Vec::with_capacity(2 + devices.len());
@@ -279,6 +298,7 @@ fn run_guest_loop(
                         modules,
                         outbound,
                         devices,
+                        &mut backpressured,
                     )? == FlushOutcome::PeerClosed
                     {
                         return Ok(());
@@ -297,9 +317,97 @@ fn run_guest_loop(
             modules,
             outbound,
             devices,
+            &mut backpressured,
         )? == FlushOutcome::PeerClosed
         {
             return Ok(());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::{BTreeMap, HashSet};
+    use std::os::fd::{AsRawFd, OwnedFd, RawFd};
+    use std::os::unix::net::UnixStream;
+
+    use super::{TrackedGuestDevice, handle_guest_devices_ready};
+    use crate::error::ModuleError;
+    use crate::host_session::{FlushOutcome, OutboundBuffer};
+    use crate::module::GuestModule;
+    use crate::sys::{POLLIN, PollFd, set_nonblocking};
+
+    struct FloodGuestModule {
+        payload_size: usize,
+    }
+
+    impl GuestModule for FloodGuestModule {
+        fn id(&self) -> &'static str {
+            "flood"
+        }
+
+        fn is_available(&self) -> bool {
+            true
+        }
+
+        fn add_device(
+            &mut self,
+            _device_id: u32,
+            _descriptor: &[u8],
+        ) -> Result<Option<RawFd>, ModuleError> {
+            Ok(None)
+        }
+
+        fn on_host_payload(&mut self, _device_id: u32, _payload: &[u8]) -> Result<(), ModuleError> {
+            Ok(())
+        }
+
+        fn on_readable(&mut self, _device_id: u32) -> Result<Vec<Vec<u8>>, ModuleError> {
+            Ok(vec![vec![0xAA; self.payload_size]])
+        }
+
+        fn remove_device(&mut self, _device_id: u32) {}
+    }
+
+    #[test]
+    fn outbound_buffer_full_drops_guest_notification_without_closing_session() {
+        let Ok((left, right)) = UnixStream::pair() else {
+            panic!("socketpair failed");
+        };
+        let conn = OwnedFd::from(left);
+        let peer = OwnedFd::from(right);
+        assert!(set_nonblocking(conn.as_raw_fd(), true).is_ok());
+
+        let mut modules: Vec<Box<dyn GuestModule>> =
+            vec![Box::new(FloodGuestModule { payload_size: 128 })];
+        let mut outbound = OutboundBuffer::new(32);
+        let mut devices = BTreeMap::from([(
+            1,
+            TrackedGuestDevice {
+                module_idx: 0,
+                fd: None,
+            },
+        )]);
+        let mut backpressured = HashSet::new();
+        let ready = [PollFd {
+            fd: -1,
+            events: POLLIN,
+            revents: POLLIN,
+        }];
+        let polled = [(1u32, 0usize)];
+
+        let outcome = handle_guest_devices_ready(
+            conn.as_raw_fd(),
+            &ready,
+            &polled,
+            &mut modules,
+            &mut outbound,
+            &mut devices,
+            &mut backpressured,
+        );
+        assert!(matches!(outcome, Ok(FlushOutcome::Open)));
+        assert!(devices.contains_key(&1));
+        assert!(backpressured.contains(&1));
+        drop(peer);
     }
 }
