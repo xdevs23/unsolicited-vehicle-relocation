@@ -256,6 +256,18 @@ fn collect_vk10_feature_mask(core: &vk::PhysicalDeviceFeatures) -> SupportedFeat
             core.shader_sampled_image_array_dynamic_indexing == vk::TRUE,
             SupportedFeatureMask::SHADER_SAMPLED_IMAGE_ARRAY_DYNAMIC_INDEXING,
         ),
+        (
+            core.multi_viewport == vk::TRUE,
+            SupportedFeatureMask::MULTI_VIEWPORT,
+        ),
+        (
+            core.multi_draw_indirect == vk::TRUE,
+            SupportedFeatureMask::MULTI_DRAW_INDIRECT,
+        ),
+        (
+            core.draw_indirect_first_instance == vk::TRUE,
+            SupportedFeatureMask::DRAW_INDIRECT_FIRST_INSTANCE,
+        ),
     ];
     for (condition, flag) in entries {
         if condition {
@@ -374,6 +386,10 @@ fn collect_core_feature_mask(
             (
                 raw.vk12.sampler_mirror_clamp_to_edge == vk::TRUE,
                 SupportedFeatureMask::SAMPLER_MIRROR_CLAMP_TO_EDGE,
+            ),
+            (
+                raw.vk12.draw_indirect_count == vk::TRUE,
+                SupportedFeatureMask::DRAW_INDIRECT_COUNT,
             ),
             (
                 raw.vk11.storage_buffer16_bit_access == vk::TRUE,

@@ -6,9 +6,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
 use uvr_gfx_core::{
-    ContentDigest, DrawSequence, DrawVariantKey, GfxError, InlineSamplerBinding, PipelineErrorKind,
-    PipelineHandle, PipelineKind, PipelineResolver, PipelineStateDescriptor, ResolvedPipeline,
-    ShaderStage, StageBytecodeRef,
+    ContentDigest, DrawSequence, DrawVariantKey, GfxError, InlineSamplerBinding, PipelineHandle,
+    PipelineKind, PipelineResolver, PipelineStateDescriptor, ResolvedPipeline, ShaderStage,
+    StageBytecodeRef,
 };
 use uvr_runtime_core::{DxMetricKind, ShaderCompileActivity, ShaderCompileKind};
 
@@ -132,7 +132,10 @@ fn is_compilable_unresolved(job: &SubmittedPipelineJob) -> bool {
             .stages
             .iter()
             .any(|(stage, _, _)| *stage == ShaderStage::Compute),
-        PipelineKind::Mesh => false,
+        PipelineKind::Mesh => job
+            .stages
+            .iter()
+            .any(|(stage, _, _)| *stage == ShaderStage::Mesh),
     }
 }
 
@@ -176,7 +179,15 @@ fn resolve_single_job(
                 resolver.resolve_compute(&job.descriptor, stage_ref)
             }))
         }
-        PipelineKind::Graphics => {
+        PipelineKind::Graphics | PipelineKind::Mesh => {
+            if job.descriptor.kind == PipelineKind::Mesh
+                && !job
+                    .stages
+                    .iter()
+                    .any(|(stage, _, _)| *stage == ShaderStage::Mesh)
+            {
+                return None;
+            }
             let stage_refs: Vec<StageBytecodeRef<'_>> = job
                 .stages
                 .iter()
@@ -190,11 +201,6 @@ fn resolve_single_job(
                 resolver.resolve_graphics(&job.descriptor, &job.variant, &stage_refs)
             }))
         }
-        PipelineKind::Mesh => Some(Err(GfxError::PipelineFailed {
-            reason: PipelineErrorKind::UnsupportedShaderStage {
-                stage: ShaderStage::Mesh,
-            },
-        })),
     }
 }
 
@@ -234,7 +240,22 @@ fn execute_pipeline_job(
     } else {
         None
     };
-    resolve_single_job(inner, resolver, job, activity)
+    let outcome = resolve_single_job(inner, resolver, job, activity);
+    if let Some(Ok(ref resolved)) = outcome {
+        if !job.already_resolved {
+            inner.record_dx_metric(DxMetricKind::ShaderCompiled, 1);
+            if resolved.cache_hit || resolved.driver_cache_hit {
+                inner.record_dx_metric(DxMetricKind::ShaderCacheHit, 1);
+            }
+        }
+        if !resolved.cache_hit
+            && !resolved.driver_cache_hit
+            && let Err(err) = resolver.schedule_cache_snapshot()
+        {
+            eprintln!("uvr-hle-d3d12x: incremental pipeline cache snapshot schedule failed: {err}");
+        }
+    }
+    outcome
 }
 
 fn run_pipeline_jobs_parallel(
@@ -294,6 +315,7 @@ fn apply_resolved_outcomes(
 ) {
     let mut newly_resolved = Vec::new();
     let mut any_newly_compiled = false;
+    let mut any_scheduled_in_job = false;
     for (job_idx, maybe_result) in outcomes {
         let Some(result) = maybe_result else {
             continue;
@@ -303,11 +325,8 @@ fn apply_resolved_outcomes(
             Ok(outcome) => {
                 if !outcome.cache_hit {
                     any_newly_compiled = true;
-                }
-                if !job.already_resolved {
-                    inner.record_dx_metric(DxMetricKind::ShaderCompiled, 1);
-                    if outcome.cache_hit || outcome.driver_cache_hit {
-                        inner.record_dx_metric(DxMetricKind::ShaderCacheHit, 1);
+                    if !outcome.driver_cache_hit {
+                        any_scheduled_in_job = true;
                     }
                 }
                 let descriptor_slots = resolver.pipeline_descriptor_slot_count(outcome.handle);
@@ -386,7 +405,10 @@ fn apply_resolved_outcomes(
             }
         }
     }
-    if any_newly_compiled && let Err(err) = resolver.schedule_cache_snapshot() {
+    if any_newly_compiled
+        && !any_scheduled_in_job
+        && let Err(err) = resolver.schedule_cache_snapshot()
+    {
         eprintln!("uvr-hle-d3d12x: incremental pipeline cache snapshot schedule failed: {err}");
     }
 }

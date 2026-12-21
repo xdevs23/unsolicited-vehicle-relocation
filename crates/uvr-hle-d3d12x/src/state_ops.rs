@@ -4,11 +4,12 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use uvr_gfx_core::{
-    BarrierStage, ContentDigest, DrawVariantKey, ImageViewSpec, PipelineStateDescriptor,
-    PixelFormat, RootArgumentLayout, ScissorOp, ViewportOp,
+    BarrierStage, ContentDigest, DrawVariantKey, ImageSubresourceRange, ImageViewSpec,
+    PipelineStateDescriptor, PixelFormat, RootArgumentLayout, ScissorOp, ViewportOp,
 };
 
 use crate::error::D3D12XError;
+use crate::state::{CommandListState, ObjectMeta};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct BundleRootConstantOverlay {
@@ -99,12 +100,14 @@ pub fn apply_root_constant_overlay(
 pub struct RtvDescriptor {
     pub resource_handle: Option<u64>,
     pub format: PixelFormat,
+    pub subresource: Option<ImageSubresourceRange>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DsvDescriptor {
     pub resource_handle: Option<u64>,
     pub format: PixelFormat,
+    pub subresource: Option<ImageSubresourceRange>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -203,11 +206,14 @@ pub struct RecordedDrawState {
     pub topology_set: bool,
     pub pso_descriptor: Arc<PipelineStateDescriptor>,
     pub rtv_resources: Vec<Option<u64>>,
+    pub rtv_subresources: Vec<Option<ImageSubresourceRange>>,
     pub dsv_resource: Option<u64>,
-    pub viewport: Option<ViewportOp>,
-    pub scissor: Option<ScissorOp>,
+    pub dsv_subresource: Option<ImageSubresourceRange>,
+    pub viewports: Vec<ViewportOp>,
+    pub scissors: Vec<ScissorOp>,
     pub stencil_ref: Option<u32>,
     pub blend_factor: Option<[f32; 4]>,
+    pub depth_bounds: Option<(f32, f32)>,
     pub vertex_buffers: Vec<Option<BoundVertexBuffer>>,
     pub index_buffer: Option<BoundIndexBuffer>,
     pub root_constants: Vec<u32>,
@@ -257,6 +263,23 @@ pub enum RecordedWriteValue {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub enum RecordedIndirectTarget {
+    Graphics(Box<RecordedDrawState>),
+    Compute(Box<RecordedDispatchState>),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct RecordedIndirectState {
+    pub command_signature: u64,
+    pub max_command_count: u32,
+    pub arg_buffer_resource: u64,
+    pub arg_buffer_offset: u64,
+    pub count_buffer_resource: Option<u64>,
+    pub count_buffer_offset: u64,
+    pub target: RecordedIndirectTarget,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub enum RecordedCmdOp {
     CopyBufferRegion {
         dst_resource: u64,
@@ -282,17 +305,33 @@ pub enum RecordedCmdOp {
         dst_offset: [u32; 3],
         extent: [u32; 3],
     },
+    ResolveSubresource {
+        dst_resource: u64,
+        dst_mip_level: u32,
+        dst_array_layer: u32,
+        src_resource: u64,
+        src_mip_level: u32,
+        src_array_layer: u32,
+    },
     ClearColor {
         resource: u64,
         view_format: PixelFormat,
         color: [f32; 4],
         rects: Vec<ScissorOp>,
+        subresource: Option<ImageSubresourceRange>,
+    },
+    FillBuffer {
+        resource: u64,
+        offset: u64,
+        size: u64,
+        value: u32,
     },
     ClearDepthStencil {
         resource: u64,
         depth: Option<f32>,
         stencil: Option<u8>,
         rects: Vec<ScissorOp>,
+        subresource: Option<ImageSubresourceRange>,
     },
     Draw {
         state: Box<RecordedDrawState>,
@@ -310,6 +349,13 @@ pub enum RecordedCmdOp {
         first_instance: u32,
     },
     Dispatch(Box<RecordedDispatchState>),
+    ExecuteIndirect(Box<RecordedIndirectState>),
+    DispatchMesh {
+        state: Box<RecordedDrawState>,
+        group_x: u32,
+        group_y: u32,
+        group_z: u32,
+    },
     MemoryBarrier {
         src_stage: BarrierStage,
         dst_stage: BarrierStage,
@@ -328,4 +374,95 @@ pub struct RecordedTouch {
     pub topology_set: bool,
     pub vertex_slot_ranges_set: Vec<(usize, usize)>,
     pub index_format_set: bool,
+}
+
+impl CommandListState {
+    #[must_use]
+    pub(crate) fn new(
+        device_handle: u64,
+        list_type: u32,
+        allocator_handle: u64,
+        bound_pso: Option<Arc<PipelineStateDescriptor>>,
+        closed: bool,
+    ) -> Self {
+        let pso_set = bound_pso.is_some();
+        Self {
+            meta: ObjectMeta::default(),
+            device_handle,
+            list_type,
+            allocator_handle,
+            closed,
+            recorded_ops: Vec::new(),
+            recorded_touches: Vec::new(),
+            last_clear_depth: None,
+            last_depth_bounds: None,
+            bound_pso,
+            pso_set,
+            primitive_topology: None,
+            vertex_strides: Vec::new(),
+            vertex_slot_ranges_set: Vec::new(),
+            index_format: None,
+            bound_rtv_formats: Vec::new(),
+            bound_rtv_resources: Vec::new(),
+            bound_rtv_subresources: Vec::new(),
+            bound_dsv_format: PixelFormat::Unknown,
+            bound_dsv_resource: None,
+            bound_dsv_subresource: None,
+            viewports: Vec::new(),
+            scissors: Vec::new(),
+            stencil_ref: None,
+            blend_factor: None,
+            bound_vertex_buffers: Vec::new(),
+            bound_index_buffer: None,
+            graphics_root_constants: Vec::new(),
+            compute_root_constants: Vec::new(),
+            graphics_root_constant_overlay: BundleRootConstantOverlay::default(),
+            compute_root_constant_overlay: BundleRootConstantOverlay::default(),
+            graphics_root_views: Vec::new(),
+            compute_root_views: Vec::new(),
+            graphics_root_tables: Vec::new(),
+            compute_root_tables: Vec::new(),
+            bound_graphics_root_sig: None,
+            bound_compute_root_sig: None,
+            bound_descriptor_heaps: Vec::new(),
+            upload_arena: None,
+        }
+    }
+
+    pub(crate) fn clear_dynamic_state(
+        &mut self,
+        bound_pso: Option<Arc<PipelineStateDescriptor>>,
+        pso_set: bool,
+    ) {
+        self.bound_pso = bound_pso;
+        self.pso_set = pso_set;
+        self.primitive_topology = None;
+        self.vertex_strides.clear();
+        self.vertex_slot_ranges_set.clear();
+        self.index_format = None;
+        self.bound_rtv_formats.clear();
+        self.bound_rtv_resources.clear();
+        self.bound_rtv_subresources.clear();
+        self.bound_dsv_format = PixelFormat::Unknown;
+        self.bound_dsv_resource = None;
+        self.bound_dsv_subresource = None;
+        self.viewports.clear();
+        self.scissors.clear();
+        self.stencil_ref = None;
+        self.blend_factor = None;
+        self.last_depth_bounds = None;
+        self.bound_vertex_buffers.clear();
+        self.bound_index_buffer = None;
+        self.graphics_root_constants.clear();
+        self.compute_root_constants.clear();
+        self.graphics_root_constant_overlay.clear();
+        self.compute_root_constant_overlay.clear();
+        self.graphics_root_views.clear();
+        self.compute_root_views.clear();
+        self.graphics_root_tables.clear();
+        self.compute_root_tables.clear();
+        self.bound_graphics_root_sig = None;
+        self.bound_compute_root_sig = None;
+        self.bound_descriptor_heaps.clear();
+    }
 }

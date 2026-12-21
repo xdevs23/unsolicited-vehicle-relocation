@@ -14,6 +14,7 @@ use crate::resource_materialize::mark_resource_attachment_usage;
 use crate::state::{D3D12XInner, ObjectTables, RecordedCmdOp};
 
 const D3D12_MAX_ROOT_SIGNATURE_DWORDS: u32 = 64;
+const D3D12_MAX_VIEWPORTS_AND_SCISSORS: u32 = 16;
 
 pub(crate) enum ClearRectTarget {
     Full,
@@ -31,6 +32,36 @@ impl ClearRectTarget {
     }
 }
 
+fn read_validated_array<T: Copy>(count: u32, ptr: u64) -> Result<Vec<T>, D3D12XError> {
+    if count == 0 {
+        return Ok(Vec::new());
+    }
+    if ptr == 0 {
+        return Err(D3D12XError::InvalidArgument);
+    }
+    let stride = size_of::<T>();
+    let byte_len = usize::try_from(count)
+        .ok()
+        .and_then(|c| c.checked_mul(stride))
+        .ok_or(D3D12XError::InvalidArgument)?;
+    let base_raw = validate_range(ptr, byte_len).map_err(|_| D3D12XError::InvalidArgument)?;
+    let base_addr = u64::try_from(base_raw).map_err(|_| D3D12XError::InvalidArgument)?;
+    let stride_u64 = u64::try_from(stride).map_err(|_| D3D12XError::InvalidArgument)?;
+    let mut items = Vec::new();
+    for idx in 0..count {
+        let addr = u64::from(idx)
+            .checked_mul(stride_u64)
+            .and_then(|off| base_addr.checked_add(off))
+            .ok_or(D3D12XError::InvalidArgument)?;
+        // SAFETY: Caller passed a pointer to at least `count` readable `T` entries; total byte range was validated above.
+        let item =
+            unsafe { read_unaligned::<T>(addr) }.map_err(|_| D3D12XError::InvalidArgument)?;
+        items.try_reserve(1).map_err(|_| D3D12XError::OutOfMemory)?;
+        items.push(item);
+    }
+    Ok(items)
+}
+
 pub(crate) fn read_clear_rects(
     num_rects: u32,
     rects_ptr: u64,
@@ -38,26 +69,9 @@ pub(crate) fn read_clear_rects(
     if num_rects == 0 {
         return Ok(ClearRectTarget::Full);
     }
-    if rects_ptr == 0 {
-        return Err(D3D12XError::InvalidArgument);
-    }
-    let stride = size_of::<D3D12Rect>();
-    let byte_len = usize::try_from(num_rects)
-        .ok()
-        .and_then(|count| count.checked_mul(stride))
-        .ok_or(D3D12XError::InvalidArgument)?;
-    let base_raw = validate_range(rects_ptr, byte_len).map_err(|_| D3D12XError::InvalidArgument)?;
-    let base_addr = u64::try_from(base_raw).map_err(|_| D3D12XError::InvalidArgument)?;
-    let stride_u64 = u64::try_from(stride).map_err(|_| D3D12XError::InvalidArgument)?;
+    let raw_rects = read_validated_array::<D3D12Rect>(num_rects, rects_ptr)?;
     let mut rects = Vec::new();
-    for idx in 0..num_rects {
-        let entry_addr = u64::from(idx)
-            .checked_mul(stride_u64)
-            .and_then(|off| base_addr.checked_add(off))
-            .ok_or(D3D12XError::InvalidArgument)?;
-        // SAFETY: Caller passed `pRects` pointing to `num_rects` readable `D3D12_RECT` entries; total range was validated above.
-        let rect = unsafe { read_unaligned::<D3D12Rect>(entry_addr) }
-            .map_err(|_| D3D12XError::InvalidArgument)?;
+    for rect in raw_rects {
         if rect.right > rect.left && rect.bottom > rect.top {
             rects.try_reserve(1).map_err(|_| D3D12XError::OutOfMemory)?;
             rects.push(ScissorOp {
@@ -81,16 +95,16 @@ pub(crate) fn cmd_rs_set_viewports(
     args: &[u64],
 ) -> ComCallOutcome {
     let num = arg_u32_at(args, 0).unwrap_or(0);
+    if num > D3D12_MAX_VIEWPORTS_AND_SCISSORS {
+        return com_ok(HRESULT_E_INVALIDARG);
+    }
     let ptr = args.get(1).copied().unwrap_or(0);
-    let viewport = if num > 0 {
-        if ptr == 0 {
-            return com_ok(HRESULT_E_INVALIDARG);
-        }
-        // SAFETY: Caller passed `pViewports` as `const D3D12_VIEWPORT *` with `num` entries.
-        let Ok(vp) = (unsafe { read_unaligned::<D3D12Viewport>(ptr) }) else {
-            return com_ok(HRESULT_E_INVALIDARG);
-        };
-        Some(ViewportOp {
+    let Ok(raw_viewports) = read_validated_array::<D3D12Viewport>(num, ptr) else {
+        return com_ok(HRESULT_E_INVALIDARG);
+    };
+    let viewports = raw_viewports
+        .into_iter()
+        .map(|vp| ViewportOp {
             x: vp.top_left_x,
             y: vp.top_left_y,
             width: vp.width,
@@ -98,10 +112,7 @@ pub(crate) fn cmd_rs_set_viewports(
             min_depth: vp.min_depth,
             max_depth: vp.max_depth,
         })
-    } else {
-        None
-    };
-
+        .collect();
     let mut tables = match inner.lock_tables() {
         Ok(guard) => guard,
         Err(err) => return com_err(&err),
@@ -110,7 +121,7 @@ pub(crate) fn cmd_rs_set_viewports(
         Ok(c) => c,
         Err(outcome) => return outcome,
     };
-    cmd.viewport = viewport;
+    cmd.viewports = viewports;
     com_ok(HRESULT_S_OK)
 }
 
@@ -120,27 +131,22 @@ pub(crate) fn cmd_rs_set_scissor_rects(
     args: &[u64],
 ) -> ComCallOutcome {
     let num = arg_u32_at(args, 0).unwrap_or(0);
+    if num > D3D12_MAX_VIEWPORTS_AND_SCISSORS {
+        return com_ok(HRESULT_E_INVALIDARG);
+    }
     let ptr = args.get(1).copied().unwrap_or(0);
-    let scissor = if num > 0 {
-        if ptr == 0 {
-            return com_ok(HRESULT_E_INVALIDARG);
-        }
-        // SAFETY: Caller passed `pRects` as `const D3D12_RECT *` with `num` entries.
-        let Ok(rect) = (unsafe { read_unaligned::<D3D12Rect>(ptr) }) else {
-            return com_ok(HRESULT_E_INVALIDARG);
-        };
-        let width = u32::try_from(rect.right.saturating_sub(rect.left).max(0)).unwrap_or(0);
-        let height = u32::try_from(rect.bottom.saturating_sub(rect.top).max(0)).unwrap_or(0);
-        Some(ScissorOp {
+    let Ok(raw_rects) = read_validated_array::<D3D12Rect>(num, ptr) else {
+        return com_ok(HRESULT_E_INVALIDARG);
+    };
+    let scissors = raw_rects
+        .into_iter()
+        .map(|rect| ScissorOp {
             x: rect.left,
             y: rect.top,
-            width,
-            height,
+            width: u32::try_from(rect.right.saturating_sub(rect.left).max(0)).unwrap_or(0),
+            height: u32::try_from(rect.bottom.saturating_sub(rect.top).max(0)).unwrap_or(0),
         })
-    } else {
-        None
-    };
-
+        .collect();
     let mut tables = match inner.lock_tables() {
         Ok(guard) => guard,
         Err(err) => return com_err(&err),
@@ -149,7 +155,7 @@ pub(crate) fn cmd_rs_set_scissor_rects(
         Ok(c) => c,
         Err(outcome) => return outcome,
     };
-    cmd.scissor = scissor;
+    cmd.scissors = scissors;
     com_ok(HRESULT_S_OK)
 }
 
@@ -467,8 +473,11 @@ pub(crate) fn cmd_clear_render_target_view(
         .devices
         .get(&device_handle)
         .and_then(|dev| dev.rtv_views.get(&rtv_cpu_handle))
-        .and_then(|view| view.resource_handle.map(|res| (res, view.format)));
-    if let Some((res_h, _)) = rtv_target {
+        .and_then(|view| {
+            view.resource_handle
+                .map(|res| (res, view.format, view.subresource))
+        });
+    if let Some((res_h, _, _)) = rtv_target {
         mark_resource_attachment_usage(&mut tables, res_h, false);
     }
     let cmd = match require_open_cmd(tables.command_lists.get_mut(&handle), handle) {
@@ -478,12 +487,13 @@ pub(crate) fn cmd_clear_render_target_view(
     let Some(rects) = target.into_rects() else {
         return com_ok(HRESULT_S_OK);
     };
-    if let Some((resource, view_format)) = rtv_target {
+    if let Some((resource, view_format, subresource)) = rtv_target {
         cmd.recorded_ops.push(RecordedCmdOp::ClearColor {
             resource,
             view_format,
             color,
             rects,
+            subresource,
         });
     }
     inner.record_dx_metric(DxMetricKind::Clear, 1);

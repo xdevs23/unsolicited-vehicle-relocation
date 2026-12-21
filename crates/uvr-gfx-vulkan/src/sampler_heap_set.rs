@@ -95,9 +95,12 @@ fn create_raw_sampler_heap_entry(
         })
     })?;
 
-    let stage_flags = map_stage_mask(sampler_heap_stage_mask(
+    let mut stage_flags = map_stage_mask(sampler_heap_stage_mask(
         caps.features.contains(GpuFeatureFlags::MESH_SHADERS),
     ));
+    if !caps.features.contains(GpuFeatureFlags::TASK_SHADERS) {
+        stage_flags &= !vk::ShaderStageFlags::TASK_EXT;
+    }
     let binding = vk::DescriptorSetLayoutBinding::default()
         .binding(SAMPLER_HEAP_BINDING)
         .descriptor_type(vk::DescriptorType::SAMPLER)

@@ -12,7 +12,7 @@ use crate::global_va_table::collect_raw_uma_global_va_candidates;
 use crate::rectlist::expand_rectlist_vertices;
 use crate::state::{
     BoundIndexBuffer, BufferSource, CbvSrvUavDescriptor, D3D12XInner, ObjectTables, RecordedCmdOp,
-    RootBindingView, RootViewSource,
+    RecordedDrawState, RecordedIndirectTarget, RootBindingView, RootViewSource,
 };
 use crate::uma_image_sync::{
     ImageDigestCommit, PendingImageUpload, UmaImageCandidate, pack_uma_image_candidates,
@@ -121,6 +121,41 @@ fn collect_table_raw_uma_slices(
     });
 }
 
+fn collect_draw_raw_uma_slices(
+    tables: &ObjectTables,
+    state: &RecordedDrawState,
+    live_guest_mem: bool,
+    desc_cache: &mut DescriptorTableCache,
+    slices: &mut BTreeSet<(u64, u64)>,
+    root_view_vas: &mut BTreeSet<u64>,
+) {
+    for vb in state.vertex_buffers.iter().flatten() {
+        if let BufferSource::RawUma { gpu_va, size } = vb.source
+            && gpu_va != 0
+            && size > 0
+        {
+            slices.extend([(gpu_va, size)]);
+        }
+    }
+    if let Some(BoundIndexBuffer {
+        source: BufferSource::RawUma { gpu_va, size },
+        ..
+    }) = state.index_buffer
+        && gpu_va != 0
+        && size > 0
+    {
+        slices.extend([(gpu_va, size)]);
+    }
+    collect_table_raw_uma_slices(
+        tables,
+        state.root_bindings(),
+        live_guest_mem,
+        desc_cache,
+        slices,
+        root_view_vas,
+    );
+}
+
 fn collect_raw_uma_slices(
     tables: &ObjectTables,
     recorded_ops: &[RecordedCmdOp],
@@ -131,27 +166,12 @@ fn collect_raw_uma_slices(
     let mut root_view_vas = BTreeSet::new();
     for op in recorded_ops {
         match op {
-            RecordedCmdOp::Draw { state, .. } | RecordedCmdOp::DrawIndexed { state, .. } => {
-                for vb in state.vertex_buffers.iter().flatten() {
-                    if let BufferSource::RawUma { gpu_va, size } = vb.source
-                        && gpu_va != 0
-                        && size > 0
-                    {
-                        slices.extend([(gpu_va, size)]);
-                    }
-                }
-                if let Some(BoundIndexBuffer {
-                    source: BufferSource::RawUma { gpu_va, size },
-                    ..
-                }) = state.index_buffer
-                    && gpu_va != 0
-                    && size > 0
-                {
-                    slices.extend([(gpu_va, size)]);
-                }
-                collect_table_raw_uma_slices(
+            RecordedCmdOp::Draw { state, .. }
+            | RecordedCmdOp::DrawIndexed { state, .. }
+            | RecordedCmdOp::DispatchMesh { state, .. } => {
+                collect_draw_raw_uma_slices(
                     tables,
-                    state.root_bindings(),
+                    state,
                     live_guest_mem,
                     desc_cache,
                     &mut slices,
@@ -168,12 +188,36 @@ fn collect_raw_uma_slices(
                     &mut root_view_vas,
                 );
             }
+            RecordedCmdOp::ExecuteIndirect(indirect) => match &indirect.target {
+                RecordedIndirectTarget::Graphics(state) => {
+                    collect_draw_raw_uma_slices(
+                        tables,
+                        state,
+                        live_guest_mem,
+                        desc_cache,
+                        &mut slices,
+                        &mut root_view_vas,
+                    );
+                }
+                RecordedIndirectTarget::Compute(state) => {
+                    collect_table_raw_uma_slices(
+                        tables,
+                        state.root_bindings(),
+                        live_guest_mem,
+                        desc_cache,
+                        &mut slices,
+                        &mut root_view_vas,
+                    );
+                }
+            },
             RecordedCmdOp::CopyBufferRegion { .. }
             | RecordedCmdOp::CopyResource { .. }
             | RecordedCmdOp::CopyBufferToImage(_)
             | RecordedCmdOp::CopyImageToBuffer(_)
             | RecordedCmdOp::CopyImage { .. }
+            | RecordedCmdOp::ResolveSubresource { .. }
             | RecordedCmdOp::ClearColor { .. }
+            | RecordedCmdOp::FillBuffer { .. }
             | RecordedCmdOp::ClearDepthStencil { .. }
             | RecordedCmdOp::MemoryBarrier { .. }
             | RecordedCmdOp::WriteValue { .. } => {}

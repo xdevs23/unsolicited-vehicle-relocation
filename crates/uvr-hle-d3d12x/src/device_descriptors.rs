@@ -3,12 +3,13 @@
 use std::collections::HashMap;
 
 use uvr_bridge_abi::ComInterfaceId;
-use uvr_guest_mem::{read_com_proxy_handle, read_u32, read_unaligned};
+use uvr_guest_mem::{read_com_proxy_handle, read_unaligned};
 use uvr_runtime_core::ComCallOutcome;
 
 use crate::abi::{
     D3D12_RESOURCE_DIMENSION_BUFFER, D3D12ConsoleSamplerDesc, D3D12ConstantBufferViewDesc,
-    D3D12SamplerDesc,
+    D3D12DsvDescRaw, D3D12RtvDescRaw, D3D12SamplerDesc, decode_dsv_subresource,
+    decode_rtv_subresource,
 };
 use crate::descriptor_mem::{write_guest_descriptor, write_guest_sampler_descriptor};
 use crate::error::{HRESULT_E_INVALIDARG, HRESULT_S_OK};
@@ -41,8 +42,23 @@ pub fn handle_create_rtv_or_dsv(
     if dest_cpu_handle == 0 {
         return com_ok(HRESULT_S_OK);
     }
-    // SAFETY: Caller passed optional `pDesc` whose first `u32` field is `DXGI_FORMAT Format`.
-    let desc_format = unsafe { read_u32(desc_ptr) }.unwrap_or(0);
+    let (desc_format, subresource) = if desc_ptr == 0 {
+        (0, None)
+    } else if is_dsv {
+        // SAFETY: Caller passed `pDesc` as `const D3D12_DEPTH_STENCIL_VIEW_DESC *`.
+        unsafe { read_unaligned::<D3D12DsvDescRaw>(desc_ptr) }
+            .ok()
+            .map_or((0, None), |desc| {
+                (desc.format, decode_dsv_subresource(&desc))
+            })
+    } else {
+        // SAFETY: Caller passed `pDesc` as `const D3D12_RENDER_TARGET_VIEW_DESC *`.
+        unsafe { read_unaligned::<D3D12RtvDescRaw>(desc_ptr) }
+            .ok()
+            .map_or((0, None), |desc| {
+                (desc.format, decode_rtv_subresource(&desc))
+            })
+    };
     // SAFETY: Caller passed optional `pResource` as an `ID3D12Resource *` COM proxy.
     let res_handle = unsafe { read_com_proxy_handle(res_ptr, ComInterfaceId::D3D12Resource) }.ok();
 
@@ -69,6 +85,7 @@ pub fn handle_create_rtv_or_dsv(
                 Some(DsvDescriptor {
                     resource_handle: res_handle,
                     format,
+                    subresource,
                 }),
             );
         } else {
@@ -78,6 +95,7 @@ pub fn handle_create_rtv_or_dsv(
                 Some(RtvDescriptor {
                     resource_handle: res_handle,
                     format,
+                    subresource,
                 }),
             );
         }

@@ -14,10 +14,10 @@ use uvr_gfx_core::{
 
 use crate::pipeline_layout::validate_pipeline_layout_limits;
 use crate::pipeline_state::{
-    FRAGMENT_OUTPUT_DYNAMIC_STATES, FRAGMENT_SHADER_DYNAMIC_STATES, MONOLITHIC_DYNAMIC_STATES,
-    PRE_RASTER_DYNAMIC_STATES, build_color_blend_attachments, build_depth_stencil_state,
-    build_multisample_state, build_rasterization_state, build_vertex_input_data,
-    validate_shader_stage_subgroup,
+    FRAGMENT_OUTPUT_DYNAMIC_STATES, FRAGMENT_SHADER_DYNAMIC_STATES, PRE_RASTER_DYNAMIC_STATES,
+    build_color_blend_attachments, build_depth_stencil_state, build_multisample_state,
+    build_rasterization_state, build_vertex_input_data, fragment_shader_dynamic_states,
+    monolithic_dynamic_states, validate_shader_stage_subgroup,
 };
 
 fn test_caps(features: GpuFeatureFlags) -> GpuCapabilities {
@@ -79,6 +79,7 @@ fn test_caps(features: GpuFeatureFlags) -> GpuCapabilities {
             max_push_constants_size: 128,
             max_descriptor_set_update_after_bind_samplers: 2048,
             max_per_stage_descriptor_update_after_bind_samplers: 2048,
+            max_viewports: 16,
         },
         queue_families: Vec::new(),
         memory_heaps: Vec::new(),
@@ -136,13 +137,36 @@ fn multisample_builder_and_dynamic_state_lists_match_gpl_contract() {
         FRAGMENT_OUTPUT_DYNAMIC_STATES,
         [vk::DynamicState::BLEND_CONSTANTS]
     );
+    let no_db = test_caps(GpuFeatureFlags::empty());
+    let with_db = test_caps(GpuFeatureFlags::DEPTH_BOUNDS);
     assert_eq!(
-        MONOLITHIC_DYNAMIC_STATES,
-        [
+        fragment_shader_dynamic_states(&no_db),
+        &FRAGMENT_SHADER_DYNAMIC_STATES
+    );
+    assert_eq!(
+        fragment_shader_dynamic_states(&with_db),
+        &[
+            vk::DynamicState::STENCIL_REFERENCE,
+            vk::DynamicState::DEPTH_BOUNDS
+        ]
+    );
+    assert_eq!(
+        monolithic_dynamic_states(&no_db, false),
+        vec![
             vk::DynamicState::VIEWPORT,
             vk::DynamicState::SCISSOR,
             vk::DynamicState::STENCIL_REFERENCE,
-            vk::DynamicState::BLEND_CONSTANTS,
+            vk::DynamicState::BLEND_CONSTANTS
+        ]
+    );
+    assert_eq!(
+        monolithic_dynamic_states(&with_db, true),
+        vec![
+            vk::DynamicState::VIEWPORT_WITH_COUNT,
+            vk::DynamicState::SCISSOR_WITH_COUNT,
+            vk::DynamicState::STENCIL_REFERENCE,
+            vk::DynamicState::DEPTH_BOUNDS,
+            vk::DynamicState::BLEND_CONSTANTS
         ]
     );
 }

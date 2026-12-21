@@ -11,7 +11,7 @@ use crate::abi::{
 };
 use crate::descriptor_mem::{SamplerSlotState, read_heap_slot_sampler};
 use crate::error::D3D12XError;
-use crate::state::{ObjectTables, RecordedCmdOp};
+use crate::state::{ObjectTables, RecordedCmdOp, RecordedIndirectTarget};
 
 fn collect_sampler_heap_handles(
     tables: &ObjectTables,
@@ -24,31 +24,42 @@ fn collect_sampler_heap_handles(
     let mut seen = HashSet::new();
     let mut ordered = Vec::new();
     for op in recorded_ops {
-        let candidate = match op {
-            RecordedCmdOp::Draw { state, .. } | RecordedCmdOp::DrawIndexed { state, .. } => {
-                state.bound_sampler_heap.and_then(|heap_h| {
-                    let pipeline = dev
-                        .resolved_pipelines
-                        .get(&(state.pipeline_digest, state.variant.clone()))?;
-                    dev.pipeline_uses_sampler_heap
-                        .get(pipeline)
-                        .copied()
-                        .unwrap_or(false)
-                        .then_some(heap_h)
-                })
-            }
-            RecordedCmdOp::Dispatch(state) => state.bound_sampler_heap.and_then(|heap_h| {
-                let pipeline = dev
-                    .resolved_pipelines
-                    .get(&(state.pipeline_digest, state.variant.clone()))?;
-                dev.pipeline_uses_sampler_heap
-                    .get(pipeline)
-                    .copied()
-                    .unwrap_or(false)
-                    .then_some(heap_h)
-            }),
+        let info = match op {
+            RecordedCmdOp::Draw { state, .. }
+            | RecordedCmdOp::DrawIndexed { state, .. }
+            | RecordedCmdOp::DispatchMesh { state, .. } => Some((
+                state.bound_sampler_heap,
+                state.pipeline_digest,
+                &state.variant,
+            )),
+            RecordedCmdOp::Dispatch(state) => Some((
+                state.bound_sampler_heap,
+                state.pipeline_digest,
+                &state.variant,
+            )),
+            RecordedCmdOp::ExecuteIndirect(indirect) => match &indirect.target {
+                RecordedIndirectTarget::Graphics(state) => Some((
+                    state.bound_sampler_heap,
+                    state.pipeline_digest,
+                    &state.variant,
+                )),
+                RecordedIndirectTarget::Compute(state) => Some((
+                    state.bound_sampler_heap,
+                    state.pipeline_digest,
+                    &state.variant,
+                )),
+            },
             _ => None,
         };
+        let candidate = info.and_then(|(bound_heap, digest, variant)| {
+            let heap_h = bound_heap?;
+            let pipeline = dev.resolved_pipelines.get(&(digest, variant.clone()))?;
+            dev.pipeline_uses_sampler_heap
+                .get(pipeline)
+                .copied()
+                .unwrap_or(false)
+                .then_some(heap_h)
+        });
         if let Some(heap_h) = candidate
             && seen.insert(heap_h)
         {

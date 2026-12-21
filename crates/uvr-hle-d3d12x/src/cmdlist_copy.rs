@@ -5,6 +5,7 @@ use uvr_guest_mem::{arg_u32_at, read_com_proxy_handle, read_unaligned};
 use uvr_runtime_core::{ComCallOutcome, DxMetricKind};
 
 use crate::abi::{
+    D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_RESOURCE_DIMENSION_BUFFER,
     D3D12_RESOURCE_DIMENSION_TEXTURE3D, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
     D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, D3D12Box, D3D12ResourceDesc,
     D3D12SubresourceFootprint, D3D12TextureCopyLocationRaw, effective_mip_levels, format_block_dim,
@@ -13,6 +14,7 @@ use crate::abi::{
 use crate::cmdlist_com::require_open_cmd;
 use crate::error::{D3D12XError, HRESULT_E_INVALIDARG, HRESULT_S_OK};
 use crate::object_com::{com_err, com_ok};
+use crate::pso_enums::decode_dxgi_format;
 use crate::resource_subresource::mip_dimensions;
 use crate::state::{D3D12XInner, RecordedBufferImageCopy, RecordedCmdOp};
 
@@ -336,5 +338,98 @@ pub(crate) fn cmd_copy_texture_region(
     drop(tables);
     inner.record_dx_metric(DxMetricKind::CopyTexture, 1);
     inner.record_dx_trace("CopyTextureRegion", handle, dst_res, src_res, 0);
+    com_ok(HRESULT_S_OK)
+}
+
+pub(crate) fn cmd_resolve_subresource(
+    inner: &D3D12XInner,
+    handle: u64,
+    args: &[u64],
+) -> ComCallOutcome {
+    let Some(dst_ptr) = args.first().copied() else {
+        return com_ok(HRESULT_E_INVALIDARG);
+    };
+    let Some(dst_subresource) = arg_u32_at(args, 1) else {
+        return com_ok(HRESULT_E_INVALIDARG);
+    };
+    let Some(src_ptr) = args.get(2).copied() else {
+        return com_ok(HRESULT_E_INVALIDARG);
+    };
+    let Some(src_subresource) = arg_u32_at(args, 3) else {
+        return com_ok(HRESULT_E_INVALIDARG);
+    };
+    let Some(raw_format) = arg_u32_at(args, 4) else {
+        return com_ok(HRESULT_E_INVALIDARG);
+    };
+    let resolve_format = decode_dxgi_format(raw_format);
+    if resolve_format == uvr_gfx_core::PixelFormat::Unknown || resolve_format.is_depth_stencil() {
+        return com_ok(HRESULT_E_INVALIDARG);
+    }
+
+    // SAFETY: Caller passed `pDstResource` as an `ID3D12Resource *` COM proxy.
+    let Ok(dst_resource) =
+        (unsafe { read_com_proxy_handle(dst_ptr, ComInterfaceId::D3D12Resource) })
+    else {
+        return com_ok(HRESULT_E_INVALIDARG);
+    };
+    // SAFETY: Caller passed `pSrcResource` as an `ID3D12Resource *` COM proxy.
+    let Ok(src_resource) =
+        (unsafe { read_com_proxy_handle(src_ptr, ComInterfaceId::D3D12Resource) })
+    else {
+        return com_ok(HRESULT_E_INVALIDARG);
+    };
+
+    let mut tables = match inner.lock_tables() {
+        Ok(guard) => guard,
+        Err(err) => return com_err(&err),
+    };
+    let Some(dst_desc) = tables.resources.get(&dst_resource).map(|r| r.desc) else {
+        return com_ok(HRESULT_E_INVALIDARG);
+    };
+    let Some(src_desc) = tables.resources.get(&src_resource).map(|r| r.desc) else {
+        return com_ok(HRESULT_E_INVALIDARG);
+    };
+    if dst_desc.dimension == D3D12_RESOURCE_DIMENSION_BUFFER
+        || src_desc.dimension == D3D12_RESOURCE_DIMENSION_BUFFER
+        || dst_desc.sample_desc.count > 1
+        || decode_dxgi_format(dst_desc.format).is_depth_stencil()
+        || decode_dxgi_format(src_desc.format).is_depth_stencil()
+    {
+        return com_ok(HRESULT_E_INVALIDARG);
+    }
+    let (dst_mip_level, dst_array_layer) =
+        match decode_subresource(Some(&dst_desc), dst_subresource) {
+            Ok(decoded) => decoded,
+            Err(err) => return com_err(&err),
+        };
+    let (src_mip_level, src_array_layer) =
+        match decode_subresource(Some(&src_desc), src_subresource) {
+            Ok(decoded) => decoded,
+            Err(err) => return com_err(&err),
+        };
+    let Some((dst_w, dst_h, _)) = mip_dimensions(&dst_desc, dst_mip_level) else {
+        return com_ok(HRESULT_E_INVALIDARG);
+    };
+    let Some((src_w, src_h, _)) = mip_dimensions(&src_desc, src_mip_level) else {
+        return com_ok(HRESULT_E_INVALIDARG);
+    };
+    if (dst_w, dst_h) != (src_w, src_h) {
+        return com_ok(HRESULT_E_INVALIDARG);
+    }
+    let cmd = match require_open_cmd(tables.command_lists.get_mut(&handle), handle) {
+        Ok(c) => c,
+        Err(outcome) => return outcome,
+    };
+    if cmd.list_type != D3D12_COMMAND_LIST_TYPE_DIRECT {
+        return com_ok(HRESULT_E_INVALIDARG);
+    }
+    cmd.recorded_ops.push(RecordedCmdOp::ResolveSubresource {
+        dst_resource,
+        dst_mip_level,
+        dst_array_layer,
+        src_resource,
+        src_mip_level,
+        src_array_layer,
+    });
     com_ok(HRESULT_S_OK)
 }

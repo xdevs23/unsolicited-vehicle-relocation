@@ -30,6 +30,9 @@ pub(crate) mod render_present_tests;
 mod rootsig_tests;
 #[path = "tests_uma_device.rs"]
 pub(crate) mod uma_device_tests;
+#[forbid(unsafe_code)]
+#[path = "tests_viewports.rs"]
+mod viewport_tests;
 
 use std::sync::{Arc, Mutex};
 

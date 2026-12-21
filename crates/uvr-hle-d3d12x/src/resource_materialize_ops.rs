@@ -8,7 +8,7 @@ use crate::resource_image_upgrade::resource_needs_image_upgrade;
 use crate::resource_materialize::{ensure_resource_backing_gpu, mark_resource_attachment_usage};
 use crate::state::{
     BoundIndexBuffer, BufferSource, CbvSrvUavDescriptor, D3D12XInner, ObjectTables, RecordedCmdOp,
-    RootBindingView, RootViewSource,
+    RecordedDrawState, RecordedIndirectTarget, RootBindingView, RootViewSource,
 };
 
 fn collect_root_binding_resources(
@@ -58,6 +58,69 @@ fn push_unmaterialized_global_va_buffers(
     }
 }
 
+fn collect_draw_state_resources(
+    tables: &mut ObjectTables,
+    state: &RecordedDrawState,
+    live_guest_mem: bool,
+    desc_cache: &mut DescriptorTableCache,
+    handles: &mut Vec<u64>,
+) {
+    for &res_h in state.rtv_resources.iter().flatten() {
+        mark_resource_attachment_usage(tables, res_h, false);
+        handles.push(res_h);
+    }
+    if let Some(dsv_h) = state.dsv_resource {
+        mark_resource_attachment_usage(tables, dsv_h, true);
+        handles.push(dsv_h);
+    }
+    for vb in state.vertex_buffers.iter().flatten() {
+        if let BufferSource::Resource { handle, .. } = vb.source {
+            handles.push(handle);
+        }
+    }
+    if let Some(BoundIndexBuffer {
+        source: BufferSource::Resource { handle, .. },
+        ..
+    }) = state.index_buffer
+    {
+        handles.push(handle);
+    }
+    collect_root_binding_resources(
+        tables,
+        state.root_bindings(),
+        live_guest_mem,
+        desc_cache,
+        handles,
+    );
+}
+
+fn collect_indirect_resources(
+    tables: &mut ObjectTables,
+    indirect: &crate::state::RecordedIndirectState,
+    live_guest_mem: bool,
+    desc_cache: &mut DescriptorTableCache,
+    handles: &mut Vec<u64>,
+) {
+    handles.push(indirect.arg_buffer_resource);
+    if let Some(count_res) = indirect.count_buffer_resource {
+        handles.push(count_res);
+    }
+    match &indirect.target {
+        RecordedIndirectTarget::Graphics(state) => {
+            collect_draw_state_resources(tables, state, live_guest_mem, desc_cache, handles);
+        }
+        RecordedIndirectTarget::Compute(state) => {
+            collect_root_binding_resources(
+                tables,
+                state.root_bindings(),
+                live_guest_mem,
+                desc_cache,
+                handles,
+            );
+        }
+    }
+}
+
 fn collect_unmaterialized_ops_resources(
     tables: &mut ObjectTables,
     dev_handle: u64,
@@ -76,6 +139,11 @@ fn collect_unmaterialized_ops_resources(
             | RecordedCmdOp::CopyResource {
                 dst_resource,
                 src_resource,
+            }
+            | RecordedCmdOp::ResolveSubresource {
+                dst_resource,
+                src_resource,
+                ..
             } => {
                 handles.push(*src_resource);
                 handles.push(*dst_resource);
@@ -96,34 +164,19 @@ fn collect_unmaterialized_ops_resources(
                 mark_resource_attachment_usage(tables, *resource, false);
                 handles.push(*resource);
             }
+            RecordedCmdOp::FillBuffer { resource, .. } => {
+                handles.push(*resource);
+            }
             RecordedCmdOp::ClearDepthStencil { resource, .. } => {
                 mark_resource_attachment_usage(tables, *resource, true);
                 handles.push(*resource);
             }
-            RecordedCmdOp::Draw { state, .. } | RecordedCmdOp::DrawIndexed { state, .. } => {
-                for &res_h in state.rtv_resources.iter().flatten() {
-                    mark_resource_attachment_usage(tables, res_h, false);
-                    handles.push(res_h);
-                }
-                if let Some(dsv_h) = state.dsv_resource {
-                    mark_resource_attachment_usage(tables, dsv_h, true);
-                    handles.push(dsv_h);
-                }
-                for vb in state.vertex_buffers.iter().flatten() {
-                    if let BufferSource::Resource { handle, .. } = vb.source {
-                        handles.push(handle);
-                    }
-                }
-                if let Some(BoundIndexBuffer {
-                    source: BufferSource::Resource { handle, .. },
-                    ..
-                }) = state.index_buffer
-                {
-                    handles.push(handle);
-                }
-                collect_root_binding_resources(
+            RecordedCmdOp::Draw { state, .. }
+            | RecordedCmdOp::DrawIndexed { state, .. }
+            | RecordedCmdOp::DispatchMesh { state, .. } => {
+                collect_draw_state_resources(
                     tables,
-                    state.root_bindings(),
+                    state,
                     live_guest_mem,
                     &mut desc_cache,
                     &mut handles,
@@ -133,6 +186,15 @@ fn collect_unmaterialized_ops_resources(
                 collect_root_binding_resources(
                     tables,
                     state.root_bindings(),
+                    live_guest_mem,
+                    &mut desc_cache,
+                    &mut handles,
+                );
+            }
+            RecordedCmdOp::ExecuteIndirect(indirect) => {
+                collect_indirect_resources(
+                    tables,
+                    indirect,
                     live_guest_mem,
                     &mut desc_cache,
                     &mut handles,

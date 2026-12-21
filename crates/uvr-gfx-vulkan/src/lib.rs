@@ -7,12 +7,14 @@ mod command_barrier;
 mod command_clear;
 mod command_descriptor_bind;
 mod command_descriptors;
+mod command_indirect;
 mod command_pool;
 mod command_record;
 mod command_render;
 mod command_transfer;
 #[forbid(unsafe_code)]
 mod command_transfer_validate;
+mod command_viewport;
 mod descriptor_arena;
 mod device;
 mod device_create;
@@ -71,6 +73,8 @@ mod sync_tracker;
 mod sync_uring;
 mod sync_waiter;
 mod tlsf;
+#[cfg(test)]
+mod viewport_tests;
 mod wayland_events;
 #[cfg(test)]
 mod wayland_events_tests;

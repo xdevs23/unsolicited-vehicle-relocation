@@ -164,6 +164,41 @@ impl PixelFormat {
     }
 
     #[must_use]
+    pub const fn is_uint(self) -> bool {
+        matches!(
+            self,
+            Self::Rgba32Uint
+                | Self::Rgb32Uint
+                | Self::Rgba16Uint
+                | Self::Rg32Uint
+                | Self::Rgb10A2Uint
+                | Self::Rgba8Uint
+                | Self::Rg16Uint
+                | Self::R32Uint
+                | Self::Rg8Uint
+                | Self::R16Uint
+                | Self::R8Uint
+        )
+    }
+
+    #[must_use]
+    pub const fn is_sint(self) -> bool {
+        matches!(
+            self,
+            Self::Rgba32Sint
+                | Self::Rgb32Sint
+                | Self::Rgba16Sint
+                | Self::Rg32Sint
+                | Self::Rgba8Sint
+                | Self::Rg16Sint
+                | Self::R32Sint
+                | Self::Rg8Sint
+                | Self::R16Sint
+                | Self::R8Sint
+        )
+    }
+
+    #[must_use]
     pub const fn is_depth_stencil(self) -> bool {
         matches!(
             self,

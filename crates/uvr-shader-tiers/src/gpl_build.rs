@@ -7,7 +7,7 @@ use uvr_gfx_core::{
     CompiledShaderStage, ContentDigest, DescriptorBindingKind, DescriptorBindingShape,
     DrawVariantKey, GLOBAL_VA_TABLE_BINDING, GLOBAL_VA_TABLE_DESCRIPTOR_SET, GfxError,
     GpuFeatureFlags, GraphicsDevice, InlineSamplerBinding, PipelineErrorKind, PipelineHandle,
-    PipelineKind, PipelineLayoutDesc, PipelineLayoutHandle, PipelineStateDescriptor, PipelineTier,
+    PipelineLayoutDesc, PipelineLayoutHandle, PipelineStateDescriptor, PipelineTier,
     RootArgumentLayout, ShaderStage, StageBytecodeRef, decode_resource_binding,
 };
 use uvr_shader_core::{
@@ -17,7 +17,7 @@ use uvr_shader_core::{
 use crate::cache::{ResolverCache, Tier2BuildTemplate};
 use crate::compile::{
     CompiledStageEntry, LiftedStageEntry, build_pipeline_layout_desc, emit_stage, lift_stage,
-    resolve_vertex_inputs,
+    resolve_vertex_inputs, validate_graphics_stages,
 };
 use crate::gpl_link::{GplLinkRequest, link_gpl_graphics};
 use crate::inline_samplers::assign_pipeline_inline_samplers;
@@ -136,47 +136,6 @@ pub struct PipelineBuilder<'a> {
     pub gpl_active: bool,
     pub capture_tier2_template: bool,
     pub cache: &'a Mutex<ResolverCache>,
-}
-
-fn validate_graphics_stages(
-    desc: &PipelineStateDescriptor,
-    stages: &[StageBytecodeRef<'_>],
-) -> Result<bool, GfxError> {
-    if desc.kind == PipelineKind::Mesh {
-        return Err(GfxError::PipelineFailed {
-            reason: PipelineErrorKind::UnsupportedShaderStage {
-                stage: ShaderStage::Mesh,
-            },
-        });
-    }
-    if desc.kind != PipelineKind::Graphics {
-        return Err(GfxError::PipelineFailed {
-            reason: PipelineErrorKind::UnsupportedShaderStage {
-                stage: ShaderStage::Compute,
-            },
-        });
-    }
-    for &(req_stage, req_digest) in &desc.stage_digests {
-        if !stages
-            .iter()
-            .any(|s| s.stage == req_stage && s.digest == req_digest)
-        {
-            return Err(GfxError::PipelineFailed {
-                reason: PipelineErrorKind::MissingRequiredStage { stage: req_stage },
-            });
-        }
-    }
-    if !stages.iter().any(|s| s.stage == ShaderStage::Vertex) {
-        return Err(GfxError::PipelineFailed {
-            reason: PipelineErrorKind::MissingRequiredStage {
-                stage: ShaderStage::Vertex,
-            },
-        });
-    }
-    let only_vs_fs = stages
-        .iter()
-        .all(|s| matches!(s.stage, ShaderStage::Vertex | ShaderStage::Fragment));
-    Ok(only_vs_fs)
 }
 
 type CompiledStageList = Vec<(ShaderStage, ContentDigest, CompiledStageEntry)>;
@@ -325,7 +284,8 @@ impl PipelineBuilder<'_> {
         variant: &DrawVariantKey,
         stages: &[StageBytecodeRef<'_>],
     ) -> Result<BuiltPipeline, GfxError> {
-        let only_vs_fs = validate_graphics_stages(desc, stages)?;
+        let only_vs_fs =
+            validate_graphics_stages(desc, stages, self.device.capabilities().features)?;
         let (compiled_entries, inline_samplers) =
             self.compile_pipeline_stages(stages, desc.root_argument_layout.as_ref())?;
 

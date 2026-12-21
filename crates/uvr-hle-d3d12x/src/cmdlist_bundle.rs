@@ -15,7 +15,7 @@ use crate::error::{D3D12XError, HRESULT_E_INVALIDARG, HRESULT_S_OK};
 use crate::object_com::{com_err, com_ok};
 use crate::state::{
     BoundRootView, BundleRootConstantOverlay, CommandListState, D3D12XInner, ObjectTables,
-    RecordedCmdOp, RecordedDispatchState, RecordedDrawState, RecordedTouch,
+    RecordedCmdOp, RecordedDispatchState, RecordedDrawState, RecordedIndirectTarget, RecordedTouch,
     apply_root_constant_overlay,
 };
 
@@ -38,6 +38,7 @@ struct BundleSnapshot {
     index_format: Option<PixelFormat>,
     stencil_ref: Option<u32>,
     blend_factor: Option<[f32; 4]>,
+    depth_bounds: Option<(f32, f32)>,
     graphics: BundleRootBindPointSnapshot,
     compute: BundleRootBindPointSnapshot,
 }
@@ -200,31 +201,39 @@ fn inherit_caller_state_into_draw(
     if state.rtv_resources.is_empty() && !cmd.bound_rtv_resources.is_empty() {
         state.rtv_resources.clone_from(&cmd.bound_rtv_resources);
         state
+            .rtv_subresources
+            .clone_from(&cmd.bound_rtv_subresources);
+        state
             .variant
             .bound_rtv_formats
             .clone_from(&cmd.bound_rtv_formats);
     }
     if state.dsv_resource.is_none() && cmd.bound_dsv_resource.is_some() {
         state.dsv_resource = cmd.bound_dsv_resource;
+        state.dsv_subresource = cmd.bound_dsv_subresource;
         state.variant.bound_dsv_format = cmd.bound_dsv_format;
     }
-    if !state.topology_set
+    if state.pso_descriptor.kind == PipelineKind::Graphics
+        && !state.topology_set
         && let Some(topo) = cmd.primitive_topology
     {
         state.variant.primitive_topology = topo;
         state.topology_set = true;
     }
-    if state.viewport.is_none() {
-        state.viewport = cmd.viewport;
+    if state.viewports.is_empty() && !cmd.viewports.is_empty() {
+        state.viewports.clone_from(&cmd.viewports);
     }
-    if state.scissor.is_none() {
-        state.scissor = cmd.scissor;
+    if state.scissors.is_empty() && !cmd.scissors.is_empty() {
+        state.scissors.clone_from(&cmd.scissors);
     }
     if state.stencil_ref.is_none() {
         state.stencil_ref = cmd.stencil_ref;
     }
     if state.blend_factor.is_none() {
         state.blend_factor = cmd.blend_factor;
+    }
+    if state.depth_bounds.is_none() {
+        state.depth_bounds = cmd.last_depth_bounds;
     }
     if state.bound_sampler_heap.is_none() {
         state.bound_sampler_heap = caller_sampler_heap;
@@ -276,6 +285,45 @@ fn inherit_caller_state_into_dispatch(
     )
 }
 
+fn inherit_bundle_op_state(
+    op: &mut RecordedCmdOp,
+    cmd: &CommandListState,
+    caller_sampler_heap: Option<u64>,
+    caller_gfx_layout: Option<&RootArgumentLayout>,
+    caller_comp_layout: Option<&RootArgumentLayout>,
+) -> Result<(), D3D12XError> {
+    match op {
+        RecordedCmdOp::Draw { state, .. }
+        | RecordedCmdOp::DrawIndexed { state, .. }
+        | RecordedCmdOp::DispatchMesh { state, .. } => {
+            inherit_caller_state_into_draw(state, cmd, caller_sampler_heap, caller_gfx_layout)?;
+        }
+        RecordedCmdOp::Dispatch(state) => {
+            inherit_caller_state_into_dispatch(
+                state,
+                cmd,
+                caller_sampler_heap,
+                caller_comp_layout,
+            )?;
+        }
+        RecordedCmdOp::ExecuteIndirect(indirect) => match &mut indirect.target {
+            RecordedIndirectTarget::Graphics(state) => {
+                inherit_caller_state_into_draw(state, cmd, caller_sampler_heap, caller_gfx_layout)?;
+            }
+            RecordedIndirectTarget::Compute(state) => {
+                inherit_caller_state_into_dispatch(
+                    state,
+                    cmd,
+                    caller_sampler_heap,
+                    caller_comp_layout,
+                )?;
+            }
+        },
+        _ => {}
+    }
+    Ok(())
+}
+
 fn apply_bundle_final_state(
     cmd: &mut CommandListState,
     caller_sampler_heap: Option<u64>,
@@ -284,20 +332,13 @@ fn apply_bundle_final_state(
     snap: BundleSnapshot,
 ) -> Result<(), D3D12XError> {
     for mut op in snap.ops {
-        match &mut op {
-            RecordedCmdOp::Draw { state, .. } | RecordedCmdOp::DrawIndexed { state, .. } => {
-                inherit_caller_state_into_draw(state, cmd, caller_sampler_heap, caller_gfx_layout)?;
-            }
-            RecordedCmdOp::Dispatch(state) => {
-                inherit_caller_state_into_dispatch(
-                    state,
-                    cmd,
-                    caller_sampler_heap,
-                    caller_comp_layout,
-                )?;
-            }
-            _ => {}
-        }
+        inherit_bundle_op_state(
+            &mut op,
+            cmd,
+            caller_sampler_heap,
+            caller_gfx_layout,
+            caller_comp_layout,
+        )?;
         cmd.recorded_ops.push(op);
     }
     for mut touch in snap.touches {
@@ -319,6 +360,9 @@ fn apply_bundle_final_state(
     }
     if let Some(blend_factor) = snap.blend_factor {
         cmd.blend_factor = Some(blend_factor);
+    }
+    if let Some(depth_bounds) = snap.depth_bounds {
+        cmd.last_depth_bounds = Some(depth_bounds);
     }
     let mut gfx_target = RootBindPointRefs {
         signature: &mut cmd.bound_graphics_root_sig,
@@ -400,6 +444,7 @@ pub(crate) fn cmd_execute_bundle(inner: &D3D12XInner, handle: u64, args: &[u64])
         index_format: bundle.index_format,
         stencil_ref: bundle.stencil_ref,
         blend_factor: bundle.blend_factor,
+        depth_bounds: bundle.last_depth_bounds,
         graphics: BundleRootBindPointSnapshot {
             signature: bundle.bound_graphics_root_sig,
             constants: bundle.graphics_root_constants.clone(),

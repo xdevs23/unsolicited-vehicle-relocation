@@ -19,15 +19,18 @@ use crate::abi::{
     D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER,
     D3D12ResourceBarrierRaw,
 };
+#[path = "cmdlist_clear_uav.rs"]
+mod clear_uav;
+
 use crate::cmdlist_bind::{
     cmd_bind_root_view_va, cmd_clear_depth_stencil_view, cmd_om_set_depth_bounds,
     cmd_om_set_render_targets, cmd_set_descriptor_heaps, cmd_set_pipeline_state,
     cmd_set_root_descriptor_table, cmd_set_root_signature,
 };
 use crate::cmdlist_bundle::cmd_execute_bundle;
-use crate::cmdlist_copy::cmd_copy_texture_region;
+use crate::cmdlist_copy::{cmd_copy_texture_region, cmd_resolve_subresource};
 use crate::cmdlist_draw::{
-    DrawTouchMode, cmd_ia_set_index_buffer, cmd_ia_set_primitive_topology,
+    DrawTouchMode, cmd_execute_indirect, cmd_ia_set_index_buffer, cmd_ia_set_primitive_topology,
     cmd_ia_set_vertex_buffers, cmd_record_draw_touch,
 };
 use crate::cmdlist_render::{
@@ -145,6 +148,7 @@ pub fn invoke_command_list(
         15 => cmd_copy_buffer_region(inner, handle, args),
         16 | 85 => cmd_copy_texture_region(inner, handle, args),
         17 | 86 => cmd_copy_resource(inner, handle, args),
+        19 => cmd_resolve_subresource(inner, handle, args),
         20 => cmd_ia_set_primitive_topology(inner, handle, args),
         21 => cmd_rs_set_viewports(inner, handle, args),
         22 => cmd_rs_set_scissor_rects(inner, handle, args),
@@ -168,7 +172,9 @@ pub fn invoke_command_list(
         50 => cmd_om_set_render_targets(inner, handle, args),
         51 => cmd_clear_depth_stencil_view(inner, handle, args),
         52 => cmd_clear_render_target_view(inner, handle, args),
-        63 => cmd_record_draw_touch(inner, handle, DrawTouchMode::Indirect, args),
+        53 => clear_uav::cmd_clear_unordered_access_view_uint(inner, handle, args),
+        54 => clear_uav::cmd_clear_unordered_access_view_float(inner, handle, args),
+        61 => cmd_execute_indirect(inner, handle, args),
         66 | 70 => cmd_om_set_depth_bounds(inner, handle, args),
         71 => cmd_write_value_32(inner, handle, args),
         72 => cmd_write_value_64(inner, handle, args),
@@ -176,7 +182,7 @@ pub fn invoke_command_list(
         80 => cmd_dispatch_x(inner, handle, args),
         83 => cmd_record_draw_touch(inner, handle, DrawTouchMode::Mesh, args),
         101 => com_ok(HRESULT_S_OK),
-        18..=19 | 28..=31 | 49 | 53..=62 | 64..=65 | 67..=69 | 75..=79 | 81..=82 | 126 | 142 => {
+        18 | 28..=31 | 49 | 55..=60 | 62..=65 | 67..=69 | 75..=79 | 81..=82 | 126 | 142 => {
             com_ok(HRESULT_S_OK)
         }
         _ => log_trap_slot(inner, "ID3D12GraphicsCommandList", slot, args),

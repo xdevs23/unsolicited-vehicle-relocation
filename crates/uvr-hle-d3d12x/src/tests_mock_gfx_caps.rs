@@ -80,16 +80,21 @@ pub(super) fn mock_caps_with_bda(enable_bda: bool) -> GpuCapabilities {
             max_push_constants_size: 256,
             max_descriptor_set_update_after_bind_samplers: 2048,
             max_per_stage_descriptor_update_after_bind_samplers: 2048,
+            max_viewports: 16,
         },
         features: if enable_bda {
             GpuFeatureFlags::TIMELINE_SEMAPHORE
                 | GpuFeatureFlags::MESH_SHADERS
                 | GpuFeatureFlags::SAMPLER_HEAP_INDEXING
                 | GpuFeatureFlags::BUFFER_DEVICE_ADDRESS
+                | GpuFeatureFlags::MULTI_DRAW_INDIRECT
+                | GpuFeatureFlags::DRAW_INDIRECT_COUNT
         } else {
             GpuFeatureFlags::TIMELINE_SEMAPHORE
                 | GpuFeatureFlags::MESH_SHADERS
                 | GpuFeatureFlags::SAMPLER_HEAP_INDEXING
+                | GpuFeatureFlags::MULTI_DRAW_INDIRECT
+                | GpuFeatureFlags::DRAW_INDIRECT_COUNT
         },
         queue_families: Vec::new(),
         memory_heaps: Vec::new(),

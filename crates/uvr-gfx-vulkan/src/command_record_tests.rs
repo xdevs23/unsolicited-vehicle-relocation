@@ -3,8 +3,9 @@
 use ash::vk;
 use uvr_gfx_core::{GfxOperation, ViewportOp};
 
-use crate::command_record::{reject_if_transfer_only, to_vk_viewport};
+use crate::command_record::{reject_if_transfer_only, sanitize_depth_bounds};
 use crate::command_render::prepare_push_constant_payload;
+use crate::command_viewport::to_vk_viewport;
 use crate::error::VulkanError;
 
 #[test]
@@ -60,4 +61,25 @@ fn viewport_flips_y_with_negative_height() {
     assert_eq!(vp.height.to_bits(), (-1080.0f32).to_bits());
     assert_eq!(vp.min_depth.to_bits(), 0.0f32.to_bits());
     assert_eq!(vp.max_depth.to_bits(), 1.0f32.to_bits());
+}
+
+#[test]
+fn sanitize_depth_bounds_clamps_independently_and_maps_nan_to_zero() {
+    let assert_bits = |input: (f32, f32), expected: (f32, f32)| {
+        let (min_bound, max_bound) = sanitize_depth_bounds(input.0, input.1);
+        assert_eq!(
+            (min_bound.to_bits(), max_bound.to_bits()),
+            (expected.0.to_bits(), expected.1.to_bits())
+        );
+    };
+    assert_bits((0.25, 0.75), (0.25, 0.75));
+    assert_bits((f32::NAN, 0.75), (0.0, 0.75));
+    assert_bits((0.25, f32::NAN), (0.25, 0.0));
+    assert_bits((f32::NAN, f32::NAN), (0.0, 0.0));
+    assert_bits((-1.0, 2.0), (0.0, 1.0));
+    assert_bits((0.8, 0.2), (0.8, 0.2));
+    assert_bits((1.5, -0.5), (1.0, 0.0));
+    assert_bits((-0.0, -0.0), (0.0, 0.0));
+    assert_bits((f32::NEG_INFINITY, f32::INFINITY), (0.0, 1.0));
+    assert_bits((f32::INFINITY, f32::NEG_INFINITY), (1.0, 0.0));
 }

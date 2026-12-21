@@ -197,6 +197,17 @@ struct PerSetBindings {
     has_variable: bool,
 }
 
+pub(crate) fn push_constant_stage_flags(features: GpuFeatureFlags) -> vk::ShaderStageFlags {
+    let mut flags = vk::ShaderStageFlags::ALL_GRAPHICS | vk::ShaderStageFlags::COMPUTE;
+    if features.contains(GpuFeatureFlags::MESH_SHADERS) {
+        flags |= vk::ShaderStageFlags::MESH_EXT;
+    }
+    if features.contains(GpuFeatureFlags::TASK_SHADERS) {
+        flags |= vk::ShaderStageFlags::TASK_EXT;
+    }
+    flags
+}
+
 pub fn create_raw_pipeline_layout(
     device: &ash::Device,
     caps: &GpuCapabilities,
@@ -274,7 +285,7 @@ pub fn create_raw_pipeline_layout(
     let push_ranges = if desc.push_constant_bytes > 0 {
         vec![
             vk::PushConstantRange::default()
-                .stage_flags(vk::ShaderStageFlags::ALL_GRAPHICS | vk::ShaderStageFlags::COMPUTE)
+                .stage_flags(push_constant_stage_flags(caps.features))
                 .offset(0)
                 .size(desc.push_constant_bytes),
         ]

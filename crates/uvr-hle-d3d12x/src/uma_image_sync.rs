@@ -14,7 +14,8 @@ use crate::abi::{
 use crate::descriptor_table_cache::DescriptorTableCache;
 use crate::error::D3D12XError;
 use crate::state::{
-    CbvSrvUavDescriptor, ObjectTables, RecordedCmdOp, RootBindingView, RootViewSource,
+    CbvSrvUavDescriptor, ObjectTables, RecordedCmdOp, RecordedIndirectTarget, RootBindingView,
+    RootViewSource,
 };
 use crate::uma_image_pack::required_image_source_bytes;
 pub(crate) use crate::uma_image_pack::{
@@ -104,15 +105,20 @@ fn collect_source_image_handles(
     let mut handles = Vec::new();
     for op in recorded_ops {
         let bindings = match op {
-            RecordedCmdOp::Draw { state, .. } | RecordedCmdOp::DrawIndexed { state, .. } => {
-                Some(state.root_bindings())
-            }
+            RecordedCmdOp::Draw { state, .. }
+            | RecordedCmdOp::DrawIndexed { state, .. }
+            | RecordedCmdOp::DispatchMesh { state, .. } => Some(state.root_bindings()),
             RecordedCmdOp::Dispatch(state) => Some(state.root_bindings()),
+            RecordedCmdOp::ExecuteIndirect(indirect) => match &indirect.target {
+                RecordedIndirectTarget::Graphics(state) => Some(state.root_bindings()),
+                RecordedIndirectTarget::Compute(state) => Some(state.root_bindings()),
+            },
             RecordedCmdOp::CopyImage { src_image, .. } => {
                 handles.push(*src_image);
                 None
             }
-            RecordedCmdOp::CopyResource { src_resource, .. } => {
+            RecordedCmdOp::CopyResource { src_resource, .. }
+            | RecordedCmdOp::ResolveSubresource { src_resource, .. } => {
                 if tables
                     .resources
                     .get(src_resource)
@@ -129,6 +135,7 @@ fn collect_source_image_handles(
             RecordedCmdOp::CopyBufferRegion { .. }
             | RecordedCmdOp::CopyBufferToImage(_)
             | RecordedCmdOp::ClearColor { .. }
+            | RecordedCmdOp::FillBuffer { .. }
             | RecordedCmdOp::ClearDepthStencil { .. }
             | RecordedCmdOp::MemoryBarrier { .. }
             | RecordedCmdOp::WriteValue { .. } => None,

@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: MIT
 
 use ash::vk;
-use uvr_gfx_core::{BufferCopyOp, BufferImageCopyOp, BufferUsageFlags, GfxError, ImageCopyOp};
+use uvr_gfx_core::{
+    BufferCopyOp, BufferImageCopyOp, BufferUsageFlags, FillBufferOp, GfxError, ImageCopyOp,
+    ImageHandle, ResolveImageOp,
+};
 
 use crate::command_record::RecordState;
 use crate::command_transfer_validate::{
@@ -212,6 +215,210 @@ pub fn record_image_copy(rec: &mut RecordState<'_>, copy: ImageCopyOp) -> Result
         );
     }
     Ok(())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ResolveAction {
+    Resolve,
+    Copy,
+}
+
+fn classify_resolve_samples(
+    dst_handle: ImageHandle,
+    src_samples: vk::SampleCountFlags,
+    dst_samples: vk::SampleCountFlags,
+) -> Result<ResolveAction, VulkanError> {
+    if dst_samples != vk::SampleCountFlags::TYPE_1 {
+        return Err(VulkanError::from(GfxError::InvalidImageUsage {
+            handle: dst_handle,
+        }));
+    }
+    if src_samples == vk::SampleCountFlags::TYPE_1 {
+        Ok(ResolveAction::Copy)
+    } else {
+        Ok(ResolveAction::Resolve)
+    }
+}
+
+pub fn record_resolve_image(
+    rec: &mut RecordState<'_>,
+    resolve: ResolveImageOp,
+) -> Result<(), VulkanError> {
+    rec.close_render_pass();
+    let src = rec.images.get(resolve.src_image)?;
+    let dst = rec.images.get(resolve.dst_image)?;
+    let action = classify_resolve_samples(resolve.dst_image, src.samples, dst.samples)?;
+    if action == ResolveAction::Copy {
+        return record_image_copy(
+            rec,
+            ImageCopyOp {
+                src: resolve.src_image,
+                src_mip: resolve.src_mip_level,
+                src_layer: resolve.src_array_layer,
+                src_offset: [0, 0, 0],
+                dst: resolve.dst_image,
+                dst_mip: resolve.dst_mip_level,
+                dst_layer: resolve.dst_array_layer,
+                dst_offset: [0, 0, 0],
+                extent: [resolve.width, resolve.height, 1],
+            },
+        );
+    }
+
+    let src_img = src.image;
+    let dst_img = dst.image;
+    let src_vk_format = src.vk_format;
+    let dst_vk_format = dst.vk_format;
+    let dst_usage = dst.usage;
+    let src_aspect = copy_aspect(src.aspect);
+    let dst_aspect = copy_aspect(dst.aspect);
+    let src_target = ImageCopyTarget::from_record(resolve.src_image, src, src_aspect)?;
+    let dst_target = ImageCopyTarget::from_record(resolve.dst_image, dst, dst_aspect)?;
+    let src_tickets = src.tickets;
+    let dst_tickets = dst.tickets;
+
+    if src_aspect != vk::ImageAspectFlags::COLOR {
+        return Err(VulkanError::from(GfxError::InvalidImageUsage {
+            handle: resolve.src_image,
+        }));
+    }
+    if dst_aspect != vk::ImageAspectFlags::COLOR
+        || src_vk_format != dst_vk_format
+        || !dst_usage.contains(vk::ImageUsageFlags::COLOR_ATTACHMENT)
+    {
+        return Err(VulkanError::from(GfxError::InvalidImageUsage {
+            handle: resolve.dst_image,
+        }));
+    }
+
+    rec.note_tickets(src_tickets)?;
+    rec.note_tickets(dst_tickets)?;
+    rec.touched_images.push(resolve.src_image);
+    rec.touched_images.push(resolve.dst_image);
+
+    if resolve.width == 0 || resolve.height == 0 {
+        return Ok(());
+    }
+    let extent = [resolve.width, resolve.height, 1];
+    let (_, src_extent) = validate_image_copy_bounds(
+        src_target,
+        resolve.src_mip_level,
+        resolve.src_array_layer,
+        [0, 0, 0],
+        extent,
+    )?;
+    let (_, dst_extent) = validate_image_copy_bounds(
+        dst_target,
+        resolve.dst_mip_level,
+        resolve.dst_array_layer,
+        [0, 0, 0],
+        extent,
+    )?;
+    if src_extent != dst_extent {
+        return Err(VulkanError::from(GfxError::ImageCopyOutOfBounds {
+            handle: resolve.dst_image,
+        }));
+    }
+    rec.transition_image(resolve.src_image, vk::ImageLayout::TRANSFER_SRC_OPTIMAL)?;
+    rec.transition_image(resolve.dst_image, vk::ImageLayout::TRANSFER_DST_OPTIMAL)?;
+    let region = vk::ImageResolve::default()
+        .src_subresource(
+            vk::ImageSubresourceLayers::default()
+                .aspect_mask(vk::ImageAspectFlags::COLOR)
+                .mip_level(resolve.src_mip_level)
+                .base_array_layer(resolve.src_array_layer)
+                .layer_count(1),
+        )
+        .dst_subresource(
+            vk::ImageSubresourceLayers::default()
+                .aspect_mask(vk::ImageAspectFlags::COLOR)
+                .mip_level(resolve.dst_mip_level)
+                .base_array_layer(resolve.dst_array_layer)
+                .layer_count(1),
+        )
+        .extent(src_extent);
+    // SAFETY: `rec.cmd_buf` is recording outside any render pass, `src_img` is multisampled and transitioned to `TRANSFER_SRC_OPTIMAL`, `dst_img` is single-sampled color-attachment-capable with matching `vk_format` and transitioned to `TRANSFER_DST_OPTIMAL`, and both use `COLOR` aspect within validated bounds.
+    unsafe {
+        rec.device.cmd_resolve_image(
+            rec.cmd_buf,
+            src_img,
+            vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+            dst_img,
+            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+            &[region],
+        );
+    }
+    Ok(())
+}
+
+pub fn record_fill_buffer(
+    rec: &mut RecordState<'_>,
+    fill: FillBufferOp,
+) -> Result<(), VulkanError> {
+    rec.close_render_pass();
+    if !fill.offset.is_multiple_of(4) || !fill.size.is_multiple_of(4) {
+        return Err(VulkanError::from(GfxError::InvalidAlignment { value: 4 }));
+    }
+    let (vk_buf, tickets) = rec.buffers.copy_endpoint(
+        fill.buffer,
+        fill.offset,
+        fill.size,
+        BufferUsageFlags::TRANSFER_DST,
+    )?;
+    rec.note_tickets(tickets)?;
+    rec.touched_buffers.push(fill.buffer);
+    if fill.size == 0 {
+        return Ok(());
+    }
+    // SAFETY: `rec.cmd_buf` is recording outside any render pass, `vk_buf` has `TRANSFER_DST` usage, and `offset`/`size` are 4-byte aligned within `buf.size`.
+    unsafe {
+        rec.device
+            .cmd_fill_buffer(rec.cmd_buf, vk_buf, fill.offset, fill.size, fill.value);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[forbid(unsafe_code)]
+mod resolve_tests {
+    use std::num::NonZeroU64;
+
+    use ash::vk;
+    use uvr_gfx_core::{GfxError, ImageHandle};
+
+    use super::{ResolveAction, classify_resolve_samples};
+
+    #[test]
+    fn classify_resolve_samples_handles_msaa_single_and_rejects_msaa_dst() {
+        let dst = ImageHandle::new(NonZeroU64::MIN);
+        assert_eq!(
+            classify_resolve_samples(
+                dst,
+                vk::SampleCountFlags::TYPE_4,
+                vk::SampleCountFlags::TYPE_1
+            )
+            .ok(),
+            Some(ResolveAction::Resolve)
+        );
+        assert_eq!(
+            classify_resolve_samples(
+                dst,
+                vk::SampleCountFlags::TYPE_1,
+                vk::SampleCountFlags::TYPE_1
+            )
+            .ok(),
+            Some(ResolveAction::Copy)
+        );
+        assert_eq!(
+            classify_resolve_samples(
+                dst,
+                vk::SampleCountFlags::TYPE_4,
+                vk::SampleCountFlags::TYPE_4
+            )
+            .map_err(GfxError::from),
+            Err(GfxError::InvalidImageUsage { handle: dst })
+        );
+    }
 }
 
 #[cfg(test)]

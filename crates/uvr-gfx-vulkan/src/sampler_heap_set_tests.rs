@@ -47,6 +47,7 @@ fn make_limits(
         max_push_constants_size: 256,
         max_descriptor_set_update_after_bind_samplers: max_set_uab_samplers,
         max_per_stage_descriptor_update_after_bind_samplers: max_stage_uab_samplers,
+        max_viewports: 16,
     }
 }
 

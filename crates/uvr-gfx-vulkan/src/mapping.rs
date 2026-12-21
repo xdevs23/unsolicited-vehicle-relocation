@@ -206,6 +206,10 @@ bitflags! {
         const DESCRIPTOR_BINDING_SAMPLED_IMAGE_UPDATE_AFTER_BIND = 1 << 56;
         const SHADER_SAMPLED_IMAGE_ARRAY_DYNAMIC_INDEXING = 1 << 57;
         const DESCRIPTOR_BINDING_UPDATE_UNUSED_WHILE_PENDING = 1 << 58;
+        const MULTI_VIEWPORT = 1 << 59;
+        const MULTI_DRAW_INDIRECT = 1 << 60;
+        const DRAW_INDIRECT_COUNT = 1 << 61;
+        const DRAW_INDIRECT_FIRST_INSTANCE = 1 << 62;
     }
 }
 
@@ -396,5 +400,6 @@ pub fn map_device_limits(
             .max_descriptor_set_update_after_bind_samplers,
         max_per_stage_descriptor_update_after_bind_samplers: vk12
             .max_per_stage_descriptor_update_after_bind_samplers,
+        max_viewports: limits.max_viewports,
     })
 }

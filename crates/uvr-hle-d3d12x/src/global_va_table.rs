@@ -21,7 +21,8 @@ pub(crate) use self::pool::{
 use crate::error::D3D12XError;
 use crate::queue_flush::PersistentFlushJob;
 use crate::state::{
-    BundleRootConstantOverlay, ObjectTables, RecordedCmdOp, apply_root_constant_overlay,
+    BundleRootConstantOverlay, ObjectTables, RecordedCmdOp, RecordedIndirectTarget,
+    apply_root_constant_overlay,
 };
 use crate::uma_mirror::UmaStagingPrep;
 
@@ -171,20 +172,67 @@ pub(crate) fn pipeline_uses_global_va_table(
         .unwrap_or(false)
 }
 
+struct PipelineConstantsRef<'a> {
+    digest: ContentDigest,
+    variant: &'a DrawVariantKey,
+    root_signature: Option<u64>,
+    pso_layout: Option<&'a RootArgumentLayout>,
+    constants: &'a [u32],
+    overlay: &'a BundleRootConstantOverlay,
+}
+
+fn pipeline_constants_for_op(op: &RecordedCmdOp) -> Option<PipelineConstantsRef<'_>> {
+    match op {
+        RecordedCmdOp::Draw { state, .. }
+        | RecordedCmdOp::DrawIndexed { state, .. }
+        | RecordedCmdOp::DispatchMesh { state, .. } => Some(PipelineConstantsRef {
+            digest: state.pipeline_digest,
+            variant: &state.variant,
+            root_signature: state.root_signature,
+            pso_layout: state.pso_descriptor.root_argument_layout.as_ref(),
+            constants: &state.root_constants,
+            overlay: &state.root_constant_overlay,
+        }),
+        RecordedCmdOp::Dispatch(state) => Some(PipelineConstantsRef {
+            digest: state.pipeline_digest,
+            variant: &state.variant,
+            root_signature: state.root_signature,
+            pso_layout: state.pso_root_layout.as_ref(),
+            constants: &state.root_constants,
+            overlay: &state.root_constant_overlay,
+        }),
+        RecordedCmdOp::ExecuteIndirect(indirect) => match &indirect.target {
+            RecordedIndirectTarget::Graphics(state) => Some(PipelineConstantsRef {
+                digest: state.pipeline_digest,
+                variant: &state.variant,
+                root_signature: state.root_signature,
+                pso_layout: state.pso_descriptor.root_argument_layout.as_ref(),
+                constants: &state.root_constants,
+                overlay: &state.root_constant_overlay,
+            }),
+            RecordedIndirectTarget::Compute(state) => Some(PipelineConstantsRef {
+                digest: state.pipeline_digest,
+                variant: &state.variant,
+                root_signature: state.root_signature,
+                pso_layout: state.pso_root_layout.as_ref(),
+                constants: &state.root_constants,
+                overlay: &state.root_constant_overlay,
+            }),
+        },
+        _ => None,
+    }
+}
+
 #[must_use]
 pub(crate) fn recorded_ops_use_global_va_table(
     tables: &ObjectTables,
     dev_handle: u64,
     recorded_ops: &[RecordedCmdOp],
 ) -> bool {
-    recorded_ops.iter().any(|op| match op {
-        RecordedCmdOp::Draw { state, .. } | RecordedCmdOp::DrawIndexed { state, .. } => {
-            pipeline_uses_global_va_table(tables, dev_handle, state.pipeline_digest, &state.variant)
-        }
-        RecordedCmdOp::Dispatch(state) => {
-            pipeline_uses_global_va_table(tables, dev_handle, state.pipeline_digest, &state.variant)
-        }
-        _ => false,
+    recorded_ops.iter().any(|op| {
+        pipeline_constants_for_op(op).is_some_and(|info| {
+            pipeline_uses_global_va_table(tables, dev_handle, info.digest, info.variant)
+        })
     })
 }
 
@@ -221,42 +269,19 @@ fn collect_global_va_root_constant_vas(
 ) -> BTreeSet<u64> {
     let mut vas = BTreeSet::new();
     for op in recorded_ops {
-        let resolved = match op {
-            RecordedCmdOp::Draw { state, .. } | RecordedCmdOp::DrawIndexed { state, .. }
-                if pipeline_uses_global_va_table(
-                    tables,
-                    dev_handle,
-                    state.pipeline_digest,
-                    &state.variant,
-                ) =>
-            {
-                resolve_constants_for_scan(
-                    tables,
-                    state.root_signature,
-                    state.pso_descriptor.root_argument_layout.as_ref(),
-                    &state.root_constants,
-                    &state.root_constant_overlay,
-                )
-            }
-            RecordedCmdOp::Dispatch(state)
-                if pipeline_uses_global_va_table(
-                    tables,
-                    dev_handle,
-                    state.pipeline_digest,
-                    &state.variant,
-                ) =>
-            {
-                resolve_constants_for_scan(
-                    tables,
-                    state.root_signature,
-                    state.pso_root_layout.as_ref(),
-                    &state.root_constants,
-                    &state.root_constant_overlay,
-                )
-            }
-            _ => None,
+        let Some(info) = pipeline_constants_for_op(op) else {
+            continue;
         };
-        if let Some(constants) = resolved {
+        if !pipeline_uses_global_va_table(tables, dev_handle, info.digest, info.variant) {
+            continue;
+        }
+        if let Some(constants) = resolve_constants_for_scan(
+            tables,
+            info.root_signature,
+            info.pso_layout,
+            info.constants,
+            info.overlay,
+        ) {
             scan_root_constant_pairs(constants.as_ref(), &mut vas);
         }
     }

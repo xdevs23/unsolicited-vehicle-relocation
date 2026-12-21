@@ -5,15 +5,98 @@ use std::collections::{BTreeMap, BTreeSet};
 use uvr_gfx_core::{
     CompiledShaderStage, D3D12_MAX_SHADER_VISIBLE_SAMPLER_HEAP_SIZE, DescriptorBindingKind,
     DescriptorBindingShape, DescriptorBindingSpec, GLOBAL_VA_TABLE_BINDING,
-    GLOBAL_VA_TABLE_DESCRIPTOR_SET, GfxError, ImageComponentType, ImageViewKind,
-    InputElementSummary, PipelineErrorKind, PipelineLayoutDesc, PipelineStageMask,
-    RootArgumentLayout, SAMPLER_HEAP_BINDING, SAMPLER_HEAP_DESCRIPTOR_SET, StageBytecodeRef,
-    sampler_heap_stage_mask,
+    GLOBAL_VA_TABLE_DESCRIPTOR_SET, GfxError, GpuFeatureFlags, ImageComponentType, ImageViewKind,
+    InputElementSummary, PipelineErrorKind, PipelineKind, PipelineLayoutDesc, PipelineStageMask,
+    PipelineStateDescriptor, RootArgumentLayout, SAMPLER_HEAP_BINDING, SAMPLER_HEAP_DESCRIPTOR_SET,
+    ShaderStage, StageBytecodeRef, sampler_heap_stage_mask,
 };
 use uvr_shader_core::{
     BindingCount, IrModule, LoweringTarget, ResourceBinding, ResourceKind, ShaderStageTools,
     VertexInputSemantic,
 };
+
+pub fn validate_graphics_stages(
+    desc: &PipelineStateDescriptor,
+    stages: &[StageBytecodeRef<'_>],
+    features: GpuFeatureFlags,
+) -> Result<bool, GfxError> {
+    let is_mesh = match desc.kind {
+        PipelineKind::Mesh => {
+            if !features.contains(GpuFeatureFlags::MESH_SHADERS) {
+                return Err(GfxError::PipelineFailed {
+                    reason: PipelineErrorKind::UnsupportedShaderStage {
+                        stage: ShaderStage::Mesh,
+                    },
+                });
+            }
+            true
+        }
+        PipelineKind::Graphics => false,
+        PipelineKind::Compute => {
+            return Err(GfxError::PipelineFailed {
+                reason: PipelineErrorKind::UnsupportedShaderStage {
+                    stage: ShaderStage::Compute,
+                },
+            });
+        }
+    };
+    for &(req_stage, req_digest) in &desc.stage_digests {
+        if !stages
+            .iter()
+            .any(|s| s.stage == req_stage && s.digest == req_digest)
+        {
+            return Err(GfxError::PipelineFailed {
+                reason: PipelineErrorKind::MissingRequiredStage { stage: req_stage },
+            });
+        }
+    }
+    if is_mesh {
+        return validate_mesh_stages(stages, features).map(|()| false);
+    }
+    if !stages.iter().any(|s| s.stage == ShaderStage::Vertex) {
+        return Err(GfxError::PipelineFailed {
+            reason: PipelineErrorKind::MissingRequiredStage {
+                stage: ShaderStage::Vertex,
+            },
+        });
+    }
+    Ok(stages
+        .iter()
+        .all(|s| matches!(s.stage, ShaderStage::Vertex | ShaderStage::Fragment)))
+}
+
+fn validate_mesh_stages(
+    stages: &[StageBytecodeRef<'_>],
+    features: GpuFeatureFlags,
+) -> Result<(), GfxError> {
+    let mut has_mesh = false;
+    for stage in stages {
+        match stage.stage {
+            ShaderStage::Mesh => has_mesh = true,
+            ShaderStage::Task if !features.contains(GpuFeatureFlags::TASK_SHADERS) => {
+                return Err(GfxError::PipelineFailed {
+                    reason: PipelineErrorKind::UnsupportedShaderStage {
+                        stage: ShaderStage::Task,
+                    },
+                });
+            }
+            ShaderStage::Task | ShaderStage::Fragment => {}
+            other => {
+                return Err(GfxError::PipelineFailed {
+                    reason: PipelineErrorKind::UnsupportedShaderStage { stage: other },
+                });
+            }
+        }
+    }
+    if !has_mesh {
+        return Err(GfxError::PipelineFailed {
+            reason: PipelineErrorKind::MissingRequiredStage {
+                stage: ShaderStage::Mesh,
+            },
+        });
+    }
+    Ok(())
+}
 
 #[derive(Debug, Clone)]
 pub struct LiftedStageEntry {

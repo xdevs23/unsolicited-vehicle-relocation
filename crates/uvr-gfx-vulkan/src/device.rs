@@ -10,7 +10,7 @@ use uvr_gfx_core::{
 use crate::allocator::{AllocatorContext, VulkanAllocator};
 use crate::buffer::BufferTable;
 use crate::cache_probe::run_pipeline_cache_probe;
-use crate::command_pool::CommandSubmitter;
+use crate::command_pool::{CommandSubmitter, CommandSubmitterConfig};
 use crate::command_record::{BufferDescriptorLimits, NullDescriptorSupport};
 use crate::device_create::create_logical_device;
 use crate::error::VulkanError;
@@ -35,6 +35,7 @@ pub struct MemorySubsystem {
 
 pub struct VulkanDeviceInner {
     device: ash::Device,
+    mesh_shader: Option<ash::ext::mesh_shader::Device>,
     physical_device: vk::PhysicalDevice,
     enabled_extensions: DeviceExtensionSet,
     queue_selection: QueueSelection,
@@ -51,6 +52,11 @@ impl VulkanDeviceInner {
     #[must_use]
     pub fn raw(&self) -> &ash::Device {
         &self.device
+    }
+
+    #[must_use]
+    pub fn mesh_shader(&self) -> Option<&ash::ext::mesh_shader::Device> {
+        self.mesh_shader.as_ref()
     }
 
     #[must_use]
@@ -220,6 +226,35 @@ pub struct VulkanDevice {
     pub(crate) inner: Arc<VulkanDeviceInner>,
 }
 
+fn build_submitter_config(
+    probed: &ProbedDevice,
+    use_sync2: bool,
+    use_viewport_with_count: bool,
+) -> CommandSubmitterConfig {
+    let null_descriptor = if probed
+        .plan
+        .enabled_features
+        .contains(SupportedFeatureMask::NULL_DESCRIPTOR)
+    {
+        NullDescriptorSupport::Enabled
+    } else {
+        NullDescriptorSupport::Disabled
+    };
+    let limits = &probed.capabilities.limits;
+    CommandSubmitterConfig {
+        use_sync2,
+        use_viewport_with_count,
+        null_descriptor,
+        buffer_descriptor_limits: BufferDescriptorLimits {
+            min_uniform_offset_alignment: limits.min_uniform_buffer_offset_alignment.get(),
+            min_storage_offset_alignment: limits.min_storage_buffer_offset_alignment.get(),
+            max_uniform_buffer_range: u64::from(limits.max_uniform_buffer_range),
+            max_storage_buffer_range: u64::from(limits.max_storage_buffer_range),
+        },
+        sampler_caps: probed.sampler_caps,
+    }
+}
+
 fn init_subsystems(
     instance: &VulkanInstance,
     raw_device: &ash::Device,
@@ -238,6 +273,11 @@ fn init_subsystems(
         .capabilities
         .features
         .contains(GpuFeatureFlags::SYNCHRONIZATION2);
+    let use_viewport_with_count = probed.plan.enable_v13
+        && probed
+            .capabilities
+            .features
+            .contains(GpuFeatureFlags::MULTI_VIEWPORT);
     let use_sync_fd = probed
         .capabilities
         .features
@@ -270,38 +310,12 @@ fn init_subsystems(
         }
     };
 
-    let null_descriptor = if probed
-        .plan
-        .enabled_features
-        .contains(SupportedFeatureMask::NULL_DESCRIPTOR)
-    {
-        NullDescriptorSupport::Enabled
-    } else {
-        NullDescriptorSupport::Disabled
-    };
-    let buffer_descriptor_limits = BufferDescriptorLimits {
-        min_uniform_offset_alignment: probed
-            .capabilities
-            .limits
-            .min_uniform_buffer_offset_alignment
-            .get(),
-        min_storage_offset_alignment: probed
-            .capabilities
-            .limits
-            .min_storage_buffer_offset_alignment
-            .get(),
-        max_uniform_buffer_range: u64::from(probed.capabilities.limits.max_uniform_buffer_range),
-        max_storage_buffer_range: u64::from(probed.capabilities.limits.max_storage_buffer_range),
-    };
     let mut allocator = VulkanAllocator::new(probed.capabilities.memory_heaps.len());
     let mut commands = match CommandSubmitter::new(
         raw_device,
         graphics_family,
         transfer_family,
-        use_sync2,
-        null_descriptor,
-        buffer_descriptor_limits,
-        probed.sampler_caps,
+        build_submitter_config(probed, use_sync2, use_viewport_with_count),
     ) {
         Ok(submitter) => submitter,
         Err(err) => {
@@ -311,16 +325,20 @@ fn init_subsystems(
         }
     };
 
-    let pipelines =
-        match PipelineTable::new(raw_device, probed.format_support, probed.plan.enable_v13) {
-            Ok(table) => table,
-            Err(err) => {
-                commands.destroy(raw_device);
-                staging.destroy(raw_device, &mut allocator);
-                completion.shutdown_and_destroy();
-                return Err(err);
-            }
-        };
+    let pipelines = match PipelineTable::new(
+        raw_device,
+        probed.format_support,
+        probed.plan.enable_v13,
+        use_viewport_with_count,
+    ) {
+        Ok(table) => table,
+        Err(err) => {
+            commands.destroy(raw_device);
+            staging.destroy(raw_device, &mut allocator);
+            completion.shutdown_and_destroy();
+            return Err(err);
+        }
+    };
 
     let memory = MemorySubsystem {
         allocator,
@@ -376,9 +394,15 @@ impl VulkanDevice {
         let enable_v13 = probed.plan.enable_v13;
         let cache_control =
             enable_v13 && probed.plan.vk13.pipeline_creation_cache_control == vk::TRUE;
+        let mesh_shader = probed
+            .plan
+            .enabled_extensions
+            .contains(DeviceExtensionSet::MESH_SHADER)
+            .then(|| ash::ext::mesh_shader::Device::new(instance.raw(), &raw_device));
 
         let mut inner = VulkanDeviceInner {
             device: raw_device,
+            mesh_shader,
             physical_device: probed.physical_device,
             enabled_extensions: probed.plan.enabled_extensions,
             queue_selection: probed.queue_selection,

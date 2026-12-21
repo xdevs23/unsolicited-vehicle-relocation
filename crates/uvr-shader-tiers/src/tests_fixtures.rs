@@ -171,6 +171,8 @@ impl ContainerDecoder for StubDecoder {
         let stage = match raw.first().copied() {
             Some(1) => ShaderStage::Vertex,
             Some(2) => ShaderStage::Fragment,
+            Some(4) => ShaderStage::Task,
+            Some(5) => ShaderStage::Mesh,
             _ => ShaderStage::Compute,
         };
         let kind = if raw.get(1).copied() == Some(0xFE) {
@@ -393,6 +395,7 @@ pub fn mock_gpu_capabilities(
             max_push_constants_size: 256,
             max_descriptor_set_update_after_bind_samplers: 2048,
             max_per_stage_descriptor_update_after_bind_samplers: 2048,
+            max_viewports: 16,
         },
         queue_families: Vec::new(),
         memory_heaps: Vec::new(),

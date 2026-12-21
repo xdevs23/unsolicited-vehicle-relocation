@@ -6,7 +6,8 @@ use uvr_gfx_core::{GfxOperation, QueueRole, RecordedGpuOp, SubmissionTicket};
 use crate::allocator::AllocatorContext;
 use crate::buffer::BufferTable;
 use crate::command_record::{
-    BufferDescriptorLimits, NullDescriptorSupport, RecordCommandArgs, record_command_ops,
+    BufferDescriptorLimits, NullDescriptorSupport, RecordCommandArgs, ViewportCountMode,
+    record_command_ops,
 };
 use crate::descriptor_arena::DescriptorPoolArena;
 use crate::error::VulkanError;
@@ -196,6 +197,16 @@ pub struct SubmitResources<'a> {
     pub images: &'a mut ImageTable,
     pub pipelines: &'a PipelineTable,
     pub sampler_heaps: &'a mut SamplerHeapSetPool,
+    pub mesh_shader: Option<&'a ash::ext::mesh_shader::Device>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct CommandSubmitterConfig {
+    pub use_sync2: bool,
+    pub use_viewport_with_count: bool,
+    pub null_descriptor: NullDescriptorSupport,
+    pub buffer_descriptor_limits: BufferDescriptorLimits,
+    pub sampler_caps: SamplerDeviceCaps,
 }
 
 pub struct CommandSubmitter {
@@ -203,10 +214,7 @@ pub struct CommandSubmitter {
     transfer_pool: Option<RolePool>,
     default_sampler: vk::Sampler,
     samplers: SamplerCache,
-    sampler_caps: SamplerDeviceCaps,
-    use_sync2: bool,
-    null_descriptor: NullDescriptorSupport,
-    buffer_descriptor_limits: BufferDescriptorLimits,
+    config: CommandSubmitterConfig,
 }
 
 impl CommandSubmitter {
@@ -214,10 +222,7 @@ impl CommandSubmitter {
         device: &ash::Device,
         graphics_family: u32,
         transfer_family: u32,
-        use_sync2: bool,
-        null_descriptor: NullDescriptorSupport,
-        buffer_descriptor_limits: BufferDescriptorLimits,
-        sampler_caps: SamplerDeviceCaps,
+        config: CommandSubmitterConfig,
     ) -> Result<Self, VulkanError> {
         let mut graphics_pool = RolePool::new(device, graphics_family)?;
         let mut transfer_pool = if transfer_family == graphics_family {
@@ -255,10 +260,7 @@ impl CommandSubmitter {
             transfer_pool,
             default_sampler,
             samplers: SamplerCache::new(),
-            sampler_caps,
-            use_sync2,
-            null_descriptor,
-            buffer_descriptor_limits,
+            config,
         })
     }
 
@@ -268,7 +270,7 @@ impl CommandSubmitter {
     }
 
     pub fn samplers_and_caps(&mut self) -> (&mut SamplerCache, SamplerDeviceCaps) {
-        (&mut self.samplers, self.sampler_caps)
+        (&mut self.samplers, self.config.sampler_caps)
     }
 
     pub fn submit_ops(
@@ -279,11 +281,8 @@ impl CommandSubmitter {
         ops: &[RecordedGpuOp],
         wait_tickets: &[SubmissionTicket],
     ) -> Result<QueueStep<SubmissionTicket>, VulkanError> {
-        let use_sync2 = self.use_sync2;
-        let null_descriptor = self.null_descriptor;
-        let buffer_descriptor_limits = self.buffer_descriptor_limits;
+        let config = self.config;
         let default_sampler = self.default_sampler;
-        let sampler_caps = self.sampler_caps;
         let (transfer_only, pool) = match (role, self.transfer_pool.as_mut()) {
             (QueueRole::Transfer, Some(transfer)) => (true, transfer),
             _ => (false, &mut self.graphics_pool),
@@ -302,16 +301,22 @@ impl CommandSubmitter {
 
         let mut args = RecordCommandArgs {
             device: ctx.device,
+            mesh_shader: resources.mesh_shader,
             capabilities: ctx.capabilities,
             completion: ctx.completion,
             cmd_buf,
-            use_sync2,
-            null_descriptor,
-            buffer_descriptor_limits,
+            use_sync2: config.use_sync2,
+            viewport_mode: if config.use_viewport_with_count {
+                ViewportCountMode::DynamicWithCount
+            } else {
+                ViewportCountMode::FixedSingle
+            },
+            null_descriptor: config.null_descriptor,
+            buffer_descriptor_limits: config.buffer_descriptor_limits,
             transfer_only,
             default_sampler,
             samplers: &mut self.samplers,
-            sampler_caps,
+            sampler_caps: config.sampler_caps,
             sampler_heaps: resources.sampler_heaps,
             descriptor_arena: &mut slot.descriptor_arena,
             buffers: resources.buffers,

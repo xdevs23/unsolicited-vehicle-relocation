@@ -33,9 +33,11 @@ pub use capabilities::{
 pub use command::{
     BarrierStage, BindDescriptorsOp, BufferCopyOp, BufferImageCopyOp, ClearColorOp,
     ClearColorSubresourceOp, ClearDepthStencilOp, ClearDepthStencilSubresourceOp,
-    DescriptorBindingWrite, DescriptorResourceRef, DispatchOp, DrawIndexedOp, DrawOp, ImageCopyOp,
-    IndexBufferBind, MemoryBarrierOp, PushConstantsOp, RecordedGpuOp, RenderingAttachment,
-    RenderingPassOp, RenderingPassSubresourceOp, ScissorOp, VertexBufferBind, ViewportOp,
+    DescriptorBindingWrite, DescriptorResourceRef, DispatchIndirectOp, DispatchOp,
+    DrawIndexedIndirectOp, DrawIndexedOp, DrawIndirectOp, DrawMeshTasksIndirectOp, DrawMeshTasksOp,
+    DrawOp, FillBufferOp, ImageCopyOp, IndexBufferBind, MemoryBarrierOp, PushConstantsOp,
+    RecordedGpuOp, RenderingAttachment, RenderingPassOp, RenderingPassSubresourceOp,
+    ResolveImageOp, ScissorOp, VertexBufferBind, ViewportOp,
 };
 pub use error::{
     DriverStatus, GfxError, GfxOperation, PipelineErrorKind, PresentationFailureKind,

@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: MIT
 
+#[path = "cmdlist_indirect.rs"]
+mod indirect;
+
 use std::collections::HashMap;
 use std::mem::size_of;
 use std::sync::Arc;
@@ -17,8 +20,7 @@ use crate::object_com::{com_err, com_ok};
 use crate::pso_enums::{decode_dxgi_format, decode_primitive_topology};
 use crate::state::{
     BoundIndexBuffer, BoundVertexBuffer, BufferSource, CommandListState, D3D12XInner,
-    DescriptorHeapState, ObjectTables, RecordedCmdOp, RecordedDispatchState, RecordedDrawState,
-    RecordedTouch,
+    DescriptorHeapState, ObjectTables, RecordedCmdOp, RecordedTouch,
 };
 use crate::va_map::GpuVaMap;
 
@@ -49,8 +51,10 @@ pub(crate) enum DrawTouchMode {
     GraphicsIndexed,
     Mesh,
     Compute { use_thread_dimensions: bool },
-    Indirect,
 }
+
+const MAX_MESH_GROUPS_PER_AXIS: u32 = 65_535;
+const MAX_MESH_GROUPS_TOTAL: u64 = 1 << 22;
 
 pub(crate) fn trim_trailing_zeros(strides: &mut Vec<u32>) {
     let len = strides
@@ -97,6 +101,36 @@ pub(crate) fn find_bound_sampler_heap(
     })
 }
 
+pub(crate) fn build_draw_variant(
+    cmd: &CommandListState,
+    kind: PipelineKind,
+    uses_index_buffer: bool,
+) -> DrawVariantKey {
+    match kind {
+        PipelineKind::Compute => DrawVariantKey::default(),
+        PipelineKind::Mesh => DrawVariantKey {
+            primitive_topology: PrimitiveTopology::Undefined,
+            vertex_strides: Vec::new(),
+            index_format: PixelFormat::Unknown,
+            bound_rtv_formats: cmd.bound_rtv_formats.clone(),
+            bound_dsv_format: cmd.bound_dsv_format,
+        },
+        PipelineKind::Graphics => DrawVariantKey {
+            primitive_topology: cmd
+                .primitive_topology
+                .unwrap_or(PrimitiveTopology::Undefined),
+            vertex_strides: normalize_vertex_strides(&cmd.vertex_strides),
+            index_format: if uses_index_buffer {
+                cmd.index_format.unwrap_or(PixelFormat::Unknown)
+            } else {
+                PixelFormat::Unknown
+            },
+            bound_rtv_formats: cmd.bound_rtv_formats.clone(),
+            bound_dsv_format: cmd.bound_dsv_format,
+        },
+    }
+}
+
 fn push_recorded_draw_op(
     cmd: &mut CommandListState,
     mode: DrawTouchMode,
@@ -105,32 +139,17 @@ fn push_recorded_draw_op(
     bound_sampler_heap: Option<u64>,
     args: &[u64],
 ) {
-    let pipeline_digest = pso_descriptor.pipeline_digest;
-    let gfx_overlay = cmd.graphics_root_constant_overlay.clone();
     match mode {
         DrawTouchMode::GraphicsNonIndexed => {
-            let draw_state = Box::new(RecordedDrawState {
-                pipeline_digest,
-                variant,
-                topology_set: cmd.primitive_topology.is_some(),
+            let state = indirect::build_recorded_draw_state(
+                cmd,
                 pso_descriptor,
-                rtv_resources: cmd.bound_rtv_resources.clone(),
-                dsv_resource: cmd.bound_dsv_resource,
-                viewport: cmd.viewport,
-                scissor: cmd.scissor,
-                stencil_ref: cmd.stencil_ref,
-                blend_factor: cmd.blend_factor,
-                vertex_buffers: cmd.bound_vertex_buffers.clone(),
-                index_buffer: None,
-                root_constants: cmd.graphics_root_constants.clone(),
-                root_constant_overlay: gfx_overlay,
-                root_views: cmd.graphics_root_views.clone(),
-                root_tables: cmd.graphics_root_tables.clone(),
-                root_signature: cmd.bound_graphics_root_sig,
+                variant,
                 bound_sampler_heap,
-            });
+                indirect::DrawInputBindings::VertexOnly,
+            );
             cmd.recorded_ops.push(RecordedCmdOp::Draw {
-                state: draw_state,
+                state,
                 vertex_count: arg_u32_at(args, 0).unwrap_or(0),
                 instance_count: arg_u32_at(args, 1).unwrap_or(0),
                 first_vertex: arg_u32_at(args, 2).unwrap_or(0),
@@ -138,29 +157,16 @@ fn push_recorded_draw_op(
             });
         }
         DrawTouchMode::GraphicsIndexed => {
-            let draw_state = Box::new(RecordedDrawState {
-                pipeline_digest,
-                variant,
-                topology_set: cmd.primitive_topology.is_some(),
+            let state = indirect::build_recorded_draw_state(
+                cmd,
                 pso_descriptor,
-                rtv_resources: cmd.bound_rtv_resources.clone(),
-                dsv_resource: cmd.bound_dsv_resource,
-                viewport: cmd.viewport,
-                scissor: cmd.scissor,
-                stencil_ref: cmd.stencil_ref,
-                blend_factor: cmd.blend_factor,
-                vertex_buffers: cmd.bound_vertex_buffers.clone(),
-                index_buffer: cmd.bound_index_buffer,
-                root_constants: cmd.graphics_root_constants.clone(),
-                root_constant_overlay: gfx_overlay,
-                root_views: cmd.graphics_root_views.clone(),
-                root_tables: cmd.graphics_root_tables.clone(),
-                root_signature: cmd.bound_graphics_root_sig,
+                variant,
                 bound_sampler_heap,
-            });
+                indirect::DrawInputBindings::VertexAndIndex,
+            );
             let vertex_offset = i32::from_le_bytes(arg_u32_at(args, 3).unwrap_or(0).to_le_bytes());
             cmd.recorded_ops.push(RecordedCmdOp::DrawIndexed {
-                state: draw_state,
+                state,
                 index_count: arg_u32_at(args, 0).unwrap_or(0),
                 instance_count: arg_u32_at(args, 1).unwrap_or(0),
                 first_index: arg_u32_at(args, 2).unwrap_or(0),
@@ -171,27 +177,60 @@ fn push_recorded_draw_op(
         DrawTouchMode::Compute {
             use_thread_dimensions,
         } => {
-            let comp_overlay = cmd.compute_root_constant_overlay.clone();
-            let dispatch_state = Box::new(RecordedDispatchState {
-                pipeline_digest,
+            let groups = [
+                arg_u32_at(args, 0).unwrap_or(0),
+                arg_u32_at(args, 1).unwrap_or(0),
+                arg_u32_at(args, 2).unwrap_or(0),
+            ];
+            let dispatch_state = indirect::build_recorded_dispatch_state(
+                cmd,
+                &pso_descriptor,
                 variant,
-                pso_root_layout: pso_descriptor.root_argument_layout.clone(),
-                root_constants: cmd.compute_root_constants.clone(),
-                root_constant_overlay: comp_overlay,
-                root_views: cmd.compute_root_views.clone(),
-                root_tables: cmd.compute_root_tables.clone(),
-                root_signature: cmd.bound_compute_root_sig,
                 bound_sampler_heap,
-                group_x: arg_u32_at(args, 0).unwrap_or(0),
-                group_y: arg_u32_at(args, 1).unwrap_or(0),
-                group_z: arg_u32_at(args, 2).unwrap_or(0),
+                groups,
                 use_thread_dimensions,
-            });
+            );
             cmd.recorded_ops
                 .push(RecordedCmdOp::Dispatch(dispatch_state));
         }
-        DrawTouchMode::Mesh | DrawTouchMode::Indirect => {}
+        DrawTouchMode::Mesh => {
+            let group_x = arg_u32_at(args, 0).unwrap_or(0);
+            let group_y = arg_u32_at(args, 1).unwrap_or(0);
+            let group_z = arg_u32_at(args, 2).unwrap_or(0);
+            let total = u64::from(group_x)
+                .saturating_mul(u64::from(group_y))
+                .saturating_mul(u64::from(group_z));
+            if total == 0
+                || group_x > MAX_MESH_GROUPS_PER_AXIS
+                || group_y > MAX_MESH_GROUPS_PER_AXIS
+                || group_z > MAX_MESH_GROUPS_PER_AXIS
+                || total > MAX_MESH_GROUPS_TOTAL
+            {
+                return;
+            }
+            let state = indirect::build_recorded_draw_state(
+                cmd,
+                pso_descriptor,
+                variant,
+                bound_sampler_heap,
+                indirect::DrawInputBindings::None,
+            );
+            cmd.recorded_ops.push(RecordedCmdOp::DispatchMesh {
+                state,
+                group_x,
+                group_y,
+                group_z,
+            });
+        }
     }
+}
+
+pub(crate) fn cmd_execute_indirect(
+    inner: &D3D12XInner,
+    handle: u64,
+    args: &[u64],
+) -> ComCallOutcome {
+    indirect::cmd_execute_indirect(inner, handle, args)
 }
 
 pub(crate) fn cmd_record_draw_touch(
@@ -200,9 +239,6 @@ pub(crate) fn cmd_record_draw_touch(
     mode: DrawTouchMode,
     args: &[u64],
 ) -> ComCallOutcome {
-    if matches!(mode, DrawTouchMode::Indirect) && arg_u32_at(args, 1).unwrap_or(0) == 0 {
-        return com_ok(HRESULT_S_OK);
-    }
     let mut tables = match inner.lock_tables() {
         Ok(guard) => guard,
         Err(err) => return com_err(&err),
@@ -223,35 +259,12 @@ pub(crate) fn cmd_record_draw_touch(
             }
             DrawTouchMode::Compute { .. } => descriptor.kind == PipelineKind::Compute,
             DrawTouchMode::Mesh => descriptor.kind == PipelineKind::Mesh,
-            DrawTouchMode::Indirect => true,
         };
         if !allowed {
             return com_ok(HRESULT_S_OK);
         }
-        let uses_index_buffer = !matches!(mode, DrawTouchMode::GraphicsNonIndexed);
-        let variant = match descriptor.kind {
-            PipelineKind::Compute => DrawVariantKey::default(),
-            PipelineKind::Mesh => DrawVariantKey {
-                primitive_topology: PrimitiveTopology::Undefined,
-                vertex_strides: Vec::new(),
-                index_format: PixelFormat::Unknown,
-                bound_rtv_formats: cmd.bound_rtv_formats.clone(),
-                bound_dsv_format: cmd.bound_dsv_format,
-            },
-            PipelineKind::Graphics => DrawVariantKey {
-                primitive_topology: cmd
-                    .primitive_topology
-                    .unwrap_or(PrimitiveTopology::Undefined),
-                vertex_strides: normalize_vertex_strides(&cmd.vertex_strides),
-                index_format: if uses_index_buffer {
-                    cmd.index_format.unwrap_or(PixelFormat::Unknown)
-                } else {
-                    PixelFormat::Unknown
-                },
-                bound_rtv_formats: cmd.bound_rtv_formats.clone(),
-                bound_dsv_format: cmd.bound_dsv_format,
-            },
-        };
+        let uses_index_buffer = matches!(mode, DrawTouchMode::GraphicsIndexed);
+        let variant = build_draw_variant(cmd, descriptor.kind, uses_index_buffer);
         let bound_sampler_heap =
             find_bound_sampler_heap(descriptor_heaps, &cmd.bound_descriptor_heaps);
         let draw_descriptor = Arc::clone(&descriptor);
@@ -277,7 +290,6 @@ pub(crate) fn cmd_record_draw_touch(
         DrawTouchMode::GraphicsNonIndexed => (DxMetricKind::Draw, "DrawInstanced"),
         DrawTouchMode::GraphicsIndexed => (DxMetricKind::DrawIndexed, "DrawIndexedInstanced"),
         DrawTouchMode::Compute { .. } => (DxMetricKind::Dispatch, "Dispatch"),
-        DrawTouchMode::Indirect => (DxMetricKind::ExecuteIndirect, "ExecuteIndirect"),
         DrawTouchMode::Mesh => (DxMetricKind::DispatchMesh, "DispatchMesh"),
     };
     inner.record_dx_metric(metric, 1);

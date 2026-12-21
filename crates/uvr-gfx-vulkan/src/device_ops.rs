@@ -205,12 +205,14 @@ impl GraphicsDevice for VulkanDevice {
         wait_tickets: &[SubmissionTicket],
     ) -> Result<SubmissionTicket, GfxError> {
         let pipelines = self.inner.pipelines();
+        let mesh_shader = self.inner.mesh_shader();
         self.run_queue_step(|ctx, subsystem| {
             let mut resources = SubmitResources {
                 buffers: &mut subsystem.buffers,
                 images: &mut subsystem.images,
                 pipelines,
                 sampler_heaps: &mut subsystem.sampler_heaps,
+                mesh_shader,
             };
             subsystem
                 .commands

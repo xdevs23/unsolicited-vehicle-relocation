@@ -15,6 +15,7 @@ use crate::command_descriptors::{
 use crate::command_record::RecordState;
 use crate::error::VulkanError;
 use crate::image_views::mip_extent_2d;
+use crate::pipeline_layout::push_constant_stage_flags;
 
 pub(crate) fn collect_pass_descriptor_transitions(
     attachments: &[ImageHandle],
@@ -28,15 +29,18 @@ pub(crate) fn collect_pass_descriptor_transitions(
             | RecordedGpuOp::BeginRendering(_)
             | RecordedGpuOp::BeginRenderingSubresource(_)
             | RecordedGpuOp::CopyBuffer(_)
+            | RecordedGpuOp::FillBuffer(_)
             | RecordedGpuOp::CopyBufferToImage(_)
             | RecordedGpuOp::CopyImageToBuffer(_)
             | RecordedGpuOp::CopyImage(_)
+            | RecordedGpuOp::ResolveImage(_)
             | RecordedGpuOp::ClearColorImage(_)
             | RecordedGpuOp::ClearColorSubresource(_)
             | RecordedGpuOp::ClearDepthStencilImage(_)
             | RecordedGpuOp::ClearDepthStencilSubresource(_)
             | RecordedGpuOp::BindComputePipeline(_)
             | RecordedGpuOp::Dispatch(_)
+            | RecordedGpuOp::DispatchIndirect(_)
             | RecordedGpuOp::MemoryBarrier(_) => break,
             RecordedGpuOp::BindDescriptors(bind) if bind.is_compute => break,
             RecordedGpuOp::BindDescriptors(bind) => {
@@ -268,12 +272,13 @@ pub fn record_push_constants(
         return Ok(());
     };
     rec.touched_pipelines.push(push.pipeline);
+    let stage_flags = push_constant_stage_flags(rec.capabilities.features);
     // SAFETY: `rec.cmd_buf` is recording, `bundle.layout` is live, and `[offset, offset+payload.len())` is 4-byte aligned within declared range.
     unsafe {
         rec.device.cmd_push_constants(
             rec.cmd_buf,
             bundle.layout,
-            vk::ShaderStageFlags::ALL_GRAPHICS | vk::ShaderStageFlags::COMPUTE,
+            stage_flags,
             push.offset,
             &payload,
         );

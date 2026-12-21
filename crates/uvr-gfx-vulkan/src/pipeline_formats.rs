@@ -202,13 +202,13 @@ pub fn map_color_write_mask(mask: u8) -> vk::ColorComponentFlags {
 pub fn map_shader_stage(stage: ShaderStage) -> Result<vk::ShaderStageFlags, VulkanError> {
     match stage {
         ShaderStage::Vertex => Ok(vk::ShaderStageFlags::VERTEX),
+        ShaderStage::Task => Ok(vk::ShaderStageFlags::TASK_EXT),
+        ShaderStage::Mesh => Ok(vk::ShaderStageFlags::MESH_EXT),
         ShaderStage::Fragment => Ok(vk::ShaderStageFlags::FRAGMENT),
         ShaderStage::Compute => Ok(vk::ShaderStageFlags::COMPUTE),
         ShaderStage::TessellationControl
         | ShaderStage::TessellationEvaluation
-        | ShaderStage::Geometry
-        | ShaderStage::Task
-        | ShaderStage::Mesh => Err(pipe_err(PipelineErrorKind::UnsupportedShaderStage {
+        | ShaderStage::Geometry => Err(pipe_err(PipelineErrorKind::UnsupportedShaderStage {
             stage,
         })),
     }
@@ -301,6 +301,14 @@ mod tests {
                     topology: PrimitiveTopology::Undefined,
                 },
             })
+        );
+        assert_eq!(
+            map_shader_stage(ShaderStage::Task).ok(),
+            Some(vk::ShaderStageFlags::TASK_EXT)
+        );
+        assert_eq!(
+            map_shader_stage(ShaderStage::Mesh).ok(),
+            Some(vk::ShaderStageFlags::MESH_EXT)
         );
         assert_eq!(
             map_shader_stage(ShaderStage::Geometry).map_err(GfxError::from),

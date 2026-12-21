@@ -21,16 +21,62 @@ use crate::pipeline_formats::{
 
 pub const PRE_RASTER_DYNAMIC_STATES: [vk::DynamicState; 2] =
     [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
+pub const PRE_RASTER_DYNAMIC_STATES_WITH_COUNT: [vk::DynamicState; 2] = [
+    vk::DynamicState::VIEWPORT_WITH_COUNT,
+    vk::DynamicState::SCISSOR_WITH_COUNT,
+];
 pub const FRAGMENT_SHADER_DYNAMIC_STATES: [vk::DynamicState; 1] =
     [vk::DynamicState::STENCIL_REFERENCE];
+pub const FRAGMENT_SHADER_DYNAMIC_STATES_DEPTH_BOUNDS: [vk::DynamicState; 2] = [
+    vk::DynamicState::STENCIL_REFERENCE,
+    vk::DynamicState::DEPTH_BOUNDS,
+];
 pub const FRAGMENT_OUTPUT_DYNAMIC_STATES: [vk::DynamicState; 1] =
     [vk::DynamicState::BLEND_CONSTANTS];
-pub const MONOLITHIC_DYNAMIC_STATES: [vk::DynamicState; 4] = [
-    vk::DynamicState::VIEWPORT,
-    vk::DynamicState::SCISSOR,
-    vk::DynamicState::STENCIL_REFERENCE,
-    vk::DynamicState::BLEND_CONSTANTS,
-];
+
+#[must_use]
+pub const fn pre_raster_dynamic_states(
+    use_viewport_with_count: bool,
+) -> &'static [vk::DynamicState] {
+    if use_viewport_with_count {
+        &PRE_RASTER_DYNAMIC_STATES_WITH_COUNT
+    } else {
+        &PRE_RASTER_DYNAMIC_STATES
+    }
+}
+
+#[must_use]
+pub const fn fragment_shader_dynamic_states(caps: &GpuCapabilities) -> &'static [vk::DynamicState] {
+    if caps.features.contains(GpuFeatureFlags::DEPTH_BOUNDS) {
+        &FRAGMENT_SHADER_DYNAMIC_STATES_DEPTH_BOUNDS
+    } else {
+        &FRAGMENT_SHADER_DYNAMIC_STATES
+    }
+}
+
+#[must_use]
+pub fn monolithic_dynamic_states(
+    caps: &GpuCapabilities,
+    use_viewport_with_count: bool,
+) -> Vec<vk::DynamicState> {
+    let pre = pre_raster_dynamic_states(use_viewport_with_count);
+    let frag = fragment_shader_dynamic_states(caps);
+    let mut states =
+        Vec::with_capacity(pre.len() + frag.len() + FRAGMENT_OUTPUT_DYNAMIC_STATES.len());
+    states.extend_from_slice(pre);
+    states.extend_from_slice(frag);
+    states.extend_from_slice(&FRAGMENT_OUTPUT_DYNAMIC_STATES);
+    states
+}
+
+pub fn viewport_and_scissor_state(
+    use_viewport_with_count: bool,
+) -> vk::PipelineViewportStateCreateInfo<'static> {
+    let count = u32::from(!use_viewport_with_count);
+    vk::PipelineViewportStateCreateInfo::default()
+        .viewport_count(count)
+        .scissor_count(count)
+}
 
 fn pipe_err(reason: PipelineErrorKind) -> VulkanError {
     VulkanError::from(GfxError::PipelineFailed { reason })
@@ -143,6 +189,25 @@ pub struct PreparedShaderStage {
     pub required_subgroup: Option<vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo<'static>>,
 }
 
+pub fn validate_shader_stage_supported(
+    caps: &GpuCapabilities,
+    stage: ShaderStage,
+) -> Result<(), VulkanError> {
+    match stage {
+        ShaderStage::Mesh if !caps.features.contains(GpuFeatureFlags::MESH_SHADERS) => {
+            Err(pipe_err(PipelineErrorKind::UnsupportedShaderStage {
+                stage,
+            }))
+        }
+        ShaderStage::Task if !caps.features.contains(GpuFeatureFlags::TASK_SHADERS) => {
+            Err(pipe_err(PipelineErrorKind::UnsupportedShaderStage {
+                stage,
+            }))
+        }
+        _ => Ok(()),
+    }
+}
+
 pub fn prepare_shader_stage(
     batch: &mut ShaderModuleBatch<'_>,
     caps: &GpuCapabilities,
@@ -153,6 +218,7 @@ pub fn prepare_shader_stage(
     }
     let entry_point = CString::new(stage.entry_point.as_str())
         .map_err(|_| pipe_err(PipelineErrorKind::InvalidEntryPoint))?;
+    validate_shader_stage_supported(caps, stage.stage)?;
     let vk_stage = map_shader_stage(stage.stage)?;
     let subgroup = validate_shader_stage_subgroup(caps, stage)?;
     let module = batch.create(&stage.spirv_words)?;

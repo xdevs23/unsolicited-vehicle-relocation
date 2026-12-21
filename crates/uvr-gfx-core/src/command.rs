@@ -7,6 +7,14 @@ use crate::pixel_format::PixelFormat;
 use crate::sampler::SamplerDesc;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct FillBufferOp {
+    pub buffer: BufferHandle,
+    pub offset: u64,
+    pub size: u64,
+    pub value: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct BufferCopyOp {
     pub src: BufferHandle,
     pub src_offset: u64,
@@ -39,6 +47,18 @@ pub struct ImageCopyOp {
     pub dst_layer: u32,
     pub dst_offset: [u32; 3],
     pub extent: [u32; 3],
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ResolveImageOp {
+    pub src_image: ImageHandle,
+    pub src_mip_level: u32,
+    pub src_array_layer: u32,
+    pub dst_image: ImageHandle,
+    pub dst_mip_level: u32,
+    pub dst_array_layer: u32,
+    pub width: u32,
+    pub height: u32,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -223,6 +243,46 @@ pub struct DispatchOp {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct DrawIndirectOp {
+    pub buffer: BufferHandle,
+    pub offset: u64,
+    pub draw_count: u32,
+    pub stride: u32,
+    pub count_buffer: Option<(BufferHandle, u64)>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct DrawIndexedIndirectOp {
+    pub buffer: BufferHandle,
+    pub offset: u64,
+    pub draw_count: u32,
+    pub stride: u32,
+    pub count_buffer: Option<(BufferHandle, u64)>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct DispatchIndirectOp {
+    pub buffer: BufferHandle,
+    pub offset: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct DrawMeshTasksOp {
+    pub group_x: u32,
+    pub group_y: u32,
+    pub group_z: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct DrawMeshTasksIndirectOp {
+    pub buffer: BufferHandle,
+    pub offset: u64,
+    pub draw_count: u32,
+    pub stride: u32,
+    pub count_buffer: Option<(BufferHandle, u64)>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum BarrierStage {
     All,
     Copy,
@@ -240,9 +300,11 @@ pub struct MemoryBarrierOp {
 #[derive(Debug, Clone, PartialEq)]
 pub enum RecordedGpuOp {
     CopyBuffer(BufferCopyOp),
+    FillBuffer(FillBufferOp),
     CopyBufferToImage(BufferImageCopyOp),
     CopyImageToBuffer(BufferImageCopyOp),
     CopyImage(ImageCopyOp),
+    ResolveImage(ResolveImageOp),
     ClearColorImage(ClearColorOp),
     ClearColorSubresource(ClearColorSubresourceOp),
     ClearDepthStencilImage(ClearDepthStencilOp),
@@ -251,9 +313,15 @@ pub enum RecordedGpuOp {
     BeginRenderingSubresource(RenderingPassSubresourceOp),
     EndRendering,
     SetViewport(ViewportOp),
+    SetViewports(Vec<ViewportOp>),
     SetScissor(ScissorOp),
+    SetScissors(Vec<ScissorOp>),
     SetStencilReference(u32),
     SetBlendConstants([f32; 4]),
+    SetDepthBounds {
+        min: f32,
+        max: f32,
+    },
     BindGraphicsPipeline(PipelineHandle),
     BindComputePipeline(PipelineHandle),
     BindVertexBuffers {
@@ -265,6 +333,11 @@ pub enum RecordedGpuOp {
     BindDescriptors(BindDescriptorsOp),
     Draw(DrawOp),
     DrawIndexed(DrawIndexedOp),
+    DrawIndirect(DrawIndirectOp),
+    DrawIndexedIndirect(DrawIndexedIndirectOp),
     Dispatch(DispatchOp),
+    DispatchIndirect(DispatchIndirectOp),
+    DrawMeshTasks(DrawMeshTasksOp),
+    DrawMeshTasksIndirect(DrawMeshTasksIndirectOp),
     MemoryBarrier(MemoryBarrierOp),
 }

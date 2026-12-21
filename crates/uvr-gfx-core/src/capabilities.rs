@@ -122,6 +122,7 @@ pub struct DeviceLimits {
     pub max_push_constants_size: u32,
     pub max_descriptor_set_update_after_bind_samplers: u32,
     pub max_per_stage_descriptor_update_after_bind_samplers: u32,
+    pub max_viewports: u32,
 }
 
 bitflags! {
@@ -298,10 +299,14 @@ bitflags! {
         const FRAGMENT_STORES_AND_ATOMICS = 1 << 39;
         const VERTEX_PIPELINE_STORES_AND_ATOMICS = 1 << 40;
         const SAMPLER_HEAP_INDEXING = 1 << 41;
+        const MULTI_VIEWPORT = 1 << 42;
+        const MULTI_DRAW_INDIRECT = 1 << 43;
+        const DRAW_INDIRECT_COUNT = 1 << 44;
+        const TASK_SHADERS = 1 << 45;
     }
 }
 
-const GPU_FEATURE_LABELS: [(GpuFeatureFlags, &str); 42] = [
+const GPU_FEATURE_LABELS: [(GpuFeatureFlags, &str); 46] = [
     (GpuFeatureFlags::UNIFIED_MEMORY, "unified_memory"),
     (GpuFeatureFlags::DESCRIPTOR_INDEXING, "descriptor_indexing"),
     (GpuFeatureFlags::MESH_SHADERS, "mesh_shaders"),
@@ -389,6 +394,10 @@ const GPU_FEATURE_LABELS: [(GpuFeatureFlags, &str); 42] = [
         GpuFeatureFlags::SAMPLER_HEAP_INDEXING,
         "sampler_heap_indexing",
     ),
+    (GpuFeatureFlags::MULTI_VIEWPORT, "multi_viewport"),
+    (GpuFeatureFlags::MULTI_DRAW_INDIRECT, "multi_draw_indirect"),
+    (GpuFeatureFlags::DRAW_INDIRECT_COUNT, "draw_indirect_count"),
+    (GpuFeatureFlags::TASK_SHADERS, "task_shaders"),
 ];
 
 impl fmt::Display for GpuFeatureFlags {

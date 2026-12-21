@@ -92,13 +92,26 @@ pub(crate) fn create_view_heap_and_format(
         .invoke_com(heap.iface_id, heap.handle, 9, &[])
         .return_value;
     assert_ne!(handle, 0);
+    let rtv_desc = crate::abi::D3D12RtvDescRaw {
+        format: fmt,
+        ..crate::abi::D3D12RtvDescRaw::default()
+    };
+    let dsv_desc = crate::abi::D3D12DsvDescRaw {
+        format: fmt,
+        ..crate::abi::D3D12DsvDescRaw::default()
+    };
+    let desc_ptr = if create_slot == 21 {
+        ptr_u64(&raw const dsv_desc)
+    } else {
+        ptr_u64(&raw const rtv_desc)
+    };
     assert_eq!(
         module
             .invoke_com(
                 dev.iface_id,
                 dev.handle,
                 create_slot,
-                &[0, ptr_u64(&raw const fmt), handle],
+                &[0, desc_ptr, handle]
             )
             .return_value,
         HRESULT_S_OK

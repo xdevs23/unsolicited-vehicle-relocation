@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 use uvr_bridge_abi::{ComInterfaceId, clear_com_vtables};
 use uvr_gfx_core::{
     GraphicsBackendConsumer, PipelineResolverFactoryConsumer, PresentSurfaceProviderConsumer,
-    RecordedGpuOp,
+    RecordedGpuOp, ResolveImageOp,
 };
 use uvr_runtime_core::{ComDispatcher, CreatedComObject};
 
@@ -14,6 +14,7 @@ use crate::abi::{
     D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_DIMENSION_TEXTURE2D,
     D3D12_RESOURCE_DIMENSION_TEXTURE3D, D3D12CommandQueueDesc, D3D12ResourceDesc, DxgiSampleDesc,
 };
+use crate::error::HRESULT_E_INVALIDARG;
 use crate::guids::IID_ID3D12DEVICE;
 use crate::tests::mock_gfx::{MockGpuState, MockGraphicsBackend, MockPresentSurfaceProvider};
 use crate::tests::render_present_tests::{committed_resource, ok_slot};
@@ -201,4 +202,131 @@ fn copy_resource_preserves_source_texel_extents_for_compressed_uncompressed_and_
         ]
     );
     release_all(fx, vec![vol_dst, vol_src, bc7, rgba32]);
+}
+
+fn record_resolve_subresource(
+    fx: &CopyFixture,
+    dst: CreatedComObject,
+    dst_subresource: u32,
+    src: CreatedComObject,
+    src_subresource: u32,
+    format: u32,
+) -> u64 {
+    let dst_proxy = make_proxy(ComInterfaceId::D3D12Resource, dst.handle);
+    let src_proxy = make_proxy(ComInterfaceId::D3D12Resource, src.handle);
+    fx.module
+        .invoke_com(
+            fx.cmd.iface_id,
+            fx.cmd.handle,
+            19,
+            &[
+                ptr_u64(&raw const dst_proxy),
+                u64::from(dst_subresource),
+                ptr_u64(&raw const src_proxy),
+                u64::from(src_subresource),
+                u64::from(format),
+            ],
+        )
+        .return_value
+}
+
+#[test]
+fn resolve_subresource_decodes_subresources_materializes_and_marks_dst_written() {
+    let fx = setup_copy_fixture();
+    let mut src_desc = tex_desc(D3D12_RESOURCE_DIMENSION_TEXTURE2D, 64, 32, 3, 1, 28);
+    src_desc.sample_desc = DxgiSampleDesc {
+        count: 4,
+        quality: 0,
+    };
+    let dst_desc = tex_desc(D3D12_RESOURCE_DIMENSION_TEXTURE2D, 128, 64, 4, 4, 28);
+    let src = committed_resource(&fx.module, fx.dev, D3D12_HEAP_TYPE_DEFAULT, &src_desc);
+    let dst = committed_resource(&fx.module, fx.dev, D3D12_HEAP_TYPE_DEFAULT, &dst_desc);
+
+    let src_subresource = 1;
+    let dst_subresource = 2 * 4 + 1;
+    let hr = record_resolve_subresource(&fx, dst, dst_subresource, src, src_subresource, 28);
+    assert_eq!(hr, 0);
+
+    let ops = submit_and_take_ops(&fx);
+    let tables = match fx.module.inner.lock_tables() {
+        Ok(guard) => guard,
+        Err(err) => panic!("tables poisoned: {err}"),
+    };
+    let Some(src_image) = tables.resources.get(&src.handle).and_then(|r| r.gpu_image) else {
+        panic!("expected src resource to be materialized as an image");
+    };
+    let Some(dst_image) = tables.resources.get(&dst.handle).and_then(|r| r.gpu_image) else {
+        panic!("expected dst resource to be materialized as an image");
+    };
+    let dst_written = tables
+        .devices
+        .get(&fx.dev.handle)
+        .and_then(|d| d.image_sync.get(&dst_image))
+        .is_some_and(|s| s.gpu_written);
+    let src_written = tables
+        .devices
+        .get(&fx.dev.handle)
+        .and_then(|d| d.image_sync.get(&src_image))
+        .is_some_and(|s| s.gpu_written);
+    drop(tables);
+
+    assert!(dst_written);
+    assert!(!src_written);
+    assert_eq!(
+        ops,
+        vec![RecordedGpuOp::ResolveImage(ResolveImageOp {
+            src_image,
+            src_mip_level: 0,
+            src_array_layer: 1,
+            dst_image,
+            dst_mip_level: 1,
+            dst_array_layer: 2,
+            width: 64,
+            height: 32,
+        })]
+    );
+    release_all(fx, vec![dst, src]);
+}
+
+#[test]
+fn resolve_subresource_rejects_short_args_and_invalid_plane_slice() {
+    let fx = setup_copy_fixture();
+    let desc = tex_desc(D3D12_RESOURCE_DIMENSION_TEXTURE2D, 32, 32, 1, 2, 28);
+    let src = committed_resource(&fx.module, fx.dev, D3D12_HEAP_TYPE_DEFAULT, &desc);
+    let dst = committed_resource(&fx.module, fx.dev, D3D12_HEAP_TYPE_DEFAULT, &desc);
+
+    let dst_proxy = make_proxy(ComInterfaceId::D3D12Resource, dst.handle);
+    let src_proxy = make_proxy(ComInterfaceId::D3D12Resource, src.handle);
+    assert_eq!(
+        fx.module
+            .invoke_com(
+                fx.cmd.iface_id,
+                fx.cmd.handle,
+                19,
+                &[
+                    ptr_u64(&raw const dst_proxy),
+                    0,
+                    ptr_u64(&raw const src_proxy),
+                    0,
+                ],
+            )
+            .return_value,
+        HRESULT_E_INVALIDARG
+    );
+    assert_eq!(
+        record_resolve_subresource(&fx, dst, 2, src, 0, 28),
+        HRESULT_E_INVALIDARG
+    );
+    assert_eq!(
+        record_resolve_subresource(&fx, dst, 0, src, 2, 28),
+        HRESULT_E_INVALIDARG
+    );
+    assert_eq!(
+        record_resolve_subresource(&fx, dst, 0, src, 0, 0),
+        HRESULT_E_INVALIDARG
+    );
+
+    let ops = submit_and_take_ops(&fx);
+    assert_eq!(ops, [] as [RecordedGpuOp; 0]);
+    release_all(fx, vec![dst, src]);
 }

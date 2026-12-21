@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: MIT
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::num::NonZeroU64;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use uvr_gfx_core::{
-    ContentDigest, GraphicsDevice, PipelineStateDescriptor, RootArgumentLayout, SamplerDesc,
-    SamplerHeapSetHandle, SubmissionTicket,
+    BufferHandle, ContentDigest, GraphicsDevice, PipelineStateDescriptor, RootArgumentLayout,
+    SamplerDesc, SamplerHeapSetHandle, SubmissionTicket,
 };
 use uvr_guest_mem::GuestBuffer;
 
@@ -111,11 +111,120 @@ pub struct QueryHeapState {
     pub desc: D3D12QueryHeapDesc,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum IndirectActionKind {
+    Draw,
+    DrawIndexed,
+    Dispatch,
+    DispatchMesh,
+    DispatchRays,
+    ConsoleExtended { arg_type: u32 },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum IndirectArgumentDesc {
+    Draw,
+    DrawIndexed,
+    Dispatch,
+    DispatchMesh,
+    DispatchRays,
+    ConsoleExtended {
+        arg_type: u32,
+        data: [u32; 3],
+    },
+    VertexBufferView {
+        slot: u32,
+    },
+    IndexBufferView,
+    Constant {
+        root_parameter_index: u32,
+        dest_offset_in_32bit_values: u32,
+        num_32bit_values_to_set: u32,
+    },
+    ConstantBufferView {
+        root_parameter_index: u32,
+    },
+    ShaderResourceView {
+        root_parameter_index: u32,
+    },
+    UnorderedAccessView {
+        root_parameter_index: u32,
+    },
+    IncrementingConstant {
+        root_parameter_index: u32,
+        dest_offset_in_32bit_values: u32,
+    },
+}
+
+impl IndirectArgumentDesc {
+    #[must_use]
+    pub const fn action_kind(self) -> Option<IndirectActionKind> {
+        match self {
+            Self::Draw => Some(IndirectActionKind::Draw),
+            Self::DrawIndexed => Some(IndirectActionKind::DrawIndexed),
+            Self::Dispatch => Some(IndirectActionKind::Dispatch),
+            Self::DispatchMesh => Some(IndirectActionKind::DispatchMesh),
+            Self::DispatchRays => Some(IndirectActionKind::DispatchRays),
+            Self::ConsoleExtended { arg_type, .. } => {
+                Some(IndirectActionKind::ConsoleExtended { arg_type })
+            }
+            Self::VertexBufferView { .. }
+            | Self::IndexBufferView
+            | Self::Constant { .. }
+            | Self::ConstantBufferView { .. }
+            | Self::ShaderResourceView { .. }
+            | Self::UnorderedAccessView { .. }
+            | Self::IncrementingConstant { .. } => None,
+        }
+    }
+
+    #[must_use]
+    pub const fn byte_size(self) -> Option<u32> {
+        match self {
+            Self::Draw | Self::VertexBufferView { .. } | Self::IndexBufferView => Some(16),
+            Self::DrawIndexed => Some(20),
+            Self::Dispatch | Self::DispatchMesh => Some(12),
+            Self::DispatchRays => Some(104),
+            Self::Constant {
+                num_32bit_values_to_set,
+                ..
+            } => num_32bit_values_to_set.checked_mul(4),
+            Self::ConstantBufferView { .. }
+            | Self::ShaderResourceView { .. }
+            | Self::UnorderedAccessView { .. } => Some(8),
+            Self::IncrementingConstant { .. } | Self::ConsoleExtended { .. } => Some(0),
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct IndirectDiagnosticState {
+    pub prefix_signatures: HashSet<u64>,
+    pub console_action_types: HashSet<u32>,
+    pub dispatch_count_buffer: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum UmaStagingSlotState {
+    Idle,
+    Reserved,
+    InFlight(SubmissionTicket),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UmaStagingSlot {
+    pub buffer: BufferHandle,
+    pub capacity: u64,
+    pub(crate) state: UmaStagingSlotState,
+}
+
 pub struct CommandSignatureState {
     pub meta: ObjectMeta,
     pub device_handle: u64,
     pub byte_stride: u32,
     pub num_argument_descs: u32,
+    pub arguments: Vec<IndirectArgumentDesc>,
+    pub action_kind: IndirectActionKind,
 }
 
 pub struct BlobState {

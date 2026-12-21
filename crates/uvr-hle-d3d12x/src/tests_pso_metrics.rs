@@ -38,6 +38,13 @@ fn resolve_tracks_paired_tokens_and_skips_non_compilable_jobs_in_batch() {
             PrimitiveTopology::TriangleList,
         ),
         make_job(
+            PipelineKind::Mesh,
+            [0xbc, 1, 2, 3],
+            false,
+            false,
+            PrimitiveTopology::Undefined,
+        ),
+        make_job(
             PipelineKind::Compute,
             [0xcc, 1, 2, 3],
             false,
@@ -63,7 +70,7 @@ fn resolve_tracks_paired_tokens_and_skips_non_compilable_jobs_in_batch() {
     resolve_submitted_pipelines(&inner, 0, &resolver, &jobs);
 
     let activities = sink.activities();
-    assert_eq!(activities.len(), 4);
+    assert_eq!(activities.len(), 6);
     let mut started: BTreeMap<u64, ShaderCompileActivity> = BTreeMap::new();
     let mut ended: BTreeSet<u64> = BTreeSet::new();
     for (token, activity) in activities {
@@ -74,10 +81,10 @@ fn resolve_tracks_paired_tokens_and_skips_non_compilable_jobs_in_batch() {
             assert!(ended.insert(token));
         }
     }
-    assert_eq!(started.len(), 2);
-    assert_eq!(ended.len(), 2);
+    assert_eq!(started.len(), 3);
+    assert_eq!(ended.len(), 3);
     let batch_indices: BTreeSet<u32> = started.values().map(|a| a.batch_index).collect();
-    assert_eq!(batch_indices, BTreeSet::from([1, 2]));
+    assert_eq!(batch_indices, BTreeSet::from([1, 2, 3]));
     let mut observed: Vec<(ShaderCompileKind, [u8; 4], u32)> = started
         .values()
         .map(|a| (a.kind, a.digest_prefix, a.batch_total))
@@ -86,15 +93,16 @@ fn resolve_tracks_paired_tokens_and_skips_non_compilable_jobs_in_batch() {
     assert_eq!(
         observed,
         vec![
-            (ShaderCompileKind::Graphics, [0xaa, 1, 2, 3], 2),
-            (ShaderCompileKind::Compute, [0xee, 1, 2, 3], 2),
+            (ShaderCompileKind::Graphics, [0xaa, 1, 2, 3], 3),
+            (ShaderCompileKind::Mesh, [0xbb, 1, 2, 3], 3),
+            (ShaderCompileKind::Compute, [0xee, 1, 2, 3], 3),
         ]
     );
-    assert_eq!(sink.count_metric(DxMetricKind::ShaderCompileStart), 2);
-    assert_eq!(sink.count_metric(DxMetricKind::ShaderCompileDone), 2);
-    assert_eq!(sink.count_metric(DxMetricKind::ShaderCompiled), 2);
+    assert_eq!(sink.count_metric(DxMetricKind::ShaderCompileStart), 3);
+    assert_eq!(sink.count_metric(DxMetricKind::ShaderCompileDone), 3);
+    assert_eq!(sink.count_metric(DxMetricKind::ShaderCompiled), 3);
     assert_eq!(sink.count_metric(DxMetricKind::ShaderCacheHit), 0);
-    assert_eq!(sink.count_metric(DxMetricKind::ShaderCompileFailed), 1);
+    assert_eq!(sink.count_metric(DxMetricKind::ShaderCompileFailed), 0);
 }
 
 #[test]
@@ -172,7 +180,7 @@ fn resolve_skips_activity_and_metrics_when_metrics_disabled() {
 
     resolve_submitted_pipelines(&inner, 0, &resolver, &jobs);
 
-    assert_eq!(resolver.calls.load(Ordering::SeqCst), 2);
+    assert_eq!(resolver.calls.load(Ordering::SeqCst), 3);
     assert_eq!(sink.activities(), Vec::new());
     assert_eq!(sink.dx_metrics(), Vec::new());
 }
@@ -234,7 +242,7 @@ fn resolve_snapshots_pipeline_cache_only_when_newly_compiled() {
 
     let compiled = StubResolver::with_cache_hit(false);
     resolve_submitted_pipelines(&inner, 0, &compiled, &jobs);
-    assert_eq!(compiled.snapshot_schedules.load(Ordering::SeqCst), 1);
+    assert_eq!(compiled.snapshot_schedules.load(Ordering::SeqCst), 2);
     assert_eq!(compiled.snapshot_persists.load(Ordering::SeqCst), 0);
 
     let cached = StubResolver::with_cache_hit(true);

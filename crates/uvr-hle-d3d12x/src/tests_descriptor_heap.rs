@@ -10,8 +10,10 @@ use uvr_runtime_core::{
 use super::pso_tests::{expect_u64, make_dummy_dxbc, push_stream_shader};
 use crate::D3D12XModule;
 use crate::abi::{
-    D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, D3D12CommandSignatureDesc, D3D12DescriptorHeapDesc,
-    D3D12QueryHeapDesc, XALLOC_D3D_DESCRIPTOR_HEAP_ATTRS, descriptor_increment_size,
+    D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT,
+    D3D12_INDIRECT_ARGUMENT_TYPE_DRAW, D3D12CommandSignatureDesc, D3D12DescriptorHeapDesc,
+    D3D12IndirectArgumentDescRaw, D3D12QueryHeapDesc, XALLOC_D3D_DESCRIPTOR_HEAP_ATTRS,
+    descriptor_increment_size,
 };
 use crate::error::{
     HRESULT_E_FAIL, HRESULT_E_INVALIDARG, HRESULT_E_NOINTERFACE, HRESULT_E_OUTOFMEMORY,
@@ -355,10 +357,20 @@ fn create_command_signature_supports_object_slots_and_release() {
     assert_eq!(zero_out.return_value, HRESULT_E_INVALIDARG);
     assert!(zero_out.created_object.is_none());
 
+    let arg_descs = [
+        D3D12IndirectArgumentDescRaw {
+            arg_type: D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT,
+            data: [0, 0, 1],
+        },
+        D3D12IndirectArgumentDescRaw {
+            arg_type: D3D12_INDIRECT_ARGUMENT_TYPE_DRAW,
+            data: [0; 3],
+        },
+    ];
     let valid_desc = D3D12CommandSignatureDesc {
         byte_stride: 20,
         num_argument_descs: 2,
-        argument_descs_ptr: 0,
+        argument_descs_ptr: ptr_u64(arg_descs.as_ptr()),
         node_mask: 1,
     };
     let null_ptr_out = module.invoke_com(

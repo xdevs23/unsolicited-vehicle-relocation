@@ -32,6 +32,7 @@ use crate::sync::CompletionEngine;
 pub struct PipelineTable {
     format_support: FormatSupport,
     creation_feedback: bool,
+    use_viewport_with_count: bool,
     pipeline_cache: RwLock<vk::PipelineCache>,
     state: Mutex<PipelineTableState>,
 }
@@ -41,6 +42,7 @@ impl PipelineTable {
         device: &ash::Device,
         format_support: FormatSupport,
         creation_feedback: bool,
+        use_viewport_with_count: bool,
     ) -> Result<Self, VulkanError> {
         let info = vk::PipelineCacheCreateInfo::default();
         // SAFETY: `device` is a live logical device and empty `PipelineCacheCreateInfo` borrows nothing.
@@ -49,6 +51,7 @@ impl PipelineTable {
         Ok(Self {
             format_support,
             creation_feedback,
+            use_viewport_with_count,
             pipeline_cache: RwLock::new(pipeline_cache),
             state: Mutex::new(PipelineTableState::new()),
         })
@@ -203,6 +206,7 @@ impl PipelineTable {
                 caps,
                 format_support: self.format_support,
                 creation_feedback: self.creation_feedback,
+                use_viewport_with_count: self.use_viewport_with_count,
             };
             create_raw_gpl_library(&ctx, part, pin.vk_layout())?
         };
@@ -368,6 +372,7 @@ impl PipelineTable {
                 caps,
                 format_support: self.format_support,
                 creation_feedback: self.creation_feedback,
+                use_viewport_with_count: self.use_viewport_with_count,
             };
             create_raw_monolithic_graphics_pipeline(&ctx, desc, variant, stages, pin.vk_layout())?
         };

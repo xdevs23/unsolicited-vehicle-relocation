@@ -13,10 +13,10 @@ use crate::pipeline_formats::{
     map_sample_count, resolve_color_formats, resolve_depth_stencil_formats,
 };
 use crate::pipeline_state::{
-    FRAGMENT_OUTPUT_DYNAMIC_STATES, FRAGMENT_SHADER_DYNAMIC_STATES, PRE_RASTER_DYNAMIC_STATES,
-    ShaderModuleBatch, build_color_blend_attachments, build_depth_stencil_state,
-    build_multisample_state, build_rasterization_state, build_stage_create_info,
-    build_vertex_input_data, prepare_shader_stage,
+    FRAGMENT_OUTPUT_DYNAMIC_STATES, ShaderModuleBatch, build_color_blend_attachments,
+    build_depth_stencil_state, build_multisample_state, build_rasterization_state,
+    build_stage_create_info, build_vertex_input_data, fragment_shader_dynamic_states,
+    pre_raster_dynamic_states, prepare_shader_stage, viewport_and_scissor_state,
 };
 use crate::probe_queries::FormatSupport;
 
@@ -98,11 +98,9 @@ fn build_pre_raster_library(
     let mut prepared = prepare_shader_stage(&mut modules, ctx.caps, vertex)?;
     let stage_infos = [build_stage_create_info(&mut prepared)];
     let raster_state = build_rasterization_state(ctx.caps, rasterizer)?;
-    let viewport_state = vk::PipelineViewportStateCreateInfo::default()
-        .viewport_count(1)
-        .scissor_count(1);
-    let dynamic_state =
-        vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&PRE_RASTER_DYNAMIC_STATES);
+    let viewport_state = viewport_and_scissor_state(ctx.use_viewport_with_count);
+    let dynamic_state = vk::PipelineDynamicStateCreateInfo::default()
+        .dynamic_states(pre_raster_dynamic_states(ctx.use_viewport_with_count));
     let mut gpl_info = vk::GraphicsPipelineLibraryCreateInfoEXT::default()
         .flags(vk::GraphicsPipelineLibraryFlagsEXT::PRE_RASTERIZATION_SHADERS);
     let mut feedback = PipelineFeedback::default();
@@ -169,7 +167,7 @@ fn build_fragment_shader_library(
     let sample_masks = [*sample_mask];
     let ms_state = build_multisample_state(samples, *alpha_to_coverage_enable, &sample_masks);
     let dynamic_state = vk::PipelineDynamicStateCreateInfo::default()
-        .dynamic_states(&FRAGMENT_SHADER_DYNAMIC_STATES);
+        .dynamic_states(fragment_shader_dynamic_states(ctx.caps));
     let (depth_vk, stencil_vk) = resolve_depth_stencil_formats(*depth_format, ctx.format_support)?;
     let mut rendering_info = vk::PipelineRenderingCreateInfo::default()
         .depth_attachment_format(depth_vk)

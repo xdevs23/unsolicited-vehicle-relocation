@@ -15,9 +15,13 @@ use crate::abi::{
     D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12CommandQueueDesc, D3D12DescriptorHeapDesc,
 };
 use crate::guids::IID_ID3D12DEVICE;
-use crate::pso_abi::D3D12GraphicsPipelineStateDescRaw;
+use crate::pso_abi::{
+    D3D12DepthStencilDesc1Raw, D3D12GraphicsPipelineStateDescRaw, D3D12PipelineStateStreamDescRaw,
+};
 use crate::tests::mock_gfx::{MockGpuState, MockGraphicsBackend, MockPresentSurfaceProvider};
-use crate::tests::pso_tests::{bytecode_ref, make_dummy_dxbc};
+use crate::tests::pso_tests::{
+    bytecode_ref, make_dummy_dxbc, push_stream_bytes, push_stream_shader, raw_as_bytes,
+};
 use crate::tests::render_present_tests::{committed_resource, ok_slot, tex2d_desc};
 use crate::tests::uma_device_tests::StaticPipelineResolverFactory;
 use crate::tests::{create_com_obj, create_device_with_iid, make_proxy, ptr_u64};
@@ -250,6 +254,181 @@ fn execute_bundle_inherits_and_propagates_stencil_ref_and_blend_factor() {
     fx.module.release_com(bundle.iface_id, bundle.handle);
     fx.module
         .release_com(bundle_alloc.iface_id, bundle_alloc.handle);
+    for obj in fx.owned {
+        fx.module.release_com(obj.iface_id, obj.handle);
+    }
+}
+
+fn submit_and_take_depth_bounds(fx: &OmFixture) -> Vec<(f32, f32)> {
+    ok_slot(&fx.module, fx.cmd, 9, &[]);
+    let cmd_proxy = make_proxy(ComInterfaceId::D3D12GraphicsCommandList, fx.cmd.handle);
+    let lists = [ptr_u64(&raw const cmd_proxy)];
+    ok_slot(&fx.module, fx.queue, 10, &[1, ptr_u64(lists.as_ptr())]);
+    let mut guard = match fx.mock_state.lock() {
+        Ok(g) => g,
+        Err(err) => panic!("mock state poisoned: {err}"),
+    };
+    let mut bounds = Vec::new();
+    for op in guard.submitted_ops.drain(..) {
+        if let RecordedGpuOp::SetDepthBounds { min, max } = op {
+            bounds.push((min, max));
+        }
+    }
+    bounds
+}
+
+fn set_depth_bounds(module: &D3D12XModule, cmd: CreatedComObject, slot: u16, min: f32, max: f32) {
+    ok_slot(
+        module,
+        cmd,
+        slot,
+        &[u64::from(min.to_bits()), u64::from(max.to_bits())],
+    );
+}
+
+#[test]
+fn om_set_depth_bounds_emits_ops_and_resets_on_clear_and_reset() {
+    let fx = setup_om_fixture();
+
+    bind_rtv_and_draw(&fx.module, fx.cmd, fx.rtv_h);
+    set_depth_bounds(&fx.module, fx.cmd, 66, 0.2, 0.8);
+    bind_rtv_and_draw(&fx.module, fx.cmd, fx.rtv_h);
+    set_depth_bounds(&fx.module, fx.cmd, 70, 0.35, 0.65);
+    bind_rtv_and_draw(&fx.module, fx.cmd, fx.rtv_h);
+
+    let pso_proxy = make_proxy(ComInterfaceId::D3D12PipelineState, fx.pso.handle);
+    ok_slot(&fx.module, fx.cmd, 11, &[ptr_u64(&raw const pso_proxy)]);
+    bind_rtv_and_draw(&fx.module, fx.cmd, fx.rtv_h);
+
+    assert_eq!(
+        submit_and_take_depth_bounds(&fx),
+        vec![(0.2, 0.8), (0.35, 0.65)]
+    );
+
+    let alloc_proxy = make_proxy(ComInterfaceId::D3D12CommandAllocator, fx.alloc.handle);
+    ok_slot(
+        &fx.module,
+        fx.cmd,
+        10,
+        &[
+            ptr_u64(&raw const alloc_proxy),
+            ptr_u64(&raw const pso_proxy),
+        ],
+    );
+    set_depth_bounds(&fx.module, fx.cmd, 66, 0.1, 0.9);
+    ok_slot(&fx.module, fx.cmd, 9, &[]);
+    ok_slot(
+        &fx.module,
+        fx.cmd,
+        10,
+        &[
+            ptr_u64(&raw const alloc_proxy),
+            ptr_u64(&raw const pso_proxy),
+        ],
+    );
+    bind_rtv_and_draw(&fx.module, fx.cmd, fx.rtv_h);
+
+    assert_eq!(submit_and_take_depth_bounds(&fx), [] as [(f32, f32); 0]);
+
+    for obj in fx.owned {
+        fx.module.release_com(obj.iface_id, obj.handle);
+    }
+}
+
+#[test]
+fn execute_bundle_inherits_and_propagates_depth_bounds() {
+    let fx = setup_om_fixture();
+    let mut out_slot = 0u64;
+    let bundle_alloc = create_com_obj(&fx.module, fx.dev, 9, &[1, 0, ptr_u64(&raw mut out_slot)]);
+    let bundle_alloc_proxy = make_proxy(ComInterfaceId::D3D12CommandAllocator, bundle_alloc.handle);
+    let pso_proxy = make_proxy(ComInterfaceId::D3D12PipelineState, fx.pso.handle);
+    let bundle = create_com_obj(
+        &fx.module,
+        fx.dev,
+        12,
+        &[
+            0,
+            1,
+            ptr_u64(&raw const bundle_alloc_proxy),
+            ptr_u64(&raw const pso_proxy),
+            0,
+            ptr_u64(&raw mut out_slot),
+        ],
+    );
+
+    ok_slot(&fx.module, bundle, 20, &[4]);
+    ok_slot(&fx.module, bundle, 12, &[3, 1, 0, 0]);
+    set_depth_bounds(&fx.module, bundle, 70, 0.4, 0.6);
+    ok_slot(&fx.module, bundle, 12, &[3, 1, 0, 0]);
+    ok_slot(&fx.module, bundle, 9, &[]);
+
+    ok_slot(
+        &fx.module,
+        fx.cmd,
+        50,
+        &[1, ptr_u64(&raw const fx.rtv_h), 1, 0],
+    );
+    ok_slot(&fx.module, fx.cmd, 20, &[4]);
+    set_depth_bounds(&fx.module, fx.cmd, 66, 0.1, 0.9);
+    let bundle_proxy = make_proxy(ComInterfaceId::D3D12GraphicsCommandList, bundle.handle);
+    ok_slot(&fx.module, fx.cmd, 27, &[ptr_u64(&raw const bundle_proxy)]);
+    ok_slot(&fx.module, fx.cmd, 12, &[3, 1, 0, 0]);
+
+    assert_eq!(
+        submit_and_take_depth_bounds(&fx),
+        vec![(0.1, 0.9), (0.4, 0.6), (0.4, 0.6)]
+    );
+
+    fx.module.release_com(bundle.iface_id, bundle.handle);
+    fx.module
+        .release_com(bundle_alloc.iface_id, bundle_alloc.handle);
+    for obj in fx.owned {
+        fx.module.release_com(obj.iface_id, obj.handle);
+    }
+}
+
+#[test]
+fn depth_bounds_test_pso_emits_default_range_until_overridden() {
+    let fx = setup_om_fixture();
+    let vs_bc = make_dummy_dxbc(&[(b"SHEX", b"om_depth_bounds_vs")]);
+    let ds1 = D3D12DepthStencilDesc1Raw {
+        depth_bounds_test_enable: 1,
+        ..D3D12DepthStencilDesc1Raw::default()
+    };
+    let mut stream = Vec::new();
+    push_stream_shader(&mut stream, 1, &vs_bc);
+    push_stream_bytes(&mut stream, 14, false, &3u32.to_le_bytes());
+    push_stream_bytes(&mut stream, 21, false, &raw_as_bytes(&ds1));
+    let Ok(stream_bytes) = u64::try_from(stream.len()) else {
+        panic!("stream length fits in u64");
+    };
+    let stream_desc = D3D12PipelineStateStreamDescRaw {
+        size_in_bytes: stream_bytes,
+        stream_ptr: ptr_u64(stream.as_ptr()),
+    };
+    let mut out_slot = 0u64;
+    let db_pso = create_com_obj(
+        &fx.module,
+        fx.dev,
+        47,
+        &[
+            ptr_u64(&raw const stream_desc),
+            0,
+            ptr_u64(&raw mut out_slot),
+        ],
+    );
+    let db_pso_proxy = make_proxy(ComInterfaceId::D3D12PipelineState, db_pso.handle);
+    ok_slot(&fx.module, fx.cmd, 25, &[ptr_u64(&raw const db_pso_proxy)]);
+    bind_rtv_and_draw(&fx.module, fx.cmd, fx.rtv_h);
+    set_depth_bounds(&fx.module, fx.cmd, 66, 0.25, 0.75);
+    bind_rtv_and_draw(&fx.module, fx.cmd, fx.rtv_h);
+
+    assert_eq!(
+        submit_and_take_depth_bounds(&fx),
+        vec![(0.0, 1.0), (0.25, 0.75)]
+    );
+
+    fx.module.release_com(db_pso.iface_id, db_pso.handle);
     for obj in fx.owned {
         fx.module.release_com(obj.iface_id, obj.handle);
     }

@@ -386,3 +386,38 @@ fn effective_rasterizer_disables_culling_only_for_rect_list() {
         front_desc.rasterizer
     );
 }
+
+#[test]
+fn multi_viewport_feature_flag_formats_display_name() {
+    let err = GfxError::UnsupportedFeature {
+        missing: GpuFeatureFlags::MULTI_VIEWPORT,
+    };
+    assert_eq!(
+        err.to_string(),
+        "unsupported graphics features: multi_viewport"
+    );
+}
+
+#[test]
+fn integer_pixel_format_classification_holds() {
+    assert!(PixelFormat::R32Uint.is_uint());
+    assert!(PixelFormat::Rgba8Uint.is_uint());
+    assert!(PixelFormat::Rgb10A2Uint.is_uint());
+    assert!(!PixelFormat::R32Uint.is_sint());
+    assert!(PixelFormat::R32Sint.is_sint());
+    assert!(PixelFormat::Rgba16Sint.is_sint());
+    assert!(!PixelFormat::R32Sint.is_uint());
+    assert!(!PixelFormat::Rgba8Unorm.is_uint());
+    assert!(!PixelFormat::Rgba8Unorm.is_sint());
+    assert!(!PixelFormat::R32Float.is_uint());
+    assert!(!PixelFormat::D24UnormS8Uint.is_uint());
+}
+
+#[test]
+fn indirect_feature_flags_format_display_names() {
+    let flags = GpuFeatureFlags::MULTI_DRAW_INDIRECT | GpuFeatureFlags::DRAW_INDIRECT_COUNT;
+    assert_eq!(
+        flags.to_string(),
+        "multi_draw_indirect, draw_indirect_count"
+    );
+}

@@ -6,13 +6,17 @@ use uvr_runtime_core::{ComDispatcher, CreatedComObject};
 
 use crate::D3D12XModule;
 use crate::abi::{
-    D3D12_DESCRIPTOR_HEAP_TYPE_DSV, D3D12_DESCRIPTOR_HEAP_TYPE_RTV, D3D12CommandQueueDesc,
-    D3D12IndexBufferView, D3D12VertexBufferView, descriptor_increment_size,
+    D3D12_DESCRIPTOR_HEAP_TYPE_DSV, D3D12_DESCRIPTOR_HEAP_TYPE_RTV, D3D12_HEAP_TYPE_UPLOAD,
+    D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH, D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH,
+    D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED, D3D12CommandQueueDesc, D3D12IndexBufferView,
+    D3D12VertexBufferView, descriptor_increment_size,
 };
+use crate::device_queues::tests::{create_action_cmd_sig, indirect_buffer_desc};
 use crate::error::HRESULT_S_OK;
 use crate::pso_abi::D3D12GraphicsPipelineStateDescRaw;
 use crate::tests::pso_telemetry_tests::{create_view_heap_and_format, setup_telemetry_fixture};
 use crate::tests::pso_tests::{bytecode_ref, make_dummy_dxbc};
+use crate::tests::render_present_tests::committed_resource;
 use crate::tests::{create_com_obj, make_proxy, ptr_u64};
 
 fn create_queue_and_alloc(
@@ -373,6 +377,28 @@ fn assert_bundle_and_indirect_events(
     );
 }
 
+fn create_bundle_indirect_sigs(
+    module: &D3D12XModule,
+    dev: CreatedComObject,
+) -> (
+    CreatedComObject,
+    CreatedComObject,
+    CreatedComObject,
+    CreatedComObject,
+) {
+    let draw_idx =
+        create_action_cmd_sig(module, dev, D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED, 20);
+    let disp = create_action_cmd_sig(module, dev, D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH, 12);
+    let mesh = create_action_cmd_sig(module, dev, D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH, 12);
+    let arg_buf = committed_resource(
+        module,
+        dev,
+        D3D12_HEAP_TYPE_UPLOAD,
+        &indirect_buffer_desc(256),
+    );
+    (draw_idx, disp, mesh, arg_buf)
+}
+
 #[test]
 fn execute_bundle_inherits_and_carries_back_state_and_indirect_classifies_by_pso() {
     let fx = setup_telemetry_fixture();
@@ -400,6 +426,8 @@ fn execute_bundle_inherits_and_carries_back_state_and_indirect_classifies_by_pso
     record_override_bundle(&fx.module, bundle, pso_b);
 
     let cmd = create_cmdlist(&fx.module, fx.dev, 0, alloc, None);
+    let (draw_idx_sig, disp_sig, mesh_sig, arg_buf) =
+        create_bundle_indirect_sigs(&fx.module, fx.dev);
     let bundle_proxy = make_proxy(ComInterfaceId::D3D12GraphicsCommandList, bundle.handle);
     let comp_proxy = make_proxy(ComInterfaceId::D3D12PipelineState, fx.comp_pso.handle);
     let mesh_proxy = make_proxy(ComInterfaceId::D3D12PipelineState, fx.mesh_pso.handle);
@@ -413,28 +441,34 @@ fn execute_bundle_inherits_and_carries_back_state_and_indirect_classifies_by_pso
         size_in_bytes: 32,
         format: 42,
     };
+    let draw_p = make_proxy(ComInterfaceId::D3D12CommandSignature, draw_idx_sig.handle);
+    let disp_p = make_proxy(ComInterfaceId::D3D12CommandSignature, disp_sig.handle);
+    let mesh_p = make_proxy(ComInterfaceId::D3D12CommandSignature, mesh_sig.handle);
+    let buf_proxy = make_proxy(ComInterfaceId::D3D12Resource, arg_buf.handle);
+    let buf_p = ptr_u64(&raw const buf_proxy);
     let (rtv_h, dsv_h) = (fx.rtv_h, fx.dsv_h);
-    for (slot, args) in [
+    let calls: &[(u16, &[u64])] = &[
         (
-            50u16,
-            vec![1, ptr_u64(&raw const rtv_h), 0, ptr_u64(&raw const dsv_h)],
+            50,
+            &[1, ptr_u64(&raw const rtv_h), 0, ptr_u64(&raw const dsv_h)],
         ),
-        (20, vec![4]),
-        (48, vec![0, 1, ptr_u64(&raw const vb_caller)]),
-        (47, vec![ptr_u64(&raw const ib_caller)]),
-        (27, vec![ptr_u64(&raw const bundle_proxy)]),
-        (12, vec![3, 1, 0, 0]),
-        (14, vec![1, 1, 1]),
-        (83, vec![1, 1, 1]),
-        (63, vec![0, 0, 0, 0, 0, 0]),
-        (63, vec![0, 2, 0, 0, 0, 0]),
-        (25, vec![ptr_u64(&raw const comp_proxy)]),
-        (12, vec![3, 1, 0, 0]),
-        (63, vec![0, 1, 0, 0, 0, 0]),
-        (25, vec![ptr_u64(&raw const mesh_proxy)]),
-        (63, vec![0, 1, 0, 0, 0, 0]),
-    ] {
-        invoke_ok(&fx.module, cmd, slot, &args);
+        (20, &[4]),
+        (48, &[0, 1, ptr_u64(&raw const vb_caller)]),
+        (47, &[ptr_u64(&raw const ib_caller)]),
+        (27, &[ptr_u64(&raw const bundle_proxy)]),
+        (12, &[3, 1, 0, 0]),
+        (14, &[1, 1, 1]),
+        (83, &[1, 1, 1]),
+        (61, &[ptr_u64(&raw const draw_p), 0, buf_p, 0, 0, 0]),
+        (61, &[ptr_u64(&raw const draw_p), 2, buf_p, 0, 0, 0]),
+        (25, &[ptr_u64(&raw const comp_proxy)]),
+        (12, &[3, 1, 0, 0]),
+        (61, &[ptr_u64(&raw const disp_p), 1, buf_p, 0, 0, 0]),
+        (25, &[ptr_u64(&raw const mesh_proxy)]),
+        (61, &[ptr_u64(&raw const mesh_p), 1, buf_p, 0, 0, 0]),
+    ];
+    for &(slot, args) in calls {
+        invoke_ok(&fx.module, cmd, slot, args);
     }
 
     submit_one_list(&fx.module, queue, cmd);
@@ -447,6 +481,10 @@ fn execute_bundle_inherits_and_carries_back_state_and_indirect_classifies_by_pso
         bundle_alloc,
         alloc,
         queue,
+        arg_buf,
+        mesh_sig,
+        disp_sig,
+        draw_idx_sig,
         pso_b,
         fx.dsv_heap,
         fx.rtv_heap,

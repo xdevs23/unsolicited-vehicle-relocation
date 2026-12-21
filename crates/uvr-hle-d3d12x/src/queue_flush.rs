@@ -17,7 +17,7 @@ use crate::error::D3D12XError;
 use crate::global_va_table::recorded_ops_use_global_va_table;
 use crate::state::{
     BoundIndexBuffer, BufferSource, CbvSrvUavDescriptor, ObjectTables, RecordedBufferImageCopy,
-    RecordedCmdOp, RootBindingView, RootViewSource,
+    RecordedCmdOp, RecordedDrawState, RecordedIndirectTarget, RootBindingView, RootViewSource,
 };
 
 const D3D12_MAX_ROOT_CBV_BYTES: u64 = 4096 * 16;
@@ -104,6 +104,27 @@ impl FlushCollector<'_> {
             entry.baseline_pages.push((start_page, end_page));
         }
         Ok(())
+    }
+
+    fn push_draw_state(
+        &mut self,
+        desc_cache: &mut DescriptorTableCache,
+        state: &RecordedDrawState,
+    ) -> Result<(), D3D12XError> {
+        for vb in state.vertex_buffers.iter().flatten() {
+            if let BufferSource::Resource { handle, offset } = vb.source {
+                self.push_range(handle, offset, (vb.size > 0).then_some(vb.size), true)?;
+            }
+        }
+        if let Some(BoundIndexBuffer {
+            source: BufferSource::Resource { handle, offset },
+            size,
+            ..
+        }) = state.index_buffer
+        {
+            self.push_range(handle, offset, (size > 0).then_some(size), true)?;
+        }
+        self.push_root_bindings(desc_cache, state.root_bindings())
     }
 
     fn push_root_bindings(
@@ -219,6 +240,121 @@ impl FlushCollector<'_> {
         }
         Ok(candidates)
     }
+
+    fn push_indirect_op(
+        &mut self,
+        indirect: &crate::state::RecordedIndirectState,
+        desc_cache: &mut DescriptorTableCache,
+    ) -> Result<(), D3D12XError> {
+        let arg_bytes = self
+            .tables
+            .command_signatures
+            .get(&indirect.command_signature)
+            .and_then(|sig| {
+                u64::from(indirect.max_command_count).checked_mul(u64::from(sig.byte_stride))
+            });
+        self.push_range(
+            indirect.arg_buffer_resource,
+            indirect.arg_buffer_offset,
+            arg_bytes,
+            true,
+        )?;
+        if let Some(count_res) = indirect.count_buffer_resource {
+            self.push_range(count_res, indirect.count_buffer_offset, Some(4), true)?;
+        }
+        match &indirect.target {
+            RecordedIndirectTarget::Graphics(state) => self.push_draw_state(desc_cache, state),
+            RecordedIndirectTarget::Compute(state) => {
+                self.push_root_bindings(desc_cache, state.root_bindings())
+            }
+        }
+    }
+
+    fn push_op(
+        &mut self,
+        op: &RecordedCmdOp,
+        desc_cache: &mut DescriptorTableCache,
+    ) -> Result<(), D3D12XError> {
+        match op {
+            RecordedCmdOp::CopyBufferRegion {
+                dst_resource,
+                dst_offset,
+                src_resource,
+                src_offset,
+                num_bytes,
+            } => {
+                self.push_range(*src_resource, *src_offset, Some(*num_bytes), true)?;
+                if self
+                    .tables
+                    .resources
+                    .get(src_resource)
+                    .and_then(|r| r.gpu_buffer)
+                    .is_some()
+                {
+                    self.push_range(*dst_resource, *dst_offset, Some(*num_bytes), false)?;
+                }
+            }
+            RecordedCmdOp::CopyResource {
+                dst_resource,
+                src_resource,
+            } => {
+                self.push_range(*src_resource, 0, None, true)?;
+                if let (Some(src), Some(dst)) = (
+                    self.tables.resources.get(src_resource),
+                    self.tables.resources.get(dst_resource),
+                ) && src.gpu_image.is_none()
+                    && dst.gpu_image.is_none()
+                    && src.gpu_buffer.is_some()
+                    && dst.gpu_buffer.is_some()
+                {
+                    let copy_size = src.byte_size.min(dst.byte_size);
+                    self.push_range(*dst_resource, 0, Some(copy_size), false)?;
+                }
+            }
+            RecordedCmdOp::CopyBufferToImage(copy) => {
+                let size = buffer_image_copy_bytes(self.tables, copy);
+                self.push_range(copy.buffer_resource, copy.buffer_offset, size, true)?;
+            }
+            RecordedCmdOp::CopyImageToBuffer(copy) => {
+                if self
+                    .tables
+                    .resources
+                    .get(&copy.image_resource)
+                    .and_then(|r| r.gpu_image)
+                    .is_some()
+                {
+                    let size = buffer_image_copy_bytes(self.tables, copy);
+                    self.push_range(copy.buffer_resource, copy.buffer_offset, size, false)?;
+                }
+            }
+            RecordedCmdOp::Draw { state, .. }
+            | RecordedCmdOp::DrawIndexed { state, .. }
+            | RecordedCmdOp::DispatchMesh { state, .. } => {
+                self.push_draw_state(desc_cache, state)?;
+            }
+            RecordedCmdOp::Dispatch(state) => {
+                self.push_root_bindings(desc_cache, state.root_bindings())?;
+            }
+            RecordedCmdOp::FillBuffer {
+                resource,
+                offset,
+                size,
+                ..
+            } => {
+                self.push_range(*resource, *offset, Some(*size), false)?;
+            }
+            RecordedCmdOp::ExecuteIndirect(indirect) => {
+                self.push_indirect_op(indirect, desc_cache)?;
+            }
+            RecordedCmdOp::CopyImage { .. }
+            | RecordedCmdOp::ResolveSubresource { .. }
+            | RecordedCmdOp::ClearColor { .. }
+            | RecordedCmdOp::ClearDepthStencil { .. }
+            | RecordedCmdOp::MemoryBarrier { .. }
+            | RecordedCmdOp::WriteValue { .. } => {}
+        }
+        Ok(())
+    }
 }
 
 pub(crate) fn snapshot_source_flushes(
@@ -236,86 +372,7 @@ pub(crate) fn snapshot_source_flushes(
         pending: Vec::new(),
     };
     for op in recorded_ops {
-        match op {
-            RecordedCmdOp::CopyBufferRegion {
-                dst_resource,
-                dst_offset,
-                src_resource,
-                src_offset,
-                num_bytes,
-            } => {
-                collector.push_range(*src_resource, *src_offset, Some(*num_bytes), true)?;
-                if tables
-                    .resources
-                    .get(src_resource)
-                    .and_then(|r| r.gpu_buffer)
-                    .is_some()
-                {
-                    collector.push_range(*dst_resource, *dst_offset, Some(*num_bytes), false)?;
-                }
-            }
-            RecordedCmdOp::CopyResource {
-                dst_resource,
-                src_resource,
-            } => {
-                collector.push_range(*src_resource, 0, None, true)?;
-                if let (Some(src), Some(dst)) = (
-                    tables.resources.get(src_resource),
-                    tables.resources.get(dst_resource),
-                ) && src.gpu_image.is_none()
-                    && dst.gpu_image.is_none()
-                    && src.gpu_buffer.is_some()
-                    && dst.gpu_buffer.is_some()
-                {
-                    let copy_size = src.byte_size.min(dst.byte_size);
-                    collector.push_range(*dst_resource, 0, Some(copy_size), false)?;
-                }
-            }
-            RecordedCmdOp::CopyBufferToImage(copy) => {
-                let size = buffer_image_copy_bytes(tables, copy);
-                collector.push_range(copy.buffer_resource, copy.buffer_offset, size, true)?;
-            }
-            RecordedCmdOp::CopyImageToBuffer(copy) => {
-                if tables
-                    .resources
-                    .get(&copy.image_resource)
-                    .and_then(|r| r.gpu_image)
-                    .is_some()
-                {
-                    let size = buffer_image_copy_bytes(tables, copy);
-                    collector.push_range(copy.buffer_resource, copy.buffer_offset, size, false)?;
-                }
-            }
-            RecordedCmdOp::Draw { state, .. } | RecordedCmdOp::DrawIndexed { state, .. } => {
-                for vb in state.vertex_buffers.iter().flatten() {
-                    if let BufferSource::Resource { handle, offset } = vb.source {
-                        collector.push_range(
-                            handle,
-                            offset,
-                            (vb.size > 0).then_some(vb.size),
-                            true,
-                        )?;
-                    }
-                }
-                if let Some(BoundIndexBuffer {
-                    source: BufferSource::Resource { handle, offset },
-                    size,
-                    ..
-                }) = state.index_buffer
-                {
-                    collector.push_range(handle, offset, (size > 0).then_some(size), true)?;
-                }
-                collector.push_root_bindings(desc_cache, state.root_bindings())?;
-            }
-            RecordedCmdOp::Dispatch(state) => {
-                collector.push_root_bindings(desc_cache, state.root_bindings())?;
-            }
-            RecordedCmdOp::CopyImage { .. }
-            | RecordedCmdOp::ClearColor { .. }
-            | RecordedCmdOp::ClearDepthStencil { .. }
-            | RecordedCmdOp::MemoryBarrier { .. }
-            | RecordedCmdOp::WriteValue { .. } => {}
-        }
+        collector.push_op(op, desc_cache)?;
     }
     collector.push_global_va_buffers(recorded_ops)?;
     Ok(SourceFlushSnapshot {

@@ -52,6 +52,10 @@ const ENABLED_FEATURE_PAIRS: &[(SupportedFeatureMask, GpuFeatureFlags)] = &[
         GpuFeatureFlags::MESH_SHADERS,
     ),
     (
+        SupportedFeatureMask::TASK_SHADERS,
+        GpuFeatureFlags::TASK_SHADERS,
+    ),
+    (
         SupportedFeatureMask::TIMELINE_SEMAPHORE,
         GpuFeatureFlags::TIMELINE_SEMAPHORE,
     ),
@@ -167,6 +171,18 @@ const ENABLED_FEATURE_PAIRS: &[(SupportedFeatureMask, GpuFeatureFlags)] = &[
     (
         SupportedFeatureMask::VERTEX_PIPELINE_STORES_AND_ATOMICS,
         GpuFeatureFlags::VERTEX_PIPELINE_STORES_AND_ATOMICS,
+    ),
+    (
+        SupportedFeatureMask::MULTI_VIEWPORT,
+        GpuFeatureFlags::MULTI_VIEWPORT,
+    ),
+    (
+        SupportedFeatureMask::MULTI_DRAW_INDIRECT,
+        GpuFeatureFlags::MULTI_DRAW_INDIRECT,
+    ),
+    (
+        SupportedFeatureMask::DRAW_INDIRECT_COUNT,
+        GpuFeatureFlags::DRAW_INDIRECT_COUNT,
     ),
 ];
 

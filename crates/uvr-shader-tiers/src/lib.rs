@@ -27,6 +27,8 @@ mod tests_global_va;
 #[cfg(test)]
 mod tests_inline_samplers;
 #[cfg(test)]
+mod tests_mesh;
+#[cfg(test)]
 mod tests_mock;
 #[cfg(test)]
 mod tests_sampler_heap;

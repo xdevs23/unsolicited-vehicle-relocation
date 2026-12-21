@@ -178,12 +178,12 @@ pub(crate) fn cmd_clear_depth_stencil_view(
     let Some(device_handle) = tables.command_lists.get(&handle).map(|c| c.device_handle) else {
         return com_err(&D3D12XError::UnknownHandle { handle });
     };
-    let resource = tables
+    let dsv_target = tables
         .devices
         .get(&device_handle)
         .and_then(|dev| dev.dsv_views.get(&dsv_cpu_handle))
-        .and_then(|view| view.resource_handle);
-    if let Some(res_h) = resource {
+        .and_then(|view| view.resource_handle.map(|res| (res, view.subresource)));
+    if let Some((res_h, _)) = dsv_target {
         mark_resource_attachment_usage(&mut tables, res_h, true);
     }
     let cmd = match require_open_cmd(tables.command_lists.get_mut(&handle), handle) {
@@ -194,7 +194,7 @@ pub(crate) fn cmd_clear_depth_stencil_view(
     let Some(rects) = target.into_rects() else {
         return com_ok(HRESULT_S_OK);
     };
-    if let Some(resource) = resource {
+    if let Some((resource, subresource)) = dsv_target {
         let depth = ((flags & D3D12_CLEAR_FLAG_DEPTH) != 0).then_some(depth_val);
         let stencil = ((flags & D3D12_CLEAR_FLAG_STENCIL) != 0).then_some(stencil_val);
         if depth.is_some() || stencil.is_some() {
@@ -203,6 +203,7 @@ pub(crate) fn cmd_clear_depth_stencil_view(
                 depth,
                 stencil,
                 rects,
+                subresource,
             });
         }
     }
@@ -229,7 +230,12 @@ pub(crate) fn cmd_om_set_depth_bounds(
         Ok(c) => c,
         Err(outcome) => return outcome,
     };
-    cmd.last_depth_bounds = Some((f32::from_bits(min_bits), f32::from_bits(max_bits)));
+    let min = f32::from_bits(min_bits);
+    let max = f32::from_bits(max_bits);
+    cmd.last_depth_bounds = Some((
+        if min.is_nan() { 0.0 } else { min },
+        if max.is_nan() { 0.0 } else { max },
+    ));
     com_ok(HRESULT_S_OK)
 }
 
@@ -309,28 +315,23 @@ pub(crate) fn cmd_bind_root_view_va(
     com_ok(HRESULT_S_OK)
 }
 
-pub(crate) fn cmd_om_set_render_targets(
-    inner: &D3D12XInner,
-    handle: u64,
-    args: &[u64],
-) -> ComCallOutcome {
-    let num_rtvs_u32 = arg_u32_at(args, 0).unwrap_or(0);
+fn read_rtv_handles(
+    num_rtvs_u32: u32,
+    rtv_ptr: u64,
+    single_range: bool,
+) -> Result<Vec<u64>, ComCallOutcome> {
     let Ok(num_rtvs) = usize::try_from(num_rtvs_u32) else {
-        return com_ok(HRESULT_E_INVALIDARG);
+        return Err(com_ok(HRESULT_E_INVALIDARG));
     };
     if num_rtvs > D3D12_MAX_RENDER_TARGETS {
-        return com_ok(HRESULT_E_INVALIDARG);
+        return Err(com_ok(HRESULT_E_INVALIDARG));
     }
-    let rtv_ptr = args.get(1).copied().unwrap_or(0);
-    let single_range = arg_u32_at(args, 2).unwrap_or(0) != 0;
-    let dsv_ptr = args.get(3).copied().unwrap_or(0);
-
     let mut rtv_handles = Vec::with_capacity(num_rtvs);
     if num_rtvs > 0 && rtv_ptr != 0 {
         if single_range {
             // SAFETY: Caller passed `pRenderTargetDescriptors` pointing to a base `D3D12_CPU_DESCRIPTOR_HANDLE`.
             let Ok(base) = (unsafe { read_u64(rtv_ptr) }) else {
-                return com_ok(HRESULT_E_INVALIDARG);
+                return Err(com_ok(HRESULT_E_INVALIDARG));
             };
             let inc = u64::from(descriptor_increment_size(D3D12_DESCRIPTOR_HEAP_TYPE_RTV));
             for idx in 0..num_rtvs_u32 {
@@ -338,7 +339,7 @@ pub(crate) fn cmd_om_set_render_targets(
                     .checked_mul(inc)
                     .and_then(|off| base.checked_add(off))
                 else {
-                    return com_ok(HRESULT_E_INVALIDARG);
+                    return Err(com_ok(HRESULT_E_INVALIDARG));
                 };
                 rtv_handles.push(h);
             }
@@ -348,16 +349,32 @@ pub(crate) fn cmd_om_set_render_targets(
                     .checked_mul(8)
                     .and_then(|off| rtv_ptr.checked_add(off))
                 else {
-                    return com_ok(HRESULT_E_INVALIDARG);
+                    return Err(com_ok(HRESULT_E_INVALIDARG));
                 };
                 // SAFETY: Caller guarantees `pRenderTargetDescriptors` holds `num_rtvs` `D3D12_CPU_DESCRIPTOR_HANDLE` entries.
                 let Ok(h) = (unsafe { read_u64(addr) }) else {
-                    return com_ok(HRESULT_E_INVALIDARG);
+                    return Err(com_ok(HRESULT_E_INVALIDARG));
                 };
                 rtv_handles.push(h);
             }
         }
     }
+    Ok(rtv_handles)
+}
+
+pub(crate) fn cmd_om_set_render_targets(
+    inner: &D3D12XInner,
+    handle: u64,
+    args: &[u64],
+) -> ComCallOutcome {
+    let num_rtvs_u32 = arg_u32_at(args, 0).unwrap_or(0);
+    let rtv_ptr = args.get(1).copied().unwrap_or(0);
+    let single_range = arg_u32_at(args, 2).unwrap_or(0) != 0;
+    let dsv_ptr = args.get(3).copied().unwrap_or(0);
+    let rtv_handles = match read_rtv_handles(num_rtvs_u32, rtv_ptr, single_range) {
+        Ok(handles) => handles,
+        Err(outcome) => return outcome,
+    };
     let dsv_handle = if dsv_ptr != 0 {
         // SAFETY: Caller passed non-null `pDepthStencilDescriptor` (`const D3D12_CPU_DESCRIPTOR_HANDLE *`).
         unsafe { read_u64(dsv_ptr) }.ok()
@@ -372,31 +389,36 @@ pub(crate) fn cmd_om_set_render_targets(
     let Some(device_handle) = tables.command_lists.get(&handle).map(|c| c.device_handle) else {
         return com_err(&D3D12XError::UnknownHandle { handle });
     };
-    let (rtv_formats, rtv_resources, dsv_format, dsv_resource) =
+    let (rtv_formats, rtv_resources, rtv_subresources, dsv_format, dsv_resource, dsv_subresource) =
         match tables.devices.get(&device_handle) {
             Some(dev) => {
                 let mut formats = Vec::with_capacity(rtv_handles.len());
                 let mut resources = Vec::with_capacity(rtv_handles.len());
+                let mut subresources = Vec::with_capacity(rtv_handles.len());
                 for h in &rtv_handles {
                     if let Some(view) = dev.rtv_views.get(h).copied() {
                         formats.push(view.format);
                         resources.push(view.resource_handle);
+                        subresources.push(view.subresource);
                     } else {
                         formats.push(PixelFormat::Unknown);
                         resources.push(None);
+                        subresources.push(None);
                     }
                 }
-                let (dsv_fmt, dsv_res) = dsv_handle
+                let (dsv_fmt, dsv_res, dsv_sub) = dsv_handle
                     .and_then(|h| dev.dsv_views.get(&h).copied())
-                    .map_or((PixelFormat::Unknown, None), |v| {
-                        (v.format, v.resource_handle)
+                    .map_or((PixelFormat::Unknown, None, None), |v| {
+                        (v.format, v.resource_handle, v.subresource)
                     });
-                (formats, resources, dsv_fmt, dsv_res)
+                (formats, resources, subresources, dsv_fmt, dsv_res, dsv_sub)
             }
             None => (
                 vec![PixelFormat::Unknown; rtv_handles.len()],
                 vec![None; rtv_handles.len()],
+                vec![None; rtv_handles.len()],
                 PixelFormat::Unknown,
+                None,
                 None,
             ),
         };
@@ -412,7 +434,9 @@ pub(crate) fn cmd_om_set_render_targets(
     };
     cmd.bound_rtv_formats = rtv_formats;
     cmd.bound_rtv_resources = rtv_resources;
+    cmd.bound_rtv_subresources = rtv_subresources;
     cmd.bound_dsv_format = dsv_format;
     cmd.bound_dsv_resource = dsv_resource;
+    cmd.bound_dsv_subresource = dsv_subresource;
     com_ok(HRESULT_S_OK)
 }

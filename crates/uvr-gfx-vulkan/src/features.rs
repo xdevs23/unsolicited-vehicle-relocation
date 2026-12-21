@@ -82,6 +82,10 @@ fn select_core_feature_mask(sup: SupportedFeatureMask, enable_v13: bool) -> Supp
         SupportedFeatureMask::FRAGMENT_STORES_AND_ATOMICS,
         SupportedFeatureMask::VERTEX_PIPELINE_STORES_AND_ATOMICS,
         SupportedFeatureMask::SHADER_SAMPLED_IMAGE_ARRAY_DYNAMIC_INDEXING,
+        SupportedFeatureMask::MULTI_VIEWPORT,
+        SupportedFeatureMask::MULTI_DRAW_INDIRECT,
+        SupportedFeatureMask::DRAW_INDIRECT_COUNT,
+        SupportedFeatureMask::DRAW_INDIRECT_FIRST_INSTANCE,
     ];
     for flag in unconditional {
         if sup.contains(flag) {
@@ -161,6 +165,11 @@ fn enable_core_features(sup: SupportedFeatureMask, enable_v13: bool) -> EnabledC
         )
         .shader_sampled_image_array_dynamic_indexing(
             enabled.contains(SupportedFeatureMask::SHADER_SAMPLED_IMAGE_ARRAY_DYNAMIC_INDEXING),
+        )
+        .multi_viewport(enabled.contains(SupportedFeatureMask::MULTI_VIEWPORT))
+        .multi_draw_indirect(enabled.contains(SupportedFeatureMask::MULTI_DRAW_INDIRECT))
+        .draw_indirect_first_instance(
+            enabled.contains(SupportedFeatureMask::DRAW_INDIRECT_FIRST_INSTANCE),
         );
 
     let vk11 = vk::PhysicalDeviceVulkan11Features::default().storage_buffer16_bit_access(
@@ -199,7 +208,8 @@ fn enable_core_features(sup: SupportedFeatureMask, enable_v13: bool) -> EnabledC
         .shader_float16(enabled.contains(SupportedFeatureMask::SHADER_FLOAT16))
         .sampler_mirror_clamp_to_edge(
             enabled.contains(SupportedFeatureMask::SAMPLER_MIRROR_CLAMP_TO_EDGE),
-        );
+        )
+        .draw_indirect_count(enabled.contains(SupportedFeatureMask::DRAW_INDIRECT_COUNT));
 
     let vk13 = vk::PhysicalDeviceVulkan13Features::default()
         .synchronization2(enabled.contains(SupportedFeatureMask::SYNCHRONIZATION2))

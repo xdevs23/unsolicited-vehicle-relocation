@@ -216,6 +216,7 @@ mod tests {
                 max_push_constants_size: 256,
                 max_descriptor_set_update_after_bind_samplers: 2048,
                 max_per_stage_descriptor_update_after_bind_samplers: 2048,
+                max_viewports: 16,
             },
             queue_families: Vec::new(),
             memory_heaps: Vec::new(),

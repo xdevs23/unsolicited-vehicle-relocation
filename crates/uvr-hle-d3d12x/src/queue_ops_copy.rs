@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 
-use uvr_gfx_core::{BufferCopyOp, BufferImageCopyOp, ImageCopyOp, ImageHandle, RecordedGpuOp};
+use uvr_gfx_core::{
+    BufferCopyOp, BufferImageCopyOp, ImageCopyOp, ImageHandle, RecordedGpuOp, ResolveImageOp,
+};
 use uvr_guest_mem::GuestBuffer;
 
 use crate::abi::{
@@ -10,6 +12,41 @@ use crate::abi::{
 use crate::queue_ops::WrittenResources;
 use crate::resource_subresource::mip_dimensions;
 use crate::state::{ObjectTables, RecordedBufferImageCopy, RecordedCmdOp};
+
+pub(crate) fn fill_cpu_mirror(
+    tables: &ObjectTables,
+    resource: u64,
+    offset: u64,
+    size: u64,
+    value: u32,
+) {
+    let (Ok(off), Ok(len)) = (usize::try_from(offset), usize::try_from(size)) else {
+        return;
+    };
+    if len == 0 || !len.is_multiple_of(4) {
+        return;
+    }
+    let Some(buf) = tables
+        .resources
+        .get(&resource)
+        .and_then(|res| res.cpu_backing.as_ref())
+    else {
+        return;
+    };
+    let word = value.to_le_bytes();
+    let mut pattern = Vec::new();
+    if pattern.try_reserve_exact(len).is_err() {
+        return;
+    }
+    for _ in 0..(len / 4) {
+        pattern.extend_from_slice(&word);
+    }
+    if !buf.write_at(off, &pattern) {
+        eprintln!(
+            "uvr-hle-d3d12x: CPU mirror fill out of bounds dst=0x{resource:x} off={off} len={len}"
+        );
+    }
+}
 
 fn copy_cpu_mirror(
     tables: &mut ObjectTables,
@@ -181,6 +218,88 @@ fn translate_buffer_image_copy(
     })
 }
 
+#[derive(Clone, Copy)]
+struct ResolveSubresourceTarget {
+    resource: u64,
+    mip_level: u32,
+    array_layer: u32,
+}
+
+fn translate_resolve_subresource(
+    tables: &ObjectTables,
+    dst: ResolveSubresourceTarget,
+    src: ResolveSubresourceTarget,
+    gpu_ops: &mut Vec<RecordedGpuOp>,
+    written: &mut WrittenResources,
+) {
+    let Some(src_res) = tables.resources.get(&src.resource) else {
+        return;
+    };
+    let Some(dst_res) = tables.resources.get(&dst.resource) else {
+        return;
+    };
+    let (Some(src_image), Some(dst_image)) = (src_res.gpu_image, dst_res.gpu_image) else {
+        return;
+    };
+    let Some((src_w, src_h, _)) = mip_dimensions(&src_res.desc, src.mip_level) else {
+        return;
+    };
+    let Some((dst_w, dst_h, _)) = mip_dimensions(&dst_res.desc, dst.mip_level) else {
+        return;
+    };
+    if (src_w, src_h) != (dst_w, dst_h) {
+        return;
+    }
+    written.push_image(dst_image);
+    gpu_ops.push(RecordedGpuOp::ResolveImage(ResolveImageOp {
+        src_image,
+        src_mip_level: src.mip_level,
+        src_array_layer: src.array_layer,
+        dst_image,
+        dst_mip_level: dst.mip_level,
+        dst_array_layer: dst.array_layer,
+        width: src_w,
+        height: src_h,
+    }));
+}
+
+fn translate_copy_buffer_region(
+    tables: &mut ObjectTables,
+    dst_resource: u64,
+    dst_offset: u64,
+    src_resource: u64,
+    src_offset: u64,
+    num_bytes: u64,
+    gpu_ops: &mut Vec<RecordedGpuOp>,
+) {
+    copy_cpu_mirror(
+        tables,
+        dst_resource,
+        dst_offset,
+        src_resource,
+        src_offset,
+        num_bytes,
+    );
+    if let (Some(src), Some(dst)) = (
+        tables
+            .resources
+            .get(&src_resource)
+            .and_then(|r| r.gpu_buffer),
+        tables
+            .resources
+            .get(&dst_resource)
+            .and_then(|r| r.gpu_buffer),
+    ) {
+        gpu_ops.push(RecordedGpuOp::CopyBuffer(BufferCopyOp {
+            src,
+            src_offset,
+            dst,
+            dst_offset,
+            size: num_bytes,
+        }));
+    }
+}
+
 pub(crate) fn translate_copy_op(
     tables: &mut ObjectTables,
     op: &RecordedCmdOp,
@@ -194,34 +313,15 @@ pub(crate) fn translate_copy_op(
             src_resource,
             src_offset,
             num_bytes,
-        } => {
-            copy_cpu_mirror(
-                tables,
-                *dst_resource,
-                *dst_offset,
-                *src_resource,
-                *src_offset,
-                *num_bytes,
-            );
-            if let (Some(src), Some(dst)) = (
-                tables
-                    .resources
-                    .get(src_resource)
-                    .and_then(|r| r.gpu_buffer),
-                tables
-                    .resources
-                    .get(dst_resource)
-                    .and_then(|r| r.gpu_buffer),
-            ) {
-                gpu_ops.push(RecordedGpuOp::CopyBuffer(BufferCopyOp {
-                    src,
-                    src_offset: *src_offset,
-                    dst,
-                    dst_offset: *dst_offset,
-                    size: *num_bytes,
-                }));
-            }
-        }
+        } => translate_copy_buffer_region(
+            tables,
+            *dst_resource,
+            *dst_offset,
+            *src_resource,
+            *src_offset,
+            *num_bytes,
+            gpu_ops,
+        ),
         RecordedCmdOp::CopyResource {
             dst_resource,
             src_resource,
@@ -266,6 +366,28 @@ pub(crate) fn translate_copy_op(
                 }));
             }
         }
+        RecordedCmdOp::ResolveSubresource {
+            dst_resource,
+            dst_mip_level,
+            dst_array_layer,
+            src_resource,
+            src_mip_level,
+            src_array_layer,
+        } => translate_resolve_subresource(
+            tables,
+            ResolveSubresourceTarget {
+                resource: *dst_resource,
+                mip_level: *dst_mip_level,
+                array_layer: *dst_array_layer,
+            },
+            ResolveSubresourceTarget {
+                resource: *src_resource,
+                mip_level: *src_mip_level,
+                array_layer: *src_array_layer,
+            },
+            gpu_ops,
+            written,
+        ),
         _ => {}
     }
 }

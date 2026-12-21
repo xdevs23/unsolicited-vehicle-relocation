@@ -234,7 +234,7 @@ pub fn handle_check_feature_support(
                 u32::from(
                     d.capabilities()
                         .features
-                        .contains(GpuFeatureFlags::MESH_SHADERS),
+                        .contains(GpuFeatureFlags::MESH_SHADERS | GpuFeatureFlags::TASK_SHADERS),
                 ) * 10
             });
             let data: [u32; 4] = [mesh_tier, 0, 0, 0];
