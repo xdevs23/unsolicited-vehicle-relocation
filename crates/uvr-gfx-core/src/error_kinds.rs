@@ -2,10 +2,31 @@
 
 use std::fmt;
 
-use crate::capabilities::GpuFeatureFlags;
+use crate::capabilities::{GpuFeatureFlags, QueueRole};
 use crate::gpl::{PipelineHandle, PipelineLayoutHandle, PipelineLibraryHandle};
 use crate::pipeline::ShaderStage;
 use crate::pipeline_enums::{PixelFormat, PrimitiveTopology};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum GfxActorRole {
+    Memory,
+    PipelineTable,
+    CompletionTracker,
+    CompletionDriver,
+    Queue(QueueRole),
+}
+
+impl fmt::Display for GfxActorRole {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match *self {
+            Self::Memory => f.write_str("memory"),
+            Self::PipelineTable => f.write_str("pipeline table"),
+            Self::CompletionTracker => f.write_str("completion tracker"),
+            Self::CompletionDriver => f.write_str("completion driver"),
+            Self::Queue(role) => write!(f, "{role:?} queue"),
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum GfxOperation {

@@ -20,6 +20,7 @@ mod depth_copy_stage;
 mod descriptor_arena;
 mod device;
 mod device_create;
+mod device_memory;
 mod device_ops;
 mod error;
 mod ext_features;
@@ -71,6 +72,7 @@ mod swapchain_clear;
 mod swapchain_present;
 mod swapchain_resources;
 mod sync;
+mod sync_queue;
 mod sync_tracker;
 mod sync_uring;
 mod sync_waiter;
@@ -82,6 +84,7 @@ mod wayland_events;
 mod wayland_events_tests;
 mod wayland_hud;
 mod wayland_provider;
+mod wayland_reactor;
 
 use std::sync::Arc;
 

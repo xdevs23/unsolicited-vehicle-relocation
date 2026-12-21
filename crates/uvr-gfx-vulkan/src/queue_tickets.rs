@@ -244,7 +244,9 @@ mod tests {
 
     #[test]
     fn clear_completed_leaves_state_unchanged_when_completion_fails() {
-        let tracker = CompletionTracker::new();
+        let Ok(tracker) = CompletionTracker::new() else {
+            panic!("completion tracker must spawn");
+        };
         let mut tickets = QueueTicketSet::from_slice(&[
             ticket(QueueRole::Graphics, 2),
             ticket(QueueRole::Transfer, 4),

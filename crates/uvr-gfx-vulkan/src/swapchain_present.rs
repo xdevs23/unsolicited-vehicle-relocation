@@ -6,10 +6,14 @@ use uvr_gfx_core::{
     SubmissionTicket, Swapchain,
 };
 
+use crate::allocator::AllocatorContext;
 use crate::command_barrier::{ImageTransition, transition_image_layout};
+use crate::device::MemorySubsystem;
+use crate::device_memory::PresentBlitCommand;
 use crate::error::VulkanError;
 use crate::queue_tickets::QueueTicketSet;
 use crate::swapchain::VulkanSwapchain;
+use crate::sync_queue::QueuePresentRequest;
 
 pub(crate) struct AcquiredSwapchainImage {
     pub vk_swapchain: vk::SwapchainKHR,
@@ -269,18 +273,16 @@ pub(crate) fn finish_present_submission(
     swapchain: &mut VulkanSwapchain,
     acquired: &AcquiredSwapchainImage,
 ) -> Result<(), GfxError> {
-    let swapchains = [acquired.vk_swapchain];
-    let image_indices = [acquired.image_index];
-    let wait_sems = [acquired.present_sem];
-    let present_info = vk::PresentInfoKHR::default()
-        .wait_semaphores(&wait_sems)
-        .swapchains(&swapchains)
-        .image_indices(&image_indices);
+    let request = QueuePresentRequest {
+        swapchain: acquired.vk_swapchain,
+        image_index: acquired.image_index,
+        wait_semaphore: acquired.present_sem,
+    };
 
     match swapchain
         .device
         .completion()
-        .queue_present(&swapchain.swapchain_loader, &present_info)
+        .queue_present(&swapchain.swapchain_loader, request)
     {
         Ok(present_suboptimal) => {
             if acquired.acquire_suboptimal || present_suboptimal {
@@ -302,10 +304,46 @@ pub(crate) fn finish_present_submission(
     }
 }
 
+pub(crate) fn execute_present_blit_on_memory(
+    ctx: &AllocatorContext<'_>,
+    subsystem: &mut MemorySubsystem,
+    command: &PresentBlitCommand,
+) -> Result<SubmissionTicket, VulkanError> {
+    let src = {
+        let rec = subsystem.images.get(command.image)?;
+        BlitSource {
+            image: rec.image,
+            extent: rec.extent,
+            layout: rec.current_layout,
+            aspect: rec.aspect,
+            tickets: rec.tickets,
+        }
+    };
+    let mut all_waits = QueueTicketSet::from_slice(&command.wait_tickets);
+    all_waits.merge(src.tickets.pending_tickets(ctx.completion)?);
+    record_present_blit(
+        ctx.device,
+        command.cmd_buf,
+        command.use_sync2,
+        &src,
+        command.dst_image,
+        command.dst_extent,
+    )?;
+    let ticket = ctx.completion.submit_present_blit(
+        command.cmd_buf,
+        all_waits,
+        command.acquire_sem,
+        command.present_sem,
+    )?;
+    if let Ok(rec) = subsystem.images.get_mut(command.image) {
+        rec.current_layout = vk::ImageLayout::GENERAL;
+        rec.tickets.record(ticket);
+    }
+    Ok(ticket)
+}
+
 fn validate_blit_source(swapchain: &VulkanSwapchain, image: ImageHandle) -> Result<(), GfxError> {
-    swapchain
-        .device
-        .with_memory_state(|_, subsystem| subsystem.images.get(image).map(|_| ()))
+    swapchain.device.memory_actor().validate_image(image)
 }
 
 fn submit_present_image_blit(
@@ -323,42 +361,21 @@ fn submit_present_image_blit(
         width: swapchain.info.extent.width.get(),
         height: swapchain.info.extent.height.get(),
     };
-    let cmd_buf = swapchain.present.cmd_buf;
-    let acquire_sem = swapchain.present.acquire_sem;
-
-    swapchain.device.with_memory_state(|ctx, subsystem| {
-        let src = {
-            let rec = subsystem.images.get(image)?;
-            BlitSource {
-                image: rec.image,
-                extent: rec.extent,
-                layout: rec.current_layout,
-                aspect: rec.aspect,
-                tickets: rec.tickets,
-            }
-        };
-        let mut all_waits = QueueTicketSet::from_slice(wait_tickets);
-        all_waits.merge(src.tickets.pending_tickets(ctx.completion)?);
-        record_present_blit(
-            ctx.device,
-            cmd_buf,
-            use_sync2,
-            &src,
-            acquired.dst_image,
-            dst_extent,
-        )?;
-        let ticket = ctx.completion.submit_present_blit(
-            cmd_buf,
-            all_waits,
-            acquire_sem,
-            acquired.present_sem,
-        )?;
-        if let Ok(rec) = subsystem.images.get_mut(image) {
-            rec.current_layout = vk::ImageLayout::GENERAL;
-            rec.tickets.record(ticket);
-        }
-        Ok(ticket)
-    })
+    let command = PresentBlitCommand {
+        image,
+        wait_tickets: Box::from(wait_tickets),
+        use_sync2,
+        dst_extent,
+        cmd_buf: swapchain.present.cmd_buf,
+        acquire_sem: swapchain.present.acquire_sem,
+        dst_image: acquired.dst_image,
+        present_sem: acquired.present_sem,
+    };
+    let outcome = swapchain
+        .device
+        .memory_actor()
+        .submit_present_blit(command)?;
+    swapchain.device.finish_memory_op(outcome)
 }
 
 pub fn present_swapchain_image(

@@ -1,0 +1,345 @@
+// SPDX-License-Identifier: MIT
+
+use uvr_gfx_core::{
+    BufferDesc, BufferHandle, GfxActorRole, ImageDesc, ImageHandle, MemoryPoolStats, PressureCause,
+    QueueRole, ReclaimOutcome, RecordedGpuOp, SamplerHeapSetHandle, SamplerHeapUpdate,
+    SubmissionTicket,
+};
+
+use super::{
+    MemoryActorContext, MemoryOpOutcome, MemorySubsystem, PresentBlitCommand, SubmitStepOutcome,
+    UploadStepOutcome,
+};
+use crate::allocator::AllocatorContext;
+use crate::command_pool::SubmitResources;
+use crate::depth_copy_stage::stage_cross_format_depth_copies;
+use crate::error::VulkanError;
+use crate::pipeline_table::PipelineTable;
+use crate::staging::{UploadRequest, execute_upload_step};
+use crate::swapchain_present::execute_present_blit_on_memory;
+use crate::sync::QueueStep;
+
+pub(super) trait MemoryBackend: Send + 'static {
+    fn own_allocated_by_heap(&mut self) -> Result<Vec<u64>, VulkanError>;
+    fn memory_stats(&mut self) -> MemoryOpOutcome<MemoryPoolStats>;
+    fn create_buffer(&mut self, desc: BufferDesc) -> MemoryOpOutcome<BufferHandle>;
+    fn destroy_buffer(&mut self, handle: BufferHandle) -> MemoryOpOutcome<()>;
+    fn buffer_device_address(&mut self, handle: BufferHandle) -> Result<u64, VulkanError>;
+    fn create_image(&mut self, desc: ImageDesc) -> MemoryOpOutcome<ImageHandle>;
+    fn destroy_image(&mut self, handle: ImageHandle) -> MemoryOpOutcome<()>;
+    fn create_sampler_heap_set(
+        &mut self,
+        descriptor_count: u32,
+    ) -> Result<SamplerHeapSetHandle, VulkanError>;
+    fn update_sampler_heap_set(
+        &mut self,
+        handle: SamplerHeapSetHandle,
+        updates: &[SamplerHeapUpdate],
+    ) -> Result<(), VulkanError>;
+    fn destroy_sampler_heap_set(&mut self, handle: SamplerHeapSetHandle)
+    -> Result<(), VulkanError>;
+    fn upload_buffer_step(
+        &mut self,
+        dst: BufferHandle,
+        dst_offset: u64,
+        data: Box<[u8]>,
+        len_u64: u64,
+        atom_size: u64,
+    ) -> MemoryOpOutcome<UploadStepOutcome>;
+    fn submit_ops_step(
+        &mut self,
+        role: QueueRole,
+        ops: Box<[RecordedGpuOp]>,
+        wait_tickets: Box<[SubmissionTicket]>,
+        pipelines: &PipelineTable,
+        mesh_shader: Option<&ash::ext::mesh_shader::Device>,
+    ) -> MemoryOpOutcome<SubmitStepOutcome>;
+    fn reclaim_memory(&mut self, target_bytes: u64) -> MemoryOpOutcome<(ReclaimOutcome, Vec<u64>)>;
+    fn validate_image(&mut self, image: ImageHandle) -> Result<(), VulkanError>;
+    fn submit_present_blit(
+        &mut self,
+        command: PresentBlitCommand,
+    ) -> MemoryOpOutcome<SubmissionTicket>;
+    fn destroy_subsystem(&mut self, wait_idle_first: bool);
+}
+
+pub(super) struct VulkanMemoryBackend {
+    context: MemoryActorContext,
+    subsystem: Option<MemorySubsystem>,
+}
+
+impl VulkanMemoryBackend {
+    pub(super) fn new(context: MemoryActorContext, subsystem: MemorySubsystem) -> Self {
+        Self {
+            context,
+            subsystem: Some(subsystem),
+        }
+    }
+
+    fn stopped_outcome<T>() -> MemoryOpOutcome<T> {
+        MemoryOpOutcome {
+            result: Err(VulkanError::actor_stopped(GfxActorRole::Memory)),
+            pressure_events: Vec::new(),
+            own_allocated: Vec::new(),
+        }
+    }
+
+    fn run_with_pressure<T, F>(&mut self, op: F) -> MemoryOpOutcome<T>
+    where
+        F: FnOnce(&AllocatorContext<'_>, &mut MemorySubsystem) -> Result<T, VulkanError>,
+    {
+        let Some(subsystem) = self.subsystem.as_mut() else {
+            return Self::stopped_outcome();
+        };
+        let ctx = self.context.as_allocator_context();
+        let result = op(&ctx, subsystem);
+        let (pressure_events, own_allocated) = subsystem.allocator.take_pressure_events();
+        MemoryOpOutcome {
+            result,
+            pressure_events,
+            own_allocated,
+        }
+    }
+}
+
+impl MemoryBackend for VulkanMemoryBackend {
+    fn own_allocated_by_heap(&mut self) -> Result<Vec<u64>, VulkanError> {
+        let Some(subsystem) = self.subsystem.as_ref() else {
+            return Err(VulkanError::actor_stopped(GfxActorRole::Memory));
+        };
+        Ok(subsystem.allocator.own_allocated_by_heap().to_vec())
+    }
+
+    fn memory_stats(&mut self) -> MemoryOpOutcome<MemoryPoolStats> {
+        self.run_with_pressure(|ctx, subsystem| {
+            let drained = subsystem
+                .allocator
+                .drain_retired(ctx.device, ctx.completion)?;
+            let (staging_cap, staging_in_flight) =
+                subsystem.staging.capacity_and_in_flight(ctx.completion)?;
+            let stats = subsystem.allocator.stats(staging_cap, staging_in_flight);
+            if drained > 0 {
+                subsystem.allocator.queue_pressure_event(
+                    PressureCause::AllocationEvent,
+                    None,
+                    false,
+                );
+            }
+            Ok(stats)
+        })
+    }
+
+    fn create_buffer(&mut self, desc: BufferDesc) -> MemoryOpOutcome<BufferHandle> {
+        self.run_with_pressure(|ctx, subsystem| {
+            subsystem
+                .buffers
+                .create(ctx, &mut subsystem.allocator, &desc)
+        })
+    }
+
+    fn destroy_buffer(&mut self, handle: BufferHandle) -> MemoryOpOutcome<()> {
+        self.run_with_pressure(|ctx, subsystem| {
+            subsystem
+                .buffers
+                .destroy(ctx, &mut subsystem.allocator, handle)
+        })
+    }
+
+    fn buffer_device_address(&mut self, handle: BufferHandle) -> Result<u64, VulkanError> {
+        let Some(subsystem) = self.subsystem.as_ref() else {
+            return Err(VulkanError::actor_stopped(GfxActorRole::Memory));
+        };
+        subsystem
+            .buffers
+            .device_address(&self.context.device, handle)
+    }
+
+    fn create_image(&mut self, desc: ImageDesc) -> MemoryOpOutcome<ImageHandle> {
+        self.run_with_pressure(|ctx, subsystem| {
+            subsystem
+                .images
+                .create(ctx, &mut subsystem.allocator, &desc)
+        })
+    }
+
+    fn destroy_image(&mut self, handle: ImageHandle) -> MemoryOpOutcome<()> {
+        self.run_with_pressure(|ctx, subsystem| {
+            subsystem
+                .images
+                .destroy(ctx, &mut subsystem.allocator, handle)
+        })
+    }
+
+    fn create_sampler_heap_set(
+        &mut self,
+        descriptor_count: u32,
+    ) -> Result<SamplerHeapSetHandle, VulkanError> {
+        let Some(subsystem) = self.subsystem.as_mut() else {
+            return Err(VulkanError::actor_stopped(GfxActorRole::Memory));
+        };
+        subsystem.sampler_heaps.create(
+            &self.context.device,
+            &self.context.capabilities,
+            subsystem.commands.default_sampler(),
+            descriptor_count,
+        )
+    }
+
+    fn update_sampler_heap_set(
+        &mut self,
+        handle: SamplerHeapSetHandle,
+        updates: &[SamplerHeapUpdate],
+    ) -> Result<(), VulkanError> {
+        let Some(subsystem) = self.subsystem.as_mut() else {
+            return Err(VulkanError::actor_stopped(GfxActorRole::Memory));
+        };
+        let (samplers, sampler_caps) = subsystem.commands.samplers_and_caps();
+        subsystem.sampler_heaps.update(
+            &self.context.device,
+            samplers,
+            sampler_caps,
+            handle,
+            updates,
+        )
+    }
+
+    fn destroy_sampler_heap_set(
+        &mut self,
+        handle: SamplerHeapSetHandle,
+    ) -> Result<(), VulkanError> {
+        let Some(subsystem) = self.subsystem.as_mut() else {
+            return Err(VulkanError::actor_stopped(GfxActorRole::Memory));
+        };
+        subsystem
+            .sampler_heaps
+            .destroy(&self.context.device, &self.context.completion, handle)
+    }
+
+    fn upload_buffer_step(
+        &mut self,
+        dst: BufferHandle,
+        dst_offset: u64,
+        data: Box<[u8]>,
+        len_u64: u64,
+        atom_size: u64,
+    ) -> MemoryOpOutcome<UploadStepOutcome> {
+        self.run_with_pressure(|ctx, subsystem| {
+            let req = UploadRequest {
+                dst,
+                dst_offset,
+                data: &data,
+                len_u64,
+                atom_size,
+            };
+            match execute_upload_step(
+                ctx,
+                &mut subsystem.allocator,
+                &mut subsystem.buffers,
+                &mut subsystem.staging,
+                &req,
+            )? {
+                QueueStep::Done(result) => Ok(UploadStepOutcome::Done(result)),
+                QueueStep::Wait(ticket) => Ok(UploadStepOutcome::Wait { ticket, data }),
+            }
+        })
+    }
+
+    fn submit_ops_step(
+        &mut self,
+        role: QueueRole,
+        ops: Box<[RecordedGpuOp]>,
+        wait_tickets: Box<[SubmissionTicket]>,
+        pipelines: &PipelineTable,
+        mesh_shader: Option<&ash::ext::mesh_shader::Device>,
+    ) -> MemoryOpOutcome<SubmitStepOutcome> {
+        self.run_with_pressure(|ctx, subsystem| {
+            let staged_ops = stage_cross_format_depth_copies(ctx, subsystem, &ops)?;
+            let mut resources = SubmitResources {
+                buffers: &mut subsystem.buffers,
+                images: &mut subsystem.images,
+                pipelines,
+                sampler_heaps: &mut subsystem.sampler_heaps,
+                mesh_shader,
+            };
+            match subsystem.commands.submit_ops(
+                ctx,
+                &mut resources,
+                role,
+                staged_ops.as_ref(),
+                &wait_tickets,
+            )? {
+                QueueStep::Done(ticket) => Ok(SubmitStepOutcome::Done(ticket)),
+                QueueStep::Wait(ticket) => Ok(SubmitStepOutcome::Wait {
+                    ticket,
+                    ops,
+                    wait_tickets,
+                }),
+            }
+        })
+    }
+
+    fn reclaim_memory(&mut self, target_bytes: u64) -> MemoryOpOutcome<(ReclaimOutcome, Vec<u64>)> {
+        self.run_with_pressure(|ctx, subsystem| {
+            let staging_shrunk_bytes = subsystem.staging.shrink_on_reclaim(
+                ctx.device,
+                ctx.completion,
+                &mut subsystem.allocator,
+            )?;
+            let (released_bytes, slabs_freed) = subsystem.allocator.reclaim_empty_slabs(
+                ctx.device,
+                ctx.completion,
+                target_bytes,
+            )?;
+            Ok((
+                ReclaimOutcome {
+                    released_bytes,
+                    slabs_freed,
+                    staging_shrunk_bytes,
+                },
+                subsystem.allocator.own_allocated_by_heap().to_vec(),
+            ))
+        })
+    }
+
+    fn validate_image(&mut self, image: ImageHandle) -> Result<(), VulkanError> {
+        let Some(subsystem) = self.subsystem.as_ref() else {
+            return Err(VulkanError::actor_stopped(GfxActorRole::Memory));
+        };
+        subsystem.images.get(image).map(|_| ())
+    }
+
+    fn submit_present_blit(
+        &mut self,
+        command: PresentBlitCommand,
+    ) -> MemoryOpOutcome<SubmissionTicket> {
+        self.run_with_pressure(|ctx, subsystem| {
+            execute_present_blit_on_memory(ctx, subsystem, &command)
+        })
+    }
+
+    fn destroy_subsystem(&mut self, wait_idle_first: bool) {
+        if let Some(mut subsystem) = self.subsystem.take() {
+            if wait_idle_first {
+                // SAFETY: Abrupt teardown or panic unwind must wait for device idle before destroying GPU resources.
+                if let Err(err) = unsafe { self.context.device.device_wait_idle() } {
+                    eprintln!(
+                        "uvr-gfx-vulkan: device_wait_idle failed during memory actor teardown: {err}"
+                    );
+                }
+            }
+            subsystem.depth_copy_scratch = None;
+            subsystem.sampler_heaps.destroy_all(&self.context.device);
+            subsystem.commands.destroy(&self.context.device);
+            subsystem
+                .images
+                .destroy_all(&self.context.device, &mut subsystem.allocator);
+            subsystem
+                .buffers
+                .destroy_all(&self.context.device, &mut subsystem.allocator);
+            subsystem
+                .staging
+                .destroy(&self.context.device, &mut subsystem.allocator);
+            subsystem.allocator.destroy_all(&self.context.device);
+        }
+    }
+}

@@ -2,6 +2,7 @@
 
 use std::num::NonZeroU64;
 use std::os::fd::OwnedFd;
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, mpsc};
 
 use rustix::event::{EventfdFlags, eventfd};
@@ -51,41 +52,39 @@ fn initial_sq_entries_derives_smallest_power_of_two_from_active_queues() {
 
 #[test]
 fn uring_actor_sizes_from_queue_count_and_grows_ring_preserving_inflight_polls() {
-    let tracker_two = Arc::new(CompletionTracker::new());
-    let Ok(mut actor_two) =
-        UringCompletionActor::spawn(Arc::clone(&tracker_two), 2, |_, pt| Some(pt))
+    let Ok(tracker_two) = CompletionTracker::new() else {
+        panic!("completion tracker must spawn");
+    };
+    let tracker_two = Arc::new(tracker_two);
+    let Ok(actor_two) = UringCompletionActor::spawn(Arc::clone(&tracker_two), 2, |_, pt| Some(pt))
     else {
         panic!("io_uring actor must spawn for 2 queues");
     };
-    let initial_two = match actor_two.inbox.lock() {
-        Ok(guard) => guard.ring_sq_entries,
-        Err(err) => panic!("inbox lock poisoned: {err}"),
-    };
-    assert_eq!(initial_two, 4);
+    assert_eq!(actor_two.ring_sq_entries.load(Ordering::Acquire), 4);
     actor_two.shutdown();
 
-    let tracker = Arc::new(CompletionTracker::new());
-    let Ok(mut actor) = UringCompletionActor::spawn(Arc::clone(&tracker), 1, |_, pt| Some(pt))
-    else {
+    let Ok(tracker) = CompletionTracker::new() else {
+        panic!("completion tracker must spawn");
+    };
+    let tracker = Arc::new(tracker);
+    let Ok(actor) = UringCompletionActor::spawn(Arc::clone(&tracker), 1, |_, pt| Some(pt)) else {
         panic!("io_uring actor must spawn for 1 queue");
     };
-    let initial_one = match actor.inbox.lock() {
-        Ok(guard) => guard.ring_sq_entries,
-        Err(err) => panic!("inbox lock poisoned: {err}"),
-    };
+    let initial_one = actor.ring_sq_entries.load(Ordering::Acquire);
     assert_eq!(initial_one, 2);
+    let enqueuer = actor.enqueue_handle();
 
     let mut graphics_signalers = Vec::new();
     for idx in 1..=7u64 {
         let (poll_fd, sig_fd) = make_signal_pair();
-        if let Err(err) = actor.enqueue(QueueRole::Graphics, point(idx), poll_fd) {
+        if let Err(err) = enqueuer.enqueue(QueueRole::Graphics, point(idx), poll_fd) {
             panic!("enqueue graphics {idx} failed: {err}");
         }
         graphics_signalers.push(sig_fd);
     }
 
     let (overflow_poll_fd, overflow_sig_fd) = make_signal_pair();
-    if let Err(err) = actor.enqueue(QueueRole::Transfer, point(1), overflow_poll_fd) {
+    if let Err(err) = enqueuer.enqueue(QueueRole::Transfer, point(1), overflow_poll_fd) {
         panic!("enqueue transfer overflow failed: {err}");
     }
 
@@ -96,10 +95,7 @@ fn uring_actor_sizes_from_queue_count_and_grows_ring_preserving_inflight_polls()
         );
     }
 
-    let grown_sq = match actor.inbox.lock() {
-        Ok(guard) => guard.ring_sq_entries,
-        Err(err) => panic!("inbox lock poisoned: {err}"),
-    };
+    let grown_sq = actor.ring_sq_entries.load(Ordering::Acquire);
     assert!(
         grown_sq > initial_one,
         "expected ring SQ entries to grow beyond {initial_one}, got {grown_sq}"
@@ -117,13 +113,17 @@ fn uring_actor_sizes_from_queue_count_and_grows_ring_preserving_inflight_polls()
 
 #[test]
 fn uring_actor_marks_tracker_failed_when_timeline_confirmation_fails() {
-    let tracker = Arc::new(CompletionTracker::new());
-    let Ok(mut actor) = UringCompletionActor::spawn(Arc::clone(&tracker), 1, |_, _| None) else {
+    let Ok(tracker) = CompletionTracker::new() else {
+        panic!("completion tracker must spawn");
+    };
+    let tracker = Arc::new(tracker);
+    let Ok(actor) = UringCompletionActor::spawn(Arc::clone(&tracker), 1, |_, _| None) else {
         panic!("io_uring actor must spawn");
     };
+    let enqueuer = actor.enqueue_handle();
 
     let (poll_fd, sig_fd) = make_signal_pair();
-    if let Err(err) = actor.enqueue(QueueRole::Graphics, point(1), poll_fd) {
+    if let Err(err) = enqueuer.enqueue(QueueRole::Graphics, point(1), poll_fd) {
         panic!("enqueue failed: {err}");
     }
     signal_raw(&sig_fd);
@@ -142,11 +142,14 @@ fn uring_actor_marks_tracker_failed_when_timeline_confirmation_fails() {
 
 #[test]
 fn uring_actor_drains_remaining_batch_cqes_before_shutdown_on_confirmation_failure() {
-    let tracker = Arc::new(CompletionTracker::new());
+    let Ok(tracker) = CompletionTracker::new() else {
+        panic!("completion tracker must spawn");
+    };
+    let tracker = Arc::new(tracker);
     let (entered_tx, entered_rx) = mpsc::channel();
     let (release_tx, release_rx) = mpsc::channel();
 
-    let Ok(mut actor) = UringCompletionActor::spawn(Arc::clone(&tracker), 2, move |_, pt| {
+    let Ok(actor) = UringCompletionActor::spawn(Arc::clone(&tracker), 2, move |_, pt| {
         if pt == point(1) {
             if entered_tx.send(()).is_err() || release_rx.recv().is_err() {
                 return None;
@@ -158,9 +161,10 @@ fn uring_actor_drains_remaining_batch_cqes_before_shutdown_on_confirmation_failu
     }) else {
         panic!("io_uring actor must spawn");
     };
+    let enqueuer = actor.enqueue_handle();
 
     let (gate_poll_fd, gate_sig_fd) = make_signal_pair();
-    if let Err(err) = actor.enqueue(QueueRole::Graphics, point(1), gate_poll_fd) {
+    if let Err(err) = enqueuer.enqueue(QueueRole::Graphics, point(1), gate_poll_fd) {
         panic!("enqueue gate poll failed: {err}");
     }
     signal_raw(&gate_sig_fd);
@@ -172,10 +176,10 @@ fn uring_actor_drains_remaining_batch_cqes_before_shutdown_on_confirmation_failu
     let (poll_second, sig_second) = make_signal_pair();
     signal_raw(&sig_first);
     signal_raw(&sig_second);
-    if let Err(err) = actor.enqueue(QueueRole::Graphics, point(2), poll_first) {
+    if let Err(err) = enqueuer.enqueue(QueueRole::Graphics, point(2), poll_first) {
         panic!("enqueue first batch poll failed: {err}");
     }
-    if let Err(err) = actor.enqueue(QueueRole::Graphics, point(3), poll_second) {
+    if let Err(err) = enqueuer.enqueue(QueueRole::Graphics, point(3), poll_second) {
         panic!("enqueue second batch poll failed: {err}");
     }
 
@@ -189,4 +193,50 @@ fn uring_actor_drains_remaining_batch_cqes_before_shutdown_on_confirmation_failu
     ));
 
     actor.shutdown();
+}
+
+#[test]
+fn uring_actor_fails_mailbox_queued_polls_on_shutdown_without_hanging() {
+    let Ok(tracker) = CompletionTracker::new() else {
+        panic!("completion tracker must spawn");
+    };
+    let tracker = Arc::new(tracker);
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+
+    let Ok(actor) = UringCompletionActor::spawn(Arc::clone(&tracker), 1, move |_, pt| {
+        if pt == point(1) && (entered_tx.send(()).is_err() || release_rx.recv().is_err()) {
+            return None;
+        }
+        Some(pt)
+    }) else {
+        panic!("io_uring actor must spawn");
+    };
+    let enqueuer = actor.enqueue_handle();
+
+    let (gate_poll_fd, gate_sig_fd) = make_signal_pair();
+    if let Err(err) = enqueuer.enqueue(QueueRole::Graphics, point(1), gate_poll_fd) {
+        panic!("enqueue gate poll failed: {err}");
+    }
+    signal_raw(&gate_sig_fd);
+    if let Err(err) = entered_rx.recv() {
+        panic!("worker failed to enter confirm callback: {err}");
+    }
+
+    let (queued_poll_fd, queued_sig_fd) = make_signal_pair();
+    if let Err(err) = enqueuer.enqueue(QueueRole::Graphics, point(2), queued_poll_fd) {
+        panic!("enqueue queued poll failed: {err}");
+    }
+    drop(queued_sig_fd);
+
+    actor.handle.stop();
+    if let Err(err) = release_tx.send(()) {
+        panic!("failed to release confirm callback: {err}");
+    }
+    assert_eq!(actor.handle.wait_stopped(), Ok(()));
+
+    assert!(matches!(
+        tracker.wait_until(QueueRole::Graphics, point(2)),
+        Err(VulkanError::Domain(GfxError::CompletionActorStopped))
+    ));
 }

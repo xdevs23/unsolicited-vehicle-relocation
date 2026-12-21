@@ -1,13 +1,11 @@
 // SPDX-License-Identifier: MIT
 
 use std::env;
-use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
-use std::thread::{self, JoinHandle};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use raw_window_handle::{
     DisplayHandle, RawDisplayHandle, RawWindowHandle, WaylandDisplayHandle, WaylandWindowHandle,
@@ -15,6 +13,7 @@ use raw_window_handle::{
 };
 use rustix::event::{EventfdFlags, eventfd};
 use rustix::io::Errno;
+use uvr_actor::{ConsistentCell, Intake, ReactorHandle, SpawnError, spawn_reactor};
 use uvr_gfx_core::{
     GfxError, HudOverlayConsumer, HudOverlayProvider, PresentSurfaceProvider, PresentTarget,
     PresentationFailureKind, SurfaceExtent, SurfaceHandleOwner, WindowKeySink,
@@ -25,8 +24,9 @@ use wayland_client::protocol::{wl_compositor, wl_seat, wl_shm, wl_subcompositor,
 use wayland_client::{Connection, Proxy};
 use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
 
-use crate::wayland_events::{WaylandState, run_wayland_event_loop, unpack_extent};
+use crate::wayland_events::{WaylandState, unpack_extent};
 use crate::wayland_hud::WaylandHud;
+use crate::wayland_reactor::WaylandReactor;
 
 #[derive(Debug)]
 enum WaylandOpenError {
@@ -42,7 +42,7 @@ enum WaylandOpenError {
     NotConfigured,
     NullHandle,
     EventFd(Errno),
-    SpawnThread(std::io::Error),
+    SpawnThread(SpawnError),
 }
 
 impl std::fmt::Display for WaylandOpenError {
@@ -168,9 +168,7 @@ fn wait_for_initial_configure(
 struct VulkanWaylandWindow {
     proxies: WaylandWindowProxies,
     live_extent: Arc<AtomicU64>,
-    shutdown: Arc<AtomicBool>,
-    wakeup_fd: Arc<OwnedFd>,
-    event_thread: Mutex<Option<JoinHandle<()>>>,
+    event_reactor: ReactorHandle<()>,
 }
 
 impl VulkanWaylandWindow {
@@ -259,13 +257,12 @@ impl VulkanWaylandWindow {
             eventfd(0, EventfdFlags::CLOEXEC | EventfdFlags::NONBLOCK)
                 .map_err(WaylandOpenError::EventFd)?,
         );
-        let shutdown = Arc::new(AtomicBool::new(false));
-        let thread_shutdown = Arc::clone(&shutdown);
-        let thread_wakeup = Arc::clone(&wakeup_fd);
-        let event_handle = thread::Builder::new()
-            .name(String::from("uvr-wayland-evt"))
-            .spawn(move || run_wayland_event_loop(queue, state, &thread_shutdown, &thread_wakeup))
-            .map_err(WaylandOpenError::SpawnThread)?;
+        let event_reactor = spawn_reactor(
+            "uvr-wayland-evt",
+            Intake::unbounded(),
+            WaylandReactor::new(queue, state, wakeup_fd),
+        )
+        .map_err(WaylandOpenError::SpawnThread)?;
 
         let proxies = proxy_guard
             .into_proxies()
@@ -273,9 +270,7 @@ impl VulkanWaylandWindow {
         Ok(Arc::new(Self {
             proxies,
             live_extent,
-            shutdown,
-            wakeup_fd,
-            event_thread: Mutex::new(Some(event_handle)),
+            event_reactor,
         }))
     }
 }
@@ -312,44 +307,38 @@ impl SurfaceHandleOwner for VulkanWaylandWindow {
 
 impl Drop for VulkanWaylandWindow {
     fn drop(&mut self) {
-        self.shutdown.store(true, Ordering::Release);
-        if let Err(err) = rustix::io::write(&self.wakeup_fd, &1u64.to_ne_bytes())
-            && err != Errno::AGAIN
-        {
-            eprintln!("uvr-gfx-vulkan: wayland wakeup signal failed: {err}");
-        }
-        let handle = self
-            .event_thread
-            .lock()
-            .ok()
-            .and_then(|mut guard| guard.take());
-        if let Some(handle) = handle
-            && handle.join().is_err()
-        {
-            eprintln!("uvr-gfx-vulkan: wayland event thread panicked");
+        if let Err(err) = self.event_reactor.stop_and_wait() {
+            eprintln!("uvr-gfx-vulkan: wayland event reactor stop failed: {err}");
         }
         self.proxies.destroy_all();
     }
 }
 
 pub struct WaylandPresentProvider {
-    hud_provider: OnceLock<Arc<dyn HudOverlayProvider>>,
-    key_sink: OnceLock<Arc<dyn WindowKeySink>>,
+    hud_provider: ConsistentCell<Option<Arc<dyn HudOverlayProvider>>>,
+    key_sink: ConsistentCell<Option<Arc<dyn WindowKeySink>>>,
 }
 
 impl WaylandPresentProvider {
     #[must_use]
-    pub const fn new() -> Self {
+    pub fn new() -> Self {
         Self {
-            hud_provider: OnceLock::new(),
-            key_sink: OnceLock::new(),
+            hud_provider: ConsistentCell::new(None),
+            key_sink: ConsistentCell::new(None),
         }
     }
 }
 
 impl HudOverlayConsumer for WaylandPresentProvider {
     fn attach_hud_overlay_provider(&self, provider: Arc<dyn HudOverlayProvider>) {
-        if self.hud_provider.set(provider).is_err() {
+        let attached = self.hud_provider.modify(|current| {
+            if current.is_some() {
+                (current.clone(), false)
+            } else {
+                (Some(provider), true)
+            }
+        });
+        if !attached {
             eprintln!("uvr-gfx-vulkan: hud overlay provider already attached");
         }
     }
@@ -357,7 +346,14 @@ impl HudOverlayConsumer for WaylandPresentProvider {
 
 impl WindowKeySinkConsumer for WaylandPresentProvider {
     fn attach_window_key_sink(&self, sink: Arc<dyn WindowKeySink>) {
-        if self.key_sink.set(sink).is_err() {
+        let attached = self.key_sink.modify(|current| {
+            if current.is_some() {
+                (current.clone(), false)
+            } else {
+                (Some(sink), true)
+            }
+        });
+        if !attached {
             eprintln!("uvr-gfx-vulkan: window key sink already attached");
         }
     }
@@ -370,8 +366,8 @@ impl PresentSurfaceProvider for WaylandPresentProvider {
         if !has_display {
             return Ok((PresentTarget::Headless, None));
         }
-        let hud_provider = self.hud_provider.get().cloned();
-        let key_sink = self.key_sink.get().cloned();
+        let hud_provider = self.hud_provider.read().as_arc().as_ref().clone();
+        let key_sink = self.key_sink.read().as_arc().as_ref().clone();
         match VulkanWaylandWindow::open(hud_provider, key_sink) {
             Ok(window) => {
                 let extent = window.current_extent();

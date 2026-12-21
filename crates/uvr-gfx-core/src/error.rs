@@ -5,7 +5,8 @@ use std::fmt;
 
 use crate::capabilities::GpuFeatureFlags;
 pub use crate::error_kinds::{
-    DriverStatus, GfxOperation, PipelineErrorKind, PresentationFailureKind, ProbeFailureKind,
+    DriverStatus, GfxActorRole, GfxOperation, PipelineErrorKind, PresentationFailureKind,
+    ProbeFailureKind,
 };
 use crate::gpl::SamplerHeapSetHandle;
 use crate::image::ImageHandle;
@@ -115,6 +116,15 @@ pub enum GfxError {
         max_allocations: u32,
     },
     CompletionActorStopped,
+    ActorStopped {
+        actor: GfxActorRole,
+    },
+    ActorSpawnFailed {
+        actor: GfxActorRole,
+    },
+    SystemIoFailed {
+        operation: GfxOperation,
+    },
     SynchronizationPoisoned,
 }
 
@@ -298,6 +308,15 @@ impl fmt::Display for GfxError {
             }
             Self::NoCompatibleMemoryType { role } => {
                 write!(f, "no compatible device memory type for role {role}")
+            }
+            Self::ActorStopped { actor } => {
+                write!(f, "graphics {actor} actor is no longer running")
+            }
+            Self::ActorSpawnFailed { actor } => {
+                write!(f, "failed to spawn graphics {actor} actor")
+            }
+            Self::SystemIoFailed { operation } => {
+                write!(f, "system I/O failed during {operation}")
             }
         }
     }

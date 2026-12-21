@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: MIT
 #![forbid(unsafe_code)]
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
+use uvr_actor::ConsistentCell;
 use uvr_gfx_core::WindowKeySink;
 
 use crate::wayland_events::KeyboardEventRouter;
@@ -18,31 +19,39 @@ enum RecordedEvent {
     FocusLost,
 }
 
-#[derive(Default)]
 struct RecordingKeySink {
-    events: Mutex<Vec<RecordedEvent>>,
+    events: ConsistentCell<Vec<RecordedEvent>>,
+}
+
+impl Default for RecordingKeySink {
+    fn default() -> Self {
+        Self {
+            events: ConsistentCell::new(Vec::new()),
+        }
+    }
 }
 
 impl RecordingKeySink {
     fn snapshot(&self) -> Vec<RecordedEvent> {
-        match self.events.lock() {
-            Ok(guard) => guard.clone(),
-            Err(poisoned) => poisoned.into_inner().clone(),
-        }
+        self.events.read().to_vec()
     }
 }
 
 impl WindowKeySink for RecordingKeySink {
     fn on_key(&self, evdev_code: u32, pressed: bool) {
-        if let Ok(mut guard) = self.events.lock() {
-            guard.push(RecordedEvent::Key(evdev_code, pressed));
-        }
+        self.events.modify(|current| {
+            let mut next = current.clone();
+            next.push(RecordedEvent::Key(evdev_code, pressed));
+            (next, ())
+        });
     }
 
     fn on_focus_lost(&self) {
-        if let Ok(mut guard) = self.events.lock() {
-            guard.push(RecordedEvent::FocusLost);
-        }
+        self.events.modify(|current| {
+            let mut next = current.clone();
+            next.push(RecordedEvent::FocusLost);
+            (next, ())
+        });
     }
 }
 

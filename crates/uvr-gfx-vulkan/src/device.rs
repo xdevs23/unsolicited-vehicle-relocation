@@ -1,19 +1,20 @@
 // SPDX-License-Identifier: MIT
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use ash::vk;
 use uvr_gfx_core::{
-    BufferHandle, DeviceOpenRequest, GfxError, GpuCapabilities, GpuFeatureFlags, PressureCause,
-    QueueRole,
+    DeviceOpenRequest, GfxError, GpuCapabilities, GpuFeatureFlags, PressureCause, QueueRole,
 };
 
-use crate::allocator::{AllocatorContext, VulkanAllocator};
+use crate::allocator::VulkanAllocator;
 use crate::buffer::BufferTable;
 use crate::cache_probe::run_pipeline_cache_probe;
 use crate::command_pool::{CommandSubmitter, CommandSubmitterConfig};
 use crate::command_record::{BufferDescriptorLimits, NullDescriptorSupport};
 use crate::device_create::create_logical_device;
+pub use crate::device_memory::MemorySubsystem;
+use crate::device_memory::{MemoryActorContext, MemoryActorHandle, MemoryOpOutcome};
 use crate::error::VulkanError;
 use crate::image::ImageTable;
 use crate::instance::VulkanInstance;
@@ -25,28 +26,17 @@ use crate::sampler_heap_set::SamplerHeapSetPool;
 use crate::staging::StagingRing;
 use crate::sync::CompletionEngine;
 
-pub struct MemorySubsystem {
-    pub allocator: VulkanAllocator,
-    pub buffers: BufferTable,
-    pub images: ImageTable,
-    pub staging: StagingRing,
-    pub commands: CommandSubmitter,
-    pub sampler_heaps: SamplerHeapSetPool,
-    pub depth_copy_scratch: Option<(BufferHandle, u64)>,
-}
-
 pub struct VulkanDeviceInner {
     device: ash::Device,
     mesh_shader: Option<ash::ext::mesh_shader::Device>,
     physical_device: vk::PhysicalDevice,
     enabled_extensions: DeviceExtensionSet,
     queue_selection: QueueSelection,
-    queue_families: Vec<u32>,
-    capabilities: GpuCapabilities,
-    completion: CompletionEngine,
+    capabilities: Arc<GpuCapabilities>,
+    completion: Arc<CompletionEngine>,
     pressure: PressureMonitor,
-    memory_state: Mutex<MemorySubsystem>,
-    pipeline_table: PipelineTable,
+    memory_actor: MemoryActorHandle,
+    pipeline_table: Arc<PipelineTable>,
     instance: Arc<VulkanInstance>,
 }
 
@@ -57,8 +47,8 @@ impl VulkanDeviceInner {
     }
 
     #[must_use]
-    pub fn mesh_shader(&self) -> Option<&ash::ext::mesh_shader::Device> {
-        self.mesh_shader.as_ref()
+    pub fn mesh_shader(&self) -> Option<ash::ext::mesh_shader::Device> {
+        self.mesh_shader.clone()
     }
 
     #[must_use]
@@ -82,12 +72,12 @@ impl VulkanDeviceInner {
     }
 
     #[must_use]
-    pub const fn capabilities(&self) -> &GpuCapabilities {
+    pub fn capabilities(&self) -> &GpuCapabilities {
         &self.capabilities
     }
 
     #[must_use]
-    pub const fn completion(&self) -> &CompletionEngine {
+    pub fn completion(&self) -> &CompletionEngine {
         &self.completion
     }
 
@@ -97,28 +87,7 @@ impl VulkanDeviceInner {
     }
 
     pub fn own_allocated_by_heap(&self) -> Result<Vec<u64>, GfxError> {
-        let guard = self
-            .memory_state
-            .lock()
-            .map_err(|_| GfxError::SynchronizationPoisoned)?;
-        Ok(guard.allocator.own_allocated_by_heap().to_vec())
-    }
-
-    fn allocator_context(&self) -> AllocatorContext<'_> {
-        AllocatorContext {
-            instance: &self.instance,
-            physical_device: self.physical_device,
-            device: &self.device,
-            capabilities: &self.capabilities,
-            has_memory_budget: self
-                .enabled_extensions
-                .contains(DeviceExtensionSet::MEMORY_BUDGET),
-            has_maintenance5: self
-                .enabled_extensions
-                .contains(DeviceExtensionSet::MAINTENANCE5),
-            queue_families: &self.queue_families,
-            completion: &self.completion,
-        }
+        self.memory_actor.own_allocated_by_heap()
     }
 
     pub fn dispatch_pressure(
@@ -127,7 +96,7 @@ impl VulkanDeviceInner {
         own_allocated: &[u64],
         pending_request: Option<(u32, u64)>,
         allocation_failed: bool,
-    ) -> Result<(), GfxError> {
+    ) {
         let budgets = query_memory_budgets(
             &self.instance,
             self.physical_device,
@@ -142,81 +111,53 @@ impl VulkanDeviceInner {
         );
         let report =
             self.pressure
-                .sample_and_dispatch(cause, heaps, pending_request, allocation_failed)?;
+                .sample_and_dispatch(cause, heaps, pending_request, allocation_failed);
         debug_assert_eq!(report.cause, cause);
-        Ok(())
     }
 
-    fn flush_pressure_events(
-        &self,
-        events: Vec<PendingPressureEvent>,
-        own_allocated: &[u64],
-    ) -> Result<(), GfxError> {
+    fn flush_pressure_events(&self, events: Vec<PendingPressureEvent>, own_allocated: &[u64]) {
         for event in events {
             self.dispatch_pressure(
                 event.cause,
                 own_allocated,
                 event.pending_request,
                 event.allocation_failed,
-            )?;
+            );
         }
-        Ok(())
     }
 
     pub fn wait_idle(&self) -> Result<(), VulkanError> {
         self.completion.wait_queues_idle()
     }
 
-    pub fn with_memory_state<T, F>(&self, op: F) -> Result<T, GfxError>
-    where
-        F: FnOnce(&AllocatorContext<'_>, &mut MemorySubsystem) -> Result<T, VulkanError>,
-    {
-        let ctx = self.allocator_context();
-        let mut guard = self
-            .memory_state
-            .lock()
-            .map_err(|_| GfxError::SynchronizationPoisoned)?;
-        let result = op(&ctx, &mut guard);
-        let (events, own_alloc) = guard.allocator.take_pressure_events();
-        drop(guard);
-        let flush = self.flush_pressure_events(events, &own_alloc);
-        let value = result.map_err(GfxError::from)?;
-        flush?;
-        Ok(value)
+    pub(crate) const fn memory_actor(&self) -> &MemoryActorHandle {
+        &self.memory_actor
+    }
+
+    pub(crate) fn finish_memory_op<T>(&self, outcome: MemoryOpOutcome<T>) -> Result<T, GfxError> {
+        self.flush_pressure_events(outcome.pressure_events, &outcome.own_allocated);
+        outcome.result.map_err(GfxError::from)
     }
 
     #[must_use]
-    pub const fn pipelines(&self) -> &PipelineTable {
+    pub fn pipelines(&self) -> &PipelineTable {
         &self.pipeline_table
+    }
+
+    #[must_use]
+    pub fn pipelines_arc(&self) -> Arc<PipelineTable> {
+        Arc::clone(&self.pipeline_table)
     }
 }
 
 impl Drop for VulkanDeviceInner {
     fn drop(&mut self) {
-        if self.wait_idle().is_err() {
+        if let Err(err) = self.wait_idle() {
+            eprintln!("uvr-gfx-vulkan: wait_idle during device drop failed: {err}");
             self.completion.mark_failed();
         }
-        self.pipeline_table.destroy_all(&self.device);
-        let guard = match self.memory_state.get_mut() {
-            Ok(g) => g,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        let MemorySubsystem {
-            allocator,
-            buffers,
-            images,
-            staging,
-            commands,
-            sampler_heaps,
-            depth_copy_scratch,
-        } = guard;
-        *depth_copy_scratch = None;
-        sampler_heaps.destroy_all(&self.device);
-        commands.destroy(&self.device);
-        images.destroy_all(&self.device, allocator);
-        buffers.destroy_all(&self.device, allocator);
-        staging.destroy(&self.device, allocator);
-        allocator.destroy_all(&self.device);
+        self.pipeline_table.destroy_all();
+        self.memory_actor.shutdown();
         self.completion.shutdown_and_destroy();
         // SAFETY: All child pipelines, libraries, layouts, caches, swapchains, buffers, slabs,
         // pools, and semaphores have been destroyed, and `self.instance` drops after this impl.
@@ -287,7 +228,7 @@ fn init_subsystems(
         .features
         .contains(GpuFeatureFlags::SYNC_FD_EXPORT);
 
-    let mut completion = CompletionEngine::new(
+    let completion = CompletionEngine::new(
         instance,
         raw_device.clone(),
         graphics_queue,
@@ -356,10 +297,25 @@ fn init_subsystems(
     Ok((completion, memory, pipelines))
 }
 
+fn maybe_run_cache_probe(
+    raw_device: &ash::Device,
+    probed: &mut ProbedDevice,
+    request: &DeviceOpenRequest,
+) -> Result<(), VulkanError> {
+    if !request.run_pipeline_cache_probe {
+        return Ok(());
+    }
+    let enable_v13 = probed.plan.enable_v13;
+    let cache_control = enable_v13 && probed.plan.vk13.pipeline_creation_cache_control == vk::TRUE;
+    let probe_result = run_pipeline_cache_probe(raw_device, enable_v13, cache_control)?;
+    probed.capabilities.pipeline_cache_probe = Some(probe_result);
+    Ok(())
+}
+
 impl VulkanDevice {
     pub fn open(
         instance: Arc<VulkanInstance>,
-        probed: ProbedDevice,
+        mut probed: ProbedDevice,
         request: &DeviceOpenRequest,
     ) -> Result<Self, VulkanError> {
         if !probed
@@ -373,6 +329,12 @@ impl VulkanDevice {
         }
 
         let raw_device = create_logical_device(&instance, &probed)?;
+        if let Err(err) = maybe_run_cache_probe(&raw_device, &mut probed, request) {
+            // SAFETY: `raw_device` has no child handles yet because probe cleans up its own objects.
+            unsafe { raw_device.destroy_device(None) };
+            return Err(err);
+        }
+
         let graphics_family = probed.queue_selection.family_for_role(QueueRole::Graphics);
         let transfer_family = probed.queue_selection.family_for_role(QueueRole::Transfer);
         let queue_families = if transfer_family == graphics_family {
@@ -396,34 +358,56 @@ impl VulkanDevice {
             }
         };
 
-        let enable_v13 = probed.plan.enable_v13;
-        let cache_control =
-            enable_v13 && probed.plan.vk13.pipeline_creation_cache_control == vk::TRUE;
         let mesh_shader = probed
             .plan
             .enabled_extensions
             .contains(DeviceExtensionSet::MESH_SHADER)
             .then(|| ash::ext::mesh_shader::Device::new(instance.raw(), &raw_device));
+        let capabilities = Arc::new(probed.capabilities);
+        let completion = Arc::new(completion);
+        let pipelines = Arc::new(pipelines);
 
-        let mut inner = VulkanDeviceInner {
+        let memory_context = MemoryActorContext {
+            instance: Arc::clone(&instance),
+            physical_device: probed.physical_device,
+            device: raw_device.clone(),
+            capabilities: Arc::clone(&capabilities),
+            has_memory_budget: probed
+                .plan
+                .enabled_extensions
+                .contains(DeviceExtensionSet::MEMORY_BUDGET),
+            has_maintenance5: probed
+                .plan
+                .enabled_extensions
+                .contains(DeviceExtensionSet::MAINTENANCE5),
+            queue_families,
+            completion: Arc::clone(&completion),
+        };
+
+        let memory_actor = match MemoryActorHandle::spawn(memory_context, memory) {
+            Ok(handle) => handle,
+            Err(err) => {
+                pipelines.destroy_all();
+                completion.shutdown_and_destroy();
+                // SAFETY: `MemoryActorHandle::spawn` dropped the subsystem handles and `pipelines`/`completion` were destroyed above.
+                unsafe { raw_device.destroy_device(None) };
+                return Err(err);
+            }
+        };
+
+        let inner = VulkanDeviceInner {
             device: raw_device,
             mesh_shader,
             physical_device: probed.physical_device,
             enabled_extensions: probed.plan.enabled_extensions,
             queue_selection: probed.queue_selection,
-            queue_families,
-            capabilities: probed.capabilities,
+            capabilities,
             completion,
             pressure: PressureMonitor::new(),
-            memory_state: Mutex::new(memory),
+            memory_actor,
             pipeline_table: pipelines,
             instance,
         };
-
-        if request.run_pipeline_cache_probe {
-            let probe_result = run_pipeline_cache_probe(inner.raw(), enable_v13, cache_control)?;
-            inner.capabilities.pipeline_cache_probe = Some(probe_result);
-        }
 
         Ok(Self {
             inner: Arc::new(inner),

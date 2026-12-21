@@ -159,7 +159,7 @@ impl RolePool {
                     .command_pool(self.pool)
                     .level(vk::CommandBufferLevel::PRIMARY)
                     .command_buffer_count(1);
-                // SAFETY: `self.pool` belongs to `device` and access is serialized by the memory subsystem mutex.
+                // SAFETY: `self.pool` belongs to `device` and access is serialized by the memory actor.
                 let bufs = unsafe { device.allocate_command_buffers(&alloc_info) }
                     .map_err(|err| VulkanError::driver(GfxOperation::CreateCommandPool, err))?;
                 let Some(&cmd_buf) = bufs.first() else {
@@ -287,9 +287,7 @@ impl CommandSubmitter {
             (QueueRole::Transfer, Some(transfer)) => (true, transfer),
             _ => (false, &mut self.graphics_pool),
         };
-        resources
-            .pipelines
-            .drain_retired(ctx.device, ctx.completion)?;
+        resources.pipelines.drain_retired(ctx.completion)?;
         resources
             .sampler_heaps
             .drain_retired(ctx.device, ctx.completion)?;

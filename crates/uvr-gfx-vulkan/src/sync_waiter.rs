@@ -1,11 +1,17 @@
 // SPDX-License-Identifier: MIT
 
+#[cfg(test)]
+mod tests;
+
+use std::error::Error;
+use std::fmt;
 use std::num::NonZeroU64;
 use std::sync::Arc;
-use std::thread::{self, JoinHandle};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use ash::vk;
-use uvr_gfx_core::{GfxOperation, QueueRole, TimelinePoint};
+use ash::vk::{self, Handle};
+use uvr_actor::{Flow, Intake, ReactorBackend, ReactorHandle, ReactorWaker, spawn_reactor};
+use uvr_gfx_core::{GfxActorRole, GfxOperation, QueueRole, TimelinePoint};
 
 use crate::error::VulkanError;
 use crate::sync_tracker::CompletionTracker;
@@ -149,7 +155,8 @@ pub fn signal_wake_semaphore(
         .semaphore(wake_sem)
         .value(1);
     // SAFETY: `wake_sem` is a live timeline semaphore owned by `CompletionEngine`.
-    if unsafe { device.signal_semaphore(&signal_info) }.is_err() {
+    if let Err(err) = unsafe { device.signal_semaphore(&signal_info) } {
+        eprintln!("uvr-gfx-vulkan: signal wake semaphore failed: {err}");
         tracker.mark_failed();
     }
 }
@@ -172,11 +179,20 @@ pub fn confirm_timeline_completion(
                     .semaphores(&sems)
                     .values(&values);
                 // SAFETY: `sem` and `wake` are live timeline semaphores owned by `CompletionEngine` and outlive this wait call.
-                unsafe { device.wait_semaphores(&wait_info, u64::MAX) }.ok()?;
+                if let Err(err) = unsafe { device.wait_semaphores(&wait_info, u64::MAX) } {
+                    eprintln!(
+                        "uvr-gfx-vulkan: wait_semaphores during completion confirm failed: {err}"
+                    );
+                    return None;
+                }
                 // SAFETY: `sem` is a live timeline semaphore owned by `CompletionEngine`.
                 match unsafe { device.get_semaphore_counter_value(sem) } {
                     Ok(val) if val >= target.get() => NonZeroU64::new(val).map(TimelinePoint::new),
-                    Ok(_) | Err(_) => None,
+                    Ok(_) => None,
+                    Err(err) => {
+                        eprintln!("uvr-gfx-vulkan: get_semaphore_counter_value failed: {err}");
+                        None
+                    }
                 }
             } else {
                 let sems = [sem];
@@ -185,20 +201,180 @@ pub fn confirm_timeline_completion(
                     .semaphores(&sems)
                     .values(&values);
                 // SAFETY: `sem` is a live timeline semaphore owned by `CompletionEngine` and outlives this wait call.
-                if unsafe { device.wait_semaphores(&wait_info, u64::MAX) }.is_ok() {
-                    Some(target)
-                } else {
-                    None
+                match unsafe { device.wait_semaphores(&wait_info, u64::MAX) } {
+                    Ok(()) => Some(target),
+                    Err(err) => {
+                        eprintln!("uvr-gfx-vulkan: timeline semaphore wait failed: {err}");
+                        None
+                    }
                 }
             }
         }
-        Err(_) => None,
+        Err(err) => {
+            eprintln!("uvr-gfx-vulkan: get_semaphore_counter_value failed: {err}");
+            None
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TimelineWaiterError {
+    WaitSemaphores(vk::Result),
+    GetWakeCounter(vk::Result),
+    GetQueueCounter { role: QueueRole, result: vk::Result },
+}
+
+impl fmt::Display for TimelineWaiterError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match *self {
+            Self::WaitSemaphores(err) => write!(f, "timeline semaphore wait failed: {err}"),
+            Self::GetWakeCounter(err) => write!(f, "wake semaphore counter query failed: {err}"),
+            Self::GetQueueCounter { role, result } => {
+                write!(
+                    f,
+                    "{role:?} timeline semaphore counter query failed: {result}"
+                )
+            }
+        }
+    }
+}
+
+impl Error for TimelineWaiterError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::WaitSemaphores(err) | Self::GetWakeCounter(err) => Some(err),
+            Self::GetQueueCounter { result, .. } => Some(result),
+        }
+    }
+}
+
+enum TimelineWaiterEvent {
+    WakeSignaled,
+}
+
+struct GuardedWaker<F> {
+    closed: Arc<AtomicBool>,
+    signal: F,
+}
+
+impl<F: Fn() + Send + Sync + 'static> ReactorWaker for GuardedWaker<F> {
+    fn wake(&self) {
+        if !self.closed.load(Ordering::Acquire) {
+            (self.signal)();
+        }
+    }
+}
+
+struct TimelineWaiterBackend {
+    device: ash::Device,
+    graphics_sem: vk::Semaphore,
+    transfer_sem: Option<vk::Semaphore>,
+    wake_sem: vk::Semaphore,
+    wake_closed: Arc<AtomicBool>,
+    tracker: Arc<CompletionTracker>,
+    graphics_seen: u64,
+    transfer_seen: u64,
+}
+
+impl ReactorBackend for TimelineWaiterBackend {
+    type Command = ();
+    type Event = TimelineWaiterEvent;
+    type Error = TimelineWaiterError;
+    type Waker = GuardedWaker<Box<dyn Fn() + Send + Sync>>;
+
+    fn waker(&self) -> Self::Waker {
+        let device = self.device.clone();
+        let wake_sem = self.wake_sem;
+        let tracker = Arc::clone(&self.tracker);
+        GuardedWaker {
+            closed: Arc::clone(&self.wake_closed),
+            signal: Box::new(move || signal_wake_semaphore(&device, wake_sem, &tracker)),
+        }
+    }
+
+    fn handle_command(&mut self, (): Self::Command) -> Flow {
+        Flow::Continue
+    }
+
+    fn wait_events(&mut self, events: &mut Vec<Self::Event>) -> Result<(), Self::Error> {
+        let mut sems = [vk::Semaphore::null(); 3];
+        let mut values = [0u64; 3];
+        let mut count = 0usize;
+
+        sems[count] = self.graphics_sem;
+        values[count] = self.graphics_seen.saturating_add(1);
+        count += 1;
+
+        if let Some(t_sem) = self.transfer_sem {
+            sems[count] = t_sem;
+            values[count] = self.transfer_seen.saturating_add(1);
+            count += 1;
+        }
+
+        sems[count] = self.wake_sem;
+        values[count] = 1;
+        count += 1;
+
+        let wait_info = vk::SemaphoreWaitInfo::default()
+            .flags(vk::SemaphoreWaitFlags::ANY)
+            .semaphores(&sems[..count])
+            .values(&values[..count]);
+
+        // SAFETY: All semaphores in `sems[..count]` remain alive until this reactor exits and is stopped during device shutdown.
+        if let Err(err) = unsafe { self.device.wait_semaphores(&wait_info, u64::MAX) } {
+            return Err(TimelineWaiterError::WaitSemaphores(err));
+        }
+
+        // SAFETY: `self.wake_sem` is a live timeline semaphore on `self.device`.
+        match unsafe { self.device.get_semaphore_counter_value(self.wake_sem) } {
+            Ok(val) if val >= 1 => {
+                events.push(TimelineWaiterEvent::WakeSignaled);
+                return Ok(());
+            }
+            Ok(_) => {}
+            Err(err) => return Err(TimelineWaiterError::GetWakeCounter(err)),
+        }
+
+        poll_timeline_counter(
+            &self.device,
+            self.graphics_sem,
+            QueueRole::Graphics,
+            &mut self.graphics_seen,
+            &self.tracker,
+        )?;
+
+        if let Some(t_sem) = self.transfer_sem {
+            poll_timeline_counter(
+                &self.device,
+                t_sem,
+                QueueRole::Transfer,
+                &mut self.transfer_seen,
+                &self.tracker,
+            )?;
+        }
+
+        Ok(())
+    }
+
+    fn handle_event(&mut self, event: Self::Event) -> Flow {
+        match event {
+            TimelineWaiterEvent::WakeSignaled => Flow::Stop,
+        }
+    }
+
+    fn handle_error(&mut self, error: Self::Error) -> Flow {
+        eprintln!("uvr-gfx-vulkan: timeline waiter reactor stopped: {error}");
+        self.tracker.mark_failed();
+        Flow::Stop
     }
 }
 
 pub struct TimelineWaiterActor {
-    wake_sem: vk::Semaphore,
-    worker: Option<JoinHandle<()>>,
+    device: ash::Device,
+    tracker: Arc<CompletionTracker>,
+    wake_sem: AtomicU64,
+    wake_closed: Arc<AtomicBool>,
+    handle: ReactorHandle<()>,
 }
 
 impl TimelineWaiterActor {
@@ -209,43 +385,58 @@ impl TimelineWaiterActor {
         tracker: Arc<CompletionTracker>,
     ) -> Result<Self, VulkanError> {
         let wake_sem = create_timeline_semaphore(device)?;
-        let waiter_device = device.clone();
-        let worker = match thread::Builder::new()
-            .name(String::from("uvr-gfx-sync-waiter"))
-            .spawn(move || {
-                run_timeline_waiter(
-                    &waiter_device,
-                    graphics_sem,
-                    transfer_sem,
-                    wake_sem,
-                    &tracker,
-                );
-            }) {
+        let wake_closed = Arc::new(AtomicBool::new(false));
+        let backend = TimelineWaiterBackend {
+            device: device.clone(),
+            graphics_sem,
+            transfer_sem,
+            wake_sem,
+            wake_closed: Arc::clone(&wake_closed),
+            tracker: Arc::clone(&tracker),
+            graphics_seen: 0,
+            transfer_seen: 0,
+        };
+        let handle = match spawn_reactor("uvr-gfx-sync-waiter", Intake::unbounded(), backend) {
             Ok(handle) => handle,
             Err(source) => {
-                // SAFETY: `wake_sem` was just created and never submitted or waited on.
+                wake_closed.store(true, Ordering::Release);
+                // SAFETY: `wake_sem` was just created and `spawn_reactor` dropped the handle before returning `Err`.
                 unsafe { device.destroy_semaphore(wake_sem, None) };
-                return Err(VulkanError::Io {
-                    operation: GfxOperation::InitCompletionDriver,
+                return Err(VulkanError::ActorSpawn {
+                    actor: GfxActorRole::CompletionDriver,
                     source,
                 });
             }
         };
         Ok(Self {
-            wake_sem,
-            worker: Some(worker),
+            device: device.clone(),
+            tracker,
+            wake_sem: AtomicU64::new(wake_sem.as_raw()),
+            wake_closed,
+            handle,
         })
     }
 
-    pub fn shutdown(&mut self, device: &ash::Device, tracker: &CompletionTracker) {
-        signal_wake_semaphore(device, self.wake_sem, tracker);
-        if let Some(worker) = self.worker.take()
-            && worker.join().is_err()
-        {
-            tracker.mark_failed();
+    pub fn shutdown(&self) {
+        if let Err(err) = self.handle.stop_and_wait() {
+            eprintln!("uvr-gfx-vulkan: timeline waiter reactor stop failed: {err}");
+            self.tracker.mark_failed();
         }
-        // SAFETY: `self.worker` has exited and been joined, so no thread uses `wake_sem`.
-        unsafe { device.destroy_semaphore(self.wake_sem, None) };
+        self.wake_closed.store(true, Ordering::Release);
+        let raw_sem = self.wake_sem.swap(0, Ordering::AcqRel);
+        if raw_sem != 0 {
+            // SAFETY: `self.handle` has stopped and exited, and `wake_closed` prevents any future `wake()` signal when `self.handle` drops.
+            unsafe {
+                self.device
+                    .destroy_semaphore(vk::Semaphore::from_raw(raw_sem), None);
+            }
+        }
+    }
+}
+
+impl Drop for TimelineWaiterActor {
+    fn drop(&mut self) {
+        self.shutdown();
     }
 }
 
@@ -255,92 +446,15 @@ fn poll_timeline_counter(
     role: QueueRole,
     seen: &mut u64,
     tracker: &CompletionTracker,
-) -> bool {
-    // SAFETY: `sem` is a live timeline semaphore on `device` kept alive until this thread joins.
-    if let Ok(val) = unsafe { device.get_semaphore_counter_value(sem) } {
-        if val > *seen
-            && let Some(nz) = NonZeroU64::new(val)
-        {
-            *seen = val;
-            tracker.mark_completed(role, TimelinePoint::new(nz));
-        }
-        true
-    } else {
-        tracker.mark_failed();
-        false
+) -> Result<(), TimelineWaiterError> {
+    // SAFETY: `sem` is a live timeline semaphore on `device` kept alive until this reactor exits.
+    let val = unsafe { device.get_semaphore_counter_value(sem) }
+        .map_err(|result| TimelineWaiterError::GetQueueCounter { role, result })?;
+    if val > *seen
+        && let Some(nz) = NonZeroU64::new(val)
+    {
+        *seen = val;
+        tracker.mark_completed(role, TimelinePoint::new(nz));
     }
-}
-
-fn run_timeline_waiter(
-    device: &ash::Device,
-    graphics_sem: vk::Semaphore,
-    transfer_sem: Option<vk::Semaphore>,
-    wake_sem: vk::Semaphore,
-    tracker: &CompletionTracker,
-) {
-    let mut graphics_seen = 0u64;
-    let mut transfer_seen = 0u64;
-
-    loop {
-        let mut sems = [vk::Semaphore::null(); 3];
-        let mut values = [0u64; 3];
-        let mut count = 0usize;
-
-        sems[count] = graphics_sem;
-        values[count] = graphics_seen.saturating_add(1);
-        count += 1;
-
-        if let Some(t_sem) = transfer_sem {
-            sems[count] = t_sem;
-            values[count] = transfer_seen.saturating_add(1);
-            count += 1;
-        }
-
-        sems[count] = wake_sem;
-        values[count] = 1;
-        count += 1;
-
-        let wait_info = vk::SemaphoreWaitInfo::default()
-            .flags(vk::SemaphoreWaitFlags::ANY)
-            .semaphores(&sems[..count])
-            .values(&values[..count]);
-
-        // SAFETY: All semaphores in `sems[..count]` remain alive until this thread exits and is joined during device shutdown.
-        if unsafe { device.wait_semaphores(&wait_info, u64::MAX) }.is_err() {
-            tracker.mark_failed();
-            break;
-        }
-
-        // SAFETY: `wake_sem` is a live timeline semaphore on `device`.
-        match unsafe { device.get_semaphore_counter_value(wake_sem) } {
-            Ok(val) if val >= 1 => break,
-            Ok(_) => {}
-            Err(_) => {
-                tracker.mark_failed();
-                break;
-            }
-        }
-
-        if !poll_timeline_counter(
-            device,
-            graphics_sem,
-            QueueRole::Graphics,
-            &mut graphics_seen,
-            tracker,
-        ) {
-            break;
-        }
-
-        if let Some(t_sem) = transfer_sem
-            && !poll_timeline_counter(
-                device,
-                t_sem,
-                QueueRole::Transfer,
-                &mut transfer_seen,
-                tracker,
-            )
-        {
-            break;
-        }
-    }
+    Ok(())
 }

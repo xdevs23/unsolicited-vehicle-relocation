@@ -105,6 +105,11 @@ impl PipelineRetirementQueue {
         self.pipelines.is_empty() && self.layouts.is_empty()
     }
 
+    #[must_use]
+    pub const fn len(&self) -> usize {
+        self.pipelines.len() + self.layouts.len()
+    }
+
     pub fn push_pipeline(&mut self, pipeline: vk::Pipeline, tickets: QueueTicketSet) {
         self.pipelines.push(RetiredPipeline { pipeline, tickets });
     }

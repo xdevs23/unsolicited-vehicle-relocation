@@ -1,22 +1,16 @@
 // SPDX-License-Identifier: MIT
 #![forbid(unsafe_code)]
 
-use std::io;
-use std::os::fd::AsFd;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicU64, Ordering};
 
-use rustix::event::{PollFd, PollFlags, Timespec, poll};
-use rustix::io::Errno;
 use uvr_gfx_core::{HudOverlayProvider, SurfaceExtent, WindowKeySink};
-use wayland_client::backend::WaylandError;
 use wayland_client::globals::GlobalListContents;
 use wayland_client::protocol::{
     wl_buffer, wl_compositor, wl_keyboard, wl_region, wl_registry, wl_seat, wl_shm, wl_shm_pool,
     wl_subcompositor, wl_subsurface, wl_surface,
 };
-use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum, delegate_noop};
+use wayland_client::{Connection, Dispatch, Proxy, QueueHandle, WEnum, delegate_noop};
 use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
 
 use crate::wayland_hud::WaylandHud;
@@ -24,7 +18,6 @@ use crate::wayland_hud::WaylandHud;
 const KEY_LEFTSHIFT: u32 = 42;
 const KEY_RIGHTSHIFT: u32 = 54;
 const KEY_F12: u32 = 88;
-const HUD_REFRESH_INTERVAL: Duration = Duration::from_millis(250);
 
 pub(crate) fn pack_extent(extent: SurfaceExtent) -> u64 {
     (u64::from(extent.width.get()) << 32) | u64::from(extent.height.get())
@@ -137,8 +130,8 @@ pub(crate) struct WaylandState {
     seat: Option<wl_seat::WlSeat>,
     keyboard: Option<wl_keyboard::WlKeyboard>,
     keyboard_router: KeyboardEventRouter,
-    hud: Option<WaylandHud>,
-    hud_provider: Option<Arc<dyn HudOverlayProvider>>,
+    pub(crate) hud: Option<WaylandHud>,
+    pub(crate) hud_provider: Option<Arc<dyn HudOverlayProvider>>,
 }
 
 impl WaylandState {
@@ -165,7 +158,7 @@ impl WaylandState {
         }
     }
 
-    const fn take_hud_toggle(&mut self) -> bool {
+    pub(crate) const fn take_hud_toggle(&mut self) -> bool {
         self.keyboard_router.take_hud_toggle()
     }
 
@@ -343,150 +336,5 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandState {
             }
             _ => {}
         }
-    }
-}
-
-fn step_hud_overlay(
-    state: &mut WaylandState,
-    qh: &QueueHandle<WaylandState>,
-    next_refresh: &mut Instant,
-) {
-    let toggled = state.take_hud_toggle();
-    let Some(provider) = state.hud_provider.as_ref().map(Arc::clone) else {
-        return;
-    };
-    if toggled {
-        let next_visible = !provider.is_visible();
-        provider.set_visible(next_visible);
-        if let Some(hud) = state.hud.as_mut() {
-            if next_visible {
-                if let Some(snapshot) = provider.poll_snapshot() {
-                    hud.update(&snapshot, qh);
-                }
-                *next_refresh = Instant::now() + HUD_REFRESH_INTERVAL;
-            } else {
-                hud.hide();
-            }
-        }
-        return;
-    }
-    let Some(hud) = state.hud.as_mut() else {
-        return;
-    };
-    if !provider.is_visible() {
-        hud.hide();
-        return;
-    }
-    let now = Instant::now();
-    if now >= *next_refresh {
-        if let Some(snapshot) = provider.poll_snapshot() {
-            hud.update(&snapshot, qh);
-        }
-        *next_refresh = now + HUD_REFRESH_INTERVAL;
-    }
-}
-
-fn is_transient_wayland_error(err: &WaylandError) -> bool {
-    matches!(
-        err,
-        WaylandError::Io(io_err)
-            if io_err.kind() == io::ErrorKind::WouldBlock
-                || io_err.kind() == io::ErrorKind::Interrupted
-    )
-}
-
-fn poll_timeout_until(next_refresh: Instant) -> Timespec {
-    let remaining = next_refresh
-        .saturating_duration_since(Instant::now())
-        .min(HUD_REFRESH_INTERVAL);
-    Timespec {
-        tv_sec: i64::try_from(remaining.as_secs()).unwrap_or(0),
-        tv_nsec: i64::from(remaining.subsec_nanos()),
-    }
-}
-
-fn drain_wakeup_fd<Fd: AsFd>(wakeup_fd: &Fd) {
-    let mut buf = [0u8; 8];
-    if let Err(err) = rustix::io::read(wakeup_fd, &mut buf)
-        && err != Errno::AGAIN
-        && err != Errno::INTR
-    {
-        eprintln!("uvr-gfx-vulkan: wayland wakeup fd read failed: {err}");
-    }
-}
-
-pub(crate) fn run_wayland_event_loop<Fd: AsFd>(
-    mut queue: EventQueue<WaylandState>,
-    mut state: WaylandState,
-    shutdown: &AtomicBool,
-    wakeup_fd: &Fd,
-) {
-    let qh = queue.handle();
-    let mut next_hud_refresh = Instant::now();
-
-    while !shutdown.load(Ordering::Acquire) {
-        step_hud_overlay(&mut state, &qh, &mut next_hud_refresh);
-        let flush_blocked = match queue.flush() {
-            Ok(()) => false,
-            Err(WaylandError::Io(err)) if err.kind() == io::ErrorKind::WouldBlock => true,
-            Err(WaylandError::Io(err)) if err.kind() == io::ErrorKind::Interrupted => false,
-            Err(err) => {
-                eprintln!("uvr-gfx-vulkan: wayland event loop flush failed: {err}");
-                break;
-            }
-        };
-        if let Some(read_guard) = queue.prepare_read() {
-            let wl_fd = read_guard.connection_fd();
-            let wl_flags = if flush_blocked {
-                PollFlags::IN | PollFlags::OUT
-            } else {
-                PollFlags::IN
-            };
-            let mut fds = [
-                PollFd::new(&wl_fd, wl_flags),
-                PollFd::new(wakeup_fd, PollFlags::IN),
-            ];
-            let hud_visible = state.hud.is_some()
-                && state
-                    .hud_provider
-                    .as_ref()
-                    .is_some_and(|provider| provider.is_visible());
-            let timeout_spec = hud_visible.then(|| poll_timeout_until(next_hud_refresh));
-            match poll(&mut fds, timeout_spec.as_ref()) {
-                Ok(ready) if ready > 0 => {
-                    if fds[1].revents().contains(PollFlags::IN) {
-                        drain_wakeup_fd(wakeup_fd);
-                    }
-                    let wl_revents = fds[0].revents();
-                    if wl_revents.intersects(PollFlags::IN | PollFlags::ERR | PollFlags::HUP) {
-                        match read_guard.read() {
-                            Ok(_) => {}
-                            Err(err) if is_transient_wayland_error(&err) => {}
-                            Err(err) => {
-                                eprintln!("uvr-gfx-vulkan: wayland event loop read failed: {err}");
-                                break;
-                            }
-                        }
-                    } else {
-                        drop(read_guard);
-                    }
-                }
-                Ok(_) | Err(Errno::INTR) => drop(read_guard),
-                Err(err) => {
-                    drop(read_guard);
-                    eprintln!("uvr-gfx-vulkan: wayland event loop poll failed: {err}");
-                    break;
-                }
-            }
-        }
-        if let Err(err) = queue.dispatch_pending(&mut state) {
-            eprintln!("uvr-gfx-vulkan: wayland event loop dispatch failed: {err}");
-            break;
-        }
-    }
-
-    state.cleanup();
-    if let Err(err) = queue.flush() {
-        eprintln!("uvr-gfx-vulkan: wayland event loop shutdown flush failed: {err}");
     }
 }

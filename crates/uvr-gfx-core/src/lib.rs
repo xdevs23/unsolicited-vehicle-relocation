@@ -40,7 +40,7 @@ pub use command::{
     ResolveImageOp, ScissorOp, VertexBufferBind, ViewportOp,
 };
 pub use error::{
-    DriverStatus, GfxError, GfxOperation, PipelineErrorKind, PresentationFailureKind,
+    DriverStatus, GfxActorRole, GfxError, GfxOperation, PipelineErrorKind, PresentationFailureKind,
     ProbeFailureKind,
 };
 pub use global_va_table::{

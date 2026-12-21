@@ -12,39 +12,12 @@ use uvr_gfx_core::{
     Swapchain, SwapchainConfig,
 };
 
-use crate::allocator::AllocatorContext;
-use crate::command_pool::SubmitResources;
-use crate::depth_copy_stage::stage_cross_format_depth_copies;
-use crate::device::{MemorySubsystem, VulkanDevice};
-use crate::error::VulkanError;
+use crate::device::VulkanDevice;
+use crate::device_memory::{SubmitStepOutcome, UploadStepOutcome};
 use crate::mapping::DeviceExtensionSet;
 use crate::pressure::derive_memory_pressure;
 use crate::probe::query_memory_budgets;
-use crate::staging::{UploadRequest, execute_upload_step};
 use crate::swapchain::VulkanSwapchain;
-use crate::sync::QueueStep;
-
-impl VulkanDevice {
-    fn run_queue_step<T>(
-        &self,
-        mut attempt: impl FnMut(
-            &AllocatorContext<'_>,
-            &mut MemorySubsystem,
-        ) -> Result<QueueStep<T>, VulkanError>,
-    ) -> Result<T, GfxError> {
-        loop {
-            match self.inner.with_memory_state(&mut attempt)? {
-                QueueStep::Done(value) => return Ok(value),
-                QueueStep::Wait(ticket) => {
-                    self.inner
-                        .completion()
-                        .wait_ticket(ticket)
-                        .map_err(GfxError::from)?;
-                }
-            }
-        }
-    }
-}
 
 impl GraphicsDevice for VulkanDevice {
     fn capabilities(&self) -> &GpuCapabilities {
@@ -73,72 +46,41 @@ impl GraphicsDevice for VulkanDevice {
     }
 
     fn memory_stats(&self) -> Result<MemoryPoolStats, GfxError> {
-        self.inner.with_memory_state(|ctx, subsystem| {
-            let drained = subsystem
-                .allocator
-                .drain_retired(ctx.device, ctx.completion)?;
-            let (staging_cap, staging_in_flight) =
-                subsystem.staging.capacity_and_in_flight(ctx.completion)?;
-            let stats = subsystem.allocator.stats(staging_cap, staging_in_flight);
-            if drained > 0 {
-                subsystem.allocator.queue_pressure_event(
-                    PressureCause::AllocationEvent,
-                    None,
-                    false,
-                );
-            }
-            Ok(stats)
-        })
+        let outcome = self.inner.memory_actor().memory_stats()?;
+        self.inner.finish_memory_op(outcome)
     }
 
     fn create_buffer(&self, desc: &BufferDesc) -> Result<BufferHandle, GfxError> {
-        self.inner.with_memory_state(|ctx, subsystem| {
-            subsystem
-                .buffers
-                .create(ctx, &mut subsystem.allocator, desc)
-        })
+        let outcome = self.inner.memory_actor().create_buffer(*desc)?;
+        self.inner.finish_memory_op(outcome)
     }
 
     fn destroy_buffer(&self, handle: BufferHandle) -> Result<(), GfxError> {
-        self.inner.with_memory_state(|ctx, subsystem| {
-            subsystem
-                .buffers
-                .destroy(ctx, &mut subsystem.allocator, handle)
-        })
+        let outcome = self.inner.memory_actor().destroy_buffer(handle)?;
+        self.inner.finish_memory_op(outcome)
     }
 
     fn buffer_device_address(&self, handle: BufferHandle) -> Result<u64, GfxError> {
-        self.inner.with_memory_state(|ctx, subsystem| {
-            subsystem.buffers.device_address(ctx.device, handle)
-        })
+        self.inner.memory_actor().buffer_device_address(handle)
     }
 
     fn create_image(&self, desc: &ImageDesc) -> Result<ImageHandle, GfxError> {
-        self.inner.with_memory_state(|ctx, subsystem| {
-            subsystem.images.create(ctx, &mut subsystem.allocator, desc)
-        })
+        let outcome = self.inner.memory_actor().create_image(*desc)?;
+        self.inner.finish_memory_op(outcome)
     }
 
     fn destroy_image(&self, handle: ImageHandle) -> Result<(), GfxError> {
-        self.inner.with_memory_state(|ctx, subsystem| {
-            subsystem
-                .images
-                .destroy(ctx, &mut subsystem.allocator, handle)
-        })
+        let outcome = self.inner.memory_actor().destroy_image(handle)?;
+        self.inner.finish_memory_op(outcome)
     }
 
     fn create_sampler_heap_set(
         &self,
         descriptor_count: u32,
     ) -> Result<SamplerHeapSetHandle, GfxError> {
-        self.inner.with_memory_state(|ctx, subsystem| {
-            subsystem.sampler_heaps.create(
-                ctx.device,
-                ctx.capabilities,
-                subsystem.commands.default_sampler(),
-                descriptor_count,
-            )
-        })
+        self.inner
+            .memory_actor()
+            .create_sampler_heap_set(descriptor_count)
     }
 
     fn update_sampler_heap_set(
@@ -146,20 +88,13 @@ impl GraphicsDevice for VulkanDevice {
         handle: SamplerHeapSetHandle,
         updates: &[SamplerHeapUpdate],
     ) -> Result<(), GfxError> {
-        self.inner.with_memory_state(|ctx, subsystem| {
-            let (samplers, sampler_caps) = subsystem.commands.samplers_and_caps();
-            subsystem
-                .sampler_heaps
-                .update(ctx.device, samplers, sampler_caps, handle, updates)
-        })
+        self.inner
+            .memory_actor()
+            .update_sampler_heap_set(handle, Box::from(updates))
     }
 
     fn destroy_sampler_heap_set(&self, handle: SamplerHeapSetHandle) -> Result<(), GfxError> {
-        self.inner.with_memory_state(|ctx, subsystem| {
-            subsystem
-                .sampler_heaps
-                .destroy(ctx.device, ctx.completion, handle)
-        })
+        self.inner.memory_actor().destroy_sampler_heap_set(handle)
     }
 
     fn upload_buffer(
@@ -179,24 +114,24 @@ impl GraphicsDevice for VulkanDevice {
             .limits
             .non_coherent_atom_size
             .get();
+        let mut owned_data: Box<[u8]> = Box::from(data);
 
-        let req = UploadRequest {
-            dst,
-            dst_offset,
-            data,
-            len_u64,
-            atom_size,
-        };
-
-        self.run_queue_step(|ctx, subsystem| {
-            execute_upload_step(
-                ctx,
-                &mut subsystem.allocator,
-                &mut subsystem.buffers,
-                &mut subsystem.staging,
-                &req,
-            )
-        })
+        loop {
+            let outcome = self
+                .inner
+                .memory_actor()
+                .upload_buffer_step(dst, dst_offset, owned_data, len_u64, atom_size)?;
+            match self.inner.finish_memory_op(outcome)? {
+                UploadStepOutcome::Done(result) => return Ok(result),
+                UploadStepOutcome::Wait { ticket, data } => {
+                    self.inner
+                        .completion()
+                        .wait_ticket(ticket)
+                        .map_err(GfxError::from)?;
+                    owned_data = data;
+                }
+            }
+        }
     }
 
     fn submit_ops(
@@ -205,25 +140,35 @@ impl GraphicsDevice for VulkanDevice {
         ops: &[RecordedGpuOp],
         wait_tickets: &[SubmissionTicket],
     ) -> Result<SubmissionTicket, GfxError> {
-        let pipelines = self.inner.pipelines();
+        let pipelines = self.inner.pipelines_arc();
         let mesh_shader = self.inner.mesh_shader();
-        self.run_queue_step(|ctx, subsystem| {
-            let staged_ops = stage_cross_format_depth_copies(ctx, subsystem, ops)?;
-            let mut resources = SubmitResources {
-                buffers: &mut subsystem.buffers,
-                images: &mut subsystem.images,
-                pipelines,
-                sampler_heaps: &mut subsystem.sampler_heaps,
-                mesh_shader,
-            };
-            subsystem.commands.submit_ops(
-                ctx,
-                &mut resources,
+        let mut owned_ops: Box<[RecordedGpuOp]> = Box::from(ops);
+        let mut owned_waits: Box<[SubmissionTicket]> = Box::from(wait_tickets);
+
+        loop {
+            let outcome = self.inner.memory_actor().submit_ops_step(
                 role,
-                staged_ops.as_ref(),
-                wait_tickets,
-            )
-        })
+                owned_ops,
+                owned_waits,
+                Arc::clone(&pipelines),
+                mesh_shader.clone(),
+            )?;
+            match self.inner.finish_memory_op(outcome)? {
+                SubmitStepOutcome::Done(ticket) => return Ok(ticket),
+                SubmitStepOutcome::Wait {
+                    ticket,
+                    ops,
+                    wait_tickets,
+                } => {
+                    self.inner
+                        .completion()
+                        .wait_ticket(ticket)
+                        .map_err(GfxError::from)?;
+                    owned_ops = ops;
+                    owned_waits = wait_tickets;
+                }
+            }
+        }
     }
 
     fn is_ticket_completed(&self, ticket: SubmissionTicket) -> Result<bool, GfxError> {
@@ -245,28 +190,10 @@ impl GraphicsDevice for VulkanDevice {
     }
 
     fn reclaim_memory(&self, target_bytes: u64) -> Result<ReclaimOutcome, GfxError> {
-        let (outcome, own_alloc) = self.inner.with_memory_state(|ctx, subsystem| {
-            let staging_shrunk_bytes = subsystem.staging.shrink_on_reclaim(
-                ctx.device,
-                ctx.completion,
-                &mut subsystem.allocator,
-            )?;
-            let (released_bytes, slabs_freed) = subsystem.allocator.reclaim_empty_slabs(
-                ctx.device,
-                ctx.completion,
-                target_bytes,
-            )?;
-            Ok((
-                ReclaimOutcome {
-                    released_bytes,
-                    slabs_freed,
-                    staging_shrunk_bytes,
-                },
-                subsystem.allocator.own_allocated_by_heap().to_vec(),
-            ))
-        })?;
+        let op_outcome = self.inner.memory_actor().reclaim_memory(target_bytes)?;
+        let (outcome, own_alloc) = self.inner.finish_memory_op(op_outcome)?;
         self.inner
-            .dispatch_pressure(PressureCause::ExternalReclaim, &own_alloc, None, false)?;
+            .dispatch_pressure(PressureCause::ExternalReclaim, &own_alloc, None, false);
         Ok(outcome)
     }
 
@@ -277,7 +204,7 @@ impl GraphicsDevice for VulkanDevice {
         let id = self.inner.pressure().register_observer(observer)?;
         let own_alloc = self.inner.own_allocated_by_heap()?;
         self.inner
-            .dispatch_pressure(PressureCause::Initial, &own_alloc, None, false)?;
+            .dispatch_pressure(PressureCause::Initial, &own_alloc, None, false);
         Ok(id)
     }
 
@@ -296,11 +223,11 @@ impl GraphicsDevice for VulkanDevice {
     }
 
     fn destroy_pipeline_layout(&self, handle: PipelineLayoutHandle) -> Result<(), GfxError> {
-        let ready = self.inner.with_memory_state(|ctx, _| {
-            self.inner
-                .pipelines()
-                .retire_pipeline_layout(ctx.completion, handle)
-        })?;
+        let ready = self
+            .inner
+            .pipelines()
+            .retire_pipeline_layout(self.inner.completion(), handle)
+            .map_err(GfxError::from)?;
         ready.destroy_all(self.inner.raw());
         Ok(())
     }
@@ -378,11 +305,11 @@ impl GraphicsDevice for VulkanDevice {
     }
 
     fn destroy_pipeline(&self, handle: PipelineHandle) -> Result<(), GfxError> {
-        let ready = self.inner.with_memory_state(|ctx, _| {
-            self.inner
-                .pipelines()
-                .retire_pipeline(ctx.completion, handle)
-        })?;
+        let ready = self
+            .inner
+            .pipelines()
+            .retire_pipeline(self.inner.completion(), handle)
+            .map_err(GfxError::from)?;
         ready.destroy_all(self.inner.raw());
         Ok(())
     }

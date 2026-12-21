@@ -1,21 +1,25 @@
 // SPDX-License-Identifier: MIT
 
-use std::num::NonZeroU64;
-use std::os::fd::{FromRawFd, OwnedFd};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use ash::vk;
-use uvr_gfx_core::{GfxError, GfxOperation, QueueRole, SubmissionTicket, TimelinePoint};
+use ash::vk::{self, Handle};
+use uvr_actor::ActorHandle;
+use uvr_gfx_core::{GfxActorRole, QueueRole, SubmissionTicket, TimelinePoint};
 
 use crate::error::VulkanError;
 use crate::instance::VulkanInstance;
 use crate::queue_tickets::QueueTicketSet;
+use crate::sync_queue::{
+    QueueCommand, QueuePresentRequest, SyncFdExporter, create_queue_sync_state,
+    destroy_queue_binary_semaphores, destroy_queue_sync_state, spawn_queue_actor,
+    take_and_stop_queue_actor,
+};
 use crate::sync_tracker::CompletionTracker;
 use crate::sync_uring::UringCompletionActor;
 use crate::sync_waiter::{
-    RawQueueSubmit, TimelineWaiterActor, confirm_timeline_completion,
-    create_exportable_binary_semaphore, create_timeline_semaphore, signal_wake_semaphore,
-    submit_queue_raw,
+    TimelineWaiterActor, confirm_timeline_completion, create_timeline_semaphore,
+    signal_wake_semaphore,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -24,76 +28,196 @@ pub enum QueueStep<T> {
     Wait(SubmissionTicket),
 }
 
-struct QueueSyncState {
-    queue: vk::Queue,
-    timeline_sem: vk::Semaphore,
-    export_binary_sem: Option<vk::Semaphore>,
-    retired_binary_sems: Vec<vk::Semaphore>,
-    next_point: Option<NonZeroU64>,
+const fn normalize_queue_role(role: QueueRole, has_transfer: bool) -> QueueRole {
+    match role {
+        QueueRole::Transfer if has_transfer => QueueRole::Transfer,
+        QueueRole::Graphics | QueueRole::Compute | QueueRole::Transfer => QueueRole::Graphics,
+    }
+}
+
+fn destroy_semaphore_if_valid(device: &ash::Device, sem: vk::Semaphore) {
+    if sem != vk::Semaphore::null() {
+        // SAFETY: All actors and submissions referencing `sem` have completed before destruction.
+        unsafe { device.destroy_semaphore(sem, None) };
+    }
+}
+
+fn destroy_atomic_semaphore(device: &ash::Device, slot: &AtomicU64) {
+    let raw = slot.swap(0, Ordering::AcqRel);
+    if raw != 0 {
+        destroy_semaphore_if_valid(device, vk::Semaphore::from_raw(raw));
+    }
+}
+
+#[derive(Clone)]
+pub struct CompletionProbe {
+    tracker: Arc<CompletionTracker>,
+    has_transfer: bool,
+}
+
+impl CompletionProbe {
+    pub fn is_completed(&self, ticket: SubmissionTicket) -> Result<bool, VulkanError> {
+        let norm_role = normalize_queue_role(ticket.role, self.has_transfer);
+        self.tracker.is_completed(norm_role, ticket.point)
+    }
 }
 
 enum CompletionDriver {
     SyncFdUring {
-        ext_sem_fd: ash::khr::external_semaphore_fd::Device,
-        wake_sem: vk::Semaphore,
+        wake_sem: AtomicU64,
         actor: UringCompletionActor,
     },
-    TimelineWaiter(TimelineWaiterActor),
+    TimelineWaiter(Box<TimelineWaiterActor>),
+}
+
+impl CompletionDriver {
+    fn shutdown(&self, device: &ash::Device, tracker: &CompletionTracker) {
+        match self {
+            Self::SyncFdUring { wake_sem, actor } => {
+                let raw_wake = wake_sem.load(Ordering::Acquire);
+                if raw_wake != 0 {
+                    signal_wake_semaphore(device, vk::Semaphore::from_raw(raw_wake), tracker);
+                }
+                actor.shutdown();
+                destroy_atomic_semaphore(device, wake_sem);
+            }
+            Self::TimelineWaiter(waiter) => {
+                waiter.shutdown();
+            }
+        }
+    }
+}
+
+fn init_completion_driver(
+    instance: &VulkanInstance,
+    device: &ash::Device,
+    graphics_timeline_sem: vk::Semaphore,
+    transfer_timeline_sem: Option<vk::Semaphore>,
+    tracker: &Arc<CompletionTracker>,
+    use_sync_fd: bool,
+) -> Result<(CompletionDriver, Option<SyncFdExporter>), VulkanError> {
+    let active_queues = 1usize + usize::from(transfer_timeline_sem.is_some());
+    if !use_sync_fd {
+        return TimelineWaiterActor::spawn(
+            device,
+            graphics_timeline_sem,
+            transfer_timeline_sem,
+            Arc::clone(tracker),
+        )
+        .map(|waiter| (CompletionDriver::TimelineWaiter(Box::new(waiter)), None));
+    }
+
+    let wake_sem = create_timeline_semaphore(device)?;
+    let ext_sem_fd = ash::khr::external_semaphore_fd::Device::new(instance.raw(), device);
+    let confirm_device = device.clone();
+    match UringCompletionActor::spawn(Arc::clone(tracker), active_queues, move |role, point| {
+        let sem = match (role, transfer_timeline_sem) {
+            (QueueRole::Transfer, Some(t_sem)) => t_sem,
+            _ => graphics_timeline_sem,
+        };
+        confirm_timeline_completion(&confirm_device, sem, Some(wake_sem), point)
+    }) {
+        Ok(actor) => {
+            let exporter = SyncFdExporter {
+                ext_sem_fd,
+                uring: actor.enqueue_handle(),
+            };
+            Ok((
+                CompletionDriver::SyncFdUring {
+                    wake_sem: AtomicU64::new(wake_sem.as_raw()),
+                    actor,
+                },
+                Some(exporter),
+            ))
+        }
+        Err(err) => {
+            destroy_semaphore_if_valid(device, wake_sem);
+            Err(err)
+        }
+    }
+}
+
+fn spawn_queue_actors(
+    device: &ash::Device,
+    use_sync2: bool,
+    graphics_state: crate::sync_queue::QueueSyncState,
+    mut transfer_state: Option<crate::sync_queue::QueueSyncState>,
+    tracker: &Arc<CompletionTracker>,
+    driver: &CompletionDriver,
+    sync_fd: Option<SyncFdExporter>,
+) -> Result<(ActorHandle<QueueCommand>, Option<ActorHandle<QueueCommand>>), VulkanError> {
+    let graphics_timeline_sem = graphics_state.timeline_sem;
+    let graphics_export_sem = graphics_state.export_binary_sem;
+    let transfer_timeline_sem = transfer_state.as_ref().map(|s| s.timeline_sem);
+    let transfer_export_sem = transfer_state.as_ref().and_then(|s| s.export_binary_sem);
+
+    let graphics = match spawn_queue_actor(
+        "uvr-gfx-queue-gfx",
+        device.clone(),
+        QueueRole::Graphics,
+        use_sync2,
+        graphics_state,
+        Arc::clone(tracker),
+        sync_fd.clone(),
+    ) {
+        Ok(handle) => handle,
+        Err(err) => {
+            driver.shutdown(device, tracker);
+            destroy_semaphore_if_valid(device, graphics_timeline_sem);
+            if let Some(binary) = graphics_export_sem {
+                destroy_semaphore_if_valid(device, binary);
+            }
+            if let Some(ref mut t_state) = transfer_state {
+                destroy_queue_sync_state(device, t_state);
+            }
+            tracker.shutdown();
+            return Err(err);
+        }
+    };
+
+    let transfer = match transfer_state {
+        Some(t_state) => match spawn_queue_actor(
+            "uvr-gfx-queue-xfer",
+            device.clone(),
+            QueueRole::Transfer,
+            use_sync2,
+            t_state,
+            Arc::clone(tracker),
+            sync_fd,
+        ) {
+            Ok(handle) => Some(handle),
+            Err(err) => {
+                let recovered_graphics = take_and_stop_queue_actor(&graphics, QueueRole::Graphics);
+                driver.shutdown(device, tracker);
+                if let Some(mut g_state) = recovered_graphics {
+                    destroy_queue_binary_semaphores(device, &mut g_state);
+                }
+                destroy_semaphore_if_valid(device, graphics_timeline_sem);
+                if let Some(t_timeline) = transfer_timeline_sem {
+                    destroy_semaphore_if_valid(device, t_timeline);
+                }
+                if let Some(t_export) = transfer_export_sem {
+                    destroy_semaphore_if_valid(device, t_export);
+                }
+                tracker.shutdown();
+                return Err(err);
+            }
+        },
+        None => None,
+    };
+
+    Ok((graphics, transfer))
 }
 
 pub struct CompletionEngine {
     device: ash::Device,
-    use_sync2: bool,
-    graphics_timeline_sem: vk::Semaphore,
-    transfer_timeline_sem: Option<vk::Semaphore>,
-    graphics: Mutex<QueueSyncState>,
-    transfer: Option<Mutex<QueueSyncState>>,
+    graphics_timeline_sem: AtomicU64,
+    transfer_timeline_sem: AtomicU64,
+    graphics: ActorHandle<QueueCommand>,
+    transfer: Option<ActorHandle<QueueCommand>>,
     tracker: Arc<CompletionTracker>,
-    driver: Option<CompletionDriver>,
-}
-
-fn create_queue_sync_state(
-    device: &ash::Device,
-    queue: vk::Queue,
-    use_sync_fd: bool,
-) -> Result<QueueSyncState, VulkanError> {
-    let timeline_sem = create_timeline_semaphore(device)?;
-    let export_binary_sem = if use_sync_fd {
-        match create_exportable_binary_semaphore(device) {
-            Ok(sem) => Some(sem),
-            Err(err) => {
-                // SAFETY: `timeline_sem` was just created on `device` and never submitted.
-                unsafe { device.destroy_semaphore(timeline_sem, None) };
-                return Err(err);
-            }
-        }
-    } else {
-        None
-    };
-
-    Ok(QueueSyncState {
-        queue,
-        timeline_sem,
-        export_binary_sem,
-        retired_binary_sems: Vec::new(),
-        next_point: Some(NonZeroU64::MIN),
-    })
-}
-
-fn destroy_queue_sync_state(device: &ash::Device, state: &mut QueueSyncState) {
-    if state.timeline_sem != vk::Semaphore::null() {
-        // SAFETY: Completion actors have stopped and all submissions completed before destroying device semaphores.
-        unsafe { device.destroy_semaphore(state.timeline_sem, None) };
-        state.timeline_sem = vk::Semaphore::null();
-    }
-    if let Some(binary) = state.export_binary_sem.take() {
-        // SAFETY: Completion actors have stopped and all submissions completed before destroying device semaphores.
-        unsafe { device.destroy_semaphore(binary, None) };
-    }
-    for retired in state.retired_binary_sems.drain(..) {
-        // SAFETY: All device queues are idle and completion actors have stopped before destroying retired semaphores.
-        unsafe { device.destroy_semaphore(retired, None) };
-    }
+    driver: CompletionDriver,
+    shutdown_started: AtomicBool,
 }
 
 impl CompletionEngine {
@@ -119,49 +243,9 @@ impl CompletionEngine {
 
         let graphics_timeline_sem = graphics_state.timeline_sem;
         let transfer_timeline_sem = transfer_state.as_ref().map(|s| s.timeline_sem);
-        let tracker = Arc::new(CompletionTracker::new());
 
-        let active_queues = 1usize + usize::from(transfer_state.is_some());
-        let driver_result = if use_sync_fd {
-            create_timeline_semaphore(&device).and_then(|wake_sem| {
-                let ext_sem_fd =
-                    ash::khr::external_semaphore_fd::Device::new(instance.raw(), &device);
-                let confirm_device = device.clone();
-                match UringCompletionActor::spawn(
-                    Arc::clone(&tracker),
-                    active_queues,
-                    move |role, point| {
-                        let sem = match (role, transfer_timeline_sem) {
-                            (QueueRole::Transfer, Some(t_sem)) => t_sem,
-                            _ => graphics_timeline_sem,
-                        };
-                        confirm_timeline_completion(&confirm_device, sem, Some(wake_sem), point)
-                    },
-                ) {
-                    Ok(actor) => Ok(CompletionDriver::SyncFdUring {
-                        ext_sem_fd,
-                        wake_sem,
-                        actor,
-                    }),
-                    Err(err) => {
-                        // SAFETY: `wake_sem` was just created and actor spawn failed before any use.
-                        unsafe { device.destroy_semaphore(wake_sem, None) };
-                        Err(err)
-                    }
-                }
-            })
-        } else {
-            TimelineWaiterActor::spawn(
-                &device,
-                graphics_timeline_sem,
-                transfer_timeline_sem,
-                Arc::clone(&tracker),
-            )
-            .map(CompletionDriver::TimelineWaiter)
-        };
-
-        let driver = match driver_result {
-            Ok(driver) => driver,
+        let tracker = match CompletionTracker::new() {
+            Ok(tracker) => Arc::new(tracker),
             Err(err) => {
                 destroy_queue_sync_state(&device, &mut graphics_state);
                 if let Some(ref mut t_state) = transfer_state {
@@ -171,16 +255,55 @@ impl CompletionEngine {
             }
         };
 
-        Ok(Self {
-            device,
-            use_sync2,
+        let (driver, sync_fd) = match init_completion_driver(
+            instance,
+            &device,
             graphics_timeline_sem,
             transfer_timeline_sem,
-            graphics: Mutex::new(graphics_state),
-            transfer: transfer_state.map(Mutex::new),
+            &tracker,
+            use_sync_fd,
+        ) {
+            Ok(parts) => parts,
+            Err(err) => {
+                tracker.shutdown();
+                destroy_queue_sync_state(&device, &mut graphics_state);
+                if let Some(ref mut t_state) = transfer_state {
+                    destroy_queue_sync_state(&device, t_state);
+                }
+                return Err(err);
+            }
+        };
+
+        let (graphics, transfer) = spawn_queue_actors(
+            &device,
+            use_sync2,
+            graphics_state,
+            transfer_state,
+            &tracker,
+            &driver,
+            sync_fd,
+        )?;
+
+        Ok(Self {
+            device,
+            graphics_timeline_sem: AtomicU64::new(graphics_timeline_sem.as_raw()),
+            transfer_timeline_sem: AtomicU64::new(
+                transfer_timeline_sem.map_or(0, vk::Semaphore::as_raw),
+            ),
+            graphics,
+            transfer,
             tracker,
-            driver: Some(driver),
+            driver,
+            shutdown_started: AtomicBool::new(false),
         })
+    }
+
+    #[must_use]
+    pub fn probe(&self) -> CompletionProbe {
+        CompletionProbe {
+            tracker: Arc::clone(&self.tracker),
+            has_transfer: self.transfer.is_some(),
+        }
     }
 
     #[must_use]
@@ -192,61 +315,27 @@ impl CompletionEngine {
         }
     }
 
-    fn queue_for_role(&self, role: QueueRole) -> (QueueRole, &Mutex<QueueSyncState>) {
+    fn queue_for_role(&self, role: QueueRole) -> (&ActorHandle<QueueCommand>, QueueRole) {
         match (role, self.transfer.as_ref()) {
-            (QueueRole::Transfer, Some(transfer)) => (QueueRole::Transfer, transfer),
-            _ => (QueueRole::Graphics, &self.graphics),
+            (QueueRole::Transfer, Some(transfer)) => (transfer, QueueRole::Transfer),
+            _ => (&self.graphics, QueueRole::Graphics),
         }
     }
 
-    const fn normalize_role(&self, role: QueueRole) -> QueueRole {
-        match role {
-            QueueRole::Transfer if self.transfer.is_some() => QueueRole::Transfer,
-            QueueRole::Graphics | QueueRole::Compute | QueueRole::Transfer => QueueRole::Graphics,
-        }
-    }
-
-    const fn timeline_sem_for(&self, role: QueueRole) -> vk::Semaphore {
-        match (role, self.transfer_timeline_sem) {
-            (QueueRole::Transfer, Some(sem)) => sem,
-            _ => self.graphics_timeline_sem,
-        }
+    fn timeline_sem_for(&self, role: QueueRole) -> vk::Semaphore {
+        let raw = match role {
+            QueueRole::Transfer if self.transfer.is_some() => {
+                self.transfer_timeline_sem.load(Ordering::Acquire)
+            }
+            QueueRole::Graphics | QueueRole::Compute | QueueRole::Transfer => {
+                self.graphics_timeline_sem.load(Ordering::Acquire)
+            }
+        };
+        vk::Semaphore::from_raw(raw)
     }
 
     pub fn mark_failed(&self) {
         self.tracker.mark_failed();
-    }
-
-    fn wait_timeline_point(
-        &self,
-        role: QueueRole,
-        timeline_sem: vk::Semaphore,
-        point: TimelinePoint,
-    ) -> bool {
-        let sems = [timeline_sem];
-        let values = [point.get()];
-        let wait_info = vk::SemaphoreWaitInfo::default()
-            .semaphores(&sems)
-            .values(&values);
-        // SAFETY: `timeline_sem` is a live timeline semaphore owned by `self` and outlives this call.
-        if unsafe { self.device.wait_semaphores(&wait_info, u64::MAX) }.is_ok() {
-            self.tracker.mark_completed(role, point);
-            true
-        } else {
-            self.tracker.mark_failed();
-            false
-        }
-    }
-
-    fn wait_timeline_and_record(
-        &self,
-        role: QueueRole,
-        timeline_sem: vk::Semaphore,
-        point: TimelinePoint,
-    ) {
-        if !self.wait_timeline_point(role, timeline_sem, point) {
-            self.tracker.mark_failed();
-        }
     }
 
     pub fn submit_command_buffer_with_waits(
@@ -277,16 +366,17 @@ impl CompletionEngine {
     pub fn queue_present(
         &self,
         swapchain_loader: &ash::khr::swapchain::Device,
-        present_info: &vk::PresentInfoKHR<'_>,
+        request: QueuePresentRequest,
     ) -> Result<bool, VulkanError> {
-        let queue_state = self
-            .graphics
-            .lock()
-            .map_err(|_| VulkanError::SyncLockPoisoned)?;
-        // SAFETY: `queue_state.queue` is serialized by `self.graphics` and `present_info` holds live swapchain and semaphore handles.
-        let result = unsafe { swapchain_loader.queue_present(queue_state.queue, present_info) };
-        drop(queue_state);
-        result.map_err(|err| VulkanError::driver(GfxOperation::QueuePresent, err))
+        self.graphics
+            .ask(|reply| QueueCommand::Present {
+                swapchain_loader: swapchain_loader.clone(),
+                request,
+                reply,
+            })
+            .map_err(|source| {
+                VulkanError::actor_ask(GfxActorRole::Queue(QueueRole::Graphics), source)
+            })?
     }
 
     fn submit_internal(
@@ -297,91 +387,20 @@ impl CompletionEngine {
         extra_wait_binary_sem: Option<vk::Semaphore>,
         extra_signal_binary_sem: Option<vk::Semaphore>,
     ) -> Result<SubmissionTicket, VulkanError> {
-        let Some(driver) = self.driver.as_ref() else {
-            return Err(VulkanError::from(GfxError::CompletionActorStopped));
-        };
-        let (norm_role, queue_mutex) = self.queue_for_role(role);
-        let wait_deps = self.collect_wait_deps(wait_tickets);
-
-        let mut queue_state = queue_mutex
-            .lock()
-            .map_err(|_| VulkanError::SyncLockPoisoned)?;
-
-        let point_nz = queue_state
-            .next_point
-            .ok_or(VulkanError::from(GfxError::HandleSpaceExhausted))?;
-        let point = TimelinePoint::new(point_nz);
-
-        let raw = RawQueueSubmit {
-            queue: queue_state.queue,
-            timeline_sem: queue_state.timeline_sem,
-            export_binary_sem: queue_state.export_binary_sem,
-            extra_wait_binary_sem,
-            extra_signal_binary_sem,
-            cmd_buf,
-            point,
-            wait_deps,
-        };
-        submit_queue_raw(&self.device, self.use_sync2, &raw)?;
-        queue_state.next_point = point_nz.checked_add(1);
-
-        if let CompletionDriver::SyncFdUring {
-            ext_sem_fd, actor, ..
-        } = driver
-        {
-            if let Some(binary_sem) = queue_state.export_binary_sem {
-                let get_info = vk::SemaphoreGetFdInfoKHR::default()
-                    .semaphore(binary_sem)
-                    .handle_type(vk::ExternalSemaphoreHandleTypeFlags::SYNC_FD);
-                // SAFETY: `binary_sem` was just signaled with a SYNC_FD exportable payload on `queue_state.queue`, serialized under `queue_state`.
-                match unsafe { ext_sem_fd.get_semaphore_fd(&get_info) } {
-                    Ok(raw_fd) if raw_fd < 0 => {
-                        if let Some(completed_point) = confirm_timeline_completion(
-                            &self.device,
-                            queue_state.timeline_sem,
-                            None,
-                            point,
-                        ) {
-                            self.tracker.mark_completed(norm_role, completed_point);
-                        } else {
-                            self.tracker.mark_failed();
-                        }
-                    }
-                    Ok(raw_fd) => {
-                        // SAFETY: `get_semaphore_fd` transferred ownership of a fresh sync_file fd >= 0 to this caller.
-                        let owned_fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
-                        if actor.enqueue(norm_role, point, owned_fd).is_err() {
-                            self.wait_timeline_and_record(
-                                norm_role,
-                                queue_state.timeline_sem,
-                                point,
-                            );
-                        }
-                    }
-                    Err(_) => {
-                        let completed =
-                            self.wait_timeline_point(norm_role, queue_state.timeline_sem, point);
-                        if completed {
-                            // SAFETY: `timeline_sem` reached `point` on the submission that signaled `binary_sem`, so `binary_sem` is idle.
-                            unsafe { self.device.destroy_semaphore(binary_sem, None) };
-                            queue_state.export_binary_sem =
-                                create_exportable_binary_semaphore(&self.device).ok();
-                        } else {
-                            queue_state.retired_binary_sems.push(binary_sem);
-                            queue_state.export_binary_sem = None;
-                        }
-                    }
-                }
-            } else {
-                self.wait_timeline_and_record(norm_role, queue_state.timeline_sem, point);
-            }
+        if self.shutdown_started.load(Ordering::Acquire) {
+            return Err(VulkanError::actor_stopped(GfxActorRole::CompletionDriver));
         }
-
-        drop(queue_state);
-        Ok(SubmissionTicket {
-            role: norm_role,
-            point,
-        })
+        let (queue_actor, norm_role) = self.queue_for_role(role);
+        let wait_deps = self.collect_wait_deps(wait_tickets);
+        queue_actor
+            .ask(|reply| QueueCommand::Submit {
+                cmd_buf,
+                wait_deps,
+                extra_wait_binary_sem,
+                extra_signal_binary_sem,
+                reply,
+            })
+            .map_err(|source| VulkanError::actor_ask(GfxActorRole::Queue(norm_role), source))?
     }
 
     fn collect_wait_deps(
@@ -390,8 +409,9 @@ impl CompletionEngine {
     ) -> [Option<(vk::Semaphore, TimelinePoint)>; 2] {
         let mut graphics_max: Option<TimelinePoint> = None;
         let mut transfer_max: Option<TimelinePoint> = None;
+        let has_transfer = self.transfer.is_some();
         for wt in wait_tickets {
-            match self.normalize_role(wt.role) {
+            match normalize_queue_role(wt.role, has_transfer) {
                 QueueRole::Transfer => {
                     transfer_max = Some(match transfer_max {
                         Some(cur) => cur.max(wt.point),
@@ -413,67 +433,61 @@ impl CompletionEngine {
     }
 
     pub fn is_completed(&self, ticket: SubmissionTicket) -> Result<bool, VulkanError> {
-        let norm_role = self.normalize_role(ticket.role);
+        let norm_role = normalize_queue_role(ticket.role, self.transfer.is_some());
         self.tracker.is_completed(norm_role, ticket.point)
     }
 
     pub fn wait_ticket(&self, ticket: SubmissionTicket) -> Result<(), VulkanError> {
-        let norm_role = self.normalize_role(ticket.role);
+        let norm_role = normalize_queue_role(ticket.role, self.transfer.is_some());
         self.tracker.wait_until(norm_role, ticket.point)
     }
 
     pub fn wait_queues_idle(&self) -> Result<(), VulkanError> {
-        let g_guard = self
-            .graphics
-            .lock()
-            .map_err(|_| VulkanError::SyncLockPoisoned)?;
-        let t_guard = match &self.transfer {
-            Some(transfer_mutex) => Some(
-                transfer_mutex
-                    .lock()
-                    .map_err(|_| VulkanError::SyncLockPoisoned)?,
-            ),
-            None => None,
-        };
-        // SAFETY: `g_guard.queue` is a live queue created from `self.device`, serialized by `g_guard`.
-        unsafe { self.device.queue_wait_idle(g_guard.queue) }
-            .map_err(|err| VulkanError::driver(GfxOperation::WaitIdle, err))?;
-        if let Some(ref transfer_state) = t_guard {
-            // SAFETY: `transfer_state.queue` is a live queue created from `self.device`, serialized by `t_guard`.
-            unsafe { self.device.queue_wait_idle(transfer_state.queue) }
-                .map_err(|err| VulkanError::driver(GfxOperation::WaitIdle, err))?;
+        if let Some(transfer) = &self.transfer {
+            let transfer_handle = transfer.clone();
+            self.graphics
+                .ask(|reply| QueueCommand::WaitDeviceIdle {
+                    transfer: transfer_handle,
+                    reply,
+                })
+                .map_err(|source| {
+                    VulkanError::actor_ask(GfxActorRole::Queue(QueueRole::Graphics), source)
+                })?
+        } else {
+            self.graphics
+                .ask(|reply| QueueCommand::WaitIdle { reply })
+                .map_err(|source| {
+                    VulkanError::actor_ask(GfxActorRole::Queue(QueueRole::Graphics), source)
+                })?
         }
-        drop(t_guard);
-        drop(g_guard);
-        Ok(())
     }
 
-    pub fn shutdown_and_destroy(&mut self) {
-        if let Some(driver) = self.driver.take() {
-            match driver {
-                CompletionDriver::SyncFdUring {
-                    wake_sem,
-                    mut actor,
-                    ..
-                } => {
-                    signal_wake_semaphore(&self.device, wake_sem, &self.tracker);
-                    actor.shutdown();
-                    // SAFETY: `actor` has exited and been joined, so no thread uses `wake_sem`.
-                    unsafe { self.device.destroy_semaphore(wake_sem, None) };
-                }
-                CompletionDriver::TimelineWaiter(mut waiter) => {
-                    waiter.shutdown(&self.device, &self.tracker);
-                }
-            }
+    pub fn shutdown_and_destroy(&self) {
+        if self.shutdown_started.swap(true, Ordering::AcqRel) {
+            return;
         }
+        let graphics_state = take_and_stop_queue_actor(&self.graphics, QueueRole::Graphics);
+        let transfer_state = self
+            .transfer
+            .as_ref()
+            .and_then(|handle| take_and_stop_queue_actor(handle, QueueRole::Transfer));
 
-        if let Ok(mut guard) = self.graphics.lock() {
-            destroy_queue_sync_state(&self.device, &mut guard);
+        self.driver.shutdown(&self.device, &self.tracker);
+
+        if let Some(mut state) = graphics_state {
+            destroy_queue_binary_semaphores(&self.device, &mut state);
         }
-        if let Some(transfer_mutex) = &self.transfer
-            && let Ok(mut guard) = transfer_mutex.lock()
-        {
-            destroy_queue_sync_state(&self.device, &mut guard);
+        if let Some(mut state) = transfer_state {
+            destroy_queue_binary_semaphores(&self.device, &mut state);
         }
+        destroy_atomic_semaphore(&self.device, &self.graphics_timeline_sem);
+        destroy_atomic_semaphore(&self.device, &self.transfer_timeline_sem);
+        self.tracker.shutdown();
+    }
+}
+
+impl Drop for CompletionEngine {
+    fn drop(&mut self) {
+        self.shutdown_and_destroy();
     }
 }

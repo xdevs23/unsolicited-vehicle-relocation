@@ -3,9 +3,10 @@
 
 use std::collections::BTreeMap;
 use std::num::NonZeroU64;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use procfs::Current;
+use uvr_actor::ConsistentCell;
 use uvr_gfx_core::{
     GfxError, GpuPressureObserver, HeapPressure, HostPressureSample, MemoryBudget, MemoryHeapInfo,
     MemoryPressure, ObserverId, PressureCause, PressureReport,
@@ -126,14 +127,15 @@ pub fn evaluate_memory_pressure(
     level
 }
 
+#[derive(Clone)]
 struct ObserverRegistry {
     next_id: Option<NonZeroU64>,
     entries: BTreeMap<ObserverId, Arc<dyn GpuPressureObserver>>,
 }
 
 pub struct PressureMonitor {
-    observers: Mutex<ObserverRegistry>,
-    prev_host: Mutex<Option<HostPressureSample>>,
+    observers: ConsistentCell<ObserverRegistry>,
+    prev_host: ConsistentCell<Option<HostPressureSample>>,
 }
 
 impl PressureMonitor {
@@ -141,11 +143,11 @@ impl PressureMonitor {
     pub fn new() -> Self {
         let initial_host = read_host_pressure_sample();
         Self {
-            observers: Mutex::new(ObserverRegistry {
+            observers: ConsistentCell::new(ObserverRegistry {
                 next_id: Some(NonZeroU64::MIN),
                 entries: BTreeMap::new(),
             }),
-            prev_host: Mutex::new(initial_host),
+            prev_host: ConsistentCell::new(initial_host),
         }
     }
 
@@ -153,29 +155,31 @@ impl PressureMonitor {
         &self,
         observer: Arc<dyn GpuPressureObserver>,
     ) -> Result<ObserverId, GfxError> {
-        let mut guard = self
-            .observers
-            .lock()
-            .map_err(|_| GfxError::SynchronizationPoisoned)?;
-        let id_nz = guard.next_id.ok_or(GfxError::HandleSpaceExhausted)?;
-        let id = ObserverId::new(id_nz);
-        if guard.entries.contains_key(&id) {
-            return Err(GfxError::HandleSpaceExhausted);
-        }
-        guard.next_id = id_nz.checked_add(1);
-        guard.entries.extend([(id, observer)]);
-        Ok(id)
+        self.observers.modify(|current| {
+            let Some(id_nz) = current.next_id else {
+                return (current.clone(), Err(GfxError::HandleSpaceExhausted));
+            };
+            let id = ObserverId::new(id_nz);
+            if current.entries.contains_key(&id) {
+                return (current.clone(), Err(GfxError::HandleSpaceExhausted));
+            }
+            let mut next = current.clone();
+            next.next_id = id_nz.checked_add(1);
+            next.entries.extend([(id, observer)]);
+            (next, Ok(id))
+        })
     }
 
     pub fn unregister_observer(&self, id: ObserverId) -> Result<(), GfxError> {
-        let mut guard = self
-            .observers
-            .lock()
-            .map_err(|_| GfxError::SynchronizationPoisoned)?;
-        if guard.entries.remove(&id).is_none() {
-            return Err(GfxError::InvalidObserverId { id });
-        }
-        Ok(())
+        self.observers.modify(|current| {
+            if !current.entries.contains_key(&id) {
+                return (current.clone(), Err(GfxError::InvalidObserverId { id }));
+            }
+            let mut next = current.clone();
+            let removed = next.entries.remove(&id);
+            debug_assert!(removed.is_some());
+            (next, Ok(()))
+        })
     }
 
     pub fn sample_and_dispatch(
@@ -184,19 +188,12 @@ impl PressureMonitor {
         heaps: Vec<HeapPressure>,
         pending_request: Option<(u32, u64)>,
         allocation_failed: bool,
-    ) -> Result<PressureReport, GfxError> {
+    ) -> PressureReport {
         let current_host = read_host_pressure_sample();
-        let prev_host = {
-            let mut prev_guard = self
-                .prev_host
-                .lock()
-                .map_err(|_| GfxError::SynchronizationPoisoned)?;
-            let previous = *prev_guard;
-            if current_host.is_some() {
-                *prev_guard = current_host;
-            }
-            previous
-        };
+        let prev_host = self.prev_host.modify(|previous| {
+            let next = current_host.or(*previous);
+            (next, *previous)
+        });
 
         let level = evaluate_memory_pressure(
             &heaps,
@@ -213,18 +210,12 @@ impl PressureMonitor {
             host: current_host,
         };
 
-        let observers: Vec<Arc<dyn GpuPressureObserver>> = {
-            let guard = self
-                .observers
-                .lock()
-                .map_err(|_| GfxError::SynchronizationPoisoned)?;
-            guard.entries.values().cloned().collect()
-        };
-        for observer in observers {
+        let snapshot = self.observers.read();
+        for observer in snapshot.entries.values() {
             observer.report_pressure(&report);
         }
 
-        Ok(report)
+        report
     }
 }
 
@@ -353,11 +344,8 @@ mod tests {
             panic!("observer registration must succeed");
         };
 
-        assert!(
-            monitor
-                .sample_and_dispatch(PressureCause::Initial, Vec::new(), None, false)
-                .is_ok()
-        );
+        let initial = monitor.sample_and_dispatch(PressureCause::Initial, Vec::new(), None, false);
+        assert_eq!(initial.cause, PressureCause::Initial);
         assert_eq!(observer.calls.load(Ordering::Relaxed), 1);
 
         assert_eq!(monitor.unregister_observer(id), Ok(()));
@@ -366,11 +354,9 @@ mod tests {
             Err(GfxError::InvalidObserverId { id })
         );
 
-        assert!(
-            monitor
-                .sample_and_dispatch(PressureCause::ExternalReclaim, Vec::new(), None, false)
-                .is_ok()
-        );
+        let reclaim =
+            monitor.sample_and_dispatch(PressureCause::ExternalReclaim, Vec::new(), None, false);
+        assert_eq!(reclaim.cause, PressureCause::ExternalReclaim);
         assert_eq!(observer.calls.load(Ordering::Relaxed), 1);
     }
 }

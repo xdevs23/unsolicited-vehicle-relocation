@@ -19,6 +19,7 @@ raw-window-handle.workspace = true
 rspirv.workspace = true
 rustix.workspace = true
 spirv.workspace = true
+uvr-actor.workspace = true
 uvr-gfx-core.workspace = true
 uvr-registry-core.workspace = true
 wayland-backend.workspace = true

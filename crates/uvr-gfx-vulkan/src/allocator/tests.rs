@@ -231,7 +231,9 @@ fn retired_resources_wait_for_all_pending_queue_tickets_before_draining() {
         QueueTicketSet::from_slice(&[ticket(QueueRole::Graphics, 2)]),
     );
 
-    let tracker = CompletionTracker::new();
+    let Ok(tracker) = CompletionTracker::new() else {
+        panic!("completion tracker must spawn");
+    };
     tracker.mark_completed(QueueRole::Transfer, point(3));
     let Ok((freed_transfer, released_transfer)) = drain_abandoned_buffers(&mut allocator, &tracker)
     else {
@@ -250,7 +252,9 @@ fn retired_resources_wait_for_all_pending_queue_tickets_before_draining() {
     assert_eq!(released_graphics, vec![buf_graphics]);
     assert_eq!(allocator.retired.len(), 1);
 
-    let failing = CompletionTracker::new();
+    let Ok(failing) = CompletionTracker::new() else {
+        panic!("completion tracker must spawn");
+    };
     failing.mark_failed();
     let err = drain_abandoned_buffers(&mut allocator, &failing)
         .err()
@@ -316,7 +320,9 @@ fn drain_retired_preserves_remaining_items_when_release_fails() {
         QueueTicketSet::from_slice(&[ticket(QueueRole::Graphics, 5)]),
     );
 
-    let tracker = CompletionTracker::new();
+    let Ok(tracker) = CompletionTracker::new() else {
+        panic!("completion tracker must spawn");
+    };
     tracker.mark_completed(QueueRole::Graphics, point(1));
 
     let err = drain_slab_buffers(&mut allocator, &tracker);

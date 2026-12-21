@@ -5,7 +5,8 @@ use std::fmt;
 use std::io;
 
 use ash::vk;
-use uvr_gfx_core::{DriverStatus, GfxError, GfxOperation, ProbeFailureKind};
+use uvr_actor::{AskError, SpawnError};
+use uvr_gfx_core::{DriverStatus, GfxActorRole, GfxError, GfxOperation, ProbeFailureKind};
 
 use crate::tlsf::TlsfError;
 
@@ -26,13 +27,33 @@ pub enum VulkanError {
         slab_id: u64,
     },
     Domain(GfxError),
-    SyncLockPoisoned,
+    ActorSpawn {
+        actor: GfxActorRole,
+        source: SpawnError,
+    },
+    ActorAsk {
+        actor: GfxActorRole,
+        source: AskError,
+    },
+    ActorStopped {
+        actor: GfxActorRole,
+    },
 }
 
 impl VulkanError {
     #[must_use]
     pub const fn driver(operation: GfxOperation, result: vk::Result) -> Self {
         Self::Driver { operation, result }
+    }
+
+    #[must_use]
+    pub const fn actor_ask(actor: GfxActorRole, source: AskError) -> Self {
+        Self::ActorAsk { actor, source }
+    }
+
+    #[must_use]
+    pub const fn actor_stopped(actor: GfxActorRole) -> Self {
+        Self::ActorStopped { actor }
     }
 }
 
@@ -79,6 +100,15 @@ pub fn map_vk_result(result: vk::Result) -> DriverStatus {
     }
 }
 
+const fn map_actor_stopped_to_gfx(actor: GfxActorRole) -> GfxError {
+    match actor {
+        GfxActorRole::CompletionTracker
+        | GfxActorRole::CompletionDriver
+        | GfxActorRole::Queue(_) => GfxError::CompletionActorStopped,
+        GfxActorRole::Memory | GfxActorRole::PipelineTable => GfxError::ActorStopped { actor },
+    }
+}
+
 impl From<VulkanError> for GfxError {
     fn from(err: VulkanError) -> Self {
         match err {
@@ -87,13 +117,16 @@ impl From<VulkanError> for GfxError {
                 operation,
                 status: map_vk_result(result),
             },
-            VulkanError::Io { .. } => Self::CompletionActorStopped,
+            VulkanError::Io { operation, .. } => Self::SystemIoFailed { operation },
+            VulkanError::ActorSpawn { actor, .. } => Self::ActorSpawnFailed { actor },
+            VulkanError::ActorAsk { actor, .. } | VulkanError::ActorStopped { actor } => {
+                map_actor_stopped_to_gfx(actor)
+            }
             VulkanError::ShaderAssembly(_) => Self::CapabilityProbeFailed {
                 detail: ProbeFailureKind::DriverQueryFailed,
             },
             VulkanError::Tlsf(_) | VulkanError::MissingSlab { .. } => Self::AllocatorStateCorrupted,
             VulkanError::Domain(gfx_err) => gfx_err,
-            VulkanError::SyncLockPoisoned => Self::SynchronizationPoisoned,
         }
     }
 }
@@ -114,8 +147,14 @@ impl fmt::Display for VulkanError {
                 write!(f, "slab backing #{slab_id} is missing during free")
             }
             Self::Domain(err) => fmt::Display::fmt(err, f),
-            Self::SyncLockPoisoned => {
-                f.write_str("vulkan device synchronization lock was poisoned")
+            Self::ActorSpawn { actor, source } => {
+                write!(f, "failed spawning {actor} actor: {source}")
+            }
+            Self::ActorAsk { actor, source } => {
+                write!(f, "{actor} actor request failed: {source}")
+            }
+            Self::ActorStopped { actor } => {
+                write!(f, "{actor} actor is no longer running")
             }
         }
     }
@@ -129,8 +168,10 @@ impl Error for VulkanError {
             Self::Io { source, .. } => Some(source),
             Self::ShaderAssembly(err) => Some(err),
             Self::Tlsf(err) => Some(err),
-            Self::MissingSlab { .. } | Self::SyncLockPoisoned => None,
+            Self::MissingSlab { .. } | Self::ActorStopped { .. } => None,
             Self::Domain(err) => Some(err),
+            Self::ActorSpawn { source, .. } => Some(source),
+            Self::ActorAsk { source, .. } => Some(source),
         }
     }
 }

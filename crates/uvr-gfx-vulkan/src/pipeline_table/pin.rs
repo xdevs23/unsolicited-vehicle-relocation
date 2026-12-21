@@ -1,13 +1,15 @@
 // SPDX-License-Identifier: MIT
 
 use std::num::NonZeroU64;
-use std::sync::Mutex;
 
 use ash::vk;
+use uvr_actor::ActorHandle;
 use uvr_gfx_core::{
-    GfxError, PipelineErrorKind, PipelineHandle, PipelineLayoutHandle, PipelineLibraryHandle,
+    GfxActorRole, GfxError, PipelineErrorKind, PipelineHandle, PipelineLayoutHandle,
+    PipelineLibraryHandle,
 };
 
+use super::actor::PipelineTableCommand;
 use crate::error::VulkanError;
 use crate::pipeline_retire::PipelineStores;
 
@@ -19,6 +21,12 @@ fn alloc_next_id(slot: &mut Option<NonZeroU64>) -> Result<NonZeroU64, VulkanErro
     let id = slot.ok_or(VulkanError::from(GfxError::HandleSpaceExhausted))?;
     *slot = id.checked_add(1);
     Ok(id)
+}
+
+pub(super) struct AcquiredBuildInputs {
+    pub(super) vk_layout: vk::PipelineLayout,
+    pub(super) vk_libraries: Vec<vk::Pipeline>,
+    pub(super) cache: vk::PipelineCache,
 }
 
 pub(super) struct PipelineTableState {
@@ -92,34 +100,35 @@ impl PipelineTableState {
 }
 
 pub(super) struct PipelineBuildPin<'a> {
-    state: &'a Mutex<PipelineTableState>,
-    device: &'a ash::Device,
+    actor: &'a ActorHandle<PipelineTableCommand>,
     layout_handle: PipelineLayoutHandle,
     vk_layout: vk::PipelineLayout,
     library_handles: Vec<PipelineLibraryHandle>,
     vk_libraries: Vec<vk::Pipeline>,
+    cache: vk::PipelineCache,
 }
 
 impl<'a> PipelineBuildPin<'a> {
     pub(super) fn acquire(
-        state: &'a Mutex<PipelineTableState>,
-        device: &'a ash::Device,
+        actor: &'a ActorHandle<PipelineTableCommand>,
         layout_handle: PipelineLayoutHandle,
         library_handles: &[PipelineLibraryHandle],
     ) -> Result<Self, VulkanError> {
-        let mut guard = state
-            .lock()
-            .map_err(|_| VulkanError::from(GfxError::SynchronizationPoisoned))?;
-        let (vk_layout, vk_libraries) =
-            guard.acquire_build_inputs(layout_handle, library_handles)?;
-        drop(guard);
+        let owned_libraries = library_handles.to_vec();
+        let acquired = actor
+            .ask(|reply| PipelineTableCommand::AcquireBuildPin {
+                layout_handle,
+                library_handles: owned_libraries.clone(),
+                reply,
+            })
+            .map_err(|source| VulkanError::actor_ask(GfxActorRole::PipelineTable, source))??;
         Ok(Self {
-            state,
-            device,
+            actor,
             layout_handle,
-            vk_layout,
-            library_handles: library_handles.to_vec(),
-            vk_libraries,
+            vk_layout: acquired.vk_layout,
+            library_handles: owned_libraries,
+            vk_libraries: acquired.vk_libraries,
+            cache: acquired.cache,
         })
     }
 
@@ -130,21 +139,77 @@ impl<'a> PipelineBuildPin<'a> {
     pub(super) fn vk_libraries(&self) -> &[vk::Pipeline] {
         &self.vk_libraries
     }
+
+    pub(super) const fn cache(&self) -> vk::PipelineCache {
+        self.cache
+    }
 }
 
 impl Drop for PipelineBuildPin<'_> {
     fn drop(&mut self) {
-        let ready = if let Ok(mut state) = self.state.lock() {
-            Some(
-                state
-                    .stores
-                    .release_build_pins(self.layout_handle, &self.library_handles),
-            )
-        } else {
-            None
-        };
-        if let Some(ready) = ready {
-            ready.destroy_all(self.device);
+        let layout_handle = self.layout_handle;
+        let library_handles = std::mem::take(&mut self.library_handles);
+        if let Err(err) = self.actor.tell(PipelineTableCommand::ReleaseBuildPin {
+            layout_handle,
+            library_handles,
+        }) {
+            eprintln!("uvr-gfx-vulkan: failed to release pipeline build pin: {err}");
+        }
+    }
+}
+
+pub(super) struct CacheReadPin<'a> {
+    actor: &'a ActorHandle<PipelineTableCommand>,
+    cache: vk::PipelineCache,
+}
+
+impl<'a> CacheReadPin<'a> {
+    pub(super) fn acquire(
+        actor: &'a ActorHandle<PipelineTableCommand>,
+    ) -> Result<Self, VulkanError> {
+        let cache = actor
+            .ask(|reply| PipelineTableCommand::AcquireCacheRead { reply })
+            .map_err(|source| VulkanError::actor_ask(GfxActorRole::PipelineTable, source))??;
+        Ok(Self { actor, cache })
+    }
+
+    pub(super) const fn cache(&self) -> vk::PipelineCache {
+        self.cache
+    }
+}
+
+impl Drop for CacheReadPin<'_> {
+    fn drop(&mut self) {
+        if let Err(err) = self.actor.tell(PipelineTableCommand::ReleaseCacheRead) {
+            eprintln!("uvr-gfx-vulkan: failed to release pipeline cache read pin: {err}");
+        }
+    }
+}
+
+pub(super) struct CacheWritePin<'a> {
+    actor: &'a ActorHandle<PipelineTableCommand>,
+    cache: vk::PipelineCache,
+}
+
+impl<'a> CacheWritePin<'a> {
+    pub(super) fn acquire(
+        actor: &'a ActorHandle<PipelineTableCommand>,
+    ) -> Result<Self, VulkanError> {
+        let cache = actor
+            .ask(|reply| PipelineTableCommand::AcquireCacheWrite { reply })
+            .map_err(|source| VulkanError::actor_ask(GfxActorRole::PipelineTable, source))??;
+        Ok(Self { actor, cache })
+    }
+
+    pub(super) const fn cache(&self) -> vk::PipelineCache {
+        self.cache
+    }
+}
+
+impl Drop for CacheWritePin<'_> {
+    fn drop(&mut self) {
+        if let Err(err) = self.actor.tell(PipelineTableCommand::ReleaseCacheWrite) {
+            eprintln!("uvr-gfx-vulkan: failed to release pipeline cache write pin: {err}");
         }
     }
 }

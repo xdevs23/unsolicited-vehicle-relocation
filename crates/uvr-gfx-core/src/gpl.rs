@@ -68,6 +68,11 @@ impl PipelineHandle {
     pub const fn new(value: NonZeroU64) -> Self {
         Self(value)
     }
+
+    #[must_use]
+    pub const fn get(self) -> u64 {
+        self.0.get()
+    }
 }
 
 impl fmt::Display for PipelineHandle {

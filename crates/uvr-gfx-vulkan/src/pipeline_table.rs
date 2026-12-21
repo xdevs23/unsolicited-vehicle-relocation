@@ -1,18 +1,27 @@
 // SPDX-License-Identifier: MIT
 
+mod actor;
+mod bundles;
 mod pin;
+mod scheduler;
+#[cfg(test)]
+mod tests;
 
-use std::sync::{Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use ash::vk;
+use uvr_actor::{ActorHandle, Intake, spawn};
 use uvr_gfx_core::{
-    CompiledShaderStage, CreatedPipeline, CreatedPipelineLibrary, DrawVariantKey, GfxError,
+    CompiledShaderStage, CreatedPipeline, CreatedPipelineLibrary, DrawVariantKey, GfxActorRole,
     GfxOperation, GpuCapabilities, GpuFeatureFlags, PipelineErrorKind, PipelineHandle,
     PipelineLayoutDesc, PipelineLayoutHandle, PipelineLibraryHandle, PipelineLibraryPart,
     PipelineLinkMode, PipelineStateDescriptor, SubmissionTicket,
 };
 
-use self::pin::{PipelineBuildPin, PipelineTableState, pipe_err};
+use self::actor::{PipelineTableActor, PipelineTableCommand};
+use self::bundles::{PipelineBundleReader, PipelineBundleTable};
+use self::pin::{CacheReadPin, CacheWritePin, PipelineBuildPin, pipe_err};
 use crate::error::VulkanError;
 use crate::pipeline_build::{
     PipelineBuildContext, create_raw_compute_pipeline, create_raw_gpl_library,
@@ -22,19 +31,17 @@ use crate::pipeline_layout::{
     PipelineBundle, create_raw_pipeline_layout, destroy_set_layouts, export_raw_pipeline_cache,
     merge_raw_pipeline_cache,
 };
-use crate::pipeline_retire::{
-    PipelineEntry, PipelineLayoutRecord, PipelineLibraryRecord, ReadyPipelineDestroys,
-};
+use crate::pipeline_retire::ReadyPipelineDestroys;
 use crate::probe_queries::FormatSupport;
-use crate::queue_tickets::QueueTicketSet;
 use crate::sync::CompletionEngine;
 
 pub struct PipelineTable {
     format_support: FormatSupport,
     creation_feedback: bool,
     use_viewport_with_count: bool,
-    pipeline_cache: RwLock<vk::PipelineCache>,
-    state: Mutex<PipelineTableState>,
+    bundles: PipelineBundleReader,
+    retired_count: Arc<AtomicUsize>,
+    actor: ActorHandle<PipelineTableCommand>,
 }
 
 impl PipelineTable {
@@ -48,36 +55,41 @@ impl PipelineTable {
         // SAFETY: `device` is a live logical device and empty `PipelineCacheCreateInfo` borrows nothing.
         let pipeline_cache = unsafe { device.create_pipeline_cache(&info, None) }
             .map_err(|err| VulkanError::driver(GfxOperation::CreatePipelineCache, err))?;
+        let bundles = PipelineBundleTable::new();
+        let bundles_reader = bundles.reader();
+        let retired_count = Arc::new(AtomicUsize::new(0));
+        let actor_impl = PipelineTableActor::new(
+            device.clone(),
+            pipeline_cache,
+            bundles,
+            Arc::clone(&retired_count),
+        );
+        let actor = match spawn("uvr-gfx-pipelines", Intake::unbounded(), actor_impl) {
+            Ok(handle) => handle,
+            Err(source) => {
+                // SAFETY: `pipeline_cache` was just created on `device` and actor spawn failed before any use.
+                unsafe {
+                    device.destroy_pipeline_cache(pipeline_cache, None);
+                }
+                return Err(VulkanError::ActorSpawn {
+                    actor: GfxActorRole::PipelineTable,
+                    source,
+                });
+            }
+        };
         Ok(Self {
             format_support,
             creation_feedback,
             use_viewport_with_count,
-            pipeline_cache: RwLock::new(pipeline_cache),
-            state: Mutex::new(PipelineTableState::new()),
+            bundles: bundles_reader,
+            retired_count,
+            actor,
         })
     }
 
-    fn lock_state(&self) -> Result<MutexGuard<'_, PipelineTableState>, VulkanError> {
-        self.state
-            .lock()
-            .map_err(|_| VulkanError::from(GfxError::SynchronizationPoisoned))
-    }
-
-    fn read_cache(&self) -> Result<RwLockReadGuard<'_, vk::PipelineCache>, VulkanError> {
-        self.pipeline_cache
-            .read()
-            .map_err(|_| VulkanError::from(GfxError::SynchronizationPoisoned))
-    }
-
-    fn write_cache(&self) -> Result<RwLockWriteGuard<'_, vk::PipelineCache>, VulkanError> {
-        self.pipeline_cache
-            .write()
-            .map_err(|_| VulkanError::from(GfxError::SynchronizationPoisoned))
-    }
-
     pub fn export_pipeline_cache(&self, device: &ash::Device) -> Result<Vec<u8>, VulkanError> {
-        let cache = self.read_cache()?;
-        export_raw_pipeline_cache(device, *cache)
+        let lease = CacheReadPin::acquire(&self.actor)?;
+        export_raw_pipeline_cache(device, lease.cache())
     }
 
     pub fn import_pipeline_cache(
@@ -88,8 +100,8 @@ impl PipelineTable {
         if data.is_empty() {
             return Ok(());
         }
-        let dst_cache = self.write_cache()?;
-        merge_raw_pipeline_cache(device, *dst_cache, data)
+        let lease = CacheWritePin::acquire(&self.actor)?;
+        merge_raw_pipeline_cache(device, lease.cache(), data)
     }
 
     pub fn note_submission(
@@ -100,40 +112,22 @@ impl PipelineTable {
         if touched.is_empty() {
             return Ok(());
         }
-        let mut state = self.lock_state()?;
-        for &handle in touched {
-            let layout_handle = if let Some(entry) = state.stores.pipelines.get_mut(&handle) {
-                entry.last_tickets.record(ticket);
-                Some(entry.layout_handle)
-            } else {
-                None
-            };
-            if let Some(lh) = layout_handle
-                && let Some(layout_rec) = state.stores.layouts.get_mut(&lh)
-            {
-                layout_rec.last_tickets.record(ticket);
-            }
-        }
-        Ok(())
+        self.actor
+            .tell(PipelineTableCommand::NoteSubmission {
+                touched: touched.to_vec(),
+                ticket,
+            })
+            .map_err(|_| VulkanError::actor_stopped(GfxActorRole::PipelineTable))
     }
 
-    pub fn drain_retired(
-        &self,
-        device: &ash::Device,
-        completion: &CompletionEngine,
-    ) -> Result<(), VulkanError> {
-        let ready = {
-            let mut state = self.lock_state()?;
-            if state.stores.retired.is_empty() {
-                return Ok(());
-            }
-            state
-                .stores
-                .retired
-                .take_ready(|ticket| completion.is_completed(ticket))?
-        };
-        ready.destroy_all(device);
-        Ok(())
+    pub fn drain_retired(&self, completion: &CompletionEngine) -> Result<(), VulkanError> {
+        if self.retired_count.load(Ordering::Acquire) == 0 {
+            return Ok(());
+        }
+        let probe = completion.probe();
+        self.actor
+            .ask(|reply| PipelineTableCommand::DrainRetired { probe, reply })
+            .map_err(|source| VulkanError::actor_ask(GfxActorRole::PipelineTable, source))?
     }
 
     pub fn create_pipeline_layout(
@@ -143,21 +137,17 @@ impl PipelineTable {
         desc: &PipelineLayoutDesc,
     ) -> Result<PipelineLayoutHandle, VulkanError> {
         let (layout, set_layouts) = create_raw_pipeline_layout(device, caps, desc)?;
-        let insert_res = self.lock_state().and_then(|mut state| {
-            let handle = state.alloc_layout_handle()?;
-            state.stores.layouts.extend([(
-                handle,
-                PipelineLayoutRecord {
-                    layout,
-                    set_layouts: set_layouts.clone(),
-                    bindings: desc.bindings.clone(),
-                    push_constant_bytes: desc.push_constant_bytes,
-                    last_tickets: QueueTicketSet::default(),
-                    active_builds: 0,
-                },
-            )]);
-            Ok(handle)
-        });
+        let insert_res = self
+            .actor
+            .ask(|reply| PipelineTableCommand::InsertLayout {
+                layout,
+                set_layouts: set_layouts.clone(),
+                bindings: desc.bindings.clone(),
+                push_constant_bytes: desc.push_constant_bytes,
+                reply,
+            })
+            .map_err(|source| VulkanError::actor_ask(GfxActorRole::PipelineTable, source))
+            .and_then(|inner| inner);
         if insert_res.is_err() {
             // SAFETY: Newly created layout was never exposed to callers and is not referenced.
             unsafe {
@@ -173,10 +163,14 @@ impl PipelineTable {
         completion: &CompletionEngine,
         handle: PipelineLayoutHandle,
     ) -> Result<ReadyPipelineDestroys, VulkanError> {
-        let mut state = self.lock_state()?;
-        state
-            .stores
-            .retire_layout(|ticket| completion.is_completed(ticket), handle)
+        let probe = completion.probe();
+        self.actor
+            .ask(|reply| PipelineTableCommand::RetireLayout {
+                probe,
+                handle,
+                reply,
+            })
+            .map_err(|source| VulkanError::actor_ask(GfxActorRole::PipelineTable, source))?
     }
 
     pub fn create_graphics_pipeline_library(
@@ -197,33 +191,28 @@ impl PipelineTable {
         if !caps.features.contains(GpuFeatureFlags::DYNAMIC_RENDERING) {
             return Err(pipe_err(PipelineErrorKind::DynamicRenderingUnavailable));
         }
-        let pin = PipelineBuildPin::acquire(&self.state, device, layout_handle, &[])?;
-        let raw = {
-            let cache = self.read_cache()?;
-            let ctx = PipelineBuildContext {
-                device,
-                cache: *cache,
-                caps,
-                format_support: self.format_support,
-                creation_feedback: self.creation_feedback,
-                use_viewport_with_count: self.use_viewport_with_count,
-            };
-            create_raw_gpl_library(&ctx, part, pin.vk_layout())?
+        let pin = PipelineBuildPin::acquire(&self.actor, layout_handle, &[])?;
+        let ctx = PipelineBuildContext {
+            device,
+            cache: pin.cache(),
+            caps,
+            format_support: self.format_support,
+            creation_feedback: self.creation_feedback,
+            use_viewport_with_count: self.use_viewport_with_count,
         };
-        let insert_res = self.lock_state().and_then(|mut state| {
-            let handle = state.alloc_library_handle()?;
-            state.stores.libraries.extend([(
-                handle,
-                PipelineLibraryRecord {
-                    pipeline: raw.pipeline,
-                    active_builds: 0,
-                },
-            )]);
-            Ok(CreatedPipelineLibrary {
+        let raw = create_raw_gpl_library(&ctx, part, pin.vk_layout())?;
+        let insert_res = self
+            .actor
+            .ask(|reply| PipelineTableCommand::InsertLibrary {
+                pipeline: raw.pipeline,
+                reply,
+            })
+            .map_err(|source| VulkanError::actor_ask(GfxActorRole::PipelineTable, source))
+            .and_then(|inner| inner)
+            .map(|handle| CreatedPipelineLibrary {
                 handle,
                 driver_cache_hit: raw.driver_cache_hit,
-            })
-        });
+            });
         if insert_res.is_err() {
             // SAFETY: Newly created library failed registration and is unreferenced.
             unsafe {
@@ -239,10 +228,10 @@ impl PipelineTable {
         device: &ash::Device,
         handle: PipelineLibraryHandle,
     ) -> Result<(), VulkanError> {
-        let ready = {
-            let mut state = self.lock_state()?;
-            state.stores.retire_library(handle)?
-        };
+        let ready = self
+            .actor
+            .ask(|reply| PipelineTableCommand::RetireLibrary { handle, reply })
+            .map_err(|source| VulkanError::actor_ask(GfxActorRole::PipelineTable, source))??;
         ready.destroy_all(device);
         Ok(())
     }
@@ -253,23 +242,15 @@ impl PipelineTable {
         pipeline: vk::Pipeline,
         layout_handle: PipelineLayoutHandle,
     ) -> Result<PipelineHandle, VulkanError> {
-        let insert_res = self.lock_state().and_then(|mut state| {
-            if !state.stores.layouts.contains_key(&layout_handle) {
-                return Err(pipe_err(PipelineErrorKind::InvalidPipelineLayoutHandle {
-                    handle: layout_handle,
-                }));
-            }
-            let handle = state.alloc_pipeline_handle()?;
-            state.stores.pipelines.extend([(
-                handle,
-                PipelineEntry {
-                    pipeline,
-                    layout_handle,
-                    last_tickets: QueueTicketSet::default(),
-                },
-            )]);
-            Ok(handle)
-        });
+        let insert_res = self
+            .actor
+            .ask(|reply| PipelineTableCommand::RegisterPipeline {
+                pipeline,
+                layout_handle,
+                reply,
+            })
+            .map_err(|source| VulkanError::actor_ask(GfxActorRole::PipelineTable, source))
+            .and_then(|inner| inner);
         if insert_res.is_err() {
             // SAFETY: Newly created pipeline failed registration and is unreferenced.
             unsafe {
@@ -282,29 +263,10 @@ impl PipelineTable {
     pub fn lookup_pipeline_bundle(
         &self,
         handle: PipelineHandle,
-    ) -> Result<PipelineBundle, VulkanError> {
-        let state = self.lock_state()?;
-        let entry = state
-            .stores
-            .pipelines
-            .get(&handle)
-            .ok_or_else(|| pipe_err(PipelineErrorKind::InvalidPipelineHandle { handle }))?;
-        let layout_rec = state
-            .stores
-            .layouts
-            .get(&entry.layout_handle)
-            .ok_or_else(|| {
-                pipe_err(PipelineErrorKind::InvalidPipelineLayoutHandle {
-                    handle: entry.layout_handle,
-                })
-            })?;
-        Ok(PipelineBundle {
-            pipeline: entry.pipeline,
-            layout: layout_rec.layout,
-            set_layouts: layout_rec.set_layouts.clone(),
-            bindings: layout_rec.bindings.clone(),
-            push_constant_bytes: layout_rec.push_constant_bytes,
-        })
+    ) -> Result<Arc<PipelineBundle>, VulkanError> {
+        self.bundles
+            .get(handle)
+            .ok_or_else(|| pipe_err(PipelineErrorKind::InvalidPipelineHandle { handle }))
     }
 
     pub fn link_graphics_pipeline(
@@ -326,18 +288,15 @@ impl PipelineTable {
         if libraries.is_empty() {
             return Err(pipe_err(PipelineErrorKind::EmptyLibraryList));
         }
-        let pin = PipelineBuildPin::acquire(&self.state, device, layout_handle, libraries)?;
-        let raw = {
-            let cache = self.read_cache()?;
-            create_raw_linked_graphics_pipeline(
-                device,
-                *cache,
-                pin.vk_libraries(),
-                pin.vk_layout(),
-                mode,
-                self.creation_feedback,
-            )?
-        };
+        let pin = PipelineBuildPin::acquire(&self.actor, layout_handle, libraries)?;
+        let raw = create_raw_linked_graphics_pipeline(
+            device,
+            pin.cache(),
+            pin.vk_libraries(),
+            pin.vk_layout(),
+            mode,
+            self.creation_feedback,
+        )?;
         let result = self
             .register_pipeline(device, raw.pipeline, layout_handle)
             .map(|handle| CreatedPipeline {
@@ -363,19 +322,17 @@ impl PipelineTable {
         if stages.is_empty() {
             return Err(pipe_err(PipelineErrorKind::EmptyStageMask));
         }
-        let pin = PipelineBuildPin::acquire(&self.state, device, layout_handle, &[])?;
-        let raw = {
-            let cache = self.read_cache()?;
-            let ctx = PipelineBuildContext {
-                device,
-                cache: *cache,
-                caps,
-                format_support: self.format_support,
-                creation_feedback: self.creation_feedback,
-                use_viewport_with_count: self.use_viewport_with_count,
-            };
-            create_raw_monolithic_graphics_pipeline(&ctx, desc, variant, stages, pin.vk_layout())?
+        let pin = PipelineBuildPin::acquire(&self.actor, layout_handle, &[])?;
+        let ctx = PipelineBuildContext {
+            device,
+            cache: pin.cache(),
+            caps,
+            format_support: self.format_support,
+            creation_feedback: self.creation_feedback,
+            use_viewport_with_count: self.use_viewport_with_count,
         };
+        let raw =
+            create_raw_monolithic_graphics_pipeline(&ctx, desc, variant, stages, pin.vk_layout())?;
         let result = self
             .register_pipeline(device, raw.pipeline, layout_handle)
             .map(|handle| CreatedPipeline {
@@ -393,18 +350,15 @@ impl PipelineTable {
         stage: &CompiledShaderStage,
         layout_handle: PipelineLayoutHandle,
     ) -> Result<CreatedPipeline, VulkanError> {
-        let pin = PipelineBuildPin::acquire(&self.state, device, layout_handle, &[])?;
-        let raw = {
-            let cache = self.read_cache()?;
-            create_raw_compute_pipeline(
-                device,
-                *cache,
-                caps,
-                stage,
-                pin.vk_layout(),
-                self.creation_feedback,
-            )?
-        };
+        let pin = PipelineBuildPin::acquire(&self.actor, layout_handle, &[])?;
+        let raw = create_raw_compute_pipeline(
+            device,
+            pin.cache(),
+            caps,
+            stage,
+            pin.vk_layout(),
+            self.creation_feedback,
+        )?;
         let result = self
             .register_pipeline(device, raw.pipeline, layout_handle)
             .map(|handle| CreatedPipeline {
@@ -420,28 +374,25 @@ impl PipelineTable {
         completion: &CompletionEngine,
         handle: PipelineHandle,
     ) -> Result<ReadyPipelineDestroys, VulkanError> {
-        let mut state = self.lock_state()?;
-        state
-            .stores
-            .retire_pipeline(|ticket| completion.is_completed(ticket), handle)
+        let probe = completion.probe();
+        self.actor
+            .ask(|reply| PipelineTableCommand::RetirePipeline {
+                probe,
+                handle,
+                reply,
+            })
+            .map_err(|source| VulkanError::actor_ask(GfxActorRole::PipelineTable, source))?
     }
 
-    pub fn destroy_all(&mut self, device: &ash::Device) {
-        let state = match self.state.get_mut() {
-            Ok(s) => s,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        state.stores.destroy_all(device);
-        let cache = match self.pipeline_cache.get_mut() {
-            Ok(c) => c,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        if *cache != vk::PipelineCache::null() {
-            // SAFETY: Device is idle and no pipelines are being created during shutdown.
-            unsafe {
-                device.destroy_pipeline_cache(*cache, None);
-            }
-            *cache = vk::PipelineCache::null();
+    pub fn destroy_all(&self) {
+        if let Err(err) = self
+            .actor
+            .ask(|reply| PipelineTableCommand::DestroyAll { reply })
+        {
+            eprintln!("uvr-gfx-vulkan: pipeline table destroy_all request failed: {err}");
+        }
+        if let Err(err) = self.actor.stop_and_wait() {
+            eprintln!("uvr-gfx-vulkan: pipeline table actor stop wait failed: {err}");
         }
     }
 }
