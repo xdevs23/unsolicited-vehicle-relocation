@@ -11,7 +11,7 @@ use uvr_gfx_core::{
     PipelineHandle, PipelineKind, PipelineResolver, PipelineResolverConfig,
     PipelineResolverFactory, PipelineResolverFactoryConsumer, PipelineStageMask,
     PipelineStateDescriptor, PipelineTier, RecordedGpuOp, ResolvedPipeline, RootArgumentKind,
-    RootArgumentLayout, ShaderStage, StageBytecodeRef,
+    RootArgumentLayout, ShaderStage, StageBytecodeOwned, StageBytecodeRef,
 };
 use uvr_runtime_core::{ComDispatcher, CreatedComObject};
 
@@ -182,7 +182,11 @@ pub(super) fn compute_job(digest: ContentDigest) -> SubmittedPipelineJob {
             flags: d.flags,
         }),
         variant: DrawVariantKey::default(),
-        stages: vec![(ShaderStage::Compute, digest, Arc::from([0u8; 4]))],
+        stages: vec![StageBytecodeOwned {
+            stage: ShaderStage::Compute,
+            digest,
+            bytes: Arc::from([0u8; 4]),
+        }],
         already_resolved: false,
     }
 }
@@ -347,11 +351,14 @@ pub(super) fn setup_stride_dispatch_fixture() -> StrideDispatchFixture {
     populate_stride_views(&module, dev, buf_a, buf_b, cpu_base, inc);
 
     let resolver = DualStrideTableResolver { stride_digest };
-    resolve_submitted_pipelines(
-        &module.inner,
-        dev.handle,
-        &resolver,
-        &[compute_job(stride_digest), compute_job(plain_digest)],
+    assert!(
+        resolve_submitted_pipelines(
+            &module.inner,
+            dev.handle,
+            &resolver,
+            &[compute_job(stride_digest), compute_job(plain_digest)],
+        )
+        .is_empty()
     );
     StrideDispatchFixture {
         module,

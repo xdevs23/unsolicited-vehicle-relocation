@@ -17,7 +17,7 @@ use crate::descriptor_table_cache::DescriptorTableCache;
 use crate::error::D3D12XError;
 use crate::fence_cascade::FenceAdvanceEffects;
 use crate::global_va_table::{GlobalVaTableReleaseToken, GlobalVaTableReservation};
-use crate::pso_resolve::{ResolvedPipelineEntry, SubmittedPipelineJob};
+use crate::pso_resolve::{PendingAsyncPipelines, ResolvedPipelineEntry, SubmittedPipelineJob};
 use crate::queue_flush::{BufferPageDigestCommit, ResolvedSourceFlushes, SourceFlushSnapshot};
 use crate::queue_present::PresentJob;
 use crate::queue_submit_prepare::PreparedExecution;
@@ -185,6 +185,7 @@ pub(crate) struct SubmitTranslateInput {
     pub(crate) role: QueueRole,
     pub(crate) recorded_ops: Arc<[RecordedCmdOp]>,
     pub(crate) live_guest_mem: bool,
+    pub(crate) pending_async: PendingAsyncPipelines,
     pub(crate) desc_cache: DescriptorTableCache,
     pub(crate) uma_prep: Option<UmaStagingPrep>,
     pub(crate) new_uma_staging: Option<(BufferHandle, u64)>,

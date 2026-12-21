@@ -67,7 +67,7 @@ fn resolve_tracks_paired_tokens_and_skips_non_compilable_jobs_in_batch() {
         ),
     ];
 
-    resolve_submitted_pipelines(&inner, 0, &resolver, &jobs);
+    assert!(resolve_submitted_pipelines(&inner, 0, &resolver, &jobs).is_empty());
 
     let activities = sink.activities();
     assert_eq!(activities.len(), 6);
@@ -134,16 +134,21 @@ fn resolve_counts_each_failed_pipeline_once_across_resubmits() {
         PrimitiveTopology::TriangleStrip,
     );
 
-    resolve_submitted_pipelines(&inner, 0, &resolver, std::slice::from_ref(&job_a));
+    assert!(
+        resolve_submitted_pipelines(&inner, 0, &resolver, std::slice::from_ref(&job_a)).is_empty()
+    );
     assert_eq!(sink.count_metric(DxMetricKind::ShaderCompileFailed), 1);
 
-    resolve_submitted_pipelines(&inner, 0, &resolver, &[job_a, job_b]);
+    assert!(resolve_submitted_pipelines(&inner, 0, &resolver, &[job_a, job_b]).is_empty());
     assert_eq!(sink.count_metric(DxMetricKind::ShaderCompileFailed), 2);
 
-    resolve_submitted_pipelines(&inner, 0, &resolver, std::slice::from_ref(&job_a_strip));
+    assert!(
+        resolve_submitted_pipelines(&inner, 0, &resolver, std::slice::from_ref(&job_a_strip))
+            .is_empty()
+    );
     assert_eq!(sink.count_metric(DxMetricKind::ShaderCompileFailed), 3);
 
-    resolve_submitted_pipelines(&inner, 0, &resolver, &[job_a_strip]);
+    assert!(resolve_submitted_pipelines(&inner, 0, &resolver, &[job_a_strip]).is_empty());
     assert_eq!(sink.count_metric(DxMetricKind::ShaderCompileFailed), 3);
 }
 
@@ -178,7 +183,7 @@ fn resolve_skips_activity_and_metrics_when_metrics_disabled() {
         ),
     ];
 
-    resolve_submitted_pipelines(&inner, 0, &resolver, &jobs);
+    assert!(resolve_submitted_pipelines(&inner, 0, &resolver, &jobs).is_empty());
 
     assert_eq!(resolver.calls.load(Ordering::SeqCst), 3);
     assert_eq!(sink.activities(), Vec::new());
@@ -209,7 +214,7 @@ fn resolve_compiles_multiple_unresolved_pipelines_concurrently() {
         ),
     ];
 
-    resolve_submitted_pipelines(&inner, 0, &resolver, &jobs);
+    assert!(resolve_submitted_pipelines(&inner, 0, &resolver, &jobs).is_empty());
 
     assert_eq!(resolver.calls.load(Ordering::SeqCst), 2);
     assert_eq!(resolver.leaders.load(Ordering::SeqCst), 1);
@@ -238,17 +243,17 @@ fn resolve_snapshots_pipeline_cache_only_when_newly_compiled() {
     ];
 
     let compiled = StubResolver::with_cache_hit(false);
-    resolve_submitted_pipelines(&inner, 0, &compiled, &jobs);
+    assert!(resolve_submitted_pipelines(&inner, 0, &compiled, &jobs).is_empty());
     assert_eq!(compiled.snapshot_schedules.load(Ordering::SeqCst), 2);
     assert_eq!(compiled.snapshot_persists.load(Ordering::SeqCst), 0);
 
     let cached = StubResolver::with_cache_hit(true);
-    resolve_submitted_pipelines(&inner, 0, &cached, &jobs);
+    assert!(resolve_submitted_pipelines(&inner, 0, &cached, &jobs).is_empty());
     assert_eq!(cached.snapshot_schedules.load(Ordering::SeqCst), 0);
     assert_eq!(cached.snapshot_persists.load(Ordering::SeqCst), 0);
 
     let driver_cached = StubResolver::with_driver_cache_hit(true);
-    resolve_submitted_pipelines(&inner, 0, &driver_cached, &jobs);
+    assert!(resolve_submitted_pipelines(&inner, 0, &driver_cached, &jobs).is_empty());
     assert_eq!(driver_cached.snapshot_schedules.load(Ordering::SeqCst), 1);
     assert_eq!(driver_cached.snapshot_persists.load(Ordering::SeqCst), 0);
 }
@@ -276,7 +281,7 @@ fn resolve_records_shader_cache_hit_for_driver_and_memory_hits() {
     let sink_driver = Arc::new(RecordingTelemetrySink::new(true));
     inner_driver.attach_runtime_telemetry(Arc::clone(&sink_driver) as Arc<dyn TelemetrySink>);
     let driver_hit = StubResolver::with_driver_cache_hit(true);
-    resolve_submitted_pipelines(&inner_driver, 0, &driver_hit, &jobs);
+    assert!(resolve_submitted_pipelines(&inner_driver, 0, &driver_hit, &jobs).is_empty());
     assert_eq!(sink_driver.count_metric(DxMetricKind::ShaderCompiled), 2);
     assert_eq!(sink_driver.count_metric(DxMetricKind::ShaderCacheHit), 2);
     assert_eq!(driver_hit.snapshot_schedules.load(Ordering::SeqCst), 1);
@@ -286,7 +291,7 @@ fn resolve_records_shader_cache_hit_for_driver_and_memory_hits() {
     let sink_mem = Arc::new(RecordingTelemetrySink::new(true));
     inner_mem.attach_runtime_telemetry(Arc::clone(&sink_mem) as Arc<dyn TelemetrySink>);
     let mem_hit = StubResolver::with_cache_hit(true);
-    resolve_submitted_pipelines(&inner_mem, 0, &mem_hit, &jobs);
+    assert!(resolve_submitted_pipelines(&inner_mem, 0, &mem_hit, &jobs).is_empty());
     assert_eq!(sink_mem.count_metric(DxMetricKind::ShaderCompiled), 2);
     assert_eq!(sink_mem.count_metric(DxMetricKind::ShaderCacheHit), 2);
     assert_eq!(mem_hit.snapshot_schedules.load(Ordering::SeqCst), 0);
@@ -313,7 +318,9 @@ fn resolve_records_shader_cache_hit_for_driver_and_memory_hits() {
     let sink_resub_mem = Arc::new(RecordingTelemetrySink::new(true));
     inner_resub_mem.attach_runtime_telemetry(Arc::clone(&sink_resub_mem) as Arc<dyn TelemetrySink>);
     let resub_mem_hit = StubResolver::with_cache_hit(true);
-    resolve_submitted_pipelines(&inner_resub_mem, 0, &resub_mem_hit, &resubmitted);
+    assert!(
+        resolve_submitted_pipelines(&inner_resub_mem, 0, &resub_mem_hit, &resubmitted).is_empty()
+    );
     assert_eq!(sink_resub_mem.count_metric(DxMetricKind::ShaderCompiled), 0);
     assert_eq!(sink_resub_mem.count_metric(DxMetricKind::ShaderCacheHit), 0);
 
@@ -322,7 +329,10 @@ fn resolve_records_shader_cache_hit_for_driver_and_memory_hits() {
     inner_resub_driver
         .attach_runtime_telemetry(Arc::clone(&sink_resub_driver) as Arc<dyn TelemetrySink>);
     let resub_driver_hit = StubResolver::with_driver_cache_hit(true);
-    resolve_submitted_pipelines(&inner_resub_driver, 0, &resub_driver_hit, &resubmitted);
+    assert!(
+        resolve_submitted_pipelines(&inner_resub_driver, 0, &resub_driver_hit, &resubmitted)
+            .is_empty()
+    );
     assert_eq!(
         sink_resub_driver.count_metric(DxMetricKind::ShaderCompiled),
         0

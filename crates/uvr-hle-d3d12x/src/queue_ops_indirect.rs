@@ -7,6 +7,7 @@ use uvr_gfx_core::{
 
 use crate::buffer_stride_table::BufferStrideBatch;
 use crate::descriptor_table_cache::DescriptorTableCache;
+use crate::pso_resolve::PendingAsyncPipelines;
 use crate::queue_ops::{
     ActiveRenderPass, WrittenResources, close_active_pass, collect_draw_written_resources,
     collect_uav_image_writes,
@@ -30,6 +31,7 @@ pub(super) struct IndirectTranslateTarget<'a> {
     pub uma_staging: Option<UmaStagingView<'a>>,
     pub global_va_table: Option<(BufferHandle, u64)>,
     pub live_guest_mem: bool,
+    pub pending_async: &'a PendingAsyncPipelines,
 }
 
 pub(super) struct IndirectEmitOut<'a> {
@@ -38,6 +40,7 @@ pub(super) struct IndirectEmitOut<'a> {
     pub stride_batch: &'a mut BufferStrideBatch,
     pub gpu_ops: &'a mut Vec<RecordedGpuOp>,
     pub written: &'a mut WrittenResources,
+    pub deferred_draws: &'a mut u64,
 }
 
 #[derive(Clone, Copy)]
@@ -279,6 +282,12 @@ fn emit_indirect_graphics(
             target.live_guest_mem,
             out.written,
         );
+    } else if !target.pending_async.is_empty()
+        && target
+            .pending_async
+            .contains(&(state.pipeline_digest, state.variant.clone()))
+    {
+        *out.deferred_draws = out.deferred_draws.saturating_add(1);
     }
 }
 

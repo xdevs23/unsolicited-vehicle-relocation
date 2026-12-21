@@ -130,6 +130,9 @@ mod tables_msg;
 mod tests;
 #[cfg(test)]
 #[forbid(unsafe_code)]
+mod tests_async_graphics_defer;
+#[cfg(test)]
+#[forbid(unsafe_code)]
 mod tests_bundle_root_state;
 #[cfg(test)]
 #[forbid(unsafe_code)]

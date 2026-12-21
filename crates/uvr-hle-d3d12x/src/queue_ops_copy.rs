@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: MIT
 
 use uvr_gfx_core::{
-    BufferCopyOp, BufferImageCopyOp, ImageCopyOp, ImageHandle, RecordedGpuOp, ResolveImageOp,
+    BufferCopyOp, BufferImageCopyOp, ClearColorOp, ClearColorSubresourceOp, ClearDepthStencilOp,
+    ClearDepthStencilSubresourceOp, FillBufferOp, ImageCopyOp, ImageHandle, MemoryBarrierOp,
+    RecordedGpuOp, ResolveImageOp,
 };
 use uvr_guest_mem::GuestBuffer;
 
@@ -13,13 +15,7 @@ use crate::queue_ops::WrittenResources;
 use crate::resource_subresource::mip_dimensions;
 use crate::state::{ObjectTables, RecordedBufferImageCopy, RecordedCmdOp};
 
-pub(crate) fn fill_cpu_mirror(
-    tables: &ObjectTables,
-    resource: u64,
-    offset: u64,
-    size: u64,
-    value: u32,
-) {
+fn fill_cpu_mirror(tables: &ObjectTables, resource: u64, offset: u64, size: u64, value: u32) {
     let (Ok(off), Ok(len)) = (usize::try_from(offset), usize::try_from(size)) else {
         return;
     };
@@ -388,6 +384,92 @@ pub(crate) fn translate_copy_op(
             gpu_ops,
             written,
         ),
+        _ => {}
+    }
+}
+
+pub(crate) fn translate_clear_or_barrier_op(
+    tables: &ObjectTables,
+    op: &RecordedCmdOp,
+    gpu_ops: &mut Vec<RecordedGpuOp>,
+    written: &mut WrittenResources,
+) {
+    match op {
+        RecordedCmdOp::ClearColor {
+            resource,
+            view_format,
+            color,
+            rects,
+            subresource,
+        } => {
+            if let Some(image) = tables.resources.get(resource).and_then(|r| r.gpu_image) {
+                written.push_image(image);
+                let clear = ClearColorOp {
+                    image,
+                    view_format: *view_format,
+                    color: *color,
+                    rects: rects.clone(),
+                };
+                gpu_ops.push(match subresource {
+                    Some(sub) => RecordedGpuOp::ClearColorSubresource(ClearColorSubresourceOp {
+                        clear,
+                        subresource: *sub,
+                    }),
+                    None => RecordedGpuOp::ClearColorImage(clear),
+                });
+            }
+        }
+        RecordedCmdOp::FillBuffer {
+            resource,
+            offset,
+            size,
+            value,
+        } => {
+            fill_cpu_mirror(tables, *resource, *offset, *size, *value);
+            if let Some(buffer) = tables.resources.get(resource).and_then(|r| r.gpu_buffer) {
+                gpu_ops.push(RecordedGpuOp::FillBuffer(FillBufferOp {
+                    buffer,
+                    offset: *offset,
+                    size: *size,
+                    value: *value,
+                }));
+            }
+        }
+        RecordedCmdOp::ClearDepthStencil {
+            resource,
+            depth,
+            stencil,
+            rects,
+            subresource,
+        } => {
+            if let Some(image) = tables.resources.get(resource).and_then(|r| r.gpu_image) {
+                written.push_image(image);
+                let clear = ClearDepthStencilOp {
+                    image,
+                    depth: *depth,
+                    stencil: *stencil,
+                    rects: rects.clone(),
+                };
+                gpu_ops.push(match subresource {
+                    Some(sub) => RecordedGpuOp::ClearDepthStencilSubresource(
+                        ClearDepthStencilSubresourceOp {
+                            clear,
+                            subresource: *sub,
+                        },
+                    ),
+                    None => RecordedGpuOp::ClearDepthStencilImage(clear),
+                });
+            }
+        }
+        RecordedCmdOp::MemoryBarrier {
+            src_stage,
+            dst_stage,
+        } => {
+            gpu_ops.push(RecordedGpuOp::MemoryBarrier(MemoryBarrierOp {
+                src_stage: *src_stage,
+                dst_stage: *dst_stage,
+            }));
+        }
         _ => {}
     }
 }

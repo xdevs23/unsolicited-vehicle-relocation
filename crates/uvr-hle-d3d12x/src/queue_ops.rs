@@ -6,16 +6,16 @@ pub(crate) mod indirect;
 use std::collections::HashSet;
 
 use uvr_gfx_core::{
-    BufferHandle, ClearColorOp, ClearColorSubresourceOp, ClearDepthStencilOp,
-    ClearDepthStencilSubresourceOp, DescriptorBindingWrite, DescriptorResourceRef, DrawIndexedOp,
-    DrawMeshTasksOp, DrawOp, FillBufferOp, ImageHandle, ImageSubresourceRange, MemoryBarrierOp,
-    PixelFormat, RecordedGpuOp, RenderingAttachment, RenderingPassOp, RenderingPassSubresourceOp,
+    BufferHandle, DescriptorBindingWrite, DescriptorResourceRef, DrawIndexedOp, DrawMeshTasksOp,
+    DrawOp, ImageHandle, ImageSubresourceRange, PixelFormat, RecordedGpuOp, RenderingAttachment,
+    RenderingPassOp, RenderingPassSubresourceOp,
 };
 
 use self::indirect::{IndirectEmitOut, IndirectTranslateTarget, translate_execute_indirect};
 use crate::buffer_stride_table::BufferStrideBatch;
 use crate::descriptor_table_cache::DescriptorTableCache;
-use crate::queue_ops_copy::{fill_cpu_mirror, translate_copy_op};
+use crate::pso_resolve::PendingAsyncPipelines;
+use crate::queue_ops_copy::{translate_clear_or_barrier_op, translate_copy_op};
 use crate::queue_ops_draw::{DrawEmitOut, DrawTranslateCtx, emit_dispatch_ops, emit_draw_ops};
 use crate::state::{
     CbvSrvUavDescriptor, ObjectTables, RecordedCmdOp, RecordedDrawState, RootBindingView,
@@ -25,6 +25,7 @@ use crate::uma_mirror::UmaStagingView;
 pub(crate) struct TranslatedOps {
     pub ops: Vec<RecordedGpuOp>,
     pub written_images: Vec<ImageHandle>,
+    pub deferred_draws: u64,
 }
 
 #[derive(Default)]
@@ -193,92 +194,6 @@ pub(crate) fn build_rendering_pass(
     }
 }
 
-fn translate_clear_or_barrier_op(
-    tables: &mut ObjectTables,
-    op: &RecordedCmdOp,
-    gpu_ops: &mut Vec<RecordedGpuOp>,
-    written: &mut WrittenResources,
-) {
-    match op {
-        RecordedCmdOp::ClearColor {
-            resource,
-            view_format,
-            color,
-            rects,
-            subresource,
-        } => {
-            if let Some(image) = tables.resources.get(resource).and_then(|r| r.gpu_image) {
-                written.push_image(image);
-                let clear = ClearColorOp {
-                    image,
-                    view_format: *view_format,
-                    color: *color,
-                    rects: rects.clone(),
-                };
-                gpu_ops.push(match subresource {
-                    Some(sub) => RecordedGpuOp::ClearColorSubresource(ClearColorSubresourceOp {
-                        clear,
-                        subresource: *sub,
-                    }),
-                    None => RecordedGpuOp::ClearColorImage(clear),
-                });
-            }
-        }
-        RecordedCmdOp::FillBuffer {
-            resource,
-            offset,
-            size,
-            value,
-        } => {
-            fill_cpu_mirror(tables, *resource, *offset, *size, *value);
-            if let Some(buffer) = tables.resources.get(resource).and_then(|r| r.gpu_buffer) {
-                gpu_ops.push(RecordedGpuOp::FillBuffer(FillBufferOp {
-                    buffer,
-                    offset: *offset,
-                    size: *size,
-                    value: *value,
-                }));
-            }
-        }
-        RecordedCmdOp::ClearDepthStencil {
-            resource,
-            depth,
-            stencil,
-            rects,
-            subresource,
-        } => {
-            if let Some(image) = tables.resources.get(resource).and_then(|r| r.gpu_image) {
-                written.push_image(image);
-                let clear = ClearDepthStencilOp {
-                    image,
-                    depth: *depth,
-                    stencil: *stencil,
-                    rects: rects.clone(),
-                };
-                gpu_ops.push(match subresource {
-                    Some(sub) => RecordedGpuOp::ClearDepthStencilSubresource(
-                        ClearDepthStencilSubresourceOp {
-                            clear,
-                            subresource: *sub,
-                        },
-                    ),
-                    None => RecordedGpuOp::ClearDepthStencilImage(clear),
-                });
-            }
-        }
-        RecordedCmdOp::MemoryBarrier {
-            src_stage,
-            dst_stage,
-        } => {
-            gpu_ops.push(RecordedGpuOp::MemoryBarrier(MemoryBarrierOp {
-                src_stage: *src_stage,
-                dst_stage: *dst_stage,
-            }));
-        }
-        _ => {}
-    }
-}
-
 pub(crate) fn collect_uav_image_writes(
     tables: &ObjectTables,
     desc_cache: &mut DescriptorTableCache,
@@ -386,6 +301,26 @@ pub(crate) struct TranslateOpsCtx<'a> {
     pub uma_staging: Option<UmaStagingView<'a>>,
     pub global_va_table: Option<(BufferHandle, u64)>,
     pub live_guest_mem: bool,
+    pub pending_async: &'a PendingAsyncPipelines,
+}
+
+impl<'a> TranslateOpsCtx<'a> {
+    fn draw_ctx(self, tables: &'a ObjectTables) -> DrawTranslateCtx<'a> {
+        DrawTranslateCtx {
+            tables,
+            dev_handle: self.dev_handle,
+            uma_staging: self.uma_staging,
+            global_va_table: self.global_va_table,
+            live_guest_mem: self.live_guest_mem,
+        }
+    }
+
+    fn is_pending_async(self, state: &RecordedDrawState) -> bool {
+        !self.pending_async.is_empty()
+            && self
+                .pending_async
+                .contains(&(state.pipeline_digest, state.variant.clone()))
+    }
 }
 
 pub(crate) fn translate_recorded_ops(
@@ -398,25 +333,25 @@ pub(crate) fn translate_recorded_ops(
     let mut gpu_ops = Vec::with_capacity(recorded_ops.len());
     let mut written = WrittenResources::default();
     let mut active_pass: Option<ActiveRenderPass> = None;
+    let mut deferred_draws = 0u64;
     for (op_index, op) in recorded_ops.iter().enumerate() {
         if matches!(op, RecordedCmdOp::WriteValue { .. }) {
             continue;
         }
         if let Some((state, draw_cmd)) = extract_draw_cmd(op) {
-            let ctx = DrawTranslateCtx {
-                tables,
-                dev_handle: tctx.dev_handle,
-                uma_staging: tctx.uma_staging,
-                global_va_table: tctx.global_va_table,
-                live_guest_mem: tctx.live_guest_mem,
-            };
             let mut draw_out = DrawEmitOut {
                 desc_cache,
                 active_pass: &mut active_pass,
                 stride_batch,
                 gpu_ops: &mut gpu_ops,
             };
-            if emit_draw_ops(ctx, op_index, state, draw_cmd, &mut draw_out) {
+            if emit_draw_ops(
+                tctx.draw_ctx(tables),
+                op_index,
+                state,
+                draw_cmd,
+                &mut draw_out,
+            ) {
                 collect_draw_written_resources(
                     tables,
                     desc_cache,
@@ -424,6 +359,8 @@ pub(crate) fn translate_recorded_ops(
                     tctx.live_guest_mem,
                     &mut written,
                 );
+            } else if tctx.is_pending_async(state) {
+                deferred_draws = deferred_draws.saturating_add(1);
             }
             continue;
         }
@@ -434,6 +371,7 @@ pub(crate) fn translate_recorded_ops(
                 stride_batch,
                 gpu_ops: &mut gpu_ops,
                 written: &mut written,
+                deferred_draws: &mut deferred_draws,
             };
             translate_execute_indirect(
                 tables,
@@ -443,6 +381,7 @@ pub(crate) fn translate_recorded_ops(
                     uma_staging: tctx.uma_staging,
                     global_va_table: tctx.global_va_table,
                     live_guest_mem: tctx.live_guest_mem,
+                    pending_async: tctx.pending_async,
                 },
                 indirect,
                 &mut ind_out,
@@ -452,14 +391,13 @@ pub(crate) fn translate_recorded_ops(
         close_active_pass(&mut active_pass, &mut gpu_ops);
         match op {
             RecordedCmdOp::Dispatch(state) => {
-                let ctx = DrawTranslateCtx {
-                    tables,
-                    dev_handle: tctx.dev_handle,
-                    uma_staging: tctx.uma_staging,
-                    global_va_table: tctx.global_va_table,
-                    live_guest_mem: tctx.live_guest_mem,
-                };
-                if emit_dispatch_ops(ctx, desc_cache, state, stride_batch, &mut gpu_ops) {
+                if emit_dispatch_ops(
+                    tctx.draw_ctx(tables),
+                    desc_cache,
+                    state,
+                    stride_batch,
+                    &mut gpu_ops,
+                ) {
                     collect_uav_image_writes(
                         tables,
                         desc_cache,
@@ -482,5 +420,6 @@ pub(crate) fn translate_recorded_ops(
     TranslatedOps {
         ops: gpu_ops,
         written_images: written.images,
+        deferred_draws,
     }
 }

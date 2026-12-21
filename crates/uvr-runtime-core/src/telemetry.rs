@@ -27,6 +27,7 @@ pub enum DxMetricKind {
     ShaderCompileFailed,
     ShaderCompileStart,
     ShaderCompileDone,
+    DeferredDraw,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

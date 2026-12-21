@@ -18,7 +18,8 @@ use crate::global_va_table::{
 };
 use crate::object_com::{com_err, com_ok};
 use crate::pso_resolve::{
-    collect_submitted_pipeline_jobs, record_and_dispatch_touches, resolve_submitted_pipelines,
+    PendingAsyncPipelines, collect_submitted_pipeline_jobs, record_and_dispatch_touches,
+    resolve_submitted_pipelines,
 };
 use crate::queue_com::notify_graphics_frame_boundary;
 use crate::queue_flush::commit_uma_buffer_digests;
@@ -298,9 +299,12 @@ pub(crate) fn queue_execute_command_lists(
     let role = collected.role;
     let recorded_ops = collected.recorded_ops;
 
-    if let Some((ref resolver, ref jobs)) = collected.pipeline_resolution {
-        resolve_submitted_pipelines(inner, dev_handle, resolver.as_ref(), jobs);
-    }
+    let pending_async = match collected.pipeline_resolution {
+        Some((ref resolver, ref jobs)) => {
+            resolve_submitted_pipelines(inner, dev_handle, resolver.as_ref(), jobs)
+        }
+        None => PendingAsyncPipelines::new(),
+    };
 
     let prepared = match prepare_execution_submission(
         inner,
@@ -309,14 +313,19 @@ pub(crate) fn queue_execute_command_lists(
         role,
         Arc::clone(&recorded_ops),
         live_guest_mem,
+        pending_async,
     ) {
         Ok(prepared) => prepared,
         Err(err) => return com_err(&err),
     };
+    let deferred_draws = prepared.deferred_draws;
     let submitted = match execute_prepared_submission(inner, handle, dev_handle, prepared) {
         Ok(submitted) => submitted,
         Err(err) => return com_err(&err),
     };
+    if deferred_draws > 0 {
+        inner.record_dx_metric(DxMetricKind::DeferredDraw, deferred_draws);
+    }
     let submitted_ticket = submitted.as_ref().map(|work| work.ticket);
     let value_writes = collect_recorded_value_writes(&recorded_ops, live_guest_mem);
     if !value_writes.is_empty()

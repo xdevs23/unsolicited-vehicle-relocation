@@ -6,8 +6,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
 use uvr_gfx_core::{
-    ContentDigest, DrawVariantKey, GfxError, InlineSamplerBinding, PipelineHandle, PipelineKind,
-    PipelineResolver, PipelineStateDescriptor, ResolvedPipeline, ShaderStage, StageBytecodeRef,
+    ContentDigest, DrawVariantKey, GfxError, GraphicsResolveOutcome, InlineSamplerBinding,
+    PipelineHandle, PipelineKind, PipelineResolver, PipelineStateDescriptor, ResolvedPipeline,
+    ShaderStage, StageBytecodeOwned,
 };
 use uvr_runtime_core::{DxMetricKind, ShaderCompileActivity, ShaderCompileKind};
 
@@ -30,10 +31,12 @@ pub fn record_and_dispatch_touches(
     Ok(())
 }
 
+pub(crate) type PendingAsyncPipelines = BTreeSet<(ContentDigest, DrawVariantKey)>;
+
 pub struct SubmittedPipelineJob {
     pub descriptor: Arc<PipelineStateDescriptor>,
     pub variant: DrawVariantKey,
-    pub stages: Vec<(ShaderStage, ContentDigest, Arc<[u8]>)>,
+    pub stages: Vec<StageBytecodeOwned>,
     pub already_resolved: bool,
 }
 
@@ -58,7 +61,11 @@ pub fn collect_submitted_pipeline_jobs(
             let mut stages = Vec::with_capacity(touch.descriptor.stage_digests.len());
             for &(stage, digest) in &touch.descriptor.stage_digests {
                 if let Some(stored) = tables.shader_store.entries.get(&digest) {
-                    stages.push((stage, digest, Arc::clone(&stored.bytes)));
+                    stages.push(StageBytecodeOwned {
+                        stage,
+                        digest,
+                        bytes: Arc::clone(&stored.bytes),
+                    });
                 }
             }
             jobs.push(SubmittedPipelineJob {
@@ -109,11 +116,11 @@ fn is_compilable_unresolved(job: &SubmittedPipelineJob) -> bool {
         PipelineKind::Compute => job
             .stages
             .iter()
-            .any(|(stage, _, _)| *stage == ShaderStage::Compute),
+            .any(|stage| stage.stage == ShaderStage::Compute),
         PipelineKind::Mesh => job
             .stages
             .iter()
-            .any(|(stage, _, _)| *stage == ShaderStage::Mesh),
+            .any(|stage| stage.stage == ShaderStage::Mesh),
     }
 }
 
@@ -136,48 +143,52 @@ fn with_shader_compile_guard<T>(
     f()
 }
 
+enum SingleJobOutcome {
+    Ready(ResolvedPipeline),
+    PendingAsync,
+}
+
 fn resolve_single_job(
     inner: &D3D12XInner,
     resolver: &dyn PipelineResolver,
     job: &SubmittedPipelineJob,
     activity: Option<ShaderCompileActivity>,
-) -> Option<Result<ResolvedPipeline, GfxError>> {
+) -> Option<Result<SingleJobOutcome, GfxError>> {
     match job.descriptor.kind {
         PipelineKind::Compute => {
-            let (_, digest, bytes) = job
+            let stage = job
                 .stages
                 .iter()
-                .find(|(stage, _, _)| *stage == ShaderStage::Compute)?;
-            let stage_ref = StageBytecodeRef {
-                stage: ShaderStage::Compute,
-                digest: *digest,
-                bytes: bytes.as_ref(),
-            };
-            Some(with_shader_compile_guard(inner, activity, || {
-                resolver.resolve_compute(&job.descriptor, stage_ref)
-            }))
+                .find(|stage| stage.stage == ShaderStage::Compute)?;
+            Some(
+                with_shader_compile_guard(inner, activity, || {
+                    resolver.resolve_compute(&job.descriptor, stage.as_ref())
+                })
+                .map(SingleJobOutcome::Ready),
+            )
         }
         PipelineKind::Graphics | PipelineKind::Mesh => {
             if job.descriptor.kind == PipelineKind::Mesh
                 && !job
                     .stages
                     .iter()
-                    .any(|(stage, _, _)| *stage == ShaderStage::Mesh)
+                    .any(|stage| stage.stage == ShaderStage::Mesh)
             {
                 return None;
             }
-            let stage_refs: Vec<StageBytecodeRef<'_>> = job
-                .stages
-                .iter()
-                .map(|(stage, digest, bytes)| StageBytecodeRef {
-                    stage: *stage,
-                    digest: *digest,
-                    bytes: bytes.as_ref(),
+            Some(
+                with_shader_compile_guard(inner, activity, || {
+                    resolver.resolve_graphics_non_blocking(
+                        &job.descriptor,
+                        &job.variant,
+                        &job.stages,
+                    )
                 })
-                .collect();
-            Some(with_shader_compile_guard(inner, activity, || {
-                resolver.resolve_graphics(&job.descriptor, &job.variant, &stage_refs)
-            }))
+                .map(|outcome| match outcome {
+                    GraphicsResolveOutcome::Ready(pipe) => SingleJobOutcome::Ready(pipe),
+                    GraphicsResolveOutcome::CompilingAsync { .. } => SingleJobOutcome::PendingAsync,
+                }),
+            )
         }
     }
 }
@@ -241,7 +252,7 @@ pub(crate) fn apply_resolved_pipelines_on_tables(
     }
 }
 
-type JobOutcome = (usize, Option<Result<ResolvedPipeline, GfxError>>);
+type JobOutcome = (usize, Option<Result<SingleJobOutcome, GfxError>>);
 
 fn execute_pipeline_job(
     inner: &D3D12XInner,
@@ -250,7 +261,7 @@ fn execute_pipeline_job(
     track_activity: bool,
     batch_total: u32,
     next_batch_index: &AtomicU32,
-) -> Option<Result<ResolvedPipeline, GfxError>> {
+) -> Option<Result<SingleJobOutcome, GfxError>> {
     let activity = if track_activity && is_compilable_unresolved(job) {
         let batch_index = next_batch_index
             .fetch_add(1, Ordering::Relaxed)
@@ -265,7 +276,7 @@ fn execute_pipeline_job(
         None
     };
     let outcome = resolve_single_job(inner, resolver, job, activity);
-    if let Some(Ok(ref resolved)) = outcome {
+    if let Some(Ok(SingleJobOutcome::Ready(ref resolved))) = outcome {
         if !job.already_resolved {
             inner.record_dx_metric(DxMetricKind::ShaderCompiled, 1);
             if resolved.cache_hit || resolved.driver_cache_hit {
@@ -336,8 +347,9 @@ fn apply_resolved_outcomes(
     resolver: &dyn PipelineResolver,
     jobs: &[SubmittedPipelineJob],
     outcomes: Vec<JobOutcome>,
-) {
+) -> PendingAsyncPipelines {
     let mut newly_resolved = Vec::new();
+    let mut pending_async = PendingAsyncPipelines::new();
     let mut any_newly_compiled = false;
     let mut any_scheduled_in_job = false;
     for (job_idx, maybe_result) in outcomes {
@@ -346,7 +358,7 @@ fn apply_resolved_outcomes(
         };
         let job = &jobs[job_idx];
         match result {
-            Ok(outcome) => {
+            Ok(SingleJobOutcome::Ready(outcome)) => {
                 if !outcome.cache_hit {
                     any_newly_compiled = true;
                     if !outcome.driver_cache_hit {
@@ -378,6 +390,9 @@ fn apply_resolved_outcomes(
                     workgroup_size,
                 });
             }
+            Ok(SingleJobOutcome::PendingAsync) => {
+                pending_async.extend([(job.descriptor.pipeline_digest, job.variant.clone())]);
+            }
             Err(err) => {
                 if inner.should_log_resolution_failure(
                     job.descriptor.pipeline_digest,
@@ -407,6 +422,7 @@ fn apply_resolved_outcomes(
     {
         eprintln!("uvr-hle-d3d12x: incremental pipeline cache snapshot schedule failed: {err}");
     }
+    pending_async
 }
 
 pub fn resolve_submitted_pipelines(
@@ -414,9 +430,9 @@ pub fn resolve_submitted_pipelines(
     dev_handle: u64,
     resolver: &dyn PipelineResolver,
     jobs: &[SubmittedPipelineJob],
-) {
+) -> PendingAsyncPipelines {
     if jobs.is_empty() {
-        return;
+        return PendingAsyncPipelines::new();
     }
     let unresolved_count = jobs
         .iter()
@@ -457,5 +473,5 @@ pub fn resolve_submitted_pipelines(
             &next_batch_index,
         )
     };
-    apply_resolved_outcomes(inner, dev_handle, resolver, jobs, outcomes);
+    apply_resolved_outcomes(inner, dev_handle, resolver, jobs, outcomes)
 }

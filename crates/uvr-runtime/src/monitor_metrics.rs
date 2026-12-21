@@ -35,6 +35,7 @@ pub(crate) struct DxCounters {
     shader_cache_hit: AtomicU64,
     shader_failed: AtomicU64,
     shader_compiling: AtomicU64,
+    deferred_draw: AtomicU64,
     trace_dropped: AtomicU64,
 }
 
@@ -94,6 +95,7 @@ impl DxCounters {
                 sub_saturating(&self.shader_compiling, count);
                 return;
             }
+            DxMetricKind::DeferredDraw => &self.deferred_draw,
         };
         add_counter(counter, count);
     }
@@ -129,6 +131,7 @@ impl DxCounters {
             shader_cache_hit: self.shader_cache_hit.load(Ordering::Relaxed),
             shader_failed: self.shader_failed.load(Ordering::Relaxed),
             shader_compiling: self.shader_compiling.load(Ordering::Relaxed),
+            deferred_draw: self.deferred_draw.load(Ordering::Relaxed),
         }
     }
 }
@@ -154,6 +157,7 @@ pub(crate) struct DxTotals {
     pub(crate) shader_cache_hit: u64,
     pub(crate) shader_failed: u64,
     pub(crate) shader_compiling: u64,
+    pub(crate) deferred_draw: u64,
 }
 
 #[repr(align(64))]

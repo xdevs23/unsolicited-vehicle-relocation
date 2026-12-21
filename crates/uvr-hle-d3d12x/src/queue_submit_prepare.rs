@@ -15,6 +15,7 @@ use crate::global_va_table::{
     GlobalVaTableReservation, GlobalVaTableSync, destroy_global_va_table_buffers,
     sync_global_va_table,
 };
+use crate::pso_resolve::PendingAsyncPipelines;
 use crate::queue_com::resolve_pending_fence_waits;
 use crate::queue_flush::{
     BufferPageDigestCommit, PersistentFlushJob, ResolvedSourceFlushes, resolve_source_flushes,
@@ -50,6 +51,7 @@ pub(crate) struct PreparedExecution {
     pub obsolete_global_va_buffers: Option<(Arc<dyn GraphicsDevice>, Vec<BufferHandle>)>,
     pub buffer_stride_table_reservation: Option<BufferStrideTableReservation>,
     pub obsolete_buffer_stride_buffer: Option<(Arc<dyn GraphicsDevice>, BufferHandle)>,
+    pub deferred_draws: u64,
     pub submission: Option<GpuSubmission>,
 }
 
@@ -59,6 +61,7 @@ pub(crate) struct ExecutionContext<'a> {
     pub role: QueueRole,
     pub recorded_ops: &'a [RecordedCmdOp],
     pub live_guest_mem: bool,
+    pub pending_async: &'a PendingAsyncPipelines,
 }
 
 fn finalize_uma_staging_commits(
@@ -138,6 +141,7 @@ fn translate_ops_and_stride_table(
             uma_staging: uma_view,
             global_va_table: global_va_binding,
             live_guest_mem: ctx.live_guest_mem,
+            pending_async: ctx.pending_async,
         },
         ctx.recorded_ops,
         desc_cache,
@@ -245,6 +249,7 @@ fn translate_prepared_execution(
         obsolete_global_va_buffers: global_va_sync.retired_buffers,
         buffer_stride_table_reservation: stride_sync.reservation,
         obsolete_buffer_stride_buffer: stride_sync.retired_buffer,
+        deferred_draws: translated.deferred_draws,
         submission,
     })
 }
@@ -322,6 +327,7 @@ pub(crate) fn translate_submit_execution_on_tables(
         role: input.role,
         recorded_ops: &input.recorded_ops,
         live_guest_mem: input.live_guest_mem,
+        pending_async: &input.pending_async,
     };
     translate_prepared_execution(
         tables,
@@ -341,6 +347,7 @@ pub(crate) fn prepare_execution_submission(
     role: QueueRole,
     recorded_ops: Arc<[RecordedCmdOp]>,
     live_guest_mem: bool,
+    pending_async: PendingAsyncPipelines,
 ) -> Result<PreparedExecution, D3D12XError> {
     materialize_recorded_ops_resources(
         inner,
@@ -377,6 +384,7 @@ pub(crate) fn prepare_execution_submission(
         role,
         recorded_ops,
         live_guest_mem,
+        pending_async,
         desc_cache: snapshot.desc_cache,
         uma_prep,
         new_uma_staging,

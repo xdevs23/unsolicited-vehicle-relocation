@@ -12,7 +12,7 @@ use uvr_gfx_core::{
     ContentDigest, DrawVariantKey, FrameOptimizationReport, FramePaceSample, GfxError,
     InlineSamplerBinding, PipelineCacheStats, PipelineErrorKind, PipelineHandle, PipelineKind,
     PipelineResolver, PipelineStageMask, PipelineStateDescriptor, PipelineTier, PixelFormat,
-    PrimitiveTopology, ResolvedPipeline, ShaderStage, StageBytecodeRef,
+    PrimitiveTopology, ResolvedPipeline, ShaderStage, StageBytecodeOwned, StageBytecodeRef,
 };
 use uvr_runtime_core::{
     DxMetricKind, DxTraceEvent, IoMetricKind, MissingApiEvent, ShaderCompileActivity, TelemetrySink,
@@ -275,7 +275,11 @@ pub(super) fn make_job(
         PipelineKind::Mesh => ShaderStage::Mesh,
     };
     let stages = if with_stage {
-        vec![(stage, pipeline_digest, Arc::from(b"stub_dxbc".as_slice()))]
+        vec![StageBytecodeOwned {
+            stage,
+            digest: pipeline_digest,
+            bytes: Arc::from(b"stub_dxbc".as_slice()),
+        }]
     } else {
         Vec::new()
     };
@@ -284,7 +288,7 @@ pub(super) fn make_job(
         pipeline_digest,
         kind,
         stages: PipelineStageMask::empty(),
-        stage_digests: stages.iter().map(|(s, d, _)| (*s, *d)).collect(),
+        stage_digests: stages.iter().map(|s| (s.stage, s.digest)).collect(),
         root_signature_digest: None,
         root_argument_layout: None,
         color_formats: defaults.color_formats,

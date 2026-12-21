@@ -336,6 +336,7 @@ fn dispatch_submission_binds_sorted_deduped_stride_table_only_when_pipeline_uses
         QueueRole::Compute,
         ops,
         false,
+        crate::pso_resolve::PendingAsyncPipelines::new(),
     ) else {
         panic!("prepare_execution_submission must succeed");
     };

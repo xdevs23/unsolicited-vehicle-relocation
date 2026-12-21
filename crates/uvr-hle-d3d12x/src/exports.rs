@@ -82,13 +82,15 @@ pub(crate) fn tier2_enabled_for_disable_env(value: Option<&str>) -> bool {
 fn pipeline_resolver_config_from_env() -> PipelineResolverConfig {
     let disable_env = env::var("UVR_DISABLE_TIER2").ok();
     let enable_tier2 = tier2_enabled_for_disable_env(disable_env.as_deref());
+    let disable_async_env = env::var("UVR_DISABLE_ASYNC_GRAPHICS").ok();
+    let async_graphics_compile = tier2_enabled_for_disable_env(disable_async_env.as_deref());
     let cache_dir = env::var_os("UVR_STATE_DIR")
         .filter(|v| !v.is_empty())
         .map(|p| PathBuf::from(p).join("cache").join("pipelines"));
     PipelineResolverConfig {
         enable_tier2,
         cache_dir,
-        async_graphics_compile: false,
+        async_graphics_compile,
     }
 }
 
