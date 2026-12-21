@@ -122,7 +122,7 @@ pub(crate) fn read_live_uma_batch(
             Ok(LiveUmaBatchRead::Complete)
         }
         LiveUmaSource::HostProcess => {
-            // SAFETY: Unavoidable for reading guest virtual memory outside Rust ownership; `try_read_into` uses kernel-validated `process_vm_readv` on Linux so unmapped pages return `UnreadableMemory` instead of faulting.
+            // SAFETY: Unavoidable because guest UMA memory lives in the guest address space outside Rust ownership; `addr` is a guest VA in this process, `dst` is a caller-owned host buffer disjoint from guest virtual memory, CPU writes are synchronized at the D3D12 submission boundary, and `try_read_into` uses kernel-validated `process_vm_readv` so unmapped pages return `UnreadableMemory` instead of faulting.
             match unsafe { try_read_into(addr, dst) } {
                 Ok(()) => Ok(LiveUmaBatchRead::Complete),
                 Err(err) => filter_unreadable(err, LiveUmaBatchRead::FallbackPerPage),
@@ -137,33 +137,10 @@ pub(crate) fn read_live_uma_page(
     dst: &mut [u8],
     page_store: Option<&dyn PhysicalPageStore>,
 ) -> Result<bool, D3D12XError> {
-    if dst.is_empty() {
-        return Ok(false);
-    }
-    if let Err(err) = validate_range(addr, dst.len()) {
-        return filter_unreadable(err, false);
-    }
-    match source {
-        LiveUmaSource::PageStore => {
-            let Some(store) = page_store else {
-                return Ok(false);
-            };
-            if !store
-                .read_virtual_range(addr, dst)
-                .map_err(|err| map_page_store_read_err(addr, &err))?
-            {
-                dst.fill(0);
-            }
-            Ok(true)
-        }
-        LiveUmaSource::HostProcess => {
-            // SAFETY: Unavoidable for reading guest virtual memory outside Rust ownership; `try_read_into` uses kernel-validated `process_vm_readv` on Linux so unmapped pages return `UnreadableMemory` instead of faulting.
-            match unsafe { try_read_into(addr, dst) } {
-                Ok(()) => Ok(true),
-                Err(err) => filter_unreadable(err, false),
-            }
-        }
-    }
+    Ok(matches!(
+        read_live_uma_batch(source, addr, dst, page_store)?,
+        LiveUmaBatchRead::Complete
+    ))
 }
 
 fn find_readable_chunk_prefix(

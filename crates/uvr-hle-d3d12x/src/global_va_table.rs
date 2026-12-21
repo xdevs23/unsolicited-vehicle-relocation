@@ -353,10 +353,10 @@ pub(crate) fn sync_global_va_table(
     let va_gen = ensure_cached_base_entries(dev, gpu_dev.as_ref());
     let staging_spans =
         collect_staging_global_va_spans(dev, gpu_dev.as_ref(), active_staging, uma_prep);
-    let base_entries = dev
-        .global_va_table
-        .cached_base_entries(va_gen)
-        .unwrap_or(&[]);
+    let Some(base_entries) = dev.global_va_table.cached_base_entries(va_gen) else {
+        destroy_global_va_table_buffers(gpu_dev.as_ref(), &retired);
+        return Err(D3D12XError::RuntimeFault);
+    };
     let override_entries = overlay_staging_spans_onto_base(base_entries, &staging_spans);
     let entry_count = override_entries
         .as_ref()
@@ -368,17 +368,18 @@ pub(crate) fn sync_global_va_table(
             return Err(err);
         }
     };
-    let (reservation, replaced_buf) =
-        match dev
-            .global_va_table
-            .reserve_slot(gpu_dev.as_ref(), override_entries, required_bytes)
-        {
-            Ok(res) => res,
-            Err(err) => {
-                destroy_global_va_table_buffers(gpu_dev.as_ref(), &retired);
-                return Err(err);
-            }
-        };
+    let (reservation, replaced_buf) = match dev.global_va_table.reserve_slot(
+        gpu_dev.as_ref(),
+        va_gen,
+        override_entries,
+        required_bytes,
+    ) {
+        Ok(res) => res,
+        Err(err) => {
+            destroy_global_va_table_buffers(gpu_dev.as_ref(), &retired);
+            return Err(err);
+        }
+    };
     if let Some(old_buf) = replaced_buf {
         retired.push(old_buf);
     }

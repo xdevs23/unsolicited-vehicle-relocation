@@ -254,16 +254,21 @@ impl GlobalVaTableState {
     pub(crate) fn reserve_slot(
         &mut self,
         gpu_dev: &dyn GraphicsDevice,
+        expected_base_gen: u64,
         override_entries: Option<Vec<GlobalVaTableEntry>>,
         required_bytes: u64,
     ) -> Result<(GlobalVaTableReservation, Option<BufferHandle>), D3D12XError> {
-        let entries = match override_entries {
-            Some(owned) => Cow::Owned(owned),
-            None => Cow::Borrowed(
-                self.cached_base
-                    .as_ref()
-                    .map_or(&[][..], |(_, base)| base.as_slice()),
-            ),
+        let entries = if let Some(owned) = override_entries {
+            Cow::Owned(owned)
+        } else {
+            let Some((_, base)) = self
+                .cached_base
+                .as_ref()
+                .filter(|(cached_gen, _)| *cached_gen == expected_base_gen)
+            else {
+                return Err(D3D12XError::RuntimeFault);
+            };
+            Cow::Borrowed(base.as_slice())
         };
         reserve_slot_in(&mut self.slots, gpu_dev, entries, required_bytes)
     }

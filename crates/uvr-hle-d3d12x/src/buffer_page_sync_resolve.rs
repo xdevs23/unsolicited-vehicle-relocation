@@ -12,9 +12,28 @@ use super::{
 use crate::error::D3D12XError;
 use crate::uma_read::{LiveUmaBatchRead, LiveUmaSource, read_live_uma_batch, read_live_uma_page};
 
-const X86_64_LARGE_PAGE_BYTES: usize = 2 * 1024 * 1024;
-const LIVE_UMA_BATCH_MAX_BYTES: u64 = X86_64_LARGE_PAGE_BYTES as u64;
-const LIVE_UMA_BATCH_MAX_PAGES: u64 = LIVE_UMA_BATCH_MAX_BYTES / BUFFER_SYNC_PAGE_SIZE;
+fn parse_sysfs_cache_bytes(text: &str) -> Option<u64> {
+    let trimmed = text.trim();
+    let (digits, mult) = if let Some(s) = trimmed.strip_suffix('K') {
+        (s, 1024u64)
+    } else if let Some(s) = trimmed.strip_suffix('M') {
+        (s, 1024u64 * 1024)
+    } else if let Some(s) = trimmed.strip_suffix('G') {
+        (s, 1024u64 * 1024 * 1024)
+    } else {
+        (trimmed, 1u64)
+    };
+    digits.parse::<u64>().ok()?.checked_mul(mult)
+}
+
+pub(super) fn detect_live_uma_batch_max_bytes() -> u64 {
+    let raw = std::fs::read_to_string("/sys/devices/system/cpu/cpu0/cache/index2/size")
+        .ok()
+        .and_then(|s| parse_sysfs_cache_bytes(&s))
+        .unwrap_or(BUFFER_SYNC_PAGE_SIZE);
+    let pages = (raw / BUFFER_SYNC_PAGE_SIZE).max(1);
+    pages.saturating_mul(BUFFER_SYNC_PAGE_SIZE)
+}
 
 struct ChunkOutputBuf {
     flushes: Vec<PersistentFlushJob>,
@@ -196,7 +215,9 @@ fn resolve_live_uma_chunk(
     if chunk_len_u64 == 0 {
         return Ok(());
     }
-    let buf_cap = usize::try_from(chunk_len_u64.min(LIVE_UMA_BATCH_MAX_BYTES))
+    let batch_max_bytes = detect_live_uma_batch_max_bytes();
+    let batch_max_pages = (batch_max_bytes / BUFFER_SYNC_PAGE_SIZE).max(1);
+    let buf_cap = usize::try_from(chunk_len_u64.min(batch_max_bytes))
         .map_err(|_| D3D12XError::OutOfMemory)?;
     let mut batch_buf = Vec::new();
     batch_buf
@@ -207,7 +228,7 @@ fn resolve_live_uma_chunk(
     let mut batch_start_page = chunk.start_page;
     while batch_start_page < chunk.end_page {
         let batch_end_page = batch_start_page
-            .saturating_add(LIVE_UMA_BATCH_MAX_PAGES)
+            .saturating_add(batch_max_pages)
             .min(chunk.end_page);
         let batch_start_byte = batch_start_page
             .checked_mul(BUFFER_SYNC_PAGE_SIZE)

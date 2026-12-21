@@ -228,9 +228,7 @@ impl GpuVaMap {
         let removed = self.entries.remove(&base_va);
         if removed.is_some() {
             self.bump_generation();
-            if self.reserved.remove(&base_va).is_none() {
-                return removed;
-            }
+            self.reserved.retain(|&key, _| key != base_va);
         }
         removed
     }

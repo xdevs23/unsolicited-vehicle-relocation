@@ -206,7 +206,7 @@ impl DeviceState {
     }
 
     pub(crate) fn evict_buffer_bda(&mut self, buf: BufferHandle) {
-        if self.buffer_bda_cache.remove(&buf).is_some() {}
+        self.buffer_bda_cache.retain(|&key, _| key != buf);
     }
 
     pub fn destroy_uma_staging(&mut self) {

@@ -262,11 +262,13 @@ fn page_store_multi_page_chunk_batches_reads_and_matches_single_page_output() {
 }
 
 #[test]
-fn page_store_large_chunk_splits_at_2m_batches_and_zero_fills_unbacked_middle_batch() {
+fn page_store_large_chunk_splits_at_cache_batches_and_zero_fills_unbacked_middle_batch() {
     let gpu_device = make_mock_device();
     let gpu_buffer = buffer_handle(42);
     let page_bytes = expect_usize(BUFFER_SYNC_PAGE_SIZE);
-    let batch_pages = 512usize;
+    let batch_pages = expect_usize(
+        crate::buffer_page_sync::resolve::detect_live_uma_batch_max_bytes() / BUFFER_SYNC_PAGE_SIZE,
+    );
     let tail_pages = 16usize;
     let total_pages = batch_pages * 2 + tail_pages;
     let total_bytes = total_pages * page_bytes;
