@@ -156,7 +156,7 @@ impl Drop for VulkanDeviceInner {
             eprintln!("uvr-gfx-vulkan: wait_idle during device drop failed: {err}");
             self.completion.mark_failed();
         }
-        self.pipeline_table.destroy_all();
+        self.pipeline_table.destroy_all(&self.device);
         self.memory_actor.shutdown();
         self.completion.shutdown_and_destroy();
         // SAFETY: All child pipelines, libraries, layouts, caches, swapchains, buffers, slabs,
@@ -271,7 +271,6 @@ fn init_subsystems(
     };
 
     let pipelines = match PipelineTable::new(
-        raw_device,
         probed.format_support,
         probed.plan.enable_v13,
         use_viewport_with_count,
@@ -387,7 +386,7 @@ impl VulkanDevice {
         let memory_actor = match MemoryActorHandle::spawn(memory_context, memory) {
             Ok(handle) => handle,
             Err(err) => {
-                pipelines.destroy_all();
+                pipelines.destroy_all(&raw_device);
                 completion.shutdown_and_destroy();
                 // SAFETY: `MemoryActorHandle::spawn` dropped the subsystem handles and `pipelines`/`completion` were destroyed above.
                 unsafe { raw_device.destroy_device(None) };

@@ -50,11 +50,17 @@ struct RetiredLayout {
     tickets: QueueTicketSet,
 }
 
+pub(crate) enum ReadyDestroyItem {
+    Pipeline(vk::Pipeline),
+    Layout(vk::PipelineLayout, Vec<vk::DescriptorSetLayout>),
+    Cache(vk::PipelineCache),
+}
+
 #[derive(Default)]
 pub struct ReadyPipelineDestroys {
-    pub(crate) pipelines: Vec<vk::Pipeline>,
-    pub(crate) layouts: Vec<(vk::PipelineLayout, Vec<vk::DescriptorSetLayout>)>,
-    pub(crate) caches: Vec<vk::PipelineCache>,
+    pipelines: Vec<vk::Pipeline>,
+    layouts: Vec<(vk::PipelineLayout, Vec<vk::DescriptorSetLayout>)>,
+    caches: Vec<vk::PipelineCache>,
 }
 
 impl ReadyPipelineDestroys {
@@ -82,23 +88,35 @@ impl ReadyPipelineDestroys {
         self.caches.extend(other.caches);
     }
 
-    pub fn destroy_all(self, device: &ash::Device) {
+    pub(crate) fn destroy_with<F: FnMut(ReadyDestroyItem)>(self, mut destroy: F) {
         for pipeline in self.pipelines {
-            // SAFETY: All GPU submissions and active pipeline builds referencing `pipeline` have completed.
-            unsafe {
-                device.destroy_pipeline(pipeline, None);
-            }
+            destroy(ReadyDestroyItem::Pipeline(pipeline));
         }
         for (layout, set_layouts) in self.layouts {
-            // SAFETY: All GPU submissions and active pipeline builds referencing `layout` have completed.
-            unsafe {
-                device.destroy_pipeline_layout(layout, None);
-            }
-            destroy_set_layouts(device, &set_layouts);
+            destroy(ReadyDestroyItem::Layout(layout, set_layouts));
         }
         for cache in self.caches {
-            destroy_raw_pipeline_cache(device, cache);
+            destroy(ReadyDestroyItem::Cache(cache));
         }
+    }
+
+    pub fn destroy_all(self, device: &ash::Device) {
+        self.destroy_with(|item| match item {
+            ReadyDestroyItem::Pipeline(pipeline) => {
+                // SAFETY: All GPU submissions and active pipeline builds referencing `pipeline` have completed.
+                unsafe {
+                    device.destroy_pipeline(pipeline, None);
+                }
+            }
+            ReadyDestroyItem::Layout(layout, set_layouts) => {
+                // SAFETY: All GPU submissions and active pipeline builds referencing `layout` have completed.
+                unsafe {
+                    device.destroy_pipeline_layout(layout, None);
+                }
+                destroy_set_layouts(device, &set_layouts);
+            }
+            ReadyDestroyItem::Cache(cache) => destroy_raw_pipeline_cache(device, cache),
+        });
     }
 }
 

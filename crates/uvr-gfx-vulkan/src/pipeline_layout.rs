@@ -332,7 +332,6 @@ pub fn merge_raw_pipeline_caches(
     device: &ash::Device,
     dst_cache: vk::PipelineCache,
     sources: &[vk::PipelineCache],
-    operation: GfxOperation,
 ) -> Result<(), VulkanError> {
     if sources.is_empty() {
         return Ok(());
@@ -342,5 +341,5 @@ pub fn merge_raw_pipeline_caches(
     }
     // SAFETY: `dst_cache` is exclusively held by the caller and every source cache in `sources` is a distinct live cache owned by `device`.
     unsafe { device.merge_pipeline_caches(dst_cache, sources) }
-        .map_err(|err| VulkanError::driver(operation, err))
+        .map_err(|err| VulkanError::driver(GfxOperation::MergePipelineCaches, err))
 }

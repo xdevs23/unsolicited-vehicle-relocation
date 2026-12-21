@@ -3,14 +3,14 @@
 use std::num::NonZeroU64;
 
 use ash::vk;
-use uvr_actor::{ActorHandle, reply_channel};
+use uvr_actor::ActorHandle;
 use uvr_gfx_core::{
     GfxActorRole, GfxError, GfxOperation, PipelineErrorKind, PipelineHandle, PipelineLayoutHandle,
     PipelineLibraryHandle,
 };
 
 use super::actor::PipelineTableCommand;
-use super::scheduler::{MergedExportCache, WorkerCache};
+use super::scheduler::{MergedExportCache, PinnedSeed, WorkerCache};
 use crate::error::VulkanError;
 use crate::pipeline_layout::{
     create_raw_pipeline_cache, destroy_raw_pipeline_cache, export_raw_pipeline_cache,
@@ -18,7 +18,7 @@ use crate::pipeline_layout::{
 };
 use crate::pipeline_retire::{PipelineStores, ReadyPipelineDestroys};
 
-pub(super) trait PipelineCacheDevice: Send + 'static {
+pub(super) trait PipelineCacheDevice {
     fn create_pipeline_cache(
         &self,
         initial_data: &[u8],
@@ -28,12 +28,10 @@ pub(super) trait PipelineCacheDevice: Send + 'static {
         &self,
         dst_cache: vk::PipelineCache,
         sources: &[vk::PipelineCache],
-        operation: GfxOperation,
     ) -> Result<(), VulkanError>;
     fn export_pipeline_cache(&self, cache: vk::PipelineCache) -> Result<Vec<u8>, VulkanError>;
     fn destroy_pipeline_cache(&self, cache: vk::PipelineCache);
     fn destroy_ready(&self, ready: ReadyPipelineDestroys);
-    fn wait_device_idle_on_abrupt_exit(&self) -> Result<(), vk::Result>;
 }
 
 impl PipelineCacheDevice for ash::Device {
@@ -49,9 +47,8 @@ impl PipelineCacheDevice for ash::Device {
         &self,
         dst_cache: vk::PipelineCache,
         sources: &[vk::PipelineCache],
-        operation: GfxOperation,
     ) -> Result<(), VulkanError> {
-        merge_raw_pipeline_caches(self, dst_cache, sources, operation)
+        merge_raw_pipeline_caches(self, dst_cache, sources)
     }
 
     fn export_pipeline_cache(&self, cache: vk::PipelineCache) -> Result<Vec<u8>, VulkanError> {
@@ -64,11 +61,6 @@ impl PipelineCacheDevice for ash::Device {
 
     fn destroy_ready(&self, ready: ReadyPipelineDestroys) {
         ready.destroy_all(self);
-    }
-
-    fn wait_device_idle_on_abrupt_exit(&self) -> Result<(), vk::Result> {
-        // SAFETY: Abrupt exit or unwind must wait for device idle before destroying owned pipeline handles.
-        unsafe { self.device_wait_idle() }
     }
 }
 
@@ -86,8 +78,7 @@ pub(super) struct AcquiredBuildInputs {
     pub(super) vk_layout: vk::PipelineLayout,
     pub(super) vk_libraries: Vec<vk::Pipeline>,
     pub(super) worker_cache: Option<WorkerCache>,
-    pub(super) pending_imports: Vec<vk::PipelineCache>,
-    pub(super) target_imports: usize,
+    pub(super) pending_seed: Option<PinnedSeed>,
 }
 
 pub(super) struct PipelineTableState {
@@ -160,6 +151,42 @@ impl PipelineTableState {
     }
 }
 
+struct ImportPin<'a, D: PipelineCacheDevice> {
+    actor: &'a ActorHandle<PipelineTableCommand>,
+    device: &'a D,
+    new_cache: Option<vk::PipelineCache>,
+    pinned_prev_seed_id: Option<u64>,
+    commit_new_cache: bool,
+}
+
+impl<D: PipelineCacheDevice> Drop for ImportPin<'_, D> {
+    fn drop(&mut self) {
+        let cache = self.new_cache.take();
+        let (send_cache, local_destroy) = if self.commit_new_cache {
+            (cache, None)
+        } else {
+            (None, cache)
+        };
+        if let Some(unused) = local_destroy {
+            self.device.destroy_pipeline_cache(unused);
+        }
+        let pinned_prev_seed_id = self.pinned_prev_seed_id;
+        match self.actor.ask(|reply| PipelineTableCommand::FinishImport {
+            new_cache: send_cache,
+            pinned_prev_seed_id,
+            reply,
+        }) {
+            Ok(ready) => self.device.destroy_ready(ready),
+            Err(err) => {
+                eprintln!("uvr-gfx-vulkan: failed to finish pipeline cache import: {err}");
+                if let Some(unadopted) = send_cache {
+                    self.device.destroy_pipeline_cache(unadopted);
+                }
+            }
+        }
+    }
+}
+
 pub(super) fn import_pipeline_cache_with<D: PipelineCacheDevice>(
     actor: &ActorHandle<PipelineTableCommand>,
     device: &D,
@@ -168,15 +195,31 @@ pub(super) fn import_pipeline_cache_with<D: PipelineCacheDevice>(
     if data.is_empty() {
         return Ok(());
     }
-    let cache = device.create_pipeline_cache(data, GfxOperation::ImportPipelineCache)?;
-    let res = actor
-        .ask(|reply| PipelineTableCommand::RegisterImportedCache { cache, reply })
+    let new_cache = device.create_pipeline_cache(data, GfxOperation::ImportPipelineCache)?;
+    let prev_seed = match actor
+        .ask(|reply| PipelineTableCommand::AcquireImport { reply })
         .map_err(|source| VulkanError::actor_ask(GfxActorRole::PipelineTable, source))
-        .and_then(|inner| inner);
-    if res.is_err() {
-        device.destroy_pipeline_cache(cache);
+        .and_then(|inner| inner)
+    {
+        Ok(prev) => prev,
+        Err(err) => {
+            device.destroy_pipeline_cache(new_cache);
+            return Err(err);
+        }
+    };
+    let mut pin = ImportPin {
+        actor,
+        device,
+        new_cache: Some(new_cache),
+        pinned_prev_seed_id: prev_seed.map(|s| s.id),
+        commit_new_cache: false,
+    };
+    if let Some(prev) = prev_seed {
+        device.merge_pipeline_caches(new_cache, &[prev.cache])?;
     }
-    res
+    pin.commit_new_cache = true;
+    drop(pin);
+    Ok(())
 }
 
 pub(super) struct PipelineBuildPin<'a, D: PipelineCacheDevice> {
@@ -187,6 +230,7 @@ pub(super) struct PipelineBuildPin<'a, D: PipelineCacheDevice> {
     library_handles: Vec<PipelineLibraryHandle>,
     vk_libraries: Vec<vk::Pipeline>,
     worker_cache: Option<WorkerCache>,
+    pinned_seed_id: Option<u64>,
 }
 
 impl<'a, D: PipelineCacheDevice> PipelineBuildPin<'a, D> {
@@ -212,24 +256,21 @@ impl<'a, D: PipelineCacheDevice> PipelineBuildPin<'a, D> {
             library_handles: owned_libraries,
             vk_libraries: acquired.vk_libraries,
             worker_cache: acquired.worker_cache,
+            pinned_seed_id: acquired.pending_seed.map(|s| s.id),
         };
         if pin.worker_cache.is_none() {
             let handle = device.create_pipeline_cache(&[], GfxOperation::CreatePipelineCache)?;
             pin.worker_cache = Some(WorkerCache {
                 handle,
-                synced_imports: 0,
+                synced_seed: 0,
                 dirty: false,
             });
         }
-        if !acquired.pending_imports.is_empty()
+        if let Some(seed) = acquired.pending_seed
             && let Some(wc) = pin.worker_cache.as_mut()
         {
-            device.merge_pipeline_caches(
-                wc.handle,
-                &acquired.pending_imports,
-                GfxOperation::CreatePipelineCache,
-            )?;
-            wc.synced_imports = acquired.target_imports;
+            device.merge_pipeline_caches(wc.handle, &[seed.cache])?;
+            wc.synced_seed = seed.id;
         }
         Ok(pin)
     }
@@ -260,27 +301,22 @@ impl<D: PipelineCacheDevice> Drop for PipelineBuildPin<'_, D> {
         let layout_handle = self.layout_handle;
         let library_handles = std::mem::take(&mut self.library_handles);
         let worker_cache = self.worker_cache.take();
-        let (reply, rx) = reply_channel();
-        match self.actor.tell(PipelineTableCommand::ReleaseBuildPin {
-            layout_handle,
-            library_handles,
-            worker_cache,
-            reply,
-        }) {
-            Ok(()) => match rx.recv() {
-                Ok(ready) => self.device.destroy_ready(ready),
-                Err(err) => {
-                    eprintln!("uvr-gfx-vulkan: failed to receive build pin destroys: {err}");
-                }
-            },
+        let worker_handle = worker_cache.map(|wc| wc.handle);
+        let pinned_seed_id = self.pinned_seed_id;
+        match self
+            .actor
+            .ask(|reply| PipelineTableCommand::ReleaseBuildPin {
+                layout_handle,
+                library_handles,
+                worker_cache,
+                pinned_seed_id,
+                reply,
+            }) {
+            Ok(ready) => self.device.destroy_ready(ready),
             Err(err) => {
                 eprintln!("uvr-gfx-vulkan: failed to release pipeline build pin: {err}");
-                if let PipelineTableCommand::ReleaseBuildPin {
-                    worker_cache: Some(wc),
-                    ..
-                } = err.into_inner()
-                {
-                    self.device.destroy_pipeline_cache(wc.handle);
+                if let Some(handle) = worker_handle {
+                    self.device.destroy_pipeline_cache(handle);
                 }
             }
         }
@@ -292,10 +328,8 @@ pub(super) struct CacheExportPin<'a, D: PipelineCacheDevice> {
     device: &'a D,
     merged_cache: Option<MergedExportCache>,
     dirty_workers: Vec<WorkerCache>,
-    unmerged_exports: Vec<vk::PipelineCache>,
-    pending_imports: Vec<vk::PipelineCache>,
-    target_imports: usize,
-    has_unique_data: bool,
+    pending_seed: Option<PinnedSeed>,
+    pinned_seed_id: Option<u64>,
 }
 
 impl<'a, D: PipelineCacheDevice> CacheExportPin<'a, D> {
@@ -306,26 +340,22 @@ impl<'a, D: PipelineCacheDevice> CacheExportPin<'a, D> {
         let checkout = actor
             .ask(|reply| PipelineTableCommand::AcquireCacheExport { reply })
             .map_err(|source| VulkanError::actor_ask(GfxActorRole::PipelineTable, source))??;
-        let has_unique_data = checkout.merged_cache.is_some();
         Ok(Self {
             actor,
             device,
             merged_cache: checkout.merged_cache,
             dirty_workers: checkout.dirty_workers,
-            unmerged_exports: checkout.unmerged_exports,
-            pending_imports: checkout.pending_imports,
-            target_imports: checkout.target_imports,
-            has_unique_data,
+            pending_seed: checkout.pending_seed,
+            pinned_seed_id: checkout.pending_seed.map(|s| s.id),
         })
     }
 
     pub(super) fn export(&mut self) -> Result<Vec<u8>, VulkanError> {
-        if self.merged_cache.is_none()
-            && self.dirty_workers.is_empty()
-            && self.unmerged_exports.is_empty()
-            && self.pending_imports.len() == 1
-        {
-            return self.device.export_pipeline_cache(self.pending_imports[0]);
+        if self.merged_cache.is_none() && self.dirty_workers.is_empty() {
+            return match self.pending_seed {
+                Some(seed) => self.device.export_pipeline_cache(seed.cache),
+                None => Ok(Vec::new()),
+            };
         }
 
         let dst_handle = if let Some(mc) = self.merged_cache.as_ref() {
@@ -336,49 +366,38 @@ impl<'a, D: PipelineCacheDevice> CacheExportPin<'a, D> {
                 .create_pipeline_cache(&[], GfxOperation::ExportPipelineCache)?;
             self.merged_cache = Some(MergedExportCache {
                 handle,
-                synced_imports: 0,
+                synced_seed: 0,
             });
             handle
         };
 
-        let source_count =
-            self.pending_imports.len() + self.dirty_workers.len() + self.unmerged_exports.len();
+        let source_count = usize::from(self.pending_seed.is_some()) + self.dirty_workers.len();
         if source_count > 0 {
             let mut sources = Vec::with_capacity(source_count);
-            sources.extend_from_slice(&self.pending_imports);
+            if let Some(seed) = self.pending_seed {
+                sources.push(seed.cache);
+            }
             sources.extend(self.dirty_workers.iter().map(|w| w.handle));
-            sources.extend_from_slice(&self.unmerged_exports);
 
-            self.device.merge_pipeline_caches(
-                dst_handle,
-                &sources,
-                GfxOperation::ExportPipelineCache,
-            )?;
+            self.device.merge_pipeline_caches(dst_handle, &sources)?;
 
-            if let Some(mc) = self.merged_cache.as_mut() {
-                mc.synced_imports = self.target_imports;
-            }
-            if !self.dirty_workers.is_empty() || !self.unmerged_exports.is_empty() {
-                self.has_unique_data = true;
-            }
-            self.pending_imports.clear();
-            for cache in self.unmerged_exports.drain(..) {
-                self.device.destroy_pipeline_cache(cache);
+            if let Some(seed) = self.pending_seed.take()
+                && let Some(mc) = self.merged_cache.as_mut()
+            {
+                mc.synced_seed = seed.id;
             }
             if !self.dirty_workers.is_empty() {
                 for worker in &mut self.dirty_workers {
                     worker.dirty = false;
                 }
                 let workers = std::mem::take(&mut self.dirty_workers);
+                let backup = workers.clone();
                 if let Err(err) = self
                     .actor
-                    .tell(PipelineTableCommand::ReturnExportWorkers { workers })
+                    .ask(|reply| PipelineTableCommand::ReturnExportWorkers { workers, reply })
                 {
                     eprintln!("uvr-gfx-vulkan: failed to return export workers: {err}");
-                    if let PipelineTableCommand::ReturnExportWorkers { workers } = err.into_inner()
-                    {
-                        self.dirty_workers = workers;
-                    }
+                    self.dirty_workers = backup;
                 }
             }
         }
@@ -390,41 +409,27 @@ impl<'a, D: PipelineCacheDevice> CacheExportPin<'a, D> {
 impl<D: PipelineCacheDevice> Drop for CacheExportPin<'_, D> {
     fn drop(&mut self) {
         let merged_cache = self.merged_cache.take();
+        let merged_handle = merged_cache.map(|mc| mc.handle);
         let remaining_workers = std::mem::take(&mut self.dirty_workers);
-        let remaining_unmerged = std::mem::take(&mut self.unmerged_exports);
-        let has_unique_data = self.has_unique_data;
-        let (reply, rx) = reply_channel();
-        match self.actor.tell(PipelineTableCommand::ReleaseCacheExport {
-            merged_cache,
-            remaining_workers,
-            remaining_unmerged,
-            has_unique_data,
-            reply,
-        }) {
-            Ok(()) => match rx.recv() {
-                Ok(ready) => self.device.destroy_ready(ready),
-                Err(err) => {
-                    eprintln!("uvr-gfx-vulkan: failed to receive cache export destroys: {err}");
-                }
-            },
+        let worker_handles: Vec<vk::PipelineCache> =
+            remaining_workers.iter().map(|w| w.handle).collect();
+        let pinned_seed_id = self.pinned_seed_id;
+        match self
+            .actor
+            .ask(|reply| PipelineTableCommand::ReleaseCacheExport {
+                merged_cache,
+                remaining_workers,
+                pinned_seed_id,
+                reply,
+            }) {
+            Ok(ready) => self.device.destroy_ready(ready),
             Err(err) => {
                 eprintln!("uvr-gfx-vulkan: failed to release pipeline cache export pin: {err}");
-                if let PipelineTableCommand::ReleaseCacheExport {
-                    merged_cache,
-                    remaining_workers,
-                    remaining_unmerged,
-                    ..
-                } = err.into_inner()
-                {
-                    if let Some(mc) = merged_cache {
-                        self.device.destroy_pipeline_cache(mc.handle);
-                    }
-                    for worker in remaining_workers {
-                        self.device.destroy_pipeline_cache(worker.handle);
-                    }
-                    for cache in remaining_unmerged {
-                        self.device.destroy_pipeline_cache(cache);
-                    }
+                if let Some(handle) = merged_handle {
+                    self.device.destroy_pipeline_cache(handle);
+                }
+                for handle in worker_handles {
+                    self.device.destroy_pipeline_cache(handle);
                 }
             }
         }

@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 #![forbid(unsafe_code)]
 
+mod hardening;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU64;
 use std::sync::Arc;
@@ -8,10 +10,10 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::thread::{self, ThreadId};
 
 use ash::vk::{self, Handle};
-use uvr_actor::{ActorHandle, ConsistentCell, Intake, reply_channel, spawn};
+use uvr_actor::{ActorHandle, ConsistentCell, Intake, spawn};
 use uvr_gfx_core::{
-    GfxActorRole, GfxError, GfxOperation, PipelineLayoutHandle, PipelineLibraryHandle, QueueRole,
-    SubmissionTicket, TimelinePoint,
+    GfxOperation, PipelineLayoutHandle, PipelineLibraryHandle, QueueRole, SubmissionTicket,
+    TimelinePoint,
 };
 
 use super::actor::{PipelineTableActor, PipelineTableCommand};
@@ -20,7 +22,7 @@ use super::pin::{
     CacheExportPin, PipelineBuildPin, PipelineCacheDevice, import_pipeline_cache_with,
 };
 use crate::error::VulkanError;
-use crate::pipeline_retire::ReadyPipelineDestroys;
+use crate::pipeline_retire::{ReadyDestroyItem, ReadyPipelineDestroys};
 use crate::sync::CompletionProbe;
 use crate::sync_tracker::CompletionTracker;
 
@@ -32,12 +34,14 @@ struct FakeCacheStore {
     destroyed_layouts: Vec<u64>,
     active_exclusive: BTreeSet<u64>,
     destroy_threads: Vec<ThreadId>,
+    create_ops: Vec<GfxOperation>,
 }
 
 #[derive(Clone)]
 struct FakeCacheDevice {
     next_cache_id: Arc<AtomicU64>,
     store: ConsistentCell<FakeCacheStore>,
+    merge_failure: ConsistentCell<Option<vk::Result>>,
 }
 
 impl FakeCacheDevice {
@@ -45,7 +49,12 @@ impl FakeCacheDevice {
         Self {
             next_cache_id: Arc::new(AtomicU64::new(100)),
             store: ConsistentCell::new(FakeCacheStore::default()),
+            merge_failure: ConsistentCell::new(None),
         }
+    }
+
+    fn set_merge_failure(&self, failure: Option<vk::Result>) {
+        assert!(self.merge_failure.store(failure) > 0);
     }
 
     fn simulate_compile_into(&self, cache: vk::PipelineCache, tag: u8) {
@@ -80,13 +89,14 @@ impl PipelineCacheDevice for FakeCacheDevice {
     fn create_pipeline_cache(
         &self,
         initial_data: &[u8],
-        _operation: GfxOperation,
+        operation: GfxOperation,
     ) -> Result<vk::PipelineCache, VulkanError> {
         let id = self.next_cache_id.fetch_add(1, Ordering::AcqRel);
         let initial: BTreeSet<u8> = initial_data.iter().copied().collect();
         self.store.modify(|cur| {
             let mut next = cur.clone();
             assert!(next.live_caches.insert(id, initial).is_none());
+            next.create_ops.push(operation);
             (next, ())
         });
         Ok(vk::PipelineCache::from_raw(id))
@@ -96,8 +106,10 @@ impl PipelineCacheDevice for FakeCacheDevice {
         &self,
         dst_cache: vk::PipelineCache,
         sources: &[vk::PipelineCache],
-        _operation: GfxOperation,
     ) -> Result<(), VulkanError> {
+        if let Some(err) = *self.merge_failure.read() {
+            return Err(VulkanError::driver(GfxOperation::MergePipelineCaches, err));
+        }
         let dst = dst_cache.as_raw();
         let src_ids: Vec<u64> = sources.iter().map(|c| c.as_raw()).collect();
         self.store.modify(|cur| {
@@ -148,35 +160,31 @@ impl PipelineCacheDevice for FakeCacheDevice {
         let tid = thread::current().id();
         self.store.modify(|cur| {
             let mut next = cur.clone();
-            for pipe in &ready.pipelines {
-                next.destroyed_pipelines.push(pipe.as_raw());
+            ready.destroy_with(|item| {
+                match item {
+                    ReadyDestroyItem::Pipeline(pipe) => {
+                        next.destroyed_pipelines.push(pipe.as_raw());
+                    }
+                    ReadyDestroyItem::Layout(layout, _) => {
+                        next.destroyed_layouts.push(layout.as_raw());
+                    }
+                    ReadyDestroyItem::Cache(cache) => {
+                        let raw = cache.as_raw();
+                        assert!(next.live_caches.remove(&raw).is_some());
+                        next.destroyed_caches.push(raw);
+                    }
+                }
                 next.destroy_threads.push(tid);
-            }
-            for (layout, _) in &ready.layouts {
-                next.destroyed_layouts.push(layout.as_raw());
-                next.destroy_threads.push(tid);
-            }
-            for cache in &ready.caches {
-                let raw = cache.as_raw();
-                assert!(next.live_caches.remove(&raw).is_some());
-                next.destroyed_caches.push(raw);
-                next.destroy_threads.push(tid);
-            }
+            });
             (next, ())
         });
     }
-
-    fn wait_device_idle_on_abrupt_exit(&self) -> Result<(), vk::Result> {
-        Ok(())
-    }
 }
 
-fn spawn_test_actor(
-    device: FakeCacheDevice,
-) -> (ActorHandle<PipelineTableCommand>, Arc<AtomicUsize>) {
+fn spawn_test_actor() -> (ActorHandle<PipelineTableCommand>, Arc<AtomicUsize>) {
     let bundles = PipelineBundleTable::new();
     let retired_count = Arc::new(AtomicUsize::new(0));
-    let actor = PipelineTableActor::new(device, bundles, Arc::clone(&retired_count));
+    let actor = PipelineTableActor::new(bundles, Arc::clone(&retired_count));
     let Ok(handle) = spawn("uvr-test-pipelines", Intake::unbounded(), actor) else {
         panic!("pipeline table test actor must spawn");
     };
@@ -227,7 +235,7 @@ fn destroy_actor_cleanly(actor: &ActorHandle<PipelineTableCommand>, device: &Fak
 #[test]
 fn concurrent_compiles_export_and_import_never_contend_or_leak() {
     let device = FakeCacheDevice::new();
-    let (actor, _) = spawn_test_actor(device.clone());
+    let (actor, _) = spawn_test_actor();
     let layout = insert_layout(&actor, 10);
 
     assert!(import_pipeline_cache_with(&actor, &device, &[1, 2, 3]).is_ok());
@@ -289,12 +297,17 @@ fn concurrent_compiles_export_and_import_never_contend_or_leak() {
     let final_store = device.store.read();
     assert!(final_store.live_caches.is_empty());
     assert_eq!(final_store.destroyed_layouts, vec![10]);
+    assert!(
+        final_store
+            .create_ops
+            .contains(&GfxOperation::ImportPipelineCache)
+    );
 }
 
 #[test]
 fn export_and_import_do_not_block_on_active_compile_pin() {
     let device = FakeCacheDevice::new();
-    let (actor, _) = spawn_test_actor(device.clone());
+    let (actor, _) = spawn_test_actor();
     let layout = insert_layout(&actor, 11);
 
     let Ok(mut active_pin) = PipelineBuildPin::acquire(&actor, &device, layout, &[]) else {
@@ -324,11 +337,15 @@ fn export_and_import_do_not_block_on_active_compile_pin() {
     second_build.mark_dirty();
     drop(second_build);
 
-    let overlap_bytes = export_bytes(&actor, &device);
-    assert!(overlap_bytes.contains(&43));
-    drop(held_export);
-
-    assert_eq!(export_bytes(&actor, &device), vec![7, 8, 42, 43]);
+    let overlap_bytes = thread::scope(|scope| {
+        let overlap_thread = scope.spawn(|| export_bytes(&actor, &device));
+        drop(held_export);
+        let Ok(bytes) = overlap_thread.join() else {
+            panic!("overlapping export thread must join");
+        };
+        bytes
+    });
+    assert_eq!(overlap_bytes, vec![7, 8, 42, 43]);
 
     destroy_actor_cleanly(&actor, &device);
     assert!(device.store.read().live_caches.is_empty());
@@ -338,7 +355,7 @@ fn export_and_import_do_not_block_on_active_compile_pin() {
 fn drain_retired_and_release_build_pin_destroy_on_caller_thread() {
     let caller_tid = thread::current().id();
     let device = FakeCacheDevice::new();
-    let (actor, retired_count) = spawn_test_actor(device.clone());
+    let (actor, retired_count) = spawn_test_actor();
     let Ok(tracker) = CompletionTracker::new() else {
         panic!("completion tracker must spawn");
     };
@@ -375,7 +392,8 @@ fn drain_retired_and_release_build_pin_destroy_on_caller_thread() {
     }) else {
         panic!("retire pipeline must succeed");
     };
-    assert_eq!(immediate.pipelines, Vec::new());
+    device.destroy_ready(immediate);
+    assert_eq!(device.store.read().destroyed_pipelines, Vec::<u64>::new());
     assert_eq!(retired_count.load(Ordering::Acquire), 1);
 
     tracker.mark_completed(QueueRole::Graphics, ticket.point);
@@ -384,7 +402,6 @@ fn drain_retired_and_release_build_pin_destroy_on_caller_thread() {
         panic!("drain_retired must succeed");
     };
     assert_eq!(retired_count.load(Ordering::Acquire), 0);
-    assert_eq!(drained.pipelines, vec![vk::Pipeline::from_raw(70)]);
     assert_eq!(device.store.read().destroyed_pipelines, Vec::<u64>::new());
     device.destroy_ready(drained);
     assert_eq!(device.store.read().destroyed_pipelines, vec![70]);
@@ -400,13 +417,15 @@ fn drain_retired_and_release_build_pin_destroy_on_caller_thread() {
     }) else {
         panic!("retire layout must succeed");
     };
-    assert_eq!(retire_layout_ready.layouts, Vec::new());
+    device.destroy_ready(retire_layout_ready);
+    assert_eq!(device.store.read().destroyed_layouts, Vec::<u64>::new());
     let Ok(Ok(retire_lib_ready)) =
         actor.ask(|reply| PipelineTableCommand::RetireLibrary { handle: lib, reply })
     else {
         panic!("retire library must succeed");
     };
-    assert_eq!(retire_lib_ready.pipelines, Vec::new());
+    device.destroy_ready(retire_lib_ready);
+    assert_eq!(device.store.read().destroyed_pipelines, vec![70]);
 
     drop(pin);
 
@@ -431,62 +450,4 @@ fn drain_retired_and_release_build_pin_destroy_on_caller_thread() {
             .all(|&tid| tid == caller_tid)
     );
     tracker.shutdown();
-}
-
-#[test]
-fn destroy_all_waits_for_active_build_and_export_pins_and_rejects_new_acquires() {
-    let device = FakeCacheDevice::new();
-    let (actor, _) = spawn_test_actor(device.clone());
-    let layout = insert_layout(&actor, 80);
-    let lib = insert_library(&actor, 81);
-
-    let Ok(build_pin) = PipelineBuildPin::acquire(&actor, &device, layout, &[lib]) else {
-        panic!("build pin must acquire");
-    };
-    let Ok(export_pin) = CacheExportPin::acquire(&actor, &device) else {
-        panic!("export pin must acquire");
-    };
-
-    let (destroy_tx, destroy_rx) = reply_channel();
-    assert!(
-        actor
-            .tell(PipelineTableCommand::DestroyAll { reply: destroy_tx })
-            .is_ok()
-    );
-
-    let stopped = Some(GfxError::ActorStopped {
-        actor: GfxActorRole::PipelineTable,
-    });
-    assert_eq!(
-        PipelineBuildPin::acquire(&actor, &device, layout, &[])
-            .err()
-            .map(GfxError::from),
-        stopped
-    );
-    assert_eq!(
-        CacheExportPin::acquire(&actor, &device)
-            .err()
-            .map(GfxError::from),
-        stopped
-    );
-    assert_eq!(
-        import_pipeline_cache_with(&actor, &device, &[99])
-            .err()
-            .map(GfxError::from),
-        stopped
-    );
-
-    drop(export_pin);
-    drop(build_pin);
-
-    let Ok(ready) = destroy_rx.recv() else {
-        panic!("destroy_all must complete once all active pins release");
-    };
-    assert_eq!(actor.stop_and_wait(), Ok(()));
-    device.destroy_ready(ready);
-
-    let final_store = device.store.read();
-    assert!(final_store.live_caches.is_empty());
-    assert_eq!(final_store.destroyed_layouts, vec![80]);
-    assert_eq!(final_store.destroyed_pipelines, vec![81]);
 }

@@ -33,7 +33,6 @@ use crate::probe_queries::FormatSupport;
 use crate::sync::CompletionEngine;
 
 pub struct PipelineTable {
-    device: ash::Device,
     format_support: FormatSupport,
     creation_feedback: bool,
     use_viewport_with_count: bool,
@@ -44,7 +43,6 @@ pub struct PipelineTable {
 
 impl PipelineTable {
     pub fn new(
-        device: &ash::Device,
         format_support: FormatSupport,
         creation_feedback: bool,
         use_viewport_with_count: bool,
@@ -52,8 +50,7 @@ impl PipelineTable {
         let bundles = PipelineBundleTable::new();
         let bundles_reader = bundles.reader();
         let retired_count = Arc::new(AtomicUsize::new(0));
-        let actor_impl =
-            PipelineTableActor::new(device.clone(), bundles, Arc::clone(&retired_count));
+        let actor_impl = PipelineTableActor::new(bundles, Arc::clone(&retired_count));
         let actor =
             spawn("uvr-gfx-pipelines", Intake::unbounded(), actor_impl).map_err(|source| {
                 VulkanError::ActorSpawn {
@@ -62,7 +59,6 @@ impl PipelineTable {
                 }
             })?;
         Ok(Self {
-            device: device.clone(),
             format_support,
             creation_feedback,
             use_viewport_with_count,
@@ -376,7 +372,7 @@ impl PipelineTable {
             .map_err(|source| VulkanError::actor_ask(GfxActorRole::PipelineTable, source))?
     }
 
-    pub fn destroy_all(&self) {
+    pub fn destroy_all(&self, device: &ash::Device) {
         let ready = match self
             .actor
             .ask(|reply| PipelineTableCommand::DestroyAll { reply })
@@ -391,7 +387,7 @@ impl PipelineTable {
             eprintln!("uvr-gfx-vulkan: pipeline table actor stop wait failed: {err}");
         }
         if let Some(ready) = ready {
-            ready.destroy_all(&self.device);
+            ready.destroy_all(device);
         }
     }
 }
