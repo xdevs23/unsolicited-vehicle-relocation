@@ -1,9 +1,14 @@
 // SPDX-License-Identifier: MIT
 
 use std::mem::{offset_of, size_of};
+use std::sync::Weak;
+
+use uvr_gfx_core::{PixelFormat, SurfaceFormatKind};
 
 use crate::abi::D3D12Luid;
+use crate::error::D3D12XError;
 use crate::guids::{Guid, IID_IUNKNOWN};
+use crate::pso_enums::{decode_dxgi_format, encode_dxgi_format};
 use crate::state::{DeviceState, ObjectMeta};
 
 pub const IID_IDXGI_OBJECT: Guid = Guid::new(
@@ -48,21 +53,9 @@ pub const IID_IDXGI_OUTPUT: Guid = Guid::new(
     [0x8D, 0x52, 0x5A, 0x8D, 0xC2, 0x02, 0x13, 0xAA],
 );
 
-pub const IID_IDXGI_OUTPUT1: Guid = Guid::new(
-    0x00CD_DEA8,
-    0x939B,
-    0x4B83,
-    [0xA3, 0x40, 0xA6, 0x85, 0x22, 0x66, 0x66, 0xCC],
-);
+pub const DXGI_DEVICE_QI_IIDS: &[Guid] = &[IID_IDXGI_OBJECT, IID_IDXGI_DEVICE, IID_IDXGI_DEVICE1];
 
-pub const DXGI_DEVICE_QI_IIDS: &[Guid] = &[IID_IDXGI_DEVICE, IID_IDXGI_DEVICE1];
-
-pub const DXGI_DEVICE_IIDS: &[Guid] = &[
-    IID_IUNKNOWN,
-    IID_IDXGI_OBJECT,
-    IID_IDXGI_DEVICE,
-    IID_IDXGI_DEVICE1,
-];
+pub const DXGI_DEVICE_IIDS: &[Guid] = &[IID_IDXGI_OBJECT, IID_IDXGI_DEVICE, IID_IDXGI_DEVICE1];
 
 pub const DXGI_ADAPTER_IIDS: &[Guid] = &[
     IID_IUNKNOWN,
@@ -71,46 +64,33 @@ pub const DXGI_ADAPTER_IIDS: &[Guid] = &[
     IID_IDXGI_ADAPTER1,
 ];
 
-pub const DXGI_OUTPUT_IIDS: &[Guid] = &[
-    IID_IUNKNOWN,
-    IID_IDXGI_OBJECT,
-    IID_IDXGI_OUTPUT,
-    IID_IDXGI_OUTPUT1,
-];
+pub const DXGI_OUTPUT_IIDS: &[Guid] = &[IID_IUNKNOWN, IID_IDXGI_OBJECT, IID_IDXGI_OUTPUT];
 
-const DXGI_FORMAT_UNKNOWN: u32 = 0;
-const DXGI_FORMAT_R16G16B16A16_FLOAT: u32 = 10;
-const DXGI_FORMAT_R10G10B10A2_UNORM: u32 = 24;
-const DXGI_FORMAT_R8G8B8A8_UNORM: u32 = 28;
-const DXGI_FORMAT_R8G8B8A8_UNORM_SRGB: u32 = 29;
-const DXGI_FORMAT_B8G8R8A8_UNORM: u32 = 87;
-const DXGI_FORMAT_B8G8R8A8_UNORM_SRGB: u32 = 91;
+pub const DEFAULT_MAX_FRAME_LATENCY: u32 = 3;
+
 const DXGI_MODE_SCANLINE_ORDER_PROGRESSIVE: u32 = 1;
+const DXGI_MODE_ROTATION_UNSPECIFIED: u32 = 0;
 const DXGI_MODE_ROTATION_IDENTITY: u32 = 1;
-const DEFAULT_OUTPUT_WIDTH: u32 = 1920;
-const DEFAULT_OUTPUT_HEIGHT: u32 = 1080;
-const DEFAULT_REFRESH_HZ: u32 = 60;
-const DEFAULT_ADAPTER_NAME: &str = "UVR Graphics Adapter";
 const PRIMARY_DISPLAY_NAME: &str = r"\\.\DISPLAY1";
 
 pub struct DxgiDeviceState {
-    pub meta: ObjectMeta,
     pub device_handle: u64,
-    pub max_frame_latency: u32,
-    pub gpu_thread_priority: i32,
+    pub ref_count: usize,
 }
 
 pub struct DxgiAdapterState {
     pub meta: ObjectMeta,
     pub device_handle: u64,
+    pub ref_count: usize,
 }
 
 pub struct DxgiOutputState {
     pub meta: ObjectMeta,
     pub device_handle: u64,
+    pub ref_count: usize,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(C)]
 pub struct DxgiModeDesc {
     pub width: u32,
@@ -122,7 +102,7 @@ pub struct DxgiModeDesc {
     pub scaling: u32,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(C)]
 pub struct DxgiModeDescX {
     pub width: u32,
@@ -165,7 +145,7 @@ pub struct DxgiAdapterDesc1 {
     pub pad: u32,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(C)]
 pub struct DxgiOutputDesc {
     pub device_name: [u16; 32],
@@ -197,38 +177,43 @@ const _: () = {
     assert!(offset_of!(DxgiOutputDesc, monitor) == 88);
 };
 
-fn encode_utf16_fixed<const N: usize>(text: &str) -> [u16; N] {
+#[must_use]
+pub(crate) fn encode_utf16_fixed<const N: usize>(text: &str) -> [u16; N] {
     let mut out = [0u16; N];
     let limit = N.saturating_sub(1);
-    for (dst, unit) in out.iter_mut().take(limit).zip(text.encode_utf16()) {
-        *dst = unit;
+    let mut written = 0usize;
+    let mut buf = [0u16; 2];
+    for ch in text.chars() {
+        let encoded = ch.encode_utf16(&mut buf);
+        let Some(end) = written.checked_add(encoded.len()) else {
+            break;
+        };
+        if end > limit {
+            break;
+        }
+        out[written..end].copy_from_slice(encoded);
+        written = end;
     }
     out
 }
 
 #[must_use]
-pub fn output_extent_for_device(dev: Option<&DeviceState>) -> (u32, u32) {
-    dev.and_then(|d| d.swapchain.as_ref()).map_or(
-        (DEFAULT_OUTPUT_WIDTH, DEFAULT_OUTPUT_HEIGHT),
-        |sc| {
-            let extent = sc.info().extent;
-            (extent.width.get(), extent.height.get())
-        },
-    )
+pub fn output_extent_for_device(dev: &DeviceState) -> Option<(u32, u32)> {
+    let extent = dev
+        .swapchain_owner
+        .as_ref()
+        .and_then(Weak::upgrade)
+        .and_then(|owner| owner.current_extent())
+        .or_else(|| dev.swapchain.as_ref().map(|sc| sc.info().extent))?;
+    Some((extent.width.get(), extent.height.get()))
 }
 
 #[must_use]
-pub fn build_adapter_desc(dev: Option<&DeviceState>) -> DxgiAdapterDesc {
-    let adapter_luid = dev.map_or(
-        D3D12Luid {
-            low_part: 0x5556_5201,
-            high_part: 0,
-        },
-        |d| d.luid,
-    );
-    let Some(gpu) = dev.and_then(|d| d.gpu_device.as_ref()) else {
+pub fn build_adapter_desc(dev: &DeviceState) -> DxgiAdapterDesc {
+    let adapter_luid = dev.luid;
+    let Some(gpu) = dev.gpu_device.as_ref() else {
         return DxgiAdapterDesc {
-            description: encode_utf16_fixed(DEFAULT_ADAPTER_NAME),
+            description: [0; 128],
             vendor_id: 0,
             device_id: 0,
             sub_sys_id: 0,
@@ -263,7 +248,7 @@ pub fn build_adapter_desc(dev: Option<&DeviceState>) -> DxgiAdapterDesc {
 }
 
 #[must_use]
-pub fn build_adapter_desc1(dev: Option<&DeviceState>) -> DxgiAdapterDesc1 {
+pub fn build_adapter_desc1(dev: &DeviceState) -> DxgiAdapterDesc1 {
     let base = build_adapter_desc(dev);
     DxgiAdapterDesc1 {
         description: base.description,
@@ -280,78 +265,83 @@ pub fn build_adapter_desc1(dev: Option<&DeviceState>) -> DxgiAdapterDesc1 {
     }
 }
 
-#[must_use]
-pub fn build_output_desc(dev: Option<&DeviceState>) -> DxgiOutputDesc {
-    let (width, height) = output_extent_for_device(dev);
-    DxgiOutputDesc {
+pub fn build_output_desc(dev: &DeviceState) -> Result<DxgiOutputDesc, D3D12XError> {
+    let Some((width, height)) = output_extent_for_device(dev) else {
+        return Ok(DxgiOutputDesc {
+            device_name: [0; 32],
+            desktop_left: 0,
+            desktop_top: 0,
+            desktop_right: 0,
+            desktop_bottom: 0,
+            attached_to_desktop: 0,
+            rotation: DXGI_MODE_ROTATION_UNSPECIFIED,
+            monitor: 0,
+        });
+    };
+    let desktop_right = i32::try_from(width).map_err(|_| D3D12XError::InvalidArgument)?;
+    let desktop_bottom = i32::try_from(height).map_err(|_| D3D12XError::InvalidArgument)?;
+    Ok(DxgiOutputDesc {
         device_name: encode_utf16_fixed(PRIMARY_DISPLAY_NAME),
         desktop_left: 0,
         desktop_top: 0,
-        desktop_right: i32::try_from(width).unwrap_or(i32::MAX),
-        desktop_bottom: i32::try_from(height).unwrap_or(i32::MAX),
+        desktop_right,
+        desktop_bottom,
         attached_to_desktop: 1,
         rotation: DXGI_MODE_ROTATION_IDENTITY,
         monitor: 1,
+    })
+}
+
+fn resolve_display_mode_format(dev: &DeviceState, enum_format: u32) -> Option<u32> {
+    if enum_format == encode_dxgi_format(PixelFormat::Unknown) {
+        let surface_format = dev
+            .swapchain
+            .as_ref()
+            .map_or(PixelFormat::Bgra8Unorm, |sc| match sc.info().format {
+                SurfaceFormatKind::B8G8R8A8Srgb => PixelFormat::Bgra8UnormSrgb,
+                SurfaceFormatKind::R8G8B8A8Unorm => PixelFormat::Rgba8Unorm,
+                SurfaceFormatKind::R8G8B8A8Srgb => PixelFormat::Rgba8UnormSrgb,
+                SurfaceFormatKind::B8G8R8A8Unorm | SurfaceFormatKind::Other(_) => {
+                    PixelFormat::Bgra8Unorm
+                }
+            });
+        return Some(encode_dxgi_format(surface_format));
+    }
+    let decoded = decode_dxgi_format(enum_format);
+    let supported_scanout = matches!(
+        decoded,
+        PixelFormat::Rgba16Float
+            | PixelFormat::Rgb10A2Unorm
+            | PixelFormat::Rgba8Unorm
+            | PixelFormat::Rgba8UnormSrgb
+            | PixelFormat::Bgra8Unorm
+            | PixelFormat::Bgra8UnormSrgb
+    );
+    if supported_scanout && encode_dxgi_format(decoded) == enum_format {
+        Some(enum_format)
+    } else {
+        None
     }
 }
 
 #[must_use]
-pub fn display_modes_for_device(dev: Option<&DeviceState>, enum_format: u32) -> Vec<DxgiModeDescX> {
-    let format = match enum_format {
-        DXGI_FORMAT_UNKNOWN => DXGI_FORMAT_B8G8R8A8_UNORM,
-        DXGI_FORMAT_R16G16B16A16_FLOAT
-        | DXGI_FORMAT_R10G10B10A2_UNORM
-        | DXGI_FORMAT_R8G8B8A8_UNORM
-        | DXGI_FORMAT_R8G8B8A8_UNORM_SRGB
-        | DXGI_FORMAT_B8G8R8A8_UNORM
-        | DXGI_FORMAT_B8G8R8A8_UNORM_SRGB => enum_format,
-        _ => return Vec::new(),
+pub fn display_modes_for_device(dev: &DeviceState, enum_format: u32) -> Vec<DxgiModeDescX> {
+    let Some((width, height)) = output_extent_for_device(dev) else {
+        return Vec::new();
     };
-    let (width, height) = output_extent_for_device(dev);
+    let Some(format) = resolve_display_mode_format(dev, enum_format) else {
+        return Vec::new();
+    };
     vec![DxgiModeDescX {
         width,
         height,
-        refresh_rate_num: DEFAULT_REFRESH_HZ,
+        refresh_rate_num: 0,
         refresh_rate_den: 1,
         format,
         scanline_ordering: DXGI_MODE_SCANLINE_ORDER_PROGRESSIVE,
         scaling: 0,
         flags: 0,
     }]
-}
-
-impl Default for DxgiAdapterDesc {
-    fn default() -> Self {
-        Self {
-            description: [0; 128],
-            vendor_id: 0,
-            device_id: 0,
-            sub_sys_id: 0,
-            revision: 0,
-            dedicated_video_memory: 0,
-            dedicated_system_memory: 0,
-            shared_system_memory: 0,
-            adapter_luid: D3D12Luid::default(),
-        }
-    }
-}
-
-impl Default for DxgiAdapterDesc1 {
-    fn default() -> Self {
-        Self {
-            description: [0; 128],
-            vendor_id: 0,
-            device_id: 0,
-            sub_sys_id: 0,
-            revision: 0,
-            dedicated_video_memory: 0,
-            dedicated_system_memory: 0,
-            shared_system_memory: 0,
-            adapter_luid: D3D12Luid::default(),
-            flags: 0,
-            pad: 0,
-        }
-    }
 }
 
 impl DxgiModeDescX {

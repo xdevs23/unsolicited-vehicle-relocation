@@ -175,6 +175,12 @@ pub(crate) fn remove_resource(tables: &mut ObjectTables, handle: u64) -> Release
 }
 
 fn remove_device(tables: &mut ObjectTables, handle: u64) -> ReleaseOutcome {
+    if let Some(dev) = tables.devices.get_mut(&handle)
+        && dev.ref_count > 1
+    {
+        dev.ref_count -= 1;
+        return ReleaseOutcome::empty();
+    }
     tables.fast_views.remove_device(handle);
     let Some(mut dev) = tables.devices.remove(&handle) else {
         return ReleaseOutcome::empty();
@@ -337,10 +343,55 @@ pub(crate) fn remove_com_object(
             tables.fast_views.remove_command_signature(handle);
             drop(tables.command_signatures.remove(&handle));
         }
-        Some(ComInterfaceId::DxgiDevice) => drop(tables.dxgi_devices.remove(&handle)),
-        Some(ComInterfaceId::DxgiAdapter) => drop(tables.dxgi_adapters.remove(&handle)),
-        Some(ComInterfaceId::DxgiOutput) => drop(tables.dxgi_outputs.remove(&handle)),
+        Some(ComInterfaceId::DxgiDevice) => remove_dxgi_device(tables, handle),
+        Some(ComInterfaceId::DxgiAdapter) => remove_dxgi_adapter(tables, handle),
+        Some(ComInterfaceId::DxgiOutput) => remove_dxgi_output(tables, handle),
         _ => {}
     }
     ReleaseOutcome::empty()
+}
+
+fn remove_dxgi_device(tables: &mut ObjectTables, handle: u64) {
+    if let Some(state) = tables.dxgi_devices.get_mut(&handle)
+        && state.ref_count > 1
+    {
+        state.ref_count -= 1;
+        return;
+    }
+    if let Some(state) = tables.dxgi_devices.remove(&handle)
+        && let Some(dev) = tables.devices.get_mut(&state.device_handle)
+        && dev.dxgi_device_handle == Some(handle)
+    {
+        dev.dxgi_device_handle = None;
+    }
+}
+
+fn remove_dxgi_adapter(tables: &mut ObjectTables, handle: u64) {
+    if let Some(state) = tables.dxgi_adapters.get_mut(&handle)
+        && state.ref_count > 1
+    {
+        state.ref_count -= 1;
+        return;
+    }
+    if let Some(state) = tables.dxgi_adapters.remove(&handle)
+        && let Some(dev) = tables.devices.get_mut(&state.device_handle)
+        && dev.dxgi_adapter_handle == Some(handle)
+    {
+        dev.dxgi_adapter_handle = None;
+    }
+}
+
+fn remove_dxgi_output(tables: &mut ObjectTables, handle: u64) {
+    if let Some(state) = tables.dxgi_outputs.get_mut(&handle)
+        && state.ref_count > 1
+    {
+        state.ref_count -= 1;
+        return;
+    }
+    if let Some(state) = tables.dxgi_outputs.remove(&handle)
+        && let Some(dev) = tables.devices.get_mut(&state.device_handle)
+        && dev.dxgi_output_handle == Some(handle)
+    {
+        dev.dxgi_output_handle = None;
+    }
 }

@@ -20,7 +20,9 @@ use crate::abi::{
     effective_mip_levels,
 };
 use crate::buffer_stride_table::{BufferStrideTableState, destroy_buffer_stride_table_buffer};
-use crate::dxgi_abi::{DxgiAdapterState, DxgiDeviceState, DxgiOutputState};
+use crate::dxgi_abi::{
+    DEFAULT_MAX_FRAME_LATENCY, DxgiAdapterState, DxgiDeviceState, DxgiOutputState,
+};
 use crate::error::D3D12XError;
 use crate::fast_cmd_ops::PipelinedCmdOp;
 use crate::fast_views::FastTableViews;
@@ -85,6 +87,7 @@ impl PlacedSrvImageKey {
 }
 
 pub struct DeviceState {
+    pub ref_count: usize,
     pub meta: ObjectMeta,
     pub gpu_device: Option<Arc<dyn GraphicsDevice>>,
     pub swapchain: Option<Box<dyn Swapchain>>,
@@ -93,6 +96,11 @@ pub struct DeviceState {
     pub eager_fallback_extent: bool,
     pub pipeline_resolver: Option<Arc<dyn PipelineResolver>>,
     pub luid: D3D12Luid,
+    pub dxgi_device_handle: Option<u64>,
+    pub dxgi_adapter_handle: Option<u64>,
+    pub dxgi_output_handle: Option<u64>,
+    pub dxgi_max_frame_latency: u32,
+    pub dxgi_gpu_thread_priority: i32,
     pub va_map: GpuVaMap,
     pub next_cpu_desc_ptr: u64,
     pub next_gpu_desc_ptr: u64,
@@ -150,6 +158,7 @@ impl DeviceState {
             },
         );
         Self {
+            ref_count: 1,
             meta: ObjectMeta::default(),
             gpu_device,
             swapchain: None,
@@ -158,6 +167,11 @@ impl DeviceState {
             eager_fallback_extent: false,
             pipeline_resolver,
             luid,
+            dxgi_device_handle: None,
+            dxgi_adapter_handle: None,
+            dxgi_output_handle: None,
+            dxgi_max_frame_latency: DEFAULT_MAX_FRAME_LATENCY,
+            dxgi_gpu_thread_priority: 0,
             va_map: GpuVaMap::new(),
             next_cpu_desc_ptr: INITIAL_CPU_DESCRIPTOR_PTR,
             next_gpu_desc_ptr: INITIAL_GPU_DESCRIPTOR_PTR,

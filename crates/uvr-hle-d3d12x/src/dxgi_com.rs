@@ -1,32 +1,136 @@
 // SPDX-License-Identifier: MIT
 
-use std::mem::size_of;
+#[path = "dxgi_output_com.rs"]
+mod output;
 
 use uvr_bridge_abi::ComInterfaceId;
-use uvr_guest_mem::{arg_u32_at, read_u32, read_unaligned, write_u32, write_u64, write_unaligned};
-use uvr_runtime_core::ComCallOutcome;
+use uvr_guest_mem::{arg_u32_at, read_unaligned, write_u32, write_u64, write_unaligned};
+use uvr_runtime_core::{ComCallOutcome, MissingApiEvent, MissingApiKind};
 
+pub use self::output::invoke_dxgi_output;
 use crate::dxgi_abi::{
-    DXGI_ADAPTER_IIDS, DXGI_DEVICE_IIDS, DXGI_DEVICE_QI_IIDS, DXGI_OUTPUT_IIDS, DxgiAdapterState,
-    DxgiDeviceState, DxgiModeDesc, DxgiModeDescX, DxgiOutputState, build_adapter_desc,
-    build_adapter_desc1, build_output_desc, display_modes_for_device,
+    DEFAULT_MAX_FRAME_LATENCY, DXGI_ADAPTER_IIDS, DXGI_DEVICE_IIDS, DXGI_DEVICE_QI_IIDS,
+    DxgiAdapterState, DxgiDeviceState, build_adapter_desc, build_adapter_desc1,
 };
 use crate::error::{
-    D3D12XError, HRESULT_DXGI_ERROR_INVALID_CALL, HRESULT_DXGI_ERROR_MORE_DATA,
-    HRESULT_DXGI_ERROR_NOT_FOUND, HRESULT_E_INVALIDARG, HRESULT_E_NOINTERFACE, HRESULT_E_POINTER,
-    HRESULT_S_OK,
+    D3D12XError, HRESULT_DXGI_ERROR_INVALID_CALL, HRESULT_DXGI_ERROR_NOT_FOUND,
+    HRESULT_E_INVALIDARG, HRESULT_E_NOINTERFACE, HRESULT_E_POINTER, HRESULT_S_OK,
 };
-use crate::guids::Guid;
+use crate::guids::{DEVICE_IIDS, Guid};
 use crate::object_com::{
     com_created, com_err, com_ok, handle_get_private_data, handle_query_interface,
     handle_set_private_data, log_trap_slot,
 };
-use crate::state::{ObjectMeta, ObjectTables, insert_unique};
+use crate::state::{DeviceState, ObjectMeta, ObjectTables, insert_unique};
 use crate::state_services::D3D12XServices;
 
-const DEFAULT_MAX_FRAME_LATENCY: u32 = 3;
 const MIN_GPU_THREAD_PRIORITY: i32 = -7;
 const MAX_GPU_THREAD_PRIORITY: i32 = 7;
+
+macro_rules! get_or_create_dxgi_handle {
+    ($tables:expr, $device_handle:expr, $cache_field:ident, $map_field:ident, $init:expr) => {{
+        let existing = $tables
+            .devices
+            .get(&$device_handle)
+            .ok_or(D3D12XError::DeviceRemoved)?
+            .$cache_field;
+        if let Some(handle) = existing
+            && let Some(state) = $tables.$map_field.get_mut(&handle)
+        {
+            state.ref_count = state.ref_count.saturating_add(1);
+            Ok(handle)
+        } else {
+            let handle = $tables.alloc_handle()?;
+            insert_unique(&mut $tables.$map_field, handle, $init)?;
+            if let Some(dev) = $tables.devices.get_mut(&$device_handle) {
+                dev.$cache_field = Some(handle);
+            }
+            Ok(handle)
+        }
+    }};
+}
+
+fn get_or_create_dxgi_device(
+    tables: &mut ObjectTables,
+    device_handle: u64,
+) -> Result<u64, D3D12XError> {
+    get_or_create_dxgi_handle!(
+        tables,
+        device_handle,
+        dxgi_device_handle,
+        dxgi_devices,
+        DxgiDeviceState {
+            device_handle,
+            ref_count: 1,
+        }
+    )
+}
+
+fn get_or_create_dxgi_adapter(
+    tables: &mut ObjectTables,
+    device_handle: u64,
+) -> Result<u64, D3D12XError> {
+    get_or_create_dxgi_handle!(
+        tables,
+        device_handle,
+        dxgi_adapter_handle,
+        dxgi_adapters,
+        DxgiAdapterState {
+            meta: ObjectMeta::default(),
+            device_handle,
+            ref_count: 1,
+        }
+    )
+}
+
+fn read_iid_zeroing_out(args: &[u64]) -> Result<Guid, ComCallOutcome> {
+    let Some(&riid_ptr) = args.first() else {
+        return Err(com_ok(HRESULT_E_INVALIDARG));
+    };
+    let Some(&ppv_ptr) = args.get(1) else {
+        return Err(com_ok(HRESULT_E_POINTER));
+    };
+    if ppv_ptr == 0 {
+        return Err(com_ok(HRESULT_E_POINTER));
+    }
+    // SAFETY: Caller passed a non-null writable COM out-pointer for `QueryInterface` or `GetParent`.
+    if unsafe { write_u64(ppv_ptr, 0) }.is_err() {
+        return Err(com_ok(HRESULT_E_POINTER));
+    }
+    // SAFETY: Caller passed `riid_ptr` as `REFIID` for `QueryInterface` or `GetParent`.
+    let Ok(riid) = (unsafe { read_unaligned::<Guid>(riid_ptr) }) else {
+        return Err(com_ok(HRESULT_E_INVALIDARG));
+    };
+    Ok(riid)
+}
+
+fn write_u32_out(args: &[u64], value: u32) -> ComCallOutcome {
+    let Some(&out_ptr) = args.first() else {
+        return com_ok(HRESULT_E_INVALIDARG);
+    };
+    if out_ptr == 0 {
+        return com_ok(HRESULT_E_POINTER);
+    }
+    // SAFETY: Caller passed a non-null writable `UINT *` / `INT *` out-pointer.
+    if unsafe { write_u32(out_ptr, value) }.is_err() {
+        return com_ok(HRESULT_E_POINTER);
+    }
+    com_ok(HRESULT_S_OK)
+}
+
+fn write_desc<T: Copy>(args: &[u64], desc: T) -> ComCallOutcome {
+    let Some(&out_ptr) = args.first() else {
+        return com_ok(HRESULT_E_INVALIDARG);
+    };
+    if out_ptr == 0 {
+        return com_ok(HRESULT_E_POINTER);
+    }
+    // SAFETY: Caller passed a non-null writable descriptor struct pointer for `GetDesc`/`GetDesc1`.
+    if unsafe { write_unaligned(out_ptr, desc) }.is_err() {
+        return com_ok(HRESULT_E_POINTER);
+    }
+    com_ok(HRESULT_S_OK)
+}
 
 pub fn try_query_dxgi_device(
     tables: &mut ObjectTables,
@@ -48,20 +152,44 @@ pub fn try_query_dxgi_device(
             handle: device_handle,
         }));
     }
-    let dxgi_handle = match tables.alloc_handle() {
-        Ok(h) => h,
-        Err(err) => return Some(com_err(&err)),
-    };
-    let state = DxgiDeviceState {
-        meta: ObjectMeta::default(),
-        device_handle,
-        max_frame_latency: DEFAULT_MAX_FRAME_LATENCY,
-        gpu_thread_priority: 0,
-    };
-    if let Err(err) = insert_unique(&mut tables.dxgi_devices, dxgi_handle, state) {
-        return Some(com_err(&err));
+    match get_or_create_dxgi_device(tables, device_handle) {
+        Ok(dxgi_handle) => Some(com_created(ComInterfaceId::DxgiDevice, dxgi_handle, 1)),
+        Err(err) => Some(com_err(&err)),
     }
-    Some(com_created(ComInterfaceId::DxgiDevice, dxgi_handle, 1))
+}
+
+fn handle_dxgi_device_qi(
+    services: &D3D12XServices,
+    tables: &mut ObjectTables,
+    handle: u64,
+    device_handle: u64,
+    args: &[u64],
+) -> ComCallOutcome {
+    let riid = match read_iid_zeroing_out(args) {
+        Ok(riid) => riid,
+        Err(outcome) => return outcome,
+    };
+    let Some(dev) = tables.devices.get_mut(&device_handle) else {
+        return com_err(&D3D12XError::DeviceRemoved);
+    };
+    if DEVICE_IIDS.contains(&riid) {
+        dev.ref_count = dev.ref_count.saturating_add(1);
+        return com_created(ComInterfaceId::D3D12Device, device_handle, 1);
+    }
+    if DXGI_DEVICE_IIDS.contains(&riid) {
+        return com_created(ComInterfaceId::DxgiDevice, handle, 1);
+    }
+    if services.metrics_enabled() {
+        let iid_str = riid.to_string();
+        services.record_missing_api(MissingApiEvent {
+            module: "uvr-hle-d3d12x",
+            kind: MissingApiKind::QueryInterface,
+            api_id: None,
+            iid: Some(&iid_str),
+            symbol: Some("DxgiDevice"),
+        });
+    }
+    com_ok(HRESULT_E_NOINTERFACE)
 }
 
 fn handle_dxgi_object_slot(
@@ -88,7 +216,7 @@ fn handle_dxgi_object_slot(
     }
 }
 
-fn create_dxgi_adapter(
+fn write_adapter_out(
     tables: &mut ObjectTables,
     device_handle: u64,
     out_arg_idx: usize,
@@ -107,18 +235,10 @@ fn create_dxgi_adapter(
     if unsafe { write_u64(out_ptr, 0) }.is_err() {
         return com_ok(HRESULT_E_POINTER);
     }
-    let adapter_handle = match tables.alloc_handle() {
-        Ok(h) => h,
-        Err(err) => return com_err(&err),
-    };
-    let state = DxgiAdapterState {
-        meta: ObjectMeta::default(),
-        device_handle,
-    };
-    if let Err(err) = insert_unique(&mut tables.dxgi_adapters, adapter_handle, state) {
-        return com_err(&err);
+    match get_or_create_dxgi_adapter(tables, device_handle) {
+        Ok(adapter_handle) => com_created(ComInterfaceId::DxgiAdapter, adapter_handle, out_arg),
+        Err(err) => com_err(&err),
     }
-    com_created(ComInterfaceId::DxgiAdapter, adapter_handle, out_arg)
 }
 
 fn handle_get_adapter_parent(
@@ -126,28 +246,49 @@ fn handle_get_adapter_parent(
     device_handle: u64,
     args: &[u64],
 ) -> ComCallOutcome {
-    let Some(&riid_ptr) = args.first() else {
-        return com_ok(HRESULT_E_INVALIDARG);
+    let riid = match read_iid_zeroing_out(args) {
+        Ok(riid) => riid,
+        Err(outcome) => return outcome,
     };
-    let Some(&ppv_ptr) = args.get(1) else {
-        return com_ok(HRESULT_E_POINTER);
-    };
-    if ppv_ptr == 0 {
-        return com_ok(HRESULT_E_POINTER);
+    if !tables.devices.contains_key(&device_handle) {
+        return com_err(&D3D12XError::DeviceRemoved);
     }
-    // SAFETY: Caller passed `riid_ptr` as `REFIID` for `IDXGIObject::GetParent`.
-    let Ok(riid) = (unsafe { read_unaligned::<Guid>(riid_ptr) }) else {
-        return com_ok(HRESULT_E_INVALIDARG);
-    };
     if DXGI_ADAPTER_IIDS.contains(&riid) {
-        create_dxgi_adapter(tables, device_handle, 1, args)
+        write_adapter_out(tables, device_handle, 1, args)
     } else {
-        // SAFETY: `ppv_ptr` is non-null and writable per `IDXGIObject::GetParent`.
-        if unsafe { write_u64(ppv_ptr, 0) }.is_err() {
-            return com_ok(HRESULT_E_POINTER);
-        }
         com_ok(HRESULT_E_NOINTERFACE)
     }
+}
+
+fn handle_adapter_get_parent(
+    tables: &ObjectTables,
+    device_handle: u64,
+    args: &[u64],
+) -> ComCallOutcome {
+    if let Err(outcome) = read_iid_zeroing_out(args) {
+        return outcome;
+    }
+    if !tables.devices.contains_key(&device_handle) {
+        return com_err(&D3D12XError::DeviceRemoved);
+    }
+    com_ok(HRESULT_E_NOINTERFACE)
+}
+
+fn check_live_device_or_removed(
+    tables: &ObjectTables,
+    device_handle: u64,
+    slot: u16,
+    args: &[u64],
+) -> Option<ComCallOutcome> {
+    if tables.devices.contains_key(&device_handle) {
+        return None;
+    }
+    if slot == 0
+        && let Err(outcome) = read_iid_zeroing_out(args)
+    {
+        return Some(outcome);
+    }
+    Some(com_err(&D3D12XError::DeviceRemoved))
 }
 
 pub fn invoke_dxgi_device(
@@ -157,24 +298,33 @@ pub fn invoke_dxgi_device(
     slot: u16,
     args: &[u64],
 ) -> ComCallOutcome {
-    let Some(dxgi_dev) = tables.dxgi_devices.get_mut(&handle) else {
+    let Some(device_handle) = tables.dxgi_devices.get(&handle).map(|d| d.device_handle) else {
         return com_err(&D3D12XError::UnknownHandle { handle });
     };
-    if let Some(outcome) = handle_dxgi_object_slot(
-        services,
-        &mut dxgi_dev.meta,
-        ComInterfaceId::DxgiDevice,
-        handle,
-        DXGI_DEVICE_IIDS,
-        slot,
-        args,
-    ) {
-        return outcome;
-    }
-    let device_handle = dxgi_dev.device_handle;
     match slot {
+        0 => handle_dxgi_device_qi(services, tables, handle, device_handle, args),
         6 => handle_get_adapter_parent(tables, device_handle, args),
-        7 => create_dxgi_adapter(tables, device_handle, 0, args),
+        7 => write_adapter_out(tables, device_handle, 0, args),
+        3 | 4 | 5 | 10..=13 => {
+            let Some(dev) = tables.devices.get_mut(&device_handle) else {
+                return com_err(&D3D12XError::DeviceRemoved);
+            };
+            invoke_dxgi_device_state_slot(dev, slot, args)
+        }
+        _ => {
+            if !tables.devices.contains_key(&device_handle) {
+                return com_err(&D3D12XError::DeviceRemoved);
+            }
+            log_trap_slot(services, "IDXGIDevice", slot, args)
+        }
+    }
+}
+
+fn invoke_dxgi_device_state_slot(dev: &mut DeviceState, slot: u16, args: &[u64]) -> ComCallOutcome {
+    match slot {
+        3 => handle_set_private_data(&mut dev.meta, args),
+        4 => com_ok(HRESULT_S_OK),
+        5 => handle_get_private_data(&dev.meta, args),
         10 => {
             let Some(raw) = arg_u32_at(args, 0) else {
                 return com_ok(HRESULT_E_INVALIDARG);
@@ -183,23 +333,10 @@ pub fn invoke_dxgi_device(
             if !(MIN_GPU_THREAD_PRIORITY..=MAX_GPU_THREAD_PRIORITY).contains(&priority) {
                 return com_ok(HRESULT_E_INVALIDARG);
             }
-            dxgi_dev.gpu_thread_priority = priority;
+            dev.dxgi_gpu_thread_priority = priority;
             com_ok(HRESULT_S_OK)
         }
-        11 => {
-            let Some(&out_ptr) = args.first() else {
-                return com_ok(HRESULT_E_INVALIDARG);
-            };
-            if out_ptr == 0 {
-                return com_ok(HRESULT_E_POINTER);
-            }
-            // SAFETY: Caller passed a non-null writable `INT *` for `GetGPUThreadPriority`.
-            if unsafe { write_u32(out_ptr, dxgi_dev.gpu_thread_priority.cast_unsigned()) }.is_err()
-            {
-                return com_ok(HRESULT_E_POINTER);
-            }
-            com_ok(HRESULT_S_OK)
-        }
+        11 => write_u32_out(args, dev.dxgi_gpu_thread_priority.cast_unsigned()),
         12 => {
             let Some(latency) = arg_u32_at(args, 0) else {
                 return com_ok(HRESULT_E_INVALIDARG);
@@ -207,27 +344,15 @@ pub fn invoke_dxgi_device(
             if latency > 16 {
                 return com_ok(HRESULT_DXGI_ERROR_INVALID_CALL);
             }
-            dxgi_dev.max_frame_latency = if latency == 0 {
+            dev.dxgi_max_frame_latency = if latency == 0 {
                 DEFAULT_MAX_FRAME_LATENCY
             } else {
                 latency
             };
             com_ok(HRESULT_S_OK)
         }
-        13 => {
-            let Some(&out_ptr) = args.first() else {
-                return com_ok(HRESULT_E_INVALIDARG);
-            };
-            if out_ptr == 0 {
-                return com_ok(HRESULT_E_POINTER);
-            }
-            // SAFETY: Caller passed a non-null writable `UINT *` for `GetMaximumFrameLatency`.
-            if unsafe { write_u32(out_ptr, dxgi_dev.max_frame_latency) }.is_err() {
-                return com_ok(HRESULT_E_POINTER);
-            }
-            com_ok(HRESULT_S_OK)
-        }
-        _ => log_trap_slot(services, "IDXGIDevice", slot, args),
+        13 => write_u32_out(args, dev.dxgi_max_frame_latency),
+        _ => com_ok(HRESULT_E_INVALIDARG),
     }
 }
 
@@ -238,168 +363,67 @@ pub fn invoke_dxgi_adapter(
     slot: u16,
     args: &[u64],
 ) -> ComCallOutcome {
-    let Some(adapter) = tables.dxgi_adapters.get_mut(&handle) else {
+    let Some(device_handle) = tables.dxgi_adapters.get(&handle).map(|a| a.device_handle) else {
         return com_err(&D3D12XError::UnknownHandle { handle });
     };
-    if let Some(outcome) = handle_dxgi_object_slot(
-        services,
-        &mut adapter.meta,
-        ComInterfaceId::DxgiAdapter,
-        handle,
-        DXGI_ADAPTER_IIDS,
-        slot,
-        args,
-    ) {
+    if slot == 6 {
+        return handle_adapter_get_parent(tables, device_handle, args);
+    }
+    if slot == 7 {
+        return handle_enum_outputs(tables, device_handle, args);
+    }
+    if let Some(err_outcome) = check_live_device_or_removed(tables, device_handle, slot, args) {
+        return err_outcome;
+    }
+    if let Some(adapter) = tables.dxgi_adapters.get_mut(&handle)
+        && let Some(outcome) = handle_dxgi_object_slot(
+            services,
+            &mut adapter.meta,
+            ComInterfaceId::DxgiAdapter,
+            handle,
+            DXGI_ADAPTER_IIDS,
+            slot,
+            args,
+        )
+    {
         return outcome;
     }
-    let device_handle = adapter.device_handle;
+    let Some(dev) = tables.devices.get(&device_handle) else {
+        return com_err(&D3D12XError::DeviceRemoved);
+    };
     match slot {
-        7 => {
-            let Some(output_idx) = arg_u32_at(args, 0) else {
-                return com_ok(HRESULT_E_INVALIDARG);
-            };
-            let Some(&out_ptr) = args.get(1) else {
-                return com_ok(HRESULT_E_POINTER);
-            };
-            if out_ptr == 0 {
-                return com_ok(HRESULT_E_POINTER);
-            }
-            // SAFETY: Caller passed a non-null writable `IDXGIOutput **` out-pointer.
-            if unsafe { write_u64(out_ptr, 0) }.is_err() {
-                return com_ok(HRESULT_E_POINTER);
-            }
-            if output_idx != 0 {
-                return com_ok(HRESULT_DXGI_ERROR_NOT_FOUND);
-            }
-            let output_handle = match tables.alloc_handle() {
-                Ok(h) => h,
-                Err(err) => return com_err(&err),
-            };
-            let state = DxgiOutputState {
-                meta: ObjectMeta::default(),
-                device_handle,
-            };
-            if let Err(err) = insert_unique(&mut tables.dxgi_outputs, output_handle, state) {
-                return com_err(&err);
-            }
-            com_created(ComInterfaceId::DxgiOutput, output_handle, 1)
-        }
-        8 => write_desc(args, build_adapter_desc(tables.devices.get(&device_handle))),
-        10 => write_desc(
-            args,
-            build_adapter_desc1(tables.devices.get(&device_handle)),
-        ),
+        8 => write_desc(args, build_adapter_desc(dev)),
+        10 => write_desc(args, build_adapter_desc1(dev)),
         _ => log_trap_slot(services, "IDXGIAdapter", slot, args),
     }
 }
 
-pub fn invoke_dxgi_output(
-    services: &D3D12XServices,
+fn handle_enum_outputs(
     tables: &mut ObjectTables,
-    handle: u64,
-    slot: u16,
+    device_handle: u64,
     args: &[u64],
 ) -> ComCallOutcome {
-    let Some(output) = tables.dxgi_outputs.get_mut(&handle) else {
-        return com_err(&D3D12XError::UnknownHandle { handle });
-    };
-    if let Some(outcome) = handle_dxgi_object_slot(
-        services,
-        &mut output.meta,
-        ComInterfaceId::DxgiOutput,
-        handle,
-        DXGI_OUTPUT_IIDS,
-        slot,
-        args,
-    ) {
-        return outcome;
-    }
-    let device_handle = output.device_handle;
-    match slot {
-        6 => handle_get_adapter_parent(tables, device_handle, args),
-        7 => write_desc(args, build_output_desc(tables.devices.get(&device_handle))),
-        8 => handle_get_display_mode_list(tables.devices.get(&device_handle), args, false),
-        10 => com_ok(HRESULT_S_OK),
-        19 | 21 => handle_get_display_mode_list(tables.devices.get(&device_handle), args, true),
-        _ => log_trap_slot(services, "IDXGIOutput", slot, args),
-    }
-}
-
-fn write_desc<T: Copy>(args: &[u64], desc: T) -> ComCallOutcome {
-    let Some(&out_ptr) = args.first() else {
+    let Some(output_idx) = arg_u32_at(args, 0) else {
         return com_ok(HRESULT_E_INVALIDARG);
+    };
+    let Some(&out_ptr) = args.get(1) else {
+        return com_ok(HRESULT_E_POINTER);
     };
     if out_ptr == 0 {
         return com_ok(HRESULT_E_POINTER);
     }
-    // SAFETY: Caller passed a non-null writable descriptor struct pointer for `GetDesc`/`GetDesc1`.
-    if unsafe { write_unaligned(out_ptr, desc) }.is_err() {
+    // SAFETY: Caller passed a non-null writable `IDXGIOutput **` out-pointer.
+    if unsafe { write_u64(out_ptr, 0) }.is_err() {
         return com_ok(HRESULT_E_POINTER);
     }
-    com_ok(HRESULT_S_OK)
-}
-
-fn handle_get_display_mode_list(
-    dev: Option<&crate::state::DeviceState>,
-    args: &[u64],
-    extended: bool,
-) -> ComCallOutcome {
-    let Some(enum_format) = arg_u32_at(args, 0) else {
-        return com_ok(HRESULT_DXGI_ERROR_INVALID_CALL);
-    };
-    let Some(&num_modes_ptr) = args.get(2) else {
-        return com_ok(HRESULT_DXGI_ERROR_INVALID_CALL);
-    };
-    if num_modes_ptr == 0 {
-        return com_ok(HRESULT_DXGI_ERROR_INVALID_CALL);
+    if !tables.devices.contains_key(&device_handle) {
+        return com_err(&D3D12XError::DeviceRemoved);
     }
-    let desc_ptr = args.get(3).copied().unwrap_or(0);
-    let modes = display_modes_for_device(dev, enum_format);
-    let Ok(total_modes) = u32::try_from(modes.len()) else {
-        return com_ok(HRESULT_E_INVALIDARG);
-    };
-    if desc_ptr == 0 {
-        // SAFETY: Caller passed a non-null writable `UINT *` for `pNumModes`.
-        if unsafe { write_u32(num_modes_ptr, total_modes) }.is_err() {
-            return com_ok(HRESULT_E_POINTER);
-        }
-        return com_ok(HRESULT_S_OK);
+    if output_idx != 0 {
+        return com_ok(HRESULT_DXGI_ERROR_NOT_FOUND);
     }
-    // SAFETY: Caller passed a non-null readable/writable `UINT *` for `pNumModes`.
-    let Ok(caller_cap) = (unsafe { read_u32(num_modes_ptr) }) else {
-        return com_ok(HRESULT_E_POINTER);
-    };
-    let write_count = usize::try_from(caller_cap.min(total_modes)).unwrap_or(0);
-    let stride = if extended {
-        size_of::<DxgiModeDescX>()
-    } else {
-        size_of::<DxgiModeDesc>()
-    };
-    for (idx, mode) in modes.iter().take(write_count).enumerate() {
-        let Some(offset) = idx.checked_mul(stride).and_then(|v| u64::try_from(v).ok()) else {
-            return com_ok(HRESULT_E_INVALIDARG);
-        };
-        let Some(entry_ptr) = desc_ptr.checked_add(offset) else {
-            return com_ok(HRESULT_E_POINTER);
-        };
-        let write_res = if extended {
-            // SAFETY: Caller allocated at least `caller_cap` `DxgiModeDescX` entries at `desc_ptr`.
-            unsafe { write_unaligned(entry_ptr, *mode) }
-        } else {
-            // SAFETY: Caller allocated at least `caller_cap` `DxgiModeDesc` entries at `desc_ptr`.
-            unsafe { write_unaligned(entry_ptr, mode.to_base_desc()) }
-        };
-        if write_res.is_err() {
-            return com_ok(HRESULT_E_POINTER);
-        }
+    match output::get_or_create_dxgi_output(tables, device_handle) {
+        Ok(output_handle) => com_created(ComInterfaceId::DxgiOutput, output_handle, 1),
+        Err(err) => com_err(&err),
     }
-    let written = u32::try_from(write_count).unwrap_or(0);
-    // SAFETY: `num_modes_ptr` was validated above as a readable/writable `UINT *`.
-    if unsafe { write_u32(num_modes_ptr, written) }.is_err() {
-        return com_ok(HRESULT_E_POINTER);
-    }
-    if caller_cap < total_modes {
-        return com_ok(HRESULT_DXGI_ERROR_MORE_DATA);
-    }
-    com_ok(HRESULT_S_OK)
 }
