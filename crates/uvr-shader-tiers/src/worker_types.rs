@@ -7,13 +7,13 @@ use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::thread;
 
 use uvr_actor::{ReplySender, WeakActorHandle};
-use uvr_gfx_core::{
-    CompiledShaderStage, ContentDigest, DrawVariantKey, PipelineHandle, PipelineLayoutHandle,
-    PipelineLibraryHandle, PipelineStateDescriptor,
-};
+use uvr_gfx_core::{ContentDigest, PipelineHandle};
+use uvr_shader_core::LoweringProfile;
 
 use crate::cache_types::PipelineCacheKind;
+use crate::cost_model::{IrCharacteristics, Tier2Candidate, Tier2Key};
 use crate::disk_cache::Tier2Strategy;
+use crate::tier2_build::Tier2BuildTemplate;
 
 const LOWEST_LINUX_NICE: i32 = 19;
 
@@ -265,27 +265,28 @@ impl Drop for PsoWarmPermit {
 }
 
 pub struct Tier2Job {
-    pub key: ContentDigest,
-    pub layout: PipelineLayoutHandle,
-    pub gpl_libraries: Option<[PipelineLibraryHandle; 4]>,
-    pub desc: PipelineStateDescriptor,
-    pub variant: DrawVariantKey,
-    pub compiled_stages: Vec<CompiledShaderStage>,
-    pub touch_count: u64,
+    pub key: Tier2Key,
+    pub template: Box<Tier2BuildTemplate>,
+    pub candidate: Tier2Candidate,
+    pub secondary_rank: u64,
+    pub tertiary_rank: u64,
 }
 
 pub struct CompletedTier2 {
-    pub key: ContentDigest,
+    pub key: Tier2Key,
     pub handle: PipelineHandle,
     pub build_us: u64,
+    pub compile_nanos: u64,
     pub strategy: Tier2Strategy,
+    pub profile: LoweringProfile,
+    pub ir_chars: IrCharacteristics,
 }
 
 #[derive(Default)]
 pub struct WorkerDrain {
     pub completed: Vec<CompletedTier2>,
-    pub failed: Vec<ContentDigest>,
-    pub cancelled: Vec<ContentDigest>,
+    pub failed: Vec<Tier2Key>,
+    pub cancelled: Vec<Tier2Key>,
 }
 
 impl WorkerDrain {
@@ -295,7 +296,7 @@ impl WorkerDrain {
     }
 }
 
-pub type CompileWorkResult = Option<Result<CompletedTier2, ContentDigest>>;
+pub type CompileWorkResult = Option<Result<CompletedTier2, Tier2Key>>;
 pub type CompileWorkFn = Box<dyn FnOnce() -> CompileWorkResult + Send + 'static>;
 
 pub struct CompileJob {
@@ -303,15 +304,15 @@ pub struct CompileJob {
     pub priority: CompilePriority,
     pub secondary_rank: u64,
     pub tertiary_rank: u64,
-    pub tier2_key: Option<ContentDigest>,
+    pub tier2_key: Option<Tier2Key>,
     pub counts_as_prewarm_pipeline: bool,
     pub(crate) pso_warm_permit: Option<PsoWarmPermit>,
     pub work: CompileWorkFn,
 }
 
 pub(crate) enum JobOutcome {
-    Tier2Built(CompletedTier2),
-    Tier2Failed(ContentDigest),
+    Tier2Built(Box<CompletedTier2>),
+    Tier2Failed(Tier2Key),
     TaskDone,
     Panicked,
 }
@@ -333,7 +334,7 @@ pub(crate) enum CoordMessage {
     JobFinished {
         worker_idx: usize,
         key: CompileKey,
-        tier2_key: Option<ContentDigest>,
+        tier2_key: Option<Tier2Key>,
         outcome: JobOutcome,
     },
     Shutdown {

@@ -60,6 +60,7 @@ fn finalize_built_pipeline(
                     handle: built_handle,
                     tier: pipeline.tier,
                     driver_cache_hit: pipeline.driver_cache_hit,
+                    compile_nanos: pipeline.compile_nanos,
                     tier2_template: pipeline.tier2_template,
                     metadata: pipeline.metadata,
                     observed,
@@ -148,8 +149,11 @@ impl Tier1PipelineResolver {
             .worker
             .set_regime_and_drain(regime)
             .map_err(|err| map_actor_ask_error("compile worker pool", err))?;
+        let device_timings = self.device.drain_pipeline_timestamps()?;
         let has_retiring = self.cache.has_retiring_pipelines();
-        if !has_retiring && drain.is_empty() {
+        let has_timings =
+            !device_timings.is_empty() || self.cache.has_pending_timings_or_evaluations();
+        if !has_retiring && drain.is_empty() && !has_timings {
             return Ok(FrameOptimizationReport {
                 headroom_available,
                 queued_tier2_jobs: self.cache.stats().tier2_pending,
@@ -164,8 +168,15 @@ impl Tier1PipelineResolver {
         };
         let outcome = self
             .cache
-            .finish_frame_boundary(completed_tickets, drain, latest_gpu_ticket)
+            .finish_frame_boundary(completed_tickets, drain, device_timings, latest_gpu_ticket)
             .map_err(|err| map_actor_ask_error("cache", err))?;
+        if !outcome.followup_tier2_jobs.is_empty() {
+            let env = self.tier2_build_env();
+            for job in outcome.followup_tier2_jobs {
+                self.worker
+                    .enqueue_optional_tier2(&env, Some(Box::new(job)));
+            }
+        }
         let retired = destroy_pipeline_handles(&outcome.ready_retired, self.device.as_ref());
         let discarded = destroy_pipeline_handles(&outcome.discarded, self.device.as_ref());
         Ok(FrameOptimizationReport {
@@ -256,8 +267,10 @@ impl Tier1PipelineResolver {
         {
             self.record_observation_and_schedule(kind, pipe_key, obs);
         }
-        self.worker
-            .enqueue_optional_tier2(outcome.tier2_job, &self.cache);
+        if outcome.tier2_job.is_some() {
+            let env = self.tier2_build_env();
+            self.worker.enqueue_optional_tier2(&env, outcome.tier2_job);
+        }
         Ok(Some(outcome.result))
     }
 
@@ -294,7 +307,12 @@ impl Tier1PipelineResolver {
             },
             build_result,
             observed,
-            |job| self.worker.enqueue_optional_tier2(job, &self.cache),
+            |job| {
+                if job.is_some() {
+                    let env = self.tier2_build_env();
+                    self.worker.enqueue_optional_tier2(&env, job);
+                }
+            },
         )?;
         match finalized {
             FinalizedPipeline::Inserted(resolved) | FinalizedPipeline::Existing(resolved) => {
@@ -354,7 +372,7 @@ impl Tier1PipelineResolver {
 
         let task = AsyncGraphicsCompileTask {
             ctx: self.prewarm_context(),
-            tier2_submitter: self.worker.tier2_submitter(),
+            tier2_submitter: self.worker.tier2_submitter(self.tier2_build_env()),
             pipe_key,
             desc: Arc::clone(desc),
             variant: variant.clone(),
@@ -452,7 +470,7 @@ fn execute_async_graphics_compile(task: AsyncGraphicsCompileTask) {
         },
         build_result,
         observed,
-        |job| tier2_submitter.enqueue_optional_tier2(job, &ctx.cache),
+        |job| tier2_submitter.enqueue_optional_tier2(job),
     );
     let elapsed_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
     match finalized {

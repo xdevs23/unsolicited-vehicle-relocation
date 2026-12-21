@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use uvr_actor::{Actor, ConsistentCell, Flow, ReplySender};
 use uvr_gfx_core::{
     ContentDigest, GfxError, PipelineCacheStats, PipelineHandle, PipelineLayoutHandle,
-    PipelineLibraryHandle, SubmissionTicket,
+    PipelineLibraryHandle, PipelineTimestampSample, SubmissionTicket,
 };
 
 use crate::cache::{
@@ -17,6 +17,7 @@ use crate::cache::{
 };
 use crate::cache_types::ObservedPipelineInput;
 use crate::compile::{CompiledStageEntry, LiftedStageEntry};
+use crate::cost_model::Tier2Key;
 use crate::disk_cache::WinnerRecord;
 use crate::gpl_link::{GplFastLinkProbe, can_fast_link_cached_gpl_in_cache};
 use crate::observed_cache::ObservedPipelineMap;
@@ -81,11 +82,13 @@ pub(crate) enum PipelineCacheMsg {
     PruneObservedPipeline(PipelineCacheKind, ContentDigest),
     SnapshotObserved(ReplySender<ObservedPipelineMap>),
     RecordPipelineFailure(PipelineCacheKind, ContentDigest, GfxError, ReplySender<()>),
-    MarkTier2EnqueueFailed(ContentDigest, ReplySender<()>),
+    MarkTier2EnqueueFailed(Tier2Key, ReplySender<()>),
+    RecordPipelineTimings(Vec<PipelineTimestampSample>),
     RetiringTickets(ReplySender<HashSet<SubmissionTicket>>),
     FinishFrameBoundary {
         completed_tickets: HashSet<SubmissionTicket>,
         drain: WorkerDrain,
+        device_timings: Vec<PipelineTimestampSample>,
         latest_gpu_ticket: Option<SubmissionTicket>,
         reply: ReplySender<FrameBoundaryOutcome>,
     },
@@ -108,14 +111,19 @@ pub(crate) struct CacheActor {
     pub(crate) stats: ConsistentCell<PipelineCacheStats>,
     pub(crate) winners: ConsistentCell<BTreeMap<ContentDigest, WinnerRecord>>,
     pub(crate) pending_stages: BTreeMap<ContentDigest, Arc<StageArtifact>>,
+    pub(crate) pending_timings: Vec<PipelineTimestampSample>,
     pub(crate) has_pending_stages: Arc<AtomicBool>,
     pub(crate) has_retiring_pipelines: Arc<AtomicBool>,
+    pub(crate) has_pending_timings: Arc<AtomicBool>,
+    pub(crate) has_active_evaluations: Arc<AtomicBool>,
 }
 
 impl CacheActor {
     fn publish_retiring_flag(&self) {
         self.has_retiring_pipelines
             .store(!self.cache.retiring_pipelines.is_empty(), Ordering::Release);
+        self.has_active_evaluations
+            .store(self.cache.has_active_tier2_evaluations(), Ordering::Release);
     }
     fn publish_stats(&self) {
         let current = self.cache.stats;
@@ -243,6 +251,12 @@ impl CacheActor {
                 self.publish_stats();
                 reply.send(());
             }
+            PipelineCacheMsg::RecordPipelineTimings(mut samples) => {
+                if !samples.is_empty() {
+                    self.pending_timings.append(&mut samples);
+                    self.has_pending_timings.store(true, Ordering::Release);
+                }
+            }
             PipelineCacheMsg::RetiringTickets(reply) => {
                 let tickets = self
                     .cache
@@ -255,28 +269,36 @@ impl CacheActor {
             PipelineCacheMsg::FinishFrameBoundary {
                 completed_tickets,
                 drain,
+                mut device_timings,
                 latest_gpu_ticket,
                 reply,
             } => {
                 let ready_retired = self.cache.drain_completed_retirements(&completed_tickets);
-                let (completed_swaps, discarded) =
+                let mut all_timings = mem::take(&mut self.pending_timings);
+                self.has_pending_timings.store(false, Ordering::Release);
+                all_timings.append(&mut device_timings);
+                let timing_outcome = self
+                    .cache
+                    .ingest_pipeline_timings(&all_timings, latest_gpu_ticket);
+                let (drain_swaps, discarded, drain_winners) =
                     self.cache.apply_worker_drain(drain, latest_gpu_ticket);
-                if completed_swaps > 0 {
+                if drain_winners || timing_outcome.winners_updated {
                     self.publish_winners();
                 }
                 self.publish_retiring_flag();
                 self.publish_stats();
                 reply.send(FrameBoundaryOutcome {
                     ready_retired,
-                    completed_swaps,
+                    completed_swaps: drain_swaps.saturating_add(timing_outcome.rollback_swaps),
                     discarded,
                     queued_tier2_jobs: self.cache.stats.tier2_pending,
+                    followup_tier2_jobs: timing_outcome.followup_jobs,
                 });
             }
             PipelineCacheMsg::ApplyWorkerDrain(drain, retire_after, reply) => {
-                let (completed_swaps, discarded) =
+                let (_, discarded, winners_updated) =
                     self.cache.apply_worker_drain(drain, retire_after);
-                if completed_swaps > 0 {
+                if winners_updated {
                     self.publish_winners();
                 }
                 self.publish_retiring_flag();

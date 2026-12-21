@@ -235,6 +235,70 @@ pub fn link_gpl_graphics(
     })
 }
 
+use crate::stage_slots::CompiledStageList;
+use crate::tier2_build::{Tier2BuildTemplate, build_graphics_tier2_template};
+
+pub(crate) struct FinishGplArgs<'a> {
+    pub(crate) desc: &'a PipelineStateDescriptor,
+    pub(crate) variant: &'a DrawVariantKey,
+    pub(crate) stages: &'a [StageBytecodeRef<'a>],
+    pub(crate) compiled_entries: CompiledStageList,
+    pub(crate) layout_digest: ContentDigest,
+    pub(crate) layout_handle: PipelineLayoutHandle,
+    pub(crate) capture_tier2_template: bool,
+}
+
+pub(crate) fn finish_gpl_graphics_pipeline(
+    device: &dyn GraphicsDevice,
+    cache: &CacheStore,
+    args: FinishGplArgs<'_>,
+) -> Result<(PipelineHandle, bool, Option<Box<Tier2BuildTemplate>>), GfxError> {
+    let (vs_digest, vs_stage) = args
+        .compiled_entries
+        .iter()
+        .find(|(st, _, _)| *st == ShaderStage::Vertex)
+        .map(|(_, emitted_key, entry)| (*emitted_key, &entry.stage))
+        .ok_or(GfxError::PipelineFailed {
+            reason: uvr_gfx_core::PipelineErrorKind::MissingRequiredStage {
+                stage: ShaderStage::Vertex,
+            },
+        })?;
+    let fs = args
+        .compiled_entries
+        .iter()
+        .find(|(st, _, _)| *st == ShaderStage::Fragment)
+        .map(|(_, emitted_key, entry)| (*emitted_key, &entry.stage));
+    let linked = link_gpl_graphics(
+        device,
+        cache,
+        &GplLinkRequest {
+            desc: args.desc,
+            variant: args.variant,
+            vs_digest,
+            vs_stage,
+            fs,
+            layout_digest: args.layout_digest,
+            layout_handle: args.layout_handle,
+        },
+    )?;
+    let tier2_template = args.capture_tier2_template.then(|| {
+        let tier1_stages = args
+            .compiled_entries
+            .into_iter()
+            .map(|(_, _, e)| e.stage)
+            .collect();
+        build_graphics_tier2_template(
+            args.layout_handle,
+            Some(linked.libraries),
+            args.desc,
+            args.variant,
+            args.stages,
+            tier1_stages,
+        )
+    });
+    Ok((linked.handle, linked.driver_cache_hit, tier2_template))
+}
+
 pub(crate) struct GplFastLinkProbe {
     pub(crate) desc: Arc<PipelineStateDescriptor>,
     pub(crate) variant: DrawVariantKey,

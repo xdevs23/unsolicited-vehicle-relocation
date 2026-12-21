@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 
 use std::path::Path;
+use std::time::Instant;
 
 use uvr_gfx_core::{
     CompiledShaderStage, ContentDigest, DrawVariantKey, GfxError, GpuFeatureFlags, GraphicsDevice,
@@ -10,22 +11,24 @@ use uvr_gfx_core::{
 };
 use uvr_shader_core::{IrModule, LoweringTarget, ShaderStageTools, VertexInputSemantic};
 
-use crate::cache::{PipelineMetadata, Tier2BuildTemplate};
+use crate::cache::PipelineMetadata;
 use crate::cache_actor::{CacheStore, map_actor_ask_error};
 use crate::compile::{
     CompiledStageEntry, LiftedStageEntry, build_pipeline_layout_desc, emit_stage, lift_stage,
     validate_graphics_stages,
 };
-use crate::gpl_link::{GplLinkRequest, link_gpl_graphics};
+use crate::gpl_link::{FinishGplArgs, finish_gpl_graphics_pipeline};
 use crate::inline_samplers::assign_pipeline_inline_samplers;
 use crate::keys::{emitted_stage_cache_key, layout_cache_key, stage_cache_key};
 use crate::stage_cache::{
-    PersistedCompiledVariant, StageArtifact, StageArtifactKey, load_stage_artifact,
-    stage_artifact_path, stage_compiler_fingerprint,
+    StageArtifactKey, StageRecordContext, load_stage_artifact, record_stage_artifact_if_needed,
+    stage_compiler_fingerprint,
 };
 use crate::stage_slots::{
-    CompiledStageList, apply_vertex_input_semantics, layout_uses_buffer_stride_table,
-    layout_uses_global_va_table, layout_uses_sampler_heap, stage_slot_counts,
+    CompiledStageList, apply_vertex_input_semantics, build_pipeline_metadata,
+};
+use crate::tier2_build::{
+    Tier2BuildTemplate, build_compute_tier2_template, build_graphics_tier2_template,
 };
 
 struct EmitStageRequest<'a> {
@@ -38,10 +41,15 @@ struct EmitStageRequest<'a> {
     disk_already_loaded: bool,
 }
 
+fn elapsed_nanos(started: Instant) -> u64 {
+    u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX)
+}
+
 pub struct BuiltPipeline {
     pub handle: PipelineHandle,
     pub tier: PipelineTier,
     pub driver_cache_hit: bool,
+    pub compile_nanos: u64,
     pub tier2_template: Option<Box<Tier2BuildTemplate>>,
     pub metadata: PipelineMetadata,
 }
@@ -119,36 +127,20 @@ impl PipelineBuilder<'_> {
         entry: &CompiledStageEntry,
         only_if_missing_on_disk: bool,
     ) {
-        let (true, Some(cache_dir)) = (self.persist_stage_artifacts, self.cache_dir) else {
-            return;
-        };
-        let compiler_fingerprint = stage_compiler_fingerprint();
-        let key = StageArtifactKey {
-            stage_digest: stage_ref.digest,
+        let ctx = StageRecordContext {
+            cache: self.cache,
+            cache_dir: self.cache_dir,
+            identity: &self.device.capabilities().pipeline_cache_id,
             target_fingerprint: self.target_fingerprint,
-            compiler_fingerprint,
+            persist_stage_artifacts: self.persist_stage_artifacts,
         };
-        if only_if_missing_on_disk
-            && stage_artifact_path(
-                cache_dir,
-                &self.device.capabilities().pipeline_cache_id,
-                key,
-            )
-            .exists()
-        {
-            return;
-        }
-        self.cache.record_stage_artifact(StageArtifact {
-            stage: stage_ref.stage,
-            stage_digest: stage_ref.digest,
-            target_fingerprint: self.target_fingerprint,
-            compiler_fingerprint,
-            raw_bytecode: stage_ref.bytes.to_vec(),
-            compiled_variants: vec![PersistedCompiledVariant {
-                emitted_key,
-                entry: entry.clone(),
-            }],
-        });
+        record_stage_artifact_if_needed(
+            &ctx,
+            stage_ref,
+            emitted_key,
+            entry,
+            only_if_missing_on_disk,
+        );
     }
 
     fn try_cached_stages_without_lift(
@@ -304,7 +296,7 @@ impl PipelineBuilder<'_> {
             .zip(lifted_vertex_inputs)
             .zip(disk_loaded)
         {
-            let (emitted_key, entry) = self.get_or_emit_stage(EmitStageRequest {
+            let req = EmitStageRequest {
                 stage_ref,
                 root_layout,
                 inline_remap: remap,
@@ -312,7 +304,8 @@ impl PipelineBuilder<'_> {
                 vertex_inputs,
                 dual_src_blend,
                 disk_already_loaded: already_loaded,
-            })?;
+            };
+            let (emitted_key, entry) = self.get_or_emit_stage(req)?;
             compiled_entries.push((stage_ref.stage, emitted_key, entry));
         }
         Ok((compiled_entries, assigned_inline.bindings))
@@ -334,6 +327,7 @@ impl PipelineBuilder<'_> {
         variant: &DrawVariantKey,
         stages: &[StageBytecodeRef<'_>],
     ) -> Result<BuiltPipeline, GfxError> {
+        let started = Instant::now();
         let only_vs_fs =
             validate_graphics_stages(desc, stages, self.device.capabilities().features)?;
         let (compiled_entries, inline_samplers) = self.compile_pipeline_stages(
@@ -341,76 +335,44 @@ impl PipelineBuilder<'_> {
             desc.root_argument_layout.as_ref(),
             desc.blend.uses_dual_src_blend(),
         )?;
-
         let entry_refs: Vec<&CompiledStageEntry> =
             compiled_entries.iter().map(|(_, _, e)| e).collect();
         let layout_desc = build_pipeline_layout_desc(&entry_refs, self.supports_mesh_shaders())?;
-        let uses_sampler_heap = layout_uses_sampler_heap(&layout_desc);
-        let uses_global_va_table = layout_uses_global_va_table(&layout_desc);
-        let uses_buffer_stride_table = layout_uses_buffer_stride_table(&layout_desc);
-        let slots = stage_slot_counts(&entry_refs, desc.root_argument_layout.as_ref());
         let (layout_digest, layout_handle) = self.get_or_create_layout(&layout_desc)?;
         let (resolved_desc, resolved_variant) =
             apply_vertex_input_semantics(desc, variant, &compiled_entries);
         let effective_desc = resolved_desc.as_ref().unwrap_or(desc);
         let effective_variant = resolved_variant.as_ref().unwrap_or(variant);
-        let metadata = PipelineMetadata {
-            descriptor_slot_count: slots.descriptor_slot_count,
-            sampler_slot_count: slots.sampler_slot_count,
-            table_slot_limits: slots.table_slot_limits,
-            sampler_table_slot_limits: slots.sampler_table_slot_limits,
+        let metadata = build_pipeline_metadata(
+            &layout_desc,
+            &entry_refs,
+            desc.root_argument_layout.as_ref(),
             inline_samplers,
-            uses_sampler_heap,
-            uses_global_va_table,
-            uses_buffer_stride_table,
-            compute_workgroup_size: None,
-        };
-
+            None,
+        );
         if self.gpl_active && only_vs_fs {
-            let (vs_digest, vs_stage) = compiled_entries
-                .iter()
-                .find(|(st, _, _)| *st == ShaderStage::Vertex)
-                .map(|(_, emitted_key, entry)| (*emitted_key, &entry.stage))
-                .ok_or(GfxError::PipelineFailed {
-                    reason: PipelineErrorKind::MissingRequiredStage {
-                        stage: ShaderStage::Vertex,
-                    },
-                })?;
-            let fs = compiled_entries
-                .iter()
-                .find(|(st, _, _)| *st == ShaderStage::Fragment)
-                .map(|(_, emitted_key, entry)| (*emitted_key, &entry.stage));
-            let req = GplLinkRequest {
-                desc: effective_desc,
-                variant: effective_variant,
-                vs_digest,
-                vs_stage,
-                fs,
-                layout_digest,
-                layout_handle,
-            };
-            let linked = link_gpl_graphics(self.device, self.cache, &req)?;
-            let tier2_template = self.capture_tier2_template.then(|| {
-                Box::new(Tier2BuildTemplate {
-                    layout: layout_handle,
-                    gpl_libraries: Some(linked.libraries),
-                    desc: effective_desc.clone(),
-                    variant: effective_variant.clone(),
-                    compiled_stages: compiled_entries
-                        .into_iter()
-                        .map(|(_, _, entry)| entry.stage)
-                        .collect(),
-                })
-            });
+            let (handle, driver_cache_hit, tier2_template) = finish_gpl_graphics_pipeline(
+                self.device,
+                self.cache,
+                FinishGplArgs {
+                    desc: effective_desc,
+                    variant: effective_variant,
+                    stages,
+                    compiled_entries,
+                    layout_digest,
+                    layout_handle,
+                    capture_tier2_template: self.capture_tier2_template,
+                },
+            )?;
             return Ok(BuiltPipeline {
-                handle: linked.handle,
+                handle,
                 tier: PipelineTier::Tier1FastLinked,
-                driver_cache_hit: linked.driver_cache_hit,
+                driver_cache_hit,
+                compile_nanos: elapsed_nanos(started),
                 tier2_template,
                 metadata,
             });
         }
-
         let compiled_stages: Vec<CompiledShaderStage> = compiled_entries
             .into_iter()
             .map(|(_, _, entry)| entry.stage)
@@ -421,11 +383,22 @@ impl PipelineBuilder<'_> {
             &compiled_stages,
             layout_handle,
         )?;
+        let tier2_template = self.capture_tier2_template.then(|| {
+            build_graphics_tier2_template(
+                layout_handle,
+                None,
+                effective_desc,
+                effective_variant,
+                stages,
+                compiled_stages,
+            )
+        });
         Ok(BuiltPipeline {
             handle: created.handle,
             tier: PipelineTier::Tier1Monolithic,
             driver_cache_hit: created.driver_cache_hit,
-            tier2_template: None,
+            compile_nanos: elapsed_nanos(started),
+            tier2_template,
             metadata,
         })
     }
@@ -435,6 +408,7 @@ impl PipelineBuilder<'_> {
         desc: &PipelineStateDescriptor,
         stage: StageBytecodeRef<'_>,
     ) -> Result<BuiltPipeline, GfxError> {
+        let started = Instant::now();
         if stage.stage != ShaderStage::Compute {
             return Err(GfxError::PipelineFailed {
                 reason: PipelineErrorKind::StageMismatch {
@@ -463,30 +437,27 @@ impl PipelineBuilder<'_> {
                     },
                 })?;
         let layout_desc = build_pipeline_layout_desc(&[&compiled], self.supports_mesh_shaders())?;
-        let uses_sampler_heap = layout_uses_sampler_heap(&layout_desc);
-        let uses_global_va_table = layout_uses_global_va_table(&layout_desc);
-        let uses_buffer_stride_table = layout_uses_buffer_stride_table(&layout_desc);
-        let slots = stage_slot_counts(&[&compiled], root_layout);
+        let metadata = build_pipeline_metadata(
+            &layout_desc,
+            &[&compiled],
+            root_layout,
+            inline_samplers,
+            Some(compiled.workgroup_size),
+        );
         let (_, layout_handle) = self.get_or_create_layout(&layout_desc)?;
         let created = self
             .device
             .create_compute_pipeline(&compiled.stage, layout_handle)?;
+        let tier2_template = self
+            .capture_tier2_template
+            .then(|| build_compute_tier2_template(layout_handle, desc, stage, compiled.stage));
         Ok(BuiltPipeline {
             handle: created.handle,
             tier: PipelineTier::Tier1Monolithic,
             driver_cache_hit: created.driver_cache_hit,
-            tier2_template: None,
-            metadata: PipelineMetadata {
-                descriptor_slot_count: slots.descriptor_slot_count,
-                sampler_slot_count: slots.sampler_slot_count,
-                table_slot_limits: slots.table_slot_limits,
-                sampler_table_slot_limits: slots.sampler_table_slot_limits,
-                inline_samplers,
-                uses_sampler_heap,
-                uses_global_va_table,
-                uses_buffer_stride_table,
-                compute_workgroup_size: Some(compiled.workgroup_size),
-            },
+            compile_nanos: elapsed_nanos(started),
+            tier2_template,
+            metadata,
         })
     }
 }

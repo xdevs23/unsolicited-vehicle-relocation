@@ -5,9 +5,10 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use uvr_actor::{Actor, ActorHandle, Flow, Intake, SpawnError, WeakActorHandle, spawn_with_weak};
-use uvr_gfx_core::{ContentDigest, GfxError, GraphicsDevice, PipelineHandle, PipelineLinkMode};
+use uvr_gfx_core::GraphicsDevice;
 
-use crate::disk_cache::Tier2Strategy;
+use crate::cost_model::Tier2Key;
+use crate::tier2_build::{Tier2BuildEnv, build_tier2_pipeline};
 use crate::worker::{CoordMessage, JobOutcome, WorkerBuildMsg};
 use crate::worker_types::{
     CompileJob, CompileKey, CompletedTier2, Tier2Job, lower_current_thread_priority,
@@ -17,7 +18,7 @@ struct JobCompletionGuard {
     weak_coord: WeakActorHandle<CoordMessage>,
     worker_idx: usize,
     key: CompileKey,
-    tier2_key: Option<ContentDigest>,
+    tier2_key: Option<Tier2Key>,
     disarmed: bool,
 }
 
@@ -40,50 +41,30 @@ impl Drop for JobCompletionGuard {
     }
 }
 
-fn build_tier2_pipeline(
-    device: &dyn GraphicsDevice,
-    job: &Tier2Job,
-) -> Result<(PipelineHandle, Tier2Strategy), GfxError> {
-    if let Some(libs) = job.gpl_libraries {
-        match device.link_graphics_pipeline(&libs, job.layout, PipelineLinkMode::LinkTimeOptimized)
-        {
-            Ok(created) => return Ok((created.handle, Tier2Strategy::LinkTimeOptimized)),
-            Err(err) => {
-                eprintln!(
-                    "uvr-shader-tiers: LTO link failed for {}, trying monolithic fallback: {err}",
-                    job.key
-                );
-            }
-        }
-    }
-    let created = device.create_monolithic_graphics_pipeline(
-        &job.desc,
-        &job.variant,
-        &job.compiled_stages,
-        job.layout,
-    )?;
-    Ok((created.handle, Tier2Strategy::Monolithic))
-}
-
 pub(crate) fn run_tier2_work(
-    device: &dyn GraphicsDevice,
+    env: &Tier2BuildEnv,
     job: &Tier2Job,
-) -> Result<CompletedTier2, ContentDigest> {
+) -> Result<CompletedTier2, Tier2Key> {
     let started = Instant::now();
-    match build_tier2_pipeline(device, job) {
-        Ok((handle, strategy)) => {
-            let build_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+    match build_tier2_pipeline(env, job) {
+        Ok(built) => {
+            let elapsed = started.elapsed();
+            let build_us = u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX);
+            let compile_nanos = u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX);
             Ok(CompletedTier2 {
                 key: job.key,
-                handle,
+                handle: built.handle,
                 build_us,
-                strategy,
+                compile_nanos,
+                strategy: built.strategy,
+                profile: built.profile,
+                ir_chars: built.ir_chars,
             })
         }
         Err(err) => {
             eprintln!(
                 "uvr-shader-tiers: tier2 optimization failed for {}: {err}",
-                job.key
+                job.key.digest
             );
             Err(job.key)
         }
@@ -111,7 +92,7 @@ fn run_compile_job(
         disarmed: false,
     };
     let outcome = match panic::catch_unwind(AssertUnwindSafe(work)) {
-        Ok(Some(Ok(completed))) => JobOutcome::Tier2Built(completed),
+        Ok(Some(Ok(completed))) => JobOutcome::Tier2Built(Box::new(completed)),
         Ok(Some(Err(failed_key))) => JobOutcome::Tier2Failed(failed_key),
         Ok(None) => JobOutcome::TaskDone,
         Err(_) => {

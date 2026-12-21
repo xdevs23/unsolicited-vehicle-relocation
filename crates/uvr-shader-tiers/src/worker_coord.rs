@@ -7,8 +7,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use uvr_actor::{Actor, ActorHandle, Flow, ReplySender, WeakActorHandle};
-use uvr_gfx_core::{ContentDigest, GraphicsDevice};
+use uvr_gfx_core::GraphicsDevice;
 
+use crate::cost_model::Tier2Key;
 use crate::worker_types::{
     CompileJob, CompileKey, CompilePriority, CompletedTier2, CoordCounters, CoordMessage,
     HeadroomRegime, JobOutcome, WorkerBuildMsg, WorkerDrain,
@@ -45,10 +46,10 @@ pub(crate) struct CompileCoordinatorActor {
     counters: CoordCounters,
     processed_enqueues: u64,
     ready_swaps: Vec<CompletedTier2>,
-    failed_keys: Vec<ContentDigest>,
+    failed_keys: Vec<Tier2Key>,
     regime: HeadroomRegime,
     flush_waiters: Vec<ReplySender<WorkerDrain>>,
-    cancel_waiters: Vec<(Vec<ContentDigest>, ReplySender<WorkerDrain>)>,
+    cancel_waiters: Vec<(Vec<Tier2Key>, ReplySender<WorkerDrain>)>,
     shutting_down: bool,
     shutdown_waiters: Vec<ReplySender<Vec<CompletedTier2>>>,
 }
@@ -306,8 +307,8 @@ impl CompileCoordinatorActor {
         }
     }
 
-    fn drain_pending_tier2_keys(&mut self) -> Vec<ContentDigest> {
-        let keys: Vec<ContentDigest> = self
+    fn drain_pending_tier2_keys(&mut self) -> Vec<Tier2Key> {
+        let keys: Vec<Tier2Key> = self
             .pending
             .values()
             .filter_map(|job| job.tier2_key)
@@ -421,7 +422,7 @@ impl Actor for CompileCoordinatorActor {
                 }
                 self.idle_workers.push_back(worker_idx);
                 match outcome {
-                    JobOutcome::Tier2Built(completed) => self.ready_swaps.push(completed),
+                    JobOutcome::Tier2Built(completed) => self.ready_swaps.push(*completed),
                     JobOutcome::Tier2Failed(failed_key) => self.failed_keys.push(failed_key),
                     JobOutcome::TaskDone => {}
                     JobOutcome::Panicked => {

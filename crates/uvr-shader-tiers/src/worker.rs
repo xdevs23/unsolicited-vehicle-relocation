@@ -9,7 +9,8 @@ use uvr_actor::{ActorHandle, AskError, Intake, SpawnError, WeakActorHandle, spaw
 use uvr_gfx_core::GraphicsDevice;
 
 use crate::cache_actor::CacheStore;
-use crate::cache_types::{PipelineCacheKind, send_error_to_ask_error};
+use crate::cache_types::send_error_to_ask_error;
+use crate::tier2_build::Tier2BuildEnv;
 use crate::worker_coord::CompileCoordinatorActor;
 use crate::worker_exec::{run_tier2_work, spawn_worker_actors};
 pub use crate::worker_types::{
@@ -21,18 +22,19 @@ pub(crate) use crate::worker_types::{
     lower_current_thread_priority,
 };
 
-fn build_tier2_compile_job(device: Arc<dyn GraphicsDevice>, job: Tier2Job) -> CompileJob {
+fn build_tier2_compile_job(env: Tier2BuildEnv, job: Tier2Job) -> CompileJob {
     let key = job.key;
-    let touch_count = job.touch_count;
+    let secondary_rank = job.secondary_rank;
+    let tertiary_rank = job.tertiary_rank;
     CompileJob {
-        key: CompileKey::Pipeline(PipelineCacheKind::Graphics, key),
+        key: CompileKey::Pipeline(key.kind, key.digest),
         priority: CompilePriority::Tier2Optimize,
-        secondary_rank: touch_count,
-        tertiary_rank: 0,
+        secondary_rank,
+        tertiary_rank,
         tier2_key: Some(key),
         counts_as_prewarm_pipeline: false,
         pso_warm_permit: None,
-        work: Box::new(move || Some(run_tier2_work(device.as_ref(), &job))),
+        work: Box::new(move || Some(run_tier2_work(&env, &job))),
     }
 }
 
@@ -44,10 +46,14 @@ fn enqueue_optional_tier2_with(
     if let Some(job) = job {
         let key = job.key;
         if let Err(err) = enqueue(*job) {
-            eprintln!("uvr-shader-tiers: compile worker unavailable while queueing {key}: {err}");
+            eprintln!(
+                "uvr-shader-tiers: compile worker unavailable while queueing {}: {err}",
+                key.digest
+            );
             if let Err(cache_err) = cache.mark_tier2_enqueue_failed(key) {
                 eprintln!(
-                    "uvr-shader-tiers: failed marking tier2 enqueue failure for {key}: {cache_err}"
+                    "uvr-shader-tiers: failed marking tier2 enqueue failure for {}: {cache_err}",
+                    key.digest
                 );
             }
         }
@@ -62,15 +68,15 @@ fn bump_enqueue_epoch(epoch: &AtomicU64) {
 
 #[derive(Clone)]
 pub(crate) struct Tier2Submitter {
-    device: Arc<dyn GraphicsDevice>,
+    env: Tier2BuildEnv,
     weak_coord: WeakActorHandle<CoordMessage>,
     enqueue_epoch: Arc<AtomicU64>,
 }
 
 impl Tier2Submitter {
-    pub(crate) fn enqueue_optional_tier2(&self, job: Option<Box<Tier2Job>>, cache: &CacheStore) {
-        enqueue_optional_tier2_with(job, cache, |tier2_job| {
-            let compile_job = build_tier2_compile_job(Arc::clone(&self.device), tier2_job);
+    pub(crate) fn enqueue_optional_tier2(&self, job: Option<Box<Tier2Job>>) {
+        enqueue_optional_tier2_with(job, &self.env.cache, |tier2_job| {
+            let compile_job = build_tier2_compile_job(self.env.clone(), tier2_job);
             bump_enqueue_epoch(&self.enqueue_epoch);
             self.weak_coord
                 .tell(CoordMessage::Enqueue(Box::new(compile_job)))
@@ -167,14 +173,16 @@ impl CompileWorkerPool {
         idle != enqueued
     }
 
-    pub(crate) fn enqueue_optional_tier2(&self, job: Option<Box<Tier2Job>>, cache: &CacheStore) {
-        enqueue_optional_tier2_with(job, cache, |tier2_job| self.enqueue_tier2(tier2_job));
+    pub(crate) fn enqueue_optional_tier2(&self, env: &Tier2BuildEnv, job: Option<Box<Tier2Job>>) {
+        enqueue_optional_tier2_with(job, &env.cache, |tier2_job| {
+            self.enqueue_tier2(env.clone(), tier2_job)
+        });
     }
 
     #[must_use]
-    pub(crate) fn tier2_submitter(&self) -> Tier2Submitter {
+    pub(crate) fn tier2_submitter(&self, env: Tier2BuildEnv) -> Tier2Submitter {
         Tier2Submitter {
-            device: Arc::clone(&self.device),
+            env,
             weak_coord: self.coord.downgrade(),
             enqueue_epoch: Arc::clone(&self.counters.enqueue_epoch),
         }
@@ -228,8 +236,8 @@ impl CompileWorkerPool {
             .map_err(|err| send_error_to_ask_error(&err))
     }
 
-    pub fn enqueue_tier2(&self, job: Tier2Job) -> Result<(), AskError> {
-        self.enqueue(build_tier2_compile_job(Arc::clone(&self.device), job))
+    pub fn enqueue_tier2(&self, env: Tier2BuildEnv, job: Tier2Job) -> Result<(), AskError> {
+        self.enqueue(build_tier2_compile_job(env, job))
     }
 
     pub fn set_regime_and_drain(&self, regime: HeadroomRegime) -> Result<WorkerDrain, AskError> {

@@ -9,6 +9,7 @@ mod cache_drain;
 mod cache_types;
 mod codec;
 mod compile;
+mod cost_model;
 mod disk_cache;
 mod disk_cache_prune;
 mod gpl_build;
@@ -24,6 +25,9 @@ mod snapshot_worker;
 mod stage_cache;
 mod stage_codec;
 mod stage_slots;
+mod tier2_build;
+mod tier2_state;
+mod winners_codec;
 mod worker;
 mod worker_coord;
 mod worker_exec;
@@ -71,6 +75,10 @@ mod tests_slot_count;
 mod tests_snapshot_worker;
 #[cfg(test)]
 mod tests_tier2;
+#[cfg(test)]
+mod tests_tier2_cost_model;
+#[cfg(test)]
+mod tests_tier2_persistence;
 #[cfg(test)]
 mod tests_vertex_inputs;
 #[cfg(test)]

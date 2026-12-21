@@ -5,12 +5,14 @@ use std::sync::atomic::{AtomicBool, AtomicU64};
 
 use uvr_actor::{AskError, PublishedMap, SendError, SpawnError};
 use uvr_gfx_core::{
-    CompiledShaderStage, ContentDigest, DrawVariantKey, DriverStatus, GfxError, GfxOperation,
-    GraphicsDevice, InlineSamplerBinding, PipelineHandle, PipelineLayoutHandle,
-    PipelineLibraryHandle, PipelineStateDescriptor, PipelineTier, ResolvedPipeline, ShaderStage,
-    SubmissionTicket,
+    ContentDigest, DrawVariantKey, DriverStatus, GfxError, GfxOperation, GraphicsDevice,
+    InlineSamplerBinding, PipelineHandle, PipelineLayoutHandle, PipelineLibraryHandle,
+    PipelineStateDescriptor, PipelineTier, ResolvedPipeline, ShaderStage, SubmissionTicket,
 };
 
+use crate::cost_model::PipelineTimingAccumulator;
+pub use crate::tier2_build::Tier2BuildTemplate;
+pub use crate::tier2_state::Tier2JobState;
 use crate::worker::Tier2Job;
 
 #[derive(Debug, Clone)]
@@ -73,23 +75,6 @@ pub enum PipelineCacheKind {
     Compute,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Tier2JobState {
-    Idle,
-    Queued,
-    Promoted,
-    Failed,
-}
-
-#[derive(Debug, Clone)]
-pub struct Tier2BuildTemplate {
-    pub layout: PipelineLayoutHandle,
-    pub gpl_libraries: Option<[PipelineLibraryHandle; 4]>,
-    pub desc: PipelineStateDescriptor,
-    pub variant: DrawVariantKey,
-    pub compiled_stages: Vec<CompiledShaderStage>,
-}
-
 #[derive(Debug, Clone)]
 pub enum PipelineSlot {
     Ready {
@@ -97,6 +82,8 @@ pub enum PipelineSlot {
         tier: PipelineTier,
         driver_cache_hit: bool,
         touch_count: u64,
+        tier1_compile_ns: u64,
+        tier1_timing: PipelineTimingAccumulator,
         tier2_state: Tier2JobState,
         tier2_template: Option<Box<Tier2BuildTemplate>>,
         prewarmed: bool,
@@ -170,6 +157,7 @@ pub struct ReadyPipelineInsert {
     pub handle: PipelineHandle,
     pub tier: PipelineTier,
     pub driver_cache_hit: bool,
+    pub compile_nanos: u64,
     pub tier2_template: Option<Box<Tier2BuildTemplate>>,
     pub metadata: PipelineMetadata,
     pub observed: Option<ObservedPipelineInput>,
@@ -196,6 +184,7 @@ pub struct FrameBoundaryOutcome {
     pub completed_swaps: u64,
     pub discarded: Vec<PipelineHandle>,
     pub queued_tier2_jobs: u64,
+    pub followup_tier2_jobs: Vec<Tier2Job>,
 }
 
 pub struct WorkerDrainOutcome {
@@ -304,9 +293,56 @@ pub(crate) fn record_created_pipeline_stat(
     }
 }
 
+#[derive(Default)]
+pub(crate) struct CacheFastCounters {
+    pub(crate) fast_cache_hits: AtomicU64,
+    pub(crate) fast_prewarm_hits: AtomicU64,
+    pub(crate) prewarm_completed: AtomicU64,
+    pub(crate) async_graphics_completed: AtomicU64,
+    pub(crate) async_graphics_failed: AtomicU64,
+    pub(crate) async_graphics_cancelled: AtomicU64,
+    pub(crate) async_graphics_deferred_draws: AtomicU64,
+    pub(crate) async_graphics_total_latency_us: AtomicU64,
+}
+
+impl CacheFastCounters {
+    pub(crate) fn inc(counter: &AtomicU64, label: &str) {
+        if counter.fetch_add(1, std::sync::atomic::Ordering::Release) == u64::MAX {
+            eprintln!("uvr-shader-tiers: {label} counter wrapped");
+        }
+    }
+
+    pub(crate) fn merge_into(&self, stats: &mut uvr_gfx_core::PipelineCacheStats) {
+        use std::sync::atomic::Ordering::Acquire;
+        stats.cache_hits = stats
+            .cache_hits
+            .saturating_add(self.fast_cache_hits.load(Acquire));
+        stats.prewarm_completed = stats
+            .prewarm_completed
+            .saturating_add(self.prewarm_completed.load(Acquire));
+        stats.prewarm_hits = stats
+            .prewarm_hits
+            .saturating_add(self.fast_prewarm_hits.load(Acquire));
+        stats.async_graphics_completed = stats
+            .async_graphics_completed
+            .saturating_add(self.async_graphics_completed.load(Acquire));
+        stats.async_graphics_failed = stats
+            .async_graphics_failed
+            .saturating_add(self.async_graphics_failed.load(Acquire));
+        stats.async_graphics_cancelled = stats
+            .async_graphics_cancelled
+            .saturating_add(self.async_graphics_cancelled.load(Acquire));
+        stats.async_graphics_deferred_draws = stats
+            .async_graphics_deferred_draws
+            .saturating_add(self.async_graphics_deferred_draws.load(Acquire));
+        stats.async_graphics_total_latency_us = stats
+            .async_graphics_total_latency_us
+            .saturating_add(self.async_graphics_total_latency_us.load(Acquire));
+    }
+}
+
 pub(crate) fn published_entry_for_slot(
     enable_tier2: bool,
-    kind: PipelineCacheKind,
     slot: &PipelineSlot,
 ) -> Option<PublishedPipeline> {
     match slot {
@@ -315,6 +351,7 @@ pub(crate) fn published_entry_for_slot(
             handle,
             tier,
             driver_cache_hit,
+            touch_count,
             tier2_state,
             tier2_template,
             prewarmed,
@@ -324,10 +361,10 @@ pub(crate) fn published_entry_for_slot(
             ..
         } => {
             let waiting_for_tier2_trigger = enable_tier2
-                && kind == PipelineCacheKind::Graphics
-                && *tier == PipelineTier::Tier1FastLinked
-                && *tier2_state == Tier2JobState::Idle
-                && tier2_template.is_some();
+                && *tier != PipelineTier::Tier2Optimized
+                && tier2_state.is_idle()
+                && tier2_template.is_some()
+                && *touch_count < 2;
             if waiting_for_tier2_trigger {
                 None
             } else {
@@ -343,45 +380,4 @@ pub(crate) fn published_entry_for_slot(
             }
         }
     }
-}
-
-pub(crate) fn maybe_take_tier2_job(
-    enable_tier2: bool,
-    is_warm_winner: bool,
-    key: ContentDigest,
-    slot: &mut PipelineSlot,
-    tier2_pending: &mut u64,
-) -> Option<Box<Tier2Job>> {
-    if !enable_tier2 {
-        return None;
-    }
-    let PipelineSlot::Ready {
-        tier,
-        touch_count,
-        tier2_state,
-        tier2_template,
-        ..
-    } = slot
-    else {
-        return None;
-    };
-    if *tier != PipelineTier::Tier1FastLinked || *tier2_state != Tier2JobState::Idle {
-        return None;
-    }
-    let threshold = if is_warm_winner { 1 } else { 2 };
-    if *touch_count < threshold {
-        return None;
-    }
-    let template = tier2_template.take()?;
-    *tier2_state = Tier2JobState::Queued;
-    *tier2_pending = tier2_pending.saturating_add(1);
-    Some(Box::new(Tier2Job {
-        key,
-        layout: template.layout,
-        gpl_libraries: template.gpl_libraries,
-        desc: template.desc,
-        variant: template.variant,
-        compiled_stages: template.compiled_stages,
-        touch_count: *touch_count,
-    }))
 }

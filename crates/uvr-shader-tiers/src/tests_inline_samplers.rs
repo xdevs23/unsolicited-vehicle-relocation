@@ -13,9 +13,9 @@ use uvr_gfx_core::{
 use uvr_registry_core::LayerStore;
 use uvr_shader_core::{
     BindingCount, BlockId, ContainerDecoder, DecodedContainer, ImageDim, ImageOffset,
-    ImageSampleLod, IrBlock, IrInst, IrModule, IrOp, IrType, IsaLifter, LoweringProfile,
-    PipelineCompilerSlot, RegisterContract, ResourceBinding, ResourceKind, ScalarType, ShaderError,
-    ShaderStageTools, SpirvBinary, SpirvEmitter, ValueId, WaveSize,
+    ImageSampleLod, InterpolationMode, IrBlock, IrInst, IrModule, IrOp, IrType, IsaLifter,
+    LoweringProfile, PipelineCompilerSlot, RegisterContract, ResourceBinding, ResourceKind,
+    ScalarType, ShaderError, ShaderStageTools, SpirvBinary, SpirvEmitter, ValueId, WaveSize,
 };
 
 use crate::inline_samplers::assign_pipeline_inline_samplers;
@@ -59,20 +59,26 @@ fn sample_module(
     sampler_bindings: &[u32],
     include_gather: bool,
 ) -> IrModule {
-    let mut instructions = vec![IrInst {
-        result: Some(ValueId(0)),
-        result_type: IrType::Scalar(ScalarType::F32),
-        op: IrOp::Const { bits: 0 },
-    }];
-    let vec4_f32 = IrType::Vector {
+    let vec4 = IrType::Vector {
         lanes: 4,
         scalar: ScalarType::F32,
     };
+    let mut instructions = vec![IrInst {
+        result: Some(ValueId(0)),
+        result_type: IrType::Vector {
+            lanes: 2,
+            scalar: ScalarType::F32,
+        },
+        op: IrOp::LoadInput {
+            location: 0,
+            interpolation: InterpolationMode::Smooth,
+        },
+    }];
     let mut next_val = 1u32;
     for &sampler_binding in sampler_bindings {
         instructions.push(IrInst {
             result: Some(ValueId(next_val)),
-            result_type: vec4_f32,
+            result_type: vec4,
             op: IrOp::ImageSample {
                 texture_binding: 0,
                 sampler: uvr_shader_core::SamplerRef::Binding(sampler_binding),
@@ -88,7 +94,7 @@ fn sample_module(
         if include_gather {
             instructions.push(IrInst {
                 result: Some(ValueId(next_val)),
-                result_type: vec4_f32,
+                result_type: vec4,
                 op: IrOp::ImageGather {
                     texture_binding: 0,
                     sampler: uvr_shader_core::SamplerRef::Binding(sampler_binding),
@@ -262,6 +268,9 @@ impl TestResolverHarness {
             Err(err) => panic!("graphics pipeline tag={tag} must resolve: {err}"),
         }
     }
+    fn inline_samplers(&self, handle: PipelineHandle) -> Option<Vec<InlineSamplerBinding>> {
+        self.resolver.pipeline_inline_samplers(handle)
+    }
 }
 
 pub(crate) fn build_inline_sampler_tools() -> (ShaderStageTools, EmittedStageLog) {
@@ -418,26 +427,20 @@ fn resolves_cross_stage_inline_samplers_and_gpl_cache_isolation() {
 
     let distinct_pipe = harness.resolve_gfx(42, vs_clamp, fs_repeat);
     assert_eq!(
-        harness
-            .resolver
-            .pipeline_inline_samplers(distinct_pipe.handle),
+        harness.inline_samplers(distinct_pipe.handle),
         Some(vec![inline_entry(0, clamp), inline_entry(1, repeat)])
     );
 
     let shared_pipe = harness.resolve_gfx(43, vs_clamp, fs_clamp);
     assert_eq!(
-        harness
-            .resolver
-            .pipeline_inline_samplers(shared_pipe.handle),
+        harness.inline_samplers(shared_pipe.handle),
         Some(vec![inline_entry(0, clamp)])
     );
 
     let pr_before = harness.counters.snapshot().pr_libs_created;
     let shifted_pipe = harness.resolve_gfx(44, vs_clamp, fs_dyn);
     assert_eq!(
-        harness
-            .resolver
-            .pipeline_inline_samplers(shifted_pipe.handle),
+        harness.inline_samplers(shifted_pipe.handle),
         Some(vec![inline_entry(1, clamp)])
     );
     let pr_after = harness.counters.snapshot().pr_libs_created;
@@ -462,7 +465,7 @@ fn preserves_inline_samplers_across_tier2_swap_and_compute_pipelines() {
     assert_eq!(promoted.tier, PipelineTier::Tier2Optimized);
     assert_ne!(promoted.handle, first.handle);
     assert_eq!(
-        harness.resolver.pipeline_inline_samplers(promoted.handle),
+        harness.inline_samplers(promoted.handle),
         Some(vec![inline_entry(0, clamp)])
     );
 
@@ -479,15 +482,11 @@ fn preserves_inline_samplers_across_tier2_swap_and_compute_pipelines() {
         panic!("compute pipeline with dynamic and inline samplers must resolve");
     };
     assert_eq!(
-        harness
-            .resolver
-            .pipeline_inline_samplers(compute_pipe.handle),
+        harness.inline_samplers(compute_pipe.handle),
         Some(vec![inline_entry(1, clamp)])
     );
     assert_eq!(
-        harness
-            .resolver
-            .pipeline_inline_samplers(PipelineHandle::new(std::num::NonZeroU64::MAX)),
+        harness.inline_samplers(PipelineHandle::new(std::num::NonZeroU64::MAX)),
         None
     );
 }

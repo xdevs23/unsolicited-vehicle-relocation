@@ -9,8 +9,8 @@ use uvr_gfx_core::{
     GraphicsDevice, ImageDesc, ImageHandle, MemoryBudgetSnapshot, MemoryPoolStats, ObserverId,
     PipelineCacheIdentity, PipelineHandle, PipelineLayoutDesc, PipelineLayoutHandle,
     PipelineLibraryHandle, PipelineLibraryPart, PipelineLinkMode, PipelineStateDescriptor,
-    QueueRole, ReclaimOutcome, RecordedGpuOp, SamplerHeapSetHandle, SamplerHeapUpdate,
-    StagingUploadResult, SubmissionTicket, Swapchain, SwapchainConfig,
+    PipelineTimestampSample, QueueRole, ReclaimOutcome, RecordedGpuOp, SamplerHeapSetHandle,
+    SamplerHeapUpdate, StagingUploadResult, SubmissionTicket, Swapchain, SwapchainConfig,
 };
 
 use crate::cache_actor::map_actor_ask_error;
@@ -52,12 +52,16 @@ impl MockDevice {
         features: GpuFeatureFlags,
         pipeline_cache_id: PipelineCacheIdentity,
     ) -> (Arc<Self>, MockCountersHandle) {
+        Self::with_capabilities(mock_gpu_capabilities(features, pipeline_cache_id))
+    }
+
+    pub fn with_capabilities(caps: GpuCapabilities) -> (Arc<Self>, MockCountersHandle) {
         let counters = MockCountersHandle::spawn(MockDeviceCounters {
             exported_cache_blob: b"MOCK-VK-PIPELINE-CACHE-V1".to_vec(),
             ..MockDeviceCounters::default()
         });
         let dev = Arc::new(Self {
-            caps: mock_gpu_capabilities(features, pipeline_cache_id),
+            caps,
             counters: counters.clone(),
         });
         (dev, counters)
@@ -299,5 +303,9 @@ impl GraphicsDevice for MockDevice {
             g.imported_cache_blobs.push(data);
             Ok(())
         })
+    }
+    fn drain_pipeline_timestamps(&self) -> Result<Vec<PipelineTimestampSample>, GfxError> {
+        self.counters
+            .run_fallible(|g| Ok(std::mem::take(&mut g.pending_timestamps)))
     }
 }

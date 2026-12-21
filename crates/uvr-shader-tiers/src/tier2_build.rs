@@ -1,0 +1,315 @@
+// SPDX-License-Identifier: MIT
+
+use std::sync::Arc;
+
+use uvr_gfx_core::{
+    CompiledShaderStage, ContentDigest, DrawVariantKey, GfxError, GraphicsDevice,
+    PipelineErrorKind, PipelineHandle, PipelineLayoutHandle, PipelineLibraryHandle,
+    PipelineLibraryPart, PipelineLinkMode, PipelineStateDescriptor, PixelFormat, ShaderStage,
+    StageBytecodeRef,
+};
+use uvr_shader_core::{LoweringProfile, OptimizationProfile, ShaderStageTools, optimize_module};
+
+use crate::cache_actor::{CacheStore, map_actor_ask_error};
+use crate::cache_types::PipelineCacheKind;
+use crate::compile::{emit_stage_with_profile, lift_stage};
+use crate::cost_model::{IrCharacteristics, Tier2Candidate, scan_ir_characteristics};
+use crate::inline_samplers::assign_pipeline_inline_samplers;
+use crate::keys::stage_cache_key;
+use crate::winners_codec::Tier2Strategy;
+use crate::worker_types::Tier2Job;
+
+#[derive(Debug, Clone)]
+pub struct Tier2StageSource {
+    pub stage: ShaderStage,
+    pub digest: ContentDigest,
+    pub bytes: Arc<[u8]>,
+}
+
+#[derive(Debug, Clone)]
+pub struct Tier2BuildTemplate {
+    pub kind: PipelineCacheKind,
+    pub layout: PipelineLayoutHandle,
+    pub gpl_libraries: Option<[PipelineLibraryHandle; 4]>,
+    pub desc: PipelineStateDescriptor,
+    pub variant: Option<DrawVariantKey>,
+    pub stage_sources: Vec<Tier2StageSource>,
+    pub tier1_compiled_stages: Vec<CompiledShaderStage>,
+    pub color_formats: Vec<PixelFormat>,
+    pub dual_src_blend: bool,
+}
+
+#[derive(Clone)]
+pub struct Tier2BuildEnv {
+    pub device: Arc<dyn GraphicsDevice>,
+    pub tools: Arc<ShaderStageTools>,
+    pub cache: Arc<CacheStore>,
+}
+
+pub struct BuiltTier2 {
+    pub handle: PipelineHandle,
+    pub strategy: Tier2Strategy,
+    pub profile: LoweringProfile,
+    pub ir_chars: IrCharacteristics,
+}
+
+#[must_use]
+pub fn build_graphics_tier2_template(
+    layout: PipelineLayoutHandle,
+    gpl_libraries: Option<[PipelineLibraryHandle; 4]>,
+    desc: &PipelineStateDescriptor,
+    variant: &DrawVariantKey,
+    stages: &[StageBytecodeRef<'_>],
+    tier1_compiled_stages: Vec<CompiledShaderStage>,
+) -> Box<Tier2BuildTemplate> {
+    let (color_formats, _) = desc.effective_render_target_formats(variant);
+    let stage_sources = stages
+        .iter()
+        .map(|s| Tier2StageSource {
+            stage: s.stage,
+            digest: s.digest,
+            bytes: Arc::from(s.bytes),
+        })
+        .collect();
+    Box::new(Tier2BuildTemplate {
+        kind: PipelineCacheKind::Graphics,
+        layout,
+        gpl_libraries,
+        desc: desc.clone(),
+        variant: Some(variant.clone()),
+        stage_sources,
+        tier1_compiled_stages,
+        color_formats,
+        dual_src_blend: desc.blend.uses_dual_src_blend(),
+    })
+}
+
+#[must_use]
+pub fn build_compute_tier2_template(
+    layout: PipelineLayoutHandle,
+    desc: &PipelineStateDescriptor,
+    stage: StageBytecodeRef<'_>,
+    tier1_compiled_stage: CompiledShaderStage,
+) -> Box<Tier2BuildTemplate> {
+    Box::new(Tier2BuildTemplate {
+        kind: PipelineCacheKind::Compute,
+        layout,
+        gpl_libraries: None,
+        desc: desc.clone(),
+        variant: None,
+        stage_sources: vec![Tier2StageSource {
+            stage: stage.stage,
+            digest: stage.digest,
+            bytes: Arc::from(stage.bytes),
+        }],
+        tier1_compiled_stages: vec![tier1_compiled_stage],
+        color_formats: Vec::new(),
+        dual_src_blend: false,
+    })
+}
+
+struct TempLibraryGuard<'a> {
+    device: &'a dyn GraphicsDevice,
+    handles: Vec<PipelineLibraryHandle>,
+}
+
+impl Drop for TempLibraryGuard<'_> {
+    fn drop(&mut self) {
+        for handle in self.handles.drain(..) {
+            if let Err(err) = self.device.destroy_pipeline_library(handle) {
+                eprintln!(
+                    "uvr-shader-tiers: failed destroying temporary tier2 library {handle}: {err}"
+                );
+            }
+        }
+    }
+}
+
+fn reoptimize_and_emit_stages(
+    env: &Tier2BuildEnv,
+    template: &Tier2BuildTemplate,
+    candidate: Tier2Candidate,
+) -> Result<(Vec<CompiledShaderStage>, IrCharacteristics), GfxError> {
+    let root_layout = template.desc.root_argument_layout.as_ref();
+    let mut lifted_modules = Vec::with_capacity(template.stage_sources.len());
+    let mut vertex_inputs = Vec::with_capacity(template.stage_sources.len());
+    for src in &template.stage_sources {
+        let stage_ref = StageBytecodeRef {
+            stage: src.stage,
+            digest: src.digest,
+            bytes: src.bytes.as_ref(),
+        };
+        let key = stage_cache_key(src.stage, src.digest, root_layout)?;
+        let lifted = match env
+            .cache
+            .get_lifted_stage(key)
+            .map_err(|err| map_actor_ask_error("cache", err))?
+        {
+            Some(existing) => existing,
+            None => lift_stage(&env.tools, stage_ref, root_layout)?,
+        };
+        lifted_modules.push(lifted.module);
+        vertex_inputs.push(lifted.vertex_inputs);
+    }
+    let assigned_inline = assign_pipeline_inline_samplers(&mut lifted_modules)?;
+    debug_assert_eq!(assigned_inline.stage_remaps.len(), lifted_modules.len());
+    let ir_chars = scan_ir_characteristics(&lifted_modules);
+
+    let mut relowered = Vec::with_capacity(template.stage_sources.len());
+    for ((src, module), vs_inputs) in template
+        .stage_sources
+        .iter()
+        .zip(&lifted_modules)
+        .zip(vertex_inputs)
+    {
+        let optimized =
+            optimize_module(module, OptimizationProfile::Tier2HotThroughput).map_err(|err| {
+                eprintln!(
+                    "uvr-shader-tiers: tier2 IR optimization failed stage={:?} digest={} err={err}",
+                    src.stage, src.digest
+                );
+                GfxError::PipelineFailed {
+                    reason: PipelineErrorKind::ShaderCompilationFailed { stage: src.stage },
+                }
+            })?;
+        let stage_dual_src = src.stage == ShaderStage::Fragment && template.dual_src_blend;
+        let mut stage_profile = candidate.profile.sanitized();
+        stage_profile.target = stage_profile.target.with_dual_src_blend(stage_dual_src);
+        let stage_profile = stage_profile.sanitized();
+        let stage_ref = StageBytecodeRef {
+            stage: src.stage,
+            digest: src.digest,
+            bytes: src.bytes.as_ref(),
+        };
+        let compiled =
+            emit_stage_with_profile(&env.tools, &stage_profile, stage_ref, &optimized, vs_inputs)?;
+        relowered.push(compiled.stage);
+    }
+    Ok((relowered, ir_chars))
+}
+
+fn link_tier2_gpl(
+    device: &dyn GraphicsDevice,
+    template: &Tier2BuildTemplate,
+    variant: &DrawVariantKey,
+    base_libs: [PipelineLibraryHandle; 4],
+    relowered: &[CompiledShaderStage],
+) -> Result<PipelineHandle, GfxError> {
+    if relowered == template.tier1_compiled_stages.as_slice() {
+        let created = device.link_graphics_pipeline(
+            &base_libs,
+            template.layout,
+            PipelineLinkMode::LinkTimeOptimized,
+        )?;
+        return Ok(created.handle);
+    }
+    let mut temp = TempLibraryGuard {
+        device,
+        handles: Vec::new(),
+    };
+    let (_, depth_format) = template.desc.effective_render_target_formats(variant);
+    let rasterizer = template.desc.effective_rasterizer(variant);
+    let vs_stage = relowered
+        .iter()
+        .find(|s| s.stage == ShaderStage::Vertex)
+        .ok_or(GfxError::PipelineFailed {
+            reason: PipelineErrorKind::MissingRequiredStage {
+                stage: ShaderStage::Vertex,
+            },
+        })?;
+    let pr_part = PipelineLibraryPart::PreRasterization {
+        vertex: vs_stage.clone(),
+        rasterizer,
+        topology_class: template.desc.topology_class,
+    };
+    let pr_lib = device.create_graphics_pipeline_library(&pr_part, template.layout)?;
+    temp.handles.push(pr_lib.handle);
+
+    let fs_stage = relowered
+        .iter()
+        .find(|s| s.stage == ShaderStage::Fragment)
+        .cloned();
+    let fs_part = PipelineLibraryPart::FragmentShader {
+        fragment: fs_stage,
+        depth_stencil: template.desc.depth_stencil,
+        depth_format,
+        sample_count: template.desc.sample_count,
+        sample_mask: template.desc.sample_mask,
+        alpha_to_coverage_enable: template.desc.blend.alpha_to_coverage_enable,
+    };
+    let fs_lib = device.create_graphics_pipeline_library(&fs_part, template.layout)?;
+    temp.handles.push(fs_lib.handle);
+
+    let libs = [base_libs[0], pr_lib.handle, fs_lib.handle, base_libs[3]];
+    let created = device.link_graphics_pipeline(
+        &libs,
+        template.layout,
+        PipelineLinkMode::LinkTimeOptimized,
+    )?;
+    drop(temp);
+    Ok(created.handle)
+}
+
+pub fn build_tier2_pipeline(env: &Tier2BuildEnv, job: &Tier2Job) -> Result<BuiltTier2, GfxError> {
+    let template = &job.template;
+    let (relowered, ir_chars) = reoptimize_and_emit_stages(env, template, job.candidate)?;
+    match template.kind {
+        PipelineCacheKind::Compute => {
+            let stage = relowered.first().ok_or(GfxError::PipelineFailed {
+                reason: PipelineErrorKind::MissingRequiredStage {
+                    stage: ShaderStage::Compute,
+                },
+            })?;
+            let created = env.device.create_compute_pipeline(stage, template.layout)?;
+            Ok(BuiltTier2 {
+                handle: created.handle,
+                strategy: Tier2Strategy::Monolithic,
+                profile: job.candidate.profile.sanitized(),
+                ir_chars,
+            })
+        }
+        PipelineCacheKind::Graphics => {
+            let variant = template.variant.as_ref().ok_or(GfxError::PipelineFailed {
+                reason: PipelineErrorKind::CacheSerializationFailed,
+            })?;
+            if job.candidate.strategy == Tier2Strategy::LinkTimeOptimized
+                && let Some(base_libs) = template.gpl_libraries
+            {
+                match link_tier2_gpl(
+                    env.device.as_ref(),
+                    template,
+                    variant,
+                    base_libs,
+                    &relowered,
+                ) {
+                    Ok(handle) => {
+                        return Ok(BuiltTier2 {
+                            handle,
+                            strategy: Tier2Strategy::LinkTimeOptimized,
+                            profile: job.candidate.profile.sanitized(),
+                            ir_chars,
+                        });
+                    }
+                    Err(err) => {
+                        eprintln!(
+                            "uvr-shader-tiers: LTO link failed for {}, trying monolithic fallback: {err}",
+                            job.key.digest
+                        );
+                    }
+                }
+            }
+            let created = env.device.create_monolithic_graphics_pipeline(
+                &template.desc,
+                variant,
+                &relowered,
+                template.layout,
+            )?;
+            Ok(BuiltTier2 {
+                handle: created.handle,
+                strategy: Tier2Strategy::Monolithic,
+                profile: job.candidate.profile.sanitized(),
+                ir_chars,
+            })
+        }
+    }
+}

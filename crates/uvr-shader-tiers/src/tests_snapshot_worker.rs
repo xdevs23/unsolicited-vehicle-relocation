@@ -5,7 +5,9 @@ use std::sync::Arc;
 use std::thread;
 
 use uvr_actor::{AskError, Latest, reply_channel};
-use uvr_gfx_core::{ContentDigest, GpuFeatureFlags, PipelineCacheIdentity, PipelineResolverConfig};
+use uvr_gfx_core::{
+    ContentDigest, GpuFeatureFlags, GraphicsDevice, PipelineCacheIdentity, PipelineResolverConfig,
+};
 
 use crate::cache::ResolverCache;
 use crate::cache_actor::CacheStore;
@@ -302,7 +304,12 @@ fn schedule_returns_actor_stopped_after_worker_exit_or_panic() {
     let (dev_stop, _) = MockDevice::with_identity(gpl_features(), id);
     let saved_stop = Latest::new(0);
     let cache_stop = match CacheStore::spawn(
-        ResolverCache::new(true, false, StartupCacheData::default()),
+        ResolverCache::new(
+            dev_stop.capabilities(),
+            true,
+            false,
+            StartupCacheData::default(),
+        ),
         saved_stop.reader(),
     ) {
         Ok(store) => Arc::new(store),
@@ -330,7 +337,12 @@ fn schedule_returns_actor_stopped_after_worker_exit_or_panic() {
     set_export_behavior(&counters_panic, MockExportBehavior::Panic);
     let saved_panic = Latest::new(0);
     let cache_panic = match CacheStore::spawn(
-        ResolverCache::new(true, false, StartupCacheData::default()),
+        ResolverCache::new(
+            dev_panic.capabilities(),
+            true,
+            false,
+            StartupCacheData::default(),
+        ),
         saved_panic.reader(),
     ) {
         Ok(store) => Arc::new(store),

@@ -12,8 +12,8 @@ use uvr_gfx_core::{
     StageBytecodeRef, sampler_heap_stage_mask,
 };
 use uvr_shader_core::{
-    BindingCount, IrModule, LoweringTarget, ResourceBinding, ResourceKind, ShaderStageTools,
-    VertexInputSemantic,
+    BindingCount, IrModule, LoweringProfile, LoweringTarget, ResourceBinding, ResourceKind,
+    ShaderStageTools, VertexInputSemantic,
 };
 
 pub fn validate_graphics_stages(
@@ -167,24 +167,27 @@ pub fn lift_stage(
     })
 }
 
-pub fn emit_stage(
+pub fn emit_stage_with_profile(
     tools: &ShaderStageTools,
-    target: &LoweringTarget,
+    profile: &LoweringProfile,
     stage_ref: StageBytecodeRef<'_>,
     module: &IrModule,
     vertex_inputs: Vec<VertexInputSemantic>,
 ) -> Result<CompiledStageEntry, GfxError> {
-    let spv = tools.emitter.emit(module, target).map_err(|err| {
-        eprintln!(
-            "uvr-shader-tiers: emit failed stage={:?} digest={} err={err}",
-            stage_ref.stage, stage_ref.digest
-        );
-        GfxError::PipelineFailed {
-            reason: PipelineErrorKind::ShaderCompilationFailed {
-                stage: stage_ref.stage,
-            },
-        }
-    })?;
+    let spv = tools
+        .emitter
+        .emit_with_profile(module, profile)
+        .map_err(|err| {
+            eprintln!(
+                "uvr-shader-tiers: emit failed stage={:?} digest={} err={err}",
+                stage_ref.stage, stage_ref.digest
+            );
+            GfxError::PipelineFailed {
+                reason: PipelineErrorKind::ShaderCompilationFailed {
+                    stage: stage_ref.stage,
+                },
+            }
+        })?;
 
     if spv.stage != stage_ref.stage {
         return Err(GfxError::PipelineFailed {
@@ -220,6 +223,17 @@ pub fn emit_stage(
         vertex_inputs,
         workgroup_size: module.workgroup_size,
     })
+}
+
+pub fn emit_stage(
+    tools: &ShaderStageTools,
+    target: &LoweringTarget,
+    stage_ref: StageBytecodeRef<'_>,
+    module: &IrModule,
+    vertex_inputs: Vec<VertexInputSemantic>,
+) -> Result<CompiledStageEntry, GfxError> {
+    let profile = LoweringProfile::from_target(*target);
+    emit_stage_with_profile(tools, &profile, stage_ref, module, vertex_inputs)
 }
 
 pub fn resolve_vertex_inputs(

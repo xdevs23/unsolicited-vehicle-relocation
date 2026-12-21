@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use uvr_actor::{
     ActorHandle, AskError, ConsistentCell, ConsistentReader, Intake, LatestReader, PublishedMap,
@@ -10,7 +10,7 @@ use uvr_actor::{
 };
 use uvr_gfx_core::{
     ContentDigest, GfxError, PipelineCacheStats, PipelineHandle, PipelineLayoutHandle,
-    PipelineLibraryHandle, ResolvedPipeline, SubmissionTicket,
+    PipelineLibraryHandle, PipelineTimestampSample, ResolvedPipeline, SubmissionTicket,
 };
 
 use crate::cache::{
@@ -20,8 +20,9 @@ use crate::cache::{
 };
 use crate::cache_actor_state::{CacheActor, CacheMessage, PipelineCacheMsg, StageCacheMsg};
 pub(crate) use crate::cache_types::map_actor_ask_error;
-use crate::cache_types::{AsyncGraphicsPendingGuard, ObservedPipelineInput};
+use crate::cache_types::{AsyncGraphicsPendingGuard, CacheFastCounters, ObservedPipelineInput};
 use crate::compile::{CompiledStageEntry, LiftedStageEntry};
+use crate::cost_model::Tier2Key;
 use crate::disk_cache::WinnerRecord;
 use crate::gpl_link::GplFastLinkProbe;
 use crate::observed_cache::ObservedPipelineMap;
@@ -42,14 +43,9 @@ pub struct CacheStore {
     winners: ConsistentReader<BTreeMap<ContentDigest, WinnerRecord>>,
     has_pending_stages: Arc<AtomicBool>,
     has_retiring_pipelines: Arc<AtomicBool>,
-    fast_cache_hits: AtomicU64,
-    fast_prewarm_hits: AtomicU64,
-    prewarm_completed: AtomicU64,
-    async_graphics_completed: AtomicU64,
-    async_graphics_failed: AtomicU64,
-    async_graphics_cancelled: AtomicU64,
-    async_graphics_deferred_draws: AtomicU64,
-    async_graphics_total_latency_us: AtomicU64,
+    has_pending_timings: Arc<AtomicBool>,
+    has_active_evaluations: Arc<AtomicBool>,
+    counters: CacheFastCounters,
     disk_cache_saved_bytes: LatestReader<u64>,
 }
 
@@ -66,13 +62,18 @@ impl CacheStore {
         let winners = winners_cell.reader();
         let has_pending_stages = Arc::new(AtomicBool::new(false));
         let has_retiring_pipelines = Arc::new(AtomicBool::new(false));
+        let has_pending_timings = Arc::new(AtomicBool::new(false));
+        let has_active_evaluations = Arc::new(AtomicBool::new(false));
         let actor = CacheActor {
             cache,
             stats: stats_cell,
             winners: winners_cell,
             pending_stages: BTreeMap::new(),
+            pending_timings: Vec::new(),
             has_pending_stages: Arc::clone(&has_pending_stages),
             has_retiring_pipelines: Arc::clone(&has_retiring_pipelines),
+            has_pending_timings: Arc::clone(&has_pending_timings),
+            has_active_evaluations: Arc::clone(&has_active_evaluations),
         };
         let handle = spawn("uvr-shader-cache", Intake::unbounded(), actor)?;
         Ok(Self {
@@ -84,14 +85,9 @@ impl CacheStore {
             winners,
             has_pending_stages,
             has_retiring_pipelines,
-            fast_cache_hits: AtomicU64::new(0),
-            fast_prewarm_hits: AtomicU64::new(0),
-            prewarm_completed: AtomicU64::new(0),
-            async_graphics_completed: AtomicU64::new(0),
-            async_graphics_failed: AtomicU64::new(0),
-            async_graphics_cancelled: AtomicU64::new(0),
-            async_graphics_deferred_draws: AtomicU64::new(0),
-            async_graphics_total_latency_us: AtomicU64::new(0),
+            has_pending_timings,
+            has_active_evaluations,
+            counters: CacheFastCounters::default(),
             disk_cache_saved_bytes,
         })
     }
@@ -140,18 +136,12 @@ impl CacheStore {
                 fast_hits,
             } => {
                 let first_async_claim = async_unclaimed.swap(false, Ordering::AcqRel);
-                if !first_async_claim
-                    && self.fast_cache_hits.fetch_add(1, Ordering::Release) == u64::MAX
-                {
-                    eprintln!("uvr-shader-tiers: fast cache hit counter wrapped");
+                if !first_async_claim {
+                    CacheFastCounters::inc(&self.counters.fast_cache_hits, "fast cache hit");
                 }
-                if fast_hits.fetch_add(1, Ordering::Release) == u64::MAX {
-                    eprintln!("uvr-shader-tiers: fast pipeline hit counter wrapped");
-                }
-                if prewarmed_unclaimed.swap(false, Ordering::AcqRel)
-                    && self.fast_prewarm_hits.fetch_add(1, Ordering::Release) == u64::MAX
-                {
-                    eprintln!("uvr-shader-tiers: fast prewarm hit counter wrapped");
+                CacheFastCounters::inc(fast_hits, "fast pipeline hit");
+                if prewarmed_unclaimed.swap(false, Ordering::AcqRel) {
+                    CacheFastCounters::inc(&self.counters.fast_prewarm_hits, "fast prewarm hit");
                 }
                 let needs_obs = needs_observation.swap(false, Ordering::AcqRel);
                 Some(PublishedLookup {
@@ -172,52 +162,44 @@ impl CacheStore {
     }
 
     pub fn record_prewarm_completed(&self) {
-        if self.prewarm_completed.fetch_add(1, Ordering::Release) == u64::MAX {
-            eprintln!("uvr-shader-tiers: prewarm completed counter wrapped");
-        }
+        CacheFastCounters::inc(&self.counters.prewarm_completed, "prewarm completed");
     }
 
     pub fn record_async_graphics_completed(&self, latency_us: u64) {
-        if self
-            .async_graphics_completed
-            .fetch_add(1, Ordering::Release)
-            == u64::MAX
-        {
-            eprintln!("uvr-shader-tiers: async graphics completed counter wrapped");
-        }
+        CacheFastCounters::inc(
+            &self.counters.async_graphics_completed,
+            "async graphics completed",
+        );
         let prev = self
+            .counters
             .async_graphics_total_latency_us
             .fetch_add(latency_us, Ordering::Release);
         if prev > u64::MAX.saturating_sub(latency_us) {
-            self.async_graphics_total_latency_us
+            self.counters
+                .async_graphics_total_latency_us
                 .store(u64::MAX, Ordering::Release);
         }
     }
 
     pub fn record_async_graphics_failed(&self) {
-        if self.async_graphics_failed.fetch_add(1, Ordering::Release) == u64::MAX {
-            eprintln!("uvr-shader-tiers: async graphics failed counter wrapped");
-        }
+        CacheFastCounters::inc(
+            &self.counters.async_graphics_failed,
+            "async graphics failed",
+        );
     }
 
     pub fn record_async_graphics_cancelled(&self) {
-        if self
-            .async_graphics_cancelled
-            .fetch_add(1, Ordering::Release)
-            == u64::MAX
-        {
-            eprintln!("uvr-shader-tiers: async graphics cancelled counter wrapped");
-        }
+        CacheFastCounters::inc(
+            &self.counters.async_graphics_cancelled,
+            "async graphics cancelled",
+        );
     }
 
     pub fn record_async_graphics_deferred_draw(&self) {
-        if self
-            .async_graphics_deferred_draws
-            .fetch_add(1, Ordering::Release)
-            == u64::MAX
-        {
-            eprintln!("uvr-shader-tiers: async graphics deferred draws counter wrapped");
-        }
+        CacheFastCounters::inc(
+            &self.counters.async_graphics_deferred_draws,
+            "async graphics deferred draws",
+        );
     }
 
     pub fn record_observed_pipeline(
@@ -256,30 +238,7 @@ impl CacheStore {
     #[must_use]
     pub fn stats(&self) -> PipelineCacheStats {
         let mut stats = *self.stats.read();
-        stats.cache_hits = stats
-            .cache_hits
-            .saturating_add(self.fast_cache_hits.load(Ordering::Acquire));
-        stats.prewarm_completed = stats
-            .prewarm_completed
-            .saturating_add(self.prewarm_completed.load(Ordering::Acquire));
-        stats.prewarm_hits = stats
-            .prewarm_hits
-            .saturating_add(self.fast_prewarm_hits.load(Ordering::Acquire));
-        stats.async_graphics_completed = stats
-            .async_graphics_completed
-            .saturating_add(self.async_graphics_completed.load(Ordering::Acquire));
-        stats.async_graphics_failed = stats
-            .async_graphics_failed
-            .saturating_add(self.async_graphics_failed.load(Ordering::Acquire));
-        stats.async_graphics_cancelled = stats
-            .async_graphics_cancelled
-            .saturating_add(self.async_graphics_cancelled.load(Ordering::Acquire));
-        stats.async_graphics_deferred_draws = stats
-            .async_graphics_deferred_draws
-            .saturating_add(self.async_graphics_deferred_draws.load(Ordering::Acquire));
-        stats.async_graphics_total_latency_us = stats
-            .async_graphics_total_latency_us
-            .saturating_add(self.async_graphics_total_latency_us.load(Ordering::Acquire));
+        self.counters.merge_into(&mut stats);
         stats.disk_cache_saved_bytes = *self.disk_cache_saved_bytes.load();
         stats
     }
@@ -292,6 +251,25 @@ impl CacheStore {
     #[must_use]
     pub fn has_retiring_pipelines(&self) -> bool {
         self.has_retiring_pipelines.load(Ordering::Acquire)
+    }
+
+    #[must_use]
+    pub fn has_pending_timings_or_evaluations(&self) -> bool {
+        self.has_pending_timings.load(Ordering::Acquire)
+            || self.has_active_evaluations.load(Ordering::Acquire)
+    }
+
+    pub fn record_pipeline_timings(&self, samples: &[PipelineTimestampSample]) {
+        if samples.is_empty() {
+            return;
+        }
+        self.has_pending_timings.store(true, Ordering::Release);
+        let msg = CacheMessage::Pipeline(Box::new(PipelineCacheMsg::RecordPipelineTimings(
+            samples.to_vec(),
+        )));
+        if let Err(err) = self.handle.tell(msg) {
+            eprintln!("uvr-shader-tiers: failed recording pipeline timings: {err}");
+        }
     }
 
     #[must_use]
@@ -446,7 +424,7 @@ impl CacheStore {
         self.ask_pipeline(|reply| PipelineCacheMsg::RecordPipelineFailure(kind, key, err, reply))
     }
 
-    pub fn mark_tier2_enqueue_failed(&self, key: ContentDigest) -> Result<(), AskError> {
+    pub fn mark_tier2_enqueue_failed(&self, key: Tier2Key) -> Result<(), AskError> {
         self.ask_pipeline(|reply| PipelineCacheMsg::MarkTier2EnqueueFailed(key, reply))
     }
 
@@ -458,11 +436,13 @@ impl CacheStore {
         &self,
         completed_tickets: HashSet<SubmissionTicket>,
         drain: WorkerDrain,
+        device_timings: Vec<PipelineTimestampSample>,
         latest_gpu_ticket: Option<SubmissionTicket>,
     ) -> Result<FrameBoundaryOutcome, AskError> {
         self.ask_pipeline(|reply| PipelineCacheMsg::FinishFrameBoundary {
             completed_tickets,
             drain,
+            device_timings,
             latest_gpu_ticket,
             reply,
         })

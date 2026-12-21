@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use uvr_gfx_core::{
     ContentDigest, GfxError, GraphicsDevice, PipelineCacheIdentity, PipelineErrorKind,
 };
+use uvr_shader_core::LoweringTarget;
 
 use crate::disk_cache_prune::{
     cache_identity_stem, cleanup_stale_temp_files, prune_stale_identity_caches,
@@ -18,13 +19,13 @@ use crate::disk_cache_prune::{
 };
 use crate::observed_cache::{ObservedPipelineMap, load_observed_manifest};
 use crate::stage_cache::stage_compiler_fingerprint;
+pub use crate::winners_codec::{
+    Tier2Strategy, WinnerRecord, decode_winners, digest_winners, encode_winners,
+};
 
 const VKCACHE_MAGIC: [u8; 4] = *b"UVRC";
 const VKCACHE_VERSION: u32 = 2;
-const WINNERS_MAGIC: [u8; 4] = *b"UVR2";
-const WINNERS_VERSION: u32 = 1;
 pub(crate) const DIGEST_LEN: usize = blake3::OUT_LEN;
-const ENTRY_LEN: usize = DIGEST_LEN + size_of::<u8>() + size_of::<u64>();
 
 static TEMP_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -62,37 +63,6 @@ impl fmt::Display for CacheDecodeFailure {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Tier2Strategy {
-    LinkTimeOptimized,
-    Monolithic,
-}
-
-impl Tier2Strategy {
-    #[must_use]
-    pub const fn to_tag(self) -> u8 {
-        match self {
-            Self::LinkTimeOptimized => 1,
-            Self::Monolithic => 2,
-        }
-    }
-
-    #[must_use]
-    pub const fn from_tag(tag: u8) -> Option<Self> {
-        match tag {
-            1 => Some(Self::LinkTimeOptimized),
-            2 => Some(Self::Monolithic),
-            _ => None,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct WinnerRecord {
-    pub strategy: Tier2Strategy,
-    pub build_us: u64,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CachePaths {
     pub vkcache: PathBuf,
@@ -115,11 +85,6 @@ pub fn cache_paths_for(cache_dir: &Path, identity: &PipelineCacheIdentity) -> Ca
 fn read_u32_le(slice: &[u8]) -> Option<u32> {
     let arr: [u8; size_of::<u32>()] = slice.try_into().ok()?;
     Some(u32::from_le_bytes(arr))
-}
-
-fn read_u64_le(slice: &[u8]) -> Option<u64> {
-    let arr: [u8; size_of::<u64>()] = slice.try_into().ok()?;
-    Some(u64::from_le_bytes(arr))
 }
 
 pub(crate) fn write_envelope_prefix(
@@ -229,64 +194,6 @@ pub fn decode_vkcache<'a>(
     Ok(payload)
 }
 
-pub fn encode_winners(
-    identity: &PipelineCacheIdentity,
-    winners: &BTreeMap<ContentDigest, WinnerRecord>,
-) -> Result<Vec<u8>, GfxError> {
-    let count = u32::try_from(winners.len()).map_err(|_| cache_serialization_err())?;
-    let entries_len = winners
-        .len()
-        .checked_mul(ENTRY_LEN)
-        .ok_or_else(cache_serialization_err)?;
-    let total_len = envelope_header_len(identity.cache_uuid.len())
-        .checked_add(entries_len)
-        .and_then(|n| n.checked_add(DIGEST_LEN))
-        .ok_or_else(cache_serialization_err)?;
-    let mut buf = Vec::with_capacity(total_len);
-    write_envelope_prefix(&mut buf, WINNERS_MAGIC, WINNERS_VERSION, identity, count);
-    for (key, record) in winners {
-        buf.extend_from_slice(key.as_bytes());
-        buf.push(record.strategy.to_tag());
-        buf.extend_from_slice(&record.build_us.to_le_bytes());
-    }
-    let digest = blake3::hash(&buf);
-    buf.extend_from_slice(digest.as_bytes());
-    Ok(buf)
-}
-
-pub fn decode_winners(
-    expected_identity: &PipelineCacheIdentity,
-    raw: &[u8],
-) -> Result<BTreeMap<ContentDigest, WinnerRecord>, CacheDecodeFailure> {
-    let (count_u32, entries_slice) =
-        decode_envelope(WINNERS_MAGIC, WINNERS_VERSION, expected_identity, raw)?;
-    let count = usize::try_from(count_u32).map_err(|_| CacheDecodeFailure::PayloadMalformed)?;
-    if count.checked_mul(ENTRY_LEN) != Some(entries_slice.len()) {
-        return Err(CacheDecodeFailure::PayloadMalformed);
-    }
-
-    let mut out = BTreeMap::new();
-    let (chunks, remainder) = entries_slice.as_chunks::<ENTRY_LEN>();
-    if !remainder.is_empty() {
-        return Err(CacheDecodeFailure::PayloadMalformed);
-    }
-    let build_us_offset = DIGEST_LEN + size_of::<u8>();
-    for chunk in chunks {
-        let key_bytes: [u8; DIGEST_LEN] = chunk[0..DIGEST_LEN]
-            .try_into()
-            .map_err(|_| CacheDecodeFailure::PayloadMalformed)?;
-        let strategy = Tier2Strategy::from_tag(chunk[DIGEST_LEN])
-            .ok_or(CacheDecodeFailure::PayloadMalformed)?;
-        let build_us = read_u64_le(&chunk[build_us_offset..ENTRY_LEN])
-            .ok_or(CacheDecodeFailure::PayloadMalformed)?;
-        out.extend([(
-            ContentDigest::from_bytes(key_bytes),
-            WinnerRecord { strategy, build_us },
-        )]);
-    }
-    Ok(out)
-}
-
 pub(crate) fn sync_directory(dir: &Path) -> io::Result<()> {
     File::open(dir)?.sync_all()
 }
@@ -336,22 +243,6 @@ pub(crate) fn write_file_atomic(target: &Path, data: &[u8]) -> io::Result<()> {
 #[must_use]
 pub fn digest_non_empty(bytes: &[u8]) -> Option<[u8; DIGEST_LEN]> {
     (!bytes.is_empty()).then(|| *blake3::hash(bytes).as_bytes())
-}
-
-#[must_use]
-pub fn digest_winners(winners: &BTreeMap<ContentDigest, WinnerRecord>) -> Option<[u8; DIGEST_LEN]> {
-    if winners.is_empty() {
-        return None;
-    }
-    let mut hasher = blake3::Hasher::new();
-    let mut h = &mut hasher;
-    for (key, record) in winners {
-        h = h
-            .update(key.as_bytes())
-            .update(&[record.strategy.to_tag()])
-            .update(&record.build_us.to_le_bytes());
-    }
-    Some(*h.finalize().as_bytes())
 }
 
 #[derive(Default)]
@@ -405,14 +296,16 @@ pub fn load_startup_cache(cache_dir: &Path, device: &dyn GraphicsDevice) -> Star
         }
     };
 
+    let target = LoweringTarget::from_gpu_capabilities(device.capabilities());
     let warm_winners = match fs::read(&paths.winners) {
-        Ok(raw) => match decode_winners(&identity, &raw) {
+        Ok(raw) => match decode_winners(&identity, &target, &raw) {
             Ok(winners) => winners,
             Err(reason) => {
                 eprintln!(
                     "uvr-shader-tiers: rejecting winners index {}: {reason}",
                     paths.winners.display()
                 );
+                remove_file_ignoring_not_found(&paths.winners, "stale winners index");
                 BTreeMap::new()
             }
         },
@@ -439,6 +332,7 @@ pub fn load_startup_cache(cache_dir: &Path, device: &dyn GraphicsDevice) -> Star
 pub fn persist_disk_cache(
     cache_dir: &Path,
     identity: &PipelineCacheIdentity,
+    target_fingerprint: ContentDigest,
     vkcache_bytes: &[u8],
     winners: &BTreeMap<ContentDigest, WinnerRecord>,
 ) -> Result<u64, GfxError> {
@@ -459,7 +353,7 @@ pub fn persist_disk_cache(
     }
 
     if !winners.is_empty() {
-        let encoded = encode_winners(identity, winners)?;
+        let encoded = encode_winners(identity, target_fingerprint, winners)?;
         write_file_atomic(&paths.winners, &encoded).map_err(|err| {
             eprintln!(
                 "uvr-shader-tiers: failed persisting winners index {}: {err}",

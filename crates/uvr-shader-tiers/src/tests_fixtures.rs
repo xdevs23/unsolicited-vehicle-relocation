@@ -19,9 +19,9 @@ use uvr_gfx_core::{
 };
 use uvr_registry_core::LayerStore;
 use uvr_shader_core::{
-    BindingCount, BlockId, ContainerDecoder, DecodedContainer, IrBlock, IrModule, IsaLifter,
-    LoweringProfile, PipelineCompilerSlot, RegisterContract, ResourceBinding, ResourceKind,
-    ShaderError, ShaderStageTools, SpirvBinary, SpirvEmitter, WaveSize,
+    BindingCount, BlockId, ContainerDecoder, DecodedContainer, IrBlock, IrInst, IrModule, IrOp,
+    IrType, IsaLifter, LoweringProfile, PipelineCompilerSlot, RegisterContract, ResourceBinding,
+    ResourceKind, ShaderError, ShaderStageTools, SpirvBinary, SpirvEmitter, WaveSize,
 };
 
 use crate::register;
@@ -254,7 +254,11 @@ impl IsaLifter for StubLifter {
             mesh: None,
             blocks: vec![IrBlock {
                 id: BlockId(0),
-                instructions: Vec::new(),
+                instructions: vec![IrInst {
+                    result: None,
+                    result_type: IrType::Void,
+                    op: IrOp::Return,
+                }],
             }],
         })
     }

@@ -20,8 +20,8 @@ use crate::resolver::Tier1PipelineResolver;
 use crate::tests_boot_prewarm::build_notifying_tools;
 use crate::tests_cache_actor::empty_metadata;
 use crate::tests_fixtures::{
-    SampleGraphicsInput, TempCacheDir, build_tools, gpl_features, make_graphics_desc, owned_stages,
-    sample_compute_input, sample_identity,
+    SampleGraphicsInput, TempCacheDir, build_tools, gpl_features, make_graphics_desc,
+    mock_gpu_capabilities, owned_stages, sample_compute_input, sample_identity,
 };
 use crate::tests_inline_samplers::build_inline_sampler_tools;
 use crate::tests_mock::MockDevice;
@@ -295,8 +295,9 @@ fn dead_observed_entry_with_missing_stage_artifact_is_pruned_on_boot() {
 #[test]
 fn republishing_unchanged_ready_slot_does_not_reset_prewarm_or_observation_flags() {
     let saved = Latest::new(0);
+    let caps = mock_gpu_capabilities(gpl_features(), sample_identity(0x55, 1));
     let cache = match CacheStore::spawn(
-        ResolverCache::new(true, false, StartupCacheData::default()),
+        ResolverCache::new(&caps, true, false, StartupCacheData::default()),
         saved.reader(),
     ) {
         Ok(store) => store,
@@ -313,6 +314,7 @@ fn republishing_unchanged_ready_slot_does_not_reset_prewarm_or_observation_flags
                     handle,
                     tier: PipelineTier::Tier1Monolithic,
                     driver_cache_hit: false,
+                    compile_nanos: 0,
                     tier2_template: None,
                     metadata: empty_metadata(),
                     observed: None,
@@ -338,6 +340,7 @@ fn republishing_unchanged_ready_slot_does_not_reset_prewarm_or_observation_flags
                     handle: PipelineHandle::new(NonZeroU64::MIN.saturating_add(1)),
                     tier: PipelineTier::Tier1Monolithic,
                     driver_cache_hit: false,
+                    compile_nanos: 0,
                     tier2_template: None,
                     metadata: empty_metadata(),
                     observed: Some(crate::cache_types::ObservedPipelineInput {

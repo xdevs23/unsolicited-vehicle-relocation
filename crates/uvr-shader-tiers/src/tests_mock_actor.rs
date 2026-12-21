@@ -9,7 +9,8 @@ use uvr_actor::{
 };
 use uvr_gfx_core::{
     CreatedPipeline, GfxError, InputElementSummary, MemoryBudget, MemoryPressure, PipelineHandle,
-    PipelineLayoutDesc, PipelineLinkMode, PipelineRasterizerSummary, PixelFormat, SubmissionTicket,
+    PipelineLayoutDesc, PipelineLinkMode, PipelineRasterizerSummary, PipelineTimestampSample,
+    PixelFormat, SubmissionTicket,
 };
 
 use crate::cache_actor::map_actor_ask_error;
@@ -88,6 +89,7 @@ pub struct MockDeviceCounters {
     pub lto_behavior: MockLtoBehavior,
     pub fast_link_rendezvous: usize,
     pub driver_cache_hits: HashSet<MockCacheHitKind>,
+    pub pending_timestamps: Vec<PipelineTimestampSample>,
 }
 
 impl MockDeviceCounters {

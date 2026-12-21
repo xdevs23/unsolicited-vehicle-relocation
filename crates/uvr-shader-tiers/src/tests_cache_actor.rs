@@ -14,17 +14,21 @@ use uvr_gfx_core::{
     ReclaimOutcome, RecordedGpuOp, SamplerHeapSetHandle, SamplerHeapUpdate, StagingUploadResult,
     SubmissionTicket, Swapchain, SwapchainConfig, TimelinePoint,
 };
-use uvr_shader_core::LoweringTarget;
+use uvr_shader_core::{LoweringProfile, LoweringTarget};
 
 use crate::cache::{
     LibraryKind, PipelineCacheKind, PipelineInsertOrigin, PipelineMetadata, ReadyPipelineInsert,
     ResolverCache,
 };
 use crate::cache_actor::CacheStore;
+use crate::cost_model::{IrCharacteristics, Tier2Key};
 use crate::disk_cache::{StartupCacheData, Tier2Strategy};
 use crate::gpl_build::PipelineBuilder;
-use crate::tests_fixtures::{SampleGraphicsInput, build_tools};
+use crate::tests_fixtures::{
+    SampleGraphicsInput, build_tools, gpl_features, mock_gpu_capabilities, sample_identity,
+};
 use crate::tests_mock::MockDevice;
+use crate::tier2_build::build_graphics_tier2_template;
 use crate::worker::{CompletedTier2, WorkerDrain};
 
 fn nz(v: u64) -> NonZeroU64 {
@@ -224,8 +228,9 @@ impl GraphicsDevice for StopCacheOnOpDevice {
 #[test]
 fn cache_store_shutdown_and_take_handles_returns_error_after_actor_stop() {
     let saved = Latest::new(0);
+    let caps = mock_gpu_capabilities(gpl_features(), sample_identity(0x11, 1));
     let cache = match CacheStore::spawn(
-        ResolverCache::new(true, false, StartupCacheData::default()),
+        ResolverCache::new(&caps, true, false, StartupCacheData::default()),
         saved.reader(),
     ) {
         Ok(store) => store,
@@ -250,6 +255,7 @@ fn cache_store_shutdown_and_take_handles_returns_error_after_actor_stop() {
                     handle: pipe,
                     tier: PipelineTier::Tier1FastLinked,
                     driver_cache_hit: false,
+                    compile_nanos: 0,
                     tier2_template: None,
                     metadata: empty_metadata(),
                     observed: None,
@@ -295,7 +301,12 @@ fn insert_failure_after_cache_stop_destroys_fresh_handles_without_leaks() {
         let (mock_dev, counters) = MockDevice::new(true);
         let saved = Latest::new(0);
         let cache = match CacheStore::spawn(
-            ResolverCache::new(true, false, StartupCacheData::default()),
+            ResolverCache::new(
+                mock_dev.capabilities(),
+                true,
+                false,
+                StartupCacheData::default(),
+            ),
             saved.reader(),
         ) {
             Ok(store) => Arc::new(store),
@@ -335,11 +346,34 @@ fn insert_failure_after_cache_stop_destroys_fresh_handles_without_leaks() {
     }
 }
 
+fn sample_completed_tier2(
+    digest: ContentDigest,
+    handle: PipelineHandle,
+    build_us: u64,
+    profile: LoweringProfile,
+) -> CompletedTier2 {
+    CompletedTier2 {
+        key: Tier2Key {
+            kind: PipelineCacheKind::Graphics,
+            digest,
+        },
+        handle,
+        build_us,
+        compile_nanos: build_us * 1_000,
+        strategy: Tier2Strategy::LinkTimeOptimized,
+        profile,
+        ir_chars: IrCharacteristics::default(),
+    }
+}
+
 #[test]
 fn take_retiring_pipelines_cleans_pipeline_meta_and_preserves_newer_tickets() {
     let saved = Latest::new(0);
+    let caps = mock_gpu_capabilities(gpl_features(), sample_identity(0x61, 1));
+    let profile =
+        LoweringProfile::from_gpu_capabilities(&caps).for_tier(PipelineTier::Tier2Optimized);
     let cache = match CacheStore::spawn(
-        ResolverCache::new(true, true, StartupCacheData::default()),
+        ResolverCache::new(&caps, true, true, StartupCacheData::default()),
         saved.reader(),
     ) {
         Ok(store) => store,
@@ -352,7 +386,9 @@ fn take_retiring_pipelines_cleans_pipeline_meta_and_preserves_newer_tickets() {
     let second_old = PipelineHandle::new(nz(201));
     let second_new = PipelineHandle::new(nz(202));
 
-    for (key, handle) in [(first_key, first_old), (second_key, second_old)] {
+    for (tag, key, handle) in [(61u8, first_key, first_old), (62u8, second_key, second_old)] {
+        let input = SampleGraphicsInput::new(tag);
+        let stages = input.stages();
         assert!(
             cache
                 .insert_pipeline_ready(
@@ -362,7 +398,15 @@ fn take_retiring_pipelines_cleans_pipeline_meta_and_preserves_newer_tickets() {
                         handle,
                         tier: PipelineTier::Tier1FastLinked,
                         driver_cache_hit: false,
-                        tier2_template: None,
+                        compile_nanos: 1_000,
+                        tier2_template: Some(build_graphics_tier2_template(
+                            PipelineLayoutHandle::new(nz(1)),
+                            None,
+                            &input.desc,
+                            &input.variant,
+                            &stages,
+                            Vec::new(),
+                        )),
                         metadata: empty_metadata(),
                         observed: None,
                         origin: PipelineInsertOrigin::SyncDraw,
@@ -371,16 +415,16 @@ fn take_retiring_pipelines_cleans_pipeline_meta_and_preserves_newer_tickets() {
                 )
                 .is_ok()
         );
+        assert!(
+            cache
+                .lookup_pipeline(PipelineCacheKind::Graphics, key)
+                .is_ok()
+        );
     }
 
     let drain_first = match cache.apply_worker_drain(
         WorkerDrain {
-            completed: vec![CompletedTier2 {
-                key: first_key,
-                handle: first_new,
-                build_us: 100,
-                strategy: Tier2Strategy::LinkTimeOptimized,
-            }],
+            completed: vec![sample_completed_tier2(first_key, first_new, 100, profile)],
             failed: Vec::new(),
             cancelled: Vec::new(),
         },
@@ -395,15 +439,11 @@ fn take_retiring_pipelines_cleans_pipeline_meta_and_preserves_newer_tickets() {
             .finish_frame_boundary(
                 HashSet::new(),
                 WorkerDrain {
-                    completed: vec![CompletedTier2 {
-                        key: second_key,
-                        handle: second_new,
-                        build_us: 120,
-                        strategy: Tier2Strategy::LinkTimeOptimized,
-                    }],
+                    completed: vec![sample_completed_tier2(second_key, second_new, 120, profile)],
                     failed: Vec::new(),
                     cancelled: Vec::new(),
                 },
+                Vec::new(),
                 Some(in_flight_ticket),
             )
             .is_ok()

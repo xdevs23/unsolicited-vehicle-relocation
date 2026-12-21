@@ -5,11 +5,12 @@ use std::collections::BTreeMap;
 use uvr_gfx_core::{
     BUFFER_STRIDE_TABLE_BINDING, BUFFER_STRIDE_TABLE_DESCRIPTOR_SET, DescriptorBindingKind,
     DescriptorBindingShape, DrawVariantKey, GLOBAL_VA_TABLE_BINDING,
-    GLOBAL_VA_TABLE_DESCRIPTOR_SET, PipelineLayoutDesc, PipelineStateDescriptor,
-    RootArgumentLayout, ShaderStage, decode_resource_binding,
+    GLOBAL_VA_TABLE_DESCRIPTOR_SET, InlineSamplerBinding, PipelineLayoutDesc,
+    PipelineStateDescriptor, RootArgumentLayout, ShaderStage, decode_resource_binding,
 };
 use uvr_shader_core::ResourceKind;
 
+use crate::cache::PipelineMetadata;
 use crate::compile::{CompiledStageEntry, resolve_vertex_inputs};
 
 pub(crate) type CompiledStageList =
@@ -134,4 +135,25 @@ pub(crate) fn apply_vertex_input_semantics(
     let mut next_variant = variant.clone();
     next_variant.vertex_strides = vertex_strides;
     (Some(next_desc), Some(next_variant))
+}
+
+pub(crate) fn build_pipeline_metadata(
+    layout_desc: &PipelineLayoutDesc,
+    entries: &[&CompiledStageEntry],
+    root_layout: Option<&RootArgumentLayout>,
+    inline_samplers: Vec<InlineSamplerBinding>,
+    compute_workgroup_size: Option<[u32; 3]>,
+) -> PipelineMetadata {
+    let slots = stage_slot_counts(entries, root_layout);
+    PipelineMetadata {
+        descriptor_slot_count: slots.descriptor_slot_count,
+        sampler_slot_count: slots.sampler_slot_count,
+        table_slot_limits: slots.table_slot_limits,
+        sampler_table_slot_limits: slots.sampler_table_slot_limits,
+        inline_samplers,
+        uses_sampler_heap: layout_uses_sampler_heap(layout_desc),
+        uses_global_va_table: layout_uses_global_va_table(layout_desc),
+        uses_buffer_stride_table: layout_uses_buffer_stride_table(layout_desc),
+        compute_workgroup_size,
+    }
 }

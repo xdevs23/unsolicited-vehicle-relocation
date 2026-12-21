@@ -89,6 +89,7 @@ impl PrewarmContext {
                 handle: built_handle,
                 tier: pipeline.tier,
                 driver_cache_hit: pipeline.driver_cache_hit,
+                compile_nanos: pipeline.compile_nanos,
                 tier2_template: pipeline.tier2_template,
                 metadata: pipeline.metadata,
                 observed: None,

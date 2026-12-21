@@ -7,9 +7,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::SystemTime;
 
-use uvr_gfx_core::{ContentDigest, GfxError, PipelineCacheIdentity, ShaderStage};
+use uvr_gfx_core::{ContentDigest, GfxError, PipelineCacheIdentity, ShaderStage, StageBytecodeRef};
 
 use crate::bin_io::{BinReader, BinWriter};
+use crate::cache_actor::CacheStore;
 use crate::compile::CompiledStageEntry;
 use crate::disk_cache::{
     CacheDecodeFailure, cache_paths_for, cache_serialization_err, decode_envelope, sync_directory,
@@ -398,4 +399,44 @@ pub fn collect_protected_stage_hashes(
         }
     }
     hashes
+}
+
+pub(crate) struct StageRecordContext<'a> {
+    pub(crate) cache: &'a CacheStore,
+    pub(crate) cache_dir: Option<&'a Path>,
+    pub(crate) identity: &'a PipelineCacheIdentity,
+    pub(crate) target_fingerprint: ContentDigest,
+    pub(crate) persist_stage_artifacts: bool,
+}
+
+pub(crate) fn record_stage_artifact_if_needed(
+    ctx: &StageRecordContext<'_>,
+    stage_ref: StageBytecodeRef<'_>,
+    emitted_key: ContentDigest,
+    entry: &CompiledStageEntry,
+    only_if_missing_on_disk: bool,
+) {
+    let (true, Some(cache_dir)) = (ctx.persist_stage_artifacts, ctx.cache_dir) else {
+        return;
+    };
+    let compiler_fingerprint = stage_compiler_fingerprint();
+    let key = StageArtifactKey {
+        stage_digest: stage_ref.digest,
+        target_fingerprint: ctx.target_fingerprint,
+        compiler_fingerprint,
+    };
+    if only_if_missing_on_disk && stage_artifact_path(cache_dir, ctx.identity, key).exists() {
+        return;
+    }
+    ctx.cache.record_stage_artifact(StageArtifact {
+        stage: stage_ref.stage,
+        stage_digest: stage_ref.digest,
+        target_fingerprint: ctx.target_fingerprint,
+        compiler_fingerprint,
+        raw_bytecode: stage_ref.bytes.to_vec(),
+        compiled_variants: vec![PersistedCompiledVariant {
+            emitted_key,
+            entry: entry.clone(),
+        }],
+    });
 }

@@ -10,15 +10,19 @@ use uvr_gfx_core::{
     ContentDigest, GpuFeatureFlags, GraphicsDevice, PipelineCacheIdentity, PipelineHandle,
     PipelineLayoutHandle, PipelineLibraryHandle, PipelineResolverConfig, PipelineTier,
 };
+use uvr_shader_core::LoweringProfile;
 
-use crate::cache::{
-    PipelineCacheKind, PipelineInsertOrigin, ReadyPipelineInsert, ResolverCache, Tier2BuildTemplate,
-};
+use crate::cache::{PipelineCacheKind, PipelineInsertOrigin, ReadyPipelineInsert, ResolverCache};
 use crate::cache_actor::CacheStore;
-use crate::disk_cache::StartupCacheData;
+use crate::cost_model::{Tier2Candidate, Tier2Key};
+use crate::disk_cache::{StartupCacheData, Tier2Strategy};
 use crate::tests_cache_actor::empty_metadata;
-use crate::tests_fixtures::{SampleGraphicsInput, TempCacheDir, create_resolver_with};
+use crate::tests_fixtures::{
+    SampleGraphicsInput, TempCacheDir, build_tools, create_resolver_with, gpl_features,
+    mock_gpu_capabilities, sample_identity,
+};
 use crate::tests_mock::{MockDevice, MockLtoBehavior};
+use crate::tier2_build::{Tier2BuildEnv, build_graphics_tier2_template};
 use crate::worker::{CompileWorkerPool, HeadroomRegime, Tier2Job};
 
 fn nz(v: u64) -> NonZeroU64 {
@@ -28,21 +32,58 @@ fn nz(v: u64) -> NonZeroU64 {
     nz
 }
 
-fn sample_tier2_job(tag: u8, touch_count: u64) -> Tier2Job {
+fn sample_tier2_env(device: &Arc<MockDevice>) -> Tier2BuildEnv {
+    let saved = Latest::new(0);
+    let cache = match CacheStore::spawn(
+        ResolverCache::new(
+            device.capabilities(),
+            true,
+            true,
+            StartupCacheData::default(),
+        ),
+        saved.reader(),
+    ) {
+        Ok(store) => Arc::new(store),
+        Err(err) => panic!("failed spawning CacheStore: {err}"),
+    };
+    let (tools, _) = build_tools();
+    Tier2BuildEnv {
+        device: Arc::clone(device) as Arc<dyn GraphicsDevice>,
+        tools: Arc::new(tools),
+        cache,
+    }
+}
+
+fn sample_tier2_job(device: &MockDevice, tag: u8, touch_count: u64) -> Tier2Job {
     let input = SampleGraphicsInput::new(tag);
-    Tier2Job {
-        key: ContentDigest::from_bytes([tag; 32]),
-        layout: PipelineLayoutHandle::new(nz(1)),
-        gpl_libraries: Some([
+    let stages = input.stages();
+    let template = build_graphics_tier2_template(
+        PipelineLayoutHandle::new(nz(1)),
+        Some([
             PipelineLibraryHandle::new(nz(2)),
             PipelineLibraryHandle::new(nz(3)),
             PipelineLibraryHandle::new(nz(4)),
             PipelineLibraryHandle::new(nz(5)),
         ]),
-        desc: input.desc,
-        variant: input.variant,
-        compiled_stages: Vec::new(),
-        touch_count,
+        &input.desc,
+        &input.variant,
+        &stages,
+        Vec::new(),
+    );
+    let profile = LoweringProfile::from_gpu_capabilities(device.capabilities())
+        .for_tier(PipelineTier::Tier2Optimized);
+    Tier2Job {
+        key: Tier2Key {
+            kind: PipelineCacheKind::Graphics,
+            digest: ContentDigest::from_bytes([tag; 32]),
+        },
+        template,
+        candidate: Tier2Candidate {
+            profile,
+            strategy: Tier2Strategy::LinkTimeOptimized,
+        },
+        secondary_rank: touch_count,
+        tertiary_rank: 0,
     }
 }
 
@@ -126,12 +167,13 @@ fn cancel_pending_and_wait_racing_flush_and_drain() {
         Ok(w) => Arc::new(w),
         Err(err) => panic!("failed spawning compile pool A: {err}"),
     };
-    let job1 = sample_tier2_job(51, 10);
-    let job2 = sample_tier2_job(52, 5);
+    let env_a = sample_tier2_env(&dev_a);
+    let job1 = sample_tier2_job(&dev_a, 51, 10);
+    let job2 = sample_tier2_job(&dev_a, 52, 5);
     let key1 = job1.key;
     let key2 = job2.key;
-    assert_eq!(worker_a.enqueue_tier2(job1), Ok(()));
-    assert_eq!(worker_a.enqueue_tier2(job2), Ok(()));
+    assert_eq!(worker_a.enqueue_tier2(env_a.clone(), job1), Ok(()));
+    assert_eq!(worker_a.enqueue_tier2(env_a, job2), Ok(()));
     assert!(
         worker_a
             .set_regime_and_drain(HeadroomRegime::Open { concurrency: 1 })
@@ -202,8 +244,15 @@ fn cancel_pending_and_wait_racing_shutdown() {
         Ok(w) => Arc::new(w),
         Err(err) => panic!("failed spawning compile pool B: {err}"),
     };
-    assert_eq!(worker_b.enqueue_tier2(sample_tier2_job(53, 10)), Ok(()));
-    assert_eq!(worker_b.enqueue_tier2(sample_tier2_job(54, 5)), Ok(()));
+    let env_b = sample_tier2_env(&dev_b);
+    assert_eq!(
+        worker_b.enqueue_tier2(env_b.clone(), sample_tier2_job(&dev_b, 53, 10)),
+        Ok(())
+    );
+    assert_eq!(
+        worker_b.enqueue_tier2(env_b, sample_tier2_job(&dev_b, 54, 5)),
+        Ok(())
+    );
     assert!(
         worker_b
             .set_regime_and_drain(HeadroomRegime::Open { concurrency: 1 })
@@ -257,7 +306,11 @@ fn tier2_worker_drop_destroys_unapplied_and_dead_worker_resets_pending() {
         Ok(w) => w,
         Err(err) => panic!("failed spawning compile pool: {err}"),
     };
-    assert_eq!(worker.enqueue_tier2(sample_tier2_job(71, 8)), Ok(()));
+    let env = sample_tier2_env(&dev);
+    assert_eq!(
+        worker.enqueue_tier2(env, sample_tier2_job(&dev, 71, 8)),
+        Ok(())
+    );
     assert!(
         worker
             .set_regime_and_drain(HeadroomRegime::Open { concurrency: 1 })
@@ -271,19 +324,22 @@ fn tier2_worker_drop_destroys_unapplied_and_dead_worker_resets_pending() {
     assert!(snap.wait_idle_calls >= 1);
 
     let (stopped_dev, _) = MockDevice::new(true);
+    let stopped_env = sample_tier2_env(&stopped_dev);
+    let stopped_job = sample_tier2_job(&stopped_dev, 73, 2);
     let stopped_worker = match CompileWorkerPool::spawn(stopped_dev as Arc<dyn GraphicsDevice>) {
         Ok(w) => w,
         Err(err) => panic!("failed spawning compile pool: {err}"),
     };
     assert!(stopped_worker.shutdown_and_join().is_empty());
     assert_eq!(
-        stopped_worker.enqueue_tier2(sample_tier2_job(73, 2)),
+        stopped_worker.enqueue_tier2(stopped_env, stopped_job),
         Err(AskError::ActorStopped)
     );
 
     let saved = Latest::new(0);
+    let caps = mock_gpu_capabilities(gpl_features(), sample_identity(0x72, 1));
     let cache = match CacheStore::spawn(
-        ResolverCache::new(true, true, StartupCacheData::default()),
+        ResolverCache::new(&caps, true, true, StartupCacheData::default()),
         saved.reader(),
     ) {
         Ok(store) => store,
@@ -292,6 +348,7 @@ fn tier2_worker_drop_destroys_unapplied_and_dead_worker_resets_pending() {
     let key = ContentDigest::from_bytes([0x72; 32]);
     let handle = PipelineHandle::new(nz(301));
     let input = SampleGraphicsInput::new(72);
+    let stages = input.stages();
     assert!(
         cache
             .insert_pipeline_ready(
@@ -301,13 +358,15 @@ fn tier2_worker_drop_destroys_unapplied_and_dead_worker_resets_pending() {
                     handle,
                     tier: PipelineTier::Tier1FastLinked,
                     driver_cache_hit: false,
-                    tier2_template: Some(Box::new(Tier2BuildTemplate {
-                        layout: PipelineLayoutHandle::new(nz(1)),
-                        gpl_libraries: None,
-                        desc: input.desc,
-                        variant: input.variant,
-                        compiled_stages: Vec::new(),
-                    })),
+                    compile_nanos: 1_000,
+                    tier2_template: Some(build_graphics_tier2_template(
+                        PipelineLayoutHandle::new(nz(1)),
+                        None,
+                        &input.desc,
+                        &input.variant,
+                        &stages,
+                        Vec::new(),
+                    )),
                     metadata: empty_metadata(),
                     observed: None,
                     origin: PipelineInsertOrigin::SyncDraw,
@@ -328,7 +387,13 @@ fn tier2_worker_drop_destroys_unapplied_and_dead_worker_resets_pending() {
     };
     assert!(second.tier2_job.is_some());
     assert_eq!(cache.stats().tier2_pending, 1);
-    assert_eq!(cache.mark_tier2_enqueue_failed(key), Ok(()));
+    assert_eq!(
+        cache.mark_tier2_enqueue_failed(Tier2Key {
+            kind: PipelineCacheKind::Graphics,
+            digest: key,
+        }),
+        Ok(())
+    );
     assert_eq!(cache.stats().tier2_pending, 0);
     assert!(
         cache

@@ -157,8 +157,13 @@ impl CacheSnapshotContext {
                 }
             }
             if vk_changed || winners_changed {
-                let vk_bytes =
-                    persist_disk_cache(&self.cache_dir, &identity, &vkcache_bytes, &winners)?;
+                let vk_bytes = persist_disk_cache(
+                    &self.cache_dir,
+                    &identity,
+                    self.target_fingerprint,
+                    &vkcache_bytes,
+                    &winners,
+                )?;
                 saved_bytes = saved_bytes.saturating_add(vk_bytes);
             }
             Ok(saved_bytes)

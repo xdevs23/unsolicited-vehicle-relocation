@@ -8,7 +8,8 @@ use uvr_gfx_core::{
     ContentDigest, DrawVariantKey, FrameOptimizationReport, FramePaceSample, GfxError,
     GpuFeatureFlags, GraphicsDevice, GraphicsResolveOutcome, InlineSamplerBinding,
     PipelineCacheStats, PipelineHandle, PipelineResolver, PipelineResolverConfig,
-    PipelineStateDescriptor, ResolvedPipeline, StageBytecodeOwned, StageBytecodeRef,
+    PipelineStateDescriptor, PipelineTimestampSample, QueueRole, ResolvedPipeline,
+    StageBytecodeOwned, StageBytecodeRef,
 };
 use uvr_shader_core::{LoweringTarget, ShaderStageTools};
 
@@ -29,6 +30,7 @@ use crate::prewarm::{PrewarmContext, schedule_observed_prewarm, schedule_pso_reg
 use crate::snapshot_worker::{
     CacheSnapshotContext, CacheSnapshotWorker, PersistedCacheState, SnapshotWorkerError,
 };
+use crate::tier2_build::Tier2BuildEnv;
 use crate::worker::CompileWorkerPool;
 
 pub(crate) fn map_snapshot_error(err: SnapshotWorkerError) -> GfxError {
@@ -38,14 +40,21 @@ pub(crate) fn map_snapshot_error(err: SnapshotWorkerError) -> GfxError {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TimestampQueryMode {
+    Supported,
+    Unsupported,
+}
+
 pub struct Tier1PipelineResolver {
     pub(crate) device: Arc<dyn GraphicsDevice>,
-    tools: Arc<ShaderStageTools>,
+    pub(crate) tools: Arc<ShaderStageTools>,
     target: LoweringTarget,
     target_fingerprint: ContentDigest,
     pub(crate) cache_dir: Option<PathBuf>,
     pub(crate) gpl_active: bool,
     enable_tier2: bool,
+    timestamp_mode: TimestampQueryMode,
     pub(crate) async_graphics_compile: bool,
     headroom: HeadroomMonitor,
     pub(crate) worker: CompileWorkerPool,
@@ -65,6 +74,13 @@ impl Tier1PipelineResolver {
         let gpl_active = caps.features.contains(
             GpuFeatureFlags::GRAPHICS_PIPELINE_LIBRARY | GpuFeatureFlags::GPL_FAST_LINKING,
         );
+        let timestamp_mode = if caps.supports_timestamp_queries(QueueRole::Graphics)
+            || caps.supports_timestamp_queries(QueueRole::Compute)
+        {
+            TimestampQueryMode::Supported
+        } else {
+            TimestampQueryMode::Unsupported
+        };
         let startup = config
             .cache_dir
             .as_deref()
@@ -88,7 +104,7 @@ impl Tier1PipelineResolver {
         let disk_cache_saved_bytes = Latest::new(0);
         let cache = Arc::new(
             CacheStore::spawn(
-                ResolverCache::new(gpl_active, config.enable_tier2, startup),
+                ResolverCache::new(caps, gpl_active, config.enable_tier2, startup),
                 disk_cache_saved_bytes.reader(),
             )
             .map_err(|err| map_actor_spawn_error("cache", &err))?,
@@ -118,6 +134,7 @@ impl Tier1PipelineResolver {
             cache_dir: config.cache_dir.clone(),
             gpl_active,
             enable_tier2: config.enable_tier2,
+            timestamp_mode,
             async_graphics_compile: config.async_graphics_compile,
             headroom: HeadroomMonitor::new(),
             worker,
@@ -130,6 +147,14 @@ impl Tier1PipelineResolver {
             startup_observed,
         );
         Ok(resolver)
+    }
+
+    pub(crate) fn tier2_build_env(&self) -> Tier2BuildEnv {
+        Tier2BuildEnv {
+            device: Arc::clone(&self.device),
+            tools: Arc::clone(&self.tools),
+            cache: Arc::clone(&self.cache),
+        }
     }
 
     pub(crate) fn prewarm_context(&self) -> PrewarmContext {
@@ -245,7 +270,13 @@ impl PipelineResolver for Tier1PipelineResolver {
         &self,
         sample: FramePaceSample,
     ) -> Result<FrameOptimizationReport, GfxError> {
-        if !self.worker.has_work_or_drain() && !self.cache.has_retiring_pipelines() {
+        let needs_timing_poll = self.enable_tier2
+            && (self.timestamp_mode == TimestampQueryMode::Supported
+                || self.cache.has_pending_timings_or_evaluations());
+        if !self.worker.has_work_or_drain()
+            && !self.cache.has_retiring_pipelines()
+            && !needs_timing_poll
+        {
             return Ok(FrameOptimizationReport::default());
         }
         let budget_snapshot = self.device.refresh_memory_budgets()?;
@@ -257,6 +288,12 @@ impl PipelineResolver for Tier1PipelineResolver {
             cpu_sample,
         );
         self.apply_frame_boundary(sample.latest_gpu_ticket, regime)
+    }
+
+    fn record_pipeline_timings(&self, samples: &[PipelineTimestampSample]) {
+        if self.enable_tier2 {
+            self.cache.record_pipeline_timings(samples);
+        }
     }
 
     fn flush_and_persist_cache(&self) -> Result<u64, GfxError> {

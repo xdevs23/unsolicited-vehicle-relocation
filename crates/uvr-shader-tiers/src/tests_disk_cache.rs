@@ -81,7 +81,13 @@ fn verify_mismatch_corrupt_vkcache_and_cleanup(
     if let Err(err) = fs::write(&blocking_file, b"x") {
         panic!("failed writing blocking file: {err}");
     }
-    let write_err = persist_disk_cache(&blocking_file, &id_a, b"payload", &BTreeMap::new());
+    let write_err = persist_disk_cache(
+        &blocking_file,
+        &id_a,
+        ContentDigest::default(),
+        b"payload",
+        &BTreeMap::new(),
+    );
     assert_eq!(
         write_err,
         Err(GfxError::PipelineFailed {
