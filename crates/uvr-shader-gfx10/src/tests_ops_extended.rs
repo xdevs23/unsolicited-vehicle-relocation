@@ -92,7 +92,7 @@ fn lifts_v_cvt_f32_ubyte0_through_3_in_vop1_and_vop3_with_clamp() {
             )
         })
         .count();
-    assert_eq!(mask_count, 5);
+    assert_eq!(mask_count, 4);
 
     let f32_converts = ops
         .iter()
@@ -100,7 +100,7 @@ fn lifts_v_cvt_f32_ubyte0_through_3_in_vop1_and_vop3_with_clamp() {
             i.result_type == IrType::Scalar(ScalarType::F32) && matches!(i.op, IrOp::Convert { .. })
         })
         .count();
-    assert_eq!(f32_converts, 5);
+    assert_eq!(f32_converts, 4);
 
     let clamp_count = ops
         .iter()
@@ -433,7 +433,7 @@ fn lifts_sop1_bcnt0_and_bitset_32_and_64() {
                 op: UnaryOp::BitCount,
                 ..
             }
-        )) >= 3
+        )) >= 1
     );
     assert!(has_bin(ScalarType::U32, BinaryOp::BitOr));
     assert!(has_bin(ScalarType::U64, BinaryOp::BitOr));

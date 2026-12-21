@@ -25,7 +25,7 @@ const fn subgroup_has_side_effects(op: SubgroupOp) -> bool {
     }
 }
 
-const fn is_side_effecting(op: &IrOp) -> bool {
+pub(crate) const fn is_side_effecting(op: &IrOp) -> bool {
     match op {
         IrOp::BufferStore { .. }
         | IrOp::BufferAtomic { .. }

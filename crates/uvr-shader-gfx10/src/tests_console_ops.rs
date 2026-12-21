@@ -255,7 +255,7 @@ fn lifts_v_cvt_pkrtz_f16_f32_and_compressed_mrt0_export() {
         .iter()
         .filter(|i| i.result_type == vec2_f16 && matches!(i.op, IrOp::Bitcast { .. }))
         .count();
-    assert_eq!(unpack_bitcast_count, 4);
+    assert_eq!(unpack_bitcast_count, 2);
 
     let f16_extract_count = ops
         .iter()
@@ -263,7 +263,7 @@ fn lifts_v_cvt_pkrtz_f16_f32_and_compressed_mrt0_export() {
             i.result_type == IrType::Scalar(ScalarType::F16) && matches!(i.op, IrOp::Extract { .. })
         })
         .count();
-    assert_eq!(f16_extract_count, 6);
+    assert_eq!(f16_extract_count, 4);
 
     let f16_to_f32_count = ops
         .iter()
@@ -271,7 +271,7 @@ fn lifts_v_cvt_pkrtz_f16_f32_and_compressed_mrt0_export() {
             i.result_type == IrType::Scalar(ScalarType::F32) && matches!(i.op, IrOp::Convert { .. })
         })
         .count();
-    assert_eq!(f16_to_f32_count, 6);
+    assert_eq!(f16_to_f32_count, 4);
 
     assert!(ops.iter().any(|i| matches!(
         i.op,

@@ -26,6 +26,9 @@ mod descriptor_track;
 mod inline_sampler;
 mod ir_dce;
 mod ir_lane_fold;
+mod ir_select_cse;
+mod ir_select_fold;
+mod ir_select_guard;
 mod lift;
 mod lift_atomic;
 mod lift_bindings;
@@ -139,6 +142,8 @@ mod tests_ir_eval_float;
 mod tests_ir_eval_ops;
 #[cfg(test)]
 mod tests_ir_lane_fold;
+#[cfg(test)]
+mod tests_ir_select_fold;
 #[cfg(test)]
 mod tests_ir_shrink;
 #[cfg(test)]

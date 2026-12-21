@@ -180,7 +180,7 @@ fn cond_branch_routing_true_and_false_arms_separately_on_same_slot() {
             .iter()
             .filter(|inst| matches!(inst.op, IrOp::Select { .. }))
             .count();
-        assert_eq!(select_count, 2);
+        assert_eq!(select_count, 1);
         assert!(matches!(
             module.blocks[1].instructions.last().map(|i| &i.op),
             Some(IrOp::Branch { target: BlockId(2) })
