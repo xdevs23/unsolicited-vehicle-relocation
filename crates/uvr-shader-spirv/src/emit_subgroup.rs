@@ -184,6 +184,13 @@ impl Emitter<'_> {
             }
             2 => {
                 let pred = self.arg_single(args, 1)?;
+                if self.types.is_const_bool(pred, true) {
+                    let id = self
+                        .builder
+                        .group_non_uniform_broadcast_first(res_ty, None, scope, val)
+                        .map_err(|_| self.err(EmissionErrorKind::BuilderFailed))?;
+                    return Ok(EmittedValue::Single(id));
+                }
                 let u32_ty = self.types.scalar_ty(&mut self.builder, ScalarType::U32);
                 let bool_ty = self.types.scalar_ty(&mut self.builder, ScalarType::Bool);
                 let vec4_u32 = self
@@ -197,38 +204,41 @@ impl Emitter<'_> {
                     .builder
                     .composite_extract(u32_ty, None, ballot, [0])
                     .map_err(|_| self.err(EmissionErrorKind::BuilderFailed))?;
-                let hi = self
-                    .builder
-                    .composite_extract(u32_ty, None, ballot, [1])
-                    .map_err(|_| self.err(EmissionErrorKind::BuilderFailed))?;
                 let zero = self.types.const_u32(&mut self.builder, 0);
                 let has_lo = self
                     .builder
                     .i_not_equal(bool_ty, None, lo, zero)
                     .map_err(|_| self.err(EmissionErrorKind::BuilderFailed))?;
-                let has_hi = self
-                    .builder
-                    .i_not_equal(bool_ty, None, hi, zero)
-                    .map_err(|_| self.err(EmissionErrorKind::BuilderFailed))?;
                 let lane_lo = self.glsl_ext_inst(u32_ty, GLOp::FindILsb, &[lo])?;
-                let lane_hi_rel = self.glsl_ext_inst(u32_ty, GLOp::FindILsb, &[hi])?;
-                let w32 = self.types.const_u32(&mut self.builder, WAVE32_LANES);
-                let lane_hi = self
-                    .builder
-                    .i_add(u32_ty, None, lane_hi_rel, w32)
-                    .map_err(|_| self.err(EmissionErrorKind::BuilderFailed))?;
                 let safe_lane_lo = self
                     .builder
                     .select(u32_ty, None, has_lo, lane_lo, zero)
                     .map_err(|_| self.err(EmissionErrorKind::BuilderFailed))?;
-                let safe_lane_hi = self
-                    .builder
-                    .select(u32_ty, None, has_hi, lane_hi, zero)
-                    .map_err(|_| self.err(EmissionErrorKind::BuilderFailed))?;
-                let lane = self
-                    .builder
-                    .select(u32_ty, None, has_lo, safe_lane_lo, safe_lane_hi)
-                    .map_err(|_| self.err(EmissionErrorKind::BuilderFailed))?;
+                let lane = if self.effective_native_subgroup_size() <= WAVE32_LANES {
+                    safe_lane_lo
+                } else {
+                    let hi = self
+                        .builder
+                        .composite_extract(u32_ty, None, ballot, [1])
+                        .map_err(|_| self.err(EmissionErrorKind::BuilderFailed))?;
+                    let has_hi = self
+                        .builder
+                        .i_not_equal(bool_ty, None, hi, zero)
+                        .map_err(|_| self.err(EmissionErrorKind::BuilderFailed))?;
+                    let lane_hi_rel = self.glsl_ext_inst(u32_ty, GLOp::FindILsb, &[hi])?;
+                    let w32 = self.types.const_u32(&mut self.builder, WAVE32_LANES);
+                    let lane_hi = self
+                        .builder
+                        .i_add(u32_ty, None, lane_hi_rel, w32)
+                        .map_err(|_| self.err(EmissionErrorKind::BuilderFailed))?;
+                    let safe_lane_hi = self
+                        .builder
+                        .select(u32_ty, None, has_hi, lane_hi, zero)
+                        .map_err(|_| self.err(EmissionErrorKind::BuilderFailed))?;
+                    self.builder
+                        .select(u32_ty, None, has_lo, safe_lane_lo, safe_lane_hi)
+                        .map_err(|_| self.err(EmissionErrorKind::BuilderFailed))?
+                };
                 let id = self
                     .builder
                     .group_non_uniform_shuffle(res_ty, None, scope, val, lane)

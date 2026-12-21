@@ -248,6 +248,11 @@ impl TypeCache {
     }
 
     #[must_use]
+    pub fn is_const_bool(&self, word: Word, value: bool) -> bool {
+        self.bool_consts[usize::from(value)] == Some(word)
+    }
+
+    #[must_use]
     pub fn const_u32(&mut self, builder: &mut Builder, value: u32) -> Word {
         self.const_bit32(builder, ScalarType::U32, value)
     }

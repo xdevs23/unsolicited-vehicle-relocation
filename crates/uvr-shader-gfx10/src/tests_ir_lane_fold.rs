@@ -134,7 +134,7 @@ fn folds_ballot_lane_extraction_and_dce_drops_ballot() {
 }
 
 #[test]
-fn preserves_constant_true_ballot_as_opaque_exec_mask() {
+fn preserves_constant_true_ballot_as_opaque_exec_mask_for_partial_wave() {
     let mut module = empty_module(vec![
         inst(1, ScalarType::U64, IrOp::Const { bits: 0 }),
         inst(2, ScalarType::U64, IrOp::Const { bits: 1 }),
@@ -193,6 +193,7 @@ fn preserves_constant_true_ballot_as_opaque_exec_mask() {
             },
         ),
     ]);
+    module.workgroup_size = [16, 1, 1];
 
     fold_lane_mask_bits(&mut module);
     let select = module.blocks[0]
@@ -204,6 +205,91 @@ fn preserves_constant_true_ballot_as_opaque_exec_mask() {
         Some(IrOp::Select {
             cond: ValueId(9),
             ..
+        })
+    ));
+}
+
+#[test]
+fn folds_full_wave_compute_entry_ballot_select_to_true_branch() {
+    let mut module = empty_module(vec![
+        inst(1, ScalarType::U64, IrOp::Const { bits: 0 }),
+        inst(2, ScalarType::U64, IrOp::Const { bits: 1 }),
+        inst(3, ScalarType::Bool, IrOp::Const { bits: 1 }),
+        inst(
+            4,
+            ScalarType::U32,
+            IrOp::Subgroup {
+                op: SubgroupOp::LaneId,
+                args: Vec::new(),
+            },
+        ),
+        inst(5, ScalarType::U64, IrOp::Convert { value: ValueId(4) }),
+        inst(
+            6,
+            ScalarType::U64,
+            IrOp::Subgroup {
+                op: SubgroupOp::Ballot,
+                args: vec![ValueId(3)],
+            },
+        ),
+        inst(
+            7,
+            ScalarType::U64,
+            IrOp::Binary {
+                op: BinaryOp::ShrLogical,
+                lhs: ValueId(6),
+                rhs: ValueId(5),
+            },
+        ),
+        inst(
+            8,
+            ScalarType::U64,
+            IrOp::Binary {
+                op: BinaryOp::BitAnd,
+                lhs: ValueId(7),
+                rhs: ValueId(2),
+            },
+        ),
+        inst(
+            9,
+            ScalarType::Bool,
+            IrOp::Compare {
+                predicate: ComparePredicate::Ne,
+                lhs: ValueId(8),
+                rhs: ValueId(1),
+            },
+        ),
+        inst(
+            10,
+            ScalarType::U64,
+            IrOp::Select {
+                cond: ValueId(9),
+                if_true: ValueId(2),
+                if_false: ValueId(1),
+            },
+        ),
+        inst(
+            11,
+            ScalarType::U64,
+            IrOp::Binary {
+                op: BinaryOp::Add,
+                lhs: ValueId(10),
+                rhs: ValueId(2),
+            },
+        ),
+    ]);
+
+    fold_lane_mask_bits(&mut module);
+    let add = module.blocks[0]
+        .instructions
+        .iter()
+        .find(|i| i.result == Some(ValueId(11)));
+    assert!(matches!(
+        add.map(|i| &i.op),
+        Some(IrOp::Binary {
+            op: BinaryOp::Add,
+            lhs: ValueId(2),
+            rhs: ValueId(2),
         })
     ));
 }

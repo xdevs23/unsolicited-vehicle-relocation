@@ -2,9 +2,14 @@
 
 use std::collections::BTreeMap;
 
-use uvr_shader_core::{BinaryOp, IrInst, IrOp, IrType, ScalarType, SubgroupOp, ValueId, WaveSize};
+use uvr_registry_core::LayerStore;
+use uvr_shader_core::{
+    BinaryOp, DecodedContainer, IrInst, IrOp, IrType, IsaLifterSlot, RegisterContract, ScalarType,
+    ShaderStage, SubgroupOp, ValueId, WaveSize,
+};
 
 use crate::opcodes::{SOP1_OP_MOV_B32, SOPP_OP_ENDPGM};
+use crate::register;
 use crate::tests_exec_waterfall::{lift_compute, mubuf_store_dword, sop1, sopp};
 
 const SRC_LITERAL: u8 = 255;
@@ -128,6 +133,37 @@ fn lifts_ds_bpermute_b32_returning_zero_for_disabled_source_lanes() {
     assert_eq!(table[&masked.1].op, IrOp::Const { bits: 0 });
 }
 
+fn lift_bpermute_partial(words: &[u32], workgroup_size: [u32; 3]) -> Vec<IrInst> {
+    let container = DecodedContainer {
+        stage: ShaderStage::Compute,
+        hw_stage: ShaderStage::Compute,
+        bytecode: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        bindings: Vec::new(),
+        register_contract: RegisterContract {
+            user_sgpr_count: 12,
+            input_vgpr_count: 4,
+            wave_size: WaveSize::Wave32,
+            workgroup_size,
+            workgroup_id_enables: [false; 3],
+            interpolants: Vec::new(),
+            vertex_inputs: Vec::new(),
+            fragment_attr_locations: Vec::new(),
+            mesh: None,
+        },
+        user_sgpr_layout: uvr_shader_core::UserSgprLayout::default(),
+        content_digest: [0x66u8; 32],
+    };
+    let mut store = LayerStore::new();
+    register(&mut store);
+    let Ok(lifter) = store.one::<IsaLifterSlot>() else {
+        panic!("gfx10 lifter must be registered");
+    };
+    let Ok(module) = lifter.lift(&container, None) else {
+        panic!("expected partial-workgroup compute shader to lift cleanly");
+    };
+    module.blocks[0].instructions.clone()
+}
+
 #[test]
 fn lifts_ds_bpermute_b32_in_entry_block_before_first_exec_write_using_entry_ballot() {
     let mut words = Vec::new();
@@ -137,7 +173,7 @@ fn lifts_ds_bpermute_b32_in_entry_block_before_first_exec_write_using_entry_ball
     words.extend_from_slice(&[sop1(SOP1_OP_MOV_B32, 126, SRC_LITERAL), 0b0001]);
     words.extend_from_slice(&mubuf_store_dword(2, 0));
     words.push(sopp(SOPP_OP_ENDPGM, 0));
-    let ops = lift_bpermute(&words);
+    let ops = lift_bpermute_partial(&words, [16, 1, 1]);
     let table = defs(&ops);
 
     assert!(ops.iter().any(|inst| matches!(

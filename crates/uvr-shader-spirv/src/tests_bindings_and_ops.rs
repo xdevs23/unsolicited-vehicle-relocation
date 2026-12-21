@@ -297,6 +297,15 @@ fn atomic_tail_insts() -> Vec<uvr_shader_core::IrInst> {
             },
         ),
         val(
+            13,
+            IrType::Scalar(ScalarType::Bool),
+            IrOp::Compare {
+                predicate: uvr_shader_core::ComparePredicate::Ne,
+                lhs: ValueId(11),
+                rhs: ValueId(0),
+            },
+        ),
+        val(
             12,
             u32_t,
             IrOp::BufferAtomic {
@@ -304,7 +313,7 @@ fn atomic_tail_insts() -> Vec<uvr_shader_core::IrInst> {
                 binding_index: 0,
                 byte_offset: ValueId(0),
                 value: ValueId(11),
-                predicate: Some(ValueId(2)),
+                predicate: Some(ValueId(13)),
             },
         ),
         void_op(IrOp::BufferStore {

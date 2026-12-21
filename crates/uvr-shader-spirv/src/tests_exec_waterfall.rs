@@ -172,7 +172,7 @@ fn two_arg_broadcast_first_guards_find_ilsb_shuffle_with_zero_and_validates() {
         panic!("Wave32 native 2-arg BroadcastFirst must emit");
     };
     validate_spirv(&w32_bin.words);
-    assert_shuffle_lane_guarded_with_zero(&decode_spirv_module(&w32_bin.words), 1, true);
+    assert_shuffle_lane_guarded_with_zero(&decode_spirv_module(&w32_bin.words), 1, false);
 
     let w64_mod = build_predicated_broadcast_first_module(WaveSize::Wave64);
     let Ok(w64_native) = emit_via_registry(&w64_mod, &target_wave64_native()) else {

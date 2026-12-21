@@ -18,6 +18,12 @@ impl Emitter<'_> {
         let Some(cond) = pred else {
             return body(self);
         };
+        if self.types.is_const_bool(cond, true) {
+            return body(self);
+        }
+        if self.types.is_const_bool(cond, false) {
+            return Ok(());
+        }
         let then_label = self.builder.id();
         let merge_label = self.builder.id();
         self.builder
@@ -57,6 +63,12 @@ impl Emitter<'_> {
         let Some(cond) = pred else {
             return body(self);
         };
+        if self.types.is_const_bool(cond, true) {
+            return body(self);
+        }
+        if self.types.is_const_bool(cond, false) {
+            return self.emit_const_word(0, result_type);
+        }
         let res_ty = self.types.ir_type(&mut self.builder, result_type)?;
         let zero = self.emit_const_word(0, result_type)?;
         let pre_label = self.current_label;
