@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 
 use std::collections::BTreeMap;
-use std::fmt::{self, Write as _};
+use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, ErrorKind, Write as _};
 use std::mem::size_of;
@@ -12,10 +12,15 @@ use uvr_gfx_core::{
     ContentDigest, GfxError, GraphicsDevice, PipelineCacheIdentity, PipelineErrorKind,
 };
 
+use crate::disk_cache_prune::{
+    cache_identity_stem, cleanup_stale_temp_files, prune_stale_identity_caches,
+    remove_file_ignoring_not_found,
+};
 use crate::observed_cache::{ObservedPipelineMap, load_observed_manifest};
+use crate::stage_cache::stage_compiler_fingerprint;
 
 const VKCACHE_MAGIC: [u8; 4] = *b"UVRC";
-const VKCACHE_VERSION: u32 = 1;
+const VKCACHE_VERSION: u32 = 2;
 const WINNERS_MAGIC: [u8; 4] = *b"UVR2";
 const WINNERS_VERSION: u32 = 1;
 pub(crate) const DIGEST_LEN: usize = blake3::OUT_LEN;
@@ -39,6 +44,7 @@ pub enum CacheDecodeFailure {
     ChecksumMismatch,
     InvalidHeader,
     IdentityMismatch,
+    CompilerMismatch,
     PayloadMalformed,
 }
 
@@ -49,6 +55,7 @@ impl fmt::Display for CacheDecodeFailure {
             Self::ChecksumMismatch => "checksum mismatch",
             Self::InvalidHeader => "invalid cache header or version",
             Self::IdentityMismatch => "device or driver identity mismatch",
+            Self::CompilerMismatch => "shader compiler fingerprint mismatch",
             Self::PayloadMalformed => "malformed cache payload",
         };
         f.write_str(label)
@@ -96,16 +103,7 @@ pub struct CachePaths {
 
 #[must_use]
 pub fn cache_paths_for(cache_dir: &Path, identity: &PipelineCacheIdentity) -> CachePaths {
-    let mut uuid_hex = String::with_capacity(identity.cache_uuid.len() * 2);
-    for byte in identity.cache_uuid {
-        if let Err(err) = write!(&mut uuid_hex, "{byte:02x}") {
-            eprintln!("uvr-shader-tiers: failed formatting cache uuid: {err}");
-        }
-    }
-    let stem = format!(
-        "{:04x}-{:04x}-{:08x}-{uuid_hex}",
-        identity.vendor_id, identity.device_id, identity.driver_version
-    );
+    let stem = cache_identity_stem(identity);
     CachePaths {
         vkcache: cache_dir.join(format!("{stem}.vkcache")),
         winners: cache_dir.join(format!("{stem}.winners")),
@@ -177,13 +175,15 @@ pub(crate) fn decode_envelope<'a>(
     Ok((count_or_len, &content[header_len..]))
 }
 
-pub fn encode_vkcache(
+pub(crate) fn encode_vkcache_for_compiler(
     identity: &PipelineCacheIdentity,
+    compiler_fingerprint: ContentDigest,
     payload: &[u8],
 ) -> Result<Vec<u8>, GfxError> {
     let payload_len = u32::try_from(payload.len()).map_err(|_| cache_serialization_err())?;
     let total_len = envelope_header_len(identity.cache_uuid.len())
-        .checked_add(payload.len())
+        .checked_add(DIGEST_LEN)
+        .and_then(|n| n.checked_add(payload.len()))
         .and_then(|n| n.checked_add(DIGEST_LEN))
         .ok_or_else(cache_serialization_err)?;
     let mut buf = Vec::with_capacity(total_len);
@@ -194,10 +194,18 @@ pub fn encode_vkcache(
         identity,
         payload_len,
     );
+    buf.extend_from_slice(compiler_fingerprint.as_bytes());
     buf.extend_from_slice(payload);
     let digest = blake3::hash(&buf);
     buf.extend_from_slice(digest.as_bytes());
     Ok(buf)
+}
+
+pub fn encode_vkcache(
+    identity: &PipelineCacheIdentity,
+    payload: &[u8],
+) -> Result<Vec<u8>, GfxError> {
+    encode_vkcache_for_compiler(identity, stage_compiler_fingerprint(), payload)
 }
 
 pub fn decode_vkcache<'a>(
@@ -208,10 +216,17 @@ pub fn decode_vkcache<'a>(
         decode_envelope(VKCACHE_MAGIC, VKCACHE_VERSION, expected_identity, raw)?;
     let expected_len =
         usize::try_from(payload_len).map_err(|_| CacheDecodeFailure::PayloadMalformed)?;
-    if body.len() != expected_len {
+    let Some(expected_body_len) = DIGEST_LEN.checked_add(expected_len) else {
+        return Err(CacheDecodeFailure::PayloadMalformed);
+    };
+    if body.len() != expected_body_len {
         return Err(CacheDecodeFailure::PayloadMalformed);
     }
-    Ok(body)
+    let (compiler_bytes, payload) = body.split_at(DIGEST_LEN);
+    if compiler_bytes != stage_compiler_fingerprint().as_bytes() {
+        return Err(CacheDecodeFailure::CompilerMismatch);
+    }
+    Ok(payload)
 }
 
 pub fn encode_winners(
@@ -272,45 +287,6 @@ pub fn decode_winners(
     Ok(out)
 }
 
-fn remove_temp_file(tmp_path: &Path) {
-    if let Err(rm_err) = fs::remove_file(tmp_path)
-        && rm_err.kind() != ErrorKind::NotFound
-    {
-        eprintln!(
-            "uvr-shader-tiers: failed removing temp cache {}: {rm_err}",
-            tmp_path.display()
-        );
-    }
-}
-
-fn cleanup_stale_temp_files(cache_dir: &Path) {
-    let entries = match fs::read_dir(cache_dir) {
-        Ok(iter) => iter,
-        Err(err) if err.kind() == ErrorKind::NotFound => return,
-        Err(err) => {
-            eprintln!(
-                "uvr-shader-tiers: failed scanning cache dir {} for stale temp files: {err}",
-                cache_dir.display()
-            );
-            return;
-        }
-    };
-    for entry_res in entries {
-        let Ok(entry) = entry_res else {
-            continue;
-        };
-        let path = entry.path();
-        if let Some(name) = entry.file_name().to_str()
-            && (name.contains(".tmp.")
-                || path
-                    .extension()
-                    .is_some_and(|ext| ext.eq_ignore_ascii_case("tmp")))
-        {
-            remove_temp_file(&path);
-        }
-    }
-}
-
 pub(crate) fn sync_directory(dir: &Path) -> io::Result<()> {
     File::open(dir)?.sync_all()
 }
@@ -340,11 +316,11 @@ pub(crate) fn write_file_atomic_with_dir_sync(
             file.sync_all()
         });
     if let Err(err) = write_res {
-        remove_temp_file(&tmp_path);
+        remove_file_ignoring_not_found(&tmp_path, "temp cache");
         return Err(err);
     }
     if let Err(err) = fs::rename(&tmp_path, target) {
-        remove_temp_file(&tmp_path);
+        remove_file_ignoring_not_found(&tmp_path, "temp cache");
         return Err(err);
     }
     if sync_parent_dir {
@@ -389,6 +365,7 @@ pub struct StartupCacheData {
 pub fn load_startup_cache(cache_dir: &Path, device: &dyn GraphicsDevice) -> StartupCacheData {
     cleanup_stale_temp_files(cache_dir);
     let identity = device.capabilities().pipeline_cache_id;
+    prune_stale_identity_caches(cache_dir, &identity);
     let paths = cache_paths_for(cache_dir, &identity);
     cleanup_stale_temp_files(&paths.stages_dir);
 
@@ -404,6 +381,7 @@ pub fn load_startup_cache(cache_dir: &Path, device: &dyn GraphicsDevice) -> Star
                         "uvr-shader-tiers: ignoring unusable pipeline cache {}: {err}",
                         paths.vkcache.display()
                     );
+                    remove_file_ignoring_not_found(&paths.vkcache, "unusable pipeline cache");
                     (0, None)
                 }
             },
@@ -413,6 +391,7 @@ pub fn load_startup_cache(cache_dir: &Path, device: &dyn GraphicsDevice) -> Star
                     "uvr-shader-tiers: rejecting pipeline cache {}: {reason}",
                     paths.vkcache.display()
                 );
+                remove_file_ignoring_not_found(&paths.vkcache, "stale pipeline cache");
                 (0, None)
             }
         },

@@ -7,11 +7,13 @@ use std::sync::Arc;
 use std::thread;
 
 use uvr_gfx_core::{
-    GfxError, GpuFeatureFlags, PipelineCacheIdentity, PipelineErrorKind, PipelineResolverConfig,
-    PipelineTier,
+    ContentDigest, GfxError, GpuFeatureFlags, PipelineCacheIdentity, PipelineErrorKind,
+    PipelineResolverConfig, PipelineTier,
 };
 
-use crate::disk_cache::{cache_paths_for, decode_vkcache, encode_vkcache, persist_disk_cache};
+use crate::disk_cache::{
+    CacheDecodeFailure, cache_paths_for, decode_vkcache, encode_vkcache, persist_disk_cache,
+};
 use crate::tests_fixtures::{SampleGraphicsInput, TempCacheDir, create_resolver_with};
 use crate::tests_mock::{MockDevice, MockExportBehavior};
 
@@ -23,21 +25,6 @@ fn verify_mismatch_corrupt_vkcache_and_cleanup(
     config: &PipelineResolverConfig,
 ) {
     let stages = input.stages();
-    let id_b = PipelineCacheIdentity {
-        driver_version: 99,
-        ..id_a
-    };
-    let (dev_mismatch, counters_mismatch) = MockDevice::with_identity(features, id_b);
-    let mismatch = create_resolver_with(dev_mismatch, config);
-    let mismatch_stats = match mismatch.stats() {
-        Ok(s) => s,
-        Err(err) => panic!("mismatch stats failed: {err}"),
-    };
-    assert_eq!(mismatch_stats.disk_cache_loaded_bytes, 0);
-    assert_eq!(mismatch_stats.warm_winners_loaded, 0);
-    assert_eq!(counters_mismatch.snapshot().imported_cache_blobs.len(), 0);
-    drop(mismatch);
-
     let paths = cache_paths_for(temp_dir, &id_a);
     let stale_tmp = temp_dir.join(".stale.vkcache.tmp.9999.0");
     if let Err(err) = fs::write(&stale_tmp, b"partial") {
@@ -65,12 +52,30 @@ fn verify_mismatch_corrupt_vkcache_and_cleanup(
     assert_eq!(corrupt_stats.disk_cache_loaded_bytes, 0);
     assert_eq!(corrupt_stats.warm_winners_loaded, 0);
     assert!(!stale_tmp.exists());
+    assert!(!paths.vkcache.exists());
     assert_eq!(counters_corrupt.snapshot().imported_cache_blobs.len(), 0);
     assert!(
         corrupt
             .resolve_graphics(&input.desc, &input.variant, &stages)
             .is_ok()
     );
+    drop(corrupt);
+
+    let id_b = PipelineCacheIdentity {
+        driver_version: 99,
+        ..id_a
+    };
+    let (dev_mismatch, counters_mismatch) = MockDevice::with_identity(features, id_b);
+    let mismatch = create_resolver_with(dev_mismatch, config);
+    let mismatch_stats = match mismatch.stats() {
+        Ok(s) => s,
+        Err(err) => panic!("mismatch stats failed: {err}"),
+    };
+    assert_eq!(mismatch_stats.disk_cache_loaded_bytes, 0);
+    assert_eq!(mismatch_stats.warm_winners_loaded, 0);
+    assert_eq!(counters_mismatch.snapshot().imported_cache_blobs.len(), 0);
+    assert!(!paths.winners.exists());
+    drop(mismatch);
 
     let blocking_file = temp_dir.join("not_a_dir");
     if let Err(err) = fs::write(&blocking_file, b"x") {
@@ -421,4 +426,60 @@ fn concurrent_persist_cache_snapshot_and_shutdown_serialize_without_stale_rollba
     drop(resolver);
 
     verify_persisted_vkcache_and_reload(&temp.path, features, id, &config, &latest_blob);
+}
+
+#[test]
+fn startup_cache_rejects_stale_compiler_vkcache_and_prunes_old_driver_entries() {
+    let temp = TempCacheDir::new("self-clean");
+    let features = GpuFeatureFlags::TIMELINE_SEMAPHORE | GpuFeatureFlags::DYNAMIC_RENDERING;
+    let active_id = PipelineCacheIdentity {
+        vendor_id: 0x8086,
+        device_id: 0xE20B,
+        cache_uuid: [0x22; 16],
+        driver_version: 20,
+    };
+    let old_driver_id = PipelineCacheIdentity {
+        driver_version: 19,
+        cache_uuid: [0x11; 16],
+        ..active_id
+    };
+    let other_gpu_id = PipelineCacheIdentity {
+        vendor_id: 0x1002,
+        device_id: 0x744C,
+        cache_uuid: [0x33; 16],
+        driver_version: 1,
+    };
+
+    let active_paths = cache_paths_for(&temp.path, &active_id);
+    let old_paths = cache_paths_for(&temp.path, &old_driver_id);
+    let other_paths = cache_paths_for(&temp.path, &other_gpu_id);
+
+    let stale_vk = match crate::disk_cache::encode_vkcache_for_compiler(
+        &active_id,
+        ContentDigest::from_bytes([0xAB; 32]),
+        b"STALE-COMPILER-VKCACHE",
+    ) {
+        Ok(bytes) => bytes,
+        Err(err) => panic!("encode stale compiler vkcache failed: {err}"),
+    };
+    assert_eq!(
+        decode_vkcache(&active_id, &stale_vk),
+        Err(CacheDecodeFailure::CompilerMismatch)
+    );
+    assert!(fs::create_dir_all(&old_paths.stages_dir).is_ok());
+    assert!(fs::write(old_paths.stages_dir.join("old.stage"), b"old").is_ok());
+    assert!(fs::write(&old_paths.vkcache, b"old-driver").is_ok());
+    assert!(fs::write(&old_paths.observed, b"old-obs").is_ok());
+    assert!(fs::write(&other_paths.vkcache, b"other-gpu").is_ok());
+    assert!(fs::write(&active_paths.vkcache, &stale_vk).is_ok());
+
+    let (dev, counters) = MockDevice::with_identity(features, active_id);
+    let loaded = crate::disk_cache::load_startup_cache(&temp.path, dev.as_ref());
+    assert_eq!(loaded.loaded_vkcache_bytes, 0);
+    assert_eq!(counters.snapshot().imported_cache_blobs.len(), 0);
+    assert!(!active_paths.vkcache.exists());
+    assert!(!old_paths.vkcache.exists());
+    assert!(!old_paths.observed.exists());
+    assert!(!old_paths.stages_dir.exists());
+    assert!(other_paths.vkcache.exists());
 }

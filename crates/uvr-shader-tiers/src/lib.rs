@@ -10,6 +10,7 @@ mod cache_types;
 mod codec;
 mod compile;
 mod disk_cache;
+mod disk_cache_prune;
 mod gpl_build;
 mod gpl_link;
 mod headroom;
