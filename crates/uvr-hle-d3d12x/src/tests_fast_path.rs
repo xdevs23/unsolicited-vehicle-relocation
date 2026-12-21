@@ -1,5 +1,9 @@
 // SPDX-License-Identifier: MIT
 
+#[path = "tests_fast_path_hardening.rs"]
+mod hardening;
+
+use std::hint::black_box;
 use std::sync::Arc;
 use std::thread;
 
@@ -28,6 +32,31 @@ use crate::tests::pso_tests::{bytecode_ref, make_dummy_dxbc};
 use crate::tests::render_present_tests::{committed_resource, ok_slot, tex2d_desc};
 use crate::tests::uma_device_tests::StaticPipelineResolverFactory;
 use crate::tests::{create_com_obj, create_device_with_iid, make_proxy, ptr_u64};
+
+fn overwrite_stack<T>(slot: &mut T, value: T) {
+    *slot = black_box(value);
+}
+
+fn to_u64(value: usize) -> u64 {
+    match u64::try_from(value) {
+        Ok(v) => v,
+        Err(err) => panic!("usize to u64 overflow: {err}"),
+    }
+}
+
+fn to_u32(value: usize) -> u32 {
+    match u32::try_from(value) {
+        Ok(v) => v,
+        Err(err) => panic!("usize to u32 overflow: {err}"),
+    }
+}
+
+fn to_usize(value: u32) -> usize {
+    match usize::try_from(value) {
+        Ok(v) => v,
+        Err(err) => panic!("u32 to usize overflow: {err}"),
+    }
+}
 
 fn ret(module: &D3D12XModule, obj: CreatedComObject, slot: u16, args: &[u64]) -> u64 {
     module
@@ -60,7 +89,7 @@ fn create_const_root_sig(module: &D3D12XModule, dev: CreatedComObject) -> u64 {
         panic!("root signature serialize failed");
     };
     let mut out = 0u64;
-    let len = u64::try_from(blob.len()).unwrap_or(0);
+    let len = to_u64(blob.len());
     create_com_obj(
         module,
         dev,
@@ -309,8 +338,7 @@ fn local_recording_preserves_fifo_order_stack_safety_and_overflow_flush() {
     );
     let mut rtv_stack = [rtv_slot0];
     ok_slot(&f.module, cmd, 50, &[1, ptr_u64(rtv_stack.as_ptr()), 0, 0]);
-    rtv_stack[0] = 0;
-    assert_eq!(rtv_stack[0], 0);
+    overwrite_stack(&mut rtv_stack[0], 0);
 
     let mut vp_stack = D3D12Viewport {
         top_left_x: 0.0,
@@ -321,13 +349,11 @@ fn local_recording_preserves_fifo_order_stack_safety_and_overflow_flush() {
         max_depth: 1.0,
     };
     ok_slot(&f.module, cmd, 21, &[1, ptr_u64(&raw const vp_stack)]);
-    vp_stack.width = 999.0;
-    assert!(vp_stack.width > 900.0);
+    overwrite_stack(&mut vp_stack.width, 999.0);
 
     let mut rc_stack = [0x1111_0001u32, 0x2222_0002];
     ok_slot(&f.module, cmd, 40, &[0, 2, ptr_u64(rc_stack.as_ptr()), 0]);
-    rc_stack[0] = 0xBAD0_BAD0;
-    assert_eq!(rc_stack[0], 0xBAD0_BAD0);
+    overwrite_stack(&mut rc_stack[0], 0xBAD0_BAD0);
     ok_slot(&f.module, cmd, 12, &[3, 1, 0, 0]);
 
     ok_slot(
@@ -362,10 +388,7 @@ fn local_recording_preserves_fifo_order_stack_safety_and_overflow_flush() {
         .iter()
         .filter(|op| matches!(op, RecordedGpuOp::Draw { .. }))
         .count();
-    assert_eq!(
-        draw_count,
-        usize::try_from(total_extra_draws + 1).unwrap_or(0)
-    );
+    assert_eq!(draw_count, to_usize(total_extra_draws + 1));
     let push_dwords = collect_first_push_dwords(&snap.submitted_ops);
     assert_eq!(push_dwords.first().copied(), Some(0x1111_0001));
     assert_eq!(push_dwords.get(1).copied(), Some(1));
@@ -424,7 +447,7 @@ fn parallel_multithreaded_command_list_recording_submits_all_draws_in_order() {
                     ok_slot(m, cmd, 25, &[ptr_u64(&raw const pso)]);
                     ok_slot(m, cmd, 20, &[4]);
                     ok_slot(m, cmd, 50, &[1, ptr_u64(rtv.as_ptr()), 0, 0]);
-                    let base = u32::try_from(w + 1).unwrap_or(1) * 1000;
+                    let base = to_u32(w + 1) * 1000;
                     for d in 0..draws_per_worker {
                         ok_slot(m, cmd, 38, &[0, u64::from(base + d), 0]);
                         ok_slot(m, cmd, 12, &[3, 1, 0, 0]);
@@ -447,15 +470,12 @@ fn parallel_multithreaded_command_list_recording_submits_all_draws_in_order() {
         &f.module,
         f.queue,
         10,
-        &[
-            u64::try_from(ptrs.len()).unwrap_or(0),
-            ptr_u64(ptrs.as_ptr()),
-        ],
+        &[to_u64(ptrs.len()), ptr_u64(ptrs.as_ptr())],
     );
 
     let expected: Vec<u32> = (1..=worker_count)
         .flat_map(|w| {
-            let base = u32::try_from(w).unwrap_or(1) * 1000;
+            let base = to_u32(w) * 1000;
             (0..draws_per_worker).map(move |d| base + d)
         })
         .collect();

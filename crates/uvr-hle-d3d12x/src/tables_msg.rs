@@ -33,20 +33,24 @@ use crate::state::{
 use crate::uma_image_sync::ImageDigestCommit;
 use crate::uma_mirror::{UmaStagingPrep, UmaStagingSnapshot};
 
+const COM_ARGS_INLINE_CAPACITY: usize = 10;
+
 pub(crate) enum ComArgs {
-    Inline { values: [u64; 10], len: u8 },
+    Inline {
+        values: [u64; COM_ARGS_INLINE_CAPACITY],
+        len: u8,
+    },
     Heap(Vec<u64>),
 }
 
 impl ComArgs {
     pub(crate) fn from_slice(args: &[u64]) -> Self {
-        if args.len() <= 10 {
-            let mut values = [0u64; 10];
+        if let Ok(len) = u8::try_from(args.len())
+            && args.len() <= COM_ARGS_INLINE_CAPACITY
+        {
+            let mut values = [0u64; COM_ARGS_INLINE_CAPACITY];
             values[..args.len()].copy_from_slice(args);
-            Self::Inline {
-                values,
-                len: u8::try_from(args.len()).unwrap_or(0),
-            }
+            Self::Inline { values, len }
         } else {
             Self::Heap(args.to_vec())
         }
@@ -400,7 +404,7 @@ pub(crate) enum TablesMsg {
     PipelinedDevice(PipelinedDeviceOp),
     FlushCommandList {
         handle: u64,
-        extra: Option<PipelinedCmdOp>,
+        extra: PipelinedCmdOp,
         reply: ReplySender<ComCallOutcome>,
     },
     Export(ExportTablesMsg),

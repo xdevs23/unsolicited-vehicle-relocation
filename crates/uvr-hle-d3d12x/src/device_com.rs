@@ -22,14 +22,10 @@ use crate::device_resources::{
     create_reserved_resource,
 };
 use crate::device_views::{
-    handle_check_feature_support, handle_get_adapter_luid, handle_get_copyable_footprints,
-    handle_get_custom_heap_properties, handle_get_descriptor_increment_size,
-    handle_get_frame_statistics_x, handle_get_resource_allocation_info, handle_wait_frame_event_x,
+    handle_check_feature_support, handle_get_adapter_luid, handle_wait_frame_event_x,
+    try_invoke_stateless_device_slot,
 };
-use crate::error::{
-    D3D12XError, HRESULT_D3D12_ERROR_DRIVER_VERSION_MISMATCH, HRESULT_E_INVALIDARG,
-    HRESULT_E_POINTER, HRESULT_S_OK,
-};
+use crate::error::{D3D12XError, HRESULT_E_INVALIDARG, HRESULT_E_POINTER};
 use crate::fast_views::FenceAtomicState;
 use crate::guids::DEVICE_IIDS;
 use crate::heap_com::{create_descriptor_heap, create_heap};
@@ -81,8 +77,10 @@ fn dispatch_device_slot(
     args: &[u64],
     live_guest_mem: bool,
 ) -> ComCallOutcome {
+    if let Some(outcome) = try_invoke_stateless_device_slot(services, slot, args) {
+        return outcome;
+    }
     match slot {
-        7 => com_ok(1),
         8 | 48 => create_command_queue(tables, handle, args, 2),
         9 => create_command_allocator(tables, handle, args),
         10 => create_pipeline_state(
@@ -103,7 +101,6 @@ fn dispatch_device_slot(
         ),
         12 => create_command_list(tables, handle, args, false),
         13 => handle_check_feature_support(tables, handle, args),
-        15 => handle_get_descriptor_increment_size(args),
         16 => create_root_signature(tables, handle, args),
         17 => handle_create_cbv(tables, handle, args, live_guest_mem),
         18 => handle_create_srv_or_uav(tables, handle, args, false, live_guest_mem),
@@ -123,22 +120,10 @@ fn dispatch_device_slot(
         ),
         23 => handle_copy_descriptors(tables, handle, args, live_guest_mem),
         24 => handle_copy_descriptors_simple(tables, handle, args, live_guest_mem),
-        25 | 56 | 68 | 108 => {
-            let calc = services.surface_layout_calculator();
-            handle_get_resource_allocation_info(
-                args,
-                slot != 25,
-                matches!(slot, 68 | 108),
-                calc.as_deref(),
-            )
-        }
-        26 => handle_get_custom_heap_properties(args),
         28 => create_heap(tables, handle, args, 2),
         29 | 110 => create_placed_resource(services, tables, handle, args, 6),
         30 => create_reserved_resource(services, tables, handle, args, 4),
-        34 | 35 | 37 | 40 | 46 | 50 | 65 | 71 | 74 | 78 | 79 | 111 | 130 => com_ok(HRESULT_S_OK),
         36 => create_fence(tables, handle, args),
-        38 | 72 | 112 => handle_get_copyable_footprints(args),
         39 => create_query_heap(tables, handle, args),
         41 => create_command_signature(tables, handle, args),
         43 => handle_get_adapter_luid(tables, handle, args),
@@ -153,7 +138,6 @@ fn dispatch_device_slot(
         51 => create_command_list(tables, handle, args, true),
         54 => create_heap(tables, handle, args, 3),
         55 => create_reserved_resource(services, tables, handle, args, 5),
-        57 | 67 => com_ok(HRESULT_D3D12_ERROR_DRIVER_VERSION_MISMATCH),
         62 => create_pipeline_state(
             services,
             tables,
@@ -166,7 +150,6 @@ fn dispatch_device_slot(
         73 => create_command_list_x(tables, handle, args),
         75 => create_command_queue(tables, handle, args, 3),
         80 => handle_wait_frame_event_x(tables, handle, args),
-        81 => handle_get_frame_statistics_x(args),
         86 => create_pipeline_state(
             services,
             tables,
@@ -411,6 +394,9 @@ fn create_pipeline_state(
     if let Err(err) = insert_unique(&mut tables.pipeline_states, handle, state) {
         return com_err(&err);
     }
+    tables
+        .fast_views
+        .insert_pipeline_state(handle, Arc::clone(&descriptor_for_hint));
     if let Some(resolver) = tables.pipeline_resolver_for(device_handle) {
         let mut stages = Vec::with_capacity(descriptor_for_hint.stage_digests.len());
         for &(stage, digest) in &descriptor_for_hint.stage_digests {
@@ -448,14 +434,7 @@ fn create_fence(tables: &mut ObjectTables, device_handle: u64, args: &[u64]) -> 
         Err(err) => return com_err(&err),
     };
     let atomic = Arc::new(FenceAtomicState::new(initial_value, flags));
-    let state = FenceState {
-        meta: ObjectMeta::default(),
-        device_handle,
-        atomic: Arc::clone(&atomic),
-        pending_signals: Vec::new(),
-        pending_events: Vec::new(),
-        pending_triggers: Vec::new(),
-    };
+    let state = FenceState::new(device_handle, Arc::clone(&atomic));
     if let Err(err) = insert_unique(&mut tables.fences, handle, state) {
         return com_err(&err);
     }

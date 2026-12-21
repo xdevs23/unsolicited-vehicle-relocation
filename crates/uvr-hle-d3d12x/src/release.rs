@@ -228,8 +228,6 @@ fn remove_descriptor_heap(tables: &mut ObjectTables, handle: u64) -> ReleaseOutc
                     .retain(|&h, _| h < heap.cpu_start || h >= heap.cpu_end);
             }
             D3D12_DESCRIPTOR_HEAP_TYPE_RTV => {
-                dev.rtv_views
-                    .retain(|&h, _| h < heap.cpu_start || h >= heap.cpu_end);
                 tables.fast_views.retain_rtv_views_outside(
                     heap.device_handle,
                     heap.cpu_start,
@@ -237,8 +235,6 @@ fn remove_descriptor_heap(tables: &mut ObjectTables, handle: u64) -> ReleaseOutc
                 );
             }
             D3D12_DESCRIPTOR_HEAP_TYPE_DSV => {
-                dev.dsv_views
-                    .retain(|&h, _| h < heap.cpu_start || h >= heap.cpu_end);
                 tables.fast_views.retain_dsv_views_outside(
                     heap.device_handle,
                     heap.cpu_start,
@@ -332,7 +328,10 @@ pub(crate) fn remove_com_object(
             tables.fast_views.remove_root_signature(handle);
             drop(tables.root_signatures.remove(&handle));
         }
-        Some(ComInterfaceId::D3D12PipelineState) => drop(tables.pipeline_states.remove(&handle)),
+        Some(ComInterfaceId::D3D12PipelineState) => {
+            tables.fast_views.remove_pipeline_state(handle);
+            drop(tables.pipeline_states.remove(&handle));
+        }
         Some(ComInterfaceId::D3D12QueryHeap) => drop(tables.query_heaps.remove(&handle)),
         Some(ComInterfaceId::D3D12CommandSignature) => {
             tables.fast_views.remove_command_signature(handle);

@@ -9,15 +9,15 @@ use std::sync::Arc;
 use uvr_gfx_core::{
     DrawVariantKey, PipelineKind, PipelineStateDescriptor, PixelFormat, PrimitiveTopology,
 };
-use uvr_guest_mem::{arg_u32_at, read_unaligned};
+use uvr_guest_mem::arg_u32_at;
 use uvr_runtime_core::{ComCallOutcome, DxMetricKind};
 
 use crate::abi::{D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, D3D12IndexBufferView, D3D12VertexBufferView};
 use crate::cmdlist_apply_ops::apply_primitive_topology;
 use crate::cmdlist_com::require_open_cmd;
-use crate::error::{D3D12XError, HRESULT_E_INVALIDARG, HRESULT_S_OK};
+use crate::cmdlist_decode::{decode_index_buffer_view, decode_vertex_buffers};
+use crate::error::{D3D12XError, HRESULT_S_OK};
 use crate::fast_cmd_ops::DecodedIndirectArgs;
-use crate::fast_cmdlist::decode_vertex_buffers;
 use crate::object_com::{com_err, com_ok};
 use crate::pso_enums::{decode_dxgi_format, decode_primitive_topology};
 use crate::state::{
@@ -347,15 +347,9 @@ pub(crate) fn cmd_ia_set_index_buffer(
     handle: u64,
     args: &[u64],
 ) -> ComCallOutcome {
-    let view_ptr = args.first().copied().unwrap_or(0);
-    let view = if view_ptr == 0 {
-        None
-    } else {
-        // SAFETY: Caller passed `pView` as `const D3D12_INDEX_BUFFER_VIEW *`.
-        let Ok(v) = (unsafe { read_unaligned::<D3D12IndexBufferView>(view_ptr) }) else {
-            return com_ok(HRESULT_E_INVALIDARG);
-        };
-        Some(v)
+    let view = match decode_index_buffer_view(args) {
+        Ok(v) => v,
+        Err(outcome) => return outcome,
     };
     apply_index_buffer(tables, handle, view)
 }

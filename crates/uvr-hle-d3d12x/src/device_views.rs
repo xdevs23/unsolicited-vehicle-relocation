@@ -16,24 +16,55 @@ use crate::abi::{
     align_up_u64, custom_heap_properties, descriptor_increment_size, effective_mip_levels,
     format_block_dim, format_bytes_per_element,
 };
-use crate::error::{D3D12XError, HRESULT_E_INVALIDARG, HRESULT_S_OK};
+use crate::error::{
+    D3D12XError, HRESULT_D3D12_ERROR_DRIVER_VERSION_MISMATCH, HRESULT_E_INVALIDARG, HRESULT_S_OK,
+};
 use crate::object_com::{com_err, com_ok, write_sret};
 use crate::resource_alloc::compute_resource_allocation_info_with_layout;
 use crate::state::ObjectTables;
+use crate::state_services::D3D12XServices;
+
+pub(crate) fn try_invoke_stateless_device_slot(
+    services: &D3D12XServices,
+    slot: u16,
+    args: &[u64],
+) -> Option<ComCallOutcome> {
+    match slot {
+        7 => Some(com_ok(1)),
+        15 => Some(handle_get_descriptor_increment_size(args)),
+        25 | 56 | 68 | 108 => {
+            let calc = services.surface_layout_calculator();
+            Some(handle_get_resource_allocation_info(
+                args,
+                slot != 25,
+                matches!(slot, 68 | 108),
+                calc.as_deref(),
+            ))
+        }
+        26 => Some(handle_get_custom_heap_properties(args)),
+        34 | 35 | 37 | 40 | 46 | 50 | 65 | 71 | 74 | 78 | 79 | 111 | 130 => {
+            Some(com_ok(HRESULT_S_OK))
+        }
+        38 | 72 | 112 => Some(handle_get_copyable_footprints(args)),
+        57 | 67 => Some(com_ok(HRESULT_D3D12_ERROR_DRIVER_VERSION_MISMATCH)),
+        81 => Some(handle_get_frame_statistics_x(args)),
+        _ => None,
+    }
+}
 
 pub fn handle_get_descriptor_increment_size(args: &[u64]) -> ComCallOutcome {
     let heap_type = arg_u32_at(args, 0).unwrap_or(0);
     com_ok(u64::from(descriptor_increment_size(heap_type)))
 }
 
-pub fn handle_get_adapter_luid(tables: &ObjectTables, handle: u64, args: &[u64]) -> ComCallOutcome {
+pub(crate) fn write_adapter_luid_sret(args: &[u64], luid: Option<D3D12Luid>) -> ComCallOutcome {
     let ret_ptr = args.first().copied().unwrap_or(0);
-    let luid = tables
-        .devices
-        .get(&handle)
-        .map_or_else(D3D12Luid::default, |dev| dev.luid);
     // SAFETY: Caller passed hidden return pointer `ret_ptr` for `LUID` via MSVC x64 `sret` ABI.
-    unsafe { write_sret(ret_ptr, luid) }
+    unsafe { write_sret(ret_ptr, luid.unwrap_or_default()) }
+}
+
+pub fn handle_get_adapter_luid(tables: &ObjectTables, handle: u64, args: &[u64]) -> ComCallOutcome {
+    write_adapter_luid_sret(args, tables.devices.get(&handle).map(|dev| dev.luid))
 }
 
 pub fn handle_get_custom_heap_properties(args: &[u64]) -> ComCallOutcome {

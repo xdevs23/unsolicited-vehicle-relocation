@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: MIT
 
+use std::sync::Arc;
+
 use uvr_gfx_core::{
-    BarrierStage, ImageSubresourceRange, PixelFormat, PrimitiveTopology, ScissorOp, ViewportOp,
+    BarrierStage, ImageSubresourceRange, PipelineStateDescriptor, PixelFormat, PrimitiveTopology,
+    ScissorOp, ViewportOp,
 };
 use uvr_runtime_core::{ComCallOutcome, DxMetricKind};
 
@@ -18,17 +21,13 @@ use crate::state_services::D3D12XServices;
 pub(crate) fn apply_clear_state(
     tables: &mut ObjectTables,
     handle: u64,
-    pso_handle: Option<u64>,
+    bound_pso: Option<Arc<PipelineStateDescriptor>>,
 ) -> ComCallOutcome {
-    let bound_pso = pso_handle.and_then(|h| tables.pso_descriptor(h));
     let cmd = match require_open_cmd(tables.command_lists.get_mut(&handle), handle) {
         Ok(c) => c,
         Err(outcome) => return outcome,
     };
     cmd.clear_dynamic_state(bound_pso, true);
-    if let Some(fast) = tables.fast_views.command_list(handle) {
-        fast.sync_root_sigs(None, None);
-    }
     com_ok(HRESULT_S_OK)
 }
 
@@ -131,14 +130,13 @@ pub(crate) fn apply_primitive_topology(
 pub(crate) fn apply_pipeline_state(
     tables: &mut ObjectTables,
     handle: u64,
-    pso_handle: Option<u64>,
+    bound_pso: Option<Arc<PipelineStateDescriptor>>,
 ) -> ComCallOutcome {
-    let descriptor = pso_handle.and_then(|h| tables.pso_descriptor(h));
     let cmd = match require_open_cmd(tables.command_lists.get_mut(&handle), handle) {
         Ok(c) => c,
         Err(outcome) => return outcome,
     };
-    cmd.bound_pso = descriptor;
+    cmd.bound_pso = bound_pso;
     cmd.pso_set = true;
     com_ok(HRESULT_S_OK)
 }
@@ -180,9 +178,6 @@ pub(crate) fn apply_root_signature(
         cmd.compute_root_constants.clear();
         cmd.compute_root_constant_overlay.clear();
         cmd.bound_compute_root_sig = rs_handle;
-    }
-    if let Some(fast) = tables.fast_views.command_list(handle) {
-        fast.set_bound_root_sig(graphics, rs_handle);
     }
     com_ok(HRESULT_S_OK)
 }

@@ -3,7 +3,7 @@
 use std::mem::size_of;
 
 use uvr_gfx_core::{ScissorOp, ViewportOp};
-use uvr_guest_mem::{arg_u32_at, read_f32_slice, read_slice, read_unaligned, validate_range};
+use uvr_guest_mem::{arg_u32_at, read_f32_slice, read_unaligned, validate_range};
 use uvr_runtime_core::ComCallOutcome;
 
 use crate::abi::{D3D12_COMMAND_LIST_TYPE_BUNDLE, D3D12Rect, D3D12Viewport};
@@ -12,6 +12,10 @@ use crate::cmdlist_apply_ops::{
     apply_viewports,
 };
 use crate::cmdlist_com::require_open_cmd;
+use crate::cmdlist_decode::{
+    RootConstantTarget, decode_clear_rtv_args, max_push_constant_dwords, read_root_32bit_constants,
+    validate_root_constant_target,
+};
 use crate::error::{D3D12XError, HRESULT_E_INVALIDARG, HRESULT_S_OK};
 use crate::object_com::{com_err, com_ok};
 use crate::state::ObjectTables;
@@ -212,22 +216,6 @@ fn write_root_constants(
     Ok(())
 }
 
-#[derive(Clone, Copy)]
-enum RootConstantTarget {
-    Bound { flat_offset: usize },
-    Deferred,
-}
-
-fn max_deferred_root_constant_dwords(tables: &ObjectTables, device_handle: u64) -> u32 {
-    tables
-        .devices
-        .get(&device_handle)
-        .and_then(|dev| dev.gpu_device.as_ref())
-        .map_or(D3D12_MAX_ROOT_SIGNATURE_DWORDS, |gpu| {
-            gpu.capabilities().limits.max_push_constants_size / 4
-        })
-}
-
 fn resolve_root_constant_target(
     tables: &ObjectTables,
     handle: u64,
@@ -247,39 +235,23 @@ fn resolve_root_constant_target(
     } else {
         cmd.bound_compute_root_sig
     };
-    let Some(rs_handle) = bound_rs else {
-        let max_dwords = max_deferred_root_constant_dwords(tables, cmd.device_handle);
-        if dest_offset
-            .checked_add(count)
-            .is_none_or(|end| end > max_dwords)
-        {
-            return Err(com_ok(HRESULT_E_INVALIDARG));
-        }
-        return Ok(RootConstantTarget::Deferred);
-    };
-    let Some(rs) = tables.root_signatures.get(&rs_handle) else {
-        return Err(com_ok(HRESULT_E_INVALIDARG));
-    };
-    let layout = &rs.root_argument_layout;
-    let (Some(push_offset), Some(param_count)) = (
-        layout.push_offset_dwords(root_param_index),
-        layout.constant_count(root_param_index),
-    ) else {
-        return Err(com_ok(HRESULT_E_INVALIDARG));
-    };
-    if dest_offset
-        .checked_add(count)
-        .is_none_or(|end| end > param_count)
-    {
-        return Err(com_ok(HRESULT_E_INVALIDARG));
-    }
-    let Some(flat_offset) = push_offset
-        .checked_add(dest_offset)
-        .and_then(|off| usize::try_from(off).ok())
-    else {
-        return Err(com_ok(HRESULT_E_INVALIDARG));
-    };
-    Ok(RootConstantTarget::Bound { flat_offset })
+    let max_dwords = max_push_constant_dwords(
+        tables
+            .devices
+            .get(&cmd.device_handle)
+            .and_then(|dev| dev.gpu_device.as_ref()),
+    );
+    let layout = bound_rs
+        .and_then(|rs_handle| tables.root_signatures.get(&rs_handle))
+        .map(|rs| &rs.root_argument_layout);
+    validate_root_constant_target(
+        bound_rs,
+        max_dwords,
+        layout,
+        root_param_index,
+        dest_offset,
+        count,
+    )
 }
 
 pub(crate) fn record_root_constant_values(
@@ -393,19 +365,10 @@ pub(crate) fn cmd_set_root_32bit_constants(
     if count == 0 {
         return com_ok(HRESULT_S_OK);
     }
-    let Some(byte_len) = usize::try_from(count).ok().and_then(|c| c.checked_mul(4)) else {
-        return com_ok(HRESULT_E_INVALIDARG);
+    let values = match read_root_32bit_constants(src_ptr, count) {
+        Ok(values) => values,
+        Err(outcome) => return outcome,
     };
-    // SAFETY: Caller passed `pSrcData` with `count` readable 32-bit constants, and `count` was bounds-checked above before reading.
-    let Ok(bytes) = (unsafe { read_slice(src_ptr, byte_len) }) else {
-        return com_ok(HRESULT_E_INVALIDARG);
-    };
-    let values: Vec<u32> = bytes
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|&chunk| u32::from_le_bytes(chunk))
-        .collect();
     record_root_constant_values(
         tables,
         handle,
@@ -422,31 +385,16 @@ pub(crate) fn cmd_clear_render_target_view(
     handle: u64,
     args: &[u64],
 ) -> ComCallOutcome {
-    let rtv_cpu_handle = args.first().copied().unwrap_or(0);
-    let color_ptr = args.get(1).copied().unwrap_or(0);
-    let num_rects = arg_u32_at(args, 2).unwrap_or(0);
-    let rects_ptr = args.get(3).copied().unwrap_or(0);
-    if color_ptr == 0 {
-        return com_ok(HRESULT_E_INVALIDARG);
-    }
-    // SAFETY: Caller passed `ColorRGBA` (`const FLOAT[4]`) for `ClearRenderTargetView`.
-    let Ok(color_vec) = (unsafe { read_f32_slice(color_ptr, 4) }) else {
-        return com_ok(HRESULT_E_INVALIDARG);
+    let decoded = match decode_clear_rtv_args(args) {
+        Ok(decoded) => decoded,
+        Err(outcome) => return outcome,
     };
-    let color = [color_vec[0], color_vec[1], color_vec[2], color_vec[3]];
-    let target = match read_clear_rects(num_rects, rects_ptr) {
-        Ok(t) => t,
-        Err(D3D12XError::InvalidArgument) => return com_ok(HRESULT_E_INVALIDARG),
-        Err(err) => return com_err(&err),
-    };
-
     let Some(device_handle) = tables.command_lists.get(&handle).map(|c| c.device_handle) else {
         return com_err(&D3D12XError::UnknownHandle { handle });
     };
     let rtv_target = tables
-        .devices
-        .get(&device_handle)
-        .and_then(|dev| dev.rtv_views.get(&rtv_cpu_handle))
+        .fast_views
+        .rtv_view(device_handle, decoded.rtv_cpu_handle)
         .and_then(|view| {
             view.resource_handle
                 .map(|res| (res, view.format, view.subresource))
@@ -456,7 +404,7 @@ pub(crate) fn cmd_clear_render_target_view(
         tables,
         handle,
         rtv_target,
-        color,
-        target.into_rects(),
+        decoded.color,
+        decoded.rects,
     )
 }

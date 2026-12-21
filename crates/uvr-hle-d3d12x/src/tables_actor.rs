@@ -11,13 +11,13 @@ use crate::blob_com::{
     invoke_root_sig_deserializer, invoke_root_signature, invoke_versioned_root_sig_deserializer,
 };
 use crate::cmdlist_com::invoke_command_list;
-use crate::cmdlist_render::D3D12_MAX_ROOT_SIGNATURE_DWORDS;
+use crate::cmdlist_decode::max_push_constant_dwords;
 use crate::device_com::invoke_device;
 use crate::error::HRESULT_S_OK;
 use crate::fast_cmdlist_apply::{apply_pipelined_cmd_op, apply_pipelined_device_op};
 use crate::fast_views::{DeviceFastInfo, FastTableViews};
 use crate::fence_com::invoke_command_allocator;
-use crate::object_com::{com_not_impl, com_ok};
+use crate::object_com::com_not_impl;
 use crate::pso_resolve::apply_resolved_pipelines_on_tables;
 use crate::release::remove_com_object;
 use crate::resource_com::{
@@ -73,11 +73,12 @@ impl D3D12TablesActor {
                 );
             }
         });
-        if drained == 0 && !self.tables.command_lists.contains_key(&handle) {
-            return;
-        }
         if let Some(cmd) = self.tables.command_lists.get_mut(&handle) {
             cmd.local_rx = Some(rx);
+        } else if drained > 0 {
+            eprintln!(
+                "uvr-hle-d3d12x: command list 0x{handle:x} missing after draining {drained} ops"
+            );
         }
     }
 
@@ -178,7 +179,9 @@ impl D3D12TablesActor {
                 ctx,
                 reply,
             } => {
-                self.drain_command_list(handle);
+                if !matches!(slot, 0 | 3..=7) {
+                    self.drain_command_list(handle);
+                }
                 reply.send(invoke_command_list(
                     &self.services,
                     &mut self.tables,
@@ -210,12 +213,7 @@ impl D3D12TablesActor {
             ExportTablesMsg::RegisterDevice { device, reply } => {
                 let fast_info = DeviceFastInfo {
                     luid: device.luid,
-                    max_push_constant_dwords: device
-                        .gpu_device
-                        .as_ref()
-                        .map_or(D3D12_MAX_ROOT_SIGNATURE_DWORDS, |gpu| {
-                            gpu.capabilities().limits.max_push_constants_size / 4
-                        }),
+                    max_push_constant_dwords: max_push_constant_dwords(device.gpu_device.as_ref()),
                 };
                 let res = match self.tables.alloc_handle() {
                     Ok(handle) => {
@@ -412,12 +410,8 @@ impl Actor for D3D12TablesActor {
                 reply,
             } => {
                 self.drain_command_list(handle);
-                let outcome = match extra {
-                    Some(op) => {
-                        apply_pipelined_cmd_op(&self.services, &mut self.tables, handle, op)
-                    }
-                    None => com_ok(HRESULT_S_OK),
-                };
+                let outcome =
+                    apply_pipelined_cmd_op(&self.services, &mut self.tables, handle, extra);
                 reply.send(outcome);
             }
             TablesMsg::Export(msg) => self.handle_export(msg),

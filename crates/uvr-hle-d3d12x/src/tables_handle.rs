@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use uvr_actor::{ActorHandle, AskError, Intake, OnceInit, ReplySender, SendError, spawn};
+use uvr_actor::{ActorHandle, Intake, OnceInit, ReplySender, SendError, spawn};
 use uvr_bridge_abi::ComInterfaceId;
 use uvr_gfx_core::{BufferHandle, ImageHandle, ImageUsageFlags};
 use uvr_runtime_core::{ComCallOutcome, ComInvokeContext, ComInvokeOutcome};
@@ -76,17 +76,20 @@ impl D3D12TablesHandle {
     }
 
     pub(crate) fn tell(&self, message: TablesMsg) -> Result<(), D3D12XError> {
-        self.actor_handle()?.tell(message).map_err(|err| match err {
-            SendError::ActorStopped(_) => D3D12XError::ActorStopped(AskError::ActorStopped),
-            SendError::Full(_) => D3D12XError::ActorStopped(AskError::MailboxFull),
-            SendError::SelfCall(_) => D3D12XError::ActorStopped(AskError::SelfCall),
+        self.actor_handle()?.tell(message).map_err(|err| {
+            let stripped = match err {
+                SendError::ActorStopped(_) => SendError::ActorStopped(()),
+                SendError::Full(_) => SendError::Full(()),
+                SendError::SelfCall(_) => SendError::SelfCall(()),
+            };
+            D3D12XError::ActorSend(stripped)
         })
     }
 
     pub(crate) fn flush_command_list(
         &self,
         handle: u64,
-        extra: Option<PipelinedCmdOp>,
+        extra: PipelinedCmdOp,
     ) -> Result<ComCallOutcome, D3D12XError> {
         self.ask(|reply| TablesMsg::FlushCommandList {
             handle,

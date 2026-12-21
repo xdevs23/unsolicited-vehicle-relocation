@@ -123,7 +123,7 @@ pub(crate) fn resolve_pending_fence_waits(
             continue;
         }
         if let Some(sig) = fence
-            .pending_signals
+            .pending_signals()
             .iter()
             .find(|sig| sig.value >= target_value)
         {

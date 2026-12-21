@@ -3,7 +3,7 @@
 use std::error::Error;
 use std::fmt;
 
-use uvr_actor::{AskError, SpawnError};
+use uvr_actor::{AskError, SendError, SpawnError};
 use uvr_gfx_core::GfxError;
 use uvr_guest_mem::GuestMemError;
 use uvr_runtime_core::ApiStatus;
@@ -84,6 +84,7 @@ pub enum D3D12XError {
     UnknownHandle { handle: u64 },
     ActorSpawn(SpawnError),
     ActorStopped(AskError),
+    ActorSend(SendError<()>),
     RuntimeFault,
     GuestMemSyscall { errno: i32 },
     DeviceRemoved,
@@ -114,6 +115,7 @@ impl D3D12XError {
             Self::UnknownHandle { .. }
             | Self::ActorSpawn(_)
             | Self::ActorStopped(_)
+            | Self::ActorSend(_)
             | Self::RuntimeFault
             | Self::GuestMemSyscall { .. }
             | Self::Graphics(_) => HRESULT_E_FAIL,
@@ -129,6 +131,7 @@ impl D3D12XError {
             }
             Self::ActorSpawn(_)
             | Self::ActorStopped(_)
+            | Self::ActorSend(_)
             | Self::RuntimeFault
             | Self::GuestMemSyscall { .. } => ApiStatus::Fault,
             Self::InvalidArgument
@@ -159,6 +162,7 @@ impl fmt::Display for D3D12XError {
             Self::UnknownHandle { handle } => write!(f, "unknown D3D12 handle 0x{handle:x}"),
             Self::ActorSpawn(err) => write!(f, "D3D12 runtime actor spawn failed: {err}"),
             Self::ActorStopped(err) => write!(f, "D3D12 runtime actor stopped: {err}"),
+            Self::ActorSend(err) => write!(f, "D3D12 runtime actor send failed: {err}"),
             Self::RuntimeFault => f.write_str("D3D12 runtime fault"),
             Self::GuestMemSyscall { errno } => {
                 write!(f, "guest memory read syscall failed with errno {errno}")
@@ -175,6 +179,7 @@ impl Error for D3D12XError {
         match self {
             Self::ActorSpawn(err) => Some(err),
             Self::ActorStopped(err) => Some(err),
+            Self::ActorSend(err) => Some(err),
             Self::Graphics(err) => Some(err),
             _ => None,
         }

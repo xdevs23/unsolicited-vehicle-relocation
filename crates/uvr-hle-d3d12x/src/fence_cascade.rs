@@ -104,7 +104,7 @@ pub(crate) fn attach_deferred_signal(
             continue;
         }
         if let Some(sig) = fence
-            .pending_signals
+            .pending_signals()
             .iter()
             .find(|sig| sig.value >= wait_val)
         {
@@ -192,32 +192,19 @@ pub(crate) fn refresh_fence_and_cascade(
         let Some(fence) = tables.fences.get_mut(&handle) else {
             return Ok(FenceAdvanceEffects::default());
         };
-        let prev = fence.completed_value();
-        let mut completed = prev;
-        let pending = std::mem::take(&mut fence.pending_signals);
-        let mut remaining = Vec::with_capacity(pending.len());
-        for sig in pending {
-            let mut all_done = completed_write_seq >= sig.required_write_seq;
-            if all_done && let Some(dev) = gpu_dev.as_ref() {
+        fence.poll_pending_signals(|sig| {
+            if completed_write_seq < sig.required_write_seq {
+                return Ok(false);
+            }
+            if let Some(dev) = gpu_dev.as_ref() {
                 for &ticket in &sig.tickets {
                     if !dev.is_ticket_completed(ticket)? {
-                        all_done = false;
-                        break;
+                        return Ok(false);
                     }
                 }
             }
-            if all_done {
-                completed = completed.max(sig.value);
-            } else {
-                remaining.push(sig);
-            }
-        }
-        if completed > prev {
-            fence.pending_signals = remaining;
-        } else {
-            fence.replace_pending_signals(remaining);
-        }
-        (prev, completed)
+            Ok(true)
+        })?
     };
     if completed > prev {
         Ok(advance_fence_and_cascade(

@@ -17,19 +17,19 @@ use crate::cmdlist_draw::{
 };
 use crate::cmdlist_render::record_root_constant_values;
 use crate::device_descriptors::set_tracked_view;
-use crate::fast_cmd_ops::{PipelinedCmdOp, PipelinedDeviceOp};
+use crate::fast_cmd_ops::{PipelinedCmdOp, PipelinedDeviceOp, PipelinedDrawOp};
 use crate::resource_materialize::mark_resource_attachment_usage;
 use crate::state::ObjectTables;
 use crate::state_services::D3D12XServices;
 
-fn apply_pipelined_action_op(
+fn apply_pipelined_draw_op(
     services: &D3D12XServices,
     tables: &mut ObjectTables,
     handle: u64,
-    op: PipelinedCmdOp,
+    op: PipelinedDrawOp,
 ) -> ComCallOutcome {
     match op {
-        PipelinedCmdOp::DrawInstanced {
+        PipelinedDrawOp::DrawInstanced {
             vertex_count,
             instance_count,
             first_vertex,
@@ -46,7 +46,7 @@ fn apply_pipelined_action_op(
                 u64::from(first_instance),
             ],
         ),
-        PipelinedCmdOp::DrawIndexedInstanced {
+        PipelinedDrawOp::DrawIndexedInstanced {
             index_count,
             instance_count,
             first_index,
@@ -65,7 +65,7 @@ fn apply_pipelined_action_op(
                 u64::from(first_instance),
             ],
         ),
-        PipelinedCmdOp::Dispatch {
+        PipelinedDrawOp::Dispatch {
             groups,
             use_thread_dimensions,
         } => cmd_record_draw_touch(
@@ -81,7 +81,7 @@ fn apply_pipelined_action_op(
                 u64::from(groups[2]),
             ],
         ),
-        PipelinedCmdOp::DispatchMesh {
+        PipelinedDrawOp::DispatchMesh {
             group_x,
             group_y,
             group_z,
@@ -92,6 +92,18 @@ fn apply_pipelined_action_op(
             DrawTouchMode::Mesh,
             &[u64::from(group_x), u64::from(group_y), u64::from(group_z)],
         ),
+    }
+}
+
+pub(crate) fn apply_pipelined_cmd_op(
+    services: &D3D12XServices,
+    tables: &mut ObjectTables,
+    handle: u64,
+    op: PipelinedCmdOp,
+) -> ComCallOutcome {
+    match op {
+        PipelinedCmdOp::ClearState { bound_pso } => apply_clear_state(tables, handle, bound_pso),
+        PipelinedCmdOp::Draw(draw) => apply_pipelined_draw_op(services, tables, handle, draw),
         PipelinedCmdOp::CopyBufferRegion(copy) => {
             apply_copy_buffer_region(services, tables, handle, copy)
         }
@@ -107,34 +119,6 @@ fn apply_pipelined_action_op(
             dst_resource,
             src_resource,
         } => apply_copy_resource(tables, handle, dst_resource, src_resource),
-        PipelinedCmdOp::ClearDepthStencilView(clear) => {
-            apply_clear_depth_stencil_view(services, tables, handle, *clear)
-        }
-        PipelinedCmdOp::ClearRenderTargetView(clear) => apply_clear_render_target_view(
-            services,
-            tables,
-            handle,
-            clear.target,
-            clear.color,
-            clear.rects,
-        ),
-        PipelinedCmdOp::ExecuteIndirect(decoded) => {
-            apply_execute_indirect(services, tables, handle, *decoded)
-        }
-        PipelinedCmdOp::WriteValue { address, kind } => {
-            apply_write_value(tables, handle, address, kind)
-        }
-        other => apply_pipelined_bind_op(tables, handle, other),
-    }
-}
-
-fn apply_pipelined_bind_op(
-    tables: &mut ObjectTables,
-    handle: u64,
-    op: PipelinedCmdOp,
-) -> ComCallOutcome {
-    match op {
-        PipelinedCmdOp::ClearState { pso_handle } => apply_clear_state(tables, handle, pso_handle),
         PipelinedCmdOp::SetPrimitiveTopology(topo) => {
             apply_primitive_topology(tables, handle, topo)
         }
@@ -142,7 +126,9 @@ fn apply_pipelined_bind_op(
         PipelinedCmdOp::SetScissorRects(rects) => apply_scissor_rects(tables, handle, rects),
         PipelinedCmdOp::SetBlendFactor(factor) => apply_blend_factor(tables, handle, factor),
         PipelinedCmdOp::SetStencilRef(val) => apply_stencil_ref(tables, handle, val),
-        PipelinedCmdOp::SetPipelineState(pso) => apply_pipeline_state(tables, handle, pso),
+        PipelinedCmdOp::SetPipelineState(bound_pso) => {
+            apply_pipeline_state(tables, handle, bound_pso)
+        }
         PipelinedCmdOp::MemoryBarrier {
             src_stage,
             dst_stage,
@@ -187,47 +173,36 @@ fn apply_pipelined_bind_op(
             views,
         } => apply_vertex_buffers(tables, handle, start_slot, end_slot, views.as_deref()),
         PipelinedCmdOp::SetRenderTargets(rt) => apply_render_targets(tables, handle, *rt),
+        PipelinedCmdOp::ClearDepthStencilView(clear) => {
+            apply_clear_depth_stencil_view(services, tables, handle, *clear)
+        }
+        PipelinedCmdOp::ClearRenderTargetView(clear) => apply_clear_render_target_view(
+            services,
+            tables,
+            handle,
+            clear.target,
+            clear.color,
+            clear.rects,
+        ),
+        PipelinedCmdOp::ExecuteIndirect(decoded) => {
+            apply_execute_indirect(services, tables, handle, *decoded)
+        }
         PipelinedCmdOp::SetDepthBounds { min_bits, max_bits } => {
             apply_depth_bounds(tables, handle, min_bits, max_bits)
         }
-        _ => crate::object_com::com_ok(crate::error::HRESULT_S_OK),
+        PipelinedCmdOp::WriteValue { address, kind } => {
+            apply_write_value(tables, handle, address, kind)
+        }
     }
-}
-
-pub(crate) fn apply_pipelined_cmd_op(
-    services: &D3D12XServices,
-    tables: &mut ObjectTables,
-    handle: u64,
-    op: PipelinedCmdOp,
-) -> ComCallOutcome {
-    apply_pipelined_action_op(services, tables, handle, op)
 }
 
 pub(crate) fn apply_pipelined_device_op(tables: &mut ObjectTables, op: PipelinedDeviceOp) {
     match op {
-        PipelinedDeviceOp::Rtv {
-            device_handle,
-            dest_cpu_handle,
-            view,
+        PipelinedDeviceOp::MarkAttachmentUsage {
+            resource_handle,
+            is_dsv,
         } => {
-            if let Some(res_h) = view.resource_handle {
-                mark_resource_attachment_usage(tables, res_h, false);
-            }
-            if let Some(dev) = tables.devices.get_mut(&device_handle) {
-                set_tracked_view(&mut dev.rtv_views, dest_cpu_handle, Some(view));
-            }
-        }
-        PipelinedDeviceOp::Dsv {
-            device_handle,
-            dest_cpu_handle,
-            view,
-        } => {
-            if let Some(res_h) = view.resource_handle {
-                mark_resource_attachment_usage(tables, res_h, true);
-            }
-            if let Some(dev) = tables.devices.get_mut(&device_handle) {
-                set_tracked_view(&mut dev.dsv_views, dest_cpu_handle, Some(view));
-            }
+            mark_resource_attachment_usage(tables, resource_handle, is_dsv);
         }
         PipelinedDeviceOp::CbvSrvUav {
             device_handle,

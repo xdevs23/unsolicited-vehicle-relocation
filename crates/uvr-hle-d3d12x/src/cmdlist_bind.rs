@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: MIT
 
 use uvr_bridge_abi::ComInterfaceId;
-use uvr_gfx_core::PixelFormat;
 use uvr_guest_mem::{arg_u32_at, read_com_proxy_handle, read_u64};
 use uvr_runtime_core::ComCallOutcome;
 
@@ -11,9 +10,11 @@ use crate::cmdlist_apply_ops::{
     apply_descriptor_heaps, apply_pipeline_state, apply_render_targets,
     apply_root_descriptor_table, apply_root_signature,
 };
-use crate::cmdlist_render::read_clear_rects;
+use crate::cmdlist_decode::{
+    decode_clear_dsv_args, decode_render_targets_args, resolve_render_targets,
+};
 use crate::error::{D3D12XError, HRESULT_E_INVALIDARG};
-use crate::fast_cmd_ops::{ClearDepthStencilOp, PipelinedRenderTargets};
+use crate::fast_cmd_ops::ClearDepthStencilOp;
 use crate::object_com::{com_err, com_ok};
 use crate::pso_abi::D3D12_MAX_RENDER_TARGETS;
 use crate::state::ObjectTables;
@@ -28,7 +29,8 @@ pub(crate) fn cmd_set_pipeline_state(
     // SAFETY: Caller passed `pPipelineState` as an `ID3D12PipelineState *` COM proxy.
     let pso_handle =
         unsafe { read_com_proxy_handle(pso_ptr, ComInterfaceId::D3D12PipelineState) }.ok();
-    apply_pipeline_state(tables, handle, pso_handle)
+    let bound_pso = pso_handle.and_then(|h| tables.pso_descriptor(h));
+    apply_pipeline_state(tables, handle, bound_pso)
 }
 
 pub(crate) fn decode_descriptor_heaps(args: &[u64]) -> Result<Vec<u64>, ComCallOutcome> {
@@ -108,27 +110,16 @@ pub(crate) fn cmd_clear_depth_stencil_view(
     handle: u64,
     args: &[u64],
 ) -> ComCallOutcome {
-    let dsv_cpu_handle = args.first().copied().unwrap_or(0);
-    let flags = arg_u32_at(args, 1).unwrap_or(0);
-    let Some(depth_bits) = arg_u32_at(args, 2) else {
-        return com_ok(HRESULT_E_INVALIDARG);
-    };
-    let depth_val = f32::from_bits(depth_bits);
-    let stencil_val = u8::try_from(arg_u32_at(args, 3).unwrap_or(0) & 0xFF).unwrap_or(0);
-    let num_rects = arg_u32_at(args, 4).unwrap_or(0);
-    let rects_ptr = args.get(5).copied().unwrap_or(0);
-    let target = match read_clear_rects(num_rects, rects_ptr) {
-        Ok(t) => t,
-        Err(D3D12XError::InvalidArgument) => return com_ok(HRESULT_E_INVALIDARG),
-        Err(err) => return com_err(&err),
+    let decoded = match decode_clear_dsv_args(args) {
+        Ok(decoded) => decoded,
+        Err(outcome) => return outcome,
     };
     let Some(device_handle) = tables.command_lists.get(&handle).map(|c| c.device_handle) else {
         return com_err(&D3D12XError::UnknownHandle { handle });
     };
     let dsv_target = tables
-        .devices
-        .get(&device_handle)
-        .and_then(|dev| dev.dsv_views.get(&dsv_cpu_handle))
+        .fast_views
+        .dsv_view(device_handle, decoded.dsv_cpu_handle)
         .and_then(|view| view.resource_handle.map(|res| (res, view.subresource)));
     apply_clear_depth_stencil_view(
         services,
@@ -136,10 +127,10 @@ pub(crate) fn cmd_clear_depth_stencil_view(
         handle,
         ClearDepthStencilOp {
             target: dsv_target,
-            flags,
-            depth: depth_val,
-            stencil: stencil_val,
-            rects: target.into_rects(),
+            flags: decoded.flags,
+            depth: decoded.depth,
+            stencil: decoded.stencil,
+            rects: decoded.rects,
         },
     )
 }
@@ -223,67 +214,13 @@ pub(crate) fn cmd_om_set_render_targets(
     handle: u64,
     args: &[u64],
 ) -> ComCallOutcome {
-    let num_rtvs_u32 = arg_u32_at(args, 0).unwrap_or(0);
-    let rtv_ptr = args.get(1).copied().unwrap_or(0);
-    let single_range = arg_u32_at(args, 2).unwrap_or(0) != 0;
-    let dsv_ptr = args.get(3).copied().unwrap_or(0);
-    let rtv_handles = match read_rtv_handles(num_rtvs_u32, rtv_ptr, single_range) {
-        Ok(handles) => handles,
+    let (rtv_handles, dsv_handle) = match decode_render_targets_args(args) {
+        Ok(decoded) => decoded,
         Err(outcome) => return outcome,
     };
-    let dsv_handle = if dsv_ptr != 0 {
-        // SAFETY: Caller passed non-null `pDepthStencilDescriptor` (`const D3D12_CPU_DESCRIPTOR_HANDLE *`).
-        unsafe { read_u64(dsv_ptr) }.ok()
-    } else {
-        None
-    };
-
     let Some(device_handle) = tables.command_lists.get(&handle).map(|c| c.device_handle) else {
         return com_err(&D3D12XError::UnknownHandle { handle });
     };
-    let (rtv_formats, rtv_resources, rtv_subresources, dsv_format, dsv_resource, dsv_subresource) =
-        match tables.devices.get(&device_handle) {
-            Some(dev) => {
-                let mut formats = Vec::with_capacity(rtv_handles.len());
-                let mut resources = Vec::with_capacity(rtv_handles.len());
-                let mut subresources = Vec::with_capacity(rtv_handles.len());
-                for h in &rtv_handles {
-                    if let Some(view) = dev.rtv_views.get(h).copied() {
-                        formats.push(view.format);
-                        resources.push(view.resource_handle);
-                        subresources.push(view.subresource);
-                    } else {
-                        formats.push(PixelFormat::Unknown);
-                        resources.push(None);
-                        subresources.push(None);
-                    }
-                }
-                let (dsv_fmt, dsv_res, dsv_sub) = dsv_handle
-                    .and_then(|h| dev.dsv_views.get(&h).copied())
-                    .map_or((PixelFormat::Unknown, None, None), |v| {
-                        (v.format, v.resource_handle, v.subresource)
-                    });
-                (formats, resources, subresources, dsv_fmt, dsv_res, dsv_sub)
-            }
-            None => (
-                vec![PixelFormat::Unknown; rtv_handles.len()],
-                vec![None; rtv_handles.len()],
-                vec![None; rtv_handles.len()],
-                PixelFormat::Unknown,
-                None,
-                None,
-            ),
-        };
-    apply_render_targets(
-        tables,
-        handle,
-        PipelinedRenderTargets {
-            rtv_formats,
-            rtv_resources,
-            rtv_subresources,
-            dsv_format,
-            dsv_resource,
-            dsv_subresource,
-        },
-    )
+    let rt = resolve_render_targets(&tables.fast_views, device_handle, &rtv_handles, dsv_handle);
+    apply_render_targets(tables, handle, rt)
 }

@@ -4,7 +4,7 @@ use std::mem::size_of;
 
 use uvr_bridge_abi::ComInterfaceId;
 use uvr_gfx_core::BarrierStage;
-use uvr_guest_mem::{arg_u32, arg_u32_at, read_com_proxy_handle, read_unaligned};
+use uvr_guest_mem::{arg_u32_at, read_com_proxy_handle, read_unaligned};
 use uvr_runtime_core::{ApiStatus, ComCallOutcome, ComInvokeContext, ComInvokeOutcome};
 
 use crate::abi::{
@@ -31,6 +31,9 @@ use crate::cmdlist_bind::{
 };
 use crate::cmdlist_bundle::cmd_execute_bundle;
 use crate::cmdlist_copy::{cmd_copy_texture_region, cmd_resolve_subresource};
+use crate::cmdlist_decode::{
+    decode_copy_buffer_region_args, decode_copy_resource_args, decode_write_value_args,
+};
 use crate::cmdlist_draw::{
     DrawTouchMode, cmd_execute_indirect, cmd_ia_set_index_buffer, cmd_ia_set_primitive_topology,
     cmd_ia_set_vertex_buffers, cmd_record_draw_touch,
@@ -42,11 +45,9 @@ use crate::cmdlist_render::{
 };
 use crate::cmdlist_upload::cmd_allocate_upload;
 use crate::error::{D3D12XError, HRESULT_E_FAIL, HRESULT_E_INVALIDARG, HRESULT_S_OK};
-use crate::fast_cmd_ops::CopyBufferRegionOp;
 use crate::guids::CMDLIST_IIDS;
 use crate::object_com::{ObjectSlotTarget, com_err, com_ok, handle_object_slot, log_trap_slot};
 use crate::state::{CommandListState, ObjectTables};
-use crate::state_ops::RecordedWriteValue;
 use crate::state_services::D3D12XServices;
 
 pub(crate) fn map_resource_state_to_stage(state: u32) -> BarrierStage {
@@ -92,6 +93,17 @@ pub(crate) const D3D12X_WRITE_VALUE_FLAG_GPU_TIMESTAMP: u32 = 1;
 pub(crate) const D3D12X_WRITE_VALUE_FLAG_SYSTEM_TIMESTAMP: u32 = 2;
 pub(crate) const D3D12X_WRITE_VALUE_TIMESTAMP_MASK: u32 =
     D3D12X_WRITE_VALUE_FLAG_GPU_TIMESTAMP | D3D12X_WRITE_VALUE_FLAG_SYSTEM_TIMESTAMP;
+
+pub(crate) const fn is_noop_command_list_slot(slot: u16) -> bool {
+    matches!(
+        slot,
+        18 | 28..=31 | 49 | 55..=60 | 62..=65 | 67..=69 | 75..=79 | 81..=82 | 101 | 126 | 142
+    )
+}
+
+pub(crate) const fn is_pipeline_flush_barrier_slot(slot: u16) -> bool {
+    matches!(slot, 73 | 74 | 129 | 131 | 132 | 146)
+}
 
 pub fn invoke_command_list(
     services: &D3D12XServices,
@@ -190,15 +202,12 @@ pub fn invoke_command_list(
         54 => clear_uav::cmd_clear_unordered_access_view_float(services, tables, handle, args),
         61 => cmd_execute_indirect(services, tables, handle, args),
         66 | 70 => cmd_om_set_depth_bounds(tables, handle, args),
-        71 => cmd_write_value_32(tables, handle, args),
-        72 => cmd_write_value_64(tables, handle, args),
-        73 | 74 | 129 | 131 | 132 | 146 => cmd_pipeline_flush_barrier(tables, handle),
+        71 => cmd_write_value(tables, handle, args, false),
+        72 => cmd_write_value(tables, handle, args, true),
+        s if is_pipeline_flush_barrier_slot(s) => cmd_pipeline_flush_barrier(tables, handle),
         80 => cmd_dispatch_x(services, tables, handle, args),
         83 => cmd_record_draw_touch(services, tables, handle, DrawTouchMode::Mesh, args),
-        101 => com_ok(HRESULT_S_OK),
-        18 | 28..=31 | 49 | 55..=60 | 62..=65 | 67..=69 | 75..=79 | 81..=82 | 126 | 142 => {
-            com_ok(HRESULT_S_OK)
-        }
+        s if is_noop_command_list_slot(s) => com_ok(HRESULT_S_OK),
         _ => log_trap_slot(services, "ID3D12GraphicsCommandList", slot, args),
     };
     ComInvokeOutcome::Completed(outcome)
@@ -294,7 +303,8 @@ fn cmd_clear_state(tables: &mut ObjectTables, handle: u64, args: &[u64]) -> ComC
     // SAFETY: Caller passed optional `pPipelineState` as an `ID3D12PipelineState *` COM proxy.
     let pso_handle =
         unsafe { read_com_proxy_handle(pso_ptr, ComInterfaceId::D3D12PipelineState) }.ok();
-    apply_clear_state(tables, handle, pso_handle)
+    let bound_pso = pso_handle.and_then(|h| tables.pso_descriptor(h));
+    apply_clear_state(tables, handle, bound_pso)
 }
 
 fn cmd_copy_buffer_region(
@@ -303,50 +313,17 @@ fn cmd_copy_buffer_region(
     handle: u64,
     args: &[u64],
 ) -> ComCallOutcome {
-    let [dst_ptr, dst_offset, src_ptr, src_offset, num_bytes, ..] = *args else {
-        return com_ok(HRESULT_E_INVALIDARG);
+    let op = match decode_copy_buffer_region_args(args) {
+        Ok(op) => op,
+        Err(outcome) => return outcome,
     };
-    // SAFETY: Caller passed `pDstBuffer` as an `ID3D12Resource *` COM proxy.
-    let Ok(dst_resource) =
-        (unsafe { read_com_proxy_handle(dst_ptr, ComInterfaceId::D3D12Resource) })
-    else {
-        return com_ok(HRESULT_E_INVALIDARG);
-    };
-    // SAFETY: Caller passed `pSrcBuffer` as an `ID3D12Resource *` COM proxy.
-    let Ok(src_resource) =
-        (unsafe { read_com_proxy_handle(src_ptr, ComInterfaceId::D3D12Resource) })
-    else {
-        return com_ok(HRESULT_E_INVALIDARG);
-    };
-    apply_copy_buffer_region(
-        services,
-        tables,
-        handle,
-        CopyBufferRegionOp {
-            dst_resource,
-            dst_offset,
-            src_resource,
-            src_offset,
-            num_bytes,
-        },
-    )
+    apply_copy_buffer_region(services, tables, handle, op)
 }
 
 fn cmd_copy_resource(tables: &mut ObjectTables, handle: u64, args: &[u64]) -> ComCallOutcome {
-    let [dst_ptr, src_ptr, ..] = *args else {
-        return com_ok(HRESULT_E_INVALIDARG);
-    };
-    // SAFETY: Caller passed `pDstResource` as an `ID3D12Resource *` COM proxy.
-    let Ok(dst_resource) =
-        (unsafe { read_com_proxy_handle(dst_ptr, ComInterfaceId::D3D12Resource) })
-    else {
-        return com_ok(HRESULT_E_INVALIDARG);
-    };
-    // SAFETY: Caller passed `pSrcResource` as an `ID3D12Resource *` COM proxy.
-    let Ok(src_resource) =
-        (unsafe { read_com_proxy_handle(src_ptr, ComInterfaceId::D3D12Resource) })
-    else {
-        return com_ok(HRESULT_E_INVALIDARG);
+    let (dst_resource, src_resource) = match decode_copy_resource_args(args) {
+        Ok(pair) => pair,
+        Err(outcome) => return outcome,
     };
     apply_copy_resource(tables, handle, dst_resource, src_resource)
 }
@@ -417,34 +394,15 @@ fn cmd_pipeline_flush_barrier(tables: &mut ObjectTables, handle: u64) -> ComCall
     apply_memory_barriers(tables, handle, &[(BarrierStage::All, BarrierStage::All)])
 }
 
-fn cmd_write_value_32(tables: &mut ObjectTables, handle: u64, args: &[u64]) -> ComCallOutcome {
-    let [address, value_raw, ..] = *args else {
-        return com_ok(HRESULT_E_INVALIDARG);
-    };
-    if !address.is_multiple_of(4) {
-        return com_ok(HRESULT_E_INVALIDARG);
-    }
-    apply_write_value(
-        tables,
-        handle,
-        address,
-        RecordedWriteValue::Value32(arg_u32(value_raw)),
-    )
-}
-
-fn cmd_write_value_64(tables: &mut ObjectTables, handle: u64, args: &[u64]) -> ComCallOutcome {
-    let [address, value, _, flags_raw, ..] = *args else {
-        return com_ok(HRESULT_E_INVALIDARG);
-    };
-    if !address.is_multiple_of(8) {
-        return com_ok(HRESULT_E_INVALIDARG);
-    }
-    let flags = arg_u32(flags_raw);
-    let kind = match flags & D3D12X_WRITE_VALUE_TIMESTAMP_MASK {
-        0 => RecordedWriteValue::Value64(value),
-        D3D12X_WRITE_VALUE_FLAG_GPU_TIMESTAMP => RecordedWriteValue::GpuTimestamp,
-        D3D12X_WRITE_VALUE_FLAG_SYSTEM_TIMESTAMP => RecordedWriteValue::SystemTimestamp,
-        _ => return com_ok(HRESULT_E_INVALIDARG),
+fn cmd_write_value(
+    tables: &mut ObjectTables,
+    handle: u64,
+    args: &[u64],
+    is_64: bool,
+) -> ComCallOutcome {
+    let (address, kind) = match decode_write_value_args(args, is_64) {
+        Ok(pair) => pair,
+        Err(outcome) => return outcome,
     };
     apply_write_value(tables, handle, address, kind)
 }

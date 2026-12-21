@@ -249,13 +249,25 @@ fn upload_buffer_bytes(
     Ok(())
 }
 
-fn resource_get_desc_on_tables(tables: &ObjectTables, handle: u64, args: &[u64]) -> ComCallOutcome {
-    let desc = tables
-        .resources
-        .get(&handle)
-        .map_or_else(D3D12ResourceDesc::default, |res| res.desc);
+pub(crate) fn write_resource_desc_sret(
+    args: &[u64],
+    desc: Option<D3D12ResourceDesc>,
+) -> ComCallOutcome {
     // SAFETY: Caller passed hidden return pointer `ret_ptr` for `D3D12_RESOURCE_DESC` via MSVC x64 `sret` ABI.
-    unsafe { write_sret(args.first().copied().unwrap_or(0), desc) }
+    unsafe { write_sret(args.first().copied().unwrap_or(0), desc.unwrap_or_default()) }
+}
+
+pub(crate) fn write_resource_desc1_sret(
+    args: &[u64],
+    desc: Option<D3D12ResourceDesc>,
+) -> ComCallOutcome {
+    let desc1 = D3D12ResourceDesc1::from_desc(desc.unwrap_or_default());
+    // SAFETY: Caller passed hidden return pointer `ret_ptr` for `D3D12_RESOURCE_DESC1` via MSVC x64 `sret` ABI.
+    unsafe { write_sret(args.first().copied().unwrap_or(0), desc1) }
+}
+
+fn resource_get_desc_on_tables(tables: &ObjectTables, handle: u64, args: &[u64]) -> ComCallOutcome {
+    write_resource_desc_sret(args, tables.resources.get(&handle).map(|res| res.desc))
 }
 
 fn resource_get_desc1_on_tables(
@@ -263,13 +275,7 @@ fn resource_get_desc1_on_tables(
     handle: u64,
     args: &[u64],
 ) -> ComCallOutcome {
-    let desc = tables
-        .resources
-        .get(&handle)
-        .map_or_else(D3D12ResourceDesc::default, |res| res.desc);
-    let desc1 = D3D12ResourceDesc1::from_desc(desc);
-    // SAFETY: Caller passed hidden return pointer `ret_ptr` for `D3D12_RESOURCE_DESC1` via MSVC x64 `sret` ABI.
-    unsafe { write_sret(args.first().copied().unwrap_or(0), desc1) }
+    write_resource_desc1_sret(args, tables.resources.get(&handle).map(|res| res.desc))
 }
 
 pub(crate) fn resource_get_protected_session(args: &[u64]) -> ComCallOutcome {
@@ -451,17 +457,13 @@ fn resource_read_subresource(inner: &D3D12XInner, handle: u64, args: &[u64]) -> 
     com_ok(HRESULT_S_OK)
 }
 
-fn resource_get_heap_properties_on_tables(
-    tables: &ObjectTables,
-    handle: u64,
+pub(crate) fn write_resource_heap_properties(
     args: &[u64],
+    props: crate::abi::D3D12HeapProperties,
+    flags: u32,
 ) -> ComCallOutcome {
     let props_ptr = args.first().copied().unwrap_or(0);
     let flags_ptr = args.get(1).copied().unwrap_or(0);
-    let Some(res) = tables.resources.get(&handle) else {
-        return com_err(&D3D12XError::UnknownHandle { handle });
-    };
-    let (props, flags) = (res.heap_props, res.heap_flags);
     if props_ptr != 0 {
         // SAFETY: Caller passed non-null `pHeapProperties` (`D3D12_HEAP_PROPERTIES *`).
         if unsafe { write_unaligned(props_ptr, props) }.is_err() {
@@ -475,4 +477,15 @@ fn resource_get_heap_properties_on_tables(
         }
     }
     com_ok(HRESULT_S_OK)
+}
+
+fn resource_get_heap_properties_on_tables(
+    tables: &ObjectTables,
+    handle: u64,
+    args: &[u64],
+) -> ComCallOutcome {
+    let Some(res) = tables.resources.get(&handle) else {
+        return com_err(&D3D12XError::UnknownHandle { handle });
+    };
+    write_resource_heap_properties(args, res.heap_props, res.heap_flags)
 }

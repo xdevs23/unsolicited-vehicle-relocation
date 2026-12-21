@@ -137,7 +137,7 @@ pub fn invoke_fence(
 
 fn fence_get_creation_flags(inner: &D3D12XInner, handle: u64) -> ComCallOutcome {
     match inner.tables.fast_views().fence(handle) {
-        Some(fence) => com_ok(u64::from(fence.flags)),
+        Some(fence) => com_ok(u64::from(fence.flags())),
         None => com_err(&D3D12XError::UnknownHandle { handle }),
     }
 }
@@ -190,7 +190,7 @@ pub(crate) fn fence_get_completed_value_ptr_on_tables(
     let Some(has_pending) = tables
         .fences
         .get(&handle)
-        .map(|f| !f.pending_signals.is_empty())
+        .map(FenceState::has_pending_signals)
     else {
         return (0, FenceAdvanceEffects::default());
     };
@@ -249,7 +249,7 @@ pub(crate) fn poll_or_register_fence_wait_on_tables(
         return Ok(FenceWaitStep::Completed { effects });
     }
     if let Some((dev, sig_val, tickets)) = fence
-        .pending_signals
+        .pending_signals()
         .iter()
         .find(|sig| sig.value >= target_value)
         .and_then(|sig| {
@@ -347,7 +347,7 @@ pub(crate) fn fence_set_event_on_tables(
     } else {
         fence.pending_events.push((target_value, event_handle));
         if let Some(sig) = fence
-            .pending_signals
+            .pending_signals()
             .iter()
             .find(|sig| sig.value >= target_value)
             && (gpu_dev.is_some() || fence_sync.has_pending_write_values(sig.required_write_seq))

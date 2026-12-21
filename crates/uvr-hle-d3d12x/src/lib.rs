@@ -15,6 +15,7 @@ mod cmdlist_bind;
 mod cmdlist_bundle;
 mod cmdlist_com;
 mod cmdlist_copy;
+mod cmdlist_decode;
 mod cmdlist_draw;
 mod cmdlist_render;
 #[forbid(unsafe_code)]
@@ -39,6 +40,7 @@ mod fast_cmd_ops;
 mod fast_cmdlist;
 #[forbid(unsafe_code)]
 mod fast_cmdlist_apply;
+#[forbid(unsafe_code)]
 mod fast_cmdlist_decode;
 mod fast_device;
 #[forbid(unsafe_code)]

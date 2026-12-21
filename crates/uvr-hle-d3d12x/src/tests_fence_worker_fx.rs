@@ -318,8 +318,8 @@ pub(super) fn assert_direct_write_value_signal_isolation_and_drain() {
     let Some(fence_a) = dt.tables.fences.get(&fence.handle) else {
         panic!("missing fence A");
     };
-    assert_eq!(fence_a.pending_signals.len(), 1);
-    assert_eq!(fence_a.pending_signals[0].tickets, Vec::new());
+    assert_eq!(fence_a.pending_signals().len(), 1);
+    assert_eq!(fence_a.pending_signals()[0].tickets, Vec::new());
 
     let done_effects = advance_fence_and_cascade(&mut dt.tables, fence.handle, 1, 1);
     assert!(done_effects.advanced_any);
@@ -327,7 +327,7 @@ pub(super) fn assert_direct_write_value_signal_isolation_and_drain() {
         .tables
         .fences
         .get(&fence.handle)
-        .map_or(usize::MAX, |f| f.pending_signals.len());
+        .map_or(usize::MAX, |f| f.pending_signals().len());
     assert_eq!(remaining_pending, 0);
     for obj in [fence, queue, dev] {
         dt.release_com(obj.iface_id, obj.handle);

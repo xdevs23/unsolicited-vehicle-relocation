@@ -2,29 +2,24 @@
 
 use std::sync::Arc;
 
-use uvr_bridge_abi::ComInterfaceId;
-use uvr_gfx_core::PixelFormat;
-use uvr_guest_mem::{
-    arg_u32, arg_u32_at, read_com_proxy_handle, read_f32_slice, read_slice, read_u64,
-};
+use uvr_guest_mem::arg_u32_at;
 use uvr_runtime_core::ComCallOutcome;
 
-use crate::cmdlist_bind::read_rtv_handles;
-use crate::cmdlist_com::{
-    D3D12X_WRITE_VALUE_FLAG_GPU_TIMESTAMP, D3D12X_WRITE_VALUE_FLAG_SYSTEM_TIMESTAMP,
-    D3D12X_WRITE_VALUE_TIMESTAMP_MASK,
-};
 use crate::cmdlist_copy::{build_copy_texture_op, decode_copy_texture_inputs};
-use crate::cmdlist_render::{D3D12_MAX_ROOT_SIGNATURE_DWORDS, read_clear_rects};
-use crate::error::{D3D12XError, HRESULT_E_INVALIDARG, HRESULT_S_OK};
+use crate::cmdlist_decode::{
+    decode_clear_dsv_args, decode_clear_rtv_args, decode_copy_buffer_region_args,
+    decode_copy_resource_args, decode_render_targets_args, decode_write_value_args,
+    read_root_32bit_constants, resolve_render_targets, validate_root_constant_target,
+};
+use crate::cmdlist_render::D3D12_MAX_ROOT_SIGNATURE_DWORDS;
+use crate::error::{HRESULT_E_INVALIDARG, HRESULT_S_OK};
 use crate::fast_cmd_ops::{
-    ClearDepthStencilOp, CopyBufferRegionOp, PipelinedClearRtv, PipelinedCmdOp,
-    PipelinedCopyTexture, PipelinedRenderTargets, RootConstantValues,
+    ClearDepthStencilOp, PipelinedClearRtv, PipelinedCmdOp, PipelinedCopyTexture,
+    RootConstantValues,
 };
 use crate::fast_cmdlist::{LocalCmdAction, require_fast_open};
 use crate::fast_views::{CommandListFastState, FastTableViews};
 use crate::object_com::{com_err, com_ok};
-use crate::state_ops::RecordedWriteValue;
 
 fn validate_fast_root_constant_target(
     views: &FastTableViews,
@@ -35,43 +30,22 @@ fn validate_fast_root_constant_target(
     count: u32,
 ) -> Result<Arc<CommandListFastState>, ComCallOutcome> {
     let cmd = require_fast_open(views, handle)?;
-    let Some(rs_handle) = cmd.bound_root_sig(graphics) else {
-        let max_dwords = views
-            .device(cmd.device_handle)
-            .map_or(D3D12_MAX_ROOT_SIGNATURE_DWORDS, |d| {
-                d.max_push_constant_dwords
-            });
-        if dest_offset
-            .checked_add(count)
-            .is_none_or(|end| end > max_dwords)
-        {
-            return Err(com_ok(HRESULT_E_INVALIDARG));
-        }
-        return Ok(cmd);
-    };
-    let Some(layout) = views.root_signature(rs_handle) else {
-        return Err(com_ok(HRESULT_E_INVALIDARG));
-    };
-    let (Some(push_offset), Some(param_count)) = (
-        layout.push_offset_dwords(root_param_index),
-        layout.constant_count(root_param_index),
-    ) else {
-        return Err(com_ok(HRESULT_E_INVALIDARG));
-    };
-    if dest_offset
-        .checked_add(count)
-        .is_none_or(|end| end > param_count)
-    {
-        return Err(com_ok(HRESULT_E_INVALIDARG));
-    }
-    if push_offset
-        .checked_add(dest_offset)
-        .and_then(|off| usize::try_from(off).ok())
-        .is_none()
-    {
-        return Err(com_ok(HRESULT_E_INVALIDARG));
-    }
-    Ok(cmd)
+    let bound_rs = cmd.bound_root_sig(graphics);
+    let max_dwords = views
+        .device(cmd.device_handle)
+        .map_or(D3D12_MAX_ROOT_SIGNATURE_DWORDS, |d| {
+            d.max_push_constant_dwords
+        });
+    let layout = bound_rs.and_then(|rs_handle| views.root_signature(rs_handle));
+    validate_root_constant_target(
+        bound_rs,
+        max_dwords,
+        layout.as_deref(),
+        root_param_index,
+        dest_offset,
+        count,
+    )
+    .map(|_| cmd)
 }
 
 pub(crate) fn decode_local_render_targets(
@@ -79,55 +53,16 @@ pub(crate) fn decode_local_render_targets(
     handle: u64,
     args: &[u64],
 ) -> LocalCmdAction {
-    let num_rtvs_u32 = arg_u32_at(args, 0).unwrap_or(0);
-    let rtv_ptr = args.get(1).copied().unwrap_or(0);
-    let single_range = arg_u32_at(args, 2).unwrap_or(0) != 0;
-    let dsv_ptr = args.get(3).copied().unwrap_or(0);
-    let rtv_handles = match read_rtv_handles(num_rtvs_u32, rtv_ptr, single_range) {
-        Ok(handles) => handles,
+    let (rtv_handles, dsv_handle) = match decode_render_targets_args(args) {
+        Ok(decoded) => decoded,
         Err(outcome) => return LocalCmdAction::Immediate(outcome),
-    };
-    let dsv_handle = if dsv_ptr != 0 {
-        // SAFETY: Caller passed non-null `pDepthStencilDescriptor` (`const D3D12_CPU_DESCRIPTOR_HANDLE *`).
-        unsafe { read_u64(dsv_ptr) }.ok()
-    } else {
-        None
     };
     let cmd = match require_fast_open(views, handle) {
         Ok(cmd) => cmd,
         Err(outcome) => return LocalCmdAction::Immediate(outcome),
     };
-    let dev_h = cmd.device_handle;
-    let mut rtv_formats = Vec::with_capacity(rtv_handles.len());
-    let mut rtv_resources = Vec::with_capacity(rtv_handles.len());
-    let mut rtv_subresources = Vec::with_capacity(rtv_handles.len());
-    for h in rtv_handles {
-        if let Some(view) = views.rtv_view(dev_h, h) {
-            rtv_formats.push(view.format);
-            rtv_resources.push(view.resource_handle);
-            rtv_subresources.push(view.subresource);
-        } else {
-            rtv_formats.push(PixelFormat::Unknown);
-            rtv_resources.push(None);
-            rtv_subresources.push(None);
-        }
-    }
-    let (dsv_format, dsv_resource, dsv_subresource) = dsv_handle
-        .and_then(|h| views.dsv_view(dev_h, h))
-        .map_or((PixelFormat::Unknown, None, None), |v| {
-            (v.format, v.resource_handle, v.subresource)
-        });
-    LocalCmdAction::Enqueue(
-        cmd,
-        PipelinedCmdOp::SetRenderTargets(Box::new(PipelinedRenderTargets {
-            rtv_formats,
-            rtv_resources,
-            rtv_subresources,
-            dsv_format,
-            dsv_resource,
-            dsv_subresource,
-        })),
-    )
+    let rt = resolve_render_targets(views, cmd.device_handle, &rtv_handles, dsv_handle);
+    LocalCmdAction::Enqueue(cmd, PipelinedCmdOp::SetRenderTargets(Box::new(rt)))
 }
 
 pub(crate) fn decode_local_clear_dsv(
@@ -135,37 +70,25 @@ pub(crate) fn decode_local_clear_dsv(
     handle: u64,
     args: &[u64],
 ) -> LocalCmdAction {
-    let dsv_cpu_handle = args.first().copied().unwrap_or(0);
-    let flags = arg_u32_at(args, 1).unwrap_or(0);
-    let Some(depth_bits) = arg_u32_at(args, 2) else {
-        return LocalCmdAction::Immediate(com_ok(HRESULT_E_INVALIDARG));
-    };
-    let depth = f32::from_bits(depth_bits);
-    let stencil = u8::try_from(arg_u32_at(args, 3).unwrap_or(0) & 0xFF).unwrap_or(0);
-    let num_rects = arg_u32_at(args, 4).unwrap_or(0);
-    let rects_ptr = args.get(5).copied().unwrap_or(0);
-    let target = match read_clear_rects(num_rects, rects_ptr) {
-        Ok(t) => t,
-        Err(D3D12XError::InvalidArgument) => {
-            return LocalCmdAction::Immediate(com_ok(HRESULT_E_INVALIDARG));
-        }
-        Err(err) => return LocalCmdAction::Immediate(com_err(&err)),
+    let decoded = match decode_clear_dsv_args(args) {
+        Ok(decoded) => decoded,
+        Err(outcome) => return LocalCmdAction::Immediate(outcome),
     };
     let cmd = match require_fast_open(views, handle) {
         Ok(cmd) => cmd,
         Err(outcome) => return LocalCmdAction::Immediate(outcome),
     };
     let dsv_target = views
-        .dsv_view(cmd.device_handle, dsv_cpu_handle)
+        .dsv_view(cmd.device_handle, decoded.dsv_cpu_handle)
         .and_then(|v| v.resource_handle.map(|res| (res, v.subresource)));
     LocalCmdAction::Enqueue(
         cmd,
         PipelinedCmdOp::ClearDepthStencilView(Box::new(ClearDepthStencilOp {
             target: dsv_target,
-            flags,
-            depth,
-            stencil,
-            rects: target.into_rects(),
+            flags: decoded.flags,
+            depth: decoded.depth,
+            stencil: decoded.stencil,
+            rects: decoded.rects,
         })),
     )
 }
@@ -175,38 +98,23 @@ pub(crate) fn decode_local_clear_rtv(
     handle: u64,
     args: &[u64],
 ) -> LocalCmdAction {
-    let rtv_cpu_handle = args.first().copied().unwrap_or(0);
-    let color_ptr = args.get(1).copied().unwrap_or(0);
-    let num_rects = arg_u32_at(args, 2).unwrap_or(0);
-    let rects_ptr = args.get(3).copied().unwrap_or(0);
-    if color_ptr == 0 {
-        return LocalCmdAction::Immediate(com_ok(HRESULT_E_INVALIDARG));
-    }
-    // SAFETY: Caller passed `ColorRGBA` (`const FLOAT[4]`) for `ClearRenderTargetView`.
-    let Ok(color_vec) = (unsafe { read_f32_slice(color_ptr, 4) }) else {
-        return LocalCmdAction::Immediate(com_ok(HRESULT_E_INVALIDARG));
-    };
-    let color = [color_vec[0], color_vec[1], color_vec[2], color_vec[3]];
-    let target = match read_clear_rects(num_rects, rects_ptr) {
-        Ok(t) => t,
-        Err(D3D12XError::InvalidArgument) => {
-            return LocalCmdAction::Immediate(com_ok(HRESULT_E_INVALIDARG));
-        }
-        Err(err) => return LocalCmdAction::Immediate(com_err(&err)),
+    let decoded = match decode_clear_rtv_args(args) {
+        Ok(decoded) => decoded,
+        Err(outcome) => return LocalCmdAction::Immediate(outcome),
     };
     let cmd = match require_fast_open(views, handle) {
         Ok(cmd) => cmd,
         Err(outcome) => return LocalCmdAction::Immediate(outcome),
     };
     let rtv_target = views
-        .rtv_view(cmd.device_handle, rtv_cpu_handle)
+        .rtv_view(cmd.device_handle, decoded.rtv_cpu_handle)
         .and_then(|v| v.resource_handle.map(|res| (res, v.format, v.subresource)));
     LocalCmdAction::Enqueue(
         cmd,
         PipelinedCmdOp::ClearRenderTargetView(Box::new(PipelinedClearRtv {
             target: rtv_target,
-            color,
-            rects: target.into_rects(),
+            color: decoded.color,
+            rects: decoded.rects,
         })),
     )
 }
@@ -272,19 +180,10 @@ pub(crate) fn decode_local_root_constants(
     if count == 0 {
         return LocalCmdAction::Immediate(com_ok(HRESULT_S_OK));
     }
-    let Some(byte_len) = usize::try_from(count).ok().and_then(|c| c.checked_mul(4)) else {
-        return LocalCmdAction::Immediate(com_ok(HRESULT_E_INVALIDARG));
+    let values = match read_root_32bit_constants(src_ptr, count) {
+        Ok(values) => values,
+        Err(outcome) => return LocalCmdAction::Immediate(outcome),
     };
-    // SAFETY: Caller passed `pSrcData` with `count` readable 32-bit constants, bounds-checked above.
-    let Ok(bytes) = (unsafe { read_slice(src_ptr, byte_len) }) else {
-        return LocalCmdAction::Immediate(com_ok(HRESULT_E_INVALIDARG));
-    };
-    let values: Vec<u32> = bytes
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|&chunk| u32::from_le_bytes(chunk))
-        .collect();
     LocalCmdAction::Enqueue(
         cmd,
         PipelinedCmdOp::SetRoot32BitConstants {
@@ -301,32 +200,12 @@ pub(crate) fn decode_local_copy_buffer(
     handle: u64,
     args: &[u64],
 ) -> LocalCmdAction {
-    let [dst_ptr, dst_offset, src_ptr, src_offset, num_bytes, ..] = *args else {
-        return LocalCmdAction::Immediate(com_ok(HRESULT_E_INVALIDARG));
-    };
-    // SAFETY: Caller passed `pDstBuffer` as an `ID3D12Resource *` COM proxy.
-    let Ok(dst_resource) =
-        (unsafe { read_com_proxy_handle(dst_ptr, ComInterfaceId::D3D12Resource) })
-    else {
-        return LocalCmdAction::Immediate(com_ok(HRESULT_E_INVALIDARG));
-    };
-    // SAFETY: Caller passed `pSrcBuffer` as an `ID3D12Resource *` COM proxy.
-    let Ok(src_resource) =
-        (unsafe { read_com_proxy_handle(src_ptr, ComInterfaceId::D3D12Resource) })
-    else {
-        return LocalCmdAction::Immediate(com_ok(HRESULT_E_INVALIDARG));
+    let op = match decode_copy_buffer_region_args(args) {
+        Ok(op) => op,
+        Err(outcome) => return LocalCmdAction::Immediate(outcome),
     };
     match require_fast_open(views, handle) {
-        Ok(cmd) => LocalCmdAction::Enqueue(
-            cmd,
-            PipelinedCmdOp::CopyBufferRegion(CopyBufferRegionOp {
-                dst_resource,
-                dst_offset,
-                src_resource,
-                src_offset,
-                num_bytes,
-            }),
-        ),
+        Ok(cmd) => LocalCmdAction::Enqueue(cmd, PipelinedCmdOp::CopyBufferRegion(op)),
         Err(outcome) => LocalCmdAction::Immediate(outcome),
     }
 }
@@ -364,20 +243,9 @@ pub(crate) fn decode_local_copy_resource(
     handle: u64,
     args: &[u64],
 ) -> LocalCmdAction {
-    let [dst_ptr, src_ptr, ..] = *args else {
-        return LocalCmdAction::Immediate(com_ok(HRESULT_E_INVALIDARG));
-    };
-    // SAFETY: Caller passed `pDstResource` as an `ID3D12Resource *` COM proxy.
-    let Ok(dst_resource) =
-        (unsafe { read_com_proxy_handle(dst_ptr, ComInterfaceId::D3D12Resource) })
-    else {
-        return LocalCmdAction::Immediate(com_ok(HRESULT_E_INVALIDARG));
-    };
-    // SAFETY: Caller passed `pSrcResource` as an `ID3D12Resource *` COM proxy.
-    let Ok(src_resource) =
-        (unsafe { read_com_proxy_handle(src_ptr, ComInterfaceId::D3D12Resource) })
-    else {
-        return LocalCmdAction::Immediate(com_ok(HRESULT_E_INVALIDARG));
+    let (dst_resource, src_resource) = match decode_copy_resource_args(args) {
+        Ok(pair) => pair,
+        Err(outcome) => return LocalCmdAction::Immediate(outcome),
     };
     match require_fast_open(views, handle) {
         Ok(cmd) => LocalCmdAction::Enqueue(
@@ -397,28 +265,9 @@ pub(crate) fn decode_local_write_value(
     args: &[u64],
     is_64: bool,
 ) -> LocalCmdAction {
-    let (address, kind) = if is_64 {
-        let [address, value, _, flags_raw, ..] = *args else {
-            return LocalCmdAction::Immediate(com_ok(HRESULT_E_INVALIDARG));
-        };
-        if !address.is_multiple_of(8) {
-            return LocalCmdAction::Immediate(com_ok(HRESULT_E_INVALIDARG));
-        }
-        let kind = match arg_u32(flags_raw) & D3D12X_WRITE_VALUE_TIMESTAMP_MASK {
-            0 => RecordedWriteValue::Value64(value),
-            D3D12X_WRITE_VALUE_FLAG_GPU_TIMESTAMP => RecordedWriteValue::GpuTimestamp,
-            D3D12X_WRITE_VALUE_FLAG_SYSTEM_TIMESTAMP => RecordedWriteValue::SystemTimestamp,
-            _ => return LocalCmdAction::Immediate(com_ok(HRESULT_E_INVALIDARG)),
-        };
-        (address, kind)
-    } else {
-        let [address, value_raw, ..] = *args else {
-            return LocalCmdAction::Immediate(com_ok(HRESULT_E_INVALIDARG));
-        };
-        if !address.is_multiple_of(4) {
-            return LocalCmdAction::Immediate(com_ok(HRESULT_E_INVALIDARG));
-        }
-        (address, RecordedWriteValue::Value32(arg_u32(value_raw)))
+    let (address, kind) = match decode_write_value_args(args, is_64) {
+        Ok(pair) => pair,
+        Err(outcome) => return LocalCmdAction::Immediate(outcome),
     };
     match require_fast_open(views, handle) {
         Ok(cmd) => LocalCmdAction::Enqueue(cmd, PipelinedCmdOp::WriteValue { address, kind }),

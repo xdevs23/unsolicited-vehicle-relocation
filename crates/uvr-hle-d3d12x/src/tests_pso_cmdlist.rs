@@ -136,10 +136,10 @@ fn vertex_buffer_unbind_high_slots_and_single_handle_rtvs() {
         (12, vec![3, 1, 0, 0]),
         (48, vec![0, 1, ptr_u64(vb_two.as_ptr())]),
         (12, vec![3, 1, 0, 0]),
-        (48, vec![35, 1, ptr_u64(&raw const vb_high)]),
+        (48, vec![31, 1, ptr_u64(&raw const vb_high)]),
         (12, vec![3, 1, 0, 0]),
         (48, vec![0, 1, 0]),
-        (48, vec![35, 1, 0]),
+        (48, vec![31, 1, 0]),
         (12, vec![3, 1, 0, 0]),
     ] {
         assert_eq!(
@@ -158,9 +158,9 @@ fn vertex_buffer_unbind_high_slots_and_single_handle_rtvs() {
         vec![PixelFormat::Rgba8Unorm, PixelFormat::Bgra8Unorm]
     );
     assert_eq!(events[0].variant_key.vertex_strides, vec![32]);
-    let mut expected_high = vec![0u32; 36];
+    let mut expected_high = vec![0u32; 32];
     expected_high[0] = 32;
-    expected_high[35] = 16;
+    expected_high[31] = 16;
     assert_eq!(events[1].variant_key.vertex_strides, expected_high);
     assert_eq!(events[2].variant_key.vertex_strides, Vec::<u32>::new());
 
@@ -264,27 +264,23 @@ fn descriptor_copy_and_heap_release_prune_tracked_formats() {
     );
     dt.ok_slot(dev, 24, &[1, dst_simple, empty_src, rtv_type]);
 
-    let Some(dev_state) = dt.tables.devices.get(&dev.handle) else {
-        panic!("missing device state");
-    };
-    assert_eq!(dev_state.rtv_views.get(&dst_simple), None);
+    let fv = &dt.tables.fast_views;
+    assert_eq!(fv.rtv_view(dev.handle, dst_simple), None);
     assert_eq!(
-        dev_state.rtv_views.get(&dst_starts[0]).map(|v| v.format),
+        fv.rtv_view(dev.handle, dst_starts[0]).map(|v| v.format),
         Some(PixelFormat::Rgba8Unorm)
     );
-    assert_eq!(dev_state.rtv_views.get(&dst_starts[1]), None);
+    assert_eq!(fv.rtv_view(dev.handle, dst_starts[1]), None);
     assert_eq!(
-        dev_state.dsv_views.get(&dst_dsv[0]).map(|v| v.format),
+        fv.dsv_view(dev.handle, dst_dsv[0]).map(|v| v.format),
         Some(PixelFormat::D24UnormS8Uint)
     );
 
     dt.release_com(rtv_heap.iface_id, rtv_heap.handle);
-    let Some(dev_state) = dt.tables.devices.get(&dev.handle) else {
-        panic!("missing device state");
-    };
-    assert_eq!(dev_state.rtv_views.get(&rtv_h), None);
+    let fv = &dt.tables.fast_views;
+    assert_eq!(fv.rtv_view(dev.handle, rtv_h), None);
     assert_eq!(
-        dev_state.rtv_views.get(&dst_starts[0]).map(|v| v.format),
+        fv.rtv_view(dev.handle, dst_starts[0]).map(|v| v.format),
         Some(PixelFormat::Rgba8Unorm)
     );
 

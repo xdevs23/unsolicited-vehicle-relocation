@@ -22,7 +22,7 @@ use crate::abi::{
 };
 use crate::device_com::check_out_slot;
 use crate::error::{D3D12XError, HRESULT_E_INVALIDARG};
-use crate::fast_views::FastTableViews;
+use crate::fast_views::create_local_cmd_channel;
 use crate::object_com::{com_created, com_err, com_ok};
 use crate::state::{
     CommandAllocatorState, CommandListState, CommandQueueState, CommandSignatureState,
@@ -225,7 +225,7 @@ fn insert_command_list(
         bound_pso,
         closed_initial,
     );
-    let (local_tx, local_rx) = FastTableViews::create_local_cmd_channel();
+    let (local_tx, local_rx) = create_local_cmd_channel();
     state.local_rx = Some(local_rx);
     if let Err(err) = insert_unique(&mut tables.command_lists, handle, state) {
         return com_err(&err);

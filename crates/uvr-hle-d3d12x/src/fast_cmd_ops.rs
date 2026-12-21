@@ -1,16 +1,24 @@
 // SPDX-License-Identifier: MIT
 
+use std::sync::Arc;
+
 use uvr_gfx_core::{
-    BarrierStage, ImageSubresourceRange, PixelFormat, PrimitiveTopology, SamplerDesc, ScissorOp,
-    ViewportOp,
+    BarrierStage, ImageSubresourceRange, PipelineStateDescriptor, PixelFormat, PrimitiveTopology,
+    SamplerDesc, ScissorOp, ViewportOp,
 };
 
 use crate::abi::{D3D12IndexBufferView, D3D12VertexBufferView};
-use crate::state::{CbvSrvUavDescriptor, DsvDescriptor, RecordedCmdOp, RtvDescriptor};
+use crate::state::{CbvSrvUavDescriptor, RecordedCmdOp};
 use crate::state_ops::RecordedWriteValue;
 
+const INLINE_ROOT_CONSTANTS: usize = 4;
+const INLINE_DESCRIPTOR_HEAPS: usize = 2;
+
 pub(crate) enum RootConstantValues {
-    Inline { values: [u32; 4], len: u8 },
+    Inline {
+        values: [u32; INLINE_ROOT_CONSTANTS],
+        len: u8,
+    },
     Heap(Vec<u32>),
 }
 
@@ -23,13 +31,12 @@ impl RootConstantValues {
     }
 
     pub(crate) fn from_slice(src: &[u32]) -> Self {
-        if src.len() <= 4 {
-            let mut values = [0u32; 4];
+        if let Ok(len) = u8::try_from(src.len())
+            && src.len() <= INLINE_ROOT_CONSTANTS
+        {
+            let mut values = [0u32; INLINE_ROOT_CONSTANTS];
             values[..src.len()].copy_from_slice(src);
-            Self::Inline {
-                values,
-                len: u8::try_from(src.len()).unwrap_or(0),
-            }
+            Self::Inline { values, len }
         } else {
             Self::Heap(src.to_vec())
         }
@@ -44,19 +51,21 @@ impl RootConstantValues {
 }
 
 pub(crate) enum BoundDescriptorHeaps {
-    Inline { handles: [u64; 2], len: u8 },
+    Inline {
+        handles: [u64; INLINE_DESCRIPTOR_HEAPS],
+        len: u8,
+    },
     Heap(Vec<u64>),
 }
 
 impl BoundDescriptorHeaps {
     pub(crate) fn from_vec(src: Vec<u64>) -> Self {
-        if src.len() <= 2 {
-            let mut handles = [0u64; 2];
+        if let Ok(len) = u8::try_from(src.len())
+            && src.len() <= INLINE_DESCRIPTOR_HEAPS
+        {
+            let mut handles = [0u64; INLINE_DESCRIPTOR_HEAPS];
             handles[..src.len()].copy_from_slice(&src);
-            Self::Inline {
-                handles,
-                len: u8::try_from(src.len()).unwrap_or(0),
-            }
+            Self::Inline { handles, len }
         } else {
             Self::Heap(src)
         }
@@ -124,10 +133,8 @@ pub(crate) struct PipelinedClearRtv {
     pub(crate) rects: Option<Vec<ScissorOp>>,
 }
 
-pub(crate) enum PipelinedCmdOp {
-    ClearState {
-        pso_handle: Option<u64>,
-    },
+#[derive(Clone, Copy)]
+pub(crate) enum PipelinedDrawOp {
     DrawInstanced {
         vertex_count: u32,
         instance_count: u32,
@@ -150,6 +157,13 @@ pub(crate) enum PipelinedCmdOp {
         group_y: u32,
         group_z: u32,
     },
+}
+
+pub(crate) enum PipelinedCmdOp {
+    ClearState {
+        bound_pso: Option<Arc<PipelineStateDescriptor>>,
+    },
+    Draw(PipelinedDrawOp),
     CopyBufferRegion(CopyBufferRegionOp),
     CopyTextureRegion(Box<PipelinedCopyTexture>),
     CopyResource {
@@ -161,7 +175,7 @@ pub(crate) enum PipelinedCmdOp {
     SetScissorRects(Vec<ScissorOp>),
     SetBlendFactor([f32; 4]),
     SetStencilRef(u32),
-    SetPipelineState(Option<u64>),
+    SetPipelineState(Option<Arc<PipelineStateDescriptor>>),
     MemoryBarrier {
         src_stage: BarrierStage,
         dst_stage: BarrierStage,
@@ -210,15 +224,9 @@ pub(crate) enum PipelinedCmdOp {
 
 #[derive(Clone, Copy)]
 pub(crate) enum PipelinedDeviceOp {
-    Rtv {
-        device_handle: u64,
-        dest_cpu_handle: u64,
-        view: RtvDescriptor,
-    },
-    Dsv {
-        device_handle: u64,
-        dest_cpu_handle: u64,
-        view: DsvDescriptor,
+    MarkAttachmentUsage {
+        resource_handle: u64,
+        is_dsv: bool,
     },
     CbvSrvUav {
         device_handle: u64,

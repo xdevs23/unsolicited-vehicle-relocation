@@ -1,21 +1,23 @@
 // SPDX-License-Identifier: MIT
 
-use std::mem::size_of;
 use std::sync::Arc;
 
 use uvr_actor::DrainPushError;
 use uvr_bridge_abi::ComInterfaceId;
 use uvr_gfx_core::BarrierStage;
-use uvr_guest_mem::{arg_u32_at, read_com_proxy_handle, read_unaligned};
+use uvr_guest_mem::{arg_u32_at, read_com_proxy_handle};
 use uvr_runtime_core::{ComCallOutcome, ComInvokeContext, ComInvokeOutcome};
 
-use crate::abi::{D3D12IndexBufferView, D3D12VertexBufferView};
 use crate::cmdlist_bind::decode_descriptor_heaps;
-use crate::cmdlist_com::{D3D12X_DISPATCH_FLAG_USE_THREAD_DIMENSIONS, decode_resource_barriers};
+use crate::cmdlist_com::{
+    D3D12X_DISPATCH_FLAG_USE_THREAD_DIMENSIONS, decode_resource_barriers,
+    is_noop_command_list_slot, is_pipeline_flush_barrier_slot,
+};
+use crate::cmdlist_decode::{decode_index_buffer_view, decode_vertex_buffers};
 use crate::cmdlist_draw::decode_indirect_args;
 use crate::cmdlist_render::{decode_blend_factor, decode_scissor_rects, decode_viewports};
 use crate::error::{D3D12XError, HRESULT_E_INVALIDARG, HRESULT_S_OK};
-use crate::fast_cmd_ops::{BoundDescriptorHeaps, DecodedVertexBuffers, PipelinedCmdOp};
+use crate::fast_cmd_ops::{BoundDescriptorHeaps, PipelinedCmdOp, PipelinedDrawOp};
 use crate::fast_cmdlist_decode::{
     decode_local_clear_dsv, decode_local_clear_rtv, decode_local_copy_buffer,
     decode_local_copy_resource, decode_local_copy_texture, decode_local_render_targets,
@@ -45,59 +47,6 @@ pub(crate) fn require_fast_open(
     Ok(cmd)
 }
 
-pub(crate) fn decode_vertex_buffers(
-    args: &[u64],
-) -> Result<Option<DecodedVertexBuffers>, ComCallOutcome> {
-    let start_slot = arg_u32_at(args, 0).unwrap_or(0);
-    let Some(num_views) = arg_u32_at(args, 1) else {
-        return Err(com_ok(HRESULT_E_INVALIDARG));
-    };
-    if num_views == 0 {
-        return Ok(None);
-    }
-    let Some(end_slot_u32) = start_slot.checked_add(num_views) else {
-        return Err(com_ok(HRESULT_E_INVALIDARG));
-    };
-    let (Ok(start_slot_usize), Ok(end_slot_usize)) =
-        (usize::try_from(start_slot), usize::try_from(end_slot_u32))
-    else {
-        return Err(com_ok(HRESULT_E_INVALIDARG));
-    };
-    let views_ptr = args.get(2).copied().unwrap_or(0);
-    if views_ptr == 0 {
-        return Ok(Some(DecodedVertexBuffers {
-            start_slot: start_slot_usize,
-            end_slot: end_slot_usize,
-            views: None,
-        }));
-    }
-    let Ok(stride) = u64::try_from(size_of::<D3D12VertexBufferView>()) else {
-        return Err(com_err(&D3D12XError::InvalidArgument));
-    };
-    let mut views = Vec::new();
-    for idx in 0..num_views {
-        let Some(addr) = u64::from(idx)
-            .checked_mul(stride)
-            .and_then(|off| views_ptr.checked_add(off))
-        else {
-            return Err(com_err(&D3D12XError::InvalidArgument));
-        };
-        // SAFETY: Caller guarantees `pViews` points to `num_views` readable `D3D12_VERTEX_BUFFER_VIEW` items.
-        let Ok(view) = (unsafe { read_unaligned::<D3D12VertexBufferView>(addr) }) else {
-            return Err(com_err(&D3D12XError::InvalidArgument));
-        };
-        if views.try_reserve(1).is_err() {
-            return Err(com_err(&D3D12XError::OutOfMemory));
-        }
-        views.push(view);
-    }
-    Ok(Some(DecodedVertexBuffers {
-        start_slot: start_slot_usize,
-        end_slot: end_slot_usize,
-        views: Some(views),
-    }))
-}
-
 fn enqueue_if_open(views: &FastTableViews, handle: u64, op: PipelinedCmdOp) -> LocalCmdAction {
     match require_fast_open(views, handle) {
         Ok(cmd) => LocalCmdAction::Enqueue(cmd, op),
@@ -111,39 +60,50 @@ fn decode_local_action_cmd(
     slot: u16,
     args: &[u64],
 ) -> LocalCmdAction {
+    if is_pipeline_flush_barrier_slot(slot) {
+        return enqueue_if_open(
+            views,
+            handle,
+            PipelinedCmdOp::MemoryBarrier {
+                src_stage: BarrierStage::All,
+                dst_stage: BarrierStage::All,
+            },
+        );
+    }
     match slot {
         11 => {
             let pso_ptr = args.first().copied().unwrap_or(0);
             // SAFETY: Caller passed optional `pPipelineState` as an `ID3D12PipelineState *` COM proxy.
             let pso_handle =
                 unsafe { read_com_proxy_handle(pso_ptr, ComInterfaceId::D3D12PipelineState) }.ok();
+            let bound_pso = pso_handle.and_then(|h| views.pipeline_state(h));
             let cmd = match require_fast_open(views, handle) {
                 Ok(cmd) => cmd,
                 Err(outcome) => return LocalCmdAction::Immediate(outcome),
             };
             cmd.sync_root_sigs(None, None);
-            LocalCmdAction::Enqueue(cmd, PipelinedCmdOp::ClearState { pso_handle })
+            LocalCmdAction::Enqueue(cmd, PipelinedCmdOp::ClearState { bound_pso })
         }
         12 => enqueue_if_open(
             views,
             handle,
-            PipelinedCmdOp::DrawInstanced {
+            PipelinedCmdOp::Draw(PipelinedDrawOp::DrawInstanced {
                 vertex_count: arg_u32_at(args, 0).unwrap_or(0),
                 instance_count: arg_u32_at(args, 1).unwrap_or(0),
                 first_vertex: arg_u32_at(args, 2).unwrap_or(0),
                 first_instance: arg_u32_at(args, 3).unwrap_or(0),
-            },
+            }),
         ),
         13 => enqueue_if_open(
             views,
             handle,
-            PipelinedCmdOp::DrawIndexedInstanced {
+            PipelinedCmdOp::Draw(PipelinedDrawOp::DrawIndexedInstanced {
                 index_count: arg_u32_at(args, 0).unwrap_or(0),
                 instance_count: arg_u32_at(args, 1).unwrap_or(0),
                 first_index: arg_u32_at(args, 2).unwrap_or(0),
                 vertex_offset: arg_u32_at(args, 3).unwrap_or(0),
                 first_instance: arg_u32_at(args, 4).unwrap_or(0),
-            },
+            }),
         ),
         14 | 80 => {
             let use_thread_dimensions = slot == 80
@@ -152,24 +112,24 @@ fn decode_local_action_cmd(
             enqueue_if_open(
                 views,
                 handle,
-                PipelinedCmdOp::Dispatch {
+                PipelinedCmdOp::Draw(PipelinedDrawOp::Dispatch {
                     groups: [
                         arg_u32_at(args, 0).unwrap_or(0),
                         arg_u32_at(args, 1).unwrap_or(0),
                         arg_u32_at(args, 2).unwrap_or(0),
                     ],
                     use_thread_dimensions,
-                },
+                }),
             )
         }
         83 => enqueue_if_open(
             views,
             handle,
-            PipelinedCmdOp::DispatchMesh {
+            PipelinedCmdOp::Draw(PipelinedDrawOp::DispatchMesh {
                 group_x: arg_u32_at(args, 0).unwrap_or(0),
                 group_y: arg_u32_at(args, 1).unwrap_or(0),
                 group_z: arg_u32_at(args, 2).unwrap_or(0),
-            },
+            }),
         ),
         15 => decode_local_copy_buffer(views, handle, args),
         16 | 85 => decode_local_copy_texture(views, handle, args),
@@ -192,14 +152,6 @@ fn decode_local_action_cmd(
             Err(outcome) => LocalCmdAction::Immediate(outcome),
         },
         71 | 72 => decode_local_write_value(views, handle, args, slot == 72),
-        73 | 74 | 129 | 131 | 132 | 146 => enqueue_if_open(
-            views,
-            handle,
-            PipelinedCmdOp::MemoryBarrier {
-                src_stage: BarrierStage::All,
-                dst_stage: BarrierStage::All,
-            },
-        ),
         _ => LocalCmdAction::Fallback,
     }
 }
@@ -264,19 +216,10 @@ fn decode_local_root_and_ia_cmd(
                 },
             )
         }
-        47 => {
-            let view_ptr = args.first().copied().unwrap_or(0);
-            let view = if view_ptr == 0 {
-                None
-            } else {
-                // SAFETY: Caller passed `pView` as `const D3D12_INDEX_BUFFER_VIEW *`.
-                let Ok(v) = (unsafe { read_unaligned::<D3D12IndexBufferView>(view_ptr) }) else {
-                    return LocalCmdAction::Immediate(com_ok(HRESULT_E_INVALIDARG));
-                };
-                Some(v)
-            };
-            enqueue_if_open(views, handle, PipelinedCmdOp::SetIndexBuffer(view))
-        }
+        47 => match decode_index_buffer_view(args) {
+            Ok(view) => enqueue_if_open(views, handle, PipelinedCmdOp::SetIndexBuffer(view)),
+            Err(outcome) => LocalCmdAction::Immediate(outcome),
+        },
         48 => match decode_vertex_buffers(args) {
             Ok(None) => LocalCmdAction::Immediate(com_ok(HRESULT_S_OK)),
             Ok(Some(decoded)) => enqueue_if_open(
@@ -341,7 +284,8 @@ fn decode_local_bind_cmd(
             // SAFETY: Caller passed `pPipelineState` as an `ID3D12PipelineState *` COM proxy.
             let pso_handle =
                 unsafe { read_com_proxy_handle(pso_ptr, ComInterfaceId::D3D12PipelineState) }.ok();
-            enqueue_if_open(views, handle, PipelinedCmdOp::SetPipelineState(pso_handle))
+            let bound_pso = pso_handle.and_then(|h| views.pipeline_state(h));
+            enqueue_if_open(views, handle, PipelinedCmdOp::SetPipelineState(bound_pso))
         }
         26 => {
             let Some(count) = arg_u32_at(args, 0) else {
@@ -392,10 +336,7 @@ pub(crate) fn try_fast_command_list(
         };
         return Some(ComInvokeOutcome::Completed(outcome));
     }
-    if matches!(
-        slot,
-        18 | 28..=31 | 49 | 55..=60 | 62..=65 | 67..=69 | 75..=79 | 81..=82 | 101 | 126 | 142
-    ) {
+    if is_noop_command_list_slot(slot) {
         return Some(ComInvokeOutcome::Completed(com_ok(HRESULT_S_OK)));
     }
     match decode_local_bind_cmd(tables.fast_views(), handle, slot, args) {
@@ -405,7 +346,7 @@ pub(crate) fn try_fast_command_list(
             Ok(()) => Some(ComInvokeOutcome::Completed(com_ok(HRESULT_S_OK))),
             Err(DrainPushError::Full(op)) => {
                 let outcome = tables
-                    .flush_command_list(handle, Some(op))
+                    .flush_command_list(handle, op)
                     .unwrap_or_else(|err| com_err(&err));
                 Some(ComInvokeOutcome::Completed(outcome))
             }

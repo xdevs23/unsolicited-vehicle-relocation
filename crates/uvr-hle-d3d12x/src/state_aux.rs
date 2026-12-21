@@ -36,12 +36,24 @@ pub struct FenceState {
     pub meta: ObjectMeta,
     pub device_handle: u64,
     pub atomic: Arc<FenceAtomicState>,
-    pub pending_signals: Vec<PendingFenceSignal>,
+    pending_signals: Vec<PendingFenceSignal>,
     pub pending_events: Vec<(u64, NonZeroU64)>,
     pub pending_triggers: Vec<(u64, DeferredFenceSignal)>,
 }
 
 impl FenceState {
+    #[must_use]
+    pub fn new(device_handle: u64, atomic: Arc<FenceAtomicState>) -> Self {
+        Self {
+            meta: ObjectMeta::default(),
+            device_handle,
+            atomic,
+            pending_signals: Vec::new(),
+            pending_events: Vec::new(),
+            pending_triggers: Vec::new(),
+        }
+    }
+
     #[must_use]
     pub fn completed_value(&self) -> u64 {
         self.atomic.completed_value()
@@ -51,15 +63,43 @@ impl FenceState {
         self.atomic.set_completed_value(value);
     }
 
+    #[must_use]
+    pub fn pending_signals(&self) -> &[PendingFenceSignal] {
+        &self.pending_signals
+    }
+
+    #[must_use]
+    pub fn has_pending_signals(&self) -> bool {
+        !self.pending_signals.is_empty()
+    }
+
     pub fn push_pending_signal(&mut self, signal: PendingFenceSignal) {
         self.pending_signals.push(signal);
         self.atomic.set_has_pending_signals(true);
     }
 
-    pub fn replace_pending_signals(&mut self, signals: Vec<PendingFenceSignal>) {
-        let has_pending = !signals.is_empty();
-        self.pending_signals = signals;
-        self.atomic.set_has_pending_signals(has_pending);
+    pub fn poll_pending_signals<F>(&mut self, mut is_done: F) -> Result<(u64, u64), D3D12XError>
+    where
+        F: FnMut(&PendingFenceSignal) -> Result<bool, D3D12XError>,
+    {
+        let prev = self.completed_value();
+        let mut completed = prev;
+        let mut done_flags = Vec::with_capacity(self.pending_signals.len());
+        for sig in &self.pending_signals {
+            let done = is_done(sig)?;
+            if done {
+                completed = completed.max(sig.value);
+            }
+            done_flags.push(done);
+        }
+        let mut flags = done_flags.into_iter();
+        self.pending_signals
+            .retain(|_| !flags.next().unwrap_or(false));
+        if completed == prev {
+            self.atomic
+                .set_has_pending_signals(!self.pending_signals.is_empty());
+        }
+        Ok((prev, completed))
     }
 
     pub fn advance_completed_value(&mut self, value: u64) {
