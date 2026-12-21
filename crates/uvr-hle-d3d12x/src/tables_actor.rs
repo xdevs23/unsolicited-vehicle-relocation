@@ -13,6 +13,7 @@ use crate::blob_com::{
 use crate::cmdlist_com::invoke_command_list;
 use crate::cmdlist_decode::max_push_constant_dwords;
 use crate::device_com::invoke_device;
+use crate::dxgi_com::{invoke_dxgi_adapter, invoke_dxgi_device, invoke_dxgi_output};
 use crate::error::HRESULT_S_OK;
 use crate::fast_cmdlist_apply::{apply_pipelined_cmd_op, apply_pipelined_device_op};
 use crate::fast_views::{DeviceFastInfo, FastTableViews};
@@ -149,6 +150,15 @@ impl D3D12TablesActor {
             }
             ComInterfaceId::D3D12CommandSignature => {
                 invoke_command_signature(&self.services, &mut self.tables, handle, slot, args)
+            }
+            ComInterfaceId::DxgiDevice => {
+                invoke_dxgi_device(&self.services, &mut self.tables, handle, slot, args)
+            }
+            ComInterfaceId::DxgiAdapter => {
+                invoke_dxgi_adapter(&self.services, &mut self.tables, handle, slot, args)
+            }
+            ComInterfaceId::DxgiOutput => {
+                invoke_dxgi_output(&self.services, &mut self.tables, handle, slot, args)
             }
             _ => com_not_impl(),
         }

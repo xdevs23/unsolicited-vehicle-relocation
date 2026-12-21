@@ -33,6 +33,9 @@ mod device_queues;
 mod device_resources;
 mod device_views;
 #[forbid(unsafe_code)]
+mod dxgi_abi;
+mod dxgi_com;
+#[forbid(unsafe_code)]
 mod error;
 mod exports;
 #[forbid(unsafe_code)]
@@ -161,6 +164,9 @@ mod tests_console_samplers;
 #[cfg(test)]
 #[forbid(unsafe_code)]
 mod tests_copy_resource;
+#[cfg(test)]
+#[forbid(unsafe_code)]
+mod tests_dxgi;
 #[cfg(test)]
 #[forbid(unsafe_code)]
 mod tests_fast_path;
@@ -364,6 +370,9 @@ impl ComDispatcher for D3D12XModule {
                     | ComInterfaceId::D3D12PipelineState
                     | ComInterfaceId::D3D12QueryHeap
                     | ComInterfaceId::D3D12CommandSignature
+                    | ComInterfaceId::DxgiDevice
+                    | ComInterfaceId::DxgiAdapter
+                    | ComInterfaceId::DxgiOutput
             )
         )
     }
@@ -429,7 +438,10 @@ impl ComDispatcher for D3D12XModule {
                 | ComInterfaceId::D3D12RootSignature
                 | ComInterfaceId::D3D12PipelineState
                 | ComInterfaceId::D3D12QueryHeap
-                | ComInterfaceId::D3D12CommandSignature),
+                | ComInterfaceId::D3D12CommandSignature
+                | ComInterfaceId::DxgiDevice
+                | ComInterfaceId::DxgiAdapter
+                | ComInterfaceId::DxgiOutput),
             ) => self
                 .inner
                 .tables

@@ -20,6 +20,7 @@ use crate::abi::{
     effective_mip_levels,
 };
 use crate::buffer_stride_table::{BufferStrideTableState, destroy_buffer_stride_table_buffer};
+use crate::dxgi_abi::{DxgiAdapterState, DxgiDeviceState, DxgiOutputState};
 use crate::error::D3D12XError;
 use crate::fast_cmd_ops::PipelinedCmdOp;
 use crate::fast_views::FastTableViews;
@@ -357,6 +358,9 @@ pub struct ObjectTables {
     pub blobs: HashMap<u64, BlobState>,
     pub deserializers: HashMap<u64, DeserializerState>,
     pub versioned_deserializers: HashMap<u64, VersionedDeserializerState>,
+    pub dxgi_devices: HashMap<u64, DxgiDeviceState>,
+    pub dxgi_adapters: HashMap<u64, DxgiAdapterState>,
+    pub dxgi_outputs: HashMap<u64, DxgiOutputState>,
     pub(crate) shader_store: ShaderBytecodeStore,
     pub(crate) fast_views: FastTableViews,
 }
@@ -381,6 +385,9 @@ impl ObjectTables {
             blobs: HashMap::new(),
             deserializers: HashMap::new(),
             versioned_deserializers: HashMap::new(),
+            dxgi_devices: HashMap::new(),
+            dxgi_adapters: HashMap::new(),
+            dxgi_outputs: HashMap::new(),
             shader_store: ShaderBytecodeStore::new(),
             fast_views,
         }

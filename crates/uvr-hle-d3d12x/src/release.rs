@@ -337,6 +337,9 @@ pub(crate) fn remove_com_object(
             tables.fast_views.remove_command_signature(handle);
             drop(tables.command_signatures.remove(&handle));
         }
+        Some(ComInterfaceId::DxgiDevice) => drop(tables.dxgi_devices.remove(&handle)),
+        Some(ComInterfaceId::DxgiAdapter) => drop(tables.dxgi_adapters.remove(&handle)),
+        Some(ComInterfaceId::DxgiOutput) => drop(tables.dxgi_outputs.remove(&handle)),
         _ => {}
     }
     ReleaseOutcome::empty()

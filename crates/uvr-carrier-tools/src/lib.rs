@@ -150,6 +150,12 @@ mod tests {
         assert!(!carrier_c.contains("g_dispatch(g_handle, UVR_OP_INIT"));
     }
 
+    fn assert_carrier_c_dxgi_sections(carrier_c: &str) {
+        assert!(carrier_c.contains("g_com_vtbl_IDXGIDevice[14]"));
+        assert!(carrier_c.contains("g_com_vtbl_IDXGIAdapter[11]"));
+        assert!(carrier_c.contains("g_com_vtbl_IDXGIOutput[23]"));
+    }
+
     fn assert_carrier_c_xaudio2_sections(carrier_c: &str) {
         assert!(carrier_c.contains("g_com_vtbl_IXAudio2[13]"));
         assert!(carrier_c.contains("g_com_vtbl_IXAudio2MasteringVoice[20]"));
@@ -212,6 +218,7 @@ mod tests {
             Err(err) => panic!("failed to read uvr_carrier.c: {err}"),
         };
         assert_carrier_c_com_sections(&carrier_c);
+        assert_carrier_c_dxgi_sections(&carrier_c);
         assert_carrier_c_xaudio2_sections(&carrier_c);
         assert_carrier_c_wasapi_sections(&carrier_c);
 

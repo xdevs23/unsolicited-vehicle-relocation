@@ -43,3 +43,35 @@ fn d3d12_graphics_command_list_slots_match_console_abi() {
     assert_eq!(spec.methods[80], ComMethodSpec::int_args(6));
     assert_eq!(spec.methods[85], ComMethodSpec::int_args(7));
 }
+
+#[test]
+fn dxgi_interface_specs_match_console_abi() {
+    let find = |id: ComInterfaceId| {
+        let Some(spec) = COM_INTERFACE_SPECS.iter().find(|s| s.id == id) else {
+            panic!("missing interface spec for {id:?}");
+        };
+        spec
+    };
+    let dev = find(ComInterfaceId::DxgiDevice);
+    assert_eq!(dev.name, "IDXGIDevice");
+    assert_eq!(dev.slot_count, 14);
+    assert_eq!(dev.methods[7], ComMethodSpec::int_args(1));
+    assert_eq!(dev.methods[12], ComMethodSpec::int_args(1));
+    assert_eq!(dev.methods[13], ComMethodSpec::int_args(1));
+
+    let adapter = find(ComInterfaceId::DxgiAdapter);
+    assert_eq!(adapter.name, "IDXGIAdapter");
+    assert_eq!(adapter.slot_count, 11);
+    assert_eq!(adapter.methods[7], ComMethodSpec::int_args(2));
+    assert_eq!(adapter.methods[8], ComMethodSpec::int_args(1));
+    assert_eq!(adapter.methods[10], ComMethodSpec::int_args(1));
+
+    let output = find(ComInterfaceId::DxgiOutput);
+    assert_eq!(output.name, "IDXGIOutput");
+    assert_eq!(output.slot_count, 23);
+    assert_eq!(output.methods[7], ComMethodSpec::int_args(1));
+    assert_eq!(output.methods[8], ComMethodSpec::int_args(4));
+    assert_eq!(output.methods[10], ComMethodSpec::int_args(0));
+    assert_eq!(output.methods[19], ComMethodSpec::int_args(4));
+    assert_eq!(output.methods[21], ComMethodSpec::int_args(4));
+}

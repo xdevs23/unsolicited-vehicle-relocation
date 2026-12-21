@@ -153,7 +153,7 @@ pub fn handle_object_slot(
     }
 }
 
-fn handle_get_private_data(meta: &ObjectMeta, args: &[u64]) -> ComCallOutcome {
+pub(crate) fn handle_get_private_data(meta: &ObjectMeta, args: &[u64]) -> ComCallOutcome {
     let Some(&guid_ptr) = args.first() else {
         return com_ok(HRESULT_E_INVALIDARG);
     };
@@ -192,7 +192,7 @@ fn handle_get_private_data(meta: &ObjectMeta, args: &[u64]) -> ComCallOutcome {
     com_ok(HRESULT_S_OK)
 }
 
-fn handle_set_private_data(meta: &mut ObjectMeta, args: &[u64]) -> ComCallOutcome {
+pub(crate) fn handle_set_private_data(meta: &mut ObjectMeta, args: &[u64]) -> ComCallOutcome {
     let Some(&guid_ptr) = args.first() else {
         return com_ok(HRESULT_E_INVALIDARG);
     };

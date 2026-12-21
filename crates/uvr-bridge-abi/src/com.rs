@@ -58,6 +58,9 @@ pub enum ComInterfaceId {
     PropertyStore = 51,
     XAudio2SubmixVoice = 52,
     XGameRuntimeFeatureApi = 53,
+    DxgiDevice = 54,
+    DxgiAdapter = 55,
+    DxgiOutput = 56,
 }
 
 impl ComInterfaceId {
@@ -117,6 +120,9 @@ impl ComInterfaceId {
             51 => Some(Self::PropertyStore),
             52 => Some(Self::XAudio2SubmixVoice),
             53 => Some(Self::XGameRuntimeFeatureApi),
+            54 => Some(Self::DxgiDevice),
+            55 => Some(Self::DxgiAdapter),
+            56 => Some(Self::DxgiOutput),
             _ => None,
         }
     }

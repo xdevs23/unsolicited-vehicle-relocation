@@ -13,6 +13,39 @@ const ID3D12_OBJECT_BASE_METHODS: [ComMethodSpec; 7] =
 const ID3D12_DEVICE_CHILD_BASE_METHODS: [ComMethodSpec; 8] =
     join_methods(ID3D12_OBJECT_BASE_METHODS, [m(2)]);
 
+const IDXGI_OBJECT_BASE_METHODS: [ComMethodSpec; 7] =
+    join_methods(IUNKNOWN_BASE_METHODS, [m(3), m(2), m(3), m(2)]);
+
+pub(crate) const DXGI_DEVICE_METHODS: [ComMethodSpec; 14] = join_methods(
+    IDXGI_OBJECT_BASE_METHODS,
+    [m(1), m(5), m(3), m(1), m(1), m(1), m(1)],
+);
+
+pub(crate) const DXGI_ADAPTER_METHODS: [ComMethodSpec; 11] =
+    join_methods(IDXGI_OBJECT_BASE_METHODS, [m(2), m(1), m(2), m(1)]);
+
+pub(crate) const DXGI_OUTPUT_METHODS: [ComMethodSpec; 23] = join_methods(
+    IDXGI_OBJECT_BASE_METHODS,
+    [
+        m(1),
+        m(4),
+        m(3),
+        m(0),
+        m(2),
+        m(0),
+        m(1),
+        m(1),
+        m(1),
+        m(1),
+        m(1),
+        m(1),
+        m(4),
+        m(3),
+        m(4),
+        m(2),
+    ],
+);
+
 pub(crate) const D3D_BLOB_METHODS: [ComMethodSpec; 5] =
     join_methods(IUNKNOWN_BASE_METHODS, [m(0), m(0)]);
 

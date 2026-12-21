@@ -25,6 +25,7 @@ use crate::device_views::{
     handle_check_feature_support, handle_get_adapter_luid, handle_wait_frame_event_x,
     try_invoke_stateless_device_slot,
 };
+use crate::dxgi_com::try_query_dxgi_device;
 use crate::error::{D3D12XError, HRESULT_E_INVALIDARG, HRESULT_E_POINTER};
 use crate::fast_views::FenceAtomicState;
 use crate::guids::DEVICE_IIDS;
@@ -52,6 +53,11 @@ fn invoke_device_object_slot(
     slot: u16,
     args: &[u64],
 ) -> Option<ComCallOutcome> {
+    if slot == 0
+        && let Some(outcome) = try_query_dxgi_device(tables, handle, args)
+    {
+        return Some(outcome);
+    }
     let Some(dev) = tables.devices.get_mut(&handle) else {
         return Some(com_err(&D3D12XError::UnknownHandle { handle }));
     };

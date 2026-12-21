@@ -7,7 +7,8 @@ use crate::com_d3d12::{
     D3D12_FENCE_METHODS, D3D12_GRAPHICS_COMMAND_LIST_METHODS, D3D12_HEAP_METHODS,
     D3D12_PIPELINE_STATE_METHODS, D3D12_QUERY_HEAP_METHODS, D3D12_RESOURCE_METHODS,
     D3D12_ROOT_SIG_DESERIALIZER_METHODS, D3D12_ROOT_SIGNATURE_METHODS,
-    D3D12_VERSIONED_ROOT_SIG_DESERIALIZER_METHODS,
+    D3D12_VERSIONED_ROOT_SIG_DESERIALIZER_METHODS, DXGI_ADAPTER_METHODS, DXGI_DEVICE_METHODS,
+    DXGI_OUTPUT_METHODS,
 };
 use crate::com_gdk::{
     XASYNC_TASK_QUEUE_API_METHODS, XGAMESAVE_API_METHODS, XUSER_API_METHODS,
@@ -403,5 +404,26 @@ pub const COM_INTERFACE_SPECS: &[ComInterfaceSpec] = &[
         lifetime: ComLifetimeModel::IUnknown,
         slot_count: 4,
         methods: &XGAMERUNTIME_FEATURE_API_METHODS,
+    },
+    ComInterfaceSpec {
+        id: ComInterfaceId::DxgiDevice,
+        name: "IDXGIDevice",
+        lifetime: ComLifetimeModel::IUnknown,
+        slot_count: 14,
+        methods: &DXGI_DEVICE_METHODS,
+    },
+    ComInterfaceSpec {
+        id: ComInterfaceId::DxgiAdapter,
+        name: "IDXGIAdapter",
+        lifetime: ComLifetimeModel::IUnknown,
+        slot_count: 11,
+        methods: &DXGI_ADAPTER_METHODS,
+    },
+    ComInterfaceSpec {
+        id: ComInterfaceId::DxgiOutput,
+        name: "IDXGIOutput",
+        lifetime: ComLifetimeModel::IUnknown,
+        slot_count: 23,
+        methods: &DXGI_OUTPUT_METHODS,
     },
 ];
