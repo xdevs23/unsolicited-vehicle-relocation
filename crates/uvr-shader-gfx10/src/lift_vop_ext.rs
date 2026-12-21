@@ -151,21 +151,40 @@ pub fn eval_vopc_class(
     emit_cmp(ctx, block, ComparePredicate::Ne, bit, c0)
 }
 
-fn lift_vop_ffbh_i32(ctx: &mut LiftContext<'_>, block: BlockId, args: &VopArgs) {
-    let v = ctx.eval_src(block, args.src0, ScalarType::I32);
+pub(crate) fn require_vop_src(
+    src: Option<SrcOperand>,
+    op: u16,
+    pc: usize,
+) -> Result<SrcOperand, ShaderError> {
+    src.ok_or(ShaderError::UnsupportedInstruction {
+        opcode: u32::from(op),
+        offset: pc,
+    })
+}
+
+pub(crate) fn emit_msbit_dist_i32(
+    ctx: &mut LiftContext<'_>,
+    block: BlockId,
+    val: ValueId,
+) -> ValueId {
     let msb = ctx.ssa.emit(
         block,
         IrType::Scalar(ScalarType::I32),
         IrOp::Unary {
             op: UnaryOp::FindMsb,
-            value: v,
+            value: val,
         },
     );
     let neg1 = ctx.ssa.emit_const(ScalarType::I32, u64::from(u32::MAX));
     let c31 = ctx.ssa.emit_const(ScalarType::I32, 31);
     let is_none = emit_cmp(ctx, block, ComparePredicate::Eq, msb, neg1);
     let dist = emit_bin(ctx, block, ScalarType::I32, BinaryOp::Sub, c31, msb);
-    let res = emit_sel(ctx, block, ScalarType::I32, is_none, neg1, dist);
+    emit_sel(ctx, block, ScalarType::I32, is_none, neg1, dist)
+}
+
+fn lift_vop_ffbh_i32(ctx: &mut LiftContext<'_>, block: BlockId, args: &VopArgs) {
+    let v = ctx.eval_src(block, args.src0, ScalarType::I32);
+    let res = emit_msbit_dist_i32(ctx, block, v);
     ctx.write_vgpr(block, args.vdst, res);
 }
 

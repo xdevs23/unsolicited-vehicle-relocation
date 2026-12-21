@@ -93,6 +93,20 @@ impl LaneEval {
             let next = match op {
                 AtomicOp::And => old & rhs,
                 AtomicOp::Or => old | rhs,
+                AtomicOp::FMin => {
+                    if f32::from_bits(rhs) < f32::from_bits(old) {
+                        rhs
+                    } else {
+                        old
+                    }
+                }
+                AtomicOp::FMax => {
+                    if f32::from_bits(rhs) > f32::from_bits(old) {
+                        rhs
+                    } else {
+                        old
+                    }
+                }
                 other => panic!("unexpected shared atomic op {other:?}"),
             };
             shared.extend([(off, next)]);

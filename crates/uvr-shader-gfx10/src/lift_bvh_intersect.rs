@@ -7,6 +7,7 @@ use uvr_shader_core::{
 use crate::lift::LiftContext;
 use crate::lift_mem::add_byte_stride;
 use crate::lift_vop_ext::{emit_bin, emit_cmp, emit_sel};
+use crate::lift_vop3_bit_and_cvt::unpack_f16x2_as_f32;
 
 pub(crate) const INVALID_NODE_ID: u64 = 0xFFFF_FFFF;
 const TRI_VERTEX_STRIDE_BYTES: u32 = 12;
@@ -100,29 +101,8 @@ impl BvhEmit<'_, '_> {
         self.sel(ScalarType::F32, cond, neg, value)
     }
 
-    fn unpack_f16_lane(&mut self, vec2: ValueId, index: u32) -> ValueId {
-        let f16_val = self.emit(
-            IrType::Scalar(ScalarType::F16),
-            IrOp::Extract {
-                vector: vec2,
-                index,
-            },
-        );
-        self.emit(
-            IrType::Scalar(ScalarType::F32),
-            IrOp::Convert { value: f16_val },
-        )
-    }
-
     pub(crate) fn unpack_f16x2(&mut self, packed: ValueId) -> (ValueId, ValueId) {
-        let vec2 = self.emit(
-            IrType::Vector {
-                lanes: 2,
-                scalar: ScalarType::F16,
-            },
-            IrOp::Bitcast { value: packed },
-        );
-        (self.unpack_f16_lane(vec2, 0), self.unpack_f16_lane(vec2, 1))
+        unpack_f16x2_as_f32(self.ctx, self.block, packed)
     }
 
     fn load_u32(&mut self, binding_index: u32, base: ValueId, delta: u32) -> ValueId {

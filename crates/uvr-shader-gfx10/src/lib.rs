@@ -45,6 +45,7 @@ mod lift_image_sample;
 mod lift_lanes;
 mod lift_mem;
 mod lift_scalar;
+mod lift_scalar_bit;
 mod lift_sdwa;
 mod lift_sop1_wrexec;
 mod lift_sop2;
@@ -53,9 +54,12 @@ mod lift_vector;
 mod lift_vop3;
 mod lift_vop3_bit_and_cvt;
 mod lift_vop3_ops;
+mod lift_vop3_pack_sad;
 mod lift_vop3p;
+mod lift_vop3p_dot;
 mod lift_vop_ext;
 mod opcodes;
+mod opcodes_scalar;
 mod operand;
 mod operand_sdwa;
 mod program_scan;
@@ -115,6 +119,10 @@ mod tests_exec_waterfall;
 #[cfg(test)]
 mod tests_flat_atomics;
 #[cfg(test)]
+mod tests_gfx10_ops;
+#[cfg(test)]
+mod tests_gfx10_ops_vector;
+#[cfg(test)]
 mod tests_global_va;
 #[cfg(test)]
 mod tests_image_dim;
@@ -124,6 +132,8 @@ mod tests_inline_samplers;
 mod tests_inline_samplers_cfg;
 #[cfg(test)]
 mod tests_ir_eval;
+#[cfg(test)]
+mod tests_ir_eval_float;
 #[cfg(test)]
 mod tests_ir_eval_ops;
 #[cfg(test)]

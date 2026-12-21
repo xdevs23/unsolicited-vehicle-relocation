@@ -11,6 +11,7 @@ use crate::lift_ds::{DsArgs, lift_ds};
 use crate::lift_global::{FlatArgs, lift_flat};
 use crate::lift_image::{MimgArgs, build_coord_and_sample};
 use crate::lift_mem::{BufferArgs, add_byte_stride, compute_buffer_offset};
+use crate::opcodes::{DS_MAX_F32, DS_MAX_RTN_F32, DS_MIN_F32, DS_MIN_RTN_F32};
 use crate::ssa::RegKey;
 
 const fn classify_buffer_atomic32(op: u8) -> Option<AtomicOp> {
@@ -119,6 +120,8 @@ const fn classify_ds_atomic32(op: u8) -> Option<(AtomicOp, bool)> {
         0x09 => Some((AtomicOp::And, false)),
         0x0A => Some((AtomicOp::Or, false)),
         0x0B => Some((AtomicOp::Xor, false)),
+        DS_MIN_F32 => Some((AtomicOp::FMin, false)),
+        DS_MAX_F32 => Some((AtomicOp::FMax, false)),
         0x20 => Some((AtomicOp::Add, true)),
         0x21 => Some((AtomicOp::Sub, true)),
         0x23 => Some((AtomicOp::IncWrap, true)),
@@ -131,6 +134,8 @@ const fn classify_ds_atomic32(op: u8) -> Option<(AtomicOp, bool)> {
         0x2A => Some((AtomicOp::Or, true)),
         0x2B => Some((AtomicOp::Xor, true)),
         0x2D => Some((AtomicOp::Exchange, true)),
+        DS_MIN_RTN_F32 => Some((AtomicOp::FMin, true)),
+        DS_MAX_RTN_F32 => Some((AtomicOp::FMax, true)),
         _ => None,
     }
 }

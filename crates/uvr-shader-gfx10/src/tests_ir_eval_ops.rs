@@ -7,6 +7,9 @@ use uvr_shader_core::{
     SubgroupOp, UnaryOp, ValueId,
 };
 
+pub(crate) use crate::tests_ir_eval_float::f32_to_f16;
+use crate::tests_ir_eval_float::{f16_to_f32, f32_bits_to_i32, f32_bits_to_u32};
+
 #[derive(Clone)]
 pub(crate) enum EvalValue {
     Scalar(u64),
@@ -38,64 +41,6 @@ pub(crate) fn as_f32(bits: u64) -> f32 {
     f32::from_bits(as_u32(bits))
 }
 
-fn f32_bits_to_u32(bits: u32) -> u32 {
-    if (bits >> 31) != 0 {
-        return 0;
-    }
-    let exp = ((bits >> 23) & 0xFF).cast_signed() - 127;
-    if exp < 0 {
-        return 0;
-    }
-    if exp >= 32 {
-        return u32::MAX;
-    }
-    let mant = (bits & 0x7F_FFFF) | 0x80_0000;
-    let shift = exp.cast_unsigned();
-    if shift >= 23 {
-        mant << (shift - 23)
-    } else {
-        mant >> (23 - shift)
-    }
-}
-
-fn f16_to_f32(bits: u16) -> f32 {
-    let sign = u32::from((bits >> 15) & 1) << 31;
-    let exp = u32::from((bits >> 10) & 0x1F);
-    let frac = u32::from(bits & 0x3FF);
-    let f32_bits = if exp == 0 {
-        if frac == 0 {
-            sign
-        } else {
-            let mut shift = 0u32;
-            let mut m = frac;
-            while (m & 0x400) == 0 {
-                m <<= 1;
-                shift += 1;
-            }
-            sign | ((127 - 15 - shift) << 23) | ((m & 0x3FF) << 13)
-        }
-    } else if exp == 31 {
-        sign | (0xFF << 23) | (frac << 13)
-    } else {
-        sign | ((exp + 112) << 23) | (frac << 13)
-    };
-    f32::from_bits(f32_bits)
-}
-
-pub(crate) fn f32_to_f16(val: f32) -> u16 {
-    let bits = val.to_bits();
-    let sign = as_u16(u64::from((bits >> 16) & 0x8000));
-    let exp = ((bits >> 23) & 0xFF).cast_signed() - 112;
-    let frac = bits & 0x7F_FFFF;
-    if exp <= 0 {
-        sign
-    } else if exp >= 31 {
-        sign | 0x7C00
-    } else {
-        sign | (as_u16(u64::from(exp.cast_unsigned())) << 10) | as_u16(u64::from(frac >> 13))
-    }
-}
-
 pub(crate) fn scalar_of(ty: IrType) -> ScalarType {
     match ty {
         IrType::Scalar(scalar) | IrType::Vector { scalar, .. } => scalar,
@@ -109,6 +54,22 @@ pub(crate) fn eval_unary(op: UnaryOp, scalar: ScalarType, v: u64) -> u64 {
         (UnaryOp::Not, ScalarType::U32) => u64::from(!as_u32(v)),
         (UnaryOp::Not, ScalarType::U64) => !v,
         (UnaryOp::BitCount, ScalarType::U32) => u64::from(as_u32(v).count_ones()),
+        (UnaryOp::Clz, ScalarType::U32) => u64::from(as_u32(v).leading_zeros()),
+        (UnaryOp::FindLsb, ScalarType::U32) => u64::from(if as_u32(v) == 0 {
+            u32::MAX
+        } else {
+            as_u32(v).trailing_zeros()
+        }),
+        (UnaryOp::FindMsb, ScalarType::I32) => {
+            let x = as_u32(v).cast_signed();
+            let msb = if x == 0 || x == -1 {
+                -1
+            } else {
+                31 - (if x >= 0 { x } else { !x }).leading_zeros().cast_signed()
+            };
+            u64::from(msb.cast_unsigned())
+        }
+        (UnaryOp::RoundEven, ScalarType::F32) => u64::from(as_f32(v).round_ties_even().to_bits()),
         (UnaryOp::Abs, ScalarType::F32) => u64::from(as_f32(v).abs().to_bits()),
         (UnaryOp::Neg, ScalarType::F32) => u64::from((-as_f32(v)).to_bits()),
         (UnaryOp::Saturate, ScalarType::F32) => u64::from(as_f32(v).clamp(0.0, 1.0).to_bits()),
@@ -158,6 +119,14 @@ pub(crate) fn eval_binary(op: BinaryOp, scalar: ScalarType, lhs: u64, rhs: u64) 
                 BinaryOp::Add => a.wrapping_add(b),
                 BinaryOp::Sub => a.wrapping_sub(b),
                 BinaryOp::Mul => a.wrapping_mul(b),
+                BinaryOp::Min if scalar == ScalarType::I32 => {
+                    a.cast_signed().min(b.cast_signed()).cast_unsigned()
+                }
+                BinaryOp::Max if scalar == ScalarType::I32 => {
+                    a.cast_signed().max(b.cast_signed()).cast_unsigned()
+                }
+                BinaryOp::Min => a.min(b),
+                BinaryOp::Max => a.max(b),
                 BinaryOp::BitAnd => a & b,
                 BinaryOp::BitOr => a | b,
                 BinaryOp::BitXor => a ^ b,
@@ -172,6 +141,14 @@ pub(crate) fn eval_binary(op: BinaryOp, scalar: ScalarType, lhs: u64, rhs: u64) 
             BinaryOp::Add => lhs.wrapping_add(rhs),
             BinaryOp::Min => lhs.cast_signed().min(rhs.cast_signed()).cast_unsigned(),
             BinaryOp::Max => lhs.cast_signed().max(rhs.cast_signed()).cast_unsigned(),
+            BinaryOp::BitXor => lhs ^ rhs,
+            BinaryOp::Shl => {
+                if as_u32(rhs) < 64 {
+                    lhs << as_u32(rhs)
+                } else {
+                    0
+                }
+            }
             BinaryOp::ShrArith => lhs.cast_signed().wrapping_shr(as_u32(rhs)).cast_unsigned(),
             other => panic!("unexpected 64-bit signed binary op {other:?}"),
         },
@@ -184,12 +161,18 @@ pub(crate) fn eval_binary(op: BinaryOp, scalar: ScalarType, lhs: u64, rhs: u64) 
             BinaryOp::BitOr => lhs | rhs,
             BinaryOp::BitXor => lhs ^ rhs,
             BinaryOp::Shl => {
-                let shift = as_u32(rhs);
-                if shift < 64 { lhs << shift } else { 0 }
+                if as_u32(rhs) < 64 {
+                    lhs << as_u32(rhs)
+                } else {
+                    0
+                }
             }
             BinaryOp::ShrLogical => {
-                let shift = as_u32(rhs);
-                if shift < 64 { lhs >> shift } else { 0 }
+                if as_u32(rhs) < 64 {
+                    lhs >> as_u32(rhs)
+                } else {
+                    0
+                }
             }
             other => panic!("unexpected 64-bit binary op {other:?}"),
         },
@@ -207,6 +190,9 @@ pub(crate) fn eval_compare(
         ScalarType::F32 => {
             let (a, b) = (as_f32(lhs), as_f32(rhs));
             match predicate {
+                ComparePredicate::OrderedEq => {
+                    a.partial_cmp(&b).is_some_and(std::cmp::Ordering::is_eq)
+                }
                 ComparePredicate::Lt | ComparePredicate::OrderedLt => a < b,
                 ComparePredicate::Le | ComparePredicate::OrderedLe => a <= b,
                 ComparePredicate::Gt | ComparePredicate::OrderedGt => a > b,
@@ -241,9 +227,12 @@ pub(crate) fn eval_compare(
                 other => panic!("unexpected signed predicate {other:?}"),
             }
         }
-        ScalarType::U64 => match predicate {
+        ScalarType::U64 | ScalarType::I64 => match predicate {
             ComparePredicate::Eq => lhs == rhs,
             ComparePredicate::Ne => lhs != rhs,
+            ComparePredicate::Lt if scalar == ScalarType::I64 => {
+                lhs.cast_signed() < rhs.cast_signed()
+            }
             ComparePredicate::Lt => lhs < rhs,
             other => panic!("unexpected 64-bit predicate {other:?}"),
         },
@@ -255,6 +244,9 @@ pub(crate) fn eval_compare(
 pub(crate) fn eval_convert(src: ScalarType, dst: ScalarType, bits: u64) -> u64 {
     match (src, dst) {
         (ScalarType::F32, ScalarType::U32) => u64::from(f32_bits_to_u32(as_u32(bits))),
+        (ScalarType::F32, ScalarType::I32) => {
+            u64::from(f32_bits_to_i32(as_u32(bits)).cast_unsigned())
+        }
         (ScalarType::F32, ScalarType::F16) => u64::from(f32_to_f16(as_f32(bits))),
         (ScalarType::F16, ScalarType::F32) => u64::from(f16_to_f32(as_u16(bits)).to_bits()),
         (ScalarType::U32, ScalarType::U16) | (ScalarType::U16, ScalarType::U32) => bits & 0xFFFF,
@@ -332,6 +324,31 @@ pub(crate) fn lookup_val(
     entry
 }
 
+fn eval_subgroup(
+    op: SubgroupOp,
+    args: &[ValueId],
+    lane_id: u32,
+    vals: &BTreeMap<ValueId, (IrType, EvalValue)>,
+) -> EvalValue {
+    match op {
+        SubgroupOp::Ballot => {
+            let bit = u64::from(
+                args.first()
+                    .is_some_and(|&arg| lookup_val(vals, arg).1.as_scalar() != 0),
+            );
+            EvalValue::Scalar(bit << lane_id)
+        }
+        SubgroupOp::All => {
+            let ok = args
+                .first()
+                .is_some_and(|&arg| lookup_val(vals, arg).1.as_scalar() != 0);
+            EvalValue::Scalar(u64::from(ok))
+        }
+        SubgroupOp::LaneId => EvalValue::Scalar(u64::from(lane_id)),
+        other => panic!("unexpected subgroup op {other:?}"),
+    }
+}
+
 pub(crate) fn eval_inst(
     inst: &IrInst,
     lane_id: u32,
@@ -361,6 +378,12 @@ pub(crate) fn eval_inst(
                 lookup_val(vals, rhs).1.as_scalar(),
             );
             EvalValue::Scalar(eval_binary(op, scalar_of(inst.result_type), l, r))
+        }
+        IrOp::Fma { a, b, c } if scalar_of(inst.result_type) == ScalarType::F32 => {
+            let va = as_f32(lookup_val(vals, a).1.as_scalar());
+            let vb = as_f32(lookup_val(vals, b).1.as_scalar());
+            let vc = as_f32(lookup_val(vals, c).1.as_scalar());
+            EvalValue::Scalar(u64::from(va.mul_add(vb, vc).to_bits()))
         }
         IrOp::Compare {
             predicate,
@@ -393,29 +416,7 @@ pub(crate) fn eval_inst(
             as_u32(lookup_val(vals, count).1.as_scalar()),
             signed,
         ))),
-        IrOp::Subgroup {
-            op: SubgroupOp::Ballot,
-            ref args,
-        } => {
-            let bit = u64::from(
-                args.first()
-                    .is_some_and(|&arg| lookup_val(vals, arg).1.as_scalar() != 0),
-            );
-            EvalValue::Scalar(bit << lane_id)
-        }
-        IrOp::Subgroup {
-            op: SubgroupOp::All,
-            ref args,
-        } => {
-            let ok = args
-                .first()
-                .is_some_and(|&arg| lookup_val(vals, arg).1.as_scalar() != 0);
-            EvalValue::Scalar(u64::from(ok))
-        }
-        IrOp::Subgroup {
-            op: SubgroupOp::LaneId,
-            ..
-        } => EvalValue::Scalar(u64::from(lane_id)),
+        IrOp::Subgroup { op, ref args } => eval_subgroup(op, args, lane_id, vals),
         IrOp::LoadBuiltIn(BuiltInKind::LocalInvocationId) => {
             EvalValue::Vector(vec![u64::from(lane_id), 0, 0])
         }

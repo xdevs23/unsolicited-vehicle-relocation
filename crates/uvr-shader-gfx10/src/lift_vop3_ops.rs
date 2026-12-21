@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 
 use uvr_shader_core::{
-    BinaryOp, BlockId, ComparePredicate, IrOp, IrType, ScalarType, UnaryOp, ValueId,
+    BinaryOp, BlockId, ComparePredicate, IrOp, IrType, ScalarType, ShaderError, UnaryOp, ValueId,
 };
 
 use crate::lift::LiftContext;
@@ -378,7 +378,12 @@ fn lift_vop3_cube_f32(ctx: &mut LiftContext<'_>, block: BlockId, args: &VopArgs)
     true
 }
 
-pub fn lift_vop3_ops(ctx: &mut LiftContext<'_>, block: BlockId, args: &VopArgs) -> bool {
+pub fn lift_vop3_ops(
+    ctx: &mut LiftContext<'_>,
+    block: BlockId,
+    args: &VopArgs,
+    pc: usize,
+) -> Result<bool, ShaderError> {
     match args.op {
         VOP3_MAD_U32_U24 => lift_vop3_mad24(ctx, block, args, false),
         VOP3_MAD_I32_I24 => lift_vop3_mad24(ctx, block, args, true),
@@ -394,10 +399,10 @@ pub fn lift_vop3_ops(ctx: &mut LiftContext<'_>, block: BlockId, args: &VopArgs) 
         }
         VOP3_PACK_B32_F16 => lift_vop3_pack_b32_f16(ctx, block, args),
         VOP3_CUBEID_F32 | VOP3_CUBESC_F32 | VOP3_CUBETC_F32 | VOP3_CUBEMA_F32 => {
-            return lift_vop3_cube_f32(ctx, block, args);
+            return Ok(lift_vop3_cube_f32(ctx, block, args));
         }
         VOP3_MAD_U64_U32 => lift_vop3_mad_u64_u32(ctx, block, args),
-        _ => return lift_vop3_bit_and_cvt(ctx, block, args),
+        _ => return lift_vop3_bit_and_cvt(ctx, block, args, pc),
     }
-    true
+    Ok(true)
 }

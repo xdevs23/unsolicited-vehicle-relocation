@@ -7,11 +7,13 @@ use uvr_shader_core::{
 use crate::lift::LiftContext;
 use crate::lift_vector::VopArgs;
 use crate::lift_vop_ext::{emit_bin, emit_cmp, emit_sel};
+use crate::lift_vop3p_dot::{lift_dot2_f32_f16, lift_dot2_int, lift_dot4_int8};
 use crate::opcodes::{
-    VOP_CVT_F32_UBYTE0, VOP3P_DOT2_I32_I16, VOP3P_DOT2_U32_U16, VOP3P_FMA_MIX_F32,
-    VOP3P_FMA_MIXHI_F16, VOP3P_FMA_MIXLO_F16, VOP3P_PK_ADD_F16, VOP3P_PK_ADD_I16, VOP3P_PK_ADD_U16,
-    VOP3P_PK_FMA_F16, VOP3P_PK_MAX_F16, VOP3P_PK_MAX_I16, VOP3P_PK_MAX_U16, VOP3P_PK_MIN_F16,
-    VOP3P_PK_MIN_I16, VOP3P_PK_MIN_U16, VOP3P_PK_MUL_F16, VOP3P_PK_SUB_I16, VOP3P_PK_SUB_U16,
+    VOP_CVT_F32_UBYTE0, VOP3P_DOT2_F32_F16, VOP3P_DOT2_I32_I16, VOP3P_DOT2_U32_U16,
+    VOP3P_DOT4_I32_I8, VOP3P_DOT4_U32_U8, VOP3P_FMA_MIX_F32, VOP3P_FMA_MIXHI_F16,
+    VOP3P_FMA_MIXLO_F16, VOP3P_PK_ADD_F16, VOP3P_PK_ADD_I16, VOP3P_PK_ADD_U16, VOP3P_PK_FMA_F16,
+    VOP3P_PK_MAX_F16, VOP3P_PK_MAX_I16, VOP3P_PK_MAX_U16, VOP3P_PK_MIN_F16, VOP3P_PK_MIN_I16,
+    VOP3P_PK_MIN_U16, VOP3P_PK_MUL_F16, VOP3P_PK_SUB_I16, VOP3P_PK_SUB_U16,
 };
 use crate::operand::{SrcModifiers, SrcOperand};
 use crate::ssa::RegKey;
@@ -129,83 +131,6 @@ fn lift_fma_mix(ctx: &mut LiftContext<'_>, block: BlockId, args: &Vop3pArgs, src
     ctx.write_vgpr(block, args.vdst, packed);
 }
 
-fn unpack_16_halves(
-    ctx: &mut LiftContext<'_>,
-    block: BlockId,
-    raw: ValueId,
-    signed: bool,
-) -> (ValueId, ValueId) {
-    if signed {
-        let val = ctx.ensure_scalar(block, raw, ScalarType::I32);
-        let c16 = ctx.ssa.emit_const(ScalarType::I32, 16);
-        let lo_sh = emit_bin(ctx, block, ScalarType::I32, BinaryOp::Shl, val, c16);
-        let lo = emit_bin(ctx, block, ScalarType::I32, BinaryOp::ShrArith, lo_sh, c16);
-        let hi = emit_bin(ctx, block, ScalarType::I32, BinaryOp::ShrArith, val, c16);
-        (lo, hi)
-    } else {
-        let mask = ctx.ssa.emit_const(ScalarType::U32, 0xFFFF);
-        let c16 = ctx.ssa.emit_const(ScalarType::U32, 16);
-        let lo = emit_bin(ctx, block, ScalarType::U32, BinaryOp::BitAnd, raw, mask);
-        let hi = emit_bin(ctx, block, ScalarType::U32, BinaryOp::ShrLogical, raw, c16);
-        (lo, hi)
-    }
-}
-
-fn lift_dot2_int(
-    ctx: &mut LiftContext<'_>,
-    block: BlockId,
-    args: &Vop3pArgs,
-    src2: SrcOperand,
-    signed: bool,
-) {
-    let sc = if signed {
-        ScalarType::I32
-    } else {
-        ScalarType::U32
-    };
-    let raw0 = ctx.eval_src(block, args.src0, ScalarType::U32);
-    let raw1 = ctx.eval_src(block, args.src1, ScalarType::U32);
-    let acc = ctx.eval_src(block, src2, sc);
-    let (a_lo, a_hi) = unpack_16_halves(ctx, block, raw0, signed);
-    let (b_lo, b_hi) = unpack_16_halves(ctx, block, raw1, signed);
-    let a0 = if (args.opsel & 1) != 0 { a_hi } else { a_lo };
-    let a1 = if (args.opsel_hi & 1) != 0 { a_hi } else { a_lo };
-    let b0 = if (args.opsel & 2) != 0 { b_hi } else { b_lo };
-    let b1 = if (args.opsel_hi & 2) != 0 { b_hi } else { b_lo };
-    let p0 = emit_bin(ctx, block, sc, BinaryOp::Mul, a0, b0);
-    let p1 = emit_bin(ctx, block, sc, BinaryOp::Mul, a1, b1);
-    let out = if args.clamp {
-        let wide = if signed {
-            ScalarType::I64
-        } else {
-            ScalarType::U64
-        };
-        let wide_ty = IrType::Scalar(wide);
-        let p0_w = ctx.ssa.emit(block, wide_ty, IrOp::Convert { value: p0 });
-        let p1_w = ctx.ssa.emit(block, wide_ty, IrOp::Convert { value: p1 });
-        let acc_w = ctx.ssa.emit(block, wide_ty, IrOp::Convert { value: acc });
-        let sum01 = emit_bin(ctx, block, wide, BinaryOp::Add, p0_w, p1_w);
-        let total = emit_bin(ctx, block, wide, BinaryOp::Add, sum01, acc_w);
-        let clamped = if signed {
-            let min_bits = u64::from_ne_bytes(i64::from(i32::MIN).to_ne_bytes());
-            let max_bits = u64::from_ne_bytes(i64::from(i32::MAX).to_ne_bytes());
-            let lo = ctx.ssa.emit_const(wide, min_bits);
-            let hi = ctx.ssa.emit_const(wide, max_bits);
-            let above_lo = emit_bin(ctx, block, wide, BinaryOp::Max, total, lo);
-            emit_bin(ctx, block, wide, BinaryOp::Min, above_lo, hi)
-        } else {
-            let hi = ctx.ssa.emit_const(wide, u64::from(u32::MAX));
-            emit_bin(ctx, block, wide, BinaryOp::Min, total, hi)
-        };
-        ctx.ssa
-            .emit(block, IrType::Scalar(sc), IrOp::Convert { value: clamped })
-    } else {
-        let sum01 = emit_bin(ctx, block, sc, BinaryOp::Add, p0, p1);
-        emit_bin(ctx, block, sc, BinaryOp::Add, sum01, acc)
-    };
-    ctx.write_vgpr(block, args.vdst, out);
-}
-
 pub fn lift_vop3p(
     ctx: &mut LiftContext<'_>,
     block: BlockId,
@@ -220,9 +145,22 @@ pub fn lift_vop3p(
         lift_fma_mix(ctx, block, args, src2);
         return Ok(());
     }
-    if matches!(args.op, VOP3P_DOT2_I32_I16 | VOP3P_DOT2_U32_U16) {
+    if matches!(
+        args.op,
+        VOP3P_DOT2_I32_I16
+            | VOP3P_DOT2_U32_U16
+            | VOP3P_DOT2_F32_F16
+            | VOP3P_DOT4_I32_I8
+            | VOP3P_DOT4_U32_U8
+    ) {
         let src2 = require_vop3p_src2(args, pc)?;
-        lift_dot2_int(ctx, block, args, src2, args.op == VOP3P_DOT2_I32_I16);
+        match args.op {
+            VOP3P_DOT2_I32_I16 => lift_dot2_int(ctx, block, args, src2, true),
+            VOP3P_DOT2_U32_U16 => lift_dot2_int(ctx, block, args, src2, false),
+            VOP3P_DOT2_F32_F16 => lift_dot2_f32_f16(ctx, block, args, src2),
+            VOP3P_DOT4_I32_I8 => lift_dot4_int8(ctx, block, args, src2, true),
+            _ => lift_dot4_int8(ctx, block, args, src2, false),
+        }
         return Ok(());
     }
     let raw0 = ctx.eval_src(block, args.src0, ScalarType::U32);

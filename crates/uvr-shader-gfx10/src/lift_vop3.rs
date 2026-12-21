@@ -7,6 +7,7 @@ use uvr_shader_core::{
 use crate::lift::LiftContext;
 use crate::lift_vector::VopArgs;
 use crate::lift_vop_ext::{lift_vop_ext, lift_vop_swap};
+use crate::lift_vop3_bit_and_cvt::{Order3Op, emit_order3};
 use crate::lift_vop3p::{lift_vop_cvt_pkrtz, lift_vop_cvt_ubyte, lift_vop_perm};
 use crate::opcodes::{
     VOP_CNDMASK_B32, VOP_CVT_F16_F32, VOP_CVT_F32_F16, VOP_CVT_F32_F64, VOP_CVT_F32_I32,
@@ -351,43 +352,7 @@ fn lift_vop_med3(ctx: &mut LiftContext<'_>, block: BlockId, args: &VopArgs) -> b
             ctx.eval_src(block, s2, sc),
         )
     };
-    let ty = IrType::Scalar(sc);
-    let min_ab = ctx.ssa.emit(
-        block,
-        ty,
-        IrOp::Binary {
-            op: BinaryOp::Min,
-            lhs: a,
-            rhs: b,
-        },
-    );
-    let max_ab = ctx.ssa.emit(
-        block,
-        ty,
-        IrOp::Binary {
-            op: BinaryOp::Max,
-            lhs: a,
-            rhs: b,
-        },
-    );
-    let min_max_c = ctx.ssa.emit(
-        block,
-        ty,
-        IrOp::Binary {
-            op: BinaryOp::Min,
-            lhs: max_ab,
-            rhs: c,
-        },
-    );
-    let med = ctx.ssa.emit(
-        block,
-        ty,
-        IrOp::Binary {
-            op: BinaryOp::Max,
-            lhs: min_ab,
-            rhs: min_max_c,
-        },
-    );
+    let med = emit_order3(ctx, block, sc, Order3Op::Med3, a, b, c);
     let out = if sc == ScalarType::F32 {
         ctx.apply_output_mods(block, med, sc, args.modifiers.omod, args.modifiers.clamp)
     } else {

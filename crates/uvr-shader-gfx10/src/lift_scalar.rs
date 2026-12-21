@@ -7,17 +7,23 @@ use uvr_shader_core::{
 
 use crate::descriptor_track::{BitwiseOp, sop1_is_64bit};
 use crate::lift::LiftContext;
+use crate::lift_scalar_bit::{
+    BitCountTarget, BitSetAction, ScalarWidth, lift_sop1_bcnt, lift_sop1_bitreplicate_b64_b32,
+    lift_sop1_bitset, lift_sop1_ff0_i32_b32, lift_sop1_ff0_i32_b64, lift_sop1_flbit_i32,
+    lift_sop1_flbit_i32_i64,
+};
 use crate::lift_sop1_wrexec::lift_sop1_wrexec;
 use crate::lift_vop_ext::{emit_bin, emit_cmp, emit_sel};
 use crate::opcodes::{
     SOP1_OP_ABS_I32, SOP1_OP_BC0_I32_B32, SOP1_OP_BC0_I32_B64, SOP1_OP_BC1_I32_B32,
-    SOP1_OP_BC1_I32_B64, SOP1_OP_BITSET0_B32, SOP1_OP_BITSET0_B64, SOP1_OP_BITSET1_B32,
-    SOP1_OP_BITSET1_B64, SOP1_OP_BREV_B32, SOP1_OP_CMOV_B32, SOP1_OP_CMOV_B64, SOP1_OP_FF1_I32_B32,
-    SOP1_OP_FF1_I32_B64, SOP1_OP_FLBIT_I32_B32, SOP1_OP_FLBIT_I32_B64, SOP1_OP_GETPC_B64,
-    SOP1_OP_MOV_B32, SOP1_OP_MOV_B64, SOP1_OP_NOT_B32, SOP1_OP_NOT_B64, SOP1_OP_SWAPPC_B64,
-    SOP1_OP_WQM_B32, SOP1_OP_WQM_B64, SOPP_OP_BARRIER, SOPP_OP_CLAUSE, SOPP_OP_DENORM_MODE,
-    SOPP_OP_INST_PREFETCH, SOPP_OP_NOP, SOPP_OP_ROUND_MODE, SOPP_OP_SENDMSG, SOPP_OP_SETHALT,
-    SOPP_OP_SETPRIO, SOPP_OP_SLEEP, SOPP_OP_WAITCNT, SOPP_OP_WAITCNT_DEPCTR,
+    SOP1_OP_BC1_I32_B64, SOP1_OP_BITREPLICATE_B64_B32, SOP1_OP_BITSET0_B32, SOP1_OP_BITSET0_B64,
+    SOP1_OP_BITSET1_B32, SOP1_OP_BITSET1_B64, SOP1_OP_BREV_B32, SOP1_OP_CMOV_B32, SOP1_OP_CMOV_B64,
+    SOP1_OP_FF0_I32_B32, SOP1_OP_FF0_I32_B64, SOP1_OP_FF1_I32_B32, SOP1_OP_FF1_I32_B64,
+    SOP1_OP_FLBIT_I32, SOP1_OP_FLBIT_I32_B32, SOP1_OP_FLBIT_I32_B64, SOP1_OP_FLBIT_I32_I64,
+    SOP1_OP_GETPC_B64, SOP1_OP_MOV_B32, SOP1_OP_MOV_B64, SOP1_OP_NOT_B32, SOP1_OP_NOT_B64,
+    SOP1_OP_SWAPPC_B64, SOP1_OP_WQM_B32, SOP1_OP_WQM_B64, SOPP_OP_BARRIER, SOPP_OP_CLAUSE,
+    SOPP_OP_DENORM_MODE, SOPP_OP_INST_PREFETCH, SOPP_OP_NOP, SOPP_OP_ROUND_MODE, SOPP_OP_SENDMSG,
+    SOPP_OP_SETHALT, SOPP_OP_SETPRIO, SOPP_OP_SLEEP, SOPP_OP_WAITCNT, SOPP_OP_WAITCNT_DEPCTR,
 };
 use crate::operand::{ScalarDst, SrcOperand};
 use crate::ssa::RegKey;
@@ -103,7 +109,7 @@ pub fn lift_sopp_body(
     }
 }
 
-fn emit_unary(
+pub(crate) fn emit_unary(
     ctx: &mut LiftContext<'_>,
     block: BlockId,
     scalar: ScalarType,
@@ -253,113 +259,15 @@ fn lift_sop1_cmov(
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum ScalarWidth {
-    Bits32,
-    Bits64,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum BitCountTarget {
-    Zeros,
-    Ones,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum BitSetAction {
-    Clear,
-    Set,
-}
-
-fn lift_sop1_bcnt(
+pub(crate) fn lift_sop1_find_bit64_value(
     ctx: &mut LiftContext<'_>,
     block: BlockId,
     sdst: ScalarDst,
-    src0: SrcOperand,
-    width: ScalarWidth,
-    target: BitCountTarget,
-) {
-    let ones = match width {
-        ScalarWidth::Bits64 => {
-            let v = ctx.eval_src(block, src0, ScalarType::U64);
-            let (lo, hi) = ctx.split_u64(block, v);
-            let c_lo = emit_unary(ctx, block, ScalarType::U32, UnaryOp::BitCount, lo);
-            let c_hi = emit_unary(ctx, block, ScalarType::U32, UnaryOp::BitCount, hi);
-            emit_bin(ctx, block, ScalarType::U32, BinaryOp::Add, c_lo, c_hi)
-        }
-        ScalarWidth::Bits32 => {
-            let v = ctx.eval_src(block, src0, ScalarType::U32);
-            emit_unary(ctx, block, ScalarType::U32, UnaryOp::BitCount, v)
-        }
-    };
-    let res = match target {
-        BitCountTarget::Zeros => {
-            let bits = match width {
-                ScalarWidth::Bits64 => 64,
-                ScalarWidth::Bits32 => 32,
-            };
-            let total = ctx.ssa.emit_const(ScalarType::U32, bits);
-            emit_bin(ctx, block, ScalarType::U32, BinaryOp::Sub, total, ones)
-        }
-        BitCountTarget::Ones => ones,
-    };
-    ctx.write_sdst(block, sdst, res);
-    emit_scc_nonzero(ctx, block, res, ScalarType::U32);
-}
-
-fn lift_sop1_bitset(
-    ctx: &mut LiftContext<'_>,
-    block: BlockId,
-    sdst: ScalarDst,
-    src0: SrcOperand,
-    width: ScalarWidth,
-    action: BitSetAction,
-) {
-    let (scalar, mask_bits) = match width {
-        ScalarWidth::Bits64 => (ScalarType::U64, 0x3F),
-        ScalarWidth::Bits32 => (ScalarType::U32, 0x1F),
-    };
-    let ty = IrType::Scalar(scalar);
-    let bit_raw = ctx.eval_src(block, src0, ScalarType::U32);
-    let mask_const = ctx.ssa.emit_const(ScalarType::U32, mask_bits);
-    let shift32 = emit_bin(
-        ctx,
-        block,
-        ScalarType::U32,
-        BinaryOp::BitAnd,
-        bit_raw,
-        mask_const,
-    );
-    let shift = match width {
-        ScalarWidth::Bits64 => ctx.ssa.emit(block, ty, IrOp::Convert { value: shift32 }),
-        ScalarWidth::Bits32 => shift32,
-    };
-    let one = ctx.ssa.emit_const(scalar, 1);
-    let bit = emit_bin(ctx, block, scalar, BinaryOp::Shl, one, shift);
-    let old = ctx.eval_src(block, sdst_to_src(sdst), scalar);
-    let res = match action {
-        BitSetAction::Set => emit_bin(ctx, block, scalar, BinaryOp::BitOr, old, bit),
-        BitSetAction::Clear => {
-            let inv = emit_unary(ctx, block, scalar, UnaryOp::Not, bit);
-            emit_bin(ctx, block, scalar, BinaryOp::BitAnd, old, inv)
-        }
-    };
-    match width {
-        ScalarWidth::Bits64 => ctx.write_sdst_pair64(block, sdst, res),
-        ScalarWidth::Bits32 => ctx.write_sdst(block, sdst, res),
-    }
-}
-
-fn lift_sop1_find_bit64(
-    ctx: &mut LiftContext<'_>,
-    block: BlockId,
-    sdst: ScalarDst,
-    src0: SrcOperand,
+    val: ValueId,
     uop: UnaryOp,
     hi_first: bool,
 ) {
-    let v = ctx.eval_src(block, src0, ScalarType::U64);
-    let (lo, hi) = ctx.split_u64(block, v);
+    let (lo, hi) = ctx.split_u64(block, val);
     let (first, second) = if hi_first { (hi, lo) } else { (lo, hi) };
     let first_idx = emit_unary(ctx, block, ScalarType::U32, uop, first);
     let second_idx = emit_unary(ctx, block, ScalarType::U32, uop, second);
@@ -379,6 +287,18 @@ fn lift_sop1_find_bit64(
         second_or_none,
     );
     ctx.write_sdst(block, sdst, res);
+}
+
+fn lift_sop1_find_bit64(
+    ctx: &mut LiftContext<'_>,
+    block: BlockId,
+    sdst: ScalarDst,
+    src0: SrcOperand,
+    uop: UnaryOp,
+    hi_first: bool,
+) {
+    let v = ctx.eval_src(block, src0, ScalarType::U64);
+    lift_sop1_find_bit64_value(ctx, block, sdst, v, uop, hi_first);
 }
 
 fn lift_sop1_bit_op(
@@ -470,6 +390,11 @@ pub fn lift_sop1(
             let res = emit_unary(ctx, block, scalar, uop, v);
             ctx.write_sdst(block, sdst, res);
         }
+        SOP1_OP_FF0_I32_B32 => lift_sop1_ff0_i32_b32(ctx, block, sdst, src0),
+        SOP1_OP_FF0_I32_B64 => lift_sop1_ff0_i32_b64(ctx, block, sdst, src0),
+        SOP1_OP_FLBIT_I32 => lift_sop1_flbit_i32(ctx, block, sdst, src0),
+        SOP1_OP_FLBIT_I32_I64 => lift_sop1_flbit_i32_i64(ctx, block, sdst, src0),
+        SOP1_OP_BITREPLICATE_B64_B32 => lift_sop1_bitreplicate_b64_b32(ctx, block, sdst, src0),
         SOP1_OP_GETPC_B64 | SOP1_OP_SWAPPC_B64 => {
             let next_pc = u64::try_from(pc.saturating_add(4)).unwrap_or(0);
             let val = ctx.ssa.emit_const(ScalarType::U64, next_pc);

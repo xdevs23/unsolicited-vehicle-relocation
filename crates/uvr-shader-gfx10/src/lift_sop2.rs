@@ -9,15 +9,16 @@ use crate::lift::LiftContext;
 use crate::lift_scalar::{
     combine_bitwise, emit_scc_nonzero, emit_scc_signed_add_overflow, emit_scc_signed_sub_overflow,
 };
+use crate::lift_scalar_bit::lift_sop2_bfe64;
 use crate::lift_vop_ext::{emit_bin, emit_cmp};
 use crate::opcodes::{
     SOP2_OP_ADD_I32, SOP2_OP_ADD_U32, SOP2_OP_ADDC_U32, SOP2_OP_ASHR_I32, SOP2_OP_ASHR_I64,
-    SOP2_OP_BFE_I32, SOP2_OP_BFE_U32, SOP2_OP_BFM_B32, SOP2_OP_CSELECT_B32, SOP2_OP_CSELECT_B64,
-    SOP2_OP_LSHL_B32, SOP2_OP_LSHL_B64, SOP2_OP_LSHL1_ADD_U32, SOP2_OP_LSHL4_ADD_U32,
-    SOP2_OP_LSHR_B32, SOP2_OP_LSHR_B64, SOP2_OP_MAX_I32, SOP2_OP_MAX_U32, SOP2_OP_MIN_I32,
-    SOP2_OP_MIN_U32, SOP2_OP_MUL_HI_I32, SOP2_OP_MUL_HI_U32, SOP2_OP_MUL_I32, SOP2_OP_SUB_I32,
-    SOP2_OP_SUB_U32, SOP2_OP_SUBB_U32, SOPC_OP_BITCMP0_B32, SOPC_OP_BITCMP0_B64,
-    SOPC_OP_BITCMP1_B32, SOPC_OP_BITCMP1_B64,
+    SOP2_OP_BFE_I32, SOP2_OP_BFE_I64, SOP2_OP_BFE_U32, SOP2_OP_BFE_U64, SOP2_OP_BFM_B32,
+    SOP2_OP_CSELECT_B32, SOP2_OP_CSELECT_B64, SOP2_OP_LSHL_B32, SOP2_OP_LSHL_B64,
+    SOP2_OP_LSHL1_ADD_U32, SOP2_OP_LSHL4_ADD_U32, SOP2_OP_LSHR_B32, SOP2_OP_LSHR_B64,
+    SOP2_OP_MAX_I32, SOP2_OP_MAX_U32, SOP2_OP_MIN_I32, SOP2_OP_MIN_U32, SOP2_OP_MUL_HI_I32,
+    SOP2_OP_MUL_HI_U32, SOP2_OP_MUL_I32, SOP2_OP_SUB_I32, SOP2_OP_SUB_U32, SOP2_OP_SUBB_U32,
+    SOPC_OP_BITCMP0_B32, SOPC_OP_BITCMP0_B64, SOPC_OP_BITCMP1_B32, SOPC_OP_BITCMP1_B64,
 };
 use crate::operand::{ScalarDst, SrcOperand};
 use crate::ssa::RegKey;
@@ -353,6 +354,9 @@ pub fn lift_sop2(
             let (sc, val) = lift_sop2_bfe(ctx, block, op == SOP2_OP_BFE_I32, src0, src1);
             ctx.write_sdst(block, sdst, val);
             emit_scc_nonzero(ctx, block, val, sc);
+        }
+        SOP2_OP_BFE_U64 | SOP2_OP_BFE_I64 => {
+            lift_sop2_bfe64(ctx, block, sdst, src0, src1, op == SOP2_OP_BFE_I64);
         }
         SOP2_OP_LSHL1_ADD_U32..=SOP2_OP_LSHL4_ADD_U32 => {
             let shift_amt = u64::from(op - SOP2_OP_LSHL1_ADD_U32 + 1);

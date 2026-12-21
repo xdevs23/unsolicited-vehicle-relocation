@@ -6,27 +6,29 @@ use crate::cfg_scalar_liveness::{BIT_M0, BIT_SCC, BIT_VCC_HI, BIT_VCC_LO, Scalar
 use crate::decoder_inst::Gfx10InstKind;
 use crate::descriptor_track::{
     GFX10_SGPR_COUNT, mimg_srsrc_dwords, mimg_uses_sampler, smem_is_cache_op, smem_load_dwords,
-    smem_uses_buffer_descriptor, sop1_is_64bit, sop2_is_64bit, wave_size_lane_dwords,
+    smem_uses_buffer_descriptor, sop1_is_64bit, sop1_src_width, sop2_src_widths,
+    wave_size_lane_dwords,
 };
 use crate::opcodes::{
     SOP1_OP_ABS_I32, SOP1_OP_BC0_I32_B32, SOP1_OP_BC0_I32_B64, SOP1_OP_BC1_I32_B32,
-    SOP1_OP_BC1_I32_B64, SOP1_OP_BITSET0_B32, SOP1_OP_BITSET0_B64, SOP1_OP_BITSET1_B32,
-    SOP1_OP_BITSET1_B64, SOP1_OP_BREV_B32, SOP1_OP_CMOV_B32, SOP1_OP_CMOV_B64, SOP1_OP_FF1_I32_B32,
-    SOP1_OP_FF1_I32_B64, SOP1_OP_FLBIT_I32_B32, SOP1_OP_FLBIT_I32_B64, SOP1_OP_GETPC_B64,
-    SOP1_OP_MOV_B32, SOP1_OP_MOV_B64, SOP1_OP_NOT_B32, SOP1_OP_NOT_B64, SOP1_OP_SETPC_B64,
-    SOP1_OP_SWAPPC_B64, SOP1_OP_WQM_B32, SOP1_OP_WQM_B64, SOP2_OP_ADD_U32, SOP2_OP_ADDC_U32,
-    SOP2_OP_AND_B32, SOP2_OP_ASHR_I64, SOP2_OP_BFE_I32, SOP2_OP_BFM_B32, SOP2_OP_CSELECT_B32,
-    SOP2_OP_CSELECT_B64, SOP2_OP_LSHL_B64, SOP2_OP_LSHL1_ADD_U32, SOP2_OP_LSHL4_ADD_U32,
-    SOP2_OP_LSHR_B64, SOP2_OP_MUL_HI_I32, SOP2_OP_MUL_HI_U32, SOP2_OP_MUL_I32, SOP2_OP_SUBB_U32,
-    SOPC_OP_BITCMP0_B32, SOPC_OP_BITCMP0_B64, SOPC_OP_BITCMP1_B32, SOPC_OP_BITCMP1_B64,
-    SOPK_OP_ADDK_I32, SOPK_OP_CMOVK_I32, SOPK_OP_CMPK_EQ_I32, SOPK_OP_CMPK_LE_U32,
-    SOPK_OP_GETREG_B32, SOPK_OP_MOVK_I32, SOPK_OP_MULK_I32, SOPK_OP_SETREG_B32,
-    SOPK_OP_SETREG_IMM32_B32, SOPK_OP_WAITCNT_VSCNT, SOPP_OP_CBRANCH_SCC0, SOPP_OP_CBRANCH_SCC1,
-    SOPP_OP_CBRANCH_VCCNZ, SOPP_OP_CBRANCH_VCCZ, SOPP_OP_SENDMSG, VOP_ADD_CO_CI_U32,
-    VOP_CNDMASK_B32, VOP_CVT_F32_F64, VOP_MOVRELD_B32, VOP_MOVRELS_B32, VOP_MOVRELSD_B32,
-    VOP_READFIRSTLANE_B32, VOP_SUB_CO_CI_U32, VOP_SUBREV_CO_CI_U32, VOP2_BASE, VOP3_ASHRREV_I64,
-    VOP3_LSHLREV_B64, VOP3_LSHRREV_B64, VOP3_MAD_U64_U32, VOP3_READLANE_B32, VopcKind,
-    decode_vopc_op, is_vop3b_opcode, sop1_writes_exec, vopc_writes_exec,
+    SOP1_OP_BC1_I32_B64, SOP1_OP_BITREPLICATE_B64_B32, SOP1_OP_BITSET0_B32, SOP1_OP_BITSET0_B64,
+    SOP1_OP_BITSET1_B32, SOP1_OP_BITSET1_B64, SOP1_OP_BREV_B32, SOP1_OP_CMOV_B32, SOP1_OP_CMOV_B64,
+    SOP1_OP_FF0_I32_B32, SOP1_OP_FF0_I32_B64, SOP1_OP_FF1_I32_B32, SOP1_OP_FF1_I32_B64,
+    SOP1_OP_FLBIT_I32, SOP1_OP_FLBIT_I32_B32, SOP1_OP_FLBIT_I32_B64, SOP1_OP_FLBIT_I32_I64,
+    SOP1_OP_GETPC_B64, SOP1_OP_MOV_B32, SOP1_OP_MOV_B64, SOP1_OP_NOT_B32, SOP1_OP_NOT_B64,
+    SOP1_OP_SETPC_B64, SOP1_OP_SWAPPC_B64, SOP1_OP_WQM_B32, SOP1_OP_WQM_B64, SOP2_OP_ADD_U32,
+    SOP2_OP_ADDC_U32, SOP2_OP_AND_B32, SOP2_OP_BFE_I32, SOP2_OP_BFE_I64, SOP2_OP_BFE_U64,
+    SOP2_OP_BFM_B32, SOP2_OP_CSELECT_B32, SOP2_OP_CSELECT_B64, SOP2_OP_LSHL1_ADD_U32,
+    SOP2_OP_LSHL4_ADD_U32, SOP2_OP_MUL_HI_I32, SOP2_OP_MUL_HI_U32, SOP2_OP_MUL_I32,
+    SOP2_OP_SUBB_U32, SOPC_OP_BITCMP0_B32, SOPC_OP_BITCMP0_B64, SOPC_OP_BITCMP1_B32,
+    SOPC_OP_BITCMP1_B64, SOPK_OP_ADDK_I32, SOPK_OP_CMOVK_I32, SOPK_OP_CMPK_EQ_I32,
+    SOPK_OP_CMPK_LE_U32, SOPK_OP_GETREG_B32, SOPK_OP_MOVK_I32, SOPK_OP_MULK_I32,
+    SOPK_OP_SETREG_B32, SOPK_OP_SETREG_IMM32_B32, SOPK_OP_WAITCNT_VSCNT, SOPP_OP_CBRANCH_SCC0,
+    SOPP_OP_CBRANCH_SCC1, SOPP_OP_CBRANCH_VCCNZ, SOPP_OP_CBRANCH_VCCZ, SOPP_OP_SENDMSG,
+    VOP_ADD_CO_CI_U32, VOP_CNDMASK_B32, VOP_CVT_F32_F64, VOP_MOVRELD_B32, VOP_MOVRELS_B32,
+    VOP_MOVRELSD_B32, VOP_READFIRSTLANE_B32, VOP_SUB_CO_CI_U32, VOP_SUBREV_CO_CI_U32, VOP2_BASE,
+    VOP3_ASHRREV_I64, VOP3_LSHLREV_B64, VOP3_LSHRREV_B64, VOP3_MAD_U64_U32, VOP3_READLANE_B32,
+    VopcKind, decode_vopc_op, is_vop3b_opcode, sop1_writes_exec, vopc_writes_exec,
 };
 use crate::operand::{SMEM_SOFFSET_NULL, ScalarDst, SrcOperand};
 use crate::vop_arity::vop_src_count;
@@ -67,14 +69,19 @@ pub(crate) const fn is_known_sop1(op: u8) -> bool {
                 | SOP1_OP_BC0_I32_B64
                 | SOP1_OP_BC1_I32_B32
                 | SOP1_OP_BC1_I32_B64
+                | SOP1_OP_FF0_I32_B32
+                | SOP1_OP_FF0_I32_B64
                 | SOP1_OP_FF1_I32_B32
                 | SOP1_OP_FF1_I32_B64
                 | SOP1_OP_FLBIT_I32_B32
                 | SOP1_OP_FLBIT_I32_B64
+                | SOP1_OP_FLBIT_I32
+                | SOP1_OP_FLBIT_I32_I64
                 | SOP1_OP_BITSET0_B32
                 | SOP1_OP_BITSET0_B64
                 | SOP1_OP_BITSET1_B32
                 | SOP1_OP_BITSET1_B64
+                | SOP1_OP_BITREPLICATE_B64_B32
                 | SOP1_OP_GETPC_B64
                 | SOP1_OP_ABS_I32
         )
@@ -86,6 +93,8 @@ pub(crate) const fn is_known_sop2(op: u8) -> bool {
         SOP2_OP_ADD_U32..=SOP2_OP_CSELECT_B64
             | SOP2_OP_AND_B32..=SOP2_OP_BFM_B32
             | SOP2_OP_MUL_I32..=SOP2_OP_BFE_I32
+            | SOP2_OP_BFE_U64
+            | SOP2_OP_BFE_I64
             | SOP2_OP_LSHL1_ADD_U32..=SOP2_OP_LSHL4_ADD_U32
             | SOP2_OP_MUL_HI_U32
             | SOP2_OP_MUL_HI_I32
@@ -167,16 +176,7 @@ fn sop1_effects(op: u8, sdst: ScalarDst, src0: SrcOperand) -> InstScalarEffects 
     let mut must_writes = ScalarBits::EMPTY;
     let mut may_writes = ScalarBits::EMPTY;
     let dst_w = if sop1_is_64bit(op) { 2 } else { 1 };
-    let src_w = if matches!(op, SOP1_OP_BITSET0_B64 | SOP1_OP_BITSET1_B64) {
-        1
-    } else if matches!(
-        op,
-        SOP1_OP_BC0_I32_B64 | SOP1_OP_BC1_I32_B64 | SOP1_OP_FF1_I32_B64 | SOP1_OP_FLBIT_I32_B64
-    ) {
-        2
-    } else {
-        dst_w
-    };
+    let src_w = sop1_src_width(op);
     if op != SOP1_OP_GETPC_B64 {
         reads.add_src(src0, src_w);
     }
@@ -221,13 +221,7 @@ fn sop2_effects(op: u8, sdst: ScalarDst, src0: SrcOperand, src1: SrcOperand) -> 
     let mut reads = ScalarBits::EMPTY;
     let mut must_writes = ScalarBits::EMPTY;
     let mut may_writes = ScalarBits::EMPTY;
-    let wide = sop2_is_64bit(op);
-    let w0 = if wide { 2 } else { 1 };
-    let w1 = if wide && !matches!(op, SOP2_OP_LSHL_B64 | SOP2_OP_LSHR_B64 | SOP2_OP_ASHR_I64) {
-        2
-    } else {
-        1
-    };
+    let (w0, w1) = sop2_src_widths(op);
     reads.add_src(src0, w0);
     reads.add_src(src1, w1);
     if matches!(

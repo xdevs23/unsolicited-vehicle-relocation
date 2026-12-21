@@ -8,14 +8,15 @@ use crate::decoder_inst::{DecodedProgram, Gfx10InstKind};
 use crate::opcodes::{
     MIMG_OP_IMAGE_BVH_INTERSECT_RAY, MIMG_OP_IMAGE_BVH64_INTERSECT_RAY, SOP1_OP_AND_SAVEEXEC_B32,
     SOP1_OP_AND_SAVEEXEC_B64, SOP1_OP_ANDN1_WREXEC_B64, SOP1_OP_ANDN2_WREXEC_B64,
-    SOP1_OP_BC0_I32_B64, SOP1_OP_BC1_I32_B64, SOP1_OP_BITSET0_B32, SOP1_OP_BITSET0_B64,
-    SOP1_OP_BITSET1_B32, SOP1_OP_BITSET1_B64, SOP1_OP_CMOV_B32, SOP1_OP_CMOV_B64,
-    SOP1_OP_FF1_I32_B64, SOP1_OP_FLBIT_I32_B64, SOP1_OP_GETPC_B64, SOP1_OP_MOV_B64,
-    SOP1_OP_NOT_B64, SOP1_OP_SETPC_B64, SOP1_OP_SWAPPC_B64, SOP1_OP_WQM_B64,
-    SOP1_OP_XNOR_SAVEEXEC_B32, SOP1_OP_XNOR_SAVEEXEC_B64, SOP2_OP_AND_B32, SOP2_OP_ASHR_I64,
-    SOP2_OP_CSELECT_B64, SOP2_OP_LSHL_B64, SOP2_OP_LSHR_B64, SOP2_OP_XNOR_B64, SOPK_OP_ADDK_I32,
-    SOPK_OP_CMOVK_I32, SOPK_OP_GETREG_B32, SOPK_OP_MOVK_I32, SOPK_OP_MULK_I32,
-    SOPK_OP_SETREG_IMM32_B32, SOPK_OP_WAITCNT_VSCNT, VOP_READFIRSTLANE_B32, VOP3_READLANE_B32,
+    SOP1_OP_BC0_I32_B64, SOP1_OP_BC1_I32_B64, SOP1_OP_BITREPLICATE_B64_B32, SOP1_OP_BITSET0_B32,
+    SOP1_OP_BITSET0_B64, SOP1_OP_BITSET1_B32, SOP1_OP_BITSET1_B64, SOP1_OP_CMOV_B32,
+    SOP1_OP_CMOV_B64, SOP1_OP_FF0_I32_B64, SOP1_OP_FF1_I32_B64, SOP1_OP_FLBIT_I32_B64,
+    SOP1_OP_FLBIT_I32_I64, SOP1_OP_GETPC_B64, SOP1_OP_MOV_B64, SOP1_OP_NOT_B64, SOP1_OP_SETPC_B64,
+    SOP1_OP_SWAPPC_B64, SOP1_OP_WQM_B64, SOP1_OP_XNOR_SAVEEXEC_B32, SOP1_OP_XNOR_SAVEEXEC_B64,
+    SOP2_OP_AND_B32, SOP2_OP_ASHR_I64, SOP2_OP_BFE_I64, SOP2_OP_BFE_U64, SOP2_OP_CSELECT_B64,
+    SOP2_OP_LSHL_B64, SOP2_OP_LSHR_B64, SOP2_OP_XNOR_B64, SOPK_OP_ADDK_I32, SOPK_OP_CMOVK_I32,
+    SOPK_OP_GETREG_B32, SOPK_OP_MOVK_I32, SOPK_OP_MULK_I32, SOPK_OP_SETREG_IMM32_B32,
+    SOPK_OP_WAITCNT_VSCNT, VOP_READFIRSTLANE_B32, VOP3_READLANE_B32,
 };
 use crate::operand::{SMEM_SOFFSET_NULL, ScalarDst, SrcOperand};
 use crate::vop_arity::vop_src_count;
@@ -167,6 +168,7 @@ pub(crate) const fn sop1_is_64bit(op: u8) -> bool {
             | SOP1_OP_WQM_B64
             | SOP1_OP_BITSET0_B64
             | SOP1_OP_BITSET1_B64
+            | SOP1_OP_BITREPLICATE_B64_B32
             | SOP1_OP_GETPC_B64
             | SOP1_OP_SETPC_B64
             | SOP1_OP_SWAPPC_B64
@@ -179,8 +181,54 @@ pub(crate) const fn sop1_is_64bit(op: u8) -> bool {
 pub(crate) const fn sop2_is_64bit(op: u8) -> bool {
     matches!(
         op,
-        SOP2_OP_CSELECT_B64 | SOP2_OP_LSHL_B64 | SOP2_OP_LSHR_B64 | SOP2_OP_ASHR_I64
+        SOP2_OP_CSELECT_B64
+            | SOP2_OP_LSHL_B64
+            | SOP2_OP_LSHR_B64
+            | SOP2_OP_ASHR_I64
+            | SOP2_OP_BFE_U64
+            | SOP2_OP_BFE_I64
     ) || (matches!(op, SOP2_OP_AND_B32..=SOP2_OP_XNOR_B64) && (op & 1) == 1)
+}
+
+pub(crate) const fn sop1_src_width(op: u8) -> u8 {
+    if matches!(
+        op,
+        SOP1_OP_BITSET0_B64 | SOP1_OP_BITSET1_B64 | SOP1_OP_BITREPLICATE_B64_B32
+    ) {
+        1
+    } else if matches!(
+        op,
+        SOP1_OP_BC0_I32_B64
+            | SOP1_OP_BC1_I32_B64
+            | SOP1_OP_FF0_I32_B64
+            | SOP1_OP_FF1_I32_B64
+            | SOP1_OP_FLBIT_I32_B64
+            | SOP1_OP_FLBIT_I32_I64
+    ) || sop1_is_64bit(op)
+    {
+        2
+    } else {
+        1
+    }
+}
+
+pub(crate) const fn sop2_src_widths(op: u8) -> (u8, u8) {
+    let wide = sop2_is_64bit(op);
+    let w0 = if wide { 2 } else { 1 };
+    let w1 = if wide
+        && !matches!(
+            op,
+            SOP2_OP_LSHL_B64
+                | SOP2_OP_LSHR_B64
+                | SOP2_OP_ASHR_I64
+                | SOP2_OP_BFE_U64
+                | SOP2_OP_BFE_I64
+        ) {
+        2
+    } else {
+        1
+    };
+    (w0, w1)
 }
 
 const fn src_reads_range(src: SrcOperand, width: u8, start: u8, end: u8) -> bool {
@@ -253,19 +301,7 @@ pub(crate) fn inst_reads_scalar_range(kind: &Gfx10InstKind, start: u8, end: u8) 
         }
         Gfx10InstKind::Sop1 { op, sdst, src0 } => {
             let dst_width = if sop1_is_64bit(*op) { 2 } else { 1 };
-            let src_width = if matches!(*op, SOP1_OP_BITSET0_B64 | SOP1_OP_BITSET1_B64) {
-                1
-            } else if matches!(
-                *op,
-                SOP1_OP_BC0_I32_B64
-                    | SOP1_OP_BC1_I32_B64
-                    | SOP1_OP_FF1_I32_B64
-                    | SOP1_OP_FLBIT_I32_B64
-            ) {
-                2
-            } else {
-                dst_width
-            };
+            let src_width = sop1_src_width(*op);
             let reads_src0 =
                 *op != SOP1_OP_GETPC_B64 && src_reads_range(*src0, src_width, start, end);
             let reads_sdst = matches!(
@@ -289,14 +325,7 @@ pub(crate) fn inst_reads_scalar_range(kind: &Gfx10InstKind, start: u8, end: u8) 
             ) && sdst_in_range(*sdst, 1, start, end)
         }
         Gfx10InstKind::Sop2 { op, src0, src1, .. } => {
-            let wide = sop2_is_64bit(*op);
-            let w0 = if wide { 2 } else { 1 };
-            let w1 =
-                if wide && !matches!(*op, SOP2_OP_LSHL_B64 | SOP2_OP_LSHR_B64 | SOP2_OP_ASHR_I64) {
-                    2
-                } else {
-                    1
-                };
+            let (w0, w1) = sop2_src_widths(*op);
             src_reads_range(*src0, w0, start, end) || src_reads_range(*src1, w1, start, end)
         }
         Gfx10InstKind::Vop {

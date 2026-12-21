@@ -406,7 +406,7 @@ fn lift_vop_body(
         lift_vop_unary(ctx, block, args, scalar, uop, scale_turns);
         return Ok(());
     }
-    if lift_vop3_ops(ctx, block, args) {
+    if lift_vop3_ops(ctx, block, args, pc)? {
         return Ok(());
     }
     lift_vop_special(ctx, block, args, pc)
