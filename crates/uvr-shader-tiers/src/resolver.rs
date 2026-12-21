@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use uvr_actor::Latest;
+use uvr_actor::{ConsistentCell, Latest};
 use uvr_gfx_core::{
     ContentDigest, DrawVariantKey, FrameOptimizationReport, FramePaceSample, GfxError,
     GpuFeatureFlags, GraphicsDevice, GraphicsResolveOutcome, InlineSamplerBinding,
@@ -38,6 +38,11 @@ pub(crate) fn map_snapshot_error(err: SnapshotWorkerError) -> GfxError {
     }
 }
 
+type ObservedPrewarmList = Vec<(
+    (PipelineCacheKind, ContentDigest),
+    Arc<ObservedPipelineEntry>,
+)>;
+
 pub struct Tier1PipelineResolver {
     pub(crate) device: Arc<dyn GraphicsDevice>,
     tools: Arc<ShaderStageTools>,
@@ -51,6 +56,7 @@ pub struct Tier1PipelineResolver {
     pub(crate) worker: CompileWorkerPool,
     pub(crate) snapshot_worker: Option<Arc<CacheSnapshotWorker>>,
     pub(crate) cache: Arc<CacheStore>,
+    deferred_observed_prewarm: ConsistentCell<Option<Arc<ObservedPrewarmList>>>,
 }
 
 impl Tier1PipelineResolver {
@@ -110,7 +116,9 @@ impl Tier1PipelineResolver {
             )),
             None => None,
         };
-        let resolver = Self {
+        let deferred_observed_prewarm =
+            ConsistentCell::new((!startup_observed.is_empty()).then(|| Arc::new(startup_observed)));
+        Ok(Self {
             device,
             tools,
             target,
@@ -123,13 +131,21 @@ impl Tier1PipelineResolver {
             worker,
             snapshot_worker,
             cache,
-        };
-        schedule_observed_prewarm(
-            &resolver.prewarm_context(),
-            &resolver.worker,
-            startup_observed,
-        );
-        Ok(resolver)
+            deferred_observed_prewarm,
+        })
+    }
+
+    fn trigger_deferred_observed_prewarm(&self) {
+        let taken = self
+            .deferred_observed_prewarm
+            .modify(|current| (None, current.clone()));
+        if let Some(entries) = taken {
+            let list: ObservedPrewarmList = entries
+                .iter()
+                .map(|&(key, ref entry)| (key, Arc::clone(entry)))
+                .collect();
+            schedule_observed_prewarm(&self.prewarm_context(), &self.worker, list);
+        }
     }
 
     pub(crate) fn prewarm_context(&self) -> PrewarmContext {
@@ -245,6 +261,7 @@ impl PipelineResolver for Tier1PipelineResolver {
         &self,
         sample: FramePaceSample,
     ) -> Result<FrameOptimizationReport, GfxError> {
+        self.trigger_deferred_observed_prewarm();
         let budget_snapshot = self.device.refresh_memory_budgets()?;
         let cpu_sample = read_cpu_ticks();
         let regime = self.headroom.evaluate_regime_with_samples(
@@ -257,6 +274,7 @@ impl PipelineResolver for Tier1PipelineResolver {
     }
 
     fn flush_and_persist_cache(&self) -> Result<u64, GfxError> {
+        self.trigger_deferred_observed_prewarm();
         self.persist_cache_with_mode(true)
     }
 
