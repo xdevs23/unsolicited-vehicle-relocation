@@ -7,25 +7,22 @@ mod pool_tests;
 
 use std::num::NonZeroU64;
 
-use uvr_bridge_abi::ComInterfaceId;
 use uvr_gfx_core::{
     BufferHandle, BufferUsageFlags, GLOBAL_VA_TABLE_ENTRY_BYTES, GLOBAL_VA_TABLE_HEADER_BYTES,
-    GlobalVaTableEntry, QueueRole, SubmissionTicket, TimelinePoint,
+    GlobalVaTableEntry,
 };
 use uvr_guest_mem::GuestBuffer;
 use uvr_runtime_core::ComDispatcher;
 
 use self::fixture::{
-    find_set5_binding, make_dispatch_op, register_uma_buffer, setup_dispatch_fixture,
+    execute_dispatch, find_set5_binding, register_uma_buffer, setup_dispatch_fixture,
     split_u64_dwords,
 };
+use crate::error::HRESULT_S_OK;
 use crate::global_va_table::{
     GlobalVaSpan, GlobalVaSpanPriority, normalize_global_va_spans, pack_global_va_table,
 };
-use crate::queue_submit_prepare::{
-    ExecutionContext, PreparedExecution, prepare_execution_submission,
-};
-use crate::uma_staging_pool::release_reserved_uma_staging;
+use crate::tests::mock_gfx::MockGpuState;
 use crate::va_map::{GpuVaEntry, GpuVaMap};
 
 fn decode_packed_table(bytes: &[u8]) -> (u32, Vec<GlobalVaTableEntry>) {
@@ -232,24 +229,16 @@ fn overlap_priority_matches_va_map_resolve_committed_over_placed_and_base_order(
 }
 
 fn assert_first_dispatch_table_and_flushes(
-    prepared: &PreparedExecution,
+    snap: &MockGpuState,
     uma_res_va: u64,
     raw_uma_va: u64,
 ) -> BufferHandle {
-    let Some((table_buf, table_off, table_range)) = prepared
-        .submission
-        .as_ref()
-        .and_then(|s| find_set5_binding(&s.gpu_ops))
-    else {
+    let Some((table_buf, table_off, table_range)) = find_set5_binding(&snap.submitted_ops) else {
         panic!("uses_global_va_table dispatch must bind descriptor set 5");
     };
     assert_eq!(table_off, 0);
 
-    let Some((_, _, _, packed)) = prepared
-        .flushes
-        .iter()
-        .find(|(_, buf, _, _)| *buf == table_buf)
-    else {
+    let Some((_, _, packed)) = snap.uploads.iter().find(|(buf, _, _)| *buf == table_buf) else {
         panic!("global VA table upload must be scheduled");
     };
     let Ok(packed_len) = u64::try_from(packed.len()) else {
@@ -261,16 +250,14 @@ fn assert_first_dispatch_table_and_flushes(
     assert!(entries.iter().any(|e| e.guest_start == uma_res_va));
     assert!(entries.iter().any(|e| e.guest_start == (raw_uma_va & !3)));
     assert!(
-        prepared
-            .flushes
+        snap.uploads
             .iter()
-            .any(|(_, _, _, bytes)| bytes.starts_with(&0xDEAD_BEEFu32.to_le_bytes()))
+            .any(|(_, _, bytes)| bytes.starts_with(&0xDEAD_BEEFu32.to_le_bytes()))
     );
     assert!(
-        prepared
-            .flushes
+        snap.uploads
             .iter()
-            .any(|(_, _, _, bytes)| bytes.starts_with(&0xCAFE_BABEu32.to_le_bytes()))
+            .any(|(_, _, bytes)| bytes.starts_with(&0xCAFE_BABEu32.to_le_bytes()))
     );
     table_buf
 }
@@ -278,107 +265,56 @@ fn assert_first_dispatch_table_and_flushes(
 #[test]
 fn bda_enabled_flushes_root_const_va_mirrors_raw_uma_binds_set5_and_caches() {
     let f = setup_dispatch_fixture(false);
-    let Ok(uma_res_mem) = GuestBuffer::new_zeroed(4096) else {
-        panic!("uma_res_mem alloc failed");
+    let Ok(backing) = GuestBuffer::new_zeroed(131_072) else {
+        panic!("backing alloc failed");
     };
-    assert!(uma_res_mem.write_at(0, &0xDEAD_BEEFu32.to_le_bytes()));
-    let uma_res_va = uma_res_mem.addr();
-    assert_ne!(
-        register_uma_buffer(&f.module, f.dev_handle, uma_res_va, 4096),
-        0
-    );
-
-    let Ok(raw_uma_mem) = GuestBuffer::new_zeroed(256) else {
-        panic!("raw_uma_mem alloc failed");
-    };
-    assert!(raw_uma_mem.write_at(0, &0xCAFE_BABEu32.to_le_bytes()));
-    let raw_uma_va = raw_uma_mem.addr();
+    let raw_offset = 73_728usize;
+    assert!(backing.write_at(0, &0xDEAD_BEEFu32.to_le_bytes()));
+    assert!(backing.write_at(raw_offset, &0xCAFE_BABEu32.to_le_bytes()));
+    let uma_res_va = backing.addr();
+    let raw_uma_va = uma_res_va + 73_728u64;
+    let uma_res = register_uma_buffer(&f.module, f.dev, uma_res_va, 4096);
 
     let [r0, r1] = split_u64_dwords(uma_res_va);
     let [u0, u1] = split_u64_dwords(raw_uma_va);
-    let recorded_ops = vec![make_dispatch_op(f.va_digest, vec![r0, r1, u0, u1])];
-    let ctx = ExecutionContext {
-        queue_handle: f.queue_handle,
-        dev_handle: f.dev_handle,
-        role: QueueRole::Compute,
-        recorded_ops: &recorded_ops,
-        live_guest_mem: true,
-    };
 
-    let Ok(prepared) = prepare_execution_submission(&f.module.inner, &ctx) else {
-        panic!("prepare_execution_submission must succeed");
-    };
-    let table_buf = assert_first_dispatch_table_and_flushes(&prepared, uma_res_va, raw_uma_va);
+    assert_eq!(execute_dispatch(&f, true, &[r0, r1, u0, u1]), HRESULT_S_OK);
+    let snap = f.gpu_state.snapshot();
+    let table_buf = assert_first_dispatch_table_and_flushes(&snap, uma_res_va, raw_uma_va);
+    let bda_count = snap
+        .created_buffer_usages
+        .iter()
+        .filter(|(h, u)| *h != table_buf && u.contains(BufferUsageFlags::DEVICE_ADDRESS))
+        .count();
+    assert!(bda_count >= 2);
+    let uploads_after_first = snap.uploads.len();
+    f.gpu_state.set_completed_point(snap.next_point);
+    f.gpu_state.clear_submitted_ops();
 
-    {
-        let Ok(guard) = f.gpu_state.lock() else {
-            panic!("gpu_state lock poisoned");
-        };
-        let bda_count = guard
-            .created_buffer_usages
-            .iter()
-            .filter(|(h, u)| *h != table_buf && u.contains(BufferUsageFlags::DEVICE_ADDRESS))
-            .count();
-        assert!(bda_count >= 2);
-    }
-
-    if let Ok(mut tables) = f.module.inner.lock_tables() {
-        let ticket = SubmissionTicket {
-            role: QueueRole::Compute,
-            point: TimelinePoint::new(NonZeroU64::MIN),
-        };
-        if let Some(reservation) = &prepared.global_va_table_reservation
-            && let Some(dev) = tables.devices.get_mut(&f.dev_handle)
-        {
-            dev.global_va_table.commit_reservation(reservation, ticket);
-        }
-        if let Some(staging_buf) = prepared.active_staging {
-            release_reserved_uma_staging(&mut tables, f.dev_handle, staging_buf);
-        }
-    }
-
-    let Ok(second) = prepare_execution_submission(&f.module.inner, &ctx) else {
-        panic!("second prepare_execution_submission must succeed");
-    };
+    assert_eq!(execute_dispatch(&f, true, &[r0, r1, u0, u1]), HRESULT_S_OK);
+    let snap2 = f.gpu_state.snapshot();
     assert!(
-        !second
-            .flushes
+        !snap2.uploads[uploads_after_first..]
             .iter()
-            .any(|(_, buf, _, _)| *buf == table_buf)
+            .any(|(buf, _, _)| *buf == table_buf)
     );
-    assert!(
-        second
-            .submission
-            .as_ref()
-            .and_then(|s| find_set5_binding(&s.gpu_ops))
-            .is_some()
-    );
+    assert!(find_set5_binding(&snap2.submitted_ops).is_some());
 
-    let plain_ops = vec![make_dispatch_op(f.plain_digest, vec![r0, r1])];
-    let plain_ctx = ExecutionContext {
-        queue_handle: f.queue_handle,
-        dev_handle: f.dev_handle,
-        role: QueueRole::Compute,
-        recorded_ops: &plain_ops,
-        live_guest_mem: true,
-    };
-    let Ok(plain) = prepare_execution_submission(&f.module.inner, &plain_ctx) else {
-        panic!("plain dispatch prepare must succeed");
-    };
+    f.gpu_state.clear_submitted_ops();
+    assert_eq!(execute_dispatch(&f, false, &[r0, r1]), HRESULT_S_OK);
     assert_eq!(
-        plain
-            .submission
-            .as_ref()
-            .and_then(|s| find_set5_binding(&s.gpu_ops)),
+        find_set5_binding(&f.gpu_state.snapshot().submitted_ops),
         None
     );
 
-    f.module
-        .release_com(ComInterfaceId::D3D12Device as u32, f.dev_handle);
-    let Ok(guard) = f.gpu_state.lock() else {
-        panic!("gpu_state lock poisoned");
-    };
-    assert!(guard.destroyed_buffer_handles.contains(&table_buf));
+    f.module.release_com(uma_res.iface_id, uma_res.handle);
+    f.module.release_com(f.dev.iface_id, f.dev.handle);
+    assert!(
+        f.gpu_state
+            .snapshot()
+            .destroyed_buffer_handles
+            .contains(&table_buf)
+    );
 }
 
 #[test]
@@ -388,37 +324,17 @@ fn non_bda_device_omits_device_address_flag_and_skips_set5_binding() {
         panic!("uma_res_mem alloc failed");
     };
     let uma_res_va = uma_res_mem.addr();
-    assert_ne!(
-        register_uma_buffer(&f.module, f.dev_handle, uma_res_va, 4096),
-        0
-    );
+    let uma_res = register_uma_buffer(&f.module, f.dev, uma_res_va, 4096);
 
     let [r0, r1] = split_u64_dwords(uma_res_va);
-    let recorded_ops = vec![make_dispatch_op(f.va_digest, vec![r0, r1])];
-    let ctx = ExecutionContext {
-        queue_handle: f.queue_handle,
-        dev_handle: f.dev_handle,
-        role: QueueRole::Compute,
-        recorded_ops: &recorded_ops,
-        live_guest_mem: true,
-    };
-    let Ok(prepared) = prepare_execution_submission(&f.module.inner, &ctx) else {
-        panic!("non-BDA prepare_execution_submission must succeed gracefully");
-    };
-    assert_eq!(
-        prepared
-            .submission
-            .as_ref()
-            .and_then(|s| find_set5_binding(&s.gpu_ops)),
-        None
-    );
-    let Ok(guard) = f.gpu_state.lock() else {
-        panic!("gpu_state lock poisoned");
-    };
+    assert_eq!(execute_dispatch(&f, true, &[r0, r1]), HRESULT_S_OK);
+    let snap = f.gpu_state.snapshot();
+    assert_eq!(find_set5_binding(&snap.submitted_ops), None);
     assert!(
-        guard
-            .created_buffer_usages
+        snap.created_buffer_usages
             .iter()
             .all(|(_, u)| !u.contains(BufferUsageFlags::DEVICE_ADDRESS))
     );
+    f.module.release_com(uma_res.iface_id, uma_res.handle);
+    f.release_all();
 }

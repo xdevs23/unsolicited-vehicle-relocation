@@ -19,7 +19,7 @@ pub(crate) use crate::resource_materialize_ops::materialize_recorded_ops_resourc
 use crate::state::{D3D12XInner, ObjectTables, ResourceBackingFlags};
 use crate::uma_image_sync::mark_cpu_dirty_image;
 
-enum MaterializePlan {
+pub(crate) enum MaterializePlan {
     AlreadyReady,
     CreateBuffer {
         device_handle: u64,
@@ -181,7 +181,10 @@ fn prepare_image_materialization(
     }
 }
 
-fn prepare_materialization(tables: &mut ObjectTables, resource_handle: u64) -> MaterializePlan {
+pub(crate) fn prepare_materialization(
+    tables: &mut ObjectTables,
+    resource_handle: u64,
+) -> MaterializePlan {
     let Some((snap, existing_image)) = tables.resources.get(&resource_handle).and_then(|res| {
         if res.gpu_buffer.is_some()
             || res.backing_flags.backing_failed()
@@ -332,7 +335,7 @@ fn commit_created_image(
     }
 }
 
-fn commit_materialized_backing(
+pub(crate) fn commit_materialized_backing(
     tables: &mut ObjectTables,
     resource_handle: u64,
     device_handle: u64,
@@ -384,10 +387,7 @@ pub(crate) fn ensure_resource_backing_gpu(
     resource_handle: u64,
 ) -> Result<(), D3D12XError> {
     loop {
-        let plan = {
-            let mut tables = inner.lock_tables()?;
-            prepare_materialization(&mut tables, resource_handle)
-        };
+        let plan = inner.tables.prepare_materialization(resource_handle)?;
         let (device_handle, gpu_device, created_buffer, created_image) = match plan {
             MaterializePlan::AlreadyReady => return Ok(()),
             MaterializePlan::UpgradeImage(upgrade) => {
@@ -411,19 +411,19 @@ pub(crate) fn ensure_resource_backing_gpu(
                 desc,
                 hints,
             } => {
-                let img = create_backing_gpu_image(inner, Some(&gpu_device), &desc, hints);
+                let img =
+                    create_backing_gpu_image(&inner.services, Some(&gpu_device), &desc, hints);
                 (device_handle, gpu_device, None, Some(img))
             }
         };
 
-        let (discard_buf, discard_img, step) = match inner.lock_tables() {
-            Ok(mut tables) => commit_materialized_backing(
-                &mut tables,
-                resource_handle,
-                device_handle,
-                created_buffer,
-                created_image,
-            ),
+        let (discard_buf, discard_img, step) = match inner.tables.commit_materialized_backing(
+            resource_handle,
+            device_handle,
+            created_buffer,
+            created_image,
+        ) {
+            Ok(outcome) => outcome,
             Err(err) => {
                 let buf = created_buffer.and_then(BackingCreateOutcome::into_created);
                 let img = created_image

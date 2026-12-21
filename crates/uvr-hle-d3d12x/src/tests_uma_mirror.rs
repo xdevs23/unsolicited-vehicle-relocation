@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::Arc;
 
 use uvr_bridge_abi::{ComInterfaceId, clear_com_vtables};
 use uvr_gfx_core::{
@@ -20,7 +20,7 @@ use crate::abi::{
 };
 use crate::guids::IID_ID3D12DEVICE;
 use crate::pso_abi::D3D12GraphicsPipelineStateDescRaw;
-use crate::tests::mock_gfx::{MockGpuState, MockGraphicsBackend};
+use crate::tests::mock_gfx::{MockGpuHandle, MockGraphicsBackend};
 use crate::tests::pso_tests::{bytecode_ref, make_dummy_dxbc};
 use crate::tests::render_present_tests::{committed_resource, ok_slot, tex2d_desc};
 use crate::tests::uma_device_tests::StaticPipelineResolverFactory;
@@ -28,7 +28,7 @@ use crate::tests::{create_com_obj, create_device_with_iid, make_proxy, ptr_u64};
 
 struct UmaTestHarness {
     module: D3D12XModule,
-    mock: Arc<Mutex<MockGpuState>>,
+    mock: MockGpuHandle,
     dev: CreatedComObject,
     rtv_handle: u64,
     cbv_host_handle: u64,
@@ -85,10 +85,10 @@ fn create_heap(
 
 fn setup_harness() -> UmaTestHarness {
     clear_com_vtables();
-    let mock = Arc::new(Mutex::new(MockGpuState::new()));
+    let mock = MockGpuHandle::new();
     let module = D3D12XModule::new();
     module.attach_graphics_backend(Arc::new(MockGraphicsBackend {
-        state: Arc::clone(&mock),
+        state: mock.clone(),
     }));
     module.attach_pipeline_resolver_factory(Arc::new(StaticPipelineResolverFactory));
     let dev = create_device_with_iid(&module, IID_ID3D12DEVICE);
@@ -242,13 +242,6 @@ fn find_raw_uma_bindings(ops: &[RecordedGpuOp]) -> RawUmaBindings {
     }
 }
 
-fn lock_mock(mock: &Arc<Mutex<MockGpuState>>) -> MutexGuard<'_, MockGpuState> {
-    match mock.lock() {
-        Ok(g) => g,
-        Err(err) => panic!("mock state poisoned: {err}"),
-    }
-}
-
 fn create_placed_uma_buffer(h: &UmaTestHarness, guest_mem: &GuestBuffer) -> CreatedComObject {
     let desc = D3D12ResourceDesc {
         dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
@@ -277,35 +270,32 @@ fn create_placed_uma_buffer(h: &UmaTestHarness, guest_mem: &GuestBuffer) -> Crea
             ptr_u64(&raw mut out),
         ],
     );
-    let Ok(tables) = h.module.inner.lock_tables() else {
-        panic!("tables lock poisoned");
-    };
-    let Some(res) = tables.resources.get(&placed.handle) else {
-        panic!("missing placed resource");
-    };
-    assert_eq!(res.map_count, 0);
-    assert!(res.cpu_backing.is_none());
-    assert!(res.gpu_buffer.is_none());
+    assert_eq!(
+        h.module
+            .inner
+            .tables
+            .get_resource_buffer(placed.handle)
+            .ok()
+            .and_then(|(_, b)| b),
+        None
+    );
     placed
 }
 
 fn placed_gpu_buffer(h: &UmaTestHarness, res_handle: u64) -> BufferHandle {
-    let Ok(tables) = h.module.inner.lock_tables() else {
-        panic!("tables lock poisoned");
-    };
-    let Some(buf) = tables.resources.get(&res_handle).and_then(|r| r.gpu_buffer) else {
+    let Ok((_, Some(buf))) = h.module.inner.tables.get_resource_buffer(res_handle) else {
         panic!("missing placed GPU buffer");
     };
     buf
 }
 
 fn assert_initial_raw_uma_submission(
-    mock: &Arc<Mutex<MockGpuState>>,
+    mock: &MockGpuHandle,
     vertex_bytes: &[u8],
     index_bytes: &[u8],
     const_bytes: &[u8],
 ) {
-    let guard = lock_mock(mock);
+    let guard = mock.snapshot();
     assert_eq!(guard.created_buffers, 1);
     assert_eq!(guard.destroyed_buffers, 0);
     assert_eq!(guard.uploads.len(), 1);
@@ -360,18 +350,17 @@ fn placed_uma_buffer_flushes_live_bytes_on_execute_without_map() {
     assert!(guest_mem.write_at(0, &updated_bytes));
     execute_cmd(&h);
 
-    let guard = lock_mock(&h.mock);
+    let guard = h.mock.snapshot();
     assert_eq!(guard.created_buffers, 1);
     assert_eq!(guard.uploads.len(), 2);
     assert_eq!(guard.uploads[0], (placed_gpu_buf, 0, initial_bytes));
     assert_eq!(guard.uploads[1], (placed_gpu_buf, 0, updated_bytes));
-    drop(guard);
 
     h.module.release_com(placed.iface_id, placed.handle);
     for obj in h.owned {
         h.module.release_com(obj.iface_id, obj.handle);
     }
-    assert_eq!(lock_mock(&h.mock).destroyed_buffers, 1);
+    assert_eq!(h.mock.snapshot().destroyed_buffers, 1);
 }
 
 #[test]
@@ -399,19 +388,18 @@ fn placed_uma_root_view_at_offset_flushes_only_scoped_window() {
     execute_cmd(&h);
     let placed_gpu_buf = placed_gpu_buffer(&h, placed.handle);
 
-    let guard = lock_mock(&h.mock);
+    let guard = h.mock.snapshot();
     assert_eq!(guard.uploads.len(), 1);
     assert_eq!(guard.uploads[0].0, placed_gpu_buf);
     assert_eq!(guard.uploads[0].1, offset_u64);
     assert_eq!(guard.uploads[0].2.len(), expected_len);
     assert_eq!(guard.uploads[0].2, expected_slice);
-    drop(guard);
 
     h.module.release_com(placed.iface_id, placed.handle);
     for obj in h.owned {
         h.module.release_com(obj.iface_id, obj.handle);
     }
-    assert_eq!(lock_mock(&h.mock).destroyed_buffers, 1);
+    assert_eq!(h.mock.snapshot().destroyed_buffers, 1);
 }
 
 #[test]
@@ -458,10 +446,10 @@ fn raw_uma_vb_ib_cbv_pack_upload_bind_grow_and_destroy_on_device_release() {
     ok_slot(&h.module, h.cmd, 9, &[]);
     execute_cmd(&h);
     assert_initial_raw_uma_submission(&h.mock, &vertex_bytes, &index_bytes, &const_bytes);
-    lock_mock(&h.mock).completed_point = 1;
+    h.mock.set_completed_point(1);
     execute_cmd(&h);
     {
-        let g = lock_mock(&h.mock);
+        let g = h.mock.snapshot();
         assert_eq!(
             (g.created_buffers, g.destroyed_buffers, g.uploads.len()),
             (1, 0, 2)
@@ -479,10 +467,10 @@ fn raw_uma_vb_ib_cbv_pack_upload_bind_grow_and_destroy_on_device_release() {
     ok_slot(&h.module, h.cmd, 48, &[0, 1, ptr_u64(&raw const big_vbv)]);
     ok_slot(&h.module, h.cmd, 12, &[64, 1, 0, 0]);
     ok_slot(&h.module, h.cmd, 9, &[]);
-    lock_mock(&h.mock).completed_point = 2;
+    h.mock.set_completed_point(2);
     execute_cmd(&h);
     {
-        let g = lock_mock(&h.mock);
+        let g = h.mock.snapshot();
         assert_eq!(
             (g.created_buffers, g.destroyed_buffers, g.uploads.len()),
             (2, 1, 3)
@@ -492,6 +480,6 @@ fn raw_uma_vb_ib_cbv_pack_upload_bind_grow_and_destroy_on_device_release() {
     for obj in h.owned {
         h.module.release_com(obj.iface_id, obj.handle);
     }
-    let g = lock_mock(&h.mock);
+    let g = h.mock.snapshot();
     assert_eq!((g.created_buffers, g.destroyed_buffers), (2, 2));
 }

@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: MIT
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
+use uvr_actor::ConsistentCell;
 use uvr_bridge_abi::{ComInterfaceId, clear_com_vtables};
 use uvr_gfx_core::{
-    DrawSequence, DrawVariantKey, PipelineStageMask, PixelFormat, PrimitiveTopology, ShaderStage,
-    ShaderTelemetryConsumer, ShaderTelemetrySource, ShaderTouchEvent,
+    ContentDigest, DrawSequence, DrawVariantKey, PipelineStageMask, PixelFormat, PrimitiveTopology,
+    ShaderStage, ShaderTelemetryConsumer, ShaderTelemetrySource, ShaderTouchEvent,
 };
 use uvr_runtime_core::{ComDispatcher, CreatedComObject};
 
@@ -26,30 +27,28 @@ use crate::tests::pso_tests::{
 use crate::tests::{create_com_obj, make_proxy, ptr_u64};
 
 pub(crate) struct RecordingTelemetryConsumer {
-    events: Mutex<Vec<ShaderTouchEvent>>,
+    events: ConsistentCell<Vec<ShaderTouchEvent>>,
 }
 
 impl RecordingTelemetryConsumer {
     pub(crate) fn new() -> Self {
         Self {
-            events: Mutex::new(Vec::new()),
+            events: ConsistentCell::new(Vec::new()),
         }
     }
 
     pub(crate) fn snapshot(&self) -> Vec<ShaderTouchEvent> {
-        match self.events.lock() {
-            Ok(guard) => guard.clone(),
-            Err(err) => panic!("recording consumer lock poisoned: {err}"),
-        }
+        (*self.events.read()).clone()
     }
 }
 
 impl ShaderTelemetryConsumer for RecordingTelemetryConsumer {
     fn record_shader_touch(&self, event: &ShaderTouchEvent) {
-        match self.events.lock() {
-            Ok(mut guard) => guard.push(event.clone()),
-            Err(err) => panic!("recording consumer lock poisoned: {err}"),
-        }
+        self.events.modify(|current| {
+            let mut next = current.clone();
+            next.push(event.clone());
+            (next, ())
+        });
     }
 }
 
@@ -352,22 +351,21 @@ fn assert_execution_ordered_events(fx: &TelemetryFixture, events: &[ShaderTouchE
         PixelFormat::D24UnormS8Uint
     );
 
-    let tables = match fx.module.inner.lock_tables() {
-        Ok(g) => g,
-        Err(err) => panic!("tables poisoned: {err}"),
+    let unused_vs_digest = ContentDigest::from_bytes(
+        *blake3::hash(&make_dummy_dxbc(&[(b"SHEX", b"unused_boot_vs")])).as_bytes(),
+    );
+    assert!(
+        events
+            .iter()
+            .all(|e| !e.stage_digests.iter().any(|(_, d)| *d == unused_vs_digest))
+    );
+    let Ok(count) = fx
+        .module
+        .shader_touch_count(events[0].pipeline_digest, events[0].variant_key.clone())
+    else {
+        panic!("shader_touch_count failed");
     };
-    let Some(unused_pso) = tables.pipeline_states.get(&fx.unused_pso.handle) else {
-        panic!("missing unused pso");
-    };
-    let unused_digest = unused_pso.descriptor.pipeline_digest;
-    drop(tables);
-    assert!(events.iter().all(|e| e.pipeline_digest != unused_digest));
-    let telemetry = match fx.module.inner.lock_telemetry() {
-        Ok(g) => g,
-        Err(err) => panic!("telemetry poisoned: {err}"),
-    };
-    let gfx_key = (events[0].pipeline_digest, events[0].variant_key.clone());
-    assert_eq!(telemetry.seen.get(&gfx_key).map(|s| s.touch_count), Some(2));
+    assert_eq!(count, Some(2));
 }
 
 fn record_mesh_list(fx: &TelemetryFixture, cmd: CreatedComObject) {
@@ -471,13 +469,13 @@ fn lazy_pso_recording_emits_draw_time_telemetry_in_execution_order() {
         HRESULT_S_OK
     );
     assert_eq!(fx.consumer.snapshot().len(), 4);
-    let telemetry = match fx.module.inner.lock_telemetry() {
-        Ok(g) => g,
-        Err(err) => panic!("telemetry poisoned: {err}"),
+    let Ok(count) = fx
+        .module
+        .shader_touch_count(events[0].pipeline_digest, events[0].variant_key.clone())
+    else {
+        panic!("shader_touch_count failed");
     };
-    let gfx_key = (events[0].pipeline_digest, events[0].variant_key.clone());
-    assert_eq!(telemetry.seen.get(&gfx_key).map(|s| s.touch_count), Some(4));
-    drop(telemetry);
+    assert_eq!(count, Some(4));
 
     for obj in [
         cmd1,

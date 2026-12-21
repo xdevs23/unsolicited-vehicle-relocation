@@ -15,10 +15,11 @@ use crate::error::{D3D12XError, HRESULT_E_INVALIDARG, HRESULT_S_OK};
 use crate::object_com::{com_err, com_ok};
 use crate::pso_abi::D3D12_MAX_RENDER_TARGETS;
 use crate::resource_materialize::mark_resource_attachment_usage;
-use crate::state::{BoundRootView, D3D12XInner, RecordedCmdOp, RootViewSource};
+use crate::state::{BoundRootView, ObjectTables, RecordedCmdOp, RootViewSource};
+use crate::state_services::D3D12XServices;
 
 pub(crate) fn cmd_set_pipeline_state(
-    inner: &D3D12XInner,
+    tables: &mut ObjectTables,
     handle: u64,
     args: &[u64],
 ) -> ComCallOutcome {
@@ -26,10 +27,6 @@ pub(crate) fn cmd_set_pipeline_state(
     // SAFETY: Caller passed `pPipelineState` as an `ID3D12PipelineState *` COM proxy.
     let pso_handle =
         unsafe { read_com_proxy_handle(pso_ptr, ComInterfaceId::D3D12PipelineState) }.ok();
-    let mut tables = match inner.lock_tables() {
-        Ok(guard) => guard,
-        Err(err) => return com_err(&err),
-    };
     let descriptor = pso_handle.and_then(|h| tables.pso_descriptor(h));
     let cmd = match require_open_cmd(tables.command_lists.get_mut(&handle), handle) {
         Ok(c) => c,
@@ -41,7 +38,7 @@ pub(crate) fn cmd_set_pipeline_state(
 }
 
 pub(crate) fn cmd_set_descriptor_heaps(
-    inner: &D3D12XInner,
+    tables: &mut ObjectTables,
     handle: u64,
     args: &[u64],
 ) -> ComCallOutcome {
@@ -74,10 +71,6 @@ pub(crate) fn cmd_set_descriptor_heaps(
         }
         handles.push(h);
     }
-    let mut tables = match inner.lock_tables() {
-        Ok(guard) => guard,
-        Err(err) => return com_err(&err),
-    };
     let cmd = match require_open_cmd(tables.command_lists.get_mut(&handle), handle) {
         Ok(c) => c,
         Err(outcome) => return outcome,
@@ -87,7 +80,7 @@ pub(crate) fn cmd_set_descriptor_heaps(
 }
 
 pub(crate) fn cmd_set_root_signature(
-    inner: &D3D12XInner,
+    tables: &mut ObjectTables,
     handle: u64,
     args: &[u64],
     graphics: bool,
@@ -96,10 +89,6 @@ pub(crate) fn cmd_set_root_signature(
     // SAFETY: Caller passed `pRootSignature` as an `ID3D12RootSignature *` COM proxy.
     let rs_handle =
         unsafe { read_com_proxy_handle(rs_ptr, ComInterfaceId::D3D12RootSignature) }.ok();
-    let mut tables = match inner.lock_tables() {
-        Ok(guard) => guard,
-        Err(err) => return com_err(&err),
-    };
     let cmd = match require_open_cmd(tables.command_lists.get_mut(&handle), handle) {
         Ok(c) => c,
         Err(outcome) => return outcome,
@@ -123,7 +112,7 @@ pub(crate) fn cmd_set_root_signature(
 }
 
 pub(crate) fn cmd_set_root_descriptor_table(
-    inner: &D3D12XInner,
+    tables: &mut ObjectTables,
     handle: u64,
     args: &[u64],
     graphics: bool,
@@ -132,10 +121,6 @@ pub(crate) fn cmd_set_root_descriptor_table(
         return com_ok(HRESULT_E_INVALIDARG);
     };
     let base_gpu_handle = args.get(1).copied().unwrap_or(0);
-    let mut tables = match inner.lock_tables() {
-        Ok(guard) => guard,
-        Err(err) => return com_err(&err),
-    };
     let cmd = match require_open_cmd(tables.command_lists.get_mut(&handle), handle) {
         Ok(c) => c,
         Err(outcome) => return outcome,
@@ -153,7 +138,8 @@ pub(crate) fn cmd_set_root_descriptor_table(
 }
 
 pub(crate) fn cmd_clear_depth_stencil_view(
-    inner: &D3D12XInner,
+    services: &D3D12XServices,
+    tables: &mut ObjectTables,
     handle: u64,
     args: &[u64],
 ) -> ComCallOutcome {
@@ -171,10 +157,6 @@ pub(crate) fn cmd_clear_depth_stencil_view(
         Err(D3D12XError::InvalidArgument) => return com_ok(HRESULT_E_INVALIDARG),
         Err(err) => return com_err(&err),
     };
-    let mut tables = match inner.lock_tables() {
-        Ok(guard) => guard,
-        Err(err) => return com_err(&err),
-    };
     let Some(device_handle) = tables.command_lists.get(&handle).map(|c| c.device_handle) else {
         return com_err(&D3D12XError::UnknownHandle { handle });
     };
@@ -184,7 +166,7 @@ pub(crate) fn cmd_clear_depth_stencil_view(
         .and_then(|dev| dev.dsv_views.get(&dsv_cpu_handle))
         .and_then(|view| view.resource_handle.map(|res| (res, view.subresource)));
     if let Some((res_h, _)) = dsv_target {
-        mark_resource_attachment_usage(&mut tables, res_h, true);
+        mark_resource_attachment_usage(tables, res_h, true);
     }
     let cmd = match require_open_cmd(tables.command_lists.get_mut(&handle), handle) {
         Ok(c) => c,
@@ -207,12 +189,12 @@ pub(crate) fn cmd_clear_depth_stencil_view(
             });
         }
     }
-    inner.record_dx_metric(DxMetricKind::Clear, 1);
+    services.record_dx_metric(DxMetricKind::Clear, 1);
     com_ok(HRESULT_S_OK)
 }
 
 pub(crate) fn cmd_om_set_depth_bounds(
-    inner: &D3D12XInner,
+    tables: &mut ObjectTables,
     handle: u64,
     args: &[u64],
 ) -> ComCallOutcome {
@@ -221,10 +203,6 @@ pub(crate) fn cmd_om_set_depth_bounds(
     };
     let Some(max_bits) = arg_u32_at(args, 1) else {
         return com_ok(HRESULT_E_INVALIDARG);
-    };
-    let mut tables = match inner.lock_tables() {
-        Ok(guard) => guard,
-        Err(err) => return com_err(&err),
     };
     let cmd = match require_open_cmd(tables.command_lists.get_mut(&handle), handle) {
         Ok(c) => c,
@@ -240,7 +218,7 @@ pub(crate) fn cmd_om_set_depth_bounds(
 }
 
 pub(crate) fn cmd_bind_root_view_va(
-    inner: &D3D12XInner,
+    tables: &mut ObjectTables,
     handle: u64,
     slot: u16,
     args: &[u64],
@@ -252,10 +230,6 @@ pub(crate) fn cmd_bind_root_view_va(
         return com_ok(HRESULT_E_INVALIDARG);
     };
     let gpu_va = args.get(1).copied().unwrap_or(0);
-    let mut tables = match inner.lock_tables() {
-        Ok(guard) => guard,
-        Err(err) => return com_err(&err),
-    };
     let Some((device_handle, closed, bound_graphics_rs, bound_compute_rs)) =
         tables.command_lists.get(&handle).map(|c| {
             (
@@ -363,7 +337,7 @@ fn read_rtv_handles(
 }
 
 pub(crate) fn cmd_om_set_render_targets(
-    inner: &D3D12XInner,
+    tables: &mut ObjectTables,
     handle: u64,
     args: &[u64],
 ) -> ComCallOutcome {
@@ -382,10 +356,6 @@ pub(crate) fn cmd_om_set_render_targets(
         None
     };
 
-    let mut tables = match inner.lock_tables() {
-        Ok(guard) => guard,
-        Err(err) => return com_err(&err),
-    };
     let Some(device_handle) = tables.command_lists.get(&handle).map(|c| c.device_handle) else {
         return com_err(&D3D12XError::UnknownHandle { handle });
     };
@@ -423,10 +393,10 @@ pub(crate) fn cmd_om_set_render_targets(
             ),
         };
     for &res_h in rtv_resources.iter().flatten() {
-        mark_resource_attachment_usage(&mut tables, res_h, false);
+        mark_resource_attachment_usage(tables, res_h, false);
     }
     if let Some(dsv_h) = dsv_resource {
-        mark_resource_attachment_usage(&mut tables, dsv_h, true);
+        mark_resource_attachment_usage(tables, dsv_h, true);
     }
     let cmd = match require_open_cmd(tables.command_lists.get_mut(&handle), handle) {
         Ok(c) => c,

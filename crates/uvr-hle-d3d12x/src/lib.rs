@@ -116,6 +116,16 @@ mod state_aux;
 mod state_inner;
 #[forbid(unsafe_code)]
 mod state_ops;
+#[forbid(unsafe_code)]
+mod state_services;
+#[forbid(unsafe_code)]
+mod tables_actor;
+#[forbid(unsafe_code)]
+mod tables_handle;
+#[forbid(unsafe_code)]
+mod tables_handle_queue;
+#[forbid(unsafe_code)]
+mod tables_msg;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
@@ -222,8 +232,9 @@ use std::sync::Arc;
 
 use uvr_bridge_abi::ComInterfaceId;
 use uvr_gfx_core::{
-    GraphicsBackendConsumerSlot, PipelineResolverFactoryConsumerSlot,
-    PresentSurfaceProviderConsumerSlot, ShaderTelemetrySourceSlot,
+    ContentDigest, DrawVariantKey, GraphicsBackendConsumerSlot,
+    PipelineResolverFactoryConsumerSlot, PresentSurfaceProviderConsumerSlot,
+    ShaderTelemetrySourceSlot,
 };
 use uvr_registry_core::LayerStore;
 use uvr_runtime_core::{
@@ -233,21 +244,13 @@ use uvr_runtime_core::{
     TelemetryConsumerSlot,
 };
 
-use crate::blob_com::{
-    invoke_blob, invoke_command_signature, invoke_pipeline_state, invoke_query_heap,
-    invoke_root_sig_deserializer, invoke_root_signature, invoke_versioned_root_sig_deserializer,
-};
-use crate::cmdlist_com::invoke_command_list;
-use crate::device_com::invoke_device;
 use crate::exports::{
     export_configure_virtual_memory_x, export_console_create_device,
     export_create_root_signature_deserializer, export_serialize_versioned_root_signature,
 };
-use crate::fence_com::{invoke_command_allocator, invoke_fence};
-use crate::heap_com::{invoke_descriptor_heap, invoke_heap};
-use crate::object_com::com_not_impl;
+use crate::fence_com::invoke_fence;
+use crate::object_com::{com_err, com_not_impl};
 use crate::queue_com::invoke_command_queue;
-use crate::release::remove_com_object;
 use crate::resource_com::invoke_resource;
 use crate::state::D3D12XInner;
 
@@ -272,6 +275,20 @@ impl D3D12XModule {
         Self {
             inner: Arc::new(D3D12XInner::new()),
         }
+    }
+
+    pub fn shader_touch_count(
+        &self,
+        pipeline_digest: ContentDigest,
+        variant_key: DrawVariantKey,
+    ) -> Result<Option<u64>, D3D12XError> {
+        self.inner
+            .pso_telemetry
+            .touch_count(pipeline_digest, variant_key)
+    }
+
+    pub fn shader_touch_seen_count(&self) -> Result<usize, D3D12XError> {
+        self.inner.pso_telemetry.seen_count()
     }
 }
 
@@ -360,10 +377,18 @@ impl ComDispatcher for D3D12XModule {
         }
         let iface = ComInterfaceId::from_u32(iface_id);
         if iface == Some(ComInterfaceId::D3D12Device) {
-            return invoke_device(&self.inner, handle, slot, args, ctx);
+            return self
+                .inner
+                .tables
+                .invoke_device(handle, slot, args, ctx)
+                .unwrap_or_else(|err| ComInvokeOutcome::Completed(com_err(&err)));
         }
         if iface == Some(ComInterfaceId::D3D12GraphicsCommandList) {
-            return invoke_command_list(&self.inner, handle, slot, args, ctx);
+            return self
+                .inner
+                .tables
+                .invoke_command_list(handle, slot, args, ctx)
+                .unwrap_or_else(|err| ComInvokeOutcome::Completed(com_err(&err)));
         }
         if ctx.host_alloc_result.is_some() {
             return ComInvokeOutcome::Completed(ComCallOutcome {
@@ -373,37 +398,27 @@ impl ComDispatcher for D3D12XModule {
             });
         }
         let outcome = match iface {
-            Some(ComInterfaceId::D3DBlob) => invoke_blob(&self.inner, handle, slot, args),
-            Some(ComInterfaceId::D3D12RootSignatureDeserializer) => {
-                invoke_root_sig_deserializer(&self.inner, handle, slot, args)
-            }
-            Some(ComInterfaceId::D3D12VersionedRootSignatureDeserializer) => {
-                invoke_versioned_root_sig_deserializer(&self.inner, handle, slot, args)
-            }
-            Some(ComInterfaceId::D3D12Heap) => invoke_heap(&self.inner, handle, slot, args),
+            Some(
+                simple @ (ComInterfaceId::D3DBlob
+                | ComInterfaceId::D3D12RootSignatureDeserializer
+                | ComInterfaceId::D3D12VersionedRootSignatureDeserializer
+                | ComInterfaceId::D3D12Heap
+                | ComInterfaceId::D3D12DescriptorHeap
+                | ComInterfaceId::D3D12CommandAllocator
+                | ComInterfaceId::D3D12RootSignature
+                | ComInterfaceId::D3D12PipelineState
+                | ComInterfaceId::D3D12QueryHeap
+                | ComInterfaceId::D3D12CommandSignature),
+            ) => self
+                .inner
+                .tables
+                .invoke_simple(simple, handle, slot, args)
+                .unwrap_or_else(|err| com_err(&err)),
             Some(ComInterfaceId::D3D12Resource) => invoke_resource(&self.inner, handle, slot, args),
-            Some(ComInterfaceId::D3D12DescriptorHeap) => {
-                invoke_descriptor_heap(&self.inner, handle, slot, args)
-            }
             Some(ComInterfaceId::D3D12CommandQueue) => {
                 invoke_command_queue(&self.inner, handle, slot, args, ctx.has_host_allocator)
             }
-            Some(ComInterfaceId::D3D12CommandAllocator) => {
-                invoke_command_allocator(&self.inner, handle, slot, args)
-            }
             Some(ComInterfaceId::D3D12Fence) => invoke_fence(&self.inner, handle, slot, args),
-            Some(ComInterfaceId::D3D12RootSignature) => {
-                invoke_root_signature(&self.inner, handle, slot, args)
-            }
-            Some(ComInterfaceId::D3D12PipelineState) => {
-                invoke_pipeline_state(&self.inner, handle, slot, args)
-            }
-            Some(ComInterfaceId::D3D12QueryHeap) => {
-                invoke_query_heap(&self.inner, handle, slot, args)
-            }
-            Some(ComInterfaceId::D3D12CommandSignature) => {
-                invoke_command_signature(&self.inner, handle, slot, args)
-            }
             _ => com_not_impl(),
         };
         ComInvokeOutcome::Completed(outcome)
@@ -419,11 +434,12 @@ impl ComDispatcher for D3D12XModule {
     }
 
     fn release_com_with_free(&self, iface_id: u32, handle: u64) -> Option<HostFreeRequest> {
-        let outcome = {
-            let Ok(mut tables) = self.inner.lock_tables() else {
+        let outcome = match self.inner.tables.release_com(iface_id, handle) {
+            Ok(outcome) => outcome,
+            Err(err) => {
+                eprintln!("uvr-hle-d3d12x: release_com failed: {err}");
                 return None;
-            };
-            remove_com_object(&mut tables, iface_id, handle, &self.inner)
+            }
         };
         if let Some(cleanup) = outcome.cleanup {
             cleanup.run();

@@ -6,6 +6,8 @@ mod allocation_info_tests;
 mod descriptor_binding_tests;
 #[path = "tests_descriptor_heap.rs"]
 mod descriptor_heap_tests;
+#[path = "tests_direct.rs"]
+pub(crate) mod direct;
 #[path = "tests_fence_worker.rs"]
 mod fence_worker_tests;
 #[path = "tests_frame_pacing.rs"]
@@ -34,7 +36,7 @@ pub(crate) mod uma_device_tests;
 #[path = "tests_viewports.rs"]
 mod viewport_tests;
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use uvr_bridge_abi::{ComInterfaceId, ComProxyHeader, clear_com_vtables};
 use uvr_gfx_core::GraphicsBackendConsumer;
@@ -51,7 +53,7 @@ use crate::guids::{
     Guid, IID_ID3D12DEVICE, IID_ID3D12DEVICE9, IID_ID3D12DEVICE10, IID_ID3D12DEVICE11,
     IID_ID3D12DEVICE12,
 };
-use crate::tests::mock_gfx::{MockGpuState, MockGraphicsBackend};
+use crate::tests::mock_gfx::{MockGpuHandle, MockGraphicsBackend};
 
 pub(crate) fn create_com_obj(
     module: &D3D12XModule,
@@ -293,10 +295,10 @@ fn record_and_execute_copy_fence(
 #[test]
 fn d3d12_device_resource_cmdlist_queue_and_fence_drive_graphics_backend() {
     clear_com_vtables();
-    let mock_state = Arc::new(Mutex::new(MockGpuState::new()));
+    let mock_state = MockGpuHandle::new();
     let module = D3D12XModule::new();
     module.attach_graphics_backend(Arc::new(MockGraphicsBackend {
-        state: Arc::clone(&mock_state),
+        state: mock_state.clone(),
     }));
 
     let dev = create_device_with_iid(&module, IID_ID3D12DEVICE);
@@ -352,10 +354,7 @@ fn d3d12_device_resource_cmdlist_queue_and_fence_drive_graphics_backend() {
     module.release_com(dst_obj.iface_id, dst_obj.handle);
     module.release_com(dev.iface_id, dev.handle);
 
-    let guard = match mock_state.lock() {
-        Ok(g) => g,
-        Err(err) => panic!("mock state poisoned: {err}"),
-    };
+    let guard = mock_state.snapshot();
     assert_eq!(guard.created_buffers, 2);
     assert_eq!(guard.destroyed_buffers, 2);
     assert_eq!(guard.uploads.len(), 1);

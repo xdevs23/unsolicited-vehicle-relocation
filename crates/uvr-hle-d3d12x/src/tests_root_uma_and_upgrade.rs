@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: MIT
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use uvr_bridge_abi::{ComInterfaceId, clear_com_vtables};
 use uvr_gfx_core::{
-    BufferHandle, DescriptorResourceRef, GraphicsBackendConsumer, ImageHandle, ImageUsageFlags,
-    PipelineResolverFactoryConsumer, RecordedGpuOp,
+    BufferHandle, DescriptorResourceRef, GraphicsBackendConsumer, ImageUsageFlags,
+    PipelineResolverFactoryConsumer, PresentSurfaceProviderConsumer, RecordedGpuOp,
 };
 use uvr_guest_mem::GuestBuffer;
 use uvr_runtime_core::{ComDispatcher, CreatedComObject};
@@ -15,12 +15,12 @@ use crate::abi::{
     D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
     D3D12_DESCRIPTOR_HEAP_TYPE_RTV, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_DIMENSION_TEXTURE2D,
     D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12CommandQueueDesc, D3D12DescriptorHeapDesc,
-    D3D12ResourceDesc, DxgiSampleDesc,
+    D3D12PresentPlaneParameters, D3D12ResourceDesc, DxgiSampleDesc,
 };
 use crate::guids::IID_ID3D12DEVICE;
 use crate::pso_abi::{D3D12ComputePipelineStateDescRaw, D3D12GraphicsPipelineStateDescRaw};
 use crate::resource_materialize::ensure_resource_backing_gpu;
-use crate::tests::mock_gfx::{MockGpuState, MockGraphicsBackend};
+use crate::tests::mock_gfx::{MockGpuHandle, MockGraphicsBackend, MockPresentSurfaceProvider};
 use crate::tests::pso_tests::{bytecode_ref, make_dummy_dxbc};
 use crate::tests::render_present_tests::{committed_resource, ok_slot, tex2d_desc};
 use crate::tests::uma_device_tests::StaticPipelineResolverFactory;
@@ -104,27 +104,27 @@ pub(crate) fn execute_cmd(module: &D3D12XModule, queue: CreatedComObject, cmd: C
     ok_slot(module, queue, 10, &[1, ptr_u64(lists.as_ptr())]);
 }
 
-pub(crate) fn resource_gpu_image(
-    module: &D3D12XModule,
-    res_handle: u64,
-) -> Option<(ImageHandle, ImageUsageFlags)> {
-    let Ok(tables) = module.inner.lock_tables() else {
-        panic!("tables lock poisoned");
+fn present_resource(module: &D3D12XModule, queue: CreatedComObject, res: CreatedComObject) {
+    let proxy = make_proxy(ComInterfaceId::D3D12Resource, res.handle);
+    let ptrs = [ptr_u64(&raw const proxy)];
+    let plane = D3D12PresentPlaneParameters {
+        token: 0,
+        resource_count: 1,
+        pad0: 0,
+        pp_resources: ptr_u64(ptrs.as_ptr()),
     };
-    tables
-        .resources
-        .get(&res_handle)
-        .and_then(|r| r.gpu_image.map(|img| (img, r.gpu_image_usage)))
+    ok_slot(module, queue, 32, &[1, ptr_u64(&raw const plane), 0]);
 }
 
 #[test]
 fn sampled_first_texture_upgrades_to_color_attachment_with_placed_alias_and_reclaims_old_image() {
     clear_com_vtables();
-    let mock = Arc::new(Mutex::new(MockGpuState::new()));
+    let mock = MockGpuHandle::new();
     let module = D3D12XModule::new();
     module.attach_graphics_backend(Arc::new(MockGraphicsBackend {
-        state: Arc::clone(&mock),
+        state: mock.clone(),
     }));
+    module.attach_present_surface_provider(Arc::new(MockPresentSurfaceProvider));
     let dev = create_device_with_iid(&module, IID_ID3D12DEVICE);
     let (queue, alloc, cmd) = create_queue_alloc_cmd(&module, dev, None);
 
@@ -173,13 +173,12 @@ fn sampled_first_texture_upgrades_to_color_attachment_with_placed_alias_and_recl
 
     assert!(ensure_resource_backing_gpu(&module.inner, tex_a.handle).is_ok());
     assert!(ensure_resource_backing_gpu(&module.inner, tex_b.handle).is_ok());
-    let Some((initial_img, initial_usage)) = resource_gpu_image(&module, tex_a.handle) else {
-        panic!("missing initial gpu_image");
-    };
-    assert_eq!(
-        resource_gpu_image(&module, tex_b.handle),
-        Some((initial_img, initial_usage))
-    );
+    present_resource(&module, queue, tex_a);
+    present_resource(&module, queue, tex_b);
+    let snap = mock.snapshot();
+    assert_eq!(snap.created_image_usages.len(), 1);
+    let (initial_img, initial_usage) = snap.created_image_usages[0];
+    assert_eq!(snap.presented_images, vec![initial_img, initial_img]);
     assert!(!initial_usage.contains(ImageUsageFlags::COLOR_ATTACHMENT));
 
     let (rtv_heap, rtv_h, _) = create_heap(&module, dev, D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1, 0);
@@ -193,35 +192,27 @@ fn sampled_first_texture_upgrades_to_color_attachment_with_placed_alias_and_recl
     let color = [0.25f32, 0.5, 0.75, 1.0];
     ok_slot(&module, cmd, 52, &[rtv_h, ptr_u64(color.as_ptr()), 0, 0]);
     execute_cmd(&module, queue, cmd);
+    present_resource(&module, queue, tex_a);
+    present_resource(&module, queue, tex_b);
 
-    let Some((upgraded_img, upgraded_usage)) = resource_gpu_image(&module, tex_a.handle) else {
-        panic!("missing upgraded gpu_image");
-    };
+    let snap = mock.snapshot();
+    assert_eq!(snap.created_images, 2);
+    assert_eq!(snap.destroyed_images, 1);
+    let (upgraded_img, upgraded_usage) = snap.created_image_usages[1];
     assert_ne!(upgraded_img, initial_img);
     assert!(upgraded_usage.contains(ImageUsageFlags::COLOR_ATTACHMENT));
     assert_eq!(
-        resource_gpu_image(&module, tex_b.handle),
-        Some((upgraded_img, upgraded_usage))
+        snap.presented_images,
+        vec![initial_img, initial_img, upgraded_img, upgraded_img]
     );
-
-    {
-        let Ok(guard) = mock.lock() else {
-            panic!("mock lock poisoned");
-        };
-        assert_eq!(guard.created_images, 2);
-        assert_eq!(guard.destroyed_images, 1);
-        assert!(
-            guard
-                .created_image_usages
-                .iter()
-                .any(|&(h, u)| h == upgraded_img && u.contains(ImageUsageFlags::COLOR_ATTACHMENT))
-        );
-    }
+    assert!(snap.submitted_ops.iter().any(|op| {
+        matches!(op, RecordedGpuOp::ClearColorImage(clear) if clear.image == upgraded_img)
+    }));
 
     module.release_com(tex_a.iface_id, tex_a.handle);
-    assert_eq!(mock.lock().map_or(0, |g| g.destroyed_images), 1);
+    assert_eq!(mock.snapshot().destroyed_images, 1);
     module.release_com(tex_b.iface_id, tex_b.handle);
-    assert_eq!(mock.lock().map_or(0, |g| g.destroyed_images), 2);
+    assert_eq!(mock.snapshot().destroyed_images, 2);
     for obj in [rtv_heap, cmd, alloc, queue, dev] {
         module.release_com(obj.iface_id, obj.handle);
     }
@@ -230,10 +221,10 @@ fn sampled_first_texture_upgrades_to_color_attachment_with_placed_alias_and_recl
 #[test]
 fn transient_oom_does_not_permanently_latch_backing_failed() {
     clear_com_vtables();
-    let mock = Arc::new(Mutex::new(MockGpuState::new()));
+    let mock = MockGpuHandle::new();
     let module = D3D12XModule::new();
     module.attach_graphics_backend(Arc::new(MockGraphicsBackend {
-        state: Arc::clone(&mock),
+        state: mock.clone(),
     }));
     let dev = create_device_with_iid(&module, IID_ID3D12DEVICE);
     let rt = committed_resource(
@@ -242,15 +233,13 @@ fn transient_oom_does_not_permanently_latch_backing_failed() {
         D3D12_HEAP_TYPE_DEFAULT,
         &tex2d_desc(64, 64, 28, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET),
     );
-    if let Ok(mut guard) = mock.lock() {
-        guard.fail_next_alloc_oom = 1;
-    }
+    mock.set_fail_next_alloc_oom(1);
 
     assert!(ensure_resource_backing_gpu(&module.inner, rt.handle).is_ok());
-    assert!(resource_gpu_image(&module, rt.handle).is_none());
+    assert_eq!(mock.snapshot().created_images, 0);
 
     assert!(ensure_resource_backing_gpu(&module.inner, rt.handle).is_ok());
-    assert!(resource_gpu_image(&module, rt.handle).is_some());
+    assert_eq!(mock.snapshot().created_images, 1);
 
     for obj in [rt, dev] {
         module.release_com(obj.iface_id, obj.handle);
@@ -260,10 +249,10 @@ fn transient_oom_does_not_permanently_latch_backing_failed() {
 #[test]
 fn unresolved_pipeline_skips_unbounded_bindless_descriptor_heap_scan() {
     clear_com_vtables();
-    let mock = Arc::new(Mutex::new(MockGpuState::new()));
+    let mock = MockGpuHandle::new();
     let module = D3D12XModule::new();
     module.attach_graphics_backend(Arc::new(MockGraphicsBackend {
-        state: Arc::clone(&mock),
+        state: mock.clone(),
     }));
     let dev = create_device_with_iid(&module, IID_ID3D12DEVICE);
     let vs = make_dummy_dxbc(&[(b"SHEX", b"unresolved_vs")]);
@@ -301,17 +290,15 @@ fn unresolved_pipeline_skips_unbounded_bindless_descriptor_heap_scan() {
     ok_slot(&module, cmd, 12, &[3, 1, 0, 0]);
     execute_cmd(&module, queue, cmd);
 
-    assert!(resource_gpu_image(&module, tex.handle).is_none());
+    assert_eq!(mock.snapshot().created_images, 0);
     for obj in [tex, srv_heap, cmd, alloc, queue, pso, dev] {
         module.release_com(obj.iface_id, obj.handle);
     }
 }
 
-fn assert_raw_uma_root_view_binds(mock: &Mutex<MockGpuState>) {
-    let Ok(guard) = mock.lock() else {
-        panic!("mock lock poisoned");
-    };
-    let binds: Vec<_> = guard
+fn assert_raw_uma_root_view_binds(mock: &MockGpuHandle) {
+    let snap = mock.snapshot();
+    let binds: Vec<_> = snap
         .submitted_ops
         .iter()
         .filter_map(|op| match op {
@@ -329,7 +316,7 @@ fn assert_raw_uma_root_view_binds(mock: &Mutex<MockGpuState>) {
         DescriptorResourceRef::Buffer { buffer, .. } => buffer,
         _ => panic!("expected staging buffer write"),
     };
-    let Some(staging_bytes) = guard
+    let Some(staging_bytes) = snap
         .uploads
         .iter()
         .find(|(buf, off, _)| *buf == staging_buf && *off == 0)
@@ -375,10 +362,10 @@ fn assert_raw_uma_root_view_binds(mock: &Mutex<MockGpuState>) {
 #[test]
 fn raw_uma_root_views_mirror_and_bind_on_graphics_and_compute_slots() {
     clear_com_vtables();
-    let mock = Arc::new(Mutex::new(MockGpuState::new()));
+    let mock = MockGpuHandle::new();
     let module = D3D12XModule::new();
     module.attach_graphics_backend(Arc::new(MockGraphicsBackend {
-        state: Arc::clone(&mock),
+        state: mock.clone(),
     }));
     module.attach_pipeline_resolver_factory(Arc::new(StaticPipelineResolverFactory));
     let dev = create_device_with_iid(&module, IID_ID3D12DEVICE);

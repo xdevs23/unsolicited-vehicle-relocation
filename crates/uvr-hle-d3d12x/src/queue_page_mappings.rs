@@ -10,7 +10,7 @@ use uvr_runtime_core::{
 use crate::abi::D3D12_RESOURCE_DIMENSION_BUFFER;
 use crate::error::{D3D12XError, HRESULT_E_INVALIDARG, HRESULT_S_OK};
 use crate::object_com::{com_err, com_ok};
-use crate::state::D3D12XInner;
+use crate::state::{D3D12XInner, ObjectTables};
 
 const PAGE_64K_BYTES: u64 = 65_536;
 
@@ -144,17 +144,16 @@ fn read_batches(num_batches: u32, batches_ptr: u64) -> Result<Vec<ParsedBatch>, 
     Ok(parsed)
 }
 
-fn invalidate_remapped_uma_image_digests(
-    inner: &D3D12XInner,
+pub(crate) fn invalidate_remapped_uma_image_digests_on_tables(
+    tables: &mut ObjectTables,
     dev_handle: u64,
-    parsed: &[ParsedBatch],
-) -> Result<(), D3D12XError> {
-    let mut tables = inner.lock_tables()?;
-    let crate::state::ObjectTables {
+    spans: &[(u64, u64)],
+) {
+    let ObjectTables {
         devices, resources, ..
-    } = &mut *tables;
+    } = tables;
     let Some(dev) = devices.get_mut(&dev_handle) else {
-        return Ok(());
+        return;
     };
     for res in resources.values_mut() {
         if res.device_handle != dev_handle
@@ -165,11 +164,9 @@ fn invalidate_remapped_uma_image_digests(
             continue;
         }
         let res_end = res.gpu_va.saturating_add(res.byte_size);
-        let overlaps = parsed.iter().any(|batch| {
-            batch.destination_va < batch.span_end
-                && res.gpu_va < batch.span_end
-                && batch.destination_va < res_end
-        });
+        let overlaps = spans
+            .iter()
+            .any(|&(start, end)| start < end && res.gpu_va < end && start < res_end);
         if overlaps {
             if let Some(gpu_image) = res.gpu_image {
                 let sync = dev.image_sync.entry(gpu_image).or_default();
@@ -181,7 +178,6 @@ fn invalidate_remapped_uma_image_digests(
             }
         }
     }
-    Ok(())
 }
 
 pub(crate) fn queue_copy_page_mappings_batch_x(
@@ -189,15 +185,9 @@ pub(crate) fn queue_copy_page_mappings_batch_x(
     handle: u64,
     args: &[u64],
 ) -> ComCallOutcome {
-    let dev_handle = {
-        let tables = match inner.lock_tables() {
-            Ok(guard) => guard,
-            Err(err) => return com_err(&err),
-        };
-        let Some(queue) = tables.command_queues.get(&handle) else {
-            return com_err(&D3D12XError::UnknownHandle { handle });
-        };
-        queue.device_handle
+    let dev_handle = match inner.tables.lookup_queue_device(handle) {
+        Ok(dev_handle) => dev_handle,
+        Err(err) => return com_err(&err),
     };
 
     let num_batches = arg_u32_at(args, 0).unwrap_or(0);
@@ -240,12 +230,19 @@ pub(crate) fn queue_copy_page_mappings_batch_x(
                 ..
             }
         ) {
-            return com_err(&D3D12XError::StatePoisoned);
+            return com_err(&D3D12XError::RuntimeFault);
         }
         return com_ok(HRESULT_E_INVALIDARG);
     }
 
-    if let Err(err) = invalidate_remapped_uma_image_digests(inner, dev_handle, &parsed) {
+    let spans: Vec<(u64, u64)> = parsed
+        .iter()
+        .map(|batch| (batch.destination_va, batch.span_end))
+        .collect();
+    if let Err(err) = inner
+        .tables
+        .invalidate_remapped_uma_images(dev_handle, spans)
+    {
         return com_err(&err);
     }
     inner.record_dx_metric(DxMetricKind::PageMappingBatch, u64::from(num_batches));

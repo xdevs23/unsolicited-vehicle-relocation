@@ -3,19 +3,17 @@
 use uvr_bridge_abi::clear_com_vtables;
 use uvr_gfx_core::{CompareOp, SamplerAddressMode, SamplerBorderColor, SamplerDesc, SamplerFilter};
 use uvr_guest_mem::GuestBuffer;
-use uvr_runtime_core::{ComDispatcher, ComInvokeContext, ComInvokeOutcome};
+use uvr_runtime_core::{ComInvokeContext, ComInvokeOutcome};
 
-use crate::D3D12XModule;
 use crate::abi::{
-    D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, D3D12ConsoleSamplerDesc, D3D12SamplerDesc,
-    descriptor_increment_size,
+    D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER,
+    D3D12ConsoleSamplerDesc, D3D12SamplerDesc, descriptor_increment_size,
 };
 use crate::descriptor_mem::{SamplerSlotState, read_heap_slot_sampler};
 use crate::error::HRESULT_E_INVALIDARG;
-use crate::guids::IID_ID3D12DEVICE;
 use crate::sampler_decode::decode_console_sampler_desc;
-use crate::tests::{create_device_with_iid, ptr_u64};
-use crate::tests_samplers::{create_live_sampler_heap, ok_live};
+use crate::tests::direct::DirectTables;
+use crate::tests::ptr_u64;
 
 const fn base_console_desc() -> D3D12ConsoleSamplerDesc {
     D3D12ConsoleSamplerDesc {
@@ -122,14 +120,11 @@ const fn console_sampler_cases() -> [(D3D12ConsoleSamplerDesc, SamplerDesc); 5] 
 }
 
 fn read_live_slot(
-    module: &D3D12XModule,
+    dt: &DirectTables,
     heap_handle: u64,
     cpu_handle: u64,
 ) -> Option<SamplerSlotState> {
-    let Ok(tables) = module.inner.lock_tables() else {
-        panic!("tables lock poisoned");
-    };
-    let Some(heap_state) = tables.descriptor_heaps.get(&heap_handle) else {
+    let Some(heap_state) = dt.tables.descriptor_heaps.get(&heap_handle) else {
         panic!("missing sampler descriptor heap state");
     };
     read_heap_slot_sampler(heap_state, cpu_handle, true)
@@ -263,8 +258,8 @@ fn console_sampler_handles_no_mip_min_max_reduction_and_rejects_out_of_range() {
 #[test]
 fn device_slot_61_and_slot_22_write_distinct_abi_samplers_to_live_heap() {
     clear_com_vtables();
-    let module = D3D12XModule::new();
-    let dev = create_device_with_iid(&module, IID_ID3D12DEVICE);
+    let mut dt = DirectTables::new();
+    let dev = dt.create_device(None, None);
 
     let inc = u64::from(descriptor_increment_size(
         D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER,
@@ -275,19 +270,20 @@ fn device_slot_61_and_slot_22_write_distinct_abi_samplers_to_live_heap() {
     let Ok(heap_mem) = GuestBuffer::new_zeroed(6 * inc_usize) else {
         panic!("sampler heap buffer alloc failed");
     };
-    let (heap, host_start, _) = create_live_sampler_heap(&module, dev, 6, &heap_mem);
+    let (heap, host_start, _) = dt.create_live_heap(
+        dev,
+        D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER,
+        6,
+        D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+        &heap_mem,
+    );
 
     let cases = console_sampler_cases();
     for (idx, (raw, _)) in cases.iter().enumerate() {
         let Ok(idx_u64) = u64::try_from(idx) else {
             panic!("case index overflow");
         };
-        ok_live(
-            &module,
-            dev,
-            61,
-            &[ptr_u64(raw), host_start + idx_u64 * inc],
-        );
+        dt.ok_live(dev, 61, &[ptr_u64(raw), host_start + idx_u64 * inc]);
     }
 
     let pc_sampler = D3D12SamplerDesc {
@@ -302,8 +298,7 @@ fn device_slot_61_and_slot_22_write_distinct_abi_samplers_to_live_heap() {
         min_lod: 1.0,
         max_lod: 6.0,
     };
-    ok_live(
-        &module,
+    dt.ok_live(
         dev,
         22,
         &[ptr_u64(&raw const pc_sampler), host_start + 5 * inc],
@@ -314,19 +309,17 @@ fn device_slot_61_and_slot_22_write_distinct_abi_samplers_to_live_heap() {
         comparison_func: 9,
         ..base_console_desc()
     };
-    let invalid_outcome = module.invoke_com_with_context(
+    let live_ctx = ComInvokeContext {
+        has_host_allocator: true,
+        ..ComInvokeContext::default()
+    };
+    let ComInvokeOutcome::Completed(invalid_res) = dt.invoke_com_with_context(
         dev.iface_id,
         dev.handle,
         61,
         &[ptr_u64(&raw const invalid_cmp), host_start],
-        ComInvokeContext {
-            has_host_allocator: true,
-            host_alloc_result: None,
-            com_alloc_result: None,
-            guest_callback_result: None,
-        },
-    );
-    let ComInvokeOutcome::Completed(invalid_res) = invalid_outcome else {
+        live_ctx,
+    ) else {
         panic!("unexpected callback on slot 61 invalid compare func");
     };
     assert_eq!(invalid_res.return_value, HRESULT_E_INVALIDARG);
@@ -336,7 +329,7 @@ fn device_slot_61_and_slot_22_write_distinct_abi_samplers_to_live_heap() {
             panic!("case index overflow");
         };
         assert_eq!(
-            read_live_slot(&module, heap.handle, host_start + idx_u64 * inc),
+            read_live_slot(&dt, heap.handle, host_start + idx_u64 * inc),
             Some(SamplerSlotState::Valid(expected))
         );
     }
@@ -357,11 +350,11 @@ fn device_slot_61_and_slot_22_write_distinct_abi_samplers_to_live_heap() {
         border_color: SamplerBorderColor::OpaqueWhite,
     };
     assert_eq!(
-        read_live_slot(&module, heap.handle, host_start + 5 * inc),
+        read_live_slot(&dt, heap.handle, host_start + 5 * inc),
         Some(SamplerSlotState::Valid(expected_pc))
     );
 
     for obj in [heap, dev] {
-        module.release_com(obj.iface_id, obj.handle);
+        dt.release_com(obj.iface_id, obj.handle);
     }
 }

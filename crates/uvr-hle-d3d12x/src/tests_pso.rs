@@ -7,7 +7,7 @@ use uvr_gfx_core::{
     BlendFactor, BlendOp, CompareOp, ContentDigest, CullMode, DepthStencilFlags, FillMode, LogicOp,
     PipelineKind, RasterizerFlags, StencilOp,
 };
-use uvr_runtime_core::{ApiModule, ComDispatcher, CreatedComObject, SymbolKey};
+use uvr_runtime_core::{ApiModule, CreatedComObject, SymbolKey};
 
 use crate::D3D12XModule;
 use crate::error::{HRESULT_E_INVALIDARG, HRESULT_S_OK};
@@ -21,6 +21,7 @@ use crate::pso_record::scan_shader_container_fourccs;
 use crate::rootsig::{
     RootParameterKind, RootParameterModel, RootSignatureModel, RootSignatureVersion,
 };
+use crate::tests::direct::DirectTables;
 use crate::tests::{create_com_obj, make_proxy, ptr_u64};
 
 pub(crate) fn expect_u32(value: usize) -> u32 {
@@ -156,35 +157,57 @@ pub(crate) fn bytecode_ref(bytes: &[u8]) -> D3D12ShaderBytecodeRaw {
     }
 }
 
-pub(crate) fn pso_digest(module: &D3D12XModule, handle: u64) -> ContentDigest {
-    let tables = match module.inner.lock_tables() {
-        Ok(g) => g,
-        Err(err) => panic!("tables poisoned: {err}"),
+pub(crate) fn create_direct_root_sig(
+    dt: &mut DirectTables,
+    dev: CreatedComObject,
+) -> CreatedComObject {
+    let model = RootSignatureModel {
+        version: RootSignatureVersion::V1_0,
+        parameters: Vec::new(),
+        static_samplers: Vec::new(),
+        flags: 0,
     };
-    let Some(pso) = tables.pipeline_states.get(&handle) else {
+    let Ok(bytes) = model.serialize_dxbc() else {
+        panic!("root sig serialize failed");
+    };
+    let mut out_slot = 0u64;
+    dt.create_com_obj(
+        dev,
+        16,
+        &[
+            0,
+            ptr_u64(bytes.as_ptr()),
+            expect_u64(bytes.len()),
+            0,
+            ptr_u64(&raw mut out_slot),
+        ],
+    )
+}
+
+pub(crate) fn pso_digest(dt: &DirectTables, handle: u64) -> ContentDigest {
+    let Some(pso) = dt.tables.pipeline_states.get(&handle) else {
         panic!("missing pso handle 0x{handle:x}");
     };
     pso.descriptor.pipeline_digest
 }
 
-fn invoke_stream_create(module: &D3D12XModule, dev: CreatedComObject, stream: &[u8]) -> u64 {
+fn invoke_stream_create(dt: &mut DirectTables, dev: CreatedComObject, stream: &[u8]) -> u64 {
     let desc = D3D12PipelineStateStreamDescRaw {
         size_in_bytes: expect_u64(stream.len()),
         stream_ptr: ptr_u64(stream.as_ptr()),
     };
     let mut out_slot = 0u64;
-    module
-        .invoke_com(
-            dev.iface_id,
-            dev.handle,
-            47,
-            &[ptr_u64(&raw const desc), 0, ptr_u64(&raw mut out_slot)],
-        )
-        .return_value
+    dt.invoke_com(
+        dev.iface_id,
+        dev.handle,
+        47,
+        &[ptr_u64(&raw const desc), 0, ptr_u64(&raw mut out_slot)],
+    )
+    .return_value
 }
 
 fn assert_invalid_graphics_descs(
-    module: &D3D12XModule,
+    dt: &mut DirectTables,
     dev: CreatedComObject,
     rs2_proxy_ptr: u64,
     vs_bytes: &[u8],
@@ -241,14 +264,13 @@ fn assert_invalid_graphics_descs(
     let mut out_slot = 0u64;
     for desc in &bad_descs {
         assert_eq!(
-            module
-                .invoke_com(
-                    dev.iface_id,
-                    dev.handle,
-                    10,
-                    &[ptr_u64(desc), 0, ptr_u64(&raw mut out_slot)],
-                )
-                .return_value,
+            dt.invoke_com(
+                dev.iface_id,
+                dev.handle,
+                10,
+                &[ptr_u64(desc), 0, ptr_u64(&raw mut out_slot)],
+            )
+            .return_value,
             HRESULT_E_INVALIDARG
         );
     }
@@ -257,10 +279,10 @@ fn assert_invalid_graphics_descs(
 #[test]
 fn pso_stream_validation_rejects_invalid_and_applies_d3d12_defaults() {
     clear_com_vtables();
-    let module = D3D12XModule::new();
-    let dev = open_pso_device(&module);
-    let dev2 = open_pso_device(&module);
-    let rs2 = create_test_root_sig(&module, dev2);
+    let mut dt = DirectTables::new();
+    let dev = dt.create_device(None, None);
+    let dev2 = dt.create_device(None, None);
+    let rs2 = create_direct_root_sig(&mut dt, dev2);
     let rs2_proxy = make_proxy(ComInterfaceId::D3D12RootSignature, rs2.handle);
     let mut out_slot = 0u64;
 
@@ -269,7 +291,7 @@ fn pso_stream_validation_rejects_invalid_and_applies_d3d12_defaults() {
     let cs_bytes = make_dummy_dxbc(&[(b"SHEX", b"cs0")]);
     let as_bytes = make_dummy_dxbc(&[(b"SHEX", b"as0")]);
     let mesh_bytes = make_dummy_dxbc(&[(b"MSHN", b"mesh0")]);
-    assert_invalid_graphics_descs(&module, dev, ptr_u64(&raw const rs2_proxy), &vs_bytes);
+    assert_invalid_graphics_descs(&mut dt, dev, ptr_u64(&raw const rs2_proxy), &vs_bytes);
 
     let mut invalid_streams: Vec<Vec<u8>> = Vec::new();
     let mut dup_stream = Vec::new();
@@ -309,7 +331,7 @@ fn pso_stream_validation_rejects_invalid_and_applies_d3d12_defaults() {
     push_stream_bytes(&mut bad_vi, 22, true, &raw_as_bytes(&vi_null));
     invalid_streams.push(bad_vi);
     for s in &invalid_streams {
-        assert_eq!(invoke_stream_create(&module, dev, s), HRESULT_E_INVALIDARG);
+        assert_eq!(invoke_stream_create(&mut dt, dev, s), HRESULT_E_INVALIDARG);
     }
 
     let mut default_stream = Vec::new();
@@ -318,8 +340,7 @@ fn pso_stream_validation_rejects_invalid_and_applies_d3d12_defaults() {
         size_in_bytes: expect_u64(default_stream.len()),
         stream_ptr: ptr_u64(default_stream.as_ptr()),
     };
-    let stream_pso = create_com_obj(
-        &module,
+    let stream_pso = dt.create_com_obj(
         dev,
         47,
         &[
@@ -328,23 +349,19 @@ fn pso_stream_validation_rejects_invalid_and_applies_d3d12_defaults() {
             ptr_u64(&raw mut out_slot),
         ],
     );
-    assert_stream_pso_defaults(&module, stream_pso.handle);
+    assert_stream_pso_defaults(&dt, stream_pso.handle);
 
     let mut malformed_dxbc = make_dummy_dxbc(&[(b"SHEX", b"ok")]);
     malformed_dxbc[32..36].copy_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
     assert_eq!(scan_shader_container_fourccs(&malformed_dxbc), None);
 
     for obj in [stream_pso, rs2, dev2, dev] {
-        module.release_com(obj.iface_id, obj.handle);
+        dt.release_com(obj.iface_id, obj.handle);
     }
 }
 
-fn assert_stream_pso_defaults(module: &D3D12XModule, pso_handle: u64) {
-    let tables = match module.inner.lock_tables() {
-        Ok(g) => g,
-        Err(err) => panic!("tables poisoned: {err}"),
-    };
-    let Some(pso) = tables.pipeline_states.get(&pso_handle) else {
+fn assert_stream_pso_defaults(dt: &DirectTables, pso_handle: u64) {
+    let Some(pso) = dt.tables.pipeline_states.get(&pso_handle) else {
         panic!("missing stream pso");
     };
     assert_eq!(pso.descriptor.kind, PipelineKind::Mesh);

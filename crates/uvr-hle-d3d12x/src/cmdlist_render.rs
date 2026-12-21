@@ -11,7 +11,8 @@ use crate::cmdlist_com::require_open_cmd;
 use crate::error::{D3D12XError, HRESULT_E_INVALIDARG, HRESULT_S_OK};
 use crate::object_com::{com_err, com_ok};
 use crate::resource_materialize::mark_resource_attachment_usage;
-use crate::state::{D3D12XInner, ObjectTables, RecordedCmdOp};
+use crate::state::{ObjectTables, RecordedCmdOp};
+use crate::state_services::D3D12XServices;
 
 const D3D12_MAX_ROOT_SIGNATURE_DWORDS: u32 = 64;
 const D3D12_MAX_VIEWPORTS_AND_SCISSORS: u32 = 16;
@@ -90,7 +91,7 @@ pub(crate) fn read_clear_rects(
 }
 
 pub(crate) fn cmd_rs_set_viewports(
-    inner: &D3D12XInner,
+    tables: &mut ObjectTables,
     handle: u64,
     args: &[u64],
 ) -> ComCallOutcome {
@@ -113,10 +114,6 @@ pub(crate) fn cmd_rs_set_viewports(
             max_depth: vp.max_depth,
         })
         .collect();
-    let mut tables = match inner.lock_tables() {
-        Ok(guard) => guard,
-        Err(err) => return com_err(&err),
-    };
     let cmd = match require_open_cmd(tables.command_lists.get_mut(&handle), handle) {
         Ok(c) => c,
         Err(outcome) => return outcome,
@@ -126,7 +123,7 @@ pub(crate) fn cmd_rs_set_viewports(
 }
 
 pub(crate) fn cmd_rs_set_scissor_rects(
-    inner: &D3D12XInner,
+    tables: &mut ObjectTables,
     handle: u64,
     args: &[u64],
 ) -> ComCallOutcome {
@@ -147,10 +144,6 @@ pub(crate) fn cmd_rs_set_scissor_rects(
             height: u32::try_from(rect.bottom.saturating_sub(rect.top).max(0)).unwrap_or(0),
         })
         .collect();
-    let mut tables = match inner.lock_tables() {
-        Ok(guard) => guard,
-        Err(err) => return com_err(&err),
-    };
     let cmd = match require_open_cmd(tables.command_lists.get_mut(&handle), handle) {
         Ok(c) => c,
         Err(outcome) => return outcome,
@@ -160,7 +153,7 @@ pub(crate) fn cmd_rs_set_scissor_rects(
 }
 
 pub(crate) fn cmd_om_set_blend_factor(
-    inner: &D3D12XInner,
+    tables: &mut ObjectTables,
     handle: u64,
     args: &[u64],
 ) -> ComCallOutcome {
@@ -177,10 +170,6 @@ pub(crate) fn cmd_om_set_blend_factor(
         };
         [*r, *g, *b, *a]
     };
-    let mut tables = match inner.lock_tables() {
-        Ok(guard) => guard,
-        Err(err) => return com_err(&err),
-    };
     let cmd = match require_open_cmd(tables.command_lists.get_mut(&handle), handle) {
         Ok(c) => c,
         Err(outcome) => return outcome,
@@ -190,15 +179,11 @@ pub(crate) fn cmd_om_set_blend_factor(
 }
 
 pub(crate) fn cmd_om_set_stencil_ref(
-    inner: &D3D12XInner,
+    tables: &mut ObjectTables,
     handle: u64,
     args: &[u64],
 ) -> ComCallOutcome {
     let stencil_ref = arg_u32_at(args, 0).unwrap_or(0);
-    let mut tables = match inner.lock_tables() {
-        Ok(guard) => guard,
-        Err(err) => return com_err(&err),
-    };
     let cmd = match require_open_cmd(tables.command_lists.get_mut(&handle), handle) {
         Ok(c) => c,
         Err(outcome) => return outcome,
@@ -296,7 +281,7 @@ fn resolve_root_constant_target(
 }
 
 fn record_root_constant_values(
-    inner: &D3D12XInner,
+    tables: &mut ObjectTables,
     handle: u64,
     graphics: bool,
     root_param_index: u32,
@@ -306,12 +291,8 @@ fn record_root_constant_values(
     let Ok(count) = u32::try_from(values.len()) else {
         return com_ok(HRESULT_E_INVALIDARG);
     };
-    let mut tables = match inner.lock_tables() {
-        Ok(guard) => guard,
-        Err(err) => return com_err(&err),
-    };
     let target = match resolve_root_constant_target(
-        &tables,
+        tables,
         handle,
         graphics,
         root_param_index,
@@ -358,7 +339,7 @@ fn record_root_constant_values(
 }
 
 pub(crate) fn cmd_set_root_32bit_constant(
-    inner: &D3D12XInner,
+    tables: &mut ObjectTables,
     handle: u64,
     args: &[u64],
     graphics: bool,
@@ -371,7 +352,7 @@ pub(crate) fn cmd_set_root_32bit_constant(
         return com_ok(HRESULT_E_INVALIDARG);
     };
     record_root_constant_values(
-        inner,
+        tables,
         handle,
         graphics,
         root_param_index,
@@ -381,7 +362,7 @@ pub(crate) fn cmd_set_root_32bit_constant(
 }
 
 pub(crate) fn cmd_set_root_32bit_constants(
-    inner: &D3D12XInner,
+    tables: &mut ObjectTables,
     handle: u64,
     args: &[u64],
     graphics: bool,
@@ -397,21 +378,15 @@ pub(crate) fn cmd_set_root_32bit_constants(
     if count > 0 && src_ptr == 0 {
         return com_ok(HRESULT_E_INVALIDARG);
     }
-    {
-        let tables = match inner.lock_tables() {
-            Ok(guard) => guard,
-            Err(err) => return com_err(&err),
-        };
-        if let Err(outcome) = resolve_root_constant_target(
-            &tables,
-            handle,
-            graphics,
-            root_param_index,
-            dest_offset,
-            count,
-        ) {
-            return outcome;
-        }
+    if let Err(outcome) = resolve_root_constant_target(
+        tables,
+        handle,
+        graphics,
+        root_param_index,
+        dest_offset,
+        count,
+    ) {
+        return outcome;
     }
     if count == 0 {
         return com_ok(HRESULT_S_OK);
@@ -430,7 +405,7 @@ pub(crate) fn cmd_set_root_32bit_constants(
         .map(|&chunk| u32::from_le_bytes(chunk))
         .collect();
     record_root_constant_values(
-        inner,
+        tables,
         handle,
         graphics,
         root_param_index,
@@ -440,7 +415,8 @@ pub(crate) fn cmd_set_root_32bit_constants(
 }
 
 pub(crate) fn cmd_clear_render_target_view(
-    inner: &D3D12XInner,
+    services: &D3D12XServices,
+    tables: &mut ObjectTables,
     handle: u64,
     args: &[u64],
 ) -> ComCallOutcome {
@@ -462,10 +438,6 @@ pub(crate) fn cmd_clear_render_target_view(
         Err(err) => return com_err(&err),
     };
 
-    let mut tables = match inner.lock_tables() {
-        Ok(guard) => guard,
-        Err(err) => return com_err(&err),
-    };
     let Some(device_handle) = tables.command_lists.get(&handle).map(|c| c.device_handle) else {
         return com_err(&D3D12XError::UnknownHandle { handle });
     };
@@ -478,7 +450,7 @@ pub(crate) fn cmd_clear_render_target_view(
                 .map(|res| (res, view.format, view.subresource))
         });
     if let Some((res_h, _, _)) = rtv_target {
-        mark_resource_attachment_usage(&mut tables, res_h, false);
+        mark_resource_attachment_usage(tables, res_h, false);
     }
     let cmd = match require_open_cmd(tables.command_lists.get_mut(&handle), handle) {
         Ok(c) => c,
@@ -496,6 +468,6 @@ pub(crate) fn cmd_clear_render_target_view(
             subresource,
         });
     }
-    inner.record_dx_metric(DxMetricKind::Clear, 1);
+    services.record_dx_metric(DxMetricKind::Clear, 1);
     com_ok(HRESULT_S_OK)
 }

@@ -1,11 +1,9 @@
 // SPDX-License-Identifier: MIT
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use uvr_bridge_abi::{ComInterfaceId, clear_com_vtables};
-use uvr_gfx_core::{
-    GraphicsBackendConsumer, ImageHandle, PipelineResolverFactoryConsumer, RecordedGpuOp,
-};
+use uvr_gfx_core::{GraphicsBackendConsumer, PipelineResolverFactoryConsumer, RecordedGpuOp};
 use uvr_guest_mem::GuestBuffer;
 use uvr_runtime_core::{
     ComDispatcher, ComInvokeContext, ComInvokeOutcome, CreatedComObject, SurfaceLayoutCalculator,
@@ -21,7 +19,8 @@ use crate::abi::{
 use crate::error::HRESULT_S_OK;
 use crate::guids::IID_ID3D12DEVICE;
 use crate::pso_abi::D3D12GraphicsPipelineStateDescRaw;
-use crate::tests::mock_gfx::{MockGpuState, MockGraphicsBackend};
+use crate::resource_materialize::ensure_resource_backing_gpu;
+use crate::tests::mock_gfx::{MockGpuHandle, MockGraphicsBackend};
 use crate::tests::pso_tests::{bytecode_ref, make_dummy_dxbc};
 use crate::tests::render_present_tests::{committed_resource, ok_slot, tex2d_desc};
 use crate::tests::uma_device_tests::StaticPipelineResolverFactory;
@@ -29,7 +28,7 @@ use crate::tests::{create_com_obj, create_device_with_iid, make_proxy, ptr_u64};
 
 pub(crate) struct SyncStateHarness {
     pub module: D3D12XModule,
-    pub mock: Arc<Mutex<MockGpuState>>,
+    pub mock: MockGpuHandle,
     pub dev: CreatedComObject,
     pub rt: CreatedComObject,
     pub rtv_h: u64,
@@ -121,10 +120,10 @@ pub(crate) fn setup_sync_harness(
     calc: Option<Arc<dyn SurfaceLayoutCalculator>>,
 ) -> SyncStateHarness {
     clear_com_vtables();
-    let mock = Arc::new(Mutex::new(MockGpuState::new()));
+    let mock = MockGpuHandle::new();
     let module = D3D12XModule::new();
     module.attach_graphics_backend(Arc::new(MockGraphicsBackend {
-        state: Arc::clone(&mock),
+        state: mock.clone(),
     }));
     if attach_resolver {
         module.attach_pipeline_resolver_factory(Arc::new(StaticPipelineResolverFactory));
@@ -204,25 +203,10 @@ pub(crate) fn setup_sync_harness(
     }
 }
 
-fn gpu_image_of(module: &D3D12XModule, res_handle: u64) -> ImageHandle {
-    let Ok(tables) = module.inner.lock_tables() else {
-        panic!("tables lock poisoned");
-    };
-    match tables.resources.get(&res_handle).and_then(|r| r.gpu_image) {
-        Some(img) => img,
-        None => panic!("missing gpu_image for resource {res_handle}"),
-    }
-}
-
-fn sync_flags(module: &D3D12XModule, dev_handle: u64, img: ImageHandle) -> (bool, bool) {
-    let Ok(tables) = module.inner.lock_tables() else {
-        panic!("tables lock poisoned");
-    };
-    tables
-        .devices
-        .get(&dev_handle)
-        .and_then(|dev| dev.image_sync.get(&img))
-        .map_or((false, false), |s| (s.gpu_written, s.cpu_image_dirty))
+fn resource_va(module: &D3D12XModule, res: CreatedComObject) -> u64 {
+    module
+        .invoke_com(res.iface_id, res.handle, 11, &[])
+        .return_value
 }
 
 pub(crate) fn execute_cmd(hx: &SyncStateHarness, live_guest_mem: bool) -> u64 {
@@ -261,18 +245,46 @@ pub(crate) fn reset_cmd(hx: &SyncStateHarness) {
     );
 }
 
-fn take_ops(mock: &Arc<Mutex<MockGpuState>>) -> Vec<RecordedGpuOp> {
-    let mut guard = match mock.lock() {
-        Ok(g) => g,
-        Err(err) => panic!("mock lock poisoned: {err}"),
-    };
-    std::mem::take(&mut guard.submitted_ops)
+pub(crate) fn take_ops(mock: &MockGpuHandle) -> Vec<RecordedGpuOp> {
+    let ops = mock.snapshot().submitted_ops;
+    mock.clear_submitted_ops();
+    ops
 }
 
 pub(crate) fn release_all(module: &D3D12XModule, objs: impl IntoIterator<Item = CreatedComObject>) {
     for obj in objs {
         module.release_com(obj.iface_id, obj.handle);
     }
+}
+
+fn has_copy_image(ops: &[RecordedGpuOp]) -> bool {
+    ops.iter()
+        .any(|op| matches!(op, RecordedGpuOp::CopyImage(_)))
+}
+
+fn has_copy_buf_to_img(ops: &[RecordedGpuOp]) -> bool {
+    ops.iter()
+        .any(|op| matches!(op, RecordedGpuOp::CopyBufferToImage(_)))
+}
+
+fn record_sample_draw(hx: &SyncStateHarness, tex_handle: u64, rtv_h: u64) {
+    let tex_proxy = make_proxy(ComInterfaceId::D3D12Resource, tex_handle);
+    ok_slot(
+        &hx.module,
+        hx.dev,
+        18,
+        &[ptr_u64(&raw const tex_proxy), 0, hx.srv_host],
+    );
+    ok_slot(
+        &hx.module,
+        hx.cmd,
+        50,
+        &[1, ptr_u64(&raw const rtv_h), 1, 0],
+    );
+    ok_slot(&hx.module, hx.cmd, 36, &[0, hx.srv_shader]);
+    ok_slot(&hx.module, hx.cmd, 20, &[4]);
+    ok_slot(&hx.module, hx.cmd, 12, &[3, 1, 0, 0]);
+    ok_slot(&hx.module, hx.cmd, 9, &[]);
 }
 
 #[test]
@@ -289,63 +301,65 @@ fn failed_submit_does_not_commit_gpu_written_or_clear_cpu_dirty() {
     ok_slot(&hx.module, src_tex, 8, &[0, 0, 0]);
     ok_slot(&hx.module, src_tex, 9, &[0, 0]);
 
-    let src_proxy = make_proxy(ComInterfaceId::D3D12Resource, src_tex.handle);
+    let rt_buf = guest_buf(8192);
+    let uma_rt = create_placed_tex(
+        &hx.module,
+        hx.dev,
+        rt_buf.addr(),
+        &placed_tex_desc(32, 32, 28, 0x100, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET),
+    );
+    let (rtv2_heap, rtv2_h, _) = create_heap(&hx.module, hx.dev, D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 0);
+    let rt_proxy = make_proxy(ComInterfaceId::D3D12Resource, uma_rt.handle);
     ok_slot(
         &hx.module,
         hx.dev,
-        18,
-        &[ptr_u64(&raw const src_proxy), 0, hx.srv_host],
+        20,
+        &[ptr_u64(&raw const rt_proxy), 0, rtv2_h],
     );
-    ok_slot(
-        &hx.module,
-        hx.cmd,
-        50,
-        &[1, ptr_u64(&raw const hx.rtv_h), 1, 0],
-    );
-    ok_slot(&hx.module, hx.cmd, 36, &[0, hx.srv_shader]);
-    ok_slot(&hx.module, hx.cmd, 20, &[4]);
-    ok_slot(&hx.module, hx.cmd, 12, &[3, 1, 0, 0]);
-    ok_slot(&hx.module, hx.cmd, 9, &[]);
+    record_sample_draw(&hx, src_tex.handle, rtv2_h);
 
-    {
-        let mut guard = match hx.mock.lock() {
-            Ok(g) => g,
-            Err(err) => panic!("mock lock poisoned: {err}"),
-        };
-        guard.fail_next_submit = true;
-    }
+    hx.mock.set_fail_next_submit(true);
     assert_ne!(execute_cmd(&hx, true), HRESULT_S_OK);
-    let src_img = gpu_image_of(&hx.module, src_tex.handle);
-    let rt_img = gpu_image_of(&hx.module, hx.rt.handle);
-    assert_eq!(
-        sync_flags(&hx.module, hx.dev.handle, src_img),
-        (false, true)
+    assert_eq!(take_ops(&hx.mock), Vec::new());
+
+    let rt_uav_probe = create_placed_tex(
+        &hx.module,
+        hx.dev,
+        rt_buf.addr(),
+        &placed_tex_desc(
+            32,
+            32,
+            28,
+            0x100,
+            D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        ),
     );
-    assert_eq!(
-        sync_flags(&hx.module, hx.dev.handle, rt_img),
-        (false, false)
-    );
+    assert!(ensure_resource_backing_gpu(&hx.module.inner, rt_uav_probe.handle).is_ok());
+    assert!(!has_copy_image(&take_ops(&hx.mock)));
 
     assert_eq!(execute_cmd(&hx, true), HRESULT_S_OK);
-    assert_eq!(
-        sync_flags(&hx.module, hx.dev.handle, src_img),
-        (false, false)
-    );
-    assert_eq!(sync_flags(&hx.module, hx.dev.handle, rt_img), (true, false));
-    assert!(
-        take_ops(&hx.mock)
-            .iter()
-            .any(|op| matches!(op, RecordedGpuOp::CopyBufferToImage(_)))
-    );
+    assert!(has_copy_buf_to_img(&take_ops(&hx.mock)));
 
-    release_all(&hx.module, [src_tex]);
+    assert_eq!(execute_cmd(&hx, true), HRESULT_S_OK);
+    assert!(!has_copy_buf_to_img(&take_ops(&hx.mock)));
+
+    ok_slot(&hx.module, uma_rt, 8, &[0, 0, 0]);
+    ok_slot(&hx.module, uma_rt, 9, &[0, 0]);
+    reset_cmd(&hx);
+    record_sample_draw(&hx, uma_rt.handle, hx.rtv_h);
+    assert_eq!(execute_cmd(&hx, true), HRESULT_S_OK);
+    assert!(!has_copy_buf_to_img(&take_ops(&hx.mock)));
+
+    release_all(&hx.module, [rt_uav_probe, rtv2_heap, uma_rt, src_tex]);
     release_all(&hx.module, hx.owned);
+    drop(rt_buf);
     drop(src_buf);
 }
 
 #[test]
 fn dropped_draws_without_pipeline_or_render_pass_do_not_mark_images_gpu_written() {
     let no_pipe = setup_sync_harness(false, None);
+    assert!(ensure_resource_backing_gpu(&no_pipe.module.inner, no_pipe.rt.handle).is_ok());
     ok_slot(
         &no_pipe.module,
         no_pipe.cmd,
@@ -356,12 +370,23 @@ fn dropped_draws_without_pipeline_or_render_pass_do_not_mark_images_gpu_written(
     ok_slot(&no_pipe.module, no_pipe.cmd, 12, &[3, 1, 0, 0]);
     ok_slot(&no_pipe.module, no_pipe.cmd, 9, &[]);
     assert_eq!(execute_cmd(&no_pipe, false), HRESULT_S_OK);
-    let rt_img = gpu_image_of(&no_pipe.module, no_pipe.rt.handle);
     assert_eq!(take_ops(&no_pipe.mock), Vec::new());
-    assert_eq!(
-        sync_flags(&no_pipe.module, no_pipe.dev.handle, rt_img),
-        (false, false)
+
+    let rt_va = resource_va(&no_pipe.module, no_pipe.rt);
+    let rt_upgrade = create_placed_tex(
+        &no_pipe.module,
+        no_pipe.dev,
+        rt_va,
+        &tex2d_desc(
+            32,
+            32,
+            28,
+            D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        ),
     );
+    assert!(ensure_resource_backing_gpu(&no_pipe.module.inner, rt_upgrade.handle).is_ok());
+    assert!(!has_copy_image(&take_ops(&no_pipe.mock)));
+    release_all(&no_pipe.module, [rt_upgrade]);
     release_all(&no_pipe.module, no_pipe.owned);
 
     let no_pass = setup_sync_harness(true, None);
@@ -371,6 +396,7 @@ fn dropped_draws_without_pipeline_or_render_pass_do_not_mark_images_gpu_written(
         D3D12_HEAP_TYPE_DEFAULT,
         &tex2d_desc(32, 32, 28, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS),
     );
+    assert!(ensure_resource_backing_gpu(&no_pass.module.inner, uav_tex.handle).is_ok());
     let uav_proxy = make_proxy(ComInterfaceId::D3D12Resource, uav_tex.handle);
     ok_slot(
         &no_pass.module,
@@ -383,13 +409,23 @@ fn dropped_draws_without_pipeline_or_render_pass_do_not_mark_images_gpu_written(
     ok_slot(&no_pass.module, no_pass.cmd, 12, &[3, 1, 0, 0]);
     ok_slot(&no_pass.module, no_pass.cmd, 9, &[]);
     assert_eq!(execute_cmd(&no_pass, false), HRESULT_S_OK);
-    let uav_img = gpu_image_of(&no_pass.module, uav_tex.handle);
     assert_eq!(take_ops(&no_pass.mock), Vec::new());
-    assert_eq!(
-        sync_flags(&no_pass.module, no_pass.dev.handle, uav_img),
-        (false, false)
+
+    let uav_va = resource_va(&no_pass.module, uav_tex);
+    let uav_upgrade = create_placed_tex(
+        &no_pass.module,
+        no_pass.dev,
+        uav_va,
+        &tex2d_desc(
+            32,
+            32,
+            28,
+            D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        ),
     );
-    release_all(&no_pass.module, [uav_tex]);
+    assert!(ensure_resource_backing_gpu(&no_pass.module.inner, uav_upgrade.handle).is_ok());
+    assert!(!has_copy_image(&take_ops(&no_pass.mock)));
+    release_all(&no_pass.module, [uav_upgrade, uav_tex]);
     release_all(&no_pass.module, no_pass.owned);
 }
 
@@ -422,59 +458,25 @@ fn unmap_null_on_gpu_written_image_keeps_clean_while_explicit_range_marks_dirty(
     );
     ok_slot(&hx.module, hx.cmd, 9, &[]);
     assert_eq!(execute_cmd(&hx, true), HRESULT_S_OK);
-    let tex_img = gpu_image_of(&hx.module, tex.handle);
     assert_eq!(take_ops(&hx.mock).len(), 1);
-    assert_eq!(
-        sync_flags(&hx.module, hx.dev.handle, tex_img),
-        (true, false)
-    );
 
     ok_slot(&hx.module, tex, 8, &[0, 0, 0]);
     ok_slot(&hx.module, tex, 9, &[0, 0]);
-    assert_eq!(
-        sync_flags(&hx.module, hx.dev.handle, tex_img),
-        (true, false)
-    );
 
     reset_cmd(&hx);
-    ok_slot(
-        &hx.module,
-        hx.dev,
-        18,
-        &[ptr_u64(&raw const tex_proxy), 0, hx.srv_host],
-    );
-    ok_slot(
-        &hx.module,
-        hx.cmd,
-        50,
-        &[1, ptr_u64(&raw const hx.rtv_h), 1, 0],
-    );
-    ok_slot(&hx.module, hx.cmd, 36, &[0, hx.srv_shader]);
-    ok_slot(&hx.module, hx.cmd, 20, &[4]);
-    ok_slot(&hx.module, hx.cmd, 12, &[3, 1, 0, 0]);
-    ok_slot(&hx.module, hx.cmd, 9, &[]);
+    record_sample_draw(&hx, tex.handle, hx.rtv_h);
     assert_eq!(execute_cmd(&hx, true), HRESULT_S_OK);
-    assert!(
-        !take_ops(&hx.mock)
-            .iter()
-            .any(|op| matches!(op, RecordedGpuOp::CopyBufferToImage(_)))
-    );
+    assert!(!has_copy_buf_to_img(&take_ops(&hx.mock)));
 
     ok_slot(&hx.module, tex, 8, &[0, 0, 0]);
     let write_range = D3D12Range { begin: 0, end: 64 };
     ok_slot(&hx.module, tex, 9, &[0, ptr_u64(&raw const write_range)]);
-    assert_eq!(sync_flags(&hx.module, hx.dev.handle, tex_img), (true, true));
 
     assert_eq!(execute_cmd(&hx, true), HRESULT_S_OK);
-    assert!(
-        take_ops(&hx.mock)
-            .iter()
-            .any(|op| matches!(op, RecordedGpuOp::CopyBufferToImage(_)))
-    );
-    assert_eq!(
-        sync_flags(&hx.module, hx.dev.handle, tex_img),
-        (true, false)
-    );
+    assert!(has_copy_buf_to_img(&take_ops(&hx.mock)));
+
+    assert_eq!(execute_cmd(&hx, true), HRESULT_S_OK);
+    assert!(!has_copy_buf_to_img(&take_ops(&hx.mock)));
 
     release_all(&hx.module, [rtv2_heap, tex]);
     release_all(&hx.module, hx.owned);

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::Arc;
 
 use uvr_bridge_abi::{ComInterfaceId, clear_com_vtables};
 use uvr_gfx_core::{
@@ -25,7 +25,7 @@ use crate::abi::{
 };
 use crate::guids::IID_ID3D12DEVICE;
 use crate::pso_abi::D3D12GraphicsPipelineStateDescRaw;
-use crate::tests::mock_gfx::{MockGpuState, MockGraphicsBackend};
+use crate::tests::mock_gfx::{MockGpuHandle, MockGraphicsBackend};
 use crate::tests::pso_tests::{bytecode_ref, make_dummy_dxbc};
 use crate::tests::render_present_tests::{committed_resource, ok_slot};
 use crate::tests::uma_device_tests::StaticPipelineResolverFactory;
@@ -57,13 +57,6 @@ fn dsv_desc(view_dimension: u32, params: [u32; 3]) -> D3D12DsvDescRaw {
     }
 }
 
-fn lock_mock(mock: &Arc<Mutex<MockGpuState>>) -> MutexGuard<'_, MockGpuState> {
-    match mock.lock() {
-        Ok(guard) => guard,
-        Err(err) => panic!("mock state poisoned: {err}"),
-    }
-}
-
 fn tex2d_array_desc(
     width: u64,
     height: u32,
@@ -90,7 +83,7 @@ fn tex2d_array_desc(
 
 struct SubresourceScene {
     module: D3D12XModule,
-    mock: Arc<Mutex<MockGpuState>>,
+    mock: MockGpuHandle,
     dev: CreatedComObject,
     rtv_base: u64,
     rtv_inc: u64,
@@ -131,10 +124,10 @@ fn create_heap(
 
 fn setup_scene() -> SubresourceScene {
     clear_com_vtables();
-    let mock = Arc::new(Mutex::new(MockGpuState::new()));
+    let mock = MockGpuHandle::new();
     let module = D3D12XModule::new();
     module.attach_graphics_backend(Arc::new(MockGraphicsBackend {
-        state: Arc::clone(&mock),
+        state: mock.clone(),
     }));
     module.attach_pipeline_resolver_factory(Arc::new(StaticPipelineResolverFactory));
     let dev = create_device_with_iid(&module, IID_ID3D12DEVICE);
@@ -260,8 +253,9 @@ fn submit_and_take_ops(s: &SubresourceScene) -> Vec<RecordedGpuOp> {
     let cmd_p = make_proxy(ComInterfaceId::D3D12GraphicsCommandList, s.cmd.handle);
     let lists = [ptr_u64(&raw const cmd_p)];
     ok_slot(&s.module, s.queue, 10, &[1, ptr_u64(lists.as_ptr())]);
-    let mut guard = lock_mock(&s.mock);
-    std::mem::take(&mut guard.submitted_ops)
+    let ops = s.mock.snapshot().submitted_ops;
+    s.mock.clear_submitted_ops();
+    ops
 }
 
 #[test]

@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: MIT
 
-use std::num::NonZeroU64;
 use std::sync::Arc;
-use std::time::Instant;
 
 use uvr_bridge_abi::ComInterfaceId;
 use uvr_gfx_core::{FramePaceSample, PipelineResolver, SubmissionTicket};
@@ -19,11 +17,35 @@ use crate::guids::COMMAND_QUEUE_IIDS;
 use crate::object_com::{
     ObjectSlotTarget, com_err, com_ok, handle_object_slot, log_trap_slot, write_sret,
 };
-use crate::queue_clock::queue_clock_ticks_ns;
 use crate::queue_page_mappings::queue_copy_page_mappings_batch_x;
 use crate::queue_present::queue_present_x;
 use crate::queue_submit::queue_execute_command_lists;
 use crate::state::{D3D12XInner, DeferredFenceSignal, ObjectTables, PendingFenceSignal};
+use crate::state_services::D3D12XServices;
+
+pub(crate) fn queue_invoke_object_slot_on_tables(
+    services: &D3D12XServices,
+    tables: &mut ObjectTables,
+    handle: u64,
+    slot: u16,
+    args: &[u64],
+) -> Option<ComCallOutcome> {
+    let Some(queue) = tables.command_queues.get_mut(&handle) else {
+        return Some(com_err(&D3D12XError::UnknownHandle { handle }));
+    };
+    handle_object_slot(
+        services,
+        &mut queue.meta,
+        &ObjectSlotTarget {
+            iface: ComInterfaceId::D3D12CommandQueue,
+            handle,
+            supported_iids: COMMAND_QUEUE_IIDS,
+            parent_device_handle: Some(queue.device_handle),
+        },
+        slot,
+        args,
+    )
+}
 
 pub fn invoke_command_queue(
     inner: &Arc<D3D12XInner>,
@@ -33,26 +55,10 @@ pub fn invoke_command_queue(
     live_guest_mem: bool,
 ) -> ComCallOutcome {
     if matches!(slot, 0 | 3..=7) {
-        let mut tables = match inner.lock_tables() {
-            Ok(guard) => guard,
+        match inner.tables.invoke_queue_object_slot(handle, slot, args) {
+            Ok(Some(outcome)) => return outcome,
+            Ok(None) => {}
             Err(err) => return com_err(&err),
-        };
-        let Some(queue) = tables.command_queues.get_mut(&handle) else {
-            return com_err(&D3D12XError::UnknownHandle { handle });
-        };
-        if let Some(outcome) = handle_object_slot(
-            inner,
-            &mut queue.meta,
-            &ObjectSlotTarget {
-                iface: ComInterfaceId::D3D12CommandQueue,
-                handle,
-                supported_iids: COMMAND_QUEUE_IIDS,
-                parent_device_handle: Some(queue.device_handle),
-            },
-            slot,
-            args,
-        ) {
-            return outcome;
         }
     }
 
@@ -62,11 +68,11 @@ pub fn invoke_command_queue(
         14 | 16 => queue_signal(inner, handle, args),
         15 | 17 => queue_wait(inner, handle, args),
         18 => queue_get_timestamp_frequency(args),
-        19 => queue_get_clock_calibration(args),
+        19 => queue_get_clock_calibration(inner, args),
         20 => queue_get_desc(inner, handle, args),
         31 => queue_copy_page_mappings_batch_x(inner, handle, args),
         32 => queue_present_x(inner, handle, args),
-        _ => log_trap_slot(inner, "ID3D12CommandQueue", slot, args),
+        _ => log_trap_slot(&inner.services, "ID3D12CommandQueue", slot, args),
     }
 }
 
@@ -76,14 +82,13 @@ pub(crate) fn notify_graphics_frame_boundary(
     resolver: &dyn PipelineResolver,
     latest_gpu_ticket: Option<SubmissionTicket>,
 ) {
-    let frame_duration_ns = inner.lock_tables().ok().and_then(|mut tables| {
-        let dev = tables.devices.get_mut(&dev_handle)?;
-        let now = Instant::now();
-        let prev = dev.last_frame_instant.replace(now)?;
-        let elapsed_ns =
-            u64::try_from(now.saturating_duration_since(prev).as_nanos()).unwrap_or(u64::MAX);
-        NonZeroU64::new(elapsed_ns)
-    });
+    let frame_duration_ns = match inner.tables.record_frame_boundary(dev_handle) {
+        Ok(duration) => duration,
+        Err(err) => {
+            eprintln!("uvr-hle-d3d12x: failed recording graphics frame boundary: {err}");
+            return;
+        }
+    };
     if let Err(err) = resolver.on_frame_boundary(FramePaceSample {
         frame_duration_ns,
         target_frame_ns: None,
@@ -143,6 +148,89 @@ pub(crate) fn resolve_pending_fence_waits(
     }
 }
 
+pub(crate) fn queue_signal_on_tables(
+    tables: &mut ObjectTables,
+    handle: u64,
+    fence_handle: u64,
+    value: u64,
+    completed_write_seq: u64,
+) -> Result<FenceAdvanceEffects, ComCallOutcome> {
+    if !tables.command_queues.contains_key(&handle) {
+        return Err(com_err(&D3D12XError::UnknownHandle { handle }));
+    }
+    resolve_pending_fence_waits(tables, handle, completed_write_seq);
+    let Some((dev_handle, last_ticket, pending_waits, pending_fence_waits, required_write_seq)) =
+        tables.command_queues.get(&handle).map(|q| {
+            (
+                q.device_handle,
+                q.last_ticket,
+                q.pending_waits.clone(),
+                q.pending_fence_waits.clone(),
+                q.last_write_seq,
+            )
+        })
+    else {
+        return Err(com_err(&D3D12XError::UnknownHandle { handle }));
+    };
+    if !tables.fences.contains_key(&fence_handle) {
+        return Err(com_ok(HRESULT_E_INVALIDARG));
+    }
+    let gpu_dev = tables.gpu_device_for(dev_handle);
+    if pending_fence_waits.is_empty() {
+        let tickets = match gpu_dev.as_ref() {
+            Some(dev) => {
+                match collect_incomplete_wait_tickets(dev.as_ref(), last_ticket, &pending_waits) {
+                    Ok(tickets) => tickets,
+                    Err(err) => return Err(com_err(&D3D12XError::from(err))),
+                }
+            }
+            None => Vec::new(),
+        };
+        if !tickets.is_empty() || completed_write_seq < required_write_seq {
+            if let Some(fence) = tables.fences.get_mut(&fence_handle) {
+                fence.pending_signals.push(PendingFenceSignal {
+                    value,
+                    tickets: tickets.clone(),
+                    required_write_seq,
+                });
+            }
+            Ok(FenceAdvanceEffects {
+                advanced_any: false,
+                ready_events: Vec::new(),
+                worker_jobs: vec![(fence_handle, gpu_dev, value, tickets)],
+            })
+        } else {
+            Ok(advance_fence_and_cascade(
+                tables,
+                fence_handle,
+                value,
+                completed_write_seq,
+            ))
+        }
+    } else {
+        let mut effects = FenceAdvanceEffects::default();
+        let deferred = DeferredFenceSignal {
+            target_fence: fence_handle,
+            target_value: value,
+            remaining_waits: pending_fence_waits,
+            gpu_tickets: dedup_tickets_by_role(last_ticket.into_iter().chain(pending_waits)),
+            gpu_device: gpu_dev,
+            required_write_seq,
+        };
+        match attach_deferred_signal(tables, deferred, &mut effects, completed_write_seq) {
+            Ok(Some((fh, val))) => {
+                let cascaded = advance_fence_and_cascade(tables, fh, val, completed_write_seq);
+                effects.advanced_any |= cascaded.advanced_any;
+                effects.ready_events.extend(cascaded.ready_events);
+                effects.worker_jobs.extend(cascaded.worker_jobs);
+                Ok(effects)
+            }
+            Ok(None) => Ok(effects),
+            Err(err) => Err(com_err(&err)),
+        }
+    }
+}
+
 fn queue_signal(inner: &Arc<D3D12XInner>, handle: u64, args: &[u64]) -> ComCallOutcome {
     let fence_ptr = args.first().copied().unwrap_or(0);
     let value = args.get(1).copied().unwrap_or(0);
@@ -153,86 +241,35 @@ fn queue_signal(inner: &Arc<D3D12XInner>, handle: u64, args: &[u64]) -> ComCallO
         return com_ok(HRESULT_E_INVALIDARG);
     };
 
-    let effects = {
-        let mut tables = match inner.lock_tables() {
-            Ok(guard) => guard,
-            Err(err) => return com_err(&err),
-        };
-        if !tables.command_queues.contains_key(&handle) {
-            return com_err(&D3D12XError::UnknownHandle { handle });
-        }
-        let completed_write_seq = inner.completed_write_seq();
-        resolve_pending_fence_waits(&mut tables, handle, completed_write_seq);
-        let Some((dev_handle, last_ticket, pending_waits, pending_fence_waits, required_write_seq)) =
-            tables.command_queues.get(&handle).map(|q| {
-                (
-                    q.device_handle,
-                    q.last_ticket,
-                    q.pending_waits.clone(),
-                    q.pending_fence_waits.clone(),
-                    q.last_write_seq,
-                )
-            })
-        else {
-            return com_err(&D3D12XError::UnknownHandle { handle });
-        };
-        if !tables.fences.contains_key(&fence_handle) {
-            return com_ok(HRESULT_E_INVALIDARG);
-        }
-        let gpu_dev = tables.gpu_device_for(dev_handle);
-        if pending_fence_waits.is_empty() {
-            let tickets = match gpu_dev.as_ref() {
-                Some(dev) => {
-                    match collect_incomplete_wait_tickets(dev.as_ref(), last_ticket, &pending_waits)
-                    {
-                        Ok(tickets) => tickets,
-                        Err(err) => return com_err(&D3D12XError::from(err)),
-                    }
-                }
-                None => Vec::new(),
-            };
-            if !tickets.is_empty() || completed_write_seq < required_write_seq {
-                if let Some(fence) = tables.fences.get_mut(&fence_handle) {
-                    fence.pending_signals.push(PendingFenceSignal {
-                        value,
-                        tickets: tickets.clone(),
-                        required_write_seq,
-                    });
-                }
-                FenceAdvanceEffects {
-                    advanced_any: false,
-                    ready_events: Vec::new(),
-                    worker_jobs: vec![(fence_handle, gpu_dev, value, tickets)],
-                }
-            } else {
-                advance_fence_and_cascade(&mut tables, fence_handle, value, completed_write_seq)
-            }
-        } else {
-            let mut effects = FenceAdvanceEffects::default();
-            let deferred = DeferredFenceSignal {
-                target_fence: fence_handle,
-                target_value: value,
-                remaining_waits: pending_fence_waits,
-                gpu_tickets: dedup_tickets_by_role(last_ticket.into_iter().chain(pending_waits)),
-                gpu_device: gpu_dev,
-                required_write_seq,
-            };
-            match attach_deferred_signal(&mut tables, deferred, &mut effects, completed_write_seq) {
-                Ok(Some((fh, val))) => {
-                    let cascaded =
-                        advance_fence_and_cascade(&mut tables, fh, val, completed_write_seq);
-                    effects.advanced_any |= cascaded.advanced_any;
-                    effects.ready_events.extend(cascaded.ready_events);
-                    effects.worker_jobs.extend(cascaded.worker_jobs);
-                    effects
-                }
-                Ok(None) => effects,
-                Err(err) => return com_err(&err),
-            }
-        }
+    let effects = match inner.tables.queue_signal(handle, fence_handle, value) {
+        Ok(Ok(effects)) => effects,
+        Ok(Err(outcome)) => return outcome,
+        Err(err) => return com_err(&err),
     };
 
     dispatch_fence_effects(inner, effects);
+    com_ok(HRESULT_S_OK)
+}
+
+pub(crate) fn queue_wait_on_tables(
+    tables: &mut ObjectTables,
+    handle: u64,
+    fence_handle: u64,
+    value: u64,
+    completed_write_seq: u64,
+) -> ComCallOutcome {
+    if !tables.command_queues.contains_key(&handle) {
+        return com_err(&D3D12XError::UnknownHandle { handle });
+    }
+    let Some(fence) = tables.fences.get(&fence_handle) else {
+        return com_ok(HRESULT_E_INVALIDARG);
+    };
+    if fence.completed_value() < value {
+        if let Some(queue) = tables.command_queues.get_mut(&handle) {
+            queue.pending_fence_waits.push((fence_handle, value));
+        }
+        resolve_pending_fence_waits(tables, handle, completed_write_seq);
+    }
     com_ok(HRESULT_S_OK)
 }
 
@@ -245,23 +282,10 @@ fn queue_wait(inner: &D3D12XInner, handle: u64, args: &[u64]) -> ComCallOutcome 
     else {
         return com_ok(HRESULT_E_INVALIDARG);
     };
-    let mut tables = match inner.lock_tables() {
-        Ok(guard) => guard,
-        Err(err) => return com_err(&err),
-    };
-    if !tables.command_queues.contains_key(&handle) {
-        return com_err(&D3D12XError::UnknownHandle { handle });
-    }
-    let Some(fence) = tables.fences.get(&fence_handle) else {
-        return com_ok(HRESULT_E_INVALIDARG);
-    };
-    if fence.completed_value() < value {
-        if let Some(queue) = tables.command_queues.get_mut(&handle) {
-            queue.pending_fence_waits.push((fence_handle, value));
-        }
-        resolve_pending_fence_waits(&mut tables, handle, inner.completed_write_seq());
-    }
-    com_ok(HRESULT_S_OK)
+    inner
+        .tables
+        .queue_wait(handle, fence_handle, value)
+        .unwrap_or_else(|err| com_err(&err))
 }
 
 fn queue_get_timestamp_frequency(args: &[u64]) -> ComCallOutcome {
@@ -276,8 +300,8 @@ fn queue_get_timestamp_frequency(args: &[u64]) -> ComCallOutcome {
     com_ok(HRESULT_S_OK)
 }
 
-fn queue_get_clock_calibration(args: &[u64]) -> ComCallOutcome {
-    let ticks = queue_clock_ticks_ns();
+fn queue_get_clock_calibration(inner: &D3D12XInner, args: &[u64]) -> ComCallOutcome {
+    let ticks = inner.queue_clock_ticks_ns();
     for idx in [0usize, 1usize] {
         let ptr = args.get(idx).copied().unwrap_or(0);
         if ptr != 0 {
@@ -290,13 +314,20 @@ fn queue_get_clock_calibration(args: &[u64]) -> ComCallOutcome {
     com_ok(HRESULT_S_OK)
 }
 
+pub(crate) fn queue_get_desc_on_tables(
+    tables: &ObjectTables,
+    handle: u64,
+) -> D3D12CommandQueueDesc {
+    tables
+        .command_queues
+        .get(&handle)
+        .map_or_else(D3D12CommandQueueDesc::default, |queue| queue.desc)
+}
+
 fn queue_get_desc(inner: &D3D12XInner, handle: u64, args: &[u64]) -> ComCallOutcome {
     let ret_ptr = args.first().copied().unwrap_or(0);
-    let desc = match inner.lock_tables() {
-        Ok(tables) => tables
-            .command_queues
-            .get(&handle)
-            .map_or_else(D3D12CommandQueueDesc::default, |queue| queue.desc),
+    let desc = match inner.tables.queue_get_desc(handle) {
+        Ok(desc) => desc,
         Err(err) => {
             eprintln!("uvr-hle-d3d12x: ID3D12CommandQueue::GetDesc error: {err}");
             D3D12CommandQueueDesc::default()

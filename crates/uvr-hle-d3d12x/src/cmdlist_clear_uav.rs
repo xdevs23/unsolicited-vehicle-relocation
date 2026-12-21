@@ -14,7 +14,8 @@ use crate::error::{D3D12XError, HRESULT_E_INVALIDARG, HRESULT_S_OK};
 use crate::object_com::{com_err, com_ok};
 use crate::pso_enums::decode_dxgi_format;
 use crate::resource_materialize::mark_resource_attachment_usage;
-use crate::state::{CbvSrvUavDescriptor, D3D12XInner, RecordedCmdOp};
+use crate::state::{CbvSrvUavDescriptor, ObjectTables, RecordedCmdOp};
+use crate::state_services::D3D12XServices;
 
 enum ClearUavValues {
     Uint([u32; 4]),
@@ -191,7 +192,8 @@ fn read_float4(ptr: u64) -> Option<[f32; 4]> {
 }
 
 fn record_clear_uav(
-    inner: &D3D12XInner,
+    services: &D3D12XServices,
+    tables: &mut ObjectTables,
     handle: u64,
     args: &[u64],
     values: ClearUavValues,
@@ -212,10 +214,6 @@ fn record_clear_uav(
         Err(err) => return com_err(&err),
     };
 
-    let mut tables = match inner.lock_tables() {
-        Ok(guard) => guard,
-        Err(err) => return com_err(&err),
-    };
     let (device_handle, list_type) =
         match require_open_cmd(tables.command_lists.get_mut(&handle), handle) {
             Ok(c) => (c.device_handle, c.list_type),
@@ -275,7 +273,7 @@ fn record_clear_uav(
             .unwrap_or_else(|| decode_dxgi_format(res_desc.format));
         let subresource = matched_view.and_then(image_view_subresource);
         if !rects.is_empty() {
-            mark_resource_attachment_usage(&mut tables, res_handle, false);
+            mark_resource_attachment_usage(tables, res_handle, false);
         }
         Some(RecordedCmdOp::ClearColor {
             resource: res_handle,
@@ -291,13 +289,13 @@ fn record_clear_uav(
     {
         cmd.recorded_ops.push(op);
     }
-    drop(tables);
-    inner.record_dx_metric(DxMetricKind::Clear, 1);
+    services.record_dx_metric(DxMetricKind::Clear, 1);
     com_ok(HRESULT_S_OK)
 }
 
 pub(crate) fn cmd_clear_unordered_access_view_uint(
-    inner: &D3D12XInner,
+    services: &D3D12XServices,
+    tables: &mut ObjectTables,
     handle: u64,
     args: &[u64],
 ) -> ComCallOutcome {
@@ -305,11 +303,12 @@ pub(crate) fn cmd_clear_unordered_access_view_uint(
     let Some(values) = read_uint4(values_ptr) else {
         return com_ok(HRESULT_E_INVALIDARG);
     };
-    record_clear_uav(inner, handle, args, ClearUavValues::Uint(values))
+    record_clear_uav(services, tables, handle, args, ClearUavValues::Uint(values))
 }
 
 pub(crate) fn cmd_clear_unordered_access_view_float(
-    inner: &D3D12XInner,
+    services: &D3D12XServices,
+    tables: &mut ObjectTables,
     handle: u64,
     args: &[u64],
 ) -> ComCallOutcome {
@@ -317,7 +316,13 @@ pub(crate) fn cmd_clear_unordered_access_view_float(
     let Some(values) = read_float4(values_ptr) else {
         return com_ok(HRESULT_E_INVALIDARG);
     };
-    record_clear_uav(inner, handle, args, ClearUavValues::Float(values))
+    record_clear_uav(
+        services,
+        tables,
+        handle,
+        args,
+        ClearUavValues::Float(values),
+    )
 }
 
 #[cfg(test)]

@@ -11,7 +11,7 @@ use crate::abi::{
     D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT, XALLOC_D3D_GRAPHICS_RESOURCE_ATTRS, align_up_u64,
 };
 use crate::object_com::com_ok;
-use crate::state::{CommandListUploadArena, D3D12XInner};
+use crate::state::{CommandListUploadArena, ObjectTables};
 
 const MIN_UPLOAD_ALIGN: u64 = 16;
 const UPLOAD_ARENA_HEADROOM: u64 = 4 * 1024 * 1024;
@@ -40,7 +40,7 @@ fn compute_arena_alloc_size(size: u64, align: u64) -> Option<u64> {
 }
 
 pub(crate) fn cmd_allocate_upload(
-    inner: &D3D12XInner,
+    tables: &mut ObjectTables,
     handle: u64,
     args: &[u64],
     ctx: ComInvokeContext,
@@ -55,9 +55,6 @@ pub(crate) fn cmd_allocate_upload(
         return ComInvokeOutcome::Completed(com_ok(0));
     }
 
-    let Ok(mut tables) = inner.lock_tables() else {
-        return ComInvokeOutcome::Completed(com_ok(0));
-    };
     let Some(cmd) = tables.command_lists.get_mut(&handle) else {
         return ComInvokeOutcome::Completed(com_ok(0));
     };

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use uvr_bridge_abi::{ComInterfaceId, clear_com_vtables};
 use uvr_gfx_core::{
@@ -16,13 +16,14 @@ use crate::abi::{
 };
 use crate::error::HRESULT_E_INVALIDARG;
 use crate::guids::IID_ID3D12DEVICE;
-use crate::pso_abi::D3D12ComputePipelineStateDescRaw;
+use crate::pso_abi::{D3D12ComputePipelineStateDescRaw, D3D12GraphicsPipelineStateDescRaw};
 use crate::rootsig::{
     DescriptorRangeModel, RootParameterKind, RootParameterModel, RootSignatureModel,
     RootSignatureVersion,
 };
 use crate::state::{BoundRootView, RecordedCmdOp, RootViewSource};
-use crate::tests::mock_gfx::{MockGpuState, MockGraphicsBackend};
+use crate::tests::direct::DirectTables;
+use crate::tests::mock_gfx::{MockGpuHandle, MockGraphicsBackend};
 use crate::tests::pso_tests::{bytecode_ref, make_dummy_dxbc};
 use crate::tests::render_present_tests::ok_slot;
 use crate::tests::uma_device_tests::StaticPipelineResolverFactory;
@@ -113,56 +114,6 @@ fn create_root_sig(module: &D3D12XModule, dev: CreatedComObject) -> CreatedComOb
     )
 }
 
-fn create_bundle(
-    module: &D3D12XModule,
-    dev: CreatedComObject,
-    pso: CreatedComObject,
-) -> (CreatedComObject, CreatedComObject) {
-    let mut out = 0u64;
-    let alloc = create_com_obj(
-        module,
-        dev,
-        9,
-        &[
-            u64::from(D3D12_COMMAND_LIST_TYPE_BUNDLE),
-            0,
-            ptr_u64(&raw mut out),
-        ],
-    );
-    let alloc_proxy = make_proxy(ComInterfaceId::D3D12CommandAllocator, alloc.handle);
-    let pso_proxy = make_proxy(ComInterfaceId::D3D12PipelineState, pso.handle);
-    let bundle = create_com_obj(
-        module,
-        dev,
-        12,
-        &[
-            0,
-            u64::from(D3D12_COMMAND_LIST_TYPE_BUNDLE),
-            ptr_u64(&raw const alloc_proxy),
-            ptr_u64(&raw const pso_proxy),
-            0,
-            ptr_u64(&raw mut out),
-        ],
-    );
-    (alloc, bundle)
-}
-
-fn create_compute_pso(module: &D3D12XModule, dev: CreatedComObject) -> CreatedComObject {
-    let cs_bc = make_dummy_dxbc(&[(b"SHEX", b"bundle_compute_cs")]);
-    let desc = D3D12ComputePipelineStateDescRaw {
-        root_signature_ptr: 0,
-        cs: bytecode_ref(&cs_bc),
-        ..D3D12ComputePipelineStateDescRaw::default()
-    };
-    let mut out = 0u64;
-    create_com_obj(
-        module,
-        dev,
-        11,
-        &[ptr_u64(&raw const desc), 0, ptr_u64(&raw mut out)],
-    )
-}
-
 #[test]
 fn create_descriptor_heap_rejects_oversized_shader_visible_sampler_heap() {
     clear_com_vtables();
@@ -195,7 +146,6 @@ fn create_descriptor_heap_rejects_oversized_shader_visible_sampler_heap() {
         14,
         &[ptr_u64(&raw const exact_max), 0, ptr_u64(&raw mut out)],
     );
-
     let cpu_only_large = D3D12DescriptorHeapDesc {
         flags: 0,
         ..too_large
@@ -206,67 +156,43 @@ fn create_descriptor_heap_rejects_oversized_shader_visible_sampler_heap() {
         14,
         &[ptr_u64(&raw const cpu_only_large), 0, ptr_u64(&raw mut out)],
     );
-
     release_all(&module, &[ok_cpu, ok_max, dev]);
 }
 
 #[test]
 fn root_constants_validate_count_before_reading_guest_memory() {
-    clear_com_vtables();
-    let module = D3D12XModule::new();
-    let dev = create_device_with_iid(&module, IID_ID3D12DEVICE);
-    let rs = create_root_sig(&module, dev);
-    let draw = build_draw_fixture(&module, dev);
-    let (bundle_alloc, bundle) = create_bundle(&module, dev, draw.pso);
+    let mut dt = DirectTables::new();
+    let (dev, rs, pso, alloc, cmd) = direct_bundle_setup(&mut dt);
+    let (bundle_alloc, bundle) = direct_create_bundle(&mut dt, dev, pso);
 
     let dummy = 0u32;
     let huge_count = 0x2000_0000u64;
     let rs_proxy = make_proxy(ComInterfaceId::D3D12RootSignature, rs.handle);
-    ok_slot(&module, draw.cmd, 34, &[ptr_u64(&raw const rs_proxy)]);
-    assert_eq!(
-        module
-            .invoke_com(
-                draw.cmd.iface_id,
-                draw.cmd.handle,
-                40,
+    dt.ok_slot(cmd, 34, &[ptr_u64(&raw const rs_proxy)]);
+    for (target, slot) in [(cmd, 40), (bundle, 40), (bundle, 39)] {
+        assert_eq!(
+            dt.invoke_com(
+                target.iface_id,
+                target.handle,
+                slot,
                 &[0, huge_count, ptr_u64(&raw const dummy), 0],
             )
             .return_value,
-        HRESULT_E_INVALIDARG
-    );
-    assert_eq!(
-        module
-            .invoke_com(
-                bundle.iface_id,
-                bundle.handle,
-                40,
-                &[0, huge_count, ptr_u64(&raw const dummy), 0],
-            )
-            .return_value,
-        HRESULT_E_INVALIDARG
-    );
-    assert_eq!(
-        module
-            .invoke_com(
-                bundle.iface_id,
-                bundle.handle,
-                39,
-                &[0, huge_count, ptr_u64(&raw const dummy), 0],
-            )
-            .return_value,
-        HRESULT_E_INVALIDARG
-    );
-
-    release_draw(&module, &draw, &[bundle, bundle_alloc, rs, dev]);
+            HRESULT_E_INVALIDARG
+        );
+    }
+    for obj in [bundle, bundle_alloc, cmd, alloc, pso, rs, dev] {
+        dt.release_com(obj.iface_id, obj.handle);
+    }
 }
 
 #[test]
 fn draw_emits_zero_padded_push_constants_for_unset_and_trailing_root_constant_dwords() {
     clear_com_vtables();
-    let mock = Arc::new(Mutex::new(MockGpuState::new()));
+    let mock = MockGpuHandle::new();
     let module = D3D12XModule::new();
     module.attach_graphics_backend(Arc::new(MockGraphicsBackend {
-        state: Arc::clone(&mock),
+        state: mock.clone(),
     }));
     module.attach_pipeline_resolver_factory(Arc::new(StaticPipelineResolverFactory));
     let dev = create_device_with_iid(&module, IID_ID3D12DEVICE);
@@ -291,19 +217,15 @@ fn draw_emits_zero_padded_push_constants_for_unset_and_trailing_root_constant_dw
     let lists = [ptr_u64(&raw const cmd_p)];
     ok_live(&module, draw.queue, 10, &[1, ptr_u64(lists.as_ptr())]);
 
-    let pushes: Vec<Vec<u8>> = {
-        let Ok(guard) = mock.lock() else {
-            panic!("mock lock poisoned");
-        };
-        guard
-            .submitted_ops
-            .iter()
-            .filter_map(|op| match op {
-                RecordedGpuOp::PushConstants(p) => Some(p.data.clone()),
-                _ => None,
-            })
-            .collect()
-    };
+    let pushes: Vec<Vec<u8>> = mock
+        .snapshot()
+        .submitted_ops
+        .iter()
+        .filter_map(|op| match op {
+            RecordedGpuOp::PushConstants(p) => Some(p.data.clone()),
+            _ => None,
+        })
+        .collect();
     let mut expected_second = vec![0u8; 24];
     expected_second[0..4].copy_from_slice(&0x1234_5678u32.to_le_bytes());
     assert_eq!(pushes, vec![vec![0u8; 24], expected_second]);
@@ -311,185 +233,256 @@ fn draw_emits_zero_padded_push_constants_for_unset_and_trailing_root_constant_dw
     release_draw(&module, &draw, &[rs, dev]);
 }
 
+fn direct_bundle_setup(
+    dt: &mut DirectTables,
+) -> (
+    CreatedComObject,
+    CreatedComObject,
+    CreatedComObject,
+    CreatedComObject,
+    CreatedComObject,
+) {
+    let dev = dt.create_device(None, None);
+    let Ok(blob) = multi_param_root_sig_model().serialize_dxbc() else {
+        panic!("root signature must serialize");
+    };
+    let mut out = 0u64;
+    let rs = dt.create_com_obj(
+        dev,
+        16,
+        &[
+            0,
+            ptr_u64(blob.as_ptr()),
+            u64::try_from(blob.len()).unwrap_or(0),
+            0,
+            ptr_u64(&raw mut out),
+        ],
+    );
+    let vs_bc = make_dummy_dxbc(&[(b"SHEX", b"bundle_gfx_vs")]);
+    let gfx_desc = D3D12GraphicsPipelineStateDescRaw {
+        vs: bytecode_ref(&vs_bc),
+        primitive_topology_type: 3,
+        ..D3D12GraphicsPipelineStateDescRaw::default()
+    };
+    let pso = dt.create_com_obj(
+        dev,
+        10,
+        &[ptr_u64(&raw const gfx_desc), 0, ptr_u64(&raw mut out)],
+    );
+    let alloc = dt.create_com_obj(dev, 9, &[0, 0, ptr_u64(&raw mut out)]);
+    let alloc_p = make_proxy(ComInterfaceId::D3D12CommandAllocator, alloc.handle);
+    let pso_p = make_proxy(ComInterfaceId::D3D12PipelineState, pso.handle);
+    let cmd = dt.create_com_obj(
+        dev,
+        12,
+        &[
+            0,
+            0,
+            ptr_u64(&raw const alloc_p),
+            ptr_u64(&raw const pso_p),
+            0,
+            ptr_u64(&raw mut out),
+        ],
+    );
+    (dev, rs, pso, alloc, cmd)
+}
+
+fn direct_create_bundle(
+    dt: &mut DirectTables,
+    dev: CreatedComObject,
+    pso: CreatedComObject,
+) -> (CreatedComObject, CreatedComObject) {
+    let mut out = 0u64;
+    let alloc = dt.create_com_obj(
+        dev,
+        9,
+        &[
+            u64::from(D3D12_COMMAND_LIST_TYPE_BUNDLE),
+            0,
+            ptr_u64(&raw mut out),
+        ],
+    );
+    let alloc_proxy = make_proxy(ComInterfaceId::D3D12CommandAllocator, alloc.handle);
+    let pso_proxy = make_proxy(ComInterfaceId::D3D12PipelineState, pso.handle);
+    let bundle = dt.create_com_obj(
+        dev,
+        12,
+        &[
+            0,
+            u64::from(D3D12_COMMAND_LIST_TYPE_BUNDLE),
+            ptr_u64(&raw const alloc_proxy),
+            ptr_u64(&raw const pso_proxy),
+            0,
+            ptr_u64(&raw mut out),
+        ],
+    );
+    (alloc, bundle)
+}
+
 #[test]
 fn bundle_deferred_and_overlay_graphics_root_constants_tables_and_views_merge_with_caller() {
     clear_com_vtables();
-    let module = D3D12XModule::new();
-    let dev = create_device_with_iid(&module, IID_ID3D12DEVICE);
-    let rs = create_root_sig(&module, dev);
-    let draw = build_draw_fixture(&module, dev);
+    let mut dt = DirectTables::new();
+    let (dev, rs, pso, alloc, cmd) = direct_bundle_setup(&mut dt);
 
-    let (b1_alloc, b1) = create_bundle(&module, dev, draw.pso);
+    let (b1_alloc, b1) = direct_create_bundle(&mut dt, dev, pso);
     let b1_vals = [0x2222_0001u32, 0x2222_0002];
-    ok_slot(&module, b1, 40, &[2, 2, ptr_u64(b1_vals.as_ptr()), 1]);
-    ok_slot(&module, b1, 36, &[4, 0x4000]);
-    ok_slot(&module, b1, 44, &[5, 0x5000]);
-    ok_slot(&module, b1, 12, &[3, 1, 0, 0]);
-    ok_slot(&module, b1, 9, &[]);
+    dt.ok_slot(b1, 40, &[2, 2, ptr_u64(b1_vals.as_ptr()), 1]);
+    dt.ok_slot(b1, 36, &[4, 0x4000]);
+    dt.ok_slot(b1, 44, &[5, 0x5000]);
+    dt.ok_slot(b1, 12, &[3, 1, 0, 0]);
+    dt.ok_slot(b1, 9, &[]);
 
-    let (b2_alloc, b2) = create_bundle(&module, dev, draw.pso);
+    let (b2_alloc, b2) = direct_create_bundle(&mut dt, dev, pso);
     let rs_proxy = make_proxy(ComInterfaceId::D3D12RootSignature, rs.handle);
-    ok_slot(&module, b2, 34, &[ptr_u64(&raw const rs_proxy)]);
-    ok_slot(&module, b2, 38, &[2, 0x3333_0003, 3]);
-    ok_slot(&module, b2, 12, &[3, 1, 0, 0]);
-    ok_slot(&module, b2, 9, &[]);
+    dt.ok_slot(b2, 34, &[ptr_u64(&raw const rs_proxy)]);
+    dt.ok_slot(b2, 38, &[2, 0x3333_0003, 3]);
+    dt.ok_slot(b2, 12, &[3, 1, 0, 0]);
+    dt.ok_slot(b2, 9, &[]);
 
-    ok_slot(
-        &module,
-        draw.cmd,
-        50,
-        &[1, ptr_u64(&raw const draw.rtv_cpu), 1, 0],
-    );
-    ok_slot(&module, draw.cmd, 20, &[4]);
-    ok_slot(&module, draw.cmd, 34, &[ptr_u64(&raw const rs_proxy)]);
+    dt.ok_slot(cmd, 20, &[4]);
+    dt.ok_slot(cmd, 34, &[ptr_u64(&raw const rs_proxy)]);
     let caller_p0 = [0x1111_0000u32, 0x1111_0001];
-    ok_slot(
-        &module,
-        draw.cmd,
-        40,
-        &[0, 2, ptr_u64(caller_p0.as_ptr()), 0],
-    );
-    ok_slot(&module, draw.cmd, 38, &[2, 0x2222_0000, 0]);
-    ok_slot(&module, draw.cmd, 36, &[1, 0x1000]);
-    ok_slot(&module, draw.cmd, 42, &[3, 0x3000]);
+    dt.ok_slot(cmd, 40, &[0, 2, ptr_u64(caller_p0.as_ptr()), 0]);
+    dt.ok_slot(cmd, 38, &[2, 0x2222_0000, 0]);
+    dt.ok_slot(cmd, 36, &[1, 0x1000]);
+    dt.ok_slot(cmd, 42, &[3, 0x3000]);
 
     let b1_proxy = make_proxy(ComInterfaceId::D3D12GraphicsCommandList, b1.handle);
     let b2_proxy = make_proxy(ComInterfaceId::D3D12GraphicsCommandList, b2.handle);
-    ok_slot(&module, draw.cmd, 27, &[ptr_u64(&raw const b1_proxy)]);
-    ok_slot(&module, draw.cmd, 27, &[ptr_u64(&raw const b2_proxy)]);
-    ok_slot(&module, draw.cmd, 12, &[3, 1, 0, 0]);
+    dt.ok_slot(cmd, 27, &[ptr_u64(&raw const b1_proxy)]);
+    dt.ok_slot(cmd, 27, &[ptr_u64(&raw const b2_proxy)]);
+    dt.ok_slot(cmd, 12, &[3, 1, 0, 0]);
 
-    {
-        let Ok(tables) = module.inner.lock_tables() else {
-            panic!("tables lock poisoned");
-        };
-        let Some(cmd_state) = tables.command_lists.get(&draw.cmd.handle) else {
-            panic!("missing direct cmd state");
-        };
-        let draws: Vec<_> = cmd_state
-            .recorded_ops
-            .iter()
-            .filter_map(|op| match op {
-                RecordedCmdOp::Draw { state, .. } => Some(state),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(draws.len(), 3);
-        assert_eq!(draws[0].root_signature, Some(rs.handle));
-        assert_eq!(
-            draws[0].root_constants,
-            vec![
-                0x1111_0000,
-                0x1111_0001,
-                0x2222_0000,
-                0x2222_0001,
-                0x2222_0002
-            ]
-        );
-        assert_eq!(draws[0].root_tables, vec![(1, 0x1000), (4, 0x4000)]);
-        assert_eq!(
-            draws[0].root_views,
-            vec![
-                BoundRootView {
-                    param_index: 3,
-                    source: RootViewSource::RawUma { gpu_va: 0x3000 },
-                },
-                BoundRootView {
-                    param_index: 5,
-                    source: RootViewSource::RawUma { gpu_va: 0x5000 },
-                },
-            ]
-        );
-
-        let expected_after_b2 = vec![
+    let Some(cmd_state) = dt.tables.command_lists.get(&cmd.handle) else {
+        panic!("missing direct cmd state");
+    };
+    let draws: Vec<_> = cmd_state
+        .recorded_ops
+        .iter()
+        .filter_map(|op| match op {
+            RecordedCmdOp::Draw { state, .. } => Some(state),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(draws.len(), 3);
+    assert_eq!(draws[0].root_signature, Some(rs.handle));
+    assert_eq!(
+        draws[0].root_constants,
+        vec![
             0x1111_0000,
             0x1111_0001,
             0x2222_0000,
             0x2222_0001,
-            0x2222_0002,
-            0x3333_0003,
-        ];
-        assert_eq!(draws[1].root_constants, expected_after_b2);
-        assert_eq!(draws[1].root_tables, vec![(1, 0x1000), (4, 0x4000)]);
-        assert_eq!(draws[2].root_constants, expected_after_b2);
-        assert_eq!(draws[2].root_tables, vec![(1, 0x1000), (4, 0x4000)]);
-        assert_eq!(draws[2].root_views, draws[0].root_views);
-    }
+            0x2222_0002
+        ]
+    );
+    assert_eq!(draws[0].root_tables, vec![(1, 0x1000), (4, 0x4000)]);
+    assert_eq!(
+        draws[0].root_views,
+        vec![
+            BoundRootView {
+                param_index: 3,
+                source: RootViewSource::RawUma { gpu_va: 0x3000 },
+            },
+            BoundRootView {
+                param_index: 5,
+                source: RootViewSource::RawUma { gpu_va: 0x5000 },
+            },
+        ]
+    );
 
-    release_draw(&module, &draw, &[b2, b2_alloc, b1, b1_alloc, rs, dev]);
+    let expected_after_b2 = vec![
+        0x1111_0000,
+        0x1111_0001,
+        0x2222_0000,
+        0x2222_0001,
+        0x2222_0002,
+        0x3333_0003,
+    ];
+    assert_eq!(draws[1].root_constants, expected_after_b2);
+    assert_eq!(draws[1].root_tables, vec![(1, 0x1000), (4, 0x4000)]);
+    assert_eq!(draws[2].root_constants, expected_after_b2);
+    assert_eq!(draws[2].root_tables, vec![(1, 0x1000), (4, 0x4000)]);
+    assert_eq!(draws[2].root_views, draws[0].root_views);
+
+    for obj in [b2, b2_alloc, b1, b1_alloc, cmd, alloc, pso, rs, dev] {
+        dt.release_com(obj.iface_id, obj.handle);
+    }
 }
 
 #[test]
 fn bundle_compute_dispatch_inherits_and_carries_back_root_sig_constants_tables_and_views() {
     clear_com_vtables();
-    let module = D3D12XModule::new();
-    let dev = create_device_with_iid(&module, IID_ID3D12DEVICE);
-    let rs = create_root_sig(&module, dev);
-    let draw = build_draw_fixture(&module, dev);
-    let cs_pso = create_compute_pso(&module, dev);
+    let mut dt = DirectTables::new();
+    let (dev, rs, pso, alloc, cmd) = direct_bundle_setup(&mut dt);
+    let cs_bc = make_dummy_dxbc(&[(b"SHEX", b"bundle_compute_cs")]);
+    let cs_desc = D3D12ComputePipelineStateDescRaw {
+        root_signature_ptr: 0,
+        cs: bytecode_ref(&cs_bc),
+        ..D3D12ComputePipelineStateDescRaw::default()
+    };
+    let mut out = 0u64;
+    let cs_pso = dt.create_com_obj(
+        dev,
+        11,
+        &[ptr_u64(&raw const cs_desc), 0, ptr_u64(&raw mut out)],
+    );
 
-    let (bundle_alloc, bundle) = create_bundle(&module, dev, cs_pso);
-    ok_slot(&module, bundle, 37, &[2, 0xCC00_0002, 2]);
-    ok_slot(&module, bundle, 35, &[4, 0x8400]);
-    ok_slot(&module, bundle, 43, &[5, 0x8500]);
-    ok_slot(&module, bundle, 14, &[1, 1, 1]);
-    ok_slot(&module, bundle, 9, &[]);
+    let (bundle_alloc, bundle) = direct_create_bundle(&mut dt, dev, cs_pso);
+    dt.ok_slot(bundle, 37, &[2, 0xCC00_0002, 2]);
+    dt.ok_slot(bundle, 35, &[4, 0x8400]);
+    dt.ok_slot(bundle, 43, &[5, 0x8500]);
+    dt.ok_slot(bundle, 14, &[1, 1, 1]);
+    dt.ok_slot(bundle, 9, &[]);
 
     let rs_proxy = make_proxy(ComInterfaceId::D3D12RootSignature, rs.handle);
     let cs_pso_proxy = make_proxy(ComInterfaceId::D3D12PipelineState, cs_pso.handle);
-    ok_slot(&module, draw.cmd, 25, &[ptr_u64(&raw const cs_pso_proxy)]);
-    ok_slot(&module, draw.cmd, 33, &[ptr_u64(&raw const rs_proxy)]);
+    dt.ok_slot(cmd, 25, &[ptr_u64(&raw const cs_pso_proxy)]);
+    dt.ok_slot(cmd, 33, &[ptr_u64(&raw const rs_proxy)]);
     let caller_c0 = [0xAA00_0000u32, 0xAA00_0001];
-    ok_slot(
-        &module,
-        draw.cmd,
-        39,
-        &[0, 2, ptr_u64(caller_c0.as_ptr()), 0],
-    );
-    ok_slot(&module, draw.cmd, 35, &[1, 0x8100]);
-    ok_slot(&module, draw.cmd, 41, &[3, 0x8300]);
+    dt.ok_slot(cmd, 39, &[0, 2, ptr_u64(caller_c0.as_ptr()), 0]);
+    dt.ok_slot(cmd, 35, &[1, 0x8100]);
+    dt.ok_slot(cmd, 41, &[3, 0x8300]);
 
     let bundle_proxy = make_proxy(ComInterfaceId::D3D12GraphicsCommandList, bundle.handle);
-    ok_slot(&module, draw.cmd, 27, &[ptr_u64(&raw const bundle_proxy)]);
-    ok_slot(&module, draw.cmd, 14, &[2, 1, 1]);
+    dt.ok_slot(cmd, 27, &[ptr_u64(&raw const bundle_proxy)]);
+    dt.ok_slot(cmd, 14, &[2, 1, 1]);
 
-    {
-        let Ok(tables) = module.inner.lock_tables() else {
-            panic!("tables lock poisoned");
-        };
-        let Some(cmd_state) = tables.command_lists.get(&draw.cmd.handle) else {
-            panic!("missing direct cmd state");
-        };
-        let dispatches: Vec<_> = cmd_state
-            .recorded_ops
-            .iter()
-            .filter_map(|op| match op {
-                RecordedCmdOp::Dispatch(state) => Some(state),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(dispatches.len(), 2);
-        let expected_constants = vec![0xAA00_0000, 0xAA00_0001, 0, 0, 0xCC00_0002];
-        let expected_tables = vec![(1, 0x8100), (4, 0x8400)];
-        let expected_views = vec![
-            BoundRootView {
-                param_index: 3,
-                source: RootViewSource::RawUma { gpu_va: 0x8300 },
-            },
-            BoundRootView {
-                param_index: 5,
-                source: RootViewSource::RawUma { gpu_va: 0x8500 },
-            },
-        ];
-        for dispatch in dispatches {
-            assert_eq!(dispatch.root_signature, Some(rs.handle));
-            assert_eq!(dispatch.root_constants, expected_constants);
-            assert_eq!(dispatch.root_tables, expected_tables);
-            assert_eq!(dispatch.root_views, expected_views);
-        }
+    let Some(cmd_state) = dt.tables.command_lists.get(&cmd.handle) else {
+        panic!("missing direct cmd state");
+    };
+    let dispatches: Vec<_> = cmd_state
+        .recorded_ops
+        .iter()
+        .filter_map(|op| match op {
+            RecordedCmdOp::Dispatch(state) => Some(state),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(dispatches.len(), 2);
+    let expected_constants = vec![0xAA00_0000, 0xAA00_0001, 0, 0, 0xCC00_0002];
+    let expected_tables = vec![(1, 0x8100), (4, 0x8400)];
+    let expected_views = vec![
+        BoundRootView {
+            param_index: 3,
+            source: RootViewSource::RawUma { gpu_va: 0x8300 },
+        },
+        BoundRootView {
+            param_index: 5,
+            source: RootViewSource::RawUma { gpu_va: 0x8500 },
+        },
+    ];
+    for dispatch in dispatches {
+        assert_eq!(dispatch.root_signature, Some(rs.handle));
+        assert_eq!(dispatch.root_constants, expected_constants);
+        assert_eq!(dispatch.root_tables, expected_tables);
+        assert_eq!(dispatch.root_views, expected_views);
     }
 
-    release_draw(&module, &draw, &[bundle, bundle_alloc, cs_pso, rs, dev]);
+    for obj in [bundle, bundle_alloc, cs_pso, cmd, alloc, pso, rs, dev] {
+        dt.release_com(obj.iface_id, obj.handle);
+    }
 }
 
 #[path = "tests_embedded_root_constants.rs"]

@@ -1,0 +1,395 @@
+// SPDX-License-Identifier: MIT
+
+use std::time::Instant;
+
+use uvr_actor::reply_channel;
+
+use super::{D3D12TablesActor, FenceWaiter};
+use crate::error::D3D12XError;
+use crate::fence_cascade::advance_fence_and_cascade;
+use crate::fence_com::{
+    fence_get_completed_value_on_tables, fence_get_completed_value_ptr_on_tables,
+    fence_get_creation_flags_on_tables, fence_invoke_object_slot_on_tables,
+    fence_set_event_on_tables, poll_or_register_fence_wait_on_tables,
+};
+use crate::queue_com::{
+    queue_get_desc_on_tables, queue_invoke_object_slot_on_tables, queue_signal_on_tables,
+    queue_wait_on_tables,
+};
+use crate::queue_page_mappings::invalidate_remapped_uma_image_digests_on_tables;
+use crate::queue_present::prepare_present_on_tables;
+use crate::queue_submit::{
+    collect_execute_command_lists_on_tables, commit_submitted_state_on_tables,
+};
+use crate::queue_submit_prepare::{
+    snapshot_submit_prep_on_tables, translate_submit_execution_on_tables,
+};
+use crate::tables_msg::{
+    FenceQueryMsg, FenceSyncMsg, FenceTablesMsg, FenceWaitStep, QueueTablesMsg, SubmitTablesMsg,
+};
+use crate::uma_staging_pool::{release_reserved_uma_staging, select_uma_staging_alloc_size};
+
+impl D3D12TablesActor {
+    fn handle_queue_signal(
+        &mut self,
+        handle: u64,
+        fence_handle: u64,
+        value: u64,
+        completed_write_seq: u64,
+    ) -> Result<crate::fence_cascade::FenceAdvanceEffects, uvr_runtime_core::ComCallOutcome> {
+        let res = queue_signal_on_tables(
+            &mut self.tables,
+            handle,
+            fence_handle,
+            value,
+            completed_write_seq,
+        );
+        if let Ok(ref effects) = res {
+            if effects.advanced_any {
+                self.wake_fence_waiters(None);
+            } else if !effects.worker_jobs.is_empty() {
+                self.wake_fence_waiters(Some(fence_handle));
+            }
+        }
+        res
+    }
+
+    fn record_frame_boundary_on_tables(&mut self, dev_handle: u64) -> Option<std::num::NonZeroU64> {
+        self.tables.devices.get_mut(&dev_handle).and_then(|dev| {
+            let now = Instant::now();
+            let prev = dev.last_frame_instant.replace(now)?;
+            let elapsed_ns =
+                u64::try_from(now.saturating_duration_since(prev).as_nanos()).unwrap_or(u64::MAX);
+            std::num::NonZeroU64::new(elapsed_ns)
+        })
+    }
+
+    pub(crate) fn handle_queue(&mut self, msg: QueueTablesMsg) {
+        let completed_write_seq = self.services.fence_sync.completed_write_seq();
+        match msg {
+            QueueTablesMsg::InvokeObjectSlot {
+                handle,
+                slot,
+                args,
+                reply,
+            } => reply.send(queue_invoke_object_slot_on_tables(
+                &self.services,
+                &mut self.tables,
+                handle,
+                slot,
+                &args,
+            )),
+            QueueTablesMsg::Signal {
+                handle,
+                fence_handle,
+                value,
+                reply,
+            } => reply.send(self.handle_queue_signal(
+                handle,
+                fence_handle,
+                value,
+                completed_write_seq,
+            )),
+            QueueTablesMsg::Wait {
+                handle,
+                fence_handle,
+                value,
+                reply,
+            } => reply.send(queue_wait_on_tables(
+                &mut self.tables,
+                handle,
+                fence_handle,
+                value,
+                completed_write_seq,
+            )),
+            QueueTablesMsg::GetDesc { handle, reply } => {
+                reply.send(queue_get_desc_on_tables(&self.tables, handle));
+            }
+            QueueTablesMsg::RecordFrameBoundary { dev_handle, reply } => {
+                reply.send(self.record_frame_boundary_on_tables(dev_handle));
+            }
+            QueueTablesMsg::LookupQueueDevice { handle, reply } => {
+                let res = self
+                    .tables
+                    .command_queues
+                    .get(&handle)
+                    .map(|q| q.device_handle)
+                    .ok_or(D3D12XError::UnknownHandle { handle });
+                reply.send(res);
+            }
+            QueueTablesMsg::InvalidateRemappedUmaImages {
+                dev_handle,
+                spans,
+                reply,
+            } => {
+                invalidate_remapped_uma_image_digests_on_tables(
+                    &mut self.tables,
+                    dev_handle,
+                    &spans,
+                );
+                reply.send(());
+            }
+            QueueTablesMsg::PreparePresent {
+                handle,
+                present_res_handle,
+                reply,
+            } => reply.send(prepare_present_on_tables(
+                &mut self.tables,
+                handle,
+                present_res_handle,
+            )),
+            QueueTablesMsg::RestorePresentSwapchain {
+                dev_handle,
+                swapchain,
+                swapchain_owner,
+                eager_fallback_extent,
+                init_failed,
+                reply,
+            } => {
+                let displaced = if let Some(dev) = self.tables.devices.get_mut(&dev_handle) {
+                    let previous = std::mem::replace(&mut dev.swapchain, swapchain);
+                    dev.swapchain_owner = swapchain_owner;
+                    dev.eager_fallback_extent = eager_fallback_extent;
+                    if init_failed {
+                        dev.swapchain_init_failed = true;
+                    }
+                    previous
+                } else {
+                    swapchain
+                };
+                reply.send(displaced);
+            }
+        }
+    }
+
+    pub(crate) fn handle_submit(&mut self, msg: SubmitTablesMsg) {
+        match msg {
+            SubmitTablesMsg::CollectExecuteCommandLists {
+                handle,
+                list_handles,
+                reply,
+            } => {
+                reply.send(collect_execute_command_lists_on_tables(
+                    &self.tables,
+                    handle,
+                    &list_handles,
+                ));
+            }
+            SubmitTablesMsg::SnapshotSubmitPrep {
+                dev_handle,
+                recorded_ops,
+                live_guest_mem,
+                reply,
+            } => {
+                reply.send(snapshot_submit_prep_on_tables(
+                    &self.services,
+                    &self.tables,
+                    dev_handle,
+                    &recorded_ops,
+                    live_guest_mem,
+                ));
+            }
+            SubmitTablesMsg::SelectUmaStagingAlloc {
+                dev_handle,
+                gpu_dev,
+                required_size,
+                reply,
+            } => {
+                let res = self
+                    .tables
+                    .devices
+                    .get(&dev_handle)
+                    .map_or(Ok(None), |dev| {
+                        select_uma_staging_alloc_size(
+                            gpu_dev.as_ref(),
+                            &dev.uma_staging_slots,
+                            required_size,
+                        )
+                    });
+                reply.send(res);
+            }
+            SubmitTablesMsg::TranslateSubmitExecution { input, reply } => {
+                let completed_write_seq = self.services.fence_sync.completed_write_seq();
+                reply.send(translate_submit_execution_on_tables(
+                    &mut self.tables,
+                    *input,
+                    completed_write_seq,
+                ));
+            }
+            SubmitTablesMsg::CommitSubmittedState { input, reply } => {
+                commit_submitted_state_on_tables(&mut self.tables, &input);
+                reply.send(());
+            }
+            SubmitTablesMsg::ReleaseReservedUmaStaging {
+                dev_handle,
+                buffer,
+                reply,
+            } => {
+                release_reserved_uma_staging(&mut self.tables, dev_handle, buffer);
+                reply.send(());
+            }
+            SubmitTablesMsg::ReleaseGlobalVaTableReservation {
+                dev_handle,
+                token,
+                reply,
+            } => {
+                if let Some(dev) = self.tables.devices.get_mut(&dev_handle) {
+                    dev.global_va_table.release_reservation(token);
+                }
+                reply.send(());
+            }
+            SubmitTablesMsg::ReleaseBufferStrideTableReservation {
+                dev_handle,
+                token,
+                reply,
+            } => {
+                if let Some(dev) = self.tables.devices.get_mut(&dev_handle) {
+                    dev.buffer_stride_table.release_reservation(token);
+                }
+                reply.send(());
+            }
+            SubmitTablesMsg::GetQueueWriteSeq { handle, reply } => {
+                let seq = self
+                    .tables
+                    .command_queues
+                    .get(&handle)
+                    .map_or(0, |q| q.last_write_seq);
+                reply.send(seq);
+            }
+            SubmitTablesMsg::UpdateQueueWriteSeq { handle, seq, reply } => {
+                if let Some(queue) = self.tables.command_queues.get_mut(&handle) {
+                    queue.last_write_seq = queue.last_write_seq.max(seq);
+                }
+                reply.send(());
+            }
+        }
+    }
+
+    pub(super) fn handle_fence(&mut self, msg: FenceTablesMsg) {
+        let completed_write_seq = self.services.fence_sync.completed_write_seq();
+        match msg {
+            FenceTablesMsg::Query(query) => self.handle_fence_query(query, completed_write_seq),
+            FenceTablesMsg::Sync(sync) => self.handle_fence_sync(sync, completed_write_seq),
+        }
+    }
+
+    fn handle_fence_query(&mut self, msg: FenceQueryMsg, completed_write_seq: u64) {
+        match msg {
+            FenceQueryMsg::InvokeObjectSlot {
+                handle,
+                slot,
+                args,
+                reply,
+            } => {
+                reply.send(fence_invoke_object_slot_on_tables(
+                    &self.services,
+                    &mut self.tables,
+                    handle,
+                    slot,
+                    &args,
+                ));
+            }
+            FenceQueryMsg::GetCreationFlags { handle, reply } => {
+                reply.send(fence_get_creation_flags_on_tables(&self.tables, handle));
+            }
+            FenceQueryMsg::GetCompletedValue { handle, reply } => {
+                let (completed, effects) = fence_get_completed_value_on_tables(
+                    &mut self.tables,
+                    handle,
+                    completed_write_seq,
+                );
+                if effects.advanced_any {
+                    self.wake_fence_waiters(None);
+                }
+                reply.send((completed, effects));
+            }
+            FenceQueryMsg::GetCompletedValuePtr { handle, reply } => {
+                let (ptr, effects) = fence_get_completed_value_ptr_on_tables(
+                    &mut self.tables,
+                    handle,
+                    completed_write_seq,
+                );
+                if effects.advanced_any {
+                    self.wake_fence_waiters(None);
+                }
+                reply.send((ptr, effects));
+            }
+        }
+    }
+
+    fn handle_fence_sync(&mut self, msg: FenceSyncMsg, completed_write_seq: u64) {
+        match msg {
+            FenceSyncMsg::AdvanceAndCascade {
+                handle,
+                value,
+                require_exists,
+                reply,
+            } => {
+                if require_exists && !self.tables.fences.contains_key(&handle) {
+                    reply.send(Err(D3D12XError::UnknownHandle { handle }));
+                    return;
+                }
+                let effects =
+                    advance_fence_and_cascade(&mut self.tables, handle, value, completed_write_seq);
+                self.wake_fence_waiters(None);
+                reply.send(Ok(effects));
+            }
+            FenceSyncMsg::SetEventOnCompletion {
+                handle,
+                target_value,
+                event_handle,
+                reply,
+            } => {
+                let res = fence_set_event_on_tables(
+                    &mut self.tables,
+                    &self.services.fence_sync,
+                    handle,
+                    target_value,
+                    event_handle,
+                );
+                if let Ok(ref effects) = res
+                    && effects.advanced_any
+                {
+                    self.wake_fence_waiters(None);
+                }
+                reply.send(res);
+            }
+            FenceSyncMsg::PollOrRegisterWait {
+                handle,
+                target_value,
+                reply,
+            } => {
+                let fence_waiters = &mut self.fence_waiters;
+                let mut register_waiter = |fence_handle: u64| {
+                    let (tx, rx) = reply_channel();
+                    fence_waiters.push(FenceWaiter {
+                        fence_handle,
+                        reply: tx,
+                    });
+                    rx
+                };
+                let res = poll_or_register_fence_wait_on_tables(
+                    &mut self.tables,
+                    &self.services.fence_sync,
+                    handle,
+                    target_value,
+                    &mut register_waiter,
+                );
+                if let Ok(
+                    FenceWaitStep::Completed { ref effects }
+                    | FenceWaitStep::WaitGpuTickets { ref effects, .. }
+                    | FenceWaitStep::RetryAfterEffects { ref effects },
+                ) = res
+                    && effects.advanced_any
+                {
+                    self.wake_fence_waiters(None);
+                }
+                reply.send(res);
+            }
+            FenceSyncMsg::NotifyAllWaiters { reply } => {
+                self.wake_fence_waiters(None);
+                reply.send(());
+            }
+        }
+    }
+}

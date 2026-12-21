@@ -1,0 +1,390 @@
+// SPDX-License-Identifier: MIT
+
+use std::num::NonZeroU64;
+use std::sync::{Arc, Weak};
+
+use uvr_actor::{ReplyReceiver, ReplySender};
+use uvr_bridge_abi::ComInterfaceId;
+use uvr_gfx_core::{
+    BufferHandle, GraphicsDevice, ImageHandle, ImageUsageFlags, PipelineResolver, QueueRole,
+    SubmissionTicket, SurfaceHandleOwner, Swapchain,
+};
+use uvr_runtime_core::{ComCallOutcome, ComInvokeContext, ComInvokeOutcome};
+
+use crate::abi::{D3D12Box, D3D12CommandQueueDesc, D3D12Range};
+use crate::buffer_stride_table::{BufferStrideTableReleaseToken, BufferStrideTableReservation};
+use crate::descriptor_table_cache::DescriptorTableCache;
+use crate::error::D3D12XError;
+use crate::fence_cascade::FenceAdvanceEffects;
+use crate::global_va_table::{GlobalVaTableReleaseToken, GlobalVaTableReservation};
+use crate::pso_resolve::{ResolvedPipelineEntry, SubmittedPipelineJob};
+use crate::queue_flush::{BufferPageDigestCommit, ResolvedSourceFlushes, SourceFlushSnapshot};
+use crate::queue_present::PresentJob;
+use crate::queue_submit_prepare::PreparedExecution;
+use crate::release::ReleaseOutcome;
+use crate::resource_image::{BackingCreateOutcome, ImageCommitOutcome, MaterializeStep};
+use crate::resource_image_upgrade::ImageUpgradeCommit;
+use crate::resource_materialize::MaterializePlan;
+use crate::state::{
+    BlobState, DeserializerState, DeviceState, RecordedCmdOp, RecordedTouch,
+    VersionedDeserializerState,
+};
+use crate::uma_image_sync::ImageDigestCommit;
+use crate::uma_mirror::{UmaStagingPrep, UmaStagingSnapshot};
+
+pub(crate) enum ComTablesMsg {
+    Device {
+        handle: u64,
+        slot: u16,
+        args: Vec<u64>,
+        ctx: ComInvokeContext,
+        reply: ReplySender<ComInvokeOutcome>,
+    },
+    CommandList {
+        handle: u64,
+        slot: u16,
+        args: Vec<u64>,
+        ctx: ComInvokeContext,
+        reply: ReplySender<ComInvokeOutcome>,
+    },
+    Simple {
+        iface: ComInterfaceId,
+        handle: u64,
+        slot: u16,
+        args: Vec<u64>,
+        reply: ReplySender<ComCallOutcome>,
+    },
+}
+
+pub(crate) enum ExportTablesMsg {
+    ConfigureVirtualMemory {
+        reply: ReplySender<()>,
+    },
+    RegisterDevice {
+        device: Box<DeviceState>,
+        reply: ReplySender<Result<u64, (D3D12XError, Box<DeviceState>)>>,
+    },
+    RegisterBlob {
+        blob: BlobState,
+        reply: ReplySender<Result<u64, D3D12XError>>,
+    },
+    RegisterDeserializer {
+        deserializer: DeserializerState,
+        reply: ReplySender<Result<u64, D3D12XError>>,
+    },
+    RegisterVersionedDeserializer {
+        deserializer: VersionedDeserializerState,
+        reply: ReplySender<Result<u64, D3D12XError>>,
+    },
+}
+
+pub(crate) type BufferUploadJob = (Arc<dyn GraphicsDevice>, (BufferHandle, u64, Vec<u8>));
+pub(crate) type ResourceBufferBinding = (Option<Arc<dyn GraphicsDevice>>, Option<BufferHandle>);
+
+pub(crate) enum ResourceWriteSubresourceOutcome {
+    Completed(ComCallOutcome),
+    BufferWritten {
+        data: Vec<u8>,
+        gpu_device: Option<Arc<dyn GraphicsDevice>>,
+        gpu_buffer: Option<BufferHandle>,
+        needs_materialize: bool,
+    },
+}
+
+pub(crate) enum ResourceTablesMsg {
+    InvokePure {
+        handle: u64,
+        slot: u16,
+        args: Vec<u64>,
+        reply: ReplySender<ComCallOutcome>,
+    },
+    CheckUnmapMaterialize {
+        handle: u64,
+        written_range: Option<D3D12Range>,
+        reply: ReplySender<Result<bool, ComCallOutcome>>,
+    },
+    CommitUnmap {
+        handle: u64,
+        written_range: Option<D3D12Range>,
+        reply: ReplySender<Result<Option<BufferUploadJob>, ComCallOutcome>>,
+    },
+    WriteSubresource {
+        handle: u64,
+        subresource: u32,
+        dst_box: Option<D3D12Box>,
+        src_ptr: u64,
+        src_row_pitch: u32,
+        src_depth_pitch: u32,
+        reply: ReplySender<ResourceWriteSubresourceOutcome>,
+    },
+    ReadSubresource {
+        handle: u64,
+        dst_row_pitch: u32,
+        reply: ReplySender<Result<Vec<u8>, ComCallOutcome>>,
+    },
+    GetResourceBuffer {
+        handle: u64,
+        reply: ReplySender<ResourceBufferBinding>,
+    },
+}
+
+pub(crate) enum MaterializeTablesMsg {
+    CollectUnmaterializedOps {
+        dev_handle: u64,
+        recorded_ops: Arc<[RecordedCmdOp]>,
+        live_guest_mem: bool,
+        reply: ReplySender<Vec<u64>>,
+    },
+    Prepare {
+        resource_handle: u64,
+        reply: ReplySender<MaterializePlan>,
+    },
+    CommitBacking {
+        resource_handle: u64,
+        device_handle: u64,
+        created_buffer: Option<BackingCreateOutcome<BufferHandle>>,
+        created_image: Option<BackingCreateOutcome<(ImageHandle, ImageUsageFlags)>>,
+        reply: ReplySender<(Option<BufferHandle>, Option<ImageHandle>, MaterializeStep)>,
+    },
+    CommitImageUpgrade {
+        commit: ImageUpgradeCommit,
+        outcome: BackingCreateOutcome<(ImageHandle, ImageUsageFlags)>,
+        reply: ReplySender<ImageCommitOutcome>,
+    },
+    ApplyResolvedPipelines {
+        dev_handle: u64,
+        entries: Vec<ResolvedPipelineEntry>,
+        reply: ReplySender<()>,
+    },
+}
+
+pub(crate) struct PreparedPresent {
+    pub(crate) dev_handle: u64,
+    pub(crate) last_ticket: Option<SubmissionTicket>,
+    pub(crate) resolver: Option<Arc<dyn PipelineResolver>>,
+    pub(crate) present_job: Option<PresentJob>,
+}
+
+pub(crate) struct CollectedCommandLists {
+    pub(crate) dev_handle: u64,
+    pub(crate) role: QueueRole,
+    pub(crate) recorded_ops: Arc<[RecordedCmdOp]>,
+    pub(crate) submitted_touches: Vec<Vec<RecordedTouch>>,
+    pub(crate) pipeline_resolution: Option<(Arc<dyn PipelineResolver>, Vec<SubmittedPipelineJob>)>,
+}
+
+pub(crate) struct SubmitSnapshotOutput {
+    pub(crate) desc_cache: DescriptorTableCache,
+    pub(crate) uma_snapshot: Option<UmaStagingSnapshot>,
+    pub(crate) flush_snapshot: SourceFlushSnapshot,
+}
+
+pub(crate) struct SubmitTranslateInput {
+    pub(crate) queue_handle: u64,
+    pub(crate) dev_handle: u64,
+    pub(crate) role: QueueRole,
+    pub(crate) recorded_ops: Arc<[RecordedCmdOp]>,
+    pub(crate) live_guest_mem: bool,
+    pub(crate) desc_cache: DescriptorTableCache,
+    pub(crate) uma_prep: Option<UmaStagingPrep>,
+    pub(crate) new_uma_staging: Option<(BufferHandle, u64)>,
+    pub(crate) resolved_flushes: ResolvedSourceFlushes,
+}
+
+pub(crate) struct SubmitCommitInput {
+    pub(crate) queue_handle: u64,
+    pub(crate) dev_handle: u64,
+    pub(crate) ticket: SubmissionTicket,
+    pub(crate) consumed_waits: Vec<SubmissionTicket>,
+    pub(crate) active_staging: Option<BufferHandle>,
+    pub(crate) digest_commits: Vec<ImageDigestCommit>,
+    pub(crate) buffer_digest_commits: Vec<BufferPageDigestCommit>,
+    pub(crate) gpu_written_images: Vec<ImageHandle>,
+    pub(crate) global_va_table_reservation: Option<GlobalVaTableReservation>,
+    pub(crate) buffer_stride_table_reservation: Option<BufferStrideTableReservation>,
+}
+
+pub(crate) enum QueueTablesMsg {
+    InvokeObjectSlot {
+        handle: u64,
+        slot: u16,
+        args: Vec<u64>,
+        reply: ReplySender<Option<ComCallOutcome>>,
+    },
+    Signal {
+        handle: u64,
+        fence_handle: u64,
+        value: u64,
+        reply: ReplySender<Result<FenceAdvanceEffects, ComCallOutcome>>,
+    },
+    Wait {
+        handle: u64,
+        fence_handle: u64,
+        value: u64,
+        reply: ReplySender<ComCallOutcome>,
+    },
+    GetDesc {
+        handle: u64,
+        reply: ReplySender<D3D12CommandQueueDesc>,
+    },
+    RecordFrameBoundary {
+        dev_handle: u64,
+        reply: ReplySender<Option<NonZeroU64>>,
+    },
+    LookupQueueDevice {
+        handle: u64,
+        reply: ReplySender<Result<u64, D3D12XError>>,
+    },
+    InvalidateRemappedUmaImages {
+        dev_handle: u64,
+        spans: Vec<(u64, u64)>,
+        reply: ReplySender<()>,
+    },
+    PreparePresent {
+        handle: u64,
+        present_res_handle: Option<u64>,
+        reply: ReplySender<Result<PreparedPresent, D3D12XError>>,
+    },
+    RestorePresentSwapchain {
+        dev_handle: u64,
+        swapchain: Option<Box<dyn Swapchain>>,
+        swapchain_owner: Option<Weak<dyn SurfaceHandleOwner>>,
+        eager_fallback_extent: bool,
+        init_failed: bool,
+        reply: ReplySender<Option<Box<dyn Swapchain>>>,
+    },
+}
+
+pub(crate) enum SubmitTablesMsg {
+    CollectExecuteCommandLists {
+        handle: u64,
+        list_handles: Vec<u64>,
+        reply: ReplySender<Result<CollectedCommandLists, D3D12XError>>,
+    },
+    SnapshotSubmitPrep {
+        dev_handle: u64,
+        recorded_ops: Arc<[RecordedCmdOp]>,
+        live_guest_mem: bool,
+        reply: ReplySender<Result<SubmitSnapshotOutput, D3D12XError>>,
+    },
+    SelectUmaStagingAlloc {
+        dev_handle: u64,
+        gpu_dev: Arc<dyn GraphicsDevice>,
+        required_size: u64,
+        reply: ReplySender<Result<Option<u64>, D3D12XError>>,
+    },
+    TranslateSubmitExecution {
+        input: Box<SubmitTranslateInput>,
+        reply: ReplySender<Result<PreparedExecution, D3D12XError>>,
+    },
+    CommitSubmittedState {
+        input: Box<SubmitCommitInput>,
+        reply: ReplySender<()>,
+    },
+    ReleaseReservedUmaStaging {
+        dev_handle: u64,
+        buffer: BufferHandle,
+        reply: ReplySender<()>,
+    },
+    ReleaseGlobalVaTableReservation {
+        dev_handle: u64,
+        token: GlobalVaTableReleaseToken,
+        reply: ReplySender<()>,
+    },
+    ReleaseBufferStrideTableReservation {
+        dev_handle: u64,
+        token: BufferStrideTableReleaseToken,
+        reply: ReplySender<()>,
+    },
+    GetQueueWriteSeq {
+        handle: u64,
+        reply: ReplySender<u64>,
+    },
+    UpdateQueueWriteSeq {
+        handle: u64,
+        seq: u64,
+        reply: ReplySender<()>,
+    },
+}
+
+pub(crate) enum FenceWaitStep {
+    Completed {
+        effects: FenceAdvanceEffects,
+    },
+    WaitGpuTickets {
+        gpu_dev: Arc<dyn GraphicsDevice>,
+        sig_val: u64,
+        tickets: Vec<SubmissionTicket>,
+        effects: FenceAdvanceEffects,
+    },
+    RetryAfterEffects {
+        effects: FenceAdvanceEffects,
+    },
+    WaitForNotification {
+        notify: ReplyReceiver<()>,
+    },
+}
+
+pub(crate) enum FenceQueryMsg {
+    InvokeObjectSlot {
+        handle: u64,
+        slot: u16,
+        args: Vec<u64>,
+        reply: ReplySender<Option<ComCallOutcome>>,
+    },
+    GetCreationFlags {
+        handle: u64,
+        reply: ReplySender<Result<u32, D3D12XError>>,
+    },
+    GetCompletedValue {
+        handle: u64,
+        reply: ReplySender<(u64, FenceAdvanceEffects)>,
+    },
+    GetCompletedValuePtr {
+        handle: u64,
+        reply: ReplySender<(u64, FenceAdvanceEffects)>,
+    },
+}
+
+pub(crate) enum FenceSyncMsg {
+    AdvanceAndCascade {
+        handle: u64,
+        value: u64,
+        require_exists: bool,
+        reply: ReplySender<Result<FenceAdvanceEffects, D3D12XError>>,
+    },
+    SetEventOnCompletion {
+        handle: u64,
+        target_value: u64,
+        event_handle: NonZeroU64,
+        reply: ReplySender<Result<FenceAdvanceEffects, D3D12XError>>,
+    },
+    PollOrRegisterWait {
+        handle: u64,
+        target_value: u64,
+        reply: ReplySender<Result<FenceWaitStep, D3D12XError>>,
+    },
+    NotifyAllWaiters {
+        reply: ReplySender<()>,
+    },
+}
+
+pub(crate) enum FenceTablesMsg {
+    Query(FenceQueryMsg),
+    Sync(FenceSyncMsg),
+}
+
+pub(crate) enum TablesMsg {
+    Com(ComTablesMsg),
+    Export(ExportTablesMsg),
+    Resource(ResourceTablesMsg),
+    Materialize(MaterializeTablesMsg),
+    Queue(Box<QueueTablesMsg>),
+    Submit(Box<SubmitTablesMsg>),
+    Fence(FenceTablesMsg),
+    ReleaseCom {
+        iface_id: u32,
+        handle: u64,
+        reply: ReplySender<ReleaseOutcome>,
+    },
+}

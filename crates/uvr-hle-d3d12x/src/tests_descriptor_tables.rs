@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-use std::sync::{Arc, Mutex};
-
 use uvr_bridge_abi::ComInterfaceId;
 use uvr_gfx_core::{
     BindDescriptorsOp, BufferHandle, DESCRIPTOR_BINDING_PARAM_STRIDE, DescriptorBindingWrite,
@@ -23,7 +21,7 @@ use crate::rootsig::{
     DescriptorRangeModel, RootParameterKind, RootParameterModel, RootSignatureModel,
     RootSignatureVersion,
 };
-use crate::tests::mock_gfx::MockGpuState;
+use crate::tests::mock_gfx::MockGpuHandle;
 use crate::tests::render_present_tests::ok_slot;
 use crate::tests::{make_proxy, ptr_u64};
 
@@ -76,10 +74,7 @@ pub(super) fn range(range_type: u32, num_descriptors: u32, offset: u32) -> Descr
 }
 
 fn gpu_buf(m: &D3D12XModule, res_handle: u64) -> BufferHandle {
-    let Ok(t) = m.inner.lock_tables() else {
-        panic!("tables lock poisoned");
-    };
-    let Some(b) = t.resources.get(&res_handle).and_then(|r| r.gpu_buffer) else {
+    let Ok((_, Some(b))) = m.inner.tables.get_resource_buffer(res_handle) else {
         panic!("missing gpu buffer for {res_handle}");
     };
     b
@@ -102,11 +97,9 @@ pub(super) fn buf_write(
     }
 }
 
-pub(super) fn submitted_binds(mock: &Arc<Mutex<MockGpuState>>) -> Vec<BindDescriptorsOp> {
-    let Ok(g) = mock.lock() else {
-        panic!("mock lock poisoned");
-    };
-    g.submitted_ops
+pub(super) fn submitted_binds(mock: &MockGpuHandle) -> Vec<BindDescriptorsOp> {
+    mock.snapshot()
+        .submitted_ops
         .iter()
         .filter_map(|op| match op {
             RecordedGpuOp::BindDescriptors(b) => Some(b.clone()),

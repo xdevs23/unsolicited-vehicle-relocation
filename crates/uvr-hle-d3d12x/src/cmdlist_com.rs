@@ -42,8 +42,9 @@ use crate::cmdlist_upload::cmd_allocate_upload;
 use crate::error::{D3D12XError, HRESULT_E_FAIL, HRESULT_E_INVALIDARG, HRESULT_S_OK};
 use crate::guids::CMDLIST_IIDS;
 use crate::object_com::{ObjectSlotTarget, com_err, com_ok, handle_object_slot, log_trap_slot};
-use crate::state::{CommandListState, D3D12XInner, RecordedCmdOp};
+use crate::state::{CommandListState, ObjectTables, RecordedCmdOp};
 use crate::state_ops::RecordedWriteValue;
+use crate::state_services::D3D12XServices;
 
 pub(crate) fn map_resource_state_to_stage(state: u32) -> BarrierStage {
     const COPY_MASK: u32 = D3D12_RESOURCE_STATE_COPY_DEST | D3D12_RESOURCE_STATE_COPY_SOURCE;
@@ -90,14 +91,15 @@ const D3D12X_WRITE_VALUE_TIMESTAMP_MASK: u32 =
     D3D12X_WRITE_VALUE_FLAG_GPU_TIMESTAMP | D3D12X_WRITE_VALUE_FLAG_SYSTEM_TIMESTAMP;
 
 pub fn invoke_command_list(
-    inner: &D3D12XInner,
+    services: &D3D12XServices,
+    tables: &mut ObjectTables,
     handle: u64,
     slot: u16,
     args: &[u64],
     ctx: ComInvokeContext,
 ) -> ComInvokeOutcome {
     if slot == 148 {
-        return cmd_allocate_upload(inner, handle, args, ctx);
+        return cmd_allocate_upload(tables, handle, args, ctx);
     }
     if ctx.host_alloc_result.is_some() {
         return ComInvokeOutcome::Completed(ComCallOutcome {
@@ -107,15 +109,11 @@ pub fn invoke_command_list(
         });
     }
     if matches!(slot, 0 | 3..=7) {
-        let mut tables = match inner.lock_tables() {
-            Ok(guard) => guard,
-            Err(err) => return ComInvokeOutcome::Completed(com_err(&err)),
-        };
         let Some(cmd) = tables.command_lists.get_mut(&handle) else {
             return ComInvokeOutcome::Completed(com_err(&D3D12XError::UnknownHandle { handle }));
         };
         if let Some(outcome) = handle_object_slot(
-            inner,
+            services,
             &mut cmd.meta,
             &ObjectSlotTarget {
                 iface: ComInterfaceId::D3D12GraphicsCommandList,
@@ -131,70 +129,89 @@ pub fn invoke_command_list(
     }
 
     let outcome = match slot {
-        8 => cmd_get_type(inner, handle),
-        9 => cmd_close(inner, handle),
-        10 | 139 => cmd_reset(inner, handle, args),
-        11 => cmd_clear_state(inner, handle, args),
-        12 => cmd_record_draw_touch(inner, handle, DrawTouchMode::GraphicsNonIndexed, args),
-        13 => cmd_record_draw_touch(inner, handle, DrawTouchMode::GraphicsIndexed, args),
+        8 => cmd_get_type(tables, handle),
+        9 => cmd_close(tables, handle),
+        10 | 139 => cmd_reset(tables, handle, args),
+        11 => cmd_clear_state(tables, handle, args),
+        12 => cmd_record_draw_touch(
+            services,
+            tables,
+            handle,
+            DrawTouchMode::GraphicsNonIndexed,
+            args,
+        ),
+        13 => cmd_record_draw_touch(
+            services,
+            tables,
+            handle,
+            DrawTouchMode::GraphicsIndexed,
+            args,
+        ),
         14 => cmd_record_draw_touch(
-            inner,
+            services,
+            tables,
             handle,
             DrawTouchMode::Compute {
                 use_thread_dimensions: false,
             },
             args,
         ),
-        15 => cmd_copy_buffer_region(inner, handle, args),
-        16 | 85 => cmd_copy_texture_region(inner, handle, args),
-        17 | 86 => cmd_copy_resource(inner, handle, args),
-        19 => cmd_resolve_subresource(inner, handle, args),
-        20 => cmd_ia_set_primitive_topology(inner, handle, args),
-        21 => cmd_rs_set_viewports(inner, handle, args),
-        22 => cmd_rs_set_scissor_rects(inner, handle, args),
-        23 => cmd_om_set_blend_factor(inner, handle, args),
-        24 => cmd_om_set_stencil_ref(inner, handle, args),
-        25 => cmd_set_pipeline_state(inner, handle, args),
-        26 => cmd_resource_barrier(inner, handle, args),
-        27 => cmd_execute_bundle(inner, handle, args),
-        32 => cmd_set_descriptor_heaps(inner, handle, args),
-        33 => cmd_set_root_signature(inner, handle, args, false),
-        34 => cmd_set_root_signature(inner, handle, args, true),
-        35 => cmd_set_root_descriptor_table(inner, handle, args, false),
-        36 => cmd_set_root_descriptor_table(inner, handle, args, true),
-        37 => cmd_set_root_32bit_constant(inner, handle, args, false),
-        38 => cmd_set_root_32bit_constant(inner, handle, args, true),
-        39 => cmd_set_root_32bit_constants(inner, handle, args, false),
-        40 => cmd_set_root_32bit_constants(inner, handle, args, true),
-        41..=46 => cmd_bind_root_view_va(inner, handle, slot, args),
-        47 => cmd_ia_set_index_buffer(inner, handle, args),
-        48 => cmd_ia_set_vertex_buffers(inner, handle, args),
-        50 => cmd_om_set_render_targets(inner, handle, args),
-        51 => cmd_clear_depth_stencil_view(inner, handle, args),
-        52 => cmd_clear_render_target_view(inner, handle, args),
-        53 => clear_uav::cmd_clear_unordered_access_view_uint(inner, handle, args),
-        54 => clear_uav::cmd_clear_unordered_access_view_float(inner, handle, args),
-        61 => cmd_execute_indirect(inner, handle, args),
-        66 | 70 => cmd_om_set_depth_bounds(inner, handle, args),
-        71 => cmd_write_value_32(inner, handle, args),
-        72 => cmd_write_value_64(inner, handle, args),
-        73 | 74 | 129 | 131 | 132 | 146 => cmd_pipeline_flush_barrier(inner, handle),
-        80 => cmd_dispatch_x(inner, handle, args),
-        83 => cmd_record_draw_touch(inner, handle, DrawTouchMode::Mesh, args),
+        15 => cmd_copy_buffer_region(services, tables, handle, args),
+        16 | 85 => cmd_copy_texture_region(services, tables, handle, args),
+        17 | 86 => cmd_copy_resource(tables, handle, args),
+        19 => cmd_resolve_subresource(tables, handle, args),
+        20 => cmd_ia_set_primitive_topology(tables, handle, args),
+        21 => cmd_rs_set_viewports(tables, handle, args),
+        22 => cmd_rs_set_scissor_rects(tables, handle, args),
+        23 => cmd_om_set_blend_factor(tables, handle, args),
+        24 => cmd_om_set_stencil_ref(tables, handle, args),
+        25 => cmd_set_pipeline_state(tables, handle, args),
+        26 => cmd_resource_barrier(tables, handle, args),
+        27 => cmd_execute_bundle(tables, handle, args),
+        32 => cmd_set_descriptor_heaps(tables, handle, args),
+        33 => cmd_set_root_signature(tables, handle, args, false),
+        34 => cmd_set_root_signature(tables, handle, args, true),
+        35 => cmd_set_root_descriptor_table(tables, handle, args, false),
+        36 => cmd_set_root_descriptor_table(tables, handle, args, true),
+        37 => cmd_set_root_32bit_constant(tables, handle, args, false),
+        38 => cmd_set_root_32bit_constant(tables, handle, args, true),
+        39 => cmd_set_root_32bit_constants(tables, handle, args, false),
+        40 => cmd_set_root_32bit_constants(tables, handle, args, true),
+        41..=46 => cmd_bind_root_view_va(tables, handle, slot, args),
+        47 => cmd_ia_set_index_buffer(tables, handle, args),
+        48 => cmd_ia_set_vertex_buffers(tables, handle, args),
+        50 => cmd_om_set_render_targets(tables, handle, args),
+        51 => cmd_clear_depth_stencil_view(services, tables, handle, args),
+        52 => cmd_clear_render_target_view(services, tables, handle, args),
+        53 => clear_uav::cmd_clear_unordered_access_view_uint(services, tables, handle, args),
+        54 => clear_uav::cmd_clear_unordered_access_view_float(services, tables, handle, args),
+        61 => cmd_execute_indirect(services, tables, handle, args),
+        66 | 70 => cmd_om_set_depth_bounds(tables, handle, args),
+        71 => cmd_write_value_32(tables, handle, args),
+        72 => cmd_write_value_64(tables, handle, args),
+        73 | 74 | 129 | 131 | 132 | 146 => cmd_pipeline_flush_barrier(tables, handle),
+        80 => cmd_dispatch_x(services, tables, handle, args),
+        83 => cmd_record_draw_touch(services, tables, handle, DrawTouchMode::Mesh, args),
         101 => com_ok(HRESULT_S_OK),
         18 | 28..=31 | 49 | 55..=60 | 62..=65 | 67..=69 | 75..=79 | 81..=82 | 126 | 142 => {
             com_ok(HRESULT_S_OK)
         }
-        _ => log_trap_slot(inner, "ID3D12GraphicsCommandList", slot, args),
+        _ => log_trap_slot(services, "ID3D12GraphicsCommandList", slot, args),
     };
     ComInvokeOutcome::Completed(outcome)
 }
 
-fn cmd_dispatch_x(inner: &D3D12XInner, handle: u64, args: &[u64]) -> ComCallOutcome {
+fn cmd_dispatch_x(
+    services: &D3D12XServices,
+    tables: &mut ObjectTables,
+    handle: u64,
+    args: &[u64],
+) -> ComCallOutcome {
     let use_thread_dimensions =
         (arg_u32_at(args, 3).unwrap_or(0) & D3D12X_DISPATCH_FLAG_USE_THREAD_DIMENSIONS) != 0;
     cmd_record_draw_touch(
-        inner,
+        services,
+        tables,
         handle,
         DrawTouchMode::Compute {
             use_thread_dimensions,
@@ -203,22 +220,14 @@ fn cmd_dispatch_x(inner: &D3D12XInner, handle: u64, args: &[u64]) -> ComCallOutc
     )
 }
 
-fn cmd_get_type(inner: &D3D12XInner, handle: u64) -> ComCallOutcome {
-    let tables = match inner.lock_tables() {
-        Ok(guard) => guard,
-        Err(err) => return com_err(&err),
-    };
+fn cmd_get_type(tables: &ObjectTables, handle: u64) -> ComCallOutcome {
     let Some(cmd) = tables.command_lists.get(&handle) else {
         return com_err(&D3D12XError::UnknownHandle { handle });
     };
     com_ok(u64::from(cmd.list_type))
 }
 
-fn cmd_close(inner: &D3D12XInner, handle: u64) -> ComCallOutcome {
-    let mut tables = match inner.lock_tables() {
-        Ok(guard) => guard,
-        Err(err) => return com_err(&err),
-    };
+fn cmd_close(tables: &mut ObjectTables, handle: u64) -> ComCallOutcome {
     let Some(cmd) = tables.command_lists.get_mut(&handle) else {
         return com_err(&D3D12XError::UnknownHandle { handle });
     };
@@ -229,7 +238,7 @@ fn cmd_close(inner: &D3D12XInner, handle: u64) -> ComCallOutcome {
     com_ok(HRESULT_S_OK)
 }
 
-fn cmd_reset(inner: &D3D12XInner, handle: u64, args: &[u64]) -> ComCallOutcome {
+fn cmd_reset(tables: &mut ObjectTables, handle: u64, args: &[u64]) -> ComCallOutcome {
     let Some(&alloc_ptr) = args.first() else {
         return com_ok(HRESULT_E_INVALIDARG);
     };
@@ -244,10 +253,6 @@ fn cmd_reset(inner: &D3D12XInner, handle: u64, args: &[u64]) -> ComCallOutcome {
     let pso_handle =
         unsafe { read_com_proxy_handle(pso_ptr, ComInterfaceId::D3D12PipelineState) }.ok();
 
-    let mut tables = match inner.lock_tables() {
-        Ok(guard) => guard,
-        Err(err) => return com_err(&err),
-    };
     let Some(alloc_type) = tables
         .command_allocators
         .get(&alloc_handle)
@@ -274,15 +279,11 @@ fn cmd_reset(inner: &D3D12XInner, handle: u64, args: &[u64]) -> ComCallOutcome {
     com_ok(HRESULT_S_OK)
 }
 
-fn cmd_clear_state(inner: &D3D12XInner, handle: u64, args: &[u64]) -> ComCallOutcome {
+fn cmd_clear_state(tables: &mut ObjectTables, handle: u64, args: &[u64]) -> ComCallOutcome {
     let pso_ptr = args.first().copied().unwrap_or(0);
     // SAFETY: Caller passed optional `pPipelineState` as an `ID3D12PipelineState *` COM proxy.
     let pso_handle =
         unsafe { read_com_proxy_handle(pso_ptr, ComInterfaceId::D3D12PipelineState) }.ok();
-    let mut tables = match inner.lock_tables() {
-        Ok(guard) => guard,
-        Err(err) => return com_err(&err),
-    };
     let bound_pso = pso_handle.and_then(|h| tables.pso_descriptor(h));
     let cmd = match require_open_cmd(tables.command_lists.get_mut(&handle), handle) {
         Ok(c) => c,
@@ -292,7 +293,12 @@ fn cmd_clear_state(inner: &D3D12XInner, handle: u64, args: &[u64]) -> ComCallOut
     com_ok(HRESULT_S_OK)
 }
 
-fn cmd_copy_buffer_region(inner: &D3D12XInner, handle: u64, args: &[u64]) -> ComCallOutcome {
+fn cmd_copy_buffer_region(
+    services: &D3D12XServices,
+    tables: &mut ObjectTables,
+    handle: u64,
+    args: &[u64],
+) -> ComCallOutcome {
     let [dst_ptr, dst_offset, src_ptr, src_offset, num_bytes, ..] = *args else {
         return com_ok(HRESULT_E_INVALIDARG);
     };
@@ -310,10 +316,6 @@ fn cmd_copy_buffer_region(inner: &D3D12XInner, handle: u64, args: &[u64]) -> Com
         return com_ok(HRESULT_E_INVALIDARG);
     };
 
-    let mut tables = match inner.lock_tables() {
-        Ok(guard) => guard,
-        Err(err) => return com_err(&err),
-    };
     let cmd = match require_open_cmd(tables.command_lists.get_mut(&handle), handle) {
         Ok(c) => c,
         Err(outcome) => return outcome,
@@ -325,9 +327,8 @@ fn cmd_copy_buffer_region(inner: &D3D12XInner, handle: u64, args: &[u64]) -> Com
         src_offset,
         num_bytes,
     });
-    drop(tables);
-    inner.record_dx_metric(DxMetricKind::CopyBuffer, 1);
-    inner.record_dx_trace(
+    services.record_dx_metric(DxMetricKind::CopyBuffer, 1);
+    services.record_dx_trace(
         "CopyBufferRegion",
         handle,
         dst_resource,
@@ -337,7 +338,7 @@ fn cmd_copy_buffer_region(inner: &D3D12XInner, handle: u64, args: &[u64]) -> Com
     com_ok(HRESULT_S_OK)
 }
 
-fn cmd_copy_resource(inner: &D3D12XInner, handle: u64, args: &[u64]) -> ComCallOutcome {
+fn cmd_copy_resource(tables: &mut ObjectTables, handle: u64, args: &[u64]) -> ComCallOutcome {
     let [dst_ptr, src_ptr, ..] = *args else {
         return com_ok(HRESULT_E_INVALIDARG);
     };
@@ -353,10 +354,6 @@ fn cmd_copy_resource(inner: &D3D12XInner, handle: u64, args: &[u64]) -> ComCallO
     else {
         return com_ok(HRESULT_E_INVALIDARG);
     };
-    let mut tables = match inner.lock_tables() {
-        Ok(guard) => guard,
-        Err(err) => return com_err(&err),
-    };
     let cmd = match require_open_cmd(tables.command_lists.get_mut(&handle), handle) {
         Ok(c) => c,
         Err(outcome) => return outcome,
@@ -368,7 +365,7 @@ fn cmd_copy_resource(inner: &D3D12XInner, handle: u64, args: &[u64]) -> ComCallO
     com_ok(HRESULT_S_OK)
 }
 
-fn cmd_resource_barrier(inner: &D3D12XInner, handle: u64, args: &[u64]) -> ComCallOutcome {
+fn cmd_resource_barrier(tables: &mut ObjectTables, handle: u64, args: &[u64]) -> ComCallOutcome {
     let Some(count) = arg_u32_at(args, 0) else {
         return com_ok(HRESULT_E_INVALIDARG);
     };
@@ -418,10 +415,6 @@ fn cmd_resource_barrier(inner: &D3D12XInner, handle: u64, args: &[u64]) -> ComCa
         });
     }
 
-    let mut tables = match inner.lock_tables() {
-        Ok(guard) => guard,
-        Err(err) => return com_err(&err),
-    };
     let cmd = match require_open_cmd(tables.command_lists.get_mut(&handle), handle) {
         Ok(c) => c,
         Err(outcome) => return outcome,
@@ -430,11 +423,7 @@ fn cmd_resource_barrier(inner: &D3D12XInner, handle: u64, args: &[u64]) -> ComCa
     com_ok(HRESULT_S_OK)
 }
 
-fn cmd_pipeline_flush_barrier(inner: &D3D12XInner, handle: u64) -> ComCallOutcome {
-    let mut tables = match inner.lock_tables() {
-        Ok(guard) => guard,
-        Err(err) => return com_err(&err),
-    };
+fn cmd_pipeline_flush_barrier(tables: &mut ObjectTables, handle: u64) -> ComCallOutcome {
     let cmd = match require_open_cmd(tables.command_lists.get_mut(&handle), handle) {
         Ok(c) => c,
         Err(outcome) => return outcome,
@@ -447,15 +436,11 @@ fn cmd_pipeline_flush_barrier(inner: &D3D12XInner, handle: u64) -> ComCallOutcom
 }
 
 fn cmd_record_write_value(
-    inner: &D3D12XInner,
+    tables: &mut ObjectTables,
     handle: u64,
     address: u64,
     kind: RecordedWriteValue,
 ) -> ComCallOutcome {
-    let mut tables = match inner.lock_tables() {
-        Ok(guard) => guard,
-        Err(err) => return com_err(&err),
-    };
     let cmd = match require_open_cmd(tables.command_lists.get_mut(&handle), handle) {
         Ok(c) => c,
         Err(outcome) => return outcome,
@@ -467,7 +452,7 @@ fn cmd_record_write_value(
     com_ok(HRESULT_S_OK)
 }
 
-fn cmd_write_value_32(inner: &D3D12XInner, handle: u64, args: &[u64]) -> ComCallOutcome {
+fn cmd_write_value_32(tables: &mut ObjectTables, handle: u64, args: &[u64]) -> ComCallOutcome {
     let [address, value_raw, ..] = *args else {
         return com_ok(HRESULT_E_INVALIDARG);
     };
@@ -475,10 +460,10 @@ fn cmd_write_value_32(inner: &D3D12XInner, handle: u64, args: &[u64]) -> ComCall
         return com_ok(HRESULT_E_INVALIDARG);
     }
     let value = arg_u32(value_raw);
-    cmd_record_write_value(inner, handle, address, RecordedWriteValue::Value32(value))
+    cmd_record_write_value(tables, handle, address, RecordedWriteValue::Value32(value))
 }
 
-fn cmd_write_value_64(inner: &D3D12XInner, handle: u64, args: &[u64]) -> ComCallOutcome {
+fn cmd_write_value_64(tables: &mut ObjectTables, handle: u64, args: &[u64]) -> ComCallOutcome {
     let [address, value, _, flags_raw, ..] = *args else {
         return com_ok(HRESULT_E_INVALIDARG);
     };
@@ -492,5 +477,5 @@ fn cmd_write_value_64(inner: &D3D12XInner, handle: u64, args: &[u64]) -> ComCall
         D3D12X_WRITE_VALUE_FLAG_SYSTEM_TIMESTAMP => RecordedWriteValue::SystemTimestamp,
         _ => return com_ok(HRESULT_E_INVALIDARG),
     };
-    cmd_record_write_value(inner, handle, address, kind)
+    cmd_record_write_value(tables, handle, address, kind)
 }

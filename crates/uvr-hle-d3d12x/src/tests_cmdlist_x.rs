@@ -4,7 +4,7 @@
 mod vsharp_oob_tests;
 
 use std::num::NonZeroU64;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use uvr_bridge_abi::{ComInterfaceId, clear_com_vtables};
 use uvr_gfx_core::{
@@ -28,7 +28,7 @@ use crate::abi::{
 };
 use crate::guids::IID_ID3D12DEVICE;
 use crate::pso_abi::D3D12ComputePipelineStateDescRaw;
-use crate::tests::mock_gfx::{MockGpuState, MockGraphicsBackend, MockPresentSurfaceProvider};
+use crate::tests::mock_gfx::{MockGpuHandle, MockGraphicsBackend, MockPresentSurfaceProvider};
 use crate::tests::pso_tests::{bytecode_ref, make_dummy_dxbc};
 use crate::tests::render_present_tests::{committed_resource, ok_slot, tex2d_desc};
 use crate::tests::{create_com_obj, create_device_with_iid, make_proxy, ptr_u64};
@@ -124,7 +124,7 @@ impl PipelineResolverFactory for ComputeWorkgroupResolverFactory {
 
 struct ComputeHarness {
     module: D3D12XModule,
-    mock: Arc<Mutex<MockGpuState>>,
+    mock: MockGpuHandle,
     dev: CreatedComObject,
     pso: CreatedComObject,
     queue: CreatedComObject,
@@ -135,10 +135,10 @@ struct ComputeHarness {
 impl ComputeHarness {
     fn new(local_size: Option<[u32; 3]>) -> Self {
         clear_com_vtables();
-        let mock = Arc::new(Mutex::new(MockGpuState::new()));
+        let mock = MockGpuHandle::new();
         let module = D3D12XModule::new();
         module.attach_graphics_backend(Arc::new(MockGraphicsBackend {
-            state: Arc::clone(&mock),
+            state: mock.clone(),
         }));
         module.attach_present_surface_provider(Arc::new(MockPresentSurfaceProvider));
         module.attach_pipeline_resolver_factory(Arc::new(ComputeWorkgroupResolverFactory(
@@ -196,10 +196,7 @@ impl ComputeHarness {
         let cmd_p = make_proxy(ComInterfaceId::D3D12GraphicsCommandList, self.cmd.handle);
         let lists = [ptr_u64(&raw const cmd_p)];
         ok_slot(&self.module, self.queue, 10, &[1, ptr_u64(lists.as_ptr())]);
-        let Ok(guard) = self.mock.lock() else {
-            panic!("mock lock poisoned");
-        };
-        guard.submitted_ops.clone()
+        self.mock.snapshot().submitted_ops
     }
 
     fn release_all(self) {

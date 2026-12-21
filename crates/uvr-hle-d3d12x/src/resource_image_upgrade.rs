@@ -357,7 +357,12 @@ pub(crate) fn execute_image_upgrade(
     resource_handle: u64,
     plan: &ImageUpgradePlan,
 ) -> Result<MaterializeStep, D3D12XError> {
-    let outcome = create_backing_gpu_image(inner, Some(&plan.gpu_device), &plan.desc, plan.hints);
+    let outcome = create_backing_gpu_image(
+        &inner.services,
+        Some(&plan.gpu_device),
+        &plan.desc,
+        plan.hints,
+    );
     let copy_ticket = if plan.copy_old_contents
         && let BackingCreateOutcome::Created((new_img, _)) = outcome
     {
@@ -371,18 +376,15 @@ pub(crate) fn execute_image_upgrade(
     } else {
         None
     };
-    let commit_outcome = match inner.lock_tables() {
-        Ok(mut tables) => commit_image_upgrade(
-            &mut tables,
-            ImageUpgradeCommit {
-                resource_handle,
-                device_handle: plan.device_handle,
-                old_image: plan.old_image,
-                required_usage: plan.required_usage,
-                copied_gpu_contents: copy_ticket.is_some(),
-            },
-            outcome,
-        ),
+    let commit = ImageUpgradeCommit {
+        resource_handle,
+        device_handle: plan.device_handle,
+        old_image: plan.old_image,
+        required_usage: plan.required_usage,
+        copied_gpu_contents: copy_ticket.is_some(),
+    };
+    let commit_outcome = match inner.tables.commit_image_upgrade(commit, outcome) {
+        Ok(commit_outcome) => commit_outcome,
         Err(err) => {
             if let BackingCreateOutcome::Created((img, _)) = outcome {
                 destroy_backing_gpu(Some(&plan.gpu_device), None, Some(img));

@@ -22,13 +22,12 @@ use crate::pso_resolve::{
 };
 use crate::queue_com::notify_graphics_frame_boundary;
 use crate::queue_flush::commit_uma_buffer_digests;
-use crate::queue_submit_prepare::{
-    ExecutionContext, PreparedExecution, prepare_execution_submission,
-};
+use crate::queue_submit_prepare::{PreparedExecution, prepare_execution_submission};
 use crate::queue_write_value::{
     PendingValueWrite, apply_value_writes, collect_recorded_value_writes,
 };
-use crate::state::D3D12XInner;
+use crate::state::{D3D12XInner, ObjectTables};
+use crate::tables_msg::{CollectedCommandLists, SubmitCommitInput};
 use crate::uma_image_sync::{commit_gpu_written_images, commit_uma_image_digests};
 use crate::uma_staging_pool::{
     UmaStagingReservationGuard, destroy_uma_staging_buffer, mark_uma_staging_in_flight,
@@ -63,47 +62,65 @@ fn read_command_list_handles(num_lists: u32, lists_ptr: u64) -> Result<Vec<u64>,
     Ok(list_handles)
 }
 
+pub(crate) fn commit_submitted_state_on_tables(
+    tables: &mut ObjectTables,
+    input: &SubmitCommitInput,
+) {
+    if let Some(queue) = tables.command_queues.get_mut(&input.queue_handle) {
+        queue.last_ticket = Some(input.ticket);
+        queue.pending_waits.retain(|pending| {
+            !input
+                .consumed_waits
+                .iter()
+                .any(|consumed| consumed.role == pending.role && consumed.point >= pending.point)
+        });
+    }
+    if let Some(staging_buf) = input.active_staging {
+        mark_uma_staging_in_flight(tables, input.dev_handle, staging_buf, input.ticket);
+    }
+    if !input.digest_commits.is_empty() {
+        commit_uma_image_digests(tables, input.dev_handle, &input.digest_commits);
+    }
+    if !input.buffer_digest_commits.is_empty() {
+        commit_uma_buffer_digests(tables, input.dev_handle, &input.buffer_digest_commits);
+    }
+    if !input.gpu_written_images.is_empty() {
+        commit_gpu_written_images(tables, input.dev_handle, &input.gpu_written_images);
+    }
+    if let Some(reservation) = &input.global_va_table_reservation
+        && let Some(dev) = tables.devices.get_mut(&input.dev_handle)
+    {
+        dev.global_va_table
+            .commit_reservation(reservation, input.ticket);
+    }
+    if let Some(reservation) = &input.buffer_stride_table_reservation
+        && let Some(dev) = tables.devices.get_mut(&input.dev_handle)
+    {
+        dev.buffer_stride_table
+            .commit_reservation(reservation, input.ticket);
+    }
+}
+
 fn commit_submitted_state(
     inner: &D3D12XInner,
     queue_handle: u64,
     dev_handle: u64,
     ticket: SubmissionTicket,
-    consumed_waits: &[SubmissionTicket],
-    prepared: &PreparedExecution,
+    consumed_waits: Vec<SubmissionTicket>,
+    prepared: &mut PreparedExecution,
 ) -> Result<(), D3D12XError> {
-    let mut tables = inner.lock_tables()?;
-    if let Some(queue) = tables.command_queues.get_mut(&queue_handle) {
-        queue.last_ticket = Some(ticket);
-        queue.pending_waits.retain(|pending| {
-            !consumed_waits
-                .iter()
-                .any(|consumed| consumed.role == pending.role && consumed.point >= pending.point)
-        });
-    }
-    if let Some(staging_buf) = prepared.active_staging {
-        mark_uma_staging_in_flight(&mut tables, dev_handle, staging_buf, ticket);
-    }
-    if !prepared.digest_commits.is_empty() {
-        commit_uma_image_digests(&mut tables, dev_handle, &prepared.digest_commits);
-    }
-    if !prepared.buffer_digest_commits.is_empty() {
-        commit_uma_buffer_digests(&mut tables, dev_handle, &prepared.buffer_digest_commits);
-    }
-    if !prepared.gpu_written_images.is_empty() {
-        commit_gpu_written_images(&mut tables, dev_handle, &prepared.gpu_written_images);
-    }
-    if let Some(reservation) = &prepared.global_va_table_reservation
-        && let Some(dev) = tables.devices.get_mut(&dev_handle)
-    {
-        dev.global_va_table.commit_reservation(reservation, ticket);
-    }
-    if let Some(reservation) = &prepared.buffer_stride_table_reservation
-        && let Some(dev) = tables.devices.get_mut(&dev_handle)
-    {
-        dev.buffer_stride_table
-            .commit_reservation(reservation, ticket);
-    }
-    Ok(())
+    inner.tables.commit_submitted_state(SubmitCommitInput {
+        queue_handle,
+        dev_handle,
+        ticket,
+        consumed_waits,
+        active_staging: prepared.active_staging,
+        digest_commits: std::mem::take(&mut prepared.digest_commits),
+        buffer_digest_commits: std::mem::take(&mut prepared.buffer_digest_commits),
+        gpu_written_images: std::mem::take(&mut prepared.gpu_written_images),
+        global_va_table_reservation: prepared.global_va_table_reservation.take(),
+        buffer_stride_table_reservation: prepared.buffer_stride_table_reservation.take(),
+    })
 }
 
 struct SubmittedGpuWork {
@@ -170,8 +187,8 @@ fn execute_prepared_submission(
             queue_handle,
             dev_handle,
             ticket,
-            &sub.waits,
-            &prepared,
+            sub.waits,
+            &mut prepared,
         )?;
         staging_guard.disarm();
         va_table_guard.disarm();
@@ -189,17 +206,11 @@ fn dispatch_recorded_value_writes(
     submitted: Option<SubmittedGpuWork>,
     value_writes: Vec<PendingValueWrite>,
 ) -> Result<(), D3D12XError> {
-    let queue_write_seq = {
-        let tables = inner.lock_tables()?;
-        tables
-            .command_queues
-            .get(&queue_handle)
-            .map_or(0, |q| q.last_write_seq)
-    };
+    let queue_write_seq = inner.tables.get_queue_write_seq(queue_handle)?;
     let enqueued_seq = if let Some(work) = submitted {
         match work.gpu_dev.is_ticket_completed(work.ticket) {
             Ok(true) if !inner.has_pending_write_values(queue_write_seq) => {
-                apply_value_writes(&value_writes);
+                apply_value_writes(inner, &value_writes);
                 None
             }
             Ok(true | false) => {
@@ -210,16 +221,53 @@ fn dispatch_recorded_value_writes(
     } else if inner.has_pending_write_values(queue_write_seq) {
         inner.enqueue_gpu_value_writes(None, Vec::new(), value_writes)
     } else {
-        apply_value_writes(&value_writes);
+        apply_value_writes(inner, &value_writes);
         None
     };
     if let Some(seq) = enqueued_seq {
-        let mut tables = inner.lock_tables()?;
-        if let Some(queue) = tables.command_queues.get_mut(&queue_handle) {
-            queue.last_write_seq = queue.last_write_seq.max(seq);
-        }
+        inner.tables.update_queue_write_seq(queue_handle, seq)?;
     }
     Ok(())
+}
+
+pub(crate) fn collect_execute_command_lists_on_tables(
+    tables: &ObjectTables,
+    handle: u64,
+    list_handles: &[u64],
+) -> Result<CollectedCommandLists, D3D12XError> {
+    let Some((dev_handle, queue_type)) = tables
+        .command_queues
+        .get(&handle)
+        .map(|q| (q.device_handle, q.desc.queue_type))
+    else {
+        return Err(D3D12XError::UnknownHandle { handle });
+    };
+
+    let mut recorded_ops = Vec::new();
+    let mut per_list_touches = Vec::with_capacity(list_handles.len());
+    for &cmd_handle in list_handles {
+        let Some(cmd) = tables.command_lists.get(&cmd_handle) else {
+            return Err(D3D12XError::UnknownHandle { handle: cmd_handle });
+        };
+        if !cmd.closed {
+            return Err(D3D12XError::InvalidArgument);
+        }
+        recorded_ops.extend_from_slice(&cmd.recorded_ops);
+        per_list_touches.push(cmd.recorded_touches.clone());
+    }
+
+    let role = queue_role_for(queue_type);
+    let pipeline_resolution = tables.pipeline_resolver_for(dev_handle).map(|resolver| {
+        let jobs = collect_submitted_pipeline_jobs(tables, dev_handle, &per_list_touches);
+        (resolver, jobs)
+    });
+    Ok(CollectedCommandLists {
+        dev_handle,
+        role,
+        recorded_ops: Arc::from(recorded_ops),
+        submitted_touches: per_list_touches,
+        pipeline_resolution,
+    })
 }
 
 pub(crate) fn queue_execute_command_lists(
@@ -239,52 +287,29 @@ pub(crate) fn queue_execute_command_lists(
         Err(err) => return com_err(&err),
     };
 
-    let (dev_handle, role, recorded_ops, submitted_touches, pipeline_resolution) = {
-        let tables = match inner.lock_tables() {
-            Ok(guard) => guard,
-            Err(err) => return com_err(&err),
-        };
-        let Some((dev_handle, queue_type)) = tables
-            .command_queues
-            .get(&handle)
-            .map(|q| (q.device_handle, q.desc.queue_type))
-        else {
-            return com_err(&D3D12XError::UnknownHandle { handle });
-        };
-
-        let mut recorded_ops = Vec::new();
-        let mut per_list_touches = Vec::with_capacity(list_handles.len());
-        for &cmd_handle in &list_handles {
-            let Some(cmd) = tables.command_lists.get(&cmd_handle) else {
-                return com_err(&D3D12XError::UnknownHandle { handle: cmd_handle });
-            };
-            if !cmd.closed {
-                return com_err(&D3D12XError::InvalidArgument);
-            }
-            recorded_ops.extend_from_slice(&cmd.recorded_ops);
-            per_list_touches.push(cmd.recorded_touches.clone());
-        }
-
-        let role = queue_role_for(queue_type);
-        let resolution = tables.pipeline_resolver_for(dev_handle).map(|resolver| {
-            let jobs = collect_submitted_pipeline_jobs(&tables, dev_handle, &per_list_touches);
-            (resolver, jobs)
-        });
-        (dev_handle, role, recorded_ops, per_list_touches, resolution)
+    let collected = match inner
+        .tables
+        .collect_execute_command_lists(handle, list_handles)
+    {
+        Ok(collected) => collected,
+        Err(err) => return com_err(&err),
     };
+    let dev_handle = collected.dev_handle;
+    let role = collected.role;
+    let recorded_ops = collected.recorded_ops;
 
-    if let Some((ref resolver, ref jobs)) = pipeline_resolution {
+    if let Some((ref resolver, ref jobs)) = collected.pipeline_resolution {
         resolve_submitted_pipelines(inner, dev_handle, resolver.as_ref(), jobs);
     }
 
-    let exec_ctx = ExecutionContext {
-        queue_handle: handle,
+    let prepared = match prepare_execution_submission(
+        inner,
+        handle,
         dev_handle,
         role,
-        recorded_ops: &recorded_ops,
+        Arc::clone(&recorded_ops),
         live_guest_mem,
-    };
-    let prepared = match prepare_execution_submission(inner, &exec_ctx) {
+    ) {
         Ok(prepared) => prepared,
         Err(err) => return com_err(&err),
     };
@@ -300,10 +325,10 @@ pub(crate) fn queue_execute_command_lists(
         return com_err(&err);
     }
 
-    if let Err(err) = record_and_dispatch_touches(inner, &submitted_touches) {
+    if let Err(err) = record_and_dispatch_touches(inner, collected.submitted_touches) {
         return com_err(&err);
     }
-    if let Some((resolver, _)) = pipeline_resolution
+    if let Some((resolver, _)) = collected.pipeline_resolution
         && role == QueueRole::Graphics
     {
         notify_graphics_frame_boundary(inner, dev_handle, resolver.as_ref(), submitted_ticket);
@@ -328,9 +353,9 @@ mod tests {
 
     use crate::abi::D3D12CommandQueueDesc;
     use crate::fence_cascade::dedup_tickets_by_role;
-    use crate::queue_submit::commit_submitted_state;
-    use crate::queue_submit_prepare::PreparedExecution;
-    use crate::state::{CommandQueueState, D3D12XInner, ObjectMeta, insert_unique};
+    use crate::queue_submit::commit_submitted_state_on_tables;
+    use crate::state::{CommandQueueState, ObjectMeta, ObjectTables, insert_unique};
+    use crate::tables_msg::SubmitCommitInput;
 
     fn make_ticket(role: QueueRole, point: u64) -> SubmissionTicket {
         let Some(nz) = NonZeroU64::new(point) else {
@@ -344,68 +369,53 @@ mod tests {
 
     #[test]
     fn commit_submitted_state_preserves_newer_same_role_and_added_role_pending_waits() {
-        let inner = D3D12XInner::new();
+        let mut tables = ObjectTables::new();
         let dev_handle = 1;
         let queue_handle = 2;
         let initial_waits = vec![
             make_ticket(QueueRole::Graphics, 5),
             make_ticket(QueueRole::Transfer, 2),
         ];
-        {
-            let Ok(mut tables) = inner.lock_tables() else {
-                panic!("tables lock poisoned");
-            };
-            let res = insert_unique(
-                &mut tables.command_queues,
-                queue_handle,
-                CommandQueueState {
-                    meta: ObjectMeta::default(),
-                    device_handle: dev_handle,
-                    desc: D3D12CommandQueueDesc::default(),
-                    last_ticket: None,
-                    pending_waits: initial_waits.clone(),
-                    pending_fence_waits: Vec::new(),
-                    last_write_seq: 0,
-                },
-            );
-            assert!(res.is_ok());
+        let res = insert_unique(
+            &mut tables.command_queues,
+            queue_handle,
+            CommandQueueState {
+                meta: ObjectMeta::default(),
+                device_handle: dev_handle,
+                desc: D3D12CommandQueueDesc::default(),
+                last_ticket: None,
+                pending_waits: initial_waits.clone(),
+                pending_fence_waits: Vec::new(),
+                last_write_seq: 0,
+            },
+        );
+        assert!(res.is_ok());
 
-            if let Some(queue) = tables.command_queues.get_mut(&queue_handle) {
-                queue.pending_waits =
-                    dedup_tickets_by_role(queue.pending_waits.iter().copied().chain([
-                        make_ticket(QueueRole::Graphics, 8),
-                        make_ticket(QueueRole::Compute, 3),
-                    ]));
-            }
+        if let Some(queue) = tables.command_queues.get_mut(&queue_handle) {
+            queue.pending_waits =
+                dedup_tickets_by_role(queue.pending_waits.iter().copied().chain([
+                    make_ticket(QueueRole::Graphics, 8),
+                    make_ticket(QueueRole::Compute, 3),
+                ]));
         }
 
         let submitted_ticket = make_ticket(QueueRole::Graphics, 9);
-        let prepared = PreparedExecution {
-            active_staging: None,
-            obsolete_staging: None,
-            flushes: Vec::new(),
-            digest_commits: Vec::new(),
-            buffer_digest_commits: Vec::new(),
-            gpu_written_images: Vec::new(),
-            global_va_table_reservation: None,
-            obsolete_global_va_buffers: None,
-            buffer_stride_table_reservation: None,
-            obsolete_buffer_stride_buffer: None,
-            submission: None,
-        };
-        let commit_res = commit_submitted_state(
-            &inner,
-            queue_handle,
-            dev_handle,
-            submitted_ticket,
-            &initial_waits,
-            &prepared,
+        commit_submitted_state_on_tables(
+            &mut tables,
+            &SubmitCommitInput {
+                queue_handle,
+                dev_handle,
+                ticket: submitted_ticket,
+                consumed_waits: initial_waits,
+                active_staging: None,
+                digest_commits: Vec::new(),
+                buffer_digest_commits: Vec::new(),
+                gpu_written_images: Vec::new(),
+                global_va_table_reservation: None,
+                buffer_stride_table_reservation: None,
+            },
         );
-        assert!(commit_res.is_ok());
 
-        let Ok(tables) = inner.lock_tables() else {
-            panic!("tables lock poisoned");
-        };
         let Some(queue) = tables.command_queues.get(&queue_handle) else {
             panic!("missing queue after commit");
         };

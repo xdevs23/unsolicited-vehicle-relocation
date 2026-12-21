@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MIT
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
+use uvr_actor::ConsistentCell;
 use uvr_bridge_abi::clear_com_vtables;
 use uvr_registry_core::LayerStore;
 use uvr_runtime_core::{
@@ -26,23 +27,20 @@ const DXGI_FORMAT_BC1_UNORM: u32 = 71;
 const DXGI_FORMAT_BC7_UNORM: u32 = 98;
 
 struct RecordingSurfaceCalculator {
-    calls: Mutex<Vec<SurfaceDesc>>,
+    calls: ConsistentCell<Vec<SurfaceDesc>>,
     fail_all: bool,
 }
 
 impl RecordingSurfaceCalculator {
     fn new(fail_all: bool) -> Self {
         Self {
-            calls: Mutex::new(Vec::new()),
+            calls: ConsistentCell::new(Vec::new()),
             fail_all,
         }
     }
 
     fn recorded_calls(&self) -> Vec<SurfaceDesc> {
-        match self.calls.lock() {
-            Ok(guard) => guard.clone(),
-            Err(err) => panic!("recording calculator lock poisoned: {err}"),
-        }
+        (*self.calls.read()).clone()
     }
 }
 
@@ -59,9 +57,11 @@ fn tile_extent_2d(swizzle: SwizzleMode, bpe: u32) -> (u32, u32, u64) {
 
 impl SurfaceLayoutCalculator for RecordingSurfaceCalculator {
     fn compute_layout(&self, desc: &SurfaceDesc) -> Result<SurfaceLayout, RuntimeError> {
-        if let Ok(mut guard) = self.calls.lock() {
-            guard.push(*desc);
-        }
+        self.calls.modify(|current| {
+            let mut next = current.clone();
+            next.push(*desc);
+            (next, ())
+        });
         if self.fail_all {
             return Err(RuntimeError::InvalidSurface {
                 width: desc.width,

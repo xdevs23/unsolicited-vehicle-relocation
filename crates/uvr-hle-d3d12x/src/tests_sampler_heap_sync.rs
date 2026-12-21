@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 
 use std::num::NonZeroU64;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use uvr_bridge_abi::{ComInterfaceId, clear_com_vtables};
 use uvr_gfx_core::{
@@ -23,10 +23,11 @@ use crate::rootsig::{
     DescriptorRangeModel, RootParameterKind, RootParameterModel, RootSignatureModel,
     RootSignatureVersion,
 };
-use crate::tests::mock_gfx::{MockGpuState, MockGraphicsBackend};
+use crate::tests::direct::DirectTables;
+use crate::tests::mock_gfx::{MockGpuHandle, MockGraphicsBackend};
 use crate::tests::pso_tests::{bytecode_ref, make_dummy_dxbc};
 use crate::tests::render_present_tests::ok_slot;
-use crate::tests::{create_com_obj, create_device_with_iid, make_proxy, ptr_u64};
+use crate::tests::{create_device_with_iid, make_proxy, ptr_u64};
 use crate::tests_sampler_heap::sampler_desc_with_address;
 use crate::tests_samplers::{build_draw_fixture, create_live_sampler_heap, ok_live};
 
@@ -119,7 +120,7 @@ impl PipelineResolverFactory for SamplerHeapPipelineResolverFactory {
 }
 
 fn create_root_sig_from_model(
-    module: &D3D12XModule,
+    dt: &mut DirectTables,
     dev: CreatedComObject,
     model: &RootSignatureModel,
 ) -> (u64, Option<CreatedComObject>) {
@@ -127,7 +128,7 @@ fn create_root_sig_from_model(
         panic!("root signature model must serialize");
     };
     let mut out = 0u64;
-    let res = module.invoke_com(
+    let res = dt.invoke_com(
         dev.iface_id,
         dev.handle,
         16,
@@ -180,7 +181,7 @@ fn two_constant_param_root_sig_model() -> RootSignatureModel {
 }
 
 fn assert_pso_root_layout(
-    module: &D3D12XModule,
+    dt: &mut DirectTables,
     dev: CreatedComObject,
     rs_proxy_addr: u64,
 ) -> CreatedComObject {
@@ -192,8 +193,7 @@ fn assert_pso_root_layout(
         ..D3D12GraphicsPipelineStateDescRaw::default()
     };
     let mut out = 0u64;
-    let pso = create_com_obj(
-        module,
+    let pso = dt.create_com_obj(
         dev,
         10,
         &[ptr_u64(&raw const pso_desc), 0, ptr_u64(&raw mut out)],
@@ -210,10 +210,7 @@ fn assert_pso_root_layout(
             num_32bit_values: 4,
         },
     ]);
-    let Ok(tables) = module.inner.lock_tables() else {
-        panic!("tables lock poisoned");
-    };
-    let Some(pso_state) = tables.pipeline_states.get(&pso.handle) else {
+    let Some(pso_state) = dt.tables.pipeline_states.get(&pso.handle) else {
         panic!("missing PSO state");
     };
     assert_eq!(
@@ -223,7 +220,7 @@ fn assert_pso_root_layout(
     pso
 }
 
-fn assert_rejects_oversized_root_constants(module: &D3D12XModule, dev: CreatedComObject) {
+fn assert_rejects_oversized_root_constants(dt: &mut DirectTables, dev: CreatedComObject) {
     let oversized = RootSignatureModel {
         version: RootSignatureVersion::V1_1,
         parameters: vec![RootParameterModel {
@@ -237,44 +234,40 @@ fn assert_rejects_oversized_root_constants(module: &D3D12XModule, dev: CreatedCo
         static_samplers: Vec::new(),
         flags: 0,
     };
-    let (over_hr, over_obj) = create_root_sig_from_model(module, dev, &oversized);
+    let (over_hr, over_obj) = create_root_sig_from_model(dt, dev, &oversized);
     assert_eq!(over_hr, HRESULT_E_INVALIDARG);
     assert!(over_obj.is_none());
 }
 
 #[test]
 fn root_constants_use_per_parameter_offsets_validate_bounds_and_propagate_to_pso() {
-    clear_com_vtables();
-    let mock = Arc::new(Mutex::new(MockGpuState::new()));
-    let module = D3D12XModule::new();
-    module.attach_graphics_backend(Arc::new(MockGraphicsBackend {
-        state: Arc::clone(&mock),
-    }));
-    let dev = create_device_with_iid(&module, IID_ID3D12DEVICE);
+    let backend = MockGraphicsBackend {
+        state: MockGpuHandle::new(),
+    };
+    let mut dt = DirectTables::new();
+    let dev = dt.create_device(Some(&backend), None);
 
     let (hr, maybe_rs) =
-        create_root_sig_from_model(&module, dev, &two_constant_param_root_sig_model());
+        create_root_sig_from_model(&mut dt, dev, &two_constant_param_root_sig_model());
     assert_eq!(hr, HRESULT_S_OK);
     let Some(rs) = maybe_rs else {
         panic!("expected root signature object");
     };
-    assert_rejects_oversized_root_constants(&module, dev);
+    assert_rejects_oversized_root_constants(&mut dt, dev);
 
     let rs_proxy = make_proxy(ComInterfaceId::D3D12RootSignature, rs.handle);
-    let pso = assert_pso_root_layout(&module, dev, ptr_u64(&raw const rs_proxy));
+    let pso = assert_pso_root_layout(&mut dt, dev, ptr_u64(&raw const rs_proxy));
 
     let mut out = 0u64;
     let q_desc = D3D12CommandQueueDesc::default();
-    let queue = create_com_obj(
-        &module,
+    let queue = dt.create_com_obj(
         dev,
         8,
         &[ptr_u64(&raw const q_desc), 0, ptr_u64(&raw mut out)],
     );
-    let alloc = create_com_obj(&module, dev, 9, &[0, 0, ptr_u64(&raw mut out)]);
+    let alloc = dt.create_com_obj(dev, 9, &[0, 0, ptr_u64(&raw mut out)]);
     let alloc_proxy = make_proxy(ComInterfaceId::D3D12CommandAllocator, alloc.handle);
-    let cmd = create_com_obj(
-        &module,
+    let cmd = dt.create_com_obj(
         dev,
         12,
         &[
@@ -287,12 +280,12 @@ fn root_constants_use_per_parameter_offsets_validate_bounds_and_propagate_to_pso
         ],
     );
 
-    ok_slot(&module, cmd, 38, &[0, 0xDEAD_BEEF, 0]);
-    ok_slot(&module, cmd, 34, &[ptr_u64(&raw const rs_proxy)]);
-    ok_slot(&module, cmd, 38, &[0, 0x1111_0000, 0]);
-    ok_slot(&module, cmd, 38, &[0, 0x1111_0001, 1]);
+    dt.ok_slot(cmd, 38, &[0, 0xDEAD_BEEF, 0]);
+    dt.ok_slot(cmd, 34, &[ptr_u64(&raw const rs_proxy)]);
+    dt.ok_slot(cmd, 38, &[0, 0x1111_0000, 0]);
+    dt.ok_slot(cmd, 38, &[0, 0x1111_0001, 1]);
     let p2_vals = [0x2222_0000u32, 0x2222_0001, 0x2222_0002, 0x2222_0003];
-    ok_slot(&module, cmd, 40, &[2, 4, ptr_u64(p2_vals.as_ptr()), 0]);
+    dt.ok_slot(cmd, 40, &[2, 4, ptr_u64(p2_vals.as_ptr()), 0]);
 
     for (slot, args) in [
         (38, vec![1, 0xBAD0_0001, 0]),
@@ -300,59 +293,49 @@ fn root_constants_use_per_parameter_offsets_validate_bounds_and_propagate_to_pso
         (40, vec![2, 2, ptr_u64(p2_vals.as_ptr()), 3]),
     ] {
         assert_eq!(
-            module
-                .invoke_com(cmd.iface_id, cmd.handle, slot, &args)
+            dt.invoke_com(cmd.iface_id, cmd.handle, slot, &args)
                 .return_value,
             HRESULT_E_INVALIDARG
         );
     }
 
-    ok_slot(&module, cmd, 33, &[ptr_u64(&raw const rs_proxy)]);
-    ok_slot(&module, cmd, 37, &[0, 0xAAAA_0001, 1]);
+    dt.ok_slot(cmd, 33, &[ptr_u64(&raw const rs_proxy)]);
+    dt.ok_slot(cmd, 37, &[0, 0xAAAA_0001, 1]);
     let comp_vals = [0xBBBB_0002u32, 0xBBBB_0003];
-    ok_slot(&module, cmd, 39, &[2, 2, ptr_u64(comp_vals.as_ptr()), 1]);
+    dt.ok_slot(cmd, 39, &[2, 2, ptr_u64(comp_vals.as_ptr()), 1]);
 
-    {
-        let Ok(tables) = module.inner.lock_tables() else {
-            panic!("tables lock poisoned");
-        };
-        let Some(cmd_state) = tables.command_lists.get(&cmd.handle) else {
-            panic!("missing cmd state");
-        };
-        assert_eq!(
-            cmd_state.graphics_root_constants,
-            vec![
-                0x1111_0000,
-                0x1111_0001,
-                0x2222_0000,
-                0x2222_0001,
-                0x2222_0002,
-                0x2222_0003,
-            ]
-        );
-        assert_eq!(
-            cmd_state.compute_root_constants,
-            vec![0, 0xAAAA_0001, 0, 0xBBBB_0002, 0xBBBB_0003]
-        );
-    }
+    let Some(cmd_state) = dt.tables.command_lists.get(&cmd.handle) else {
+        panic!("missing cmd state");
+    };
+    assert_eq!(
+        cmd_state.graphics_root_constants,
+        vec![
+            0x1111_0000,
+            0x1111_0001,
+            0x2222_0000,
+            0x2222_0001,
+            0x2222_0002,
+            0x2222_0003,
+        ]
+    );
+    assert_eq!(
+        cmd_state.compute_root_constants,
+        vec![0, 0xAAAA_0001, 0, 0xBBBB_0002, 0xBBBB_0003]
+    );
 
     for obj in [cmd, alloc, queue, pso, rs, dev] {
-        module.release_com(obj.iface_id, obj.handle);
+        dt.release_com(obj.iface_id, obj.handle);
     }
 }
 
-fn assert_first_sampler_heap_sync(
-    mock: &Arc<Mutex<MockGpuState>>,
-) -> uvr_gfx_core::SamplerHeapSetHandle {
-    let Ok(guard) = mock.lock() else {
-        panic!("mock lock poisoned");
-    };
-    assert_eq!(guard.created_sampler_heaps.len(), 1);
-    let (handle, count) = guard.created_sampler_heaps[0];
+fn assert_first_sampler_heap_sync(mock: &MockGpuHandle) -> uvr_gfx_core::SamplerHeapSetHandle {
+    let snap = mock.snapshot();
+    assert_eq!(snap.created_sampler_heaps.len(), 1);
+    let (handle, count) = snap.created_sampler_heaps[0];
     assert_eq!(count, 4);
-    assert_eq!(guard.sampler_heap_updates.len(), 1);
-    assert_eq!(guard.sampler_heap_updates[0].0, handle);
-    let updated: Vec<(u32, SamplerAddressMode)> = guard.sampler_heap_updates[0]
+    assert_eq!(snap.sampler_heap_updates.len(), 1);
+    assert_eq!(snap.sampler_heap_updates[0].0, handle);
+    let updated: Vec<(u32, SamplerAddressMode)> = snap.sampler_heap_updates[0]
         .1
         .iter()
         .map(|u| (u.index, u.sampler.address_u))
@@ -364,7 +347,7 @@ fn assert_first_sampler_heap_sync(
             (3, SamplerAddressMode::ClampToEdge),
         ]
     );
-    let binds: Vec<&BindDescriptorsOp> = guard
+    let binds: Vec<&BindDescriptorsOp> = snap
         .submitted_ops
         .iter()
         .filter_map(|op| match op {
@@ -381,10 +364,10 @@ fn assert_first_sampler_heap_sync(
 #[test]
 fn submit_time_sampler_heap_sync_diffs_updates_skips_legacy_set2_and_destroys_on_release() {
     clear_com_vtables();
-    let mock = Arc::new(Mutex::new(MockGpuState::new()));
+    let mock = MockGpuHandle::new();
     let module = D3D12XModule::new();
     module.attach_graphics_backend(Arc::new(MockGraphicsBackend {
-        state: Arc::clone(&mock),
+        state: mock.clone(),
     }));
     module.attach_pipeline_resolver_factory(Arc::new(SamplerHeapPipelineResolverFactory));
     let dev = create_device_with_iid(&module, IID_ID3D12DEVICE);
@@ -428,13 +411,9 @@ fn submit_time_sampler_heap_sync_diffs_updates_skips_legacy_set2_and_destroys_on
     let heap_set_handle = assert_first_sampler_heap_sync(&mock);
 
     ok_live(&module, draw.queue, 10, &[1, ptr_u64(lists.as_ptr())]);
-    {
-        let Ok(guard) = mock.lock() else {
-            panic!("mock lock poisoned");
-        };
-        assert_eq!(guard.created_sampler_heaps.len(), 1);
-        assert_eq!(guard.sampler_heap_updates.len(), 1);
-    }
+    let snap = mock.snapshot();
+    assert_eq!(snap.created_sampler_heaps.len(), 1);
+    assert_eq!(snap.sampler_heap_updates.len(), 1);
 
     let slot3_mirror = sampler_desc_with_address(2, 0x15);
     ok_live(
@@ -444,29 +423,23 @@ fn submit_time_sampler_heap_sync_diffs_updates_skips_legacy_set2_and_destroys_on
         &[ptr_u64(&raw const slot3_mirror), samp_host + 3 * 16],
     );
     ok_live(&module, draw.queue, 10, &[1, ptr_u64(lists.as_ptr())]);
-    {
-        let Ok(guard) = mock.lock() else {
-            panic!("mock lock poisoned");
-        };
-        assert_eq!(guard.created_sampler_heaps.len(), 1);
-        assert_eq!(guard.sampler_heap_updates.len(), 2);
-        assert_eq!(guard.sampler_heap_updates[1].0, heap_set_handle);
-        let diff: Vec<(u32, SamplerAddressMode)> = guard.sampler_heap_updates[1]
-            .1
-            .iter()
-            .map(|u| (u.index, u.sampler.address_u))
-            .collect();
-        assert_eq!(diff, vec![(3, SamplerAddressMode::MirroredRepeat)]);
-        assert_eq!(guard.destroyed_sampler_heaps, []);
-    }
+    let snap = mock.snapshot();
+    assert_eq!(snap.created_sampler_heaps.len(), 1);
+    assert_eq!(snap.sampler_heap_updates.len(), 2);
+    assert_eq!(snap.sampler_heap_updates[1].0, heap_set_handle);
+    let diff: Vec<(u32, SamplerAddressMode)> = snap.sampler_heap_updates[1]
+        .1
+        .iter()
+        .map(|u| (u.index, u.sampler.address_u))
+        .collect();
+    assert_eq!(diff, vec![(3, SamplerAddressMode::MirroredRepeat)]);
+    assert_eq!(snap.destroyed_sampler_heaps, []);
 
     module.release_com(samp_heap.iface_id, samp_heap.handle);
-    {
-        let Ok(guard) = mock.lock() else {
-            panic!("mock lock poisoned");
-        };
-        assert_eq!(guard.destroyed_sampler_heaps, vec![heap_set_handle]);
-    }
+    assert_eq!(
+        mock.snapshot().destroyed_sampler_heaps,
+        vec![heap_set_handle]
+    );
 
     for obj in [
         draw.cmd,

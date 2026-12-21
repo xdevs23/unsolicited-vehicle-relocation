@@ -24,7 +24,7 @@ fn map_page_store_read_err(addr: u64, err: &RuntimeError) -> D3D12XError {
             ..
         }
     ) {
-        D3D12XError::StatePoisoned
+        D3D12XError::RuntimeFault
     } else {
         D3D12XError::InvalidArgument
     }

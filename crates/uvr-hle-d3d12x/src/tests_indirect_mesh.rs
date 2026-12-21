@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: MIT
 
-use std::sync::{Arc, Mutex, MutexGuard};
+#[path = "tests_indirect_mesh_diag.rs"]
+mod diag;
+
+use std::sync::Arc;
 
 use uvr_bridge_abi::{ComInterfaceId, clear_com_vtables};
 use uvr_gfx_core::{
@@ -25,7 +28,7 @@ use crate::pso_abi::{
     D3D12ComputePipelineStateDescRaw, D3D12GraphicsPipelineStateDescRaw,
     D3D12PipelineStateStreamDescRaw,
 };
-use crate::tests::mock_gfx::{MockGpuState, MockGraphicsBackend};
+use crate::tests::mock_gfx::{MockGpuHandle, MockGraphicsBackend};
 use crate::tests::pso_tests::{bytecode_ref, make_dummy_dxbc, push_stream_shader};
 use crate::tests::render_present_tests::{committed_resource, ok_slot, tex2d_desc};
 use crate::tests::uma_device_tests::StaticPipelineResolverFactory;
@@ -33,10 +36,9 @@ use crate::tests::{create_com_obj, create_device_with_iid, make_proxy, ptr_u64};
 
 pub(crate) struct IndirectScene {
     pub(crate) module: D3D12XModule,
-    pub(crate) mock: Arc<Mutex<MockGpuState>>,
+    pub(crate) mock: MockGpuHandle,
     pub(crate) dev: CreatedComObject,
     pub(crate) rtv0: u64,
-    pub(crate) gfx_pso: CreatedComObject,
     pub(crate) comp_pso: CreatedComObject,
     pub(crate) mesh_pso: CreatedComObject,
     pub(crate) queue: CreatedComObject,
@@ -44,13 +46,6 @@ pub(crate) struct IndirectScene {
     pub(crate) arg_buf: CreatedComObject,
     pub(crate) count_buf: CreatedComObject,
     pub(crate) owned: Vec<CreatedComObject>,
-}
-
-pub(crate) fn lock_mock(mock: &Arc<Mutex<MockGpuState>>) -> MutexGuard<'_, MockGpuState> {
-    match mock.lock() {
-        Ok(guard) => guard,
-        Err(err) => panic!("mock state poisoned: {err}"),
-    }
 }
 
 fn create_mesh_pso(module: &D3D12XModule, dev: CreatedComObject) -> CreatedComObject {
@@ -156,9 +151,9 @@ fn create_test_psos(
 pub(crate) fn setup_scene() -> IndirectScene {
     clear_com_vtables();
     let module = D3D12XModule::new();
-    let mock = Arc::new(Mutex::new(MockGpuState::new()));
+    let mock = MockGpuHandle::new();
     module.attach_graphics_backend(Arc::new(MockGraphicsBackend {
-        state: Arc::clone(&mock),
+        state: mock.clone(),
     }));
     module.attach_pipeline_resolver_factory(Arc::new(StaticPipelineResolverFactory));
     let dev = create_device_with_iid(&module, IID_ID3D12DEVICE);
@@ -230,7 +225,6 @@ pub(crate) fn setup_scene() -> IndirectScene {
         mock,
         dev,
         rtv0,
-        gfx_pso,
         comp_pso,
         mesh_pso,
         queue,
@@ -254,10 +248,7 @@ pub(crate) fn setup_scene() -> IndirectScene {
 }
 
 fn gpu_buffer_handle(module: &D3D12XModule, res_handle: u64) -> BufferHandle {
-    let Ok(tables) = module.inner.lock_tables() else {
-        panic!("tables lock poisoned");
-    };
-    let Some(buf) = tables.resources.get(&res_handle).and_then(|r| r.gpu_buffer) else {
+    let Ok((_, Some(buf))) = module.inner.tables.get_resource_buffer(res_handle) else {
         panic!("expected materialized GPU buffer for resource {res_handle}");
     };
     buf
@@ -268,8 +259,7 @@ fn close_and_execute(scene: &IndirectScene) -> Vec<RecordedGpuOp> {
     let cmd_p = make_proxy(ComInterfaceId::D3D12GraphicsCommandList, scene.cmd.handle);
     let list = [ptr_u64(&raw const cmd_p)];
     ok_slot(&scene.module, scene.queue, 10, &[1, ptr_u64(list.as_ptr())]);
-    let mut g = lock_mock(&scene.mock);
-    std::mem::take(&mut g.submitted_ops)
+    scene.mock.take_submitted_ops()
 }
 
 pub(crate) fn release_scene(scene: IndirectScene) {
@@ -487,18 +477,6 @@ fn execute_indirect_dispatch_handles_stepping_count_buffer_and_prefix_diagnostic
         !ops.iter()
             .any(|op| matches!(op, RecordedGpuOp::DrawIndirect(_)))
     );
-    let Ok(tables) = scene.module.inner.lock_tables() else {
-        panic!("tables poisoned");
-    };
-    let Some(dev) = tables.devices.get(&scene.dev.handle) else {
-        panic!("missing device");
-    };
-    assert!(
-        dev.indirect_diagnostics
-            .prefix_signatures
-            .contains(&prefix_sig.handle)
-    );
-    assert!(dev.indirect_diagnostics.dispatch_count_buffer);
-    drop(tables);
     release_scene(scene);
+    diag::assert_direct_indirect_diagnostics(&prefix_args);
 }

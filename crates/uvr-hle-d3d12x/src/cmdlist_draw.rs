@@ -19,9 +19,10 @@ use crate::error::{D3D12XError, HRESULT_E_INVALIDARG, HRESULT_S_OK};
 use crate::object_com::{com_err, com_ok};
 use crate::pso_enums::{decode_dxgi_format, decode_primitive_topology};
 use crate::state::{
-    BoundIndexBuffer, BoundVertexBuffer, BufferSource, CommandListState, D3D12XInner,
-    DescriptorHeapState, ObjectTables, RecordedCmdOp, RecordedTouch,
+    BoundIndexBuffer, BoundVertexBuffer, BufferSource, CommandListState, DescriptorHeapState,
+    ObjectTables, RecordedCmdOp, RecordedTouch,
 };
+use crate::state_services::D3D12XServices;
 use crate::va_map::GpuVaMap;
 
 fn resolve_buffer_source(
@@ -73,15 +74,11 @@ pub(crate) fn normalize_vertex_strides(strides: &[u32]) -> Vec<u32> {
 }
 
 pub(crate) fn cmd_ia_set_primitive_topology(
-    inner: &D3D12XInner,
+    tables: &mut ObjectTables,
     handle: u64,
     args: &[u64],
 ) -> ComCallOutcome {
     let topology = decode_primitive_topology(arg_u32_at(args, 0).unwrap_or(0));
-    let mut tables = match inner.lock_tables() {
-        Ok(guard) => guard,
-        Err(err) => return com_err(&err),
-    };
     let cmd = match require_open_cmd(tables.command_lists.get_mut(&handle), handle) {
         Ok(c) => c,
         Err(outcome) => return outcome,
@@ -226,28 +223,26 @@ fn push_recorded_draw_op(
 }
 
 pub(crate) fn cmd_execute_indirect(
-    inner: &D3D12XInner,
+    services: &D3D12XServices,
+    tables: &mut ObjectTables,
     handle: u64,
     args: &[u64],
 ) -> ComCallOutcome {
-    indirect::cmd_execute_indirect(inner, handle, args)
+    indirect::cmd_execute_indirect(services, tables, handle, args)
 }
 
 pub(crate) fn cmd_record_draw_touch(
-    inner: &D3D12XInner,
+    services: &D3D12XServices,
+    tables: &mut ObjectTables,
     handle: u64,
     mode: DrawTouchMode,
     args: &[u64],
 ) -> ComCallOutcome {
-    let mut tables = match inner.lock_tables() {
-        Ok(guard) => guard,
-        Err(err) => return com_err(&err),
-    };
     let ObjectTables {
         command_lists,
         descriptor_heaps,
         ..
-    } = &mut *tables;
+    } = tables;
     let cmd = match require_open_cmd(command_lists.get_mut(&handle), handle) {
         Ok(c) => c,
         Err(outcome) => return outcome,
@@ -285,15 +280,14 @@ pub(crate) fn cmd_record_draw_touch(
             args,
         );
     }
-    drop(tables);
     let (metric, trace_op) = match mode {
         DrawTouchMode::GraphicsNonIndexed => (DxMetricKind::Draw, "DrawInstanced"),
         DrawTouchMode::GraphicsIndexed => (DxMetricKind::DrawIndexed, "DrawIndexedInstanced"),
         DrawTouchMode::Compute { .. } => (DxMetricKind::Dispatch, "Dispatch"),
         DrawTouchMode::Mesh => (DxMetricKind::DispatchMesh, "DispatchMesh"),
     };
-    inner.record_dx_metric(metric, 1);
-    inner.record_dx_trace(
+    services.record_dx_metric(metric, 1);
+    services.record_dx_trace(
         trace_op,
         handle,
         args.first().copied().unwrap_or(0),
@@ -304,7 +298,7 @@ pub(crate) fn cmd_record_draw_touch(
 }
 
 pub(crate) fn cmd_ia_set_index_buffer(
-    inner: &D3D12XInner,
+    tables: &mut ObjectTables,
     handle: u64,
     args: &[u64],
 ) -> ComCallOutcome {
@@ -317,10 +311,6 @@ pub(crate) fn cmd_ia_set_index_buffer(
             return com_ok(HRESULT_E_INVALIDARG);
         };
         Some(v)
-    };
-    let mut tables = match inner.lock_tables() {
-        Ok(guard) => guard,
-        Err(err) => return com_err(&err),
     };
     let device_handle = {
         let cmd = match require_open_cmd(tables.command_lists.get_mut(&handle), handle) {
@@ -401,7 +391,7 @@ fn apply_vertex_buffer_views(
 }
 
 pub(crate) fn cmd_ia_set_vertex_buffers(
-    inner: &D3D12XInner,
+    tables: &mut ObjectTables,
     handle: u64,
     args: &[u64],
 ) -> ComCallOutcome {
@@ -444,10 +434,6 @@ pub(crate) fn cmd_ia_set_vertex_buffers(
         }
     }
 
-    let mut tables = match inner.lock_tables() {
-        Ok(guard) => guard,
-        Err(err) => return com_err(&err),
-    };
     let Some(device_handle) = tables.command_lists.get(&handle).map(|c| c.device_handle) else {
         return com_err(&D3D12XError::UnknownHandle { handle });
     };

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use uvr_bridge_abi::{ComInterfaceId, clear_com_vtables};
 use uvr_gfx_core::{
@@ -12,18 +12,20 @@ use uvr_runtime_core::{ComDispatcher, CreatedComObject};
 use crate::D3D12XModule;
 use crate::abi::{
     D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_DIMENSION_TEXTURE2D,
-    D3D12_RESOURCE_DIMENSION_TEXTURE3D, D3D12CommandQueueDesc, D3D12ResourceDesc, DxgiSampleDesc,
+    D3D12_RESOURCE_DIMENSION_TEXTURE3D, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+    D3D12CommandQueueDesc, D3D12ResourceDesc, DxgiSampleDesc,
 };
 use crate::error::HRESULT_E_INVALIDARG;
 use crate::guids::IID_ID3D12DEVICE;
-use crate::tests::mock_gfx::{MockGpuState, MockGraphicsBackend, MockPresentSurfaceProvider};
+use crate::resource_materialize::ensure_resource_backing_gpu;
+use crate::tests::mock_gfx::{MockGpuHandle, MockGraphicsBackend, MockPresentSurfaceProvider};
 use crate::tests::render_present_tests::{committed_resource, ok_slot};
 use crate::tests::uma_device_tests::StaticPipelineResolverFactory;
 use crate::tests::{create_com_obj, create_device_with_iid, make_proxy, ptr_u64};
 
 struct CopyFixture {
     module: D3D12XModule,
-    mock_state: Arc<Mutex<MockGpuState>>,
+    mock_state: MockGpuHandle,
     dev: CreatedComObject,
     queue: CreatedComObject,
     cmd: CreatedComObject,
@@ -32,10 +34,10 @@ struct CopyFixture {
 
 fn setup_copy_fixture() -> CopyFixture {
     clear_com_vtables();
-    let mock_state = Arc::new(Mutex::new(MockGpuState::new()));
+    let mock_state = MockGpuHandle::new();
     let module = D3D12XModule::new();
     module.attach_graphics_backend(Arc::new(MockGraphicsBackend {
-        state: Arc::clone(&mock_state),
+        state: mock_state.clone(),
     }));
     module.attach_present_surface_provider(Arc::new(MockPresentSurfaceProvider));
     module.attach_pipeline_resolver_factory(Arc::new(StaticPipelineResolverFactory));
@@ -113,11 +115,9 @@ fn submit_and_take_ops(fx: &CopyFixture) -> Vec<RecordedGpuOp> {
     let cmd_proxy = make_proxy(ComInterfaceId::D3D12GraphicsCommandList, fx.cmd.handle);
     let lists = [ptr_u64(&raw const cmd_proxy)];
     ok_slot(&fx.module, fx.queue, 10, &[1, ptr_u64(lists.as_ptr())]);
-    let mut guard = match fx.mock_state.lock() {
-        Ok(g) => g,
-        Err(err) => panic!("mock state poisoned: {err}"),
-    };
-    std::mem::take(&mut guard.submitted_ops)
+    let ops = fx.mock_state.snapshot().submitted_ops;
+    fx.mock_state.clear_submitted_ops();
+    ops
 }
 
 fn release_all(fx: CopyFixture, extra: Vec<CreatedComObject>) {
@@ -248,44 +248,87 @@ fn resolve_subresource_decodes_subresources_materializes_and_marks_dst_written()
     assert_eq!(hr, 0);
 
     let ops = submit_and_take_ops(&fx);
-    let tables = match fx.module.inner.lock_tables() {
-        Ok(guard) => guard,
-        Err(err) => panic!("tables poisoned: {err}"),
+    assert_eq!(fx.mock_state.snapshot().created_images, 2);
+    let [RecordedGpuOp::ResolveImage(resolve)] = ops.as_slice() else {
+        panic!("expected single ResolveImage op, got {ops:?}");
     };
-    let Some(src_image) = tables.resources.get(&src.handle).and_then(|r| r.gpu_image) else {
-        panic!("expected src resource to be materialized as an image");
-    };
-    let Some(dst_image) = tables.resources.get(&dst.handle).and_then(|r| r.gpu_image) else {
-        panic!("expected dst resource to be materialized as an image");
-    };
-    let dst_written = tables
-        .devices
-        .get(&fx.dev.handle)
-        .and_then(|d| d.image_sync.get(&dst_image))
-        .is_some_and(|s| s.gpu_written);
-    let src_written = tables
-        .devices
-        .get(&fx.dev.handle)
-        .and_then(|d| d.image_sync.get(&src_image))
-        .is_some_and(|s| s.gpu_written);
-    drop(tables);
-
-    assert!(dst_written);
-    assert!(!src_written);
+    assert_ne!(resolve.src_image, resolve.dst_image);
     assert_eq!(
-        ops,
-        vec![RecordedGpuOp::ResolveImage(ResolveImageOp {
-            src_image,
+        *resolve,
+        ResolveImageOp {
+            src_image: resolve.src_image,
             src_mip_level: 0,
             src_array_layer: 1,
-            dst_image,
+            dst_image: resolve.dst_image,
             dst_mip_level: 1,
             dst_array_layer: 2,
             width: 64,
             height: 32,
-        })]
+        }
     );
-    release_all(fx, vec![dst, src]);
+
+    let dst_va = fx
+        .module
+        .invoke_com(dst.iface_id, dst.handle, 11, &[])
+        .return_value;
+    let dst_rtv_desc = D3D12ResourceDesc {
+        flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+        ..dst_desc
+    };
+    let mut out = 0u64;
+    let dst_probe = create_com_obj(
+        &fx.module,
+        fx.dev,
+        133,
+        &[
+            dst_va,
+            ptr_u64(&raw const dst_rtv_desc),
+            0,
+            0,
+            0,
+            ptr_u64(&raw mut out),
+        ],
+    );
+    assert!(ensure_resource_backing_gpu(&fx.module.inner, dst_probe.handle).is_ok());
+    assert!(
+        fx.mock_state
+            .snapshot()
+            .submitted_ops
+            .iter()
+            .any(|op| matches!(op, RecordedGpuOp::CopyImage(_)))
+    );
+    fx.mock_state.clear_submitted_ops();
+
+    let src_va = fx
+        .module
+        .invoke_com(src.iface_id, src.handle, 11, &[])
+        .return_value;
+    let src_rtv_desc = D3D12ResourceDesc {
+        flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+        ..src_desc
+    };
+    let src_probe = create_com_obj(
+        &fx.module,
+        fx.dev,
+        133,
+        &[
+            src_va,
+            ptr_u64(&raw const src_rtv_desc),
+            0,
+            0,
+            0,
+            ptr_u64(&raw mut out),
+        ],
+    );
+    assert!(ensure_resource_backing_gpu(&fx.module.inner, src_probe.handle).is_ok());
+    assert!(
+        !fx.mock_state
+            .snapshot()
+            .submitted_ops
+            .iter()
+            .any(|op| matches!(op, RecordedGpuOp::CopyImage(_)))
+    );
+    release_all(fx, vec![src_probe, dst_probe, dst, src]);
 }
 
 #[test]

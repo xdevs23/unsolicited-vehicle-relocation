@@ -1,9 +1,7 @@
 // SPDX-License-Identifier: MIT
 
 use uvr_bridge_abi::{ComInterfaceId, clear_com_vtables};
-use uvr_runtime_core::ComDispatcher;
 
-use crate::D3D12XModule;
 use crate::abi::DxgiSampleDesc;
 use crate::pso_abi::{
     D3D12BlendDescRaw, D3D12CachedPipelineStateRaw, D3D12DepthStencilDescRaw,
@@ -11,11 +9,12 @@ use crate::pso_abi::{
     D3D12PipelineStateStreamDescRaw, D3D12RasterizerDescRaw, D3D12SoDeclarationEntryRaw,
     D3D12StreamOutputDescRaw, D3D12ViewInstanceLocationRaw, D3D12ViewInstancingDescRaw,
 };
+use crate::tests::direct::DirectTables;
 use crate::tests::pso_tests::{
-    bytecode_ref, create_test_root_sig, expect_u64, make_dummy_dxbc, open_pso_device, pso_digest,
+    bytecode_ref, create_direct_root_sig, expect_u64, make_dummy_dxbc, pso_digest,
     push_stream_bytes, push_stream_shader, raw_as_bytes,
 };
-use crate::tests::{create_com_obj, make_proxy, ptr_u64};
+use crate::tests::{make_proxy, ptr_u64};
 
 fn make_canonical_gfx_desc(
     rs_proxy_ptr: u64,
@@ -107,19 +106,15 @@ fn build_equivalent_graphics_stream(
     stream
 }
 
-fn assert_stored_vs_retained(module: &D3D12XModule, pso_handle: u64, expected_vs: &[u8]) {
-    let tables = match module.inner.lock_tables() {
-        Ok(g) => g,
-        Err(err) => panic!("tables poisoned: {err}"),
-    };
-    assert_eq!(tables.shader_store.entries.len(), 2);
-    let Some(pso) = tables.pipeline_states.get(&pso_handle) else {
+fn assert_stored_vs_retained(dt: &DirectTables, pso_handle: u64, expected_vs: &[u8]) {
+    assert_eq!(dt.tables.shader_store.entries.len(), 2);
+    let Some(pso) = dt.tables.pipeline_states.get(&pso_handle) else {
         panic!("missing pso");
     };
     let Some(&(_, vs_digest)) = pso.descriptor.stage_digests.first() else {
         panic!("missing vs stage");
     };
-    let Some(stored) = tables.shader_store.entries.get(&vs_digest) else {
+    let Some(stored) = dt.tables.shader_store.entries.get(&vs_digest) else {
         panic!("missing stored vs bytecode");
     };
     assert_eq!(stored.summary.byte_len, expect_u64(expected_vs.len()));
@@ -128,7 +123,7 @@ fn assert_stored_vs_retained(module: &D3D12XModule, pso_handle: u64, expected_vs
 }
 
 fn create_so_and_vi_psos(
-    module: &D3D12XModule,
+    dt: &mut DirectTables,
     dev: uvr_runtime_core::CreatedComObject,
     base_desc: &D3D12GraphicsPipelineStateDescRaw,
     base_stream: &[u8],
@@ -153,8 +148,7 @@ fn create_so_and_vi_psos(
         num_strides: 1,
         rasterized_stream: 0,
     };
-    let pso_so = create_com_obj(
-        module,
+    let pso_so = dt.create_com_obj(
         dev,
         10,
         &[ptr_u64(&raw const desc_so), 0, ptr_u64(&raw mut out_slot)],
@@ -177,8 +171,7 @@ fn create_so_and_vi_psos(
         size_in_bytes: expect_u64(vi_stream.len()),
         stream_ptr: ptr_u64(vi_stream.as_ptr()),
     };
-    let pso_vi = create_com_obj(
-        module,
+    let pso_vi = dt.create_com_obj(
         dev,
         47,
         &[
@@ -193,9 +186,9 @@ fn create_so_and_vi_psos(
 #[test]
 fn canonical_digest_matches_across_legacy_stream_case_and_distinguishes_so_vi() {
     clear_com_vtables();
-    let module = D3D12XModule::new();
-    let dev = open_pso_device(&module);
-    let rs = create_test_root_sig(&module, dev);
+    let mut dt = DirectTables::new();
+    let dev = dt.create_device(None, None);
+    let rs = create_direct_root_sig(&mut dt, dev);
     let rs_proxy = make_proxy(ComInterfaceId::D3D12RootSignature, rs.handle);
     let mut out_slot = 0u64;
 
@@ -215,8 +208,7 @@ fn canonical_digest_matches_across_legacy_stream_case_and_distinguishes_so_vi() 
     };
     let desc_a =
         make_canonical_gfx_desc(ptr_u64(&raw const rs_proxy), &vert_a, &frag_a, &elem_upper);
-    let pso_a = create_com_obj(
-        &module,
+    let pso_a = dt.create_com_obj(
         dev,
         10,
         &[ptr_u64(&raw const desc_a), 0, ptr_u64(&raw mut out_slot)],
@@ -236,8 +228,7 @@ fn canonical_digest_matches_across_legacy_stream_case_and_distinguishes_so_vi() 
     desc_b.rtv_formats[1] = 42;
     desc_b.node_mask = 1;
     desc_b.cached_pso = D3D12CachedPipelineStateRaw::default();
-    let pso_b = create_com_obj(
-        &module,
+    let pso_b = dt.create_com_obj(
         dev,
         10,
         &[ptr_u64(&raw const desc_b), 0, ptr_u64(&raw mut out_slot)],
@@ -249,8 +240,7 @@ fn canonical_digest_matches_across_legacy_stream_case_and_distinguishes_so_vi() 
         size_in_bytes: expect_u64(eq_stream.len()),
         stream_ptr: ptr_u64(eq_stream.as_ptr()),
     };
-    let pso_stream_eq = create_com_obj(
-        &module,
+    let pso_stream_eq = dt.create_com_obj(
         dev,
         47,
         &[
@@ -259,16 +249,16 @@ fn canonical_digest_matches_across_legacy_stream_case_and_distinguishes_so_vi() 
             ptr_u64(&raw mut out_slot),
         ],
     );
-    let (pso_so, pso_vi) = create_so_and_vi_psos(&module, dev, &desc_b, &eq_stream, semantic_upper);
+    let (pso_so, pso_vi) = create_so_and_vi_psos(&mut dt, dev, &desc_b, &eq_stream, semantic_upper);
 
-    let digest_a = pso_digest(&module, pso_a.handle);
-    assert_eq!(digest_a, pso_digest(&module, pso_b.handle));
-    assert_eq!(digest_a, pso_digest(&module, pso_stream_eq.handle));
-    assert_ne!(digest_a, pso_digest(&module, pso_so.handle));
-    assert_ne!(digest_a, pso_digest(&module, pso_vi.handle));
-    assert_stored_vs_retained(&module, pso_a.handle, &vert_b);
+    let digest_a = pso_digest(&dt, pso_a.handle);
+    assert_eq!(digest_a, pso_digest(&dt, pso_b.handle));
+    assert_eq!(digest_a, pso_digest(&dt, pso_stream_eq.handle));
+    assert_ne!(digest_a, pso_digest(&dt, pso_so.handle));
+    assert_ne!(digest_a, pso_digest(&dt, pso_vi.handle));
+    assert_stored_vs_retained(&dt, pso_a.handle, &vert_b);
 
     for obj in [pso_vi, pso_so, pso_stream_eq, pso_b, pso_a, rs, dev] {
-        module.release_com(obj.iface_id, obj.handle);
+        dt.release_com(obj.iface_id, obj.handle);
     }
 }

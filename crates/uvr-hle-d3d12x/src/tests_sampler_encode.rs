@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use uvr_bridge_abi::{ComInterfaceId, clear_com_vtables};
 use uvr_gfx_core::{
@@ -15,7 +15,7 @@ use crate::D3D12XModule;
 use crate::abi::{D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, D3D12SamplerDesc};
 use crate::descriptor_mem::{SamplerSlotState, decode_raw_sampler_bytes};
 use crate::guids::IID_ID3D12DEVICE;
-use crate::tests::mock_gfx::{MockGpuState, MockGraphicsBackend};
+use crate::tests::mock_gfx::{MockGpuHandle, MockGraphicsBackend};
 use crate::tests::render_present_tests::ok_slot;
 use crate::tests::{create_device_with_iid, make_proxy, ptr_u64};
 use crate::tests_sampler_heap::{SplitSlotResolverFactory, sampler_desc_with_address};
@@ -299,10 +299,10 @@ fn run_sampler_limit_draw(
     bind_root_table: bool,
 ) -> Vec<(u32, SamplerAddressMode)> {
     clear_com_vtables();
-    let mock = Arc::new(Mutex::new(MockGpuState::new()));
+    let mock = MockGpuHandle::new();
     let module = D3D12XModule::new();
     module.attach_graphics_backend(Arc::new(MockGraphicsBackend {
-        state: Arc::clone(&mock),
+        state: mock.clone(),
     }));
     module.attach_pipeline_resolver_factory(Arc::new(SplitSlotResolverFactory {
         descriptor_slots: 1,
@@ -345,24 +345,20 @@ fn run_sampler_limit_draw(
     let lists = [ptr_u64(&raw const cmd_p)];
     ok_live(&module, draw.queue, 10, &[1, ptr_u64(lists.as_ptr())]);
 
-    let writes: Vec<(u32, SamplerAddressMode)> = {
-        let Ok(guard) = mock.lock() else {
-            panic!("mock lock poisoned");
-        };
-        guard
-            .submitted_ops
-            .iter()
-            .filter_map(|op| match op {
-                RecordedGpuOp::BindDescriptors(b) => Some(&b.writes),
-                _ => None,
-            })
-            .flatten()
-            .filter_map(|w| match w.resource {
-                DescriptorResourceRef::Sampler(s) if w.set == 2 => Some((w.binding, s.address_v)),
-                _ => None,
-            })
-            .collect()
-    };
+    let writes: Vec<(u32, SamplerAddressMode)> = mock
+        .snapshot()
+        .submitted_ops
+        .iter()
+        .filter_map(|op| match op {
+            RecordedGpuOp::BindDescriptors(b) => Some(&b.writes),
+            _ => None,
+        })
+        .flatten()
+        .filter_map(|w| match w.resource {
+            DescriptorResourceRef::Sampler(s) if w.set == 2 => Some((w.binding, s.address_v)),
+            _ => None,
+        })
+        .collect();
 
     for obj in [
         draw.cmd,

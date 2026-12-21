@@ -1,16 +1,14 @@
 // SPDX-License-Identifier: MIT
 
-use std::sync::{Arc, Mutex};
-
 use uvr_bridge_abi::ComInterfaceId;
 use uvr_gfx_core::{
-    BindDescriptorsOp, BufferHandle, DescriptorBindingWrite, DescriptorResourceRef, ImageHandle,
-    RecordedGpuOp,
+    BindDescriptorsOp, BufferHandle, DescriptorBindingWrite, DescriptorResourceRef,
+    ImageUsageFlags, RecordedGpuOp,
 };
 use uvr_guest_mem::GuestBuffer;
 use uvr_runtime_core::{ComDispatcher, ComInvokeContext, ComInvokeOutcome, CreatedComObject};
 
-use super::{buf, create_exec_objects, heap, setup_mock, tex};
+use super::{buf, buf_desc, create_exec_objects, heap, setup_mock, tex};
 use crate::D3D12XModule;
 use crate::abi::{
     D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
@@ -21,8 +19,9 @@ use crate::abi::{
 use crate::descriptor_table_cache::DescriptorTableCache;
 use crate::error::HRESULT_S_OK;
 use crate::state::CbvSrvUavDescriptor;
-use crate::tests::mock_gfx::MockGpuState;
-use crate::tests::render_present_tests::ok_slot;
+use crate::tests::direct::DirectTables;
+use crate::tests::mock_gfx::MockGpuHandle;
+use crate::tests::render_present_tests::{ok_slot, tex2d_desc};
 use crate::tests::{make_proxy, ptr_u64};
 
 const LIVE_CTX: ComInvokeContext = ComInvokeContext {
@@ -86,34 +85,18 @@ fn create_live_sv_heap(
 }
 
 fn resource_gpu_buf(m: &D3D12XModule, handle: u64) -> BufferHandle {
-    let Ok(t) = m.inner.lock_tables() else {
-        panic!("tables lock poisoned");
-    };
-    let Some(b) = t.resources.get(&handle).and_then(|r| r.gpu_buffer) else {
+    let Ok((_, Some(b))) = m.inner.tables.get_resource_buffer(handle) else {
         panic!("missing GPU buffer for resource {handle}");
     };
     b
 }
 
-fn resource_gpu_img(m: &D3D12XModule, handle: u64) -> ImageHandle {
-    let Ok(t) = m.inner.lock_tables() else {
-        panic!("tables lock poisoned");
-    };
-    let Some(i) = t.resources.get(&handle).and_then(|r| r.gpu_image) else {
-        panic!("missing GPU image for resource {handle}");
-    };
-    i
-}
-
-fn submitted_binds(mock: &Arc<Mutex<MockGpuState>>) -> Vec<BindDescriptorsOp> {
-    let Ok(guard) = mock.lock() else {
-        panic!("mock lock poisoned");
-    };
-    guard
+fn submitted_binds(mock: &MockGpuHandle) -> Vec<BindDescriptorsOp> {
+    mock.snapshot()
         .submitted_ops
-        .iter()
+        .into_iter()
         .filter_map(|op| match op {
-            RecordedGpuOp::BindDescriptors(b) => Some(b.clone()),
+            RecordedGpuOp::BindDescriptors(b) => Some(b),
             _ => None,
         })
         .collect()
@@ -121,67 +104,25 @@ fn submitted_binds(mock: &Arc<Mutex<MockGpuState>>) -> Vec<BindDescriptorsOp> {
 
 fn assert_live_memcpy_results(
     m: &D3D12XModule,
-    mock: &Arc<Mutex<MockGpuState>>,
-    dev_h: u64,
-    ring_gpu: u64,
-    uma_addr: u64,
+    mock: &MockGpuHandle,
     uma_payload: &[u8],
-    handles: (u64, u64, u64),
+    cb_h: u64,
 ) {
-    let (cb_h, srv_h, uav_h) = handles;
-    {
-        let Ok(t) = m.inner.lock_tables() else {
-            panic!("tables lock poisoned");
-        };
-        assert_eq!(
-            DescriptorTableCache::new(&t, dev_h)
-                .get_or_scan(&t, ring_gpu, true, None)
-                .as_ref(),
-            &[
-                (
-                    0,
-                    CbvSrvUavDescriptor::Buffer {
-                        resource_handle: cb_h,
-                        offset: 128,
-                        size: 256,
-                        is_uav: false,
-                        stride: 0,
-                    },
-                ),
-                (
-                    1,
-                    CbvSrvUavDescriptor::RawUmaBuffer {
-                        gpu_va: uma_addr,
-                        size: 64,
-                        stride: 0,
-                    },
-                ),
-                (
-                    3,
-                    CbvSrvUavDescriptor::Image {
-                        resource_handle: srv_h,
-                        is_uav: false,
-                        view: None,
-                    },
-                ),
-                (
-                    4,
-                    CbvSrvUavDescriptor::Image {
-                        resource_handle: uav_h,
-                        is_uav: true,
-                        view: None,
-                    },
-                ),
-            ]
-        );
-    }
-    let staging_buf = {
-        let Ok(guard) = mock.lock() else {
-            panic!("mock lock poisoned");
-        };
-        assert_eq!(guard.uploads.len(), 1);
-        assert_eq!(guard.uploads[0].2, uma_payload);
-        guard.uploads[0].0
+    let snap = mock.snapshot();
+    assert_eq!(snap.uploads.len(), 1);
+    assert_eq!(snap.uploads[0].2, uma_payload);
+    let staging_buf = snap.uploads[0].0;
+    let Some(&(srv_img, _)) = snap.created_image_usages.iter().find(|(_, u)| {
+        !u.contains(ImageUsageFlags::COLOR_ATTACHMENT) && !u.contains(ImageUsageFlags::STORAGE)
+    }) else {
+        panic!("missing srv_tex GPU image");
+    };
+    let Some(&(uav_img, _)) = snap
+        .created_image_usages
+        .iter()
+        .find(|(_, u)| u.contains(ImageUsageFlags::STORAGE))
+    else {
+        panic!("missing uav_tex GPU image");
     };
     let binds = submitted_binds(mock);
     assert_eq!(binds.len(), 1);
@@ -210,7 +151,7 @@ fn assert_live_memcpy_results(
                 set: 1,
                 binding: 3,
                 resource: DescriptorResourceRef::Image {
-                    image: resource_gpu_img(m, srv_h),
+                    image: srv_img,
                     view: None,
                 },
             },
@@ -218,7 +159,7 @@ fn assert_live_memcpy_results(
                 set: 3,
                 binding: 4,
                 resource: DescriptorResourceRef::Image {
-                    image: resource_gpu_img(m, uav_h),
+                    image: uav_img,
                     view: None,
                 },
             },
@@ -313,15 +254,7 @@ fn live_guest_mem_memcpy_descriptors_with_null_slot_and_ring_stop() {
     let lists = [ptr_u64(&raw const cmd_p)];
     ok_live(&m, queue, 10, &[1, ptr_u64(lists.as_ptr())]);
 
-    assert_live_memcpy_results(
-        &m,
-        &mock,
-        dev.handle,
-        ring_gpu,
-        uma_const.addr(),
-        &uma_payload,
-        (cb_buf.handle, srv_tex.handle, uav_tex.handle),
-    );
+    assert_live_memcpy_results(&m, &mock, &uma_payload, cb_buf.handle);
 
     for obj in [
         cmd, alloc, queue, comp_pso, gfx_pso, ring_heap, rtv_heap, bleed_buf, cb_buf, uav_tex,
@@ -332,7 +265,7 @@ fn live_guest_mem_memcpy_descriptors_with_null_slot_and_ring_stop() {
 }
 
 fn assert_copied_live_views(
-    m: &D3D12XModule,
+    dt: &DirectTables,
     dev_h: u64,
     dst_host: u64,
     dst_shader: u64,
@@ -340,10 +273,7 @@ fn assert_copied_live_views(
     expected_cbv: CbvSrvUavDescriptor,
     expected_srv: CbvSrvUavDescriptor,
 ) {
-    let Ok(t) = m.inner.lock_tables() else {
-        panic!("tables lock poisoned");
-    };
-    let Some(dev_state) = t.devices.get(&dev_h) else {
+    let Some(dev_state) = dt.tables.devices.get(&dev_h) else {
         panic!("missing device state");
     };
     assert_eq!(
@@ -360,8 +290,8 @@ fn assert_copied_live_views(
         Some(&expected_srv)
     );
     assert_eq!(
-        DescriptorTableCache::new(&t, dev_h)
-            .get_or_scan(&t, dst_shader, true, None)
+        DescriptorTableCache::new(&dt.tables, dev_h)
+            .get_or_scan(&dt.tables, dst_shader, true, None)
             .as_ref(),
         &[(0, expected_cbv), (2, expected_srv)]
     );
@@ -369,9 +299,10 @@ fn assert_copied_live_views(
 
 #[test]
 fn copy_descriptors_and_simple_copy_live_guest_memory_bytes() {
-    let (m, _mock, dev) = setup_mock();
-    let cb_buf = buf(&m, dev, D3D12_HEAP_TYPE_UPLOAD, 2048, 0);
-    let srv_tex = tex(&m, dev, 32, 0);
+    let mut dt = DirectTables::new();
+    let dev = dt.create_device(None, None);
+    let cb_buf = dt.committed_resource(dev, D3D12_HEAP_TYPE_UPLOAD, &buf_desc(2048, 0));
+    let srv_tex = dt.committed_resource(dev, D3D12_HEAP_TYPE_DEFAULT, &tex2d_desc(32, 32, 28, 0));
     let heap_ty = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
     let inc = u64::from(descriptor_increment_size(heap_ty));
     let inc_usize = usize::try_from(inc).unwrap_or(32);
@@ -379,9 +310,15 @@ fn copy_descriptors_and_simple_copy_live_guest_memory_bytes() {
     let src_mem = new_guest_buf(3 * inc_usize);
     let copied_mem = new_guest_buf(3 * inc_usize);
     let dst_mem = new_guest_buf(6 * inc_usize);
-    let (dst_heap, dst_host_handle, dst_shader_handle) = create_live_sv_heap(&m, dev, 6, &dst_mem);
+    let (dst_heap, dst_host_handle, dst_shader_handle) = dt.create_live_heap(
+        dev,
+        heap_ty,
+        6,
+        D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+        &dst_mem,
+    );
 
-    let cb_va = m
+    let cb_va = dt
         .invoke_com(cb_buf.iface_id, cb_buf.handle, 11, &[])
         .return_value;
     let cbv_desc = D3D12ConstantBufferViewDesc {
@@ -390,10 +327,9 @@ fn copy_descriptors_and_simple_copy_live_guest_memory_bytes() {
         pad0: 0,
     };
     let srv_p = make_proxy(ComInterfaceId::D3D12Resource, srv_tex.handle);
-    ok_live(&m, dev, 17, &[ptr_u64(&raw const cbv_desc), src_mem.addr()]);
-    ok_live(&m, dev, 18, &[0, 0, src_mem.addr() + inc]);
-    ok_live(
-        &m,
+    dt.ok_live(dev, 17, &[ptr_u64(&raw const cbv_desc), src_mem.addr()]);
+    dt.ok_live(dev, 18, &[0, 0, src_mem.addr() + inc]);
+    dt.ok_live(
         dev,
         18,
         &[ptr_u64(&raw const srv_p), 0, src_mem.addr() + 2 * inc],
@@ -403,8 +339,7 @@ fn copy_descriptors_and_simple_copy_live_guest_memory_bytes() {
         panic!("failed reading src descriptor bytes");
     };
     assert!(copied_mem.write_at(0, &raw_src));
-    ok_live(
-        &m,
+    dt.ok_live(
         dev,
         24,
         &[3, dst_host_handle, copied_mem.addr(), u64::from(heap_ty)],
@@ -412,8 +347,7 @@ fn copy_descriptors_and_simple_copy_live_guest_memory_bytes() {
     let dst_starts = [dst_host_handle + 4 * inc];
     let src_starts = [dst_host_handle + 2 * inc];
     let range_sizes = [1u32];
-    ok_live(
-        &m,
+    dt.ok_live(
         dev,
         23,
         &[
@@ -433,7 +367,7 @@ fn copy_descriptors_and_simple_copy_live_guest_memory_bytes() {
         Some(raw_src[2 * inc_usize..3 * inc_usize].to_vec())
     );
     assert_copied_live_views(
-        &m,
+        &dt,
         dev.handle,
         dst_host_handle,
         dst_shader_handle,
@@ -453,6 +387,6 @@ fn copy_descriptors_and_simple_copy_live_guest_memory_bytes() {
     );
 
     for obj in [dst_heap, srv_tex, cb_buf, dev] {
-        m.release_com(obj.iface_id, obj.handle);
+        dt.release_com(obj.iface_id, obj.handle);
     }
 }

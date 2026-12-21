@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 
 use std::num::NonZeroU64;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use uvr_bridge_abi::{ComInterfaceId, clear_com_vtables};
 use uvr_gfx_core::{
@@ -24,7 +24,7 @@ use crate::abi::{
 use crate::error::HRESULT_S_OK;
 use crate::guids::IID_ID3D12DEVICE;
 use crate::pso_abi::{D3D12ComputePipelineStateDescRaw, D3D12GraphicsPipelineStateDescRaw};
-use crate::tests::mock_gfx::{MockGpuState, MockGraphicsBackend, MockPresentSurfaceProvider};
+use crate::tests::mock_gfx::{MockGpuHandle, MockGraphicsBackend, MockPresentSurfaceProvider};
 use crate::tests::pso_tests::{bytecode_ref, create_test_root_sig, make_dummy_dxbc};
 use crate::tests::uma_device_tests::StaticPipelineResolverFactory;
 use crate::tests::{create_com_obj, create_device_with_iid, make_proxy, ptr_u64};
@@ -126,7 +126,7 @@ fn create_view_heap(
 
 struct RenderScene {
     module: D3D12XModule,
-    mock_state: Arc<Mutex<MockGpuState>>,
+    mock_state: MockGpuHandle,
     rt: CreatedComObject,
     upload: CreatedComObject,
     vb_res: CreatedComObject,
@@ -142,10 +142,10 @@ struct RenderScene {
 
 fn setup_render_scene() -> RenderScene {
     clear_com_vtables();
-    let mock_state = Arc::new(Mutex::new(MockGpuState::new()));
+    let mock_state = MockGpuHandle::new();
     let module = D3D12XModule::new();
     module.attach_graphics_backend(Arc::new(MockGraphicsBackend {
-        state: Arc::clone(&mock_state),
+        state: mock_state.clone(),
     }));
     module.attach_present_surface_provider(Arc::new(MockPresentSurfaceProvider));
     module.attach_pipeline_resolver_factory(Arc::new(StaticPipelineResolverFactory));
@@ -445,24 +445,16 @@ fn clear_rtv_draw_dispatch_and_present_x_drive_real_gpu_images_and_swapchain() {
         &[1, ptr_u64(&raw const plane), 0],
     );
 
-    let guard = match scene.mock_state.lock() {
-        Ok(g) => g,
-        Err(err) => panic!("mock state poisoned: {err}"),
-    };
+    let guard = scene.mock_state.snapshot();
     assert_eq!(guard.created_images, 2);
     assert_eq!(
         guard.presented_images,
         vec![ImageHandle::new(NonZeroU64::MIN)]
     );
     assert_expected_gpu_ops(&guard.submitted_ops);
-    drop(guard);
 
     for obj in scene.owned {
         scene.module.release_com(obj.iface_id, obj.handle);
     }
-    let guard = match scene.mock_state.lock() {
-        Ok(g) => g,
-        Err(err) => panic!("mock state poisoned: {err}"),
-    };
-    assert_eq!(guard.destroyed_images, 2);
+    assert_eq!(scene.mock_state.snapshot().destroyed_images, 2);
 }

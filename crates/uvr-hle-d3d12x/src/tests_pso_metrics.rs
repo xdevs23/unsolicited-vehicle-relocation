@@ -213,10 +213,7 @@ fn resolve_compiles_multiple_unresolved_pipelines_concurrently() {
 
     assert_eq!(resolver.calls.load(Ordering::SeqCst), 2);
     assert_eq!(resolver.leaders.load(Ordering::SeqCst), 1);
-    let distinct_threads = match resolver.threads.lock() {
-        Ok(g) => g.len(),
-        Err(err) => panic!("threads lock poisoned: {err}"),
-    };
+    let distinct_threads = resolver.threads.read().len();
     assert_eq!(distinct_threads, expected_workers);
 }
 

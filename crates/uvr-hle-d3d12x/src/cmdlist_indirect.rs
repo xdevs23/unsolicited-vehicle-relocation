@@ -10,12 +10,12 @@ use uvr_runtime_core::{ComCallOutcome, DxMetricKind};
 use crate::cmdlist_com::require_open_cmd;
 use crate::cmdlist_draw::{build_draw_variant, find_bound_sampler_heap};
 use crate::error::{HRESULT_E_INVALIDARG, HRESULT_S_OK};
-use crate::object_com::{com_err, com_ok};
+use crate::object_com::com_ok;
 use crate::state::{
-    CommandListState, D3D12XInner, IndirectActionKind, ObjectTables, RecordedCmdOp,
-    RecordedDispatchState, RecordedDrawState, RecordedIndirectState, RecordedIndirectTarget,
-    RecordedTouch,
+    CommandListState, IndirectActionKind, ObjectTables, RecordedCmdOp, RecordedDispatchState,
+    RecordedDrawState, RecordedIndirectState, RecordedIndirectTarget, RecordedTouch,
 };
+use crate::state_services::D3D12XServices;
 
 #[derive(Clone, Copy)]
 pub(super) enum DrawInputBindings {
@@ -192,7 +192,8 @@ fn log_unsupported_console_indirect(
 }
 
 pub(super) fn cmd_execute_indirect(
-    inner: &D3D12XInner,
+    services: &D3D12XServices,
+    tables: &mut ObjectTables,
     handle: u64,
     args: &[u64],
 ) -> ComCallOutcome {
@@ -202,17 +203,13 @@ pub(super) fn cmd_execute_indirect(
         Err(outcome) => return outcome,
     };
 
-    let mut tables = match inner.lock_tables() {
-        Ok(guard) => guard,
-        Err(err) => return com_err(&err),
-    };
     let ObjectTables {
         devices,
         command_lists,
         command_signatures,
         descriptor_heaps,
         ..
-    } = &mut *tables;
+    } = tables;
     let Some((sig_device, action_kind)) = command_signatures
         .get(&decoded.command_signature)
         .map(|sig| (sig.device_handle, sig.action_kind))
@@ -278,9 +275,8 @@ pub(super) fn cmd_execute_indirect(
                 },
             )));
     }
-    drop(tables);
-    inner.record_dx_metric(DxMetricKind::ExecuteIndirect, 1);
-    inner.record_dx_trace(
+    services.record_dx_metric(DxMetricKind::ExecuteIndirect, 1);
+    services.record_dx_trace(
         "ExecuteIndirect",
         handle,
         decoded.command_signature,

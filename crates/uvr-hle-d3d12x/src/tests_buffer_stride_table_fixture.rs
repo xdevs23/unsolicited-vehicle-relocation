@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: MIT
 
 use std::num::NonZeroU64;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
+use uvr_bridge_abi::{ComInterfaceId, clear_com_vtables};
 use uvr_gfx_core::{
     BUFFER_STRIDE_TABLE_BINDING, BUFFER_STRIDE_TABLE_DESCRIPTOR_SET, BufferHandle, ContentDigest,
     DescriptorResourceRef, DrawVariantKey, FrameOptimizationReport, FramePaceSample, GfxError,
@@ -12,24 +13,25 @@ use uvr_gfx_core::{
     PipelineStateDescriptor, PipelineTier, RecordedGpuOp, ResolvedPipeline, RootArgumentKind,
     RootArgumentLayout, ShaderStage, StageBytecodeRef,
 };
-use uvr_runtime_core::CreatedComObject;
+use uvr_runtime_core::{ComDispatcher, CreatedComObject};
 
 use crate::D3D12XModule;
 use crate::abi::{
-    D3D12_COMMAND_LIST_TYPE_COMPUTE, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-    D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_DIMENSION_BUFFER, D3D12CommandQueueDesc,
-    D3D12DescriptorHeapDesc, D3D12ResourceDesc, DxgiSampleDesc, descriptor_increment_size,
+    D3D12_COMMAND_LIST_TYPE_COMPUTE, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+    D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, D3D12_HEAP_TYPE_DEFAULT,
+    D3D12_RESOURCE_DIMENSION_BUFFER, D3D12CommandQueueDesc, D3D12DescriptorHeapDesc,
+    D3D12ResourceDesc, DxgiSampleDesc, descriptor_increment_size,
 };
 use crate::guids::IID_ID3D12DEVICE;
 use crate::pso_abi_types::ParsedPipelineDesc;
 use crate::pso_resolve::{SubmittedPipelineJob, resolve_submitted_pipelines};
-use crate::state::{
-    BundleRootConstantOverlay, CbvSrvUavDescriptor, CommandQueueState, DescriptorHeapState,
-    ObjectMeta, RecordedCmdOp, RecordedDispatchState, insert_unique,
+use crate::srv_decode::{
+    D3D12_SRV_DIMENSION_BUFFER, D3D12ShaderResourceViewDescRaw, D3D12UnorderedAccessViewDescRaw,
 };
-use crate::tests::create_device_with_iid;
-use crate::tests::mock_gfx::{MockGpuState, MockGraphicsBackend};
-use crate::tests::render_present_tests::committed_resource;
+use crate::state::{BundleRootConstantOverlay, RecordedCmdOp, RecordedDispatchState};
+use crate::tests::mock_gfx::{MockGpuHandle, MockGraphicsBackend};
+use crate::tests::render_present_tests::{committed_resource, ok_slot};
+use crate::tests::{create_com_obj, create_device_with_iid, make_proxy, ptr_u64};
 
 pub(super) struct DualStrideTableResolver {
     pub(super) stride_digest: ContentDigest,
@@ -187,13 +189,14 @@ pub(super) fn compute_job(digest: ContentDigest) -> SubmittedPipelineJob {
 
 pub(super) struct StrideDispatchFixture {
     pub(super) module: D3D12XModule,
-    pub(super) dev_handle: u64,
-    pub(super) queue_handle: u64,
+    pub(super) dev: CreatedComObject,
+    pub(super) queue: CreatedComObject,
     pub(super) stride_digest: ContentDigest,
     pub(super) plain_digest: ContentDigest,
     pub(super) heap_gpu_a: u64,
     pub(super) heap_gpu_b: u64,
     pub(super) root_layout: RootArgumentLayout,
+    owned: Vec<CreatedComObject>,
 }
 
 impl StrideDispatchFixture {
@@ -214,148 +217,155 @@ impl StrideDispatchFixture {
             use_thread_dimensions: false,
         }))
     }
+
+    pub(super) fn release_all(self) {
+        for obj in self.owned {
+            self.module.release_com(obj.iface_id, obj.handle);
+        }
+        self.module
+            .release_com(self.queue.iface_id, self.queue.handle);
+        self.module.release_com(self.dev.iface_id, self.dev.handle);
+    }
 }
 
-fn install_queue_and_heap(
-    tables: &mut crate::state::ObjectTables,
-    dev_handle: u64,
-    buf_a: u64,
-    buf_b: u64,
-) -> (u64, Arc<dyn PipelineResolver>, u64, u64) {
-    let Ok(qh) = tables.alloc_handle() else {
-        panic!("queue handle alloc failed");
+fn populate_stride_views(
+    module: &D3D12XModule,
+    dev: CreatedComObject,
+    srv_buf: CreatedComObject,
+    uav_buf: CreatedComObject,
+    cpu_base: u64,
+    inc: u64,
+) {
+    let srv_buf_proxy = make_proxy(ComInterfaceId::D3D12Resource, srv_buf.handle);
+    let uav_buf_proxy = make_proxy(ComInterfaceId::D3D12Resource, uav_buf.handle);
+    let srv_strided = D3D12ShaderResourceViewDescRaw {
+        view_dimension: D3D12_SRV_DIMENSION_BUFFER,
+        shader_4_component_mapping: 0x1688,
+        payload_u64: 0,
+        payload_w2: 32,
+        payload_w3: 8,
+        ..D3D12ShaderResourceViewDescRaw::default()
     };
-    assert!(
-        insert_unique(
-            &mut tables.command_queues,
-            qh,
-            CommandQueueState {
-                meta: ObjectMeta::default(),
-                device_handle: dev_handle,
-                desc: D3D12CommandQueueDesc {
-                    queue_type: D3D12_COMMAND_LIST_TYPE_COMPUTE,
-                    priority: 0,
-                    flags: 0,
-                    node_mask: 0,
-                },
-                last_ticket: None,
-                pending_waits: Vec::new(),
-                pending_fence_waits: Vec::new(),
-                last_write_seq: 0,
-            },
-        )
-        .is_ok()
+    let uav_strided = D3D12UnorderedAccessViewDescRaw {
+        view_dimension: D3D12_SRV_DIMENSION_BUFFER,
+        payload_u64: 0,
+        payload_w2: 16,
+        payload_w3: 32,
+        ..D3D12UnorderedAccessViewDescRaw::default()
+    };
+    let srv_plain = D3D12ShaderResourceViewDescRaw {
+        format: 0,
+        view_dimension: D3D12_SRV_DIMENSION_BUFFER,
+        shader_4_component_mapping: 0x1688,
+        payload_u64: 0,
+        payload_w2: 64,
+        payload_w3: 0,
+        payload_w4: 1,
+        ..D3D12ShaderResourceViewDescRaw::default()
+    };
+    ok_slot(
+        module,
+        dev,
+        18,
+        &[
+            ptr_u64(&raw const srv_buf_proxy),
+            ptr_u64(&raw const srv_strided),
+            cpu_base,
+        ],
     );
-    let inc = u64::from(descriptor_increment_size(
-        D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-    ));
-    let Ok(heap_h) = tables.alloc_handle() else {
-        panic!("heap handle alloc failed");
-    };
-    let cpu_base = 0x0000_0200_0000_1000u64;
-    let gpu_base = 0x0000_0300_0000_1000u64;
-    assert!(
-        insert_unique(
-            &mut tables.descriptor_heaps,
-            heap_h,
-            DescriptorHeapState {
-                meta: ObjectMeta::default(),
-                device_handle: dev_handle,
-                desc: D3D12DescriptorHeapDesc {
-                    heap_type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-                    num_descriptors: 8,
-                    flags: 1,
-                    node_mask: 0,
-                },
-                cpu_start: cpu_base,
-                cpu_end: cpu_base + 8 * inc,
-                gpu_start: gpu_base,
-                gpu_device: None,
-                host_alloc: None,
-                gpu_sampler_heap_set: None,
-                synced_samplers: Vec::new(),
-            },
-        )
-        .is_ok()
+    ok_slot(
+        module,
+        dev,
+        19,
+        &[
+            ptr_u64(&raw const uav_buf_proxy),
+            0,
+            ptr_u64(&raw const uav_strided),
+            cpu_base + 2 * inc,
+        ],
     );
-    if let Some(d) = tables.devices.get_mut(&dev_handle) {
-        d.cbv_srv_uav_views.extend([
-            (
-                cpu_base,
-                CbvSrvUavDescriptor::Buffer {
-                    resource_handle: buf_a,
-                    offset: 0,
-                    size: 256,
-                    is_uav: false,
-                    stride: 8,
-                },
-            ),
-            (
-                cpu_base + 2 * inc,
-                CbvSrvUavDescriptor::Buffer {
-                    resource_handle: buf_b,
-                    offset: 0,
-                    size: 512,
-                    is_uav: true,
-                    stride: 32,
-                },
-            ),
-            (
-                cpu_base + 4 * inc,
-                CbvSrvUavDescriptor::Buffer {
-                    resource_handle: buf_a,
-                    offset: 0,
-                    size: 256,
-                    is_uav: false,
-                    stride: 0,
-                },
-            ),
-        ]);
-    }
-    let Some(res) = tables.pipeline_resolver_for(dev_handle) else {
-        panic!("resolver missing");
-    };
-    (qh, res, gpu_base, gpu_base + 4 * inc)
+    ok_slot(
+        module,
+        dev,
+        18,
+        &[
+            ptr_u64(&raw const srv_buf_proxy),
+            ptr_u64(&raw const srv_plain),
+            cpu_base + 4 * inc,
+        ],
+    );
 }
 
 pub(super) fn setup_stride_dispatch_fixture() -> StrideDispatchFixture {
-    let gpu_state = Arc::new(Mutex::new(MockGpuState::new()));
+    clear_com_vtables();
+    let gpu_state = MockGpuHandle::new();
     let stride_digest = ContentDigest::from_bytes([0x11; 32]);
     let plain_digest = ContentDigest::from_bytes([0x22; 32]);
     let module = D3D12XModule::new();
-    module.attach_graphics_backend(Arc::new(MockGraphicsBackend {
-        state: Arc::clone(&gpu_state),
-    }));
+    module.attach_graphics_backend(Arc::new(MockGraphicsBackend { state: gpu_state }));
     module.attach_pipeline_resolver_factory(Arc::new(DualStrideTableResolverFactory {
         stride_digest,
     }));
     let dev = create_device_with_iid(&module, IID_ID3D12DEVICE);
     let buf_a = create_committed_buffer(&module, dev, 256);
     let buf_b = create_committed_buffer(&module, dev, 512);
-    let (queue_handle, resolver, heap_gpu_a, heap_gpu_b) = {
-        let Ok(mut tables) = module.inner.lock_tables() else {
-            panic!("tables lock poisoned");
-        };
-        install_queue_and_heap(&mut tables, dev.handle, buf_a.handle, buf_b.handle)
+
+    let q_desc = D3D12CommandQueueDesc {
+        queue_type: D3D12_COMMAND_LIST_TYPE_COMPUTE,
+        priority: 0,
+        flags: 0,
+        node_mask: 0,
     };
+    let mut out = 0u64;
+    let queue = create_com_obj(
+        &module,
+        dev,
+        8,
+        &[ptr_u64(&raw const q_desc), 0, ptr_u64(&raw mut out)],
+    );
+    let heap_desc = D3D12DescriptorHeapDesc {
+        heap_type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+        num_descriptors: 8,
+        flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+        node_mask: 1,
+    };
+    let heap = create_com_obj(
+        &module,
+        dev,
+        14,
+        &[ptr_u64(&raw const heap_desc), 0, ptr_u64(&raw mut out)],
+    );
+    let cpu_base = module
+        .invoke_com(heap.iface_id, heap.handle, 9, &[])
+        .return_value;
+    let gpu_base = module
+        .invoke_com(heap.iface_id, heap.handle, 10, &[])
+        .return_value;
+    let inc = u64::from(descriptor_increment_size(
+        D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+    ));
+    populate_stride_views(&module, dev, buf_a, buf_b, cpu_base, inc);
+
+    let resolver = DualStrideTableResolver { stride_digest };
     resolve_submitted_pipelines(
         &module.inner,
         dev.handle,
-        resolver.as_ref(),
+        &resolver,
         &[compute_job(stride_digest), compute_job(plain_digest)],
     );
     StrideDispatchFixture {
         module,
-        dev_handle: dev.handle,
-        queue_handle,
+        dev,
+        queue,
         stride_digest,
         plain_digest,
-        heap_gpu_a,
-        heap_gpu_b,
+        heap_gpu_a: gpu_base,
+        heap_gpu_b: gpu_base + 4 * inc,
         root_layout: RootArgumentLayout::new(vec![RootArgumentKind::DescriptorTable {
             num_descriptors: Some(4),
             is_sampler: false,
         }]),
+        owned: vec![heap, buf_b, buf_a],
     }
 }
 

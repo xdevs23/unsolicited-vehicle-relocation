@@ -101,10 +101,10 @@ fn mapped_start_with_huge_unmapped_tail_returns_none_without_oom() {
     let Ok(huge_len) = usize::try_from(u64::from(u32::MAX) * 64) else {
         panic!("256 GiB length must fit in 64-bit usize");
     };
-    assert_eq!(
+    assert!(matches!(
         read_live_uma_bytes(mapped_head.addr(), huge_len, None),
         Ok(None)
-    );
+    ));
 
     let h = DrawHarness::new(b"mapped_head_huge_tail_vs");
     let Ok(inc_usize) = usize::try_from(descriptor_increment_size(
@@ -151,12 +151,7 @@ fn mapped_start_with_huge_unmapped_tail_returns_none_without_oom() {
     let lists = [ptr_u64(&raw const cmd_p)];
     ok_live(&h.module, h.queue, 10, &[1, ptr_u64(lists.as_ptr())]);
 
-    let uploads = {
-        let Ok(guard) = h.mock.lock() else {
-            panic!("mock lock poisoned");
-        };
-        guard.uploads.clone()
-    };
+    let uploads = h.mock.snapshot().uploads;
     assert_eq!(uploads.len(), 1);
     assert_eq!(uploads[0].2, valid_vb_bytes);
 

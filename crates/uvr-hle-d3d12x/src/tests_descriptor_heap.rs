@@ -7,6 +7,7 @@ use uvr_runtime_core::{
     HostFreeRequest,
 };
 
+use super::direct::DirectTables;
 use super::pso_tests::{expect_u64, make_dummy_dxbc, push_stream_shader};
 use crate::D3D12XModule;
 use crate::abi::{
@@ -187,7 +188,7 @@ fn create_non_shader_visible_descriptor_heap_has_zero_gpu_handle_and_frees() {
 }
 
 fn verify_device_child_object_slots(
-    module: &D3D12XModule,
+    dt: &mut DirectTables,
     obj: CreatedComObject,
     parent_device_handle: u64,
     supported_iids: &[Guid],
@@ -196,7 +197,7 @@ fn verify_device_child_object_slots(
 ) {
     for &iid in supported_iids {
         let mut qi_out = 0u64;
-        let qi = module.invoke_com(
+        let qi = dt.invoke_com(
             obj.iface_id,
             obj.handle,
             0,
@@ -211,7 +212,7 @@ fn verify_device_child_object_slots(
     }
 
     let mut bad_qi_out = 1u64;
-    let bad_qi = module.invoke_com(
+    let bad_qi = dt.invoke_com(
         obj.iface_id,
         obj.handle,
         0,
@@ -225,7 +226,7 @@ fn verify_device_child_object_slots(
 
     let dev_iid = IID_ID3D12DEVICE;
     let mut dev_out = 0u64;
-    let device_call = module.invoke_com(
+    let device_call = dt.invoke_com(
         obj.iface_id,
         obj.handle,
         7,
@@ -239,7 +240,7 @@ fn verify_device_child_object_slots(
     assert_eq!(parent_dev.handle, parent_device_handle);
 
     let name_utf16: Vec<u16> = name.encode_utf16().chain([0]).collect();
-    let set_name = module.invoke_com(obj.iface_id, obj.handle, 6, &[ptr_u64(name_utf16.as_ptr())]);
+    let set_name = dt.invoke_com(obj.iface_id, obj.handle, 6, &[ptr_u64(name_utf16.as_ptr())]);
     assert_eq!(set_name.return_value, HRESULT_S_OK);
 }
 
@@ -248,7 +249,8 @@ fn create_query_heap_supports_object_slots_and_release() {
     clear_com_vtables();
     let module = D3D12XModule::new();
     assert!(module.handles_interface(ComInterfaceId::D3D12QueryHeap.as_u32()));
-    let dev = create_device_with_iid(&module, IID_ID3D12DEVICE);
+    let mut dt = DirectTables::new();
+    let dev = dt.create_device(None, None);
 
     let zero_desc = D3D12QueryHeapDesc {
         heap_type: 1,
@@ -256,7 +258,7 @@ fn create_query_heap_supports_object_slots_and_release() {
         node_mask: 1,
     };
     let mut out_slot = 0u64;
-    let zero_out = module.invoke_com(
+    let zero_out = dt.invoke_com(
         dev.iface_id,
         dev.handle,
         39,
@@ -270,7 +272,7 @@ fn create_query_heap_supports_object_slots_and_release() {
         count: 64,
         node_mask: 1,
     };
-    let null_ptr_out = module.invoke_com(
+    let null_ptr_out = dt.invoke_com(
         dev.iface_id,
         dev.handle,
         39,
@@ -278,8 +280,7 @@ fn create_query_heap_supports_object_slots_and_release() {
     );
     assert_eq!(null_ptr_out.return_value, HRESULT_E_POINTER);
 
-    let heap = create_com_obj(
-        &module,
+    let heap = dt.create_com_obj(
         dev,
         39,
         &[
@@ -292,7 +293,7 @@ fn create_query_heap_supports_object_slots_and_release() {
     assert_eq!(heap.out_arg_index, 2);
 
     verify_device_child_object_slots(
-        &module,
+        &mut dt,
         heap,
         dev.handle,
         &[
@@ -305,28 +306,18 @@ fn create_query_heap_supports_object_slots_and_release() {
         IID_ID3D12_COMMAND_SIGNATURE,
         "TimestampQueries",
     );
-    {
-        let Ok(tables) = module.inner.lock_tables() else {
-            panic!("tables lock poisoned");
-        };
-        let Some(state) = tables.query_heaps.get(&heap.handle) else {
-            panic!("expected query heap in table");
-        };
-        assert_eq!(state.desc, valid_desc);
-        assert_eq!(state.meta.name, "TimestampQueries");
-    }
+    let Some(state) = dt.tables.query_heaps.get(&heap.handle) else {
+        panic!("expected query heap in table");
+    };
+    assert_eq!(state.desc, valid_desc);
+    assert_eq!(state.meta.name, "TimestampQueries");
 
-    module.release_com(heap.iface_id, heap.handle);
-    {
-        let Ok(tables) = module.inner.lock_tables() else {
-            panic!("tables lock poisoned");
-        };
-        assert!(!tables.query_heaps.contains_key(&heap.handle));
-    }
-    let after_release = module.invoke_com(heap.iface_id, heap.handle, 6, &[0]);
+    dt.release_com(heap.iface_id, heap.handle);
+    assert!(!dt.tables.query_heaps.contains_key(&heap.handle));
+    let after_release = dt.invoke_com(heap.iface_id, heap.handle, 6, &[0]);
     assert_eq!(after_release.return_value, HRESULT_E_FAIL);
 
-    module.release_com(dev.iface_id, dev.handle);
+    dt.release_com(dev.iface_id, dev.handle);
 }
 
 #[test]
@@ -334,7 +325,8 @@ fn create_command_signature_supports_object_slots_and_release() {
     clear_com_vtables();
     let module = D3D12XModule::new();
     assert!(module.handles_interface(ComInterfaceId::D3D12CommandSignature.as_u32()));
-    let dev = create_device_with_iid(&module, IID_ID3D12DEVICE);
+    let mut dt = DirectTables::new();
+    let dev = dt.create_device(None, None);
 
     let zero_desc = D3D12CommandSignatureDesc {
         byte_stride: 0,
@@ -343,7 +335,7 @@ fn create_command_signature_supports_object_slots_and_release() {
         node_mask: 1,
     };
     let mut out_slot = 0u64;
-    let zero_out = module.invoke_com(
+    let zero_out = dt.invoke_com(
         dev.iface_id,
         dev.handle,
         41,
@@ -373,7 +365,7 @@ fn create_command_signature_supports_object_slots_and_release() {
         argument_descs_ptr: ptr_u64(arg_descs.as_ptr()),
         node_mask: 1,
     };
-    let null_ptr_out = module.invoke_com(
+    let null_ptr_out = dt.invoke_com(
         dev.iface_id,
         dev.handle,
         41,
@@ -381,8 +373,7 @@ fn create_command_signature_supports_object_slots_and_release() {
     );
     assert_eq!(null_ptr_out.return_value, HRESULT_E_POINTER);
 
-    let sig = create_com_obj(
-        &module,
+    let sig = dt.create_com_obj(
         dev,
         41,
         &[
@@ -396,7 +387,7 @@ fn create_command_signature_supports_object_slots_and_release() {
     assert_eq!(sig.out_arg_index, 3);
 
     verify_device_child_object_slots(
-        &module,
+        &mut dt,
         sig,
         dev.handle,
         &[
@@ -409,38 +400,28 @@ fn create_command_signature_supports_object_slots_and_release() {
         IID_ID3D12_QUERY_HEAP,
         "DrawIndirectSig",
     );
-    {
-        let Ok(tables) = module.inner.lock_tables() else {
-            panic!("tables lock poisoned");
-        };
-        let Some(state) = tables.command_signatures.get(&sig.handle) else {
-            panic!("expected command signature in table");
-        };
-        assert_eq!(state.byte_stride, 20);
-        assert_eq!(state.num_argument_descs, 2);
-        assert_eq!(state.meta.name, "DrawIndirectSig");
-    }
+    let Some(state) = dt.tables.command_signatures.get(&sig.handle) else {
+        panic!("expected command signature in table");
+    };
+    assert_eq!(state.byte_stride, 20);
+    assert_eq!(state.num_argument_descs, 2);
+    assert_eq!(state.meta.name, "DrawIndirectSig");
 
-    module.release_com(sig.iface_id, sig.handle);
-    {
-        let Ok(tables) = module.inner.lock_tables() else {
-            panic!("tables lock poisoned");
-        };
-        assert!(!tables.command_signatures.contains_key(&sig.handle));
-    }
-    let after_release = module.invoke_com(sig.iface_id, sig.handle, 6, &[0]);
+    dt.release_com(sig.iface_id, sig.handle);
+    assert!(!dt.tables.command_signatures.contains_key(&sig.handle));
+    let after_release = dt.invoke_com(sig.iface_id, sig.handle, 6, &[0]);
     assert_eq!(after_release.return_value, HRESULT_E_FAIL);
 
-    module.release_com(dev.iface_id, dev.handle);
+    dt.release_com(dev.iface_id, dev.handle);
 }
 
 #[test]
 fn device_slot_61_create_sampler_and_slot_86_stream_pso_succeed() {
     clear_com_vtables();
-    let module = D3D12XModule::new();
-    let dev = create_device_with_iid(&module, IID_ID3D12DEVICE);
+    let mut dt = DirectTables::new();
+    let dev = dt.create_device(None, None);
 
-    let sampler = module.invoke_com(dev.iface_id, dev.handle, 61, &[0, 0x1000]);
+    let sampler = dt.invoke_com(dev.iface_id, dev.handle, 61, &[0, 0x1000]);
     assert_eq!(sampler.return_value, HRESULT_S_OK);
     assert!(sampler.created_object.is_none());
 
@@ -452,24 +433,18 @@ fn device_slot_61_create_sampler_and_slot_86_stream_pso_succeed() {
         stream_ptr: ptr_u64(stream.as_ptr()),
     };
     let mut out_slot = 0u64;
-    let pso = create_com_obj(
-        &module,
+    let pso = dt.create_com_obj(
         dev,
         86,
         &[ptr_u64(&raw const desc), 0, ptr_u64(&raw mut out_slot)],
     );
     assert_eq!(pso.iface_id, ComInterfaceId::D3D12PipelineState.as_u32());
     assert_eq!(pso.out_arg_index, 2);
-    {
-        let Ok(tables) = module.inner.lock_tables() else {
-            panic!("tables lock poisoned");
-        };
-        let Some(state) = tables.pipeline_states.get(&pso.handle) else {
-            panic!("expected stream PSO from slot 86 in table");
-        };
-        assert_eq!(state.descriptor.kind, PipelineKind::Compute);
-    }
+    let Some(state) = dt.tables.pipeline_states.get(&pso.handle) else {
+        panic!("expected stream PSO from slot 86 in table");
+    };
+    assert_eq!(state.descriptor.kind, PipelineKind::Compute);
 
-    module.release_com(pso.iface_id, pso.handle);
-    module.release_com(dev.iface_id, dev.handle);
+    dt.release_com(pso.iface_id, pso.handle);
+    dt.release_com(dev.iface_id, dev.handle);
 }

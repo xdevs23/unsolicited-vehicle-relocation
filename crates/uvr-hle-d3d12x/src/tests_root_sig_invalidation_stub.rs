@@ -102,9 +102,9 @@ impl PipelineResolver for TableLimitsResolver {
     }
 }
 
-pub(super) struct TableLimitsResolverFactory {
-    pub(super) descriptor_slots: Option<u32>,
-    pub(super) table_limits: Option<Vec<(u32, u32)>>,
+pub(crate) struct TableLimitsResolverFactory {
+    pub(crate) descriptor_slots: Option<u32>,
+    pub(crate) table_limits: Option<Vec<(u32, u32)>>,
 }
 
 impl PipelineResolverFactory for TableLimitsResolverFactory {

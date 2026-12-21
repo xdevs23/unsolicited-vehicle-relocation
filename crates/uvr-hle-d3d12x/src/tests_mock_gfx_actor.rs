@@ -1,0 +1,381 @@
+// SPDX-License-Identifier: MIT
+
+#[path = "tests_mock_gfx_handle.rs"]
+mod handle;
+
+use std::num::NonZeroU64;
+
+use uvr_actor::{Actor, Flow, ReplyReceiver, ReplySender, reply_channel};
+use uvr_gfx_core::{
+    BufferDesc, BufferHandle, ColorSpacePreference, GfxError, ImageDesc, ImageHandle, QueueRole,
+    RecordedGpuOp, SamplerHeapSetHandle, SamplerHeapUpdate, SubmissionTicket, TimelinePoint,
+};
+
+pub use self::handle::MockGpuHandle;
+use super::{BdaSupport, MockGpuState, TicketWaitMode};
+
+pub(super) type MockUpload = (BufferHandle, u64, Vec<u8>);
+
+enum MockWaiter {
+    Ticket(SubmissionTicket, ReplySender<()>),
+    WaitTicketCalls(usize, ReplySender<()>),
+    CompletedPoint(u64, ReplySender<()>),
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum MockGpuMutation {
+    SetBdaSupport(BdaSupport),
+    SetFailNextAllocOom(u32),
+    SetFailPresentationOpen(bool),
+    SetFailNextUploadCount(u32),
+    SetFailNextSubmit(bool),
+    SetCompletedPoint(u64),
+    SetRoleCompletedPoint(QueueRole, u64),
+    ReleaseHeldTickets(Option<u64>),
+    ClearSubmittedOps,
+    ClearUploads,
+}
+
+pub(super) enum MockControlMsg {
+    Snapshot(ReplySender<MockGpuState>),
+    Mutate(MockGpuMutation, ReplySender<()>),
+    TakeSubmittedOps(ReplySender<Vec<RecordedGpuOp>>),
+    TakeUploads(ReplySender<Vec<MockUpload>>),
+    TakeOpsAndUploads(ReplySender<(Vec<RecordedGpuOp>, Vec<MockUpload>)>),
+}
+
+pub(super) enum MockResourceMsg {
+    OpenDevice(bool, ReplySender<Result<bool, GfxError>>),
+    CheckSwapchainColorSpace(ColorSpacePreference, ReplySender<Result<(), GfxError>>),
+    PresentImage(ImageHandle, ReplySender<()>),
+    NextId(ReplySender<Result<NonZeroU64, GfxError>>),
+    CreateBuffer(BufferDesc, ReplySender<Result<BufferHandle, GfxError>>),
+    DestroyBuffer(BufferHandle, ReplySender<()>),
+    CreateImage(ImageDesc, ReplySender<Result<ImageHandle, GfxError>>),
+    DestroyImage(ReplySender<()>),
+}
+
+pub(super) enum MockExecutionMsg {
+    CreateSamplerHeap(u32, ReplySender<Result<SamplerHeapSetHandle, GfxError>>),
+    UpdateSamplerHeap(
+        SamplerHeapSetHandle,
+        Vec<SamplerHeapUpdate>,
+        ReplySender<()>,
+    ),
+    DestroySamplerHeap(SamplerHeapSetHandle, ReplySender<()>),
+    UploadBuffer(
+        BufferHandle,
+        u64,
+        Vec<u8>,
+        ReplySender<Result<(), GfxError>>,
+    ),
+    SubmitOps(
+        QueueRole,
+        Vec<RecordedGpuOp>,
+        Vec<SubmissionTicket>,
+        ReplySender<Result<SubmissionTicket, GfxError>>,
+    ),
+    IsTicketCompleted(SubmissionTicket, ReplySender<bool>),
+    BeginWaitTicket(SubmissionTicket, ReplySender<Option<ReplyReceiver<()>>>),
+    WaitForWaitTicketCalls(usize, ReplySender<Option<ReplyReceiver<()>>>),
+    WaitForCompletedPoint(u64, ReplySender<Option<ReplyReceiver<()>>>),
+}
+
+pub(super) enum MockGpuMsg {
+    Control(MockControlMsg),
+    Resource(MockResourceMsg),
+    Execution(MockExecutionMsg),
+}
+
+struct MockGpuActor {
+    state: MockGpuState,
+    waiters: Vec<MockWaiter>,
+}
+
+impl MockGpuActor {
+    fn new(state: MockGpuState) -> Self {
+        Self {
+            state,
+            waiters: Vec::new(),
+        }
+    }
+
+    fn wake_ready_waiters(&mut self) {
+        let existing = std::mem::take(&mut self.waiters);
+        for waiter in existing {
+            match waiter {
+                MockWaiter::Ticket(ticket, reply)
+                    if self.state.is_ticket_done(ticket)
+                        && self.state.ticket_wait_mode != TicketWaitMode::DeferredHeld =>
+                {
+                    reply.send(());
+                }
+                MockWaiter::WaitTicketCalls(min_calls, reply)
+                    if self.state.wait_ticket_calls >= min_calls =>
+                {
+                    reply.send(());
+                }
+                MockWaiter::CompletedPoint(min_point, reply)
+                    if self.state.completed_point >= min_point =>
+                {
+                    reply.send(());
+                }
+                other => self.waiters.push(other),
+            }
+        }
+    }
+
+    fn apply_mutation(&mut self, mutation: MockGpuMutation) {
+        match mutation {
+            MockGpuMutation::SetBdaSupport(bda) => self.state.bda_support = bda,
+            MockGpuMutation::SetFailNextAllocOom(count) => self.state.fail_next_alloc_oom = count,
+            MockGpuMutation::SetFailPresentationOpen(fail) => {
+                self.state.fail_presentation_open = fail;
+            }
+            MockGpuMutation::SetFailNextUploadCount(count) => {
+                self.state.fail_next_upload_count = count;
+            }
+            MockGpuMutation::SetFailNextSubmit(fail) => self.state.fail_next_submit = fail,
+            MockGpuMutation::SetCompletedPoint(point) => {
+                self.state.completed_point = point;
+                self.wake_ready_waiters();
+            }
+            MockGpuMutation::SetRoleCompletedPoint(role, point) => {
+                self.state.completed_points_by_role.extend([(role, point)]);
+                self.wake_ready_waiters();
+            }
+            MockGpuMutation::ReleaseHeldTickets(point) => {
+                if let Some(pt) = point {
+                    self.state.completed_point = self.state.completed_point.max(pt);
+                }
+                self.state.ticket_wait_mode = TicketWaitMode::Deferred;
+                self.wake_ready_waiters();
+            }
+            MockGpuMutation::ClearSubmittedOps => self.state.submitted_ops.clear(),
+            MockGpuMutation::ClearUploads => self.state.uploads.clear(),
+        }
+    }
+
+    fn handle_control(&mut self, msg: MockControlMsg) {
+        match msg {
+            MockControlMsg::Snapshot(reply) => reply.send(self.state.clone()),
+            MockControlMsg::Mutate(mutation, reply) => {
+                self.apply_mutation(mutation);
+                reply.send(());
+            }
+            MockControlMsg::TakeSubmittedOps(reply) => {
+                reply.send(std::mem::take(&mut self.state.submitted_ops));
+            }
+            MockControlMsg::TakeUploads(reply) => {
+                reply.send(std::mem::take(&mut self.state.uploads));
+            }
+            MockControlMsg::TakeOpsAndUploads(reply) => {
+                let ops = std::mem::take(&mut self.state.submitted_ops);
+                let uploads = std::mem::take(&mut self.state.uploads);
+                reply.send((ops, uploads));
+            }
+        }
+    }
+
+    fn handle_resource(&mut self, msg: MockResourceMsg) {
+        match msg {
+            MockResourceMsg::OpenDevice(enable_presentation, reply) => {
+                self.state.open_requests.push(enable_presentation);
+                if enable_presentation && self.state.fail_presentation_open {
+                    reply.send(Err(GfxError::DeviceUnavailable));
+                } else {
+                    reply.send(Ok(self.state.bda_support == BdaSupport::Enabled));
+                }
+            }
+            MockResourceMsg::CheckSwapchainColorSpace(color_space, reply) => {
+                if self.state.fail_unorm_swapchain
+                    && color_space == ColorSpacePreference::UnormOnSrgbSurface
+                {
+                    reply.send(Err(GfxError::DeviceUnavailable));
+                } else {
+                    reply.send(Ok(()));
+                }
+            }
+            MockResourceMsg::PresentImage(image, reply) => {
+                self.state.presented_images.push(image);
+                reply.send(());
+            }
+            MockResourceMsg::NextId(reply) => {
+                self.state.next_buf += 1;
+                reply.send(
+                    NonZeroU64::new(self.state.next_buf).ok_or(GfxError::HandleSpaceExhausted),
+                );
+            }
+            MockResourceMsg::CreateBuffer(desc, reply) => {
+                if self.state.fail_next_alloc_oom > 0 {
+                    self.state.fail_next_alloc_oom -= 1;
+                    reply.send(Err(GfxError::OutOfDeviceMemory {
+                        requested_bytes: desc.size.get(),
+                        available_bytes: Some(0),
+                    }));
+                    return;
+                }
+                self.state.next_buf += 1;
+                self.state.created_buffers += 1;
+                reply.send(
+                    NonZeroU64::new(self.state.next_buf)
+                        .ok_or(GfxError::HandleSpaceExhausted)
+                        .map(|id| {
+                            let handle = BufferHandle::new(id);
+                            self.state.created_buffer_roles.push((handle, desc.role));
+                            self.state.created_buffer_usages.push((handle, desc.usage));
+                            handle
+                        }),
+                );
+            }
+            MockResourceMsg::DestroyBuffer(handle, reply) => {
+                self.state.destroyed_buffers += 1;
+                self.state.destroyed_buffer_handles.push(handle);
+                reply.send(());
+            }
+            MockResourceMsg::CreateImage(desc, reply) => {
+                if self.state.fail_next_alloc_oom > 0 {
+                    self.state.fail_next_alloc_oom -= 1;
+                    reply.send(Err(GfxError::OutOfDeviceMemory {
+                        requested_bytes: 4096,
+                        available_bytes: Some(0),
+                    }));
+                    return;
+                }
+                self.state.next_img += 1;
+                self.state.created_images += 1;
+                reply.send(
+                    NonZeroU64::new(self.state.next_img)
+                        .ok_or(GfxError::HandleSpaceExhausted)
+                        .map(|id| {
+                            let handle = ImageHandle::new(id);
+                            self.state.created_image_usages.push((handle, desc.usage));
+                            self.state.created_image_formats.push((handle, desc.format));
+                            handle
+                        }),
+                );
+            }
+            MockResourceMsg::DestroyImage(reply) => {
+                self.state.destroyed_images += 1;
+                reply.send(());
+            }
+        }
+    }
+
+    fn register_waiter(
+        &mut self,
+        ready: bool,
+        make: impl FnOnce(ReplySender<()>) -> MockWaiter,
+        reply: ReplySender<Option<ReplyReceiver<()>>>,
+    ) {
+        if ready {
+            reply.send(None);
+        } else {
+            let (tx, rx) = reply_channel();
+            self.waiters.push(make(tx));
+            reply.send(Some(rx));
+        }
+    }
+
+    fn handle_execution(&mut self, msg: MockExecutionMsg) {
+        match msg {
+            MockExecutionMsg::CreateSamplerHeap(descriptor_count, reply) => {
+                self.state.next_sampler_heap += 1;
+                reply.send(
+                    NonZeroU64::new(self.state.next_sampler_heap)
+                        .ok_or(GfxError::HandleSpaceExhausted)
+                        .map(|id| {
+                            let handle = SamplerHeapSetHandle::new(id);
+                            self.state
+                                .created_sampler_heaps
+                                .push((handle, descriptor_count));
+                            handle
+                        }),
+                );
+            }
+            MockExecutionMsg::UpdateSamplerHeap(handle, updates, reply) => {
+                self.state.sampler_heap_updates.push((handle, updates));
+                reply.send(());
+            }
+            MockExecutionMsg::DestroySamplerHeap(handle, reply) => {
+                self.state.destroyed_sampler_heaps.push(handle);
+                reply.send(());
+            }
+            MockExecutionMsg::UploadBuffer(dst, dst_offset, data, reply) => {
+                if self.state.fail_next_upload_count > 0 {
+                    self.state.fail_next_upload_count -= 1;
+                    reply.send(Err(GfxError::DeviceUnavailable));
+                } else {
+                    self.state.uploads.push((dst, dst_offset, data));
+                    reply.send(Ok(()));
+                }
+            }
+            MockExecutionMsg::SubmitOps(role, ops, waits, reply) => {
+                if self.state.fail_next_submit {
+                    self.state.fail_next_submit = false;
+                    reply.send(Err(GfxError::DeviceUnavailable));
+                    return;
+                }
+                self.state.submitted_ops.extend(ops);
+                self.state.submitted_waits.push(waits);
+                self.state.next_point += 1;
+                reply.send(
+                    NonZeroU64::new(self.state.next_point)
+                        .ok_or(GfxError::HandleSpaceExhausted)
+                        .map(|pt| SubmissionTicket {
+                            role,
+                            point: TimelinePoint::new(pt),
+                        }),
+                );
+            }
+            MockExecutionMsg::IsTicketCompleted(ticket, reply) => {
+                reply.send(self.state.is_ticket_done(ticket));
+            }
+            MockExecutionMsg::BeginWaitTicket(ticket, reply) => {
+                self.state.wait_ticket_calls += 1;
+                self.wake_ready_waiters();
+                if matches!(
+                    self.state.ticket_wait_mode,
+                    TicketWaitMode::Deferred | TicketWaitMode::DeferredHeld
+                ) {
+                    let ready = self.state.is_ticket_done(ticket)
+                        && self.state.ticket_wait_mode != TicketWaitMode::DeferredHeld;
+                    self.register_waiter(ready, |tx| MockWaiter::Ticket(ticket, tx), reply);
+                } else {
+                    self.state.completed_point = self.state.completed_point.max(ticket.point.get());
+                    self.wake_ready_waiters();
+                    reply.send(None);
+                }
+            }
+            MockExecutionMsg::WaitForWaitTicketCalls(min_calls, reply) => {
+                let ready = self.state.wait_ticket_calls >= min_calls;
+                self.register_waiter(
+                    ready,
+                    |tx| MockWaiter::WaitTicketCalls(min_calls, tx),
+                    reply,
+                );
+            }
+            MockExecutionMsg::WaitForCompletedPoint(min_point, reply) => {
+                let ready = self.state.completed_point >= min_point;
+                self.register_waiter(ready, |tx| MockWaiter::CompletedPoint(min_point, tx), reply);
+            }
+        }
+    }
+}
+
+impl Actor for MockGpuActor {
+    type Message = MockGpuMsg;
+
+    fn handle(&mut self, msg: Self::Message) -> Flow {
+        match msg {
+            MockGpuMsg::Control(control) => self.handle_control(control),
+            MockGpuMsg::Resource(resource) => self.handle_resource(resource),
+            MockGpuMsg::Execution(execution) => self.handle_execution(execution),
+        }
+        Flow::Continue
+    }
+
+    fn on_stop(&mut self) {
+        self.waiters.clear();
+    }
+}

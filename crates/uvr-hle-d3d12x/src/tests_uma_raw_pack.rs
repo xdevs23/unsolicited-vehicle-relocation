@@ -265,30 +265,26 @@ fn execute_command_lists_coalesces_overlapping_raw_uma_vertex_buffers() {
     let lists = [ptr_u64(&raw const cmd_p)];
     ok_live(&h.module, h.queue, 10, &[1, ptr_u64(lists.as_ptr())]);
 
-    {
-        let Ok(guard) = h.mock.lock() else {
-            panic!("mock lock poisoned");
-        };
-        assert_eq!(guard.uploads.len(), 1);
-        let (staging_buf, upload_off, ref uploaded) = guard.uploads[0];
-        assert_eq!(upload_off, 0);
-        assert_eq!(uploaded.len(), 2_560);
-        let Some(expected_union) = backing.read_at(head_pad, 2_560) else {
-            panic!("backing read failed");
-        };
-        assert_eq!(uploaded.as_slice(), expected_union.as_slice());
+    let snap = h.mock.snapshot();
+    assert_eq!(snap.uploads.len(), 1);
+    let (staging_buf, upload_off, ref uploaded) = snap.uploads[0];
+    assert_eq!(upload_off, 0);
+    assert_eq!(uploaded.len(), 2_560);
+    let Some(expected_union) = backing.read_at(head_pad, 2_560) else {
+        panic!("backing read failed");
+    };
+    assert_eq!(uploaded.as_slice(), expected_union.as_slice());
 
-        let mut bound_offsets = Vec::new();
-        for op in &guard.submitted_ops {
-            if let RecordedGpuOp::BindVertexBuffers { buffers, .. } = op {
-                for b in buffers {
-                    assert_eq!(b.buffer, staging_buf);
-                    bound_offsets.push(b.offset);
-                }
+    let mut bound_offsets = Vec::new();
+    for op in &snap.submitted_ops {
+        if let RecordedGpuOp::BindVertexBuffers { buffers, .. } = op {
+            for b in buffers {
+                assert_eq!(b.buffer, staging_buf);
+                bound_offsets.push(b.offset);
             }
         }
-        assert_eq!(bound_offsets, vec![0, 256, 512]);
     }
+    assert_eq!(bound_offsets, vec![0, 256, 512]);
     h.release();
 }
 

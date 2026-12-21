@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 
 use std::num::NonZeroU64;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use uvr_bridge_abi::{ComInterfaceId, clear_com_vtables};
 use uvr_gfx_core::{
@@ -19,7 +19,7 @@ use crate::D3D12XModule;
 use crate::abi::D3D12StaticSamplerDescRaw;
 use crate::guids::IID_ID3D12DEVICE;
 use crate::rootsig::{RootSignatureModel, RootSignatureVersion};
-use crate::tests::mock_gfx::{MockGpuState, MockGraphicsBackend};
+use crate::tests::mock_gfx::{MockGpuHandle, MockGraphicsBackend};
 use crate::tests::render_present_tests::ok_slot;
 use crate::tests::{create_com_obj, create_device_with_iid, make_proxy, ptr_u64};
 use crate::tests_sampler_heap::{SplitSlotResolverFactory, sampler_desc_with_address};
@@ -178,11 +178,8 @@ fn create_static_border_root_sig(module: &D3D12XModule, dev: CreatedComObject) -
     )
 }
 
-fn submitted_set2_samplers(mock: &Arc<Mutex<MockGpuState>>) -> Vec<(u32, SamplerAddressMode)> {
-    let Ok(guard) = mock.lock() else {
-        panic!("mock lock poisoned");
-    };
-    guard
+fn submitted_set2_samplers(mock: &MockGpuHandle) -> Vec<(u32, SamplerAddressMode)> {
+    mock.snapshot()
         .submitted_ops
         .iter()
         .filter_map(|op| match op {
@@ -216,10 +213,10 @@ fn inline_pipeline_sampler_takes_priority_over_bound_heap_table_and_static_sampl
         border_color: SamplerBorderColor::TransparentBlack,
     };
 
-    let mock = Arc::new(Mutex::new(MockGpuState::new()));
+    let mock = MockGpuHandle::new();
     let module = D3D12XModule::new();
     module.attach_graphics_backend(Arc::new(MockGraphicsBackend {
-        state: Arc::clone(&mock),
+        state: mock.clone(),
     }));
     module.attach_pipeline_resolver_factory(Arc::new(InlineSamplerResolverFactory {
         sampler_slots: 2,
@@ -298,10 +295,10 @@ fn inline_pipeline_sampler_takes_priority_over_bound_heap_table_and_static_sampl
 #[test]
 fn bound_sampler_heap_fills_slots_beyond_partial_explicit_sampler_table() {
     clear_com_vtables();
-    let mock = Arc::new(Mutex::new(MockGpuState::new()));
+    let mock = MockGpuHandle::new();
     let module = D3D12XModule::new();
     module.attach_graphics_backend(Arc::new(MockGraphicsBackend {
-        state: Arc::clone(&mock),
+        state: mock.clone(),
     }));
     module.attach_pipeline_resolver_factory(Arc::new(SplitSlotResolverFactory {
         descriptor_slots: 1,

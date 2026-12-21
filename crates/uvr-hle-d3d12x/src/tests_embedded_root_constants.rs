@@ -1,22 +1,57 @@
 // SPDX-License-Identifier: MIT
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use uvr_bridge_abi::{ComInterfaceId, clear_com_vtables};
 use uvr_gfx_core::{GraphicsBackendConsumer, PipelineResolverFactoryConsumer, RecordedGpuOp};
 use uvr_runtime_core::{ComDispatcher, CreatedComObject};
 
-use super::{create_bundle, multi_param_root_sig_model, release_draw};
+use super::{multi_param_root_sig_model, release_draw};
 use crate::D3D12XModule;
+use crate::abi::D3D12_COMMAND_LIST_TYPE_BUNDLE;
 use crate::error::HRESULT_E_INVALIDARG;
 use crate::guids::IID_ID3D12DEVICE;
 use crate::pso_abi::{D3D12ComputePipelineStateDescRaw, D3D12GraphicsPipelineStateDescRaw};
-use crate::tests::mock_gfx::{MockGpuState, MockGraphicsBackend};
+use crate::tests::mock_gfx::{MockGpuHandle, MockGraphicsBackend};
 use crate::tests::pso_tests::bytecode_ref;
 use crate::tests::render_present_tests::ok_slot;
 use crate::tests::uma_device_tests::StaticPipelineResolverFactory;
 use crate::tests::{create_com_obj, create_device_with_iid, make_proxy, ptr_u64};
 use crate::tests_samplers::{build_draw_fixture, ok_live};
+
+fn create_bundle(
+    module: &D3D12XModule,
+    dev: CreatedComObject,
+    pso: CreatedComObject,
+) -> (CreatedComObject, CreatedComObject) {
+    let mut out = 0u64;
+    let alloc = create_com_obj(
+        module,
+        dev,
+        9,
+        &[
+            u64::from(D3D12_COMMAND_LIST_TYPE_BUNDLE),
+            0,
+            ptr_u64(&raw mut out),
+        ],
+    );
+    let alloc_proxy = make_proxy(ComInterfaceId::D3D12CommandAllocator, alloc.handle);
+    let pso_proxy = make_proxy(ComInterfaceId::D3D12PipelineState, pso.handle);
+    let bundle = create_com_obj(
+        module,
+        dev,
+        12,
+        &[
+            0,
+            u64::from(D3D12_COMMAND_LIST_TYPE_BUNDLE),
+            ptr_u64(&raw const alloc_proxy),
+            ptr_u64(&raw const pso_proxy),
+            0,
+            ptr_u64(&raw mut out),
+        ],
+    );
+    (alloc, bundle)
+}
 
 fn build_embedded_graphics_pso(module: &D3D12XModule, dev: CreatedComObject) -> CreatedComObject {
     let Ok(vs) = multi_param_root_sig_model().serialize_dxbc() else {
@@ -58,11 +93,8 @@ fn build_embedded_compute_pso(module: &D3D12XModule, dev: CreatedComObject) -> C
     )
 }
 
-fn collect_push_constant_dwords(mock: &Arc<Mutex<MockGpuState>>) -> Vec<Vec<u32>> {
-    let Ok(guard) = mock.lock() else {
-        panic!("mock lock poisoned");
-    };
-    guard
+fn collect_push_constant_dwords(mock: &MockGpuHandle) -> Vec<Vec<u32>> {
+    mock.snapshot()
         .submitted_ops
         .iter()
         .filter_map(|op| match op {
@@ -82,10 +114,10 @@ fn collect_push_constant_dwords(mock: &Arc<Mutex<MockGpuState>>) -> Vec<Vec<u32>
 #[test]
 fn direct_draw_and_dispatch_resolve_deferred_root_constants_against_embedded_pso_layout() {
     clear_com_vtables();
-    let mock = Arc::new(Mutex::new(MockGpuState::default()));
+    let mock = MockGpuHandle::new();
     let module = D3D12XModule::new();
     module.attach_graphics_backend(Arc::new(MockGraphicsBackend {
-        state: Arc::clone(&mock),
+        state: mock.clone(),
     }));
     module.attach_pipeline_resolver_factory(Arc::new(StaticPipelineResolverFactory));
     let dev = create_device_with_iid(&module, IID_ID3D12DEVICE);
@@ -144,10 +176,10 @@ fn direct_draw_and_dispatch_resolve_deferred_root_constants_against_embedded_pso
 #[test]
 fn direct_and_bundle_deferred_root_constants_merge_without_explicit_root_signature() {
     clear_com_vtables();
-    let mock = Arc::new(Mutex::new(MockGpuState::default()));
+    let mock = MockGpuHandle::new();
     let module = D3D12XModule::new();
     module.attach_graphics_backend(Arc::new(MockGraphicsBackend {
-        state: Arc::clone(&mock),
+        state: mock.clone(),
     }));
     module.attach_pipeline_resolver_factory(Arc::new(StaticPipelineResolverFactory));
     let dev = create_device_with_iid(&module, IID_ID3D12DEVICE);
@@ -224,10 +256,10 @@ fn set_root_32bit_constant_rejects_missing_arguments() {
 #[test]
 fn set_root_signature_clears_prior_deferred_root_constants_on_direct_list() {
     clear_com_vtables();
-    let mock = Arc::new(Mutex::new(MockGpuState::default()));
+    let mock = MockGpuHandle::new();
     let module = D3D12XModule::new();
     module.attach_graphics_backend(Arc::new(MockGraphicsBackend {
-        state: Arc::clone(&mock),
+        state: mock.clone(),
     }));
     module.attach_pipeline_resolver_factory(Arc::new(StaticPipelineResolverFactory));
     let dev = create_device_with_iid(&module, IID_ID3D12DEVICE);

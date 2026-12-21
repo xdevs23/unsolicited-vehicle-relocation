@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::Arc;
 
 use uvr_bridge_abi::{ComInterfaceId, clear_com_vtables};
 use uvr_gfx_core::{GraphicsBackendConsumer, PipelineResolverFactoryConsumer, RecordedGpuOp};
@@ -18,7 +18,7 @@ use crate::abi::{
 use crate::guids::IID_ID3D12DEVICE;
 use crate::pso_abi::{D3D12ComputePipelineStateDescRaw, D3D12GraphicsPipelineStateDescRaw};
 use crate::srv_decode::{D3D12_SRV_DIMENSION_TEXTURE2D, D3D12ShaderResourceViewDescRaw};
-use crate::tests::mock_gfx::{MockGpuState, MockGraphicsBackend};
+use crate::tests::mock_gfx::{MockGpuHandle, MockGraphicsBackend};
 use crate::tests::pso_tests::{bytecode_ref, make_dummy_dxbc};
 use crate::tests::render_present_tests::{committed_resource, ok_slot, tex2d_desc};
 use crate::tests::uma_device_tests::StaticPipelineResolverFactory;
@@ -26,7 +26,7 @@ use crate::tests::{create_com_obj, create_device_with_iid, make_proxy, ptr_u64};
 
 struct BatchScene {
     module: D3D12XModule,
-    mock: Arc<Mutex<MockGpuState>>,
+    mock: MockGpuHandle,
     rtv0: u64,
     rtv1: u64,
     dsv0: u64,
@@ -40,13 +40,6 @@ struct BatchScene {
     alloc: CreatedComObject,
     cmd: CreatedComObject,
     owned: Vec<CreatedComObject>,
-}
-
-fn lock_mock(mock: &Arc<Mutex<MockGpuState>>) -> MutexGuard<'_, MockGpuState> {
-    match mock.lock() {
-        Ok(guard) => guard,
-        Err(err) => panic!("mock state poisoned: {err}"),
-    }
 }
 
 fn create_heap(
@@ -166,10 +159,10 @@ fn create_batch_execution_objects(
 
 fn setup_batch_scene() -> BatchScene {
     clear_com_vtables();
-    let mock = Arc::new(Mutex::new(MockGpuState::new()));
+    let mock = MockGpuHandle::new();
     let module = D3D12XModule::new();
     module.attach_graphics_backend(Arc::new(MockGraphicsBackend {
-        state: Arc::clone(&mock),
+        state: mock.clone(),
     }));
     module.attach_pipeline_resolver_factory(Arc::new(StaticPipelineResolverFactory));
     let dev = create_device_with_iid(&module, IID_ID3D12DEVICE);
@@ -285,8 +278,9 @@ fn close_execute_and_take_ops(s: &BatchScene) -> Vec<RecordedGpuOp> {
     let cmd_p = make_proxy(ComInterfaceId::D3D12GraphicsCommandList, s.cmd.handle);
     let lists = [ptr_u64(&raw const cmd_p)];
     ok_slot(&s.module, s.queue, 10, &[1, ptr_u64(lists.as_ptr())]);
-    let mut guard = lock_mock(&s.mock);
-    std::mem::take(&mut guard.submitted_ops)
+    let ops = s.mock.snapshot().submitted_ops;
+    s.mock.clear_submitted_ops();
+    ops
 }
 
 fn reset_for_gfx(s: &BatchScene) {

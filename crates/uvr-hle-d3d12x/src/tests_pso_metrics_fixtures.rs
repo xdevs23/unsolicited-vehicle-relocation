@@ -2,9 +2,11 @@
 
 use std::collections::HashSet;
 use std::num::NonZeroU64;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Barrier, Mutex};
 use std::thread::ThreadId;
+
+use uvr_actor::ConsistentCell;
 
 use uvr_gfx_core::{
     ContentDigest, DrawVariantKey, FrameOptimizationReport, FramePaceSample, GfxError,
@@ -21,31 +23,25 @@ use crate::pso_resolve::SubmittedPipelineJob;
 
 pub(super) struct RecordingTelemetrySink {
     enabled: AtomicBool,
-    dx_metrics: Mutex<Vec<(DxMetricKind, u64)>>,
-    activities: Mutex<Vec<(u64, Option<ShaderCompileActivity>)>>,
+    dx_metrics: ConsistentCell<Vec<(DxMetricKind, u64)>>,
+    activities: ConsistentCell<Vec<(u64, Option<ShaderCompileActivity>)>>,
 }
 
 impl RecordingTelemetrySink {
     pub(super) fn new(enabled: bool) -> Self {
         Self {
             enabled: AtomicBool::new(enabled),
-            dx_metrics: Mutex::new(Vec::new()),
-            activities: Mutex::new(Vec::new()),
+            dx_metrics: ConsistentCell::new(Vec::new()),
+            activities: ConsistentCell::new(Vec::new()),
         }
     }
 
     pub(super) fn dx_metrics(&self) -> Vec<(DxMetricKind, u64)> {
-        let Ok(guard) = self.dx_metrics.lock() else {
-            panic!("dx_metrics lock poisoned");
-        };
-        guard.clone()
+        (*self.dx_metrics.read()).clone()
     }
 
     pub(super) fn activities(&self) -> Vec<(u64, Option<ShaderCompileActivity>)> {
-        let Ok(guard) = self.activities.lock() else {
-            panic!("activities lock poisoned");
-        };
-        guard.clone()
+        (*self.activities.read()).clone()
     }
 
     pub(super) fn count_metric(&self, target: DxMetricKind) -> u64 {
@@ -63,9 +59,11 @@ impl TelemetrySink for RecordingTelemetrySink {
     }
 
     fn record_dx_metric(&self, kind: DxMetricKind, count: u64) {
-        if let Ok(mut guard) = self.dx_metrics.lock() {
-            guard.push((kind, count));
-        }
+        self.dx_metrics.modify(|current| {
+            let mut next = current.clone();
+            next.push((kind, count));
+            (next, ())
+        });
     }
 
     fn dx_trace_enabled(&self) -> bool {
@@ -81,9 +79,11 @@ impl TelemetrySink for RecordingTelemetrySink {
     fn record_missing_api(&self, _event: MissingApiEvent<'_>) {}
 
     fn set_shader_compile_activity(&self, token: u64, activity: Option<ShaderCompileActivity>) {
-        if let Ok(mut guard) = self.activities.lock() {
-            guard.push((token, activity));
-        }
+        self.activities.modify(|current| {
+            let mut next = current.clone();
+            next.push((token, activity));
+            (next, ())
+        });
     }
 }
 
@@ -94,9 +94,9 @@ pub(super) struct StubResolver {
     pub(super) calls: AtomicUsize,
     pub(super) snapshot_persists: AtomicUsize,
     pub(super) snapshot_schedules: AtomicUsize,
-    barrier: Option<Barrier>,
+    barrier: Option<crate::tests::direct::ActorBarrier>,
     pub(super) leaders: AtomicUsize,
-    pub(super) threads: Mutex<HashSet<ThreadId>>,
+    pub(super) threads: ConsistentCell<HashSet<ThreadId>>,
 }
 
 impl StubResolver {
@@ -110,7 +110,7 @@ impl StubResolver {
             snapshot_schedules: AtomicUsize::new(0),
             barrier: None,
             leaders: AtomicUsize::new(0),
-            threads: Mutex::new(HashSet::new()),
+            threads: ConsistentCell::new(HashSet::new()),
         }
     }
 
@@ -130,7 +130,7 @@ impl StubResolver {
 
     pub(super) fn with_barrier(count: usize) -> Self {
         Self {
-            barrier: Some(Barrier::new(count)),
+            barrier: Some(crate::tests::direct::ActorBarrier::new(count)),
             ..Self::new(false)
         }
     }
@@ -152,11 +152,13 @@ impl PipelineResolver for StubResolver {
         _variant: &DrawVariantKey,
         _stages: &[StageBytecodeRef<'_>],
     ) -> Result<ResolvedPipeline, GfxError> {
-        if let Ok(mut guard) = self.threads.lock() {
-            guard.extend([std::thread::current().id()]);
-        }
+        self.threads.modify(|current| {
+            let mut next = current.clone();
+            next.extend([std::thread::current().id()]);
+            (next, ())
+        });
         if let Some(barrier) = &self.barrier
-            && barrier.wait().is_leader()
+            && barrier.wait_is_leader()
         {
             assert!(self.leaders.fetch_add(1, Ordering::SeqCst) < usize::MAX);
         }

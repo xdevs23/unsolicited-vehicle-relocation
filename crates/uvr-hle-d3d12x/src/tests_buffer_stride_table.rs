@@ -3,24 +3,35 @@
 #[path = "tests_buffer_stride_table_fixture.rs"]
 mod fixture;
 
+use std::sync::Arc;
+
 use uvr_bridge_abi::ComInterfaceId;
-use uvr_gfx_core::{BUFFER_STRIDE_TABLE_HEADER_BYTES, QueueRole, lookup_packed_buffer_stride};
+use uvr_gfx_core::{
+    BUFFER_STRIDE_TABLE_HEADER_BYTES, BufferStrideTableEntry, QueueRole, RecordedGpuOp,
+    lookup_packed_buffer_stride,
+};
 use uvr_guest_mem::GuestBuffer;
 
-use self::fixture::{create_committed_buffer, find_stride_bindings, setup_stride_dispatch_fixture};
-use crate::D3D12XModule;
+use self::fixture::{find_stride_bindings, setup_stride_dispatch_fixture};
+use super::{BufferStrideBatch, sync_buffer_stride_table};
+use crate::abi::{
+    D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_DIMENSION_BUFFER, D3D12ResourceDesc, DxgiSampleDesc,
+};
 use crate::descriptor_mem::{
     DescriptorSlotState, ResolvedVaTarget, decode_raw_descriptor_bytes_with_va,
 };
 use crate::device_descriptors::handle_create_srv_or_uav;
-use crate::error::HRESULT_S_OK;
-use crate::guids::IID_ID3D12DEVICE;
-use crate::queue_submit_prepare::{ExecutionContext, prepare_execution_submission};
+use crate::device_placed_srv::handle_create_placed_srv_x;
+use crate::error::{D3D12XError, HRESULT_E_INVALIDARG, HRESULT_S_OK};
+use crate::queue_submit_prepare::prepare_execution_submission;
 use crate::srv_decode::{
-    D3D12_SRV_DIMENSION_BUFFER, D3D12ShaderResourceViewDescRaw, D3D12UnorderedAccessViewDescRaw,
+    D3D12_SRV_DIMENSION_BUFFER, D3D12PlacementSrvDescRaw, D3D12ShaderResourceViewDescRaw,
+    D3D12UnorderedAccessViewDescRaw,
 };
 use crate::state::CbvSrvUavDescriptor;
-use crate::tests::{create_device_with_iid, make_proxy, ptr_u64};
+use crate::tests::direct::DirectTables;
+use crate::tests::mock_gfx::{MockGpuHandle, MockGraphicsBackend};
+use crate::tests::{make_proxy, ptr_u64};
 
 fn make_vsharp_bytes(gpu_va: u64, stride: u32, num_records: u32, oob_select: u32) -> [u8; 32] {
     let w0 = u32::try_from(gpu_va & 0xFFFF_FFFF).unwrap_or(0);
@@ -61,9 +72,22 @@ fn read_tagged_32(buf: &GuestBuffer, offset: usize) -> [u8; 32] {
 
 #[test]
 fn srv_and_uav_preserve_structure_byte_stride_through_tagged_descriptor_round_trip() {
-    let module = D3D12XModule::new();
-    let dev = create_device_with_iid(&module, IID_ID3D12DEVICE);
-    let buf = create_committed_buffer(&module, dev, 256);
+    let mut dt = DirectTables::new();
+    let dev = dt.create_device(None, None);
+    let buf_desc = D3D12ResourceDesc {
+        dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        width: 256,
+        height: 1,
+        depth_or_array_size: 1,
+        mip_levels: 1,
+        sample_desc: DxgiSampleDesc {
+            count: 1,
+            quality: 0,
+        },
+        layout: 1,
+        ..D3D12ResourceDesc::default()
+    };
+    let buf = dt.committed_resource(dev, D3D12_HEAP_TYPE_DEFAULT, &buf_desc);
     let res_proxy = make_proxy(ComInterfaceId::D3D12Resource, buf.handle);
 
     let srv_desc = D3D12ShaderResourceViewDescRaw {
@@ -89,7 +113,7 @@ fn srv_and_uav_preserve_structure_byte_stride_through_tagged_descriptor_round_tr
 
     assert_eq!(
         handle_create_srv_or_uav(
-            &module.inner,
+            &mut dt.tables,
             dev.handle,
             &[
                 ptr_u64(&raw const res_proxy),
@@ -104,7 +128,7 @@ fn srv_and_uav_preserve_structure_byte_stride_through_tagged_descriptor_round_tr
     );
     assert_eq!(
         handle_create_srv_or_uav(
-            &module.inner,
+            &mut dt.tables,
             dev.handle,
             &[
                 ptr_u64(&raw const res_proxy),
@@ -139,6 +163,116 @@ fn srv_and_uav_preserve_structure_byte_stride_through_tagged_descriptor_round_tr
             stride: 16,
         }))
     );
+
+    dt.release_com(buf.iface_id, buf.handle);
+    dt.release_com(dev.iface_id, dev.handle);
+}
+
+#[test]
+fn tagged_descriptor_rejects_stride_overflow_and_stray_high_bits_on_non_buffer_kinds() {
+    let mut dt = DirectTables::new();
+    let dev = dt.create_device(None, None);
+    let buf_desc = D3D12ResourceDesc {
+        dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        width: 1 << 25,
+        height: 1,
+        depth_or_array_size: 1,
+        mip_levels: 1,
+        sample_desc: DxgiSampleDesc {
+            count: 1,
+            quality: 0,
+        },
+        layout: 1,
+        ..D3D12ResourceDesc::default()
+    };
+    let buf = dt.committed_resource(dev, D3D12_HEAP_TYPE_DEFAULT, &buf_desc);
+    let res_proxy = make_proxy(ComInterfaceId::D3D12Resource, buf.handle);
+    let Ok(storage) = GuestBuffer::new_zeroed(32) else {
+        panic!("guest buffer alloc failed");
+    };
+    let overflow_srv = D3D12ShaderResourceViewDescRaw {
+        view_dimension: D3D12_SRV_DIMENSION_BUFFER,
+        shader_4_component_mapping: 0x1688,
+        payload_u64: 0,
+        payload_w2: 1,
+        payload_w3: 1 << 24,
+        ..D3D12ShaderResourceViewDescRaw::default()
+    };
+    assert_eq!(
+        handle_create_srv_or_uav(
+            &mut dt.tables,
+            dev.handle,
+            &[
+                ptr_u64(&raw const res_proxy),
+                ptr_u64(&raw const overflow_srv),
+                storage.addr(),
+            ],
+            false,
+            true,
+        )
+        .return_value,
+        HRESULT_E_INVALIDARG
+    );
+
+    let overflow_placed = D3D12PlacementSrvDescRaw {
+        srv: overflow_srv,
+        gpu_va: 0x0000_0700_0000_1000,
+    };
+    assert_eq!(
+        handle_create_placed_srv_x(
+            &dt.services,
+            &mut dt.tables,
+            dev.handle,
+            &[
+                ptr_u64(&raw const buf_desc),
+                ptr_u64(&raw const overflow_placed),
+                storage.addr(),
+            ],
+            true,
+        )
+        .return_value,
+        HRESULT_E_INVALIDARG
+    );
+
+    let mut corrupt_image = [0u8; 32];
+    corrupt_image[0..4].copy_from_slice(&0x5556_5244u32.to_ne_bytes());
+    corrupt_image[4..8].copy_from_slice(&((1u32 << 8) | 3u32).to_ne_bytes());
+    assert_eq!(
+        decode_raw_descriptor_bytes_with_va(corrupt_image, |_| None),
+        None
+    );
+
+    let mut corrupt_null = [0u8; 32];
+    corrupt_null[0..4].copy_from_slice(&0x5556_5244u32.to_ne_bytes());
+    corrupt_null[4..8].copy_from_slice(&((2u32 << 8) | 5u32).to_ne_bytes());
+    assert_eq!(
+        decode_raw_descriptor_bytes_with_va(corrupt_null, |_| None),
+        None
+    );
+    dt.release_com(buf.iface_id, buf.handle);
+    dt.release_com(dev.iface_id, dev.handle);
+}
+
+#[test]
+fn sync_buffer_stride_table_rejects_non_bind_op_index() {
+    let backend = MockGraphicsBackend {
+        state: MockGpuHandle::new(),
+    };
+    let mut dt = DirectTables::new();
+    let dev = dt.create_device(Some(&backend), None);
+    let mut batch = BufferStrideBatch::new(4);
+    batch.record_bind(
+        0,
+        &[BufferStrideTableEntry {
+            binding: 0,
+            stride_bytes: 16,
+        }],
+    );
+    let mut ops = vec![RecordedGpuOp::EndRendering];
+    let mut flushes = Vec::new();
+    let res = sync_buffer_stride_table(&mut dt.tables, dev.handle, batch, &mut ops, &mut flushes);
+    assert!(matches!(res, Err(D3D12XError::RuntimeFault)));
+    dt.release_com(dev.iface_id, dev.handle);
 }
 
 #[test]
@@ -189,20 +323,20 @@ fn decode_gfx10_vsharp_extracts_stride_for_all_oob_select_modes() {
 #[test]
 fn dispatch_submission_binds_sorted_deduped_stride_table_only_when_pipeline_uses_it() {
     let fx = setup_stride_dispatch_fixture();
-    let ops = vec![
+    let ops: Arc<[crate::state::RecordedCmdOp]> = Arc::from(vec![
         fx.make_dispatch(fx.stride_digest, fx.heap_gpu_a),
         fx.make_dispatch(fx.stride_digest, fx.heap_gpu_a),
         fx.make_dispatch(fx.stride_digest, fx.heap_gpu_b),
         fx.make_dispatch(fx.plain_digest, fx.heap_gpu_a),
-    ];
-    let exec_ctx = ExecutionContext {
-        queue_handle: fx.queue_handle,
-        dev_handle: fx.dev_handle,
-        role: QueueRole::Compute,
-        recorded_ops: &ops,
-        live_guest_mem: false,
-    };
-    let Ok(prepared) = prepare_execution_submission(&fx.module.inner, &exec_ctx) else {
+    ]);
+    let Ok(prepared) = prepare_execution_submission(
+        &fx.module.inner,
+        fx.queue.handle,
+        fx.dev.handle,
+        QueueRole::Compute,
+        ops,
+        false,
+    ) else {
         panic!("prepare_execution_submission must succeed");
     };
     let Some(sub) = prepared.submission.as_ref() else {
@@ -242,11 +376,14 @@ fn dispatch_submission_binds_sorted_deduped_stride_table_only_when_pipeline_uses
     assert_eq!(lookup_packed_buffer_stride(&words0, b2), 32);
     assert_eq!(decode_stride_slice(packed, off2, len2), vec![0, 0]);
 
-    if let Some(reservation) = prepared.buffer_stride_table_reservation
-        && let Ok(mut tables) = fx.module.inner.lock_tables()
-        && let Some(d) = tables.devices.get_mut(&fx.dev_handle)
-    {
-        d.buffer_stride_table
-            .release_reservation(reservation.release_token());
+    if let Some(reservation) = prepared.buffer_stride_table_reservation {
+        assert!(
+            fx.module
+                .inner
+                .tables
+                .release_buffer_stride_table_reservation(fx.dev.handle, reservation.release_token())
+                .is_ok()
+        );
     }
+    fx.release_all();
 }

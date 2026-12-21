@@ -14,8 +14,8 @@ use crate::cmdlist_draw::{find_bound_sampler_heap, trim_trailing_zeros};
 use crate::error::{D3D12XError, HRESULT_E_INVALIDARG, HRESULT_S_OK};
 use crate::object_com::{com_err, com_ok};
 use crate::state::{
-    BoundRootView, BundleRootConstantOverlay, CommandListState, D3D12XInner, ObjectTables,
-    RecordedCmdOp, RecordedDispatchState, RecordedDrawState, RecordedIndirectTarget, RecordedTouch,
+    BoundRootView, BundleRootConstantOverlay, CommandListState, ObjectTables, RecordedCmdOp,
+    RecordedDispatchState, RecordedDrawState, RecordedIndirectTarget, RecordedTouch,
     apply_root_constant_overlay,
 };
 
@@ -408,7 +408,11 @@ fn apply_bundle_final_state(
     Ok(())
 }
 
-pub(crate) fn cmd_execute_bundle(inner: &D3D12XInner, handle: u64, args: &[u64]) -> ComCallOutcome {
+pub(crate) fn cmd_execute_bundle(
+    tables: &mut ObjectTables,
+    handle: u64,
+    args: &[u64],
+) -> ComCallOutcome {
     let Some(&bundle_ptr) = args.first() else {
         return com_ok(HRESULT_E_INVALIDARG);
     };
@@ -421,10 +425,6 @@ pub(crate) fn cmd_execute_bundle(inner: &D3D12XInner, handle: u64, args: &[u64])
     if bundle_handle == handle {
         return com_ok(HRESULT_E_INVALIDARG);
     }
-    let mut tables = match inner.lock_tables() {
-        Ok(guard) => guard,
-        Err(err) => return com_err(&err),
-    };
     let Some(bundle) = tables.command_lists.get(&bundle_handle) else {
         return com_err(&D3D12XError::UnknownHandle {
             handle: bundle_handle,
@@ -465,7 +465,7 @@ pub(crate) fn cmd_execute_bundle(inner: &D3D12XInner, handle: u64, args: &[u64])
         descriptor_heaps,
         root_signatures,
         ..
-    } = &mut *tables;
+    } = tables;
     let cmd = match require_open_cmd(command_lists.get_mut(&handle), handle) {
         Ok(c) => c,
         Err(outcome) => return outcome,

@@ -21,10 +21,13 @@ use crate::object_com::{
 };
 use crate::queue_flush::bump_buffer_dirty_generation;
 use crate::resource_materialize::ensure_resource_backing_gpu;
-use crate::resource_subresource::{write_buffer_subresource, write_image_subresource};
-use crate::state::{D3D12XInner, ResourceState};
+use crate::resource_subresource::{
+    build_unmap_buffer_upload, write_buffer_subresource, write_image_subresource,
+};
+use crate::state::{D3D12XInner, ObjectTables};
+use crate::state_services::D3D12XServices;
+use crate::tables_msg::{BufferUploadJob, ResourceWriteSubresourceOutcome};
 use crate::uma_image_sync::mark_cpu_dirty_image;
-use crate::uma_read::read_live_uma_bytes;
 
 pub fn invoke_resource(
     inner: &D3D12XInner,
@@ -32,16 +35,32 @@ pub fn invoke_resource(
     slot: u16,
     args: &[u64],
 ) -> ComCallOutcome {
+    match slot {
+        9 => resource_unmap(inner, handle, args),
+        12 => resource_write_subresource(inner, handle, args),
+        13 => resource_read_subresource(inner, handle, args),
+        15 => resource_get_protected_session(args),
+        0 | 3..=8 | 10 | 11 | 14 | 16 => inner
+            .tables
+            .invoke_resource_pure(handle, slot, args)
+            .unwrap_or_else(|err| com_err(&err)),
+        _ => com_not_impl(),
+    }
+}
+
+pub(crate) fn invoke_resource_pure_on_tables(
+    services: &D3D12XServices,
+    tables: &mut ObjectTables,
+    handle: u64,
+    slot: u16,
+    args: &[u64],
+) -> ComCallOutcome {
     if matches!(slot, 0 | 3..=7) {
-        let mut tables = match inner.lock_tables() {
-            Ok(guard) => guard,
-            Err(err) => return com_err(&err),
-        };
         let Some(res) = tables.resources.get_mut(&handle) else {
             return com_err(&D3D12XError::UnknownHandle { handle });
         };
         if let Some(outcome) = handle_object_slot(
-            inner,
+            services,
             &mut res.meta,
             &ObjectSlotTarget {
                 iface: ComInterfaceId::D3D12Resource,
@@ -57,25 +76,17 @@ pub fn invoke_resource(
     }
 
     match slot {
-        8 => resource_map(inner, handle, args),
-        9 => resource_unmap(inner, handle, args),
-        10 => resource_get_desc(inner, handle, args),
-        11 => resource_get_gpu_va(inner, handle),
-        12 => resource_write_subresource(inner, handle, args),
-        13 => resource_read_subresource(inner, handle, args),
-        14 => resource_get_heap_properties(inner, handle, args),
-        15 => resource_get_protected_session(args),
-        16 => resource_get_desc1(inner, handle, args),
+        8 => resource_map_on_tables(tables, handle, args),
+        10 => resource_get_desc_on_tables(tables, handle, args),
+        11 => resource_get_gpu_va_on_tables(tables, handle),
+        14 => resource_get_heap_properties_on_tables(tables, handle, args),
+        16 => resource_get_desc1_on_tables(tables, handle, args),
         _ => com_not_impl(),
     }
 }
 
-fn resource_map(inner: &D3D12XInner, handle: u64, args: &[u64]) -> ComCallOutcome {
+fn resource_map_on_tables(tables: &mut ObjectTables, handle: u64, args: &[u64]) -> ComCallOutcome {
     let pp_data = args.get(2).copied().unwrap_or(0);
-    let mut tables = match inner.lock_tables() {
-        Ok(guard) => guard,
-        Err(err) => return com_err(&err),
-    };
     let Some(res) = tables.resources.get_mut(&handle) else {
         return com_err(&D3D12XError::UnknownHandle { handle });
     };
@@ -114,64 +125,68 @@ fn resource_map(inner: &D3D12XInner, handle: u64, args: &[u64]) -> ComCallOutcom
     com_ok(HRESULT_S_OK)
 }
 
-type BufferUploadSlice = (BufferHandle, u64, Vec<u8>);
-
-fn build_unmap_buffer_upload(
-    res: &ResourceState,
+pub(crate) fn check_unmap_materialize_on_tables(
+    tables: &ObjectTables,
+    handle: u64,
     written_range: Option<D3D12Range>,
-) -> Result<Option<BufferUploadSlice>, ComCallOutcome> {
-    let Some(buf) = res.gpu_buffer else {
-        return Ok(None);
+) -> Result<bool, ComCallOutcome> {
+    match tables.resources.get(&handle) {
+        None => Err(com_err(&D3D12XError::UnknownHandle { handle })),
+        Some(res) if res.map_count == 0 => Err(com_ok(HRESULT_E_INVALIDARG)),
+        Some(res) if written_range.is_some_and(|r| r.end < r.begin || r.end > res.byte_size) => {
+            Err(com_ok(HRESULT_E_INVALIDARG))
+        }
+        Some(res) => Ok(res.desc.dimension == D3D12_RESOURCE_DIMENSION_BUFFER
+            && res.gpu_buffer.is_none()
+            && res.gpu_device.is_some()
+            && !res.backing_flags.backing_failed()
+            && written_range.is_none_or(|r| r.end > r.begin)),
+    }
+}
+
+pub(crate) fn commit_unmap_on_tables(
+    tables: &mut ObjectTables,
+    handle: u64,
+    written_range: Option<D3D12Range>,
+) -> Result<Option<BufferUploadJob>, ComCallOutcome> {
+    let Some(res) = tables.resources.get_mut(&handle) else {
+        return Err(com_err(&D3D12XError::UnknownHandle { handle }));
     };
-    if let Some(backing) = res.cpu_backing.as_ref() {
-        let (begin, end) = match written_range {
-            Some(r) if r.end > r.begin => {
-                let Ok(b) = usize::try_from(r.begin) else {
-                    return Err(com_ok(HRESULT_E_INVALIDARG));
-                };
-                let Ok(e) = usize::try_from(r.end) else {
-                    return Err(com_ok(HRESULT_E_INVALIDARG));
-                };
-                if e > backing.len() {
-                    return Err(com_ok(HRESULT_E_INVALIDARG));
-                }
-                (b, e)
-            }
-            Some(_) => (0, 0),
-            None => (0, backing.len()),
-        };
-        if end <= begin {
-            return Ok(None);
-        }
-        let Ok(offset_u64) = u64::try_from(begin) else {
-            return Err(com_ok(HRESULT_E_INVALIDARG));
-        };
-        return Ok(backing
-            .read_at(begin, end - begin)
-            .map(|bytes| (buf, offset_u64, bytes)));
+    let Some(next_map_count) = res.map_count.checked_sub(1) else {
+        return Err(com_ok(HRESULT_E_INVALIDARG));
+    };
+    let is_image = res.desc.dimension != D3D12_RESOURCE_DIMENSION_BUFFER;
+    let dirty_image = res.gpu_image.map(|img| (res.device_handle, img));
+    let dirty_buffer = (!is_image)
+        .then(|| res.gpu_buffer.map(|buf| (res.device_handle, buf)))
+        .flatten();
+    let gpu_device = res.gpu_device.clone();
+    let slice_job = build_unmap_buffer_upload(res, written_range)?;
+    res.map_count = next_map_count;
+    if is_image && dirty_image.is_none() && written_range.is_none_or(|r| r.end > r.begin) {
+        res.backing_flags.set_pending_cpu_image_dirty();
     }
-    if res.is_uma_backed && res.gpu_va != 0 {
-        let (begin_u64, end_u64) = match written_range {
-            Some(r) if r.end > r.begin => (r.begin, r.end),
-            Some(_) => (0, 0),
-            None => (0, res.byte_size),
-        };
-        if end_u64 <= begin_u64 {
-            return Ok(None);
-        }
-        let Some(src_addr) = res.gpu_va.checked_add(begin_u64) else {
-            return Err(com_ok(HRESULT_E_INVALIDARG));
-        };
-        let Ok(len) = usize::try_from(end_u64 - begin_u64) else {
-            return Err(com_ok(HRESULT_E_INVALIDARG));
-        };
-        return match read_live_uma_bytes(src_addr, len, None) {
-            Ok(Some(bytes)) => Ok(Some((buf, begin_u64, bytes))),
-            Ok(None) => Ok(None),
-            Err(err) => Err(com_err(&err)),
-        };
+    if let Some((dev_handle, buf)) = dirty_buffer
+        && written_range.is_none_or(|r| r.end > r.begin)
+    {
+        bump_buffer_dirty_generation(tables, dev_handle, buf);
     }
-    Ok(None)
+    if let Some((dev_handle, img)) = dirty_image {
+        let is_gpu_written = tables
+            .devices
+            .get(&dev_handle)
+            .and_then(|dev| dev.image_sync.get(&img))
+            .is_some_and(|sync| sync.gpu_written);
+        let should_mark_dirty = if is_gpu_written {
+            written_range.is_some_and(|r| r.end > r.begin)
+        } else {
+            written_range.is_none_or(|r| r.end > r.begin)
+        };
+        if should_mark_dirty {
+            mark_cpu_dirty_image(tables, dev_handle, img);
+        }
+    }
+    Ok(gpu_device.zip(slice_job))
 }
 
 fn resource_unmap(inner: &D3D12XInner, handle: u64, args: &[u64]) -> ComCallOutcome {
@@ -186,78 +201,20 @@ fn resource_unmap(inner: &D3D12XInner, handle: u64, args: &[u64]) -> ComCallOutc
         None
     };
 
-    let mut tables = match inner.lock_tables() {
-        Ok(guard) => guard,
+    let needs_buffer_materialize = match inner.tables.check_unmap_materialize(handle, written_range)
+    {
+        Ok(Ok(needs)) => needs,
+        Ok(Err(outcome)) => return outcome,
         Err(err) => return com_err(&err),
     };
-    let needs_buffer_materialize = match tables.resources.get(&handle) {
-        None => return com_err(&D3D12XError::UnknownHandle { handle }),
-        Some(res) if res.map_count == 0 => return com_ok(HRESULT_E_INVALIDARG),
-        Some(res) if written_range.is_some_and(|r| r.end < r.begin || r.end > res.byte_size) => {
-            return com_ok(HRESULT_E_INVALIDARG);
-        }
-        Some(res) => {
-            res.desc.dimension == D3D12_RESOURCE_DIMENSION_BUFFER
-                && res.gpu_buffer.is_none()
-                && res.gpu_device.is_some()
-                && !res.backing_flags.backing_failed()
-                && written_range.is_none_or(|r| r.end > r.begin)
-        }
-    };
-    if needs_buffer_materialize {
-        drop(tables);
-        if let Err(err) = ensure_resource_backing_gpu(inner, handle) {
-            return com_err(&err);
-        }
-        tables = match inner.lock_tables() {
-            Ok(guard) => guard,
-            Err(err) => return com_err(&err),
-        };
+    if needs_buffer_materialize && let Err(err) = ensure_resource_backing_gpu(inner, handle) {
+        return com_err(&err);
     }
 
-    let upload_job = {
-        let Some(res) = tables.resources.get_mut(&handle) else {
-            return com_err(&D3D12XError::UnknownHandle { handle });
-        };
-        let Some(next_map_count) = res.map_count.checked_sub(1) else {
-            return com_ok(HRESULT_E_INVALIDARG);
-        };
-        let is_image = res.desc.dimension != D3D12_RESOURCE_DIMENSION_BUFFER;
-        let dirty_image = res.gpu_image.map(|img| (res.device_handle, img));
-        let dirty_buffer = (!is_image)
-            .then(|| res.gpu_buffer.map(|buf| (res.device_handle, buf)))
-            .flatten();
-        let gpu_device = res.gpu_device.clone();
-        let slice_job = match build_unmap_buffer_upload(res, written_range) {
-            Ok(job) => job,
-            Err(outcome) => return outcome,
-        };
-        res.map_count = next_map_count;
-        if is_image && dirty_image.is_none() && written_range.is_none_or(|r| r.end > r.begin) {
-            res.backing_flags.set_pending_cpu_image_dirty();
-        }
-        if let Some((dev_handle, buf)) = dirty_buffer
-            && written_range.is_none_or(|r| r.end > r.begin)
-        {
-            bump_buffer_dirty_generation(&mut tables, dev_handle, buf);
-        }
-        if let Some((dev_handle, img)) = dirty_image {
-            let is_gpu_written = tables
-                .devices
-                .get(&dev_handle)
-                .and_then(|dev| dev.image_sync.get(&img))
-                .is_some_and(|sync| sync.gpu_written);
-            let should_mark_dirty = if is_gpu_written {
-                written_range.is_some_and(|r| r.end > r.begin)
-            } else {
-                written_range.is_none_or(|r| r.end > r.begin)
-            };
-            if should_mark_dirty {
-                mark_cpu_dirty_image(&mut tables, dev_handle, img);
-            }
-        }
-        drop(tables);
-        gpu_device.zip(slice_job)
+    let upload_job = match inner.tables.commit_unmap(handle, written_range) {
+        Ok(Ok(job)) => job,
+        Ok(Err(outcome)) => return outcome,
+        Err(err) => return com_err(&err),
     };
 
     if let Some((gpu_device, (buf_handle, offset, bytes))) = upload_job
@@ -288,36 +245,30 @@ fn upload_buffer_bytes(
     Ok(())
 }
 
-fn read_resource_desc(inner: &D3D12XInner, handle: u64, label: &str) -> D3D12ResourceDesc {
-    match inner.lock_tables() {
-        Ok(tables) => tables
-            .resources
-            .get(&handle)
-            .map_or_else(D3D12ResourceDesc::default, |res| res.desc),
-        Err(err) => {
-            eprintln!("uvr-hle-d3d12x: {label} error: {err}");
-            D3D12ResourceDesc::default()
-        }
-    }
-}
-
-fn resource_get_desc(inner: &D3D12XInner, handle: u64, args: &[u64]) -> ComCallOutcome {
-    let desc = read_resource_desc(inner, handle, "ID3D12Resource::GetDesc");
+fn resource_get_desc_on_tables(tables: &ObjectTables, handle: u64, args: &[u64]) -> ComCallOutcome {
+    let desc = tables
+        .resources
+        .get(&handle)
+        .map_or_else(D3D12ResourceDesc::default, |res| res.desc);
     // SAFETY: Caller passed hidden return pointer `ret_ptr` for `D3D12_RESOURCE_DESC` via MSVC x64 `sret` ABI.
     unsafe { write_sret(args.first().copied().unwrap_or(0), desc) }
 }
 
-fn resource_get_desc1(inner: &D3D12XInner, handle: u64, args: &[u64]) -> ComCallOutcome {
-    let desc1 = D3D12ResourceDesc1::from_desc(read_resource_desc(
-        inner,
-        handle,
-        "ID3D12Resource2::GetDesc1",
-    ));
+fn resource_get_desc1_on_tables(
+    tables: &ObjectTables,
+    handle: u64,
+    args: &[u64],
+) -> ComCallOutcome {
+    let desc = tables
+        .resources
+        .get(&handle)
+        .map_or_else(D3D12ResourceDesc::default, |res| res.desc);
+    let desc1 = D3D12ResourceDesc1::from_desc(desc);
     // SAFETY: Caller passed hidden return pointer `ret_ptr` for `D3D12_RESOURCE_DESC1` via MSVC x64 `sret` ABI.
     unsafe { write_sret(args.first().copied().unwrap_or(0), desc1) }
 }
 
-fn resource_get_protected_session(args: &[u64]) -> ComCallOutcome {
+pub(crate) fn resource_get_protected_session(args: &[u64]) -> ComCallOutcome {
     let out_ptr = args.get(1).copied().unwrap_or(0);
     if out_ptr != 0 {
         // SAFETY: Caller passed non-null `ppProtectedSession` (`void **`).
@@ -328,13 +279,76 @@ fn resource_get_protected_session(args: &[u64]) -> ComCallOutcome {
     com_ok(HRESULT_DXGI_ERROR_NOT_FOUND)
 }
 
-fn resource_get_gpu_va(inner: &D3D12XInner, handle: u64) -> ComCallOutcome {
-    let tables = match inner.lock_tables() {
-        Ok(guard) => guard,
-        Err(err) => return com_err(&err),
-    };
+fn resource_get_gpu_va_on_tables(tables: &ObjectTables, handle: u64) -> ComCallOutcome {
     let va = tables.resources.get(&handle).map_or(0, |r| r.gpu_va);
     com_ok(va)
+}
+
+pub(crate) fn write_subresource_on_tables(
+    tables: &mut ObjectTables,
+    handle: u64,
+    subresource: u32,
+    dst_box: Option<D3D12Box>,
+    src_ptr: u64,
+    src_row_pitch: u32,
+    src_depth_pitch: u32,
+) -> ResourceWriteSubresourceOutcome {
+    let Some(res) = tables.resources.get_mut(&handle) else {
+        return ResourceWriteSubresourceOutcome::Completed(com_err(&D3D12XError::UnknownHandle {
+            handle,
+        }));
+    };
+    if res.desc.dimension != D3D12_RESOURCE_DIMENSION_BUFFER {
+        let dev_handle = res.device_handle;
+        let existing_img = res.gpu_image;
+        let wrote = match write_image_subresource(
+            res,
+            subresource,
+            dst_box,
+            src_ptr,
+            src_row_pitch,
+            src_depth_pitch,
+        ) {
+            Ok(wrote) => wrote,
+            Err(D3D12XError::InvalidArgument) => {
+                return ResourceWriteSubresourceOutcome::Completed(com_ok(HRESULT_E_INVALIDARG));
+            }
+            Err(err) => return ResourceWriteSubresourceOutcome::Completed(com_err(&err)),
+        };
+        if wrote {
+            if let Some(img) = existing_img {
+                mark_cpu_dirty_image(tables, dev_handle, img);
+            } else {
+                res.backing_flags.set_pending_cpu_image_dirty();
+            }
+        }
+        return ResourceWriteSubresourceOutcome::Completed(com_ok(HRESULT_S_OK));
+    }
+    let data = match write_buffer_subresource(res, src_ptr, src_row_pitch) {
+        Ok(data) => data,
+        Err(D3D12XError::InvalidArgument) => {
+            return ResourceWriteSubresourceOutcome::Completed(com_ok(HRESULT_E_INVALIDARG));
+        }
+        Err(err) => return ResourceWriteSubresourceOutcome::Completed(com_err(&err)),
+    };
+    let dev_handle = res.device_handle;
+    let existing_buf = res.gpu_buffer;
+    let gpu_device = res.gpu_device.clone();
+    let needs_materialize = !data.is_empty()
+        && existing_buf.is_none()
+        && gpu_device.is_some()
+        && !res.backing_flags.backing_failed();
+    if !data.is_empty()
+        && let Some(buf) = existing_buf
+    {
+        bump_buffer_dirty_generation(tables, dev_handle, buf);
+    }
+    ResourceWriteSubresourceOutcome::BufferWritten {
+        data,
+        gpu_device,
+        gpu_buffer: existing_buf,
+        needs_materialize,
+    }
 }
 
 fn resource_write_subresource(inner: &D3D12XInner, handle: u64, args: &[u64]) -> ComCallOutcome {
@@ -355,78 +369,61 @@ fn resource_write_subresource(inner: &D3D12XInner, handle: u64, args: &[u64]) ->
     } else {
         None
     };
-    let (byte_size, gpu_device, gpu_buffer, needs_materialize) = {
-        let mut tables = match inner.lock_tables() {
-            Ok(guard) => guard,
+    let (data, gpu_device, gpu_buffer, needs_materialize) =
+        match inner.tables.write_resource_subresource(
+            handle,
+            subresource,
+            dst_box,
+            src_ptr,
+            src_row_pitch,
+            src_depth_pitch,
+        ) {
+            Ok(ResourceWriteSubresourceOutcome::Completed(outcome)) => return outcome,
+            Ok(ResourceWriteSubresourceOutcome::BufferWritten {
+                data,
+                gpu_device,
+                gpu_buffer,
+                needs_materialize,
+            }) => (data, gpu_device, gpu_buffer, needs_materialize),
             Err(err) => return com_err(&err),
         };
-        let Some(res) = tables.resources.get_mut(&handle) else {
-            return com_err(&D3D12XError::UnknownHandle { handle });
-        };
-        if res.desc.dimension != D3D12_RESOURCE_DIMENSION_BUFFER {
-            let dev_handle = res.device_handle;
-            let existing_img = res.gpu_image;
-            let wrote = match write_image_subresource(
-                res,
-                subresource,
-                dst_box,
-                src_ptr,
-                src_row_pitch,
-                src_depth_pitch,
-            ) {
-                Ok(wrote) => wrote,
-                Err(D3D12XError::InvalidArgument) => return com_ok(HRESULT_E_INVALIDARG),
-                Err(err) => return com_err(&err),
-            };
-            if wrote {
-                if let Some(img) = existing_img {
-                    mark_cpu_dirty_image(&mut tables, dev_handle, img);
-                } else {
-                    res.backing_flags.set_pending_cpu_image_dirty();
-                }
-            }
-            return com_ok(HRESULT_S_OK);
-        }
-        let data = match write_buffer_subresource(res, src_ptr, src_row_pitch) {
-            Ok(data) => data,
-            Err(D3D12XError::InvalidArgument) => return com_ok(HRESULT_E_INVALIDARG),
-            Err(err) => return com_err(&err),
-        };
-        let dev_handle = res.device_handle;
-        let existing_buf = res.gpu_buffer;
-        let gpu_dev = res.gpu_device.clone();
-        let needs_materialize = !data.is_empty()
-            && existing_buf.is_none()
-            && gpu_dev.is_some()
-            && !res.backing_flags.backing_failed();
-        if !data.is_empty()
-            && let Some(buf) = existing_buf
-        {
-            bump_buffer_dirty_generation(&mut tables, dev_handle, buf);
-        }
-        (data, gpu_dev, existing_buf, needs_materialize)
-    };
     let (gpu_device, gpu_buffer) = if needs_materialize {
         if let Err(err) = ensure_resource_backing_gpu(inner, handle) {
             return com_err(&err);
         }
-        let tables = match inner.lock_tables() {
-            Ok(guard) => guard,
+        match inner.tables.get_resource_buffer(handle) {
+            Ok(pair) => pair,
             Err(err) => return com_err(&err),
-        };
-        tables
-            .resources
-            .get(&handle)
-            .map_or((None, None), |res| (res.gpu_device.clone(), res.gpu_buffer))
+        }
     } else {
         (gpu_device, gpu_buffer)
     };
     if let (Some(gdev), Some(gbuf)) = (gpu_device, gpu_buffer)
-        && let Err(outcome) = upload_buffer_bytes(inner, gdev.as_ref(), gbuf, 0, &byte_size)
+        && let Err(outcome) = upload_buffer_bytes(inner, gdev.as_ref(), gbuf, 0, &data)
     {
         return outcome;
     }
     com_ok(HRESULT_S_OK)
+}
+
+pub(crate) fn read_subresource_on_tables(
+    tables: &ObjectTables,
+    handle: u64,
+    dst_row_pitch: u32,
+) -> Result<Vec<u8>, ComCallOutcome> {
+    let Some(res) = tables.resources.get(&handle) else {
+        return Err(com_err(&D3D12XError::UnknownHandle { handle }));
+    };
+    let Ok(len) = usize::try_from(res.byte_size) else {
+        return Err(com_err(&D3D12XError::OutOfMemory));
+    };
+    let copy_len = usize::try_from(dst_row_pitch).unwrap_or(len).min(len);
+    let data = if let Some(backing) = res.cpu_backing.as_ref() {
+        backing.read_at(0, copy_len).unwrap_or_default()
+    } else {
+        vec![0u8; copy_len]
+    };
+    Ok(data)
 }
 
 fn resource_read_subresource(inner: &D3D12XInner, handle: u64, args: &[u64]) -> ComCallOutcome {
@@ -435,23 +432,13 @@ fn resource_read_subresource(inner: &D3D12XInner, handle: u64, args: &[u64]) -> 
     if dst_ptr == 0 {
         return com_ok(HRESULT_E_INVALIDARG);
     }
-    let data = {
-        let tables = match inner.lock_tables() {
-            Ok(guard) => guard,
-            Err(err) => return com_err(&err),
-        };
-        let Some(res) = tables.resources.get(&handle) else {
-            return com_err(&D3D12XError::UnknownHandle { handle });
-        };
-        let Ok(len) = usize::try_from(res.byte_size) else {
-            return com_err(&D3D12XError::OutOfMemory);
-        };
-        let copy_len = usize::try_from(dst_row_pitch).unwrap_or(len).min(len);
-        if let Some(backing) = res.cpu_backing.as_ref() {
-            backing.read_at(0, copy_len).unwrap_or_default()
-        } else {
-            vec![0u8; copy_len]
-        }
+    let data = match inner
+        .tables
+        .read_resource_subresource(handle, dst_row_pitch)
+    {
+        Ok(Ok(data)) => data,
+        Ok(Err(outcome)) => return outcome,
+        Err(err) => return com_err(&err),
     };
     // SAFETY: Caller passed `pDstData` with at least `data.len()` writable bytes.
     if unsafe { write_slice(dst_ptr, &data) }.is_err() {
@@ -460,19 +447,17 @@ fn resource_read_subresource(inner: &D3D12XInner, handle: u64, args: &[u64]) -> 
     com_ok(HRESULT_S_OK)
 }
 
-fn resource_get_heap_properties(inner: &D3D12XInner, handle: u64, args: &[u64]) -> ComCallOutcome {
+fn resource_get_heap_properties_on_tables(
+    tables: &ObjectTables,
+    handle: u64,
+    args: &[u64],
+) -> ComCallOutcome {
     let props_ptr = args.first().copied().unwrap_or(0);
     let flags_ptr = args.get(1).copied().unwrap_or(0);
-    let (props, flags) = {
-        let tables = match inner.lock_tables() {
-            Ok(guard) => guard,
-            Err(err) => return com_err(&err),
-        };
-        let Some(res) = tables.resources.get(&handle) else {
-            return com_err(&D3D12XError::UnknownHandle { handle });
-        };
-        (res.heap_props, res.heap_flags)
+    let Some(res) = tables.resources.get(&handle) else {
+        return com_err(&D3D12XError::UnknownHandle { handle });
     };
+    let (props, flags) = (res.heap_props, res.heap_flags);
     if props_ptr != 0 {
         // SAFETY: Caller passed non-null `pHeapProperties` (`D3D12_HEAP_PROPERTIES *`).
         if unsafe { write_unaligned(props_ptr, props) }.is_err() {

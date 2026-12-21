@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: MIT
 
 use std::num::NonZeroU64;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use uvr_bridge_abi::{ComInterfaceId, clear_com_vtables};
 use uvr_gfx_core::{
     BindDescriptorsOp, DescriptorBindingWrite, DescriptorResourceRef, DrawVariantKey,
     FrameOptimizationReport, FramePaceSample, GfxError, GraphicsBackendConsumer, GraphicsDevice,
-    InlineSamplerBinding, PipelineCacheStats, PipelineHandle, PipelineResolver,
+    ImageUsageFlags, InlineSamplerBinding, PipelineCacheStats, PipelineHandle, PipelineResolver,
     PipelineResolverConfig, PipelineResolverFactory, PipelineResolverFactoryConsumer,
     PipelineStateDescriptor, PipelineTier, PresentSurfaceProviderConsumer, RecordedGpuOp,
     ResolvedPipeline, StageBytecodeRef,
@@ -15,11 +15,11 @@ use uvr_gfx_core::{
 use uvr_guest_mem::GuestBuffer;
 use uvr_runtime_core::{ComDispatcher, ComInvokeContext, ComInvokeOutcome, CreatedComObject};
 
-use super::{buf, create_exec_objects, heap, setup_mock, tex};
+use super::{buf_desc, create_exec_objects, heap, tex};
 use crate::D3D12XModule;
 use crate::abi::{
     D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-    D3D12_DESCRIPTOR_HEAP_TYPE_RTV, D3D12_HEAP_TYPE_UPLOAD,
+    D3D12_DESCRIPTOR_HEAP_TYPE_RTV, D3D12_HEAP_TYPE_DEFAULT, D3D12_HEAP_TYPE_UPLOAD,
     D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12DescriptorHeapDesc, descriptor_increment_size,
 };
 use crate::descriptor_mem::{
@@ -29,8 +29,9 @@ use crate::descriptor_table_cache::DescriptorTableCache;
 use crate::error::HRESULT_S_OK;
 use crate::guids::IID_ID3D12DEVICE;
 use crate::state::CbvSrvUavDescriptor;
-use crate::tests::mock_gfx::{MockGpuState, MockGraphicsBackend, MockPresentSurfaceProvider};
-use crate::tests::render_present_tests::ok_slot;
+use crate::tests::direct::DirectTables;
+use crate::tests::mock_gfx::{MockGpuHandle, MockGraphicsBackend, MockPresentSurfaceProvider};
+use crate::tests::render_present_tests::{ok_slot, tex2d_desc};
 use crate::tests::{create_device_with_iid, make_proxy, ptr_u64};
 
 const LIVE_CTX: ComInvokeContext = ComInvokeContext {
@@ -278,10 +279,11 @@ fn decode_gfx10_vsharp_with_stride_zero_stride_and_vertex_rejection() {
 
 #[test]
 fn mixed_table_bounded_scan_skips_zeroed_and_non_descriptor_slots_while_unbounded_stops() {
-    let (m, _mock, dev) = setup_mock();
-    let srv_tex = tex(&m, dev, 32, 0);
-    let mapped_buf = buf(&m, dev, D3D12_HEAP_TYPE_UPLOAD, 4096, 0);
-    let mapped_va = m
+    let mut dt = DirectTables::new();
+    let dev = dt.create_device(None, None);
+    let srv_tex = dt.committed_resource(dev, D3D12_HEAP_TYPE_DEFAULT, &tex2d_desc(32, 32, 28, 0));
+    let mapped_buf = dt.committed_resource(dev, D3D12_HEAP_TYPE_UPLOAD, &buf_desc(4096, 0));
+    let mapped_va = dt
         .invoke_com(mapped_buf.iface_id, mapped_buf.handle, 11, &[])
         .return_value;
 
@@ -290,15 +292,16 @@ fn mixed_table_bounded_scan_skips_zeroed_and_non_descriptor_slots_while_unbounde
     ));
     let inc_usize = usize::try_from(inc).unwrap_or(32);
     let ring_mem = new_guest_buf(6 * inc_usize);
-    let (ring_heap, ring_host, ring_gpu) = create_live_sv_heap(&m, dev, 6, &ring_mem);
+    let (ring_heap, ring_host, ring_gpu) = dt.create_live_heap(
+        dev,
+        D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+        6,
+        D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+        &ring_mem,
+    );
 
     let srv_p = make_proxy(ComInterfaceId::D3D12Resource, srv_tex.handle);
-    ok_live(
-        &m,
-        dev,
-        18,
-        &[ptr_u64(&raw const srv_p), 0, ring_host + inc],
-    );
+    dt.ok_live(dev, 18, &[ptr_u64(&raw const srv_p), 0, ring_host + inc]);
     let vsharp_mapped = encode_vsharp(mapped_va + 64, 16, 30, 0x0002_403C);
     assert!(ring_mem.write_at(2 * inc_usize, &vsharp_mapped));
     assert!(ring_mem.write_at(3 * inc_usize, &vertex_like_bytes()));
@@ -317,61 +320,58 @@ fn mixed_table_bounded_scan_skips_zeroed_and_non_descriptor_slots_while_unbounde
         is_uav: false,
         view: None,
     };
-    {
-        let Ok(t) = m.inner.lock_tables() else {
-            panic!("tables lock poisoned");
-        };
-        let expected = vec![(1, img_entry), (2, buf_entry(64, 480, 16))];
-        let mut cache = DescriptorTableCache::new(&t, dev.handle);
-        assert_eq!(
-            cache.get_or_scan(&t, ring_gpu, true, Some(3)).as_ref(),
-            expected.as_slice()
-        );
-        let mut expected_all = expected.clone();
-        expected_all.push((4, buf_entry(256, 128, 0)));
-        assert_eq!(
-            cache.get_or_scan(&t, ring_gpu, true, Some(6)).as_ref(),
-            expected_all.as_slice()
-        );
-        assert_eq!(cache.get_or_scan(&t, ring_gpu, true, None).as_ref(), &[]);
-    }
+    let expected = vec![(1, img_entry), (2, buf_entry(64, 480, 16))];
+    let mut cache = DescriptorTableCache::new(&dt.tables, dev.handle);
+    assert_eq!(
+        cache
+            .get_or_scan(&dt.tables, ring_gpu, true, Some(3))
+            .as_ref(),
+        expected.as_slice()
+    );
+    let mut expected_all = expected;
+    expected_all.push((4, buf_entry(256, 128, 0)));
+    assert_eq!(
+        cache
+            .get_or_scan(&dt.tables, ring_gpu, true, Some(6))
+            .as_ref(),
+        expected_all.as_slice()
+    );
+    assert_eq!(
+        cache.get_or_scan(&dt.tables, ring_gpu, true, None).as_ref(),
+        &[]
+    );
 
     let uma_va = 0x0000_7000_1234_0000u64;
     assert!(ring_mem.write_at(2 * inc_usize, &encode_vsharp(uma_va, 16, 30, 0x0002_403C)));
-    {
-        let Ok(t) = m.inner.lock_tables() else {
-            panic!("tables lock poisoned");
-        };
-        assert_eq!(
-            DescriptorTableCache::new(&t, dev.handle)
-                .get_or_scan(&t, ring_gpu, true, Some(3))
-                .as_ref(),
-            &[
-                (1, img_entry),
-                (
-                    2,
-                    CbvSrvUavDescriptor::RawUmaBuffer {
-                        gpu_va: uma_va,
-                        size: 480,
-                        stride: 16,
-                    },
-                ),
-            ]
-        );
-    }
+    assert_eq!(
+        DescriptorTableCache::new(&dt.tables, dev.handle)
+            .get_or_scan(&dt.tables, ring_gpu, true, Some(3))
+            .as_ref(),
+        &[
+            (1, img_entry),
+            (
+                2,
+                CbvSrvUavDescriptor::RawUmaBuffer {
+                    gpu_va: uma_va,
+                    size: 480,
+                    stride: 16,
+                },
+            ),
+        ]
+    );
 
     for obj in [ring_heap, mapped_buf, srv_tex, dev] {
-        m.release_com(obj.iface_id, obj.handle);
+        dt.release_com(obj.iface_id, obj.handle);
     }
 }
 
 #[test]
 fn draw_uses_pipeline_slot_limit_to_bind_mixed_zeroed_uvrd_and_vsharp_uma_table() {
     clear_com_vtables();
-    let mock = Arc::new(Mutex::new(MockGpuState::new()));
+    let mock = MockGpuHandle::new();
     let m = D3D12XModule::new();
     m.attach_graphics_backend(Arc::new(MockGraphicsBackend {
-        state: Arc::clone(&mock),
+        state: mock.clone(),
     }));
     m.attach_present_surface_provider(Arc::new(MockPresentSurfaceProvider));
     m.attach_pipeline_resolver_factory(Arc::new(FixedSlotResolverFactory(3)));
@@ -418,31 +418,25 @@ fn draw_uses_pipeline_slot_limit_to_bind_mixed_zeroed_uvrd_and_vsharp_uma_table(
     let lists = [ptr_u64(&raw const cmd_p)];
     ok_live(&m, queue, 10, &[1, ptr_u64(lists.as_ptr())]);
 
-    let srv_img = {
-        let Ok(t) = m.inner.lock_tables() else {
-            panic!("tables lock poisoned");
-        };
-        let Some(img) = t.resources.get(&srv_tex.handle).and_then(|r| r.gpu_image) else {
-            panic!("missing srv_tex GPU image");
-        };
-        img
+    let snap = mock.snapshot();
+    let Some(&(srv_img, _)) = snap
+        .created_image_usages
+        .iter()
+        .find(|(_, u)| !u.contains(ImageUsageFlags::COLOR_ATTACHMENT))
+    else {
+        panic!("missing srv_tex GPU image");
     };
-    let (staging_buf, binds) = {
-        let Ok(guard) = mock.lock() else {
-            panic!("mock lock poisoned");
-        };
-        assert_eq!(guard.uploads.len(), 1);
-        assert_eq!(guard.uploads[0].2, uma_payload);
-        let binds: Vec<BindDescriptorsOp> = guard
-            .submitted_ops
-            .iter()
-            .filter_map(|op| match op {
-                RecordedGpuOp::BindDescriptors(b) => Some(b.clone()),
-                _ => None,
-            })
-            .collect();
-        (guard.uploads[0].0, binds)
-    };
+    assert_eq!(snap.uploads.len(), 1);
+    assert_eq!(snap.uploads[0].2, uma_payload);
+    let staging_buf = snap.uploads[0].0;
+    let binds: Vec<BindDescriptorsOp> = snap
+        .submitted_ops
+        .into_iter()
+        .filter_map(|op| match op {
+            RecordedGpuOp::BindDescriptors(b) => Some(b),
+            _ => None,
+        })
+        .collect();
     assert_eq!(binds.len(), 1);
     assert_eq!(
         binds[0].writes,

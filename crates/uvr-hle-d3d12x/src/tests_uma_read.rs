@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: MIT
 
 use std::collections::BTreeMap;
-use std::sync::Mutex;
 
-use uvr_runtime_core::{ApiStatus, PageMappingBatch, PhysicalPageStore, RuntimeError};
+use uvr_actor::ConsistentCell;
+use uvr_runtime_core::{PageMappingBatch, PhysicalPageStore, RuntimeError};
 
 use crate::buffer_page_sync::BUFFER_SYNC_PAGE_LEN;
 #[cfg(target_os = "linux")]
@@ -12,14 +12,14 @@ use crate::uma_read::{read_live_uma_bounded, read_live_uma_bytes};
 
 struct TrackingPageStore {
     ranges: BTreeMap<u64, Vec<u8>>,
-    max_read_len: Mutex<usize>,
+    max_read_len: ConsistentCell<usize>,
 }
 
 impl TrackingPageStore {
     fn new() -> Self {
         Self {
             ranges: BTreeMap::new(),
-            max_read_len: Mutex::new(0),
+            max_read_len: ConsistentCell::new(0),
         }
     }
 
@@ -28,17 +28,11 @@ impl TrackingPageStore {
     }
 
     fn max_read_len(&self) -> usize {
-        match self.max_read_len.lock() {
-            Ok(g) => *g,
-            Err(err) => panic!("max_read_len lock poisoned: {err}"),
-        }
+        *self.max_read_len.read()
     }
 
     fn reset_max_read_len(&self) {
-        match self.max_read_len.lock() {
-            Ok(mut g) => *g = 0,
-            Err(err) => panic!("max_read_len lock poisoned: {err}"),
-        }
+        self.max_read_len.modify(|_| (0, ()));
     }
 }
 
@@ -62,14 +56,8 @@ impl PhysicalPageStore for TrackingPageStore {
     }
 
     fn read_virtual_range(&self, va: u64, out: &mut [u8]) -> Result<bool, RuntimeError> {
-        let Ok(mut max_len) = self.max_read_len.lock() else {
-            return Err(RuntimeError::Api {
-                module: "tracking-page-store",
-                status: ApiStatus::Fault,
-            });
-        };
-        *max_len = (*max_len).max(out.len());
-        drop(max_len);
+        self.max_read_len
+            .modify(|&current| (current.max(out.len()), ()));
         for (&base, bytes) in &self.ranges {
             let Some(offset_u64) = va.checked_sub(base) else {
                 continue;
@@ -119,7 +107,7 @@ fn read_live_uma_bytes_streams_page_store_and_stops_at_interior_hole_without_hug
     store.insert(base_va + huge_len_u64 - page_u64, tail);
 
     let result = read_live_uma_bytes(base_va, huge_len, Some(&store));
-    assert_eq!(result, Ok(None));
+    assert!(matches!(result, Ok(None)));
     assert!(store.max_read_len() <= BUFFER_SYNC_PAGE_LEN * 2);
 
     let contiguous_va = 0x0000_2100_0000_0000u64;
@@ -127,8 +115,8 @@ fn read_live_uma_bytes_streams_page_store_and_stops_at_interior_hole_without_hug
     store.insert(contiguous_va, contiguous.clone());
     store.reset_max_read_len();
     assert_eq!(
-        read_live_uma_bytes(contiguous_va, contiguous.len(), Some(&store)),
-        Ok(Some(contiguous))
+        read_live_uma_bytes(contiguous_va, contiguous.len(), Some(&store)).ok(),
+        Some(Some(contiguous))
     );
 }
 
@@ -141,8 +129,8 @@ fn read_live_uma_bounded_streams_page_store_prefix_and_bounds_chunk_size() {
     let aligned_bytes = pattern(BUFFER_SYNC_PAGE_LEN);
     store.insert(aligned_va, aligned_bytes.clone());
     assert_eq!(
-        read_live_uma_bounded(aligned_va, huge_len, Some(&store)),
-        Ok(Some(aligned_bytes))
+        read_live_uma_bounded(aligned_va, huge_len, Some(&store)).ok(),
+        Some(Some(aligned_bytes))
     );
     assert!(store.max_read_len() <= BUFFER_SYNC_PAGE_LEN * 2);
 
@@ -151,8 +139,8 @@ fn read_live_uma_bounded_streams_page_store_prefix_and_bounds_chunk_size() {
     store.insert(mid_va, mid_bytes.clone());
     store.reset_max_read_len();
     assert_eq!(
-        read_live_uma_bounded(mid_va, huge_len, Some(&store)),
-        Ok(Some(mid_bytes))
+        read_live_uma_bounded(mid_va, huge_len, Some(&store)).ok(),
+        Some(Some(mid_bytes))
     );
     assert!(store.max_read_len() <= BUFFER_SYNC_PAGE_LEN * 2);
 
@@ -161,8 +149,8 @@ fn read_live_uma_bounded_streams_page_store_prefix_and_bounds_chunk_size() {
     store.insert(sub_page_va, sub_page_bytes.clone());
     store.reset_max_read_len();
     assert_eq!(
-        read_live_uma_bounded(sub_page_va, huge_len, Some(&store)),
-        Ok(Some(sub_page_bytes))
+        read_live_uma_bounded(sub_page_va, huge_len, Some(&store)).ok(),
+        Some(Some(sub_page_bytes))
     );
     assert!(store.max_read_len() <= BUFFER_SYNC_PAGE_LEN);
 
@@ -171,16 +159,16 @@ fn read_live_uma_bounded_streams_page_store_prefix_and_bounds_chunk_size() {
     store.insert(full_va, full_bytes.clone());
     store.reset_max_read_len();
     assert_eq!(
-        read_live_uma_bounded(full_va, full_bytes.len(), Some(&store)),
-        Ok(Some(full_bytes))
+        read_live_uma_bounded(full_va, full_bytes.len(), Some(&store)).ok(),
+        Some(Some(full_bytes))
     );
 
     let unmapped_va = 0x0000_3400_0000_0000u64;
     store.reset_max_read_len();
-    assert_eq!(
+    assert!(matches!(
         read_live_uma_bounded(unmapped_va, huge_len, Some(&store)),
         Ok(None)
-    );
+    ));
     assert_eq!(store.max_read_len(), 1);
 }
 
@@ -201,7 +189,7 @@ fn read_live_uma_bounded_host_process_stops_at_prot_none_with_huge_max_len() {
 
     let huge_len = 512 * 1024 * 1024usize;
     assert_eq!(
-        read_live_uma_bounded(pages.addr(), huge_len, None),
-        Ok(Some(expected))
+        read_live_uma_bounded(pages.addr(), huge_len, None).ok(),
+        Some(Some(expected))
     );
 }

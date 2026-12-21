@@ -11,9 +11,10 @@ use crate::error::D3D12XError;
 use crate::global_va_table::collect_raw_uma_global_va_candidates;
 use crate::rectlist::expand_rectlist_vertices;
 use crate::state::{
-    BoundIndexBuffer, BufferSource, CbvSrvUavDescriptor, D3D12XInner, ObjectTables, RecordedCmdOp,
+    BoundIndexBuffer, BufferSource, CbvSrvUavDescriptor, ObjectTables, RecordedCmdOp,
     RecordedDrawState, RecordedIndirectTarget, RootBindingView, RootViewSource,
 };
+use crate::state_services::D3D12XServices;
 use crate::uma_image_sync::{
     ImageDigestCommit, PendingImageUpload, UmaImageCandidate, pack_uma_image_candidates,
     snapshot_uma_image_candidates,
@@ -353,7 +354,7 @@ fn pack_rectlist_candidates(
 }
 
 pub(crate) fn snapshot_uma_staging(
-    inner: &D3D12XInner,
+    services: &D3D12XServices,
     tables: &ObjectTables,
     dev_handle: u64,
     recorded_ops: &[RecordedCmdOp],
@@ -375,12 +376,13 @@ pub(crate) fn snapshot_uma_staging(
     let global_va_raw_vas =
         collect_raw_uma_global_va_candidates(tables, dev_handle, recorded_ops, live_guest_mem);
     let rectlist_candidates = snapshot_rectlist_draws(tables, recorded_ops, live_guest_mem);
+    let layout_calc = services.surface_layout_calculator();
     let image_candidates = snapshot_uma_image_candidates(
         tables,
         dev_handle,
         recorded_ops,
         live_guest_mem,
-        inner.surface_layout_calculator(),
+        layout_calc.as_deref(),
         desc_cache,
     )?;
     if raw_slices.is_empty()
@@ -404,11 +406,13 @@ pub(crate) fn snapshot_uma_staging(
 }
 
 pub(crate) fn pack_uma_staging(
-    inner: &D3D12XInner,
+    services: &D3D12XServices,
     snapshot: UmaStagingSnapshot,
 ) -> Result<Option<UmaStagingPrep>, D3D12XError> {
-    let page_store = inner.physical_page_store();
-    let layout_calc = inner.surface_layout_calculator();
+    let page_store_arc = services.physical_page_store();
+    let page_store = page_store_arc.as_deref();
+    let layout_calc_arc = services.surface_layout_calculator();
+    let layout_calc = layout_calc_arc.as_deref();
     let mut bytes = Vec::new();
     let offsets = pack_raw_uma_slices(
         &snapshot.raw_slices,
@@ -421,7 +425,7 @@ pub(crate) fn pack_uma_staging(
     for gpu_va in snapshot.root_view_vas {
         let Some(slice_bytes) = read_live_uma_bounded(gpu_va, MAX_ROOT_VIEW_UMA_BYTES, page_store)?
         else {
-            if inner.should_log_unreadable_root_view(gpu_va) {
+            if services.should_log_unreadable_root_view(gpu_va) {
                 eprintln!("uvr-hle-d3d12x: unreadable raw UMA root view VA 0x{gpu_va:x}");
             }
             continue;

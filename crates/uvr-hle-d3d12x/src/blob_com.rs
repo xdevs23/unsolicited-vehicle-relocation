@@ -14,23 +14,21 @@ use crate::object_com::{
     handle_query_interface,
 };
 use crate::rootsig::RootSignatureVersion;
-use crate::state::{BlobState, D3D12XInner, alloc_guest_arena, insert_unique};
+use crate::state::{BlobState, ObjectTables, alloc_guest_arena, insert_unique};
+use crate::state_services::D3D12XServices;
 
 pub fn invoke_root_signature(
-    inner: &D3D12XInner,
+    services: &D3D12XServices,
+    tables: &mut ObjectTables,
     handle: u64,
     slot: u16,
     args: &[u64],
 ) -> ComCallOutcome {
-    let mut tables = match inner.lock_tables() {
-        Ok(guard) => guard,
-        Err(err) => return com_err(&err),
-    };
     let Some(rs) = tables.root_signatures.get_mut(&handle) else {
         return com_err(&D3D12XError::UnknownHandle { handle });
     };
     handle_object_slot(
-        inner,
+        services,
         &mut rs.meta,
         &ObjectSlotTarget {
             iface: ComInterfaceId::D3D12RootSignature,
@@ -45,20 +43,17 @@ pub fn invoke_root_signature(
 }
 
 pub fn invoke_query_heap(
-    inner: &D3D12XInner,
+    services: &D3D12XServices,
+    tables: &mut ObjectTables,
     handle: u64,
     slot: u16,
     args: &[u64],
 ) -> ComCallOutcome {
-    let mut tables = match inner.lock_tables() {
-        Ok(guard) => guard,
-        Err(err) => return com_err(&err),
-    };
     let Some(heap) = tables.query_heaps.get_mut(&handle) else {
         return com_err(&D3D12XError::UnknownHandle { handle });
     };
     handle_object_slot(
-        inner,
+        services,
         &mut heap.meta,
         &ObjectSlotTarget {
             iface: ComInterfaceId::D3D12QueryHeap,
@@ -79,20 +74,17 @@ pub fn invoke_query_heap(
 }
 
 pub fn invoke_command_signature(
-    inner: &D3D12XInner,
+    services: &D3D12XServices,
+    tables: &mut ObjectTables,
     handle: u64,
     slot: u16,
     args: &[u64],
 ) -> ComCallOutcome {
-    let mut tables = match inner.lock_tables() {
-        Ok(guard) => guard,
-        Err(err) => return com_err(&err),
-    };
     let Some(sig) = tables.command_signatures.get_mut(&handle) else {
         return com_err(&D3D12XError::UnknownHandle { handle });
     };
     handle_object_slot(
-        inner,
+        services,
         &mut sig.meta,
         &ObjectSlotTarget {
             iface: ComInterfaceId::D3D12CommandSignature,
@@ -113,20 +105,17 @@ pub fn invoke_command_signature(
 }
 
 pub fn invoke_pipeline_state(
-    inner: &D3D12XInner,
+    services: &D3D12XServices,
+    tables: &mut ObjectTables,
     handle: u64,
     slot: u16,
     args: &[u64],
 ) -> ComCallOutcome {
-    let mut tables = match inner.lock_tables() {
-        Ok(guard) => guard,
-        Err(err) => return com_err(&err),
-    };
     let Some(pso) = tables.pipeline_states.get_mut(&handle) else {
         return com_err(&D3D12XError::UnknownHandle { handle });
     };
     if let Some(outcome) = handle_object_slot(
-        inner,
+        services,
         &mut pso.meta,
         &ObjectSlotTarget {
             iface: ComInterfaceId::D3D12PipelineState,
@@ -161,22 +150,20 @@ pub fn invoke_pipeline_state(
     com_not_impl()
 }
 
-pub fn invoke_blob(inner: &D3D12XInner, handle: u64, slot: u16, args: &[u64]) -> ComCallOutcome {
+pub fn invoke_blob(
+    services: &D3D12XServices,
+    tables: &ObjectTables,
+    handle: u64,
+    slot: u16,
+    args: &[u64],
+) -> ComCallOutcome {
     match slot {
-        0 => handle_query_interface(inner, ComInterfaceId::D3DBlob, handle, args, BLOB_IIDS),
+        0 => handle_query_interface(services, ComInterfaceId::D3DBlob, handle, args, BLOB_IIDS),
         3 => {
-            let tables = match inner.lock_tables() {
-                Ok(guard) => guard,
-                Err(err) => return com_err(&err),
-            };
             let addr = tables.blobs.get(&handle).map_or(0, |b| b.buffer.addr());
             com_ok(addr)
         }
         4 => {
-            let tables = match inner.lock_tables() {
-                Ok(guard) => guard,
-                Err(err) => return com_err(&err),
-            };
             let len = tables
                 .blobs
                 .get(&handle)
@@ -189,24 +176,21 @@ pub fn invoke_blob(inner: &D3D12XInner, handle: u64, slot: u16, args: &[u64]) ->
 }
 
 pub fn invoke_root_sig_deserializer(
-    inner: &D3D12XInner,
+    services: &D3D12XServices,
+    tables: &ObjectTables,
     handle: u64,
     slot: u16,
     args: &[u64],
 ) -> ComCallOutcome {
     match slot {
         0 => handle_query_interface(
-            inner,
+            services,
             ComInterfaceId::D3D12RootSignatureDeserializer,
             handle,
             args,
             ROOT_SIG_DESERIALIZER_IIDS,
         ),
         3 => {
-            let tables = match inner.lock_tables() {
-                Ok(guard) => guard,
-                Err(err) => return com_err(&err),
-            };
             let addr = tables
                 .deserializers
                 .get(&handle)
@@ -218,14 +202,15 @@ pub fn invoke_root_sig_deserializer(
 }
 
 pub fn invoke_versioned_root_sig_deserializer(
-    inner: &D3D12XInner,
+    services: &D3D12XServices,
+    tables: &mut ObjectTables,
     handle: u64,
     slot: u16,
     args: &[u64],
 ) -> ComCallOutcome {
     match slot {
         0 => handle_query_interface(
-            inner,
+            services,
             ComInterfaceId::D3D12VersionedRootSignatureDeserializer,
             handle,
             args,
@@ -239,10 +224,6 @@ pub fn invoke_versioned_root_sig_deserializer(
             }
             let Ok(target) = RootSignatureVersion::from_raw(version_raw) else {
                 return com_ok(HRESULT_E_INVALIDARG);
-            };
-            let mut tables = match inner.lock_tables() {
-                Ok(guard) => guard,
-                Err(err) => return com_err(&err),
             };
             let Some(deser) = tables.versioned_deserializers.get_mut(&handle) else {
                 return com_err(&D3D12XError::UnknownHandle { handle });
@@ -263,7 +244,6 @@ pub fn invoke_versioned_root_sig_deserializer(
                 }
                 slot_buf.as_ref().map_or(0, GuestBuffer::addr)
             };
-            drop(tables);
             // SAFETY: Caller passed non-null `ppDesc` (`const D3D12_VERSIONED_ROOT_SIGNATURE_DESC **`).
             if unsafe { write_u64(pp_desc, arena_addr) }.is_err() {
                 return com_ok(HRESULT_E_POINTER);
@@ -271,10 +251,6 @@ pub fn invoke_versioned_root_sig_deserializer(
             com_ok(HRESULT_S_OK)
         }
         4 => {
-            let tables = match inner.lock_tables() {
-                Ok(guard) => guard,
-                Err(err) => return com_err(&err),
-            };
             let addr = tables
                 .versioned_deserializers
                 .get(&handle)

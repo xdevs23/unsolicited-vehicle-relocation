@@ -8,13 +8,14 @@ use crate::D3D12XModule;
 use crate::abi::{
     D3D12_DESCRIPTOR_HEAP_TYPE_DSV, D3D12_DESCRIPTOR_HEAP_TYPE_RTV, D3D12_HEAP_TYPE_UPLOAD,
     D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH, D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH,
-    D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED, D3D12CommandQueueDesc, D3D12IndexBufferView,
-    D3D12VertexBufferView, descriptor_increment_size,
+    D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED, D3D12CommandQueueDesc, D3D12DsvDescRaw,
+    D3D12IndexBufferView, D3D12RtvDescRaw, D3D12VertexBufferView, descriptor_increment_size,
 };
 use crate::device_queues::tests::{create_action_cmd_sig, indirect_buffer_desc};
 use crate::error::HRESULT_S_OK;
 use crate::pso_abi::D3D12GraphicsPipelineStateDescRaw;
-use crate::tests::pso_telemetry_tests::{create_view_heap_and_format, setup_telemetry_fixture};
+use crate::tests::direct::DirectTables;
+use crate::tests::pso_telemetry_tests::setup_telemetry_fixture;
 use crate::tests::pso_tests::{bytecode_ref, make_dummy_dxbc};
 use crate::tests::render_present_tests::committed_resource;
 use crate::tests::{create_com_obj, make_proxy, ptr_u64};
@@ -189,27 +190,54 @@ fn invoke_ok(module: &D3D12XModule, obj: CreatedComObject, slot: u16, args: &[u6
     );
 }
 
+fn create_direct_view_heap(
+    dt: &mut DirectTables,
+    dev: CreatedComObject,
+    heap_type: u32,
+    create_slot: u16,
+    fmt: u32,
+) -> (CreatedComObject, u64) {
+    let (heap, handle, _) = dt.create_heap(dev, heap_type, 4, 0);
+    let rtv_desc = D3D12RtvDescRaw {
+        format: fmt,
+        ..D3D12RtvDescRaw::default()
+    };
+    let dsv_desc = D3D12DsvDescRaw {
+        format: fmt,
+        ..D3D12DsvDescRaw::default()
+    };
+    let desc_ptr = if create_slot == 21 {
+        ptr_u64(&raw const dsv_desc)
+    } else {
+        ptr_u64(&raw const rtv_desc)
+    };
+    dt.ok_slot(dev, create_slot, &[0, desc_ptr, handle]);
+    (heap, handle)
+}
+
 #[test]
 fn descriptor_copy_and_heap_release_prune_tracked_formats() {
-    let fx = setup_telemetry_fixture();
+    let mut dt = DirectTables::new();
+    let dev = dt.create_device(None, None);
+    let (rtv_heap, rtv_h) = create_direct_view_heap(&mut dt, dev, 2, 20, 28);
+    let (dsv_heap, dsv_h) = create_direct_view_heap(&mut dt, dev, 3, 21, 45);
     let rtv_inc = u64::from(descriptor_increment_size(D3D12_DESCRIPTOR_HEAP_TYPE_RTV));
     let dsv_inc = u64::from(descriptor_increment_size(D3D12_DESCRIPTOR_HEAP_TYPE_DSV));
-    let (rtv_heap2, rtv2_h) = create_view_heap_and_format(&fx.module, fx.dev, 2, 20, 91);
+    let (rtv_heap2, second_rtv) = create_direct_view_heap(&mut dt, dev, 2, 20, 91);
 
-    let dst_simple = fx.rtv_h + rtv_inc;
-    let empty_src = fx.rtv_h + 2 * rtv_inc;
+    let dst_simple = rtv_h + rtv_inc;
+    let empty_src = rtv_h + 2 * rtv_inc;
     let rtv_type = u64::from(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
     let dsv_type = u64::from(D3D12_DESCRIPTOR_HEAP_TYPE_DSV);
-    invoke_ok(&fx.module, fx.dev, 24, &[1, dst_simple, fx.rtv_h, rtv_type]);
+    dt.ok_slot(dev, 24, &[1, dst_simple, rtv_h, rtv_type]);
 
-    let dst_starts = [rtv2_h + rtv_inc, rtv2_h + 2 * rtv_inc];
+    let dst_starts = [second_rtv + rtv_inc, second_rtv + 2 * rtv_inc];
     let src_starts = [dst_simple, empty_src];
-    let dst_dsv = [fx.dsv_h + dsv_inc];
-    let src_dsv = [fx.dsv_h];
+    let dst_dsv = [dsv_h + dsv_inc];
+    let src_dsv = [dsv_h];
     let sizes_one = [1u32];
-    invoke_ok(
-        &fx.module,
-        fx.dev,
+    dt.ok_slot(
+        dev,
         23,
         &[
             2,
@@ -221,9 +249,8 @@ fn descriptor_copy_and_heap_release_prune_tracked_formats() {
             rtv_type,
         ],
     );
-    invoke_ok(
-        &fx.module,
-        fx.dev,
+    dt.ok_slot(
+        dev,
         23,
         &[
             1,
@@ -235,18 +262,9 @@ fn descriptor_copy_and_heap_release_prune_tracked_formats() {
             dsv_type,
         ],
     );
-    invoke_ok(
-        &fx.module,
-        fx.dev,
-        24,
-        &[1, dst_simple, empty_src, rtv_type],
-    );
+    dt.ok_slot(dev, 24, &[1, dst_simple, empty_src, rtv_type]);
 
-    let tables = match fx.module.inner.lock_tables() {
-        Ok(g) => g,
-        Err(err) => panic!("tables poisoned: {err}"),
-    };
-    let Some(dev_state) = tables.devices.get(&fx.dev.handle) else {
+    let Some(dev_state) = dt.tables.devices.get(&dev.handle) else {
         panic!("missing device state");
     };
     assert_eq!(dev_state.rtv_views.get(&dst_simple), None);
@@ -259,35 +277,19 @@ fn descriptor_copy_and_heap_release_prune_tracked_formats() {
         dev_state.dsv_views.get(&dst_dsv[0]).map(|v| v.format),
         Some(PixelFormat::D24UnormS8Uint)
     );
-    drop(tables);
 
-    fx.module
-        .release_com(fx.rtv_heap.iface_id, fx.rtv_heap.handle);
-    let tables = match fx.module.inner.lock_tables() {
-        Ok(g) => g,
-        Err(err) => panic!("tables poisoned: {err}"),
-    };
-    let Some(dev_state) = tables.devices.get(&fx.dev.handle) else {
+    dt.release_com(rtv_heap.iface_id, rtv_heap.handle);
+    let Some(dev_state) = dt.tables.devices.get(&dev.handle) else {
         panic!("missing device state");
     };
-    assert_eq!(dev_state.rtv_views.get(&fx.rtv_h), None);
+    assert_eq!(dev_state.rtv_views.get(&rtv_h), None);
     assert_eq!(
         dev_state.rtv_views.get(&dst_starts[0]).map(|v| v.format),
         Some(PixelFormat::Rgba8Unorm)
     );
-    drop(tables);
 
-    for obj in [
-        rtv_heap2,
-        fx.dsv_heap,
-        fx.mesh_pso,
-        fx.comp_pso,
-        fx.active_pso,
-        fx.unused_pso,
-        fx.rs,
-        fx.dev,
-    ] {
-        fx.module.release_com(obj.iface_id, obj.handle);
+    for obj in [rtv_heap2, dsv_heap, dev] {
+        dt.release_com(obj.iface_id, obj.handle);
     }
 }
 
@@ -366,14 +368,11 @@ fn assert_bundle_and_indirect_events(
         events[4].variant_key.bound_rtv_formats,
         vec![PixelFormat::Rgba8Unorm]
     );
-    let telemetry = match module.inner.lock_telemetry() {
-        Ok(g) => g,
-        Err(err) => panic!("telemetry poisoned: {err}"),
-    };
-    let indirect_gfx_key = (events[1].pipeline_digest, events[1].variant_key.clone());
     assert_eq!(
-        telemetry.seen.get(&indirect_gfx_key).map(|s| s.touch_count),
-        Some(2)
+        module
+            .shader_touch_count(events[1].pipeline_digest, events[1].variant_key.clone())
+            .ok(),
+        Some(Some(2))
     );
 }
 

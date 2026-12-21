@@ -15,8 +15,8 @@ use uvr_gfx_core::{
 };
 
 pub(crate) use self::pool::{
-    GlobalVaTableReservation, GlobalVaTableReservationGuard, GlobalVaTableState,
-    destroy_global_va_table_buffers,
+    GlobalVaTableReleaseToken, GlobalVaTableReservation, GlobalVaTableReservationGuard,
+    GlobalVaTableState, destroy_global_va_table_buffers,
 };
 use crate::error::D3D12XError;
 use crate::queue_flush::PersistentFlushJob;

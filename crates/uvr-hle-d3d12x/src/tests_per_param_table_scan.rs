@@ -15,7 +15,9 @@ use uvr_runtime_core::CreatedComObject;
 
 use self::fx::{ScanHarness, buf_desc, exact_u64, write_cbv};
 use super::{TableScanLimit, resource_table_scan_limit};
-use crate::abi::D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+use crate::abi::{
+    D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+};
 use crate::resource_materialize::ensure_resource_backing_gpu;
 use crate::tests::render_present_tests::ok_slot;
 use crate::tests::{create_com_obj, make_proxy, ptr_u64};
@@ -102,12 +104,13 @@ fn per_param_limits_bound_buffer_flushes() {
         true,
     );
 
-    let uploaded_handles: Vec<BufferHandle> = {
-        let Ok(guard) = h.mock.lock() else {
-            panic!("mock lock poisoned");
-        };
-        guard.uploads.iter().map(|(buf, _, _)| *buf).collect()
-    };
+    let uploaded_handles: Vec<BufferHandle> = h
+        .mock
+        .snapshot()
+        .uploads
+        .into_iter()
+        .map(|(buf, _, _)| buf)
+        .collect();
     let expected: Vec<BufferHandle> = [0, 1, 3]
         .into_iter()
         .filter_map(|idx| h.gpu_buffer(placed_bufs[idx].handle))
@@ -153,16 +156,13 @@ fn per_param_limits_bound_raw_uma_staging() {
         ],
         true,
     );
-    let all_staging_bytes: Vec<u8> = {
-        let Ok(guard) = h_raw.mock.lock() else {
-            panic!("mock lock poisoned");
-        };
-        guard
-            .uploads
-            .iter()
-            .flat_map(|(_, _, bytes)| bytes.iter().copied())
-            .collect()
-    };
+    let all_staging_bytes: Vec<u8> = h_raw
+        .mock
+        .snapshot()
+        .uploads
+        .into_iter()
+        .flat_map(|(_, _, bytes)| bytes)
+        .collect();
     for expected_idx in [0u8, 1, 3] {
         let marker = [0xB0 + expected_idx; 64];
         assert!(all_staging_bytes.windows(64).any(|w| w == marker));
@@ -189,6 +189,7 @@ fn per_param_limits_bound_uma_image_sync_and_uav_written_tracking() {
         .collect();
     let tex_desc = placed_tex_desc(16, 16, 28, 1, 0);
     let uav_desc = placed_tex_desc(16, 16, 28, 1, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+    let mut tex_imgs = Vec::with_capacity(7);
     let textures: Vec<CreatedComObject> = tex_mem
         .iter()
         .enumerate()
@@ -197,6 +198,10 @@ fn per_param_limits_bound_uma_image_sync_and_uav_written_tracking() {
             let desc = if is_uav { &uav_desc } else { &tex_desc };
             let tex = create_placed_tex(&h.module, h.dev, mem.addr(), desc);
             assert!(ensure_resource_backing_gpu(&h.module.inner, tex.handle).is_ok());
+            let Some(&(img, _)) = h.mock.snapshot().created_image_usages.last() else {
+                panic!("expected pre-materialized image");
+            };
+            tex_imgs.push(img);
             let tex_p = make_proxy(ComInterfaceId::D3D12Resource, tex.handle);
             let slot = h.slot_cpu(exact_u64(idx));
             if is_uav {
@@ -223,46 +228,43 @@ fn per_param_limits_bound_uma_image_sync_and_uav_written_tracking() {
         true,
     );
 
-    let copied_images: Vec<ImageHandle> = {
-        let Ok(guard) = h.mock.lock() else {
-            panic!("mock lock poisoned");
-        };
-        guard
-            .submitted_ops
-            .iter()
-            .filter_map(|op| match op {
-                RecordedGpuOp::CopyBufferToImage(copy) => Some(copy.image),
-                _ => None,
-            })
-            .collect()
-    };
+    let copied_images: Vec<ImageHandle> = h
+        .mock
+        .snapshot()
+        .submitted_ops
+        .into_iter()
+        .filter_map(|op| match op {
+            RecordedGpuOp::CopyBufferToImage(copy) => Some(copy.image),
+            _ => None,
+        })
+        .collect();
     for expected_idx in [0, 3] {
-        let Some(img) = h.gpu_image(textures[expected_idx].handle) else {
-            panic!("expected pre-materialized image");
-        };
-        assert!(copied_images.contains(&img));
+        assert!(copied_images.contains(&tex_imgs[expected_idx]));
     }
     for skipped_idx in [1, 2, 4, 5, 6] {
-        let Some(img) = h.gpu_image(textures[skipped_idx].handle) else {
-            panic!("expected pre-materialized image");
-        };
-        assert!(!copied_images.contains(&img));
+        assert!(!copied_images.contains(&tex_imgs[skipped_idx]));
     }
-    let uav_marked_written = |res_handle: u64| {
-        let Some(uav_img) = h.gpu_image(res_handle) else {
-            panic!("expected pre-materialized uav image");
-        };
-        let Ok(tables) = h.module.inner.lock_tables() else {
-            panic!("tables lock poisoned");
-        };
-        tables
-            .devices
-            .get(&h.dev.handle)
-            .and_then(|dev| dev.image_sync.get(&uav_img))
-            .is_some_and(|sync| sync.gpu_written)
+
+    let upgrade_desc = placed_tex_desc(
+        16,
+        16,
+        28,
+        1,
+        D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+    );
+    let mut probe_gpu_written = |idx: usize| -> bool {
+        h.mock.clear_submitted_ops();
+        let probe = create_placed_tex(&h.module, h.dev, tex_mem[idx].addr(), &upgrade_desc);
+        assert!(ensure_resource_backing_gpu(&h.module.inner, probe.handle).is_ok());
+        h.owned.push(probe);
+        h.mock
+            .snapshot()
+            .submitted_ops
+            .iter()
+            .any(|op| matches!(op, RecordedGpuOp::CopyImage(_)))
     };
-    assert!(uav_marked_written(textures[1].handle));
-    assert!(!uav_marked_written(textures[2].handle));
+    assert!(probe_gpu_written(1));
+    assert!(!probe_gpu_written(2));
 
     h.owned.extend(textures);
     h.release();

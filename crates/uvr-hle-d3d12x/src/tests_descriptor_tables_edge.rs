@@ -1,31 +1,37 @@
 // SPDX-License-Identifier: MIT
 
-use std::num::NonZeroU64;
+use std::sync::Arc;
 
-use uvr_bridge_abi::ComInterfaceId;
+use uvr_bridge_abi::{ComInterfaceId, clear_com_vtables};
 use uvr_gfx_core::{
-    DESCRIPTOR_BINDING_PARAM_STRIDE, DescriptorResourceRef, PipelineHandle, RootArgumentKind,
+    DESCRIPTOR_BINDING_PARAM_STRIDE, DescriptorResourceRef, GraphicsBackendConsumer,
+    PipelineResolverFactoryConsumer, PresentSurfaceProviderConsumer, RootArgumentKind,
     RootArgumentLayout, SamplerAddressMode, SamplerDesc, SamplerFilter,
 };
 use uvr_runtime_core::{ComDispatcher, CreatedComObject};
 
+use super::root_sig_invalidation_tests::stub::TableLimitsResolverFactory;
 use super::table_binding_tests::{
     buf_write, create_valid_rs, make_sampler_desc, range, submitted_binds,
 };
 use super::{buf, create_cbv, create_exec_objects, heap, setup_mock, tex};
+use crate::D3D12XModule;
 use crate::abi::{
     D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
     D3D12_DESCRIPTOR_HEAP_TYPE_RTV, D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER,
     D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER, D3D12_HEAP_TYPE_UPLOAD,
     D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12StaticSamplerDescRaw, descriptor_increment_size,
 };
+use crate::guids::IID_ID3D12DEVICE;
 use crate::pso_abi::D3D12GraphicsPipelineStateDescRaw;
 use crate::rootsig::{
     RootParameterKind, RootParameterModel, RootSignatureModel, RootSignatureVersion,
 };
+use crate::tests::direct::DirectTables;
+use crate::tests::mock_gfx::{MockGpuHandle, MockGraphicsBackend, MockPresentSurfaceProvider};
 use crate::tests::pso_tests::bytecode_ref;
 use crate::tests::render_present_tests::ok_slot;
-use crate::tests::{create_com_obj, make_proxy, ptr_u64};
+use crate::tests::{create_com_obj, create_device_with_iid, make_proxy, ptr_u64};
 
 fn static_sampler(shader_register: u32) -> D3D12StaticSamplerDescRaw {
     D3D12StaticSamplerDescRaw {
@@ -208,7 +214,18 @@ fn multiple_unbounded_tables_per_namespace_succeed_without_collision() {
 
 #[test]
 fn table_slot_limits_allow_slots_beyond_declared_count_and_skip_unused_table() {
-    let (m, mock, dev) = setup_mock();
+    clear_com_vtables();
+    let mock = MockGpuHandle::new();
+    let m = D3D12XModule::new();
+    m.attach_graphics_backend(Arc::new(MockGraphicsBackend {
+        state: mock.clone(),
+    }));
+    m.attach_present_surface_provider(Arc::new(MockPresentSurfaceProvider));
+    m.attach_pipeline_resolver_factory(Arc::new(TableLimitsResolverFactory {
+        descriptor_slots: None,
+        table_limits: Some(vec![(0, 3)]),
+    }));
+    let dev = create_device_with_iid(&m, IID_ID3D12DEVICE);
     let rt = tex(&m, dev, 32, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
     let (rtv_heap, rtv_h, _) = heap(&m, dev, D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1, 0);
     let rt_proxy = make_proxy(ComInterfaceId::D3D12Resource, rt.handle);
@@ -263,18 +280,6 @@ fn table_slot_limits_allow_slots_beyond_declared_count_and_skip_unused_table() {
     ok_slot(&m, cmd, 36, &[1, gpu_base + 4 * inc]);
     ok_slot(&m, cmd, 12, &[3, 1, 0, 0]);
     ok_slot(&m, cmd, 9, &[]);
-
-    {
-        let Ok(mut tables) = m.inner.lock_tables() else {
-            panic!("tables lock poisoned");
-        };
-        let Some(dev_state) = tables.devices.get_mut(&dev.handle) else {
-            panic!("missing device");
-        };
-        dev_state
-            .pipeline_table_slot_limits
-            .extend([(PipelineHandle::new(NonZeroU64::MIN), vec![(0, 3)])]);
-    }
 
     let cmd_p = make_proxy(ComInterfaceId::D3D12GraphicsCommandList, cmd.handle);
     let lists = [ptr_u64(&raw const cmd_p)];
@@ -347,6 +352,46 @@ fn two_cbv_table_rs(first: u32, second: u32) -> RootSignatureModel {
     }
 }
 
+fn assert_direct_embedded_rts0_layout(embedded_blob: &[u8]) {
+    let mut dt = DirectTables::new();
+    let dt_dev = dt.create_device(None, None);
+    let mut rtv_formats = [0u32; 8];
+    rtv_formats[0] = 28;
+    let desc = D3D12GraphicsPipelineStateDescRaw {
+        vs: bytecode_ref(embedded_blob),
+        num_render_targets: 1,
+        rtv_formats,
+        sample_desc: crate::abi::DxgiSampleDesc {
+            count: 1,
+            quality: 0,
+        },
+        primitive_topology_type: 3,
+        ..D3D12GraphicsPipelineStateDescRaw::default()
+    };
+    let mut out = 0u64;
+    let dt_pso = dt.create_com_obj(
+        dt_dev,
+        10,
+        &[ptr_u64(&raw const desc), 0, ptr_u64(&raw mut out)],
+    );
+    let Some(pso_state) = dt.tables.pipeline_states.get(&dt_pso.handle) else {
+        panic!("missing created PSO");
+    };
+    assert_eq!(
+        pso_state.descriptor.root_argument_layout,
+        Some(RootArgumentLayout::new(vec![
+            RootArgumentKind::DescriptorTable {
+                num_descriptors: Some(2),
+                is_sampler: false,
+            },
+            RootArgumentKind::DescriptorTable {
+                num_descriptors: Some(2),
+                is_sampler: false,
+            },
+        ]))
+    );
+}
+
 #[test]
 fn pso_without_root_signature_uses_embedded_rts0_consistently_with_runtime() {
     let (m, mock, dev) = setup_mock();
@@ -358,28 +403,8 @@ fn pso_without_root_signature_uses_embedded_rts0_consistently_with_runtime() {
     let Ok(embedded_blob) = two_cbv_table_rs(2, 2).serialize_dxbc() else {
         panic!("embedded RTS0 serialize failed");
     };
+    assert_direct_embedded_rts0_layout(&embedded_blob);
     let embedded_pso = create_embedded_rts0_pso(&m, dev, &embedded_blob);
-    {
-        let Ok(tables) = m.inner.lock_tables() else {
-            panic!("tables lock poisoned");
-        };
-        let Some(pso_state) = tables.pipeline_states.get(&embedded_pso.handle) else {
-            panic!("missing created PSO");
-        };
-        assert_eq!(
-            pso_state.descriptor.root_argument_layout,
-            Some(RootArgumentLayout::new(vec![
-                RootArgumentKind::DescriptorTable {
-                    num_descriptors: Some(2),
-                    is_sampler: false,
-                },
-                RootArgumentKind::DescriptorTable {
-                    num_descriptors: Some(2),
-                    is_sampler: false,
-                },
-            ]))
-        );
-    }
 
     let cmd_rs = create_valid_rs(&m, dev, &two_cbv_table_rs(1, 2));
     let cmd_rs_proxy = make_proxy(ComInterfaceId::D3D12RootSignature, cmd_rs.handle);

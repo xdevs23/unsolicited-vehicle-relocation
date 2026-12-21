@@ -13,8 +13,8 @@ use uvr_gfx_core::{
 };
 
 pub(crate) use self::pool::{
-    BufferStrideTableReservation, BufferStrideTableReservationGuard, BufferStrideTableState,
-    destroy_buffer_stride_table_buffer,
+    BufferStrideTableReleaseToken, BufferStrideTableReservation, BufferStrideTableReservationGuard,
+    BufferStrideTableState, destroy_buffer_stride_table_buffer,
 };
 use crate::error::D3D12XError;
 use crate::queue_flush::PersistentFlushJob;
@@ -100,6 +100,11 @@ pub(crate) fn sync_buffer_stride_table(
     ) else {
         return Ok(empty);
     };
+    for &(op_idx, _, _) in &batch.pending_binds {
+        if !matches!(gpu_ops.get(op_idx), Some(RecordedGpuOp::BindDescriptors(_))) {
+            return Err(D3D12XError::RuntimeFault);
+        }
+    }
     let (reservation, replaced_buf) = dev
         .buffer_stride_table
         .reserve_slot(gpu_dev.as_ref(), batch.bytes)?;
@@ -112,17 +117,23 @@ pub(crate) fn sync_buffer_stride_table(
         ));
     }
     for (op_idx, offset, range) in batch.pending_binds {
-        if let Some(RecordedGpuOp::BindDescriptors(bind)) = gpu_ops.get_mut(op_idx) {
-            bind.writes.push(DescriptorBindingWrite {
-                set: BUFFER_STRIDE_TABLE_DESCRIPTOR_SET,
-                binding: BUFFER_STRIDE_TABLE_BINDING,
-                resource: DescriptorResourceRef::Buffer {
-                    buffer: reservation.buffer,
-                    offset,
-                    range,
-                },
-            });
-        }
+        let Some(RecordedGpuOp::BindDescriptors(bind)) = gpu_ops.get_mut(op_idx) else {
+            dev.buffer_stride_table
+                .release_reservation(reservation.release_token());
+            if let Some(old_buf) = replaced_buf {
+                destroy_buffer_stride_table_buffer(gpu_dev.as_ref(), old_buf);
+            }
+            return Err(D3D12XError::RuntimeFault);
+        };
+        bind.writes.push(DescriptorBindingWrite {
+            set: BUFFER_STRIDE_TABLE_DESCRIPTOR_SET,
+            binding: BUFFER_STRIDE_TABLE_BINDING,
+            resource: DescriptorResourceRef::Buffer {
+                buffer: reservation.buffer,
+                offset,
+                range,
+            },
+        });
     }
     Ok(BufferStrideTableSync {
         reservation: Some(reservation),

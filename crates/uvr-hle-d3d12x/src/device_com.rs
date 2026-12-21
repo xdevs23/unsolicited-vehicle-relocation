@@ -45,24 +45,22 @@ use crate::rootsig::RootSignatureModel;
 use crate::rootsig_dxbc::extract_rts0_payload;
 use crate::sampler_decode::decode_d3d12_static_sampler;
 use crate::state::{
-    D3D12XInner, FenceState, ObjectMeta, PipelineState, RootSignatureState, insert_unique,
+    FenceState, ObjectMeta, ObjectTables, PipelineState, RootSignatureState, insert_unique,
 };
+use crate::state_services::D3D12XServices;
 
 fn invoke_device_object_slot(
-    inner: &D3D12XInner,
+    services: &D3D12XServices,
+    tables: &mut ObjectTables,
     handle: u64,
     slot: u16,
     args: &[u64],
 ) -> Option<ComCallOutcome> {
-    let mut tables = match inner.lock_tables() {
-        Ok(guard) => guard,
-        Err(err) => return Some(com_err(&err)),
-    };
     let Some(dev) = tables.devices.get_mut(&handle) else {
         return Some(com_err(&D3D12XError::UnknownHandle { handle }));
     };
     handle_object_slot(
-        inner,
+        services,
         &mut dev.meta,
         &ObjectSlotTarget {
             iface: ComInterfaceId::D3D12Device,
@@ -75,48 +73,45 @@ fn invoke_device_object_slot(
     )
 }
 
-pub fn invoke_device(
-    inner: &D3D12XInner,
+fn dispatch_device_slot(
+    services: &D3D12XServices,
+    tables: &mut ObjectTables,
     handle: u64,
     slot: u16,
     args: &[u64],
-    ctx: ComInvokeContext,
-) -> ComInvokeOutcome {
-    if matches!(slot, 0 | 3..=6)
-        && let Some(outcome) = invoke_device_object_slot(inner, handle, slot, args)
-    {
-        return ComInvokeOutcome::Completed(outcome);
-    }
-
-    if slot == 14 {
-        return create_descriptor_heap(inner, handle, args, ctx);
-    }
-    if matches!(slot, 27 | 53 | 69 | 109 | 127) {
-        let out_idx = match slot {
-            27 => 6,
-            53 | 69 | 109 => 7,
-            _ => 9,
-        };
-        return create_committed_resource(inner, handle, args, out_idx, ctx);
-    }
-
-    let outcome = match slot {
+    live_guest_mem: bool,
+) -> ComCallOutcome {
+    match slot {
         7 => com_ok(1),
-        8 | 48 => create_command_queue(inner, handle, args, 2),
-        9 => create_command_allocator(inner, handle, args),
-        10 => create_pipeline_state(inner, handle, args, PipelineCreateKind::Graphics, 2),
-        11 => create_pipeline_state(inner, handle, args, PipelineCreateKind::Compute, 2),
-        12 => create_command_list(inner, handle, args, false),
-        13 => handle_check_feature_support(inner, handle, args),
+        8 | 48 => create_command_queue(tables, handle, args, 2),
+        9 => create_command_allocator(tables, handle, args),
+        10 => create_pipeline_state(
+            services,
+            tables,
+            handle,
+            args,
+            PipelineCreateKind::Graphics,
+            2,
+        ),
+        11 => create_pipeline_state(
+            services,
+            tables,
+            handle,
+            args,
+            PipelineCreateKind::Compute,
+            2,
+        ),
+        12 => create_command_list(tables, handle, args, false),
+        13 => handle_check_feature_support(tables, handle, args),
         15 => handle_get_descriptor_increment_size(args),
-        16 => create_root_signature(inner, handle, args),
-        17 => handle_create_cbv(inner, handle, args, ctx.has_host_allocator),
-        18 => handle_create_srv_or_uav(inner, handle, args, false, ctx.has_host_allocator),
-        19 => handle_create_srv_or_uav(inner, handle, args, true, ctx.has_host_allocator),
-        20 => handle_create_rtv_or_dsv(inner, handle, args, false),
-        21 => handle_create_rtv_or_dsv(inner, handle, args, true),
+        16 => create_root_signature(tables, handle, args),
+        17 => handle_create_cbv(tables, handle, args, live_guest_mem),
+        18 => handle_create_srv_or_uav(tables, handle, args, false, live_guest_mem),
+        19 => handle_create_srv_or_uav(tables, handle, args, true, live_guest_mem),
+        20 => handle_create_rtv_or_dsv(tables, handle, args, false),
+        21 => handle_create_rtv_or_dsv(tables, handle, args, true),
         22 | 61 => handle_create_sampler(
-            inner,
+            tables,
             handle,
             args,
             if slot == 61 {
@@ -124,65 +119,101 @@ pub fn invoke_device(
             } else {
                 SamplerDescAbi::Pc
             },
-            ctx.has_host_allocator,
+            live_guest_mem,
         ),
-        23 => handle_copy_descriptors(inner, handle, args, ctx.has_host_allocator),
-        24 => handle_copy_descriptors_simple(inner, handle, args, ctx.has_host_allocator),
+        23 => handle_copy_descriptors(tables, handle, args, live_guest_mem),
+        24 => handle_copy_descriptors_simple(tables, handle, args, live_guest_mem),
+        25 | 56 | 68 | 108 => {
+            let calc = services.surface_layout_calculator();
+            handle_get_resource_allocation_info(
+                args,
+                slot != 25,
+                matches!(slot, 68 | 108),
+                calc.as_deref(),
+            )
+        }
+        26 => handle_get_custom_heap_properties(args),
+        28 => create_heap(tables, handle, args, 2),
+        29 | 110 => create_placed_resource(services, tables, handle, args, 6),
+        30 => create_reserved_resource(services, tables, handle, args, 4),
         34 | 35 | 37 | 40 | 46 | 50 | 65 | 71 | 74 | 78 | 79 | 111 | 130 => com_ok(HRESULT_S_OK),
-        70 => handle_create_placed_srv_x(inner, handle, args, ctx.has_host_allocator),
+        36 => create_fence(tables, handle, args),
+        38 | 72 | 112 => handle_get_copyable_footprints(args),
+        39 => create_query_heap(tables, handle, args),
+        41 => create_command_signature(tables, handle, args),
+        43 => handle_get_adapter_luid(tables, handle, args),
         47 => create_pipeline_state(
-            inner,
+            services,
+            tables,
             handle,
             args,
             PipelineCreateKind::Stream(StreamSubobjectAbi::Pc),
             2,
         ),
+        51 => create_command_list(tables, handle, args, true),
+        54 => create_heap(tables, handle, args, 3),
+        55 => create_reserved_resource(services, tables, handle, args, 5),
+        57 | 67 => com_ok(HRESULT_D3D12_ERROR_DRIVER_VERSION_MISMATCH),
+        62 => create_pipeline_state(
+            services,
+            tables,
+            handle,
+            args,
+            PipelineCreateKind::Compute,
+            4,
+        ),
+        70 => handle_create_placed_srv_x(services, tables, handle, args, live_guest_mem),
+        73 => create_command_list_x(tables, handle, args),
+        75 => create_command_queue(tables, handle, args, 3),
+        80 => handle_wait_frame_event_x(tables, handle, args),
+        81 => handle_get_frame_statistics_x(args),
         86 => create_pipeline_state(
-            inner,
+            services,
+            tables,
             handle,
             args,
             PipelineCreateKind::Stream(StreamSubobjectAbi::ConsoleX),
             2,
         ),
-        25 => handle_get_resource_allocation_info(
-            args,
-            false,
-            false,
-            inner.surface_layout_calculator(),
-        ),
-        26 => handle_get_custom_heap_properties(args),
-        28 => create_heap(inner, handle, args, 2),
-        29 | 110 => create_placed_resource(inner, handle, args, 6),
-        30 => create_reserved_resource(inner, handle, args, 4),
-        36 => create_fence(inner, handle, args),
-        38 | 72 | 112 => handle_get_copyable_footprints(args),
-        39 => create_query_heap(inner, handle, args),
-        41 => create_command_signature(inner, handle, args),
-        43 => handle_get_adapter_luid(inner, handle, args),
-        51 => create_command_list(inner, handle, args, true),
-        54 => create_heap(inner, handle, args, 3),
-        55 => create_reserved_resource(inner, handle, args, 5),
-        56 => handle_get_resource_allocation_info(
-            args,
-            true,
-            false,
-            inner.surface_layout_calculator(),
-        ),
-        57 | 67 => com_ok(HRESULT_D3D12_ERROR_DRIVER_VERSION_MISMATCH),
-        62 => create_pipeline_state(inner, handle, args, PipelineCreateKind::Compute, 4),
-        68 | 108 => {
-            handle_get_resource_allocation_info(args, true, true, inner.surface_layout_calculator())
-        }
-        73 => create_command_list_x(inner, handle, args),
-        75 => create_command_queue(inner, handle, args, 3),
-        80 => handle_wait_frame_event_x(inner, handle, args),
-        81 => handle_get_frame_statistics_x(args),
-        128 => create_placed_resource(inner, handle, args, 8),
-        129 => create_reserved_resource(inner, handle, args, 7),
-        133 => create_placed_resource_x(inner, handle, args),
-        _ => log_trap_slot(inner, "ID3D12Device", slot, args),
-    };
-    ComInvokeOutcome::Completed(outcome)
+        128 => create_placed_resource(services, tables, handle, args, 8),
+        129 => create_reserved_resource(services, tables, handle, args, 7),
+        133 => create_placed_resource_x(services, tables, handle, args),
+        _ => log_trap_slot(services, "ID3D12Device", slot, args),
+    }
+}
+
+pub fn invoke_device(
+    services: &D3D12XServices,
+    tables: &mut ObjectTables,
+    handle: u64,
+    slot: u16,
+    args: &[u64],
+    ctx: ComInvokeContext,
+) -> ComInvokeOutcome {
+    if matches!(slot, 0 | 3..=6)
+        && let Some(outcome) = invoke_device_object_slot(services, tables, handle, slot, args)
+    {
+        return ComInvokeOutcome::Completed(outcome);
+    }
+    if slot == 14 {
+        return create_descriptor_heap(tables, handle, args, ctx);
+    }
+    if matches!(slot, 27 | 53 | 69 | 109 | 127) {
+        let out_idx = match slot {
+            27 => 6,
+            53 | 69 | 109 => 7,
+            _ => 9,
+        };
+        return create_committed_resource(services, tables, handle, args, out_idx, ctx);
+    }
+    ComInvokeOutcome::Completed(dispatch_device_slot(
+        services,
+        tables,
+        handle,
+        slot,
+        args,
+        ctx.has_host_allocator,
+    ))
 }
 
 pub(crate) fn check_out_slot(args: &[u64], out_idx: usize) -> Result<u16, ComCallOutcome> {
@@ -197,7 +228,11 @@ pub(crate) fn check_out_slot(args: &[u64], out_idx: usize) -> Result<u16, ComCal
     u16::try_from(out_idx).map_err(|_| com_ok(HRESULT_E_INVALIDARG))
 }
 
-fn create_root_signature(inner: &D3D12XInner, device_handle: u64, args: &[u64]) -> ComCallOutcome {
+fn create_root_signature(
+    tables: &mut ObjectTables,
+    device_handle: u64,
+    args: &[u64],
+) -> ComCallOutcome {
     let out_arg = match check_out_slot(args, 4) {
         Ok(idx) => idx,
         Err(outcome) => return outcome,
@@ -244,10 +279,6 @@ fn create_root_signature(inner: &D3D12XInner, device_handle: u64, args: &[u64]) 
         static_samplers.push((s.shader_register, decoded));
     }
 
-    let mut tables = match inner.lock_tables() {
-        Ok(guard) => guard,
-        Err(err) => return com_err(&err),
-    };
     if let Some(gpu_dev) = tables
         .devices
         .get(&device_handle)
@@ -297,7 +328,8 @@ enum PipelineCreateKind {
 }
 
 fn create_pipeline_state(
-    inner: &D3D12XInner,
+    services: &D3D12XServices,
+    tables: &mut ObjectTables,
     device_handle: u64,
     args: &[u64],
     kind: PipelineCreateKind,
@@ -335,10 +367,6 @@ fn create_pipeline_state(
         }
     };
 
-    let mut tables = match inner.lock_tables() {
-        Ok(guard) => guard,
-        Err(err) => return com_err(&err),
-    };
     let (root_sig_digest, root_argument_layout) = match parsed.root_signature_handle {
         Some(rs_handle) => {
             let Some(rs) = tables.root_signatures.get(&rs_handle) else {
@@ -380,28 +408,23 @@ fn create_pipeline_state(
     if let Err(err) = insert_unique(&mut tables.pipeline_states, handle, state) {
         return com_err(&err);
     }
-    drop(tables);
-    inner.record_dx_metric(DxMetricKind::CreatePso, 1);
+    services.record_dx_metric(DxMetricKind::CreatePso, 1);
     let trace_op = match kind {
         PipelineCreateKind::Graphics => "CreateGraphicsPipelineState",
         PipelineCreateKind::Compute => "CreateComputePipelineState",
         PipelineCreateKind::Stream(_) => "CreatePipelineState",
     };
-    inner.record_dx_trace(trace_op, handle, device_handle, desc_ptr, 0);
+    services.record_dx_trace(trace_op, handle, device_handle, desc_ptr, 0);
     com_created(ComInterfaceId::D3D12PipelineState, handle, out_arg)
 }
 
-fn create_fence(inner: &D3D12XInner, device_handle: u64, args: &[u64]) -> ComCallOutcome {
+fn create_fence(tables: &mut ObjectTables, device_handle: u64, args: &[u64]) -> ComCallOutcome {
     let out_arg = match check_out_slot(args, 3) {
         Ok(idx) => idx,
         Err(outcome) => return outcome,
     };
     let initial_value = args.first().copied().unwrap_or(0);
     let flags = arg_u32_at(args, 1).unwrap_or(0);
-    let mut tables = match inner.lock_tables() {
-        Ok(guard) => guard,
-        Err(err) => return com_err(&err),
-    };
     let handle = match tables.alloc_handle() {
         Ok(h) => h,
         Err(err) => return com_err(&err),

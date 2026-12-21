@@ -3,12 +3,10 @@
 #[path = "tests_per_param_table_scan_resolver.rs"]
 mod resolver;
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use uvr_bridge_abi::{ComInterfaceId, clear_com_vtables};
-use uvr_gfx_core::{
-    BufferHandle, GraphicsBackendConsumer, ImageHandle, PipelineResolverFactoryConsumer,
-};
+use uvr_gfx_core::{BufferHandle, GraphicsBackendConsumer, PipelineResolverFactoryConsumer};
 use uvr_runtime_core::{ComDispatcher, ComInvokeContext, ComInvokeOutcome, CreatedComObject};
 
 use self::resolver::ConfiguredSlotLimitFactory;
@@ -27,14 +25,14 @@ use crate::rootsig::{
     DescriptorRangeModel, RootParameterKind, RootParameterModel, RootSignatureModel,
     RootSignatureVersion,
 };
-use crate::tests::mock_gfx::{MockGpuState, MockGraphicsBackend};
+use crate::tests::mock_gfx::{MockGpuHandle, MockGraphicsBackend};
 use crate::tests::pso_tests::{bytecode_ref, make_dummy_dxbc};
 use crate::tests::render_present_tests::{committed_resource, ok_slot, tex2d_desc};
 use crate::tests::{create_com_obj, create_device_with_iid, make_proxy, ptr_u64};
 
 pub(super) struct ScanHarness {
     pub module: D3D12XModule,
-    pub mock: Arc<Mutex<MockGpuState>>,
+    pub mock: MockGpuHandle,
     pub dev: CreatedComObject,
     rtv_cpu: u64,
     cbv_cpu: u64,
@@ -65,10 +63,10 @@ impl ScanHarness {
         root_params: Option<Vec<RootParameterModel>>,
     ) -> Self {
         clear_com_vtables();
-        let mock = Arc::new(Mutex::new(MockGpuState::new()));
+        let mock = MockGpuHandle::new();
         let module = D3D12XModule::new();
         module.attach_graphics_backend(Arc::new(MockGraphicsBackend {
-            state: Arc::clone(&mock),
+            state: mock.clone(),
         }));
         module.attach_pipeline_resolver_factory(Arc::new(ConfiguredSlotLimitFactory {
             descriptor_slots,
@@ -202,17 +200,10 @@ impl ScanHarness {
     }
 
     pub(super) fn gpu_buffer(&self, res_handle: u64) -> Option<BufferHandle> {
-        let Ok(tables) = self.module.inner.lock_tables() else {
-            panic!("tables lock poisoned");
-        };
-        tables.resources.get(&res_handle).and_then(|r| r.gpu_buffer)
-    }
-
-    pub(super) fn gpu_image(&self, res_handle: u64) -> Option<ImageHandle> {
-        let Ok(tables) = self.module.inner.lock_tables() else {
-            panic!("tables lock poisoned");
-        };
-        tables.resources.get(&res_handle).and_then(|r| r.gpu_image)
+        match self.module.inner.tables.get_resource_buffer(res_handle) {
+            Ok((_, buf)) => buf,
+            Err(err) => panic!("tables actor stopped: {err}"),
+        }
     }
 
     pub(super) fn release(self) {

@@ -2,8 +2,9 @@
 
 use uvr_bridge_abi::ComInterfaceId;
 use uvr_gfx_core::{
-    ComponentSwizzle, DescriptorBindingWrite, DescriptorResourceRef, ImageViewSpec, PixelFormat,
-    RecordedGpuOp, SamplerAddressMode, SamplerBorderColor, SamplerFilter,
+    ComponentSwizzle, DescriptorBindingWrite, DescriptorResourceRef, ImageUsageFlags,
+    ImageViewSpec, PixelFormat, RecordedGpuOp, SamplerAddressMode, SamplerBorderColor,
+    SamplerFilter,
 };
 use uvr_gfx10_desc::decode_gfx10_sampler_descriptor;
 use uvr_runtime_core::ComDispatcher;
@@ -112,13 +113,12 @@ fn gfx10_descriptor_type_dispatch_ignores_trailing_bytes_and_preserves_image_sub
 }
 
 fn first_bind_writes(h: &DrawHarness) -> Vec<DescriptorBindingWrite> {
-    let Ok(g) = h.mock.lock() else {
-        panic!("mock poisoned");
-    };
-    g.submitted_ops
-        .iter()
+    h.mock
+        .snapshot()
+        .submitted_ops
+        .into_iter()
         .find_map(|op| match op {
-            RecordedGpuOp::BindDescriptors(b) => Some(b.writes.clone()),
+            RecordedGpuOp::BindDescriptors(b) => Some(b.writes),
             _ => None,
         })
         .unwrap_or_default()
@@ -210,14 +210,14 @@ fn srv_component_mapping_rejects_6_and_7_and_uav_view_spec_is_preserved_in_descr
     );
     submit_single_draw(&h, shader);
 
-    let gpu_img = {
-        let Ok(t) = h.module.inner.lock_tables() else {
-            panic!("tables poisoned");
-        };
-        let Some(img) = t.resources.get(&tex.handle).and_then(|r| r.gpu_image) else {
-            panic!("missing gpu image");
-        };
-        img
+    let Some(&(gpu_img, _)) = h
+        .mock
+        .snapshot()
+        .created_image_usages
+        .iter()
+        .find(|(_, u)| u.contains(ImageUsageFlags::STORAGE))
+    else {
+        panic!("missing gpu image");
     };
     assert_eq!(
         first_bind_writes(&h),

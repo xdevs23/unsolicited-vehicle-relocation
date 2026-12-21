@@ -229,10 +229,12 @@ impl<'a> BufferStrideTableReservationGuard<'a> {
 impl Drop for BufferStrideTableReservationGuard<'_> {
     fn drop(&mut self) {
         if let Some(token) = self.token.take()
-            && let Ok(mut tables) = self.inner.lock_tables()
-            && let Some(dev) = tables.devices.get_mut(&self.dev_handle)
+            && let Err(err) = self
+                .inner
+                .tables
+                .release_buffer_stride_table_reservation(self.dev_handle, token)
         {
-            dev.buffer_stride_table.release_reservation(token);
+            eprintln!("uvr-hle-d3d12x: failed releasing buffer stride table reservation: {err}");
         }
     }
 }

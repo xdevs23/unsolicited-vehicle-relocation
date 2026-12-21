@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 
 use std::num::NonZeroU64;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use uvr_bridge_abi::clear_com_vtables;
 use uvr_gfx_core::{
@@ -17,7 +17,7 @@ use crate::D3D12XModule;
 use crate::abi::{D3D12_RESOURCE_DIMENSION_BUFFER, D3D12Range, D3D12ResourceDesc, DxgiSampleDesc};
 use crate::error::HRESULT_S_OK;
 use crate::guids::IID_ID3D12DEVICE;
-use crate::tests::mock_gfx::{MockGpuState, MockGraphicsBackend};
+use crate::tests::mock_gfx::{MockGpuHandle, MockGraphicsBackend};
 use crate::tests::{create_com_obj, create_device_with_iid, ptr_u64};
 
 struct StaticPipelineResolver;
@@ -233,10 +233,10 @@ impl PipelineResolverFactory for StaticPipelineResolverFactory {
 #[test]
 fn placed_uma_default_resource_maps_and_unmaps_to_gpu_buffer() {
     clear_com_vtables();
-    let mock_state = Arc::new(Mutex::new(MockGpuState::new()));
+    let mock_state = MockGpuHandle::new();
     let module = D3D12XModule::new();
     module.attach_graphics_backend(Arc::new(MockGraphicsBackend {
-        state: Arc::clone(&mock_state),
+        state: mock_state.clone(),
     }));
     let dev = create_device_with_iid(&module, IID_ID3D12DEVICE);
     let guest_mem = match GuestBuffer::new_zeroed(256) {
@@ -296,14 +296,10 @@ fn placed_uma_default_resource_maps_and_unmaps_to_gpu_buffer() {
             .return_value,
         HRESULT_S_OK
     );
-    let guard = match mock_state.lock() {
-        Ok(g) => g,
-        Err(err) => panic!("mock state poisoned: {err}"),
-    };
+    let guard = mock_state.snapshot();
     assert_eq!(guard.uploads.len(), 1);
     assert_eq!(guard.uploads[0].1, 0);
     assert_eq!(guard.uploads[0].2, vec![0xDE, 0xAD, 0xBE, 0xEF]);
-    drop(guard);
     module.release_com(placed.iface_id, placed.handle);
     module.release_com(dev.iface_id, dev.handle);
 }
@@ -311,21 +307,13 @@ fn placed_uma_default_resource_maps_and_unmaps_to_gpu_buffer() {
 #[test]
 fn device_open_falls_back_when_presentation_extensions_unavailable() {
     clear_com_vtables();
-    let mock_state = Arc::new(Mutex::new(MockGpuState::new()));
-    match mock_state.lock() {
-        Ok(mut g) => g.fail_presentation_open = true,
-        Err(err) => panic!("mock state poisoned: {err}"),
-    }
+    let mock_state = MockGpuHandle::new();
+    mock_state.set_fail_presentation_open(true);
     let module = D3D12XModule::new();
     module.attach_graphics_backend(Arc::new(MockGraphicsBackend {
-        state: Arc::clone(&mock_state),
+        state: mock_state.clone(),
     }));
     let dev = create_device_with_iid(&module, IID_ID3D12DEVICE);
-    let guard = match mock_state.lock() {
-        Ok(g) => g,
-        Err(err) => panic!("mock state poisoned: {err}"),
-    };
-    assert_eq!(guard.open_requests, vec![true, false]);
-    drop(guard);
+    assert_eq!(mock_state.snapshot().open_requests, vec![true, false]);
     module.release_com(dev.iface_id, dev.handle);
 }

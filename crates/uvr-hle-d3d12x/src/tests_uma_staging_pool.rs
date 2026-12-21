@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::Arc;
 
 use uvr_bridge_abi::{ComInterfaceId, clear_com_vtables};
 use uvr_gfx_core::{GraphicsBackendConsumer, PipelineResolverFactoryConsumer};
@@ -17,7 +17,8 @@ use crate::error::HRESULT_S_OK;
 use crate::guids::IID_ID3D12DEVICE;
 use crate::pso_abi::D3D12GraphicsPipelineStateDescRaw;
 use crate::state::UmaStagingSlotState;
-use crate::tests::mock_gfx::{MockGpuState, MockGraphicsBackend};
+use crate::tests::direct::DirectTables;
+use crate::tests::mock_gfx::{MockGpuHandle, MockGraphicsBackend};
 use crate::tests::pso_tests::{bytecode_ref, make_dummy_dxbc};
 use crate::tests::render_present_tests::{committed_resource, ok_slot, tex2d_desc};
 use crate::tests::uma_device_tests::StaticPipelineResolverFactory;
@@ -29,20 +30,13 @@ use crate::uma_staging_pool::{
 
 struct PoolHarness {
     module: D3D12XModule,
-    mock: Arc<Mutex<MockGpuState>>,
+    mock: MockGpuHandle,
     rtv_handle: u64,
     gfx_pso: CreatedComObject,
     queue: CreatedComObject,
     alloc: CreatedComObject,
     cmd: CreatedComObject,
     owned: Vec<CreatedComObject>,
-}
-
-fn lock_mock(mock: &Arc<Mutex<MockGpuState>>) -> MutexGuard<'_, MockGpuState> {
-    match mock.lock() {
-        Ok(guard) => guard,
-        Err(err) => panic!("mock state poisoned: {err}"),
-    }
 }
 
 fn make_guest_buffer(bytes: &[u8]) -> GuestBuffer {
@@ -56,10 +50,10 @@ fn make_guest_buffer(bytes: &[u8]) -> GuestBuffer {
 
 fn setup_pool_harness() -> PoolHarness {
     clear_com_vtables();
-    let mock = Arc::new(Mutex::new(MockGpuState::new()));
+    let mock = MockGpuHandle::new();
     let module = D3D12XModule::new();
     module.attach_graphics_backend(Arc::new(MockGraphicsBackend {
-        state: Arc::clone(&mock),
+        state: mock.clone(),
     }));
     module.attach_pipeline_resolver_factory(Arc::new(StaticPipelineResolverFactory));
     let dev = create_device_with_iid(&module, IID_ID3D12DEVICE);
@@ -197,35 +191,31 @@ fn in_flight_submits_rotate_slots_and_reuse_completed_slot_without_realloc() {
     assert_eq!(execute_cmd_result(&h), HRESULT_S_OK);
     assert_eq!(execute_cmd_result(&h), HRESULT_S_OK);
 
-    let (slot0_buf, slot1_buf) = {
-        let guard = lock_mock(&h.mock);
-        assert_eq!(guard.created_buffers, 2);
-        assert_eq!(guard.destroyed_buffers, 0);
-        assert_eq!(guard.wait_ticket_calls, 0);
-        assert_eq!(guard.uploads.len(), 2);
-        assert_ne!(guard.uploads[0].0, guard.uploads[1].0);
-        (guard.uploads[0].0, guard.uploads[1].0)
-    };
+    let snap = h.mock.snapshot();
+    assert_eq!(snap.created_buffers, 2);
+    assert_eq!(snap.destroyed_buffers, 0);
+    assert_eq!(snap.wait_ticket_calls, 0);
+    assert_eq!(snap.uploads.len(), 2);
+    assert_ne!(snap.uploads[0].0, snap.uploads[1].0);
+    let (slot0_buf, slot1_buf) = (snap.uploads[0].0, snap.uploads[1].0);
 
-    lock_mock(&h.mock).completed_point = 1;
+    h.mock.set_completed_point(1);
     assert_eq!(execute_cmd_result(&h), HRESULT_S_OK);
-    {
-        let guard = lock_mock(&h.mock);
-        assert_eq!(guard.created_buffers, 2);
-        assert_eq!(guard.destroyed_buffers, 0);
-        assert_eq!(guard.wait_ticket_calls, 0);
-        assert_eq!(guard.uploads.len(), 3);
-        assert_eq!(guard.uploads[2].0, slot0_buf);
-        assert_ne!(guard.uploads[2].0, slot1_buf);
-    }
+    let snap = h.mock.snapshot();
+    assert_eq!(snap.created_buffers, 2);
+    assert_eq!(snap.destroyed_buffers, 0);
+    assert_eq!(snap.wait_ticket_calls, 0);
+    assert_eq!(snap.uploads.len(), 3);
+    assert_eq!(snap.uploads[2].0, slot0_buf);
+    assert_ne!(snap.uploads[2].0, slot1_buf);
 
-    let mock = Arc::clone(&h.mock);
+    let mock = h.mock.clone();
     release_all(h);
-    let guard = lock_mock(&mock);
-    assert_eq!(guard.created_buffers, 2);
-    assert_eq!(guard.destroyed_buffers, 2);
-    assert!(guard.destroyed_buffer_handles.contains(&slot0_buf));
-    assert!(guard.destroyed_buffer_handles.contains(&slot1_buf));
+    let snap = mock.snapshot();
+    assert_eq!(snap.created_buffers, 2);
+    assert_eq!(snap.destroyed_buffers, 2);
+    assert!(snap.destroyed_buffer_handles.contains(&slot0_buf));
+    assert!(snap.destroyed_buffer_handles.contains(&slot1_buf));
 }
 
 #[test]
@@ -236,36 +226,32 @@ fn growing_completed_slot_destroys_only_completed_buffer_never_in_flight() {
 
     assert_eq!(execute_cmd_result(&h), HRESULT_S_OK);
     assert_eq!(execute_cmd_result(&h), HRESULT_S_OK);
-    let (completed_slot_buf, in_flight_slot_buf) = {
-        let guard = lock_mock(&h.mock);
-        assert_eq!(guard.uploads.len(), 2);
-        (guard.uploads[0].0, guard.uploads[1].0)
-    };
+    let snap = h.mock.snapshot();
+    assert_eq!(snap.uploads.len(), 2);
+    let (completed_slot_buf, in_flight_slot_buf) = (snap.uploads[0].0, snap.uploads[1].0);
 
-    lock_mock(&h.mock).completed_point = 1;
+    h.mock.set_completed_point(1);
     let big_vb = make_guest_buffer(&[0x77u8; 2048]);
     record_raw_vb_draw(&h, &big_vb, 32, 64, true);
     assert_eq!(execute_cmd_result(&h), HRESULT_S_OK);
 
-    let grown_buf = {
-        let guard = lock_mock(&h.mock);
-        assert_eq!(guard.created_buffers, 3);
-        assert_eq!(guard.destroyed_buffers, 1);
-        assert_eq!(guard.destroyed_buffer_handles, vec![completed_slot_buf]);
-        assert!(!guard.destroyed_buffer_handles.contains(&in_flight_slot_buf));
-        assert_eq!(guard.uploads.len(), 3);
-        assert_ne!(guard.uploads[2].0, completed_slot_buf);
-        assert_ne!(guard.uploads[2].0, in_flight_slot_buf);
-        guard.uploads[2].0
-    };
+    let snap = h.mock.snapshot();
+    assert_eq!(snap.created_buffers, 3);
+    assert_eq!(snap.destroyed_buffers, 1);
+    assert_eq!(snap.destroyed_buffer_handles, vec![completed_slot_buf]);
+    assert!(!snap.destroyed_buffer_handles.contains(&in_flight_slot_buf));
+    assert_eq!(snap.uploads.len(), 3);
+    assert_ne!(snap.uploads[2].0, completed_slot_buf);
+    assert_ne!(snap.uploads[2].0, in_flight_slot_buf);
+    let grown_buf = snap.uploads[2].0;
 
-    let mock = Arc::clone(&h.mock);
+    let mock = h.mock.clone();
     release_all(h);
-    let guard = lock_mock(&mock);
-    assert_eq!(guard.created_buffers, 3);
-    assert_eq!(guard.destroyed_buffers, 3);
-    assert!(guard.destroyed_buffer_handles.contains(&in_flight_slot_buf));
-    assert!(guard.destroyed_buffer_handles.contains(&grown_buf));
+    let snap = mock.snapshot();
+    assert_eq!(snap.created_buffers, 3);
+    assert_eq!(snap.destroyed_buffers, 3);
+    assert!(snap.destroyed_buffer_handles.contains(&in_flight_slot_buf));
+    assert!(snap.destroyed_buffer_handles.contains(&grown_buf));
 }
 
 #[test]
@@ -274,45 +260,36 @@ fn failed_submit_leaves_staging_slot_idle_for_immediate_reuse() {
     let vb = make_guest_buffer(&[0x33u8; 64]);
     record_raw_vb_draw(&h, &vb, 16, 4, false);
 
-    lock_mock(&h.mock).fail_next_submit = true;
+    h.mock.set_fail_next_submit(true);
     assert_ne!(execute_cmd_result(&h), HRESULT_S_OK);
 
-    let first_buf = {
-        let guard = lock_mock(&h.mock);
-        assert_eq!(guard.created_buffers, 1);
-        assert_eq!(guard.uploads.len(), 1);
-        guard.uploads[0].0
-    };
+    let snap = h.mock.snapshot();
+    assert_eq!(snap.created_buffers, 1);
+    assert_eq!(snap.uploads.len(), 1);
+    let first_buf = snap.uploads[0].0;
 
     assert_eq!(execute_cmd_result(&h), HRESULT_S_OK);
-    {
-        let guard = lock_mock(&h.mock);
-        assert_eq!(guard.created_buffers, 1);
-        assert_eq!(guard.destroyed_buffers, 0);
-        assert_eq!(guard.uploads.len(), 2);
-        assert_eq!(guard.uploads[1].0, first_buf);
-    }
+    let snap = h.mock.snapshot();
+    assert_eq!(snap.created_buffers, 1);
+    assert_eq!(snap.destroyed_buffers, 0);
+    assert_eq!(snap.uploads.len(), 2);
+    assert_eq!(snap.uploads[1].0, first_buf);
 
-    let mock = Arc::clone(&h.mock);
+    let mock = h.mock.clone();
     release_all(h);
-    assert_eq!(lock_mock(&mock).destroyed_buffers, 1);
+    assert_eq!(mock.snapshot().destroyed_buffers, 1);
 }
 
 #[test]
 fn overlapping_reservations_never_alias_or_destroy_reserved_slot() {
-    let h = setup_pool_harness();
-    let Some(dev_obj) = h.owned.last().copied() else {
-        panic!("missing device object");
+    let mock = MockGpuHandle::new();
+    let backend = MockGraphicsBackend {
+        state: mock.clone(),
     };
-    let dev_handle = dev_obj.handle;
-    let gpu_dev = {
-        let Ok(tables) = h.module.inner.lock_tables() else {
-            panic!("tables poisoned");
-        };
-        let Some(dev) = tables.gpu_device_for(dev_handle) else {
-            panic!("missing gpu device");
-        };
-        dev
+    let mut dt = DirectTables::new();
+    let dev = dt.create_device(Some(&backend), None);
+    let Some(gpu_dev) = dt.tables.gpu_device_for(dev.handle) else {
+        panic!("missing gpu device");
     };
 
     let Ok(first_buf) = create_uma_staging_buffer(gpu_dev.as_ref(), 64) else {
@@ -321,71 +298,67 @@ fn overlapping_reservations_never_alias_or_destroy_reserved_slot() {
     let Ok(second_buf) = create_uma_staging_buffer(gpu_dev.as_ref(), 2048) else {
         panic!("second staging buffer alloc failed");
     };
-    {
-        let Ok(mut tables) = h.module.inner.lock_tables() else {
-            panic!("tables poisoned");
-        };
-        let first_install = install_uma_staging_buffer(
-            &mut tables,
-            dev_handle,
-            gpu_dev.as_ref(),
-            64,
-            Some((first_buf, 64)),
-        );
-        assert_eq!(first_install.ok(), Some((Some(first_buf), None)));
+    let first_install = install_uma_staging_buffer(
+        &mut dt.tables,
+        dev.handle,
+        gpu_dev.as_ref(),
+        64,
+        Some((first_buf, 64)),
+    );
+    assert_eq!(first_install.ok(), Some((Some(first_buf), None)));
 
-        let slots = tables
-            .devices
-            .get(&dev_handle)
-            .map_or(&[][..], |dev| dev.uma_staging_slots.as_slice());
-        assert_eq!(slots.len(), 1);
-        assert_eq!(slots[0].state, UmaStagingSlotState::Reserved);
-        assert_eq!(
-            has_idle_slot_with_capacity(gpu_dev.as_ref(), slots, 64).ok(),
-            Some(false)
-        );
-        assert_eq!(
-            select_uma_staging_alloc_size(gpu_dev.as_ref(), slots, 64).ok(),
-            Some(Some(64))
-        );
-        let overlap_without_alloc =
-            install_uma_staging_buffer(&mut tables, dev_handle, gpu_dev.as_ref(), 64, None);
-        assert_eq!(overlap_without_alloc.ok(), Some((None, None)));
+    let slots = dt
+        .tables
+        .devices
+        .get(&dev.handle)
+        .map_or(&[][..], |d| d.uma_staging_slots.as_slice());
+    assert_eq!(slots.len(), 1);
+    assert_eq!(slots[0].state, UmaStagingSlotState::Reserved);
+    assert_eq!(
+        has_idle_slot_with_capacity(gpu_dev.as_ref(), slots, 64).ok(),
+        Some(false)
+    );
+    assert_eq!(
+        select_uma_staging_alloc_size(gpu_dev.as_ref(), slots, 64).ok(),
+        Some(Some(64))
+    );
+    let overlap_without_alloc =
+        install_uma_staging_buffer(&mut dt.tables, dev.handle, gpu_dev.as_ref(), 64, None);
+    assert_eq!(overlap_without_alloc.ok(), Some((None, None)));
 
-        let second_install = install_uma_staging_buffer(
-            &mut tables,
-            dev_handle,
-            gpu_dev.as_ref(),
-            2048,
-            Some((second_buf, 2048)),
-        );
-        assert_eq!(second_install.ok(), Some((Some(second_buf), None)));
+    let second_install = install_uma_staging_buffer(
+        &mut dt.tables,
+        dev.handle,
+        gpu_dev.as_ref(),
+        2048,
+        Some((second_buf, 2048)),
+    );
+    assert_eq!(second_install.ok(), Some((Some(second_buf), None)));
 
-        let slots = tables
-            .devices
-            .get(&dev_handle)
-            .map_or(&[][..], |dev| dev.uma_staging_slots.as_slice());
-        assert_eq!(slots.len(), 2);
-        assert_eq!(slots[0].buffer, first_buf);
-        assert_eq!(slots[0].state, UmaStagingSlotState::Reserved);
-        assert_eq!(slots[1].buffer, second_buf);
-        assert_eq!(slots[1].state, UmaStagingSlotState::Reserved);
+    let slots = dt
+        .tables
+        .devices
+        .get(&dev.handle)
+        .map_or(&[][..], |d| d.uma_staging_slots.as_slice());
+    assert_eq!(slots.len(), 2);
+    assert_eq!(slots[0].buffer, first_buf);
+    assert_eq!(slots[0].state, UmaStagingSlotState::Reserved);
+    assert_eq!(slots[1].buffer, second_buf);
+    assert_eq!(slots[1].state, UmaStagingSlotState::Reserved);
 
-        release_reserved_uma_staging(&mut tables, dev_handle, first_buf);
-        let third_install =
-            install_uma_staging_buffer(&mut tables, dev_handle, gpu_dev.as_ref(), 64, None);
-        assert_eq!(third_install.ok(), Some((Some(first_buf), None)));
-        release_reserved_uma_staging(&mut tables, dev_handle, first_buf);
-        release_reserved_uma_staging(&mut tables, dev_handle, second_buf);
-    }
+    release_reserved_uma_staging(&mut dt.tables, dev.handle, first_buf);
+    let third_install =
+        install_uma_staging_buffer(&mut dt.tables, dev.handle, gpu_dev.as_ref(), 64, None);
+    assert_eq!(third_install.ok(), Some((Some(first_buf), None)));
+    release_reserved_uma_staging(&mut dt.tables, dev.handle, first_buf);
+    release_reserved_uma_staging(&mut dt.tables, dev.handle, second_buf);
 
-    let mock = Arc::clone(&h.mock);
-    release_all(h);
-    let guard = lock_mock(&mock);
-    assert_eq!(guard.created_buffers, 2);
-    assert_eq!(guard.destroyed_buffers, 2);
-    assert!(guard.destroyed_buffer_handles.contains(&first_buf));
-    assert!(guard.destroyed_buffer_handles.contains(&second_buf));
+    dt.release_com(dev.iface_id, dev.handle);
+    let snap = mock.snapshot();
+    assert_eq!(snap.created_buffers, 2);
+    assert_eq!(snap.destroyed_buffers, 2);
+    assert!(snap.destroyed_buffer_handles.contains(&first_buf));
+    assert!(snap.destroyed_buffer_handles.contains(&second_buf));
 }
 
 #[test]
@@ -394,24 +367,20 @@ fn failed_upload_releases_reserved_staging_slot_for_immediate_reuse() {
     let vb = make_guest_buffer(&[0x44u8; 64]);
     record_raw_vb_draw(&h, &vb, 16, 4, false);
 
-    lock_mock(&h.mock).fail_next_upload_count = 1;
+    h.mock.set_fail_next_upload_count(1);
     assert_ne!(execute_cmd_result(&h), HRESULT_S_OK);
-    {
-        let guard = lock_mock(&h.mock);
-        assert_eq!(guard.created_buffers, 1);
-        assert_eq!(guard.destroyed_buffers, 0);
-        assert_eq!(guard.uploads.len(), 0);
-    }
+    let snap = h.mock.snapshot();
+    assert_eq!(snap.created_buffers, 1);
+    assert_eq!(snap.destroyed_buffers, 0);
+    assert_eq!(snap.uploads.len(), 0);
 
     assert_eq!(execute_cmd_result(&h), HRESULT_S_OK);
-    {
-        let guard = lock_mock(&h.mock);
-        assert_eq!(guard.created_buffers, 1);
-        assert_eq!(guard.destroyed_buffers, 0);
-        assert_eq!(guard.uploads.len(), 1);
-    }
+    let snap = h.mock.snapshot();
+    assert_eq!(snap.created_buffers, 1);
+    assert_eq!(snap.destroyed_buffers, 0);
+    assert_eq!(snap.uploads.len(), 1);
 
-    let mock = Arc::clone(&h.mock);
+    let mock = h.mock.clone();
     release_all(h);
-    assert_eq!(lock_mock(&mock).destroyed_buffers, 1);
+    assert_eq!(mock.snapshot().destroyed_buffers, 1);
 }

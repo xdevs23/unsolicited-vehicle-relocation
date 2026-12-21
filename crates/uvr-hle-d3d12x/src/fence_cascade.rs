@@ -234,9 +234,6 @@ pub(crate) fn refresh_fence_and_cascade(
 }
 
 pub(crate) fn dispatch_fence_effects(inner: &Arc<D3D12XInner>, effects: FenceAdvanceEffects) {
-    if effects.advanced_any {
-        inner.notify_fences();
-    }
     signal_events(inner, &effects.ready_events);
     for (fence_handle, gpu_dev, sig_val, tickets) in effects.worker_jobs {
         inner.enqueue_gpu_fence_signal(fence_handle, gpu_dev, sig_val, tickets);

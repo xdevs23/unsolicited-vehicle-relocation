@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: MIT
 
 use std::num::NonZeroU64;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
+use uvr_actor::ConsistentCell;
 use uvr_bridge_abi::{ComInterfaceId, clear_com_vtables};
 use uvr_gfx_core::{
     GraphicsBackendConsumer, PipelineResolverFactoryConsumer, QueueRole, SubmissionTicket,
@@ -17,13 +18,16 @@ use crate::abi::{
     D3D12_COMMAND_LIST_TYPE_COMPUTE, D3D12_COMMAND_LIST_TYPE_COPY,
     D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
     D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12CommandQueueDesc,
-    D3D12DescriptorHeapDesc, descriptor_increment_size,
+    descriptor_increment_size,
 };
 use crate::descriptor_table_cache::DescriptorTableCache;
+use crate::fence_cascade::dispatch_fence_effects;
 use crate::guids::IID_ID3D12DEVICE;
 use crate::state::CbvSrvUavDescriptor;
-use crate::tests::mock_gfx::{MockGpuState, MockGraphicsBackend, TicketWaitMode};
-use crate::tests::render_present_tests::{committed_resource, ok_slot};
+use crate::tables_msg::FenceWaitStep;
+use crate::tests::direct::DirectTables;
+use crate::tests::mock_gfx::{MockGpuHandle, MockGpuState, MockGraphicsBackend, TicketWaitMode};
+use crate::tests::render_present_tests::ok_slot;
 use crate::tests::uma_device_tests::StaticPipelineResolverFactory;
 use crate::tests::{create_com_obj, create_device_with_iid, make_proxy, ptr_u64};
 use crate::tests_submit_pipeline::buf_desc;
@@ -83,22 +87,30 @@ fn submit_single_cmd(module: &D3D12XModule, queue: CreatedComObject, cmd: Create
     ok_slot(module, queue, 10, &[1, ptr_u64(lists.as_ptr())]);
 }
 
-fn wait_for_fence_at_least(module: &D3D12XModule, fence_handle: u64, target: u64) {
-    let mut tables = match module.inner.lock_tables() {
-        Ok(g) => g,
-        Err(err) => panic!("tables lock poisoned: {err}"),
-    };
+fn wait_for_fence_at_least(module: &D3D12XModule, fence: CreatedComObject, target: u64) {
     loop {
-        let Some(fence) = tables.fences.get(&fence_handle) else {
-            panic!("missing fence handle");
-        };
-        if fence.completed_value() >= target {
+        if fence_completed_val(module, fence) >= target {
             return;
         }
-        tables = match module.inner.wait_fences(tables) {
-            Ok(g) => g,
-            Err(err) => panic!("wait_fences failed: {err}"),
-        };
+        match module
+            .inner
+            .tables
+            .poll_or_register_fence_wait(fence.handle, u64::MAX)
+        {
+            Ok(FenceWaitStep::WaitForNotification { notify }) => {
+                if let Err(err) = notify.recv() {
+                    panic!("fence notification wait failed: {err}");
+                }
+            }
+            Ok(
+                FenceWaitStep::Completed { effects }
+                | FenceWaitStep::RetryAfterEffects { effects }
+                | FenceWaitStep::WaitGpuTickets { effects, .. },
+            ) => {
+                dispatch_fence_effects(&module.inner, effects);
+            }
+            Err(err) => panic!("poll_or_register_fence_wait failed: {err}"),
+        }
     }
 }
 
@@ -106,43 +118,33 @@ fn wait_for_fence_at_least(module: &D3D12XModule, fence_handle: u64, target: u64
 fn descriptor_table_cache_memoizes_lookups_separates_limits_and_breaks_overlap_ties_deterministically()
  {
     clear_com_vtables();
-    let mock = Arc::new(Mutex::new(MockGpuState::new()));
-    let module = D3D12XModule::new();
-    module.attach_graphics_backend(Arc::new(MockGraphicsBackend { state: mock }));
-    let dev = create_device_with_iid(&module, IID_ID3D12DEVICE);
-    let buf_a = committed_resource(&module, dev, D3D12_HEAP_TYPE_DEFAULT, &buf_desc(256, 0));
-    let buf_b = committed_resource(
-        &module,
+    let backend = MockGraphicsBackend {
+        state: MockGpuHandle::new(),
+    };
+    let mut dt = DirectTables::new();
+    let dev = dt.create_device(Some(&backend), None);
+    let buf_a = dt.committed_resource(dev, D3D12_HEAP_TYPE_DEFAULT, &buf_desc(256, 0));
+    let buf_b = dt.committed_resource(
         dev,
         D3D12_HEAP_TYPE_DEFAULT,
         &buf_desc(512, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS),
     );
-    let heap_desc = D3D12DescriptorHeapDesc {
-        heap_type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-        num_descriptors: 4,
-        flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
-        node_mask: 1,
-    };
-    let mut out = 0u64;
-    let heap1 = create_com_obj(
-        &module,
+    let (heap1, cpu_base, _) = dt.create_heap(
         dev,
-        14,
-        &[ptr_u64(&raw const heap_desc), 0, ptr_u64(&raw mut out)],
+        D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+        4,
+        D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
     );
-    let heap2 = create_com_obj(
-        &module,
+    let (heap2, _, _) = dt.create_heap(
         dev,
-        14,
-        &[ptr_u64(&raw const heap_desc), 0, ptr_u64(&raw mut out)],
+        D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+        4,
+        D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
     );
-    let cpu_base = module
-        .invoke_com(heap1.iface_id, heap1.handle, 9, &[])
-        .return_value;
-    let gpu_base = module
+    let gpu_base = dt
         .invoke_com(heap1.iface_id, heap1.handle, 10, &[])
         .return_value;
-    let cpu_base2 = module
+    let cpu_base2 = dt
         .invoke_com(heap2.iface_id, heap2.handle, 9, &[])
         .return_value;
     let inc = u64::from(descriptor_increment_size(
@@ -150,25 +152,17 @@ fn descriptor_table_cache_memoizes_lookups_separates_limits_and_breaks_overlap_t
     ));
     let pa = make_proxy(ComInterfaceId::D3D12Resource, buf_a.handle);
     let pb = make_proxy(ComInterfaceId::D3D12Resource, buf_b.handle);
-    ok_slot(&module, dev, 18, &[ptr_u64(&raw const pa), 0, cpu_base]);
-    ok_slot(
-        &module,
-        dev,
-        19,
-        &[ptr_u64(&raw const pb), 0, 0, cpu_base + inc],
-    );
-    ok_slot(&module, dev, 18, &[ptr_u64(&raw const pb), 0, cpu_base2]);
+    dt.ok_slot(dev, 18, &[ptr_u64(&raw const pa), 0, cpu_base]);
+    dt.ok_slot(dev, 19, &[ptr_u64(&raw const pb), 0, 0, cpu_base + inc]);
+    dt.ok_slot(dev, 18, &[ptr_u64(&raw const pb), 0, cpu_base2]);
 
-    let Ok(mut tables) = module.inner.lock_tables() else {
-        panic!("tables lock poisoned");
-    };
-    if let Some(h2) = tables.descriptor_heaps.get_mut(&heap2.handle) {
+    if let Some(h2) = dt.tables.descriptor_heaps.get_mut(&heap2.handle) {
         h2.gpu_start = gpu_base;
     }
-    let mut cache = DescriptorTableCache::new(&tables, dev.handle);
-    let first = cache.get_or_scan(&tables, gpu_base, false, Some(2));
-    let second = cache.get_or_scan(&tables, gpu_base, false, Some(2));
-    let single_slot = cache.get_or_scan(&tables, gpu_base, false, Some(1));
+    let mut cache = DescriptorTableCache::new(&dt.tables, dev.handle);
+    let first = cache.get_or_scan(&dt.tables, gpu_base, false, Some(2));
+    let second = cache.get_or_scan(&dt.tables, gpu_base, false, Some(2));
+    let single_slot = cache.get_or_scan(&dt.tables, gpu_base, false, Some(1));
     assert!(Arc::ptr_eq(&first, &second));
     assert_eq!(
         first.as_ref(),
@@ -196,9 +190,9 @@ fn descriptor_table_cache_memoizes_lookups_separates_limits_and_breaks_overlap_t
         ]
     );
     assert_eq!(single_slot.len(), 1);
-    drop(tables);
-
-    release_all(&module, [heap2, heap1, buf_b, buf_a, dev]);
+    for obj in [heap2, heap1, buf_b, buf_a, dev] {
+        dt.release_com(obj.iface_id, obj.handle);
+    }
 }
 
 #[test]
@@ -206,10 +200,10 @@ fn cross_queue_wait_before_signal_and_signal_after_wait_order_gpu_tickets() {
     clear_com_vtables();
     let mut mock_init = MockGpuState::new();
     mock_init.ticket_wait_mode = TicketWaitMode::Deferred;
-    let mock = Arc::new(Mutex::new(mock_init));
+    let mock = MockGpuHandle::with_state(mock_init);
     let module = D3D12XModule::new();
     module.attach_graphics_backend(Arc::new(MockGraphicsBackend {
-        state: Arc::clone(&mock),
+        state: mock.clone(),
     }));
     module.attach_pipeline_resolver_factory(Arc::new(StaticPipelineResolverFactory));
     let dev = create_device_with_iid(&module, IID_ID3D12DEVICE);
@@ -233,12 +227,7 @@ fn cross_queue_wait_before_signal_and_signal_after_wait_order_gpu_tickets() {
     ok_slot(&module, q_gfx, 14, &[ptr_u64(&raw const f1_proxy), 5]);
 
     submit_single_cmd(&module, q_comp, cmd_comp);
-    let waits = {
-        let Ok(guard) = mock.lock() else {
-            panic!("mock lock poisoned");
-        };
-        guard.submitted_waits.clone()
-    };
+    let waits = mock.snapshot().submitted_waits;
     assert_eq!(waits.len(), 2);
     assert_eq!(waits[0], Vec::new());
     assert_eq!(waits[1].len(), 1);
@@ -252,16 +241,9 @@ fn cross_queue_wait_before_signal_and_signal_after_wait_order_gpu_tickets() {
         .return_value;
     assert_eq!(f2_before, 0);
 
-    {
-        let mut guard = match mock.lock() {
-            Ok(g) => g,
-            Err(err) => panic!("mock lock poisoned: {err}"),
-        };
-        guard.completed_point = expected_ticket.point.get();
-        guard.wait_cv.notify_all();
-    }
-    wait_for_fence_at_least(&module, fence1.handle, 5);
-    wait_for_fence_at_least(&module, fence2.handle, 9);
+    mock.set_completed_point(expected_ticket.point.get());
+    wait_for_fence_at_least(&module, fence1, 5);
+    wait_for_fence_at_least(&module, fence2, 9);
 
     let f2_after = module
         .invoke_com(fence2.iface_id, fence2.handle, 8, &[])
@@ -294,21 +276,16 @@ fn queue_fence_op(
     ok_slot(module, queue, slot, &[ptr_u64(&raw const proxy), value]);
 }
 
-fn set_role_points(mock: &Arc<Mutex<MockGpuState>>, updates: &[(QueueRole, u64)]) {
-    let mut guard = match mock.lock() {
-        Ok(g) => g,
-        Err(err) => panic!("mock lock poisoned: {err}"),
-    };
-    guard
-        .completed_points_by_role
-        .extend(updates.iter().copied());
-    guard.wait_cv.notify_all();
+fn set_role_points(mock: &MockGpuHandle, updates: &[(QueueRole, u64)]) {
+    for &(role, point) in updates {
+        mock.set_role_completed_point(role, point);
+    }
 }
 
 #[test]
 fn idle_queue_wait_then_signal_defers_until_waited_fence_advances() {
     clear_com_vtables();
-    let mock = Arc::new(Mutex::new(MockGpuState::new()));
+    let mock = MockGpuHandle::new();
     let module = D3D12XModule::new();
     module.attach_graphics_backend(Arc::new(MockGraphicsBackend { state: mock }));
     let dev = create_device_with_iid(&module, IID_ID3D12DEVICE);
@@ -336,10 +313,10 @@ fn multi_role_pending_waits_wait_for_both_graphics_and_transfer_queues() {
     clear_com_vtables();
     let mut mock_init = MockGpuState::new();
     mock_init.ticket_wait_mode = TicketWaitMode::Deferred;
-    let mock = Arc::new(Mutex::new(mock_init));
+    let mock = MockGpuHandle::with_state(mock_init);
     let module = D3D12XModule::new();
     module.attach_graphics_backend(Arc::new(MockGraphicsBackend {
-        state: Arc::clone(&mock),
+        state: mock.clone(),
     }));
     let dev = create_device_with_iid(&module, IID_ID3D12DEVICE);
     let q_copy = create_queue_with_type(&module, dev, D3D12_COMMAND_LIST_TYPE_COPY);
@@ -361,35 +338,17 @@ fn multi_role_pending_waits_wait_for_both_graphics_and_transfer_queues() {
     queue_fence_op(&module, q_idle, 15, f_gfx, 1);
     queue_fence_op(&module, q_idle, 14, f_out, 9);
 
-    {
-        let Ok(tables) = module.inner.lock_tables() else {
-            panic!("tables lock poisoned");
-        };
-        let Some(out_fence) = tables.fences.get(&f_out.handle) else {
-            panic!("missing f_out fence");
-        };
-        assert_eq!(out_fence.pending_signals.len(), 1);
-        let tickets = &out_fence.pending_signals[0].tickets;
-        assert_eq!(tickets.len(), 2);
-        assert!(
-            tickets
-                .iter()
-                .any(|t| t.role == QueueRole::Transfer && t.point.get() == 1)
-        );
-        assert!(
-            tickets
-                .iter()
-                .any(|t| t.role == QueueRole::Graphics && t.point.get() == 2)
-        );
-    }
+    assert_eq!(fence_completed_val(&module, f_copy), 0);
+    assert_eq!(fence_completed_val(&module, f_gfx), 0);
+    assert_eq!(fence_completed_val(&module, f_out), 0);
 
     set_role_points(&mock, &[(QueueRole::Graphics, 2), (QueueRole::Transfer, 0)]);
     assert_eq!(fence_completed_val(&module, f_gfx), 1);
     assert_eq!(fence_completed_val(&module, f_out), 0);
 
     set_role_points(&mock, &[(QueueRole::Transfer, 1)]);
-    wait_for_fence_at_least(&module, f_copy.handle, 1);
-    wait_for_fence_at_least(&module, f_out.handle, 9);
+    wait_for_fence_at_least(&module, f_copy, 1);
+    wait_for_fence_at_least(&module, f_out, 9);
     assert_eq!(fence_completed_val(&module, f_out), 9);
 
     release_all(
@@ -405,7 +364,7 @@ fn multi_role_pending_waits_wait_for_both_graphics_and_transfer_queues() {
 #[test]
 fn fence_signal_sink_advances_fence_wakes_events_and_rejects_unknown_handles() {
     struct RecordingHost {
-        signaled: Arc<Mutex<Vec<u64>>>,
+        signaled: ConsistentCell<Vec<u64>>,
     }
 
     impl CarrierHost for RecordingHost {
@@ -423,9 +382,11 @@ fn fence_signal_sink_advances_fence_wakes_events_and_rejects_unknown_handles() {
         }
 
         fn signal_event(&self, event_handle: NonZeroU64) -> Result<(), CarrierVmError> {
-            if let Ok(mut guard) = self.signaled.lock() {
-                guard.push(event_handle.get());
-            }
+            self.signaled.modify(|current| {
+                let mut next = current.clone();
+                next.push(event_handle.get());
+                (next, ())
+            });
             Ok(())
         }
 
@@ -447,11 +408,11 @@ fn fence_signal_sink_advances_fence_wakes_events_and_rejects_unknown_handles() {
     }
 
     clear_com_vtables();
-    let signaled = Arc::new(Mutex::new(Vec::new()));
+    let host = Arc::new(RecordingHost {
+        signaled: ConsistentCell::new(Vec::new()),
+    });
     let module = D3D12XModule::new();
-    module.attach_carrier_host(Arc::new(RecordingHost {
-        signaled: Arc::clone(&signaled),
-    }));
+    module.attach_carrier_host(Arc::clone(&host) as Arc<dyn CarrierHost>);
     let dev = create_device_with_iid(&module, IID_ID3D12DEVICE);
     let mut out = 0u64;
     let fence = create_com_obj(&module, dev, 36, &[0, 0, 0, ptr_u64(&raw mut out)]);
@@ -467,7 +428,7 @@ fn fence_signal_sink_advances_fence_wakes_events_and_rejects_unknown_handles() {
     assert_eq!(fence_completed_val(&module, fence), 0);
     assert_eq!(module.signal_fence(fence.handle, 5), Ok(()));
     assert_eq!(fence_completed_val(&module, fence), 5);
-    assert_eq!(signaled.lock().map(|g| g.clone()).ok(), Some(vec![0xABCD]));
+    assert_eq!(*host.signaled.read(), vec![0xABCD]);
 
     release_all(&module, [fence, dev]);
     module.shutdown();

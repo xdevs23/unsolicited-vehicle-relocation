@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MIT
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
+use uvr_actor::ConsistentCell;
 use uvr_bridge_abi::ComInterfaceId;
 use uvr_gfx_core::{BarrierStage, MemoryBarrierOp, RecordedGpuOp};
 use uvr_guest_mem::GuestBuffer;
@@ -37,21 +38,21 @@ pub(crate) struct DetileCallRecord {
 }
 
 pub(crate) struct RowReverseDetileCalculator {
-    detile_calls: Mutex<Vec<DetileCallRecord>>,
+    detile_calls: ConsistentCell<Vec<DetileCallRecord>>,
     strict_tile_bytes: bool,
 }
 
 impl RowReverseDetileCalculator {
     pub(crate) fn new() -> Self {
         Self {
-            detile_calls: Mutex::new(Vec::new()),
+            detile_calls: ConsistentCell::new(Vec::new()),
             strict_tile_bytes: false,
         }
     }
 
     fn strict_tiles() -> Self {
         Self {
-            detile_calls: Mutex::new(Vec::new()),
+            detile_calls: ConsistentCell::new(Vec::new()),
             strict_tile_bytes: true,
         }
     }
@@ -65,10 +66,7 @@ impl RowReverseDetileCalculator {
     }
 
     pub(crate) fn calls(&self) -> Vec<DetileCallRecord> {
-        match self.detile_calls.lock() {
-            Ok(g) => g.clone(),
-            Err(err) => panic!("detile_calls lock poisoned: {err}"),
-        }
+        (*self.detile_calls.read()).clone()
     }
 }
 
@@ -108,15 +106,17 @@ impl SurfaceLayoutCalculator for RowReverseDetileCalculator {
         linear_row_pitch: u64,
         linear_slice_pitch: u64,
     ) -> Result<(), RuntimeError> {
-        if let Ok(mut g) = self.detile_calls.lock() {
-            g.push(DetileCallRecord {
+        self.detile_calls.modify(|current| {
+            let mut next = current.clone();
+            next.push(DetileCallRecord {
                 swizzle: desc.swizzle,
                 pipe_bank_xor: desc.pipe_bank_xor,
                 subresource,
                 row_pitch: linear_row_pitch,
                 slice_pitch: linear_slice_pitch,
             });
-        }
+            (next, ())
+        });
         let mips = desc.mip_levels.max(1);
         let layers = desc.array_layers.max(1);
         let invalid = || RuntimeError::InvalidSurface {
@@ -212,12 +212,12 @@ fn record_sample_draw_and_submit(
     assert_eq!(execute_cmd(hx, live_guest_mem), HRESULT_S_OK);
     reset_cmd(hx);
 
-    let mut guard = match hx.mock.lock() {
-        Ok(g) => g,
-        Err(err) => panic!("mock lock poisoned: {err}"),
-    };
-    let ops = std::mem::take(&mut guard.submitted_ops);
-    let uploads = std::mem::take(&mut guard.uploads)
+    let snap = hx.mock.snapshot();
+    hx.mock.clear_submitted_ops();
+    hx.mock.clear_uploads();
+    let ops = snap.submitted_ops;
+    let uploads = snap
+        .uploads
         .into_iter()
         .map(|(_, _, bytes)| bytes)
         .collect();

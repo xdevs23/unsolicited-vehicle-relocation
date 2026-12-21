@@ -198,9 +198,12 @@ impl<'a> UmaStagingReservationGuard<'a> {
 impl Drop for UmaStagingReservationGuard<'_> {
     fn drop(&mut self) {
         if let Some(buffer) = self.buffer.take()
-            && let Ok(mut tables) = self.inner.lock_tables()
+            && let Err(err) = self
+                .inner
+                .tables
+                .release_reserved_uma_staging(self.dev_handle, buffer)
         {
-            release_reserved_uma_staging(&mut tables, self.dev_handle, buffer);
+            eprintln!("uvr-hle-d3d12x: failed releasing reserved UMA staging buffer: {err}");
         }
     }
 }

@@ -1,15 +1,19 @@
 // SPDX-License-Identifier: MIT
 
+use uvr_gfx_core::BufferHandle;
 use uvr_guest_mem::{GuestBuffer, read_slice, write_slice};
+use uvr_runtime_core::ComCallOutcome;
 
 use crate::abi::{
     D3D12_RESOURCE_DIMENSION_TEXTURE1D, D3D12_RESOURCE_DIMENSION_TEXTURE3D,
-    D3D12_TEXTURE_DATA_PITCH_ALIGNMENT, D3D12Box, D3D12ResourceDesc, align_up_u64,
+    D3D12_TEXTURE_DATA_PITCH_ALIGNMENT, D3D12Box, D3D12Range, D3D12ResourceDesc, align_up_u64,
     effective_mip_levels, format_block_extent, format_bytes_per_element,
 };
-use crate::error::D3D12XError;
+use crate::error::{D3D12XError, HRESULT_E_INVALIDARG};
+use crate::object_com::{com_err, com_ok};
 use crate::resource_alloc::is_linear_texture_layout;
 use crate::state::ResourceState;
+use crate::uma_read::read_live_uma_bytes;
 
 pub(crate) struct LinearSubresourceLayout {
     pub offset_bytes: u64,
@@ -365,4 +369,64 @@ pub(crate) fn write_buffer_subresource(
         return Err(D3D12XError::InvalidArgument);
     }
     Ok(data)
+}
+
+pub(crate) type BufferUploadSlice = (BufferHandle, u64, Vec<u8>);
+
+pub(crate) fn build_unmap_buffer_upload(
+    res: &ResourceState,
+    written_range: Option<D3D12Range>,
+) -> Result<Option<BufferUploadSlice>, ComCallOutcome> {
+    let Some(buf) = res.gpu_buffer else {
+        return Ok(None);
+    };
+    if let Some(backing) = res.cpu_backing.as_ref() {
+        let (begin, end) = match written_range {
+            Some(r) if r.end > r.begin => {
+                let Ok(b) = usize::try_from(r.begin) else {
+                    return Err(com_ok(HRESULT_E_INVALIDARG));
+                };
+                let Ok(e) = usize::try_from(r.end) else {
+                    return Err(com_ok(HRESULT_E_INVALIDARG));
+                };
+                if e > backing.len() {
+                    return Err(com_ok(HRESULT_E_INVALIDARG));
+                }
+                (b, e)
+            }
+            Some(_) => (0, 0),
+            None => (0, backing.len()),
+        };
+        if end <= begin {
+            return Ok(None);
+        }
+        let Ok(offset_u64) = u64::try_from(begin) else {
+            return Err(com_ok(HRESULT_E_INVALIDARG));
+        };
+        return Ok(backing
+            .read_at(begin, end - begin)
+            .map(|bytes| (buf, offset_u64, bytes)));
+    }
+    if res.is_uma_backed && res.gpu_va != 0 {
+        let (begin_u64, end_u64) = match written_range {
+            Some(r) if r.end > r.begin => (r.begin, r.end),
+            Some(_) => (0, 0),
+            None => (0, res.byte_size),
+        };
+        if end_u64 <= begin_u64 {
+            return Ok(None);
+        }
+        let Some(src_addr) = res.gpu_va.checked_add(begin_u64) else {
+            return Err(com_ok(HRESULT_E_INVALIDARG));
+        };
+        let Ok(len) = usize::try_from(end_u64 - begin_u64) else {
+            return Err(com_ok(HRESULT_E_INVALIDARG));
+        };
+        return match read_live_uma_bytes(src_addr, len, None) {
+            Ok(Some(bytes)) => Ok(Some((buf, begin_u64, bytes))),
+            Ok(None) => Ok(None),
+            Err(err) => Err(com_err(&err)),
+        };
+    }
+    Ok(None)
 }

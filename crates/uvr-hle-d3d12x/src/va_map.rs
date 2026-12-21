@@ -280,15 +280,18 @@ mod tests {
     #[test]
     fn gpu_va_map_allocates_reclaims_aliases_placed_and_rejects_invalid() {
         let mut map = GpuVaMap::new();
-        assert_eq!(
+        assert!(matches!(
             map.allocate_va(0, 65_536),
             Err(D3D12XError::InvalidArgument)
-        );
-        assert_eq!(map.allocate_va(4096, 0), Err(D3D12XError::InvalidArgument));
-        assert_eq!(
+        ));
+        assert!(matches!(
+            map.allocate_va(4096, 0),
+            Err(D3D12XError::InvalidArgument)
+        ));
+        assert!(matches!(
             map.allocate_va(4096, 300),
             Err(D3D12XError::InvalidArgument)
-        );
+        ));
 
         let va1 = match map.allocate_va(4096, 256) {
             Ok(va) => va,
@@ -301,36 +304,34 @@ mod tests {
         assert!(va2 >= va1 + 4096);
 
         let buf1 = BufferHandle::new(NonZeroU64::MIN);
-        assert_eq!(
+        assert!(
             map.insert(GpuVaEntry {
                 resource_handle: 10,
                 buffer: Some(buf1),
                 base_va: va1,
                 size: 4096,
-            }),
-            Ok(())
+            })
+            .is_ok()
         );
-        assert_eq!(
+        assert!(
             map.insert(GpuVaEntry {
                 resource_handle: 20,
                 buffer: None,
                 base_va: va2,
                 size: 8192,
-            }),
-            Ok(())
+            })
+            .is_ok()
         );
-        assert_eq!(
+        assert!(matches!(
             map.insert(GpuVaEntry {
                 resource_handle: 30,
                 buffer: None,
                 base_va: va1,
                 size: 4096,
             }),
-            Err(D3D12XError::VaRangeOverlap {
-                base_va: va1,
-                size: 4096,
-            })
-        );
+            Err(D3D12XError::VaRangeOverlap { base_va, size })
+                if base_va == va1 && size == 4096
+        ));
         assert_eq!(
             map.resolve(va1).map(|(e, off)| (e.resource_handle, off)),
             Some((10, 0))
@@ -344,23 +345,23 @@ mod tests {
         };
         assert_eq!(va_reclaimed, va1);
 
-        assert_eq!(
+        assert!(
             map.insert_placed(GpuVaEntry {
                 resource_handle: 40,
                 buffer: None,
                 base_va: va_reclaimed,
                 size: 4096,
-            }),
-            Ok(())
+            })
+            .is_ok()
         );
-        assert_eq!(
+        assert!(
             map.insert_placed(GpuVaEntry {
                 resource_handle: 41,
                 buffer: None,
                 base_va: va_reclaimed + 512,
                 size: 4096,
-            }),
-            Ok(())
+            })
+            .is_ok()
         );
         assert!(map.resolve(va_reclaimed + 1024).is_some());
         assert!(map.remove_placed(va_reclaimed, 40).is_some());
@@ -386,32 +387,32 @@ mod tests {
         assert!(map.release_va(va).is_some());
 
         let total_span = GPU_VA_40BIT_LIMIT - UMA_VA_LIMIT;
-        assert_eq!(
+        assert!(matches!(
             map.allocate_va(total_span + 65_536, 65_536),
             Err(D3D12XError::VaSpaceExhausted)
-        );
+        ));
         let full = match map.allocate_va(total_span, 65_536) {
             Ok(va) => va,
             Err(err) => panic!("full 40-bit partition allocation failed: {err}"),
         };
         assert_eq!(full, UMA_VA_LIMIT);
-        assert_eq!(
+        assert!(matches!(
             map.allocate_va(65_536, 65_536),
             Err(D3D12XError::VaSpaceExhausted)
-        );
-        assert_eq!(
+        ));
+        assert!(
             map.insert(GpuVaEntry {
                 resource_handle: 99,
                 buffer: None,
                 base_va: 0x0000_7000_0000_0000,
                 size: 65_536,
-            }),
-            Ok(())
+            })
+            .is_ok()
         );
-        assert_eq!(
+        assert!(matches!(
             map.allocate_va(65_536, 65_536),
             Err(D3D12XError::VaSpaceExhausted)
-        );
+        ));
         assert!(map.release_va(full).is_some());
         let after_release = match map.allocate_va(65_536, 65_536) {
             Ok(va) => va,
@@ -424,32 +425,32 @@ mod tests {
     #[test]
     fn gpu_va_map_allocate_skips_ranges_occupied_by_placed_entries() {
         let mut map = GpuVaMap::new();
-        assert_eq!(
+        assert!(
             map.insert_placed(GpuVaEntry {
                 resource_handle: 70,
                 buffer: None,
                 base_va: UMA_VA_LIMIT,
                 size: 0x2_0000,
-            }),
-            Ok(())
+            })
+            .is_ok()
         );
-        assert_eq!(
+        assert!(
             map.insert_placed(GpuVaEntry {
                 resource_handle: 71,
                 buffer: None,
                 base_va: UMA_VA_LIMIT + 0x1_0000,
                 size: 0x1_0000,
-            }),
-            Ok(())
+            })
+            .is_ok()
         );
-        assert_eq!(
+        assert!(
             map.insert_placed(GpuVaEntry {
                 resource_handle: 72,
                 buffer: None,
                 base_va: UMA_VA_LIMIT + 0x3_0000,
                 size: 4096,
-            }),
-            Ok(())
+            })
+            .is_ok()
         );
 
         let first = match map.allocate_va(65_536, 65_536) {

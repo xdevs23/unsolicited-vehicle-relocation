@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use uvr_bridge_abi::{ComInterfaceId, clear_com_vtables};
 use uvr_gfx_core::{
@@ -9,7 +9,7 @@ use uvr_gfx_core::{
     SamplerDesc, SamplerFilter,
 };
 use uvr_guest_mem::GuestBuffer;
-use uvr_runtime_core::{ComDispatcher, ComInvokeContext, ComInvokeOutcome, CreatedComObject};
+use uvr_runtime_core::ComDispatcher;
 
 use crate::D3D12XModule;
 use crate::abi::{
@@ -21,7 +21,8 @@ use crate::abi::{
 use crate::descriptor_table_cache::DescriptorTableCache;
 use crate::guids::IID_ID3D12DEVICE;
 use crate::state::CbvSrvUavDescriptor;
-use crate::tests::mock_gfx::{MockGpuState, MockGraphicsBackend};
+use crate::tests::direct::DirectTables;
+use crate::tests::mock_gfx::{MockGpuHandle, MockGraphicsBackend};
 use crate::tests::render_present_tests::ok_slot;
 pub(crate) use crate::tests::uma_device_tests::SplitSlotResolverFactory;
 use crate::tests::uma_device_tests::StaticPipelineResolverFactory;
@@ -68,10 +69,10 @@ fn expected_bound_heap_sampler_writes() -> Vec<DescriptorBindingWrite> {
 #[test]
 fn bound_sampler_descriptor_heap_emits_set2_writes_without_root_table() {
     clear_com_vtables();
-    let mock = Arc::new(Mutex::new(MockGpuState::new()));
+    let mock = MockGpuHandle::new();
     let module = D3D12XModule::new();
     module.attach_graphics_backend(Arc::new(MockGraphicsBackend {
-        state: Arc::clone(&mock),
+        state: mock.clone(),
     }));
     module.attach_pipeline_resolver_factory(Arc::new(StaticPipelineResolverFactory));
     let dev = create_device_with_iid(&module, IID_ID3D12DEVICE);
@@ -144,19 +145,15 @@ fn bound_sampler_descriptor_heap_emits_set2_writes_without_root_table() {
     let lists = [ptr_u64(&raw const cmd_p)];
     ok_live(&module, draw.queue, 10, &[1, ptr_u64(lists.as_ptr())]);
 
-    let binds: Vec<Vec<DescriptorBindingWrite>> = {
-        let Ok(guard) = mock.lock() else {
-            panic!("mock lock poisoned");
-        };
-        guard
-            .submitted_ops
-            .iter()
-            .filter_map(|op| match op {
-                RecordedGpuOp::BindDescriptors(b) => Some(b.writes.clone()),
-                _ => None,
-            })
-            .collect()
-    };
+    let binds: Vec<Vec<DescriptorBindingWrite>> = mock
+        .snapshot()
+        .submitted_ops
+        .into_iter()
+        .filter_map(|op| match op {
+            RecordedGpuOp::BindDescriptors(b) => Some(b.writes),
+            _ => None,
+        })
+        .collect();
     assert_eq!(binds, vec![expected_bound_heap_sampler_writes()]);
 
     for obj in [
@@ -174,52 +171,21 @@ fn bound_sampler_descriptor_heap_emits_set2_writes_without_root_table() {
     }
 }
 
-fn create_live_srv_heap(
-    module: &D3D12XModule,
-    dev: CreatedComObject,
-    backing: &GuestBuffer,
-) -> (CreatedComObject, u64) {
-    let heap_desc = D3D12DescriptorHeapDesc {
-        heap_type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-        num_descriptors: 4,
-        flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
-        node_mask: 1,
-    };
-    let mut out = 0u64;
-    let outcome = module.invoke_com_with_context(
-        dev.iface_id,
-        dev.handle,
-        14,
-        &[ptr_u64(&raw const heap_desc), 0, ptr_u64(&raw mut out)],
-        ComInvokeContext {
-            has_host_allocator: true,
-            host_alloc_result: Some(backing.addr()),
-            com_alloc_result: None,
-            guest_callback_result: None,
-        },
-    );
-    let ComInvokeOutcome::Completed(created) = outcome else {
-        panic!("unexpected callback");
-    };
-    let Some(heap) = created.created_object else {
-        panic!("expected created descriptor heap");
-    };
-    let srv_gpu = module
-        .invoke_com(heap.iface_id, heap.handle, 10, &[])
-        .return_value;
-    (heap, srv_gpu)
-}
-
 #[test]
 fn bounded_descriptor_table_scan_skips_non_descriptor_slots_and_reads_following_entries() {
-    clear_com_vtables();
-    let module = D3D12XModule::new();
-    let dev = create_device_with_iid(&module, IID_ID3D12DEVICE);
+    let mut dt = DirectTables::new();
+    let dev = dt.create_device(None, None);
     let heap_buf = match GuestBuffer::new_zeroed(4 * 32) {
         Ok(b) => b,
         Err(err) => panic!("guest buffer failed: {err}"),
     };
-    let (heap, srv_gpu) = create_live_srv_heap(&module, dev, &heap_buf);
+    let (heap, _, srv_gpu) = dt.create_live_heap(
+        dev,
+        D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+        4,
+        D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+        &heap_buf,
+    );
 
     let mut slot0_garbage = [0u8; 32];
     slot0_garbage[0] = 0x1F;
@@ -244,8 +210,7 @@ fn bounded_descriptor_table_scan_skips_non_descriptor_slots_and_reads_following_
         ..D3D12ResourceDesc::default()
     };
     let mut tex_out = 0u64;
-    let tex = create_com_obj(
-        &module,
+    let tex = dt.create_com_obj(
         dev,
         133,
         &[
@@ -258,31 +223,21 @@ fn bounded_descriptor_table_scan_skips_non_descriptor_slots_and_reads_following_
         ],
     );
     let tex_proxy = make_proxy(ComInterfaceId::D3D12Resource, tex.handle);
-    let srv_outcome = module.invoke_com_with_context(
-        dev.iface_id,
-        dev.handle,
+    dt.ok_live(
+        dev,
         18,
         &[ptr_u64(&raw const tex_proxy), 0, heap_buf.addr() + 32],
-        ComInvokeContext {
-            has_host_allocator: true,
-            host_alloc_result: None,
-            com_alloc_result: None,
-            guest_callback_result: None,
-        },
     );
-    assert!(matches!(srv_outcome, ComInvokeOutcome::Completed(_)));
 
-    let tables = match module.inner.lock_tables() {
-        Ok(g) => g,
-        Err(err) => panic!("tables poisoned: {err}"),
-    };
-    let mut cache = DescriptorTableCache::new(&tables, dev.handle);
+    let mut cache = DescriptorTableCache::new(&dt.tables, dev.handle);
     assert_eq!(
-        cache.get_or_scan(&tables, srv_gpu, true, None).as_ref(),
+        cache.get_or_scan(&dt.tables, srv_gpu, true, None).as_ref(),
         &[]
     );
     assert_eq!(
-        cache.get_or_scan(&tables, srv_gpu, true, Some(4)).as_ref(),
+        cache
+            .get_or_scan(&dt.tables, srv_gpu, true, Some(4))
+            .as_ref(),
         &[(
             1,
             CbvSrvUavDescriptor::Image {
@@ -292,10 +247,9 @@ fn bounded_descriptor_table_scan_skips_non_descriptor_slots_and_reads_following_
             }
         )]
     );
-    drop(tables);
-    module.release_com(tex.iface_id, tex.handle);
-    module.release_com(heap.iface_id, heap.handle);
-    module.release_com(dev.iface_id, dev.handle);
+    dt.release_com(tex.iface_id, tex.handle);
+    dt.release_com(heap.iface_id, heap.handle);
+    dt.release_com(dev.iface_id, dev.handle);
 }
 
 pub(crate) fn sampler_desc_with_address(address: u32, filter: u32) -> D3D12SamplerDesc {
@@ -320,10 +274,10 @@ fn sixteen_byte_sampler_heap_preserves_adjacent_slots_and_uses_sampler_slot_limi
         descriptor_increment_size(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER),
         16
     );
-    let mock = Arc::new(Mutex::new(MockGpuState::new()));
+    let mock = MockGpuHandle::new();
     let module = D3D12XModule::new();
     module.attach_graphics_backend(Arc::new(MockGraphicsBackend {
-        state: Arc::clone(&mock),
+        state: mock.clone(),
     }));
     module.attach_pipeline_resolver_factory(Arc::new(SplitSlotResolverFactory {
         descriptor_slots: 1,
@@ -365,24 +319,20 @@ fn sixteen_byte_sampler_heap_preserves_adjacent_slots_and_uses_sampler_slot_limi
     let lists = [ptr_u64(&raw const cmd_p)];
     ok_live(&module, draw.queue, 10, &[1, ptr_u64(lists.as_ptr())]);
 
-    let writes: Vec<(u32, SamplerAddressMode)> = {
-        let Ok(guard) = mock.lock() else {
-            panic!("mock lock poisoned");
-        };
-        guard
-            .submitted_ops
-            .iter()
-            .filter_map(|op| match op {
-                RecordedGpuOp::BindDescriptors(b) => Some(&b.writes),
-                _ => None,
-            })
-            .flatten()
-            .filter_map(|w| match w.resource {
-                DescriptorResourceRef::Sampler(s) if w.set == 2 => Some((w.binding, s.address_v)),
-                _ => None,
-            })
-            .collect()
-    };
+    let writes: Vec<(u32, SamplerAddressMode)> = mock
+        .snapshot()
+        .submitted_ops
+        .into_iter()
+        .filter_map(|op| match op {
+            RecordedGpuOp::BindDescriptors(b) => Some(b.writes),
+            _ => None,
+        })
+        .flatten()
+        .filter_map(|w| match w.resource {
+            DescriptorResourceRef::Sampler(s) if w.set == 2 => Some((w.binding, s.address_v)),
+            _ => None,
+        })
+        .collect();
     assert_eq!(
         writes,
         vec![

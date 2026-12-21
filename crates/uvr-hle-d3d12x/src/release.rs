@@ -11,7 +11,7 @@ use crate::abi::{
     D3D12_DESCRIPTOR_HEAP_TYPE_RTV, D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER,
 };
 use crate::resource_image::{release_buffer_ref, release_image_ref};
-use crate::state::{D3D12XInner, DeviceState, ObjectTables};
+use crate::state::{DeviceState, ObjectTables};
 
 pub(crate) struct ResourceGpuCleanup {
     pub(crate) device: Arc<dyn GraphicsDevice>,
@@ -77,6 +77,7 @@ impl ReleaseCleanup {
 pub(crate) struct ReleaseOutcome {
     pub(crate) cleanup: Option<ReleaseCleanup>,
     pub(crate) host_free: Option<HostFreeRequest>,
+    pub(crate) removed_fence: bool,
 }
 
 impl ReleaseOutcome {
@@ -84,6 +85,7 @@ impl ReleaseOutcome {
         Self {
             cleanup: None,
             host_free: None,
+            removed_fence: false,
         }
     }
 
@@ -91,6 +93,7 @@ impl ReleaseOutcome {
         Self {
             cleanup,
             host_free: None,
+            removed_fence: false,
         }
     }
 }
@@ -163,7 +166,11 @@ pub(crate) fn remove_resource(tables: &mut ObjectTables, handle: u64) -> Release
     let host_free = res
         .host_alloc
         .map(|(ptr, attributes)| HostFreeRequest { ptr, attributes });
-    ReleaseOutcome { cleanup, host_free }
+    ReleaseOutcome {
+        cleanup,
+        host_free,
+        removed_fence: false,
+    }
 }
 
 fn remove_device(tables: &mut ObjectTables, handle: u64) -> ReleaseOutcome {
@@ -239,14 +246,17 @@ fn remove_descriptor_heap(tables: &mut ObjectTables, handle: u64) -> ReleaseOutc
     let host_free = heap
         .host_alloc
         .map(|(ptr, attributes)| HostFreeRequest { ptr, attributes });
-    ReleaseOutcome { cleanup, host_free }
+    ReleaseOutcome {
+        cleanup,
+        host_free,
+        removed_fence: false,
+    }
 }
 
 pub(crate) fn remove_com_object(
     tables: &mut ObjectTables,
     iface_id: u32,
     handle: u64,
-    inner: &D3D12XInner,
 ) -> ReleaseOutcome {
     match ComInterfaceId::from_u32(iface_id) {
         Some(ComInterfaceId::D3D12Device) => return remove_device(tables, handle),
@@ -286,11 +296,16 @@ pub(crate) fn remove_com_object(
             return ReleaseOutcome {
                 cleanup: None,
                 host_free,
+                removed_fence: false,
             };
         }
         Some(ComInterfaceId::D3D12Fence) => {
             drop(tables.fences.remove(&handle));
-            inner.notify_fences();
+            return ReleaseOutcome {
+                cleanup: None,
+                host_free: None,
+                removed_fence: true,
+            };
         }
         Some(ComInterfaceId::D3D12RootSignature) => drop(tables.root_signatures.remove(&handle)),
         Some(ComInterfaceId::D3D12PipelineState) => drop(tables.pipeline_states.remove(&handle)),

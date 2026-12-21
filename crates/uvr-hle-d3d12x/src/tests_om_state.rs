@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use uvr_bridge_abi::{ComInterfaceId, clear_com_vtables};
 use uvr_gfx_core::{
@@ -18,7 +18,7 @@ use crate::guids::IID_ID3D12DEVICE;
 use crate::pso_abi::{
     D3D12DepthStencilDesc1Raw, D3D12GraphicsPipelineStateDescRaw, D3D12PipelineStateStreamDescRaw,
 };
-use crate::tests::mock_gfx::{MockGpuState, MockGraphicsBackend, MockPresentSurfaceProvider};
+use crate::tests::mock_gfx::{MockGpuHandle, MockGraphicsBackend, MockPresentSurfaceProvider};
 use crate::tests::pso_tests::{
     bytecode_ref, make_dummy_dxbc, push_stream_bytes, push_stream_shader, raw_as_bytes,
 };
@@ -28,7 +28,7 @@ use crate::tests::{create_com_obj, create_device_with_iid, make_proxy, ptr_u64};
 
 struct OmFixture {
     module: D3D12XModule,
-    mock_state: Arc<Mutex<MockGpuState>>,
+    mock_state: MockGpuHandle,
     dev: CreatedComObject,
     rtv_h: u64,
     pso: CreatedComObject,
@@ -40,10 +40,10 @@ struct OmFixture {
 
 fn setup_om_fixture() -> OmFixture {
     clear_com_vtables();
-    let mock_state = Arc::new(Mutex::new(MockGpuState::new()));
+    let mock_state = MockGpuHandle::new();
     let module = D3D12XModule::new();
     module.attach_graphics_backend(Arc::new(MockGraphicsBackend {
-        state: Arc::clone(&mock_state),
+        state: mock_state.clone(),
     }));
     module.attach_present_surface_provider(Arc::new(MockPresentSurfaceProvider));
     module.attach_pipeline_resolver_factory(Arc::new(StaticPipelineResolverFactory));
@@ -134,13 +134,11 @@ fn submit_and_take_om_ops(fx: &OmFixture) -> (Vec<u32>, Vec<[f32; 4]>) {
     let cmd_proxy = make_proxy(ComInterfaceId::D3D12GraphicsCommandList, fx.cmd.handle);
     let lists = [ptr_u64(&raw const cmd_proxy)];
     ok_slot(&fx.module, fx.queue, 10, &[1, ptr_u64(lists.as_ptr())]);
-    let mut guard = match fx.mock_state.lock() {
-        Ok(g) => g,
-        Err(err) => panic!("mock state poisoned: {err}"),
-    };
+    let ops = fx.mock_state.snapshot().submitted_ops;
+    fx.mock_state.clear_submitted_ops();
     let mut stencils = Vec::new();
     let mut blends = Vec::new();
-    for op in guard.submitted_ops.drain(..) {
+    for op in ops {
         match op {
             RecordedGpuOp::SetStencilReference(val) => stencils.push(val),
             RecordedGpuOp::SetBlendConstants(vals) => blends.push(vals),
@@ -264,12 +262,10 @@ fn submit_and_take_depth_bounds(fx: &OmFixture) -> Vec<(f32, f32)> {
     let cmd_proxy = make_proxy(ComInterfaceId::D3D12GraphicsCommandList, fx.cmd.handle);
     let lists = [ptr_u64(&raw const cmd_proxy)];
     ok_slot(&fx.module, fx.queue, 10, &[1, ptr_u64(lists.as_ptr())]);
-    let mut guard = match fx.mock_state.lock() {
-        Ok(g) => g,
-        Err(err) => panic!("mock state poisoned: {err}"),
-    };
+    let ops = fx.mock_state.snapshot().submitted_ops;
+    fx.mock_state.clear_submitted_ops();
     let mut bounds = Vec::new();
-    for op in guard.submitted_ops.drain(..) {
+    for op in ops {
         if let RecordedGpuOp::SetDepthBounds { min, max } = op {
             bounds.push((min, max));
         }

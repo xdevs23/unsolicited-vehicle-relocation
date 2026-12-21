@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 
-use std::sync::{Arc, Barrier, Mutex};
+use std::sync::Arc;
 use std::thread;
 
 use uvr_bridge_abi::{ComInterfaceId, clear_com_vtables};
@@ -18,7 +18,7 @@ use crate::abi::{
 use crate::cmdlist_com::map_resource_state_to_stage;
 use crate::error::{HRESULT_E_INVALIDARG, HRESULT_S_OK};
 use crate::guids::IID_ID3D12DEVICE;
-use crate::tests::mock_gfx::{MockGpuState, MockGraphicsBackend};
+use crate::tests::mock_gfx::{MockGpuHandle, MockGraphicsBackend};
 use crate::tests::{create_com_obj, make_proxy, ptr_u64};
 
 fn invoke_hr(module: &D3D12XModule, obj: CreatedComObject, slot: u16, args: &[u64]) -> u64 {
@@ -27,12 +27,12 @@ fn invoke_hr(module: &D3D12XModule, obj: CreatedComObject, slot: u16, args: &[u6
         .return_value
 }
 
-fn setup_mock_device() -> (D3D12XModule, Arc<Mutex<MockGpuState>>, CreatedComObject) {
+fn setup_mock_device() -> (D3D12XModule, MockGpuHandle, CreatedComObject) {
     clear_com_vtables();
-    let mock_state = Arc::new(Mutex::new(MockGpuState::new()));
+    let mock_state = MockGpuHandle::new();
     let module = D3D12XModule::new();
     module.attach_graphics_backend(Arc::new(MockGraphicsBackend {
-        state: Arc::clone(&mock_state),
+        state: mock_state.clone(),
     }));
     let dev = open_test_device(&module);
     (module, mock_state, dev)
@@ -210,9 +210,7 @@ fn placed_resources_alias_validate_bounds_and_release_after_device() {
     for obj in [cmd, alloc, q, dev, other_dev, placed_a, placed_b, heap] {
         module.release_com(obj.iface_id, obj.handle);
     }
-    let Ok(guard) = mock_state.lock() else {
-        panic!("mock state poisoned");
-    };
+    let guard = mock_state.snapshot();
     assert_eq!((guard.created_buffers, guard.destroyed_buffers), (1, 1));
 }
 
@@ -278,12 +276,7 @@ fn map_validation_and_persistent_flush_work() {
             .return_value,
         HRESULT_S_OK
     );
-    let guard = match mock_state.lock() {
-        Ok(g) => g,
-        Err(err) => panic!("mock state poisoned: {err}"),
-    };
-    assert_eq!(guard.uploads.len(), 1);
-    drop(guard);
+    assert_eq!(mock_state.snapshot().uploads.len(), 1);
 
     module.release_com(cmd.iface_id, cmd.handle);
     module.release_com(alloc.iface_id, alloc.handle);
@@ -354,10 +347,10 @@ fn fence_null_event_waits_for_signal_and_pre_registered_event_spawns_waiter() {
     );
 
     let mod_bg = module.clone();
-    let barrier = Arc::new(Barrier::new(2));
+    let barrier = Arc::new(crate::tests::direct::ActorBarrier::new(2));
     let barrier_bg = Arc::clone(&barrier);
     let sig_thread = thread::spawn(move || {
-        let is_leader = barrier_bg.wait().is_leader();
+        let is_leader = barrier_bg.wait_is_leader();
         assert_eq!(
             mod_bg
                 .invoke_com(fence.iface_id, fence.handle, 10, &[4])
@@ -366,7 +359,7 @@ fn fence_null_event_waits_for_signal_and_pre_registered_event_spawns_waiter() {
         );
         is_leader
     });
-    let main_leader = barrier.wait().is_leader();
+    let main_leader = barrier.wait_is_leader();
     assert_eq!(
         module
             .invoke_com(fence.iface_id, fence.handle, 9, &[4, 0])
@@ -419,20 +412,8 @@ fn fence_null_event_waits_for_signal_and_pre_registered_event_spawns_waiter() {
         HRESULT_S_OK
     );
 
-    let wait_cv = match mock_state.lock() {
-        Ok(g) => Arc::clone(&g.wait_cv),
-        Err(err) => panic!("mock state poisoned: {err}"),
-    };
-    let guard = match mock_state.lock() {
-        Ok(g) => g,
-        Err(err) => panic!("mock state poisoned: {err}"),
-    };
-    let guard = match wait_cv.wait_while(guard, |st| st.completed_point < 1) {
-        Ok(g) => g,
-        Err(err) => panic!("wait_while poisoned: {err}"),
-    };
-    assert!(guard.completed_point >= 1);
-    drop(guard);
+    mock_state.wait_for_completed_point(1);
+    assert!(mock_state.snapshot().completed_point >= 1);
 
     module.release_com(cmd.iface_id, cmd.handle);
     module.release_com(alloc.iface_id, alloc.handle);

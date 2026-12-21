@@ -17,7 +17,8 @@ use crate::device_com::check_out_slot;
 use crate::error::{D3D12XError, HRESULT_E_INVALIDARG, HRESULT_E_OUTOFMEMORY};
 use crate::object_com::{com_created, com_err, com_ok};
 use crate::resource_alloc::compute_resource_allocation_info_with_layout;
-use crate::state::{D3D12XInner, ObjectMeta, ResourceBackingFlags, ResourceState, insert_unique};
+use crate::state::{ObjectMeta, ObjectTables, ResourceBackingFlags, ResourceState, insert_unique};
+use crate::state_services::D3D12XServices;
 use crate::va_map::GpuVaEntry;
 
 fn resource_byte_size(
@@ -180,15 +181,16 @@ fn register_allocated_resource(
 }
 
 fn allocate_resource_handle(
-    inner: &D3D12XInner,
+    services: &D3D12XServices,
+    tables: &mut ObjectTables,
     device_handle: u64,
     desc: D3D12ResourceDesc,
     heap_props: D3D12HeapProperties,
     heap_flags: u32,
     placement: ResourcePlacement,
 ) -> Result<u64, D3D12XError> {
-    let alloc = resource_byte_size(&desc, inner.surface_layout_calculator())?;
-    let mut tables = inner.lock_tables()?;
+    let calc = services.surface_layout_calculator();
+    let alloc = resource_byte_size(&desc, calc.as_deref())?;
     let spec = ResourceCreateSpec {
         desc,
         heap_props,
@@ -196,19 +198,21 @@ fn allocate_resource_handle(
         alloc,
         placement,
     };
-    let handle = register_allocated_resource(&mut tables, device_handle, &spec)?;
-    inner.record_dx_metric(DxMetricKind::CreateResource, 1);
+    let handle = register_allocated_resource(tables, device_handle, &spec)?;
+    services.record_dx_metric(DxMetricKind::CreateResource, 1);
     Ok(handle)
 }
 
 pub(crate) fn create_placed_uma_resource(
-    inner: &D3D12XInner,
+    services: &D3D12XServices,
+    tables: &mut ObjectTables,
     device_handle: u64,
     desc: D3D12ResourceDesc,
     gpu_va: u64,
 ) -> Result<u64, D3D12XError> {
     allocate_resource_handle(
-        inner,
+        services,
+        tables,
         device_handle,
         desc,
         default_heap_properties(),
@@ -225,7 +229,8 @@ fn finish_resource_outcome(result: Result<u64, D3D12XError>, out_arg: u16) -> Co
 }
 
 pub fn create_committed_resource(
-    inner: &D3D12XInner,
+    services: &D3D12XServices,
+    tables: &mut ObjectTables,
     device_handle: u64,
     args: &[u64],
     out_idx: usize,
@@ -246,7 +251,8 @@ pub fn create_committed_resource(
     let Ok(desc) = (unsafe { read_unaligned::<D3D12ResourceDesc>(desc_ptr) }) else {
         return ComInvokeOutcome::Completed(com_ok(HRESULT_E_INVALIDARG));
     };
-    let alloc = match resource_byte_size(&desc, inner.surface_layout_calculator()) {
+    let calc = services.surface_layout_calculator();
+    let alloc = match resource_byte_size(&desc, calc.as_deref()) {
         Ok(info) => info,
         Err(err) => return ComInvokeOutcome::Completed(com_err(&err)),
     };
@@ -265,7 +271,8 @@ pub fn create_committed_resource(
         None => ResourcePlacement::Virtual,
     };
     let res = allocate_resource_handle(
-        inner,
+        services,
+        tables,
         device_handle,
         desc,
         heap_props,
@@ -273,7 +280,7 @@ pub fn create_committed_resource(
         placement,
     );
     if let Ok(res_handle) = res {
-        inner.record_dx_trace(
+        services.record_dx_trace(
             "CreateCommittedResource",
             res_handle,
             device_handle,
@@ -285,7 +292,8 @@ pub fn create_committed_resource(
 }
 
 pub fn create_placed_resource(
-    inner: &D3D12XInner,
+    services: &D3D12XServices,
+    tables: &mut ObjectTables,
     device_handle: u64,
     args: &[u64],
     out_idx: usize,
@@ -306,38 +314,37 @@ pub fn create_placed_resource(
     let Ok(desc) = (unsafe { read_unaligned::<D3D12ResourceDesc>(desc_ptr) }) else {
         return com_ok(HRESULT_E_INVALIDARG);
     };
-    let alloc = match resource_byte_size(&desc, inner.surface_layout_calculator()) {
+    let calc = services.surface_layout_calculator();
+    let alloc = match resource_byte_size(&desc, calc.as_deref()) {
         Ok(info) => info,
         Err(err) => return com_err(&err),
     };
     let byte_size = alloc.size_in_bytes;
-    let (heap_props, heap_flags, placed_va) = match inner.lock_tables() {
-        Ok(tables) => match tables.heaps.get(&heap_handle) {
-            Some(heap) => {
-                if heap.device_handle != device_handle {
-                    return com_ok(HRESULT_E_INVALIDARG);
-                }
-                let Some(end_offset) = heap_offset.checked_add(byte_size) else {
-                    return com_ok(HRESULT_E_INVALIDARG);
-                };
-                if end_offset > heap.desc.size_in_bytes {
-                    return com_ok(HRESULT_E_INVALIDARG);
-                }
-                let Some(va) = heap.base_va.checked_add(heap_offset) else {
-                    return com_ok(HRESULT_E_INVALIDARG);
-                };
-                if va == 0 {
-                    return com_ok(HRESULT_E_INVALIDARG);
-                }
-                (heap.desc.properties, heap.desc.flags, va)
+    let (heap_props, heap_flags, placed_va) = match tables.heaps.get(&heap_handle) {
+        Some(heap) => {
+            if heap.device_handle != device_handle {
+                return com_ok(HRESULT_E_INVALIDARG);
             }
-            None => return com_ok(HRESULT_E_INVALIDARG),
-        },
-        Err(err) => return com_err(&err),
+            let Some(end_offset) = heap_offset.checked_add(byte_size) else {
+                return com_ok(HRESULT_E_INVALIDARG);
+            };
+            if end_offset > heap.desc.size_in_bytes {
+                return com_ok(HRESULT_E_INVALIDARG);
+            }
+            let Some(va) = heap.base_va.checked_add(heap_offset) else {
+                return com_ok(HRESULT_E_INVALIDARG);
+            };
+            if va == 0 {
+                return com_ok(HRESULT_E_INVALIDARG);
+            }
+            (heap.desc.properties, heap.desc.flags, va)
+        }
+        None => return com_ok(HRESULT_E_INVALIDARG),
     };
     let placement = ResourcePlacement::PlacedOnHeap(placed_va);
     let res = allocate_resource_handle(
-        inner,
+        services,
+        tables,
         device_handle,
         desc,
         heap_props,
@@ -345,7 +352,7 @@ pub fn create_placed_resource(
         placement,
     );
     if let Ok(res_handle) = res {
-        inner.record_dx_trace(
+        services.record_dx_trace(
             "CreatePlacedResource",
             res_handle,
             device_handle,
@@ -367,7 +374,8 @@ const fn default_heap_properties() -> D3D12HeapProperties {
 }
 
 pub fn create_placed_resource_x(
-    inner: &D3D12XInner,
+    services: &D3D12XServices,
+    tables: &mut ObjectTables,
     device_handle: u64,
     args: &[u64],
 ) -> ComCallOutcome {
@@ -384,9 +392,9 @@ pub fn create_placed_resource_x(
     let Ok(desc) = (unsafe { read_unaligned::<D3D12ResourceDesc>(desc_ptr) }) else {
         return com_ok(HRESULT_E_INVALIDARG);
     };
-    let res = create_placed_uma_resource(inner, device_handle, desc, gpu_va);
+    let res = create_placed_uma_resource(services, tables, device_handle, desc, gpu_va);
     if let Ok(res_handle) = res {
-        inner.record_dx_trace(
+        services.record_dx_trace(
             "CreatePlacedResource",
             res_handle,
             device_handle,
@@ -398,7 +406,8 @@ pub fn create_placed_resource_x(
 }
 
 pub fn create_reserved_resource(
-    inner: &D3D12XInner,
+    services: &D3D12XServices,
+    tables: &mut ObjectTables,
     device_handle: u64,
     args: &[u64],
     out_idx: usize,
@@ -414,7 +423,8 @@ pub fn create_reserved_resource(
     };
     let props = default_heap_properties();
     let res = allocate_resource_handle(
-        inner,
+        services,
+        tables,
         device_handle,
         desc,
         props,

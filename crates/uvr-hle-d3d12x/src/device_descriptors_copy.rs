@@ -18,7 +18,7 @@ use crate::descriptor_mem::{
 use crate::device_descriptors::set_tracked_view;
 use crate::error::{D3D12XError, HRESULT_E_INVALIDARG, HRESULT_S_OK};
 use crate::object_com::{com_err, com_ok};
-use crate::state::{CbvSrvUavDescriptor, D3D12XInner, ObjectTables, ResourceState};
+use crate::state::{CbvSrvUavDescriptor, ObjectTables, ResourceState};
 use crate::va_map::GpuVaMap;
 
 fn copy_view_map<V: Copy>(
@@ -189,7 +189,7 @@ fn expand_descriptor_ranges(ranges: &[(u64, u32)], inc: u64) -> Result<Vec<u64>,
 }
 
 fn copy_descriptor_formats(
-    inner: &D3D12XInner,
+    tables: &mut ObjectTables,
     device_handle: u64,
     heap_type: u32,
     dst_ranges: &[(u64, u32)],
@@ -215,13 +215,9 @@ fn copy_descriptor_formats(
         return com_ok(HRESULT_S_OK);
     }
 
-    let mut tables = match inner.lock_tables() {
-        Ok(guard) => guard,
-        Err(err) => return com_err(&err),
-    };
     let ObjectTables {
         devices, resources, ..
-    } = &mut *tables;
+    } = tables;
     if let Some(dev) = devices.get_mut(&device_handle) {
         let res = match heap_type {
             D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV => copy_cbv_srv_uav_descriptors(
@@ -254,7 +250,7 @@ fn copy_descriptor_formats(
 }
 
 pub fn handle_copy_descriptors(
-    inner: &D3D12XInner,
+    tables: &mut ObjectTables,
     device_handle: u64,
     args: &[u64],
     live_guest_mem: bool,
@@ -282,7 +278,7 @@ pub fn handle_copy_descriptors(
         Err(err) => return com_err(&err),
     };
     copy_descriptor_formats(
-        inner,
+        tables,
         device_handle,
         heap_type,
         &dst_ranges,
@@ -292,7 +288,7 @@ pub fn handle_copy_descriptors(
 }
 
 pub fn handle_copy_descriptors_simple(
-    inner: &D3D12XInner,
+    tables: &mut ObjectTables,
     device_handle: u64,
     args: &[u64],
     live_guest_mem: bool,
@@ -305,7 +301,7 @@ pub fn handle_copy_descriptors_simple(
         return com_ok(HRESULT_S_OK);
     }
     copy_descriptor_formats(
-        inner,
+        tables,
         device_handle,
         heap_type,
         &[(dst_start, count)],

@@ -3,6 +3,7 @@
 use std::error::Error;
 use std::fmt;
 
+use uvr_actor::{AskError, SpawnError};
 use uvr_gfx_core::GfxError;
 use uvr_guest_mem::GuestMemError;
 use uvr_runtime_core::ApiStatus;
@@ -70,7 +71,7 @@ impl fmt::Display for RootSigErrorKind {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug)]
 pub enum D3D12XError {
     InvalidArgument,
     NullPointer,
@@ -81,7 +82,9 @@ pub enum D3D12XError {
     VaRangeOverlap { base_va: u64, size: u64 },
     VaSpaceExhausted,
     UnknownHandle { handle: u64 },
-    StatePoisoned,
+    ActorSpawn(SpawnError),
+    ActorStopped(AskError),
+    RuntimeFault,
     GuestMemSyscall { errno: i32 },
     DeviceRemoved,
     RootSignature(RootSigErrorKind),
@@ -109,7 +112,9 @@ impl D3D12XError {
                 HRESULT_DXGI_ERROR_DEVICE_REMOVED
             }
             Self::UnknownHandle { .. }
-            | Self::StatePoisoned
+            | Self::ActorSpawn(_)
+            | Self::ActorStopped(_)
+            | Self::RuntimeFault
             | Self::GuestMemSyscall { .. }
             | Self::Graphics(_) => HRESULT_E_FAIL,
         }
@@ -122,7 +127,10 @@ impl D3D12XError {
             Self::OutOfMemory | Self::HandleSpaceExhausted | Self::VaSpaceExhausted => {
                 ApiStatus::OutOfMemory
             }
-            Self::StatePoisoned | Self::GuestMemSyscall { .. } => ApiStatus::Fault,
+            Self::ActorSpawn(_)
+            | Self::ActorStopped(_)
+            | Self::RuntimeFault
+            | Self::GuestMemSyscall { .. } => ApiStatus::Fault,
             Self::InvalidArgument
             | Self::NullPointer
             | Self::NoInterface
@@ -149,7 +157,9 @@ impl fmt::Display for D3D12XError {
             }
             Self::VaSpaceExhausted => f.write_str("GPU virtual address space exhausted"),
             Self::UnknownHandle { handle } => write!(f, "unknown D3D12 handle 0x{handle:x}"),
-            Self::StatePoisoned => f.write_str("D3D12 runtime lock was poisoned"),
+            Self::ActorSpawn(err) => write!(f, "D3D12 runtime actor spawn failed: {err}"),
+            Self::ActorStopped(err) => write!(f, "D3D12 runtime actor stopped: {err}"),
+            Self::RuntimeFault => f.write_str("D3D12 runtime fault"),
             Self::GuestMemSyscall { errno } => {
                 write!(f, "guest memory read syscall failed with errno {errno}")
             }
@@ -163,9 +173,23 @@ impl fmt::Display for D3D12XError {
 impl Error for D3D12XError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
+            Self::ActorSpawn(err) => Some(err),
+            Self::ActorStopped(err) => Some(err),
             Self::Graphics(err) => Some(err),
             _ => None,
         }
+    }
+}
+
+impl From<SpawnError> for D3D12XError {
+    fn from(err: SpawnError) -> Self {
+        Self::ActorSpawn(err)
+    }
+}
+
+impl From<AskError> for D3D12XError {
+    fn from(err: AskError) -> Self {
+        Self::ActorStopped(err)
     }
 }
 

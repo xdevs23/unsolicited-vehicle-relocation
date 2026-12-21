@@ -14,7 +14,8 @@ use crate::error::{
     HRESULT_E_NOINTERFACE, HRESULT_E_NOTIMPL, HRESULT_E_POINTER, HRESULT_S_OK,
 };
 use crate::guids::{DEVICE_IIDS, Guid};
-use crate::state::{D3D12XInner, ObjectMeta};
+use crate::state::ObjectMeta;
+use crate::state_services::D3D12XServices;
 
 #[must_use]
 pub const fn com_ok(return_value: u64) -> ComCallOutcome {
@@ -75,7 +76,7 @@ pub const fn com_not_impl() -> ComCallOutcome {
 }
 
 pub fn handle_query_interface(
-    inner: &D3D12XInner,
+    services: &D3D12XServices,
     iface: ComInterfaceId,
     handle: u64,
     args: &[u64],
@@ -101,10 +102,10 @@ pub fn handle_query_interface(
     if supported.contains(&riid) {
         return com_created(iface, handle, 1);
     }
-    if inner.metrics_enabled() {
+    if services.metrics_enabled() {
         let iid_str = riid.to_string();
         let sym = format!("{iface:?}");
-        inner.record_missing_api(MissingApiEvent {
+        services.record_missing_api(MissingApiEvent {
             module: "uvr-hle-d3d12x",
             kind: MissingApiKind::QueryInterface,
             api_id: None,
@@ -127,7 +128,7 @@ pub struct ObjectSlotTarget<'a> {
 }
 
 pub fn handle_object_slot(
-    inner: &D3D12XInner,
+    services: &D3D12XServices,
     meta: &mut ObjectMeta,
     target: &ObjectSlotTarget<'_>,
     slot: u16,
@@ -135,7 +136,7 @@ pub fn handle_object_slot(
 ) -> Option<ComCallOutcome> {
     match slot {
         0 => Some(handle_query_interface(
-            inner,
+            services,
             target.iface,
             target.handle,
             args,
@@ -147,7 +148,7 @@ pub fn handle_object_slot(
         6 => Some(handle_set_name(meta, args)),
         7 => target
             .parent_device_handle
-            .map(|dev_handle| handle_get_device(inner, dev_handle, args)),
+            .map(|dev_handle| handle_get_device(services, dev_handle, args)),
         _ => None,
     }
 }
@@ -232,9 +233,13 @@ fn handle_set_name(meta: &mut ObjectMeta, args: &[u64]) -> ComCallOutcome {
     com_ok(HRESULT_S_OK)
 }
 
-fn handle_get_device(inner: &D3D12XInner, device_handle: u64, args: &[u64]) -> ComCallOutcome {
+fn handle_get_device(
+    services: &D3D12XServices,
+    device_handle: u64,
+    args: &[u64],
+) -> ComCallOutcome {
     handle_query_interface(
-        inner,
+        services,
         ComInterfaceId::D3D12Device,
         device_handle,
         args,
@@ -243,20 +248,20 @@ fn handle_get_device(inner: &D3D12XInner, device_handle: u64, args: &[u64]) -> C
 }
 
 pub fn log_trap_slot(
-    inner: &D3D12XInner,
+    services: &D3D12XServices,
     iface_name: &'static str,
     slot: u16,
     args: &[u64],
 ) -> ComCallOutcome {
-    if inner.should_log_trap_slot(iface_name, slot) {
+    if services.should_log_trap_slot(iface_name, slot) {
         eprintln!(
             "uvr-hle-d3d12x: trap {iface_name}::slot_{slot} argc={} args={args:#x?}",
             args.len()
         );
     }
-    if inner.metrics_enabled() {
+    if services.metrics_enabled() {
         let sym = format!("{iface_name}::slot_{slot}");
-        inner.record_missing_api(MissingApiEvent {
+        services.record_missing_api(MissingApiEvent {
             module: "uvr-hle-d3d12x",
             kind: MissingApiKind::TrapSlot,
             api_id: None,

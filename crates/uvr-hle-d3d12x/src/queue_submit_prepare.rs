@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 
-use std::sync::{Arc, MutexGuard};
+use std::sync::Arc;
 
 use uvr_gfx_core::{
     BufferHandle, GraphicsDevice, ImageHandle, QueueRole, RecordedGpuOp, SubmissionTicket,
@@ -24,11 +24,12 @@ use crate::queue_ops::{TranslateOpsCtx, translate_recorded_ops};
 use crate::resource_materialize::materialize_recorded_ops_resources;
 use crate::sampler_heap_sync::sync_bound_sampler_heaps;
 use crate::state::{D3D12XInner, ObjectTables, RecordedCmdOp};
+use crate::state_services::D3D12XServices;
+use crate::tables_msg::{SubmitSnapshotOutput, SubmitTranslateInput};
 use crate::uma_image_sync::{ImageDigestCommit, emit_uma_image_upload_prefix};
 use crate::uma_mirror::{UmaStagingPrep, UmaStagingView, pack_uma_staging, snapshot_uma_staging};
 use crate::uma_staging_pool::{
     create_uma_staging_buffer, destroy_uma_staging_buffer, install_uma_staging_buffer,
-    select_uma_staging_alloc_size,
 };
 
 pub(crate) struct GpuSubmission {
@@ -248,114 +249,58 @@ fn translate_prepared_execution(
     })
 }
 
-fn lock_tables_with_staging<'a>(
-    inner: &'a D3D12XInner,
+pub(crate) fn snapshot_submit_prep_on_tables(
+    services: &D3D12XServices,
+    tables: &ObjectTables,
     dev_handle: u64,
-    uma_prep: Option<&UmaStagingPrep>,
-    new_uma_staging: &mut Option<(BufferHandle, u64)>,
-) -> Result<MutexGuard<'a, ObjectTables>, D3D12XError> {
-    let mut tables = match inner.lock_tables() {
-        Ok(guard) => guard,
-        Err(err) => {
-            if let (Some(prep), Some((buf, _))) = (uma_prep, *new_uma_staging) {
-                destroy_uma_staging_buffer(prep.gpu_device.as_ref(), buf);
-            }
-            return Err(err);
-        }
-    };
-    if new_uma_staging.is_none()
-        && let (Some(prep), Some(required_size)) = (uma_prep, uma_prep_staging_bytes(uma_prep))
-        && let Some(dev) = tables.devices.get(&dev_handle)
-        && let Some(alloc_size) = select_uma_staging_alloc_size(
-            prep.gpu_device.as_ref(),
-            &dev.uma_staging_slots,
-            required_size,
-        )?
-    {
-        let gpu_dev = Arc::clone(&prep.gpu_device);
-        drop(tables);
-        let buf = create_uma_staging_buffer(gpu_dev.as_ref(), alloc_size)?;
-        *new_uma_staging = Some((buf, alloc_size));
-        tables = match inner.lock_tables() {
-            Ok(guard) => guard,
-            Err(err) => {
-                destroy_uma_staging_buffer(gpu_dev.as_ref(), buf);
-                return Err(err);
-            }
-        };
-    }
-    Ok(tables)
+    recorded_ops: &[RecordedCmdOp],
+    live_guest_mem: bool,
+) -> Result<SubmitSnapshotOutput, D3D12XError> {
+    let mut desc_cache = DescriptorTableCache::new(tables, dev_handle);
+    let uma_snapshot = snapshot_uma_staging(
+        services,
+        tables,
+        dev_handle,
+        recorded_ops,
+        live_guest_mem,
+        &mut desc_cache,
+    )?;
+    let flush_snapshot = snapshot_source_flushes(
+        tables,
+        dev_handle,
+        recorded_ops,
+        live_guest_mem,
+        &mut desc_cache,
+    )?;
+    Ok(SubmitSnapshotOutput {
+        desc_cache,
+        uma_snapshot,
+        flush_snapshot,
+    })
 }
 
-pub(crate) fn prepare_execution_submission(
-    inner: &D3D12XInner,
-    ctx: &ExecutionContext<'_>,
+pub(crate) fn translate_submit_execution_on_tables(
+    tables: &mut ObjectTables,
+    mut input: SubmitTranslateInput,
+    completed_write_seq: u64,
 ) -> Result<PreparedExecution, D3D12XError> {
-    materialize_recorded_ops_resources(
-        inner,
-        ctx.dev_handle,
-        ctx.recorded_ops,
-        ctx.live_guest_mem,
-    )?;
-    let (mut desc_cache, uma_snapshot, flush_snapshot) = {
-        let tables = inner.lock_tables()?;
-        let mut desc_cache = DescriptorTableCache::new(&tables, ctx.dev_handle);
-        let uma_snapshot = snapshot_uma_staging(
-            inner,
-            &tables,
-            ctx.dev_handle,
-            ctx.recorded_ops,
-            ctx.live_guest_mem,
-            &mut desc_cache,
-        )?;
-        let flush_snapshot = snapshot_source_flushes(
-            &tables,
-            ctx.dev_handle,
-            ctx.recorded_ops,
-            ctx.live_guest_mem,
-            &mut desc_cache,
-        )?;
-        (desc_cache, uma_snapshot, flush_snapshot)
-    };
-    let mut uma_prep = match uma_snapshot {
-        Some(snap) => pack_uma_staging(inner, snap)?,
-        None => None,
-    };
-    let mut resolved_flushes =
-        resolve_source_flushes(&flush_snapshot, inner.physical_page_store())?;
-    let mut new_uma_staging = None;
-    let mut tables = lock_tables_with_staging(
-        inner,
-        ctx.dev_handle,
-        uma_prep.as_ref(),
-        &mut new_uma_staging,
-    )?;
-    let cleanup_new_staging = |prep: Option<&UmaStagingPrep>| {
-        if let (Some(prep), Some((buf, _))) = (prep, new_uma_staging) {
-            destroy_uma_staging_buffer(prep.gpu_device.as_ref(), buf);
-        }
-    };
-    if !tables.command_queues.contains_key(&ctx.queue_handle) {
-        drop(tables);
-        cleanup_new_staging(uma_prep.as_ref());
+    if !tables.command_queues.contains_key(&input.queue_handle) {
         return Err(D3D12XError::UnknownHandle {
-            handle: ctx.queue_handle,
+            handle: input.queue_handle,
         });
     }
-    resolve_pending_fence_waits(&mut tables, ctx.queue_handle, inner.completed_write_seq());
+    resolve_pending_fence_waits(tables, input.queue_handle, completed_write_seq);
     let waits = tables
         .command_queues
-        .get(&ctx.queue_handle)
+        .get(&input.queue_handle)
         .map(|q| q.pending_waits.clone())
         .unwrap_or_default();
-    let Some(dev) = tables.devices.get(&ctx.dev_handle) else {
-        drop(tables);
-        cleanup_new_staging(uma_prep.as_ref());
+    let Some(dev) = tables.devices.get(&input.dev_handle) else {
         return Err(D3D12XError::UnknownHandle {
-            handle: ctx.dev_handle,
+            handle: input.dev_handle,
         });
     };
-    if let Some(prep) = uma_prep.as_mut() {
+    if let Some(prep) = input.uma_prep.as_mut() {
         prep.packed
             .image_uploads
             .retain(|upload| dev.image_refcounts.contains_key(&upload.image));
@@ -363,25 +308,83 @@ pub(crate) fn prepare_execution_submission(
             .image_digest_commits
             .retain(|commit| dev.image_refcounts.contains_key(&commit.image));
     }
-    resolved_flushes
+    input
+        .resolved_flushes
         .flushes
         .retain(|(_, buf, _, _)| dev.buffer_refcounts.contains_key(buf));
-    resolved_flushes
+    input
+        .resolved_flushes
         .digest_commits
         .retain(|commit| dev.buffer_refcounts.contains_key(&commit.buffer));
+    let ctx = ExecutionContext {
+        queue_handle: input.queue_handle,
+        dev_handle: input.dev_handle,
+        role: input.role,
+        recorded_ops: &input.recorded_ops,
+        live_guest_mem: input.live_guest_mem,
+    };
+    translate_prepared_execution(
+        tables,
+        &ctx,
+        &mut input.desc_cache,
+        input.uma_prep,
+        input.new_uma_staging,
+        input.resolved_flushes,
+        waits,
+    )
+}
+
+pub(crate) fn prepare_execution_submission(
+    inner: &D3D12XInner,
+    queue_handle: u64,
+    dev_handle: u64,
+    role: QueueRole,
+    recorded_ops: Arc<[RecordedCmdOp]>,
+    live_guest_mem: bool,
+) -> Result<PreparedExecution, D3D12XError> {
+    materialize_recorded_ops_resources(
+        inner,
+        dev_handle,
+        Arc::clone(&recorded_ops),
+        live_guest_mem,
+    )?;
+    let snapshot =
+        inner
+            .tables
+            .snapshot_submit_prep(dev_handle, Arc::clone(&recorded_ops), live_guest_mem)?;
+    let uma_prep = match snapshot.uma_snapshot {
+        Some(snap) => pack_uma_staging(&inner.services, snap)?,
+        None => None,
+    };
+    let page_store = inner.physical_page_store();
+    let resolved_flushes = resolve_source_flushes(&snapshot.flush_snapshot, page_store.as_deref())?;
+    let mut new_uma_staging = None;
+    if let (Some(prep), Some(required_size)) =
+        (uma_prep.as_ref(), uma_prep_staging_bytes(uma_prep.as_ref()))
+        && let Some(alloc_size) = inner.tables.select_uma_staging_alloc(
+            dev_handle,
+            Arc::clone(&prep.gpu_device),
+            required_size,
+        )?
+    {
+        let buf = create_uma_staging_buffer(prep.gpu_device.as_ref(), alloc_size)?;
+        new_uma_staging = Some((buf, alloc_size));
+    }
     let gpu_dev_for_cleanup = uma_prep.as_ref().map(|p| Arc::clone(&p.gpu_device));
-    match translate_prepared_execution(
-        &mut tables,
-        ctx,
-        &mut desc_cache,
+    let translate_input = SubmitTranslateInput {
+        queue_handle,
+        dev_handle,
+        role,
+        recorded_ops,
+        live_guest_mem,
+        desc_cache: snapshot.desc_cache,
         uma_prep,
         new_uma_staging,
         resolved_flushes,
-        waits,
-    ) {
+    };
+    match inner.tables.translate_submit_execution(translate_input) {
         Ok(prepared) => Ok(prepared),
         Err(err) => {
-            drop(tables);
             if let (Some(gpu_dev), Some((buf, _))) = (gpu_dev_for_cleanup, new_uma_staging) {
                 destroy_uma_staging_buffer(gpu_dev.as_ref(), buf);
             }

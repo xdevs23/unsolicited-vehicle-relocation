@@ -16,7 +16,8 @@ use crate::error::{D3D12XError, HRESULT_E_INVALIDARG, HRESULT_S_OK};
 use crate::object_com::{com_err, com_ok};
 use crate::pso_enums::decode_dxgi_format;
 use crate::resource_subresource::mip_dimensions;
-use crate::state::{D3D12XInner, RecordedBufferImageCopy, RecordedCmdOp};
+use crate::state::{ObjectTables, RecordedBufferImageCopy, RecordedCmdOp};
+use crate::state_services::D3D12XServices;
 
 const fn format_plane_count(dxgi_format: u32) -> u32 {
     if format_has_stencil_plane(dxgi_format) || matches!(dxgi_format, 103 | 104) {
@@ -264,7 +265,8 @@ fn build_copy_texture_op(
 }
 
 pub(crate) fn cmd_copy_texture_region(
-    inner: &D3D12XInner,
+    services: &D3D12XServices,
+    tables: &mut ObjectTables,
     handle: u64,
     args: &[u64],
 ) -> ComCallOutcome {
@@ -309,10 +311,6 @@ pub(crate) fn cmd_copy_texture_region(
         return com_ok(HRESULT_E_INVALIDARG);
     };
 
-    let mut tables = match inner.lock_tables() {
-        Ok(guard) => guard,
-        Err(err) => return com_err(&err),
-    };
     let dst_desc = tables.resources.get(&dst_res).map(|r| r.desc);
     let src_desc = tables.resources.get(&src_res).map(|r| r.desc);
     let input = CopyTextureInputs {
@@ -335,14 +333,13 @@ pub(crate) fn cmd_copy_texture_region(
     if let Some(recorded) = op {
         cmd.recorded_ops.push(recorded);
     }
-    drop(tables);
-    inner.record_dx_metric(DxMetricKind::CopyTexture, 1);
-    inner.record_dx_trace("CopyTextureRegion", handle, dst_res, src_res, 0);
+    services.record_dx_metric(DxMetricKind::CopyTexture, 1);
+    services.record_dx_trace("CopyTextureRegion", handle, dst_res, src_res, 0);
     com_ok(HRESULT_S_OK)
 }
 
 pub(crate) fn cmd_resolve_subresource(
-    inner: &D3D12XInner,
+    tables: &mut ObjectTables,
     handle: u64,
     args: &[u64],
 ) -> ComCallOutcome {
@@ -379,10 +376,6 @@ pub(crate) fn cmd_resolve_subresource(
         return com_ok(HRESULT_E_INVALIDARG);
     };
 
-    let mut tables = match inner.lock_tables() {
-        Ok(guard) => guard,
-        Err(err) => return com_err(&err),
-    };
     let Some(dst_desc) = tables.resources.get(&dst_resource).map(|r| r.desc) else {
         return com_ok(HRESULT_E_INVALIDARG);
     };

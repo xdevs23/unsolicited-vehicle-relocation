@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
 
 use uvr_bridge_abi::{ComInterfaceId, clear_com_vtables};
 use uvr_gfx_core::{
@@ -14,17 +14,22 @@ use uvr_runtime_core::{
 
 use crate::D3D12XModule;
 use crate::abi::D3D12CommandQueueDesc;
+use crate::cmdlist_com::invoke_command_list;
 use crate::error::{HRESULT_E_INVALIDARG, HRESULT_S_OK};
+use crate::fence_cascade::dispatch_fence_effects;
 use crate::guids::IID_ID3D12DEVICE;
+use crate::state::{CommandListState, ObjectTables, insert_unique};
+use crate::state_services::D3D12XServices;
+use crate::tables_msg::FenceWaitStep;
 use crate::tests::mock_gfx::{
-    MockGpuState, MockGraphicsBackend, MockPresentSurfaceProvider, TicketWaitMode,
+    MockGpuHandle, MockGpuState, MockGraphicsBackend, MockPresentSurfaceProvider, TicketWaitMode,
 };
 use crate::tests::render_present_tests::ok_slot;
 use crate::tests::{create_com_obj, create_device_with_iid, make_proxy, ptr_u64};
 
 struct WriteValueHarness {
     module: D3D12XModule,
-    mock: Arc<Mutex<MockGpuState>>,
+    mock: MockGpuHandle,
     dev: CreatedComObject,
     queue: CreatedComObject,
     alloc: CreatedComObject,
@@ -34,10 +39,10 @@ struct WriteValueHarness {
 impl WriteValueHarness {
     fn with_gpu_state(state: MockGpuState) -> Self {
         clear_com_vtables();
-        let mock = Arc::new(Mutex::new(state));
+        let mock = MockGpuHandle::with_state(state);
         let module = D3D12XModule::new();
         module.attach_graphics_backend(Arc::new(MockGraphicsBackend {
-            state: Arc::clone(&mock),
+            state: mock.clone(),
         }));
         module.attach_present_surface_provider(Arc::new(MockPresentSurfaceProvider));
 
@@ -109,10 +114,7 @@ impl WriteValueHarness {
     }
 
     fn take_submitted_ops(&self) -> Vec<RecordedGpuOp> {
-        let Ok(mut guard) = self.mock.lock() else {
-            panic!("mock lock poisoned");
-        };
-        std::mem::take(&mut guard.submitted_ops)
+        self.mock.take_submitted_ops()
     }
 
     fn release_all(self) {
@@ -123,22 +125,34 @@ impl WriteValueHarness {
     }
 }
 
-fn wait_for_fence_value(module: &D3D12XModule, fence_handle: u64, target: u64) {
-    let mut tables = match module.inner.lock_tables() {
-        Ok(guard) => guard,
-        Err(err) => panic!("tables lock poisoned: {err}"),
-    };
+fn wait_for_fence_value(module: &D3D12XModule, fence: CreatedComObject, target: u64) {
     loop {
-        let Some(fence) = tables.fences.get(&fence_handle) else {
-            panic!("fence handle missing from tables");
-        };
-        if fence.completed_value() >= target {
+        if module
+            .invoke_com(fence.iface_id, fence.handle, 8, &[])
+            .return_value
+            >= target
+        {
             return;
         }
-        tables = match module.inner.wait_fences(tables) {
-            Ok(guard) => guard,
-            Err(err) => panic!("wait_fences failed: {err}"),
-        };
+        match module
+            .inner
+            .tables
+            .poll_or_register_fence_wait(fence.handle, u64::MAX)
+        {
+            Ok(FenceWaitStep::WaitForNotification { notify }) => {
+                if let Err(err) = notify.recv() {
+                    panic!("fence notification wait failed: {err}");
+                }
+            }
+            Ok(
+                FenceWaitStep::Completed { effects }
+                | FenceWaitStep::RetryAfterEffects { effects }
+                | FenceWaitStep::WaitGpuTickets { effects, .. },
+            ) => {
+                dispatch_fence_effects(&module.inner, effects);
+            }
+            Err(err) => panic!("poll_or_register_fence_wait failed: {err}"),
+        }
     }
 }
 
@@ -315,18 +329,7 @@ fn write_value_waits_for_gpu_completion_and_orders_before_queue_signal() {
     let fence_p = make_proxy(ComInterfaceId::D3D12Fence, fence.handle);
     ok_slot(&h.module, h.queue, 14, &[ptr_u64(&raw const fence_p), 42]);
 
-    let wait_cv = match h.mock.lock() {
-        Ok(guard) => Arc::clone(&guard.wait_cv),
-        Err(err) => panic!("mock lock poisoned: {err}"),
-    };
-    let guard = match h.mock.lock() {
-        Ok(guard) => guard,
-        Err(err) => panic!("mock lock poisoned: {err}"),
-    };
-    let mut guard = match wait_cv.wait_while(guard, |st| st.wait_ticket_calls < 1) {
-        Ok(guard) => guard,
-        Err(err) => panic!("wait_while poisoned: {err}"),
-    };
+    h.mock.wait_for_wait_ticket_calls(1);
     assert_eq!(marker.load(Ordering::Acquire), 0);
     assert_eq!(gpu_ts.load(Ordering::Acquire), 0);
 
@@ -337,11 +340,9 @@ fn write_value_waits_for_gpu_completion_and_orders_before_queue_signal() {
         19,
         &[ptr_u64(&raw mut cal_before_complete), 0],
     );
-    guard.completed_point = 1;
-    guard.wait_cv.notify_all();
-    drop(guard);
+    h.mock.set_completed_point(1);
 
-    wait_for_fence_value(&h.module, fence.handle, 42);
+    wait_for_fence_value(&h.module, fence, 42);
     assert_eq!(marker.load(Ordering::Acquire), 0xCAFE_BABE);
     assert!(gpu_ts.load(Ordering::Acquire) >= cal_before_complete);
 
@@ -351,42 +352,56 @@ fn write_value_waits_for_gpu_completion_and_orders_before_queue_signal() {
 
 #[test]
 fn scarlett_depth_bounds_slot_70_and_wait_for_value_slots_73_74_work() {
-    let h = WriteValueHarness::new();
-
-    ok_slot(
-        &h.module,
-        h.cmd,
+    let services = D3D12XServices::new();
+    let mut tables = ObjectTables::new();
+    let cmd_h = 10u64;
+    assert!(
+        insert_unique(
+            &mut tables.command_lists,
+            cmd_h,
+            CommandListState::new(1, 0, 2, None, false)
+        )
+        .is_ok()
+    );
+    let ComInvokeOutcome::Completed(out_66) = invoke_command_list(
+        &services,
+        &mut tables,
+        cmd_h,
         66,
         &[u64::from(0.1f32.to_bits()), u64::from(0.9f32.to_bits())],
-    );
-    let bounds_66 = {
-        let Ok(tables) = h.module.inner.lock_tables() else {
-            panic!("tables lock poisoned");
-        };
+        ComInvokeContext::default(),
+    ) else {
+        panic!("expected completed slot 66");
+    };
+    assert_eq!(out_66.return_value, HRESULT_S_OK);
+    assert_eq!(
         tables
             .command_lists
-            .get(&h.cmd.handle)
-            .and_then(|c| c.last_depth_bounds)
-    };
-    assert_eq!(bounds_66, Some((0.1f32, 0.9f32)));
+            .get(&cmd_h)
+            .and_then(|c| c.last_depth_bounds),
+        Some((0.1f32, 0.9f32))
+    );
 
-    ok_slot(
-        &h.module,
-        h.cmd,
+    let ComInvokeOutcome::Completed(out_70) = invoke_command_list(
+        &services,
+        &mut tables,
+        cmd_h,
         70,
         &[u64::from(0.25f32.to_bits()), u64::from(0.75f32.to_bits())],
-    );
-    let bounds_70 = {
-        let Ok(tables) = h.module.inner.lock_tables() else {
-            panic!("tables lock poisoned");
-        };
+        ComInvokeContext::default(),
+    ) else {
+        panic!("expected completed slot 70");
+    };
+    assert_eq!(out_70.return_value, HRESULT_S_OK);
+    assert_eq!(
         tables
             .command_lists
-            .get(&h.cmd.handle)
-            .and_then(|c| c.last_depth_bounds)
-    };
-    assert_eq!(bounds_70, Some((0.25f32, 0.75f32)));
+            .get(&cmd_h)
+            .and_then(|c| c.last_depth_bounds),
+        Some((0.25f32, 0.75f32))
+    );
 
+    let h = WriteValueHarness::new();
     ok_slot(&h.module, h.cmd, 73, &[0x2000, 1, 0]);
     ok_slot(&h.module, h.cmd, 74, &[0x2008, 2, 0]);
     ok_slot(&h.module, h.cmd, 9, &[]);

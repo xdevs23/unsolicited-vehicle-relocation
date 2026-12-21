@@ -16,10 +16,11 @@ use crate::guids::{DESCRIPTOR_HEAP_IIDS, HEAP_IIDS};
 use crate::object_com::{
     ObjectSlotTarget, com_created, com_err, com_not_impl, com_ok, handle_object_slot, write_sret,
 };
-use crate::state::{D3D12XInner, DescriptorHeapState, HeapState, ObjectMeta, insert_unique};
+use crate::state::{DescriptorHeapState, HeapState, ObjectMeta, ObjectTables, insert_unique};
+use crate::state_services::D3D12XServices;
 
 pub fn create_heap(
-    inner: &D3D12XInner,
+    tables: &mut ObjectTables,
     device_handle: u64,
     args: &[u64],
     out_idx: usize,
@@ -42,10 +43,6 @@ pub fn create_heap(
         desc.alignment
     } else {
         return com_ok(HRESULT_E_INVALIDARG);
-    };
-    let mut tables = match inner.lock_tables() {
-        Ok(guard) => guard,
-        Err(err) => return com_err(&err),
     };
     let Some(dev) = tables.devices.get_mut(&device_handle) else {
         return com_err(&D3D12XError::UnknownHandle {
@@ -84,31 +81,27 @@ pub fn create_heap(
     com_created(ComInterfaceId::D3D12Heap, handle, out_arg)
 }
 
-pub fn invoke_heap(inner: &D3D12XInner, handle: u64, slot: u16, args: &[u64]) -> ComCallOutcome {
+pub fn invoke_heap(
+    services: &D3D12XServices,
+    tables: &mut ObjectTables,
+    handle: u64,
+    slot: u16,
+    args: &[u64],
+) -> ComCallOutcome {
     if slot == 8 {
         let ret_ptr = args.first().copied().unwrap_or(0);
-        let desc = match inner.lock_tables() {
-            Ok(tables) => tables
-                .heaps
-                .get(&handle)
-                .map_or_else(D3D12HeapDesc::default, |heap| heap.desc),
-            Err(err) => {
-                eprintln!("uvr-hle-d3d12x: ID3D12Heap::GetDesc error: {err}");
-                D3D12HeapDesc::default()
-            }
-        };
+        let desc = tables
+            .heaps
+            .get(&handle)
+            .map_or_else(D3D12HeapDesc::default, |heap| heap.desc);
         // SAFETY: Caller passed hidden return pointer `ret_ptr` for `D3D12_HEAP_DESC` via MSVC x64 `sret` ABI.
         return unsafe { write_sret(ret_ptr, desc) };
     }
-    let mut tables = match inner.lock_tables() {
-        Ok(guard) => guard,
-        Err(err) => return com_err(&err),
-    };
     let Some(heap) = tables.heaps.get_mut(&handle) else {
         return com_err(&D3D12XError::UnknownHandle { handle });
     };
     if let Some(outcome) = handle_object_slot(
-        inner,
+        services,
         &mut heap.meta,
         &ObjectSlotTarget {
             iface: ComInterfaceId::D3D12Heap,
@@ -125,7 +118,7 @@ pub fn invoke_heap(inner: &D3D12XInner, handle: u64, slot: u16, args: &[u64]) ->
 }
 
 pub fn create_descriptor_heap(
-    inner: &D3D12XInner,
+    tables: &mut ObjectTables,
     device_handle: u64,
     args: &[u64],
     ctx: ComInvokeContext,
@@ -149,10 +142,6 @@ pub fn create_descriptor_heap(
     let increment = descriptor_increment_size(desc.heap_type);
     let raw_span = u64::from(desc.num_descriptors) * u64::from(increment);
 
-    let mut tables = match inner.lock_tables() {
-        Ok(guard) => guard,
-        Err(err) => return ComInvokeOutcome::Completed(com_err(&err)),
-    };
     let Some(dev) = tables.devices.get_mut(&device_handle) else {
         return ComInvokeOutcome::Completed(com_err(&D3D12XError::UnknownHandle {
             handle: device_handle,
@@ -230,22 +219,17 @@ pub fn create_descriptor_heap(
 }
 
 pub fn invoke_descriptor_heap(
-    inner: &D3D12XInner,
+    services: &D3D12XServices,
+    tables: &mut ObjectTables,
     handle: u64,
     slot: u16,
     args: &[u64],
 ) -> ComCallOutcome {
     if matches!(slot, 8..=10) {
-        let snapshot = match inner.lock_tables() {
-            Ok(tables) => tables
-                .descriptor_heaps
-                .get(&handle)
-                .map(|dh| (dh.desc, dh.cpu_start, dh.gpu_start)),
-            Err(err) => {
-                eprintln!("uvr-hle-d3d12x: ID3D12DescriptorHeap slot {slot} error: {err}");
-                None
-            }
-        };
+        let snapshot = tables
+            .descriptor_heaps
+            .get(&handle)
+            .map(|dh| (dh.desc, dh.cpu_start, dh.gpu_start));
         return match slot {
             8 => {
                 let ret_ptr = args.first().copied().unwrap_or(0);
@@ -258,15 +242,11 @@ pub fn invoke_descriptor_heap(
         };
     }
 
-    let mut tables = match inner.lock_tables() {
-        Ok(guard) => guard,
-        Err(err) => return com_err(&err),
-    };
     let Some(dh) = tables.descriptor_heaps.get_mut(&handle) else {
         return com_err(&D3D12XError::UnknownHandle { handle });
     };
     if let Some(outcome) = handle_object_slot(
-        inner,
+        services,
         &mut dh.meta,
         &ObjectSlotTarget {
             iface: ComInterfaceId::D3D12DescriptorHeap,

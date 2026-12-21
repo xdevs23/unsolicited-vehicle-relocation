@@ -21,7 +21,7 @@ use crate::srv_decode::{
     D3D12ShaderResourceViewDescRaw, D3D12UnorderedAccessViewDescRaw, decode_buffer_srv_range,
     decode_buffer_uav_range, decode_image_srv_view, decode_image_uav_view,
 };
-use crate::state::{CbvSrvUavDescriptor, D3D12XInner, DsvDescriptor, RtvDescriptor};
+use crate::state::{CbvSrvUavDescriptor, DsvDescriptor, ObjectTables, RtvDescriptor};
 
 pub(crate) fn set_tracked_view<V: Copy>(map: &mut HashMap<u64, V>, handle: u64, value: Option<V>) {
     match value {
@@ -31,7 +31,7 @@ pub(crate) fn set_tracked_view<V: Copy>(map: &mut HashMap<u64, V>, handle: u64, 
 }
 
 pub fn handle_create_rtv_or_dsv(
-    inner: &D3D12XInner,
+    tables: &mut ObjectTables,
     device_handle: u64,
     args: &[u64],
     is_dsv: bool,
@@ -62,10 +62,6 @@ pub fn handle_create_rtv_or_dsv(
     // SAFETY: Caller passed optional `pResource` as an `ID3D12Resource *` COM proxy.
     let res_handle = unsafe { read_com_proxy_handle(res_ptr, ComInterfaceId::D3D12Resource) }.ok();
 
-    let mut tables = match inner.lock_tables() {
-        Ok(guard) => guard,
-        Err(err) => return com_err(&err),
-    };
     let raw_format = if desc_format != 0 {
         desc_format
     } else {
@@ -75,7 +71,7 @@ pub fn handle_create_rtv_or_dsv(
     };
     let format = decode_dxgi_format(raw_format);
     if let Some(h) = res_handle {
-        mark_resource_attachment_usage(&mut tables, h, is_dsv);
+        mark_resource_attachment_usage(tables, h, is_dsv);
     }
     if let Some(dev) = tables.devices.get_mut(&device_handle) {
         if is_dsv {
@@ -104,7 +100,7 @@ pub fn handle_create_rtv_or_dsv(
 }
 
 pub fn handle_create_cbv(
-    inner: &D3D12XInner,
+    tables: &mut ObjectTables,
     device_handle: u64,
     args: &[u64],
     live_guest_mem: bool,
@@ -121,10 +117,6 @@ pub fn handle_create_cbv(
         None
     };
 
-    let mut tables = match inner.lock_tables() {
-        Ok(guard) => guard,
-        Err(err) => return com_err(&err),
-    };
     let mut wrote_view = None;
     if let Some(dev) = tables.devices.get_mut(&device_handle) {
         let view = cbv_desc.and_then(|desc| {
@@ -152,10 +144,11 @@ pub fn handle_create_cbv(
         set_tracked_view(&mut dev.cbv_srv_uav_views, dest_cpu_handle, view);
         wrote_view = Some(view);
     }
-    drop(tables);
     if live_guest_mem && let Some(view) = wrote_view {
         // SAFETY: When `live_guest_mem` is true, `dest_cpu_handle` is a non-null guest `D3D12_CPU_DESCRIPTOR_HANDLE` addressing 32 writable bytes of descriptor storage.
-        unsafe { write_guest_descriptor(dest_cpu_handle, view) };
+        if let Err(err) = unsafe { write_guest_descriptor(dest_cpu_handle, view) } {
+            return com_err(&err);
+        }
     }
     com_ok(HRESULT_S_OK)
 }
@@ -177,7 +170,7 @@ unsafe fn read_and_decode_sampler<T: Copy>(
 }
 
 pub fn handle_create_sampler(
-    inner: &D3D12XInner,
+    tables: &mut ObjectTables,
     device_handle: u64,
     args: &[u64],
     abi: SamplerDescAbi,
@@ -218,16 +211,11 @@ pub fn handle_create_sampler(
         None
     };
 
-    let mut tables = match inner.lock_tables() {
-        Ok(guard) => guard,
-        Err(err) => return com_err(&err),
-    };
     let mut found_device = false;
     if let Some(dev) = tables.devices.get_mut(&device_handle) {
         set_tracked_view(&mut dev.sampler_views, dest_cpu_handle, sampler);
         found_device = true;
     }
-    drop(tables);
     if live_guest_mem && found_device {
         // SAFETY: When `live_guest_mem` is true, `dest_cpu_handle` is a non-null guest `D3D12_CPU_DESCRIPTOR_HANDLE` addressing 16 writable bytes of sampler descriptor storage.
         unsafe { write_guest_sampler_descriptor(dest_cpu_handle, sampler) };
@@ -236,7 +224,7 @@ pub fn handle_create_sampler(
 }
 
 pub fn handle_create_srv_or_uav(
-    inner: &D3D12XInner,
+    tables: &mut ObjectTables,
     device_handle: u64,
     args: &[u64],
     is_uav: bool,
@@ -263,10 +251,6 @@ pub fn handle_create_srv_or_uav(
         None
     };
 
-    let mut tables = match inner.lock_tables() {
-        Ok(guard) => guard,
-        Err(err) => return com_err(&err),
-    };
     let mut invalid_view = false;
     let view = res_handle.and_then(|resource_handle| {
         let res = tables.resources.get(&resource_handle)?;
@@ -309,15 +293,17 @@ pub fn handle_create_srv_or_uav(
     if invalid_view {
         return com_ok(HRESULT_E_INVALIDARG);
     }
-    let mut found_device = false;
+    if !tables.devices.contains_key(&device_handle) {
+        return com_ok(HRESULT_S_OK);
+    }
+    if live_guest_mem {
+        // SAFETY: When `live_guest_mem` is true, `dest_cpu_handle` is a non-null guest `D3D12_CPU_DESCRIPTOR_HANDLE` addressing 32 writable bytes of descriptor storage.
+        if let Err(err) = unsafe { write_guest_descriptor(dest_cpu_handle, view) } {
+            return com_err(&err);
+        }
+    }
     if let Some(dev) = tables.devices.get_mut(&device_handle) {
         set_tracked_view(&mut dev.cbv_srv_uav_views, dest_cpu_handle, view);
-        found_device = true;
-    }
-    drop(tables);
-    if live_guest_mem && found_device {
-        // SAFETY: When `live_guest_mem` is true, `dest_cpu_handle` is a non-null guest `D3D12_CPU_DESCRIPTOR_HANDLE` addressing 32 writable bytes of descriptor storage.
-        unsafe { write_guest_descriptor(dest_cpu_handle, view) };
     }
     com_ok(HRESULT_S_OK)
 }

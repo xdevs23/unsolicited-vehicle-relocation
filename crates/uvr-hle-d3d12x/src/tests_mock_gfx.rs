@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: MIT
 
+#[path = "tests_mock_gfx_actor.rs"]
+mod actor;
 #[path = "tests_mock_gfx_caps.rs"]
 mod caps;
 
 use std::collections::HashMap;
 use std::num::NonZeroU64;
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::Arc;
 
 use uvr_gfx_core::{
     BufferDesc, BufferHandle, BufferUsageFlags, ColorSpacePreference, CompiledShaderStage,
@@ -17,9 +19,11 @@ use uvr_gfx_core::{
     PixelFormat, PresentModeKind, PresentSurfaceProvider, PresentTarget, PresentationFailureKind,
     QueueRole, ReclaimOutcome, RecordedGpuOp, SamplerHeapSetHandle, SamplerHeapUpdate,
     StagingUploadResult, SubmissionTicket, SurfaceExtent, SurfaceFormatKind, SurfaceHandleOwner,
-    Swapchain, SwapchainConfig, SwapchainInfo, TimelinePoint, UploadRoute, WindowHandle,
+    Swapchain, SwapchainConfig, SwapchainInfo, UploadRoute, WindowHandle,
 };
 
+pub use self::actor::MockGpuHandle;
+use self::actor::{MockExecutionMsg, MockGpuMsg, MockResourceMsg};
 pub use self::caps::BdaSupport;
 use self::caps::{mock_caps, mock_caps_with_bda};
 
@@ -31,7 +35,7 @@ pub enum TicketWaitMode {
     DeferredHeld,
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct MockGpuState {
     pub next_buf: u64,
     pub next_img: u64,
@@ -64,15 +68,15 @@ pub struct MockGpuState {
     pub completed_points_by_role: HashMap<QueueRole, u64>,
     pub ticket_wait_mode: TicketWaitMode,
     pub wait_ticket_calls: usize,
-    pub wait_cv: Arc<Condvar>,
 }
 
 impl MockGpuState {
+    #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
 
-    fn is_ticket_done(&self, ticket: SubmissionTicket) -> bool {
+    pub(super) fn is_ticket_done(&self, ticket: SubmissionTicket) -> bool {
         let done = self
             .completed_points_by_role
             .get(&ticket.role)
@@ -111,7 +115,7 @@ impl PresentSurfaceProvider for MockPresentSurfaceProvider {
 
 struct MockSwapchain {
     info: SwapchainInfo,
-    state: Arc<Mutex<MockGpuState>>,
+    state: MockGpuHandle,
 }
 
 impl Swapchain for MockSwapchain {
@@ -129,11 +133,8 @@ impl Swapchain for MockSwapchain {
         image: ImageHandle,
         _wait_tickets: &[SubmissionTicket],
     ) -> Result<(), GfxError> {
-        let mut guard = self
-            .state
-            .lock()
-            .map_err(|_| GfxError::SynchronizationPoisoned)?;
-        guard.presented_images.push(image);
+        self.state
+            .ask(|reply| MockGpuMsg::Resource(MockResourceMsg::PresentImage(image, reply)));
         Ok(())
     }
 
@@ -144,20 +145,13 @@ impl Swapchain for MockSwapchain {
 
 struct MockGraphicsDevice {
     caps: GpuCapabilities,
-    state: Arc<Mutex<MockGpuState>>,
+    state: MockGpuHandle,
 }
 
 impl MockGraphicsDevice {
-    fn lock(&self) -> Result<MutexGuard<'_, MockGpuState>, GfxError> {
-        self.state
-            .lock()
-            .map_err(|_| GfxError::SynchronizationPoisoned)
-    }
-
     fn next_id(&self) -> Result<NonZeroU64, GfxError> {
-        let mut guard = self.lock()?;
-        guard.next_buf += 1;
-        NonZeroU64::new(guard.next_buf).ok_or(GfxError::HandleSpaceExhausted)
+        self.state
+            .ask(|reply| MockGpuMsg::Resource(MockResourceMsg::NextId(reply)))
     }
 
     fn require_bda(&self) -> Result<(), GfxError> {
@@ -184,13 +178,12 @@ impl GraphicsDevice for MockGraphicsDevice {
     }
 
     fn create_swapchain(&self, config: &SwapchainConfig) -> Result<Box<dyn Swapchain>, GfxError> {
-        let guard = self.lock()?;
-        if guard.fail_unorm_swapchain
-            && config.color_space == ColorSpacePreference::UnormOnSrgbSurface
-        {
-            return Err(GfxError::DeviceUnavailable);
-        }
-        drop(guard);
+        self.state.ask(|reply| {
+            MockGpuMsg::Resource(MockResourceMsg::CheckSwapchainColorSpace(
+                config.color_space,
+                reply,
+            ))
+        })?;
         let format = match config.color_space {
             ColorSpacePreference::UnormOnSrgbSurface => SurfaceFormatKind::B8G8R8A8Unorm,
             ColorSpacePreference::SrgbNonLinear => SurfaceFormatKind::B8G8R8A8Srgb,
@@ -202,7 +195,7 @@ impl GraphicsDevice for MockGraphicsDevice {
                 format,
                 present_mode: PresentModeKind::Fifo,
             },
-            state: Arc::clone(&self.state),
+            state: self.state.clone(),
         }))
     }
 
@@ -214,27 +207,13 @@ impl GraphicsDevice for MockGraphicsDevice {
         if desc.usage.contains(BufferUsageFlags::DEVICE_ADDRESS) {
             self.require_bda()?;
         }
-        let mut guard = self.lock()?;
-        if guard.fail_next_alloc_oom > 0 {
-            guard.fail_next_alloc_oom -= 1;
-            return Err(GfxError::OutOfDeviceMemory {
-                requested_bytes: desc.size.get(),
-                available_bytes: Some(0),
-            });
-        }
-        guard.next_buf += 1;
-        guard.created_buffers += 1;
-        let id = NonZeroU64::new(guard.next_buf).ok_or(GfxError::HandleSpaceExhausted)?;
-        let handle = BufferHandle::new(id);
-        guard.created_buffer_roles.push((handle, desc.role));
-        guard.created_buffer_usages.push((handle, desc.usage));
-        Ok(handle)
+        self.state
+            .ask(|reply| MockGpuMsg::Resource(MockResourceMsg::CreateBuffer(*desc, reply)))
     }
 
     fn destroy_buffer(&self, handle: BufferHandle) -> Result<(), GfxError> {
-        let mut guard = self.lock()?;
-        guard.destroyed_buffers += 1;
-        guard.destroyed_buffer_handles.push(handle);
+        self.state
+            .ask(|reply| MockGpuMsg::Resource(MockResourceMsg::DestroyBuffer(handle, reply)));
         Ok(())
     }
 
@@ -249,25 +228,13 @@ impl GraphicsDevice for MockGraphicsDevice {
                 format: desc.format,
             });
         }
-        let mut guard = self.lock()?;
-        if guard.fail_next_alloc_oom > 0 {
-            guard.fail_next_alloc_oom -= 1;
-            return Err(GfxError::OutOfDeviceMemory {
-                requested_bytes: 4096,
-                available_bytes: Some(0),
-            });
-        }
-        guard.next_img += 1;
-        guard.created_images += 1;
-        let id = NonZeroU64::new(guard.next_img).ok_or(GfxError::HandleSpaceExhausted)?;
-        let handle = ImageHandle::new(id);
-        guard.created_image_usages.push((handle, desc.usage));
-        guard.created_image_formats.push((handle, desc.format));
-        Ok(handle)
+        self.state
+            .ask(|reply| MockGpuMsg::Resource(MockResourceMsg::CreateImage(*desc, reply)))
     }
 
     fn destroy_image(&self, _handle: ImageHandle) -> Result<(), GfxError> {
-        self.lock()?.destroyed_images += 1;
+        self.state
+            .ask(|reply| MockGpuMsg::Resource(MockResourceMsg::DestroyImage(reply)));
         Ok(())
     }
 
@@ -275,12 +242,9 @@ impl GraphicsDevice for MockGraphicsDevice {
         &self,
         descriptor_count: u32,
     ) -> Result<SamplerHeapSetHandle, GfxError> {
-        let mut guard = self.lock()?;
-        guard.next_sampler_heap += 1;
-        let id = NonZeroU64::new(guard.next_sampler_heap).ok_or(GfxError::HandleSpaceExhausted)?;
-        let handle = SamplerHeapSetHandle::new(id);
-        guard.created_sampler_heaps.push((handle, descriptor_count));
-        Ok(handle)
+        self.state.ask(|reply| {
+            MockGpuMsg::Execution(MockExecutionMsg::CreateSamplerHeap(descriptor_count, reply))
+        })
     }
 
     fn update_sampler_heap_set(
@@ -288,14 +252,20 @@ impl GraphicsDevice for MockGraphicsDevice {
         handle: SamplerHeapSetHandle,
         updates: &[SamplerHeapUpdate],
     ) -> Result<(), GfxError> {
-        self.lock()?
-            .sampler_heap_updates
-            .push((handle, updates.to_vec()));
+        self.state.ask(|reply| {
+            MockGpuMsg::Execution(MockExecutionMsg::UpdateSamplerHeap(
+                handle,
+                updates.to_vec(),
+                reply,
+            ))
+        });
         Ok(())
     }
 
     fn destroy_sampler_heap_set(&self, handle: SamplerHeapSetHandle) -> Result<(), GfxError> {
-        self.lock()?.destroyed_sampler_heaps.push(handle);
+        self.state.ask(|reply| {
+            MockGpuMsg::Execution(MockExecutionMsg::DestroySamplerHeap(handle, reply))
+        });
         Ok(())
     }
 
@@ -305,12 +275,14 @@ impl GraphicsDevice for MockGraphicsDevice {
         dst_offset: u64,
         data: &[u8],
     ) -> Result<StagingUploadResult, GfxError> {
-        let mut guard = self.lock()?;
-        if guard.fail_next_upload_count > 0 {
-            guard.fail_next_upload_count -= 1;
-            return Err(GfxError::DeviceUnavailable);
-        }
-        guard.uploads.push((dst, dst_offset, data.to_vec()));
+        self.state.ask(|reply| {
+            MockGpuMsg::Execution(MockExecutionMsg::UploadBuffer(
+                dst,
+                dst_offset,
+                data.to_vec(),
+                reply,
+            ))
+        })?;
         Ok(StagingUploadResult {
             ticket: None,
             bytes_copied: u64::try_from(data.len()).unwrap_or(0),
@@ -324,44 +296,30 @@ impl GraphicsDevice for MockGraphicsDevice {
         ops: &[RecordedGpuOp],
         wait_tickets: &[SubmissionTicket],
     ) -> Result<SubmissionTicket, GfxError> {
-        let mut guard = self.lock()?;
-        if guard.fail_next_submit {
-            guard.fail_next_submit = false;
-            return Err(GfxError::DeviceUnavailable);
-        }
-        guard.submitted_ops.extend_from_slice(ops);
-        guard.submitted_waits.push(wait_tickets.to_vec());
-        guard.next_point += 1;
-        let pt = NonZeroU64::new(guard.next_point).ok_or(GfxError::HandleSpaceExhausted)?;
-        Ok(SubmissionTicket {
-            role,
-            point: TimelinePoint::new(pt),
+        self.state.ask(|reply| {
+            MockGpuMsg::Execution(MockExecutionMsg::SubmitOps(
+                role,
+                ops.to_vec(),
+                wait_tickets.to_vec(),
+                reply,
+            ))
         })
     }
 
     fn is_ticket_completed(&self, ticket: SubmissionTicket) -> Result<bool, GfxError> {
-        Ok(self.lock()?.is_ticket_done(ticket))
+        Ok(self
+            .state
+            .ask(|reply| MockGpuMsg::Execution(MockExecutionMsg::IsTicketCompleted(ticket, reply))))
     }
 
     fn wait_ticket(&self, ticket: SubmissionTicket) -> Result<(), GfxError> {
-        let mut guard = self.lock()?;
-        guard.wait_ticket_calls += 1;
-        let cv = Arc::clone(&guard.wait_cv);
-        cv.notify_all();
-        if matches!(
-            guard.ticket_wait_mode,
-            TicketWaitMode::Deferred | TicketWaitMode::DeferredHeld
-        ) {
-            let waited = cv
-                .wait_while(guard, |st| {
-                    !st.is_ticket_done(ticket)
-                        || st.ticket_wait_mode == TicketWaitMode::DeferredHeld
-                })
-                .map_err(|_| GfxError::SynchronizationPoisoned)?;
-            drop(waited);
-        } else {
-            guard.completed_point = guard.completed_point.max(ticket.point.get());
-            cv.notify_all();
+        let waiter = self
+            .state
+            .ask(|reply| MockGpuMsg::Execution(MockExecutionMsg::BeginWaitTicket(ticket, reply)));
+        if let Some(rx) = waiter
+            && let Err(err) = rx.recv()
+        {
+            panic!("test mock GPU wait_ticket interrupted: {err}");
         }
         Ok(())
     }
@@ -461,7 +419,7 @@ impl GraphicsDevice for MockGraphicsDevice {
 }
 
 pub struct MockGraphicsBackend {
-    pub state: Arc<Mutex<MockGpuState>>,
+    pub state: MockGpuHandle,
 }
 
 impl GraphicsBackend for MockGraphicsBackend {
@@ -481,19 +439,15 @@ impl GraphicsBackend for MockGraphicsBackend {
         &self,
         request: &DeviceOpenRequest,
     ) -> Result<Arc<dyn GraphicsDevice>, GfxError> {
-        let mut guard = self
-            .state
-            .lock()
-            .map_err(|_| GfxError::SynchronizationPoisoned)?;
-        guard.open_requests.push(request.enable_presentation);
-        if request.enable_presentation && guard.fail_presentation_open {
-            return Err(GfxError::DeviceUnavailable);
-        }
-        let enable_bda = guard.bda_support == BdaSupport::Enabled;
-        drop(guard);
+        let enable_bda = self.state.ask(|reply| {
+            MockGpuMsg::Resource(MockResourceMsg::OpenDevice(
+                request.enable_presentation,
+                reply,
+            ))
+        })?;
         Ok(Arc::new(MockGraphicsDevice {
             caps: mock_caps_with_bda(enable_bda),
-            state: Arc::clone(&self.state),
+            state: self.state.clone(),
         }))
     }
 }

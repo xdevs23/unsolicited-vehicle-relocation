@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: MIT
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use uvr_bridge_abi::{ComInterfaceId, clear_com_vtables};
 use uvr_gfx_core::{
-    BufferHandle, GraphicsBackendConsumer, ImageHandle, ImageUsageFlags, PixelFormat,
+    BufferHandle, GraphicsBackendConsumer, ImageUsageFlags, PixelFormat, RecordedGpuOp,
 };
 use uvr_runtime_core::{ComDispatcher, CreatedComObject};
 
@@ -18,7 +18,7 @@ use crate::abi::{
 use crate::error::HRESULT_S_OK;
 use crate::guids::IID_ID3D12DEVICE;
 use crate::resource_image::{ImageUsageHints, image_desc_from_d3d12, images_can_alias_with_dsv};
-use crate::tests::mock_gfx::{MockGpuState, MockGraphicsBackend};
+use crate::tests::mock_gfx::{MockGpuHandle, MockGraphicsBackend};
 use crate::tests::{create_com_obj, create_device_with_iid, make_proxy, ptr_u64};
 
 fn tex2d_desc(format: u32, flags: u32) -> D3D12ResourceDesc {
@@ -111,30 +111,21 @@ fn execute_cmd(module: &D3D12XModule, queue: CreatedComObject, cmd: CreatedComOb
     ok_slot(module, queue, 10, &[1, ptr_u64(lists.as_ptr())]);
 }
 
-fn alloc_counts(mock: &Mutex<MockGpuState>) -> (usize, usize, usize, usize) {
-    let Ok(guard) = mock.lock() else {
-        panic!("mock lock poisoned");
-    };
+fn alloc_counts(mock: &MockGpuHandle) -> (usize, usize, usize, usize) {
+    let snap = mock.snapshot();
     (
-        guard.created_buffers,
-        guard.destroyed_buffers,
-        guard.created_images,
-        guard.destroyed_images,
+        snap.created_buffers,
+        snap.destroyed_buffers,
+        snap.created_images,
+        snap.destroyed_images,
     )
 }
 
-fn resource_gpu_image(module: &D3D12XModule, handle: u64) -> Option<ImageHandle> {
-    let Ok(tables) = module.inner.lock_tables() else {
-        panic!("tables lock poisoned");
-    };
-    tables.resources.get(&handle).and_then(|r| r.gpu_image)
-}
-
 fn resource_gpu_buffer(module: &D3D12XModule, handle: u64) -> Option<BufferHandle> {
-    let Ok(tables) = module.inner.lock_tables() else {
-        panic!("tables lock poisoned");
-    };
-    tables.resources.get(&handle).and_then(|r| r.gpu_buffer)
+    match module.inner.tables.get_resource_buffer(handle) {
+        Ok((_, buf)) => buf,
+        Err(err) => panic!("tables actor stopped: {err}"),
+    }
 }
 
 fn expect_image_desc(format: u32, flags: u32, rtv: bool, dsv: bool) -> uvr_gfx_core::ImageDesc {
@@ -232,10 +223,10 @@ fn disambiguates_typeless_depth_versus_color_and_gates_color_attachment_by_rtv_u
 #[test]
 fn lazy_materialization_defers_gpu_allocations_until_submit_or_present_and_releases_cleanly() {
     clear_com_vtables();
-    let mock = Arc::new(Mutex::new(MockGpuState::new()));
+    let mock = MockGpuHandle::new();
     let module = D3D12XModule::new();
     module.attach_graphics_backend(Arc::new(MockGraphicsBackend {
-        state: Arc::clone(&mock),
+        state: mock.clone(),
     }));
     let dev = create_device_with_iid(&module, IID_ID3D12DEVICE);
     let (queue, alloc, cmd) = create_queue_alloc_cmd(&module, dev);
@@ -290,7 +281,6 @@ fn lazy_materialization_defers_gpu_allocations_until_submit_or_present_and_relea
     assert_eq!(alloc_counts(&mock), (2, 0, 0, 0));
     assert!(resource_gpu_buffer(&module, used_buf_a.handle).is_some());
     assert!(resource_gpu_buffer(&module, used_buf_b.handle).is_some());
-    assert!(resource_gpu_image(&module, used_tex.handle).is_none());
 
     let tex_proxy = make_proxy(ComInterfaceId::D3D12Resource, used_tex.handle);
     let tex_ptrs = [ptr_u64(&raw const tex_proxy)];
@@ -302,7 +292,7 @@ fn lazy_materialization_defers_gpu_allocations_until_submit_or_present_and_relea
     };
     ok_slot(&module, queue, 32, &[1, ptr_u64(&raw const plane), 0]);
     assert_eq!(alloc_counts(&mock), (2, 0, 1, 0));
-    assert!(resource_gpu_image(&module, used_tex.handle).is_some());
+    assert_eq!(mock.snapshot().created_image_usages.len(), 1);
 
     for obj in [used_tex, used_buf_a, used_buf_b, cmd, alloc, queue, dev] {
         module.release_com(obj.iface_id, obj.handle);
@@ -313,10 +303,10 @@ fn lazy_materialization_defers_gpu_allocations_until_submit_or_present_and_relea
 #[test]
 fn placed_images_at_same_va_alias_image_handle_with_refcounting() {
     clear_com_vtables();
-    let mock = Arc::new(Mutex::new(MockGpuState::new()));
+    let mock = MockGpuHandle::new();
     let module = D3D12XModule::new();
     module.attach_graphics_backend(Arc::new(MockGraphicsBackend {
-        state: Arc::clone(&mock),
+        state: mock.clone(),
     }));
     let dev = create_device_with_iid(&module, IID_ID3D12DEVICE);
     let (queue, alloc, cmd) = create_queue_alloc_cmd(&module, dev);
@@ -377,17 +367,18 @@ fn placed_images_at_same_va_alias_image_handle_with_refcounting() {
     }
     execute_cmd(&module, queue, cmd);
 
-    let Some(img_unorm) = resource_gpu_image(&module, res_unorm.handle) else {
-        panic!("missing gpu_image on unorm resource");
-    };
-    let Some(img_srgb) = resource_gpu_image(&module, res_srgb.handle) else {
-        panic!("missing gpu_image on srgb resource");
-    };
-    let Some(img_diff) = resource_gpu_image(&module, res_diff.handle) else {
-        panic!("missing gpu_image on diff resource");
-    };
-    assert_eq!(img_unorm, img_srgb);
-    assert_ne!(img_unorm, img_diff);
+    let cleared: Vec<_> = mock
+        .snapshot()
+        .submitted_ops
+        .into_iter()
+        .filter_map(|op| match op {
+            RecordedGpuOp::ClearColorImage(clear) => Some(clear.image),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(cleared.len(), 3);
+    assert_eq!(cleared[0], cleared[1]);
+    assert_ne!(cleared[0], cleared[2]);
     assert_eq!(alloc_counts(&mock), (0, 0, 2, 0));
 
     module.release_com(res_unorm.iface_id, res_unorm.handle);
@@ -406,10 +397,10 @@ fn placed_images_at_same_va_alias_image_handle_with_refcounting() {
 #[test]
 fn placed_buffers_at_same_va_and_size_alias_buffer_handle_with_refcounting() {
     clear_com_vtables();
-    let mock = Arc::new(Mutex::new(MockGpuState::new()));
+    let mock = MockGpuHandle::new();
     let module = D3D12XModule::new();
     module.attach_graphics_backend(Arc::new(MockGraphicsBackend {
-        state: Arc::clone(&mock),
+        state: mock.clone(),
     }));
     let dev = create_device_with_iid(&module, IID_ID3D12DEVICE);
     let (queue, alloc, cmd) = create_queue_alloc_cmd(&module, dev);

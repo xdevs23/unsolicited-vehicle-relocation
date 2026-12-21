@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use uvr_bridge_abi::{ComInterfaceId, clear_com_vtables};
 use uvr_gfx_core::{
@@ -28,7 +28,7 @@ use crate::rootsig::{
     DescriptorRangeModel, RootParameterKind, RootParameterModel, RootSignatureModel,
     RootSignatureVersion,
 };
-use crate::tests::mock_gfx::{MockGpuState, MockGraphicsBackend};
+use crate::tests::mock_gfx::{MockGpuHandle, MockGraphicsBackend};
 use crate::tests::pso_tests::{bytecode_ref, make_dummy_dxbc};
 use crate::tests::render_present_tests::{committed_resource, ok_slot, tex2d_desc};
 use crate::tests::uma_device_tests::StaticPipelineResolverFactory;
@@ -421,10 +421,10 @@ fn populate_sampler_heaps(
 #[test]
 fn create_sampler_copy_and_static_samplers_emit_vulkan_sampler_writes() {
     clear_com_vtables();
-    let mock = Arc::new(Mutex::new(MockGpuState::new()));
+    let mock = MockGpuHandle::new();
     let module = D3D12XModule::new();
     module.attach_graphics_backend(Arc::new(MockGraphicsBackend {
-        state: Arc::clone(&mock),
+        state: mock.clone(),
     }));
     module.attach_pipeline_resolver_factory(Arc::new(StaticPipelineResolverFactory));
     let dev = create_device_with_iid(&module, IID_ID3D12DEVICE);
@@ -462,19 +462,15 @@ fn create_sampler_copy_and_static_samplers_emit_vulkan_sampler_writes() {
     let lists = [ptr_u64(&raw const cmd_p)];
     ok_live(&module, draw.queue, 10, &[1, ptr_u64(lists.as_ptr())]);
 
-    let binds: Vec<Vec<DescriptorBindingWrite>> = {
-        let Ok(guard) = mock.lock() else {
-            panic!("mock lock poisoned");
-        };
-        guard
-            .submitted_ops
-            .iter()
-            .filter_map(|op| match op {
-                RecordedGpuOp::BindDescriptors(b) => Some(b.writes.clone()),
-                _ => None,
-            })
-            .collect()
-    };
+    let binds: Vec<Vec<DescriptorBindingWrite>> = mock
+        .snapshot()
+        .submitted_ops
+        .iter()
+        .filter_map(|op| match op {
+            RecordedGpuOp::BindDescriptors(b) => Some(b.writes.clone()),
+            _ => None,
+        })
+        .collect();
     assert_eq!(binds, vec![expected_sampler_writes()]);
 
     for obj in [

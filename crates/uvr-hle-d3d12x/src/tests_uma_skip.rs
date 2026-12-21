@@ -60,12 +60,7 @@ fn bogus_huge_raw_uma_vsharp_is_skipped_without_aborting_execute_command_lists()
     let lists = [ptr_u64(&raw const cmd_p)];
     ok_live(&h.module, h.queue, 10, &[1, ptr_u64(lists.as_ptr())]);
 
-    let uploads = {
-        let Ok(guard) = h.mock.lock() else {
-            panic!("mock lock poisoned");
-        };
-        guard.uploads.clone()
-    };
+    let uploads = h.mock.snapshot().uploads;
     assert_eq!(uploads.len(), 1);
     assert_eq!(uploads[0].2, valid_vb_bytes);
 

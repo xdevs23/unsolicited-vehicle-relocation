@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 
-use std::sync::{Arc, Mutex};
+#[path = "tests_submit_pipeline_direct.rs"]
+mod direct_digest;
 
 use uvr_bridge_abi::ComInterfaceId;
 use uvr_gfx_core::{MemoryRole, RecordedGpuOp};
@@ -16,7 +17,7 @@ use crate::abi::{
 use crate::error::HRESULT_S_OK;
 use crate::pso_abi::D3D12ComputePipelineStateDescRaw;
 use crate::resource_image::map_memory_role;
-use crate::tests::mock_gfx::MockGpuState;
+use crate::tests::mock_gfx::MockGpuHandle;
 use crate::tests::pso_tests::{bytecode_ref, make_dummy_dxbc};
 use crate::tests::render_present_tests::{committed_resource, ok_slot};
 use crate::tests::{create_com_obj, make_proxy, ptr_u64};
@@ -59,12 +60,8 @@ fn create_placed_buf(
     )
 }
 
-fn take_uploads(mock: &Arc<Mutex<MockGpuState>>) -> Vec<(u64, Vec<u8>)> {
-    let mut guard = match mock.lock() {
-        Ok(g) => g,
-        Err(err) => panic!("mock lock poisoned: {err}"),
-    };
-    std::mem::take(&mut guard.uploads)
+fn take_uploads(mock: &MockGpuHandle) -> Vec<(u64, Vec<u8>)> {
+    mock.take_uploads()
         .into_iter()
         .map(|(_, off, bytes)| (off, bytes))
         .collect()
@@ -140,14 +137,9 @@ fn map_memory_role_places_uma_default_and_custom_buffers_in_gpu_only_and_preserv
     assert_eq!(execute_cmd(&hx, true), HRESULT_S_OK);
 
     let roles = {
-        let Ok(tables) = hx.module.inner.lock_tables() else {
-            panic!("tables lock poisoned");
-        };
-        let Ok(guard) = hx.mock.lock() else {
-            panic!("mock lock poisoned");
-        };
+        let guard = hx.mock.snapshot();
         let role_of = |res_h: u64| {
-            let Some(gb) = tables.resources.get(&res_h).and_then(|r| r.gpu_buffer) else {
+            let Ok((_, Some(gb))) = hx.module.inner.tables.get_resource_buffer(res_h) else {
                 panic!("missing gpu_buffer for resource {res_h}");
             };
             guard
@@ -351,28 +343,16 @@ fn ring_buffer_page_digests_stay_bounded_across_distinct_slice_bindings() {
         assert_eq!(execute_cmd(&hx, true), HRESULT_S_OK);
     }
 
-    let page_digest_count = {
-        let Ok(tables) = hx.module.inner.lock_tables() else {
-            panic!("tables lock poisoned");
-        };
-        let Some(gbuf) = tables
-            .resources
-            .get(&ring_res.handle)
-            .and_then(|r| r.gpu_buffer)
-        else {
-            panic!("missing gpu_buffer");
-        };
-        tables
-            .devices
-            .get(&hx.dev.handle)
-            .and_then(|d| d.buffer_sync.get(&gbuf))
-            .map_or(0, |s| s.page_digests.len())
-    };
-    assert!(page_digest_count <= 2);
-    assert_eq!(page_digest_count, 2);
+    let uploads = take_uploads(&hx.mock);
+    assert_eq!(uploads.len(), 2);
+    assert_eq!(uploads[0].0, 0);
+    assert_eq!(uploads[0].1.len(), 4096);
+    assert_eq!(uploads[1].0, 4096);
+    assert_eq!(uploads[1].1.len(), 4096);
 
     release_all(&hx.module, [ring_res]);
     release_all(&hx.module, hx.owned);
+    direct_digest::assert_direct_ring_buffer_page_digest_count(&ring_mem);
     drop(ring_mem);
 }
 
@@ -431,20 +411,11 @@ fn parallel_uma_images_and_buffers_pack_deterministically_outside_tables_lock() 
     ok_slot(&hx.module, hx.cmd, 9, &[]);
 
     assert_eq!(execute_cmd(&hx, true), HRESULT_S_OK);
-    let (copy_count, uploads) = {
-        let mut guard = match hx.mock.lock() {
-            Ok(g) => g,
-            Err(err) => panic!("mock lock poisoned: {err}"),
-        };
-        let copies = guard
-            .submitted_ops
-            .iter()
-            .filter(|op| matches!(op, RecordedGpuOp::CopyBufferToImage(_)))
-            .count();
-        guard.submitted_ops.clear();
-        let uploads = std::mem::take(&mut guard.uploads);
-        (copies, uploads)
-    };
+    let (submitted_ops, uploads) = hx.mock.take_ops_and_uploads();
+    let copy_count = submitted_ops
+        .iter()
+        .filter(|op| matches!(op, RecordedGpuOp::CopyBufferToImage(_)))
+        .count();
     assert_eq!(copy_count, 3);
     assert_eq!(uploads.len(), 3);
     assert_eq!(uploads[0].2, vec![0x41u8; 64]);

@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MIT
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
+use uvr_actor::{AskError, ConsistentCell};
 use uvr_bridge_abi::ComInterfaceId;
 use uvr_gfx_core::{BarrierStage, DispatchOp, MemoryBarrierOp, RecordedGpuOp};
 use uvr_guest_mem::{GuestBuffer, GuestMemError};
@@ -24,6 +25,7 @@ use crate::error::{
 use crate::pso_abi::D3D12ComputePipelineStateDescRaw;
 use crate::queue_page_mappings::{D3D12PageMappingBatchRaw, D3D12PageMappingRangeRaw};
 use crate::state::RecordedCmdOp;
+use crate::tests::direct::DirectTables;
 use crate::tests::pso_tests::{bytecode_ref, make_dummy_dxbc};
 use crate::tests::render_present_tests::{committed_resource, ok_slot, tex2d_desc};
 use crate::tests::{create_com_obj, make_proxy, ptr_u64};
@@ -122,12 +124,7 @@ fn copy_texture_region_rejects_unaligned_pitch_unknown_type_and_handles_stencil_
     let cmd_p = make_proxy(ComInterfaceId::D3D12GraphicsCommandList, h.cmd.handle);
     let lists = [ptr_u64(&raw const cmd_p)];
     ok_live(&h.module, h.queue, 10, &[1, ptr_u64(lists.as_ptr())]);
-    let ops = {
-        let Ok(g) = h.mock.lock() else {
-            panic!("mock poisoned");
-        };
-        g.submitted_ops.clone()
-    };
+    let ops = h.mock.snapshot().submitted_ops;
     assert_eq!(ops.len(), 1);
     assert!(matches!(
         ops[0],
@@ -197,14 +194,12 @@ fn page_mapping_marks_writable_texture_dirty_and_errors_without_page_store() {
     ok_slot(&hx.module, hx.cmd, 12, &[3, 1, 0, 0]);
     ok_slot(&hx.module, hx.cmd, 9, &[]);
     assert_eq!(execute_cmd(&hx, true), HRESULT_S_OK);
-    let has_upload = {
-        let Ok(g) = hx.mock.lock() else {
-            panic!("mock poisoned");
-        };
-        g.submitted_ops
-            .iter()
-            .any(|op| matches!(op, RecordedGpuOp::CopyBufferToImage(_)))
-    };
+    let has_upload = hx
+        .mock
+        .snapshot()
+        .submitted_ops
+        .iter()
+        .any(|op| matches!(op, RecordedGpuOp::CopyBufferToImage(_)));
     assert!(has_upload);
 
     release_all(&hx.module, [rt_tex]);
@@ -217,17 +212,25 @@ fn guest_mem_syscall_and_poison_map_to_fault_and_overflow_is_not_swallowed() {
     let syscall_err = D3D12XError::from(GuestMemError::SyscallFailed { errno: 1 });
     assert_eq!(syscall_err.to_api_status(), ApiStatus::Fault);
     assert_eq!(syscall_err.to_hresult(), HRESULT_E_FAIL);
-    assert_eq!(D3D12XError::StatePoisoned.to_api_status(), ApiStatus::Fault);
-    assert_eq!(D3D12XError::StatePoisoned.to_hresult(), HRESULT_E_FAIL);
-
     assert_eq!(
+        D3D12XError::ActorStopped(AskError::ActorStopped).to_api_status(),
+        ApiStatus::Fault
+    );
+    assert_eq!(
+        D3D12XError::ActorStopped(AskError::ActorStopped).to_hresult(),
+        HRESULT_E_FAIL
+    );
+    assert_eq!(D3D12XError::RuntimeFault.to_api_status(), ApiStatus::Fault);
+    assert_eq!(D3D12XError::RuntimeFault.to_hresult(), HRESULT_E_FAIL);
+
+    assert!(matches!(
         read_live_uma_bytes(u64::MAX - 8, 64, None),
         Err(D3D12XError::InvalidArgument)
-    );
-    assert_eq!(
+    ));
+    assert!(matches!(
         read_live_uma_bytes(0x0000_7F00_0000_0000, 64, None),
         Ok(None)
-    );
+    ));
 
     let Ok(live_buf) = GuestBuffer::new_zeroed(16) else {
         panic!("guest buf failed");
@@ -254,21 +257,18 @@ fn guest_mem_syscall_and_poison_map_to_fault_and_overflow_is_not_swallowed() {
 }
 
 struct RecordingMissingApiSink {
-    missing_apis: Mutex<Vec<(MissingApiKind, Option<String>)>>,
+    missing_apis: ConsistentCell<Vec<(MissingApiKind, Option<String>)>>,
 }
 
 impl RecordingMissingApiSink {
     fn new() -> Self {
         Self {
-            missing_apis: Mutex::new(Vec::new()),
+            missing_apis: ConsistentCell::new(Vec::new()),
         }
     }
 
     fn snapshot(&self) -> Vec<(MissingApiKind, Option<String>)> {
-        let Ok(guard) = self.missing_apis.lock() else {
-            panic!("missing api sink poisoned");
-        };
-        guard.clone()
+        (*self.missing_apis.read()).clone()
     }
 }
 
@@ -290,9 +290,11 @@ impl TelemetrySink for RecordingMissingApiSink {
     fn record_io_file(&self, _path: &str, _bytes: u64) {}
 
     fn record_missing_api(&self, event: MissingApiEvent<'_>) {
-        if let Ok(mut guard) = self.missing_apis.lock() {
-            guard.push((event.kind, event.symbol.map(str::to_owned)));
-        }
+        self.missing_apis.modify(|current| {
+            let mut next = current.clone();
+            next.push((event.kind, event.symbol.map(str::to_owned)));
+            (next, ())
+        });
     }
 
     fn set_shader_compile_activity(&self, _token: u64, _activity: Option<ShaderCompileActivity>) {}
@@ -327,82 +329,92 @@ fn cmdlist_slot_129_records_and_lowers_all_to_all_memory_barrier_without_trappin
 
     ok_slot(&h.module, h.cmd, 14, &[3, 1, 1]);
 
-    {
-        let Ok(tables) = h.module.inner.lock_tables() else {
-            panic!("tables poisoned");
-        };
-        let Some(cmd) = tables.command_lists.get(&h.cmd.handle) else {
-            panic!("missing command list");
-        };
-        assert_eq!(cmd.recorded_ops.len(), 3);
-        assert!(matches!(
-            &cmd.recorded_ops[0],
-            RecordedCmdOp::Dispatch(state) if (state.group_x, state.group_y, state.group_z) == (2, 1, 1)
-        ));
-        assert!(matches!(
-            &cmd.recorded_ops[1],
-            RecordedCmdOp::MemoryBarrier {
-                src_stage: BarrierStage::All,
-                dst_stage: BarrierStage::All,
-            }
-        ));
-        assert!(matches!(
-            &cmd.recorded_ops[2],
-            RecordedCmdOp::Dispatch(state) if (state.group_x, state.group_y, state.group_z) == (3, 1, 1)
-        ));
-    }
-
     ok_slot(&h.module, h.cmd, 9, &[]);
     let cmd_proxy = make_proxy(ComInterfaceId::D3D12GraphicsCommandList, h.cmd.handle);
     let lists = [ptr_u64(&raw const cmd_proxy)];
     ok_live(&h.module, h.queue, 10, &[1, ptr_u64(lists.as_ptr())]);
 
-    let submitted = {
-        let Ok(guard) = h.mock.lock() else {
-            panic!("mock poisoned");
-        };
-        guard.submitted_ops.clone()
-    };
-    let first_dispatch = submitted.iter().position(|op| {
-        matches!(
-            op,
-            RecordedGpuOp::Dispatch(DispatchOp {
+    let submitted = h.mock.snapshot().submitted_ops;
+    let action_ops: Vec<&RecordedGpuOp> = submitted
+        .iter()
+        .filter(|op| {
+            matches!(
+                op,
+                RecordedGpuOp::Dispatch(_) | RecordedGpuOp::MemoryBarrier(_)
+            )
+        })
+        .collect();
+    assert_eq!(
+        action_ops,
+        vec![
+            &RecordedGpuOp::Dispatch(DispatchOp {
                 group_x: 2,
                 group_y: 1,
                 group_z: 1,
-            })
-        )
-    });
-    let barrier_pos = submitted.iter().position(|op| {
-        matches!(
-            op,
-            RecordedGpuOp::MemoryBarrier(MemoryBarrierOp {
+            }),
+            &RecordedGpuOp::MemoryBarrier(MemoryBarrierOp {
                 src_stage: BarrierStage::All,
                 dst_stage: BarrierStage::All,
-            })
-        )
-    });
-    let second_dispatch = submitted.iter().position(|op| {
-        matches!(
-            op,
-            RecordedGpuOp::Dispatch(DispatchOp {
+            }),
+            &RecordedGpuOp::Dispatch(DispatchOp {
                 group_x: 3,
                 group_y: 1,
                 group_z: 1,
-            })
-        )
-    });
-    let (Some(first_idx), Some(barrier_idx), Some(second_idx)) =
-        (first_dispatch, barrier_pos, second_dispatch)
-    else {
-        panic!("expected two dispatches separated by a MemoryBarrier, got {submitted:?}");
-    };
-    assert!(first_idx < barrier_idx);
-    assert!(barrier_idx < second_idx);
+            }),
+        ]
+    );
     assert_eq!(sink.snapshot(), Vec::new());
 
     h.module.release_com(comp_pso.iface_id, comp_pso.handle);
     h.release();
+    assert_direct_slot_129_recorded_ops(&cs_desc);
+}
+
+fn assert_direct_slot_129_recorded_ops(cs_desc: &D3D12ComputePipelineStateDescRaw) {
+    let mut dt = DirectTables::new();
+    let dt_dev = dt.create_device(None, None);
+    let mut dt_out = 0u64;
+    let dt_pso = dt.create_com_obj(dt_dev, 11, &[ptr_u64(cs_desc), 0, ptr_u64(&raw mut dt_out)]);
+    let dt_alloc = dt.create_com_obj(dt_dev, 9, &[0, 0, ptr_u64(&raw mut dt_out)]);
+    let dt_alloc_p = make_proxy(ComInterfaceId::D3D12CommandAllocator, dt_alloc.handle);
+    let dt_pso_p = make_proxy(ComInterfaceId::D3D12PipelineState, dt_pso.handle);
+    let dt_cmd = dt.create_com_obj(
+        dt_dev,
+        12,
+        &[
+            0,
+            0,
+            ptr_u64(&raw const dt_alloc_p),
+            ptr_u64(&raw const dt_pso_p),
+            0,
+            ptr_u64(&raw mut dt_out),
+        ],
+    );
+    dt.ok_slot(dt_cmd, 14, &[2, 1, 1]);
+    dt.ok_slot(dt_cmd, 129, &[]);
+    dt.ok_slot(dt_cmd, 14, &[3, 1, 1]);
+    let Some(cmd_state) = dt.tables.command_lists.get(&dt_cmd.handle) else {
+        panic!("missing command list");
+    };
+    assert_eq!(cmd_state.recorded_ops.len(), 3);
+    assert!(matches!(
+        &cmd_state.recorded_ops[0],
+        RecordedCmdOp::Dispatch(state) if (state.group_x, state.group_y, state.group_z) == (2, 1, 1)
+    ));
+    assert!(matches!(
+        &cmd_state.recorded_ops[1],
+        RecordedCmdOp::MemoryBarrier {
+            src_stage: BarrierStage::All,
+            dst_stage: BarrierStage::All,
+        }
+    ));
+    assert!(matches!(
+        &cmd_state.recorded_ops[2],
+        RecordedCmdOp::Dispatch(state) if (state.group_x, state.group_y, state.group_z) == (3, 1, 1)
+    ));
+    for obj in [dt_cmd, dt_alloc, dt_pso, dt_dev] {
+        dt.release_com(obj.iface_id, obj.handle);
+    }
 }
 
 #[test]
@@ -418,15 +430,10 @@ fn cmdlist_slot_129_rejects_closed_command_list_and_unknown_handle() {
     assert_eq!(unknown_res.status, ApiStatus::Ok);
     assert_eq!(unknown_res.return_value, HRESULT_E_FAIL);
 
-    {
-        let Ok(tables) = h.module.inner.lock_tables() else {
-            panic!("tables poisoned");
-        };
-        let Some(cmd) = tables.command_lists.get(&h.cmd.handle) else {
-            panic!("missing command list");
-        };
-        assert_eq!(cmd.recorded_ops.len(), 0);
-    }
+    let cmd_proxy = make_proxy(ComInterfaceId::D3D12GraphicsCommandList, h.cmd.handle);
+    let lists = [ptr_u64(&raw const cmd_proxy)];
+    ok_live(&h.module, h.queue, 10, &[1, ptr_u64(lists.as_ptr())]);
+    assert_eq!(h.mock.snapshot().submitted_ops, Vec::new());
 
     h.release();
 }

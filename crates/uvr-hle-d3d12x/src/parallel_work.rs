@@ -54,7 +54,7 @@ where
         }
     });
     if worker_panicked {
-        return Err(D3D12XError::StatePoisoned);
+        return Err(D3D12XError::RuntimeFault);
     }
     indexed.sort_unstable_by_key(|&(idx, _)| idx);
     let mut results = Vec::with_capacity(indexed.len());

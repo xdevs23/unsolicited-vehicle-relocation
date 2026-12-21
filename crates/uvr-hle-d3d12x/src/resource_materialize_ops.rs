@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MIT
 
+use std::sync::Arc;
+
 use crate::abi::D3D12_RESOURCE_DIMENSION_BUFFER;
 use crate::descriptor_table_cache::DescriptorTableCache;
 use crate::error::D3D12XError;
@@ -121,7 +123,7 @@ fn collect_indirect_resources(
     }
 }
 
-fn collect_unmaterialized_ops_resources(
+pub(crate) fn collect_unmaterialized_ops_resources(
     tables: &mut ObjectTables,
     dev_handle: u64,
     recorded_ops: &[RecordedCmdOp],
@@ -220,13 +222,13 @@ fn collect_unmaterialized_ops_resources(
 pub(crate) fn materialize_recorded_ops_resources(
     inner: &D3D12XInner,
     dev_handle: u64,
-    recorded_ops: &[RecordedCmdOp],
+    recorded_ops: Arc<[RecordedCmdOp]>,
     live_guest_mem: bool,
 ) -> Result<(), D3D12XError> {
-    let pending = {
-        let mut tables = inner.lock_tables()?;
-        collect_unmaterialized_ops_resources(&mut tables, dev_handle, recorded_ops, live_guest_mem)
-    };
+    let pending =
+        inner
+            .tables
+            .collect_unmaterialized_ops(dev_handle, recorded_ops, live_guest_mem)?;
     for handle in pending {
         ensure_resource_backing_gpu(inner, handle)?;
     }

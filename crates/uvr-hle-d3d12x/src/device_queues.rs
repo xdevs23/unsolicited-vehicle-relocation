@@ -24,12 +24,13 @@ use crate::device_com::check_out_slot;
 use crate::error::{D3D12XError, HRESULT_E_INVALIDARG};
 use crate::object_com::{com_created, com_err, com_ok};
 use crate::state::{
-    CommandAllocatorState, CommandListState, CommandQueueState, CommandSignatureState, D3D12XInner,
-    IndirectActionKind, IndirectArgumentDesc, ObjectMeta, QueryHeapState, insert_unique,
+    CommandAllocatorState, CommandListState, CommandQueueState, CommandSignatureState,
+    IndirectActionKind, IndirectArgumentDesc, ObjectMeta, ObjectTables, QueryHeapState,
+    insert_unique,
 };
 
 pub fn create_command_queue(
-    inner: &D3D12XInner,
+    tables: &mut ObjectTables,
     device_handle: u64,
     args: &[u64],
     out_idx: usize,
@@ -42,10 +43,6 @@ pub fn create_command_queue(
     // SAFETY: Caller passed `desc_ptr` as `const D3D12_COMMAND_QUEUE_DESC *`.
     let Ok(desc) = (unsafe { read_unaligned::<D3D12CommandQueueDesc>(desc_ptr) }) else {
         return com_ok(HRESULT_E_INVALIDARG);
-    };
-    let mut tables = match inner.lock_tables() {
-        Ok(guard) => guard,
-        Err(err) => return com_err(&err),
     };
     let handle = match tables.alloc_handle() {
         Ok(h) => h,
@@ -67,7 +64,7 @@ pub fn create_command_queue(
 }
 
 pub fn create_command_allocator(
-    inner: &D3D12XInner,
+    tables: &mut ObjectTables,
     device_handle: u64,
     args: &[u64],
 ) -> ComCallOutcome {
@@ -76,10 +73,6 @@ pub fn create_command_allocator(
         Err(outcome) => return outcome,
     };
     let list_type = arg_u32_at(args, 0).unwrap_or(0);
-    let mut tables = match inner.lock_tables() {
-        Ok(guard) => guard,
-        Err(err) => return com_err(&err),
-    };
     let handle = match tables.alloc_handle() {
         Ok(h) => h,
         Err(err) => return com_err(&err),
@@ -112,7 +105,7 @@ unsafe fn read_optional_pso_handle(pso_ptr: u64) -> Result<Option<u64>, ComCallO
 }
 
 pub fn create_command_list_x(
-    inner: &D3D12XInner,
+    tables: &mut ObjectTables,
     device_handle: u64,
     args: &[u64],
 ) -> ComCallOutcome {
@@ -139,7 +132,7 @@ pub fn create_command_list_x(
         Err(outcome) => return outcome,
     };
     insert_command_list(
-        inner,
+        tables,
         device_handle,
         list_type,
         allocator_handle,
@@ -150,7 +143,7 @@ pub fn create_command_list_x(
 }
 
 pub fn create_command_list(
-    inner: &D3D12XInner,
+    tables: &mut ObjectTables,
     device_handle: u64,
     args: &[u64],
     closed_initial: bool,
@@ -184,7 +177,7 @@ pub fn create_command_list(
         }
     };
     insert_command_list(
-        inner,
+        tables,
         device_handle,
         list_type,
         allocator_handle,
@@ -195,7 +188,7 @@ pub fn create_command_list(
 }
 
 fn insert_command_list(
-    inner: &D3D12XInner,
+    tables: &mut ObjectTables,
     device_handle: u64,
     list_type: u32,
     allocator_handle: u64,
@@ -203,10 +196,6 @@ fn insert_command_list(
     closed_initial: bool,
     out_arg: u16,
 ) -> ComCallOutcome {
-    let mut tables = match inner.lock_tables() {
-        Ok(guard) => guard,
-        Err(err) => return com_err(&err),
-    };
     if allocator_handle != 0 {
         let Some(alloc) = tables.command_allocators.get(&allocator_handle) else {
             return com_ok(HRESULT_E_INVALIDARG);
@@ -239,7 +228,11 @@ fn insert_command_list(
     com_created(ComInterfaceId::D3D12GraphicsCommandList, handle, out_arg)
 }
 
-pub fn create_query_heap(inner: &D3D12XInner, device_handle: u64, args: &[u64]) -> ComCallOutcome {
+pub fn create_query_heap(
+    tables: &mut ObjectTables,
+    device_handle: u64,
+    args: &[u64],
+) -> ComCallOutcome {
     let out_arg = match check_out_slot(args, 2) {
         Ok(idx) => idx,
         Err(outcome) => return outcome,
@@ -252,10 +245,6 @@ pub fn create_query_heap(inner: &D3D12XInner, device_handle: u64, args: &[u64]) 
     if desc.count == 0 {
         return com_ok(HRESULT_E_INVALIDARG);
     }
-    let mut tables = match inner.lock_tables() {
-        Ok(guard) => guard,
-        Err(err) => return com_err(&err),
-    };
     let handle = match tables.alloc_handle() {
         Ok(h) => h,
         Err(err) => return com_err(&err),
@@ -395,7 +384,7 @@ fn parse_command_signature_args(
 }
 
 pub fn create_command_signature(
-    inner: &D3D12XInner,
+    tables: &mut ObjectTables,
     device_handle: u64,
     args: &[u64],
 ) -> ComCallOutcome {
@@ -411,10 +400,6 @@ pub fn create_command_signature(
     let parsed = match parse_command_signature_args(desc) {
         Ok(p) => p,
         Err(outcome) => return outcome,
-    };
-    let mut tables = match inner.lock_tables() {
-        Ok(guard) => guard,
-        Err(err) => return com_err(&err),
     };
     let handle = match tables.alloc_handle() {
         Ok(h) => h,

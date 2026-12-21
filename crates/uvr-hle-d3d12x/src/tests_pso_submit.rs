@@ -1,27 +1,32 @@
 // SPDX-License-Identifier: MIT
 
 use std::num::NonZeroU64;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
 
+use uvr_actor::ConsistentCell;
 use uvr_bridge_abi::{ComInterfaceId, clear_com_vtables};
 use uvr_gfx_core::{
     DrawVariantKey, FrameOptimizationReport, FramePaceSample, GfxError, GraphicsBackendConsumer,
     GraphicsDevice, InlineSamplerBinding, PipelineCacheStats, PipelineHandle, PipelineResolver,
     PipelineResolverConfig, PipelineResolverFactory, PipelineResolverFactoryConsumer,
-    PipelineStateDescriptor, PipelineTier, ResolvedPipeline, ShaderTelemetryConsumer,
-    ShaderTelemetrySource, ShaderTouchEvent, StageBytecodeRef,
+    PipelineStateDescriptor, PipelineTier, RecordedGpuOp, ResolvedPipeline,
+    ShaderTelemetryConsumer, ShaderTelemetrySource, ShaderTouchEvent, StageBytecodeRef,
 };
 use uvr_runtime_core::{ComDispatcher, CreatedComObject};
 
 use crate::D3D12XModule;
-use crate::abi::D3D12CommandQueueDesc;
+use crate::abi::{
+    D3D12_DESCRIPTOR_HEAP_TYPE_RTV, D3D12_HEAP_TYPE_DEFAULT,
+    D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12CommandQueueDesc, D3D12DescriptorHeapDesc,
+};
 use crate::error::{HRESULT_DXGI_ERROR_DEVICE_REMOVED, HRESULT_S_OK};
 use crate::exports::tier2_enabled_for_disable_env;
 use crate::pso_abi::D3D12GraphicsPipelineStateDescRaw;
-use crate::tests::mock_gfx::{MockGpuState, MockGraphicsBackend};
+use crate::tests::mock_gfx::{MockGpuHandle, MockGraphicsBackend};
 use crate::tests::pso_telemetry_tests::RecordingTelemetryConsumer;
 use crate::tests::pso_tests::{bytecode_ref, make_dummy_dxbc, open_pso_device};
+use crate::tests::render_present_tests::{committed_resource, tex2d_desc};
 use crate::tests::{create_com_obj, make_proxy, ptr_u64};
 
 struct ReentrantTelemetryConsumer {
@@ -49,6 +54,7 @@ fn record_single_draw_cmd(
     dev: CreatedComObject,
     alloc: CreatedComObject,
     pso: CreatedComObject,
+    rtv_h: Option<u64>,
 ) -> CreatedComObject {
     let mut out_slot = 0u64;
     let alloc_proxy = make_proxy(ComInterfaceId::D3D12CommandAllocator, alloc.handle);
@@ -66,6 +72,19 @@ fn record_single_draw_cmd(
             ptr_u64(&raw mut out_slot),
         ],
     );
+    if let Some(rtv) = rtv_h {
+        assert_eq!(
+            module
+                .invoke_com(
+                    cmd.iface_id,
+                    cmd.handle,
+                    50,
+                    &[1, ptr_u64(&raw const rtv), 1, 0]
+                )
+                .return_value,
+            HRESULT_S_OK
+        );
+    }
     assert_eq!(
         module
             .invoke_com(cmd.iface_id, cmd.handle, 12, &[3, 1, 0, 0])
@@ -84,10 +103,10 @@ fn record_single_draw_cmd(
 #[test]
 fn failed_submit_records_zero_touches_and_reentrant_consumer_succeeds() {
     clear_com_vtables();
-    let mock_state = Arc::new(Mutex::new(MockGpuState::new()));
+    let mock_state = MockGpuHandle::new();
     let module = D3D12XModule::new();
     module.attach_graphics_backend(Arc::new(MockGraphicsBackend {
-        state: Arc::clone(&mock_state),
+        state: mock_state.clone(),
     }));
     let consumer = Arc::new(RecordingTelemetryConsumer::new());
     module.attach_telemetry_consumer(Arc::clone(&consumer) as Arc<dyn ShaderTelemetryConsumer>);
@@ -120,12 +139,9 @@ fn failed_submit_records_zero_touches_and_reentrant_consumer_succeeds() {
         &[ptr_u64(&raw const q_desc), 0, ptr_u64(&raw mut out_slot)],
     );
     let alloc = create_com_obj(&module, dev, 9, &[0, 0, ptr_u64(&raw mut out_slot)]);
-    let cmd = record_single_draw_cmd(&module, dev, alloc, pso);
+    let cmd = record_single_draw_cmd(&module, dev, alloc, pso, None);
 
-    match mock_state.lock() {
-        Ok(mut g) => g.fail_next_submit = true,
-        Err(err) => panic!("mock state poisoned: {err}"),
-    }
+    mock_state.set_fail_next_submit(true);
     let cmd_proxy = make_proxy(ComInterfaceId::D3D12GraphicsCommandList, cmd.handle);
     let lists = [ptr_u64(&raw const cmd_proxy)];
     assert_eq!(
@@ -140,12 +156,7 @@ fn failed_submit_records_zero_touches_and_reentrant_consumer_succeeds() {
         HRESULT_DXGI_ERROR_DEVICE_REMOVED
     );
     assert_eq!(consumer.snapshot().len(), 0);
-    let telemetry = match module.inner.lock_telemetry() {
-        Ok(g) => g,
-        Err(err) => panic!("telemetry poisoned: {err}"),
-    };
-    assert_eq!(telemetry.seen.len(), 0);
-    drop(telemetry);
+    assert_eq!(module.shader_touch_seen_count().ok(), Some(0));
 
     assert_eq!(
         module
@@ -168,14 +179,29 @@ fn failed_submit_records_zero_touches_and_reentrant_consumer_succeeds() {
     }
 }
 
-struct RecordingResolver {
-    graphics_calls: Arc<AtomicUsize>,
-    frame_samples: Arc<Mutex<Vec<FramePaceSample>>>,
-    flushes: Arc<AtomicUsize>,
-    snapshot_persists: Arc<AtomicUsize>,
-    snapshot_schedules: Arc<AtomicUsize>,
-    shutdown_persists: Arc<AtomicUsize>,
+struct RecordingResolverState {
+    graphics_calls: AtomicUsize,
+    frame_samples: ConsistentCell<Vec<FramePaceSample>>,
+    flushes: AtomicUsize,
+    snapshot_persists: AtomicUsize,
+    snapshot_schedules: AtomicUsize,
+    shutdown_persists: AtomicUsize,
 }
+
+impl RecordingResolverState {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            graphics_calls: AtomicUsize::new(0),
+            frame_samples: ConsistentCell::new(Vec::new()),
+            flushes: AtomicUsize::new(0),
+            snapshot_persists: AtomicUsize::new(0),
+            snapshot_schedules: AtomicUsize::new(0),
+            shutdown_persists: AtomicUsize::new(0),
+        })
+    }
+}
+
+struct RecordingResolver(Arc<RecordingResolverState>);
 
 impl PipelineResolver for RecordingResolver {
     fn resolve_graphics(
@@ -185,7 +211,7 @@ impl PipelineResolver for RecordingResolver {
         stages: &[StageBytecodeRef<'_>],
     ) -> Result<ResolvedPipeline, GfxError> {
         assert_ne!(stages, []);
-        let prev = self.graphics_calls.fetch_add(1, Ordering::SeqCst);
+        let prev = self.0.graphics_calls.fetch_add(1, Ordering::SeqCst);
         let next_id = u64::try_from(prev + 1).ok().and_then(NonZeroU64::new);
         let Some(handle_id) = next_id else {
             return Err(GfxError::HandleSpaceExhausted);
@@ -222,85 +248,64 @@ impl PipelineResolver for RecordingResolver {
         &self,
         sample: FramePaceSample,
     ) -> Result<FrameOptimizationReport, GfxError> {
-        let mut samples = self
-            .frame_samples
-            .lock()
-            .map_err(|_| GfxError::SynchronizationPoisoned)?;
-        samples.push(sample);
+        self.0.frame_samples.modify(|current| {
+            let mut next = current.clone();
+            next.push(sample);
+            (next, ())
+        });
         Ok(FrameOptimizationReport::default())
     }
 
     fn flush_and_persist_cache(&self) -> Result<u64, GfxError> {
-        assert!(self.flushes.fetch_add(1, Ordering::SeqCst) < usize::MAX);
+        assert!(self.0.flushes.fetch_add(1, Ordering::SeqCst) < usize::MAX);
         Ok(0)
     }
 
     fn persist_cache_snapshot(&self) -> Result<u64, GfxError> {
-        assert!(self.snapshot_persists.fetch_add(1, Ordering::SeqCst) < usize::MAX);
+        assert!(self.0.snapshot_persists.fetch_add(1, Ordering::SeqCst) < usize::MAX);
         Ok(0)
     }
 
     fn schedule_cache_snapshot(&self) -> Result<(), GfxError> {
-        assert!(self.snapshot_schedules.fetch_add(1, Ordering::SeqCst) < usize::MAX);
+        assert!(self.0.snapshot_schedules.fetch_add(1, Ordering::SeqCst) < usize::MAX);
         Ok(())
     }
 
     fn persist_cache_on_shutdown(&self) -> Result<u64, GfxError> {
-        assert!(self.shutdown_persists.fetch_add(1, Ordering::SeqCst) < usize::MAX);
+        assert!(self.0.shutdown_persists.fetch_add(1, Ordering::SeqCst) < usize::MAX);
         Ok(0)
     }
 
     fn stats(&self) -> Result<PipelineCacheStats, GfxError> {
         Ok(PipelineCacheStats::default())
     }
-
-    fn pipeline_descriptor_slot_count(&self, _handle: PipelineHandle) -> Option<u32> {
+    fn pipeline_descriptor_slot_count(&self, _: PipelineHandle) -> Option<u32> {
         None
     }
-
-    fn pipeline_sampler_slot_count(&self, _handle: PipelineHandle) -> Option<u32> {
+    fn pipeline_sampler_slot_count(&self, _: PipelineHandle) -> Option<u32> {
         None
     }
-
-    fn pipeline_table_slot_limits(&self, _handle: PipelineHandle) -> Option<Vec<(u32, u32)>> {
+    fn pipeline_table_slot_limits(&self, _: PipelineHandle) -> Option<Vec<(u32, u32)>> {
         None
     }
-
-    fn pipeline_sampler_table_slot_limits(
-        &self,
-        _handle: PipelineHandle,
-    ) -> Option<Vec<(u32, u32)>> {
+    fn pipeline_sampler_table_slot_limits(&self, _: PipelineHandle) -> Option<Vec<(u32, u32)>> {
         None
     }
-
-    fn pipeline_inline_samplers(
-        &self,
-        _handle: PipelineHandle,
-    ) -> Option<Vec<InlineSamplerBinding>> {
+    fn pipeline_inline_samplers(&self, _: PipelineHandle) -> Option<Vec<InlineSamplerBinding>> {
         None
     }
-
-    fn pipeline_uses_sampler_heap(&self, _handle: PipelineHandle) -> bool {
+    fn pipeline_uses_sampler_heap(&self, _: PipelineHandle) -> bool {
         false
     }
-
-    fn pipeline_uses_global_va_table(&self, _handle: PipelineHandle) -> bool {
+    fn pipeline_uses_global_va_table(&self, _: PipelineHandle) -> bool {
         false
     }
-
-    fn compute_workgroup_size(&self, _handle: PipelineHandle) -> Option<[u32; 3]> {
+    fn compute_workgroup_size(&self, _: PipelineHandle) -> Option<[u32; 3]> {
         None
     }
 }
 
-struct RecordingResolverFactory {
-    graphics_calls: Arc<AtomicUsize>,
-    frame_samples: Arc<Mutex<Vec<FramePaceSample>>>,
-    flushes: Arc<AtomicUsize>,
-    snapshot_persists: Arc<AtomicUsize>,
-    snapshot_schedules: Arc<AtomicUsize>,
-    shutdown_persists: Arc<AtomicUsize>,
-}
+struct RecordingResolverFactory(Arc<RecordingResolverState>);
 
 impl PipelineResolverFactory for RecordingResolverFactory {
     fn create_resolver(
@@ -308,28 +313,18 @@ impl PipelineResolverFactory for RecordingResolverFactory {
         _device: Arc<dyn GraphicsDevice>,
         _config: &PipelineResolverConfig,
     ) -> Result<Arc<dyn PipelineResolver>, GfxError> {
-        Ok(Arc::new(RecordingResolver {
-            graphics_calls: Arc::clone(&self.graphics_calls),
-            frame_samples: Arc::clone(&self.frame_samples),
-            flushes: Arc::clone(&self.flushes),
-            snapshot_persists: Arc::clone(&self.snapshot_persists),
-            snapshot_schedules: Arc::clone(&self.snapshot_schedules),
-            shutdown_persists: Arc::clone(&self.shutdown_persists),
-        }))
+        Ok(Arc::new(RecordingResolver(Arc::clone(&self.0))))
     }
 }
 
-fn single_resolved_handle(module: &D3D12XModule, dev_handle: u64) -> PipelineHandle {
-    let tables = match module.inner.lock_tables() {
-        Ok(g) => g,
-        Err(err) => panic!("tables poisoned: {err}"),
-    };
-    let Some(dev_state) = tables.devices.get(&dev_handle) else {
-        panic!("missing device state");
-    };
-    assert_eq!(dev_state.resolved_pipelines.len(), 1);
-    let Some(&handle) = dev_state.resolved_pipelines.values().next() else {
-        panic!("expected resolved pipeline handle");
+fn take_last_bound_pipeline(mock_state: &MockGpuHandle) -> PipelineHandle {
+    let ops = mock_state.snapshot().submitted_ops;
+    mock_state.clear_submitted_ops();
+    let Some(handle) = ops.into_iter().rev().find_map(|op| match op {
+        RecordedGpuOp::BindGraphicsPipeline(h) | RecordedGpuOp::BindComputePipeline(h) => Some(h),
+        _ => None,
+    }) else {
+        panic!("expected BindPipeline op");
     };
     handle
 }
@@ -350,44 +345,79 @@ fn execute_single_cmd_list(module: &D3D12XModule, queue: CreatedComObject, cmd: 
     );
 }
 
+fn create_simple_rtv(
+    module: &D3D12XModule,
+    dev: CreatedComObject,
+) -> (CreatedComObject, CreatedComObject, u64) {
+    let rt = committed_resource(
+        module,
+        dev,
+        D3D12_HEAP_TYPE_DEFAULT,
+        &tex2d_desc(16, 16, 28, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET),
+    );
+    let rtv_heap_desc = D3D12DescriptorHeapDesc {
+        heap_type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
+        num_descriptors: 1,
+        flags: 0,
+        node_mask: 1,
+    };
+    let mut out_slot = 0u64;
+    let rtv_heap = create_com_obj(
+        module,
+        dev,
+        14,
+        &[
+            ptr_u64(&raw const rtv_heap_desc),
+            0,
+            ptr_u64(&raw mut out_slot),
+        ],
+    );
+    let rtv_h = module
+        .invoke_com(rtv_heap.iface_id, rtv_heap.handle, 9, &[])
+        .return_value;
+    let rt_proxy = make_proxy(ComInterfaceId::D3D12Resource, rt.handle);
+    assert_eq!(
+        module
+            .invoke_com(
+                dev.iface_id,
+                dev.handle,
+                20,
+                &[ptr_u64(&raw const rt_proxy), 0, rtv_h]
+            )
+            .return_value,
+        HRESULT_S_OK
+    );
+    (rt, rtv_heap, rtv_h)
+}
+
 #[test]
 fn pipeline_resolver_runs_lazily_on_execute_command_lists_not_on_pso_create() {
     clear_com_vtables();
-    let mock_state = Arc::new(Mutex::new(MockGpuState::new()));
+    let mock_state = MockGpuHandle::new();
     let module = D3D12XModule::new();
     module.attach_graphics_backend(Arc::new(MockGraphicsBackend {
-        state: Arc::clone(&mock_state),
+        state: mock_state.clone(),
     }));
-    let graphics_calls = Arc::new(AtomicUsize::new(0));
-    let frame_samples = Arc::new(Mutex::new(Vec::new()));
-    let flushes = Arc::new(AtomicUsize::new(0));
-    let snapshot_persists = Arc::new(AtomicUsize::new(0));
-    let snapshot_schedules = Arc::new(AtomicUsize::new(0));
-    let shutdown_persists = Arc::new(AtomicUsize::new(0));
-    module.attach_pipeline_resolver_factory(Arc::new(RecordingResolverFactory {
-        graphics_calls: Arc::clone(&graphics_calls),
-        frame_samples: Arc::clone(&frame_samples),
-        flushes: Arc::clone(&flushes),
-        snapshot_persists: Arc::clone(&snapshot_persists),
-        snapshot_schedules: Arc::clone(&snapshot_schedules),
-        shutdown_persists: Arc::clone(&shutdown_persists),
-    }));
+    let rec = RecordingResolverState::new();
+    module.attach_pipeline_resolver_factory(Arc::new(RecordingResolverFactory(Arc::clone(&rec))));
 
     let dev = open_pso_device(&module);
+    let (rt, rtv_heap, rtv_h) = create_simple_rtv(&module, dev);
+    let mut out_slot = 0u64;
+
     let vs_bc = make_dummy_dxbc(&[(b"SHEX", b"lazy_vs")]);
     let desc = D3D12GraphicsPipelineStateDescRaw {
         vs: bytecode_ref(&vs_bc),
         primitive_topology_type: 3,
         ..D3D12GraphicsPipelineStateDescRaw::default()
     };
-    let mut out_slot = 0u64;
     let pso = create_com_obj(
         &module,
         dev,
         10,
         &[ptr_u64(&raw const desc), 0, ptr_u64(&raw mut out_slot)],
     );
-    assert_eq!(graphics_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(rec.graphics_calls.load(Ordering::SeqCst), 0);
 
     let q_desc = D3D12CommandQueueDesc::default();
     let queue = create_com_obj(
@@ -397,52 +427,36 @@ fn pipeline_resolver_runs_lazily_on_execute_command_lists_not_on_pso_create() {
         &[ptr_u64(&raw const q_desc), 0, ptr_u64(&raw mut out_slot)],
     );
     let alloc = create_com_obj(&module, dev, 9, &[0, 0, ptr_u64(&raw mut out_slot)]);
-    let cmd = record_single_draw_cmd(&module, dev, alloc, pso);
-    assert_eq!(graphics_calls.load(Ordering::SeqCst), 0);
+    let cmd = record_single_draw_cmd(&module, dev, alloc, pso, Some(rtv_h));
+    assert_eq!(rec.graphics_calls.load(Ordering::SeqCst), 0);
 
-    execute_single_cmd_list(&module, queue, cmd);
-    assert_eq!(graphics_calls.load(Ordering::SeqCst), 1);
-    assert_eq!(snapshot_schedules.load(Ordering::SeqCst), 1);
-    assert_eq!(snapshot_persists.load(Ordering::SeqCst), 0);
-    assert_eq!(
-        single_resolved_handle(&module, dev.handle),
-        PipelineHandle::new(NonZeroU64::MIN)
-    );
+    for (expected_calls, expected_sched, id_offset) in [(1, 1, 0), (2, 1, 1), (3, 2, 2)] {
+        execute_single_cmd_list(&module, queue, cmd);
+        assert_eq!(rec.graphics_calls.load(Ordering::SeqCst), expected_calls);
+        assert_eq!(
+            rec.snapshot_schedules.load(Ordering::SeqCst),
+            expected_sched
+        );
+        assert_eq!(rec.snapshot_persists.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            take_last_bound_pipeline(&mock_state),
+            PipelineHandle::new(NonZeroU64::MIN.saturating_add(id_offset))
+        );
+    }
 
-    execute_single_cmd_list(&module, queue, cmd);
-    assert_eq!(graphics_calls.load(Ordering::SeqCst), 2);
-    assert_eq!(snapshot_schedules.load(Ordering::SeqCst), 1);
-    assert_eq!(snapshot_persists.load(Ordering::SeqCst), 0);
-    assert_eq!(
-        single_resolved_handle(&module, dev.handle),
-        PipelineHandle::new(NonZeroU64::MIN.saturating_add(1))
-    );
-
-    execute_single_cmd_list(&module, queue, cmd);
-    assert_eq!(graphics_calls.load(Ordering::SeqCst), 3);
-    assert_eq!(snapshot_schedules.load(Ordering::SeqCst), 2);
-    assert_eq!(snapshot_persists.load(Ordering::SeqCst), 0);
-    assert_eq!(
-        single_resolved_handle(&module, dev.handle),
-        PipelineHandle::new(NonZeroU64::MIN.saturating_add(2))
-    );
-
-    let samples = match frame_samples.lock() {
-        Ok(g) => g.clone(),
-        Err(err) => panic!("frame samples poisoned: {err}"),
-    };
+    let samples = (*rec.frame_samples.read()).clone();
     assert_eq!(samples.len(), 3);
     assert!(samples[0].frame_duration_ns.is_none());
     assert!(samples[0].latest_gpu_ticket.is_some());
     assert!(samples[1].latest_gpu_ticket.is_some());
-    assert_eq!(flushes.load(Ordering::SeqCst), 0);
-    assert_eq!(shutdown_persists.load(Ordering::SeqCst), 0);
+    assert_eq!(rec.flushes.load(Ordering::SeqCst), 0);
+    assert_eq!(rec.shutdown_persists.load(Ordering::SeqCst), 0);
 
-    for obj in [cmd, alloc, queue, pso, dev] {
+    for obj in [cmd, alloc, queue, pso, rtv_heap, rt, dev] {
         module.release_com(obj.iface_id, obj.handle);
     }
-    assert_eq!(flushes.load(Ordering::SeqCst), 0);
-    assert_eq!(shutdown_persists.load(Ordering::SeqCst), 1);
+    assert_eq!(rec.flushes.load(Ordering::SeqCst), 0);
+    assert_eq!(rec.shutdown_persists.load(Ordering::SeqCst), 1);
 }
 
 #[test]

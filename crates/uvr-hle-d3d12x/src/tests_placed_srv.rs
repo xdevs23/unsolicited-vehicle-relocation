@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: MIT
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use uvr_bridge_abi::{ComInterfaceId, clear_com_vtables};
 use uvr_gfx_core::{
     BarrierStage, ComponentSwizzle, DescriptorBindingWrite, DescriptorResourceRef,
-    GraphicsBackendConsumer, ImageHandle, ImageViewSpec, MemoryBarrierOp, PixelFormat,
+    GraphicsBackendConsumer, ImageUsageFlags, ImageViewSpec, MemoryBarrierOp, PixelFormat,
     RecordedGpuOp,
 };
 use uvr_guest_mem::GuestBuffer;
@@ -17,8 +17,8 @@ use uvr_runtime_core::{
 
 use crate::D3D12XModule;
 use crate::abi::{
-    D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, D3D12_RESOURCE_DIMENSION_BUFFER, D3D12ResourceDesc,
-    DxgiSampleDesc, descriptor_increment_size,
+    D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+    D3D12_RESOURCE_DIMENSION_BUFFER, D3D12ResourceDesc, DxgiSampleDesc, descriptor_increment_size,
 };
 use crate::descriptor_mem::{DescriptorSlotState, decode_raw_descriptor_bytes_with_va};
 use crate::error::{HRESULT_E_INVALIDARG, HRESULT_S_OK};
@@ -28,9 +28,10 @@ use crate::srv_decode::{
     D3D12ShaderResourceViewDescRaw,
 };
 use crate::state::CbvSrvUavDescriptor;
-use crate::tests::mock_gfx::{MockGpuState, MockGraphicsBackend};
+use crate::tests::direct::DirectTables;
+use crate::tests::mock_gfx::{MockGpuHandle, MockGraphicsBackend};
 use crate::tests::render_present_tests::ok_slot;
-use crate::tests::{create_com_obj, create_device_with_iid, make_proxy, ptr_u64};
+use crate::tests::{create_device_with_iid, make_proxy, ptr_u64};
 use crate::tests_page_mappings::MockPageStore;
 use crate::tests_srv_views::{DrawHarness, create_live_cbv_heap, ok_live};
 use crate::tests_uma_image_sync::{DetileCallRecord, RowReverseDetileCalculator};
@@ -77,50 +78,6 @@ const fn placed_srv_desc(
     }
 }
 
-struct PlacedSrvFixture {
-    module: D3D12XModule,
-    mock: Arc<Mutex<MockGpuState>>,
-    dev: CreatedComObject,
-    heap_mem: GuestBuffer,
-    heap: CreatedComObject,
-    host_base: u64,
-}
-
-impl PlacedSrvFixture {
-    fn new(slots: u32) -> Self {
-        clear_com_vtables();
-        let mock = Arc::new(Mutex::new(MockGpuState::new()));
-        let module = D3D12XModule::new();
-        module.attach_graphics_backend(Arc::new(MockGraphicsBackend {
-            state: Arc::clone(&mock),
-        }));
-        let dev = create_device_with_iid(&module, IID_ID3D12DEVICE);
-        let heap_mem = guest_buf(usize::try_from(slots).unwrap_or(1) * 32);
-        let (heap, host_base, _) = create_live_cbv_heap(&module, dev, slots, &heap_mem);
-        Self {
-            module,
-            mock,
-            dev,
-            heap_mem,
-            heap,
-            host_base,
-        }
-    }
-
-    fn slot_cpu(&self, idx: u64) -> u64 {
-        let inc = u64::from(descriptor_increment_size(
-            D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-        ));
-        self.host_base + idx * inc
-    }
-
-    fn release(self) {
-        self.module
-            .release_com(self.heap.iface_id, self.heap.handle);
-        self.module.release_com(self.dev.iface_id, self.dev.handle);
-    }
-}
-
 fn call_placed_srv(
     module: &D3D12XModule,
     dev: CreatedComObject,
@@ -141,53 +98,78 @@ fn decode_slot(buf: &GuestBuffer, slot_index: usize) -> Option<DescriptorSlotSta
     decode_raw_descriptor_bytes_with_va(arr, |_| None)
 }
 
-fn tracked_desc(module: &D3D12XModule, dev: u64, cpu: u64) -> Option<CbvSrvUavDescriptor> {
-    let Ok(tables) = module.inner.lock_tables() else {
-        panic!("tables lock poisoned");
-    };
-    tables
-        .devices
-        .get(&dev)
-        .and_then(|d| d.cbv_srv_uav_views.get(&cpu).copied())
+fn image_counts(mock: &MockGpuHandle) -> (usize, usize) {
+    let snap = mock.snapshot();
+    (snap.created_images, snap.destroyed_images)
 }
 
-fn image_counts(mock: &Mutex<MockGpuState>) -> (usize, usize) {
-    match mock.lock() {
-        Ok(g) => (g.created_images, g.destroyed_images),
-        Err(err) => panic!("mock lock poisoned: {err}"),
-    }
-}
-
-fn resource_gpu_image(module: &D3D12XModule, resource_handle: u64) -> ImageHandle {
-    let Ok(tables) = module.inner.lock_tables() else {
-        panic!("tables lock poisoned");
-    };
-    let Some(img) = tables
-        .resources
-        .get(&resource_handle)
-        .and_then(|r| r.gpu_image)
-    else {
-        panic!("missing GPU image for resource {resource_handle}");
-    };
-    img
-}
-
-fn invoke_slot70_live(module: &D3D12XModule, dev: CreatedComObject, args: &[u64]) -> u64 {
+fn invoke_slot70_dt(dt: &mut DirectTables, dev: CreatedComObject, args: &[u64]) -> u64 {
     let ctx = ComInvokeContext {
         has_host_allocator: true,
         ..ComInvokeContext::default()
     };
     let ComInvokeOutcome::Completed(res) =
-        module.invoke_com_with_context(dev.iface_id, dev.handle, 70, args, ctx)
+        dt.invoke_com_with_context(dev.iface_id, dev.handle, 70, args, ctx)
     else {
         panic!("unexpected callback on slot 70");
     };
     res.return_value
 }
 
+struct DirectPlacedSrv {
+    dt: DirectTables,
+    dev: CreatedComObject,
+    heap_mem: GuestBuffer,
+    heap: CreatedComObject,
+    host_base: u64,
+}
+
+impl DirectPlacedSrv {
+    fn new(slots: u32) -> Self {
+        let mut dt = DirectTables::new();
+        let dev = dt.create_device(None, None);
+        let heap_mem = guest_buf(usize::try_from(slots).unwrap_or(1) * 32);
+        let (heap, host_base, _) = dt.create_live_heap(
+            dev,
+            D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+            slots,
+            D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+            &heap_mem,
+        );
+        Self {
+            dt,
+            dev,
+            heap_mem,
+            heap,
+            host_base,
+        }
+    }
+
+    fn slot_cpu(&self, idx: u64) -> u64 {
+        self.host_base
+            + idx
+                * u64::from(descriptor_increment_size(
+                    D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                ))
+    }
+
+    fn tracked(&self, idx: u64) -> Option<CbvSrvUavDescriptor> {
+        self.dt
+            .tables
+            .devices
+            .get(&self.dev.handle)
+            .and_then(|d| d.cbv_srv_uav_views.get(&self.slot_cpu(idx)).copied())
+    }
+
+    fn release(mut self) {
+        self.dt.release_com(self.heap.iface_id, self.heap.handle);
+        self.dt.release_com(self.dev.iface_id, self.dev.handle);
+    }
+}
+
 #[test]
 fn placed_srv_buffer_resolves_raw_uma_va_and_existing_placed_buffer() {
-    let fx = PlacedSrvFixture::new(4);
+    let mut fx = DirectPlacedSrv::new(4);
     let res_desc = buffer_desc(4096);
     let raw_va = 0x0000_0700_0000_1000u64;
     let raw_srv = placed_srv_desc(
@@ -198,39 +180,29 @@ fn placed_srv_buffer_resolves_raw_uma_va_and_existing_placed_buffer() {
         raw_va,
     );
     let (res_ptr, raw_ptr) = (ptr_u64(&raw const res_desc), ptr_u64(&raw const raw_srv));
-
+    let s0 = fx.slot_cpu(0);
     assert_eq!(
         (
-            invoke_slot70_live(&fx.module, fx.dev, &[res_ptr, raw_ptr, 0]),
-            invoke_slot70_live(&fx.module, fx.dev, &[0, raw_ptr, fx.slot_cpu(0)]),
-            invoke_slot70_live(&fx.module, fx.dev, &[res_ptr, 0, fx.slot_cpu(0)]),
+            invoke_slot70_dt(&mut fx.dt, fx.dev, &[res_ptr, raw_ptr, 0]),
+            invoke_slot70_dt(&mut fx.dt, fx.dev, &[0, raw_ptr, s0]),
+            invoke_slot70_dt(&mut fx.dt, fx.dev, &[res_ptr, 0, s0]),
         ),
         (HRESULT_S_OK, HRESULT_E_INVALIDARG, HRESULT_E_INVALIDARG)
     );
-
-    let assert_slot = |slot: usize, expected| {
-        let slot_u64 = u64::try_from(slot).unwrap_or(0);
-        assert_eq!(
-            (
-                tracked_desc(&fx.module, fx.dev.handle, fx.slot_cpu(slot_u64)),
-                decode_slot(&fx.heap_mem, slot),
-            ),
-            (Some(expected), Some(DescriptorSlotState::Valid(expected)))
-        );
+    fx.dt.ok_live(fx.dev, 70, &[res_ptr, raw_ptr, s0]);
+    let expected_raw = CbvSrvUavDescriptor::RawUmaBuffer {
+        gpu_va: raw_va + 128,
+        size: 512,
+        stride: 32,
     };
-    call_placed_srv(&fx.module, fx.dev, &res_desc, &raw_srv, fx.slot_cpu(0));
-    assert_slot(
-        0,
-        CbvSrvUavDescriptor::RawUmaBuffer {
-            gpu_va: raw_va + 128,
-            size: 512,
-            stride: 32,
-        },
+    assert_eq!(fx.tracked(0), Some(expected_raw));
+    assert_eq!(
+        decode_slot(&fx.heap_mem, 0),
+        Some(DescriptorSlotState::Valid(expected_raw))
     );
     let placed_va = 0x0000_0800_0000_0000u64;
     let mut out = 0u64;
-    let placed_buf = create_com_obj(
-        &fx.module,
+    let placed_buf = fx.dt.create_com_obj(
         fx.dev,
         133,
         &[placed_va, res_ptr, 0, 0, 0, ptr_u64(&raw mut out)],
@@ -242,25 +214,72 @@ fn placed_srv_buffer_resolves_raw_uma_va_and_existing_placed_buffer() {
         (4, 16, 32),
         placed_va + 64,
     );
-    call_placed_srv(&fx.module, fx.dev, &res_desc, &existing_srv, fx.slot_cpu(1));
-    assert_slot(
-        1,
-        CbvSrvUavDescriptor::Buffer {
-            resource_handle: placed_buf.handle,
-            offset: 64 + 128,
-            size: 512,
-            is_uav: false,
-            stride: 32,
-        },
+    let s1 = fx.slot_cpu(1);
+    fx.dt
+        .ok_live(fx.dev, 70, &[res_ptr, ptr_u64(&raw const existing_srv), s1]);
+    let expected_buf = CbvSrvUavDescriptor::Buffer {
+        resource_handle: placed_buf.handle,
+        offset: 64 + 128,
+        size: 512,
+        is_uav: false,
+        stride: 32,
+    };
+    assert_eq!(fx.tracked(1), Some(expected_buf));
+    assert_eq!(
+        decode_slot(&fx.heap_mem, 1),
+        Some(DescriptorSlotState::Valid(expected_buf))
     );
-    fx.module
-        .release_com(placed_buf.iface_id, placed_buf.handle);
+    fx.dt.release_com(placed_buf.iface_id, placed_buf.handle);
     fx.release();
+}
+
+fn assert_direct_placed_srv_cache(
+    bc7_desc: &D3D12ResourceDesc,
+    bc7_srv: &D3D12PlacementSrvDescRaw,
+    tex_va: u64,
+) {
+    let mut fx = DirectPlacedSrv::new(2);
+    let s0 = fx.slot_cpu(0);
+    fx.dt
+        .ok_live(fx.dev, 70, &[ptr_u64(bc7_desc), ptr_u64(bc7_srv), s0]);
+    let Some(DescriptorSlotState::Valid(CbvSrvUavDescriptor::Image {
+        resource_handle: dt_res,
+        ..
+    })) = decode_slot(&fx.heap_mem, 0)
+    else {
+        panic!("expected direct placed SRV image");
+    };
+    let Some(res) = fx.dt.tables.resources.get(&dt_res) else {
+        panic!("missing internal placed SRV resource");
+    };
+    assert!(res.is_uma_backed && res.is_placed && res.gpu_va == tex_va && res.gpu_image.is_none());
+    assert_eq!(
+        fx.dt
+            .tables
+            .devices
+            .get(&fx.dev.handle)
+            .map(|d| (d.placed_srv_images.len(), d.placed_srv_image_keys.len())),
+        Some((1, 1))
+    );
+    fx.dt.release_com(fx.heap.iface_id, fx.heap.handle);
+    fx.dt.release_com(fx.dev.iface_id, fx.dev.handle);
+    assert!(fx.dt.tables.resources.is_empty());
 }
 
 #[test]
 fn placed_srv_image_caches_reuses_differentiates_and_destroys_on_device_release() {
-    let fx = PlacedSrvFixture::new(4);
+    clear_com_vtables();
+    let mock = MockGpuHandle::new();
+    let module = D3D12XModule::new();
+    module.attach_graphics_backend(Arc::new(MockGraphicsBackend {
+        state: mock.clone(),
+    }));
+    let dev = create_device_with_iid(&module, IID_ID3D12DEVICE);
+    let heap_mem = guest_buf(4 * 32);
+    let (heap, host_base, _) = create_live_cbv_heap(&module, dev, 4, &heap_mem);
+    let inc = u64::from(descriptor_increment_size(
+        D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+    ));
     let tex_va = 0x0000_0900_0000_0000u64;
     let mut bc7_desc = placed_tex_desc(64, 64, 98, 0x119, 0);
     bc7_desc.mip_levels = 3;
@@ -271,84 +290,51 @@ fn placed_srv_image_caches_reuses_differentiates_and_destroys_on_device_release(
         (1u64 | (2u64 << 32), 0, 0),
         tex_va,
     );
-    call_placed_srv(&fx.module, fx.dev, &bc7_desc, &bc7_srv, fx.slot_cpu(0));
-    call_placed_srv(&fx.module, fx.dev, &bc7_desc, &bc7_srv, fx.slot_cpu(1));
+    call_placed_srv(&module, dev, &bc7_desc, &bc7_srv, host_base);
+    call_placed_srv(&module, dev, &bc7_desc, &bc7_srv, host_base + inc);
 
-    let first_desc = tracked_desc(&fx.module, fx.dev.handle, fx.slot_cpu(0));
-    assert_eq!(
-        first_desc,
-        tracked_desc(&fx.module, fx.dev.handle, fx.slot_cpu(1))
-    );
-    let Some(CbvSrvUavDescriptor::Image {
+    let slot0 = decode_slot(&heap_mem, 0);
+    assert_eq!(slot0, decode_slot(&heap_mem, 1));
+    let Some(DescriptorSlotState::Valid(CbvSrvUavDescriptor::Image {
         resource_handle: first_res,
         is_uav: false,
         view: Some(first_view),
-    }) = first_desc
+    })) = slot0
     else {
         panic!("expected image descriptor for placed SRV");
     };
     assert_eq!(first_view.format, PixelFormat::Bc7UnormSrgb);
     assert_eq!((first_view.base_mip, first_view.mip_count), (1, 2));
-    assert_eq!(
-        decode_slot(&fx.heap_mem, 0),
-        Some(DescriptorSlotState::Valid(CbvSrvUavDescriptor::Image {
-            resource_handle: first_res,
-            is_uav: false,
-            view: Some(first_view),
-        }))
-    );
-    assert_eq!(image_counts(&fx.mock), (0, 0));
-    {
-        let Ok(tables) = fx.module.inner.lock_tables() else {
-            panic!("tables lock poisoned");
-        };
-        let Some(res) = tables.resources.get(&first_res) else {
-            panic!("missing internal placed SRV resource");
-        };
-        assert!(
-            res.is_uma_backed && res.is_placed && res.gpu_va == tex_va && res.gpu_image.is_none()
-        );
-        assert_eq!(
-            tables
-                .devices
-                .get(&fx.dev.handle)
-                .map(|d| (d.placed_srv_images.len(), d.placed_srv_image_keys.len())),
-            Some((1, 1))
-        );
-    }
+    assert_eq!(image_counts(&mock), (0, 0));
 
     let mut diff_desc = bc7_desc;
     diff_desc.width = 32;
     diff_desc.layout = 0x100;
-    call_placed_srv(&fx.module, fx.dev, &diff_desc, &bc7_srv, fx.slot_cpu(2));
-    let Some(CbvSrvUavDescriptor::Image {
+    call_placed_srv(&module, dev, &diff_desc, &bc7_srv, host_base + 2 * inc);
+    let Some(DescriptorSlotState::Valid(CbvSrvUavDescriptor::Image {
         resource_handle: diff_res,
         ..
-    }) = tracked_desc(&fx.module, fx.dev.handle, fx.slot_cpu(2))
+    })) = decode_slot(&heap_mem, 2)
     else {
         panic!("expected distinct image descriptor");
     };
     assert_ne!(diff_res, first_res);
-    assert_eq!(image_counts(&fx.mock), (0, 0));
+    assert_eq!(image_counts(&mock), (0, 0));
     for h in [first_res, diff_res] {
-        assert!(
-            crate::resource_materialize::ensure_resource_backing_gpu(&fx.module.inner, h).is_ok()
-        );
+        assert!(crate::resource_materialize::ensure_resource_backing_gpu(&module.inner, h).is_ok());
     }
+    let snap = mock.snapshot();
+    assert_eq!(snap.created_image_usages.len(), 2);
     assert_ne!(
-        resource_gpu_image(&fx.module, diff_res),
-        resource_gpu_image(&fx.module, first_res)
+        snap.created_image_usages[0].0,
+        snap.created_image_usages[1].0
     );
-    assert_eq!(image_counts(&fx.mock), (2, 0));
+    assert_eq!(image_counts(&mock), (2, 0));
 
-    let mock = Arc::clone(&fx.mock);
-    let module = fx.module.clone();
-    fx.release();
+    module.release_com(heap.iface_id, heap.handle);
+    module.release_com(dev.iface_id, dev.handle);
     assert_eq!(image_counts(&mock), (2, 2));
-    let Ok(tables) = module.inner.lock_tables() else {
-        panic!("tables lock poisoned");
-    };
-    assert!(tables.resources.is_empty());
+    assert_direct_placed_srv_cache(&bc7_desc, &bc7_srv, tex_va);
 }
 
 fn submit_placed_srv_draw(h: &DrawHarness, srv_shader: u64) -> (Vec<RecordedGpuOp>, Vec<Vec<u8>>) {
@@ -365,15 +351,11 @@ fn submit_placed_srv_draw(h: &DrawHarness, srv_shader: u64) -> (Vec<RecordedGpuO
     let cmd_p = make_proxy(ComInterfaceId::D3D12GraphicsCommandList, h.cmd.handle);
     let lists = [ptr_u64(&raw const cmd_p)];
     ok_live(&h.module, h.queue, 10, &[1, ptr_u64(lists.as_ptr())]);
-    let Ok(mut guard) = h.mock.lock() else {
-        panic!("mock lock poisoned");
-    };
-    let ops = std::mem::take(&mut guard.submitted_ops);
-    let uploads = std::mem::take(&mut guard.uploads)
-        .into_iter()
-        .map(|(_, _, b)| b)
-        .collect();
-    (ops, uploads)
+    let snap = h.mock.snapshot();
+    h.mock.clear_submitted_ops();
+    h.mock.clear_uploads();
+    let uploads = snap.uploads.into_iter().map(|(_, _, b)| b).collect();
+    (snap.submitted_ops, uploads)
 }
 
 #[test]
@@ -404,14 +386,16 @@ fn placed_srv_tiled_texture_syncs_via_page_store_and_emits_copy_buffer_to_image(
         tex_va,
     );
     call_placed_srv(&h.module, h.dev, &tex_desc, &placed_srv, srv_host);
-    let Some(CbvSrvUavDescriptor::Image {
-        resource_handle, ..
-    }) = tracked_desc(&h.module, h.dev.handle, srv_host)
-    else {
-        panic!("expected placed SRV image descriptor");
-    };
     let (ops, uploads) = submit_placed_srv_draw(&h, srv_shader);
-    let gpu_img = resource_gpu_image(&h.module, resource_handle);
+    let Some(&(gpu_img, _)) = h
+        .mock
+        .snapshot()
+        .created_image_usages
+        .iter()
+        .find(|(_, u)| !u.contains(ImageUsageFlags::COLOR_ATTACHMENT))
+    else {
+        panic!("missing placed SRV GPU image");
+    };
     assert_eq!(
         calc.calls(),
         vec![DetileCallRecord {
@@ -473,7 +457,7 @@ fn placed_srv_tiled_texture_syncs_via_page_store_and_emits_copy_buffer_to_image(
 
 #[test]
 fn placed_srv_null_gpu_va_writes_null_descriptor() {
-    let fx = PlacedSrvFixture::new(2);
+    let mut fx = DirectPlacedSrv::new(2);
     let buf_desc = buffer_desc(1024);
     let mut valid_srv = placed_srv_desc(
         0,
@@ -482,15 +466,29 @@ fn placed_srv_null_gpu_va_writes_null_descriptor() {
         (0, 16, 16),
         0x0000_0B00_0000_0000,
     );
-    call_placed_srv(&fx.module, fx.dev, &buf_desc, &valid_srv, fx.slot_cpu(0));
-    assert!(tracked_desc(&fx.module, fx.dev.handle, fx.slot_cpu(0)).is_some());
+    let s0 = fx.slot_cpu(0);
+    fx.dt.ok_live(
+        fx.dev,
+        70,
+        &[
+            ptr_u64(&raw const buf_desc),
+            ptr_u64(&raw const valid_srv),
+            s0,
+        ],
+    );
+    assert!(fx.tracked(0).is_some());
 
     valid_srv.gpu_va = 0;
-    call_placed_srv(&fx.module, fx.dev, &buf_desc, &valid_srv, fx.slot_cpu(0));
-    assert_eq!(
-        tracked_desc(&fx.module, fx.dev.handle, fx.slot_cpu(0)),
-        None
+    fx.dt.ok_live(
+        fx.dev,
+        70,
+        &[
+            ptr_u64(&raw const buf_desc),
+            ptr_u64(&raw const valid_srv),
+            s0,
+        ],
     );
+    assert_eq!(fx.tracked(0), None);
     assert_eq!(
         decode_slot(&fx.heap_mem, 0),
         Some(DescriptorSlotState::Null)

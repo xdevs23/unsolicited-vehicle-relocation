@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: MIT
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use uvr_bridge_abi::{ComInterfaceId, clear_com_vtables};
 use uvr_gfx_core::{
     ComponentSwizzle, DescriptorBindingWrite, DescriptorResourceRef, GraphicsBackendConsumer,
-    ImageViewSpec, PipelineResolverFactoryConsumer, PixelFormat, RecordedGpuOp,
+    ImageUsageFlags, ImageViewSpec, PipelineResolverFactoryConsumer, PixelFormat, RecordedGpuOp,
 };
 use uvr_guest_mem::GuestBuffer;
 use uvr_runtime_core::{ComDispatcher, ComInvokeContext, ComInvokeOutcome, CreatedComObject};
@@ -28,7 +28,7 @@ use crate::srv_decode::{
     D3D12_SRV_DIMENSION_BUFFER, D3D12_SRV_DIMENSION_TEXTURE2DARRAY, D3D12ShaderResourceViewDescRaw,
 };
 use crate::state::CbvSrvUavDescriptor;
-use crate::tests::mock_gfx::{MockGpuState, MockGraphicsBackend};
+use crate::tests::mock_gfx::{MockGpuHandle, MockGraphicsBackend};
 use crate::tests::pso_tests::{bytecode_ref, make_dummy_dxbc};
 use crate::tests::render_present_tests::{committed_resource, ok_slot, tex2d_desc};
 use crate::tests::uma_device_tests::StaticPipelineResolverFactory;
@@ -38,7 +38,7 @@ const DEFAULT_MAPPING: u32 = 0x1688;
 
 pub(crate) struct DrawHarness {
     pub module: D3D12XModule,
-    pub mock: Arc<Mutex<MockGpuState>>,
+    pub mock: MockGpuHandle,
     pub dev: CreatedComObject,
     rt: CreatedComObject,
     rtv_heap: CreatedComObject,
@@ -52,10 +52,10 @@ pub(crate) struct DrawHarness {
 impl DrawHarness {
     pub(crate) fn new(shader_tag: &[u8]) -> Self {
         clear_com_vtables();
-        let mock = Arc::new(Mutex::new(MockGpuState::new()));
+        let mock = MockGpuHandle::new();
         let module = D3D12XModule::new();
         module.attach_graphics_backend(Arc::new(MockGraphicsBackend {
-            state: Arc::clone(&mock),
+            state: mock.clone(),
         }));
         module.attach_pipeline_resolver_factory(Arc::new(StaticPipelineResolverFactory));
         let dev = create_device_with_iid(&module, IID_ID3D12DEVICE);
@@ -384,32 +384,26 @@ fn create_srv_test_resources(
     (tex, buf)
 }
 
-fn assert_srv_copy_writes(h: &DrawHarness, tex: CreatedComObject, buf: CreatedComObject) {
-    let (gpu_img, gpu_buf) = {
-        let Ok(t) = h.module.inner.lock_tables() else {
-            panic!("tables lock poisoned");
-        };
-        let Some(img) = t.resources.get(&tex.handle).and_then(|r| r.gpu_image) else {
-            panic!("missing gpu image");
-        };
-        let Some(b) = t.resources.get(&buf.handle).and_then(|r| r.gpu_buffer) else {
-            panic!("missing gpu buffer");
-        };
-        (img, b)
+fn assert_srv_copy_writes(h: &DrawHarness, buf: CreatedComObject) {
+    let Ok((_, Some(gpu_buf))) = h.module.inner.tables.get_resource_buffer(buf.handle) else {
+        panic!("missing gpu buffer");
     };
-    let writes: Vec<DescriptorBindingWrite> = {
-        let Ok(guard) = h.mock.lock() else {
-            panic!("mock lock poisoned");
-        };
-        guard
-            .submitted_ops
-            .iter()
-            .find_map(|op| match op {
-                RecordedGpuOp::BindDescriptors(b) => Some(b.writes.clone()),
-                _ => None,
-            })
-            .unwrap_or_default()
+    let snap = h.mock.snapshot();
+    let Some(&(gpu_img, _)) = snap
+        .created_image_usages
+        .iter()
+        .find(|(_, u)| !u.contains(ImageUsageFlags::COLOR_ATTACHMENT))
+    else {
+        panic!("missing gpu image");
     };
+    let writes: Vec<DescriptorBindingWrite> = snap
+        .submitted_ops
+        .into_iter()
+        .find_map(|op| match op {
+            RecordedGpuOp::BindDescriptors(b) => Some(b.writes),
+            _ => None,
+        })
+        .unwrap_or_default();
     assert_eq!(
         writes,
         vec![
@@ -488,7 +482,7 @@ fn create_srv_pdesc_preserves_format_swizzle_mip_slice_and_buffer_range_across_c
     let lists = [ptr_u64(&raw const cmd_p)];
     ok_live(&h.module, h.queue, 10, &[1, ptr_u64(lists.as_ptr())]);
 
-    assert_srv_copy_writes(&h, tex, buf);
+    assert_srv_copy_writes(&h, buf);
 
     for obj in [buf, tex, dst_heap, src_heap] {
         h.module.release_com(obj.iface_id, obj.handle);

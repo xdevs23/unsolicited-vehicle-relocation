@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 use std::num::{NonZeroU64, NonZeroUsize};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use uvr_gfx_core::{BufferHandle, DeviceOpenRequest, GraphicsBackend, GraphicsDevice};
 use uvr_guest_mem::GuestBuffer;
@@ -15,7 +15,7 @@ use super::{
     resolve_source_flushes,
 };
 use crate::state::{DeviceState, ObjectTables};
-use crate::tests::mock_gfx::{MockGpuState, MockGraphicsBackend};
+use crate::tests::mock_gfx::{MockGpuHandle, MockGraphicsBackend};
 #[cfg(target_os = "linux")]
 use crate::tests_guarded_pages::GuardedPages;
 use crate::tests_page_mappings::MockPageStore;
@@ -72,7 +72,7 @@ fn resolve_with_workers(
 }
 
 fn make_mock_device() -> Arc<dyn GraphicsDevice> {
-    let state = Arc::new(Mutex::new(MockGpuState::new()));
+    let state = MockGpuHandle::new();
     let backend = MockGraphicsBackend { state };
     let request = DeviceOpenRequest {
         preferred_device_uuid: None,

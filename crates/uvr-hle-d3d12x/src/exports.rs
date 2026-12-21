@@ -21,7 +21,7 @@ use crate::rootsig::{RootSignatureModel, RootSignatureVersion};
 use crate::rootsig_guest::read_versioned_root_sig_from_guest;
 use crate::state::{
     BlobState, D3D12XInner, DeserializerState, DeviceState, VersionedDeserializerState,
-    alloc_guest_arena, insert_unique,
+    alloc_guest_arena,
 };
 
 fn export_ok(return_value: u64) -> CallOutcome {
@@ -66,11 +66,8 @@ pub fn export_configure_virtual_memory_x(inner: &D3D12XInner, args: &[u64]) -> C
     eprintln!(
         "uvr-hle-d3d12x: D3D12ConfigureVirtualMemoryX ptr=0x{config_ptr:x} word0=0x{first_word:x}"
     );
-    match inner.lock_tables() {
-        Ok(mut tables) => {
-            tables.virtual_memory_configured = true;
-            export_ok(HRESULT_S_OK)
-        }
+    match inner.tables.configure_virtual_memory() {
+        Ok(()) => export_ok(HRESULT_S_OK),
         Err(err) => export_err(&err),
     }
 }
@@ -94,11 +91,9 @@ fn pipeline_resolver_config_from_env() -> PipelineResolverConfig {
     }
 }
 
-fn open_gpu_device_for_create(
-    inner: &D3D12XInner,
-) -> Result<(Option<Arc<dyn GraphicsDevice>>, bool), D3D12XError> {
-    let Some(backend) = inner.current_backend()? else {
-        return Ok((None, false));
+fn open_gpu_device_for_create(inner: &D3D12XInner) -> (Option<Arc<dyn GraphicsDevice>>, bool) {
+    let Some(backend) = inner.current_backend() else {
+        return (None, false);
     };
     let present_request = DeviceOpenRequest {
         preferred_device_uuid: None,
@@ -111,7 +106,7 @@ fn open_gpu_device_for_create(
                 "uvr-hle-d3d12x: opened live graphics device '{}' (presentation=true)",
                 dev.capabilities().device_name
             );
-            Ok((Some(dev), true))
+            (Some(dev), true)
         }
         Err(present_err) => {
             let fallback_request = DeviceOpenRequest {
@@ -125,13 +120,13 @@ fn open_gpu_device_for_create(
                         "uvr-hle-d3d12x: opened live graphics device '{}' (presentation=false; fallback after: {present_err})",
                         dev.capabilities().device_name
                     );
-                    Ok((Some(dev), false))
+                    (Some(dev), false)
                 }
                 Err(err) => {
                     eprintln!(
                         "uvr-hle-d3d12x: live graphics device unavailable ({err}); using software tracking"
                     );
-                    Ok((None, false))
+                    (None, false)
                 }
             }
         }
@@ -164,10 +159,7 @@ pub fn export_console_create_device(inner: &D3D12XInner, args: &[u64]) -> CallOu
         );
     }
 
-    let (gpu_device, presentation_enabled) = match open_gpu_device_for_create(inner) {
-        Ok(pair) => pair,
-        Err(err) => return export_err(&err),
-    };
+    let (gpu_device, presentation_enabled) = open_gpu_device_for_create(inner);
 
     let (eager_swapchain, swapchain_init_failed) = if presentation_enabled {
         match gpu_device.as_ref() {
@@ -186,7 +178,7 @@ pub fn export_console_create_device(inner: &D3D12XInner, args: &[u64]) -> CallOu
         &gpu_device,
         inner.current_pipeline_resolver_factory(),
     ) {
-        (Some(dev), Ok(Some(factory))) => {
+        (Some(dev), Some(factory)) => {
             match factory.create_resolver(Arc::clone(dev), &resolver_config) {
                 Ok(resolver) => Some(resolver),
                 Err(err) => {
@@ -197,8 +189,7 @@ pub fn export_console_create_device(inner: &D3D12XInner, args: &[u64]) -> CallOu
                 }
             }
         }
-        (_, Ok(_)) => None,
-        (_, Err(err)) => return export_err(&err),
+        _ => None,
     };
 
     let mut device_state = DeviceState::new(gpu_device, pipeline_resolver);
@@ -209,17 +200,10 @@ pub fn export_console_create_device(inner: &D3D12XInner, args: &[u64]) -> CallOu
         device_state.eager_fallback_extent = created.used_fallback_extent;
     }
 
-    let mut tables = match inner.lock_tables() {
-        Ok(guard) => guard,
-        Err(err) => return export_err(&err),
-    };
-    let handle = match tables.alloc_handle() {
+    let handle = match inner.tables.register_device(device_state) {
         Ok(h) => h,
         Err(err) => return export_err(&err),
     };
-    if let Err(err) = insert_unique(&mut tables.devices, handle, device_state) {
-        return export_err(&err);
-    }
     export_created(ComInterfaceId::D3D12Device, handle, 3)
 }
 
@@ -252,17 +236,10 @@ pub fn export_serialize_versioned_root_signature(inner: &D3D12XInner, args: &[u6
                 Ok(buf) => buf,
                 Err(err) => return export_err(&D3D12XError::from(err)),
             };
-            let mut tables = match inner.lock_tables() {
-                Ok(guard) => guard,
-                Err(err) => return export_err(&err),
-            };
-            let handle = match tables.alloc_handle() {
+            let handle = match inner.tables.register_blob(BlobState { buffer }) {
                 Ok(h) => h,
                 Err(err) => return export_err(&err),
             };
-            if let Err(err) = insert_unique(&mut tables.blobs, handle, BlobState { buffer }) {
-                return export_err(&err);
-            }
             export_created(ComInterfaceId::D3DBlob, handle, 1)
         }
         Err(err) => {
@@ -270,9 +247,7 @@ pub fn export_serialize_versioned_root_signature(inner: &D3D12XInner, args: &[u6
                 let mut msg = err.to_string().into_bytes();
                 msg.push(0);
                 if let Ok(buffer) = GuestBuffer::from_bytes(&msg)
-                    && let Ok(mut tables) = inner.lock_tables()
-                    && let Ok(err_handle) = tables.alloc_handle()
-                    && insert_unique(&mut tables.blobs, err_handle, BlobState { buffer }).is_ok()
+                    && let Ok(err_handle) = inner.tables.register_blob(BlobState { buffer })
                 {
                     return CallOutcome {
                         status: ApiStatus::Ok,
@@ -330,21 +305,13 @@ pub fn export_create_root_signature_deserializer(inner: &D3D12XInner, args: &[u6
             Ok(arena) => arena,
             Err(err) => return export_err(&err),
         };
-        let mut tables = match inner.lock_tables() {
-            Ok(guard) => guard,
-            Err(err) => return export_err(&err),
-        };
-        let handle = match tables.alloc_handle() {
+        let handle = match inner
+            .tables
+            .register_deserializer(DeserializerState { arena_v10 })
+        {
             Ok(h) => h,
             Err(err) => return export_err(&err),
         };
-        if let Err(err) = insert_unique(
-            &mut tables.deserializers,
-            handle,
-            DeserializerState { arena_v10 },
-        ) {
-            return export_err(&err);
-        }
         return export_created(ComInterfaceId::D3D12RootSignatureDeserializer, handle, 3);
     }
 
@@ -353,26 +320,18 @@ pub fn export_create_root_signature_deserializer(inner: &D3D12XInner, args: &[u6
             Ok(arena) => arena,
             Err(err) => return export_err(&err),
         };
-        let mut tables = match inner.lock_tables() {
-            Ok(guard) => guard,
-            Err(err) => return export_err(&err),
-        };
-        let handle = match tables.alloc_handle() {
-            Ok(h) => h,
-            Err(err) => return export_err(&err),
-        };
-        if let Err(err) = insert_unique(
-            &mut tables.versioned_deserializers,
-            handle,
-            VersionedDeserializerState {
-                model,
-                unconverted_arena,
-                v10_arena: None,
-                v11_arena: None,
-            },
-        ) {
-            return export_err(&err);
-        }
+        let handle =
+            match inner
+                .tables
+                .register_versioned_deserializer(VersionedDeserializerState {
+                    model,
+                    unconverted_arena,
+                    v10_arena: None,
+                    v11_arena: None,
+                }) {
+                Ok(h) => h,
+                Err(err) => return export_err(&err),
+            };
         return export_created(
             ComInterfaceId::D3D12VersionedRootSignatureDeserializer,
             handle,

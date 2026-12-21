@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: MIT
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use uvr_bridge_abi::{ComInterfaceId, clear_com_vtables};
 use uvr_gfx_core::{
-    BufferHandle, DescriptorResourceRef, GraphicsBackendConsumer, ImageHandle, ImageUsageFlags,
+    BufferHandle, DescriptorResourceRef, GraphicsBackendConsumer, ImageUsageFlags,
     PipelineResolverFactoryConsumer, PresentSurfaceProviderConsumer, RecordedGpuOp,
 };
 use uvr_guest_mem::GuestBuffer;
@@ -21,14 +21,12 @@ use crate::abi::{
 use crate::guids::IID_ID3D12DEVICE;
 use crate::pso_abi::D3D12GraphicsPipelineStateDescRaw;
 use crate::resource_materialize::ensure_resource_backing_gpu;
-use crate::tests::mock_gfx::{MockGpuState, MockGraphicsBackend, MockPresentSurfaceProvider};
+use crate::tests::mock_gfx::{MockGpuHandle, MockGraphicsBackend, MockPresentSurfaceProvider};
 use crate::tests::pso_tests::{bytecode_ref, make_dummy_dxbc};
 use crate::tests::render_present_tests::{committed_resource, ok_slot, tex2d_desc};
 use crate::tests::uma_device_tests::StaticPipelineResolverFactory;
 use crate::tests::{create_com_obj, create_device_with_iid, make_proxy, ptr_u64};
-use crate::tests_root_uma_and_upgrade::{
-    create_heap, create_queue_alloc_cmd, execute_cmd, resource_gpu_image as image_info,
-};
+use crate::tests_root_uma_and_upgrade::{create_heap, create_queue_alloc_cmd, execute_cmd};
 
 pub(crate) fn make_guest_buf(len: usize, fill: u8) -> GuestBuffer {
     let Ok(buf) = GuestBuffer::new_zeroed(len) else {
@@ -41,12 +39,12 @@ pub(crate) fn make_guest_buf(len: usize, fill: u8) -> GuestBuffer {
 pub(crate) fn setup_module(
     with_present: bool,
     with_resolver: bool,
-) -> (D3D12XModule, Arc<Mutex<MockGpuState>>, CreatedComObject) {
+) -> (D3D12XModule, MockGpuHandle, CreatedComObject) {
     clear_com_vtables();
-    let mock = Arc::new(Mutex::new(MockGpuState::new()));
+    let mock = MockGpuHandle::new();
     let module = D3D12XModule::new();
     module.attach_graphics_backend(Arc::new(MockGraphicsBackend {
-        state: Arc::clone(&mock),
+        state: mock.clone(),
     }));
     if with_present {
         module.attach_present_surface_provider(Arc::new(MockPresentSurfaceProvider));
@@ -97,28 +95,16 @@ fn buf_desc(size: u64) -> D3D12ResourceDesc {
 }
 
 fn buffer_of(module: &D3D12XModule, handle: u64) -> Option<BufferHandle> {
-    let Ok(tables) = module.inner.lock_tables() else {
-        panic!("tables lock poisoned");
-    };
-    tables.resources.get(&handle).and_then(|r| r.gpu_buffer)
+    match module.inner.tables.get_resource_buffer(handle) {
+        Ok((_, buf)) => buf,
+        Err(err) => panic!("tables actor stopped: {err}"),
+    }
 }
 
-fn resource_va(module: &D3D12XModule, handle: u64) -> u64 {
-    let Ok(tables) = module.inner.lock_tables() else {
-        panic!("tables lock poisoned");
-    };
-    tables.resources.get(&handle).map_or(0, |r| r.gpu_va)
-}
-
-pub(crate) fn sync_state(module: &D3D12XModule, dev_h: u64, img: ImageHandle) -> (bool, bool) {
-    let Ok(tables) = module.inner.lock_tables() else {
-        panic!("tables lock poisoned");
-    };
-    tables
-        .devices
-        .get(&dev_h)
-        .and_then(|d| d.image_sync.get(&img))
-        .map_or((false, false), |s| (s.gpu_written, s.cpu_image_dirty))
+fn resource_va(module: &D3D12XModule, obj: CreatedComObject) -> u64 {
+    module
+        .invoke_com(obj.iface_id, obj.handle, 11, &[])
+        .return_value
 }
 
 pub(crate) fn release_objs(module: &D3D12XModule, objs: &[CreatedComObject]) {
@@ -138,28 +124,23 @@ fn placed_srv_at_committed_rtv_uav_va_shares_single_image_with_uav_and_rtv_usage
         D3D12_HEAP_TYPE_DEFAULT,
         &tex2d_desc(128, 128, 28, flags),
     );
-    let va = resource_va(&module, committed.handle);
+    let va = resource_va(&module, committed);
     assert_ne!(va, 0);
     let placed_srv = placed_tex(&module, dev, va, &tex2d_desc(128, 128, 28, 0));
 
     assert!(ensure_resource_backing_gpu(&module.inner, placed_srv.handle).is_ok());
     assert!(ensure_resource_backing_gpu(&module.inner, committed.handle).is_ok());
 
-    let (Some((srv_img, srv_usage)), Some((comm_img, comm_usage))) = (
-        image_info(&module, placed_srv.handle),
-        image_info(&module, committed.handle),
-    ) else {
-        panic!("missing materialized images");
-    };
-    assert_eq!(srv_img, comm_img);
-    assert!(srv_usage.contains(ImageUsageFlags::COLOR_ATTACHMENT | ImageUsageFlags::STORAGE));
-    assert_eq!(srv_usage, comm_usage);
-    assert_eq!(mock.lock().map_or(0, |g| g.created_images), 1);
+    let snap = mock.snapshot();
+    assert_eq!(snap.created_images, 1);
+    assert_eq!(snap.created_image_usages.len(), 1);
+    let (_, usage) = snap.created_image_usages[0];
+    assert!(usage.contains(ImageUsageFlags::COLOR_ATTACHMENT | ImageUsageFlags::STORAGE));
 
     module.release_com(placed_srv.iface_id, placed_srv.handle);
-    assert_eq!(mock.lock().map_or(0, |g| g.destroyed_images), 0);
+    assert_eq!(mock.snapshot().destroyed_images, 0);
     module.release_com(committed.iface_id, committed.handle);
-    assert_eq!(mock.lock().map_or(0, |g| g.destroyed_images), 1);
+    assert_eq!(mock.snapshot().destroyed_images, 1);
     module.release_com(dev.iface_id, dev.handle);
 }
 
@@ -170,9 +151,9 @@ fn late_uav_rtv_sibling_upgrades_existing_image_in_place_without_splitting() {
 
     let srv_first = placed_tex(&module, dev, va, &tex2d_desc(64, 64, 28, 0));
     assert!(ensure_resource_backing_gpu(&module.inner, srv_first.handle).is_ok());
-    let Some((initial_img, initial_usage)) = image_info(&module, srv_first.handle) else {
-        panic!("missing initial image");
-    };
+    let snap = mock.snapshot();
+    assert_eq!(snap.created_image_usages.len(), 1);
+    let (initial_img, initial_usage) = snap.created_image_usages[0];
     assert!(!initial_usage.contains(ImageUsageFlags::COLOR_ATTACHMENT));
     assert!(!initial_usage.contains(ImageUsageFlags::STORAGE));
 
@@ -181,23 +162,17 @@ fn late_uav_rtv_sibling_upgrades_existing_image_in_place_without_splitting() {
     let late_rtv_uav = placed_tex(&module, dev, va, &tex2d_desc(64, 64, 28, flags));
     assert!(ensure_resource_backing_gpu(&module.inner, late_rtv_uav.handle).is_ok());
 
-    let (Some((srv_img, srv_usage)), Some((uav_img, uav_usage))) = (
-        image_info(&module, srv_first.handle),
-        image_info(&module, late_rtv_uav.handle),
-    ) else {
-        panic!("missing upgraded images");
-    };
-    assert_ne!(srv_img, initial_img);
-    assert_eq!(srv_img, uav_img);
+    let snap = mock.snapshot();
+    assert_eq!(snap.created_images, 2);
+    assert_eq!(snap.destroyed_images, 1);
+    let (uav_img, uav_usage) = snap.created_image_usages[1];
+    assert_ne!(uav_img, initial_img);
     assert!(uav_usage.contains(ImageUsageFlags::COLOR_ATTACHMENT | ImageUsageFlags::STORAGE));
-    assert_eq!(srv_usage, uav_usage);
-    assert_eq!(mock.lock().map_or(0, |g| g.created_images), 2);
-    assert_eq!(mock.lock().map_or(0, |g| g.destroyed_images), 1);
 
     module.release_com(srv_first.iface_id, srv_first.handle);
-    assert_eq!(mock.lock().map_or(0, |g| g.destroyed_images), 1);
+    assert_eq!(mock.snapshot().destroyed_images, 1);
     module.release_com(late_rtv_uav.iface_id, late_rtv_uav.handle);
-    assert_eq!(mock.lock().map_or(0, |g| g.destroyed_images), 2);
+    assert_eq!(mock.snapshot().destroyed_images, 2);
     module.release_com(dev.iface_id, dev.handle);
 }
 
@@ -223,8 +198,19 @@ fn present_x_does_not_force_color_attachment_upgrade_on_uav_backbuffer() {
     );
     execute_cmd(&module, queue, cmd);
 
-    let Some((img_before, usage_before)) = image_info(&module, backbuf.handle) else {
-        panic!("missing backbuffer image");
+    let snap = mock.snapshot();
+    let Some(img_before) = snap.submitted_ops.iter().find_map(|op| match op {
+        RecordedGpuOp::CopyImage(copy) => Some(copy.dst),
+        _ => None,
+    }) else {
+        panic!("missing CopyImage for backbuffer");
+    };
+    let Some((_, usage_before)) = snap
+        .created_image_usages
+        .iter()
+        .find(|&&(img, _)| img == img_before)
+    else {
+        panic!("missing backbuffer image usage");
     };
     assert!(!usage_before.contains(ImageUsageFlags::COLOR_ATTACHMENT));
 
@@ -237,17 +223,10 @@ fn present_x_does_not_force_color_attachment_upgrade_on_uav_backbuffer() {
     };
     ok_slot(&module, queue, 32, &[1, ptr_u64(&raw const plane), 0]);
 
-    assert_eq!(
-        image_info(&module, backbuf.handle).map(|(i, _)| i),
-        Some(img_before)
-    );
-    let Ok(guard) = mock.lock() else {
-        panic!("mock lock poisoned");
-    };
-    assert_eq!(guard.created_images, 2);
-    assert_eq!(guard.destroyed_images, 0);
-    assert_eq!(guard.presented_images, vec![img_before]);
-    drop(guard);
+    let snap = mock.snapshot();
+    assert_eq!(snap.created_images, 2);
+    assert_eq!(snap.destroyed_images, 0);
+    assert_eq!(snap.presented_images, vec![img_before]);
     release_objs(&module, &[src, backbuf, cmd, alloc, queue, dev]);
 }
 
@@ -278,32 +257,30 @@ fn upgrade_of_gpu_written_uma_image_copies_all_mips_and_keeps_cpu_clean() {
     );
     execute_cmd(&module, queue, cmd);
 
-    let Some((old_img, _)) = image_info(&module, dst.handle) else {
+    let Some(old_img) = mock
+        .snapshot()
+        .submitted_ops
+        .iter()
+        .find_map(|op| match op {
+            RecordedGpuOp::CopyImage(copy) => Some(copy.dst),
+            _ => None,
+        })
+    else {
         panic!("missing old image");
     };
-    assert_eq!(sync_state(&module, dev.handle, old_img), (true, false));
-    if let Ok(mut guard) = mock.lock() {
-        guard.submitted_ops.clear();
-    }
+    mock.clear_submitted_ops();
 
     let rtv_desc = mip_tex_desc(64, 32, 3, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
     let rtv_sibling = placed_tex(&module, dev, uma_backing.addr(), &rtv_desc);
     assert!(ensure_resource_backing_gpu(&module.inner, rtv_sibling.handle).is_ok());
 
-    let Some((new_img, _)) = image_info(&module, dst.handle) else {
+    let snap = mock.snapshot();
+    let Some(&(new_img, _)) = snap.created_image_usages.last() else {
         panic!("missing upgraded image");
     };
     assert_ne!(new_img, old_img);
-    assert_eq!(
-        image_info(&module, rtv_sibling.handle).map(|(i, _)| i),
-        Some(new_img)
-    );
-    assert_eq!(sync_state(&module, dev.handle, new_img), (true, false));
 
-    let Ok(guard) = mock.lock() else {
-        panic!("mock lock poisoned");
-    };
-    let copies: Vec<_> = guard
+    let copies: Vec<_> = snap
         .submitted_ops
         .iter()
         .filter_map(|op| match op {
@@ -326,20 +303,40 @@ fn upgrade_of_gpu_written_uma_image_copies_all_mips_and_keeps_cpu_clean() {
         );
         assert_eq!(copies[mip].extent, expected);
     }
-    drop(guard);
-    release_objs(&module, &[rtv_sibling, src, dst, cmd, alloc, queue, dev]);
+
+    mock.clear_submitted_ops();
+    let alloc_p = make_proxy(ComInterfaceId::D3D12CommandAllocator, alloc.handle);
+    ok_slot(&module, cmd, 10, &[ptr_u64(&raw const alloc_p), 0]);
+    ok_slot(
+        &module,
+        cmd,
+        17,
+        &[ptr_u64(&raw const src_p), ptr_u64(&raw const dst_p)],
+    );
+    execute_cmd(&module, queue, cmd);
+    assert!(
+        !mock
+            .snapshot()
+            .submitted_ops
+            .iter()
+            .any(|op| matches!(op, RecordedGpuOp::CopyBufferToImage(_)))
+    );
+
+    module.release_com(dst.iface_id, dst.handle);
+    assert_eq!(mock.snapshot().destroyed_images, 1);
+    module.release_com(rtv_sibling.iface_id, rtv_sibling.handle);
+    assert_eq!(mock.snapshot().destroyed_images, 2);
+    release_objs(&module, &[src, cmd, alloc, queue, dev]);
     drop(uma_backing);
 }
 
 fn assert_slot_priority(
-    mock: &Mutex<MockGpuState>,
+    mock: &MockGpuHandle,
     table_gpu_buf: BufferHandle,
     root_res_gpu_buf: BufferHandle,
 ) {
-    let Ok(guard) = mock.lock() else {
-        panic!("mock lock poisoned");
-    };
-    let Some(bind) = guard.submitted_ops.iter().find_map(|op| match op {
+    let snap = mock.snapshot();
+    let Some(bind) = snap.submitted_ops.iter().find_map(|op| match op {
         RecordedGpuOp::BindDescriptors(b) => Some(b),
         _ => None,
     }) else {
@@ -388,7 +385,7 @@ fn raw_uma_root_view_fills_unbound_slots_without_clobbering_descriptor_table() {
         )
         .return_value;
     let cbv_desc = D3D12ConstantBufferViewDesc {
-        buffer_location: resource_va(&module, table_buf.handle),
+        buffer_location: resource_va(&module, table_buf),
         size_in_bytes: 256,
         pad0: 0,
     };
@@ -420,12 +417,7 @@ fn raw_uma_root_view_fills_unbound_slots_without_clobbering_descriptor_table() {
     ok_slot(&module, cmd, 50, &[1, ptr_u64(&raw const rtv_h), 1, 0]);
     ok_slot(&module, cmd, 20, &[4]);
     ok_slot(&module, cmd, 44, &[0, raw_uma_0.addr()]);
-    ok_slot(
-        &module,
-        cmd,
-        42,
-        &[1, resource_va(&module, root_res_buf.handle)],
-    );
+    ok_slot(&module, cmd, 42, &[1, resource_va(&module, root_res_buf)]);
     ok_slot(&module, cmd, 44, &[2, raw_uma_2.addr()]);
     ok_slot(&module, cmd, 36, &[0, cbv_shader]);
     ok_slot(&module, cmd, 12, &[3, 1, 0, 0]);

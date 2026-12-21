@@ -16,7 +16,8 @@ use crate::error::{D3D12XError, HRESULT_S_OK};
 use crate::object_com::{com_err, com_ok};
 use crate::queue_com::notify_graphics_frame_boundary;
 use crate::resource_materialize::ensure_resource_backing_gpu;
-use crate::state::D3D12XInner;
+use crate::state::{D3D12XInner, ObjectTables};
+use crate::tables_msg::PreparedPresent;
 
 pub(crate) struct CreatedSwapchain {
     pub(crate) swapchain: Box<dyn Swapchain>,
@@ -47,14 +48,7 @@ fn create_swapchain_for_device(
     fallback_width: u32,
     fallback_height: u32,
 ) -> Option<CreatedSwapchain> {
-    let provider = match inner.current_present_surface_provider() {
-        Ok(Some(provider)) => provider,
-        Ok(None) => return None,
-        Err(err) => {
-            eprintln!("uvr-hle-d3d12x: PresentX failed reading surface provider: {err}");
-            return None;
-        }
-    };
+    let provider = inner.current_present_surface_provider()?;
     let (target, configured_extent) = match provider.create_present_target() {
         Ok(pair) => pair,
         Err(err) => {
@@ -141,7 +135,7 @@ pub(crate) fn create_eager_swapchain(
     Some(created)
 }
 
-struct PresentJob {
+pub(crate) struct PresentJob {
     gpu_dev: Arc<dyn GraphicsDevice>,
     swapchain: Option<Box<dyn Swapchain>>,
     swapchain_owner: Option<Weak<dyn SurfaceHandleOwner>>,
@@ -192,16 +186,68 @@ fn execute_present_job(
             eprintln!("uvr-hle-d3d12x: PresentX swapchain present_image failed: {err}");
         }
     }
-    if let Ok(mut tables) = inner.lock_tables()
-        && let Some(dev) = tables.devices.get_mut(&dev_handle)
-    {
-        dev.swapchain = job.swapchain;
-        dev.swapchain_owner = job.swapchain_owner;
-        dev.eager_fallback_extent = job.eager_fallback_extent;
-        if init_failed {
-            dev.swapchain_init_failed = true;
+    match inner.tables.restore_present_swapchain(
+        dev_handle,
+        job.swapchain,
+        job.swapchain_owner,
+        job.eager_fallback_extent,
+        init_failed,
+    ) {
+        Ok(displaced) => drop(displaced),
+        Err(err) => {
+            eprintln!("uvr-hle-d3d12x: PresentX failed restoring swapchain: {err}");
         }
     }
+}
+
+pub(crate) fn prepare_present_on_tables(
+    tables: &mut ObjectTables,
+    handle: u64,
+    present_res_handle: Option<u64>,
+) -> Result<PreparedPresent, D3D12XError> {
+    let Some((dev_handle, last_ticket)) = tables
+        .command_queues
+        .get(&handle)
+        .map(|q| (q.device_handle, q.last_ticket))
+    else {
+        return Err(D3D12XError::UnknownHandle { handle });
+    };
+    let image_info: Option<(ImageHandle, u32, u32)> = present_res_handle
+        .and_then(|res_h| tables.resources.get(&res_h))
+        .and_then(|res| {
+            res.gpu_image.map(|img| {
+                let w = u32::try_from(res.desc.width).unwrap_or(1).max(1);
+                let h = res.desc.height.max(1);
+                (img, w, h)
+            })
+        });
+    let Some(dev) = tables.devices.get_mut(&dev_handle) else {
+        return Err(D3D12XError::UnknownHandle { handle: dev_handle });
+    };
+    dev.present_count = dev.present_count.saturating_add(1);
+    let resolver = dev.pipeline_resolver.as_ref().map(Arc::clone);
+    let present_job = match (dev.gpu_device.as_ref().map(Arc::clone), image_info) {
+        (Some(gpu_dev), Some((img, res_w, res_h)))
+            if dev.swapchain.is_some() || !dev.swapchain_init_failed =>
+        {
+            Some(PresentJob {
+                gpu_dev,
+                swapchain: dev.swapchain.take(),
+                swapchain_owner: dev.swapchain_owner.clone(),
+                eager_fallback_extent: dev.eager_fallback_extent,
+                img,
+                res_w,
+                res_h,
+            })
+        }
+        _ => None,
+    };
+    Ok(PreparedPresent {
+        dev_handle,
+        last_ticket,
+        resolver,
+        present_job,
+    })
 }
 
 pub(crate) fn queue_present_x(inner: &D3D12XInner, handle: u64, args: &[u64]) -> ComCallOutcome {
@@ -211,57 +257,22 @@ pub(crate) fn queue_present_x(inner: &D3D12XInner, handle: u64, args: &[u64]) ->
     {
         return com_err(&err);
     }
-    let (dev_handle, last_ticket, resolver, present_job) = {
-        let mut tables = match inner.lock_tables() {
-            Ok(guard) => guard,
-            Err(err) => return com_err(&err),
-        };
-        let Some((dev_handle, last_ticket)) = tables
-            .command_queues
-            .get(&handle)
-            .map(|q| (q.device_handle, q.last_ticket))
-        else {
-            return com_err(&D3D12XError::UnknownHandle { handle });
-        };
-        let image_info: Option<(ImageHandle, u32, u32)> = present_res_handle
-            .and_then(|res_h| tables.resources.get(&res_h))
-            .and_then(|res| {
-                res.gpu_image.map(|img| {
-                    let w = u32::try_from(res.desc.width).unwrap_or(1).max(1);
-                    let h = res.desc.height.max(1);
-                    (img, w, h)
-                })
-            });
-        let Some(dev) = tables.devices.get_mut(&dev_handle) else {
-            return com_err(&D3D12XError::UnknownHandle { handle: dev_handle });
-        };
-        dev.present_count = dev.present_count.saturating_add(1);
-        let resolver = dev.pipeline_resolver.as_ref().map(Arc::clone);
-        let present_job = match (dev.gpu_device.as_ref().map(Arc::clone), image_info) {
-            (Some(gpu_dev), Some((img, res_w, res_h)))
-                if dev.swapchain.is_some() || !dev.swapchain_init_failed =>
-            {
-                Some(PresentJob {
-                    gpu_dev,
-                    swapchain: dev.swapchain.take(),
-                    swapchain_owner: dev.swapchain_owner.clone(),
-                    eager_fallback_extent: dev.eager_fallback_extent,
-                    img,
-                    res_w,
-                    res_h,
-                })
-            }
-            _ => None,
-        };
-        (dev_handle, last_ticket, resolver, present_job)
+    let prepared = match inner.tables.prepare_present(handle, present_res_handle) {
+        Ok(prepared) => prepared,
+        Err(err) => return com_err(&err),
     };
 
-    if let Some(job) = present_job {
-        execute_present_job(inner, dev_handle, last_ticket, job);
+    if let Some(job) = prepared.present_job {
+        execute_present_job(inner, prepared.dev_handle, prepared.last_ticket, job);
     }
 
-    if let Some(resolver) = resolver {
-        notify_graphics_frame_boundary(inner, dev_handle, resolver.as_ref(), last_ticket);
+    if let Some(resolver) = prepared.resolver {
+        notify_graphics_frame_boundary(
+            inner,
+            prepared.dev_handle,
+            resolver.as_ref(),
+            prepared.last_ticket,
+        );
     }
     inner.record_dx_metric(DxMetricKind::Present, 1);
     inner.record_dx_trace(

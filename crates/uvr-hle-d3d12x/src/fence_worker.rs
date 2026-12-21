@@ -1,15 +1,15 @@
 // SPDX-License-Identifier: MIT
 
-use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, Weak};
-use std::thread::{self, JoinHandle};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Weak};
 
+use uvr_actor::{Actor, ActorHandle, Flow, Intake, OnceInit, SendError, WaitError, spawn};
 use uvr_gfx_core::{GfxError, GraphicsDevice, SubmissionTicket};
 
 use crate::fence_com::apply_completed_gpu_signal;
 use crate::queue_write_value::{PendingValueWrite, apply_value_writes};
 use crate::state::D3D12XInner;
+use crate::state_services::FenceSyncFlags;
 
 enum GpuCompletionAction {
     SignalFence {
@@ -28,60 +28,50 @@ struct GpuCompletionJob {
     action: GpuCompletionAction,
 }
 
-struct FenceWorkerQueue {
-    jobs: VecDeque<GpuCompletionJob>,
-    shutdown: bool,
-}
-
 enum EnqueueOutcome {
     Enqueued(Option<u64>),
     Shutdown,
     Fallback(GpuCompletionJob),
 }
 
+struct FenceWorkerActor {
+    weak_inner: Weak<D3D12XInner>,
+    fence_sync: FenceSyncFlags,
+}
+
+impl Actor for FenceWorkerActor {
+    type Message = GpuCompletionJob;
+
+    fn handle(&mut self, job: Self::Message) -> Flow {
+        if self.fence_sync.is_shut_down() {
+            return Flow::Stop;
+        }
+        let completed = wait_for_gpu_tickets(job.gpu_dev.as_ref(), &job.tickets, &job.action);
+        if self.fence_sync.is_shut_down() {
+            return Flow::Stop;
+        }
+        let Some(inner) = self.weak_inner.upgrade() else {
+            return Flow::Stop;
+        };
+        apply_gpu_completion(&inner, job.action, completed);
+        Flow::Continue
+    }
+}
+
 pub(crate) struct GpuFenceCompletionWorker {
-    queue: Arc<(Mutex<FenceWorkerQueue>, Condvar)>,
-    worker: Mutex<Option<JoinHandle<()>>>,
+    actor: OnceInit<ActorHandle<GpuCompletionJob>>,
     next_write_seq: AtomicU64,
-    completed_write_seq: AtomicU64,
-    shut_down: AtomicBool,
+    fence_sync: FenceSyncFlags,
 }
 
 impl GpuFenceCompletionWorker {
     #[must_use]
-    pub(crate) fn new() -> Self {
+    pub(crate) fn new(fence_sync: FenceSyncFlags) -> Self {
         Self {
-            queue: Arc::new((
-                Mutex::new(FenceWorkerQueue {
-                    jobs: VecDeque::new(),
-                    shutdown: false,
-                }),
-                Condvar::new(),
-            )),
-            worker: Mutex::new(None),
+            actor: OnceInit::new(),
             next_write_seq: AtomicU64::new(0),
-            completed_write_seq: AtomicU64::new(0),
-            shut_down: AtomicBool::new(false),
+            fence_sync,
         }
-    }
-
-    #[must_use]
-    pub(crate) fn is_shut_down(&self) -> bool {
-        self.shut_down.load(Ordering::Acquire)
-    }
-
-    #[must_use]
-    pub(crate) fn completed_write_seq(&self) -> u64 {
-        self.completed_write_seq.load(Ordering::Acquire)
-    }
-
-    #[must_use]
-    pub(crate) fn has_pending_write_values(&self, required_seq: u64) -> bool {
-        self.completed_write_seq.load(Ordering::Acquire) < required_seq
-    }
-
-    pub(crate) fn mark_write_values_completed(&self, seq: u64) -> bool {
-        self.completed_write_seq.fetch_max(seq, Ordering::Release) < seq
     }
 
     pub(crate) fn enqueue_fence_signal(
@@ -132,35 +122,11 @@ impl GpuFenceCompletionWorker {
         }
     }
 
-    fn try_enqueue(&self, inner: &Arc<D3D12XInner>, mut job: GpuCompletionJob) -> EnqueueOutcome {
-        if self.is_shut_down() {
-            return EnqueueOutcome::Shutdown;
-        }
-        let Ok(mut worker) = self.worker.lock() else {
-            return EnqueueOutcome::Fallback(job);
-        };
-        let Ok(mut state) = self.queue.0.lock() else {
-            return EnqueueOutcome::Fallback(job);
-        };
-        if state.shutdown {
-            return EnqueueOutcome::Shutdown;
-        }
-        if worker.is_none() {
-            let weak_inner = Arc::downgrade(inner);
-            let queue = Arc::clone(&self.queue);
-            match thread::Builder::new()
-                .name(String::from("uvr-d3d12-fence"))
-                .spawn(move || fence_worker_loop(&weak_inner, &queue))
-            {
-                Ok(handle) => *worker = Some(handle),
-                Err(err) => {
-                    eprintln!(
-                        "uvr-hle-d3d12x: failed to spawn fence worker thread ({err}); waiting inline"
-                    );
-                    return EnqueueOutcome::Fallback(job);
-                }
-            }
-        }
+    fn enqueue_on_handle(
+        &self,
+        handle: &ActorHandle<GpuCompletionJob>,
+        mut job: GpuCompletionJob,
+    ) -> EnqueueOutcome {
         let write_seq = match job.action {
             GpuCompletionAction::WriteValues { ref mut seq, .. } => {
                 let assigned = self.next_write_seq.fetch_add(1, Ordering::AcqRel) + 1;
@@ -169,35 +135,59 @@ impl GpuFenceCompletionWorker {
             }
             GpuCompletionAction::SignalFence { .. } => None,
         };
-        state.jobs.push_back(job);
-        self.queue.1.notify_one();
-        EnqueueOutcome::Enqueued(write_seq)
-    }
-
-    pub(crate) fn begin_shutdown(&self) -> (bool, Option<JoinHandle<()>>) {
-        let handle = {
-            let Ok(mut worker) = self.worker.lock() else {
-                if let Ok(mut state) = self.queue.0.lock() {
-                    state.shutdown = true;
-                    self.queue.1.notify_all();
-                }
-                return (!self.shut_down.swap(true, Ordering::AcqRel), None);
-            };
-            if let Ok(mut state) = self.queue.0.lock() {
-                state.shutdown = true;
-                self.queue.1.notify_all();
+        match handle.tell(job) {
+            Ok(()) => EnqueueOutcome::Enqueued(write_seq),
+            Err(SendError::ActorStopped(_)) => EnqueueOutcome::Shutdown,
+            Err(SendError::Full(returned) | SendError::SelfCall(returned)) => {
+                EnqueueOutcome::Fallback(returned)
             }
-            worker.take()
-        };
-        (!self.shut_down.swap(true, Ordering::AcqRel), handle)
+        }
     }
 
-    pub(crate) fn finish_shutdown(handle: Option<JoinHandle<()>>) {
-        if let Some(handle) = handle
-            && handle.thread().id() != thread::current().id()
-            && let Err(err) = handle.join()
+    fn try_enqueue(&self, inner: &Arc<D3D12XInner>, job: GpuCompletionJob) -> EnqueueOutcome {
+        if self.fence_sync.is_shut_down() {
+            return EnqueueOutcome::Shutdown;
+        }
+        let handle = match self.actor.get_or_try_init(|| {
+            let actor = FenceWorkerActor {
+                weak_inner: Arc::downgrade(inner),
+                fence_sync: self.fence_sync.clone(),
+            };
+            spawn("uvr-d3d12-fence", Intake::unbounded(), actor)
+        }) {
+            Ok(handle) => handle,
+            Err(err) => {
+                eprintln!(
+                    "uvr-hle-d3d12x: failed to spawn fence worker actor ({err}); waiting inline"
+                );
+                return EnqueueOutcome::Fallback(job);
+            }
+        };
+        if self.fence_sync.is_shut_down() {
+            handle.stop();
+            if let Err(err) = handle.wait_stopped()
+                && !matches!(err, WaitError::SelfCall)
+            {
+                eprintln!("uvr-hle-d3d12x: fence worker actor shutdown wait failed: {err}");
+            }
+            return EnqueueOutcome::Shutdown;
+        }
+        self.enqueue_on_handle(handle, job)
+    }
+
+    pub(crate) fn shutdown(&self, on_first_shutdown: impl FnOnce()) {
+        let first_shutdown = self.fence_sync.mark_shut_down();
+        if let Some(handle) = self.actor.get() {
+            handle.stop();
+        }
+        if first_shutdown {
+            on_first_shutdown();
+        }
+        if let Some(handle) = self.actor.get()
+            && let Err(err) = handle.wait_stopped()
+            && !matches!(err, WaitError::SelfCall)
         {
-            eprintln!("uvr-hle-d3d12x: fence completion worker thread panicked: {err:?}");
+            eprintln!("uvr-hle-d3d12x: fence worker actor shutdown wait failed: {err}");
         }
     }
 }
@@ -265,45 +255,11 @@ fn apply_gpu_completion(inner: &Arc<D3D12XInner>, action: GpuCompletionAction, c
         }
         GpuCompletionAction::WriteValues { seq, writes } => {
             if completed {
-                apply_value_writes(&writes);
+                apply_value_writes(inner, &writes);
             }
             if inner.mark_write_values_completed(seq) {
-                inner.sync_and_notify_fences();
+                inner.notify_fences();
             }
         }
-    }
-}
-
-fn fence_worker_loop(
-    weak_inner: &Weak<D3D12XInner>,
-    queue: &Arc<(Mutex<FenceWorkerQueue>, Condvar)>,
-) {
-    loop {
-        let job = {
-            let Ok(mut state) = queue.0.lock() else {
-                return;
-            };
-            loop {
-                if state.shutdown {
-                    return;
-                }
-                if let Some(job) = state.jobs.pop_front() {
-                    break job;
-                }
-                let Ok(next) = queue.1.wait(state) else {
-                    return;
-                };
-                state = next;
-            }
-        };
-
-        let completed = wait_for_gpu_tickets(job.gpu_dev.as_ref(), &job.tickets, &job.action);
-        if queue.0.lock().is_ok_and(|state| state.shutdown) {
-            return;
-        }
-        let Some(inner) = weak_inner.upgrade() else {
-            return;
-        };
-        apply_gpu_completion(&inner, job.action, completed);
     }
 }

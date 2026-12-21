@@ -1,38 +1,35 @@
 // SPDX-License-Identifier: MIT
 
 use std::num::NonZeroU64;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
-use uvr_bridge_abi::ComInterfaceId;
+use uvr_bridge_abi::{ComInterfaceId, clear_com_vtables};
 use uvr_gfx_core::{
-    BufferHandle, ContentDigest, DescriptorResourceRef, DrawVariantKey, FrameOptimizationReport,
-    FramePaceSample, GLOBAL_VA_TABLE_BINDING, GLOBAL_VA_TABLE_DESCRIPTOR_SET, GfxError,
-    GraphicsBackendConsumer, GraphicsDevice, ImageUsageFlags, InlineSamplerBinding,
-    PipelineCacheStats, PipelineHandle, PipelineKind, PipelineResolver, PipelineResolverConfig,
-    PipelineResolverFactory, PipelineResolverFactoryConsumer, PipelineStageMask,
-    PipelineStateDescriptor, PipelineTier, RecordedGpuOp, ResolvedPipeline, RootArgumentKind,
-    RootArgumentLayout, ShaderStage, StageBytecodeRef,
+    BufferHandle, DescriptorResourceRef, DrawVariantKey, FrameOptimizationReport, FramePaceSample,
+    GLOBAL_VA_TABLE_BINDING, GLOBAL_VA_TABLE_DESCRIPTOR_SET, GfxError, GraphicsBackendConsumer,
+    GraphicsDevice, InlineSamplerBinding, PipelineCacheStats, PipelineHandle, PipelineResolver,
+    PipelineResolverConfig, PipelineResolverFactory, PipelineResolverFactoryConsumer,
+    PipelineStateDescriptor, PipelineTier, RecordedGpuOp, ResolvedPipeline, StageBytecodeRef,
 };
+use uvr_runtime_core::{ComDispatcher, ComInvokeContext, ComInvokeOutcome, CreatedComObject};
 
 use crate::D3D12XModule;
 use crate::abi::{
-    D3D12_COMMAND_LIST_TYPE_COMPUTE, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_DIMENSION_BUFFER,
-    D3D12CommandQueueDesc, D3D12HeapProperties, D3D12ResourceDesc, DxgiSampleDesc,
+    D3D12_COMMAND_LIST_TYPE_COMPUTE, D3D12_RESOURCE_DIMENSION_BUFFER, D3D12CommandQueueDesc,
+    D3D12ResourceDesc, DxgiSampleDesc,
 };
 use crate::guids::IID_ID3D12DEVICE;
-use crate::pso_abi_types::ParsedPipelineDesc;
-use crate::pso_resolve::{SubmittedPipelineJob, resolve_submitted_pipelines};
-use crate::queue_submit::queue_execute_command_lists;
-use crate::state::{
-    BundleRootConstantOverlay, CommandListState, CommandQueueState, ObjectMeta, RecordedCmdOp,
-    RecordedDispatchState, ResourceBackingFlags, ResourceState, insert_unique,
+use crate::pso_abi::D3D12ComputePipelineStateDescRaw;
+use crate::rootsig::{
+    RootParameterKind, RootParameterModel, RootSignatureModel, RootSignatureVersion,
 };
-use crate::tests::mock_gfx::{BdaSupport, MockGpuState, MockGraphicsBackend};
-use crate::tests::{create_device_with_iid, make_proxy, ptr_u64};
-use crate::va_map::GpuVaEntry;
+use crate::tests::mock_gfx::{BdaSupport, MockGpuHandle, MockGraphicsBackend};
+use crate::tests::pso_tests::{bytecode_ref, make_dummy_dxbc};
+use crate::tests::render_present_tests::ok_slot;
+use crate::tests::{create_com_obj, create_device_with_iid, make_proxy, ptr_u64};
 
 struct DualVaTableResolver {
-    va_table_digest: ContentDigest,
+    va_shader: Vec<u8>,
 }
 
 impl PipelineResolver for DualVaTableResolver {
@@ -53,10 +50,10 @@ impl PipelineResolver for DualVaTableResolver {
 
     fn resolve_compute(
         &self,
-        desc: &PipelineStateDescriptor,
-        _: StageBytecodeRef<'_>,
+        _: &PipelineStateDescriptor,
+        stage: StageBytecodeRef<'_>,
     ) -> Result<ResolvedPipeline, GfxError> {
-        let id = if desc.pipeline_digest == self.va_table_digest {
+        let id = if stage.bytes == self.va_shader.as_slice() {
             NonZeroU64::MIN
         } else {
             NonZeroU64::MIN.saturating_add(1)
@@ -115,7 +112,7 @@ impl PipelineResolver for DualVaTableResolver {
 }
 
 struct DualVaTableResolverFactory {
-    va_table_digest: ContentDigest,
+    va_shader: Vec<u8>,
 }
 
 impl PipelineResolverFactory for DualVaTableResolverFactory {
@@ -125,244 +122,239 @@ impl PipelineResolverFactory for DualVaTableResolverFactory {
         _: &PipelineResolverConfig,
     ) -> Result<Arc<dyn PipelineResolver>, GfxError> {
         Ok(Arc::new(DualVaTableResolver {
-            va_table_digest: self.va_table_digest,
+            va_shader: self.va_shader.clone(),
         }))
     }
 }
 
 pub(super) struct DispatchFixture {
     pub(super) module: D3D12XModule,
-    pub(super) gpu_state: Arc<Mutex<MockGpuState>>,
-    pub(super) dev_handle: u64,
-    pub(super) queue_handle: u64,
-    pub(super) va_digest: ContentDigest,
-    pub(super) plain_digest: ContentDigest,
+    pub(super) gpu_state: MockGpuHandle,
+    pub(super) dev: CreatedComObject,
+    pub(super) queue: CreatedComObject,
+    pub(super) alloc: CreatedComObject,
+    pub(super) rs: CreatedComObject,
+    pub(super) va_pso: CreatedComObject,
+    pub(super) plain_pso: CreatedComObject,
+}
+
+impl DispatchFixture {
+    pub(super) fn release_all(&self) {
+        for obj in [
+            self.plain_pso,
+            self.va_pso,
+            self.rs,
+            self.alloc,
+            self.queue,
+            self.dev,
+        ] {
+            self.module.release_com(obj.iface_id, obj.handle);
+        }
+    }
+}
+
+fn create_const_root_sig(module: &D3D12XModule, dev: CreatedComObject) -> CreatedComObject {
+    let model = RootSignatureModel {
+        version: RootSignatureVersion::V1_1,
+        parameters: vec![RootParameterModel {
+            shader_visibility: 0,
+            kind: RootParameterKind::Constants {
+                shader_register: 0,
+                register_space: 0,
+                num_32bit_values: 4,
+            },
+        }],
+        static_samplers: Vec::new(),
+        flags: 0,
+    };
+    let Ok(blob) = model.serialize_dxbc() else {
+        panic!("root signature serialize failed");
+    };
+    let mut out = 0u64;
+    create_com_obj(
+        module,
+        dev,
+        16,
+        &[
+            0,
+            ptr_u64(blob.as_ptr()),
+            u64::try_from(blob.len()).unwrap_or(0),
+            0,
+            ptr_u64(&raw mut out),
+        ],
+    )
 }
 
 pub(super) fn setup_dispatch_fixture(disable_bda: bool) -> DispatchFixture {
-    let gpu_state = Arc::new(Mutex::new(MockGpuState {
-        bda_support: if disable_bda {
-            BdaSupport::Disabled
-        } else {
-            BdaSupport::Enabled
-        },
-        ..MockGpuState::new()
-    }));
-    let va_digest = ContentDigest::from_bytes([0xAA; 32]);
-    let plain_digest = ContentDigest::from_bytes([0xBB; 32]);
+    clear_com_vtables();
+    let gpu_state = MockGpuHandle::new();
+    if disable_bda {
+        gpu_state.set_bda_support(BdaSupport::Disabled);
+    }
+    let va_shader = make_dummy_dxbc(&[(b"SHEX", b"global_va_table_cs")]);
+    let plain_shader = make_dummy_dxbc(&[(b"SHEX", b"plain_compute_cs")]);
 
     let module = D3D12XModule::new();
     module.attach_graphics_backend(Arc::new(MockGraphicsBackend {
-        state: Arc::clone(&gpu_state),
+        state: gpu_state.clone(),
     }));
     module.attach_pipeline_resolver_factory(Arc::new(DualVaTableResolverFactory {
-        va_table_digest: va_digest,
+        va_shader: va_shader.clone(),
     }));
 
     let dev = create_device_with_iid(&module, IID_ID3D12DEVICE);
-    let (queue_handle, resolver) = {
-        let Ok(mut tables) = module.inner.lock_tables() else {
-            panic!("tables lock poisoned");
-        };
-        let Ok(qh) = tables.alloc_handle() else {
-            panic!("queue handle alloc failed");
-        };
-        assert!(
-            insert_unique(
-                &mut tables.command_queues,
-                qh,
-                CommandQueueState {
-                    meta: ObjectMeta::default(),
-                    device_handle: dev.handle,
-                    desc: D3D12CommandQueueDesc {
-                        queue_type: D3D12_COMMAND_LIST_TYPE_COMPUTE,
-                        priority: 0,
-                        flags: 0,
-                        node_mask: 0,
-                    },
-                    last_ticket: None,
-                    pending_waits: Vec::new(),
-                    pending_fence_waits: Vec::new(),
-                    last_write_seq: 0,
-                },
-            )
-            .is_ok()
-        );
-        let Some(res) = tables.pipeline_resolver_for(dev.handle) else {
-            panic!("pipeline resolver must be attached");
-        };
-        (qh, res)
+    let rs = create_const_root_sig(&module, dev);
+    let rs_proxy = make_proxy(ComInterfaceId::D3D12RootSignature, rs.handle);
+    let mut out = 0u64;
+    let va_desc = D3D12ComputePipelineStateDescRaw {
+        root_signature_ptr: ptr_u64(&raw const rs_proxy),
+        cs: bytecode_ref(&va_shader),
+        ..D3D12ComputePipelineStateDescRaw::default()
     };
-    let make_job = |digest: ContentDigest| {
-        let defaults = ParsedPipelineDesc::default_d3d12(PipelineKind::Compute);
-        SubmittedPipelineJob {
-            descriptor: Arc::new(PipelineStateDescriptor {
-                pipeline_digest: digest,
-                kind: PipelineKind::Compute,
-                stages: PipelineStageMask::COMPUTE,
-                stage_digests: vec![(ShaderStage::Compute, digest)],
-                root_signature_digest: None,
-                root_argument_layout: None,
-                color_formats: defaults.color_formats,
-                depth_format: defaults.depth_format,
-                sample_count: defaults.sample_count,
-                sample_quality: defaults.sample_quality,
-                topology_class: defaults.topology_class,
-                strip_cut: defaults.strip_cut,
-                blend: defaults.blend,
-                rasterizer: defaults.rasterizer,
-                depth_stencil: defaults.depth_stencil,
-                input_elements: defaults.input_elements,
-                stream_output: defaults.stream_output,
-                view_instancing: defaults.view_instancing,
-                sample_mask: defaults.sample_mask,
-                flags: defaults.flags,
-            }),
-            variant: DrawVariantKey::default(),
-            stages: vec![(ShaderStage::Compute, digest, Arc::from([0u8; 4]))],
-            already_resolved: false,
-        }
+    let va_pso = create_com_obj(
+        &module,
+        dev,
+        11,
+        &[ptr_u64(&raw const va_desc), 0, ptr_u64(&raw mut out)],
+    );
+    let plain_desc = D3D12ComputePipelineStateDescRaw {
+        root_signature_ptr: ptr_u64(&raw const rs_proxy),
+        cs: bytecode_ref(&plain_shader),
+        ..D3D12ComputePipelineStateDescRaw::default()
     };
-    let jobs = vec![make_job(va_digest), make_job(plain_digest)];
-    resolve_submitted_pipelines(&module.inner, dev.handle, resolver.as_ref(), &jobs);
+    let plain_pso = create_com_obj(
+        &module,
+        dev,
+        11,
+        &[ptr_u64(&raw const plain_desc), 0, ptr_u64(&raw mut out)],
+    );
+    let q_desc = D3D12CommandQueueDesc {
+        queue_type: D3D12_COMMAND_LIST_TYPE_COMPUTE,
+        priority: 0,
+        flags: 0,
+        node_mask: 0,
+    };
+    let queue = create_com_obj(
+        &module,
+        dev,
+        8,
+        &[ptr_u64(&raw const q_desc), 0, ptr_u64(&raw mut out)],
+    );
+    let alloc = create_com_obj(
+        &module,
+        dev,
+        9,
+        &[
+            u64::from(D3D12_COMMAND_LIST_TYPE_COMPUTE),
+            0,
+            ptr_u64(&raw mut out),
+        ],
+    );
 
     DispatchFixture {
         module,
         gpu_state,
-        dev_handle: dev.handle,
-        queue_handle,
-        va_digest,
-        plain_digest,
+        dev,
+        queue,
+        alloc,
+        rs,
+        va_pso,
+        plain_pso,
     }
-}
-
-pub(super) fn make_dispatch_op(digest: ContentDigest, root_constants: Vec<u32>) -> RecordedCmdOp {
-    let Ok(rc_len) = u32::try_from(root_constants.len()) else {
-        panic!("root constant count overflow");
-    };
-    RecordedCmdOp::Dispatch(Box::new(RecordedDispatchState {
-        pipeline_digest: digest,
-        variant: DrawVariantKey::default(),
-        pso_root_layout: Some(RootArgumentLayout::new(vec![
-            RootArgumentKind::RootConstants {
-                num_32bit_values: rc_len,
-            },
-        ])),
-        root_constants,
-        root_constant_overlay: BundleRootConstantOverlay::default(),
-        root_views: Vec::new(),
-        root_tables: Vec::new(),
-        root_signature: None,
-        bound_sampler_heap: None,
-        group_x: 1,
-        group_y: 1,
-        group_z: 1,
-        use_thread_dimensions: false,
-    }))
 }
 
 pub(super) fn register_uma_buffer(
     module: &D3D12XModule,
-    dev_handle: u64,
+    dev: CreatedComObject,
     guest_va: u64,
     byte_size: u64,
-) -> u64 {
-    let Ok(mut tables) = module.inner.lock_tables() else {
-        panic!("tables lock poisoned");
+) -> CreatedComObject {
+    let desc = D3D12ResourceDesc {
+        dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        width: byte_size,
+        height: 1,
+        depth_or_array_size: 1,
+        mip_levels: 1,
+        sample_desc: DxgiSampleDesc {
+            count: 1,
+            quality: 0,
+        },
+        layout: 1,
+        ..D3D12ResourceDesc::default()
     };
-    let gpu_device = tables.gpu_device_for(dev_handle);
-    let Ok(res_handle) = tables.alloc_handle() else {
-        panic!("resource handle alloc failed");
-    };
-    assert!(
-        insert_unique(
-            &mut tables.resources,
-            res_handle,
-            ResourceState {
-                meta: ObjectMeta::default(),
-                device_handle: dev_handle,
-                desc: D3D12ResourceDesc {
-                    dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
-                    pad0: 0,
-                    alignment: 0,
-                    width: byte_size,
-                    height: 1,
-                    depth_or_array_size: 1,
-                    mip_levels: 1,
-                    format: 0,
-                    sample_desc: DxgiSampleDesc {
-                        count: 1,
-                        quality: 0,
-                    },
-                    layout: 1,
-                    flags: 0,
-                    pad1: 0,
-                },
-                heap_props: D3D12HeapProperties {
-                    heap_type: D3D12_HEAP_TYPE_DEFAULT,
-                    cpu_page_property: 0,
-                    memory_pool_preference: 0,
-                    creation_node_mask: 1,
-                    visible_node_mask: 1,
-                },
-                heap_flags: 0,
-                byte_size,
-                gpu_va: guest_va,
-                is_placed: false,
-                is_uma_backed: true,
-                gpu_device,
-                gpu_buffer: None,
-                gpu_image: None,
-                gpu_image_usage: ImageUsageFlags::empty(),
-                backing_flags: ResourceBackingFlags::default(),
-                cpu_backing: None,
-                map_count: 0,
-                host_alloc: None,
-            },
-        )
-        .is_ok()
-    );
-    if let Some(dev) = tables.devices.get_mut(&dev_handle) {
-        assert!(
-            dev.va_map
-                .insert(GpuVaEntry {
-                    resource_handle: res_handle,
-                    buffer: None,
-                    base_va: guest_va,
-                    size: byte_size,
-                })
-                .is_ok()
-        );
-    }
-    res_handle
+    let mut out = 0u64;
+    create_com_obj(
+        module,
+        dev,
+        133,
+        &[
+            guest_va,
+            ptr_u64(&raw const desc),
+            0,
+            0,
+            0,
+            ptr_u64(&raw mut out),
+        ],
+    )
 }
 
-pub(super) fn execute_recorded_ops(f: &DispatchFixture, ops: Vec<RecordedCmdOp>) -> u64 {
-    let cmd_handle = {
-        let Ok(mut tables) = f.module.inner.lock_tables() else {
-            panic!("tables lock poisoned");
-        };
-        let Ok(ch) = tables.alloc_handle() else {
-            panic!("cmd handle alloc failed");
-        };
-        let mut cmd =
-            CommandListState::new(f.dev_handle, D3D12_COMMAND_LIST_TYPE_COMPUTE, 0, None, true);
-        cmd.recorded_ops = ops;
-        assert!(insert_unique(&mut tables.command_lists, ch, cmd).is_ok());
-        ch
-    };
-    let proxy = make_proxy(ComInterfaceId::D3D12GraphicsCommandList, cmd_handle);
-    let list_ptrs = [ptr_u64(&raw const proxy)];
-    let outcome = queue_execute_command_lists(
-        &f.module.inner,
-        f.queue_handle,
-        &[1, ptr_u64(list_ptrs.as_ptr())],
-        true,
+pub(super) fn execute_dispatch(
+    f: &DispatchFixture,
+    use_va_pso: bool,
+    root_constants: &[u32],
+) -> u64 {
+    let alloc_p = make_proxy(ComInterfaceId::D3D12CommandAllocator, f.alloc.handle);
+    let pso = if use_va_pso { f.va_pso } else { f.plain_pso };
+    let pso_p = make_proxy(ComInterfaceId::D3D12PipelineState, pso.handle);
+    let mut out = 0u64;
+    let cmd = create_com_obj(
+        &f.module,
+        f.dev,
+        12,
+        &[
+            0,
+            u64::from(D3D12_COMMAND_LIST_TYPE_COMPUTE),
+            ptr_u64(&raw const alloc_p),
+            ptr_u64(&raw const pso_p),
+            0,
+            ptr_u64(&raw mut out),
+        ],
     );
-    if let Ok(mut tables) = f.module.inner.lock_tables() {
-        drop(tables.command_lists.remove(&cmd_handle));
+    let rs_p = make_proxy(ComInterfaceId::D3D12RootSignature, f.rs.handle);
+    ok_slot(&f.module, cmd, 33, &[ptr_u64(&raw const rs_p)]);
+    if !root_constants.is_empty() {
+        ok_slot(
+            &f.module,
+            cmd,
+            39,
+            &[
+                0,
+                u64::try_from(root_constants.len()).unwrap_or(0),
+                ptr_u64(root_constants.as_ptr()),
+                0,
+            ],
+        );
     }
-    outcome.return_value
+    ok_slot(&f.module, cmd, 14, &[1, 1, 1]);
+    ok_slot(&f.module, cmd, 9, &[]);
+
+    let cmd_p = make_proxy(ComInterfaceId::D3D12GraphicsCommandList, cmd.handle);
+    let list_ptrs = [ptr_u64(&raw const cmd_p)];
+    let ctx = ComInvokeContext {
+        has_host_allocator: true,
+        ..ComInvokeContext::default()
+    };
+    let ComInvokeOutcome::Completed(done) = f.module.invoke_com_with_context(
+        f.queue.iface_id,
+        f.queue.handle,
+        10,
+        &[1, ptr_u64(list_ptrs.as_ptr())],
+        ctx,
+    ) else {
+        panic!("unexpected host callback on ExecuteCommandLists");
+    };
+    f.module.release_com(cmd.iface_id, cmd.handle);
+    done.return_value
 }
 
 pub(super) fn split_u64_dwords(va: u64) -> [u32; 2] {

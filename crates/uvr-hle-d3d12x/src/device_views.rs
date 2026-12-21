@@ -19,25 +19,19 @@ use crate::abi::{
 use crate::error::{D3D12XError, HRESULT_E_INVALIDARG, HRESULT_S_OK};
 use crate::object_com::{com_err, com_ok, write_sret};
 use crate::resource_alloc::compute_resource_allocation_info_with_layout;
-use crate::state::D3D12XInner;
+use crate::state::ObjectTables;
 
 pub fn handle_get_descriptor_increment_size(args: &[u64]) -> ComCallOutcome {
     let heap_type = arg_u32_at(args, 0).unwrap_or(0);
     com_ok(u64::from(descriptor_increment_size(heap_type)))
 }
 
-pub fn handle_get_adapter_luid(inner: &D3D12XInner, handle: u64, args: &[u64]) -> ComCallOutcome {
+pub fn handle_get_adapter_luid(tables: &ObjectTables, handle: u64, args: &[u64]) -> ComCallOutcome {
     let ret_ptr = args.first().copied().unwrap_or(0);
-    let luid = match inner.lock_tables() {
-        Ok(tables) => tables
-            .devices
-            .get(&handle)
-            .map_or_else(D3D12Luid::default, |dev| dev.luid),
-        Err(err) => {
-            eprintln!("uvr-hle-d3d12x: GetAdapterLuid error: {err}");
-            D3D12Luid::default()
-        }
-    };
+    let luid = tables
+        .devices
+        .get(&handle)
+        .map_or_else(D3D12Luid::default, |dev| dev.luid);
     // SAFETY: Caller passed hidden return pointer `ret_ptr` for `LUID` via MSVC x64 `sret` ABI.
     unsafe { write_sret(ret_ptr, luid) }
 }
@@ -149,7 +143,7 @@ pub fn handle_get_resource_allocation_info(
 }
 
 pub fn handle_check_feature_support(
-    inner: &D3D12XInner,
+    tables: &ObjectTables,
     handle: u64,
     args: &[u64],
 ) -> ComCallOutcome {
@@ -160,10 +154,7 @@ pub fn handle_check_feature_support(
         return com_ok(HRESULT_E_INVALIDARG);
     }
 
-    let gpu_device = match inner.lock_tables() {
-        Ok(tables) => tables.gpu_device_for(handle),
-        Err(err) => return com_err(&err),
-    };
+    let gpu_device = tables.gpu_device_for(handle);
 
     match feature {
         2 if data_size >= 24 => {
@@ -402,24 +393,17 @@ pub fn handle_get_copyable_footprints(args: &[u64]) -> ComCallOutcome {
 }
 
 pub fn handle_wait_frame_event_x(
-    inner: &D3D12XInner,
+    tables: &mut ObjectTables,
     device_handle: u64,
     args: &[u64],
 ) -> ComCallOutcome {
-    let token = {
-        let mut tables = match inner.lock_tables() {
-            Ok(guard) => guard,
-            Err(err) => return com_err(&err),
-        };
-        let Some(dev) = tables.devices.get_mut(&device_handle) else {
-            return com_err(&D3D12XError::UnknownHandle {
-                handle: device_handle,
-            });
-        };
-        let current = dev.next_frame_token;
-        dev.next_frame_token = current.wrapping_add(1).max(1);
-        current
+    let Some(dev) = tables.devices.get_mut(&device_handle) else {
+        return com_err(&D3D12XError::UnknownHandle {
+            handle: device_handle,
+        });
     };
+    let token = dev.next_frame_token;
+    dev.next_frame_token = token.wrapping_add(1).max(1);
     let out_ptr = args.get(4).copied().unwrap_or(0);
     if out_ptr != 0 {
         // SAFETY: Caller passed non-null `pFrameToken` pointing to a 64-bit frame pipeline token out-slot.

@@ -18,9 +18,9 @@ use crate::abi::{
     D3D12CommandQueueDesc, D3D12HeapDesc, D3D12HeapProperties, D3D12Luid, D3D12ResourceDesc,
     effective_mip_levels,
 };
-use crate::buffer_stride_table::BufferStrideTableState;
+use crate::buffer_stride_table::{BufferStrideTableState, destroy_buffer_stride_table_buffer};
 use crate::error::D3D12XError;
-use crate::global_va_table::GlobalVaTableState;
+use crate::global_va_table::{GlobalVaTableState, destroy_global_va_table_buffers};
 use crate::guids::Guid;
 use crate::pso_record::ShaderBytecodeStore;
 pub(crate) use crate::state_aux::UmaStagingSlotState;
@@ -38,6 +38,7 @@ pub use crate::state_ops::{
     RecordedDispatchState, RecordedDrawState, RecordedIndirectState, RecordedIndirectTarget,
     RecordedTouch, RootBindingView, RootViewSource, RtvDescriptor, apply_root_constant_overlay,
 };
+use crate::uma_staging_pool::destroy_uma_staging_buffer;
 use crate::va_map::GpuVaMap;
 
 const INITIAL_CPU_DESCRIPTOR_PTR: u64 = 0x0000_0200_0000_0000;
@@ -194,21 +195,11 @@ impl DeviceState {
         let stride_table_bufs = self.buffer_stride_table.take_all_buffers();
         if let Some(gpu_dev) = self.gpu_device.as_ref() {
             for slot in slots {
-                if let Err(err) = gpu_dev.destroy_buffer(slot.buffer) {
-                    eprintln!("uvr-hle-d3d12x: failed destroying UMA staging buffer: {err}");
-                }
+                destroy_uma_staging_buffer(gpu_dev.as_ref(), slot.buffer);
             }
-            for buf in va_table_bufs {
-                if let Err(err) = gpu_dev.destroy_buffer(buf) {
-                    eprintln!("uvr-hle-d3d12x: failed destroying global VA table buffer: {err}");
-                }
-            }
+            destroy_global_va_table_buffers(gpu_dev.as_ref(), &va_table_bufs);
             for buf in stride_table_bufs {
-                if let Err(err) = gpu_dev.destroy_buffer(buf) {
-                    eprintln!(
-                        "uvr-hle-d3d12x: failed destroying buffer stride table buffer: {err}"
-                    );
-                }
+                destroy_buffer_stride_table_buffer(gpu_dev.as_ref(), buf);
             }
         }
     }
@@ -326,17 +317,26 @@ pub struct CommandListState {
     pub upload_arena: Option<CommandListUploadArena>,
 }
 
-pub fn insert_unique<V>(map: &mut HashMap<u64, V>, key: u64, value: V) -> Result<(), D3D12XError> {
+pub fn try_insert_unique<V>(
+    map: &mut HashMap<u64, V>,
+    key: u64,
+    value: V,
+) -> Result<(), (D3D12XError, V)> {
     match map.entry(key) {
         Entry::Vacant(slot) => {
-            if *slot.insert_entry(value).key() == key {
+            let inserted = slot.insert_entry(value);
+            if *inserted.key() == key {
                 Ok(())
             } else {
-                Err(D3D12XError::HandleSpaceExhausted)
+                Err((D3D12XError::HandleSpaceExhausted, inserted.remove()))
             }
         }
-        Entry::Occupied(_) => Err(D3D12XError::HandleSpaceExhausted),
+        Entry::Occupied(_) => Err((D3D12XError::HandleSpaceExhausted, value)),
     }
+}
+
+pub fn insert_unique<V>(map: &mut HashMap<u64, V>, key: u64, value: V) -> Result<(), D3D12XError> {
+    try_insert_unique(map, key, value).map_err(|(err, _)| err)
 }
 
 pub struct ObjectTables {

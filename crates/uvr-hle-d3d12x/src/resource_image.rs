@@ -17,7 +17,8 @@ use crate::abi::{
     D3D12HeapProperties, D3D12ResourceDesc, effective_mip_levels,
 };
 use crate::pso_enums::decode_dxgi_format;
-use crate::state::{D3D12XInner, DeviceState, ObjectTables, ResourceBackingFlags};
+use crate::state::{DeviceState, ObjectTables, ResourceBackingFlags};
+use crate::state_services::D3D12XServices;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ImageCommitOutcome {
@@ -386,7 +387,7 @@ pub(crate) fn create_backing_gpu_buffer(
 }
 
 pub(crate) fn create_backing_gpu_image(
-    inner: &D3D12XInner,
+    services: &D3D12XServices,
     gpu_device: Option<&Arc<dyn GraphicsDevice>>,
     desc: &D3D12ResourceDesc,
     hints: ImageUsageHints,
@@ -400,7 +401,7 @@ pub(crate) fn create_backing_gpu_image(
     match dev.create_image(&img_desc) {
         Ok(handle) => BackingCreateOutcome::Created((handle, img_desc.usage)),
         Err(err) => {
-            if inner.should_log_image_format_failure(desc.format) {
+            if services.should_log_image_format_failure(desc.format) {
                 eprintln!(
                     "uvr-hle-d3d12x: GPU image creation skipped for dxgi_format={} ({err})",
                     desc.format

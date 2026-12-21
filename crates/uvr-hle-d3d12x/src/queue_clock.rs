@@ -1,13 +1,24 @@
 // SPDX-License-Identifier: MIT
 
-use std::sync::OnceLock;
 use std::time::Instant;
 
-static QUEUE_CLOCK_EPOCH: OnceLock<Instant> = OnceLock::new();
+#[derive(Clone, Copy)]
+pub(crate) struct QueueClock {
+    epoch: Instant,
+}
 
-pub(crate) fn queue_clock_ticks_ns() -> u64 {
-    let epoch = QUEUE_CLOCK_EPOCH.get_or_init(Instant::now);
-    u64::try_from(epoch.elapsed().as_nanos())
-        .unwrap_or(u64::MAX)
-        .max(1)
+impl QueueClock {
+    #[must_use]
+    pub(crate) fn new() -> Self {
+        Self {
+            epoch: Instant::now(),
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn ticks_ns(self) -> u64 {
+        u64::try_from(self.epoch.elapsed().as_nanos())
+            .unwrap_or(u64::MAX)
+            .max(1)
+    }
 }

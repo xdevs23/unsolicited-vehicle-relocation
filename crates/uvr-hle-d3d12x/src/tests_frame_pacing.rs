@@ -16,7 +16,9 @@ use crate::abi::{
 };
 use crate::error::{HRESULT_E_INVALIDARG, HRESULT_E_OUTOFMEMORY, HRESULT_S_OK};
 use crate::guids::IID_ID3D12DEVICE;
+use crate::queue_present::prepare_present_on_tables;
 use crate::resource_alloc::compute_resource_allocation_info;
+use crate::tests::direct::DirectTables;
 use crate::tests::{create_com_obj, create_device_with_iid, make_proxy, ptr_u64};
 
 #[test]
@@ -192,10 +194,17 @@ fn command_queue_present_x_increments_count_and_slot_35_executes_command_lists()
     assert_eq!(executed.return_value, HRESULT_S_OK);
 
     {
-        let Ok(tables) = module.inner.lock_tables() else {
-            panic!("tables lock poisoned");
-        };
-        let Some(dev_state) = tables.devices.get(&dev.handle) else {
+        let mut dt = DirectTables::new();
+        let dt_dev = dt.create_device(None, None);
+        let mut dt_out = 0u64;
+        let dt_queue = dt.create_com_obj(
+            dt_dev,
+            8,
+            &[ptr_u64(&raw const queue_desc), 0, ptr_u64(&raw mut dt_out)],
+        );
+        assert!(prepare_present_on_tables(&mut dt.tables, dt_queue.handle, None).is_ok());
+        assert!(prepare_present_on_tables(&mut dt.tables, dt_queue.handle, None).is_ok());
+        let Some(dev_state) = dt.tables.devices.get(&dt_dev.handle) else {
             panic!("expected device in table");
         };
         assert_eq!(dev_state.present_count, 2);

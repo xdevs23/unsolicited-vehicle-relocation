@@ -11,12 +11,12 @@ mod table_binding_tests;
 #[path = "tests_descriptor_vsharp.rs"]
 mod vsharp_descriptor_tests;
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use uvr_bridge_abi::{ComInterfaceId, clear_com_vtables};
 use uvr_gfx_core::{
     BindDescriptorsOp, BufferHandle, DescriptorBindingWrite, DescriptorResourceRef,
-    GraphicsBackendConsumer, ImageHandle, PipelineResolverFactoryConsumer,
+    GraphicsBackendConsumer, ImageHandle, ImageUsageFlags, PipelineResolverFactoryConsumer,
     PresentSurfaceProviderConsumer, RecordedGpuOp,
 };
 use uvr_runtime_core::{ComDispatcher, CreatedComObject};
@@ -27,25 +27,21 @@ use crate::abi::{
     D3D12_DESCRIPTOR_HEAP_TYPE_RTV, D3D12_HEAP_TYPE_DEFAULT, D3D12_HEAP_TYPE_UPLOAD,
     D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
     D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12CommandQueueDesc, D3D12ConstantBufferViewDesc,
-    D3D12DescriptorHeapDesc, D3D12ResourceDesc, DxgiSampleDesc, descriptor_increment_size,
+    D3D12ResourceDesc, DxgiSampleDesc, descriptor_increment_size,
 };
 use crate::guids::IID_ID3D12DEVICE;
 use crate::pso_abi::{D3D12ComputePipelineStateDescRaw, D3D12GraphicsPipelineStateDescRaw};
 use crate::state::CbvSrvUavDescriptor;
-use crate::tests::mock_gfx::{MockGpuState, MockGraphicsBackend, MockPresentSurfaceProvider};
+use crate::tests::direct::DirectTables;
+use crate::tests::mock_gfx::{MockGpuHandle, MockGraphicsBackend, MockPresentSurfaceProvider};
 use crate::tests::pso_tests::{bytecode_ref, make_dummy_dxbc};
 use crate::tests::render_present_tests::{committed_resource, ok_slot, tex2d_desc};
 use crate::tests::uma_device_tests::StaticPipelineResolverFactory;
 use crate::tests::{create_com_obj, create_device_with_iid, make_proxy, ptr_u64};
+use crate::tests_root_uma_and_upgrade::create_heap as heap;
 
-fn buf(
-    m: &D3D12XModule,
-    dev: CreatedComObject,
-    heap: u32,
-    size: u64,
-    flags: u32,
-) -> CreatedComObject {
-    let desc = D3D12ResourceDesc {
+fn buf_desc(size: u64, flags: u32) -> D3D12ResourceDesc {
+    D3D12ResourceDesc {
         dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
         width: size,
         height: 1,
@@ -58,8 +54,17 @@ fn buf(
         layout: 1,
         flags,
         ..D3D12ResourceDesc::default()
-    };
-    committed_resource(m, dev, heap, &desc)
+    }
+}
+
+fn buf(
+    m: &D3D12XModule,
+    dev: CreatedComObject,
+    heap: u32,
+    size: u64,
+    flags: u32,
+) -> CreatedComObject {
+    committed_resource(m, dev, heap, &buf_desc(size, flags))
 }
 
 fn tex(m: &D3D12XModule, dev: CreatedComObject, dim: u32, flags: u32) -> CreatedComObject {
@@ -67,37 +72,12 @@ fn tex(m: &D3D12XModule, dev: CreatedComObject, dim: u32, flags: u32) -> Created
     committed_resource(m, dev, D3D12_HEAP_TYPE_DEFAULT, &desc)
 }
 
-fn heap(
-    m: &D3D12XModule,
-    dev: CreatedComObject,
-    heap_type: u32,
-    num: u32,
-    flags: u32,
-) -> (CreatedComObject, u64, u64) {
-    let desc = D3D12DescriptorHeapDesc {
-        heap_type,
-        num_descriptors: num,
-        flags,
-        node_mask: 1,
-    };
-    let mut out = 0u64;
-    let obj = create_com_obj(
-        m,
-        dev,
-        14,
-        &[ptr_u64(&raw const desc), 0, ptr_u64(&raw mut out)],
-    );
-    let cpu = m.invoke_com(obj.iface_id, obj.handle, 9, &[]).return_value;
-    let gpu = m.invoke_com(obj.iface_id, obj.handle, 10, &[]).return_value;
-    (obj, cpu, gpu)
-}
-
-fn setup_mock() -> (D3D12XModule, Arc<Mutex<MockGpuState>>, CreatedComObject) {
+fn setup_mock() -> (D3D12XModule, MockGpuHandle, CreatedComObject) {
     clear_com_vtables();
-    let mock = Arc::new(Mutex::new(MockGpuState::new()));
+    let mock = MockGpuHandle::new();
     let module = D3D12XModule::new();
     module.attach_graphics_backend(Arc::new(MockGraphicsBackend {
-        state: Arc::clone(&mock),
+        state: mock.clone(),
     }));
     module.attach_present_surface_provider(Arc::new(MockPresentSurfaceProvider));
     module.attach_pipeline_resolver_factory(Arc::new(StaticPipelineResolverFactory));
@@ -130,15 +110,16 @@ fn create_view(
     uav: bool,
 ) {
     let p = make_proxy(ComInterfaceId::D3D12Resource, res.handle);
-    if uav {
-        ok_slot(m, dev, 19, &[ptr_u64(&raw const p), 0, 0, dst]);
+    let (slot, args): (u16, &[u64]) = if uav {
+        (19, &[ptr_u64(&raw const p), 0, 0, dst])
     } else {
-        ok_slot(m, dev, 18, &[ptr_u64(&raw const p), 0, dst]);
-    }
+        (18, &[ptr_u64(&raw const p), 0, dst])
+    };
+    ok_slot(m, dev, slot, args);
 }
 
 fn assert_copied_views(
-    m: &D3D12XModule,
+    dt: &DirectTables,
     dev_h: u64,
     handles: (u64, u64, u64),
     bases: (u64, u64),
@@ -146,13 +127,10 @@ fn assert_copied_views(
 ) {
     let (cb_h, rw_h, tex_h) = handles;
     let (stage_cpu, visible_cpu) = bases;
-    let Ok(tables) = m.inner.lock_tables() else {
-        panic!("tables lock poisoned");
-    };
-    let Some(rw_size) = tables.resources.get(&rw_h).map(|r| r.byte_size) else {
+    let Some(rw_size) = dt.tables.resources.get(&rw_h).map(|r| r.byte_size) else {
         panic!("missing rw_buf resource");
     };
-    let Some(dev_state) = tables.devices.get(&dev_h) else {
+    let Some(dev_state) = dt.tables.devices.get(&dev_h) else {
         panic!("missing device state");
     };
     let expected = [
@@ -207,39 +185,54 @@ fn assert_copied_views(
 
 #[test]
 fn cbv_srv_uav_views_and_copy_descriptors_track_and_prune_entries() {
-    let (m, _mock, dev) = setup_mock();
+    let mut dt = DirectTables::new();
+    let dev = dt.create_device(None, None);
     let uav_flag = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
-    let cb_buf = buf(&m, dev, D3D12_HEAP_TYPE_UPLOAD, 4096, 0);
-    let rw_buf = buf(&m, dev, D3D12_HEAP_TYPE_DEFAULT, 2048, uav_flag);
-    let img = tex(&m, dev, 64, uav_flag);
+    let cb_buf = dt.committed_resource(dev, D3D12_HEAP_TYPE_UPLOAD, &buf_desc(4096, 0));
+    let rw_buf = dt.committed_resource(dev, D3D12_HEAP_TYPE_DEFAULT, &buf_desc(2048, uav_flag));
+    let img = dt.committed_resource(
+        dev,
+        D3D12_HEAP_TYPE_DEFAULT,
+        &tex2d_desc(64, 64, 28, uav_flag),
+    );
     let heap_ty = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
-    let (stage_heap, stage_cpu, _) = heap(&m, dev, heap_ty, 8, 0);
-    let (sv_heap, visible_cpu, _) = heap(
-        &m,
-        dev,
-        heap_ty,
-        8,
-        D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
-    );
+    let (stage_heap, stage_cpu, _) = dt.create_heap(dev, heap_ty, 8, 0);
+    let (sv_heap, visible_cpu, _) =
+        dt.create_heap(dev, heap_ty, 8, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE);
     let inc = u64::from(descriptor_increment_size(heap_ty));
-
-    create_cbv(&m, dev, cb_buf, 256, 512, stage_cpu);
-    create_view(&m, dev, img, stage_cpu + inc, false);
-    create_view(&m, dev, rw_buf, stage_cpu + 2 * inc, false);
-    create_view(&m, dev, img, stage_cpu + 3 * inc, true);
-    create_view(&m, dev, rw_buf, stage_cpu + 4 * inc, true);
-
-    ok_slot(
-        &m,
-        dev,
-        24,
-        &[5, visible_cpu + inc, stage_cpu, u64::from(heap_ty)],
-    );
+    let cb_va = dt
+        .invoke_com(cb_buf.iface_id, cb_buf.handle, 11, &[])
+        .return_value;
+    let cbv = D3D12ConstantBufferViewDesc {
+        buffer_location: cb_va + 256,
+        size_in_bytes: 512,
+        pad0: 0,
+    };
+    dt.ok_slot(dev, 17, &[ptr_u64(&raw const cbv), stage_cpu]);
+    let img_p = make_proxy(ComInterfaceId::D3D12Resource, img.handle);
+    let rw_p = make_proxy(ComInterfaceId::D3D12Resource, rw_buf.handle);
+    for (slot, args) in [
+        (18u16, vec![ptr_u64(&raw const img_p), 0, stage_cpu + inc]),
+        (18, vec![ptr_u64(&raw const rw_p), 0, stage_cpu + 2 * inc]),
+        (
+            19,
+            vec![ptr_u64(&raw const img_p), 0, 0, stage_cpu + 3 * inc],
+        ),
+        (
+            19,
+            vec![ptr_u64(&raw const rw_p), 0, 0, stage_cpu + 4 * inc],
+        ),
+        (
+            24,
+            vec![5, visible_cpu + inc, stage_cpu, u64::from(heap_ty)],
+        ),
+    ] {
+        dt.ok_slot(dev, slot, &args);
+    }
     let dst_s = [visible_cpu + 6 * inc];
     let src_s = [stage_cpu + inc];
     let sz = [1u32];
-    ok_slot(
-        &m,
+    dt.ok_slot(
         dev,
         23,
         &[
@@ -254,30 +247,25 @@ fn cbv_srv_uav_views_and_copy_descriptors_track_and_prune_entries() {
     );
 
     assert_copied_views(
-        &m,
+        &dt,
         dev.handle,
         (cb_buf.handle, rw_buf.handle, img.handle),
         (stage_cpu, visible_cpu),
         inc,
     );
 
-    m.release_com(stage_heap.iface_id, stage_heap.handle);
-    {
-        let Ok(tables) = m.inner.lock_tables() else {
-            panic!("tables lock poisoned");
-        };
-        let Some(dev_state) = tables.devices.get(&dev.handle) else {
-            panic!("missing device state");
-        };
-        assert!(!dev_state.cbv_srv_uav_views.contains_key(&stage_cpu));
-        assert!(
-            dev_state
-                .cbv_srv_uav_views
-                .contains_key(&(visible_cpu + inc))
-        );
-    }
+    dt.release_com(stage_heap.iface_id, stage_heap.handle);
+    let Some(dev_state) = dt.tables.devices.get(&dev.handle) else {
+        panic!("missing device state");
+    };
+    assert!(!dev_state.cbv_srv_uav_views.contains_key(&stage_cpu));
+    assert!(
+        dev_state
+            .cbv_srv_uav_views
+            .contains_key(&(visible_cpu + inc))
+    );
     for obj in [sv_heap, img, rw_buf, cb_buf, dev] {
-        m.release_com(obj.iface_id, obj.handle);
+        dt.release_com(obj.iface_id, obj.handle);
     }
 }
 
@@ -333,17 +321,14 @@ fn create_exec_objects(m: &D3D12XModule, dev: CreatedComObject) -> [CreatedComOb
 }
 
 fn assert_table_bind_ops(
-    mock: &Arc<Mutex<MockGpuState>>,
+    mock: &MockGpuHandle,
     cb: BufferHandle,
     srv_buf: (BufferHandle, u64),
     srv_tex: ImageHandle,
     uav_tex: ImageHandle,
 ) {
-    let guard = match mock.lock() {
-        Ok(g) => g,
-        Err(err) => panic!("mock state poisoned: {err}"),
-    };
-    let binds: Vec<&BindDescriptorsOp> = guard
+    let snap = mock.snapshot();
+    let binds: Vec<&BindDescriptorsOp> = snap
         .submitted_ops
         .iter()
         .filter_map(|op| match op {
@@ -466,29 +451,25 @@ fn root_descriptor_tables_emit_bind_descriptors_and_reset_clears_tables() {
     ok_slot(&m, cmd, 9, &[]);
     ok_slot(&m, queue, 10, &[1, ptr_u64(lists.as_ptr())]);
 
-    let (cb_gpu, srv_buf_info, srv_tex_gpu, uav_tex_gpu) = {
-        let Ok(t) = m.inner.lock_tables() else {
-            panic!("tables lock poisoned");
-        };
-        let Some(cb) = t.resources.get(&cb_buf.handle).and_then(|r| r.gpu_buffer) else {
-            panic!("missing cb_buf");
-        };
-        let Some(sb) = t
-            .resources
-            .get(&srv_buf.handle)
-            .and_then(|r| r.gpu_buffer.map(|b| (b, r.byte_size)))
-        else {
-            panic!("missing srv_buf");
-        };
-        let Some(st) = t.resources.get(&srv_tex.handle).and_then(|r| r.gpu_image) else {
-            panic!("missing srv_tex");
-        };
-        let Some(ut) = t.resources.get(&uav_tex.handle).and_then(|r| r.gpu_image) else {
-            panic!("missing uav_tex");
-        };
-        (cb, sb, st, ut)
+    let (Ok((_, Some(cb_gpu))), Ok((_, Some(sb_gpu)))) = (
+        m.inner.tables.get_resource_buffer(cb_buf.handle),
+        m.inner.tables.get_resource_buffer(srv_buf.handle),
+    ) else {
+        panic!("missing cb_buf or srv_buf");
     };
-    assert_table_bind_ops(&mock, cb_gpu, srv_buf_info, srv_tex_gpu, uav_tex_gpu);
+    let snap = mock.snapshot();
+    let srv_tex_gpu = snap.created_image_usages.iter().find_map(|&(h, u)| {
+        (!u.contains(ImageUsageFlags::COLOR_ATTACHMENT) && !u.contains(ImageUsageFlags::STORAGE))
+            .then_some(h)
+    });
+    let uav_tex_gpu = snap
+        .created_image_usages
+        .iter()
+        .find_map(|&(h, u)| u.contains(ImageUsageFlags::STORAGE).then_some(h));
+    let (Some(srv_tex_gpu), Some(uav_tex_gpu)) = (srv_tex_gpu, uav_tex_gpu) else {
+        panic!("missing srv_tex or uav_tex");
+    };
+    assert_table_bind_ops(&mock, cb_gpu, (sb_gpu, 1024), srv_tex_gpu, uav_tex_gpu);
 
     for obj in [
         cmd, alloc, queue, comp_pso, gfx_pso, sv_heap, rtv_heap, srv_buf, cb_buf, uav_tex, srv_tex,

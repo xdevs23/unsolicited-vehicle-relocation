@@ -6,9 +6,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
 use uvr_gfx_core::{
-    ContentDigest, DrawSequence, DrawVariantKey, GfxError, InlineSamplerBinding, PipelineHandle,
-    PipelineKind, PipelineResolver, PipelineStateDescriptor, ResolvedPipeline, ShaderStage,
-    StageBytecodeRef,
+    ContentDigest, DrawVariantKey, GfxError, InlineSamplerBinding, PipelineHandle, PipelineKind,
+    PipelineResolver, PipelineStateDescriptor, ResolvedPipeline, ShaderStage, StageBytecodeRef,
 };
 use uvr_runtime_core::{DxMetricKind, ShaderCompileActivity, ShaderCompileKind};
 
@@ -17,32 +16,11 @@ use crate::state::{D3D12XInner, ObjectTables, RecordedTouch};
 
 pub fn record_and_dispatch_touches(
     inner: &D3D12XInner,
-    per_list_touches: &[Vec<RecordedTouch>],
+    per_list_touches: Vec<Vec<RecordedTouch>>,
 ) -> Result<(), D3D12XError> {
-    let mut telemetry = inner.lock_telemetry()?;
-    let submit_ordinal = telemetry.next_submit_ordinal()?;
-    if per_list_touches.iter().all(Vec::is_empty) {
-        return Ok(());
-    }
-    let mut emitted = Vec::new();
-    for (list_idx, touches) in per_list_touches.iter().enumerate() {
-        let list_index = u32::try_from(list_idx).map_err(|_| D3D12XError::InvalidArgument)?;
-        for (draw_idx, touch) in touches.iter().enumerate() {
-            let draw_ordinal = u32::try_from(draw_idx).map_err(|_| D3D12XError::InvalidArgument)?;
-            let seq = DrawSequence {
-                submit_ordinal,
-                list_index,
-                draw_ordinal,
-            };
-            if let Some(event) =
-                telemetry.record_touch(&touch.descriptor, touch.variant.clone(), seq)
-            {
-                emitted.push(event);
-            }
-        }
-    }
+    let emitted = inner.pso_telemetry.record_touches(per_list_touches)?;
     if !emitted.is_empty() {
-        let consumers = inner.snapshot_telemetry_consumers()?;
+        let consumers = inner.snapshot_telemetry_consumers();
         for event in &emitted {
             for consumer in &consumers {
                 consumer.record_shader_touch(event);
@@ -204,7 +182,7 @@ fn resolve_single_job(
     }
 }
 
-struct ResolvedPipelineEntry {
+pub(crate) struct ResolvedPipelineEntry {
     key: (ContentDigest, DrawVariantKey),
     handle: PipelineHandle,
     descriptor_slots: Option<u32>,
@@ -216,6 +194,51 @@ struct ResolvedPipelineEntry {
     uses_global_va_table: bool,
     uses_buffer_stride_table: bool,
     workgroup_size: Option<[u32; 3]>,
+}
+
+pub(crate) fn apply_resolved_pipelines_on_tables(
+    tables: &mut ObjectTables,
+    dev_handle: u64,
+    entries: Vec<ResolvedPipelineEntry>,
+) {
+    let Some(dev) = tables.devices.get_mut(&dev_handle) else {
+        return;
+    };
+    for entry in entries {
+        dev.resolved_pipelines.extend([(entry.key, entry.handle)]);
+        if let Some(descriptor_slots) = entry.descriptor_slots {
+            dev.pipeline_descriptor_slots
+                .extend([(entry.handle, descriptor_slots)]);
+        }
+        if let Some(sampler_slots) = entry.sampler_slots {
+            dev.pipeline_sampler_slots
+                .extend([(entry.handle, sampler_slots)]);
+        }
+        if let Some(table_slot_limits) = entry.table_slot_limits {
+            dev.pipeline_table_slot_limits
+                .extend([(entry.handle, table_slot_limits)]);
+        }
+        if let Some(sampler_table_slot_limits) = entry.sampler_table_slot_limits {
+            dev.pipeline_sampler_table_slot_limits
+                .extend([(entry.handle, sampler_table_slot_limits)]);
+        }
+        if let Some(inline_samplers) = entry.inline_samplers
+            && !inline_samplers.is_empty()
+        {
+            dev.pipeline_inline_samplers
+                .extend([(entry.handle, inline_samplers)]);
+        }
+        dev.pipeline_uses_sampler_heap
+            .extend([(entry.handle, entry.uses_sampler_heap)]);
+        dev.pipeline_uses_global_va_table
+            .extend([(entry.handle, entry.uses_global_va_table)]);
+        dev.pipeline_uses_buffer_stride_table
+            .extend([(entry.handle, entry.uses_buffer_stride_table)]);
+        if let Some(local_size) = entry.workgroup_size {
+            dev.pipeline_workgroup_sizes
+                .extend([(entry.handle, local_size)]);
+        }
+    }
 }
 
 type JobOutcome = (usize, Option<Result<ResolvedPipeline, GfxError>>);
@@ -307,57 +330,6 @@ fn run_pipeline_jobs_parallel(
     merged
 }
 
-fn store_resolved_entries(
-    inner: &D3D12XInner,
-    dev_handle: u64,
-    newly_resolved: Vec<ResolvedPipelineEntry>,
-) {
-    if newly_resolved.is_empty() {
-        return;
-    }
-    let Ok(mut tables) = inner.lock_tables() else {
-        return;
-    };
-    let Some(dev) = tables.devices.get_mut(&dev_handle) else {
-        return;
-    };
-    for entry in newly_resolved {
-        dev.resolved_pipelines.extend([(entry.key, entry.handle)]);
-        if let Some(descriptor_slots) = entry.descriptor_slots {
-            dev.pipeline_descriptor_slots
-                .extend([(entry.handle, descriptor_slots)]);
-        }
-        if let Some(sampler_slots) = entry.sampler_slots {
-            dev.pipeline_sampler_slots
-                .extend([(entry.handle, sampler_slots)]);
-        }
-        if let Some(table_slot_limits) = entry.table_slot_limits {
-            dev.pipeline_table_slot_limits
-                .extend([(entry.handle, table_slot_limits)]);
-        }
-        if let Some(sampler_table_slot_limits) = entry.sampler_table_slot_limits {
-            dev.pipeline_sampler_table_slot_limits
-                .extend([(entry.handle, sampler_table_slot_limits)]);
-        }
-        if let Some(inline_samplers) = entry.inline_samplers
-            && !inline_samplers.is_empty()
-        {
-            dev.pipeline_inline_samplers
-                .extend([(entry.handle, inline_samplers)]);
-        }
-        dev.pipeline_uses_sampler_heap
-            .extend([(entry.handle, entry.uses_sampler_heap)]);
-        dev.pipeline_uses_global_va_table
-            .extend([(entry.handle, entry.uses_global_va_table)]);
-        dev.pipeline_uses_buffer_stride_table
-            .extend([(entry.handle, entry.uses_buffer_stride_table)]);
-        if let Some(local_size) = entry.workgroup_size {
-            dev.pipeline_workgroup_sizes
-                .extend([(entry.handle, local_size)]);
-        }
-    }
-}
-
 fn apply_resolved_outcomes(
     inner: &D3D12XInner,
     dev_handle: u64,
@@ -422,7 +394,13 @@ fn apply_resolved_outcomes(
             }
         }
     }
-    store_resolved_entries(inner, dev_handle, newly_resolved);
+    if !newly_resolved.is_empty()
+        && let Err(err) = inner
+            .tables
+            .apply_resolved_pipelines(dev_handle, newly_resolved)
+    {
+        eprintln!("uvr-hle-d3d12x: failed storing resolved pipelines: {err}");
+    }
     if any_newly_compiled
         && !any_scheduled_in_job
         && let Err(err) = resolver.schedule_cache_snapshot()
