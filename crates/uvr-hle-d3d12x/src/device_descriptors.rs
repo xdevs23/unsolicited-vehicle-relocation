@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 
 use uvr_bridge_abi::ComInterfaceId;
+use uvr_gfx_core::ImageSubresourceRange;
 use uvr_guest_mem::{read_com_proxy_handle, read_unaligned};
 use uvr_runtime_core::ComCallOutcome;
 
@@ -30,17 +31,15 @@ pub(crate) fn set_tracked_view<V: Copy>(map: &mut HashMap<u64, V>, handle: u64, 
     }
 }
 
-pub fn handle_create_rtv_or_dsv(
-    tables: &mut ObjectTables,
-    device_handle: u64,
+pub(crate) fn decode_rtv_or_dsv_args(
     args: &[u64],
     is_dsv: bool,
-) -> ComCallOutcome {
+) -> Option<(Option<u64>, u32, Option<ImageSubresourceRange>, u64)> {
     let res_ptr = args.first().copied().unwrap_or(0);
     let desc_ptr = args.get(1).copied().unwrap_or(0);
     let dest_cpu_handle = args.get(2).copied().unwrap_or(0);
     if dest_cpu_handle == 0 {
-        return com_ok(HRESULT_S_OK);
+        return None;
     }
     let (desc_format, subresource) = if desc_ptr == 0 {
         (0, None)
@@ -61,7 +60,20 @@ pub fn handle_create_rtv_or_dsv(
     };
     // SAFETY: Caller passed optional `pResource` as an `ID3D12Resource *` COM proxy.
     let res_handle = unsafe { read_com_proxy_handle(res_ptr, ComInterfaceId::D3D12Resource) }.ok();
+    Some((res_handle, desc_format, subresource, dest_cpu_handle))
+}
 
+pub fn handle_create_rtv_or_dsv(
+    tables: &mut ObjectTables,
+    device_handle: u64,
+    args: &[u64],
+    is_dsv: bool,
+) -> ComCallOutcome {
+    let Some((res_handle, desc_format, subresource, dest_cpu_handle)) =
+        decode_rtv_or_dsv_args(args, is_dsv)
+    else {
+        return com_ok(HRESULT_S_OK);
+    };
     let raw_format = if desc_format != 0 {
         desc_format
     } else {
@@ -75,25 +87,25 @@ pub fn handle_create_rtv_or_dsv(
     }
     if let Some(dev) = tables.devices.get_mut(&device_handle) {
         if is_dsv {
-            set_tracked_view(
-                &mut dev.dsv_views,
-                dest_cpu_handle,
-                Some(DsvDescriptor {
-                    resource_handle: res_handle,
-                    format,
-                    subresource,
-                }),
-            );
+            let view = DsvDescriptor {
+                resource_handle: res_handle,
+                format,
+                subresource,
+            };
+            set_tracked_view(&mut dev.dsv_views, dest_cpu_handle, Some(view));
+            tables
+                .fast_views
+                .set_dsv_view(device_handle, dest_cpu_handle, view);
         } else {
-            set_tracked_view(
-                &mut dev.rtv_views,
-                dest_cpu_handle,
-                Some(RtvDescriptor {
-                    resource_handle: res_handle,
-                    format,
-                    subresource,
-                }),
-            );
+            let view = RtvDescriptor {
+                resource_handle: res_handle,
+                format,
+                subresource,
+            };
+            set_tracked_view(&mut dev.rtv_views, dest_cpu_handle, Some(view));
+            tables
+                .fast_views
+                .set_rtv_view(device_handle, dest_cpu_handle, view);
         }
     }
     com_ok(HRESULT_S_OK)
@@ -169,6 +181,39 @@ unsafe fn read_and_decode_sampler<T: Copy>(
     decode(&raw)
 }
 
+pub(crate) fn decode_sampler_arg(
+    desc_ptr: u64,
+    abi: SamplerDescAbi,
+) -> Result<Option<uvr_gfx_core::SamplerDesc>, ComCallOutcome> {
+    if desc_ptr == 0 {
+        return Ok(None);
+    }
+    let decoded = match abi {
+        SamplerDescAbi::Pc => {
+            // SAFETY: `CreateSampler` (slot 22) ABI passes a guest `const D3D12_SAMPLER_DESC *`
+            // covering 52 readable bytes; `read_unaligned` is required because guest memory is
+            // passed by raw `u64` address without Rust alignment guarantees.
+            unsafe {
+                read_and_decode_sampler::<D3D12SamplerDesc>(desc_ptr, decode_d3d12_sampler_desc)
+            }
+        }
+        SamplerDescAbi::Console => {
+            // SAFETY: `CreateSamplerX` (slot 61) ABI passes a guest 56-byte console sampler
+            // descriptor pointer; `read_unaligned` is required because guest memory is passed
+            // by raw `u64` address without Rust alignment guarantees.
+            unsafe {
+                read_and_decode_sampler::<D3D12ConsoleSamplerDesc>(
+                    desc_ptr,
+                    decode_console_sampler_desc,
+                )
+            }
+        }
+    };
+    decoded
+        .map(Some)
+        .ok_or_else(|| com_ok(HRESULT_E_INVALIDARG))
+}
+
 pub fn handle_create_sampler(
     tables: &mut ObjectTables,
     device_handle: u64,
@@ -181,34 +226,9 @@ pub fn handle_create_sampler(
     if dest_cpu_handle == 0 {
         return com_ok(HRESULT_S_OK);
     }
-    let sampler = if desc_ptr != 0 {
-        let decoded = match abi {
-            SamplerDescAbi::Pc => {
-                // SAFETY: `CreateSampler` (slot 22) ABI passes a guest `const D3D12_SAMPLER_DESC *`
-                // covering 52 readable bytes; `read_unaligned` is required because guest memory is
-                // passed by raw `u64` address without Rust alignment guarantees.
-                unsafe {
-                    read_and_decode_sampler::<D3D12SamplerDesc>(desc_ptr, decode_d3d12_sampler_desc)
-                }
-            }
-            SamplerDescAbi::Console => {
-                // SAFETY: `CreateSamplerX` (slot 61) ABI passes a guest 56-byte console sampler
-                // descriptor pointer; `read_unaligned` is required because guest memory is passed
-                // by raw `u64` address without Rust alignment guarantees.
-                unsafe {
-                    read_and_decode_sampler::<D3D12ConsoleSamplerDesc>(
-                        desc_ptr,
-                        decode_console_sampler_desc,
-                    )
-                }
-            }
-        };
-        let Some(decoded) = decoded else {
-            return com_ok(HRESULT_E_INVALIDARG);
-        };
-        Some(decoded)
-    } else {
-        None
+    let sampler = match decode_sampler_arg(desc_ptr, abi) {
+        Ok(s) => s,
+        Err(outcome) => return outcome,
     };
 
     let mut found_device = false;
@@ -221,6 +241,50 @@ pub fn handle_create_sampler(
         unsafe { write_guest_sampler_descriptor(dest_cpu_handle, sampler) };
     }
     com_ok(HRESULT_S_OK)
+}
+
+pub(crate) fn build_srv_or_uav_descriptor(
+    resource_handle: u64,
+    dimension: u32,
+    byte_size: u64,
+    is_uav: bool,
+    srv_desc: Option<D3D12ShaderResourceViewDescRaw>,
+    uav_desc: Option<D3D12UnorderedAccessViewDescRaw>,
+) -> Result<CbvSrvUavDescriptor, ComCallOutcome> {
+    if dimension == D3D12_RESOURCE_DIMENSION_BUFFER {
+        let (offset, size, stride) = if is_uav {
+            uav_desc.map_or((0, byte_size, 0), |desc| {
+                decode_buffer_uav_range(&desc, byte_size)
+            })
+        } else {
+            srv_desc.map_or((0, byte_size, 0), |desc| {
+                decode_buffer_srv_range(&desc, byte_size)
+            })
+        };
+        Ok(CbvSrvUavDescriptor::Buffer {
+            resource_handle,
+            offset,
+            size,
+            is_uav,
+            stride,
+        })
+    } else {
+        let view = if is_uav {
+            uav_desc.map(|desc| decode_image_uav_view(&desc))
+        } else if let Some(desc) = srv_desc {
+            let Some(decoded) = decode_image_srv_view(&desc) else {
+                return Err(com_ok(HRESULT_E_INVALIDARG));
+            };
+            Some(decoded)
+        } else {
+            None
+        };
+        Ok(CbvSrvUavDescriptor::Image {
+            resource_handle,
+            is_uav,
+            view,
+        })
+    }
 }
 
 pub fn handle_create_srv_or_uav(
@@ -251,48 +315,25 @@ pub fn handle_create_srv_or_uav(
         None
     };
 
-    let mut invalid_view = false;
-    let view = res_handle.and_then(|resource_handle| {
-        let res = tables.resources.get(&resource_handle)?;
-        if res.desc.dimension == D3D12_RESOURCE_DIMENSION_BUFFER {
-            let (offset, size, stride) = if is_uav {
-                uav_desc.map_or((0, res.byte_size, 0), |desc| {
-                    decode_buffer_uav_range(&desc, res.byte_size)
-                })
-            } else {
-                srv_desc.map_or((0, res.byte_size, 0), |desc| {
-                    decode_buffer_srv_range(&desc, res.byte_size)
-                })
-            };
-            Some(CbvSrvUavDescriptor::Buffer {
-                resource_handle,
-                offset,
-                size,
-                is_uav,
-                stride,
-            })
-        } else {
-            let view = if is_uav {
-                uav_desc.map(|desc| decode_image_uav_view(&desc))
-            } else if let Some(desc) = srv_desc {
-                let Some(decoded) = decode_image_srv_view(&desc) else {
-                    invalid_view = true;
-                    return None;
-                };
-                Some(decoded)
-            } else {
-                None
-            };
-            Some(CbvSrvUavDescriptor::Image {
-                resource_handle,
-                is_uav,
-                view,
-            })
-        }
-    });
-    if invalid_view {
-        return com_ok(HRESULT_E_INVALIDARG);
-    }
+    let view = match res_handle.and_then(|h| {
+        tables
+            .resources
+            .get(&h)
+            .map(|r| (h, r.desc.dimension, r.byte_size))
+    }) {
+        Some((resource_handle, dimension, byte_size)) => match build_srv_or_uav_descriptor(
+            resource_handle,
+            dimension,
+            byte_size,
+            is_uav,
+            srv_desc,
+            uav_desc,
+        ) {
+            Ok(desc) => Some(desc),
+            Err(outcome) => return outcome,
+        },
+        None => None,
+    };
     if !tables.devices.contains_key(&device_handle) {
         return com_ok(HRESULT_S_OK);
     }

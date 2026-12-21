@@ -11,10 +11,11 @@ use uvr_gfx_core::{
 };
 use uvr_runtime_core::{ComCallOutcome, ComInvokeContext, ComInvokeOutcome};
 
-use crate::abi::{D3D12Box, D3D12CommandQueueDesc, D3D12Range};
+use crate::abi::{D3D12Box, D3D12Range};
 use crate::buffer_stride_table::{BufferStrideTableReleaseToken, BufferStrideTableReservation};
 use crate::descriptor_table_cache::DescriptorTableCache;
 use crate::error::D3D12XError;
+use crate::fast_cmd_ops::{PipelinedCmdOp, PipelinedDeviceOp};
 use crate::fence_cascade::FenceAdvanceEffects;
 use crate::global_va_table::{GlobalVaTableReleaseToken, GlobalVaTableReservation};
 use crate::pso_resolve::{PendingAsyncPipelines, ResolvedPipelineEntry, SubmittedPipelineJob};
@@ -32,18 +33,45 @@ use crate::state::{
 use crate::uma_image_sync::ImageDigestCommit;
 use crate::uma_mirror::{UmaStagingPrep, UmaStagingSnapshot};
 
+pub(crate) enum ComArgs {
+    Inline { values: [u64; 10], len: u8 },
+    Heap(Vec<u64>),
+}
+
+impl ComArgs {
+    pub(crate) fn from_slice(args: &[u64]) -> Self {
+        if args.len() <= 10 {
+            let mut values = [0u64; 10];
+            values[..args.len()].copy_from_slice(args);
+            Self::Inline {
+                values,
+                len: u8::try_from(args.len()).unwrap_or(0),
+            }
+        } else {
+            Self::Heap(args.to_vec())
+        }
+    }
+
+    pub(crate) fn as_slice(&self) -> &[u64] {
+        match self {
+            Self::Inline { values, len } => &values[..usize::from(*len)],
+            Self::Heap(values) => values.as_slice(),
+        }
+    }
+}
+
 pub(crate) enum ComTablesMsg {
     Device {
         handle: u64,
         slot: u16,
-        args: Vec<u64>,
+        args: ComArgs,
         ctx: ComInvokeContext,
         reply: ReplySender<ComInvokeOutcome>,
     },
     CommandList {
         handle: u64,
         slot: u16,
-        args: Vec<u64>,
+        args: ComArgs,
         ctx: ComInvokeContext,
         reply: ReplySender<ComInvokeOutcome>,
     },
@@ -51,7 +79,7 @@ pub(crate) enum ComTablesMsg {
         iface: ComInterfaceId,
         handle: u64,
         slot: u16,
-        args: Vec<u64>,
+        args: ComArgs,
         reply: ReplySender<ComCallOutcome>,
     },
 }
@@ -95,7 +123,7 @@ pub(crate) enum ResourceTablesMsg {
     InvokePure {
         handle: u64,
         slot: u16,
-        args: Vec<u64>,
+        args: ComArgs,
         reply: ReplySender<ComCallOutcome>,
     },
     CheckUnmapMaterialize {
@@ -209,7 +237,7 @@ pub(crate) enum QueueTablesMsg {
     InvokeObjectSlot {
         handle: u64,
         slot: u16,
-        args: Vec<u64>,
+        args: ComArgs,
         reply: ReplySender<Option<ComCallOutcome>>,
     },
     Signal {
@@ -223,10 +251,6 @@ pub(crate) enum QueueTablesMsg {
         fence_handle: u64,
         value: u64,
         reply: ReplySender<ComCallOutcome>,
-    },
-    GetDesc {
-        handle: u64,
-        reply: ReplySender<D3D12CommandQueueDesc>,
     },
     RecordFrameBoundary {
         dev_handle: u64,
@@ -330,12 +354,8 @@ pub(crate) enum FenceQueryMsg {
     InvokeObjectSlot {
         handle: u64,
         slot: u16,
-        args: Vec<u64>,
+        args: ComArgs,
         reply: ReplySender<Option<ComCallOutcome>>,
-    },
-    GetCreationFlags {
-        handle: u64,
-        reply: ReplySender<Result<u32, D3D12XError>>,
     },
     GetCompletedValue {
         handle: u64,
@@ -377,6 +397,12 @@ pub(crate) enum FenceTablesMsg {
 
 pub(crate) enum TablesMsg {
     Com(ComTablesMsg),
+    PipelinedDevice(PipelinedDeviceOp),
+    FlushCommandList {
+        handle: u64,
+        extra: Option<PipelinedCmdOp>,
+        reply: ReplySender<ComCallOutcome>,
+    },
     Export(ExportTablesMsg),
     Resource(ResourceTablesMsg),
     Materialize(MaterializeTablesMsg),

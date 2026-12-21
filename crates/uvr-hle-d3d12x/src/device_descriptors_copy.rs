@@ -21,11 +21,11 @@ use crate::object_com::{com_err, com_ok};
 use crate::state::{CbvSrvUavDescriptor, ObjectTables, ResourceState};
 use crate::va_map::GpuVaMap;
 
-fn copy_view_map<V: Copy>(
+fn copy_view_map_with_snapshot<V: Copy>(
     map: &mut HashMap<u64, V>,
     src_handles: &[u64],
     dst_handles: &[u64],
-) -> Result<(), D3D12XError> {
+) -> Result<Vec<(u64, Option<V>)>, D3D12XError> {
     let mut snapshot = Vec::new();
     for (&src_h, &dst_h) in src_handles.iter().zip(dst_handles.iter()) {
         snapshot
@@ -33,10 +33,18 @@ fn copy_view_map<V: Copy>(
             .map_err(|_| D3D12XError::OutOfMemory)?;
         snapshot.push((dst_h, map.get(&src_h).copied()));
     }
-    for (dst_h, maybe_view) in snapshot {
+    for &(dst_h, maybe_view) in &snapshot {
         set_tracked_view(map, dst_h, maybe_view);
     }
-    Ok(())
+    Ok(snapshot)
+}
+
+fn copy_view_map<V: Copy>(
+    map: &mut HashMap<u64, V>,
+    src_handles: &[u64],
+    dst_handles: &[u64],
+) -> Result<(), D3D12XError> {
+    copy_view_map_with_snapshot(map, src_handles, dst_handles).map(|_| ())
 }
 
 fn copy_cbv_srv_uav_descriptors(
@@ -216,7 +224,10 @@ fn copy_descriptor_formats(
     }
 
     let ObjectTables {
-        devices, resources, ..
+        devices,
+        resources,
+        fast_views,
+        ..
     } = tables;
     if let Some(dev) = devices.get_mut(&device_handle) {
         let res = match heap_type {
@@ -235,10 +246,18 @@ fn copy_descriptor_formats(
                 live_guest_mem,
             ),
             D3D12_DESCRIPTOR_HEAP_TYPE_DSV => {
-                copy_view_map(&mut dev.dsv_views, &src_handles, &dst_handles)
+                copy_view_map_with_snapshot(&mut dev.dsv_views, &src_handles, &dst_handles).map(
+                    |updates| {
+                        fast_views.apply_dsv_copies(device_handle, &updates);
+                    },
+                )
             }
             D3D12_DESCRIPTOR_HEAP_TYPE_RTV => {
-                copy_view_map(&mut dev.rtv_views, &src_handles, &dst_handles)
+                copy_view_map_with_snapshot(&mut dev.rtv_views, &src_handles, &dst_handles).map(
+                    |updates| {
+                        fast_views.apply_rtv_copies(device_handle, &updates);
+                    },
+                )
             }
             _ => Ok(()),
         };

@@ -155,16 +155,16 @@ fn clamped_footprint_fallback(
     }
 }
 
-struct CopyTextureInputs {
-    dst_loc: D3D12TextureCopyLocationRaw,
-    src_loc: D3D12TextureCopyLocationRaw,
-    dst_res: u64,
-    src_res: u64,
-    dst_offset: [u32; 3],
-    src_box: Option<D3D12Box>,
+pub(crate) struct CopyTextureInputs {
+    pub(crate) dst_loc: D3D12TextureCopyLocationRaw,
+    pub(crate) src_loc: D3D12TextureCopyLocationRaw,
+    pub(crate) dst_res: u64,
+    pub(crate) src_res: u64,
+    pub(crate) dst_offset: [u32; 3],
+    pub(crate) src_box: Option<D3D12Box>,
 }
 
-fn build_copy_texture_op(
+pub(crate) fn build_copy_texture_op(
     input: &CopyTextureInputs,
     src_desc: Option<&D3D12ResourceDesc>,
     dst_desc: Option<&D3D12ResourceDesc>,
@@ -264,12 +264,9 @@ fn build_copy_texture_op(
     }
 }
 
-pub(crate) fn cmd_copy_texture_region(
-    services: &D3D12XServices,
-    tables: &mut ObjectTables,
-    handle: u64,
+pub(crate) fn decode_copy_texture_inputs(
     args: &[u64],
-) -> ComCallOutcome {
+) -> Result<CopyTextureInputs, ComCallOutcome> {
     let dst_ptr = args.first().copied().unwrap_or(0);
     let dst_offset = [
         arg_u32_at(args, 1).unwrap_or(0),
@@ -279,20 +276,20 @@ pub(crate) fn cmd_copy_texture_region(
     let src_ptr = args.get(4).copied().unwrap_or(0);
     let src_box_ptr = args.get(5).copied().unwrap_or(0);
     if dst_ptr == 0 || src_ptr == 0 {
-        return com_ok(HRESULT_E_INVALIDARG);
+        return Err(com_ok(HRESULT_E_INVALIDARG));
     }
     // SAFETY: Caller passed `pDst` as `const D3D12_TEXTURE_COPY_LOCATION *`.
     let Ok(dst_loc) = (unsafe { read_unaligned::<D3D12TextureCopyLocationRaw>(dst_ptr) }) else {
-        return com_ok(HRESULT_E_INVALIDARG);
+        return Err(com_ok(HRESULT_E_INVALIDARG));
     };
     // SAFETY: Caller passed `pSrc` as `const D3D12_TEXTURE_COPY_LOCATION *`.
     let Ok(src_loc) = (unsafe { read_unaligned::<D3D12TextureCopyLocationRaw>(src_ptr) }) else {
-        return com_ok(HRESULT_E_INVALIDARG);
+        return Err(com_ok(HRESULT_E_INVALIDARG));
     };
     let src_box = if src_box_ptr != 0 {
         // SAFETY: Caller passed non-null `pSrcBox` as `const D3D12_BOX *`.
         let Ok(b) = (unsafe { read_unaligned::<D3D12Box>(src_box_ptr) }) else {
-            return com_ok(HRESULT_E_INVALIDARG);
+            return Err(com_ok(HRESULT_E_INVALIDARG));
         };
         Some(b)
     } else {
@@ -302,30 +299,32 @@ pub(crate) fn cmd_copy_texture_region(
     let Ok(dst_res) =
         (unsafe { read_com_proxy_handle(dst_loc.resource_ptr, ComInterfaceId::D3D12Resource) })
     else {
-        return com_ok(HRESULT_E_INVALIDARG);
+        return Err(com_ok(HRESULT_E_INVALIDARG));
     };
     // SAFETY: `src_loc.resource_ptr` is an `ID3D12Resource *` COM proxy.
     let Ok(src_res) =
         (unsafe { read_com_proxy_handle(src_loc.resource_ptr, ComInterfaceId::D3D12Resource) })
     else {
-        return com_ok(HRESULT_E_INVALIDARG);
+        return Err(com_ok(HRESULT_E_INVALIDARG));
     };
-
-    let dst_desc = tables.resources.get(&dst_res).map(|r| r.desc);
-    let src_desc = tables.resources.get(&src_res).map(|r| r.desc);
-    let input = CopyTextureInputs {
+    Ok(CopyTextureInputs {
         dst_loc,
         src_loc,
         dst_res,
         src_res,
         dst_offset,
         src_box,
-    };
-    let op = match build_copy_texture_op(&input, src_desc.as_ref(), dst_desc.as_ref()) {
-        Ok(op) => op,
-        Err(err) => return com_err(&err),
-    };
+    })
+}
 
+pub(crate) fn apply_copy_texture_op(
+    services: &D3D12XServices,
+    tables: &mut ObjectTables,
+    handle: u64,
+    dst_res: u64,
+    src_res: u64,
+    op: Option<RecordedCmdOp>,
+) -> ComCallOutcome {
     let cmd = match require_open_cmd(tables.command_lists.get_mut(&handle), handle) {
         Ok(c) => c,
         Err(outcome) => return outcome,
@@ -336,6 +335,25 @@ pub(crate) fn cmd_copy_texture_region(
     services.record_dx_metric(DxMetricKind::CopyTexture, 1);
     services.record_dx_trace("CopyTextureRegion", handle, dst_res, src_res, 0);
     com_ok(HRESULT_S_OK)
+}
+
+pub(crate) fn cmd_copy_texture_region(
+    services: &D3D12XServices,
+    tables: &mut ObjectTables,
+    handle: u64,
+    args: &[u64],
+) -> ComCallOutcome {
+    let input = match decode_copy_texture_inputs(args) {
+        Ok(input) => input,
+        Err(outcome) => return outcome,
+    };
+    let dst_desc = tables.resources.get(&input.dst_res).map(|r| r.desc);
+    let src_desc = tables.resources.get(&input.src_res).map(|r| r.desc);
+    let op = match build_copy_texture_op(&input, src_desc.as_ref(), dst_desc.as_ref()) {
+        Ok(op) => op,
+        Err(err) => return com_err(&err),
+    };
+    apply_copy_texture_op(services, tables, handle, input.dst_res, input.src_res, op)
 }
 
 pub(crate) fn cmd_resolve_subresource(

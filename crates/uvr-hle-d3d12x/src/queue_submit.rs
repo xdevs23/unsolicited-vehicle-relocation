@@ -383,7 +383,7 @@ mod tests {
 
     #[test]
     fn commit_submitted_state_preserves_newer_same_role_and_added_role_pending_waits() {
-        let mut tables = ObjectTables::new();
+        let mut tables = ObjectTables::with_fast_views(crate::fast_views::FastTableViews::new());
         let dev_handle = 1;
         let queue_handle = 2;
         let initial_waits = vec![

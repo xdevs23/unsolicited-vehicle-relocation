@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: MIT
 
 use std::sync::Arc;
-use std::sync::atomic::AtomicU64;
 
 use uvr_bridge_abi::ComInterfaceId;
 use uvr_gfx_core::{ContentDigest, RootArgumentLayout, ShaderStage, StageBytecodeOwned};
@@ -31,6 +30,7 @@ use crate::error::{
     D3D12XError, HRESULT_D3D12_ERROR_DRIVER_VERSION_MISMATCH, HRESULT_E_INVALIDARG,
     HRESULT_E_POINTER, HRESULT_S_OK,
 };
+use crate::fast_views::FenceAtomicState;
 use crate::guids::DEVICE_IIDS;
 use crate::heap_com::{create_descriptor_heap, create_heap};
 use crate::object_com::{
@@ -291,6 +291,7 @@ fn create_root_signature(
         Ok(h) => h,
         Err(err) => return com_err(&err),
     };
+    let fast_layout = root_argument_layout.clone();
     let state = RootSignatureState {
         meta: ObjectMeta::default(),
         device_handle,
@@ -302,6 +303,7 @@ fn create_root_signature(
     if let Err(err) = insert_unique(&mut tables.root_signatures, handle, state) {
         return com_err(&err);
     }
+    tables.fast_views.insert_root_signature(handle, fast_layout);
     com_created(ComInterfaceId::D3D12RootSignature, handle, out_arg)
 }
 
@@ -445,11 +447,11 @@ fn create_fence(tables: &mut ObjectTables, device_handle: u64, args: &[u64]) -> 
         Ok(h) => h,
         Err(err) => return com_err(&err),
     };
+    let atomic = Arc::new(FenceAtomicState::new(initial_value, flags));
     let state = FenceState {
         meta: ObjectMeta::default(),
         device_handle,
-        flags,
-        completed_value_cell: Box::new(AtomicU64::new(initial_value)),
+        atomic: Arc::clone(&atomic),
         pending_signals: Vec::new(),
         pending_events: Vec::new(),
         pending_triggers: Vec::new(),
@@ -457,5 +459,6 @@ fn create_fence(tables: &mut ObjectTables, device_handle: u64, args: &[u64]) -> 
     if let Err(err) = insert_unique(&mut tables.fences, handle, state) {
         return com_err(&err);
     }
+    tables.fast_views.insert_fence(handle, atomic);
     com_created(ComInterfaceId::D3D12Fence, handle, out_arg)
 }

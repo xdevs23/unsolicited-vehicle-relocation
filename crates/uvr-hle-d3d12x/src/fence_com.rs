@@ -135,20 +135,10 @@ pub fn invoke_fence(
     }
 }
 
-pub(crate) fn fence_get_creation_flags_on_tables(
-    tables: &ObjectTables,
-    handle: u64,
-) -> Result<u32, D3D12XError> {
-    let Some(fence) = tables.fences.get(&handle) else {
-        return Err(D3D12XError::UnknownHandle { handle });
-    };
-    Ok(fence.flags)
-}
-
 fn fence_get_creation_flags(inner: &D3D12XInner, handle: u64) -> ComCallOutcome {
-    match inner.tables.fence_get_creation_flags(handle) {
-        Ok(flags) => com_ok(u64::from(flags)),
-        Err(err) => com_err(&err),
+    match inner.tables.fast_views().fence(handle) {
+        Some(fence) => com_ok(u64::from(fence.flags)),
+        None => com_err(&D3D12XError::UnknownHandle { handle }),
     }
 }
 
@@ -175,6 +165,12 @@ pub(crate) fn fence_get_completed_value_on_tables(
 }
 
 fn fence_get_completed_value(inner: &Arc<D3D12XInner>, handle: u64) -> ComCallOutcome {
+    let Some(fast) = inner.tables.fast_views().fence(handle) else {
+        return com_ok(u64::MAX);
+    };
+    if !fast.has_pending_signals() {
+        return com_ok(fast.completed_value());
+    }
     let (completed, effects) = match inner.tables.fence_get_completed_value(handle) {
         Ok(pair) => pair,
         Err(err) => {
@@ -217,6 +213,12 @@ pub(crate) fn fence_get_completed_value_ptr_on_tables(
 }
 
 fn fence_get_completed_value_ptr(inner: &Arc<D3D12XInner>, handle: u64) -> ComCallOutcome {
+    let Some(fast) = inner.tables.fast_views().fence(handle) else {
+        return com_ok(0);
+    };
+    if !fast.has_pending_signals() {
+        return com_ok(fast.completed_value_ptr());
+    }
     let (ptr, effects) = match inner.tables.fence_get_completed_value_ptr(handle) {
         Ok(pair) => pair,
         Err(err) => {

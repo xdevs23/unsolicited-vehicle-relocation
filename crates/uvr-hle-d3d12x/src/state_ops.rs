@@ -428,6 +428,7 @@ impl CommandListState {
             bound_compute_root_sig: None,
             bound_descriptor_heaps: Vec::new(),
             upload_arena: None,
+            local_rx: None,
         }
     }
 

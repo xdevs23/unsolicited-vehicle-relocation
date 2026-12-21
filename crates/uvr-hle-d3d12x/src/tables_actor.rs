@@ -11,9 +11,13 @@ use crate::blob_com::{
     invoke_root_sig_deserializer, invoke_root_signature, invoke_versioned_root_sig_deserializer,
 };
 use crate::cmdlist_com::invoke_command_list;
+use crate::cmdlist_render::D3D12_MAX_ROOT_SIGNATURE_DWORDS;
 use crate::device_com::invoke_device;
+use crate::error::HRESULT_S_OK;
+use crate::fast_cmdlist_apply::{apply_pipelined_cmd_op, apply_pipelined_device_op};
+use crate::fast_views::{DeviceFastInfo, FastTableViews};
 use crate::fence_com::invoke_command_allocator;
-use crate::object_com::com_not_impl;
+use crate::object_com::{com_not_impl, com_ok};
 use crate::pso_resolve::apply_resolved_pipelines_on_tables;
 use crate::release::remove_com_object;
 use crate::resource_com::{
@@ -41,11 +45,39 @@ pub(crate) struct D3D12TablesActor {
 }
 
 impl D3D12TablesActor {
-    pub(crate) fn new(services: D3D12XServices) -> Self {
+    pub(crate) fn new(services: D3D12XServices, fast_views: FastTableViews) -> Self {
         Self {
             services,
-            tables: ObjectTables::new(),
+            tables: ObjectTables::with_fast_views(fast_views),
             fence_waiters: Vec::new(),
+        }
+    }
+
+    fn drain_command_list(&mut self, handle: u64) {
+        let Some(mut rx) = self
+            .tables
+            .command_lists
+            .get_mut(&handle)
+            .and_then(|cmd| cmd.local_rx.take())
+        else {
+            return;
+        };
+        let services = &self.services;
+        let tables = &mut self.tables;
+        let drained = rx.drain(|op| {
+            let outcome = apply_pipelined_cmd_op(services, tables, handle, op);
+            if outcome.return_value != HRESULT_S_OK {
+                eprintln!(
+                    "uvr-hle-d3d12x: local command op failed on handle 0x{handle:x}: hr=0x{:x}",
+                    outcome.return_value
+                );
+            }
+        });
+        if drained == 0 && !self.tables.command_lists.contains_key(&handle) {
+            return;
+        }
+        if let Some(cmd) = self.tables.command_lists.get_mut(&handle) {
+            cmd.local_rx = Some(rx);
         }
     }
 
@@ -135,7 +167,7 @@ impl D3D12TablesActor {
                     &mut self.tables,
                     handle,
                     slot,
-                    &args,
+                    args.as_slice(),
                     ctx,
                 ));
             }
@@ -146,12 +178,13 @@ impl D3D12TablesActor {
                 ctx,
                 reply,
             } => {
+                self.drain_command_list(handle);
                 reply.send(invoke_command_list(
                     &self.services,
                     &mut self.tables,
                     handle,
                     slot,
-                    &args,
+                    args.as_slice(),
                     ctx,
                 ));
             }
@@ -162,7 +195,7 @@ impl D3D12TablesActor {
                 args,
                 reply,
             } => {
-                let outcome = self.invoke_simple_com(iface, handle, slot, &args);
+                let outcome = self.invoke_simple_com(iface, handle, slot, args.as_slice());
                 reply.send(outcome);
             }
         }
@@ -175,10 +208,22 @@ impl D3D12TablesActor {
                 reply.send(());
             }
             ExportTablesMsg::RegisterDevice { device, reply } => {
+                let fast_info = DeviceFastInfo {
+                    luid: device.luid,
+                    max_push_constant_dwords: device
+                        .gpu_device
+                        .as_ref()
+                        .map_or(D3D12_MAX_ROOT_SIGNATURE_DWORDS, |gpu| {
+                            gpu.capabilities().limits.max_push_constants_size / 4
+                        }),
+                };
                 let res = match self.tables.alloc_handle() {
                     Ok(handle) => {
                         match try_insert_unique(&mut self.tables.devices, handle, *device) {
-                            Ok(()) => Ok(handle),
+                            Ok(()) => {
+                                self.tables.fast_views.insert_device(handle, fast_info);
+                                Ok(handle)
+                            }
                             Err((err, uninserted)) => Err((err, Box::new(uninserted))),
                         }
                     }
@@ -233,7 +278,7 @@ impl D3D12TablesActor {
                     &mut self.tables,
                     handle,
                     slot,
-                    &args,
+                    args.as_slice(),
                 ));
             }
             ResourceTablesMsg::CheckUnmapMaterialize {
@@ -360,6 +405,21 @@ impl Actor for D3D12TablesActor {
     fn handle(&mut self, message: Self::Message) -> Flow {
         match message {
             TablesMsg::Com(msg) => self.handle_com(msg),
+            TablesMsg::PipelinedDevice(op) => apply_pipelined_device_op(&mut self.tables, op),
+            TablesMsg::FlushCommandList {
+                handle,
+                extra,
+                reply,
+            } => {
+                self.drain_command_list(handle);
+                let outcome = match extra {
+                    Some(op) => {
+                        apply_pipelined_cmd_op(&self.services, &mut self.tables, handle, op)
+                    }
+                    None => com_ok(HRESULT_S_OK),
+                };
+                reply.send(outcome);
+            }
             TablesMsg::Export(msg) => self.handle_export(msg),
             TablesMsg::Resource(msg) => self.handle_resource(msg),
             TablesMsg::Materialize(msg) => self.handle_materialize(msg),

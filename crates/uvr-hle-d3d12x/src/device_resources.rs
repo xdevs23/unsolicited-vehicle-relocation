@@ -15,6 +15,7 @@ use crate::abi::{
 };
 use crate::device_com::check_out_slot;
 use crate::error::{D3D12XError, HRESULT_E_INVALIDARG, HRESULT_E_OUTOFMEMORY};
+use crate::fast_views::ResourceFastInfo;
 use crate::object_com::{com_created, com_err, com_ok};
 use crate::resource_alloc::compute_resource_allocation_info_with_layout;
 use crate::state::{ObjectMeta, ObjectTables, ResourceBackingFlags, ResourceState, insert_unique};
@@ -177,6 +178,16 @@ fn register_allocated_resource(
         }
         return Err(err);
     }
+    tables.fast_views.insert_resource(
+        handle,
+        ResourceFastInfo {
+            gpu_va,
+            byte_size: spec.alloc.size_in_bytes,
+            desc: spec.desc,
+            heap_props: spec.heap_props,
+            heap_flags: spec.heap_flags,
+        },
+    );
     Ok(handle)
 }
 

@@ -15,6 +15,7 @@ use crate::error::{
     D3D12XError, HRESULT_DXGI_ERROR_NOT_FOUND, HRESULT_E_INVALIDARG, HRESULT_E_POINTER,
     HRESULT_S_OK,
 };
+use crate::fast_device::try_fast_resource;
 use crate::guids::RESOURCE_IIDS;
 use crate::object_com::{
     ObjectSlotTarget, com_err, com_not_impl, com_ok, handle_object_slot, write_sret,
@@ -35,12 +36,15 @@ pub fn invoke_resource(
     slot: u16,
     args: &[u64],
 ) -> ComCallOutcome {
+    if let Some(outcome) = try_fast_resource(&inner.tables, handle, slot, args) {
+        return outcome;
+    }
     match slot {
         9 => resource_unmap(inner, handle, args),
         12 => resource_write_subresource(inner, handle, args),
         13 => resource_read_subresource(inner, handle, args),
         15 => resource_get_protected_session(args),
-        0 | 3..=8 | 10 | 11 | 14 | 16 => inner
+        0 | 3..=8 => inner
             .tables
             .invoke_resource_pure(handle, slot, args)
             .unwrap_or_else(|err| com_err(&err)),

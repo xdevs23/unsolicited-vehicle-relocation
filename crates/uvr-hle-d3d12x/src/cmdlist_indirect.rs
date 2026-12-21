@@ -10,6 +10,7 @@ use uvr_runtime_core::{ComCallOutcome, DxMetricKind};
 use crate::cmdlist_com::require_open_cmd;
 use crate::cmdlist_draw::{build_draw_variant, find_bound_sampler_heap};
 use crate::error::{HRESULT_E_INVALIDARG, HRESULT_S_OK};
+use crate::fast_cmd_ops::DecodedIndirectArgs;
 use crate::object_com::com_ok;
 use crate::state::{
     CommandListState, IndirectActionKind, ObjectTables, RecordedCmdOp, RecordedDispatchState,
@@ -88,16 +89,9 @@ pub(super) fn build_recorded_dispatch_state(
     })
 }
 
-struct DecodedIndirectArgs {
-    command_signature: u64,
-    max_command_count: u32,
-    arg_buffer_resource: u64,
-    arg_buffer_offset: u64,
-    count_buffer_resource: Option<u64>,
-    count_buffer_offset: u64,
-}
-
-fn decode_indirect_args(args: &[u64]) -> Result<Option<DecodedIndirectArgs>, ComCallOutcome> {
+pub(super) fn decode_indirect_args(
+    args: &[u64],
+) -> Result<Option<DecodedIndirectArgs>, ComCallOutcome> {
     let [
         sig_ptr,
         _,
@@ -191,18 +185,12 @@ fn log_unsupported_console_indirect(
     }
 }
 
-pub(super) fn cmd_execute_indirect(
+pub(super) fn apply_execute_indirect(
     services: &D3D12XServices,
     tables: &mut ObjectTables,
     handle: u64,
-    args: &[u64],
+    decoded: DecodedIndirectArgs,
 ) -> ComCallOutcome {
-    let decoded = match decode_indirect_args(args) {
-        Ok(Some(d)) => d,
-        Ok(None) => return com_ok(HRESULT_S_OK),
-        Err(outcome) => return outcome,
-    };
-
     let ObjectTables {
         devices,
         command_lists,
@@ -284,6 +272,20 @@ pub(super) fn cmd_execute_indirect(
         decoded.arg_buffer_resource,
     );
     com_ok(HRESULT_S_OK)
+}
+
+pub(super) fn cmd_execute_indirect(
+    services: &D3D12XServices,
+    tables: &mut ObjectTables,
+    handle: u64,
+    args: &[u64],
+) -> ComCallOutcome {
+    let decoded = match decode_indirect_args(args) {
+        Ok(Some(d)) => d,
+        Ok(None) => return com_ok(HRESULT_S_OK),
+        Err(outcome) => return outcome,
+    };
+    apply_execute_indirect(services, tables, handle, decoded)
 }
 
 #[cfg(test)]

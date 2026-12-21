@@ -7,7 +7,6 @@ use uvr_gfx_core::{FramePaceSample, PipelineResolver, SubmissionTicket};
 use uvr_guest_mem::{read_com_proxy_handle, write_u64};
 use uvr_runtime_core::ComCallOutcome;
 
-use crate::abi::D3D12CommandQueueDesc;
 use crate::error::{D3D12XError, HRESULT_E_INVALIDARG, HRESULT_E_POINTER, HRESULT_S_OK};
 use crate::fence_cascade::{
     FenceAdvanceEffects, advance_fence_and_cascade, attach_deferred_signal,
@@ -188,7 +187,7 @@ pub(crate) fn queue_signal_on_tables(
         };
         if !tickets.is_empty() || completed_write_seq < required_write_seq {
             if let Some(fence) = tables.fences.get_mut(&fence_handle) {
-                fence.pending_signals.push(PendingFenceSignal {
+                fence.push_pending_signal(PendingFenceSignal {
                     value,
                     tickets: tickets.clone(),
                     required_write_seq,
@@ -314,25 +313,13 @@ fn queue_get_clock_calibration(inner: &D3D12XInner, args: &[u64]) -> ComCallOutc
     com_ok(HRESULT_S_OK)
 }
 
-pub(crate) fn queue_get_desc_on_tables(
-    tables: &ObjectTables,
-    handle: u64,
-) -> D3D12CommandQueueDesc {
-    tables
-        .command_queues
-        .get(&handle)
-        .map_or_else(D3D12CommandQueueDesc::default, |queue| queue.desc)
-}
-
 fn queue_get_desc(inner: &D3D12XInner, handle: u64, args: &[u64]) -> ComCallOutcome {
     let ret_ptr = args.first().copied().unwrap_or(0);
-    let desc = match inner.tables.queue_get_desc(handle) {
-        Ok(desc) => desc,
-        Err(err) => {
-            eprintln!("uvr-hle-d3d12x: ID3D12CommandQueue::GetDesc error: {err}");
-            D3D12CommandQueueDesc::default()
-        }
-    };
+    let desc = inner
+        .tables
+        .fast_views()
+        .command_queue_desc(handle)
+        .unwrap_or_default();
     // SAFETY: Caller passed hidden return pointer `ret_ptr` for `D3D12_COMMAND_QUEUE_DESC` via MSVC x64 `sret` ABI.
     unsafe { write_sret(ret_ptr, desc) }
 }

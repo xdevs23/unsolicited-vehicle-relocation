@@ -9,12 +9,11 @@ use crate::error::D3D12XError;
 use crate::fence_cascade::advance_fence_and_cascade;
 use crate::fence_com::{
     fence_get_completed_value_on_tables, fence_get_completed_value_ptr_on_tables,
-    fence_get_creation_flags_on_tables, fence_invoke_object_slot_on_tables,
-    fence_set_event_on_tables, poll_or_register_fence_wait_on_tables,
+    fence_invoke_object_slot_on_tables, fence_set_event_on_tables,
+    poll_or_register_fence_wait_on_tables,
 };
 use crate::queue_com::{
-    queue_get_desc_on_tables, queue_invoke_object_slot_on_tables, queue_signal_on_tables,
-    queue_wait_on_tables,
+    queue_invoke_object_slot_on_tables, queue_signal_on_tables, queue_wait_on_tables,
 };
 use crate::queue_page_mappings::invalidate_remapped_uma_image_digests_on_tables;
 use crate::queue_present::prepare_present_on_tables;
@@ -77,7 +76,7 @@ impl D3D12TablesActor {
                 &mut self.tables,
                 handle,
                 slot,
-                &args,
+                args.as_slice(),
             )),
             QueueTablesMsg::Signal {
                 handle,
@@ -102,9 +101,6 @@ impl D3D12TablesActor {
                 value,
                 completed_write_seq,
             )),
-            QueueTablesMsg::GetDesc { handle, reply } => {
-                reply.send(queue_get_desc_on_tables(&self.tables, handle));
-            }
             QueueTablesMsg::RecordFrameBoundary { dev_handle, reply } => {
                 reply.send(self.record_frame_boundary_on_tables(dev_handle));
             }
@@ -286,11 +282,8 @@ impl D3D12TablesActor {
                     &mut self.tables,
                     handle,
                     slot,
-                    &args,
+                    args.as_slice(),
                 ));
-            }
-            FenceQueryMsg::GetCreationFlags { handle, reply } => {
-                reply.send(fence_get_creation_flags_on_tables(&self.tables, handle));
             }
             FenceQueryMsg::GetCompletedValue { handle, reply } => {
                 let (completed, effects) = fence_get_completed_value_on_tables(

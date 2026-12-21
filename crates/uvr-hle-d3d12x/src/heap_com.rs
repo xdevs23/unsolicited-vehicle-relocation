@@ -12,6 +12,7 @@ use crate::abi::{
 };
 use crate::device_com::check_out_slot;
 use crate::error::{D3D12XError, HRESULT_E_INVALIDARG, HRESULT_E_OUTOFMEMORY};
+use crate::fast_views::DescriptorHeapFastInfo;
 use crate::guids::{DESCRIPTOR_HEAP_IIDS, HEAP_IIDS};
 use crate::object_com::{
     ObjectSlotTarget, com_created, com_err, com_not_impl, com_ok, handle_object_slot, write_sret,
@@ -78,6 +79,7 @@ pub fn create_heap(
         }
         return com_err(&err);
     }
+    tables.fast_views.insert_heap(handle, desc);
     com_created(ComInterfaceId::D3D12Heap, handle, out_arg)
 }
 
@@ -211,6 +213,14 @@ pub fn create_descriptor_heap(
     if let Err(err) = insert_unique(&mut tables.descriptor_heaps, handle, state) {
         return ComInvokeOutcome::Completed(com_err(&err));
     }
+    tables.fast_views.insert_descriptor_heap(
+        handle,
+        DescriptorHeapFastInfo {
+            desc,
+            cpu_start,
+            gpu_start,
+        },
+    );
     ComInvokeOutcome::Completed(com_created(
         ComInterfaceId::D3D12DescriptorHeap,
         handle,

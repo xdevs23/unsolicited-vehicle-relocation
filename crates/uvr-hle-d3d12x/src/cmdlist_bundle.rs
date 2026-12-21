@@ -464,6 +464,7 @@ pub(crate) fn cmd_execute_bundle(
         command_lists,
         descriptor_heaps,
         root_signatures,
+        fast_views,
         ..
     } = tables;
     let cmd = match require_open_cmd(command_lists.get_mut(&handle), handle) {
@@ -472,14 +473,12 @@ pub(crate) fn cmd_execute_bundle(
     };
     let caller_sampler_heap =
         find_bound_sampler_heap(descriptor_heaps, &cmd.bound_descriptor_heaps);
-    let caller_gfx_layout = cmd
-        .bound_graphics_root_sig
-        .and_then(|rs| root_signatures.get(&rs))
-        .map(|rs| &rs.root_argument_layout);
-    let caller_comp_layout = cmd
-        .bound_compute_root_sig
-        .and_then(|rs| root_signatures.get(&rs))
-        .map(|rs| &rs.root_argument_layout);
+    let layout_for = |rs: Option<u64>| {
+        rs.and_then(|h| root_signatures.get(&h))
+            .map(|r| &r.root_argument_layout)
+    };
+    let caller_gfx_layout = layout_for(cmd.bound_graphics_root_sig);
+    let caller_comp_layout = layout_for(cmd.bound_compute_root_sig);
     match apply_bundle_final_state(
         cmd,
         caller_sampler_heap,
@@ -487,7 +486,12 @@ pub(crate) fn cmd_execute_bundle(
         caller_comp_layout,
         snap,
     ) {
-        Ok(()) => com_ok(HRESULT_S_OK),
+        Ok(()) => {
+            if let Some(fast) = fast_views.command_list(handle) {
+                fast.sync_root_sigs(cmd.bound_graphics_root_sig, cmd.bound_compute_root_sig);
+            }
+            com_ok(HRESULT_S_OK)
+        }
         Err(err) => com_err(&err),
     }
 }

@@ -9,6 +9,8 @@ mod blob_com;
 mod buffer_page_sync;
 #[forbid(unsafe_code)]
 mod buffer_stride_table;
+#[forbid(unsafe_code)]
+mod cmdlist_apply_ops;
 mod cmdlist_bind;
 mod cmdlist_bundle;
 mod cmdlist_com;
@@ -32,6 +34,15 @@ mod device_views;
 #[forbid(unsafe_code)]
 mod error;
 mod exports;
+#[forbid(unsafe_code)]
+mod fast_cmd_ops;
+mod fast_cmdlist;
+#[forbid(unsafe_code)]
+mod fast_cmdlist_apply;
+mod fast_cmdlist_decode;
+mod fast_device;
+#[forbid(unsafe_code)]
+mod fast_views;
 #[forbid(unsafe_code)]
 mod fence_cascade;
 #[forbid(unsafe_code)]
@@ -148,6 +159,9 @@ mod tests_console_samplers;
 #[cfg(test)]
 #[forbid(unsafe_code)]
 mod tests_copy_resource;
+#[cfg(test)]
+#[forbid(unsafe_code)]
+mod tests_fast_path;
 #[cfg(test)]
 mod tests_guarded_pages;
 #[cfg(test)]

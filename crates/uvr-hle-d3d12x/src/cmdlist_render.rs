@@ -4,18 +4,21 @@ use std::mem::size_of;
 
 use uvr_gfx_core::{ScissorOp, ViewportOp};
 use uvr_guest_mem::{arg_u32_at, read_f32_slice, read_slice, read_unaligned, validate_range};
-use uvr_runtime_core::{ComCallOutcome, DxMetricKind};
+use uvr_runtime_core::ComCallOutcome;
 
 use crate::abi::{D3D12_COMMAND_LIST_TYPE_BUNDLE, D3D12Rect, D3D12Viewport};
+use crate::cmdlist_apply_ops::{
+    apply_blend_factor, apply_clear_render_target_view, apply_scissor_rects, apply_stencil_ref,
+    apply_viewports,
+};
 use crate::cmdlist_com::require_open_cmd;
 use crate::error::{D3D12XError, HRESULT_E_INVALIDARG, HRESULT_S_OK};
 use crate::object_com::{com_err, com_ok};
-use crate::resource_materialize::mark_resource_attachment_usage;
-use crate::state::{ObjectTables, RecordedCmdOp};
+use crate::state::ObjectTables;
 use crate::state_services::D3D12XServices;
 
-const D3D12_MAX_ROOT_SIGNATURE_DWORDS: u32 = 64;
-const D3D12_MAX_VIEWPORTS_AND_SCISSORS: u32 = 16;
+pub(crate) const D3D12_MAX_ROOT_SIGNATURE_DWORDS: u32 = 64;
+pub(crate) const D3D12_MAX_VIEWPORTS_AND_SCISSORS: u32 = 16;
 
 pub(crate) enum ClearRectTarget {
     Full,
@@ -33,7 +36,7 @@ impl ClearRectTarget {
     }
 }
 
-fn read_validated_array<T: Copy>(count: u32, ptr: u64) -> Result<Vec<T>, D3D12XError> {
+pub(crate) fn read_validated_array<T: Copy>(count: u32, ptr: u64) -> Result<Vec<T>, D3D12XError> {
     if count == 0 {
         return Ok(Vec::new());
     }
@@ -90,20 +93,16 @@ pub(crate) fn read_clear_rects(
     }
 }
 
-pub(crate) fn cmd_rs_set_viewports(
-    tables: &mut ObjectTables,
-    handle: u64,
-    args: &[u64],
-) -> ComCallOutcome {
+pub(crate) fn decode_viewports(args: &[u64]) -> Result<Vec<ViewportOp>, ComCallOutcome> {
     let num = arg_u32_at(args, 0).unwrap_or(0);
     if num > D3D12_MAX_VIEWPORTS_AND_SCISSORS {
-        return com_ok(HRESULT_E_INVALIDARG);
+        return Err(com_ok(HRESULT_E_INVALIDARG));
     }
     let ptr = args.get(1).copied().unwrap_or(0);
     let Ok(raw_viewports) = read_validated_array::<D3D12Viewport>(num, ptr) else {
-        return com_ok(HRESULT_E_INVALIDARG);
+        return Err(com_ok(HRESULT_E_INVALIDARG));
     };
-    let viewports = raw_viewports
+    Ok(raw_viewports
         .into_iter()
         .map(|vp| ViewportOp {
             x: vp.top_left_x,
@@ -113,29 +112,31 @@ pub(crate) fn cmd_rs_set_viewports(
             min_depth: vp.min_depth,
             max_depth: vp.max_depth,
         })
-        .collect();
-    let cmd = match require_open_cmd(tables.command_lists.get_mut(&handle), handle) {
-        Ok(c) => c,
-        Err(outcome) => return outcome,
-    };
-    cmd.viewports = viewports;
-    com_ok(HRESULT_S_OK)
+        .collect())
 }
 
-pub(crate) fn cmd_rs_set_scissor_rects(
+pub(crate) fn cmd_rs_set_viewports(
     tables: &mut ObjectTables,
     handle: u64,
     args: &[u64],
 ) -> ComCallOutcome {
+    let viewports = match decode_viewports(args) {
+        Ok(vps) => vps,
+        Err(outcome) => return outcome,
+    };
+    apply_viewports(tables, handle, viewports)
+}
+
+pub(crate) fn decode_scissor_rects(args: &[u64]) -> Result<Vec<ScissorOp>, ComCallOutcome> {
     let num = arg_u32_at(args, 0).unwrap_or(0);
     if num > D3D12_MAX_VIEWPORTS_AND_SCISSORS {
-        return com_ok(HRESULT_E_INVALIDARG);
+        return Err(com_ok(HRESULT_E_INVALIDARG));
     }
     let ptr = args.get(1).copied().unwrap_or(0);
     let Ok(raw_rects) = read_validated_array::<D3D12Rect>(num, ptr) else {
-        return com_ok(HRESULT_E_INVALIDARG);
+        return Err(com_ok(HRESULT_E_INVALIDARG));
     };
-    let scissors = raw_rects
+    Ok(raw_rects
         .into_iter()
         .map(|rect| ScissorOp {
             x: rect.left,
@@ -143,13 +144,34 @@ pub(crate) fn cmd_rs_set_scissor_rects(
             width: u32::try_from(rect.right.saturating_sub(rect.left).max(0)).unwrap_or(0),
             height: u32::try_from(rect.bottom.saturating_sub(rect.top).max(0)).unwrap_or(0),
         })
-        .collect();
-    let cmd = match require_open_cmd(tables.command_lists.get_mut(&handle), handle) {
-        Ok(c) => c,
+        .collect())
+}
+
+pub(crate) fn cmd_rs_set_scissor_rects(
+    tables: &mut ObjectTables,
+    handle: u64,
+    args: &[u64],
+) -> ComCallOutcome {
+    let scissors = match decode_scissor_rects(args) {
+        Ok(rects) => rects,
         Err(outcome) => return outcome,
     };
-    cmd.scissors = scissors;
-    com_ok(HRESULT_S_OK)
+    apply_scissor_rects(tables, handle, scissors)
+}
+
+pub(crate) fn decode_blend_factor(args: &[u64]) -> Result<[f32; 4], ComCallOutcome> {
+    let ptr = args.first().copied().unwrap_or(0);
+    if ptr == 0 {
+        return Ok([1.0, 1.0, 1.0, 1.0]);
+    }
+    // SAFETY: Caller passed `BlendFactor` (`const FLOAT[4]`) for `OMSetBlendFactor`.
+    let Ok(values) = (unsafe { read_f32_slice(ptr, 4) }) else {
+        return Err(com_ok(HRESULT_E_INVALIDARG));
+    };
+    let [r, g, b, a] = values.as_slice() else {
+        return Err(com_ok(HRESULT_E_INVALIDARG));
+    };
+    Ok([*r, *g, *b, *a])
 }
 
 pub(crate) fn cmd_om_set_blend_factor(
@@ -157,25 +179,11 @@ pub(crate) fn cmd_om_set_blend_factor(
     handle: u64,
     args: &[u64],
 ) -> ComCallOutcome {
-    let ptr = args.first().copied().unwrap_or(0);
-    let factor = if ptr == 0 {
-        [1.0, 1.0, 1.0, 1.0]
-    } else {
-        // SAFETY: Caller passed `BlendFactor` (`const FLOAT[4]`) for `OMSetBlendFactor`.
-        let Ok(values) = (unsafe { read_f32_slice(ptr, 4) }) else {
-            return com_ok(HRESULT_E_INVALIDARG);
-        };
-        let [r, g, b, a] = values.as_slice() else {
-            return com_ok(HRESULT_E_INVALIDARG);
-        };
-        [*r, *g, *b, *a]
-    };
-    let cmd = match require_open_cmd(tables.command_lists.get_mut(&handle), handle) {
-        Ok(c) => c,
+    let factor = match decode_blend_factor(args) {
+        Ok(f) => f,
         Err(outcome) => return outcome,
     };
-    cmd.blend_factor = Some(factor);
-    com_ok(HRESULT_S_OK)
+    apply_blend_factor(tables, handle, factor)
 }
 
 pub(crate) fn cmd_om_set_stencil_ref(
@@ -183,13 +191,7 @@ pub(crate) fn cmd_om_set_stencil_ref(
     handle: u64,
     args: &[u64],
 ) -> ComCallOutcome {
-    let stencil_ref = arg_u32_at(args, 0).unwrap_or(0);
-    let cmd = match require_open_cmd(tables.command_lists.get_mut(&handle), handle) {
-        Ok(c) => c,
-        Err(outcome) => return outcome,
-    };
-    cmd.stencil_ref = Some(stencil_ref);
-    com_ok(HRESULT_S_OK)
+    apply_stencil_ref(tables, handle, arg_u32_at(args, 0).unwrap_or(0))
 }
 
 fn write_root_constants(
@@ -280,7 +282,7 @@ fn resolve_root_constant_target(
     Ok(RootConstantTarget::Bound { flat_offset })
 }
 
-fn record_root_constant_values(
+pub(crate) fn record_root_constant_values(
     tables: &mut ObjectTables,
     handle: u64,
     graphics: bool,
@@ -449,25 +451,12 @@ pub(crate) fn cmd_clear_render_target_view(
             view.resource_handle
                 .map(|res| (res, view.format, view.subresource))
         });
-    if let Some((res_h, _, _)) = rtv_target {
-        mark_resource_attachment_usage(tables, res_h, false);
-    }
-    let cmd = match require_open_cmd(tables.command_lists.get_mut(&handle), handle) {
-        Ok(c) => c,
-        Err(outcome) => return outcome,
-    };
-    let Some(rects) = target.into_rects() else {
-        return com_ok(HRESULT_S_OK);
-    };
-    if let Some((resource, view_format, subresource)) = rtv_target {
-        cmd.recorded_ops.push(RecordedCmdOp::ClearColor {
-            resource,
-            view_format,
-            color,
-            rects,
-            subresource,
-        });
-    }
-    services.record_dx_metric(DxMetricKind::Clear, 1);
-    com_ok(HRESULT_S_OK)
+    apply_clear_render_target_view(
+        services,
+        tables,
+        handle,
+        rtv_target,
+        color,
+        target.into_rects(),
+    )
 }

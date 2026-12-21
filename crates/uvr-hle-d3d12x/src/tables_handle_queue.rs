@@ -6,7 +6,6 @@ use std::sync::{Arc, Weak};
 use uvr_gfx_core::{BufferHandle, GraphicsDevice, SurfaceHandleOwner, Swapchain};
 use uvr_runtime_core::ComCallOutcome;
 
-use crate::abi::D3D12CommandQueueDesc;
 use crate::buffer_stride_table::BufferStrideTableReleaseToken;
 use crate::error::D3D12XError;
 use crate::fence_cascade::FenceAdvanceEffects;
@@ -15,7 +14,7 @@ use crate::queue_submit_prepare::PreparedExecution;
 use crate::state::RecordedCmdOp;
 use crate::tables_handle::D3D12TablesHandle;
 use crate::tables_msg::{
-    CollectedCommandLists, FenceQueryMsg, FenceSyncMsg, FenceTablesMsg, FenceWaitStep,
+    CollectedCommandLists, ComArgs, FenceQueryMsg, FenceSyncMsg, FenceTablesMsg, FenceWaitStep,
     PreparedPresent, QueueTablesMsg, SubmitCommitInput, SubmitSnapshotOutput, SubmitTablesMsg,
     SubmitTranslateInput, TablesMsg,
 };
@@ -31,7 +30,7 @@ impl D3D12TablesHandle {
             TablesMsg::Queue(Box::new(QueueTablesMsg::InvokeObjectSlot {
                 handle,
                 slot,
-                args: args.to_vec(),
+                args: ComArgs::from_slice(args),
                 reply,
             }))
         })
@@ -67,10 +66,6 @@ impl D3D12TablesHandle {
                 reply,
             }))
         })
-    }
-
-    pub(crate) fn queue_get_desc(&self, handle: u64) -> Result<D3D12CommandQueueDesc, D3D12XError> {
-        self.ask(|reply| TablesMsg::Queue(Box::new(QueueTablesMsg::GetDesc { handle, reply })))
     }
 
     pub(crate) fn record_frame_boundary(
@@ -285,19 +280,10 @@ impl D3D12TablesHandle {
             TablesMsg::Fence(FenceTablesMsg::Query(FenceQueryMsg::InvokeObjectSlot {
                 handle,
                 slot,
-                args: args.to_vec(),
+                args: ComArgs::from_slice(args),
                 reply,
             }))
         })
-    }
-
-    pub(crate) fn fence_get_creation_flags(&self, handle: u64) -> Result<u32, D3D12XError> {
-        self.ask(|reply| {
-            TablesMsg::Fence(FenceTablesMsg::Query(FenceQueryMsg::GetCreationFlags {
-                handle,
-                reply,
-            }))
-        })?
     }
 
     pub(crate) fn fence_get_completed_value(

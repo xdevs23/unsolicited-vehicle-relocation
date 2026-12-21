@@ -2,13 +2,17 @@
 
 use std::sync::Arc;
 
-use uvr_actor::{ActorHandle, Intake, OnceInit, ReplySender, spawn};
+use uvr_actor::{ActorHandle, AskError, Intake, OnceInit, ReplySender, SendError, spawn};
 use uvr_bridge_abi::ComInterfaceId;
 use uvr_gfx_core::{BufferHandle, ImageHandle, ImageUsageFlags};
 use uvr_runtime_core::{ComCallOutcome, ComInvokeContext, ComInvokeOutcome};
 
 use crate::abi::{D3D12Box, D3D12Range};
 use crate::error::D3D12XError;
+use crate::fast_cmd_ops::PipelinedCmdOp;
+use crate::fast_cmdlist::try_fast_command_list;
+use crate::fast_device::{try_fast_device, try_fast_simple};
+use crate::fast_views::FastTableViews;
 use crate::pso_resolve::ResolvedPipelineEntry;
 use crate::release::ReleaseOutcome;
 use crate::resource_image::{BackingCreateOutcome, ImageCommitOutcome, MaterializeStep};
@@ -20,12 +24,13 @@ use crate::state::{
 use crate::state_services::D3D12XServices;
 use crate::tables_actor::D3D12TablesActor;
 use crate::tables_msg::{
-    BufferUploadJob, ComTablesMsg, ExportTablesMsg, MaterializeTablesMsg, ResourceBufferBinding,
-    ResourceTablesMsg, ResourceWriteSubresourceOutcome, TablesMsg,
+    BufferUploadJob, ComArgs, ComTablesMsg, ExportTablesMsg, MaterializeTablesMsg,
+    ResourceBufferBinding, ResourceTablesMsg, ResourceWriteSubresourceOutcome, TablesMsg,
 };
 
 pub(crate) struct D3D12TablesHandle {
     services: D3D12XServices,
+    fast_views: FastTableViews,
     handle: OnceInit<ActorHandle<TablesMsg>>,
 }
 
@@ -33,12 +38,33 @@ impl D3D12TablesHandle {
     pub(crate) fn new(services: D3D12XServices) -> Self {
         Self {
             services,
+            fast_views: FastTableViews::new(),
             handle: OnceInit::new(),
         }
     }
 
+    pub(crate) fn fast_views(&self) -> &FastTableViews {
+        &self.fast_views
+    }
+
+    pub(crate) fn services(&self) -> &D3D12XServices {
+        &self.services
+    }
+
     pub(crate) fn is_started(&self) -> bool {
         self.handle.get().is_some()
+    }
+
+    fn actor_handle(&self) -> Result<&ActorHandle<TablesMsg>, D3D12XError> {
+        self.handle
+            .get_or_try_init(|| {
+                spawn(
+                    "uvr-d3d12-tables",
+                    Intake::unbounded(),
+                    D3D12TablesActor::new(self.services.clone(), self.fast_views.clone()),
+                )
+            })
+            .map_err(D3D12XError::ActorSpawn)
     }
 
     pub(crate) fn ask<R, F>(&self, build: F) -> Result<R, D3D12XError>
@@ -46,17 +72,27 @@ impl D3D12TablesHandle {
         F: FnOnce(ReplySender<R>) -> TablesMsg,
         R: Send + 'static,
     {
-        let handle = self
-            .handle
-            .get_or_try_init(|| {
-                spawn(
-                    "uvr-d3d12-tables",
-                    Intake::unbounded(),
-                    D3D12TablesActor::new(self.services.clone()),
-                )
-            })
-            .map_err(D3D12XError::ActorSpawn)?;
-        handle.ask(build).map_err(D3D12XError::from)
+        self.actor_handle()?.ask(build).map_err(D3D12XError::from)
+    }
+
+    pub(crate) fn tell(&self, message: TablesMsg) -> Result<(), D3D12XError> {
+        self.actor_handle()?.tell(message).map_err(|err| match err {
+            SendError::ActorStopped(_) => D3D12XError::ActorStopped(AskError::ActorStopped),
+            SendError::Full(_) => D3D12XError::ActorStopped(AskError::MailboxFull),
+            SendError::SelfCall(_) => D3D12XError::ActorStopped(AskError::SelfCall),
+        })
+    }
+
+    pub(crate) fn flush_command_list(
+        &self,
+        handle: u64,
+        extra: Option<PipelinedCmdOp>,
+    ) -> Result<ComCallOutcome, D3D12XError> {
+        self.ask(|reply| TablesMsg::FlushCommandList {
+            handle,
+            extra,
+            reply,
+        })
     }
 
     pub(crate) fn stop_and_wait(&self) {
@@ -74,11 +110,14 @@ impl D3D12TablesHandle {
         args: &[u64],
         ctx: ComInvokeContext,
     ) -> Result<ComInvokeOutcome, D3D12XError> {
+        if let Some(outcome) = try_fast_device(self, handle, slot, args, ctx) {
+            return Ok(outcome);
+        }
         self.ask(|reply| {
             TablesMsg::Com(ComTablesMsg::Device {
                 handle,
                 slot,
-                args: args.to_vec(),
+                args: ComArgs::from_slice(args),
                 ctx,
                 reply,
             })
@@ -92,11 +131,14 @@ impl D3D12TablesHandle {
         args: &[u64],
         ctx: ComInvokeContext,
     ) -> Result<ComInvokeOutcome, D3D12XError> {
+        if let Some(outcome) = try_fast_command_list(self, handle, slot, args, ctx) {
+            return Ok(outcome);
+        }
         self.ask(|reply| {
             TablesMsg::Com(ComTablesMsg::CommandList {
                 handle,
                 slot,
-                args: args.to_vec(),
+                args: ComArgs::from_slice(args),
                 ctx,
                 reply,
             })
@@ -110,12 +152,15 @@ impl D3D12TablesHandle {
         slot: u16,
         args: &[u64],
     ) -> Result<ComCallOutcome, D3D12XError> {
+        if let Some(outcome) = try_fast_simple(self, iface, handle, slot, args) {
+            return Ok(outcome);
+        }
         self.ask(|reply| {
             TablesMsg::Com(ComTablesMsg::Simple {
                 iface,
                 handle,
                 slot,
-                args: args.to_vec(),
+                args: ComArgs::from_slice(args),
                 reply,
             })
         })
@@ -178,7 +223,7 @@ impl D3D12TablesHandle {
             TablesMsg::Resource(ResourceTablesMsg::InvokePure {
                 handle,
                 slot,
-                args: args.to_vec(),
+                args: ComArgs::from_slice(args),
                 reply,
             })
         })

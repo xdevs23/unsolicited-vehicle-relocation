@@ -454,7 +454,7 @@ fn host_process_unreadable_middle_page_skips_only_hole_deterministically() {
 
 #[test]
 fn commit_digests_updates_in_place_when_unshared_and_cow_when_snapshot_held() {
-    let mut tables = ObjectTables::new();
+    let mut tables = ObjectTables::with_fast_views(crate::fast_views::FastTableViews::new());
     let dev_handle = 1u64;
     let gpu_buffer = buffer_handle(3);
     let mut dev = DeviceState::new(None, None);

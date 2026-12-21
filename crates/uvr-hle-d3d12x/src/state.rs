@@ -6,6 +6,7 @@ use std::num::NonZeroU64;
 use std::sync::{Arc, Weak};
 use std::time::Instant;
 
+use uvr_actor::DrainReceiver;
 use uvr_gfx_core::{
     BufferHandle, ContentDigest, DrawVariantKey, GraphicsDevice, ImageHandle,
     ImageSubresourceRange, ImageUsageFlags, InlineSamplerBinding, PipelineHandle, PipelineResolver,
@@ -20,6 +21,8 @@ use crate::abi::{
 };
 use crate::buffer_stride_table::{BufferStrideTableState, destroy_buffer_stride_table_buffer};
 use crate::error::D3D12XError;
+use crate::fast_cmd_ops::PipelinedCmdOp;
+use crate::fast_views::FastTableViews;
 use crate::global_va_table::{GlobalVaTableState, destroy_global_va_table_buffers};
 use crate::guids::Guid;
 use crate::pso_record::ShaderBytecodeStore;
@@ -315,6 +318,7 @@ pub struct CommandListState {
     pub bound_compute_root_sig: Option<u64>,
     pub bound_descriptor_heaps: Vec<u64>,
     pub upload_arena: Option<CommandListUploadArena>,
+    pub(crate) local_rx: Option<DrainReceiver<PipelinedCmdOp>>,
 }
 
 pub fn try_insert_unique<V>(
@@ -358,10 +362,11 @@ pub struct ObjectTables {
     pub deserializers: HashMap<u64, DeserializerState>,
     pub versioned_deserializers: HashMap<u64, VersionedDeserializerState>,
     pub(crate) shader_store: ShaderBytecodeStore,
+    pub(crate) fast_views: FastTableViews,
 }
 
 impl ObjectTables {
-    pub(crate) fn new() -> Self {
+    pub(crate) fn with_fast_views(fast_views: FastTableViews) -> Self {
         Self {
             next_id: Some(NonZeroU64::MIN),
             virtual_memory_configured: false,
@@ -381,6 +386,7 @@ impl ObjectTables {
             deserializers: HashMap::new(),
             versioned_deserializers: HashMap::new(),
             shader_store: ShaderBytecodeStore::new(),
+            fast_views,
         }
     }
 

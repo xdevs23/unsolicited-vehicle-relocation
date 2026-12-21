@@ -353,7 +353,7 @@ fn write_value_waits_for_gpu_completion_and_orders_before_queue_signal() {
 #[test]
 fn scarlett_depth_bounds_slot_70_and_wait_for_value_slots_73_74_work() {
     let services = D3D12XServices::new();
-    let mut tables = ObjectTables::new();
+    let mut tables = ObjectTables::with_fast_views(crate::fast_views::FastTableViews::new());
     let cmd_h = 10u64;
     assert!(
         insert_unique(

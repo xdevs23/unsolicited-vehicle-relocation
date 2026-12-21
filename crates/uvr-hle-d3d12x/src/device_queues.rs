@@ -22,6 +22,7 @@ use crate::abi::{
 };
 use crate::device_com::check_out_slot;
 use crate::error::{D3D12XError, HRESULT_E_INVALIDARG};
+use crate::fast_views::FastTableViews;
 use crate::object_com::{com_created, com_err, com_ok};
 use crate::state::{
     CommandAllocatorState, CommandListState, CommandQueueState, CommandSignatureState,
@@ -60,6 +61,7 @@ pub fn create_command_queue(
     if let Err(err) = insert_unique(&mut tables.command_queues, handle, state) {
         return com_err(&err);
     }
+    tables.fast_views.insert_command_queue(handle, desc);
     com_created(ComInterfaceId::D3D12CommandQueue, handle, out_arg)
 }
 
@@ -85,6 +87,7 @@ pub fn create_command_allocator(
     if let Err(err) = insert_unique(&mut tables.command_allocators, handle, state) {
         return com_err(&err);
     }
+    tables.fast_views.insert_command_allocator(handle);
     com_created(ComInterfaceId::D3D12CommandAllocator, handle, out_arg)
 }
 
@@ -215,16 +218,25 @@ fn insert_command_list(
         Ok(h) => h,
         Err(err) => return com_err(&err),
     };
-    let state = CommandListState::new(
+    let mut state = CommandListState::new(
         device_handle,
         list_type,
         allocator_handle,
         bound_pso,
         closed_initial,
     );
+    let (local_tx, local_rx) = FastTableViews::create_local_cmd_channel();
+    state.local_rx = Some(local_rx);
     if let Err(err) = insert_unique(&mut tables.command_lists, handle, state) {
         return com_err(&err);
     }
+    tables.fast_views.insert_command_list(
+        handle,
+        device_handle,
+        list_type,
+        closed_initial,
+        local_tx,
+    );
     com_created(ComInterfaceId::D3D12GraphicsCommandList, handle, out_arg)
 }
 
@@ -416,6 +428,7 @@ pub fn create_command_signature(
     if let Err(err) = insert_unique(&mut tables.command_signatures, handle, state) {
         return com_err(&err);
     }
+    tables.fast_views.insert_command_signature(handle);
     com_created(ComInterfaceId::D3D12CommandSignature, handle, out_arg)
 }
 

@@ -4,7 +4,6 @@
 mod indirect;
 
 use std::collections::HashMap;
-use std::mem::size_of;
 use std::sync::Arc;
 
 use uvr_gfx_core::{
@@ -14,8 +13,11 @@ use uvr_guest_mem::{arg_u32_at, read_unaligned};
 use uvr_runtime_core::{ComCallOutcome, DxMetricKind};
 
 use crate::abi::{D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, D3D12IndexBufferView, D3D12VertexBufferView};
+use crate::cmdlist_apply_ops::apply_primitive_topology;
 use crate::cmdlist_com::require_open_cmd;
 use crate::error::{D3D12XError, HRESULT_E_INVALIDARG, HRESULT_S_OK};
+use crate::fast_cmd_ops::DecodedIndirectArgs;
+use crate::fast_cmdlist::decode_vertex_buffers;
 use crate::object_com::{com_err, com_ok};
 use crate::pso_enums::{decode_dxgi_format, decode_primitive_topology};
 use crate::state::{
@@ -78,13 +80,11 @@ pub(crate) fn cmd_ia_set_primitive_topology(
     handle: u64,
     args: &[u64],
 ) -> ComCallOutcome {
-    let topology = decode_primitive_topology(arg_u32_at(args, 0).unwrap_or(0));
-    let cmd = match require_open_cmd(tables.command_lists.get_mut(&handle), handle) {
-        Ok(c) => c,
-        Err(outcome) => return outcome,
-    };
-    cmd.primitive_topology = Some(topology);
-    com_ok(HRESULT_S_OK)
+    apply_primitive_topology(
+        tables,
+        handle,
+        decode_primitive_topology(arg_u32_at(args, 0).unwrap_or(0)),
+    )
 }
 
 pub(crate) fn find_bound_sampler_heap(
@@ -222,6 +222,21 @@ fn push_recorded_draw_op(
     }
 }
 
+pub(crate) fn decode_indirect_args(
+    args: &[u64],
+) -> Result<Option<DecodedIndirectArgs>, ComCallOutcome> {
+    indirect::decode_indirect_args(args)
+}
+
+pub(crate) fn apply_execute_indirect(
+    services: &D3D12XServices,
+    tables: &mut ObjectTables,
+    handle: u64,
+    decoded: DecodedIndirectArgs,
+) -> ComCallOutcome {
+    indirect::apply_execute_indirect(services, tables, handle, decoded)
+}
+
 pub(crate) fn cmd_execute_indirect(
     services: &D3D12XServices,
     tables: &mut ObjectTables,
@@ -297,21 +312,11 @@ pub(crate) fn cmd_record_draw_touch(
     com_ok(HRESULT_S_OK)
 }
 
-pub(crate) fn cmd_ia_set_index_buffer(
+pub(crate) fn apply_index_buffer(
     tables: &mut ObjectTables,
     handle: u64,
-    args: &[u64],
+    view: Option<D3D12IndexBufferView>,
 ) -> ComCallOutcome {
-    let view_ptr = args.first().copied().unwrap_or(0);
-    let view = if view_ptr == 0 {
-        None
-    } else {
-        // SAFETY: Caller passed `pView` as `const D3D12_INDEX_BUFFER_VIEW *`.
-        let Ok(v) = (unsafe { read_unaligned::<D3D12IndexBufferView>(view_ptr) }) else {
-            return com_ok(HRESULT_E_INVALIDARG);
-        };
-        Some(v)
-    };
     let device_handle = {
         let cmd = match require_open_cmd(tables.command_lists.get_mut(&handle), handle) {
             Ok(c) => c,
@@ -335,6 +340,24 @@ pub(crate) fn cmd_ia_set_index_buffer(
         cmd.bound_index_buffer = bound_ib;
     }
     com_ok(HRESULT_S_OK)
+}
+
+pub(crate) fn cmd_ia_set_index_buffer(
+    tables: &mut ObjectTables,
+    handle: u64,
+    args: &[u64],
+) -> ComCallOutcome {
+    let view_ptr = args.first().copied().unwrap_or(0);
+    let view = if view_ptr == 0 {
+        None
+    } else {
+        // SAFETY: Caller passed `pView` as `const D3D12_INDEX_BUFFER_VIEW *`.
+        let Ok(v) = (unsafe { read_unaligned::<D3D12IndexBufferView>(view_ptr) }) else {
+            return com_ok(HRESULT_E_INVALIDARG);
+        };
+        Some(v)
+    };
+    apply_index_buffer(tables, handle, view)
 }
 
 fn apply_vertex_buffer_views(
@@ -390,55 +413,19 @@ fn apply_vertex_buffer_views(
     Ok(())
 }
 
-pub(crate) fn cmd_ia_set_vertex_buffers(
+pub(crate) fn apply_vertex_buffers(
     tables: &mut ObjectTables,
     handle: u64,
-    args: &[u64],
+    start_slot_usize: usize,
+    end_slot_usize: usize,
+    views: Option<&[D3D12VertexBufferView]>,
 ) -> ComCallOutcome {
-    let start_slot = arg_u32_at(args, 0).unwrap_or(0);
-    let Some(num_views) = arg_u32_at(args, 1) else {
-        return com_ok(HRESULT_E_INVALIDARG);
-    };
-    if num_views == 0 {
-        return com_ok(HRESULT_S_OK);
-    }
-    let Some(end_slot_u32) = start_slot.checked_add(num_views) else {
-        return com_ok(HRESULT_E_INVALIDARG);
-    };
-    let (Ok(start_slot_usize), Ok(end_slot_usize)) =
-        (usize::try_from(start_slot), usize::try_from(end_slot_u32))
-    else {
-        return com_ok(HRESULT_E_INVALIDARG);
-    };
-    let views_ptr = args.get(2).copied().unwrap_or(0);
-    let mut views = Vec::new();
-    if views_ptr != 0 {
-        let Ok(stride) = u64::try_from(size_of::<D3D12VertexBufferView>()) else {
-            return com_err(&D3D12XError::InvalidArgument);
-        };
-        for idx in 0..num_views {
-            let Some(addr) = u64::from(idx)
-                .checked_mul(stride)
-                .and_then(|off| views_ptr.checked_add(off))
-            else {
-                return com_err(&D3D12XError::InvalidArgument);
-            };
-            // SAFETY: Caller guarantees `pViews` points to `num_views` readable `D3D12_VERTEX_BUFFER_VIEW` items.
-            let Ok(view) = (unsafe { read_unaligned::<D3D12VertexBufferView>(addr) }) else {
-                return com_err(&D3D12XError::InvalidArgument);
-            };
-            if views.try_reserve(1).is_err() {
-                return com_err(&D3D12XError::OutOfMemory);
-            }
-            views.push(view);
-        }
-    }
-
     let Some(device_handle) = tables.command_lists.get(&handle).map(|c| c.device_handle) else {
         return com_err(&D3D12XError::UnknownHandle { handle });
     };
+    let views_slice = views.unwrap_or(&[]);
     let resolved_vbs: Vec<Option<BoundVertexBuffer>> = match tables.devices.get(&device_handle) {
-        Some(dev) => views
+        Some(dev) => views_slice
             .iter()
             .map(|view| {
                 resolve_buffer_source(&dev.va_map, view.buffer_location, view.size_in_bytes).map(
@@ -450,7 +437,7 @@ pub(crate) fn cmd_ia_set_vertex_buffers(
                 )
             })
             .collect(),
-        None => vec![None; views.len()],
+        None => vec![None; views_slice.len()],
     };
     let cmd = match require_open_cmd(tables.command_lists.get_mut(&handle), handle) {
         Ok(c) => c,
@@ -460,11 +447,29 @@ pub(crate) fn cmd_ia_set_vertex_buffers(
         cmd,
         start_slot_usize,
         end_slot_usize,
-        &views,
+        views_slice,
         &resolved_vbs,
-        views_ptr == 0,
+        views.is_none(),
     ) {
         Ok(()) => com_ok(HRESULT_S_OK),
         Err(err) => com_err(&err),
+    }
+}
+
+pub(crate) fn cmd_ia_set_vertex_buffers(
+    tables: &mut ObjectTables,
+    handle: u64,
+    args: &[u64],
+) -> ComCallOutcome {
+    match decode_vertex_buffers(args) {
+        Ok(Some(decoded)) => apply_vertex_buffers(
+            tables,
+            handle,
+            decoded.start_slot,
+            decoded.end_slot,
+            decoded.views.as_deref(),
+        ),
+        Ok(None) => com_ok(HRESULT_S_OK),
+        Err(outcome) => outcome,
     }
 }

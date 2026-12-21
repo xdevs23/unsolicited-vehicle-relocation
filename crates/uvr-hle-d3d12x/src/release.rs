@@ -99,6 +99,7 @@ impl ReleaseOutcome {
 }
 
 pub(crate) fn remove_resource(tables: &mut ObjectTables, handle: u64) -> ReleaseOutcome {
+    tables.fast_views.remove_resource(handle);
     let Some(res) = tables.resources.remove(&handle) else {
         return ReleaseOutcome::empty();
     };
@@ -174,6 +175,7 @@ pub(crate) fn remove_resource(tables: &mut ObjectTables, handle: u64) -> Release
 }
 
 fn remove_device(tables: &mut ObjectTables, handle: u64) -> ReleaseOutcome {
+    tables.fast_views.remove_device(handle);
     let Some(mut dev) = tables.devices.remove(&handle) else {
         return ReleaseOutcome::empty();
     };
@@ -181,6 +183,7 @@ fn remove_device(tables: &mut ObjectTables, handle: u64) -> ReleaseOutcome {
     dev.placed_srv_image_keys.clear();
     let mut placed_resources = Vec::new();
     for res_handle in placed_handles {
+        tables.fast_views.remove_resource(res_handle);
         let Some(res) = tables.resources.remove(&res_handle) else {
             continue;
         };
@@ -214,6 +217,7 @@ fn remove_device(tables: &mut ObjectTables, handle: u64) -> ReleaseOutcome {
 }
 
 fn remove_descriptor_heap(tables: &mut ObjectTables, handle: u64) -> ReleaseOutcome {
+    tables.fast_views.remove_descriptor_heap(handle);
     let Some(mut heap) = tables.descriptor_heaps.remove(&handle) else {
         return ReleaseOutcome::empty();
     };
@@ -226,10 +230,20 @@ fn remove_descriptor_heap(tables: &mut ObjectTables, handle: u64) -> ReleaseOutc
             D3D12_DESCRIPTOR_HEAP_TYPE_RTV => {
                 dev.rtv_views
                     .retain(|&h, _| h < heap.cpu_start || h >= heap.cpu_end);
+                tables.fast_views.retain_rtv_views_outside(
+                    heap.device_handle,
+                    heap.cpu_start,
+                    heap.cpu_end,
+                );
             }
             D3D12_DESCRIPTOR_HEAP_TYPE_DSV => {
                 dev.dsv_views
                     .retain(|&h, _| h < heap.cpu_start || h >= heap.cpu_end);
+                tables.fast_views.retain_dsv_views_outside(
+                    heap.device_handle,
+                    heap.cpu_start,
+                    heap.cpu_end,
+                );
             }
             D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER => {
                 dev.sampler_views
@@ -270,6 +284,7 @@ pub(crate) fn remove_com_object(
             drop(tables.versioned_deserializers.remove(&handle));
         }
         Some(ComInterfaceId::D3D12Heap) => {
+            tables.fast_views.remove_heap(handle);
             if let Some(heap) = tables.heaps.remove(&handle)
                 && let Some(dev) = tables.devices.get_mut(&heap.device_handle)
                 && dev.va_map.release_va(heap.base_va).is_none()
@@ -280,11 +295,16 @@ pub(crate) fn remove_com_object(
                 );
             }
         }
-        Some(ComInterfaceId::D3D12CommandQueue) => drop(tables.command_queues.remove(&handle)),
+        Some(ComInterfaceId::D3D12CommandQueue) => {
+            tables.fast_views.remove_command_queue(handle);
+            drop(tables.command_queues.remove(&handle));
+        }
         Some(ComInterfaceId::D3D12CommandAllocator) => {
+            tables.fast_views.remove_command_allocator(handle);
             drop(tables.command_allocators.remove(&handle));
         }
         Some(ComInterfaceId::D3D12GraphicsCommandList) => {
+            tables.fast_views.remove_command_list(handle);
             let host_free = tables
                 .command_lists
                 .remove(&handle)
@@ -300,6 +320,7 @@ pub(crate) fn remove_com_object(
             };
         }
         Some(ComInterfaceId::D3D12Fence) => {
+            tables.fast_views.remove_fence(handle);
             drop(tables.fences.remove(&handle));
             return ReleaseOutcome {
                 cleanup: None,
@@ -307,10 +328,14 @@ pub(crate) fn remove_com_object(
                 removed_fence: true,
             };
         }
-        Some(ComInterfaceId::D3D12RootSignature) => drop(tables.root_signatures.remove(&handle)),
+        Some(ComInterfaceId::D3D12RootSignature) => {
+            tables.fast_views.remove_root_signature(handle);
+            drop(tables.root_signatures.remove(&handle));
+        }
         Some(ComInterfaceId::D3D12PipelineState) => drop(tables.pipeline_states.remove(&handle)),
         Some(ComInterfaceId::D3D12QueryHeap) => drop(tables.query_heaps.remove(&handle)),
         Some(ComInterfaceId::D3D12CommandSignature) => {
+            tables.fast_views.remove_command_signature(handle);
             drop(tables.command_signatures.remove(&handle));
         }
         _ => {}

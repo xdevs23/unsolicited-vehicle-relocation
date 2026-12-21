@@ -128,7 +128,7 @@ pub(crate) fn attach_deferred_signal(
         if let Some(target) = tables.fences.get_mut(&deferred.target_fence)
             && target.completed_value() < deferred.target_value
         {
-            target.pending_signals.push(PendingFenceSignal {
+            target.push_pending_signal(PendingFenceSignal {
                 value: deferred.target_value,
                 tickets: incomplete.clone(),
                 required_write_seq: deferred.required_write_seq,
@@ -212,7 +212,11 @@ pub(crate) fn refresh_fence_and_cascade(
                 remaining.push(sig);
             }
         }
-        fence.pending_signals = remaining;
+        if completed > prev {
+            fence.pending_signals = remaining;
+        } else {
+            fence.replace_pending_signals(remaining);
+        }
         (prev, completed)
     };
     if completed > prev {

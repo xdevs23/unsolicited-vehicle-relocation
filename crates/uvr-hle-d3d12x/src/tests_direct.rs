@@ -20,6 +20,7 @@ use crate::blob_com::{
 use crate::cmdlist_com::invoke_command_list;
 use crate::device_com::invoke_device;
 use crate::error::{D3D12XError, HRESULT_E_INVALIDARG, HRESULT_E_POINTER, HRESULT_S_OK};
+use crate::fast_views::FastTableViews;
 use crate::fence_com::invoke_command_allocator;
 use crate::heap_com::{invoke_descriptor_heap, invoke_heap};
 use crate::object_com::{com_err, com_not_impl, com_ok};
@@ -42,7 +43,7 @@ impl DirectTables {
     pub(crate) fn new() -> Self {
         Self {
             services: D3D12XServices::new(),
-            tables: ObjectTables::new(),
+            tables: ObjectTables::with_fast_views(FastTableViews::new()),
         }
     }
 
