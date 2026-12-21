@@ -138,6 +138,7 @@ fn feature_availability_matches_implemented_xgr_subsystems() {
         XGameRuntimeFeature::XSystem,
         XGameRuntimeFeature::XTaskQueue,
         XGameRuntimeFeature::XUser,
+        XGameRuntimeFeature::XError,
     ];
     for feature in available {
         let raw = feature as u32;
@@ -152,7 +153,6 @@ fn feature_availability_matches_implemented_xgr_subsystems() {
         XGameRuntimeFeature::XGameUI,
         XGameRuntimeFeature::XLauncher,
         XGameRuntimeFeature::XThread,
-        XGameRuntimeFeature::XError,
         XGameRuntimeFeature::XGameEvent,
     ];
     for feature in unavailable {
