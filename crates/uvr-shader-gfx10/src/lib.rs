@@ -123,6 +123,8 @@ mod tests_exec_waterfall;
 #[cfg(test)]
 mod tests_flat_atomics;
 #[cfg(test)]
+mod tests_frag_opcodes;
+#[cfg(test)]
 mod tests_gfx10_ops;
 #[cfg(test)]
 mod tests_gfx10_ops_vector;

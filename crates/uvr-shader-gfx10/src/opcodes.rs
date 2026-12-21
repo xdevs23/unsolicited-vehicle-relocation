@@ -234,6 +234,11 @@ pub enum VopcKind {
         predicate: ComparePredicate,
         writes_exec: bool,
     },
+    FloatOrdered {
+        scalar: ScalarType,
+        unordered: bool,
+        writes_exec: bool,
+    },
     ConstBool {
         value: bool,
         writes_exec: bool,
@@ -275,25 +280,33 @@ const fn int_vopc_predicate(cond: u8) -> Option<ComparePredicate> {
 }
 
 const fn decode_float_vopc(scalar: ScalarType, cond: u8, writes_exec: bool) -> Option<VopcKind> {
-    if cond == 0 {
-        return Some(VopcKind::ConstBool {
+    match cond {
+        0 => Some(VopcKind::ConstBool {
             value: false,
             writes_exec,
-        });
-    }
-    if cond == 15 {
-        return Some(VopcKind::ConstBool {
-            value: true,
-            writes_exec,
-        });
-    }
-    match float_vopc_predicate(cond) {
-        Some(predicate) => Some(VopcKind::Compare {
+        }),
+        7 => Some(VopcKind::FloatOrdered {
             scalar,
-            predicate,
+            unordered: false,
             writes_exec,
         }),
-        None => None,
+        8 => Some(VopcKind::FloatOrdered {
+            scalar,
+            unordered: true,
+            writes_exec,
+        }),
+        15 => Some(VopcKind::ConstBool {
+            value: true,
+            writes_exec,
+        }),
+        _ => match float_vopc_predicate(cond) {
+            Some(predicate) => Some(VopcKind::Compare {
+                scalar,
+                predicate,
+                writes_exec,
+            }),
+            None => None,
+        },
     }
 }
 
@@ -370,6 +383,9 @@ pub const fn vopc_writes_exec(op: u8) -> bool {
         decode_vopc_op(op),
         Some(
             VopcKind::Compare {
+                writes_exec: true,
+                ..
+            } | VopcKind::FloatOrdered {
                 writes_exec: true,
                 ..
             } | VopcKind::ConstBool {

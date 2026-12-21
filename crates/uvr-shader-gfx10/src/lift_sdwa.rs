@@ -53,10 +53,16 @@ const fn sdwa_op_unsupported(op: u16) -> bool {
 fn vop_src_is_half16(op: u16, is_src1: bool) -> bool {
     if op < VOP2_BASE {
         return match decode_vopc_op(op.to_le_bytes()[0]) {
-            Some(VopcKind::Compare {
-                scalar: ScalarType::F16 | ScalarType::I16 | ScalarType::U16,
-                ..
-            }) => true,
+            Some(
+                VopcKind::Compare {
+                    scalar: ScalarType::F16 | ScalarType::I16 | ScalarType::U16,
+                    ..
+                }
+                | VopcKind::FloatOrdered {
+                    scalar: ScalarType::F16,
+                    ..
+                },
+            ) => true,
             Some(VopcKind::Class {
                 scalar: ScalarType::F16,
                 ..

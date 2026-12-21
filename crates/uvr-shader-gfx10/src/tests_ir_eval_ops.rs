@@ -200,6 +200,7 @@ pub(crate) fn eval_compare(
                 ComparePredicate::Ne | ComparePredicate::OrderedNe => {
                     a.partial_cmp(&b).is_some_and(|ord| !ord.is_eq())
                 }
+                ComparePredicate::UnorderedNe => a.partial_cmp(&b).is_none_or(|ord| !ord.is_eq()),
                 other => panic!("unexpected float predicate {other:?}"),
             }
         }

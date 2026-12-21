@@ -13,6 +13,10 @@ use crate::descriptor_track::{
 use crate::lift::LiftContext;
 use crate::lift_atomic::{is_buffer_atomic32_op, lift_mubuf_atomic};
 use crate::lift_dispatch::dispatch_bindings;
+use crate::lift_ds_sub_dword::{
+    SubDwordOp, SubDwordReadSpec, align_dword_and_bit_shift, classify_flat_sub_dword,
+    extract_and_write_sub_dword,
+};
 use crate::lift_global::try_lift_smem_global_load;
 use crate::operand::{SMEM_SOFFSET_M0, SMEM_SOFFSET_NULL, ScalarDst, SrcOperand};
 use crate::root_user_data::lift_sampler_heap_fetch;
@@ -366,6 +370,39 @@ fn lift_buffer_io(
     )
 }
 
+fn lift_mubuf_sub_dword_load(
+    ctx: &mut LiftContext<'_>,
+    cur_block: &mut BlockId,
+    args: &BufferArgs,
+    spec: SubDwordReadSpec,
+    pc: usize,
+) -> Result<(), ShaderError> {
+    let bindings = ctx.resolve_descriptor_slots(pc, args.srsrc, 4)?;
+    let shared_off = (!args.idxen).then(|| compute_buffer_offset(ctx, *cur_block, args, 0, 1));
+    dispatch_bindings(
+        ctx,
+        cur_block,
+        args.srsrc,
+        &bindings,
+        |ctx, blk, binding_index| {
+            let base_off = shared_off
+                .unwrap_or_else(|| compute_buffer_offset(ctx, *blk, args, binding_index, 1));
+            let (aligned_off, bit_shift) =
+                align_dword_and_bit_shift(ctx, *blk, base_off, spec.width);
+            let word = ctx.ssa.emit(
+                *blk,
+                IrType::Scalar(ScalarType::U32),
+                IrOp::BufferLoad {
+                    binding_index,
+                    byte_offset: aligned_off,
+                },
+            );
+            extract_and_write_sub_dword(ctx, *blk, word, bit_shift, args.vdata, spec);
+            Ok(())
+        },
+    )
+}
+
 pub fn lift_mubuf(
     ctx: &mut LiftContext<'_>,
     cur_block: &mut BlockId,
@@ -377,6 +414,11 @@ pub fn lift_mubuf(
     }
     if is_buffer_atomic32_op(args.op) {
         return lift_mubuf_atomic(ctx, cur_block, args, pc);
+    }
+    if matches!(args.op, 0x09 | 0x0B | 0x20..=0x25)
+        && let Some(SubDwordOp::Read(spec)) = classify_flat_sub_dword(args.op)
+    {
+        return lift_mubuf_sub_dword_load(ctx, cur_block, args, spec, pc);
     }
     let (is_store, dwords) = match args.op {
         0x00 | 0x08 | 0x0A | 0x0C => (false, 1u8),

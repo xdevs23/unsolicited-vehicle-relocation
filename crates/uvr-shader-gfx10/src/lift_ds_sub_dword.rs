@@ -224,7 +224,7 @@ const fn classify_sub_dword_ds(op: u8) -> Option<SubDwordOp> {
     }
 }
 
-fn align_dword_and_bit_shift(
+pub(crate) fn align_dword_and_bit_shift(
     ctx: &mut LiftContext<'_>,
     block: BlockId,
     byte_off: ValueId,

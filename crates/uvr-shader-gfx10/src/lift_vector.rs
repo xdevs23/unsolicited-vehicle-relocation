@@ -64,6 +64,39 @@ pub(crate) fn emit_ballot_masked(
     ctx.mask_ballot_with_exec(block, raw)
 }
 
+fn eval_vopc_operands(
+    ctx: &mut LiftContext<'_>,
+    block: BlockId,
+    args: &VopArgs,
+    scalar: ScalarType,
+) -> (ValueId, ValueId) {
+    let s1 = args.src1.unwrap_or(SrcOperand::Null);
+    let opsel = args.modifiers.opsel;
+    match scalar {
+        ScalarType::U16 | ScalarType::I16 => {
+            let signed = scalar == ScalarType::I16;
+            (
+                eval_src_int16_in_32(ctx, block, args.src0, opsel & 0x1 != 0, signed),
+                eval_src_int16_in_32(ctx, block, s1, opsel & 0x2 != 0, signed),
+            )
+        }
+        ScalarType::F16 => (
+            eval_src_f16_opsel(
+                ctx,
+                block,
+                args.src0,
+                opsel & 0x1 != 0,
+                args.modifiers.src[0],
+            ),
+            eval_src_f16_opsel(ctx, block, s1, opsel & 0x2 != 0, args.modifiers.src[1]),
+        ),
+        _ => (
+            ctx.eval_src_mod(block, args.src0, scalar, args.modifiers.src[0]),
+            ctx.eval_src_mod(block, s1, scalar, args.modifiers.src[1]),
+        ),
+    }
+}
+
 fn lift_vopc(
     ctx: &mut LiftContext<'_>,
     block: BlockId,
@@ -84,40 +117,24 @@ fn lift_vopc(
             predicate,
             writes_exec,
         } => {
-            let s1 = args.src1.unwrap_or(SrcOperand::Null);
-            let opsel = args.modifiers.opsel;
-            let (lhs, rhs) = match scalar {
-                ScalarType::U16 | ScalarType::I16 => {
-                    let signed = scalar == ScalarType::I16;
-                    (
-                        eval_src_int16_in_32(ctx, block, args.src0, opsel & 0x1 != 0, signed),
-                        eval_src_int16_in_32(ctx, block, s1, opsel & 0x2 != 0, signed),
-                    )
-                }
-                ScalarType::F16 => (
-                    eval_src_f16_opsel(
-                        ctx,
-                        block,
-                        args.src0,
-                        opsel & 0x1 != 0,
-                        args.modifiers.src[0],
-                    ),
-                    eval_src_f16_opsel(ctx, block, s1, opsel & 0x2 != 0, args.modifiers.src[1]),
-                ),
-                _ => (
-                    ctx.eval_src_mod(block, args.src0, scalar, args.modifiers.src[0]),
-                    ctx.eval_src_mod(block, s1, scalar, args.modifiers.src[1]),
-                ),
+            let (lhs, rhs) = eval_vopc_operands(ctx, block, args, scalar);
+            let cmp = emit_cmp(ctx, block, predicate, lhs, rhs);
+            (emit_ballot_masked(ctx, block, cmp), writes_exec)
+        }
+        VopcKind::FloatOrdered {
+            scalar,
+            unordered,
+            writes_exec,
+        } => {
+            let (lhs, rhs) = eval_vopc_operands(ctx, block, args, scalar);
+            let (predicate, combine) = if unordered {
+                (ComparePredicate::UnorderedNe, BinaryOp::BitOr)
+            } else {
+                (ComparePredicate::OrderedEq, BinaryOp::BitAnd)
             };
-            let cmp = ctx.ssa.emit(
-                block,
-                IrType::Scalar(ScalarType::Bool),
-                IrOp::Compare {
-                    predicate,
-                    lhs,
-                    rhs,
-                },
-            );
+            let lhs_test = emit_cmp(ctx, block, predicate, lhs, lhs);
+            let rhs_test = emit_cmp(ctx, block, predicate, rhs, rhs);
+            let cmp = emit_bin(ctx, block, ScalarType::Bool, combine, lhs_test, rhs_test);
             (emit_ballot_masked(ctx, block, cmp), writes_exec)
         }
         VopcKind::ConstBool { value, writes_exec } => {

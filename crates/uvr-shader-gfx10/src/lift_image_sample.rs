@@ -161,7 +161,7 @@ fn resolve_sample_lod(
             layout.coord_end,
             ScalarType::F32,
         ))),
-        5 => {
+        5 | 6 => {
             if ctx.container.stage != ShaderStage::Fragment {
                 return Err(ShaderError::UnsupportedInstruction {
                     opcode: u32::from(args.op),
@@ -176,7 +176,7 @@ fn resolve_sample_lod(
                 ScalarType::F32,
             )))
         }
-        2 => {
+        2 | 3 => {
             let dx = build_coord_vector(
                 ctx,
                 block,
@@ -327,7 +327,7 @@ pub fn lift_mimg_sample_or_gather(
     let is_gather = args.op >= 0x40;
     let sub = args.op & 0x07;
     let gather_dim_ok = matches!(dim, ImageDim::D2 | ImageDim::D2Array | ImageDim::Cube);
-    if dim.is_msaa() || matches!(sub, 1 | 3 | 6) || (is_gather && (sub == 2 || !gather_dim_ok)) {
+    if dim.is_msaa() || (is_gather && (matches!(sub, 2 | 3) || !gather_dim_ok)) {
         return Err(ShaderError::UnsupportedInstruction {
             opcode: u32::from(args.op),
             offset: pc,
@@ -336,8 +336,8 @@ pub fn lift_mimg_sample_or_gather(
     let coord_lanes = dim.coord_lanes();
     let has_offset = (args.op & 0x10) != 0;
     let has_compare = (args.op & 0x08) != 0;
-    let has_bias = sub == 5;
-    let has_derivs = !is_gather && sub == 2;
+    let has_bias = matches!(sub, 5 | 6);
+    let has_derivs = !is_gather && matches!(sub, 2 | 3);
     let (sample_offset, gather_offset) =
         resolve_sample_offsets(ctx, *cur_block, args, dim, is_gather, has_offset, pc)?;
     let dref = has_compare.then(|| {

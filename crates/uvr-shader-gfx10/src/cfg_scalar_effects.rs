@@ -118,10 +118,16 @@ pub(crate) const fn is_known_sopc(op: u8) -> bool {
 const fn vop_src_widths(op: u16, lane_width: u8) -> (u8, u8, u8) {
     if op < VOP2_BASE {
         return match decode_vopc_op(op.to_le_bytes()[0]) {
-            Some(VopcKind::Compare {
-                scalar: ScalarType::F64 | ScalarType::I64 | ScalarType::U64,
-                ..
-            }) => (2, 2, 1),
+            Some(
+                VopcKind::Compare {
+                    scalar: ScalarType::F64 | ScalarType::I64 | ScalarType::U64,
+                    ..
+                }
+                | VopcKind::FloatOrdered {
+                    scalar: ScalarType::F64,
+                    ..
+                },
+            ) => (2, 2, 1),
             Some(VopcKind::Class {
                 scalar: ScalarType::F64,
                 ..
