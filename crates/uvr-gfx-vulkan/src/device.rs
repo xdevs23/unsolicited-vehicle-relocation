@@ -189,9 +189,7 @@ fn build_submitter_config(
     let limits = &probed.capabilities.limits;
     let graphics_timestamp_valid_bits = probed
         .capabilities
-        .queue_families
-        .iter()
-        .find(|f| f.family_index == probed.queue_selection.graphics)
+        .primary_graphics_queue_family()
         .map_or(0, |f| f.timestamp_valid_bits);
     let timestamp_query = if graphics_timestamp_valid_bits > 0 {
         TimestampQueryConfig {

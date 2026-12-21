@@ -47,20 +47,14 @@ pub(crate) fn run_tier2_work(
 ) -> Result<CompletedTier2, Tier2Key> {
     let started = Instant::now();
     match build_tier2_pipeline(env, job) {
-        Ok(built) => {
-            let elapsed = started.elapsed();
-            let build_us = u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX);
-            let compile_nanos = u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX);
-            Ok(CompletedTier2 {
-                key: job.key,
-                handle: built.handle,
-                build_us,
-                compile_nanos,
-                strategy: built.strategy,
-                profile: built.profile,
-                ir_chars: built.ir_chars,
-            })
-        }
+        Ok(built) => Ok(CompletedTier2 {
+            key: job.key,
+            handle: built.handle,
+            compile_duration: started.elapsed(),
+            strategy: built.strategy,
+            profile: built.profile,
+            ir_chars: built.ir_chars,
+        }),
         Err(err) => {
             eprintln!(
                 "uvr-shader-tiers: tier2 optimization failed for {}: {err}",

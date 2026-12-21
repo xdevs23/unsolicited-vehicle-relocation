@@ -87,9 +87,9 @@ fn rewrite_stage_inline_samplers(
     remap.into_iter().collect()
 }
 
-pub fn assign_pipeline_inline_samplers(
-    modules: &mut [IrModule],
-) -> Result<PipelineInlineSamplers, GfxError> {
+fn collect_inline_sampler_slots(
+    modules: &[IrModule],
+) -> Result<(HashMap<SamplerDesc, u32>, Vec<InlineSamplerBinding>), GfxError> {
     let mut stage_order: Vec<usize> = (0..modules.len()).collect();
     stage_order.sort_by_key(|&idx| (modules[idx].stage.rank(), idx));
 
@@ -129,6 +129,13 @@ pub fn assign_pipeline_inline_samplers(
         }
     }
 
+    Ok((slot_by_desc, assigned_bindings))
+}
+
+pub fn assign_pipeline_inline_samplers(
+    modules: &mut [IrModule],
+) -> Result<PipelineInlineSamplers, GfxError> {
+    let (slot_by_desc, assigned_bindings) = collect_inline_sampler_slots(modules)?;
     if assigned_bindings.is_empty() {
         return Ok(PipelineInlineSamplers {
             stage_remaps: vec![Vec::new(); modules.len()],
@@ -145,4 +152,16 @@ pub fn assign_pipeline_inline_samplers(
         stage_remaps,
         bindings: assigned_bindings,
     })
+}
+
+pub fn rewrite_pipeline_inline_samplers(modules: &mut [IrModule]) -> Result<(), GfxError> {
+    let (slot_by_desc, assigned_bindings) = collect_inline_sampler_slots(modules)?;
+    if assigned_bindings.is_empty() {
+        return Ok(());
+    }
+    for module in modules {
+        let remap = rewrite_stage_inline_samplers(module, &slot_by_desc);
+        drop(remap);
+    }
+    Ok(())
 }

@@ -52,6 +52,12 @@ pub enum MockCacheHitKind {
     Compute,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct MockTimestampState {
+    pub enabled: bool,
+    pub fail_drain: bool,
+}
+
 #[derive(Clone, Default)]
 pub struct MockDeviceCounters {
     pub next_id: u64,
@@ -75,6 +81,8 @@ pub struct MockDeviceCounters {
     pub monolithic_created: usize,
     pub compute_created: usize,
     pub pipelines_destroyed: usize,
+    pub destroyed_pipeline_handles: Vec<PipelineHandle>,
+    pub refresh_budget_calls: usize,
     pub memory_budgets: Option<Vec<MemoryBudget>>,
     pub memory_pressure: Option<MemoryPressure>,
     pub exported_cache_blob: Vec<u8>,
@@ -89,6 +97,7 @@ pub struct MockDeviceCounters {
     pub lto_behavior: MockLtoBehavior,
     pub fast_link_rendezvous: usize,
     pub driver_cache_hits: HashSet<MockCacheHitKind>,
+    pub timestamps: MockTimestampState,
     pub pending_timestamps: Vec<PipelineTimestampSample>,
 }
 

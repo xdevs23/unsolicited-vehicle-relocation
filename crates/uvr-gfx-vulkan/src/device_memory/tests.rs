@@ -27,6 +27,7 @@ struct FakeMemoryBackend {
     destroy_calls: Arc<AtomicUsize>,
     waited_idle_on_destroy: Arc<AtomicBool>,
     panic_on_validate: Arc<AtomicBool>,
+    timestamps_enabled: Arc<AtomicBool>,
     upload_waits_remaining: usize,
 }
 
@@ -42,6 +43,7 @@ impl FakeMemoryBackend {
             destroy_calls: Arc::new(AtomicUsize::new(0)),
             waited_idle_on_destroy: Arc::new(AtomicBool::new(false)),
             panic_on_validate: Arc::new(AtomicBool::new(false)),
+            timestamps_enabled: Arc::new(AtomicBool::new(false)),
             upload_waits_remaining: 1,
         }
     }
@@ -188,6 +190,11 @@ impl MemoryBackend for FakeMemoryBackend {
         }))
     }
 
+    fn set_pipeline_timestamps_enabled(&mut self, enabled: bool) -> Result<(), VulkanError> {
+        self.timestamps_enabled.store(enabled, Ordering::Release);
+        Ok(())
+    }
+
     fn drain_pipeline_timestamps(&mut self) -> Result<Vec<PipelineTimestampSample>, VulkanError> {
         Ok(Vec::new())
     }
@@ -205,6 +212,7 @@ fn own_allocated_query_is_pure_and_typed_commands_handle_wait_retry_and_clean_sh
     let backend = FakeMemoryBackend::new();
     let destroy_calls = Arc::clone(&backend.destroy_calls);
     let waited_idle = Arc::clone(&backend.waited_idle_on_destroy);
+    let timestamps_enabled = Arc::clone(&backend.timestamps_enabled);
     let Ok(raw_handle) = spawn(
         "uvr-test-mem",
         Intake::unbounded(),
@@ -254,6 +262,12 @@ fn own_allocated_query_is_pure_and_typed_commands_handle_wait_retry_and_clean_sh
         second_upload.result,
         Ok(UploadStepOutcome::Done(_))
     ));
+
+    assert_eq!(handle.set_pipeline_timestamps_enabled(true), Ok(()));
+    assert!(timestamps_enabled.load(Ordering::Acquire));
+    assert_eq!(handle.drain_pipeline_timestamps(), Ok(Vec::new()));
+    assert_eq!(handle.set_pipeline_timestamps_enabled(false), Ok(()));
+    assert!(!timestamps_enabled.load(Ordering::Acquire));
 
     handle.shutdown();
     assert_eq!(destroy_calls.load(Ordering::Acquire), 1);

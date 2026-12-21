@@ -6,24 +6,26 @@ use std::num::NonZeroU64;
 
 use uvr_gfx_core::{
     ContentDigest, FramePaceSample, PipelineResolver, PipelineResolverConfig, PipelineTier,
-    PipelineTimestampSample, ShaderStage, StageBytecodeRef,
+    ShaderStage, StageBytecodeRef,
 };
 use uvr_shader_core::{LoweringProfile, LoweringTarget, StageSubgroupWidth};
 
-use crate::bin_io::lowering_target_fingerprint;
+use crate::bin_io::{BinWriter, lowering_target_fingerprint};
 use crate::cache::PipelineCacheKind;
 use crate::disk_cache::{
-    CacheDecodeFailure, Tier2Strategy, WinnerRecord, cache_paths_for, decode_winners,
-    digest_winners, load_startup_cache,
+    CacheDecodeFailure, Tier2Strategy, WinnerOutcome, WinnerRecord, cache_paths_for,
+    decode_winners, digest_winners, load_startup_cache,
 };
 use crate::resolver::Tier1PipelineResolver;
+use crate::stage_cache::stage_compiler_fingerprint;
 use crate::tests_fixtures::{
     SampleGraphicsInput, TempCacheDir, sample_compute_input, tier2_test_config,
 };
 use crate::tests_mock::MockDevice;
-use crate::tests_tier2_cost_model::{build_recording_tools, drain_to_swap, ticket, timestamp_caps};
-use crate::winners_codec::{encode_winners, encode_winners_for_compiler};
-use crate::worker::HeadroomRegime;
+use crate::tests_tier2_cost_model::{
+    build_recording_tools, drain_to_swap, push_timing_samples_and_advance, ticket, timestamp_caps,
+};
+use crate::winners_codec::{encode_winners, encode_winners_for_compiler, wrap_winners_envelope};
 
 fn record_compute_timing_and_advance(
     resolver: &Tier1PipelineResolver,
@@ -33,21 +35,14 @@ fn record_compute_timing_and_advance(
     frame_ticket: u64,
     wait_for_swap: Option<u64>,
 ) {
-    counters.update(move |g| {
-        g.pending_timestamps.push(PipelineTimestampSample {
-            handle,
-            gpu_duration_ns,
-            invocation_count: 1,
-        });
-    });
-    assert!(
-        resolver
-            .apply_frame_boundary(
-                Some(ticket(frame_ticket)),
-                HeadroomRegime::Open { concurrency: 1 },
-            )
-            .is_ok()
+    let swaps = push_timing_samples_and_advance(
+        resolver,
+        counters,
+        handle,
+        &[gpu_duration_ns, gpu_duration_ns, gpu_duration_ns],
+        frame_ticket,
     );
+    assert!(swaps <= 1);
     if let Some(swap_ticket) = wait_for_swap {
         drain_to_swap(resolver, Some(ticket(swap_ticket)));
     }
@@ -84,10 +79,10 @@ fn compute_subgroup_winner_persists_profile_and_promotes_directly_on_warm_restar
             assert!(resolver.resolve_compute(&cs_desc, cs_stage).is_ok());
 
             for (step, (gpu_ns, swap_step)) in [
-                (80_000_000u64, Some(2u64)),
-                (40_000_000, Some(4)),
-                (15_000_000, Some(6)),
-                (25_000_000, None),
+                (200_000_000u64, Some(10u64)),
+                (80_000_000, Some(20)),
+                (20_000_000, Some(30)),
+                (40_000_000, None),
             ]
             .into_iter()
             .enumerate()
@@ -100,7 +95,7 @@ fn compute_subgroup_winner_persists_profile_and_promotes_directly_on_warm_restar
                         Err(err) => panic!("candidate resolve {step} failed: {err}"),
                     }
                 };
-                let frame_ticket = (step as u64) * 2 + 1;
+                let frame_ticket = (step as u64) * 10 + 1;
                 record_compute_timing_and_advance(
                     &resolver,
                     &counters,
@@ -154,8 +149,97 @@ fn compute_subgroup_winner_persists_profile_and_promotes_directly_on_warm_restar
 }
 
 #[test]
-fn winners_v2_codec_round_trips_and_rejects_stale_compiler_or_target() {
-    let temp = TempCacheDir::new("winners-v2");
+fn terminal_tier1_incumbent_win_persists_and_skips_retrials_on_warm_restart() {
+    let temp = TempCacheDir::new("tier1-win");
+    let caps = timestamp_caps(false, false);
+    let config = PipelineResolverConfig {
+        enable_tier2: true,
+        cache_dir: Some(temp.path.clone()),
+        async_graphics_compile: false,
+    };
+    let (cs_desc, cs_bytes, cs_digest) = sample_compute_input(96);
+    let cs_stage = StageBytecodeRef {
+        stage: ShaderStage::Compute,
+        digest: cs_digest,
+        bytes: &cs_bytes,
+    };
+
+    {
+        let (device, counters) = MockDevice::with_capabilities(caps.clone());
+        let (tools, _records) = build_recording_tools();
+        let resolver = match Tier1PipelineResolver::new(device, tools, &config) {
+            Ok(r) => r,
+            Err(err) => panic!("cold resolver init failed: {err}"),
+        };
+        let t1 = match resolver.resolve_compute(&cs_desc, cs_stage) {
+            Ok(r) => r,
+            Err(err) => panic!("cold resolve 1 failed: {err}"),
+        };
+        assert!(resolver.resolve_compute(&cs_desc, cs_stage).is_ok());
+        record_compute_timing_and_advance(&resolver, &counters, t1.handle, 200_000_000, 1, Some(5));
+        let t2 = match resolver.resolve_compute(&cs_desc, cs_stage) {
+            Ok(r) => r,
+            Err(err) => panic!("cold resolve t2 failed: {err}"),
+        };
+        assert_eq!(t2.tier, PipelineTier::Tier2Optimized);
+        record_compute_timing_and_advance(&resolver, &counters, t2.handle, 300_000_000, 10, None);
+        let settled = match resolver.resolve_compute(&cs_desc, cs_stage) {
+            Ok(r) => r,
+            Err(err) => panic!("cold resolve settled failed: {err}"),
+        };
+        assert_eq!(settled.handle, t1.handle);
+        assert_eq!(settled.tier, PipelineTier::Tier1Monolithic);
+        assert!(resolver.flush_and_persist_cache().is_ok());
+    }
+
+    let (warm_dev, warm_counters) = MockDevice::with_capabilities(caps);
+    let (warm_tools, _warm_records) = build_recording_tools();
+    let warm = match Tier1PipelineResolver::new(warm_dev, warm_tools, &config) {
+        Ok(r) => r,
+        Err(err) => panic!("warm resolver init failed: {err}"),
+    };
+    let warm_stats = match warm.stats() {
+        Ok(s) => s,
+        Err(err) => panic!("warm stats failed: {err}"),
+    };
+    assert_eq!(warm_stats.warm_winners_loaded, 1);
+
+    let first = match warm.resolve_compute(&cs_desc, cs_stage) {
+        Ok(r) => r,
+        Err(err) => panic!("warm resolve 1 failed: {err}"),
+    };
+    assert_eq!(first.tier, PipelineTier::Tier1Monolithic);
+    assert!(warm.resolve_compute(&cs_desc, cs_stage).is_ok());
+    assert!(!warm_counters.snapshot().timestamps.enabled);
+    assert_eq!(
+        push_timing_samples_and_advance(
+            &warm,
+            &warm_counters,
+            first.handle,
+            &[80_000_000, 80_000_000, 80_000_000],
+            1,
+        ),
+        0
+    );
+    let post_stats = match warm.stats() {
+        Ok(s) => s,
+        Err(err) => panic!("warm post stats failed: {err}"),
+    };
+    assert_eq!(post_stats.tier2_pending, 0);
+    assert_eq!(post_stats.tier2_swapped, 0);
+    assert_eq!(post_stats.tier2_promoted, 0);
+    assert_eq!(post_stats.compute_pipelines, 1);
+    let final_resolved = match warm.resolve_compute(&cs_desc, cs_stage) {
+        Ok(r) => r,
+        Err(err) => panic!("warm final resolve failed: {err}"),
+    };
+    assert_eq!(final_resolved.handle, first.handle);
+    assert_eq!(final_resolved.tier, PipelineTier::Tier1Monolithic);
+}
+
+#[test]
+fn winners_codec_round_trips_skips_malformed_records_and_rejects_stale_envelopes() {
+    let temp = TempCacheDir::new("winners-v3");
     let caps = timestamp_caps(true, true);
     let target = LoweringTarget::from_gpu_capabilities(&caps);
     let target_fp = lowering_target_fingerprint(&target);
@@ -165,16 +249,30 @@ fn winners_v2_codec_round_trips_and_rejects_stale_compiler_or_target() {
 
     let mut winners = BTreeMap::new();
     let key = ContentDigest::from_bytes([0x44; 32]);
-    winners.extend([(
-        key,
-        WinnerRecord {
-            kind: PipelineCacheKind::Compute,
-            strategy: Tier2Strategy::Monolithic,
-            profile,
-            build_us: 420,
-            gpu_exec_ns: Some(12_345),
-        },
-    )]);
+    let t1_key = ContentDigest::from_bytes([0x55; 32]);
+    winners.extend([
+        (
+            key,
+            WinnerRecord {
+                kind: PipelineCacheKind::Compute,
+                outcome: WinnerOutcome::Tier2 {
+                    strategy: Tier2Strategy::Monolithic,
+                    profile,
+                    build_us: 420,
+                    gpu_exec_ns: Some(12_345),
+                },
+            },
+        ),
+        (
+            t1_key,
+            WinnerRecord {
+                kind: PipelineCacheKind::Graphics,
+                outcome: WinnerOutcome::KeepTier1 {
+                    gpu_exec_ns: Some(50_000),
+                },
+            },
+        ),
+    ]);
     let encoded = match encode_winners(&caps.pipeline_cache_id, target_fp, &winners) {
         Ok(b) => b,
         Err(err) => panic!("encode_winners failed: {err}"),
@@ -187,9 +285,38 @@ fn winners_v2_codec_round_trips_and_rejects_stale_compiler_or_target() {
 
     let mut alt_winners = winners.clone();
     if let Some(rec) = alt_winners.get_mut(&key) {
-        rec.gpu_exec_ns = Some(9_999);
+        rec.outcome = WinnerOutcome::Tier2 {
+            strategy: Tier2Strategy::Monolithic,
+            profile,
+            build_us: 420,
+            gpu_exec_ns: Some(9_999),
+        };
     }
     assert_ne!(digest_winners(&winners), digest_winners(&alt_winners));
+
+    let mut mixed_payload = BinWriter::new();
+    mixed_payload.write_digest(stage_compiler_fingerprint());
+    mixed_payload.write_digest(target_fp);
+    assert!(mixed_payload.write_bytes(&[99u8, 1, 2, 3]).is_ok());
+    let mut valid_rec = BinWriter::new();
+    valid_rec.write_u8(1);
+    valid_rec.write_digest(t1_key);
+    valid_rec.write_u8(0);
+    valid_rec.write_u8(0);
+    valid_rec.write_u8(1);
+    valid_rec.write_u64(50_000);
+    assert!(mixed_payload.write_bytes(&valid_rec.into_vec()).is_ok());
+    let mixed_raw =
+        match wrap_winners_envelope(&caps.pipeline_cache_id, 2, &mixed_payload.into_vec()) {
+            Ok(b) => b,
+            Err(err) => panic!("wrap_winners_envelope failed: {err}"),
+        };
+    let mixed_decoded = match decode_winners(&caps.pipeline_cache_id, &target, &mixed_raw) {
+        Ok(w) => w,
+        Err(err) => panic!("mixed decode_winners failed: {err}"),
+    };
+    assert_eq!(mixed_decoded.len(), 1);
+    assert_eq!(mixed_decoded.get(&t1_key), winners.get(&t1_key));
 
     let mut other_target = target;
     other_target.subgroup_size = 16;

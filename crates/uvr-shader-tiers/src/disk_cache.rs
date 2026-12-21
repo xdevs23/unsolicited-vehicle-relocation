@@ -20,7 +20,7 @@ use crate::disk_cache_prune::{
 use crate::observed_cache::{ObservedPipelineMap, load_observed_manifest};
 use crate::stage_cache::stage_compiler_fingerprint;
 pub use crate::winners_codec::{
-    Tier2Strategy, WinnerRecord, decode_winners, digest_winners, encode_winners,
+    Tier2Strategy, WinnerOutcome, WinnerRecord, decode_winners, digest_winners, encode_winners,
 };
 
 const VKCACHE_MAGIC: [u8; 4] = *b"UVRC";

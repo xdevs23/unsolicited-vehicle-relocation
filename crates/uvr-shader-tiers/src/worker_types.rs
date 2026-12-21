@@ -5,6 +5,7 @@ use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::thread;
+use std::time::Duration;
 
 use uvr_actor::{ReplySender, WeakActorHandle};
 use uvr_gfx_core::{ContentDigest, PipelineHandle};
@@ -272,11 +273,18 @@ pub struct Tier2Job {
     pub tertiary_rank: u64,
 }
 
+pub(crate) fn duration_as_nanos_u64(duration: Duration) -> u64 {
+    u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX)
+}
+
+pub(crate) fn duration_as_micros_u64(duration: Duration) -> u64 {
+    u64::try_from(duration.as_micros()).unwrap_or(u64::MAX)
+}
+
 pub struct CompletedTier2 {
     pub key: Tier2Key,
     pub handle: PipelineHandle,
-    pub build_us: u64,
-    pub compile_nanos: u64,
+    pub compile_duration: Duration,
     pub strategy: Tier2Strategy,
     pub profile: LoweringProfile,
     pub ir_chars: IrCharacteristics,

@@ -3,6 +3,7 @@
 use std::collections::HashSet;
 use std::num::NonZeroU64;
 use std::sync::Arc;
+use std::time::Duration;
 
 use uvr_actor::{AskError, Latest};
 use uvr_gfx_core::{
@@ -10,9 +11,10 @@ use uvr_gfx_core::{
     CreatedPipelineLibrary, DrawVariantKey, GfxError, GpuCapabilities, GpuPressureObserver,
     GraphicsDevice, ImageDesc, ImageHandle, MemoryBudgetSnapshot, MemoryPoolStats, ObserverId,
     PipelineHandle, PipelineLayoutDesc, PipelineLayoutHandle, PipelineLibraryHandle,
-    PipelineLibraryPart, PipelineLinkMode, PipelineStateDescriptor, PipelineTier, QueueRole,
-    ReclaimOutcome, RecordedGpuOp, SamplerHeapSetHandle, SamplerHeapUpdate, StagingUploadResult,
-    SubmissionTicket, Swapchain, SwapchainConfig, TimelinePoint,
+    PipelineLibraryPart, PipelineLinkMode, PipelineStateDescriptor, PipelineTier,
+    PipelineTimestampSample, QueueRole, ReclaimOutcome, RecordedGpuOp, SamplerHeapSetHandle,
+    SamplerHeapUpdate, StagingUploadResult, SubmissionTicket, Swapchain, SwapchainConfig,
+    TimelinePoint,
 };
 use uvr_shader_core::{LoweringProfile, LoweringTarget};
 
@@ -223,6 +225,12 @@ impl GraphicsDevice for StopCacheOnOpDevice {
     fn import_pipeline_cache(&self, data: &[u8]) -> Result<(), GfxError> {
         self.inner.import_pipeline_cache(data)
     }
+    fn set_pipeline_timestamps_enabled(&self, enabled: bool) -> Result<(), GfxError> {
+        self.inner.set_pipeline_timestamps_enabled(enabled)
+    }
+    fn drain_pipeline_timestamps(&self) -> Result<Vec<PipelineTimestampSample>, GfxError> {
+        self.inner.drain_pipeline_timestamps()
+    }
 }
 
 #[test]
@@ -324,6 +332,7 @@ fn insert_failure_after_cache_stop_destroys_fresh_handles_without_leaks() {
             tools: &tools,
             target: &target,
             target_fingerprint: ContentDigest::default(),
+            compiler_fingerprint: ContentDigest::default(),
             cache_dir: None,
             persist_stage_artifacts: false,
             gpl_active: true,
@@ -358,8 +367,7 @@ fn sample_completed_tier2(
             digest,
         },
         handle,
-        build_us,
-        compile_nanos: build_us * 1_000,
+        compile_duration: Duration::from_micros(build_us),
         strategy: Tier2Strategy::LinkTimeOptimized,
         profile,
         ir_chars: IrCharacteristics::default(),

@@ -37,7 +37,7 @@ pub use capabilities::{
     GpuFeatureFlags, MemoryBudget, MemoryBudgetSnapshot, MemoryHeapInfo, MemoryPressure,
     MemoryPropertyFlags, MemoryTypeInfo, PipelineCacheIdentity, PipelineCacheProbe,
     QueueCapabilityFlags, QueueFamilyInfo, QueueRole, SubgroupCapabilities, SubgroupControlFlags,
-    SubgroupOperationFlags,
+    SubgroupOperationFlags, select_primary_graphics_queue_family,
 };
 pub use command::{
     BarrierStage, BindDescriptorsOp, BufferCopyOp, BufferImageCopyOp, ClearColorOp,
@@ -195,9 +195,8 @@ pub trait GraphicsDevice: Send + Sync {
     fn destroy_pipeline(&self, handle: PipelineHandle) -> Result<(), GfxError>;
     fn export_pipeline_cache(&self) -> Result<Vec<u8>, GfxError>;
     fn import_pipeline_cache(&self, data: &[u8]) -> Result<(), GfxError>;
-    fn drain_pipeline_timestamps(&self) -> Result<Vec<PipelineTimestampSample>, GfxError> {
-        Ok(Vec::new())
-    }
+    fn set_pipeline_timestamps_enabled(&self, enabled: bool) -> Result<(), GfxError>;
+    fn drain_pipeline_timestamps(&self) -> Result<Vec<PipelineTimestampSample>, GfxError>;
 }
 
 pub trait Swapchain: Send {

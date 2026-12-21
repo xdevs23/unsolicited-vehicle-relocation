@@ -260,6 +260,11 @@ impl MemoryActorHandle {
         self.ask_memory(|reply| MemoryCommand::SubmitPresentBlit { command, reply })
     }
 
+    pub(crate) fn set_pipeline_timestamps_enabled(&self, enabled: bool) -> Result<(), GfxError> {
+        self.ask_memory(|reply| MemoryCommand::SetPipelineTimestampsEnabled { enabled, reply })?
+            .map_err(GfxError::from)
+    }
+
     pub(crate) fn drain_pipeline_timestamps(
         &self,
     ) -> Result<Vec<PipelineTimestampSample>, GfxError> {

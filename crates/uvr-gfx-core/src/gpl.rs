@@ -407,8 +407,6 @@ pub trait PipelineResolver: Send + Sync {
         sample: FramePaceSample,
     ) -> Result<FrameOptimizationReport, GfxError>;
 
-    fn record_pipeline_timings(&self, _samples: &[PipelineTimestampSample]) {}
-
     fn flush_and_persist_cache(&self) -> Result<u64, GfxError>;
 
     fn persist_cache_snapshot(&self) -> Result<u64, GfxError>;

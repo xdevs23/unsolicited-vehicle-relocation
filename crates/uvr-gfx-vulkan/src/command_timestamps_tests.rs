@@ -1,12 +1,20 @@
 // SPDX-License-Identifier: MIT
 
+use std::mem::size_of;
 use std::num::NonZeroU64;
 
+use ash::vk;
 use uvr_gfx_core::{
-    BarrierStage, DispatchOp, DrawOp, MemoryBarrierOp, PipelineHandle, RecordedGpuOp,
+    BarrierStage, DispatchOp, DrawOp, MemoryBarrierOp, PipelineHandle, PipelineTimestampSample,
+    QueueCapabilityFlags, QueueFamilyInfo, RecordedGpuOp, select_primary_graphics_queue_family,
 };
 
-use super::{compute_timestamp_delta_ns, count_pipeline_timestamp_spans};
+use super::{
+    RecordedTimestampSpan, SlotTimestamps, TIMESTAMP_WRITE_STAGE, TimestampQueryConfig,
+    aggregate_timestamp_results, compute_timestamp_delta_ns, count_pipeline_timestamp_spans,
+    planned_batch_timestamp_queries,
+};
+use crate::probe::select_queue_families;
 
 fn pipe(id: u64) -> PipelineHandle {
     let Some(nz) = NonZeroU64::new(id) else {
@@ -60,4 +68,145 @@ fn counts_contiguous_pipeline_spans_without_overcounting_consecutive_draws() {
         dispatch,
     ];
     assert_eq!(count_pipeline_timestamp_spans(&ops), 3);
+}
+
+#[test]
+fn aggregates_two_u64_stride_query_results_and_skips_unavailable_spans() {
+    assert_eq!(size_of::<[u64; 2]>(), 16);
+    assert_eq!(
+        TIMESTAMP_WRITE_STAGE,
+        vk::PipelineStageFlags::BOTTOM_OF_PIPE
+    );
+    let config = TimestampQueryConfig {
+        valid_bits: 36,
+        period_ns: 2.0,
+    };
+    let spans = vec![
+        RecordedTimestampSpan {
+            handle: pipe(1),
+            invocations: 2,
+            start_query: 0,
+            end_query: 1,
+        },
+        RecordedTimestampSpan {
+            handle: pipe(2),
+            invocations: 1,
+            start_query: 2,
+            end_query: 3,
+        },
+        RecordedTimestampSpan {
+            handle: pipe(1),
+            invocations: 3,
+            start_query: 4,
+            end_query: 5,
+        },
+        RecordedTimestampSpan {
+            handle: pipe(3),
+            invocations: 1,
+            start_query: 6,
+            end_query: 7,
+        },
+    ];
+    let raw: Vec<[u64; 2]> = vec![
+        [100, 1],
+        [250, 1],
+        [300, 1],
+        [450, 0],
+        [500, 1],
+        [600, 1],
+        [(1u64 << 36) - 10, 1],
+        [30, 1],
+    ];
+    assert_eq!(raw.len(), 8);
+    let mut out = Vec::new();
+    aggregate_timestamp_results(&spans, &raw, config, &mut out);
+    assert_eq!(
+        out,
+        vec![
+            PipelineTimestampSample {
+                handle: pipe(1),
+                gpu_duration_ns: 500,
+                invocation_count: 5,
+            },
+            PipelineTimestampSample {
+                handle: pipe(3),
+                gpu_duration_ns: 80,
+                invocation_count: 1,
+            },
+        ]
+    );
+}
+
+#[test]
+fn disabled_timestamps_and_reset_on_failure_produce_zero_queries_and_samples() {
+    let config = TimestampQueryConfig {
+        valid_bits: 36,
+        period_ns: 1.0,
+    };
+    let ops = vec![
+        RecordedGpuOp::BindGraphicsPipeline(pipe(1)),
+        RecordedGpuOp::Draw(DrawOp {
+            vertex_count: 3,
+            instance_count: 1,
+            first_vertex: 0,
+            first_instance: 0,
+        }),
+    ];
+    assert_eq!(
+        planned_batch_timestamp_queries(config, false, false, &ops),
+        None
+    );
+    assert_eq!(
+        planned_batch_timestamp_queries(config, true, true, &ops),
+        None
+    );
+    assert_eq!(
+        planned_batch_timestamp_queries(TimestampQueryConfig::unsupported(), true, false, &ops),
+        None
+    );
+    assert_eq!(
+        planned_batch_timestamp_queries(config, true, false, &ops),
+        Some(2)
+    );
+
+    let mut slot = SlotTimestamps::new();
+    slot.spans.push(RecordedTimestampSpan {
+        handle: pipe(1),
+        invocations: 1,
+        start_query: 0,
+        end_query: 1,
+    });
+    assert!(slot.has_recorded_spans());
+    slot.reset_recorded();
+    assert!(!slot.has_recorded_spans());
+}
+
+#[test]
+fn primary_graphics_queue_family_aligns_device_and_capability_timestamp_checks() {
+    let families = vec![
+        QueueFamilyInfo {
+            family_index: 0,
+            capabilities: QueueCapabilityFlags::GRAPHICS
+                | QueueCapabilityFlags::COMPUTE
+                | QueueCapabilityFlags::TRANSFER,
+            queue_count: 1,
+            timestamp_valid_bits: 0,
+            min_image_transfer_granularity: [1, 1, 1],
+        },
+        QueueFamilyInfo {
+            family_index: 1,
+            capabilities: QueueCapabilityFlags::COMPUTE | QueueCapabilityFlags::TRANSFER,
+            queue_count: 1,
+            timestamp_valid_bits: 36,
+            min_image_transfer_granularity: [1, 1, 1],
+        },
+    ];
+    let Some(selected) = select_queue_families(&families) else {
+        panic!("expected graphics queue selection");
+    };
+    let Some(primary) = select_primary_graphics_queue_family(&families) else {
+        panic!("expected primary graphics family");
+    };
+    assert_eq!(primary.family_index, selected.graphics);
+    assert_eq!(primary.timestamp_valid_bits, 0);
 }

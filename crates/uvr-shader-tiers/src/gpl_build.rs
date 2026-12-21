@@ -22,7 +22,6 @@ use crate::inline_samplers::assign_pipeline_inline_samplers;
 use crate::keys::{emitted_stage_cache_key, layout_cache_key, stage_cache_key};
 use crate::stage_cache::{
     StageArtifactKey, StageRecordContext, load_stage_artifact, record_stage_artifact_if_needed,
-    stage_compiler_fingerprint,
 };
 use crate::stage_slots::{
     CompiledStageList, apply_vertex_input_semantics, build_pipeline_metadata,
@@ -59,6 +58,7 @@ pub struct PipelineBuilder<'a> {
     pub tools: &'a ShaderStageTools,
     pub target: &'a LoweringTarget,
     pub target_fingerprint: ContentDigest,
+    pub compiler_fingerprint: ContentDigest,
     pub cache_dir: Option<&'a Path>,
     pub persist_stage_artifacts: bool,
     pub gpl_active: bool,
@@ -105,7 +105,7 @@ impl PipelineBuilder<'_> {
         let key = StageArtifactKey {
             stage_digest,
             target_fingerprint: self.target_fingerprint,
-            compiler_fingerprint: stage_compiler_fingerprint(),
+            compiler_fingerprint: self.compiler_fingerprint,
         };
         let Some(artifact) = load_stage_artifact(cache_dir, &identity, key) else {
             return Ok(None);

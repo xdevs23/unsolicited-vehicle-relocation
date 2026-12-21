@@ -83,7 +83,6 @@ pub(crate) enum PipelineCacheMsg {
     SnapshotObserved(ReplySender<ObservedPipelineMap>),
     RecordPipelineFailure(PipelineCacheKind, ContentDigest, GfxError, ReplySender<()>),
     MarkTier2EnqueueFailed(Tier2Key, ReplySender<()>),
-    RecordPipelineTimings(Vec<PipelineTimestampSample>),
     RetiringTickets(ReplySender<HashSet<SubmissionTicket>>),
     FinishFrameBoundary {
         completed_tickets: HashSet<SubmissionTicket>,
@@ -111,19 +110,20 @@ pub(crate) struct CacheActor {
     pub(crate) stats: ConsistentCell<PipelineCacheStats>,
     pub(crate) winners: ConsistentCell<BTreeMap<ContentDigest, WinnerRecord>>,
     pub(crate) pending_stages: BTreeMap<ContentDigest, Arc<StageArtifact>>,
-    pub(crate) pending_timings: Vec<PipelineTimestampSample>,
     pub(crate) has_pending_stages: Arc<AtomicBool>,
     pub(crate) has_retiring_pipelines: Arc<AtomicBool>,
-    pub(crate) has_pending_timings: Arc<AtomicBool>,
     pub(crate) has_active_evaluations: Arc<AtomicBool>,
+    pub(crate) needs_timing_samples: Arc<AtomicBool>,
 }
 
 impl CacheActor {
-    fn publish_retiring_flag(&self) {
+    fn publish_activity_flags(&self) {
         self.has_retiring_pipelines
             .store(!self.cache.retiring_pipelines.is_empty(), Ordering::Release);
         self.has_active_evaluations
             .store(self.cache.has_active_tier2_evaluations(), Ordering::Release);
+        self.needs_timing_samples
+            .store(self.cache.needs_timing_samples(), Ordering::Release);
     }
     fn publish_stats(&self) {
         let current = self.cache.stats;
@@ -222,12 +222,14 @@ impl CacheActor {
             PipelineCacheMsg::LookupPipeline(kind, key, reply) => {
                 let outcome = self.cache.lookup_pipeline(kind, key);
                 if outcome.is_some() {
+                    self.publish_activity_flags();
                     self.publish_stats();
                 }
                 reply.send(outcome);
             }
             PipelineCacheMsg::InsertPipelineReady(kind, key, insert, reply) => {
                 let outcome = self.cache.insert_pipeline_ready(kind, key, *insert);
+                self.publish_activity_flags();
                 self.publish_stats();
                 reply.send(outcome);
             }
@@ -248,14 +250,9 @@ impl CacheActor {
             }
             PipelineCacheMsg::MarkTier2EnqueueFailed(key, reply) => {
                 self.cache.mark_tier2_enqueue_failed(key);
+                self.publish_activity_flags();
                 self.publish_stats();
                 reply.send(());
-            }
-            PipelineCacheMsg::RecordPipelineTimings(mut samples) => {
-                if !samples.is_empty() {
-                    self.pending_timings.append(&mut samples);
-                    self.has_pending_timings.store(true, Ordering::Release);
-                }
             }
             PipelineCacheMsg::RetiringTickets(reply) => {
                 let tickets = self
@@ -269,23 +266,23 @@ impl CacheActor {
             PipelineCacheMsg::FinishFrameBoundary {
                 completed_tickets,
                 drain,
-                mut device_timings,
+                device_timings,
                 latest_gpu_ticket,
                 reply,
             } => {
+                self.cache.advance_frame();
                 let ready_retired = self.cache.drain_completed_retirements(&completed_tickets);
-                let mut all_timings = mem::take(&mut self.pending_timings);
-                self.has_pending_timings.store(false, Ordering::Release);
-                all_timings.append(&mut device_timings);
-                let timing_outcome = self
+                let mut timing_outcome = self
                     .cache
-                    .ingest_pipeline_timings(&all_timings, latest_gpu_ticket);
+                    .ingest_pipeline_timings(&device_timings, latest_gpu_ticket);
+                self.cache
+                    .expire_abandoned_trials(latest_gpu_ticket, &mut timing_outcome);
                 let (drain_swaps, discarded, drain_winners) =
                     self.cache.apply_worker_drain(drain, latest_gpu_ticket);
                 if drain_winners || timing_outcome.winners_updated {
                     self.publish_winners();
                 }
-                self.publish_retiring_flag();
+                self.publish_activity_flags();
                 self.publish_stats();
                 reply.send(FrameBoundaryOutcome {
                     ready_retired,
@@ -301,7 +298,7 @@ impl CacheActor {
                 if winners_updated {
                     self.publish_winners();
                 }
-                self.publish_retiring_flag();
+                self.publish_activity_flags();
                 self.publish_stats();
                 reply.send(WorkerDrainOutcome {
                     discarded,
@@ -310,7 +307,7 @@ impl CacheActor {
             }
             PipelineCacheMsg::TakeRetiringPipelinesThrough(max_seq, reply) => {
                 let handles = self.cache.take_retiring_pipelines_through(max_seq);
-                self.publish_retiring_flag();
+                self.publish_activity_flags();
                 reply.send(handles);
             }
         }

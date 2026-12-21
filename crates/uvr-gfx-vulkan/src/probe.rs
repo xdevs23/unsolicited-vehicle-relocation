@@ -4,7 +4,7 @@ use ash::vk;
 use uvr_gfx_core::{
     DeviceKind, DeviceLimits, DriverIdentity, GfxError, GfxOperation, GpuCapabilities,
     MemoryBudget, MemoryHeapInfo, MemoryTypeInfo, PipelineCacheIdentity, ProbeFailureKind,
-    QueueCapabilityFlags, QueueFamilyInfo, QueueRole,
+    QueueCapabilityFlags, QueueFamilyInfo, QueueRole, select_primary_graphics_queue_family,
 };
 
 use crate::error::VulkanError;
@@ -52,19 +52,7 @@ pub struct ProbedDevice {
 
 #[must_use]
 pub fn select_queue_families(families: &[QueueFamilyInfo]) -> Option<QueueSelection> {
-    let graphics = families
-        .iter()
-        .find(|f| {
-            f.queue_count > 0
-                && f.capabilities
-                    .contains(QueueCapabilityFlags::GRAPHICS | QueueCapabilityFlags::COMPUTE)
-        })
-        .or_else(|| {
-            families.iter().find(|f| {
-                f.queue_count > 0 && f.capabilities.contains(QueueCapabilityFlags::GRAPHICS)
-            })
-        })?
-        .family_index;
+    let graphics = select_primary_graphics_queue_family(families)?.family_index;
 
     let transfer = families
         .iter()

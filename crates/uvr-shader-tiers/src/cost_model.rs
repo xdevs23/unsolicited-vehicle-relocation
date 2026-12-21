@@ -3,18 +3,19 @@
 use std::collections::VecDeque;
 
 use uvr_gfx_core::{
-    ContentDigest, GpuCapabilities, PipelineTier, PixelFormat, QueueRole, ShaderStage,
-    SubgroupControlFlags,
+    ContentDigest, GpuCapabilities, PipelineTier, PixelFormat, ShaderStage, SubgroupControlFlags,
 };
 use uvr_shader_core::{
-    AdaptationGoal, BranchLoweringPolicy, FullSubgroupPolicy, IrModule, IrOp, IrType,
-    LoopControlPolicy, LoweringProfile, LoweringTarget, ObservedProfileComparison,
-    PolicyMeasurement, PrecisionFlags, ScalarType, SelectLoweringPolicy, StageSubgroupWidth,
-    WaveNarrowingPolicy, WaveSize,
+    BranchLoweringPolicy, FullSubgroupPolicy, IrModule, IrOp, IrType, LoopControlPolicy,
+    LoweringProfile, LoweringTarget, PrecisionFlags, ScalarType, SelectLoweringPolicy,
+    StageSubgroupWidth, WaveNarrowingPolicy, WaveSize,
 };
 
 use crate::cache_types::PipelineCacheKind;
-use crate::winners_codec::{Tier2Strategy, WinnerRecord};
+use crate::winners_codec::{Tier2Strategy, WinnerOutcome, WinnerRecord};
+
+pub const MIN_STABLE_TIMING_SAMPLES: usize = 3;
+const TIMESTAMP_PAIR_QUANTIZATION_NS: u64 = 2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Tier2Key {
@@ -70,6 +71,8 @@ pub fn scan_ir_characteristics(modules: &[IrModule]) -> IrCharacteristics {
 pub struct PipelineTimingAccumulator {
     pub total_gpu_ns: u64,
     pub invocations: u64,
+    pub sample_count: u64,
+    recent_means: [u64; MIN_STABLE_TIMING_SAMPLES],
 }
 
 impl PipelineTimingAccumulator {
@@ -77,21 +80,52 @@ impl PipelineTimingAccumulator {
         if invocation_count == 0 {
             return;
         }
+        let sample_mean = gpu_duration_ns / invocation_count;
+        let window_len = u64::try_from(MIN_STABLE_TIMING_SAMPLES).unwrap_or(1);
+        let slot = usize::try_from(self.sample_count % window_len).unwrap_or(0);
+        self.recent_means[slot] = sample_mean;
         self.total_gpu_ns = self.total_gpu_ns.saturating_add(gpu_duration_ns);
         self.invocations = self.invocations.saturating_add(invocation_count);
+        self.sample_count = self.sample_count.saturating_add(1);
+    }
+
+    fn recent_slice(&self) -> &[u64] {
+        let len = usize::try_from(self.sample_count)
+            .unwrap_or(MIN_STABLE_TIMING_SAMPLES)
+            .min(MIN_STABLE_TIMING_SAMPLES);
+        &self.recent_means[..len]
     }
 
     #[must_use]
-    pub const fn mean_gpu_ns(self) -> Option<u64> {
-        self.total_gpu_ns.checked_div(self.invocations)
+    pub fn mean_gpu_ns(self) -> Option<u64> {
+        let slice = self.recent_slice();
+        let count = u64::try_from(slice.len()).ok()?;
+        let sum = slice
+            .iter()
+            .fold(0u128, |acc, &v| acc.saturating_add(u128::from(v)));
+        let mean = sum.checked_div(u128::from(count))?;
+        Some(u64::try_from(mean).unwrap_or(u64::MAX))
     }
-}
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct MeasuredCandidate {
-    pub candidate: Tier2Candidate,
-    pub compile_nanos: u64,
-    pub execution_nanos: Option<u64>,
+    #[must_use]
+    pub const fn is_stable(self) -> bool {
+        self.sample_count >= MIN_STABLE_TIMING_SAMPLES as u64 && self.invocations > 0
+    }
+
+    #[must_use]
+    pub fn spread_ns(self) -> u64 {
+        let slice = self.recent_slice();
+        if slice.len() < 2 {
+            return 0;
+        }
+        let mut min_v = u64::MAX;
+        let mut max_v = 0u64;
+        for &v in slice {
+            min_v = min_v.min(v);
+            max_v = max_v.max(v);
+        }
+        max_v.saturating_sub(min_v)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -102,40 +136,24 @@ pub enum CandidateVerdict {
 
 #[must_use]
 pub fn select_faster_candidate(
-    incumbent: MeasuredCandidate,
-    challenger: MeasuredCandidate,
+    incumbent: PipelineTimingAccumulator,
+    challenger: PipelineTimingAccumulator,
 ) -> CandidateVerdict {
-    let base_profile = incumbent.candidate.profile.sanitized();
-    let cand_profile = challenger.candidate.profile.sanitized();
-    if base_profile != cand_profile {
-        let cmp = ObservedProfileComparison {
-            baseline: base_profile,
-            baseline_metrics: PolicyMeasurement {
-                compile_nanos: incumbent.compile_nanos,
-                execution_nanos: incumbent.execution_nanos,
-                spilled_registers: false,
-            },
-            candidate: cand_profile,
-            candidate_metrics: PolicyMeasurement {
-                compile_nanos: challenger.compile_nanos,
-                execution_nanos: challenger.execution_nanos,
-                spilled_registers: false,
-            },
-            goal: AdaptationGoal::MinimizeExecutionTime,
-        };
-        return if LoweringProfile::select_winner(&cmp) == cand_profile {
-            CandidateVerdict::AdoptChallenger
-        } else {
-            CandidateVerdict::KeepIncumbent
-        };
+    if !incumbent.is_stable() || !challenger.is_stable() {
+        return CandidateVerdict::KeepIncumbent;
     }
-    let challenger_wins = match (challenger.execution_nanos, incumbent.execution_nanos) {
-        (Some(cand), Some(base)) if cand != base => cand < base,
-        (Some(_), None) => true,
-        (None, Some(_)) => false,
-        _ => challenger.compile_nanos < incumbent.compile_nanos,
+    let (Some(inc_mean), Some(chal_mean)) = (incumbent.mean_gpu_ns(), challenger.mean_gpu_ns())
+    else {
+        return CandidateVerdict::KeepIncumbent;
     };
-    if challenger_wins {
+    let Some(improvement_ns) = inc_mean.checked_sub(chal_mean) else {
+        return CandidateVerdict::KeepIncumbent;
+    };
+    let noise_floor_ns = incumbent
+        .spread_ns()
+        .max(challenger.spread_ns())
+        .max(TIMESTAMP_PAIR_QUANTIZATION_NS);
+    if improvement_ns > noise_floor_ns {
         CandidateVerdict::AdoptChallenger
     } else {
         CandidateVerdict::KeepIncumbent
@@ -210,9 +228,7 @@ fn push_subgroup_width_candidates(
 #[derive(Debug, Clone)]
 pub struct DeviceCostModel {
     target: LoweringTarget,
-    supports_graphics_timestamps: bool,
-    supports_compute_timestamps: bool,
-    observed_gpu_timestamps: bool,
+    supports_timestamps: bool,
     tier2_compile_total_ns: u64,
     tier2_compile_count: u64,
     lto_wins: u64,
@@ -220,13 +236,13 @@ pub struct DeviceCostModel {
 }
 
 impl DeviceCostModel {
+    pub const MIN_PROMOTION_TOUCHES: u64 = 2;
+
     #[must_use]
     pub fn new(caps: &GpuCapabilities) -> Self {
         Self {
             target: LoweringTarget::from_gpu_capabilities(caps),
-            supports_graphics_timestamps: caps.supports_timestamp_queries(QueueRole::Graphics),
-            supports_compute_timestamps: caps.supports_timestamp_queries(QueueRole::Compute),
-            observed_gpu_timestamps: false,
+            supports_timestamps: caps.supports_pipeline_timestamps(),
             tier2_compile_total_ns: 0,
             tier2_compile_count: 0,
             lto_wins: 0,
@@ -235,25 +251,13 @@ impl DeviceCostModel {
     }
 
     #[must_use]
-    pub const fn target(&self) -> LoweringTarget {
-        self.target
+    pub const fn supports_timestamps(&self) -> bool {
+        self.supports_timestamps
     }
 
     #[must_use]
-    pub const fn supports_timestamps(&self, kind: PipelineCacheKind) -> bool {
-        match kind {
-            PipelineCacheKind::Graphics => self.supports_graphics_timestamps,
-            PipelineCacheKind::Compute => self.supports_compute_timestamps,
-        }
-    }
-
-    #[must_use]
-    pub const fn uses_gpu_timestamps(&self, kind: PipelineCacheKind) -> bool {
-        self.observed_gpu_timestamps && self.supports_timestamps(kind)
-    }
-
-    pub const fn note_gpu_timestamps_observed(&mut self) {
-        self.observed_gpu_timestamps = true;
+    pub const fn awaits_promotion_touch(&self, touch_count: u64) -> bool {
+        !self.supports_timestamps && touch_count < Self::MIN_PROMOTION_TOUCHES
     }
 
     pub const fn record_tier2_compile(&mut self, compile_nanos: u64) {
@@ -322,17 +326,22 @@ impl DeviceCostModel {
         has_gpl_libs: bool,
         color_formats: &[PixelFormat],
         warm_winner: Option<&WinnerRecord>,
-    ) -> Tier2Candidate {
+    ) -> Option<Tier2Candidate> {
         if let Some(winner) = warm_winner {
-            return Tier2Candidate {
-                profile: winner.profile.sanitized(),
-                strategy: sanitize_strategy(kind, has_gpl_libs, winner.strategy),
+            return match &winner.outcome {
+                WinnerOutcome::KeepTier1 { .. } => None,
+                WinnerOutcome::Tier2 {
+                    strategy, profile, ..
+                } => Some(Tier2Candidate {
+                    profile: profile.sanitized(),
+                    strategy: sanitize_strategy(kind, has_gpl_libs, *strategy),
+                }),
             };
         }
-        Tier2Candidate {
+        Some(Tier2Candidate {
             profile: self.default_tier2_profile(kind, color_formats),
             strategy: self.preferred_strategy(kind, has_gpl_libs),
-        }
+        })
     }
 
     #[must_use]
@@ -344,7 +353,7 @@ impl DeviceCostModel {
         ir_chars: IrCharacteristics,
     ) -> VecDeque<Tier2Candidate> {
         let mut out = VecDeque::new();
-        if !self.uses_gpu_timestamps(kind) {
+        if !self.supports_timestamps {
             return out;
         }
         if kind == PipelineCacheKind::Graphics && has_gpl_libs {
@@ -435,20 +444,22 @@ impl DeviceCostModel {
     #[must_use]
     pub const fn should_promote(
         &self,
-        kind: PipelineCacheKind,
         touch_count: u64,
-        is_warm_winner: bool,
+        warm_winner: Option<&WinnerRecord>,
         tier1_compile_ns: u64,
         tier1_gpu: PipelineTimingAccumulator,
     ) -> bool {
-        if is_warm_winner {
-            return touch_count >= 1;
+        if let Some(winner) = warm_winner {
+            return match winner.outcome {
+                WinnerOutcome::KeepTier1 { .. } => false,
+                WinnerOutcome::Tier2 { .. } => touch_count >= 1,
+            };
         }
-        if touch_count < 2 {
+        if touch_count < Self::MIN_PROMOTION_TOUCHES {
             return false;
         }
-        if self.uses_gpu_timestamps(kind) {
-            return tier1_gpu.invocations > 0
+        if self.supports_timestamps {
+            return tier1_gpu.is_stable()
                 && tier1_gpu.total_gpu_ns >= self.estimated_tier2_compile_ns(tier1_compile_ns);
         }
         true
@@ -457,12 +468,11 @@ impl DeviceCostModel {
     #[must_use]
     pub const fn priority_ranks(
         &self,
-        kind: PipelineCacheKind,
         touch_count: u64,
         tier1_compile_ns: u64,
         tier1_gpu: PipelineTimingAccumulator,
     ) -> (u64, u64) {
-        if self.uses_gpu_timestamps(kind) && tier1_gpu.total_gpu_ns > 0 {
+        if self.supports_timestamps && tier1_gpu.total_gpu_ns > 0 {
             (tier1_gpu.total_gpu_ns, touch_count)
         } else {
             (touch_count, tier1_compile_ns)

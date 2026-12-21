@@ -134,6 +134,7 @@ impl RolePool {
         device: &ash::Device,
         completion: &CompletionEngine,
         timestamp_config: TimestampQueryConfig,
+        timestamps_enabled: bool,
         completed_timestamps: &mut Vec<PipelineTimestampSample>,
     ) -> Result<QueueStep<&mut CommandSlot>, VulkanError> {
         let states = [
@@ -152,11 +153,15 @@ impl RolePool {
         let slot = match slot_entry {
             Some(slot) => {
                 if slot.timestamps.has_recorded_spans() {
-                    slot.timestamps.harvest_completed(
-                        device,
-                        timestamp_config,
-                        completed_timestamps,
-                    );
+                    if timestamps_enabled && slot.in_flight.is_some() {
+                        slot.timestamps.harvest_completed(
+                            device,
+                            timestamp_config,
+                            completed_timestamps,
+                        );
+                    } else {
+                        slot.timestamps.reset_recorded();
+                    }
                 }
                 slot.in_flight = None;
                 slot.descriptor_arena.reset_used(device)?;
@@ -206,11 +211,11 @@ impl RolePool {
             if !slot.timestamps.has_recorded_spans() {
                 continue;
             }
-            let done = match slot.in_flight {
-                Some(ticket) => completion.is_completed(ticket)?,
-                None => true,
+            let Some(ticket) = slot.in_flight else {
+                slot.timestamps.reset_recorded();
+                continue;
             };
-            if done {
+            if completion.is_completed(ticket)? {
                 slot.timestamps
                     .harvest_completed(device, timestamp_config, out);
             }
@@ -257,6 +262,7 @@ pub struct CommandSubmitter {
     default_sampler: vk::Sampler,
     samplers: SamplerCache,
     config: CommandSubmitterConfig,
+    timestamps_enabled: bool,
     completed_timestamps: Vec<PipelineTimestampSample>,
 }
 
@@ -304,8 +310,16 @@ impl CommandSubmitter {
             default_sampler,
             samplers: SamplerCache::new(),
             config,
+            timestamps_enabled: false,
             completed_timestamps: Vec::new(),
         })
+    }
+
+    pub fn set_pipeline_timestamps_enabled(&mut self, enabled: bool) {
+        self.timestamps_enabled = enabled;
+        if !enabled {
+            self.completed_timestamps.clear();
+        }
     }
 
     pub fn drain_pipeline_timestamps(
@@ -313,6 +327,10 @@ impl CommandSubmitter {
         device: &ash::Device,
         completion: &CompletionEngine,
     ) -> Result<Vec<PipelineTimestampSample>, VulkanError> {
+        if !self.timestamps_enabled {
+            self.completed_timestamps.clear();
+            return Ok(Vec::new());
+        }
         self.graphics_pool.harvest_completed_timestamps(
             device,
             completion,
@@ -351,10 +369,12 @@ impl CommandSubmitter {
         resources
             .sampler_heaps
             .drain_retired(ctx.device, ctx.completion)?;
+        let timestamps_enabled = self.timestamps_enabled;
         let slot = match pool.acquire_slot(
             ctx.device,
             ctx.completion,
             config.timestamp_query,
+            timestamps_enabled,
             &mut self.completed_timestamps,
         )? {
             QueueStep::Done(slot) => slot,
@@ -389,12 +409,27 @@ impl CommandSubmitter {
             wait_tickets,
             timestamps: &mut slot.timestamps,
             timestamp_config: config.timestamp_query,
+            record_timestamps: timestamps_enabled,
         };
-        let outcome = record_command_ops(&mut args)?;
+        let outcome = match record_command_ops(&mut args) {
+            Ok(outcome) => outcome,
+            Err(err) => {
+                slot.timestamps.reset_recorded();
+                return Err(err);
+            }
+        };
 
         let ticket =
-            ctx.completion
-                .submit_command_buffer_with_waits(role, cmd_buf, outcome.all_waits)?;
+            match ctx
+                .completion
+                .submit_command_buffer_with_waits(role, cmd_buf, outcome.all_waits)
+            {
+                Ok(ticket) => ticket,
+                Err(err) => {
+                    slot.timestamps.reset_recorded();
+                    return Err(err);
+                }
+            };
         slot.in_flight = Some(ticket);
         for (handle, layout) in outcome.final_layouts {
             if let Ok(record) = resources.images.get_mut(handle) {

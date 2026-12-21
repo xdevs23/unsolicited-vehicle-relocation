@@ -445,18 +445,33 @@ pub struct GpuCapabilities {
     pub features: GpuFeatureFlags,
 }
 
+#[must_use]
+pub fn select_primary_graphics_queue_family(
+    families: &[QueueFamilyInfo],
+) -> Option<&QueueFamilyInfo> {
+    families
+        .iter()
+        .find(|f| {
+            f.queue_count > 0
+                && f.capabilities
+                    .contains(QueueCapabilityFlags::GRAPHICS | QueueCapabilityFlags::COMPUTE)
+        })
+        .or_else(|| {
+            families.iter().find(|f| {
+                f.queue_count > 0 && f.capabilities.contains(QueueCapabilityFlags::GRAPHICS)
+            })
+        })
+}
+
 impl GpuCapabilities {
     #[must_use]
-    pub fn supports_timestamp_queries(&self, role: QueueRole) -> bool {
-        let required = match role {
-            QueueRole::Graphics => QueueCapabilityFlags::GRAPHICS,
-            QueueRole::Compute => QueueCapabilityFlags::COMPUTE,
-            QueueRole::Transfer => QueueCapabilityFlags::TRANSFER,
-        };
-        self.queue_families.iter().any(|family| {
-            family.queue_count > 0
-                && family.capabilities.contains(required)
-                && family.timestamp_valid_bits > 0
-        })
+    pub fn primary_graphics_queue_family(&self) -> Option<&QueueFamilyInfo> {
+        select_primary_graphics_queue_family(&self.queue_families)
+    }
+
+    #[must_use]
+    pub fn supports_pipeline_timestamps(&self) -> bool {
+        self.primary_graphics_queue_family()
+            .is_some_and(|family| family.timestamp_valid_bits > 0)
     }
 }

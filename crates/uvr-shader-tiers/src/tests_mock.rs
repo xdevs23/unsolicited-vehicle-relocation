@@ -74,6 +74,7 @@ impl GraphicsDevice for MockDevice {
     }
     fn refresh_memory_budgets(&self) -> Result<MemoryBudgetSnapshot, GfxError> {
         self.counters.run_fallible(|g| {
+            g.refresh_budget_calls += 1;
             Ok(MemoryBudgetSnapshot {
                 budgets: g.memory_budgets.clone(),
                 pressure: g.memory_pressure,
@@ -274,10 +275,11 @@ impl GraphicsDevice for MockDevice {
             })
         })
     }
-    fn destroy_pipeline(&self, _: PipelineHandle) -> Result<(), GfxError> {
-        self.counters.run_fallible(|g| {
+    fn destroy_pipeline(&self, handle: PipelineHandle) -> Result<(), GfxError> {
+        self.counters.run_fallible(move |g| {
             g.note_destroy();
             g.pipelines_destroyed += 1;
+            g.destroyed_pipeline_handles.push(handle);
             Ok(())
         })
     }
@@ -304,8 +306,21 @@ impl GraphicsDevice for MockDevice {
             Ok(())
         })
     }
+    fn set_pipeline_timestamps_enabled(&self, enabled: bool) -> Result<(), GfxError> {
+        self.counters.run_fallible(move |g| {
+            g.timestamps.enabled = enabled;
+            if !enabled {
+                g.pending_timestamps.clear();
+            }
+            Ok(())
+        })
+    }
     fn drain_pipeline_timestamps(&self) -> Result<Vec<PipelineTimestampSample>, GfxError> {
-        self.counters
-            .run_fallible(|g| Ok(std::mem::take(&mut g.pending_timestamps)))
+        self.counters.run_fallible(|g| {
+            if g.timestamps.fail_drain {
+                return Err(GfxError::DeviceUnavailable);
+            }
+            Ok(std::mem::take(&mut g.pending_timestamps))
+        })
     }
 }

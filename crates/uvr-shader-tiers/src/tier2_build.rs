@@ -11,10 +11,9 @@ use uvr_gfx_core::{
 use uvr_shader_core::{LoweringProfile, OptimizationProfile, ShaderStageTools, optimize_module};
 
 use crate::cache_actor::{CacheStore, map_actor_ask_error};
-use crate::cache_types::PipelineCacheKind;
 use crate::compile::{emit_stage_with_profile, lift_stage};
 use crate::cost_model::{IrCharacteristics, Tier2Candidate, scan_ir_characteristics};
-use crate::inline_samplers::assign_pipeline_inline_samplers;
+use crate::inline_samplers::rewrite_pipeline_inline_samplers;
 use crate::keys::stage_cache_key;
 use crate::winners_codec::Tier2Strategy;
 use crate::worker_types::Tier2Job;
@@ -27,16 +26,52 @@ pub struct Tier2StageSource {
 }
 
 #[derive(Debug, Clone)]
+pub enum Tier2TemplateKind {
+    Graphics {
+        gpl_libraries: Option<[PipelineLibraryHandle; 4]>,
+        variant: DrawVariantKey,
+        color_formats: Vec<PixelFormat>,
+        dual_src_blend: bool,
+    },
+    Compute,
+}
+
+#[derive(Debug, Clone)]
 pub struct Tier2BuildTemplate {
-    pub kind: PipelineCacheKind,
+    pub kind: Tier2TemplateKind,
     pub layout: PipelineLayoutHandle,
-    pub gpl_libraries: Option<[PipelineLibraryHandle; 4]>,
     pub desc: PipelineStateDescriptor,
-    pub variant: Option<DrawVariantKey>,
     pub stage_sources: Vec<Tier2StageSource>,
     pub tier1_compiled_stages: Vec<CompiledShaderStage>,
-    pub color_formats: Vec<PixelFormat>,
-    pub dual_src_blend: bool,
+}
+
+impl Tier2BuildTemplate {
+    #[must_use]
+    pub const fn has_gpl_libraries(&self) -> bool {
+        matches!(
+            self.kind,
+            Tier2TemplateKind::Graphics {
+                gpl_libraries: Some(_),
+                ..
+            }
+        )
+    }
+
+    #[must_use]
+    pub fn color_formats(&self) -> &[PixelFormat] {
+        match &self.kind {
+            Tier2TemplateKind::Graphics { color_formats, .. } => color_formats,
+            Tier2TemplateKind::Compute => &[],
+        }
+    }
+
+    #[must_use]
+    pub const fn dual_src_blend(&self) -> bool {
+        match self.kind {
+            Tier2TemplateKind::Graphics { dual_src_blend, .. } => dual_src_blend,
+            Tier2TemplateKind::Compute => false,
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -72,15 +107,16 @@ pub fn build_graphics_tier2_template(
         })
         .collect();
     Box::new(Tier2BuildTemplate {
-        kind: PipelineCacheKind::Graphics,
+        kind: Tier2TemplateKind::Graphics {
+            gpl_libraries,
+            variant: variant.clone(),
+            color_formats,
+            dual_src_blend: desc.blend.uses_dual_src_blend(),
+        },
         layout,
-        gpl_libraries,
         desc: desc.clone(),
-        variant: Some(variant.clone()),
         stage_sources,
         tier1_compiled_stages,
-        color_formats,
-        dual_src_blend: desc.blend.uses_dual_src_blend(),
     })
 }
 
@@ -92,19 +128,15 @@ pub fn build_compute_tier2_template(
     tier1_compiled_stage: CompiledShaderStage,
 ) -> Box<Tier2BuildTemplate> {
     Box::new(Tier2BuildTemplate {
-        kind: PipelineCacheKind::Compute,
+        kind: Tier2TemplateKind::Compute,
         layout,
-        gpl_libraries: None,
         desc: desc.clone(),
-        variant: None,
         stage_sources: vec![Tier2StageSource {
             stage: stage.stage,
             digest: stage.digest,
             bytes: Arc::from(stage.bytes),
         }],
         tier1_compiled_stages: vec![tier1_compiled_stage],
-        color_formats: Vec::new(),
-        dual_src_blend: false,
     })
 }
 
@@ -151,9 +183,9 @@ fn reoptimize_and_emit_stages(
         lifted_modules.push(lifted.module);
         vertex_inputs.push(lifted.vertex_inputs);
     }
-    let assigned_inline = assign_pipeline_inline_samplers(&mut lifted_modules)?;
-    debug_assert_eq!(assigned_inline.stage_remaps.len(), lifted_modules.len());
+    rewrite_pipeline_inline_samplers(&mut lifted_modules)?;
     let ir_chars = scan_ir_characteristics(&lifted_modules);
+    let dual_src_blend = template.dual_src_blend();
 
     let mut relowered = Vec::with_capacity(template.stage_sources.len());
     for ((src, module), vs_inputs) in template
@@ -172,7 +204,7 @@ fn reoptimize_and_emit_stages(
                     reason: PipelineErrorKind::ShaderCompilationFailed { stage: src.stage },
                 }
             })?;
-        let stage_dual_src = src.stage == ShaderStage::Fragment && template.dual_src_blend;
+        let stage_dual_src = src.stage == ShaderStage::Fragment && dual_src_blend;
         let mut stage_profile = candidate.profile.sanitized();
         stage_profile.target = stage_profile.target.with_dual_src_blend(stage_dual_src);
         let stage_profile = stage_profile.sanitized();
@@ -253,8 +285,8 @@ fn link_tier2_gpl(
 pub fn build_tier2_pipeline(env: &Tier2BuildEnv, job: &Tier2Job) -> Result<BuiltTier2, GfxError> {
     let template = &job.template;
     let (relowered, ir_chars) = reoptimize_and_emit_stages(env, template, job.candidate)?;
-    match template.kind {
-        PipelineCacheKind::Compute => {
+    match &template.kind {
+        Tier2TemplateKind::Compute => {
             let stage = relowered.first().ok_or(GfxError::PipelineFailed {
                 reason: PipelineErrorKind::MissingRequiredStage {
                     stage: ShaderStage::Compute,
@@ -268,12 +300,13 @@ pub fn build_tier2_pipeline(env: &Tier2BuildEnv, job: &Tier2Job) -> Result<Built
                 ir_chars,
             })
         }
-        PipelineCacheKind::Graphics => {
-            let variant = template.variant.as_ref().ok_or(GfxError::PipelineFailed {
-                reason: PipelineErrorKind::CacheSerializationFailed,
-            })?;
+        Tier2TemplateKind::Graphics {
+            gpl_libraries,
+            variant,
+            ..
+        } => {
             if job.candidate.strategy == Tier2Strategy::LinkTimeOptimized
-                && let Some(base_libs) = template.gpl_libraries
+                && let Some(base_libs) = *gpl_libraries
             {
                 match link_tier2_gpl(
                     env.device.as_ref(),

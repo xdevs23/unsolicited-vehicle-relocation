@@ -328,6 +328,12 @@ impl GraphicsDevice for VulkanDevice {
             .map_err(GfxError::from)
     }
 
+    fn set_pipeline_timestamps_enabled(&self, enabled: bool) -> Result<(), GfxError> {
+        self.inner
+            .memory_actor()
+            .set_pipeline_timestamps_enabled(enabled)
+    }
+
     fn drain_pipeline_timestamps(&self) -> Result<Vec<PipelineTimestampSample>, GfxError> {
         self.inner.memory_actor().drain_pipeline_timestamps()
     }

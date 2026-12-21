@@ -43,8 +43,8 @@ pub struct CacheStore {
     winners: ConsistentReader<BTreeMap<ContentDigest, WinnerRecord>>,
     has_pending_stages: Arc<AtomicBool>,
     has_retiring_pipelines: Arc<AtomicBool>,
-    has_pending_timings: Arc<AtomicBool>,
     has_active_evaluations: Arc<AtomicBool>,
+    needs_timing_samples: Arc<AtomicBool>,
     counters: CacheFastCounters,
     disk_cache_saved_bytes: LatestReader<u64>,
 }
@@ -62,18 +62,17 @@ impl CacheStore {
         let winners = winners_cell.reader();
         let has_pending_stages = Arc::new(AtomicBool::new(false));
         let has_retiring_pipelines = Arc::new(AtomicBool::new(false));
-        let has_pending_timings = Arc::new(AtomicBool::new(false));
         let has_active_evaluations = Arc::new(AtomicBool::new(false));
+        let needs_timing_samples = Arc::new(AtomicBool::new(false));
         let actor = CacheActor {
             cache,
             stats: stats_cell,
             winners: winners_cell,
             pending_stages: BTreeMap::new(),
-            pending_timings: Vec::new(),
             has_pending_stages: Arc::clone(&has_pending_stages),
             has_retiring_pipelines: Arc::clone(&has_retiring_pipelines),
-            has_pending_timings: Arc::clone(&has_pending_timings),
             has_active_evaluations: Arc::clone(&has_active_evaluations),
+            needs_timing_samples: Arc::clone(&needs_timing_samples),
         };
         let handle = spawn("uvr-shader-cache", Intake::unbounded(), actor)?;
         Ok(Self {
@@ -85,8 +84,8 @@ impl CacheStore {
             winners,
             has_pending_stages,
             has_retiring_pipelines,
-            has_pending_timings,
             has_active_evaluations,
+            needs_timing_samples,
             counters: CacheFastCounters::default(),
             disk_cache_saved_bytes,
         })
@@ -254,22 +253,13 @@ impl CacheStore {
     }
 
     #[must_use]
-    pub fn has_pending_timings_or_evaluations(&self) -> bool {
-        self.has_pending_timings.load(Ordering::Acquire)
-            || self.has_active_evaluations.load(Ordering::Acquire)
+    pub fn has_active_evaluations(&self) -> bool {
+        self.has_active_evaluations.load(Ordering::Acquire)
     }
 
-    pub fn record_pipeline_timings(&self, samples: &[PipelineTimestampSample]) {
-        if samples.is_empty() {
-            return;
-        }
-        self.has_pending_timings.store(true, Ordering::Release);
-        let msg = CacheMessage::Pipeline(Box::new(PipelineCacheMsg::RecordPipelineTimings(
-            samples.to_vec(),
-        )));
-        if let Err(err) = self.handle.tell(msg) {
-            eprintln!("uvr-shader-tiers: failed recording pipeline timings: {err}");
-        }
+    #[must_use]
+    pub fn needs_timing_samples(&self) -> bool {
+        self.needs_timing_samples.load(Ordering::Acquire)
     }
 
     #[must_use]

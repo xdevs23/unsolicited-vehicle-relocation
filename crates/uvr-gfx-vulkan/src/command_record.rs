@@ -116,6 +116,7 @@ pub struct RecordCommandArgs<'a> {
     pub wait_tickets: &'a [SubmissionTicket],
     pub timestamps: &'a mut SlotTimestamps,
     pub timestamp_config: TimestampQueryConfig,
+    pub record_timestamps: bool,
 }
 
 pub struct RecordedBatchOutcome {
@@ -423,6 +424,7 @@ pub fn record_command_ops(
         args.device,
         args.cmd_buf,
         args.timestamp_config,
+        args.record_timestamps,
         args.transfer_only,
         args.ops,
     )?;
@@ -437,24 +439,29 @@ pub fn record_command_ops(
         );
     }
 
+    let mut record_res = Ok(());
     for (idx, op) in args.ops.iter().enumerate() {
         let upcoming = args.ops.get(idx + 1..).unwrap_or(&[]);
-        if matches!(
-            op,
-            RecordedGpuOp::Dispatch(_) | RecordedGpuOp::DispatchIndirect(_)
-        ) {
-            rec.close_render_pass();
-        }
         ts_recorder.before_op(rec.device, rec.cmd_buf, op);
-        record_single_op(&mut rec, op, upcoming)?;
+        if let Err(err) = record_single_op(&mut rec, op, upcoming) {
+            record_res = Err(err);
+            break;
+        }
     }
-
-    ts_recorder.finish(rec.device, rec.cmd_buf);
+    if record_res.is_ok() {
+        ts_recorder.finish(rec.device, rec.cmd_buf);
+    }
+    if let Err(err) = record_res {
+        args.timestamps.reset_recorded();
+        return Err(err);
+    }
     rec.close_render_pass();
 
     // SAFETY: `args.cmd_buf` is recording and any active render pass was closed above.
-    unsafe { args.device.end_command_buffer(args.cmd_buf) }
-        .map_err(|err| VulkanError::driver(GfxOperation::RecordCommands, err))?;
+    if let Err(err) = unsafe { args.device.end_command_buffer(args.cmd_buf) } {
+        args.timestamps.reset_recorded();
+        return Err(VulkanError::driver(GfxOperation::RecordCommands, err));
+    }
 
     Ok(RecordedBatchOutcome {
         all_waits: rec.all_waits,

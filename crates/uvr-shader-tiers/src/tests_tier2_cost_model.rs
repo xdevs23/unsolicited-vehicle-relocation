@@ -363,6 +363,45 @@ fn tier2_reoptimizes_ssa_ir_and_relowers_graphics_and_compute_with_lowering_prof
     assert_eq!(retired.retired_handles, 2);
 }
 
+pub(crate) fn push_timing_samples_and_advance(
+    resolver: &Tier1PipelineResolver,
+    counters: &crate::tests_mock::MockCountersHandle,
+    handle: uvr_gfx_core::PipelineHandle,
+    durations_ns: &[u64],
+    base_ticket: u64,
+) -> u64 {
+    let mut last_swaps = 0u64;
+    for (offset, &gpu_duration_ns) in durations_ns.iter().enumerate() {
+        counters.update(move |g| {
+            g.pending_timestamps.push(PipelineTimestampSample {
+                handle,
+                gpu_duration_ns,
+                invocation_count: 1,
+            });
+        });
+        let ticket_num = base_ticket + u64::try_from(offset).unwrap_or(0);
+        match resolver.apply_frame_boundary(
+            Some(ticket(ticket_num)),
+            HeadroomRegime::Open { concurrency: 1 },
+        ) {
+            Ok(report) => last_swaps = last_swaps.saturating_add(report.completed_swaps),
+            Err(err) => panic!("apply_frame_boundary failed: {err}"),
+        }
+    }
+    last_swaps
+}
+
+fn resolve_gfx_ok(
+    resolver: &Tier1PipelineResolver,
+    gfx: &SampleGraphicsInput,
+    stages: &[StageBytecodeRef<'_>],
+) -> uvr_gfx_core::ResolvedPipeline {
+    match resolver.resolve_graphics(&gfx.desc, &gfx.variant, stages) {
+        Ok(r) => r,
+        Err(err) => panic!("resolve_graphics failed: {err}"),
+    }
+}
+
 #[test]
 fn gpu_timestamp_cost_model_gates_roi_picks_fastest_strategy_and_rolls_back_regressions() {
     let caps = timestamp_caps(true, false);
@@ -376,95 +415,76 @@ fn gpu_timestamp_cost_model_gates_roi_picks_fastest_strategy_and_rolls_back_regr
 
     let gfx = SampleGraphicsInput::new(91);
     let stages = gfx.stages();
-    let t1 = match resolver.resolve_graphics(&gfx.desc, &gfx.variant, &stages) {
-        Ok(r) => r,
-        Err(err) => panic!("resolve 1 failed: {err}"),
-    };
+    let t1 = resolve_gfx_ok(&resolver, &gfx, &stages);
+    assert!(counters.snapshot().timestamps.enabled);
+    assert_eq!(resolve_gfx_ok(&resolver, &gfx, &stages).handle, t1.handle);
+    assert_eq!(resolver.stats().map(|s| s.tier2_pending), Ok(0));
 
-    counters.update(move |g| {
-        g.pending_timestamps.push(PipelineTimestampSample {
-            handle: t1.handle,
-            gpu_duration_ns: 1,
-            invocation_count: 1,
-        });
-    });
-    assert!(
-        resolver
-            .apply_frame_boundary(Some(ticket(1)), HeadroomRegime::Open { concurrency: 1 })
-            .is_ok()
+    assert_eq!(
+        push_timing_samples_and_advance(&resolver, &counters, t1.handle, &[1, 1, 1], 1),
+        0
     );
-    assert!(
-        resolver
-            .resolve_graphics(&gfx.desc, &gfx.variant, &stages)
-            .is_ok()
-    );
-    let stats_below_roi = match resolver.stats() {
-        Ok(s) => s,
-        Err(err) => panic!("stats failed: {err}"),
-    };
-    assert_eq!(stats_below_roi.tier2_pending, 0);
+    assert_eq!(resolver.stats().map(|s| s.tier2_pending), Ok(0));
 
-    counters.update(move |g| {
-        g.pending_timestamps.push(PipelineTimestampSample {
-            handle: t1.handle,
-            gpu_duration_ns: 50_000_000,
-            invocation_count: 1,
-        });
-    });
-    assert!(
-        resolver
-            .apply_frame_boundary(Some(ticket(2)), HeadroomRegime::Open { concurrency: 1 })
-            .is_ok()
+    assert_eq!(
+        push_timing_samples_and_advance(
+            &resolver,
+            &counters,
+            t1.handle,
+            &[50_000_000, 50_000_000, 50_000_000],
+            10,
+        ),
+        0
     );
-    drain_to_swap(&resolver, Some(ticket(3)));
-    let lto = match resolver.resolve_graphics(&gfx.desc, &gfx.variant, &stages) {
-        Ok(r) => r,
-        Err(err) => panic!("resolve LTO failed: {err}"),
-    };
+    drain_to_swap(&resolver, Some(ticket(15)));
+    let lto = resolve_gfx_ok(&resolver, &gfx, &stages);
     assert_eq!(lto.tier, PipelineTier::Tier2Optimized);
     assert_ne!(lto.handle, t1.handle);
     assert_eq!(counters.snapshot().lto_links, 1);
 
-    counters.update(move |g| {
-        g.pending_timestamps.push(PipelineTimestampSample {
-            handle: lto.handle,
-            gpu_duration_ns: 20_000_000,
-            invocation_count: 1,
-        });
-    });
-    assert!(
-        resolver
-            .apply_frame_boundary(Some(ticket(4)), HeadroomRegime::Open { concurrency: 1 })
-            .is_ok()
+    assert_eq!(
+        push_timing_samples_and_advance(
+            &resolver,
+            &counters,
+            lto.handle,
+            &[20_000_000, 20_000_000, 20_000_000],
+            20,
+        ),
+        0
     );
-    drain_to_swap(&resolver, Some(ticket(5)));
-    let mono = match resolver.resolve_graphics(&gfx.desc, &gfx.variant, &stages) {
-        Ok(r) => r,
-        Err(err) => panic!("resolve mono failed: {err}"),
-    };
+    drain_to_swap(&resolver, Some(ticket(25)));
+    let mono = resolve_gfx_ok(&resolver, &gfx, &stages);
     assert_eq!(mono.tier, PipelineTier::Tier2Optimized);
     assert_ne!(mono.handle, lto.handle);
     assert_eq!(counters.snapshot().monolithic_created, 1);
 
-    counters.update(move |g| {
-        g.pending_timestamps.push(PipelineTimestampSample {
-            handle: mono.handle,
-            gpu_duration_ns: 35_000_000,
-            invocation_count: 1,
-        });
-    });
-    let rollback_report = match resolver
-        .apply_frame_boundary(Some(ticket(6)), HeadroomRegime::Open { concurrency: 1 })
-    {
-        Ok(r) => r,
-        Err(err) => panic!("rollback frame boundary failed: {err}"),
-    };
-    assert_eq!(rollback_report.completed_swaps, 1);
+    let rollback_swaps = push_timing_samples_and_advance(
+        &resolver,
+        &counters,
+        mono.handle,
+        &[35_000_000, 35_000_000, 35_000_000],
+        30,
+    );
+    assert_eq!(rollback_swaps, 1);
 
-    let restored = match resolver.resolve_graphics(&gfx.desc, &gfx.variant, &stages) {
-        Ok(r) => r,
-        Err(err) => panic!("resolve after rollback failed: {err}"),
-    };
+    let restored = resolve_gfx_ok(&resolver, &gfx, &stages);
     assert_eq!(restored.handle, lto.handle);
     assert_eq!(restored.tier, PipelineTier::Tier2Optimized);
+
+    let rollback_ticket = ticket(32);
+    counters.update(move |g| {
+        if let MockTicketMode::Explicit(set) = &mut g.ticket_mode {
+            set.extend([rollback_ticket]);
+        }
+    });
+    let retire_report = match resolver
+        .apply_frame_boundary(Some(ticket(40)), HeadroomRegime::Open { concurrency: 1 })
+    {
+        Ok(r) => r,
+        Err(err) => panic!("retire frame boundary failed: {err}"),
+    };
+    assert_eq!(retire_report.retired_handles, 1);
+    let snap = counters.snapshot();
+    assert!(snap.destroyed_pipeline_handles.contains(&mono.handle));
+    assert!(!snap.timestamps.enabled);
 }

@@ -4,9 +4,11 @@ use std::sync::Arc;
 
 use uvr_gfx_core::{
     CompiledShaderStage, ContentDigest, DrawVariantKey, GfxError, GpuFeatureFlags, GraphicsDevice,
-    PipelineHandle, PipelineLayoutHandle, PipelineLibraryHandle, PipelineLibraryPart,
-    PipelineLinkMode, PipelineStateDescriptor, ShaderStage, StageBytecodeOwned, StageBytecodeRef,
+    PipelineErrorKind, PipelineHandle, PipelineLayoutHandle, PipelineLibraryHandle,
+    PipelineLibraryPart, PipelineLinkMode, PipelineStateDescriptor, PixelFormat, ShaderStage,
+    StageBytecodeOwned, StageBytecodeRef,
 };
+use uvr_shader_core::VertexInputSemantic;
 
 use crate::cache::{LibraryKind, ResolverCache};
 use crate::cache_actor::{CacheStore, map_actor_ask_error};
@@ -17,6 +19,8 @@ use crate::keys::{
     emitted_stage_cache_key, fragment_output_key, fragment_shader_key, layout_cache_key,
     pre_raster_key, vertex_input_key,
 };
+use crate::stage_slots::CompiledStageList;
+use crate::tier2_build::{Tier2BuildTemplate, build_graphics_tier2_template};
 
 pub struct GplLinkRequest<'a> {
     pub desc: &'a PipelineStateDescriptor,
@@ -104,8 +108,8 @@ fn resolve_non_shader_libraries(
     device: &dyn GraphicsDevice,
     cache: &CacheStore,
     req: &GplLinkRequest<'_>,
-    color_formats: Vec<uvr_gfx_core::PixelFormat>,
-    depth_format: uvr_gfx_core::PixelFormat,
+    color_formats: Vec<PixelFormat>,
+    depth_format: PixelFormat,
 ) -> Result<(PipelineLibraryHandle, PipelineLibraryHandle), GfxError> {
     let vi_key = vertex_input_key(
         &req.desc.input_elements,
@@ -235,9 +239,6 @@ pub fn link_gpl_graphics(
     })
 }
 
-use crate::stage_slots::CompiledStageList;
-use crate::tier2_build::{Tier2BuildTemplate, build_graphics_tier2_template};
-
 pub(crate) struct FinishGplArgs<'a> {
     pub(crate) desc: &'a PipelineStateDescriptor,
     pub(crate) variant: &'a DrawVariantKey,
@@ -259,7 +260,7 @@ pub(crate) fn finish_gpl_graphics_pipeline(
         .find(|(st, _, _)| *st == ShaderStage::Vertex)
         .map(|(_, emitted_key, entry)| (*emitted_key, &entry.stage))
         .ok_or(GfxError::PipelineFailed {
-            reason: uvr_gfx_core::PipelineErrorKind::MissingRequiredStage {
+            reason: PipelineErrorKind::MissingRequiredStage {
                 stage: ShaderStage::Vertex,
             },
         })?;
@@ -312,7 +313,7 @@ pub(crate) fn can_fast_link_cached_gpl_in_cache(
 ) -> Result<bool, GfxError> {
     let mut entry_refs: Vec<&CompiledStageEntry> = Vec::with_capacity(probe.stage_keys.len());
     let mut vs_digest = None;
-    let mut vs_inputs: &[uvr_shader_core::VertexInputSemantic] = &[];
+    let mut vs_inputs: &[VertexInputSemantic] = &[];
     let mut fs_digest = None;
     for &(stage, key) in &probe.stage_keys {
         let Some(entry) = cache.compiled_stages.get(&key) else {

@@ -1,16 +1,17 @@
 // SPDX-License-Identifier: MIT
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use uvr_actor::{AskError, PublishedMap, SendError, SpawnError};
 use uvr_gfx_core::{
     ContentDigest, DrawVariantKey, DriverStatus, GfxError, GfxOperation, GraphicsDevice,
-    InlineSamplerBinding, PipelineHandle, PipelineLayoutHandle, PipelineLibraryHandle,
-    PipelineStateDescriptor, PipelineTier, ResolvedPipeline, ShaderStage, SubmissionTicket,
+    InlineSamplerBinding, PipelineCacheStats, PipelineHandle, PipelineLayoutHandle,
+    PipelineLibraryHandle, PipelineStateDescriptor, PipelineTier, ResolvedPipeline, ShaderStage,
+    SubmissionTicket,
 };
 
-use crate::cost_model::PipelineTimingAccumulator;
+use crate::cost_model::{DeviceCostModel, PipelineTimingAccumulator};
 pub use crate::tier2_build::Tier2BuildTemplate;
 pub use crate::tier2_state::Tier2JobState;
 use crate::worker::Tier2Job;
@@ -84,6 +85,8 @@ pub enum PipelineSlot {
         touch_count: u64,
         tier1_compile_ns: u64,
         tier1_timing: PipelineTimingAccumulator,
+        last_sample_frame: Option<u64>,
+        max_sample_gap_frames: u64,
         tier2_state: Tier2JobState,
         tier2_template: Option<Box<Tier2BuildTemplate>>,
         prewarmed: bool,
@@ -275,7 +278,7 @@ pub(crate) fn map_actor_spawn_error(actor: &str, err: &SpawnError) -> GfxError {
 }
 
 pub(crate) fn record_created_pipeline_stat(
-    stats: &mut uvr_gfx_core::PipelineCacheStats,
+    stats: &mut PipelineCacheStats,
     kind: PipelineCacheKind,
     tier: PipelineTier,
     driver_cache_hit: bool,
@@ -307,42 +310,42 @@ pub(crate) struct CacheFastCounters {
 
 impl CacheFastCounters {
     pub(crate) fn inc(counter: &AtomicU64, label: &str) {
-        if counter.fetch_add(1, std::sync::atomic::Ordering::Release) == u64::MAX {
+        if counter.fetch_add(1, Ordering::Release) == u64::MAX {
             eprintln!("uvr-shader-tiers: {label} counter wrapped");
         }
     }
 
-    pub(crate) fn merge_into(&self, stats: &mut uvr_gfx_core::PipelineCacheStats) {
-        use std::sync::atomic::Ordering::Acquire;
+    pub(crate) fn merge_into(&self, stats: &mut PipelineCacheStats) {
         stats.cache_hits = stats
             .cache_hits
-            .saturating_add(self.fast_cache_hits.load(Acquire));
+            .saturating_add(self.fast_cache_hits.load(Ordering::Acquire));
         stats.prewarm_completed = stats
             .prewarm_completed
-            .saturating_add(self.prewarm_completed.load(Acquire));
+            .saturating_add(self.prewarm_completed.load(Ordering::Acquire));
         stats.prewarm_hits = stats
             .prewarm_hits
-            .saturating_add(self.fast_prewarm_hits.load(Acquire));
+            .saturating_add(self.fast_prewarm_hits.load(Ordering::Acquire));
         stats.async_graphics_completed = stats
             .async_graphics_completed
-            .saturating_add(self.async_graphics_completed.load(Acquire));
+            .saturating_add(self.async_graphics_completed.load(Ordering::Acquire));
         stats.async_graphics_failed = stats
             .async_graphics_failed
-            .saturating_add(self.async_graphics_failed.load(Acquire));
+            .saturating_add(self.async_graphics_failed.load(Ordering::Acquire));
         stats.async_graphics_cancelled = stats
             .async_graphics_cancelled
-            .saturating_add(self.async_graphics_cancelled.load(Acquire));
+            .saturating_add(self.async_graphics_cancelled.load(Ordering::Acquire));
         stats.async_graphics_deferred_draws = stats
             .async_graphics_deferred_draws
-            .saturating_add(self.async_graphics_deferred_draws.load(Acquire));
+            .saturating_add(self.async_graphics_deferred_draws.load(Ordering::Acquire));
         stats.async_graphics_total_latency_us = stats
             .async_graphics_total_latency_us
-            .saturating_add(self.async_graphics_total_latency_us.load(Acquire));
+            .saturating_add(self.async_graphics_total_latency_us.load(Ordering::Acquire));
     }
 }
 
 pub(crate) fn published_entry_for_slot(
     enable_tier2: bool,
+    cost_model: &DeviceCostModel,
     slot: &PipelineSlot,
 ) -> Option<PublishedPipeline> {
     match slot {
@@ -364,7 +367,7 @@ pub(crate) fn published_entry_for_slot(
                 && *tier != PipelineTier::Tier2Optimized
                 && tier2_state.is_idle()
                 && tier2_template.is_some()
-                && *touch_count < 2;
+                && cost_model.awaits_promotion_touch(*touch_count);
             if waiting_for_tier2_trigger {
                 None
             } else {

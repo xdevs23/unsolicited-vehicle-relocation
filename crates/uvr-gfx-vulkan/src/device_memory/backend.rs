@@ -60,6 +60,7 @@ pub(super) trait MemoryBackend: Send + 'static {
         &mut self,
         command: PresentBlitCommand,
     ) -> MemoryOpOutcome<SubmissionTicket>;
+    fn set_pipeline_timestamps_enabled(&mut self, enabled: bool) -> Result<(), VulkanError>;
     fn drain_pipeline_timestamps(&mut self) -> Result<Vec<PipelineTimestampSample>, VulkanError>;
     fn destroy_subsystem(&mut self, wait_idle_first: bool);
 }
@@ -316,6 +317,14 @@ impl MemoryBackend for VulkanMemoryBackend {
         self.run_with_pressure(|ctx, subsystem| {
             execute_present_blit_on_memory(ctx, subsystem, &command)
         })
+    }
+
+    fn set_pipeline_timestamps_enabled(&mut self, enabled: bool) -> Result<(), VulkanError> {
+        let Some(subsystem) = self.subsystem.as_mut() else {
+            return Err(VulkanError::actor_stopped(GfxActorRole::Memory));
+        };
+        subsystem.commands.set_pipeline_timestamps_enabled(enabled);
+        Ok(())
     }
 
     fn drain_pipeline_timestamps(&mut self) -> Result<Vec<PipelineTimestampSample>, VulkanError> {

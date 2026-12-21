@@ -20,6 +20,7 @@ mod keys;
 mod observed_cache;
 mod prewarm;
 mod resolver;
+mod resolver_async;
 mod resolver_ops;
 mod snapshot_worker;
 mod stage_cache;
@@ -27,6 +28,7 @@ mod stage_codec;
 mod stage_slots;
 mod tier2_build;
 mod tier2_state;
+mod tier2_trials;
 mod winners_codec;
 mod worker;
 mod worker_coord;
@@ -77,6 +79,8 @@ mod tests_snapshot_worker;
 mod tests_tier2;
 #[cfg(test)]
 mod tests_tier2_cost_model;
+#[cfg(test)]
+mod tests_tier2_hardening;
 #[cfg(test)]
 mod tests_tier2_persistence;
 #[cfg(test)]

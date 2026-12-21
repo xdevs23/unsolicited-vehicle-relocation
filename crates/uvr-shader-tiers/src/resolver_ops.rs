@@ -1,13 +1,10 @@
 // SPDX-License-Identifier: MIT
 
 use std::collections::HashSet;
-use std::sync::Arc;
-use std::time::Instant;
 
 use uvr_gfx_core::{
-    ContentDigest, DrawVariantKey, FrameOptimizationReport, GfxError, GraphicsDevice,
-    GraphicsResolveOutcome, PipelineResolver, PipelineStateDescriptor, ResolvedPipeline,
-    StageBytecodeOwned, StageBytecodeRef, SubmissionTicket,
+    ContentDigest, FrameOptimizationReport, GfxError, GraphicsDevice, PipelineResolver,
+    PipelineTimestampSample, ResolvedPipeline, SubmissionTicket,
 };
 
 use crate::cache::{
@@ -15,35 +12,29 @@ use crate::cache::{
 };
 use crate::cache_actor::CacheStore;
 use crate::cache_types::{
-    AsyncGraphicsPendingGuard, ObservedPipelineInput, build_observed_input,
-    destroy_pipeline_handles, destroy_pipelines, map_actor_ask_error,
+    ObservedPipelineInput, destroy_pipeline_handles, destroy_pipelines, map_actor_ask_error,
 };
 use crate::gpl_build::BuiltPipeline;
-use crate::gpl_link::can_fast_link_cached_gpl;
-use crate::keys::graphics_pipeline_key;
-use crate::prewarm::PrewarmContext;
-use crate::resolver::{Tier1PipelineResolver, map_snapshot_error};
+use crate::resolver::{Tier1PipelineResolver, TimestampQueryMode, map_snapshot_error};
 use crate::snapshot_worker::CacheSnapshotWorker;
-use crate::worker::{
-    CompileJob, CompileKey, CompilePriority, HeadroomRegime, Tier2Job, Tier2Submitter,
-};
+use crate::worker::{CompileKey, HeadroomRegime, Tier2Job};
 
-enum FinalizedPipeline {
+pub(crate) enum FinalizedPipeline {
     Inserted(ResolvedPipeline),
     Existing(ResolvedPipeline),
 }
 
 #[derive(Clone, Copy)]
-struct FinalizeTarget<'a> {
-    device: &'a dyn GraphicsDevice,
-    cache: &'a CacheStore,
-    snapshot_worker: Option<&'a CacheSnapshotWorker>,
-    kind: PipelineCacheKind,
-    pipe_key: ContentDigest,
-    origin: PipelineInsertOrigin,
+pub(crate) struct FinalizeTarget<'a> {
+    pub(crate) device: &'a dyn GraphicsDevice,
+    pub(crate) cache: &'a CacheStore,
+    pub(crate) snapshot_worker: Option<&'a CacheSnapshotWorker>,
+    pub(crate) kind: PipelineCacheKind,
+    pub(crate) pipe_key: ContentDigest,
+    pub(crate) origin: PipelineInsertOrigin,
 }
 
-fn finalize_built_pipeline(
+pub(crate) fn finalize_built_pipeline(
     target: FinalizeTarget<'_>,
     build_result: Result<BuiltPipeline, GfxError>,
     observed: Option<ObservedPipelineInput>,
@@ -144,16 +135,37 @@ impl Tier1PipelineResolver {
         latest_gpu_ticket: Option<SubmissionTicket>,
         regime: HeadroomRegime,
     ) -> Result<FrameOptimizationReport, GfxError> {
+        let device_timings = if self.enable_tier2
+            && self.timestamp_mode == TimestampQueryMode::Supported
+            && self.cache.needs_timing_samples()
+        {
+            self.device.drain_pipeline_timestamps()?
+        } else {
+            Vec::new()
+        };
+        self.apply_frame_boundary_with_timings(latest_gpu_ticket, regime, device_timings)
+    }
+
+    pub(crate) fn apply_frame_boundary_with_timings(
+        &self,
+        latest_gpu_ticket: Option<SubmissionTicket>,
+        regime: HeadroomRegime,
+        device_timings: Vec<PipelineTimestampSample>,
+    ) -> Result<FrameOptimizationReport, GfxError> {
         let headroom_available = matches!(regime, HeadroomRegime::Open { .. });
+        let has_retiring = self.cache.has_retiring_pipelines();
+        let completed_tickets = if has_retiring {
+            self.collect_completed_retirement_tickets()?
+        } else {
+            HashSet::new()
+        };
         let drain = self
             .worker
             .set_regime_and_drain(regime)
             .map_err(|err| map_actor_ask_error("compile worker pool", err))?;
-        let device_timings = self.device.drain_pipeline_timestamps()?;
-        let has_retiring = self.cache.has_retiring_pipelines();
-        let has_timings =
-            !device_timings.is_empty() || self.cache.has_pending_timings_or_evaluations();
-        if !has_retiring && drain.is_empty() && !has_timings {
+        let has_evals = self.cache.has_active_evaluations();
+        if !has_retiring && drain.is_empty() && device_timings.is_empty() && !has_evals {
+            self.sync_timestamp_collection();
             return Ok(FrameOptimizationReport {
                 headroom_available,
                 queued_tier2_jobs: self.cache.stats().tier2_pending,
@@ -161,11 +173,6 @@ impl Tier1PipelineResolver {
                 retired_handles: 0,
             });
         }
-        let completed_tickets = if has_retiring {
-            self.collect_completed_retirement_tickets()?
-        } else {
-            HashSet::new()
-        };
         let outcome = self
             .cache
             .finish_frame_boundary(completed_tickets, drain, device_timings, latest_gpu_ticket)
@@ -179,6 +186,7 @@ impl Tier1PipelineResolver {
         }
         let retired = destroy_pipeline_handles(&outcome.ready_retired, self.device.as_ref());
         let discarded = destroy_pipeline_handles(&outcome.discarded, self.device.as_ref());
+        self.sync_timestamp_collection();
         Ok(FrameOptimizationReport {
             headroom_available,
             queued_tier2_jobs: outcome.queued_tier2_jobs,
@@ -228,7 +236,7 @@ impl Tier1PipelineResolver {
         }
     }
 
-    fn lookup_published_or_observe<O>(
+    pub(crate) fn lookup_published_or_observe<O>(
         &self,
         kind: PipelineCacheKind,
         pipe_key: ContentDigest,
@@ -246,7 +254,7 @@ impl Tier1PipelineResolver {
         Some(lookup.result)
     }
 
-    fn lookup_actor_or_observe<O>(
+    pub(crate) fn lookup_actor_or_observe<O>(
         &self,
         kind: PipelineCacheKind,
         pipe_key: ContentDigest,
@@ -316,174 +324,9 @@ impl Tier1PipelineResolver {
         )?;
         match finalized {
             FinalizedPipeline::Inserted(resolved) | FinalizedPipeline::Existing(resolved) => {
+                self.sync_timestamp_collection();
                 Ok(resolved)
             }
         }
     }
-
-    fn resolve_graphics_sync_owned(
-        &self,
-        desc: &PipelineStateDescriptor,
-        variant: &DrawVariantKey,
-        stages: &[StageBytecodeOwned],
-    ) -> Result<GraphicsResolveOutcome, GfxError> {
-        let stage_refs: Vec<StageBytecodeRef<'_>> =
-            stages.iter().map(StageBytecodeOwned::as_ref).collect();
-        self.resolve_graphics(desc, variant, &stage_refs)
-            .map(GraphicsResolveOutcome::Ready)
-    }
-
-    pub(crate) fn resolve_graphics_non_blocking_impl(
-        &self,
-        desc: &Arc<PipelineStateDescriptor>,
-        variant: &DrawVariantKey,
-        stages: &[StageBytecodeOwned],
-    ) -> Result<GraphicsResolveOutcome, GfxError> {
-        if !self.async_graphics_compile {
-            return self.resolve_graphics_sync_owned(desc, variant, stages);
-        }
-        let pipe_key = graphics_pipeline_key(desc, variant)?;
-        let build_observed = || {
-            build_observed_input(
-                self.cache_dir.is_some(),
-                desc,
-                Some(variant),
-                stages.iter().map(|s| (s.stage, s.digest)),
-            )
-        };
-        if let Some(result) =
-            self.lookup_published_or_observe(PipelineCacheKind::Graphics, pipe_key, &build_observed)
-        {
-            return result.map(GraphicsResolveOutcome::Ready);
-        }
-        if self.cache.is_async_graphics_pending(pipe_key) {
-            return Ok(GraphicsResolveOutcome::CompilingAsync { job_key: pipe_key });
-        }
-        if let Some(result) =
-            self.lookup_actor_or_observe(PipelineCacheKind::Graphics, pipe_key, &build_observed)?
-        {
-            return result.map(GraphicsResolveOutcome::Ready);
-        }
-        if self.gpl_active
-            && can_fast_link_cached_gpl(self.device.as_ref(), &self.cache, desc, variant, stages)
-        {
-            return self.resolve_graphics_sync_owned(desc, variant, stages);
-        }
-
-        let task = AsyncGraphicsCompileTask {
-            ctx: self.prewarm_context(),
-            tier2_submitter: self.worker.tier2_submitter(self.tier2_build_env()),
-            pipe_key,
-            desc: Arc::clone(desc),
-            variant: variant.clone(),
-            stages: stages.to_vec(),
-            started: Instant::now(),
-            pending_guard: self.cache.acquire_async_graphics_pending(pipe_key),
-        };
-        if let Err(err) = self.worker.enqueue(CompileJob {
-            key: CompileKey::Pipeline(PipelineCacheKind::Graphics, pipe_key),
-            priority: CompilePriority::UrgentAsyncDraw,
-            secondary_rank: 0,
-            tertiary_rank: 0,
-            tier2_key: None,
-            counts_as_prewarm_pipeline: false,
-            pso_warm_permit: None,
-            work: Box::new(move || {
-                execute_async_graphics_compile(task);
-                None
-            }),
-        }) {
-            eprintln!(
-                "uvr-shader-tiers: async compile worker unavailable for {pipe_key}, falling back to sync compile: {err}"
-            );
-            return self.resolve_graphics_sync_owned(desc, variant, stages);
-        }
-        Ok(GraphicsResolveOutcome::CompilingAsync { job_key: pipe_key })
-    }
-}
-
-struct AsyncGraphicsCompileTask {
-    ctx: PrewarmContext,
-    tier2_submitter: Tier2Submitter,
-    pipe_key: ContentDigest,
-    desc: Arc<PipelineStateDescriptor>,
-    variant: DrawVariantKey,
-    stages: Vec<StageBytecodeOwned>,
-    started: Instant,
-    pending_guard: AsyncGraphicsPendingGuard,
-}
-
-fn execute_async_graphics_compile(task: AsyncGraphicsCompileTask) {
-    let AsyncGraphicsCompileTask {
-        ctx,
-        tier2_submitter,
-        pipe_key,
-        desc,
-        variant,
-        stages,
-        started,
-        pending_guard,
-    } = task;
-    match ctx
-        .cache
-        .has_pipeline(PipelineCacheKind::Graphics, pipe_key)
-    {
-        Ok(true) => {
-            ctx.cache.record_async_graphics_cancelled();
-            drop(pending_guard);
-            return;
-        }
-        Ok(false) => {}
-        Err(err) => {
-            eprintln!(
-                "uvr-shader-tiers: cache lookup unavailable before async graphics compile for {pipe_key}: {err}"
-            );
-            ctx.cache.record_async_graphics_failed();
-            drop(pending_guard);
-            return;
-        }
-    }
-    let stage_refs: Vec<StageBytecodeRef<'_>> =
-        stages.iter().map(StageBytecodeOwned::as_ref).collect();
-    let build_result = ctx
-        .builder(true)
-        .build_graphics_pipeline(&desc, &variant, &stage_refs);
-    let observed = build_result
-        .is_ok()
-        .then(|| {
-            build_observed_input(
-                ctx.cache_dir.is_some(),
-                &desc,
-                Some(&variant),
-                stages.iter().map(|s| (s.stage, s.digest)),
-            )
-        })
-        .flatten();
-    let finalized = finalize_built_pipeline(
-        FinalizeTarget {
-            device: ctx.device.as_ref(),
-            cache: &ctx.cache,
-            snapshot_worker: ctx.snapshot_worker.as_deref(),
-            kind: PipelineCacheKind::Graphics,
-            pipe_key,
-            origin: PipelineInsertOrigin::AsyncGraphics,
-        },
-        build_result,
-        observed,
-        |job| tier2_submitter.enqueue_optional_tier2(job),
-    );
-    let elapsed_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
-    match finalized {
-        Ok(FinalizedPipeline::Inserted(_)) => {
-            ctx.cache.record_async_graphics_completed(elapsed_us);
-        }
-        Ok(FinalizedPipeline::Existing(_)) => {
-            ctx.cache.record_async_graphics_cancelled();
-        }
-        Err(err) => {
-            eprintln!("uvr-shader-tiers: async graphics compile failed for {pipe_key}: {err}");
-            ctx.cache.record_async_graphics_failed();
-        }
-    }
-    drop(pending_guard);
 }

@@ -82,6 +82,10 @@ pub(super) enum MemoryCommand {
         command: PresentBlitCommand,
         reply: ReplySender<MemoryOpOutcome<SubmissionTicket>>,
     },
+    SetPipelineTimestampsEnabled {
+        enabled: bool,
+        reply: ReplySender<Result<(), VulkanError>>,
+    },
     DrainPipelineTimestamps {
         reply: ReplySender<Result<Vec<PipelineTimestampSample>, VulkanError>>,
     },
@@ -185,6 +189,9 @@ impl<B: MemoryBackend> Actor for MemoryActor<B> {
             }
             MemoryCommand::SubmitPresentBlit { command, reply } => {
                 reply.send(self.backend.submit_present_blit(command));
+            }
+            MemoryCommand::SetPipelineTimestampsEnabled { enabled, reply } => {
+                reply.send(self.backend.set_pipeline_timestamps_enabled(enabled));
             }
             MemoryCommand::DrainPipelineTimestamps { reply } => {
                 reply.send(self.backend.drain_pipeline_timestamps());

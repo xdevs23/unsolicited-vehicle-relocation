@@ -22,10 +22,11 @@ use crate::cache_types::{
 };
 use crate::compile::{CompiledStageEntry, LiftedStageEntry};
 use crate::cost_model::{DeviceCostModel, PipelineTimingAccumulator, Tier2Key};
-use crate::disk_cache::{StartupCacheData, WinnerRecord};
+use crate::disk_cache::{StartupCacheData, WinnerOutcome, WinnerRecord};
 use crate::observed_cache::{
     ObservedPipelineMap, initial_next_observed_ordinal, record_observed_entry,
 };
+use crate::tier2_state::Tier2Tracking;
 
 pub struct ResolverCache {
     pub lifted_stages: BTreeMap<ContentDigest, LiftedStageEntry>,
@@ -38,6 +39,7 @@ pub struct ResolverCache {
     pub linked_pipelines: BTreeMap<ContentDigest, PipelineSlot>,
     pub compute_pipelines: BTreeMap<ContentDigest, PipelineSlot>,
     pub handle_to_pipeline: BTreeMap<PipelineHandle, Tier2Key>,
+    pub tier2_tracking: Tier2Tracking,
     pub published_pipelines: PublishedMap<(PipelineCacheKind, ContentDigest), PublishedPipeline>,
     pub pipeline_meta: PublishedMap<PipelineHandle, PipelineMetadata>,
     pub warm_winners: BTreeMap<ContentDigest, WinnerRecord>,
@@ -73,6 +75,7 @@ impl ResolverCache {
             linked_pipelines: BTreeMap::new(),
             compute_pipelines: BTreeMap::new(),
             handle_to_pipeline: BTreeMap::new(),
+            tier2_tracking: Tier2Tracking::default(),
             published_pipelines: PublishedMap::new(),
             pipeline_meta: PublishedMap::new(),
             warm_winners: startup.warm_winners,
@@ -132,11 +135,18 @@ impl ResolverCache {
                 return;
             }
             let delta = existing_hits.swap(0, Ordering::AcqRel);
-            if delta > 0
-                && let Some(obs_arc) = self.observed_pipelines.get_mut(&(kind, key))
-            {
-                let obs = Arc::make_mut(obs_arc);
-                obs.hit_count = obs.hit_count.saturating_add(delta);
+            if delta > 0 {
+                let slot_map = match kind {
+                    PipelineCacheKind::Graphics => &mut self.linked_pipelines,
+                    PipelineCacheKind::Compute => &mut self.compute_pipelines,
+                };
+                if let Some(PipelineSlot::Ready { touch_count, .. }) = slot_map.get_mut(&key) {
+                    *touch_count = touch_count.saturating_add(delta);
+                }
+                if let Some(obs_arc) = self.observed_pipelines.get_mut(&(kind, key)) {
+                    let obs = Arc::make_mut(obs_arc);
+                    obs.hit_count = obs.hit_count.saturating_add(delta);
+                }
             }
         }
         let published = Arc::new(entry);
@@ -185,16 +195,10 @@ impl ResolverCache {
     }
 
     pub fn snapshot_observed_pipelines(&mut self) -> ObservedPipelineMap {
-        for (&(kind, key), obs_arc) in &mut self.observed_pipelines {
-            if let Some(published) = self.published_pipelines.get(&(kind, key))
-                && let PublishedPipeline::Ready { fast_hits, .. } = published.as_ref()
-            {
-                let delta = fast_hits.swap(0, Ordering::AcqRel);
-                if delta > 0 {
-                    let obs = Arc::make_mut(obs_arc);
-                    obs.hit_count = obs.hit_count.saturating_add(delta);
-                }
-            }
+        let keys: Vec<(PipelineCacheKind, ContentDigest)> =
+            self.observed_pipelines.keys().copied().collect();
+        for (kind, key) in keys {
+            self.sync_fast_hits_for(Tier2Key { kind, digest: key });
         }
         self.observed_pipelines.clone()
     }
@@ -303,7 +307,7 @@ impl ResolverCache {
                     slot,
                     &mut self.stats.tier2_pending,
                 );
-                let publish_entry = published_entry_for_slot(enable_tier2, slot);
+                let publish_entry = published_entry_for_slot(enable_tier2, cost_model, slot);
                 (
                     CacheLookupOutcome {
                         result: Ok(resolved),
@@ -325,6 +329,7 @@ impl ResolverCache {
         if let Some(entry) = publish_entry {
             self.publish_pipeline(kind, key, entry);
         }
+        self.sync_tier2_tracking(tier2_key);
         Some(outcome)
     }
 
@@ -382,10 +387,11 @@ impl ResolverCache {
                 existing_slot,
                 &mut self.stats.tier2_pending,
             );
-            let publish_entry = published_entry_for_slot(enable_tier2, existing_slot);
+            let publish_entry = published_entry_for_slot(enable_tier2, cost_model, existing_slot);
             if let Some(entry) = publish_entry {
                 self.publish_pipeline(kind, key, entry);
             }
+            self.sync_tier2_tracking(tier2_key);
             return CacheInsertOutcome::Existing {
                 resolved,
                 tier2_job,
@@ -405,6 +411,18 @@ impl ResolverCache {
         let key = tier2_key.digest;
         let enable_tier2 = self.enable_tier2;
         let is_prewarm = insert.origin == PipelineInsertOrigin::Prewarm;
+        let warm_keep_tier1 = matches!(
+            warm_winner,
+            Some(WinnerRecord {
+                outcome: WinnerOutcome::KeepTier1 { .. },
+                ..
+            })
+        );
+        let (initial_state, initial_template) = if warm_keep_tier1 {
+            (Tier2JobState::Settled, None)
+        } else {
+            (Tier2JobState::Idle, insert.tier2_template)
+        };
         let mut new_slot = PipelineSlot::Ready {
             handle: insert.handle,
             tier: insert.tier,
@@ -412,8 +430,10 @@ impl ResolverCache {
             touch_count: u64::from(!is_prewarm),
             tier1_compile_ns: insert.compile_nanos,
             tier1_timing: PipelineTimingAccumulator::default(),
-            tier2_state: Tier2JobState::Idle,
-            tier2_template: insert.tier2_template,
+            last_sample_frame: None,
+            max_sample_gap_frames: 0,
+            tier2_state: initial_state,
+            tier2_template: initial_template,
             prewarmed: is_prewarm,
             prewarm_claimed: false,
             async_unclaimed: insert.origin == PipelineInsertOrigin::AsyncGraphics,
@@ -427,13 +447,14 @@ impl ResolverCache {
             &mut new_slot,
             &mut self.stats.tier2_pending,
         );
-        let publish_entry = published_entry_for_slot(enable_tier2, &new_slot);
+        let publish_entry = published_entry_for_slot(enable_tier2, &self.cost_model, &new_slot);
         match kind {
             PipelineCacheKind::Graphics => self.linked_pipelines.extend([(key, new_slot)]),
             PipelineCacheKind::Compute => self.compute_pipelines.extend([(key, new_slot)]),
         }
         let handle = insert.handle;
         self.record_handle_mapping(handle, tier2_key);
+        self.sync_tier2_tracking(tier2_key);
         let metadata = Arc::new(insert.metadata);
         self.pipeline_meta
             .modify(|meta| meta.extend([(handle, metadata)]));

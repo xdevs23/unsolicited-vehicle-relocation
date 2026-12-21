@@ -2,14 +2,14 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use uvr_actor::Latest;
 use uvr_gfx_core::{
     ContentDigest, DrawVariantKey, FrameOptimizationReport, FramePaceSample, GfxError,
     GpuFeatureFlags, GraphicsDevice, GraphicsResolveOutcome, InlineSamplerBinding,
     PipelineCacheStats, PipelineHandle, PipelineResolver, PipelineResolverConfig,
-    PipelineStateDescriptor, PipelineTimestampSample, QueueRole, ResolvedPipeline,
-    StageBytecodeOwned, StageBytecodeRef,
+    PipelineStateDescriptor, ResolvedPipeline, StageBytecodeOwned, StageBytecodeRef,
 };
 use uvr_shader_core::{LoweringTarget, ShaderStageTools};
 
@@ -30,8 +30,9 @@ use crate::prewarm::{PrewarmContext, schedule_observed_prewarm, schedule_pso_reg
 use crate::snapshot_worker::{
     CacheSnapshotContext, CacheSnapshotWorker, PersistedCacheState, SnapshotWorkerError,
 };
+use crate::stage_cache::stage_compiler_fingerprint;
 use crate::tier2_build::Tier2BuildEnv;
-use crate::worker::CompileWorkerPool;
+use crate::worker::{CompileWorkerPool, HeadroomRegime};
 
 pub(crate) fn map_snapshot_error(err: SnapshotWorkerError) -> GfxError {
     match err {
@@ -41,7 +42,7 @@ pub(crate) fn map_snapshot_error(err: SnapshotWorkerError) -> GfxError {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum TimestampQueryMode {
+pub(crate) enum TimestampQueryMode {
     Supported,
     Unsupported,
 }
@@ -51,10 +52,12 @@ pub struct Tier1PipelineResolver {
     pub(crate) tools: Arc<ShaderStageTools>,
     target: LoweringTarget,
     target_fingerprint: ContentDigest,
+    compiler_fingerprint: ContentDigest,
     pub(crate) cache_dir: Option<PathBuf>,
     pub(crate) gpl_active: bool,
-    enable_tier2: bool,
-    timestamp_mode: TimestampQueryMode,
+    pub(crate) enable_tier2: bool,
+    pub(crate) timestamp_mode: TimestampQueryMode,
+    timestamps_active: AtomicBool,
     pub(crate) async_graphics_compile: bool,
     headroom: HeadroomMonitor,
     pub(crate) worker: CompileWorkerPool,
@@ -71,12 +74,11 @@ impl Tier1PipelineResolver {
         let caps = device.capabilities();
         let target = LoweringTarget::from_gpu_capabilities(caps);
         let target_fingerprint = lowering_target_fingerprint(&target);
+        let compiler_fingerprint = stage_compiler_fingerprint();
         let gpl_active = caps.features.contains(
             GpuFeatureFlags::GRAPHICS_PIPELINE_LIBRARY | GpuFeatureFlags::GPL_FAST_LINKING,
         );
-        let timestamp_mode = if caps.supports_timestamp_queries(QueueRole::Graphics)
-            || caps.supports_timestamp_queries(QueueRole::Compute)
-        {
+        let timestamp_mode = if caps.supports_pipeline_timestamps() {
             TimestampQueryMode::Supported
         } else {
             TimestampQueryMode::Unsupported
@@ -131,10 +133,12 @@ impl Tier1PipelineResolver {
             tools,
             target,
             target_fingerprint,
+            compiler_fingerprint,
             cache_dir: config.cache_dir.clone(),
             gpl_active,
             enable_tier2: config.enable_tier2,
             timestamp_mode,
+            timestamps_active: AtomicBool::new(false),
             async_graphics_compile: config.async_graphics_compile,
             headroom: HeadroomMonitor::new(),
             worker,
@@ -147,6 +151,33 @@ impl Tier1PipelineResolver {
             startup_observed,
         );
         Ok(resolver)
+    }
+
+    fn evaluate_headroom_regime(
+        &self,
+        sample: FramePaceSample,
+    ) -> Result<HeadroomRegime, GfxError> {
+        let budget_snapshot = self.device.refresh_memory_budgets()?;
+        let cpu_sample = read_cpu_ticks();
+        Ok(self.headroom.evaluate_regime_with_samples(
+            sample,
+            budget_snapshot.budgets.is_some(),
+            budget_snapshot.pressure,
+            cpu_sample,
+        ))
+    }
+
+    pub(crate) fn sync_timestamp_collection(&self) {
+        let desired = self.enable_tier2
+            && self.timestamp_mode == TimestampQueryMode::Supported
+            && self.cache.needs_timing_samples();
+        let prev = self.timestamps_active.swap(desired, Ordering::AcqRel);
+        if prev != desired
+            && let Err(err) = self.device.set_pipeline_timestamps_enabled(desired)
+        {
+            self.timestamps_active.store(prev, Ordering::Release);
+            eprintln!("uvr-shader-tiers: failed toggling pipeline timestamps ({desired}): {err}");
+        }
     }
 
     pub(crate) fn tier2_build_env(&self) -> Tier2BuildEnv {
@@ -163,6 +194,7 @@ impl Tier1PipelineResolver {
             tools: Arc::clone(&self.tools),
             target: self.target,
             target_fingerprint: self.target_fingerprint,
+            compiler_fingerprint: self.compiler_fingerprint,
             cache_dir: self.cache_dir.clone(),
             gpl_active: self.gpl_active,
             enable_tier2: self.enable_tier2,
@@ -185,6 +217,7 @@ impl Tier1PipelineResolver {
             tools: self.tools.as_ref(),
             target: &self.target,
             target_fingerprint: self.target_fingerprint,
+            compiler_fingerprint: self.compiler_fingerprint,
             cache_dir: self.cache_dir.as_deref(),
             persist_stage_artifacts: true,
             gpl_active: self.gpl_active,
@@ -270,30 +303,30 @@ impl PipelineResolver for Tier1PipelineResolver {
         &self,
         sample: FramePaceSample,
     ) -> Result<FrameOptimizationReport, GfxError> {
-        let needs_timing_poll = self.enable_tier2
-            && (self.timestamp_mode == TimestampQueryMode::Supported
-                || self.cache.has_pending_timings_or_evaluations());
-        if !self.worker.has_work_or_drain()
-            && !self.cache.has_retiring_pipelines()
-            && !needs_timing_poll
-        {
-            return Ok(FrameOptimizationReport::default());
+        self.sync_timestamp_collection();
+        let has_worker = self.worker.has_work_or_drain();
+        let has_retiring = self.cache.has_retiring_pipelines();
+        let has_evals = self.cache.has_active_evaluations();
+        let can_poll_timestamps = self.enable_tier2
+            && self.timestamp_mode == TimestampQueryMode::Supported
+            && self.cache.needs_timing_samples();
+        if !has_worker && !has_retiring && !has_evals {
+            if !can_poll_timestamps {
+                return Ok(FrameOptimizationReport::default());
+            }
+            let device_timings = self.device.drain_pipeline_timestamps()?;
+            if device_timings.is_empty() {
+                return Ok(FrameOptimizationReport::default());
+            }
+            let regime = self.evaluate_headroom_regime(sample)?;
+            return self.apply_frame_boundary_with_timings(
+                sample.latest_gpu_ticket,
+                regime,
+                device_timings,
+            );
         }
-        let budget_snapshot = self.device.refresh_memory_budgets()?;
-        let cpu_sample = read_cpu_ticks();
-        let regime = self.headroom.evaluate_regime_with_samples(
-            sample,
-            budget_snapshot.budgets.is_some(),
-            budget_snapshot.pressure,
-            cpu_sample,
-        );
+        let regime = self.evaluate_headroom_regime(sample)?;
         self.apply_frame_boundary(sample.latest_gpu_ticket, regime)
-    }
-
-    fn record_pipeline_timings(&self, samples: &[PipelineTimestampSample]) {
-        if self.enable_tier2 {
-            self.cache.record_pipeline_timings(samples);
-        }
     }
 
     fn flush_and_persist_cache(&self) -> Result<u64, GfxError> {
@@ -388,6 +421,11 @@ impl PipelineResolver for Tier1PipelineResolver {
 
 impl Drop for Tier1PipelineResolver {
     fn drop(&mut self) {
+        if self.timestamps_active.swap(false, Ordering::AcqRel)
+            && let Err(err) = self.device.set_pipeline_timestamps_enabled(false)
+        {
+            eprintln!("uvr-shader-tiers: failed disabling pipeline timestamps on teardown: {err}");
+        }
         let unapplied = self.worker.shutdown_and_join();
         if let Some(snapshot_worker) = self.snapshot_worker.as_ref() {
             snapshot_worker.shutdown_and_join();

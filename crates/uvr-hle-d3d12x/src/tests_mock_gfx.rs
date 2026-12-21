@@ -16,10 +16,10 @@ use uvr_gfx_core::{
     GraphicsDevice, ImageDesc, ImageHandle, ImageUsageFlags, MemoryBudgetSnapshot, MemoryPoolStats,
     MemoryRole, ObserverId, PipelineHandle, PipelineLayoutDesc, PipelineLayoutHandle,
     PipelineLibraryHandle, PipelineLibraryPart, PipelineLinkMode, PipelineStateDescriptor,
-    PixelFormat, PresentModeKind, PresentSurfaceProvider, PresentTarget, PresentationFailureKind,
-    QueueRole, ReclaimOutcome, RecordedGpuOp, SamplerHeapSetHandle, SamplerHeapUpdate,
-    StagingUploadResult, SubmissionTicket, SurfaceExtent, SurfaceFormatKind, SurfaceHandleOwner,
-    Swapchain, SwapchainConfig, SwapchainInfo, UploadRoute, WindowHandle,
+    PipelineTimestampSample, PixelFormat, PresentModeKind, PresentSurfaceProvider, PresentTarget,
+    PresentationFailureKind, QueueRole, ReclaimOutcome, RecordedGpuOp, SamplerHeapSetHandle,
+    SamplerHeapUpdate, StagingUploadResult, SubmissionTicket, SurfaceExtent, SurfaceFormatKind,
+    SurfaceHandleOwner, Swapchain, SwapchainConfig, SwapchainInfo, UploadRoute, WindowHandle,
 };
 
 pub use self::actor::MockGpuHandle;
@@ -415,6 +415,14 @@ impl GraphicsDevice for MockGraphicsDevice {
 
     fn import_pipeline_cache(&self, _data: &[u8]) -> Result<(), GfxError> {
         Ok(())
+    }
+
+    fn set_pipeline_timestamps_enabled(&self, _enabled: bool) -> Result<(), GfxError> {
+        Ok(())
+    }
+
+    fn drain_pipeline_timestamps(&self) -> Result<Vec<PipelineTimestampSample>, GfxError> {
+        Ok(Vec::new())
     }
 }
 
