@@ -234,7 +234,7 @@ fn runtime_dispatch_round_trips_com_task_alloc_and_event_worker_signals() {
     let (dev_h, cl_h) = create_wasapi_device_and_client();
     let mix_buf = verify_com_alloc_round_trip(dev_h, cl_h);
 
-    let Ok(Some(state)) = current_runtime() else {
+    let Some(state) = current_runtime() else {
         panic!("expected live runtime");
     };
     let host = state.carrier_host.clone();

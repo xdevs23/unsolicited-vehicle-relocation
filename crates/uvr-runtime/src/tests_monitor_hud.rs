@@ -3,6 +3,7 @@
 
 use std::fs;
 use std::io::{BufRead, BufReader};
+use std::net::Shutdown;
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::process;
@@ -16,6 +17,7 @@ use uvr_runtime_core::{
 };
 
 use crate::monitor::{LiveMonitor, MonitorConfig};
+use crate::tests_monitor::snapshot_checked;
 
 static MONITOR_TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -48,15 +50,20 @@ impl Drop for TempMonitorDir {
     }
 }
 
-fn wait_until(timeout: Duration, mut pred: impl FnMut() -> bool) -> bool {
-    let deadline = Instant::now() + timeout;
-    while !pred() {
-        if Instant::now() >= deadline {
-            return false;
-        }
-        std::thread::sleep(Duration::from_millis(5));
+fn close_and_wait_server_eof(mut reader: BufReader<UnixStream>) {
+    if let Err(err) = reader.get_ref().shutdown(Shutdown::Write) {
+        panic!("failed shutting down monitor client write half: {err}");
     }
-    true
+    let mut drain = String::new();
+    loop {
+        drain.clear();
+        match reader.read_line(&mut drain) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(err) => panic!("failed waiting for monitor server EOF: {err}"),
+        }
+    }
+    drop(reader);
 }
 
 #[test]
@@ -91,7 +98,7 @@ fn hud_hide_unhooks_metrics_and_socket_client_reactivates_until_disconnect() {
     });
 
     let mut baseline = None;
-    let hidden_snap = monitor.build_metrics_snapshot(&mut baseline);
+    let hidden_snap = snapshot_checked(&monitor, &mut baseline);
     assert_eq!(hidden_snap.dx.present, 0);
     assert_eq!(hidden_snap.dx.draw_indexed, 0);
     assert_eq!(hidden_snap.io.read_ops, 0);
@@ -120,16 +127,14 @@ fn hud_hide_unhooks_metrics_and_socket_client_reactivates_until_disconnect() {
     monitor.record_dx_metric(DxMetricKind::Submit, 7);
     monitor.record_io(IoMetricKind::Read, 1, 4096);
 
-    let active_snap = monitor.build_metrics_snapshot(&mut baseline);
+    let active_snap = snapshot_checked(&monitor, &mut baseline);
     assert_eq!(active_snap.dx.submit, 7);
     assert_eq!(active_snap.io.read_bytes, 4096);
 
-    drop(reader);
-    assert!(wait_until(Duration::from_secs(2), || {
-        !monitor.metrics_enabled()
-    }));
+    close_and_wait_server_eof(reader);
+    assert!(!monitor.metrics_enabled());
     monitor.record_dx_metric(DxMetricKind::Submit, 99);
-    let after_disconnect = monitor.build_metrics_snapshot(&mut baseline);
+    let after_disconnect = snapshot_checked(&monitor, &mut baseline);
     assert_eq!(after_disconnect.dx.submit, 7);
 
     monitor.shutdown();
@@ -276,9 +281,9 @@ fn hud_ignores_shader_progress_while_hidden_and_honors_clear_while_hidden() {
             batch_total: 5,
         }),
     );
-    std::thread::sleep(Duration::from_millis(15));
 
-    let Some(compiling) = monitor.poll_snapshot() else {
+    let Some(compiling) = monitor.poll_snapshot_at(Instant::now() + Duration::from_millis(15))
+    else {
         panic!("expected HUD snapshot during active compile");
     };
     assert_eq!(compiling.activity, HudActivityState::CompilingShaders);

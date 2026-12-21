@@ -62,7 +62,6 @@ pub const TEMPORARY_LOCK_MIGRATION_ALLOWLIST: &[&str] = &[
     "crates/uvr-hle-user/clippy.toml",
     "crates/uvr-hle-xg/clippy.toml",
     "crates/uvr-hle-xmem/clippy.toml",
-    "crates/uvr-runtime/clippy.toml",
 ];
 
 #[derive(Debug, Deserialize)]

@@ -33,30 +33,41 @@ impl WindowKeySink for RuntimeKeyboardBridge {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::{Arc, Mutex};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU32, Ordering};
 
+    use uvr_actor::ConsistentCell;
     use uvr_gfx_core::WindowKeySink;
     use uvr_runtime_core::KeyboardInputSink;
 
     use crate::keyboard_bridge::RuntimeKeyboardBridge;
 
-    #[derive(Default)]
     struct StubSink {
-        events: Mutex<Vec<(u32, bool)>>,
-        focus_losses: Mutex<u32>,
+        events: ConsistentCell<Vec<(u32, bool)>>,
+        focus_losses: AtomicU32,
+    }
+
+    impl Default for StubSink {
+        fn default() -> Self {
+            Self {
+                events: ConsistentCell::new(Vec::new()),
+                focus_losses: AtomicU32::new(0),
+            }
+        }
     }
 
     impl KeyboardInputSink for StubSink {
         fn on_key(&self, evdev_code: u32, pressed: bool) {
-            if let Ok(mut guard) = self.events.lock() {
-                guard.push((evdev_code, pressed));
-            }
+            self.events.modify(|current| {
+                let mut next = current.clone();
+                next.push((evdev_code, pressed));
+                (next, ())
+            });
         }
 
         fn on_focus_lost(&self) {
-            if let Ok(mut guard) = self.focus_losses.lock() {
-                *guard += 1;
-            }
+            let prev = self.focus_losses.fetch_add(1, Ordering::AcqRel);
+            assert!(prev < u32::MAX);
         }
     }
 
@@ -74,16 +85,8 @@ mod tests {
         bridge.on_focus_lost();
 
         for sink in [&sink_a, &sink_b] {
-            let events = match sink.events.lock() {
-                Ok(guard) => guard.clone(),
-                Err(poisoned) => poisoned.into_inner().clone(),
-            };
-            let focus_losses = match sink.focus_losses.lock() {
-                Ok(guard) => *guard,
-                Err(poisoned) => *poisoned.into_inner(),
-            };
-            assert_eq!(events, vec![(28, true), (28, false)]);
-            assert_eq!(focus_losses, 1);
+            assert_eq!(*sink.events.read(), vec![(28, true), (28, false)]);
+            assert_eq!(sink.focus_losses.load(Ordering::Acquire), 1);
         }
     }
 }

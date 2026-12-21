@@ -2,9 +2,11 @@
 
 use std::ffi::c_void;
 use std::ptr;
-use std::sync::{Mutex, MutexGuard};
 
+use uvr_actor::{ConsistentCell, OnceInit, Snapshot};
 use uvr_runtime_core::{CarrierVmError, UMA_VA_LIMIT, VaReserveMode};
+
+use crate::tests_gate::{TestGate, TestLease};
 
 use super::{
     MEM_EXTENDED_PARAMETER_ADDRESS_REQUIREMENTS, MemAddressRequirements, MemExtendedParameter,
@@ -17,7 +19,7 @@ const STATUS_NO_MEMORY: i32 = 0xC000_0017u32.cast_signed();
 const STATUS_CONFLICTING_ADDRESSES: i32 = 0xC000_0018u32.cast_signed();
 const STATUS_UNSUCCESSFUL: i32 = 0xC000_0001u32.cast_signed();
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct MockVmState {
     alloc_ex_calls: usize,
     alloc_calls: usize,
@@ -38,46 +40,33 @@ struct MockVmState {
     free_status: i32,
 }
 
-static MOCK_VM_LOCK: Mutex<()> = Mutex::new(());
-static MOCK_VM_STATE: Mutex<MockVmState> = Mutex::new(MockVmState {
-    alloc_ex_calls: 0,
-    alloc_calls: 0,
-    free_calls: 0,
-    last_alloc_flag: 0,
-    last_protect: 0,
-    last_param_count: 0,
-    last_param_type: None,
-    last_lowest: None,
-    last_highest: None,
-    last_alignment: None,
-    zero_bits_seen: Vec::new(),
-    last_freed_base: None,
-    last_free_type: 0,
-    next_alloc_base: 0,
-    override_region_size: None,
-    alloc_ex_status: 0,
-    free_status: 0,
-});
+static MOCK_VM_GATE: TestGate = TestGate::new("uvr-test-vm");
+static MOCK_VM_STATE: OnceInit<ConsistentCell<MockVmState>> = OnceInit::new();
 
-fn lock_state() -> MutexGuard<'static, MockVmState> {
-    match MOCK_VM_STATE.lock() {
-        Ok(guard) => guard,
-        Err(poisoned) => poisoned.into_inner(),
-    }
+fn mock_state_cell() -> &'static ConsistentCell<MockVmState> {
+    MOCK_VM_STATE.get_or_init(|| ConsistentCell::new(MockVmState::default()))
 }
 
-fn begin_mock_test(next_alloc_base: usize) -> MutexGuard<'static, ()> {
-    let guard = match MOCK_VM_LOCK.lock() {
-        Ok(guard) => guard,
-        Err(poisoned) => poisoned.into_inner(),
-    };
-    let mut state = lock_state();
-    *state = MockVmState {
+fn read_state() -> Snapshot<MockVmState> {
+    mock_state_cell().read()
+}
+
+fn modify_state<R>(update: impl FnOnce(&mut MockVmState) -> R) -> R {
+    mock_state_cell().modify(|current| {
+        let mut next = current.clone();
+        let output = update(&mut next);
+        (next, output)
+    })
+}
+
+fn begin_mock_test(next_alloc_base: usize) -> TestLease {
+    let lease = MOCK_VM_GATE.acquire();
+    let generation = mock_state_cell().store(MockVmState {
         next_alloc_base,
         ..MockVmState::default()
-    };
-    drop(state);
-    guard
+    });
+    assert!(generation > 0);
+    lease
 }
 
 unsafe extern "C" fn mock_alloc_vm_ex(
@@ -89,32 +78,54 @@ unsafe extern "C" fn mock_alloc_vm_ex(
     extended_parameters: *mut c_void,
     parameter_count: u32,
 ) -> i32 {
-    let mut state = lock_state();
-    state.alloc_ex_calls += 1;
-    state.last_alloc_flag = allocation_type;
-    state.last_protect = protect;
-    state.last_param_count = parameter_count;
     // SAFETY: Mock implements the C ABI `NtAllocateVirtualMemoryEx` signature; `reserve_va_with_hooks` passes a valid stack-owned `base_address` pointer.
     let current = unsafe { *base_address };
-    if !current.is_null() && parameter_count > 0 {
-        return STATUS_INVALID_PARAMETER;
-    }
-    if parameter_count > 0 && !extended_parameters.is_null() {
+    let param_info = if parameter_count > 0 && !extended_parameters.is_null() {
         // SAFETY: Mock implements the C ABI `NtAllocateVirtualMemoryEx` signature; `call_alloc_vm_ex` passes a valid stack-owned `MemExtendedParameter` when `parameter_count > 0`.
         let param = unsafe { &*extended_parameters.cast::<MemExtendedParameter>() };
-        state.last_param_type = Some(param.type_and_reserved);
-        if !param.pointer.is_null() {
+        let req_info = if param.pointer.is_null() {
+            None
+        } else {
             // SAFETY: Mock implements the C ABI `NtAllocateVirtualMemoryEx` signature; `call_alloc_vm_ex` sets `param.pointer` to a valid stack-owned `MemAddressRequirements`.
             let req = unsafe { &*param.pointer.cast::<MemAddressRequirements>() };
-            state.last_lowest = Some(req.lowest_starting_address.addr());
-            state.last_highest = Some(req.highest_ending_address.addr());
-            state.last_alignment = Some(req.alignment);
+            Some((
+                req.lowest_starting_address.addr(),
+                req.highest_ending_address.addr(),
+                req.alignment,
+            ))
+        };
+        Some((param.type_and_reserved, req_info))
+    } else {
+        None
+    };
+
+    let (status, override_region_size, next_alloc_base) = modify_state(|state| {
+        state.alloc_ex_calls += 1;
+        state.last_alloc_flag = allocation_type;
+        state.last_protect = protect;
+        state.last_param_count = parameter_count;
+        if !current.is_null() && parameter_count > 0 {
+            return (STATUS_INVALID_PARAMETER, None, 0);
         }
+        if let Some((param_type, req_info)) = param_info {
+            state.last_param_type = Some(param_type);
+            if let Some((lowest, highest, alignment)) = req_info {
+                state.last_lowest = Some(lowest);
+                state.last_highest = Some(highest);
+                state.last_alignment = Some(alignment);
+            }
+        }
+        (
+            state.alloc_ex_status,
+            state.override_region_size,
+            state.next_alloc_base,
+        )
+    });
+
+    if status != 0 {
+        return status;
     }
-    if state.alloc_ex_status != 0 {
-        return state.alloc_ex_status;
-    }
-    if let Some(rounded) = state.override_region_size {
+    if let Some(rounded) = override_region_size {
         // SAFETY: Mock implements the C ABI `NtAllocateVirtualMemoryEx` signature; `reserve_va_with_hooks` passes a valid writable stack-owned `region_size` pointer.
         unsafe {
             *region_size = rounded;
@@ -123,7 +134,7 @@ unsafe extern "C" fn mock_alloc_vm_ex(
     if current.is_null() {
         // SAFETY: Mock implements the C ABI `NtAllocateVirtualMemoryEx` signature; `reserve_va_with_hooks` passes a valid writable stack-owned `base_address` pointer.
         unsafe {
-            *base_address = ptr::without_provenance_mut(state.next_alloc_base);
+            *base_address = ptr::without_provenance_mut(next_alloc_base);
         }
     }
     0
@@ -137,12 +148,14 @@ unsafe extern "C" fn mock_alloc_vm(
     allocation_type: u32,
     protect: u32,
 ) -> i32 {
-    let mut state = lock_state();
-    state.alloc_calls += 1;
-    state.last_alloc_flag = allocation_type;
-    state.last_protect = protect;
-    state.zero_bits_seen.push(zero_bits);
-    if let Some(rounded) = state.override_region_size {
+    let (override_region_size, next_alloc_base) = modify_state(|state| {
+        state.alloc_calls += 1;
+        state.last_alloc_flag = allocation_type;
+        state.last_protect = protect;
+        state.zero_bits_seen.push(zero_bits);
+        (state.override_region_size, state.next_alloc_base)
+    });
+    if let Some(rounded) = override_region_size {
         // SAFETY: Mock implements the C ABI `NtAllocateVirtualMemory` signature; `reserve_va_with_hooks` passes a valid writable stack-owned `region_size` pointer.
         unsafe {
             *region_size = rounded;
@@ -153,7 +166,7 @@ unsafe extern "C" fn mock_alloc_vm(
     if current.is_null() {
         // SAFETY: Mock implements the C ABI `NtAllocateVirtualMemory` signature; `reserve_va_with_hooks` passes a valid writable stack-owned `base_address` pointer.
         unsafe {
-            *base_address = ptr::without_provenance_mut(state.next_alloc_base);
+            *base_address = ptr::without_provenance_mut(next_alloc_base);
         }
     }
     0
@@ -165,12 +178,14 @@ unsafe extern "C" fn mock_free_vm(
     _region_size: *mut usize,
     free_type: u32,
 ) -> i32 {
-    let mut state = lock_state();
-    state.free_calls += 1;
     // SAFETY: Mock implements the C ABI `NtFreeVirtualMemory` signature; `reserve_va_with_hooks` passes a valid stack-owned `base_address` pointer.
-    state.last_freed_base = Some(unsafe { *base_address }.addr());
-    state.last_free_type = free_type;
-    state.free_status
+    let freed_base = unsafe { *base_address }.addr();
+    modify_state(|state| {
+        state.free_calls += 1;
+        state.last_freed_base = Some(freed_base);
+        state.last_free_type = free_type;
+        state.free_status
+    })
 }
 
 #[test]
@@ -185,7 +200,7 @@ fn reserve_va_constrains_standard_and_placeholder_to_uma_partition_when_unhinted
     let std_va = reserve_va_with_hooks(hooks, 0, 0x10_0000, VaReserveMode::Standard);
     assert_eq!(std_va, Ok(0x0000_0040_0000_0000));
     {
-        let state = lock_state();
+        let state = read_state();
         assert_eq!(state.alloc_ex_calls, 1);
         assert_eq!(state.alloc_calls, 0);
         assert_eq!(state.last_alloc_flag, NT_MEM_RESERVE);
@@ -205,7 +220,7 @@ fn reserve_va_constrains_standard_and_placeholder_to_uma_partition_when_unhinted
     let ph_va = reserve_va_with_hooks(hooks, 0, 0x20_0000, VaReserveMode::Placeholder);
     assert_eq!(ph_va, Ok(0x0000_0050_0000_0000));
     {
-        let state = lock_state();
+        let state = read_state();
         assert_eq!(state.alloc_ex_calls, 1);
         assert_eq!(state.alloc_calls, 0);
         assert_eq!(
@@ -242,7 +257,7 @@ fn reserve_va_omits_extended_params_when_base_hint_is_nonzero() {
         let guard = begin_mock_test(0);
         let res = reserve_va_with_hooks(hooks, 0x0000_0020_0000_0000, 0x10_0000, mode);
         assert_eq!(res, Ok(0x0000_0020_0000_0000));
-        let state = lock_state();
+        let state = read_state();
         assert_eq!(state.alloc_ex_calls, 1);
         assert_eq!(state.last_alloc_flag, expected_flag);
         assert_eq!(state.last_param_count, 0);
@@ -261,7 +276,7 @@ fn reserve_va_propagates_alloc_vm_ex_error_statuses() {
     };
 
     let guard = begin_mock_test(0);
-    lock_state().alloc_ex_status = STATUS_NO_MEMORY;
+    modify_state(|state| state.alloc_ex_status = STATUS_NO_MEMORY);
     assert_eq!(
         reserve_va_with_hooks(hooks, 0, 0x10_0000, VaReserveMode::Standard),
         Err(CarrierVmError::OutOfMemory)
@@ -269,7 +284,7 @@ fn reserve_va_propagates_alloc_vm_ex_error_statuses() {
     drop(guard);
 
     let guard = begin_mock_test(0);
-    lock_state().alloc_ex_status = STATUS_CONFLICTING_ADDRESSES;
+    modify_state(|state| state.alloc_ex_status = STATUS_CONFLICTING_ADDRESSES);
     assert_eq!(
         reserve_va_with_hooks(hooks, 0, 0x10_0000, VaReserveMode::Placeholder),
         Err(CarrierVmError::SystemFailure {
@@ -293,7 +308,7 @@ fn reserve_va_falls_back_to_alloc_vm_with_uma_zero_bits() {
         Ok(0x0000_0030_0000_0000)
     );
     {
-        let state = lock_state();
+        let state = read_state();
         assert_eq!(state.alloc_calls, 1);
         assert_eq!(state.zero_bits_seen, vec![UMA_VA_MAX_END]);
     }
@@ -310,7 +325,7 @@ fn reserve_va_falls_back_to_alloc_vm_with_uma_zero_bits() {
         Ok(0x0000_0020_0000_0000)
     );
     {
-        let state = lock_state();
+        let state = read_state();
         assert_eq!(state.alloc_calls, 1);
         assert_eq!(state.zero_bits_seen, vec![0]);
     }
@@ -347,7 +362,7 @@ fn reserve_va_releases_and_rejects_allocations_exceeding_uma_limit() {
         Err(CarrierVmError::AddressLimitExceeded)
     );
     {
-        let state = lock_state();
+        let state = read_state();
         assert_eq!(state.free_calls, 1);
         assert_eq!(state.last_freed_base, Some(uma_limit_usize));
         assert_eq!(state.last_free_type, NT_MEM_RELEASE);
@@ -356,13 +371,13 @@ fn reserve_va_releases_and_rejects_allocations_exceeding_uma_limit() {
 
     let edge_base = uma_limit_usize - 0x1_0000;
     let guard = begin_mock_test(edge_base);
-    lock_state().override_region_size = Some(0x2_0000);
+    modify_state(|state| state.override_region_size = Some(0x2_0000));
     assert_eq!(
         reserve_va_with_hooks(hooks, 0, 0x1000, VaReserveMode::Standard),
         Err(CarrierVmError::AddressLimitExceeded)
     );
     {
-        let state = lock_state();
+        let state = read_state();
         assert_eq!(state.free_calls, 1);
         assert_eq!(state.last_freed_base, Some(edge_base));
         assert_eq!(state.last_free_type, NT_MEM_RELEASE);
@@ -375,7 +390,7 @@ fn reserve_va_releases_and_rejects_allocations_exceeding_uma_limit() {
         Err(CarrierVmError::AddressLimitExceeded)
     );
     {
-        let state = lock_state();
+        let state = read_state();
         assert_eq!(state.free_calls, 1);
         assert_eq!(state.last_freed_base, Some(uma_limit_usize + 0x10_0000));
         assert_eq!(state.last_free_type, NT_MEM_RELEASE);
@@ -388,13 +403,13 @@ fn reserve_va_releases_and_rejects_allocations_exceeding_uma_limit() {
         Ok(UMA_VA_LIMIT - 0x1_0000)
     );
     {
-        let state = lock_state();
+        let state = read_state();
         assert_eq!(state.free_calls, 0);
     }
     drop(guard);
 
     let guard = begin_mock_test(uma_limit_usize);
-    lock_state().free_status = STATUS_UNSUCCESSFUL;
+    modify_state(|state| state.free_status = STATUS_UNSUCCESSFUL);
     assert_eq!(
         reserve_va_with_hooks(hooks, 0, 0x10_0000, VaReserveMode::Standard),
         Err(CarrierVmError::SystemFailure {

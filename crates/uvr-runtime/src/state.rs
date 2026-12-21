@@ -4,8 +4,11 @@ use std::env;
 use std::error::Error;
 use std::fs::{File, OpenOptions};
 use std::io::Write;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::Arc;
 
+use uvr_actor::{
+    Actor, ActorHandle, Flow, Intake, Latest, LatestReader, OnceInit, ReplySender, spawn,
+};
 use uvr_bridge_abi::{BridgeStatus, clear_com_vtables};
 use uvr_gfx_core::{
     GraphicsBackendConsumerSlot, GraphicsBackendSlot, HudOverlayConsumerSlot, HudOverlayProvider,
@@ -35,21 +38,121 @@ pub struct RuntimeState {
     trace_file: Option<File>,
 }
 
-static RUNTIME_STATE: Mutex<Option<Arc<RuntimeState>>> = Mutex::new(None);
-static RUNTIME_LIFECYCLE: Mutex<()> = Mutex::new(());
-
-fn lock_state() -> Result<MutexGuard<'static, Option<Arc<RuntimeState>>>, BridgeStatus> {
-    RUNTIME_STATE.lock().map_err(|_| {
-        eprintln!("uvr-runtime: global runtime state lock poisoned");
-        BridgeStatus::Unsuccessful
-    })
+struct ReinitReply {
+    previous: Option<Arc<RuntimeState>>,
+    next: Result<Arc<RuntimeState>, BridgeStatus>,
 }
 
-fn lock_lifecycle() -> Result<MutexGuard<'static, ()>, BridgeStatus> {
-    RUNTIME_LIFECYCLE.lock().map_err(|_| {
-        eprintln!("uvr-runtime: global runtime lifecycle lock poisoned");
-        BridgeStatus::Unsuccessful
-    })
+enum RuntimeLifecycleCmd {
+    GetOrInit {
+        reply: ReplySender<Result<Arc<RuntimeState>, BridgeStatus>>,
+    },
+    Reinit {
+        reply: ReplySender<ReinitReply>,
+    },
+    Reset {
+        reply: ReplySender<Option<Arc<RuntimeState>>>,
+    },
+}
+
+struct RuntimeLifecycleActor {
+    current: Option<Arc<RuntimeState>>,
+    published: Latest<Option<Arc<RuntimeState>>>,
+}
+
+impl RuntimeLifecycleActor {
+    fn publish_state(&mut self, next: Option<Arc<RuntimeState>>) {
+        if self.published.publish(next) == 0 {
+            eprintln!("uvr-runtime: runtime state publish version wrapped to zero");
+        }
+    }
+}
+
+impl Actor for RuntimeLifecycleActor {
+    type Message = RuntimeLifecycleCmd;
+
+    fn handle(&mut self, message: Self::Message) -> Flow {
+        match message {
+            RuntimeLifecycleCmd::GetOrInit { reply } => {
+                if let Some(existing) = self.current.as_ref() {
+                    reply.send(Ok(Arc::clone(existing)));
+                    return Flow::Continue;
+                }
+                match initialize_state() {
+                    Ok(created) => {
+                        self.publish_state(Some(Arc::clone(&created)));
+                        self.current = Some(Arc::clone(&created));
+                        reply.send(Ok(created));
+                    }
+                    Err(status) => reply.send(Err(status)),
+                }
+            }
+            RuntimeLifecycleCmd::Reinit { reply } => {
+                self.publish_state(None);
+                let previous = self.current.take();
+                match initialize_state() {
+                    Ok(fresh) => {
+                        self.publish_state(Some(Arc::clone(&fresh)));
+                        self.current = Some(Arc::clone(&fresh));
+                        reply.send(ReinitReply {
+                            previous,
+                            next: Ok(fresh),
+                        });
+                    }
+                    Err(status) => reply.send(ReinitReply {
+                        previous,
+                        next: Err(status),
+                    }),
+                }
+            }
+            RuntimeLifecycleCmd::Reset { reply } => {
+                clear_com_vtables();
+                self.publish_state(None);
+                let previous = self.current.take();
+                reply.send(previous);
+            }
+        }
+        Flow::Continue
+    }
+
+    fn on_stop(&mut self) {
+        self.publish_state(None);
+        drop(self.current.take());
+    }
+}
+
+struct RuntimeManager {
+    published: LatestReader<Option<Arc<RuntimeState>>>,
+    actor: ActorHandle<RuntimeLifecycleCmd>,
+}
+
+impl RuntimeManager {
+    fn try_new() -> Result<Self, BridgeStatus> {
+        let published = Latest::new(None);
+        let reader = published.reader();
+        let actor = spawn(
+            "uvr-rt-lifecycle",
+            Intake::unbounded(),
+            RuntimeLifecycleActor {
+                current: None,
+                published,
+            },
+        )
+        .map_err(|err| {
+            eprintln!("uvr-runtime: failed spawning lifecycle actor: {err}");
+            BridgeStatus::Unsuccessful
+        })?;
+        Ok(Self {
+            published: reader,
+            actor,
+        })
+    }
+}
+
+static RUNTIME_MANAGER: OnceInit<RuntimeManager> = OnceInit::new();
+
+fn runtime_manager() -> Result<&'static RuntimeManager, BridgeStatus> {
+    RUNTIME_MANAGER.get_or_try_init(RuntimeManager::try_new)
 }
 
 fn shutdown_runtime_state(state: &RuntimeState) {
@@ -267,70 +370,68 @@ fn initialize_state() -> Result<Arc<RuntimeState>, BridgeStatus> {
     })
 }
 
-pub fn current_runtime() -> Result<Option<Arc<RuntimeState>>, BridgeStatus> {
-    let guard = lock_state()?;
-    Ok(guard.as_ref().map(Arc::clone))
+#[must_use]
+pub fn current_runtime() -> Option<Arc<RuntimeState>> {
+    let manager = RUNTIME_MANAGER.get()?;
+    manager.published.load().as_ref().clone()
 }
 
 pub fn get_or_init_runtime() -> Result<Arc<RuntimeState>, BridgeStatus> {
+    let manager = runtime_manager()?;
+    if let Some(state) = manager.published.load().as_ref() {
+        return Ok(Arc::clone(state));
+    }
+    match manager
+        .actor
+        .ask(|reply| RuntimeLifecycleCmd::GetOrInit { reply })
     {
-        let guard = lock_state()?;
-        if let Some(state) = guard.as_ref() {
-            return Ok(Arc::clone(state));
+        Ok(result) => result,
+        Err(err) => {
+            eprintln!("uvr-runtime: lifecycle get_or_init failed: {err}");
+            Err(BridgeStatus::Unsuccessful)
         }
     }
-
-    let lifecycle_guard = lock_lifecycle()?;
-    {
-        let guard = lock_state()?;
-        if let Some(existing) = guard.as_ref().map(Arc::clone) {
-            drop(guard);
-            drop(lifecycle_guard);
-            return Ok(existing);
-        }
-    }
-
-    let created = initialize_state()?;
-    let mut guard = lock_state()?;
-    *guard = Some(Arc::clone(&created));
-    drop(guard);
-    drop(lifecycle_guard);
-    Ok(created)
 }
 
 pub fn reinit_runtime() -> Result<Arc<RuntimeState>, BridgeStatus> {
-    let lifecycle_guard = lock_lifecycle()?;
-    let prev = {
-        let mut guard = lock_state()?;
-        guard.take()
-    };
-    if let Some(state) = prev {
-        shutdown_runtime_state(&state);
-        drop(state);
+    let manager = runtime_manager()?;
+    match manager
+        .actor
+        .ask(|reply| RuntimeLifecycleCmd::Reinit { reply })
+    {
+        Ok(ReinitReply { previous, next }) => {
+            if let Some(prev) = previous {
+                shutdown_runtime_state(&prev);
+                drop(prev);
+            }
+            next
+        }
+        Err(err) => {
+            eprintln!("uvr-runtime: lifecycle reinit failed: {err}");
+            Err(BridgeStatus::Unsuccessful)
+        }
     }
-    let fresh = initialize_state()?;
-    let mut guard = lock_state()?;
-    *guard = Some(Arc::clone(&fresh));
-    drop(guard);
-    drop(lifecycle_guard);
-    Ok(fresh)
 }
 
 pub fn reset_runtime() -> BridgeStatus {
-    let Ok(lifecycle_guard) = lock_lifecycle() else {
-        return BridgeStatus::Unsuccessful;
+    let Some(manager) = RUNTIME_MANAGER.get() else {
+        clear_com_vtables();
+        return BridgeStatus::Success;
     };
-    clear_com_vtables();
-    let prev = {
-        let Ok(mut guard) = lock_state() else {
-            drop(lifecycle_guard);
-            return BridgeStatus::Unsuccessful;
-        };
-        guard.take()
-    };
-    if let Some(state) = prev {
-        shutdown_runtime_state(&state);
+    match manager
+        .actor
+        .ask(|reply| RuntimeLifecycleCmd::Reset { reply })
+    {
+        Ok(previous) => {
+            if let Some(prev) = previous {
+                shutdown_runtime_state(&prev);
+                drop(prev);
+            }
+            BridgeStatus::Success
+        }
+        Err(err) => {
+            eprintln!("uvr-runtime: lifecycle reset failed: {err}");
+            BridgeStatus::Unsuccessful
+        }
     }
-    drop(lifecycle_guard);
-    BridgeStatus::Success
 }

@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: MIT
 
 use std::ffi::{CStr, c_char, c_int, c_void};
-use std::mem::{offset_of, transmute};
+use std::mem::{align_of, offset_of, size_of};
 use std::num::NonZeroU64;
 use std::ptr;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
+use uvr_actor::OnceInit;
 use uvr_runtime_core::{CarrierHost, CarrierVmError, VaReserveMode};
 
 use crate::event_worker::{EventSignalCmd, EventSignalQueue, is_on_wine_thread};
@@ -88,7 +89,29 @@ impl WineNtHooks {
     }
 }
 
-static WINE_NT_HOOKS: OnceLock<WineNtHooks> = OnceLock::new();
+static WINE_NT_HOOKS: OnceInit<WineNtHooks> = OnceInit::new();
+
+#[repr(C)]
+union RawSymbol<T: Copy> {
+    raw: *mut c_void,
+    func: T,
+}
+
+/// # Safety
+///
+/// When `raw` is non-null, it must be a valid function pointer exported by `ntdll.so` whose C ABI
+/// signature matches `T`.
+unsafe fn cast_symbol<T: Copy>(raw: *mut c_void) -> Option<T> {
+    const {
+        assert!(size_of::<T>() == size_of::<*mut c_void>());
+        assert!(align_of::<T>() == align_of::<*mut c_void>());
+    }
+    if raw.is_null() {
+        return None;
+    }
+    // SAFETY: Converting a POSIX `dlsym` `*mut c_void` pointer to a C ABI function pointer has no safe Rust conversion; `raw` is non-null, matches `T`'s C ABI per caller contract, and the compile-time assertions verify identical size and alignment.
+    Some(unsafe { RawSymbol::<T> { raw }.func })
+}
 
 // SAFETY: Standard Linux glibc dynamic linker symbols; std provides no API for locating `RTLD_LOCAL` shared objects such as Wine's `ntdll.so`.
 unsafe extern "C" {
@@ -183,34 +206,20 @@ fn resolve_wine_nt_hooks() -> WineNtHooks {
         let close_sym = fallback_global_symbol(raw.close_handle, c"NtClose");
         let dup_sym = fallback_global_symbol(raw.duplicate_object, c"NtDuplicateObject");
 
-        let alloc_vm = (!alloc_sym.is_null()).then(|| {
-            // SAFETY: `alloc_sym` is non-null and matches Wine 11.0 x86_64-unix `ntdll.so` SysV `NtAllocateVirtualMemory`.
-            unsafe { transmute::<*mut c_void, NtAllocateVirtualMemoryFn>(alloc_sym) }
-        });
-        let alloc_vm_ex = (!alloc_ex_sym.is_null()).then(|| {
-            // SAFETY: `alloc_ex_sym` is non-null and matches Wine 11.0 x86_64-unix `ntdll.so` SysV `NtAllocateVirtualMemoryEx`.
-            unsafe { transmute::<*mut c_void, NtAllocateVirtualMemoryExFn>(alloc_ex_sym) }
-        });
-        let free_vm = (!free_sym.is_null()).then(|| {
-            // SAFETY: `free_sym` is non-null and matches Wine 11.0 x86_64-unix `ntdll.so` SysV `NtFreeVirtualMemory`.
-            unsafe { transmute::<*mut c_void, NtFreeVirtualMemoryFn>(free_sym) }
-        });
-        let set_event = (!event_sym.is_null()).then(|| {
-            // SAFETY: `event_sym` is non-null and matches Wine 11.0 x86_64-unix `ntdll.so` SysV `NtSetEvent`.
-            unsafe { transmute::<*mut c_void, NtSetEventFn>(event_sym) }
-        });
-        let create_event = (!create_event_sym.is_null()).then(|| {
-            // SAFETY: `create_event_sym` is non-null and matches Wine 11.0 x86_64-unix `ntdll.so` SysV `NtCreateEvent`.
-            unsafe { transmute::<*mut c_void, NtCreateEventFn>(create_event_sym) }
-        });
-        let close_handle = (!close_sym.is_null()).then(|| {
-            // SAFETY: `close_sym` is non-null and matches Wine 11.0 x86_64-unix `ntdll.so` SysV `NtClose`.
-            unsafe { transmute::<*mut c_void, NtCloseFn>(close_sym) }
-        });
-        let duplicate_object = (!dup_sym.is_null()).then(|| {
-            // SAFETY: `dup_sym` is non-null and matches Wine 11.0 x86_64-unix `ntdll.so` SysV `NtDuplicateObject`.
-            unsafe { transmute::<*mut c_void, NtDuplicateObjectFn>(dup_sym) }
-        });
+        // SAFETY: When non-null, `alloc_sym` matches Wine 11.0 x86_64-unix `ntdll.so` SysV `NtAllocateVirtualMemory`.
+        let alloc_vm = unsafe { cast_symbol::<NtAllocateVirtualMemoryFn>(alloc_sym) };
+        // SAFETY: When non-null, `alloc_ex_sym` matches Wine 11.0 x86_64-unix `ntdll.so` SysV `NtAllocateVirtualMemoryEx`.
+        let alloc_vm_ex = unsafe { cast_symbol::<NtAllocateVirtualMemoryExFn>(alloc_ex_sym) };
+        // SAFETY: When non-null, `free_sym` matches Wine 11.0 x86_64-unix `ntdll.so` SysV `NtFreeVirtualMemory`.
+        let free_vm = unsafe { cast_symbol::<NtFreeVirtualMemoryFn>(free_sym) };
+        // SAFETY: When non-null, `event_sym` matches Wine 11.0 x86_64-unix `ntdll.so` SysV `NtSetEvent`.
+        let set_event = unsafe { cast_symbol::<NtSetEventFn>(event_sym) };
+        // SAFETY: When non-null, `create_event_sym` matches Wine 11.0 x86_64-unix `ntdll.so` SysV `NtCreateEvent`.
+        let create_event = unsafe { cast_symbol::<NtCreateEventFn>(create_event_sym) };
+        // SAFETY: When non-null, `close_sym` matches Wine 11.0 x86_64-unix `ntdll.so` SysV `NtClose`.
+        let close_handle = unsafe { cast_symbol::<NtCloseFn>(close_sym) };
+        // SAFETY: When non-null, `dup_sym` matches Wine 11.0 x86_64-unix `ntdll.so` SysV `NtDuplicateObject`.
+        let duplicate_object = unsafe { cast_symbol::<NtDuplicateObjectFn>(dup_sym) };
         WineNtHooks {
             vm_hooks: WineVmHooks {
                 alloc_vm,

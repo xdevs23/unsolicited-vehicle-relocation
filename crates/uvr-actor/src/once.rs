@@ -1,10 +1,13 @@
 // SPDX-License-Identifier: MIT
 
 use std::fmt;
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
+
+use crate::sync::lock_unpoisoned;
 
 pub struct OnceInit<T> {
     inner: OnceLock<T>,
+    init_lock: Mutex<()>,
 }
 
 impl<T> OnceInit<T> {
@@ -12,6 +15,7 @@ impl<T> OnceInit<T> {
     pub const fn new() -> Self {
         Self {
             inner: OnceLock::new(),
+            init_lock: Mutex::new(()),
         }
     }
 
@@ -19,7 +23,38 @@ impl<T> OnceInit<T> {
     where
         F: FnOnce() -> T,
     {
-        self.inner.get_or_init(init)
+        if let Some(value) = self.inner.get() {
+            return value;
+        }
+        let guard = lock_unpoisoned(&self.init_lock);
+        let stored = self.inner.get_or_init(init);
+        drop(guard);
+        stored
+    }
+
+    pub fn get_or_try_init<F, E>(&self, init: F) -> Result<&T, E>
+    where
+        F: FnOnce() -> Result<T, E>,
+    {
+        if let Some(value) = self.inner.get() {
+            return Ok(value);
+        }
+        let guard = lock_unpoisoned(&self.init_lock);
+        if let Some(value) = self.inner.get() {
+            drop(guard);
+            return Ok(value);
+        }
+        match init() {
+            Ok(value) => {
+                let stored = self.inner.get_or_init(|| value);
+                drop(guard);
+                Ok(stored)
+            }
+            Err(err) => {
+                drop(guard);
+                Err(err)
+            }
+        }
     }
 
     #[must_use]

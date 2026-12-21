@@ -887,8 +887,10 @@ dependencies = [
 name = "uvr-runtime"
 version = "0.1.0"
 dependencies = [
+ "rustix",
  "serde",
  "serde_json",
+ "uvr-actor",
  "uvr-bridge-abi",
  "uvr-gfx-core",
  "uvr-gfx-registry",

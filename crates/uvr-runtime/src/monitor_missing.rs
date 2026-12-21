@@ -1,160 +1,37 @@
 // SPDX-License-Identifier: MIT
 #![forbid(unsafe_code)]
 
-use std::borrow::Borrow;
-use std::cmp::Ordering as CmpOrdering;
 use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{self, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, Weak};
-use std::time::Duration;
 
 use serde::Serialize;
+use uvr_actor::{Actor, ActorHandle, Flow, Intake, ReplySender, SpawnError, spawn};
 use uvr_runtime_core::MissingApiEvent;
 
-use crate::monitor::LiveMonitor;
 use crate::monitor_metrics::{MissingApiEntryJson, MissingApiKindWire};
 
-const MISSING_API_FLUSH_INTERVAL: Duration = Duration::from_secs(1);
-
-pub(crate) struct FlusherWakeState {
-    pub(crate) stopped: bool,
-    pub(crate) active: bool,
-}
-
-pub(crate) fn run_missing_flusher(
-    weak_monitor: &Weak<LiveMonitor>,
-    wakeup: &Arc<(Mutex<FlusherWakeState>, Condvar)>,
-) {
-    let (lock, cv) = &**wakeup;
-    loop {
-        let should_flush = {
-            let Ok(guard) = lock.lock() else {
-                break;
-            };
-            if guard.stopped {
-                break;
-            }
-            if guard.active {
-                let Ok((guard, wait_res)) =
-                    cv.wait_timeout_while(guard, MISSING_API_FLUSH_INTERVAL, |st| {
-                        !st.stopped && st.active
-                    })
-                else {
-                    break;
-                };
-                if guard.stopped {
-                    break;
-                }
-                wait_res.timed_out()
-            } else {
-                let Ok(guard) = cv.wait_while(guard, |st| !st.stopped && !st.active) else {
-                    break;
-                };
-                if guard.stopped {
-                    break;
-                }
-                false
-            }
-        };
-        if should_flush {
-            let Some(monitor) = weak_monitor.upgrade() else {
-                break;
-            };
-            monitor.persist_missing_apis_if_dirty();
-        }
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-struct MissingApiKey {
-    module: String,
-    kind: MissingApiKindWire,
-    api_id: Option<String>,
-    iid: Option<String>,
-    symbol: Option<String>,
+pub(crate) struct MissingApiKey {
+    pub(crate) module: String,
+    pub(crate) kind: MissingApiKindWire,
+    pub(crate) api_id: Option<String>,
+    pub(crate) iid: Option<String>,
+    pub(crate) symbol: Option<String>,
 }
 
-trait MissingApiKeyView {
-    fn parts(
-        &self,
-    ) -> (
-        &str,
-        MissingApiKindWire,
-        Option<&str>,
-        Option<&str>,
-        Option<&str>,
-    );
-}
-
-impl PartialEq for dyn MissingApiKeyView + '_ {
-    fn eq(&self, other: &Self) -> bool {
-        self.parts() == other.parts()
-    }
-}
-
-impl Eq for dyn MissingApiKeyView + '_ {}
-
-impl PartialOrd for dyn MissingApiKeyView + '_ {
-    fn partial_cmp(&self, other: &Self) -> Option<CmpOrdering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl Ord for dyn MissingApiKeyView + '_ {
-    fn cmp(&self, other: &Self) -> CmpOrdering {
-        self.parts().cmp(&other.parts())
-    }
-}
-
-impl MissingApiKeyView for MissingApiKey {
-    fn parts(
-        &self,
-    ) -> (
-        &str,
-        MissingApiKindWire,
-        Option<&str>,
-        Option<&str>,
-        Option<&str>,
-    ) {
-        (
-            self.module.as_str(),
-            self.kind,
-            self.api_id.as_deref(),
-            self.iid.as_deref(),
-            self.symbol.as_deref(),
-        )
-    }
-}
-
-struct BorrowedMissingApiKey<'a> {
-    module: &'a str,
-    kind: MissingApiKindWire,
-    api_id: Option<&'a str>,
-    iid: Option<&'a str>,
-    symbol: Option<&'a str>,
-}
-
-impl MissingApiKeyView for BorrowedMissingApiKey<'_> {
-    fn parts(
-        &self,
-    ) -> (
-        &str,
-        MissingApiKindWire,
-        Option<&str>,
-        Option<&str>,
-        Option<&str>,
-    ) {
-        (self.module, self.kind, self.api_id, self.iid, self.symbol)
-    }
-}
-
-impl<'a> Borrow<dyn MissingApiKeyView + 'a> for MissingApiKey {
-    fn borrow(&self) -> &(dyn MissingApiKeyView + 'a) {
-        self
+impl MissingApiKey {
+    #[must_use]
+    pub(crate) fn from_event(event: MissingApiEvent<'_>) -> Self {
+        Self {
+            module: event.module.to_owned(),
+            kind: MissingApiKindWire::from(event.kind),
+            api_id: event.api_id.map(ToOwned::to_owned),
+            iid: event.iid.map(ToOwned::to_owned),
+            symbol: event.symbol.map(ToOwned::to_owned),
+        }
     }
 }
 
@@ -165,136 +42,150 @@ struct MissingApiRecord {
     last_seen_ms: u64,
 }
 
-#[derive(Default)]
-struct MissingApiState {
-    entries: BTreeMap<MissingApiKey, MissingApiRecord>,
-    total_hits: u64,
-}
-
 #[derive(Serialize)]
 struct MissingApisFile<'a> {
     entries: &'a [MissingApiEntryJson],
 }
 
+pub(crate) struct MissingApiSnapshot {
+    pub(crate) target_path: PathBuf,
+    pub(crate) seq: u64,
+    pub(crate) entries: Vec<MissingApiEntryJson>,
+}
+
+pub(crate) enum MissingApiFlushCmd {
+    Flush {
+        snapshot: MissingApiSnapshot,
+    },
+    FlushAndSync {
+        snapshot: Option<MissingApiSnapshot>,
+        reply: ReplySender<()>,
+    },
+}
+
+struct MissingApiFlusherActor;
+
+impl Actor for MissingApiFlusherActor {
+    type Message = MissingApiFlushCmd;
+
+    fn handle(&mut self, message: Self::Message) -> Flow {
+        match message {
+            MissingApiFlushCmd::Flush { snapshot } => {
+                write_missing_api_snapshot(&snapshot);
+            }
+            MissingApiFlushCmd::FlushAndSync { snapshot, reply } => {
+                if let Some(snapshot) = snapshot {
+                    write_missing_api_snapshot(&snapshot);
+                }
+                reply.send(());
+            }
+        }
+        Flow::Continue
+    }
+}
+
+pub(crate) fn spawn_missing_api_flusher() -> Result<ActorHandle<MissingApiFlushCmd>, SpawnError> {
+    spawn(
+        "uvr-missing-flush",
+        Intake::unbounded(),
+        MissingApiFlusherActor,
+    )
+}
+
 pub(crate) struct MissingApiStore {
-    state: Mutex<MissingApiState>,
-    dirty: AtomicBool,
-    persist_lock: Mutex<()>,
-    persist_seq: AtomicU64,
+    entries: BTreeMap<MissingApiKey, MissingApiRecord>,
+    total_hits: u64,
+    dirty: bool,
+    persist_seq: u64,
 }
 
 impl MissingApiStore {
     #[must_use]
     pub(crate) fn new() -> Self {
         Self {
-            state: Mutex::new(MissingApiState::default()),
-            dirty: AtomicBool::new(false),
-            persist_lock: Mutex::new(()),
-            persist_seq: AtomicU64::new(1),
+            entries: BTreeMap::new(),
+            total_hits: 0,
+            dirty: false,
+            persist_seq: 1,
         }
     }
 
     #[must_use]
-    pub(crate) fn record(&self, event: MissingApiEvent<'_>, now_ms: u64) -> bool {
-        let kind = MissingApiKindWire::from(event.kind);
-        let borrowed = BorrowedMissingApiKey {
-            module: event.module,
-            kind,
-            api_id: event.api_id,
-            iid: event.iid,
-            symbol: event.symbol,
-        };
-        let lookup: &dyn MissingApiKeyView = &borrowed;
-        let Ok(mut state) = self.state.lock() else {
-            return false;
-        };
-        state.total_hits = state.total_hits.saturating_add(1);
-        let is_new = if let Some(existing) = state.entries.get_mut(lookup) {
+    pub(crate) fn is_dirty(&self) -> bool {
+        self.dirty
+    }
+
+    #[must_use]
+    pub(crate) fn record(&mut self, key: MissingApiKey, now_ms: u64) -> bool {
+        self.total_hits = self.total_hits.saturating_add(1);
+        let is_new = if let Some(existing) = self.entries.get_mut(&key) {
             existing.count = existing.count.saturating_add(1);
             existing.last_seen_ms = now_ms;
             false
         } else {
-            let owned = MissingApiKey {
-                module: event.module.to_owned(),
-                kind,
-                api_id: event.api_id.map(ToOwned::to_owned),
-                iid: event.iid.map(ToOwned::to_owned),
-                symbol: event.symbol.map(ToOwned::to_owned),
-            };
-            state.entries.extend([(
-                owned,
+            let previous = self.entries.insert(
+                key,
                 MissingApiRecord {
                     count: 1,
                     first_seen_ms: now_ms,
                     last_seen_ms: now_ms,
                 },
-            )]);
+            );
+            debug_assert!(previous.is_none());
             true
         };
-        self.dirty.store(true, Ordering::Release);
+        self.dirty = true;
         is_new
     }
 
     #[must_use]
     pub(crate) fn snapshot(&self) -> Vec<MissingApiEntryJson> {
-        let Ok(state) = self.state.lock() else {
-            return Vec::new();
-        };
-        collect_missing_entries(&state)
+        self.entries
+            .iter()
+            .map(|(key, rec)| MissingApiEntryJson {
+                module: key.module.clone(),
+                kind: key.kind,
+                api_id: key.api_id.clone(),
+                iid: key.iid.clone(),
+                symbol: key.symbol.clone(),
+                count: rec.count,
+                first_seen_ms: rec.first_seen_ms,
+                last_seen_ms: rec.last_seen_ms,
+            })
+            .collect()
     }
 
     #[must_use]
     pub(crate) fn counts(&self) -> (usize, u64) {
-        self.state
-            .lock()
-            .map_or((0, 0), |guard| (guard.entries.len(), guard.total_hits))
+        (self.entries.len(), self.total_hits)
     }
 
-    pub(crate) fn persist_if_dirty(&self, target_path: &Path) {
-        if !self.dirty.load(Ordering::Acquire) {
-            return;
+    #[must_use]
+    pub(crate) fn take_dirty_snapshot(&mut self, target_path: &Path) -> Option<MissingApiSnapshot> {
+        if !self.dirty {
+            return None;
         }
-        let Ok(persist_guard) = self.persist_lock.lock() else {
-            return;
-        };
-        let snapshot = {
-            let Ok(state) = self.state.lock() else {
-                drop(persist_guard);
-                return;
-            };
-            if !self.dirty.swap(false, Ordering::AcqRel) {
-                drop(persist_guard);
-                return;
-            }
-            collect_missing_entries(&state)
-        };
-        let seq = self.persist_seq.fetch_add(1, Ordering::Relaxed);
-        if let Err(err) = write_missing_apis_atomic(target_path, seq, &snapshot) {
-            self.dirty.store(true, Ordering::Release);
-            eprintln!(
-                "uvr-runtime: failed persisting {}: {err}",
-                target_path.display()
-            );
-        }
-        drop(persist_guard);
+        let entries = self.snapshot();
+        let seq = self.persist_seq;
+        self.persist_seq = self.persist_seq.wrapping_add(1);
+        self.dirty = false;
+        Some(MissingApiSnapshot {
+            target_path: target_path.to_path_buf(),
+            seq,
+            entries,
+        })
     }
 }
 
-fn collect_missing_entries(state: &MissingApiState) -> Vec<MissingApiEntryJson> {
-    state
-        .entries
-        .iter()
-        .map(|(key, rec)| MissingApiEntryJson {
-            module: key.module.clone(),
-            kind: key.kind,
-            api_id: key.api_id.clone(),
-            iid: key.iid.clone(),
-            symbol: key.symbol.clone(),
-            count: rec.count,
-            first_seen_ms: rec.first_seen_ms,
-            last_seen_ms: rec.last_seen_ms,
-        })
-        .collect()
+pub(crate) fn write_missing_api_snapshot(snapshot: &MissingApiSnapshot) {
+    if let Err(err) =
+        write_missing_apis_atomic(&snapshot.target_path, snapshot.seq, &snapshot.entries)
+    {
+        eprintln!(
+            "uvr-runtime: failed persisting {}: {err}",
+            snapshot.target_path.display()
+        );
+    }
 }
 
 fn write_missing_apis_atomic(

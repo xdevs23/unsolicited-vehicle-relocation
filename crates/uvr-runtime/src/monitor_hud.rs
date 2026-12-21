@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 #![forbid(unsafe_code)]
 
+use std::time::Instant;
+
 use uvr_gfx_core::{
     HudActivityState, HudMissingApiEntry, HudOverlayProvider, HudOverlaySnapshot,
     HudShaderCompileProgress, PipelineKind,
@@ -164,40 +166,28 @@ fn derive_activity(
     }
 }
 
-impl HudOverlayProvider for LiveMonitor {
-    fn is_visible(&self) -> bool {
-        self.is_hud_visible()
-    }
-
-    fn set_visible(&self, visible: bool) {
-        self.set_hud_visible(visible);
-    }
-
-    fn poll_snapshot(&self) -> Option<HudOverlaySnapshot> {
+impl LiveMonitor {
+    pub(crate) fn poll_snapshot_at(&self, now: Instant) -> Option<HudOverlaySnapshot> {
         if !self.is_hud_visible() {
             return None;
         }
-        let (prev, snap) = {
-            let Ok(mut baseline) = self.hud_baseline().lock() else {
-                return None;
-            };
-            let prev = *baseline;
-            let snap = self.build_metrics_snapshot(&mut baseline);
-            (prev, snap)
-        };
+        let sample = self.poll_hud_sample()?;
+        let prev = sample.prev_baseline;
+        let snap = sample.snapshot;
         let rates = prev.map_or(HudRates::ZERO, |baseline| {
             HudRates::from_delta(baseline, snap.t_ms, snap.dx, snap.io)
         });
         let shaders_compiled_increased =
             prev.is_some_and(|baseline| snap.dx.shader_compiled > baseline.dx.shader_compiled);
         let active_shader_compile =
-            self.active_shader_compile()
+            sample
+                .active_shader_compile
                 .map(|active| HudShaderCompileProgress {
                     kind: pipeline_kind_from_compile(active.activity.kind),
                     digest_prefix: active.activity.digest_prefix,
                     batch_index: active.activity.batch_index,
                     batch_total: active.activity.batch_total,
-                    elapsed: active.started_at.elapsed(),
+                    elapsed: now.saturating_duration_since(active.started_at),
                 });
         let compiling_shaders = snap.dx.shader_compiling > 0
             || active_shader_compile.is_some()
@@ -213,8 +203,8 @@ impl HudOverlayProvider for LiveMonitor {
             .recent_files
             .last()
             .map(|entry| (path_basename(&entry.path), entry.total_bytes));
-        let mut top_missing_apis: Vec<HudMissingApiEntry> = self
-            .missing_apis_snapshot()
+        let mut top_missing_apis: Vec<HudMissingApiEntry> = sample
+            .missing_apis
             .into_iter()
             .map(|entry| HudMissingApiEntry {
                 label: format_missing_api_label(&entry),
@@ -251,5 +241,19 @@ impl HudOverlayProvider for LiveMonitor {
             missing_api_total: snap.missing_api_total,
             top_missing_apis,
         })
+    }
+}
+
+impl HudOverlayProvider for LiveMonitor {
+    fn is_visible(&self) -> bool {
+        self.is_hud_visible()
+    }
+
+    fn set_visible(&self, visible: bool) {
+        self.set_hud_visible(visible);
+    }
+
+    fn poll_snapshot(&self) -> Option<HudOverlaySnapshot> {
+        self.poll_snapshot_at(Instant::now())
     }
 }

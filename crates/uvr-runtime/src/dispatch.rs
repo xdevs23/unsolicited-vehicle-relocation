@@ -294,33 +294,24 @@ pub fn handle_query_health(args: &mut HealthArgs) -> BridgeStatus {
 }
 
 pub fn handle_wait_event_signal(args: &mut EventSignalArgs) -> BridgeStatus {
-    match current_runtime() {
-        Ok(Some(state)) => match state.carrier_host.wait_event_signal() {
-            Some(EventSignalCmd::SetEvent(handle)) => {
-                args.event_handle = handle.get();
-                args.action = EVENT_SIGNAL_ACTION_SET;
-                BridgeStatus::Success
-            }
-            Some(EventSignalCmd::CloseHandle(handle)) => {
-                args.event_handle = handle.get();
-                args.action = EVENT_SIGNAL_ACTION_CLOSE;
-                BridgeStatus::Success
-            }
-            None => {
-                args.event_handle = 0;
-                args.action = EVENT_SIGNAL_ACTION_EXIT;
-                BridgeStatus::Success
-            }
-        },
-        Ok(None) => {
-            args.event_handle = 0;
-            args.action = EVENT_SIGNAL_ACTION_EXIT;
-            BridgeStatus::Success
+    let Some(state) = current_runtime() else {
+        args.event_handle = 0;
+        args.action = EVENT_SIGNAL_ACTION_EXIT;
+        return BridgeStatus::Success;
+    };
+    match state.carrier_host.wait_event_signal() {
+        Some(EventSignalCmd::SetEvent(handle)) => {
+            args.event_handle = handle.get();
+            args.action = EVENT_SIGNAL_ACTION_SET;
         }
-        Err(status) => {
+        Some(EventSignalCmd::CloseHandle(handle)) => {
+            args.event_handle = handle.get();
+            args.action = EVENT_SIGNAL_ACTION_CLOSE;
+        }
+        None => {
             args.event_handle = 0;
             args.action = EVENT_SIGNAL_ACTION_EXIT;
-            status
         }
     }
+    BridgeStatus::Success
 }

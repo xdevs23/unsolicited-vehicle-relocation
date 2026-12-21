@@ -2,118 +2,49 @@
 #![forbid(unsafe_code)]
 
 use std::fs;
-use std::io::{BufRead, BufReader, Write};
-use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use rustix::event::{PollFd, PollFlags, poll};
+use rustix::fs::inotify;
+use rustix::io::Errno;
 use serde::Deserialize;
-use uvr_bridge_abi::BridgeStatus;
 use uvr_runtime_core::{
-    DxMetricKind, DxTraceEvent, IoMetricKind, MissingApiEvent, MissingApiKind, TelemetrySink,
+    DxMetricKind, IoMetricKind, MissingApiEvent, MissingApiKind, TelemetrySink,
 };
 
 use crate::monitor::{LiveMonitor, MonitorConfig};
-use crate::state::{reinit_runtime, reset_runtime};
+use crate::monitor_metrics::MetricsSnapshot;
+use crate::monitor_metrics::RateBaseline;
+use crate::reactor_wake::{EventFdWaker, timespec_until};
 use crate::tests_monitor_hud::TempMonitorDir;
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct PersistedMissingEntry {
+    pub(crate) module: String,
+    pub(crate) kind: String,
+    pub(crate) api_id: Option<String>,
+    pub(crate) iid: Option<String>,
+    pub(crate) symbol: Option<String>,
+    pub(crate) count: u64,
+    pub(crate) first_seen_ms: u64,
+    pub(crate) last_seen_ms: u64,
+}
 
 #[derive(Debug, Deserialize)]
 struct PersistedMissingFile {
     entries: Vec<PersistedMissingEntry>,
 }
 
-#[derive(Debug, Deserialize)]
-struct PersistedMissingEntry {
-    module: String,
-    kind: String,
-    api_id: Option<String>,
-    iid: Option<String>,
-    symbol: Option<String>,
-    count: u64,
-    first_seen_ms: u64,
-    last_seen_ms: u64,
-}
-
-#[derive(Debug, Deserialize)]
-struct WireDxTotals {
-    present: u64,
-    draw_indexed: u64,
-    shader_cache_hit: u64,
-}
-
-#[derive(Debug, Deserialize)]
-struct WireIoTotals {
-    read_ops: u64,
-    read_bytes: u64,
-}
-
-#[derive(Debug, Deserialize)]
-struct WireMetricsMsg {
-    #[serde(rename = "type")]
-    msg_type: String,
-    dx: WireDxTotals,
-    io: WireIoTotals,
-    xcrd_inflight: u64,
-    dx_trace_dropped: u64,
-    missing_api_unique: usize,
-    missing_api_total: u64,
-}
-
-#[derive(Debug, Deserialize)]
-struct WireTraceMsg {
-    #[serde(rename = "type")]
-    msg_type: String,
-    op: String,
-    handle: u64,
-    args: [u64; 3],
-}
-
-#[derive(Debug, Deserialize)]
-struct WireMissingMsg {
-    #[serde(rename = "type")]
-    msg_type: String,
-    entries: Vec<PersistedMissingEntry>,
-}
-
-fn connect_client(sock_path: &Path) -> (UnixStream, BufReader<UnixStream>) {
-    let writer = match UnixStream::connect(sock_path) {
-        Ok(stream) => stream,
-        Err(err) => panic!("failed connecting to monitor socket: {err}"),
-    };
-    if let Err(err) = writer.set_read_timeout(Some(Duration::from_secs(5))) {
-        panic!("failed setting socket read timeout: {err}");
-    }
-    let reader_stream = match writer.try_clone() {
-        Ok(cloned) => cloned,
-        Err(err) => panic!("failed cloning unix stream: {err}"),
-    };
-    (writer, BufReader::new(reader_stream))
-}
-
-fn write_checked(stream: &mut UnixStream, bytes: &[u8]) {
-    if let Err(err) = stream.write_all(bytes) {
-        panic!("failed writing to monitor socket: {err}");
-    }
-}
-
-fn read_line_checked(reader: &mut BufReader<UnixStream>) -> String {
-    let mut line = String::new();
-    match reader.read_line(&mut line) {
-        Ok(0) => panic!("unexpected EOF from monitor socket"),
-        Ok(_) => line,
-        Err(err) => panic!("failed reading line from monitor socket: {err}"),
-    }
-}
-
-fn parse_json<T: for<'de> Deserialize<'de>>(text: &str) -> T {
+pub(crate) fn parse_json<T: for<'de> Deserialize<'de>>(text: &str) -> T {
     match serde_json::from_str(text) {
         Ok(parsed) => parsed,
         Err(err) => panic!("invalid JSON `{text}`: {err}"),
     }
 }
 
-fn start_monitor(
+pub(crate) fn start_monitor(
     socket_path: Option<PathBuf>,
     missing_apis_path: Option<PathBuf>,
 ) -> Arc<LiveMonitor> {
@@ -125,26 +56,70 @@ fn start_monitor(
     })
 }
 
-fn start_socket_monitor(sock_path: PathBuf) -> Arc<LiveMonitor> {
-    start_monitor(Some(sock_path), None)
-}
-
-fn read_string_checked(path: &Path) -> String {
+pub(crate) fn read_string_checked(path: &Path) -> String {
     match fs::read_to_string(path) {
         Ok(text) => text,
         Err(err) => panic!("failed reading {}: {err}", path.display()),
     }
 }
 
-fn wait_until(timeout: Duration, mut pred: impl FnMut() -> bool) -> bool {
-    let deadline = Instant::now() + timeout;
-    while !pred() {
+pub(crate) fn snapshot_checked(
+    monitor: &LiveMonitor,
+    baseline: &mut Option<RateBaseline>,
+) -> MetricsSnapshot {
+    match monitor.client.build_metrics_snapshot(baseline) {
+        Some(snap) => snap,
+        None => panic!("expected live monitor metrics snapshot"),
+    }
+}
+
+fn wait_for_path_in_dir(dir: &Path, target: &Path, deadline: Instant) -> bool {
+    let inotify_fd =
+        match inotify::init(inotify::CreateFlags::NONBLOCK | inotify::CreateFlags::CLOEXEC) {
+            Ok(fd) => fd,
+            Err(err) => panic!("failed initializing inotify: {err}"),
+        };
+    if let Err(err) = inotify::add_watch(
+        &inotify_fd,
+        dir,
+        inotify::WatchFlags::MOVED_TO | inotify::WatchFlags::CREATE,
+    ) {
+        panic!("failed watching {}: {err}", dir.display());
+    }
+    let mut drain_buf = [0u8; 512];
+    loop {
+        if target.exists() {
+            return true;
+        }
         if Instant::now() >= deadline {
             return false;
         }
-        std::thread::sleep(Duration::from_millis(5));
+        let ts = timespec_until(deadline);
+        let mut fds = [PollFd::new(&inotify_fd, PollFlags::IN)];
+        match poll(&mut fds, Some(&ts)) {
+            Ok(0) => return target.exists(),
+            Ok(_) => loop {
+                match rustix::io::read(&inotify_fd, &mut drain_buf) {
+                    Ok(0) | Err(Errno::AGAIN) => break,
+                    Ok(_) | Err(Errno::INTR) => {}
+                    Err(err) => panic!("failed reading inotify events: {err}"),
+                }
+            },
+            Err(Errno::INTR) => {}
+            Err(err) => panic!("failed polling inotify fd: {err}"),
+        }
     }
-    true
+}
+
+fn wait_for_nested_file_created(
+    parent_dir: &Path,
+    child_dir: &Path,
+    target: &Path,
+    timeout: Duration,
+) -> bool {
+    let deadline = Instant::now() + timeout;
+    wait_for_path_in_dir(parent_dir, child_dir, deadline)
+        && wait_for_path_in_dir(child_dir, target, deadline)
 }
 
 #[test]
@@ -188,7 +163,7 @@ fn live_monitor_accumulates_dx_io_and_recent_files_ring() {
     monitor.record_io_file("/game/pak_5.bin", 500);
 
     let mut baseline = None;
-    let snap = monitor.build_metrics_snapshot(&mut baseline);
+    let snap = snapshot_checked(&monitor, &mut baseline);
     assert_eq!(snap.msg_type, "metrics");
     assert_eq!(snap.dx.present, 2);
     assert_eq!(snap.dx.submit, 3);
@@ -232,7 +207,9 @@ fn live_monitor_accumulates_dx_io_and_recent_files_ring() {
 #[test]
 fn live_monitor_deduplicates_and_flushes_missing_apis_in_background_and_shutdown() {
     let dir = TempMonitorDir::new("missing");
-    let json_path = dir.path.join("logs").join("missing-apis.json");
+    let logs_dir = dir.path.join("logs");
+    let json_path = logs_dir.join("missing-apis.json");
+    assert!(!logs_dir.exists());
     let monitor = start_monitor(None, Some(json_path.clone()));
 
     let event = MissingApiEvent {
@@ -243,9 +220,17 @@ fn live_monitor_deduplicates_and_flushes_missing_apis_in_background_and_shutdown
         symbol: None,
     };
     monitor.record_missing_api(event);
-    assert_eq!(monitor.missing_apis_snapshot().len(), 1);
+    let Some(snapshot) = monitor.client.missing_apis_snapshot() else {
+        panic!("expected missing APIs snapshot");
+    };
+    assert_eq!(snapshot.len(), 1);
     assert!(!json_path.exists());
-    assert!(wait_until(Duration::from_secs(3), || json_path.exists()));
+    assert!(wait_for_nested_file_created(
+        &dir.path,
+        &logs_dir,
+        &json_path,
+        Duration::from_secs(3)
+    ));
 
     let parsed_first: PersistedMissingFile = parse_json(&read_string_checked(&json_path));
     assert_eq!(parsed_first.entries.len(), 1);
@@ -297,175 +282,62 @@ fn live_monitor_deduplicates_and_flushes_missing_apis_in_background_and_shutdown
 }
 
 #[test]
-fn live_monitor_socket_streams_metrics_dx_trace_missing_and_cleans_up() {
-    let dir = TempMonitorDir::new("sock");
-    let sock_path = dir.path.join("monitor.sock");
-    let monitor = start_socket_monitor(sock_path.clone());
-    assert!(sock_path.exists());
-    assert!(!monitor.dx_trace_enabled());
+fn live_monitor_preserves_missing_apis_recorded_immediately_before_shutdown() {
+    let dir = TempMonitorDir::new("shutdown_flush");
+    let json_path = dir.path.join("logs").join("missing-apis.json");
+    let monitor = start_monitor(None, Some(json_path.clone()));
 
-    monitor.record_dx_metric(DxMetricKind::Present, 4);
-    monitor.record_dx_metric(DxMetricKind::DrawIndexed, 9);
-    monitor.record_dx_metric(DxMetricKind::ShaderCacheHit, 3);
-    monitor.record_io(IoMetricKind::Read, 2, 8192);
-    monitor.record_io(IoMetricKind::InflightStart, 1, 0);
-    monitor.record_missing_api(MissingApiEvent {
-        module: "custom.dll",
-        kind: MissingApiKind::UnimplementedSymbol,
-        api_id: None,
-        iid: None,
-        symbol: Some("MissingExport"),
-    });
+    for idx in 0..10u32 {
+        let sym = format!("ExportBeforeShutdown_{idx}");
+        monitor.record_missing_api(MissingApiEvent {
+            module: "uvr-hle-user",
+            kind: MissingApiKind::UnimplementedSymbol,
+            api_id: None,
+            iid: None,
+            symbol: Some(&sym),
+        });
+    }
+    monitor.shutdown();
 
-    let (mut writer, mut reader) = connect_client(&sock_path);
-    let initial: WireMetricsMsg = parse_json(&read_line_checked(&mut reader));
-    assert_eq!(initial.msg_type, "metrics");
-    assert_eq!(initial.dx.present, 4);
-    assert_eq!(initial.dx.draw_indexed, 9);
-    assert_eq!(initial.dx.shader_cache_hit, 3);
-    assert_eq!(initial.io.read_ops, 2);
-    assert_eq!(initial.io.read_bytes, 8192);
-    assert_eq!(initial.xcrd_inflight, 1);
-    assert_eq!(initial.dx_trace_dropped, 0);
-    assert_eq!(initial.missing_api_unique, 1);
-    assert_eq!(initial.missing_api_total, 1);
+    let parsed: PersistedMissingFile = parse_json(&read_string_checked(&json_path));
+    assert_eq!(parsed.entries.len(), 10);
+    for idx in 0..10u32 {
+        let expected = format!("ExportBeforeShutdown_{idx}");
+        assert!(
+            parsed
+                .entries
+                .iter()
+                .any(|entry| entry.symbol.as_deref() == Some(expected.as_str()) && entry.count == 1)
+        );
+    }
+}
 
-    write_checked(&mut writer, b"trace dx\nsnapshot\n");
-    let ack: WireMetricsMsg = parse_json(&read_line_checked(&mut reader));
-    assert_eq!(ack.msg_type, "metrics");
+#[test]
+fn live_monitor_prunes_dead_dx_trace_subscriber_on_next_emit() {
+    let monitor = start_monitor(None, None);
+    let waker = match EventFdWaker::new() {
+        Ok(waker) => waker,
+        Err(err) => panic!("failed creating test eventfd waker: {err}"),
+    };
+    let Some((guard, receiver)) = monitor.client.subscribe_dx_trace(waker) else {
+        panic!("expected dx trace subscription");
+    };
     assert!(monitor.dx_trace_enabled());
 
-    monitor.record_dx_trace(DxTraceEvent {
-        op: "DrawIndexedInstanced",
-        handle: 0x1234,
-        arg0: 36,
+    drop(receiver);
+    monitor.record_dx_trace(uvr_runtime_core::DxTraceEvent {
+        op: "DrawInstanced",
+        handle: 0x42,
+        arg0: 3,
         arg1: 1,
         arg2: 0,
     });
-    let trace: WireTraceMsg = parse_json(&read_line_checked(&mut reader));
-    assert_eq!(trace.msg_type, "dx_trace");
-    assert_eq!(trace.op, "DrawIndexedInstanced");
-    assert_eq!(trace.handle, 0x1234);
-    assert_eq!(trace.args, [36, 1, 0]);
 
-    write_checked(&mut writer, b"missing\n");
-    let missing: WireMissingMsg = parse_json(&read_line_checked(&mut reader));
-    assert_eq!(missing.msg_type, "missing_apis");
-    assert_eq!(missing.entries.len(), 1);
-    assert_eq!(missing.entries[0].module, "custom.dll");
-    assert_eq!(missing.entries[0].symbol.as_deref(), Some("MissingExport"));
-
-    write_checked(&mut writer, b"trace off\nsnapshot\n");
-    let off_metrics: WireMetricsMsg = parse_json(&read_line_checked(&mut reader));
-    assert_eq!(off_metrics.msg_type, "metrics");
-    assert!(!monitor.dx_trace_enabled());
-
-    write_checked(&mut writer, b"trace dx\nsnapshot\n");
-    let resub_metrics: WireMetricsMsg = parse_json(&read_line_checked(&mut reader));
-    assert_eq!(resub_metrics.msg_type, "metrics");
-    assert!(monitor.dx_trace_enabled());
-
-    drop(reader);
-    drop(writer);
-    assert!(wait_until(Duration::from_secs(2), || {
-        !monitor.dx_trace_enabled()
-    }));
-
-    monitor.shutdown();
-    assert!(!sock_path.exists());
-}
-
-#[test]
-fn live_monitor_restarts_on_same_socket_and_reinit_runtime_succeeds() {
-    let dir = TempMonitorDir::new("restart");
-    let regular_file = dir.path.join("not-a-socket.txt");
-    if let Err(err) = fs::write(&regular_file, b"keep-me") {
-        panic!("failed creating regular file fixture: {err}");
-    }
-    start_socket_monitor(regular_file.clone()).shutdown();
-    assert_eq!(read_string_checked(&regular_file), "keep-me");
-
-    let sock_path = dir.path.join("monitor.sock");
-    let first = start_socket_monitor(sock_path.clone());
-    let (writer1, mut reader1) = connect_client(&sock_path);
-    let msg1: WireMetricsMsg = parse_json(&read_line_checked(&mut reader1));
-    assert_eq!(msg1.msg_type, "metrics");
-    first.shutdown();
-    drop(reader1);
-    drop(writer1);
-    assert!(!sock_path.exists());
-
-    let second = start_socket_monitor(sock_path.clone());
-    let (writer2, mut reader2) = connect_client(&sock_path);
-    let msg2: WireMetricsMsg = parse_json(&read_line_checked(&mut reader2));
-    assert_eq!(msg2.msg_type, "metrics");
-    drop(reader2);
-    drop(writer2);
-    second.shutdown();
-    assert!(!sock_path.exists());
-
-    let guard = crate::tests::lock_runtime_tests();
-    assert!(reinit_runtime().is_ok());
-    assert!(reinit_runtime().is_ok());
-    assert_eq!(reset_runtime(), BridgeStatus::Success);
-    drop(guard);
-}
-
-#[test]
-fn live_monitor_shutdown_completes_promptly_with_stalled_client() {
-    let dir = TempMonitorDir::new("stalled");
-    let sock_path = dir.path.join("monitor.sock");
-    let monitor = start_socket_monitor(sock_path.clone());
-
-    let mut stalled = match UnixStream::connect(&sock_path) {
-        Ok(stream) => stream,
-        Err(err) => panic!("failed connecting stalled client: {err}"),
-    };
-    write_checked(&mut stalled, b"trace dx\n");
-    assert!(wait_until(Duration::from_secs(2), || {
-        monitor.dx_trace_enabled()
-    }));
-
-    for idx in 0..5_000u64 {
-        monitor.record_dx_trace(DxTraceEvent {
-            op: "DrawInstanced",
-            handle: idx,
-            arg0: 3,
-            arg1: 1,
-            arg2: 0,
-        });
-    }
     let mut baseline = None;
-    let snap = monitor.build_metrics_snapshot(&mut baseline);
-    assert!(snap.dx_trace_dropped > 0);
-
-    let stop_started = Instant::now();
-    monitor.shutdown();
-    assert!(stop_started.elapsed() < Duration::from_secs(3));
-    assert!(!sock_path.exists());
-    drop(stalled);
-}
-
-#[test]
-fn live_monitor_socket_discards_overlong_command_through_newline() {
-    let dir = TempMonitorDir::new("overlong");
-    let sock_path = dir.path.join("monitor.sock");
-    let monitor = start_socket_monitor(sock_path.clone());
-
-    let (mut writer, mut reader) = connect_client(&sock_path);
-    let initial: WireMetricsMsg = parse_json(&read_line_checked(&mut reader));
-    assert_eq!(initial.msg_type, "metrics");
-
-    let mut payload = vec![b'a'; 1500];
-    payload.extend_from_slice(b"trace dx\nmissing\n");
-    write_checked(&mut writer, &payload);
-
-    let reply: WireMissingMsg = parse_json(&read_line_checked(&mut reader));
-    assert_eq!(reply.msg_type, "missing_apis");
+    let snap = snapshot_checked(&monitor, &mut baseline);
     assert!(!monitor.dx_trace_enabled());
+    assert_eq!(snap.dx_trace_dropped, 0);
 
-    drop(reader);
-    drop(writer);
+    drop(guard);
     monitor.shutdown();
-    assert!(!sock_path.exists());
 }

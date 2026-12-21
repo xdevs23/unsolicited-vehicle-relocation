@@ -2,6 +2,7 @@
 
 #[forbid(unsafe_code)]
 mod actor;
+mod drain_queue;
 #[forbid(unsafe_code)]
 mod error;
 #[forbid(unsafe_code)]
@@ -33,7 +34,8 @@ pub use actor::{
     Actor, ActorHandle, Flow, WeakActorHandle, spawn, spawn_coalescing, spawn_coalescing_with_weak,
     spawn_with_weak,
 };
-pub use error::{AskError, PoolClosedError, SendError, SpawnError, WaitError};
+pub use drain_queue::{DrainQueue, DrainReceiver, DrainSender};
+pub use error::{AskError, DrainPushError, PoolClosedError, SendError, SpawnError, WaitError};
 pub use fork_join::{default_parallelism, fork_join, fork_join_all};
 pub use mailbox::{Backpressure, Coalesce, DeliveryMode, Intake, MergeQueue};
 pub use once::OnceInit;
@@ -44,7 +46,7 @@ pub use reactor::{
     spawn_reactor_with_weak,
 };
 pub use reply::{ReplyReceiver, ReplySender, reply_channel};
-pub use ring::{DrainQueue, DrainReceiver, DrainSender, SpscConsumer, SpscProducer, SpscRing};
+pub use ring::{SpscConsumer, SpscProducer, SpscRing};
 pub use snapshot::{
     ConsistentCell, ConsistentReader, Latest, LatestReader, MapSnapshot, PublishedMap,
     PublishedMapReader, Snapshot,

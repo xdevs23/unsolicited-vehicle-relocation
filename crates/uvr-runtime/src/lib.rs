@@ -9,10 +9,14 @@ mod dispatch;
 mod event_worker;
 mod keyboard_bridge;
 mod monitor;
+mod monitor_actor;
+mod monitor_client;
 mod monitor_hud;
 mod monitor_metrics;
 mod monitor_missing;
 mod monitor_socket;
+mod monitor_socket_client;
+mod reactor_wake;
 #[forbid(unsafe_code)]
 mod state;
 mod wine_host;
@@ -23,9 +27,13 @@ pub use bridge::{__wine_unix_call_funcs, WineUnixCallEntry, uvr_runtime_dispatch
 #[cfg(test)]
 mod tests_com_callback;
 #[cfg(test)]
+mod tests_gate;
+#[cfg(test)]
 mod tests_monitor;
 #[cfg(test)]
 mod tests_monitor_hud;
+#[cfg(test)]
+mod tests_monitor_socket;
 #[cfg(test)]
 #[forbid(unsafe_code)]
 mod tests_surface_alloc;
@@ -36,7 +44,6 @@ mod tests_wasapi_bridge;
 mod tests {
     use std::ffi::c_void;
     use std::ptr;
-    use std::sync::{Mutex, MutexGuard};
 
     use uvr_bridge_abi::{
         BRIDGE_ABI_VERSION, BridgeOp, BridgeStatus, CONSOLE_SHIM_MANIFEST, ComInterfaceId,
@@ -45,15 +52,13 @@ mod tests {
         MAX_INVOKE_ARGS, registered_com_vtbl,
     };
 
+    use crate::tests_gate::{TestGate, TestLease};
     use crate::uvr_runtime_dispatch;
 
-    static TEST_RUNTIME_LOCK: Mutex<()> = Mutex::new(());
+    static TEST_RUNTIME_GATE: TestGate = TestGate::new("uvr-test-rt");
 
-    pub(super) fn lock_runtime_tests() -> MutexGuard<'static, ()> {
-        match TEST_RUNTIME_LOCK.lock() {
-            Ok(guard) => guard,
-            Err(poisoned) => poisoned.into_inner(),
-        }
+    pub(super) fn lock_runtime_tests() -> TestLease {
+        TEST_RUNTIME_GATE.acquire()
     }
 
     pub(super) fn addr_u64(ptr: *const u8) -> u64 {
@@ -154,6 +159,10 @@ mod tests {
         };
         assert_eq!(lazy_status, BridgeStatus::Success.code());
         assert_eq!(lazy_health.initialized, 1);
+        // SAFETY: `Shutdown` clears runtime state after this test.
+        let cleanup_status =
+            unsafe { uvr_runtime_dispatch(BridgeOp::Shutdown.as_u32(), ptr::null_mut()) };
+        assert_eq!(cleanup_status, BridgeStatus::Success.code());
         drop(guard);
     }
 
@@ -242,6 +251,10 @@ mod tests {
         };
         assert_eq!(ord_zero_status, BridgeStatus::NotImplemented.code());
         assert_eq!(invoke_by_name_and_zero_ordinal.return_value, 0);
+        // SAFETY: `Shutdown` clears runtime state after this test.
+        let cleanup_status =
+            unsafe { uvr_runtime_dispatch(BridgeOp::Shutdown.as_u32(), ptr::null_mut()) };
+        assert_eq!(cleanup_status, BridgeStatus::Success.code());
         drop(guard);
     }
 

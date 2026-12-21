@@ -1,29 +1,27 @@
 // SPDX-License-Identifier: MIT
 #![forbid(unsafe_code)]
 
-use std::collections::VecDeque;
 use std::env;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
-use std::sync::{Arc, Condvar, Mutex};
-use std::thread::{self, JoinHandle};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Instant;
 
 use serde::Serialize;
+use uvr_actor::{ActorHandle, AskError, ReactorHandle};
 use uvr_runtime_core::{
     DxMetricKind, DxTraceEvent, IoMetricKind, MissingApiEvent, ShaderCompileActivity, TelemetrySink,
 };
 
-use crate::monitor_metrics::{
-    ActiveShaderCompile, DxCounters, IoCounters, MetricsSnapshot, MissingApiEntryJson,
-    MonitorMetricsInput, RateBaseline, RecentFileEntry, assemble_metrics_snapshot,
+use crate::monitor_actor::{
+    HudMetricsSample, MonitorCmd, MonitorReactorInit, spawn_monitor_reactor,
 };
-use crate::monitor_missing::{FlusherWakeState, MissingApiStore, run_missing_flusher};
+use crate::monitor_client::MonitorClientHandle;
+use crate::monitor_metrics::{ActiveShaderCompile, DxCounters, IoCounters};
+use crate::monitor_missing::{
+    MissingApiFlushCmd, MissingApiKey, spawn_missing_api_flusher, write_missing_api_snapshot,
+};
 use crate::monitor_socket::MonitorSocketServer;
-
-const RECENT_FILES_CAPACITY: usize = 32;
-const DX_TRACE_CHANNEL_CAPACITY: usize = 256;
 
 #[derive(Debug, Clone)]
 pub(crate) struct MonitorConfig {
@@ -43,51 +41,15 @@ struct DxTraceMessage<'a> {
     args: [u64; 3],
 }
 
-struct TraceSubscriber {
-    id: u64,
-    tx: SyncSender<Arc<str>>,
-}
-
-pub(crate) struct DxTraceGuard {
-    monitor: Arc<LiveMonitor>,
-    id: u64,
-}
-
-impl Drop for DxTraceGuard {
-    fn drop(&mut self) {
-        self.monitor.unsubscribe_dx_trace(self.id);
-    }
-}
-
-pub(crate) fn join_if_other_thread(handle: JoinHandle<()>, label: &str) {
-    if handle.thread().id() == thread::current().id() {
-        return;
-    }
-    if handle.join().is_err() {
-        eprintln!("uvr-runtime: {label} thread panicked");
-    }
-}
-
 pub struct LiveMonitor {
-    started_at: Instant,
-    dx: DxCounters,
-    io: IoCounters,
+    pub(crate) client: MonitorClientHandle,
     env_dx_trace: bool,
-    hud_visible: AtomicBool,
-    socket_clients: AtomicUsize,
-    metrics_active: AtomicBool,
-    hud_baseline: Mutex<Option<RateBaseline>>,
-    active_shader_compiles: Mutex<Vec<(u64, ActiveShaderCompile)>>,
-    dx_trace_subscribers: AtomicUsize,
-    next_subscriber_id: AtomicU64,
-    trace_sinks: Mutex<Vec<TraceSubscriber>>,
-    recent_files: Mutex<VecDeque<RecentFileEntry>>,
-    missing_apis: MissingApiStore,
-    missing_apis_path: Option<PathBuf>,
-    shutdown_flag: Arc<AtomicBool>,
-    flusher_wakeup: Arc<(Mutex<FlusherWakeState>, Condvar)>,
-    flusher: Mutex<Option<JoinHandle<()>>>,
-    socket: Mutex<Option<MonitorSocketServer>>,
+    hud_visible: Arc<AtomicBool>,
+    metrics_active: Arc<AtomicBool>,
+    dx_trace_subscribers: Arc<AtomicUsize>,
+    flusher: Option<ActorHandle<MissingApiFlushCmd>>,
+    actor: Option<ReactorHandle<MonitorCmd>>,
+    socket: Option<MonitorSocketServer>,
 }
 
 impl LiveMonitor {
@@ -127,83 +89,73 @@ impl LiveMonitor {
 
     #[must_use]
     pub(crate) fn start(config: MonitorConfig) -> Arc<Self> {
+        let started_at = Instant::now();
         let initial_active = config.hud_visible || config.env_dx_trace;
-        let shutdown_flag = Arc::new(AtomicBool::new(false));
-        let flusher_wakeup = Arc::new((
-            Mutex::new(FlusherWakeState {
-                stopped: false,
-                active: initial_active,
-            }),
-            Condvar::new(),
-        ));
-        let has_missing_path = config.missing_apis_path.is_some();
-        let monitor = Arc::new(Self {
-            started_at: Instant::now(),
-            dx: DxCounters::default(),
-            io: IoCounters::default(),
+        let dx = Arc::new(DxCounters::default());
+        let io = Arc::new(IoCounters::default());
+        let hud_visible = Arc::new(AtomicBool::new(config.hud_visible));
+        let metrics_active = Arc::new(AtomicBool::new(initial_active));
+        let dx_trace_subscribers = Arc::new(AtomicUsize::new(0));
+
+        let flusher = if config.missing_apis_path.is_some() {
+            match spawn_missing_api_flusher() {
+                Ok(handle) => Some(handle),
+                Err(err) => {
+                    eprintln!("uvr-runtime: missing-API flush actor unavailable: {err}");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
+        let actor = match spawn_monitor_reactor(MonitorReactorInit {
+            dx: Arc::clone(&dx),
             env_dx_trace: config.env_dx_trace,
-            hud_visible: AtomicBool::new(config.hud_visible),
-            socket_clients: AtomicUsize::new(0),
-            metrics_active: AtomicBool::new(initial_active),
-            hud_baseline: Mutex::new(None),
-            active_shader_compiles: Mutex::new(Vec::new()),
-            dx_trace_subscribers: AtomicUsize::new(0),
-            next_subscriber_id: AtomicU64::new(1),
-            trace_sinks: Mutex::new(Vec::new()),
-            recent_files: Mutex::new(VecDeque::with_capacity(RECENT_FILES_CAPACITY)),
-            missing_apis: MissingApiStore::new(),
+            hud_visible_initial: config.hud_visible,
+            hud_visible_mirror: Arc::clone(&hud_visible),
+            metrics_active: Arc::clone(&metrics_active),
+            dx_trace_subscribers: Arc::clone(&dx_trace_subscribers),
             missing_apis_path: config.missing_apis_path,
-            shutdown_flag: Arc::clone(&shutdown_flag),
-            flusher_wakeup: Arc::clone(&flusher_wakeup),
-            flusher: Mutex::new(None),
-            socket: Mutex::new(None),
-        });
-        if has_missing_path {
-            let weak_monitor = Arc::downgrade(&monitor);
-            match thread::Builder::new()
-                .name(String::from("uvr-monitor-flush"))
-                .spawn(move || run_missing_flusher(&weak_monitor, &flusher_wakeup))
-            {
-                Ok(handle) => {
-                    if let Ok(mut guard) = monitor.flusher.lock() {
-                        *guard = Some(handle);
+            flusher: flusher.clone(),
+        }) {
+            Ok(handle) => Some(handle),
+            Err(err) => {
+                eprintln!("uvr-runtime: live monitor actor unavailable: {err}");
+                None
+            }
+        };
+
+        let client = MonitorClientHandle::new(
+            started_at,
+            dx,
+            io,
+            actor.as_ref().map(ReactorHandle::downgrade),
+        );
+
+        let socket = match (config.socket_path, actor.as_ref()) {
+            (Some(socket_path), Some(_)) => {
+                match MonitorSocketServer::spawn(client.clone(), socket_path) {
+                    Ok(server) => Some(server),
+                    Err(err) => {
+                        eprintln!("uvr-runtime: live monitor socket unavailable: {err}");
+                        None
                     }
                 }
-                Err(err) => {
-                    eprintln!("uvr-runtime: live monitor flusher unavailable: {err}");
-                }
             }
-        }
-        if let Some(socket_path) = config.socket_path {
-            match MonitorSocketServer::spawn(Arc::downgrade(&monitor), shutdown_flag, socket_path) {
-                Ok(server) => {
-                    if let Ok(mut guard) = monitor.socket.lock() {
-                        *guard = Some(server);
-                    }
-                }
-                Err(err) => {
-                    eprintln!("uvr-runtime: live monitor socket unavailable: {err}");
-                }
-            }
-        }
-        monitor
-    }
+            _ => None,
+        };
 
-    #[must_use]
-    pub(crate) fn elapsed_ms(&self) -> u64 {
-        u64::try_from(self.started_at.elapsed().as_millis()).unwrap_or(u64::MAX)
-    }
-
-    fn update_active_locked(&self, state: &mut FlusherWakeState, cv: &Condvar) {
-        let next = self.hud_visible.load(Ordering::Acquire)
-            || self.socket_clients.load(Ordering::Acquire) > 0
-            || self.env_dx_trace;
-        let was_active = state.active;
-        state.active = next;
-        self.metrics_active.store(next, Ordering::Release);
-        if !was_active && next {
-            cv.notify_all();
-        }
+        Arc::new(Self {
+            client,
+            env_dx_trace: config.env_dx_trace,
+            hud_visible,
+            metrics_active,
+            dx_trace_subscribers,
+            flusher,
+            actor,
+            socket,
+        })
     }
 
     #[must_use]
@@ -212,76 +164,29 @@ impl LiveMonitor {
     }
 
     pub(crate) fn set_hud_visible(&self, visible: bool) {
-        let (lock, cv) = &*self.flusher_wakeup;
-        let was_visible = if let Ok(mut state) = lock.lock() {
-            let prev = self.hud_visible.swap(visible, Ordering::AcqRel);
-            self.update_active_locked(&mut state, cv);
-            prev
-        } else {
-            self.hud_visible.swap(visible, Ordering::AcqRel)
+        let Some(actor) = &self.actor else {
+            eprintln!("uvr-runtime: cannot update HUD visibility: monitor actor unavailable");
+            return;
         };
-        if visible
-            && !was_visible
-            && let Ok(mut guard) = self.hud_baseline.lock()
-        {
-            *guard = None;
+        if let Err(err) = actor.ask(|reply| MonitorCmd::SetHudVisible { visible, reply }) {
+            eprintln!("uvr-runtime: failed updating HUD visibility: {err}");
         }
     }
 
-    pub(crate) fn add_socket_client(&self) {
-        let (lock, cv) = &*self.flusher_wakeup;
-        if let Ok(mut state) = lock.lock() {
-            let prev = self.socket_clients.fetch_add(1, Ordering::AcqRel);
-            debug_assert!(prev < usize::MAX);
-            self.update_active_locked(&mut state, cv);
-        }
-    }
-
-    pub(crate) fn remove_socket_client(&self) {
-        let (lock, cv) = &*self.flusher_wakeup;
-        if let Ok(mut state) = lock.lock() {
-            let prev = self.socket_clients.fetch_sub(1, Ordering::AcqRel);
-            debug_assert!(prev > 0);
-            self.update_active_locked(&mut state, cv);
-        }
-    }
-
-    pub(crate) fn hud_baseline(&self) -> &Mutex<Option<RateBaseline>> {
-        &self.hud_baseline
-    }
-
-    #[must_use]
-    pub(crate) fn active_shader_compile(&self) -> Option<ActiveShaderCompile> {
-        self.active_shader_compiles.lock().ok().and_then(|active| {
-            active
-                .iter()
-                .min_by_key(|(token, entry)| (entry.started_at, *token))
-                .map(|(_, entry)| *entry)
-        })
-    }
-
-    pub(crate) fn subscribe_dx_trace(self: &Arc<Self>) -> (DxTraceGuard, Receiver<Arc<str>>) {
-        let id = self.next_subscriber_id.fetch_add(1, Ordering::Relaxed);
-        let (tx, rx) = mpsc::sync_channel(DX_TRACE_CHANNEL_CAPACITY);
-        if let Ok(mut sinks) = self.trace_sinks.lock() {
-            sinks.push(TraceSubscriber { id, tx });
-            self.dx_trace_subscribers
-                .store(sinks.len(), Ordering::Release);
-        }
-        (
-            DxTraceGuard {
-                monitor: Arc::clone(self),
-                id,
-            },
-            rx,
-        )
-    }
-
-    fn unsubscribe_dx_trace(&self, id: u64) {
-        if let Ok(mut sinks) = self.trace_sinks.lock() {
-            sinks.retain(|sub| sub.id != id);
-            self.dx_trace_subscribers
-                .store(sinks.len(), Ordering::Release);
+    pub(crate) fn poll_hud_sample(&self) -> Option<HudMetricsSample> {
+        let actor = self.actor.as_ref()?;
+        match actor.ask(|reply| MonitorCmd::PollHudSample {
+            t_ms: self.client.elapsed_ms(),
+            dx: self.client.dx().snapshot(),
+            io: self.client.io().snapshot(),
+            dx_trace_dropped: self.client.dx().trace_dropped(),
+            reply,
+        }) {
+            Ok(sample) => Some(sample),
+            Err(err) => {
+                eprintln!("uvr-runtime: failed polling HUD metrics sample: {err}");
+                None
+            }
         }
     }
 
@@ -290,64 +195,64 @@ impl LiveMonitor {
         event: MissingApiEvent<'_>,
         on_first_seen: impl FnOnce(),
     ) {
-        let now_ms = self.elapsed_ms();
-        if self.missing_apis.record(event, now_ms) {
-            on_first_seen();
-        }
-    }
-
-    #[must_use]
-    pub(crate) fn missing_apis_snapshot(&self) -> Vec<MissingApiEntryJson> {
-        self.missing_apis.snapshot()
-    }
-
-    pub(crate) fn persist_missing_apis_if_dirty(&self) {
-        let Some(target_path) = self.missing_apis_path.as_deref() else {
+        let Some(actor) = &self.actor else {
             return;
         };
-        self.missing_apis.persist_if_dirty(target_path);
-    }
-
-    #[must_use]
-    pub(crate) fn build_metrics_snapshot(
-        &self,
-        baseline: &mut Option<RateBaseline>,
-    ) -> MetricsSnapshot {
-        let recent_files = self
-            .recent_files
-            .lock()
-            .map_or_else(|_| Vec::new(), |guard| guard.iter().cloned().collect());
-        let (missing_api_unique, missing_api_total) = self.missing_apis.counts();
-        assemble_metrics_snapshot(
-            MonitorMetricsInput {
-                t_ms: self.elapsed_ms(),
-                dx: self.dx.snapshot(),
-                io: self.io.snapshot(),
-                dx_trace_dropped: self.dx.trace_dropped(),
-                recent_files,
-                missing_api_unique,
-                missing_api_total,
-            },
-            baseline,
-        )
+        let key = MissingApiKey::from_event(event);
+        let now_ms = self.client.elapsed_ms();
+        match actor.ask(|reply| MonitorCmd::RecordMissingApi {
+            key,
+            now_ms,
+            reply: Some(reply),
+        }) {
+            Ok(true) => on_first_seen(),
+            Ok(false) => {}
+            Err(err) => {
+                eprintln!("uvr-runtime: failed recording missing API: {err}");
+            }
+        }
     }
 
     pub fn shutdown(&self) {
-        self.shutdown_flag.store(true, Ordering::Release);
-        let (lock, cv) = &*self.flusher_wakeup;
-        if let Ok(mut state) = lock.lock() {
-            state.stopped = true;
-            cv.notify_all();
+        if let Some(socket) = &self.socket {
+            socket.shutdown();
         }
-        let flusher = self.flusher.lock().ok().and_then(|mut guard| guard.take());
-        if let Some(handle) = flusher {
-            join_if_other_thread(handle, "monitor missing-api flusher");
+        let mut final_snapshot = None;
+        if let Some(actor) = &self.actor {
+            if !actor.is_closed() {
+                match actor.ask(|reply| MonitorCmd::ShutdownFlush { reply }) {
+                    Ok(snapshot) => {
+                        final_snapshot = snapshot;
+                    }
+                    Err(AskError::ActorStopped) => {}
+                    Err(err) => {
+                        eprintln!("uvr-runtime: failed flushing monitor on shutdown: {err}");
+                    }
+                }
+            }
+            if let Err(err) = actor.stop_and_wait() {
+                eprintln!("uvr-runtime: failed stopping monitor reactor: {err}");
+            }
         }
-        let server = self.socket.lock().ok().and_then(|mut guard| guard.take());
-        if let Some(server) = server {
-            server.shutdown();
+        if let Some(flusher) = &self.flusher {
+            if !flusher.is_closed() {
+                match flusher.ask(|reply| MissingApiFlushCmd::FlushAndSync {
+                    snapshot: final_snapshot.take(),
+                    reply,
+                }) {
+                    Ok(()) | Err(AskError::ActorStopped) => {}
+                    Err(err) => {
+                        eprintln!("uvr-runtime: failed draining missing-API flusher: {err}");
+                    }
+                }
+            }
+            if let Err(err) = flusher.stop_and_wait() {
+                eprintln!("uvr-runtime: failed stopping missing-API flusher: {err}");
+            }
         }
-        self.persist_missing_apis_if_dirty();
+        if let Some(snapshot) = final_snapshot {
+            write_missing_api_snapshot(&snapshot);
+        }
     }
 }
 
@@ -366,7 +271,7 @@ impl TelemetrySink for LiveMonitor {
         if !matches!(kind, DxMetricKind::ShaderCompileDone) && !self.metrics_enabled() {
             return;
         }
-        self.dx.record(kind, count);
+        self.client.dx().record(kind, count);
     }
 
     fn dx_trace_enabled(&self) -> bool {
@@ -381,13 +286,17 @@ impl TelemetrySink for LiveMonitor {
         }
         let message = DxTraceMessage {
             msg_type: "dx_trace",
-            t_ms: self.elapsed_ms(),
+            t_ms: self.client.elapsed_ms(),
             op: event.op,
             handle: event.handle,
             args: [event.arg0, event.arg1, event.arg2],
         };
-        let Ok(line) = serde_json::to_string(&message) else {
-            return;
+        let line = match serde_json::to_string(&message) {
+            Ok(line) => line,
+            Err(err) => {
+                eprintln!("uvr-runtime: failed serializing dx trace message: {err}");
+                return;
+            }
         };
         if self.env_dx_trace {
             eprintln!("{line}");
@@ -395,26 +304,12 @@ impl TelemetrySink for LiveMonitor {
         if !has_subscribers {
             return;
         }
-        let shared_line: Arc<str> = Arc::from(line);
-        if let Ok(mut sinks) = self.trace_sinks.lock() {
-            let mut dropped = 0u64;
-            sinks.retain(|sub| match sub.tx.try_send(Arc::clone(&shared_line)) {
-                Ok(()) => true,
-                Err(TrySendError::Full(unsent)) => {
-                    drop(unsent);
-                    dropped = dropped.saturating_add(1);
-                    true
-                }
-                Err(TrySendError::Disconnected(unsent)) => {
-                    drop(unsent);
-                    false
-                }
-            });
-            if dropped > 0 {
-                self.dx.record_trace_dropped(dropped);
-            }
-            self.dx_trace_subscribers
-                .store(sinks.len(), Ordering::Release);
+        if let Some(actor) = &self.actor
+            && let Err(err) = actor.tell(MonitorCmd::PublishDxTrace {
+                line: Arc::from(line),
+            })
+        {
+            eprintln!("uvr-runtime: failed publishing dx trace: {err}");
         }
     }
 
@@ -422,62 +317,57 @@ impl TelemetrySink for LiveMonitor {
         if !matches!(kind, IoMetricKind::InflightDone) && !self.metrics_enabled() {
             return;
         }
-        self.io.record(kind, ops, bytes);
+        self.client.io().record(kind, ops, bytes);
     }
 
     fn record_io_file(&self, path: &str, bytes: u64) {
         if !self.metrics_enabled() {
             return;
         }
-        let now_ms = self.elapsed_ms();
-        let Ok(mut files) = self.recent_files.lock() else {
-            return;
-        };
-        if let Some(pos) = files.iter().position(|entry| entry.path == path)
-            && let Some(mut existing) = files.remove(pos)
+        if let Some(actor) = &self.actor
+            && let Err(err) = actor.tell(MonitorCmd::RecordIoFile {
+                path: path.to_owned(),
+                bytes,
+                now_ms: self.client.elapsed_ms(),
+            })
         {
-            existing.read_ops = existing.read_ops.saturating_add(1);
-            existing.total_bytes = existing.total_bytes.saturating_add(bytes);
-            existing.last_seen_ms = now_ms;
-            files.push_back(existing);
-            return;
+            eprintln!("uvr-runtime: failed recording io file: {err}");
         }
-        if files.len() >= RECENT_FILES_CAPACITY {
-            drop(files.pop_front());
-        }
-        files.push_back(RecentFileEntry {
-            path: path.to_owned(),
-            read_ops: 1,
-            total_bytes: bytes,
-            last_seen_ms: now_ms,
-        });
     }
 
     fn record_missing_api(&self, event: MissingApiEvent<'_>) {
         if !self.metrics_enabled() {
             return;
         }
-        self.record_missing_api_on_first_seen(event, || {});
+        let Some(actor) = &self.actor else {
+            return;
+        };
+        let key = MissingApiKey::from_event(event);
+        let now_ms = self.client.elapsed_ms();
+        if let Err(err) = actor.tell(MonitorCmd::RecordMissingApi {
+            key,
+            now_ms,
+            reply: None,
+        }) {
+            eprintln!("uvr-runtime: failed recording missing API: {err}");
+        }
     }
 
     fn set_shader_compile_activity(&self, token: u64, activity: Option<ShaderCompileActivity>) {
         if activity.is_some() && !self.metrics_enabled() {
             return;
         }
-        if let Ok(mut active) = self.active_shader_compiles.lock() {
-            if let Some(activity) = activity {
-                let entry = ActiveShaderCompile {
-                    activity,
-                    started_at: Instant::now(),
-                };
-                if let Some((_, existing)) = active.iter_mut().find(|(id, _)| *id == token) {
-                    *existing = entry;
-                } else {
-                    active.push((token, entry));
-                }
-            } else {
-                active.retain(|(id, _)| *id != token);
-            }
+        let entry = activity.map(|activity| ActiveShaderCompile {
+            activity,
+            started_at: Instant::now(),
+        });
+        if let Some(actor) = &self.actor
+            && let Err(err) = actor.tell(MonitorCmd::SetShaderCompileActivity {
+                token,
+                activity: entry,
+            })
+        {
+            eprintln!("uvr-runtime: failed recording shader compile activity: {err}");
         }
     }
 }

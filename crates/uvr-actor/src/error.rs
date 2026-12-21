@@ -103,3 +103,28 @@ impl fmt::Display for PoolClosedError {
 }
 
 impl Error for PoolClosedError {}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum DrainPushError<T> {
+    Full(T),
+    Disconnected(T),
+}
+
+impl<T> DrainPushError<T> {
+    pub fn into_inner(self) -> T {
+        match self {
+            Self::Full(value) | Self::Disconnected(value) => value,
+        }
+    }
+}
+
+impl<T> fmt::Display for DrainPushError<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Full(_) => f.write_str("drain queue is full"),
+            Self::Disconnected(_) => f.write_str("drain queue receiver was dropped"),
+        }
+    }
+}
+
+impl<T: fmt::Debug> Error for DrainPushError<T> {}

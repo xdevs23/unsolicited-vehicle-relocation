@@ -1,0 +1,156 @@
+// SPDX-License-Identifier: MIT
+#![forbid(unsafe_code)]
+
+use std::num::NonZeroUsize;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Instant;
+
+use uvr_actor::{DrainQueue, DrainReceiver, WeakReactorHandle};
+
+use crate::monitor_actor::MonitorCmd;
+use crate::monitor_metrics::{
+    DxCounters, IoCounters, MetricsSnapshot, MissingApiEntryJson, MonitorMetricsInput,
+    RateBaseline, assemble_metrics_snapshot,
+};
+use crate::reactor_wake::EventFdWaker;
+
+const DX_TRACE_CHANNEL_CAPACITY: NonZeroUsize = NonZeroUsize::MIN.saturating_add(255);
+
+pub(crate) struct DxTraceGuard {
+    actor: WeakReactorHandle<MonitorCmd>,
+    id: u64,
+}
+
+impl Drop for DxTraceGuard {
+    fn drop(&mut self) {
+        if let Some(actor) = self.actor.upgrade()
+            && let Err(err) =
+                actor.ask(|reply| MonitorCmd::UnsubscribeDxTrace { id: self.id, reply })
+        {
+            eprintln!("uvr-runtime: failed unsubscribing dx trace: {err}");
+        }
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct MonitorClientHandle {
+    started_at: Instant,
+    dx: Arc<DxCounters>,
+    io: Arc<IoCounters>,
+    next_subscriber_id: Arc<AtomicU64>,
+    actor: Option<WeakReactorHandle<MonitorCmd>>,
+}
+
+impl MonitorClientHandle {
+    #[must_use]
+    pub(crate) fn new(
+        started_at: Instant,
+        dx: Arc<DxCounters>,
+        io: Arc<IoCounters>,
+        actor: Option<WeakReactorHandle<MonitorCmd>>,
+    ) -> Self {
+        Self {
+            started_at,
+            dx,
+            io,
+            next_subscriber_id: Arc::new(AtomicU64::new(1)),
+            actor,
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn elapsed_ms(&self) -> u64 {
+        u64::try_from(self.started_at.elapsed().as_millis()).unwrap_or(u64::MAX)
+    }
+
+    pub(crate) fn dx(&self) -> &DxCounters {
+        &self.dx
+    }
+
+    pub(crate) fn io(&self) -> &IoCounters {
+        &self.io
+    }
+
+    pub(crate) fn add_socket_client(&self) {
+        if let Some(actor) = self.actor.as_ref().and_then(WeakReactorHandle::upgrade)
+            && let Err(err) = actor.ask(|reply| MonitorCmd::AddSocketClient { reply })
+        {
+            eprintln!("uvr-runtime: failed registering monitor socket client: {err}");
+        }
+    }
+
+    pub(crate) fn remove_socket_client(&self) {
+        if let Some(actor) = self.actor.as_ref().and_then(WeakReactorHandle::upgrade)
+            && let Err(err) = actor.ask(|reply| MonitorCmd::RemoveSocketClient { reply })
+        {
+            eprintln!("uvr-runtime: failed unregistering monitor socket client: {err}");
+        }
+    }
+
+    pub(crate) fn subscribe_dx_trace(
+        &self,
+        waker: EventFdWaker,
+    ) -> Option<(DxTraceGuard, DrainReceiver<Arc<str>>)> {
+        let weak = self.actor.as_ref()?;
+        let actor = weak.upgrade()?;
+        let id = self.next_subscriber_id.fetch_add(1, Ordering::Relaxed);
+        let (sender, receiver) = DrainQueue::channel(DX_TRACE_CHANNEL_CAPACITY);
+        if let Err(err) = actor.ask(|reply| MonitorCmd::SubscribeDxTrace {
+            id,
+            sender,
+            waker,
+            reply,
+        }) {
+            eprintln!("uvr-runtime: failed subscribing dx trace: {err}");
+            return None;
+        }
+        Some((
+            DxTraceGuard {
+                actor: weak.clone(),
+                id,
+            },
+            receiver,
+        ))
+    }
+
+    #[must_use]
+    pub(crate) fn missing_apis_snapshot(&self) -> Option<Vec<MissingApiEntryJson>> {
+        let actor = self.actor.as_ref().and_then(WeakReactorHandle::upgrade)?;
+        match actor.ask(|reply| MonitorCmd::MissingApisSnapshot { reply }) {
+            Ok(entries) => Some(entries),
+            Err(err) => {
+                eprintln!("uvr-runtime: failed querying missing APIs snapshot: {err}");
+                None
+            }
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn build_metrics_snapshot(
+        &self,
+        baseline: &mut Option<RateBaseline>,
+    ) -> Option<MetricsSnapshot> {
+        let actor = self.actor.as_ref().and_then(WeakReactorHandle::upgrade)?;
+        let (recent_files, missing_api_unique, missing_api_total) =
+            match actor.ask(|reply| MonitorCmd::SnapshotRecentAndMissing { reply }) {
+                Ok(data) => data,
+                Err(err) => {
+                    eprintln!("uvr-runtime: failed querying metrics snapshot: {err}");
+                    return None;
+                }
+            };
+        Some(assemble_metrics_snapshot(
+            MonitorMetricsInput {
+                t_ms: self.elapsed_ms(),
+                dx: self.dx.snapshot(),
+                io: self.io.snapshot(),
+                dx_trace_dropped: self.dx.trace_dropped(),
+                recent_files,
+                missing_api_unique,
+                missing_api_total,
+            },
+            baseline,
+        ))
+    }
+}

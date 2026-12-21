@@ -5,7 +5,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 
 use crate::sync::{lock_unpoisoned, wait_unpoisoned};
-use crate::{DrainQueue, SpscRing};
+use crate::{DrainPushError, DrainQueue, OnceInit, SpscRing};
 
 use super::non_zero;
 
@@ -138,7 +138,7 @@ fn spsc_ring_concurrent_producer_consumer_fifo_stress() {
 fn drain_queue_single_capacity_and_drop_remaining() {
     let (one_tx, mut one_rx) = DrainQueue::<u32>::channel(non_zero(1));
     assert_eq!(one_tx.push(1), Ok(()));
-    assert_eq!(one_tx.push(2), Err(2));
+    assert_eq!(one_tx.push(2), Err(DrainPushError::Full(2)));
     let mut single_batch = Vec::new();
     assert_eq!(one_rx.drain(|v| single_batch.push(v)), 1);
     assert_eq!(single_batch, vec![1]);
@@ -255,4 +255,36 @@ fn drain_queue_multi_producer_exercises_drain_and_try_drain() {
     collected.sort_unstable();
     let expected: Vec<u64> = (0..(producer_count * items_per_producer)).collect();
     assert_eq!(collected, expected);
+}
+
+#[test]
+fn drain_queue_distinguishes_full_from_disconnected_receiver() {
+    let (tx, rx) = DrainQueue::<u32>::channel(non_zero(1));
+    assert_eq!(tx.push(10), Ok(()));
+    assert_eq!(tx.push(20), Err(DrainPushError::Full(20)));
+    assert_eq!(tx.try_push(21), Err(DrainPushError::Full(21)));
+
+    drop(rx);
+    assert_eq!(tx.push(30), Err(DrainPushError::Disconnected(30)));
+    assert_eq!(tx.try_push(31), Err(DrainPushError::Disconnected(31)));
+
+    let (empty_tx, empty_rx) = DrainQueue::<u32>::channel(non_zero(2));
+    drop(empty_rx);
+    assert_eq!(empty_tx.push(40), Err(DrainPushError::Disconnected(40)));
+    assert_eq!(empty_tx.try_push(41), Err(DrainPushError::Disconnected(41)));
+}
+
+#[test]
+fn once_init_get_or_try_init_retries_after_failure() {
+    let cell: OnceInit<u32> = OnceInit::new();
+    let first: Result<&u32, &'static str> = cell.get_or_try_init(|| Err("transient"));
+    assert_eq!(first, Err("transient"));
+    assert_eq!(cell.get(), None);
+
+    let second: Result<&u32, &'static str> = cell.get_or_try_init(|| Ok(42));
+    assert_eq!(second, Ok(&42));
+    assert_eq!(cell.get(), Some(&42));
+
+    let third: Result<&u32, &'static str> = cell.get_or_try_init(|| Err("should not run"));
+    assert_eq!(third, Ok(&42));
 }

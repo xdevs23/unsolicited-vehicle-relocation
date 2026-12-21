@@ -13,8 +13,10 @@ layer = "runtime"
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
+rustix.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+uvr-actor.workspace = true
 uvr-bridge-abi.workspace = true
 uvr-gfx-core.workspace = true
 uvr-gfx-registry.workspace = true
