@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use crate::error::InputError;
+use crate::evdev_ff::{FfRumbleState, RumbleState};
 use crate::evdev_ioctl::{query_abs_info, query_device_id, query_key_state};
 use crate::evdev_map::{
     ABS_X, ABS_Y, BTN_SOUTH, BTN_TOUCH, FaceButtonLayout, GamepadAxisBounds, INPUT_EVENT_BYTES,
@@ -98,7 +99,37 @@ struct EvdevSlotState {
     layout: FaceButtonLayout,
     bounds: GamepadAxisBounds,
     cached: InputState,
+    ff: FfRumbleState,
     reported_open_failures: HashSet<PathBuf>,
+}
+
+impl Drop for EvdevSlotState {
+    fn drop(&mut self) {
+        if let Some(file) = self.device.as_ref() {
+            self.ff.remove(file.as_raw_fd());
+        }
+    }
+}
+
+fn is_device_gone_error(err: &io::Error) -> bool {
+    matches!(err.raw_os_error(), Some(5 | 6 | 19))
+}
+
+fn open_evdev_device(path: &Path) -> io::Result<(File, bool)> {
+    match OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(O_NONBLOCK_LINUX)
+        .open(path)
+    {
+        Ok(file) => Ok((file, true)),
+        Err(err) if err.kind() == io::ErrorKind::PermissionDenied => OpenOptions::new()
+            .read(true)
+            .custom_flags(O_NONBLOCK_LINUX)
+            .open(path)
+            .map(|file| (file, false)),
+        Err(err) => Err(err),
+    }
 }
 
 pub(crate) struct EvdevInputBackend {
@@ -126,6 +157,7 @@ impl EvdevInputBackend {
                 layout: FaceButtonLayout::Standard,
                 bounds: GamepadAxisBounds::default(),
                 cached: InputState::default(),
+                ff: FfRumbleState::default(),
                 reported_open_failures: HashSet::new(),
             }),
         }
@@ -139,12 +171,8 @@ impl EvdevInputBackend {
         slot.reported_open_failures
             .retain(|failed| paths.iter().any(|candidate| candidate == failed));
         for path in paths {
-            match OpenOptions::new()
-                .read(true)
-                .custom_flags(O_NONBLOCK_LINUX)
-                .open(&path)
-            {
-                Ok(file) => {
+            match open_evdev_device(&path) {
+                Ok((file, writable)) => {
                     slot.reported_open_failures.retain(|failed| failed != &path);
                     slot.layout = query_device_id(file.as_raw_fd())
                         .map_or(FaceButtonLayout::Standard, |id| {
@@ -152,6 +180,7 @@ impl EvdevInputBackend {
                         });
                     slot.bounds = GamepadAxisBounds::default();
                     slot.cached = InputState::default();
+                    slot.ff.on_open(file.as_raw_fd(), writable);
                     sync_device_state(
                         file.as_raw_fd(),
                         slot.layout,
@@ -168,6 +197,43 @@ impl EvdevInputBackend {
                 }
             }
         }
+    }
+
+    pub(crate) fn supports_rumble(&self) -> Result<bool, InputError> {
+        let Ok(mut slot) = self.slot0.lock() else {
+            return Err(InputError::StatePoisoned);
+        };
+        self.ensure_open(&mut slot);
+        Ok(slot.ff.supports_rumble())
+    }
+
+    pub(crate) fn set_rumble(&self, state: RumbleState) -> Result<(), InputError> {
+        let Ok(mut slot) = self.slot0.lock() else {
+            return Err(InputError::StatePoisoned);
+        };
+        self.ensure_open(&mut slot);
+        let EvdevSlotState { device, ff, .. } = &mut *slot;
+        if let Err(err) = ff.apply(device.as_mut(), state) {
+            if is_device_gone_error(&err) {
+                if let Some(fd) = device.as_ref().map(AsRawFd::as_raw_fd) {
+                    ff.remove(fd);
+                }
+                *device = None;
+                slot.layout = FaceButtonLayout::Standard;
+                slot.bounds = GamepadAxisBounds::default();
+                slot.cached = InputState::default();
+            } else {
+                eprintln!("uvr-hle-input: rumble update failed: {err}");
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn last_rumble(&self) -> Result<RumbleState, InputError> {
+        let Ok(slot) = self.slot0.lock() else {
+            return Err(InputError::StatePoisoned);
+        };
+        Ok(slot.ff.last_state())
     }
 
     pub(crate) fn poll_state(&self, slot_index: u8) -> Result<Option<InputState>, InputError> {
@@ -216,6 +282,9 @@ impl EvdevInputBackend {
             }
         }
         if disconnect {
+            if let Some(fd) = slot.device.as_ref().map(AsRawFd::as_raw_fd) {
+                slot.ff.remove(fd);
+            }
             slot.device = None;
             slot.layout = FaceButtonLayout::Standard;
             slot.bounds = GamepadAxisBounds::default();

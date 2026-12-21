@@ -3,7 +3,11 @@
 pub(crate) const GAMEINPUT_DLL_NAME: &str = "gameinput.dll";
 pub(crate) const GAMEINPUT_CREATE_ORDINAL: u16 = 1;
 
+pub(crate) const GAME_INPUT_KIND_KEYBOARD: u32 = 0x0000_0010;
 pub(crate) const GAME_INPUT_KIND_GAMEPAD: u32 = 0x0004_0000;
+
+pub(crate) const GAME_INPUT_RUMBLE_LOW_FREQUENCY: u32 = 0x0000_0001;
+pub(crate) const GAME_INPUT_RUMBLE_HIGH_FREQUENCY: u32 = 0x0000_0002;
 
 pub(crate) const GAME_INPUT_GAMEPAD_MENU: u32 = 0x0000_0001;
 pub(crate) const GAME_INPUT_GAMEPAD_VIEW: u32 = 0x0000_0002;
@@ -68,3 +72,32 @@ pub(crate) struct GameInputGamepadState {
     pub(crate) right_thumbstick_x: f32,
     pub(crate) right_thumbstick_y: f32,
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[repr(C)]
+pub(crate) struct GameInputKeyState {
+    pub(crate) scan_code: u32,
+    pub(crate) code_point: u32,
+    pub(crate) virtual_key: u8,
+    pub(crate) is_dead_key: u8,
+    pub(crate) pad: u16,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+#[repr(C)]
+pub(crate) struct GameInputRumbleParams {
+    pub(crate) low_frequency: f32,
+    pub(crate) high_frequency: f32,
+    pub(crate) left_trigger: f32,
+    pub(crate) right_trigger: f32,
+}
+
+const _: () = {
+    assert!(core::mem::size_of::<GameInputKeyState>() == 12);
+    assert!(core::mem::offset_of!(GameInputKeyState, scan_code) == 0);
+    assert!(core::mem::offset_of!(GameInputKeyState, code_point) == 4);
+    assert!(core::mem::offset_of!(GameInputKeyState, virtual_key) == 8);
+    assert!(core::mem::offset_of!(GameInputKeyState, is_dead_key) == 9);
+    assert!(core::mem::offset_of!(GameInputKeyState, pad) == 10);
+    assert!(core::mem::size_of::<GameInputRumbleParams>() == 16);
+};

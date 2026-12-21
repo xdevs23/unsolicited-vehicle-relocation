@@ -286,7 +286,11 @@ fn gameinput_device_exposes_info_status_battery_and_query_interface() {
     );
     assert_eq!(battery, GameInputBatteryState::default());
 
-    for slot in 6u16..=18u16 {
+    let rumble_res = module.invoke_com(dev_id, dev_handle, 10, &[0]);
+    assert_eq!(rumble_res.status, ApiStatus::Ok);
+    assert_eq!(rumble_res.return_value, 0);
+
+    for slot in (6u16..=9u16).chain(11u16..=18u16) {
         let res = module.invoke_com(dev_id, dev_handle, slot, &[]);
         assert_eq!(res.status, ApiStatus::Ok);
         assert_eq!(res.return_value, 0);

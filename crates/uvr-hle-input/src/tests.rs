@@ -21,7 +21,7 @@ use crate::evdev_map::{
     GamepadAxisBounds, InputState, apply_evdev_event, apply_key_bitmask, apply_raw_evdev_bytes,
     gamepad_state_from_input, normalize_stick, normalize_trigger,
 };
-use crate::reading::ReadingSnapshot;
+use crate::reading::{ReadingPayload, ReadingSnapshot};
 
 fn ptr_u64<T>(ptr: *const T) -> u64 {
     match u64::try_from(ptr.addr()) {
@@ -79,11 +79,11 @@ fn gameinput_create_filters_input_kind_and_reads_snapshot_state() {
     assert_eq!(non_gamepad_out, 0);
 
     let snapshot = ReadingSnapshot {
-        kind: GAME_INPUT_KIND_GAMEPAD,
+        order: 1,
         sequence: 7,
         timestamp_us: 1234,
         device_handle: module.inner.device_handle,
-        gamepad: GameInputGamepadState {
+        payload: ReadingPayload::Gamepad(GameInputGamepadState {
             buttons: GAME_INPUT_GAMEPAD_A,
             left_trigger: 0.5,
             right_trigger: 1.0,
@@ -91,9 +91,9 @@ fn gameinput_create_filters_input_kind_and_reads_snapshot_state() {
             left_thumbstick_y: 0.75,
             right_thumbstick_x: 0.25,
             right_thumbstick_y: -1.0,
-        },
+        }),
     };
-    let r_handle = match module.inner.insert_reading(snapshot) {
+    let r_handle = match module.inner.insert_reading(&snapshot) {
         Ok(id) => id,
         Err(err) => panic!("failed to insert reading snapshot: {err}"),
     };
@@ -156,7 +156,7 @@ fn gameinput_callbacks_validate_callback_pointer_and_track_stopped_state() {
             ptr_u64(&raw mut next_out),
         ],
     );
-    assert_eq!(next_res.return_value, GAMEINPUT_E_READING_NOT_FOUND);
+    assert_eq!(next_res.return_value, HRESULT_E_INVALIDARG);
     assert_eq!(next_out, 0);
 
     let mut cb_token: u64 = 0;

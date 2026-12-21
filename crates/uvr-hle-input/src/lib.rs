@@ -8,10 +8,13 @@ mod device;
 mod error;
 #[forbid(unsafe_code)]
 mod evdev;
+mod evdev_ff;
 mod evdev_ioctl;
 mod evdev_map;
+mod history;
 mod keyboard;
 mod reading;
+mod reading_query;
 #[forbid(unsafe_code)]
 mod state;
 #[cfg(test)]
@@ -20,6 +23,10 @@ mod tests;
 mod tests_device;
 #[cfg(test)]
 mod tests_keyboard;
+#[cfg(test)]
+mod tests_reading_history;
+#[cfg(test)]
+mod tests_rumble;
 
 use std::sync::Arc;
 

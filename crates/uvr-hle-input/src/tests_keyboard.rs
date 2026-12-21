@@ -115,25 +115,25 @@ fn keyboard_maps_all_gamepad_controls_handles_dual_keys_and_clears_on_focus_lost
         (50, GAME_INPUT_GAMEPAD_MENU),
         (25, GAME_INPUT_GAMEPAD_MENU),
     ] {
-        kbd.on_key(code, true);
+        assert!(kbd.on_key(code, true));
         assert_eq!(kbd.snapshot().buttons, expected_bit, "key {code}");
-        kbd.on_key(code, false);
+        assert!(kbd.on_key(code, false));
         assert_eq!(kbd.snapshot().buttons, 0, "release key {code}");
     }
 
-    kbd.on_key(28, true);
-    kbd.on_key(57, true);
-    kbd.on_key(28, false);
+    assert!(kbd.on_key(28, true));
+    assert!(kbd.on_key(57, true));
+    assert!(kbd.on_key(28, false));
     assert_eq!(kbd.snapshot().buttons, GAME_INPUT_GAMEPAD_A);
-    kbd.on_key(57, false);
+    assert!(kbd.on_key(57, false));
     assert_eq!(kbd.snapshot().buttons, 0);
 
-    kbd.on_key(17, true);
-    kbd.on_key(32, true);
-    kbd.on_key(23, true);
-    kbd.on_key(36, true);
-    kbd.on_key(42, true);
-    kbd.on_key(29, true);
+    assert!(kbd.on_key(17, true));
+    assert!(kbd.on_key(32, true));
+    assert!(kbd.on_key(23, true));
+    assert!(kbd.on_key(36, true));
+    assert!(kbd.on_key(42, true));
+    assert!(kbd.on_key(29, true));
     let snap = kbd.snapshot();
     assert_eq!(snap.left_stick_y, i16::MAX);
     assert_eq!(snap.left_stick_x, i16::MAX);
@@ -142,18 +142,18 @@ fn keyboard_maps_all_gamepad_controls_handles_dual_keys_and_clears_on_focus_lost
     assert_eq!(snap.left_trigger, u16::MAX);
     assert_eq!(snap.right_trigger, u16::MAX);
 
-    kbd.on_key(31, true);
-    kbd.on_key(30, true);
-    kbd.on_key(37, true);
-    kbd.on_key(38, true);
+    assert!(kbd.on_key(31, true));
+    assert!(kbd.on_key(30, true));
+    assert!(kbd.on_key(37, true));
+    assert!(kbd.on_key(38, true));
     let canceled = kbd.snapshot();
     assert_eq!(canceled.left_stick_y, 0);
     assert_eq!(canceled.left_stick_x, 0);
     assert_eq!(canceled.right_stick_y, 0);
     assert_eq!(canceled.right_stick_x, 0);
 
-    kbd.on_key(999, true);
-    kbd.on_focus_lost();
+    assert!(!kbd.on_key(999, true));
+    assert!(kbd.on_focus_lost());
     assert_eq!(kbd.snapshot(), InputState::default());
 }
 

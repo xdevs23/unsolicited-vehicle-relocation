@@ -3,18 +3,24 @@
 use std::mem::{offset_of, size_of};
 
 use uvr_bridge_abi::ComInterfaceId;
-use uvr_guest_mem::{arg_u32_at, read_unaligned, validate_ptr_alignment, write_aligned};
+use uvr_guest_mem::{
+    arg_u32_at, read_aligned, read_unaligned, validate_ptr_alignment, write_aligned,
+};
 use uvr_runtime_core::{
     ApiStatus, ComCallOutcome, ComCallbackRequest, ComInvokeOutcome, CreatedComObject,
 };
 
-use crate::abi::GAME_INPUT_KIND_GAMEPAD;
+use crate::abi::{
+    GAME_INPUT_KIND_GAMEPAD, GAME_INPUT_KIND_KEYBOARD, GAME_INPUT_RUMBLE_HIGH_FREQUENCY,
+    GAME_INPUT_RUMBLE_LOW_FREQUENCY, GameInputRumbleParams,
+};
 use crate::com::{
     GameInputModule, InputInterface, com_error, com_hresult, com_not_impl, report_error,
 };
 use crate::error::{
     GAMEINPUT_E_DEVICE_DISCONNECTED, HRESULT_E_INVALIDARG, HRESULT_S_OK, InputError,
 };
+use crate::evdev_ff::RumbleState;
 
 pub(crate) const GAME_INPUT_DEVICE_CONNECTED: u64 = 1;
 pub(crate) const GAME_INPUT_FAMILY_CONSOLE: u32 = 1;
@@ -22,6 +28,10 @@ pub(crate) const APP_LOCAL_DEVICE_ID_BYTES: usize = 32;
 pub(crate) const PRIMARY_GAMEPAD_DEVICE_ID: [u8; APP_LOCAL_DEVICE_ID_BYTES] = [
     0x55, 0x56, 0x52, 0x01, 0x47, 0x41, 0x4D, 0x45, 0x50, 0x41, 0x44, 0x00, 0x00, 0x00, 0x00, 0x01,
     0x04, 0x5E, 0x02, 0xEA, 0x00, 0x01, 0x00, 0x00, 0x55, 0x56, 0x52, 0x49, 0x4E, 0x50, 0x55, 0x54,
+];
+pub(crate) const PRIMARY_KEYBOARD_DEVICE_ID: [u8; APP_LOCAL_DEVICE_ID_BYTES] = [
+    0x55, 0x56, 0x52, 0x01, 0x4B, 0x45, 0x59, 0x42, 0x4F, 0x41, 0x52, 0x44, 0x00, 0x00, 0x00, 0x02,
+    0x00, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x55, 0x56, 0x52, 0x49, 0x4E, 0x50, 0x55, 0x54,
 ];
 
 const GAME_INPUT_DEVICE_INFO_SIZE: u32 = 0x140;
@@ -51,6 +61,16 @@ pub(crate) struct GameInputDeviceInfo {
 impl GameInputDeviceInfo {
     #[must_use]
     pub(crate) const fn primary_gamepad() -> Self {
+        Self::primary_gamepad_with_rumble(false)
+    }
+
+    #[must_use]
+    pub(crate) const fn primary_gamepad_with_rumble(supports_rumble: bool) -> Self {
+        let supported_rumble_motors = if supports_rumble {
+            GAME_INPUT_RUMBLE_LOW_FREQUENCY | GAME_INPUT_RUMBLE_HIGH_FREQUENCY
+        } else {
+            0
+        };
         Self {
             info_size: GAME_INPUT_DEVICE_INFO_SIZE,
             vendor_id: 0x045E,
@@ -67,6 +87,29 @@ impl GameInputDeviceInfo {
             device_family: GAME_INPUT_FAMILY_CONSOLE,
             capabilities: 0,
             supported_input: GAME_INPUT_KIND_GAMEPAD,
+            supported_rumble_motors,
+            trailing: [0; 26],
+        }
+    }
+
+    #[must_use]
+    pub(crate) const fn primary_keyboard() -> Self {
+        Self {
+            info_size: GAME_INPUT_DEVICE_INFO_SIZE,
+            vendor_id: 0,
+            product_id: 1,
+            revision_number: 1,
+            interface_number: 0,
+            collection_number: 0,
+            usage_page: 0x0001,
+            usage_id: 0x0006,
+            hardware_version: [1, 0, 0, 0],
+            firmware_version: [1, 0, 0, 0],
+            device_id: PRIMARY_KEYBOARD_DEVICE_ID,
+            device_root_id: PRIMARY_KEYBOARD_DEVICE_ID,
+            device_family: GAME_INPUT_FAMILY_CONSOLE,
+            capabilities: 0,
+            supported_input: GAME_INPUT_KIND_KEYBOARD,
             supported_rumble_motors: 0,
             trailing: [0; 26],
         }
@@ -110,16 +153,30 @@ impl GameInputModule {
         if slot == 0 {
             return self.query_interface(InputInterface::Device, handle, args);
         }
-        if handle != self.inner.device_handle {
+        let is_gamepad = handle == self.inner.device_handle;
+        let is_keyboard = handle == self.inner.keyboard_device_handle;
+        if !is_gamepad && !is_keyboard {
             return com_error(InputError::InvalidHandle);
         }
         match slot {
-            3 => com_hresult(self.inner.device_info_addr()),
-            4 => match self.inner.is_gamepad_connected() {
-                Ok(true) => com_hresult(GAME_INPUT_DEVICE_CONNECTED),
-                Ok(false) => com_hresult(0),
-                Err(err) => com_error(err),
-            },
+            3 => {
+                if is_keyboard {
+                    com_hresult(self.inner.keyboard_device_info_addr())
+                } else {
+                    com_hresult(self.inner.device_info_addr())
+                }
+            }
+            4 => {
+                if is_keyboard {
+                    com_hresult(GAME_INPUT_DEVICE_CONNECTED)
+                } else {
+                    match self.inner.is_gamepad_connected() {
+                        Ok(true) => com_hresult(GAME_INPUT_DEVICE_CONNECTED),
+                        Ok(false) => com_hresult(0),
+                        Err(err) => com_error(err),
+                    }
+                }
+            }
             5 => {
                 if let Some(&out_ptr) = args.first()
                     && out_ptr != 0
@@ -135,8 +192,37 @@ impl GameInputModule {
                 }
                 com_hresult(0)
             }
-            6..=18 => com_hresult(0),
+            10 => {
+                if is_gamepad {
+                    self.set_rumble_state(args)
+                } else {
+                    com_hresult(0)
+                }
+            }
+            6..=9 | 11..=18 => com_hresult(0),
             _ => com_not_impl(),
+        }
+    }
+
+    fn set_rumble_state(&self, args: &[u64]) -> ComCallOutcome {
+        let Some(&params_ptr) = args.first() else {
+            return com_hresult(HRESULT_E_INVALIDARG);
+        };
+        let state = if params_ptr == 0 {
+            RumbleState::ZERO
+        } else {
+            // SAFETY: Unavoidable across the COM FFI boundary because the guest
+            // `const GameInputRumbleParams*` arrives as a raw integer address. `read_aligned`
+            // verifies non-null, alignment, and non-overflowing bounds; the caller guarantees
+            // readable `GameInputRumbleParams` storage for this call.
+            match unsafe { read_aligned::<GameInputRumbleParams>(params_ptr) } {
+                Ok(params) => RumbleState::from_params(params),
+                Err(err) => return com_error(err.into()),
+            }
+        };
+        match self.inner.set_rumble(state) {
+            Ok(()) => com_hresult(0),
+            Err(err) => com_error(err),
         }
     }
 
@@ -210,6 +296,18 @@ impl GameInputModule {
                     return com_error(err.into());
                 }
             };
+        if requested_id == self.inner.keyboard_device_info.device_id {
+            return ComCallOutcome {
+                status: ApiStatus::Ok,
+                return_value: HRESULT_S_OK,
+                created_object: Some(CreatedComObject {
+                    iface_id: ComInterfaceId::GameInputDevice.as_u32(),
+                    handle: self.inner.keyboard_device_handle,
+                    out_arg_index: 1,
+                    flags: 0,
+                }),
+            };
+        }
         if requested_id == self.inner.device_info.device_id {
             match self.inner.is_gamepad_connected() {
                 Ok(true) => {

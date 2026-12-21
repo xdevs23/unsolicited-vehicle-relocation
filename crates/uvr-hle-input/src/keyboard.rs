@@ -7,138 +7,266 @@ use crate::abi::{
     GAME_INPUT_GAMEPAD_A, GAME_INPUT_GAMEPAD_B, GAME_INPUT_GAMEPAD_DPAD_DOWN,
     GAME_INPUT_GAMEPAD_DPAD_LEFT, GAME_INPUT_GAMEPAD_DPAD_RIGHT, GAME_INPUT_GAMEPAD_DPAD_UP,
     GAME_INPUT_GAMEPAD_LEFT_SHOULDER, GAME_INPUT_GAMEPAD_MENU, GAME_INPUT_GAMEPAD_RIGHT_SHOULDER,
-    GAME_INPUT_GAMEPAD_VIEW, GAME_INPUT_GAMEPAD_X, GAME_INPUT_GAMEPAD_Y,
+    GAME_INPUT_GAMEPAD_VIEW, GAME_INPUT_GAMEPAD_X, GAME_INPUT_GAMEPAD_Y, GameInputKeyState,
 };
 use crate::evdev::InputState;
 
-const KEY_ESC: u32 = 1;
-const KEY_BACKSPACE: u32 = 14;
-const KEY_TAB: u32 = 15;
-const KEY_Q: u32 = 16;
-const KEY_W: u32 = 17;
-const KEY_E: u32 = 18;
-const KEY_R: u32 = 19;
-const KEY_Y: u32 = 21;
-const KEY_I: u32 = 23;
-const KEY_P: u32 = 25;
-const KEY_ENTER: u32 = 28;
-const KEY_LEFTCTRL: u32 = 29;
-const KEY_A: u32 = 30;
-const KEY_S: u32 = 31;
-const KEY_D: u32 = 32;
-const KEY_F: u32 = 33;
-const KEY_J: u32 = 36;
-const KEY_K: u32 = 37;
-const KEY_L: u32 = 38;
-const KEY_LEFTSHIFT: u32 = 42;
-const KEY_X: u32 = 45;
-const KEY_M: u32 = 50;
-const KEY_SPACE: u32 = 57;
-const KEY_UP: u32 = 103;
-const KEY_LEFT: u32 = 105;
-const KEY_RIGHT: u32 = 106;
-const KEY_DOWN: u32 = 108;
-
 const EVDEV_STICK_DEADZONE: u16 = 2048;
+
+struct KeyMapping {
+    evdev_code: u32,
+    virtual_key: u8,
+    code_point: u32,
+}
 
 #[derive(Clone, Copy)]
 enum MappedKey {
-    Enter,
-    Space,
-    Esc,
-    Backspace,
-    X,
-    R,
-    Y,
-    F,
-    Up,
-    Down,
-    Left,
-    Right,
-    W,
-    S,
-    A,
-    D,
-    I,
-    K,
-    J,
-    L,
-    Q,
-    E,
-    LeftShift,
-    LeftCtrl,
-    Tab,
-    M,
-    P,
+    Enter = 0,
+    Space = 1,
+    Esc = 2,
+    Backspace = 3,
+    X = 4,
+    R = 5,
+    Y = 6,
+    F = 7,
+    Up = 8,
+    Down = 9,
+    Left = 10,
+    Right = 11,
+    W = 12,
+    S = 13,
+    A = 14,
+    D = 15,
+    I = 16,
+    K = 17,
+    J = 18,
+    L = 19,
+    Q = 20,
+    E = 21,
+    LeftShift = 22,
+    LeftCtrl = 23,
+    Tab = 24,
+    M = 25,
+    P = 26,
 }
 
-impl MappedKey {
-    const COUNT: usize = 27;
+const KEY_MAPPINGS: [KeyMapping; 27] = [
+    KeyMapping {
+        evdev_code: 28,
+        virtual_key: 0x0D,
+        code_point: '\r' as u32,
+    },
+    KeyMapping {
+        evdev_code: 57,
+        virtual_key: 0x20,
+        code_point: ' ' as u32,
+    },
+    KeyMapping {
+        evdev_code: 1,
+        virtual_key: 0x1B,
+        code_point: 0,
+    },
+    KeyMapping {
+        evdev_code: 14,
+        virtual_key: 0x08,
+        code_point: 0x08,
+    },
+    KeyMapping {
+        evdev_code: 45,
+        virtual_key: b'X',
+        code_point: 'x' as u32,
+    },
+    KeyMapping {
+        evdev_code: 19,
+        virtual_key: b'R',
+        code_point: 'r' as u32,
+    },
+    KeyMapping {
+        evdev_code: 21,
+        virtual_key: b'Y',
+        code_point: 'y' as u32,
+    },
+    KeyMapping {
+        evdev_code: 33,
+        virtual_key: b'F',
+        code_point: 'f' as u32,
+    },
+    KeyMapping {
+        evdev_code: 103,
+        virtual_key: 0x26,
+        code_point: 0,
+    },
+    KeyMapping {
+        evdev_code: 108,
+        virtual_key: 0x28,
+        code_point: 0,
+    },
+    KeyMapping {
+        evdev_code: 105,
+        virtual_key: 0x25,
+        code_point: 0,
+    },
+    KeyMapping {
+        evdev_code: 106,
+        virtual_key: 0x27,
+        code_point: 0,
+    },
+    KeyMapping {
+        evdev_code: 17,
+        virtual_key: b'W',
+        code_point: 'w' as u32,
+    },
+    KeyMapping {
+        evdev_code: 31,
+        virtual_key: b'S',
+        code_point: 's' as u32,
+    },
+    KeyMapping {
+        evdev_code: 30,
+        virtual_key: b'A',
+        code_point: 'a' as u32,
+    },
+    KeyMapping {
+        evdev_code: 32,
+        virtual_key: b'D',
+        code_point: 'd' as u32,
+    },
+    KeyMapping {
+        evdev_code: 23,
+        virtual_key: b'I',
+        code_point: 'i' as u32,
+    },
+    KeyMapping {
+        evdev_code: 37,
+        virtual_key: b'K',
+        code_point: 'k' as u32,
+    },
+    KeyMapping {
+        evdev_code: 36,
+        virtual_key: b'J',
+        code_point: 'j' as u32,
+    },
+    KeyMapping {
+        evdev_code: 38,
+        virtual_key: b'L',
+        code_point: 'l' as u32,
+    },
+    KeyMapping {
+        evdev_code: 16,
+        virtual_key: b'Q',
+        code_point: 'q' as u32,
+    },
+    KeyMapping {
+        evdev_code: 18,
+        virtual_key: b'E',
+        code_point: 'e' as u32,
+    },
+    KeyMapping {
+        evdev_code: 42,
+        virtual_key: 0xA0,
+        code_point: 0,
+    },
+    KeyMapping {
+        evdev_code: 29,
+        virtual_key: 0xA2,
+        code_point: 0,
+    },
+    KeyMapping {
+        evdev_code: 15,
+        virtual_key: 0x09,
+        code_point: '\t' as u32,
+    },
+    KeyMapping {
+        evdev_code: 50,
+        virtual_key: b'M',
+        code_point: 'm' as u32,
+    },
+    KeyMapping {
+        evdev_code: 25,
+        virtual_key: b'P',
+        code_point: 'p' as u32,
+    },
+];
 
-    const fn index(self) -> usize {
-        self as usize
+const _: () = assert!(KEY_MAPPINGS.len() <= u32::BITS as usize);
+
+const fn find_key_index(evdev_code: u32) -> Option<usize> {
+    let mut idx = 0usize;
+    while idx < KEY_MAPPINGS.len() {
+        if KEY_MAPPINGS[idx].evdev_code == evdev_code {
+            return Some(idx);
+        }
+        idx += 1;
+    }
+    None
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct KeyStateSnapshot {
+    mask: u32,
+}
+
+impl KeyStateSnapshot {
+    #[must_use]
+    pub(crate) const fn len(self) -> u32 {
+        self.mask.count_ones()
     }
 
-    const fn from_evdev_code(code: u32) -> Option<Self> {
-        match code {
-            KEY_ENTER => Some(Self::Enter),
-            KEY_SPACE => Some(Self::Space),
-            KEY_ESC => Some(Self::Esc),
-            KEY_BACKSPACE => Some(Self::Backspace),
-            KEY_X => Some(Self::X),
-            KEY_R => Some(Self::R),
-            KEY_Y => Some(Self::Y),
-            KEY_F => Some(Self::F),
-            KEY_UP => Some(Self::Up),
-            KEY_DOWN => Some(Self::Down),
-            KEY_LEFT => Some(Self::Left),
-            KEY_RIGHT => Some(Self::Right),
-            KEY_W => Some(Self::W),
-            KEY_S => Some(Self::S),
-            KEY_A => Some(Self::A),
-            KEY_D => Some(Self::D),
-            KEY_I => Some(Self::I),
-            KEY_K => Some(Self::K),
-            KEY_J => Some(Self::J),
-            KEY_L => Some(Self::L),
-            KEY_Q => Some(Self::Q),
-            KEY_E => Some(Self::E),
-            KEY_LEFTSHIFT => Some(Self::LeftShift),
-            KEY_LEFTCTRL => Some(Self::LeftCtrl),
-            KEY_TAB => Some(Self::Tab),
-            KEY_M => Some(Self::M),
-            KEY_P => Some(Self::P),
-            _ => None,
-        }
+    pub(crate) fn active_key_states(self) -> impl Iterator<Item = GameInputKeyState> {
+        KEY_MAPPINGS
+            .iter()
+            .enumerate()
+            .filter(move |(idx, _)| (self.mask & (1u32 << idx)) != 0)
+            .map(|(_, mapping)| GameInputKeyState {
+                scan_code: mapping.evdev_code,
+                code_point: mapping.code_point,
+                virtual_key: mapping.virtual_key,
+                is_dead_key: 0,
+                pad: 0,
+            })
     }
 }
 
 pub(crate) struct KeyboardGamepadState {
-    pressed: [AtomicBool; MappedKey::COUNT],
+    pressed: [AtomicBool; KEY_MAPPINGS.len()],
 }
 
 impl KeyboardGamepadState {
     #[must_use]
     pub(crate) const fn new() -> Self {
         Self {
-            pressed: [const { AtomicBool::new(false) }; MappedKey::COUNT],
+            pressed: [const { AtomicBool::new(false) }; KEY_MAPPINGS.len()],
         }
     }
 
-    pub(crate) fn on_key(&self, evdev_code: u32, pressed: bool) {
-        if let Some(key) = MappedKey::from_evdev_code(evdev_code) {
-            self.pressed[key.index()].store(pressed, Ordering::Release);
+    pub(crate) fn on_key(&self, evdev_code: u32, pressed: bool) -> bool {
+        if let Some(idx) = find_key_index(evdev_code) {
+            return self.pressed[idx].swap(pressed, Ordering::AcqRel) != pressed;
         }
+        false
     }
 
-    pub(crate) fn on_focus_lost(&self) {
+    pub(crate) fn on_focus_lost(&self) -> bool {
+        let mut changed = false;
         for flag in &self.pressed {
-            flag.store(false, Ordering::Release);
+            changed |= flag.swap(false, Ordering::AcqRel);
         }
+        changed
     }
 
     fn is_pressed(&self, key: MappedKey) -> bool {
-        self.pressed[key.index()].load(Ordering::Acquire)
+        self.pressed[key as usize].load(Ordering::Acquire)
+    }
+
+    #[must_use]
+    pub(crate) fn active_keys(&self) -> KeyStateSnapshot {
+        let mut mask = 0u32;
+        for (idx, flag) in self.pressed.iter().enumerate() {
+            if flag.load(Ordering::Acquire) {
+                mask |= 1u32 << idx;
+            }
+        }
+        KeyStateSnapshot { mask }
     }
 
     #[must_use]

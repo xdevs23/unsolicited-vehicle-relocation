@@ -3,22 +3,22 @@
 use std::sync::Arc;
 
 use uvr_bridge_abi::ComInterfaceId;
-use uvr_guest_mem::{arg_u32_at, read_aligned, validate_ptr_alignment, write_aligned};
+use uvr_guest_mem::{read_aligned, validate_ptr_alignment, write_aligned};
 use uvr_runtime_core::{
     ApiModule, ApiStatus, CallOutcome, ComCallOutcome, ComDispatcher, ComInvokeContext,
     ComInvokeOutcome, CreatedComObject, SymbolKey,
 };
 
 use crate::abi::{
-    GAME_INPUT_KIND_GAMEPAD, GAMEINPUT_CREATE_ORDINAL, GAMEINPUT_DLL_NAME, Guid, IID_IGAME_INPUT,
-    IID_IGAME_INPUT_DEVICE, IID_IGAME_INPUT_READING, IID_IUNKNOWN,
+    GAMEINPUT_CREATE_ORDINAL, GAMEINPUT_DLL_NAME, Guid, IID_IGAME_INPUT, IID_IGAME_INPUT_DEVICE,
+    IID_IGAME_INPUT_READING, IID_IUNKNOWN,
 };
 use crate::error::{
-    GAMEINPUT_E_READING_NOT_FOUND, HRESULT_E_INVALIDARG, HRESULT_E_NOINTERFACE, HRESULT_E_NOTIMPL,
-    HRESULT_S_OK, InputError,
+    HRESULT_E_INVALIDARG, HRESULT_E_NOINTERFACE, HRESULT_E_NOTIMPL, HRESULT_S_OK, InputError,
 };
-use crate::evdev::{EvdevInputBackend, gamepad_state_from_input};
-use crate::reading::ReadingSnapshot;
+use crate::evdev::EvdevInputBackend;
+use crate::evdev_ff::RumbleState;
+use crate::reading_query::ReadingStep;
 pub(crate) use crate::state::CallbackState;
 use crate::state::GameInputInner;
 
@@ -78,7 +78,7 @@ impl GameInputModule {
             return com_error(err.into());
         }
         let valid_handle = match iface {
-            InputInterface::Device => handle == self.inner.device_handle,
+            InputInterface::Device => self.inner.is_known_device_handle(handle),
             InputInterface::Root | InputInterface::Reading => match self.inner.lock_tables() {
                 Ok(tables) => match iface {
                     InputInterface::Root => tables.instances.contains(&handle),
@@ -127,64 +127,6 @@ impl GameInputModule {
             return com_error(err);
         }
         com_hresult(HRESULT_E_NOINTERFACE)
-    }
-
-    fn get_current_reading(&self, handle: u64, args: &[u64]) -> ComCallOutcome {
-        let (Some(input_kind), Some(&out_reading_ptr)) = (arg_u32_at(args, 0), args.get(2)) else {
-            return com_hresult(HRESULT_E_INVALIDARG);
-        };
-        if let Err(err) = validate_ptr_alignment::<u64>(out_reading_ptr) {
-            return com_error(err.into());
-        }
-        match self.inner.lock_tables() {
-            Ok(tables) if tables.instances.contains(&handle) => {}
-            Ok(_) => return com_error(InputError::InvalidHandle),
-            Err(err) => return com_error(err),
-        }
-        if (input_kind & GAME_INPUT_KIND_GAMEPAD) == 0 {
-            return Self::reading_not_found(Some(&out_reading_ptr));
-        }
-        let polled = match self.inner.poll_gamepad() {
-            Ok(Some(state)) => state,
-            Ok(None) => return Self::reading_not_found(Some(&out_reading_ptr)),
-            Err(err) => {
-                if let Err(write_err) = Self::zero_ptr_slot(out_reading_ptr) {
-                    report_error(&write_err);
-                }
-                return com_error(err);
-            }
-        };
-        let snapshot = ReadingSnapshot {
-            kind: GAME_INPUT_KIND_GAMEPAD,
-            sequence: self.inner.next_sequence(),
-            timestamp_us: self.inner.timestamp_us(),
-            device_handle: self.inner.device_handle,
-            gamepad: gamepad_state_from_input(polled),
-        };
-        let reading_handle = match self.inner.insert_reading(snapshot) {
-            Ok(id) => id,
-            Err(err) => return com_error(err),
-        };
-        ComCallOutcome {
-            status: ApiStatus::Ok,
-            return_value: HRESULT_S_OK,
-            created_object: Some(CreatedComObject {
-                iface_id: ComInterfaceId::GameInputReading.as_u32(),
-                handle: reading_handle,
-                out_arg_index: 2,
-                flags: 0,
-            }),
-        }
-    }
-
-    fn reading_not_found(out_reading_ptr: Option<&u64>) -> ComCallOutcome {
-        let Some(&ptr_addr) = out_reading_ptr else {
-            return com_hresult(HRESULT_E_INVALIDARG);
-        };
-        if let Err(err) = Self::zero_ptr_slot(ptr_addr) {
-            return com_error(err);
-        }
-        com_hresult(GAMEINPUT_E_READING_NOT_FOUND)
     }
 
     pub(crate) fn register_callback_token(
@@ -262,8 +204,9 @@ impl GameInputModule {
             0 => self.query_interface(InputInterface::Root, handle, args),
             3 => com_hresult(self.inner.timestamp_us()),
             4 => self.get_current_reading(handle, args),
-            5 | 6 => Self::reading_not_found(args.get(3)),
-            7 => Self::reading_not_found(args.get(2)),
+            5 => self.get_relative_reading(handle, args, ReadingStep::Next),
+            6 => self.get_relative_reading(handle, args, ReadingStep::Previous),
+            7 => self.get_temporal_reading(handle, args),
             8 => self.register_callback(handle, args.get(4), args.get(5)),
             9 => self.register_callback(handle, args.get(5), args.get(6)),
             10 => self.register_callback(handle, args.get(3), args.get(4)),
@@ -371,12 +314,28 @@ impl ComDispatcher for GameInputModule {
             return;
         };
         if iface == InputInterface::Device {
+            if handle == self.inner.device_handle
+                && let Ok(last) = self.inner.last_rumble()
+                && last != RumbleState::ZERO
+                && let Err(err) = self.inner.set_rumble(RumbleState::ZERO)
+            {
+                report_error(&err);
+            }
             return;
         }
         match self.inner.lock_tables() {
             Ok(mut tables) => match iface {
                 InputInterface::Root => {
                     tables.instances.retain(|&id| id != handle);
+                    let empty = tables.instances.is_empty();
+                    drop(tables);
+                    if empty
+                        && let Ok(last) = self.inner.last_rumble()
+                        && last != RumbleState::ZERO
+                        && let Err(err) = self.inner.set_rumble(RumbleState::ZERO)
+                    {
+                        report_error(&err);
+                    }
                 }
                 InputInterface::Reading => {
                     tables.readings.retain(|&id, _| id != handle);
