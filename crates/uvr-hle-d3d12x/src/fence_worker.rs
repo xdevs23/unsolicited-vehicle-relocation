@@ -31,6 +31,7 @@ struct GpuCompletionJob {
 enum EnqueueOutcome {
     Enqueued(Option<u64>),
     Shutdown,
+    ShutdownAdvanced,
     Fallback(GpuCompletionJob),
 }
 
@@ -115,6 +116,10 @@ impl GpuFenceCompletionWorker {
         ) {
             EnqueueOutcome::Enqueued(seq) => seq,
             EnqueueOutcome::Shutdown => None,
+            EnqueueOutcome::ShutdownAdvanced => {
+                inner.notify_fences();
+                None
+            }
             EnqueueOutcome::Fallback(fallback) => {
                 run_fallback(inner, fallback);
                 None
@@ -137,7 +142,14 @@ impl GpuFenceCompletionWorker {
         };
         match handle.tell(job) {
             Ok(()) => EnqueueOutcome::Enqueued(write_seq),
-            Err(SendError::ActorStopped(_)) => EnqueueOutcome::Shutdown,
+            Err(SendError::ActorStopped(_)) => {
+                if let Some(assigned) = write_seq
+                    && self.fence_sync.mark_write_values_completed(assigned)
+                {
+                    return EnqueueOutcome::ShutdownAdvanced;
+                }
+                EnqueueOutcome::Shutdown
+            }
             Err(SendError::Full(returned) | SendError::SelfCall(returned)) => {
                 EnqueueOutcome::Fallback(returned)
             }

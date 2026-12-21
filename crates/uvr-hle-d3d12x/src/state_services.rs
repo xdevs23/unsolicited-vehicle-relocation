@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::hash::Hash;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -45,9 +45,16 @@ impl<T: Eq + Hash + Clone> SeenSet<T> {
     }
 }
 
+#[derive(Clone, Default)]
+struct WriteSeqWatermark {
+    contiguous: u64,
+    out_of_order: BTreeSet<u64>,
+}
+
 #[derive(Clone)]
 pub(crate) struct FenceSyncFlags {
     completed_write_seq: Arc<AtomicU64>,
+    write_watermark: ConsistentCell<WriteSeqWatermark>,
     shut_down: Arc<AtomicBool>,
 }
 
@@ -56,6 +63,7 @@ impl FenceSyncFlags {
     pub(crate) fn new() -> Self {
         Self {
             completed_write_seq: Arc::new(AtomicU64::new(0)),
+            write_watermark: ConsistentCell::new(WriteSeqWatermark::default()),
             shut_down: Arc::new(AtomicBool::new(false)),
         }
     }
@@ -80,7 +88,29 @@ impl FenceSyncFlags {
     }
 
     pub(crate) fn mark_write_values_completed(&self, seq: u64) -> bool {
-        self.completed_write_seq.fetch_max(seq, Ordering::Release) < seq
+        if seq == 0 {
+            return false;
+        }
+        self.write_watermark.modify(|current| {
+            if seq <= current.contiguous || current.out_of_order.contains(&seq) {
+                return (current.clone(), false);
+            }
+            let mut next = current.clone();
+            if seq == next.contiguous.saturating_add(1) {
+                next.contiguous = seq;
+                while let Some(following) = next.contiguous.checked_add(1)
+                    && next.out_of_order.remove(&following)
+                {
+                    next.contiguous = following;
+                }
+                self.completed_write_seq
+                    .store(next.contiguous, Ordering::Release);
+                (next, true)
+            } else {
+                next.out_of_order.extend([seq]);
+                (next, false)
+            }
+        })
     }
 }
 

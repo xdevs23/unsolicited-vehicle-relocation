@@ -225,3 +225,27 @@ fn shutdown_wakes_synchronous_fence_wait_without_advancing_unapplied_write_value
 
     harness.release_all();
 }
+
+#[test]
+fn write_value_watermark_advances_only_contiguously_across_out_of_order_completions() {
+    let flags = crate::state_services::FenceSyncFlags::new();
+    assert_eq!(flags.completed_write_seq(), 0);
+    assert!(!flags.mark_write_values_completed(0));
+    assert!(flags.mark_write_values_completed(1));
+    assert_eq!(flags.completed_write_seq(), 1);
+
+    assert!(!flags.mark_write_values_completed(3));
+    assert_eq!(flags.completed_write_seq(), 1);
+    assert!(flags.has_pending_write_values(2));
+    assert!(flags.has_pending_write_values(3));
+
+    assert!(!flags.mark_write_values_completed(4));
+    assert!(!flags.mark_write_values_completed(3));
+    assert_eq!(flags.completed_write_seq(), 1);
+
+    assert!(flags.mark_write_values_completed(2));
+    assert_eq!(flags.completed_write_seq(), 4);
+    assert!(!flags.has_pending_write_values(2));
+    assert!(!flags.has_pending_write_values(4));
+    assert!(!flags.mark_write_values_completed(2));
+}
