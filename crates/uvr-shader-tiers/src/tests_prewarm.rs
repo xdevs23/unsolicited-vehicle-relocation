@@ -426,3 +426,35 @@ fn graphics_registration_hint_preserves_cross_stage_inline_sampler_remap() {
     );
     assert_eq!(emitted.read().len(), 2);
 }
+
+#[test]
+fn async_graphics_skips_speculative_graphics_registration_warm_but_warms_compute() {
+    let id = sample_identity(6);
+    let config = PipelineResolverConfig {
+        enable_tier2: false,
+        cache_dir: None,
+        async_graphics_compile: true,
+    };
+    let (dev, counters) = MockDevice::with_identity(gpl_features(), id);
+    let (tools, counts) = build_tools();
+    let resolver = match Tier1PipelineResolver::new(dev, Arc::new(tools), &config) {
+        Ok(r) => r,
+        Err(err) => panic!("resolver failed: {err}"),
+    };
+
+    let gfx = SampleGraphicsInput::new(82);
+    let gfx_stages = gfx.stages();
+    resolver.hint_pipeline_registered(&Arc::new(gfx.desc.clone()), &owned_stages(&gfx_stages));
+    assert!(resolver.flush_and_persist_cache().is_ok());
+    assert_eq!(counts.emits.load(Ordering::SeqCst), 0);
+
+    let (cs_desc, cs_bytes, cs_digest) = sample_compute_input(83);
+    let cs_stage = StageBytecodeRef {
+        stage: ShaderStage::Compute,
+        digest: cs_digest,
+        bytes: &cs_bytes,
+    };
+    resolver.hint_pipeline_registered(&Arc::new(cs_desc), &owned_stages(&[cs_stage]));
+    assert!(resolver.flush_and_persist_cache().is_ok());
+    assert_eq!(counters.snapshot().compute_created, 1);
+}

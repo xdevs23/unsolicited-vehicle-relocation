@@ -64,6 +64,8 @@ pub(crate) struct CoordCounters {
     pub(crate) async_graphics_queued: Arc<AtomicU64>,
     pub(crate) async_graphics_failed: Arc<AtomicU64>,
     pub(crate) async_graphics_cancelled: Arc<AtomicU64>,
+    pub(crate) enqueue_epoch: Arc<AtomicU64>,
+    pub(crate) idle_epoch: Arc<AtomicU64>,
 }
 
 pub(crate) struct CompileCoordinatorActor {
@@ -75,6 +77,7 @@ pub(crate) struct CompileCoordinatorActor {
     priority_queues: [BTreeSet<PriorityOrderKey>; CompilePriority::COUNT],
     in_flight: BTreeMap<CompileKey, InFlightEntry>,
     counters: CoordCounters,
+    processed_enqueues: u64,
     ready_swaps: Vec<CompletedTier2>,
     failed_keys: Vec<ContentDigest>,
     regime: HeadroomRegime,
@@ -101,6 +104,7 @@ impl CompileCoordinatorActor {
             priority_queues: std::array::from_fn(|_| BTreeSet::new()),
             in_flight: BTreeMap::new(),
             counters,
+            processed_enqueues: 0,
             ready_swaps: Vec::new(),
             failed_keys: Vec::new(),
             regime: HeadroomRegime::Boot,
@@ -381,6 +385,18 @@ impl CompileCoordinatorActor {
                 reply.send(first_drain.take().unwrap_or_default());
             }
         }
+        let idle_epoch = if self.pending.is_empty()
+            && self.in_flight.is_empty()
+            && self.ready_swaps.is_empty()
+            && self.failed_keys.is_empty()
+        {
+            self.processed_enqueues
+        } else {
+            u64::MAX
+        };
+        self.counters
+            .idle_epoch
+            .store(idle_epoch, Ordering::Release);
         Flow::Continue
     }
 }
@@ -390,8 +406,12 @@ impl Actor for CompileCoordinatorActor {
 
     fn handle(&mut self, message: Self::Message) -> Flow {
         match message {
-            CoordMessage::Enqueue(job) => self.enqueue_job(*job),
+            CoordMessage::Enqueue(job) => {
+                self.processed_enqueues = self.processed_enqueues.wrapping_add(1);
+                self.enqueue_job(*job);
+            }
             CoordMessage::EnqueueBatch(jobs) => {
+                self.processed_enqueues = self.processed_enqueues.wrapping_add(1);
                 for job in jobs {
                     self.enqueue_job(job);
                 }

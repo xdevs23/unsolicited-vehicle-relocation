@@ -213,6 +213,13 @@ pub struct WorkerDrain {
     pub cancelled: Vec<ContentDigest>,
 }
 
+impl WorkerDrain {
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.completed.is_empty() && self.failed.is_empty() && self.cancelled.is_empty()
+    }
+}
+
 pub type CompileWorkResult = Option<Result<CompletedTier2, ContentDigest>>;
 pub type CompileWorkFn = Box<dyn FnOnce() -> CompileWorkResult + Send + 'static>;
 

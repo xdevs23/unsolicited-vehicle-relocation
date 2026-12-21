@@ -109,9 +109,14 @@ pub(crate) struct CacheActor {
     pub(crate) winners: ConsistentCell<BTreeMap<ContentDigest, WinnerRecord>>,
     pub(crate) pending_stages: BTreeMap<ContentDigest, Arc<StageArtifact>>,
     pub(crate) has_pending_stages: Arc<AtomicBool>,
+    pub(crate) has_retiring_pipelines: Arc<AtomicBool>,
 }
 
 impl CacheActor {
+    fn publish_retiring_flag(&self) {
+        self.has_retiring_pipelines
+            .store(!self.cache.retiring_pipelines.is_empty(), Ordering::Release);
+    }
     fn publish_stats(&self) {
         let current = self.cache.stats;
         self.stats.modify(|_| (current, ()));
@@ -259,6 +264,7 @@ impl CacheActor {
                 if completed_swaps > 0 {
                     self.publish_winners();
                 }
+                self.publish_retiring_flag();
                 self.publish_stats();
                 reply.send(FrameBoundaryOutcome {
                     ready_retired,
@@ -273,6 +279,7 @@ impl CacheActor {
                 if completed_swaps > 0 {
                     self.publish_winners();
                 }
+                self.publish_retiring_flag();
                 self.publish_stats();
                 reply.send(WorkerDrainOutcome {
                     discarded,
@@ -281,6 +288,7 @@ impl CacheActor {
             }
             PipelineCacheMsg::TakeRetiringPipelinesThrough(max_seq, reply) => {
                 let handles = self.cache.take_retiring_pipelines_through(max_seq);
+                self.publish_retiring_flag();
                 reply.send(handles);
             }
         }

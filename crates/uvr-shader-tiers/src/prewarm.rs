@@ -31,6 +31,7 @@ pub(crate) struct PrewarmContext {
     pub(crate) cache_dir: Option<PathBuf>,
     pub(crate) gpl_active: bool,
     pub(crate) enable_tier2: bool,
+    pub(crate) async_graphics_compile: bool,
     pub(crate) cache: Arc<CacheStore>,
     pub(crate) snapshot_worker: Option<Arc<CacheSnapshotWorker>>,
 }
@@ -328,7 +329,7 @@ pub(crate) fn schedule_pso_registration_hint(
         return;
     }
 
-    if stages.is_empty() {
+    if ctx.async_graphics_compile || stages.is_empty() {
         return;
     }
     let pso_digest = desc.pipeline_digest;

@@ -148,7 +148,20 @@ impl Tier1PipelineResolver {
             .worker
             .set_regime_and_drain(regime)
             .map_err(|err| map_actor_ask_error("compile worker pool", err))?;
-        let completed_tickets = self.collect_completed_retirement_tickets()?;
+        let has_retiring = self.cache.has_retiring_pipelines();
+        if !has_retiring && drain.is_empty() {
+            return Ok(FrameOptimizationReport {
+                headroom_available,
+                queued_tier2_jobs: self.cache.stats().tier2_pending,
+                completed_swaps: 0,
+                retired_handles: 0,
+            });
+        }
+        let completed_tickets = if has_retiring {
+            self.collect_completed_retirement_tickets()?
+        } else {
+            HashSet::new()
+        };
         let outcome = self
             .cache
             .finish_frame_boundary(completed_tickets, drain, latest_gpu_ticket)

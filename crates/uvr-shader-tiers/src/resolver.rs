@@ -157,6 +157,7 @@ impl Tier1PipelineResolver {
             cache_dir: self.cache_dir.clone(),
             gpl_active: self.gpl_active,
             enable_tier2: self.enable_tier2,
+            async_graphics_compile: self.async_graphics_compile,
             cache: Arc::clone(&self.cache),
             snapshot_worker: self.snapshot_worker.as_ref().map(Arc::clone),
         }
@@ -262,6 +263,9 @@ impl PipelineResolver for Tier1PipelineResolver {
         sample: FramePaceSample,
     ) -> Result<FrameOptimizationReport, GfxError> {
         self.trigger_deferred_observed_prewarm();
+        if !self.worker.has_work_or_drain() && !self.cache.has_retiring_pipelines() {
+            return Ok(FrameOptimizationReport::default());
+        }
         let budget_snapshot = self.device.refresh_memory_budgets()?;
         let cpu_sample = read_cpu_ticks();
         let regime = self.headroom.evaluate_regime_with_samples(

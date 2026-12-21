@@ -41,6 +41,7 @@ pub struct CacheStore {
     stats: ConsistentReader<PipelineCacheStats>,
     winners: ConsistentReader<BTreeMap<ContentDigest, WinnerRecord>>,
     has_pending_stages: Arc<AtomicBool>,
+    has_retiring_pipelines: Arc<AtomicBool>,
     fast_cache_hits: AtomicU64,
     fast_prewarm_hits: AtomicU64,
     prewarm_completed: AtomicU64,
@@ -64,12 +65,14 @@ impl CacheStore {
         let stats = stats_cell.reader();
         let winners = winners_cell.reader();
         let has_pending_stages = Arc::new(AtomicBool::new(false));
+        let has_retiring_pipelines = Arc::new(AtomicBool::new(false));
         let actor = CacheActor {
             cache,
             stats: stats_cell,
             winners: winners_cell,
             pending_stages: BTreeMap::new(),
             has_pending_stages: Arc::clone(&has_pending_stages),
+            has_retiring_pipelines: Arc::clone(&has_retiring_pipelines),
         };
         let handle = spawn("uvr-shader-cache", Intake::unbounded(), actor)?;
         Ok(Self {
@@ -80,6 +83,7 @@ impl CacheStore {
             stats,
             winners,
             has_pending_stages,
+            has_retiring_pipelines,
             fast_cache_hits: AtomicU64::new(0),
             fast_prewarm_hits: AtomicU64::new(0),
             prewarm_completed: AtomicU64::new(0),
@@ -283,6 +287,11 @@ impl CacheStore {
     #[must_use]
     pub fn has_pending_stage_artifacts(&self) -> bool {
         self.has_pending_stages.load(Ordering::Acquire)
+    }
+
+    #[must_use]
+    pub fn has_retiring_pipelines(&self) -> bool {
+        self.has_retiring_pipelines.load(Ordering::Acquire)
     }
 
     #[must_use]

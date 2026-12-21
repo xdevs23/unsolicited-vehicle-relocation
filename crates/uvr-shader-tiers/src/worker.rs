@@ -3,7 +3,7 @@
 use std::collections::VecDeque;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use uvr_actor::{ActorHandle, AskError, Intake, SpawnError, WeakActorHandle, spawn_with_weak};
 use uvr_gfx_core::GraphicsDevice;
@@ -52,16 +52,24 @@ fn enqueue_optional_tier2_with(
     }
 }
 
+fn bump_enqueue_epoch(epoch: &AtomicU64) {
+    if epoch.fetch_add(1, Ordering::AcqRel) == u64::MAX {
+        eprintln!("uvr-shader-tiers: compile enqueue epoch wrapped");
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct Tier2Submitter {
     device: Arc<dyn GraphicsDevice>,
     weak_coord: WeakActorHandle<CoordMessage>,
+    enqueue_epoch: Arc<AtomicU64>,
 }
 
 impl Tier2Submitter {
     pub(crate) fn enqueue_optional_tier2(&self, job: Option<Box<Tier2Job>>, cache: &CacheStore) {
         enqueue_optional_tier2_with(job, cache, |tier2_job| {
             let compile_job = build_tier2_compile_job(Arc::clone(&self.device), tier2_job);
+            bump_enqueue_epoch(&self.enqueue_epoch);
             self.weak_coord
                 .tell(CoordMessage::Enqueue(Box::new(compile_job)))
                 .map_err(|err| send_error_to_ask_error(&err))
@@ -150,6 +158,13 @@ impl CompileWorkerPool {
             .load(Ordering::Acquire)
     }
 
+    #[must_use]
+    pub fn has_work_or_drain(&self) -> bool {
+        let enqueued = self.counters.enqueue_epoch.load(Ordering::Acquire);
+        let idle = self.counters.idle_epoch.load(Ordering::Acquire);
+        idle != enqueued
+    }
+
     pub(crate) fn enqueue_optional_tier2(&self, job: Option<Box<Tier2Job>>, cache: &CacheStore) {
         enqueue_optional_tier2_with(job, cache, |tier2_job| self.enqueue_tier2(tier2_job));
     }
@@ -159,6 +174,7 @@ impl CompileWorkerPool {
         Tier2Submitter {
             device: Arc::clone(&self.device),
             weak_coord: self.coord.downgrade(),
+            enqueue_epoch: Arc::clone(&self.counters.enqueue_epoch),
         }
     }
 
@@ -177,6 +193,7 @@ impl CompileWorkerPool {
     }
 
     pub fn enqueue(&self, job: CompileJob) -> Result<(), AskError> {
+        bump_enqueue_epoch(&self.counters.enqueue_epoch);
         self.coord
             .tell(CoordMessage::Enqueue(Box::new(job)))
             .map_err(|err| send_error_to_ask_error(&err))
@@ -186,6 +203,7 @@ impl CompileWorkerPool {
         if jobs.is_empty() {
             return Ok(());
         }
+        bump_enqueue_epoch(&self.counters.enqueue_epoch);
         self.coord
             .tell(CoordMessage::EnqueueBatch(jobs))
             .map_err(|err| send_error_to_ask_error(&err))
