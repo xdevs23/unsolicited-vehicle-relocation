@@ -444,3 +444,19 @@ pub struct GpuCapabilities {
     pub memory_pressure: Option<MemoryPressure>,
     pub features: GpuFeatureFlags,
 }
+
+impl GpuCapabilities {
+    #[must_use]
+    pub fn supports_timestamp_queries(&self, role: QueueRole) -> bool {
+        let required = match role {
+            QueueRole::Graphics => QueueCapabilityFlags::GRAPHICS,
+            QueueRole::Compute => QueueCapabilityFlags::COMPUTE,
+            QueueRole::Transfer => QueueCapabilityFlags::TRANSFER,
+        };
+        self.queue_families.iter().any(|family| {
+            family.queue_count > 0
+                && family.capabilities.contains(required)
+                && family.timestamp_valid_bits > 0
+        })
+    }
+}

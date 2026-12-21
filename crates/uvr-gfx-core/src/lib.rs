@@ -66,8 +66,8 @@ pub use gpl::{
     PipelineCacheStats, PipelineHandle, PipelineLayoutDesc, PipelineLayoutHandle,
     PipelineLibraryHandle, PipelineLibraryPart, PipelineLinkMode, PipelineResolver,
     PipelineResolverConfig, PipelineResolverFactory, PipelineResolverFactoryConsumer,
-    PipelineResolverFactoryConsumerSlot, PipelineTier, ResolvedPipeline, SamplerHeapSetHandle,
-    SamplerHeapUpdate, StageBytecodeOwned, StageBytecodeRef,
+    PipelineResolverFactoryConsumerSlot, PipelineTier, PipelineTimestampSample, ResolvedPipeline,
+    SamplerHeapSetHandle, SamplerHeapUpdate, StageBytecodeOwned, StageBytecodeRef,
 };
 pub use hud::{
     HudActivityState, HudMissingApiEntry, HudOverlayConsumer, HudOverlayConsumerSlot,
@@ -195,6 +195,9 @@ pub trait GraphicsDevice: Send + Sync {
     fn destroy_pipeline(&self, handle: PipelineHandle) -> Result<(), GfxError>;
     fn export_pipeline_cache(&self) -> Result<Vec<u8>, GfxError>;
     fn import_pipeline_cache(&self, data: &[u8]) -> Result<(), GfxError>;
+    fn drain_pipeline_timestamps(&self) -> Result<Vec<PipelineTimestampSample>, GfxError> {
+        Ok(Vec::new())
+    }
 }
 
 pub trait Swapchain: Send {

@@ -46,6 +46,7 @@ pub struct ProbedDevice {
     pub queue_selection: QueueSelection,
     pub format_support: FormatSupport,
     pub sampler_caps: SamplerDeviceCaps,
+    pub timestamp_period_ns: f32,
     pub capabilities: GpuCapabilities,
 }
 
@@ -293,6 +294,7 @@ fn probe_single_device(
         queue_selection,
         format_support,
         sampler_caps,
+        timestamp_period_ns: queried_props.core.limits.timestamp_period,
         capabilities,
     }))
 }

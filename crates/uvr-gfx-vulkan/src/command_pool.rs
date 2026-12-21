@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: MIT
 
 use ash::vk;
-use uvr_gfx_core::{GfxOperation, QueueRole, RecordedGpuOp, SubmissionTicket};
+use uvr_gfx_core::{
+    GfxOperation, PipelineTimestampSample, QueueRole, RecordedGpuOp, SubmissionTicket,
+};
 
 use crate::allocator::AllocatorContext;
 use crate::buffer::BufferTable;
@@ -9,6 +11,7 @@ use crate::command_record::{
     BufferDescriptorLimits, NullDescriptorSupport, RecordCommandArgs, ViewportCountMode,
     record_command_ops,
 };
+use crate::command_timestamps::{SlotTimestamps, TimestampQueryConfig};
 use crate::descriptor_arena::DescriptorPoolArena;
 use crate::error::VulkanError;
 use crate::image::ImageTable;
@@ -89,6 +92,7 @@ struct CommandSlot {
     cmd_buf: vk::CommandBuffer,
     in_flight: Option<SubmissionTicket>,
     descriptor_arena: DescriptorPoolArena,
+    timestamps: SlotTimestamps,
 }
 
 impl CommandSlot {
@@ -129,6 +133,8 @@ impl RolePool {
         &mut self,
         device: &ash::Device,
         completion: &CompletionEngine,
+        timestamp_config: TimestampQueryConfig,
+        completed_timestamps: &mut Vec<PipelineTimestampSample>,
     ) -> Result<QueueStep<&mut CommandSlot>, VulkanError> {
         let states = [
             CommandSlot::state(self.slots[0].as_ref()),
@@ -145,6 +151,13 @@ impl RolePool {
         };
         let slot = match slot_entry {
             Some(slot) => {
+                if slot.timestamps.has_recorded_spans() {
+                    slot.timestamps.harvest_completed(
+                        device,
+                        timestamp_config,
+                        completed_timestamps,
+                    );
+                }
                 slot.in_flight = None;
                 slot.descriptor_arena.reset_used(device)?;
                 // SAFETY: Vulkan FFI (`vkResetCommandBuffer`) is unavoidable via `ash::Device`; previous submission on `slot.cmd_buf` completed and `self.pool` was created with `RESET_COMMAND_BUFFER`.
@@ -172,15 +185,43 @@ impl RolePool {
                     cmd_buf,
                     in_flight: None,
                     descriptor_arena: DescriptorPoolArena::new(),
+                    timestamps: SlotTimestamps::new(),
                 })
             }
         };
         Ok(QueueStep::Done(slot))
     }
 
+    fn harvest_completed_timestamps(
+        &mut self,
+        device: &ash::Device,
+        completion: &CompletionEngine,
+        timestamp_config: TimestampQueryConfig,
+        out: &mut Vec<PipelineTimestampSample>,
+    ) -> Result<(), VulkanError> {
+        if !timestamp_config.is_supported() {
+            return Ok(());
+        }
+        for slot in self.slots.iter_mut().flatten() {
+            if !slot.timestamps.has_recorded_spans() {
+                continue;
+            }
+            let done = match slot.in_flight {
+                Some(ticket) => completion.is_completed(ticket)?,
+                None => true,
+            };
+            if done {
+                slot.timestamps
+                    .harvest_completed(device, timestamp_config, out);
+            }
+        }
+        Ok(())
+    }
+
     fn destroy(&mut self, device: &ash::Device) {
         for slot in &mut self.slots {
             if let Some(mut slot) = slot.take() {
+                slot.timestamps.destroy(device);
                 slot.descriptor_arena.destroy(device);
             }
         }
@@ -207,6 +248,7 @@ pub struct CommandSubmitterConfig {
     pub null_descriptor: NullDescriptorSupport,
     pub buffer_descriptor_limits: BufferDescriptorLimits,
     pub sampler_caps: SamplerDeviceCaps,
+    pub timestamp_query: TimestampQueryConfig,
 }
 
 pub struct CommandSubmitter {
@@ -215,6 +257,7 @@ pub struct CommandSubmitter {
     default_sampler: vk::Sampler,
     samplers: SamplerCache,
     config: CommandSubmitterConfig,
+    completed_timestamps: Vec<PipelineTimestampSample>,
 }
 
 impl CommandSubmitter {
@@ -261,7 +304,22 @@ impl CommandSubmitter {
             default_sampler,
             samplers: SamplerCache::new(),
             config,
+            completed_timestamps: Vec::new(),
         })
+    }
+
+    pub fn drain_pipeline_timestamps(
+        &mut self,
+        device: &ash::Device,
+        completion: &CompletionEngine,
+    ) -> Result<Vec<PipelineTimestampSample>, VulkanError> {
+        self.graphics_pool.harvest_completed_timestamps(
+            device,
+            completion,
+            self.config.timestamp_query,
+            &mut self.completed_timestamps,
+        )?;
+        Ok(std::mem::take(&mut self.completed_timestamps))
     }
 
     #[must_use]
@@ -293,7 +351,12 @@ impl CommandSubmitter {
         resources
             .sampler_heaps
             .drain_retired(ctx.device, ctx.completion)?;
-        let slot = match pool.acquire_slot(ctx.device, ctx.completion)? {
+        let slot = match pool.acquire_slot(
+            ctx.device,
+            ctx.completion,
+            config.timestamp_query,
+            &mut self.completed_timestamps,
+        )? {
             QueueStep::Done(slot) => slot,
             QueueStep::Wait(ticket) => return Ok(QueueStep::Wait(ticket)),
         };
@@ -324,6 +387,8 @@ impl CommandSubmitter {
             pipelines: resources.pipelines,
             ops,
             wait_tickets,
+            timestamps: &mut slot.timestamps,
+            timestamp_config: config.timestamp_query,
         };
         let outcome = record_command_ops(&mut args)?;
 
@@ -366,92 +431,5 @@ impl CommandSubmitter {
 }
 
 #[cfg(test)]
-mod tests {
-    use std::num::NonZeroU64;
-
-    use uvr_gfx_core::{GfxError, QueueRole, SubmissionTicket, TimelinePoint};
-
-    use super::DoubleBufferSlot::{Idle, InFlight, Unallocated};
-    use super::SlotIndex::{Back, Front};
-    use super::{SlotAcquisition, select_double_buffer_slot};
-
-    fn ticket(raw: u64) -> SubmissionTicket {
-        let Some(nz) = NonZeroU64::new(raw) else {
-            panic!("test ticket must be non-zero");
-        };
-        SubmissionTicket {
-            role: QueueRole::Graphics,
-            point: TimelinePoint::new(nz),
-        }
-    }
-
-    #[test]
-    fn allocates_front_then_back_then_waits_for_oldest_ticket() {
-        let never_done = |_: SubmissionTicket| -> Result<bool, GfxError> { Ok(false) };
-
-        assert_eq!(
-            select_double_buffer_slot([Unallocated, Unallocated], never_done),
-            Ok(SlotAcquisition::Allocate(Front))
-        );
-        assert_eq!(
-            select_double_buffer_slot([InFlight(ticket(1)), Unallocated], never_done),
-            Ok(SlotAcquisition::Allocate(Back))
-        );
-        assert_eq!(
-            select_double_buffer_slot([Unallocated, InFlight(ticket(1))], never_done),
-            Ok(SlotAcquisition::Allocate(Front))
-        );
-        assert_eq!(
-            select_double_buffer_slot([InFlight(ticket(1)), InFlight(ticket(2))], never_done),
-            Ok(SlotAcquisition::Wait(ticket(1)))
-        );
-        assert_eq!(
-            select_double_buffer_slot([InFlight(ticket(3)), InFlight(ticket(2))], never_done),
-            Ok(SlotAcquisition::Wait(ticket(2)))
-        );
-    }
-
-    #[test]
-    fn reuses_completed_slot_immediately_without_waiting_or_allocating() {
-        let completed_at_1 = |t: SubmissionTicket| -> Result<bool, GfxError> { Ok(t == ticket(1)) };
-        assert_eq!(
-            select_double_buffer_slot([InFlight(ticket(1)), InFlight(ticket(2))], completed_at_1),
-            Ok(SlotAcquisition::Reuse(Front))
-        );
-        assert_eq!(
-            select_double_buffer_slot([Unallocated, InFlight(ticket(1))], completed_at_1),
-            Ok(SlotAcquisition::Reuse(Back))
-        );
-
-        let completed_at_2 = |t: SubmissionTicket| -> Result<bool, GfxError> { Ok(t == ticket(2)) };
-        assert_eq!(
-            select_double_buffer_slot([InFlight(ticket(3)), InFlight(ticket(2))], completed_at_2),
-            Ok(SlotAcquisition::Reuse(Back))
-        );
-    }
-
-    #[test]
-    fn reuses_idle_slot_before_allocating_and_propagates_completion_errors() {
-        let never_done = |_: SubmissionTicket| -> Result<bool, GfxError> { Ok(false) };
-        assert_eq!(
-            select_double_buffer_slot([Idle, Unallocated], never_done),
-            Ok(SlotAcquisition::Reuse(Front))
-        );
-        assert_eq!(
-            select_double_buffer_slot([Unallocated, Idle], never_done),
-            Ok(SlotAcquisition::Reuse(Back))
-        );
-        assert_eq!(
-            select_double_buffer_slot([InFlight(ticket(1)), Idle], never_done),
-            Ok(SlotAcquisition::Reuse(Back))
-        );
-
-        let failed = |_: SubmissionTicket| -> Result<bool, GfxError> {
-            Err(GfxError::CompletionActorStopped)
-        };
-        assert_eq!(
-            select_double_buffer_slot([InFlight(ticket(1)), InFlight(ticket(2))], failed),
-            Err(GfxError::CompletionActorStopped)
-        );
-    }
-}
+#[path = "command_pool_tests.rs"]
+mod tests;

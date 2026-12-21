@@ -273,6 +273,13 @@ pub struct FrameOptimizationReport {
     pub retired_handles: u64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PipelineTimestampSample {
+    pub handle: PipelineHandle,
+    pub gpu_duration_ns: u64,
+    pub invocation_count: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PipelineResolverConfig {
     pub enable_tier2: bool,
@@ -399,6 +406,8 @@ pub trait PipelineResolver: Send + Sync {
         &self,
         sample: FramePaceSample,
     ) -> Result<FrameOptimizationReport, GfxError>;
+
+    fn record_pipeline_timings(&self, _samples: &[PipelineTimestampSample]) {}
 
     fn flush_and_persist_cache(&self) -> Result<u64, GfxError>;
 

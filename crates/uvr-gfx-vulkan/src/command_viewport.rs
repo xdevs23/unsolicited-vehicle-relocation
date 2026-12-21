@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 
 use ash::vk;
-use uvr_gfx_core::{GfxOperation, ScissorOp, ViewportOp};
+use uvr_gfx_core::{GfxOperation, GpuFeatureFlags, RecordedGpuOp, ScissorOp, ViewportOp};
 
 use crate::command_record::{RecordState, reject_if_transfer_only};
 use crate::error::VulkanError;
@@ -112,4 +112,63 @@ pub(crate) fn record_scissors(
         unsafe { rec.device.cmd_set_scissor(rec.cmd_buf, 0, &rects) };
     }
     Ok(())
+}
+
+fn clamp_depth_bound(val: f32) -> f32 {
+    if val.is_nan() || val <= 0.0 {
+        0.0
+    } else {
+        val.min(1.0)
+    }
+}
+
+pub(crate) fn sanitize_depth_bounds(min: f32, max: f32) -> (f32, f32) {
+    (clamp_depth_bound(min), clamp_depth_bound(max))
+}
+
+pub(crate) fn record_dynamic_state_op(
+    rec: &RecordState<'_>,
+    op: &RecordedGpuOp,
+) -> Result<(), VulkanError> {
+    match op {
+        RecordedGpuOp::SetViewport(vp) => record_viewports(rec, std::slice::from_ref(vp)),
+        RecordedGpuOp::SetViewports(vps) => record_viewports(rec, vps),
+        RecordedGpuOp::SetScissor(sc) => record_scissors(rec, std::slice::from_ref(sc)),
+        RecordedGpuOp::SetScissors(scissors) => record_scissors(rec, scissors),
+        RecordedGpuOp::SetStencilReference(reference) => {
+            reject_if_transfer_only(rec.transfer_only)?;
+            // SAFETY: `rec.cmd_buf` is recording and graphics pipelines declare `STENCIL_REFERENCE` dynamic.
+            unsafe {
+                rec.device.cmd_set_stencil_reference(
+                    rec.cmd_buf,
+                    vk::StencilFaceFlags::FRONT_AND_BACK,
+                    *reference,
+                );
+            }
+            Ok(())
+        }
+        RecordedGpuOp::SetBlendConstants(constants) => {
+            reject_if_transfer_only(rec.transfer_only)?;
+            // SAFETY: `rec.cmd_buf` is recording and graphics pipelines declare `BLEND_CONSTANTS` dynamic.
+            unsafe { rec.device.cmd_set_blend_constants(rec.cmd_buf, constants) };
+            Ok(())
+        }
+        RecordedGpuOp::SetDepthBounds { min, max } => {
+            reject_if_transfer_only(rec.transfer_only)?;
+            if rec
+                .capabilities
+                .features
+                .contains(GpuFeatureFlags::DEPTH_BOUNDS)
+            {
+                let (min_bound, max_bound) = sanitize_depth_bounds(*min, *max);
+                // SAFETY: `rec.cmd_buf` is recording, `DEPTH_BOUNDS` is enabled with dynamic state, and both bounds are clamped to `[0.0, 1.0]`.
+                unsafe {
+                    rec.device
+                        .cmd_set_depth_bounds(rec.cmd_buf, min_bound, max_bound);
+                }
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
 }

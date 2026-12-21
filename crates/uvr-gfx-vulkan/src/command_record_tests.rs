@@ -3,9 +3,9 @@
 use ash::vk;
 use uvr_gfx_core::{GfxOperation, ViewportOp};
 
-use crate::command_record::{reject_if_transfer_only, sanitize_depth_bounds};
+use crate::command_record::reject_if_transfer_only;
 use crate::command_render::prepare_push_constant_payload;
-use crate::command_viewport::to_vk_viewport;
+use crate::command_viewport::{sanitize_depth_bounds, to_vk_viewport};
 use crate::error::VulkanError;
 
 #[test]

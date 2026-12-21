@@ -7,9 +7,9 @@ use uvr_gfx_core::{
     DrawVariantKey, GfxError, GpuCapabilities, GpuPressureObserver, GraphicsDevice, ImageDesc,
     ImageHandle, MemoryBudgetSnapshot, MemoryPoolStats, ObserverId, PipelineHandle,
     PipelineLayoutDesc, PipelineLayoutHandle, PipelineLibraryHandle, PipelineLibraryPart,
-    PipelineLinkMode, PipelineStateDescriptor, PressureCause, QueueRole, ReclaimOutcome,
-    RecordedGpuOp, SamplerHeapSetHandle, SamplerHeapUpdate, StagingUploadResult, SubmissionTicket,
-    Swapchain, SwapchainConfig,
+    PipelineLinkMode, PipelineStateDescriptor, PipelineTimestampSample, PressureCause, QueueRole,
+    ReclaimOutcome, RecordedGpuOp, SamplerHeapSetHandle, SamplerHeapUpdate, StagingUploadResult,
+    SubmissionTicket, Swapchain, SwapchainConfig,
 };
 
 use crate::device::VulkanDevice;
@@ -326,5 +326,9 @@ impl GraphicsDevice for VulkanDevice {
             .pipelines()
             .import_pipeline_cache(self.inner.raw(), data)
             .map_err(GfxError::from)
+    }
+
+    fn drain_pipeline_timestamps(&self) -> Result<Vec<PipelineTimestampSample>, GfxError> {
+        self.inner.memory_actor().drain_pipeline_timestamps()
     }
 }

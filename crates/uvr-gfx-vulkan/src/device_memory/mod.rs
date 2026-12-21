@@ -11,8 +11,8 @@ use ash::vk;
 use uvr_actor::{ActorHandle, Intake, spawn};
 use uvr_gfx_core::{
     BufferDesc, BufferHandle, GfxActorRole, GfxError, GpuCapabilities, ImageDesc, ImageHandle,
-    MemoryPoolStats, QueueRole, ReclaimOutcome, RecordedGpuOp, SamplerHeapSetHandle,
-    SamplerHeapUpdate, StagingUploadResult, SubmissionTicket,
+    MemoryPoolStats, PipelineTimestampSample, QueueRole, ReclaimOutcome, RecordedGpuOp,
+    SamplerHeapSetHandle, SamplerHeapUpdate, StagingUploadResult, SubmissionTicket,
 };
 
 use self::actor::{MemoryActor, MemoryCommand};
@@ -258,6 +258,13 @@ impl MemoryActorHandle {
         command: PresentBlitCommand,
     ) -> Result<MemoryOpOutcome<SubmissionTicket>, GfxError> {
         self.ask_memory(|reply| MemoryCommand::SubmitPresentBlit { command, reply })
+    }
+
+    pub(crate) fn drain_pipeline_timestamps(
+        &self,
+    ) -> Result<Vec<PipelineTimestampSample>, GfxError> {
+        self.ask_memory(|reply| MemoryCommand::DrainPipelineTimestamps { reply })?
+            .map_err(GfxError::from)
     }
 
     pub(crate) fn shutdown(&self) {

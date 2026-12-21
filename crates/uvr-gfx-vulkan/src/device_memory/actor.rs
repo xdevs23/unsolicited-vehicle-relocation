@@ -4,8 +4,9 @@ use std::sync::Arc;
 
 use uvr_actor::{Actor, Flow, ReplySender};
 use uvr_gfx_core::{
-    BufferDesc, BufferHandle, ImageDesc, ImageHandle, MemoryPoolStats, QueueRole, ReclaimOutcome,
-    RecordedGpuOp, SamplerHeapSetHandle, SamplerHeapUpdate, SubmissionTicket,
+    BufferDesc, BufferHandle, ImageDesc, ImageHandle, MemoryPoolStats, PipelineTimestampSample,
+    QueueRole, ReclaimOutcome, RecordedGpuOp, SamplerHeapSetHandle, SamplerHeapUpdate,
+    SubmissionTicket,
 };
 
 use super::backend::MemoryBackend;
@@ -80,6 +81,9 @@ pub(super) enum MemoryCommand {
     SubmitPresentBlit {
         command: PresentBlitCommand,
         reply: ReplySender<MemoryOpOutcome<SubmissionTicket>>,
+    },
+    DrainPipelineTimestamps {
+        reply: ReplySender<Result<Vec<PipelineTimestampSample>, VulkanError>>,
     },
     Shutdown {
         reply: ReplySender<()>,
@@ -181,6 +185,9 @@ impl<B: MemoryBackend> Actor for MemoryActor<B> {
             }
             MemoryCommand::SubmitPresentBlit { command, reply } => {
                 reply.send(self.backend.submit_present_blit(command));
+            }
+            MemoryCommand::DrainPipelineTimestamps { reply } => {
+                reply.send(self.backend.drain_pipeline_timestamps());
             }
             MemoryCommand::Shutdown { reply } => {
                 self.backend.destroy_subsystem(false);

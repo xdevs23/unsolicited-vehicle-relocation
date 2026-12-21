@@ -7,9 +7,9 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use uvr_actor::{Intake, spawn};
 use uvr_gfx_core::{
     BufferDesc, BufferHandle, BufferUsageFlags, GfxActorRole, GfxError, ImageDesc, ImageHandle,
-    MemoryPoolStats, MemoryRole, PressureCause, QueueRole, ReclaimOutcome, RecordedGpuOp,
-    SamplerHeapSetHandle, SamplerHeapUpdate, StagingUploadResult, SubmissionTicket, TimelinePoint,
-    UploadRoute,
+    MemoryPoolStats, MemoryRole, PipelineTimestampSample, PressureCause, QueueRole, ReclaimOutcome,
+    RecordedGpuOp, SamplerHeapSetHandle, SamplerHeapUpdate, StagingUploadResult, SubmissionTicket,
+    TimelinePoint, UploadRoute,
 };
 
 use super::actor::MemoryActor;
@@ -186,6 +186,10 @@ impl MemoryBackend for FakeMemoryBackend {
             role: QueueRole::Graphics,
             point: TimelinePoint::new(NonZeroU64::MIN),
         }))
+    }
+
+    fn drain_pipeline_timestamps(&mut self) -> Result<Vec<PipelineTimestampSample>, VulkanError> {
+        Ok(Vec::new())
     }
 
     fn destroy_subsystem(&mut self, wait_idle_first: bool) {

@@ -11,6 +11,7 @@ mod command_indirect;
 mod command_pool;
 mod command_record;
 mod command_render;
+mod command_timestamps;
 mod command_transfer;
 #[forbid(unsafe_code)]
 mod command_transfer_validate;

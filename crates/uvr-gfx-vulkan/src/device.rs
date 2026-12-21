@@ -12,6 +12,7 @@ use crate::buffer::BufferTable;
 use crate::cache_probe::run_pipeline_cache_probe;
 use crate::command_pool::{CommandSubmitter, CommandSubmitterConfig};
 use crate::command_record::{BufferDescriptorLimits, NullDescriptorSupport};
+use crate::command_timestamps::TimestampQueryConfig;
 use crate::device_create::create_logical_device;
 pub use crate::device_memory::MemorySubsystem;
 use crate::device_memory::{MemoryActorContext, MemoryActorHandle, MemoryOpOutcome};
@@ -186,6 +187,20 @@ fn build_submitter_config(
         NullDescriptorSupport::Disabled
     };
     let limits = &probed.capabilities.limits;
+    let graphics_timestamp_valid_bits = probed
+        .capabilities
+        .queue_families
+        .iter()
+        .find(|f| f.family_index == probed.queue_selection.graphics)
+        .map_or(0, |f| f.timestamp_valid_bits);
+    let timestamp_query = if graphics_timestamp_valid_bits > 0 {
+        TimestampQueryConfig {
+            valid_bits: graphics_timestamp_valid_bits,
+            period_ns: probed.timestamp_period_ns,
+        }
+    } else {
+        TimestampQueryConfig::unsupported()
+    };
     CommandSubmitterConfig {
         use_sync2,
         use_viewport_with_count,
@@ -197,6 +212,7 @@ fn build_submitter_config(
             max_storage_buffer_range: u64::from(limits.max_storage_buffer_range),
         },
         sampler_caps: probed.sampler_caps,
+        timestamp_query,
     }
 }
 
