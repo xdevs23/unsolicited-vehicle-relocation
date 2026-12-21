@@ -127,7 +127,7 @@ fn emits_formatless_unknown_for_non_atomic_storage_images_and_keeps_atomic_r32ui
     );
     assert_eq!(
         formatless_bin.image_component_types.get(&(3, 1)),
-        Some(&ImageComponentType::Uint)
+        Some(&ImageComponentType::AtomicUint)
     );
     assert_eq!(
         formatless_bin.image_view_kinds.get(&(3, 0)),
@@ -281,7 +281,7 @@ fn keeps_r32ui_without_formatless_caps_for_atomic_only_storage_image() {
     );
     assert_eq!(
         atomic_bin.image_component_types.get(&(3, 0)),
-        Some(&ImageComponentType::Uint)
+        Some(&ImageComponentType::AtomicUint)
     );
 }
 

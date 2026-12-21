@@ -99,10 +99,18 @@ impl Resources {
         binding: ResourceBinding,
         dim: ImageDim,
         scalar: ScalarType,
+        uses_dref: bool,
+        is_atomic: bool,
     ) {
         let key = (binding.set, binding.binding);
-        self.image_component_types
-            .extend([(key, scalar_to_image_component_type(scalar))]);
+        let component = if is_atomic {
+            ImageComponentType::AtomicUint
+        } else if uses_dref {
+            ImageComponentType::DepthCompare
+        } else {
+            scalar_to_image_component_type(scalar)
+        };
+        self.image_component_types.extend([(key, component)]);
         self.image_view_kinds
             .extend([(key, image_dim_to_view_kind(dim))]);
     }

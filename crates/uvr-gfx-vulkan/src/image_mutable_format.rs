@@ -31,13 +31,12 @@ impl MutableViewPolicy {
     ) -> Option<vk::Format> {
         match self {
             Self::BitCompatibleFamily([float_fmt, uint_fmt, sint_fmt])
-            | Self::BitCompatibleWithSrgb([float_fmt, _, uint_fmt, sint_fmt]) => {
-                Some(match expected {
-                    ImageComponentType::Float => float_fmt,
-                    ImageComponentType::Uint => uint_fmt,
-                    ImageComponentType::Sint => sint_fmt,
-                })
-            }
+            | Self::BitCompatibleWithSrgb([float_fmt, _, uint_fmt, sint_fmt]) => match expected {
+                ImageComponentType::Float => Some(float_fmt),
+                ImageComponentType::Uint | ImageComponentType::AtomicUint => Some(uint_fmt),
+                ImageComponentType::Sint => Some(sint_fmt),
+                ImageComponentType::DepthCompare => None,
+            },
             Self::None | Self::SrgbSibling(_) => None,
         }
     }

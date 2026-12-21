@@ -77,6 +77,8 @@ const fn image_component_type_tag(component: Option<ImageComponentType>) -> u8 {
         Some(ImageComponentType::Float) => 1,
         Some(ImageComponentType::Uint) => 2,
         Some(ImageComponentType::Sint) => 3,
+        Some(ImageComponentType::DepthCompare) => 4,
+        Some(ImageComponentType::AtomicUint) => 5,
     }
 }
 

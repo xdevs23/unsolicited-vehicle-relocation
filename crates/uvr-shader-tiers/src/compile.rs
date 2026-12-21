@@ -367,10 +367,16 @@ pub fn build_pipeline_layout_desc(
             };
             let key = (spec.set, spec.binding);
             if let Some(existing) = bindings_map.get_mut(&key) {
-                let component_conflict = matches!(
-                    (existing.image_component_type, spec.image_component_type),
-                    (Some(prev), Some(next)) if prev != next
-                );
+                let merged_component =
+                    match (existing.image_component_type, spec.image_component_type) {
+                        (Some(prev), Some(next)) => prev.merge(next),
+                        (Some(prev), None) => Some(prev),
+                        (None, Some(next)) => Some(next),
+                        (None, None) => None,
+                    };
+                let component_conflict = existing.image_component_type.is_some()
+                    && spec.image_component_type.is_some()
+                    && merged_component.is_none();
                 let view_kind_conflict = matches!(
                     (existing.image_view_kind, spec.image_view_kind),
                     (Some(prev), Some(next)) if prev != next
@@ -389,9 +395,7 @@ pub fn build_pipeline_layout_desc(
                     });
                 }
                 existing.stages |= spec.stages;
-                if existing.image_component_type.is_none() {
-                    existing.image_component_type = spec.image_component_type;
-                }
+                existing.image_component_type = merged_component;
                 if existing.image_view_kind.is_none() {
                     existing.image_view_kind = spec.image_view_kind;
                 }

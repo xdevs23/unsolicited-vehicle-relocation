@@ -121,8 +121,27 @@ pub enum DescriptorBindingKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ImageComponentType {
     Float,
+    DepthCompare,
     Uint,
+    AtomicUint,
     Sint,
+}
+
+impl ImageComponentType {
+    #[must_use]
+    pub const fn merge(self, other: Self) -> Option<Self> {
+        match (self, other) {
+            (Self::Float, Self::Float) => Some(Self::Float),
+            (Self::DepthCompare, Self::DepthCompare | Self::Float)
+            | (Self::Float, Self::DepthCompare) => Some(Self::DepthCompare),
+            (Self::Uint, Self::Uint) => Some(Self::Uint),
+            (Self::AtomicUint, Self::AtomicUint | Self::Uint) | (Self::Uint, Self::AtomicUint) => {
+                Some(Self::AtomicUint)
+            }
+            (Self::Sint, Self::Sint) => Some(Self::Sint),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

@@ -219,7 +219,7 @@ pub fn declare_images_and_samplers(
             });
         };
         let tvar = declare_sampled_texture(builder, types, binding, tex, &mut res.interface_vars);
-        res.record_image_metadata(binding, tvar.dim, tvar.sampled_scalar);
+        res.record_image_metadata(binding, tvar.dim, tvar.sampled_scalar, tex.uses_dref, false);
         res.sampled_textures.extend([(idx, tvar)]);
     }
 
@@ -242,7 +242,7 @@ pub fn declare_images_and_samplers(
             formatless,
             &mut res.interface_vars,
         );
-        res.record_image_metadata(binding, tvar.dim, tvar.sampled_scalar);
+        res.record_image_metadata(binding, tvar.dim, tvar.sampled_scalar, false, tex.is_atomic);
         res.storage_textures.extend([(idx, tvar)]);
     }
 
@@ -254,7 +254,13 @@ pub fn declare_images_and_samplers(
             Some(binding) if binding.kind == ResourceKind::SampledTexture => {
                 let tvar =
                     declare_sampled_texture(builder, types, binding, tex, &mut res.interface_vars);
-                res.record_image_metadata(binding, tvar.dim, tvar.sampled_scalar);
+                res.record_image_metadata(
+                    binding,
+                    tvar.dim,
+                    tvar.sampled_scalar,
+                    tex.uses_dref,
+                    false,
+                );
                 res.sampled_textures.extend([(idx, tvar)]);
             }
             Some(binding) => {
@@ -266,7 +272,13 @@ pub fn declare_images_and_samplers(
                     formatless,
                     &mut res.interface_vars,
                 );
-                res.record_image_metadata(binding, tvar.dim, tvar.sampled_scalar);
+                res.record_image_metadata(
+                    binding,
+                    tvar.dim,
+                    tvar.sampled_scalar,
+                    false,
+                    tex.is_atomic,
+                );
                 res.storage_textures.extend([(idx, tvar)]);
             }
             None => {
