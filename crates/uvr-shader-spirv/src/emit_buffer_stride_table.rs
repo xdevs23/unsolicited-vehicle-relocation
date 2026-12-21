@@ -12,7 +12,7 @@ use uvr_shader_core::{
     IrErrorKind, IrOp, IrType, ScalarType, ShaderError, ShaderStage,
 };
 
-use crate::emit_global_va_table::maybe_emit_resolve_global_va_fn;
+use crate::emit_global_va_table::{ResolveGlobalVaFn, maybe_emit_resolve_global_va_fn};
 use crate::emit_ops::Emitter;
 use crate::resources::Resources;
 use crate::types::{EmittedValue, TypeCache};
@@ -22,7 +22,7 @@ pub fn emit_table_lookup_helpers(
     types: &mut TypeCache,
     stage: ShaderStage,
     resources: &Resources,
-) -> Result<Option<Word>, ShaderError> {
+) -> Result<Option<ResolveGlobalVaFn>, ShaderError> {
     maybe_emit_resolve_global_va_fn(builder, types, stage, resources.global_va_table_var)
 }
 

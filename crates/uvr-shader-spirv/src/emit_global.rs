@@ -1,13 +1,55 @@
 // SPDX-License-Identifier: MIT
 
+use std::collections::BTreeMap;
+
 use rspirv::dr::Operand;
 use spirv::{MemoryAccess, Scope, StorageClass, Word};
 use uvr_shader_core::{
-    AtomicOp, EmissionErrorKind, IrErrorKind, IrType, ScalarType, ShaderError, ShaderStage, ValueId,
+    AtomicOp, BinaryOp, EmissionErrorKind, IrBlock, IrErrorKind, IrOp, IrType, ScalarType,
+    ShaderError, ShaderStage, ValueId,
 };
 
 use crate::emit_ops::Emitter;
 use crate::types::EmittedValue;
+
+const MAX_COALESCED_GLOBAL_DELTA_BYTES: u64 = 64;
+
+#[must_use]
+pub fn collect_u64_add_const(
+    ordered_blocks: &[&IrBlock],
+    const_ints: &BTreeMap<ValueId, (ScalarType, u64)>,
+) -> BTreeMap<ValueId, (ValueId, u64)> {
+    let mut u64_add_const: BTreeMap<ValueId, (ValueId, u64)> = BTreeMap::new();
+    for block in ordered_blocks {
+        for inst in &block.instructions {
+            if let Some(res_id) = inst.result
+                && inst.result_type == IrType::Scalar(ScalarType::U64)
+                && let IrOp::Binary {
+                    op: BinaryOp::Add,
+                    lhs,
+                    rhs,
+                } = inst.op
+            {
+                let pair = match (const_ints.get(&lhs), const_ints.get(&rhs)) {
+                    (_, Some(&(ScalarType::U64, delta))) => Some((lhs, delta)),
+                    (Some(&(ScalarType::U64, delta)), _) => Some((rhs, delta)),
+                    _ => None,
+                };
+                if let Some((base, delta)) = pair {
+                    let (root, total) = match u64_add_const.get(&base) {
+                        Some(&(r, prev)) => match prev.checked_add(delta) {
+                            Some(sum) => (r, sum),
+                            None => (base, delta),
+                        },
+                        None => (base, delta),
+                    };
+                    u64_add_const.extend([(res_id, (root, total))]);
+                }
+            }
+        }
+    }
+    u64_add_const
+}
 
 impl Emitter<'_> {
     fn lookup_u64_addr(&self, addr: ValueId) -> Result<EmittedValue, ShaderError> {
@@ -21,14 +63,66 @@ impl Emitter<'_> {
         Ok(addr_v)
     }
 
-    fn call_resolve_global_va(&mut self, addr: Word) -> Result<Word, ShaderError> {
-        let Some(fn_id) = self.resolve_global_va_fn else {
+    fn call_resolve_global_va(
+        &mut self,
+        addr_id: ValueId,
+        addr_word: Word,
+        is_hi_half: bool,
+    ) -> Result<Word, ShaderError> {
+        let (root_id, delta) = self
+            .u64_add_const
+            .get(&addr_id)
+            .copied()
+            .unwrap_or((addr_id, 0));
+        if let Some(&(cached_delta, cached_host, cached_rem)) =
+            self.block_resolved_va.get(&(root_id, is_hi_half))
+            && let Some(rel) = delta.checked_sub(cached_delta)
+            && rel <= MAX_COALESCED_GLOBAL_DELTA_BYTES
+            && rel.is_multiple_of(4)
+        {
+            if rel == 0 {
+                return Ok(cached_host);
+            }
+            let u64_ty = self.types.scalar_ty(&mut self.builder, ScalarType::U64);
+            let bool_ty = self.types.scalar_ty(&mut self.builder, ScalarType::Bool);
+            let c0 = self.types.const_u64(&mut self.builder, 0);
+            let c_rel = self.types.const_u64(&mut self.builder, rel);
+            let c_needed_bytes = self.types.const_u64(&mut self.builder, rel + 4);
+            let in_span = self
+                .builder
+                .u_greater_than_equal(bool_ty, None, cached_rem, c_needed_bytes)
+                .map_err(|_| self.err(EmissionErrorKind::BuilderFailed))?;
+            let shifted = self
+                .builder
+                .i_add(u64_ty, None, cached_host, c_rel)
+                .map_err(|_| self.err(EmissionErrorKind::BuilderFailed))?;
+            return self
+                .builder
+                .select(u64_ty, None, in_span, shifted, c0)
+                .map_err(|_| self.err(EmissionErrorKind::BuilderFailed));
+        }
+
+        let Some(resolve_fn) = self.resolve_global_va_fn.as_ref() else {
             return Err(self.err(EmissionErrorKind::UnsupportedGlobalMemory));
         };
+        let fn_id = resolve_fn.fn_id;
+        let result_ty = resolve_fn.result_ty;
         let u64_ty = self.types.scalar_ty(&mut self.builder, ScalarType::U64);
-        self.builder
-            .function_call(u64_ty, None, fn_id, [addr])
-            .map_err(|_| self.err(EmissionErrorKind::BuilderFailed))
+        let packed = self
+            .builder
+            .function_call(result_ty, None, fn_id, [addr_word])
+            .map_err(|_| self.err(EmissionErrorKind::BuilderFailed))?;
+        let host = self
+            .builder
+            .composite_extract(u64_ty, None, packed, [0])
+            .map_err(|_| self.err(EmissionErrorKind::BuilderFailed))?;
+        let rem = self
+            .builder
+            .composite_extract(u64_ty, None, packed, [1])
+            .map_err(|_| self.err(EmissionErrorKind::BuilderFailed))?;
+        self.block_resolved_va
+            .extend([((root_id, is_hi_half), (delta, host, rem))]);
+        Ok(host)
     }
 
     fn phys_u32_ptr(&mut self, host_addr: Word) -> Result<Word, ShaderError> {
@@ -65,11 +159,13 @@ impl Emitter<'_> {
 
     fn emit_global_load_word(
         &mut self,
-        addr: Word,
+        addr_id: ValueId,
+        addr_word: Word,
+        is_hi_half: bool,
         pred: Option<Word>,
         result_type: IrType,
     ) -> Result<Word, ShaderError> {
-        let host = self.call_resolve_global_va(addr)?;
+        let host = self.call_resolve_global_va(addr_id, addr_word, is_hi_half)?;
         let cond = self.host_nonzero_cond(host, pred)?;
         self.emit_predicated_value(Some(cond), result_type, |inner| {
             let ptr = inner.phys_u32_ptr(host)?;
@@ -104,23 +200,38 @@ impl Emitter<'_> {
         result_type: IrType,
     ) -> Result<EmittedValue, ShaderError> {
         let addr_v = self.lookup_u64_addr(addr)?;
-        if let Some(active) = self.padded_active_mask {
-            return self.emit_lane_2(addr_v, active, |this, addr_w, pred_w| {
-                this.emit_global_load_word(addr_w, Some(pred_w), result_type)
-            });
+        let pred_v = self.padded_active_mask;
+        let dual = addr_v.is_dual() || pred_v.is_some_and(EmittedValue::is_dual);
+        let lo = self.emit_global_load_word(
+            addr,
+            addr_v.lo(),
+            false,
+            pred_v.map(EmittedValue::lo),
+            result_type,
+        )?;
+        if dual {
+            let hi = self.emit_global_load_word(
+                addr,
+                addr_v.hi(),
+                addr_v.is_dual(),
+                pred_v.map(EmittedValue::hi),
+                result_type,
+            )?;
+            Ok(EmittedValue::Dual { lo, hi })
+        } else {
+            Ok(EmittedValue::Single(lo))
         }
-        self.emit_lane_1(addr_v, |this, addr_w| {
-            this.emit_global_load_word(addr_w, None, result_type)
-        })
     }
 
     fn emit_global_store_word(
         &mut self,
-        addr: Word,
+        addr_id: ValueId,
+        addr_word: Word,
+        is_hi_half: bool,
         val: Word,
         pred: Option<Word>,
     ) -> Result<(), ShaderError> {
-        let host = self.call_resolve_global_va(addr)?;
+        let host = self.call_resolve_global_va(addr_id, addr_word, is_hi_half)?;
         let cond = self.host_nonzero_cond(host, pred)?;
         self.emit_predicated(Some(cond), |inner| {
             let ptr = inner.phys_u32_ptr(host)?;
@@ -149,9 +260,21 @@ impl Emitter<'_> {
             .transpose()?;
         let pred_v = self.mask_opt_pred_with_padded_active(pred_v)?;
         let dual = addr_v.is_dual() || val_v.is_dual() || pred_v.is_some_and(EmittedValue::is_dual);
-        self.emit_global_store_word(addr_v.lo(), val_v.lo(), pred_v.map(EmittedValue::lo))?;
+        self.emit_global_store_word(
+            addr,
+            addr_v.lo(),
+            false,
+            val_v.lo(),
+            pred_v.map(EmittedValue::lo),
+        )?;
         if dual {
-            self.emit_global_store_word(addr_v.hi(), val_v.hi(), pred_v.map(EmittedValue::hi))?;
+            self.emit_global_store_word(
+                addr,
+                addr_v.hi(),
+                addr_v.is_dual(),
+                val_v.hi(),
+                pred_v.map(EmittedValue::hi),
+            )?;
         }
         Ok(())
     }
@@ -171,17 +294,17 @@ impl Emitter<'_> {
             .transpose()?;
         let pred_v = self.mask_opt_pred_with_padded_active(pred_v)?;
         let dual = self.plan.wave_lowering.is_emulate_wave64();
-        let mut emit_half = |this: &mut Self, pick: fn(EmittedValue) -> Word| {
-            let host = this.call_resolve_global_va(pick(addr_v))?;
+        let mut emit_half = |this: &mut Self, is_hi_half: bool, pick: fn(EmittedValue) -> Word| {
+            let host = this.call_resolve_global_va(addr, pick(addr_v), is_hi_half)?;
             let cond = this.host_nonzero_cond(host, pred_v.map(pick))?;
             this.emit_predicated_value(Some(cond), IrType::Scalar(ScalarType::U32), |inner| {
                 let ptr = inner.phys_u32_ptr(host)?;
                 body(inner, ptr, pick)
             })
         };
-        let lo = emit_half(self, EmittedValue::lo)?;
+        let lo = emit_half(self, false, EmittedValue::lo)?;
         if dual {
-            let hi = emit_half(self, EmittedValue::hi)?;
+            let hi = emit_half(self, addr_v.is_dual(), EmittedValue::hi)?;
             Ok(EmittedValue::Dual { lo, hi })
         } else {
             Ok(EmittedValue::Single(lo))

@@ -9,6 +9,7 @@ use uvr_shader_core::{
     ShaderStage, ValueId,
 };
 
+use crate::emit_global_va_table::ResolveGlobalVaFn;
 use crate::emit_image::{ImageGatherArgs, ImageSampleArgs};
 use crate::policy::LoweringPlan;
 use crate::resources::Resources;
@@ -39,13 +40,15 @@ pub struct Emitter<'a> {
     pub values: BTreeMap<ValueId, (IrType, EmittedValue)>,
     pub dual_values: BTreeSet<ValueId>,
     pub const_ints: BTreeMap<ValueId, (ScalarType, u64)>,
+    pub u64_add_const: BTreeMap<ValueId, (ValueId, u64)>,
     pub entry_labels: BTreeMap<BlockId, Word>,
     pub edge_exits: BTreeMap<(BlockId, BlockId), Word>,
     pub current_block: BlockId,
     pub current_label: Word,
     pub pending_phis: Vec<PendingPhi>,
     pub padded_active_mask: Option<EmittedValue>,
-    pub resolve_global_va_fn: Option<Word>,
+    pub resolve_global_va_fn: Option<ResolveGlobalVaFn>,
+    pub block_resolved_va: BTreeMap<(ValueId, bool), (u64, Word, Word)>,
     pub hoisted_buffer_strides: BTreeMap<u32, Word>,
 }
 

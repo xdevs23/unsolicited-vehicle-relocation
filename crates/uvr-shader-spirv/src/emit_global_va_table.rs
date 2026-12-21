@@ -11,21 +11,20 @@ use uvr_shader_core::{
 
 use crate::types::TypeCache;
 
+pub struct ResolveGlobalVaFn {
+    pub fn_id: Word,
+    pub result_ty: Word,
+}
+
 struct VaSearchLabels {
     read_hdr: Word,
     loop_head: Word,
     loop_body: Word,
-    go_left: Word,
-    check_end: Word,
-    go_right: Word,
-    found_lbl: Word,
-    inner_merge: Word,
-    outer_merge: Word,
     loop_cont: Word,
     loop_merge: Word,
+    check_cand: Word,
+    cand_merge: Word,
     exit_lbl: Word,
-    next_lo_id: Word,
-    next_hi_id: Word,
 }
 
 impl VaSearchLabels {
@@ -34,17 +33,11 @@ impl VaSearchLabels {
             read_hdr: builder.id(),
             loop_head: builder.id(),
             loop_body: builder.id(),
-            go_left: builder.id(),
-            check_end: builder.id(),
-            go_right: builder.id(),
-            found_lbl: builder.id(),
-            inner_merge: builder.id(),
-            outer_merge: builder.id(),
             loop_cont: builder.id(),
             loop_merge: builder.id(),
+            check_cand: builder.id(),
+            cand_merge: builder.id(),
             exit_lbl: builder.id(),
-            next_lo_id: builder.id(),
-            next_hi_id: builder.id(),
         }
     }
 }
@@ -127,167 +120,6 @@ impl VaSearchBuilder<'_> {
             .map_err(|_| self.err())
     }
 
-    fn emit_loop_body(
-        &mut self,
-        addr: Word,
-        lo: Word,
-        hi: Word,
-        lbl: &VaSearchLabels,
-    ) -> Result<Word, ShaderError> {
-        let u32_ty = self.types.scalar_ty(self.builder, ScalarType::U32);
-        let bool_ty = self.types.scalar_ty(self.builder, ScalarType::Bool);
-        let c1_u32 = self.types.const_u32(self.builder, 1);
-        let c_hdr = self
-            .types
-            .const_u32(self.builder, GLOBAL_VA_TABLE_HEADER_DWORDS);
-        let c_stride = self
-            .types
-            .const_u32(self.builder, GLOBAL_VA_TABLE_ENTRY_DWORDS);
-
-        self.begin_block(lbl.loop_body)?;
-        let diff = self
-            .builder
-            .i_sub(u32_ty, None, hi, lo)
-            .map_err(|_| self.err())?;
-        let half = self
-            .builder
-            .shift_right_logical(u32_ty, None, diff, c1_u32)
-            .map_err(|_| self.err())?;
-        let mid = self
-            .builder
-            .i_add(u32_ty, None, lo, half)
-            .map_err(|_| self.err())?;
-        let entry_off = self
-            .builder
-            .i_mul(u32_ty, None, mid, c_stride)
-            .map_err(|_| self.err())?;
-        let base_idx = self
-            .builder
-            .i_add(u32_ty, None, c_hdr, entry_off)
-            .map_err(|_| self.err())?;
-        let start_idx = self.offset_u32(base_idx, GLOBAL_VA_TABLE_ENTRY_GUEST_START_DWORD)?;
-        let guest_start = self.load_u64(start_idx)?;
-        let lt_start = self
-            .builder
-            .u_less_than(bool_ty, None, addr, guest_start)
-            .map_err(|_| self.err())?;
-        self.builder
-            .selection_merge(lbl.outer_merge, SelectionControl::NONE)
-            .map_err(|_| self.err())?;
-        self.builder
-            .branch_conditional(lt_start, lbl.go_left, lbl.check_end, [])
-            .map_err(|_| self.err())?;
-
-        self.begin_block(lbl.go_left)?;
-        self.builder
-            .branch(lbl.outer_merge)
-            .map_err(|_| self.err())?;
-
-        let (mid_plus_1, host_addr) = self.emit_upper_bound_check(addr, mid, base_idx, lbl)?;
-
-        self.begin_block(lbl.outer_merge)?;
-        let next_lo = self
-            .builder
-            .phi(
-                u32_ty,
-                Some(lbl.next_lo_id),
-                [(lo, lbl.go_left), (mid_plus_1, lbl.inner_merge)],
-            )
-            .map_err(|_| self.err())?;
-        debug_assert_eq!(next_lo, lbl.next_lo_id);
-        let next_hi = self
-            .builder
-            .phi(
-                u32_ty,
-                Some(lbl.next_hi_id),
-                [(mid, lbl.go_left), (hi, lbl.inner_merge)],
-            )
-            .map_err(|_| self.err())?;
-        debug_assert_eq!(next_hi, lbl.next_hi_id);
-        self.builder.branch(lbl.loop_cont).map_err(|_| self.err())?;
-        Ok(host_addr)
-    }
-
-    fn emit_upper_bound_check(
-        &mut self,
-        addr: Word,
-        mid: Word,
-        base_idx: Word,
-        lbl: &VaSearchLabels,
-    ) -> Result<(Word, Word), ShaderError> {
-        let u32_ty = self.types.scalar_ty(self.builder, ScalarType::U32);
-        let u64_ty = self.types.scalar_ty(self.builder, ScalarType::U64);
-        let bool_ty = self.types.scalar_ty(self.builder, ScalarType::Bool);
-        let c1_u32 = self.types.const_u32(self.builder, 1);
-        let c0_u64 = self.types.const_u64(self.builder, 0);
-        let c3_u64 = self.types.const_u64(self.builder, 3);
-        let c4_u64 = self.types.const_u64(self.builder, 4);
-
-        self.begin_block(lbl.check_end)?;
-        let end_idx = self.offset_u32(base_idx, GLOBAL_VA_TABLE_ENTRY_GUEST_END_DWORD)?;
-        let guest_end = self.load_u64(end_idx)?;
-        let ge_end = self
-            .builder
-            .u_greater_than_equal(bool_ty, None, addr, guest_end)
-            .map_err(|_| self.err())?;
-        let rem = self
-            .builder
-            .i_sub(u64_ty, None, guest_end, addr)
-            .map_err(|_| self.err())?;
-        let rem_lt_4 = self
-            .builder
-            .u_less_than(bool_ty, None, rem, c4_u64)
-            .map_err(|_| self.err())?;
-        let go_right_cond = self
-            .builder
-            .logical_or(bool_ty, None, ge_end, rem_lt_4)
-            .map_err(|_| self.err())?;
-        self.builder
-            .selection_merge(lbl.inner_merge, SelectionControl::NONE)
-            .map_err(|_| self.err())?;
-        self.builder
-            .branch_conditional(go_right_cond, lbl.go_right, lbl.found_lbl, [])
-            .map_err(|_| self.err())?;
-
-        self.begin_block(lbl.go_right)?;
-        let mid_plus_1 = self
-            .builder
-            .i_add(u32_ty, None, mid, c1_u32)
-            .map_err(|_| self.err())?;
-        self.builder
-            .branch(lbl.inner_merge)
-            .map_err(|_| self.err())?;
-
-        self.begin_block(lbl.found_lbl)?;
-        let delta_idx = self.offset_u32(base_idx, GLOBAL_VA_TABLE_ENTRY_HOST_DELTA_DWORD)?;
-        let host_delta = self.load_u64(delta_idx)?;
-        let raw_host = self
-            .builder
-            .i_add(u64_ty, None, addr, host_delta)
-            .map_err(|_| self.err())?;
-        let low_bits = self
-            .builder
-            .bitwise_and(u64_ty, None, raw_host, c3_u64)
-            .map_err(|_| self.err())?;
-        let is_aligned = self
-            .builder
-            .i_equal(bool_ty, None, low_bits, c0_u64)
-            .map_err(|_| self.err())?;
-        let host_addr = self
-            .builder
-            .select(u64_ty, None, is_aligned, raw_host, c0_u64)
-            .map_err(|_| self.err())?;
-        self.builder
-            .branch(lbl.loop_merge)
-            .map_err(|_| self.err())?;
-
-        self.begin_block(lbl.inner_merge)?;
-        self.builder
-            .branch(lbl.outer_merge)
-            .map_err(|_| self.err())?;
-        Ok((mid_plus_1, host_addr))
-    }
-
     fn emit_entry_and_clamped_count(
         &mut self,
         raw_addr: Word,
@@ -349,6 +181,217 @@ impl VaSearchBuilder<'_> {
         self.builder.branch(lbl.loop_head).map_err(|_| self.err())?;
         Ok((addr, count))
     }
+
+    fn emit_branchless_loop_body(
+        &mut self,
+        addr: Word,
+        lo: Word,
+        hi: Word,
+        next_lo_id: Word,
+        next_hi_id: Word,
+        lbl: &VaSearchLabels,
+    ) -> Result<(), ShaderError> {
+        let u32_ty = self.types.scalar_ty(self.builder, ScalarType::U32);
+        let bool_ty = self.types.scalar_ty(self.builder, ScalarType::Bool);
+        let c1_u32 = self.types.const_u32(self.builder, 1);
+        let c_hdr = self
+            .types
+            .const_u32(self.builder, GLOBAL_VA_TABLE_HEADER_DWORDS);
+        let c_stride = self
+            .types
+            .const_u32(self.builder, GLOBAL_VA_TABLE_ENTRY_DWORDS);
+
+        self.begin_block(lbl.loop_body)?;
+        let diff = self
+            .builder
+            .i_sub(u32_ty, None, hi, lo)
+            .map_err(|_| self.err())?;
+        let half = self
+            .builder
+            .shift_right_logical(u32_ty, None, diff, c1_u32)
+            .map_err(|_| self.err())?;
+        let mid = self
+            .builder
+            .i_add(u32_ty, None, lo, half)
+            .map_err(|_| self.err())?;
+        let entry_off = self
+            .builder
+            .i_mul(u32_ty, None, mid, c_stride)
+            .map_err(|_| self.err())?;
+        let base_idx = self
+            .builder
+            .i_add(u32_ty, None, c_hdr, entry_off)
+            .map_err(|_| self.err())?;
+        let end_idx = self.offset_u32(base_idx, GLOBAL_VA_TABLE_ENTRY_GUEST_END_DWORD)?;
+        let guest_end = self.load_u64(end_idx)?;
+        let go_right = self
+            .builder
+            .u_less_than_equal(bool_ty, None, guest_end, addr)
+            .map_err(|_| self.err())?;
+        let mid_plus_1 = self
+            .builder
+            .i_add(u32_ty, None, mid, c1_u32)
+            .map_err(|_| self.err())?;
+        let next_lo = self
+            .builder
+            .select(u32_ty, Some(next_lo_id), go_right, mid_plus_1, lo)
+            .map_err(|_| self.err())?;
+        debug_assert_eq!(next_lo, next_lo_id);
+        let next_hi = self
+            .builder
+            .select(u32_ty, Some(next_hi_id), go_right, hi, mid)
+            .map_err(|_| self.err())?;
+        debug_assert_eq!(next_hi, next_hi_id);
+        self.builder.branch(lbl.loop_cont).map_err(|_| self.err())?;
+        Ok(())
+    }
+
+    fn emit_candidate_check(
+        &mut self,
+        addr: Word,
+        lo: Word,
+        lbl: &VaSearchLabels,
+    ) -> Result<(Word, Word), ShaderError> {
+        let u32_ty = self.types.scalar_ty(self.builder, ScalarType::U32);
+        let u64_ty = self.types.scalar_ty(self.builder, ScalarType::U64);
+        let bool_ty = self.types.scalar_ty(self.builder, ScalarType::Bool);
+        let c0_u64 = self.types.const_u64(self.builder, 0);
+        let c3_u64 = self.types.const_u64(self.builder, 3);
+        let c4_u64 = self.types.const_u64(self.builder, 4);
+        let c_hdr = self
+            .types
+            .const_u32(self.builder, GLOBAL_VA_TABLE_HEADER_DWORDS);
+        let c_stride = self
+            .types
+            .const_u32(self.builder, GLOBAL_VA_TABLE_ENTRY_DWORDS);
+
+        self.begin_block(lbl.check_cand)?;
+        let entry_off = self
+            .builder
+            .i_mul(u32_ty, None, lo, c_stride)
+            .map_err(|_| self.err())?;
+        let base_idx = self
+            .builder
+            .i_add(u32_ty, None, c_hdr, entry_off)
+            .map_err(|_| self.err())?;
+        let start_idx = self.offset_u32(base_idx, GLOBAL_VA_TABLE_ENTRY_GUEST_START_DWORD)?;
+        let end_idx = self.offset_u32(base_idx, GLOBAL_VA_TABLE_ENTRY_GUEST_END_DWORD)?;
+        let delta_idx = self.offset_u32(base_idx, GLOBAL_VA_TABLE_ENTRY_HOST_DELTA_DWORD)?;
+
+        let guest_start = self.load_u64(start_idx)?;
+        let guest_end = self.load_u64(end_idx)?;
+        let host_delta = self.load_u64(delta_idx)?;
+
+        let ge_start = self
+            .builder
+            .u_greater_than_equal(bool_ty, None, addr, guest_start)
+            .map_err(|_| self.err())?;
+        let lt_end = self
+            .builder
+            .u_less_than(bool_ty, None, addr, guest_end)
+            .map_err(|_| self.err())?;
+        let rem = self
+            .builder
+            .i_sub(u64_ty, None, guest_end, addr)
+            .map_err(|_| self.err())?;
+        let rem_ge_4 = self
+            .builder
+            .u_greater_than_equal(bool_ty, None, rem, c4_u64)
+            .map_err(|_| self.err())?;
+        let raw_host = self
+            .builder
+            .i_add(u64_ty, None, addr, host_delta)
+            .map_err(|_| self.err())?;
+        let low_bits = self
+            .builder
+            .bitwise_and(u64_ty, None, raw_host, c3_u64)
+            .map_err(|_| self.err())?;
+        let is_aligned = self
+            .builder
+            .i_equal(bool_ty, None, low_bits, c0_u64)
+            .map_err(|_| self.err())?;
+
+        let in_span = self
+            .builder
+            .logical_and(bool_ty, None, ge_start, lt_end)
+            .map_err(|_| self.err())?;
+        let span_and_rem = self
+            .builder
+            .logical_and(bool_ty, None, in_span, rem_ge_4)
+            .map_err(|_| self.err())?;
+        let valid = self
+            .builder
+            .logical_and(bool_ty, None, span_and_rem, is_aligned)
+            .map_err(|_| self.err())?;
+
+        let cand_host = self
+            .builder
+            .select(u64_ty, None, valid, raw_host, c0_u64)
+            .map_err(|_| self.err())?;
+        let cand_rem = self
+            .builder
+            .select(u64_ty, None, valid, rem, c0_u64)
+            .map_err(|_| self.err())?;
+        self.builder
+            .branch(lbl.cand_merge)
+            .map_err(|_| self.err())?;
+        Ok((cand_host, cand_rem))
+    }
+
+    fn emit_return_merges(
+        &mut self,
+        entry_lbl: Word,
+        result_ty: Word,
+        cand_host: Word,
+        cand_rem: Word,
+        lbl: &VaSearchLabels,
+    ) -> Result<(), ShaderError> {
+        let u64_ty = self.types.scalar_ty(self.builder, ScalarType::U64);
+        let c0_u64 = self.types.const_u64(self.builder, 0);
+
+        self.begin_block(lbl.cand_merge)?;
+        let loop_host = self
+            .builder
+            .phi(
+                u64_ty,
+                None,
+                [(c0_u64, lbl.loop_merge), (cand_host, lbl.check_cand)],
+            )
+            .map_err(|_| self.err())?;
+        let loop_rem = self
+            .builder
+            .phi(
+                u64_ty,
+                None,
+                [(c0_u64, lbl.loop_merge), (cand_rem, lbl.check_cand)],
+            )
+            .map_err(|_| self.err())?;
+        self.builder.branch(lbl.exit_lbl).map_err(|_| self.err())?;
+
+        self.begin_block(lbl.exit_lbl)?;
+        let host_out = self
+            .builder
+            .phi(
+                u64_ty,
+                None,
+                [(c0_u64, entry_lbl), (loop_host, lbl.cand_merge)],
+            )
+            .map_err(|_| self.err())?;
+        let rem_out = self
+            .builder
+            .phi(
+                u64_ty,
+                None,
+                [(c0_u64, entry_lbl), (loop_rem, lbl.cand_merge)],
+            )
+            .map_err(|_| self.err())?;
+        let packed = self
+            .builder
+            .composite_construct(result_ty, None, [host_out, rem_out])
+            .map_err(|_| self.err())?;
+        self.builder.ret_value(packed).map_err(|_| self.err())?;
+        Ok(())
+    }
 }
 
 pub fn maybe_emit_resolve_global_va_fn(
@@ -356,7 +399,7 @@ pub fn maybe_emit_resolve_global_va_fn(
     types: &mut TypeCache,
     stage: ShaderStage,
     table_var: Option<Word>,
-) -> Result<Option<Word>, ShaderError> {
+) -> Result<Option<ResolveGlobalVaFn>, ShaderError> {
     let Some(table_var) = table_var else {
         return Ok(None);
     };
@@ -370,12 +413,12 @@ pub fn maybe_emit_resolve_global_va_fn(
     let u64_ty = sb.types.scalar_ty(sb.builder, ScalarType::U64);
     let bool_ty = sb.types.scalar_ty(sb.builder, ScalarType::Bool);
     let c0_u32 = sb.types.const_u32(sb.builder, 0);
-    let c0_u64 = sb.types.const_u64(sb.builder, 0);
+    let result_ty = sb.builder.type_struct([u64_ty, u64_ty]);
 
-    let fn_ty = sb.builder.type_function(u64_ty, [u64_ty]);
+    let fn_ty = sb.builder.type_function(result_ty, [u64_ty]);
     let fn_id = sb
         .builder
-        .begin_function(u64_ty, None, FunctionControl::NONE, fn_ty)
+        .begin_function(result_ty, None, FunctionControl::NONE, fn_ty)
         .map_err(|_| sb.err())?;
     let raw_addr = sb
         .builder
@@ -383,6 +426,8 @@ pub fn maybe_emit_resolve_global_va_fn(
         .map_err(|_| sb.err())?;
     let entry_lbl = sb.builder.id();
     let lbl = VaSearchLabels::alloc(sb.builder);
+    let next_lo_id = sb.builder.id();
+    let next_hi_id = sb.builder.id();
 
     let (addr, count) = sb.emit_entry_and_clamped_count(raw_addr, entry_lbl, &lbl)?;
 
@@ -392,7 +437,7 @@ pub fn maybe_emit_resolve_global_va_fn(
         .phi(
             u32_ty,
             None,
-            [(c0_u32, lbl.read_hdr), (lbl.next_lo_id, lbl.loop_cont)],
+            [(c0_u32, lbl.read_hdr), (next_lo_id, lbl.loop_cont)],
         )
         .map_err(|_| sb.err())?;
     let hi = sb
@@ -400,7 +445,7 @@ pub fn maybe_emit_resolve_global_va_fn(
         .phi(
             u32_ty,
             None,
-            [(count, lbl.read_hdr), (lbl.next_hi_id, lbl.loop_cont)],
+            [(count, lbl.read_hdr), (next_hi_id, lbl.loop_cont)],
         )
         .map_err(|_| sb.err())?;
     let has_more = sb
@@ -414,32 +459,25 @@ pub fn maybe_emit_resolve_global_va_fn(
         .branch_conditional(has_more, lbl.loop_body, lbl.loop_merge, [])
         .map_err(|_| sb.err())?;
 
-    let host_addr = sb.emit_loop_body(addr, lo, hi, &lbl)?;
+    sb.emit_branchless_loop_body(addr, lo, hi, next_lo_id, next_hi_id, &lbl)?;
 
     sb.begin_block(lbl.loop_cont)?;
     sb.builder.branch(lbl.loop_head).map_err(|_| sb.err())?;
 
     sb.begin_block(lbl.loop_merge)?;
-    let loop_result = sb
+    let in_bounds = sb
         .builder
-        .phi(
-            u64_ty,
-            None,
-            [(c0_u64, lbl.loop_head), (host_addr, lbl.found_lbl)],
-        )
+        .u_less_than(bool_ty, None, lo, count)
         .map_err(|_| sb.err())?;
-    sb.builder.branch(lbl.exit_lbl).map_err(|_| sb.err())?;
+    sb.builder
+        .selection_merge(lbl.cand_merge, SelectionControl::NONE)
+        .map_err(|_| sb.err())?;
+    sb.builder
+        .branch_conditional(in_bounds, lbl.check_cand, lbl.cand_merge, [])
+        .map_err(|_| sb.err())?;
 
-    sb.begin_block(lbl.exit_lbl)?;
-    let result = sb
-        .builder
-        .phi(
-            u64_ty,
-            None,
-            [(c0_u64, entry_lbl), (loop_result, lbl.loop_merge)],
-        )
-        .map_err(|_| sb.err())?;
-    sb.builder.ret_value(result).map_err(|_| sb.err())?;
+    let (cand_host, cand_rem) = sb.emit_candidate_check(addr, lo, &lbl)?;
+    sb.emit_return_merges(entry_lbl, result_ty, cand_host, cand_rem, &lbl)?;
     sb.builder.end_function().map_err(|_| sb.err())?;
-    Ok(Some(fn_id))
+    Ok(Some(ResolveGlobalVaFn { fn_id, result_ty }))
 }

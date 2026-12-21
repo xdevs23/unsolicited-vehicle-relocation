@@ -13,6 +13,7 @@ use uvr_shader_core::{
 use crate::cfg_order::{block_splits_inline, find_block_loop_merge, order_blocks_rpo};
 use crate::dual_analysis::compute_dual_values;
 use crate::emit_buffer_stride_table::emit_table_lookup_helpers;
+use crate::emit_global::collect_u64_add_const;
 use crate::emit_ops::{Emitter, PendingPhi, PhiHalf};
 use crate::policy::plan_lowering;
 use crate::resources::{
@@ -248,6 +249,7 @@ impl Emitter<'_> {
 
     fn emit_block(&mut self, block: &IrBlock) -> Result<(), ShaderError> {
         self.current_block = block.id;
+        self.block_resolved_va.clear();
         let entry = self.entry_label(block.id)?;
         let entered = self
             .builder
@@ -443,6 +445,7 @@ pub fn emit_module(module: &IrModule, target: &LoweringTarget) -> Result<SpirvBi
             }
         }
     }
+    let u64_add_const = collect_u64_add_const(&ordered_blocks, &const_ints);
 
     let mut emitter = Emitter {
         stage,
@@ -454,6 +457,7 @@ pub fn emit_module(module: &IrModule, target: &LoweringTarget) -> Result<SpirvBi
         values: BTreeMap::new(),
         dual_values,
         const_ints,
+        u64_add_const,
         entry_labels,
         edge_exits: BTreeMap::new(),
         current_block: module.entry_block,
@@ -461,6 +465,7 @@ pub fn emit_module(module: &IrModule, target: &LoweringTarget) -> Result<SpirvBi
         pending_phis: Vec::new(),
         padded_active_mask: None,
         resolve_global_va_fn,
+        block_resolved_va: BTreeMap::new(),
         hoisted_buffer_strides: BTreeMap::new(),
     };
 
