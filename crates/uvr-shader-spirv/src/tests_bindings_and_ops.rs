@@ -24,93 +24,109 @@ fn splat_vec(id: u32, lanes: u8, scalar: ScalarType, elem: u32) -> IrInst {
     )
 }
 
+fn single_block_module(
+    stage: ShaderStage,
+    wave_size: WaveSize,
+    workgroup_size: [u32; 3],
+    bindings: Vec<uvr_shader_core::ResourceBinding>,
+    instructions: Vec<IrInst>,
+) -> IrModule {
+    IrModule {
+        stage,
+        hw_stage: stage,
+        wave_size,
+        workgroup_size,
+        entry_block: BlockId(0),
+        bindings,
+        root_argument_layout: uvr_shader_core::RootArgumentLayout::default(),
+        mesh: None,
+        blocks: vec![IrBlock {
+            id: BlockId(0),
+            instructions,
+        }],
+    }
+}
+
 fn build_binding_zero_compute_module() -> IrModule {
     let u32_t = IrType::Scalar(ScalarType::U32);
     let texel_ty = vec_ty(4, ScalarType::F32);
-    IrModule {
-        stage: ShaderStage::Compute,
-        hw_stage: ShaderStage::Compute,
-        wave_size: WaveSize::Wave32,
-        workgroup_size: [64, 1, 1],
-        entry_block: BlockId(0),
-        bindings: vec![
+    single_block_module(
+        ShaderStage::Compute,
+        WaveSize::Wave32,
+        [64, 1, 1],
+        vec![
             fixed_binding(0, 0, ResourceKind::StorageBuffer),
             fixed_binding(1, 0, ResourceKind::SampledTexture),
             fixed_binding(2, 0, ResourceKind::Sampler),
             fixed_binding(3, 0, ResourceKind::StorageTexture),
         ],
-        root_argument_layout: uvr_shader_core::RootArgumentLayout::default(),
-        mesh: None,
-        blocks: vec![IrBlock {
-            id: BlockId(0),
-            instructions: vec![
-                val(0, u32_t, IrOp::Const { bits: 0 }),
-                val(
-                    1,
-                    u32_t,
-                    IrOp::BufferLoad {
-                        binding_index: 0,
-                        byte_offset: ValueId(0),
-                    },
-                ),
-                val(
-                    2,
-                    IrType::Scalar(ScalarType::F32),
-                    IrOp::Convert { value: ValueId(1) },
-                ),
-                splat_vec(3, 2, ScalarType::F32, 2),
-                splat_vec(4, 2, ScalarType::U32, 0),
-                splat_vec(8, 3, ScalarType::U32, 0),
-                val(
-                    5,
-                    texel_ty,
-                    IrOp::ImageSample {
-                        texture_binding: 0,
-                        sampler: uvr_shader_core::SamplerRef::Binding(0),
-                        dim: ImageDim::D2,
-                        coords: ValueId(3),
-                        lod: ImageSampleLod::Implicit,
-                        dref: None,
-                        const_offset: None,
-                    },
-                ),
-                val(
-                    6,
-                    texel_ty,
-                    IrOp::ImageLoad {
-                        texture_binding: 0,
-                        dim: ImageDim::D2,
-                        coords: ValueId(4),
-                        sample: None,
-                    },
-                ),
-                val(
-                    7,
-                    texel_ty,
-                    IrOp::Binary {
-                        op: BinaryOp::Add,
-                        lhs: ValueId(5),
-                        rhs: ValueId(6),
-                    },
-                ),
-                void_op(IrOp::ImageStore {
-                    texture_binding: 0,
-                    dim: ImageDim::D2Array,
-                    coords: ValueId(8),
-                    sample: None,
-                    value: ValueId(7),
-                    predicate: None,
-                }),
-                void_op(IrOp::BufferStore {
+        vec![
+            val(0, u32_t, IrOp::Const { bits: 0 }),
+            val(
+                1,
+                u32_t,
+                IrOp::BufferLoad {
                     binding_index: 0,
                     byte_offset: ValueId(0),
-                    value: ValueId(1),
-                    predicate: None,
-                }),
-                void_op(IrOp::Return),
-            ],
-        }],
-    }
+                },
+            ),
+            val(
+                2,
+                IrType::Scalar(ScalarType::F32),
+                IrOp::Convert { value: ValueId(1) },
+            ),
+            splat_vec(3, 2, ScalarType::F32, 2),
+            splat_vec(4, 2, ScalarType::U32, 0),
+            splat_vec(8, 3, ScalarType::U32, 0),
+            val(
+                5,
+                texel_ty,
+                IrOp::ImageSample {
+                    texture_binding: 0,
+                    sampler: uvr_shader_core::SamplerRef::Binding(0),
+                    dim: ImageDim::D2,
+                    coords: ValueId(3),
+                    lod: ImageSampleLod::Implicit,
+                    dref: None,
+                    const_offset: None,
+                },
+            ),
+            val(
+                6,
+                texel_ty,
+                IrOp::ImageLoad {
+                    texture_binding: 0,
+                    dim: ImageDim::D2,
+                    coords: ValueId(4),
+                    sample: None,
+                },
+            ),
+            val(
+                7,
+                texel_ty,
+                IrOp::Binary {
+                    op: BinaryOp::Add,
+                    lhs: ValueId(5),
+                    rhs: ValueId(6),
+                },
+            ),
+            void_op(IrOp::ImageStore {
+                texture_binding: 0,
+                dim: ImageDim::D2Array,
+                coords: ValueId(8),
+                sample: None,
+                value: ValueId(7),
+                predicate: None,
+            }),
+            void_op(IrOp::BufferStore {
+                binding_index: 0,
+                byte_offset: ValueId(0),
+                value: ValueId(1),
+                predicate: None,
+            }),
+            void_op(IrOp::Return),
+        ],
+    )
 }
 
 #[test]
@@ -147,50 +163,36 @@ fn emits_compute_with_binding_zero_as_buffer_sampled_sampler_and_storage_texture
 #[test]
 fn emits_storage_only_image_load_and_store_on_same_binding_zero() {
     let u32_t = IrType::Scalar(ScalarType::U32);
-    let icoord_ty = vec_ty(2, ScalarType::U32);
     let texel_ty = vec_ty(4, ScalarType::F32);
-    let module = IrModule {
-        stage: ShaderStage::Compute,
-        hw_stage: ShaderStage::Compute,
-        wave_size: WaveSize::Wave32,
-        workgroup_size: [32, 1, 1],
-        entry_block: BlockId(0),
-        bindings: vec![fixed_binding(0, 0, ResourceKind::StorageTexture)],
-        root_argument_layout: uvr_shader_core::RootArgumentLayout::default(),
-        mesh: None,
-        blocks: vec![IrBlock {
-            id: BlockId(0),
-            instructions: vec![
-                val(0, u32_t, IrOp::Const { bits: 0 }),
-                val(
-                    1,
-                    icoord_ty,
-                    IrOp::Construct {
-                        elements: vec![ValueId(0), ValueId(0)],
-                    },
-                ),
-                val(
-                    2,
-                    texel_ty,
-                    IrOp::ImageLoad {
-                        texture_binding: 0,
-                        dim: ImageDim::D2,
-                        coords: ValueId(1),
-                        sample: None,
-                    },
-                ),
-                void_op(IrOp::ImageStore {
+    let module = single_block_module(
+        ShaderStage::Compute,
+        WaveSize::Wave32,
+        [32, 1, 1],
+        vec![fixed_binding(0, 0, ResourceKind::StorageTexture)],
+        vec![
+            val(0, u32_t, IrOp::Const { bits: 0 }),
+            splat_vec(1, 2, ScalarType::U32, 0),
+            val(
+                2,
+                texel_ty,
+                IrOp::ImageLoad {
                     texture_binding: 0,
                     dim: ImageDim::D2,
                     coords: ValueId(1),
                     sample: None,
-                    value: ValueId(2),
-                    predicate: None,
-                }),
-                void_op(IrOp::Return),
-            ],
-        }],
-    };
+                },
+            ),
+            void_op(IrOp::ImageStore {
+                texture_binding: 0,
+                dim: ImageDim::D2,
+                coords: ValueId(1),
+                sample: None,
+                value: ValueId(2),
+                predicate: None,
+            }),
+            void_op(IrOp::Return),
+        ],
+    );
 
     let Ok(bin) = emit_via_registry(&module, &target_wave32_max()) else {
         panic!("storage-only image load and store on binding 0 must emit");
@@ -329,24 +331,17 @@ fn atomic_tail_insts() -> Vec<uvr_shader_core::IrInst> {
 fn build_gather_and_atomic_module() -> IrModule {
     let mut instructions = gather_insts();
     instructions.extend(atomic_tail_insts());
-    IrModule {
-        stage: ShaderStage::Compute,
-        hw_stage: ShaderStage::Compute,
-        wave_size: WaveSize::Wave64,
-        workgroup_size: [64, 1, 1],
-        entry_block: BlockId(0),
-        bindings: vec![
+    single_block_module(
+        ShaderStage::Compute,
+        WaveSize::Wave64,
+        [64, 1, 1],
+        vec![
             fixed_binding(0, 0, ResourceKind::StorageBuffer),
             fixed_binding(1, 0, ResourceKind::SampledTexture),
             fixed_binding(2, 0, ResourceKind::Sampler),
         ],
-        root_argument_layout: uvr_shader_core::RootArgumentLayout::default(),
-        mesh: None,
-        blocks: vec![IrBlock {
-            id: BlockId(0),
-            instructions,
-        }],
-    }
+        instructions,
+    )
 }
 
 #[test]
@@ -370,76 +365,60 @@ fn emits_image_gather_with_and_without_const_offset_and_buffer_atomics() {
 fn emits_vertex_ubyte_unpack_convert_and_clamp_sequence() {
     let u32_t = IrType::Scalar(ScalarType::U32);
     let f32_t = IrType::Scalar(ScalarType::F32);
-    let texel_ty = IrType::Vector {
-        lanes: 4,
-        scalar: ScalarType::F32,
-    };
-    let module = IrModule {
-        stage: ShaderStage::Vertex,
-        hw_stage: ShaderStage::Vertex,
-        wave_size: WaveSize::Wave32,
-        workgroup_size: [1, 1, 1],
-        entry_block: BlockId(0),
-        bindings: vec![fixed_binding(0, 0, ResourceKind::StorageBuffer)],
-        root_argument_layout: uvr_shader_core::RootArgumentLayout::default(),
-        mesh: None,
-        blocks: vec![IrBlock {
-            id: BlockId(0),
-            instructions: vec![
-                val(0, u32_t, IrOp::Const { bits: 0 }),
-                val(
-                    1,
-                    u32_t,
-                    IrOp::BufferLoad {
-                        binding_index: 0,
-                        byte_offset: ValueId(0),
-                    },
-                ),
-                val(2, u32_t, IrOp::Const { bits: 8 }),
-                val(3, u32_t, IrOp::Const { bits: 0xFF }),
-                val(
-                    4,
-                    u32_t,
-                    IrOp::Binary {
-                        op: BinaryOp::ShrLogical,
-                        lhs: ValueId(1),
-                        rhs: ValueId(2),
-                    },
-                ),
-                val(
-                    5,
-                    u32_t,
-                    IrOp::Binary {
-                        op: BinaryOp::BitAnd,
-                        lhs: ValueId(4),
-                        rhs: ValueId(3),
-                    },
-                ),
-                val(6, f32_t, IrOp::Convert { value: ValueId(5) }),
-                val(
-                    7,
-                    f32_t,
-                    IrOp::Unary {
-                        op: UnaryOp::Saturate,
-                        value: ValueId(6),
-                    },
-                ),
-                val(
-                    8,
-                    texel_ty,
-                    IrOp::Construct {
-                        elements: vec![ValueId(7), ValueId(7), ValueId(7), ValueId(7)],
-                    },
-                ),
-                void_op(IrOp::StoreOutput {
-                    location: 0,
-                    value: ValueId(8),
-                    predicate: None,
-                }),
-                void_op(IrOp::Return),
-            ],
-        }],
-    };
+    let ops = vec![
+        val(0, u32_t, IrOp::Const { bits: 0 }),
+        val(
+            1,
+            u32_t,
+            IrOp::BufferLoad {
+                binding_index: 0,
+                byte_offset: ValueId(0),
+            },
+        ),
+        val(2, u32_t, IrOp::Const { bits: 8 }),
+        val(3, u32_t, IrOp::Const { bits: 0xFF }),
+        val(
+            4,
+            u32_t,
+            IrOp::Binary {
+                op: BinaryOp::ShrLogical,
+                lhs: ValueId(1),
+                rhs: ValueId(2),
+            },
+        ),
+        val(
+            5,
+            u32_t,
+            IrOp::Binary {
+                op: BinaryOp::BitAnd,
+                lhs: ValueId(4),
+                rhs: ValueId(3),
+            },
+        ),
+        val(6, f32_t, IrOp::Convert { value: ValueId(5) }),
+        val(
+            7,
+            f32_t,
+            IrOp::Unary {
+                op: UnaryOp::Saturate,
+                value: ValueId(6),
+            },
+        ),
+        splat_vec(8, 4, ScalarType::F32, 7),
+        void_op(IrOp::StoreOutput {
+            location: 0,
+            value: ValueId(8),
+            predicate: None,
+        }),
+        void_op(IrOp::Return),
+    ];
+    let module = single_block_module(
+        ShaderStage::Vertex,
+        WaveSize::Wave32,
+        [1, 1, 1],
+        vec![fixed_binding(0, 0, ResourceKind::StorageBuffer)],
+        ops,
+    );
 
     let Ok(bin) = emit_via_registry(&module, &target_wave32_max()) else {
         panic!("vertex ubyte convert and clamp sequence must emit");
@@ -474,26 +453,19 @@ fn emits_vec4_fragment_input_load_with_extract_for_vintrp_interface() {
         value: ValueId(2),
         predicate: None,
     };
-    let module = IrModule {
-        stage: ShaderStage::Fragment,
-        hw_stage: ShaderStage::Fragment,
-        wave_size: WaveSize::Wave32,
-        workgroup_size: [1, 1, 1],
-        entry_block: BlockId(0),
-        bindings: Vec::new(),
-        root_argument_layout: uvr_shader_core::RootArgumentLayout::default(),
-        mesh: None,
-        blocks: vec![IrBlock {
-            id: BlockId(0),
-            instructions: vec![
-                val(0, vec4_f32, load),
-                val(1, f32_t, extract),
-                val(2, vec4_f32, construct),
-                void_op(store),
-                void_op(IrOp::Return),
-            ],
-        }],
-    };
+    let module = single_block_module(
+        ShaderStage::Fragment,
+        WaveSize::Wave32,
+        [1, 1, 1],
+        Vec::new(),
+        vec![
+            val(0, vec4_f32, load),
+            val(1, f32_t, extract),
+            val(2, vec4_f32, construct),
+            void_op(store),
+            void_op(IrOp::Return),
+        ],
+    );
     let Ok(bin) = emit_via_registry(&module, &target_wave32_max()) else {
         panic!("vec4 fragment input shader must emit");
     };
