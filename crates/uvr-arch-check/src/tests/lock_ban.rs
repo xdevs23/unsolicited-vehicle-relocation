@@ -42,30 +42,25 @@ fn setup_lock_ban_workspace(label: &str) -> TempWorkspace {
 }
 
 #[test]
-fn valid_allowlisted_lock_ban_setup_passes() -> Result<(), ArchCheckError> {
+fn valid_lock_ban_setup_passes() -> Result<(), ArchCheckError> {
     let ws = setup_lock_ban_workspace("lock-ban-valid");
-    ws.write_file("crates/legacy-crate/clippy.toml", "disallowed-types = []\n");
     ws.write_file(
         "crates/clean-crate/src/lib.rs",
         "pub fn literals() -> (char, &'static str, &'static str) {\n    ('\\'', \"#[allow(clippy::all)]\", r#\"#![expect(clippy::disallowed_methods)]\"#)\n}\n",
     );
 
-    assert_eq!(
-        ws.check_with_allowlist(&["crates/legacy-crate/clippy.toml"])?,
-        CheckVerdict::Pass
-    );
+    assert_eq!(ws.check()?, CheckVerdict::Pass);
     Ok(())
 }
 
 #[test]
 fn rejects_unauthorized_clippy_toml_and_hidden_dotfile() -> Result<(), ArchCheckError> {
     let ws = setup_lock_ban_workspace("lock-ban-unauth-config");
-    ws.write_file("crates/legacy-crate/clippy.toml", "disallowed-types = []\n");
     ws.write_file("crates/clean-crate/clippy.toml", "disallowed-types = []\n");
     ws.write_file("crates/clean-crate/.clippy.toml", "disallowed-types = []\n");
 
     assert_eq!(
-        ws.check_with_allowlist(&["crates/legacy-crate/clippy.toml"])?,
+        ws.check()?,
         CheckVerdict::Violations(vec![
             Violation::UnauthorizedClippyConfig {
                 path: PathBuf::from("crates/clean-crate/.clippy.toml"),
@@ -101,7 +96,7 @@ fn rejects_suppression_bypasses_raw_idents_escaped_quotes_and_groups() -> Result
 
     let path = PathBuf::from("crates/clean-crate/src/lib.rs");
     assert_eq!(
-        ws.check_with_allowlist(&[])?,
+        ws.check()?,
         CheckVerdict::Violations(vec![
             Violation::ForbiddenLockBanSuppression {
                 path: path.clone(),
@@ -208,14 +203,11 @@ fn rejects_empty_or_missing_root_clippy_and_weak_workspace_lints() -> Result<(),
         actual: None,
     });
 
-    assert_eq!(
-        ws.check_with_allowlist(&[])?,
-        CheckVerdict::Violations(expected)
-    );
+    assert_eq!(ws.check()?, CheckVerdict::Violations(expected));
 
     ws.remove_file("clippy.toml");
     assert_eq!(
-        ws.check_with_allowlist(&[])?,
+        ws.check()?,
         CheckVerdict::Violations(vec![
             Violation::MissingRequiredClippyConfig {
                 path: PathBuf::from("clippy.toml"),
@@ -273,7 +265,7 @@ fn scans_member_target_subdirs_non_crates_members_and_ignores_symlink_loops()
     }
 
     assert_eq!(
-        ws.check_with_allowlist(&[])?,
+        ws.check()?,
         CheckVerdict::Violations(vec![
             Violation::ForbiddenLockBanSuppression {
                 path: PathBuf::from("crates/clean-crate/src/target/mod.rs"),
@@ -288,19 +280,6 @@ fn scans_member_target_subdirs_non_crates_members_and_ignores_symlink_loops()
                 lint: ForbiddenClippyLint::DisallowedMethods,
             },
         ])
-    );
-    Ok(())
-}
-
-#[test]
-fn rejects_stale_allowlist_entry_when_clippy_toml_removed() -> Result<(), ArchCheckError> {
-    let ws = setup_lock_ban_workspace("lock-ban-stale");
-
-    assert_eq!(
-        ws.check_with_allowlist(&["crates/legacy-crate/clippy.toml"])?,
-        CheckVerdict::Violations(vec![Violation::StaleLockMigrationAllowlistEntry {
-            path: PathBuf::from("crates/legacy-crate/clippy.toml"),
-        }])
     );
     Ok(())
 }

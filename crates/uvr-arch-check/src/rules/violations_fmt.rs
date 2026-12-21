@@ -110,7 +110,6 @@ impl Violation {
             | Self::MissingRequiredClippyConfig { .. }
             | Self::MissingMandatoryClippyBan { .. }
             | Self::MissingOrWeakWorkspaceLockBanLint { .. }
-            | Self::StaleLockMigrationAllowlistEntry { .. }
             | Self::ForbiddenLockBanSuppression { .. } => Ok(()),
         }
     }
@@ -119,7 +118,7 @@ impl Violation {
         match self {
             Self::UnauthorizedClippyConfig { path } => write!(
                 f,
-                "unauthorized clippy configuration file {} is not in the workspace lock-ban allowlist",
+                "unauthorized clippy configuration file {} is not permitted outside the root and uvr-actor configs",
                 path.display()
             ),
             Self::MissingRequiredClippyConfig { path } => write!(
@@ -142,11 +141,6 @@ impl Violation {
                     "[workspace.lints.clippy].{lint} is missing, must be \"deny\" or \"forbid\""
                 ),
             },
-            Self::StaleLockMigrationAllowlistEntry { path } => write!(
-                f,
-                "stale TEMPORARY_LOCK_MIGRATION_ALLOWLIST entry {} no longer exists on disk",
-                path.display()
-            ),
             Self::ForbiddenLockBanSuppression {
                 path,
                 line,
@@ -234,7 +228,6 @@ impl fmt::Display for Violation {
             | Self::MissingRequiredClippyConfig { .. }
             | Self::MissingMandatoryClippyBan { .. }
             | Self::MissingOrWeakWorkspaceLockBanLint { .. }
-            | Self::StaleLockMigrationAllowlistEntry { .. }
             | Self::ForbiddenLockBanSuppression { .. } => self.fmt_lock_ban(f),
         }
     }

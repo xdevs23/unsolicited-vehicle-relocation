@@ -53,8 +53,6 @@ pub const MANDATORY_DISALLOWED_METHODS: &[&str] = &[
 
 const MANDATORY_WORKSPACE_CLIPPY_LINTS: &[&str] = &["disallowed_types", "disallowed_methods"];
 
-pub const TEMPORARY_LOCK_MIGRATION_ALLOWLIST: &[&str] = &[];
-
 #[derive(Debug, Deserialize)]
 struct ClippyConfigFile {
     #[serde(default, rename = "disallowed-types")]
@@ -223,14 +221,9 @@ pub fn check_lock_ban(
     workspace_root: &Path,
     workspace: &WorkspaceSection,
     metadata: &Metadata,
-    migration_allowlist: &[&str],
     violations: &mut Vec<Violation>,
 ) -> Result<(), ArchCheckError> {
-    let mut allowed_configs = BTreeSet::new();
-    allowed_configs.extend([ROOT_CLIPPY_CONFIG, ACTOR_CLIPPY_CONFIG]);
-    for &entry in migration_allowlist {
-        allowed_configs.extend([entry]);
-    }
+    let allowed_configs = BTreeSet::from([ROOT_CLIPPY_CONFIG, ACTOR_CLIPPY_CONFIG]);
 
     let mut found_configs = Vec::new();
     collect_clippy_configs(workspace_root, workspace_root, true, &mut found_configs)?;
@@ -260,16 +253,6 @@ pub fn check_lock_ban(
         violations.push(Violation::MissingRequiredClippyConfig {
             path: PathBuf::from(ACTOR_CLIPPY_CONFIG),
         });
-    }
-
-    let mut sorted_allowlist: Vec<&str> = migration_allowlist.to_vec();
-    sorted_allowlist.sort_unstable();
-    for entry in sorted_allowlist {
-        if !workspace_root.join(entry).is_file() {
-            violations.push(Violation::StaleLockMigrationAllowlistEntry {
-                path: PathBuf::from(entry),
-            });
-        }
     }
 
     let mut member_roots = BTreeSet::new();

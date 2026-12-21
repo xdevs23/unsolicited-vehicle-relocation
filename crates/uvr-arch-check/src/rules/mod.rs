@@ -29,7 +29,6 @@ pub struct CheckConfig {
     pub manifest_path: Option<PathBuf>,
     pub offline: bool,
     pub locked: bool,
-    pub lock_migration_allowlist: &'static [&'static str],
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -60,13 +59,7 @@ pub fn check_workspace(config: &CheckConfig) -> Result<CheckVerdict, ArchCheckEr
     check_implementation_boundaries(&graph, &mut violations);
     check_registry_boundaries(&graph, &mut violations);
     check_composition_and_test_support(&graph, &mut violations);
-    check_lock_ban(
-        workspace_root,
-        &workspace,
-        &metadata,
-        config.lock_migration_allowlist,
-        &mut violations,
-    )?;
+    check_lock_ban(workspace_root, &workspace, &metadata, &mut violations)?;
 
     if violations.is_empty() {
         Ok(CheckVerdict::Pass)

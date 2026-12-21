@@ -82,18 +82,10 @@ impl TempWorkspace {
     }
 
     pub(super) fn check(&self) -> Result<CheckVerdict, ArchCheckError> {
-        self.check_with_allowlist(&[])
-    }
-
-    pub(super) fn check_with_allowlist(
-        &self,
-        lock_migration_allowlist: &'static [&'static str],
-    ) -> Result<CheckVerdict, ArchCheckError> {
         check_workspace(&CheckConfig {
             manifest_path: Some(self.manifest_path()),
             offline: true,
             locked: false,
-            lock_migration_allowlist,
         })
     }
 }

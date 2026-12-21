@@ -262,9 +262,6 @@ pub enum Violation {
         lint: String,
         actual: Option<LintLevel>,
     },
-    StaleLockMigrationAllowlistEntry {
-        path: PathBuf,
-    },
     ForbiddenLockBanSuppression {
         path: PathBuf,
         line: usize,
