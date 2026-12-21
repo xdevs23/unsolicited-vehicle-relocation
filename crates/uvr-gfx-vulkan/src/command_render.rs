@@ -55,23 +55,19 @@ pub(crate) fn collect_pass_descriptor_transitions(
     desired
 }
 
-fn pretransition_pass_descriptors(
-    rec: &mut RecordState<'_>,
+fn resolve_pass_descriptor_transitions(
+    rec: &RecordState<'_>,
     attachments: &[ImageHandle],
     upcoming: &[RecordedGpuOp],
-) -> Result<(), VulkanError> {
-    let desired = collect_pass_descriptor_transitions(attachments, upcoming, |bind| {
+) -> Vec<(ImageHandle, vk::ImageLayout)> {
+    collect_pass_descriptor_transitions(attachments, upcoming, |bind| {
         rec.pipelines
             .lookup_pipeline_bundle(bind.pipeline)
             .ok()
             .map(|bundle| {
                 resolve_descriptor_bindings_for_images(&bundle.bindings, &bind.writes, rec.images)
             })
-    });
-    for (image, layout) in desired {
-        rec.transition_image(image, layout)?;
-    }
-    Ok(())
+    })
 }
 
 pub fn record_begin_rendering(
@@ -86,6 +82,7 @@ pub fn record_begin_rendering(
 fn prepare_color_attachments<'a>(
     rec: &mut RecordState<'_>,
     color_attachments: &[RenderingAttachment],
+    pass_descriptors: &[(ImageHandle, vk::ImageLayout)],
     attachments: &mut Vec<ImageHandle>,
     fallback_extent: &mut Option<vk::Extent2D>,
     pass_layer_count: &mut Option<u32>,
@@ -109,11 +106,16 @@ fn prepare_color_attachments<'a>(
         rec.note_tickets(tickets)?;
         rec.touched_images.push(att.image);
         attachments.push(att.image);
-        rec.transition_image(att.image, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)?;
+        let att_layout = if pass_descriptors.iter().any(|&(img, _)| img == att.image) {
+            vk::ImageLayout::GENERAL
+        } else {
+            vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL
+        };
+        rec.transition_image(att.image, att_layout)?;
         color_infos.push(
             vk::RenderingAttachmentInfo::default()
                 .image_view(view)
-                .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                .image_layout(att_layout)
                 .load_op(vk::AttachmentLoadOp::LOAD)
                 .store_op(vk::AttachmentStoreOp::STORE),
         );
@@ -128,6 +130,7 @@ pub fn record_begin_rendering_subresource(
 ) -> Result<(), VulkanError> {
     rec.close_render_pass();
 
+    let pass_descriptors = resolve_pass_descriptor_transitions(rec, &[], upcoming);
     let mut attachments = Vec::with_capacity(
         pass.color_attachments.len() + usize::from(pass.depth_stencil.is_some()),
     );
@@ -136,6 +139,7 @@ pub fn record_begin_rendering_subresource(
     let color_infos = prepare_color_attachments(
         rec,
         &pass.color_attachments,
+        &pass_descriptors,
         &mut attachments,
         &mut fallback_extent,
         &mut pass_layer_count,
@@ -161,10 +165,15 @@ pub fn record_begin_rendering_subresource(
         rec.note_tickets(tickets)?;
         rec.touched_images.push(ds.image);
         attachments.push(ds.image);
-        rec.transition_image(ds.image, vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL)?;
+        let ds_layout = if pass_descriptors.iter().any(|&(img, _)| img == ds.image) {
+            vk::ImageLayout::GENERAL
+        } else {
+            vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL
+        };
+        rec.transition_image(ds.image, ds_layout)?;
         let attachment = vk::RenderingAttachmentInfo::default()
             .image_view(view)
-            .image_layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
+            .image_layout(ds_layout)
             .load_op(vk::AttachmentLoadOp::LOAD)
             .store_op(vk::AttachmentStoreOp::STORE);
         if aspect.contains(vk::ImageAspectFlags::DEPTH) {
@@ -175,7 +184,11 @@ pub fn record_begin_rendering_subresource(
         }
     }
 
-    pretransition_pass_descriptors(rec, &attachments, upcoming)?;
+    for (image, layout) in pass_descriptors {
+        if !attachments.contains(&image) {
+            rec.transition_image(image, layout)?;
+        }
+    }
 
     let default_extent = fallback_extent.unwrap_or(vk::Extent2D {
         width: 1,

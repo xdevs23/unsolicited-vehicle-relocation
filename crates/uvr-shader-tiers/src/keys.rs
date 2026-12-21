@@ -159,9 +159,10 @@ pub fn emitted_stage_cache_key(
     bytecode_digest: ContentDigest,
     root_layout: Option<&RootArgumentLayout>,
     inline_remap: &[(u32, u32)],
+    dual_src_blend: bool,
 ) -> Result<ContentDigest, GfxError> {
     let mut hasher = blake3::Hasher::new();
-    let mut h = hasher.update(b"uvr-emitted-stage-v4");
+    let mut h = hasher.update(b"uvr-emitted-stage-v5");
     h = feed_u8(h, stage.rank());
     h = h.update(bytecode_digest.as_bytes());
     h = feed_root_argument_layout(h, root_layout)?;
@@ -170,6 +171,7 @@ pub fn emitted_stage_cache_key(
         h = feed_u32(h, old_binding);
         h = feed_u32(h, new_binding);
     }
+    h = feed_bool(h, dual_src_blend);
     Ok(ContentDigest::from_bytes(*h.finalize().as_bytes()))
 }
 

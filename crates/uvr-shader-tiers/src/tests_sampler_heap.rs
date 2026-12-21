@@ -339,8 +339,14 @@ fn stage_cache_key_distinguishes_descriptor_table_size_and_heap_class() {
     assert_ne!(k_res4, k_unb);
     assert_ne!(k_res4, k_samp4);
     assert_ne!(
-        emitted_stage_cache_key(ShaderStage::Fragment, digest, Some(&constants_only), &[]),
-        emitted_stage_cache_key(ShaderStage::Fragment, digest, None, &[])
+        emitted_stage_cache_key(
+            ShaderStage::Fragment,
+            digest,
+            Some(&constants_only),
+            &[],
+            false
+        ),
+        emitted_stage_cache_key(ShaderStage::Fragment, digest, None, &[], false)
     );
 }
 

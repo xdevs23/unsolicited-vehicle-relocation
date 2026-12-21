@@ -241,6 +241,18 @@ pub struct PipelineBlendSummary {
     pub render_targets: [RenderTargetBlendSummary; 8],
 }
 
+impl PipelineBlendSummary {
+    #[must_use]
+    pub const fn uses_dual_src_blend(&self) -> bool {
+        let rt = self.render_targets[0];
+        rt.blend_enable
+            && (rt.src_blend.is_dual_src()
+                || rt.dst_blend.is_dual_src()
+                || rt.src_blend_alpha.is_dual_src()
+                || rt.dst_blend_alpha.is_dual_src())
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PipelineRasterizerSummary {
     pub fill_mode: FillMode,

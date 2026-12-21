@@ -306,6 +306,14 @@ pub(crate) fn plan_custom_sampled_view(
     )))
 }
 
+const fn srgb_to_linear_storage_format(format: vk::Format) -> Option<vk::Format> {
+    match format {
+        vk::Format::R8G8B8A8_SRGB => Some(vk::Format::R8G8B8A8_UNORM),
+        vk::Format::B8G8R8A8_SRGB => Some(vk::Format::B8G8R8A8_UNORM),
+        _ => None,
+    }
+}
+
 pub(crate) fn plan_custom_storage_view(
     src: &CustomViewSource,
     spec: Option<ImageViewSpec>,
@@ -340,12 +348,21 @@ pub(crate) fn plan_custom_storage_view(
             ImageViewIncompatibility::ViewTypeMismatch,
         ));
     };
-    let format = apply_component_type(
+    let mut format = apply_component_type(
         src.mutable_view_policy,
         base_format,
         src.aspect,
         expected_component,
     );
+    if let Some(linear) = srgb_to_linear_storage_format(format) {
+        if src.mutable_view_policy.allows_format(linear) || src.vk_format == linear {
+            format = linear;
+        } else {
+            return Ok(ImageViewPlan::Incompatible(
+                ImageViewIncompatibility::MissingUsage,
+            ));
+        }
+    }
     if !matches_expected_component(format, src.aspect, expected_component) {
         return Ok(ImageViewPlan::Incompatible(
             ImageViewIncompatibility::ComponentTypeMismatch,

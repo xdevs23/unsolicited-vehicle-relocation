@@ -196,12 +196,18 @@ pub fn declare_io_and_builtins(
             .extend([(location, InterfaceVar { var, var_ir_ty })]);
     }
 
+    let dual_src = stage == ShaderStage::Fragment && plan.dual_src_blend();
     for (&location, &orig_ty) in &plan.usage.outputs {
         let var_ir_ty = widen_interface_type(orig_ty);
         let ty_id = types.ir_type(builder, var_ir_ty)?;
         let ptr_ty = types.pointer_ty(builder, StorageClass::Output, ty_id);
         let var = builder.variable(ptr_ty, None, StorageClass::Output, None);
-        builder.decorate(var, Decoration::Location, [Operand::LiteralBit32(location)]);
+        if dual_src && location <= 1 {
+            builder.decorate(var, Decoration::Location, [Operand::LiteralBit32(0)]);
+            builder.decorate(var, Decoration::Index, [Operand::LiteralBit32(location)]);
+        } else {
+            builder.decorate(var, Decoration::Location, [Operand::LiteralBit32(location)]);
+        }
         res.interface_vars.push(var);
         res.outputs
             .extend([(location, InterfaceVar { var, var_ir_ty })]);

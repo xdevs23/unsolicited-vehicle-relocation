@@ -195,7 +195,7 @@ fn custom_storage_and_attachment_plans_honor_subresources_and_cache() {
         plan_custom_storage_view(&src, Some(uav_spec), Some(ImageComponentType::Float), None),
         Ok(ImageViewPlan::Custom(ResolvedImageViewKey::new(
             vk::ImageViewType::TYPE_2D_ARRAY,
-            vk::Format::R8G8B8A8_SRGB,
+            vk::Format::R8G8B8A8_UNORM,
             vk::ImageAspectFlags::COLOR,
             vk::ComponentMapping::default(),
             sliced_rtv,

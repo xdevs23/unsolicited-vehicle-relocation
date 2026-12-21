@@ -94,6 +94,12 @@ impl LoweringPlan {
     }
 
     #[must_use]
+    pub const fn dual_src_blend(&self) -> bool {
+        self.active_features
+            .contains(LoweringFeatureFlags::DUAL_SRC_BLEND)
+    }
+
+    #[must_use]
     pub const fn use_storage_image_multisample(&self) -> bool {
         self.active_features
             .contains(LoweringFeatureFlags::STORAGE_IMAGE_MULTISAMPLE)
@@ -250,7 +256,10 @@ pub fn plan_lowering(
         }
     }
 
-    let active_features = usage.feature_needs.intersection(target.features);
+    let mut active_features = usage.feature_needs.intersection(target.features);
+    if stage == ShaderStage::Fragment && target.dual_src_blend() {
+        active_features.insert(LoweringFeatureFlags::DUAL_SRC_BLEND);
+    }
     let shared_mem_words = match module.mesh.as_ref() {
         Some(mesh) if stage == ShaderStage::Mesh && mesh.lds_bytes > 0 => {
             mesh.lds_bytes.div_ceil(4).max(1)

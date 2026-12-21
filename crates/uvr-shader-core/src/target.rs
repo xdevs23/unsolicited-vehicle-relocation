@@ -19,6 +19,7 @@ bitflags! {
         const SAMPLER_HEAP_INDEXING = 1 << 7;
         const BUFFER_DEVICE_ADDRESS = 1 << 8;
         const MESH_SHADERS = 1 << 9;
+        const DUAL_SRC_BLEND = 1 << 10;
     }
 }
 
@@ -154,6 +155,18 @@ impl LoweringTarget {
     #[must_use]
     pub const fn supports_mesh_shaders(&self) -> bool {
         self.features.contains(LoweringFeatureFlags::MESH_SHADERS)
+    }
+
+    #[must_use]
+    pub const fn dual_src_blend(&self) -> bool {
+        self.features.contains(LoweringFeatureFlags::DUAL_SRC_BLEND)
+    }
+
+    #[must_use]
+    pub fn with_dual_src_blend(mut self, enabled: bool) -> Self {
+        self.features
+            .set(LoweringFeatureFlags::DUAL_SRC_BLEND, enabled);
+        self
     }
 }
 

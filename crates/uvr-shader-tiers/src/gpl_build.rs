@@ -203,16 +203,24 @@ impl PipelineBuilder<'_> {
         inline_remap: &[(u32, u32)],
         module: &IrModule,
         vertex_inputs: Vec<VertexInputSemantic>,
+        dual_src_blend: bool,
     ) -> Result<(ContentDigest, CompiledStageEntry), GfxError> {
-        let key =
-            emitted_stage_cache_key(stage_ref.stage, stage_ref.digest, root_layout, inline_remap)?;
+        let stage_dual_src = stage_ref.stage == ShaderStage::Fragment && dual_src_blend;
+        let key = emitted_stage_cache_key(
+            stage_ref.stage,
+            stage_ref.digest,
+            root_layout,
+            inline_remap,
+            stage_dual_src,
+        )?;
         {
             let cache = self.lock_cache()?;
             if let Some(existing) = cache.compiled_stages.get(&key) {
                 return Ok((key, existing.clone()));
             }
         }
-        let compiled = emit_stage(self.tools, self.target, stage_ref, module, vertex_inputs)?;
+        let target = self.target.with_dual_src_blend(stage_dual_src);
+        let compiled = emit_stage(self.tools, &target, stage_ref, module, vertex_inputs)?;
         let mut cache = self.lock_cache()?;
         if let Some(existing) = cache.compiled_stages.get(&key) {
             return Ok((key, existing.clone()));
@@ -255,6 +263,7 @@ impl PipelineBuilder<'_> {
         &self,
         stages: &[StageBytecodeRef<'_>],
         root_layout: Option<&RootArgumentLayout>,
+        dual_src_blend: bool,
     ) -> Result<(CompiledStageList, Vec<InlineSamplerBinding>), GfxError> {
         let mut lifted_modules = Vec::with_capacity(stages.len());
         let mut lifted_vertex_inputs = Vec::with_capacity(stages.len());
@@ -271,8 +280,14 @@ impl PipelineBuilder<'_> {
             .zip(&lifted_modules)
             .zip(lifted_vertex_inputs)
         {
-            let (emitted_key, entry) =
-                self.get_or_emit_stage(stage_ref, root_layout, remap, module, vertex_inputs)?;
+            let (emitted_key, entry) = self.get_or_emit_stage(
+                stage_ref,
+                root_layout,
+                remap,
+                module,
+                vertex_inputs,
+                dual_src_blend,
+            )?;
             compiled_entries.push((stage_ref.stage, emitted_key, entry));
         }
         Ok((compiled_entries, assigned_inline.bindings))
@@ -286,8 +301,11 @@ impl PipelineBuilder<'_> {
     ) -> Result<BuiltPipeline, GfxError> {
         let only_vs_fs =
             validate_graphics_stages(desc, stages, self.device.capabilities().features)?;
-        let (compiled_entries, inline_samplers) =
-            self.compile_pipeline_stages(stages, desc.root_argument_layout.as_ref())?;
+        let (compiled_entries, inline_samplers) = self.compile_pipeline_stages(
+            stages,
+            desc.root_argument_layout.as_ref(),
+            desc.blend.uses_dual_src_blend(),
+        )?;
 
         let entry_refs: Vec<&CompiledStageEntry> =
             compiled_entries.iter().map(|(_, _, e)| e).collect();
@@ -409,6 +427,7 @@ impl PipelineBuilder<'_> {
             &assigned_inline.stage_remaps[0],
             &modules[0],
             lifted.vertex_inputs,
+            false,
         )?;
         let layout_desc = build_pipeline_layout_desc(&[&compiled], self.supports_mesh_shaders())?;
         let uses_sampler_heap = layout_uses_sampler_heap(&layout_desc);
