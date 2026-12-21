@@ -75,12 +75,16 @@ pub(super) trait QueueOps: Send + 'static {
         request: QueuePresentRequest,
     ) -> Result<bool, VulkanError>;
     fn wait_queue_idle(&self, queue: vk::Queue) -> Result<(), VulkanError>;
-    fn wait_device_idle(&self) -> Result<(), VulkanError>;
     fn wait_timeline(
         &self,
         timeline_sem: vk::Semaphore,
         point: TimelinePoint,
     ) -> Result<(), VulkanError>;
+    fn try_confirm_timeline(
+        &self,
+        timeline_sem: vk::Semaphore,
+        point: TimelinePoint,
+    ) -> Option<TimelinePoint>;
     fn confirm_timeline(
         &self,
         timeline_sem: vk::Semaphore,
@@ -132,12 +136,6 @@ impl QueueOps for VulkanQueueOps {
             .map_err(|err| VulkanError::driver(GfxOperation::WaitIdle, err))
     }
 
-    fn wait_device_idle(&self) -> Result<(), VulkanError> {
-        // SAFETY: Both queue actors are exclusively held when calling `device_wait_idle`.
-        unsafe { self.device.device_wait_idle() }
-            .map_err(|err| VulkanError::driver(GfxOperation::WaitIdle, err))
-    }
-
     fn wait_timeline(
         &self,
         timeline_sem: vk::Semaphore,
@@ -151,6 +149,22 @@ impl QueueOps for VulkanQueueOps {
         // SAFETY: `timeline_sem` is a live timeline semaphore owned by `CompletionEngine` and outlives this call.
         unsafe { self.device.wait_semaphores(&wait_info, u64::MAX) }
             .map_err(|err| VulkanError::driver(GfxOperation::WaitIdle, err))
+    }
+
+    fn try_confirm_timeline(
+        &self,
+        timeline_sem: vk::Semaphore,
+        point: TimelinePoint,
+    ) -> Option<TimelinePoint> {
+        // SAFETY: `timeline_sem` is a live timeline semaphore owned by `CompletionEngine`.
+        match unsafe { self.device.get_semaphore_counter_value(timeline_sem) } {
+            Ok(val) if val >= point.get() => NonZeroU64::new(val).map(TimelinePoint::new),
+            Ok(_) => None,
+            Err(err) => {
+                eprintln!("uvr-gfx-vulkan: get_semaphore_counter_value failed: {err}");
+                None
+            }
+        }
     }
 
     fn confirm_timeline(

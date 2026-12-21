@@ -6,6 +6,7 @@ mod tests;
 
 use std::num::NonZeroU64;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use ash::vk;
 use uvr_actor::{Actor, ActorHandle, Flow, Intake, ReplySender, spawn};
@@ -43,13 +44,30 @@ pub struct QueuePresentRequest {
     pub wait_semaphore: vk::Semaphore,
 }
 
+pub(crate) enum SubmitCompletion {
+    Tracked,
+    ConfirmTimeline {
+        timeline_sem: vk::Semaphore,
+    },
+    WaitTimeline {
+        timeline_sem: vk::Semaphore,
+        post_wait_error: Option<VulkanError>,
+        retired_binary_sem: Option<vk::Semaphore>,
+    },
+}
+
+pub(crate) struct SubmitOutcome {
+    pub(crate) ticket: SubmissionTicket,
+    pub(crate) completion: SubmitCompletion,
+}
+
 pub(crate) enum QueueCommand {
     Submit {
         cmd_buf: vk::CommandBuffer,
         wait_deps: [Option<(vk::Semaphore, TimelinePoint)>; 2],
         extra_wait_binary_sem: Option<vk::Semaphore>,
         extra_signal_binary_sem: Option<vk::Semaphore>,
-        reply: ReplySender<Result<SubmissionTicket, VulkanError>>,
+        reply: ReplySender<Result<SubmitOutcome, VulkanError>>,
     },
     Present {
         swapchain_loader: ash::khr::swapchain::Device,
@@ -59,12 +77,8 @@ pub(crate) enum QueueCommand {
     WaitIdle {
         reply: ReplySender<Result<(), VulkanError>>,
     },
-    WaitDeviceIdle {
-        transfer: ActorHandle<QueueCommand>,
-        reply: ReplySender<Result<(), VulkanError>>,
-    },
-    RunDeviceWaitIdle {
-        reply: ReplySender<Result<(), VulkanError>>,
+    RetireBinarySem {
+        semaphore: vk::Semaphore,
     },
     TakeState {
         reply: ReplySender<Option<QueueSyncState>>,
@@ -77,43 +91,96 @@ struct QueueActor<O: QueueOps> {
     use_sync2: bool,
     state: Option<QueueSyncState>,
     tracker: Arc<CompletionTracker>,
+    last_submitted: Arc<AtomicU64>,
 }
 
-fn wait_timeline_point<O: QueueOps>(
-    ops: &O,
-    role: QueueRole,
-    tracker: &CompletionTracker,
-    timeline_sem: vk::Semaphore,
-    point: TimelinePoint,
-) -> Result<(), VulkanError> {
-    match ops.wait_timeline(timeline_sem, point) {
-        Ok(()) => {
-            tracker.mark_completed(role, point);
-            Ok(())
-        }
-        Err(err) => {
-            tracker.mark_failed();
-            Err(err)
-        }
-    }
-}
-
-fn export_or_wait_sync_fd<O: QueueOps>(
+fn export_sync_fd_nonblocking<O: QueueOps>(
     ops: &O,
     role: QueueRole,
     tracker: &CompletionTracker,
     queue_state: &mut QueueSyncState,
     point: TimelinePoint,
-) -> Result<(), VulkanError> {
+) -> SubmitCompletion {
+    let timeline_sem = queue_state.timeline_sem;
     let Some(binary_sem) = queue_state.export_binary_sem else {
-        return wait_timeline_point(ops, role, tracker, queue_state.timeline_sem, point);
+        return SubmitCompletion::WaitTimeline {
+            timeline_sem,
+            post_wait_error: None,
+            retired_binary_sem: None,
+        };
     };
 
     match ops.export_sync_fd(binary_sem) {
         Ok(SyncFdExportResult::AlreadySignaled) => {
-            if let Some(completed_point) = ops.confirm_timeline(queue_state.timeline_sem, point) {
+            if let Some(completed_point) = ops.try_confirm_timeline(timeline_sem, point) {
                 tracker.mark_completed(role, completed_point);
-                Ok(())
+                SubmitCompletion::Tracked
+            } else {
+                SubmitCompletion::ConfirmTimeline { timeline_sem }
+            }
+        }
+        Ok(SyncFdExportResult::Fd(owned_fd)) => {
+            if ops.enqueue_uring(role, point, owned_fd).is_ok() {
+                SubmitCompletion::Tracked
+            } else {
+                SubmitCompletion::WaitTimeline {
+                    timeline_sem,
+                    post_wait_error: None,
+                    retired_binary_sem: None,
+                }
+            }
+        }
+        Err(export_err) => {
+            queue_state.export_binary_sem = None;
+            let post_wait_error = match ops.create_export_binary_sem() {
+                Ok(replacement) => {
+                    queue_state.export_binary_sem = Some(replacement);
+                    export_err
+                }
+                Err(recreate_err) => recreate_err,
+            };
+            SubmitCompletion::WaitTimeline {
+                timeline_sem,
+                post_wait_error: Some(post_wait_error),
+                retired_binary_sem: Some(binary_sem),
+            }
+        }
+    }
+}
+
+pub(crate) fn finish_vulkan_submit_outcome(
+    device: &ash::Device,
+    queue_actor: &ActorHandle<QueueCommand>,
+    tracker: &CompletionTracker,
+    outcome: SubmitOutcome,
+) -> Result<SubmissionTicket, VulkanError> {
+    if matches!(outcome.completion, SubmitCompletion::Tracked) {
+        return Ok(outcome.ticket);
+    }
+    finish_submit_outcome(
+        &VulkanQueueOps {
+            device: device.clone(),
+            sync_fd: None,
+        },
+        queue_actor,
+        tracker,
+        outcome,
+    )
+}
+
+fn finish_submit_outcome<O: QueueOps>(
+    ops: &O,
+    queue_actor: &ActorHandle<QueueCommand>,
+    tracker: &CompletionTracker,
+    outcome: SubmitOutcome,
+) -> Result<SubmissionTicket, VulkanError> {
+    let ticket = outcome.ticket;
+    match outcome.completion {
+        SubmitCompletion::Tracked => Ok(ticket),
+        SubmitCompletion::ConfirmTimeline { timeline_sem } => {
+            if let Some(completed_point) = ops.confirm_timeline(timeline_sem, ticket.point) {
+                tracker.mark_completed(ticket.role, completed_point);
+                Ok(ticket)
             } else {
                 tracker.mark_failed();
                 Err(VulkanError::driver(
@@ -122,28 +189,37 @@ fn export_or_wait_sync_fd<O: QueueOps>(
                 ))
             }
         }
-        Ok(SyncFdExportResult::Fd(owned_fd)) => {
-            if ops.enqueue_uring(role, point, owned_fd).is_err() {
-                wait_timeline_point(ops, role, tracker, queue_state.timeline_sem, point)?;
-            }
-            Ok(())
-        }
-        Err(export_err) => {
-            match wait_timeline_point(ops, role, tracker, queue_state.timeline_sem, point) {
-                Ok(()) => {
-                    ops.destroy_semaphore(binary_sem);
-                    queue_state.export_binary_sem = None;
-                    let replacement = ops.create_export_binary_sem()?;
-                    queue_state.export_binary_sem = Some(replacement);
-                    Err(export_err)
+        SubmitCompletion::WaitTimeline {
+            timeline_sem,
+            post_wait_error,
+            retired_binary_sem,
+        } => match ops.wait_timeline(timeline_sem, ticket.point) {
+            Ok(()) => {
+                tracker.mark_completed(ticket.role, ticket.point);
+                if let Some(sem) = retired_binary_sem {
+                    ops.destroy_semaphore(sem);
                 }
-                Err(wait_err) => {
-                    queue_state.retired_binary_sems.push(binary_sem);
-                    queue_state.export_binary_sem = None;
-                    Err(wait_err)
+                if let Some(err) = post_wait_error {
+                    Err(err)
+                } else {
+                    Ok(ticket)
                 }
             }
-        }
+            Err(wait_err) => {
+                tracker.mark_failed();
+                if let Some(sem) = retired_binary_sem
+                    && queue_actor
+                        .tell(QueueCommand::RetireBinarySem { semaphore: sem })
+                        .is_err()
+                {
+                    eprintln!(
+                        "uvr-gfx-vulkan: failed to return retired binary semaphore to {:?} queue actor",
+                        ticket.role
+                    );
+                }
+                Err(wait_err)
+            }
+        },
     }
 }
 
@@ -154,7 +230,7 @@ impl<O: QueueOps> QueueActor<O> {
         wait_deps: [Option<(vk::Semaphore, TimelinePoint)>; 2],
         extra_wait_binary_sem: Option<vk::Semaphore>,
         extra_signal_binary_sem: Option<vk::Semaphore>,
-    ) -> Result<SubmissionTicket, VulkanError> {
+    ) -> Result<SubmitOutcome, VulkanError> {
         let Some(queue_state) = self.state.as_mut() else {
             return Err(VulkanError::actor_stopped(GfxActorRole::Queue(self.role)));
         };
@@ -174,13 +250,19 @@ impl<O: QueueOps> QueueActor<O> {
         };
         self.ops.submit(self.use_sync2, &raw)?;
         queue_state.next_point = point_nz.checked_add(1);
+        self.last_submitted.store(point.get(), Ordering::Release);
 
-        if self.ops.has_sync_fd() {
-            export_or_wait_sync_fd(&self.ops, self.role, &self.tracker, queue_state, point)?;
-        }
-        Ok(SubmissionTicket {
-            role: self.role,
-            point,
+        let completion = if self.ops.has_sync_fd() {
+            export_sync_fd_nonblocking(&self.ops, self.role, &self.tracker, queue_state, point)
+        } else {
+            SubmitCompletion::Tracked
+        };
+        Ok(SubmitOutcome {
+            ticket: SubmissionTicket {
+                role: self.role,
+                point,
+            },
+            completion,
         })
     }
 
@@ -253,30 +335,10 @@ impl<O: QueueOps> Actor for QueueActor<O> {
                 reply.send(result);
                 Flow::Continue
             }
-            QueueCommand::WaitDeviceIdle { transfer, reply } => {
-                let result = if self.state.is_some() {
-                    match transfer
-                        .ask(|inner_reply| QueueCommand::RunDeviceWaitIdle { reply: inner_reply })
-                    {
-                        Ok(inner) => inner,
-                        Err(source) => Err(VulkanError::actor_ask(
-                            GfxActorRole::Queue(QueueRole::Transfer),
-                            source,
-                        )),
-                    }
-                } else {
-                    Err(VulkanError::actor_stopped(GfxActorRole::Queue(self.role)))
-                };
-                reply.send(result);
-                Flow::Continue
-            }
-            QueueCommand::RunDeviceWaitIdle { reply } => {
-                let result = if self.state.is_some() {
-                    self.ops.wait_device_idle()
-                } else {
-                    Err(VulkanError::actor_stopped(GfxActorRole::Queue(self.role)))
-                };
-                reply.send(result);
+            QueueCommand::RetireBinarySem { semaphore } => {
+                if let Some(queue_state) = self.state.as_mut() {
+                    queue_state.retired_binary_sems.push(semaphore);
+                }
                 Flow::Continue
             }
             QueueCommand::TakeState { reply } => {
@@ -291,22 +353,121 @@ impl<O: QueueOps> Actor for QueueActor<O> {
     }
 }
 
-pub(crate) fn spawn_queue_actor(
-    name: &str,
-    device: ash::Device,
-    role: QueueRole,
-    use_sync2: bool,
-    state: QueueSyncState,
-    tracker: Arc<CompletionTracker>,
-    sync_fd: Option<SyncFdExporter>,
-) -> Result<ActorHandle<QueueCommand>, VulkanError> {
-    let actor = QueueActor {
-        ops: VulkanQueueOps { device, sync_fd },
-        role,
+pub(crate) struct QueueActorPairSpec {
+    pub(crate) use_sync2: bool,
+    pub(crate) graphics_state: QueueSyncState,
+    pub(crate) transfer_state: Option<QueueSyncState>,
+    pub(crate) tracker: Arc<CompletionTracker>,
+    pub(crate) graphics_last_submitted: Arc<AtomicU64>,
+    pub(crate) transfer_last_submitted: Arc<AtomicU64>,
+    pub(crate) sync_fd: Option<SyncFdExporter>,
+}
+
+pub(crate) fn spawn_queue_actor_pair<F: FnOnce()>(
+    device: &ash::Device,
+    spec: QueueActorPairSpec,
+    shutdown_driver: F,
+) -> Result<(ActorHandle<QueueCommand>, Option<ActorHandle<QueueCommand>>), VulkanError> {
+    let QueueActorPairSpec {
         use_sync2,
-        state: Some(state),
+        graphics_state,
+        mut transfer_state,
         tracker,
+        graphics_last_submitted,
+        transfer_last_submitted,
+        sync_fd,
+    } = spec;
+    let graphics_timeline_sem = graphics_state.timeline_sem;
+    let graphics_export_sem = graphics_state.export_binary_sem;
+    let transfer_timeline_sem = transfer_state.as_ref().map(|s| s.timeline_sem);
+    let transfer_export_sem = transfer_state.as_ref().and_then(|s| s.export_binary_sem);
+
+    let graphics = match spawn_queue_actor(
+        "uvr-gfx-queue-gfx",
+        QueueActor {
+            ops: VulkanQueueOps {
+                device: device.clone(),
+                sync_fd: sync_fd.clone(),
+            },
+            role: QueueRole::Graphics,
+            use_sync2,
+            state: Some(graphics_state),
+            tracker: Arc::clone(&tracker),
+            last_submitted: graphics_last_submitted,
+        },
+    ) {
+        Ok(handle) => handle,
+        Err(err) => {
+            shutdown_driver();
+            let mut g_cleanup = QueueSyncState {
+                queue: vk::Queue::null(),
+                timeline_sem: graphics_timeline_sem,
+                export_binary_sem: graphics_export_sem,
+                retired_binary_sems: Vec::new(),
+                next_point: None,
+            };
+            destroy_queue_sync_state(device, &mut g_cleanup);
+            if let Some(ref mut t_state) = transfer_state {
+                destroy_queue_sync_state(device, t_state);
+            }
+            tracker.shutdown();
+            return Err(err);
+        }
     };
+
+    let transfer = match transfer_state {
+        Some(t_state) => match spawn_queue_actor(
+            "uvr-gfx-queue-xfer",
+            QueueActor {
+                ops: VulkanQueueOps {
+                    device: device.clone(),
+                    sync_fd,
+                },
+                role: QueueRole::Transfer,
+                use_sync2,
+                state: Some(t_state),
+                tracker: Arc::clone(&tracker),
+                last_submitted: transfer_last_submitted,
+            },
+        ) {
+            Ok(handle) => Some(handle),
+            Err(err) => {
+                let recovered_graphics = take_and_stop_queue_actor(&graphics, QueueRole::Graphics);
+                shutdown_driver();
+                if let Some(mut g_state) = recovered_graphics {
+                    destroy_queue_binary_semaphores(device, &mut g_state);
+                }
+                let mut g_cleanup = QueueSyncState {
+                    queue: vk::Queue::null(),
+                    timeline_sem: graphics_timeline_sem,
+                    export_binary_sem: None,
+                    retired_binary_sems: Vec::new(),
+                    next_point: None,
+                };
+                destroy_queue_sync_state(device, &mut g_cleanup);
+                let mut t_cleanup = QueueSyncState {
+                    queue: vk::Queue::null(),
+                    timeline_sem: transfer_timeline_sem.unwrap_or_else(vk::Semaphore::null),
+                    export_binary_sem: transfer_export_sem,
+                    retired_binary_sems: Vec::new(),
+                    next_point: None,
+                };
+                destroy_queue_sync_state(device, &mut t_cleanup);
+                tracker.shutdown();
+                return Err(err);
+            }
+        },
+        None => None,
+    };
+
+    Ok((graphics, transfer))
+}
+
+fn spawn_queue_actor(
+    name: &str,
+    actor: QueueActor<VulkanQueueOps>,
+) -> Result<ActorHandle<QueueCommand>, VulkanError> {
+    let role = actor.role;
     spawn(name, Intake::unbounded(), actor).map_err(|source| VulkanError::ActorSpawn {
         actor: GfxActorRole::Queue(role),
         source,

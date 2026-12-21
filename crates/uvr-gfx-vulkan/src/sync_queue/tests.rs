@@ -3,20 +3,78 @@
 use std::num::NonZeroU64;
 use std::os::fd::OwnedFd;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::thread;
 
 use ash::vk::{self, Handle};
-use uvr_actor::{ConsistentCell, Intake, spawn};
-use uvr_gfx_core::{GfxError, GfxOperation, QueueRole, TimelinePoint};
+use uvr_actor::{
+    Actor, ActorHandle, ConsistentCell, Flow, Intake, ReplyReceiver, ReplySender, reply_channel,
+    spawn,
+};
+use uvr_gfx_core::{GfxError, GfxOperation, QueueRole, SubmissionTicket, TimelinePoint};
 
 use super::{
     QueueActor, QueueCommand, QueueOps, QueuePresentRequest, QueueSyncState, SyncFdExportResult,
-    take_and_stop_queue_actor,
+    finish_submit_outcome, take_and_stop_queue_actor,
 };
 use crate::error::VulkanError;
 use crate::sync_tracker::CompletionTracker;
 use crate::sync_waiter::RawQueueSubmit;
 
+enum GateCommand {
+    Arrive { reply: ReplySender<()> },
+    Release,
+}
+
+struct GateActor {
+    arrived: Option<ReplySender<()>>,
+    released: bool,
+    waiter: Option<ReplySender<()>>,
+}
+
+impl Actor for GateActor {
+    type Message = GateCommand;
+
+    fn handle(&mut self, message: Self::Message) -> Flow {
+        match message {
+            GateCommand::Arrive { reply } => {
+                if let Some(tx) = self.arrived.take() {
+                    tx.send(());
+                }
+                if self.released {
+                    reply.send(());
+                } else {
+                    self.waiter = Some(reply);
+                }
+            }
+            GateCommand::Release => {
+                self.released = true;
+                if let Some(waiter) = self.waiter.take() {
+                    waiter.send(());
+                }
+            }
+        }
+        Flow::Continue
+    }
+}
+
+fn spawn_gate() -> (ActorHandle<GateCommand>, ReplyReceiver<()>) {
+    let (arrived_tx, arrived_rx) = reply_channel();
+    let Ok(handle) = spawn(
+        "uvr-test-gate",
+        Intake::unbounded(),
+        GateActor {
+            arrived: Some(arrived_tx),
+            released: false,
+            waiter: None,
+        },
+    ) else {
+        panic!("gate actor must spawn");
+    };
+    (handle, arrived_rx)
+}
+
+#[derive(Clone)]
 struct FakeQueueOps {
     has_sync_fd: bool,
     export_result: ConsistentCell<Result<(), vk::Result>>,
@@ -24,8 +82,9 @@ struct FakeQueueOps {
     wait_timeline_result: ConsistentCell<Result<(), vk::Result>>,
     destroyed: ConsistentCell<Vec<u64>>,
     wait_queue_idle_calls: Arc<AtomicUsize>,
-    wait_device_idle_calls: Arc<AtomicUsize>,
     panic_on_submit: Arc<AtomicBool>,
+    timeline_gate: Option<ActorHandle<GateCommand>>,
+    idle_gate: Option<ActorHandle<GateCommand>>,
 }
 
 impl FakeQueueOps {
@@ -37,8 +96,9 @@ impl FakeQueueOps {
             wait_timeline_result: ConsistentCell::new(Ok(())),
             destroyed: ConsistentCell::new(Vec::new()),
             wait_queue_idle_calls: Arc::new(AtomicUsize::new(0)),
-            wait_device_idle_calls: Arc::new(AtomicUsize::new(0)),
             panic_on_submit: Arc::new(AtomicBool::new(false)),
+            timeline_gate: None,
+            idle_gate: None,
         }
     }
 }
@@ -62,13 +122,10 @@ impl QueueOps for FakeQueueOps {
     }
 
     fn wait_queue_idle(&self, _queue: vk::Queue) -> Result<(), VulkanError> {
+        if let Some(gate) = &self.idle_gate {
+            assert_eq!(gate.ask(|reply| GateCommand::Arrive { reply }), Ok(()));
+        }
         let prev = self.wait_queue_idle_calls.fetch_add(1, Ordering::AcqRel);
-        assert!(prev < usize::MAX);
-        Ok(())
-    }
-
-    fn wait_device_idle(&self) -> Result<(), VulkanError> {
-        let prev = self.wait_device_idle_calls.fetch_add(1, Ordering::AcqRel);
         assert!(prev < usize::MAX);
         Ok(())
     }
@@ -78,8 +135,19 @@ impl QueueOps for FakeQueueOps {
         _timeline_sem: vk::Semaphore,
         _point: TimelinePoint,
     ) -> Result<(), VulkanError> {
+        if let Some(gate) = &self.timeline_gate {
+            assert_eq!(gate.ask(|reply| GateCommand::Arrive { reply }), Ok(()));
+        }
         (*self.wait_timeline_result.read())
             .map_err(|err| VulkanError::driver(GfxOperation::WaitIdle, err))
+    }
+
+    fn try_confirm_timeline(
+        &self,
+        _timeline_sem: vk::Semaphore,
+        point: TimelinePoint,
+    ) -> Option<TimelinePoint> {
+        Some(point)
     }
 
     fn confirm_timeline(
@@ -139,6 +207,28 @@ fn make_state(timeline: u64, export_binary: Option<u64>) -> QueueSyncState {
     }
 }
 
+fn submit_and_finish(
+    handle: &ActorHandle<QueueCommand>,
+    ops: &FakeQueueOps,
+    tracker: &CompletionTracker,
+) -> Result<SubmissionTicket, VulkanError> {
+    let outcome = handle
+        .ask(|reply| QueueCommand::Submit {
+            cmd_buf: vk::CommandBuffer::null(),
+            wait_deps: [None, None],
+            extra_wait_binary_sem: None,
+            extra_signal_binary_sem: None,
+            reply,
+        })
+        .map_err(|source| {
+            VulkanError::actor_ask(
+                uvr_gfx_core::GfxActorRole::Queue(QueueRole::Graphics),
+                source,
+            )
+        })??;
+    finish_submit_outcome(ops, handle, tracker, outcome)
+}
+
 #[test]
 fn queue_actor_propagates_export_and_recreate_errors_and_cleans_up_on_panic() {
     let Ok(tracker) = CompletionTracker::new() else {
@@ -147,6 +237,7 @@ fn queue_actor_propagates_export_and_recreate_errors_and_cleans_up_on_panic() {
     let tracker = Arc::new(tracker);
 
     let ops = FakeQueueOps::new(true);
+    let off_actor_ops = ops.clone();
     let destroyed_reader = ops.destroyed.reader();
     let idle_calls = Arc::clone(&ops.wait_queue_idle_calls);
     let panic_flag = Arc::clone(&ops.panic_on_submit);
@@ -159,42 +250,31 @@ fn queue_actor_propagates_export_and_recreate_errors_and_cleans_up_on_panic() {
         use_sync2: true,
         state: Some(make_state(10, Some(20))),
         tracker: Arc::clone(&tracker),
+        last_submitted: Arc::new(AtomicU64::new(0)),
     };
     let Ok(handle) = spawn("uvr-test-queue", Intake::unbounded(), actor) else {
         panic!("queue actor must spawn");
     };
 
     assert!(export_cell.store(Err(vk::Result::ERROR_OUT_OF_HOST_MEMORY)) > 0);
-    let first = handle.ask(|reply| QueueCommand::Submit {
-        cmd_buf: vk::CommandBuffer::null(),
-        wait_deps: [None, None],
-        extra_wait_binary_sem: None,
-        extra_signal_binary_sem: None,
-        reply,
-    });
+    let first = submit_and_finish(&handle, &off_actor_ops, &tracker);
     assert!(matches!(
         first,
-        Ok(Err(VulkanError::Driver {
+        Err(VulkanError::Driver {
             operation: GfxOperation::ExportSemaphoreFd,
             result: vk::Result::ERROR_OUT_OF_HOST_MEMORY,
-        }))
+        })
     ));
     assert_eq!(*destroyed_reader.read(), vec![20]);
 
     assert!(recreate_cell.store(Err(vk::Result::ERROR_TOO_MANY_OBJECTS)) > 0);
-    let second = handle.ask(|reply| QueueCommand::Submit {
-        cmd_buf: vk::CommandBuffer::null(),
-        wait_deps: [None, None],
-        extra_wait_binary_sem: None,
-        extra_signal_binary_sem: None,
-        reply,
-    });
+    let second = submit_and_finish(&handle, &off_actor_ops, &tracker);
     assert!(matches!(
         second,
-        Ok(Err(VulkanError::Driver {
+        Err(VulkanError::Driver {
             operation: GfxOperation::CreateSemaphore,
             result: vk::Result::ERROR_TOO_MANY_OBJECTS,
-        }))
+        })
     ));
     assert_eq!(*destroyed_reader.read(), vec![20, 99]);
 
@@ -247,6 +327,7 @@ fn queue_actor_unwinds_and_destroys_owned_binary_semaphores_on_panic() {
         use_sync2: true,
         state: Some(state),
         tracker,
+        last_submitted: Arc::new(AtomicU64::new(0)),
     };
     let Ok(handle) = spawn("uvr-test-queue-panic", Intake::unbounded(), actor) else {
         panic!("queue actor must spawn");
@@ -266,25 +347,96 @@ fn queue_actor_unwinds_and_destroys_owned_binary_semaphores_on_panic() {
 }
 
 #[test]
-fn wait_device_idle_synchronizes_graphics_and_transfer_actors_in_order() {
+fn fallback_timeline_wait_runs_off_actor_without_blocking_subsequent_submits() {
     let Ok(tracker) = CompletionTracker::new() else {
         panic!("tracker must spawn");
     };
     let tracker = Arc::new(tracker);
 
+    let (gate, gate_arrived) = spawn_gate();
+    let mut ops = FakeQueueOps::new(true);
+    ops.timeline_gate = Some(gate.clone());
+    assert!(
+        ops.export_result
+            .store(Err(vk::Result::ERROR_OUT_OF_HOST_MEMORY))
+            > 0
+    );
+    let off_actor_ops = ops.clone();
+    let export_cell = ops.export_result.clone();
+    let destroyed_reader = ops.destroyed.reader();
+    let last_submitted = Arc::new(AtomicU64::new(0));
+
+    let actor = QueueActor {
+        ops,
+        role: QueueRole::Graphics,
+        use_sync2: true,
+        state: Some(make_state(10, Some(40))),
+        tracker: Arc::clone(&tracker),
+        last_submitted: Arc::clone(&last_submitted),
+    };
+    let Ok(handle) = spawn("uvr-test-queue-off-actor", Intake::unbounded(), actor) else {
+        panic!("queue actor must spawn");
+    };
+
+    thread::scope(|scope| {
+        let h1 = handle.clone();
+        let o1 = off_actor_ops.clone();
+        let t1 = Arc::clone(&tracker);
+        let first_thread = scope.spawn(move || submit_and_finish(&h1, &o1, &t1));
+
+        assert_eq!(gate_arrived.recv(), Ok(()));
+
+        assert!(export_cell.store(Ok(())) > 0);
+        let second = submit_and_finish(&handle, &off_actor_ops, &tracker);
+        assert!(matches!(second, Ok(ticket) if ticket.point.get() == 2));
+        assert_eq!(last_submitted.load(Ordering::Acquire), 2);
+        assert!(matches!(
+            handle.ask(|reply| QueueCommand::WaitIdle { reply }),
+            Ok(Ok(()))
+        ));
+
+        assert!(gate.tell(GateCommand::Release).is_ok());
+        let Ok(first_res) = first_thread.join() else {
+            panic!("first submit thread must join");
+        };
+        assert!(matches!(
+            first_res,
+            Err(VulkanError::Driver {
+                operation: GfxOperation::ExportSemaphoreFd,
+                result: vk::Result::ERROR_OUT_OF_HOST_MEMORY,
+            })
+        ));
+    });
+    assert_eq!(*destroyed_reader.read(), vec![40]);
+    assert!(take_and_stop_queue_actor(&handle, QueueRole::Graphics).is_some());
+    assert_eq!(gate.stop_and_wait(), Ok(()));
+    tracker.shutdown();
+}
+
+#[test]
+fn independent_graphics_and_transfer_wait_idle_do_not_cross_block_actors() {
+    let Ok(tracker) = CompletionTracker::new() else {
+        panic!("tracker must spawn");
+    };
+    let tracker = Arc::new(tracker);
+
+    let (xfer_gate, xfer_arrived) = spawn_gate();
     let gfx_ops = FakeQueueOps::new(false);
-    let xfer_ops = FakeQueueOps::new(false);
-    let device_idle_calls = Arc::clone(&xfer_ops.wait_device_idle_calls);
+    let mut xfer_ops = FakeQueueOps::new(false);
+    xfer_ops.idle_gate = Some(xfer_gate.clone());
+    let gfx_idle_calls = Arc::clone(&gfx_ops.wait_queue_idle_calls);
+    let xfer_idle_calls = Arc::clone(&xfer_ops.wait_queue_idle_calls);
 
     let Ok(gfx_handle) = spawn(
         "uvr-test-gfx",
         Intake::unbounded(),
         QueueActor {
-            ops: gfx_ops,
+            ops: gfx_ops.clone(),
             role: QueueRole::Graphics,
             use_sync2: true,
             state: Some(make_state(1, None)),
             tracker: Arc::clone(&tracker),
+            last_submitted: Arc::new(AtomicU64::new(0)),
         },
     ) else {
         panic!("graphics queue actor must spawn");
@@ -297,19 +449,37 @@ fn wait_device_idle_synchronizes_graphics_and_transfer_actors_in_order() {
             role: QueueRole::Transfer,
             use_sync2: true,
             state: Some(make_state(2, None)),
-            tracker,
+            tracker: Arc::clone(&tracker),
+            last_submitted: Arc::new(AtomicU64::new(0)),
         },
     ) else {
         panic!("transfer queue actor must spawn");
     };
 
-    let idle_res = gfx_handle.ask(|reply| QueueCommand::WaitDeviceIdle {
-        transfer: xfer_handle.clone(),
-        reply,
+    thread::scope(|scope| {
+        let xh = xfer_handle.clone();
+        let xfer_wait = scope.spawn(move || xh.ask(|reply| QueueCommand::WaitIdle { reply }));
+
+        assert_eq!(xfer_arrived.recv(), Ok(()));
+
+        let gfx_submit = submit_and_finish(&gfx_handle, &gfx_ops, &tracker);
+        assert!(gfx_submit.is_ok());
+        assert!(matches!(
+            gfx_handle.ask(|reply| QueueCommand::WaitIdle { reply }),
+            Ok(Ok(()))
+        ));
+
+        assert!(xfer_gate.tell(GateCommand::Release).is_ok());
+        let Ok(xfer_res) = xfer_wait.join() else {
+            panic!("transfer wait thread must join");
+        };
+        assert!(matches!(xfer_res, Ok(Ok(()))));
     });
-    assert!(matches!(idle_res, Ok(Ok(()))));
-    assert_eq!(device_idle_calls.load(Ordering::Acquire), 1);
+    assert_eq!(gfx_idle_calls.load(Ordering::Acquire), 1);
+    assert_eq!(xfer_idle_calls.load(Ordering::Acquire), 1);
 
     assert!(take_and_stop_queue_actor(&gfx_handle, QueueRole::Graphics).is_some());
     assert!(take_and_stop_queue_actor(&xfer_handle, QueueRole::Transfer).is_some());
+    assert_eq!(xfer_gate.stop_and_wait(), Ok(()));
+    tracker.shutdown();
 }

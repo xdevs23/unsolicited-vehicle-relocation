@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 
+use std::num::NonZeroU64;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
@@ -11,9 +12,9 @@ use crate::error::VulkanError;
 use crate::instance::VulkanInstance;
 use crate::queue_tickets::QueueTicketSet;
 use crate::sync_queue::{
-    QueueCommand, QueuePresentRequest, SyncFdExporter, create_queue_sync_state,
-    destroy_queue_binary_semaphores, destroy_queue_sync_state, spawn_queue_actor,
-    take_and_stop_queue_actor,
+    QueueActorPairSpec, QueueCommand, QueuePresentRequest, SyncFdExporter, create_queue_sync_state,
+    destroy_queue_binary_semaphores, destroy_queue_sync_state, finish_vulkan_submit_outcome,
+    spawn_queue_actor_pair, take_and_stop_queue_actor,
 };
 use crate::sync_tracker::CompletionTracker;
 use crate::sync_uring::UringCompletionActor;
@@ -56,6 +57,13 @@ pub struct CompletionProbe {
 }
 
 impl CompletionProbe {
+    pub(crate) const fn new(tracker: Arc<CompletionTracker>, has_transfer: bool) -> Self {
+        Self {
+            tracker,
+            has_transfer,
+        }
+    }
+
     pub fn is_completed(&self, ticket: SubmissionTicket) -> Result<bool, VulkanError> {
         let norm_role = normalize_queue_role(ticket.role, self.has_transfer);
         self.tracker.is_completed(norm_role, ticket.point)
@@ -137,82 +145,12 @@ fn init_completion_driver(
     }
 }
 
-fn spawn_queue_actors(
-    device: &ash::Device,
-    use_sync2: bool,
-    graphics_state: crate::sync_queue::QueueSyncState,
-    mut transfer_state: Option<crate::sync_queue::QueueSyncState>,
-    tracker: &Arc<CompletionTracker>,
-    driver: &CompletionDriver,
-    sync_fd: Option<SyncFdExporter>,
-) -> Result<(ActorHandle<QueueCommand>, Option<ActorHandle<QueueCommand>>), VulkanError> {
-    let graphics_timeline_sem = graphics_state.timeline_sem;
-    let graphics_export_sem = graphics_state.export_binary_sem;
-    let transfer_timeline_sem = transfer_state.as_ref().map(|s| s.timeline_sem);
-    let transfer_export_sem = transfer_state.as_ref().and_then(|s| s.export_binary_sem);
-
-    let graphics = match spawn_queue_actor(
-        "uvr-gfx-queue-gfx",
-        device.clone(),
-        QueueRole::Graphics,
-        use_sync2,
-        graphics_state,
-        Arc::clone(tracker),
-        sync_fd.clone(),
-    ) {
-        Ok(handle) => handle,
-        Err(err) => {
-            driver.shutdown(device, tracker);
-            destroy_semaphore_if_valid(device, graphics_timeline_sem);
-            if let Some(binary) = graphics_export_sem {
-                destroy_semaphore_if_valid(device, binary);
-            }
-            if let Some(ref mut t_state) = transfer_state {
-                destroy_queue_sync_state(device, t_state);
-            }
-            tracker.shutdown();
-            return Err(err);
-        }
-    };
-
-    let transfer = match transfer_state {
-        Some(t_state) => match spawn_queue_actor(
-            "uvr-gfx-queue-xfer",
-            device.clone(),
-            QueueRole::Transfer,
-            use_sync2,
-            t_state,
-            Arc::clone(tracker),
-            sync_fd,
-        ) {
-            Ok(handle) => Some(handle),
-            Err(err) => {
-                let recovered_graphics = take_and_stop_queue_actor(&graphics, QueueRole::Graphics);
-                driver.shutdown(device, tracker);
-                if let Some(mut g_state) = recovered_graphics {
-                    destroy_queue_binary_semaphores(device, &mut g_state);
-                }
-                destroy_semaphore_if_valid(device, graphics_timeline_sem);
-                if let Some(t_timeline) = transfer_timeline_sem {
-                    destroy_semaphore_if_valid(device, t_timeline);
-                }
-                if let Some(t_export) = transfer_export_sem {
-                    destroy_semaphore_if_valid(device, t_export);
-                }
-                tracker.shutdown();
-                return Err(err);
-            }
-        },
-        None => None,
-    };
-
-    Ok((graphics, transfer))
-}
-
 pub struct CompletionEngine {
     device: ash::Device,
     graphics_timeline_sem: AtomicU64,
     transfer_timeline_sem: AtomicU64,
+    graphics_last_submitted: Arc<AtomicU64>,
+    transfer_last_submitted: Arc<AtomicU64>,
     graphics: ActorHandle<QueueCommand>,
     transfer: Option<ActorHandle<QueueCommand>>,
     tracker: Arc<CompletionTracker>,
@@ -274,14 +212,20 @@ impl CompletionEngine {
             }
         };
 
-        let (graphics, transfer) = spawn_queue_actors(
+        let graphics_last_submitted = Arc::new(AtomicU64::new(0));
+        let transfer_last_submitted = Arc::new(AtomicU64::new(0));
+        let (graphics, transfer) = spawn_queue_actor_pair(
             &device,
-            use_sync2,
-            graphics_state,
-            transfer_state,
-            &tracker,
-            &driver,
-            sync_fd,
+            QueueActorPairSpec {
+                use_sync2,
+                graphics_state,
+                transfer_state,
+                tracker: Arc::clone(&tracker),
+                graphics_last_submitted: Arc::clone(&graphics_last_submitted),
+                transfer_last_submitted: Arc::clone(&transfer_last_submitted),
+                sync_fd,
+            },
+            || driver.shutdown(&device, &tracker),
         )?;
 
         Ok(Self {
@@ -290,6 +234,8 @@ impl CompletionEngine {
             transfer_timeline_sem: AtomicU64::new(
                 transfer_timeline_sem.map_or(0, vk::Semaphore::as_raw),
             ),
+            graphics_last_submitted,
+            transfer_last_submitted,
             graphics,
             transfer,
             tracker,
@@ -300,10 +246,7 @@ impl CompletionEngine {
 
     #[must_use]
     pub fn probe(&self) -> CompletionProbe {
-        CompletionProbe {
-            tracker: Arc::clone(&self.tracker),
-            has_transfer: self.transfer.is_some(),
-        }
+        CompletionProbe::new(Arc::clone(&self.tracker), self.transfer.is_some())
     }
 
     #[must_use]
@@ -392,7 +335,7 @@ impl CompletionEngine {
         }
         let (queue_actor, norm_role) = self.queue_for_role(role);
         let wait_deps = self.collect_wait_deps(wait_tickets);
-        queue_actor
+        let outcome = queue_actor
             .ask(|reply| QueueCommand::Submit {
                 cmd_buf,
                 wait_deps,
@@ -400,7 +343,8 @@ impl CompletionEngine {
                 extra_signal_binary_sem,
                 reply,
             })
-            .map_err(|source| VulkanError::actor_ask(GfxActorRole::Queue(norm_role), source))?
+            .map_err(|source| VulkanError::actor_ask(GfxActorRole::Queue(norm_role), source))??;
+        finish_vulkan_submit_outcome(&self.device, queue_actor, &self.tracker, outcome)
     }
 
     fn collect_wait_deps(
@@ -442,24 +386,35 @@ impl CompletionEngine {
         self.tracker.wait_until(norm_role, ticket.point)
     }
 
-    pub fn wait_queues_idle(&self) -> Result<(), VulkanError> {
-        if let Some(transfer) = &self.transfer {
-            let transfer_handle = transfer.clone();
-            self.graphics
-                .ask(|reply| QueueCommand::WaitDeviceIdle {
-                    transfer: transfer_handle,
-                    reply,
-                })
-                .map_err(|source| {
-                    VulkanError::actor_ask(GfxActorRole::Queue(QueueRole::Graphics), source)
-                })?
-        } else {
-            self.graphics
-                .ask(|reply| QueueCommand::WaitIdle { reply })
-                .map_err(|source| {
-                    VulkanError::actor_ask(GfxActorRole::Queue(QueueRole::Graphics), source)
-                })?
+    fn drain_queue_idle(
+        &self,
+        role: QueueRole,
+        actor: &ActorHandle<QueueCommand>,
+        last_submitted: &AtomicU64,
+    ) -> Result<(), VulkanError> {
+        if let Some(nz) = NonZeroU64::new(last_submitted.load(Ordering::Acquire))
+            && let Err(err) = self.tracker.wait_until(role, TimelinePoint::new(nz))
+        {
+            eprintln!("uvr-gfx-vulkan: pre-idle {role:?} timeline wait failed: {err}");
         }
+        actor
+            .ask(|reply| QueueCommand::WaitIdle { reply })
+            .map_err(|source| VulkanError::actor_ask(GfxActorRole::Queue(role), source))?
+    }
+
+    pub fn wait_queues_idle(&self) -> Result<(), VulkanError> {
+        let transfer_res = match &self.transfer {
+            Some(transfer) => {
+                self.drain_queue_idle(QueueRole::Transfer, transfer, &self.transfer_last_submitted)
+            }
+            None => Ok(()),
+        };
+        let graphics_res = self.drain_queue_idle(
+            QueueRole::Graphics,
+            &self.graphics,
+            &self.graphics_last_submitted,
+        );
+        transfer_res.and(graphics_res)
     }
 
     pub fn shutdown_and_destroy(&self) {
