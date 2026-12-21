@@ -331,7 +331,16 @@ fn public_com_start_and_pump_affected_voices_submits_routed_audio() {
         xa2.invoke_com(src_id, src, 19, &[0, 0]).return_value,
         HRESULT_S_OK
     );
-    std::thread::sleep(Duration::from_millis(15));
+    match xa2.inner.lock_tables() {
+        Ok(mut t) => {
+            if let Some(voice) = t.source_voices.get_mut(&src) {
+                voice.started_at = voice
+                    .started_at
+                    .and_then(|ts| ts.checked_sub(Duration::from_millis(15)));
+            }
+        }
+        Err(err) => panic!("lock: {err}"),
+    }
     assert_eq!(
         xa2.invoke_com(src_id, src, 12, &[u64::from(0.8f32.to_bits()), 0])
             .return_value,
