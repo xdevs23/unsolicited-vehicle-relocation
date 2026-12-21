@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: MIT
 
 use std::num::NonZeroU64;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+
+use uvr_actor::ConsistentCell;
 
 use uvr_gfx_core::{
     BufferDesc, BufferHandle, BufferUsageFlags, GfxError, GpuPressureObserver, GraphicsDevice,
@@ -20,40 +22,43 @@ pub struct MemoryProbeSummary {
     pub last_pressure: Option<(MemoryPressure, PressureCause)>,
 }
 
+#[derive(Clone, Copy)]
 struct ObserverState {
     count: u32,
     last: Option<(MemoryPressure, PressureCause)>,
 }
 
 struct ProbePressureObserver {
-    state: Mutex<ObserverState>,
+    state: ConsistentCell<ObserverState>,
 }
 
 impl ProbePressureObserver {
     fn new() -> Self {
         Self {
-            state: Mutex::new(ObserverState {
+            state: ConsistentCell::new(ObserverState {
                 count: 0,
                 last: None,
             }),
         }
     }
 
-    fn snapshot(&self) -> Result<(u32, Option<(MemoryPressure, PressureCause)>), GfxError> {
-        let guard = self
-            .state
-            .lock()
-            .map_err(|_| GfxError::SynchronizationPoisoned)?;
-        Ok((guard.count, guard.last))
+    fn snapshot(&self) -> (u32, Option<(MemoryPressure, PressureCause)>) {
+        let current = self.state.read();
+        (current.count, current.last)
     }
 }
 
 impl GpuPressureObserver for ProbePressureObserver {
     fn report_pressure(&self, report: &PressureReport) {
-        if let Ok(mut guard) = self.state.lock() {
-            guard.count = guard.count.saturating_add(1);
-            guard.last = Some((report.level, report.cause));
-        }
+        self.state.modify(|prev| {
+            (
+                ObserverState {
+                    count: prev.count.saturating_add(1),
+                    last: Some((report.level, report.cause)),
+                },
+                (),
+            )
+        });
     }
 }
 
@@ -146,7 +151,7 @@ pub fn run_memory_and_staging_probe(
         device.unregister_pressure_observer(id)?;
     }
 
-    let (pressure_notifications, last_pressure) = observer.snapshot()?;
+    let (pressure_notifications, last_pressure) = observer.snapshot();
     Ok(MemoryProbeSummary {
         uploads,
         active_stats,

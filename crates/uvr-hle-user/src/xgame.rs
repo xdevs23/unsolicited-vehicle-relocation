@@ -9,7 +9,7 @@ use crate::error::{
 };
 use crate::title_config::TitleConfig;
 use crate::xgameruntime::com_outcome;
-use crate::xgamesave_io::read_optional_utf8_cstr;
+use crate::xgamesave_wire::read_optional_utf8_cstr;
 use crate::xgr_wire::query_single_interface;
 
 pub(crate) const API_XGAME: [u8; 16] = [

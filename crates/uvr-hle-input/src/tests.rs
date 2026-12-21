@@ -10,7 +10,7 @@ use crate::abi::{
     GAME_INPUT_GAMEPAD_Y, GAME_INPUT_KIND_GAMEPAD, GAMEINPUT_DLL_NAME, GameInputGamepadState,
     IID_IGAME_INPUT, IID_IGAME_INPUT_READING, IID_IUNKNOWN,
 };
-use crate::com::{CallbackState, GameInputModule};
+use crate::com::GameInputModule;
 use crate::error::{
     GAMEINPUT_E_READING_NOT_FOUND, HRESULT_E_INVALIDARG, HRESULT_E_POINTER, HRESULT_S_OK,
 };
@@ -22,6 +22,7 @@ use crate::evdev_map::{
     gamepad_state_from_input, normalize_stick, normalize_trigger,
 };
 use crate::reading::{ReadingPayload, ReadingSnapshot};
+use crate::state::CallbackState;
 
 fn ptr_u64<T>(ptr: *const T) -> u64 {
     match u64::try_from(ptr.addr()) {
@@ -199,12 +200,9 @@ fn gameinput_callbacks_validate_callback_pointer_and_track_stopped_state() {
         &[cb_token],
     );
     assert_eq!(stop_cb.status, ApiStatus::Ok);
-    match module.inner.lock_tables() {
-        Ok(tables) => assert_eq!(
-            tables.callbacks.get(&cb_token),
-            Some(&CallbackState::Stopped)
-        ),
-        Err(err) => panic!("failed to lock input tables: {err}"),
+    match module.inner.stop_callback(cb_token) {
+        Ok(state) => assert_eq!(state, Some(CallbackState::Stopped)),
+        Err(err) => panic!("failed to stop callback: {err}"),
     }
 
     let unreg_cb = module.invoke_com(

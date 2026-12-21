@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: MIT
 
 use std::collections::HashSet;
-use std::sync::Mutex;
 use std::sync::atomic::AtomicU64;
 
+use uvr_actor::ConsistentCell;
 use uvr_bridge_abi::ComInterfaceId;
 use uvr_guest_mem::{write_aligned, write_slice};
 use uvr_runtime_core::ComCallOutcome;
@@ -12,7 +12,6 @@ use crate::error::{
     HRESULT_E_INSUFFICIENT_BUFFER, HRESULT_E_INVALIDARG, HRESULT_E_NOTIMPL, HRESULT_E_POINTER,
     HRESULT_ERROR_NOT_FOUND, HRESULT_S_OK,
 };
-use crate::xasync_queue::fault_outcome;
 use crate::xgameruntime::com_outcome;
 use crate::xgr_wire::{next_nonzero_id, query_single_interface, validate_guest_utf8_cstr};
 
@@ -31,6 +30,7 @@ const SILENT_WAV_HEADER: [u8; 44] = [
     0, 0,
 ];
 
+#[derive(Clone)]
 struct SpeechTables {
     synthesizers: HashSet<u64>,
     streams: HashSet<u64>,
@@ -47,15 +47,37 @@ impl SpeechTables {
 
 pub(crate) struct XSpeechState {
     next_handle: AtomicU64,
-    tables: Mutex<SpeechTables>,
+    tables: ConsistentCell<SpeechTables>,
 }
 
 impl XSpeechState {
     pub(crate) fn new() -> Self {
         Self {
             next_handle: AtomicU64::new(1),
-            tables: Mutex::new(SpeechTables::new()),
+            tables: ConsistentCell::new(SpeechTables::new()),
         }
+    }
+
+    fn update_tables<R>(&self, update: impl FnOnce(&mut SpeechTables) -> R) -> R {
+        self.tables.modify(|current| {
+            let mut next = current.clone();
+            let output = update(&mut next);
+            (next, output)
+        })
+    }
+
+    fn remove_synthesizer(&self, synth: u64) {
+        if !self.tables.read().synthesizers.contains(&synth) {
+            return;
+        }
+        self.update_tables(|tables| tables.synthesizers.retain(|&id| id != synth));
+    }
+
+    fn remove_stream(&self, stream: u64) {
+        if !self.tables.read().streams.contains(&stream) {
+            return;
+        }
+        self.update_tables(|tables| tables.streams.retain(|&id| id != stream));
     }
 
     pub(crate) fn invoke_com(&self, handle: u64, slot: u16, args: &[u64]) -> ComCallOutcome {
@@ -86,19 +108,14 @@ impl XSpeechState {
         if out_synth_ptr == 0 {
             return com_outcome(HRESULT_E_POINTER, None);
         }
-        let Ok(mut tables) = self.tables.lock() else {
-            return fault_outcome();
-        };
         let synth = next_nonzero_id(&self.next_handle);
-        if !tables.synthesizers.insert(synth) {
+        let inserted = self.update_tables(|tables| tables.synthesizers.insert(synth));
+        if !inserted {
             return com_outcome(HRESULT_E_INVALIDARG, None);
         }
-        drop(tables);
         // SAFETY: Guest `XSpeechSynthesizerCreate` passes a writable `XSpeechSynthesizerHandle *` (`u64`) out pointer; `write_aligned` validates non-null, alignment, and bounds.
         if unsafe { write_aligned::<u64>(out_synth_ptr, synth) }.is_err() {
-            if let Ok(mut tables) = self.tables.lock() {
-                tables.synthesizers.retain(|&id| id != synth);
-            }
+            self.remove_synthesizer(synth);
             return com_outcome(HRESULT_E_POINTER, None);
         }
         com_outcome(HRESULT_S_OK, None)
@@ -107,9 +124,8 @@ impl XSpeechState {
     fn close_synthesizer(&self, args: &[u64]) -> ComCallOutcome {
         if let Some(&synth) = args.first()
             && synth != 0
-            && let Ok(mut tables) = self.tables.lock()
         {
-            tables.synthesizers.retain(|&id| id != synth);
+            self.remove_synthesizer(synth);
         }
         com_outcome(HRESULT_S_OK, None)
     }
@@ -118,10 +134,7 @@ impl XSpeechState {
         let Some(&synth) = args.first() else {
             return com_outcome(HRESULT_E_INVALIDARG, None);
         };
-        let Ok(tables) = self.tables.lock() else {
-            return fault_outcome();
-        };
-        if !tables.synthesizers.contains(&synth) {
+        if !self.tables.read().synthesizers.contains(&synth) {
             return com_outcome(HRESULT_E_INVALIDARG, None);
         }
         com_outcome(HRESULT_S_OK, None)
@@ -134,10 +147,7 @@ impl XSpeechState {
         if !validate_guest_utf8_cstr(voice_id_ptr, MAX_SPEECH_CSTR_BYTES) {
             return com_outcome(HRESULT_E_INVALIDARG, None);
         }
-        let Ok(tables) = self.tables.lock() else {
-            return fault_outcome();
-        };
-        if !tables.synthesizers.contains(&synth) {
+        if !self.tables.read().synthesizers.contains(&synth) {
             return com_outcome(HRESULT_E_INVALIDARG, None);
         }
         com_outcome(HRESULT_ERROR_NOT_FOUND, None)
@@ -155,22 +165,22 @@ impl XSpeechState {
         if !validate_guest_utf8_cstr(text_ptr, MAX_SPEECH_CSTR_BYTES) {
             return com_outcome(HRESULT_E_INVALIDARG, None);
         }
-        let Ok(mut tables) = self.tables.lock() else {
-            return fault_outcome();
+        if !self.tables.read().synthesizers.contains(&synth) {
+            return com_outcome(HRESULT_E_INVALIDARG, None);
+        }
+        let stream = self.update_tables(|tables| {
+            if !tables.synthesizers.contains(&synth) {
+                return None;
+            }
+            let stream = next_nonzero_id(&self.next_handle);
+            tables.streams.insert(stream).then_some(stream)
+        });
+        let Some(stream) = stream else {
+            return com_outcome(HRESULT_E_INVALIDARG, None);
         };
-        if !tables.synthesizers.contains(&synth) {
-            return com_outcome(HRESULT_E_INVALIDARG, None);
-        }
-        let stream = next_nonzero_id(&self.next_handle);
-        if !tables.streams.insert(stream) {
-            return com_outcome(HRESULT_E_INVALIDARG, None);
-        }
-        drop(tables);
         // SAFETY: Guest `XSpeechSynthesizerCreateStreamFrom*` passes a writable `XSpeechSynthesizerStreamHandle *` (`u64`) out pointer; `write_aligned` validates non-null, alignment, and bounds.
         if unsafe { write_aligned::<u64>(out_stream_ptr, stream) }.is_err() {
-            if let Ok(mut tables) = self.tables.lock() {
-                tables.streams.retain(|&id| id != stream);
-            }
+            self.remove_stream(stream);
             return com_outcome(HRESULT_E_POINTER, None);
         }
         com_outcome(HRESULT_S_OK, None)
@@ -179,9 +189,8 @@ impl XSpeechState {
     fn close_stream(&self, args: &[u64]) -> ComCallOutcome {
         if let Some(&stream) = args.first()
             && stream != 0
-            && let Ok(mut tables) = self.tables.lock()
         {
-            tables.streams.retain(|&id| id != stream);
+            self.remove_stream(stream);
         }
         com_outcome(HRESULT_S_OK, None)
     }
@@ -193,13 +202,9 @@ impl XSpeechState {
         if out_size_ptr == 0 {
             return com_outcome(HRESULT_E_POINTER, None);
         }
-        let Ok(tables) = self.tables.lock() else {
-            return fault_outcome();
-        };
-        if !tables.streams.contains(&stream) {
+        if !self.tables.read().streams.contains(&stream) {
             return com_outcome(HRESULT_E_INVALIDARG, None);
         }
-        drop(tables);
         let Ok(size) = u64::try_from(SILENT_WAV_HEADER.len()) else {
             return com_outcome(HRESULT_E_INVALIDARG, None);
         };
@@ -216,13 +221,9 @@ impl XSpeechState {
         else {
             return com_outcome(HRESULT_E_INVALIDARG, None);
         };
-        let Ok(tables) = self.tables.lock() else {
-            return fault_outcome();
-        };
-        if !tables.streams.contains(&stream) {
+        if !self.tables.read().streams.contains(&stream) {
             return com_outcome(HRESULT_E_INVALIDARG, None);
         }
-        drop(tables);
         let Ok(required) = u64::try_from(SILENT_WAV_HEADER.len()) else {
             return com_outcome(HRESULT_E_INVALIDARG, None);
         };

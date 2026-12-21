@@ -128,6 +128,7 @@ dependencies = [
 name = "controller-core"
 version = "0.1.0"
 dependencies = [
+ "uvr-actor",
  "uvr-registry-core",
 ]
 
@@ -144,6 +145,7 @@ name = "controller-hid-054c"
 version = "0.1.0"
 dependencies = [
  "controller-core",
+ "uvr-actor",
  "uvr-registry-core",
 ]
 
@@ -704,6 +706,7 @@ version = "0.1.0"
 dependencies = [
  "blake3",
  "raw-window-handle",
+ "uvr-actor",
  "uvr-gfx-core",
  "uvr-gfx-registry",
  "uvr-registry-core",
@@ -791,6 +794,7 @@ dependencies = [
 name = "uvr-hle-input"
 version = "0.1.0"
 dependencies = [
+ "uvr-actor",
  "uvr-bridge-abi",
  "uvr-guest-mem",
  "uvr-registry-core",
@@ -822,6 +826,7 @@ dependencies = [
  "blake3",
  "quick-xml",
  "rustix",
+ "uvr-actor",
  "uvr-bridge-abi",
  "uvr-guest-mem",
  "uvr-registry-core",
@@ -847,6 +852,7 @@ dependencies = [
 name = "uvr-hle-xg"
 version = "0.1.0"
 dependencies = [
+ "uvr-actor",
  "uvr-bridge-abi",
  "uvr-guest-mem",
  "uvr-registry-core",
@@ -858,6 +864,7 @@ name = "uvr-hle-xmem"
 version = "0.1.0"
 dependencies = [
  "rustix",
+ "uvr-actor",
  "uvr-guest-mem",
  "uvr-registry-core",
  "uvr-runtime-core",

@@ -9,6 +9,7 @@ use uvr_runtime_core::{PageMappingBatch, PhysicalPageStore, RuntimeError};
 
 use crate::XMemAddressSpace;
 use crate::abi::memory_protect_to_linux_prot;
+use crate::actor::{OwnedPageMappingBatch, XMemCommand, XMemPhysicalCommand, XMemQueryCommand};
 use crate::arena::{PageState, XMemArena};
 use crate::error::{OsOperation, XmemError};
 use crate::slab::PageIoTarget;
@@ -42,7 +43,11 @@ fn validate_page_io_span(
     Ok(())
 }
 
-fn pwrite_all(fd: BorrowedFd<'_>, mut offset: u64, mut data: &[u8]) -> Result<(), XmemError> {
+pub(crate) fn pwrite_all(
+    fd: BorrowedFd<'_>,
+    mut offset: u64,
+    mut data: &[u8],
+) -> Result<(), XmemError> {
     while !data.is_empty() {
         match pwrite(fd, data, offset) {
             Ok(0) => {
@@ -108,7 +113,12 @@ impl XMemAddressSpace {
         if data.is_empty() {
             return Ok(());
         }
-        let targets = self.with_arena(|arena| arena.resolve_page_io_targets(pfns))?;
+        let targets = self.ask_arena(|reply| {
+            XMemCommand::Query(XMemQueryCommand::ResolvePageIoTargets {
+                pfns: pfns.to_vec(),
+                reply,
+            })
+        })?;
         validate_page_io_span(&targets, first_page_offset, data.len())?;
 
         let mut cursor = 0usize;
@@ -150,7 +160,12 @@ impl XMemAddressSpace {
         if out.is_empty() {
             return Ok(());
         }
-        let targets = self.with_arena(|arena| arena.resolve_page_io_targets(pfns))?;
+        let targets = self.ask_arena(|reply| {
+            XMemCommand::Query(XMemQueryCommand::ResolvePageIoTargets {
+                pfns: pfns.to_vec(),
+                reply,
+            })
+        })?;
         validate_page_io_span(&targets, first_page_offset, out.len())?;
 
         let mut cursor = 0usize;
@@ -193,7 +208,14 @@ impl XMemAddressSpace {
             return Ok(false);
         }
         let page_size = host_page_size()?;
-        let Some(chunks) = self.with_arena(|arena| plan_virtual_read(arena, va, out.len()))? else {
+        let Some(chunks) = self.ask_arena(|reply| {
+            XMemCommand::Query(XMemQueryCommand::PlanVirtualRead {
+                va,
+                len: out.len(),
+                reply,
+            })
+        })?
+        else {
             return Ok(false);
         };
         let mut has_backed_page = false;
@@ -231,7 +253,7 @@ impl XMemAddressSpace {
     }
 }
 
-enum VirtualReadChunk {
+pub(crate) enum VirtualReadChunk {
     Zero {
         dst_offset: usize,
         len: usize,
@@ -318,7 +340,7 @@ fn push_memfd(
     });
 }
 
-fn plan_virtual_read(
+pub(crate) fn plan_virtual_read(
     arena: &XMemArena,
     va: u64,
     byte_len: usize,
@@ -451,7 +473,21 @@ impl PhysicalPageStore for XMemAddressSpace {
         pool_page_count: u32,
         batches: &[PageMappingBatch<'_>],
     ) -> Result<(), RuntimeError> {
-        self.with_arena(|arena| arena.copy_page_mappings(pool_va, pool_page_count, batches))
-            .map_err(XmemError::into_runtime_error)
+        let owned_batches = batches
+            .iter()
+            .map(|batch| OwnedPageMappingBatch {
+                destination_va: batch.destination_va,
+                ranges: batch.ranges.to_vec(),
+            })
+            .collect();
+        self.ask_arena(|reply| {
+            XMemCommand::Physical(XMemPhysicalCommand::CopyPageMappings {
+                pool_va,
+                pool_page_count,
+                batches: owned_batches,
+                reply,
+            })
+        })
+        .map_err(XmemError::into_runtime_error)
     }
 }

@@ -2,13 +2,10 @@
 
 use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
-use std::sync::Arc;
 
-use uvr_runtime_core::{CarrierHost, MemoryProtect};
+use uvr_runtime_core::MemoryProtect;
 
-use crate::abi::{
-    PageGranule, align_down, align_up, memory_protect_to_linux_prot, memory_protect_to_win32,
-};
+use crate::abi::{align_down, align_up, memory_protect_to_linux_prot};
 use crate::arena_protect::protect_non_reserved_range;
 pub(crate) use crate::arena_region::{
     HeapAllocation, PageState, PlaceholderRegion, VirtualAllocParams, VirtualRegion,
@@ -16,16 +13,13 @@ pub(crate) use crate::arena_region::{
 };
 use crate::error::XmemError;
 use crate::slab::{PageIoTarget, PhysicalSlabPool};
-use crate::sys::{
-    VaReservation, host_page_size, map_anonymous_fixed, release_va, reserve_va_aligned,
-};
+use crate::sys::{VaBacking, VaReservation, map_anonymous_fixed};
 
 pub struct XMemArena {
     pub(crate) slabs: PhysicalSlabPool,
     pub(crate) regions: BTreeMap<u64, VirtualRegion>,
     pub(crate) heap_allocs: BTreeMap<u64, HeapAllocation>,
     pub(crate) placeholders: BTreeMap<u64, PlaceholderRegion>,
-    pub(crate) carrier_host: Option<Arc<dyn CarrierHost>>,
     pub(crate) reserved_virtual_bytes: u64,
     pub(crate) committed_virtual_bytes: u64,
     pub(crate) active_mappings: u64,
@@ -39,15 +33,10 @@ impl XMemArena {
             regions: BTreeMap::new(),
             heap_allocs: BTreeMap::new(),
             placeholders: BTreeMap::new(),
-            carrier_host: None,
             reserved_virtual_bytes: 0,
             committed_virtual_bytes: 0,
             active_mappings: 0,
         }
-    }
-
-    pub fn set_carrier_host(&mut self, host: Arc<dyn CarrierHost>) {
-        self.carrier_host = Some(host);
     }
 
     pub fn resolve_page_io_targets(&self, pfns: &[u64]) -> Result<Vec<PageIoTarget>, XmemError> {
@@ -139,68 +128,21 @@ impl XMemArena {
         Ok(inserted_base)
     }
 
-    pub fn reserve_with_granule(
+    pub(crate) fn record_region_and_maybe_commit(
         &mut self,
-        preferred_base: Option<u64>,
+        reservation: VaReservation,
+        step_bytes: u64,
         size: u64,
         params: VirtualAllocParams,
+        pages: Vec<PageState>,
+        do_commit: bool,
     ) -> Result<u64, XmemError> {
-        if size == 0 {
-            return Err(XmemError::InvalidArgument);
-        }
-        let step_bytes = params.granule.bytes().max(host_page_size()?);
-        let aligned_size = align_up(size, step_bytes).ok_or(XmemError::OutOfMemory)?;
-        let pages = Self::allocate_reserved_pages(aligned_size, step_bytes)?;
-        let reservation = reserve_va_aligned(
-            self.carrier_host.as_deref(),
-            preferred_base,
-            aligned_size,
-            step_bytes,
-        )?;
-        match self.insert_region(reservation, step_bytes, params, pages) {
-            Ok(base) => Ok(base),
-            Err(err) => {
-                release_reservation_or_log(
-                    self.carrier_host.as_deref(),
-                    reservation,
-                    "duplicate reservation cleanup",
-                );
-                Err(err)
-            }
-        }
-    }
-
-    pub fn reserve_default(
-        &mut self,
-        preferred_base: Option<u64>,
-        size: u64,
-        protection: MemoryProtect,
-    ) -> Result<u64, XmemError> {
-        self.reserve_with_granule(
-            preferred_base,
-            size,
-            VirtualAllocParams {
-                granule: PageGranule::Size64KiB,
-                protect: protection,
-                raw_protect: memory_protect_to_win32(protection),
-                is_physical: false,
-            },
-        )
-    }
-
-    pub fn reserve_and_commit(
-        &mut self,
-        preferred_base: Option<u64>,
-        size: u64,
-        params: VirtualAllocParams,
-        commit: bool,
-    ) -> Result<u64, XmemError> {
-        let base = self.reserve_with_granule(preferred_base, size, params)?;
-        if commit
+        let base = self.insert_region(reservation, step_bytes, params, pages)?;
+        if do_commit
             && let Err(err) = self.commit_range(base, size, params.protect, params.raw_protect)
         {
-            if let Err(rel_err) = self.release_region(base, 0) {
-                eprintln!("uvr-hle-xmem: rollback release failed: {rel_err}");
+            if let Err(take_err) = self.take_region(base, 0) {
+                eprintln!("uvr-hle-xmem: commit rollback metadata removal failed: {take_err}");
             }
             return Err(err);
         }
@@ -316,8 +258,12 @@ impl XMemArena {
         }
     }
 
-    pub fn release_region(&mut self, address: u64, expected_size: u64) -> Result<(), XmemError> {
-        let reservation = {
+    pub(crate) fn take_region(
+        &mut self,
+        address: u64,
+        expected_size: u64,
+    ) -> Result<VirtualRegion, XmemError> {
+        let valid_size = {
             let region = self
                 .regions
                 .get(&address)
@@ -325,17 +271,11 @@ impl XMemArena {
                     address,
                     size: expected_size,
                 })?;
-            if expected_size != 0 && expected_size != region.reservation.usable_size {
-                return Err(XmemError::InvalidArgument);
-            }
-            region.reservation
+            expected_size == 0 || expected_size == region.reservation.usable_size
         };
-        release_va(
-            self.carrier_host.as_deref(),
-            reservation.raw_base,
-            reservation.raw_size,
-            reservation.backing,
-        )?;
+        if !valid_size {
+            return Err(XmemError::InvalidArgument);
+        }
         let region = self
             .regions
             .remove(&address)
@@ -344,25 +284,87 @@ impl XMemArena {
                 size: expected_size,
             })?;
         let step = region.step_bytes;
-        for page in region.pages {
+        for &page in &region.pages {
             match page {
                 PageState::Reserved => {}
                 PageState::Committed { .. } => {
                     self.committed_virtual_bytes =
                         self.committed_virtual_bytes.saturating_sub(step);
                 }
-                PageState::MappedPhysical { pfn, .. } => {
+                PageState::MappedPhysical { .. } => {
                     self.committed_virtual_bytes =
                         self.committed_virtual_bytes.saturating_sub(step);
                     self.active_mappings = self.active_mappings.saturating_sub(1);
-                    self.slabs.release_mapping(pfn);
                 }
             }
         }
         self.reserved_virtual_bytes = self
             .reserved_virtual_bytes
             .saturating_sub(region.reservation.usable_size);
-        Ok(())
+        Ok(region)
+    }
+
+    pub(crate) fn finish_release_mappings(&mut self, pfns: &[u64]) {
+        for &pfn in pfns {
+            self.slabs.release_mapping(pfn);
+        }
+    }
+
+    pub(crate) fn restore_region(&mut self, region: VirtualRegion) {
+        let base = region.base();
+        let usable_size = region.reservation.usable_size;
+        let step = region.step_bytes;
+        for &page in &region.pages {
+            match page {
+                PageState::Reserved => {}
+                PageState::Committed { .. } => {
+                    self.committed_virtual_bytes =
+                        self.committed_virtual_bytes.saturating_add(step);
+                }
+                PageState::MappedPhysical { .. } => {
+                    self.committed_virtual_bytes =
+                        self.committed_virtual_bytes.saturating_add(step);
+                    self.active_mappings = self.active_mappings.saturating_add(1);
+                }
+            }
+        }
+        self.reserved_virtual_bytes = self.reserved_virtual_bytes.saturating_add(usable_size);
+        if self.regions.insert(base, region).is_some() {
+            eprintln!("uvr-hle-xmem: region rollback overwrote entry at 0x{base:016x}");
+        }
+    }
+
+    pub(crate) fn drain_all_reservations(&mut self) -> Vec<VaReservation> {
+        let mut reservations = Vec::with_capacity(
+            self.regions.len() + self.heap_allocs.len() + self.placeholders.len(),
+        );
+        let regions = std::mem::take(&mut self.regions);
+        for (_, region) in regions {
+            for page in region.pages {
+                if let PageState::MappedPhysical { pfn, .. } = page {
+                    self.slabs.release_mapping(pfn);
+                }
+            }
+            reservations.push(region.reservation);
+        }
+        let heaps = std::mem::take(&mut self.heap_allocs);
+        for (_, alloc) in heaps {
+            reservations.push(alloc.reservation);
+        }
+        let placeholders = std::mem::take(&mut self.placeholders);
+        for (_, placeholder) in placeholders {
+            reservations.push(VaReservation {
+                raw_base: placeholder.base,
+                raw_size: placeholder.size,
+                aligned_base: placeholder.base,
+                usable_size: placeholder.size,
+                backing: placeholder.backing,
+            });
+        }
+        self.reserved_virtual_bytes = 0;
+        self.committed_virtual_bytes = 0;
+        self.active_mappings = 0;
+        reservations
     }
 
     #[must_use]
@@ -384,22 +386,14 @@ impl XMemArena {
 
 impl Drop for XMemArena {
     fn drop(&mut self) {
-        let region_bases: Vec<u64> = self.regions.keys().copied().collect();
-        for base in region_bases {
-            if let Err(err) = self.release_region(base, 0) {
-                eprintln!("uvr-hle-xmem: drop failed to release region 0x{base:016x}: {err}");
-            }
-        }
-        let heap_bases: Vec<u64> = self.heap_allocs.keys().copied().collect();
-        for base in heap_bases {
-            if let Err(err) = self.free_heap(base) {
-                eprintln!("uvr-hle-xmem: drop failed to free heap block 0x{base:016x}: {err}");
-            }
-        }
-        let placeholder_bases: Vec<u64> = self.placeholders.keys().copied().collect();
-        for base in placeholder_bases {
-            if let Err(err) = self.release_placeholder(base) {
-                eprintln!("uvr-hle-xmem: drop failed to release placeholder 0x{base:016x}: {err}");
+        for reservation in self.drain_all_reservations() {
+            if reservation.backing == VaBacking::Mmap {
+                release_reservation_or_log(None, reservation, "arena drop cleanup");
+            } else {
+                eprintln!(
+                    "uvr-hle-xmem: carrier reservation at 0x{:016x} dropped without calling-thread drain",
+                    reservation.raw_base
+                );
             }
         }
     }

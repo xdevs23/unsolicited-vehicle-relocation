@@ -163,7 +163,10 @@ impl GameInputModule {
                 if is_keyboard {
                     com_hresult(self.inner.keyboard_device_info_addr())
                 } else {
-                    com_hresult(self.inner.device_info_addr())
+                    match self.inner.device_info_addr() {
+                        Ok(addr) => com_hresult(addr),
+                        Err(err) => com_error(err),
+                    }
                 }
             }
             4 => {
@@ -273,9 +276,9 @@ impl GameInputModule {
         if let Err(err) = validate_ptr_alignment::<u64>(out_device_ptr) {
             return com_error(err.into());
         }
-        match self.inner.lock_tables() {
-            Ok(tables) if tables.instances.contains(&handle) => {}
-            Ok(_) => {
+        match self.inner.has_instance(handle) {
+            Ok(true) => {}
+            Ok(false) => {
                 if let Err(write_err) = Self::zero_ptr_slot(out_device_ptr) {
                     report_error(&write_err);
                 }

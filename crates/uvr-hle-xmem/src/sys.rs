@@ -7,8 +7,7 @@ use std::ffi::{CStr, c_void};
 use std::io;
 use std::os::fd::{FromRawFd, OwnedFd, RawFd};
 use std::ptr;
-use std::sync::OnceLock;
-
+use uvr_actor::OnceInit;
 use uvr_runtime_core::{CarrierHost, CarrierVmError, VaReserveMode};
 
 use crate::abi::{PageGranule, align_up};
@@ -31,7 +30,7 @@ const MAP_ANONYMOUS: i32 = 0x20;
 const MAP_NORESERVE: i32 = 0x4000;
 const EINTR: i32 = 4;
 
-static HOST_PAGE_SIZE: OnceLock<u64> = OnceLock::new();
+static HOST_PAGE_SIZE: OnceInit<u64> = OnceInit::new();
 
 // SAFETY: Standard Linux x86_64 libc symbols linked by std; no safe std equivalents exist for memfd, fallocate, mmap, mprotect, madvise, or sysconf.
 unsafe extern "C" {

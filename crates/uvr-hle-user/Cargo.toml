@@ -13,6 +13,7 @@ layer = "hle"
 blake3.workspace = true
 quick-xml.workspace = true
 rustix.workspace = true
+uvr-actor.workspace = true
 uvr-bridge-abi.workspace = true
 uvr-guest-mem.workspace = true
 uvr-registry-core.workspace = true

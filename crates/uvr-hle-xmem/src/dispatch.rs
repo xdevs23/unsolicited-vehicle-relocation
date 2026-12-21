@@ -13,6 +13,7 @@ use crate::abi::{
     MEM_RESERVE_PLACEHOLDER, MEM_RESET, MEM_RESET_UNDO, MemoryBasicInformation, PageGranule,
     win32_to_memory_protect,
 };
+use crate::actor::{XMemCommand, XMemPhysicalCommand, XMemQueryCommand, XMemVirtualCommand};
 use crate::arena::VirtualAllocParams;
 use crate::pressure::sample_host_memory;
 
@@ -118,10 +119,7 @@ impl XMemModule {
         let [size, attributes] = args else {
             return err_outcome(ApiStatus::InvalidArgument);
         };
-        match self
-            .space
-            .with_arena(|arena| arena.alloc_heap(*size, *attributes))
-        {
+        match self.space.alloc_heap(*size, *attributes) {
             Ok(base) => ok_outcome(base),
             Err(err) => err_outcome(err.to_api_status()),
         }
@@ -135,20 +133,19 @@ impl XMemModule {
         if address == 0 {
             return ok_outcome(0);
         }
-        match self
-            .space
-            .with_arena(|arena| arena.free_heap_or_region(address))
-        {
+        match self.space.free_heap_or_region(address) {
             Ok(()) => ok_outcome(0),
             Err(err) => err_outcome(err.to_api_status()),
         }
     }
 
     fn rollback_physical_pages(&self, pfns: &[u64]) {
-        if let Err(err) = self
-            .space
-            .with_arena(|arena| arena.free_physical_pages(pfns))
-        {
+        if let Err(err) = self.space.ask_arena(|reply| {
+            XMemCommand::Physical(XMemPhysicalCommand::FreePhysicalPages {
+                pfns: pfns.to_vec(),
+                reply,
+            })
+        }) {
             eprintln!("uvr-hle-xmem: physical page rollback failed: {err}");
         }
     }
@@ -176,8 +173,13 @@ impl XMemModule {
                 None
             }
         };
-        let pfns = match self.space.with_arena(|arena| {
-            arena.allocate_physical_pages(granule, requested, snapshot.as_ref())
+        let pfns = match self.space.ask_arena(|reply| {
+            XMemCommand::Physical(XMemPhysicalCommand::AllocatePhysicalPages {
+                granule,
+                requested,
+                snapshot,
+                reply,
+            })
         }) {
             Ok(pfns) => pfns,
             Err(err) => {
@@ -220,10 +222,9 @@ impl XMemModule {
             Ok(pfns) => pfns,
             Err(err) => return err_outcome(guest_mem_status(err)),
         };
-        match self
-            .space
-            .with_arena(|arena| arena.free_physical_pages(&pfns))
-        {
+        match self.space.ask_arena(|reply| {
+            XMemCommand::Physical(XMemPhysicalCommand::FreePhysicalPages { pfns, reply })
+        }) {
             Ok(()) => ok_outcome(1),
             Err(err) => err_outcome(err.to_api_status()),
         }
@@ -248,10 +249,14 @@ impl XMemModule {
                 Err(err) => return err_outcome(guest_mem_status(err)),
             }
         };
-        match self
-            .space
-            .with_arena(|arena| arena.map_physical_pages(*va, page_count, pfns.as_deref()))
-        {
+        match self.space.ask_arena(|reply| {
+            XMemCommand::Physical(XMemPhysicalCommand::MapPhysicalPages {
+                va: *va,
+                page_count,
+                pfns,
+                reply,
+            })
+        }) {
             Ok(()) => ok_outcome(*va),
             Err(err) => err_outcome(err.to_api_status()),
         }
@@ -281,10 +286,9 @@ impl XMemModule {
                 Err(err) => return err_outcome(guest_mem_status(err)),
             }
         };
-        match self
-            .space
-            .with_arena(|arena| arena.map_physical_pages_scatter(&vas, pfns.as_deref()))
-        {
+        match self.space.ask_arena(|reply| {
+            XMemCommand::Physical(XMemPhysicalCommand::MapPhysicalPagesScatter { vas, pfns, reply })
+        }) {
             Ok(()) => ok_outcome(1),
             Err(err) => err_outcome(err.to_api_status()),
         }
@@ -319,10 +323,7 @@ impl XMemModule {
                 return err_outcome(ApiStatus::InvalidArgument);
             }
             let preferred = (base_raw != 0).then_some(base_raw);
-            return match self
-                .space
-                .with_arena(|arena| arena.reserve_placeholder(preferred, size))
-            {
+            return match self.space.reserve_placeholder(preferred, size) {
                 Ok(base) => ok_outcome(base),
                 Err(err) => err_outcome(err.to_api_status()),
             };
@@ -339,7 +340,7 @@ impl XMemModule {
             };
             return match self
                 .space
-                .with_arena(|arena| arena.replace_placeholder(base_raw, size, params, do_commit))
+                .replace_placeholder(base_raw, size, params, do_commit)
             {
                 Ok(base) => ok_outcome(base),
                 Err(err) => err_outcome(err.to_api_status()),
@@ -363,17 +364,22 @@ impl XMemModule {
             };
             return match self
                 .space
-                .with_arena(|arena| arena.reserve_and_commit(preferred, size, params, do_commit))
+                .reserve_and_commit(preferred, size, params, do_commit)
             {
                 Ok(base) => ok_outcome(base),
                 Err(err) => err_outcome(err.to_api_status()),
             };
         }
 
-        match self
-            .space
-            .with_arena(|arena| arena.commit_or_protect(base_raw, size, protect, raw_protect))
-        {
+        match self.space.ask_arena(|reply| {
+            XMemCommand::Virtual(XMemVirtualCommand::CommitOrProtect {
+                base_raw,
+                size,
+                protect,
+                raw_protect,
+                reply,
+            })
+        }) {
             Ok(()) => ok_outcome(base_raw),
             Err(err) => err_outcome(err.to_api_status()),
         }
@@ -381,12 +387,20 @@ impl XMemModule {
 
     fn handle_reset(&self, base_raw: u64, size: u64, alloc_type: u32) -> CallOutcome {
         let result = match alloc_type {
-            MEM_RESET => self
-                .space
-                .with_arena(|arena| arena.reset_range(base_raw, size)),
-            MEM_RESET_UNDO => self
-                .space
-                .with_arena(|arena| arena.reset_undo_range(base_raw, size)),
+            MEM_RESET => self.space.ask_arena(|reply| {
+                XMemCommand::Virtual(XMemVirtualCommand::ResetRange {
+                    base_raw,
+                    size,
+                    reply,
+                })
+            }),
+            MEM_RESET_UNDO => self.space.ask_arena(|reply| {
+                XMemCommand::Virtual(XMemVirtualCommand::ResetUndoRange {
+                    base_raw,
+                    size,
+                    reply,
+                })
+            }),
             _ => return err_outcome(ApiStatus::InvalidArgument),
         };
         match result {
@@ -405,10 +419,12 @@ impl XMemModule {
         if *length < required {
             return err_outcome(ApiStatus::InvalidArgument);
         }
-        let mbi = match self
-            .space
-            .with_arena(|arena| arena.query_basic_info(*address))
-        {
+        let mbi = match self.space.ask_arena(|reply| {
+            XMemCommand::Query(XMemQueryCommand::QueryBasicInfo {
+                address: *address,
+                reply,
+            })
+        }) {
             Ok(info) => info,
             Err(err) => return err_outcome(err.to_api_status()),
         };
@@ -437,10 +453,13 @@ impl XMemModule {
             Ok(snapshot) => snapshot,
             Err(err) => return err_outcome(err.to_api_status()),
         };
-        let stats = match self
-            .space
-            .with_arena(|arena| Ok(arena.working_set_statistics(*flags_raw, &snapshot)))
-        {
+        let stats = match self.space.inner.ask(|reply| {
+            XMemCommand::Query(XMemQueryCommand::WorkingSetStatistics {
+                flags_raw: *flags_raw,
+                snapshot,
+                reply,
+            })
+        }) {
             Ok(stats) => stats,
             Err(err) => return err_outcome(err.to_api_status()),
         };

@@ -175,6 +175,13 @@ impl TaskQueueEntry {
         }
     }
 
+    pub(crate) const fn queue_for(&self, port: TaskQueuePort) -> &VecDeque<QueuedCallback> {
+        match port {
+            TaskQueuePort::Work => &self.work_queue,
+            TaskQueuePort::Completion => &self.completion_queue,
+        }
+    }
+
     pub(crate) fn queue_for_mut(&mut self, port: TaskQueuePort) -> &mut VecDeque<QueuedCallback> {
         match port {
             TaskQueuePort::Work => &mut self.work_queue,
@@ -243,12 +250,10 @@ pub(crate) struct QueueTables {
 impl QueueTables {
     pub(crate) fn new() -> Self {
         let mut queues = HashMap::new();
-        if let Some(prev) = queues.insert(
+        queues.extend([(
             DEFAULT_PROCESS_TASK_QUEUE,
             TaskQueueEntry::new(DispatchMode::ThreadPool, DispatchMode::ThreadPool),
-        ) {
-            drop(prev);
-        }
+        )]);
         Self {
             next_handle: DEFAULT_PROCESS_TASK_QUEUE + 1,
             next_continuation_id: 1,
@@ -282,8 +287,8 @@ impl QueueTables {
     }
 
     pub(crate) fn insert_continuation_with_token(&mut self, token: u64, cont: AsyncContinuation) {
-        if let Some(prev) = self.continuations.insert(token, cont) {
-            drop(prev);
+        if self.continuations.insert(token, cont).is_some() {
+            eprintln!("uvr-hle-user: overwriting async continuation token 0x{token:016x}");
         }
     }
 
@@ -294,7 +299,7 @@ impl QueueTables {
     }
 
     pub(crate) fn begin_async(&mut self, async_ptr: u64) {
-        drop(self.completed_async.remove(&async_ptr));
+        self.completed_async.retain(|&ptr, _| ptr != async_ptr);
         self.in_flight_async.extend([async_ptr]);
     }
 
@@ -315,15 +320,13 @@ impl QueueTables {
         *count = count.saturating_add(1);
     }
 
-    pub(crate) fn decrement_in_flight(&mut self, target: PortTarget) -> bool {
+    pub(crate) fn decrement_in_flight(&mut self, target: PortTarget) {
         if let Some(count) = self.in_flight_callbacks.get_mut(&target) {
             *count = count.saturating_sub(1);
             if *count == 0 {
                 self.in_flight_callbacks.retain(|&pt, _| pt != target);
             }
-            return true;
         }
-        false
     }
 
     pub(crate) fn in_flight_count(&self, target: PortTarget) -> usize {

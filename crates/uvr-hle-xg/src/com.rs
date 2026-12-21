@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: MIT
 
-use std::collections::HashMap;
-use std::collections::hash_map::Entry;
+use std::collections::btree_map::Entry;
 use std::mem::size_of;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
 
+use uvr_actor::PublishedMap;
 use uvr_bridge_abi::ComInterfaceId;
 use uvr_guest_mem::{arg_u32_at, read_aligned, validate_ptr_alignment, write_aligned};
 use uvr_runtime_core::{
@@ -29,14 +29,14 @@ const HANDLE_TAG_PREFIX: u64 = 0x5847_0000_0000_0000;
 
 struct XgInner {
     next_handle: AtomicU64,
-    computers: Mutex<HashMap<u64, Arc<ComputedTextureLayout>>>,
+    computers: PublishedMap<u64, ComputedTextureLayout>,
 }
 
 impl XgInner {
     fn new() -> Self {
         Self {
             next_handle: AtomicU64::new(1),
-            computers: Mutex::new(HashMap::new()),
+            computers: PublishedMap::new(),
         }
     }
 
@@ -45,33 +45,24 @@ impl XgInner {
         HANDLE_TAG_PREFIX | (seq & 0x0000_FFFF_FFFF_FFFF)
     }
 
-    fn lock_computers(
-        &self,
-    ) -> Result<MutexGuard<'_, HashMap<u64, Arc<ComputedTextureLayout>>>, XgError> {
-        self.computers.lock().map_err(|_| XgError::StatePoisoned)
-    }
-
     fn insert_computer(&self, layout: ComputedTextureLayout) -> Result<u64, XgError> {
-        let mut computers = self.lock_computers()?;
         let layout = Arc::new(layout);
-        let max_attempts = computers.len().saturating_add(1);
-        let mut attempts = 0usize;
-        while attempts < max_attempts {
-            let handle = self.alloc_handle();
-            if let Entry::Vacant(vacant) = computers.entry(handle) {
-                return Ok(*vacant.insert_entry(layout).key());
+        self.computers.modify(|computers| {
+            let max_attempts = computers.len().saturating_add(1);
+            let mut attempts = 0usize;
+            while attempts < max_attempts {
+                let handle = self.alloc_handle();
+                if let Entry::Vacant(vacant) = computers.entry(handle) {
+                    return Ok(*vacant.insert_entry(Arc::clone(&layout)).key());
+                }
+                attempts += 1;
             }
-            attempts += 1;
-        }
-        Err(XgError::Overflow)
+            Err(XgError::Overflow)
+        })
     }
 
     fn get_computer(&self, handle: u64) -> Result<Arc<ComputedTextureLayout>, XgError> {
-        let guard = self.lock_computers()?;
-        guard
-            .get(&handle)
-            .map(Arc::clone)
-            .ok_or(XgError::InvalidHandle)
+        self.computers.get(&handle).ok_or(XgError::InvalidHandle)
     }
 }
 
@@ -322,7 +313,7 @@ impl XgModule {
                     "uvr-hle-xg: copy_subresource slot={slot} argc={} args={args:#x?}: {err}",
                     args.len()
                 );
-                return com_status(error_status(err), err.to_hresult());
+                return com_status(ApiStatus::Ok, err.to_hresult());
             }
         };
 
@@ -398,10 +389,8 @@ impl ComDispatcher for XgModule {
         if ComInterfaceId::from_u32(iface_id) != Some(ComInterfaceId::XgTextureComputer) {
             return;
         }
-        if let Ok(mut computers) = self.inner.lock_computers() {
-            drop(computers.remove(&handle));
-        } else {
-            report_error(&XgError::StatePoisoned);
+        if self.inner.computers.remove(&handle).is_none() {
+            eprintln!("uvr-hle-xg: release_com called for unknown handle 0x{handle:016x}");
         }
     }
 }
@@ -436,21 +425,14 @@ fn report_error(err: &XgError) {
     eprintln!("uvr-hle-xg: {err}");
 }
 
-const fn error_status(err: XgError) -> ApiStatus {
-    match err {
-        XgError::StatePoisoned => ApiStatus::Fault,
-        _ => ApiStatus::Ok,
-    }
-}
-
 fn call_error(err: XgError) -> CallOutcome {
     report_error(&err);
-    call_status(error_status(err), err.to_hresult())
+    call_status(ApiStatus::Ok, err.to_hresult())
 }
 
 fn com_error(err: XgError) -> ComCallOutcome {
     report_error(&err);
-    com_status(error_status(err), err.to_hresult())
+    com_status(ApiStatus::Ok, err.to_hresult())
 }
 
 fn com_zero_error(err: XgError) -> ComCallOutcome {
@@ -460,7 +442,7 @@ fn com_zero_error(err: XgError) -> ComCallOutcome {
 
 fn com_offset_error(err: XgError) -> ComCallOutcome {
     report_error(&err);
-    com_status(error_status(err), u64::MAX)
+    com_status(ApiStatus::Ok, u64::MAX)
 }
 
 const fn call_hresult(return_value: u64) -> CallOutcome {

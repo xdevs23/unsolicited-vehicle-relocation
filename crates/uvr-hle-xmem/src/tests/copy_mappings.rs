@@ -218,14 +218,12 @@ fn protect_range_upgrades_prot_none_mapped_physical_page_to_readwrite_and_downgr
             .is_ok()
     );
 
-    let prev = space.with_arena(|arena| {
-        arena.protect_range(
-            dst_va,
-            PAGE_64K_U64 * 2,
-            MemoryProtect::ReadWrite,
-            PAGE_READWRITE,
-        )
-    });
+    let prev = space.protect_range(
+        dst_va,
+        PAGE_64K_U64 * 2,
+        MemoryProtect::ReadWrite,
+        PAGE_READWRITE,
+    );
     assert_eq!(prev.ok(), Some(MemoryProtect::NoAccess));
     assert_eq!(read_u32_at(dst_va), 0xCAFE_1234);
     assert_eq!(read_u32_at(dst_va + PAGE_64K_U64), 0xDEAD_5678);
@@ -235,14 +233,12 @@ fn protect_range_upgrades_prot_none_mapped_physical_page_to_readwrite_and_downgr
     assert_eq!(read_u32_at(pool_va), 0x1122_3344);
     assert_eq!(read_u32_at(pool_va + PAGE_64K_U64), 0x5566_7788);
 
-    let prev_rw = space.with_arena(|arena| {
-        arena.protect_range(
-            dst_va,
-            PAGE_64K_U64 * 2,
-            MemoryProtect::NoAccess,
-            PAGE_NOACCESS,
-        )
-    });
+    let prev_rw = space.protect_range(
+        dst_va,
+        PAGE_64K_U64 * 2,
+        MemoryProtect::NoAccess,
+        PAGE_NOACCESS,
+    );
     assert_eq!(prev_rw.ok(), Some(MemoryProtect::ReadWrite));
 
     write_u32_at(pool_va, 0x99AA_BBCC);

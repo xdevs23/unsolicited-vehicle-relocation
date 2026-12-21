@@ -2,9 +2,9 @@
 
 use std::collections::HashSet;
 use std::mem::{offset_of, size_of};
-use std::sync::Mutex;
 use std::sync::atomic::AtomicU64;
 
+use uvr_actor::ConsistentCell;
 use uvr_bridge_abi::ComInterfaceId;
 use uvr_guest_mem::{validate_ptr_alignment, write_aligned};
 use uvr_runtime_core::{ComCallOutcome, ComInvokeOutcome};
@@ -15,9 +15,9 @@ use crate::error::{
     HRESULT_E_NOTIMPL, HRESULT_E_PENDING, HRESULT_E_POINTER, HRESULT_S_OK,
 };
 use crate::title_config::TitleConfig;
-use crate::xasync_queue::{XAsyncTaskQueueState, completion_to_outcome, fault_outcome};
+use crate::xasync_queue::{XAsyncTaskQueueState, completion_to_outcome};
 use crate::xgameruntime::com_outcome;
-use crate::xgamesave_io::read_utf8_cstr;
+use crate::xgamesave_wire::read_utf8_cstr;
 use crate::xgr_wire::{
     complete_async_hr, next_nonzero_id, peek_async_status, query_single_interface,
     take_async_status, take_async_u64, validate_guest_utf8_cstr, write_cstr_buffer,
@@ -65,6 +65,7 @@ const _: () = {
     assert!(offset_of!(StoreGameLicense, expiration) == 96);
 };
 
+#[derive(Clone)]
 struct StoreTables {
     contexts: HashSet<u64>,
     product_queries: HashSet<u64>,
@@ -86,7 +87,7 @@ pub(crate) struct XStoreState {
     store_id: Option<String>,
     next_handle: AtomicU64,
     next_token: AtomicU64,
-    tables: Mutex<StoreTables>,
+    tables: ConsistentCell<StoreTables>,
 }
 
 impl XStoreState {
@@ -96,8 +97,37 @@ impl XStoreState {
             store_id: config.store_id.clone(),
             next_handle: AtomicU64::new(1),
             next_token: AtomicU64::new(1),
-            tables: Mutex::new(StoreTables::new()),
+            tables: ConsistentCell::new(StoreTables::new()),
         }
+    }
+
+    fn update_tables<R>(&self, update: impl FnOnce(&mut StoreTables) -> R) -> R {
+        self.tables.modify(|current| {
+            let mut next = current.clone();
+            let output = update(&mut next);
+            (next, output)
+        })
+    }
+
+    fn remove_context(&self, ctx: u64) {
+        if !self.has_context(ctx) {
+            return;
+        }
+        self.update_tables(|tables| tables.contexts.retain(|&id| id != ctx));
+    }
+
+    fn remove_product_query(&self, query: u64) {
+        if !self.tables.read().product_queries.contains(&query) {
+            return;
+        }
+        self.update_tables(|tables| tables.product_queries.retain(|&id| id != query));
+    }
+
+    fn remove_license(&self, license: u64) {
+        if !self.tables.read().licenses.contains(&license) {
+            return;
+        }
+        self.update_tables(|tables| tables.licenses.retain(|&id| id != license));
     }
 
     pub(crate) fn invoke_com(
@@ -174,19 +204,14 @@ impl XStoreState {
         if out_ctx_ptr == 0 {
             return com_outcome(HRESULT_E_POINTER, None);
         }
-        let Ok(mut tables) = self.tables.lock() else {
-            return fault_outcome();
-        };
         let ctx_handle = next_nonzero_id(&self.next_handle);
-        if !tables.contexts.insert(ctx_handle) {
+        let inserted = self.update_tables(|tables| tables.contexts.insert(ctx_handle));
+        if !inserted {
             return com_outcome(HRESULT_E_INVALIDARG, None);
         }
-        drop(tables);
         // SAFETY: Guest `XStoreCreateContext` passes a writable `XStoreContextHandle *` (`u64`) out pointer; `write_aligned` validates non-null, alignment, and bounds.
         if unsafe { write_aligned::<u64>(out_ctx_ptr, ctx_handle) }.is_err() {
-            if let Ok(mut tables) = self.tables.lock() {
-                tables.contexts.retain(|&id| id != ctx_handle);
-            }
+            self.remove_context(ctx_handle);
             return com_outcome(HRESULT_E_POINTER, None);
         }
         com_outcome(HRESULT_S_OK, None)
@@ -195,18 +220,14 @@ impl XStoreState {
     fn close_context(&self, args: &[u64]) -> ComCallOutcome {
         if let Some(&ctx) = args.first()
             && ctx != 0
-            && let Ok(mut tables) = self.tables.lock()
         {
-            tables.contexts.retain(|&id| id != ctx);
+            self.remove_context(ctx);
         }
         com_outcome(HRESULT_S_OK, None)
     }
 
-    fn has_context(&self, ctx: u64) -> Result<bool, ComCallOutcome> {
-        let Ok(tables) = self.tables.lock() else {
-            return Err(fault_outcome());
-        };
-        Ok(tables.contexts.contains(&ctx))
+    fn has_context(&self, ctx: u64) -> bool {
+        self.tables.read().contexts.contains(&ctx)
     }
 
     fn query_entitled_products_async(
@@ -220,23 +241,26 @@ impl XStoreState {
         if async_ptr == 0 {
             return ComInvokeOutcome::Completed(com_outcome(HRESULT_E_INVALIDARG, None));
         }
-        let Ok(mut tables) = self.tables.lock() else {
-            return ComInvokeOutcome::Completed(fault_outcome());
+        if !self.has_context(ctx) {
+            return ComInvokeOutcome::Completed(com_outcome(HRESULT_E_INVALIDARG, None));
+        }
+        let query_handle = self.update_tables(|tables| {
+            if !tables.contexts.contains(&ctx) {
+                return None;
+            }
+            let query_handle = next_nonzero_id(&self.next_handle);
+            tables
+                .product_queries
+                .insert(query_handle)
+                .then_some(query_handle)
+        });
+        let Some(query_handle) = query_handle else {
+            return ComInvokeOutcome::Completed(com_outcome(HRESULT_E_INVALIDARG, None));
         };
-        if !tables.contexts.contains(&ctx) {
-            return ComInvokeOutcome::Completed(com_outcome(HRESULT_E_INVALIDARG, None));
-        }
-        let query_handle = next_nonzero_id(&self.next_handle);
-        if !tables.product_queries.insert(query_handle) {
-            return ComInvokeOutcome::Completed(com_outcome(HRESULT_E_INVALIDARG, None));
-        }
-        drop(tables);
         let res =
             xasync.enqueue_async_completion(async_ptr, HRESULT_S_OK, query_handle, Vec::new());
-        if res.is_err()
-            && let Ok(mut tables) = self.tables.lock()
-        {
-            tables.product_queries.retain(|&id| id != query_handle);
+        if res.is_err() {
+            self.remove_product_query(query_handle);
         }
         completion_to_outcome(res)
     }
@@ -245,10 +269,7 @@ impl XStoreState {
         let Some(&query) = args.first() else {
             return com_outcome(HRESULT_E_INVALIDARG, None);
         };
-        let Ok(tables) = self.tables.lock() else {
-            return fault_outcome();
-        };
-        if !tables.product_queries.contains(&query) {
+        if !self.tables.read().product_queries.contains(&query) {
             return com_outcome(HRESULT_E_INVALIDARG, None);
         }
         com_outcome(HRESULT_S_OK, None)
@@ -257,9 +278,8 @@ impl XStoreState {
     fn close_products_query(&self, args: &[u64]) -> ComCallOutcome {
         if let Some(&query) = args.first()
             && query != 0
-            && let Ok(mut tables) = self.tables.lock()
         {
-            tables.product_queries.retain(|&id| id != query);
+            self.remove_product_query(query);
         }
         com_outcome(HRESULT_S_OK, None)
     }
@@ -281,31 +301,33 @@ impl XStoreState {
         let Ok(pkg_id) = (unsafe { read_utf8_cstr(pkg_id_ptr) }) else {
             return ComInvokeOutcome::Completed(com_outcome(HRESULT_E_INVALIDARG, None));
         };
-        let Ok(mut tables) = self.tables.lock() else {
-            return ComInvokeOutcome::Completed(fault_outcome());
-        };
-        if !tables.contexts.contains(&ctx) {
+        if !self.has_context(ctx) {
             return ComInvokeOutcome::Completed(com_outcome(HRESULT_E_INVALIDARG, None));
         }
         if !pkg_id.eq_ignore_ascii_case(&self.package_id) {
-            drop(tables);
             return complete_async_hr(
                 async_ptr,
                 HRESULT_E_GAMEPACKAGE_NO_PACKAGE_IDENTIFIER,
                 xasync,
             );
         }
-        let license_handle = next_nonzero_id(&self.next_handle);
-        if !tables.licenses.insert(license_handle) {
+        let license_handle = self.update_tables(|tables| {
+            if !tables.contexts.contains(&ctx) {
+                return None;
+            }
+            let license_handle = next_nonzero_id(&self.next_handle);
+            tables
+                .licenses
+                .insert(license_handle)
+                .then_some(license_handle)
+        });
+        let Some(license_handle) = license_handle else {
             return ComInvokeOutcome::Completed(com_outcome(HRESULT_E_INVALIDARG, None));
-        }
-        drop(tables);
+        };
         let res =
             xasync.enqueue_async_completion(async_ptr, HRESULT_S_OK, license_handle, Vec::new());
-        if res.is_err()
-            && let Ok(mut tables) = self.tables.lock()
-        {
-            tables.licenses.retain(|&id| id != license_handle);
+        if res.is_err() {
+            self.remove_license(license_handle);
         }
         completion_to_outcome(res)
     }
@@ -323,12 +345,8 @@ impl XStoreState {
         if async_ptr == 0 || !validate_guest_utf8_cstr(store_id_ptr, MAX_STORE_ID_CSTR_BYTES) {
             return ComInvokeOutcome::Completed(com_outcome(HRESULT_E_INVALIDARG, None));
         }
-        match self.has_context(ctx) {
-            Ok(true) => {}
-            Ok(false) => {
-                return ComInvokeOutcome::Completed(com_outcome(HRESULT_E_INVALIDARG, None));
-            }
-            Err(outcome) => return ComInvokeOutcome::Completed(outcome),
+        if !self.has_context(ctx) {
+            return ComInvokeOutcome::Completed(com_outcome(HRESULT_E_INVALIDARG, None));
         }
         let invalid_license_handle = next_nonzero_id(&self.next_handle);
         completion_to_outcome(xasync.enqueue_async_completion(
@@ -343,18 +361,17 @@ impl XStoreState {
         let Some(&license) = args.first() else {
             return com_outcome(0, None);
         };
-        let Ok(tables) = self.tables.lock() else {
-            return fault_outcome();
-        };
-        com_outcome(u64::from(tables.licenses.contains(&license)), None)
+        com_outcome(
+            u64::from(self.tables.read().licenses.contains(&license)),
+            None,
+        )
     }
 
     fn close_license(&self, args: &[u64]) -> ComCallOutcome {
         if let Some(&license) = args.first()
             && license != 0
-            && let Ok(mut tables) = self.tables.lock()
         {
-            tables.licenses.retain(|&id| id != license);
+            self.remove_license(license);
         }
         com_outcome(HRESULT_S_OK, None)
     }
@@ -367,10 +384,10 @@ impl XStoreState {
         let (Some(&ctx), Some(&async_ptr)) = (args.first(), args.get(1)) else {
             return ComInvokeOutcome::Completed(com_outcome(HRESULT_E_INVALIDARG, None));
         };
-        match self.has_context(ctx) {
-            Ok(true) => complete_async_hr(async_ptr, HRESULT_S_OK, xasync),
-            Ok(false) => ComInvokeOutcome::Completed(com_outcome(HRESULT_E_INVALIDARG, None)),
-            Err(outcome) => ComInvokeOutcome::Completed(outcome),
+        if self.has_context(ctx) {
+            complete_async_hr(async_ptr, HRESULT_S_OK, xasync)
+        } else {
+            ComInvokeOutcome::Completed(com_outcome(HRESULT_E_INVALIDARG, None))
         }
     }
 
@@ -438,13 +455,9 @@ impl XStoreState {
         let (Some(&query), Some(&async_ptr)) = (args.first(), args.get(1)) else {
             return ComInvokeOutcome::Completed(com_outcome(HRESULT_E_INVALIDARG, None));
         };
-        let Ok(tables) = self.tables.lock() else {
-            return ComInvokeOutcome::Completed(fault_outcome());
-        };
-        if !tables.product_queries.contains(&query) {
+        if !self.tables.read().product_queries.contains(&query) {
             return ComInvokeOutcome::Completed(com_outcome(HRESULT_E_INVALIDARG, None));
         }
-        drop(tables);
         complete_async_hr(async_ptr, HRESULT_E_ILLEGAL_METHOD_CALL, xasync)
     }
 
@@ -452,10 +465,10 @@ impl XStoreState {
         let (Some(&ctx), Some(&out_token_ptr)) = (args.first(), args.get(4)) else {
             return com_outcome(HRESULT_E_INVALIDARG, None);
         };
-        match self.has_context(ctx) {
-            Ok(true) => write_registration_token(&self.next_token, out_token_ptr),
-            Ok(false) => com_outcome(HRESULT_E_INVALIDARG, None),
-            Err(outcome) => outcome,
+        if self.has_context(ctx) {
+            write_registration_token(&self.next_token, out_token_ptr)
+        } else {
+            com_outcome(HRESULT_E_INVALIDARG, None)
         }
     }
 
@@ -463,13 +476,9 @@ impl XStoreState {
         let (Some(&license), Some(&out_token_ptr)) = (args.first(), args.get(4)) else {
             return com_outcome(HRESULT_E_INVALIDARG, None);
         };
-        let Ok(tables) = self.tables.lock() else {
-            return fault_outcome();
-        };
-        if !tables.licenses.contains(&license) {
+        if !self.tables.read().licenses.contains(&license) {
             return com_outcome(HRESULT_E_INVALIDARG, None);
         }
-        drop(tables);
         write_registration_token(&self.next_token, out_token_ptr)
     }
 }

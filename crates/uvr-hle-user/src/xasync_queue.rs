@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: MIT
 
-use std::sync::{Condvar, Mutex};
-
+use uvr_actor::{ConsistentCell, Intake, ReactorHandle, ReplySender, spawn_reactor};
 use uvr_bridge_abi::ComInterfaceId;
 use uvr_guest_mem::{arg_u32_at, read_bytes, write_aligned, write_slice};
 use uvr_runtime_core::{
@@ -9,47 +8,109 @@ use uvr_runtime_core::{
 };
 
 use crate::error::{
-    HRESULT_E_ABORT, HRESULT_E_INSUFFICIENT_BUFFER, HRESULT_E_INVALIDARG, HRESULT_E_NOINTERFACE,
+    HRESULT_E_FAIL, HRESULT_E_INSUFFICIENT_BUFFER, HRESULT_E_INVALIDARG, HRESULT_E_NOINTERFACE,
     HRESULT_E_NOTIMPL, HRESULT_E_PENDING, HRESULT_E_POINTER, HRESULT_S_OK,
 };
-pub(crate) use crate::xasync_types::{
-    AsyncContinuation, CompletedAsync, DEFAULT_PROCESS_TASK_QUEUE, DispatchMode,
-    MonitorRegistration, QueueTables, QueuedCallback, TaskQueueEntry, TaskQueuePort,
-};
+use crate::reactor_wake::EventFdWaker;
+use crate::xasync_reactor::XAsyncReactor;
+use crate::xasync_reactor_cmd::{XAsyncBlockCommand, XAsyncCommand};
+pub(crate) use crate::xasync_types::{CompletedAsync, DispatchMode, TaskQueuePort};
 use crate::xgameruntime::{IID_IUNKNOWN_BYTES, com_outcome};
 
 pub(crate) const API_XASYNC_TASK_QUEUE: [u8; 16] = [
     0xcb, 0x7d, 0x3b, 0x07, 0xcf, 0x1f, 0x30, 0x40, 0x94, 0xbe, 0xe3, 0xc9, 0xeb, 0x62, 0x34, 0x28,
 ];
 
-struct AsyncBlockHeader {
-    queue: u64,
-    callback: u64,
+#[derive(Clone, Copy)]
+pub(crate) struct AsyncBlockHeader {
+    pub(crate) queue: u64,
+    pub(crate) callback: u64,
+}
+
+fn spawn_xasync_reactor() -> Option<ReactorHandle<XAsyncCommand>> {
+    let waker = match EventFdWaker::new() {
+        Ok(waker) => waker,
+        Err(err) => {
+            eprintln!("uvr-hle-user: failed to create xasync waker eventfd: {err}");
+            return None;
+        }
+    };
+    match spawn_reactor("uvr-xasync", Intake::unbounded(), XAsyncReactor::new(waker)) {
+        Ok(handle) => Some(handle),
+        Err(err) => {
+            eprintln!("uvr-hle-user: failed to spawn xasync reactor: {err}");
+            None
+        }
+    }
 }
 
 pub(crate) struct XAsyncTaskQueueState {
-    pub(crate) tables: Mutex<QueueTables>,
-    pub(crate) condvar: Condvar,
+    reactor: ConsistentCell<Option<ReactorHandle<XAsyncCommand>>>,
 }
 
 impl Drop for XAsyncTaskQueueState {
     fn drop(&mut self) {
-        self.signal_shutdown();
+        if let Some(reactor) = self.reactor.read().as_ref()
+            && let Err(err) = reactor.stop_and_wait()
+        {
+            eprintln!("uvr-hle-user: xasync reactor stop failed: {err}");
+        }
     }
 }
 
 impl XAsyncTaskQueueState {
     pub(crate) fn new() -> Self {
         Self {
-            tables: Mutex::new(QueueTables::new()),
-            condvar: Condvar::new(),
+            reactor: ConsistentCell::new(spawn_xasync_reactor()),
+        }
+    }
+
+    fn ensure_reactor(&self) -> Result<ReactorHandle<XAsyncCommand>, ComCallOutcome> {
+        if let Some(handle) = self.reactor.read().as_ref() {
+            return Ok(handle.clone());
+        }
+        self.reactor.modify(|current| {
+            if let Some(handle) = current {
+                return (Some(handle.clone()), Ok(handle.clone()));
+            }
+            match spawn_xasync_reactor() {
+                Some(handle) => (Some(handle.clone()), Ok(handle)),
+                None => (None, Err(fault_outcome())),
+            }
+        })
+    }
+
+    pub(crate) fn ask<R, F>(&self, build: F) -> Result<R, ComCallOutcome>
+    where
+        F: FnOnce(ReplySender<R>) -> XAsyncCommand,
+        R: Send + 'static,
+    {
+        let reactor = self.ensure_reactor()?;
+        reactor.ask(build).map_err(|err| {
+            eprintln!("uvr-hle-user: xasync reactor ask failed: {err}");
+            fault_outcome()
+        })
+    }
+
+    pub(crate) fn tell(&self, command: XAsyncCommand) {
+        match self.ensure_reactor() {
+            Ok(reactor) => {
+                if let Err(err) = reactor.tell(command) {
+                    eprintln!("uvr-hle-user: xasync reactor tell failed: {err}");
+                }
+            }
+            Err(_) => {
+                eprintln!("uvr-hle-user: xasync reactor unavailable for tell command");
+            }
         }
     }
 
     pub(crate) fn signal_shutdown(&self) {
-        if let Ok(mut tables) = self.tables.lock() {
-            tables.shutdown = true;
-            self.condvar.notify_all();
+        if let Some(reactor) = self.reactor.read().as_ref()
+            && let Err(err) =
+                reactor.ask(|reply| XAsyncCommand::Async(XAsyncBlockCommand::Shutdown { reply }))
+        {
+            eprintln!("uvr-hle-user: xasync shutdown signal failed: {err}");
         }
     }
 
@@ -74,16 +135,20 @@ impl XAsyncTaskQueueState {
         &self,
         async_ptr: u64,
     ) -> Result<Option<CompletedAsync>, u64> {
-        let tables = self.tables.lock().map_err(|_| HRESULT_E_INVALIDARG)?;
-        Ok(tables.completed_async.get(&async_ptr).cloned())
+        self.ask(|reply| {
+            XAsyncCommand::Async(XAsyncBlockCommand::PeekCompletedAsync { async_ptr, reply })
+        })
+        .map_err(|fault| fault.return_value)
     }
 
     pub(crate) fn take_completed_async(
         &self,
         async_ptr: u64,
     ) -> Result<Option<CompletedAsync>, u64> {
-        let mut tables = self.tables.lock().map_err(|_| HRESULT_E_INVALIDARG)?;
-        Ok(tables.completed_async.remove(&async_ptr))
+        self.ask(|reply| {
+            XAsyncCommand::Async(XAsyncBlockCommand::TakeCompletedAsync { async_ptr, reply })
+        })
+        .map_err(|fault| fault.return_value)
     }
 
     pub(crate) fn invoke_com(&self, handle: u64, slot: u16, args: &[u64]) -> ComInvokeOutcome {
@@ -129,24 +194,15 @@ impl XAsyncTaskQueueState {
             result_u64,
             result_bytes,
         };
-        let mut tables = self.tables.lock().map_err(|_| HRESULT_E_INVALIDARG)?;
-        tables.clear_in_flight_async(async_ptr);
-        if tables.completed_async.contains_key(&async_ptr) {
-            return Ok(None);
-        }
-        let outcome = record_and_enqueue_completion(
-            &mut tables,
-            async_ptr,
-            Some(header),
-            completed,
-            HRESULT_S_OK,
-        );
-        self.condvar.notify_all();
-        drop(tables);
-        match outcome {
-            ComInvokeOutcome::Callback(req) => Ok(Some(req)),
-            ComInvokeOutcome::Completed(_) => Ok(None),
-        }
+        self.ask(|reply| {
+            XAsyncCommand::Async(XAsyncBlockCommand::EnqueueAsyncCompletion {
+                async_ptr,
+                header,
+                completed,
+                reply,
+            })
+        })
+        .map_err(|fault| fault.return_value)
     }
 
     pub(crate) fn complete_async_if_pending(
@@ -156,27 +212,18 @@ impl XAsyncTaskQueueState {
         final_return_value: u64,
     ) -> ComInvokeOutcome {
         let header = read_async_block_header(async_ptr).ok();
-        let Ok(mut tables) = self.tables.lock() else {
-            return ComInvokeOutcome::Completed(fault_outcome());
-        };
-        tables.clear_in_flight_async(async_ptr);
-        if tables.completed_async.contains_key(&async_ptr) {
-            return ComInvokeOutcome::Completed(com_outcome(final_return_value, None));
-        }
-        let outcome = record_and_enqueue_completion(
-            &mut tables,
-            async_ptr,
-            header,
-            CompletedAsync {
+        match self.ask(|reply| {
+            XAsyncCommand::Async(XAsyncBlockCommand::CompleteAsyncIfPending {
+                async_ptr,
+                header,
                 hr,
-                result_size: 0,
-                result_u64: 0,
-                result_bytes: Vec::new(),
-            },
-            final_return_value,
-        );
-        self.condvar.notify_all();
-        outcome
+                final_return_value,
+                reply,
+            })
+        }) {
+            Ok(outcome) => outcome,
+            Err(fault) => ComInvokeOutcome::Completed(fault),
+        }
     }
 
     fn async_get_status(&self, args: &[u64]) -> ComCallOutcome {
@@ -187,20 +234,15 @@ impl XAsyncTaskQueueState {
             return com_outcome(HRESULT_E_INVALIDARG, None);
         }
         let wait = args.get(1).is_some_and(|&raw| (raw & 0xFF) != 0);
-        let Ok(mut guard) = self.tables.lock() else {
-            return fault_outcome();
-        };
-        loop {
-            if let Some(entry) = guard.completed_async.get(&async_ptr) {
-                return com_outcome(entry.hr, None);
-            }
-            if !wait || guard.shutdown {
-                return com_outcome(HRESULT_E_PENDING, None);
-            }
-            let Ok(next_guard) = self.condvar.wait(guard) else {
-                return fault_outcome();
-            };
-            guard = next_guard;
+        match self.ask(|reply| {
+            XAsyncCommand::Async(XAsyncBlockCommand::AsyncGetStatus {
+                async_ptr,
+                wait,
+                reply,
+            })
+        }) {
+            Ok(hr) => com_outcome(hr, None),
+            Err(fault) => fault,
         }
     }
 
@@ -211,16 +253,16 @@ impl XAsyncTaskQueueState {
         if async_ptr == 0 || out_size_ptr == 0 {
             return com_outcome(HRESULT_E_INVALIDARG, None);
         }
-        let Ok(tables) = self.tables.lock() else {
-            return fault_outcome();
+        let result_size = match self.ask(|reply| {
+            XAsyncCommand::Async(XAsyncBlockCommand::AsyncGetResultSize { async_ptr, reply })
+        }) {
+            Ok(Some(size)) => size,
+            Ok(None) => return com_outcome(HRESULT_E_PENDING, None),
+            Err(fault) => return fault,
         };
-        let Some(entry) = tables.completed_async.get(&async_ptr) else {
-            return com_outcome(HRESULT_E_PENDING, None);
-        };
-        let Ok(size_u64) = u64::try_from(entry.result_size) else {
+        let Ok(size_u64) = u64::try_from(result_size) else {
             return com_outcome(HRESULT_E_INVALIDARG, None);
         };
-        drop(tables);
         // SAFETY: Guest `XAsyncGetResultSize` passes a writable `size_t *` out pointer; `write_aligned` validates non-null, alignment, and non-overflowing bounds.
         if unsafe { write_aligned::<u64>(out_size_ptr, size_u64) }.is_err() {
             return com_outcome(HRESULT_E_POINTER, None);
@@ -236,29 +278,16 @@ impl XAsyncTaskQueueState {
             return ComInvokeOutcome::Completed(com_outcome(0, None));
         }
         let header = read_async_block_header(async_ptr).ok();
-        let Ok(mut tables) = self.tables.lock() else {
-            return ComInvokeOutcome::Completed(fault_outcome());
-        };
-        if !tables.in_flight_async.remove(&async_ptr)
-            || tables.completed_async.contains_key(&async_ptr)
-        {
-            return ComInvokeOutcome::Completed(com_outcome(0, None));
+        match self.ask(|reply| {
+            XAsyncCommand::Async(XAsyncBlockCommand::AsyncCancel {
+                async_ptr,
+                header,
+                reply,
+            })
+        }) {
+            Ok(outcome) => outcome,
+            Err(fault) => ComInvokeOutcome::Completed(fault),
         }
-        tables.remove_queued_async_work(async_ptr);
-        let outcome = record_and_enqueue_completion(
-            &mut tables,
-            async_ptr,
-            header,
-            CompletedAsync {
-                hr: HRESULT_E_ABORT,
-                result_size: 0,
-                result_u64: 0,
-                result_bytes: Vec::new(),
-            },
-            0,
-        );
-        self.condvar.notify_all();
-        outcome
     }
 
     fn async_run(&self, args: &[u64]) -> ComInvokeOutcome {
@@ -271,29 +300,16 @@ impl XAsyncTaskQueueState {
         let Ok(header) = read_async_block_header(async_ptr) else {
             return ComInvokeOutcome::Completed(com_outcome(HRESULT_E_INVALIDARG, None));
         };
-        let Ok(mut tables) = self.tables.lock() else {
-            return ComInvokeOutcome::Completed(fault_outcome());
-        };
-        tables.begin_async(async_ptr);
-        let queued = QueuedCallback {
-            fn_ptr: work_fn,
-            arg0: async_ptr,
-            arg1: 0,
-            ready_at: None,
-            async_work_block: Some(async_ptr),
-            target: None,
-            serialized: false,
-        };
-        let res = tables.enqueue_callback(header.queue, TaskQueuePort::Work, queued, HRESULT_S_OK);
-        if res.is_err() {
-            tables.clear_in_flight_async(async_ptr);
-        } else if let Ok((_, true)) = &res {
-            self.condvar.notify_all();
-        }
-        drop(tables);
-        match res {
-            Ok((outcome, _)) => outcome,
-            Err(hr) => ComInvokeOutcome::Completed(com_outcome(hr, None)),
+        match self.ask(|reply| {
+            XAsyncCommand::Async(XAsyncBlockCommand::AsyncRun {
+                async_ptr,
+                work_fn,
+                header,
+                reply,
+            })
+        }) {
+            Ok(outcome) => outcome,
+            Err(fault) => ComInvokeOutcome::Completed(fault),
         }
     }
 
@@ -324,13 +340,13 @@ impl XAsyncTaskQueueState {
         if async_ptr == 0 {
             return com_outcome(HRESULT_E_INVALIDARG, None);
         }
-        let Ok(tables) = self.tables.lock() else {
-            return fault_outcome();
+        let entry = match self.ask(|reply| {
+            XAsyncCommand::Async(XAsyncBlockCommand::PeekCompletedAsync { async_ptr, reply })
+        }) {
+            Ok(Some(entry)) => entry,
+            Ok(None) => return com_outcome(HRESULT_E_PENDING, None),
+            Err(fault) => return fault,
         };
-        let Some(entry) = tables.completed_async.get(&async_ptr).cloned() else {
-            return com_outcome(HRESULT_E_PENDING, None);
-        };
-        drop(tables);
         if entry.hr != HRESULT_S_OK {
             return com_outcome(entry.hr, None);
         }
@@ -361,47 +377,6 @@ impl XAsyncTaskQueueState {
             }
         }
         com_outcome(entry.hr, None)
-    }
-}
-
-fn record_and_enqueue_completion(
-    tables: &mut QueueTables,
-    async_ptr: u64,
-    header: Option<AsyncBlockHeader>,
-    completed: CompletedAsync,
-    final_return_value: u64,
-) -> ComInvokeOutcome {
-    if let Some(previous) = tables.completed_async.insert(async_ptr, completed) {
-        drop(previous);
-    }
-    let Some(header) = header else {
-        return ComInvokeOutcome::Completed(com_outcome(final_return_value, None));
-    };
-    if header.callback == 0 {
-        return ComInvokeOutcome::Completed(com_outcome(final_return_value, None));
-    }
-    let queued = QueuedCallback {
-        fn_ptr: header.callback,
-        arg0: async_ptr,
-        arg1: 0,
-        ready_at: None,
-        async_work_block: None,
-        target: None,
-        serialized: false,
-    };
-    match tables.enqueue_callback(
-        header.queue,
-        TaskQueuePort::Completion,
-        queued,
-        final_return_value,
-    ) {
-        Ok((outcome, _)) => outcome,
-        Err(_) => ComInvokeOutcome::Callback(ComCallbackRequest::invoke_guest_callback2(
-            header.callback,
-            async_ptr,
-            0,
-            final_return_value,
-        )),
     }
 }
 
@@ -462,7 +437,7 @@ pub(crate) fn completion_to_outcome(
 pub(crate) const fn fault_outcome() -> ComCallOutcome {
     ComCallOutcome {
         status: ApiStatus::Fault,
-        return_value: HRESULT_E_INVALIDARG,
+        return_value: HRESULT_E_FAIL,
         created_object: None,
     }
 }

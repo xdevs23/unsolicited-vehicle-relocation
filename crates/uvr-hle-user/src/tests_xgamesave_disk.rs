@@ -4,12 +4,11 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use crate::tests_xgr_support::TestSaveTables;
 use crate::xgamesave_callbacks::ContainerInfoItem;
 use crate::xgamesave_disk::{FsSaveStore, encode_name};
 use crate::xgamesave_repo::{ManifestCorruption, SaveKey, SaveStore, SaveStoreError, SaveUpdateOp};
-use crate::xgamesave_store::{
-    GameSaveTables, HRESULT_E_FAIL, HRESULT_E_GS_BLOB_NOT_FOUND, QUOTA_BYTES,
-};
+use crate::xgamesave_store::{HRESULT_E_FAIL, HRESULT_E_GS_BLOB_NOT_FOUND, QUOTA_BYTES};
 
 static DISK_TEST_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -67,14 +66,14 @@ fn write_op(data: &[u8]) -> SaveUpdateOp {
     SaveUpdateOp::Write(data.to_vec())
 }
 
-fn open_tables(save_root: &Path, scid: &str) -> (GameSaveTables, u64) {
-    let mut tables = GameSaveTables::with_save_root(Some(save_root.to_path_buf()));
+fn open_tables(save_root: &Path, scid: &str) -> (TestSaveTables, u64) {
+    let mut tables = TestSaveTables::with_save_root(Some(save_root.to_path_buf()));
     let p = ok(tables.open_provider(scid.to_owned()), "open_provider");
     (tables, p)
 }
 
 fn try_commit(
-    tables: &mut GameSaveTables,
+    tables: &mut TestSaveTables,
     p: u64,
     cont: &str,
     disp: Option<&str>,
@@ -89,7 +88,7 @@ fn try_commit(
 }
 
 fn commit(
-    t: &mut GameSaveTables,
+    t: &mut TestSaveTables,
     p: u64,
     cont: &str,
     disp: Option<&str>,

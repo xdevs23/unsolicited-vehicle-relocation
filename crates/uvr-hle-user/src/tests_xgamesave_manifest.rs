@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use rustix::io::Errno;
 
+use crate::tests_xgr_support::TestSaveTables;
 use crate::xgamesave_disk::{FsSaveStore, decode_name, encode_name};
 use crate::xgamesave_fs::map_io_error;
 use crate::xgamesave_manifest::{decode_manifest, encode_manifest};
@@ -15,7 +16,7 @@ use crate::xgamesave_repo::{
     ManifestCorruption, MemorySaveStore, SaveContainerRecord, SaveContainerSummary, SaveKey,
     SaveStore, SaveStoreError, SaveUpdateOp,
 };
-use crate::xgamesave_store::{GameSaveTables, HRESULT_E_GS_OUT_OF_LOCAL_STORAGE, QUOTA_BYTES};
+use crate::xgamesave_store::{HRESULT_E_GS_OUT_OF_LOCAL_STORAGE, QUOTA_BYTES};
 
 static MANIFEST_TEST_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -247,13 +248,13 @@ fn xgamesave_map_io_error_detects_nospc_dquot_and_generic_io() {
 fn xgamesave_oversized_sparse_manifest_and_blob_fail_without_reading() {
     let temp = ManifestTempDir::new("oversized");
     let save_root = temp.root.join("saves");
-    let mut store = FsSaveStore::new(save_root.clone());
+    let store = FsSaveStore::new(save_root.clone());
     let scid = key("scid-sparse");
     let big_manifest_cont = key("BigManifest");
     let big_blob_cont = key("BigBlob");
 
     let mut ops = BTreeMap::new();
-    drop(ops.insert(key("Slot"), SaveUpdateOp::Write(b"small".to_vec())));
+    ops.extend([(key("Slot"), SaveUpdateOp::Write(b"small".to_vec()))]);
     ok(
         store.commit_container(&scid, &big_manifest_cont, None, 10, &ops),
         "commit BigManifest",
@@ -334,7 +335,7 @@ impl SaveStore for FullStorageMockStore {
     }
 
     fn commit_container(
-        &mut self,
+        &self,
         scid: &SaveKey,
         container_name: &SaveKey,
         display_name: Option<&str>,
@@ -353,7 +354,7 @@ impl SaveStore for FullStorageMockStore {
     }
 
     fn delete_container(
-        &mut self,
+        &self,
         scid: &SaveKey,
         container_name: &SaveKey,
     ) -> Result<(), SaveStoreError> {
@@ -374,12 +375,12 @@ fn xgamesave_disk_statvfs_quota_and_storage_full_hresult_mapping() {
         .unwrap_or_else(|| panic!("expected Some(fs_avail) from FsSaveStore"));
     assert!(fs_avail > 0);
 
-    let mut tables = GameSaveTables::with_save_root(Some(nested_root));
+    let mut tables = TestSaveTables::with_save_root(Some(nested_root));
     let p = ok(tables.open_provider(String::from("scid-quota")), "open");
     let remaining = ok(tables.remaining_quota(p), "remaining_quota");
     assert!(remaining > 0 && remaining <= QUOTA_BYTES);
 
-    let mut mocked = GameSaveTables::with_store(Box::new(FullStorageMockStore {
+    let mut mocked = TestSaveTables::with_store(Box::new(FullStorageMockStore {
         inner: MemorySaveStore::default(),
         avail_bytes: Some(4096),
     }));

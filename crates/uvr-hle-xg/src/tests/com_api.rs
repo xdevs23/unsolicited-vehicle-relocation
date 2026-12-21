@@ -346,7 +346,7 @@ fn com_computer_notimpl_slots_and_error_paths() {
 }
 
 #[test]
-fn com_computer_invalid_handles_and_poisoned_state_errors() {
+fn com_computer_invalid_handles_and_overflow_errors() {
     let module = XgModule::new();
     let desc = make_2d_desc(
         64,
@@ -388,8 +388,8 @@ fn com_computer_invalid_handles_and_poisoned_state_errors() {
         HRESULT_E_POINTER
     );
 
-    assert_eq!(XgError::StatePoisoned.to_hresult(), HRESULT_E_FAIL);
-    assert_eq!(XgError::StatePoisoned.api_status(), ApiStatus::Fault);
+    assert_eq!(XgError::Overflow.to_hresult(), HRESULT_E_FAIL);
+    assert_eq!(XgError::Overflow.api_status(), ApiStatus::InvalidArgument);
 }
 
 #[test]

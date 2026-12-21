@@ -153,12 +153,7 @@ fn mem_reset_validates_protect_flags_and_returns_page_aligned_base() {
         other => panic!("unexpected MEM_RESET_UNDO status: {other:?}"),
     }
 
-    assert!(
-        module
-            .space
-            .with_arena(|a| a.release_region(base, 0))
-            .is_ok()
-    );
+    assert!(module.space.release_region(base, 0).is_ok());
 }
 
 #[test]
@@ -188,12 +183,7 @@ fn mem_reset_rejects_reserved_pages_and_supports_heap_allocations() {
         ),
         ApiStatus::InvalidArgument,
     );
-    assert!(
-        module
-            .space
-            .with_arena(|a| a.release_region(reserved, 0))
-            .is_ok()
-    );
+    assert!(module.space.release_region(reserved, 0).is_ok());
 
     let heap = assert_ok(module.invoke(&sym("XMemAlloc"), &[page_size * 2, 0]));
     let Ok(len) = usize::try_from(page_size * 2) else {
@@ -251,10 +241,5 @@ fn zero_count_map_physical_pages_validates_target_region() {
         assert_ok(module.invoke(&sym("XMemMapPhysicalPages"), &[base, 0, 0])),
         base
     );
-    assert!(
-        module
-            .space
-            .with_arena(|a| a.release_region(base, 0))
-            .is_ok()
-    );
+    assert!(module.space.release_region(base, 0).is_ok());
 }

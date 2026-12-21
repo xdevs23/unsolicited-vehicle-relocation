@@ -5,6 +5,7 @@ use std::error::Error;
 use std::fmt;
 use std::io;
 
+use uvr_actor::{AskError, SpawnError};
 use uvr_runtime_core::{ApiStatus, CarrierVmError, RuntimeError};
 
 use crate::XMEM_DLL_NAME;
@@ -81,7 +82,12 @@ impl fmt::Display for MeminfoField {
 
 #[derive(Debug)]
 pub enum XmemError {
-    StatePoisoned,
+    ActorSpawnFailed {
+        source: SpawnError,
+    },
+    ActorAskFailed {
+        source: AskError,
+    },
     InvalidArgument,
     OutOfMemory,
     ResetUndoDataLost,
@@ -147,7 +153,8 @@ impl XmemError {
                 | CarrierVmError::NotOnCarrierThread
                 | CarrierVmError::Unsupported => ApiStatus::Fault,
             },
-            Self::StatePoisoned
+            Self::ActorSpawnFailed { .. }
+            | Self::ActorAskFailed { .. }
             | Self::InvalidHostPageSize { .. }
             | Self::MeminfoMissingField { .. } => ApiStatus::Fault,
         }
@@ -172,7 +179,10 @@ impl XmemError {
 impl fmt::Display for XmemError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::StatePoisoned => f.write_str("xmem arena lock poisoned"),
+            Self::ActorSpawnFailed { source } => {
+                write!(f, "xmem arena actor spawn failed: {source}")
+            }
+            Self::ActorAskFailed { source } => write!(f, "xmem arena actor ask failed: {source}"),
             Self::InvalidArgument => f.write_str("invalid xmem argument"),
             Self::OutOfMemory => f.write_str("xmem out of memory"),
             Self::ResetUndoDataLost => {
@@ -204,11 +214,12 @@ impl fmt::Display for XmemError {
 impl Error for XmemError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
+            Self::ActorSpawnFailed { source } => Some(source),
+            Self::ActorAskFailed { source } => Some(source),
             Self::AllocationCapacity(err) => Some(err),
             Self::Carrier { source, .. } => Some(source),
             Self::Os { source, .. } => Some(source),
-            Self::StatePoisoned
-            | Self::InvalidArgument
+            Self::InvalidArgument
             | Self::OutOfMemory
             | Self::ResetUndoDataLost
             | Self::InvalidAddress { .. }

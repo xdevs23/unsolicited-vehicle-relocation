@@ -2,6 +2,10 @@
 
 #[forbid(unsafe_code)]
 mod abi;
+#[forbid(unsafe_code)]
+mod actor;
+#[forbid(unsafe_code)]
+mod actor_cmd;
 mod com;
 mod device;
 #[forbid(unsafe_code)]

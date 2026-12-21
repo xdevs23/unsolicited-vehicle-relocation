@@ -10,6 +10,7 @@ role = "implementation"
 layer = "hle"
 
 [dependencies]
+uvr-actor.workspace = true
 uvr-bridge-abi.workspace = true
 uvr-guest-mem.workspace = true
 uvr-registry-core.workspace = true

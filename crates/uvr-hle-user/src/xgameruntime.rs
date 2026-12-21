@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: MIT
 
-use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
 
+use uvr_actor::{ConsistentCell, PublishedMap};
 use uvr_bridge_abi::{ComInterfaceId, XASYNC_WORKER_WAIT_SLOT};
 use uvr_guest_mem::{
     arg_u32_at, format_guid_bytes, read_bytes, validate_ptr_alignment, write_aligned,
@@ -57,7 +57,7 @@ pub(crate) const IID_IUNKNOWN_BYTES: [u8; 16] = [
 pub(crate) struct XGameRuntimeInner {
     pub(crate) initialized: AtomicBool,
     next_handle: AtomicU64,
-    com_objects: Mutex<HashMap<u64, ComInterfaceId>>,
+    com_objects: PublishedMap<u64, ComInterfaceId>,
     xasync: XAsyncTaskQueueState,
     xuser: XUserState,
     xgamesave: XGameSaveState,
@@ -67,7 +67,7 @@ pub(crate) struct XGameRuntimeInner {
     xgame: XGameState,
     xstorage: XStorageState,
     xspeech: XSpeechState,
-    telemetry: Arc<OnceLock<Arc<dyn TelemetrySink>>>,
+    telemetry: ConsistentCell<Option<Arc<dyn TelemetrySink>>>,
 }
 
 impl XGameRuntimeInner {
@@ -76,14 +76,14 @@ impl XGameRuntimeInner {
         storage_dir: Option<PathBuf>,
         wineprefix: Option<PathBuf>,
     ) -> Self {
-        let telemetry = Arc::new(OnceLock::new());
+        let telemetry = ConsistentCell::new(None);
         Self {
             initialized: AtomicBool::new(false),
             next_handle: AtomicU64::new(1),
-            com_objects: Mutex::new(HashMap::new()),
+            com_objects: PublishedMap::new(),
             xasync: XAsyncTaskQueueState::new(),
             xuser: XUserState::new(),
-            xgamesave: XGameSaveState::new(Arc::clone(&telemetry)),
+            xgamesave: XGameSaveState::new(telemetry.clone()),
             xnetworking: XNetworkingState::new(),
             xpackage: XPackageState::new(config, wineprefix.clone()),
             xstore: XStoreState::new(config),
@@ -95,29 +95,25 @@ impl XGameRuntimeInner {
     }
 
     fn alloc_com_handle(&self, iface: ComInterfaceId) -> Result<u64, UserError> {
-        let mut objects = self
-            .com_objects
-            .lock()
-            .map_err(|_| UserError::StatePoisoned)?;
-        let max_attempts = objects.len().saturating_add(1);
-        for _ in 0..max_attempts {
-            let candidate = self.next_handle.fetch_add(1, Ordering::Relaxed);
-            if candidate != 0
-                && !objects.contains_key(&candidate)
-                && objects.insert(candidate, iface).is_none()
-            {
-                return Ok(candidate);
+        self.com_objects.modify(|objects| {
+            let max_attempts = objects.len().saturating_add(1);
+            for _ in 0..max_attempts {
+                let candidate = self.next_handle.fetch_add(1, Ordering::Relaxed);
+                if candidate != 0
+                    && !objects.contains_key(&candidate)
+                    && objects.insert(candidate, Arc::new(iface)).is_none()
+                {
+                    return Ok(candidate);
+                }
             }
-        }
-        Err(UserError::Overflow)
+            Err(UserError::Overflow)
+        })
     }
 
-    fn has_com_handle(&self, iface: ComInterfaceId, handle: u64) -> Result<bool, UserError> {
-        let objects = self
-            .com_objects
-            .lock()
-            .map_err(|_| UserError::StatePoisoned)?;
-        Ok(objects.get(&handle) == Some(&iface))
+    fn has_com_handle(&self, iface: ComInterfaceId, handle: u64) -> bool {
+        self.com_objects
+            .get(&handle)
+            .is_some_and(|stored| *stored == iface)
     }
 }
 
@@ -170,7 +166,14 @@ impl XGameRuntimeModule {
 
 impl TelemetryConsumer for XGameRuntimeModule {
     fn attach_telemetry(&self, sink: Arc<dyn TelemetrySink>) {
-        if self.inner.telemetry.set(sink).is_err() {
+        let already_attached = self.inner.telemetry.modify(|current| {
+            if current.is_some() {
+                (current.clone(), true)
+            } else {
+                (Some(Arc::clone(&sink)), false)
+            }
+        });
+        if already_attached {
             eprintln!("uvr-hle-user: telemetry sink already attached");
         }
     }
@@ -248,13 +251,8 @@ impl XGameRuntimeModule {
                 Ok(handle) => handle,
                 Err(err) => {
                     eprintln!("uvr-hle-user: {err}");
-                    let status = if matches!(err, UserError::StatePoisoned) {
-                        ApiStatus::Fault
-                    } else {
-                        ApiStatus::Ok
-                    };
                     return CallOutcome {
-                        status,
+                        status: ApiStatus::Ok,
                         return_value: HRESULT_E_INVALIDARG,
                         created_object: None,
                     };
@@ -271,7 +269,8 @@ impl XGameRuntimeModule {
                 }),
             };
         }
-        if let Some(sink) = self.inner.telemetry.get()
+        let telemetry = self.inner.telemetry.read();
+        if let Some(sink) = telemetry.as_ref()
             && sink.metrics_enabled()
         {
             let formatted_api = format_guid_bytes(&api_id, false);
@@ -410,19 +409,8 @@ impl ComDispatcher for XGameRuntimeModule {
             }
             return self.inner.xasync.wait_next_threadpool_callback();
         }
-        match self.inner.has_com_handle(iface, handle) {
-            Ok(true) => {}
-            Ok(false) => {
-                return ComInvokeOutcome::Completed(com_outcome(HRESULT_E_INVALIDARG, None));
-            }
-            Err(err) => {
-                eprintln!("uvr-hle-user: {err}");
-                return ComInvokeOutcome::Completed(ComCallOutcome {
-                    status: ApiStatus::Fault,
-                    return_value: HRESULT_E_INVALIDARG,
-                    created_object: None,
-                });
-            }
+        if !self.inner.has_com_handle(iface, handle) {
+            return ComInvokeOutcome::Completed(com_outcome(HRESULT_E_INVALIDARG, None));
         }
         if let Some(cb_res) = ctx.guest_callback_result {
             return match cb_res.continuation_token & CONTINUATION_TOKEN_PREFIX_MASK {
@@ -439,10 +427,10 @@ impl ComDispatcher for XGameRuntimeModule {
     }
 
     fn release_com(&self, iface_id: u32, handle: u64) {
-        if let Some(iface) = handled_xgr_interface(iface_id)
-            && let Ok(mut objects) = self.inner.com_objects.lock()
-        {
-            objects.retain(|&id, &mut stored| !(id == handle && stored == iface));
+        if let Some(iface) = handled_xgr_interface(iface_id) {
+            self.inner.com_objects.modify(|objects| {
+                objects.retain(|&id, stored| !(id == handle && **stored == iface));
+            });
         }
     }
 

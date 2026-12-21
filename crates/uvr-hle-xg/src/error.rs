@@ -24,7 +24,6 @@ pub enum XgError {
     InvalidHandle,
     InvalidAlignment { alignment: u64 },
     Overflow,
-    StatePoisoned,
 }
 
 impl XgError {
@@ -32,7 +31,7 @@ impl XgError {
     pub const fn to_hresult(self) -> u64 {
         match self {
             Self::NullPointer => HRESULT_E_POINTER,
-            Self::Overflow | Self::StatePoisoned => HRESULT_E_FAIL,
+            Self::Overflow => HRESULT_E_FAIL,
             Self::UnsupportedFormat { .. }
             | Self::UnsupportedTileMode { .. }
             | Self::InvalidDimensions { .. }
@@ -46,7 +45,6 @@ impl XgError {
     #[must_use]
     pub const fn api_status(self) -> ApiStatus {
         match self {
-            Self::StatePoisoned => ApiStatus::Fault,
             Self::UnsupportedFormat { .. }
             | Self::UnsupportedTileMode { .. }
             | Self::InvalidDimensions { .. }
@@ -87,7 +85,6 @@ impl fmt::Display for XgError {
                 write!(f, "pointer or layout alignment {alignment} is invalid")
             }
             Self::Overflow => f.write_str("surface address arithmetic overflow"),
-            Self::StatePoisoned => f.write_str("xg_xs internal lock poisoned"),
         }
     }
 }

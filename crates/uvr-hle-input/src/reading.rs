@@ -146,11 +146,9 @@ impl GameInputModule {
         if slot == 0 {
             return self.query_interface(InputInterface::Reading, handle, args);
         }
-        let snapshot = match self.inner.lock_tables() {
-            Ok(tables) => match tables.readings.get(&handle).copied() {
-                Some(snap) => snap,
-                None => return com_error(InputError::InvalidHandle),
-            },
+        let snapshot = match self.inner.get_reading(handle) {
+            Ok(Some(snap)) => snap,
+            Ok(None) => return com_error(InputError::InvalidHandle),
             Err(err) => return com_error(err),
         };
         match slot {

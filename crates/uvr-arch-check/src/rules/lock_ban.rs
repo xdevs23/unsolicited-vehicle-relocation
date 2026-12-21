@@ -53,16 +53,7 @@ pub const MANDATORY_DISALLOWED_METHODS: &[&str] = &[
 
 const MANDATORY_WORKSPACE_CLIPPY_LINTS: &[&str] = &["disallowed_types", "disallowed_methods"];
 
-pub const TEMPORARY_LOCK_MIGRATION_ALLOWLIST: &[&str] = &[
-    "crates/controller-core/clippy.toml",
-    "crates/controller-hid-054c/clippy.toml",
-    "crates/uvr-gfx-probe/clippy.toml",
-    "crates/uvr-hle-d3d12x/clippy.toml",
-    "crates/uvr-hle-input/clippy.toml",
-    "crates/uvr-hle-user/clippy.toml",
-    "crates/uvr-hle-xg/clippy.toml",
-    "crates/uvr-hle-xmem/clippy.toml",
-];
+pub const TEMPORARY_LOCK_MIGRATION_ALLOWLIST: &[&str] = &["crates/uvr-hle-d3d12x/clippy.toml"];
 
 #[derive(Debug, Deserialize)]
 struct ClippyConfigFile {

@@ -135,13 +135,9 @@ where
         let gamertag_handle = match alloc_gamertag_handle() {
             Ok(id) => id,
             Err(err) => {
-                let status = if matches!(err, UserError::StatePoisoned) {
-                    ApiStatus::Fault
-                } else {
-                    ApiStatus::Ok
-                };
+                eprintln!("uvr-hle-user: {err}");
                 return ComCallOutcome {
-                    status,
+                    status: ApiStatus::Ok,
                     return_value: HRESULT_E_INVALIDARG,
                     created_object: None,
                 };

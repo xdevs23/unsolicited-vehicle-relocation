@@ -10,6 +10,7 @@ use uvr_runtime_core::{
 };
 
 use crate::error::HRESULT_S_OK;
+use crate::tests_xgr_support::TestSaveTables;
 use crate::xasync_types::CONTINUATION_TOKEN_PREFIX_MASK;
 use crate::xgameruntime::XGameRuntimeModule;
 use crate::xgamesave::{API_XGAMESAVE, IID_XGAMESAVE};
@@ -17,7 +18,7 @@ use crate::xgamesave_callbacks::{RawBlobInfo, RawContainerInfo};
 use crate::xgamesave_repo::{
     SaveContainerRecord, SaveContainerSummary, SaveKey, SaveStore, SaveStoreError, SaveUpdateOp,
 };
-use crate::xgamesave_store::{GameSaveTables, XGAMESAVE_CONTINUATION_TOKEN_PREFIX};
+use crate::xgamesave_store::XGAMESAVE_CONTINUATION_TOKEN_PREFIX;
 use crate::xuser::LOCAL_USER_HANDLE;
 
 fn ptr_u64<T>(ptr: *const T) -> u64 {
@@ -370,7 +371,7 @@ impl SaveStore for OversizedBlobStore {
     }
 
     fn commit_container(
-        &mut self,
+        &self,
         _scid: &SaveKey,
         _name: &SaveKey,
         _display_name: Option<&str>,
@@ -380,7 +381,7 @@ impl SaveStore for OversizedBlobStore {
         Ok(())
     }
 
-    fn delete_container(&mut self, _scid: &SaveKey, _name: &SaveKey) -> Result<(), SaveStoreError> {
+    fn delete_container(&self, _scid: &SaveKey, _name: &SaveKey) -> Result<(), SaveStoreError> {
         Ok(())
     }
 
@@ -430,7 +431,7 @@ fn xgamesave_enumeration_token_namespace_close_purge_and_oversized_blob_skip() {
         ComInvokeOutcome::Completed(c) if c.status == ApiStatus::InvalidArgument
     ));
 
-    let mut tables = GameSaveTables::with_store(Box::new(OversizedBlobStore));
+    let mut tables = TestSaveTables::with_store(Box::new(OversizedBlobStore));
     let Ok(prov) = tables.open_provider(String::from("scid-over")) else {
         panic!("open_provider failed");
     };

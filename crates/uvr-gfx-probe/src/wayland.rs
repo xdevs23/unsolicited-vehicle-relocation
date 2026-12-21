@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 
 use std::ptr::NonNull;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use raw_window_handle::{
     DisplayHandle, RawDisplayHandle, RawWindowHandle, WaylandDisplayHandle, WaylandWindowHandle,
@@ -10,7 +10,7 @@ use raw_window_handle::{
 use uvr_gfx_core::{GfxError, PresentationFailureKind, SurfaceExtent, SurfaceHandleOwner};
 use wayland_client::globals::{GlobalListContents, registry_queue_init};
 use wayland_client::protocol::{wl_compositor, wl_registry, wl_surface};
-use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle};
+use wayland_client::{Connection, Dispatch, Proxy, QueueHandle};
 use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
 
 use crate::error::{WaylandError, WaylandHandleKind};
@@ -110,7 +110,6 @@ pub struct WaylandWindow {
     xdg_surface: xdg_surface::XdgSurface,
     surface: wl_surface::WlSurface,
     wm_base: xdg_wm_base::XdgWmBase,
-    event_queue: Mutex<EventQueue<WaylandState>>,
     connection: Connection,
     configured_extent: Option<SurfaceExtent>,
 }
@@ -177,7 +176,6 @@ impl WaylandWindow {
             xdg_surface,
             surface,
             wm_base,
-            event_queue: Mutex::new(queue),
             connection,
             configured_extent: state.configured_extent,
         }))
@@ -221,9 +219,7 @@ impl Drop for WaylandWindow {
         self.xdg_surface.destroy();
         self.surface.destroy();
         self.wm_base.destroy();
-        if let Ok(queue) = self.event_queue.lock()
-            && let Err(err) = queue.flush()
-        {
+        if let Err(err) = self.connection.flush() {
             eprintln!("uvr-gfx-probe: wayland flush during window drop failed: {err}");
         }
     }

@@ -3,6 +3,7 @@
 use std::error::Error;
 use std::fmt;
 
+use uvr_actor::AskError;
 use uvr_guest_mem::GuestMemError;
 
 pub const HRESULT_S_OK: u64 = 0x0000_0000;
@@ -20,7 +21,8 @@ pub enum InputError {
     InvalidAlignment { alignment: u64 },
     InvalidHandle,
     Overflow,
-    StatePoisoned,
+    ActorUnavailable,
+    ActorAskFailed { source: AskError },
 }
 
 impl InputError {
@@ -29,8 +31,13 @@ impl InputError {
         match self {
             Self::NullPointer => HRESULT_E_POINTER,
             Self::InvalidAlignment { .. } | Self::InvalidHandle => HRESULT_E_INVALIDARG,
-            Self::Overflow | Self::StatePoisoned => HRESULT_E_FAIL,
+            Self::Overflow | Self::ActorUnavailable | Self::ActorAskFailed { .. } => HRESULT_E_FAIL,
         }
+    }
+
+    #[must_use]
+    pub const fn is_actor_fault(self) -> bool {
+        matches!(self, Self::ActorUnavailable | Self::ActorAskFailed { .. })
     }
 }
 
@@ -43,12 +50,26 @@ impl fmt::Display for InputError {
             }
             Self::InvalidHandle => f.write_str("unknown gameinput COM handle"),
             Self::Overflow => f.write_str("gameinput address or handle overflow"),
-            Self::StatePoisoned => f.write_str("gameinput internal lock poisoned"),
+            Self::ActorUnavailable => f.write_str("gameinput actor unavailable"),
+            Self::ActorAskFailed { source } => {
+                write!(f, "gameinput actor ask failed: {source}")
+            }
         }
     }
 }
 
-impl Error for InputError {}
+impl Error for InputError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::ActorAskFailed { source } => Some(source),
+            Self::NullPointer
+            | Self::InvalidAlignment { .. }
+            | Self::InvalidHandle
+            | Self::Overflow
+            | Self::ActorUnavailable => None,
+        }
+    }
+}
 
 impl From<GuestMemError> for InputError {
     fn from(err: GuestMemError) -> Self {

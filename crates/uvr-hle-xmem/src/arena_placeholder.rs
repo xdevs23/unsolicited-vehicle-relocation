@@ -2,12 +2,17 @@
 
 use std::collections::btree_map::Entry;
 
-use crate::abi::{PageGranule, align_up};
-use crate::arena::{PlaceholderRegion, VirtualAllocParams, XMemArena, release_reservation_or_log};
+use crate::arena::{PlaceholderRegion, XMemArena};
 use crate::error::XmemError;
-use crate::sys::{
-    VaBacking, host_page_size, release_va, replace_va_placeholder, reserve_va_placeholder,
-};
+use crate::sys::VaReservation;
+
+#[derive(Clone, Copy)]
+pub(crate) struct ClaimedPlaceholderSplit {
+    pub(crate) original: PlaceholderRegion,
+    pub(crate) left: Option<PlaceholderRegion>,
+    pub(crate) right: Option<PlaceholderRegion>,
+    pub(crate) replaced_size: u64,
+}
 
 impl XMemArena {
     pub(crate) fn placeholder_base_containing(&self, address: u64) -> Option<u64> {
@@ -45,14 +50,8 @@ impl XMemArena {
         Ok((left, right))
     }
 
-    fn restore_placeholder_split(
-        &mut self,
-        original: PlaceholderRegion,
-        left: Option<PlaceholderRegion>,
-        right: Option<PlaceholderRegion>,
-        replaced_size: u64,
-    ) {
-        if let Some(sub) = left
+    pub(crate) fn restore_placeholder_split(&mut self, split: ClaimedPlaceholderSplit) {
+        if let Some(sub) = split.left
             && self.placeholders.remove(&sub.base).is_none()
         {
             eprintln!(
@@ -60,7 +59,7 @@ impl XMemArena {
                 sub.base
             );
         }
-        if let Some(sub) = right
+        if let Some(sub) = split.right
             && self.placeholders.remove(&sub.base).is_none()
         {
             eprintln!(
@@ -68,71 +67,48 @@ impl XMemArena {
                 sub.base
             );
         }
-        if self.placeholders.insert(original.base, original).is_some() {
+        if self
+            .placeholders
+            .insert(split.original.base, split.original)
+            .is_some()
+        {
             eprintln!(
                 "uvr-hle-xmem: rollback overwritten placeholder 0x{:016x}",
-                original.base
+                split.original.base
             );
         }
-        self.reserved_virtual_bytes = self.reserved_virtual_bytes.saturating_add(replaced_size);
+        self.reserved_virtual_bytes = self
+            .reserved_virtual_bytes
+            .saturating_add(split.replaced_size);
     }
 
-    pub fn reserve_placeholder(
+    pub(crate) fn check_preferred_available(
+        &self,
+        address: u64,
+        end: u64,
+    ) -> Result<(), XmemError> {
+        if self.range_overlaps_any(address, end) {
+            return Err(XmemError::PreferredAddressUnavailable { address });
+        }
+        Ok(())
+    }
+
+    pub(crate) fn record_placeholder(
         &mut self,
-        preferred_base: Option<u64>,
-        size: u64,
+        reservation: VaReservation,
     ) -> Result<u64, XmemError> {
-        if size == 0 {
-            return Err(XmemError::InvalidArgument);
-        }
-        let align = PageGranule::Size64KiB.bytes().max(host_page_size()?);
-        let aligned_size = align_up(size, align).ok_or(XmemError::OutOfMemory)?;
-        if let Some(addr) = preferred_base {
-            if !addr.is_multiple_of(align) {
-                return Err(XmemError::InvalidArgument);
-            }
-            let end = addr
-                .checked_add(aligned_size)
-                .ok_or(XmemError::OutOfMemory)?;
-            if self.range_overlaps_any(addr, end) {
-                return Err(XmemError::PreferredAddressUnavailable { address: addr });
-            }
-        }
-        let reservation =
-            reserve_va_placeholder(self.carrier_host.as_deref(), preferred_base, aligned_size)?;
         let base = reservation.aligned_base;
         let usable_size = reservation.usable_size;
         if reservation.raw_base != base || reservation.raw_size != usable_size {
-            release_reservation_or_log(
-                self.carrier_host.as_deref(),
-                reservation,
-                "untrimmed placeholder cleanup",
-            );
             return Err(XmemError::OutOfMemory);
         }
-        let Some(end) = base.checked_add(usable_size) else {
-            release_reservation_or_log(
-                self.carrier_host.as_deref(),
-                reservation,
-                "overflow placeholder cleanup",
-            );
-            return Err(XmemError::OutOfMemory);
-        };
+        let end = base
+            .checked_add(usable_size)
+            .ok_or(XmemError::OutOfMemory)?;
         if self.range_overlaps_any(base, end) {
-            release_reservation_or_log(
-                self.carrier_host.as_deref(),
-                reservation,
-                "overlapping placeholder cleanup",
-            );
             return Err(XmemError::DuplicateAddress { address: base });
         }
-        let carrier = self.carrier_host.clone();
         let Entry::Vacant(slot) = self.placeholders.entry(base) else {
-            release_reservation_or_log(
-                carrier.as_deref(),
-                reservation,
-                "duplicate placeholder cleanup",
-            );
             return Err(XmemError::DuplicateAddress { address: base });
         };
         let inserted_base = slot
@@ -146,24 +122,11 @@ impl XMemArena {
         Ok(inserted_base)
     }
 
-    pub fn replace_placeholder(
+    pub(crate) fn claim_placeholder_split(
         &mut self,
         base: u64,
-        size: u64,
-        params: VirtualAllocParams,
-        commit: bool,
-    ) -> Result<u64, XmemError> {
-        if base == 0 || size == 0 {
-            return Err(XmemError::InvalidArgument);
-        }
-        let step_bytes = params.granule.bytes().max(host_page_size()?);
-        if !base.is_multiple_of(step_bytes) {
-            return Err(XmemError::InvalidArgument);
-        }
-        let aligned_size = align_up(size, step_bytes).ok_or(XmemError::OutOfMemory)?;
-        let end = base
-            .checked_add(aligned_size)
-            .ok_or(XmemError::OutOfMemory)?;
+        end: u64,
+    ) -> Result<ClaimedPlaceholderSplit, XmemError> {
         let Some(placeholder_base) = self.placeholder_base_containing(base) else {
             return Err(XmemError::InvalidArgument);
         };
@@ -176,45 +139,26 @@ impl XMemArena {
         if self.range_overlaps_regions_or_heaps(base, end) {
             return Err(XmemError::DuplicateAddress { address: base });
         }
-        let pages = Self::allocate_reserved_pages(aligned_size, step_bytes)?;
-        let carrier = (placeholder.backing == VaBacking::Carrier)
-            .then_some(self.carrier_host.as_deref())
-            .flatten();
-        let reservation = replace_va_placeholder(carrier, base, aligned_size)?;
         let (left, right) = self.apply_placeholder_split(placeholder, base, end)?;
-        let inserted_base = match self.insert_region(reservation, step_bytes, params, pages) {
-            Ok(inserted_base) => inserted_base,
-            Err(err) => {
-                self.restore_placeholder_split(placeholder, left, right, aligned_size);
-                return Err(err);
-            }
-        };
-        if commit
-            && let Err(err) =
-                self.commit_range(inserted_base, size, params.protect, params.raw_protect)
-        {
-            if let Err(rel_err) = self.release_region(inserted_base, 0) {
-                eprintln!("uvr-hle-xmem: rollback release failed: {rel_err}");
-            }
-            return Err(err);
-        }
-        Ok(inserted_base)
+        Ok(ClaimedPlaceholderSplit {
+            original: placeholder,
+            left,
+            right,
+            replaced_size: end - base,
+        })
     }
 
-    pub fn release_placeholder(&mut self, address: u64) -> Result<bool, XmemError> {
-        let Some(&placeholder) = self.placeholders.get(&address) else {
-            return Ok(false);
-        };
-        release_va(
-            self.carrier_host.as_deref(),
-            placeholder.base,
-            placeholder.size,
-            placeholder.backing,
-        )?;
-        if self.placeholders.remove(&address).is_none() {
-            return Ok(false);
-        }
+    pub(crate) fn take_placeholder(&mut self, address: u64) -> Option<PlaceholderRegion> {
+        let placeholder = self.placeholders.remove(&address)?;
         self.reserved_virtual_bytes = self.reserved_virtual_bytes.saturating_sub(placeholder.size);
-        Ok(true)
+        Some(placeholder)
+    }
+
+    pub(crate) fn restore_placeholder(&mut self, placeholder: PlaceholderRegion) {
+        let base = placeholder.base;
+        self.reserved_virtual_bytes = self.reserved_virtual_bytes.saturating_add(placeholder.size);
+        if self.placeholders.insert(base, placeholder).is_some() {
+            eprintln!("uvr-hle-xmem: placeholder rollback overwrote entry at 0x{base:016x}");
+        }
     }
 }

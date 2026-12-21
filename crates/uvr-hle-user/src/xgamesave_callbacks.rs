@@ -9,7 +9,14 @@ use uvr_runtime_core::{
 
 use crate::error::{HRESULT_E_INVALIDARG, HRESULT_S_OK};
 use crate::xgameruntime::com_outcome;
+use crate::xgamesave::XGameSaveState;
+use crate::xgamesave_actor::{GameSaveCommand, GameSaveProviderCommand};
+use crate::xgamesave_ops::{
+    container_info_in_store, list_blob_infos_in_store, list_container_infos_in_store,
+    parse_container_key,
+};
 use crate::xgamesave_store::GameSaveTables;
+use crate::xgamesave_wire::{read_optional_utf8_cstr, read_utf8_cstr};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ContainerInfoItem {
@@ -181,11 +188,11 @@ pub(crate) fn begin_enumeration(
     {
         Some(Ok(Some(addr))) => addr,
         Some(Ok(None)) => {
-            drop(tables.remove_enumeration(token));
+            tables.remove_enumeration(token);
             return ComInvokeOutcome::Completed(com_outcome(HRESULT_S_OK, None));
         }
         Some(Err(hr)) => {
-            drop(tables.remove_enumeration(token));
+            tables.remove_enumeration(token);
             return ComInvokeOutcome::Completed(com_outcome(hr, None));
         }
         None => return ComInvokeOutcome::Completed(com_outcome(HRESULT_E_INVALIDARG, None)),
@@ -207,7 +214,7 @@ pub(crate) fn continue_enumeration(
         return invalid_enum_outcome();
     }
     if cb_res.return_value.to_le_bytes()[0] == 0 {
-        drop(tables.remove_enumeration(token));
+        tables.remove_enumeration(token);
         return ComInvokeOutcome::Completed(com_outcome(HRESULT_S_OK, None));
     }
     let next = tables.enumeration_mut(token).map(|pending| {
@@ -227,11 +234,11 @@ pub(crate) fn continue_enumeration(
             })
         }
         Some(Ok(None)) => {
-            drop(tables.remove_enumeration(token));
+            tables.remove_enumeration(token);
             ComInvokeOutcome::Completed(com_outcome(HRESULT_S_OK, None))
         }
         Some(Err(hr)) => {
-            drop(tables.remove_enumeration(token));
+            tables.remove_enumeration(token);
             ComInvokeOutcome::Completed(com_outcome(hr, None))
         }
         None => invalid_enum_outcome(),
@@ -244,6 +251,174 @@ const fn invalid_enum_outcome() -> ComInvokeOutcome {
         return_value: 0,
         created_object: None,
     })
+}
+
+impl XGameSaveState {
+    pub(crate) fn continue_guest_callback(&self, cb_res: GuestCallbackResult) -> ComInvokeOutcome {
+        match self.ask(|reply| {
+            GameSaveCommand::Provider(GameSaveProviderCommand::ContinueEnumeration {
+                cb_res,
+                reply,
+            })
+        }) {
+            Ok(outcome) => outcome,
+            Err(fault) => ComInvokeOutcome::Completed(fault),
+        }
+    }
+
+    pub(crate) fn enumerate_container_info_by_name(&self, args: &[u64]) -> ComInvokeOutcome {
+        let (Some(&provider), Some(&prefix_ptr), Some(&context), Some(&callback)) =
+            (args.first(), args.get(1), args.get(2), args.get(3))
+        else {
+            return ComInvokeOutcome::Completed(com_outcome(HRESULT_E_INVALIDARG, None));
+        };
+        // SAFETY: Guest `XGameSaveEnumerateContainerInfoByName` passes an optional NUL-terminated UTF-8 prefix C string.
+        let Ok(prefix) = (unsafe { read_optional_utf8_cstr(prefix_ptr) }) else {
+            return ComInvokeOutcome::Completed(com_outcome(HRESULT_E_INVALIDARG, None));
+        };
+        self.enumerate_container_with_prefix(provider, prefix.as_deref(), context, callback)
+    }
+
+    pub(crate) fn get_container_info(&self, args: &[u64]) -> ComInvokeOutcome {
+        let (Some(&provider), Some(&name_ptr), Some(&context), Some(&callback)) =
+            (args.first(), args.get(1), args.get(2), args.get(3))
+        else {
+            return ComInvokeOutcome::Completed(com_outcome(HRESULT_E_INVALIDARG, None));
+        };
+        if callback == 0 {
+            return ComInvokeOutcome::Completed(com_outcome(HRESULT_E_INVALIDARG, None));
+        }
+        // SAFETY: Guest `XGameSaveGetContainerInfo` passes a NUL-terminated UTF-8 container name C string.
+        let Ok(name) = (unsafe { read_utf8_cstr(name_ptr) }) else {
+            return ComInvokeOutcome::Completed(com_outcome(HRESULT_E_INVALIDARG, None));
+        };
+        let name_key = match parse_container_key(name) {
+            Ok(key) => key,
+            Err(hr) => return ComInvokeOutcome::Completed(com_outcome(hr, None)),
+        };
+        let scid = match self.resolve_provider(provider) {
+            Ok(scid) => scid,
+            Err(outcome) => return ComInvokeOutcome::Completed(outcome),
+        };
+        let item = match container_info_in_store(self.store.as_ref(), &scid, &name_key) {
+            Ok(Some(item)) => item,
+            Ok(None) => return ComInvokeOutcome::Completed(com_outcome(HRESULT_S_OK, None)),
+            Err(hr) => return ComInvokeOutcome::Completed(com_outcome(hr, None)),
+        };
+        match self.ask(|reply| {
+            GameSaveCommand::Provider(GameSaveProviderCommand::BeginEnumeration {
+                provider,
+                items: PendingItems::Containers(VecDeque::from([item])),
+                callback,
+                context,
+                reply,
+            })
+        }) {
+            Ok(outcome) => outcome,
+            Err(fault) => ComInvokeOutcome::Completed(fault),
+        }
+    }
+
+    pub(crate) fn enumerate_container_info(&self, args: &[u64]) -> ComInvokeOutcome {
+        let (Some(&provider), Some(&context), Some(&callback)) =
+            (args.first(), args.get(1), args.get(2))
+        else {
+            return ComInvokeOutcome::Completed(com_outcome(HRESULT_E_INVALIDARG, None));
+        };
+        self.enumerate_container_with_prefix(provider, None, context, callback)
+    }
+
+    fn enumerate_container_with_prefix(
+        &self,
+        provider: u64,
+        prefix: Option<&str>,
+        context: u64,
+        callback: u64,
+    ) -> ComInvokeOutcome {
+        if callback == 0 {
+            return ComInvokeOutcome::Completed(com_outcome(HRESULT_E_INVALIDARG, None));
+        }
+        let scid = match self.resolve_provider(provider) {
+            Ok(scid) => scid,
+            Err(outcome) => return ComInvokeOutcome::Completed(outcome),
+        };
+        let list =
+            match list_container_infos_in_store(self.store.as_ref(), &scid, prefix.unwrap_or("")) {
+                Ok(list) => list,
+                Err(hr) => return ComInvokeOutcome::Completed(com_outcome(hr, None)),
+            };
+        match self.ask(|reply| {
+            GameSaveCommand::Provider(GameSaveProviderCommand::BeginEnumeration {
+                provider,
+                items: PendingItems::Containers(list),
+                callback,
+                context,
+                reply,
+            })
+        }) {
+            Ok(outcome) => outcome,
+            Err(fault) => ComInvokeOutcome::Completed(fault),
+        }
+    }
+
+    pub(crate) fn enumerate_blob_info(&self, args: &[u64]) -> ComInvokeOutcome {
+        let (Some(&container), Some(&context), Some(&callback)) =
+            (args.first(), args.get(1), args.get(2))
+        else {
+            return ComInvokeOutcome::Completed(com_outcome(HRESULT_E_INVALIDARG, None));
+        };
+        self.enumerate_blob_with_prefix(container, None, context, callback)
+    }
+
+    pub(crate) fn enumerate_blob_info_by_name(&self, args: &[u64]) -> ComInvokeOutcome {
+        let (Some(&container), Some(&prefix_ptr), Some(&context), Some(&callback)) =
+            (args.first(), args.get(1), args.get(2), args.get(3))
+        else {
+            return ComInvokeOutcome::Completed(com_outcome(HRESULT_E_INVALIDARG, None));
+        };
+        // SAFETY: Guest `XGameSaveEnumerateBlobInfoByName` passes an optional NUL-terminated UTF-8 prefix C string.
+        let Ok(prefix) = (unsafe { read_optional_utf8_cstr(prefix_ptr) }) else {
+            return ComInvokeOutcome::Completed(com_outcome(HRESULT_E_INVALIDARG, None));
+        };
+        self.enumerate_blob_with_prefix(container, prefix.as_deref(), context, callback)
+    }
+
+    fn enumerate_blob_with_prefix(
+        &self,
+        container: u64,
+        prefix: Option<&str>,
+        context: u64,
+        callback: u64,
+    ) -> ComInvokeOutcome {
+        if callback == 0 {
+            return ComInvokeOutcome::Completed(com_outcome(HRESULT_E_INVALIDARG, None));
+        }
+        let loc = match self.resolve_container(container) {
+            Ok(loc) => loc,
+            Err(outcome) => return ComInvokeOutcome::Completed(outcome),
+        };
+        let list = match list_blob_infos_in_store(
+            self.store.as_ref(),
+            &loc.scid,
+            &loc.name,
+            prefix.unwrap_or(""),
+        ) {
+            Ok(list) => list,
+            Err(hr) => return ComInvokeOutcome::Completed(com_outcome(hr, None)),
+        };
+        match self.ask(|reply| {
+            GameSaveCommand::Provider(GameSaveProviderCommand::BeginEnumeration {
+                provider: loc.provider,
+                items: PendingItems::Blobs(list),
+                callback,
+                context,
+                reply,
+            })
+        }) {
+            Ok(outcome) => outcome,
+            Err(fault) => ComInvokeOutcome::Completed(fault),
+        }
+    }
 }
 
 fn encode_cstr(text: &str) -> Box<[u8]> {

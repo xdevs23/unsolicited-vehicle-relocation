@@ -11,6 +11,7 @@ layer = "hle"
 
 [dependencies]
 rustix.workspace = true
+uvr-actor.workspace = true
 uvr-guest-mem.workspace = true
 uvr-registry-core.workspace = true
 uvr-runtime-core.workspace = true

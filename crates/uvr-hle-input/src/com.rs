@@ -13,13 +13,13 @@ use crate::abi::{
     GAMEINPUT_CREATE_ORDINAL, GAMEINPUT_DLL_NAME, Guid, IID_IGAME_INPUT, IID_IGAME_INPUT_DEVICE,
     IID_IGAME_INPUT_READING, IID_IUNKNOWN,
 };
+use crate::actor::{GameInputCommand, GameInputTableCommand};
 use crate::error::{
     HRESULT_E_INVALIDARG, HRESULT_E_NOINTERFACE, HRESULT_E_NOTIMPL, HRESULT_S_OK, InputError,
 };
 use crate::evdev::EvdevInputBackend;
 use crate::evdev_ff::RumbleState;
 use crate::reading_query::ReadingStep;
-pub(crate) use crate::state::CallbackState;
 use crate::state::GameInputInner;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -79,12 +79,12 @@ impl GameInputModule {
         }
         let valid_handle = match iface {
             InputInterface::Device => self.inner.is_known_device_handle(handle),
-            InputInterface::Root | InputInterface::Reading => match self.inner.lock_tables() {
-                Ok(tables) => match iface {
-                    InputInterface::Root => tables.instances.contains(&handle),
-                    InputInterface::Reading => tables.readings.contains_key(&handle),
-                    InputInterface::Device => false,
-                },
+            InputInterface::Root => match self.inner.has_instance(handle) {
+                Ok(exists) => exists,
+                Err(err) => return com_error(err),
+            },
+            InputInterface::Reading => match self.inner.has_reading(handle) {
+                Ok(exists) => exists,
                 Err(err) => return com_error(err),
             },
         };
@@ -147,14 +147,7 @@ impl GameInputModule {
         {
             return Err(com_error(err.into()));
         }
-        let exists = match self.inner.lock_tables() {
-            Ok(tables) => tables.instances.contains(&handle),
-            Err(err) => return Err(com_error(err)),
-        };
-        if !exists {
-            return Err(com_error(InputError::InvalidHandle));
-        }
-        let token = match self.inner.insert_callback() {
+        let token = match self.inner.insert_callback(handle) {
             Ok(token) => token,
             Err(err) => return Err(com_error(err)),
         };
@@ -165,9 +158,9 @@ impl GameInputModule {
             // out-pointer arrives as a raw integer address. `write_aligned` verifies non-null,
             // alignment, and non-overflowing bounds; the caller guarantees writable `u64` storage.
             if let Err(err) = unsafe { write_aligned::<u64>(ptr_addr, token) } {
-                if let Ok(mut tables) = self.inner.lock_tables() {
-                    tables.callbacks.retain(|&id, _| id != token);
-                }
+                self.inner.tell(GameInputCommand::Table(
+                    GameInputTableCommand::RollbackCallback { token },
+                ));
                 return Err(com_error(err.into()));
             }
         }
@@ -187,14 +180,10 @@ impl GameInputModule {
     }
 
     fn stop_callback(&self, args: &[u64]) -> ComCallOutcome {
-        let mut tables = match self.inner.lock_tables() {
-            Ok(guard) => guard,
-            Err(err) => return com_error(err),
-        };
         if let Some(&token) = args.first()
-            && let Some(state) = tables.callbacks.get_mut(&token)
+            && let Err(err) = self.inner.stop_callback(token)
         {
-            *state = CallbackState::Stopped;
+            return com_error(err);
         }
         com_hresult(0)
     }
@@ -214,8 +203,13 @@ impl GameInputModule {
             12 => self.stop_callback(args),
             13 => {
                 let removed = if let Some(&token) = args.first() {
-                    match self.inner.lock_tables() {
-                        Ok(mut tables) => tables.callbacks.remove(&token).is_some(),
+                    match self.inner.ask(|reply| {
+                        GameInputCommand::Table(GameInputTableCommand::UnregisterCallback {
+                            token,
+                            reply,
+                        })
+                    }) {
+                        Ok(removed) => removed,
                         Err(err) => return com_error(err),
                     }
                 } else {
@@ -323,26 +317,17 @@ impl ComDispatcher for GameInputModule {
             }
             return;
         }
-        match self.inner.lock_tables() {
-            Ok(mut tables) => match iface {
-                InputInterface::Root => {
-                    tables.instances.retain(|&id| id != handle);
-                    let empty = tables.instances.is_empty();
-                    drop(tables);
-                    if empty
-                        && let Ok(last) = self.inner.last_rumble()
-                        && last != RumbleState::ZERO
-                        && let Err(err) = self.inner.set_rumble(RumbleState::ZERO)
-                    {
-                        report_error(&err);
-                    }
-                }
-                InputInterface::Reading => {
-                    tables.readings.retain(|&id, _| id != handle);
-                }
-                InputInterface::Device => {}
-            },
-            Err(err) => report_error(&err),
+        let res = match iface {
+            InputInterface::Root => self.inner.ask(|reply| {
+                GameInputCommand::Table(GameInputTableCommand::ReleaseInstance { handle, reply })
+            }),
+            InputInterface::Reading => self.inner.ask(|reply| {
+                GameInputCommand::Table(GameInputTableCommand::ReleaseReading { handle, reply })
+            }),
+            InputInterface::Device => Ok(()),
+        };
+        if let Err(err) = res {
+            report_error(&err);
         }
     }
 }
@@ -353,7 +338,7 @@ pub(crate) fn report_error(err: &InputError) {
 
 fn call_error(err: InputError) -> CallOutcome {
     report_error(&err);
-    let status = if err == InputError::StatePoisoned {
+    let status = if err.is_actor_fault() {
         ApiStatus::Fault
     } else {
         ApiStatus::Ok
@@ -367,7 +352,7 @@ fn call_error(err: InputError) -> CallOutcome {
 
 pub(crate) fn com_error(err: InputError) -> ComCallOutcome {
     report_error(&err);
-    let status = if err == InputError::StatePoisoned {
+    let status = if err.is_actor_fault() {
         ApiStatus::Fault
     } else {
         ApiStatus::Ok

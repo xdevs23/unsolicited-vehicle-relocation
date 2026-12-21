@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: MIT
 
 use std::mem::size_of;
-use std::thread;
 
 use uvr_runtime_core::{ApiModule, ApiStatus, MemoryProtect};
 
@@ -35,11 +34,11 @@ fn partial_release_is_rejected_and_full_size_release_succeeds() {
     assert_eq!(reserved.status, ApiStatus::Ok);
     let base = reserved.return_value;
 
-    let partial = space.with_arena(|arena| arena.release_region(base, PAGE_64K));
+    let partial = space.release_region(base, PAGE_64K);
     assert!(matches!(partial, Err(XmemError::InvalidArgument)));
     assert_eq!(query_mbi(&module, base).state, MEM_RESERVE);
 
-    let full = space.with_arena(|arena| arena.release_region(base, PAGE_64K * 2));
+    let full = space.release_region(base, PAGE_64K * 2);
     assert!(full.is_ok());
     assert_eq!(query_mbi(&module, base).state, MEM_FREE);
 }
@@ -78,9 +77,7 @@ fn protect_range_validates_all_pages_before_mutating() {
     );
     write_u32_at(base, 0x1122_3344);
 
-    let res = space.with_arena(|arena| {
-        arena.protect_range(base, PAGE_64K * 2, MemoryProtect::ReadOnly, PAGE_READONLY)
-    });
+    let res = space.protect_range(base, PAGE_64K * 2, MemoryProtect::ReadOnly, PAGE_READONLY);
     assert!(matches!(res, Err(XmemError::InvalidAddress { .. })));
     assert_eq!(query_mbi(&module, base).protect, PAGE_READWRITE);
     write_u32_at(base, 0x5566_7788);
@@ -433,16 +430,9 @@ fn scatter_validation_rejects_duplicates_and_bad_pfns_atomically() {
 }
 
 #[test]
-fn poisoned_arena_lock_returns_fault_status() {
+fn stopped_arena_actor_returns_fault_status() {
     let space = XMemAddressSpace::new();
-    let poison_space = space.clone();
-    let handle = thread::spawn(move || {
-        let outcome: Result<(), XmemError> = poison_space.with_arena(|_| {
-            panic!("intentional poison");
-        });
-        assert!(outcome.is_ok());
-    });
-    assert!(handle.join().is_err());
+    assert!(space.shutdown().is_ok());
 
     let module = XMemModule::new(space);
     let mut mbi = MemoryBasicInformation {

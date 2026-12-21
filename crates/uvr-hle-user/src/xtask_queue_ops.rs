@@ -6,11 +6,8 @@ use uvr_guest_mem::{arg_u32_at, write_aligned};
 use uvr_runtime_core::{ComCallOutcome, ComCallbackRequest, ComInvokeOutcome};
 
 use crate::error::{HRESULT_E_INVALIDARG, HRESULT_E_POINTER, HRESULT_S_OK};
-use crate::xasync_queue::{
-    AsyncContinuation, DEFAULT_PROCESS_TASK_QUEUE, DispatchMode, QueueTables, QueuedCallback,
-    TaskQueueEntry, TaskQueuePort, XAsyncTaskQueueState, fault_outcome,
-};
-use crate::xasync_types::PortTarget;
+use crate::xasync_queue::{DispatchMode, TaskQueuePort, XAsyncTaskQueueState};
+use crate::xasync_reactor_cmd::{DispatchTimeout, XAsyncCommand, XTaskQueueCommand};
 use crate::xgameruntime::com_outcome;
 
 impl XAsyncTaskQueueState {
@@ -29,22 +26,17 @@ impl XAsyncTaskQueueState {
         if out_queue_ptr == 0 {
             return ComInvokeOutcome::Completed(com_outcome(HRESULT_E_INVALIDARG, None));
         }
-        let Ok(mut tables) = self.tables.lock() else {
-            return ComInvokeOutcome::Completed(fault_outcome());
+        let (handle, need_worker) = match self.ask(|reply| {
+            XAsyncCommand::Queue(XTaskQueueCommand::Create {
+                work_mode,
+                completion_mode,
+                reply,
+            })
+        }) {
+            Ok(Ok(pair)) => pair,
+            Ok(Err(hr)) => return ComInvokeOutcome::Completed(com_outcome(hr, None)),
+            Err(fault) => return ComInvokeOutcome::Completed(fault),
         };
-        let Ok(handle) = tables.alloc_handle() else {
-            return ComInvokeOutcome::Completed(com_outcome(HRESULT_E_INVALIDARG, None));
-        };
-        if tables
-            .queues
-            .insert(handle, TaskQueueEntry::new(work_mode, completion_mode))
-            .is_some()
-        {
-            return ComInvokeOutcome::Completed(com_outcome(HRESULT_E_INVALIDARG, None));
-        }
-        let need_worker = (work_mode.uses_threadpool() || completion_mode.uses_threadpool())
-            && tables.idle_workers == 0;
-        drop(tables);
         // SAFETY: Guest `XTaskQueueCreate` passes a writable `XTaskQueueHandle *` out pointer; `write_aligned` validates non-null, alignment, and non-overflowing bounds.
         if unsafe { write_aligned::<u64>(out_queue_ptr, handle) }.is_err() {
             return ComInvokeOutcome::Completed(com_outcome(HRESULT_E_POINTER, None));
@@ -69,30 +61,13 @@ impl XAsyncTaskQueueState {
         if out_port_ptr == 0 {
             return com_outcome(HRESULT_E_POINTER, None);
         }
-        let Ok(mut tables) = self.tables.lock() else {
-            return fault_outcome();
+        let port_handle = match self
+            .ask(|reply| XAsyncCommand::Queue(XTaskQueueCommand::GetPort { queue, port, reply }))
+        {
+            Ok(Ok(handle)) => handle,
+            Ok(Err(hr)) => return com_outcome(hr, None),
+            Err(fault) => return fault,
         };
-        let Some(resolved) = tables.resolve_target(queue, port) else {
-            return com_outcome(HRESULT_E_INVALIDARG, None);
-        };
-        let target = resolved.target;
-        let existing = tables
-            .ports
-            .iter()
-            .find(|(_, pt)| pt.queue_handle == target.queue_handle && pt.port == target.port)
-            .map(|(&handle, _)| handle);
-        let port_handle = if let Some(handle) = existing {
-            handle
-        } else {
-            let Ok(handle) = tables.alloc_handle() else {
-                return com_outcome(HRESULT_E_INVALIDARG, None);
-            };
-            if tables.ports.insert(handle, target).is_some() {
-                return com_outcome(HRESULT_E_INVALIDARG, None);
-            }
-            handle
-        };
-        drop(tables);
         // SAFETY: Guest `XTaskQueueGetPort` passes a writable `XTaskQueuePortHandle *` out pointer; `write_aligned` validates non-null, alignment, and non-overflowing bounds.
         if unsafe { write_aligned::<u64>(out_port_ptr, port_handle) }.is_err() {
             return com_outcome(HRESULT_E_POINTER, None);
@@ -109,33 +84,17 @@ impl XAsyncTaskQueueState {
         if out_queue_ptr == 0 {
             return com_outcome(HRESULT_E_POINTER, None);
         }
-        let Ok(mut tables) = self.tables.lock() else {
-            return fault_outcome();
+        let handle = match self.ask(|reply| {
+            XAsyncCommand::Queue(XTaskQueueCommand::CreateComposite {
+                work_port,
+                completion_port,
+                reply,
+            })
+        }) {
+            Ok(Ok(handle)) => handle,
+            Ok(Err(hr)) => return com_outcome(hr, None),
+            Err(fault) => return fault,
         };
-        let work_target = if work_port == 0 {
-            None
-        } else {
-            let Some(&target) = tables.ports.get(&work_port) else {
-                return com_outcome(HRESULT_E_INVALIDARG, None);
-            };
-            Some(target)
-        };
-        let completion_target = if completion_port == 0 {
-            None
-        } else {
-            let Some(&target) = tables.ports.get(&completion_port) else {
-                return com_outcome(HRESULT_E_INVALIDARG, None);
-            };
-            Some(target)
-        };
-        let Ok(handle) = tables.alloc_handle() else {
-            return com_outcome(HRESULT_E_INVALIDARG, None);
-        };
-        let entry = TaskQueueEntry::new_composite(work_target, completion_target);
-        if tables.queues.insert(handle, entry).is_some() {
-            return com_outcome(HRESULT_E_INVALIDARG, None);
-        }
-        drop(tables);
         // SAFETY: Guest `XTaskQueueCreateComposite` passes a writable `XTaskQueueHandle *` out pointer; `write_aligned` validates non-null, alignment, and non-overflowing bounds.
         if unsafe { write_aligned::<u64>(out_queue_ptr, handle) }.is_err() {
             return com_outcome(HRESULT_E_POINTER, None);
@@ -150,14 +109,13 @@ impl XAsyncTaskQueueState {
         if queue == 0 || out_dup_ptr == 0 {
             return com_outcome(HRESULT_E_INVALIDARG, None);
         }
-        let Ok(mut tables) = self.tables.lock() else {
-            return fault_outcome();
-        };
-        let Some(entry) = tables.queues.get_mut(&queue) else {
-            return com_outcome(HRESULT_E_INVALIDARG, None);
-        };
-        entry.ref_count = entry.ref_count.saturating_add(1);
-        drop(tables);
+        match self
+            .ask(|reply| XAsyncCommand::Queue(XTaskQueueCommand::DuplicateHandle { queue, reply }))
+        {
+            Ok(Ok(())) => {}
+            Ok(Err(hr)) => return com_outcome(hr, None),
+            Err(fault) => return fault,
+        }
         // SAFETY: Guest `XTaskQueueDuplicateHandle` passes a writable `XTaskQueueHandle *` out pointer; `write_aligned` validates non-null, alignment, and non-overflowing bounds.
         if unsafe { write_aligned::<u64>(out_dup_ptr, queue) }.is_err() {
             return com_outcome(HRESULT_E_POINTER, None);
@@ -174,84 +132,26 @@ impl XAsyncTaskQueueState {
         let Some(port) = TaskQueuePort::from_u32(port_raw) else {
             return ComInvokeOutcome::Completed(com_outcome(0, None));
         };
-        let deadline = if timeout_ms == 0 || timeout_ms == u32::MAX {
-            None
-        } else {
-            Instant::now().checked_add(Duration::from_millis(u64::from(timeout_ms)))
-        };
-        let Ok(mut guard) = self.tables.lock() else {
-            return ComInvokeOutcome::Completed(fault_outcome());
-        };
-        let mut deadline_expired = false;
-        loop {
-            let Some(resolved) = guard.resolve_target(queue, port) else {
-                return ComInvokeOutcome::Completed(com_outcome(0, None));
-            };
-            let target = resolved.target;
-            let shutdown = guard.shutdown;
-            let Some(entry) = guard.queues.get_mut(&target.queue_handle) else {
-                return ComInvokeOutcome::Completed(com_outcome(0, None));
-            };
-            let terminated = entry.is_port_terminated(target.port);
-            let now = Instant::now();
-            if let Some(outcome) = pop_ready_manual_callback(&mut guard, target, now) {
-                drop(guard);
-                return outcome;
-            }
-            if terminated || shutdown || timeout_ms == 0 || deadline_expired {
-                return ComInvokeOutcome::Completed(com_outcome(0, None));
-            }
-            let Some(entry) = guard.queues.get_mut(&target.queue_handle) else {
-                return ComInvokeOutcome::Completed(com_outcome(0, None));
-            };
-            let next_ready = entry
-                .queue_for_mut(target.port)
-                .iter()
-                .filter_map(|cb| cb.ready_at)
-                .min();
-            let (wait_dur, wait_reaches_deadline) = match (deadline, next_ready) {
-                (Some(dl), Some(ready)) if ready < dl => {
-                    (ready.saturating_duration_since(now), false)
-                }
-                (Some(dl), _) => (dl.saturating_duration_since(now), true),
-                (None, Some(ready)) => (ready.saturating_duration_since(now), false),
-                (None, None) => {
-                    let Ok(next_guard) = self.condvar.wait(guard) else {
-                        return ComInvokeOutcome::Completed(fault_outcome());
-                    };
-                    guard = next_guard;
-                    continue;
-                }
-            };
-            if wait_dur.is_zero() {
-                if wait_reaches_deadline {
-                    return ComInvokeOutcome::Completed(com_outcome(0, None));
-                }
-                continue;
-            }
-            let Ok((next_guard, wait_result)) = self.condvar.wait_timeout(guard, wait_dur) else {
-                return ComInvokeOutcome::Completed(fault_outcome());
-            };
-            guard = next_guard;
-            deadline_expired = wait_result.timed_out() && wait_reaches_deadline;
+        match self.ask(|reply| {
+            XAsyncCommand::Queue(XTaskQueueCommand::Dispatch {
+                queue,
+                port,
+                timeout: DispatchTimeout::from_ms(timeout_ms),
+                reply,
+            })
+        }) {
+            Ok(outcome) => outcome,
+            Err(fault) => ComInvokeOutcome::Completed(fault),
         }
     }
 
     pub(crate) fn queue_close_handle(&self, args: &[u64]) -> ComCallOutcome {
         if let Some(&queue) = args.first()
             && queue != 0
-            && let Ok(mut tables) = self.tables.lock()
+            && let Err(fault) = self
+                .ask(|reply| XAsyncCommand::Queue(XTaskQueueCommand::CloseHandle { queue, reply }))
         {
-            let should_remove = if let Some(entry) = tables.queues.get_mut(&queue) {
-                entry.ref_count = entry.ref_count.saturating_sub(1);
-                entry.ref_count == 0 && queue != DEFAULT_PROCESS_TASK_QUEUE
-            } else {
-                false
-            };
-            if should_remove {
-                tables.queues.retain(|&id, _| id != queue);
-                tables.ports.retain(|_, pt| pt.queue_handle != queue);
-            }
+            return fault;
         }
         com_outcome(0, None)
     }
@@ -267,7 +167,13 @@ impl XAsyncTaskQueueState {
             return ComInvokeOutcome::Completed(com_outcome(HRESULT_E_INVALIDARG, None));
         };
         let ready_at = if delay_ms > 0 {
-            Instant::now().checked_add(Duration::from_millis(u64::from(delay_ms)))
+            let Some(deadline) =
+                Instant::now().checked_add(Duration::from_millis(u64::from(delay_ms)))
+            else {
+                eprintln!("uvr-hle-user: delayed callback timeout ({delay_ms}ms) overflowed clock");
+                return ComInvokeOutcome::Completed(com_outcome(HRESULT_E_INVALIDARG, None));
+            };
+            Some(deadline)
         } else {
             None
         };
@@ -297,26 +203,18 @@ impl XAsyncTaskQueueState {
         if cb == 0 {
             return ComInvokeOutcome::Completed(com_outcome(HRESULT_E_INVALIDARG, None));
         }
-        let Ok(mut tables) = self.tables.lock() else {
-            return ComInvokeOutcome::Completed(fault_outcome());
-        };
-        let queued = QueuedCallback {
-            fn_ptr: cb,
-            arg0: ctx,
-            arg1: 0,
-            ready_at,
-            async_work_block: None,
-            target: None,
-            serialized: false,
-        };
-        let res = tables.enqueue_callback(queue, port, queued, HRESULT_S_OK);
-        if let Ok((_, true)) = &res {
-            self.condvar.notify_all();
-        }
-        drop(tables);
-        match res {
-            Ok((outcome, _)) => outcome,
-            Err(hr) => ComInvokeOutcome::Completed(com_outcome(hr, None)),
+        match self.ask(|reply| {
+            XAsyncCommand::Queue(XTaskQueueCommand::SubmitCallback {
+                queue,
+                port,
+                ctx,
+                cb,
+                ready_at,
+                reply,
+            })
+        }) {
+            Ok(outcome) => outcome,
+            Err(fault) => ComInvokeOutcome::Completed(fault),
         }
     }
 
@@ -327,15 +225,12 @@ impl XAsyncTaskQueueState {
         if out_queue_ptr == 0 {
             return ComInvokeOutcome::Completed(com_outcome(0, None));
         }
-        let Ok(mut tables) = self.tables.lock() else {
-            return ComInvokeOutcome::Completed(fault_outcome());
+        let (current, need_worker) = match self
+            .ask(|reply| XAsyncCommand::Queue(XTaskQueueCommand::GetCurrentProcess { reply }))
+        {
+            Ok(pair) => pair,
+            Err(fault) => return ComInvokeOutcome::Completed(fault),
         };
-        let current = tables.current_process_queue;
-        if let Some(entry) = tables.queues.get_mut(&current) {
-            entry.ref_count = entry.ref_count.saturating_add(1);
-        }
-        let need_worker = tables.idle_workers == 0;
-        drop(tables);
         // SAFETY: Guest `XTaskQueueGetCurrentProcessTaskQueue` passes a writable `XTaskQueueHandle *` out pointer; `write_aligned` validates non-null, alignment, and non-overflowing bounds.
         if unsafe { write_aligned::<u64>(out_queue_ptr, current) }.is_err() {
             return ComInvokeOutcome::Completed(com_outcome(0, None));
@@ -351,61 +246,12 @@ impl XAsyncTaskQueueState {
     pub(crate) fn queue_set_current_process(&self, args: &[u64]) -> ComCallOutcome {
         if let Some(&queue) = args.first()
             && queue != 0
-            && let Ok(mut tables) = self.tables.lock()
-            && tables.queues.contains_key(&queue)
+            && let Err(fault) = self.ask(|reply| {
+                XAsyncCommand::Queue(XTaskQueueCommand::SetCurrentProcess { queue, reply })
+            })
         {
-            tables.current_process_queue = queue;
+            return fault;
         }
         com_outcome(0, None)
     }
-}
-
-fn pop_ready_manual_callback(
-    guard: &mut QueueTables,
-    target: PortTarget,
-    now: Instant,
-) -> Option<ComInvokeOutcome> {
-    let entry = guard.queues.get_mut(&target.queue_handle)?;
-    let deque = entry.queue_for_mut(target.port);
-    let idx = deque
-        .iter()
-        .position(|cb| cb.ready_at.is_none_or(|ready| ready <= now))?;
-    let needs_cont = deque
-        .get(idx)
-        .is_some_and(|cb| cb.async_work_block.is_some());
-    let token = if needs_cont {
-        let Ok(tok) = guard.alloc_continuation_token() else {
-            return Some(ComInvokeOutcome::Completed(com_outcome(0, None)));
-        };
-        Some(tok)
-    } else {
-        None
-    };
-    let cb = guard
-        .queues
-        .get_mut(&target.queue_handle)?
-        .queue_for_mut(target.port)
-        .remove(idx)?;
-    if let (Some(async_ptr), Some(tok)) = (cb.async_work_block, token) {
-        guard.insert_continuation_with_token(
-            tok,
-            AsyncContinuation::CallbackDone {
-                async_work_block: Some(async_ptr),
-                port_target: None,
-                serialized: false,
-                final_return_value: 1,
-            },
-        );
-        return Some(ComInvokeOutcome::Callback(
-            ComCallbackRequest::InvokeGuestCallbackContinuation {
-                fn_ptr: cb.fn_ptr,
-                args: [cb.arg0, cb.arg1, 0, 0, 0, 0],
-                continuation_token: tok,
-                ensure_async_worker: false,
-            },
-        ));
-    }
-    Some(ComInvokeOutcome::Callback(
-        ComCallbackRequest::invoke_guest_callback2(cb.fn_ptr, cb.arg0, cb.arg1, 1),
-    ))
 }

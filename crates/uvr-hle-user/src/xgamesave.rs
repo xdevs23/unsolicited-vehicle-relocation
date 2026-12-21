@@ -1,22 +1,21 @@
 // SPDX-License-Identifier: MIT
 
-use std::collections::VecDeque;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::Arc;
 
-use uvr_bridge_abi::ComInterfaceId;
-use uvr_guest_mem::{read_bytes, write_aligned};
-use uvr_runtime_core::{
-    ComCallOutcome, ComInvokeOutcome, CreatedComObject, GuestCallbackResult, TelemetrySink,
-};
+use uvr_actor::{ActorHandle, ConsistentCell, Intake, ReplySender, spawn};
+use uvr_guest_mem::write_aligned;
+use uvr_runtime_core::{ComCallOutcome, ComInvokeOutcome, TelemetrySink};
 
-use crate::error::{
-    HRESULT_E_INVALIDARG, HRESULT_E_NOINTERFACE, HRESULT_E_NOTIMPL, HRESULT_E_POINTER, HRESULT_S_OK,
-};
+use crate::error::{HRESULT_E_INVALIDARG, HRESULT_E_NOTIMPL, HRESULT_E_POINTER, HRESULT_S_OK};
 use crate::xasync_queue::{XAsyncTaskQueueState, completion_to_outcome, fault_outcome};
-use crate::xgameruntime::{IID_IUNKNOWN_BYTES, com_outcome};
-use crate::xgamesave_callbacks::{PendingItems, begin_enumeration, continue_enumeration};
-use crate::xgamesave_io::{read_optional_utf8_cstr, read_utf8_cstr};
-use crate::xgamesave_store::GameSaveTables;
+use crate::xgameruntime::com_outcome;
+use crate::xgamesave_actor::{GameSaveActor, GameSaveCommand, GameSaveProviderCommand};
+use crate::xgamesave_ops::{
+    ContainerLocation, delete_container_in_store, open_default_store, parse_container_key,
+    remaining_quota_in_store,
+};
+use crate::xgamesave_repo::{SaveKey, SaveStore};
+use crate::xgamesave_wire::{query_xgamesave_interface, read_utf8_cstr};
 use crate::xgr_wire::{take_async_status, take_async_u64};
 
 pub(crate) const API_XGAMESAVE: [u8; 16] = [
@@ -26,16 +25,104 @@ pub(crate) const IID_XGAMESAVE: [u8; 16] = [
     0xaf, 0xf3, 0xff, 0x1b, 0x4a, 0xf1, 0xa3, 0x40, 0x8e, 0x35, 0x9a, 0xda, 0x90, 0x65, 0x93, 0xf9,
 ];
 
+fn spawn_gamesave_actor() -> Option<ActorHandle<GameSaveCommand>> {
+    match spawn("uvr-xgamesave", Intake::unbounded(), GameSaveActor::new()) {
+        Ok(handle) => Some(handle),
+        Err(err) => {
+            eprintln!("uvr-hle-user: failed to spawn xgamesave actor: {err}");
+            None
+        }
+    }
+}
+
 pub(crate) struct XGameSaveState {
-    pub(crate) tables: Mutex<GameSaveTables>,
-    pub(crate) telemetry: Arc<OnceLock<Arc<dyn TelemetrySink>>>,
+    actor: ConsistentCell<Option<ActorHandle<GameSaveCommand>>>,
+    pub(crate) store: Arc<dyn SaveStore>,
+    pub(crate) telemetry: ConsistentCell<Option<Arc<dyn TelemetrySink>>>,
+}
+
+impl Drop for XGameSaveState {
+    fn drop(&mut self) {
+        if let Some(actor) = self.actor.read().as_ref()
+            && let Err(err) = actor.stop_and_wait()
+        {
+            eprintln!("uvr-hle-user: xgamesave actor stop failed: {err}");
+        }
+    }
 }
 
 impl XGameSaveState {
-    pub(crate) fn new(telemetry: Arc<OnceLock<Arc<dyn TelemetrySink>>>) -> Self {
+    pub(crate) fn new(telemetry: ConsistentCell<Option<Arc<dyn TelemetrySink>>>) -> Self {
         Self {
-            tables: Mutex::new(GameSaveTables::new()),
+            actor: ConsistentCell::new(spawn_gamesave_actor()),
+            store: open_default_store(),
             telemetry,
+        }
+    }
+
+    fn ensure_actor(&self) -> Result<ActorHandle<GameSaveCommand>, ComCallOutcome> {
+        if let Some(handle) = self.actor.read().as_ref() {
+            return Ok(handle.clone());
+        }
+        self.actor.modify(|current| {
+            if let Some(handle) = current {
+                return (Some(handle.clone()), Ok(handle.clone()));
+            }
+            match spawn_gamesave_actor() {
+                Some(handle) => (Some(handle.clone()), Ok(handle)),
+                None => (None, Err(fault_outcome())),
+            }
+        })
+    }
+
+    pub(crate) fn ask<R, F>(&self, build: F) -> Result<R, ComCallOutcome>
+    where
+        F: FnOnce(ReplySender<R>) -> GameSaveCommand,
+        R: Send + 'static,
+    {
+        let actor = self.ensure_actor()?;
+        actor.ask(build).map_err(|err| {
+            eprintln!("uvr-hle-user: xgamesave actor ask failed: {err}");
+            fault_outcome()
+        })
+    }
+
+    pub(crate) fn tell(&self, command: GameSaveCommand) {
+        match self.ensure_actor() {
+            Ok(actor) => {
+                if let Err(err) = actor.tell(command) {
+                    eprintln!("uvr-hle-user: xgamesave actor tell failed: {err}");
+                }
+            }
+            Err(_) => {
+                eprintln!("uvr-hle-user: xgamesave actor unavailable for tell command");
+            }
+        }
+    }
+
+    pub(crate) fn resolve_provider(&self, provider: u64) -> Result<SaveKey, ComCallOutcome> {
+        match self.ask(|reply| {
+            GameSaveCommand::Provider(GameSaveProviderCommand::ResolveProvider { provider, reply })
+        }) {
+            Ok(Ok(scid)) => Ok(scid),
+            Ok(Err(hr)) => Err(com_outcome(hr, None)),
+            Err(fault) => Err(fault),
+        }
+    }
+
+    pub(crate) fn resolve_container(
+        &self,
+        container: u64,
+    ) -> Result<ContainerLocation, ComCallOutcome> {
+        match self.ask(|reply| {
+            GameSaveCommand::Provider(GameSaveProviderCommand::ResolveContainer {
+                container,
+                reply,
+            })
+        }) {
+            Ok(Ok(loc)) => Ok(loc),
+            Ok(Err(hr)) => Err(com_outcome(hr, None)),
+            Err(fault) => Err(fault),
         }
     }
 
@@ -77,13 +164,6 @@ impl XGameSaveState {
         }
     }
 
-    pub(crate) fn continue_guest_callback(&self, cb_res: GuestCallbackResult) -> ComInvokeOutcome {
-        let Ok(mut tables) = self.tables.lock() else {
-            return ComInvokeOutcome::Completed(fault_outcome());
-        };
-        continue_enumeration(&mut tables, cb_res)
-    }
-
     fn initialize_provider(&self, args: &[u64]) -> ComCallOutcome {
         let (Some(&user), Some(&scid_ptr), Some(&out_provider)) =
             (args.first(), args.get(1), args.get(3))
@@ -100,18 +180,22 @@ impl XGameSaveState {
         let Ok(scid) = (unsafe { read_utf8_cstr(scid_ptr) }) else {
             return com_outcome(HRESULT_E_INVALIDARG, None);
         };
-        let Ok(mut tables) = self.tables.lock() else {
-            return fault_outcome();
+        let provider_handle = match self.ask(|reply| {
+            GameSaveCommand::Provider(GameSaveProviderCommand::OpenProvider { scid, reply })
+        }) {
+            Ok(Ok(id)) => id,
+            Ok(Err(hr)) => return com_outcome(hr, None),
+            Err(fault) => return fault,
         };
-        let provider_handle = match tables.open_provider(scid) {
-            Ok(id) => id,
-            Err(hr) => return com_outcome(hr, None),
-        };
-        drop(tables);
         // SAFETY: Guest `XGameSaveInitializeProvider` passes a writable `XGameSaveProviderHandle *` (`u64`) out pointer; `write_aligned` validates non-null, alignment, and bounds.
         if unsafe { write_aligned::<u64>(out_provider, provider_handle) }.is_err() {
-            if let Ok(mut tables) = self.tables.lock() {
-                tables.close_provider(provider_handle);
+            if let Err(fault) = self.ask(|reply| {
+                GameSaveCommand::Provider(GameSaveProviderCommand::CloseProvider {
+                    provider: provider_handle,
+                    reply,
+                })
+            }) {
+                return fault;
             }
             return com_outcome(HRESULT_E_POINTER, None);
         }
@@ -135,20 +219,24 @@ impl XGameSaveState {
         let Ok(scid) = (unsafe { read_utf8_cstr(scid_ptr) }) else {
             return ComInvokeOutcome::Completed(com_outcome(HRESULT_E_INVALIDARG, None));
         };
-        let Ok(mut tables) = self.tables.lock() else {
-            return ComInvokeOutcome::Completed(fault_outcome());
+        let provider_handle = match self.ask(|reply| {
+            GameSaveCommand::Provider(GameSaveProviderCommand::OpenProvider { scid, reply })
+        }) {
+            Ok(Ok(id)) => id,
+            Ok(Err(hr)) => return ComInvokeOutcome::Completed(com_outcome(hr, None)),
+            Err(fault) => return ComInvokeOutcome::Completed(fault),
         };
-        let provider_handle = match tables.open_provider(scid) {
-            Ok(id) => id,
-            Err(hr) => return ComInvokeOutcome::Completed(com_outcome(hr, None)),
-        };
-        drop(tables);
         let res =
             xasync.enqueue_async_completion(async_ptr, HRESULT_S_OK, provider_handle, Vec::new());
         if res.is_err()
-            && let Ok(mut tables) = self.tables.lock()
+            && let Err(fault) = self.ask(|reply| {
+                GameSaveCommand::Provider(GameSaveProviderCommand::CloseProvider {
+                    provider: provider_handle,
+                    reply,
+                })
+            })
         {
-            tables.close_provider(provider_handle);
+            return ComInvokeOutcome::Completed(fault);
         }
         completion_to_outcome(res)
     }
@@ -156,9 +244,14 @@ impl XGameSaveState {
     fn close_provider(&self, args: &[u64]) -> ComCallOutcome {
         if let Some(&provider) = args.first()
             && provider != 0
-            && let Ok(mut tables) = self.tables.lock()
+            && let Err(fault) = self.ask(|reply| {
+                GameSaveCommand::Provider(GameSaveProviderCommand::CloseProvider {
+                    provider,
+                    reply,
+                })
+            })
         {
-            tables.close_provider(provider);
+            return fault;
         }
         com_outcome(HRESULT_S_OK, None)
     }
@@ -170,14 +263,14 @@ impl XGameSaveState {
         if out_quota == 0 {
             return com_outcome(HRESULT_E_POINTER, None);
         }
-        let Ok(tables) = self.tables.lock() else {
-            return fault_outcome();
+        let scid = match self.resolve_provider(provider) {
+            Ok(scid) => scid,
+            Err(outcome) => return outcome,
         };
-        let quota = match tables.remaining_quota(provider) {
+        let quota = match remaining_quota_in_store(self.store.as_ref(), &scid) {
             Ok(val) => val,
             Err(hr) => return com_outcome(hr, None),
         };
-        drop(tables);
         // SAFETY: Guest `XGameSaveGetRemainingQuota` passes a writable `int64_t *` out pointer; `write_aligned` validates non-null, alignment, and bounds.
         if unsafe { write_aligned::<i64>(out_quota, quota) }.is_err() {
             return com_outcome(HRESULT_E_POINTER, None);
@@ -196,14 +289,14 @@ impl XGameSaveState {
         if async_ptr == 0 {
             return ComInvokeOutcome::Completed(com_outcome(HRESULT_E_INVALIDARG, None));
         }
-        let Ok(tables) = self.tables.lock() else {
-            return ComInvokeOutcome::Completed(fault_outcome());
+        let scid = match self.resolve_provider(provider) {
+            Ok(scid) => scid,
+            Err(outcome) => return ComInvokeOutcome::Completed(outcome),
         };
-        let quota = match tables.remaining_quota(provider) {
+        let quota = match remaining_quota_in_store(self.store.as_ref(), &scid) {
             Ok(val) => val,
             Err(hr) => return ComInvokeOutcome::Completed(com_outcome(hr, None)),
         };
-        drop(tables);
         completion_to_outcome(xasync.enqueue_async_completion(
             async_ptr,
             HRESULT_S_OK,
@@ -220,10 +313,15 @@ impl XGameSaveState {
         let Ok(name) = (unsafe { read_utf8_cstr(name_ptr) }) else {
             return com_outcome(HRESULT_E_INVALIDARG, None);
         };
-        let Ok(mut tables) = self.tables.lock() else {
-            return fault_outcome();
+        let name_key = match parse_container_key(name) {
+            Ok(key) => key,
+            Err(hr) => return com_outcome(hr, None),
         };
-        match tables.delete_container(provider, &name) {
+        let scid = match self.resolve_provider(provider) {
+            Ok(scid) => scid,
+            Err(outcome) => return outcome,
+        };
+        match delete_container_in_store(self.store.as_ref(), &scid, &name_key) {
             Ok(()) => com_outcome(HRESULT_S_OK, None),
             Err(hr) => com_outcome(hr, None),
         }
@@ -246,102 +344,23 @@ impl XGameSaveState {
         let Ok(name) = (unsafe { read_utf8_cstr(name_ptr) }) else {
             return ComInvokeOutcome::Completed(com_outcome(HRESULT_E_INVALIDARG, None));
         };
-        let Ok(mut tables) = self.tables.lock() else {
-            return ComInvokeOutcome::Completed(fault_outcome());
+        let name_key = match parse_container_key(name) {
+            Ok(key) => key,
+            Err(hr) => return ComInvokeOutcome::Completed(com_outcome(hr, None)),
         };
-        if let Err(err_hr) = tables.delete_container(provider, &name) {
+        let scid = match self.resolve_provider(provider) {
+            Ok(scid) => scid,
+            Err(outcome) => return ComInvokeOutcome::Completed(outcome),
+        };
+        if let Err(err_hr) = delete_container_in_store(self.store.as_ref(), &scid, &name_key) {
             return ComInvokeOutcome::Completed(com_outcome(err_hr, None));
         }
-        drop(tables);
         completion_to_outcome(xasync.enqueue_async_completion(
             async_ptr,
             HRESULT_S_OK,
             0,
             Vec::new(),
         ))
-    }
-
-    fn enumerate_container_info_by_name(&self, args: &[u64]) -> ComInvokeOutcome {
-        let (Some(&provider), Some(&prefix_ptr), Some(&context), Some(&callback)) =
-            (args.first(), args.get(1), args.get(2), args.get(3))
-        else {
-            return ComInvokeOutcome::Completed(com_outcome(HRESULT_E_INVALIDARG, None));
-        };
-        // SAFETY: Guest `XGameSaveEnumerateContainerInfoByName` passes an optional NUL-terminated UTF-8 prefix C string.
-        let Ok(prefix) = (unsafe { read_optional_utf8_cstr(prefix_ptr) }) else {
-            return ComInvokeOutcome::Completed(com_outcome(HRESULT_E_INVALIDARG, None));
-        };
-        self.enumerate_container_with_prefix(
-            provider,
-            prefix.as_deref().unwrap_or(""),
-            context,
-            callback,
-        )
-    }
-
-    fn get_container_info(&self, args: &[u64]) -> ComInvokeOutcome {
-        let (Some(&provider), Some(&name_ptr), Some(&context), Some(&callback)) =
-            (args.first(), args.get(1), args.get(2), args.get(3))
-        else {
-            return ComInvokeOutcome::Completed(com_outcome(HRESULT_E_INVALIDARG, None));
-        };
-        if callback == 0 {
-            return ComInvokeOutcome::Completed(com_outcome(HRESULT_E_INVALIDARG, None));
-        }
-        // SAFETY: Guest `XGameSaveGetContainerInfo` passes a NUL-terminated UTF-8 container name C string.
-        let Ok(name) = (unsafe { read_utf8_cstr(name_ptr) }) else {
-            return ComInvokeOutcome::Completed(com_outcome(HRESULT_E_INVALIDARG, None));
-        };
-        let Ok(mut tables) = self.tables.lock() else {
-            return ComInvokeOutcome::Completed(fault_outcome());
-        };
-        let info = match tables.container_info(provider, &name) {
-            Ok(Some(item)) => item,
-            Ok(None) => return ComInvokeOutcome::Completed(com_outcome(HRESULT_S_OK, None)),
-            Err(hr) => return ComInvokeOutcome::Completed(com_outcome(hr, None)),
-        };
-        begin_enumeration(
-            &mut tables,
-            provider,
-            PendingItems::Containers(VecDeque::from([info])),
-            callback,
-            context,
-        )
-    }
-
-    fn enumerate_container_info(&self, args: &[u64]) -> ComInvokeOutcome {
-        let (Some(&provider), Some(&context), Some(&callback)) =
-            (args.first(), args.get(1), args.get(2))
-        else {
-            return ComInvokeOutcome::Completed(com_outcome(HRESULT_E_INVALIDARG, None));
-        };
-        self.enumerate_container_with_prefix(provider, "", context, callback)
-    }
-
-    fn enumerate_container_with_prefix(
-        &self,
-        provider: u64,
-        prefix: &str,
-        context: u64,
-        callback: u64,
-    ) -> ComInvokeOutcome {
-        if callback == 0 {
-            return ComInvokeOutcome::Completed(com_outcome(HRESULT_E_INVALIDARG, None));
-        }
-        let Ok(mut tables) = self.tables.lock() else {
-            return ComInvokeOutcome::Completed(fault_outcome());
-        };
-        let infos = match tables.list_container_infos_by_prefix(provider, prefix) {
-            Ok(list) => list,
-            Err(hr) => return ComInvokeOutcome::Completed(com_outcome(hr, None)),
-        };
-        begin_enumeration(
-            &mut tables,
-            provider,
-            PendingItems::Containers(infos),
-            callback,
-            context,
-        )
     }
 
     fn create_container(&self, args: &[u64]) -> ComCallOutcome {
@@ -357,18 +376,26 @@ impl XGameSaveState {
         let Ok(name) = (unsafe { read_utf8_cstr(name_ptr) }) else {
             return com_outcome(HRESULT_E_INVALIDARG, None);
         };
-        let Ok(mut tables) = self.tables.lock() else {
-            return fault_outcome();
+        let container_handle = match self.ask(|reply| {
+            GameSaveCommand::Provider(GameSaveProviderCommand::CreateContainer {
+                provider,
+                name,
+                reply,
+            })
+        }) {
+            Ok(Ok(id)) => id,
+            Ok(Err(hr)) => return com_outcome(hr, None),
+            Err(fault) => return fault,
         };
-        let container_handle = match tables.create_container(provider, name) {
-            Ok(id) => id,
-            Err(hr) => return com_outcome(hr, None),
-        };
-        drop(tables);
         // SAFETY: Guest `XGameSaveCreateContainer` passes a writable `XGameSaveContainerHandle *` (`u64`) out pointer; `write_aligned` validates non-null, alignment, and bounds.
         if unsafe { write_aligned::<u64>(out_container, container_handle) }.is_err() {
-            if let Ok(mut tables) = self.tables.lock() {
-                tables.close_container(container_handle);
+            if let Err(fault) = self.ask(|reply| {
+                GameSaveCommand::Provider(GameSaveProviderCommand::CloseContainer {
+                    container: container_handle,
+                    reply,
+                })
+            }) {
+                return fault;
             }
             return com_outcome(HRESULT_E_POINTER, None);
         }
@@ -378,92 +405,15 @@ impl XGameSaveState {
     fn close_container(&self, args: &[u64]) -> ComCallOutcome {
         if let Some(&container) = args.first()
             && container != 0
-            && let Ok(mut tables) = self.tables.lock()
+            && let Err(fault) = self.ask(|reply| {
+                GameSaveCommand::Provider(GameSaveProviderCommand::CloseContainer {
+                    container,
+                    reply,
+                })
+            })
         {
-            tables.close_container(container);
+            return fault;
         }
         com_outcome(HRESULT_S_OK, None)
     }
-
-    fn enumerate_blob_info(&self, args: &[u64]) -> ComInvokeOutcome {
-        let (Some(&container), Some(&context), Some(&callback)) =
-            (args.first(), args.get(1), args.get(2))
-        else {
-            return ComInvokeOutcome::Completed(com_outcome(HRESULT_E_INVALIDARG, None));
-        };
-        self.enumerate_blob_with_prefix(container, "", context, callback)
-    }
-
-    fn enumerate_blob_info_by_name(&self, args: &[u64]) -> ComInvokeOutcome {
-        let (Some(&container), Some(&prefix_ptr), Some(&context), Some(&callback)) =
-            (args.first(), args.get(1), args.get(2), args.get(3))
-        else {
-            return ComInvokeOutcome::Completed(com_outcome(HRESULT_E_INVALIDARG, None));
-        };
-        // SAFETY: Guest `XGameSaveEnumerateBlobInfoByName` passes an optional NUL-terminated UTF-8 prefix C string.
-        let Ok(prefix) = (unsafe { read_optional_utf8_cstr(prefix_ptr) }) else {
-            return ComInvokeOutcome::Completed(com_outcome(HRESULT_E_INVALIDARG, None));
-        };
-        self.enumerate_blob_with_prefix(
-            container,
-            prefix.as_deref().unwrap_or(""),
-            context,
-            callback,
-        )
-    }
-
-    fn enumerate_blob_with_prefix(
-        &self,
-        container: u64,
-        prefix: &str,
-        context: u64,
-        callback: u64,
-    ) -> ComInvokeOutcome {
-        if callback == 0 {
-            return ComInvokeOutcome::Completed(com_outcome(HRESULT_E_INVALIDARG, None));
-        }
-        let Ok(mut tables) = self.tables.lock() else {
-            return ComInvokeOutcome::Completed(fault_outcome());
-        };
-        let (provider, infos) = match tables.list_blob_infos_by_prefix(container, prefix) {
-            Ok(pair) => pair,
-            Err(hr) => return ComInvokeOutcome::Completed(com_outcome(hr, None)),
-        };
-        begin_enumeration(
-            &mut tables,
-            provider,
-            PendingItems::Blobs(infos),
-            callback,
-            context,
-        )
-    }
-}
-
-fn query_xgamesave_interface(handle: u64, args: &[u64]) -> ComCallOutcome {
-    let (Some(&riid_ptr), Some(&ppv_ptr)) = (args.first(), args.get(1)) else {
-        return com_outcome(HRESULT_E_INVALIDARG, None);
-    };
-    if ppv_ptr == 0 {
-        return com_outcome(HRESULT_E_POINTER, None);
-    }
-    // SAFETY: Caller passes a valid `REFIID` pointer for `QueryInterface`.
-    let Ok(riid) = (unsafe { read_bytes::<16>(riid_ptr) }) else {
-        return com_outcome(HRESULT_E_INVALIDARG, None);
-    };
-    if riid == IID_XGAMESAVE || riid == API_XGAMESAVE || riid == IID_IUNKNOWN_BYTES {
-        return com_outcome(
-            HRESULT_S_OK,
-            Some(CreatedComObject {
-                iface_id: ComInterfaceId::XGameSaveApi.as_u32(),
-                handle,
-                out_arg_index: 1,
-                flags: 0,
-            }),
-        );
-    }
-    // SAFETY: Caller passes a writable `void **` out slot; clear to NULL on `E_NOINTERFACE`.
-    if unsafe { write_aligned::<u64>(ppv_ptr, 0) }.is_err() {
-        return com_outcome(HRESULT_E_POINTER, None);
-    }
-    com_outcome(HRESULT_E_NOINTERFACE, None)
 }

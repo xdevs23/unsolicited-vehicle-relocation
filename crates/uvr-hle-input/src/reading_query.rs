@@ -4,7 +4,7 @@ use uvr_bridge_abi::ComInterfaceId;
 use uvr_guest_mem::{arg_u32_at, read_com_proxy_handle, validate_ptr_alignment};
 use uvr_runtime_core::{ApiStatus, ComCallOutcome, CreatedComObject};
 
-use crate::abi::{GAME_INPUT_KIND_GAMEPAD, GAME_INPUT_KIND_KEYBOARD};
+use crate::actor::{GameInputCommand, GameInputQueryCommand};
 use crate::com::{GameInputModule, com_error, com_hresult, report_error};
 use crate::error::{GAMEINPUT_E_READING_NOT_FOUND, HRESULT_E_INVALIDARG, HRESULT_S_OK, InputError};
 use crate::reading::ReadingSnapshot;
@@ -40,6 +40,13 @@ fn zero_and_not_found(out_reading_ptr: u64) -> ComCallOutcome {
         return com_error(err);
     }
     com_hresult(GAMEINPUT_E_READING_NOT_FOUND)
+}
+
+fn zero_and_error(out_reading_ptr: u64, err: InputError) -> ComCallOutcome {
+    if let Err(write_err) = GameInputModule::zero_ptr_slot(out_reading_ptr) {
+        report_error(&write_err);
+    }
+    com_error(err)
 }
 
 fn decode_optional_device(
@@ -83,12 +90,7 @@ impl GameInputModule {
         };
         match self.inner.insert_reading(&snap) {
             Ok(reading_handle) => created_reading_outcome(reading_handle, out_arg_index),
-            Err(err) => {
-                if let Err(write_err) = Self::zero_ptr_slot(out_reading_ptr) {
-                    report_error(&write_err);
-                }
-                com_error(err)
-            }
+            Err(err) => zero_and_error(out_reading_ptr, err),
         }
     }
 
@@ -103,42 +105,19 @@ impl GameInputModule {
         }
         let device_filter = match decode_optional_device(self, device_ptr) {
             Ok(filter) => filter,
-            Err(err) => {
-                if let Err(write_err) = Self::zero_ptr_slot(out_reading_ptr) {
-                    report_error(&write_err);
-                }
-                return com_error(err);
-            }
+            Err(err) => return zero_and_error(out_reading_ptr, err),
         };
-        let mut tables = match self.inner.lock_tables() {
-            Ok(guard) => guard,
-            Err(err) => return com_error(err),
-        };
-        if !tables.instances.contains(&handle) {
-            drop(tables);
-            if let Err(write_err) = Self::zero_ptr_slot(out_reading_ptr) {
-                report_error(&write_err);
-            }
-            return com_error(InputError::InvalidHandle);
+        match self.inner.ask(|reply| {
+            GameInputCommand::Query(GameInputQueryCommand::Current {
+                instance_handle: handle,
+                input_kind,
+                device_filter,
+                reply,
+            })
+        }) {
+            Ok(Ok(snapshot)) => self.issue_reading_outcome(snapshot, out_reading_ptr, 2),
+            Ok(Err(err)) | Err(err) => zero_and_error(out_reading_ptr, err),
         }
-        let supported = GAME_INPUT_KIND_GAMEPAD | GAME_INPUT_KIND_KEYBOARD;
-        if (input_kind & supported) == 0 {
-            drop(tables);
-            return zero_and_not_found(out_reading_ptr);
-        }
-        if let Err(err) = self
-            .inner
-            .refresh_history(&mut tables, input_kind, device_filter)
-        {
-            drop(tables);
-            if let Err(write_err) = Self::zero_ptr_slot(out_reading_ptr) {
-                report_error(&write_err);
-            }
-            return com_error(err);
-        }
-        let snapshot = tables.history.latest(input_kind, device_filter);
-        drop(tables);
-        self.issue_reading_outcome(snapshot, out_reading_ptr, 2)
     }
 
     pub(crate) fn get_relative_reading(
@@ -155,62 +134,27 @@ impl GameInputModule {
         if let Err(err) = validate_ptr_alignment::<u64>(out_reading_ptr) {
             return com_error(err.into());
         }
-        let mut tables = match self.inner.lock_tables() {
-            Ok(guard) => guard,
-            Err(err) => return com_error(err),
-        };
-        if !tables.instances.contains(&handle) {
-            drop(tables);
-            if let Err(write_err) = Self::zero_ptr_slot(out_reading_ptr) {
-                report_error(&write_err);
-            }
-            return com_error(InputError::InvalidHandle);
-        }
         let Ok(ref_handle) = decode_required_proxy(ref_ptr, ComInterfaceId::GameInputReading)
         else {
-            drop(tables);
             return zero_and_invalid_arg(out_reading_ptr);
-        };
-        let Some(reference) = tables.readings.get(&ref_handle).copied() else {
-            drop(tables);
-            if let Err(write_err) = Self::zero_ptr_slot(out_reading_ptr) {
-                report_error(&write_err);
-            }
-            return com_error(InputError::InvalidHandle);
         };
         let device_filter = match decode_optional_device(self, device_ptr) {
             Ok(filter) => filter,
-            Err(err) => {
-                drop(tables);
-                if let Err(write_err) = Self::zero_ptr_slot(out_reading_ptr) {
-                    report_error(&write_err);
-                }
-                return com_error(err);
-            }
+            Err(err) => return zero_and_error(out_reading_ptr, err),
         };
-        if step == ReadingStep::Next
-            && let Err(err) = self
-                .inner
-                .refresh_history(&mut tables, input_kind, device_filter)
-        {
-            drop(tables);
-            if let Err(write_err) = Self::zero_ptr_slot(out_reading_ptr) {
-                report_error(&write_err);
-            }
-            return com_error(err);
+        match self.inner.ask(|reply| {
+            GameInputCommand::Query(GameInputQueryCommand::Relative {
+                instance_handle: handle,
+                reference_handle: ref_handle,
+                input_kind,
+                device_filter,
+                step,
+                reply,
+            })
+        }) {
+            Ok(Ok(snapshot)) => self.issue_reading_outcome(snapshot, out_reading_ptr, 3),
+            Ok(Err(err)) | Err(err) => zero_and_error(out_reading_ptr, err),
         }
-        let snapshot = match step {
-            ReadingStep::Next => tables
-                .history
-                .next_after(&reference, input_kind, device_filter),
-            ReadingStep::Previous => {
-                tables
-                    .history
-                    .previous_before(&reference, input_kind, device_filter)
-            }
-        };
-        drop(tables);
-        self.issue_reading_outcome(snapshot, out_reading_ptr, 3)
     }
 
     pub(crate) fn get_temporal_reading(&self, handle: u64, args: &[u64]) -> ComCallOutcome {
@@ -222,42 +166,23 @@ impl GameInputModule {
         if let Err(err) = validate_ptr_alignment::<u64>(out_reading_ptr) {
             return com_error(err.into());
         }
-        let mut tables = match self.inner.lock_tables() {
-            Ok(guard) => guard,
-            Err(err) => return com_error(err),
-        };
-        if !tables.instances.contains(&handle) {
-            drop(tables);
-            if let Err(write_err) = Self::zero_ptr_slot(out_reading_ptr) {
-                report_error(&write_err);
-            }
-            return com_error(InputError::InvalidHandle);
-        }
         let Ok(dev_handle) = decode_required_proxy(device_ptr, ComInterfaceId::GameInputDevice)
         else {
-            drop(tables);
             return zero_and_invalid_arg(out_reading_ptr);
         };
         if !self.inner.is_known_device_handle(dev_handle) {
-            drop(tables);
-            if let Err(write_err) = Self::zero_ptr_slot(out_reading_ptr) {
-                report_error(&write_err);
-            }
-            return com_error(InputError::InvalidHandle);
+            return zero_and_error(out_reading_ptr, InputError::InvalidHandle);
         }
-        let supported = GAME_INPUT_KIND_GAMEPAD | GAME_INPUT_KIND_KEYBOARD;
-        if let Err(err) = self
-            .inner
-            .refresh_history(&mut tables, supported, Some(dev_handle))
-        {
-            drop(tables);
-            if let Err(write_err) = Self::zero_ptr_slot(out_reading_ptr) {
-                report_error(&write_err);
-            }
-            return com_error(err);
+        match self.inner.ask(|reply| {
+            GameInputCommand::Query(GameInputQueryCommand::Temporal {
+                instance_handle: handle,
+                timestamp_us,
+                device_handle: dev_handle,
+                reply,
+            })
+        }) {
+            Ok(Ok(snapshot)) => self.issue_reading_outcome(snapshot, out_reading_ptr, 2),
+            Ok(Err(err)) | Err(err) => zero_and_error(out_reading_ptr, err),
         }
-        let snapshot = tables.history.at_timestamp(timestamp_us, dev_handle);
-        drop(tables);
-        self.issue_reading_outcome(snapshot, out_reading_ptr, 2)
     }
 }

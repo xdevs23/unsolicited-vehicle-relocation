@@ -4,8 +4,8 @@ use std::collections::{HashMap, HashSet};
 use std::mem::{offset_of, size_of};
 use std::path::PathBuf;
 use std::sync::atomic::AtomicU64;
-use std::sync::{Mutex, OnceLock};
 
+use uvr_actor::{ConsistentCell, OnceInit};
 use uvr_bridge_abi::ComInterfaceId;
 use uvr_guest_mem::{write_aligned, write_unaligned};
 use uvr_runtime_core::{ComCallOutcome, ComInvokeOutcome};
@@ -15,9 +15,9 @@ use crate::error::{
     HRESULT_E_INVALIDARG, HRESULT_E_NOTIMPL, HRESULT_E_POINTER, HRESULT_S_OK,
 };
 use crate::title_config::{TitleConfig, package_bytes};
-use crate::xasync_queue::{XAsyncTaskQueueState, completion_to_outcome, fault_outcome};
+use crate::xasync_queue::{XAsyncTaskQueueState, completion_to_outcome};
 use crate::xgameruntime::com_outcome;
-use crate::xgamesave_io::read_utf8_cstr;
+use crate::xgamesave_wire::read_utf8_cstr;
 use crate::xgr_wire::{
     complete_async_hr, next_nonzero_id, query_single_interface, take_async_u64, write_cstr_buffer,
     write_registration_token,
@@ -55,6 +55,7 @@ const _: () = {
     assert!(offset_of!(InstallationProgress, pad) == 26);
 };
 
+#[derive(Clone)]
 struct PackageTables {
     monitors: HashSet<u64>,
     mounts: HashMap<u64, String>,
@@ -64,10 +65,10 @@ pub(crate) struct XPackageState {
     package_id: String,
     package_root: Option<PathBuf>,
     wineprefix: Option<PathBuf>,
-    cached_bytes: OnceLock<u64>,
+    cached_bytes: OnceInit<u64>,
     next_handle: AtomicU64,
     next_token: AtomicU64,
-    tables: Mutex<PackageTables>,
+    tables: ConsistentCell<PackageTables>,
 }
 
 impl XPackageState {
@@ -76,10 +77,10 @@ impl XPackageState {
             package_id: config.package_identifier(),
             package_root: config.package_root.clone(),
             wineprefix,
-            cached_bytes: OnceLock::new(),
+            cached_bytes: OnceInit::new(),
             next_handle: AtomicU64::new(1),
             next_token: AtomicU64::new(1),
-            tables: Mutex::new(PackageTables {
+            tables: ConsistentCell::new(PackageTables {
                 monitors: HashSet::new(),
                 mounts: HashMap::new(),
             }),
@@ -136,26 +137,45 @@ impl XPackageState {
         Ok(pkg_id.eq_ignore_ascii_case(&self.package_id))
     }
 
+    fn update_tables<R>(&self, update: impl FnOnce(&mut PackageTables) -> R) -> R {
+        self.tables.modify(|current| {
+            let mut next = current.clone();
+            let output = update(&mut next);
+            (next, output)
+        })
+    }
+
     fn alloc_monitor_handle(&self) -> Result<u64, ComCallOutcome> {
-        let Ok(mut tables) = self.tables.lock() else {
-            return Err(fault_outcome());
-        };
         let handle = next_nonzero_id(&self.next_handle);
-        if !tables.monitors.insert(handle) {
+        let inserted = self.update_tables(|tables| tables.monitors.insert(handle));
+        if !inserted {
             return Err(com_outcome(HRESULT_E_INVALIDARG, None));
         }
         Ok(handle)
     }
 
     fn alloc_mount_handle(&self, guest_path: String) -> Result<u64, ComCallOutcome> {
-        let Ok(mut tables) = self.tables.lock() else {
-            return Err(fault_outcome());
-        };
         let handle = next_nonzero_id(&self.next_handle);
-        if tables.mounts.insert(handle, guest_path).is_some() {
+        let replaced =
+            self.update_tables(|tables| tables.mounts.insert(handle, guest_path).is_some());
+        if replaced {
             return Err(com_outcome(HRESULT_E_INVALIDARG, None));
         }
         Ok(handle)
+    }
+
+    fn remove_monitor(&self, monitor: u64) {
+        if !self.tables.read().monitors.contains(&monitor) {
+            return;
+        }
+        self.update_tables(|tables| tables.monitors.retain(|&id| id != monitor));
+    }
+
+    fn remove_mount(&self, mount: u64) {
+        if !self.tables.read().mounts.contains_key(&mount) {
+            return;
+        }
+        self.update_tables(|tables| tables.mounts.retain(|&id, _| id != mount));
     }
 
     fn get_current_process_package_identifier(&self, args: &[u64]) -> ComCallOutcome {
@@ -189,9 +209,7 @@ impl XPackageState {
         };
         // SAFETY: Guest `XPackageCreateInstallationMonitor` passes a writable `XPackageInstallationMonitorHandle *` (`u64`) out pointer; `write_aligned` validates non-null, alignment, and bounds.
         if unsafe { write_aligned::<u64>(out_monitor_ptr, monitor) }.is_err() {
-            if let Ok(mut tables) = self.tables.lock() {
-                tables.monitors.retain(|&id| id != monitor);
-            }
+            self.remove_monitor(monitor);
             return com_outcome(HRESULT_E_POINTER, None);
         }
         com_outcome(HRESULT_S_OK, None)
@@ -200,9 +218,8 @@ impl XPackageState {
     fn close_installation_monitor(&self, args: &[u64]) -> ComCallOutcome {
         if let Some(&monitor) = args.first()
             && monitor != 0
-            && let Ok(mut tables) = self.tables.lock()
         {
-            tables.monitors.retain(|&id| id != monitor);
+            self.remove_monitor(monitor);
         }
         com_outcome(HRESULT_S_OK, None)
     }
@@ -214,13 +231,9 @@ impl XPackageState {
         if out_progress_ptr == 0 {
             return com_outcome(HRESULT_E_POINTER, None);
         }
-        let Ok(tables) = self.tables.lock() else {
-            return fault_outcome();
-        };
-        if !tables.monitors.contains(&monitor) {
+        if !self.tables.read().monitors.contains(&monitor) {
             return com_outcome(HRESULT_E_INVALIDARG, None);
         }
-        drop(tables);
         let bytes = self.total_package_bytes();
         let progress = InstallationProgress {
             total_bytes: bytes,
@@ -241,13 +254,9 @@ impl XPackageState {
         let (Some(&monitor), Some(&out_token_ptr)) = (args.first(), args.get(3)) else {
             return com_outcome(HRESULT_E_INVALIDARG, None);
         };
-        let Ok(tables) = self.tables.lock() else {
-            return fault_outcome();
-        };
-        if !tables.monitors.contains(&monitor) {
+        if !self.tables.read().monitors.contains(&monitor) {
             return com_outcome(HRESULT_E_INVALIDARG, None);
         }
-        drop(tables);
         write_registration_token(&self.next_token, out_token_ptr)
     }
 
@@ -308,10 +317,8 @@ impl XPackageState {
             Err(outcome) => return ComInvokeOutcome::Completed(outcome),
         };
         let res = xasync.enqueue_async_completion(async_ptr, HRESULT_S_OK, monitor, Vec::new());
-        if res.is_err()
-            && let Ok(mut tables) = self.tables.lock()
-        {
-            tables.monitors.retain(|&id| id != monitor);
+        if res.is_err() {
+            self.remove_monitor(monitor);
         }
         completion_to_outcome(res)
     }
@@ -322,15 +329,11 @@ impl XPackageState {
         else {
             return com_outcome(HRESULT_E_INVALIDARG, None);
         };
-        let guest_path = {
-            let Ok(tables) = self.tables.lock() else {
-                return fault_outcome();
-            };
-            let Some(path) = tables.mounts.get(&mount) else {
-                return com_outcome(HRESULT_E_INVALIDARG, None);
-            };
-            path.clone()
+        let tables = self.tables.read();
+        let Some(guest_path) = tables.mounts.get(&mount).cloned() else {
+            return com_outcome(HRESULT_E_INVALIDARG, None);
         };
+        drop(tables);
         write_cstr_buffer(
             &guest_path,
             buf_size,
@@ -343,9 +346,8 @@ impl XPackageState {
     fn close_mount_handle(&self, args: &[u64]) -> ComCallOutcome {
         if let Some(&mount) = args.first()
             && mount != 0
-            && let Ok(mut tables) = self.tables.lock()
         {
-            tables.mounts.retain(|&id, _| id != mount);
+            self.remove_mount(mount);
         }
         com_outcome(HRESULT_S_OK, None)
     }
@@ -379,10 +381,8 @@ impl XPackageState {
             Err(outcome) => return ComInvokeOutcome::Completed(outcome),
         };
         let res = xasync.enqueue_async_completion(async_ptr, HRESULT_S_OK, mount, Vec::new());
-        if res.is_err()
-            && let Ok(mut tables) = self.tables.lock()
-        {
-            tables.mounts.retain(|&id, _| id != mount);
+        if res.is_err() {
+            self.remove_mount(mount);
         }
         completion_to_outcome(res)
     }

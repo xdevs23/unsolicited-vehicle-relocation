@@ -2,10 +2,45 @@
 
 use std::collections::btree_map::Entry;
 
-use crate::abi::{XAllocAttributes, align_up};
-use crate::arena::{HeapAllocation, XMemArena, release_reservation_or_log};
+use crate::arena::{HeapAllocation, PageState, PlaceholderRegion, VirtualRegion, XMemArena};
 use crate::error::XmemError;
-use crate::sys::{allocate_heap_va, host_page_size, release_va};
+use crate::sys::VaReservation;
+
+pub(crate) enum TakenRelease {
+    Heap(HeapAllocation),
+    Placeholder(PlaceholderRegion),
+    Region(VirtualRegion),
+}
+
+impl TakenRelease {
+    pub(crate) const fn reservation(&self) -> VaReservation {
+        match self {
+            Self::Heap(alloc) => alloc.reservation,
+            Self::Placeholder(ph) => VaReservation {
+                raw_base: ph.base,
+                raw_size: ph.size,
+                aligned_base: ph.base,
+                usable_size: ph.size,
+                backing: ph.backing,
+            },
+            Self::Region(region) => region.reservation,
+        }
+    }
+
+    pub(crate) fn mapped_pfns(&self) -> Vec<u64> {
+        let Self::Region(region) = self else {
+            return Vec::new();
+        };
+        region
+            .pages
+            .iter()
+            .filter_map(|page| match page {
+                PageState::MappedPhysical { pfn, .. } => Some(*pfn),
+                PageState::Reserved | PageState::Committed { .. } => None,
+            })
+            .collect()
+    }
+}
 
 impl XMemArena {
     pub(crate) fn heap_base_containing(&self, address: u64) -> Option<u64> {
@@ -14,40 +49,14 @@ impl XMemArena {
         (address >= base && address < end).then_some(base)
     }
 
-    pub fn alloc_heap(&mut self, size: u64, attributes: u64) -> Result<u64, XmemError> {
-        if size == 0 {
-            return Err(XmemError::InvalidArgument);
-        }
-        let page_size = host_page_size()?;
-        let attrs = XAllocAttributes::decode(attributes);
-        let align = attrs.alignment.max(page_size);
-        let alloc_size = align_up(size, page_size).ok_or(XmemError::OutOfMemory)?;
-        let reservation = allocate_heap_va(
-            self.carrier_host.as_deref(),
-            alloc_size,
-            align,
-            attrs.zero_init,
-        )?;
+    pub(crate) fn record_heap(&mut self, reservation: VaReservation) -> Result<u64, XmemError> {
         let base = reservation.aligned_base;
-        let Some(end) = base.checked_add(reservation.usable_size) else {
-            release_reservation_or_log(
-                self.carrier_host.as_deref(),
-                reservation,
-                "overflow heap cleanup",
-            );
-            return Err(XmemError::OutOfMemory);
-        };
+        let alloc_size = reservation.usable_size;
+        let end = base.checked_add(alloc_size).ok_or(XmemError::OutOfMemory)?;
         if self.range_overlaps_any(base, end) {
-            release_reservation_or_log(
-                self.carrier_host.as_deref(),
-                reservation,
-                "duplicate heap cleanup",
-            );
             return Err(XmemError::DuplicateAddress { address: base });
         }
-        let carrier = self.carrier_host.clone();
         let Entry::Vacant(slot) = self.heap_allocs.entry(base) else {
-            release_reservation_or_log(carrier.as_deref(), reservation, "duplicate heap cleanup");
             return Err(XmemError::DuplicateAddress { address: base });
         };
         let inserted_base = slot
@@ -62,36 +71,39 @@ impl XMemArena {
         Ok(inserted_base)
     }
 
-    pub fn free_heap(&mut self, address: u64) -> Result<bool, XmemError> {
-        let Some(reservation) = self
-            .heap_allocs
-            .get(&address)
-            .map(|alloc| alloc.reservation)
-        else {
-            return Ok(false);
-        };
-        release_va(
-            self.carrier_host.as_deref(),
-            reservation.raw_base,
-            reservation.raw_size,
-            reservation.backing,
-        )?;
-        if self.heap_allocs.remove(&address).is_none() {
-            return Ok(false);
-        }
-        let size = reservation.usable_size;
+    pub(crate) fn take_heap(&mut self, address: u64) -> Option<HeapAllocation> {
+        let alloc = self.heap_allocs.remove(&address)?;
+        let size = alloc.reservation.usable_size;
         self.reserved_virtual_bytes = self.reserved_virtual_bytes.saturating_sub(size);
         self.committed_virtual_bytes = self.committed_virtual_bytes.saturating_sub(size);
-        Ok(true)
+        Some(alloc)
     }
 
-    pub fn free_heap_or_region(&mut self, address: u64) -> Result<(), XmemError> {
-        if self.free_heap(address)? {
-            return Ok(());
+    pub(crate) fn restore_heap(&mut self, alloc: HeapAllocation) {
+        let base = alloc.reservation.aligned_base;
+        let size = alloc.reservation.usable_size;
+        self.reserved_virtual_bytes = self.reserved_virtual_bytes.saturating_add(size);
+        self.committed_virtual_bytes = self.committed_virtual_bytes.saturating_add(size);
+        if self.heap_allocs.insert(base, alloc).is_some() {
+            eprintln!("uvr-hle-xmem: heap rollback overwrote entry at 0x{base:016x}");
         }
-        if self.release_placeholder(address)? {
-            return Ok(());
+    }
+
+    pub(crate) fn take_heap_or_region(&mut self, address: u64) -> Result<TakenRelease, XmemError> {
+        if let Some(alloc) = self.take_heap(address) {
+            return Ok(TakenRelease::Heap(alloc));
         }
-        self.release_region(address, 0)
+        if let Some(placeholder) = self.take_placeholder(address) {
+            return Ok(TakenRelease::Placeholder(placeholder));
+        }
+        self.take_region(address, 0).map(TakenRelease::Region)
+    }
+
+    pub(crate) fn restore_taken_release(&mut self, taken: TakenRelease) {
+        match taken {
+            TakenRelease::Heap(alloc) => self.restore_heap(alloc),
+            TakenRelease::Placeholder(placeholder) => self.restore_placeholder(placeholder),
+            TakenRelease::Region(region) => self.restore_region(region),
+        }
     }
 }

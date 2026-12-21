@@ -277,65 +277,78 @@ pub(crate) fn protect_non_reserved_range(
 
 #[cfg(test)]
 mod tests {
-    use uvr_runtime_core::{MemoryProtect, PhysicalPageStore};
+    use std::os::fd::AsFd;
+
+    use uvr_runtime_core::MemoryProtect;
 
     use super::*;
-    use crate::XMemAddressSpace;
     use crate::abi::{PAGE_NOACCESS, PAGE_READWRITE, PageGranule};
-    use crate::arena::VirtualAllocParams;
-    use crate::sys::{PROT_READ, PROT_WRITE, host_page_size};
+    use crate::arena::{VirtualAllocParams, XMemArena};
+    use crate::phys_io::pwrite_all;
+    use crate::slab::PageIoTarget;
+    use crate::sys::{PROT_READ, PROT_WRITE, host_page_size, reserve_va_aligned};
     use crate::sys_read::safe_read_va_into;
 
     const PAGE0_TAG: [u8; 4] = 0x1122_3344u32.to_le_bytes();
     const PAGE1_TAG: [u8; 4] = 0x5566_7788u32.to_le_bytes();
 
-    fn setup_three_page_noaccess_region() -> (XMemAddressSpace, u64, u64) {
+    fn write_pfn_tag(arena: &XMemArena, pfn: u64, tag: [u8; 4]) {
+        let targets = match arena.resolve_page_io_targets(&[pfn]) {
+            Ok(targets) => targets,
+            Err(err) => panic!("resolve_page_io_targets failed: {err}"),
+        };
+        let Some(PageIoTarget::Backed(backed)) = targets.first() else {
+            panic!("expected backed page target");
+        };
+        assert!(pwrite_all(backed.fd.as_fd(), backed.offset, &tag).is_ok());
+    }
+
+    fn setup_three_page_noaccess_region() -> (XMemArena, u64, u64) {
         let page_size = match host_page_size() {
             Ok(sz) => sz,
             Err(err) => panic!("host_page_size failed: {err}"),
         };
-        let space = XMemAddressSpace::new();
-        let (pfns, va) = {
-            let mut arena = match space.lock_arena() {
-                Ok(guard) => guard,
-                Err(err) => panic!("lock_arena failed: {err}"),
-            };
-            let pfns = match arena.allocate_physical_pages(PageGranule::Size64KiB, 3, None) {
-                Ok(p) => p,
-                Err(err) => panic!("allocate_physical_pages failed: {err}"),
-            };
-            let va = match arena.reserve_with_granule(
-                None,
-                PageGranule::Size64KiB.bytes() * 3,
-                VirtualAllocParams {
-                    granule: PageGranule::Size64KiB,
-                    protect: MemoryProtect::NoAccess,
-                    raw_protect: PAGE_NOACCESS,
-                    is_physical: true,
-                },
-            ) {
-                Ok(v) => v,
-                Err(err) => panic!("reserve failed: {err}"),
-            };
-            assert!(arena.map_physical_pages(va, 3, Some(&pfns)).is_ok());
-            (pfns, va)
+        let mut arena = XMemArena::new();
+        let pfns = match arena.allocate_physical_pages(PageGranule::Size64KiB, 3, None) {
+            Ok(p) => p,
+            Err(err) => panic!("allocate_physical_pages failed: {err}"),
         };
-        assert!(space.write_pages(&[pfns[0]], 0, &PAGE0_TAG).is_ok());
-        assert!(space.write_pages(&[pfns[1]], 0, &PAGE1_TAG).is_ok());
-        (space, va, page_size)
+        let step_bytes = PageGranule::Size64KiB.bytes().max(page_size);
+        let size = step_bytes * 3;
+        let pages = match XMemArena::allocate_reserved_pages(size, step_bytes) {
+            Ok(pages) => pages,
+            Err(err) => panic!("allocate_reserved_pages failed: {err}"),
+        };
+        let reservation = match reserve_va_aligned(None, None, size, step_bytes) {
+            Ok(reservation) => reservation,
+            Err(err) => panic!("reserve_va_aligned failed: {err}"),
+        };
+        let va = match arena.insert_region(
+            reservation,
+            step_bytes,
+            VirtualAllocParams {
+                granule: PageGranule::Size64KiB,
+                protect: MemoryProtect::NoAccess,
+                raw_protect: PAGE_NOACCESS,
+                is_physical: true,
+            },
+            pages,
+        ) {
+            Ok(v) => v,
+            Err(err) => panic!("insert_region failed: {err}"),
+        };
+        assert!(arena.map_physical_pages(va, 3, Some(&pfns)).is_ok());
+        write_pfn_tag(&arena, pfns[0], PAGE0_TAG);
+        write_pfn_tag(&arena, pfns[1], PAGE1_TAG);
+        (arena, va, page_size)
     }
 
     #[test]
     fn coalesces_contiguous_shared_runs_and_restores_on_rollback() {
-        let (space, va, page_size) = setup_three_page_noaccess_region();
+        let (mut arena, va, page_size) = setup_three_page_noaccess_region();
         let rw = PROT_READ | PROT_WRITE;
         let page0_va = va;
         let page1_va = va + PageGranule::Size64KiB.bytes();
-        let mut arena_guard = match space.lock_arena() {
-            Ok(guard) => guard,
-            Err(err) => panic!("lock_arena failed: {err}"),
-        };
-        let arena = &mut *arena_guard;
         let Some(region) = arena.regions.get_mut(&va) else {
             panic!("region missing");
         };
@@ -389,15 +402,10 @@ mod tests {
 
     #[test]
     fn rolls_back_mid_range_shared_protect_failure() {
-        let (space, va, page_size) = setup_three_page_noaccess_region();
+        let (mut arena, va, page_size) = setup_three_page_noaccess_region();
         let rw = PROT_READ | PROT_WRITE;
         let page0_va = va;
         let page1_va = va + PageGranule::Size64KiB.bytes();
-        let mut arena_guard = match space.lock_arena() {
-            Ok(guard) => guard,
-            Err(err) => panic!("lock_arena failed: {err}"),
-        };
-        let arena = &mut *arena_guard;
         let Some(region) = arena.regions.get_mut(&va) else {
             panic!("region missing");
         };

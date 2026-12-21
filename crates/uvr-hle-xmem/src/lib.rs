@@ -3,6 +3,8 @@
 #[forbid(unsafe_code)]
 mod abi;
 #[forbid(unsafe_code)]
+mod actor;
+#[forbid(unsafe_code)]
 mod arena;
 #[forbid(unsafe_code)]
 mod arena_copy_mappings;
@@ -34,8 +36,9 @@ mod sys_read;
 #[cfg(test)]
 mod tests;
 
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::Arc;
 
+use uvr_actor::ReplySender;
 use uvr_registry_core::LayerStore;
 use uvr_runtime_core::{
     AddressSpace, AddressSpaceSlot, ApiModule, ApiModuleSlot, ApiStatus, CallOutcome, CarrierHost,
@@ -43,9 +46,15 @@ use uvr_runtime_core::{
     PhysicalPageStoreSlot, RuntimeError, SymbolKey,
 };
 
-use crate::abi::memory_protect_to_win32;
-use crate::arena::XMemArena;
+use crate::abi::{PageGranule, XAllocAttributes, align_up, memory_protect_to_win32};
+use crate::actor::{XMemArenaInner, XMemCommand, XMemQueryCommand, XMemVirtualCommand};
+use crate::arena::{VirtualAllocParams, XMemArena, release_reservation_or_log};
+use crate::arena_heap::TakenRelease;
 use crate::dispatch::{XMemExport, err_outcome};
+use crate::sys::{
+    VaBacking, allocate_heap_va, host_page_size, release_va, replace_va_placeholder,
+    reserve_va_aligned, reserve_va_placeholder,
+};
 
 pub use crate::error::{CarrierOperation, MeminfoField, OsOperation, XmemError};
 
@@ -53,27 +62,257 @@ pub(crate) const XMEM_DLL_NAME: &str = "xmem.dll";
 
 #[derive(Clone)]
 pub struct XMemAddressSpace {
-    arena: Arc<Mutex<XMemArena>>,
+    pub(crate) inner: Arc<XMemArenaInner>,
 }
 
 impl XMemAddressSpace {
+    pub fn try_new() -> Result<Self, XmemError> {
+        Ok(Self {
+            inner: Arc::new(XMemArenaInner::try_new()?),
+        })
+    }
+
     #[must_use]
     pub fn new() -> Self {
         Self {
-            arena: Arc::new(Mutex::new(XMemArena::new())),
+            inner: Arc::new(XMemArenaInner::new()),
         }
     }
 
-    pub(crate) fn lock_arena(&self) -> Result<MutexGuard<'_, XMemArena>, XmemError> {
-        self.arena.lock().map_err(|_| XmemError::StatePoisoned)
+    pub fn shutdown(&self) -> Result<(), XmemError> {
+        self.inner.stop_actor()
     }
 
-    pub(crate) fn with_arena<R>(
+    pub(crate) fn ask_arena<R, F>(&self, build: F) -> Result<R, XmemError>
+    where
+        F: FnOnce(ReplySender<Result<R, XmemError>>) -> XMemCommand,
+        R: Send + 'static,
+    {
+        self.inner.ask(build)?
+    }
+
+    pub(crate) fn alloc_heap(&self, size: u64, attributes: u64) -> Result<u64, XmemError> {
+        if size == 0 {
+            return Err(XmemError::InvalidArgument);
+        }
+        let page_size = host_page_size()?;
+        let attrs = XAllocAttributes::decode(attributes);
+        let align = attrs.alignment.max(page_size);
+        let alloc_size = align_up(size, page_size).ok_or(XmemError::OutOfMemory)?;
+        let carrier = self.inner.carrier_host();
+        let reservation = allocate_heap_va(carrier.as_deref(), alloc_size, align, attrs.zero_init)?;
+        match self.ask_arena(|reply| {
+            XMemCommand::Virtual(XMemVirtualCommand::RecordHeap { reservation, reply })
+        }) {
+            Ok(base) => Ok(base),
+            Err(err) => {
+                release_reservation_or_log(carrier.as_deref(), reservation, "heap rollback");
+                Err(err)
+            }
+        }
+    }
+
+    pub(crate) fn reserve_and_commit(
         &self,
-        f: impl FnOnce(&mut XMemArena) -> Result<R, XmemError>,
-    ) -> Result<R, XmemError> {
-        let mut guard = self.lock_arena()?;
-        f(&mut guard)
+        preferred: Option<u64>,
+        size: u64,
+        params: VirtualAllocParams,
+        do_commit: bool,
+    ) -> Result<u64, XmemError> {
+        if size == 0 {
+            return Err(XmemError::InvalidArgument);
+        }
+        let step_bytes = params.granule.bytes().max(host_page_size()?);
+        let aligned_size = align_up(size, step_bytes).ok_or(XmemError::OutOfMemory)?;
+        let pages = XMemArena::allocate_reserved_pages(aligned_size, step_bytes)?;
+        let carrier = self.inner.carrier_host();
+        let reservation =
+            reserve_va_aligned(carrier.as_deref(), preferred, aligned_size, step_bytes)?;
+        match self.ask_arena(|reply| {
+            XMemCommand::Virtual(XMemVirtualCommand::RecordRegionAndMaybeCommit {
+                reservation,
+                step_bytes,
+                size,
+                params,
+                pages,
+                do_commit,
+                reply,
+            })
+        }) {
+            Ok(base) => Ok(base),
+            Err(err) => {
+                release_reservation_or_log(carrier.as_deref(), reservation, "reservation rollback");
+                Err(err)
+            }
+        }
+    }
+
+    pub(crate) fn reserve_placeholder(
+        &self,
+        preferred: Option<u64>,
+        size: u64,
+    ) -> Result<u64, XmemError> {
+        if size == 0 {
+            return Err(XmemError::InvalidArgument);
+        }
+        let align = PageGranule::Size64KiB.bytes().max(host_page_size()?);
+        let aligned_size = align_up(size, align).ok_or(XmemError::OutOfMemory)?;
+        if let Some(addr) = preferred {
+            if !addr.is_multiple_of(align) {
+                return Err(XmemError::InvalidArgument);
+            }
+            let end = addr
+                .checked_add(aligned_size)
+                .ok_or(XmemError::OutOfMemory)?;
+            self.ask_arena(|reply| {
+                XMemCommand::Virtual(XMemVirtualCommand::CheckPreferredAvailable {
+                    address: addr,
+                    end,
+                    reply,
+                })
+            })?;
+        }
+        let carrier = self.inner.carrier_host();
+        let reservation = reserve_va_placeholder(carrier.as_deref(), preferred, aligned_size)?;
+        match self.ask_arena(|reply| {
+            XMemCommand::Virtual(XMemVirtualCommand::RecordPlaceholder { reservation, reply })
+        }) {
+            Ok(base) => Ok(base),
+            Err(err) => {
+                release_reservation_or_log(carrier.as_deref(), reservation, "placeholder rollback");
+                Err(err)
+            }
+        }
+    }
+
+    pub(crate) fn replace_placeholder(
+        &self,
+        base_raw: u64,
+        size: u64,
+        params: VirtualAllocParams,
+        do_commit: bool,
+    ) -> Result<u64, XmemError> {
+        if base_raw == 0 || size == 0 {
+            return Err(XmemError::InvalidArgument);
+        }
+        let step_bytes = params.granule.bytes().max(host_page_size()?);
+        if !base_raw.is_multiple_of(step_bytes) {
+            return Err(XmemError::InvalidArgument);
+        }
+        let aligned_size = align_up(size, step_bytes).ok_or(XmemError::OutOfMemory)?;
+        let end = base_raw
+            .checked_add(aligned_size)
+            .ok_or(XmemError::OutOfMemory)?;
+        let pages = XMemArena::allocate_reserved_pages(aligned_size, step_bytes)?;
+        let split = self.ask_arena(|reply| {
+            XMemCommand::Virtual(XMemVirtualCommand::ClaimPlaceholderSplit {
+                base: base_raw,
+                end,
+                reply,
+            })
+        })?;
+        let carrier = (split.original.backing == VaBacking::Carrier)
+            .then(|| self.inner.carrier_host())
+            .flatten();
+        let reservation = match replace_va_placeholder(carrier.as_deref(), base_raw, aligned_size) {
+            Ok(reservation) => reservation,
+            Err(err) => {
+                if let Err(restore_err) = self.inner.ask(|reply| {
+                    XMemCommand::Virtual(XMemVirtualCommand::RestorePlaceholderSplit {
+                        split,
+                        reply,
+                    })
+                }) {
+                    eprintln!("uvr-hle-xmem: placeholder split rollback failed: {restore_err}");
+                }
+                return Err(err);
+            }
+        };
+        match self.ask_arena(|reply| {
+            XMemCommand::Virtual(XMemVirtualCommand::RecordRegionAndMaybeCommit {
+                reservation,
+                step_bytes,
+                size,
+                params,
+                pages,
+                do_commit,
+                reply,
+            })
+        }) {
+            Ok(base) => Ok(base),
+            Err(err) => {
+                release_reservation_or_log(
+                    carrier.as_deref(),
+                    reservation,
+                    "placeholder replace rollback",
+                );
+                Err(err)
+            }
+        }
+    }
+
+    fn finish_taken_release(&self, taken: TakenRelease) -> Result<(), XmemError> {
+        let reservation = taken.reservation();
+        let mapped_pfns = taken.mapped_pfns();
+        let carrier = self.inner.carrier_host();
+        if let Err(err) = release_va(
+            carrier.as_deref(),
+            reservation.raw_base,
+            reservation.raw_size,
+            reservation.backing,
+        ) {
+            if let Err(restore_err) = self.inner.ask(|reply| {
+                XMemCommand::Virtual(XMemVirtualCommand::RestoreTakenRelease { taken, reply })
+            }) {
+                eprintln!("uvr-hle-xmem: release rollback failed: {restore_err}");
+            }
+            return Err(err);
+        }
+        if !mapped_pfns.is_empty() {
+            self.inner.ask(|reply| {
+                XMemCommand::Virtual(XMemVirtualCommand::FinishReleaseMappings {
+                    pfns: mapped_pfns,
+                    reply,
+                })
+            })?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn release_region(&self, address: u64, expected_size: u64) -> Result<(), XmemError> {
+        let taken = self.ask_arena(|reply| {
+            XMemCommand::Virtual(XMemVirtualCommand::TakeRegion {
+                address,
+                expected_size,
+                reply,
+            })
+        })?;
+        self.finish_taken_release(taken)
+    }
+
+    pub(crate) fn free_heap_or_region(&self, address: u64) -> Result<(), XmemError> {
+        let taken = self.ask_arena(|reply| {
+            XMemCommand::Virtual(XMemVirtualCommand::TakeHeapOrRegion { address, reply })
+        })?;
+        self.finish_taken_release(taken)
+    }
+
+    pub(crate) fn protect_range(
+        &self,
+        address: u64,
+        size: u64,
+        protection: MemoryProtect,
+        raw_protect: u32,
+    ) -> Result<MemoryProtect, XmemError> {
+        self.ask_arena(|reply| {
+            XMemCommand::Virtual(XMemVirtualCommand::ProtectRange {
+                address,
+                size,
+                protection,
+                raw_protect,
+                reply,
+            })
+        })
     }
 }
 
@@ -90,7 +329,13 @@ impl AddressSpace for XMemAddressSpace {
         size: u64,
         protection: MemoryProtect,
     ) -> Result<u64, RuntimeError> {
-        self.with_arena(|arena| arena.reserve_default(preferred_base, size, protection))
+        let params = VirtualAllocParams {
+            granule: PageGranule::Size64KiB,
+            protect: protection,
+            raw_protect: memory_protect_to_win32(protection),
+            is_physical: false,
+        };
+        self.reserve_and_commit(preferred_base, size, params, false)
             .map_err(XmemError::into_runtime_error)
     }
 
@@ -100,13 +345,15 @@ impl AddressSpace for XMemAddressSpace {
         size: u64,
         protection: MemoryProtect,
     ) -> Result<(), RuntimeError> {
-        self.with_arena(|arena| {
-            arena.commit_range(
+        let raw_protect = memory_protect_to_win32(protection);
+        self.ask_arena(|reply| {
+            XMemCommand::Virtual(XMemVirtualCommand::CommitRange {
                 address,
                 size,
                 protection,
-                memory_protect_to_win32(protection),
-            )
+                raw_protect,
+                reply,
+            })
         })
         .map_err(XmemError::into_runtime_error)
     }
@@ -117,36 +364,27 @@ impl AddressSpace for XMemAddressSpace {
         size: u64,
         protection: MemoryProtect,
     ) -> Result<MemoryProtect, RuntimeError> {
-        self.with_arena(|arena| {
-            arena.protect_range(
-                address,
-                size,
-                protection,
-                memory_protect_to_win32(protection),
-            )
-        })
-        .map_err(XmemError::into_runtime_error)
+        let raw_protect = memory_protect_to_win32(protection);
+        self.protect_range(address, size, protection, raw_protect)
+            .map_err(XmemError::into_runtime_error)
     }
 
     fn release(&mut self, address: u64, size: u64) -> Result<(), RuntimeError> {
-        self.with_arena(|arena| arena.release_region(address, size))
+        self.release_region(address, size)
             .map_err(XmemError::into_runtime_error)
     }
 
     fn query(&self, address: u64) -> Result<MemoryRegionInfo, RuntimeError> {
-        let guard = self.lock_arena().map_err(XmemError::into_runtime_error)?;
-        guard
-            .query_region_info(address)
-            .map_err(XmemError::into_runtime_error)
+        self.ask_arena(|reply| {
+            XMemCommand::Query(XMemQueryCommand::QueryRegionInfo { address, reply })
+        })
+        .map_err(XmemError::into_runtime_error)
     }
 }
 
 impl CarrierHostConsumer for XMemAddressSpace {
     fn attach_carrier_host(&self, host: Arc<dyn CarrierHost>) {
-        match self.lock_arena() {
-            Ok(mut arena) => arena.set_carrier_host(host),
-            Err(err) => eprintln!("uvr-hle-xmem: failed to attach carrier host: {err}"),
-        }
+        self.inner.set_carrier_host(host);
     }
 }
 

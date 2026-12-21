@@ -1,8 +1,12 @@
 // SPDX-License-Identifier: MIT
 
+use std::os::fd::OwnedFd;
+use std::os::unix::net::UnixStream;
 use std::sync::Arc;
 use std::thread;
+use std::time::Duration;
 
+use uvr_actor::{Intake, spawn_reactor};
 use uvr_bridge_abi::ComInterfaceId;
 use uvr_runtime_core::{
     ApiModule, ApiStatus, ComCallbackRequest, ComDispatcher, ComInvokeContext, ComInvokeOutcome,
@@ -10,7 +14,13 @@ use uvr_runtime_core::{
 };
 
 use crate::error::{HRESULT_E_PENDING, HRESULT_S_OK};
-use crate::xasync_queue::{API_XASYNC_TASK_QUEUE, DEFAULT_PROCESS_TASK_QUEUE};
+use crate::reactor_wake::EventFdWaker;
+use crate::xasync_queue::{API_XASYNC_TASK_QUEUE, DispatchMode, TaskQueuePort};
+use crate::xasync_reactor::XAsyncReactor;
+use crate::xasync_reactor_cmd::{
+    DispatchTimeout, XAsyncBlockCommand, XAsyncCommand, XTaskQueueCommand,
+};
+use crate::xasync_types::DEFAULT_PROCESS_TASK_QUEUE;
 use crate::xgameruntime::XGameRuntimeModule;
 
 #[repr(C)]
@@ -336,4 +346,81 @@ fn xasync_status_complete_result_cancel_and_thread_helpers() {
         module.invoke_com(iface_id, handle, 29, &[]).return_value,
         HRESULT_S_OK
     );
+}
+
+#[test]
+fn xasync_finite_timeout_overflow_does_not_become_infinite_wait() {
+    let waker = match EventFdWaker::new() {
+        Ok(waker) => waker,
+        Err(err) => panic!("EventFdWaker::new failed: {err}"),
+    };
+    let reactor = match spawn_reactor(
+        "uvr-xasync-test-ovf",
+        Intake::unbounded(),
+        XAsyncReactor::new(waker),
+    ) {
+        Ok(handle) => handle,
+        Err(err) => panic!("spawn_reactor failed: {err}"),
+    };
+    let queue_id = match reactor.ask(|reply| {
+        XAsyncCommand::Queue(XTaskQueueCommand::Create {
+            work_mode: DispatchMode::Manual,
+            completion_mode: DispatchMode::Manual,
+            reply,
+        })
+    }) {
+        Ok(Ok((id, _))) => id,
+        other => panic!("unexpected QueueCreate result: {other:?}"),
+    };
+    let outcome = match reactor.ask(|reply| {
+        XAsyncCommand::Queue(XTaskQueueCommand::Dispatch {
+            queue: queue_id,
+            port: TaskQueuePort::Work,
+            timeout: DispatchTimeout::Finite(Duration::MAX),
+            reply,
+        })
+    }) {
+        Ok(outcome) => outcome,
+        Err(err) => panic!("QueueDispatch ask failed: {err}"),
+    };
+    match outcome {
+        ComInvokeOutcome::Completed(call) => assert_eq!(call.return_value, 0),
+        ComInvokeOutcome::Callback(req) => panic!("unexpected callback on overflow: {req:?}"),
+    }
+    assert!(reactor.stop_and_wait().is_ok());
+}
+
+#[test]
+fn xasync_reactor_stops_cleanly_on_poll_error_without_busy_spin() {
+    let (read_stream, write_stream) = match UnixStream::pair() {
+        Ok(pair) => pair,
+        Err(err) => panic!("UnixStream::pair failed: {err}"),
+    };
+    assert!(read_stream.set_nonblocking(true).is_ok());
+    let waker = EventFdWaker::from_fd(OwnedFd::from(read_stream));
+    let reactor = match spawn_reactor(
+        "uvr-xasync-test-err",
+        Intake::unbounded(),
+        XAsyncReactor::new(waker),
+    ) {
+        Ok(handle) => handle,
+        Err(err) => panic!("spawn_reactor failed: {err}"),
+    };
+    let waiter_reactor = reactor.clone();
+    let waiter = thread::spawn(move || {
+        waiter_reactor.ask(|reply| {
+            XAsyncCommand::Async(XAsyncBlockCommand::AsyncGetStatus {
+                async_ptr: 0xDEAD_0000,
+                wait: true,
+                reply,
+            })
+        })
+    });
+    drop(write_stream);
+    assert!(reactor.wait_stopped().is_ok());
+    match waiter.join() {
+        Ok(Ok(hr)) => assert_eq!(hr, HRESULT_E_PENDING),
+        Ok(Err(uvr_actor::AskError::ActorStopped)) => {}
+        other => panic!("unexpected waiter outcome after poll error stop: {other:?}"),
+    }
 }

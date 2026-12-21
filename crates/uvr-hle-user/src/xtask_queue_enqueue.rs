@@ -138,7 +138,7 @@ impl QueueTables {
         port: TaskQueuePort,
         mut callback: QueuedCallback,
         final_return_value: u64,
-    ) -> Result<(ComInvokeOutcome, bool), u64> {
+    ) -> Result<ComInvokeOutcome, u64> {
         let submitted_queue = if raw_queue != 0 {
             raw_queue
         } else {
@@ -160,9 +160,9 @@ impl QueueTables {
         if entry.is_port_terminated(resolved.target.port) {
             return Err(HRESULT_E_ABORT);
         }
-        let (after, notify) = match resolved.mode {
+        let after = match resolved.mode {
             DispatchMode::Immediate if callback.ready_at.is_none() => {
-                let action = if let Some(async_ptr) = callback.async_work_block {
+                if let Some(async_ptr) = callback.async_work_block {
                     PostMonitorAction::InvokeAsyncWork {
                         fn_ptr: callback.fn_ptr,
                         async_ptr,
@@ -175,8 +175,7 @@ impl QueueTables {
                         arg1: callback.arg1,
                         return_value: final_return_value,
                     }
-                };
-                (action, false)
+                }
             }
             DispatchMode::ThreadPool
             | DispatchMode::SerializedThreadPool
@@ -184,22 +183,20 @@ impl QueueTables {
                 callback.target = Some(resolved.target);
                 callback.serialized = resolved.mode == DispatchMode::SerializedThreadPool;
                 self.threadpool_queue.push_back(callback);
-                let action = if self.needs_async_worker() {
+                if self.needs_async_worker() {
                     PostMonitorAction::EnsureAsyncWorker(final_return_value)
                 } else {
                     PostMonitorAction::ReturnValue(final_return_value)
-                };
-                (action, true)
+                }
             }
             DispatchMode::Manual => {
                 entry
                     .queue_for_mut(resolved.target.port)
                     .push_back(callback);
-                (PostMonitorAction::ReturnValue(final_return_value), true)
+                PostMonitorAction::ReturnValue(final_return_value)
             }
         };
         let monitors = self.collect_monitors(raw_queue, port, resolved);
-        let outcome = self.finish_monitors_or_action(monitors, after)?;
-        Ok((outcome, notify))
+        self.finish_monitors_or_action(monitors, after)
     }
 }

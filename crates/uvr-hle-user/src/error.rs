@@ -29,7 +29,6 @@ pub const HRESULT_E_GAMESTORE_NETWORK_ERROR: u64 = 0x8924_5301;
 pub enum UserError {
     GuestMem(GuestMemError),
     Overflow,
-    StatePoisoned,
     SaveDirIo { path: PathBuf, source: io::Error },
     StorageDirIo { path: PathBuf, source: io::Error },
 }
@@ -39,9 +38,7 @@ impl UserError {
     pub const fn to_win32_error(&self) -> u64 {
         match self {
             Self::GuestMem(_) | Self::Overflow => ERROR_INVALID_PARAMETER,
-            Self::StatePoisoned | Self::SaveDirIo { .. } | Self::StorageDirIo { .. } => {
-                ERROR_GEN_FAILURE
-            }
+            Self::SaveDirIo { .. } | Self::StorageDirIo { .. } => ERROR_GEN_FAILURE,
         }
     }
 }
@@ -51,7 +48,6 @@ impl fmt::Display for UserError {
         match self {
             Self::GuestMem(err) => write!(f, "appnotify guest memory error: {err}"),
             Self::Overflow => f.write_str("appnotify address or handle overflow"),
-            Self::StatePoisoned => f.write_str("appnotify internal lock poisoned"),
             Self::SaveDirIo { path, source } => {
                 write!(f, "failed to prepare save dir {}: {source}", path.display())
             }
@@ -71,7 +67,7 @@ impl Error for UserError {
         match self {
             Self::GuestMem(err) => Some(err),
             Self::SaveDirIo { source, .. } | Self::StorageDirIo { source, .. } => Some(source),
-            Self::Overflow | Self::StatePoisoned => None,
+            Self::Overflow => None,
         }
     }
 }

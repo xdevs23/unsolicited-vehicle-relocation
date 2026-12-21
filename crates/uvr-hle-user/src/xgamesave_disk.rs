@@ -188,7 +188,7 @@ impl SaveStore for FsSaveStore {
             };
             match self.read_container_summary(scid, &container_key) {
                 Ok(Some(summary)) => {
-                    drop(containers.insert(container_key, summary));
+                    containers.extend([(container_key, summary)]);
                 }
                 Ok(None) => {}
                 Err(
@@ -246,7 +246,7 @@ impl SaveStore for FsSaveStore {
         let mut blobs = BTreeMap::new();
         for (blob_name, expected_hash) in manifest.entries {
             let data = read_verified_blob(&blobs_dir, blob_name.as_str(), expected_hash)?;
-            drop(blobs.insert(blob_name, data));
+            blobs.extend([(blob_name, data)]);
         }
         Ok(Some(SaveContainerRecord {
             display_name: manifest.display_name,
@@ -256,7 +256,7 @@ impl SaveStore for FsSaveStore {
     }
 
     fn commit_container(
-        &mut self,
+        &self,
         scid: &SaveKey,
         container_name: &SaveKey,
         display_name: Option<&str>,
@@ -273,7 +273,7 @@ impl SaveStore for FsSaveStore {
     }
 
     fn delete_container(
-        &mut self,
+        &self,
         scid: &SaveKey,
         container_name: &SaveKey,
     ) -> Result<(), SaveStoreError> {
@@ -329,7 +329,7 @@ fn stage_and_commit_manifest(
                 next_manifest.entries.extend([(blob_name.clone(), hash)]);
             }
             SaveUpdateOp::Delete => {
-                drop(next_manifest.entries.remove_entry(blob_name));
+                next_manifest.entries.retain(|key, _| key != blob_name);
             }
         }
     }

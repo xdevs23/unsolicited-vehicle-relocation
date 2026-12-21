@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: MIT
 
-use std::collections::HashMap;
-use std::collections::hash_map::Entry;
+use std::collections::btree_map::Entry;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
 
+use uvr_actor::PublishedMap;
 use uvr_guest_mem::{validate_ptr_alignment, write_aligned};
 use uvr_runtime_core::{ApiModule, ApiStatus, CallOutcome, SymbolKey};
 
@@ -24,28 +24,20 @@ enum NotificationKind {
 
 pub(crate) struct AppNotifyInner {
     next_handle: AtomicU64,
-    registrations: Mutex<HashMap<u64, NotificationKind>>,
+    registrations: PublishedMap<u64, NotificationKind>,
 }
 
 impl AppNotifyInner {
     pub(crate) fn new() -> Self {
         Self {
             next_handle: AtomicU64::new(1),
-            registrations: Mutex::new(HashMap::new()),
+            registrations: PublishedMap::new(),
         }
     }
 
     fn alloc_handle(&self) -> u64 {
         let seq = self.next_handle.fetch_add(1, Ordering::Relaxed);
         HANDLE_TAG_PREFIX | (seq & 0x0000_00FF_FFFF_FFFF)
-    }
-
-    fn lock_registrations(
-        &self,
-    ) -> Result<MutexGuard<'_, HashMap<u64, NotificationKind>>, UserError> {
-        self.registrations
-            .lock()
-            .map_err(|_| UserError::StatePoisoned)
     }
 
     fn register_notification(&self, kind: NotificationKind, args: &[u64]) -> CallOutcome {
@@ -61,34 +53,28 @@ impl AppNotifyInner {
             return call_error(&UserError::GuestMem(err));
         }
 
-        let handle = {
-            let mut map = match self.lock_registrations() {
-                Ok(guard) => guard,
-                Err(err) => return call_error(&err),
-            };
+        let allocated = self.registrations.modify(|map| {
             let max_attempts = map.len().saturating_add(1);
             let mut attempts = 0usize;
-            let mut allocated = None;
             while attempts < max_attempts {
                 let candidate = self.alloc_handle();
                 if let Entry::Vacant(vacant) = map.entry(candidate) {
-                    allocated = Some(*vacant.insert_entry(kind).key());
-                    break;
+                    return Some(*vacant.insert_entry(Arc::new(kind)).key());
                 }
                 attempts += 1;
             }
-            let Some(handle) = allocated else {
-                return call_error(&UserError::Overflow);
-            };
-            handle
+            None
+        });
+        let Some(handle) = allocated else {
+            return call_error(&UserError::Overflow);
         };
 
         // SAFETY: Unavoidable across the C FFI boundary because the guest `PAPPSTATE_REGISTRATION`
         // out-pointer arrives as a raw integer address. `write_aligned` verifies non-null, alignment,
         // and non-overflowing bounds; the caller guarantees writable `u64` storage for this call.
         if let Err(err) = unsafe { write_aligned::<u64>(out_reg_ptr, handle) } {
-            if let Ok(mut map) = self.lock_registrations() {
-                map.retain(|&id, _| id != handle);
+            if self.registrations.remove(&handle).is_none() {
+                eprintln!("uvr-hle-user: appnotify rollback handle 0x{handle:016x} missing");
             }
             return call_error(&UserError::GuestMem(err));
         }
@@ -100,11 +86,9 @@ impl AppNotifyInner {
         let Some(&handle) = args.first() else {
             return call_win32(ERROR_INVALID_PARAMETER);
         };
-        let mut map = match self.lock_registrations() {
-            Ok(guard) => guard,
-            Err(err) => return call_error(&err),
-        };
-        map.retain(|&id, existing_kind| !(id == handle && *existing_kind == kind));
+        self.registrations.modify(|map| {
+            map.retain(|&id, existing_kind| !(id == handle && **existing_kind == kind));
+        });
         call_win32(ERROR_SUCCESS)
     }
 }
@@ -216,13 +200,8 @@ impl ApiModule for AppNotifyTwinApiModule {
 
 fn call_error(err: &UserError) -> CallOutcome {
     eprintln!("uvr-hle-user: {err}");
-    let status = if matches!(err, UserError::StatePoisoned) {
-        ApiStatus::Fault
-    } else {
-        ApiStatus::Ok
-    };
     CallOutcome {
-        status,
+        status: ApiStatus::Ok,
         return_value: err.to_win32_error(),
         created_object: None,
     }

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 
+mod carrier_affinity;
 mod copy_mappings;
 mod hardening;
 mod page_store;

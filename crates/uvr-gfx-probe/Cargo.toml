@@ -12,6 +12,7 @@ layer = "tooling"
 [dependencies]
 blake3.workspace = true
 raw-window-handle.workspace = true
+uvr-actor.workspace = true
 uvr-gfx-core.workspace = true
 uvr-gfx-registry.workspace = true
 uvr-registry-core.workspace = true

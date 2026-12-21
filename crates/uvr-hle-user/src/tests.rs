@@ -410,13 +410,13 @@ fn xgameruntime_sandbox_com_shares_state_across_api_and_com_slots() {
 
 #[test]
 fn xgameruntime_query_api_impl_reports_missing_guid_to_telemetry_sink() {
-    use std::sync::Mutex;
+    use uvr_actor::ConsistentCell;
     use uvr_runtime_core::{
         DxMetricKind, DxTraceEvent, IoMetricKind, MissingApiEvent, MissingApiKind,
         ShaderCompileActivity, TelemetryConsumer, TelemetrySink,
     };
 
-    #[derive(Debug, PartialEq, Eq)]
+    #[derive(Debug, Clone, PartialEq, Eq)]
     struct RecordedMissing {
         module: String,
         kind: MissingApiKind,
@@ -426,7 +426,7 @@ fn xgameruntime_query_api_impl_reports_missing_guid_to_telemetry_sink() {
     }
 
     struct CaptureSink {
-        missing: Mutex<Vec<RecordedMissing>>,
+        missing: ConsistentCell<Vec<RecordedMissing>>,
     }
 
     impl TelemetrySink for CaptureSink {
@@ -447,22 +447,24 @@ fn xgameruntime_query_api_impl_reports_missing_guid_to_telemetry_sink() {
         fn record_io_file(&self, _: &str, _: u64) {}
 
         fn record_missing_api(&self, event: MissingApiEvent<'_>) {
-            if let Ok(mut list) = self.missing.lock() {
-                list.push(RecordedMissing {
+            self.missing.modify(|current| {
+                let mut next = current.clone();
+                next.push(RecordedMissing {
                     module: event.module.to_owned(),
                     kind: event.kind,
                     api_id: event.api_id.map(ToOwned::to_owned),
                     iid: event.iid.map(ToOwned::to_owned),
                     symbol: event.symbol.map(ToOwned::to_owned),
                 });
-            }
+                (next, ())
+            });
         }
 
         fn set_shader_compile_activity(&self, _: u64, _: Option<ShaderCompileActivity>) {}
     }
 
     let sink = Arc::new(CaptureSink {
-        missing: Mutex::new(Vec::new()),
+        missing: ConsistentCell::new(Vec::new()),
     });
     let module = XGameRuntimeModule::new();
     module.attach_telemetry(Arc::clone(&sink) as Arc<dyn TelemetrySink>);
@@ -482,10 +484,7 @@ fn xgameruntime_query_api_impl_reports_missing_guid_to_telemetry_sink() {
     assert_eq!(outcome.return_value, HRESULT_E_NOINTERFACE);
     assert_eq!(out_ppv, 0);
 
-    let recorded = match sink.missing.lock() {
-        Ok(guard) => guard,
-        Err(err) => panic!("capture sink lock poisoned: {err}"),
-    };
+    let recorded = sink.missing.read();
     assert_eq!(
         *recorded,
         vec![RecordedMissing {

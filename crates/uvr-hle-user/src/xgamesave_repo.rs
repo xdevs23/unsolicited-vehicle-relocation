@@ -7,6 +7,8 @@ use std::fmt;
 use std::io;
 use std::path::PathBuf;
 
+use uvr_actor::ConsistentCell;
+
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) struct SaveKey(String);
 
@@ -189,7 +191,7 @@ impl Error for SaveStoreError {
     }
 }
 
-pub(crate) trait SaveStore: Send {
+pub(crate) trait SaveStore: Send + Sync {
     fn list_container_summaries(
         &self,
         scid: &SaveKey,
@@ -208,7 +210,7 @@ pub(crate) trait SaveStore: Send {
     ) -> Result<Option<SaveContainerRecord>, SaveStoreError>;
 
     fn commit_container(
-        &mut self,
+        &self,
         scid: &SaveKey,
         container_name: &SaveKey,
         display_name: Option<&str>,
@@ -217,7 +219,7 @@ pub(crate) trait SaveStore: Send {
     ) -> Result<(), SaveStoreError>;
 
     fn delete_container(
-        &mut self,
+        &self,
         scid: &SaveKey,
         container_name: &SaveKey,
     ) -> Result<(), SaveStoreError>;
@@ -225,9 +227,16 @@ pub(crate) trait SaveStore: Send {
     fn available_storage_bytes(&self) -> Result<Option<u64>, SaveStoreError>;
 }
 
-#[derive(Default)]
 pub(crate) struct MemorySaveStore {
-    storage: BTreeMap<SaveKey, BTreeMap<SaveKey, SaveContainerRecord>>,
+    storage: ConsistentCell<BTreeMap<SaveKey, BTreeMap<SaveKey, SaveContainerRecord>>>,
+}
+
+impl Default for MemorySaveStore {
+    fn default() -> Self {
+        Self {
+            storage: ConsistentCell::new(BTreeMap::new()),
+        }
+    }
 }
 
 impl SaveStore for MemorySaveStore {
@@ -235,8 +244,8 @@ impl SaveStore for MemorySaveStore {
         &self,
         scid: &SaveKey,
     ) -> Result<BTreeMap<SaveKey, SaveContainerSummary>, SaveStoreError> {
-        Ok(self
-            .storage
+        let storage = self.storage.read();
+        Ok(storage
             .get(scid)
             .map(|containers| {
                 containers
@@ -252,8 +261,8 @@ impl SaveStore for MemorySaveStore {
         scid: &SaveKey,
         container_name: &SaveKey,
     ) -> Result<Option<SaveContainerSummary>, SaveStoreError> {
-        Ok(self
-            .storage
+        let storage = self.storage.read();
+        Ok(storage
             .get(scid)
             .and_then(|containers| containers.get(container_name))
             .map(SaveContainerRecord::summary))
@@ -264,61 +273,69 @@ impl SaveStore for MemorySaveStore {
         scid: &SaveKey,
         container_name: &SaveKey,
     ) -> Result<Option<SaveContainerRecord>, SaveStoreError> {
-        Ok(self
-            .storage
+        let storage = self.storage.read();
+        Ok(storage
             .get(scid)
             .and_then(|containers| containers.get(container_name))
             .cloned())
     }
 
     fn commit_container(
-        &mut self,
+        &self,
         scid: &SaveKey,
         container_name: &SaveKey,
         display_name: Option<&str>,
         last_modified_unix: i64,
         ops: &BTreeMap<SaveKey, SaveUpdateOp>,
     ) -> Result<(), SaveStoreError> {
-        let containers = self.storage.entry(scid.clone()).or_default();
-        let resolved_display_name = display_name
-            .map(ToOwned::to_owned)
-            .or_else(|| {
+        self.storage.modify(|current| {
+            let mut next = current.clone();
+            let containers = next.entry(scid.clone()).or_default();
+            let resolved_display_name = display_name
+                .map(ToOwned::to_owned)
+                .or_else(|| {
+                    containers
+                        .get(container_name)
+                        .map(|c| c.display_name.clone())
+                })
+                .unwrap_or_else(|| container_name.as_str().to_owned());
+            let record =
                 containers
-                    .get(container_name)
-                    .map(|c| c.display_name.clone())
-            })
-            .unwrap_or_else(|| container_name.as_str().to_owned());
-        let record =
-            containers
-                .entry(container_name.clone())
-                .or_insert_with(|| SaveContainerRecord {
-                    display_name: resolved_display_name.clone(),
-                    last_modified_unix,
-                    blobs: BTreeMap::new(),
-                });
-        record.display_name = resolved_display_name;
-        record.last_modified_unix = last_modified_unix;
-        for (blob_name, op) in ops {
-            match op {
-                SaveUpdateOp::Write(data) => {
-                    drop(record.blobs.insert(blob_name.clone(), data.clone()));
-                }
-                SaveUpdateOp::Delete => {
-                    drop(record.blobs.remove(blob_name));
+                    .entry(container_name.clone())
+                    .or_insert_with(|| SaveContainerRecord {
+                        display_name: resolved_display_name.clone(),
+                        last_modified_unix,
+                        blobs: BTreeMap::new(),
+                    });
+            record.display_name = resolved_display_name;
+            record.last_modified_unix = last_modified_unix;
+            for (blob_name, op) in ops {
+                match op {
+                    SaveUpdateOp::Write(data) => {
+                        record.blobs.extend([(blob_name.clone(), data.clone())]);
+                    }
+                    SaveUpdateOp::Delete => {
+                        record.blobs.retain(|key, _| key != blob_name);
+                    }
                 }
             }
-        }
+            (next, ())
+        });
         Ok(())
     }
 
     fn delete_container(
-        &mut self,
+        &self,
         scid: &SaveKey,
         container_name: &SaveKey,
     ) -> Result<(), SaveStoreError> {
-        if let Some(containers) = self.storage.get_mut(scid) {
-            drop(containers.remove(container_name));
-        }
+        self.storage.modify(|current| {
+            let mut next = current.clone();
+            if let Some(containers) = next.get_mut(scid) {
+                containers.retain(|key, _| key != container_name);
+            }
+            (next, ())
+        });
         Ok(())
     }
 

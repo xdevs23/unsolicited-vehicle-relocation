@@ -5,6 +5,8 @@ mod appnotify;
 mod error;
 #[forbid(unsafe_code)]
 mod profile;
+#[forbid(unsafe_code)]
+mod reactor_wake;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
@@ -36,12 +38,19 @@ mod tests_xuser;
 mod title_config;
 mod xasync_queue;
 #[forbid(unsafe_code)]
+mod xasync_reactor;
+#[forbid(unsafe_code)]
+mod xasync_reactor_cmd;
+#[forbid(unsafe_code)]
+mod xasync_reactor_ops;
+#[forbid(unsafe_code)]
 mod xasync_types;
 mod xdisplay;
 mod xgame;
 mod xgameruntime;
 mod xgamesave;
 #[forbid(unsafe_code)]
+mod xgamesave_actor;
 mod xgamesave_callbacks;
 #[forbid(unsafe_code)]
 mod xgamesave_disk;
@@ -51,9 +60,12 @@ mod xgamesave_io;
 #[forbid(unsafe_code)]
 mod xgamesave_manifest;
 #[forbid(unsafe_code)]
+mod xgamesave_ops;
+#[forbid(unsafe_code)]
 mod xgamesave_repo;
 #[forbid(unsafe_code)]
 mod xgamesave_store;
+mod xgamesave_wire;
 mod xgr_wire;
 mod xnetworking;
 mod xpackage;
