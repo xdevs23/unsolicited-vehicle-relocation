@@ -2,12 +2,14 @@
 
 use uvr_gfx_core::{GpuCapabilities, PipelineTier, PixelFormat, ShaderStage};
 
+pub use crate::profile_codec::ProfileDecodeError;
 use crate::profile_codec::{decode_profile, encode_profile};
 pub use crate::profile_policies::{
     BranchLoweringPolicy, ControlFlowPolicy, FullSubgroupPolicy, LoopControlPolicy, PrecisionFlags,
     PrecisionPolicy, RelaxedPrecisionMode, SelectLoweringPolicy, StageSubgroupWidth,
     SubgroupPolicy, WaveNarrowingPolicy, is_low_precision_render_target,
 };
+use crate::stage::WaveSize;
 use crate::target::LoweringTarget;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -34,9 +36,6 @@ pub struct ObservedProfileComparison {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum LoweringObservation {
-    RenderTargetFormats {
-        relaxed_output_mask: u8,
-    },
     SubgroupStageTiming {
         stage: ShaderStage,
         preferred_width: u32,
@@ -111,28 +110,27 @@ impl LoweringProfile {
 
     #[must_use]
     pub const fn for_tier(&self, tier: PipelineTier) -> Self {
+        let prev_tier = self.pipeline_tier;
         let mut next = self.sanitized();
         next.pipeline_tier = tier;
         match tier {
             PipelineTier::Tier1FastLinked | PipelineTier::Tier1Monolithic => {
-                next.control_flow.loop_control = LoopControlPolicy::DontUnroll;
-                next.control_flow.branch_lowering = BranchLoweringPolicy::DriverDefault;
-                next.control_flow.select_lowering = SelectLoweringPolicy::PredicatedSelect;
-                next.precision.relaxed_precision =
-                    if next.precision.relaxed_fragment_output_mask != 0 {
-                        RelaxedPrecisionMode::FragmentOutputs
-                    } else {
-                        RelaxedPrecisionMode::Strict
-                    };
+                if matches!(
+                    next.control_flow.loop_control,
+                    LoopControlPolicy::DriverDefault
+                ) {
+                    next.control_flow.loop_control = LoopControlPolicy::DontUnroll;
+                }
             }
             PipelineTier::Tier2Optimized => {
-                next.control_flow.loop_control = LoopControlPolicy::DriverDefault;
-                next.precision.relaxed_precision =
-                    if next.precision.relaxed_fragment_output_mask != 0 {
-                        RelaxedPrecisionMode::RegisterPressureAware
-                    } else {
-                        RelaxedPrecisionMode::Strict
-                    };
+                if !matches!(prev_tier, PipelineTier::Tier2Optimized)
+                    && matches!(
+                        next.control_flow.loop_control,
+                        LoopControlPolicy::DontUnroll
+                    )
+                {
+                    next.control_flow.loop_control = LoopControlPolicy::DriverDefault;
+                }
             }
         }
         next.sanitized()
@@ -140,28 +138,21 @@ impl LoweringProfile {
 
     #[must_use]
     pub fn with_render_target_formats(&self, formats: &[PixelFormat]) -> Self {
+        let mut next = self.sanitized();
         let mask = PrecisionPolicy::relaxed_mask_from_render_targets(formats);
-        self.adapt(&LoweringObservation::RenderTargetFormats {
-            relaxed_output_mask: mask,
-        })
+        next.precision.relaxed_fragment_output_mask = mask;
+        next.precision.relaxed_precision = if mask == 0 {
+            RelaxedPrecisionMode::Strict
+        } else {
+            RelaxedPrecisionMode::LowPrecisionFragmentOutputs
+        };
+        next.sanitized()
     }
 
     #[must_use]
     pub fn adapt(&self, observation: &LoweringObservation) -> Self {
         let mut next = self.sanitized();
         match *observation {
-            LoweringObservation::RenderTargetFormats {
-                relaxed_output_mask,
-            } => {
-                next.precision.relaxed_fragment_output_mask = relaxed_output_mask;
-                next.precision.relaxed_precision = if relaxed_output_mask == 0 {
-                    RelaxedPrecisionMode::Strict
-                } else if next.pipeline_tier == PipelineTier::Tier2Optimized {
-                    RelaxedPrecisionMode::RegisterPressureAware
-                } else {
-                    RelaxedPrecisionMode::FragmentOutputs
-                };
-            }
             LoweringObservation::SubgroupStageTiming {
                 stage,
                 preferred_width,
@@ -178,8 +169,10 @@ impl LoweringProfile {
                     next.subgroup = next
                         .subgroup
                         .with_stage_width(stage, StageSubgroupWidth::PreferWidth(winner));
-                    if winner == 32 && next.target.supports_wave64() {
+                    if winner == WaveSize::Wave32.lanes() && next.target.supports_wave64() {
                         next.subgroup.wave_narrowing = WaveNarrowingPolicy::PreferNarrowing;
+                    } else if winner == WaveSize::Wave64.lanes() {
+                        next.subgroup.wave_narrowing = WaveNarrowingPolicy::NativeFirst;
                     }
                 }
             }
@@ -214,8 +207,11 @@ impl LoweringProfile {
             }
             LoweringObservation::RegisterPressureObserved { spilling } => {
                 if spilling {
-                    next.precision.relaxed_precision = RelaxedPrecisionMode::RegisterPressureAware;
                     next.precision.flags = PrecisionPolicy::from_target(&next.target).flags;
+                    if next.precision.relaxed_fragment_output_mask != 0 {
+                        next.precision.relaxed_precision =
+                            RelaxedPrecisionMode::LowPrecisionFragmentOutputs;
+                    }
                 }
             }
             LoweringObservation::FullSubgroupTiming {
@@ -235,11 +231,9 @@ impl LoweringProfile {
                 if native_16bit_nanos <= widened_32bit_nanos {
                     next.precision.flags = PrecisionPolicy::from_target(&next.target).flags;
                 } else {
-                    next.precision.flags.remove(
-                        PrecisionFlags::NATIVE_F16
-                            | PrecisionFlags::NATIVE_I16
-                            | PrecisionFlags::PACKED_16BIT_MATH,
-                    );
+                    next.precision
+                        .flags
+                        .remove(PrecisionFlags::NATIVE_F16 | PrecisionFlags::NATIVE_I16);
                 }
             }
         }
@@ -288,8 +282,7 @@ impl LoweringProfile {
         encode_profile(self)
     }
 
-    #[must_use]
-    pub fn decode_canonical(bytes: &[u8]) -> Option<Self> {
+    pub fn decode_canonical(bytes: &[u8]) -> Result<Self, ProfileDecodeError> {
         decode_profile(bytes)
     }
 

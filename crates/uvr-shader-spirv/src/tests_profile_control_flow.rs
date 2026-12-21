@@ -4,15 +4,14 @@ use rspirv::dr::Operand;
 use spirv::{LoopControl, Op, SelectionControl};
 use uvr_gfx_core::{GpuFeatureFlags, PipelineTier, SubgroupControlFlags};
 use uvr_shader_core::{
-    BinaryOp, BindingCount, BlockId, BuiltInKind, ComparePredicate, IrBlock, IrModule, IrOp,
-    IrType, LoweringObservation, LoweringProfile, ResourceBinding, ResourceKind, ScalarType,
-    ShaderStage, ValueId, WaveSize,
+    BinaryOp, BindingCount, BlockId, BranchLoweringPolicy, BuiltInKind, ComparePredicate, IrBlock,
+    IrModule, IrOp, IrType, LoweringObservation, LoweringProfile, ResourceBinding, ResourceKind,
+    ScalarType, SelectLoweringPolicy, ShaderStage, ValueId, WaveSize,
 };
 
 use crate::tests::{decode_spirv_module, val, void_op};
-use crate::tests_profile_subgroup::{
-    emit_profile_via_registry, simulated_caps, subgroup_caps, validate_spirv_vulkan13,
-};
+use crate::tests_compute_audit::validate_spirv;
+use crate::tests_profile_subgroup::{emit_profile_via_registry, simulated_caps, subgroup_caps};
 
 fn build_selection_blocks(u32_t: IrType, bool_t: IrType) -> Vec<IrBlock> {
     vec![
@@ -225,7 +224,7 @@ fn validates_control_flow_and_select_lowering_policies_including_loops() {
             .iter()
             .any(|b| { b.instructions.iter().any(|i| i.class.opcode == Op::Select) })
     );
-    validate_spirv_vulkan13(&t1_bin.words);
+    validate_spirv(&t1_bin.words);
 
     let predicated = base.for_tier(PipelineTier::Tier2Optimized).adapt(
         &LoweringObservation::BranchPolicyTiming {
@@ -249,7 +248,7 @@ fn validates_control_flow_and_select_lowering_policies_including_loops() {
             .iter()
             .any(|b| { b.instructions.iter().any(|i| i.class.opcode == Op::Select) })
     );
-    validate_spirv_vulkan13(&pred_bin.words);
+    validate_spirv(&pred_bin.words);
 
     let structured = base.for_tier(PipelineTier::Tier2Optimized).adapt(
         &LoweringObservation::BranchPolicyTiming {
@@ -274,5 +273,20 @@ fn validates_control_flow_and_select_lowering_policies_including_loops() {
             .iter()
             .any(|b| { b.instructions.iter().any(|i| i.class.opcode == Op::Select) })
     );
-    validate_spirv_vulkan13(&branch_bin.words);
+    validate_spirv(&branch_bin.words);
+
+    let mut contradictory = base;
+    contradictory.control_flow.branch_lowering = BranchLoweringPolicy::PreferPredicatedSelect;
+    contradictory.control_flow.select_lowering = SelectLoweringPolicy::StructuredBranch;
+    let Ok(contra_bin) = emit_profile_via_registry(&module, &contradictory) else {
+        panic!("contradictory branch/select policy must sanitize and emit");
+    };
+    let contra_spv = decode_spirv_module(&contra_bin.words);
+    assert!(!contra_spv.functions[0].blocks.iter().any(|b| {
+        b.instructions.iter().any(|i| {
+            i.class.opcode == Op::SelectionMerge
+                && i.operands.get(1) == Some(&Operand::SelectionControl(SelectionControl::FLATTEN))
+        })
+    }));
+    validate_spirv(&contra_bin.words);
 }

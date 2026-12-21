@@ -1,27 +1,34 @@
 // SPDX-License-Identifier: MIT
 
+use std::collections::BTreeSet;
+
 use rspirv::dr::Operand;
-use spirv::{Capability, Decoration, Op};
+use spirv::{Capability, Decoration, Op, Word};
 use uvr_gfx_core::{GpuFeatureFlags, PipelineTier, PixelFormat, SubgroupControlFlags};
 use uvr_shader_core::{
     BinaryOp, BlockId, InterpolationMode, IrBlock, IrModule, IrOp, IrType, LoweringObservation,
-    LoweringProfile, PrecisionFlags, ScalarType, ShaderStage, ValueId, WaveSize,
+    LoweringProfile, PrecisionFlags, ScalarType, ShaderStage, UnaryOp, ValueId, WaveSize,
 };
 
 use crate::tests::{decode_spirv_module, has_capability, val, void_op};
-use crate::tests_profile_subgroup::{
-    emit_profile_via_registry, simulated_caps, subgroup_caps, validate_spirv_vulkan13,
-};
+use crate::tests_compute_audit::validate_spirv;
+use crate::tests_profile_subgroup::{emit_profile_via_registry, simulated_caps, subgroup_caps};
 
-fn count_relaxed_precision_decorations(words: &[u32]) -> usize {
+fn relaxed_decorated_ids(words: &[u32]) -> BTreeSet<Word> {
     let spv = decode_spirv_module(words);
     spv.annotations
         .iter()
-        .filter(|inst| {
-            inst.class.opcode == Op::Decorate
+        .filter_map(|inst| {
+            if inst.class.opcode == Op::Decorate
                 && inst.operands.get(1) == Some(&Operand::Decoration(Decoration::RelaxedPrecision))
+                && let Some(&Operand::IdRef(target)) = inst.operands.first()
+            {
+                Some(target)
+            } else {
+                None
+            }
         })
-        .count()
+        .collect()
 }
 
 fn build_16bit_and_demote_fragment() -> IrModule {
@@ -115,7 +122,7 @@ fn build_16bit_and_demote_fragment() -> IrModule {
 }
 
 #[test]
-fn validates_fp16_int16_packed_and_demote_capabilities_strictly_honored() {
+fn validates_independent_fp16_int16_and_demote_capabilities() {
     let module = build_16bit_and_demote_fragment();
     let sg = subgroup_caps(32, Some(32), Some(32), SubgroupControlFlags::SIZE_CONTROL);
 
@@ -138,7 +145,27 @@ fn validates_fp16_int16_packed_and_demote_capabilities_strictly_honored() {
         &full_spv,
         Capability::DemoteToHelperInvocation
     ));
-    validate_spirv_vulkan13(&full_bin.words);
+    validate_spirv(&full_bin.words);
+
+    let fp16_only_caps = simulated_caps(sg, GpuFeatureFlags::SHADER_FLOAT16);
+    let fp16_only = LoweringProfile::from_gpu_capabilities(&fp16_only_caps);
+    let Ok(fp16_bin) = emit_profile_via_registry(&module, &fp16_only) else {
+        panic!("fp16-only fragment must emit");
+    };
+    let fp16_spv = decode_spirv_module(&fp16_bin.words);
+    assert!(has_capability(&fp16_spv, Capability::Float16));
+    assert!(!has_capability(&fp16_spv, Capability::Int16));
+    validate_spirv(&fp16_bin.words);
+
+    let int16_only_caps = simulated_caps(sg, GpuFeatureFlags::SHADER_INT16);
+    let int16_only = LoweringProfile::from_gpu_capabilities(&int16_only_caps);
+    let Ok(int16_bin) = emit_profile_via_registry(&module, &int16_only) else {
+        panic!("int16-only fragment must emit");
+    };
+    let int16_spv = decode_spirv_module(&int16_bin.words);
+    assert!(!has_capability(&int16_spv, Capability::Float16));
+    assert!(has_capability(&int16_spv, Capability::Int16));
+    validate_spirv(&int16_bin.words);
 
     let telemetry_widened = full_profile.adapt(&LoweringObservation::Native16BitTiming {
         native_16bit_nanos: 240_000,
@@ -150,20 +177,7 @@ fn validates_fp16_int16_packed_and_demote_capabilities_strictly_honored() {
     let widened_spv = decode_spirv_module(&widened_bin.words);
     assert!(!has_capability(&widened_spv, Capability::Float16));
     assert!(!has_capability(&widened_spv, Capability::Int16));
-    validate_spirv_vulkan13(&widened_bin.words);
-
-    let mut no_packed = full_profile;
-    no_packed
-        .precision
-        .flags
-        .remove(PrecisionFlags::PACKED_16BIT_MATH);
-    let Ok(no_packed_bin) = emit_profile_via_registry(&module, &no_packed) else {
-        panic!("non-packed 16-bit fallback fragment must emit");
-    };
-    let no_packed_spv = decode_spirv_module(&no_packed_bin.words);
-    assert!(!has_capability(&no_packed_spv, Capability::Float16));
-    assert!(!has_capability(&no_packed_spv, Capability::Int16));
-    validate_spirv_vulkan13(&no_packed_bin.words);
+    validate_spirv(&widened_bin.words);
 
     let bare_caps = simulated_caps(sg, GpuFeatureFlags::empty());
     let mut forged = LoweringProfile::from_gpu_capabilities(&bare_caps);
@@ -179,7 +193,7 @@ fn validates_fp16_int16_packed_and_demote_capabilities_strictly_honored() {
         &bare_spv,
         Capability::DemoteToHelperInvocation
     ));
-    validate_spirv_vulkan13(&bare_bin.words);
+    validate_spirv(&bare_bin.words);
 }
 
 fn build_dual_output_fragment() -> IrModule {
@@ -208,7 +222,7 @@ fn build_dual_output_fragment() -> IrModule {
                         interpolation: InterpolationMode::Smooth,
                     },
                 ),
-                val(1, f32_t, IrOp::Const { bits: 0x3F00_0000 }),
+                val(1, f32_t, IrOp::Const { bits: 0x472A_E680 }),
                 val(
                     2,
                     f32_t,
@@ -229,10 +243,9 @@ fn build_dual_output_fragment() -> IrModule {
                 val(
                     4,
                     f32_t,
-                    IrOp::Fma {
-                        a: ValueId(3),
-                        b: ValueId(1),
-                        c: ValueId(1),
+                    IrOp::Unary {
+                        op: UnaryOp::Fract,
+                        value: ValueId(3),
                     },
                 ),
                 val(
@@ -266,9 +279,8 @@ fn build_dual_output_fragment() -> IrModule {
 }
 
 #[test]
-fn validates_tier1_vs_tier2_relaxed_8bit_fragment_precision() {
+fn validates_relaxed_precision_never_decorates_alu_and_honors_dual_src_blend_mask() {
     let module = build_dual_output_fragment();
-
     let caps = simulated_caps(
         subgroup_caps(32, Some(32), Some(32), SubgroupControlFlags::SIZE_CONTROL),
         GpuFeatureFlags::SHADER_FLOAT16
@@ -279,23 +291,49 @@ fn validates_tier1_vs_tier2_relaxed_8bit_fragment_precision() {
     let Ok(strict_bin) = emit_profile_via_registry(&module, &strict) else {
         panic!("strict fragment must emit");
     };
-    assert_eq!(count_relaxed_precision_decorations(&strict_bin.words), 0);
-    validate_spirv_vulkan13(&strict_bin.words);
+    assert!(relaxed_decorated_ids(&strict_bin.words).is_empty());
+    validate_spirv(&strict_bin.words);
 
     let rtvs = [PixelFormat::Rgba8UnormSrgb, PixelFormat::Rgba32Float];
-    let tier1 = strict
-        .for_tier(PipelineTier::Tier1FastLinked)
+    let relaxed = strict
+        .for_tier(PipelineTier::Tier2Optimized)
         .with_render_target_formats(&rtvs);
-    let Ok(tier1_bin) = emit_profile_via_registry(&module, &tier1) else {
-        panic!("tier1 relaxed fragment must emit");
+    let Ok(relaxed_bin) = emit_profile_via_registry(&module, &relaxed) else {
+        panic!("relaxed fragment must emit");
     };
-    assert_eq!(count_relaxed_precision_decorations(&tier1_bin.words), 2);
-    validate_spirv_vulkan13(&tier1_bin.words);
+    let relaxed_ids = relaxed_decorated_ids(&relaxed_bin.words);
+    assert_eq!(relaxed_ids.len(), 2);
+    let spv = decode_spirv_module(&relaxed_bin.words);
+    for inst in spv.functions[0]
+        .blocks
+        .iter()
+        .flat_map(|b| b.instructions.iter())
+    {
+        if matches!(inst.class.opcode, Op::FMul | Op::FSub | Op::ExtInst)
+            && let Some(id) = inst.result_id
+        {
+            assert!(!relaxed_ids.contains(&id));
+        }
+    }
+    validate_spirv(&relaxed_bin.words);
 
-    let tier2 = tier1.for_tier(PipelineTier::Tier2Optimized);
-    let Ok(tier2_bin) = emit_profile_via_registry(&module, &tier2) else {
-        panic!("tier2 register-pressure-aware fragment must emit");
+    let mut dual_src_rt0_8bit = strict;
+    dual_src_rt0_8bit.target = dual_src_rt0_8bit.target.with_dual_src_blend(true);
+    let dual_src_rt0_8bit = dual_src_rt0_8bit
+        .with_render_target_formats(&[PixelFormat::Rgba8Unorm, PixelFormat::Rgba32Float]);
+    let Ok(ds_8bit_bin) = emit_profile_via_registry(&module, &dual_src_rt0_8bit) else {
+        panic!("dual-source 8-bit RT0 fragment must emit");
     };
-    assert_eq!(count_relaxed_precision_decorations(&tier2_bin.words), 4);
-    validate_spirv_vulkan13(&tier2_bin.words);
+    assert_eq!(relaxed_decorated_ids(&ds_8bit_bin.words).len(), 4);
+    validate_spirv(&ds_8bit_bin.words);
+
+    let mut dual_src_rt0_f32 = strict;
+    dual_src_rt0_f32.target = dual_src_rt0_f32.target.with_dual_src_blend(true);
+    let dual_src_rt0_f32 = dual_src_rt0_f32
+        .with_render_target_formats(&[PixelFormat::Rgba32Float, PixelFormat::Rgba8Unorm]);
+    let Ok(ds_f32_bin) = emit_profile_via_registry(&module, &dual_src_rt0_f32) else {
+        panic!("dual-source f32 RT0 fragment must emit");
+    };
+    assert!(relaxed_decorated_ids(&ds_f32_bin.words).is_empty());
+    validate_spirv(&ds_f32_bin.words);
 }

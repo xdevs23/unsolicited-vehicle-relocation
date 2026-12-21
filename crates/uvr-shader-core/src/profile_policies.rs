@@ -3,6 +3,7 @@
 use bitflags::bitflags;
 use uvr_gfx_core::{PixelFormat, ShaderStage, SubgroupControlFlags};
 
+use crate::stage::WaveSize;
 use crate::target::LoweringTarget;
 
 bitflags! {
@@ -10,16 +11,13 @@ bitflags! {
     pub struct PrecisionFlags: u8 {
         const NATIVE_F16 = 1 << 0;
         const NATIVE_I16 = 1 << 1;
-        const PACKED_16BIT_MATH = 1 << 2;
-        const STORAGE_16BIT_ACCESS = 1 << 3;
     }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum RelaxedPrecisionMode {
     Strict,
-    FragmentOutputs,
-    RegisterPressureAware,
+    LowPrecisionFragmentOutputs,
 }
 
 impl RelaxedPrecisionMode {
@@ -27,8 +25,7 @@ impl RelaxedPrecisionMode {
     pub const fn tag(self) -> u8 {
         match self {
             Self::Strict => 0,
-            Self::FragmentOutputs => 1,
-            Self::RegisterPressureAware => 2,
+            Self::LowPrecisionFragmentOutputs => 1,
         }
     }
 
@@ -36,8 +33,7 @@ impl RelaxedPrecisionMode {
     pub const fn from_tag(tag: u8) -> Option<Self> {
         match tag {
             0 => Some(Self::Strict),
-            1 => Some(Self::FragmentOutputs),
-            2 => Some(Self::RegisterPressureAware),
+            1 => Some(Self::LowPrecisionFragmentOutputs),
             _ => None,
         }
     }
@@ -45,18 +41,21 @@ impl RelaxedPrecisionMode {
 
 #[must_use]
 pub const fn is_low_precision_render_target(format: PixelFormat) -> bool {
+    if format.is_uint() || format.is_sint() || format.is_depth_stencil() {
+        return false;
+    }
     matches!(
         format,
-        PixelFormat::Rgba8Unorm
-            | PixelFormat::Rgba8UnormSrgb
-            | PixelFormat::Rgba8Snorm
+        PixelFormat::R8Unorm
+            | PixelFormat::R8Snorm
+            | PixelFormat::A8Unorm
             | PixelFormat::Rg8Unorm
             | PixelFormat::Rg8Snorm
-            | PixelFormat::R8Unorm
-            | PixelFormat::R8Snorm
+            | PixelFormat::Rgba8Unorm
+            | PixelFormat::Rgba8UnormSrgb
+            | PixelFormat::Rgba8Snorm
             | PixelFormat::Bgra8Unorm
             | PixelFormat::Bgra8UnormSrgb
-            | PixelFormat::A8Unorm
             | PixelFormat::B5G6R5Unorm
             | PixelFormat::B5G5R5A1Unorm
             | PixelFormat::B4G4R4A4Unorm
@@ -80,12 +79,6 @@ impl PrecisionPolicy {
         if target.supports_int16() {
             bits |= PrecisionFlags::NATIVE_I16.bits();
         }
-        if target.supports_float16() && target.supports_int16() {
-            bits |= PrecisionFlags::PACKED_16BIT_MATH.bits();
-        }
-        if target.supports_storage_buffer_16bit_access() {
-            bits |= PrecisionFlags::STORAGE_16BIT_ACCESS.bits();
-        }
         Self {
             flags: PrecisionFlags::from_bits_truncate(bits),
             relaxed_precision: RelaxedPrecisionMode::Strict,
@@ -96,7 +89,7 @@ impl PrecisionPolicy {
     #[must_use]
     pub fn relaxed_mask_from_render_targets(formats: &[PixelFormat]) -> u8 {
         let mut mask = 0u8;
-        for (slot, &fmt) in formats.iter().take(8).enumerate() {
+        for (slot, &fmt) in formats.iter().take(u8::BITS as usize).enumerate() {
             if is_low_precision_render_target(fmt) {
                 mask |= 1u8 << slot;
             }
@@ -115,16 +108,6 @@ impl PrecisionPolicy {
     }
 
     #[must_use]
-    pub const fn packed_16bit_math(&self) -> bool {
-        self.flags.contains(PrecisionFlags::PACKED_16BIT_MATH)
-    }
-
-    #[must_use]
-    pub const fn storage_16bit_access(&self) -> bool {
-        self.flags.contains(PrecisionFlags::STORAGE_16BIT_ACCESS)
-    }
-
-    #[must_use]
     pub const fn sanitized_for(&self, target: &LoweringTarget) -> Self {
         let mut bits = self.flags.bits();
         if !target.supports_float16() {
@@ -133,17 +116,14 @@ impl PrecisionPolicy {
         if !target.supports_int16() {
             bits &= !PrecisionFlags::NATIVE_I16.bits();
         }
-        if (bits & PrecisionFlags::NATIVE_F16.bits()) == 0
-            || (bits & PrecisionFlags::NATIVE_I16.bits()) == 0
-        {
-            bits &= !PrecisionFlags::PACKED_16BIT_MATH.bits();
-        }
-        if !target.supports_storage_buffer_16bit_access() {
-            bits &= !PrecisionFlags::STORAGE_16BIT_ACCESS.bits();
-        }
+        let relaxed_precision = if self.relaxed_fragment_output_mask == 0 {
+            RelaxedPrecisionMode::Strict
+        } else {
+            self.relaxed_precision
+        };
         Self {
             flags: PrecisionFlags::from_bits_truncate(bits),
-            relaxed_precision: self.relaxed_precision,
+            relaxed_precision,
             relaxed_fragment_output_mask: self.relaxed_fragment_output_mask,
         }
     }
@@ -234,7 +214,7 @@ pub struct SubgroupPolicy {
 impl SubgroupPolicy {
     #[must_use]
     pub const fn from_target(target: &LoweringTarget) -> Self {
-        let wave_narrowing = if target.subgroup_max_bound() < 64 {
+        let wave_narrowing = if target.subgroup_max_bound() < WaveSize::Wave64.lanes() {
             WaveNarrowingPolicy::PreferNarrowing
         } else {
             WaveNarrowingPolicy::NativeFirst
@@ -409,8 +389,19 @@ impl ControlFlowPolicy {
 
     #[must_use]
     pub const fn sanitized_for(&self, target: &LoweringTarget) -> Self {
+        let branch_lowering =
+            if matches!(self.select_lowering, SelectLoweringPolicy::StructuredBranch)
+                && matches!(
+                    self.branch_lowering,
+                    BranchLoweringPolicy::PreferPredicatedSelect
+                )
+            {
+                BranchLoweringPolicy::PreferStructuredBranch
+            } else {
+                self.branch_lowering
+            };
         Self {
-            branch_lowering: self.branch_lowering,
+            branch_lowering,
             select_lowering: self.select_lowering,
             loop_control: self.loop_control,
             prefer_demote_to_helper: self.prefer_demote_to_helper

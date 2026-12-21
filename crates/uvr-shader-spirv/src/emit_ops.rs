@@ -430,7 +430,7 @@ impl Emitter<'_> {
                 cond,
                 if_true,
                 if_false,
-            } => self.emit_select_op(result_id, *cond, *if_true, *if_false, result_type),
+            } => self.emit_select_op(*cond, *if_true, *if_false, result_type),
             IrOp::Convert { value } => {
                 let (src_ty, v) = self.lookup(*value)?;
                 self.emit_lane_1(v, |this, x| this.emit_convert_word(src_ty, result_type, x))

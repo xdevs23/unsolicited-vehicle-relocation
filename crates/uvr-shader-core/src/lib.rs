@@ -71,8 +71,9 @@ pub use ir_verify::{IrVerifyError, verify_module};
 pub use profile::{
     AdaptationGoal, BranchLoweringPolicy, ControlFlowPolicy, FullSubgroupPolicy, LoopControlPolicy,
     LoweringObservation, LoweringProfile, ObservedProfileComparison, PolicyMeasurement,
-    PrecisionFlags, PrecisionPolicy, RelaxedPrecisionMode, SelectLoweringPolicy,
-    StageSubgroupWidth, SubgroupPolicy, WaveNarrowingPolicy, is_low_precision_render_target,
+    PrecisionFlags, PrecisionPolicy, ProfileDecodeError, RelaxedPrecisionMode,
+    SelectLoweringPolicy, StageSubgroupWidth, SubgroupPolicy, WaveNarrowingPolicy,
+    is_low_precision_render_target,
 };
 pub use stage::{
     BindingCount, CompareOp, InterpolationMode, MeshContract, MeshOutputParam, MeshOutputTopology,
@@ -137,14 +138,14 @@ pub trait IsaLifter: Send + Sync {
 }
 
 pub trait SpirvEmitter: Send + Sync {
-    fn emit(&self, module: &IrModule, target: &LoweringTarget) -> Result<SpirvBinary, ShaderError>;
-
     fn emit_with_profile(
         &self,
         module: &IrModule,
         profile: &LoweringProfile,
-    ) -> Result<SpirvBinary, ShaderError> {
-        self.emit(module, &profile.target)
+    ) -> Result<SpirvBinary, ShaderError>;
+
+    fn emit(&self, module: &IrModule, target: &LoweringTarget) -> Result<SpirvBinary, ShaderError> {
+        self.emit_with_profile(module, &LoweringProfile::from_target(*target))
     }
 }
 

@@ -11,7 +11,8 @@ use uvr_gfx_core::{
     ContentDigest, GraphicsDevice, PipelineResolver, PipelineResolverConfig, ShaderStage,
 };
 use uvr_shader_core::{
-    IrModule, LoweringTarget, ShaderError, ShaderStageTools, SpirvBinary, SpirvEmitter,
+    IrModule, LoweringProfile, LoweringTarget, ShaderError, ShaderStageTools, SpirvBinary,
+    SpirvEmitter,
 };
 
 use crate::bin_io::lowering_target_fingerprint;
@@ -143,7 +144,11 @@ struct NotifyingEmitter {
 }
 
 impl SpirvEmitter for NotifyingEmitter {
-    fn emit(&self, module: &IrModule, _: &LoweringTarget) -> Result<SpirvBinary, ShaderError> {
+    fn emit_with_profile(
+        &self,
+        module: &IrModule,
+        _: &LoweringProfile,
+    ) -> Result<SpirvBinary, ShaderError> {
         assert!(self.emits.fetch_add(1, Ordering::SeqCst) < usize::MAX);
         if self.target_stage.is_none_or(|st| st == module.stage) {
             assert!(self.notify.tell(()).is_ok());

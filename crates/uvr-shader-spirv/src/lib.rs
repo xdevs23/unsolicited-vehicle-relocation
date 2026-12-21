@@ -22,6 +22,7 @@ mod emit_mem;
 mod emit_mem_typed;
 mod emit_mesh;
 mod emit_ops;
+mod emit_select_branch;
 mod emit_subgroup;
 mod emit_subgroup_w64;
 mod policy;
@@ -90,17 +91,12 @@ mod tests_wave64_reduction;
 
 use uvr_registry_core::LayerStore;
 use uvr_shader_core::{
-    IrModule, LoweringProfile, LoweringTarget, ShaderError, SpirvBinary, SpirvEmitter,
-    SpirvEmitterSlot,
+    IrModule, LoweringProfile, ShaderError, SpirvBinary, SpirvEmitter, SpirvEmitterSlot,
 };
 
 struct SpirvIrEmitter;
 
 impl SpirvEmitter for SpirvIrEmitter {
-    fn emit(&self, module: &IrModule, target: &LoweringTarget) -> Result<SpirvBinary, ShaderError> {
-        emit_cfg::emit_module_with_profile(module, &LoweringProfile::from_target(*target))
-    }
-
     fn emit_with_profile(
         &self,
         module: &IrModule,

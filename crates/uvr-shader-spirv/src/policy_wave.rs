@@ -1,24 +1,42 @@
 // SPDX-License-Identifier: MIT
 
-use uvr_gfx_core::{PipelineStageMask, SubgroupControlFlags, SubgroupOperationFlags};
+use uvr_gfx_core::{SubgroupControlFlags, SubgroupOperationFlags};
 use uvr_shader_core::{
     EmissionErrorKind, FullSubgroupPolicy, IrModule, LoweringProfile, LoweringTarget, ShaderError,
     ShaderStage, StageSubgroupWidth, SubgroupPolicy, WaveNarrowingPolicy, WaveSize,
 };
 
 use crate::policy::{EmulateWorkgroupLayout, WaveLowering};
-use crate::policy_scan::{CrossHalfUsage, ModuleUsage};
+use crate::policy_scan::{CrossHalfUsage, ModuleUsage, WaveWidthSensitivity};
 use crate::types::{WAVE32_LANES, WAVE64_LANES};
 
-fn compute_full_subgroups(
+pub(crate) fn fits_workgroup_subgroup_limit(
     stage: ShaderStage,
     target: &LoweringTarget,
-    policy: &SubgroupPolicy,
+    local_size: [u32; 3],
+    eff_sg: u32,
+) -> bool {
+    if stage != ShaderStage::Compute {
+        return true;
+    }
+    let Some(max_subgroups) = target.max_compute_workgroup_subgroups else {
+        return true;
+    };
+    if eff_sg == 0 {
+        return true;
+    }
+    let total_threads =
+        u64::from(local_size[0]) * u64::from(local_size[1]) * u64::from(local_size[2]);
+    total_threads.div_ceil(u64::from(eff_sg)) <= u64::from(max_subgroups)
+}
+
+fn supports_full_subgroups_for_workgroup(
+    stage: ShaderStage,
+    target: &LoweringTarget,
     wg_x: u32,
     eff_sg: u32,
 ) -> bool {
-    policy.full_subgroups == FullSubgroupPolicy::WhenDivisible
-        && stage == ShaderStage::Compute
+    stage == ShaderStage::Compute
         && target
             .subgroup_controls
             .contains(SubgroupControlFlags::COMPUTE_FULL_SUBGROUPS)
@@ -41,6 +59,21 @@ fn workgroup_thread_count(workgroup_size: [u32; 3]) -> Option<u32> {
         return None;
     }
     wg_x.checked_mul(wg_y)?.checked_mul(wg_z)
+}
+
+fn is_lane_count_invariant_for_narrowing(module: &IrModule, usage: &ModuleUsage) -> bool {
+    if usage.subgroup_usage.cross_half != CrossHalfUsage::None {
+        return false;
+    }
+    match usage.subgroup_usage.width_sensitivity {
+        WaveWidthSensitivity::Invariant => true,
+        WaveWidthSensitivity::LaneIdOnly => {
+            module.stage == ShaderStage::Compute
+                && workgroup_thread_count(module.workgroup_size)
+                    .is_some_and(|threads| threads <= WAVE32_LANES)
+        }
+        WaveWidthSensitivity::WaveWidthDependent => false,
+    }
 }
 
 fn compute_emulate_layout(workgroup_size: [u32; 3]) -> Option<(EmulateWorkgroupLayout, [u32; 3])> {
@@ -89,10 +122,10 @@ fn resolve_wave64_narrowing(
     target: &LoweringTarget,
     policy: &SubgroupPolicy,
     usage: &ModuleUsage,
-    min_sub: u32,
-    max_sub: u32,
-    can_require_size: bool,
+    can_require_w32: bool,
 ) -> Option<WavePlan> {
+    let min_sub = target.subgroup_min_bound();
+    let max_sub = target.subgroup_max_bound();
     if module.stage != ShaderStage::Compute
         || usage.subgroup_usage.cross_half == CrossHalfUsage::LaneIndex
         || min_sub > WAVE32_LANES
@@ -105,7 +138,7 @@ fn resolve_wave64_narrowing(
     if threads > WAVE32_LANES {
         return None;
     }
-    let explicit_w32_pin = can_require_size
+    let explicit_w32_pin = can_require_w32
         && policy.stage_width(module.stage) == StageSubgroupWidth::PreferWidth(WAVE32_LANES);
     if threads <= min_sub && !explicit_w32_pin {
         return Some(WavePlan {
@@ -116,7 +149,7 @@ fn resolve_wave64_narrowing(
             local_size: module.workgroup_size,
         });
     }
-    if !can_require_size {
+    if !can_require_w32 {
         return None;
     }
     let [_, wg_y, wg_z] = module.workgroup_size;
@@ -126,13 +159,16 @@ fn resolve_wave64_narrowing(
     } else {
         [threads, 1, 1]
     };
+    if !fits_workgroup_subgroup_limit(module.stage, target, local_size, WAVE32_LANES) {
+        return None;
+    }
     let lowering = if is_1d {
         WaveLowering::RequireNative(WAVE32_LANES)
     } else {
         WaveLowering::NarrowWave64ToWave32
     };
     let require_full_subgroups =
-        compute_full_subgroups(module.stage, target, policy, local_size[0], WAVE32_LANES);
+        supports_full_subgroups_for_workgroup(module.stage, target, local_size[0], WAVE32_LANES);
     Some(WavePlan {
         lowering,
         required_subgroup_size: Some(WAVE32_LANES),
@@ -147,20 +183,20 @@ fn resolve_non_compute_wave32_narrowing(
     target: &LoweringTarget,
     usage: &ModuleUsage,
     default_local_size: [u32; 3],
-    min_sub: u32,
-    max_sub: u32,
-    can_require_size: bool,
+    can_require_w32: bool,
 ) -> Option<WavePlan> {
+    let min_sub = target.subgroup_min_bound();
+    let max_sub = target.subgroup_max_bound();
     if module.stage != ShaderStage::Compute
         && usage.subgroup_usage.cross_half != CrossHalfUsage::LaneIndex
         && min_sub <= WAVE32_LANES
         && WAVE32_LANES <= max_sub
-        && (min_sub == max_sub || can_require_size || target.subgroup_size == WAVE32_LANES)
+        && (min_sub == max_sub || can_require_w32 || target.subgroup_size == WAVE32_LANES)
         && target.subgroup_operations.contains(usage.subgroup_ops)
     {
         return Some(WavePlan {
             lowering: WaveLowering::RequireNative(WAVE32_LANES),
-            required_subgroup_size: can_require_size.then_some(WAVE32_LANES),
+            required_subgroup_size: can_require_w32.then_some(WAVE32_LANES),
             require_full_subgroups: false,
             workgroup_x_divisor: 1,
             local_size: default_local_size,
@@ -175,27 +211,22 @@ fn resolve_wave64_fallback(
     policy: &SubgroupPolicy,
     usage: &mut ModuleUsage,
     default_local_size: [u32; 3],
-    can_require_size: bool,
+    can_require_w32: bool,
 ) -> Option<WavePlan> {
     if module.wave_size != WaveSize::Wave64 {
         return None;
     }
     let stage = module.stage;
-    let min_sub = target.subgroup_min_bound();
-    let max_sub = target.subgroup_max_bound();
     let allow_narrowing = policy.wave_narrowing != WaveNarrowingPolicy::EmulateOnly;
 
     let mut emu_ops = usage.subgroup_ops;
     if usage.subgroup_ops.contains(SubgroupOperationFlags::BALLOT) {
         emu_ops.insert(SubgroupOperationFlags::SHUFFLE);
     }
-    let can_pin_wave32_full = target.subgroup_controls.contains(
-        SubgroupControlFlags::SIZE_CONTROL | SubgroupControlFlags::COMPUTE_FULL_SUBGROUPS,
-    ) && target
-        .subgroup_required_size_stages
-        .contains(PipelineStageMask::COMPUTE)
-        && min_sub <= WAVE32_LANES
-        && WAVE32_LANES <= max_sub;
+    let can_pin_wave32_full = target
+        .subgroup_controls
+        .contains(SubgroupControlFlags::COMPUTE_FULL_SUBGROUPS)
+        && target.supports_required_subgroup_size(ShaderStage::Compute, WAVE32_LANES);
 
     let can_emulate = stage == ShaderStage::Compute
         && can_pin_wave32_full
@@ -208,15 +239,7 @@ fn resolve_wave64_fallback(
     }
 
     if allow_narrowing
-        && let Some(plan) = resolve_wave64_narrowing(
-            module,
-            target,
-            policy,
-            usage,
-            min_sub,
-            max_sub,
-            can_require_size,
-        )
+        && let Some(plan) = resolve_wave64_narrowing(module, target, policy, usage, can_require_w32)
     {
         return Some(plan);
     }
@@ -234,9 +257,7 @@ fn resolve_wave64_fallback(
             target,
             usage,
             default_local_size,
-            min_sub,
-            max_sub,
-            can_require_size,
+            can_require_w32,
         );
     }
 
@@ -251,13 +272,18 @@ fn resolve_preferred_no_subgroup_plan(
 ) -> WavePlan {
     let stage = module.stage;
     let preferred = match policy.stage_width(stage) {
-        StageSubgroupWidth::PreferWidth(w) if target.supports_required_subgroup_size(stage, w) => {
+        StageSubgroupWidth::PreferWidth(w)
+            if target.supports_required_subgroup_size(stage, w)
+                && fits_workgroup_subgroup_limit(stage, target, default_local_size, w) =>
+        {
             Some(w)
         }
         StageSubgroupWidth::Auto | StageSubgroupWidth::PreferWidth(_) => None,
     };
-    let require_full_subgroups = preferred
-        .is_some_and(|w| compute_full_subgroups(stage, target, policy, default_local_size[0], w));
+    let require_full_subgroups = preferred.is_some_and(|w| {
+        policy.full_subgroups == FullSubgroupPolicy::WhenDivisible
+            && supports_full_subgroups_for_workgroup(stage, target, default_local_size[0], w)
+    });
     WavePlan {
         lowering: WaveLowering::AnySubgroup,
         required_subgroup_size: preferred,
@@ -273,36 +299,38 @@ fn try_prefer_wave32_narrowing(
     policy: &SubgroupPolicy,
     usage: &ModuleUsage,
     default_local_size: [u32; 3],
-    can_require_size: bool,
+    can_require_w32: bool,
 ) -> Option<WavePlan> {
     if module.wave_size != WaveSize::Wave64
         || policy.wave_narrowing != WaveNarrowingPolicy::PreferNarrowing
         || policy.stage_width(module.stage) != StageSubgroupWidth::PreferWidth(WAVE32_LANES)
+        || !is_lane_count_invariant_for_narrowing(module, usage)
     {
         return None;
     }
-    let min_sub = target.subgroup_min_bound();
-    let max_sub = target.subgroup_max_bound();
-    resolve_wave64_narrowing(
-        module,
-        target,
-        policy,
-        usage,
-        min_sub,
-        max_sub,
-        can_require_size,
-    )
-    .or_else(|| {
-        resolve_non_compute_wave32_narrowing(
-            module,
+    if let Some(plan) = resolve_wave64_narrowing(module, target, policy, usage, can_require_w32) {
+        return Some(plan);
+    }
+    if module.stage == ShaderStage::Compute
+        && can_require_w32
+        && target.subgroup_operations.contains(usage.subgroup_ops)
+        && fits_workgroup_subgroup_limit(module.stage, target, default_local_size, WAVE32_LANES)
+    {
+        let require_full_subgroups = supports_full_subgroups_for_workgroup(
+            module.stage,
             target,
-            usage,
-            default_local_size,
-            min_sub,
-            max_sub,
-            can_require_size,
-        )
-    })
+            default_local_size[0],
+            WAVE32_LANES,
+        );
+        return Some(WavePlan {
+            lowering: WaveLowering::RequireNative(WAVE32_LANES),
+            required_subgroup_size: Some(WAVE32_LANES),
+            require_full_subgroups,
+            workgroup_x_divisor: 1,
+            local_size: default_local_size,
+        });
+    }
+    resolve_non_compute_wave32_narrowing(module, target, usage, default_local_size, can_require_w32)
 }
 
 pub(crate) fn resolve_wave_lowering(
@@ -366,10 +394,8 @@ pub(crate) fn resolve_wave_lowering(
     let min_sub = target.subgroup_min_bound();
     let max_sub = target.subgroup_max_bound();
     let requested = module.wave_size.lanes();
-    let can_require_size = target
-        .subgroup_controls
-        .contains(SubgroupControlFlags::SIZE_CONTROL)
-        && target.subgroup_required_size_stages.contains(stage_mask);
+    let can_require_requested = target.supports_required_subgroup_size(stage, requested);
+    let can_require_w32 = target.supports_required_subgroup_size(stage, WAVE32_LANES);
 
     if let Some(plan) = try_prefer_wave32_narrowing(
         module,
@@ -377,20 +403,20 @@ pub(crate) fn resolve_wave_lowering(
         policy,
         usage,
         default_local_size,
-        can_require_size,
+        can_require_w32,
     ) {
         return Ok(plan);
     }
 
     if requested >= min_sub
         && requested <= max_sub
-        && (min_sub == max_sub || can_require_size || requested == target.subgroup_size)
+        && (min_sub == max_sub || can_require_requested || requested == target.subgroup_size)
         && target.subgroup_operations.contains(usage.subgroup_ops)
     {
-        let req_size = can_require_size.then_some(requested);
+        let req_size = can_require_requested.then_some(requested);
         let eff_sg = req_size.unwrap_or(target.subgroup_size);
         let require_full_subgroups =
-            compute_full_subgroups(stage, target, policy, module.workgroup_size[0], eff_sg);
+            supports_full_subgroups_for_workgroup(stage, target, module.workgroup_size[0], eff_sg);
         return Ok(WavePlan {
             lowering: WaveLowering::RequireNative(requested),
             required_subgroup_size: req_size,
@@ -406,7 +432,7 @@ pub(crate) fn resolve_wave_lowering(
         policy,
         usage,
         default_local_size,
-        can_require_size,
+        can_require_w32,
     ) {
         return Ok(plan);
     }

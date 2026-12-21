@@ -13,7 +13,7 @@ use uvr_gfx_core::{
 use uvr_registry_core::LayerStore;
 use uvr_shader_core::{
     BindingCount, BlockId, ContainerDecoder, DecodedContainer, ImageDim, ImageOffset,
-    ImageSampleLod, IrBlock, IrInst, IrModule, IrOp, IrType, IsaLifter, LoweringTarget,
+    ImageSampleLod, IrBlock, IrInst, IrModule, IrOp, IrType, IsaLifter, LoweringProfile,
     PipelineCompilerSlot, RegisterContract, ResourceBinding, ResourceKind, ScalarType, ShaderError,
     ShaderStageTools, SpirvBinary, SpirvEmitter, ValueId, WaveSize,
 };
@@ -214,7 +214,11 @@ struct RecordingEmitter {
 }
 
 impl SpirvEmitter for RecordingEmitter {
-    fn emit(&self, module: &IrModule, _: &LoweringTarget) -> Result<SpirvBinary, ShaderError> {
+    fn emit_with_profile(
+        &self,
+        module: &IrModule,
+        _: &LoweringProfile,
+    ) -> Result<SpirvBinary, ShaderError> {
         let entry = (module.stage, sampler_op_bindings(module));
         self.emitted.modify(|prev| {
             let mut next = prev.clone();

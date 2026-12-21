@@ -20,7 +20,7 @@ use uvr_gfx_core::{
 use uvr_registry_core::LayerStore;
 use uvr_shader_core::{
     BindingCount, BlockId, ContainerDecoder, DecodedContainer, IrBlock, IrModule, IsaLifter,
-    LoweringTarget, PipelineCompilerSlot, RegisterContract, ResourceBinding, ResourceKind,
+    LoweringProfile, PipelineCompilerSlot, RegisterContract, ResourceBinding, ResourceKind,
     ShaderError, ShaderStageTools, SpirvBinary, SpirvEmitter, WaveSize,
 };
 
@@ -262,7 +262,11 @@ impl IsaLifter for StubLifter {
 
 struct StubEmitter(Arc<AtomicUsize>);
 impl SpirvEmitter for StubEmitter {
-    fn emit(&self, module: &IrModule, _: &LoweringTarget) -> Result<SpirvBinary, ShaderError> {
+    fn emit_with_profile(
+        &self,
+        module: &IrModule,
+        _: &LoweringProfile,
+    ) -> Result<SpirvBinary, ShaderError> {
         assert!(self.0.fetch_add(1, Ordering::SeqCst) < usize::MAX);
         Ok(SpirvBinary {
             stage: module.stage,

@@ -32,22 +32,12 @@ impl Emitter<'_> {
         self.builder
             .branch_conditional(cond, then_label, merge_label, [])
             .map_err(|_| self.err(EmissionErrorKind::BuilderFailed))?;
-        let entered = self
-            .builder
-            .begin_block(Some(then_label))
-            .map_err(|_| self.err(EmissionErrorKind::BuilderFailed))?;
-        debug_assert_eq!(entered, then_label);
-        self.current_label = then_label;
+        self.begin_labeled_block(then_label)?;
         body(self)?;
         self.builder
             .branch(merge_label)
             .map_err(|_| self.err(EmissionErrorKind::BuilderFailed))?;
-        let merged = self
-            .builder
-            .begin_block(Some(merge_label))
-            .map_err(|_| self.err(EmissionErrorKind::BuilderFailed))?;
-        debug_assert_eq!(merged, merge_label);
-        self.current_label = merge_label;
+        self.begin_labeled_block(merge_label)?;
         Ok(())
     }
 
@@ -80,23 +70,13 @@ impl Emitter<'_> {
         self.builder
             .branch_conditional(cond, then_label, merge_label, [])
             .map_err(|_| self.err(EmissionErrorKind::BuilderFailed))?;
-        let entered = self
-            .builder
-            .begin_block(Some(then_label))
-            .map_err(|_| self.err(EmissionErrorKind::BuilderFailed))?;
-        debug_assert_eq!(entered, then_label);
-        self.current_label = then_label;
+        self.begin_labeled_block(then_label)?;
         let val = body(self)?;
         let then_exit = self.current_label;
         self.builder
             .branch(merge_label)
             .map_err(|_| self.err(EmissionErrorKind::BuilderFailed))?;
-        let merged = self
-            .builder
-            .begin_block(Some(merge_label))
-            .map_err(|_| self.err(EmissionErrorKind::BuilderFailed))?;
-        debug_assert_eq!(merged, merge_label);
-        self.current_label = merge_label;
+        self.begin_labeled_block(merge_label)?;
         self.builder
             .phi(res_ty, None, [(val, then_exit), (zero, pre_label)])
             .map_err(|_| self.err(EmissionErrorKind::BuilderFailed))
@@ -415,20 +395,11 @@ impl Emitter<'_> {
         self.builder
             .branch_conditional(cond, kill_label, merge_label, [])
             .map_err(|_| self.err(EmissionErrorKind::BuilderFailed))?;
-        let entered = self
-            .builder
-            .begin_block(Some(kill_label))
-            .map_err(|_| self.err(EmissionErrorKind::BuilderFailed))?;
-        debug_assert_eq!(entered, kill_label);
+        self.begin_labeled_block(kill_label)?;
         self.builder
             .kill()
             .map_err(|_| self.err(EmissionErrorKind::BuilderFailed))?;
-        let merged = self
-            .builder
-            .begin_block(Some(merge_label))
-            .map_err(|_| self.err(EmissionErrorKind::BuilderFailed))?;
-        debug_assert_eq!(merged, merge_label);
-        self.current_label = merge_label;
+        self.begin_labeled_block(merge_label)?;
         Ok(())
     }
 

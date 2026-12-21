@@ -7,6 +7,7 @@ use uvr_shader_core::{
 };
 
 use crate::policy::LoweringPlan;
+use crate::policy_precision::decorate_relaxed_word;
 use crate::policy_scan::HelperInvocationUsage;
 use crate::resources::{InterfaceVar, Resources};
 use crate::types::TypeCache;
@@ -209,7 +210,7 @@ pub fn declare_io_and_builtins(
             builder.decorate(var, Decoration::Location, [Operand::LiteralBit32(location)]);
         }
         if stage == ShaderStage::Fragment && plan.relaxed_outputs.contains(&location) {
-            builder.decorate(var, Decoration::RelaxedPrecision, []);
+            decorate_relaxed_word(builder, var);
         }
         res.interface_vars.push(var);
         res.outputs

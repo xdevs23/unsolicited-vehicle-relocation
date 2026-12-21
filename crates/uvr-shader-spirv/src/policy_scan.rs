@@ -9,7 +9,10 @@ use uvr_shader_core::{
     ShaderStage, SubgroupOp, ValueId,
 };
 
-use crate::policy_scan_broadcast::{NarrowBroadcastIdentity, collect_narrow_broadcast_identities};
+pub(crate) use crate::policy_scan_broadcast::{
+    CrossHalfUsage, NarrowBroadcastIdentity, SubgroupUsage, WaveWidthSensitivity,
+};
+use crate::policy_scan_broadcast::{collect_narrow_broadcast_identities, scan_subgroup_op};
 pub(crate) use crate::policy_scan_image::resolve_loaded_texture_binding;
 use crate::policy_scan_image::{ImageScanScratch, finalize_image_usage, scan_image_op};
 use crate::types::WAVE32_LANES;
@@ -26,29 +29,6 @@ pub struct TextureUsage {
 pub struct ImageCapabilityUsage {
     pub dynamic_gather_offset: bool,
     pub image_query: bool,
-}
-
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub enum CrossHalfUsage {
-    #[default]
-    None,
-    ActiveLanes,
-    LaneIndex,
-}
-
-impl CrossHalfUsage {
-    fn note(&mut self, observed: Self) {
-        if *self == Self::None || observed == Self::LaneIndex {
-            *self = observed;
-        }
-    }
-}
-
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub struct SubgroupUsage {
-    pub full_ops: bool,
-    pub quad_ops: bool,
-    pub cross_half: CrossHalfUsage,
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -144,89 +124,6 @@ pub(crate) fn require_val_type(
     })
 }
 
-fn scan_subgroup_op(
-    ctx: &ScanCtx<'_>,
-    usage: &mut ModuleUsage,
-    result: Option<ValueId>,
-    sub_op: SubgroupOp,
-    args: &[ValueId],
-) {
-    match sub_op {
-        SubgroupOp::QuadSwapX
-        | SubgroupOp::QuadSwapY
-        | SubgroupOp::QuadSwapDiagonal
-        | SubgroupOp::QuadBroadcast => {
-            usage.subgroup_usage.quad_ops = true;
-            usage
-                .subgroup_ops
-                .insert(SubgroupOperationFlags::BASIC | SubgroupOperationFlags::QUAD);
-        }
-        SubgroupOp::Ballot => {
-            usage.subgroup_usage.full_ops = true;
-            usage
-                .subgroup_ops
-                .insert(SubgroupOperationFlags::BASIC | SubgroupOperationFlags::BALLOT);
-        }
-        SubgroupOp::Broadcast => {
-            usage.subgroup_usage.full_ops = true;
-            let below_w32 = args
-                .get(1)
-                .and_then(|&lane| const_uint_value(ctx.const_ints, lane))
-                .is_some_and(|lane| lane < u64::from(WAVE32_LANES));
-            let narrow_reduction =
-                result.is_some_and(|id| usage.narrow_broadcast_identities.contains_key(&id));
-            let kind = if below_w32 || narrow_reduction {
-                CrossHalfUsage::ActiveLanes
-            } else {
-                CrossHalfUsage::LaneIndex
-            };
-            usage.subgroup_usage.cross_half.note(kind);
-            usage
-                .subgroup_ops
-                .insert(SubgroupOperationFlags::BASIC | SubgroupOperationFlags::BALLOT);
-        }
-        SubgroupOp::BroadcastFirst => {
-            usage.subgroup_usage.full_ops = true;
-            usage
-                .subgroup_ops
-                .insert(SubgroupOperationFlags::BASIC | SubgroupOperationFlags::BALLOT);
-            if args.len() >= 2 {
-                usage.subgroup_ops.insert(SubgroupOperationFlags::SHUFFLE);
-            }
-        }
-        SubgroupOp::Shuffle => {
-            usage.subgroup_usage.full_ops = true;
-            usage
-                .subgroup_usage
-                .cross_half
-                .note(CrossHalfUsage::LaneIndex);
-            usage
-                .subgroup_ops
-                .insert(SubgroupOperationFlags::BASIC | SubgroupOperationFlags::SHUFFLE);
-        }
-        SubgroupOp::IntraHalfShuffle => {
-            usage.subgroup_usage.full_ops = true;
-            usage
-                .subgroup_ops
-                .insert(SubgroupOperationFlags::BASIC | SubgroupOperationFlags::SHUFFLE);
-        }
-        SubgroupOp::Any | SubgroupOp::All => {
-            usage.subgroup_usage.full_ops = true;
-            usage
-                .subgroup_usage
-                .cross_half
-                .note(CrossHalfUsage::ActiveLanes);
-            usage
-                .subgroup_ops
-                .insert(SubgroupOperationFlags::BASIC | SubgroupOperationFlags::VOTE);
-        }
-        SubgroupOp::LaneId => {
-            usage.subgroup_usage.full_ops = true;
-            usage.subgroup_ops.insert(SubgroupOperationFlags::BASIC);
-        }
-    }
-}
-
 pub(crate) fn const_uint_value(
     const_ints: &BTreeMap<ValueId, (ScalarType, u64)>,
     id: ValueId,
@@ -291,7 +188,9 @@ fn scan_io_op(
         }
         IrOp::LoadBuiltIn(kind) => {
             if *kind == BuiltInKind::SubgroupLocalInvocationId {
-                usage.subgroup_usage.full_ops = true;
+                usage
+                    .subgroup_usage
+                    .note_full_op(WaveWidthSensitivity::LaneIdOnly);
                 usage.subgroup_ops.insert(SubgroupOperationFlags::BASIC);
             }
             if !usage.loaded_builtins.contains_key(kind) {

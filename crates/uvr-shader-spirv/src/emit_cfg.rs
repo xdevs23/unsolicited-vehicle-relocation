@@ -243,7 +243,7 @@ impl Emitter<'_> {
             other => {
                 let emitted = self.emit_value_op(other, inst.result, inst.result_type)?;
                 if let Some(res_id) = inst.result {
-                    self.decorate_relaxed_result(res_id, other, emitted);
+                    self.decorate_relaxed_value(res_id, emitted);
                     self.values.extend([(res_id, (inst.result_type, emitted))]);
                 }
                 Ok(false)
@@ -255,12 +255,7 @@ impl Emitter<'_> {
         self.current_block = block.id;
         self.block_resolved_va.clear();
         let entry = self.entry_label(block.id)?;
-        let entered = self
-            .builder
-            .begin_block(Some(entry))
-            .map_err(|_| self.err(EmissionErrorKind::BuilderFailed))?;
-        debug_assert_eq!(entered, entry);
-        self.current_label = entry;
+        self.begin_labeled_block(entry)?;
 
         self.emit_block_phis(block)?;
         if block.id == self.module.entry_block {
@@ -299,12 +294,7 @@ impl Emitter<'_> {
             self.builder
                 .branch(body_label)
                 .map_err(|_| self.err(EmissionErrorKind::BuilderFailed))?;
-            let entered_body = self
-                .builder
-                .begin_block(Some(body_label))
-                .map_err(|_| self.err(EmissionErrorKind::BuilderFailed))?;
-            debug_assert_eq!(entered_body, body_label);
-            self.current_label = body_label;
+            self.begin_labeled_block(body_label)?;
             emitted_loop_merge = true;
         }
 
@@ -329,11 +319,7 @@ impl Emitter<'_> {
         }
 
         if let Some(cont_label) = synthetic_continue {
-            let entered_cont = self
-                .builder
-                .begin_block(Some(cont_label))
-                .map_err(|_| self.err(EmissionErrorKind::BuilderFailed))?;
-            debug_assert_eq!(entered_cont, cont_label);
+            self.begin_labeled_block(cont_label)?;
             self.builder
                 .branch(entry)
                 .map_err(|_| self.err(EmissionErrorKind::BuilderFailed))?;

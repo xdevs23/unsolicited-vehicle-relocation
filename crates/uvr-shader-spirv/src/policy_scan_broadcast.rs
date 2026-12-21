@@ -2,13 +2,127 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use uvr_gfx_core::SubgroupOperationFlags;
 use uvr_shader_core::{
     BinaryOp, IrInst, IrModule, IrOp, IrType, ScalarType, SubgroupOp, ValueId, WaveSize,
 };
 
 use crate::emit_cast::{bit_width, is_float};
-use crate::policy_scan::const_uint_value;
+use crate::policy_scan::{ModuleUsage, ScanCtx, const_uint_value};
 use crate::types::WAVE32_LANES;
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum CrossHalfUsage {
+    #[default]
+    None,
+    ActiveLanes,
+    LaneIndex,
+}
+
+impl CrossHalfUsage {
+    pub(crate) fn note(&mut self, observed: Self) {
+        if *self == Self::None || observed == Self::LaneIndex {
+            *self = observed;
+        }
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum WaveWidthSensitivity {
+    #[default]
+    Invariant,
+    LaneIdOnly,
+    WaveWidthDependent,
+}
+
+impl WaveWidthSensitivity {
+    pub(crate) fn note(&mut self, observed: Self) {
+        if *self == Self::Invariant || observed == Self::WaveWidthDependent {
+            *self = observed;
+        }
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct SubgroupUsage {
+    pub full_ops: bool,
+    pub quad_ops: bool,
+    pub width_sensitivity: WaveWidthSensitivity,
+    pub cross_half: CrossHalfUsage,
+}
+
+impl SubgroupUsage {
+    pub(crate) fn note_full_op(&mut self, sensitivity: WaveWidthSensitivity) {
+        self.full_ops = true;
+        self.width_sensitivity.note(sensitivity);
+    }
+}
+
+pub(crate) fn scan_subgroup_op(
+    ctx: &ScanCtx<'_>,
+    usage: &mut ModuleUsage,
+    result: Option<ValueId>,
+    sub_op: SubgroupOp,
+    args: &[ValueId],
+) {
+    let sg = &mut usage.subgroup_usage;
+    let ops = match sub_op {
+        SubgroupOp::QuadSwapX
+        | SubgroupOp::QuadSwapY
+        | SubgroupOp::QuadSwapDiagonal
+        | SubgroupOp::QuadBroadcast => {
+            sg.quad_ops = true;
+            SubgroupOperationFlags::BASIC | SubgroupOperationFlags::QUAD
+        }
+        SubgroupOp::Ballot => {
+            sg.note_full_op(WaveWidthSensitivity::WaveWidthDependent);
+            SubgroupOperationFlags::BASIC | SubgroupOperationFlags::BALLOT
+        }
+        SubgroupOp::Broadcast => {
+            sg.note_full_op(WaveWidthSensitivity::WaveWidthDependent);
+            let below_w32 = args
+                .get(1)
+                .and_then(|&lane| const_uint_value(ctx.const_ints, lane))
+                .is_some_and(|lane| lane < u64::from(WAVE32_LANES));
+            let narrow_reduction =
+                result.is_some_and(|id| usage.narrow_broadcast_identities.contains_key(&id));
+            let kind = if below_w32 || narrow_reduction {
+                CrossHalfUsage::ActiveLanes
+            } else {
+                CrossHalfUsage::LaneIndex
+            };
+            sg.cross_half.note(kind);
+            SubgroupOperationFlags::BASIC | SubgroupOperationFlags::BALLOT
+        }
+        SubgroupOp::BroadcastFirst => {
+            sg.note_full_op(WaveWidthSensitivity::WaveWidthDependent);
+            let mut flags = SubgroupOperationFlags::BASIC | SubgroupOperationFlags::BALLOT;
+            if args.len() >= 2 {
+                flags.insert(SubgroupOperationFlags::SHUFFLE);
+            }
+            flags
+        }
+        SubgroupOp::Shuffle => {
+            sg.note_full_op(WaveWidthSensitivity::WaveWidthDependent);
+            sg.cross_half.note(CrossHalfUsage::LaneIndex);
+            SubgroupOperationFlags::BASIC | SubgroupOperationFlags::SHUFFLE
+        }
+        SubgroupOp::IntraHalfShuffle => {
+            sg.note_full_op(WaveWidthSensitivity::Invariant);
+            SubgroupOperationFlags::BASIC | SubgroupOperationFlags::SHUFFLE
+        }
+        SubgroupOp::Any | SubgroupOp::All => {
+            sg.note_full_op(WaveWidthSensitivity::WaveWidthDependent);
+            sg.cross_half.note(CrossHalfUsage::ActiveLanes);
+            SubgroupOperationFlags::BASIC | SubgroupOperationFlags::VOTE
+        }
+        SubgroupOp::LaneId => {
+            sg.note_full_op(WaveWidthSensitivity::LaneIdOnly);
+            SubgroupOperationFlags::BASIC
+        }
+    };
+    usage.subgroup_ops.insert(ops);
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NarrowBroadcastIdentity {

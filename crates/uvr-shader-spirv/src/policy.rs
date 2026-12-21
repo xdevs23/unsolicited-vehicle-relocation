@@ -8,9 +8,9 @@ use uvr_shader_core::{
     LoweringProfile, LoweringTarget, SelectLoweringPolicy, ShaderError, ShaderStage, ValueId,
 };
 
-use crate::policy_precision::{compute_relaxed_precision, scan_packed_16bit_vectors};
+use crate::policy_precision::compute_relaxed_precision;
 use crate::policy_scan::{ModuleUsage, scan_module};
-use crate::policy_wave::resolve_wave_lowering;
+use crate::policy_wave::{fits_workgroup_subgroup_limit, resolve_wave_lowering};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EmulateWorkgroupLayout {
@@ -217,16 +217,11 @@ fn resolve_active_features(
     usage: &ModuleUsage,
     profile: &LoweringProfile,
 ) -> LoweringFeatureFlags {
-    let packed = scan_packed_16bit_vectors(module);
     let mut active_features = usage.feature_needs.intersection(profile.target.features);
-    if !profile.precision.native_f16()
-        || (packed.float_vectors && !profile.precision.packed_16bit_math())
-    {
+    if !profile.precision.native_f16() {
         active_features.remove(LoweringFeatureFlags::FLOAT16);
     }
-    if !profile.precision.native_i16()
-        || (packed.int_vectors && !profile.precision.packed_16bit_math())
-    {
+    if !profile.precision.native_i16() {
         active_features.remove(LoweringFeatureFlags::INT16);
     }
     if !profile.control_flow.prefer_demote_to_helper {
@@ -241,13 +236,18 @@ fn resolve_active_features(
 const fn resolve_control_hints(
     profile: &LoweringProfile,
 ) -> (SelectionControl, SelectionControl, LoopControl) {
-    let (selection_control, guarded_selection_control) = match profile.control_flow.branch_lowering
-    {
-        BranchLoweringPolicy::DriverDefault => (SelectionControl::NONE, SelectionControl::NONE),
-        BranchLoweringPolicy::PreferPredicatedSelect => {
+    let (selection_control, guarded_selection_control) = match (
+        profile.control_flow.branch_lowering,
+        profile.control_flow.select_lowering,
+    ) {
+        (BranchLoweringPolicy::DriverDefault, _) => {
+            (SelectionControl::NONE, SelectionControl::NONE)
+        }
+        (BranchLoweringPolicy::PreferPredicatedSelect, SelectLoweringPolicy::PredicatedSelect) => {
             (SelectionControl::FLATTEN, SelectionControl::NONE)
         }
-        BranchLoweringPolicy::PreferStructuredBranch => (
+        (BranchLoweringPolicy::PreferPredicatedSelect, SelectLoweringPolicy::StructuredBranch)
+        | (BranchLoweringPolicy::PreferStructuredBranch, _) => (
             SelectionControl::DONT_FLATTEN,
             SelectionControl::DONT_FLATTEN,
         ),
@@ -303,21 +303,12 @@ pub fn plan_lowering_with_profile(
     validate_required_target_features(stage, &usage, target)?;
 
     let local_size = wave.local_size;
-    if stage == ShaderStage::Compute
-        && let Some(max_subgroups) = target.max_compute_workgroup_subgroups
-    {
-        let eff_sg = wave.required_subgroup_size.unwrap_or(target.subgroup_size);
-        if eff_sg > 0 {
-            let total_threads =
-                u64::from(local_size[0]) * u64::from(local_size[1]) * u64::from(local_size[2]);
-            let needed_subgroups = total_threads.div_ceil(u64::from(eff_sg));
-            if needed_subgroups > u64::from(max_subgroups) {
-                return Err(ShaderError::EmissionFailed {
-                    stage,
-                    reason: EmissionErrorKind::UnsupportedWaveLowering,
-                });
-            }
-        }
+    let eff_sg = wave.required_subgroup_size.unwrap_or(target.subgroup_size);
+    if !fits_workgroup_subgroup_limit(stage, target, local_size, eff_sg) {
+        return Err(ShaderError::EmissionFailed {
+            stage,
+            reason: EmissionErrorKind::UnsupportedWaveLowering,
+        });
     }
 
     let active_features = resolve_active_features(module, &usage, &profile);
@@ -328,6 +319,7 @@ pub fn plan_lowering_with_profile(
         &usage,
         profile.precision,
         active_features.contains(LoweringFeatureFlags::FLOAT16),
+        active_features.contains(LoweringFeatureFlags::DUAL_SRC_BLEND),
     );
     let shared_mem_words = match module.mesh.as_ref() {
         Some(mesh) if stage == ShaderStage::Mesh && mesh.lds_bytes > 0 => {

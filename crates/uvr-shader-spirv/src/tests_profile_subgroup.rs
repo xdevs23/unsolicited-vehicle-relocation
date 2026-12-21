@@ -1,8 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-use std::io::Write;
-use std::process::{Command, Stdio};
-
 use uvr_gfx_core::{
     Alignment, ApiVersion, DeviceKind, DeviceLimits, DriverIdentity, GpuCapabilities,
     GpuFeatureFlags, PipelineCacheIdentity, PipelineStageMask, SubgroupCapabilities,
@@ -10,13 +7,15 @@ use uvr_gfx_core::{
 };
 use uvr_registry_core::LayerStore;
 use uvr_shader_core::{
-    BinaryOp, BindingCount, BlockId, BuiltInKind, IrBlock, IrModule, IrOp, IrType,
-    LoweringObservation, LoweringProfile, ResourceBinding, ResourceKind, ScalarType, ShaderError,
-    ShaderStage, SpirvBinary, SpirvEmitterSlot, SubgroupOp, ValueId, WaveNarrowingPolicy, WaveSize,
+    BinaryOp, BindingCount, BlockId, BuiltInKind, ComparePredicate, IrBlock, IrModule, IrOp,
+    IrType, LoweringObservation, LoweringProfile, ResourceBinding, ResourceKind, ScalarType,
+    ShaderError, ShaderStage, SpirvBinary, SpirvEmitterSlot, SubgroupOp, ValueId,
+    WaveNarrowingPolicy, WaveSize,
 };
 
 use crate::register;
 use crate::tests::{val, void_op};
+use crate::tests_compute_audit::validate_spirv;
 
 pub(crate) fn emit_profile_via_registry(
     module: &IrModule,
@@ -28,47 +27,6 @@ pub(crate) fn emit_profile_via_registry(
         panic!("spirv emitter must register into SpirvEmitterSlot");
     };
     emitter.emit_with_profile(module, profile)
-}
-
-pub(crate) fn validate_spirv_vulkan13(words: &[u32]) {
-    let explicit_bin = std::env::var_os("SPIRV_VAL_BIN");
-    let program = explicit_bin
-        .as_deref()
-        .unwrap_or_else(|| std::ffi::OsStr::new("spirv-val"));
-    let mut child = match Command::new(program)
-        .args(["--target-env", "vulkan1.3", "-"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-    {
-        Ok(child) => child,
-        Err(err) => {
-            assert!(
-                explicit_bin.is_none(),
-                "failed spawning SPIRV_VAL_BIN ({}): {err}",
-                program.to_string_lossy()
-            );
-            return;
-        }
-    };
-    if let Some(mut stdin) = child.stdin.take() {
-        let mut bytes = Vec::with_capacity(words.len() * 4);
-        for &w in words {
-            bytes.extend_from_slice(&w.to_le_bytes());
-        }
-        if let Err(err) = stdin.write_all(&bytes) {
-            panic!("failed writing SPIR-V to spirv-val: {err}");
-        }
-    }
-    match child.wait_with_output() {
-        Ok(out) => assert!(
-            out.status.success(),
-            "spirv-val --target-env vulkan1.3 failed: {}",
-            String::from_utf8_lossy(&out.stderr)
-        ),
-        Err(err) => panic!("failed waiting on spirv-val: {err}"),
-    }
 }
 
 pub(crate) fn simulated_caps(
@@ -227,6 +185,75 @@ fn build_subgroup_compute(wave_size: WaveSize, workgroup_size: [u32; 3], use_sg:
     }
 }
 
+fn build_wave64_ballot_compute(workgroup_size: [u32; 3]) -> IrModule {
+    let u32_t = IrType::Scalar(ScalarType::U32);
+    let u64_t = IrType::Scalar(ScalarType::U64);
+    let bool_t = IrType::Scalar(ScalarType::Bool);
+    IrModule {
+        stage: ShaderStage::Compute,
+        hw_stage: ShaderStage::Compute,
+        wave_size: WaveSize::Wave64,
+        workgroup_size,
+        entry_block: BlockId(0),
+        bindings: vec![ResourceBinding::new(
+            0,
+            0,
+            ResourceKind::StorageBuffer,
+            BindingCount::Fixed(1),
+        )],
+        root_argument_layout: uvr_shader_core::RootArgumentLayout::default(),
+        mesh: None,
+        blocks: vec![IrBlock {
+            id: BlockId(0),
+            instructions: vec![
+                val(0, u32_t, IrOp::Const { bits: 4 }),
+                val(
+                    1,
+                    u32_t,
+                    IrOp::Subgroup {
+                        op: SubgroupOp::LaneId,
+                        args: Vec::new(),
+                    },
+                ),
+                val(
+                    2,
+                    bool_t,
+                    IrOp::Compare {
+                        predicate: ComparePredicate::Lt,
+                        lhs: ValueId(1),
+                        rhs: ValueId(0),
+                    },
+                ),
+                val(
+                    3,
+                    u64_t,
+                    IrOp::Subgroup {
+                        op: SubgroupOp::Ballot,
+                        args: vec![ValueId(2)],
+                    },
+                ),
+                val(4, u32_t, IrOp::Convert { value: ValueId(3) }),
+                val(
+                    5,
+                    u32_t,
+                    IrOp::Binary {
+                        op: BinaryOp::Mul,
+                        lhs: ValueId(1),
+                        rhs: ValueId(0),
+                    },
+                ),
+                void_op(IrOp::BufferStore {
+                    binding_index: 0,
+                    byte_offset: ValueId(5),
+                    value: ValueId(4),
+                    predicate: None,
+                }),
+                void_op(IrOp::Return),
+            ],
+        }],
+    }
+}
+
 #[test]
 fn validates_wave32_vs_wave64_and_subgroup_size_control_profiles() {
     let dual_caps = simulated_caps(
@@ -245,7 +272,7 @@ fn validates_wave32_vs_wave64_and_subgroup_size_control_profiles() {
         panic!("auto subgroup compute must emit");
     };
     assert_eq!(auto_bin.required_subgroup_size, None);
-    validate_spirv_vulkan13(&auto_bin.words);
+    validate_spirv(&auto_bin.words);
 
     let prefer_64 = dual_base.adapt(&LoweringObservation::SubgroupStageTiming {
         stage: ShaderStage::Compute,
@@ -259,7 +286,7 @@ fn validates_wave32_vs_wave64_and_subgroup_size_control_profiles() {
     };
     assert_eq!(pin64_bin.required_subgroup_size, Some(64));
     assert!(pin64_bin.require_full_subgroups);
-    validate_spirv_vulkan13(&pin64_bin.words);
+    validate_spirv(&pin64_bin.words);
 
     let avoid_full = prefer_64.adapt(&LoweringObservation::FullSubgroupTiming {
         full_subgroups_nanos: 150_000,
@@ -270,7 +297,7 @@ fn validates_wave32_vs_wave64_and_subgroup_size_control_profiles() {
     };
     assert_eq!(unconstrained_bin.required_subgroup_size, Some(64));
     assert!(!unconstrained_bin.require_full_subgroups);
-    validate_spirv_vulkan13(&unconstrained_bin.words);
+    validate_spirv(&unconstrained_bin.words);
 
     let small_w64 = build_subgroup_compute(WaveSize::Wave64, [32, 1, 1], true);
     let Ok(native_w64) = emit_profile_via_registry(&small_w64, &dual_base) else {
@@ -278,7 +305,7 @@ fn validates_wave32_vs_wave64_and_subgroup_size_control_profiles() {
     };
     assert_eq!(native_w64.required_subgroup_size, Some(64));
     assert_eq!(native_w64.workgroup_x_divisor, 1);
-    validate_spirv_vulkan13(&native_w64.words);
+    validate_spirv(&native_w64.words);
 
     let narrow_32 = dual_base.adapt(&LoweringObservation::SubgroupStageTiming {
         stage: ShaderStage::Compute,
@@ -288,11 +315,11 @@ fn validates_wave32_vs_wave64_and_subgroup_size_control_profiles() {
         alternate_nanos: 140_000,
     });
     let Ok(narrowed_bin) = emit_profile_via_registry(&small_w64, &narrow_32) else {
-        panic!("narrowed wave32 compute must emit");
+        panic!("lane-count-invariant wave64 compute must narrow to wave32");
     };
     assert_eq!(narrowed_bin.required_subgroup_size, Some(32));
     assert_eq!(narrowed_bin.workgroup_x_divisor, 1);
-    validate_spirv_vulkan13(&narrowed_bin.words);
+    validate_spirv(&narrowed_bin.words);
 
     let wave32_only = simulated_caps(
         subgroup_caps(
@@ -311,7 +338,7 @@ fn validates_wave32_vs_wave64_and_subgroup_size_control_profiles() {
     assert_eq!(emu_bin.required_subgroup_size, Some(32));
     assert!(emu_bin.require_full_subgroups);
     assert_eq!(emu_bin.workgroup_x_divisor, 2);
-    validate_spirv_vulkan13(&emu_bin.words);
+    validate_spirv(&emu_bin.words);
 
     let no_size_ctrl = simulated_caps(
         subgroup_caps(64, Some(64), Some(64), SubgroupControlFlags::empty()),
@@ -323,5 +350,72 @@ fn validates_wave32_vs_wave64_and_subgroup_size_control_profiles() {
     };
     assert_eq!(w64_no_ctrl.required_subgroup_size, None);
     assert!(!w64_no_ctrl.require_full_subgroups);
-    validate_spirv_vulkan13(&w64_no_ctrl.words);
+    validate_spirv(&w64_no_ctrl.words);
+}
+
+#[test]
+fn wave64_ballot_resists_narrowing_and_preserves_full_subgroups() {
+    let dual_caps = simulated_caps(
+        subgroup_caps(
+            32,
+            Some(32),
+            Some(64),
+            SubgroupControlFlags::SIZE_CONTROL | SubgroupControlFlags::COMPUTE_FULL_SUBGROUPS,
+        ),
+        GpuFeatureFlags::SHADER_INT64,
+    );
+    let dual_base = LoweringProfile::from_gpu_capabilities(&dual_caps);
+    let narrow_32 = dual_base.adapt(&LoweringObservation::SubgroupStageTiming {
+        stage: ShaderStage::Compute,
+        preferred_width: 32,
+        alternate_width: 64,
+        preferred_nanos: 70_000,
+        alternate_nanos: 140_000,
+    });
+    let small_ballot = build_wave64_ballot_compute([32, 1, 1]);
+    let Ok(ballot_native) = emit_profile_via_registry(&small_ballot, &narrow_32) else {
+        panic!("wave64 ballot compute must keep native wave64");
+    };
+    assert_eq!(ballot_native.required_subgroup_size, Some(64));
+    validate_spirv(&ballot_native.words);
+
+    let avoid_full = dual_base.adapt(&LoweringObservation::FullSubgroupTiming {
+        full_subgroups_nanos: 150_000,
+        unconstrained_nanos: 90_000,
+    });
+    let wide_ballot = build_wave64_ballot_compute([64, 1, 1]);
+    let Ok(ballot_full_kept) = emit_profile_via_registry(&wide_ballot, &avoid_full) else {
+        panic!("wave64 ballot compute must retain full subgroups");
+    };
+    assert_eq!(ballot_full_kept.required_subgroup_size, Some(64));
+    assert!(ballot_full_kept.require_full_subgroups);
+    validate_spirv(&ballot_full_kept.words);
+}
+
+#[test]
+fn preferred_width_exceeding_max_workgroup_subgroups_falls_back_to_auto() {
+    let mut sg = subgroup_caps(
+        64,
+        Some(32),
+        Some(64),
+        SubgroupControlFlags::SIZE_CONTROL | SubgroupControlFlags::COMPUTE_FULL_SUBGROUPS,
+    );
+    sg.max_compute_workgroup_subgroups = Some(16);
+    let caps = simulated_caps(sg, GpuFeatureFlags::empty());
+    let prefer_32 = LoweringProfile::from_gpu_capabilities(&caps).adapt(
+        &LoweringObservation::SubgroupStageTiming {
+            stage: ShaderStage::Compute,
+            preferred_width: 32,
+            alternate_width: 64,
+            preferred_nanos: 80_000,
+            alternate_nanos: 120_000,
+        },
+    );
+
+    let wide_plain = build_subgroup_compute(WaveSize::Wave32, [1024, 1, 1], false);
+    let Ok(bin) = emit_profile_via_registry(&wide_plain, &prefer_32) else {
+        panic!("preferred width exceeding max subgroups must fall back to auto");
+    };
+    assert_eq!(bin.required_subgroup_size, None);
+    validate_spirv(&bin.words);
 }

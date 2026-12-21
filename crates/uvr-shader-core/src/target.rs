@@ -6,7 +6,7 @@ use uvr_gfx_core::{
     SAMPLER_HEAP_DESCRIPTOR_SET, ShaderStage, SubgroupControlFlags, SubgroupOperationFlags,
 };
 
-use crate::profile::LoweringProfile;
+use crate::stage::WaveSize;
 
 bitflags! {
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -22,13 +22,8 @@ bitflags! {
         const BUFFER_DEVICE_ADDRESS = 1 << 8;
         const MESH_SHADERS = 1 << 9;
         const DUAL_SRC_BLEND = 1 << 10;
-        const STORAGE_BUFFER_16BIT_ACCESS = 1 << 11;
-        const SCALAR_BLOCK_LAYOUT = 1 << 12;
-        const GRAPHICS_PIPELINE_LIBRARY = 1 << 13;
-        const GPL_FAST_LINKING = 1 << 14;
-        const TASK_SHADERS = 1 << 15;
-        const FRAGMENT_STORES_AND_ATOMICS = 1 << 16;
-        const VERTEX_PIPELINE_STORES_AND_ATOMICS = 1 << 17;
+        const GRAPHICS_PIPELINE_LIBRARY = 1 << 11;
+        const GPL_FAST_LINKING = 1 << 12;
     }
 }
 
@@ -80,32 +75,12 @@ impl LoweringTarget {
                 LoweringFeatureFlags::MESH_SHADERS,
             ),
             (
-                GpuFeatureFlags::STORAGE_BUFFER_16BIT_ACCESS,
-                LoweringFeatureFlags::STORAGE_BUFFER_16BIT_ACCESS,
-            ),
-            (
-                GpuFeatureFlags::SCALAR_BLOCK_LAYOUT,
-                LoweringFeatureFlags::SCALAR_BLOCK_LAYOUT,
-            ),
-            (
                 GpuFeatureFlags::GRAPHICS_PIPELINE_LIBRARY,
                 LoweringFeatureFlags::GRAPHICS_PIPELINE_LIBRARY,
             ),
             (
                 GpuFeatureFlags::GPL_FAST_LINKING,
                 LoweringFeatureFlags::GPL_FAST_LINKING,
-            ),
-            (
-                GpuFeatureFlags::TASK_SHADERS,
-                LoweringFeatureFlags::TASK_SHADERS,
-            ),
-            (
-                GpuFeatureFlags::FRAGMENT_STORES_AND_ATOMICS,
-                LoweringFeatureFlags::FRAGMENT_STORES_AND_ATOMICS,
-            ),
-            (
-                GpuFeatureFlags::VERTEX_PIPELINE_STORES_AND_ATOMICS,
-                LoweringFeatureFlags::VERTEX_PIPELINE_STORES_AND_ATOMICS,
             ),
         ];
         for (gpu_flag, lowering_flag) in pairs {
@@ -200,18 +175,6 @@ impl LoweringTarget {
     }
 
     #[must_use]
-    pub const fn supports_storage_buffer_16bit_access(&self) -> bool {
-        self.features
-            .contains(LoweringFeatureFlags::STORAGE_BUFFER_16BIT_ACCESS)
-    }
-
-    #[must_use]
-    pub const fn supports_scalar_block_layout(&self) -> bool {
-        self.features
-            .contains(LoweringFeatureFlags::SCALAR_BLOCK_LAYOUT)
-    }
-
-    #[must_use]
     pub const fn supports_graphics_pipeline_library(&self) -> bool {
         self.features
             .contains(LoweringFeatureFlags::GRAPHICS_PIPELINE_LIBRARY)
@@ -221,11 +184,6 @@ impl LoweringTarget {
     pub const fn supports_gpl_fast_linking(&self) -> bool {
         self.features
             .contains(LoweringFeatureFlags::GPL_FAST_LINKING)
-    }
-
-    #[must_use]
-    pub const fn supports_task_shaders(&self) -> bool {
-        self.features.contains(LoweringFeatureFlags::TASK_SHADERS)
     }
 
     #[must_use]
@@ -246,7 +204,8 @@ impl LoweringTarget {
 
     #[must_use]
     pub const fn supports_wave64(&self) -> bool {
-        self.subgroup_min_bound() <= 64 && 64 <= self.subgroup_max_bound()
+        let wave64 = WaveSize::Wave64.lanes();
+        self.subgroup_min_bound() <= wave64 && wave64 <= self.subgroup_max_bound()
     }
 
     #[must_use]
@@ -270,15 +229,10 @@ impl LoweringTarget {
             .set(LoweringFeatureFlags::DUAL_SRC_BLEND, enabled);
         self
     }
-
-    #[must_use]
-    pub const fn to_profile(&self) -> LoweringProfile {
-        LoweringProfile::from_target(*self)
-    }
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use uvr_gfx_core::{
         Alignment, ApiVersion, DeviceKind, DeviceLimits, DriverIdentity,
         GLOBAL_VA_TABLE_DESCRIPTOR_SET, GpuCapabilities, GpuFeatureFlags, PipelineCacheIdentity,
@@ -288,7 +242,10 @@ mod tests {
 
     use super::LoweringTarget;
 
-    fn make_caps(features: GpuFeatureFlags, max_bound_descriptor_sets: u32) -> GpuCapabilities {
+    pub(crate) fn make_caps(
+        features: GpuFeatureFlags,
+        max_bound_descriptor_sets: u32,
+    ) -> GpuCapabilities {
         let Ok(align_64) = Alignment::new(64) else {
             panic!("64 is a valid power-of-two alignment");
         };

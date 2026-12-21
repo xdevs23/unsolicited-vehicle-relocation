@@ -1,16 +1,16 @@
 // SPDX-License-Identifier: MIT
 
 use uvr_gfx_core::{
-    Alignment, ApiVersion, DeviceKind, DeviceLimits, DriverIdentity, GpuCapabilities,
-    GpuFeatureFlags, PipelineCacheIdentity, PipelineStageMask, PipelineTier, PixelFormat,
-    ShaderStage, SubgroupCapabilities, SubgroupControlFlags, SubgroupOperationFlags,
+    GpuCapabilities, GpuFeatureFlags, PipelineStageMask, PipelineTier, PixelFormat, ShaderStage,
+    SubgroupCapabilities, SubgroupControlFlags, SubgroupOperationFlags,
 };
 
+use crate::target::tests::make_caps;
 use crate::{
     AdaptationGoal, BranchLoweringPolicy, FullSubgroupPolicy, LoopControlPolicy,
     LoweringObservation, LoweringProfile, ObservedProfileComparison, PolicyMeasurement,
-    PrecisionFlags, PrecisionPolicy, RelaxedPrecisionMode, SelectLoweringPolicy,
-    StageSubgroupWidth, WaveNarrowingPolicy,
+    PrecisionFlags, PrecisionPolicy, ProfileDecodeError, RelaxedPrecisionMode,
+    SelectLoweringPolicy, StageSubgroupWidth, WaveNarrowingPolicy,
 };
 
 fn build_caps(
@@ -19,62 +19,14 @@ fn build_caps(
     subgroup: SubgroupCapabilities,
     features: GpuFeatureFlags,
 ) -> GpuCapabilities {
-    let Ok(align_64) = Alignment::new(64) else {
-        panic!("64 is a valid power-of-two alignment");
-    };
-    GpuCapabilities {
-        device_name: format!("synthetic-device-{vendor_id:04x}-{device_id:04x}"),
-        device_kind: DeviceKind::Discrete,
-        vendor_id,
-        device_id,
-        device_uuid: [0; 16],
-        api_version: ApiVersion {
-            major: 1,
-            minor: 3,
-            patch: 0,
-        },
-        driver: DriverIdentity {
-            name: String::from("synthetic"),
-            info: String::new(),
-            version: 1,
-            driver_uuid: [0; 16],
-        },
-        pipeline_cache_id: PipelineCacheIdentity {
-            vendor_id,
-            device_id,
-            cache_uuid: [0; 16],
-            driver_version: 1,
-        },
-        pipeline_cache_probe: None,
-        subgroup,
-        limits: DeviceLimits {
-            buffer_image_granularity: align_64,
-            non_coherent_atom_size: align_64,
-            min_memory_map_alignment: align_64,
-            min_uniform_buffer_offset_alignment: align_64,
-            min_storage_buffer_offset_alignment: align_64,
-            min_texel_buffer_offset_alignment: align_64,
-            optimal_buffer_copy_offset_alignment: align_64,
-            optimal_buffer_copy_row_pitch_alignment: align_64,
-            max_memory_allocation_count: 1024,
-            max_memory_allocation_size: 1 << 30,
-            max_buffer_size: Some(1 << 30),
-            max_compute_shared_memory_size: 32_768,
-            max_uniform_buffer_range: 65_536,
-            max_storage_buffer_range: 134_217_728,
-            max_bound_descriptor_sets: 32,
-            max_push_constants_size: 256,
-            max_descriptor_set_update_after_bind_samplers: 2048,
-            max_per_stage_descriptor_update_after_bind_samplers: 2048,
-            max_viewports: 16,
-        },
-        queue_families: Vec::new(),
-        memory_heaps: Vec::new(),
-        memory_types: Vec::new(),
-        memory_budgets: None,
-        memory_pressure: None,
-        features,
-    }
+    let mut caps = make_caps(features, 32);
+    caps.device_name = format!("synthetic-device-{vendor_id:04x}-{device_id:04x}");
+    caps.vendor_id = vendor_id;
+    caps.device_id = device_id;
+    caps.pipeline_cache_id.vendor_id = vendor_id;
+    caps.pipeline_cache_id.device_id = device_id;
+    caps.subgroup = subgroup;
+    caps
 }
 
 fn dual_wave_subgroup() -> SubgroupCapabilities {
@@ -92,10 +44,9 @@ fn dual_wave_subgroup() -> SubgroupCapabilities {
 }
 
 #[test]
-fn profile_derivation_ignores_vendor_and_device_ids() {
+fn profile_derivation_ignores_vendor_and_device_ids_and_keeps_16bit_flags_independent() {
     let features = GpuFeatureFlags::SHADER_FLOAT16
         | GpuFeatureFlags::SHADER_INT16
-        | GpuFeatureFlags::STORAGE_BUFFER_16BIT_ACCESS
         | GpuFeatureFlags::SHADER_DEMOTE_TO_HELPER
         | GpuFeatureFlags::GRAPHICS_PIPELINE_LIBRARY
         | GpuFeatureFlags::GPL_FAST_LINKING;
@@ -110,13 +61,29 @@ fn profile_derivation_ignores_vendor_and_device_ids() {
     assert_eq!(prof_a.pipeline_tier, PipelineTier::Tier1FastLinked);
     assert!(prof_a.precision.native_f16());
     assert!(prof_a.precision.native_i16());
-    assert!(prof_a.precision.packed_16bit_math());
-    assert!(prof_a.precision.storage_16bit_access());
     assert!(prof_a.control_flow.prefer_demote_to_helper);
+
+    let fp16_only = LoweringProfile::from_gpu_capabilities(&build_caps(
+        0,
+        0,
+        dual_wave_subgroup(),
+        GpuFeatureFlags::SHADER_FLOAT16,
+    ));
+    assert!(fp16_only.precision.native_f16());
+    assert!(!fp16_only.precision.native_i16());
+
+    let i16_only = LoweringProfile::from_gpu_capabilities(&build_caps(
+        0,
+        0,
+        dual_wave_subgroup(),
+        GpuFeatureFlags::SHADER_INT16,
+    ));
+    assert!(!i16_only.precision.native_f16());
+    assert!(i16_only.precision.native_i16());
 }
 
 #[test]
-fn sanitization_clamps_unsupported_precision_demote_and_subgroup_requests() {
+fn sanitization_clamps_unsupported_precision_demote_subgroup_and_contradictory_hints() {
     let fixed_wave32 = SubgroupCapabilities {
         size: 32,
         min_size: Some(32),
@@ -141,7 +108,11 @@ fn sanitization_clamps_unsupported_precision_demote_and_subgroup_requests() {
     );
 
     profile.precision.flags = PrecisionFlags::all();
+    profile.precision.relaxed_precision = RelaxedPrecisionMode::LowPrecisionFragmentOutputs;
+    profile.precision.relaxed_fragment_output_mask = 0;
     profile.control_flow.prefer_demote_to_helper = true;
+    profile.control_flow.branch_lowering = BranchLoweringPolicy::PreferPredicatedSelect;
+    profile.control_flow.select_lowering = SelectLoweringPolicy::StructuredBranch;
     profile.subgroup.compute_width = StageSubgroupWidth::PreferWidth(64);
     profile.subgroup.fragment_width = StageSubgroupWidth::PreferWidth(32);
     profile.subgroup.full_subgroups = FullSubgroupPolicy::WhenDivisible;
@@ -149,9 +120,19 @@ fn sanitization_clamps_unsupported_precision_demote_and_subgroup_requests() {
     let clean = profile.sanitized();
     assert!(!clean.precision.native_f16());
     assert!(!clean.precision.native_i16());
-    assert!(!clean.precision.packed_16bit_math());
-    assert!(!clean.precision.storage_16bit_access());
+    assert_eq!(
+        clean.precision.relaxed_precision,
+        RelaxedPrecisionMode::Strict
+    );
     assert!(!clean.control_flow.prefer_demote_to_helper);
+    assert_eq!(
+        clean.control_flow.branch_lowering,
+        BranchLoweringPolicy::PreferStructuredBranch
+    );
+    assert_eq!(
+        clean.control_flow.select_lowering,
+        SelectLoweringPolicy::StructuredBranch
+    );
     assert_eq!(clean.subgroup.compute_width, StageSubgroupWidth::Auto);
     assert_eq!(clean.subgroup.fragment_width, StageSubgroupWidth::Auto);
     assert_eq!(
@@ -161,7 +142,7 @@ fn sanitization_clamps_unsupported_precision_demote_and_subgroup_requests() {
 }
 
 #[test]
-fn render_target_formats_and_tier_selection_drive_relaxed_precision_and_loop_control() {
+fn render_target_formats_and_tier_transitions_preserve_adapted_policies() {
     let caps = build_caps(
         0,
         0,
@@ -177,17 +158,29 @@ fn render_target_formats_and_tier_selection_drive_relaxed_precision_and_loop_con
     ]);
     assert_eq!(mask, 0b0101);
 
-    let tier1 = base
+    let adapted = base.adapt(&LoweringObservation::BranchPolicyTiming {
+        predicated_nanos: 210_000,
+        structured_branch_nanos: 120_000,
+    });
+    let tier1 = adapted
         .for_tier(PipelineTier::Tier1FastLinked)
         .with_render_target_formats(&[PixelFormat::Rgba8Unorm, PixelFormat::Rgba32Float]);
     assert_eq!(
         tier1.control_flow.loop_control,
         LoopControlPolicy::DontUnroll
     );
+    assert_eq!(
+        tier1.control_flow.branch_lowering,
+        BranchLoweringPolicy::PreferStructuredBranch
+    );
+    assert_eq!(
+        tier1.control_flow.select_lowering,
+        SelectLoweringPolicy::StructuredBranch
+    );
     assert_eq!(tier1.precision.relaxed_fragment_output_mask, 0b0001);
     assert_eq!(
         tier1.precision.relaxed_precision,
-        RelaxedPrecisionMode::FragmentOutputs
+        RelaxedPrecisionMode::LowPrecisionFragmentOutputs
     );
 
     let tier2 = tier1.for_tier(PipelineTier::Tier2Optimized);
@@ -196,13 +189,28 @@ fn render_target_formats_and_tier_selection_drive_relaxed_precision_and_loop_con
         LoopControlPolicy::DriverDefault
     );
     assert_eq!(
+        tier2.control_flow.branch_lowering,
+        BranchLoweringPolicy::PreferStructuredBranch
+    );
+    assert_eq!(
+        tier2.control_flow.select_lowering,
+        SelectLoweringPolicy::StructuredBranch
+    );
+    assert_eq!(
         tier2.precision.relaxed_precision,
-        RelaxedPrecisionMode::RegisterPressureAware
+        RelaxedPrecisionMode::LowPrecisionFragmentOutputs
+    );
+
+    let hdr_pipeline = adapted.with_render_target_formats(&[PixelFormat::Rgba16Float]);
+    assert_eq!(hdr_pipeline.precision.relaxed_fragment_output_mask, 0);
+    assert_eq!(
+        hdr_pipeline.precision.relaxed_precision,
+        RelaxedPrecisionMode::Strict
     );
 }
 
 #[test]
-fn telemetry_observations_adapt_subgroup_branch_precision_and_select_winner() {
+fn telemetry_observations_adapt_policies_and_reset_narrowing_on_wave64_win() {
     let caps = build_caps(
         0,
         0,
@@ -264,14 +272,45 @@ fn telemetry_observations_adapt_subgroup_branch_precision_and_select_winner() {
     assert!(!adapted.precision.native_f16());
     assert!(!adapted.precision.native_i16());
 
+    let wave64_won = adapted.adapt(&LoweringObservation::SubgroupStageTiming {
+        stage: ShaderStage::Compute,
+        preferred_width: 64,
+        alternate_width: 32,
+        preferred_nanos: 100_000,
+        alternate_nanos: 150_000,
+    });
+    assert_eq!(
+        wave64_won.subgroup.compute_width,
+        StageSubgroupWidth::PreferWidth(64)
+    );
+    assert_eq!(
+        wave64_won.subgroup.wave_narrowing,
+        WaveNarrowingPolicy::NativeFirst
+    );
+
     let after_spill =
         adapted.adapt(&LoweringObservation::RegisterPressureObserved { spilling: true });
     assert_eq!(
         after_spill.precision.relaxed_precision,
-        RelaxedPrecisionMode::RegisterPressureAware
+        RelaxedPrecisionMode::Strict
     );
     assert!(after_spill.precision.native_f16());
     assert!(after_spill.precision.native_i16());
+}
+
+#[test]
+fn select_winner_honors_execution_and_compile_goals() {
+    let caps = build_caps(
+        0,
+        0,
+        dual_wave_subgroup(),
+        GpuFeatureFlags::SHADER_FLOAT16 | GpuFeatureFlags::SHADER_INT16,
+    );
+    let base = LoweringProfile::from_gpu_capabilities(&caps);
+    let adapted = base.adapt(&LoweringObservation::BranchPolicyTiming {
+        predicated_nanos: 210_000,
+        structured_branch_nanos: 140_000,
+    });
 
     let winner = LoweringProfile::select_winner(&ObservedProfileComparison {
         baseline: base,
@@ -309,7 +348,7 @@ fn telemetry_observations_adapt_subgroup_branch_precision_and_select_winner() {
 }
 
 #[test]
-fn canonical_encoding_round_trips_and_distinguishes_every_policy_change() {
+fn canonical_encoding_round_trips_and_reports_typed_decode_errors() {
     let caps = build_caps(
         0,
         0,
@@ -320,19 +359,34 @@ fn canonical_encoding_round_trips_and_distinguishes_every_policy_change() {
     );
     let base = LoweringProfile::from_gpu_capabilities(&caps);
     let bytes = base.encode_canonical();
-    assert_eq!(LoweringProfile::decode_canonical(&bytes), Some(base));
+    assert_eq!(LoweringProfile::decode_canonical(&bytes), Ok(base));
 
     let mut streamed = Vec::new();
     base.write_fingerprint_bytes(&mut |chunk| streamed.extend_from_slice(chunk));
     assert_eq!(streamed, bytes);
 
     assert_eq!(
-        LoweringProfile::decode_canonical(&bytes[..bytes.len() - 1]),
-        None
+        LoweringProfile::decode_canonical(b"BADMAGIC"),
+        Err(ProfileDecodeError::InvalidMagic)
     );
+    assert!(matches!(
+        LoweringProfile::decode_canonical(&bytes[..bytes.len() - 1]),
+        Err(ProfileDecodeError::UnexpectedEof { .. })
+    ));
     let mut with_trailing = bytes.clone();
     with_trailing.push(0);
-    assert_eq!(LoweringProfile::decode_canonical(&with_trailing), None);
+    assert_eq!(
+        LoweringProfile::decode_canonical(&with_trailing),
+        Err(ProfileDecodeError::TrailingBytes { remaining: 1 })
+    );
+    let mut bad_tier = bytes.clone();
+    if let Some(last) = bad_tier.last_mut() {
+        *last = 99;
+    }
+    assert!(matches!(
+        LoweringProfile::decode_canonical(&bad_tier),
+        Err(ProfileDecodeError::InvalidPolicyTag { tag: 99, .. })
+    ));
 
     let variants = [
         base.for_tier(PipelineTier::Tier2Optimized),
@@ -352,6 +406,6 @@ fn canonical_encoding_round_trips_and_distinguishes_every_policy_change() {
     for variant in variants {
         let encoded = variant.encode_canonical();
         assert_ne!(encoded, bytes);
-        assert_eq!(LoweringProfile::decode_canonical(&encoded), Some(variant));
+        assert_eq!(LoweringProfile::decode_canonical(&encoded), Ok(variant));
     }
 }
