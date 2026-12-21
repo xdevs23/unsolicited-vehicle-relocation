@@ -29,6 +29,9 @@ mod ir_verify_error;
 mod ir_verify_image;
 mod ir_verify_ops;
 mod ir_verify_types;
+pub mod profile;
+mod profile_codec;
+mod profile_policies;
 pub mod stage;
 pub mod target;
 pub mod user_data;
@@ -51,6 +54,8 @@ mod tests_ir_opt_tier2;
 mod tests_ir_verify;
 #[cfg(test)]
 mod tests_ir_verify_hardening;
+#[cfg(test)]
+mod tests_profile;
 
 pub use error::{ContainerErrorKind, DecodeErrorKind, EmissionErrorKind, IrErrorKind, ShaderError};
 pub use ir::{
@@ -63,6 +68,12 @@ pub use ir_opt::{
     optimize_module_with_config, profile_passes, run_pass,
 };
 pub use ir_verify::{IrVerifyError, verify_module};
+pub use profile::{
+    AdaptationGoal, BranchLoweringPolicy, ControlFlowPolicy, FullSubgroupPolicy, LoopControlPolicy,
+    LoweringObservation, LoweringProfile, ObservedProfileComparison, PolicyMeasurement,
+    PrecisionFlags, PrecisionPolicy, RelaxedPrecisionMode, SelectLoweringPolicy,
+    StageSubgroupWidth, SubgroupPolicy, WaveNarrowingPolicy, is_low_precision_render_target,
+};
 pub use stage::{
     BindingCount, CompareOp, InterpolationMode, MeshContract, MeshOutputParam, MeshOutputTopology,
     RegisterContract, ResourceBinding, ResourceKind, SamplerAddressMode, SamplerBorderColor,
@@ -127,6 +138,14 @@ pub trait IsaLifter: Send + Sync {
 
 pub trait SpirvEmitter: Send + Sync {
     fn emit(&self, module: &IrModule, target: &LoweringTarget) -> Result<SpirvBinary, ShaderError>;
+
+    fn emit_with_profile(
+        &self,
+        module: &IrModule,
+        profile: &LoweringProfile,
+    ) -> Result<SpirvBinary, ShaderError> {
+        self.emit(module, &profile.target)
+    }
 }
 
 fn take_single<C: Capability>(store: &mut LayerStore) -> Result<C::Object, RegistryError> {
