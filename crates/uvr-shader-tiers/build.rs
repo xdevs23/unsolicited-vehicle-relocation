@@ -7,12 +7,13 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-const SOURCE_ROOTS: [&str; 4] = [
-    "src",
+const SOURCE_ROOTS: [&str; 3] = [
     "../uvr-shader-core/src",
     "../uvr-shader-gfx10/src",
     "../uvr-shader-spirv/src",
 ];
+
+const LOCAL_STAGE_SOURCES: [&str; 3] = ["src/bin_io.rs", "src/compile.rs", "src/stage_cache.rs"];
 
 const SHA256_K: [u32; 64] = [
     0x428a_2f98,
@@ -255,6 +256,11 @@ fn main() -> io::Result<()> {
     for root in SOURCE_ROOTS {
         let root_path = manifest_dir.join(root);
         collect_source_files(&root_path, root, &mut files)?;
+    }
+    for rel in LOCAL_STAGE_SOURCES {
+        let path = manifest_dir.join(rel);
+        println!("cargo:rerun-if-changed={}", path.display());
+        files.push((String::from(rel), path));
     }
     files.sort_by(|a, b| a.0.cmp(&b.0));
 
