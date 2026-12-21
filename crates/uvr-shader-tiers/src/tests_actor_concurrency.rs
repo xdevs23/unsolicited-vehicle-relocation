@@ -307,6 +307,8 @@ fn tier2_worker_drop_destroys_unapplied_and_dead_worker_resets_pending() {
                     })),
                     metadata: empty_metadata(),
                     observed: None,
+                    is_prewarm: false,
+                    already_observed: false,
                 },
             )
             .is_ok()

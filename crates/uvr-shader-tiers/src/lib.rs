@@ -15,6 +15,7 @@ mod headroom;
 mod inline_samplers;
 mod keys;
 mod observed_cache;
+mod prewarm;
 mod resolver;
 mod snapshot_worker;
 mod stage_cache;
@@ -50,6 +51,8 @@ mod tests_mock;
 mod tests_mock_actor;
 #[cfg(test)]
 mod tests_observed_cache;
+#[cfg(test)]
+mod tests_prewarm;
 #[cfg(test)]
 mod tests_sampler_heap;
 #[cfg(test)]

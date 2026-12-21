@@ -19,12 +19,18 @@ use crate::cache::{
     WorkerDrainOutcome, resolved_from_slot,
 };
 use crate::cache_actor_state::{CacheActor, CacheMessage, PipelineCacheMsg, StageCacheMsg};
+use crate::cache_types::ObservedPipelineInput;
 pub(crate) use crate::cache_types::map_actor_ask_error;
 use crate::compile::{CompiledStageEntry, LiftedStageEntry};
 use crate::disk_cache::WinnerRecord;
 use crate::observed_cache::ObservedPipelineMap;
 use crate::stage_cache::{StageArtifact, record_pending_stage_artifact};
 use crate::worker::WorkerDrain;
+
+pub struct PublishedLookup {
+    pub result: Result<ResolvedPipeline, GfxError>,
+    pub needs_observation: bool,
+}
 
 pub struct CacheStore {
     handle: ActorHandle<CacheMessage>,
@@ -35,6 +41,9 @@ pub struct CacheStore {
     observed: ConsistentReader<ObservedPipelineMap>,
     pending_stages: ConsistentCell<BTreeMap<ContentDigest, StageArtifact>>,
     fast_cache_hits: AtomicU64,
+    fast_prewarm_hits: AtomicU64,
+    prewarm_queued: AtomicU64,
+    prewarm_completed: AtomicU64,
     disk_cache_saved_bytes: LatestReader<u64>,
 }
 
@@ -67,8 +76,16 @@ impl CacheStore {
             observed,
             pending_stages: ConsistentCell::new(BTreeMap::new()),
             fast_cache_hits: AtomicU64::new(0),
+            fast_prewarm_hits: AtomicU64::new(0),
+            prewarm_queued: AtomicU64::new(0),
+            prewarm_completed: AtomicU64::new(0),
             disk_cache_saved_bytes,
         })
+    }
+
+    #[must_use]
+    pub fn has_published_pipeline(&self, kind: PipelineCacheKind, key: ContentDigest) -> bool {
+        self.published_pipelines.get(&(kind, key)).is_some()
     }
 
     #[must_use]
@@ -76,16 +93,61 @@ impl CacheStore {
         &self,
         kind: PipelineCacheKind,
         key: ContentDigest,
-    ) -> Option<Result<ResolvedPipeline, GfxError>> {
+    ) -> Option<PublishedLookup> {
         let entry = self.published_pipelines.get(&(kind, key))?;
         match entry.as_ref() {
-            PublishedPipeline::Ready { handle, tier } => {
+            PublishedPipeline::Ready {
+                handle,
+                tier,
+                prewarmed_unclaimed,
+                needs_observation,
+            } => {
                 if self.fast_cache_hits.fetch_add(1, Ordering::Release) == u64::MAX {
                     eprintln!("uvr-shader-tiers: fast cache hit counter wrapped");
                 }
-                Some(Ok(resolved_from_slot(*handle, *tier, true, false)))
+                if prewarmed_unclaimed.swap(false, Ordering::AcqRel)
+                    && self.fast_prewarm_hits.fetch_add(1, Ordering::Release) == u64::MAX
+                {
+                    eprintln!("uvr-shader-tiers: fast prewarm hit counter wrapped");
+                }
+                let needs_obs = needs_observation.swap(false, Ordering::AcqRel);
+                Some(PublishedLookup {
+                    result: Ok(resolved_from_slot(*handle, *tier, true, false)),
+                    needs_observation: needs_obs,
+                })
             }
-            PublishedPipeline::Failed(err) => Some(Err(err.clone())),
+            PublishedPipeline::Failed(err) => Some(PublishedLookup {
+                result: Err(err.clone()),
+                needs_observation: false,
+            }),
+        }
+    }
+
+    pub fn record_prewarm_queued(&self) {
+        if self.prewarm_queued.fetch_add(1, Ordering::Release) == u64::MAX {
+            eprintln!("uvr-shader-tiers: prewarm queued counter wrapped");
+        }
+    }
+
+    pub fn record_prewarm_completed(&self) {
+        if self.prewarm_completed.fetch_add(1, Ordering::Release) == u64::MAX {
+            eprintln!("uvr-shader-tiers: prewarm completed counter wrapped");
+        }
+    }
+
+    pub fn record_observed_pipeline(
+        &self,
+        kind: PipelineCacheKind,
+        key: ContentDigest,
+        observed: ObservedPipelineInput,
+    ) {
+        let msg = CacheMessage::Pipeline(Box::new(PipelineCacheMsg::RecordObserved(
+            kind,
+            key,
+            Box::new(observed),
+        )));
+        if let Err(err) = self.handle.tell(msg) {
+            eprintln!("uvr-shader-tiers: failed recording observed pipeline {key}: {err}");
         }
     }
 
@@ -100,8 +162,22 @@ impl CacheStore {
         stats.cache_hits = stats
             .cache_hits
             .saturating_add(self.fast_cache_hits.load(Ordering::Acquire));
+        stats.prewarm_queued = stats
+            .prewarm_queued
+            .saturating_add(self.prewarm_queued.load(Ordering::Acquire));
+        stats.prewarm_completed = stats
+            .prewarm_completed
+            .saturating_add(self.prewarm_completed.load(Ordering::Acquire));
+        stats.prewarm_hits = stats
+            .prewarm_hits
+            .saturating_add(self.fast_prewarm_hits.load(Ordering::Acquire));
         stats.disk_cache_saved_bytes = *self.disk_cache_saved_bytes.load();
         stats
+    }
+
+    #[must_use]
+    pub fn has_pending_stage_artifacts(&self) -> bool {
+        !self.pending_stages.read().is_empty()
     }
 
     #[must_use]

@@ -252,6 +252,8 @@ fn cache_store_shutdown_and_take_handles_returns_error_after_actor_stop() {
                     tier2_template: None,
                     metadata: empty_metadata(),
                     observed: None,
+                    is_prewarm: false,
+                    already_observed: false,
                 },
             )
             .is_ok()
@@ -361,6 +363,8 @@ fn take_retiring_pipelines_cleans_pipeline_meta_and_preserves_newer_tickets() {
                         tier2_template: None,
                         metadata: empty_metadata(),
                         observed: None,
+                        is_prewarm: false,
+                        already_observed: false,
                     },
                 )
                 .is_ok()

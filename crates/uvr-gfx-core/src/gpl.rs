@@ -297,6 +297,9 @@ pub struct PipelineCacheStats {
     pub disk_cache_loaded_bytes: u64,
     pub disk_cache_saved_bytes: u64,
     pub warm_winners_loaded: u64,
+    pub prewarm_queued: u64,
+    pub prewarm_completed: u64,
+    pub prewarm_hits: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -335,6 +338,13 @@ pub trait PipelineResolver: Send + Sync {
         desc: &PipelineStateDescriptor,
         stage: StageBytecodeRef<'_>,
     ) -> Result<ResolvedPipeline, GfxError>;
+
+    fn hint_pipeline_registered(
+        &self,
+        _desc: &PipelineStateDescriptor,
+        _stages: &[StageBytecodeRef<'_>],
+    ) {
+    }
 
     fn on_frame_boundary(
         &self,

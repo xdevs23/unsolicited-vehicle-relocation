@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: MIT
 
 use std::collections::{BTreeMap, HashSet};
+use std::mem;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 use uvr_actor::PublishedMap;
 use uvr_gfx_core::{
@@ -15,7 +17,9 @@ pub use crate::cache_types::{
     TeardownHandles, Tier2BuildTemplate, Tier2JobState, WorkerDrainOutcome,
     destroy_teardown_handles, resolved_from_slot,
 };
-use crate::cache_types::{maybe_take_tier2_job, published_entry_for_slot};
+use crate::cache_types::{
+    maybe_take_tier2_job, published_entry_for_slot, record_created_pipeline_stat,
+};
 use crate::compile::{CompiledStageEntry, LiftedStageEntry};
 use crate::disk_cache::{StartupCacheData, WinnerRecord};
 use crate::observed_cache::{
@@ -154,9 +158,18 @@ impl ResolverCache {
                 handle,
                 tier,
                 touch_count,
+                prewarmed,
+                prewarm_claimed,
+                already_observed,
                 ..
             } => {
                 *touch_count = touch_count.saturating_add(1);
+                if *prewarmed && !*prewarm_claimed {
+                    *prewarm_claimed = true;
+                    self.stats.prewarm_hits = self.stats.prewarm_hits.saturating_add(1);
+                }
+                let needs_observation = !*already_observed;
+                *already_observed = true;
                 if let Some(obs) = self.observed_pipelines.get_mut(&(kind, key)) {
                     obs.hit_count = obs.hit_count.saturating_add(1);
                 }
@@ -174,6 +187,7 @@ impl ResolverCache {
                     CacheLookupOutcome {
                         result: Ok(resolved),
                         tier2_job,
+                        needs_observation,
                     },
                     publish_entry,
                 )
@@ -182,6 +196,7 @@ impl ResolverCache {
                 CacheLookupOutcome {
                     result: Err(err.clone()),
                     tier2_job: None,
+                    needs_observation: false,
                 },
                 None,
             ),
@@ -223,8 +238,14 @@ impl ResolverCache {
                 ..
             } = existing_slot
         {
-            *touch_count = touch_count.saturating_add(1);
             let resolved = resolved_from_slot(*existing_handle, *existing_tier, true, false);
+            if insert.is_prewarm {
+                return CacheInsertOutcome::Existing {
+                    resolved,
+                    tier2_job: None,
+                };
+            }
+            *touch_count = touch_count.saturating_add(1);
             self.stats.cache_hits = self.stats.cache_hits.saturating_add(1);
             let tier2_job = maybe_take_tier2_job(
                 enable_tier2,
@@ -233,8 +254,7 @@ impl ResolverCache {
                 existing_slot,
                 &mut self.stats.tier2_pending,
             );
-            let publish_entry = published_entry_for_slot(self.enable_tier2, kind, existing_slot);
-            if let Some(entry) = publish_entry {
+            if let Some(entry) = published_entry_for_slot(self.enable_tier2, kind, existing_slot) {
                 self.publish_pipeline(kind, key, entry);
             }
             return CacheInsertOutcome::Existing {
@@ -246,9 +266,12 @@ impl ResolverCache {
         let mut new_slot = PipelineSlot::Ready {
             handle: insert.handle,
             tier: insert.tier,
-            touch_count: 1,
+            touch_count: u64::from(!insert.is_prewarm),
             tier2_state: Tier2JobState::Idle,
             tier2_template: insert.tier2_template,
+            prewarmed: insert.is_prewarm,
+            prewarm_claimed: false,
+            already_observed: insert.already_observed || insert.observed.is_some(),
         };
         let tier2_job = maybe_take_tier2_job(
             enable_tier2,
@@ -266,21 +289,7 @@ impl ResolverCache {
         if let Some(entry) = publish_entry {
             self.publish_pipeline(kind, key, entry);
         }
-        match kind {
-            PipelineCacheKind::Graphics if insert.tier == PipelineTier::Tier1FastLinked => {
-                self.stats.fast_linked_pipelines =
-                    self.stats.fast_linked_pipelines.saturating_add(1);
-            }
-            PipelineCacheKind::Graphics => {
-                self.stats.monolithic_pipelines = self.stats.monolithic_pipelines.saturating_add(1);
-            }
-            PipelineCacheKind::Compute => {
-                self.stats.compute_pipelines = self.stats.compute_pipelines.saturating_add(1);
-            }
-        }
-        if insert.driver_cache_hit {
-            self.stats.driver_cache_hits = self.stats.driver_cache_hits.saturating_add(1);
-        }
+        record_created_pipeline_stat(&mut self.stats, kind, insert.tier, insert.driver_cache_hit);
         CacheInsertOutcome::Inserted {
             resolved: resolved_from_slot(
                 insert.handle,
@@ -326,44 +335,53 @@ impl ResolverCache {
         }
     }
 
+    fn remove_retired_meta(&self, handles: &[PipelineHandle]) {
+        if !handles.is_empty() {
+            self.pipeline_meta
+                .modify(|meta| meta.retain(|handle, _| !handles.contains(handle)));
+        }
+    }
+
     pub fn drain_completed_retirements(
         &mut self,
         completed_tickets: &HashSet<SubmissionTicket>,
     ) -> Vec<PipelineHandle> {
         let mut ready = Vec::new();
         self.retiring_pipelines.retain(|entry| {
-            if entry
+            let done = entry
                 .retire_after
-                .is_some_and(|ticket| completed_tickets.contains(&ticket))
-            {
+                .is_some_and(|ticket| completed_tickets.contains(&ticket));
+            if done {
                 ready.push(entry.handle);
-                false
-            } else {
-                true
             }
+            !done
         });
-        if !ready.is_empty() {
-            self.pipeline_meta
-                .modify(|meta| meta.retain(|handle, _| !ready.contains(handle)));
-        }
+        self.remove_retired_meta(&ready);
         ready
     }
 
     pub fn take_retiring_pipelines_through(&mut self, max_seq: u64) -> Vec<PipelineHandle> {
         let mut taken = Vec::new();
         self.retiring_pipelines.retain(|entry| {
-            if entry.seq <= max_seq {
+            let take = entry.seq <= max_seq;
+            if take {
                 taken.push(entry.handle);
-                false
-            } else {
-                true
             }
+            !take
         });
-        if !taken.is_empty() {
-            self.pipeline_meta
-                .modify(|meta| meta.retain(|handle, _| !taken.contains(handle)));
-        }
+        self.remove_retired_meta(&taken);
         taken
+    }
+
+    fn mark_tier2_keys(&mut self, keys: Vec<ContentDigest>, next_state: Tier2JobState) {
+        for key in keys {
+            self.stats.tier2_pending = self.stats.tier2_pending.saturating_sub(1);
+            if let Some(PipelineSlot::Ready { tier2_state, .. }) =
+                self.linked_pipelines.get_mut(&key)
+            {
+                *tier2_state = next_state;
+            }
+        }
     }
 
     pub fn apply_worker_drain(
@@ -371,22 +389,8 @@ impl ResolverCache {
         drain: WorkerDrain,
         retire_after: Option<SubmissionTicket>,
     ) -> (u64, Vec<PipelineHandle>) {
-        for failed_key in drain.failed {
-            self.stats.tier2_pending = self.stats.tier2_pending.saturating_sub(1);
-            if let Some(PipelineSlot::Ready { tier2_state, .. }) =
-                self.linked_pipelines.get_mut(&failed_key)
-            {
-                *tier2_state = Tier2JobState::Failed;
-            }
-        }
-        for cancelled_key in drain.cancelled {
-            self.stats.tier2_pending = self.stats.tier2_pending.saturating_sub(1);
-            if let Some(PipelineSlot::Ready { tier2_state, .. }) =
-                self.linked_pipelines.get_mut(&cancelled_key)
-            {
-                *tier2_state = Tier2JobState::Idle;
-            }
-        }
+        self.mark_tier2_keys(drain.failed, Tier2JobState::Failed);
+        self.mark_tier2_keys(drain.cancelled, Tier2JobState::Idle);
 
         let mut completed_swaps = 0u64;
         let mut discarded = Vec::new();
@@ -415,6 +419,8 @@ impl ResolverCache {
                     PublishedPipeline::Ready {
                         handle: item.handle,
                         tier: PipelineTier::Tier2Optimized,
+                        prewarmed_unclaimed: AtomicBool::new(false),
+                        needs_observation: AtomicBool::new(false),
                     },
                 );
                 self.next_retirement_seq = self.next_retirement_seq.saturating_add(1);
@@ -444,38 +450,33 @@ impl ResolverCache {
         let mut pipelines: Vec<PipelineHandle> = self
             .retiring_pipelines
             .drain(..)
-            .map(|retired| retired.handle)
+            .map(|r| r.handle)
+            .chain(
+                self.linked_pipelines
+                    .values()
+                    .chain(self.compute_pipelines.values())
+                    .filter_map(|slot| match slot {
+                        PipelineSlot::Ready { handle, .. } => Some(*handle),
+                        PipelineSlot::Failed(_) => None,
+                    }),
+            )
             .collect();
-        for slot in self
-            .linked_pipelines
-            .values()
-            .chain(self.compute_pipelines.values())
-        {
-            if let PipelineSlot::Ready { handle, .. } = slot {
-                pipelines.push(*handle);
-            }
-        }
         self.linked_pipelines.clear();
         self.compute_pipelines.clear();
         self.published_pipelines.clear();
         self.pipeline_meta.clear();
-
-        let libraries: Vec<PipelineLibraryHandle> = self
-            .vertex_input_libs
-            .values()
-            .chain(self.pre_raster_libs.values())
-            .chain(self.fragment_shader_libs.values())
-            .chain(self.fragment_output_libs.values())
-            .copied()
-            .collect();
-        self.vertex_input_libs.clear();
-        self.pre_raster_libs.clear();
-        self.fragment_shader_libs.clear();
-        self.fragment_output_libs.clear();
-
-        let layouts: Vec<PipelineLayoutHandle> = self.layouts.values().copied().collect();
-        self.layouts.clear();
-
+        let libraries: Vec<PipelineLibraryHandle> = [
+            &mut self.vertex_input_libs,
+            &mut self.pre_raster_libs,
+            &mut self.fragment_shader_libs,
+            &mut self.fragment_output_libs,
+        ]
+        .into_iter()
+        .flat_map(|m| mem::take(m).into_values())
+        .collect();
+        let layouts: Vec<PipelineLayoutHandle> =
+            mem::take(&mut self.layouts).into_values().collect();
+        pipelines.shrink_to_fit();
         TeardownHandles {
             pipelines,
             libraries,

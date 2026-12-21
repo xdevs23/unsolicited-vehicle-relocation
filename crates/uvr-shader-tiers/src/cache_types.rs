@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MIT
 
+use std::sync::atomic::AtomicBool;
+
 use uvr_actor::{AskError, SendError, SpawnError};
 use uvr_gfx_core::{
     CompiledShaderStage, ContentDigest, DrawVariantKey, DriverStatus, GfxError, GfxOperation,
@@ -48,15 +50,20 @@ pub enum PipelineSlot {
         touch_count: u64,
         tier2_state: Tier2JobState,
         tier2_template: Option<Box<Tier2BuildTemplate>>,
+        prewarmed: bool,
+        prewarm_claimed: bool,
+        already_observed: bool,
     },
     Failed(GfxError),
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub enum PublishedPipeline {
     Ready {
         handle: PipelineHandle,
         tier: PipelineTier,
+        prewarmed_unclaimed: AtomicBool,
+        needs_observation: AtomicBool,
     },
     Failed(GfxError),
 }
@@ -64,6 +71,7 @@ pub enum PublishedPipeline {
 pub struct CacheLookupOutcome {
     pub result: Result<ResolvedPipeline, GfxError>,
     pub tier2_job: Option<Box<Tier2Job>>,
+    pub needs_observation: bool,
 }
 
 pub enum CacheInsertOutcome {
@@ -105,6 +113,8 @@ pub struct ReadyPipelineInsert {
     pub tier2_template: Option<Box<Tier2BuildTemplate>>,
     pub metadata: PipelineMetadata,
     pub observed: Option<ObservedPipelineInput>,
+    pub is_prewarm: bool,
+    pub already_observed: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -161,6 +171,14 @@ pub fn destroy_pipeline_handles(handles: &[PipelineHandle], device: &dyn Graphic
     destroyed
 }
 
+pub fn destroy_pipelines(handles: &[PipelineHandle], device: &dyn GraphicsDevice) {
+    for &handle in handles {
+        if let Err(err) = device.destroy_pipeline(handle) {
+            eprintln!("uvr-shader-tiers: failed destroying retired pipeline {handle}: {err}");
+        }
+    }
+}
+
 pub fn destroy_teardown_handles(handles: TeardownHandles, device: &dyn GraphicsDevice) {
     for handle in handles.pipelines {
         if let Err(err) = device.destroy_pipeline(handle) {
@@ -207,6 +225,25 @@ pub(crate) fn map_actor_spawn_error(actor: &str, err: &SpawnError) -> GfxError {
     }
 }
 
+pub(crate) fn record_created_pipeline_stat(
+    stats: &mut uvr_gfx_core::PipelineCacheStats,
+    kind: PipelineCacheKind,
+    tier: PipelineTier,
+    driver_cache_hit: bool,
+) {
+    let counter = match kind {
+        PipelineCacheKind::Graphics if tier == PipelineTier::Tier1FastLinked => {
+            &mut stats.fast_linked_pipelines
+        }
+        PipelineCacheKind::Graphics => &mut stats.monolithic_pipelines,
+        PipelineCacheKind::Compute => &mut stats.compute_pipelines,
+    };
+    *counter = counter.saturating_add(1);
+    if driver_cache_hit {
+        stats.driver_cache_hits = stats.driver_cache_hits.saturating_add(1);
+    }
+}
+
 pub(crate) fn published_entry_for_slot(
     enable_tier2: bool,
     kind: PipelineCacheKind,
@@ -219,6 +256,9 @@ pub(crate) fn published_entry_for_slot(
             tier,
             tier2_state,
             tier2_template,
+            prewarmed,
+            prewarm_claimed,
+            already_observed,
             ..
         } => {
             let waiting_for_tier2_trigger = enable_tier2
@@ -232,6 +272,8 @@ pub(crate) fn published_entry_for_slot(
                 Some(PublishedPipeline::Ready {
                     handle: *handle,
                     tier: *tier,
+                    prewarmed_unclaimed: AtomicBool::new(*prewarmed && !*prewarm_claimed),
+                    needs_observation: AtomicBool::new(!*already_observed),
                 })
             }
         }

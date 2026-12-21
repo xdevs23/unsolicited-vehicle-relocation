@@ -4,12 +4,12 @@ use std::panic::{self, AssertUnwindSafe};
 use std::sync::Arc;
 use std::time::Instant;
 
-use uvr_actor::{Actor, Flow, WeakActorHandle};
+use uvr_actor::{Actor, ActorHandle, Flow, Intake, SpawnError, WeakActorHandle, spawn_with_weak};
 use uvr_gfx_core::{ContentDigest, GfxError, GraphicsDevice, PipelineHandle, PipelineLinkMode};
 
 use crate::disk_cache::Tier2Strategy;
 use crate::worker::{CoordMessage, JobOutcome, WorkerBuildMsg};
-use crate::worker_types::{CompileKey, CompletedTier2, Tier2Job};
+use crate::worker_types::{CompileKey, CompletedTier2, Tier2Job, lower_current_thread_priority};
 
 struct JobCompletionGuard {
     weak_coord: WeakActorHandle<CoordMessage>,
@@ -152,4 +152,34 @@ impl Actor for CompileWorkerActor {
         );
         Flow::Continue
     }
+}
+
+pub(crate) fn spawn_worker_actors(
+    device: &Arc<dyn GraphicsDevice>,
+    count: usize,
+) -> Result<Vec<ActorHandle<WorkerBuildMsg>>, SpawnError> {
+    let mut workers = Vec::with_capacity(count);
+    for idx in 0..count {
+        let worker_device = Arc::clone(device);
+        let name = format!("uvr-compile-{idx}");
+        match spawn_with_weak(&name, Intake::unbounded(), move |_| {
+            lower_current_thread_priority("compile worker");
+            CompileWorkerActor {
+                device: worker_device,
+            }
+        }) {
+            Ok(handle) => workers.push(handle),
+            Err(err) => {
+                for handle in workers {
+                    if let Err(wait_err) = handle.stop_and_wait() {
+                        eprintln!(
+                            "uvr-shader-tiers: failed stopping compile worker after spawn error: {wait_err}"
+                        );
+                    }
+                }
+                return Err(err);
+            }
+        }
+    }
+    Ok(workers)
 }

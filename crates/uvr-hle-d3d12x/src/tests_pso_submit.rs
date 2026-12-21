@@ -181,6 +181,7 @@ fn failed_submit_records_zero_touches_and_reentrant_consumer_succeeds() {
 
 struct RecordingResolverState {
     graphics_calls: AtomicUsize,
+    registration_hints: AtomicUsize,
     frame_samples: ConsistentCell<Vec<FramePaceSample>>,
     flushes: AtomicUsize,
     snapshot_persists: AtomicUsize,
@@ -192,6 +193,7 @@ impl RecordingResolverState {
     fn new() -> Arc<Self> {
         Arc::new(Self {
             graphics_calls: AtomicUsize::new(0),
+            registration_hints: AtomicUsize::new(0),
             frame_samples: ConsistentCell::new(Vec::new()),
             flushes: AtomicUsize::new(0),
             snapshot_persists: AtomicUsize::new(0),
@@ -242,6 +244,15 @@ impl PipelineResolver for RecordingResolver {
             cache_hit: false,
             driver_cache_hit: false,
         })
+    }
+
+    fn hint_pipeline_registered(
+        &self,
+        _desc: &PipelineStateDescriptor,
+        stages: &[StageBytecodeRef<'_>],
+    ) {
+        assert_ne!(stages, []);
+        assert!(self.0.registration_hints.fetch_add(1, Ordering::SeqCst) < usize::MAX);
     }
 
     fn on_frame_boundary(
@@ -418,6 +429,7 @@ fn pipeline_resolver_runs_lazily_on_execute_command_lists_not_on_pso_create() {
         &[ptr_u64(&raw const desc), 0, ptr_u64(&raw mut out_slot)],
     );
     assert_eq!(rec.graphics_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(rec.registration_hints.load(Ordering::SeqCst), 1);
 
     let q_desc = D3D12CommandQueueDesc::default();
     let queue = create_com_obj(
@@ -429,6 +441,7 @@ fn pipeline_resolver_runs_lazily_on_execute_command_lists_not_on_pso_create() {
     let alloc = create_com_obj(&module, dev, 9, &[0, 0, ptr_u64(&raw mut out_slot)]);
     let cmd = record_single_draw_cmd(&module, dev, alloc, pso, Some(rtv_h));
     assert_eq!(rec.graphics_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(rec.registration_hints.load(Ordering::SeqCst), 1);
 
     for (expected_calls, expected_sched, id_offset) in [(1, 1, 0), (2, 1, 1), (3, 2, 2)] {
         execute_single_cmd_list(&module, queue, cmd);

@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::mem;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use uvr_actor::{
     Actor, ActorHandle, AskError, Flow, Intake, ReplySender, SpawnError, WeakActorHandle,
@@ -12,7 +13,7 @@ use uvr_actor::{
 use uvr_gfx_core::{ContentDigest, GraphicsDevice};
 
 use crate::cache_types::{PipelineCacheKind, send_error_to_ask_error};
-use crate::worker_exec::{CompileWorkerActor, run_tier2_work};
+use crate::worker_exec::{run_tier2_work, spawn_worker_actors};
 pub(crate) use crate::worker_types::lower_current_thread_priority;
 pub use crate::worker_types::{
     CompileJob, CompileKey, CompilePriority, CompletedTier2, HeadroomRegime, Tier2Job, WorkerDrain,
@@ -66,6 +67,7 @@ struct CompileCoordinatorActor {
     weak_self: WeakActorHandle<CoordMessage>,
     pending: BTreeMap<CompileKey, CompileJob>,
     in_flight: BTreeMap<CompileKey, InFlightEntry>,
+    pending_pso_warm: Arc<AtomicUsize>,
     ready_swaps: Vec<CompletedTier2>,
     failed_keys: Vec<ContentDigest>,
     regime: HeadroomRegime,
@@ -76,6 +78,15 @@ struct CompileCoordinatorActor {
 }
 
 impl CompileCoordinatorActor {
+    fn sync_pso_warm_counter(&self) {
+        let count = self
+            .pending
+            .values()
+            .filter(|job| job.priority == CompilePriority::PsoRegistrationWarm)
+            .count();
+        self.pending_pso_warm.store(count, Ordering::Relaxed);
+    }
+
     fn take_drain(&mut self) -> WorkerDrain {
         WorkerDrain {
             completed: mem::take(&mut self.ready_swaps),
@@ -103,6 +114,7 @@ impl CompileCoordinatorActor {
                 existing.secondary_rank = existing.secondary_rank.max(job.secondary_rank);
                 existing.tertiary_rank = existing.tertiary_rank.max(job.tertiary_rank);
             }
+            self.sync_pso_warm_counter();
             return;
         }
         if let Some(active) = self.in_flight.get(&job.key)
@@ -111,6 +123,7 @@ impl CompileCoordinatorActor {
             return;
         }
         self.pending.extend([(job.key, job)]);
+        self.sync_pso_warm_counter();
     }
 
     fn pop_next_eligible(&mut self) -> Option<CompileJob> {
@@ -140,7 +153,9 @@ impl CompileCoordinatorActor {
                 }
             }
             if let Some((best_key, _, _)) = best {
-                return self.pending.remove(&best_key);
+                let job = self.pending.remove(&best_key);
+                self.sync_pso_warm_counter();
+                return job;
             }
         }
         None
@@ -194,6 +209,7 @@ impl CompileCoordinatorActor {
             .filter_map(|job| job.tier2_key)
             .collect();
         self.pending.clear();
+        self.sync_pso_warm_counter();
         keys
     }
 
@@ -289,6 +305,7 @@ impl Actor for CompileCoordinatorActor {
             CoordMessage::Shutdown { reply } => {
                 self.shutting_down = true;
                 self.pending.clear();
+                self.sync_pso_warm_counter();
                 self.shutdown_waiters.push(reply);
             }
         }
@@ -311,6 +328,7 @@ pub struct CompileWorkerPool {
     device: Arc<dyn GraphicsDevice>,
     coord: ActorHandle<CoordMessage>,
     workers: Vec<ActorHandle<WorkerBuildMsg>>,
+    pending_pso_warm: Arc<AtomicUsize>,
 }
 
 impl CompileWorkerPool {
@@ -323,32 +341,12 @@ impl CompileWorkerPool {
         worker_count: NonZeroUsize,
     ) -> Result<Self, SpawnError> {
         let count = worker_count.get();
-        let mut workers = Vec::with_capacity(count);
-        for idx in 0..count {
-            let worker_device = Arc::clone(&device);
-            let name = format!("uvr-compile-{idx}");
-            match spawn_with_weak(&name, Intake::unbounded(), move |_| {
-                lower_current_thread_priority("compile worker");
-                CompileWorkerActor {
-                    device: worker_device,
-                }
-            }) {
-                Ok(handle) => workers.push(handle),
-                Err(err) => {
-                    for handle in workers {
-                        if let Err(wait_err) = handle.stop_and_wait() {
-                            eprintln!(
-                                "uvr-shader-tiers: failed stopping compile worker after spawn error: {wait_err}"
-                            );
-                        }
-                    }
-                    return Err(err);
-                }
-            }
-        }
+        let workers = spawn_worker_actors(&device, count)?;
         let idle_workers: VecDeque<usize> = (0..count).collect();
+        let pending_pso_warm = Arc::new(AtomicUsize::new(0));
         let coord_device = Arc::clone(&device);
         let coord_workers = workers.clone();
+        let coord_pso_warm = Arc::clone(&pending_pso_warm);
         let coord = match spawn_with_weak(
             "uvr-compile-coord",
             Intake::unbounded(),
@@ -359,6 +357,7 @@ impl CompileWorkerPool {
                 weak_self,
                 pending: BTreeMap::new(),
                 in_flight: BTreeMap::new(),
+                pending_pso_warm: coord_pso_warm,
                 ready_swaps: Vec::new(),
                 failed_keys: Vec::new(),
                 regime: HeadroomRegime::Boot,
@@ -384,12 +383,18 @@ impl CompileWorkerPool {
             device,
             coord,
             workers,
+            pending_pso_warm,
         })
     }
 
     #[must_use]
     pub fn worker_count(&self) -> usize {
         self.workers.len()
+    }
+
+    #[must_use]
+    pub fn pending_pso_warm_count(&self) -> usize {
+        self.pending_pso_warm.load(Ordering::Relaxed)
     }
 
     pub fn enqueue(&self, job: CompileJob) -> Result<(), AskError> {

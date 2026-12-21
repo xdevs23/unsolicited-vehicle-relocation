@@ -12,9 +12,10 @@ use crate::cache::{
     CacheInsertOutcome, CacheLookupOutcome, FrameBoundaryOutcome, LibraryKind, PipelineCacheKind,
     ReadyPipelineInsert, ResolverCache, TeardownHandles, WorkerDrainOutcome,
 };
+use crate::cache_types::ObservedPipelineInput;
 use crate::compile::{CompiledStageEntry, LiftedStageEntry};
 use crate::disk_cache::WinnerRecord;
-use crate::observed_cache::ObservedPipelineMap;
+use crate::observed_cache::{ObservedPipelineMap, record_observed_entry};
 use crate::worker::WorkerDrain;
 
 pub(crate) enum StageCacheMsg {
@@ -61,6 +62,7 @@ pub(crate) enum PipelineCacheMsg {
         Box<ReadyPipelineInsert>,
         ReplySender<CacheInsertOutcome>,
     ),
+    RecordObserved(PipelineCacheKind, ContentDigest, Box<ObservedPipelineInput>),
     RecordPipelineFailure(PipelineCacheKind, ContentDigest, GfxError, ReplySender<()>),
     MarkTier2EnqueueFailed(ContentDigest, ReplySender<()>),
     RetiringTickets(ReplySender<HashSet<SubmissionTicket>>),
@@ -175,6 +177,18 @@ impl CacheActor {
                 }
                 self.publish_stats();
                 reply.send(outcome);
+            }
+            PipelineCacheMsg::RecordObserved(kind, key, obs) => {
+                record_observed_entry(
+                    &mut self.cache.observed_pipelines,
+                    &mut self.cache.next_observed_ordinal,
+                    kind,
+                    key,
+                    &obs.desc,
+                    obs.variant.as_ref(),
+                    &obs.stage_digests,
+                );
+                self.publish_observed();
             }
             PipelineCacheMsg::RecordPipelineFailure(kind, key, err, reply) => {
                 self.cache.record_pipeline_failure(kind, key, err);

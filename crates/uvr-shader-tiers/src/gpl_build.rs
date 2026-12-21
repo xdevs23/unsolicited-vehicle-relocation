@@ -267,6 +267,16 @@ impl PipelineBuilder<'_> {
         Ok((compiled_entries, assigned_inline.bindings))
     }
 
+    pub fn warm_stage(
+        &self,
+        stage_ref: StageBytecodeRef<'_>,
+        root_layout: Option<&RootArgumentLayout>,
+        dual_src_blend: bool,
+    ) -> Result<(), GfxError> {
+        let (_, _) = self.compile_pipeline_stages(&[stage_ref], root_layout, dual_src_blend)?;
+        Ok(())
+    }
+
     pub fn build_graphics_pipeline(
         &self,
         desc: &PipelineStateDescriptor,
