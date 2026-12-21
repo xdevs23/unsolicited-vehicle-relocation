@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: MIT
 
+use std::collections::BTreeSet;
+
 use rspirv::dr::Builder;
 use spirv::{FunctionControl, LoopControl, SelectionControl, StorageClass, Word};
 use uvr_shader_core::{
     BUFFER_STRIDE_TABLE_ENTRY_BINDING_DWORD, BUFFER_STRIDE_TABLE_ENTRY_DWORDS,
     BUFFER_STRIDE_TABLE_ENTRY_STRIDE_DWORD, BUFFER_STRIDE_TABLE_HEADER_DWORDS,
-    BUFFER_STRIDE_TABLE_HEADER_ENTRY_COUNT_DWORD, EmissionErrorKind, IrErrorKind, IrType,
+    BUFFER_STRIDE_TABLE_HEADER_ENTRY_COUNT_DWORD, EmissionErrorKind, IrErrorKind, IrOp, IrType,
     ScalarType, ShaderError, ShaderStage,
 };
 
@@ -420,6 +422,32 @@ pub fn emit_table_lookup_helpers(
 }
 
 impl Emitter<'_> {
+    pub fn hoist_entry_buffer_strides(&mut self) -> Result<(), ShaderError> {
+        let Some(fn_id) = self.resolve_buffer_stride_fn else {
+            return Ok(());
+        };
+        let mut unique_bindings = BTreeSet::new();
+        for block in &self.module.blocks {
+            for inst in &block.instructions {
+                if let IrOp::BufferStride { binding_index, .. } = inst.op {
+                    unique_bindings.extend([binding_index]);
+                }
+            }
+        }
+        let u32_ty = self.types.scalar_ty(&mut self.builder, ScalarType::U32);
+        let c0 = self.types.const_u32(&mut self.builder, 0);
+        for binding_index in unique_bindings {
+            let c_binding = self.types.const_u32(&mut self.builder, binding_index);
+            let stride = self
+                .builder
+                .function_call(u32_ty, None, fn_id, [c_binding, c0])
+                .map_err(|_| self.err(EmissionErrorKind::BuilderFailed))?;
+            self.hoisted_buffer_strides
+                .extend([(binding_index, stride)]);
+        }
+        Ok(())
+    }
+
     pub fn emit_buffer_stride(
         &mut self,
         binding_index: u32,
@@ -432,15 +460,20 @@ impl Emitter<'_> {
                 reason: IrErrorKind::TypeMismatch,
             });
         }
-        let Some(fn_id) = self.resolve_buffer_stride_fn else {
+        let Some(&hoisted) = self.hoisted_buffer_strides.get(&binding_index) else {
             return Err(self.err(EmissionErrorKind::UnsupportedOperation));
         };
         let u32_ty = self.types.scalar_ty(&mut self.builder, ScalarType::U32);
-        let c_binding = self.types.const_u32(&mut self.builder, binding_index);
+        let bool_ty = self.types.scalar_ty(&mut self.builder, ScalarType::Bool);
+        let c0 = self.types.const_u32(&mut self.builder, 0);
         let c_fallback = self.types.const_u32(&mut self.builder, fallback_stride);
+        let has_stride = self
+            .builder
+            .i_not_equal(bool_ty, None, hoisted, c0)
+            .map_err(|_| self.err(EmissionErrorKind::BuilderFailed))?;
         let id = self
             .builder
-            .function_call(u32_ty, None, fn_id, [c_binding, c_fallback])
+            .select(u32_ty, None, has_stride, hoisted, c_fallback)
             .map_err(|_| self.err(EmissionErrorKind::BuilderFailed))?;
         Ok(EmittedValue::Single(id))
     }

@@ -257,10 +257,11 @@ impl Emitter<'_> {
         self.current_label = entry;
 
         self.emit_block_phis(block)?;
-        if block.id == self.module.entry_block
-            && let Some(total_threads) = self.plan.wave_lowering.padded_tail_threads()
-        {
-            self.padded_active_mask = Some(self.emit_padded_active_mask(total_threads)?);
+        if block.id == self.module.entry_block {
+            if let Some(total_threads) = self.plan.wave_lowering.padded_tail_threads() {
+                self.padded_active_mask = Some(self.emit_padded_active_mask(total_threads)?);
+            }
+            self.hoist_entry_buffer_strides()?;
         }
 
         let loop_merge_info = find_block_loop_merge(block);
@@ -461,6 +462,7 @@ pub fn emit_module(module: &IrModule, target: &LoweringTarget) -> Result<SpirvBi
         padded_active_mask: None,
         resolve_global_va_fn,
         resolve_buffer_stride_fn,
+        hoisted_buffer_strides: BTreeMap::new(),
     };
 
     for block in ordered_blocks {
