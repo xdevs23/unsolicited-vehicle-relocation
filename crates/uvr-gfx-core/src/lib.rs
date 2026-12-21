@@ -66,7 +66,8 @@ pub use gpl::{
     PipelineLayoutDesc, PipelineLayoutHandle, PipelineLibraryHandle, PipelineLibraryPart,
     PipelineLinkMode, PipelineResolver, PipelineResolverConfig, PipelineResolverFactory,
     PipelineResolverFactoryConsumer, PipelineResolverFactoryConsumerSlot, PipelineTier,
-    ResolvedPipeline, SamplerHeapSetHandle, SamplerHeapUpdate, StageBytecodeRef,
+    ResolvedPipeline, SamplerHeapSetHandle, SamplerHeapUpdate, StageBytecodeOwned,
+    StageBytecodeRef,
 };
 pub use hud::{
     HudActivityState, HudMissingApiEntry, HudOverlayConsumer, HudOverlayConsumerSlot,

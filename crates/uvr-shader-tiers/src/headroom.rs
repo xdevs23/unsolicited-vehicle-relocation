@@ -7,35 +7,46 @@ use procfs::CurrentSI;
 use uvr_actor::ConsistentCell;
 use uvr_gfx_core::{FramePaceSample, MemoryPressure};
 
+use crate::worker_types::HeadroomRegime;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CpuTickSample {
     pub total: u64,
-    pub idle: u64,
+    pub available: u64,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct HeadroomDecision {
-    pub headroom_available: bool,
-    pub idle_cores: usize,
+#[must_use]
+pub const fn cpu_tick_sample(
+    user: u64,
+    nice: u64,
+    system: u64,
+    idle: u64,
+    other: u64,
+) -> CpuTickSample {
+    let total = user
+        .saturating_add(nice)
+        .saturating_add(system)
+        .saturating_add(idle)
+        .saturating_add(other);
+    CpuTickSample {
+        total,
+        available: idle.saturating_add(nice),
+    }
 }
 
 #[must_use]
 pub fn read_cpu_ticks() -> Option<CpuTickSample> {
     let stats = procfs::KernelStats::current().ok()?;
     let cpu = stats.total;
-    let total = cpu
-        .user
-        .saturating_add(cpu.nice)
-        .saturating_add(cpu.system)
-        .saturating_add(cpu.idle)
-        .saturating_add(cpu.iowait.unwrap_or(0))
+    let other = cpu
+        .iowait
+        .unwrap_or(0)
         .saturating_add(cpu.irq.unwrap_or(0))
         .saturating_add(cpu.softirq.unwrap_or(0))
         .saturating_add(cpu.steal.unwrap_or(0));
-    Some(CpuTickSample {
-        total,
-        idle: cpu.idle,
-    })
+    Some(cpu_tick_sample(
+        cpu.user, cpu.nice, cpu.system, cpu.idle, other,
+    ))
 }
 
 #[must_use]
@@ -43,49 +54,34 @@ pub fn evaluate_cpu_idle_cores(
     prev: Option<CpuTickSample>,
     curr: Option<CpuTickSample>,
     cores: u64,
-    last_idle_cores: usize,
-) -> usize {
+    last_idle_cores: Option<usize>,
+) -> Option<usize> {
     let (Some(prev), Some(curr)) = (prev, curr) else {
-        return 0;
+        return None;
     };
     let total_delta = curr.total.saturating_sub(prev.total);
     if total_delta == 0 {
         return last_idle_cores;
     }
-    let idle_delta = curr.idle.saturating_sub(prev.idle);
-    let idle_cores_u64 = idle_delta
+    let available_delta = curr.available.saturating_sub(prev.available);
+    let idle_cores_u64 = available_delta
         .saturating_mul(cores)
         .checked_div(total_delta)
         .unwrap_or(0);
-    usize::try_from(idle_cores_u64).unwrap_or(usize::MAX)
+    Some(usize::try_from(idle_cores_u64).unwrap_or(usize::MAX))
 }
 
-#[must_use]
-pub fn evaluate_headroom_decision(
-    sample: FramePaceSample,
-    prior_baseline_ns: Option<u64>,
-    budgets_reported: bool,
-    pressure: Option<MemoryPressure>,
-    cpu_has_idle: bool,
-) -> bool {
-    let Some(frame_duration_ns) = sample.frame_duration_ns else {
-        return false;
-    };
-    let memory_ok = match (budgets_reported, pressure) {
+const fn is_memory_ok(budgets_reported: bool, pressure: Option<MemoryPressure>) -> bool {
+    match (budgets_reported, pressure) {
         (_, Some(MemoryPressure::Nominal)) | (false, None) => true,
         (true, None) | (_, Some(MemoryPressure::Elevated | MemoryPressure::Critical)) => false,
-    };
-    let frame_ok = match sample.target_frame_ns {
-        Some(target) => frame_duration_ns.get() <= target.get(),
-        None => prior_baseline_ns.is_some_and(|baseline| frame_duration_ns.get() <= baseline),
-    };
-    memory_ok && frame_ok && cpu_has_idle
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
 pub struct HeadroomTracker {
     prev_cpu: Option<CpuTickSample>,
-    last_idle_cores: usize,
+    last_idle_cores: Option<usize>,
     cores: u64,
     frame_baseline_ns: Option<u64>,
 }
@@ -96,37 +92,35 @@ impl HeadroomTracker {
         let cores = thread::available_parallelism().map_or(1, NonZeroUsize::get);
         Self {
             prev_cpu: None,
-            last_idle_cores: 0,
+            last_idle_cores: None,
             cores: u64::try_from(cores).unwrap_or(u64::MAX),
             frame_baseline_ns: None,
         }
     }
 
-    fn update_cpu_idle_cores(&mut self, curr: Option<CpuTickSample>) -> usize {
+    fn update_cpu_idle_cores(&mut self, curr: CpuTickSample) -> Option<usize> {
         let idle_cores =
-            evaluate_cpu_idle_cores(self.prev_cpu, curr, self.cores, self.last_idle_cores);
-        if let Some(sample) = curr {
-            let total_advanced = self
-                .prev_cpu
-                .is_some_and(|prev| sample.total.saturating_sub(prev.total) > 0);
-            if total_advanced {
-                self.last_idle_cores = idle_cores;
-                self.prev_cpu = Some(sample);
-            } else if self.prev_cpu.is_none() {
-                self.prev_cpu = Some(sample);
-            }
+            evaluate_cpu_idle_cores(self.prev_cpu, Some(curr), self.cores, self.last_idle_cores);
+        let total_advanced = self
+            .prev_cpu
+            .is_some_and(|prev| curr.total.saturating_sub(prev.total) > 0);
+        if total_advanced {
+            self.last_idle_cores = idle_cores;
+            self.prev_cpu = Some(curr);
+        } else if self.prev_cpu.is_none() {
+            self.prev_cpu = Some(curr);
         }
         idle_cores
     }
 
     #[must_use]
-    pub fn evaluate_decision_with_samples(
+    pub fn evaluate_regime_with_samples(
         &mut self,
         sample: FramePaceSample,
         budgets_reported: bool,
         pressure: Option<MemoryPressure>,
         cpu_sample: Option<CpuTickSample>,
-    ) -> HeadroomDecision {
+    ) -> HeadroomRegime {
         let prior_baseline_ns = self.frame_baseline_ns;
         if let Some(frame_ns) = sample.frame_duration_ns {
             let duration = frame_ns.get();
@@ -135,21 +129,41 @@ impl HeadroomTracker {
                 Some(prev) => prev.midpoint(duration),
             });
         }
-        let idle_cores = self.update_cpu_idle_cores(cpu_sample);
-        let headroom_available = evaluate_headroom_decision(
-            sample,
-            prior_baseline_ns,
-            budgets_reported,
-            pressure,
-            idle_cores >= 1,
-        );
-        HeadroomDecision {
-            headroom_available,
-            idle_cores: if headroom_available {
-                idle_cores.max(1)
+        let memory_ok = is_memory_ok(budgets_reported, pressure);
+        let Some(curr_cpu) = cpu_sample else {
+            if !memory_ok {
+                return HeadroomRegime::Tight;
+            }
+            let frame_ok = match (sample.frame_duration_ns, sample.target_frame_ns) {
+                (Some(dur), Some(target)) => dur.get() <= target.get(),
+                (Some(dur), None) => prior_baseline_ns.is_none_or(|b| dur.get() <= b),
+                (None, _) => prior_baseline_ns.is_none(),
+            };
+            return if frame_ok {
+                HeadroomRegime::Open { concurrency: 1 }
             } else {
-                0
-            },
+                HeadroomRegime::Tight
+            };
+        };
+
+        let idle_cores_opt = self.update_cpu_idle_cores(curr_cpu);
+        if !memory_ok {
+            return HeadroomRegime::Tight;
+        }
+        let Some(idle_cores) = idle_cores_opt else {
+            return HeadroomRegime::Boot;
+        };
+        let frame_ok = match (sample.frame_duration_ns, sample.target_frame_ns) {
+            (Some(dur), Some(target)) => dur.get() <= target.get(),
+            (Some(dur), None) => prior_baseline_ns.is_some_and(|b| dur.get() <= b),
+            (None, _) => false,
+        };
+        if frame_ok && idle_cores >= 1 {
+            HeadroomRegime::Open {
+                concurrency: idle_cores,
+            }
+        } else {
+            HeadroomRegime::Tight
         }
     }
 }
@@ -167,18 +181,18 @@ impl HeadroomMonitor {
     }
 
     #[must_use]
-    pub fn evaluate_decision_with_samples(
+    pub fn evaluate_regime_with_samples(
         &self,
         sample: FramePaceSample,
         budgets_reported: bool,
         pressure: Option<MemoryPressure>,
         cpu_sample: Option<CpuTickSample>,
-    ) -> HeadroomDecision {
+    ) -> HeadroomRegime {
         self.state.modify(|current| {
             let mut next = *current;
-            let decision =
-                next.evaluate_decision_with_samples(sample, budgets_reported, pressure, cpu_sample);
-            (next, decision)
+            let regime =
+                next.evaluate_regime_with_samples(sample, budgets_reported, pressure, cpu_sample);
+            (next, regime)
         })
     }
 }

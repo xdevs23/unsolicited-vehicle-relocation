@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -9,32 +8,30 @@ use uvr_gfx_core::{
     ContentDigest, DrawVariantKey, FrameOptimizationReport, FramePaceSample, GfxError,
     GpuFeatureFlags, GraphicsDevice, InlineSamplerBinding, PipelineCacheStats, PipelineHandle,
     PipelineResolver, PipelineResolverConfig, PipelineStateDescriptor, ResolvedPipeline,
-    StageBytecodeRef, SubmissionTicket,
+    StageBytecodeOwned, StageBytecodeRef,
 };
 use uvr_shader_core::{LoweringTarget, ShaderStageTools};
 
 use crate::bin_io::lowering_target_fingerprint;
-use crate::cache::{
-    CacheInsertOutcome, PipelineCacheKind, PipelineMetadata, ReadyPipelineInsert, ResolverCache,
-    destroy_teardown_handles,
-};
+use crate::cache::{PipelineCacheKind, PipelineMetadata, ResolverCache, destroy_teardown_handles};
 use crate::cache_actor::CacheStore;
 use crate::cache_types::{
-    ObservedPipelineInput, destroy_pipeline_handles, destroy_pipelines, map_actor_ask_error,
-    map_actor_spawn_error,
+    ObservedPipelineInput, destroy_pipelines, map_actor_ask_error, map_actor_spawn_error,
 };
 use crate::disk_cache::{StartupCacheData, digest_winners, load_startup_cache};
-use crate::gpl_build::{BuiltPipeline, PipelineBuilder};
+use crate::gpl_build::PipelineBuilder;
 use crate::headroom::{HeadroomMonitor, read_cpu_ticks};
 use crate::keys::{compute_pipeline_key, graphics_pipeline_key};
-use crate::observed_cache::digest_observed_manifest;
+use crate::observed_cache::{
+    ObservedPipelineEntry, digest_observed_manifest, digest_observed_manifest_with_hits,
+};
 use crate::prewarm::{PrewarmContext, schedule_observed_prewarm, schedule_pso_registration_hint};
 use crate::snapshot_worker::{
     CacheSnapshotContext, CacheSnapshotWorker, PersistedCacheState, SnapshotWorkerError,
 };
-use crate::worker::{CompileWorkerPool, HeadroomRegime, Tier2Job};
+use crate::worker::CompileWorkerPool;
 
-fn map_snapshot_error(err: SnapshotWorkerError) -> GfxError {
+pub(crate) fn map_snapshot_error(err: SnapshotWorkerError) -> GfxError {
     match err {
         SnapshotWorkerError::Actor(ask_err) => map_actor_ask_error("snapshot worker", ask_err),
         SnapshotWorkerError::Persist(gfx_err) => gfx_err,
@@ -42,7 +39,7 @@ fn map_snapshot_error(err: SnapshotWorkerError) -> GfxError {
 }
 
 pub struct Tier1PipelineResolver {
-    device: Arc<dyn GraphicsDevice>,
+    pub(crate) device: Arc<dyn GraphicsDevice>,
     tools: Arc<ShaderStageTools>,
     target: LoweringTarget,
     target_fingerprint: ContentDigest,
@@ -50,9 +47,9 @@ pub struct Tier1PipelineResolver {
     gpl_active: bool,
     enable_tier2: bool,
     headroom: HeadroomMonitor,
-    worker: CompileWorkerPool,
-    snapshot_worker: Option<Arc<CacheSnapshotWorker>>,
-    cache: Arc<CacheStore>,
+    pub(crate) worker: CompileWorkerPool,
+    pub(crate) snapshot_worker: Option<Arc<CacheSnapshotWorker>>,
+    pub(crate) cache: Arc<CacheStore>,
 }
 
 impl Tier1PipelineResolver {
@@ -73,11 +70,19 @@ impl Tier1PipelineResolver {
             .map_or_else(StartupCacheData::default, |dir| {
                 load_startup_cache(dir, device.as_ref())
             });
-        let startup_observed = startup.observed_pipelines.clone();
+        let startup_observed: Vec<(
+            (PipelineCacheKind, ContentDigest),
+            Arc<ObservedPipelineEntry>,
+        )> = startup
+            .observed_pipelines
+            .iter()
+            .map(|(&key, entry)| (key, Arc::clone(entry)))
+            .collect();
         let persist_state = PersistedCacheState::new(
             startup.loaded_vkcache_digest,
             digest_winners(&startup.warm_winners),
             digest_observed_manifest(&startup.observed_pipelines),
+            digest_observed_manifest_with_hits(&startup.observed_pipelines),
         );
         let disk_cache_saved_bytes = Latest::new(0);
         let cache = Arc::new(
@@ -97,8 +102,7 @@ impl Tier1PipelineResolver {
                     target_fingerprint,
                     persist_state,
                     winners: cache.winners_reader(),
-                    observed: cache.observed_reader(),
-                    pending_stages: cache.pending_stages_cell(),
+                    cache: Arc::clone(&cache),
                     saved_bytes: disk_cache_saved_bytes,
                 })
                 .map_err(|err| map_actor_spawn_error("snapshot worker", &err))?,
@@ -121,7 +125,7 @@ impl Tier1PipelineResolver {
         schedule_observed_prewarm(
             &resolver.prewarm_context(),
             &resolver.worker,
-            &startup_observed,
+            startup_observed,
         );
         Ok(resolver)
     }
@@ -160,179 +164,6 @@ impl Tier1PipelineResolver {
             cache: &self.cache,
         }
     }
-
-    fn enqueue_optional_job(&self, job: Option<Box<Tier2Job>>) {
-        if let Some(job) = job {
-            let key = job.key;
-            if let Err(err) = self.worker.enqueue_tier2(*job) {
-                eprintln!(
-                    "uvr-shader-tiers: compile worker unavailable while queueing {key}: {err}"
-                );
-                if let Err(cache_err) = self.cache.mark_tier2_enqueue_failed(key) {
-                    eprintln!(
-                        "uvr-shader-tiers: failed marking tier2 enqueue failure for {key}: {cache_err}"
-                    );
-                }
-            }
-        }
-    }
-
-    fn collect_completed_retirement_tickets(&self) -> Result<HashSet<SubmissionTicket>, GfxError> {
-        let tickets_to_check = self
-            .cache
-            .retiring_tickets()
-            .map_err(|err| map_actor_ask_error("cache", err))?;
-        let mut completed = HashSet::new();
-        for ticket in tickets_to_check {
-            if self.device.is_ticket_completed(ticket)? {
-                completed.extend([ticket]);
-            }
-        }
-        Ok(completed)
-    }
-
-    pub(crate) fn apply_frame_boundary(
-        &self,
-        latest_gpu_ticket: Option<SubmissionTicket>,
-        regime: HeadroomRegime,
-    ) -> Result<FrameOptimizationReport, GfxError> {
-        let headroom_available = matches!(regime, HeadroomRegime::Open { .. });
-        let drain = self
-            .worker
-            .set_regime_and_drain(regime)
-            .map_err(|err| map_actor_ask_error("compile worker pool", err))?;
-        let completed_tickets = self.collect_completed_retirement_tickets()?;
-        let outcome = self
-            .cache
-            .finish_frame_boundary(completed_tickets, drain, latest_gpu_ticket)
-            .map_err(|err| map_actor_ask_error("cache", err))?;
-        let retired = destroy_pipeline_handles(&outcome.ready_retired, self.device.as_ref());
-        let discarded = destroy_pipeline_handles(&outcome.discarded, self.device.as_ref());
-        Ok(FrameOptimizationReport {
-            headroom_available,
-            queued_tier2_jobs: outcome.queued_tier2_jobs,
-            completed_swaps: outcome.completed_swaps,
-            retired_handles: retired.saturating_add(discarded),
-        })
-    }
-
-    fn persist_cache_with_mode(&self, drain_pending: bool) -> Result<u64, GfxError> {
-        let drain = if drain_pending {
-            self.worker.flush_and_drain()
-        } else {
-            self.worker.cancel_pending_and_wait_in_flight()
-        }
-        .map_err(|err| map_actor_ask_error("compile worker pool", err))?;
-        let drain_outcome = self
-            .cache
-            .apply_worker_drain(drain, None)
-            .map_err(|err| map_actor_ask_error("cache", err))?;
-        if let Err(err) = self.device.wait_idle() {
-            destroy_pipelines(&drain_outcome.discarded, self.device.as_ref());
-            return Err(err);
-        }
-        let to_destroy = self
-            .cache
-            .take_retiring_pipelines_through(drain_outcome.retiring_watermark)
-            .map_err(|err| map_actor_ask_error("cache", err))?;
-        destroy_pipelines(&to_destroy, self.device.as_ref());
-        destroy_pipelines(&drain_outcome.discarded, self.device.as_ref());
-        self.persist_cache_snapshot()
-    }
-
-    fn resolve_or_cache<F>(
-        &self,
-        kind: PipelineCacheKind,
-        pipe_key: ContentDigest,
-        observed: Option<ObservedPipelineInput>,
-        build: F,
-    ) -> Result<ResolvedPipeline, GfxError>
-    where
-        F: FnOnce() -> Result<BuiltPipeline, GfxError>,
-    {
-        if let Some(lookup) = self.cache.lookup_published_pipeline(kind, pipe_key) {
-            if lookup.needs_observation
-                && let Some(obs) = observed
-            {
-                self.cache.record_observed_pipeline(kind, pipe_key, obs);
-            }
-            return lookup.result;
-        }
-        if let Some(outcome) = self
-            .cache
-            .lookup_pipeline(kind, pipe_key)
-            .map_err(|err| map_actor_ask_error("cache", err))?
-        {
-            if outcome.needs_observation
-                && let Some(obs) = observed
-            {
-                self.cache.record_observed_pipeline(kind, pipe_key, obs);
-            }
-            self.enqueue_optional_job(outcome.tier2_job);
-            return outcome.result;
-        }
-        match build() {
-            Ok(pipeline) => {
-                let built_handle = pipeline.handle;
-                let inserted = match self.cache.insert_pipeline_ready(
-                    kind,
-                    pipe_key,
-                    ReadyPipelineInsert {
-                        handle: built_handle,
-                        tier: pipeline.tier,
-                        driver_cache_hit: pipeline.driver_cache_hit,
-                        tier2_template: pipeline.tier2_template,
-                        metadata: pipeline.metadata,
-                        observed,
-                        is_prewarm: false,
-                        already_observed: false,
-                    },
-                ) {
-                    Ok(outcome) => outcome,
-                    Err(err) => {
-                        if let Err(destroy_err) = self.device.destroy_pipeline(built_handle) {
-                            eprintln!(
-                                "uvr-shader-tiers: failed destroying pipeline {built_handle} after cache error: {destroy_err}"
-                            );
-                        }
-                        return Err(map_actor_ask_error("cache", err));
-                    }
-                };
-                match inserted {
-                    CacheInsertOutcome::Inserted {
-                        resolved,
-                        tier2_job,
-                    } => {
-                        self.enqueue_optional_job(tier2_job);
-                        Ok(resolved)
-                    }
-                    CacheInsertOutcome::Existing {
-                        resolved,
-                        tier2_job,
-                    } => {
-                        if let Err(err) = self.device.destroy_pipeline(built_handle) {
-                            eprintln!(
-                                "uvr-shader-tiers: failed destroying duplicate pipeline {built_handle}: {err}"
-                            );
-                        }
-                        self.enqueue_optional_job(tier2_job);
-                        Ok(resolved)
-                    }
-                }
-            }
-            Err(err) => {
-                if let Err(cache_err) =
-                    self.cache
-                        .record_pipeline_failure(kind, pipe_key, err.clone())
-                {
-                    eprintln!(
-                        "uvr-shader-tiers: failed recording pipeline failure in cache actor: {cache_err}"
-                    );
-                }
-                Err(err)
-            }
-        }
-    }
 }
 
 impl PipelineResolver for Tier1PipelineResolver {
@@ -343,15 +174,21 @@ impl PipelineResolver for Tier1PipelineResolver {
         stages: &[StageBytecodeRef<'_>],
     ) -> Result<ResolvedPipeline, GfxError> {
         let pipe_key = graphics_pipeline_key(desc, variant)?;
-        let observed = self.cache_dir.is_some().then(|| ObservedPipelineInput {
-            desc: desc.clone(),
-            variant: Some(variant.clone()),
-            stage_digests: stages.iter().map(|s| (s.stage, s.digest)).collect(),
-        });
-        self.resolve_or_cache(PipelineCacheKind::Graphics, pipe_key, observed, || {
-            self.builder()
-                .build_graphics_pipeline(desc, variant, stages)
-        })
+        self.resolve_or_cache(
+            PipelineCacheKind::Graphics,
+            pipe_key,
+            || {
+                self.cache_dir.is_some().then(|| ObservedPipelineInput {
+                    desc: desc.clone(),
+                    variant: Some(variant.clone()),
+                    stage_digests: stages.iter().map(|s| (s.stage, s.digest)).collect(),
+                })
+            },
+            || {
+                self.builder()
+                    .build_graphics_pipeline(desc, variant, stages)
+            },
+        )
     }
 
     fn resolve_compute(
@@ -360,20 +197,24 @@ impl PipelineResolver for Tier1PipelineResolver {
         stage: StageBytecodeRef<'_>,
     ) -> Result<ResolvedPipeline, GfxError> {
         let pipe_key = compute_pipeline_key(desc, stage.digest);
-        let observed = self.cache_dir.is_some().then(|| ObservedPipelineInput {
-            desc: desc.clone(),
-            variant: None,
-            stage_digests: vec![(stage.stage, stage.digest)],
-        });
-        self.resolve_or_cache(PipelineCacheKind::Compute, pipe_key, observed, || {
-            self.builder().build_compute_pipeline(desc, stage)
-        })
+        self.resolve_or_cache(
+            PipelineCacheKind::Compute,
+            pipe_key,
+            || {
+                self.cache_dir.is_some().then(|| ObservedPipelineInput {
+                    desc: desc.clone(),
+                    variant: None,
+                    stage_digests: vec![(stage.stage, stage.digest)],
+                })
+            },
+            || self.builder().build_compute_pipeline(desc, stage),
+        )
     }
 
     fn hint_pipeline_registered(
         &self,
-        desc: &PipelineStateDescriptor,
-        stages: &[StageBytecodeRef<'_>],
+        desc: &Arc<PipelineStateDescriptor>,
+        stages: &[StageBytecodeOwned],
     ) {
         schedule_pso_registration_hint(&self.prewarm_context(), &self.worker, desc, stages);
     }
@@ -384,20 +225,12 @@ impl PipelineResolver for Tier1PipelineResolver {
     ) -> Result<FrameOptimizationReport, GfxError> {
         let budget_snapshot = self.device.refresh_memory_budgets()?;
         let cpu_sample = read_cpu_ticks();
-        let decision = self.headroom.evaluate_decision_with_samples(
+        let regime = self.headroom.evaluate_regime_with_samples(
             sample,
             budget_snapshot.budgets.is_some(),
             budget_snapshot.pressure,
             cpu_sample,
         );
-        let regime = if decision.headroom_available {
-            let max_workers = self.worker.worker_count();
-            HeadroomRegime::Open {
-                concurrency: decision.idle_cores.clamp(1, max_workers),
-            }
-        } else {
-            HeadroomRegime::Tight
-        };
         self.apply_frame_boundary(sample.latest_gpu_ticket, regime)
     }
 
@@ -407,7 +240,9 @@ impl PipelineResolver for Tier1PipelineResolver {
 
     fn persist_cache_snapshot(&self) -> Result<u64, GfxError> {
         match &self.snapshot_worker {
-            Some(worker) => worker.write_snapshot_sync().map_err(map_snapshot_error),
+            Some(worker) => worker
+                .write_snapshot_sync(false)
+                .map_err(map_snapshot_error),
             None => Ok(0),
         }
     }
@@ -426,7 +261,11 @@ impl PipelineResolver for Tier1PipelineResolver {
     }
 
     fn stats(&self) -> Result<PipelineCacheStats, GfxError> {
-        Ok(self.cache.stats())
+        let mut stats = self.cache.stats();
+        stats.prewarm_queued = stats
+            .prewarm_queued
+            .saturating_add(self.worker.prewarm_queued_count());
+        Ok(stats)
     }
 
     fn pipeline_descriptor_slot_count(&self, handle: PipelineHandle) -> Option<u32> {

@@ -234,13 +234,27 @@ pub(crate) fn decode_draw_variant(
 
 #[must_use]
 pub fn lowering_target_fingerprint(target: &LoweringTarget) -> ContentDigest {
+    let LoweringTarget {
+        subgroup_size,
+        subgroup_min_size,
+        subgroup_max_size,
+        max_compute_workgroup_subgroups,
+        max_compute_shared_memory_bytes,
+        max_uniform_buffer_bytes,
+        subgroup_supported_stages,
+        subgroup_required_size_stages,
+        subgroup_quad_operations_in_all_stages,
+        subgroup_operations,
+        subgroup_controls,
+        features,
+    } = *target;
     let mut hasher = blake3::Hasher::new();
     let mut h = hasher.update(b"uvr-lowering-target-v1");
-    h = h.update(&target.subgroup_size.to_le_bytes());
+    h = h.update(&subgroup_size.to_le_bytes());
     for opt in [
-        target.subgroup_min_size,
-        target.subgroup_max_size,
-        target.max_compute_workgroup_subgroups,
+        subgroup_min_size,
+        subgroup_max_size,
+        max_compute_workgroup_subgroups,
     ] {
         match opt {
             Some(v) => {
@@ -252,13 +266,13 @@ pub fn lowering_target_fingerprint(target: &LoweringTarget) -> ContentDigest {
         }
     }
     h = h
-        .update(&target.max_compute_shared_memory_bytes.to_le_bytes())
-        .update(&target.max_uniform_buffer_bytes.to_le_bytes())
-        .update(&target.subgroup_supported_stages.bits().to_le_bytes())
-        .update(&target.subgroup_required_size_stages.bits().to_le_bytes())
-        .update(&[u8::from(target.subgroup_quad_operations_in_all_stages)])
-        .update(&target.subgroup_operations.bits().to_le_bytes())
-        .update(&target.subgroup_controls.bits().to_le_bytes())
-        .update(&target.features.bits().to_le_bytes());
+        .update(&max_compute_shared_memory_bytes.to_le_bytes())
+        .update(&max_uniform_buffer_bytes.to_le_bytes())
+        .update(&subgroup_supported_stages.bits().to_le_bytes())
+        .update(&subgroup_required_size_stages.bits().to_le_bytes())
+        .update(&[u8::from(subgroup_quad_operations_in_all_stages)])
+        .update(&subgroup_operations.bits().to_le_bytes())
+        .update(&subgroup_controls.bits().to_le_bytes())
+        .update(&features.bits().to_le_bytes());
     ContentDigest::from_bytes(*h.finalize().as_bytes())
 }

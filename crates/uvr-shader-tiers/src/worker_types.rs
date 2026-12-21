@@ -2,6 +2,8 @@
 
 use std::cmp::Ordering;
 use std::num::NonZeroUsize;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 use std::thread;
 
 use uvr_gfx_core::{
@@ -28,43 +30,61 @@ pub fn derive_pool_worker_count() -> NonZeroUsize {
     NonZeroUsize::new(background).unwrap_or(NonZeroUsize::MIN)
 }
 
-pub type CompileKey = (PipelineCacheKind, ContentDigest);
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum CompileKey {
+    Pipeline(PipelineCacheKind, ContentDigest),
+    PsoStages(ContentDigest),
+}
+
+impl CompileKey {
+    #[must_use]
+    pub const fn digest(self) -> ContentDigest {
+        match self {
+            Self::Pipeline(_, digest) | Self::PsoStages(digest) => digest,
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CompilePriority {
-    UrgentAsyncDraw,
     ObservedPrewarm,
     PsoRegistrationWarm,
     Tier2Optimize,
-    HotSpecialize,
 }
 
 impl CompilePriority {
-    pub const DISPATCH_ORDER: [Self; 5] = [
-        Self::UrgentAsyncDraw,
+    pub const COUNT: usize = 3;
+
+    pub const DISPATCH_ORDER: [Self; Self::COUNT] = [
         Self::ObservedPrewarm,
         Self::PsoRegistrationWarm,
         Self::Tier2Optimize,
-        Self::HotSpecialize,
     ];
 
+    const fn same(self, other: Self) -> bool {
+        matches!(
+            (self, other),
+            (Self::ObservedPrewarm, Self::ObservedPrewarm)
+                | (Self::PsoRegistrationWarm, Self::PsoRegistrationWarm)
+                | (Self::Tier2Optimize, Self::Tier2Optimize)
+        )
+    }
+
     #[must_use]
-    pub const fn rank(self) -> u8 {
-        match self {
-            Self::HotSpecialize => 0,
-            Self::Tier2Optimize => 1,
-            Self::PsoRegistrationWarm => 2,
-            Self::ObservedPrewarm => 3,
-            Self::UrgentAsyncDraw => 4,
+    pub const fn dispatch_index(self) -> usize {
+        let mut idx = 0;
+        while idx < Self::DISPATCH_ORDER.len() {
+            if self.same(Self::DISPATCH_ORDER[idx]) {
+                return idx;
+            }
+            idx += 1;
         }
+        0
     }
 
     #[must_use]
     pub const fn allowed_during_boot(self) -> bool {
-        matches!(
-            self,
-            Self::UrgentAsyncDraw | Self::ObservedPrewarm | Self::PsoRegistrationWarm
-        )
+        matches!(self, Self::ObservedPrewarm | Self::PsoRegistrationWarm)
     }
 
     #[must_use]
@@ -85,43 +105,25 @@ impl CompilePriority {
                     0
                 }
             }
-            HeadroomRegime::Open { concurrency } => match self {
-                Self::UrgentAsyncDraw => worker_count,
-                Self::ObservedPrewarm
-                | Self::PsoRegistrationWarm
-                | Self::Tier2Optimize
-                | Self::HotSpecialize => {
-                    if worker_count == 0 {
-                        0
-                    } else if concurrency < 1 {
-                        1
-                    } else if concurrency > worker_count {
-                        worker_count
-                    } else {
-                        concurrency
-                    }
+            HeadroomRegime::Open { concurrency } => {
+                if worker_count == 0 {
+                    0
+                } else if concurrency < 1 {
+                    1
+                } else if concurrency > worker_count {
+                    worker_count
+                } else {
+                    concurrency
                 }
-            },
-            HeadroomRegime::Tight => match self {
-                Self::UrgentAsyncDraw => {
-                    if worker_count > 0 {
-                        1
-                    } else {
-                        0
-                    }
-                }
-                Self::ObservedPrewarm
-                | Self::PsoRegistrationWarm
-                | Self::Tier2Optimize
-                | Self::HotSpecialize => 0,
-            },
+            }
+            HeadroomRegime::Tight => 0,
         }
     }
 }
 
 impl Ord for CompilePriority {
     fn cmp(&self, other: &Self) -> Ordering {
-        self.rank().cmp(&other.rank())
+        other.dispatch_index().cmp(&self.dispatch_index())
     }
 }
 
@@ -136,6 +138,37 @@ pub enum HeadroomRegime {
     Boot,
     Open { concurrency: usize },
     Tight,
+}
+
+pub(crate) struct PsoWarmPermit {
+    counter: Arc<AtomicUsize>,
+}
+
+impl PsoWarmPermit {
+    pub(crate) fn try_acquire(counter: &Arc<AtomicUsize>, limit: usize) -> Option<Self> {
+        counter
+            .try_update(AtomicOrdering::AcqRel, AtomicOrdering::Acquire, |current| {
+                (current < limit).then_some(current.saturating_add(1))
+            })
+            .ok()
+            .map(|_| Self {
+                counter: Arc::clone(counter),
+            })
+    }
+}
+
+impl Drop for PsoWarmPermit {
+    fn drop(&mut self) {
+        if self
+            .counter
+            .try_update(AtomicOrdering::AcqRel, AtomicOrdering::Acquire, |current| {
+                current.checked_sub(1)
+            })
+            .is_err()
+        {
+            eprintln!("uvr-shader-tiers: pso warm slot release underflowed");
+        }
+    }
 }
 
 pub struct Tier2Job {
@@ -171,5 +204,7 @@ pub struct CompileJob {
     pub secondary_rank: u64,
     pub tertiary_rank: u64,
     pub tier2_key: Option<ContentDigest>,
+    pub counts_as_prewarm_pipeline: bool,
+    pub(crate) pso_warm_permit: Option<PsoWarmPermit>,
     pub work: CompileWorkFn,
 }

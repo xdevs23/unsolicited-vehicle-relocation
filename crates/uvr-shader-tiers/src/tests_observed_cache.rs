@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::sync::Arc;
 
 use uvr_gfx_core::{
     CompareOp, CompiledShaderStage, ContentDigest, DrawVariantKey, GpuFeatureFlags,
@@ -22,13 +23,13 @@ use crate::compile::CompiledStageEntry;
 use crate::disk_cache::{CacheDecodeFailure, cache_paths_for, load_startup_cache};
 use crate::observed_cache::{
     ObservedPipelineEntry, ObservedPipelineMap, decode_observed_manifest, digest_observed_manifest,
-    encode_observed_manifest, load_observed_manifest, persist_observed_manifest,
+    digest_observed_manifest_with_hits, encode_observed_manifest, load_observed_manifest,
+    persist_observed_manifest,
 };
 use crate::stage_cache::{
-    PersistedCompiledVariant, STAGE_COMPILER_VERSION, StageArtifact, StageArtifactKey,
-    decode_stage_artifact, derive_storage_budget_bytes, encode_stage_artifact,
-    enforce_storage_budget, load_stage_artifact, persist_stage_artifact,
-    prune_stage_cache_to_budget, stage_artifact_path,
+    PersistedCompiledVariant, StageArtifact, StageArtifactKey, decode_stage_artifact,
+    encode_stage_artifact, enforce_storage_budget, load_stage_artifact, persist_stage_artifact,
+    prune_stage_cache_to_budget, stage_artifact_path, stage_compiler_fingerprint,
 };
 use crate::tests_fixtures::{SampleGraphicsInput, TempCacheDir, mock_gpu_capabilities};
 use crate::tests_mock::MockDevice;
@@ -140,7 +141,7 @@ fn sample_stage_artifact(
     stage: ShaderStage,
     raw_bytecode: &[u8],
     target_fingerprint: ContentDigest,
-    compiler_version: u32,
+    compiler_fingerprint: ContentDigest,
 ) -> StageArtifact {
     let stage_digest = ContentDigest::from_bytes(*blake3::hash(raw_bytecode).as_bytes());
     let sampler = SamplerDesc {
@@ -201,7 +202,7 @@ fn sample_stage_artifact(
         stage,
         stage_digest,
         target_fingerprint,
-        compiler_version,
+        compiler_fingerprint,
         raw_bytecode: raw_bytecode.to_vec(),
         compiled_variants: vec![PersistedCompiledVariant {
             emitted_key: ContentDigest::from_bytes([0xE1; 32]),
@@ -228,9 +229,21 @@ fn observed_manifest_round_trips_graphics_and_compute_entries_and_rejects_corrup
     assert_eq!(cmp_key.0, PipelineCacheKind::Compute);
 
     let mut manifest = ObservedPipelineMap::new();
-    manifest.extend([(gfx_key, gfx), (cmp_key, cmp)]);
-    assert!(digest_observed_manifest(&manifest).is_some());
+    manifest.extend([(gfx_key, Arc::new(gfx)), (cmp_key, Arc::new(cmp))]);
+    let digest_before = digest_observed_manifest(&manifest);
+    let full_before = digest_observed_manifest_with_hits(&manifest);
+    assert!(digest_before.is_some());
     assert!(digest_observed_manifest(&ObservedPipelineMap::new()).is_none());
+
+    let mut manifest_more_hits = manifest.clone();
+    if let Some(entry_arc) = manifest_more_hits.get_mut(&cmp_key) {
+        Arc::make_mut(entry_arc).hit_count = 500;
+    }
+    assert_eq!(digest_observed_manifest(&manifest_more_hits), digest_before);
+    assert_ne!(
+        digest_observed_manifest_with_hits(&manifest_more_hits),
+        full_before
+    );
 
     let written = match persist_observed_manifest(&temp.path, &id, &manifest) {
         Ok(bytes) => bytes,
@@ -248,6 +261,19 @@ fn observed_manifest_round_trips_graphics_and_compute_entries_and_rejects_corrup
         Ok(b) => b,
         Err(err) => panic!("encode observed failed: {err}"),
     };
+    let mut one_bad_entry = encoded.clone();
+    let header_len = 4 + 4 * 5 + id.cache_uuid.len();
+    one_bad_entry[header_len + 4] ^= 0xFF;
+    let body_end = one_bad_entry.len() - blake3::OUT_LEN;
+    let recomputed = blake3::hash(&one_bad_entry[..body_end]);
+    one_bad_entry[body_end..].copy_from_slice(recomputed.as_bytes());
+    let partial = match decode_observed_manifest(&id, &one_bad_entry) {
+        Ok(map) => map,
+        Err(err) => panic!("expected per-entry skip on single corrupt entry, got {err}"),
+    };
+    assert_eq!(partial.len(), 1);
+    assert!(partial.contains_key(&cmp_key));
+
     assert_eq!(
         decode_observed_manifest(&other_id, &encoded),
         Err(CacheDecodeFailure::IdentityMismatch)
@@ -287,11 +313,13 @@ fn stage_artifact_round_trips_and_invalidates_on_target_compiler_or_corruption()
     let id = sample_identity(9);
     let target = sample_target();
     let target_fp = lowering_target_fingerprint(&target);
+    let compiler_fp = stage_compiler_fingerprint();
+    assert_ne!(compiler_fp, ContentDigest::default());
     let artifact = sample_stage_artifact(
         ShaderStage::Compute,
         b"raw-compute-stage-bytecode-payload",
         target_fp,
-        STAGE_COMPILER_VERSION,
+        compiler_fp,
     );
     let key = artifact.key();
 
@@ -325,11 +353,13 @@ fn stage_artifact_round_trips_and_invalidates_on_target_compiler_or_corruption()
         ),
         Err(CacheDecodeFailure::IdentityMismatch)
     );
+    let mut alt_compiler_bytes = *compiler_fp.as_bytes();
+    alt_compiler_bytes[0] ^= 0x01;
     assert_eq!(
         decode_stage_artifact(
             &id,
             StageArtifactKey {
-                compiler_version: STAGE_COMPILER_VERSION + 1,
+                compiler_fingerprint: ContentDigest::from_bytes(alt_compiler_bytes),
                 ..key
             },
             &encoded,
@@ -378,7 +408,7 @@ fn startup_cache_cleans_stale_stage_temps_and_loads_observed_manifest() {
         Err(err) => panic!("cmp key failed: {err}"),
     };
     let mut manifest = ObservedPipelineMap::new();
-    manifest.extend([(cmp_key, cmp)]);
+    manifest.extend([(cmp_key, Arc::new(cmp))]);
     assert!(persist_observed_manifest(&temp.path, &id, &manifest).is_ok());
 
     let (device, _counters) = MockDevice::with_identity(GpuFeatureFlags::TIMELINE_SEMAPHORE, id);
@@ -401,7 +431,7 @@ fn storage_budget_prunes_unprotected_stages_first_and_queries_statvfs() {
             ShaderStage::Vertex,
             &payload,
             target_fp,
-            STAGE_COMPILER_VERSION,
+            stage_compiler_fingerprint(),
         );
         assert!(persist_stage_artifact(&temp.path, &id, &art).is_ok());
         artifacts.push(art);
@@ -418,16 +448,13 @@ fn storage_budget_prunes_unprotected_stages_first_and_queries_statvfs() {
         Err(err) => panic!("metadata failed: {err}"),
     };
 
-    let budget = single_size.saturating_mul(2);
+    let budget = single_size / 2;
     let reclaimed = match prune_stage_cache_to_budget(&paths.stages_dir, &protected, 0, budget) {
         Ok(bytes) => bytes,
         Err(err) => panic!("prune failed: {err}"),
     };
-    assert!(reclaimed >= single_size.saturating_mul(2));
+    assert_eq!(reclaimed, single_size.saturating_mul(3));
     assert!(protected_path.exists());
-
-    assert_eq!(derive_storage_budget_bytes(16 * 1024, 0), 1024);
-    assert_eq!(derive_storage_budget_bytes(1024, 15 * 1024), 1024);
 
     let live_reclaimed = enforce_storage_budget(&temp.path, &id, &protected);
     assert!(live_reclaimed.is_ok());

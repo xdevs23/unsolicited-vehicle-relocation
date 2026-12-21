@@ -8,7 +8,7 @@ use uvr_gfx_core::{
     QueueRole, SubmissionTicket, TimelinePoint,
 };
 
-use crate::headroom::{CpuTickSample, HeadroomTracker, evaluate_cpu_idle_cores};
+use crate::headroom::{CpuTickSample, HeadroomTracker, cpu_tick_sample, evaluate_cpu_idle_cores};
 use crate::tests_fixtures::{
     SampleGraphicsInput, create_resolver_with, create_tier1_resolver_with, tier2_test_config,
     wait_for_lto_count,
@@ -96,110 +96,156 @@ fn tier2_disabled_performs_zero_promotions_and_preserves_tier1() {
     assert_eq!(c.lto_links, 0);
 }
 
-fn eval_headroom(
+fn eval_regime(
     tracker: &mut HeadroomTracker,
     duration_ns: Option<u64>,
     target_ns: Option<u64>,
     budgets: bool,
     pressure: Option<MemoryPressure>,
     cpu: Option<CpuTickSample>,
-) -> bool {
+) -> HeadroomRegime {
     let sample = FramePaceSample {
         frame_duration_ns: duration_ns.and_then(nz),
         target_frame_ns: target_ns.and_then(nz),
         latest_gpu_ticket: None,
     };
-    tracker
-        .evaluate_decision_with_samples(sample, budgets, pressure, cpu)
-        .headroom_available
+    tracker.evaluate_regime_with_samples(sample, budgets, pressure, cpu)
 }
 
 #[test]
 fn headroom_enforces_frame_baseline_memory_pressure_and_cpu_core_idle() {
     let t0 = CpuTickSample {
         total: 100,
-        idle: 50,
+        available: 50,
     };
     let busy = CpuTickSample {
         total: 200,
-        idle: 74,
+        available: 74,
     };
     let idle_one_core = CpuTickSample {
         total: 200,
-        idle: 75,
+        available: 75,
     };
-    assert_eq!(evaluate_cpu_idle_cores(None, Some(t0), 4, 0), 0);
-    assert_eq!(evaluate_cpu_idle_cores(Some(t0), Some(t0), 4, 0), 0);
-    assert_eq!(evaluate_cpu_idle_cores(Some(t0), Some(t0), 4, 1), 1);
-    assert_eq!(evaluate_cpu_idle_cores(Some(t0), Some(busy), 4, 1), 0);
+    assert_eq!(evaluate_cpu_idle_cores(None, Some(t0), 4, None), None);
+    assert_eq!(evaluate_cpu_idle_cores(Some(t0), Some(t0), 4, None), None);
     assert_eq!(
-        evaluate_cpu_idle_cores(Some(t0), Some(idle_one_core), 4, 0),
-        1
+        evaluate_cpu_idle_cores(Some(t0), Some(t0), 4, Some(1)),
+        Some(1)
+    );
+    assert_eq!(
+        evaluate_cpu_idle_cores(Some(t0), Some(busy), 4, Some(1)),
+        Some(0)
+    );
+    assert_eq!(
+        evaluate_cpu_idle_cores(Some(t0), Some(idle_one_core), 4, Some(0)),
+        Some(1)
     );
 
     let mut tracker = HeadroomTracker::new();
     let nom = Some(MemoryPressure::Nominal);
-    let zero_cpu = Some(CpuTickSample { total: 0, idle: 0 });
+    let zero_cpu = Some(CpuTickSample {
+        total: 0,
+        available: 0,
+    });
     let full_idle = Some(CpuTickSample {
         total: 1_000,
-        idle: 1_000,
+        available: 1_000,
     });
-    assert!(!eval_headroom(
-        &mut tracker,
-        None,
-        Some(16_666_667),
-        false,
-        nom,
-        zero_cpu
+    assert_eq!(
+        eval_regime(&mut tracker, None, Some(16_666_667), false, nom, zero_cpu),
+        HeadroomRegime::Boot
+    );
+    assert_eq!(
+        eval_regime(&mut tracker, Some(10_000_000), None, false, nom, full_idle),
+        HeadroomRegime::Tight
+    );
+    assert!(matches!(
+        eval_regime(&mut tracker, Some(9_000_000), None, false, nom, full_idle),
+        HeadroomRegime::Open { .. }
     ));
-    assert!(!eval_headroom(
-        &mut tracker,
-        Some(10_000_000),
-        None,
-        false,
-        nom,
-        full_idle
+    assert_eq!(
+        eval_regime(&mut tracker, Some(20_000_000), None, false, nom, full_idle),
+        HeadroomRegime::Tight
+    );
+    assert_eq!(
+        eval_regime(
+            &mut tracker,
+            Some(4_000_000),
+            Some(16_666_667),
+            true,
+            None,
+            full_idle
+        ),
+        HeadroomRegime::Tight
+    );
+    assert_eq!(
+        eval_regime(
+            &mut tracker,
+            Some(4_000_000),
+            Some(16_666_667),
+            true,
+            Some(MemoryPressure::Elevated),
+            full_idle,
+        ),
+        HeadroomRegime::Tight
+    );
+    assert!(matches!(
+        eval_regime(
+            &mut tracker,
+            Some(4_000_000),
+            Some(16_666_667),
+            true,
+            nom,
+            full_idle
+        ),
+        HeadroomRegime::Open { .. }
     ));
-    assert!(eval_headroom(
-        &mut tracker,
-        Some(9_000_000),
-        None,
-        false,
-        nom,
-        full_idle
-    ));
-    assert!(!eval_headroom(
-        &mut tracker,
-        Some(20_000_000),
-        None,
-        false,
-        nom,
-        full_idle
-    ));
-    assert!(!eval_headroom(
-        &mut tracker,
-        Some(4_000_000),
-        Some(16_666_667),
-        true,
-        None,
-        full_idle
-    ));
-    assert!(!eval_headroom(
-        &mut tracker,
-        Some(4_000_000),
-        Some(16_666_667),
-        true,
-        Some(MemoryPressure::Elevated),
-        full_idle,
-    ));
-    assert!(eval_headroom(
-        &mut tracker,
-        Some(4_000_000),
-        Some(16_666_667),
-        true,
-        nom,
-        full_idle
-    ));
+}
+
+#[test]
+fn headroom_counts_nice_ticks_and_allows_open_when_proc_stat_unavailable() {
+    let nice_t0 = cpu_tick_sample(100, 0, 0, 100, 0);
+    let nice_t1 = cpu_tick_sample(125, 75, 0, 100, 0);
+    assert_eq!(
+        evaluate_cpu_idle_cores(Some(nice_t0), Some(nice_t1), 4, None),
+        Some(3)
+    );
+
+    let nom = Some(MemoryPressure::Nominal);
+    let mut no_proc_tracker = HeadroomTracker::new();
+    assert_eq!(
+        eval_regime(
+            &mut no_proc_tracker,
+            Some(4_000_000),
+            Some(16_666_667),
+            false,
+            nom,
+            None
+        ),
+        HeadroomRegime::Open { concurrency: 1 }
+    );
+    assert_eq!(
+        eval_regime(
+            &mut no_proc_tracker,
+            Some(25_000_000),
+            Some(16_666_667),
+            false,
+            nom,
+            None
+        ),
+        HeadroomRegime::Tight
+    );
+    assert_eq!(
+        eval_regime(
+            &mut no_proc_tracker,
+            Some(4_000_000),
+            Some(16_666_667),
+            true,
+            Some(MemoryPressure::Elevated),
+            None
+        ),
+        HeadroomRegime::Tight
+    );
 }
 
 #[test]

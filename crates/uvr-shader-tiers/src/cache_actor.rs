@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use uvr_actor::{
     ActorHandle, AskError, ConsistentCell, ConsistentReader, Intake, LatestReader,
@@ -24,7 +24,7 @@ pub(crate) use crate::cache_types::map_actor_ask_error;
 use crate::compile::{CompiledStageEntry, LiftedStageEntry};
 use crate::disk_cache::WinnerRecord;
 use crate::observed_cache::ObservedPipelineMap;
-use crate::stage_cache::{StageArtifact, record_pending_stage_artifact};
+use crate::stage_cache::StageArtifact;
 use crate::worker::WorkerDrain;
 
 pub struct PublishedLookup {
@@ -38,11 +38,9 @@ pub struct CacheStore {
     pipeline_meta: PublishedMapReader<PipelineHandle, PipelineMetadata>,
     stats: ConsistentReader<PipelineCacheStats>,
     winners: ConsistentReader<BTreeMap<ContentDigest, WinnerRecord>>,
-    observed: ConsistentReader<ObservedPipelineMap>,
-    pending_stages: ConsistentCell<BTreeMap<ContentDigest, StageArtifact>>,
+    has_pending_stages: Arc<AtomicBool>,
     fast_cache_hits: AtomicU64,
     fast_prewarm_hits: AtomicU64,
-    prewarm_queued: AtomicU64,
     prewarm_completed: AtomicU64,
     disk_cache_saved_bytes: LatestReader<u64>,
 }
@@ -56,15 +54,15 @@ impl CacheStore {
         let pipeline_meta = cache.pipeline_meta.reader();
         let stats_cell = ConsistentCell::new(cache.stats);
         let winners_cell = ConsistentCell::new(cache.promoted_winners.clone());
-        let observed_cell = ConsistentCell::new(cache.observed_pipelines.clone());
         let stats = stats_cell.reader();
         let winners = winners_cell.reader();
-        let observed = observed_cell.reader();
+        let has_pending_stages = Arc::new(AtomicBool::new(false));
         let actor = CacheActor {
             cache,
             stats: stats_cell,
             winners: winners_cell,
-            observed: observed_cell,
+            pending_stages: BTreeMap::new(),
+            has_pending_stages: Arc::clone(&has_pending_stages),
         };
         let handle = spawn("uvr-shader-cache", Intake::unbounded(), actor)?;
         Ok(Self {
@@ -73,11 +71,9 @@ impl CacheStore {
             pipeline_meta,
             stats,
             winners,
-            observed,
-            pending_stages: ConsistentCell::new(BTreeMap::new()),
+            has_pending_stages,
             fast_cache_hits: AtomicU64::new(0),
             fast_prewarm_hits: AtomicU64::new(0),
-            prewarm_queued: AtomicU64::new(0),
             prewarm_completed: AtomicU64::new(0),
             disk_cache_saved_bytes,
         })
@@ -86,6 +82,17 @@ impl CacheStore {
     #[must_use]
     pub fn has_published_pipeline(&self, kind: PipelineCacheKind, key: ContentDigest) -> bool {
         self.published_pipelines.get(&(kind, key)).is_some()
+    }
+
+    pub fn has_pipeline(
+        &self,
+        kind: PipelineCacheKind,
+        key: ContentDigest,
+    ) -> Result<bool, AskError> {
+        if let Some(entry) = self.published_pipelines.get(&(kind, key)) {
+            return Ok(matches!(entry.as_ref(), PublishedPipeline::Ready { .. }));
+        }
+        self.ask_pipeline(|reply| PipelineCacheMsg::HasPipeline(kind, key, reply))
     }
 
     #[must_use]
@@ -101,9 +108,13 @@ impl CacheStore {
                 tier,
                 prewarmed_unclaimed,
                 needs_observation,
+                fast_hits,
             } => {
                 if self.fast_cache_hits.fetch_add(1, Ordering::Release) == u64::MAX {
                     eprintln!("uvr-shader-tiers: fast cache hit counter wrapped");
+                }
+                if fast_hits.fetch_add(1, Ordering::Release) == u64::MAX {
+                    eprintln!("uvr-shader-tiers: fast pipeline hit counter wrapped");
                 }
                 if prewarmed_unclaimed.swap(false, Ordering::AcqRel)
                     && self.fast_prewarm_hits.fetch_add(1, Ordering::Release) == u64::MAX
@@ -120,12 +131,6 @@ impl CacheStore {
                 result: Err(err.clone()),
                 needs_observation: false,
             }),
-        }
-    }
-
-    pub fn record_prewarm_queued(&self) {
-        if self.prewarm_queued.fetch_add(1, Ordering::Release) == u64::MAX {
-            eprintln!("uvr-shader-tiers: prewarm queued counter wrapped");
         }
     }
 
@@ -151,6 +156,18 @@ impl CacheStore {
         }
     }
 
+    pub fn prune_observed_pipeline(&self, kind: PipelineCacheKind, key: ContentDigest) {
+        let msg =
+            CacheMessage::Pipeline(Box::new(PipelineCacheMsg::PruneObservedPipeline(kind, key)));
+        if let Err(err) = self.handle.tell(msg) {
+            eprintln!("uvr-shader-tiers: failed pruning observed pipeline {key}: {err}");
+        }
+    }
+
+    pub fn snapshot_observed_pipelines(&self) -> Result<ObservedPipelineMap, AskError> {
+        self.ask_pipeline(PipelineCacheMsg::SnapshotObserved)
+    }
+
     #[must_use]
     pub fn pipeline_meta(&self, handle: PipelineHandle) -> Option<Arc<PipelineMetadata>> {
         self.pipeline_meta.get(&handle)
@@ -162,9 +179,6 @@ impl CacheStore {
         stats.cache_hits = stats
             .cache_hits
             .saturating_add(self.fast_cache_hits.load(Ordering::Acquire));
-        stats.prewarm_queued = stats
-            .prewarm_queued
-            .saturating_add(self.prewarm_queued.load(Ordering::Acquire));
         stats.prewarm_completed = stats
             .prewarm_completed
             .saturating_add(self.prewarm_completed.load(Ordering::Acquire));
@@ -177,7 +191,7 @@ impl CacheStore {
 
     #[must_use]
     pub fn has_pending_stage_artifacts(&self) -> bool {
-        !self.pending_stages.read().is_empty()
+        self.has_pending_stages.load(Ordering::Acquire)
     }
 
     #[must_use]
@@ -185,18 +199,32 @@ impl CacheStore {
         self.winners.clone()
     }
 
-    #[must_use]
-    pub fn observed_reader(&self) -> ConsistentReader<ObservedPipelineMap> {
-        self.observed.clone()
+    pub fn record_stage_artifact(&self, artifact: StageArtifact) {
+        self.has_pending_stages.store(true, Ordering::Release);
+        let msg = CacheMessage::Stage(StageCacheMsg::RecordPendingStage(Arc::new(artifact)));
+        if let Err(err) = self.handle.tell(msg) {
+            eprintln!("uvr-shader-tiers: failed recording pending stage artifact: {err}");
+        }
     }
 
-    #[must_use]
-    pub fn pending_stages_cell(&self) -> ConsistentCell<BTreeMap<ContentDigest, StageArtifact>> {
-        self.pending_stages.clone()
+    pub fn take_pending_stage_artifacts(
+        &self,
+    ) -> Result<BTreeMap<ContentDigest, Arc<StageArtifact>>, AskError> {
+        self.ask_stage(StageCacheMsg::TakePendingStages)
     }
 
-    pub fn record_stage_artifact(&self, artifact: &StageArtifact) {
-        record_pending_stage_artifact(&self.pending_stages, artifact);
+    pub fn restore_pending_stage_artifacts(
+        &self,
+        stages: BTreeMap<ContentDigest, Arc<StageArtifact>>,
+    ) {
+        if stages.is_empty() {
+            return;
+        }
+        self.has_pending_stages.store(true, Ordering::Release);
+        let msg = CacheMessage::Stage(StageCacheMsg::RestorePendingStages(stages));
+        if let Err(err) = self.handle.tell(msg) {
+            eprintln!("uvr-shader-tiers: failed restoring pending stage artifacts: {err}");
+        }
     }
 
     fn ask_stage<R, F>(&self, build: F) -> Result<R, AskError>
@@ -244,6 +272,14 @@ impl CacheStore {
         entry: CompiledStageEntry,
     ) -> Result<CompiledStageEntry, AskError> {
         self.ask_stage(|reply| StageCacheMsg::InsertCompiledStage(key, Box::new(entry), reply))
+    }
+
+    pub fn insert_compiled_stages_batch(
+        &self,
+        entries: Vec<(ContentDigest, CompiledStageEntry)>,
+        wanted: Option<ContentDigest>,
+    ) -> Result<Option<CompiledStageEntry>, AskError> {
+        self.ask_stage(|reply| StageCacheMsg::InsertCompiledStagesBatch(entries, wanted, reply))
     }
 
     pub fn get_layout(&self, key: ContentDigest) -> Result<Option<PipelineLayoutHandle>, AskError> {

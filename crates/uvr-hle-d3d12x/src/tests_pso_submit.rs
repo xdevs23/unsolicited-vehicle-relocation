@@ -11,7 +11,8 @@ use uvr_gfx_core::{
     GraphicsDevice, InlineSamplerBinding, PipelineCacheStats, PipelineHandle, PipelineResolver,
     PipelineResolverConfig, PipelineResolverFactory, PipelineResolverFactoryConsumer,
     PipelineStateDescriptor, PipelineTier, RecordedGpuOp, ResolvedPipeline,
-    ShaderTelemetryConsumer, ShaderTelemetrySource, ShaderTouchEvent, StageBytecodeRef,
+    ShaderTelemetryConsumer, ShaderTelemetrySource, ShaderTouchEvent, StageBytecodeOwned,
+    StageBytecodeRef,
 };
 use uvr_runtime_core::{ComDispatcher, CreatedComObject};
 
@@ -248,8 +249,8 @@ impl PipelineResolver for RecordingResolver {
 
     fn hint_pipeline_registered(
         &self,
-        _desc: &PipelineStateDescriptor,
-        stages: &[StageBytecodeRef<'_>],
+        _desc: &Arc<PipelineStateDescriptor>,
+        stages: &[StageBytecodeOwned],
     ) {
         assert_ne!(stages, []);
         assert!(self.0.registration_hints.fetch_add(1, Ordering::SeqCst) < usize::MAX);

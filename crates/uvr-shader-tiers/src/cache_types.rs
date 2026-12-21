@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU64};
 
 use uvr_actor::{AskError, SendError, SpawnError};
 use uvr_gfx_core::{
@@ -19,7 +19,7 @@ pub struct ObservedPipelineInput {
     pub stage_digests: Vec<(ShaderStage, ContentDigest)>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum PipelineCacheKind {
     Graphics,
     Compute,
@@ -64,6 +64,7 @@ pub enum PublishedPipeline {
         tier: PipelineTier,
         prewarmed_unclaimed: AtomicBool,
         needs_observation: AtomicBool,
+        fast_hits: AtomicU64,
     },
     Failed(GfxError),
 }
@@ -274,6 +275,7 @@ pub(crate) fn published_entry_for_slot(
                     tier: *tier,
                     prewarmed_unclaimed: AtomicBool::new(*prewarmed && !*prewarm_claimed),
                     needs_observation: AtomicBool::new(!*already_observed),
+                    fast_hits: AtomicU64::new(0),
                 })
             }
         }

@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: MIT
 
 use std::collections::{BTreeMap, HashSet};
+use std::mem;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use uvr_actor::{Actor, ConsistentCell, Flow, ReplySender};
 use uvr_gfx_core::{
@@ -15,7 +18,8 @@ use crate::cache::{
 use crate::cache_types::ObservedPipelineInput;
 use crate::compile::{CompiledStageEntry, LiftedStageEntry};
 use crate::disk_cache::WinnerRecord;
-use crate::observed_cache::{ObservedPipelineMap, record_observed_entry};
+use crate::observed_cache::ObservedPipelineMap;
+use crate::stage_cache::{StageArtifact, insert_pending_stage_artifact};
 use crate::worker::WorkerDrain;
 
 pub(crate) enum StageCacheMsg {
@@ -31,6 +35,14 @@ pub(crate) enum StageCacheMsg {
         Box<CompiledStageEntry>,
         ReplySender<CompiledStageEntry>,
     ),
+    InsertCompiledStagesBatch(
+        Vec<(ContentDigest, CompiledStageEntry)>,
+        Option<ContentDigest>,
+        ReplySender<Option<CompiledStageEntry>>,
+    ),
+    RecordPendingStage(Arc<StageArtifact>),
+    TakePendingStages(ReplySender<BTreeMap<ContentDigest, Arc<StageArtifact>>>),
+    RestorePendingStages(BTreeMap<ContentDigest, Arc<StageArtifact>>),
     GetLayout(ContentDigest, ReplySender<Option<PipelineLayoutHandle>>),
     InsertLayout(
         ContentDigest,
@@ -51,6 +63,7 @@ pub(crate) enum StageCacheMsg {
 }
 
 pub(crate) enum PipelineCacheMsg {
+    HasPipeline(PipelineCacheKind, ContentDigest, ReplySender<bool>),
     LookupPipeline(
         PipelineCacheKind,
         ContentDigest,
@@ -63,6 +76,8 @@ pub(crate) enum PipelineCacheMsg {
         ReplySender<CacheInsertOutcome>,
     ),
     RecordObserved(PipelineCacheKind, ContentDigest, Box<ObservedPipelineInput>),
+    PruneObservedPipeline(PipelineCacheKind, ContentDigest),
+    SnapshotObserved(ReplySender<ObservedPipelineMap>),
     RecordPipelineFailure(PipelineCacheKind, ContentDigest, GfxError, ReplySender<()>),
     MarkTier2EnqueueFailed(ContentDigest, ReplySender<()>),
     RetiringTickets(ReplySender<HashSet<SubmissionTicket>>),
@@ -90,7 +105,8 @@ pub(crate) struct CacheActor {
     pub(crate) cache: ResolverCache,
     pub(crate) stats: ConsistentCell<PipelineCacheStats>,
     pub(crate) winners: ConsistentCell<BTreeMap<ContentDigest, WinnerRecord>>,
-    pub(crate) observed: ConsistentCell<ObservedPipelineMap>,
+    pub(crate) pending_stages: BTreeMap<ContentDigest, Arc<StageArtifact>>,
+    pub(crate) has_pending_stages: Arc<AtomicBool>,
 }
 
 impl CacheActor {
@@ -102,11 +118,6 @@ impl CacheActor {
     fn publish_winners(&self) {
         let current = self.cache.promoted_winners.clone();
         self.winners.modify(|_| (current, ()));
-    }
-
-    fn publish_observed(&self) {
-        let current = self.cache.observed_pipelines.clone();
-        self.observed.modify(|_| (current, ()));
     }
 
     fn handle_stage(&mut self, message: StageCacheMsg) {
@@ -135,6 +146,32 @@ impl CacheActor {
                     reply.send(inserted);
                 }
             }
+            StageCacheMsg::InsertCompiledStagesBatch(entries, wanted, reply) => {
+                for (key, entry) in entries {
+                    if !self.cache.compiled_stages.contains_key(&key) {
+                        self.cache.compiled_stages.extend([(key, entry)]);
+                    }
+                }
+                let matched = wanted.and_then(|key| self.cache.compiled_stages.get(&key).cloned());
+                reply.send(matched);
+            }
+            StageCacheMsg::RecordPendingStage(artifact) => {
+                insert_pending_stage_artifact(&mut self.pending_stages, artifact);
+                self.has_pending_stages.store(true, Ordering::Release);
+            }
+            StageCacheMsg::TakePendingStages(reply) => {
+                let taken = mem::take(&mut self.pending_stages);
+                self.has_pending_stages.store(false, Ordering::Release);
+                reply.send(taken);
+            }
+            StageCacheMsg::RestorePendingStages(stages) => {
+                for (_, artifact) in stages {
+                    insert_pending_stage_artifact(&mut self.pending_stages, artifact);
+                }
+                if !self.pending_stages.is_empty() {
+                    self.has_pending_stages.store(true, Ordering::Release);
+                }
+            }
             StageCacheMsg::GetLayout(key, reply) => {
                 reply.send(self.cache.layouts.get(&key).copied());
             }
@@ -161,34 +198,31 @@ impl CacheActor {
 
     fn handle_pipeline(&mut self, message: PipelineCacheMsg) {
         match message {
+            PipelineCacheMsg::HasPipeline(kind, key, reply) => {
+                reply.send(self.cache.has_ready_pipeline(kind, key));
+            }
             PipelineCacheMsg::LookupPipeline(kind, key, reply) => {
                 let outcome = self.cache.lookup_pipeline(kind, key);
                 if outcome.is_some() {
                     self.publish_stats();
-                    self.publish_observed();
                 }
                 reply.send(outcome);
             }
             PipelineCacheMsg::InsertPipelineReady(kind, key, insert, reply) => {
-                let has_observed = insert.observed.is_some();
                 let outcome = self.cache.insert_pipeline_ready(kind, key, *insert);
-                if has_observed {
-                    self.publish_observed();
-                }
                 self.publish_stats();
                 reply.send(outcome);
             }
             PipelineCacheMsg::RecordObserved(kind, key, obs) => {
-                record_observed_entry(
-                    &mut self.cache.observed_pipelines,
-                    &mut self.cache.next_observed_ordinal,
-                    kind,
-                    key,
-                    &obs.desc,
-                    obs.variant.as_ref(),
-                    &obs.stage_digests,
-                );
-                self.publish_observed();
+                self.cache.record_observed_pipeline(kind, key, &obs);
+            }
+            PipelineCacheMsg::PruneObservedPipeline(kind, key) => {
+                if self.cache.prune_observed_pipeline(kind, key) {
+                    eprintln!("uvr-shader-tiers: pruned dead observed pipeline {key}");
+                }
+            }
+            PipelineCacheMsg::SnapshotObserved(reply) => {
+                reply.send(self.cache.snapshot_observed_pipelines());
             }
             PipelineCacheMsg::RecordPipelineFailure(kind, key, err, reply) => {
                 self.cache.record_pipeline_failure(kind, key, err);

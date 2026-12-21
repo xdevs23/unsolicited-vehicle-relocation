@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 
 use uvr_bridge_abi::ComInterfaceId;
-use uvr_gfx_core::{ContentDigest, RootArgumentLayout, ShaderStage, StageBytecodeRef};
+use uvr_gfx_core::{ContentDigest, RootArgumentLayout, ShaderStage, StageBytecodeOwned};
 use uvr_guest_mem::{arg_u32_at, read_slice, write_u64};
 use uvr_runtime_core::{ComCallOutcome, ComInvokeContext, ComInvokeOutcome, DxMetricKind};
 
@@ -410,18 +410,18 @@ fn create_pipeline_state(
         return com_err(&err);
     }
     if let Some(resolver) = tables.pipeline_resolver_for(device_handle) {
-        let mut stage_refs = Vec::with_capacity(descriptor_for_hint.stage_digests.len());
+        let mut stages = Vec::with_capacity(descriptor_for_hint.stage_digests.len());
         for &(stage, digest) in &descriptor_for_hint.stage_digests {
             if let Some(stored) = tables.shader_store.entries.get(&digest) {
-                stage_refs.push(StageBytecodeRef {
+                stages.push(StageBytecodeOwned {
                     stage,
                     digest,
-                    bytes: stored.bytes.as_ref(),
+                    bytes: Arc::clone(&stored.bytes),
                 });
             }
         }
-        if !stage_refs.is_empty() {
-            resolver.hint_pipeline_registered(&descriptor_for_hint, &stage_refs);
+        if !stages.is_empty() {
+            resolver.hint_pipeline_registered(&descriptor_for_hint, &stages);
         }
     }
     services.record_dx_metric(DxMetricKind::CreatePso, 1);

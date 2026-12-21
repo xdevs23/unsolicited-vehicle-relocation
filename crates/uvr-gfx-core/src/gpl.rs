@@ -309,6 +309,24 @@ pub struct StageBytecodeRef<'a> {
     pub bytes: &'a [u8],
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StageBytecodeOwned {
+    pub stage: ShaderStage,
+    pub digest: ContentDigest,
+    pub bytes: Arc<[u8]>,
+}
+
+impl StageBytecodeOwned {
+    #[must_use]
+    pub fn as_ref(&self) -> StageBytecodeRef<'_> {
+        StageBytecodeRef {
+            stage: self.stage,
+            digest: self.digest,
+            bytes: self.bytes.as_ref(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct InlineSamplerBinding {
     pub set: u32,
@@ -341,8 +359,8 @@ pub trait PipelineResolver: Send + Sync {
 
     fn hint_pipeline_registered(
         &self,
-        _desc: &PipelineStateDescriptor,
-        _stages: &[StageBytecodeRef<'_>],
+        _desc: &Arc<PipelineStateDescriptor>,
+        _stages: &[StageBytecodeOwned],
     ) {
     }
 

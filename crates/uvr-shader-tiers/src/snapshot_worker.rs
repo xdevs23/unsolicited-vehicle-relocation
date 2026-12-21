@@ -3,24 +3,29 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::error::Error;
 use std::fmt;
+use std::fs;
+use std::io::ErrorKind;
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use uvr_actor::{
-    Actor, ActorHandle, AskError, Coalesce, ConsistentCell, ConsistentReader, DeliveryMode, Flow,
-    Intake, Latest, ReplySender, SpawnError, WeakActorHandle, spawn_coalescing_with_weak,
-    spawn_with_weak,
+    Actor, ActorHandle, AskError, Coalesce, ConsistentReader, DeliveryMode, Flow, Intake, Latest,
+    ReplySender, SpawnError, WeakActorHandle, spawn_coalescing_with_weak, spawn_with_weak,
 };
 use uvr_gfx_core::{ContentDigest, GfxError, GraphicsDevice};
 
+use crate::cache_actor::{CacheStore, map_actor_ask_error};
 use crate::cache_types::send_error_to_ask_error;
-use crate::disk_cache::{WinnerRecord, digest_non_empty, digest_winners, persist_disk_cache};
+use crate::disk_cache::{
+    WinnerRecord, cache_paths_for, cache_serialization_err, digest_non_empty, digest_winners,
+    persist_disk_cache,
+};
 use crate::observed_cache::{
-    ObservedPipelineMap, digest_observed_manifest, persist_observed_manifest,
+    digest_observed_manifest, digest_observed_manifest_with_hits, persist_observed_manifest,
 };
 use crate::stage_cache::{
-    StageArtifact, collect_protected_stage_hashes, enforce_storage_budget,
-    merge_with_existing_stage_artifact, persist_stage_artifact, record_pending_stage_artifact,
+    collect_protected_stage_hashes, enforce_storage_budget, merge_with_existing_stage_artifact,
+    persist_stage_artifact,
 };
 use crate::worker::lower_current_thread_priority;
 
@@ -51,7 +56,8 @@ impl Error for SnapshotWorkerError {
 pub struct PersistedCacheState {
     vkcache: Option<[u8; 32]>,
     winners: Option<[u8; 32]>,
-    observed: Option<[u8; 32]>,
+    observed_structural: Option<[u8; 32]>,
+    observed_full: Option<[u8; 32]>,
 }
 
 impl PersistedCacheState {
@@ -59,12 +65,14 @@ impl PersistedCacheState {
     pub const fn new(
         vkcache: Option<[u8; 32]>,
         winners: Option<[u8; 32]>,
-        observed: Option<[u8; 32]>,
+        observed_structural: Option<[u8; 32]>,
+        observed_full: Option<[u8; 32]>,
     ) -> Self {
         Self {
             vkcache,
             winners,
-            observed,
+            observed_structural,
+            observed_full,
         }
     }
 }
@@ -75,25 +83,39 @@ pub struct CacheSnapshotContext {
     pub target_fingerprint: ContentDigest,
     pub persist_state: PersistedCacheState,
     pub winners: ConsistentReader<BTreeMap<ContentDigest, WinnerRecord>>,
-    pub observed: ConsistentReader<ObservedPipelineMap>,
-    pub pending_stages: ConsistentCell<BTreeMap<ContentDigest, StageArtifact>>,
+    pub cache: Arc<CacheStore>,
     pub saved_bytes: Latest<u64>,
 }
 
 impl CacheSnapshotContext {
-    pub fn write_snapshot(&mut self) -> Result<u64, GfxError> {
+    pub fn write_snapshot(&mut self, flush_hit_counts: bool) -> Result<u64, GfxError> {
         let winners = self.winners.read();
-        let observed = self.observed.read();
+        let observed = self
+            .cache
+            .snapshot_observed_pipelines()
+            .map_err(|err| map_actor_ask_error("cache", err))?;
         let pending_stages = self
-            .pending_stages
-            .modify(|cur| (BTreeMap::new(), cur.clone()));
-        let vkcache_bytes = self.device.export_pipeline_cache()?;
+            .cache
+            .take_pending_stage_artifacts()
+            .map_err(|err| map_actor_ask_error("cache", err))?;
+        let vkcache_bytes = match self.device.export_pipeline_cache() {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                self.cache.restore_pending_stage_artifacts(pending_stages);
+                return Err(err);
+            }
+        };
         let vkcache_digest = digest_non_empty(&vkcache_bytes);
         let winners_digest = digest_winners(&winners);
-        let observed_digest = digest_observed_manifest(&observed);
+        let observed_structural = digest_observed_manifest(&observed);
+        let observed_full = digest_observed_manifest_with_hits(&observed);
         let vk_changed = vkcache_digest != self.persist_state.vkcache;
         let winners_changed = winners_digest != self.persist_state.winners;
-        let observed_changed = observed_digest != self.persist_state.observed;
+        let observed_changed = if flush_hit_counts {
+            observed_full != self.persist_state.observed_full
+        } else {
+            observed_structural != self.persist_state.observed_structural
+        };
         if !vk_changed && !winners_changed && !observed_changed && pending_stages.is_empty() {
             return Ok(0);
         }
@@ -104,9 +126,23 @@ impl CacheSnapshotContext {
             } else {
                 0
             };
-            if observed_changed && !observed.is_empty() {
-                let obs_bytes = persist_observed_manifest(&self.cache_dir, &identity, &observed)?;
-                saved_bytes = saved_bytes.saturating_add(obs_bytes);
+            if observed_changed {
+                if observed.is_empty() {
+                    let paths = cache_paths_for(&self.cache_dir, &identity);
+                    if let Err(err) = fs::remove_file(&paths.observed)
+                        && err.kind() != ErrorKind::NotFound
+                    {
+                        eprintln!(
+                            "uvr-shader-tiers: failed removing emptied observed manifest {}: {err}",
+                            paths.observed.display()
+                        );
+                        return Err(cache_serialization_err());
+                    }
+                } else {
+                    let obs_bytes =
+                        persist_observed_manifest(&self.cache_dir, &identity, &observed)?;
+                    saved_bytes = saved_bytes.saturating_add(obs_bytes);
+                }
             }
             if !pending_stages.is_empty() {
                 for artifact in pending_stages.values() {
@@ -127,9 +163,7 @@ impl CacheSnapshotContext {
         let saved_bytes = match result {
             Ok(bytes) => bytes,
             Err(err) => {
-                for artifact in pending_stages.values() {
-                    record_pending_stage_artifact(&self.pending_stages, artifact);
-                }
+                self.cache.restore_pending_stage_artifacts(pending_stages);
                 return Err(err);
             }
         };
@@ -139,8 +173,9 @@ impl CacheSnapshotContext {
         if winners_digest.is_some() {
             self.persist_state.winners = winners_digest;
         }
-        if observed_digest.is_some() {
-            self.persist_state.observed = observed_digest;
+        if observed_changed {
+            self.persist_state.observed_structural = observed_structural;
+            self.persist_state.observed_full = observed_full;
         }
         if self.saved_bytes.publish(saved_bytes) == 0 {
             eprintln!("uvr-shader-tiers: snapshot saved-bytes version wrapped to zero");
@@ -205,7 +240,7 @@ impl Actor for SnapshotBgActor {
             weak_coord: message.weak_coord.clone(),
             disarmed: false,
         };
-        if let Err(err) = message.context.write_snapshot() {
+        if let Err(err) = message.context.write_snapshot(false) {
             eprintln!("uvr-shader-tiers: background pipeline cache snapshot failed: {err}");
         }
         guard.disarmed = true;
@@ -355,7 +390,7 @@ impl CacheSnapshotWorker {
             .map_err(|err| send_error_to_ask_error(&err))
     }
 
-    pub fn write_snapshot_sync(&self) -> Result<u64, SnapshotWorkerError> {
+    pub fn write_snapshot_sync(&self, flush_hit_counts: bool) -> Result<u64, SnapshotWorkerError> {
         let mut context = self
             .coord
             .ask(CoordMessage::CheckoutForSync)
@@ -365,7 +400,7 @@ impl CacheSnapshotWorker {
             weak_coord: self.coord.downgrade(),
             disarmed: false,
         };
-        let result = context.write_snapshot();
+        let result = context.write_snapshot(flush_hit_counts);
         guard.disarmed = true;
         drop(guard);
         if let Err(err) = self.coord.tell(CoordMessage::ReturnContext(context)) {

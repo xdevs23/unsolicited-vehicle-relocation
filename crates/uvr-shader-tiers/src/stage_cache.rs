@@ -4,9 +4,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::SystemTime;
 
-use uvr_actor::ConsistentCell;
 use uvr_gfx_core::{ContentDigest, GfxError, PipelineCacheIdentity, ShaderStage};
 
 use crate::bin_io::{BinReader, BinWriter};
@@ -18,15 +18,23 @@ use crate::disk_cache::{
 use crate::observed_cache::{ObservedPipelineMap, finish_envelope};
 use crate::stage_codec::{decode_compiled_stage, encode_compiled_stage};
 
+mod compiler_fingerprint {
+    include!(concat!(env!("OUT_DIR"), "/compiler_fingerprint.rs"));
+}
+
 const STAGE_ARTIFACT_MAGIC: [u8; 4] = *b"UVRS";
-const STAGE_ARTIFACT_VERSION: u32 = 1;
-pub const STAGE_COMPILER_VERSION: u32 = 1;
+const STAGE_ARTIFACT_VERSION: u32 = 2;
+
+#[must_use]
+pub const fn stage_compiler_fingerprint() -> ContentDigest {
+    ContentDigest::from_bytes(compiler_fingerprint::STAGE_COMPILER_FINGERPRINT)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct StageArtifactKey {
     pub stage_digest: ContentDigest,
     pub target_fingerprint: ContentDigest,
-    pub compiler_version: u32,
+    pub compiler_fingerprint: ContentDigest,
 }
 
 impl StageArtifactKey {
@@ -34,10 +42,10 @@ impl StageArtifactKey {
     pub fn content_hash(&self) -> ContentDigest {
         let mut hasher = blake3::Hasher::new();
         let digest = hasher
-            .update(b"uvr-stage-artifact-v1")
+            .update(b"uvr-stage-artifact-v2")
             .update(self.stage_digest.as_bytes())
             .update(self.target_fingerprint.as_bytes())
-            .update(&self.compiler_version.to_le_bytes())
+            .update(self.compiler_fingerprint.as_bytes())
             .finalize();
         ContentDigest::from_bytes(*digest.as_bytes())
     }
@@ -54,7 +62,7 @@ pub struct StageArtifact {
     pub stage: ShaderStage,
     pub stage_digest: ContentDigest,
     pub target_fingerprint: ContentDigest,
-    pub compiler_version: u32,
+    pub compiler_fingerprint: ContentDigest,
     pub raw_bytecode: Vec<u8>,
     pub compiled_variants: Vec<PersistedCompiledVariant>,
 }
@@ -65,7 +73,7 @@ impl StageArtifact {
         StageArtifactKey {
             stage_digest: self.stage_digest,
             target_fingerprint: self.target_fingerprint,
-            compiler_version: self.compiler_version,
+            compiler_fingerprint: self.compiler_fingerprint,
         }
     }
 }
@@ -90,7 +98,7 @@ pub fn encode_stage_artifact(
     w.write_u8(artifact.stage.rank());
     w.write_digest(artifact.stage_digest);
     w.write_digest(artifact.target_fingerprint);
-    w.write_u32(artifact.compiler_version);
+    w.write_digest(artifact.compiler_fingerprint);
     w.write_bytes(&artifact.raw_bytecode)?;
     w.write_len(artifact.compiled_variants.len())?;
     for variant in &artifact.compiled_variants {
@@ -128,9 +136,9 @@ pub fn decode_stage_artifact(
     let stage = ShaderStage::from_rank(r.read_u8()?).ok_or(CacheDecodeFailure::PayloadMalformed)?;
     let stage_digest = r.read_digest()?;
     let target_fingerprint = r.read_digest()?;
-    let compiler_version = r.read_u32()?;
+    let compiler_fingerprint = r.read_digest()?;
     if target_fingerprint != expected_key.target_fingerprint
-        || compiler_version != expected_key.compiler_version
+        || compiler_fingerprint != expected_key.compiler_fingerprint
     {
         return Err(CacheDecodeFailure::IdentityMismatch);
     }
@@ -152,7 +160,7 @@ pub fn decode_stage_artifact(
         stage,
         stage_digest,
         target_fingerprint,
-        compiler_version,
+        compiler_fingerprint,
         raw_bytecode,
         compiled_variants,
     })
@@ -204,21 +212,25 @@ pub fn persist_stage_artifact(
     Ok(u64::try_from(encoded.len()).unwrap_or(u64::MAX))
 }
 
-#[must_use]
-pub const fn derive_storage_budget_bytes(avail_bytes: u64, current_cache_bytes: u64) -> u64 {
-    avail_bytes.saturating_add(current_cache_bytes) >> 4
-}
-
-fn file_size_or_zero(path: &Path) -> u64 {
-    fs::metadata(path).map_or(0, |meta| meta.len())
+fn optional_file_size(path: &Path) -> io::Result<u64> {
+    match fs::metadata(path) {
+        Ok(meta) => Ok(meta.len()),
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(0),
+        Err(err) => {
+            eprintln!(
+                "uvr-shader-tiers: failed reading cache file metadata {}: {err}",
+                path.display()
+            );
+            Err(err)
+        }
+    }
 }
 
 struct StageFileCandidate {
     path: PathBuf,
     name: String,
     size: u64,
-    modified: SystemTime,
-    protected: bool,
+    last_used: SystemTime,
 }
 
 pub fn prune_stage_cache_to_budget(
@@ -239,39 +251,43 @@ pub fn prune_stage_cache_to_budget(
     let mut candidates = Vec::new();
     let mut total_bytes = non_stage_cache_bytes;
     for entry_res in entries {
-        let Ok(entry) = entry_res else {
-            continue;
-        };
+        let entry = entry_res?;
         let path = entry.path();
         if path.extension().and_then(|ext| ext.to_str()) != Some("stage") {
             continue;
         }
-        let Ok(meta) = entry.metadata() else {
-            continue;
+        let meta = match entry.metadata() {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == ErrorKind::NotFound => continue,
+            Err(err) => return Err(err),
         };
         if !meta.is_file() {
             continue;
         }
         let size = meta.len();
-        let name = entry.file_name().to_string_lossy().into_owned();
-        let modified = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
-        let protected = protected_names.contains(&name);
         total_bytes = total_bytes.saturating_add(size);
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if protected_names.contains(&name) {
+            continue;
+        }
+        let last_used = meta
+            .accessed()
+            .ok()
+            .or_else(|| meta.modified().ok())
+            .unwrap_or(SystemTime::UNIX_EPOCH);
         candidates.push(StageFileCandidate {
             path,
             name,
             size,
-            modified,
-            protected,
+            last_used,
         });
     }
     if total_bytes <= budget_bytes {
         return Ok(0);
     }
     candidates.sort_by(|a, b| {
-        a.protected
-            .cmp(&b.protected)
-            .then_with(|| a.modified.cmp(&b.modified))
+        a.last_used
+            .cmp(&b.last_used)
             .then_with(|| a.name.cmp(&b.name))
     });
     let mut reclaimed = 0u64;
@@ -297,27 +313,17 @@ pub fn enforce_storage_budget(
     protected_hashes: &BTreeSet<ContentDigest>,
 ) -> io::Result<u64> {
     let paths = cache_paths_for(cache_dir, identity);
-    if !paths.stages_dir.exists() {
-        return Ok(0);
-    }
     let stat = rustix::fs::statvfs(cache_dir).map_err(io::Error::from)?;
     let avail_bytes = stat.f_bavail.saturating_mul(stat.f_frsize);
-    let non_stage_bytes = file_size_or_zero(&paths.vkcache)
-        .saturating_add(file_size_or_zero(&paths.winners))
-        .saturating_add(file_size_or_zero(&paths.observed));
-    let mut stage_bytes = 0u64;
-    for entry in fs::read_dir(&paths.stages_dir)?.flatten() {
-        let path = entry.path();
-        if path.extension().and_then(|ext| ext.to_str()) == Some("stage")
-            && let Ok(meta) = entry.metadata()
-            && meta.is_file()
-        {
-            stage_bytes = stage_bytes.saturating_add(meta.len());
-        }
-    }
-    let current_total = non_stage_bytes.saturating_add(stage_bytes);
-    let budget = derive_storage_budget_bytes(avail_bytes, current_total);
-    prune_stage_cache_to_budget(&paths.stages_dir, protected_hashes, non_stage_bytes, budget)
+    let non_stage_bytes = optional_file_size(&paths.vkcache)?
+        .saturating_add(optional_file_size(&paths.winners)?)
+        .saturating_add(optional_file_size(&paths.observed)?);
+    prune_stage_cache_to_budget(
+        &paths.stages_dir,
+        protected_hashes,
+        non_stage_bytes,
+        avail_bytes,
+    )
 }
 
 fn merge_variants(dst: &mut Vec<PersistedCompiledVariant>, incoming: &[PersistedCompiledVariant]) {
@@ -328,22 +334,19 @@ fn merge_variants(dst: &mut Vec<PersistedCompiledVariant>, incoming: &[Persisted
     }
 }
 
-pub fn record_pending_stage_artifact(
-    pending: &ConsistentCell<BTreeMap<ContentDigest, StageArtifact>>,
-    artifact: &StageArtifact,
+pub(crate) fn insert_pending_stage_artifact(
+    pending: &mut BTreeMap<ContentDigest, Arc<StageArtifact>>,
+    artifact: Arc<StageArtifact>,
 ) {
-    pending.modify(|current| {
-        let mut next = current.clone();
-        if let Some(existing) = next.get_mut(&artifact.stage_digest) {
-            if existing.raw_bytecode.is_empty() && !artifact.raw_bytecode.is_empty() {
-                existing.raw_bytecode.clone_from(&artifact.raw_bytecode);
-            }
-            merge_variants(&mut existing.compiled_variants, &artifact.compiled_variants);
-        } else {
-            next.extend([(artifact.stage_digest, artifact.clone())]);
+    if let Some(existing_arc) = pending.get_mut(&artifact.stage_digest) {
+        let existing = Arc::make_mut(existing_arc);
+        if existing.raw_bytecode.is_empty() && !artifact.raw_bytecode.is_empty() {
+            existing.raw_bytecode.clone_from(&artifact.raw_bytecode);
         }
-        (next, ())
-    });
+        merge_variants(&mut existing.compiled_variants, &artifact.compiled_variants);
+    } else {
+        pending.extend([(artifact.stage_digest, artifact)]);
+    }
 }
 
 #[must_use]
@@ -367,13 +370,14 @@ pub fn collect_protected_stage_hashes(
     observed: &ObservedPipelineMap,
     target_fingerprint: ContentDigest,
 ) -> BTreeSet<ContentDigest> {
+    let compiler_fingerprint = stage_compiler_fingerprint();
     let mut hashes = BTreeSet::new();
     for entry in observed.values() {
         for &(_, stage_digest) in entry.stage_digests.iter().chain(&entry.desc.stage_digests) {
             let key = StageArtifactKey {
                 stage_digest,
                 target_fingerprint,
-                compiler_version: STAGE_COMPILER_VERSION,
+                compiler_fingerprint,
             };
             hashes.extend([key.content_hash()]);
         }

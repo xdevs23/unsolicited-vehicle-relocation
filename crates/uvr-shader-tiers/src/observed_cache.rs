@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::Path;
+use std::sync::Arc;
 
 use uvr_gfx_core::{
     ContentDigest, DrawVariantKey, GfxError, PipelineCacheIdentity, PipelineKind,
@@ -20,7 +21,7 @@ use crate::disk_cache::{
 use crate::keys::{compute_pipeline_key, graphics_pipeline_key};
 
 const OBSERVED_MAGIC: [u8; 4] = *b"UVRO";
-const OBSERVED_VERSION: u32 = 1;
+const OBSERVED_VERSION: u32 = 2;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ObservedPipelineEntry {
@@ -56,7 +57,8 @@ impl ObservedPipelineEntry {
     }
 }
 
-pub type ObservedPipelineMap = BTreeMap<(PipelineCacheKind, ContentDigest), ObservedPipelineEntry>;
+pub type ObservedPipelineMap =
+    BTreeMap<(PipelineCacheKind, ContentDigest), Arc<ObservedPipelineEntry>>;
 
 #[must_use]
 pub fn initial_next_observed_ordinal(observed: &ObservedPipelineMap) -> u64 {
@@ -77,18 +79,19 @@ pub fn record_observed_entry(
     stage_digests: &[(ShaderStage, ContentDigest)],
 ) {
     if let Some(existing) = observed.get_mut(&(kind, key)) {
-        existing.hit_count = existing.hit_count.saturating_add(1);
+        let entry = Arc::make_mut(existing);
+        entry.hit_count = entry.hit_count.saturating_add(1);
         return;
     }
     let ordinal = *next_ordinal;
     *next_ordinal = next_ordinal.saturating_add(1);
-    let entry = ObservedPipelineEntry {
+    let entry = Arc::new(ObservedPipelineEntry {
         desc: desc.clone(),
         variant: variant.cloned(),
         stage_digests: stage_digests.to_vec(),
         first_seen_ordinal: ordinal,
         hit_count: 1,
-    };
+    });
     observed.extend([((kind, key), entry)]);
 }
 
@@ -128,6 +131,73 @@ const fn cache_kind_from_tag(tag: u8) -> Option<PipelineCacheKind> {
     }
 }
 
+fn encode_observed_entry(
+    kind: PipelineCacheKind,
+    key: ContentDigest,
+    entry: &ObservedPipelineEntry,
+) -> Result<Vec<u8>, GfxError> {
+    let mut w = BinWriter::new();
+    w.write_u8(cache_kind_tag(kind));
+    w.write_digest(key);
+    encode_descriptor(&mut w, &entry.desc)?;
+    match &entry.variant {
+        Some(variant) => {
+            w.write_u8(1);
+            encode_draw_variant(&mut w, variant)?;
+        }
+        None => w.write_u8(0),
+    }
+    w.write_len(entry.stage_digests.len())?;
+    for &(stage, digest) in &entry.stage_digests {
+        w.write_u8(stage.rank());
+        w.write_digest(digest);
+    }
+    w.write_u64(entry.first_seen_ordinal);
+    w.write_u64(entry.hit_count);
+    Ok(w.into_vec())
+}
+
+fn decode_observed_entry(
+    raw: &[u8],
+) -> Result<(PipelineCacheKind, ContentDigest, ObservedPipelineEntry), CacheDecodeFailure> {
+    let mut r = BinReader::new(raw);
+    let kind = cache_kind_from_tag(r.read_u8()?).ok_or(CacheDecodeFailure::PayloadMalformed)?;
+    let key = r.read_digest()?;
+    let desc = decode_descriptor(&mut r)?;
+    let variant = match r.read_u8()? {
+        0 => None,
+        1 => Some(decode_draw_variant(&mut r)?),
+        _ => return Err(CacheDecodeFailure::PayloadMalformed),
+    };
+    let stage_count = r.read_len()?;
+    let mut stage_digests = Vec::new();
+    for _ in 0..stage_count {
+        let stage =
+            ShaderStage::from_rank(r.read_u8()?).ok_or(CacheDecodeFailure::PayloadMalformed)?;
+        let digest = r.read_digest()?;
+        stage_digests.push((stage, digest));
+    }
+    let first_seen_ordinal = r.read_u64()?;
+    let hit_count = r.read_u64()?;
+    if !r.is_empty() {
+        return Err(CacheDecodeFailure::PayloadMalformed);
+    }
+    let entry = ObservedPipelineEntry {
+        desc,
+        variant,
+        stage_digests,
+        first_seen_ordinal,
+        hit_count,
+    };
+    let Ok((derived_kind, derived_key)) = entry.pipeline_key() else {
+        return Err(CacheDecodeFailure::PayloadMalformed);
+    };
+    if derived_kind != kind || derived_key != key {
+        return Err(CacheDecodeFailure::PayloadMalformed);
+    }
+    Ok((kind, key, entry))
+}
+
 pub fn encode_observed_manifest(
     identity: &PipelineCacheIdentity,
     observed: &ObservedPipelineMap,
@@ -135,23 +205,8 @@ pub fn encode_observed_manifest(
     let count = u32::try_from(observed.len()).map_err(|_| cache_serialization_err())?;
     let mut w = BinWriter::new();
     for (&(kind, key), entry) in observed {
-        w.write_u8(cache_kind_tag(kind));
-        w.write_digest(key);
-        encode_descriptor(&mut w, &entry.desc)?;
-        match &entry.variant {
-            Some(variant) => {
-                w.write_u8(1);
-                encode_draw_variant(&mut w, variant)?;
-            }
-            None => w.write_u8(0),
-        }
-        w.write_len(entry.stage_digests.len())?;
-        for &(stage, digest) in &entry.stage_digests {
-            w.write_u8(stage.rank());
-            w.write_digest(digest);
-        }
-        w.write_u64(entry.first_seen_ordinal);
-        w.write_u64(entry.hit_count);
+        let entry_bytes = encode_observed_entry(kind, key, entry)?;
+        w.write_bytes(&entry_bytes)?;
     }
     let payload = w.into_vec();
     finish_envelope(OBSERVED_MAGIC, OBSERVED_VERSION, identity, count, &payload)
@@ -166,44 +221,44 @@ pub fn decode_observed_manifest(
     let count = usize::try_from(count_u32).map_err(|_| CacheDecodeFailure::PayloadMalformed)?;
     let mut r = BinReader::new(body);
     let mut out = ObservedPipelineMap::new();
-    for _ in 0..count {
-        let kind = cache_kind_from_tag(r.read_u8()?).ok_or(CacheDecodeFailure::PayloadMalformed)?;
-        let key = r.read_digest()?;
-        let desc = decode_descriptor(&mut r)?;
-        let variant = match r.read_u8()? {
-            0 => None,
-            1 => Some(decode_draw_variant(&mut r)?),
-            _ => return Err(CacheDecodeFailure::PayloadMalformed),
-        };
-        let stage_count = r.read_len()?;
-        let mut stage_digests = Vec::new();
-        for _ in 0..stage_count {
-            let stage =
-                ShaderStage::from_rank(r.read_u8()?).ok_or(CacheDecodeFailure::PayloadMalformed)?;
-            let digest = r.read_digest()?;
-            stage_digests.push((stage, digest));
+    for idx in 0..count {
+        let entry_len = r.read_len()?;
+        let entry_slice = r.read_exact(entry_len)?;
+        match decode_observed_entry(entry_slice) {
+            Ok((kind, key, entry)) => {
+                out.extend([((kind, key), Arc::new(entry))]);
+            }
+            Err(reason) => {
+                eprintln!(
+                    "uvr-shader-tiers: skipping corrupt observed pipeline entry {idx}: {reason}"
+                );
+            }
         }
-        let first_seen_ordinal = r.read_u64()?;
-        let hit_count = r.read_u64()?;
-        let entry = ObservedPipelineEntry {
-            desc,
-            variant,
-            stage_digests,
-            first_seen_ordinal,
-            hit_count,
-        };
-        let Ok((derived_kind, derived_key)) = entry.pipeline_key() else {
-            return Err(CacheDecodeFailure::PayloadMalformed);
-        };
-        if derived_kind != kind || derived_key != key {
-            return Err(CacheDecodeFailure::PayloadMalformed);
-        }
-        out.extend([((kind, key), entry)]);
     }
     if !r.is_empty() {
         return Err(CacheDecodeFailure::PayloadMalformed);
     }
     Ok(out)
+}
+
+fn feed_observed_structure<'a>(
+    mut h: &'a mut blake3::Hasher,
+    kind: PipelineCacheKind,
+    key: ContentDigest,
+    entry: &ObservedPipelineEntry,
+) -> &'a mut blake3::Hasher {
+    h = h
+        .update(&[cache_kind_tag(kind)])
+        .update(key.as_bytes())
+        .update(&entry.first_seen_ordinal.to_le_bytes())
+        .update(entry.desc.pipeline_digest.as_bytes())
+        .update(&[u8::from(entry.variant.is_some())]);
+    let stage_len = u64::try_from(entry.stage_digests.len()).unwrap_or(u64::MAX);
+    h = h.update(&stage_len.to_le_bytes());
+    for &(stage, digest) in &entry.stage_digests {
+        h = h.update(&[stage.rank()]).update(digest.as_bytes());
+    }
+    h
 }
 
 #[must_use]
@@ -214,11 +269,22 @@ pub fn digest_observed_manifest(observed: &ObservedPipelineMap) -> Option<[u8; D
     let mut hasher = blake3::Hasher::new();
     let mut h = &mut hasher;
     for (&(kind, key), entry) in observed {
-        h = h
-            .update(&[cache_kind_tag(kind)])
-            .update(key.as_bytes())
-            .update(&entry.first_seen_ordinal.to_le_bytes())
-            .update(&entry.hit_count.to_le_bytes());
+        h = feed_observed_structure(h, kind, key, entry);
+    }
+    Some(*h.finalize().as_bytes())
+}
+
+#[must_use]
+pub fn digest_observed_manifest_with_hits(
+    observed: &ObservedPipelineMap,
+) -> Option<[u8; DIGEST_LEN]> {
+    if observed.is_empty() {
+        return None;
+    }
+    let mut hasher = blake3::Hasher::new();
+    let mut h = &mut hasher;
+    for (&(kind, key), entry) in observed {
+        h = feed_observed_structure(h, kind, key, entry).update(&entry.hit_count.to_le_bytes());
     }
     Some(*h.finalize().as_bytes())
 }

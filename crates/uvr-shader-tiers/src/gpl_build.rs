@@ -20,13 +20,23 @@ use crate::gpl_link::{GplLinkRequest, link_gpl_graphics};
 use crate::inline_samplers::assign_pipeline_inline_samplers;
 use crate::keys::{emitted_stage_cache_key, layout_cache_key, stage_cache_key};
 use crate::stage_cache::{
-    PersistedCompiledVariant, STAGE_COMPILER_VERSION, StageArtifact, StageArtifactKey,
-    load_stage_artifact,
+    PersistedCompiledVariant, StageArtifact, StageArtifactKey, load_stage_artifact,
+    stage_compiler_fingerprint,
 };
 use crate::stage_slots::{
     CompiledStageList, apply_vertex_input_semantics, layout_uses_buffer_stride_table,
     layout_uses_global_va_table, layout_uses_sampler_heap, stage_slot_counts,
 };
+
+struct EmitStageRequest<'a> {
+    stage_ref: StageBytecodeRef<'a>,
+    root_layout: Option<&'a RootArgumentLayout>,
+    inline_remap: &'a [(u32, u32)],
+    module: &'a IrModule,
+    vertex_inputs: Vec<VertexInputSemantic>,
+    dual_src_blend: bool,
+    disk_already_loaded: bool,
+}
 
 pub struct BuiltPipeline {
     pub handle: PipelineHandle,
@@ -86,22 +96,19 @@ impl PipelineBuilder<'_> {
         let key = StageArtifactKey {
             stage_digest,
             target_fingerprint: self.target_fingerprint,
-            compiler_version: STAGE_COMPILER_VERSION,
+            compiler_fingerprint: stage_compiler_fingerprint(),
         };
         let Some(artifact) = load_stage_artifact(cache_dir, &identity, key) else {
             return Ok(None);
         };
-        let mut matched = None;
-        for variant in artifact.compiled_variants {
-            let stored = self
-                .cache
-                .insert_compiled_stage(variant.emitted_key, variant.entry)
-                .map_err(|err| map_actor_ask_error("cache", err))?;
-            if variant.emitted_key == emitted_key {
-                matched = Some(stored);
-            }
-        }
-        Ok(matched)
+        let variants: Vec<(ContentDigest, CompiledStageEntry)> = artifact
+            .compiled_variants
+            .into_iter()
+            .map(|variant| (variant.emitted_key, variant.entry))
+            .collect();
+        self.cache
+            .insert_compiled_stages_batch(variants, Some(emitted_key))
+            .map_err(|err| map_actor_ask_error("cache", err))
     }
 
     fn try_cached_stages_without_lift(
@@ -109,12 +116,13 @@ impl PipelineBuilder<'_> {
         stages: &[StageBytecodeRef<'_>],
         root_layout: Option<&RootArgumentLayout>,
         dual_src_blend: bool,
+        disk_loaded: &mut [bool],
     ) -> Result<Option<CompiledStageList>, GfxError> {
         if self.cache_dir.is_none() {
             return Ok(None);
         }
         let mut out = Vec::with_capacity(stages.len());
-        for &stage_ref in stages {
+        for (idx, &stage_ref) in stages.iter().enumerate() {
             let stage_dual_src = stage_ref.stage == ShaderStage::Fragment && dual_src_blend;
             let key = emitted_stage_cache_key(
                 stage_ref.stage,
@@ -123,13 +131,15 @@ impl PipelineBuilder<'_> {
                 &[],
                 stage_dual_src,
             )?;
-            let found = match self
+            let found = if let Some(entry) = self
                 .cache
                 .get_compiled_stage(key)
                 .map_err(|err| map_actor_ask_error("cache", err))?
             {
-                Some(entry) => Some(entry),
-                None => self.load_disk_compiled_stage(stage_ref.digest, key)?,
+                Some(entry)
+            } else {
+                disk_loaded[idx] = true;
+                self.load_disk_compiled_stage(stage_ref.digest, key)?
             };
             let Some(entry) = found else {
                 return Ok(None);
@@ -148,19 +158,14 @@ impl PipelineBuilder<'_> {
 
     fn get_or_emit_stage(
         &self,
-        stage_ref: StageBytecodeRef<'_>,
-        root_layout: Option<&RootArgumentLayout>,
-        inline_remap: &[(u32, u32)],
-        module: &IrModule,
-        vertex_inputs: Vec<VertexInputSemantic>,
-        dual_src_blend: bool,
+        req: EmitStageRequest<'_>,
     ) -> Result<(ContentDigest, CompiledStageEntry), GfxError> {
-        let stage_dual_src = stage_ref.stage == ShaderStage::Fragment && dual_src_blend;
+        let stage_dual_src = req.stage_ref.stage == ShaderStage::Fragment && req.dual_src_blend;
         let key = emitted_stage_cache_key(
-            stage_ref.stage,
-            stage_ref.digest,
-            root_layout,
-            inline_remap,
+            req.stage_ref.stage,
+            req.stage_ref.digest,
+            req.root_layout,
+            req.inline_remap,
             stage_dual_src,
         )?;
         if let Some(existing) = self
@@ -170,22 +175,30 @@ impl PipelineBuilder<'_> {
         {
             return Ok((key, existing));
         }
-        if let Some(from_disk) = self.load_disk_compiled_stage(stage_ref.digest, key)? {
+        if !req.disk_already_loaded
+            && let Some(from_disk) = self.load_disk_compiled_stage(req.stage_ref.digest, key)?
+        {
             return Ok((key, from_disk));
         }
         let target = self.target.with_dual_src_blend(stage_dual_src);
-        let compiled = emit_stage(self.tools, &target, stage_ref, module, vertex_inputs)?;
+        let compiled = emit_stage(
+            self.tools,
+            &target,
+            req.stage_ref,
+            req.module,
+            req.vertex_inputs,
+        )?;
         let stored = self
             .cache
             .insert_compiled_stage(key, compiled)
             .map_err(|err| map_actor_ask_error("cache", err))?;
         if self.cache_dir.is_some() {
-            self.cache.record_stage_artifact(&StageArtifact {
-                stage: stage_ref.stage,
-                stage_digest: stage_ref.digest,
+            self.cache.record_stage_artifact(StageArtifact {
+                stage: req.stage_ref.stage,
+                stage_digest: req.stage_ref.digest,
                 target_fingerprint: self.target_fingerprint,
-                compiler_version: STAGE_COMPILER_VERSION,
-                raw_bytecode: stage_ref.bytes.to_vec(),
+                compiler_fingerprint: stage_compiler_fingerprint(),
+                raw_bytecode: req.stage_ref.bytes.to_vec(),
                 compiled_variants: vec![PersistedCompiledVariant {
                     emitted_key: key,
                     entry: stored.clone(),
@@ -234,9 +247,13 @@ impl PipelineBuilder<'_> {
         root_layout: Option<&RootArgumentLayout>,
         dual_src_blend: bool,
     ) -> Result<(CompiledStageList, Vec<InlineSamplerBinding>), GfxError> {
-        if let Some(cached) =
-            self.try_cached_stages_without_lift(stages, root_layout, dual_src_blend)?
-        {
+        let mut disk_loaded = vec![false; stages.len()];
+        if let Some(cached) = self.try_cached_stages_without_lift(
+            stages,
+            root_layout,
+            dual_src_blend,
+            &mut disk_loaded,
+        )? {
             return Ok((cached, Vec::new()));
         }
         let mut lifted_modules = Vec::with_capacity(stages.len());
@@ -248,33 +265,35 @@ impl PipelineBuilder<'_> {
         }
         let assigned_inline = assign_pipeline_inline_samplers(&mut lifted_modules)?;
         let mut compiled_entries = Vec::with_capacity(stages.len());
-        for (((&stage_ref, remap), module), vertex_inputs) in stages
+        for ((((&stage_ref, remap), module), vertex_inputs), already_loaded) in stages
             .iter()
             .zip(&assigned_inline.stage_remaps)
             .zip(&lifted_modules)
             .zip(lifted_vertex_inputs)
+            .zip(disk_loaded)
         {
-            let (emitted_key, entry) = self.get_or_emit_stage(
+            let (emitted_key, entry) = self.get_or_emit_stage(EmitStageRequest {
                 stage_ref,
                 root_layout,
-                remap,
+                inline_remap: remap,
                 module,
                 vertex_inputs,
                 dual_src_blend,
-            )?;
+                disk_already_loaded: already_loaded,
+            })?;
             compiled_entries.push((stage_ref.stage, emitted_key, entry));
         }
         Ok((compiled_entries, assigned_inline.bindings))
     }
 
-    pub fn warm_stage(
+    pub fn warm_pipeline_stages(
         &self,
-        stage_ref: StageBytecodeRef<'_>,
+        stages: &[StageBytecodeRef<'_>],
         root_layout: Option<&RootArgumentLayout>,
         dual_src_blend: bool,
     ) -> Result<(), GfxError> {
-        let (_, _) = self.compile_pipeline_stages(&[stage_ref], root_layout, dual_src_blend)?;
-        Ok(())
+        self.compile_pipeline_stages(stages, root_layout, dual_src_blend)
+            .map(|_| ())
     }
 
     pub fn build_graphics_pipeline(

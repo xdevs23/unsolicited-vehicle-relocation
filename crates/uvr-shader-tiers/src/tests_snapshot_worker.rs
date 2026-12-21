@@ -1,13 +1,15 @@
 // SPDX-License-Identifier: MIT
 
-use std::collections::BTreeMap;
 use std::fs;
+use std::sync::Arc;
 use std::thread;
 
-use uvr_actor::{AskError, ConsistentCell, Latest, reply_channel};
+use uvr_actor::{AskError, Latest, reply_channel};
 use uvr_gfx_core::{ContentDigest, GpuFeatureFlags, PipelineCacheIdentity, PipelineResolverConfig};
 
-use crate::disk_cache::{cache_paths_for, decode_vkcache, encode_vkcache};
+use crate::cache::ResolverCache;
+use crate::cache_actor::CacheStore;
+use crate::disk_cache::{StartupCacheData, cache_paths_for, decode_vkcache, encode_vkcache};
 use crate::snapshot_worker::{CacheSnapshotContext, CacheSnapshotWorker, PersistedCacheState};
 use crate::tests_fixtures::{SampleGraphicsInput, TempCacheDir, create_resolver_with};
 use crate::tests_mock::{MockCountersHandle, MockDevice, MockDeviceEvent, MockExportBehavior};
@@ -294,17 +296,22 @@ fn schedule_returns_actor_stopped_after_worker_exit_or_panic() {
     let temp_stop = TempCacheDir::new("snap_worker_stopped");
     let id = sample_identity(5);
     let (dev_stop, _) = MockDevice::with_identity(gpl_features(), id);
-    let winners_stop = ConsistentCell::new(BTreeMap::new());
-    let observed_stop = ConsistentCell::new(BTreeMap::new());
+    let saved_stop = Latest::new(0);
+    let cache_stop = match CacheStore::spawn(
+        ResolverCache::new(true, false, StartupCacheData::default()),
+        saved_stop.reader(),
+    ) {
+        Ok(store) => Arc::new(store),
+        Err(err) => panic!("spawn cache_stop failed: {err}"),
+    };
     let context_stop = CacheSnapshotContext {
         device: dev_stop,
         cache_dir: temp_stop.path.clone(),
         target_fingerprint: ContentDigest::default(),
-        persist_state: PersistedCacheState::new(None, None, None),
-        winners: winners_stop.reader(),
-        observed: observed_stop.reader(),
-        pending_stages: ConsistentCell::new(BTreeMap::new()),
-        saved_bytes: Latest::new(0),
+        persist_state: PersistedCacheState::new(None, None, None, None),
+        winners: cache_stop.winners_reader(),
+        cache: Arc::clone(&cache_stop),
+        saved_bytes: saved_stop,
     };
     let worker_stop = match CacheSnapshotWorker::spawn(context_stop) {
         Ok(w) => w,
@@ -312,21 +319,27 @@ fn schedule_returns_actor_stopped_after_worker_exit_or_panic() {
     };
     worker_stop.shutdown_and_join();
     assert_eq!(worker_stop.schedule(), Err(AskError::ActorStopped));
+    assert!(cache_stop.shutdown_and_take_handles().is_ok());
 
     let temp_panic = TempCacheDir::new("snap_worker_panic");
     let (dev_panic, counters_panic) = MockDevice::with_identity(gpl_features(), id);
     set_export_behavior(&counters_panic, MockExportBehavior::Panic);
-    let winners_panic = ConsistentCell::new(BTreeMap::new());
-    let observed_panic = ConsistentCell::new(BTreeMap::new());
+    let saved_panic = Latest::new(0);
+    let cache_panic = match CacheStore::spawn(
+        ResolverCache::new(true, false, StartupCacheData::default()),
+        saved_panic.reader(),
+    ) {
+        Ok(store) => Arc::new(store),
+        Err(err) => panic!("spawn cache_panic failed: {err}"),
+    };
     let context_panic = CacheSnapshotContext {
         device: dev_panic,
         cache_dir: temp_panic.path.clone(),
         target_fingerprint: ContentDigest::default(),
-        persist_state: PersistedCacheState::new(None, None, None),
-        winners: winners_panic.reader(),
-        observed: observed_panic.reader(),
-        pending_stages: ConsistentCell::new(BTreeMap::new()),
-        saved_bytes: Latest::new(0),
+        persist_state: PersistedCacheState::new(None, None, None, None),
+        winners: cache_panic.winners_reader(),
+        cache: Arc::clone(&cache_panic),
+        saved_bytes: saved_panic,
     };
     let worker_panic = match CacheSnapshotWorker::spawn(context_panic) {
         Ok(w) => w,
@@ -336,4 +349,5 @@ fn schedule_returns_actor_stopped_after_worker_exit_or_panic() {
     wait_for_export_calls(&counters_panic, 1);
     worker_panic.shutdown_and_join();
     assert_eq!(worker_panic.schedule(), Err(AskError::ActorStopped));
+    assert!(cache_panic.shutdown_and_take_handles().is_ok());
 }

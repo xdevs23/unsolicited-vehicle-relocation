@@ -9,7 +9,9 @@ use uvr_gfx_core::{ContentDigest, GfxError, GraphicsDevice, PipelineHandle, Pipe
 
 use crate::disk_cache::Tier2Strategy;
 use crate::worker::{CoordMessage, JobOutcome, WorkerBuildMsg};
-use crate::worker_types::{CompileKey, CompletedTier2, Tier2Job, lower_current_thread_priority};
+use crate::worker_types::{
+    CompileJob, CompileKey, CompletedTier2, Tier2Job, lower_current_thread_priority,
+};
 
 struct JobCompletionGuard {
     weak_coord: WeakActorHandle<CoordMessage>,
@@ -32,7 +34,7 @@ impl Drop for JobCompletionGuard {
         }) {
             eprintln!(
                 "uvr-shader-tiers: failed reporting panicked compile job {}: {err}",
-                self.key.1
+                self.key.digest()
             );
         }
     }
@@ -92,10 +94,15 @@ fn run_compile_job(
     device: &Arc<dyn GraphicsDevice>,
     weak_coord: &WeakActorHandle<CoordMessage>,
     worker_idx: usize,
-    job: crate::worker_types::CompileJob,
+    job: CompileJob,
 ) {
-    let key = job.key;
-    let tier2_key = job.tier2_key;
+    let CompileJob {
+        key,
+        tier2_key,
+        pso_warm_permit,
+        work,
+        ..
+    } = job;
     let mut guard = JobCompletionGuard {
         weak_coord: weak_coord.clone(),
         worker_idx,
@@ -103,20 +110,21 @@ fn run_compile_job(
         tier2_key,
         disarmed: false,
     };
-    let outcome = match panic::catch_unwind(AssertUnwindSafe(job.work)) {
+    let outcome = match panic::catch_unwind(AssertUnwindSafe(work)) {
         Ok(Some(Ok(completed))) => JobOutcome::Tier2Built(completed),
         Ok(Some(Err(failed_key))) => JobOutcome::Tier2Failed(failed_key),
         Ok(None) => JobOutcome::TaskDone,
         Err(_) => {
             eprintln!(
                 "uvr-shader-tiers: background compile panicked for {}",
-                key.1
+                key.digest()
             );
             JobOutcome::Panicked
         }
     };
     guard.disarmed = true;
     drop(guard);
+    drop(pso_warm_permit);
 
     if let Err(send_err) = weak_coord.tell(CoordMessage::JobFinished {
         worker_idx,

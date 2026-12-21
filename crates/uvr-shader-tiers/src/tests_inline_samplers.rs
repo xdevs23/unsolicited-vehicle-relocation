@@ -207,7 +207,7 @@ impl IsaLifter for MultiStageSamplerLifter {
     }
 }
 
-type EmittedStageLog = ConsistentCell<Vec<(ShaderStage, Vec<u32>)>>;
+pub(crate) type EmittedStageLog = ConsistentCell<Vec<(ShaderStage, Vec<u32>)>>;
 
 struct RecordingEmitter {
     emitted: EmittedStageLog,
@@ -259,12 +259,7 @@ impl TestResolverHarness {
     }
 }
 
-fn create_recording_resolver(gpl: bool) -> TestResolverHarness {
-    let mut store = LayerStore::new();
-    register(&mut store);
-    let Ok(compiler) = store.one::<PipelineCompilerSlot>() else {
-        panic!("tier1 pipeline compiler must be registered");
-    };
+pub(crate) fn build_inline_sampler_tools() -> (ShaderStageTools, EmittedStageLog) {
     let emitted = ConsistentCell::new(Vec::new());
     let tools = ShaderStageTools {
         decoders: vec![Box::new(MultiStageSamplerDecoder)],
@@ -273,6 +268,16 @@ fn create_recording_resolver(gpl: bool) -> TestResolverHarness {
             emitted: emitted.clone(),
         }),
     };
+    (tools, emitted)
+}
+
+fn create_recording_resolver(gpl: bool) -> TestResolverHarness {
+    let mut store = LayerStore::new();
+    register(&mut store);
+    let Ok(compiler) = store.one::<PipelineCompilerSlot>() else {
+        panic!("tier1 pipeline compiler must be registered");
+    };
+    let (tools, emitted) = build_inline_sampler_tools();
     let factory = compiler.build_resolver_factory(tools);
     let (device, counters) = MockDevice::new(gpl);
     let Ok(resolver) = factory.create_resolver(device, &tier2_test_config()) else {
