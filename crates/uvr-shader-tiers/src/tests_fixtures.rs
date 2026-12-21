@@ -27,6 +27,18 @@ use uvr_shader_core::{
 use crate::register;
 use crate::resolver::Tier1PipelineResolver;
 use crate::tests_mock::{MockCountersHandle, MockDevice};
+use crate::worker::HeadroomRegime;
+
+impl Tier1PipelineResolver {
+    pub(crate) fn apply_frame_boundary(
+        &self,
+        latest_gpu_ticket: Option<uvr_gfx_core::SubmissionTicket>,
+        regime: HeadroomRegime,
+    ) -> Result<uvr_gfx_core::FrameOptimizationReport, uvr_gfx_core::GfxError> {
+        let frame_index = self.next_frame_index();
+        self.apply_frame_boundary_at(frame_index, latest_gpu_ticket, regime)
+    }
+}
 
 static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -439,6 +451,7 @@ pub fn mock_gpu_capabilities(
             max_descriptor_set_update_after_bind_samplers: 2048,
             max_per_stage_descriptor_update_after_bind_samplers: 2048,
             max_viewports: 16,
+            timestamp_period_ns_bits: 1.0f32.to_bits(),
         },
         queue_families: Vec::new(),
         memory_heaps: Vec::new(),

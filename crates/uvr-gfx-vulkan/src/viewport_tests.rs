@@ -38,6 +38,7 @@ fn test_limits(max_viewports: u32) -> DeviceLimits {
         max_descriptor_set_update_after_bind_samplers: 2048,
         max_per_stage_descriptor_update_after_bind_samplers: 2048,
         max_viewports,
+        timestamp_period_ns_bits: 1.0f32.to_bits(),
     }
 }
 

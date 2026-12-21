@@ -7,6 +7,7 @@ use bitflags::bitflags;
 
 use crate::error::GfxError;
 use crate::pipeline::PipelineStageMask;
+use crate::timestamp::ceil_timestamp_period_ns;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ApiVersion {
@@ -123,6 +124,7 @@ pub struct DeviceLimits {
     pub max_descriptor_set_update_after_bind_samplers: u32,
     pub max_per_stage_descriptor_update_after_bind_samplers: u32,
     pub max_viewports: u32,
+    pub timestamp_period_ns_bits: u32,
 }
 
 bitflags! {
@@ -473,5 +475,16 @@ impl GpuCapabilities {
     pub fn supports_pipeline_timestamps(&self) -> bool {
         self.primary_graphics_queue_family()
             .is_some_and(|family| family.timestamp_valid_bits > 0)
+    }
+
+    #[must_use]
+    pub const fn timestamp_period_ns(&self) -> f32 {
+        f32::from_bits(self.limits.timestamp_period_ns_bits)
+    }
+
+    #[must_use]
+    pub fn timestamp_pair_quantization_ns(&self) -> u64 {
+        ceil_timestamp_period_ns(self.timestamp_period_ns())
+            .map_or(0, |period| period.saturating_mul(2))
     }
 }

@@ -309,6 +309,7 @@ impl GraphicsDevice for MockDevice {
     fn set_pipeline_timestamps_enabled(&self, enabled: bool) -> Result<(), GfxError> {
         self.counters.run_fallible(move |g| {
             g.timestamps.enabled = enabled;
+            g.timestamp_toggles.push(enabled);
             if !enabled {
                 g.pending_timestamps.clear();
             }

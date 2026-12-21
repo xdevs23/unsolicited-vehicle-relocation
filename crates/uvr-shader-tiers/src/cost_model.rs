@@ -14,8 +14,12 @@ use uvr_shader_core::{
 use crate::cache_types::PipelineCacheKind;
 use crate::winners_codec::{Tier2Strategy, WinnerOutcome, WinnerRecord};
 
-pub const MIN_STABLE_TIMING_SAMPLES: usize = 3;
-const TIMESTAMP_PAIR_QUANTIZATION_NS: u64 = 2;
+pub const MEDIAN_SAMPLE_WINDOW: usize = 3;
+const MEDIAN_SAMPLE_WINDOW_U64: u64 = 3;
+
+const fn is_reused(touch_count: u64) -> bool {
+    touch_count > 1
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Tier2Key {
@@ -72,7 +76,7 @@ pub struct PipelineTimingAccumulator {
     pub total_gpu_ns: u64,
     pub invocations: u64,
     pub sample_count: u64,
-    recent_means: [u64; MIN_STABLE_TIMING_SAMPLES],
+    recent_means: [u64; MEDIAN_SAMPLE_WINDOW],
 }
 
 impl PipelineTimingAccumulator {
@@ -81,8 +85,7 @@ impl PipelineTimingAccumulator {
             return;
         }
         let sample_mean = gpu_duration_ns / invocation_count;
-        let window_len = u64::try_from(MIN_STABLE_TIMING_SAMPLES).unwrap_or(1);
-        let slot = usize::try_from(self.sample_count % window_len).unwrap_or(0);
+        let slot = usize::try_from(self.sample_count % MEDIAN_SAMPLE_WINDOW_U64).unwrap_or(0);
         self.recent_means[slot] = sample_mean;
         self.total_gpu_ns = self.total_gpu_ns.saturating_add(gpu_duration_ns);
         self.invocations = self.invocations.saturating_add(invocation_count);
@@ -91,25 +94,28 @@ impl PipelineTimingAccumulator {
 
     fn recent_slice(&self) -> &[u64] {
         let len = usize::try_from(self.sample_count)
-            .unwrap_or(MIN_STABLE_TIMING_SAMPLES)
-            .min(MIN_STABLE_TIMING_SAMPLES);
+            .unwrap_or(MEDIAN_SAMPLE_WINDOW)
+            .min(MEDIAN_SAMPLE_WINDOW);
         &self.recent_means[..len]
     }
 
     #[must_use]
-    pub fn mean_gpu_ns(self) -> Option<u64> {
-        let slice = self.recent_slice();
-        let count = u64::try_from(slice.len()).ok()?;
-        let sum = slice
-            .iter()
-            .fold(0u128, |acc, &v| acc.saturating_add(u128::from(v)));
-        let mean = sum.checked_div(u128::from(count))?;
-        Some(u64::try_from(mean).unwrap_or(u64::MAX))
+    pub fn median_gpu_ns(self) -> Option<u64> {
+        match self.sample_count {
+            0 => None,
+            1 => Some(self.recent_means[0]),
+            2 => Some(self.recent_means[0].midpoint(self.recent_means[1])),
+            _ => {
+                let mut sorted = self.recent_means;
+                sorted.sort_unstable();
+                Some(sorted[1])
+            }
+        }
     }
 
     #[must_use]
     pub const fn is_stable(self) -> bool {
-        self.sample_count >= MIN_STABLE_TIMING_SAMPLES as u64 && self.invocations > 0
+        self.sample_count >= MEDIAN_SAMPLE_WINDOW_U64 && self.invocations > 0
     }
 
     #[must_use]
@@ -138,21 +144,23 @@ pub enum CandidateVerdict {
 pub fn select_faster_candidate(
     incumbent: PipelineTimingAccumulator,
     challenger: PipelineTimingAccumulator,
+    quantization_floor_ns: u64,
 ) -> CandidateVerdict {
     if !incumbent.is_stable() || !challenger.is_stable() {
         return CandidateVerdict::KeepIncumbent;
     }
-    let (Some(inc_mean), Some(chal_mean)) = (incumbent.mean_gpu_ns(), challenger.mean_gpu_ns())
+    let (Some(inc_median), Some(chal_median)) =
+        (incumbent.median_gpu_ns(), challenger.median_gpu_ns())
     else {
         return CandidateVerdict::KeepIncumbent;
     };
-    let Some(improvement_ns) = inc_mean.checked_sub(chal_mean) else {
+    let Some(improvement_ns) = inc_median.checked_sub(chal_median) else {
         return CandidateVerdict::KeepIncumbent;
     };
     let noise_floor_ns = incumbent
         .spread_ns()
         .max(challenger.spread_ns())
-        .max(TIMESTAMP_PAIR_QUANTIZATION_NS);
+        .max(quantization_floor_ns);
     if improvement_ns > noise_floor_ns {
         CandidateVerdict::AdoptChallenger
     } else {
@@ -229,6 +237,7 @@ fn push_subgroup_width_candidates(
 pub struct DeviceCostModel {
     target: LoweringTarget,
     supports_timestamps: bool,
+    timestamp_quantization_ns: u64,
     tier2_compile_total_ns: u64,
     tier2_compile_count: u64,
     lto_wins: u64,
@@ -236,13 +245,12 @@ pub struct DeviceCostModel {
 }
 
 impl DeviceCostModel {
-    pub const MIN_PROMOTION_TOUCHES: u64 = 2;
-
     #[must_use]
     pub fn new(caps: &GpuCapabilities) -> Self {
         Self {
             target: LoweringTarget::from_gpu_capabilities(caps),
             supports_timestamps: caps.supports_pipeline_timestamps(),
+            timestamp_quantization_ns: caps.timestamp_pair_quantization_ns(),
             tier2_compile_total_ns: 0,
             tier2_compile_count: 0,
             lto_wins: 0,
@@ -256,8 +264,13 @@ impl DeviceCostModel {
     }
 
     #[must_use]
+    pub const fn timestamp_quantization_ns(&self) -> u64 {
+        self.timestamp_quantization_ns
+    }
+
+    #[must_use]
     pub const fn awaits_promotion_touch(&self, touch_count: u64) -> bool {
-        !self.supports_timestamps && touch_count < Self::MIN_PROMOTION_TOUCHES
+        !self.supports_timestamps && !is_reused(touch_count)
     }
 
     pub const fn record_tier2_compile(&mut self, compile_nanos: u64) {
@@ -455,7 +468,7 @@ impl DeviceCostModel {
                 WinnerOutcome::Tier2 { .. } => touch_count >= 1,
             };
         }
-        if touch_count < Self::MIN_PROMOTION_TOUCHES {
+        if !is_reused(touch_count) {
             return false;
         }
         if self.supports_timestamps {

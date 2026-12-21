@@ -3,8 +3,9 @@
 use ash::vk;
 use uvr_gfx_core::{GfxOperation, ViewportOp};
 
-use crate::command_record::reject_if_transfer_only;
+use crate::command_record::{finish_or_reset_timestamps, reject_if_transfer_only};
 use crate::command_render::prepare_push_constant_payload;
+use crate::command_timestamps::{RecordedTimestampSpan, SlotTimestamps};
 use crate::command_viewport::{sanitize_depth_bounds, to_vk_viewport};
 use crate::error::VulkanError;
 
@@ -82,4 +83,22 @@ fn sanitize_depth_bounds_clamps_independently_and_maps_nan_to_zero() {
     assert_bits((-0.0, -0.0), (0.0, 0.0));
     assert_bits((f32::NEG_INFINITY, f32::INFINITY), (0.0, 1.0));
     assert_bits((f32::INFINITY, f32::NEG_INFINITY), (1.0, 0.0));
+}
+
+#[test]
+fn finish_or_reset_timestamps_clears_recorded_spans_only_on_error() {
+    let mut slot = SlotTimestamps::new();
+    let sample_span = RecordedTimestampSpan {
+        handle: uvr_gfx_core::PipelineHandle::new(std::num::NonZeroU64::MIN),
+        invocations: 1,
+        start_query: 0,
+        end_query: 1,
+    };
+    slot.spans.push(sample_span);
+    assert!(finish_or_reset_timestamps(&mut slot, Ok(7u32)).is_ok());
+    assert!(slot.has_recorded_spans());
+
+    let err = VulkanError::driver(GfxOperation::RecordCommands, vk::Result::ERROR_DEVICE_LOST);
+    assert!(finish_or_reset_timestamps::<()>(&mut slot, Err(err)).is_err());
+    assert!(!slot.has_recorded_spans());
 }

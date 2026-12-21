@@ -130,8 +130,9 @@ impl Tier1PipelineResolver {
         Ok(completed)
     }
 
-    pub(crate) fn apply_frame_boundary(
+    pub(crate) fn apply_frame_boundary_at(
         &self,
+        frame_index: u64,
         latest_gpu_ticket: Option<SubmissionTicket>,
         regime: HeadroomRegime,
     ) -> Result<FrameOptimizationReport, GfxError> {
@@ -143,11 +144,17 @@ impl Tier1PipelineResolver {
         } else {
             Vec::new()
         };
-        self.apply_frame_boundary_with_timings(latest_gpu_ticket, regime, device_timings)
+        self.apply_frame_boundary_with_timings_at(
+            frame_index,
+            latest_gpu_ticket,
+            regime,
+            device_timings,
+        )
     }
 
-    pub(crate) fn apply_frame_boundary_with_timings(
+    pub(crate) fn apply_frame_boundary_with_timings_at(
         &self,
+        frame_index: u64,
         latest_gpu_ticket: Option<SubmissionTicket>,
         regime: HeadroomRegime,
         device_timings: Vec<PipelineTimestampSample>,
@@ -165,7 +172,6 @@ impl Tier1PipelineResolver {
             .map_err(|err| map_actor_ask_error("compile worker pool", err))?;
         let has_evals = self.cache.has_active_evaluations();
         if !has_retiring && drain.is_empty() && device_timings.is_empty() && !has_evals {
-            self.sync_timestamp_collection();
             return Ok(FrameOptimizationReport {
                 headroom_available,
                 queued_tier2_jobs: self.cache.stats().tier2_pending,
@@ -175,7 +181,13 @@ impl Tier1PipelineResolver {
         }
         let outcome = self
             .cache
-            .finish_frame_boundary(completed_tickets, drain, device_timings, latest_gpu_ticket)
+            .finish_frame_boundary(
+                frame_index,
+                completed_tickets,
+                drain,
+                device_timings,
+                latest_gpu_ticket,
+            )
             .map_err(|err| map_actor_ask_error("cache", err))?;
         if !outcome.followup_tier2_jobs.is_empty() {
             let env = self.tier2_build_env();
@@ -186,7 +198,6 @@ impl Tier1PipelineResolver {
         }
         let retired = destroy_pipeline_handles(&outcome.ready_retired, self.device.as_ref());
         let discarded = destroy_pipeline_handles(&outcome.discarded, self.device.as_ref());
-        self.sync_timestamp_collection();
         Ok(FrameOptimizationReport {
             headroom_available,
             queued_tier2_jobs: outcome.queued_tier2_jobs,
@@ -324,7 +335,6 @@ impl Tier1PipelineResolver {
         )?;
         match finalized {
             FinalizedPipeline::Inserted(resolved) | FinalizedPipeline::Existing(resolved) => {
-                self.sync_timestamp_collection();
                 Ok(resolved)
             }
         }

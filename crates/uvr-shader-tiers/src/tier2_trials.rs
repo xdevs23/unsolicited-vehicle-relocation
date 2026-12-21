@@ -5,7 +5,7 @@ use std::mem;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use uvr_gfx_core::{PipelineTier, PipelineTimestampSample, SubmissionTicket};
+use uvr_gfx_core::{PipelineTimestampSample, SubmissionTicket};
 
 use crate::cache::ResolverCache;
 use crate::cache_drain::maybe_take_tier2_job;
@@ -45,6 +45,7 @@ impl ResolverCache {
         retire_after: Option<SubmissionTicket>,
         outcome: &mut TimingIngestOutcome,
     ) {
+        let quantization_floor_ns = self.cost_model.timestamp_quantization_ns();
         let slot_entry = self.pipeline_slot_mut(key);
         let Some(PipelineSlot::Ready {
             handle,
@@ -73,7 +74,7 @@ impl ResolverCache {
             return;
         }
 
-        let res = resolve_trial_verdict(key, current_handle, &trial);
+        let res = resolve_trial_verdict(key, current_handle, &trial, quantization_floor_ns);
         if let Some((restored_handle, restored_tier)) = res.publish_rollback {
             *handle = restored_handle;
             *tier = restored_tier;
@@ -115,7 +116,7 @@ impl ResolverCache {
                 WinnerRecord {
                     kind: key.kind,
                     outcome: WinnerOutcome::KeepTier1 {
-                        gpu_exec_ns: res.next_incumbent_timing.mean_gpu_ns(),
+                        gpu_exec_ns: res.next_incumbent_timing.median_gpu_ns(),
                     },
                 },
             )]);
@@ -326,38 +327,5 @@ impl ResolverCache {
         }
         self.promote_idle_candidates(idle_candidates, &mut outcome);
         outcome
-    }
-
-    pub(crate) fn mark_tier2_enqueue_failed_for(&mut self, key: Tier2Key) {
-        self.stats.tier2_pending = self.stats.tier2_pending.saturating_sub(1);
-        let enable_tier2 = self.enable_tier2;
-        let cost_model = self.cost_model.clone();
-        let publish_entry = if let Some(slot) = self.pipeline_slot_mut(key) {
-            if let PipelineSlot::Ready {
-                tier,
-                tier2_state,
-                tier2_template,
-                ..
-            } = slot
-                && let Tier2JobState::Queued(queued) = tier2_state
-            {
-                if queued.promoted_from_tier1
-                    || !queued.attempted_candidates.is_empty()
-                    || *tier == PipelineTier::Tier2Optimized
-                {
-                    *tier2_state = Tier2JobState::Settled;
-                } else {
-                    *tier2_state = Tier2JobState::Failed;
-                }
-                *tier2_template = None;
-            }
-            published_entry_for_slot(enable_tier2, &cost_model, slot)
-        } else {
-            None
-        };
-        if let Some(entry) = publish_entry {
-            self.publish_pipeline(key.kind, key.digest, entry);
-        }
-        self.sync_tier2_tracking(key);
     }
 }

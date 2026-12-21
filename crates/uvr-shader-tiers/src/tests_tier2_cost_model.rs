@@ -245,14 +245,16 @@ pub(crate) fn drain_to_swap(
         Ok(d) => d,
         Err(err) => panic!("flush_and_drain failed: {err}"),
     };
-    let outcome =
-        match resolver
-            .cache
-            .finish_frame_boundary(HashSet::new(), drain, Vec::new(), latest_ticket)
-        {
-            Ok(o) => o,
-            Err(err) => panic!("finish_frame_boundary failed: {err}"),
-        };
+    let outcome = match resolver.cache.finish_frame_boundary(
+        resolver.next_frame_index(),
+        HashSet::new(),
+        drain,
+        Vec::new(),
+        latest_ticket,
+    ) {
+        Ok(o) => o,
+        Err(err) => panic!("finish_frame_boundary failed: {err}"),
+    };
     if !outcome.followup_tier2_jobs.is_empty() {
         let env = resolver.tier2_build_env();
         for job in outcome.followup_tier2_jobs {

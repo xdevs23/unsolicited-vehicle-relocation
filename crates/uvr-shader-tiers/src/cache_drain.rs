@@ -128,41 +128,45 @@ impl ResolverCache {
         taken
     }
 
-    fn mark_tier2_keys(&mut self, keys: Vec<Tier2Key>, failed: bool) {
+    pub(crate) fn settle_aborted_tier2_key(&mut self, key: Tier2Key, failed: bool) {
+        self.stats.tier2_pending = self.stats.tier2_pending.saturating_sub(1);
         let enable_tier2 = self.enable_tier2;
-        for key in keys {
-            self.stats.tier2_pending = self.stats.tier2_pending.saturating_sub(1);
-            let cost_model = self.cost_model.clone();
-            let publish_entry = if let Some(slot) = self.pipeline_slot_mut(key) {
-                if let PipelineSlot::Ready {
-                    tier,
-                    tier2_state,
-                    tier2_template,
-                    ..
-                } = slot
-                    && let Tier2JobState::Queued(queued) = tier2_state
-                {
-                    let has_prior_attempt = queued.promoted_from_tier1
-                        || !queued.attempted_candidates.is_empty()
-                        || *tier == PipelineTier::Tier2Optimized;
-                    if has_prior_attempt {
-                        *tier2_state = Tier2JobState::Settled;
-                        *tier2_template = None;
-                    } else if failed {
-                        *tier2_state = Tier2JobState::Failed;
-                        *tier2_template = None;
-                    } else {
-                        *tier2_state = Tier2JobState::Idle;
-                    }
+        let cost_model = self.cost_model.clone();
+        let publish_entry = if let Some(slot) = self.pipeline_slot_mut(key) {
+            if let PipelineSlot::Ready {
+                tier,
+                tier2_state,
+                tier2_template,
+                ..
+            } = slot
+                && let Tier2JobState::Queued(queued) = tier2_state
+            {
+                let has_prior_attempt = queued.promoted_from_tier1
+                    || !queued.attempted_candidates.is_empty()
+                    || *tier == PipelineTier::Tier2Optimized;
+                if has_prior_attempt {
+                    *tier2_state = Tier2JobState::Settled;
+                    *tier2_template = None;
+                } else if failed {
+                    *tier2_state = Tier2JobState::Failed;
+                    *tier2_template = None;
+                } else {
+                    *tier2_state = Tier2JobState::Idle;
                 }
-                published_entry_for_slot(enable_tier2, &cost_model, slot)
-            } else {
-                None
-            };
-            if let Some(entry) = publish_entry {
-                self.publish_pipeline(key.kind, key.digest, entry);
             }
-            self.sync_tier2_tracking(key);
+            published_entry_for_slot(enable_tier2, &cost_model, slot)
+        } else {
+            None
+        };
+        if let Some(entry) = publish_entry {
+            self.publish_pipeline(key.kind, key.digest, entry);
+        }
+        self.sync_tier2_tracking(key);
+    }
+
+    fn mark_tier2_keys(&mut self, keys: Vec<Tier2Key>, failed: bool) {
+        for key in keys {
+            self.settle_aborted_tier2_key(key, failed);
         }
     }
 

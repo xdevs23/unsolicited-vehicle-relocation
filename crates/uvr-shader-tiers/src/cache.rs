@@ -491,6 +491,6 @@ impl ResolverCache {
     }
 
     pub fn mark_tier2_enqueue_failed(&mut self, key: Tier2Key) {
-        self.mark_tier2_enqueue_failed_for(key);
+        self.settle_aborted_tier2_key(key, true);
     }
 }

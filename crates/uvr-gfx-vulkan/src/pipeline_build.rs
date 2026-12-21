@@ -360,6 +360,7 @@ mod tests {
                 max_descriptor_set_update_after_bind_samplers: 2048,
                 max_per_stage_descriptor_update_after_bind_samplers: 2048,
                 max_viewports: 16,
+                timestamp_period_ns_bits: 1.0f32.to_bits(),
             },
             queue_families: Vec::new(),
             memory_heaps: Vec::new(),

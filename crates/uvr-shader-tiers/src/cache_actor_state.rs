@@ -7,8 +7,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use uvr_actor::{Actor, ConsistentCell, Flow, ReplySender};
 use uvr_gfx_core::{
-    ContentDigest, GfxError, PipelineCacheStats, PipelineHandle, PipelineLayoutHandle,
-    PipelineLibraryHandle, PipelineTimestampSample, SubmissionTicket,
+    ContentDigest, GfxError, GraphicsDevice, PipelineCacheStats, PipelineHandle,
+    PipelineLayoutHandle, PipelineLibraryHandle, PipelineTimestampSample, SubmissionTicket,
 };
 
 use crate::cache::{
@@ -85,6 +85,7 @@ pub(crate) enum PipelineCacheMsg {
     MarkTier2EnqueueFailed(Tier2Key, ReplySender<()>),
     RetiringTickets(ReplySender<HashSet<SubmissionTicket>>),
     FinishFrameBoundary {
+        frame_index: u64,
         completed_tickets: HashSet<SubmissionTicket>,
         drain: WorkerDrain,
         device_timings: Vec<PipelineTimestampSample>,
@@ -106,6 +107,8 @@ pub(crate) enum CacheMessage {
 }
 
 pub(crate) struct CacheActor {
+    pub(crate) device: Arc<dyn GraphicsDevice>,
+    pub(crate) timestamps_enabled: bool,
     pub(crate) cache: ResolverCache,
     pub(crate) stats: ConsistentCell<PipelineCacheStats>,
     pub(crate) winners: ConsistentCell<BTreeMap<ContentDigest, WinnerRecord>>,
@@ -117,13 +120,42 @@ pub(crate) struct CacheActor {
 }
 
 impl CacheActor {
-    fn publish_activity_flags(&self) {
+    fn sync_timestamp_collection(&mut self) {
+        let desired =
+            self.cache.cost_model.supports_timestamps() && self.cache.needs_timing_samples();
+        if self.timestamps_enabled != desired {
+            match self.device.set_pipeline_timestamps_enabled(desired) {
+                Ok(()) => self.timestamps_enabled = desired,
+                Err(err) => {
+                    eprintln!(
+                        "uvr-shader-tiers: failed toggling pipeline timestamps ({desired}): {err}"
+                    );
+                }
+            }
+        }
+    }
+
+    fn disable_timestamps(&mut self) {
+        if self.timestamps_enabled {
+            match self.device.set_pipeline_timestamps_enabled(false) {
+                Ok(()) => self.timestamps_enabled = false,
+                Err(err) => {
+                    eprintln!(
+                        "uvr-shader-tiers: failed disabling pipeline timestamps on teardown: {err}"
+                    );
+                }
+            }
+        }
+    }
+
+    fn publish_activity_flags(&mut self) {
         self.has_retiring_pipelines
             .store(!self.cache.retiring_pipelines.is_empty(), Ordering::Release);
         self.has_active_evaluations
             .store(self.cache.has_active_tier2_evaluations(), Ordering::Release);
         self.needs_timing_samples
             .store(self.cache.needs_timing_samples(), Ordering::Release);
+        self.sync_timestamp_collection();
     }
     fn publish_stats(&self) {
         let current = self.cache.stats;
@@ -264,13 +296,14 @@ impl CacheActor {
                 reply.send(tickets);
             }
             PipelineCacheMsg::FinishFrameBoundary {
+                frame_index,
                 completed_tickets,
                 drain,
                 device_timings,
                 latest_gpu_ticket,
                 reply,
             } => {
-                self.cache.advance_frame();
+                self.cache.set_frame_index(frame_index);
                 let ready_retired = self.cache.drain_completed_retirements(&completed_tickets);
                 let mut timing_outcome = self
                     .cache
@@ -322,10 +355,17 @@ impl Actor for CacheActor {
             CacheMessage::Stage(msg) => self.handle_stage(msg),
             CacheMessage::Pipeline(msg) => self.handle_pipeline(*msg),
             CacheMessage::ShutdownAndTakeHandles(reply) => {
+                self.disable_timestamps();
                 reply.send(self.cache.take_teardown_handles());
                 return Flow::Stop;
             }
         }
         Flow::Continue
+    }
+}
+
+impl Drop for CacheActor {
+    fn drop(&mut self) {
+        self.disable_timestamps();
     }
 }

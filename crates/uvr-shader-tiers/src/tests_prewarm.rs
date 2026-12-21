@@ -7,9 +7,9 @@ use std::sync::atomic::Ordering;
 
 use uvr_actor::Latest;
 use uvr_gfx_core::{
-    ContentDigest, DrawVariantKey, FramePaceSample, PipelineCacheStats, PipelineHandle,
-    PipelineResolver, PipelineResolverConfig, PipelineTier, PrimitiveTopology, ShaderStage,
-    StageBytecodeRef,
+    ContentDigest, DrawVariantKey, FramePaceSample, GraphicsDevice, PipelineCacheStats,
+    PipelineHandle, PipelineResolver, PipelineResolverConfig, PipelineTier, PrimitiveTopology,
+    ShaderStage, StageBytecodeRef,
 };
 
 use crate::cache::{PipelineCacheKind, PipelineInsertOrigin, ReadyPipelineInsert, ResolverCache};
@@ -20,8 +20,8 @@ use crate::resolver::Tier1PipelineResolver;
 use crate::tests_boot_prewarm::build_notifying_tools;
 use crate::tests_cache_actor::empty_metadata;
 use crate::tests_fixtures::{
-    SampleGraphicsInput, TempCacheDir, build_tools, gpl_features, make_graphics_desc,
-    mock_gpu_capabilities, owned_stages, sample_compute_input, sample_identity,
+    SampleGraphicsInput, TempCacheDir, build_tools, gpl_features, make_graphics_desc, owned_stages,
+    sample_compute_input, sample_identity,
 };
 use crate::tests_inline_samplers::build_inline_sampler_tools;
 use crate::tests_mock::MockDevice;
@@ -295,9 +295,15 @@ fn dead_observed_entry_with_missing_stage_artifact_is_pruned_on_boot() {
 #[test]
 fn republishing_unchanged_ready_slot_does_not_reset_prewarm_or_observation_flags() {
     let saved = Latest::new(0);
-    let caps = mock_gpu_capabilities(gpl_features(), sample_identity(0x55, 1));
+    let (mock_dev, _) = MockDevice::with_identity(gpl_features(), sample_identity(0x55, 1));
     let cache = match CacheStore::spawn(
-        ResolverCache::new(&caps, true, false, StartupCacheData::default()),
+        Arc::clone(&mock_dev) as Arc<dyn GraphicsDevice>,
+        ResolverCache::new(
+            mock_dev.capabilities(),
+            true,
+            false,
+            StartupCacheData::default(),
+        ),
         saved.reader(),
     ) {
         Ok(store) => store,

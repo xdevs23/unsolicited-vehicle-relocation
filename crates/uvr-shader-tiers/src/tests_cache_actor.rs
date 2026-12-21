@@ -26,9 +26,7 @@ use crate::cache_actor::CacheStore;
 use crate::cost_model::{IrCharacteristics, Tier2Key};
 use crate::disk_cache::{StartupCacheData, Tier2Strategy};
 use crate::gpl_build::PipelineBuilder;
-use crate::tests_fixtures::{
-    SampleGraphicsInput, build_tools, gpl_features, mock_gpu_capabilities, sample_identity,
-};
+use crate::tests_fixtures::{SampleGraphicsInput, build_tools, gpl_features, sample_identity};
 use crate::tests_mock::MockDevice;
 use crate::tier2_build::build_graphics_tier2_template;
 use crate::worker::{CompletedTier2, WorkerDrain};
@@ -236,9 +234,15 @@ impl GraphicsDevice for StopCacheOnOpDevice {
 #[test]
 fn cache_store_shutdown_and_take_handles_returns_error_after_actor_stop() {
     let saved = Latest::new(0);
-    let caps = mock_gpu_capabilities(gpl_features(), sample_identity(0x11, 1));
+    let (mock_dev, _) = MockDevice::with_identity(gpl_features(), sample_identity(0x11, 1));
     let cache = match CacheStore::spawn(
-        ResolverCache::new(&caps, true, false, StartupCacheData::default()),
+        Arc::clone(&mock_dev) as Arc<dyn GraphicsDevice>,
+        ResolverCache::new(
+            mock_dev.capabilities(),
+            true,
+            false,
+            StartupCacheData::default(),
+        ),
         saved.reader(),
     ) {
         Ok(store) => store,
@@ -309,6 +313,7 @@ fn insert_failure_after_cache_stop_destroys_fresh_handles_without_leaks() {
         let (mock_dev, counters) = MockDevice::new(true);
         let saved = Latest::new(0);
         let cache = match CacheStore::spawn(
+            Arc::clone(&mock_dev) as Arc<dyn GraphicsDevice>,
             ResolverCache::new(
                 mock_dev.capabilities(),
                 true,
@@ -377,10 +382,12 @@ fn sample_completed_tier2(
 #[test]
 fn take_retiring_pipelines_cleans_pipeline_meta_and_preserves_newer_tickets() {
     let saved = Latest::new(0);
-    let caps = mock_gpu_capabilities(gpl_features(), sample_identity(0x61, 1));
+    let (mock_dev, _) = MockDevice::with_identity(gpl_features(), sample_identity(0x61, 1));
+    let caps = mock_dev.capabilities().clone();
     let profile =
         LoweringProfile::from_gpu_capabilities(&caps).for_tier(PipelineTier::Tier2Optimized);
     let cache = match CacheStore::spawn(
+        Arc::clone(&mock_dev) as Arc<dyn GraphicsDevice>,
         ResolverCache::new(&caps, true, true, StartupCacheData::default()),
         saved.reader(),
     ) {
@@ -445,6 +452,7 @@ fn take_retiring_pipelines_cleans_pipeline_meta_and_preserves_newer_tickets() {
     assert!(
         cache
             .finish_frame_boundary(
+                1,
                 HashSet::new(),
                 WorkerDrain {
                     completed: vec![sample_completed_tier2(second_key, second_new, 120, profile)],

@@ -9,7 +9,7 @@ use crate::allocator::AllocatorContext;
 use crate::buffer::BufferTable;
 use crate::command_record::{
     BufferDescriptorLimits, NullDescriptorSupport, RecordCommandArgs, ViewportCountMode,
-    record_command_ops,
+    finish_or_reset_timestamps, record_command_ops,
 };
 use crate::command_timestamps::{SlotTimestamps, TimestampQueryConfig};
 use crate::descriptor_arena::DescriptorPoolArena;
@@ -88,6 +88,27 @@ where
     })
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SlotTimestampAction {
+    None,
+    Harvest,
+    Reset,
+}
+
+const fn slot_timestamp_action(
+    has_recorded_spans: bool,
+    timestamps_enabled: bool,
+    has_in_flight_ticket: bool,
+) -> SlotTimestampAction {
+    if !has_recorded_spans {
+        SlotTimestampAction::None
+    } else if timestamps_enabled && has_in_flight_ticket {
+        SlotTimestampAction::Harvest
+    } else {
+        SlotTimestampAction::Reset
+    }
+}
+
 struct CommandSlot {
     cmd_buf: vk::CommandBuffer,
     in_flight: Option<SubmissionTicket>,
@@ -152,16 +173,20 @@ impl RolePool {
         };
         let slot = match slot_entry {
             Some(slot) => {
-                if slot.timestamps.has_recorded_spans() {
-                    if timestamps_enabled && slot.in_flight.is_some() {
+                match slot_timestamp_action(
+                    slot.timestamps.has_recorded_spans(),
+                    timestamps_enabled,
+                    slot.in_flight.is_some(),
+                ) {
+                    SlotTimestampAction::None => {}
+                    SlotTimestampAction::Harvest => {
                         slot.timestamps.harvest_completed(
                             device,
                             timestamp_config,
                             completed_timestamps,
                         );
-                    } else {
-                        slot.timestamps.reset_recorded();
                     }
+                    SlotTimestampAction::Reset => slot.timestamps.reset_recorded(),
                 }
                 slot.in_flight = None;
                 slot.descriptor_arena.reset_used(device)?;
@@ -411,25 +436,14 @@ impl CommandSubmitter {
             timestamp_config: config.timestamp_query,
             record_timestamps: timestamps_enabled,
         };
-        let outcome = match record_command_ops(&mut args) {
-            Ok(outcome) => outcome,
-            Err(err) => {
-                slot.timestamps.reset_recorded();
-                return Err(err);
-            }
-        };
+        let record_res = record_command_ops(&mut args);
+        let outcome = finish_or_reset_timestamps(&mut slot.timestamps, record_res)?;
 
-        let ticket =
-            match ctx
-                .completion
-                .submit_command_buffer_with_waits(role, cmd_buf, outcome.all_waits)
-            {
-                Ok(ticket) => ticket,
-                Err(err) => {
-                    slot.timestamps.reset_recorded();
-                    return Err(err);
-                }
-            };
+        let ticket = finish_or_reset_timestamps(
+            &mut slot.timestamps,
+            ctx.completion
+                .submit_command_buffer_with_waits(role, cmd_buf, outcome.all_waits),
+        )?;
         slot.in_flight = Some(ticket);
         for (handle, layout) in outcome.final_layouts {
             if let Ok(record) = resources.images.get_mut(handle) {

@@ -23,6 +23,7 @@ pub mod sampler;
 pub mod sync;
 #[cfg(test)]
 mod tests;
+pub mod timestamp;
 
 pub use buffer_stride_table::{
     BUFFER_STRIDE_TABLE_BINDING, BUFFER_STRIDE_TABLE_DESCRIPTOR_SET,
@@ -112,6 +113,7 @@ pub use root_layout::{
 };
 pub use sampler::{SamplerAddressMode, SamplerBorderColor, SamplerDesc, SamplerFilter};
 pub use sync::{SubmissionTicket, TimelinePoint};
+pub use timestamp::{ceil_timestamp_period_ns, scale_timestamp_ticks_ns};
 use uvr_registry_core::Capability;
 
 pub trait GraphicsBackend: Send + Sync {

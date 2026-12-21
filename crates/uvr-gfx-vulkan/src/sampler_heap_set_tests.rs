@@ -48,6 +48,7 @@ fn make_limits(
         max_descriptor_set_update_after_bind_samplers: max_set_uab_samplers,
         max_per_stage_descriptor_update_after_bind_samplers: max_stage_uab_samplers,
         max_viewports: 16,
+        timestamp_period_ns_bits: 1.0f32.to_bits(),
     }
 }
 

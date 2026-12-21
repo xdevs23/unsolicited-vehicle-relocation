@@ -19,7 +19,7 @@ use crate::disk_cache::{StartupCacheData, Tier2Strategy};
 use crate::tests_cache_actor::empty_metadata;
 use crate::tests_fixtures::{
     SampleGraphicsInput, TempCacheDir, build_tools, create_resolver_with, gpl_features,
-    mock_gpu_capabilities, sample_identity,
+    sample_identity,
 };
 use crate::tests_mock::{MockDevice, MockLtoBehavior};
 use crate::tier2_build::{Tier2BuildEnv, build_graphics_tier2_template};
@@ -35,6 +35,7 @@ fn nz(v: u64) -> NonZeroU64 {
 fn sample_tier2_env(device: &Arc<MockDevice>) -> Tier2BuildEnv {
     let saved = Latest::new(0);
     let cache = match CacheStore::spawn(
+        Arc::clone(device) as Arc<dyn GraphicsDevice>,
         ResolverCache::new(
             device.capabilities(),
             true,
@@ -337,13 +338,15 @@ fn tier2_worker_drop_destroys_unapplied_and_dead_worker_resets_pending() {
     );
 
     let saved = Latest::new(0);
-    let caps = mock_gpu_capabilities(gpl_features(), sample_identity(0x72, 1));
-    let cache = match CacheStore::spawn(
-        ResolverCache::new(&caps, true, true, StartupCacheData::default()),
-        saved.reader(),
-    ) {
-        Ok(store) => store,
-        Err(err) => panic!("failed spawning CacheStore: {err}"),
+    let (mock_dev, _) = MockDevice::with_identity(gpl_features(), sample_identity(0x72, 1));
+    let resolver_cache = ResolverCache::new(
+        mock_dev.capabilities(),
+        true,
+        true,
+        StartupCacheData::default(),
+    );
+    let Ok(cache) = CacheStore::spawn(mock_dev, resolver_cache, saved.reader()) else {
+        panic!("failed spawning CacheStore");
     };
     let key = ContentDigest::from_bytes([0x72; 32]);
     let handle = PipelineHandle::new(nz(301));

@@ -2,10 +2,12 @@
 
 use std::collections::HashSet;
 use std::num::NonZeroU64;
+use std::sync::Arc;
+use std::thread;
 
 use uvr_gfx_core::{
     FramePaceSample, GfxError, PipelineResolver, PipelineResolverConfig, PipelineTier,
-    PipelineTimestampSample, ShaderStage, StageBytecodeRef,
+    PipelineTimestampSample, ShaderStage, StageBytecodeRef, ceil_timestamp_period_ns,
 };
 
 use crate::cost_model::{CandidateVerdict, PipelineTimingAccumulator, select_faster_candidate};
@@ -25,7 +27,7 @@ fn multi_sample_stability_and_noise_tolerance_reject_single_sample_and_jitter() 
     single_chal.record(10_000_000, 1);
     assert!(!single_inc.is_stable());
     assert_eq!(
-        select_faster_candidate(single_inc, single_chal),
+        select_faster_candidate(single_inc, single_chal, 2),
         CandidateVerdict::KeepIncumbent
     );
 
@@ -35,7 +37,7 @@ fn multi_sample_stability_and_noise_tolerance_reject_single_sample_and_jitter() 
     two_chal.record(10_000_000, 1);
     assert!(!two_inc.is_stable());
     assert_eq!(
-        select_faster_candidate(two_inc, two_chal),
+        select_faster_candidate(two_inc, two_chal, 2),
         CandidateVerdict::KeepIncumbent
     );
 
@@ -46,7 +48,7 @@ fn multi_sample_stability_and_noise_tolerance_reject_single_sample_and_jitter() 
         one_ns_chal.record(9_999_999, 1);
     }
     assert_eq!(
-        select_faster_candidate(one_ns_inc, one_ns_chal),
+        select_faster_candidate(one_ns_inc, one_ns_chal, 2),
         CandidateVerdict::KeepIncumbent
     );
 
@@ -59,7 +61,7 @@ fn multi_sample_stability_and_noise_tolerance_reject_single_sample_and_jitter() 
         jitter_chal.record(ns, 1);
     }
     assert_eq!(
-        select_faster_candidate(jitter_inc, jitter_chal),
+        select_faster_candidate(jitter_inc, jitter_chal, 2),
         CandidateVerdict::KeepIncumbent
     );
 
@@ -68,7 +70,7 @@ fn multi_sample_stability_and_noise_tolerance_reject_single_sample_and_jitter() 
         clear_chal.record(ns, 1);
     }
     assert_eq!(
-        select_faster_candidate(jitter_inc, clear_chal),
+        select_faster_candidate(jitter_inc, clear_chal, 2),
         CandidateVerdict::AdoptChallenger
     );
 }
@@ -371,4 +373,92 @@ fn tier2_enabled_fast_paths_frame_boundary_when_no_timestamps_arrived() {
 
     drop(resolver);
     assert!(!counters.snapshot().timestamps.enabled);
+}
+
+#[test]
+fn quantization_floor_uses_actual_gpu_timestamp_period_and_median_rejects_outlier() {
+    assert_eq!(ceil_timestamp_period_ns(0.5), Some(1));
+    assert_eq!(ceil_timestamp_period_ns(1.0), Some(1));
+    assert_eq!(ceil_timestamp_period_ns(40.0), Some(40));
+    assert_eq!(ceil_timestamp_period_ns(83.333_336), Some(84));
+    assert_eq!(ceil_timestamp_period_ns(0.0), None);
+    assert_eq!(ceil_timestamp_period_ns(f32::NAN), None);
+
+    let mut caps = timestamp_caps(true, false);
+    caps.limits.timestamp_period_ns_bits = 40.0f32.to_bits();
+    let quant_ns = caps.timestamp_pair_quantization_ns();
+    assert_eq!(quant_ns, 80);
+
+    let mut inc = PipelineTimingAccumulator::default();
+    let mut chal = PipelineTimingAccumulator::default();
+    for _ in 0..3 {
+        inc.record(10_000, 1);
+        chal.record(9_920, 1);
+    }
+    assert_eq!(
+        select_faster_candidate(inc, chal, quant_ns),
+        CandidateVerdict::KeepIncumbent
+    );
+
+    let mut faster = PipelineTimingAccumulator::default();
+    for _ in 0..3 {
+        faster.record(9_919, 1);
+    }
+    assert_eq!(
+        select_faster_candidate(inc, faster, quant_ns),
+        CandidateVerdict::AdoptChallenger
+    );
+
+    let mut outlier = PipelineTimingAccumulator::default();
+    for ns in [10_000, 50_000, 10_000] {
+        outlier.record(ns, 1);
+    }
+    assert_eq!(outlier.median_gpu_ns(), Some(10_000));
+}
+
+#[test]
+fn serialized_timestamp_toggles_never_duplicate_under_concurrent_access() {
+    let caps = timestamp_caps(true, false);
+    let (device, counters) = MockDevice::with_capabilities(caps);
+    let (tools, _records) = build_recording_tools();
+    let resolver = match Tier1PipelineResolver::new(device, tools, &tier2_test_config()) {
+        Ok(r) => Arc::new(r),
+        Err(err) => panic!("resolver init failed: {err}"),
+    };
+
+    let sample = FramePaceSample {
+        frame_duration_ns: NonZeroU64::new(4_000_000),
+        target_frame_ns: NonZeroU64::new(16_666_667),
+        latest_gpu_ticket: None,
+    };
+    let mut handles = Vec::new();
+    for worker_idx in 0..4u8 {
+        let shared = Arc::clone(&resolver);
+        handles.push(thread::spawn(move || {
+            let gfx = SampleGraphicsInput::new(120 + worker_idx);
+            let stages = gfx.stages();
+            for _ in 0..4 {
+                assert!(
+                    shared
+                        .resolve_graphics(&gfx.desc, &gfx.variant, &stages)
+                        .is_ok()
+                );
+                assert!(shared.on_frame_boundary(sample).is_ok());
+            }
+        }));
+    }
+    for handle in handles {
+        assert!(handle.join().is_ok());
+    }
+    let before_drop = resolver.next_frame_index();
+    assert!(before_drop > 16);
+    drop(resolver);
+
+    let snap = counters.snapshot();
+    assert!(!snap.timestamps.enabled);
+    assert_eq!(snap.timestamp_toggles.first().copied(), Some(true));
+    assert_eq!(snap.timestamp_toggles.last().copied(), Some(false));
+    for pair in snap.timestamp_toggles.windows(2) {
+        assert_ne!(pair[0], pair[1]);
+    }
 }

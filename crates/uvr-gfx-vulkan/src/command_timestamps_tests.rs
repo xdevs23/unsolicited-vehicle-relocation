@@ -11,8 +11,8 @@ use uvr_gfx_core::{
 
 use super::{
     RecordedTimestampSpan, SlotTimestamps, TIMESTAMP_WRITE_STAGE, TimestampQueryConfig,
-    aggregate_timestamp_results, compute_timestamp_delta_ns, count_pipeline_timestamp_spans,
-    planned_batch_timestamp_queries,
+    TimestampQueryPlan, aggregate_timestamp_results, compute_timestamp_delta_ns,
+    count_pipeline_timestamp_spans, planned_batch_timestamp_queries,
 };
 use crate::probe::select_queue_families;
 
@@ -209,4 +209,90 @@ fn primary_graphics_queue_family_aligns_device_and_capability_timestamp_checks()
     };
     assert_eq!(primary.family_index, selected.graphics);
     assert_eq!(primary.timestamp_valid_bits, 0);
+}
+
+#[test]
+fn timestamp_query_plan_orders_indices_monotonically_and_respects_capacity() {
+    let draw = RecordedGpuOp::Draw(DrawOp {
+        vertex_count: 3,
+        instance_count: 1,
+        first_vertex: 0,
+        first_instance: 0,
+    });
+    let ops = [
+        RecordedGpuOp::BindGraphicsPipeline(pipe(1)),
+        draw.clone(),
+        draw.clone(),
+        RecordedGpuOp::BindGraphicsPipeline(pipe(2)),
+        draw.clone(),
+        RecordedGpuOp::MemoryBarrier(MemoryBarrierOp {
+            src_stage: BarrierStage::Graphics,
+            dst_stage: BarrierStage::Graphics,
+        }),
+        RecordedGpuOp::BindGraphicsPipeline(pipe(3)),
+        draw,
+    ];
+
+    let mut spans = Vec::new();
+    let mut plan = TimestampQueryPlan::new(4, &mut spans);
+    let mut emitted_queries = Vec::new();
+    for op in &ops {
+        let (close, start) = plan.before_op(op);
+        if let Some(q) = close {
+            emitted_queries.push(q);
+        }
+        if let Some(q) = start {
+            emitted_queries.push(q);
+        }
+    }
+    if let Some(q) = plan.finish() {
+        emitted_queries.push(q);
+    }
+
+    assert_eq!(emitted_queries, vec![0, 1, 2, 3]);
+    assert_eq!(
+        spans,
+        vec![
+            RecordedTimestampSpan {
+                handle: pipe(1),
+                invocations: 2,
+                start_query: 0,
+                end_query: 1,
+            },
+            RecordedTimestampSpan {
+                handle: pipe(2),
+                invocations: 1,
+                start_query: 2,
+                end_query: 3,
+            },
+        ]
+    );
+}
+
+#[test]
+fn timestamp_query_plan_closes_previous_span_before_starting_next_on_direct_switch() {
+    let draw = RecordedGpuOp::Draw(DrawOp {
+        vertex_count: 3,
+        instance_count: 1,
+        first_vertex: 0,
+        first_instance: 0,
+    });
+    let mut spans = Vec::new();
+    let mut plan = TimestampQueryPlan::new(4, &mut spans);
+    assert_eq!(
+        plan.before_op(&RecordedGpuOp::BindGraphicsPipeline(pipe(10))),
+        (None, None)
+    );
+    assert_eq!(plan.before_op(&draw), (None, Some(0)));
+    assert_eq!(plan.before_op(&draw), (None, None));
+    assert_eq!(
+        plan.before_op(&RecordedGpuOp::BindGraphicsPipeline(pipe(20))),
+        (Some(1), None)
+    );
+    assert_eq!(plan.before_op(&draw), (None, Some(2)));
+    assert_eq!(plan.finish(), Some(3));
+    assert_eq!(spans[0].start_query, 0);
+    assert_eq!(spans[0].end_query, 1);
+    assert_eq!(spans[1].start_query, 2);
+    assert_eq!(spans[1].end_query, 3);
 }

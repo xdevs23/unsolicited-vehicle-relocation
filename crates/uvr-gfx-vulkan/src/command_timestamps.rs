@@ -3,7 +3,9 @@
 use std::collections::BTreeMap;
 
 use ash::vk;
-use uvr_gfx_core::{GfxOperation, PipelineHandle, PipelineTimestampSample, RecordedGpuOp};
+use uvr_gfx_core::{
+    GfxOperation, PipelineHandle, PipelineTimestampSample, RecordedGpuOp, scale_timestamp_ticks_ns,
+};
 
 use crate::error::VulkanError;
 
@@ -38,7 +40,7 @@ pub fn compute_timestamp_delta_ns(
     valid_bits: u32,
     period_ns: f32,
 ) -> Option<u64> {
-    if valid_bits == 0 || !period_ns.is_finite() || period_ns <= 0.0 {
+    if valid_bits == 0 {
         return None;
     }
     let mask = if valid_bits >= u64::BITS {
@@ -47,38 +49,7 @@ pub fn compute_timestamp_delta_ns(
         (1u64 << valid_bits) - 1
     };
     let ticks = end.wrapping_sub(start) & mask;
-    let bits = period_ns.to_bits();
-    let exp_bits = (bits >> 23) & 0xFF;
-    let frac = bits & 0x007F_FFFF;
-    let (mantissa, raw_shift): (u128, i32) = if exp_bits == 0 {
-        if frac == 0 {
-            return None;
-        }
-        (u128::from(frac), -149)
-    } else {
-        let exp = i32::try_from(exp_bits).ok()?;
-        (u128::from(frac | (1u32 << 23)), exp - 150)
-    };
-    let scaled = u128::from(ticks).checked_mul(mantissa);
-    let nanos = match scaled {
-        Some(prod) if raw_shift >= 0 => {
-            let shift = u32::try_from(raw_shift).ok()?;
-            prod.checked_shl(shift)
-                .and_then(|v| u64::try_from(v).ok())
-                .unwrap_or(u64::MAX)
-        }
-        Some(prod) => {
-            let shift = raw_shift.unsigned_abs();
-            let shifted = if shift >= u128::BITS {
-                0
-            } else {
-                prod >> shift
-            };
-            u64::try_from(shifted).unwrap_or(u64::MAX)
-        }
-        None => u64::MAX,
-    };
-    Some(nanos)
+    scale_timestamp_ticks_ns(ticks, period_ns)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -256,7 +227,7 @@ pub(crate) fn planned_batch_timestamp_queries(
 pub struct SlotTimestamps {
     pool: vk::QueryPool,
     capacity: u32,
-    spans: Vec<RecordedTimestampSpan>,
+    pub(crate) spans: Vec<RecordedTimestampSpan>,
 }
 
 impl SlotTimestamps {
@@ -289,11 +260,11 @@ impl SlotTimestamps {
         let info = vk::QueryPoolCreateInfo::default()
             .query_type(vk::QueryType::TIMESTAMP)
             .query_count(needed_queries);
-        // SAFETY: `device` is a live logical device and `info` specifies a non-zero timestamp pool.
+        // SAFETY: Unavoidable Vulkan FFI (`vkCreateQueryPool`) via `ash::Device` with no safe wrapper. `device` is a live logical device and `info` specifies `QueryType::TIMESTAMP` with a checked non-zero `query_count`.
         let new_pool = unsafe { device.create_query_pool(&info, None) }
             .map_err(|err| VulkanError::driver(GfxOperation::RecordCommands, err))?;
         if self.pool != vk::QueryPool::null() {
-            // SAFETY: Caller only calls `prepare_for_batch` after the slot's previous submission completed.
+            // SAFETY: Unavoidable Vulkan FFI (`vkDestroyQueryPool`) via `ash::Device` with no safe wrapper. `self.pool` is non-null, belongs to `device`, and the caller only invokes `prepare_for_batch` after the slot's previous GPU submission completed.
             unsafe { device.destroy_query_pool(self.pool, None) };
         }
         self.pool = new_pool;
@@ -317,16 +288,12 @@ impl SlotTimestamps {
             return Ok(TimestampRecorder::disabled());
         };
         self.ensure_capacity(device, needed_queries)?;
-        // SAFETY: `cmd_buf` is recording outside any render pass and `self.pool` has at least `needed_queries` entries.
+        // SAFETY: Unavoidable Vulkan FFI (`vkCmdResetQueryPool`) via `ash::Device` with no safe wrapper. `cmd_buf` is recording outside any render pass, `self.pool` belongs to `device`, and `ensure_capacity` guaranteed `self.capacity >= needed_queries`.
         unsafe { device.cmd_reset_query_pool(cmd_buf, self.pool, 0, needed_queries) };
         Ok(TimestampRecorder {
             active: Some(ActiveRecorder {
                 pool: self.pool,
-                capacity: needed_queries,
-                next_query: 0,
-                tracker: SpanTracker::default(),
-                current_span: None,
-                spans: &mut self.spans,
+                plan: TimestampQueryPlan::new(needed_queries, &mut self.spans),
             }),
         })
     }
@@ -351,7 +318,7 @@ impl SlotTimestamps {
         };
         let mut raw: Vec<[u64; 2]> = vec![[0u64; 2]; count_usize];
         let flags = vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WITH_AVAILABILITY;
-        // SAFETY: `self.pool` is valid with at least `count_usize` queries, the submission completed, and each `[u64; 2]` element holds one 64-bit timestamp plus one 64-bit availability word matching `ash`'s stride of `size_of::<[u64; 2]>()`.
+        // SAFETY: Unavoidable Vulkan FFI (`vkGetQueryPoolResults`) via `ash::Device` with no safe wrapper. `self.pool` is non-null with at least `count_usize` queries, the slot's submission completed, `query_count` was checked via `checked_add(1)` and `usize::try_from`, and each `[u64; 2]` element holds one 64-bit timestamp plus one 64-bit availability word matching `ash`'s stride of `size_of::<[u64; 2]>()`.
         let read_res = unsafe { device.get_query_pool_results(self.pool, 0, &mut raw, flags) };
         let spans = std::mem::take(&mut self.spans);
         if let Err(err) = read_res {
@@ -366,7 +333,7 @@ impl SlotTimestamps {
     pub fn destroy(&mut self, device: &ash::Device) {
         self.spans.clear();
         if self.pool != vk::QueryPool::null() {
-            // SAFETY: Device is idle during shutdown before destroying query pools.
+            // SAFETY: Unavoidable Vulkan FFI (`vkDestroyQueryPool`) via `ash::Device` with no safe wrapper. `self.pool` is non-null, belongs to `device`, and the device is idle during shutdown so no command buffer references the pool.
             unsafe { device.destroy_query_pool(self.pool, None) };
             self.pool = vk::QueryPool::null();
             self.capacity = 0;
@@ -380,8 +347,7 @@ struct ActiveSpan {
     start_query: u32,
 }
 
-struct ActiveRecorder<'a> {
-    pool: vk::QueryPool,
+pub(crate) struct TimestampQueryPlan<'a> {
     capacity: u32,
     next_query: u32,
     tracker: SpanTracker,
@@ -389,51 +355,85 @@ struct ActiveRecorder<'a> {
     spans: &'a mut Vec<RecordedTimestampSpan>,
 }
 
-impl ActiveRecorder<'_> {
-    fn close_span(&mut self, device: &ash::Device, cmd_buf: vk::CommandBuffer) {
-        let Some(span) = self.current_span.take() else {
-            return;
-        };
+impl<'a> TimestampQueryPlan<'a> {
+    pub(crate) fn new(capacity: u32, spans: &'a mut Vec<RecordedTimestampSpan>) -> Self {
+        Self {
+            capacity,
+            next_query: 0,
+            tracker: SpanTracker::default(),
+            current_span: None,
+            spans,
+        }
+    }
+
+    fn close_span(&mut self) -> Option<u32> {
+        let span = self.current_span.take()?;
         if self.next_query >= self.capacity {
-            return;
+            return None;
         }
         let end_query = self.next_query;
         self.next_query = self.next_query.saturating_add(1);
-        // SAFETY: `cmd_buf` is recording and `end_query` was reset within `self.pool`.
-        unsafe {
-            device.cmd_write_timestamp(cmd_buf, TIMESTAMP_WRITE_STAGE, self.pool, end_query);
-        }
         self.spans.push(RecordedTimestampSpan {
             handle: span.handle,
             invocations: span.invocations,
             start_query: span.start_query,
             end_query,
         });
+        Some(end_query)
     }
 
-    fn start_span(
-        &mut self,
-        device: &ash::Device,
-        cmd_buf: vk::CommandBuffer,
-        handle: PipelineHandle,
-    ) {
-        let Some(end_needed) = self.next_query.checked_add(2) else {
-            return;
-        };
+    fn start_span(&mut self, handle: PipelineHandle) -> Option<u32> {
+        let end_needed = self.next_query.checked_add(2)?;
         if end_needed > self.capacity {
-            return;
+            return None;
         }
         let start_query = self.next_query;
         self.next_query = self.next_query.saturating_add(1);
-        // SAFETY: `cmd_buf` is recording and `start_query` was reset within `self.pool`.
-        unsafe {
-            device.cmd_write_timestamp(cmd_buf, TIMESTAMP_WRITE_STAGE, self.pool, start_query);
-        }
         self.current_span = Some(ActiveSpan {
             handle,
             invocations: 1,
             start_query,
         });
+        Some(start_query)
+    }
+
+    pub(crate) fn before_op(&mut self, op: &RecordedGpuOp) -> (Option<u32>, Option<u32>) {
+        match self.tracker.step(op) {
+            SpanAction::None => (None, None),
+            SpanAction::Close => (self.close_span(), None),
+            SpanAction::Continue => {
+                if let Some(span) = self.current_span.as_mut() {
+                    span.invocations = span.invocations.saturating_add(1);
+                }
+                (None, None)
+            }
+            SpanAction::Start {
+                close_previous,
+                handle,
+            } => {
+                let close = close_previous.then(|| self.close_span()).flatten();
+                let start = self.start_span(handle);
+                (close, start)
+            }
+        }
+    }
+
+    pub(crate) fn finish(&mut self) -> Option<u32> {
+        self.tracker.finish().then(|| self.close_span()).flatten()
+    }
+}
+
+struct ActiveRecorder<'a> {
+    pool: vk::QueryPool,
+    plan: TimestampQueryPlan<'a>,
+}
+
+impl ActiveRecorder<'_> {
+    fn write_query(&self, device: &ash::Device, cmd_buf: vk::CommandBuffer, query: u32) {
+        // SAFETY: Unavoidable Vulkan FFI (`vkCmdWriteTimestamp`) via `ash::Device` with no safe wrapper. `cmd_buf` is recording, `self.pool` belongs to `device`, and `TimestampQueryPlan` checked `query` lies within `[0, capacity)`.
+        unsafe {
+            device.cmd_write_timestamp(cmd_buf, TIMESTAMP_WRITE_STAGE, self.pool, query);
+        }
     }
 }
 
@@ -456,31 +456,20 @@ impl TimestampRecorder<'_> {
         let Some(rec) = self.active.as_mut() else {
             return;
         };
-        match rec.tracker.step(op) {
-            SpanAction::None => {}
-            SpanAction::Close => rec.close_span(device, cmd_buf),
-            SpanAction::Continue => {
-                if let Some(span) = rec.current_span.as_mut() {
-                    span.invocations = span.invocations.saturating_add(1);
-                }
-            }
-            SpanAction::Start {
-                close_previous,
-                handle,
-            } => {
-                if close_previous {
-                    rec.close_span(device, cmd_buf);
-                }
-                rec.start_span(device, cmd_buf, handle);
-            }
+        let (close, start) = rec.plan.before_op(op);
+        if let Some(end_query) = close {
+            rec.write_query(device, cmd_buf, end_query);
+        }
+        if let Some(start_query) = start {
+            rec.write_query(device, cmd_buf, start_query);
         }
     }
 
     pub fn finish(&mut self, device: &ash::Device, cmd_buf: vk::CommandBuffer) {
         if let Some(rec) = self.active.as_mut()
-            && rec.tracker.finish()
+            && let Some(end_query) = rec.plan.finish()
         {
-            rec.close_span(device, cmd_buf);
+            rec.write_query(device, cmd_buf, end_query);
         }
     }
 }

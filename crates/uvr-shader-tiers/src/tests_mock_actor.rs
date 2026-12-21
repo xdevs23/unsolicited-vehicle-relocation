@@ -98,6 +98,7 @@ pub struct MockDeviceCounters {
     pub fast_link_rendezvous: usize,
     pub driver_cache_hits: HashSet<MockCacheHitKind>,
     pub timestamps: MockTimestampState,
+    pub timestamp_toggles: Vec<bool>,
     pub pending_timestamps: Vec<PipelineTimestampSample>,
 }
 

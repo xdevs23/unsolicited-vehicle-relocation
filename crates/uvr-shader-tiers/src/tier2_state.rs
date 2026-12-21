@@ -14,14 +14,10 @@ use crate::cost_model::{
 use crate::winners_codec::{Tier2Strategy, WinnerOutcome, WinnerRecord};
 use crate::worker_types::{Tier2Job, duration_as_micros_u64};
 
-const DOUBLE_BUFFER_SLOT_COUNT: u64 = 2;
-
 #[derive(Debug, Default)]
 pub struct Tier2Tracking {
     pub evaluating_keys: BTreeSet<Tier2Key>,
     pub timing_eligible_keys: BTreeSet<Tier2Key>,
-    pub active_evaluations: usize,
-    pub timing_eligible_count: usize,
     pub frame_index: u64,
     pub max_swap_to_sample_frames: u64,
 }
@@ -29,34 +25,27 @@ pub struct Tier2Tracking {
 impl Tier2Tracking {
     pub fn update(&mut self, key: Tier2Key, is_evaluating: bool, needs_timing: bool) {
         if is_evaluating {
-            if self.evaluating_keys.insert(key) {
-                self.active_evaluations = self.active_evaluations.saturating_add(1);
-            }
-        } else if self.evaluating_keys.remove(&key) {
-            self.active_evaluations = self.active_evaluations.saturating_sub(1);
+            self.evaluating_keys.extend([key]);
+        } else if self.evaluating_keys.contains(&key) {
+            self.evaluating_keys.retain(|&existing| existing != key);
         }
         if needs_timing {
-            if self.timing_eligible_keys.insert(key) {
-                self.timing_eligible_count = self.timing_eligible_count.saturating_add(1);
-            }
-        } else if self.timing_eligible_keys.remove(&key) {
-            self.timing_eligible_count = self.timing_eligible_count.saturating_sub(1);
+            self.timing_eligible_keys.extend([key]);
+        } else if self.timing_eligible_keys.contains(&key) {
+            self.timing_eligible_keys
+                .retain(|&existing| existing != key);
         }
     }
 
     pub fn clear(&mut self) {
         self.evaluating_keys.clear();
         self.timing_eligible_keys.clear();
-        self.active_evaluations = 0;
-        self.timing_eligible_count = 0;
     }
 
     #[must_use]
-    pub fn trial_expiry_frames(&self, slot_max_gap: u64) -> u64 {
-        slot_max_gap
-            .max(self.max_swap_to_sample_frames)
-            .max(DOUBLE_BUFFER_SLOT_COUNT)
-            .saturating_mul(2)
+    pub const fn trial_expiry_frames(&self, slot_max_gap: u64) -> u64 {
+        let observed = self.max_swap_to_sample_frames.saturating_add(slot_max_gap);
+        if observed == 0 { 1 } else { observed }
     }
 }
 
@@ -132,8 +121,13 @@ pub(crate) fn resolve_trial_verdict(
     key: Tier2Key,
     current_handle: PipelineHandle,
     trial: &ActiveTrial,
+    quantization_floor_ns: u64,
 ) -> TrialResolution {
-    match select_faster_candidate(trial.incumbent_timing, trial.trial_timing) {
+    match select_faster_candidate(
+        trial.incumbent_timing,
+        trial.trial_timing,
+        quantization_floor_ns,
+    ) {
         CandidateVerdict::AdoptChallenger => TrialResolution {
             retire_handle: trial.incumbent_handle,
             publish_rollback: None,
@@ -149,7 +143,7 @@ pub(crate) fn resolve_trial_verdict(
                     strategy: trial.candidate.strategy,
                     profile: trial.candidate.profile.sanitized(),
                     build_us: duration_as_micros_u64(trial.compile_duration),
-                    gpu_exec_ns: trial.trial_timing.mean_gpu_ns(),
+                    gpu_exec_ns: trial.trial_timing.median_gpu_ns(),
                 },
             }),
             first_promotion: !trial.promoted_from_tier1,
@@ -235,17 +229,19 @@ impl ResolverCache {
     }
 
     #[must_use]
-    pub(crate) const fn has_active_tier2_evaluations(&self) -> bool {
-        self.tier2_tracking.active_evaluations > 0
+    pub fn has_active_tier2_evaluations(&self) -> bool {
+        !self.tier2_tracking.evaluating_keys.is_empty()
     }
 
     #[must_use]
-    pub(crate) const fn needs_timing_samples(&self) -> bool {
-        self.enable_tier2 && self.tier2_tracking.timing_eligible_count > 0
+    pub fn needs_timing_samples(&self) -> bool {
+        self.enable_tier2 && !self.tier2_tracking.timing_eligible_keys.is_empty()
     }
 
-    pub(crate) const fn advance_frame(&mut self) {
-        self.tier2_tracking.frame_index = self.tier2_tracking.frame_index.saturating_add(1);
+    pub(crate) const fn set_frame_index(&mut self, frame_index: u64) {
+        if frame_index > self.tier2_tracking.frame_index {
+            self.tier2_tracking.frame_index = frame_index;
+        }
     }
 
     pub(crate) fn retire_pipeline_handle(

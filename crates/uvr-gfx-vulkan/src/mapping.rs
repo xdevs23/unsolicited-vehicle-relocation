@@ -402,5 +402,6 @@ pub fn map_device_limits(
         max_per_stage_descriptor_update_after_bind_samplers: vk12
             .max_per_stage_descriptor_update_after_bind_samplers,
         max_viewports: limits.max_viewports,
+        timestamp_period_ns_bits: limits.timestamp_period.to_bits(),
     })
 }

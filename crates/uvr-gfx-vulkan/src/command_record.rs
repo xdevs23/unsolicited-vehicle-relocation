@@ -383,6 +383,16 @@ fn record_single_op(
     }
 }
 
+pub(crate) fn finish_or_reset_timestamps<T>(
+    timestamps: &mut SlotTimestamps,
+    res: Result<T, VulkanError>,
+) -> Result<T, VulkanError> {
+    if res.is_err() {
+        timestamps.reset_recorded();
+    }
+    res
+}
+
 pub fn record_command_ops(
     args: &mut RecordCommandArgs<'_>,
 ) -> Result<RecordedBatchOutcome, VulkanError> {
@@ -451,17 +461,13 @@ pub fn record_command_ops(
     if record_res.is_ok() {
         ts_recorder.finish(rec.device, rec.cmd_buf);
     }
-    if let Err(err) = record_res {
-        args.timestamps.reset_recorded();
-        return Err(err);
-    }
+    finish_or_reset_timestamps(args.timestamps, record_res)?;
     rec.close_render_pass();
 
-    // SAFETY: `args.cmd_buf` is recording and any active render pass was closed above.
-    if let Err(err) = unsafe { args.device.end_command_buffer(args.cmd_buf) } {
-        args.timestamps.reset_recorded();
-        return Err(VulkanError::driver(GfxOperation::RecordCommands, err));
-    }
+    // SAFETY: Unavoidable Vulkan FFI (`vkEndCommandBuffer`) via `ash::Device` with no safe wrapper. `args.cmd_buf` is recording and any active render pass was closed above.
+    let end_res = unsafe { args.device.end_command_buffer(args.cmd_buf) }
+        .map_err(|err| VulkanError::driver(GfxOperation::RecordCommands, err));
+    finish_or_reset_timestamps(args.timestamps, end_res)?;
 
     Ok(RecordedBatchOutcome {
         all_waits: rec.all_waits,

@@ -51,7 +51,6 @@ impl Tier1PipelineResolver {
         if let Some(result) =
             self.lookup_published_or_observe(PipelineCacheKind::Graphics, pipe_key, &build_observed)
         {
-            self.sync_timestamp_collection();
             return result.map(GraphicsResolveOutcome::Ready);
         }
         if self.cache.is_async_graphics_pending(pipe_key) {
@@ -60,7 +59,6 @@ impl Tier1PipelineResolver {
         if let Some(result) =
             self.lookup_actor_or_observe(PipelineCacheKind::Graphics, pipe_key, &build_observed)?
         {
-            self.sync_timestamp_collection();
             return result.map(GraphicsResolveOutcome::Ready);
         }
         if self.gpl_active

@@ -304,6 +304,7 @@ fn schedule_returns_actor_stopped_after_worker_exit_or_panic() {
     let (dev_stop, _) = MockDevice::with_identity(gpl_features(), id);
     let saved_stop = Latest::new(0);
     let cache_stop = match CacheStore::spawn(
+        Arc::clone(&dev_stop) as Arc<dyn uvr_gfx_core::GraphicsDevice>,
         ResolverCache::new(
             dev_stop.capabilities(),
             true,
@@ -337,6 +338,7 @@ fn schedule_returns_actor_stopped_after_worker_exit_or_panic() {
     set_export_behavior(&counters_panic, MockExportBehavior::Panic);
     let saved_panic = Latest::new(0);
     let cache_panic = match CacheStore::spawn(
+        Arc::clone(&dev_panic) as Arc<dyn uvr_gfx_core::GraphicsDevice>,
         ResolverCache::new(
             dev_panic.capabilities(),
             true,

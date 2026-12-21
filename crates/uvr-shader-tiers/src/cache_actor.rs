@@ -9,8 +9,9 @@ use uvr_actor::{
     PublishedMapReader, ReplySender, SpawnError, spawn,
 };
 use uvr_gfx_core::{
-    ContentDigest, GfxError, PipelineCacheStats, PipelineHandle, PipelineLayoutHandle,
-    PipelineLibraryHandle, PipelineTimestampSample, ResolvedPipeline, SubmissionTicket,
+    ContentDigest, GfxError, GraphicsDevice, PipelineCacheStats, PipelineHandle,
+    PipelineLayoutHandle, PipelineLibraryHandle, PipelineTimestampSample, ResolvedPipeline,
+    SubmissionTicket,
 };
 
 use crate::cache::{
@@ -51,6 +52,7 @@ pub struct CacheStore {
 
 impl CacheStore {
     pub fn spawn(
+        device: Arc<dyn GraphicsDevice>,
         cache: ResolverCache,
         disk_cache_saved_bytes: LatestReader<u64>,
     ) -> Result<Self, SpawnError> {
@@ -65,6 +67,8 @@ impl CacheStore {
         let has_active_evaluations = Arc::new(AtomicBool::new(false));
         let needs_timing_samples = Arc::new(AtomicBool::new(false));
         let actor = CacheActor {
+            device,
+            timestamps_enabled: false,
             cache,
             stats: stats_cell,
             winners: winners_cell,
@@ -424,12 +428,14 @@ impl CacheStore {
 
     pub fn finish_frame_boundary(
         &self,
+        frame_index: u64,
         completed_tickets: HashSet<SubmissionTicket>,
         drain: WorkerDrain,
         device_timings: Vec<PipelineTimestampSample>,
         latest_gpu_ticket: Option<SubmissionTicket>,
     ) -> Result<FrameBoundaryOutcome, AskError> {
         self.ask_pipeline(|reply| PipelineCacheMsg::FinishFrameBoundary {
+            frame_index,
             completed_tickets,
             drain,
             device_timings,

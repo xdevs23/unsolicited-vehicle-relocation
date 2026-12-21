@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use uvr_actor::Latest;
 use uvr_gfx_core::{
@@ -57,7 +57,7 @@ pub struct Tier1PipelineResolver {
     pub(crate) gpl_active: bool,
     pub(crate) enable_tier2: bool,
     pub(crate) timestamp_mode: TimestampQueryMode,
-    timestamps_active: AtomicBool,
+    frame_index: AtomicU64,
     pub(crate) async_graphics_compile: bool,
     headroom: HeadroomMonitor,
     pub(crate) worker: CompileWorkerPool,
@@ -106,6 +106,7 @@ impl Tier1PipelineResolver {
         let disk_cache_saved_bytes = Latest::new(0);
         let cache = Arc::new(
             CacheStore::spawn(
+                Arc::clone(&device),
                 ResolverCache::new(caps, gpl_active, config.enable_tier2, startup),
                 disk_cache_saved_bytes.reader(),
             )
@@ -138,7 +139,7 @@ impl Tier1PipelineResolver {
             gpl_active,
             enable_tier2: config.enable_tier2,
             timestamp_mode,
-            timestamps_active: AtomicBool::new(false),
+            frame_index: AtomicU64::new(0),
             async_graphics_compile: config.async_graphics_compile,
             headroom: HeadroomMonitor::new(),
             worker,
@@ -167,17 +168,10 @@ impl Tier1PipelineResolver {
         ))
     }
 
-    pub(crate) fn sync_timestamp_collection(&self) {
-        let desired = self.enable_tier2
-            && self.timestamp_mode == TimestampQueryMode::Supported
-            && self.cache.needs_timing_samples();
-        let prev = self.timestamps_active.swap(desired, Ordering::AcqRel);
-        if prev != desired
-            && let Err(err) = self.device.set_pipeline_timestamps_enabled(desired)
-        {
-            self.timestamps_active.store(prev, Ordering::Release);
-            eprintln!("uvr-shader-tiers: failed toggling pipeline timestamps ({desired}): {err}");
-        }
+    pub(crate) fn next_frame_index(&self) -> u64 {
+        self.frame_index
+            .fetch_add(1, Ordering::Relaxed)
+            .saturating_add(1)
     }
 
     pub(crate) fn tier2_build_env(&self) -> Tier2BuildEnv {
@@ -303,7 +297,7 @@ impl PipelineResolver for Tier1PipelineResolver {
         &self,
         sample: FramePaceSample,
     ) -> Result<FrameOptimizationReport, GfxError> {
-        self.sync_timestamp_collection();
+        let frame_index = self.next_frame_index();
         let has_worker = self.worker.has_work_or_drain();
         let has_retiring = self.cache.has_retiring_pipelines();
         let has_evals = self.cache.has_active_evaluations();
@@ -319,14 +313,15 @@ impl PipelineResolver for Tier1PipelineResolver {
                 return Ok(FrameOptimizationReport::default());
             }
             let regime = self.evaluate_headroom_regime(sample)?;
-            return self.apply_frame_boundary_with_timings(
+            return self.apply_frame_boundary_with_timings_at(
+                frame_index,
                 sample.latest_gpu_ticket,
                 regime,
                 device_timings,
             );
         }
         let regime = self.evaluate_headroom_regime(sample)?;
-        self.apply_frame_boundary(sample.latest_gpu_ticket, regime)
+        self.apply_frame_boundary_at(frame_index, sample.latest_gpu_ticket, regime)
     }
 
     fn flush_and_persist_cache(&self) -> Result<u64, GfxError> {
@@ -421,11 +416,6 @@ impl PipelineResolver for Tier1PipelineResolver {
 
 impl Drop for Tier1PipelineResolver {
     fn drop(&mut self) {
-        if self.timestamps_active.swap(false, Ordering::AcqRel)
-            && let Err(err) = self.device.set_pipeline_timestamps_enabled(false)
-        {
-            eprintln!("uvr-shader-tiers: failed disabling pipeline timestamps on teardown: {err}");
-        }
         let unapplied = self.worker.shutdown_and_join();
         if let Some(snapshot_worker) = self.snapshot_worker.as_ref() {
             snapshot_worker.shutdown_and_join();

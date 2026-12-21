@@ -6,7 +6,9 @@ use uvr_gfx_core::{GfxError, QueueRole, SubmissionTicket, TimelinePoint};
 
 use super::DoubleBufferSlot::{Idle, InFlight, Unallocated};
 use super::SlotIndex::{Back, Front};
-use super::{SlotAcquisition, select_double_buffer_slot};
+use super::{
+    SlotAcquisition, SlotTimestampAction, select_double_buffer_slot, slot_timestamp_action,
+};
 
 fn ticket(raw: u64) -> SubmissionTicket {
     let Some(nz) = NonZeroU64::new(raw) else {
@@ -84,5 +86,33 @@ fn reuses_idle_slot_before_allocating_and_propagates_completion_errors() {
     assert_eq!(
         select_double_buffer_slot([InFlight(ticket(1)), InFlight(ticket(2))], failed),
         Err(GfxError::CompletionActorStopped)
+    );
+}
+
+#[test]
+fn slot_timestamp_action_resets_stale_spans_after_disable_or_without_ticket() {
+    assert_eq!(
+        slot_timestamp_action(false, true, true),
+        SlotTimestampAction::None
+    );
+    assert_eq!(
+        slot_timestamp_action(false, false, false),
+        SlotTimestampAction::None
+    );
+    assert_eq!(
+        slot_timestamp_action(true, true, true),
+        SlotTimestampAction::Harvest
+    );
+    assert_eq!(
+        slot_timestamp_action(true, false, true),
+        SlotTimestampAction::Reset
+    );
+    assert_eq!(
+        slot_timestamp_action(true, true, false),
+        SlotTimestampAction::Reset
+    );
+    assert_eq!(
+        slot_timestamp_action(true, false, false),
+        SlotTimestampAction::Reset
     );
 }
