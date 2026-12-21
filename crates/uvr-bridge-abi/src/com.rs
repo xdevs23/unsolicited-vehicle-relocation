@@ -56,6 +56,7 @@ pub enum ComInterfaceId {
     AudioClient = 49,
     AudioRenderClient = 50,
     PropertyStore = 51,
+    XAudio2SubmixVoice = 52,
 }
 
 impl ComInterfaceId {
@@ -113,6 +114,7 @@ impl ComInterfaceId {
             49 => Some(Self::AudioClient),
             50 => Some(Self::AudioRenderClient),
             51 => Some(Self::PropertyStore),
+            52 => Some(Self::XAudio2SubmixVoice),
             _ => None,
         }
     }

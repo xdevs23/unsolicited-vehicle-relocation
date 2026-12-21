@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: MIT
-#![forbid(unsafe_code)]
 
 use std::f32::consts::TAU;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
-use uvr_bridge_abi::ComInterfaceId;
+use uvr_bridge_abi::{ComInterfaceId, ComProxyHeader};
 use uvr_runtime_core::{ApiModule, AudioBackend, ComDispatcher, SymbolKey};
 
 use crate::error::HRESULT_S_OK;
@@ -12,11 +12,14 @@ use crate::sink::SilentAudioSink;
 use crate::tests::ptr_u64;
 use crate::xaudio2::XAudio2Module;
 use crate::xaudio2_abi::{
-    WAVE_FORMAT_IEEE_FLOAT, WaveFormatEx, XAUDIO2_FILTER_PARAMETERS_WIRE_SIZE, XAudio2Buffer,
-    XAudio2FilterParameters,
+    WAVE_FORMAT_IEEE_FLOAT, WaveFormatEx, XAUDIO2_FILTER_PARAMETERS_WIRE_SIZE,
+    XAUDIO2_SEND_DESCRIPTOR_WIRE_SIZE, XAUDIO2_SEND_USEFILTER, XAUDIO2_VOICE_SENDS_WIRE_SIZE,
+    XAUDIO2_VOICE_USEFILTER, XAudio2Buffer, XAudio2FilterParameters, XAudio2SendDescriptor,
+    XAudio2VoiceSends,
 };
 use crate::xaudio2_filter::VoiceFilterState;
 use crate::xaudio2_mixer::render_voice_frames;
+use crate::xaudio2_routing::pump_engine_routed_voices;
 
 const SAMPLE_RATE_HZ: f32 = 48_000.0;
 const FRAME_COUNT: usize = 1920;
@@ -46,7 +49,7 @@ fn rms(samples: &[f32]) -> f32 {
     (sum_sq / count).sqrt()
 }
 
-fn setup_voice(xaudio2: &XAudio2Module) -> (u64, u64) {
+fn setup_voice_with_master(xaudio2: &XAudio2Module) -> (u64, u64, u64) {
     let mut out_engine: u64 = 0;
     let create = xaudio2.invoke(
         &SymbolKey::Ordinal(1),
@@ -55,6 +58,17 @@ fn setup_voice(xaudio2: &XAudio2Module) -> (u64, u64) {
     assert_eq!(create.return_value, HRESULT_S_OK);
     let Some(engine_obj) = create.created_object else {
         panic!("expected engine object");
+    };
+    let mut out_master: u64 = 0;
+    let master_res = xaudio2.invoke_com(
+        ComInterfaceId::XAudio2.as_u32(),
+        engine_obj.handle,
+        7,
+        &[ptr_u64(&raw mut out_master), 2, 48_000, 0, 0, 0, 0],
+    );
+    assert_eq!(master_res.return_value, HRESULT_S_OK);
+    let Some(master_obj) = master_res.created_object else {
+        panic!("expected mastering voice");
     };
     let wfx = WaveFormatEx {
         format_tag: WAVE_FORMAT_IEEE_FLOAT,
@@ -74,7 +88,7 @@ fn setup_voice(xaudio2: &XAudio2Module) -> (u64, u64) {
         &[
             ptr_u64(&raw mut out_src),
             ptr_u64(wfx_bytes.as_ptr()),
-            0,
+            u64::from(XAUDIO2_VOICE_USEFILTER),
             u64::from(2.0f32.to_bits()),
             0,
             0,
@@ -85,7 +99,43 @@ fn setup_voice(xaudio2: &XAudio2Module) -> (u64, u64) {
     let Some(src_obj) = src_res.created_object else {
         panic!("expected source voice");
     };
-    (engine_obj.handle, src_obj.handle)
+    (engine_obj.handle, master_obj.handle, src_obj.handle)
+}
+
+fn attach_filtered_master_send(xaudio2: &XAudio2Module, src: u64, master: u64) -> ComProxyHeader {
+    let proxy = ComProxyHeader {
+        vtbl: 0,
+        refs: 1,
+        iface_id: ComInterfaceId::XAudio2MasteringVoice.as_u32(),
+        handle: master,
+    };
+    let desc = XAudio2SendDescriptor {
+        flags: XAUDIO2_SEND_USEFILTER,
+        output_voice: ptr_u64(&raw const proxy),
+    };
+    let mut desc_bytes = [0u8; XAUDIO2_SEND_DESCRIPTOR_WIRE_SIZE];
+    desc_bytes[0..4].copy_from_slice(&desc.flags.to_le_bytes());
+    desc_bytes[4..12].copy_from_slice(&desc.output_voice.to_le_bytes());
+    let sends = XAudio2VoiceSends {
+        send_count: 1,
+        sends_ptr: ptr_u64(desc_bytes.as_ptr()),
+    };
+    let mut hdr = [0u8; XAUDIO2_VOICE_SENDS_WIRE_SIZE];
+    hdr[0..4].copy_from_slice(&sends.send_count.to_le_bytes());
+    hdr[4..12].copy_from_slice(&sends.sends_ptr.to_le_bytes());
+    assert_eq!(
+        xaudio2
+            .invoke_com(
+                ComInterfaceId::XAudio2SourceVoice.as_u32(),
+                src,
+                1,
+                &[ptr_u64(hdr.as_ptr())],
+            )
+            .return_value,
+        HRESULT_S_OK
+    );
+    assert_eq!(desc_bytes.len(), XAUDIO2_SEND_DESCRIPTOR_WIRE_SIZE);
+    proxy
 }
 
 fn render_filtered_mono(
@@ -95,19 +145,35 @@ fn render_filtered_mono(
 ) -> Vec<f32> {
     let fallback: Arc<dyn AudioBackend> = Arc::new(SilentAudioSink::new());
     let xaudio2 = XAudio2Module::new(fallback);
-    let (eng, src) = setup_voice(&xaudio2);
+    let (eng, master, src) = setup_voice_with_master(&xaudio2);
     let src_id = ComInterfaceId::XAudio2SourceVoice.as_u32();
 
     let params_bytes = filter.to_le_bytes();
-    let (slot, args): (u16, Vec<u64>) = if is_output_filter {
-        (10, vec![0, ptr_u64(params_bytes.as_ptr()), 0])
+    if is_output_filter {
+        let master_proxy = attach_filtered_master_send(&xaudio2, src, master);
+        assert_eq!(
+            xaudio2
+                .invoke_com(
+                    src_id,
+                    src,
+                    10,
+                    &[
+                        ptr_u64(&raw const master_proxy),
+                        ptr_u64(params_bytes.as_ptr()),
+                        0
+                    ],
+                )
+                .return_value,
+            HRESULT_S_OK
+        );
     } else {
-        (8, vec![ptr_u64(params_bytes.as_ptr()), 0])
-    };
-    assert_eq!(
-        xaudio2.invoke_com(src_id, src, slot, &args).return_value,
-        HRESULT_S_OK
-    );
+        assert_eq!(
+            xaudio2
+                .invoke_com(src_id, src, 8, &[ptr_u64(params_bytes.as_ptr()), 0])
+                .return_value,
+            HRESULT_S_OK
+        );
+    }
 
     let pcm = sine_bytes(freq_hz, FRAME_COUNT);
     let xbuf = XAudio2Buffer {
@@ -124,7 +190,32 @@ fn render_filtered_mono(
     );
 
     let mut rendered = Vec::new();
-    {
+    if is_output_filter {
+        let mut chunks = Vec::new();
+        let base = Instant::now();
+        let nanos = u64::try_from(FRAME_COUNT)
+            .unwrap_or(0)
+            .saturating_mul(1_000_000_000)
+            .div_ceil(48_000);
+        {
+            let mut tables = match xaudio2.inner.lock_tables() {
+                Ok(guard) => guard,
+                Err(err) => panic!("lock failed: {err}"),
+            };
+            if let Some(voice) = tables.source_voices.get_mut(&src) {
+                voice.started = true;
+                voice.started_at = Some(base);
+            }
+            pump_engine_routed_voices(
+                &mut tables,
+                eng,
+                base + Duration::from_nanos(nanos),
+                &mut chunks,
+                None,
+            );
+        }
+        rendered = chunks.into_iter().flat_map(|(_, pcm)| pcm).collect();
+    } else {
         let mut tables = match xaudio2.inner.lock_tables() {
             Ok(guard) => guard,
             Err(err) => panic!("lock failed: {err}"),
@@ -135,6 +226,7 @@ fn render_filtered_mono(
         render_voice_frames(voice, FRAME_COUNT, 1.0, None, &mut rendered);
     }
     xaudio2.release_com(src_id, src);
+    xaudio2.release_com(ComInterfaceId::XAudio2MasteringVoice.as_u32(), master);
     xaudio2.release_com(ComInterfaceId::XAudio2.as_u32(), eng);
     rendered.into_iter().step_by(2).collect()
 }
@@ -143,8 +235,9 @@ fn render_filtered_mono(
 fn xaudio2_filter_identity_passthrough_and_com_roundtrip() {
     let fallback: Arc<dyn AudioBackend> = Arc::new(SilentAudioSink::new());
     let xaudio2 = XAudio2Module::new(fallback);
-    let (eng, src) = setup_voice(&xaudio2);
+    let (eng, master, src) = setup_voice_with_master(&xaudio2);
     let src_id = ComInterfaceId::XAudio2SourceVoice.as_u32();
+    let master_proxy = attach_filtered_master_send(&xaudio2, src, master);
 
     let custom = XAudio2FilterParameters {
         filter_type: 2,
@@ -169,19 +262,37 @@ fn xaudio2_filter_identity_passthrough_and_com_roundtrip() {
 
     assert_eq!(
         xaudio2
-            .invoke_com(src_id, src, 10, &[0, ptr_u64(custom_bytes.as_ptr()), 0])
+            .invoke_com(
+                src_id,
+                src,
+                10,
+                &[
+                    ptr_u64(&raw const master_proxy),
+                    ptr_u64(custom_bytes.as_ptr()),
+                    0
+                ],
+            )
             .return_value,
         HRESULT_S_OK
     );
     let mut got_out_raw = [0u8; XAUDIO2_FILTER_PARAMETERS_WIRE_SIZE];
     assert_eq!(
         xaudio2
-            .invoke_com(src_id, src, 11, &[0, ptr_u64(got_out_raw.as_mut_ptr())])
+            .invoke_com(
+                src_id,
+                src,
+                11,
+                &[
+                    ptr_u64(&raw const master_proxy),
+                    ptr_u64(got_out_raw.as_mut_ptr())
+                ],
+            )
             .return_value,
         HRESULT_S_OK
     );
     assert_eq!(XAudio2FilterParameters::from_le_bytes(got_out_raw), custom);
     xaudio2.release_com(src_id, src);
+    xaudio2.release_com(ComInterfaceId::XAudio2MasteringVoice.as_u32(), master);
     xaudio2.release_com(ComInterfaceId::XAudio2.as_u32(), eng);
 
     let out = render_filtered_mono(1000.0, XAudio2FilterParameters::default(), false);

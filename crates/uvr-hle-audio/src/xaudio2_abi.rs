@@ -14,8 +14,26 @@ pub(crate) const WAVE_FORMAT_CONSOLE_IMA_ADPCM: u16 = 0x0069;
 pub(crate) const WAVE_FORMAT_XMA2: u16 = 0x0166;
 pub(crate) const WAVE_FORMAT_EXTENSIBLE: u16 = 0xFFFE;
 
+pub(crate) const XAUDIO2_VOICE_NOPITCH: u32 = 0x0002;
+pub(crate) const XAUDIO2_VOICE_USEFILTER: u32 = 0x0008;
+pub(crate) const XAUDIO2_VOICE_MUSIC: u32 = 0x0010;
+pub(crate) const XAUDIO2_VOICE_NOSAMPLESPLAYED: u32 = 0x0100;
+pub(crate) const XAUDIO2_SOURCE_VOICE_VALID_FLAGS: u32 = XAUDIO2_VOICE_NOPITCH
+    | XAUDIO2_VOICE_USEFILTER
+    | XAUDIO2_VOICE_MUSIC
+    | XAUDIO2_VOICE_NOSAMPLESPLAYED;
+pub(crate) const XAUDIO2_SUBMIX_VOICE_VALID_FLAGS: u32 = XAUDIO2_VOICE_USEFILTER;
+
 pub(crate) const XAUDIO2_END_OF_STREAM: u32 = 0x0040;
+pub(crate) const XAUDIO2_SEND_USEFILTER: u32 = 0x0080;
 pub(crate) const XAUDIO2_LOOP_INFINITE: u32 = 255;
+
+pub(crate) const XAUDIO2_DEFAULT_FREQ_RATIO: f32 = 2.0;
+pub(crate) const XAUDIO2_MIN_FREQ_RATIO: f32 = 1.0 / 1024.0;
+pub(crate) const XAUDIO2_MAX_FREQ_RATIO: f32 = 1024.0;
+pub(crate) const XAUDIO2_MAX_AUDIO_CHANNELS: u32 = 64;
+pub(crate) const XAUDIO2_MIN_SAMPLE_RATE: u32 = 1_000;
+pub(crate) const XAUDIO2_MAX_SAMPLE_RATE: u32 = 200_000;
 
 pub(crate) const WAVEFORMATEX_WIRE_SIZE: usize = 18;
 pub(crate) const XAUDIO2_BUFFER_WIRE_SIZE: usize = 44;
@@ -23,6 +41,8 @@ pub(crate) const XAUDIO2_VOICE_STATE_WIRE_SIZE: usize = 20;
 pub(crate) const XAUDIO2_FILTER_PARAMETERS_WIRE_SIZE: usize = 12;
 pub(crate) const XAUDIO2_VOICE_DETAILS_WIRE_SIZE: usize = 16;
 pub(crate) const XAUDIO2_PERFORMANCE_DATA_WIRE_SIZE: usize = 64;
+pub(crate) const XAUDIO2_SEND_DESCRIPTOR_WIRE_SIZE: usize = 12;
+pub(crate) const XAUDIO2_VOICE_SENDS_WIRE_SIZE: usize = 12;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(C)]
@@ -244,5 +264,37 @@ impl XAudio2PerformanceData {
         out[56..60].copy_from_slice(&self.active_xma_source_voices.to_le_bytes());
         out[60..64].copy_from_slice(&self.active_xma_streams.to_le_bytes());
         out
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct XAudio2SendDescriptor {
+    pub(crate) flags: u32,
+    pub(crate) output_voice: u64,
+}
+
+impl XAudio2SendDescriptor {
+    #[must_use]
+    pub(crate) const fn from_le_bytes(b: [u8; XAUDIO2_SEND_DESCRIPTOR_WIRE_SIZE]) -> Self {
+        Self {
+            flags: u32::from_le_bytes([b[0], b[1], b[2], b[3]]),
+            output_voice: u64::from_le_bytes([b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11]]),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct XAudio2VoiceSends {
+    pub(crate) send_count: u32,
+    pub(crate) sends_ptr: u64,
+}
+
+impl XAudio2VoiceSends {
+    #[must_use]
+    pub(crate) const fn from_le_bytes(b: [u8; XAUDIO2_VOICE_SENDS_WIRE_SIZE]) -> Self {
+        Self {
+            send_count: u32::from_le_bytes([b[0], b[1], b[2], b[3]]),
+            sends_ptr: u64::from_le_bytes([b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11]]),
+        }
     }
 }

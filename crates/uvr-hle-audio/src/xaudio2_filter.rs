@@ -1,5 +1,4 @@
 // SPDX-License-Identifier: MIT
-#![forbid(unsafe_code)]
 
 use crate::xaudio2_abi::XAudio2FilterParameters;
 
@@ -154,6 +153,14 @@ impl VoiceFilterState {
     pub(crate) fn reset(&mut self) {
         self.active_topology = None;
         self.channels.clear();
+    }
+
+    pub(crate) fn has_energy(&self) -> bool {
+        self.active_topology.is_some()
+            && self
+                .channels
+                .iter()
+                .any(|c| c.lp.abs() > 1.0e-7 || c.bp.abs() > 1.0e-7)
     }
 
     pub(crate) fn process_frame(&mut self, resolved: Option<ResolvedFilter>, frame: &mut [f32]) {

@@ -430,6 +430,18 @@ fn gdk_com_interface_specs_match_expected_arities() {
 }
 
 #[test]
+fn xaudio2_submix_voice_spec_matches_abi() {
+    let Some(submix) = COM_INTERFACE_SPECS
+        .iter()
+        .find(|s| s.id == ComInterfaceId::XAudio2SubmixVoice)
+    else {
+        panic!("missing XAudio2SubmixVoice spec");
+    };
+    assert_eq!(submix.slot_count, 19);
+    assert_eq!(submix.lifetime, ComLifetimeModel::DestroySlot(18));
+}
+
+#[test]
 fn com_vtable_registry_validates_and_tracks_entries() {
     clear_com_vtables();
     assert_eq!(registered_com_vtbl(ComInterfaceId::DStorageFactory), None);

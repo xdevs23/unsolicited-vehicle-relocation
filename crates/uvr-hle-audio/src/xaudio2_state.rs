@@ -20,7 +20,9 @@ use crate::xaudio2_abi::{
     XAudio2FilterParameters,
 };
 use crate::xaudio2_filter::VoiceFilterState;
+use crate::xaudio2_graph::submix_has_filter_tail;
 use crate::xaudio2_mixer::{MixerThread, QueuedAudioBuffer, advance_voice_at};
+use crate::xaudio2_routing::pump_engine_routed_voices;
 
 const XAUDIO2_HANDLE_PREFIX: u64 = 0x5841_0000_0000_0000;
 
@@ -28,22 +30,42 @@ pub(crate) struct EngineState {
     pub(crate) running: bool,
 }
 
+#[derive(Debug, Clone)]
+pub(crate) struct VoiceSend {
+    pub(crate) dest_handle: u64,
+    pub(crate) use_filter: bool,
+    pub(crate) filter: Option<XAudio2FilterParameters>,
+    pub(crate) filter_state: VoiceFilterState,
+}
+
+impl VoiceSend {
+    pub(crate) fn new(dest_handle: u64, use_filter: bool) -> Self {
+        Self {
+            dest_handle,
+            use_filter,
+            filter: None,
+            filter_state: VoiceFilterState::default(),
+        }
+    }
+}
+
 pub(crate) struct VoiceCommonState {
     pub(crate) engine_handle: u64,
+    pub(crate) creation_flags: u32,
     pub(crate) channels: u32,
     pub(crate) sample_rate: u32,
     pub(crate) volume: f32,
     pub(crate) filter: XAudio2FilterParameters,
-    pub(crate) output_filter: XAudio2FilterParameters,
     pub(crate) filter_state: VoiceFilterState,
-    pub(crate) output_filter_state: VoiceFilterState,
     pub(crate) channel_volumes: Vec<f32>,
     pub(crate) output_matrices: HashMap<u64, (u32, u32, Vec<f32>)>,
+    pub(crate) sends: Option<Vec<VoiceSend>>,
 }
 
 impl VoiceCommonState {
     pub(crate) fn new(
         engine_handle: u64,
+        creation_flags: u32,
         channels: u32,
         sample_rate: u32,
     ) -> Result<Self, AudioError> {
@@ -55,21 +77,27 @@ impl VoiceCommonState {
         channel_volumes.resize(ch_count, 1.0);
         Ok(Self {
             engine_handle,
+            creation_flags,
             channels,
             sample_rate,
             volume: 1.0,
             filter: XAudio2FilterParameters::default(),
-            output_filter: XAudio2FilterParameters::default(),
             filter_state: VoiceFilterState::default(),
-            output_filter_state: VoiceFilterState::default(),
             channel_volumes,
             output_matrices: HashMap::new(),
+            sends: None,
         })
     }
 }
 
 pub(crate) struct MasteringVoiceState {
     pub(crate) common: VoiceCommonState,
+}
+
+pub(crate) struct SubmixVoiceState {
+    pub(crate) common: VoiceCommonState,
+    pub(crate) processing_stage: u32,
+    pub(crate) last_pumped_at: Option<Instant>,
 }
 
 pub(crate) enum SourceCodec {
@@ -113,6 +141,7 @@ pub(crate) struct SourceVoiceState {
     pub(crate) completed_samples: u64,
     pub(crate) queued_buffers: VecDeque<QueuedAudioBuffer>,
     pub(crate) frequency_ratio: f32,
+    pub(crate) max_frequency_ratio: f32,
     pub(crate) phase_q32: u64,
 }
 
@@ -126,6 +155,7 @@ impl SourceVoiceState {
 pub(crate) struct XAudio2Tables {
     pub(crate) engines: HashMap<u64, EngineState>,
     pub(crate) mastering_voices: HashMap<u64, MasteringVoiceState>,
+    pub(crate) submix_voices: HashMap<u64, SubmixVoiceState>,
     pub(crate) source_voices: HashMap<u64, SourceVoiceState>,
 }
 
@@ -149,6 +179,21 @@ impl XAudio2Tables {
                 (Some(handle), gain)
             })
     }
+
+    pub(crate) fn remove_dest_references(&mut self, dest_handle: u64) {
+        for voice in self.source_voices.values_mut() {
+            if let Some(sends) = &mut voice.common.sends {
+                sends.retain(|s| s.dest_handle != dest_handle);
+            }
+            drop(voice.common.output_matrices.remove(&dest_handle));
+        }
+        for submix in self.submix_voices.values_mut() {
+            if let Some(sends) = &mut submix.common.sends {
+                sends.retain(|s| s.dest_handle != dest_handle);
+            }
+            drop(submix.common.output_matrices.remove(&dest_handle));
+        }
+    }
 }
 
 pub(crate) struct XAudio2Inner {
@@ -166,6 +211,7 @@ impl XAudio2Inner {
             tables: Mutex::new(XAudio2Tables {
                 engines: HashMap::new(),
                 mastering_voices: HashMap::new(),
+                submix_voices: HashMap::new(),
                 source_voices: HashMap::new(),
             }),
             backend: RwLock::new(Arc::clone(&fallback)),
@@ -227,16 +273,29 @@ impl XAudio2Inner {
         let mut rendered = Vec::new();
         let mut has_active = false;
         if let Ok(mut tables) = self.tables.lock() {
+            let running_engines: Vec<u64> = tables
+                .engines
+                .iter()
+                .filter(|(_, e)| e.running)
+                .map(|(&id, _)| id)
+                .collect();
+            let mut routed_engines: Vec<u64> = Vec::new();
             let voice_ids: Vec<u64> = tables.source_voices.keys().copied().collect();
             for voice_id in voice_ids {
-                let Some(engine_handle) = tables
+                let Some((engine_handle, has_sends)) = tables
                     .source_voices
                     .get(&voice_id)
-                    .map(|v| v.common.engine_handle)
+                    .map(|v| (v.common.engine_handle, v.common.sends.is_some()))
                 else {
                     continue;
                 };
-                if !tables.is_engine_running(engine_handle) {
+                if !running_engines.contains(&engine_handle) {
+                    continue;
+                }
+                if has_sends {
+                    if !routed_engines.contains(&engine_handle) {
+                        routed_engines.push(engine_handle);
+                    }
                     continue;
                 }
                 let (master_handle, master_gain) = tables.mastering_for_engine(engine_handle);
@@ -248,12 +307,30 @@ impl XAudio2Inner {
                 }
                 let mut stereo = Vec::new();
                 advance_voice_at(voice, now, true, master_gain, master_handle, &mut stereo);
-                if !stereo.is_empty() {
+                if master_handle.is_some() && !stereo.is_empty() {
                     rendered.push((voice_id, stereo));
                 }
                 if voice.started && !voice.queued_buffers.is_empty() {
                     has_active = true;
                 }
+            }
+            for submix in tables.submix_voices.values() {
+                let eh = submix.common.engine_handle;
+                if running_engines.contains(&eh)
+                    && !routed_engines.contains(&eh)
+                    && submix_has_filter_tail(submix)
+                {
+                    routed_engines.push(eh);
+                }
+            }
+            for engine_handle in routed_engines {
+                pump_engine_routed_voices(
+                    &mut tables,
+                    engine_handle,
+                    now,
+                    &mut rendered,
+                    Some(&mut has_active),
+                );
             }
         }
         self.submit_rendered(&rendered);

@@ -2,33 +2,36 @@
 
 use std::time::Instant;
 
-use uvr_guest_mem::{
-    arg_u32_at, read_bytes, read_f32_slice, write_aligned, write_bytes, write_f32_slice,
-};
+use uvr_guest_mem::{arg_u32_at, read_f32_slice, write_aligned, write_bytes, write_f32_slice};
 use uvr_runtime_core::ComCallOutcome;
 
 use crate::error::{AudioError, HRESULT_E_INVALIDARG, HRESULT_S_OK, XAUDIO2_E_INVALID_CALL};
 use crate::xaudio2::{XAudio2Module, com_error, com_hresult, com_not_impl};
-use crate::xaudio2_abi::{
-    XAUDIO2_FILTER_PARAMETERS_WIRE_SIZE, XAudio2FilterParameters, XAudio2VoiceDetails,
-};
+use crate::xaudio2_abi::XAudio2VoiceDetails;
 use crate::xaudio2_mixer::pump_affected_voices;
 use crate::xaudio2_state::{VoiceCommonState, XAudio2Tables};
+use crate::xaudio2_submix::resolve_optional_dest;
 
 #[derive(Clone, Copy)]
 pub(crate) enum VoiceKind {
     Mastering,
+    Submix,
     Source,
 }
 
-fn common_ref(tables: &XAudio2Tables, kind: VoiceKind, handle: u64) -> Option<&VoiceCommonState> {
+pub(crate) fn common_ref(
+    tables: &XAudio2Tables,
+    kind: VoiceKind,
+    handle: u64,
+) -> Option<&VoiceCommonState> {
     match kind {
         VoiceKind::Mastering => tables.mastering_voices.get(&handle).map(|v| &v.common),
+        VoiceKind::Submix => tables.submix_voices.get(&handle).map(|v| &v.common),
         VoiceKind::Source => tables.source_voices.get(&handle).map(|v| &v.common),
     }
 }
 
-fn common_mut(
+pub(crate) fn common_mut(
     tables: &mut XAudio2Tables,
     kind: VoiceKind,
     handle: u64,
@@ -38,8 +41,41 @@ fn common_mut(
             .mastering_voices
             .get_mut(&handle)
             .map(|v| &mut v.common),
+        VoiceKind::Submix => tables.submix_voices.get_mut(&handle).map(|v| &mut v.common),
         VoiceKind::Source => tables.source_voices.get_mut(&handle).map(|v| &mut v.common),
     }
+}
+
+fn resolve_matrix_target(
+    tables: &XAudio2Tables,
+    common: &VoiceCommonState,
+    dest_key: u64,
+) -> Option<(u64, u32)> {
+    let resolved = if dest_key != 0 {
+        dest_key
+    } else if let Some(sends) = common.sends.as_deref() {
+        (sends.len() == 1).then(|| sends[0].dest_handle)?
+    } else {
+        tables.mastering_for_engine(common.engine_handle).0?
+    };
+    let in_send_list = match common.sends.as_deref() {
+        Some(sends) => sends.iter().any(|s| s.dest_handle == resolved),
+        None => tables.mastering_for_engine(common.engine_handle).0 == Some(resolved),
+    };
+    if !in_send_list {
+        return None;
+    }
+    let dst_channels = tables
+        .mastering_voices
+        .get(&resolved)
+        .map(|m| m.common.channels)
+        .or_else(|| {
+            tables
+                .submix_voices
+                .get(&resolved)
+                .map(|s| s.common.channels)
+        })?;
+    Some((resolved, dst_channels))
 }
 
 pub(crate) fn channel_mask_for_channels(channels: u32) -> u32 {
@@ -63,7 +99,8 @@ impl XAudio2Module {
     ) -> ComCallOutcome {
         match slot {
             0 => self.voice_details(kind, handle, args),
-            1..=4 => self.voice_noop_setter(kind, handle),
+            1 => self.voice_set_output_voices(kind, handle, args),
+            2..=4 => self.voice_noop_setter(kind, handle),
             5 => self.voice_get_effect_state(kind, handle, args),
             6 => self.voice_set_effect_parameters(kind, handle, args),
             7 => self.voice_get_effect_parameters(kind, handle),
@@ -96,7 +133,7 @@ impl XAudio2Module {
         let details = match self.inner.lock_tables() {
             Ok(tables) => match common_ref(&tables, kind, handle) {
                 Some(voice) => XAudio2VoiceDetails {
-                    creation_flags: 0,
+                    creation_flags: voice.creation_flags,
                     active_flags: 0,
                     input_channels: voice.channels,
                     input_sample_rate: voice.sample_rate,
@@ -151,77 +188,6 @@ impl XAudio2Module {
             }
             Ok(_) => com_error(&AudioError::InvalidHandle),
             Err(err) => com_error(&err),
-        }
-    }
-
-    fn voice_set_filter(
-        &self,
-        kind: VoiceKind,
-        handle: u64,
-        is_output: bool,
-        args: &[u64],
-    ) -> ComCallOutcome {
-        if matches!(kind, VoiceKind::Mastering) {
-            return com_hresult(XAUDIO2_E_INVALID_CALL);
-        }
-        let ptr_idx = usize::from(is_output);
-        let Some(&params_ptr) = args.get(ptr_idx) else {
-            return com_hresult(HRESULT_E_INVALIDARG);
-        };
-        // SAFETY: `read_bytes::<12>` verifies non-null and bounds for packed `XAUDIO2_FILTER_PARAMETERS`.
-        let raw = match unsafe { read_bytes::<XAUDIO2_FILTER_PARAMETERS_WIRE_SIZE>(params_ptr) } {
-            Ok(bytes) => bytes,
-            Err(err) => return com_error(&AudioError::from(err)),
-        };
-        let params = XAudio2FilterParameters::from_le_bytes(raw);
-        if !crate::xaudio2_filter::validate_filter_parameters(params) {
-            return com_hresult(HRESULT_E_INVALIDARG);
-        }
-        let now = Instant::now();
-        let mut rendered = Vec::new();
-        {
-            let mut tables = match self.inner.lock_tables() {
-                Ok(guard) => guard,
-                Err(err) => return com_error(&err),
-            };
-            pump_affected_voices(&mut tables, kind, handle, now, &mut rendered);
-            let Some(voice) = common_mut(&mut tables, kind, handle) else {
-                return com_error(&AudioError::InvalidHandle);
-            };
-            if is_output {
-                voice.output_filter = params;
-            } else {
-                voice.filter = params;
-            }
-        }
-        self.inner.submit_rendered(&rendered);
-        com_hresult(HRESULT_S_OK)
-    }
-
-    fn voice_get_filter(
-        &self,
-        kind: VoiceKind,
-        handle: u64,
-        is_output: bool,
-        args: &[u64],
-    ) -> ComCallOutcome {
-        let ptr_idx = usize::from(is_output);
-        let Some(&params_ptr) = args.get(ptr_idx) else {
-            return com_hresult(HRESULT_E_INVALIDARG);
-        };
-        let params = match self.inner.lock_tables() {
-            Ok(tables) => match common_ref(&tables, kind, handle) {
-                Some(voice) if is_output => voice.output_filter,
-                Some(voice) => voice.filter,
-                None => return com_error(&AudioError::InvalidHandle),
-            },
-            Err(err) => return com_error(&err),
-        };
-        let bytes = params.to_le_bytes();
-        // SAFETY: `write_bytes::<12>` verifies non-null and bounds for packed `XAUDIO2_FILTER_PARAMETERS`.
-        match unsafe { write_bytes(params_ptr, &bytes) } {
-            Ok(()) => com_hresult(0),
-            Err(err) => com_error(&AudioError::from(err)),
         }
     }
 
@@ -348,13 +314,20 @@ impl XAudio2Module {
         handle: u64,
         args: &[u64],
     ) -> ComCallOutcome {
-        let (Some(&dest_voice), Some(src_ch), Some(dst_ch), Some(&matrix_ptr)) = (
+        if matches!(kind, VoiceKind::Mastering) {
+            return com_hresult(XAUDIO2_E_INVALID_CALL);
+        }
+        let (Some(&dest_ptr), Some(src_ch), Some(dst_ch), Some(&matrix_ptr)) = (
             args.first(),
             arg_u32_at(args, 1),
             arg_u32_at(args, 2),
             args.get(3),
         ) else {
             return com_hresult(HRESULT_E_INVALIDARG);
+        };
+        let dest_key = match resolve_optional_dest(dest_ptr) {
+            Ok(h) => h,
+            Err(err) => return com_error(&err),
         };
         if src_ch == 0 || dst_ch == 0 {
             return com_hresult(HRESULT_E_INVALIDARG);
@@ -377,14 +350,32 @@ impl XAudio2Module {
                 Ok(guard) => guard,
                 Err(err) => return com_error(&err),
             };
+            let resolved_dest = {
+                let Some(voice) = common_ref(&tables, kind, handle) else {
+                    return com_error(&AudioError::InvalidHandle);
+                };
+                if src_ch != voice.channels {
+                    return com_hresult(HRESULT_E_INVALIDARG);
+                }
+                let Some((dest_handle, dest_channels)) =
+                    resolve_matrix_target(&tables, voice, dest_key)
+                else {
+                    return com_hresult(XAUDIO2_E_INVALID_CALL);
+                };
+                if dst_ch != dest_channels {
+                    return com_hresult(HRESULT_E_INVALIDARG);
+                }
+                dest_handle
+            };
             pump_affected_voices(&mut tables, kind, handle, now, &mut rendered);
             let Some(voice) = common_mut(&mut tables, kind, handle) else {
                 return com_error(&AudioError::InvalidHandle);
             };
-            let previous = voice
-                .output_matrices
-                .insert(dest_voice, (src_ch, dst_ch, matrix));
-            drop(previous);
+            drop(
+                voice
+                    .output_matrices
+                    .insert(resolved_dest, (src_ch, dst_ch, matrix)),
+            );
         }
         self.inner.submit_rendered(&rendered);
         com_hresult(HRESULT_S_OK)
@@ -396,13 +387,17 @@ impl XAudio2Module {
         handle: u64,
         args: &[u64],
     ) -> ComCallOutcome {
-        let (Some(&dest_voice), Some(src_ch), Some(dst_ch), Some(&matrix_ptr)) = (
+        let (Some(&dest_ptr), Some(src_ch), Some(dst_ch), Some(&matrix_ptr)) = (
             args.first(),
             arg_u32_at(args, 1),
             arg_u32_at(args, 2),
             args.get(3),
         ) else {
             return com_hresult(HRESULT_E_INVALIDARG);
+        };
+        let dest_key = match resolve_optional_dest(dest_ptr) {
+            Ok(h) => h,
+            Err(err) => return com_error(&err),
         };
         if src_ch == 0 || dst_ch == 0 {
             return com_hresult(HRESULT_E_INVALIDARG);
@@ -418,7 +413,12 @@ impl XAudio2Module {
                 let Some(voice) = common_ref(&tables, kind, handle) else {
                     return com_error(&AudioError::InvalidHandle);
                 };
-                if let Some((saved_src, saved_dst, saved)) = voice.output_matrices.get(&dest_voice)
+                let lookup_key = if dest_key != 0 {
+                    dest_key
+                } else {
+                    resolve_matrix_target(&tables, voice, 0).map_or(0, |(h, _)| h)
+                };
+                if let Some((saved_src, saved_dst, saved)) = voice.output_matrices.get(&lookup_key)
                     && *saved_src == src_ch
                     && *saved_dst == dst_ch
                 {
@@ -453,6 +453,7 @@ impl XAudio2Module {
     ) -> ComCallOutcome {
         match slot {
             0..=17 => self.invoke_voice_base(VoiceKind::Mastering, handle, slot, args),
+            18 => self.destroy_dest_voice(true, handle),
             19 => self.mastering_channel_mask(handle, args),
             _ => com_not_impl(),
         }

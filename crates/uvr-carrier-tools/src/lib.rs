@@ -77,9 +77,6 @@ mod tests {
         assert!(carrier_c.contains("g_com_vtbl_IGameInput[22]"));
         assert!(carrier_c.contains("g_com_vtbl_IGameInputReading[25]"));
         assert!(carrier_c.contains("g_com_vtbl_IGameInputDevice[19]"));
-        assert!(carrier_c.contains("g_com_vtbl_IXAudio2[13]"));
-        assert!(carrier_c.contains("g_com_vtbl_IXAudio2MasteringVoice[20]"));
-        assert!(carrier_c.contains("g_com_vtbl_IXAudio2SourceVoice[29]"));
         assert!(carrier_c.contains("g_com_vtbl_ID3DBlob[5]"));
         assert!(carrier_c.contains("g_com_vtbl_ID3D12Device[160]"));
         assert!(carrier_c.contains("g_com_vtbl_ID3D12Resource[32]"));
@@ -152,6 +149,13 @@ mod tests {
         assert!(!carrier_c.contains("g_dispatch(g_handle, UVR_OP_INIT"));
     }
 
+    fn assert_carrier_c_xaudio2_sections(carrier_c: &str) {
+        assert!(carrier_c.contains("g_com_vtbl_IXAudio2[13]"));
+        assert!(carrier_c.contains("g_com_vtbl_IXAudio2MasteringVoice[20]"));
+        assert!(carrier_c.contains("g_com_vtbl_IXAudio2SubmixVoice[19]"));
+        assert!(carrier_c.contains("g_com_vtbl_IXAudio2SourceVoice[29]"));
+    }
+
     fn assert_carrier_c_wasapi_sections(carrier_c: &str) {
         assert!(carrier_c.contains("g_com_vtbl_IWasapiClassFactory[5]"));
         assert!(carrier_c.contains("g_com_vtbl_IMMDeviceEnumerator[8]"));
@@ -207,6 +211,7 @@ mod tests {
             Err(err) => panic!("failed to read uvr_carrier.c: {err}"),
         };
         assert_carrier_c_com_sections(&carrier_c);
+        assert_carrier_c_xaudio2_sections(&carrier_c);
         assert_carrier_c_wasapi_sections(&carrier_c);
 
         let xmem_c = match fs::read_to_string(dir.root.join("xmem.c")) {

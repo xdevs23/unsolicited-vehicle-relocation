@@ -158,6 +158,8 @@ pub(crate) const XAUDIO2_METHODS: [ComMethodSpec; 13] = join_methods(
 pub(crate) const XAUDIO2_MASTERING_VOICE_METHODS: [ComMethodSpec; 20] =
     join_methods(XAUDIO2_VOICE_BASE_METHODS, [m(1)]);
 
+pub(crate) const XAUDIO2_SUBMIX_VOICE_METHODS: [ComMethodSpec; 19] = XAUDIO2_VOICE_BASE_METHODS;
+
 pub(crate) const XAUDIO2_SOURCE_VOICE_METHODS: [ComMethodSpec; 29] = join_methods(
     XAUDIO2_VOICE_BASE_METHODS,
     [

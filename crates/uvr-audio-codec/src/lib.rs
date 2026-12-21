@@ -16,7 +16,8 @@ mod xma2;
 pub use adpcm::{decode_ms_adpcm_to_f32, decode_ms_adpcm_with_coefficients_to_f32};
 pub use convert::{
     MAX_PITCH_RATIO, MIN_PITCH_RATIO, PitchResampler, convert_to_stereo_48k_f32,
-    downmix_frame_to_stereo, remix_to_stereo_f32, resample_interleaved_f32, sanitize_pitch_q32,
+    downmix_frame_to_stereo, ratio_to_q32_clamped, remix_to_stereo_f32, resample_interleaved_f32,
+    sanitize_pitch_q32,
 };
 pub use error::AudioCodecError;
 pub use ima_adpcm::{

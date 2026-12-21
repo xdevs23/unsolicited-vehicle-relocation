@@ -200,7 +200,7 @@ impl PitchRamp {
         if !ramp.is_finite() || ramp == 0.0 {
             return Self::Snap;
         }
-        let mag_u64 = f32_positive_to_q32(ramp.abs()).max(1);
+        let mag_u64 = positive_f32_to_q32(ramp.abs()).max(1);
         let mag = i64::try_from(mag_u64).unwrap_or(i64::MAX);
         Self::Linear(if ramp.is_sign_negative() { -mag } else { mag })
     }
@@ -367,38 +367,42 @@ impl PitchResampler {
 }
 
 #[must_use]
-pub fn sanitize_pitch_q32(pitch: f32) -> u64 {
-    if !pitch.is_finite() || pitch <= 0.0 {
+pub fn ratio_to_q32_clamped(ratio: f32, min_q32: u64, max_q32: u64) -> u64 {
+    if !ratio.is_finite() || ratio <= 0.0 {
         return Q32_ONE;
     }
-    f32_positive_to_q32(pitch).clamp(Q32_MIN_PITCH, Q32_MAX_PITCH)
+    positive_f32_to_q32(ratio).clamp(min_q32, max_q32)
 }
 
-fn f32_positive_to_q32(value: f32) -> u64 {
+#[must_use]
+pub fn sanitize_pitch_q32(pitch: f32) -> u64 {
+    ratio_to_q32_clamped(pitch, Q32_MIN_PITCH, Q32_MAX_PITCH)
+}
+
+fn positive_f32_to_q32(value: f32) -> u64 {
+    if !value.is_finite() || value <= 0.0 {
+        return 0;
+    }
     let bits = value.to_bits();
     let biased_exp = (bits >> 23) & 0xFF;
-    if biased_exp == 0 || biased_exp == 0xFF {
+    if biased_exp == 0 {
         return 0;
     }
     let exp = i32::try_from(biased_exp).unwrap_or(0) - 127;
     let significand = u128::from((bits & 0x007F_FFFF) | 0x0080_0000);
     let shift = exp + 9;
     let raw = if shift >= 0 {
-        let lshift = u32::try_from(shift).unwrap_or(128);
+        let lshift = u32::try_from(shift).unwrap_or(u32::MAX);
         if lshift >= 64 {
-            u128::from(u64::MAX)
-        } else {
-            significand
-                .checked_shl(lshift)
-                .unwrap_or(u128::from(u64::MAX))
+            return u64::MAX;
         }
+        significand << lshift
     } else {
-        let rshift = u32::try_from(-shift).unwrap_or(128);
+        let rshift = u32::try_from(-shift).unwrap_or(u32::MAX);
         if rshift >= 128 {
-            0
-        } else {
-            significand >> rshift
+            return 0;
         }
+        significand >> rshift
     };
     u64::try_from(raw).unwrap_or(u64::MAX)
 }

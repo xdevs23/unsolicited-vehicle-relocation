@@ -1,129 +1,25 @@
 // SPDX-License-Identifier: MIT
 
-use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use uvr_audio_codec::{downmix_frame_to_stereo, sanitize_pitch_q32};
+use uvr_audio_codec::{downmix_frame_to_stereo, ratio_to_q32_clamped};
 use uvr_runtime_core::OUTPUT_SAMPLE_RATE_HZ;
 
-use crate::xaudio2_abi::{XAUDIO2_END_OF_STREAM, XAUDIO2_LOOP_INFINITE, XAudio2Buffer};
+pub(crate) use crate::xaudio2_buffer::QueuedAudioBuffer;
+use crate::xaudio2_buffer::drop_finished_front;
+use crate::xaudio2_graph::MAX_QUANTUM_FRAMES;
+use crate::xaudio2_routing::pump_engine_routed_voices;
 use crate::xaudio2_state::{SourceVoiceState, XAudio2Inner, XAudio2Tables};
 use crate::xaudio2_voices::VoiceKind;
 
 const MIXER_QUANTUM: Duration = Duration::from_millis(10);
+const Q32_ONE: u64 = 1u64 << 32;
 const Q32_FRAC_MASK: u64 = 0xFFFF_FFFF;
-
-#[derive(Debug, Clone)]
-pub(crate) struct QueuedAudioBuffer {
-    samples: Vec<f32>,
-    channels: usize,
-    play_begin: usize,
-    play_end: usize,
-    loop_begin: usize,
-    loop_end: usize,
-    pub(crate) loops_remaining: u32,
-    cursor: usize,
-    pub(crate) context: u64,
-    pub(crate) end_of_stream: bool,
-}
-
-impl QueuedAudioBuffer {
-    pub(crate) fn from_decoded(xbuf: XAudio2Buffer, samples: Vec<f32>, channels: u16) -> Self {
-        let ch = usize::from(channels).max(1);
-        let total_frames = samples.len() / ch;
-        let play_begin = usize::try_from(xbuf.play_begin)
-            .unwrap_or(total_frames)
-            .min(total_frames);
-        let play_end = if xbuf.play_length > 0 {
-            play_begin
-                .saturating_add(usize::try_from(xbuf.play_length).unwrap_or(0))
-                .min(total_frames)
-        } else {
-            total_frames
-        };
-        let (loop_begin, loop_end, loops_remaining) =
-            if xbuf.loop_count > 0 && play_begin < play_end {
-                let lb = usize::try_from(xbuf.loop_begin)
-                    .unwrap_or(play_begin)
-                    .clamp(play_begin, play_end);
-                let le = if xbuf.loop_length > 0 {
-                    lb.saturating_add(usize::try_from(xbuf.loop_length).unwrap_or(0))
-                        .min(play_end)
-                } else {
-                    play_end
-                };
-                if lb < le {
-                    (lb, le, xbuf.loop_count)
-                } else {
-                    (play_begin, play_end, 0)
-                }
-            } else {
-                (play_begin, play_end, 0)
-            };
-        Self {
-            samples,
-            channels: ch,
-            play_begin,
-            play_end,
-            loop_begin,
-            loop_end,
-            loops_remaining,
-            cursor: play_begin,
-            context: xbuf.context,
-            end_of_stream: (xbuf.flags & XAUDIO2_END_OF_STREAM) != 0,
-        }
-    }
-
-    const fn is_finished(&self) -> bool {
-        self.cursor >= self.play_end
-    }
-
-    fn frame(&self, frame_idx: usize) -> Option<&[f32]> {
-        let start = frame_idx.checked_mul(self.channels)?;
-        let end = start.checked_add(self.channels)?;
-        self.samples.get(start..end)
-    }
-
-    fn current_frame(&self) -> Option<&[f32]> {
-        if self.is_finished() {
-            return None;
-        }
-        self.frame(self.cursor)
-    }
-
-    fn first_playable_frame(&self) -> Option<&[f32]> {
-        if self.play_begin >= self.play_end {
-            return None;
-        }
-        self.frame(self.play_begin)
-    }
-
-    fn peek_next_frame(&self) -> Option<&[f32]> {
-        let next = self.cursor.saturating_add(1);
-        if self.loops_remaining > 0 && next >= self.loop_end {
-            return self.frame(self.loop_begin);
-        }
-        if next < self.play_end {
-            return self.frame(next);
-        }
-        None
-    }
-
-    fn advance_one_frame(&mut self) -> bool {
-        self.cursor = self.cursor.saturating_add(1);
-        if self.loops_remaining > 0 && self.cursor >= self.loop_end {
-            if self.loops_remaining != XAUDIO2_LOOP_INFINITE {
-                self.loops_remaining -= 1;
-            }
-            self.cursor = self.loop_begin;
-            return false;
-        }
-        self.cursor >= self.play_end
-    }
-}
+const Q32_MIN_FREQ_RATIO: u64 = Q32_ONE / 1024;
+const Q32_MAX_FREQ_RATIO: u64 = Q32_ONE * 1024;
 
 fn mix_frame_to_stereo(
     frame: &[f32],
@@ -142,12 +38,12 @@ fn mix_frame_to_stereo(
         && matrix.len() == src_ch.saturating_mul(dst_ch)
     {
         let mut routed = [0.0f32; 8];
-        let mut routed_vec = if dst_ch > routed.len() {
-            vec![0.0f32; dst_ch]
-        } else {
-            Vec::new()
-        };
+        let mut routed_vec = Vec::new();
         let dst_slice: &mut [f32] = if dst_ch > routed.len() {
+            if routed_vec.try_reserve_exact(dst_ch).is_err() {
+                return (0.0, 0.0);
+            }
+            routed_vec.resize(dst_ch, 0.0);
             &mut routed_vec[..dst_ch]
         } else {
             &mut routed[..dst_ch]
@@ -173,17 +69,142 @@ fn mix_frame_to_stereo(
     (left * gain, right * gain)
 }
 
-fn compute_step_q32(sample_rate_hz: u32, frequency_ratio: f32) -> u64 {
-    let ratio_q32 = sanitize_pitch_q32(frequency_ratio);
+fn compute_step_q32_for_rate(sample_rate_hz: u32, frequency_ratio: f32, dst_rate_hz: u32) -> u64 {
+    let ratio_q32 = ratio_to_q32_clamped(frequency_ratio, Q32_MIN_FREQ_RATIO, Q32_MAX_FREQ_RATIO);
     let step = (u128::from(sample_rate_hz.max(1)) * u128::from(ratio_q32))
-        / u128::from(OUTPUT_SAMPLE_RATE_HZ);
+        / u128::from(dst_rate_hz.max(1));
     u64::try_from(step).unwrap_or(u64::MAX).max(1)
 }
 
-fn drop_finished_front(queue: &mut VecDeque<QueuedAudioBuffer>) {
-    while queue.front().is_some_and(QueuedAudioBuffer::is_finished) {
-        drop(queue.pop_front());
+pub(crate) fn compute_elapsed_frames(since: Instant, now: Instant) -> u64 {
+    let out_rate = u64::from(OUTPUT_SAMPLE_RATE_HZ);
+    let elapsed = now.saturating_duration_since(since);
+    let whole_frames = elapsed.as_secs().saturating_mul(out_rate);
+    let subsec_frames = u64::from(elapsed.subsec_nanos()).saturating_mul(out_rate) / 1_000_000_000;
+    whole_frames.saturating_add(subsec_frames)
+}
+
+pub(crate) fn advance_started_at(since: Instant, total_out_frames: u64, now: Instant) -> Instant {
+    let out_rate = u64::from(OUTPUT_SAMPLE_RATE_HZ);
+    let whole_secs = total_out_frames / out_rate;
+    let rem_nanos = (total_out_frames % out_rate).saturating_mul(1_000_000_000) / out_rate;
+    let step = Duration::from_secs(whole_secs).saturating_add(Duration::from_nanos(rem_nanos));
+    match since.checked_add(step) {
+        Some(advanced) => advanced.min(now),
+        None => now,
     }
+}
+
+struct InterpScratch<'a> {
+    stack: &'a mut [f32; 8],
+    heap: &'a mut Vec<f32>,
+}
+
+fn step_and_interpolate(
+    queued_buffers: &mut std::collections::VecDeque<QueuedAudioBuffer>,
+    phase_q32: &mut u64,
+    completed_samples: &mut u64,
+    filter_state: &mut crate::xaudio2_filter::VoiceFilterState,
+    step_q32: u64,
+    in_filter: Option<crate::xaudio2_filter::ResolvedFilter>,
+    scratch: &mut InterpScratch<'_>,
+) -> Option<usize> {
+    drop_finished_front(queued_buffers);
+    let front = queued_buffers.front()?;
+    let curr = front.current_frame()?;
+    let next = front
+        .peek_next_frame()
+        .or_else(|| {
+            queued_buffers
+                .get(1)
+                .and_then(QueuedAudioBuffer::first_playable_frame)
+        })
+        .filter(|n| n.len() == curr.len())
+        .unwrap_or(curr);
+
+    let frac_u16 = u16::try_from((*phase_q32 >> 16) & 0xFFFF).unwrap_or(0);
+    let frac = f32::from(frac_u16) / 65_536.0;
+    let ch = curr.len();
+    let frame_buf: &mut [f32] = if ch <= scratch.stack.len() {
+        &mut scratch.stack[..ch]
+    } else {
+        scratch.heap.clear();
+        scratch.heap.try_reserve_exact(ch).ok()?;
+        scratch.heap.resize(ch, 0.0);
+        &mut scratch.heap[..ch]
+    };
+    for c in 0..ch {
+        let s0 = curr[c];
+        let s1 = next[c];
+        frame_buf[c] = s0 + (s1 - s0) * frac;
+    }
+    filter_state.process_frame(in_filter, frame_buf);
+
+    *phase_q32 = phase_q32.saturating_add(step_q32);
+    let whole = usize::try_from(*phase_q32 >> 32).unwrap_or(0);
+    *phase_q32 &= Q32_FRAC_MASK;
+    for _ in 0..whole {
+        let Some(active) = queued_buffers.front_mut() else {
+            break;
+        };
+        *completed_samples = completed_samples.saturating_add(1);
+        if active.advance_one_frame() {
+            drop(queued_buffers.pop_front());
+        }
+    }
+    Some(ch)
+}
+
+pub(crate) fn render_source_frames_raw_at_rate(
+    voice: &mut SourceVoiceState,
+    output_frames: usize,
+    dst_rate_hz: u32,
+    out_frames: &mut Vec<f32>,
+) -> (usize, usize) {
+    let ch_hint = usize::try_from(voice.common.channels).unwrap_or(1).max(1);
+    if output_frames == 0 || voice.queued_buffers.is_empty() {
+        return (ch_hint, 0);
+    }
+    let step_q32 =
+        compute_step_q32_for_rate(voice.common.sample_rate, voice.frequency_ratio, dst_rate_hz);
+    let in_filter = crate::xaudio2_filter::ResolvedFilter::from_parameters(voice.common.filter);
+    if out_frames
+        .try_reserve_exact(output_frames.saturating_mul(ch_hint))
+        .is_err()
+    {
+        return (ch_hint, 0);
+    }
+    let mut interp_stack = [0.0f32; 8];
+    let mut interp_vec = Vec::new();
+    let mut scratch = InterpScratch {
+        stack: &mut interp_stack,
+        heap: &mut interp_vec,
+    };
+    let mut produced = 0usize;
+    let mut src_ch = ch_hint;
+    for _ in 0..output_frames {
+        let Some(ch) = step_and_interpolate(
+            &mut voice.queued_buffers,
+            &mut voice.phase_q32,
+            &mut voice.completed_samples,
+            &mut voice.common.filter_state,
+            step_q32,
+            in_filter,
+            &mut scratch,
+        ) else {
+            break;
+        };
+        src_ch = ch;
+        let frame_buf: &[f32] = if ch <= scratch.stack.len() {
+            &scratch.stack[..ch]
+        } else {
+            &scratch.heap[..ch]
+        };
+        out_frames.extend_from_slice(frame_buf);
+        produced += 1;
+    }
+    drop_finished_front(&mut voice.queued_buffers);
+    (src_ch, produced)
 }
 
 pub(crate) fn render_voice_frames(
@@ -196,10 +217,12 @@ pub(crate) fn render_voice_frames(
     if output_frames == 0 || voice.queued_buffers.is_empty() {
         return;
     }
-    let step_q32 = compute_step_q32(voice.common.sample_rate, voice.frequency_ratio);
+    let step_q32 = compute_step_q32_for_rate(
+        voice.common.sample_rate,
+        voice.frequency_ratio,
+        OUTPUT_SAMPLE_RATE_HZ,
+    );
     let in_filter = crate::xaudio2_filter::ResolvedFilter::from_parameters(voice.common.filter);
-    let out_filter =
-        crate::xaudio2_filter::ResolvedFilter::from_parameters(voice.common.output_filter);
     let voice_gain = if voice.common.volume.is_finite() {
         voice.common.volume
     } else {
@@ -220,75 +243,43 @@ pub(crate) fn render_voice_frames(
             Some((src, dst, m.as_slice()))
         });
 
-    out_stereo.reserve(output_frames.saturating_mul(2));
+    if out_stereo
+        .try_reserve_exact(output_frames.saturating_mul(2))
+        .is_err()
+    {
+        return;
+    }
     let mut interp_stack = [0.0f32; 8];
     let mut interp_vec = Vec::new();
-
+    let mut scratch = InterpScratch {
+        stack: &mut interp_stack,
+        heap: &mut interp_vec,
+    };
     for _ in 0..output_frames {
-        drop_finished_front(&mut voice.queued_buffers);
-        let Some(front) = voice.queued_buffers.front() else {
+        let Some(ch) = step_and_interpolate(
+            &mut voice.queued_buffers,
+            &mut voice.phase_q32,
+            &mut voice.completed_samples,
+            &mut voice.common.filter_state,
+            step_q32,
+            in_filter,
+            &mut scratch,
+        ) else {
             break;
         };
-        let Some(curr) = front.current_frame() else {
-            drop(voice.queued_buffers.pop_front());
-            continue;
-        };
-        let next = front
-            .peek_next_frame()
-            .or_else(|| {
-                voice
-                    .queued_buffers
-                    .get(1)
-                    .and_then(QueuedAudioBuffer::first_playable_frame)
-            })
-            .filter(|n| n.len() == curr.len())
-            .unwrap_or(curr);
-
-        let frac_u16 = u16::try_from((voice.phase_q32 >> 16) & 0xFFFF).unwrap_or(0);
-        let frac = f32::from(frac_u16) / 65_536.0;
-        let ch = curr.len();
-        let frame_buf: &mut [f32] = if ch <= interp_stack.len() {
-            &mut interp_stack[..ch]
+        let frame_buf: &[f32] = if ch <= scratch.stack.len() {
+            &scratch.stack[..ch]
         } else {
-            interp_vec.resize(ch, 0.0);
-            &mut interp_vec[..ch]
+            &scratch.heap[..ch]
         };
-        for c in 0..ch {
-            let s0 = curr[c];
-            let s1 = next[c];
-            frame_buf[c] = s0 + (s1 - s0) * frac;
-        }
-        voice
-            .common
-            .filter_state
-            .process_frame(in_filter, frame_buf);
         let (left, right) = mix_frame_to_stereo(
             frame_buf,
             &voice.common.channel_volumes,
             matrix_entry,
             total_gain,
         );
-        let mut stereo_frame = [left, right];
-        voice
-            .common
-            .output_filter_state
-            .process_frame(out_filter, &mut stereo_frame);
-        out_stereo.push(stereo_frame[0]);
-        out_stereo.push(stereo_frame[1]);
-
-        voice.phase_q32 = voice.phase_q32.saturating_add(step_q32);
-        let whole = usize::try_from(voice.phase_q32 >> 32).unwrap_or(0);
-        voice.phase_q32 &= Q32_FRAC_MASK;
-
-        for _ in 0..whole {
-            let Some(active) = voice.queued_buffers.front_mut() else {
-                break;
-            };
-            voice.completed_samples = voice.completed_samples.saturating_add(1);
-            if active.advance_one_frame() {
-                drop(voice.queued_buffers.pop_front());
-            }
-        }
+        out_stereo.push(left);
+        out_stereo.push(right);
     }
     drop_finished_front(&mut voice.queued_buffers);
 }
@@ -314,15 +305,13 @@ pub(crate) fn advance_voice_at(
         voice.started_at = Some(now);
         return;
     };
-    let out_rate = u64::from(OUTPUT_SAMPLE_RATE_HZ);
-    let elapsed = now.saturating_duration_since(since);
-    let whole_frames = elapsed.as_secs().saturating_mul(out_rate);
-    let subsec_frames = u64::from(elapsed.subsec_nanos()).saturating_mul(out_rate) / 1_000_000_000;
-    let total_out_frames = whole_frames.saturating_add(subsec_frames);
+    let total_out_frames = compute_elapsed_frames(since, now);
     if total_out_frames == 0 {
         return;
     }
-    let render_count = usize::try_from(total_out_frames).unwrap_or(usize::MAX);
+    let render_count = usize::try_from(total_out_frames)
+        .unwrap_or(MAX_QUANTUM_FRAMES)
+        .min(MAX_QUANTUM_FRAMES);
     render_voice_frames(
         voice,
         render_count,
@@ -330,17 +319,12 @@ pub(crate) fn advance_voice_at(
         mastering_handle,
         out_stereo,
     );
-    if voice.queued_buffers.is_empty() {
-        voice.started_at = Some(now);
+    voice.started_at = Some(if voice.queued_buffers.is_empty() {
+        now
     } else {
-        let whole_secs = total_out_frames / out_rate;
-        let rem_nanos = (total_out_frames % out_rate).saturating_mul(1_000_000_000) / out_rate;
-        let step = Duration::from_secs(whole_secs).saturating_add(Duration::from_nanos(rem_nanos));
-        voice.started_at = Some(match since.checked_add(step) {
-            Some(advanced) => advanced.min(now),
-            None => now,
-        });
-    }
+        let rendered_u64 = u64::try_from(render_count).unwrap_or(u64::MAX);
+        advance_started_at(since, rendered_u64, now)
+    });
 }
 
 pub(crate) fn pump_affected_voices(
@@ -352,13 +336,17 @@ pub(crate) fn pump_affected_voices(
 ) {
     match kind {
         VoiceKind::Source => {
-            let Some(engine_handle) = tables
+            let Some((engine_handle, has_sends)) = tables
                 .source_voices
                 .get(&handle)
-                .map(|v| v.common.engine_handle)
+                .map(|v| (v.common.engine_handle, v.common.sends.is_some()))
             else {
                 return;
             };
+            if has_sends {
+                pump_engine_routed_voices(tables, engine_handle, now, out, None);
+                return;
+            }
             let engine_running = tables.is_engine_running(engine_handle);
             let (master_handle, master_gain) = tables.mastering_for_engine(engine_handle);
             let Some(voice) = tables.source_voices.get_mut(&handle) else {
@@ -373,9 +361,19 @@ pub(crate) fn pump_affected_voices(
                 master_handle,
                 &mut stereo,
             );
-            if !stereo.is_empty() {
+            if master_handle.is_some() && !stereo.is_empty() {
                 out.push((handle, stereo));
             }
+        }
+        VoiceKind::Submix => {
+            let Some(engine_handle) = tables
+                .submix_voices
+                .get(&handle)
+                .map(|v| v.common.engine_handle)
+            else {
+                return;
+            };
+            pump_engine_routed_voices(tables, engine_handle, now, out, None);
         }
         VoiceKind::Mastering => {
             let Some(engine_handle) = tables
@@ -390,15 +388,16 @@ pub(crate) fn pump_affected_voices(
             }
             let (master_handle, master_gain) = tables.mastering_for_engine(engine_handle);
             for (&voice_id, voice) in &mut tables.source_voices {
-                if voice.common.engine_handle != engine_handle {
+                if voice.common.engine_handle != engine_handle || voice.common.sends.is_some() {
                     continue;
                 }
                 let mut stereo = Vec::new();
                 advance_voice_at(voice, now, true, master_gain, master_handle, &mut stereo);
-                if !stereo.is_empty() {
+                if master_handle.is_some() && !stereo.is_empty() {
                     out.push((voice_id, stereo));
                 }
             }
+            pump_engine_routed_voices(tables, engine_handle, now, out, None);
         }
     }
 }

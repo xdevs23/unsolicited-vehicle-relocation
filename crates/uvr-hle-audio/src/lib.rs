@@ -32,7 +32,17 @@ mod tests_xaudio2;
 #[cfg(test)]
 mod tests_xaudio2_codec;
 #[cfg(test)]
+#[forbid(unsafe_code)]
 mod tests_xaudio2_filter;
+#[cfg(test)]
+#[forbid(unsafe_code)]
+mod tests_xaudio2_submix;
+#[cfg(test)]
+#[forbid(unsafe_code)]
+mod tests_xaudio2_submix_edges;
+#[cfg(test)]
+#[forbid(unsafe_code)]
+mod tests_xaudio2_submix_filters;
 mod wasapi;
 mod wasapi_abi;
 mod wasapi_client;
@@ -56,12 +66,22 @@ mod xapu_exec;
 mod xaudio2;
 #[forbid(unsafe_code)]
 mod xaudio2_abi;
+#[forbid(unsafe_code)]
+mod xaudio2_buffer;
+#[forbid(unsafe_code)]
 mod xaudio2_filter;
 #[forbid(unsafe_code)]
+mod xaudio2_graph;
+#[forbid(unsafe_code)]
 mod xaudio2_mixer;
+mod xaudio2_perf;
+#[forbid(unsafe_code)]
+mod xaudio2_routing;
 mod xaudio2_source;
 #[forbid(unsafe_code)]
 mod xaudio2_state;
+mod xaudio2_submix;
+mod xaudio2_voice_filter;
 mod xaudio2_voices;
 
 use std::sync::Arc;

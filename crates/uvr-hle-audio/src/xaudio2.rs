@@ -6,9 +6,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use uvr_bridge_abi::ComInterfaceId;
-use uvr_guest_mem::{
-    arg_u32_at, read_aligned, read_bytes, validate_ptr_alignment, write_aligned, write_bytes,
-};
+use uvr_guest_mem::{arg_u32_at, read_aligned, read_bytes, validate_ptr_alignment, write_aligned};
 use uvr_runtime_core::{
     ApiModule, ApiStatus, AudioBackend, AudioBackendConsumer, CallOutcome, ComCallOutcome,
     ComDispatcher, CreatedComObject, SymbolKey,
@@ -16,23 +14,27 @@ use uvr_runtime_core::{
 
 use crate::error::{
     AudioError, HRESULT_E_INVALIDARG, HRESULT_E_NOINTERFACE, HRESULT_E_NOTIMPL, HRESULT_S_OK,
-    report_error,
+    XAUDIO2_E_INVALID_CALL, report_error,
 };
 use crate::xaudio2_abi::{
     DEFAULT_CHANNELS, DEFAULT_SAMPLE_RATE_HZ, Guid, IID_IUNKNOWN, IID_IXAUDIO2,
     WAVE_FORMAT_EXTENSIBLE, WAVEFORMATEX_WIRE_SIZE, WAVEFORMATEXTENSIBLE_MIN_CB_SIZE,
-    WAVEFORMATEXTENSIBLE_SUBFORMAT_OFFSET, WaveFormatEx, XAUDIO2_CREATE_ORDINAL, XAUDIO2_DLL_NAME,
-    XAudio2PerformanceData,
+    WAVEFORMATEXTENSIBLE_SUBFORMAT_OFFSET, WaveFormatEx, XAUDIO2_CREATE_ORDINAL,
+    XAUDIO2_DEFAULT_FREQ_RATIO, XAUDIO2_DLL_NAME, XAUDIO2_MAX_FREQ_RATIO, XAUDIO2_MIN_FREQ_RATIO,
+    XAUDIO2_SOURCE_VOICE_VALID_FLAGS,
 };
+use crate::xaudio2_graph::{has_live_sender_to, max_destination_voices, validate_and_build_sends};
 use crate::xaudio2_state::{
     EngineState, MasteringVoiceState, SourceVoiceState, VoiceCommonState, XAudio2Inner,
     validate_wave_format,
 };
+use crate::xaudio2_submix::read_send_list;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum XAudio2Interface {
     Engine,
     MasteringVoice,
+    SubmixVoice,
     SourceVoice,
 }
 
@@ -41,6 +43,7 @@ impl XAudio2Interface {
         match ComInterfaceId::from_u32(iface_id) {
             Some(ComInterfaceId::XAudio2) => Some(Self::Engine),
             Some(ComInterfaceId::XAudio2MasteringVoice) => Some(Self::MasteringVoice),
+            Some(ComInterfaceId::XAudio2SubmixVoice) => Some(Self::SubmixVoice),
             Some(ComInterfaceId::XAudio2SourceVoice) => Some(Self::SourceVoice),
             _ => None,
         }
@@ -123,7 +126,11 @@ impl XAudio2Module {
         } else {
             raw_rate
         };
-        let common = match VoiceCommonState::new(engine_handle, channels, sample_rate) {
+        let flags = arg_u32_at(args, 3).unwrap_or(0);
+        if flags != 0 {
+            return com_hresult(HRESULT_E_INVALIDARG);
+        }
+        let common = match VoiceCommonState::new(engine_handle, flags, channels, sample_rate) {
             Ok(common) => common,
             Err(err) => return com_error(&err),
         };
@@ -191,8 +198,24 @@ impl XAudio2Module {
             Ok(validated) => validated,
             Err(err) => return com_error(&err),
         };
-        let common = match VoiceCommonState::new(
+        let flags = arg_u32_at(args, 2).unwrap_or(0);
+        if (flags & !XAUDIO2_SOURCE_VOICE_VALID_FLAGS) != 0 {
+            return com_hresult(HRESULT_E_INVALIDARG);
+        }
+        let raw_max_ratio = f32::from_bits(arg_u32_at(args, 3).unwrap_or(0));
+        let max_frequency_ratio = if raw_max_ratio == 0.0 {
+            XAUDIO2_DEFAULT_FREQ_RATIO
+        } else if raw_max_ratio.is_finite()
+            && (XAUDIO2_MIN_FREQ_RATIO..=XAUDIO2_MAX_FREQ_RATIO).contains(&raw_max_ratio)
+        {
+            raw_max_ratio
+        } else {
+            return com_hresult(HRESULT_E_INVALIDARG);
+        };
+        let send_list_ptr = args.get(5).copied().unwrap_or(0);
+        let mut common = match VoiceCommonState::new(
             engine_handle,
+            flags,
             u32::from(format.channels),
             format.sample_rate_hz,
         ) {
@@ -205,6 +228,15 @@ impl XAudio2Module {
         };
         if !tables.engines.contains_key(&engine_handle) {
             return com_error(&AudioError::InvalidHandle);
+        }
+        let max_sends = max_destination_voices(&tables, engine_handle);
+        let raw_sends = match read_send_list(send_list_ptr, max_sends) {
+            Ok(parsed) => parsed,
+            Err(hr) => return com_hresult(hr),
+        };
+        match validate_and_build_sends(&tables, engine_handle, None, None, raw_sends) {
+            Ok(sends) => common.sends = sends,
+            Err(hr) => return com_hresult(hr),
         }
         let handle = self.inner.alloc_handle(ComInterfaceId::XAudio2SourceVoice);
         let Entry::Vacant(vacant) = tables.source_voices.entry(handle) else {
@@ -219,7 +251,8 @@ impl XAudio2Module {
                 started_at: None,
                 completed_samples: 0,
                 queued_buffers: VecDeque::new(),
-                frequency_ratio: 1.0,
+                frequency_ratio: 1.0_f32.min(max_frequency_ratio),
+                max_frequency_ratio,
                 phase_q32: 0,
             })
             .key();
@@ -279,58 +312,11 @@ impl XAudio2Module {
             0 => self.query_engine_interface(handle, args),
             3 | 4 | 10 | 12 => com_hresult(HRESULT_S_OK),
             5 => self.create_source_voice(handle, args),
+            6 => self.create_submix_voice(handle, args),
             7 => self.create_mastering_voice(handle, args),
             8 | 9 => self.set_engine_running(handle, slot == 8),
             11 => self.get_performance_data(handle, args),
             _ => com_not_impl(),
-        }
-    }
-
-    fn get_performance_data(&self, handle: u64, args: &[u64]) -> ComCallOutcome {
-        let Some(&out_ptr) = args.first() else {
-            return com_hresult(HRESULT_E_INVALIDARG);
-        };
-        let (active, total) = match self.inner.lock_tables() {
-            Ok(tables) => {
-                let Some(engine) = tables.engines.get(&handle) else {
-                    return com_error(&AudioError::InvalidHandle);
-                };
-                let owned_total = tables
-                    .source_voices
-                    .values()
-                    .filter(|v| v.common.engine_handle == handle)
-                    .count();
-                let owned_active = if engine.running {
-                    tables
-                        .source_voices
-                        .values()
-                        .filter(|v| v.common.engine_handle == handle && v.started)
-                        .count()
-                } else {
-                    0
-                };
-                let Ok(total_u32) = u32::try_from(owned_total) else {
-                    return com_error(&AudioError::Overflow);
-                };
-                let Ok(active_u32) = u32::try_from(owned_active) else {
-                    return com_error(&AudioError::Overflow);
-                };
-                (active_u32, total_u32)
-            }
-            Err(err) => return com_error(&err),
-        };
-        let perf = XAudio2PerformanceData {
-            active_source_voice_count: active,
-            total_source_voice_count: total,
-            ..XAudio2PerformanceData::default()
-        };
-        let bytes = perf.to_le_bytes();
-        // SAFETY: Unavoidable across the COM FFI boundary because `pPerfData` arrives as a raw
-        // integer address. `write_bytes` verifies non-null and non-overflowing bounds and writes
-        // the exact packed 64-byte `XAUDIO2_PERFORMANCE_DATA` layout.
-        match unsafe { write_bytes(out_ptr, &bytes) } {
-            Ok(()) => com_hresult(0),
-            Err(err) => com_error(&AudioError::from(err)),
         }
     }
 }
@@ -395,6 +381,7 @@ impl ComDispatcher for XAudio2Module {
             Some(XAudio2Interface::MasteringVoice) => {
                 self.invoke_mastering_voice(handle, slot, args)
             }
+            Some(XAudio2Interface::SubmixVoice) => self.invoke_submix_voice(handle, slot, args),
             Some(XAudio2Interface::SourceVoice) => self.invoke_source_voice(handle, slot, args),
             None => com_not_impl(),
         }
@@ -408,7 +395,24 @@ impl ComDispatcher for XAudio2Module {
             Ok(mut tables) => match iface {
                 XAudio2Interface::Engine => tables.engines.retain(|&id, _| id != handle),
                 XAudio2Interface::MasteringVoice => {
+                    if has_live_sender_to(&tables, handle) {
+                        eprintln!(
+                            "uvr-hle-audio: refusing DestroyVoice on mastering voice {handle:#x} with live senders ({XAUDIO2_E_INVALID_CALL:#x})"
+                        );
+                        return;
+                    }
                     tables.mastering_voices.retain(|&id, _| id != handle);
+                    tables.remove_dest_references(handle);
+                }
+                XAudio2Interface::SubmixVoice => {
+                    if has_live_sender_to(&tables, handle) {
+                        eprintln!(
+                            "uvr-hle-audio: refusing DestroyVoice on submix voice {handle:#x} with live senders ({XAUDIO2_E_INVALID_CALL:#x})"
+                        );
+                        return;
+                    }
+                    tables.submix_voices.retain(|&id, _| id != handle);
+                    tables.remove_dest_references(handle);
                 }
                 XAudio2Interface::SourceVoice => {
                     tables.source_voices.retain(|&id, _| id != handle);
