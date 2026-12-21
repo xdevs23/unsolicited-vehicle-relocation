@@ -10,18 +10,18 @@ use uvr_shader_core::{
 use crate::opcodes::SOPP_OP_ENDPGM;
 use crate::register;
 
-const SOFFSET_INLINE_ZERO: u8 = 0x80;
+pub(crate) const SOFFSET_INLINE_ZERO: u8 = 0x80;
 
 #[derive(Clone, Copy)]
-struct BufferEnc {
-    op: u8,
-    vdata: u8,
-    vaddr: u8,
-    srsrc: u8,
-    soffset: u8,
-    offset: u16,
-    offen: bool,
-    idxen: bool,
+pub(crate) struct BufferEnc {
+    pub(crate) op: u8,
+    pub(crate) vdata: u8,
+    pub(crate) vaddr: u8,
+    pub(crate) srsrc: u8,
+    pub(crate) soffset: u8,
+    pub(crate) offset: u16,
+    pub(crate) offen: bool,
+    pub(crate) idxen: bool,
 }
 
 fn words_to_bytes(words: &[u32]) -> Vec<u8> {
@@ -32,7 +32,7 @@ fn words_to_bytes(words: &[u32]) -> Vec<u8> {
     out
 }
 
-fn sopp(op: u8, simm16: i16) -> u32 {
+pub(crate) fn sopp(op: u8, simm16: i16) -> u32 {
     (0x17Fu32 << 23) | (u32::from(op) << 16) | u32::from(u16::from_ne_bytes(simm16.to_ne_bytes()))
 }
 
@@ -45,7 +45,7 @@ fn exp_out(target: u8, en: u8, vsrc: [u8; 4]) -> [u32; 2] {
     [w0, w1]
 }
 
-fn mubuf(enc: BufferEnc) -> [u32; 2] {
+pub(crate) fn mubuf(enc: BufferEnc) -> [u32; 2] {
     let w0 = (0x38u32 << 26)
         | (u32::from(enc.op & 0x7F) << 18)
         | (u32::from(enc.idxen) << 13)
@@ -58,7 +58,7 @@ fn mubuf(enc: BufferEnc) -> [u32; 2] {
     [w0, w1]
 }
 
-fn mtbuf(enc: BufferEnc, format: u8) -> [u32; 2] {
+pub(crate) fn mtbuf(enc: BufferEnc, format: u8) -> [u32; 2] {
     let w0 = (0x3Au32 << 26)
         | (u32::from(format & 0x7F) << 19)
         | (u32::from(enc.op & 0x7) << 16)
@@ -73,11 +73,11 @@ fn mtbuf(enc: BufferEnc, format: u8) -> [u32; 2] {
     [w0, w1]
 }
 
-fn fixed_binding(binding: u32, kind: ResourceKind) -> ResourceBinding {
+pub(crate) fn fixed_binding(binding: u32, kind: ResourceKind) -> ResourceBinding {
     ResourceBinding::new(0, binding, kind, BindingCount::Fixed(1))
 }
 
-fn lift_vertex(words: &[u32], bindings: Vec<ResourceBinding>) -> IrModule {
+pub(crate) fn lift_vertex(words: &[u32], bindings: Vec<ResourceBinding>) -> IrModule {
     let container = DecodedContainer {
         stage: ShaderStage::Vertex,
         hw_stage: ShaderStage::Vertex,
@@ -108,14 +108,14 @@ fn lift_vertex(words: &[u32], bindings: Vec<ResourceBinding>) -> IrModule {
     }
 }
 
-fn find_inst(ops: &[IrInst], id: ValueId) -> &IrInst {
+pub(crate) fn find_inst(ops: &[IrInst], id: ValueId) -> &IrInst {
     let Some(inst) = ops.iter().find(|i| i.result == Some(id)) else {
         panic!("missing IR instruction for {id:?}");
     };
     inst
 }
 
-fn has_stride_table_binding(module: &IrModule) -> bool {
+pub(crate) fn has_stride_table_binding(module: &IrModule) -> bool {
     module.bindings.iter().any(|b| {
         b.set == BUFFER_STRIDE_TABLE_DESCRIPTOR_SET
             && b.binding == BUFFER_STRIDE_TABLE_BINDING

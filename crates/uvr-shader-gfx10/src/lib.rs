@@ -53,6 +53,7 @@ mod lift_mem;
 mod lift_scalar;
 mod lift_scalar_bit;
 mod lift_sdwa;
+mod lift_smem;
 mod lift_sop1_wrexec;
 mod lift_sop2;
 mod lift_sopk;
@@ -81,6 +82,8 @@ mod vgpr_effects;
 mod vop_arity;
 mod wave_detect;
 
+#[cfg(test)]
+mod tests_buffer_format_store;
 #[cfg(test)]
 mod tests_buffer_idxen;
 #[cfg(test)]
