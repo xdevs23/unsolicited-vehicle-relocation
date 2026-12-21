@@ -426,14 +426,15 @@ fn lifts_sop1_bcnt0_and_bitset_32_and_64() {
         )),
         2
     );
-    assert!(
+    assert_eq!(
         count_op(|op| matches!(
             op,
             IrOp::Unary {
                 op: UnaryOp::BitCount,
                 ..
             }
-        )) >= 1
+        )),
+        1
     );
     assert!(has_bin(ScalarType::U32, BinaryOp::BitOr));
     assert!(has_bin(ScalarType::U64, BinaryOp::BitOr));

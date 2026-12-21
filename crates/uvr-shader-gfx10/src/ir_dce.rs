@@ -4,7 +4,7 @@ use uvr_shader_core::{IrModule, IrOp, SubgroupOp, ValueId};
 
 use crate::ssa_rewrite::map_uses_in_op;
 
-fn val_idx(val: ValueId) -> Option<usize> {
+pub(crate) fn val_idx(val: ValueId) -> Option<usize> {
     usize::try_from(val.0).ok()
 }
 

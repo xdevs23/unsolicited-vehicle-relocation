@@ -204,44 +204,58 @@ pub(crate) fn cse_key(ty: IrType, op: &IrOp) -> Option<(IrType, CseOp)> {
     Some((ty, key))
 }
 
+pub(crate) enum SimplifyOutcome {
+    Unchanged,
+    Rewritten,
+    Folded(ValueId),
+}
+
 fn simplify_select(
     graph: &ValueGraph,
     ty: IrType,
     cond: ValueId,
     if_true: &mut ValueId,
     if_false: &mut ValueId,
-) -> (bool, Option<ValueId>) {
+) -> SimplifyOutcome {
     let orig_t = *if_true;
     let orig_f = *if_false;
-    *if_true = graph.unwrap_under_pred(*if_true, cond);
-    *if_false = graph.unwrap_under_neg_pred(*if_false, cond);
+    if graph.is_scalar_bool(cond) {
+        *if_true = graph.unwrap_under_pred(*if_true, cond);
+        *if_false = graph.unwrap_under_neg_pred(*if_false, cond);
+    }
     let changed = *if_true != orig_t || *if_false != orig_f;
 
     if *if_true == *if_false {
-        return (true, Some(*if_true));
+        return SimplifyOutcome::Folded(*if_true);
     }
-    if let Some(b) = graph.const_bool(cond) {
-        return (true, Some(if b { *if_true } else { *if_false }));
+    if graph.is_scalar_bool(cond) {
+        if let Some(b) = graph.const_bool(cond) {
+            return SimplifyOutcome::Folded(if b { *if_true } else { *if_false });
+        }
+        if let Some((q, t2, _)) = graph.select_of(*if_false)
+            && *if_true == t2
+            && graph.implies_true(cond, q)
+        {
+            return SimplifyOutcome::Folded(*if_false);
+        }
+        if let Some((q, _, f2)) = graph.select_of(*if_true)
+            && *if_false == f2
+            && graph.implies_true(q, cond)
+        {
+            return SimplifyOutcome::Folded(*if_true);
+        }
+        if ty == IrType::Scalar(ScalarType::Bool)
+            && graph.const_bool(*if_true) == Some(true)
+            && graph.const_bool(*if_false) == Some(false)
+        {
+            return SimplifyOutcome::Folded(cond);
+        }
     }
-    if let Some((q, t2, _)) = graph.select_of(*if_false)
-        && *if_true == t2
-        && graph.implies_true(cond, q)
-    {
-        return (true, Some(*if_false));
+    if changed {
+        SimplifyOutcome::Rewritten
+    } else {
+        SimplifyOutcome::Unchanged
     }
-    if let Some((q, _, f2)) = graph.select_of(*if_true)
-        && *if_false == f2
-        && graph.implies_true(q, cond)
-    {
-        return (true, Some(*if_true));
-    }
-    if ty == IrType::Scalar(ScalarType::Bool)
-        && graph.const_bool(*if_true) == Some(true)
-        && graph.const_bool(*if_false) == Some(false)
-    {
-        return (true, Some(cond));
-    }
-    (changed, None)
 }
 
 fn simplify_binary(
@@ -333,7 +347,7 @@ fn simplify_binary(
     }
 }
 
-pub(crate) fn simplify_inst(graph: &ValueGraph, inst: &mut IrInst) -> (bool, Option<ValueId>) {
+pub(crate) fn simplify_inst(graph: &ValueGraph, inst: &mut IrInst) -> SimplifyOutcome {
     let ty = inst.result_type;
     match &mut inst.op {
         IrOp::Select {
@@ -341,17 +355,14 @@ pub(crate) fn simplify_inst(graph: &ValueGraph, inst: &mut IrInst) -> (bool, Opt
             if_true,
             if_false,
         } => simplify_select(graph, ty, *cond, if_true, if_false),
-        IrOp::Binary { op, lhs, rhs } => {
-            let folded = simplify_binary(graph, ty, *op, *lhs, *rhs);
-            (folded.is_some(), folded)
-        }
+        IrOp::Binary { op, lhs, rhs } => simplify_binary(graph, ty, *op, *lhs, *rhs)
+            .map_or(SimplifyOutcome::Unchanged, SimplifyOutcome::Folded),
         IrOp::Unary {
             op: UnaryOp::Not,
             value,
-        } if ty == IrType::Scalar(ScalarType::Bool) => {
-            let folded = graph.bool_not_of(*value);
-            (folded.is_some(), folded)
-        }
-        _ => (false, None),
+        } if ty == IrType::Scalar(ScalarType::Bool) => graph
+            .bool_not_of(*value)
+            .map_or(SimplifyOutcome::Unchanged, SimplifyOutcome::Folded),
+        _ => SimplifyOutcome::Unchanged,
     }
 }

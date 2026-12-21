@@ -110,10 +110,13 @@ pub fn block_id_from_usize(idx: usize) -> Result<BlockId, ShaderError> {
     Ok(BlockId(raw))
 }
 
-pub fn compute_rpo_from_succs(succs: &[Vec<usize>]) -> Vec<usize> {
+pub fn compute_rpo_from_entry(entry: usize, succs: &[Vec<usize>]) -> Vec<usize> {
+    if entry >= succs.len() {
+        return Vec::new();
+    }
     let mut visited = vec![false; succs.len()];
     let mut postorder = Vec::new();
-    let mut stack = vec![(0usize, false)];
+    let mut stack = vec![(entry, false)];
     while let Some((node, expanded)) = stack.pop() {
         if expanded {
             postorder.push(node);
@@ -132,6 +135,10 @@ pub fn compute_rpo_from_succs(succs: &[Vec<usize>]) -> Vec<usize> {
     }
     postorder.reverse();
     postorder
+}
+
+pub fn compute_rpo_from_succs(succs: &[Vec<usize>]) -> Vec<usize> {
+    compute_rpo_from_entry(0, succs)
 }
 
 pub(crate) fn induced_subgraph_succs(

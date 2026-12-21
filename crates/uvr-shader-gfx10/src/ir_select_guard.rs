@@ -2,8 +2,8 @@
 
 use uvr_shader_core::{BinaryOp, IrModule, IrOp, IrType, ScalarType, ValueId};
 
-use crate::ir_dce::is_side_effecting;
-use crate::ir_select_fold::{ValueGraph, val_idx};
+use crate::ir_dce::{is_side_effecting, val_idx};
+use crate::ir_select_fold::ValueGraph;
 use crate::ssa_rewrite::map_uses_in_op;
 
 #[derive(Clone, PartialEq, Eq)]
@@ -13,7 +13,18 @@ pub(crate) enum Guard {
     Unguarded,
 }
 
-const fn is_pure_lane_local(op: &IrOp) -> bool {
+const fn is_float_type(ty: IrType) -> bool {
+    matches!(
+        ty,
+        IrType::Scalar(ScalarType::F16 | ScalarType::F32 | ScalarType::F64)
+            | IrType::Vector {
+                scalar: ScalarType::F16 | ScalarType::F32 | ScalarType::F64,
+                ..
+            }
+    )
+}
+
+const fn is_pure_lane_local(result_type: IrType, op: &IrOp) -> bool {
     match op {
         IrOp::Const { .. }
         | IrOp::Unary { .. }
@@ -22,11 +33,11 @@ const fn is_pure_lane_local(op: &IrOp) -> bool {
         | IrOp::BitFieldInsert { .. }
         | IrOp::Compare { .. }
         | IrOp::Select { .. }
-        | IrOp::Convert { .. }
         | IrOp::Bitcast { .. }
         | IrOp::Construct { .. }
         | IrOp::Extract { .. }
         | IrOp::Insert { .. } => true,
+        IrOp::Convert { .. } => is_float_type(result_type),
         IrOp::Binary { op, .. } => !matches!(op, BinaryOp::Div | BinaryOp::Rem),
         _ => false,
     }
@@ -162,6 +173,12 @@ fn propagate_inst_guard(
             if_true,
             if_false,
         } => {
+            if !graph.is_scalar_bool(*cond) {
+                push_guard(graph, *cond, &Guard::Unguarded, guards, worklist);
+                push_guard(graph, *if_true, &Guard::Unguarded, guards, worklist);
+                push_guard(graph, *if_false, &Guard::Unguarded, guards, worklist);
+                return;
+            }
             if let Guard::Pred(gp) = g {
                 if gp.iter().any(|&p| graph.implies_true(p, *cond)) {
                     push_guard(graph, *if_true, g, guards, worklist);
@@ -207,7 +224,7 @@ fn propagate_inst_guard(
                 push_guard(graph, *rhs, g, guards, worklist);
             }
         }
-        pure if is_pure_lane_local(pure) => {
+        pure if is_pure_lane_local(ty, pure) => {
             pure.visit_uses(&mut |u| push_guard(graph, u, g, guards, worklist));
         }
         other => {
@@ -242,10 +259,8 @@ fn rewrite_bool_pair(
         (rhs, lhs)
     };
     let new_cond = graph.unwrap_under_guard(*cond_slot, g);
-    let mut new_other = graph.unwrap_under_guard(*other_slot, g);
-    if let Some(p) = extra_pred {
-        new_other = graph.unwrap_under_pred(new_other, p);
-    }
+    let other_guard = extra_pred.map_or_else(|| g.clone(), |p| strengthen_guard(graph, g, p));
+    let new_other = graph.unwrap_under_guard(*other_slot, &other_guard);
     let changed = new_cond != *cond_slot || new_other != *other_slot;
     *cond_slot = new_cond;
     *other_slot = new_other;
@@ -278,10 +293,13 @@ pub(crate) fn rewrite_guarded_uses(
                 if_true,
                 if_false,
             } => {
+                if !graph.is_scalar_bool(*cond) {
+                    continue;
+                }
                 let orig_cond = *cond;
                 let new_cond = graph.unwrap_under_guard(*cond, g);
-                let new_t =
-                    graph.unwrap_under_pred(graph.unwrap_under_guard(*if_true, g), orig_cond);
+                let true_guard = strengthen_guard(graph, g, orig_cond);
+                let new_t = graph.unwrap_under_guard(*if_true, &true_guard);
                 let new_f =
                     graph.unwrap_under_neg_pred(graph.unwrap_under_guard(*if_false, g), orig_cond);
                 if new_cond != *cond || new_t != *if_true || new_f != *if_false {
@@ -309,7 +327,7 @@ pub(crate) fn rewrite_guarded_uses(
                     changed = true;
                 }
             }
-            op if is_pure_lane_local(op) => {
+            op if is_pure_lane_local(ty, op) => {
                 if matches!(g, Guard::Pred(_)) {
                     map_uses_in_op(op, &mut |u| {
                         let next = graph.unwrap_under_guard(*u, g);

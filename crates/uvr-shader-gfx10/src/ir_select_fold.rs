@@ -6,24 +6,21 @@ use uvr_shader_core::{
     BinaryOp, BlockId, IrInst, IrModule, IrOp, IrType, ScalarType, UnaryOp, ValueId,
 };
 
-use crate::ir_dce::eliminate_dead_instructions;
-use crate::ir_select_cse::{CseOp, cse_key, simplify_inst};
+use crate::cfg_graph::compute_rpo_from_entry;
+use crate::ir_dce::{eliminate_dead_instructions, val_idx};
+use crate::ir_select_cse::{CseOp, SimplifyOutcome, cse_key, simplify_inst};
 use crate::ir_select_guard::{Guard, compute_demand_guards, rewrite_guarded_uses};
 use crate::ssa_rewrite::map_uses_in_op;
-
-pub(crate) fn val_idx(val: ValueId) -> Option<usize> {
-    usize::try_from(val.0).ok()
-}
 
 pub(crate) struct ValueGraph {
     pub(crate) def_loc: Vec<Option<(usize, usize)>>,
     def_order: Vec<Option<u32>>,
+    scalar_bool: Vec<bool>,
     const_val: Vec<Option<(ScalarType, u64)>>,
     select_def: Vec<Option<(ValueId, ValueId, ValueId)>>,
     bool_and: Vec<Option<(ValueId, ValueId)>>,
     bool_not: Vec<Option<ValueId>>,
     replacements: Vec<Option<ValueId>>,
-    has_replacements: bool,
 }
 
 impl ValueGraph {
@@ -31,13 +28,19 @@ impl ValueGraph {
         Self {
             def_loc: vec![None; max_val],
             def_order: vec![None; max_val],
+            scalar_bool: vec![false; max_val],
             const_val: vec![None; max_val],
             select_def: vec![None; max_val],
             bool_and: vec![None; max_val],
             bool_not: vec![None; max_val],
             replacements: vec![None; max_val],
-            has_replacements: false,
         }
+    }
+
+    pub(crate) fn is_scalar_bool(&self, id: ValueId) -> bool {
+        val_idx(id)
+            .and_then(|i| self.scalar_bool.get(i).copied())
+            .unwrap_or(false)
     }
 
     fn resolve(&self, mut id: ValueId) -> ValueId {
@@ -58,7 +61,6 @@ impl ValueGraph {
         }
         if let Some(slot) = val_idx(from).and_then(|i| self.replacements.get_mut(i)) {
             *slot = Some(to);
-            self.has_replacements = true;
         }
     }
 
@@ -283,6 +285,7 @@ impl ValueGraph {
         }
         self.def_loc[idx] = Some((b_idx, i_idx));
         self.def_order[idx] = Some(ord);
+        self.scalar_bool[idx] = inst.result_type == IrType::Scalar(ScalarType::Bool);
         match inst.op {
             IrOp::Const { bits } => {
                 if let IrType::Scalar(s) = inst.result_type {
@@ -293,7 +296,8 @@ impl ValueGraph {
                 cond,
                 if_true,
                 if_false,
-            } if self.is_strictly_earlier(if_true, ord)
+            } if self.is_scalar_bool(cond)
+                && self.is_strictly_earlier(if_true, ord)
                 && self.is_strictly_earlier(if_false, ord) =>
             {
                 self.select_def[idx] = Some((cond, if_true, if_false));
@@ -327,55 +331,39 @@ fn compute_rpo(module: &IrModule) -> Vec<usize> {
     for (idx, block) in module.blocks.iter().enumerate() {
         id_to_idx.extend([(block.id, idx)]);
     }
-    let entry_idx = id_to_idx.get(&module.entry_block).copied().unwrap_or(0);
-    let mut visited = vec![false; count];
-    let mut postorder = Vec::with_capacity(count);
-    let mut stack: Vec<(usize, bool)> = vec![(entry_idx, false)];
-
-    while let Some((b_idx, expanded)) = stack.pop() {
-        if expanded {
-            postorder.push(b_idx);
-            continue;
-        }
-        if visited[b_idx] {
-            continue;
-        }
-        visited[b_idx] = true;
-        stack.push((b_idx, true));
-        for inst in &module.blocks[b_idx].instructions {
-            match inst.op {
-                IrOp::Branch { target } => {
-                    if let Some(&t) = id_to_idx.get(&target)
-                        && !visited[t]
-                    {
-                        stack.push((t, false));
-                    }
-                }
-                IrOp::BranchConditional {
-                    true_target,
-                    false_target,
-                    ..
-                } => {
-                    for target in [false_target, true_target] {
-                        if let Some(&t) = id_to_idx.get(&target)
-                            && !visited[t]
-                        {
-                            stack.push((t, false));
+    let Some(&entry_idx) = id_to_idx.get(&module.entry_block) else {
+        return Vec::new();
+    };
+    let succs: Vec<Vec<usize>> = module
+        .blocks
+        .iter()
+        .map(|block| {
+            let mut out = Vec::new();
+            for inst in &block.instructions {
+                match inst.op {
+                    IrOp::Branch { target } => {
+                        if let Some(&t) = id_to_idx.get(&target) {
+                            out.push(t);
                         }
                     }
+                    IrOp::BranchConditional {
+                        true_target,
+                        false_target,
+                        ..
+                    } => {
+                        for target in [true_target, false_target] {
+                            if let Some(&t) = id_to_idx.get(&target) {
+                                out.push(t);
+                            }
+                        }
+                    }
+                    _ => {}
                 }
-                _ => {}
             }
-        }
-    }
-
-    postorder.reverse();
-    for (idx, &seen) in visited.iter().enumerate() {
-        if !seen {
-            postorder.push(idx);
-        }
-    }
-    postorder
+            out
+        })
+        .collect();
+    compute_rpo_from_entry(entry_idx, &succs)
 }
 
 fn run_forward_pass(module: &mut IrModule, rpo: &[usize], graph: &mut ValueGraph) -> bool {
@@ -396,15 +384,15 @@ fn run_forward_pass(module: &mut IrModule, rpo: &[usize], graph: &mut ValueGraph
                     changed = true;
                 }
             });
-            let (inst_changed, folded) = simplify_inst(graph, inst);
-            if let Some(replacement) = folded {
-                if let Some(res) = inst.result {
-                    graph.record_replacement(res, replacement);
+            match simplify_inst(graph, inst) {
+                SimplifyOutcome::Folded(replacement) => {
+                    if let Some(res) = inst.result {
+                        graph.record_replacement(res, replacement);
+                    }
+                    continue;
                 }
-                continue;
-            }
-            if inst_changed {
-                changed = true;
+                SimplifyOutcome::Rewritten => changed = true,
+                SimplifyOutcome::Unchanged => {}
             }
             if let Some(res) = inst.result
                 && let Some(key) = cse_key(inst.result_type, &inst.op)
@@ -425,7 +413,7 @@ fn run_forward_pass(module: &mut IrModule, rpo: &[usize], graph: &mut ValueGraph
         }
     }
 
-    if graph.has_replacements {
+    if graph.replacements.iter().any(Option::is_some) {
         for inst in module.blocks.iter_mut().flat_map(|b| &mut b.instructions) {
             map_uses_in_op(&mut inst.op, &mut |u| {
                 let resolved = graph.resolve(*u);
@@ -454,6 +442,9 @@ pub fn fold_select_chains(module: &mut IrModule) {
         return;
     }
     let rpo = compute_rpo(module);
+    if rpo.is_empty() {
+        return;
+    }
     loop {
         let mut graph = ValueGraph::new(max_val);
         let fwd_changed = run_forward_pass(module, &rpo, &mut graph);

@@ -332,7 +332,7 @@ fn preserves_select_for_conflicting_predicates() {
 }
 
 #[test]
-fn preserves_select_across_subgroup_div_rem_and_memory_loads() {
+fn preserves_select_across_subgroup_div_rem_loads_and_ftoi_convert() {
     let mut module = single_block(vec![
         inst(0, ScalarType::U32, IrOp::Const { bits: 0 }),
         inst(1, ScalarType::U32, IrOp::Const { bits: 1 }),
@@ -357,10 +357,28 @@ fn preserves_select_across_subgroup_div_rem_and_memory_loads() {
                 byte_offset: ValueId(4),
             },
         ),
-        store_u32(5, Some(3)),
-        store_u32(6, Some(3)),
-        store_u32(7, Some(3)),
-        store_u32(8, Some(3)),
+        inst(9, ScalarType::F32, IrOp::Bitcast { value: ValueId(2) }),
+        inst(10, ScalarType::F32, IrOp::Const { bits: 0 }),
+        inst(
+            11,
+            ScalarType::F32,
+            IrOp::Select {
+                cond: ValueId(3),
+                if_true: ValueId(9),
+                if_false: ValueId(10),
+            },
+        ),
+        inst(12, ScalarType::U32, IrOp::Convert { value: ValueId(11) }),
+        sel(13, 3, 5, 0),
+        sel(14, 3, 6, 0),
+        sel(15, 3, 7, 0),
+        sel(16, 3, 8, 0),
+        sel(17, 3, 12, 0),
+        store_u32(13, None),
+        store_u32(14, None),
+        store_u32(15, None),
+        store_u32(16, None),
+        store_u32(17, None),
         void_inst(IrOp::Return),
     ]);
 
@@ -396,6 +414,10 @@ fn preserves_select_across_subgroup_div_rem_and_memory_loads() {
             binding_index: 0,
             byte_offset: ValueId(4),
         })
+    );
+    assert_eq!(
+        find_op(&module, 12),
+        Some(&IrOp::Convert { value: ValueId(11) })
     );
 }
 
