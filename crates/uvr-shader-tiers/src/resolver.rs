@@ -285,16 +285,7 @@ impl Tier1PipelineResolver {
                         tier: pipeline.tier,
                         driver_cache_hit: pipeline.driver_cache_hit,
                         tier2_template: pipeline.tier2_template,
-                        metadata: PipelineMetadata {
-                            descriptor_slot_count: pipeline.descriptor_slot_count,
-                            sampler_slot_count: pipeline.sampler_slot_count,
-                            table_slot_limits: pipeline.table_slot_limits,
-                            sampler_table_slot_limits: pipeline.sampler_table_slot_limits,
-                            inline_samplers: pipeline.inline_samplers,
-                            uses_sampler_heap: pipeline.uses_sampler_heap,
-                            uses_global_va_table: pipeline.uses_global_va_table,
-                            compute_workgroup_size: pipeline.compute_workgroup_size,
-                        },
+                        metadata: pipeline.metadata,
                     },
                 ) {
                     Ok(outcome) => outcome,
@@ -445,6 +436,11 @@ impl PipelineResolver for Tier1PipelineResolver {
 
     fn pipeline_uses_global_va_table(&self, handle: PipelineHandle) -> bool {
         self.pipeline_meta(handle, |meta| meta.uses_global_va_table)
+            .unwrap_or(false)
+    }
+
+    fn pipeline_uses_buffer_stride_table(&self, handle: PipelineHandle) -> bool {
+        self.pipeline_meta(handle, |meta| meta.uses_buffer_stride_table)
             .unwrap_or(false)
     }
 

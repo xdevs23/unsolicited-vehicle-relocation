@@ -3,11 +3,13 @@
 use std::borrow::Cow;
 
 use uvr_gfx_core::{
-    BindDescriptorsOp, BufferHandle, DepthStencilFlags, DescriptorBindingWrite, DispatchOp,
-    IndexBufferBind, PipelineHandle, PushConstantsOp, RecordedGpuOp, RootArgumentLayout,
-    SamplerHeapSetHandle, ScissorOp, VertexBufferBind, ViewportOp,
+    BindDescriptorsOp, BufferHandle, BufferStrideTableEntry, DepthStencilFlags,
+    DescriptorBindingWrite, DispatchOp, IndexBufferBind, PipelineHandle, PushConstantsOp,
+    RecordedGpuOp, RootArgumentLayout, SamplerHeapSetHandle, ScissorOp, VertexBufferBind,
+    ViewportOp,
 };
 
+use crate::buffer_stride_table::BufferStrideBatch;
 use crate::descriptor_table_cache::DescriptorTableCache;
 use crate::queue_ops::{ActiveRenderPass, build_rendering_pass};
 use crate::queue_ops_descriptors::{DescriptorWriteInputs, build_descriptor_writes};
@@ -116,11 +118,17 @@ struct RootBindingInputs<'a> {
     bound_sampler_heap: Option<u64>,
 }
 
+struct BuiltRootBindings {
+    writes: Vec<DescriptorBindingWrite>,
+    sampler_heap: Option<SamplerHeapSetHandle>,
+    stride_entries: Option<Vec<BufferStrideTableEntry>>,
+}
+
 fn build_root_descriptor_writes(
     ctx: DrawTranslateCtx<'_>,
     desc_cache: &mut DescriptorTableCache,
     inputs: &RootBindingInputs<'_>,
-) -> (Vec<DescriptorBindingWrite>, Option<SamplerHeapSetHandle>) {
+) -> BuiltRootBindings {
     let dev = ctx.tables.devices.get(&ctx.dev_handle);
     let uses_sampler_heap = dev
         .and_then(|d| d.pipeline_uses_sampler_heap.get(&inputs.pipeline).copied())
@@ -133,7 +141,14 @@ fn build_root_descriptor_writes(
                 .unwrap_or(false)
         })
         .and(ctx.global_va_table);
-    let writes = build_descriptor_writes(
+    let uses_buffer_stride_table = dev
+        .and_then(|d| {
+            d.pipeline_uses_buffer_stride_table
+                .get(&inputs.pipeline)
+                .copied()
+        })
+        .unwrap_or(false);
+    let (writes, strides) = build_descriptor_writes(
         ctx,
         desc_cache,
         &DescriptorWriteInputs {
@@ -157,6 +172,7 @@ fn build_root_descriptor_writes(
                 .map(Vec::as_slice),
             uses_sampler_heap,
             global_va_table,
+            uses_buffer_stride_table,
         },
     );
     let sampler_heap = uses_sampler_heap
@@ -164,13 +180,17 @@ fn build_root_descriptor_writes(
         .flatten()
         .and_then(|h| ctx.tables.descriptor_heaps.get(&h))
         .and_then(|heap| heap.gpu_sampler_heap_set);
-    (writes, sampler_heap)
+    BuiltRootBindings {
+        writes,
+        sampler_heap,
+        stride_entries: uses_buffer_stride_table.then_some(strides),
+    }
 }
 
 fn emit_root_bindings_with_writes(
     inputs: &RootBindingInputs<'_>,
-    writes: Vec<DescriptorBindingWrite>,
-    sampler_heap: Option<SamplerHeapSetHandle>,
+    built: BuiltRootBindings,
+    stride_batch: &mut BufferStrideBatch,
     gpu_ops: &mut Vec<RecordedGpuOp>,
 ) {
     let total_dwords = inputs.root_constants.len().max(inputs.declared_push_dwords);
@@ -181,12 +201,16 @@ fn emit_root_bindings_with_writes(
             data: push_constants_bytes(inputs.root_constants, total_dwords),
         }));
     }
+    let bind_idx = gpu_ops.len();
     gpu_ops.push(RecordedGpuOp::BindDescriptors(BindDescriptorsOp {
         pipeline: inputs.pipeline,
         is_compute: inputs.is_compute,
-        writes,
-        sampler_heap,
+        writes: built.writes,
+        sampler_heap: built.sampler_heap,
     }));
+    if let Some(entries) = built.stride_entries.as_deref() {
+        stride_batch.record_bind(bind_idx, entries);
+    }
 }
 
 fn resolve_push_constants<'a>(
@@ -306,14 +330,19 @@ fn emit_draw_dynamic_state(
     }
 }
 
+pub(crate) struct DrawEmitOut<'a> {
+    pub desc_cache: &'a mut DescriptorTableCache,
+    pub active_pass: &'a mut Option<ActiveRenderPass>,
+    pub stride_batch: &'a mut BufferStrideBatch,
+    pub gpu_ops: &'a mut Vec<RecordedGpuOp>,
+}
+
 pub(crate) fn emit_draw_ops(
     ctx: DrawTranslateCtx<'_>,
-    desc_cache: &mut DescriptorTableCache,
     op_index: usize,
     state: &RecordedDrawState,
     draw_cmd: RecordedGpuOp,
-    active_pass: &mut Option<ActiveRenderPass>,
-    gpu_ops: &mut Vec<RecordedGpuOp>,
+    out: &mut DrawEmitOut<'_>,
 ) -> bool {
     let Some(pipeline) = ctx.tables.devices.get(&ctx.dev_handle).and_then(|dev| {
         dev.resolved_pipelines
@@ -351,37 +380,40 @@ pub(crate) fn emit_draw_ops(
         pso_root_layout: state.pso_descriptor.root_argument_layout.as_ref(),
         bound_sampler_heap: state.bound_sampler_heap,
     };
-    let (writes, sampler_heap) = build_root_descriptor_writes(ctx, desc_cache, &root_inputs);
-    let can_continue = active_pass.as_ref() == Some(&pass) && !pass.overlaps_descriptors(&writes);
+    let built = build_root_descriptor_writes(ctx, out.desc_cache, &root_inputs);
+    let can_continue =
+        out.active_pass.as_ref() == Some(&pass) && !pass.overlaps_descriptors(&built.writes);
     if !can_continue {
-        if active_pass.take().is_some() {
-            gpu_ops.push(RecordedGpuOp::EndRendering);
+        if out.active_pass.take().is_some() {
+            out.gpu_ops.push(RecordedGpuOp::EndRendering);
         }
-        gpu_ops.push(pass.clone().into_begin_op());
-        *active_pass = Some(pass);
+        out.gpu_ops.push(pass.clone().into_begin_op());
+        *out.active_pass = Some(pass);
     }
-    gpu_ops.push(RecordedGpuOp::BindGraphicsPipeline(pipeline));
-    emit_draw_dynamic_state(state, width, height, gpu_ops);
+    out.gpu_ops
+        .push(RecordedGpuOp::BindGraphicsPipeline(pipeline));
+    emit_draw_dynamic_state(state, width, height, out.gpu_ops);
     let (slot0_override, draw_cmd) = resolve_rectlist_draw(ctx.uma_staging, op_index, draw_cmd);
     emit_vertex_buffer_binds(
         ctx.tables,
         ctx.uma_staging,
         &state.vertex_buffers,
         slot0_override,
-        gpu_ops,
+        out.gpu_ops,
     );
     if let Some(ib) = state.index_buffer
         && let Some((buffer, offset)) =
             resolve_buffer_source(ctx.tables, ctx.uma_staging, ib.source)
     {
-        gpu_ops.push(RecordedGpuOp::BindIndexBuffer(IndexBufferBind {
-            buffer,
-            offset,
-            index_32bit: ib.index_32bit,
-        }));
+        out.gpu_ops
+            .push(RecordedGpuOp::BindIndexBuffer(IndexBufferBind {
+                buffer,
+                offset,
+                index_32bit: ib.index_32bit,
+            }));
     }
-    emit_root_bindings_with_writes(&root_inputs, writes, sampler_heap, gpu_ops);
-    gpu_ops.push(draw_cmd);
+    emit_root_bindings_with_writes(&root_inputs, built, out.stride_batch, out.gpu_ops);
+    out.gpu_ops.push(draw_cmd);
     true
 }
 
@@ -390,6 +422,7 @@ pub(crate) fn emit_dispatch_bindings(
     desc_cache: &mut DescriptorTableCache,
     pipeline: PipelineHandle,
     state: &RecordedDispatchState,
+    stride_batch: &mut BufferStrideBatch,
     gpu_ops: &mut Vec<RecordedGpuOp>,
 ) -> bool {
     let declared_push_dwords = declared_push_constant_dwords(
@@ -418,8 +451,8 @@ pub(crate) fn emit_dispatch_bindings(
         pso_root_layout: state.pso_root_layout.as_ref(),
         bound_sampler_heap: state.bound_sampler_heap,
     };
-    let (writes, sampler_heap) = build_root_descriptor_writes(ctx, desc_cache, &root_inputs);
-    emit_root_bindings_with_writes(&root_inputs, writes, sampler_heap, gpu_ops);
+    let built = build_root_descriptor_writes(ctx, desc_cache, &root_inputs);
+    emit_root_bindings_with_writes(&root_inputs, built, stride_batch, gpu_ops);
     true
 }
 
@@ -427,6 +460,7 @@ pub(crate) fn emit_dispatch_ops(
     ctx: DrawTranslateCtx<'_>,
     desc_cache: &mut DescriptorTableCache,
     state: &RecordedDispatchState,
+    stride_batch: &mut BufferStrideBatch,
     gpu_ops: &mut Vec<RecordedGpuOp>,
 ) -> bool {
     let Some(dev) = ctx.tables.devices.get(&ctx.dev_handle) else {
@@ -450,7 +484,7 @@ pub(crate) fn emit_dispatch_ops(
     } else {
         [state.group_x, state.group_y, state.group_z]
     };
-    if emit_dispatch_bindings(ctx, desc_cache, pipeline, state, gpu_ops) {
+    if emit_dispatch_bindings(ctx, desc_cache, pipeline, state, stride_batch, gpu_ops) {
         gpu_ops.push(RecordedGpuOp::Dispatch(DispatchOp {
             group_x,
             group_y,

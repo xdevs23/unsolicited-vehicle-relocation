@@ -112,7 +112,7 @@ fn collect_table_raw_uma_slices(
         }
     }
     desc_cache.visit_resource_tables(tables, bindings, live_guest_mem, |desc| {
-        if let CbvSrvUavDescriptor::RawUmaBuffer { gpu_va, size } = desc
+        if let CbvSrvUavDescriptor::RawUmaBuffer { gpu_va, size, .. } = desc
             && gpu_va != 0
             && size > 0
         {

@@ -224,36 +224,33 @@ fn decode_gfx10_vsharp_with_stride_zero_stride_and_vertex_rejection() {
             is_uav: false,
         })
     });
-    assert_eq!(
-        mapped,
+    let buf_slot = |resource_handle, offset, size, stride| {
         Some(DescriptorSlotState::Valid(CbvSrvUavDescriptor::Buffer {
-            resource_handle: 77,
-            offset: 128,
-            size: 480,
+            resource_handle,
+            offset,
+            size,
             is_uav: false,
+            stride,
         }))
-    );
-
-    let unmapped = decode_raw_descriptor_bytes_with_va(raw_strided, |_| None);
-    assert_eq!(
-        unmapped,
+    };
+    let uma_slot = |gpu_va, size, stride| {
         Some(DescriptorSlotState::Valid(
             CbvSrvUavDescriptor::RawUmaBuffer {
-                gpu_va: va,
-                size: 480,
-            }
+                gpu_va,
+                size,
+                stride,
+            },
         ))
+    };
+    assert_eq!(mapped, buf_slot(77, 128, 480, 16));
+    assert_eq!(
+        decode_raw_descriptor_bytes_with_va(raw_strided, |_| None),
+        uma_slot(va, 480, 16)
     );
-
     let raw_unstrided = encode_vsharp(va, 0, 1024, 0x0002_403C);
     assert_eq!(
         decode_raw_descriptor_bytes_with_va(raw_unstrided, |_| None),
-        Some(DescriptorSlotState::Valid(
-            CbvSrvUavDescriptor::RawUmaBuffer {
-                gpu_va: va,
-                size: 1024,
-            }
-        ))
+        uma_slot(va, 1024, 0)
     );
 
     assert_eq!(
@@ -308,44 +305,30 @@ fn mixed_table_bounded_scan_skips_zeroed_and_non_descriptor_slots_while_unbounde
     let trailing_vsharp = encode_vsharp(mapped_va + 256, 0, 128, 0x0002_403C);
     assert!(ring_mem.write_at(4 * inc_usize, &trailing_vsharp));
 
+    let buf_entry = |offset, size, stride| CbvSrvUavDescriptor::Buffer {
+        resource_handle: mapped_buf.handle,
+        offset,
+        size,
+        is_uav: false,
+        stride,
+    };
+    let img_entry = CbvSrvUavDescriptor::Image {
+        resource_handle: srv_tex.handle,
+        is_uav: false,
+        view: None,
+    };
     {
         let Ok(t) = m.inner.lock_tables() else {
             panic!("tables lock poisoned");
         };
-        let expected = vec![
-            (
-                1,
-                CbvSrvUavDescriptor::Image {
-                    resource_handle: srv_tex.handle,
-                    is_uav: false,
-                    view: None,
-                },
-            ),
-            (
-                2,
-                CbvSrvUavDescriptor::Buffer {
-                    resource_handle: mapped_buf.handle,
-                    offset: 64,
-                    size: 480,
-                    is_uav: false,
-                },
-            ),
-        ];
+        let expected = vec![(1, img_entry), (2, buf_entry(64, 480, 16))];
         let mut cache = DescriptorTableCache::new(&t, dev.handle);
         assert_eq!(
             cache.get_or_scan(&t, ring_gpu, true, Some(3)).as_ref(),
             expected.as_slice()
         );
         let mut expected_all = expected.clone();
-        expected_all.push((
-            4,
-            CbvSrvUavDescriptor::Buffer {
-                resource_handle: mapped_buf.handle,
-                offset: 256,
-                size: 128,
-                is_uav: false,
-            },
-        ));
+        expected_all.push((4, buf_entry(256, 128, 0)));
         assert_eq!(
             cache.get_or_scan(&t, ring_gpu, true, Some(6)).as_ref(),
             expected_all.as_slice()
@@ -364,19 +347,13 @@ fn mixed_table_bounded_scan_skips_zeroed_and_non_descriptor_slots_while_unbounde
                 .get_or_scan(&t, ring_gpu, true, Some(3))
                 .as_ref(),
             &[
-                (
-                    1,
-                    CbvSrvUavDescriptor::Image {
-                        resource_handle: srv_tex.handle,
-                        is_uav: false,
-                        view: None,
-                    },
-                ),
+                (1, img_entry),
                 (
                     2,
                     CbvSrvUavDescriptor::RawUmaBuffer {
                         gpu_va: uma_va,
                         size: 480,
+                        stride: 16,
                     },
                 ),
             ]

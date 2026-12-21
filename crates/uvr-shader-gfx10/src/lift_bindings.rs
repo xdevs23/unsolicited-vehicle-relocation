@@ -3,9 +3,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use uvr_shader_core::{
-    BindingCount, GLOBAL_VA_TABLE_BINDING, GLOBAL_VA_TABLE_DESCRIPTOR_SET, IrBlock, IrErrorKind,
-    IrOp, ResourceBinding, ResourceKind, SAMPLER_HEAP_BINDING, SAMPLER_HEAP_DESCRIPTOR_SET,
-    SamplerDesc, SamplerRef, ShaderError, resource_heap_fallback_binding_in_group,
+    BUFFER_STRIDE_TABLE_BINDING, BUFFER_STRIDE_TABLE_DESCRIPTOR_SET, BindingCount,
+    GLOBAL_VA_TABLE_BINDING, GLOBAL_VA_TABLE_DESCRIPTOR_SET, IrBlock, IrErrorKind, IrOp,
+    ResourceBinding, ResourceKind, SAMPLER_HEAP_BINDING, SAMPLER_HEAP_DESCRIPTOR_SET, SamplerDesc,
+    SamplerRef, ShaderError, resource_heap_fallback_binding_in_group,
 };
 
 use crate::descriptor_flow::ResolvedBindings;
@@ -67,6 +68,7 @@ struct UsedBindings {
     samplers: BTreeSet<u32>,
     uses_sampler_heap: bool,
     uses_global_va_table: bool,
+    uses_buffer_stride_table: bool,
     storage_textures: BTreeSet<u32>,
 }
 
@@ -77,6 +79,9 @@ fn collect_used_bindings(blocks: &[IrBlock]) -> UsedBindings {
             match inst.op {
                 IrOp::BufferLoad { binding_index, .. } => {
                     usage.read_buffers.extend([binding_index]);
+                }
+                IrOp::BufferStride { .. } => {
+                    usage.uses_buffer_stride_table = true;
                 }
                 IrOp::BufferStore { binding_index, .. }
                 | IrOp::BufferAtomic { binding_index, .. }
@@ -240,6 +245,14 @@ fn append_special_bindings(bindings: &mut Vec<ResourceBinding>, usage: &UsedBind
             GLOBAL_VA_TABLE_DESCRIPTOR_SET,
             GLOBAL_VA_TABLE_BINDING,
             ResourceKind::GlobalVaTable,
+            BindingCount::Fixed(1),
+        ));
+    }
+    if usage.uses_buffer_stride_table && !bindings.iter().any(|b| b.kind.is_buffer_stride_table()) {
+        bindings.push(ResourceBinding::new(
+            BUFFER_STRIDE_TABLE_DESCRIPTOR_SET,
+            BUFFER_STRIDE_TABLE_BINDING,
+            ResourceKind::BufferStrideTable,
             BindingCount::Fixed(1),
         ));
     }

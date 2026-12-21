@@ -5,12 +5,13 @@ use uvr_gfx_core::{
     DrawMeshTasksIndirectOp, GpuFeatureFlags, PrimitiveTopology, RecordedGpuOp,
 };
 
+use crate::buffer_stride_table::BufferStrideBatch;
 use crate::descriptor_table_cache::DescriptorTableCache;
 use crate::queue_ops::{
     ActiveRenderPass, WrittenResources, close_active_pass, collect_draw_written_resources,
     collect_uav_image_writes,
 };
-use crate::queue_ops_draw::{DrawTranslateCtx, emit_dispatch_bindings, emit_draw_ops};
+use crate::queue_ops_draw::{DrawEmitOut, DrawTranslateCtx, emit_dispatch_bindings, emit_draw_ops};
 use crate::state::{
     IndirectActionKind, ObjectTables, RecordedIndirectState, RecordedIndirectTarget,
 };
@@ -31,11 +32,12 @@ pub(super) struct IndirectTranslateTarget<'a> {
     pub live_guest_mem: bool,
 }
 
-struct IndirectEmitOut<'a> {
-    desc_cache: &'a mut DescriptorTableCache,
-    active_pass: &'a mut Option<ActiveRenderPass>,
-    gpu_ops: &'a mut Vec<RecordedGpuOp>,
-    written: &'a mut WrittenResources,
+pub(super) struct IndirectEmitOut<'a> {
+    pub desc_cache: &'a mut DescriptorTableCache,
+    pub active_pass: &'a mut Option<ActiveRenderPass>,
+    pub stride_batch: &'a mut BufferStrideBatch,
+    pub gpu_ops: &'a mut Vec<RecordedGpuOp>,
+    pub written: &'a mut WrittenResources,
 }
 
 #[derive(Clone, Copy)]
@@ -147,7 +149,14 @@ fn emit_indirect_compute(
         global_va_table: target.global_va_table,
         live_guest_mem: target.live_guest_mem,
     };
-    if !emit_dispatch_bindings(ctx, out.desc_cache, pipeline, state, out.gpu_ops) {
+    if !emit_dispatch_bindings(
+        ctx,
+        out.desc_cache,
+        pipeline,
+        state,
+        out.stride_batch,
+        out.gpu_ops,
+    ) {
         return;
     }
     for idx in 0..dispatch_count {
@@ -256,15 +265,13 @@ fn emit_indirect_graphics(
         global_va_table: target.global_va_table,
         live_guest_mem: target.live_guest_mem,
     };
-    if emit_draw_ops(
-        ctx,
-        out.desc_cache,
-        target.op_index,
-        state,
-        draw_cmd,
-        out.active_pass,
-        out.gpu_ops,
-    ) {
+    let mut draw_out = DrawEmitOut {
+        desc_cache: out.desc_cache,
+        active_pass: out.active_pass,
+        stride_batch: out.stride_batch,
+        gpu_ops: out.gpu_ops,
+    };
+    if emit_draw_ops(ctx, target.op_index, state, draw_cmd, &mut draw_out) {
         collect_draw_written_resources(
             tables,
             out.desc_cache,
@@ -279,10 +286,7 @@ pub(super) fn translate_execute_indirect(
     tables: &mut ObjectTables,
     target: IndirectTranslateTarget<'_>,
     indirect: &RecordedIndirectState,
-    desc_cache: &mut DescriptorTableCache,
-    active_pass: &mut Option<ActiveRenderPass>,
-    gpu_ops: &mut Vec<RecordedGpuOp>,
-    written: &mut WrittenResources,
+    out: &mut IndirectEmitOut<'_>,
 ) {
     let Some((byte_stride, action_kind, has_prefix_args)) = tables
         .command_signatures
@@ -338,12 +342,6 @@ pub(super) fn translate_execute_indirect(
         None => None,
     };
 
-    let mut out = IndirectEmitOut {
-        desc_cache,
-        active_pass,
-        gpu_ops,
-        written,
-    };
     if matches!(action_kind, IndirectActionKind::Dispatch) {
         emit_indirect_compute(
             tables,
@@ -355,7 +353,7 @@ pub(super) fn translate_execute_indirect(
                 byte_stride,
                 has_count_buffer: count_buffer.is_some(),
             },
-            &mut out,
+            out,
         );
         return;
     }
@@ -370,7 +368,7 @@ pub(super) fn translate_execute_indirect(
             arg_buffer_size,
             count_buffer,
         },
-        &mut out,
+        out,
     );
 }
 

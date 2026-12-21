@@ -239,13 +239,29 @@ pub fn lift_smem(
     )
 }
 
-fn buffer_index_stride_bytes(ctx: &LiftContext<'_>, binding_index: u32, dwords: u8) -> u32 {
+fn emit_buffer_index_stride(
+    ctx: &mut LiftContext<'_>,
+    block: BlockId,
+    binding_index: u32,
+    dwords: u8,
+) -> ValueId {
     let is_cbv = ctx
         .container
         .bindings
         .iter()
         .any(|b| b.binding == binding_index && b.kind == ResourceKind::UniformBuffer);
-    if is_cbv { 16 } else { u32::from(dwords) * 4 }
+    if is_cbv {
+        ctx.ssa.emit_const(ScalarType::U32, 16)
+    } else {
+        ctx.ssa.emit(
+            block,
+            IrType::Scalar(ScalarType::U32),
+            IrOp::BufferStride {
+                binding_index,
+                fallback_stride: u32::from(dwords) * 4,
+            },
+        )
+    }
 }
 
 pub fn compute_buffer_offset(
@@ -258,15 +274,14 @@ pub fn compute_buffer_offset(
     let mut off = ctx.ssa.emit_const(ScalarType::U32, u64::from(args.offset));
     if args.idxen {
         let vindex = ctx.ssa.read_reg(RegKey::Vgpr(args.vaddr), block);
-        let stride = buffer_index_stride_bytes(ctx, binding_index, dwords);
-        let stride_const = ctx.ssa.emit_const(ScalarType::U32, u64::from(stride));
+        let stride_val = emit_buffer_index_stride(ctx, block, binding_index, dwords);
         let scaled = ctx.ssa.emit(
             block,
             IrType::Scalar(ScalarType::U32),
             IrOp::Binary {
                 op: BinaryOp::Mul,
                 lhs: vindex,
-                rhs: stride_const,
+                rhs: stride_val,
             },
         );
         off = add_u32(ctx, block, off, scaled);

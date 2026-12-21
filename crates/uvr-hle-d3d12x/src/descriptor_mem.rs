@@ -18,6 +18,8 @@ use crate::state::{CbvSrvUavDescriptor, DescriptorHeapState, ResourceState};
 use crate::va_map::GpuVaMap;
 
 const TAGGED_DESCRIPTOR_MAGIC: u32 = 0x5556_5244;
+const TAGGED_KIND_MASK: u32 = 0xFF;
+const TAGGED_STRIDE_SHIFT: u32 = 8;
 const KIND_BUFFER: u32 = 1;
 const KIND_RAW_UMA_BUFFER: u32 = 2;
 const KIND_IMAGE_SRV: u32 = 3;
@@ -95,39 +97,43 @@ impl TaggedGuestDescriptor {
                 offset,
                 size,
                 is_uav,
+                stride,
             }) => {
-                let kind = if is_uav { KIND_BUFFER_UAV } else { KIND_BUFFER };
+                let kind = (stride << TAGGED_STRIDE_SHIFT)
+                    | if is_uav { KIND_BUFFER_UAV } else { KIND_BUFFER };
                 Self::new(kind, resource_handle, offset, size)
             }
-            Some(CbvSrvUavDescriptor::RawUmaBuffer { gpu_va, size }) => {
-                Self::new(KIND_RAW_UMA_BUFFER, gpu_va, size, 0)
-            }
-            Some(CbvSrvUavDescriptor::Image {
-                resource_handle,
-                is_uav: true,
-                view: None,
-            }) => Self::new(KIND_IMAGE_UAV, resource_handle, 0, 0),
-            Some(CbvSrvUavDescriptor::Image {
-                resource_handle,
-                is_uav: true,
-                view: Some(spec),
+            Some(CbvSrvUavDescriptor::RawUmaBuffer {
+                gpu_va,
+                size,
+                stride,
             }) => {
-                let (field1, field2) = pack_image_view_fields(spec);
-                Self::new(KIND_IMAGE_UAV_VIEW, resource_handle, field1, field2)
+                let kind = (stride << TAGGED_STRIDE_SHIFT) | KIND_RAW_UMA_BUFFER;
+                Self::new(kind, gpu_va, size, 0)
             }
             Some(CbvSrvUavDescriptor::Image {
                 resource_handle,
-                is_uav: false,
-                view: None,
-            }) => Self::new(KIND_IMAGE_SRV, resource_handle, 0, 0),
-            Some(CbvSrvUavDescriptor::Image {
-                resource_handle,
-                is_uav: false,
-                view: Some(spec),
-            }) => {
-                let (field1, field2) = pack_image_view_fields(spec);
-                Self::new(KIND_IMAGE_SRV_VIEW, resource_handle, field1, field2)
-            }
+                is_uav,
+                view,
+            }) => match view {
+                None => {
+                    let kind = if is_uav {
+                        KIND_IMAGE_UAV
+                    } else {
+                        KIND_IMAGE_SRV
+                    };
+                    Self::new(kind, resource_handle, 0, 0)
+                }
+                Some(spec) => {
+                    let kind = if is_uav {
+                        KIND_IMAGE_UAV_VIEW
+                    } else {
+                        KIND_IMAGE_SRV_VIEW
+                    };
+                    let (field1, field2) = pack_image_view_fields(spec);
+                    Self::new(kind, resource_handle, field1, field2)
+                }
+            },
             None => Self::new(KIND_NULL, 0, 0, 0),
         }
     }
@@ -146,36 +152,40 @@ impl TaggedGuestDescriptor {
         if self.magic != TAGGED_DESCRIPTOR_MAGIC {
             return None;
         }
-        match self.kind {
+        let base_kind = self.kind & TAGGED_KIND_MASK;
+        let stride = self.kind >> TAGGED_STRIDE_SHIFT;
+        match base_kind {
             KIND_BUFFER | KIND_BUFFER_UAV => {
                 Some(DescriptorSlotState::Valid(CbvSrvUavDescriptor::Buffer {
                     resource_handle: self.field0,
                     offset: self.field1,
                     size: self.field2,
-                    is_uav: self.kind == KIND_BUFFER_UAV,
+                    is_uav: base_kind == KIND_BUFFER_UAV,
+                    stride,
                 }))
             }
             KIND_RAW_UMA_BUFFER => Some(DescriptorSlotState::Valid(
                 CbvSrvUavDescriptor::RawUmaBuffer {
                     gpu_va: self.field0,
                     size: self.field1,
+                    stride,
                 },
             )),
-            KIND_IMAGE_SRV | KIND_IMAGE_UAV => {
+            KIND_IMAGE_SRV | KIND_IMAGE_UAV if stride == 0 => {
                 Some(DescriptorSlotState::Valid(CbvSrvUavDescriptor::Image {
                     resource_handle: self.field0,
-                    is_uav: self.kind == KIND_IMAGE_UAV,
+                    is_uav: base_kind == KIND_IMAGE_UAV,
                     view: None,
                 }))
             }
-            KIND_IMAGE_SRV_VIEW | KIND_IMAGE_UAV_VIEW => {
+            KIND_IMAGE_SRV_VIEW | KIND_IMAGE_UAV_VIEW if stride == 0 => {
                 Some(DescriptorSlotState::Valid(CbvSrvUavDescriptor::Image {
                     resource_handle: self.field0,
-                    is_uav: self.kind == KIND_IMAGE_UAV_VIEW,
+                    is_uav: base_kind == KIND_IMAGE_UAV_VIEW,
                     view: Some(unpack_image_view_fields(self.field1, self.field2)),
                 }))
             }
-            KIND_NULL => Some(DescriptorSlotState::Null),
+            KIND_NULL if stride == 0 => Some(DescriptorSlotState::Null),
             _ => None,
         }
     }
@@ -208,6 +218,7 @@ fn decode_gfx10_buffer_descriptor(
     if gpu_va < MIN_GFX10_BUFFER_VA {
         return None;
     }
+    let stride = (w1 >> GFX10_STRIDE_SHIFT) & GFX10_STRIDE_MASK;
     let oob_select = (w3 >> GFX10_BUF_OOB_SELECT_SHIFT) & 0x3;
     if oob_select == 2 {
         let target = resolve_va(gpu_va)?;
@@ -223,6 +234,7 @@ fn decode_gfx10_buffer_descriptor(
             offset: target.offset,
             size,
             is_uav: false,
+            stride,
         }));
     }
     if w2 == 0 {
@@ -230,7 +242,6 @@ fn decode_gfx10_buffer_descriptor(
     }
     let byte_size = match oob_select {
         0 | 1 => {
-            let stride = (w1 >> GFX10_STRIDE_SHIFT) & GFX10_STRIDE_MASK;
             if stride == 0 {
                 u64::from(w2)
             } else {
@@ -249,10 +260,12 @@ fn decode_gfx10_buffer_descriptor(
             offset: target.offset,
             size: byte_size,
             is_uav: false,
+            stride,
         },
         None => CbvSrvUavDescriptor::RawUmaBuffer {
             gpu_va,
             size: byte_size,
+            stride,
         },
     };
     Some(DescriptorSlotState::Valid(desc))
@@ -284,11 +297,7 @@ fn decode_gfx10_image_descriptor(
     let last_mip = (w3 >> GFX10_IMG_LAST_LEVEL_SHIFT) & 0xF;
     let max_mip = w5 & 0xF;
     let mip_count = if base_mip > 0 || last_mip > 0 {
-        if last_mip >= base_mip {
-            last_mip - base_mip + 1
-        } else {
-            0
-        }
+        last_mip.checked_sub(base_mip).map_or(0, |d| d + 1)
     } else {
         u32::from(max_mip > 0)
     };
@@ -296,11 +305,7 @@ fn decode_gfx10_image_descriptor(
         let base_array = (w4 >> GFX10_IMG_BASE_ARRAY_SHIFT) & GFX10_IMG_ARRAY_MASK;
         let last_array = w4 & GFX10_IMG_ARRAY_MASK;
         let count = if base_array > 0 || last_array > 0 {
-            if last_array >= base_array {
-                last_array - base_array + 1
-            } else {
-                0
-            }
+            last_array.checked_sub(base_array).map_or(0, |d| d + 1)
         } else {
             0
         };

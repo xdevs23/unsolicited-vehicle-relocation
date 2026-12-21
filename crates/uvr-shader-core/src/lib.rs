@@ -26,6 +26,11 @@ pub use stage::{
 };
 pub use target::{LoweringFeatureFlags, LoweringTarget};
 pub use user_data::{
+    BUFFER_STRIDE_TABLE_BINDING, BUFFER_STRIDE_TABLE_DESCRIPTOR_SET,
+    BUFFER_STRIDE_TABLE_ENTRY_BINDING_DWORD, BUFFER_STRIDE_TABLE_ENTRY_BYTES,
+    BUFFER_STRIDE_TABLE_ENTRY_DWORDS, BUFFER_STRIDE_TABLE_ENTRY_STRIDE_DWORD,
+    BUFFER_STRIDE_TABLE_HEADER_BYTES, BUFFER_STRIDE_TABLE_HEADER_DWORDS,
+    BUFFER_STRIDE_TABLE_HEADER_ENTRY_COUNT_DWORD, BufferStrideTableEntry,
     COMPUTE_SPILL_TABLE_FIRST_SGPR, D3D12_MAX_ROOT_COST, DESCRIPTOR_BINDING_PARAM_STRIDE,
     GLOBAL_VA_TABLE_BINDING, GLOBAL_VA_TABLE_DESCRIPTOR_SET, GLOBAL_VA_TABLE_ENTRY_BYTES,
     GLOBAL_VA_TABLE_ENTRY_DWORDS, GLOBAL_VA_TABLE_ENTRY_GUEST_END_DWORD,
@@ -34,7 +39,7 @@ pub use user_data::{
     GLOBAL_VA_TABLE_HEADER_ENTRY_COUNT_DWORD, GlobalVaTableEntry, GlobalVaTableHeader,
     RESOURCE_HEAP_FALLBACK_LANES, RootArgumentKind, RootArgumentLayout, SAMPLER_HEAP_BINDING,
     SAMPLER_HEAP_DESCRIPTOR_SET, UserSgprContent, UserSgprLayout, UserSgprSlot,
-    decode_resource_binding, resource_heap_fallback_binding,
+    decode_resource_binding, pack_buffer_stride_table, resource_heap_fallback_binding,
     resource_heap_fallback_binding_in_group,
 };
 use uvr_gfx_core::{ImageComponentType, ImageViewKind, PipelineResolverFactory};

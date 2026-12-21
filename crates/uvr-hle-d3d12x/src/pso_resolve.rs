@@ -214,6 +214,7 @@ struct ResolvedPipelineEntry {
     inline_samplers: Option<Vec<InlineSamplerBinding>>,
     uses_sampler_heap: bool,
     uses_global_va_table: bool,
+    uses_buffer_stride_table: bool,
     workgroup_size: Option<[u32; 3]>,
 }
 
@@ -306,6 +307,57 @@ fn run_pipeline_jobs_parallel(
     merged
 }
 
+fn store_resolved_entries(
+    inner: &D3D12XInner,
+    dev_handle: u64,
+    newly_resolved: Vec<ResolvedPipelineEntry>,
+) {
+    if newly_resolved.is_empty() {
+        return;
+    }
+    let Ok(mut tables) = inner.lock_tables() else {
+        return;
+    };
+    let Some(dev) = tables.devices.get_mut(&dev_handle) else {
+        return;
+    };
+    for entry in newly_resolved {
+        dev.resolved_pipelines.extend([(entry.key, entry.handle)]);
+        if let Some(descriptor_slots) = entry.descriptor_slots {
+            dev.pipeline_descriptor_slots
+                .extend([(entry.handle, descriptor_slots)]);
+        }
+        if let Some(sampler_slots) = entry.sampler_slots {
+            dev.pipeline_sampler_slots
+                .extend([(entry.handle, sampler_slots)]);
+        }
+        if let Some(table_slot_limits) = entry.table_slot_limits {
+            dev.pipeline_table_slot_limits
+                .extend([(entry.handle, table_slot_limits)]);
+        }
+        if let Some(sampler_table_slot_limits) = entry.sampler_table_slot_limits {
+            dev.pipeline_sampler_table_slot_limits
+                .extend([(entry.handle, sampler_table_slot_limits)]);
+        }
+        if let Some(inline_samplers) = entry.inline_samplers
+            && !inline_samplers.is_empty()
+        {
+            dev.pipeline_inline_samplers
+                .extend([(entry.handle, inline_samplers)]);
+        }
+        dev.pipeline_uses_sampler_heap
+            .extend([(entry.handle, entry.uses_sampler_heap)]);
+        dev.pipeline_uses_global_va_table
+            .extend([(entry.handle, entry.uses_global_va_table)]);
+        dev.pipeline_uses_buffer_stride_table
+            .extend([(entry.handle, entry.uses_buffer_stride_table)]);
+        if let Some(local_size) = entry.workgroup_size {
+            dev.pipeline_workgroup_sizes
+                .extend([(entry.handle, local_size)]);
+        }
+    }
+}
+
 fn apply_resolved_outcomes(
     inner: &D3D12XInner,
     dev_handle: u64,
@@ -337,6 +389,8 @@ fn apply_resolved_outcomes(
                 let inline_samplers = resolver.pipeline_inline_samplers(outcome.handle);
                 let uses_sampler_heap = resolver.pipeline_uses_sampler_heap(outcome.handle);
                 let uses_global_va_table = resolver.pipeline_uses_global_va_table(outcome.handle);
+                let uses_buffer_stride_table =
+                    resolver.pipeline_uses_buffer_stride_table(outcome.handle);
                 let workgroup_size = resolver.compute_workgroup_size(outcome.handle);
                 newly_resolved.push(ResolvedPipelineEntry {
                     key: (job.descriptor.pipeline_digest, job.variant.clone()),
@@ -348,6 +402,7 @@ fn apply_resolved_outcomes(
                     inline_samplers,
                     uses_sampler_heap,
                     uses_global_va_table,
+                    uses_buffer_stride_table,
                     workgroup_size,
                 });
             }
@@ -367,44 +422,7 @@ fn apply_resolved_outcomes(
             }
         }
     }
-    if !newly_resolved.is_empty()
-        && let Ok(mut tables) = inner.lock_tables()
-        && let Some(dev) = tables.devices.get_mut(&dev_handle)
-    {
-        for entry in newly_resolved {
-            dev.resolved_pipelines.extend([(entry.key, entry.handle)]);
-            if let Some(descriptor_slots) = entry.descriptor_slots {
-                dev.pipeline_descriptor_slots
-                    .extend([(entry.handle, descriptor_slots)]);
-            }
-            if let Some(sampler_slots) = entry.sampler_slots {
-                dev.pipeline_sampler_slots
-                    .extend([(entry.handle, sampler_slots)]);
-            }
-            if let Some(table_slot_limits) = entry.table_slot_limits {
-                dev.pipeline_table_slot_limits
-                    .extend([(entry.handle, table_slot_limits)]);
-            }
-            if let Some(sampler_table_slot_limits) = entry.sampler_table_slot_limits {
-                dev.pipeline_sampler_table_slot_limits
-                    .extend([(entry.handle, sampler_table_slot_limits)]);
-            }
-            if let Some(inline_samplers) = entry.inline_samplers
-                && !inline_samplers.is_empty()
-            {
-                dev.pipeline_inline_samplers
-                    .extend([(entry.handle, inline_samplers)]);
-            }
-            dev.pipeline_uses_sampler_heap
-                .extend([(entry.handle, entry.uses_sampler_heap)]);
-            dev.pipeline_uses_global_va_table
-                .extend([(entry.handle, entry.uses_global_va_table)]);
-            if let Some(local_size) = entry.workgroup_size {
-                dev.pipeline_workgroup_sizes
-                    .extend([(entry.handle, local_size)]);
-            }
-        }
-    }
+    store_resolved_entries(inner, dev_handle, newly_resolved);
     if any_newly_compiled
         && !any_scheduled_in_job
         && let Err(err) = resolver.schedule_cache_snapshot()

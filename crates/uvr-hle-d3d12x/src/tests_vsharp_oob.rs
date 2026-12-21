@@ -47,6 +47,7 @@ fn decode_gfx10_buffer_descriptor_honors_oob_select_resource_level_and_add_tid()
             CbvSrvUavDescriptor::RawUmaBuffer {
                 gpu_va: va,
                 size: 160,
+                stride: 16,
             }
         ))
     );
@@ -57,6 +58,7 @@ fn decode_gfx10_buffer_descriptor_honors_oob_select_resource_level_and_add_tid()
             CbvSrvUavDescriptor::RawUmaBuffer {
                 gpu_va: va,
                 size: 384,
+                stride: 32,
             }
         ))
     );
@@ -75,6 +77,7 @@ fn decode_gfx10_buffer_descriptor_honors_oob_select_resource_level_and_add_tid()
             offset: 256,
             size: 3840,
             is_uav: false,
+            stride: 64,
         }))
     );
     let oob3 = encode_vsharp_bytes(va, 64, 512, base_w3 | (3u32 << 28));
@@ -84,6 +87,7 @@ fn decode_gfx10_buffer_descriptor_honors_oob_select_resource_level_and_add_tid()
             CbvSrvUavDescriptor::RawUmaBuffer {
                 gpu_va: va,
                 size: 512,
+                stride: 64,
             }
         ))
     );

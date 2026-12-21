@@ -82,6 +82,7 @@ pub enum ResourceKind {
     InlineSampler(SamplerDesc),
     SamplerHeap,
     GlobalVaTable,
+    BufferStrideTable,
 }
 
 impl ResourceKind {
@@ -98,6 +99,11 @@ impl ResourceKind {
     #[must_use]
     pub const fn is_global_va_table(self) -> bool {
         matches!(self, Self::GlobalVaTable)
+    }
+
+    #[must_use]
+    pub const fn is_buffer_stride_table(self) -> bool {
+        matches!(self, Self::BufferStrideTable)
     }
 
     #[must_use]

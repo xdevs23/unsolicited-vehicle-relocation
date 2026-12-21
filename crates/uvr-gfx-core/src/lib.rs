@@ -3,6 +3,7 @@
 
 use std::sync::Arc;
 
+pub mod buffer_stride_table;
 pub mod capabilities;
 pub mod command;
 pub mod error;
@@ -23,6 +24,13 @@ pub mod sync;
 #[cfg(test)]
 mod tests;
 
+pub use buffer_stride_table::{
+    BUFFER_STRIDE_TABLE_BINDING, BUFFER_STRIDE_TABLE_DESCRIPTOR_SET,
+    BUFFER_STRIDE_TABLE_ENTRY_BINDING_DWORD, BUFFER_STRIDE_TABLE_ENTRY_BYTES,
+    BUFFER_STRIDE_TABLE_ENTRY_DWORDS, BUFFER_STRIDE_TABLE_ENTRY_STRIDE_DWORD,
+    BUFFER_STRIDE_TABLE_HEADER_BYTES, BUFFER_STRIDE_TABLE_HEADER_DWORDS,
+    BUFFER_STRIDE_TABLE_HEADER_ENTRY_COUNT_DWORD, BufferStrideTableEntry, pack_buffer_stride_table,
+};
 pub use capabilities::{
     Alignment, ApiVersion, DeviceKind, DeviceLimits, DriverIdentity, GpuCapabilities,
     GpuFeatureFlags, MemoryBudget, MemoryBudgetSnapshot, MemoryHeapInfo, MemoryPressure,

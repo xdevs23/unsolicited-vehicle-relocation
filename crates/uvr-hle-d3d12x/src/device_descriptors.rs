@@ -137,11 +137,13 @@ pub fn handle_create_cbv(
                     offset,
                     size: u64::from(desc.size_in_bytes),
                     is_uav: false,
+                    stride: 0,
                 })
             } else if desc.size_in_bytes > 0 {
                 Some(CbvSrvUavDescriptor::RawUmaBuffer {
                     gpu_va: desc.buffer_location,
                     size: u64::from(desc.size_in_bytes),
+                    stride: 0,
                 })
             } else {
                 None
@@ -269,12 +271,12 @@ pub fn handle_create_srv_or_uav(
     let view = res_handle.and_then(|resource_handle| {
         let res = tables.resources.get(&resource_handle)?;
         if res.desc.dimension == D3D12_RESOURCE_DIMENSION_BUFFER {
-            let (offset, size) = if is_uav {
-                uav_desc.map_or((0, res.byte_size), |desc| {
+            let (offset, size, stride) = if is_uav {
+                uav_desc.map_or((0, res.byte_size, 0), |desc| {
                     decode_buffer_uav_range(&desc, res.byte_size)
                 })
             } else {
-                srv_desc.map_or((0, res.byte_size), |desc| {
+                srv_desc.map_or((0, res.byte_size, 0), |desc| {
                     decode_buffer_srv_range(&desc, res.byte_size)
                 })
             };
@@ -283,6 +285,7 @@ pub fn handle_create_srv_or_uav(
                 offset,
                 size,
                 is_uav,
+                stride,
             })
         } else {
             let view = if is_uav {

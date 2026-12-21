@@ -68,6 +68,7 @@ const fn is_side_effecting(op: &IrOp) -> bool {
         | IrOp::Insert { .. }
         | IrOp::Phi { .. }
         | IrOp::BufferLoad { .. }
+        | IrOp::BufferStride { .. }
         | IrOp::GlobalLoad { .. }
         | IrOp::ImageSample { .. }
         | IrOp::ImageGather { .. }

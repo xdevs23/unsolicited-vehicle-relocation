@@ -145,6 +145,7 @@ fn assert_live_memcpy_results(
                         offset: 128,
                         size: 256,
                         is_uav: false,
+                        stride: 0,
                     },
                 ),
                 (
@@ -152,6 +153,7 @@ fn assert_live_memcpy_results(
                     CbvSrvUavDescriptor::RawUmaBuffer {
                         gpu_va: uma_addr,
                         size: 64,
+                        stride: 0,
                     },
                 ),
                 (
@@ -441,6 +443,7 @@ fn copy_descriptors_and_simple_copy_live_guest_memory_bytes() {
             offset: 64,
             size: 512,
             is_uav: false,
+            stride: 0,
         },
         CbvSrvUavDescriptor::Image {
             resource_handle: srv_tex.handle,

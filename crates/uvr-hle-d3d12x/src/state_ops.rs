@@ -187,10 +187,12 @@ pub enum CbvSrvUavDescriptor {
         offset: u64,
         size: u64,
         is_uav: bool,
+        stride: u32,
     },
     RawUmaBuffer {
         gpu_va: u64,
         size: u64,
+        stride: u32,
     },
     Image {
         resource_handle: u64,

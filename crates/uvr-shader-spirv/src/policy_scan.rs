@@ -85,6 +85,13 @@ pub struct MeshOutputUsage {
     pub set_mesh_outputs: bool,
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum BufferStrideUsage {
+    #[default]
+    Unused,
+    Used,
+}
+
 #[derive(Debug, Default)]
 pub struct ModuleUsage {
     pub subgroup_ops: SubgroupOperationFlags,
@@ -92,6 +99,7 @@ pub struct ModuleUsage {
     pub feature_needs: LoweringFeatureFlags,
     pub uses_shared_memory: bool,
     pub uses_global_memory: bool,
+    pub buffer_stride_table: BufferStrideUsage,
     pub helper_invocation: HelperInvocationUsage,
     pub image_caps: ImageCapabilityUsage,
     pub inputs: BTreeMap<u32, (IrType, InterpolationMode)>,
@@ -117,14 +125,10 @@ fn note_ir_type(usage: &mut ModuleUsage, ty: IrType) {
         IrType::Scalar(s) | IrType::Vector { scalar: s, .. } => s,
     };
     match scalar {
-        ScalarType::F16 => usage.feature_needs.insert(LoweringFeatureFlags::FLOAT16),
-        ScalarType::I16 | ScalarType::U16 => {
-            usage.feature_needs.insert(LoweringFeatureFlags::INT16);
-        }
-        ScalarType::F64 => usage.feature_needs.insert(LoweringFeatureFlags::FLOAT64),
-        ScalarType::I64 | ScalarType::U64 => {
-            usage.feature_needs.insert(LoweringFeatureFlags::INT64);
-        }
+        ScalarType::F16 => usage.feature_needs |= LoweringFeatureFlags::FLOAT16,
+        ScalarType::I16 | ScalarType::U16 => usage.feature_needs |= LoweringFeatureFlags::INT16,
+        ScalarType::F64 => usage.feature_needs |= LoweringFeatureFlags::FLOAT64,
+        ScalarType::I64 | ScalarType::U64 => usage.feature_needs |= LoweringFeatureFlags::INT64,
         ScalarType::Bool | ScalarType::I32 | ScalarType::U32 | ScalarType::F32 => {}
     }
 }
@@ -367,6 +371,7 @@ fn scan_op(
         IrOp::BufferLoad { binding_index, .. } => {
             usage.read_buffers.extend([*binding_index]);
         }
+        IrOp::BufferStride { .. } => usage.buffer_stride_table = BufferStrideUsage::Used,
         IrOp::BufferStore { binding_index, .. }
         | IrOp::BufferAtomic { binding_index, .. }
         | IrOp::BufferAtomicCompareExchange { binding_index, .. } => {
@@ -377,9 +382,8 @@ fn scan_op(
         | IrOp::GlobalAtomic { .. }
         | IrOp::GlobalAtomicCompareExchange { .. } => {
             usage.uses_global_memory = true;
-            usage
-                .feature_needs
-                .insert(LoweringFeatureFlags::BUFFER_DEVICE_ADDRESS | LoweringFeatureFlags::INT64);
+            usage.feature_needs |=
+                LoweringFeatureFlags::BUFFER_DEVICE_ADDRESS | LoweringFeatureFlags::INT64;
         }
         IrOp::SharedLoad { .. }
         | IrOp::SharedStore { .. }
@@ -417,9 +421,7 @@ fn scan_op(
             }
         }
         IrOp::Demote { .. } => {
-            usage
-                .feature_needs
-                .insert(LoweringFeatureFlags::DEMOTE_TO_HELPER);
+            usage.feature_needs |= LoweringFeatureFlags::DEMOTE_TO_HELPER;
         }
         _ => {}
     }
@@ -455,16 +457,16 @@ pub fn scan_module(module: &IrModule) -> Result<ModuleUsage, ShaderError> {
             }
         }
     }
-    if module.bindings.iter().any(|b| b.kind.is_sampler_heap()) {
-        usage
-            .feature_needs
-            .insert(LoweringFeatureFlags::SAMPLER_HEAP_INDEXING);
-    }
-    if module.bindings.iter().any(|b| b.kind.is_global_va_table()) {
-        usage.uses_global_memory = true;
-        usage
-            .feature_needs
-            .insert(LoweringFeatureFlags::BUFFER_DEVICE_ADDRESS | LoweringFeatureFlags::INT64);
+    for b in &module.bindings {
+        if b.kind.is_sampler_heap() {
+            usage.feature_needs |= LoweringFeatureFlags::SAMPLER_HEAP_INDEXING;
+        } else if b.kind.is_global_va_table() {
+            usage.uses_global_memory = true;
+            usage.feature_needs |=
+                LoweringFeatureFlags::BUFFER_DEVICE_ADDRESS | LoweringFeatureFlags::INT64;
+        } else if b.kind.is_buffer_stride_table() {
+            usage.buffer_stride_table = BufferStrideUsage::Used;
+        }
     }
     usage.narrow_broadcast_identities = collect_narrow_broadcast_identities(module, &const_ints);
     for block in &module.blocks {

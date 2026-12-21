@@ -208,20 +208,25 @@ fn placed_srv_buffer_resolves_raw_uma_va_and_existing_placed_buffer() {
         (HRESULT_S_OK, HRESULT_E_INVALIDARG, HRESULT_E_INVALIDARG)
     );
 
-    call_placed_srv(&fx.module, fx.dev, &res_desc, &raw_srv, fx.slot_cpu(0));
-    let expected_raw = CbvSrvUavDescriptor::RawUmaBuffer {
-        gpu_va: raw_va + 128,
-        size: 512,
+    let assert_slot = |slot: usize, expected| {
+        let slot_u64 = u64::try_from(slot).unwrap_or(0);
+        assert_eq!(
+            (
+                tracked_desc(&fx.module, fx.dev.handle, fx.slot_cpu(slot_u64)),
+                decode_slot(&fx.heap_mem, slot),
+            ),
+            (Some(expected), Some(DescriptorSlotState::Valid(expected)))
+        );
     };
-    assert_eq!(
-        tracked_desc(&fx.module, fx.dev.handle, fx.slot_cpu(0)),
-        Some(expected_raw)
+    call_placed_srv(&fx.module, fx.dev, &res_desc, &raw_srv, fx.slot_cpu(0));
+    assert_slot(
+        0,
+        CbvSrvUavDescriptor::RawUmaBuffer {
+            gpu_va: raw_va + 128,
+            size: 512,
+            stride: 32,
+        },
     );
-    assert_eq!(
-        decode_slot(&fx.heap_mem, 0),
-        Some(DescriptorSlotState::Valid(expected_raw))
-    );
-
     let placed_va = 0x0000_0800_0000_0000u64;
     let mut out = 0u64;
     let placed_buf = create_com_obj(
@@ -238,21 +243,16 @@ fn placed_srv_buffer_resolves_raw_uma_va_and_existing_placed_buffer() {
         placed_va + 64,
     );
     call_placed_srv(&fx.module, fx.dev, &res_desc, &existing_srv, fx.slot_cpu(1));
-    let expected_buf = CbvSrvUavDescriptor::Buffer {
-        resource_handle: placed_buf.handle,
-        offset: 64 + 128,
-        size: 512,
-        is_uav: false,
-    };
-    assert_eq!(
-        tracked_desc(&fx.module, fx.dev.handle, fx.slot_cpu(1)),
-        Some(expected_buf)
+    assert_slot(
+        1,
+        CbvSrvUavDescriptor::Buffer {
+            resource_handle: placed_buf.handle,
+            offset: 64 + 128,
+            size: 512,
+            is_uav: false,
+            stride: 32,
+        },
     );
-    assert_eq!(
-        decode_slot(&fx.heap_mem, 1),
-        Some(DescriptorSlotState::Valid(expected_buf))
-    );
-
     fx.module
         .release_com(placed_buf.iface_id, placed_buf.handle);
     fx.release();

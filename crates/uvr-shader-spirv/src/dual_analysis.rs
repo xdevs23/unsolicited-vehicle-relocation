@@ -166,6 +166,7 @@ fn op_produces_dual(
         | IrOp::ImageSample { .. }
         | IrOp::ImageGather { .. } => image_op_produces_dual(op, dual),
         IrOp::Const { .. }
+        | IrOp::BufferStride { .. }
         | IrOp::LoadRootConstant { .. }
         | IrOp::LoadInput { .. }
         | IrOp::IsHelperInvocation

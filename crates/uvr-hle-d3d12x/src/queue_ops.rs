@@ -12,10 +12,11 @@ use uvr_gfx_core::{
     PixelFormat, RecordedGpuOp, RenderingAttachment, RenderingPassOp, RenderingPassSubresourceOp,
 };
 
-use self::indirect::{IndirectTranslateTarget, translate_execute_indirect};
+use self::indirect::{IndirectEmitOut, IndirectTranslateTarget, translate_execute_indirect};
+use crate::buffer_stride_table::BufferStrideBatch;
 use crate::descriptor_table_cache::DescriptorTableCache;
 use crate::queue_ops_copy::{fill_cpu_mirror, translate_copy_op};
-use crate::queue_ops_draw::{DrawTranslateCtx, emit_dispatch_ops, emit_draw_ops};
+use crate::queue_ops_draw::{DrawEmitOut, DrawTranslateCtx, emit_dispatch_ops, emit_draw_ops};
 use crate::state::{
     CbvSrvUavDescriptor, ObjectTables, RecordedCmdOp, RecordedDrawState, RootBindingView,
 };
@@ -379,14 +380,20 @@ fn extract_draw_cmd(op: &RecordedCmdOp) -> Option<(&RecordedDrawState, RecordedG
     }
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct TranslateOpsCtx<'a> {
+    pub dev_handle: u64,
+    pub uma_staging: Option<UmaStagingView<'a>>,
+    pub global_va_table: Option<(BufferHandle, u64)>,
+    pub live_guest_mem: bool,
+}
+
 pub(crate) fn translate_recorded_ops(
     tables: &mut ObjectTables,
-    dev_handle: u64,
+    tctx: TranslateOpsCtx<'_>,
     recorded_ops: &[RecordedCmdOp],
-    uma_staging: Option<UmaStagingView<'_>>,
-    global_va_table: Option<(BufferHandle, u64)>,
-    live_guest_mem: bool,
     desc_cache: &mut DescriptorTableCache,
+    stride_batch: &mut BufferStrideBatch,
 ) -> TranslatedOps {
     let mut gpu_ops = Vec::with_capacity(recorded_ops.len());
     let mut written = WrittenResources::default();
@@ -398,45 +405,47 @@ pub(crate) fn translate_recorded_ops(
         if let Some((state, draw_cmd)) = extract_draw_cmd(op) {
             let ctx = DrawTranslateCtx {
                 tables,
-                dev_handle,
-                uma_staging,
-                global_va_table,
-                live_guest_mem,
+                dev_handle: tctx.dev_handle,
+                uma_staging: tctx.uma_staging,
+                global_va_table: tctx.global_va_table,
+                live_guest_mem: tctx.live_guest_mem,
             };
-            if emit_draw_ops(
-                ctx,
+            let mut draw_out = DrawEmitOut {
                 desc_cache,
-                op_index,
-                state,
-                draw_cmd,
-                &mut active_pass,
-                &mut gpu_ops,
-            ) {
+                active_pass: &mut active_pass,
+                stride_batch,
+                gpu_ops: &mut gpu_ops,
+            };
+            if emit_draw_ops(ctx, op_index, state, draw_cmd, &mut draw_out) {
                 collect_draw_written_resources(
                     tables,
                     desc_cache,
                     state,
-                    live_guest_mem,
+                    tctx.live_guest_mem,
                     &mut written,
                 );
             }
             continue;
         }
         if let RecordedCmdOp::ExecuteIndirect(indirect) = op {
+            let mut ind_out = IndirectEmitOut {
+                desc_cache,
+                active_pass: &mut active_pass,
+                stride_batch,
+                gpu_ops: &mut gpu_ops,
+                written: &mut written,
+            };
             translate_execute_indirect(
                 tables,
                 IndirectTranslateTarget {
-                    dev_handle,
+                    dev_handle: tctx.dev_handle,
                     op_index,
-                    uma_staging,
-                    global_va_table,
-                    live_guest_mem,
+                    uma_staging: tctx.uma_staging,
+                    global_va_table: tctx.global_va_table,
+                    live_guest_mem: tctx.live_guest_mem,
                 },
                 indirect,
-                desc_cache,
-                &mut active_pass,
-                &mut gpu_ops,
-                &mut written,
+                &mut ind_out,
             );
             continue;
         }
@@ -445,17 +454,17 @@ pub(crate) fn translate_recorded_ops(
             RecordedCmdOp::Dispatch(state) => {
                 let ctx = DrawTranslateCtx {
                     tables,
-                    dev_handle,
-                    uma_staging,
-                    global_va_table,
-                    live_guest_mem,
+                    dev_handle: tctx.dev_handle,
+                    uma_staging: tctx.uma_staging,
+                    global_va_table: tctx.global_va_table,
+                    live_guest_mem: tctx.live_guest_mem,
                 };
-                if emit_dispatch_ops(ctx, desc_cache, state, &mut gpu_ops) {
+                if emit_dispatch_ops(ctx, desc_cache, state, stride_batch, &mut gpu_ops) {
                     collect_uav_image_writes(
                         tables,
                         desc_cache,
                         state.root_bindings(),
-                        live_guest_mem,
+                        tctx.live_guest_mem,
                         &mut written,
                     );
                 }

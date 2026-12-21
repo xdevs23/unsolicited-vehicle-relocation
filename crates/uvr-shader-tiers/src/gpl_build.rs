@@ -3,17 +3,18 @@
 use std::collections::BTreeMap;
 
 use uvr_gfx_core::{
-    CompiledShaderStage, ContentDigest, DescriptorBindingKind, DescriptorBindingShape,
-    DrawVariantKey, GLOBAL_VA_TABLE_BINDING, GLOBAL_VA_TABLE_DESCRIPTOR_SET, GfxError,
-    GpuFeatureFlags, GraphicsDevice, InlineSamplerBinding, PipelineErrorKind, PipelineHandle,
-    PipelineLayoutDesc, PipelineLayoutHandle, PipelineStateDescriptor, PipelineTier,
-    RootArgumentLayout, ShaderStage, StageBytecodeRef, decode_resource_binding,
+    BUFFER_STRIDE_TABLE_BINDING, BUFFER_STRIDE_TABLE_DESCRIPTOR_SET, CompiledShaderStage,
+    ContentDigest, DescriptorBindingKind, DescriptorBindingShape, DrawVariantKey,
+    GLOBAL_VA_TABLE_BINDING, GLOBAL_VA_TABLE_DESCRIPTOR_SET, GfxError, GpuFeatureFlags,
+    GraphicsDevice, InlineSamplerBinding, PipelineErrorKind, PipelineHandle, PipelineLayoutDesc,
+    PipelineLayoutHandle, PipelineStateDescriptor, PipelineTier, RootArgumentLayout, ShaderStage,
+    StageBytecodeRef, decode_resource_binding,
 };
 use uvr_shader_core::{
     IrModule, LoweringTarget, ResourceKind, ShaderStageTools, VertexInputSemantic,
 };
 
-use crate::cache::Tier2BuildTemplate;
+use crate::cache::{PipelineMetadata, Tier2BuildTemplate};
 use crate::cache_actor::{CacheStore, map_actor_ask_error};
 use crate::compile::{
     CompiledStageEntry, LiftedStageEntry, build_pipeline_layout_desc, emit_stage, lift_stage,
@@ -28,14 +29,7 @@ pub struct BuiltPipeline {
     pub tier: PipelineTier,
     pub driver_cache_hit: bool,
     pub tier2_template: Option<Box<Tier2BuildTemplate>>,
-    pub descriptor_slot_count: u32,
-    pub sampler_slot_count: u32,
-    pub table_slot_limits: Vec<(u32, u32)>,
-    pub sampler_table_slot_limits: Vec<(u32, u32)>,
-    pub inline_samplers: Vec<InlineSamplerBinding>,
-    pub uses_sampler_heap: bool,
-    pub uses_global_va_table: bool,
-    pub compute_workgroup_size: Option<[u32; 3]>,
+    pub metadata: PipelineMetadata,
 }
 
 fn layout_uses_sampler_heap(layout: &PipelineLayoutDesc) -> bool {
@@ -51,6 +45,14 @@ fn layout_uses_global_va_table(layout: &PipelineLayoutDesc) -> bool {
     layout.bindings.iter().any(|b| {
         b.set == GLOBAL_VA_TABLE_DESCRIPTOR_SET
             && b.binding == GLOBAL_VA_TABLE_BINDING
+            && b.kind == DescriptorBindingKind::StorageBuffer
+    })
+}
+
+fn layout_uses_buffer_stride_table(layout: &PipelineLayoutDesc) -> bool {
+    layout.bindings.iter().any(|b| {
+        b.set == BUFFER_STRIDE_TABLE_DESCRIPTOR_SET
+            && b.binding == BUFFER_STRIDE_TABLE_BINDING
             && b.kind == DescriptorBindingKind::StorageBuffer
     })
 }
@@ -77,7 +79,8 @@ fn stage_slot_counts(
             match b.kind {
                 ResourceKind::RootConstants { .. }
                 | ResourceKind::SamplerHeap
-                | ResourceKind::GlobalVaTable => {}
+                | ResourceKind::GlobalVaTable
+                | ResourceKind::BufferStrideTable => {}
                 ResourceKind::InlineSampler(_) => {
                     if root_layout.is_none() {
                         sampler_slot_count = sampler_slot_count.max(next);
@@ -307,6 +310,7 @@ impl PipelineBuilder<'_> {
         let layout_desc = build_pipeline_layout_desc(&entry_refs, self.supports_mesh_shaders())?;
         let uses_sampler_heap = layout_uses_sampler_heap(&layout_desc);
         let uses_global_va_table = layout_uses_global_va_table(&layout_desc);
+        let uses_buffer_stride_table = layout_uses_buffer_stride_table(&layout_desc);
         let slots = stage_slot_counts(&entry_refs, desc.root_argument_layout.as_ref());
         let (layout_digest, layout_handle) = self.get_or_create_layout(&layout_desc)?;
         let (resolved_desc, resolved_variant) =
@@ -355,14 +359,17 @@ impl PipelineBuilder<'_> {
                 tier: PipelineTier::Tier1FastLinked,
                 driver_cache_hit: linked.driver_cache_hit,
                 tier2_template,
-                descriptor_slot_count: slots.descriptor_slot_count,
-                sampler_slot_count: slots.sampler_slot_count,
-                table_slot_limits: slots.table_slot_limits,
-                sampler_table_slot_limits: slots.sampler_table_slot_limits,
-                inline_samplers,
-                uses_sampler_heap,
-                uses_global_va_table,
-                compute_workgroup_size: None,
+                metadata: PipelineMetadata {
+                    descriptor_slot_count: slots.descriptor_slot_count,
+                    sampler_slot_count: slots.sampler_slot_count,
+                    table_slot_limits: slots.table_slot_limits,
+                    sampler_table_slot_limits: slots.sampler_table_slot_limits,
+                    inline_samplers,
+                    uses_sampler_heap,
+                    uses_global_va_table,
+                    uses_buffer_stride_table,
+                    compute_workgroup_size: None,
+                },
             });
         }
 
@@ -381,14 +388,17 @@ impl PipelineBuilder<'_> {
             tier: PipelineTier::Tier1Monolithic,
             driver_cache_hit: created.driver_cache_hit,
             tier2_template: None,
-            descriptor_slot_count: slots.descriptor_slot_count,
-            sampler_slot_count: slots.sampler_slot_count,
-            table_slot_limits: slots.table_slot_limits,
-            sampler_table_slot_limits: slots.sampler_table_slot_limits,
-            inline_samplers,
-            uses_sampler_heap,
-            uses_global_va_table,
-            compute_workgroup_size: None,
+            metadata: PipelineMetadata {
+                descriptor_slot_count: slots.descriptor_slot_count,
+                sampler_slot_count: slots.sampler_slot_count,
+                table_slot_limits: slots.table_slot_limits,
+                sampler_table_slot_limits: slots.sampler_table_slot_limits,
+                inline_samplers,
+                uses_sampler_heap,
+                uses_global_va_table,
+                uses_buffer_stride_table,
+                compute_workgroup_size: None,
+            },
         })
     }
 
@@ -427,6 +437,7 @@ impl PipelineBuilder<'_> {
         let layout_desc = build_pipeline_layout_desc(&[&compiled], self.supports_mesh_shaders())?;
         let uses_sampler_heap = layout_uses_sampler_heap(&layout_desc);
         let uses_global_va_table = layout_uses_global_va_table(&layout_desc);
+        let uses_buffer_stride_table = layout_uses_buffer_stride_table(&layout_desc);
         let inline_samplers = assigned_inline.bindings;
         let slots = stage_slot_counts(&[&compiled], root_layout);
         let (_, layout_handle) = self.get_or_create_layout(&layout_desc)?;
@@ -438,14 +449,17 @@ impl PipelineBuilder<'_> {
             tier: PipelineTier::Tier1Monolithic,
             driver_cache_hit: created.driver_cache_hit,
             tier2_template: None,
-            descriptor_slot_count: slots.descriptor_slot_count,
-            sampler_slot_count: slots.sampler_slot_count,
-            table_slot_limits: slots.table_slot_limits,
-            sampler_table_slot_limits: slots.sampler_table_slot_limits,
-            inline_samplers,
-            uses_sampler_heap,
-            uses_global_va_table,
-            compute_workgroup_size: Some(compiled.workgroup_size),
+            metadata: PipelineMetadata {
+                descriptor_slot_count: slots.descriptor_slot_count,
+                sampler_slot_count: slots.sampler_slot_count,
+                table_slot_limits: slots.table_slot_limits,
+                sampler_table_slot_limits: slots.sampler_table_slot_limits,
+                inline_samplers,
+                uses_sampler_heap,
+                uses_global_va_table,
+                uses_buffer_stride_table,
+                compute_workgroup_size: Some(compiled.workgroup_size),
+            },
         })
     }
 }

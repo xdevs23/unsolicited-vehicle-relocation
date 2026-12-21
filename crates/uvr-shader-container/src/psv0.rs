@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: MIT
 
 use uvr_shader_core::{
-    BindingCount, ContainerErrorKind, GLOBAL_VA_TABLE_DESCRIPTOR_SET, InterpolationMode,
-    ResourceBinding, ResourceKind, SAMPLER_HEAP_DESCRIPTOR_SET, ShaderError, ShaderStage,
-    VertexInputSemantic, WaveSize,
+    BUFFER_STRIDE_TABLE_DESCRIPTOR_SET, BindingCount, ContainerErrorKind,
+    GLOBAL_VA_TABLE_DESCRIPTOR_SET, InterpolationMode, ResourceBinding, ResourceKind,
+    SAMPLER_HEAP_DESCRIPTOR_SET, ShaderError, ShaderStage, VertexInputSemantic, WaveSize,
 };
 
 use crate::io::{invalid, parse_binding_count, read_u32, read_usize_u32};
@@ -50,6 +50,7 @@ const fn descriptor_set_for_kind(kind: ResourceKind) -> u32 {
         ResourceKind::StorageTexture => 3,
         ResourceKind::SamplerHeap => SAMPLER_HEAP_DESCRIPTOR_SET,
         ResourceKind::GlobalVaTable => GLOBAL_VA_TABLE_DESCRIPTOR_SET,
+        ResourceKind::BufferStrideTable => BUFFER_STRIDE_TABLE_DESCRIPTOR_SET,
     }
 }
 

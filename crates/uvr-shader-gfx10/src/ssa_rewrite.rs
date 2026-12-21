@@ -212,6 +212,7 @@ fn map_mem_and_image_op(op: &mut IrOp, map: &mut impl FnMut(&mut ValueId)) {
 pub fn map_uses_in_op(op: &mut IrOp, map: &mut impl FnMut(&mut ValueId)) {
     match op {
         IrOp::Const { .. }
+        | IrOp::BufferStride { .. }
         | IrOp::LoadRootConstant { .. }
         | IrOp::LoadInput { .. }
         | IrOp::LoadBuiltIn { .. }

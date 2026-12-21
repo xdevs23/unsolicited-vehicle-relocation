@@ -140,22 +140,23 @@ pub(crate) const fn decode_shader_4_component_mapping(
 pub(crate) fn decode_buffer_srv_range(
     desc: &D3D12ShaderResourceViewDescRaw,
     res_byte_size: u64,
-) -> (u64, u64) {
+) -> (u64, u64, u32) {
     if desc.view_dimension != D3D12_SRV_DIMENSION_BUFFER {
-        return (0, res_byte_size);
+        return (0, res_byte_size, 0);
     }
     let first_element = desc.payload_u64;
     let num_elements = desc.payload_w2;
     let structure_byte_stride = desc.payload_w3;
     let flags = desc.payload_w4;
-    let elem_stride = if structure_byte_stride > 0 {
-        u64::from(structure_byte_stride)
+    let (elem_stride, stride) = if structure_byte_stride > 0 {
+        (u64::from(structure_byte_stride), structure_byte_stride)
     } else if (flags & D3D12_BUFFER_SRV_FLAG_RAW) != 0 {
-        4
+        (4, 0)
     } else if desc.format != 0 {
-        format_bytes_per_element(desc.format).max(1)
+        let fmt_bytes = format_bytes_per_element(desc.format);
+        (fmt_bytes.max(1), u32::try_from(fmt_bytes).unwrap_or(0))
     } else {
-        1
+        (1, 0)
     };
     let offset = first_element.checked_mul(elem_stride).unwrap_or(0);
     let raw_size = u64::from(num_elements)
@@ -166,7 +167,7 @@ pub(crate) fn decode_buffer_srv_range(
     } else {
         raw_size
     };
-    (offset, size)
+    (offset, size, stride)
 }
 
 #[must_use]
@@ -211,22 +212,23 @@ pub(crate) const fn decode_image_srv_view(
 pub(crate) fn decode_buffer_uav_range(
     desc: &D3D12UnorderedAccessViewDescRaw,
     res_byte_size: u64,
-) -> (u64, u64) {
+) -> (u64, u64, u32) {
     if desc.view_dimension != D3D12_SRV_DIMENSION_BUFFER {
-        return (0, res_byte_size);
+        return (0, res_byte_size, 0);
     }
     let first_element = desc.payload_u64;
     let num_elements = desc.payload_w2;
     let structure_byte_stride = desc.payload_w3;
     let flags = desc.payload_w6;
-    let elem_stride = if structure_byte_stride > 0 {
-        u64::from(structure_byte_stride)
+    let (elem_stride, stride) = if structure_byte_stride > 0 {
+        (u64::from(structure_byte_stride), structure_byte_stride)
     } else if (flags & D3D12_BUFFER_SRV_FLAG_RAW) != 0 {
-        4
+        (4, 0)
     } else if desc.format != 0 {
-        format_bytes_per_element(desc.format).max(1)
+        let fmt_bytes = format_bytes_per_element(desc.format);
+        (fmt_bytes.max(1), u32::try_from(fmt_bytes).unwrap_or(0))
     } else {
-        1
+        (1, 0)
     };
     let offset = first_element.checked_mul(elem_stride).unwrap_or(0);
     let raw_size = u64::from(num_elements)
@@ -237,7 +239,7 @@ pub(crate) fn decode_buffer_uav_range(
     } else {
         raw_size
     };
-    (offset, size)
+    (offset, size, stride)
 }
 
 #[must_use]

@@ -20,6 +20,8 @@ mod tests;
 #[cfg(test)]
 mod tests_actor_concurrency;
 #[cfg(test)]
+mod tests_buffer_stride;
+#[cfg(test)]
 mod tests_cache_actor;
 #[cfg(test)]
 mod tests_disk_cache;

@@ -278,6 +278,7 @@ fn clears_buffer_uav_uint_and_float_with_tracked_and_fallback_ranges() {
                     offset: 16,
                     size: 67,
                     is_uav: true,
+                    stride: 0,
                 },
             )]);
         }

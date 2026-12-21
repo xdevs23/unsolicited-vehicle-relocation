@@ -42,6 +42,7 @@ pub(crate) fn empty_metadata() -> PipelineMetadata {
         inline_samplers: Vec::new(),
         uses_sampler_heap: false,
         uses_global_va_table: false,
+        uses_buffer_stride_table: false,
         compute_workgroup_size: None,
     }
 }

@@ -2,9 +2,9 @@
 
 use uvr_registry_core::LayerStore;
 use uvr_shader_core::{
-    BinaryOp, BindingCount, BuiltInKind, DecodedContainer, IrInst, IrModule, IrOp, IrType,
-    IsaLifterSlot, RegisterContract, ResourceBinding, ResourceKind, ScalarType, ShaderStage,
-    ValueId, WaveSize,
+    BUFFER_STRIDE_TABLE_BINDING, BUFFER_STRIDE_TABLE_DESCRIPTOR_SET, BinaryOp, BindingCount,
+    BuiltInKind, DecodedContainer, IrInst, IrModule, IrOp, IrType, IsaLifterSlot, RegisterContract,
+    ResourceBinding, ResourceKind, ScalarType, ShaderStage, ValueId, WaveSize,
 };
 
 use crate::opcodes::SOPP_OP_ENDPGM;
@@ -115,46 +115,71 @@ fn find_inst(ops: &[IrInst], id: ValueId) -> &IrInst {
     inst
 }
 
+fn has_stride_table_binding(module: &IrModule) -> bool {
+    module.bindings.iter().any(|b| {
+        b.set == BUFFER_STRIDE_TABLE_DESCRIPTOR_SET
+            && b.binding == BUFFER_STRIDE_TABLE_BINDING
+            && b.kind == ResourceKind::BufferStrideTable
+            && b.count == BindingCount::Fixed(1)
+    })
+}
+
+fn buffer_loads(ops: &[IrInst]) -> Vec<(u32, ValueId)> {
+    ops.iter()
+        .filter_map(|i| match i.op {
+            IrOp::BufferLoad {
+                binding_index,
+                byte_offset,
+            } => Some((binding_index, byte_offset)),
+            _ => None,
+        })
+        .collect()
+}
+
 fn eval_u32_expr(ops: &[IrInst], id: ValueId, vertex_id: u32, instance_id: u32) -> u32 {
     let inst = find_inst(ops, id);
     assert_eq!(inst.result_type, IrType::Scalar(ScalarType::U32));
+    let rec = |v| eval_u32_expr(ops, v, vertex_id, instance_id);
     match inst.op {
-        IrOp::Const { bits } => u32::try_from(bits).unwrap_or_else(|_| {
-            panic!("u32 constant out of range: {bits}");
-        }),
+        IrOp::Const { bits } => {
+            u32::try_from(bits).unwrap_or_else(|_| panic!("u32 constant out of range: {bits}"))
+        }
+        IrOp::BufferStride {
+            fallback_stride, ..
+        } => fallback_stride,
         IrOp::LoadBuiltIn(BuiltInKind::VertexId) => vertex_id,
         IrOp::LoadBuiltIn(BuiltInKind::InstanceId) => instance_id,
         IrOp::Binary {
             op: BinaryOp::Add,
             lhs,
             rhs,
-        } => eval_u32_expr(ops, lhs, vertex_id, instance_id).wrapping_add(eval_u32_expr(
-            ops,
-            rhs,
-            vertex_id,
-            instance_id,
-        )),
+        } => rec(lhs).wrapping_add(rec(rhs)),
         IrOp::Binary {
             op: BinaryOp::Mul,
             lhs,
             rhs,
-        } => eval_u32_expr(ops, lhs, vertex_id, instance_id).wrapping_mul(eval_u32_expr(
-            ops,
-            rhs,
-            vertex_id,
-            instance_id,
-        )),
+        } => rec(lhs).wrapping_mul(rec(rhs)),
         ref other => panic!("unexpected op in buffer offset expression: {other:?}"),
     }
 }
 
-fn collect_mul_strides(ops: &[IrInst], id: ValueId, out: &mut Vec<u64>) {
-    let inst = find_inst(ops, id);
-    if let IrOp::Binary { op, lhs, rhs } = inst.op {
-        if op == BinaryOp::Mul
-            && let IrOp::Const { bits } = find_inst(ops, rhs).op
-        {
-            out.push(bits);
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StrideExpr {
+    Const(u64),
+    Dynamic(u32, u32),
+}
+
+fn collect_mul_strides(ops: &[IrInst], id: ValueId, out: &mut Vec<StrideExpr>) {
+    if let IrOp::Binary { op, lhs, rhs } = find_inst(ops, id).op {
+        if op == BinaryOp::Mul {
+            match find_inst(ops, rhs).op {
+                IrOp::Const { bits } => out.push(StrideExpr::Const(bits)),
+                IrOp::BufferStride {
+                    binding_index,
+                    fallback_stride,
+                } => out.push(StrideExpr::Dynamic(binding_index, fallback_stride)),
+                _ => {}
+            }
         }
         collect_mul_strides(ops, lhs, out);
         collect_mul_strides(ops, rhs, out);
@@ -198,17 +223,9 @@ fn mubuf_load_dwordx4_and_format_xyzw_idxen_scales_vindex_by_16_bytes() {
     ];
 
     let module = lift_vertex(&words, vec![fixed_binding(0, ResourceKind::UniformBuffer)]);
+    assert!(!has_stride_table_binding(&module));
     let ops = &module.blocks[0].instructions;
-    let loads: Vec<(u32, ValueId)> = ops
-        .iter()
-        .filter_map(|i| match i.op {
-            IrOp::BufferLoad {
-                binding_index,
-                byte_offset,
-            } => Some((binding_index, byte_offset)),
-            _ => None,
-        })
-        .collect();
+    let loads = buffer_loads(ops);
     assert_eq!(loads.len(), 8);
 
     for &(binding, off) in &loads {
@@ -216,7 +233,7 @@ fn mubuf_load_dwordx4_and_format_xyzw_idxen_scales_vindex_by_16_bytes() {
         assert!(!matches!(find_inst(ops, off).op, IrOp::Const { .. }));
         let mut strides = Vec::new();
         collect_mul_strides(ops, off, &mut strides);
-        assert_eq!(strides, vec![16]);
+        assert_eq!(strides, vec![StrideExpr::Const(16)]);
     }
 
     for vertex_id in [0u32, 3, 7] {
@@ -281,28 +298,20 @@ fn mubuf_load_dword_idxen_uses_16_byte_stride_for_cbv_and_4_byte_for_storage_buf
             fixed_binding(1, ResourceKind::StorageBuffer),
         ],
     );
+    assert!(has_stride_table_binding(&module));
     let ops = &module.blocks[0].instructions;
-    let loads: Vec<(u32, ValueId)> = ops
-        .iter()
-        .filter_map(|i| match i.op {
-            IrOp::BufferLoad {
-                binding_index,
-                byte_offset,
-            } => Some((binding_index, byte_offset)),
-            _ => None,
-        })
-        .collect();
+    let loads = buffer_loads(ops);
     assert_eq!(loads.len(), 2);
     assert_eq!(loads[0].0, 0);
     assert_eq!(loads[1].0, 1);
 
     let mut cbv_strides = Vec::new();
     collect_mul_strides(ops, loads[0].1, &mut cbv_strides);
-    assert_eq!(cbv_strides, vec![16]);
+    assert_eq!(cbv_strides, vec![StrideExpr::Const(16)]);
 
     let mut ssbo_strides = Vec::new();
     collect_mul_strides(ops, loads[1].1, &mut ssbo_strides);
-    assert_eq!(ssbo_strides, vec![4]);
+    assert_eq!(ssbo_strides, vec![StrideExpr::Dynamic(1, 4)]);
 
     for vertex_id in [1u32, 5, 11] {
         assert_eq!(eval_u32_expr(ops, loads[0].1, vertex_id, 0), vertex_id * 16);
@@ -332,25 +341,20 @@ fn mubuf_idxen_and_offen_reads_vindex_voffset_pair_with_imm_and_soffset() {
     ];
 
     let module = lift_vertex(&words, vec![fixed_binding(0, ResourceKind::StorageBuffer)]);
+    assert!(has_stride_table_binding(&module));
     let ops = &module.blocks[0].instructions;
-    let loads: Vec<ValueId> = ops
-        .iter()
-        .filter_map(|i| match i.op {
-            IrOp::BufferLoad { byte_offset, .. } => Some(byte_offset),
-            _ => None,
-        })
-        .collect();
+    let loads = buffer_loads(ops);
     assert_eq!(loads.len(), 2);
 
     let mut strides = Vec::new();
-    collect_mul_strides(ops, loads[0], &mut strides);
-    assert_eq!(strides, vec![8]);
+    collect_mul_strides(ops, loads[0].1, &mut strides);
+    assert_eq!(strides, vec![StrideExpr::Dynamic(0, 8)]);
 
     for (vertex_id, instance_id) in [(2u32, 100u32), (5, 12)] {
         let base = 24 + vertex_id * 8 + instance_id + 32;
-        assert_eq!(eval_u32_expr(ops, loads[0], vertex_id, instance_id), base);
+        assert_eq!(eval_u32_expr(ops, loads[0].1, vertex_id, instance_id), base);
         assert_eq!(
-            eval_u32_expr(ops, loads[1], vertex_id, instance_id),
+            eval_u32_expr(ops, loads[1].1, vertex_id, instance_id),
             base + 4
         );
     }
@@ -399,17 +403,9 @@ fn mtbuf_idxen_and_offen_combines_vindex_voffset_imm_and_soffset() {
             fixed_binding(1, ResourceKind::StorageBuffer),
         ],
     );
+    assert!(has_stride_table_binding(&module));
     let ops = &module.blocks[0].instructions;
-    let loads: Vec<(u32, ValueId)> = ops
-        .iter()
-        .filter_map(|i| match i.op {
-            IrOp::BufferLoad {
-                binding_index,
-                byte_offset,
-            } => Some((binding_index, byte_offset)),
-            _ => None,
-        })
-        .collect();
+    let loads = buffer_loads(ops);
     let stores: Vec<(u32, ValueId)> = ops
         .iter()
         .filter_map(|i| match i.op {
@@ -466,21 +462,19 @@ fn mubuf_offen_only_without_idxen_reads_unscaled_voffset_from_vaddr() {
     ];
 
     let module = lift_vertex(&words, vec![fixed_binding(0, ResourceKind::UniformBuffer)]);
+    assert!(!has_stride_table_binding(&module));
     let ops = &module.blocks[0].instructions;
-    let loads: Vec<ValueId> = ops
-        .iter()
-        .filter_map(|i| match i.op {
-            IrOp::BufferLoad { byte_offset, .. } => Some(byte_offset),
-            _ => None,
-        })
-        .collect();
+    let loads = buffer_loads(ops);
     assert_eq!(loads.len(), 1);
 
     let mut strides = Vec::new();
-    collect_mul_strides(ops, loads[0], &mut strides);
-    assert_eq!(strides, Vec::<u64>::new());
+    collect_mul_strides(ops, loads[0].1, &mut strides);
+    assert_eq!(strides, Vec::<StrideExpr>::new());
 
     for vertex_id in [0u32, 12, 64] {
-        assert_eq!(eval_u32_expr(ops, loads[0], vertex_id, 999), 16 + vertex_id);
+        assert_eq!(
+            eval_u32_expr(ops, loads[0].1, vertex_id, 999),
+            16 + vertex_id
+        );
     }
 }

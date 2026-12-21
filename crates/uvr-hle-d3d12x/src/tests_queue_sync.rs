@@ -180,6 +180,7 @@ fn descriptor_table_cache_memoizes_lookups_separates_limits_and_breaks_overlap_t
                     offset: 0,
                     size: 256,
                     is_uav: false,
+                    stride: 0,
                 },
             ),
             (
@@ -189,6 +190,7 @@ fn descriptor_table_cache_memoizes_lookups_separates_limits_and_breaks_overlap_t
                     offset: 0,
                     size: 512,
                     is_uav: true,
+                    stride: 0,
                 },
             ),
         ]

@@ -224,6 +224,10 @@ pub enum IrOp {
         binding_index: u32,
         byte_offset: ValueId,
     },
+    BufferStride {
+        binding_index: u32,
+        fallback_stride: u32,
+    },
     BufferStore {
         binding_index: u32,
         byte_offset: ValueId,

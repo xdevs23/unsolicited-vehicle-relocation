@@ -450,7 +450,7 @@ fn write_collector_deduplicates_sparse_high_bindings_without_shift_overflow() {
 
     use crate::queue_ops_descriptors::WriteCollector;
 
-    let mut collector = WriteCollector::with_capacity(4);
+    let mut collector = WriteCollector::with_capacity(4, false);
     let buf_res = DescriptorResourceRef::Buffer {
         buffer: BufferHandle::new(NonZeroU64::MIN),
         offset: 0,

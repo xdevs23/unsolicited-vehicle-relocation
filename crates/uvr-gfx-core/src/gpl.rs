@@ -367,6 +367,10 @@ pub trait PipelineResolver: Send + Sync {
 
     fn pipeline_uses_global_va_table(&self, handle: PipelineHandle) -> bool;
 
+    fn pipeline_uses_buffer_stride_table(&self, _handle: PipelineHandle) -> bool {
+        false
+    }
+
     fn compute_workgroup_size(&self, handle: PipelineHandle) -> Option<[u32; 3]>;
 }
 

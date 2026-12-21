@@ -7,6 +7,7 @@ mod emit_alu;
 mod emit_alu_bits;
 mod emit_atomic;
 mod emit_atomic_float;
+mod emit_buffer_stride_table;
 mod emit_cast;
 mod emit_cast_pack;
 mod emit_cfg;
@@ -41,6 +42,8 @@ mod tests;
 mod tests_alu;
 #[cfg(test)]
 mod tests_bindings_and_ops;
+#[cfg(test)]
+mod tests_buffer_stride;
 #[cfg(test)]
 mod tests_compute_audit;
 #[cfg(test)]

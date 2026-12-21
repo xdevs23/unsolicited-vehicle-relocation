@@ -6,15 +6,21 @@ use uvr_gfx_core::{
     BufferHandle, GraphicsDevice, ImageHandle, QueueRole, RecordedGpuOp, SubmissionTicket,
 };
 
+use crate::buffer_stride_table::{
+    BufferStrideBatch, BufferStrideTableReservation, sync_buffer_stride_table,
+};
 use crate::descriptor_table_cache::DescriptorTableCache;
 use crate::error::D3D12XError;
-use crate::global_va_table::{GlobalVaTableReservation, sync_global_va_table};
+use crate::global_va_table::{
+    GlobalVaTableReservation, GlobalVaTableSync, destroy_global_va_table_buffers,
+    sync_global_va_table,
+};
 use crate::queue_com::resolve_pending_fence_waits;
 use crate::queue_flush::{
     BufferPageDigestCommit, PersistentFlushJob, ResolvedSourceFlushes, resolve_source_flushes,
     snapshot_source_flushes,
 };
-use crate::queue_ops::translate_recorded_ops;
+use crate::queue_ops::{TranslateOpsCtx, translate_recorded_ops};
 use crate::resource_materialize::materialize_recorded_ops_resources;
 use crate::sampler_heap_sync::sync_bound_sampler_heaps;
 use crate::state::{D3D12XInner, ObjectTables, RecordedCmdOp};
@@ -41,6 +47,8 @@ pub(crate) struct PreparedExecution {
     pub gpu_written_images: Vec<ImageHandle>,
     pub global_va_table_reservation: Option<GlobalVaTableReservation>,
     pub obsolete_global_va_buffers: Option<(Arc<dyn GraphicsDevice>, Vec<BufferHandle>)>,
+    pub buffer_stride_table_reservation: Option<BufferStrideTableReservation>,
+    pub obsolete_buffer_stride_buffer: Option<(Arc<dyn GraphicsDevice>, BufferHandle)>,
     pub submission: Option<GpuSubmission>,
 }
 
@@ -83,6 +91,65 @@ fn uma_prep_staging_bytes(uma_prep: Option<&UmaStagingPrep>) -> Option<u64> {
         return None;
     }
     u64::try_from(prep.packed.bytes.len()).ok()
+}
+
+fn abort_global_va_sync(
+    tables: &mut ObjectTables,
+    dev_handle: u64,
+    global_va_sync: GlobalVaTableSync,
+) {
+    if let Some(reservation) = global_va_sync.reservation
+        && let Some(dev) = tables.devices.get_mut(&dev_handle)
+    {
+        dev.global_va_table
+            .release_reservation(reservation.release_token());
+    }
+    if let Some((gdev, old_bufs)) = global_va_sync.retired_buffers {
+        destroy_global_va_table_buffers(gdev.as_ref(), &old_bufs);
+    }
+}
+
+fn translate_ops_and_stride_table(
+    tables: &mut ObjectTables,
+    ctx: &ExecutionContext<'_>,
+    uma_view: Option<UmaStagingView<'_>>,
+    global_va_binding: Option<(BufferHandle, u64)>,
+    desc_cache: &mut DescriptorTableCache,
+    flushes: &mut Vec<PersistentFlushJob>,
+) -> Result<
+    (
+        crate::queue_ops::TranslatedOps,
+        crate::buffer_stride_table::BufferStrideTableSync,
+    ),
+    D3D12XError,
+> {
+    let min_storage_align = tables.gpu_device_for(ctx.dev_handle).map_or(4, |g| {
+        g.capabilities()
+            .limits
+            .min_storage_buffer_offset_alignment
+            .get()
+    });
+    let mut stride_batch = BufferStrideBatch::new(min_storage_align);
+    let mut translated = translate_recorded_ops(
+        tables,
+        TranslateOpsCtx {
+            dev_handle: ctx.dev_handle,
+            uma_staging: uma_view,
+            global_va_table: global_va_binding,
+            live_guest_mem: ctx.live_guest_mem,
+        },
+        ctx.recorded_ops,
+        desc_cache,
+        &mut stride_batch,
+    );
+    let stride_sync = sync_buffer_stride_table(
+        tables,
+        ctx.dev_handle,
+        stride_batch,
+        &mut translated.ops,
+        flushes,
+    )?;
+    Ok((translated, stride_sync))
 }
 
 fn translate_prepared_execution(
@@ -137,15 +204,20 @@ fn translate_prepared_execution(
         .reservation
         .as_ref()
         .map(GlobalVaTableReservation::binding);
-    let translated = translate_recorded_ops(
+    let (translated, stride_sync) = match translate_ops_and_stride_table(
         tables,
-        ctx.dev_handle,
-        ctx.recorded_ops,
+        ctx,
         uma_view,
         global_va_binding,
-        ctx.live_guest_mem,
         desc_cache,
-    );
+        &mut flushes,
+    ) {
+        Ok(res) => res,
+        Err(err) => {
+            abort_global_va_sync(tables, ctx.dev_handle, global_va_sync);
+            return Err(err);
+        }
+    };
     gpu_ops.extend(translated.ops);
     let digest_commits = finalize_uma_staging_commits(uma_prep, active_staging, &mut flushes);
     let submission = tables
@@ -170,6 +242,8 @@ fn translate_prepared_execution(
         gpu_written_images: translated.written_images,
         global_va_table_reservation: global_va_sync.reservation,
         obsolete_global_va_buffers: global_va_sync.retired_buffers,
+        buffer_stride_table_reservation: stride_sync.reservation,
+        obsolete_buffer_stride_buffer: stride_sync.retired_buffer,
         submission,
     })
 }

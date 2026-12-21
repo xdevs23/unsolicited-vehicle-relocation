@@ -18,6 +18,7 @@ use crate::abi::{
     D3D12CommandQueueDesc, D3D12HeapDesc, D3D12HeapProperties, D3D12Luid, D3D12ResourceDesc,
     effective_mip_levels,
 };
+use crate::buffer_stride_table::BufferStrideTableState;
 use crate::error::D3D12XError;
 use crate::global_va_table::GlobalVaTableState;
 use crate::guids::Guid;
@@ -104,12 +105,14 @@ pub struct DeviceState {
     pub pipeline_inline_samplers: HashMap<PipelineHandle, Vec<InlineSamplerBinding>>,
     pub pipeline_uses_sampler_heap: HashMap<PipelineHandle, bool>,
     pub pipeline_uses_global_va_table: HashMap<PipelineHandle, bool>,
+    pub pipeline_uses_buffer_stride_table: HashMap<PipelineHandle, bool>,
     pub pipeline_workgroup_sizes: HashMap<PipelineHandle, [u32; 3]>,
     pub last_frame_instant: Option<Instant>,
     pub next_frame_token: u64,
     pub present_count: u64,
     pub uma_staging_slots: Vec<UmaStagingSlot>,
     pub(crate) global_va_table: GlobalVaTableState,
+    pub(crate) buffer_stride_table: BufferStrideTableState,
     pub buffer_refcounts: HashMap<BufferHandle, usize>,
     pub buffer_sync: HashMap<BufferHandle, BufferSyncState>,
     pub image_refcounts: HashMap<ImageHandle, usize>,
@@ -169,12 +172,14 @@ impl DeviceState {
             pipeline_inline_samplers: HashMap::new(),
             pipeline_uses_sampler_heap: HashMap::new(),
             pipeline_uses_global_va_table: HashMap::new(),
+            pipeline_uses_buffer_stride_table: HashMap::new(),
             pipeline_workgroup_sizes: HashMap::new(),
             last_frame_instant: None,
             next_frame_token: 1,
             present_count: 0,
             uma_staging_slots: Vec::new(),
             global_va_table: GlobalVaTableState::default(),
+            buffer_stride_table: BufferStrideTableState::default(),
             buffer_refcounts: HashMap::new(),
             buffer_sync: HashMap::new(),
             image_refcounts: HashMap::new(),
@@ -186,6 +191,7 @@ impl DeviceState {
     pub fn destroy_uma_staging(&mut self) {
         let slots = std::mem::take(&mut self.uma_staging_slots);
         let va_table_bufs = self.global_va_table.take_all_buffers();
+        let stride_table_bufs = self.buffer_stride_table.take_all_buffers();
         if let Some(gpu_dev) = self.gpu_device.as_ref() {
             for slot in slots {
                 if let Err(err) = gpu_dev.destroy_buffer(slot.buffer) {
@@ -195,6 +201,13 @@ impl DeviceState {
             for buf in va_table_bufs {
                 if let Err(err) = gpu_dev.destroy_buffer(buf) {
                     eprintln!("uvr-hle-d3d12x: failed destroying global VA table buffer: {err}");
+                }
+            }
+            for buf in stride_table_bufs {
+                if let Err(err) = gpu_dev.destroy_buffer(buf) {
+                    eprintln!(
+                        "uvr-hle-d3d12x: failed destroying buffer stride table buffer: {err}"
+                    );
                 }
             }
         }

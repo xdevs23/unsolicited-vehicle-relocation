@@ -46,7 +46,8 @@ fn handle_buffer_placed_srv(
     dest_cpu_handle: u64,
     live_guest_mem: bool,
 ) -> ComCallOutcome {
-    let (srv_offset, srv_size) = decode_buffer_srv_range(&placed_srv.srv, res_desc.width);
+    let (srv_offset, srv_size, srv_stride) =
+        decode_buffer_srv_range(&placed_srv.srv, res_desc.width);
     let mut tables = match inner.lock_tables() {
         Ok(guard) => guard,
         Err(err) => return com_err(&err),
@@ -71,6 +72,7 @@ fn handle_buffer_placed_srv(
             offset: base_offset.saturating_add(srv_offset),
             size: srv_size,
             is_uav: false,
+            stride: srv_stride,
         })
     } else if srv_size > 0 {
         placed_srv
@@ -79,6 +81,7 @@ fn handle_buffer_placed_srv(
             .map(|gpu_va| CbvSrvUavDescriptor::RawUmaBuffer {
                 gpu_va,
                 size: srv_size,
+                stride: srv_stride,
             })
     } else {
         None

@@ -46,6 +46,7 @@ pub struct Emitter<'a> {
     pub pending_phis: Vec<PendingPhi>,
     pub padded_active_mask: Option<EmittedValue>,
     pub resolve_global_va_fn: Option<Word>,
+    pub resolve_buffer_stride_fn: Option<Word>,
 }
 
 impl Emitter<'_> {
@@ -286,6 +287,10 @@ impl Emitter<'_> {
                 binding_index,
                 byte_offset,
             } => self.emit_buffer_load(*binding_index, *byte_offset, result_type),
+            IrOp::BufferStride {
+                binding_index,
+                fallback_stride,
+            } => self.emit_buffer_stride(*binding_index, *fallback_stride, result_type),
             IrOp::GlobalLoad { addr } => self.emit_global_load(*addr, result_type),
             IrOp::GlobalAtomic {
                 op: atomic_op,

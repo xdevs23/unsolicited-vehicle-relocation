@@ -3,8 +3,9 @@
 use std::collections::{HashMap, HashSet};
 
 use uvr_gfx_core::{
-    BufferHandle, DescriptorBindingWrite, DescriptorResourceRef, GLOBAL_VA_TABLE_BINDING,
-    GLOBAL_VA_TABLE_DESCRIPTOR_SET, InlineSamplerBinding, RootArgumentLayout, SamplerDesc,
+    BufferHandle, BufferStrideTableEntry, DescriptorBindingWrite, DescriptorResourceRef,
+    GLOBAL_VA_TABLE_BINDING, GLOBAL_VA_TABLE_DESCRIPTOR_SET, InlineSamplerBinding,
+    RootArgumentLayout, SamplerDesc,
 };
 
 use crate::abi::{D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, descriptor_increment_size};
@@ -19,14 +20,18 @@ use crate::uma_mirror::UmaStagingView;
 
 pub(crate) struct WriteCollector {
     pub(crate) writes: Vec<DescriptorBindingWrite>,
+    pub(crate) strides: Vec<BufferStrideTableEntry>,
+    collect_strides: bool,
     low_bits: [u64; 4],
     high_keys: HashSet<(u32, u32)>,
 }
 
 impl WriteCollector {
-    pub(crate) fn with_capacity(cap: usize) -> Self {
+    pub(crate) fn with_capacity(cap: usize, collect_strides: bool) -> Self {
         Self {
             writes: Vec::with_capacity(cap),
+            strides: Vec::new(),
+            collect_strides,
             low_bits: [0; 4],
             high_keys: HashSet::new(),
         }
@@ -45,6 +50,16 @@ impl WriteCollector {
     }
 
     pub(crate) fn push(&mut self, set: u32, binding: u32, resource: DescriptorResourceRef) {
+        self.push_with_stride(set, binding, resource, 0);
+    }
+
+    pub(crate) fn push_with_stride(
+        &mut self,
+        set: u32,
+        binding: u32,
+        resource: DescriptorResourceRef,
+        stride: u32,
+    ) {
         let fresh = if let Some((idx, bit)) = Self::bit_slot(set, binding) {
             let is_new = (self.low_bits[idx] & bit) == 0;
             self.low_bits[idx] |= bit;
@@ -58,6 +73,10 @@ impl WriteCollector {
                 binding,
                 resource,
             });
+            if self.collect_strides && set == 0 && stride > 0 {
+                self.strides
+                    .push(BufferStrideTableEntry::new(binding, stride));
+            }
         }
     }
 }
@@ -217,12 +236,13 @@ fn resolve_descriptor_resource(
     tables: &ObjectTables,
     uma_staging: Option<UmaStagingView<'_>>,
     desc: CbvSrvUavDescriptor,
-) -> Option<(u32, DescriptorResourceRef)> {
+) -> Option<(u32, DescriptorResourceRef, u32)> {
     match desc {
         CbvSrvUavDescriptor::Buffer {
             resource_handle,
             offset,
             size,
+            stride,
             ..
         } => {
             let res = tables.resources.get(&resource_handle)?;
@@ -233,11 +253,15 @@ fn resolve_descriptor_resource(
             } else {
                 size.min(remaining).max(1)
             };
-            Some((0, buf_ref(buffer, offset, range)))
+            Some((0, buf_ref(buffer, offset, range), stride))
         }
-        CbvSrvUavDescriptor::RawUmaBuffer { gpu_va, size } => {
+        CbvSrvUavDescriptor::RawUmaBuffer {
+            gpu_va,
+            size,
+            stride,
+        } => {
             let (buffer, offset) = uma_staging?.resolve(gpu_va, size)?;
-            Some((0, buf_ref(buffer, offset, size.max(1))))
+            Some((0, buf_ref(buffer, offset, size.max(1)), stride))
         }
         CbvSrvUavDescriptor::Image {
             resource_handle,
@@ -246,7 +270,7 @@ fn resolve_descriptor_resource(
         } => {
             let image = tables.resources.get(&resource_handle)?.gpu_image?;
             let set = if is_uav { 3 } else { 1 };
-            Some((set, DescriptorResourceRef::Image { image, view }))
+            Some((set, DescriptorResourceRef::Image { image, view }, 0))
         }
     }
 }
@@ -309,6 +333,7 @@ pub(crate) struct DescriptorWriteInputs<'a> {
     pub sampler_table_slot_limits: Option<&'a [(u32, u32)]>,
     pub uses_sampler_heap: bool,
     pub global_va_table: Option<(BufferHandle, u64)>,
+    pub uses_buffer_stride_table: bool,
 }
 
 fn append_resource_table_entries(
@@ -323,10 +348,10 @@ fn append_resource_table_entries(
         }) else {
             continue;
         };
-        if let Some((set, resource)) =
+        if let Some((set, resource, stride)) =
             resolve_descriptor_resource(ctx.tables, ctx.uma_staging, desc)
         {
-            out.push(set, binding, resource);
+            out.push_with_stride(set, binding, resource, stride);
         }
     }
 }
@@ -402,12 +427,13 @@ pub(crate) fn build_descriptor_writes(
     ctx: DrawTranslateCtx<'_>,
     desc_cache: &mut DescriptorTableCache,
     inputs: &DescriptorWriteInputs<'_>,
-) -> Vec<DescriptorBindingWrite> {
+) -> (Vec<DescriptorBindingWrite>, Vec<BufferStrideTableEntry>) {
     let root_layout = ctx
         .tables
         .resolve_root_argument_layout(inputs.root_signature, inputs.pso_root_layout);
     let mut out = WriteCollector::with_capacity(
         inputs.inline_samplers.len() + inputs.root_views.len() + inputs.root_tables.len(),
+        inputs.uses_buffer_stride_table,
     );
     for entry in inputs.inline_samplers {
         out.push(
@@ -456,5 +482,6 @@ pub(crate) fn build_descriptor_writes(
             buf_ref(buffer, 0, range),
         );
     }
-    out.writes
+    out.strides.sort_unstable_by_key(|entry| entry.binding);
+    (out.writes, out.strides)
 }

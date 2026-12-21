@@ -6,12 +6,14 @@ use rspirv::dr::{Builder, Operand};
 use spirv::{Decoration, ExecutionMode, ExecutionModel, StorageClass, Word};
 use uvr_gfx_core::{ImageComponentType, ImageViewKind};
 use uvr_shader_core::{
-    BindingCount, BuiltInKind, EmissionErrorKind, GLOBAL_VA_TABLE_BINDING,
-    GLOBAL_VA_TABLE_DESCRIPTOR_SET, ImageDim, IrModule, IrType, MeshOutputTopology,
-    ResourceBinding, ResourceKind, ScalarType, ShaderError, ShaderStage,
+    BUFFER_STRIDE_TABLE_BINDING, BUFFER_STRIDE_TABLE_DESCRIPTOR_SET, BindingCount, BuiltInKind,
+    EmissionErrorKind, GLOBAL_VA_TABLE_BINDING, GLOBAL_VA_TABLE_DESCRIPTOR_SET, ImageDim, IrModule,
+    IrType, MeshOutputTopology, ResourceBinding, ResourceKind, ScalarType, ShaderError,
+    ShaderStage,
 };
 
 use crate::policy::LoweringPlan;
+use crate::policy_scan::BufferStrideUsage;
 pub use crate::resources_caps::emit_capabilities_and_extensions;
 use crate::resources_images::declare_images_and_samplers;
 use crate::resources_io::declare_io_and_builtins;
@@ -61,6 +63,7 @@ pub struct Resources {
     pub push_constant_var: Option<Word>,
     pub shared_var: Option<Word>,
     pub global_va_table_var: Option<Word>,
+    pub buffer_stride_table_var: Option<Word>,
     pub inputs: BTreeMap<u32, InterfaceVar>,
     pub outputs: BTreeMap<u32, InterfaceVar>,
     pub loaded_builtins: BTreeMap<BuiltInKind, (Word, IrType)>,
@@ -373,6 +376,17 @@ pub fn declare_resources(
         );
         let var = declare_storage_buffer(builder, types, binding, true, &mut res.interface_vars);
         res.global_va_table_var = Some(var);
+    }
+
+    if plan.usage.buffer_stride_table == BufferStrideUsage::Used {
+        let binding = ResourceBinding::new(
+            BUFFER_STRIDE_TABLE_DESCRIPTOR_SET,
+            BUFFER_STRIDE_TABLE_BINDING,
+            ResourceKind::BufferStrideTable,
+            BindingCount::Fixed(1),
+        );
+        let var = declare_storage_buffer(builder, types, binding, true, &mut res.interface_vars);
+        res.buffer_stride_table_var = Some(var);
     }
 
     if plan.usage.uses_shared_memory {

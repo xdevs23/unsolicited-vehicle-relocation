@@ -216,6 +216,7 @@ impl IrOp {
     pub fn visit_uses(&self, visit: &mut impl FnMut(ValueId)) {
         match self {
             Self::Const { .. }
+            | Self::BufferStride { .. }
             | Self::LoadRootConstant { .. }
             | Self::LoadInput { .. }
             | Self::LoadBuiltIn(_)

@@ -7,6 +7,8 @@ mod abi_cmd;
 mod blob_com;
 #[forbid(unsafe_code)]
 mod buffer_page_sync;
+#[forbid(unsafe_code)]
+mod buffer_stride_table;
 mod cmdlist_bind;
 mod cmdlist_bundle;
 mod cmdlist_com;

@@ -87,6 +87,7 @@ pub struct PipelineMetadata {
     pub inline_samplers: Vec<InlineSamplerBinding>,
     pub uses_sampler_heap: bool,
     pub uses_global_va_table: bool,
+    pub uses_buffer_stride_table: bool,
     pub compute_workgroup_size: Option<[u32; 3]>,
 }
 

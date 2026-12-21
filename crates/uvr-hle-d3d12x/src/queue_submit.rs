@@ -8,6 +8,10 @@ use uvr_guest_mem::{arg_u32_at, read_com_proxy_handle, read_u64};
 use uvr_runtime_core::{ComCallOutcome, DxMetricKind};
 
 use crate::abi::{D3D12_COMMAND_LIST_TYPE_COMPUTE, D3D12_COMMAND_LIST_TYPE_COPY};
+use crate::buffer_stride_table::{
+    BufferStrideTableReservation, BufferStrideTableReservationGuard,
+    destroy_buffer_stride_table_buffer,
+};
 use crate::error::{D3D12XError, HRESULT_S_OK};
 use crate::global_va_table::{
     GlobalVaTableReservation, GlobalVaTableReservationGuard, destroy_global_va_table_buffers,
@@ -93,6 +97,12 @@ fn commit_submitted_state(
     {
         dev.global_va_table.commit_reservation(reservation, ticket);
     }
+    if let Some(reservation) = &prepared.buffer_stride_table_reservation
+        && let Some(dev) = tables.devices.get_mut(&dev_handle)
+    {
+        dev.buffer_stride_table
+            .commit_reservation(reservation, ticket);
+    }
     Ok(())
 }
 
@@ -117,12 +127,23 @@ fn execute_prepared_submission(
             .as_ref()
             .map(GlobalVaTableReservation::release_token),
     );
+    let mut stride_table_guard = BufferStrideTableReservationGuard::new(
+        inner,
+        dev_handle,
+        prepared
+            .buffer_stride_table_reservation
+            .as_ref()
+            .map(BufferStrideTableReservation::release_token),
+    );
 
     if let Some((gdev, old_buf)) = prepared.obsolete_staging.take() {
         destroy_uma_staging_buffer(gdev.as_ref(), old_buf);
     }
     if let Some((gdev, old_bufs)) = prepared.obsolete_global_va_buffers.take() {
         destroy_global_va_table_buffers(gdev.as_ref(), &old_bufs);
+    }
+    if let Some((gdev, old_buf)) = prepared.obsolete_buffer_stride_buffer.take() {
+        destroy_buffer_stride_table_buffer(gdev.as_ref(), old_buf);
     }
 
     for (gdev, gbuf, offset, bytes) in std::mem::take(&mut prepared.flushes) {
@@ -154,7 +175,9 @@ fn execute_prepared_submission(
         )?;
         staging_guard.disarm();
         va_table_guard.disarm();
+        stride_table_guard.disarm();
     }
+    drop(stride_table_guard);
     drop(va_table_guard);
     drop(staging_guard);
     Ok(submitted)
@@ -366,6 +389,8 @@ mod tests {
             gpu_written_images: Vec::new(),
             global_va_table_reservation: None,
             obsolete_global_va_buffers: None,
+            buffer_stride_table_reservation: None,
+            obsolete_buffer_stride_buffer: None,
             submission: None,
         };
         let commit_res = commit_submitted_state(

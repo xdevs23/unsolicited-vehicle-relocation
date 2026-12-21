@@ -12,7 +12,7 @@ use uvr_shader_core::{
 
 use crate::cfg_order::{block_splits_inline, find_block_loop_merge, order_blocks_rpo};
 use crate::dual_analysis::compute_dual_values;
-use crate::emit_global_va_table::maybe_emit_resolve_global_va_fn;
+use crate::emit_buffer_stride_table::emit_table_lookup_helpers;
 use crate::emit_ops::{Emitter, PendingPhi, PhiHalf};
 use crate::policy::plan_lowering;
 use crate::resources::{
@@ -405,12 +405,8 @@ pub fn emit_module(module: &IrModule, target: &LoweringTarget) -> Result<SpirvBi
 
     let mut types = TypeCache::new(stage, plan.native_f16(), plan.native_i16(), glsl_ext);
     let resources = declare_resources(&mut builder, &mut types, module, &plan)?;
-    let resolve_global_va_fn = maybe_emit_resolve_global_va_fn(
-        &mut builder,
-        &mut types,
-        stage,
-        resources.global_va_table_var,
-    )?;
+    let (resolve_global_va_fn, resolve_buffer_stride_fn) =
+        emit_table_lookup_helpers(&mut builder, &mut types, stage, &resources)?;
 
     let fail = || ShaderError::EmissionFailed {
         stage,
@@ -464,6 +460,7 @@ pub fn emit_module(module: &IrModule, target: &LoweringTarget) -> Result<SpirvBi
         pending_phis: Vec::new(),
         padded_active_mask: None,
         resolve_global_va_fn,
+        resolve_buffer_stride_fn,
     };
 
     for block in ordered_blocks {
