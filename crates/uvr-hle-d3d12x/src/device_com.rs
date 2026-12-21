@@ -12,7 +12,7 @@ use crate::device_descriptors::{
     handle_create_srv_or_uav,
 };
 use crate::device_descriptors_copy::{handle_copy_descriptors, handle_copy_descriptors_simple};
-use crate::device_placed_srv::handle_create_placed_srv_x;
+use crate::device_placed_srv::{handle_create_placed_srv_x, handle_create_placed_uav_x};
 use crate::device_queues::{
     create_command_allocator, create_command_list, create_command_list_x, create_command_queue,
     create_command_signature, create_query_heap,
@@ -153,6 +153,7 @@ fn dispatch_device_slot(
             4,
         ),
         70 => handle_create_placed_srv_x(services, tables, handle, args, live_guest_mem),
+        71 => handle_create_placed_uav_x(services, tables, handle, args, live_guest_mem),
         73 => create_command_list_x(tables, handle, args),
         75 => create_command_queue(tables, handle, args, 3),
         80 => handle_wait_frame_event_x(tables, handle, args),

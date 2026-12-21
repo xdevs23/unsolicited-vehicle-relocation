@@ -42,9 +42,7 @@ pub(crate) fn try_invoke_stateless_device_slot(
             ))
         }
         26 => Some(handle_get_custom_heap_properties(args)),
-        34 | 35 | 37 | 40 | 46 | 50 | 65 | 71 | 74 | 78 | 79 | 111 | 130 => {
-            Some(com_ok(HRESULT_S_OK))
-        }
+        34 | 35 | 37 | 40 | 46 | 50 | 65 | 74 | 78 | 79 | 111 | 130 => Some(com_ok(HRESULT_S_OK)),
         38 | 72 | 112 => Some(handle_get_copyable_footprints(args)),
         57 | 67 => Some(com_ok(HRESULT_D3D12_ERROR_DRIVER_VERSION_MISMATCH)),
         81 => Some(handle_get_frame_statistics_x(args)),

@@ -85,6 +85,19 @@ const _: () = {
     assert!(offset_of!(D3D12PlacementSrvDescRaw, gpu_va) == 40);
 };
 
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct D3D12PlacementUavDescRaw {
+    pub uav: D3D12UnorderedAccessViewDescRaw,
+    pub gpu_va: u64,
+}
+
+const _: () = {
+    assert!(size_of::<D3D12PlacementUavDescRaw>() == 48);
+    assert!(offset_of!(D3D12PlacementUavDescRaw, uav) == 0);
+    assert!(offset_of!(D3D12PlacementUavDescRaw, gpu_va) == 40);
+};
+
 const fn split_u64_to_u32s(value: u64) -> (u32, u32) {
     let b = value.to_le_bytes();
     (
