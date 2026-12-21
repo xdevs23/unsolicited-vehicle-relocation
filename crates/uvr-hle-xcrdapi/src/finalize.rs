@@ -29,11 +29,21 @@ pub(crate) fn complete_job_outcome(
     result: Result<u64, (u64, ApiStatus)>,
     completions: &CompletionHub,
 ) {
+    complete_job_outcome_inner(meta, result, false, completions);
+}
+
+fn complete_job_outcome_inner(
+    meta: &JobCompletionMeta,
+    result: Result<u64, (u64, ApiStatus)>,
+    is_cancelled: bool,
+    completions: &CompletionHub,
+) {
     let (hresult, status, bytes_written) = match result {
         Ok(written) => (HRESULT_S_OK, ApiStatus::Ok, written),
         Err((hr, st)) => (hr, st, 0),
     };
     if hresult != HRESULT_S_OK
+        && !is_cancelled
         && let Some(errors) = meta.queue_errors.as_ref()
     {
         errors.record_failure(hresult, DSTORAGE_COMMAND_TYPE_REQUEST);
@@ -63,8 +73,9 @@ pub(crate) fn complete_job(
     result: Result<u64, XcrdError>,
     completions: &CompletionHub,
 ) {
+    let is_cancelled = matches!(result, Err(XcrdError::Cancelled));
     let mapped = result.map_err(|err| (err.to_hresult(), err.to_api_status()));
-    complete_job_outcome(meta, mapped, completions);
+    complete_job_outcome_inner(meta, mapped, is_cancelled, completions);
 }
 
 pub(crate) fn finalize_payload(

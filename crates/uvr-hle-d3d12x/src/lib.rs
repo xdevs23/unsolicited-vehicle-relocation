@@ -15,6 +15,8 @@ mod cmdlist_draw;
 mod cmdlist_render;
 #[forbid(unsafe_code)]
 mod cmdlist_upload;
+#[forbid(unsafe_code)]
+mod consumers;
 mod descriptor_mem;
 #[forbid(unsafe_code)]
 mod descriptor_table_cache;
@@ -218,19 +220,15 @@ use std::sync::Arc;
 
 use uvr_bridge_abi::ComInterfaceId;
 use uvr_gfx_core::{
-    GraphicsBackend, GraphicsBackendConsumer, GraphicsBackendConsumerSlot, PipelineResolverFactory,
-    PipelineResolverFactoryConsumer, PipelineResolverFactoryConsumerSlot, PresentSurfaceProvider,
-    PresentSurfaceProviderConsumer, PresentSurfaceProviderConsumerSlot, ShaderTelemetryConsumer,
-    ShaderTelemetrySource, ShaderTelemetrySourceSlot,
+    GraphicsBackendConsumerSlot, PipelineResolverFactoryConsumerSlot,
+    PresentSurfaceProviderConsumerSlot, ShaderTelemetrySourceSlot,
 };
 use uvr_registry_core::LayerStore;
 use uvr_runtime_core::{
-    ApiModule, ApiModuleSlot, ApiStatus, CallOutcome, CarrierHost, CarrierHostConsumer,
-    CarrierHostConsumerSlot, ComCallOutcome, ComDispatcher, ComDispatcherSlot, ComInvokeContext,
-    ComInvokeOutcome, HostFreeRequest, PhysicalPageStore, PhysicalPageStoreConsumer,
-    PhysicalPageStoreConsumerSlot, SurfaceLayoutCalculator, SurfaceLayoutCalculatorConsumer,
-    SurfaceLayoutCalculatorConsumerSlot, SymbolKey, TelemetryConsumer, TelemetryConsumerSlot,
-    TelemetrySink,
+    ApiModule, ApiModuleSlot, ApiStatus, CallOutcome, CarrierHostConsumerSlot, ComCallOutcome,
+    ComDispatcher, ComDispatcherSlot, ComInvokeContext, ComInvokeOutcome, FenceSignalSinkSlot,
+    HostFreeRequest, PhysicalPageStoreConsumerSlot, SurfaceLayoutCalculatorConsumerSlot, SymbolKey,
+    TelemetryConsumerSlot,
 };
 
 use crate::blob_com::{
@@ -272,54 +270,6 @@ impl D3D12XModule {
         Self {
             inner: Arc::new(D3D12XInner::new()),
         }
-    }
-}
-
-impl GraphicsBackendConsumer for D3D12XModule {
-    fn attach_graphics_backend(&self, backend: Arc<dyn GraphicsBackend>) {
-        self.inner.attach_backend(backend);
-    }
-}
-
-impl PresentSurfaceProviderConsumer for D3D12XModule {
-    fn attach_present_surface_provider(&self, provider: Arc<dyn PresentSurfaceProvider>) {
-        self.inner.attach_present_surface_provider(provider);
-    }
-}
-
-impl PipelineResolverFactoryConsumer for D3D12XModule {
-    fn attach_pipeline_resolver_factory(&self, factory: Arc<dyn PipelineResolverFactory>) {
-        self.inner.attach_pipeline_resolver_factory(factory);
-    }
-}
-
-impl ShaderTelemetrySource for D3D12XModule {
-    fn attach_telemetry_consumer(&self, consumer: Arc<dyn ShaderTelemetryConsumer>) {
-        self.inner.attach_telemetry_consumer(consumer);
-    }
-}
-
-impl CarrierHostConsumer for D3D12XModule {
-    fn attach_carrier_host(&self, host: Arc<dyn CarrierHost>) {
-        self.inner.attach_carrier_host(host);
-    }
-}
-
-impl SurfaceLayoutCalculatorConsumer for D3D12XModule {
-    fn attach_surface_layout_calculator(&self, calc: Arc<dyn SurfaceLayoutCalculator>) {
-        self.inner.attach_surface_layout_calculator(calc);
-    }
-}
-
-impl PhysicalPageStoreConsumer for D3D12XModule {
-    fn attach_physical_page_store(&self, store: Arc<dyn PhysicalPageStore>) {
-        self.inner.attach_physical_page_store(store);
-    }
-}
-
-impl TelemetryConsumer for D3D12XModule {
-    fn attach_telemetry(&self, sink: Arc<dyn TelemetrySink>) {
-        self.inner.attach_runtime_telemetry(sink);
     }
 }
 
@@ -495,5 +445,6 @@ pub fn register(store: &mut LayerStore) {
     store.register::<CarrierHostConsumerSlot>(Box::new(module.clone()));
     store.register::<SurfaceLayoutCalculatorConsumerSlot>(Box::new(module.clone()));
     store.register::<TelemetryConsumerSlot>(Arc::new(module.clone()));
+    store.register::<FenceSignalSinkSlot>(Arc::new(module.clone()));
     store.register::<PhysicalPageStoreConsumerSlot>(Box::new(module));
 }

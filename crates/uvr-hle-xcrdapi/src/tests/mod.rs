@@ -5,6 +5,7 @@ mod console_x_options;
 mod factory_x;
 mod physical_pages;
 mod semantics;
+mod signal_event;
 mod streaming;
 
 use std::fs;
@@ -88,18 +89,19 @@ pub(super) fn utf16_nul(text: &str) -> Vec<u16> {
 }
 
 static REGISTER_TEST_VTBLS: Once = Once::new();
-static TEST_VTBL_STORAGE: [[u64; 1]; 5] = [[1], [2], [3], [4], [5]];
+static TEST_VTBL_STORAGE: [[u64; 1]; 6] = [[1], [2], [3], [4], [5], [6]];
 
 pub(super) fn test_vtbl_addr(iface: ComInterfaceId) -> u64 {
-    const XCRD_IFACES: [ComInterfaceId; 5] = [
+    const TEST_IFACES: [ComInterfaceId; 6] = [
         ComInterfaceId::DStorageFactory,
         ComInterfaceId::DStorageFactoryX,
         ComInterfaceId::DStorageQueue,
         ComInterfaceId::DStorageFile,
         ComInterfaceId::DStorageStatusArray,
+        ComInterfaceId::D3D12Fence,
     ];
-    let Some(idx) = XCRD_IFACES.iter().position(|&candidate| candidate == iface) else {
-        panic!("unexpected non-xcrdapi COM interface in test: {iface:?}");
+    let Some(idx) = TEST_IFACES.iter().position(|&candidate| candidate == iface) else {
+        panic!("unexpected COM interface in test: {iface:?}");
     };
     ptr_u64(TEST_VTBL_STORAGE[idx].as_ptr())
 }
@@ -131,6 +133,11 @@ pub(super) fn ensure_test_vtables_registered() {
                 iface_id: ComInterfaceId::DStorageStatusArray.as_u32(),
                 reserved: 0,
                 vtbl: test_vtbl_addr(ComInterfaceId::DStorageStatusArray),
+            },
+            ComVtblEntry {
+                iface_id: ComInterfaceId::D3D12Fence.as_u32(),
+                reserved: 0,
+                vtbl: test_vtbl_addr(ComInterfaceId::D3D12Fence),
             },
         ];
         assert!(register_com_vtables(&entries));

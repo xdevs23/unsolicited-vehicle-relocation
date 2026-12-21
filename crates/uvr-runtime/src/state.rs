@@ -16,10 +16,10 @@ use uvr_gfx_core::{
 use uvr_registry_core::{LayerStore, RegistryError};
 use uvr_runtime_core::{
     ApiModule, ApiModuleSlot, AudioBackendConsumerSlot, AudioBackendSlot, CarrierHost,
-    CarrierHostConsumerSlot, ComDispatcher, ComDispatcherSlot, KeyboardInputSlot,
-    PhysicalPageStoreConsumerSlot, PhysicalPageStoreSlot, RuntimeError,
-    SurfaceLayoutCalculatorConsumerSlot, SurfaceLayoutCalculatorSlot, TelemetryConsumerSlot,
-    TelemetrySink,
+    CarrierHostConsumerSlot, ComDispatcher, ComDispatcherSlot, FenceSignalSinkConsumerSlot,
+    FenceSignalSinkSlot, KeyboardInputSlot, PhysicalPageStoreConsumerSlot, PhysicalPageStoreSlot,
+    RuntimeError, SurfaceLayoutCalculatorConsumerSlot, SurfaceLayoutCalculatorSlot,
+    TelemetryConsumerSlot, TelemetrySink,
 };
 use uvr_shader_core::{PipelineCompilerSlot, ShaderStageTools};
 
@@ -113,6 +113,21 @@ fn wire_audio_backend(hle_store: &mut LayerStore) -> Result<(), RegistryError> {
     Ok(())
 }
 
+fn wire_fence_signal_sink(hle_store: &mut LayerStore) -> Result<(), RegistryError> {
+    let fence_sink = hle_store
+        .all::<FenceSignalSinkSlot>()?
+        .into_iter()
+        .next()
+        .cloned();
+    let fence_consumers = hle_store.take_all::<FenceSignalSinkConsumerSlot>()?;
+    if let Some(sink) = fence_sink {
+        for consumer in fence_consumers {
+            consumer.attach_fence_signal_sink(Arc::clone(&sink));
+        }
+    }
+    Ok(())
+}
+
 fn wire_carrier_host(hle_store: &mut LayerStore) -> Result<Arc<WineCarrierHost>, RegistryError> {
     let wine_host = Arc::new(WineCarrierHost::new());
     let carrier_host: Arc<dyn CarrierHost> = Arc::clone(&wine_host) as Arc<dyn CarrierHost>;
@@ -168,6 +183,7 @@ impl RuntimeState {
             }
         }
         let wine_host = wire_carrier_host(&mut hle_store)?;
+        wire_fence_signal_sink(&mut hle_store)?;
         let page_store = hle_store
             .all::<PhysicalPageStoreSlot>()?
             .into_iter()

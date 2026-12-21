@@ -8,9 +8,9 @@ mod tests {
     use uvr_gfx_core::{PipelineResolverFactoryConsumerSlot, PresentSurfaceProviderConsumerSlot};
     use uvr_runtime_core::{
         AddressSpaceSlot, ApiModuleSlot, AudioBackendConsumerSlot, AudioBackendSlot,
-        CarrierHostConsumerSlot, ComDispatcherSlot, PhysicalPageStoreConsumerSlot,
-        PhysicalPageStoreSlot, SurfaceLayoutCalculatorConsumerSlot, SurfaceLayoutCalculatorSlot,
-        TelemetryConsumerSlot,
+        CarrierHostConsumerSlot, ComDispatcherSlot, FenceSignalSinkConsumerSlot,
+        FenceSignalSinkSlot, PhysicalPageStoreConsumerSlot, PhysicalPageStoreSlot,
+        SurfaceLayoutCalculatorConsumerSlot, SurfaceLayoutCalculatorSlot, TelemetryConsumerSlot,
     };
 
     use crate::build_store;
@@ -57,7 +57,12 @@ mod tests {
         );
         assert_eq!(
             store.all::<CarrierHostConsumerSlot>().map(|v| v.len()),
-            Ok(4)
+            Ok(5)
+        );
+        assert_eq!(store.all::<FenceSignalSinkSlot>().map(|v| v.len()), Ok(1));
+        assert_eq!(
+            store.all::<FenceSignalSinkConsumerSlot>().map(|v| v.len()),
+            Ok(1)
         );
         assert_eq!(
             store

@@ -9,9 +9,9 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use uvr_bridge_abi::ComInterfaceId;
 use uvr_guest_mem::arg_u32_at;
 use uvr_runtime_core::{
-    ApiModule, ApiStatus, CallOutcome, ComCallOutcome, ComDispatcher, CreatedComObject,
-    IoMetricKind, IoStreamer, PhysicalPageStore, RuntimeError, StreamCompletion, StreamRequest,
-    SymbolKey, TelemetrySink,
+    ApiModule, ApiStatus, CallOutcome, CarrierHost, ComCallOutcome, ComDispatcher,
+    CreatedComObject, FenceSignalSink, IoMetricKind, IoStreamer, PhysicalPageStore, RuntimeError,
+    StreamCompletion, StreamRequest, SymbolKey, TelemetrySink,
 };
 
 use crate::abi::{
@@ -52,6 +52,8 @@ pub(crate) struct XcrdInner {
     actor: Mutex<Option<UringActor>>,
     completions: Arc<CompletionHub>,
     pub(crate) page_store: Arc<OnceLock<Arc<dyn PhysicalPageStore>>>,
+    pub(crate) carrier_host: Arc<OnceLock<Arc<dyn CarrierHost>>>,
+    pub(crate) fence_sink: Arc<OnceLock<Arc<dyn FenceSignalSink>>>,
     pub(crate) telemetry: Arc<OnceLock<Arc<dyn TelemetrySink>>>,
 }
 
@@ -69,6 +71,8 @@ impl XcrdInner {
             actor: Mutex::new(None),
             completions: Arc::new(CompletionHub::new()),
             page_store: Arc::new(OnceLock::new()),
+            carrier_host: Arc::new(OnceLock::new()),
+            fence_sink: Arc::new(OnceLock::new()),
             telemetry: Arc::new(OnceLock::new()),
         }
     }
@@ -378,12 +382,15 @@ impl ComDispatcher for XcrdModule {
                 }
                 XcrdInterface::Queue => tables.queues.remove(&handle).map(|mut queue| {
                     queue.closed = true;
-                    queue.cancel_all();
-                    queue.in_flight_gate
+                    let (barriers, seqs) = queue.cancel_all();
+                    (barriers, seqs, queue.in_flight_gate)
                 }),
             }
         };
-        if let Some(gate) = gate {
+        if let Some((barriers, seqs, gate)) = gate {
+            for seq in seqs {
+                barriers.complete_seq(seq, crate::error::HRESULT_E_ABORT);
+            }
             gate.wait_drained();
         }
     }

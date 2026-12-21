@@ -5,6 +5,7 @@ pub mod api;
 pub mod audio;
 pub mod carrier;
 pub mod error;
+pub mod fence;
 pub mod input;
 pub mod io_stream;
 pub mod memory;
@@ -25,6 +26,10 @@ pub use carrier::{
     UMA_VA_LIMIT, VaReserveMode,
 };
 pub use error::{AudioBackendFailure, RuntimeError};
+pub use fence::{
+    FenceSignalError, FenceSignalSink, FenceSignalSinkConsumer, FenceSignalSinkConsumerSlot,
+    FenceSignalSinkSlot,
+};
 pub use input::{KeyboardInputSink, KeyboardInputSlot};
 pub use io_stream::{
     BcPackFormat, DecompressionCodec, IoStreamer, StreamCompletion, StreamRequest,
@@ -54,9 +59,10 @@ mod tests {
     use crate::{
         AddressSpace, ApiModule, ApiStatus, AudioBackend, AudioBackendConsumer, BcPackFormat,
         CarrierHost, CarrierHostConsumer, ComCallOutcome, ComDispatcher, ComInvokeContext,
-        ComInvokeOutcome, DecompressionCodec, IoStreamer, KeyboardInputSink, PhysicalPageStore,
-        PhysicalPageStoreConsumer, RuntimeError, SurfaceLayoutCalculator,
-        SurfaceLayoutCalculatorConsumer, SymbolKey, TelemetryConsumer, TelemetrySink,
+        ComInvokeOutcome, DecompressionCodec, FenceSignalSink, FenceSignalSinkConsumer, IoStreamer,
+        KeyboardInputSink, PhysicalPageStore, PhysicalPageStoreConsumer, RuntimeError,
+        SurfaceLayoutCalculator, SurfaceLayoutCalculatorConsumer, SymbolKey, TelemetryConsumer,
+        TelemetrySink,
     };
 
     #[test]
@@ -121,6 +127,8 @@ mod tests {
         assert_object_safe::<dyn AudioBackendConsumer>();
         assert_object_safe::<dyn CarrierHost>();
         assert_object_safe::<dyn CarrierHostConsumer>();
+        assert_object_safe::<dyn FenceSignalSink>();
+        assert_object_safe::<dyn FenceSignalSinkConsumer>();
         assert_object_safe::<dyn PhysicalPageStore>();
         assert_object_safe::<dyn PhysicalPageStoreConsumer>();
         assert_object_safe::<dyn TelemetrySink>();

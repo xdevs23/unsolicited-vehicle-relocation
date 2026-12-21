@@ -2,9 +2,10 @@
 #![forbid(unsafe_code)]
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::num::NonZeroU64;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 
-use uvr_runtime_core::StreamCompletion;
+use uvr_runtime_core::{CarrierHost, FenceSignalSink, StreamCompletion};
 
 use crate::abi::DStorageErrorRecord;
 use crate::error::{HRESULT_E_INVALIDARG, HRESULT_E_PENDING, HRESULT_S_OK, XcrdError};
@@ -96,11 +97,26 @@ const fn hresult_low_u32(hresult: u64) -> u32 {
     u32::from_le_bytes([b0, b1, b2, b3])
 }
 
+pub enum BarrierAction {
+    Status {
+        status_array: Arc<StatusArrayState>,
+        slot_index: usize,
+    },
+    Event {
+        event_handle: NonZeroU64,
+        carrier_host: Option<Arc<dyn CarrierHost>>,
+    },
+    FenceSignal {
+        fence_handle: u64,
+        value: u64,
+        fence_sink: Option<Arc<dyn FenceSignalSink>>,
+    },
+}
+
 pub struct StagedBarrier {
     pub start_seq: u64,
     pub end_seq: u64,
-    pub status_array: Arc<StatusArrayState>,
-    pub slot_index: usize,
+    pub action: BarrierAction,
 }
 
 struct BarrierTrackerInner {
@@ -111,6 +127,7 @@ struct BarrierTrackerInner {
 }
 
 pub struct QueueBarrierTracker {
+    dispatch_lock: Mutex<()>,
     inner: Mutex<BarrierTrackerInner>,
 }
 
@@ -118,6 +135,7 @@ impl QueueBarrierTracker {
     #[must_use]
     pub const fn new() -> Self {
         Self {
+            dispatch_lock: Mutex::new(()),
             inner: Mutex::new(BarrierTrackerInner {
                 completed_watermark: 0,
                 completed_ahead: BTreeSet::new(),
@@ -127,7 +145,7 @@ impl QueueBarrierTracker {
         }
     }
 
-    fn flush_ready(inner: &mut BarrierTrackerInner) -> Vec<(Arc<StatusArrayState>, usize, u64)> {
+    fn flush_ready(inner: &mut BarrierTrackerInner) -> Vec<(BarrierAction, u64)> {
         let mut ready = Vec::new();
         while let Some(front) = inner.active_barriers.front() {
             if front.end_seq > inner.completed_watermark {
@@ -136,7 +154,9 @@ impl QueueBarrierTracker {
             let Some(barrier) = inner.active_barriers.pop_front() else {
                 break;
             };
-            let hr = if barrier.end_seq > barrier.start_seq {
+            let hr = if matches!(barrier.action, BarrierAction::Status { .. })
+                && barrier.end_seq > barrier.start_seq
+            {
                 let first_err = inner
                     .failed_seqs
                     .range((barrier.start_seq.saturating_add(1))..=barrier.end_seq)
@@ -149,14 +169,56 @@ impl QueueBarrierTracker {
             } else {
                 HRESULT_S_OK
             };
-            ready.push((barrier.status_array, barrier.slot_index, hr));
+            ready.push((barrier.action, hr));
         }
         ready
     }
 
-    fn notify_ready(ready: Vec<(Arc<StatusArrayState>, usize, u64)>) {
-        for (status_array, slot_index, hr) in ready {
-            status_array.mark_complete(slot_index, hr);
+    fn notify_ready(ready: Vec<(BarrierAction, u64)>) {
+        for (action, hr) in ready {
+            match action {
+                BarrierAction::Status {
+                    status_array,
+                    slot_index,
+                } => status_array.mark_complete(slot_index, hr),
+                BarrierAction::Event {
+                    event_handle,
+                    carrier_host,
+                } => match carrier_host {
+                    Some(host) => {
+                        if let Err(err) = host.signal_event(event_handle) {
+                            eprintln!(
+                                "uvr-hle-xcrdapi: failed to signal host event 0x{:x}: {err}",
+                                event_handle.get()
+                            );
+                        }
+                    }
+                    None => {
+                        eprintln!(
+                            "uvr-hle-xcrdapi: no carrier host attached to signal host event 0x{:x}",
+                            event_handle.get()
+                        );
+                    }
+                },
+                BarrierAction::FenceSignal {
+                    fence_handle,
+                    value,
+                    fence_sink,
+                } => match fence_sink {
+                    Some(sink) => {
+                        if let Err(err) = sink.signal_fence(fence_handle, value) {
+                            eprintln!(
+                                "uvr-hle-xcrdapi: failed to signal fence 0x{fence_handle:x} to {value}: {err}"
+                            );
+                        }
+                    }
+                    None => {
+                        eprintln!(
+                            "uvr-hle-xcrdapi: no fence signal sink attached to signal fence 0x{fence_handle:x} to {value}"
+                        );
+                    }
+                },
+            }
         }
     }
 
@@ -164,28 +226,46 @@ impl QueueBarrierTracker {
         if barriers.is_empty() {
             return;
         }
+        let dispatch_guard = self.dispatch_lock.lock();
         let ready = if let Ok(mut guard) = self.inner.lock() {
             guard.active_barriers.extend(barriers);
             Self::flush_ready(&mut guard)
         } else {
             barriers
                 .into_iter()
-                .map(|b| {
-                    (
-                        b.status_array,
-                        b.slot_index,
-                        XcrdError::StatePoisoned.to_hresult(),
-                    )
+                .filter_map(|b| match b.action {
+                    BarrierAction::Status { .. } => {
+                        Some((b.action, XcrdError::StatePoisoned.to_hresult()))
+                    }
+                    BarrierAction::Event { event_handle, .. } => {
+                        eprintln!(
+                            "uvr-hle-xcrdapi: dropped host event 0x{:x} on poisoned barrier tracker",
+                            event_handle.get()
+                        );
+                        None
+                    }
+                    BarrierAction::FenceSignal {
+                        fence_handle,
+                        value,
+                        ..
+                    } => {
+                        eprintln!(
+                            "uvr-hle-xcrdapi: dropped fence signal 0x{fence_handle:x}={value} on poisoned barrier tracker"
+                        );
+                        None
+                    }
                 })
                 .collect()
         };
         Self::notify_ready(ready);
+        drop(dispatch_guard);
     }
 
     pub fn complete_seq(&self, seq: u64, hresult: u64) {
         if seq == 0 {
             return;
         }
+        let dispatch_guard = self.dispatch_lock.lock();
         let ready = if let Ok(mut guard) = self.inner.lock() {
             if hresult != HRESULT_S_OK {
                 guard.failed_seqs.extend([(seq, hresult)]);
@@ -207,6 +287,7 @@ impl QueueBarrierTracker {
             Vec::new()
         };
         Self::notify_ready(ready);
+        drop(dispatch_guard);
     }
 }
 
@@ -234,6 +315,17 @@ impl QueueErrorTracker {
                 guard.first_failure_command_type = command_type;
             }
             guard.failure_count = guard.failure_count.saturating_add(1);
+        }
+    }
+
+    pub fn restore_if_empty(&self, record: DStorageErrorRecord) {
+        if record.failure_count == 0 {
+            return;
+        }
+        if let Ok(mut guard) = self.record.lock()
+            && guard.failure_count == 0
+        {
+            *guard = record;
         }
     }
 
@@ -267,6 +359,11 @@ impl QueueInFlightGate {
             pending: Mutex::new(0),
             drained: Condvar::new(),
         }
+    }
+
+    #[must_use]
+    pub fn pending_count(&self) -> Option<usize> {
+        self.pending.lock().ok().map(|guard| *guard)
     }
 
     pub fn add_in_flight(&self, count: usize) {

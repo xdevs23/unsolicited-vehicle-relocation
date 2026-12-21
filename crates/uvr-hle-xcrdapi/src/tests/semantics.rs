@@ -10,10 +10,9 @@ use uvr_runtime_core::{ApiStatus, ComDispatcher, DecompressionCodec};
 
 use crate::XcrdModule;
 use crate::abi::{
-    DSTORAGE_COMMAND_TYPE_EVENT, DSTORAGE_COMMAND_TYPE_REQUEST, DSTORAGE_COMMAND_TYPE_SIGNAL,
-    DSTORAGE_COMMAND_TYPE_STATUS, DSTORAGE_COMPRESSION_FORMAT_NONE, DSTORAGE_MAX_QUEUE_CAPACITY,
-    DSTORAGE_SOURCE_FILE, DSTORAGE_SOURCE_MEMORY, DStorageErrorRecord, DStorageQueueDesc,
-    DStorageRequest, IID_IDSTORAGE_QUEUE2,
+    DSTORAGE_COMMAND_TYPE_REQUEST, DSTORAGE_COMMAND_TYPE_STATUS, DSTORAGE_COMPRESSION_FORMAT_NONE,
+    DSTORAGE_MAX_QUEUE_CAPACITY, DSTORAGE_SOURCE_FILE, DSTORAGE_SOURCE_MEMORY, DStorageErrorRecord,
+    DStorageQueueDesc, DStorageRequest, IID_IDSTORAGE_QUEUE2,
 };
 use crate::decompress::decompress;
 use crate::error::{
@@ -21,7 +20,7 @@ use crate::error::{
     HRESULT_E_PENDING, HRESULT_S_OK, XcrdError,
 };
 use crate::queue::{QueueState, resolve_com_proxy_handle};
-use crate::status::{QueueBarrierTracker, StagedBarrier, StatusArrayState};
+use crate::status::{BarrierAction, QueueBarrierTracker, StagedBarrier, StatusArrayState};
 
 use super::block_codec::build_codec_fixtures;
 use super::{
@@ -86,8 +85,10 @@ fn multi_submit_and_out_of_order_status_barriers_wait_for_earlier_reads() {
     tracker.activate_barriers(vec![StagedBarrier {
         start_seq: 0,
         end_seq: 1,
-        status_array: Arc::clone(&status),
-        slot_index: 0,
+        action: BarrierAction::Status {
+            status_array: Arc::clone(&status),
+            slot_index: 0,
+        },
     }]);
     assert!(!status.is_complete(0));
     assert_eq!(status.hresult(0), HRESULT_E_PENDING);
@@ -95,8 +96,10 @@ fn multi_submit_and_out_of_order_status_barriers_wait_for_earlier_reads() {
     tracker.activate_barriers(vec![StagedBarrier {
         start_seq: 1,
         end_seq: 2,
-        status_array: Arc::clone(&status),
-        slot_index: 1,
+        action: BarrierAction::Status {
+            status_array: Arc::clone(&status),
+            slot_index: 1,
+        },
     }]);
     tracker.complete_seq(2, HRESULT_S_OK);
     assert!(!status.is_complete(0));
@@ -111,8 +114,10 @@ fn multi_submit_and_out_of_order_status_barriers_wait_for_earlier_reads() {
     tracker.activate_barriers(vec![StagedBarrier {
         start_seq: 2,
         end_seq: 2,
-        status_array: Arc::clone(&status),
-        slot_index: 2,
+        action: BarrierAction::Status {
+            status_array: Arc::clone(&status),
+            slot_index: 2,
+        },
     }]);
     assert!(status.is_complete(2));
     assert_eq!(status.hresult(2), HRESULT_S_OK);
@@ -401,7 +406,9 @@ fn zlib_trailing_bytes_inflight_cancel_queue2_and_unimplemented_slots() {
     let (jobs, _, _) = qstate.drain_for_submit(|| 1, &telemetry);
     assert_eq!(jobs.len(), 1);
     assert!(!jobs[0].meta.cancelled.load(Ordering::Acquire));
-    qstate.cancel_with_tag(0xFFFF_0000, 0xABCD_0000);
+    let (barriers, seqs) = qstate.cancel_with_tag(0xFFFF_0000, 0xABCD_0000);
+    assert_eq!(seqs, [] as [u64; 0]);
+    drop(barriers);
     assert!(jobs[0].meta.cancelled.load(Ordering::Acquire));
 
     let req2 = make_memory_request(src, &mut dst, 0x1111_0001);
@@ -420,7 +427,9 @@ fn zlib_trailing_bytes_inflight_cancel_queue2_and_unimplemented_slots() {
     let (jobs2, _, _) = qstate.drain_for_submit(|| 2, &telemetry);
     assert_eq!(jobs2.len(), 2);
     assert!(!jobs2[0].meta.cancelled.load(Ordering::Acquire));
-    qstate.cancel_all();
+    let (barriers2, seqs2) = qstate.cancel_all();
+    assert_eq!(seqs2, [] as [u64; 0]);
+    drop(barriers2);
     assert!(jobs2[0].meta.cancelled.load(Ordering::Acquire));
     assert!(jobs2[1].meta.cancelled.load(Ordering::Acquire));
 }
@@ -466,25 +475,9 @@ fn queue2_iid_and_unimplemented_queue_slots_fail_loud() {
     assert_eq!(qi_q2.return_value, HRESULT_S_OK);
     assert!(qi_q2.created_object.is_some());
 
-    let sig = module.invoke_com(q_id, q2_handle, 5, &[0, 1]);
-    assert_eq!(sig.status, ApiStatus::NotImplemented);
-    assert_eq!(sig.return_value, HRESULT_E_NOTIMPL);
-    assert_eq!(
-        take_error_record(&module, q2_handle).first_failure_command_type,
-        DSTORAGE_COMMAND_TYPE_SIGNAL
-    );
-
     let err_ev = module.invoke_com(q_id, q2_handle, 9, &[]);
     assert_eq!(err_ev.status, ApiStatus::NotImplemented);
     assert_eq!(err_ev.return_value, HRESULT_E_NOTIMPL);
-
-    let set_ev = module.invoke_com(q_id, q2_handle, 12, &[0]);
-    assert_eq!(set_ev.status, ApiStatus::NotImplemented);
-    assert_eq!(set_ev.return_value, HRESULT_E_NOTIMPL);
-    assert_eq!(
-        take_error_record(&module, q2_handle).first_failure_command_type,
-        DSTORAGE_COMMAND_TYPE_EVENT
-    );
 
     module.release_com(q_id, q2_handle);
     module.release_com(fac_id, factory);

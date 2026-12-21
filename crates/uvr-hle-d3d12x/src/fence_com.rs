@@ -4,8 +4,9 @@ use std::num::NonZeroU64;
 use std::sync::Arc;
 
 use uvr_bridge_abi::ComInterfaceId;
-use uvr_runtime_core::ComCallOutcome;
+use uvr_runtime_core::{ComCallOutcome, FenceSignalError, FenceSignalSink};
 
+use crate::D3D12XModule;
 use crate::error::{D3D12XError, HRESULT_S_OK};
 use crate::fence_cascade::{
     FenceAdvanceEffects, advance_fence_and_cascade, dispatch_fence_effects,
@@ -356,19 +357,36 @@ fn fence_set_event_on_completion(
     com_ok(HRESULT_S_OK)
 }
 
-fn fence_cpu_signal(inner: &Arc<D3D12XInner>, handle: u64, args: &[u64]) -> ComCallOutcome {
-    let value = args.first().copied().unwrap_or(0);
+fn signal_fence_value(
+    inner: &Arc<D3D12XInner>,
+    handle: u64,
+    value: u64,
+) -> Result<(), D3D12XError> {
     let effects = {
-        let mut tables = match inner.lock_tables() {
-            Ok(guard) => guard,
-            Err(err) => return com_err(&err),
-        };
+        let mut tables = inner.lock_tables()?;
         if !tables.fences.contains_key(&handle) {
-            return com_err(&D3D12XError::UnknownHandle { handle });
+            return Err(D3D12XError::UnknownHandle { handle });
         }
         advance_fence_and_cascade(&mut tables, handle, value, inner.completed_write_seq())
     };
     inner.notify_fences();
     dispatch_fence_effects(inner, effects);
-    com_ok(HRESULT_S_OK)
+    Ok(())
+}
+
+fn fence_cpu_signal(inner: &Arc<D3D12XInner>, handle: u64, args: &[u64]) -> ComCallOutcome {
+    let value = args.first().copied().unwrap_or(0);
+    match signal_fence_value(inner, handle, value) {
+        Ok(()) => com_ok(HRESULT_S_OK),
+        Err(err) => com_err(&err),
+    }
+}
+
+impl FenceSignalSink for D3D12XModule {
+    fn signal_fence(&self, fence_handle: u64, value: u64) -> Result<(), FenceSignalError> {
+        signal_fence_value(&self.inner, fence_handle, value).map_err(|err| match err {
+            D3D12XError::UnknownHandle { handle } => FenceSignalError::UnknownFence { handle },
+            _ => FenceSignalError::StatePoisoned,
+        })
+    }
 }

@@ -51,20 +51,23 @@ fn resolve_file_source(
 fn resolve_pc_source(
     req: &DStorageRequest,
     files: &HashMap<u64, Option<OpenedFile>>,
-) -> Result<JobSource, u64> {
+) -> Result<(JobSource, u32), u64> {
     match req.source_type() {
-        DSTORAGE_SOURCE_FILE => resolve_file_source(
-            req.source_file_or_ptr,
-            req.source_offset_or_size,
+        DSTORAGE_SOURCE_FILE => Ok((
+            resolve_file_source(
+                req.source_file_or_ptr,
+                req.source_offset_or_size,
+                req.source_size,
+                files,
+            )?,
             req.source_size,
-            files,
-        ),
+        )),
         DSTORAGE_SOURCE_MEMORY => {
-            let len =
-                usize::try_from(req.memory_source_size()).map_err(|_| HRESULT_E_INVALIDARG)?;
+            let source_len = req.memory_source_size();
+            let len = usize::try_from(source_len).map_err(|_| HRESULT_E_INVALIDARG)?;
             let bytes =
                 read_memory_source(req.source_file_or_ptr, len).map_err(|err| err.to_hresult())?;
-            Ok(JobSource::Memory { bytes })
+            Ok((JobSource::Memory { bytes }, source_len))
         }
         _ => Err(HRESULT_E_INVALIDARG),
     }
@@ -82,7 +85,13 @@ fn build_pc_staged_request(
         return Err(HRESULT_E_INVALIDARG);
     }
     let codec = decode_compression_format(req.compression_format()).ok_or(HRESULT_E_INVALIDARG)?;
-    let uncompressed_u32 = if req.uncompressed_size != 0 {
+    let (source, source_len_u32) = resolve_pc_source(&req, files)?;
+    let uncompressed_u32 = if matches!(codec, DecompressionCodec::None) {
+        if req.uncompressed_size != 0 && req.uncompressed_size != source_len_u32 {
+            return Err(HRESULT_E_INVALIDARG);
+        }
+        source_len_u32
+    } else if req.uncompressed_size != 0 {
         req.uncompressed_size
     } else {
         req.dest_size
@@ -94,7 +103,6 @@ fn build_pc_staged_request(
     {
         return Err(HRESULT_E_INVALIDARG);
     }
-    let source = resolve_pc_source(&req, files)?;
     Ok(StagedRequest {
         seq: queue.enqueued_seq.saturating_add(1),
         source,

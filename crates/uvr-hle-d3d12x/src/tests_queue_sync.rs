@@ -1,12 +1,16 @@
 // SPDX-License-Identifier: MIT
 
+use std::num::NonZeroU64;
 use std::sync::{Arc, Mutex};
 
 use uvr_bridge_abi::{ComInterfaceId, clear_com_vtables};
 use uvr_gfx_core::{
     GraphicsBackendConsumer, PipelineResolverFactoryConsumer, QueueRole, SubmissionTicket,
 };
-use uvr_runtime_core::{ComDispatcher, CreatedComObject};
+use uvr_runtime_core::{
+    CarrierHost, CarrierHostConsumer, CarrierVmError, ComDispatcher, CreatedComObject,
+    FenceSignalError, FenceSignalSink, VaReserveMode,
+};
 
 use crate::D3D12XModule;
 use crate::abi::{
@@ -393,5 +397,76 @@ fn multi_role_pending_waits_wait_for_both_graphics_and_transfer_queues() {
             dev,
         ],
     );
+    module.shutdown();
+}
+
+#[test]
+fn fence_signal_sink_advances_fence_wakes_events_and_rejects_unknown_handles() {
+    struct RecordingHost {
+        signaled: Arc<Mutex<Vec<u64>>>,
+    }
+
+    impl CarrierHost for RecordingHost {
+        fn reserve_va(
+            &self,
+            _base_hint: u64,
+            _size: usize,
+            _mode: VaReserveMode,
+        ) -> Result<u64, CarrierVmError> {
+            Err(CarrierVmError::Unsupported)
+        }
+
+        fn release_va(&self, _base: u64, _size: usize) -> Result<(), CarrierVmError> {
+            Err(CarrierVmError::Unsupported)
+        }
+
+        fn signal_event(&self, event_handle: NonZeroU64) -> Result<(), CarrierVmError> {
+            if let Ok(mut guard) = self.signaled.lock() {
+                guard.push(event_handle.get());
+            }
+            Ok(())
+        }
+
+        fn create_event(
+            &self,
+            _manual_reset: bool,
+            _initial_state: bool,
+        ) -> Result<NonZeroU64, CarrierVmError> {
+            Err(CarrierVmError::Unsupported)
+        }
+
+        fn duplicate_handle(&self, _handle: NonZeroU64) -> Result<NonZeroU64, CarrierVmError> {
+            Err(CarrierVmError::Unsupported)
+        }
+
+        fn close_handle(&self, _handle: NonZeroU64) -> Result<(), CarrierVmError> {
+            Err(CarrierVmError::Unsupported)
+        }
+    }
+
+    clear_com_vtables();
+    let signaled = Arc::new(Mutex::new(Vec::new()));
+    let module = D3D12XModule::new();
+    module.attach_carrier_host(Arc::new(RecordingHost {
+        signaled: Arc::clone(&signaled),
+    }));
+    let dev = create_device_with_iid(&module, IID_ID3D12DEVICE);
+    let mut out = 0u64;
+    let fence = create_com_obj(&module, dev, 36, &[0, 0, 0, ptr_u64(&raw mut out)]);
+
+    assert_eq!(
+        module.signal_fence(0xDEAD_BEEF, 7),
+        Err(FenceSignalError::UnknownFence {
+            handle: 0xDEAD_BEEF
+        })
+    );
+
+    ok_slot(&module, fence, 9, &[5, 0xABCD]);
+    assert_eq!(fence_completed_val(&module, fence), 0);
+    assert_eq!(module.signal_fence(fence.handle, 5), Ok(()));
+    assert_eq!(fence_completed_val(&module, fence), 5);
+    assert_eq!(signaled.lock().map(|g| g.clone()).ok(), Some(vec![0xABCD]));
+
+    release_all(&module, [fence, dev]);
     module.shutdown();
 }

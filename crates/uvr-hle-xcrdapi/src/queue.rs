@@ -1,29 +1,31 @@
 // SPDX-License-Identifier: MIT
 
-use std::collections::HashMap;
+use std::num::NonZeroU64;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use uvr_bridge_abi::{ComInterfaceId, registered_com_vtbl};
-use uvr_guest_mem::{GuestMemError, arg_u32_at, read_com_proxy_handle, read_slice, write_aligned};
+use uvr_guest_mem::{
+    GuestMemError, arg_u32_at, read_com_proxy_handle, read_slice, validate_ptr_alignment,
+    write_aligned,
+};
 use uvr_runtime_core::{ComCallOutcome, DecompressionCodec, TelemetrySink};
 
 use crate::abi::{
-    DSTORAGE_COMMAND_TYPE_EVENT, DSTORAGE_COMMAND_TYPE_REQUEST, DSTORAGE_COMMAND_TYPE_SIGNAL,
-    DSTORAGE_COMMAND_TYPE_STATUS, DStorageQueueDesc, DStorageQueueInfo, IID_IDSTORAGE_QUEUE,
-    IID_IDSTORAGE_QUEUE_X2, IID_IDSTORAGE_QUEUE1, IID_IDSTORAGE_QUEUE2, IID_IUNKNOWN,
-    compression_support_flags,
+    DSTORAGE_COMMAND_TYPE_REQUEST, DStorageErrorRecord, DStorageQueueDesc, DStorageQueueInfo,
+    IID_IDSTORAGE_QUEUE, IID_IDSTORAGE_QUEUE_X2, IID_IDSTORAGE_QUEUE1, IID_IDSTORAGE_QUEUE2,
+    IID_IUNKNOWN, compression_support_flags,
 };
 use crate::com::{ObjectTables, XcrdModule, com_hresult, com_not_impl};
 use crate::com_iid::handle_query_interface;
 use crate::error::{
-    HRESULT_E_ABORT, HRESULT_E_INVALIDARG, HRESULT_E_NOTIMPL, HRESULT_E_OUTOFMEMORY, HRESULT_S_OK,
-    XcrdError,
+    HRESULT_E_ABORT, HRESULT_E_INVALIDARG, HRESULT_E_OUTOFMEMORY, HRESULT_S_OK, XcrdError,
 };
 use crate::factory::log_xcrd_error;
+use crate::queue_barrier::{stage_event, stage_signal, stage_status};
 use crate::queue_request::{QueueAbiKind, stage_request};
 use crate::status::{
-    QueueBarrierTracker, QueueErrorTracker, QueueInFlightGate, StagedBarrier, StatusArrayState,
+    BarrierAction, QueueBarrierTracker, QueueErrorTracker, QueueInFlightGate, StagedBarrier,
 };
 use crate::uring_actor::{ActorJob, JobCompletionMeta, JobDestination, JobSource};
 
@@ -76,17 +78,23 @@ impl QueueState {
         }
     }
 
-    pub fn cancel_with_tag(&mut self, mask: u64, value: u64) {
-        let mut idx = 0usize;
-        while idx < self.staged.len() {
-            if (self.staged[idx].cancellation_tag & mask) == value {
-                let removed = self.staged.remove(idx);
-                removed.cancelled.store(true, Ordering::Release);
-                self.barriers.complete_seq(removed.seq, HRESULT_E_ABORT);
+    pub fn cancel_with_tag(
+        &mut self,
+        mask: u64,
+        value: u64,
+    ) -> (Arc<QueueBarrierTracker>, Vec<u64>) {
+        let mut cancelled_seqs = Vec::new();
+        self.staged.retain(|req| {
+            if (req.cancellation_tag & mask) == value {
+                req.cancelled.store(true, Ordering::Release);
+                if cancelled_seqs.try_reserve(1).is_ok() {
+                    cancelled_seqs.push(req.seq);
+                }
+                false
             } else {
-                idx += 1;
+                true
             }
-        }
+        });
         self.active_cancellations
             .retain(|entry| Arc::strong_count(&entry.cancelled) > 1);
         for entry in &self.active_cancellations {
@@ -94,6 +102,7 @@ impl QueueState {
                 entry.cancelled.store(true, Ordering::Release);
             }
         }
+        (Arc::clone(&self.barriers), cancelled_seqs)
     }
 
     pub fn drain_for_submit<F>(
@@ -149,33 +158,59 @@ impl QueueState {
         (jobs, Arc::clone(&self.barriers), staged_barriers)
     }
 
-    pub fn cancel_all(&mut self) {
+    pub fn cancel_all(&mut self) -> (Arc<QueueBarrierTracker>, Vec<u64>) {
         let staged = std::mem::take(&mut self.staged);
+        let mut cancelled_seqs = Vec::with_capacity(staged.len());
         for req in staged {
             req.cancelled.store(true, Ordering::Release);
-            self.barriers.complete_seq(req.seq, HRESULT_E_ABORT);
+            cancelled_seqs.push(req.seq);
         }
         let staged_barriers = std::mem::take(&mut self.staged_barriers);
         for barrier in staged_barriers {
-            barrier
-                .status_array
-                .mark_complete(barrier.slot_index, HRESULT_E_ABORT);
+            if let BarrierAction::Status {
+                status_array,
+                slot_index,
+            } = barrier.action
+            {
+                status_array.mark_complete(slot_index, HRESULT_E_ABORT);
+            }
         }
         for entry in &self.active_cancellations {
             entry.cancelled.store(true, Ordering::Release);
         }
         self.active_cancellations
             .retain(|entry| Arc::strong_count(&entry.cancelled) > 1);
+        (Arc::clone(&self.barriers), cancelled_seqs)
     }
 
     #[must_use]
     pub fn query_info(&self) -> DStorageQueueInfo {
-        let staged_u16 = u16::try_from(self.staged.len()).unwrap_or(u16::MAX);
-        let empty = self.desc.capacity.saturating_sub(staged_u16);
+        if self.closed {
+            return DStorageQueueInfo {
+                desc: self.desc,
+                empty_slot_count: 0,
+                request_count_until_auto_submit: 0,
+                reserved: 0,
+            };
+        }
+        let staged_requests = self.staged.len();
+        let occupied = staged_requests
+            .saturating_add(self.staged_barriers.len())
+            .saturating_add(self.in_flight_gate.pending_count().unwrap_or(usize::MAX));
+        let empty = self
+            .desc
+            .capacity
+            .saturating_sub(u16::try_from(occupied).unwrap_or(u16::MAX));
+        let staged_u16 = u16::try_from(staged_requests).unwrap_or(u16::MAX);
+        let until_auto_submit = if self.auto_submit {
+            u16::from(empty > 0)
+        } else {
+            self.desc.capacity.saturating_sub(staged_u16)
+        };
         DStorageQueueInfo {
             desc: self.desc,
             empty_slot_count: empty,
-            request_count_until_auto_submit: empty,
+            request_count_until_auto_submit: until_auto_submit,
             reserved: 0,
         }
     }
@@ -190,64 +225,21 @@ pub fn resolve_com_proxy_handle(proxy_ptr: u64, expected: ComInterfaceId) -> Opt
     unsafe { read_com_proxy_handle(proxy_ptr, expected) }.ok()
 }
 
-fn try_stage_status(
-    queue: &mut QueueState,
-    status_proxy_ptr: u64,
-    index: usize,
-    status_arrays: &HashMap<u64, Arc<StatusArrayState>>,
-) -> Result<(), u64> {
-    let status_handle =
-        resolve_com_proxy_handle(status_proxy_ptr, ComInterfaceId::DStorageStatusArray)
-            .ok_or(HRESULT_E_INVALIDARG)?;
-    let status_array = status_arrays
-        .get(&status_handle)
-        .ok_or(HRESULT_E_INVALIDARG)?;
-    queue
-        .staged_barriers
-        .try_reserve(1)
-        .map_err(|_| HRESULT_E_OUTOFMEMORY)?;
-    status_array
-        .reset_slot(index)
-        .map_err(|_| HRESULT_E_INVALIDARG)?;
-    let start_seq = queue.last_status_seq;
-    let end_seq = queue.enqueued_seq;
-    queue.last_status_seq = end_seq;
-    queue.staged_barriers.push(StagedBarrier {
-        start_seq,
-        end_seq,
-        status_array: Arc::clone(status_array),
-        slot_index: index,
-    });
-    Ok(())
-}
-
-pub fn stage_status(
-    queue: &mut QueueState,
-    status_proxy_ptr: u64,
-    index: usize,
-    status_arrays: &HashMap<u64, Arc<StatusArrayState>>,
-) {
-    if queue.closed {
+pub fn write_error_record(queue: &QueueState, record_ptr: u64) {
+    if validate_ptr_alignment::<DStorageErrorRecord>(record_ptr).is_err() {
         return;
     }
-    if let Err(hr) = try_stage_status(queue, status_proxy_ptr, index, status_arrays) {
-        queue
-            .errors
-            .record_failure(hr, DSTORAGE_COMMAND_TYPE_STATUS);
-    }
-}
-
-pub fn write_error_record(queue: &QueueState, record_ptr: u64) {
     let record = queue.errors.take_record();
     // SAFETY: Caller passes a writable `DSTORAGE_ERROR_RECORD *` pointer; `write_aligned` verifies non-null and alignment.
     if unsafe { write_aligned(record_ptr, record) }.is_err() {
-        queue
-            .errors
-            .record_failure(HRESULT_E_INVALIDARG, DSTORAGE_COMMAND_TYPE_REQUEST);
+        queue.errors.restore_if_empty(record);
     }
 }
 
 pub fn write_queue_info(queue: &QueueState, info_ptr: u64) {
+    if validate_ptr_alignment::<DStorageQueueInfo>(info_ptr).is_err() {
+        return;
+    }
     let info = queue.query_info();
     // SAFETY: Caller passes a writable `DSTORAGE_QUEUE_INFO *` pointer; `write_aligned` verifies non-null and alignment.
     if unsafe { write_aligned(info_ptr, info) }.is_err() {
@@ -273,12 +265,40 @@ pub fn read_memory_source(addr: u64, len: usize) -> Result<Box<[u8]>, XcrdError>
 }
 
 impl XcrdModule {
-    fn record_unimplemented_command(&self, handle: u64, command_type: u32) {
-        if let Ok(tables) = self.inner.lock_tables()
-            && let Some(queue) = tables.queues.get(&handle)
+    fn queue_enqueue_signal(&self, handle: u64, args: &[u64]) -> ComCallOutcome {
+        let should_submit = if let (Some(&fence_ptr), Some(&value)) = (args.first(), args.get(1))
+            && let Ok(mut tables) = self.inner.lock_tables()
+            && let Some(queue) = tables.queues.get_mut(&handle)
         {
-            queue.errors.record_failure(HRESULT_E_NOTIMPL, command_type);
+            let sink = self.inner.fence_sink.get().map(Arc::clone);
+            stage_signal(queue, fence_ptr, value, sink);
+            !queue.closed && queue.auto_submit
+        } else {
+            false
+        };
+        if should_submit {
+            return self.queue_submit(handle);
         }
+        com_hresult(HRESULT_S_OK)
+    }
+
+    fn queue_enqueue_event(&self, handle: u64, args: &[u64]) -> ComCallOutcome {
+        let Some(event_handle) = args.first().copied().and_then(NonZeroU64::new) else {
+            return com_hresult(HRESULT_S_OK);
+        };
+        let should_submit = if let Ok(mut tables) = self.inner.lock_tables()
+            && let Some(queue) = tables.queues.get_mut(&handle)
+        {
+            let host = self.inner.carrier_host.get().map(Arc::clone);
+            stage_event(queue, event_handle, host);
+            !queue.closed && queue.auto_submit
+        } else {
+            false
+        };
+        if should_submit {
+            return self.queue_submit(handle);
+        }
+        com_hresult(HRESULT_S_OK)
     }
 
     pub(crate) fn invoke_queue(&self, handle: u64, slot: u16, args: &[u64]) -> ComCallOutcome {
@@ -337,17 +357,21 @@ impl XcrdModule {
                 }
                 com_hresult(HRESULT_S_OK)
             }
-            5 => {
-                self.record_unimplemented_command(handle, DSTORAGE_COMMAND_TYPE_SIGNAL);
-                com_not_impl()
-            }
+            5 => self.queue_enqueue_signal(handle, args),
             6 => self.queue_submit(handle),
             7 => {
-                if let (Some(&mask), Some(&value)) = (args.first(), args.get(1))
+                let cancelled = if let (Some(&mask), Some(&value)) = (args.first(), args.get(1))
                     && let Ok(mut tables) = self.inner.lock_tables()
                     && let Some(queue) = tables.queues.get_mut(&handle)
                 {
-                    queue.cancel_with_tag(mask, value);
+                    Some(queue.cancel_with_tag(mask, value))
+                } else {
+                    None
+                };
+                if let Some((barriers, seqs)) = cancelled {
+                    for seq in seqs {
+                        barriers.complete_seq(seq, HRESULT_E_ABORT);
+                    }
                 }
                 com_hresult(HRESULT_S_OK)
             }
@@ -370,10 +394,7 @@ impl XcrdModule {
                 }
                 com_hresult(HRESULT_S_OK)
             }
-            12 => {
-                self.record_unimplemented_command(handle, DSTORAGE_COMMAND_TYPE_EVENT);
-                com_not_impl()
-            }
+            12 => self.queue_enqueue_event(handle, args),
             13 => {
                 let raw_format = args.first().copied().unwrap_or(0);
                 com_hresult(queue_compression_support(raw_format))
@@ -401,17 +422,20 @@ impl XcrdModule {
     }
 
     fn queue_close(&self, handle: u64) -> ComCallOutcome {
-        let gate = {
+        let closing = {
             let Ok(mut tables) = self.inner.lock_tables() else {
                 return com_hresult(HRESULT_S_OK);
             };
             tables.queues.get_mut(&handle).map(|queue| {
                 queue.closed = true;
-                queue.cancel_all();
-                Arc::clone(&queue.in_flight_gate)
+                let (barriers, seqs) = queue.cancel_all();
+                (barriers, seqs, Arc::clone(&queue.in_flight_gate))
             })
         };
-        if let Some(gate) = gate {
+        if let Some((barriers, seqs, gate)) = closing {
+            for seq in seqs {
+                barriers.complete_seq(seq, HRESULT_E_ABORT);
+            }
             gate.wait_drained();
         }
         com_hresult(HRESULT_S_OK)
