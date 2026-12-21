@@ -10,9 +10,10 @@ use uvr_actor::ConsistentCell;
 
 use uvr_gfx_core::{
     ContentDigest, DrawVariantKey, FrameOptimizationReport, FramePaceSample, GfxError,
-    InlineSamplerBinding, PipelineCacheStats, PipelineErrorKind, PipelineHandle, PipelineKind,
-    PipelineResolver, PipelineStageMask, PipelineStateDescriptor, PipelineTier, PixelFormat,
-    PrimitiveTopology, ResolvedPipeline, ShaderStage, StageBytecodeOwned, StageBytecodeRef,
+    GraphicsResolveOutcome, InlineSamplerBinding, PipelineCacheStats, PipelineErrorKind,
+    PipelineHandle, PipelineKind, PipelineResolver, PipelineStageMask, PipelineStateDescriptor,
+    PipelineTier, PixelFormat, PrimitiveTopology, ResolvedPipeline, ShaderStage,
+    StageBytecodeOwned, StageBytecodeRef,
 };
 use uvr_runtime_core::{
     DxMetricKind, DxTraceEvent, IoMetricKind, MissingApiEvent, ShaderCompileActivity, TelemetrySink,
@@ -87,8 +88,15 @@ impl TelemetrySink for RecordingTelemetrySink {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StubGraphicsBehavior {
+    Ready,
+    Fail,
+    AsyncPending,
+}
+
 pub(super) struct StubResolver {
-    fail_graphics: bool,
+    graphics_behavior: StubGraphicsBehavior,
     cache_hit: bool,
     driver_cache_hit: bool,
     pub(super) calls: AtomicUsize,
@@ -97,12 +105,17 @@ pub(super) struct StubResolver {
     barrier: Option<crate::tests::direct::ActorBarrier>,
     pub(super) leaders: AtomicUsize,
     pub(super) threads: ConsistentCell<HashSet<ThreadId>>,
+    pub(super) compute_threads: ConsistentCell<HashSet<ThreadId>>,
 }
 
 impl StubResolver {
     pub(super) fn new(fail_graphics: bool) -> Self {
         Self {
-            fail_graphics,
+            graphics_behavior: if fail_graphics {
+                StubGraphicsBehavior::Fail
+            } else {
+                StubGraphicsBehavior::Ready
+            },
             cache_hit: false,
             driver_cache_hit: false,
             calls: AtomicUsize::new(0),
@@ -111,6 +124,15 @@ impl StubResolver {
             barrier: None,
             leaders: AtomicUsize::new(0),
             threads: ConsistentCell::new(HashSet::new()),
+            compute_threads: ConsistentCell::new(HashSet::new()),
+        }
+    }
+
+    pub(super) fn with_async_graphics_and_compute_barrier(count: usize) -> Self {
+        Self {
+            graphics_behavior: StubGraphicsBehavior::AsyncPending,
+            barrier: Some(crate::tests::direct::ActorBarrier::new(count)),
+            ..Self::new(false)
         }
     }
 
@@ -163,7 +185,7 @@ impl PipelineResolver for StubResolver {
             assert!(self.leaders.fetch_add(1, Ordering::SeqCst) < usize::MAX);
         }
         let handle = self.next_handle();
-        if self.fail_graphics {
+        if self.graphics_behavior == StubGraphicsBehavior::Fail {
             return Err(GfxError::PipelineFailed {
                 reason: PipelineErrorKind::EmptyShaderBytecode,
             });
@@ -177,11 +199,49 @@ impl PipelineResolver for StubResolver {
         })
     }
 
+    fn resolve_graphics_non_blocking(
+        &self,
+        desc: &Arc<PipelineStateDescriptor>,
+        variant: &DrawVariantKey,
+        stages: &[StageBytecodeOwned],
+    ) -> Result<GraphicsResolveOutcome, GfxError> {
+        if self.graphics_behavior == StubGraphicsBehavior::AsyncPending {
+            self.threads.modify(|current| {
+                let mut next = current.clone();
+                next.extend([std::thread::current().id()]);
+                (next, ())
+            });
+            assert!(self.calls.fetch_add(1, Ordering::SeqCst) < usize::MAX);
+            return Ok(GraphicsResolveOutcome::CompilingAsync {
+                job_key: desc.pipeline_digest,
+            });
+        }
+        let stage_refs: Vec<StageBytecodeRef<'_>> =
+            stages.iter().map(StageBytecodeOwned::as_ref).collect();
+        self.resolve_graphics(desc, variant, &stage_refs)
+            .map(GraphicsResolveOutcome::Ready)
+    }
+
+    fn supports_async_graphics(&self) -> bool {
+        self.graphics_behavior == StubGraphicsBehavior::AsyncPending
+    }
+
     fn resolve_compute(
         &self,
         _desc: &PipelineStateDescriptor,
         _stage: StageBytecodeRef<'_>,
     ) -> Result<ResolvedPipeline, GfxError> {
+        self.compute_threads.modify(|current| {
+            let mut next = current.clone();
+            next.extend([std::thread::current().id()]);
+            (next, ())
+        });
+        if self.graphics_behavior == StubGraphicsBehavior::AsyncPending
+            && let Some(barrier) = &self.barrier
+            && barrier.wait_is_leader()
+        {
+            assert!(self.leaders.fetch_add(1, Ordering::SeqCst) < usize::MAX);
+        }
         Ok(ResolvedPipeline {
             handle: self.next_handle(),
             tier: PipelineTier::Tier1Monolithic,

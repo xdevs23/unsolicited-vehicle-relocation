@@ -3,14 +3,14 @@
 use std::collections::VecDeque;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use uvr_actor::{ActorHandle, AskError, Intake, SpawnError, WeakActorHandle, spawn_with_weak};
 use uvr_gfx_core::GraphicsDevice;
 
 use crate::cache_actor::CacheStore;
 use crate::cache_types::{PipelineCacheKind, send_error_to_ask_error};
-use crate::worker_coord::CompileCoordinatorActor;
+use crate::worker_coord::{CompileCoordinatorActor, CoordCounters};
 pub(crate) use crate::worker_coord::{CoordMessage, JobOutcome, WorkerBuildMsg};
 use crate::worker_exec::{run_tier2_work, spawn_worker_actors};
 pub use crate::worker_types::{
@@ -34,20 +34,14 @@ fn build_tier2_compile_job(device: Arc<dyn GraphicsDevice>, job: Tier2Job) -> Co
     }
 }
 
-#[derive(Clone)]
-pub(crate) struct Tier2Submitter {
-    device: Arc<dyn GraphicsDevice>,
-    weak_coord: WeakActorHandle<CoordMessage>,
-}
-
-impl Tier2Submitter {
-    pub(crate) fn enqueue_tier2(&self, job: Tier2Job, cache: &CacheStore) {
+fn enqueue_optional_tier2_with(
+    job: Option<Box<Tier2Job>>,
+    cache: &CacheStore,
+    enqueue: impl FnOnce(Tier2Job) -> Result<(), AskError>,
+) {
+    if let Some(job) = job {
         let key = job.key;
-        let compile_job = build_tier2_compile_job(Arc::clone(&self.device), job);
-        if let Err(err) = self
-            .weak_coord
-            .tell(CoordMessage::Enqueue(Box::new(compile_job)))
-        {
+        if let Err(err) = enqueue(*job) {
             eprintln!("uvr-shader-tiers: compile worker unavailable while queueing {key}: {err}");
             if let Err(cache_err) = cache.mark_tier2_enqueue_failed(key) {
                 eprintln!(
@@ -58,13 +52,29 @@ impl Tier2Submitter {
     }
 }
 
+#[derive(Clone)]
+pub(crate) struct Tier2Submitter {
+    device: Arc<dyn GraphicsDevice>,
+    weak_coord: WeakActorHandle<CoordMessage>,
+}
+
+impl Tier2Submitter {
+    pub(crate) fn enqueue_optional_tier2(&self, job: Option<Box<Tier2Job>>, cache: &CacheStore) {
+        enqueue_optional_tier2_with(job, cache, |tier2_job| {
+            let compile_job = build_tier2_compile_job(Arc::clone(&self.device), tier2_job);
+            self.weak_coord
+                .tell(CoordMessage::Enqueue(Box::new(compile_job)))
+                .map_err(|err| send_error_to_ask_error(&err))
+        });
+    }
+}
+
 pub struct CompileWorkerPool {
     device: Arc<dyn GraphicsDevice>,
     coord: ActorHandle<CoordMessage>,
     workers: Vec<ActorHandle<WorkerBuildMsg>>,
     pso_warm_reserved: Arc<AtomicUsize>,
-    prewarm_queued: Arc<AtomicU64>,
-    async_graphics_queued: Arc<AtomicU64>,
+    counters: CoordCounters,
 }
 
 impl CompileWorkerPool {
@@ -80,12 +90,10 @@ impl CompileWorkerPool {
         let workers = spawn_worker_actors(&device, count)?;
         let idle_workers: VecDeque<usize> = (0..count).collect();
         let pso_warm_reserved = Arc::new(AtomicUsize::new(0));
-        let prewarm_queued = Arc::new(AtomicU64::new(0));
-        let async_graphics_queued = Arc::new(AtomicU64::new(0));
+        let counters = CoordCounters::default();
         let coord_device = Arc::clone(&device);
         let coord_workers = workers.clone();
-        let coord_prewarm_queued = Arc::clone(&prewarm_queued);
-        let coord_async_graphics_queued = Arc::clone(&async_graphics_queued);
+        let coord_counters = counters.clone();
         let coord = match spawn_with_weak(
             "uvr-compile-coord",
             Intake::unbounded(),
@@ -95,8 +103,7 @@ impl CompileWorkerPool {
                     coord_workers,
                     idle_workers,
                     weak_self,
-                    coord_prewarm_queued,
-                    coord_async_graphics_queued,
+                    coord_counters,
                 )
             },
         ) {
@@ -117,19 +124,34 @@ impl CompileWorkerPool {
             coord,
             workers,
             pso_warm_reserved,
-            prewarm_queued,
-            async_graphics_queued,
+            counters,
         })
     }
 
     #[must_use]
     pub fn prewarm_queued_count(&self) -> u64 {
-        self.prewarm_queued.load(Ordering::Acquire)
+        self.counters.prewarm_queued.load(Ordering::Acquire)
     }
 
     #[must_use]
     pub fn async_graphics_queued_count(&self) -> u64 {
-        self.async_graphics_queued.load(Ordering::Acquire)
+        self.counters.async_graphics_queued.load(Ordering::Acquire)
+    }
+
+    #[must_use]
+    pub fn async_graphics_failed_count(&self) -> u64 {
+        self.counters.async_graphics_failed.load(Ordering::Acquire)
+    }
+
+    #[must_use]
+    pub fn async_graphics_cancelled_count(&self) -> u64 {
+        self.counters
+            .async_graphics_cancelled
+            .load(Ordering::Acquire)
+    }
+
+    pub(crate) fn enqueue_optional_tier2(&self, job: Option<Box<Tier2Job>>, cache: &CacheStore) {
+        enqueue_optional_tier2_with(job, cache, |tier2_job| self.enqueue_tier2(tier2_job));
     }
 
     #[must_use]

@@ -72,18 +72,21 @@ pub fn export_configure_virtual_memory_x(inner: &D3D12XInner, args: &[u64]) -> C
     }
 }
 
-pub(crate) fn tier2_enabled_for_disable_env(value: Option<&str>) -> bool {
+pub(crate) fn feature_enabled_for_disable_env(value: Option<&str>) -> bool {
     !value.is_some_and(|raw| {
         let trimmed = raw.trim();
-        trimmed == "1" || trimmed.eq_ignore_ascii_case("true")
+        trimmed == "1"
+            || trimmed.eq_ignore_ascii_case("true")
+            || trimmed.eq_ignore_ascii_case("yes")
+            || trimmed.eq_ignore_ascii_case("on")
     })
 }
 
 fn pipeline_resolver_config_from_env() -> PipelineResolverConfig {
     let disable_env = env::var("UVR_DISABLE_TIER2").ok();
-    let enable_tier2 = tier2_enabled_for_disable_env(disable_env.as_deref());
+    let enable_tier2 = feature_enabled_for_disable_env(disable_env.as_deref());
     let disable_async_env = env::var("UVR_DISABLE_ASYNC_GRAPHICS").ok();
-    let async_graphics_compile = tier2_enabled_for_disable_env(disable_async_env.as_deref());
+    let async_graphics_compile = feature_enabled_for_disable_env(disable_async_env.as_deref());
     let cache_dir = env::var_os("UVR_STATE_DIR")
         .filter(|v| !v.is_empty())
         .map(|p| PathBuf::from(p).join("cache").join("pipelines"));

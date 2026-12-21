@@ -18,6 +18,7 @@ use crate::cache::{
 use crate::cache_types::ObservedPipelineInput;
 use crate::compile::{CompiledStageEntry, LiftedStageEntry};
 use crate::disk_cache::WinnerRecord;
+use crate::gpl_link::{GplFastLinkProbe, can_fast_link_cached_gpl_in_cache};
 use crate::observed_cache::ObservedPipelineMap;
 use crate::stage_cache::{StageArtifact, insert_pending_stage_artifact};
 use crate::worker::WorkerDrain;
@@ -60,6 +61,7 @@ pub(crate) enum StageCacheMsg {
         PipelineLibraryHandle,
         ReplySender<Result<PipelineLibraryHandle, PipelineLibraryHandle>>,
     ),
+    CanFastLinkGpl(Box<GplFastLinkProbe>, ReplySender<Result<bool, GfxError>>),
 }
 
 pub(crate) enum PipelineCacheMsg {
@@ -192,6 +194,9 @@ impl CacheActor {
                     self.publish_stats();
                 }
                 reply.send(result);
+            }
+            StageCacheMsg::CanFastLinkGpl(probe, reply) => {
+                reply.send(can_fast_link_cached_gpl_in_cache(&self.cache, &probe));
             }
         }
     }

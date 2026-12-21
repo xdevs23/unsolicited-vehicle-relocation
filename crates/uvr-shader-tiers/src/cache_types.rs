@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: MIT
 
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64};
 
-use uvr_actor::{AskError, SendError, SpawnError};
+use uvr_actor::{AskError, PublishedMap, SendError, SpawnError};
 use uvr_gfx_core::{
     CompiledShaderStage, ContentDigest, DrawVariantKey, DriverStatus, GfxError, GfxOperation,
     GraphicsDevice, InlineSamplerBinding, PipelineHandle, PipelineLayoutHandle,
@@ -17,6 +18,53 @@ pub struct ObservedPipelineInput {
     pub desc: PipelineStateDescriptor,
     pub variant: Option<DrawVariantKey>,
     pub stage_digests: Vec<(ShaderStage, ContentDigest)>,
+}
+
+pub(crate) fn build_observed_input(
+    has_cache_dir: bool,
+    desc: &PipelineStateDescriptor,
+    variant: Option<&DrawVariantKey>,
+    stage_digests: impl Iterator<Item = (ShaderStage, ContentDigest)>,
+) -> Option<ObservedPipelineInput> {
+    has_cache_dir.then(|| ObservedPipelineInput {
+        desc: desc.clone(),
+        variant: variant.cloned(),
+        stage_digests: stage_digests.collect(),
+    })
+}
+
+pub struct AsyncGraphicsPendingGuard {
+    pending: PublishedMap<ContentDigest, u64>,
+    key: ContentDigest,
+}
+
+impl AsyncGraphicsPendingGuard {
+    pub(crate) fn acquire(pending: &PublishedMap<ContentDigest, u64>, key: ContentDigest) -> Self {
+        pending.modify(|map| {
+            let next = map.get(&key).map_or(1, |count| count.saturating_add(1));
+            map.extend([(key, Arc::new(next))]);
+        });
+        Self {
+            pending: pending.clone(),
+            key,
+        }
+    }
+}
+
+impl Drop for AsyncGraphicsPendingGuard {
+    fn drop(&mut self) {
+        self.pending.modify(|map| {
+            if let Some(count) = map.get(&self.key) {
+                let next = count.saturating_sub(1);
+                if next == 0 {
+                    let removed = map.remove(&self.key);
+                    drop(removed);
+                } else {
+                    map.extend([(self.key, Arc::new(next))]);
+                }
+            }
+        });
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -47,11 +95,13 @@ pub enum PipelineSlot {
     Ready {
         handle: PipelineHandle,
         tier: PipelineTier,
+        driver_cache_hit: bool,
         touch_count: u64,
         tier2_state: Tier2JobState,
         tier2_template: Option<Box<Tier2BuildTemplate>>,
         prewarmed: bool,
         prewarm_claimed: bool,
+        async_unclaimed: bool,
         already_observed: bool,
     },
     Failed(GfxError),
@@ -62,7 +112,9 @@ pub enum PublishedPipeline {
     Ready {
         handle: PipelineHandle,
         tier: PipelineTier,
+        driver_cache_hit: bool,
         prewarmed_unclaimed: AtomicBool,
+        async_unclaimed: AtomicBool,
         needs_observation: AtomicBool,
         fast_hits: AtomicU64,
     },
@@ -107,6 +159,13 @@ pub struct PipelineMetadata {
     pub compute_workgroup_size: Option<[u32; 3]>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PipelineInsertOrigin {
+    SyncDraw,
+    Prewarm,
+    AsyncGraphics,
+}
+
 pub struct ReadyPipelineInsert {
     pub handle: PipelineHandle,
     pub tier: PipelineTier,
@@ -114,7 +173,7 @@ pub struct ReadyPipelineInsert {
     pub tier2_template: Option<Box<Tier2BuildTemplate>>,
     pub metadata: PipelineMetadata,
     pub observed: Option<ObservedPipelineInput>,
-    pub is_prewarm: bool,
+    pub origin: PipelineInsertOrigin,
     pub already_observed: bool,
 }
 
@@ -255,10 +314,12 @@ pub(crate) fn published_entry_for_slot(
         PipelineSlot::Ready {
             handle,
             tier,
+            driver_cache_hit,
             tier2_state,
             tier2_template,
             prewarmed,
             prewarm_claimed,
+            async_unclaimed,
             already_observed,
             ..
         } => {
@@ -273,7 +334,9 @@ pub(crate) fn published_entry_for_slot(
                 Some(PublishedPipeline::Ready {
                     handle: *handle,
                     tier: *tier,
+                    driver_cache_hit: *driver_cache_hit,
                     prewarmed_unclaimed: AtomicBool::new(*prewarmed && !*prewarm_claimed),
+                    async_unclaimed: AtomicBool::new(*async_unclaimed),
                     needs_observation: AtomicBool::new(!*already_observed),
                     fast_hits: AtomicU64::new(0),
                 })

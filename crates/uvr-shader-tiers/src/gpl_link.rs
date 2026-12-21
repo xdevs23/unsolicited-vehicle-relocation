@@ -1,19 +1,22 @@
 // SPDX-License-Identifier: MIT
 
+use std::sync::Arc;
+
 use uvr_gfx_core::{
     CompiledShaderStage, ContentDigest, DrawVariantKey, GfxError, GpuFeatureFlags, GraphicsDevice,
     PipelineHandle, PipelineLayoutHandle, PipelineLibraryHandle, PipelineLibraryPart,
     PipelineLinkMode, PipelineStateDescriptor, ShaderStage, StageBytecodeOwned, StageBytecodeRef,
 };
 
-use crate::cache::LibraryKind;
+use crate::cache::{LibraryKind, ResolverCache};
 use crate::cache_actor::{CacheStore, map_actor_ask_error};
-use crate::compile::{CompiledStageEntry, build_pipeline_layout_desc, validate_graphics_stages};
+use crate::compile::{
+    CompiledStageEntry, build_pipeline_layout_desc, resolve_vertex_inputs, validate_graphics_stages,
+};
 use crate::keys::{
     emitted_stage_cache_key, fragment_output_key, fragment_shader_key, layout_cache_key,
     pre_raster_key, vertex_input_key,
 };
-use crate::stage_slots::apply_vertex_input_semantics;
 
 pub struct GplLinkRequest<'a> {
     pub desc: &'a PipelineStateDescriptor,
@@ -232,30 +235,23 @@ pub fn link_gpl_graphics(
     })
 }
 
-pub(crate) fn can_fast_link_cached_gpl(
-    device: &dyn GraphicsDevice,
-    cache: &CacheStore,
-    desc: &PipelineStateDescriptor,
-    variant: &DrawVariantKey,
-    stages: &[StageBytecodeOwned],
+pub(crate) struct GplFastLinkProbe {
+    pub(crate) desc: Arc<PipelineStateDescriptor>,
+    pub(crate) variant: DrawVariantKey,
+    pub(crate) stage_keys: Vec<(ShaderStage, ContentDigest)>,
+    pub(crate) supports_mesh: bool,
+}
+
+pub(crate) fn can_fast_link_cached_gpl_in_cache(
+    cache: &ResolverCache,
+    probe: &GplFastLinkProbe,
 ) -> Result<bool, GfxError> {
-    let stage_refs: Vec<StageBytecodeRef<'_>> =
-        stages.iter().map(StageBytecodeOwned::as_ref).collect();
-    let Ok(true) = validate_graphics_stages(desc, &stage_refs, device.capabilities().features)
-    else {
-        return Ok(false);
-    };
-    let root_layout = desc.root_argument_layout.as_ref();
-    let dual_src_blend = desc.blend.uses_dual_src_blend();
-    let mut compiled_entries = Vec::with_capacity(stages.len());
-    for stage in stages {
-        let stage_dual_src = stage.stage == ShaderStage::Fragment && dual_src_blend;
-        let key =
-            emitted_stage_cache_key(stage.stage, stage.digest, root_layout, &[], stage_dual_src)?;
-        let Some(entry) = cache
-            .get_compiled_stage(key)
-            .map_err(|err| map_actor_ask_error("cache", err))?
-        else {
+    let mut entry_refs: Vec<&CompiledStageEntry> = Vec::with_capacity(probe.stage_keys.len());
+    let mut vs_digest = None;
+    let mut vs_inputs: &[uvr_shader_core::VertexInputSemantic] = &[];
+    let mut fs_digest = None;
+    for &(stage, key) in &probe.stage_keys {
+        let Some(entry) = cache.compiled_stages.get(&key) else {
             return Ok(false);
         };
         if entry
@@ -265,56 +261,125 @@ pub(crate) fn can_fast_link_cached_gpl(
         {
             return Ok(false);
         }
-        compiled_entries.push((stage.stage, key, entry));
+        if stage == ShaderStage::Vertex {
+            vs_digest = Some(key);
+            vs_inputs = entry.vertex_inputs.as_slice();
+        } else if stage == ShaderStage::Fragment {
+            fs_digest = Some(key);
+        }
+        entry_refs.push(entry);
     }
-    let entry_refs: Vec<&CompiledStageEntry> = compiled_entries.iter().map(|(_, _, e)| e).collect();
-    let supports_mesh = device
-        .capabilities()
-        .features
-        .contains(GpuFeatureFlags::MESH_SHADERS);
-    let layout_desc = build_pipeline_layout_desc(&entry_refs, supports_mesh)?;
-    let layout_digest = layout_cache_key(&layout_desc)?;
-    let (resolved_desc, resolved_variant) =
-        apply_vertex_input_semantics(desc, variant, &compiled_entries);
-    let effective_desc = resolved_desc.as_ref().unwrap_or(desc);
-    let effective_variant = resolved_variant.as_ref().unwrap_or(variant);
-    let (_, depth_format) = effective_desc.effective_render_target_formats(effective_variant);
-    let rasterizer = effective_desc.effective_rasterizer(effective_variant);
-    let Some(vs_digest) = compiled_entries
-        .iter()
-        .find(|(st, _, _)| *st == ShaderStage::Vertex)
-        .map(|(_, key, _)| *key)
-    else {
+    let Some(vs_digest) = vs_digest else {
         return Ok(false);
     };
-    let fs_digest = compiled_entries
-        .iter()
-        .find(|(st, _, _)| *st == ShaderStage::Fragment)
-        .map(|(_, key, _)| *key);
+    let layout_desc = build_pipeline_layout_desc(&entry_refs, probe.supports_mesh)?;
+    let layout_digest = layout_cache_key(&layout_desc)?;
+    if !cache.layouts.contains_key(&layout_digest) {
+        return Ok(false);
+    }
+    let (resolved_elements, resolved_strides) =
+        if !vs_inputs.is_empty() && !probe.desc.input_elements.is_empty() {
+            let (elems, strides) = resolve_vertex_inputs(
+                &probe.desc.input_elements,
+                &probe.variant.vertex_strides,
+                vs_inputs,
+            );
+            (Some(elems), Some(strides))
+        } else {
+            (None, None)
+        };
+    let input_elements = resolved_elements
+        .as_deref()
+        .unwrap_or(probe.desc.input_elements.as_slice());
+    let vertex_strides = resolved_strides
+        .as_deref()
+        .unwrap_or(probe.variant.vertex_strides.as_slice());
+    let vi_key = vertex_input_key(
+        input_elements,
+        vertex_strides,
+        probe.desc.topology_class,
+        probe.variant.primitive_topology,
+        probe.desc.strip_cut,
+    )?;
+    if !cache.vertex_input_libs.contains_key(&vi_key) {
+        return Ok(false);
+    }
+    let (color_formats, depth_format) = probe.desc.effective_render_target_formats(&probe.variant);
+    let rasterizer = probe.desc.effective_rasterizer(&probe.variant);
     let pr_key = pre_raster_key(
         vs_digest,
         &rasterizer,
-        effective_desc.topology_class,
+        probe.desc.topology_class,
         layout_digest,
     );
-    if cache
-        .get_library(LibraryKind::PreRasterization, pr_key)
-        .map_err(|err| map_actor_ask_error("cache", err))?
-        .is_none()
-    {
+    if !cache.pre_raster_libs.contains_key(&pr_key) {
         return Ok(false);
     }
-    let fs_key = fragment_shader_key(
+    let frag_shader_key = fragment_shader_key(
         fs_digest,
-        &effective_desc.depth_stencil,
+        &probe.desc.depth_stencil,
         depth_format,
-        effective_desc.sample_count,
-        effective_desc.sample_mask,
-        effective_desc.blend.alpha_to_coverage_enable,
+        probe.desc.sample_count,
+        probe.desc.sample_mask,
+        probe.desc.blend.alpha_to_coverage_enable,
         layout_digest,
     );
-    Ok(cache
-        .get_library(LibraryKind::FragmentShader, fs_key)
-        .map_err(|err| map_actor_ask_error("cache", err))?
-        .is_some())
+    if !cache.fragment_shader_libs.contains_key(&frag_shader_key) {
+        return Ok(false);
+    }
+    let frag_output_key = fragment_output_key(
+        &color_formats,
+        depth_format,
+        &probe.desc.blend,
+        probe.desc.sample_count,
+        probe.desc.sample_mask,
+    )?;
+    Ok(cache.fragment_output_libs.contains_key(&frag_output_key))
+}
+
+pub(crate) fn can_fast_link_cached_gpl(
+    device: &dyn GraphicsDevice,
+    cache: &CacheStore,
+    desc: &Arc<PipelineStateDescriptor>,
+    variant: &DrawVariantKey,
+    stages: &[StageBytecodeOwned],
+) -> bool {
+    let stage_refs: Vec<StageBytecodeRef<'_>> =
+        stages.iter().map(StageBytecodeOwned::as_ref).collect();
+    let features = device.capabilities().features;
+    let Ok(true) = validate_graphics_stages(desc, &stage_refs, features) else {
+        return false;
+    };
+    let root_layout = desc.root_argument_layout.as_ref();
+    let dual_src_blend = desc.blend.uses_dual_src_blend();
+    let mut stage_keys = Vec::with_capacity(stages.len());
+    for stage in stages {
+        let stage_dual_src = stage.stage == ShaderStage::Fragment && dual_src_blend;
+        match emitted_stage_cache_key(stage.stage, stage.digest, root_layout, &[], stage_dual_src) {
+            Ok(key) => stage_keys.push((stage.stage, key)),
+            Err(err) => {
+                eprintln!(
+                    "uvr-shader-tiers: GPL fast-link stage key probe deferred to async compile: {err}"
+                );
+                return false;
+            }
+        }
+    }
+    let probe = GplFastLinkProbe {
+        desc: Arc::clone(desc),
+        variant: variant.clone(),
+        stage_keys,
+        supports_mesh: features.contains(GpuFeatureFlags::MESH_SHADERS),
+    };
+    match cache.can_fast_link_gpl(probe) {
+        Ok(Ok(ready)) => ready,
+        Ok(Err(err)) => {
+            eprintln!("uvr-shader-tiers: GPL fast-link probe deferred to async compile: {err}");
+            false
+        }
+        Err(err) => {
+            eprintln!("uvr-shader-tiers: GPL fast-link probe cache ask failed: {err}");
+            false
+        }
+    }
 }

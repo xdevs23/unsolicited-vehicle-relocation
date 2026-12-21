@@ -201,7 +201,6 @@ fn resolver_drop_waits_for_inflight_export_before_wait_idle() {
             .resolve_graphics(&input.desc, &input.variant, &stages)
             .is_ok()
     );
-    assert_eq!(resolver_inflight.schedule_cache_snapshot(), Ok(()));
     wait_for_export_calls(&counters_inflight, 1);
 
     let (drop_started_tx, drop_started_rx) = reply_channel();
@@ -258,7 +257,6 @@ fn resolver_drop_flushes_queued_snapshot_and_skips_duplicate_after_shutdown_pers
             .resolve_graphics(&input.desc, &input.variant, &stages)
             .is_ok()
     );
-    assert_eq!(resolver_queued.schedule_cache_snapshot(), Ok(()));
     drop(resolver_queued);
     {
         let c = counters_queued.snapshot();

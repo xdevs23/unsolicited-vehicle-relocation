@@ -12,8 +12,8 @@ use uvr_gfx_core::{
 
 pub use crate::cache_types::{
     CacheInsertOutcome, CacheLookupOutcome, FrameBoundaryOutcome, LibraryKind, PipelineCacheKind,
-    PipelineMetadata, PipelineSlot, PublishedPipeline, ReadyPipelineInsert, RetiredPipeline,
-    TeardownHandles, Tier2BuildTemplate, Tier2JobState, WorkerDrainOutcome,
+    PipelineInsertOrigin, PipelineMetadata, PipelineSlot, PublishedPipeline, ReadyPipelineInsert,
+    RetiredPipeline, TeardownHandles, Tier2BuildTemplate, Tier2JobState, WorkerDrainOutcome,
     destroy_teardown_handles, resolved_from_slot,
 };
 use crate::cache_types::{
@@ -93,14 +93,17 @@ impl ResolverCache {
                 handle: existing_handle,
                 tier: existing_tier,
                 prewarmed_unclaimed: existing_prewarm,
+                async_unclaimed: existing_async,
                 needs_observation: existing_obs,
                 fast_hits: existing_hits,
+                ..
             } = existing.as_ref()
         {
             if let PublishedPipeline::Ready {
                 handle: new_handle,
                 tier: new_tier,
                 prewarmed_unclaimed: new_prewarm,
+                async_unclaimed: new_async,
                 needs_observation: new_obs,
                 ..
             } = &entry
@@ -109,6 +112,9 @@ impl ResolverCache {
             {
                 if !new_prewarm.load(Ordering::Relaxed) {
                     existing_prewarm.store(false, Ordering::Release);
+                }
+                if !new_async.load(Ordering::Relaxed) {
+                    existing_async.store(false, Ordering::Release);
                 }
                 if !new_obs.load(Ordering::Relaxed) {
                     existing_obs.store(false, Ordering::Release);
@@ -246,9 +252,11 @@ impl ResolverCache {
             PipelineSlot::Ready {
                 handle,
                 tier,
+                driver_cache_hit,
                 touch_count,
                 prewarmed,
                 prewarm_claimed,
+                async_unclaimed,
                 already_observed,
                 ..
             } => {
@@ -257,14 +265,24 @@ impl ResolverCache {
                     *prewarm_claimed = true;
                     self.stats.prewarm_hits = self.stats.prewarm_hits.saturating_add(1);
                 }
+                let first_async_claim = *async_unclaimed;
+                if first_async_claim {
+                    *async_unclaimed = false;
+                } else {
+                    self.stats.cache_hits = self.stats.cache_hits.saturating_add(1);
+                }
                 let needs_observation = !*already_observed;
                 *already_observed = true;
                 if let Some(obs_arc) = self.observed_pipelines.get_mut(&(kind, key)) {
                     let obs = Arc::make_mut(obs_arc);
                     obs.hit_count = obs.hit_count.saturating_add(1);
                 }
-                let resolved = resolved_from_slot(*handle, *tier, true, false);
-                self.stats.cache_hits = self.stats.cache_hits.saturating_add(1);
+                let resolved = resolved_from_slot(
+                    *handle,
+                    *tier,
+                    !first_async_claim,
+                    first_async_claim && *driver_cache_hit,
+                );
                 let tier2_job = maybe_take_tier2_job(
                     enable_tier2,
                     is_warm,
@@ -333,7 +351,7 @@ impl ResolverCache {
                 *already_observed = true;
             }
             let resolved = resolved_from_slot(*existing_handle, *existing_tier, true, false);
-            if insert.is_prewarm {
+            if insert.origin == PipelineInsertOrigin::Prewarm {
                 return CacheInsertOutcome::Existing {
                     resolved,
                     tier2_job: None,
@@ -358,14 +376,18 @@ impl ResolverCache {
             };
         }
 
+        let is_prewarm = insert.origin == PipelineInsertOrigin::Prewarm;
+        let is_async_graphics = insert.origin == PipelineInsertOrigin::AsyncGraphics;
         let mut new_slot = PipelineSlot::Ready {
             handle: insert.handle,
             tier: insert.tier,
-            touch_count: u64::from(!insert.is_prewarm),
+            driver_cache_hit: insert.driver_cache_hit,
+            touch_count: u64::from(!is_prewarm),
             tier2_state: Tier2JobState::Idle,
             tier2_template: insert.tier2_template,
-            prewarmed: insert.is_prewarm,
+            prewarmed: is_prewarm,
             prewarm_claimed: false,
+            async_unclaimed: is_async_graphics,
             already_observed: insert.already_observed || insert.observed.is_some(),
         };
         let tier2_job = maybe_take_tier2_job(

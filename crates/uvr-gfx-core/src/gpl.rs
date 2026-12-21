@@ -303,6 +303,8 @@ pub struct PipelineCacheStats {
     pub prewarm_hits: u64,
     pub async_graphics_queued: u64,
     pub async_graphics_completed: u64,
+    pub async_graphics_failed: u64,
+    pub async_graphics_cancelled: u64,
     pub async_graphics_deferred_draws: u64,
     pub async_graphics_total_latency_us: u64,
 }
@@ -373,6 +375,12 @@ pub trait PipelineResolver: Send + Sync {
         self.resolve_graphics(desc, variant, &stage_refs)
             .map(GraphicsResolveOutcome::Ready)
     }
+
+    fn supports_async_graphics(&self) -> bool {
+        false
+    }
+
+    fn record_deferred_draw(&self) {}
 
     fn resolve_compute(
         &self,

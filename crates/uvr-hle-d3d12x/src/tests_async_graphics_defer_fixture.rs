@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::num::NonZeroU64;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use uvr_actor::ConsistentCell;
 use uvr_gfx_core::{
@@ -20,6 +20,7 @@ use uvr_runtime_core::{
 #[derive(Clone, Copy)]
 pub(super) enum ScriptedGraphicsMode {
     Ready(u64),
+    ReadyFirstAsyncClaim(u64),
     PendingAsync,
     Fail,
 }
@@ -28,6 +29,7 @@ pub(super) struct ScriptedAsyncResolverState {
     modes: ConsistentCell<BTreeMap<ContentDigest, ScriptedGraphicsMode>>,
     pub(super) seen_async_config: AtomicBool,
     pub(super) compute_calls: AtomicUsize,
+    pub(super) deferred_draws: AtomicU64,
 }
 
 impl ScriptedAsyncResolverState {
@@ -36,6 +38,7 @@ impl ScriptedAsyncResolverState {
             modes: ConsistentCell::new(BTreeMap::new()),
             seen_async_config: AtomicBool::new(false),
             compute_calls: AtomicUsize::new(0),
+            deferred_draws: AtomicU64::new(0),
         })
     }
 
@@ -84,6 +87,15 @@ impl PipelineResolver for ScriptedAsyncResolver {
                     driver_cache_hit: false,
                 }))
             }
+            ScriptedGraphicsMode::ReadyFirstAsyncClaim(id) => {
+                Ok(GraphicsResolveOutcome::Ready(ResolvedPipeline {
+                    handle: handle_nz(id),
+                    tier: PipelineTier::Tier1FastLinked,
+                    gpl_fast_linked: true,
+                    cache_hit: false,
+                    driver_cache_hit: false,
+                }))
+            }
             ScriptedGraphicsMode::PendingAsync => Ok(GraphicsResolveOutcome::CompilingAsync {
                 job_key: desc.pipeline_digest,
             }),
@@ -91,6 +103,14 @@ impl PipelineResolver for ScriptedAsyncResolver {
                 reason: PipelineErrorKind::EmptyShaderBytecode,
             }),
         }
+    }
+
+    fn supports_async_graphics(&self) -> bool {
+        true
+    }
+
+    fn record_deferred_draw(&self) {
+        assert!(self.0.deferred_draws.fetch_add(1, Ordering::SeqCst) < u64::MAX);
     }
 
     fn resolve_compute(

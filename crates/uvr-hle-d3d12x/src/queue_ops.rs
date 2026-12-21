@@ -316,10 +316,8 @@ impl<'a> TranslateOpsCtx<'a> {
     }
 
     fn is_pending_async(self, state: &RecordedDrawState) -> bool {
-        !self.pending_async.is_empty()
-            && self
-                .pending_async
-                .contains(&(state.pipeline_digest, state.variant.clone()))
+        self.pending_async
+            .contains(state.pipeline_digest, &state.variant)
     }
 }
 

@@ -13,7 +13,7 @@ use uvr_gfx_core::{
     StageBytecodeRef,
 };
 
-use crate::cache::{PipelineCacheKind, ReadyPipelineInsert, ResolverCache};
+use crate::cache::{PipelineCacheKind, PipelineInsertOrigin, ReadyPipelineInsert, ResolverCache};
 use crate::cache_actor::CacheStore;
 use crate::disk_cache::{StartupCacheData, cache_paths_for};
 use crate::observed_cache::load_observed_manifest;
@@ -341,7 +341,7 @@ fn republishing_unchanged_ready_slot_does_not_reset_prewarm_or_observation_flags
                     tier2_template: None,
                     metadata: empty_metadata(),
                     observed: None,
-                    is_prewarm: true,
+                    origin: PipelineInsertOrigin::Prewarm,
                     already_observed: false,
                 },
             )
@@ -369,7 +369,7 @@ fn republishing_unchanged_ready_slot_does_not_reset_prewarm_or_observation_flags
                         variant: None,
                         stage_digests: vec![(ShaderStage::Compute, cs_digest)],
                     }),
-                    is_prewarm: false,
+                    origin: PipelineInsertOrigin::SyncDraw,
                     already_observed: false,
                 },
             )

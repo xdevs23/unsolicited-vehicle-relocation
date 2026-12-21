@@ -116,11 +116,12 @@ fn disk_cache_round_trips_rejects_corrupt_vkcache_before_import_and_cleans_temps
         cold.resolve_graphics(&input.desc, &input.variant, &stages)
             .is_ok()
     );
-    let saved_bytes = match cold.flush_and_persist_cache() {
-        Ok(n) => n,
-        Err(err) => panic!("cold flush failed: {err}"),
+    assert!(cold.flush_and_persist_cache().is_ok());
+    let cold_stats = match cold.stats() {
+        Ok(s) => s,
+        Err(err) => panic!("cold stats failed: {err}"),
     };
-    assert!(saved_bytes > 0);
+    assert!(cold_stats.disk_cache_saved_bytes > 0);
     assert_eq!(counters_cold.snapshot().lto_links, 1);
     drop(cold);
 
@@ -192,16 +193,12 @@ fn persist_cache_snapshot_writes_reloadable_vkcache_without_wait_idle() {
         cold.resolve_graphics(&input.desc, &input.variant, &stages)
             .is_ok()
     );
-    let saved_bytes = match cold.persist_cache_snapshot() {
-        Ok(n) => n,
-        Err(err) => panic!("snapshot persist failed: {err}"),
-    };
-    assert!(saved_bytes > 0);
+    assert!(cold.persist_cache_snapshot().is_ok());
     let cold_stats = match cold.stats() {
         Ok(s) => s,
         Err(err) => panic!("cold stats failed: {err}"),
     };
-    assert_eq!(cold_stats.disk_cache_saved_bytes, saved_bytes);
+    assert!(cold_stats.disk_cache_saved_bytes > 0);
     {
         let c = counters_cold.snapshot();
         assert_eq!(c.wait_idle_calls, 0);
@@ -254,18 +251,23 @@ fn persist_cache_snapshot_skips_disk_rewrite_when_unchanged_on_repeat_and_warm_b
         cold.resolve_graphics(&input.desc, &input.variant, &stages)
             .is_ok()
     );
-    let initial_saved = match cold.flush_and_persist_cache() {
-        Ok(n) => n,
-        Err(err) => panic!("initial flush failed: {err}"),
+    assert!(cold.flush_and_persist_cache().is_ok());
+    let saved_after_flush = match cold.stats() {
+        Ok(s) => s.disk_cache_saved_bytes,
+        Err(err) => panic!("cold stats failed: {err}"),
     };
-    assert!(initial_saved > 0);
+    assert!(saved_after_flush > 0);
+    let exports_before_repeat = counters_cold.snapshot().export_calls;
     assert_eq!(cold.persist_cache_snapshot(), Ok(0));
     let cold_stats = match cold.stats() {
         Ok(s) => s,
         Err(err) => panic!("cold stats failed: {err}"),
     };
-    assert_eq!(cold_stats.disk_cache_saved_bytes, initial_saved);
-    assert_eq!(counters_cold.snapshot().export_calls, 2);
+    assert_eq!(cold_stats.disk_cache_saved_bytes, saved_after_flush);
+    assert_eq!(
+        counters_cold.snapshot().export_calls,
+        exports_before_repeat + 1
+    );
     drop(cold);
 
     let (dev_warm, counters_warm) = MockDevice::with_identity(features, id);

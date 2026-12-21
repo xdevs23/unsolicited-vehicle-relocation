@@ -182,8 +182,17 @@ fn cold_graphics_miss_compiles_async_while_compute_stays_synchronous() {
             panic!("graphics pipeline should be ready after background compile completes")
         }
     };
-    assert!(ready.cache_hit);
+    assert!(!ready.cache_hit);
     assert_eq!(ready.tier, PipelineTier::Tier1FastLinked);
+
+    let third = match resolver.resolve_graphics_non_blocking(&gfx_desc, &gfx.variant, &gfx_stages) {
+        Ok(GraphicsResolveOutcome::Ready(pipe)) => pipe,
+        Ok(GraphicsResolveOutcome::CompilingAsync { .. }) => {
+            panic!("repeat claim should hit published cache")
+        }
+        Err(err) => panic!("third non-blocking graphics resolve failed: {err}"),
+    };
+    assert!(third.cache_hit);
 
     let stats = match resolver.stats() {
         Ok(s) => s,
@@ -191,7 +200,9 @@ fn cold_graphics_miss_compiles_async_while_compute_stays_synchronous() {
     };
     assert_eq!(stats.async_graphics_queued, 1);
     assert_eq!(stats.async_graphics_completed, 1);
-    assert_eq!(stats.async_graphics_deferred_draws, 1);
+    assert_eq!(stats.async_graphics_failed, 0);
+    assert_eq!(stats.async_graphics_cancelled, 0);
+    assert_eq!(stats.async_graphics_deferred_draws, 0);
     assert_eq!(stats.fast_linked_pipelines, 1);
     assert_eq!(stats.compute_pipelines, 1);
     assert!(resolver.flush_and_persist_cache().is_ok());
@@ -291,6 +302,7 @@ fn urgent_async_draw_preempts_lower_lanes_and_promotes_prewarm() {
 
     assert_eq!(stale_prewarm_runs.load(Ordering::SeqCst), 0);
     assert_eq!(promoted_runs.load(Ordering::SeqCst), 1);
+    assert_eq!(pool1.prewarm_queued_count(), 2);
     assert_eq!(pool1.async_graphics_queued_count(), 1);
     assert_eq!(
         *order.read(),
@@ -369,7 +381,7 @@ fn urgent_async_draw_runs_with_single_worker_cap_in_tight_regime() {
 }
 
 #[test]
-fn cached_gpl_shader_libs_fast_link_synchronously_for_new_blend_variant() {
+fn fast_link_requires_all_four_cached_gpl_libs_and_layout() {
     let (resolver, counters, counts) = new_async_resolver(20, false, None);
 
     let opaque = SampleGraphicsInput::new(31);
@@ -399,24 +411,43 @@ fn cached_gpl_shader_libs_fast_link_synchronously_for_new_blend_variant() {
             Ok(outcome) => outcome,
             Err(err) => panic!("blended resolve failed: {err}"),
         };
-    let ready = match blended {
+    assert!(matches!(
+        blended,
+        GraphicsResolveOutcome::CompilingAsync { .. }
+    ));
+    assert!(resolver.flush_and_persist_cache().is_ok());
+    let libs_before_fast_link = counters.snapshot();
+
+    let combined_desc = Arc::new(make_graphics_desc(
+        33,
+        true,
+        stages[0].digest,
+        stages[1].digest,
+    ));
+    let combined =
+        match resolver.resolve_graphics_non_blocking(&combined_desc, &opaque.variant, &stages) {
+            Ok(outcome) => outcome,
+            Err(err) => panic!("combined resolve failed: {err}"),
+        };
+    let ready = match combined {
         GraphicsResolveOutcome::Ready(pipe) => pipe,
         GraphicsResolveOutcome::CompilingAsync { .. } => {
-            panic!("variant with cached GPL shader libs should fast-link synchronously")
+            panic!("variant with all 4 cached GPL libs and layout should fast-link synchronously")
         }
     };
     assert_eq!(ready.tier, PipelineTier::Tier1FastLinked);
     assert!(!ready.cache_hit);
     assert_eq!(counts.emits.load(Ordering::SeqCst), emits_after_first);
-    assert_eq!(counters.snapshot().fast_links, 2);
-
-    let stats = match resolver.stats() {
-        Ok(s) => s,
-        Err(err) => panic!("stats failed: {err}"),
-    };
-    assert_eq!(stats.async_graphics_queued, 1);
-    assert_eq!(stats.async_graphics_completed, 1);
-    assert_eq!(stats.async_graphics_deferred_draws, 1);
+    let libs_after_fast_link = counters.snapshot();
+    assert_eq!(libs_after_fast_link.fast_links, 3);
+    assert_eq!(
+        libs_after_fast_link.vi_libs_created,
+        libs_before_fast_link.vi_libs_created
+    );
+    assert_eq!(
+        libs_after_fast_link.fo_libs_created,
+        libs_before_fast_link.fo_libs_created
+    );
 }
 
 #[test]
@@ -448,44 +479,7 @@ fn failed_async_graphics_compile_caches_failure_without_reenqueueing() {
     };
     assert_eq!(stats.async_graphics_queued, 1);
     assert_eq!(stats.async_graphics_completed, 0);
-    assert_eq!(stats.async_graphics_deferred_draws, 1);
-}
-
-#[test]
-fn tier2_enabled_async_graphics_pops_in_ready_and_queues_tier2() {
-    let (resolver, _, _) = new_async_resolver(40, true, None);
-
-    let gfx = SampleGraphicsInput::new(51);
-    let desc = Arc::new(gfx.desc.clone());
-    let stages = owned_stages(&gfx.stages());
-
-    let first = match resolver.resolve_graphics_non_blocking(&desc, &gfx.variant, &stages) {
-        Ok(outcome) => outcome,
-        Err(err) => panic!("first resolve failed: {err}"),
-    };
-    assert!(matches!(
-        first,
-        GraphicsResolveOutcome::CompilingAsync { .. }
-    ));
-    assert!(resolver.flush_and_persist_cache().is_ok());
-
-    let second = match resolver.resolve_graphics_non_blocking(&desc, &gfx.variant, &stages) {
-        Ok(outcome) => outcome,
-        Err(err) => panic!("second resolve failed: {err}"),
-    };
-    let ready = match second {
-        GraphicsResolveOutcome::Ready(pipe) => pipe,
-        GraphicsResolveOutcome::CompilingAsync { .. } => {
-            panic!("tier2-pending graphics pipeline should resolve Ready after async compile")
-        }
-    };
-    assert_eq!(ready.tier, PipelineTier::Tier1FastLinked);
-
-    let stats = match resolver.stats() {
-        Ok(s) => s,
-        Err(err) => panic!("stats failed: {err}"),
-    };
-    assert_eq!(stats.tier2_pending, 1);
-    assert_eq!(stats.async_graphics_queued, 1);
-    assert_eq!(stats.async_graphics_completed, 1);
+    assert_eq!(stats.async_graphics_failed, 1);
+    assert_eq!(stats.async_graphics_cancelled, 0);
+    assert_eq!(stats.async_graphics_deferred_draws, 0);
 }

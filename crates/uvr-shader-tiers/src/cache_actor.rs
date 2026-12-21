@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use uvr_actor::{
-    ActorHandle, AskError, ConsistentCell, ConsistentReader, Intake, LatestReader,
+    ActorHandle, AskError, ConsistentCell, ConsistentReader, Intake, LatestReader, PublishedMap,
     PublishedMapReader, ReplySender, SpawnError, spawn,
 };
 use uvr_gfx_core::{
@@ -19,10 +19,11 @@ use crate::cache::{
     WorkerDrainOutcome, resolved_from_slot,
 };
 use crate::cache_actor_state::{CacheActor, CacheMessage, PipelineCacheMsg, StageCacheMsg};
-use crate::cache_types::ObservedPipelineInput;
 pub(crate) use crate::cache_types::map_actor_ask_error;
+use crate::cache_types::{AsyncGraphicsPendingGuard, ObservedPipelineInput};
 use crate::compile::{CompiledStageEntry, LiftedStageEntry};
 use crate::disk_cache::WinnerRecord;
+use crate::gpl_link::GplFastLinkProbe;
 use crate::observed_cache::ObservedPipelineMap;
 use crate::stage_cache::StageArtifact;
 use crate::worker::WorkerDrain;
@@ -35,6 +36,7 @@ pub struct PublishedLookup {
 pub struct CacheStore {
     handle: ActorHandle<CacheMessage>,
     published_pipelines: PublishedMapReader<(PipelineCacheKind, ContentDigest), PublishedPipeline>,
+    pending_async_graphics: PublishedMap<ContentDigest, u64>,
     pipeline_meta: PublishedMapReader<PipelineHandle, PipelineMetadata>,
     stats: ConsistentReader<PipelineCacheStats>,
     winners: ConsistentReader<BTreeMap<ContentDigest, WinnerRecord>>,
@@ -43,6 +45,8 @@ pub struct CacheStore {
     fast_prewarm_hits: AtomicU64,
     prewarm_completed: AtomicU64,
     async_graphics_completed: AtomicU64,
+    async_graphics_failed: AtomicU64,
+    async_graphics_cancelled: AtomicU64,
     async_graphics_deferred_draws: AtomicU64,
     async_graphics_total_latency_us: AtomicU64,
     disk_cache_saved_bytes: LatestReader<u64>,
@@ -71,6 +75,7 @@ impl CacheStore {
         Ok(Self {
             handle,
             published_pipelines,
+            pending_async_graphics: PublishedMap::new(),
             pipeline_meta,
             stats,
             winners,
@@ -79,10 +84,22 @@ impl CacheStore {
             fast_prewarm_hits: AtomicU64::new(0),
             prewarm_completed: AtomicU64::new(0),
             async_graphics_completed: AtomicU64::new(0),
+            async_graphics_failed: AtomicU64::new(0),
+            async_graphics_cancelled: AtomicU64::new(0),
             async_graphics_deferred_draws: AtomicU64::new(0),
             async_graphics_total_latency_us: AtomicU64::new(0),
             disk_cache_saved_bytes,
         })
+    }
+
+    #[must_use]
+    pub fn is_async_graphics_pending(&self, key: ContentDigest) -> bool {
+        self.pending_async_graphics.get(&key).is_some()
+    }
+
+    #[must_use]
+    pub fn acquire_async_graphics_pending(&self, key: ContentDigest) -> AsyncGraphicsPendingGuard {
+        AsyncGraphicsPendingGuard::acquire(&self.pending_async_graphics, key)
     }
 
     #[must_use]
@@ -112,11 +129,16 @@ impl CacheStore {
             PublishedPipeline::Ready {
                 handle,
                 tier,
+                driver_cache_hit,
                 prewarmed_unclaimed,
+                async_unclaimed,
                 needs_observation,
                 fast_hits,
             } => {
-                if self.fast_cache_hits.fetch_add(1, Ordering::Release) == u64::MAX {
+                let first_async_claim = async_unclaimed.swap(false, Ordering::AcqRel);
+                if !first_async_claim
+                    && self.fast_cache_hits.fetch_add(1, Ordering::Release) == u64::MAX
+                {
                     eprintln!("uvr-shader-tiers: fast cache hit counter wrapped");
                 }
                 if fast_hits.fetch_add(1, Ordering::Release) == u64::MAX {
@@ -129,7 +151,12 @@ impl CacheStore {
                 }
                 let needs_obs = needs_observation.swap(false, Ordering::AcqRel);
                 Some(PublishedLookup {
-                    result: Ok(resolved_from_slot(*handle, *tier, true, false)),
+                    result: Ok(resolved_from_slot(
+                        *handle,
+                        *tier,
+                        !first_async_claim,
+                        first_async_claim && *driver_cache_hit,
+                    )),
                     needs_observation: needs_obs,
                 })
             }
@@ -160,6 +187,22 @@ impl CacheStore {
         if prev > u64::MAX.saturating_sub(latency_us) {
             self.async_graphics_total_latency_us
                 .store(u64::MAX, Ordering::Release);
+        }
+    }
+
+    pub fn record_async_graphics_failed(&self) {
+        if self.async_graphics_failed.fetch_add(1, Ordering::Release) == u64::MAX {
+            eprintln!("uvr-shader-tiers: async graphics failed counter wrapped");
+        }
+    }
+
+    pub fn record_async_graphics_cancelled(&self) {
+        if self
+            .async_graphics_cancelled
+            .fetch_add(1, Ordering::Release)
+            == u64::MAX
+        {
+            eprintln!("uvr-shader-tiers: async graphics cancelled counter wrapped");
         }
     }
 
@@ -221,6 +264,12 @@ impl CacheStore {
         stats.async_graphics_completed = stats
             .async_graphics_completed
             .saturating_add(self.async_graphics_completed.load(Ordering::Acquire));
+        stats.async_graphics_failed = stats
+            .async_graphics_failed
+            .saturating_add(self.async_graphics_failed.load(Ordering::Acquire));
+        stats.async_graphics_cancelled = stats
+            .async_graphics_cancelled
+            .saturating_add(self.async_graphics_cancelled.load(Ordering::Acquire));
         stats.async_graphics_deferred_draws = stats
             .async_graphics_deferred_draws
             .saturating_add(self.async_graphics_deferred_draws.load(Ordering::Acquire));
@@ -351,6 +400,13 @@ impl CacheStore {
         handle: PipelineLibraryHandle,
     ) -> Result<Result<PipelineLibraryHandle, PipelineLibraryHandle>, AskError> {
         self.ask_stage(|reply| StageCacheMsg::InsertLibrary(kind, key, handle, reply))
+    }
+
+    pub(crate) fn can_fast_link_gpl(
+        &self,
+        probe: GplFastLinkProbe,
+    ) -> Result<Result<bool, GfxError>, AskError> {
+        self.ask_stage(|reply| StageCacheMsg::CanFastLinkGpl(Box::new(probe), reply))
     }
 
     pub fn lookup_pipeline(

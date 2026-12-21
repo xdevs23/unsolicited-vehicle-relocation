@@ -102,7 +102,9 @@ impl ResolverCache {
                     PublishedPipeline::Ready {
                         handle: item.handle,
                         tier: PipelineTier::Tier2Optimized,
+                        driver_cache_hit: false,
                         prewarmed_unclaimed: AtomicBool::new(false),
+                        async_unclaimed: AtomicBool::new(false),
                         needs_observation: AtomicBool::new(false),
                         fast_hits: AtomicU64::new(0),
                     },

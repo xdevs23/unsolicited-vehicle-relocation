@@ -10,7 +10,9 @@ use uvr_gfx_core::{
 };
 use uvr_shader_core::{LoweringTarget, ShaderStageTools};
 
-use crate::cache::{CacheInsertOutcome, PipelineCacheKind, ReadyPipelineInsert};
+use crate::cache::{
+    CacheInsertOutcome, PipelineCacheKind, PipelineInsertOrigin, ReadyPipelineInsert,
+};
 use crate::cache_actor::CacheStore;
 use crate::compile::CompiledStageEntry;
 use crate::gpl_build::{BuiltPipeline, PipelineBuilder};
@@ -90,7 +92,7 @@ impl PrewarmContext {
                 tier2_template: pipeline.tier2_template,
                 metadata: pipeline.metadata,
                 observed: None,
-                is_prewarm: true,
+                origin: PipelineInsertOrigin::Prewarm,
                 already_observed,
             },
         ) {

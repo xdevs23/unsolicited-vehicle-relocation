@@ -282,10 +282,9 @@ fn emit_indirect_graphics(
             target.live_guest_mem,
             out.written,
         );
-    } else if !target.pending_async.is_empty()
-        && target
-            .pending_async
-            .contains(&(state.pipeline_digest, state.variant.clone()))
+    } else if target
+        .pending_async
+        .contains(state.pipeline_digest, &state.variant)
     {
         *out.deferred_draws = out.deferred_draws.saturating_add(1);
     }

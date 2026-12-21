@@ -342,3 +342,73 @@ fn resolve_records_shader_cache_hit_for_driver_and_memory_hits() {
         0
     );
 }
+
+#[test]
+fn async_graphics_runs_on_submit_thread_without_fake_activity_while_compute_stays_parallel() {
+    let inner = D3D12XInner::new();
+    let sink = Arc::new(RecordingTelemetrySink::new(true));
+    inner.attach_runtime_telemetry(Arc::clone(&sink) as Arc<dyn TelemetrySink>);
+    let expected_workers = std::thread::available_parallelism()
+        .map_or(1, NonZeroUsize::get)
+        .min(2);
+    let resolver = StubResolver::with_async_graphics_and_compute_barrier(expected_workers);
+    let submit_thread = std::thread::current().id();
+    let jobs = vec![
+        make_job(
+            PipelineKind::Graphics,
+            [0xa1, 0, 0, 1],
+            true,
+            false,
+            PrimitiveTopology::TriangleList,
+        ),
+        make_job(
+            PipelineKind::Mesh,
+            [0xa2, 0, 0, 2],
+            true,
+            false,
+            PrimitiveTopology::TriangleList,
+        ),
+        make_job(
+            PipelineKind::Compute,
+            [0xc1, 0, 0, 1],
+            true,
+            false,
+            PrimitiveTopology::Undefined,
+        ),
+        make_job(
+            PipelineKind::Compute,
+            [0xc2, 0, 0, 2],
+            true,
+            false,
+            PrimitiveTopology::Undefined,
+        ),
+    ];
+
+    let pending = resolve_submitted_pipelines(&inner, 0, &resolver, &jobs);
+    assert_eq!(
+        pending.job_key(jobs[0].descriptor.pipeline_digest, &jobs[0].variant),
+        Some(jobs[0].descriptor.pipeline_digest)
+    );
+    assert_eq!(
+        pending.job_key(jobs[1].descriptor.pipeline_digest, &jobs[1].variant),
+        Some(jobs[1].descriptor.pipeline_digest)
+    );
+    assert!(!pending.contains(jobs[2].descriptor.pipeline_digest, &jobs[2].variant));
+
+    let gfx_threads = resolver.threads.read();
+    assert_eq!(gfx_threads.len(), 1);
+    assert!(gfx_threads.contains(&submit_thread));
+    assert_eq!(resolver.compute_threads.read().len(), expected_workers);
+    assert_eq!(resolver.leaders.load(Ordering::SeqCst), 1);
+
+    assert_eq!(sink.count_metric(DxMetricKind::ShaderCompileStart), 2);
+    assert_eq!(sink.count_metric(DxMetricKind::ShaderCompileDone), 2);
+    assert_eq!(sink.count_metric(DxMetricKind::ShaderCompiled), 2);
+    assert_eq!(sink.activities().len(), 4);
+    for (_, act) in sink.activities() {
+        if let Some(act) = act {
+            assert_eq!(act.kind, ShaderCompileKind::Compute);
+            assert_eq!(act.batch_total, 2);
+        }
+    }
+}

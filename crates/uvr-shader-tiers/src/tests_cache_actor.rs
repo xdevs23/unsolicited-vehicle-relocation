@@ -17,7 +17,8 @@ use uvr_gfx_core::{
 use uvr_shader_core::LoweringTarget;
 
 use crate::cache::{
-    LibraryKind, PipelineCacheKind, PipelineMetadata, ReadyPipelineInsert, ResolverCache,
+    LibraryKind, PipelineCacheKind, PipelineInsertOrigin, PipelineMetadata, ReadyPipelineInsert,
+    ResolverCache,
 };
 use crate::cache_actor::CacheStore;
 use crate::disk_cache::{StartupCacheData, Tier2Strategy};
@@ -252,7 +253,7 @@ fn cache_store_shutdown_and_take_handles_returns_error_after_actor_stop() {
                     tier2_template: None,
                     metadata: empty_metadata(),
                     observed: None,
-                    is_prewarm: false,
+                    origin: PipelineInsertOrigin::SyncDraw,
                     already_observed: false,
                 },
             )
@@ -364,7 +365,7 @@ fn take_retiring_pipelines_cleans_pipeline_meta_and_preserves_newer_tickets() {
                         tier2_template: None,
                         metadata: empty_metadata(),
                         observed: None,
-                        is_prewarm: false,
+                        origin: PipelineInsertOrigin::SyncDraw,
                         already_observed: false,
                     },
                 )

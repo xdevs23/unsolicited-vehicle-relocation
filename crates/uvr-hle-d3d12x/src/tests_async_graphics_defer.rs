@@ -294,6 +294,7 @@ fn deferred_graphics_draw_preserves_clear_barriers_ready_draw_compute_and_fences
     ok_slot(&hx.module, hx.cmd, 20, &[4]);
     ok_slot(&hx.module, hx.cmd, 25, &[ptr_u64(&raw const pending_p)]);
     ok_slot(&hx.module, hx.cmd, 12, &[3, 1, 0, 0]);
+    ok_slot(&hx.module, hx.cmd, 12, &[3, 1, 0, 0]);
     ok_slot(&hx.module, hx.cmd, 25, &[ptr_u64(&raw const ready_p)]);
     ok_slot(&hx.module, hx.cmd, 12, &[6, 1, 0, 0]);
     ok_slot(&hx.module, hx.cmd, 25, &[ptr_u64(&raw const comp_p)]);
@@ -330,11 +331,16 @@ fn deferred_graphics_draw_preserves_clear_barriers_ready_draw_compute_and_fences
         1
     );
     assert_eq!(hx.resolver.compute_calls.load(Ordering::SeqCst), 1);
-    assert_eq!(hx.sink.total(DxMetricKind::DeferredDraw), 1);
+    assert_eq!(hx.sink.total(DxMetricKind::DeferredDraw), 2);
+    assert_eq!(hx.resolver.deferred_draws.load(Ordering::SeqCst), 2);
+    assert_eq!(hx.sink.total(DxMetricKind::ShaderCompileStart), 1);
+    assert_eq!(hx.sink.total(DxMetricKind::ShaderCompileDone), 1);
     assert_eq!(hx.sink.total(DxMetricKind::ShaderCompileFailed), 0);
 
-    hx.resolver
-        .set_mode(pending_digest, ScriptedGraphicsMode::Ready(101));
+    hx.resolver.set_mode(
+        pending_digest,
+        ScriptedGraphicsMode::ReadyFirstAsyncClaim(101),
+    );
     let ops2 = hx.execute_and_take_ops(2);
     let bound_gfx2: Vec<PipelineHandle> = ops2
         .iter()
@@ -343,14 +349,20 @@ fn deferred_graphics_draw_preserves_clear_barriers_ready_draw_compute_and_fences
             _ => None,
         })
         .collect();
-    assert_eq!(bound_gfx2, vec![handle_nz(101), handle_nz(202)]);
+    assert_eq!(
+        bound_gfx2,
+        vec![handle_nz(101), handle_nz(101), handle_nz(202)]
+    );
     assert_eq!(
         ops2.iter()
             .filter(|op| matches!(op, RecordedGpuOp::Draw(_)))
             .count(),
-        2
+        3
     );
-    assert_eq!(hx.sink.total(DxMetricKind::DeferredDraw), 1);
+    assert_eq!(hx.sink.total(DxMetricKind::DeferredDraw), 2);
+    assert_eq!(hx.resolver.deferred_draws.load(Ordering::SeqCst), 2);
+    assert_eq!(hx.sink.total(DxMetricKind::ShaderCompiled), 3);
+    assert_eq!(hx.sink.total(DxMetricKind::ShaderCacheHit), 1);
     assert_eq!(hx.sink.total(DxMetricKind::ShaderCompileFailed), 0);
 
     hx.release([comp_pso, ready_pso, pending_pso]);
@@ -419,6 +431,9 @@ fn deferred_indirect_and_mesh_draws_preserve_clear_barriers_and_report_later_fai
             .any(|op| matches!(op, RecordedGpuOp::BeginRendering(_)))
     );
     assert_eq!(hx.sink.total(DxMetricKind::DeferredDraw), 2);
+    assert_eq!(hx.resolver.deferred_draws.load(Ordering::SeqCst), 2);
+    assert_eq!(hx.sink.total(DxMetricKind::ShaderCompileStart), 0);
+    assert_eq!(hx.sink.total(DxMetricKind::ShaderCompileDone), 0);
     assert_eq!(hx.sink.total(DxMetricKind::ShaderCompileFailed), 0);
 
     hx.resolver

@@ -22,7 +22,7 @@ use crate::abi::{
     D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12CommandQueueDesc, D3D12DescriptorHeapDesc,
 };
 use crate::error::{HRESULT_DXGI_ERROR_DEVICE_REMOVED, HRESULT_S_OK};
-use crate::exports::tier2_enabled_for_disable_env;
+use crate::exports::feature_enabled_for_disable_env;
 use crate::pso_abi::D3D12GraphicsPipelineStateDescRaw;
 use crate::tests::mock_gfx::{MockGpuHandle, MockGraphicsBackend};
 use crate::tests::pso_telemetry_tests::RecordingTelemetryConsumer;
@@ -474,14 +474,18 @@ fn pipeline_resolver_runs_lazily_on_execute_command_lists_not_on_pso_create() {
 }
 
 #[test]
-fn disable_tier2_env_flag_parses_only_truthy_values() {
-    assert!(tier2_enabled_for_disable_env(None));
-    assert!(tier2_enabled_for_disable_env(Some("")));
-    assert!(tier2_enabled_for_disable_env(Some("0")));
-    assert!(tier2_enabled_for_disable_env(Some("false")));
-    assert!(tier2_enabled_for_disable_env(Some("FALSE")));
-    assert!(!tier2_enabled_for_disable_env(Some("1")));
-    assert!(!tier2_enabled_for_disable_env(Some("true")));
-    assert!(!tier2_enabled_for_disable_env(Some("TRUE")));
-    assert!(!tier2_enabled_for_disable_env(Some(" True ")));
+fn disable_env_flag_parses_standard_truthy_values() {
+    assert!(feature_enabled_for_disable_env(None));
+    assert!(feature_enabled_for_disable_env(Some("")));
+    assert!(feature_enabled_for_disable_env(Some("0")));
+    assert!(feature_enabled_for_disable_env(Some("false")));
+    assert!(feature_enabled_for_disable_env(Some("FALSE")));
+    assert!(!feature_enabled_for_disable_env(Some("1")));
+    assert!(!feature_enabled_for_disable_env(Some("true")));
+    assert!(!feature_enabled_for_disable_env(Some("TRUE")));
+    assert!(!feature_enabled_for_disable_env(Some(" True ")));
+    assert!(!feature_enabled_for_disable_env(Some("yes")));
+    assert!(!feature_enabled_for_disable_env(Some("YES")));
+    assert!(!feature_enabled_for_disable_env(Some("on")));
+    assert!(!feature_enabled_for_disable_env(Some("ON")));
 }

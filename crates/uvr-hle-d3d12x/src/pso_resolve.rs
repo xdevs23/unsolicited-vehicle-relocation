@@ -6,13 +6,15 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
 use uvr_gfx_core::{
-    ContentDigest, DrawVariantKey, GfxError, GraphicsResolveOutcome, InlineSamplerBinding,
-    PipelineHandle, PipelineKind, PipelineResolver, PipelineStateDescriptor, ResolvedPipeline,
-    ShaderStage, StageBytecodeOwned,
+    ContentDigest, DrawVariantKey, GfxError, GraphicsResolveOutcome, PipelineKind,
+    PipelineResolver, PipelineStateDescriptor, ResolvedPipeline, ShaderStage, StageBytecodeOwned,
 };
 use uvr_runtime_core::{DxMetricKind, ShaderCompileActivity, ShaderCompileKind};
 
 use crate::error::D3D12XError;
+pub(crate) use crate::pso_resolve_state::{
+    PendingAsyncPipelines, ResolvedPipelineEntry, apply_resolved_pipelines_on_tables,
+};
 use crate::state::{D3D12XInner, ObjectTables, RecordedTouch};
 
 pub fn record_and_dispatch_touches(
@@ -30,8 +32,6 @@ pub fn record_and_dispatch_touches(
     }
     Ok(())
 }
-
-pub(crate) type PendingAsyncPipelines = BTreeSet<(ContentDigest, DrawVariantKey)>;
 
 pub struct SubmittedPipelineJob {
     pub descriptor: Arc<PipelineStateDescriptor>,
@@ -145,7 +145,15 @@ fn with_shader_compile_guard<T>(
 
 enum SingleJobOutcome {
     Ready(ResolvedPipeline),
-    PendingAsync,
+    PendingAsync(ContentDigest),
+}
+
+fn is_non_blocking_async_job(resolver: &dyn PipelineResolver, job: &SubmittedPipelineJob) -> bool {
+    resolver.supports_async_graphics()
+        && matches!(
+            job.descriptor.kind,
+            PipelineKind::Graphics | PipelineKind::Mesh
+        )
 }
 
 fn resolve_single_job(
@@ -176,78 +184,20 @@ fn resolve_single_job(
             {
                 return None;
             }
-            Some(
-                with_shader_compile_guard(inner, activity, || {
-                    resolver.resolve_graphics_non_blocking(
-                        &job.descriptor,
-                        &job.variant,
-                        &job.stages,
-                    )
-                })
-                .map(|outcome| match outcome {
-                    GraphicsResolveOutcome::Ready(pipe) => SingleJobOutcome::Ready(pipe),
-                    GraphicsResolveOutcome::CompilingAsync { .. } => SingleJobOutcome::PendingAsync,
-                }),
-            )
-        }
-    }
-}
-
-pub(crate) struct ResolvedPipelineEntry {
-    key: (ContentDigest, DrawVariantKey),
-    handle: PipelineHandle,
-    descriptor_slots: Option<u32>,
-    sampler_slots: Option<u32>,
-    table_slot_limits: Option<Vec<(u32, u32)>>,
-    sampler_table_slot_limits: Option<Vec<(u32, u32)>>,
-    inline_samplers: Option<Vec<InlineSamplerBinding>>,
-    uses_sampler_heap: bool,
-    uses_global_va_table: bool,
-    uses_buffer_stride_table: bool,
-    workgroup_size: Option<[u32; 3]>,
-}
-
-pub(crate) fn apply_resolved_pipelines_on_tables(
-    tables: &mut ObjectTables,
-    dev_handle: u64,
-    entries: Vec<ResolvedPipelineEntry>,
-) {
-    let Some(dev) = tables.devices.get_mut(&dev_handle) else {
-        return;
-    };
-    for entry in entries {
-        dev.resolved_pipelines.extend([(entry.key, entry.handle)]);
-        if let Some(descriptor_slots) = entry.descriptor_slots {
-            dev.pipeline_descriptor_slots
-                .extend([(entry.handle, descriptor_slots)]);
-        }
-        if let Some(sampler_slots) = entry.sampler_slots {
-            dev.pipeline_sampler_slots
-                .extend([(entry.handle, sampler_slots)]);
-        }
-        if let Some(table_slot_limits) = entry.table_slot_limits {
-            dev.pipeline_table_slot_limits
-                .extend([(entry.handle, table_slot_limits)]);
-        }
-        if let Some(sampler_table_slot_limits) = entry.sampler_table_slot_limits {
-            dev.pipeline_sampler_table_slot_limits
-                .extend([(entry.handle, sampler_table_slot_limits)]);
-        }
-        if let Some(inline_samplers) = entry.inline_samplers
-            && !inline_samplers.is_empty()
-        {
-            dev.pipeline_inline_samplers
-                .extend([(entry.handle, inline_samplers)]);
-        }
-        dev.pipeline_uses_sampler_heap
-            .extend([(entry.handle, entry.uses_sampler_heap)]);
-        dev.pipeline_uses_global_va_table
-            .extend([(entry.handle, entry.uses_global_va_table)]);
-        dev.pipeline_uses_buffer_stride_table
-            .extend([(entry.handle, entry.uses_buffer_stride_table)]);
-        if let Some(local_size) = entry.workgroup_size {
-            dev.pipeline_workgroup_sizes
-                .extend([(entry.handle, local_size)]);
+            let call = || {
+                resolver.resolve_graphics_non_blocking(&job.descriptor, &job.variant, &job.stages)
+            };
+            let result = if resolver.supports_async_graphics() {
+                call()
+            } else {
+                with_shader_compile_guard(inner, activity, call)
+            };
+            Some(result.map(|outcome| match outcome {
+                GraphicsResolveOutcome::Ready(pipe) => SingleJobOutcome::Ready(pipe),
+                GraphicsResolveOutcome::CompilingAsync { job_key } => {
+                    SingleJobOutcome::PendingAsync(job_key)
+                }
+            }))
         }
     }
 }
@@ -293,35 +243,38 @@ fn execute_pipeline_job(
     outcome
 }
 
-fn run_pipeline_jobs_parallel(
-    inner: &D3D12XInner,
-    resolver: &dyn PipelineResolver,
-    jobs: &[SubmittedPipelineJob],
+struct ParallelJobBatch<'a> {
+    inner: &'a D3D12XInner,
+    resolver: &'a dyn PipelineResolver,
+    jobs: &'a [SubmittedPipelineJob],
+    job_indices: &'a [usize],
     worker_count: usize,
     track_activity: bool,
     batch_total: u32,
-    next_batch_index: &AtomicU32,
-) -> Vec<JobOutcome> {
-    let next_job = AtomicUsize::new(0);
-    let mut merged = Vec::with_capacity(jobs.len());
+    next_batch_index: &'a AtomicU32,
+}
+
+fn run_pipeline_jobs_parallel(batch: &ParallelJobBatch<'_>) -> Vec<JobOutcome> {
+    let next_pos = AtomicUsize::new(0);
+    let mut merged = Vec::with_capacity(batch.job_indices.len());
     std::thread::scope(|scope| {
-        let mut handles = Vec::with_capacity(worker_count);
-        for _ in 0..worker_count {
-            let next_job_ref = &next_job;
+        let mut handles = Vec::with_capacity(batch.worker_count);
+        for _ in 0..batch.worker_count {
+            let next_pos_ref = &next_pos;
             handles.push(scope.spawn(move || {
                 let mut local = Vec::new();
                 loop {
-                    let job_idx = next_job_ref.fetch_add(1, Ordering::Relaxed);
-                    let Some(job) = jobs.get(job_idx) else {
+                    let pos = next_pos_ref.fetch_add(1, Ordering::Relaxed);
+                    let Some(&job_idx) = batch.job_indices.get(pos) else {
                         break;
                     };
                     let outcome = execute_pipeline_job(
-                        inner,
-                        resolver,
-                        job,
-                        track_activity,
-                        batch_total,
-                        next_batch_index,
+                        batch.inner,
+                        batch.resolver,
+                        &batch.jobs[job_idx],
+                        batch.track_activity,
+                        batch.batch_total,
+                        batch.next_batch_index,
                     );
                     local.push((job_idx, outcome));
                 }
@@ -337,7 +290,6 @@ fn run_pipeline_jobs_parallel(
             }
         }
     });
-    merged.sort_unstable_by_key(|&(job_idx, _)| job_idx);
     merged
 }
 
@@ -390,8 +342,8 @@ fn apply_resolved_outcomes(
                     workgroup_size,
                 });
             }
-            Ok(SingleJobOutcome::PendingAsync) => {
-                pending_async.extend([(job.descriptor.pipeline_digest, job.variant.clone())]);
+            Ok(SingleJobOutcome::PendingAsync(job_key)) => {
+                pending_async.insert(job.descriptor.pipeline_digest, &job.variant, job_key);
             }
             Err(err) => {
                 if inner.should_log_resolution_failure(
@@ -434,44 +386,61 @@ pub fn resolve_submitted_pipelines(
     if jobs.is_empty() {
         return PendingAsyncPipelines::new();
     }
-    let unresolved_count = jobs
-        .iter()
-        .filter(|job| is_compilable_unresolved(job))
-        .count();
-    let track_activity = inner.metrics_enabled();
-    let batch_total = if track_activity {
-        u32::try_from(unresolved_count).unwrap_or(u32::MAX)
-    } else {
-        0
-    };
-    let max_workers = std::thread::available_parallelism().map_or(1, NonZeroUsize::get);
-    let worker_count = max_workers.min(unresolved_count);
+    let mut async_indices = Vec::new();
+    let mut sync_indices = Vec::new();
+    for (job_idx, job) in jobs.iter().enumerate() {
+        if is_non_blocking_async_job(resolver, job) {
+            async_indices.push(job_idx);
+        } else {
+            sync_indices.push(job_idx);
+        }
+    }
     let next_batch_index = AtomicU32::new(0);
-    let outcomes: Vec<JobOutcome> = if worker_count <= 1 {
-        jobs.iter()
-            .enumerate()
-            .map(|(job_idx, job)| {
+    let mut outcomes = Vec::with_capacity(jobs.len());
+    for job_idx in async_indices {
+        let outcome =
+            execute_pipeline_job(inner, resolver, &jobs[job_idx], false, 0, &next_batch_index);
+        outcomes.push((job_idx, outcome));
+    }
+    if !sync_indices.is_empty() {
+        let unresolved_sync = sync_indices
+            .iter()
+            .filter(|&&idx| is_compilable_unresolved(&jobs[idx]))
+            .count();
+        let track_activity = inner.metrics_enabled();
+        let batch_total = if track_activity {
+            u32::try_from(unresolved_sync).unwrap_or(u32::MAX)
+        } else {
+            0
+        };
+        let max_workers = std::thread::available_parallelism().map_or(1, NonZeroUsize::get);
+        let worker_count = max_workers.min(unresolved_sync);
+        if worker_count <= 1 {
+            for job_idx in sync_indices {
                 let outcome = execute_pipeline_job(
                     inner,
                     resolver,
-                    job,
+                    &jobs[job_idx],
                     track_activity,
                     batch_total,
                     &next_batch_index,
                 );
-                (job_idx, outcome)
-            })
-            .collect()
-    } else {
-        run_pipeline_jobs_parallel(
-            inner,
-            resolver,
-            jobs,
-            worker_count,
-            track_activity,
-            batch_total,
-            &next_batch_index,
-        )
-    };
+                outcomes.push((job_idx, outcome));
+            }
+        } else {
+            let batch = ParallelJobBatch {
+                inner,
+                resolver,
+                jobs,
+                job_indices: &sync_indices,
+                worker_count,
+                track_activity,
+                batch_total,
+                next_batch_index: &next_batch_index,
+            };
+            outcomes.extend(run_pipeline_jobs_parallel(&batch));
+        }
+    }
+    outcomes.sort_unstable_by_key(|&(job_idx, _)| job_idx);
     apply_resolved_outcomes(inner, dev_handle, resolver, jobs, outcomes)
 }

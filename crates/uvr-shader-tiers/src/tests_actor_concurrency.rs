@@ -11,7 +11,9 @@ use uvr_gfx_core::{
     PipelineLayoutHandle, PipelineLibraryHandle, PipelineResolverConfig, PipelineTier,
 };
 
-use crate::cache::{PipelineCacheKind, ReadyPipelineInsert, ResolverCache, Tier2BuildTemplate};
+use crate::cache::{
+    PipelineCacheKind, PipelineInsertOrigin, ReadyPipelineInsert, ResolverCache, Tier2BuildTemplate,
+};
 use crate::cache_actor::CacheStore;
 use crate::disk_cache::StartupCacheData;
 use crate::tests_cache_actor::empty_metadata;
@@ -308,7 +310,7 @@ fn tier2_worker_drop_destroys_unapplied_and_dead_worker_resets_pending() {
                     })),
                     metadata: empty_metadata(),
                     observed: None,
-                    is_prewarm: false,
+                    origin: PipelineInsertOrigin::SyncDraw,
                     already_observed: false,
                 },
             )

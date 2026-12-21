@@ -325,6 +325,11 @@ pub(crate) fn queue_execute_command_lists(
     };
     if deferred_draws > 0 {
         inner.record_dx_metric(DxMetricKind::DeferredDraw, deferred_draws);
+        if let Some((ref resolver, _)) = collected.pipeline_resolution {
+            for _ in 0..deferred_draws {
+                resolver.record_deferred_draw();
+            }
+        }
     }
     let submitted_ticket = submitted.as_ref().map(|work| work.ticket);
     let value_writes = collect_recorded_value_writes(&recorded_ops, live_guest_mem);

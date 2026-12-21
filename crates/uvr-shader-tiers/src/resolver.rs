@@ -16,7 +16,7 @@ use crate::bin_io::lowering_target_fingerprint;
 use crate::cache::{PipelineCacheKind, PipelineMetadata, ResolverCache, destroy_teardown_handles};
 use crate::cache_actor::CacheStore;
 use crate::cache_types::{
-    ObservedPipelineInput, destroy_pipelines, map_actor_ask_error, map_actor_spawn_error,
+    build_observed_input, destroy_pipelines, map_actor_ask_error, map_actor_spawn_error,
 };
 use crate::disk_cache::{StartupCacheData, digest_winners, load_startup_cache};
 use crate::gpl_build::PipelineBuilder;
@@ -181,11 +181,12 @@ impl PipelineResolver for Tier1PipelineResolver {
             PipelineCacheKind::Graphics,
             pipe_key,
             || {
-                self.cache_dir.is_some().then(|| ObservedPipelineInput {
-                    desc: desc.clone(),
-                    variant: Some(variant.clone()),
-                    stage_digests: stages.iter().map(|s| (s.stage, s.digest)).collect(),
-                })
+                build_observed_input(
+                    self.cache_dir.is_some(),
+                    desc,
+                    Some(variant),
+                    stages.iter().map(|s| (s.stage, s.digest)),
+                )
             },
             || {
                 self.builder()
@@ -203,6 +204,14 @@ impl PipelineResolver for Tier1PipelineResolver {
         self.resolve_graphics_non_blocking_impl(desc, variant, stages)
     }
 
+    fn supports_async_graphics(&self) -> bool {
+        self.async_graphics_compile
+    }
+
+    fn record_deferred_draw(&self) {
+        self.cache.record_async_graphics_deferred_draw();
+    }
+
     fn resolve_compute(
         &self,
         desc: &PipelineStateDescriptor,
@@ -213,11 +222,12 @@ impl PipelineResolver for Tier1PipelineResolver {
             PipelineCacheKind::Compute,
             pipe_key,
             || {
-                self.cache_dir.is_some().then(|| ObservedPipelineInput {
-                    desc: desc.clone(),
-                    variant: None,
-                    stage_digests: vec![(stage.stage, stage.digest)],
-                })
+                build_observed_input(
+                    self.cache_dir.is_some(),
+                    desc,
+                    None,
+                    std::iter::once((stage.stage, stage.digest)),
+                )
             },
             || self.builder().build_compute_pipeline(desc, stage),
         )
@@ -280,6 +290,12 @@ impl PipelineResolver for Tier1PipelineResolver {
         stats.async_graphics_queued = stats
             .async_graphics_queued
             .saturating_add(self.worker.async_graphics_queued_count());
+        stats.async_graphics_failed = stats
+            .async_graphics_failed
+            .saturating_add(self.worker.async_graphics_failed_count());
+        stats.async_graphics_cancelled = stats
+            .async_graphics_cancelled
+            .saturating_add(self.worker.async_graphics_cancelled_count());
         Ok(stats)
     }
 
