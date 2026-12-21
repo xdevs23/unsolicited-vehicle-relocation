@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 
 use crate::error::XgError;
+use crate::format::PlaneFormat;
 use crate::layout::{
     MIP_TAIL_SUB_ALIGNMENT, MipLayout, PlaneLayout, TextureLayoutParams, align_up_u32, align_up_u64,
 };
@@ -174,6 +175,7 @@ fn compute_tiled_full_mip(
 
 fn collect_mip_extents(
     params: &TextureLayoutParams,
+    plane_fmt: PlaneFormat,
     use_thick: bool,
     padded_d_0: u32,
     supports_mip_tail: bool,
@@ -191,8 +193,8 @@ fn collect_mip_extents(
         } else {
             1
         };
-        let elem_w = mip_w.div_ceil(params.format.block_width);
-        let elem_h = mip_h.div_ceil(params.format.block_height);
+        let elem_w = mip_w.div_ceil(plane_fmt.block_width);
+        let elem_h = mip_h.div_ceil(plane_fmt.block_height);
         if mip_tail_first_level == params.mip_levels
             && supports_mip_tail
             && elem_w <= tail_dims.0
@@ -214,10 +216,11 @@ fn collect_mip_extents(
 pub(crate) fn compute_tiled_plane(
     params: &TextureLayoutParams,
     usage: u32,
-    bpe: u32,
+    plane_fmt: PlaneFormat,
     base_offset_bytes: u64,
     block: TileBlockSize,
 ) -> Result<PlaneLayout, XgError> {
+    let bpe = plane_fmt.bytes_per_element;
     let tile_bytes = block.byte_size();
     let tile =
         TileExtent::for_mode_samples(params.swizzle, bpe, params.is_3d, params.sample_count)?;
@@ -241,6 +244,7 @@ pub(crate) fn compute_tiled_plane(
     };
     let (extents, mip_tail_first_level) = collect_mip_extents(
         params,
+        plane_fmt,
         use_thick,
         padded_d_0,
         supports_mip_tail,
@@ -312,6 +316,7 @@ pub(crate) fn compute_tiled_plane(
         slice_stride_bytes,
         base_alignment_bytes: tile_bytes,
         bytes_per_element: bpe,
+        plane_format: plane_fmt,
         mip_tail_first_level,
         mips: resolved_mips,
     })

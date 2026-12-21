@@ -16,6 +16,7 @@ pub const MEM_MAPPED: u32 = 0x0004_0000;
 pub const MEM_RESERVE_PLACEHOLDER: u32 = 0x0004_0000;
 pub const MEM_RESET: u32 = 0x0008_0000;
 pub const MEM_PHYSICAL: u32 = 0x0040_0000;
+pub const MEM_RESET_UNDO: u32 = 0x0100_0000;
 pub const MEM_2MB_PAGES: u32 = 0x4000_0000;
 pub const MEM_4MB_PAGES: u32 = 0x8000_0000;
 

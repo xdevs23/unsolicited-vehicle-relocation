@@ -24,6 +24,8 @@ mod tests_xgamesave_manifest;
 #[cfg(test)]
 mod tests_xgr_apis;
 #[cfg(test)]
+mod tests_xgr_offline;
+#[cfg(test)]
 mod tests_xgr_storage;
 #[cfg(test)]
 #[forbid(unsafe_code)]
@@ -35,7 +37,6 @@ mod title_config;
 mod xasync_queue;
 #[forbid(unsafe_code)]
 mod xasync_types;
-#[forbid(unsafe_code)]
 mod xdisplay;
 mod xgame;
 mod xgameruntime;

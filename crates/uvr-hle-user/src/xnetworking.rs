@@ -154,9 +154,12 @@ fn query_preferred_udp_port_result(args: &[u64], xasync: &XAsyncTaskQueueState) 
 }
 
 fn query_security_info_async(args: &[u64], xasync: &XAsyncTaskQueueState) -> ComInvokeOutcome {
-    let Some(&async_ptr) = args.get(1) else {
+    let (Some(&url_ptr), Some(&async_ptr)) = (args.first(), args.get(1)) else {
         return ComInvokeOutcome::Completed(com_outcome(HRESULT_E_INVALIDARG, None));
     };
+    if url_ptr == 0 {
+        return ComInvokeOutcome::Completed(com_outcome(HRESULT_E_INVALIDARG, None));
+    }
     complete_async_hr(async_ptr, HRESULT_ERROR_NETWORK_UNREACHABLE, xasync)
 }
 

@@ -51,7 +51,10 @@ impl XMemArena {
             return Err(XmemError::DuplicateAddress { address: base });
         };
         let inserted_base = slot
-            .insert(HeapAllocation { reservation })
+            .insert(HeapAllocation {
+                reservation,
+                reset: false,
+            })
             .reservation
             .aligned_base;
         self.reserved_virtual_bytes = self.reserved_virtual_bytes.saturating_add(alloc_size);

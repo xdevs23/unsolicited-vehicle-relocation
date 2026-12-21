@@ -14,6 +14,7 @@ pub(crate) enum PageState {
     Committed {
         protect: MemoryProtect,
         raw_protect: u32,
+        reset: bool,
     },
     MappedPhysical {
         pfn: u64,
@@ -29,6 +30,7 @@ impl PageState {
             Self::Committed {
                 protect,
                 raw_protect,
+                ..
             } => (MEM_COMMIT, raw_protect, MEM_PRIVATE, protect),
             Self::MappedPhysical {
                 protect,
@@ -44,6 +46,7 @@ impl PageState {
             Self::Committed {
                 protect,
                 raw_protect,
+                ..
             }
             | Self::MappedPhysical {
                 protect,
@@ -58,6 +61,7 @@ impl PageState {
             Self::Committed {
                 protect: page_prot,
                 raw_protect: page_raw,
+                ..
             }
             | Self::MappedPhysical {
                 protect: page_prot,
@@ -141,10 +145,47 @@ impl VirtualRegion {
             .ok_or(XmemError::OutOfMemory)?;
         Ok((va, len))
     }
+
+    pub(crate) fn has_mapped_physical(&self) -> bool {
+        self.pages
+            .iter()
+            .any(|page| matches!(page, PageState::MappedPhysical { .. }))
+    }
+
+    pub(crate) fn build_subdivided_pages(
+        &self,
+        new_step: u64,
+    ) -> Result<Vec<PageState>, XmemError> {
+        if new_step == 0
+            || new_step >= self.step_bytes
+            || !self.step_bytes.is_multiple_of(new_step)
+            || self.has_mapped_physical()
+        {
+            return Err(XmemError::InvalidArgument);
+        }
+        let factor =
+            usize::try_from(self.step_bytes / new_step).map_err(|_| XmemError::OutOfMemory)?;
+        let new_len = self
+            .pages
+            .len()
+            .checked_mul(factor)
+            .ok_or(XmemError::OutOfMemory)?;
+        let mut expanded = Vec::new();
+        expanded
+            .try_reserve_exact(new_len)
+            .map_err(XmemError::AllocationCapacity)?;
+        for &page in &self.pages {
+            for _ in 0..factor {
+                expanded.push(page);
+            }
+        }
+        Ok(expanded)
+    }
 }
 
 pub(crate) struct HeapAllocation {
     pub(crate) reservation: VaReservation,
+    pub(crate) reset: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

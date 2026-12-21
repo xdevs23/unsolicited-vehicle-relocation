@@ -17,7 +17,7 @@ pub(crate) use crate::arena_region::{
 use crate::error::XmemError;
 use crate::slab::{PageIoTarget, PhysicalSlabPool};
 use crate::sys::{
-    VaReservation, discard_va, host_page_size, map_anonymous_fixed, release_va, reserve_va_aligned,
+    VaReservation, host_page_size, map_anonymous_fixed, release_va, reserve_va_aligned,
 };
 
 pub struct XMemArena {
@@ -59,7 +59,11 @@ impl XMemArena {
         region.contains(address).then_some(base)
     }
 
-    fn page_range_for(region: &VirtualRegion, address: u64, size: u64) -> Option<(usize, usize)> {
+    pub(crate) fn page_range_for(
+        region: &VirtualRegion,
+        address: u64,
+        size: u64,
+    ) -> Option<(usize, usize)> {
         if size == 0 || !region.contains(address) {
             return None;
         }
@@ -237,6 +241,7 @@ impl XMemArena {
                     *page = PageState::Committed {
                         protect,
                         raw_protect,
+                        reset: false,
                     };
                 }
                 self.committed_virtual_bytes = self.committed_virtual_bytes.saturating_add(run_len);
@@ -309,34 +314,6 @@ impl XMemArena {
         } else {
             self.commit_range(address, size, protect, raw_protect)
         }
-    }
-
-    pub fn reset_range(&mut self, address: u64, size: u64) -> Result<(), XmemError> {
-        let base = self
-            .region_base_containing(address)
-            .ok_or(XmemError::UnmappedRegion { address, size })?;
-        let region = self
-            .regions
-            .get(&base)
-            .ok_or(XmemError::UnmappedRegion { address, size })?;
-        let (start_idx, end_idx) = Self::page_range_for(region, address, size)
-            .ok_or(XmemError::InvalidAddress { address })?;
-        let mut idx = start_idx;
-        while idx < end_idx {
-            if !matches!(region.pages[idx], PageState::Committed { .. }) {
-                idx += 1;
-                continue;
-            }
-            let mut run_end = idx + 1;
-            while run_end < end_idx && matches!(region.pages[run_end], PageState::Committed { .. })
-            {
-                run_end += 1;
-            }
-            let (run_va, run_len) = region.run_bounds(idx, run_end)?;
-            discard_va(run_va, run_len)?;
-            idx = run_end;
-        }
-        Ok(())
     }
 
     pub fn release_region(&mut self, address: u64, expected_size: u64) -> Result<(), XmemError> {

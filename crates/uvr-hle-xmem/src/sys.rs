@@ -29,7 +29,6 @@ const MAP_PRIVATE: i32 = 0x02;
 const MAP_FIXED: i32 = 0x10;
 const MAP_ANONYMOUS: i32 = 0x20;
 const MAP_NORESERVE: i32 = 0x4000;
-const MADV_DONTNEED: i32 = 4;
 const EINTR: i32 = 4;
 
 static HOST_PAGE_SIZE: OnceLock<u64> = OnceLock::new();
@@ -50,7 +49,6 @@ unsafe extern "C" {
     ) -> *mut c_void;
     fn munmap(addr: *mut c_void, length: usize) -> i32;
     fn mprotect(addr: *mut c_void, len: usize, prot: i32) -> i32;
-    fn madvise(addr: *mut c_void, length: usize, advice: i32) -> i32;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -479,16 +477,6 @@ pub fn protect_va(addr: u64, size: u64, prot: i32) -> Result<(), XmemError> {
     // SAFETY: Caller has validated `[addr, addr + size)` lies inside an owned `VaReservation` and is page-aligned.
     if unsafe { mprotect(ptr, len, prot) } < 0 {
         return Err(os_err(OsOperation::Mprotect));
-    }
-    Ok(())
-}
-
-pub fn discard_va(addr: u64, size: u64) -> Result<(), XmemError> {
-    let ptr = addr_to_mut_ptr(addr)?;
-    let len = u64_to_usize(size)?;
-    // SAFETY: Caller has validated `[addr, addr + size)` lies inside an owned `VaReservation` and is page-aligned; `MADV_DONTNEED` resets anonymous pages cleanly.
-    if unsafe { madvise(ptr, len, MADV_DONTNEED) } < 0 {
-        return Err(os_err(OsOperation::Madvise));
     }
     Ok(())
 }

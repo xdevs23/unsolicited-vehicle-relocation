@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use uvr_runtime_core::MemoryProtect;
 
 use crate::abi::{PageGranule, memory_protect_to_linux_prot};
-use crate::arena::{PageState, VirtualRegion, XMemArena};
+use crate::arena::{PageState, XMemArena};
 use crate::error::XmemError;
 use crate::pressure::HostMemorySnapshot;
 use crate::sys::{PROT_NONE, host_page_size, map_anonymous_fixed, map_shared_fixed};
@@ -35,44 +35,15 @@ struct AppliedPhysicalSlot {
     new_pfn: Option<u64>,
 }
 
-impl VirtualRegion {
-    fn has_mapped_physical(&self) -> bool {
-        self.pages
-            .iter()
-            .any(|page| matches!(page, PageState::MappedPhysical { .. }))
-    }
+struct SavedSubdivision {
+    base: u64,
+    step_bytes: u64,
+    pages: Vec<PageState>,
+}
 
-    fn subdivide_to_step(&mut self, new_step: u64) -> Result<(), XmemError> {
-        if new_step == self.step_bytes {
-            return Ok(());
-        }
-        if new_step == 0
-            || new_step > self.step_bytes
-            || !self.step_bytes.is_multiple_of(new_step)
-            || self.has_mapped_physical()
-        {
-            return Err(XmemError::InvalidArgument);
-        }
-        let factor =
-            usize::try_from(self.step_bytes / new_step).map_err(|_| XmemError::OutOfMemory)?;
-        let new_len = self
-            .pages
-            .len()
-            .checked_mul(factor)
-            .ok_or(XmemError::OutOfMemory)?;
-        let mut expanded = Vec::new();
-        expanded
-            .try_reserve_exact(new_len)
-            .map_err(XmemError::AllocationCapacity)?;
-        for &page in &self.pages {
-            for _ in 0..factor {
-                expanded.push(page);
-            }
-        }
-        self.pages = expanded;
-        self.step_bytes = new_step;
-        Ok(())
-    }
+struct PreparedPhysicalSlots {
+    slots: Vec<ResolvedPhysicalSlot>,
+    previous_subdivisions: Vec<SavedSubdivision>,
 }
 
 impl XMemArena {
@@ -146,7 +117,7 @@ impl XMemArena {
         &mut self,
         vas: &[u64],
         pfns: Option<&[u64]>,
-    ) -> Result<Vec<ResolvedPhysicalSlot>, XmemError> {
+    ) -> Result<PreparedPhysicalSlots, XmemError> {
         let ValidatedPhysicalEntries {
             entries,
             region_steps,
@@ -183,29 +154,51 @@ impl XMemArena {
             targets.push((va, base, target_step));
         }
 
+        let mut pending_subdivisions = Vec::new();
         for (base, target_step) in region_steps {
-            if let Some(region) = self.regions.get_mut(&base)
+            if let Some(region) = self.regions.get(&base)
                 && target_step < region.step_bytes
             {
-                region.subdivide_to_step(target_step)?;
+                let expanded = region.build_subdivided_pages(target_step)?;
+                pending_subdivisions.push((base, target_step, expanded));
+            }
+        }
+        let mut previous_subdivisions = Vec::new();
+        previous_subdivisions
+            .try_reserve_exact(pending_subdivisions.len())
+            .map_err(XmemError::AllocationCapacity)?;
+        for (base, target_step, expanded) in pending_subdivisions {
+            if let Some(region) = self.regions.get_mut(&base) {
+                let prev_pages = std::mem::replace(&mut region.pages, expanded);
+                let prev_step = std::mem::replace(&mut region.step_bytes, target_step);
+                previous_subdivisions.push(SavedSubdivision {
+                    base,
+                    step_bytes: prev_step,
+                    pages: prev_pages,
+                });
             }
         }
 
         let mut slots = Vec::new();
-        slots
-            .try_reserve_exact(targets.len())
-            .map_err(XmemError::AllocationCapacity)?;
+        if let Err(err) = slots.try_reserve_exact(targets.len()) {
+            self.restore_subdivisions(previous_subdivisions);
+            return Err(XmemError::AllocationCapacity(err));
+        }
         for (va, base, target_step) in targets {
-            let region = self
-                .regions
-                .get(&base)
-                .ok_or(XmemError::InvalidAddress { address: va })?;
+            let Some(region) = self.regions.get(&base) else {
+                self.restore_subdivisions(previous_subdivisions);
+                return Err(XmemError::InvalidAddress { address: va });
+            };
             if region.step_bytes != target_step {
+                self.restore_subdivisions(previous_subdivisions);
                 return Err(XmemError::InvalidArgument);
             }
-            let page_idx = usize::try_from((va - base) / target_step)
-                .map_err(|_| XmemError::InvalidAddress { address: va })?;
+            let Ok(page_idx) = usize::try_from((va - base) / target_step) else {
+                self.restore_subdivisions(previous_subdivisions);
+                return Err(XmemError::InvalidAddress { address: va });
+            };
             if page_idx >= region.pages.len() {
+                self.restore_subdivisions(previous_subdivisions);
                 return Err(XmemError::InvalidAddress { address: va });
             }
             slots.push(ResolvedPhysicalSlot {
@@ -217,7 +210,19 @@ impl XMemArena {
                 raw_protect: region.allocation_protect,
             });
         }
-        Ok(slots)
+        Ok(PreparedPhysicalSlots {
+            slots,
+            previous_subdivisions,
+        })
+    }
+
+    fn restore_subdivisions(&mut self, previous_subdivisions: Vec<SavedSubdivision>) {
+        for saved in previous_subdivisions {
+            if let Some(region) = self.regions.get_mut(&saved.base) {
+                region.step_bytes = saved.step_bytes;
+                region.pages = saved.pages;
+            }
+        }
     }
 
     fn replace_page_state(
@@ -279,6 +284,7 @@ impl XMemArena {
                 PageState::Committed {
                     protect,
                     raw_protect,
+                    ..
                 } => {
                     let prev_prot = memory_protect_to_linux_prot(protect, raw_protect);
                     if prev_prot == PROT_NONE && applied_linux_prot == PROT_NONE {
@@ -325,6 +331,9 @@ impl XMemArena {
         pfns: Option<&[u64]>,
     ) -> Result<(), XmemError> {
         if page_count == 0 {
+            if va == 0 || self.region_base_containing(va).is_none() {
+                return Err(XmemError::InvalidAddress { address: va });
+            }
             return Ok(());
         }
         if let Some(pfn_slice) = pfns
@@ -393,18 +402,26 @@ impl XMemArena {
         {
             return Err(XmemError::InvalidArgument);
         }
-        let slots = self.validate_and_prepare_slots(vas, pfns)?;
+        let PreparedPhysicalSlots {
+            slots,
+            previous_subdivisions,
+        } = self.validate_and_prepare_slots(vas, pfns)?;
         let mut applied = Vec::new();
-        applied
-            .try_reserve_exact(slots.len())
-            .map_err(XmemError::AllocationCapacity)?;
+        if let Err(err) = applied.try_reserve_exact(slots.len()) {
+            self.restore_subdivisions(previous_subdivisions);
+            return Err(XmemError::AllocationCapacity(err));
+        }
 
         for (slot_idx, slot) in slots.into_iter().enumerate() {
-            let previous = self
+            let Some(previous) = self
                 .regions
                 .get(&slot.base)
-                .ok_or(XmemError::InvalidAddress { address: slot.va })?
-                .pages[slot.page_idx];
+                .and_then(|r| r.pages.get(slot.page_idx).copied())
+            else {
+                self.rollback_physical_slots(applied);
+                self.restore_subdivisions(previous_subdivisions);
+                return Err(XmemError::InvalidAddress { address: slot.va });
+            };
             let prev_linux_prot = previous.linux_prot();
             if let Some(target_pfn) =
                 pfns.and_then(|slice| (slice[slot_idx] != 0).then_some(slice[slot_idx]))
@@ -413,6 +430,7 @@ impl XMemArena {
                     Ok(backing) => backing,
                     Err(err) => {
                         self.rollback_physical_slots(applied);
+                        self.restore_subdivisions(previous_subdivisions);
                         return Err(err);
                     }
                 };
@@ -427,6 +445,7 @@ impl XMemArena {
                 if let Err(err) = map_res {
                     self.slabs.release_mapping(target_pfn);
                     self.rollback_physical_slots(applied);
+                    self.restore_subdivisions(previous_subdivisions);
                     return Err(err);
                 }
                 applied.push(AppliedPhysicalSlot {
@@ -444,6 +463,7 @@ impl XMemArena {
                     && let Err(err) = map_anonymous_fixed(slot.va, slot.step, PROT_NONE)
                 {
                     self.rollback_physical_slots(applied);
+                    self.restore_subdivisions(previous_subdivisions);
                     return Err(err);
                 }
                 applied.push(AppliedPhysicalSlot {

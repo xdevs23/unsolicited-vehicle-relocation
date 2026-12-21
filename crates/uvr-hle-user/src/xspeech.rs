@@ -10,11 +10,13 @@ use uvr_runtime_core::ComCallOutcome;
 
 use crate::error::{
     HRESULT_E_INSUFFICIENT_BUFFER, HRESULT_E_INVALIDARG, HRESULT_E_NOTIMPL, HRESULT_E_POINTER,
-    HRESULT_S_OK,
+    HRESULT_ERROR_NOT_FOUND, HRESULT_S_OK,
 };
 use crate::xasync_queue::fault_outcome;
 use crate::xgameruntime::com_outcome;
-use crate::xgr_wire::{next_nonzero_id, query_single_interface};
+use crate::xgr_wire::{next_nonzero_id, query_single_interface, validate_guest_utf8_cstr};
+
+const MAX_SPEECH_CSTR_BYTES: usize = 65_536;
 
 pub(crate) const API_XSPEECH: [u8; 16] = [
     0x77, 0x19, 0x24, 0x3e, 0x37, 0x62, 0xe9, 0x41, 0x85, 0x59, 0x10, 0x2c, 0x2d, 0x99, 0x83, 0xf1,
@@ -67,7 +69,8 @@ impl XSpeechState {
             8 => com_outcome(HRESULT_S_OK, None),
             9 => self.create_synthesizer(args),
             10 => self.close_synthesizer(args),
-            11 | 12 => self.validate_synthesizer(args),
+            11 => self.validate_synthesizer(args),
+            12 => self.set_custom_voice(args),
             13 | 21 => self.create_stream(args),
             14 => self.close_stream(args),
             15 => self.get_stream_data_size(args),
@@ -124,17 +127,33 @@ impl XSpeechState {
         com_outcome(HRESULT_S_OK, None)
     }
 
+    fn set_custom_voice(&self, args: &[u64]) -> ComCallOutcome {
+        let (Some(&synth), Some(&voice_id_ptr)) = (args.first(), args.get(1)) else {
+            return com_outcome(HRESULT_E_INVALIDARG, None);
+        };
+        if !validate_guest_utf8_cstr(voice_id_ptr, MAX_SPEECH_CSTR_BYTES) {
+            return com_outcome(HRESULT_E_INVALIDARG, None);
+        }
+        let Ok(tables) = self.tables.lock() else {
+            return fault_outcome();
+        };
+        if !tables.synthesizers.contains(&synth) {
+            return com_outcome(HRESULT_E_INVALIDARG, None);
+        }
+        com_outcome(HRESULT_ERROR_NOT_FOUND, None)
+    }
+
     fn create_stream(&self, args: &[u64]) -> ComCallOutcome {
         let (Some(&synth), Some(&text_ptr), Some(&out_stream_ptr)) =
             (args.first(), args.get(1), args.get(2))
         else {
             return com_outcome(HRESULT_E_INVALIDARG, None);
         };
-        if text_ptr == 0 {
-            return com_outcome(HRESULT_E_INVALIDARG, None);
-        }
         if out_stream_ptr == 0 {
             return com_outcome(HRESULT_E_POINTER, None);
+        }
+        if !validate_guest_utf8_cstr(text_ptr, MAX_SPEECH_CSTR_BYTES) {
+            return com_outcome(HRESULT_E_INVALIDARG, None);
         }
         let Ok(mut tables) = self.tables.lock() else {
             return fault_outcome();

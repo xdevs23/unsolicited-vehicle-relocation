@@ -336,12 +336,16 @@ impl PeImage {
             return (offset < self.file_len).then_some(offset);
         }
         for sec in &self.sections {
-            let span = sec.virtual_size.max(sec.raw_size);
-            let rel = rva.checked_sub(sec.virtual_address)?;
-            if rel < span && rel < sec.raw_size {
-                let raw_pos = sec.raw_offset.checked_add(rel)?;
-                let offset = usize::try_from(raw_pos).ok()?;
-                return (offset < self.file_len).then_some(offset);
+            let Some(rel) = rva.checked_sub(sec.virtual_address) else {
+                continue;
+            };
+            let mapped_size = sec.virtual_size.min(sec.raw_size);
+            if rel < mapped_size
+                && let Some(raw_pos) = sec.raw_offset.checked_add(rel)
+                && let Ok(offset) = usize::try_from(raw_pos)
+                && offset < self.file_len
+            {
+                return Some(offset);
             }
         }
         None

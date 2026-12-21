@@ -18,6 +18,8 @@ mod arena_protect;
 mod arena_query;
 #[forbid(unsafe_code)]
 mod arena_region;
+#[forbid(unsafe_code)]
+mod arena_reset;
 mod dispatch;
 #[forbid(unsafe_code)]
 mod error;

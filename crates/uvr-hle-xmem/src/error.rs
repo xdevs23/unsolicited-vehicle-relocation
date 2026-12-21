@@ -21,6 +21,7 @@ pub enum OsOperation {
     Mprotect,
     Madvise,
     ReadMeminfo,
+    ReadPagemap,
     Pread,
     Pwrite,
     ProcessVmReadv,
@@ -37,6 +38,7 @@ impl fmt::Display for OsOperation {
             Self::Mprotect => "mprotect",
             Self::Madvise => "madvise",
             Self::ReadMeminfo => "read /proc/meminfo",
+            Self::ReadPagemap => "read /proc/self/pagemap",
             Self::Pread => "pread",
             Self::Pwrite => "pwrite",
             Self::ProcessVmReadv => "process_vm_readv",
@@ -82,6 +84,7 @@ pub enum XmemError {
     StatePoisoned,
     InvalidArgument,
     OutOfMemory,
+    ResetUndoDataLost,
     AllocationCapacity(TryReserveError),
     InvalidAddress {
         address: u64,
@@ -120,6 +123,7 @@ impl XmemError {
             | Self::InvalidAddress { .. }
             | Self::UnmappedRegion { .. }
             | Self::PreferredAddressUnavailable { .. } => ApiStatus::InvalidArgument,
+            Self::ResetUndoDataLost => ApiStatus::IoFailure,
             Self::OutOfMemory | Self::AllocationCapacity(_) | Self::DuplicateAddress { .. } => {
                 ApiStatus::OutOfMemory
             }
@@ -171,6 +175,9 @@ impl fmt::Display for XmemError {
             Self::StatePoisoned => f.write_str("xmem arena lock poisoned"),
             Self::InvalidArgument => f.write_str("invalid xmem argument"),
             Self::OutOfMemory => f.write_str("xmem out of memory"),
+            Self::ResetUndoDataLost => {
+                f.write_str("xmem reset undo failed because pages were reclaimed")
+            }
             Self::AllocationCapacity(err) => write!(f, "xmem host allocation failed: {err}"),
             Self::InvalidAddress { address } => {
                 write!(f, "invalid xmem virtual address 0x{address:016x}")
@@ -203,6 +210,7 @@ impl Error for XmemError {
             Self::StatePoisoned
             | Self::InvalidArgument
             | Self::OutOfMemory
+            | Self::ResetUndoDataLost
             | Self::InvalidAddress { .. }
             | Self::UnmappedRegion { .. }
             | Self::PreferredAddressUnavailable { .. }

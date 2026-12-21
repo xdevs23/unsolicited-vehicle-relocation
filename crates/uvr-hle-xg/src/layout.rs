@@ -6,7 +6,7 @@ use crate::abi::{
     XG_PLANE_USAGE_DEPTH, XG_PLANE_USAGE_STENCIL,
 };
 use crate::error::XgError;
-use crate::format::FormatInfo;
+use crate::format::{FormatInfo, PlaneFormat};
 use crate::layout_tiled::compute_tiled_plane;
 use crate::tile_mode::{TileBlockSize, TileExtent, TileMode};
 
@@ -40,6 +40,7 @@ pub struct PlaneLayout {
     pub slice_stride_bytes: u64,
     pub base_alignment_bytes: u64,
     pub bytes_per_element: u32,
+    pub plane_format: PlaneFormat,
     pub mip_tail_first_level: u32,
     pub mips: Vec<MipLayout>,
 }
@@ -116,11 +117,26 @@ fn validate_params(params: &TextureLayoutParams) -> Result<(), XgError> {
     {
         return Err(invalid());
     }
+    if let Some(chroma) = params.format.chroma_plane()
+        && (chroma.block_width == 0
+            || chroma.block_height == 0
+            || !chroma.block_width.is_power_of_two()
+            || !chroma.block_height.is_power_of_two()
+            || params.is_3d
+            || params.mip_levels > 1
+            || !params.width.is_multiple_of(chroma.block_width)
+            || !params.height.is_multiple_of(chroma.block_height))
+    {
+        return Err(invalid());
+    }
     if !matches!(params.sample_count, 1 | 2 | 4 | 8) {
         return Err(invalid());
     }
     if params.sample_count > 1
-        && (params.is_3d || params.mip_levels > 1 || params.format.is_block_compressed())
+        && (params.is_3d
+            || params.mip_levels > 1
+            || params.format.is_block_compressed()
+            || params.format.is_planar_yuv())
     {
         return Err(invalid());
     }
@@ -151,9 +167,10 @@ fn validate_params(params: &TextureLayoutParams) -> Result<(), XgError> {
 fn compute_linear_plane(
     params: &TextureLayoutParams,
     usage: u32,
-    bpe: u32,
+    plane_fmt: PlaneFormat,
     base_offset_bytes: u64,
 ) -> Result<PlaneLayout, XgError> {
+    let bpe = plane_fmt.bytes_per_element;
     if !matches!(bpe, 1 | 2 | 4 | 8 | 16) {
         return Err(XgError::InvalidDimensions {
             width: params.width,
@@ -174,8 +191,8 @@ fn compute_linear_plane(
         } else {
             1
         };
-        let elem_w = mip_w.div_ceil(params.format.block_width);
-        let elem_h = mip_h.div_ceil(params.format.block_height);
+        let elem_w = mip_w.div_ceil(plane_fmt.block_width);
+        let elem_h = mip_h.div_ceil(plane_fmt.block_height);
         let raw_row = u64::from(elem_w)
             .checked_mul(bpe_u64)
             .ok_or(XgError::Overflow)?;
@@ -229,6 +246,7 @@ fn compute_linear_plane(
         slice_stride_bytes,
         base_alignment_bytes: LINEAR_BASE_ALIGNMENT,
         bytes_per_element: bpe,
+        plane_format: plane_fmt,
         mip_tail_first_level: params.mip_levels,
         mips,
     })
@@ -262,11 +280,11 @@ pub fn compute_texture_layout(
 
     for plane_idx in 0..plane_count {
         let usage = plane_usage(params.format, plane_idx);
-        let bpe = params.format.plane_bytes_per_element(plane_idx)?;
+        let plane_fmt = params.format.plane_format(plane_idx)?;
         let aligned_base = align_up_u64(resource_cursor, base_alignment_bytes)?;
         let plane = match params.swizzle.block_size() {
-            None => compute_linear_plane(params, usage, bpe, aligned_base)?,
-            Some(block) => compute_tiled_plane(params, usage, bpe, aligned_base, block)?,
+            None => compute_linear_plane(params, usage, plane_fmt, aligned_base)?,
+            Some(block) => compute_tiled_plane(params, usage, plane_fmt, aligned_base, block)?,
         };
         resource_cursor = plane
             .base_offset_bytes

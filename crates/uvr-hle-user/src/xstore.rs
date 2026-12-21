@@ -20,8 +20,11 @@ use crate::xgameruntime::com_outcome;
 use crate::xgamesave_io::read_utf8_cstr;
 use crate::xgr_wire::{
     complete_async_hr, next_nonzero_id, peek_async_status, query_single_interface,
-    take_async_status, take_async_u64, write_cstr_buffer, write_registration_token,
+    take_async_status, take_async_u64, validate_guest_utf8_cstr, write_cstr_buffer,
+    write_registration_token,
 };
+
+const MAX_STORE_ID_CSTR_BYTES: usize = 256;
 
 pub(crate) const API_XSTORE: [u8; 16] = [
     0xac, 0x12, 0xd1, 0x0d, 0x24, 0x7c, 0x8c, 0x44, 0xb9, 0x2b, 0x39, 0x60, 0xfb, 0x5b, 0xd3, 0x0c,
@@ -121,7 +124,7 @@ impl XStoreState {
             10 | 18 | 21 | 72 => ComInvokeOutcome::Completed(take_async_u64(args, xasync)),
             15 => ComInvokeOutcome::Completed(self.enum_products_query(args)),
             16 => ComInvokeOutcome::Completed(com_outcome(0, None)),
-            17 => next_page_async(args, xasync),
+            17 => self.next_page_async(args, xasync),
             19 => ComInvokeOutcome::Completed(self.close_products_query(args)),
             20 => self.acquire_license_for_package_async(args, xasync),
             22 => ComInvokeOutcome::Completed(self.is_license_valid(args)),
@@ -134,8 +137,9 @@ impl XStoreState {
             53 => fail_online_async(args, 5, xasync),
             55 => fail_online_async(args, 1, xasync),
             65 => ComInvokeOutcome::Completed(self.query_package_identifier(args)),
-            66 | 68 => ComInvokeOutcome::Completed(self.register_license_event(args)),
+            66 => ComInvokeOutcome::Completed(self.register_game_license_changed(args)),
             67 | 69 => ComInvokeOutcome::Completed(com_outcome(1, None)),
+            68 => ComInvokeOutcome::Completed(self.register_package_license_lost(args)),
             71 => self.acquire_license_for_durables_async(args, xasync),
             _ => ComInvokeOutcome::Completed(com_outcome(HRESULT_E_NOTIMPL, None)),
         }
@@ -316,7 +320,7 @@ impl XStoreState {
         else {
             return ComInvokeOutcome::Completed(com_outcome(HRESULT_E_INVALIDARG, None));
         };
-        if store_id_ptr == 0 || async_ptr == 0 {
+        if async_ptr == 0 || !validate_guest_utf8_cstr(store_id_ptr, MAX_STORE_ID_CSTR_BYTES) {
             return ComInvokeOutcome::Completed(com_outcome(HRESULT_E_INVALIDARG, None));
         }
         match self.has_context(ctx) {
@@ -430,19 +434,44 @@ impl XStoreState {
         )
     }
 
-    fn register_license_event(&self, args: &[u64]) -> ComCallOutcome {
-        let Some(&out_token_ptr) = args.get(4) else {
+    fn next_page_async(&self, args: &[u64], xasync: &XAsyncTaskQueueState) -> ComInvokeOutcome {
+        let (Some(&query), Some(&async_ptr)) = (args.first(), args.get(1)) else {
+            return ComInvokeOutcome::Completed(com_outcome(HRESULT_E_INVALIDARG, None));
+        };
+        let Ok(tables) = self.tables.lock() else {
+            return ComInvokeOutcome::Completed(fault_outcome());
+        };
+        if !tables.product_queries.contains(&query) {
+            return ComInvokeOutcome::Completed(com_outcome(HRESULT_E_INVALIDARG, None));
+        }
+        drop(tables);
+        complete_async_hr(async_ptr, HRESULT_E_ILLEGAL_METHOD_CALL, xasync)
+    }
+
+    fn register_game_license_changed(&self, args: &[u64]) -> ComCallOutcome {
+        let (Some(&ctx), Some(&out_token_ptr)) = (args.first(), args.get(4)) else {
             return com_outcome(HRESULT_E_INVALIDARG, None);
         };
+        match self.has_context(ctx) {
+            Ok(true) => write_registration_token(&self.next_token, out_token_ptr),
+            Ok(false) => com_outcome(HRESULT_E_INVALIDARG, None),
+            Err(outcome) => outcome,
+        }
+    }
+
+    fn register_package_license_lost(&self, args: &[u64]) -> ComCallOutcome {
+        let (Some(&license), Some(&out_token_ptr)) = (args.first(), args.get(4)) else {
+            return com_outcome(HRESULT_E_INVALIDARG, None);
+        };
+        let Ok(tables) = self.tables.lock() else {
+            return fault_outcome();
+        };
+        if !tables.licenses.contains(&license) {
+            return com_outcome(HRESULT_E_INVALIDARG, None);
+        }
+        drop(tables);
         write_registration_token(&self.next_token, out_token_ptr)
     }
-}
-
-fn next_page_async(args: &[u64], xasync: &XAsyncTaskQueueState) -> ComInvokeOutcome {
-    let Some(&async_ptr) = args.get(1) else {
-        return ComInvokeOutcome::Completed(com_outcome(HRESULT_E_INVALIDARG, None));
-    };
-    complete_async_hr(async_ptr, HRESULT_E_ILLEGAL_METHOD_CALL, xasync)
 }
 
 fn fail_online_async(

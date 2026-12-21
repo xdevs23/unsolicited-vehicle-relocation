@@ -85,7 +85,7 @@ impl XGameRuntimeInner {
             xuser: XUserState::new(),
             xgamesave: XGameSaveState::new(Arc::clone(&telemetry)),
             xnetworking: XNetworkingState::new(),
-            xpackage: XPackageState::new(config),
+            xpackage: XPackageState::new(config, wineprefix.clone()),
             xstore: XStoreState::new(config),
             xgame: XGameState::new(config),
             xstorage: XStorageState::new(storage_dir, wineprefix, config.storage_quota_bytes),

@@ -386,6 +386,7 @@ fn plan_virtual_read(
                     PageState::Committed {
                         protect,
                         raw_protect,
+                        ..
                     } => {
                         if (memory_protect_to_linux_prot(protect, raw_protect) & PROT_READ) != 0 {
                             push_safe_memory(&mut chunks, dst_off, cursor, chunk_len);

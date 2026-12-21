@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use uvr_bridge_abi::ComInterfaceId;
 use uvr_guest_mem::{
-    read_bytes, read_unaligned, validate_ptr_alignment, write_aligned, write_slice,
+    read_bytes, read_unaligned, try_read_prefix, validate_ptr_alignment, write_aligned, write_slice,
 };
 use uvr_runtime_core::{ComCallOutcome, ComInvokeOutcome, CreatedComObject};
 
@@ -126,6 +126,20 @@ pub(crate) unsafe fn read_optional_cstr(addr: u64) -> Option<String> {
         bytes.push(byte);
     }
     Some(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+pub(crate) fn validate_guest_utf8_cstr(addr: u64, max_bytes: usize) -> bool {
+    if addr == 0 || max_bytes == 0 {
+        return false;
+    }
+    // SAFETY: Guest string validation crosses the COM FFI boundary with a raw integer address; `try_read_prefix` probes readable bytes via `process_vm_readv` without faulting on unmapped or unreadable pages.
+    let Ok(prefix) = (unsafe { try_read_prefix(addr, max_bytes) }) else {
+        return false;
+    };
+    let Some(nul_pos) = prefix.iter().position(|&b| b == 0) else {
+        return false;
+    };
+    std::str::from_utf8(&prefix[..nul_pos]).is_ok()
 }
 
 pub(crate) fn query_single_interface(

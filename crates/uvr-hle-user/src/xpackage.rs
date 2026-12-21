@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::mem::{offset_of, size_of};
 use std::path::PathBuf;
 use std::sync::atomic::AtomicU64;
@@ -11,7 +11,7 @@ use uvr_guest_mem::{write_aligned, write_unaligned};
 use uvr_runtime_core::{ComCallOutcome, ComInvokeOutcome};
 
 use crate::error::{
-    HRESULT_E_GAMEPACKAGE_NO_PACKAGE_IDENTIFIER, HRESULT_E_INSUFFICIENT_BUFFER,
+    HRESULT_E_FAIL, HRESULT_E_GAMEPACKAGE_NO_PACKAGE_IDENTIFIER, HRESULT_E_INSUFFICIENT_BUFFER,
     HRESULT_E_INVALIDARG, HRESULT_E_NOTIMPL, HRESULT_E_POINTER, HRESULT_S_OK,
 };
 use crate::title_config::{TitleConfig, package_bytes};
@@ -22,6 +22,7 @@ use crate::xgr_wire::{
     complete_async_hr, next_nonzero_id, query_single_interface, take_async_u64, write_cstr_buffer,
     write_registration_token,
 };
+use crate::xstorage_fs::resolve_guest_path;
 
 pub(crate) const API_XPACKAGE: [u8; 16] = [
     0x16, 0x60, 0x40, 0xaf, 0x50, 0xe8, 0xa8, 0x4a, 0xa8, 0x8d, 0x2f, 0x3d, 0xcb, 0x9d, 0xac, 0x7e,
@@ -54,24 +55,34 @@ const _: () = {
     assert!(offset_of!(InstallationProgress, pad) == 26);
 };
 
+struct PackageTables {
+    monitors: HashSet<u64>,
+    mounts: HashMap<u64, String>,
+}
+
 pub(crate) struct XPackageState {
     package_id: String,
     package_root: Option<PathBuf>,
+    wineprefix: Option<PathBuf>,
     cached_bytes: OnceLock<u64>,
-    next_monitor: AtomicU64,
+    next_handle: AtomicU64,
     next_token: AtomicU64,
-    monitors: Mutex<HashSet<u64>>,
+    tables: Mutex<PackageTables>,
 }
 
 impl XPackageState {
-    pub(crate) fn new(config: &TitleConfig) -> Self {
+    pub(crate) fn new(config: &TitleConfig, wineprefix: Option<PathBuf>) -> Self {
         Self {
             package_id: config.package_identifier(),
             package_root: config.package_root.clone(),
+            wineprefix,
             cached_bytes: OnceLock::new(),
-            next_monitor: AtomicU64::new(1),
+            next_handle: AtomicU64::new(1),
             next_token: AtomicU64::new(1),
-            monitors: Mutex::new(HashSet::new()),
+            tables: Mutex::new(PackageTables {
+                monitors: HashSet::new(),
+                mounts: HashMap::new(),
+            }),
         }
     }
 
@@ -101,10 +112,11 @@ impl XPackageState {
             16 => self.install_chunks_async(args, xasync),
             17 | 38 => ComInvokeOutcome::Completed(take_async_u64(args, xasync)),
             18 => ComInvokeOutcome::Completed(self.estimate_download_size(args)),
-            25 => ComInvokeOutcome::Completed(com_outcome(HRESULT_E_INVALIDARG, None)),
-            26 | 39 => ComInvokeOutcome::Completed(com_outcome(HRESULT_S_OK, None)),
+            25 => ComInvokeOutcome::Completed(self.get_mount_path(args)),
+            26 => ComInvokeOutcome::Completed(self.close_mount_handle(args)),
             34 => ComInvokeOutcome::Completed(com_outcome(0, None)),
-            37 => mount_with_ui_async(args, xasync),
+            37 => self.mount_with_ui_async(args, xasync),
+            39 => ComInvokeOutcome::Completed(com_outcome(HRESULT_S_OK, None)),
             _ => ComInvokeOutcome::Completed(com_outcome(HRESULT_E_NOTIMPL, None)),
         }
     }
@@ -125,11 +137,22 @@ impl XPackageState {
     }
 
     fn alloc_monitor_handle(&self) -> Result<u64, ComCallOutcome> {
-        let Ok(mut monitors) = self.monitors.lock() else {
+        let Ok(mut tables) = self.tables.lock() else {
             return Err(fault_outcome());
         };
-        let handle = next_nonzero_id(&self.next_monitor);
-        if !monitors.insert(handle) {
+        let handle = next_nonzero_id(&self.next_handle);
+        if !tables.monitors.insert(handle) {
+            return Err(com_outcome(HRESULT_E_INVALIDARG, None));
+        }
+        Ok(handle)
+    }
+
+    fn alloc_mount_handle(&self, guest_path: String) -> Result<u64, ComCallOutcome> {
+        let Ok(mut tables) = self.tables.lock() else {
+            return Err(fault_outcome());
+        };
+        let handle = next_nonzero_id(&self.next_handle);
+        if tables.mounts.insert(handle, guest_path).is_some() {
             return Err(com_outcome(HRESULT_E_INVALIDARG, None));
         }
         Ok(handle)
@@ -166,8 +189,8 @@ impl XPackageState {
         };
         // SAFETY: Guest `XPackageCreateInstallationMonitor` passes a writable `XPackageInstallationMonitorHandle *` (`u64`) out pointer; `write_aligned` validates non-null, alignment, and bounds.
         if unsafe { write_aligned::<u64>(out_monitor_ptr, monitor) }.is_err() {
-            if let Ok(mut monitors) = self.monitors.lock() {
-                monitors.retain(|&id| id != monitor);
+            if let Ok(mut tables) = self.tables.lock() {
+                tables.monitors.retain(|&id| id != monitor);
             }
             return com_outcome(HRESULT_E_POINTER, None);
         }
@@ -177,9 +200,9 @@ impl XPackageState {
     fn close_installation_monitor(&self, args: &[u64]) -> ComCallOutcome {
         if let Some(&monitor) = args.first()
             && monitor != 0
-            && let Ok(mut monitors) = self.monitors.lock()
+            && let Ok(mut tables) = self.tables.lock()
         {
-            monitors.retain(|&id| id != monitor);
+            tables.monitors.retain(|&id| id != monitor);
         }
         com_outcome(HRESULT_S_OK, None)
     }
@@ -191,13 +214,13 @@ impl XPackageState {
         if out_progress_ptr == 0 {
             return com_outcome(HRESULT_E_POINTER, None);
         }
-        let Ok(monitors) = self.monitors.lock() else {
+        let Ok(tables) = self.tables.lock() else {
             return fault_outcome();
         };
-        if !monitors.contains(&monitor) {
+        if !tables.monitors.contains(&monitor) {
             return com_outcome(HRESULT_E_INVALIDARG, None);
         }
-        drop(monitors);
+        drop(tables);
         let bytes = self.total_package_bytes();
         let progress = InstallationProgress {
             total_bytes: bytes,
@@ -215,9 +238,16 @@ impl XPackageState {
     }
 
     fn register_progress_changed(&self, args: &[u64]) -> ComCallOutcome {
-        let Some(&out_token_ptr) = args.get(3) else {
+        let (Some(&monitor), Some(&out_token_ptr)) = (args.first(), args.get(3)) else {
             return com_outcome(HRESULT_E_INVALIDARG, None);
         };
+        let Ok(tables) = self.tables.lock() else {
+            return fault_outcome();
+        };
+        if !tables.monitors.contains(&monitor) {
+            return com_outcome(HRESULT_E_INVALIDARG, None);
+        }
+        drop(tables);
         write_registration_token(&self.next_token, out_token_ptr)
     }
 
@@ -279,9 +309,80 @@ impl XPackageState {
         };
         let res = xasync.enqueue_async_completion(async_ptr, HRESULT_S_OK, monitor, Vec::new());
         if res.is_err()
-            && let Ok(mut monitors) = self.monitors.lock()
+            && let Ok(mut tables) = self.tables.lock()
         {
-            monitors.retain(|&id| id != monitor);
+            tables.monitors.retain(|&id| id != monitor);
+        }
+        completion_to_outcome(res)
+    }
+
+    fn get_mount_path(&self, args: &[u64]) -> ComCallOutcome {
+        let (Some(&mount), Some(&buf_size), Some(&buf_ptr)) =
+            (args.first(), args.get(1), args.get(2))
+        else {
+            return com_outcome(HRESULT_E_INVALIDARG, None);
+        };
+        let guest_path = {
+            let Ok(tables) = self.tables.lock() else {
+                return fault_outcome();
+            };
+            let Some(path) = tables.mounts.get(&mount) else {
+                return com_outcome(HRESULT_E_INVALIDARG, None);
+            };
+            path.clone()
+        };
+        write_cstr_buffer(
+            &guest_path,
+            buf_size,
+            buf_ptr,
+            None,
+            HRESULT_E_INSUFFICIENT_BUFFER,
+        )
+    }
+
+    fn close_mount_handle(&self, args: &[u64]) -> ComCallOutcome {
+        if let Some(&mount) = args.first()
+            && mount != 0
+            && let Ok(mut tables) = self.tables.lock()
+        {
+            tables.mounts.retain(|&id, _| id != mount);
+        }
+        com_outcome(HRESULT_S_OK, None)
+    }
+
+    fn mount_with_ui_async(&self, args: &[u64], xasync: &XAsyncTaskQueueState) -> ComInvokeOutcome {
+        let (Some(&pkg_id_ptr), Some(&async_ptr)) = (args.first(), args.get(1)) else {
+            return ComInvokeOutcome::Completed(com_outcome(HRESULT_E_INVALIDARG, None));
+        };
+        if async_ptr == 0 {
+            return ComInvokeOutcome::Completed(com_outcome(HRESULT_E_INVALIDARG, None));
+        }
+        match self.matches_package_id(pkg_id_ptr) {
+            Ok(true) => {}
+            Ok(false) => {
+                return complete_async_hr(
+                    async_ptr,
+                    HRESULT_E_GAMEPACKAGE_NO_PACKAGE_IDENTIFIER,
+                    xasync,
+                );
+            }
+            Err(hr) => return ComInvokeOutcome::Completed(com_outcome(hr, None)),
+        }
+        let Some(root) = self.package_root.as_deref() else {
+            return complete_async_hr(async_ptr, HRESULT_E_FAIL, xasync);
+        };
+        let Ok(guest_path) = resolve_guest_path(root, self.wineprefix.as_deref()) else {
+            return complete_async_hr(async_ptr, HRESULT_E_FAIL, xasync);
+        };
+        let mount = match self.alloc_mount_handle(guest_path) {
+            Ok(id) => id,
+            Err(outcome) => return ComInvokeOutcome::Completed(outcome),
+        };
+        let res = xasync.enqueue_async_completion(async_ptr, HRESULT_S_OK, mount, Vec::new());
+        if res.is_err()
+            && let Ok(mut tables) = self.tables.lock()
+        {
+            tables.mounts.retain(|&id, _| id != mount);
         }
         completion_to_outcome(res)
     }
@@ -324,16 +425,5 @@ fn get_user_locale(args: &[u64]) -> ComCallOutcome {
         buf_ptr,
         None,
         HRESULT_E_INSUFFICIENT_BUFFER,
-    )
-}
-
-fn mount_with_ui_async(args: &[u64], xasync: &XAsyncTaskQueueState) -> ComInvokeOutcome {
-    let Some(&async_ptr) = args.get(1) else {
-        return ComInvokeOutcome::Completed(com_outcome(HRESULT_E_INVALIDARG, None));
-    };
-    complete_async_hr(
-        async_ptr,
-        HRESULT_E_GAMEPACKAGE_NO_PACKAGE_IDENTIFIER,
-        xasync,
     )
 }

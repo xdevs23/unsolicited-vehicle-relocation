@@ -263,3 +263,23 @@ fn rejects_non_utf8_file_names_in_game_dir() {
         Err(PeError::NonUtf8FileName { .. })
     ));
 }
+
+#[test]
+fn rva_to_offset_scans_past_higher_sections_and_respects_virtual_size() {
+    let bytes = SyntheticPeBuilder::new().build();
+    let mut parsed = match PeImage::parse(&bytes) {
+        Ok(image) => image,
+        Err(err) => panic!("failed to parse synthetic PE32+: {err}"),
+    };
+    parsed.sections.reverse();
+    assert_eq!(parsed.rva_to_offset(0x1010), Some(0x0210));
+    if let Some(text) = parsed
+        .sections
+        .iter_mut()
+        .find(|s| s.virtual_address == 0x1000)
+    {
+        text.virtual_size = 0x10;
+    }
+    assert_eq!(parsed.rva_to_offset(0x100F), Some(0x020F));
+    assert_eq!(parsed.rva_to_offset(0x1010), None);
+}

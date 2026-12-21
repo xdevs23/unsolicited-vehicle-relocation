@@ -5,6 +5,7 @@ mod hardening;
 mod page_store;
 mod physical;
 mod placeholder;
+mod semantics;
 
 use std::mem::size_of;
 use std::ptr;

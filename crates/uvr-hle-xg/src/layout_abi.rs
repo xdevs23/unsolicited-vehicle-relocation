@@ -12,7 +12,7 @@ use crate::abi::{
     XgPlaneLayout, XgResourceLayout, XgSubresourceTiling, XgTextureDesc, XgTileShape,
 };
 use crate::error::XgError;
-use crate::format::FormatInfo;
+use crate::format::{FormatInfo, SecondaryPlane};
 use crate::layout::{ComputedTextureLayout, TextureLayoutParams, compute_texture_layout};
 use crate::swizzle::{for_each_subresource_copy_span, prepare_subresource_copy};
 use crate::tile_mode::{TILE_64K_BYTES, TileExtent, TileMode};
@@ -115,7 +115,11 @@ const fn params_from_surface_desc(desc: &SurfaceDesc) -> TextureLayoutParams {
             block_width: desc.block_width,
             block_height: desc.block_height,
             is_depth: desc.has_stencil_plane,
-            has_stencil_plane: desc.has_stencil_plane,
+            secondary_plane: if desc.has_stencil_plane {
+                SecondaryPlane::Stencil
+            } else {
+                SecondaryPlane::None
+            },
         },
         swizzle: TileMode::from_swizzle_mode(desc.swizzle),
         pipe_bank_xor: desc.pipe_bank_xor,
@@ -237,6 +241,7 @@ pub fn suggest_swizzle_mode(desc: &XgTextureDesc) -> Result<SwizzleMode, XgError
     if (desc.flags & XG_RESOURCE_FLAG_ALLOW_RENDER_TARGET) != 0
         && desc.dimension == XG_DIM_TEXTURE2D
         && !format.is_block_compressed()
+        && !format.is_planar_yuv()
     {
         return Ok(SwizzleMode::Display64KXor);
     }
@@ -275,7 +280,7 @@ pub fn to_abi_layout(layout: &ComputedTextureLayout) -> Result<XgResourceLayout,
                 .ok_or(XgError::Overflow)?;
             let pitch_pixels = mip
                 .padded_width_elements
-                .checked_mul(layout.block_width)
+                .checked_mul(plane.plane_format.block_width)
                 .ok_or(XgError::Overflow)?;
             *dst_mip = XgMipLevelLayout {
                 size_bytes: mip.size_bytes,

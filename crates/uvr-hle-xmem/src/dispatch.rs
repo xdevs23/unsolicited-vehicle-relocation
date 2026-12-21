@@ -10,7 +10,7 @@ use uvr_runtime_core::{ApiStatus, CallOutcome, SymbolKey};
 use crate::XMemModule;
 use crate::abi::{
     MEM_COMMIT, MEM_PHYSICAL, MEM_RELEASE, MEM_REPLACE_PLACEHOLDER, MEM_RESERVE,
-    MEM_RESERVE_PLACEHOLDER, MEM_RESET, MemoryBasicInformation, PageGranule,
+    MEM_RESERVE_PLACEHOLDER, MEM_RESET, MEM_RESET_UNDO, MemoryBasicInformation, PageGranule,
     win32_to_memory_protect,
 };
 use crate::arena::VirtualAllocParams;
@@ -302,20 +302,13 @@ impl XMemModule {
         if (alloc_type & MEM_RELEASE) != 0 {
             return err_outcome(ApiStatus::InvalidArgument);
         }
-        if (alloc_type & MEM_RESET) != 0 {
-            return match self
-                .space
-                .with_arena(|arena| arena.reset_range(base_raw, size))
-            {
-                Ok(()) => ok_outcome(base_raw),
-                Err(err) => err_outcome(err.to_api_status()),
-            };
-        }
-
         let raw_protect = arg_u32(protect_raw);
         let Some(protect) = win32_to_memory_protect(raw_protect) else {
             return err_outcome(ApiStatus::InvalidArgument);
         };
+        if (alloc_type & (MEM_RESET | MEM_RESET_UNDO)) != 0 {
+            return self.handle_reset(base_raw, size, alloc_type);
+        }
         let do_commit = (alloc_type & MEM_COMMIT) != 0;
         let is_physical = (alloc_type & MEM_PHYSICAL) != 0;
         if (alloc_type & MEM_RESERVE_PLACEHOLDER) != 0 {
@@ -382,6 +375,22 @@ impl XMemModule {
             .with_arena(|arena| arena.commit_or_protect(base_raw, size, protect, raw_protect))
         {
             Ok(()) => ok_outcome(base_raw),
+            Err(err) => err_outcome(err.to_api_status()),
+        }
+    }
+
+    fn handle_reset(&self, base_raw: u64, size: u64, alloc_type: u32) -> CallOutcome {
+        let result = match alloc_type {
+            MEM_RESET => self
+                .space
+                .with_arena(|arena| arena.reset_range(base_raw, size)),
+            MEM_RESET_UNDO => self
+                .space
+                .with_arena(|arena| arena.reset_undo_range(base_raw, size)),
+            _ => return err_outcome(ApiStatus::InvalidArgument),
+        };
+        match result {
+            Ok(aligned_base) => ok_outcome(aligned_base),
             Err(err) => err_outcome(err.to_api_status()),
         }
     }
