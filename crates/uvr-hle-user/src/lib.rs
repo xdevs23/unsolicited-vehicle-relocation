@@ -26,6 +26,9 @@ mod tests_xgamesave_manifest;
 #[cfg(test)]
 mod tests_xgr_apis;
 #[cfg(test)]
+#[forbid(unsafe_code)]
+mod tests_xgr_feature;
+#[cfg(test)]
 mod tests_xgr_offline;
 #[cfg(test)]
 mod tests_xgr_storage;
@@ -66,6 +69,8 @@ mod xgamesave_repo;
 #[forbid(unsafe_code)]
 mod xgamesave_store;
 mod xgamesave_wire;
+#[forbid(unsafe_code)]
+mod xgr_feature;
 mod xgr_wire;
 mod xnetworking;
 mod xpackage;

@@ -27,6 +27,7 @@ use crate::xdisplay::invoke_display_hdr_com;
 use crate::xgame::XGameState;
 use crate::xgamesave::XGameSaveState;
 use crate::xgamesave_store::XGAMESAVE_CONTINUATION_TOKEN_PREFIX;
+use crate::xgr_feature::invoke_feature_com;
 use crate::xgr_wire::{
     handled_xgr_interface, query_single_interface, read_optional_cstr, resolve_api_interface,
     write_cstr_buffer,
@@ -352,6 +353,9 @@ impl XGameRuntimeModule {
             }
             ComInterfaceId::XSpeechSynthesizerApi => {
                 ComInvokeOutcome::Completed(self.inner.xspeech.invoke_com(handle, slot, args))
+            }
+            ComInterfaceId::XGameRuntimeFeatureApi => {
+                ComInvokeOutcome::Completed(invoke_feature_com(handle, slot, args))
             }
             _ => ComInvokeOutcome::Completed(com_outcome(HRESULT_E_NOTIMPL, None)),
         }

@@ -94,6 +94,7 @@ mod tests {
         assert!(carrier_c.contains("g_com_vtbl_IXPersistentLocalStorageApi[8]"));
         assert!(carrier_c.contains("g_com_vtbl_IXDisplayHdrApi[5]"));
         assert!(carrier_c.contains("g_com_vtbl_IXSpeechSynthesizerApi[22]"));
+        assert!(carrier_c.contains("g_com_vtbl_IXGameRuntimeFeatureApi[4]"));
         assert!(carrier_c.contains("uvr_com_thunk_s43_a0_sret(void *self, void *ret_ptr)"));
         assert!(carrier_c.contains("uvr_com_thunk_s10_a0_sret(void *self, void *ret_ptr)"));
         assert!(carrier_c.contains("return (uint64_t)(uintptr_t)ret_ptr;"));

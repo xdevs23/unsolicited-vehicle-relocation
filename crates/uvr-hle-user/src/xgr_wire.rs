@@ -18,6 +18,7 @@ use crate::xgameruntime::{
     API_XSYSTEM_SANDBOX, IID_IUNKNOWN_BYTES, IID_XSYSTEM_SANDBOX, com_outcome,
 };
 use crate::xgamesave::{API_XGAMESAVE, IID_XGAMESAVE};
+use crate::xgr_feature::API_XGAMERUNTIME_FEATURE;
 use crate::xnetworking::{API_XNETWORKING, IID_XNETWORKING};
 use crate::xpackage::{API_XPACKAGE, IID_XPACKAGE};
 use crate::xspeech::{API_XSPEECH, IID_XSPEECH};
@@ -72,6 +73,9 @@ pub(crate) fn resolve_api_interface(api_id: &[u8; 16], iid: &[u8; 16]) -> Option
     if *api_id == API_XSPEECH && matches_iid(iid, &[IID_XSPEECH, API_XSPEECH]) {
         return Some(ComInterfaceId::XSpeechSynthesizerApi);
     }
+    if *api_id == API_XGAMERUNTIME_FEATURE && matches_iid(iid, &[API_XGAMERUNTIME_FEATURE]) {
+        return Some(ComInterfaceId::XGameRuntimeFeatureApi);
+    }
     None
 }
 
@@ -89,7 +93,8 @@ pub(crate) fn handled_xgr_interface(iface_id: u32) -> Option<ComInterfaceId> {
             | ComInterfaceId::XGameApi
             | ComInterfaceId::XPersistentLocalStorageApi
             | ComInterfaceId::XDisplayHdrApi
-            | ComInterfaceId::XSpeechSynthesizerApi),
+            | ComInterfaceId::XSpeechSynthesizerApi
+            | ComInterfaceId::XGameRuntimeFeatureApi),
         ) => Some(iface),
         _ => None,
     }

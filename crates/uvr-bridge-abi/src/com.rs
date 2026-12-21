@@ -57,6 +57,7 @@ pub enum ComInterfaceId {
     AudioRenderClient = 50,
     PropertyStore = 51,
     XAudio2SubmixVoice = 52,
+    XGameRuntimeFeatureApi = 53,
 }
 
 impl ComInterfaceId {
@@ -115,6 +116,7 @@ impl ComInterfaceId {
             50 => Some(Self::AudioRenderClient),
             51 => Some(Self::PropertyStore),
             52 => Some(Self::XAudio2SubmixVoice),
+            53 => Some(Self::XGameRuntimeFeatureApi),
             _ => None,
         }
     }

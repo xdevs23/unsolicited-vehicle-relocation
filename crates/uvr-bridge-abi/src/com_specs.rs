@@ -14,8 +14,9 @@ use crate::com_gdk::{
     XUSER_GAMERTAG_API_METHODS,
 };
 use crate::com_gdk_ext::{
-    XDISPLAY_HDR_API_METHODS, XGAME_API_METHODS, XNETWORKING_API_METHODS, XPACKAGE_API_METHODS,
-    XPERSISTENT_LOCAL_STORAGE_API_METHODS, XSPEECH_SYNTHESIZER_API_METHODS, XSTORE_API_METHODS,
+    XDISPLAY_HDR_API_METHODS, XGAME_API_METHODS, XGAMERUNTIME_FEATURE_API_METHODS,
+    XNETWORKING_API_METHODS, XPACKAGE_API_METHODS, XPERSISTENT_LOCAL_STORAGE_API_METHODS,
+    XSPEECH_SYNTHESIZER_API_METHODS, XSTORE_API_METHODS,
 };
 use crate::com_methods::{
     ACP_HAL_METHODS, DSTORAGE_FACTORY_METHODS, DSTORAGE_FACTORY_X_METHODS, DSTORAGE_FILE_METHODS,
@@ -395,5 +396,12 @@ pub const COM_INTERFACE_SPECS: &[ComInterfaceSpec] = &[
         lifetime: ComLifetimeModel::DestroySlot(18),
         slot_count: 19,
         methods: &XAUDIO2_SUBMIX_VOICE_METHODS,
+    },
+    ComInterfaceSpec {
+        id: ComInterfaceId::XGameRuntimeFeatureApi,
+        name: "IXGameRuntimeFeatureApi",
+        lifetime: ComLifetimeModel::IUnknown,
+        slot_count: 4,
+        methods: &XGAMERUNTIME_FEATURE_API_METHODS,
     },
 ];

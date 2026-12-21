@@ -130,6 +130,9 @@ pub(crate) const XPERSISTENT_LOCAL_STORAGE_API_METHODS: [ComMethodSpec; 8] =
 pub(crate) const XDISPLAY_HDR_API_METHODS: [ComMethodSpec; 5] =
     join_methods(IUNKNOWN_BASE_METHODS, [m(0), m(2)]);
 
+pub(crate) const XGAMERUNTIME_FEATURE_API_METHODS: [ComMethodSpec; 4] =
+    join_methods(IUNKNOWN_BASE_METHODS, [m(1)]);
+
 pub(crate) const XSPEECH_SYNTHESIZER_API_METHODS: [ComMethodSpec; 22] = join_methods(
     IUNKNOWN_BASE_METHODS,
     [
