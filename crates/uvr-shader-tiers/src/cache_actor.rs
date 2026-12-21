@@ -42,6 +42,9 @@ pub struct CacheStore {
     fast_cache_hits: AtomicU64,
     fast_prewarm_hits: AtomicU64,
     prewarm_completed: AtomicU64,
+    async_graphics_completed: AtomicU64,
+    async_graphics_deferred_draws: AtomicU64,
+    async_graphics_total_latency_us: AtomicU64,
     disk_cache_saved_bytes: LatestReader<u64>,
 }
 
@@ -75,6 +78,9 @@ impl CacheStore {
             fast_cache_hits: AtomicU64::new(0),
             fast_prewarm_hits: AtomicU64::new(0),
             prewarm_completed: AtomicU64::new(0),
+            async_graphics_completed: AtomicU64::new(0),
+            async_graphics_deferred_draws: AtomicU64::new(0),
+            async_graphics_total_latency_us: AtomicU64::new(0),
             disk_cache_saved_bytes,
         })
     }
@@ -140,6 +146,33 @@ impl CacheStore {
         }
     }
 
+    pub fn record_async_graphics_completed(&self, latency_us: u64) {
+        if self
+            .async_graphics_completed
+            .fetch_add(1, Ordering::Release)
+            == u64::MAX
+        {
+            eprintln!("uvr-shader-tiers: async graphics completed counter wrapped");
+        }
+        let prev = self
+            .async_graphics_total_latency_us
+            .fetch_add(latency_us, Ordering::Release);
+        if prev > u64::MAX.saturating_sub(latency_us) {
+            self.async_graphics_total_latency_us
+                .store(u64::MAX, Ordering::Release);
+        }
+    }
+
+    pub fn record_async_graphics_deferred_draw(&self) {
+        if self
+            .async_graphics_deferred_draws
+            .fetch_add(1, Ordering::Release)
+            == u64::MAX
+        {
+            eprintln!("uvr-shader-tiers: async graphics deferred draws counter wrapped");
+        }
+    }
+
     pub fn record_observed_pipeline(
         &self,
         kind: PipelineCacheKind,
@@ -185,6 +218,15 @@ impl CacheStore {
         stats.prewarm_hits = stats
             .prewarm_hits
             .saturating_add(self.fast_prewarm_hits.load(Ordering::Acquire));
+        stats.async_graphics_completed = stats
+            .async_graphics_completed
+            .saturating_add(self.async_graphics_completed.load(Ordering::Acquire));
+        stats.async_graphics_deferred_draws = stats
+            .async_graphics_deferred_draws
+            .saturating_add(self.async_graphics_deferred_draws.load(Ordering::Acquire));
+        stats.async_graphics_total_latency_us = stats
+            .async_graphics_total_latency_us
+            .saturating_add(self.async_graphics_total_latency_us.load(Ordering::Acquire));
         stats.disk_cache_saved_bytes = *self.disk_cache_saved_bytes.load();
         stats
     }

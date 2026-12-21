@@ -103,6 +103,7 @@ fn disk_cache_round_trips_rejects_corrupt_vkcache_before_import_and_cleans_temps
     let config = PipelineResolverConfig {
         enable_tier2: true,
         cache_dir: Some(temp.path.clone()),
+        async_graphics_compile: false,
     };
 
     let (dev_cold, counters_cold) = MockDevice::with_identity(features, id_a);
@@ -172,6 +173,7 @@ fn persist_cache_snapshot_writes_reloadable_vkcache_without_wait_idle() {
     let no_dir_config = PipelineResolverConfig {
         enable_tier2: true,
         cache_dir: None,
+        async_graphics_compile: false,
     };
     let (dev_no_dir, counters_no_dir) = MockDevice::with_identity(features, id);
     let no_dir = create_resolver_with(dev_no_dir, &no_dir_config);
@@ -182,6 +184,7 @@ fn persist_cache_snapshot_writes_reloadable_vkcache_without_wait_idle() {
     let config = PipelineResolverConfig {
         enable_tier2: true,
         cache_dir: Some(temp.path.clone()),
+        async_graphics_compile: false,
     };
     let (dev_cold, counters_cold) = MockDevice::with_identity(features, id);
     let cold = create_resolver_with(dev_cold, &config);
@@ -238,6 +241,7 @@ fn persist_cache_snapshot_skips_disk_rewrite_when_unchanged_on_repeat_and_warm_b
     let config = PipelineResolverConfig {
         enable_tier2: true,
         cache_dir: Some(temp.path.clone()),
+        async_graphics_compile: false,
     };
 
     let (dev_cold, counters_cold) = MockDevice::with_identity(features, id);
@@ -354,6 +358,7 @@ fn concurrent_persist_cache_snapshot_and_shutdown_serialize_without_stale_rollba
     let config = PipelineResolverConfig {
         enable_tier2: true,
         cache_dir: Some(temp.path.clone()),
+        async_graphics_compile: false,
     };
 
     let (dev, counters) = MockDevice::with_identity(features, id);

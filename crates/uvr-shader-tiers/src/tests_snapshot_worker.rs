@@ -47,6 +47,7 @@ fn schedule_cache_snapshot_returns_without_blocking_on_export_and_writes_off_thr
     let config = PipelineResolverConfig {
         enable_tier2: false,
         cache_dir: Some(temp.path.clone()),
+        async_graphics_compile: false,
     };
     let (dev, counters) = MockDevice::with_identity(gpl_features(), id);
     let blob = b"OFF-THREAD-SNAPSHOT-V1".to_vec();
@@ -96,6 +97,7 @@ fn schedule_cache_snapshot_coalesces_bursts_and_persists_latest_blob() {
     let config = PipelineResolverConfig {
         enable_tier2: false,
         cache_dir: Some(temp.path.clone()),
+        async_graphics_compile: false,
     };
     let (dev, counters) = MockDevice::with_identity(gpl_features(), id);
     let initial_blob = b"BURST-V1".to_vec();
@@ -157,6 +159,7 @@ fn schedule_cache_snapshot_is_noop_when_cache_dir_is_none() {
     let config = PipelineResolverConfig {
         enable_tier2: false,
         cache_dir: None,
+        async_graphics_compile: false,
     };
     let (dev, counters) = MockDevice::with_identity(gpl_features(), id);
     let resolver = create_resolver_with(dev, &config);
@@ -179,6 +182,7 @@ fn resolver_drop_waits_for_inflight_export_before_wait_idle() {
     let config_inflight = PipelineResolverConfig {
         enable_tier2: false,
         cache_dir: Some(temp_inflight.path.clone()),
+        async_graphics_compile: false,
     };
     let input = SampleGraphicsInput::new(19);
     let stages = input.stages();
@@ -240,6 +244,7 @@ fn resolver_drop_flushes_queued_snapshot_and_skips_duplicate_after_shutdown_pers
     let config_queued = PipelineResolverConfig {
         enable_tier2: false,
         cache_dir: Some(temp_queued.path.clone()),
+        async_graphics_compile: false,
     };
     let queued_blob = b"FLUSHED-PENDING-ON-DROP".to_vec();
     let (dev_queued, counters_queued) = MockDevice::with_identity(gpl_features(), id);
@@ -283,6 +288,7 @@ fn resolver_drop_flushes_queued_snapshot_and_skips_duplicate_after_shutdown_pers
     let config_clean = PipelineResolverConfig {
         enable_tier2: false,
         cache_dir: Some(temp_clean.path.clone()),
+        async_graphics_compile: false,
     };
     let (dev_clean, counters_clean) = MockDevice::with_identity(gpl_features(), id);
     let resolver_clean = create_resolver_with(dev_clean, &config_clean);

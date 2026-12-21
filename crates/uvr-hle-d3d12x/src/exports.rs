@@ -88,6 +88,7 @@ fn pipeline_resolver_config_from_env() -> PipelineResolverConfig {
     PipelineResolverConfig {
         enable_tier2,
         cache_dir,
+        async_graphics_compile: false,
     }
 }
 

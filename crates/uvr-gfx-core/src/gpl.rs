@@ -277,6 +277,7 @@ pub struct FrameOptimizationReport {
 pub struct PipelineResolverConfig {
     pub enable_tier2: bool,
     pub cache_dir: Option<PathBuf>,
+    pub async_graphics_compile: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -300,6 +301,10 @@ pub struct PipelineCacheStats {
     pub prewarm_queued: u64,
     pub prewarm_completed: u64,
     pub prewarm_hits: u64,
+    pub async_graphics_queued: u64,
+    pub async_graphics_completed: u64,
+    pub async_graphics_deferred_draws: u64,
+    pub async_graphics_total_latency_us: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -343,6 +348,12 @@ pub struct ResolvedPipeline {
     pub driver_cache_hit: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GraphicsResolveOutcome {
+    Ready(ResolvedPipeline),
+    CompilingAsync { job_key: ContentDigest },
+}
+
 pub trait PipelineResolver: Send + Sync {
     fn resolve_graphics(
         &self,
@@ -350,6 +361,18 @@ pub trait PipelineResolver: Send + Sync {
         variant: &DrawVariantKey,
         stages: &[StageBytecodeRef<'_>],
     ) -> Result<ResolvedPipeline, GfxError>;
+
+    fn resolve_graphics_non_blocking(
+        &self,
+        desc: &Arc<PipelineStateDescriptor>,
+        variant: &DrawVariantKey,
+        stages: &[StageBytecodeOwned],
+    ) -> Result<GraphicsResolveOutcome, GfxError> {
+        let stage_refs: Vec<StageBytecodeRef<'_>> =
+            stages.iter().map(StageBytecodeOwned::as_ref).collect();
+        self.resolve_graphics(desc, variant, &stage_refs)
+            .map(GraphicsResolveOutcome::Ready)
+    }
 
     fn resolve_compute(
         &self,

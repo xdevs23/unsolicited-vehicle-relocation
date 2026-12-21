@@ -72,6 +72,7 @@ fn observed_graphics_and_compute_prewarm_on_startup_and_hit_with_zero_sync_compi
     let config = PipelineResolverConfig {
         enable_tier2: false,
         cache_dir: Some(temp.path.clone()),
+        async_graphics_compile: false,
     };
     let gfx = SampleGraphicsInput::new(61);
     let gfx_stages = gfx.stages();
@@ -178,6 +179,7 @@ fn compute_registration_hint_prewarms_off_thread_and_persists_observed_on_first_
     let config = PipelineResolverConfig {
         enable_tier2: false,
         cache_dir: Some(temp.path.clone()),
+        async_graphics_compile: false,
     };
     let (cs_desc, cs_bytes, cs_digest) = sample_compute_input(71);
     let cs_desc_arc = Arc::new(cs_desc);
@@ -231,6 +233,7 @@ fn graphics_registration_hint_warms_all_stages_together_without_polluting_pipeli
     let config = PipelineResolverConfig {
         enable_tier2: false,
         cache_dir: None,
+        async_graphics_compile: false,
     };
     let (dev, counters) = MockDevice::with_identity(gpl_features(), id);
     let (tools, counts) = build_tools();
@@ -271,6 +274,7 @@ fn dead_observed_entry_with_missing_stage_artifact_is_pruned_on_boot() {
     let config = PipelineResolverConfig {
         enable_tier2: false,
         cache_dir: Some(temp.path.clone()),
+        async_graphics_compile: false,
     };
     let (cs_desc, cs_bytes, cs_digest) = sample_compute_input(91);
     let cs_stage = StageBytecodeRef {
@@ -384,6 +388,7 @@ fn graphics_registration_hint_preserves_cross_stage_inline_sampler_remap() {
     let config = PipelineResolverConfig {
         enable_tier2: false,
         cache_dir: None,
+        async_graphics_compile: false,
     };
     let (dev, _) = MockDevice::with_identity(gpl_features(), id);
     let (tools, emitted) = build_inline_sampler_tools();

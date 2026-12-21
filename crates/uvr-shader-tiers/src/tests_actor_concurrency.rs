@@ -53,6 +53,7 @@ fn concurrent_duplicate_key_resolution_destroys_duplicate_handles_without_leaks(
     let config = PipelineResolverConfig {
         enable_tier2: false,
         cache_dir: None,
+        async_graphics_compile: false,
     };
     let resolver = create_resolver_with(device, &config);
 
@@ -351,6 +352,7 @@ fn snapshot_sync_runs_on_caller_thread_at_normal_priority() {
     let config = PipelineResolverConfig {
         enable_tier2: false,
         cache_dir: Some(temp.path.clone()),
+        async_graphics_compile: false,
     };
     let (dev, counters) = MockDevice::with_identity(features, id);
     let resolver = create_resolver_with(dev, &config);

@@ -27,6 +27,7 @@ fn no_tier2_config() -> PipelineResolverConfig {
     PipelineResolverConfig {
         enable_tier2: false,
         cache_dir: None,
+        async_graphics_compile: false,
     }
 }
 

@@ -218,9 +218,11 @@ fn pipeline_tier_display_and_cache_error_formatting_hold() {
     let cfg = PipelineResolverConfig {
         enable_tier2: true,
         cache_dir: None,
+        async_graphics_compile: false,
     };
     assert!(cfg.enable_tier2);
     assert!(cfg.cache_dir.is_none());
+    assert!(!cfg.async_graphics_compile);
     let cache_err = GfxError::PipelineFailed {
         reason: PipelineErrorKind::CacheSerializationFailed,
     };

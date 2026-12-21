@@ -375,6 +375,7 @@ pub fn run_shader_pipeline_probes(
     let resolver_config = PipelineResolverConfig {
         enable_tier2: paths.enable_tier2,
         cache_dir: paths.cache_dir.clone(),
+        async_graphics_compile: false,
     };
     let resolver = build_resolver(device, &resolver_config)?;
     if let (Some(vs_path), Some(fs_path)) = (&paths.vs, &paths.fs) {

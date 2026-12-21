@@ -5,9 +5,10 @@ use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
-use uvr_actor::{ActorHandle, AskError, Intake, SpawnError, spawn_with_weak};
+use uvr_actor::{ActorHandle, AskError, Intake, SpawnError, WeakActorHandle, spawn_with_weak};
 use uvr_gfx_core::GraphicsDevice;
 
+use crate::cache_actor::CacheStore;
 use crate::cache_types::{PipelineCacheKind, send_error_to_ask_error};
 use crate::worker_coord::CompileCoordinatorActor;
 pub(crate) use crate::worker_coord::{CoordMessage, JobOutcome, WorkerBuildMsg};
@@ -18,12 +19,52 @@ pub use crate::worker_types::{
 };
 pub(crate) use crate::worker_types::{PsoWarmPermit, lower_current_thread_priority};
 
+fn build_tier2_compile_job(device: Arc<dyn GraphicsDevice>, job: Tier2Job) -> CompileJob {
+    let key = job.key;
+    let touch_count = job.touch_count;
+    CompileJob {
+        key: CompileKey::Pipeline(PipelineCacheKind::Graphics, key),
+        priority: CompilePriority::Tier2Optimize,
+        secondary_rank: touch_count,
+        tertiary_rank: 0,
+        tier2_key: Some(key),
+        counts_as_prewarm_pipeline: false,
+        pso_warm_permit: None,
+        work: Box::new(move || Some(run_tier2_work(device.as_ref(), &job))),
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct Tier2Submitter {
+    device: Arc<dyn GraphicsDevice>,
+    weak_coord: WeakActorHandle<CoordMessage>,
+}
+
+impl Tier2Submitter {
+    pub(crate) fn enqueue_tier2(&self, job: Tier2Job, cache: &CacheStore) {
+        let key = job.key;
+        let compile_job = build_tier2_compile_job(Arc::clone(&self.device), job);
+        if let Err(err) = self
+            .weak_coord
+            .tell(CoordMessage::Enqueue(Box::new(compile_job)))
+        {
+            eprintln!("uvr-shader-tiers: compile worker unavailable while queueing {key}: {err}");
+            if let Err(cache_err) = cache.mark_tier2_enqueue_failed(key) {
+                eprintln!(
+                    "uvr-shader-tiers: failed marking tier2 enqueue failure for {key}: {cache_err}"
+                );
+            }
+        }
+    }
+}
+
 pub struct CompileWorkerPool {
     device: Arc<dyn GraphicsDevice>,
     coord: ActorHandle<CoordMessage>,
     workers: Vec<ActorHandle<WorkerBuildMsg>>,
     pso_warm_reserved: Arc<AtomicUsize>,
     prewarm_queued: Arc<AtomicU64>,
+    async_graphics_queued: Arc<AtomicU64>,
 }
 
 impl CompileWorkerPool {
@@ -40,9 +81,11 @@ impl CompileWorkerPool {
         let idle_workers: VecDeque<usize> = (0..count).collect();
         let pso_warm_reserved = Arc::new(AtomicUsize::new(0));
         let prewarm_queued = Arc::new(AtomicU64::new(0));
+        let async_graphics_queued = Arc::new(AtomicU64::new(0));
         let coord_device = Arc::clone(&device);
         let coord_workers = workers.clone();
         let coord_prewarm_queued = Arc::clone(&prewarm_queued);
+        let coord_async_graphics_queued = Arc::clone(&async_graphics_queued);
         let coord = match spawn_with_weak(
             "uvr-compile-coord",
             Intake::unbounded(),
@@ -53,6 +96,7 @@ impl CompileWorkerPool {
                     idle_workers,
                     weak_self,
                     coord_prewarm_queued,
+                    coord_async_graphics_queued,
                 )
             },
         ) {
@@ -74,12 +118,26 @@ impl CompileWorkerPool {
             workers,
             pso_warm_reserved,
             prewarm_queued,
+            async_graphics_queued,
         })
     }
 
     #[must_use]
     pub fn prewarm_queued_count(&self) -> u64 {
         self.prewarm_queued.load(Ordering::Acquire)
+    }
+
+    #[must_use]
+    pub fn async_graphics_queued_count(&self) -> u64 {
+        self.async_graphics_queued.load(Ordering::Acquire)
+    }
+
+    #[must_use]
+    pub(crate) fn tier2_submitter(&self) -> Tier2Submitter {
+        Tier2Submitter {
+            device: Arc::clone(&self.device),
+            weak_coord: self.coord.downgrade(),
+        }
     }
 
     pub fn try_enqueue_pso_warm(
@@ -118,19 +176,7 @@ impl CompileWorkerPool {
     }
 
     pub fn enqueue_tier2(&self, job: Tier2Job) -> Result<(), AskError> {
-        let key = job.key;
-        let touch_count = job.touch_count;
-        let device = Arc::clone(&self.device);
-        self.enqueue(CompileJob {
-            key: CompileKey::Pipeline(PipelineCacheKind::Graphics, key),
-            priority: CompilePriority::Tier2Optimize,
-            secondary_rank: touch_count,
-            tertiary_rank: 0,
-            tier2_key: Some(key),
-            counts_as_prewarm_pipeline: false,
-            pso_warm_permit: None,
-            work: Box::new(move || Some(run_tier2_work(device.as_ref(), &job))),
-        })
+        self.enqueue(build_tier2_compile_job(Arc::clone(&self.device), job))
     }
 
     pub fn set_regime_and_drain(&self, regime: HeadroomRegime) -> Result<WorkerDrain, AskError> {

@@ -1,10 +1,13 @@
 // SPDX-License-Identifier: MIT
 
 use std::collections::HashSet;
+use std::sync::Arc;
+use std::time::Instant;
 
 use uvr_gfx_core::{
-    ContentDigest, FrameOptimizationReport, GfxError, PipelineResolver, ResolvedPipeline,
-    SubmissionTicket,
+    ContentDigest, DrawVariantKey, FrameOptimizationReport, GfxError, GraphicsResolveOutcome,
+    PipelineResolver, PipelineStateDescriptor, ResolvedPipeline, StageBytecodeOwned,
+    StageBytecodeRef, SubmissionTicket,
 };
 
 use crate::cache::{CacheInsertOutcome, PipelineCacheKind, ReadyPipelineInsert};
@@ -12,8 +15,13 @@ use crate::cache_types::{
     ObservedPipelineInput, destroy_pipeline_handles, destroy_pipelines, map_actor_ask_error,
 };
 use crate::gpl_build::BuiltPipeline;
+use crate::gpl_link::can_fast_link_cached_gpl;
+use crate::keys::graphics_pipeline_key;
+use crate::prewarm::PrewarmContext;
 use crate::resolver::{Tier1PipelineResolver, map_snapshot_error};
-use crate::worker::{CompileKey, HeadroomRegime, Tier2Job};
+use crate::worker::{
+    CompileJob, CompileKey, CompilePriority, HeadroomRegime, Tier2Job, Tier2Submitter,
+};
 
 impl Tier1PipelineResolver {
     pub(crate) fn enqueue_optional_job(&self, job: Option<Box<Tier2Job>>) {
@@ -206,6 +214,188 @@ impl Tier1PipelineResolver {
                     );
                 }
                 Err(err)
+            }
+        }
+    }
+
+    fn build_graphics_observed(
+        &self,
+        desc: &PipelineStateDescriptor,
+        variant: &DrawVariantKey,
+        stages: &[StageBytecodeOwned],
+    ) -> Option<ObservedPipelineInput> {
+        self.cache_dir.is_some().then(|| ObservedPipelineInput {
+            desc: desc.clone(),
+            variant: Some(variant.clone()),
+            stage_digests: stages.iter().map(|s| (s.stage, s.digest)).collect(),
+        })
+    }
+
+    pub(crate) fn resolve_graphics_non_blocking_impl(
+        &self,
+        desc: &Arc<PipelineStateDescriptor>,
+        variant: &DrawVariantKey,
+        stages: &[StageBytecodeOwned],
+    ) -> Result<GraphicsResolveOutcome, GfxError> {
+        let pipe_key = graphics_pipeline_key(desc, variant)?;
+        if let Some(lookup) = self
+            .cache
+            .lookup_published_pipeline(PipelineCacheKind::Graphics, pipe_key)
+        {
+            if lookup.needs_observation
+                && let Some(obs) = self.build_graphics_observed(desc, variant, stages)
+            {
+                self.record_observation_and_schedule(PipelineCacheKind::Graphics, pipe_key, obs);
+            }
+            return lookup.result.map(GraphicsResolveOutcome::Ready);
+        }
+        if let Some(outcome) = self
+            .cache
+            .lookup_pipeline(PipelineCacheKind::Graphics, pipe_key)
+            .map_err(|err| map_actor_ask_error("cache", err))?
+        {
+            if outcome.needs_observation
+                && let Some(obs) = self.build_graphics_observed(desc, variant, stages)
+            {
+                self.record_observation_and_schedule(PipelineCacheKind::Graphics, pipe_key, obs);
+            }
+            self.enqueue_optional_job(outcome.tier2_job);
+            return outcome.result.map(GraphicsResolveOutcome::Ready);
+        }
+        if !self.async_graphics_compile
+            || (self.gpl_active
+                && can_fast_link_cached_gpl(
+                    self.device.as_ref(),
+                    &self.cache,
+                    desc,
+                    variant,
+                    stages,
+                )?)
+        {
+            let stage_refs: Vec<StageBytecodeRef<'_>> =
+                stages.iter().map(StageBytecodeOwned::as_ref).collect();
+            return self
+                .resolve_graphics(desc, variant, &stage_refs)
+                .map(GraphicsResolveOutcome::Ready);
+        }
+
+        let ctx = self.prewarm_context();
+        let tier2_submitter = self.worker.tier2_submitter();
+        let owned_desc = Arc::clone(desc);
+        let owned_variant = variant.clone();
+        let owned_stages = stages.to_vec();
+        let started = Instant::now();
+        self.worker
+            .enqueue(CompileJob {
+                key: CompileKey::Pipeline(PipelineCacheKind::Graphics, pipe_key),
+                priority: CompilePriority::UrgentAsyncDraw,
+                secondary_rank: 0,
+                tertiary_rank: 0,
+                tier2_key: None,
+                counts_as_prewarm_pipeline: false,
+                pso_warm_permit: None,
+                work: Box::new(move || {
+                    execute_async_graphics_compile(
+                        &ctx,
+                        &tier2_submitter,
+                        pipe_key,
+                        &owned_desc,
+                        &owned_variant,
+                        &owned_stages,
+                        started,
+                    );
+                    None
+                }),
+            })
+            .map_err(|err| map_actor_ask_error("compile worker pool", err))?;
+        self.cache.record_async_graphics_deferred_draw();
+        Ok(GraphicsResolveOutcome::CompilingAsync { job_key: pipe_key })
+    }
+}
+
+fn execute_async_graphics_compile(
+    ctx: &PrewarmContext,
+    tier2_submitter: &Tier2Submitter,
+    pipe_key: ContentDigest,
+    desc: &PipelineStateDescriptor,
+    variant: &DrawVariantKey,
+    stages: &[StageBytecodeOwned],
+    started: Instant,
+) {
+    if ctx.has_existing_pipeline(PipelineCacheKind::Graphics, pipe_key) {
+        return;
+    }
+    let stage_refs: Vec<StageBytecodeRef<'_>> =
+        stages.iter().map(StageBytecodeOwned::as_ref).collect();
+    match ctx
+        .builder(true)
+        .build_graphics_pipeline(desc, variant, &stage_refs)
+    {
+        Ok(pipeline) => {
+            let built_handle = pipeline.handle;
+            let observed = ctx.cache_dir.is_some().then(|| ObservedPipelineInput {
+                desc: desc.clone(),
+                variant: Some(variant.clone()),
+                stage_digests: stages.iter().map(|s| (s.stage, s.digest)).collect(),
+            });
+            let inserted = match ctx.cache.insert_pipeline_ready(
+                PipelineCacheKind::Graphics,
+                pipe_key,
+                ReadyPipelineInsert {
+                    handle: built_handle,
+                    tier: pipeline.tier,
+                    driver_cache_hit: pipeline.driver_cache_hit,
+                    tier2_template: pipeline.tier2_template,
+                    metadata: pipeline.metadata,
+                    observed,
+                    is_prewarm: false,
+                    already_observed: false,
+                },
+            ) {
+                Ok(outcome) => outcome,
+                Err(err) => {
+                    if let Err(destroy_err) = ctx.device.destroy_pipeline(built_handle) {
+                        eprintln!(
+                            "uvr-shader-tiers: failed destroying async pipeline {built_handle} after cache error: {destroy_err}"
+                        );
+                    }
+                    eprintln!(
+                        "uvr-shader-tiers: async graphics cache insert failed for {pipe_key}: {err}"
+                    );
+                    return;
+                }
+            };
+            let elapsed_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+            match inserted {
+                CacheInsertOutcome::Inserted { tier2_job, .. } => {
+                    ctx.cache.record_async_graphics_completed(elapsed_us);
+                    if let Some(job) = tier2_job {
+                        tier2_submitter.enqueue_tier2(*job, &ctx.cache);
+                    }
+                    if ctx.cache_dir.is_some() {
+                        ctx.schedule_snapshot_if_needed("after async graphics compile");
+                    }
+                }
+                CacheInsertOutcome::Existing { tier2_job, .. } => {
+                    if let Err(err) = ctx.device.destroy_pipeline(built_handle) {
+                        eprintln!(
+                            "uvr-shader-tiers: failed destroying duplicate async pipeline {built_handle}: {err}"
+                        );
+                    }
+                    if let Some(job) = tier2_job {
+                        tier2_submitter.enqueue_tier2(*job, &ctx.cache);
+                    }
+                }
+            }
+        }
+        Err(err) => {
+            if let Err(cache_err) =
+                ctx.cache
+                    .record_pipeline_failure(PipelineCacheKind::Graphics, pipe_key, err)
+            {
+                eprintln!(
+                    "uvr-shader-tiers: failed recording async pipeline failure for {pipe_key}: {cache_err}"
+                );
             }
         }
     }

@@ -48,6 +48,7 @@ fn tier2_disabled_performs_zero_promotions_and_preserves_tier1() {
     let config = PipelineResolverConfig {
         enable_tier2: false,
         cache_dir: None,
+        async_graphics_compile: false,
     };
     let resolver = create_resolver_with(device, &config);
     let input = SampleGraphicsInput::new(1);

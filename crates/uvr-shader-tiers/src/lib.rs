@@ -33,6 +33,8 @@ mod tests;
 #[cfg(test)]
 mod tests_actor_concurrency;
 #[cfg(test)]
+mod tests_async_graphics;
+#[cfg(test)]
 mod tests_buffer_stride;
 #[cfg(test)]
 mod tests_cache_actor;

@@ -62,12 +62,12 @@ pub use global_va_table::{
 pub use gpl::{
     CompiledShaderStage, CreatedPipeline, CreatedPipelineLibrary, DescriptorBindingKind,
     DescriptorBindingShape, DescriptorBindingSpec, FrameOptimizationReport, FramePaceSample,
-    ImageComponentType, ImageViewKind, InlineSamplerBinding, PipelineCacheStats, PipelineHandle,
-    PipelineLayoutDesc, PipelineLayoutHandle, PipelineLibraryHandle, PipelineLibraryPart,
-    PipelineLinkMode, PipelineResolver, PipelineResolverConfig, PipelineResolverFactory,
-    PipelineResolverFactoryConsumer, PipelineResolverFactoryConsumerSlot, PipelineTier,
-    ResolvedPipeline, SamplerHeapSetHandle, SamplerHeapUpdate, StageBytecodeOwned,
-    StageBytecodeRef,
+    GraphicsResolveOutcome, ImageComponentType, ImageViewKind, InlineSamplerBinding,
+    PipelineCacheStats, PipelineHandle, PipelineLayoutDesc, PipelineLayoutHandle,
+    PipelineLibraryHandle, PipelineLibraryPart, PipelineLinkMode, PipelineResolver,
+    PipelineResolverConfig, PipelineResolverFactory, PipelineResolverFactoryConsumer,
+    PipelineResolverFactoryConsumerSlot, PipelineTier, ResolvedPipeline, SamplerHeapSetHandle,
+    SamplerHeapUpdate, StageBytecodeOwned, StageBytecodeRef,
 };
 pub use hud::{
     HudActivityState, HudMissingApiEntry, HudOverlayConsumer, HudOverlayConsumerSlot,

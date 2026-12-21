@@ -6,9 +6,9 @@ use std::sync::Arc;
 use uvr_actor::Latest;
 use uvr_gfx_core::{
     ContentDigest, DrawVariantKey, FrameOptimizationReport, FramePaceSample, GfxError,
-    GpuFeatureFlags, GraphicsDevice, InlineSamplerBinding, PipelineCacheStats, PipelineHandle,
-    PipelineResolver, PipelineResolverConfig, PipelineStateDescriptor, ResolvedPipeline,
-    StageBytecodeOwned, StageBytecodeRef,
+    GpuFeatureFlags, GraphicsDevice, GraphicsResolveOutcome, InlineSamplerBinding,
+    PipelineCacheStats, PipelineHandle, PipelineResolver, PipelineResolverConfig,
+    PipelineStateDescriptor, ResolvedPipeline, StageBytecodeOwned, StageBytecodeRef,
 };
 use uvr_shader_core::{LoweringTarget, ShaderStageTools};
 
@@ -43,9 +43,10 @@ pub struct Tier1PipelineResolver {
     tools: Arc<ShaderStageTools>,
     target: LoweringTarget,
     target_fingerprint: ContentDigest,
-    cache_dir: Option<PathBuf>,
-    gpl_active: bool,
+    pub(crate) cache_dir: Option<PathBuf>,
+    pub(crate) gpl_active: bool,
     enable_tier2: bool,
+    pub(crate) async_graphics_compile: bool,
     headroom: HeadroomMonitor,
     pub(crate) worker: CompileWorkerPool,
     pub(crate) snapshot_worker: Option<Arc<CacheSnapshotWorker>>,
@@ -117,6 +118,7 @@ impl Tier1PipelineResolver {
             cache_dir: config.cache_dir.clone(),
             gpl_active,
             enable_tier2: config.enable_tier2,
+            async_graphics_compile: config.async_graphics_compile,
             headroom: HeadroomMonitor::new(),
             worker,
             snapshot_worker,
@@ -130,7 +132,7 @@ impl Tier1PipelineResolver {
         Ok(resolver)
     }
 
-    fn prewarm_context(&self) -> PrewarmContext {
+    pub(crate) fn prewarm_context(&self) -> PrewarmContext {
         PrewarmContext {
             device: Arc::clone(&self.device),
             tools: Arc::clone(&self.tools),
@@ -190,6 +192,15 @@ impl PipelineResolver for Tier1PipelineResolver {
                     .build_graphics_pipeline(desc, variant, stages)
             },
         )
+    }
+
+    fn resolve_graphics_non_blocking(
+        &self,
+        desc: &Arc<PipelineStateDescriptor>,
+        variant: &DrawVariantKey,
+        stages: &[StageBytecodeOwned],
+    ) -> Result<GraphicsResolveOutcome, GfxError> {
+        self.resolve_graphics_non_blocking_impl(desc, variant, stages)
     }
 
     fn resolve_compute(
@@ -266,6 +277,9 @@ impl PipelineResolver for Tier1PipelineResolver {
         stats.prewarm_queued = stats
             .prewarm_queued
             .saturating_add(self.worker.prewarm_queued_count());
+        stats.async_graphics_queued = stats
+            .async_graphics_queued
+            .saturating_add(self.worker.async_graphics_queued_count());
         Ok(stats)
     }
 

@@ -109,6 +109,7 @@ pub fn tier2_test_config() -> PipelineResolverConfig {
     PipelineResolverConfig {
         enable_tier2: true,
         cache_dir: None,
+        async_graphics_compile: false,
     }
 }
 

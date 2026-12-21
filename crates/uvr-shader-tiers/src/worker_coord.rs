@@ -66,6 +66,7 @@ pub(crate) struct CompileCoordinatorActor {
     priority_queues: [BTreeSet<PriorityOrderKey>; CompilePriority::COUNT],
     in_flight: BTreeMap<CompileKey, InFlightEntry>,
     prewarm_queued: Arc<AtomicU64>,
+    async_graphics_queued: Arc<AtomicU64>,
     ready_swaps: Vec<CompletedTier2>,
     failed_keys: Vec<ContentDigest>,
     regime: HeadroomRegime,
@@ -82,6 +83,7 @@ impl CompileCoordinatorActor {
         idle_workers: VecDeque<usize>,
         weak_self: WeakActorHandle<CoordMessage>,
         prewarm_queued: Arc<AtomicU64>,
+        async_graphics_queued: Arc<AtomicU64>,
     ) -> Self {
         Self {
             device,
@@ -92,6 +94,7 @@ impl CompileCoordinatorActor {
             priority_queues: std::array::from_fn(|_| BTreeSet::new()),
             in_flight: BTreeMap::new(),
             prewarm_queued,
+            async_graphics_queued,
             ready_swaps: Vec::new(),
             failed_keys: Vec::new(),
             regime: HeadroomRegime::Boot,
@@ -144,6 +147,19 @@ impl CompileCoordinatorActor {
         }
     }
 
+    fn record_job_queued(&self, job: &CompileJob) {
+        if job.counts_as_prewarm_pipeline
+            && self.prewarm_queued.fetch_add(1, Ordering::Release) == u64::MAX
+        {
+            eprintln!("uvr-shader-tiers: prewarm queued counter wrapped");
+        }
+        if job.priority == CompilePriority::UrgentAsyncDraw
+            && self.async_graphics_queued.fetch_add(1, Ordering::Release) == u64::MAX
+        {
+            eprintln!("uvr-shader-tiers: async graphics queued counter wrapped");
+        }
+    }
+
     fn enqueue_job(&mut self, job: CompileJob) {
         if self.shutting_down {
             if let Some(t2_key) = job.tier2_key {
@@ -160,6 +176,14 @@ impl CompileCoordinatorActor {
             };
             if job.tier2_key.is_some() && prev.tier2_key.is_none() {
                 self.insert_pending(job);
+            } else if job.priority == CompilePriority::UrgentAsyncDraw
+                && prev.priority != CompilePriority::UrgentAsyncDraw
+            {
+                let mut promoted = job;
+                promoted.secondary_rank = prev.secondary_rank.max(promoted.secondary_rank);
+                promoted.tertiary_rank = prev.tertiary_rank.max(promoted.tertiary_rank);
+                self.record_job_queued(&promoted);
+                self.insert_pending(promoted);
             } else {
                 if job.priority > prev.priority {
                     prev.priority = job.priority;
@@ -175,11 +199,7 @@ impl CompileCoordinatorActor {
         {
             return;
         }
-        if job.counts_as_prewarm_pipeline
-            && self.prewarm_queued.fetch_add(1, Ordering::Release) == u64::MAX
-        {
-            eprintln!("uvr-shader-tiers: prewarm queued counter wrapped");
-        }
+        self.record_job_queued(&job);
         self.insert_pending(job);
     }
 

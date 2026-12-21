@@ -34,7 +34,7 @@ pub(crate) struct PrewarmContext {
 }
 
 impl PrewarmContext {
-    fn builder(&self, persist_stage_artifacts: bool) -> PipelineBuilder<'_> {
+    pub(crate) fn builder(&self, persist_stage_artifacts: bool) -> PipelineBuilder<'_> {
         PipelineBuilder {
             device: self.device.as_ref(),
             tools: self.tools.as_ref(),
@@ -48,7 +48,7 @@ impl PrewarmContext {
         }
     }
 
-    fn schedule_snapshot_if_needed(&self, reason: &str) {
+    pub(crate) fn schedule_snapshot_if_needed(&self, reason: &str) {
         if let Some(snapshot_worker) = &self.snapshot_worker
             && let Err(err) = snapshot_worker.schedule()
         {
@@ -56,7 +56,11 @@ impl PrewarmContext {
         }
     }
 
-    fn has_existing_pipeline(&self, kind: PipelineCacheKind, pipe_key: ContentDigest) -> bool {
+    pub(crate) fn has_existing_pipeline(
+        &self,
+        kind: PipelineCacheKind,
+        pipe_key: ContentDigest,
+    ) -> bool {
         match self.cache.has_pipeline(kind, pipe_key) {
             Ok(exists) => exists,
             Err(err) => {

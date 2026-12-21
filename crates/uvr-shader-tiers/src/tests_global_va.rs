@@ -154,6 +154,7 @@ fn global_va_table_maps_to_set5_storage_buffer_and_sets_pipeline_flag() {
         &PipelineResolverConfig {
             enable_tier2: false,
             cache_dir: None,
+            async_graphics_compile: false,
         },
     ) else {
         panic!("resolver must build");

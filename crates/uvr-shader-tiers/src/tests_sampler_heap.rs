@@ -118,6 +118,7 @@ fn sampler_heap_excluded_from_sampler_slot_count_and_root_push_constants_propaga
         &PipelineResolverConfig {
             enable_tier2: false,
             cache_dir: None,
+            async_graphics_compile: false,
         },
     ) else {
         panic!("resolver must build");

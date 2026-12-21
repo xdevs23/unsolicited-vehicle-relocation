@@ -47,15 +47,17 @@ impl CompileKey {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CompilePriority {
+    UrgentAsyncDraw,
     ObservedPrewarm,
     PsoRegistrationWarm,
     Tier2Optimize,
 }
 
 impl CompilePriority {
-    pub const COUNT: usize = 3;
+    pub const COUNT: usize = 4;
 
     pub const DISPATCH_ORDER: [Self; Self::COUNT] = [
+        Self::UrgentAsyncDraw,
         Self::ObservedPrewarm,
         Self::PsoRegistrationWarm,
         Self::Tier2Optimize,
@@ -64,7 +66,8 @@ impl CompilePriority {
     const fn same(self, other: Self) -> bool {
         matches!(
             (self, other),
-            (Self::ObservedPrewarm, Self::ObservedPrewarm)
+            (Self::UrgentAsyncDraw, Self::UrgentAsyncDraw)
+                | (Self::ObservedPrewarm, Self::ObservedPrewarm)
                 | (Self::PsoRegistrationWarm, Self::PsoRegistrationWarm)
                 | (Self::Tier2Optimize, Self::Tier2Optimize)
         )
@@ -84,7 +87,10 @@ impl CompilePriority {
 
     #[must_use]
     pub const fn allowed_during_boot(self) -> bool {
-        matches!(self, Self::ObservedPrewarm | Self::PsoRegistrationWarm)
+        matches!(
+            self,
+            Self::UrgentAsyncDraw | Self::ObservedPrewarm | Self::PsoRegistrationWarm
+        )
     }
 
     #[must_use]
@@ -96,6 +102,18 @@ impl CompilePriority {
     ) -> usize {
         if flushing {
             return worker_count;
+        }
+        if self.same(Self::UrgentAsyncDraw) {
+            return match regime {
+                HeadroomRegime::Boot | HeadroomRegime::Open { .. } => worker_count,
+                HeadroomRegime::Tight => {
+                    if worker_count > 0 {
+                        1
+                    } else {
+                        0
+                    }
+                }
+            };
         }
         match regime {
             HeadroomRegime::Boot => {
