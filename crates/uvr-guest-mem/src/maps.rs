@@ -83,6 +83,18 @@ impl ReadableVmaMap {
         };
         start >= vma_start && end <= vma_end
     }
+
+    #[must_use]
+    pub fn overlaps_range(&self, start: u64, len: u64) -> bool {
+        if len == 0 {
+            return false;
+        }
+        let Some(end) = start.checked_add(len) else {
+            return false;
+        };
+        let idx = self.ranges.partition_point(|&(s, _)| s < end);
+        idx > 0 && self.ranges[idx - 1].1 > start
+    }
 }
 
 #[cfg(test)]
@@ -105,6 +117,25 @@ mod tests {
         assert!(map.contains_range(0x7f00_0000, 0x8000));
         assert!(!map.contains_range(0x7f00_0000, 0xa000));
         assert!(map.contains_range(0x7f00_9000, 0x1000));
+    }
+
+    #[test]
+    fn overlaps_range_detects_partial_full_and_disjoint_intervals() {
+        let empty = ReadableVmaMap::from_intervals(Vec::new());
+        assert!(!empty.overlaps_range(0x1000, 0x1000));
+
+        let map = ReadableVmaMap::from_intervals(vec![(0x1000, 0x3000), (0x5000, 0x8000)]);
+        assert!(!map.overlaps_range(0x1000, 0));
+        assert!(!map.overlaps_range(u64::MAX, 1));
+        assert!(!map.overlaps_range(0x0, 0x1000));
+        assert!(map.overlaps_range(0x0800, 0x1000));
+        assert!(map.overlaps_range(0x1000, 0x2000));
+        assert!(map.overlaps_range(0x1500, 0x0500));
+        assert!(map.overlaps_range(0x2800, 0x1000));
+        assert!(!map.overlaps_range(0x3000, 0x2000));
+        assert!(map.overlaps_range(0x3000, 0x2001));
+        assert!(map.overlaps_range(0x0, 0x1_0000));
+        assert!(!map.overlaps_range(0x8000, 0x1000));
     }
 
     #[test]
