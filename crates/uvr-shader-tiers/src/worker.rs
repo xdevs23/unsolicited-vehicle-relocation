@@ -13,6 +13,7 @@ use crate::prewarm::PrewarmContext;
 use crate::registration_backlog::RegistrationEntry;
 use crate::tier2_build::Tier2BuildEnv;
 use crate::worker_coord::CompileCoordinatorActor;
+pub(crate) use crate::worker_exec::lower_current_thread_priority;
 use crate::worker_exec::{run_tier2_work, spawn_worker_actors};
 pub use crate::worker_types::{
     CompileJob, CompileKey, CompilePriority, CompletedTier2, HeadroomRegime, Tier2Job, WorkerDrain,
@@ -20,7 +21,6 @@ pub use crate::worker_types::{
 };
 pub(crate) use crate::worker_types::{
     CoordCounters, CoordMessage, JobOutcome, WorkerBuildMsg, WorkerIdlePool,
-    lower_current_thread_priority,
 };
 
 fn build_tier2_compile_job(env: Tier2BuildEnv, job: Tier2Job) -> CompileJob {
@@ -161,6 +161,11 @@ impl CompileWorkerPool {
         self.counters
             .async_graphics_cancelled
             .load(Ordering::Acquire)
+    }
+
+    #[must_use]
+    pub fn active_background_count(&self) -> usize {
+        self.counters.active_background.load(Ordering::Relaxed)
     }
 
     #[must_use]

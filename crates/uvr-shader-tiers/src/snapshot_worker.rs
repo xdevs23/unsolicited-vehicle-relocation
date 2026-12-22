@@ -1,202 +1,23 @@
 // SPDX-License-Identifier: MIT
 
-use std::collections::{BTreeMap, VecDeque};
-use std::error::Error;
-use std::fmt;
-use std::fs;
-use std::io::ErrorKind;
-use std::path::PathBuf;
-use std::sync::Arc;
+use std::collections::VecDeque;
 
 use uvr_actor::{
-    Actor, ActorHandle, AskError, Coalesce, ConsistentReader, DeliveryMode, Flow, Intake, Latest,
-    ReplySender, SpawnError, WeakActorHandle, spawn_coalescing_with_weak, spawn_with_weak,
+    Actor, ActorHandle, AskError, Coalesce, DeliveryMode, Flow, Intake, ReplySender, SpawnError,
+    WeakActorHandle, spawn_coalescing_with_weak, spawn_with_weak,
 };
-use uvr_gfx_core::{ContentDigest, GfxError, GraphicsDevice};
 
-use crate::cache_actor::{CacheStore, map_actor_ask_error};
 use crate::cache_types::send_error_to_ask_error;
-use crate::disk_cache::{
-    WinnerRecord, cache_paths_for, cache_serialization_err, digest_non_empty, digest_winners,
-    persist_disk_cache,
-};
-use crate::observed_cache::{
-    digest_observed_manifest, digest_observed_manifest_with_hits, persist_observed_manifest,
-};
-use crate::stage_cache::{
-    collect_protected_stage_hashes, enforce_storage_budget, merge_with_existing_stage_artifact,
-    persist_stage_artifact, sync_stage_cache_dir,
+pub use crate::snapshot_io::{
+    CacheSnapshotContext, PersistedCacheState, SnapshotScope, SnapshotWorkerError,
 };
 use crate::worker::lower_current_thread_priority;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum SnapshotWorkerError {
-    Actor(AskError),
-    Persist(GfxError),
-}
-
-impl fmt::Display for SnapshotWorkerError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Actor(err) => write!(f, "snapshot worker actor error: {err}"),
-            Self::Persist(err) => write!(f, "snapshot persistence failed: {err}"),
-        }
-    }
-}
-
-impl Error for SnapshotWorkerError {
-    fn source(&self) -> Option<&(dyn Error + 'static)> {
-        match self {
-            Self::Actor(err) => Some(err),
-            Self::Persist(err) => Some(err),
-        }
-    }
-}
-
-pub struct PersistedCacheState {
-    vkcache: Option<[u8; 32]>,
-    winners: Option<[u8; 32]>,
-    observed_structural: Option<[u8; 32]>,
-    observed_full: Option<[u8; 32]>,
-}
-
-impl PersistedCacheState {
-    #[must_use]
-    pub const fn new(
-        vkcache: Option<[u8; 32]>,
-        winners: Option<[u8; 32]>,
-        observed_structural: Option<[u8; 32]>,
-        observed_full: Option<[u8; 32]>,
-    ) -> Self {
-        Self {
-            vkcache,
-            winners,
-            observed_structural,
-            observed_full,
-        }
-    }
-}
-
-pub struct CacheSnapshotContext {
-    pub device: Arc<dyn GraphicsDevice>,
-    pub cache_dir: PathBuf,
-    pub target_fingerprint: ContentDigest,
-    pub persist_state: PersistedCacheState,
-    pub winners: ConsistentReader<BTreeMap<ContentDigest, WinnerRecord>>,
-    pub cache: Arc<CacheStore>,
-    pub saved_bytes: Latest<u64>,
-}
-
-impl CacheSnapshotContext {
-    pub fn write_snapshot(&mut self, flush_hit_counts: bool) -> Result<u64, GfxError> {
-        let winners = self.winners.read();
-        let observed = self
-            .cache
-            .snapshot_observed_pipelines()
-            .map_err(|err| map_actor_ask_error("cache", err))?;
-        let pending_stages = self
-            .cache
-            .take_pending_stage_artifacts()
-            .map_err(|err| map_actor_ask_error("cache", err))?;
-        let vkcache_bytes = match self.device.export_pipeline_cache() {
-            Ok(bytes) => bytes,
-            Err(err) => {
-                self.cache.restore_pending_stage_artifacts(pending_stages);
-                return Err(err);
-            }
-        };
-        let vkcache_digest = digest_non_empty(&vkcache_bytes);
-        let winners_digest = digest_winners(&winners);
-        let observed_structural = digest_observed_manifest(&observed);
-        let observed_full = digest_observed_manifest_with_hits(&observed);
-        let vk_changed = vkcache_digest != self.persist_state.vkcache;
-        let winners_changed = winners_digest != self.persist_state.winners;
-        let observed_changed = if flush_hit_counts {
-            observed_full != self.persist_state.observed_full
-        } else {
-            observed_structural != self.persist_state.observed_structural
-        };
-        if !vk_changed && !winners_changed && !observed_changed && pending_stages.is_empty() {
-            return Ok(0);
-        }
-        let identity = self.device.capabilities().pipeline_cache_id;
-        let result = (|| -> Result<u64, GfxError> {
-            let mut saved_bytes = 0u64;
-            if !pending_stages.is_empty() {
-                for artifact in pending_stages.values() {
-                    let merged =
-                        merge_with_existing_stage_artifact(&self.cache_dir, &identity, artifact);
-                    let art_bytes =
-                        persist_stage_artifact(&self.cache_dir, &identity, &merged, false)?;
-                    saved_bytes = saved_bytes.saturating_add(art_bytes);
-                }
-                sync_stage_cache_dir(&self.cache_dir, &identity)?;
-                let protected = collect_protected_stage_hashes(&observed, self.target_fingerprint);
-                if let Err(err) = enforce_storage_budget(&self.cache_dir, &identity, &protected) {
-                    eprintln!(
-                        "uvr-shader-tiers: failed enforcing stage cache storage budget: {err}"
-                    );
-                }
-            }
-            if observed_changed {
-                if observed.is_empty() {
-                    let paths = cache_paths_for(&self.cache_dir, &identity);
-                    if let Err(err) = fs::remove_file(&paths.observed)
-                        && err.kind() != ErrorKind::NotFound
-                    {
-                        eprintln!(
-                            "uvr-shader-tiers: failed removing emptied observed manifest {}: {err}",
-                            paths.observed.display()
-                        );
-                        return Err(cache_serialization_err());
-                    }
-                } else {
-                    let obs_bytes =
-                        persist_observed_manifest(&self.cache_dir, &identity, &observed)?;
-                    saved_bytes = saved_bytes.saturating_add(obs_bytes);
-                }
-            }
-            if vk_changed || winners_changed {
-                let vk_bytes = persist_disk_cache(
-                    &self.cache_dir,
-                    &identity,
-                    self.target_fingerprint,
-                    &vkcache_bytes,
-                    &winners,
-                )?;
-                saved_bytes = saved_bytes.saturating_add(vk_bytes);
-            }
-            Ok(saved_bytes)
-        })();
-        let saved_bytes = match result {
-            Ok(bytes) => bytes,
-            Err(err) => {
-                self.cache.restore_pending_stage_artifacts(pending_stages);
-                return Err(err);
-            }
-        };
-        if vkcache_digest.is_some() {
-            self.persist_state.vkcache = vkcache_digest;
-        }
-        if winners_digest.is_some() {
-            self.persist_state.winners = winners_digest;
-        }
-        if observed_changed {
-            self.persist_state.observed_structural = observed_structural;
-            self.persist_state.observed_full = observed_full;
-        }
-        if self.saved_bytes.publish(saved_bytes) == 0 {
-            eprintln!("uvr-shader-tiers: snapshot saved-bytes version wrapped to zero");
-        }
-        Ok(saved_bytes)
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-struct ScheduledSnapshotKey;
+struct ScheduledSnapshotKey(SnapshotScope);
 
 enum CoordMessage {
-    Scheduled,
+    Scheduled(SnapshotScope),
     CheckoutForSync(ReplySender<Result<Box<CacheSnapshotContext>, AskError>>),
     ReturnContext(Box<CacheSnapshotContext>),
     LeaseLost,
@@ -208,7 +29,7 @@ impl Coalesce for CoordMessage {
 
     fn delivery_mode(&self) -> DeliveryMode<Self::Key> {
         match self {
-            Self::Scheduled => DeliveryMode::Overwrites(ScheduledSnapshotKey),
+            Self::Scheduled(scope) => DeliveryMode::Overwrites(ScheduledSnapshotKey(*scope)),
             Self::CheckoutForSync(_)
             | Self::ReturnContext(_)
             | Self::LeaseLost
@@ -219,6 +40,7 @@ impl Coalesce for CoordMessage {
 
 struct BgSnapshotMsg {
     context: Box<CacheSnapshotContext>,
+    scope: SnapshotScope,
     weak_coord: WeakActorHandle<CoordMessage>,
 }
 
@@ -248,7 +70,11 @@ impl Actor for SnapshotBgActor {
             weak_coord: message.weak_coord.clone(),
             disarmed: false,
         };
-        if let Err(err) = message.context.write_snapshot(false) {
+        let result = match message.scope {
+            SnapshotScope::StagesOnly => message.context.write_stages_only(),
+            SnapshotScope::Full => message.context.write_snapshot(false),
+        };
+        if let Err(err) = result {
             eprintln!("uvr-shader-tiers: background pipeline cache snapshot failed: {err}");
         }
         guard.disarmed = true;
@@ -267,7 +93,7 @@ struct SnapshotCoordinatorActor {
     bg_worker: ActorHandle<BgSnapshotMsg>,
     weak_self: WeakActorHandle<CoordMessage>,
     context: Option<Box<CacheSnapshotContext>>,
-    scheduled_pending: bool,
+    scheduled_scope: Option<SnapshotScope>,
     sync_waiters: VecDeque<ReplySender<Result<Box<CacheSnapshotContext>, AskError>>>,
     shutting_down: bool,
     shutdown_waiters: Vec<ReplySender<()>>,
@@ -294,11 +120,12 @@ impl SnapshotCoordinatorActor {
             return Flow::Continue;
         }
 
-        if self.scheduled_pending {
+        if let Some(scope) = self.scheduled_scope {
             if let Some(context) = self.context.take() {
-                self.scheduled_pending = false;
+                self.scheduled_scope = None;
                 if let Err(err) = self.bg_worker.tell(BgSnapshotMsg {
                     context,
+                    scope,
                     weak_coord: self.weak_self.clone(),
                 }) {
                     eprintln!("uvr-shader-tiers: failed dispatching background snapshot: {err}");
@@ -325,14 +152,17 @@ impl Actor for SnapshotCoordinatorActor {
 
     fn handle(&mut self, message: Self::Message) -> Flow {
         match message {
-            CoordMessage::Scheduled => {
+            CoordMessage::Scheduled(scope) => {
                 if !self.shutting_down {
-                    self.scheduled_pending = true;
+                    self.scheduled_scope = Some(match self.scheduled_scope {
+                        Some(prev) => prev.merge(scope),
+                        None => scope,
+                    });
                 }
                 self.advance()
             }
             CoordMessage::CheckoutForSync(reply) => {
-                self.scheduled_pending = false;
+                self.scheduled_scope = None;
                 if self.shutting_down {
                     reply.send(Err(AskError::ActorStopped));
                     return self.advance();
@@ -373,7 +203,7 @@ impl CacheSnapshotWorker {
                 bg_worker: bg_for_coord,
                 weak_self,
                 context: Some(Box::new(context)),
-                scheduled_pending: false,
+                scheduled_scope: None,
                 sync_waiters: VecDeque::new(),
                 shutting_down: false,
                 shutdown_waiters: Vec::new(),
@@ -394,7 +224,13 @@ impl CacheSnapshotWorker {
 
     pub fn schedule(&self) -> Result<(), AskError> {
         self.coord
-            .tell(CoordMessage::Scheduled)
+            .tell(CoordMessage::Scheduled(SnapshotScope::Full))
+            .map_err(|err| send_error_to_ask_error(&err))
+    }
+
+    pub fn schedule_stages_only(&self) -> Result<(), AskError> {
+        self.coord
+            .tell(CoordMessage::Scheduled(SnapshotScope::StagesOnly))
             .map_err(|err| send_error_to_ask_error(&err))
     }
 

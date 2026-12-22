@@ -166,6 +166,7 @@ impl Tier1PipelineResolver {
             budget_snapshot.budgets.is_some(),
             budget_snapshot.pressure,
             cpu_sample,
+            self.worker.active_background_count(),
         ))
     }
 
@@ -304,6 +305,9 @@ impl PipelineResolver for Tier1PipelineResolver {
         &self,
         sample: FramePaceSample,
     ) -> Result<FrameOptimizationReport, GfxError> {
+        if sample.frame_duration_ns.is_some() {
+            self.headroom.mark_present_observed();
+        }
         let frame_index = self.next_frame_index();
         let has_worker = self.worker.has_work_or_drain();
         let has_retiring = self.cache.has_retiring_pipelines();

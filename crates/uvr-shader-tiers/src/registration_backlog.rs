@@ -45,11 +45,11 @@ impl RegistrationEntry {
 
 #[derive(Default)]
 pub(crate) struct RegistrationBacklog {
-    compute: VecDeque<RegistrationEntry>,
-    mesh: VecDeque<RegistrationEntry>,
-    graphics: VecDeque<RegistrationEntry>,
+    compute: VecDeque<CompileKey>,
+    mesh: VecDeque<CompileKey>,
+    graphics: VecDeque<CompileKey>,
     seen: HashSet<CompileKey>,
-    queued: HashMap<CompileKey, RegistrationTier>,
+    entries: HashMap<CompileKey, RegistrationEntry>,
     compute_queued: usize,
     speculative_queued: usize,
 }
@@ -57,26 +57,27 @@ pub(crate) struct RegistrationBacklog {
 impl RegistrationBacklog {
     #[must_use]
     pub(crate) fn is_empty(&self) -> bool {
-        self.queued.is_empty()
+        self.entries.is_empty()
     }
 
     pub(crate) fn push(&mut self, entry: RegistrationEntry) -> bool {
         if !self.seen.insert(entry.key) {
             return false;
         }
+        let key = entry.key;
         let tier = entry.tier;
-        self.queued.extend([(entry.key, tier)]);
+        self.entries.extend([(key, entry)]);
         match tier {
             RegistrationTier::Compute => {
-                self.compute.push_back(entry);
+                self.compute.push_back(key);
                 self.compute_queued = self.compute_queued.saturating_add(1);
             }
             RegistrationTier::Mesh => {
-                self.mesh.push_back(entry);
+                self.mesh.push_back(key);
                 self.speculative_queued = self.speculative_queued.saturating_add(1);
             }
             RegistrationTier::Graphics => {
-                self.graphics.push_back(entry);
+                self.graphics.push_back(key);
                 self.speculative_queued = self.speculative_queued.saturating_add(1);
             }
         }
@@ -84,7 +85,9 @@ impl RegistrationBacklog {
     }
 
     pub(crate) fn cancel(&mut self, key: CompileKey) -> Option<RegistrationTier> {
-        let tier = self.queued.remove(&key)?;
+        let entry = self.entries.remove(&key)?;
+        let tier = entry.tier;
+        drop(entry);
         match tier {
             RegistrationTier::Compute => {
                 self.compute_queued = self.compute_queued.saturating_sub(1);
@@ -104,8 +107,8 @@ impl RegistrationBacklog {
     }
 
     fn pop_live_from_compute(&mut self) -> Option<RegistrationEntry> {
-        while let Some(entry) = self.compute.pop_front() {
-            if self.queued.remove(&entry.key).is_some() {
+        while let Some(key) = self.compute.pop_front() {
+            if let Some(entry) = self.entries.remove(&key) {
                 self.compute_queued = self.compute_queued.saturating_sub(1);
                 return Some(entry);
             }
@@ -114,14 +117,14 @@ impl RegistrationBacklog {
     }
 
     fn pop_live_from_speculative(&mut self) -> Option<RegistrationEntry> {
-        while let Some(entry) = self.mesh.pop_front() {
-            if self.queued.remove(&entry.key).is_some() {
+        while let Some(key) = self.mesh.pop_front() {
+            if let Some(entry) = self.entries.remove(&key) {
                 self.speculative_queued = self.speculative_queued.saturating_sub(1);
                 return Some(entry);
             }
         }
-        while let Some(entry) = self.graphics.pop_front() {
-            if self.queued.remove(&entry.key).is_some() {
+        while let Some(key) = self.graphics.pop_front() {
+            if let Some(entry) = self.entries.remove(&key) {
                 self.speculative_queued = self.speculative_queued.saturating_sub(1);
                 return Some(entry);
             }
@@ -143,11 +146,11 @@ impl RegistrationBacklog {
     }
 
     pub(crate) fn drop_speculative(&mut self) {
-        for entry in self.mesh.drain(..).chain(self.graphics.drain(..)) {
-            if self.queued.remove(&entry.key).is_some() && !self.seen.remove(&entry.key) {
+        for key in self.mesh.drain(..).chain(self.graphics.drain(..)) {
+            if self.entries.remove(&key).is_some() && !self.seen.remove(&key) {
                 eprintln!(
                     "uvr-shader-tiers: registration backlog key {} missing from seen set",
-                    entry.key.digest()
+                    key.digest()
                 );
             }
         }
@@ -160,7 +163,7 @@ impl RegistrationBacklog {
         self.mesh.clear();
         self.graphics.clear();
         self.seen.clear();
-        self.queued.clear();
+        self.entries.clear();
         self.compute_queued = 0;
         self.speculative_queued = 0;
         dropped_compute

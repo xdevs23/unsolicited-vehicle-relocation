@@ -73,6 +73,14 @@ impl PrewarmContext {
         }
     }
 
+    pub(crate) fn schedule_stages_snapshot_if_needed(&self, reason: &str) {
+        if let Some(snapshot_worker) = &self.snapshot_worker
+            && let Err(err) = snapshot_worker.schedule_stages_only()
+        {
+            eprintln!("uvr-shader-tiers: failed scheduling stage snapshot {reason}: {err}");
+        }
+    }
+
     pub(crate) fn has_existing_pipeline(
         &self,
         kind: PipelineCacheKind,
@@ -127,7 +135,7 @@ impl PrewarmContext {
             CacheInsertOutcome::Inserted { .. } => {
                 self.cache.record_prewarm_completed();
                 if self.cache.has_pending_stage_artifacts() {
-                    self.schedule_snapshot_if_needed("after prewarm");
+                    self.schedule_stages_snapshot_if_needed("after prewarm");
                 }
             }
             CacheInsertOutcome::Existing { .. } => {
@@ -309,7 +317,7 @@ fn execute_graphics_stage_registration_warm(
     ) {
         Ok(()) => {
             if ctx.cache.has_pending_stage_artifacts() {
-                ctx.schedule_snapshot_if_needed("after graphics stage registration warm");
+                ctx.schedule_stages_snapshot_if_needed("after graphics stage registration warm");
             }
         }
         Err(GfxError::PipelineFailed {

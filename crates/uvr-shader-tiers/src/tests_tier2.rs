@@ -110,7 +110,7 @@ fn eval_regime(
         target_frame_ns: target_ns.and_then(nz),
         latest_gpu_ticket: None,
     };
-    tracker.evaluate_regime_with_samples(sample, budgets, pressure, cpu)
+    tracker.evaluate_regime_with_samples(sample, budgets, pressure, cpu, 0)
 }
 
 #[test]
@@ -204,12 +204,12 @@ fn headroom_enforces_frame_baseline_memory_pressure_and_cpu_core_idle() {
 }
 
 #[test]
-fn headroom_counts_nice_ticks_and_allows_open_when_proc_stat_unavailable() {
+fn headroom_excludes_nice_ticks_and_allows_open_when_proc_stat_unavailable() {
     let nice_t0 = cpu_tick_sample(100, 0, 0, 100, 0);
     let nice_t1 = cpu_tick_sample(125, 75, 0, 100, 0);
     assert_eq!(
         evaluate_cpu_idle_cores(Some(nice_t0), Some(nice_t1), 4, None),
-        Some(3)
+        Some(0)
     );
 
     let nom = Some(MemoryPressure::Nominal);

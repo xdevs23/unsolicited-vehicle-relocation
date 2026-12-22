@@ -388,7 +388,7 @@ fn registration_backlog_retains_burst_and_deduplicates_without_dropping() {
 
 #[test]
 fn open_regime_runs_multiple_workers_concurrently() {
-    let pool = spawn_pool(2);
+    let pool = spawn_pool(3);
     assert!(pool.set_regime_and_drain(HeadroomRegime::Tight).is_ok());
     let (w1_start_tx, w1_start_rx) = reply_channel();
     let (w2_start_tx, w2_start_rx) = reply_channel();

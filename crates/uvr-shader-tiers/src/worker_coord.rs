@@ -217,6 +217,17 @@ impl CompileCoordinatorActor {
         None
     }
 
+    fn sync_active_background(&self) {
+        let count = self
+            .in_flight
+            .values()
+            .filter(|entry| entry.priority.is_background())
+            .count();
+        self.counters
+            .active_background
+            .store(count, Ordering::Relaxed);
+    }
+
     fn pop_next_eligible(&mut self) -> Option<CompileJob> {
         let active = self.in_flight.len();
         let urgent_active = self
@@ -227,6 +238,9 @@ impl CompileCoordinatorActor {
         let flushing = !self.flush_waiters.is_empty();
         let worker_count = self.workers.len();
         for priority in CompilePriority::DISPATCH_ORDER {
+            if !self.idle_workers.has_worker_for(priority) {
+                continue;
+            }
             let limit = priority.concurrency_limit(self.regime, worker_count, flushing);
             let lane_active = if priority == CompilePriority::UrgentAsyncDraw {
                 urgent_active
@@ -269,6 +283,7 @@ impl CompileCoordinatorActor {
                     has_tier2: tier2_key.is_some(),
                 },
             )]);
+            self.sync_active_background();
             if let Err(err) = self.workers[worker_idx].tell(WorkerBuildMsg {
                 worker_idx,
                 job: Box::new(job),
@@ -284,6 +299,7 @@ impl CompileCoordinatorActor {
                         key.digest()
                     );
                 }
+                self.sync_active_background();
                 self.idle_workers.return_worker(worker_idx);
                 if let Some(t2_key) = tier2_key {
                     self.failed_keys.push(t2_key);
@@ -315,6 +331,7 @@ impl CompileCoordinatorActor {
                 key.digest()
             );
         }
+        self.sync_active_background();
         self.idle_workers.return_worker(worker_idx);
         match outcome {
             JobOutcome::Tier2Built(completed) => self.ready_swaps.push(*completed),

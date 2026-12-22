@@ -24,6 +24,7 @@ mod registration_backlog;
 mod resolver;
 mod resolver_async;
 mod resolver_ops;
+mod snapshot_io;
 mod snapshot_worker;
 mod stage_build;
 mod stage_cache;

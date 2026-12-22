@@ -7,12 +7,14 @@ use std::thread;
 use uvr_actor::{AskError, Latest, reply_channel};
 use uvr_gfx_core::{
     ContentDigest, GpuFeatureFlags, GraphicsDevice, PipelineCacheIdentity, PipelineResolverConfig,
+    ShaderStage,
 };
 
 use crate::cache::ResolverCache;
 use crate::cache_actor::CacheStore;
 use crate::disk_cache::{StartupCacheData, cache_paths_for, decode_vkcache, encode_vkcache};
 use crate::snapshot_worker::{CacheSnapshotContext, CacheSnapshotWorker, PersistedCacheState};
+use crate::stage_cache::{StageArtifact, StageArtifactKey, load_stage_artifact};
 use crate::tests_fixtures::{SampleGraphicsInput, TempCacheDir, create_resolver_with};
 use crate::tests_mock::{MockCountersHandle, MockDevice, MockDeviceEvent, MockExportBehavior};
 
@@ -368,4 +370,117 @@ fn schedule_returns_actor_stopped_after_worker_exit_or_panic() {
     worker_panic.shutdown_and_join();
     assert_eq!(worker_panic.schedule(), Err(AskError::ActorStopped));
     assert!(cache_panic.shutdown_and_take_handles().is_ok());
+}
+
+fn sample_stage_artifact(
+    tag: u8,
+    target_fingerprint: ContentDigest,
+    compiler_fingerprint: ContentDigest,
+) -> (StageArtifactKey, StageArtifact) {
+    let stage_digest = ContentDigest::from_bytes([tag; 32]);
+    let key = StageArtifactKey {
+        stage_digest,
+        target_fingerprint,
+        compiler_fingerprint,
+    };
+    let artifact = StageArtifact {
+        stage: ShaderStage::Vertex,
+        stage_digest,
+        target_fingerprint,
+        compiler_fingerprint,
+        raw_bytecode: vec![tag, 0xAA, 0xBB, 0xCC],
+        pre_remap_bindings: Vec::new(),
+        compiled_variants: Vec::new(),
+    };
+    (key, artifact)
+}
+
+#[test]
+fn schedule_stages_only_persists_stages_without_vkcache_export_and_upgrades_on_full() {
+    let temp = TempCacheDir::new("snap_stages_only");
+    let id = sample_identity(6);
+    let target_fp = ContentDigest::from_bytes([0x11; 32]);
+    let compiler_fp = ContentDigest::from_bytes([0x22; 32]);
+    let (dev, counters) = MockDevice::with_identity(gpl_features(), id);
+    let saved = Latest::new(0);
+    let cache = match CacheStore::spawn(
+        Arc::clone(&dev) as Arc<dyn GraphicsDevice>,
+        ResolverCache::new(dev.capabilities(), true, false, StartupCacheData::default()),
+        saved.reader(),
+    ) {
+        Ok(store) => Arc::new(store),
+        Err(err) => panic!("spawn cache failed: {err}"),
+    };
+    let context = CacheSnapshotContext {
+        device: Arc::clone(&dev) as Arc<dyn GraphicsDevice>,
+        cache_dir: temp.path.clone(),
+        target_fingerprint: target_fp,
+        persist_state: PersistedCacheState::new(None, None, None, None),
+        winners: cache.winners_reader(),
+        cache: Arc::clone(&cache),
+        saved_bytes: saved,
+    };
+    let worker = match CacheSnapshotWorker::spawn(context) {
+        Ok(w) => w,
+        Err(err) => panic!("spawn snapshot worker failed: {err}"),
+    };
+
+    let (key1, art1) = sample_stage_artifact(0x71, target_fp, compiler_fp);
+    cache.record_stage_artifact(art1);
+    assert_eq!(worker.schedule_stages_only(), Ok(()));
+    worker.shutdown_and_join();
+
+    assert_eq!(counters.snapshot().export_calls, 0);
+    let paths = cache_paths_for(&temp.path, &id);
+    assert!(!paths.vkcache.exists());
+    assert!(load_stage_artifact(&temp.path, &id, key1).is_some());
+
+    let blob_v1 = b"UPGRADE-V1".to_vec();
+    let blob_v2 = b"UPGRADE-V2-FULL".to_vec();
+    counters.update(move |c| {
+        c.exported_cache_blob = blob_v1;
+        c.export_behavior = MockExportBehavior::GateOnCall {
+            target_call: 1,
+            open: false,
+        };
+    });
+    let saved2 = Latest::new(0);
+    let context2 = CacheSnapshotContext {
+        device: dev,
+        cache_dir: temp.path.clone(),
+        target_fingerprint: target_fp,
+        persist_state: PersistedCacheState::new(None, None, None, None),
+        winners: cache.winners_reader(),
+        cache: Arc::clone(&cache),
+        saved_bytes: saved2,
+    };
+    let worker2 = match CacheSnapshotWorker::spawn(context2) {
+        Ok(w) => w,
+        Err(err) => panic!("spawn snapshot worker2 failed: {err}"),
+    };
+
+    assert_eq!(worker2.schedule(), Ok(()));
+    wait_for_export_calls(&counters, 1);
+
+    let (key2, art2) = sample_stage_artifact(0x72, target_fp, compiler_fp);
+    cache.record_stage_artifact(art2);
+    let blob_v2_next = blob_v2.clone();
+    counters.update(move |c| {
+        c.exported_cache_blob = blob_v2_next;
+    });
+    assert_eq!(worker2.schedule_stages_only(), Ok(()));
+    assert_eq!(worker2.schedule(), Ok(()));
+    assert_eq!(worker2.schedule_stages_only(), Ok(()));
+
+    set_export_behavior(&counters, MockExportBehavior::Normal);
+    worker2.shutdown_and_join();
+
+    assert_eq!(counters.snapshot().export_calls, 2);
+    assert!(load_stage_artifact(&temp.path, &id, key2).is_some());
+    let raw = match fs::read(&paths.vkcache) {
+        Ok(bytes) => bytes,
+        Err(err) => panic!("failed reading {}: {err}", paths.vkcache.display()),
+    };
+    assert_eq!(decode_vkcache(&id, &raw), Ok(blob_v2.as_slice()));
+    assert!(cache.shutdown_and_take_handles().is_ok());
 }

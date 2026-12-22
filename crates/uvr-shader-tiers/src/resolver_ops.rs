@@ -183,6 +183,7 @@ impl Tier1PipelineResolver {
             budget_snapshot.budgets.is_some(),
             budget_snapshot.pressure,
             Some(cpu_sample),
+            self.worker.active_background_count(),
         );
         if regime != HeadroomRegime::Boot
             && let Err(err) = self.worker.set_regime(regime)

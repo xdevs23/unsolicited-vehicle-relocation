@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::mem;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering as AtomicOrdering};
 use std::time::Duration;
 
 use uvr_actor::{ReplySender, WeakActorHandle, default_parallelism};
@@ -18,28 +18,6 @@ use crate::disk_cache::Tier2Strategy;
 use crate::prewarm::PrewarmContext;
 use crate::registration_backlog::RegistrationEntry;
 use crate::tier2_build::Tier2BuildTemplate;
-
-const NORMAL_LINUX_NICE: i32 = 0;
-const LOWEST_LINUX_NICE: i32 = 19;
-
-pub(crate) fn lower_current_thread_priority(worker_name: &str) {
-    let tid = rustix::thread::gettid();
-    if let Err(err) = rustix::process::setpriority_process(Some(tid), LOWEST_LINUX_NICE) {
-        eprintln!("uvr-shader-tiers: failed lowering {worker_name} scheduling priority: {err}");
-    }
-}
-
-pub(crate) fn set_current_thread_background_priority(
-    background: bool,
-) -> Result<(), rustix::io::Errno> {
-    let tid = rustix::thread::gettid();
-    let target_nice = if background {
-        LOWEST_LINUX_NICE
-    } else {
-        NORMAL_LINUX_NICE
-    };
-    rustix::process::setpriority_process(Some(tid), target_nice)
-}
 
 #[must_use]
 pub fn derive_pool_worker_count() -> NonZeroUsize {
@@ -106,7 +84,7 @@ impl CompilePriority {
     }
 
     #[must_use]
-    pub const fn speculative_worker_cap(worker_count: usize) -> usize {
+    pub const fn background_worker_cap(worker_count: usize) -> usize {
         if worker_count <= 1 {
             worker_count
         } else {
@@ -133,13 +111,12 @@ impl CompilePriority {
         worker_count: usize,
         flushing: bool,
     ) -> usize {
+        let bg_cap = Self::background_worker_cap(worker_count);
         if flushing {
             return match self {
                 Self::SpeculativeGraphicsStageWarm => 0,
-                Self::UrgentAsyncDraw
-                | Self::ObservedPrewarm
-                | Self::PsoRegistrationWarm
-                | Self::Tier2Optimize => worker_count,
+                Self::UrgentAsyncDraw => worker_count,
+                Self::ObservedPrewarm | Self::PsoRegistrationWarm | Self::Tier2Optimize => bg_cap,
             };
         }
         match self {
@@ -162,22 +139,15 @@ impl CompilePriority {
                     }
                 }
                 HeadroomRegime::Open { concurrency } => {
-                    Self::clamp_open_concurrency(concurrency, worker_count)
+                    Self::clamp_open_concurrency(concurrency, bg_cap)
                 }
                 HeadroomRegime::Tight => 0,
             },
-            Self::Tier2Optimize => match regime {
+            Self::Tier2Optimize | Self::SpeculativeGraphicsStageWarm => match regime {
                 HeadroomRegime::Boot | HeadroomRegime::Tight => 0,
                 HeadroomRegime::Open { concurrency } => {
-                    Self::clamp_open_concurrency(concurrency, worker_count)
+                    Self::clamp_open_concurrency(concurrency, bg_cap)
                 }
-            },
-            Self::SpeculativeGraphicsStageWarm => match regime {
-                HeadroomRegime::Boot | HeadroomRegime::Tight => 0,
-                HeadroomRegime::Open { concurrency } => Self::clamp_open_concurrency(
-                    concurrency,
-                    Self::speculative_worker_cap(worker_count),
-                ),
             },
         }
     }
@@ -303,6 +273,7 @@ pub(crate) struct CoordCounters {
     pub(crate) async_graphics_queued: Arc<AtomicU64>,
     pub(crate) async_graphics_failed: Arc<AtomicU64>,
     pub(crate) async_graphics_cancelled: Arc<AtomicU64>,
+    pub(crate) active_background: Arc<AtomicUsize>,
     pub(crate) enqueue_epoch: Arc<AtomicU64>,
     pub(crate) idle_epoch: Arc<AtomicU64>,
 }
@@ -348,6 +319,7 @@ impl CoordCounters {
 }
 
 pub(crate) struct WorkerIdlePool {
+    count: usize,
     idle: VecDeque<usize>,
     lowered: Vec<bool>,
 }
@@ -355,6 +327,7 @@ pub(crate) struct WorkerIdlePool {
 impl WorkerIdlePool {
     pub(crate) fn new(count: usize) -> Self {
         Self {
+            count,
             idle: (0..count).collect(),
             lowered: vec![false; count],
         }
@@ -365,9 +338,25 @@ impl WorkerIdlePool {
         self.idle.is_empty()
     }
 
+    #[must_use]
+    pub(crate) fn has_worker_for(&self, priority: CompilePriority) -> bool {
+        if priority.is_background() && self.count > 1 {
+            self.idle.iter().any(|&idx| idx != 0)
+        } else {
+            !self.idle.is_empty()
+        }
+    }
+
     pub(crate) fn take(&mut self, priority: CompilePriority) -> Option<usize> {
         let worker_idx = if priority.is_background() {
-            self.idle.pop_back()?
+            if self.count > 1 {
+                let pos = self.idle.iter().rposition(|&idx| idx != 0)?;
+                self.idle.remove(pos)?
+            } else {
+                self.idle.pop_back()?
+            }
+        } else if let Some(pos) = self.idle.iter().position(|&idx| idx == 0) {
+            self.idle.remove(pos)?
         } else {
             self.idle.pop_front()?
         };

@@ -10,10 +10,33 @@ use uvr_gfx_core::GraphicsDevice;
 use crate::cost_model::Tier2Key;
 use crate::tier2_build::{Tier2BuildEnv, build_tier2_pipeline};
 use crate::worker::{CoordMessage, JobOutcome, WorkerBuildMsg};
-use crate::worker_types::{
-    CompileJob, CompileKey, CompilePriority, CompletedTier2, Tier2Job,
-    set_current_thread_background_priority,
-};
+use crate::worker_types::{CompileJob, CompileKey, CompilePriority, CompletedTier2, Tier2Job};
+
+const LOWEST_LINUX_NICE: i32 = 19;
+
+pub(crate) fn current_thread_nice() -> i32 {
+    rustix::process::getpriority_process(None).unwrap_or(0)
+}
+
+pub(crate) fn lower_current_thread_priority(worker_name: &str) {
+    let tid = rustix::thread::gettid();
+    if let Err(err) = rustix::process::setpriority_process(Some(tid), LOWEST_LINUX_NICE) {
+        eprintln!("uvr-shader-tiers: failed lowering {worker_name} scheduling priority: {err}");
+    }
+}
+
+pub(crate) fn set_current_thread_background_priority(
+    background: bool,
+    inherited_nice: i32,
+) -> Result<(), rustix::io::Errno> {
+    let tid = rustix::thread::gettid();
+    let target_nice = if background {
+        LOWEST_LINUX_NICE
+    } else {
+        inherited_nice
+    };
+    rustix::process::setpriority_process(Some(tid), target_nice)
+}
 
 struct JobCompletionGuard {
     weak_coord: WeakActorHandle<CoordMessage>,
@@ -120,6 +143,7 @@ fn run_compile_job(
 
 pub(crate) struct CompileWorkerActor {
     pub(crate) device: Arc<dyn GraphicsDevice>,
+    pub(crate) inherited_nice: i32,
     pub(crate) last_is_background: Option<bool>,
     pub(crate) raise_priority_denied: bool,
 }
@@ -133,7 +157,7 @@ impl CompileWorkerActor {
         if !is_background && self.raise_priority_denied {
             return;
         }
-        match set_current_thread_background_priority(is_background) {
+        match set_current_thread_background_priority(is_background, self.inherited_nice) {
             Ok(()) => {
                 self.last_is_background = Some(is_background);
             }
@@ -176,7 +200,8 @@ pub(crate) fn spawn_worker_actors(
         let name = format!("uvr-compile-{idx}");
         match spawn_with_weak(&name, Intake::unbounded(), move |_| CompileWorkerActor {
             device: worker_device,
-            last_is_background: None,
+            inherited_nice: current_thread_nice(),
+            last_is_background: Some(false),
             raise_priority_denied: false,
         }) {
             Ok(handle) => workers.push(handle),

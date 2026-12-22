@@ -166,6 +166,20 @@ fn spawn_emit_waiter(target_count: usize) -> (ActorHandle<()>, uvr_actor::ReplyR
     (actor, rx)
 }
 
+fn stage_set_digest(
+    desc: &PipelineStateDescriptor,
+    stages: &[StageBytecodeOwned],
+) -> ContentDigest {
+    match pso_stage_set_key(
+        desc.root_argument_layout.as_ref(),
+        desc.blend.uses_dual_src_blend(),
+        stages.iter().map(|s| (s.stage, s.digest)),
+    ) {
+        Ok(k) => k,
+        Err(err) => panic!("pso_stage_set_key failed: {err}"),
+    }
+}
+
 #[test]
 fn backlog_retains_500_plus_psos_dedups_stage_sets_and_orders_tiers() {
     let mut backlog = RegistrationBacklog::default();
@@ -173,14 +187,7 @@ fn backlog_retains_500_plus_psos_dedups_stage_sets_and_orders_tiers() {
     for idx in 0u16..512 {
         let shared_id = idx % 128;
         let (desc, stages) = make_unique_graphics_registration(idx, shared_id);
-        let stage_set = match pso_stage_set_key(
-            desc.root_argument_layout.as_ref(),
-            desc.blend.uses_dual_src_blend(),
-            stages.iter().map(|s| (s.stage, s.digest)),
-        ) {
-            Ok(k) => k,
-            Err(err) => panic!("pso_stage_set_key failed: {err}"),
-        };
+        let stage_set = stage_set_digest(&desc, &stages);
         if backlog.push(RegistrationEntry {
             key: CompileKey::PsoStages(stage_set),
             tier: RegistrationTier::Graphics,
@@ -194,14 +201,7 @@ fn backlog_retains_500_plus_psos_dedups_stage_sets_and_orders_tiers() {
 
     for idx in 0u16..4 {
         let (desc, stages) = make_mesh_registration(idx);
-        let stage_set = match pso_stage_set_key(
-            desc.root_argument_layout.as_ref(),
-            desc.blend.uses_dual_src_blend(),
-            stages.iter().map(|s| (s.stage, s.digest)),
-        ) {
-            Ok(k) => k,
-            Err(err) => panic!("pso_stage_set_key failed: {err}"),
-        };
+        let stage_set = stage_set_digest(&desc, &stages);
         assert!(backlog.push(RegistrationEntry {
             key: CompileKey::PsoStages(stage_set),
             tier: RegistrationTier::Mesh,
@@ -210,18 +210,7 @@ fn backlog_retains_500_plus_psos_dedups_stage_sets_and_orders_tiers() {
         }));
     }
 
-    let (cs_desc, cs_bytes, cs_digest) = sample_compute_input(0x21);
-    let cs_key = compute_pipeline_key(&cs_desc, cs_digest);
-    assert!(backlog.push(RegistrationEntry {
-        key: CompileKey::Pipeline(PipelineCacheKind::Compute, cs_key),
-        tier: RegistrationTier::Compute,
-        desc: Arc::new(cs_desc),
-        stages: owned_stages(&[StageBytecodeRef {
-            stage: ShaderStage::Compute,
-            digest: cs_digest,
-            bytes: &cs_bytes,
-        }]),
-    }));
+    let _cs = push_compute_backlog(&mut backlog, 0x21);
 
     let first_compute = backlog.pop_for_priority(CompilePriority::PsoRegistrationWarm);
     assert_eq!(
@@ -432,4 +421,79 @@ fn background_registration_warm_skips_lifted_ram_and_persists_stages_for_zero_li
     assert_eq!(fresh_counts.emits.load(Ordering::SeqCst), 0);
     assert_eq!(fresh_counters.snapshot().fast_links, 1);
     assert_eq!(resolver_stats(&fresh).prewarm_completed, 0);
+}
+
+fn push_compute_backlog(
+    backlog: &mut RegistrationBacklog,
+    tag: u8,
+) -> (CompileKey, Arc<PipelineStateDescriptor>) {
+    let (desc, bytes, digest) = sample_compute_input(tag);
+    let arc = Arc::new(desc);
+    let key = CompileKey::Pipeline(
+        PipelineCacheKind::Compute,
+        compute_pipeline_key(&arc, digest),
+    );
+    let stages = owned_stages(&[StageBytecodeRef {
+        stage: ShaderStage::Compute,
+        digest,
+        bytes: &bytes,
+    }]);
+    assert!(backlog.push(RegistrationEntry {
+        key,
+        tier: RegistrationTier::Compute,
+        desc: Arc::clone(&arc),
+        stages,
+    }));
+    (key, arc)
+}
+
+#[test]
+fn cancel_drops_compute_and_graphics_backlog_descriptors_immediately_before_pop() {
+    let mut backlog = RegistrationBacklog::default();
+    let (cs_key1, cs_arc1) = push_compute_backlog(&mut backlog, 0x41);
+    let (cs_key2, cs_arc2) = push_compute_backlog(&mut backlog, 0x42);
+
+    let (gfx_arc1, gfx_stages1) = make_unique_graphics_registration(0x51, 0x51);
+    let (gfx_arc2, gfx_stages2) = make_unique_graphics_registration(0x52, 0x52);
+    let gfx_key1 = CompileKey::PsoStages(ContentDigest::from_bytes([0x51; 32]));
+    let gfx_key2 = CompileKey::PsoStages(ContentDigest::from_bytes([0x52; 32]));
+    for (key, arc, stages) in [
+        (gfx_key1, &gfx_arc1, gfx_stages1),
+        (gfx_key2, &gfx_arc2, gfx_stages2),
+    ] {
+        assert!(backlog.push(RegistrationEntry {
+            key,
+            tier: RegistrationTier::Graphics,
+            desc: Arc::clone(arc),
+            stages,
+        }));
+    }
+
+    assert_eq!(
+        (Arc::strong_count(&cs_arc1), Arc::strong_count(&gfx_arc1)),
+        (2, 2)
+    );
+    assert_eq!(backlog.cancel(cs_key1), Some(RegistrationTier::Compute));
+    assert_eq!(backlog.cancel(gfx_key1), Some(RegistrationTier::Graphics));
+    assert_eq!(
+        (Arc::strong_count(&cs_arc1), Arc::strong_count(&gfx_arc1)),
+        (1, 1)
+    );
+    assert_eq!(
+        (Arc::strong_count(&cs_arc2), Arc::strong_count(&gfx_arc2)),
+        (2, 2)
+    );
+    assert_eq!(
+        backlog
+            .pop_for_priority(CompilePriority::PsoRegistrationWarm)
+            .map(|e| e.key),
+        Some(cs_key2)
+    );
+    assert_eq!(
+        backlog
+            .pop_for_priority(CompilePriority::SpeculativeGraphicsStageWarm)
+            .map(|e| e.key),
+        Some(gfx_key2)
+    );
+    assert!(backlog.is_empty());
 }

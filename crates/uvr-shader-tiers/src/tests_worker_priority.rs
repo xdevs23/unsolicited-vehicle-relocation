@@ -3,7 +3,7 @@
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 
-use uvr_actor::reply_channel;
+use uvr_actor::{ConsistentCell, reply_channel};
 use uvr_gfx_core::{ContentDigest, GraphicsDevice};
 
 use crate::cache::PipelineCacheKind;
@@ -41,6 +41,10 @@ fn run_nice_probe(
 
 #[test]
 fn compile_worker_applies_per_job_os_scheduling_priority() {
+    let inherited_nice = match rustix::process::getpriority_process(None) {
+        Ok(n) => n,
+        Err(err) => panic!("getpriority_process failed: {err}"),
+    };
     let (device, _) = MockDevice::new(true);
     let pool = match CompileWorkerPool::spawn_with_workers(
         device as Arc<dyn GraphicsDevice>,
@@ -61,7 +65,7 @@ fn compile_worker_applies_per_job_os_scheduling_priority() {
             0xE1,
             CompilePriority::UrgentAsyncDraw,
         ),
-        Ok(0)
+        Ok(inherited_nice)
     );
     assert_eq!(
         run_nice_probe(
@@ -79,9 +83,9 @@ fn compile_worker_applies_per_job_os_scheduling_priority() {
         CompilePriority::UrgentAsyncDraw,
     );
     if rustix::process::getuid().is_root() {
-        assert_eq!(after_bg, Ok(0));
+        assert_eq!(after_bg, Ok(inherited_nice));
     } else {
-        assert!(matches!(after_bg, Ok(0 | 19)));
+        assert!(matches!(after_bg, Ok(n) if n == inherited_nice || n == 19));
     }
     assert!(pool.flush_and_drain().is_ok());
 }
@@ -134,5 +138,105 @@ fn urgent_draws_prefer_untouched_front_workers_while_background_reuses_back_work
     assert_eq!(bg1, bg2);
     assert_eq!(urgent1, urgent2);
     assert_ne!(bg1, urgent1);
+    assert!(pool.flush_and_drain().is_ok());
+}
+
+fn probe_urgent_tid_and_nice(
+    pool: &CompileWorkerPool,
+    tag: u8,
+) -> (rustix::thread::Pid, Result<i32, rustix::io::Errno>) {
+    let (tx, rx) = reply_channel();
+    assert!(
+        pool.enqueue(CompileJob {
+            key: CompileKey::Pipeline(
+                PipelineCacheKind::Graphics,
+                ContentDigest::from_bytes([tag; 32]),
+            ),
+            priority: CompilePriority::UrgentAsyncDraw,
+            secondary_rank: 0,
+            tertiary_rank: 0,
+            tier2_key: None,
+            counts_as_prewarm_pipeline: false,
+            work: Box::new(move || {
+                let tid = rustix::thread::gettid();
+                tx.send((tid, rustix::process::getpriority_process(Some(tid))));
+                None
+            }),
+        })
+        .is_ok()
+    );
+    match rx.recv() {
+        Ok(pair) => pair,
+        Err(err) => panic!("urgent tid/nice probe failed: {err}"),
+    }
+}
+
+#[test]
+fn multi_worker_pool_reserves_worker_zero_at_inherited_nice_under_heavy_background_load() {
+    let inherited_nice = match rustix::process::getpriority_process(None) {
+        Ok(n) => n,
+        Err(err) => panic!("getpriority_process failed: {err}"),
+    };
+    let (device, _) = MockDevice::new(true);
+    let Some(three) = NonZeroUsize::new(3) else {
+        panic!("expected 3");
+    };
+    let pool = match CompileWorkerPool::spawn_with_workers(device as Arc<dyn GraphicsDevice>, three)
+    {
+        Ok(p) => p,
+        Err(err) => panic!("spawn_with_workers failed: {err}"),
+    };
+    assert!(
+        pool.set_regime_and_drain(HeadroomRegime::Open { concurrency: 3 })
+            .is_ok()
+    );
+
+    let (worker0_tid, initial_nice) = probe_urgent_tid_and_nice(&pool, 0x01);
+    assert_eq!(initial_nice, Ok(inherited_nice));
+
+    let bg_tids = ConsistentCell::new(Vec::<rustix::thread::Pid>::new());
+    let mut batch = Vec::new();
+    for tag in 0x10u8..0x30u8 {
+        let log = bg_tids.clone();
+        let priority = match tag % 4 {
+            0 => CompilePriority::ObservedPrewarm,
+            1 => CompilePriority::PsoRegistrationWarm,
+            2 => CompilePriority::Tier2Optimize,
+            _ => CompilePriority::SpeculativeGraphicsStageWarm,
+        };
+        batch.push(CompileJob {
+            key: CompileKey::Pipeline(
+                PipelineCacheKind::Compute,
+                ContentDigest::from_bytes([tag; 32]),
+            ),
+            priority,
+            secondary_rank: 0,
+            tertiary_rank: 0,
+            tier2_key: None,
+            counts_as_prewarm_pipeline: false,
+            work: Box::new(move || {
+                let tid = rustix::thread::gettid();
+                log.modify(|cur| {
+                    let mut next = cur.clone();
+                    next.push(tid);
+                    (next, ())
+                });
+                None
+            }),
+        });
+    }
+    assert!(pool.enqueue_batch(batch).is_ok());
+    assert!(pool.flush_and_drain().is_ok());
+
+    let observed_bg_tids = bg_tids.read();
+    assert!(!observed_bg_tids.is_empty());
+    assert!(
+        !observed_bg_tids.contains(&worker0_tid),
+        "worker 0 must never execute background jobs"
+    );
+
+    let (after_tid, after_nice) = probe_urgent_tid_and_nice(&pool, 0xFE);
+    assert_eq!(after_tid, worker0_tid);
+    assert_eq!(after_nice, Ok(inherited_nice));
     assert!(pool.flush_and_drain().is_ok());
 }
