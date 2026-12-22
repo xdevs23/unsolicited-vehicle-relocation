@@ -31,22 +31,12 @@ pub enum TilingClass {
     NonLinear,
 }
 
-impl TilingClass {
-    #[must_use]
-    pub const fn from_is_linear(is_linear: bool) -> Self {
-        if is_linear {
-            Self::Linear
-        } else {
-            Self::NonLinear
-        }
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct PoolKey {
     pub memory_type_index: u32,
     pub tiling: TilingClass,
     pub device_address: bool,
+    pub mapped: bool,
 }
 
 impl PoolKey {
@@ -55,6 +45,7 @@ impl PoolKey {
         memory_type_index: u32,
         tiling: TilingClass,
         device_address: bool,
+        mapped: bool,
         buffer_image_granularity: u64,
     ) -> Self {
         let normalized_tiling = if buffer_image_granularity <= 1 {
@@ -66,6 +57,7 @@ impl PoolKey {
             memory_type_index,
             tiling: normalized_tiling,
             device_address,
+            mapped,
         }
     }
 }
@@ -127,6 +119,32 @@ pub fn select_memory_type(
                 MemoryPropertyFlags::empty(),
             ),
         ],
+        MemoryRole::Dynamic => &[
+            (
+                MemoryPropertyFlags::DEVICE_LOCAL
+                    | MemoryPropertyFlags::HOST_VISIBLE
+                    | MemoryPropertyFlags::HOST_COHERENT,
+                MemoryPropertyFlags::empty(),
+            ),
+            (
+                MemoryPropertyFlags::DEVICE_LOCAL | MemoryPropertyFlags::HOST_VISIBLE,
+                MemoryPropertyFlags::empty(),
+            ),
+            (
+                MemoryPropertyFlags::HOST_VISIBLE
+                    | MemoryPropertyFlags::HOST_COHERENT
+                    | MemoryPropertyFlags::HOST_CACHED,
+                MemoryPropertyFlags::empty(),
+            ),
+            (
+                MemoryPropertyFlags::HOST_VISIBLE | MemoryPropertyFlags::HOST_CACHED,
+                MemoryPropertyFlags::empty(),
+            ),
+            (
+                MemoryPropertyFlags::HOST_VISIBLE,
+                MemoryPropertyFlags::empty(),
+            ),
+        ],
     };
 
     for &(required, forbidden) in tiers {
@@ -148,6 +166,65 @@ pub fn select_memory_type(
     }
 
     Err(GfxError::NoCompatibleMemoryType { role })
+}
+
+#[must_use]
+pub fn select_spillover_memory_type(
+    types: &[MemoryTypeInfo],
+    type_bits: u32,
+    role: MemoryRole,
+    exhausted_heap: u32,
+) -> Option<MemoryTypeInfo> {
+    let excluded = MemoryPropertyFlags::PROTECTED | MemoryPropertyFlags::LAZILY_ALLOCATED;
+    let tiers: &[(MemoryPropertyFlags, MemoryPropertyFlags)] = match role {
+        MemoryRole::GpuOnly => &[
+            (
+                MemoryPropertyFlags::empty(),
+                MemoryPropertyFlags::HOST_VISIBLE,
+            ),
+            (
+                MemoryPropertyFlags::HOST_VISIBLE | MemoryPropertyFlags::HOST_COHERENT,
+                MemoryPropertyFlags::empty(),
+            ),
+            (MemoryPropertyFlags::empty(), MemoryPropertyFlags::empty()),
+        ],
+        MemoryRole::Dynamic => &[
+            (
+                MemoryPropertyFlags::HOST_VISIBLE
+                    | MemoryPropertyFlags::HOST_COHERENT
+                    | MemoryPropertyFlags::HOST_CACHED,
+                MemoryPropertyFlags::empty(),
+            ),
+            (
+                MemoryPropertyFlags::HOST_VISIBLE | MemoryPropertyFlags::HOST_CACHED,
+                MemoryPropertyFlags::empty(),
+            ),
+            (
+                MemoryPropertyFlags::HOST_VISIBLE,
+                MemoryPropertyFlags::empty(),
+            ),
+        ],
+        MemoryRole::Upload | MemoryRole::Readback => return None,
+    };
+
+    for &(required, forbidden) in tiers {
+        for &mem_type in types {
+            if mem_type.heap_index == exhausted_heap || mem_type.type_index >= u32::BITS {
+                continue;
+            }
+            if (type_bits & (1u32 << mem_type.type_index)) == 0 {
+                continue;
+            }
+            if mem_type.properties.intersects(excluded) {
+                continue;
+            }
+            if mem_type.properties.contains(required) && !mem_type.properties.intersects(forbidden)
+            {
+                return Some(mem_type);
+            }
+        }
+    }
+    None
 }
 
 #[must_use]
@@ -176,6 +253,7 @@ pub struct SlabPlanInput {
     pub atom_size: u64,
     pub last_slab_size: Option<u64>,
     pub max_memory_allocation_size: u64,
+    pub max_memory_allocation_count: u32,
     pub heap_size_bytes: u64,
     pub remaining_heap_budget: Option<u64>,
     pub dedicated_required: bool,
@@ -223,7 +301,8 @@ pub fn plan_slab_or_dedicated(input: SlabPlanInput) -> Result<SlabSizePlan, GfxE
     let soft_cap = input.remaining_heap_budget.map_or(hard_cap, |rem| {
         align_down(rem, input.atom_size).min(hard_cap)
     });
-    let heap_share = align_down(input.heap_size_bytes / 16, input.atom_size);
+    let target_slabs = u64::from(input.max_memory_allocation_count / 16).max(16);
+    let heap_share = align_down(input.heap_size_bytes / target_slabs, input.atom_size);
     let small_heap_share =
         align_down(input.heap_size_bytes / 4, input.atom_size).min(SMALL_HEAP_SLAB_CAP_FLOOR);
     let target_heap_cap = heap_share.max(small_heap_share);

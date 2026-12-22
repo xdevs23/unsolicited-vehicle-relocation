@@ -50,6 +50,7 @@ pub fn allocate_vk_memory(
     size: u64,
     memory_type: MemoryTypeInfo,
     device_address: bool,
+    map_host_visible: bool,
     dedicated: Option<DedicatedResource>,
 ) -> Result<(vk::DeviceMemory, Option<MappedPtr>), VulkanError> {
     let mut flags_info =
@@ -78,9 +79,10 @@ pub fn allocate_vk_memory(
     let memory = unsafe { device.allocate_memory(&alloc_info, None) }
         .map_err(|err| VulkanError::driver(GfxOperation::AllocateMemory, err))?;
 
-    if !memory_type
-        .properties
-        .contains(MemoryPropertyFlags::HOST_VISIBLE)
+    if !map_host_visible
+        || !memory_type
+            .properties
+            .contains(MemoryPropertyFlags::HOST_VISIBLE)
     {
         return Ok((memory, None));
     }
@@ -122,8 +124,16 @@ impl MemorySlab {
         size: u64,
         memory_type: MemoryTypeInfo,
         device_address: bool,
+        map_host_visible: bool,
     ) -> Result<Self, VulkanError> {
-        let (memory, mapped) = allocate_vk_memory(device, size, memory_type, device_address, None)?;
+        let (memory, mapped) = allocate_vk_memory(
+            device,
+            size,
+            memory_type,
+            device_address,
+            map_host_visible,
+            None,
+        )?;
         Ok(Self {
             id,
             memory,
@@ -239,10 +249,17 @@ impl MemoryAllocation {
         size: u64,
         memory_type: MemoryTypeInfo,
         device_address: bool,
+        map_host_visible: bool,
         dedicated: Option<DedicatedResource>,
     ) -> Result<Self, VulkanError> {
-        let (memory, mapped) =
-            allocate_vk_memory(device, size, memory_type, device_address, dedicated)?;
+        let (memory, mapped) = allocate_vk_memory(
+            device,
+            size,
+            memory_type,
+            device_address,
+            map_host_visible,
+            dedicated,
+        )?;
         let is_mapped = mapped.is_some();
         Ok(Self {
             backing: AllocationBacking::Dedicated {
@@ -262,13 +279,7 @@ impl MemoryAllocation {
         })
     }
 
-    pub fn write_and_flush(
-        &self,
-        device: &ash::Device,
-        relative_offset: u64,
-        data: &[u8],
-        atom_size: u64,
-    ) -> Result<(), VulkanError> {
+    pub fn write_mapped(&self, relative_offset: u64, data: &[u8]) -> Result<(), VulkanError> {
         if data.is_empty() {
             return Ok(());
         }
@@ -308,14 +319,43 @@ impl MemoryAllocation {
         unsafe {
             ptr::copy_nonoverlapping(data.as_ptr(), base.as_ptr().add(off_usize), data.len());
         }
+        Ok(())
+    }
 
+    pub fn flush_mapped_range(
+        &self,
+        device: &ash::Device,
+        relative_offset: u64,
+        len: u64,
+        atom_size: u64,
+    ) -> Result<(), VulkanError> {
+        if len == 0 {
+            return Ok(());
+        }
+        let end = relative_offset
+            .checked_add(len)
+            .ok_or(GfxError::UploadOutOfBounds {
+                offset: relative_offset,
+                len,
+                buffer_size: self.size,
+            })?;
+        if end > self.size {
+            return Err(VulkanError::from(GfxError::UploadOutOfBounds {
+                offset: relative_offset,
+                len,
+                buffer_size: self.size,
+            }));
+        }
+        if self.mapped.is_none() {
+            return Err(VulkanError::from(GfxError::BufferNotHostMapped));
+        }
         if !self
             .memory_type
             .properties
             .contains(MemoryPropertyFlags::HOST_COHERENT)
         {
             let abs_start = self.offset.saturating_add(relative_offset);
-            let abs_end = abs_start.saturating_add(len_u64);
+            let abs_end = abs_start.saturating_add(len);
             let flush_offset = align_down(abs_start, atom_size);
             let flush_size = match align_up(abs_end, atom_size) {
                 Some(aligned_end) if aligned_end < self.backing_total_size => {
@@ -331,7 +371,27 @@ impl MemoryAllocation {
             unsafe { device.flush_mapped_memory_ranges(&[range]) }
                 .map_err(|err| VulkanError::driver(GfxOperation::FlushMemory, err))?;
         }
-
         Ok(())
+    }
+
+    pub fn write_and_flush(
+        &self,
+        device: &ash::Device,
+        relative_offset: u64,
+        data: &[u8],
+        atom_size: u64,
+    ) -> Result<(), VulkanError> {
+        if data.is_empty() {
+            return Ok(());
+        }
+        let len_u64 = u64::try_from(data.len()).map_err(|_| {
+            VulkanError::from(GfxError::UploadOutOfBounds {
+                offset: relative_offset,
+                len: u64::MAX,
+                buffer_size: self.size,
+            })
+        })?;
+        self.write_mapped(relative_offset, data)?;
+        self.flush_mapped_range(device, relative_offset, len_u64, atom_size)
     }
 }

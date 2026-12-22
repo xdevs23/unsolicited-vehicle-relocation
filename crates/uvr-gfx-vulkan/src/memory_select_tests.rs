@@ -5,7 +5,7 @@ use uvr_gfx_core::{GfxError, MemoryPropertyFlags, MemoryRole, MemoryTypeInfo, Up
 
 use crate::memory_select::{
     PoolKey, SlabPlanInput, TilingClass, derive_upload_route, halve_slab_candidate,
-    plan_slab_or_dedicated, select_memory_type,
+    plan_slab_or_dedicated, select_memory_type, select_spillover_memory_type,
 };
 
 #[test]
@@ -54,6 +54,16 @@ fn discrete_gpu_prefers_pure_vram_for_gpu_only_and_host_cached_for_upload_skippi
     };
     assert_eq!(readback_type.type_index, 2);
 
+    let Ok(dynamic_type) = select_memory_type(&types, 0b1111, MemoryRole::Dynamic) else {
+        panic!("must select ReBAR Dynamic type");
+    };
+    assert_eq!(dynamic_type.type_index, 1);
+
+    let Ok(dynamic_fallback) = select_memory_type(&types, 0b0101, MemoryRole::Dynamic) else {
+        panic!("must fall back to host-visible type for Dynamic");
+    };
+    assert_eq!(dynamic_fallback.type_index, 2);
+
     assert_eq!(
         select_memory_type(&types, 0b1000, MemoryRole::GpuOnly),
         Err(GfxError::NoCompatibleMemoryType {
@@ -93,12 +103,16 @@ fn uma_prefers_host_cached_for_upload_and_granularity_one_collapses_tiling_class
     assert_eq!(upload_type.type_index, 1);
 
     assert_eq!(
-        PoolKey::new(0, TilingClass::Linear, false, 1),
-        PoolKey::new(0, TilingClass::NonLinear, false, 1)
+        PoolKey::new(0, TilingClass::Linear, false, true, 1),
+        PoolKey::new(0, TilingClass::NonLinear, false, true, 1)
     );
     assert_ne!(
-        PoolKey::new(0, TilingClass::Linear, false, 4096),
-        PoolKey::new(0, TilingClass::NonLinear, false, 4096)
+        PoolKey::new(0, TilingClass::Linear, false, true, 1),
+        PoolKey::new(0, TilingClass::NonLinear, false, false, 1)
+    );
+    assert_ne!(
+        PoolKey::new(0, TilingClass::Linear, false, true, 4096),
+        PoolKey::new(0, TilingClass::NonLinear, false, true, 4096)
     );
 }
 
@@ -109,6 +123,7 @@ fn dedicated_buffer_uses_exact_requirements_size_while_slabs_round_to_atom_size(
         atom_size: 64,
         last_slab_size: None,
         max_memory_allocation_size: 1 << 30,
+        max_memory_allocation_count: 4096,
         heap_size_bytes: 1 << 30,
         remaining_heap_budget: Some(1 << 29),
         dedicated_required: true,
@@ -123,6 +138,7 @@ fn dedicated_buffer_uses_exact_requirements_size_while_slabs_round_to_atom_size(
         atom_size: 64,
         last_slab_size: None,
         max_memory_allocation_size: 1 << 30,
+        max_memory_allocation_count: 4096,
         heap_size_bytes: 1 << 30,
         remaining_heap_budget: Some(1 << 29),
         dedicated_required: false,
@@ -142,6 +158,7 @@ fn geometric_slab_plan_grows_past_small_initial_slab_caps_at_heap_share_and_uses
         atom_size: 64,
         last_slab_size: None,
         max_memory_allocation_size: 1 << 30,
+        max_memory_allocation_count: 4096,
         heap_size_bytes: 1 << 30,
         remaining_heap_budget: Some(1 << 29),
         dedicated_required: false,
@@ -156,6 +173,7 @@ fn geometric_slab_plan_grows_past_small_initial_slab_caps_at_heap_share_and_uses
         atom_size: 64,
         last_slab_size: Some(4096),
         max_memory_allocation_size: 1 << 30,
+        max_memory_allocation_count: 4096,
         heap_size_bytes: 1 << 30,
         remaining_heap_budget: Some(1 << 29),
         dedicated_required: false,
@@ -170,6 +188,7 @@ fn geometric_slab_plan_grows_past_small_initial_slab_caps_at_heap_share_and_uses
         atom_size: 64,
         last_slab_size: Some(4096),
         max_memory_allocation_size: 1 << 30,
+        max_memory_allocation_count: 4096,
         heap_size_bytes: 1 << 30,
         remaining_heap_budget: Some(1 << 29),
         dedicated_required: false,
@@ -184,6 +203,7 @@ fn geometric_slab_plan_grows_past_small_initial_slab_caps_at_heap_share_and_uses
         atom_size: 64,
         last_slab_size: Some(64 << 20),
         max_memory_allocation_size: 1 << 30,
+        max_memory_allocation_count: 4096,
         heap_size_bytes: 1 << 30,
         remaining_heap_budget: Some(1 << 29),
         dedicated_required: false,
@@ -198,6 +218,7 @@ fn geometric_slab_plan_grows_past_small_initial_slab_caps_at_heap_share_and_uses
         atom_size: 64,
         last_slab_size: Some(4096),
         max_memory_allocation_size: 1 << 30,
+        max_memory_allocation_count: 4096,
         heap_size_bytes: 1 << 30,
         remaining_heap_budget: Some(1 << 29),
         dedicated_required: false,
@@ -219,6 +240,7 @@ fn small_heap_suballocates_medium_request_in_slab_instead_of_dedicated() {
         atom_size: 4096,
         last_slab_size: None,
         max_memory_allocation_size: 256 << 20,
+        max_memory_allocation_count: 4096,
         heap_size_bytes: 256 << 20,
         remaining_heap_budget: Some(256 << 20),
         dedicated_required: false,
@@ -233,6 +255,7 @@ fn small_heap_suballocates_medium_request_in_slab_instead_of_dedicated() {
         atom_size: 4096,
         last_slab_size: Some(16 << 20),
         max_memory_allocation_size: 256 << 20,
+        max_memory_allocation_count: 4096,
         heap_size_bytes: 256 << 20,
         remaining_heap_budget: Some(256 << 20),
         dedicated_required: false,
@@ -247,6 +270,7 @@ fn small_heap_suballocates_medium_request_in_slab_instead_of_dedicated() {
         atom_size: 4096,
         last_slab_size: Some(16 << 20),
         max_memory_allocation_size: 256 << 20,
+        max_memory_allocation_count: 4096,
         heap_size_bytes: 256 << 20,
         remaining_heap_budget: Some(256 << 20),
         dedicated_required: false,
@@ -255,4 +279,54 @@ fn small_heap_suballocates_medium_request_in_slab_instead_of_dedicated() {
     };
     assert!(oversized.use_dedicated);
     assert_eq!(oversized.candidate_size, 40 << 20);
+}
+
+#[test]
+fn spillover_selects_alternate_heap_for_gpu_only_and_dynamic_and_skips_single_heap() {
+    let discrete_types = [
+        MemoryTypeInfo {
+            type_index: 0,
+            heap_index: 0,
+            properties: MemoryPropertyFlags::DEVICE_LOCAL,
+        },
+        MemoryTypeInfo {
+            type_index: 1,
+            heap_index: 0,
+            properties: MemoryPropertyFlags::DEVICE_LOCAL
+                | MemoryPropertyFlags::HOST_VISIBLE
+                | MemoryPropertyFlags::HOST_COHERENT,
+        },
+        MemoryTypeInfo {
+            type_index: 2,
+            heap_index: 1,
+            properties: MemoryPropertyFlags::HOST_VISIBLE
+                | MemoryPropertyFlags::HOST_COHERENT
+                | MemoryPropertyFlags::HOST_CACHED,
+        },
+    ];
+
+    let gpu_spill = select_spillover_memory_type(&discrete_types, 0b111, MemoryRole::GpuOnly, 0);
+    assert_eq!(
+        gpu_spill.map(|t| (t.type_index, t.heap_index)),
+        Some((2, 1))
+    );
+
+    let dyn_spill = select_spillover_memory_type(&discrete_types, 0b111, MemoryRole::Dynamic, 0);
+    assert_eq!(
+        dyn_spill.map(|t| (t.type_index, t.heap_index)),
+        Some((2, 1))
+    );
+
+    assert_eq!(
+        select_spillover_memory_type(&discrete_types, 0b111, MemoryRole::Upload, 0),
+        None
+    );
+    assert_eq!(
+        select_spillover_memory_type(&discrete_types, 0b111, MemoryRole::Readback, 0),
+        None
+    );
+    assert_eq!(
+        select_spillover_memory_type(&discrete_types, 0b011, MemoryRole::GpuOnly, 0),
+        None
+    );
 }

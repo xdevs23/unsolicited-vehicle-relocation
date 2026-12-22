@@ -98,7 +98,7 @@ fn freeing_slab_allocations_reclaims_excess_empty_slabs_and_keeps_one_warm_slab(
         heap_index: 0,
         properties: MemoryPropertyFlags::DEVICE_LOCAL,
     };
-    let pool_key = PoolKey::new(0, TilingClass::NonLinear, false, 4096);
+    let pool_key = PoolKey::new(0, TilingClass::NonLinear, false, false, 4096);
     let mut allocator = VulkanAllocator::new(1);
 
     let mut slab1 = synthetic_slab(1, 4096, mem_type);
@@ -195,7 +195,7 @@ fn retired_resources_wait_for_all_pending_queue_tickets_before_draining() {
         heap_index: 0,
         properties: MemoryPropertyFlags::DEVICE_LOCAL,
     };
-    let pool_key = PoolKey::new(0, TilingClass::Linear, false, 4096);
+    let pool_key = PoolKey::new(0, TilingClass::Linear, false, false, 4096);
     let mut slab = synthetic_slab(1, 16_384, mem_type);
     let Some(alloc_dual) = slab.allocate(pool_key, 1024, 256) else {
         panic!("dual allocation must succeed");
@@ -278,7 +278,7 @@ fn drain_retired_preserves_remaining_items_when_release_fails() {
         heap_index: 0,
         properties: MemoryPropertyFlags::DEVICE_LOCAL,
     };
-    let pool_key = PoolKey::new(0, TilingClass::Linear, false, 4096);
+    let pool_key = PoolKey::new(0, TilingClass::Linear, false, false, 4096);
     let mut live_slab = synthetic_slab(1, 16_384, mem_type);
     let mut orphan_slab = synthetic_slab(99, 4096, mem_type);
 

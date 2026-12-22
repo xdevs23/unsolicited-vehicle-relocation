@@ -9,8 +9,8 @@ use super::{AllocatorContext, VulkanAllocator, heap_slot_index};
 use crate::buffer::query_buffer_memory_requirements;
 use crate::error::VulkanError;
 use crate::memory_select::{
-    PoolKey, SlabPlanInput, SlabSizePlan, TilingClass, halve_slab_candidate,
-    plan_slab_or_dedicated, select_memory_type,
+    PoolKey, SlabPlanInput, SlabSizePlan, TilingClass, align_up, halve_slab_candidate,
+    plan_slab_or_dedicated, select_memory_type, select_spillover_memory_type,
 };
 use crate::probe::query_memory_budgets;
 use crate::slab::{DedicatedRequirement, DedicatedResource, MemoryAllocation, MemorySlab};
@@ -22,6 +22,7 @@ struct BackingRequest {
     request_size: u64,
     align: u64,
     device_address: bool,
+    map_host_visible: bool,
     dedicated_resource: Option<DedicatedResource>,
     dedicated_required: bool,
 }
@@ -51,8 +52,9 @@ fn query_image_memory_requirements(
 struct ResourceAllocationRequest {
     reqs: vk::MemoryRequirements,
     role: MemoryRole,
-    is_linear: bool,
+    tiling: TilingClass,
     device_address: bool,
+    map_host_visible: bool,
     dedicated_resource: Option<DedicatedResource>,
     dedicated_required: bool,
 }
@@ -73,8 +75,9 @@ impl VulkanAllocator {
             ResourceAllocationRequest {
                 reqs,
                 role,
-                is_linear: true,
+                tiling: TilingClass::Linear,
                 device_address,
+                map_host_visible: true,
                 dedicated_resource,
                 dedicated_required: dedicated_req.required,
             },
@@ -94,12 +97,79 @@ impl VulkanAllocator {
             ResourceAllocationRequest {
                 reqs,
                 role: MemoryRole::GpuOnly,
-                is_linear: false,
+                tiling: TilingClass::NonLinear,
                 device_address: false,
+                map_host_visible: false,
                 dedicated_resource,
                 dedicated_required: dedicated_req.required,
             },
         )
+    }
+
+    fn build_backing_request(
+        ctx: &AllocatorContext<'_>,
+        req: ResourceAllocationRequest,
+        mem_type: MemoryTypeInfo,
+    ) -> BackingRequest {
+        let atom_size = ctx.capabilities.limits.non_coherent_atom_size.get();
+        let mapped = req.map_host_visible
+            && mem_type
+                .properties
+                .contains(MemoryPropertyFlags::HOST_VISIBLE);
+        let non_coherent_host = mapped
+            && !mem_type
+                .properties
+                .contains(MemoryPropertyFlags::HOST_COHERENT);
+        let align = if non_coherent_host {
+            req.reqs.alignment.max(atom_size)
+        } else {
+            req.reqs.alignment.max(1)
+        };
+        let pool_key = PoolKey::new(
+            mem_type.type_index,
+            req.tiling,
+            req.device_address,
+            mapped,
+            ctx.capabilities.limits.buffer_image_granularity.get(),
+        );
+        BackingRequest {
+            pool_key,
+            mem_type,
+            request_size: req.reqs.size,
+            align,
+            device_address: req.device_address,
+            map_host_visible: req.map_host_visible,
+            dedicated_resource: req.dedicated_resource,
+            dedicated_required: req.dedicated_required,
+        }
+    }
+
+    fn try_allocate_from_slabs(&mut self, req: BackingRequest) -> Option<MemoryAllocation> {
+        if req.dedicated_required {
+            return None;
+        }
+        let pool = self.pools.get_mut(&req.pool_key)?;
+        for slab in pool.slabs.iter_mut().rev() {
+            if let Some(alloc) = slab.allocate(req.pool_key, req.request_size, req.align) {
+                return Some(alloc);
+            }
+        }
+        None
+    }
+
+    fn current_budgets(&mut self, ctx: &AllocatorContext<'_>) -> Option<&[MemoryBudget]> {
+        if !ctx.has_memory_budget {
+            return None;
+        }
+        if self.cached_budgets.is_none() {
+            self.cached_budgets = query_memory_budgets(
+                ctx.instance,
+                ctx.physical_device,
+                ctx.capabilities.memory_heaps.len(),
+                ctx.has_memory_budget,
+            );
+        }
+        self.cached_budgets.as_deref()
     }
 
     fn allocate_for_requirements(
@@ -112,59 +182,79 @@ impl VulkanAllocator {
             req.reqs.memory_type_bits,
             req.role,
         )?;
-        let atom_size = ctx.capabilities.limits.non_coherent_atom_size.get();
-        let non_coherent_host = mem_type
-            .properties
-            .contains(MemoryPropertyFlags::HOST_VISIBLE)
-            && !mem_type
-                .properties
-                .contains(MemoryPropertyFlags::HOST_COHERENT);
-        let effective_align = if non_coherent_host {
-            req.reqs.alignment.max(atom_size)
-        } else {
-            req.reqs.alignment.max(1)
-        };
-
-        let pool_key = PoolKey::new(
-            mem_type.type_index,
-            TilingClass::from_is_linear(req.is_linear),
-            req.device_address,
-            ctx.capabilities.limits.buffer_image_granularity.get(),
-        );
-
-        let drained = self.drain_retired(ctx.device, ctx.completion)?;
-        if drained > 0 {
-            self.queue_pressure_event(PressureCause::AllocationEvent, None, false);
+        if !self.retired.is_empty() {
+            let drained = self.drain_retired(ctx.device, ctx.completion)?;
+            if drained > 0 {
+                self.queue_pressure_event(PressureCause::AllocationEvent, None, false);
+            }
         }
 
-        if !req.dedicated_required
-            && let Some(pool) = self.pools.get_mut(&pool_key)
-        {
-            for slab in &mut pool.slabs {
-                if let Some(alloc) = slab.allocate(pool_key, req.reqs.size, effective_align) {
-                    return Ok(alloc);
+        let primary_req = Self::build_backing_request(ctx, req, mem_type);
+        if let Some(alloc) = self.try_allocate_from_slabs(primary_req) {
+            return Ok(alloc);
+        }
+
+        let spillover = select_spillover_memory_type(
+            &ctx.capabilities.memory_types,
+            req.reqs.memory_type_bits,
+            req.role,
+            mem_type.heap_index,
+        );
+        if let Some(spill_type) = spillover {
+            let atom_size = ctx.capabilities.limits.non_coherent_atom_size.get();
+            let needed =
+                align_up(primary_req.request_size, atom_size).unwrap_or(primary_req.request_size);
+            let mut rem = remaining_heap_budget(self.current_budgets(ctx), mem_type.heap_index);
+            if rem.is_some_and(|avail| avail < needed) {
+                if self.has_reclaimable_backing() {
+                    let (reclaimed, _) =
+                        self.reclaim_empty_slabs(ctx.device, ctx.completion, needed)?;
+                    if reclaimed > 0 {
+                        rem = remaining_heap_budget(self.current_budgets(ctx), mem_type.heap_index);
+                    }
+                }
+                if rem.is_some_and(|avail| avail < needed) {
+                    let spill_req = Self::build_backing_request(ctx, req, spill_type);
+                    if let Some(alloc) = self.try_allocate_from_slabs(spill_req) {
+                        return Ok(alloc);
+                    }
+                    let spill_budgets = self.current_budgets(ctx).map(<[MemoryBudget]>::to_vec);
+                    return self.allocate_new_backing(ctx, spill_req, spill_budgets.as_deref());
                 }
             }
         }
 
-        self.allocate_new_backing(
-            ctx,
-            BackingRequest {
-                pool_key,
-                mem_type,
-                request_size: req.reqs.size,
-                align: effective_align,
-                device_address: req.device_address,
-                dedicated_resource: req.dedicated_resource,
-                dedicated_required: req.dedicated_required,
-            },
-        )
+        let primary_budgets = self.current_budgets(ctx).map(<[MemoryBudget]>::to_vec);
+        match self.allocate_new_backing(ctx, primary_req, primary_budgets.as_deref()) {
+            Ok(alloc) => Ok(alloc),
+            Err(VulkanError::Domain(GfxError::OutOfDeviceMemory { .. })) => {
+                if let Some(spill_type) = spillover {
+                    self.cached_budgets = None;
+                    let spill_req = Self::build_backing_request(ctx, req, spill_type);
+                    if let Some(alloc) = self.try_allocate_from_slabs(spill_req) {
+                        return Ok(alloc);
+                    }
+                    let refreshed = self.current_budgets(ctx).map(<[MemoryBudget]>::to_vec);
+                    self.allocate_new_backing(ctx, spill_req, refreshed.as_deref())
+                } else {
+                    Err(VulkanError::from(GfxError::OutOfDeviceMemory {
+                        requested_bytes: primary_req.request_size,
+                        available_bytes: remaining_heap_budget(
+                            primary_budgets.as_deref(),
+                            mem_type.heap_index,
+                        ),
+                    }))
+                }
+            }
+            Err(err) => Err(err),
+        }
     }
 
     fn allocate_new_backing(
         &mut self,
         ctx: &AllocatorContext<'_>,
         req: BackingRequest,
+        budgets: Option<&[MemoryBudget]>,
     ) -> Result<MemoryAllocation, VulkanError> {
         let heap_idx = heap_slot_index(req.mem_type.heap_index, self.heap_own_allocated.len())?;
         let heap_size = ctx
@@ -189,13 +279,7 @@ impl VulkanAllocator {
             }
         }
 
-        let budgets = query_memory_budgets(
-            ctx.instance,
-            ctx.physical_device,
-            ctx.capabilities.memory_heaps.len(),
-            ctx.has_memory_budget,
-        );
-        let remaining_budget = remaining_heap_budget(budgets.as_deref(), req.mem_type.heap_index);
+        let remaining_budget = remaining_heap_budget(budgets, req.mem_type.heap_index);
         let last_slab_size = self.pools.get(&req.pool_key).and_then(|p| p.last_slab_size);
         let atom_size = ctx.capabilities.limits.non_coherent_atom_size.get();
 
@@ -204,6 +288,7 @@ impl VulkanAllocator {
             atom_size,
             last_slab_size,
             max_memory_allocation_size: ctx.capabilities.limits.max_memory_allocation_size,
+            max_memory_allocation_count: max_allocs,
             heap_size_bytes: heap_size,
             remaining_heap_budget: remaining_budget,
             dedicated_required: req.dedicated_required,
@@ -314,6 +399,7 @@ impl VulkanAllocator {
             slab_size,
             req.mem_type,
             req.device_address,
+            req.map_host_visible,
         )?;
         self.next_slab_id = next_id;
         let Some(alloc) = slab.allocate(req.pool_key, req.request_size, req.align) else {
@@ -340,6 +426,7 @@ impl VulkanAllocator {
             size,
             req.mem_type,
             req.device_address,
+            req.map_host_visible,
             req.dedicated_resource,
         ) {
             Ok(alloc) => alloc,
@@ -359,6 +446,7 @@ impl VulkanAllocator {
                         size,
                         req.mem_type,
                         req.device_address,
+                        req.map_host_visible,
                         req.dedicated_resource,
                     ) {
                         Ok(alloc) => alloc,
@@ -393,6 +481,7 @@ impl VulkanAllocator {
             self.dedicated_bytes = self.dedicated_bytes.saturating_add(bytes);
         }
         self.heap_own_allocated[heap_idx] = self.heap_own_allocated[heap_idx].saturating_add(bytes);
+        self.cached_budgets = None;
         self.queue_pressure_event(PressureCause::AllocationEvent, None, false);
     }
 }

@@ -7,7 +7,9 @@ mod tests;
 use std::collections::{BTreeMap, VecDeque};
 
 use ash::vk;
-use uvr_gfx_core::{GfxError, GpuCapabilities, MemoryPoolStats, PressureCause, SubmissionTicket};
+use uvr_gfx_core::{
+    GfxError, GpuCapabilities, MemoryBudget, MemoryPoolStats, PressureCause, SubmissionTicket,
+};
 
 use crate::error::VulkanError;
 use crate::image_views::{ImageHandles, destroy_image_handles};
@@ -72,6 +74,7 @@ pub struct VulkanAllocator {
     dedicated_bytes: u64,
     live_device_allocations: u32,
     heap_own_allocated: Vec<u64>,
+    cached_budgets: Option<Vec<MemoryBudget>>,
     retired: VecDeque<RetiredResource>,
     pressure_events: Vec<PendingPressureEvent>,
 }
@@ -97,9 +100,18 @@ impl VulkanAllocator {
             dedicated_bytes: 0,
             live_device_allocations: 0,
             heap_own_allocated: vec![0u64; heap_count],
+            cached_budgets: None,
             retired: VecDeque::new(),
             pressure_events: Vec::new(),
         }
+    }
+
+    pub(super) fn has_reclaimable_backing(&self) -> bool {
+        !self.retired.is_empty()
+            || self
+                .pools
+                .values()
+                .any(|pool| pool.slabs.iter().any(|slab| slab.tlsf.is_empty()))
     }
 
     #[must_use]
@@ -240,6 +252,9 @@ impl VulkanAllocator {
             pool.refresh_last_slab_size();
         }
 
+        if released_bytes > 0 {
+            self.cached_budgets = None;
+        }
         Ok((released_bytes, slabs_freed))
     }
 
@@ -288,6 +303,7 @@ impl VulkanAllocator {
                 if let Some(mut slab) = self.release_slab_allocation(pool_key, slab_id, tlsf)? {
                     let bytes = slab.size;
                     slab.destroy(device);
+                    self.cached_budgets = None;
                     return Ok(bytes);
                 }
                 Ok(0)
@@ -302,6 +318,7 @@ impl VulkanAllocator {
                 self.live_device_allocations = self.live_device_allocations.saturating_sub(1);
                 self.heap_own_allocated[heap_idx] =
                     self.heap_own_allocated[heap_idx].saturating_sub(bytes);
+                self.cached_budgets = None;
                 Ok(bytes)
             }
         }
@@ -372,5 +389,6 @@ impl VulkanAllocator {
         self.dedicated_count = 0;
         self.dedicated_bytes = 0;
         self.heap_own_allocated.fill(0);
+        self.cached_budgets = None;
     }
 }
