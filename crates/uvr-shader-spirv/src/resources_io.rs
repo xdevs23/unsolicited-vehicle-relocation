@@ -3,7 +3,7 @@
 use rspirv::dr::{Builder, Operand};
 use spirv::{BuiltIn, Decoration, StorageClass, Word};
 use uvr_shader_core::{
-    BuiltInKind, InterpolationMode, IrModule, IrType, ScalarType, ShaderError, ShaderStage,
+    BuiltInKind, InterpolationMode, IrModule, IrOp, IrType, ScalarType, ShaderError, ShaderStage,
 };
 
 use crate::policy::LoweringPlan;
@@ -278,18 +278,24 @@ fn declare_u32_input_builtin(
     }
 }
 
-pub fn declare_io_and_builtins(
-    builder: &mut Builder,
-    types: &mut TypeCache,
-    module: &IrModule,
-    plan: &LoweringPlan,
-    res: &mut Resources,
-) -> Result<(), ShaderError> {
-    let stage = module.stage;
-    declare_stage_inputs_and_outputs(builder, types, stage, plan, res)?;
+fn collect_needed_loaded_builtins(module: &IrModule, plan: &LoweringPlan) -> Vec<BuiltInKind> {
+    let mesh_w64_lane_from_local_idx =
+        plan.uses_mesh_wave64_local_lane(module.stage, module.wave_size);
+    let needs_hw_subgroup_lane = !mesh_w64_lane_from_local_idx
+        || module.blocks.iter().any(|block| {
+            block
+                .instructions
+                .iter()
+                .any(|inst| matches!(inst.op, IrOp::Subgroup { .. }))
+        });
 
-    let mut need_loaded_builtins: Vec<BuiltInKind> =
-        plan.usage.loaded_builtins.keys().copied().collect();
+    let mut need_loaded_builtins: Vec<BuiltInKind> = plan
+        .usage
+        .loaded_builtins
+        .keys()
+        .copied()
+        .filter(|&kind| kind != BuiltInKind::SubgroupLocalInvocationId || needs_hw_subgroup_lane)
+        .collect();
     if plan.wave_lowering.remaps_invocation_ids() {
         if plan
             .usage
@@ -310,9 +316,23 @@ pub fn declare_io_and_builtins(
     if plan.wave_lowering.padded_tail_threads().is_some() {
         need_loaded_builtins.push(BuiltInKind::LocalInvocationId);
     }
-    if plan.usage.subgroup_usage.full_ops {
+    if plan.usage.subgroup_usage.full_ops && needs_hw_subgroup_lane {
         need_loaded_builtins.push(BuiltInKind::SubgroupLocalInvocationId);
     }
+    need_loaded_builtins
+}
+
+pub fn declare_io_and_builtins(
+    builder: &mut Builder,
+    types: &mut TypeCache,
+    module: &IrModule,
+    plan: &LoweringPlan,
+    res: &mut Resources,
+) -> Result<(), ShaderError> {
+    let stage = module.stage;
+    declare_stage_inputs_and_outputs(builder, types, stage, plan, res)?;
+
+    let need_loaded_builtins = collect_needed_loaded_builtins(module, plan);
 
     for kind in need_loaded_builtins {
         if kind == BuiltInKind::SampleMask {

@@ -6,12 +6,13 @@ use spirv::{LoopControl, SelectionControl};
 use uvr_shader_core::{
     BranchLoweringPolicy, EmissionErrorKind, FragmentOutputTypes, IrModule, LoopControlPolicy,
     LoweringFeatureFlags, LoweringProfile, LoweringTarget, SelectLoweringPolicy, ShaderError,
-    ShaderStage, ValueId,
+    ShaderStage, ValueId, WaveSize,
 };
 
 use crate::policy_precision::compute_relaxed_precision;
 use crate::policy_scan::{ModuleUsage, scan_module};
 use crate::policy_wave::{fits_workgroup_subgroup_limit, resolve_wave_lowering};
+use crate::types::WAVE32_LANES;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EmulateWorkgroupLayout {
@@ -144,6 +145,20 @@ impl LoweringPlan {
     pub const fn use_sample_rate_shading(&self) -> bool {
         self.active_features
             .contains(LoweringFeatureFlags::SAMPLE_RATE_SHADING)
+    }
+
+    #[must_use]
+    pub(crate) const fn uses_mesh_wave64_local_lane(
+        &self,
+        stage: ShaderStage,
+        wave_size: WaveSize,
+    ) -> bool {
+        matches!(stage, ShaderStage::Mesh)
+            && matches!(wave_size, WaveSize::Wave64)
+            && matches!(
+                self.wave_lowering,
+                WaveLowering::RequireNative(WAVE32_LANES)
+            )
     }
 }
 

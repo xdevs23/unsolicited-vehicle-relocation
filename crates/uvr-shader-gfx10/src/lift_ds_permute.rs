@@ -2,7 +2,9 @@
 
 use std::collections::HashMap;
 
-use uvr_shader_core::{BinaryOp, BlockId, IrOp, IrType, ScalarType, SubgroupOp, ValueId, WaveSize};
+use uvr_shader_core::{
+    BinaryOp, BlockId, BuiltInKind, IrOp, IrType, ScalarType, SubgroupOp, ValueId, WaveSize,
+};
 
 use crate::dense_val::DenseValMap;
 use crate::lift::LiftContext;
@@ -103,7 +105,10 @@ fn possible_ones(ctx: &LiftContext<'_>, val: ValueId, memo: &mut LaneBitMemo) ->
             IrOp::Subgroup {
                 op: SubgroupOp::LaneId,
                 ..
-            } => ctx.ssa.wave_size().lanes().saturating_sub(1),
+            }
+            | IrOp::LoadBuiltIn(BuiltInKind::SubgroupLocalInvocationId) => {
+                ctx.ssa.wave_size().lanes().saturating_sub(1)
+            }
             IrOp::Bitcast { value } => possible_ones(ctx, value, memo),
             IrOp::Binary {
                 op: BinaryOp::BitAnd,
@@ -218,7 +223,8 @@ fn preserves_lane_bit5(
             IrOp::Subgroup {
                 op: SubgroupOp::LaneId,
                 ..
-            } => bit == 5,
+            }
+            | IrOp::LoadBuiltIn(BuiltInKind::SubgroupLocalInvocationId) => bit == 5,
             IrOp::Bitcast { value } => preserves_lane_bit5(ctx, value, bit, memo),
             IrOp::Binary {
                 op: BinaryOp::Shl,

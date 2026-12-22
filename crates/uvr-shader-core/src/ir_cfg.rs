@@ -158,7 +158,8 @@ pub(crate) fn trivial_phi_value(
     unique
 }
 
-pub(crate) fn block_successors(block: &IrBlock) -> Vec<BlockId> {
+#[must_use]
+pub fn block_successors(block: &IrBlock) -> Vec<BlockId> {
     let Some(last) = block.instructions.last() else {
         return Vec::new();
     };

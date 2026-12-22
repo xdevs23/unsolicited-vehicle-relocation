@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use uvr_shader_core::ir_cfg::block_successors;
 use uvr_shader_core::{AtomicOp, BlockId, IrBlock, IrModule, IrOp, IrType, ScalarType, ValueId};
 
 pub fn collect_const_scalars(ordered_blocks: &[&IrBlock]) -> BTreeMap<ValueId, (ScalarType, u64)> {
@@ -72,25 +73,6 @@ pub fn find_block_loop_merge(block: &IrBlock) -> Option<(BlockId, BlockId)> {
     })
 }
 
-fn block_branch_targets(block: &IrBlock) -> Vec<BlockId> {
-    let mut targets = Vec::new();
-    for inst in &block.instructions {
-        match inst.op {
-            IrOp::Branch { target } => targets.push(target),
-            IrOp::BranchConditional {
-                true_target,
-                false_target,
-                ..
-            } => {
-                targets.push(true_target);
-                targets.push(false_target);
-            }
-            _ => {}
-        }
-    }
-    targets
-}
-
 fn block_merge_targets(block: &IrBlock) -> Vec<BlockId> {
     let mut targets = Vec::new();
     for inst in &block.instructions {
@@ -112,7 +94,7 @@ fn block_merge_targets(block: &IrBlock) -> Vec<BlockId> {
     targets
 }
 
-pub fn order_blocks_rpo(module: &IrModule) -> Vec<&IrBlock> {
+pub fn order_reachable_blocks_rpo(module: &IrModule) -> Vec<&IrBlock> {
     let by_id: BTreeMap<BlockId, &IrBlock> = module.blocks.iter().map(|b| (b.id, b)).collect();
     let mut visited = BTreeSet::new();
     let mut postorder = Vec::with_capacity(module.blocks.len());
@@ -131,7 +113,7 @@ pub fn order_blocks_rpo(module: &IrModule) -> Vec<&IrBlock> {
         }
         stack.push((id, true));
         if let Some(block) = by_id.get(&id) {
-            for succ in block_branch_targets(block) {
+            for succ in block_successors(block) {
                 if by_id.contains_key(&succ) && !visited.contains(&succ) {
                     stack.push((succ, false));
                 }
@@ -140,10 +122,16 @@ pub fn order_blocks_rpo(module: &IrModule) -> Vec<&IrBlock> {
     }
     postorder.reverse();
 
-    let mut ordered: Vec<&IrBlock> = postorder
+    postorder
         .into_iter()
         .filter_map(|id| by_id.get(&id).copied())
-        .collect();
+        .collect()
+}
+
+pub fn order_blocks_rpo(module: &IrModule) -> Vec<&IrBlock> {
+    let by_id: BTreeMap<BlockId, &IrBlock> = module.blocks.iter().map(|b| (b.id, b)).collect();
+    let mut ordered = order_reachable_blocks_rpo(module);
+    let mut visited: BTreeSet<BlockId> = ordered.iter().map(|b| b.id).collect();
 
     let mut idx = 0;
     while idx < ordered.len() {

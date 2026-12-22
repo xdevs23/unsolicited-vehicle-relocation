@@ -39,6 +39,7 @@ pub struct Emitter<'a> {
     pub resources: Resources,
     pub values: BTreeMap<ValueId, (IrType, EmittedValue)>,
     pub dual_values: BTreeSet<ValueId>,
+    pub non_uniform_barrier_blocks: BTreeSet<BlockId>,
     pub const_ints: BTreeMap<ValueId, (ScalarType, u64)>,
     pub u64_add_const: BTreeMap<ValueId, (ValueId, u64)>,
     pub entry_labels: BTreeMap<BlockId, Word>,

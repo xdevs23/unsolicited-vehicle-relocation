@@ -9,7 +9,9 @@ use uvr_shader_core::{
 };
 
 use crate::decoder::decode_program;
-use crate::opcodes::{SOP1_OP_SETPC_B64, SOPP_OP_ENDPGM, VOP_NOP};
+use crate::opcodes::{
+    SOP1_OP_SETPC_B64, SOPP_OP_ENDPGM, VOP_NOP, VOP3_MBCNT_HI_U32_B32, VOP3_MBCNT_LO_U32_B32,
+};
 use crate::register;
 
 fn encode_sopp(op: u8, simm16: i16) -> u32 {
@@ -409,4 +411,37 @@ fn unresolved_setpc_stops_decode_before_trailing_data() {
     };
     assert_eq!(decoded.instructions.len(), 1);
     assert_eq!(decoded.instructions[0].pc, 0);
+}
+
+#[test]
+fn mesh_mbcnt_lifts_using_subgroup_local_invocation_id_builtin() {
+    let vop3 = |op: u16, vdst: u8, src0: u16, src1: u16| -> [u32; 2] {
+        [
+            (0x35u32 << 26) | (u32::from(op) << 16) | u32::from(vdst),
+            (u32::from(src1) << 9) | u32::from(src0),
+        ]
+    };
+    let mut words = Vec::new();
+    words.extend_from_slice(&vop3(VOP3_MBCNT_LO_U32_B32, 0, 193, 128));
+    words.extend_from_slice(&vop3(VOP3_MBCNT_HI_U32_B32, 0, 193, 256));
+    words.extend_from_slice(&encode_ds(0x0D, 0, 0, 0, 0));
+    words.push(encode_sopp(SOPP_OP_ENDPGM, 0));
+
+    let mesh = MeshContract {
+        threads: 128,
+        max_vertices: 64,
+        max_primitives: 32,
+        topology: MeshOutputTopology::Triangles,
+        lds_bytes: 256,
+        mesh_stride: 64,
+        outputs: Vec::new(),
+    };
+    let container = build_ngg_mesh_container(mesh, &words);
+    let module = lift_mesh(&container, None);
+    assert_eq!(module.wave_size, WaveSize::Wave64);
+    assert!(module.blocks.iter().any(|b| {
+        b.instructions
+            .iter()
+            .any(|i| i.op == IrOp::LoadBuiltIn(BuiltInKind::SubgroupLocalInvocationId))
+    }));
 }

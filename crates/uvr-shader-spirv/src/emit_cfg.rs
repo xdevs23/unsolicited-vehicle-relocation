@@ -10,6 +10,7 @@ use uvr_shader_core::{
     SpirvBinary,
 };
 
+use crate::barrier_uniformity::compute_non_uniform_barrier_blocks;
 use crate::cfg_order::{
     block_splits_inline, collect_const_scalars, find_block_loop_merge, order_blocks_rpo,
 };
@@ -430,6 +431,7 @@ pub fn emit_module_with_profile(
     };
     let const_ints = collect_const_scalars(&ordered_blocks);
     let u64_add_const = collect_u64_add_const(&ordered_blocks, &const_ints);
+    let non_uniform_barrier_blocks = compute_non_uniform_barrier_blocks(module);
 
     let mut emitter = Emitter {
         stage,
@@ -440,6 +442,7 @@ pub fn emit_module_with_profile(
         resources,
         values: BTreeMap::new(),
         dual_values,
+        non_uniform_barrier_blocks,
         const_ints,
         u64_add_const,
         entry_labels,

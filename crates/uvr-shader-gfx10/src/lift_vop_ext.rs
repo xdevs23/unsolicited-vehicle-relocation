@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT
 
 use uvr_shader_core::{
-    BinaryOp, BlockId, ComparePredicate, IrOp, IrType, ScalarType, ShaderError, SubgroupOp,
-    UnaryOp, ValueId, WaveSize,
+    BinaryOp, BlockId, BuiltInKind, ComparePredicate, IrOp, IrType, ScalarType, ShaderError,
+    ShaderStage, SubgroupOp, UnaryOp, ValueId, WaveSize,
 };
 
 use crate::lift::LiftContext;
@@ -112,16 +112,8 @@ pub fn eval_vopc_class(
     let qnan_bits = emit_bin(ctx, block, int_sc, BinaryOp::BitAnd, mant, c_qnan);
     let is_qnan = emit_cmp(ctx, block, ComparePredicate::Ne, qnan_bits, zero_i);
 
-    let c0 = ctx.ssa.emit_const(ScalarType::U32, 0);
-    let c1 = ctx.ssa.emit_const(ScalarType::U32, 1);
-    let c2 = ctx.ssa.emit_const(ScalarType::U32, 2);
-    let c3 = ctx.ssa.emit_const(ScalarType::U32, 3);
-    let c4 = ctx.ssa.emit_const(ScalarType::U32, 4);
-    let c5 = ctx.ssa.emit_const(ScalarType::U32, 5);
-    let c6 = ctx.ssa.emit_const(ScalarType::U32, 6);
-    let c7 = ctx.ssa.emit_const(ScalarType::U32, 7);
-    let c8 = ctx.ssa.emit_const(ScalarType::U32, 8);
-    let c9 = ctx.ssa.emit_const(ScalarType::U32, 9);
+    let [c0, c1, c2, c3, c4, c5, c6, c7, c8, c9] =
+        [0, 1, 2, 3, 4, 5, 6, 7, 8, 9].map(|n| ctx.ssa.emit_const(ScalarType::U32, n));
 
     let nan_idx = emit_sel(ctx, block, ScalarType::U32, is_qnan, c1, c0);
     let inf_idx = emit_sel(ctx, block, ScalarType::U32, sign, c2, c9);
@@ -258,6 +250,37 @@ fn lift_vop_movrel(ctx: &mut LiftContext<'_>, block: BlockId, args: &VopArgs) {
     }
 }
 
+fn is_all_ones_u32(ctx: &LiftContext<'_>, val: ValueId) -> bool {
+    let full = u64::from(u32::MAX);
+    if ctx.ssa.const_bits(val) == Some(full) {
+        return true;
+    }
+    let Some(&IrOp::Convert { value: inner }) = ctx.ssa.inst_op(val) else {
+        return false;
+    };
+    if let Some(bits) = ctx.ssa.const_bits(inner) {
+        return (bits & full) == full;
+    }
+    matches!(
+        ctx.ssa.inst_op(inner),
+        Some(&IrOp::Binary { op: BinaryOp::ShrLogical, lhs, rhs })
+            if ctx.ssa.const_bits(rhs) == Some(32)
+                && ctx.ssa.const_bits(lhs).is_some_and(|b| (b >> 32) == full)
+    )
+}
+
+fn is_mbcnt_lo_full_acc(ctx: &mut LiftContext<'_>, block: BlockId, src1: ValueId) -> bool {
+    if ctx.ssa.is_mbcnt_lo_full(src1) {
+        return true;
+    }
+    if let Some(&IrOp::Select { cond, if_true, .. }) = ctx.ssa.inst_op(src1)
+        && ctx.ssa.is_mbcnt_lo_full(if_true)
+    {
+        return ctx.active_lane_predicate(block) == Some(cond);
+    }
+    false
+}
+
 fn lift_vop_mbcnt(ctx: &mut LiftContext<'_>, block: BlockId, args: &VopArgs, is_hi: bool) {
     let src0 = ctx.eval_src(block, args.src0, ScalarType::U32);
     let src1 = ctx.eval_src(
@@ -265,23 +288,30 @@ fn lift_vop_mbcnt(ctx: &mut LiftContext<'_>, block: BlockId, args: &VopArgs, is_
         args.src1.unwrap_or(SrcOperand::InlineInt(0)),
         ScalarType::U32,
     );
-    let lane = ctx.emit_lane_id();
-    let full_mask = ctx.ssa.const_bits(src0) == Some(u64::from(u32::MAX));
+    let full_mask = is_all_ones_u32(ctx, src0);
     let zero_acc = ctx.ssa.const_bits(src1) == Some(0);
     if full_mask {
         if !is_hi && zero_acc && ctx.ssa.wave_size() == WaveSize::Wave32 {
+            let lane = ctx.emit_lane_id();
             ctx.write_vgpr(block, args.vdst, lane);
             return;
         }
-        if is_hi && ctx.ssa.is_mbcnt_lo_full(src1) {
+        if is_hi && is_mbcnt_lo_full_acc(ctx, block, src1) {
+            let lane = if ctx.container.stage == ShaderStage::Mesh {
+                ctx.ssa.emit(
+                    block,
+                    IrType::Scalar(ScalarType::U32),
+                    IrOp::LoadBuiltIn(BuiltInKind::SubgroupLocalInvocationId),
+                )
+            } else {
+                ctx.emit_lane_id()
+            };
             ctx.write_vgpr(block, args.vdst, lane);
             return;
         }
     }
-    let c0 = ctx.ssa.emit_const(ScalarType::U32, 0);
-    let c1 = ctx.ssa.emit_const(ScalarType::U32, 1);
-    let c31 = ctx.ssa.emit_const(ScalarType::U32, 31);
-    let c32 = ctx.ssa.emit_const(ScalarType::U32, 32);
+    let lane = ctx.emit_lane_id();
+    let [c0, c1, c31, c32] = [0, 1, 31, 32].map(|n| ctx.ssa.emit_const(ScalarType::U32, n));
     let all_ones = ctx.ssa.emit_const(ScalarType::U32, u64::from(u32::MAX));
     let upper_half = emit_cmp(ctx, block, ComparePredicate::Ge, lane, c32);
     let shift = emit_bin(ctx, block, ScalarType::U32, BinaryOp::BitAnd, lane, c31);
@@ -321,11 +351,7 @@ fn lift_vop_permlane(ctx: &mut LiftContext<'_>, block: BlockId, args: &VopArgs, 
         ScalarType::U32,
     );
     let lane = ctx.emit_lane_id();
-    let c2 = ctx.ssa.emit_const(ScalarType::U32, 2);
-    let c7 = ctx.ssa.emit_const(ScalarType::U32, 7);
-    let c8 = ctx.ssa.emit_const(ScalarType::U32, 8);
-    let c15 = ctx.ssa.emit_const(ScalarType::U32, 15);
-    let c16 = ctx.ssa.emit_const(ScalarType::U32, 16);
+    let [c2, c7, c8, c15, c16] = [2, 7, 8, 15, 16].map(|n| ctx.ssa.emit_const(ScalarType::U32, n));
     let row_mask = ctx.ssa.emit_const(ScalarType::U32, u64::from(!15u32));
 
     let row_lane = emit_bin(ctx, block, ScalarType::U32, BinaryOp::BitAnd, lane, c15);

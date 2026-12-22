@@ -472,7 +472,18 @@ impl Emitter<'_> {
                 packed_indices,
                 predicate,
             } => self.emit_store_mesh_primitive(*packed_indices, *predicate)?,
-            IrOp::Barrier { execution, memory } => self.emit_barrier(*execution, *memory)?,
+            IrOp::Barrier { execution, memory } => {
+                let effective_exec = if *execution == Some(MemoryScope::Workgroup)
+                    && self
+                        .non_uniform_barrier_blocks
+                        .contains(&self.current_block)
+                {
+                    None
+                } else {
+                    *execution
+                };
+                self.emit_barrier(effective_exec, *memory)?;
+            }
             IrOp::Demote { predicate } => self.emit_demote(*predicate)?,
             _ => return Ok(false),
         }

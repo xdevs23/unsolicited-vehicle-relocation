@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #![forbid(unsafe_code)]
 
+mod barrier_uniformity;
 mod cfg_order;
 mod dual_analysis;
 mod emit_alu;
@@ -51,6 +52,8 @@ mod tests;
 #[cfg(test)]
 mod tests_alu;
 #[cfg(test)]
+mod tests_barrier_uniformity;
+#[cfg(test)]
 mod tests_bindings_and_ops;
 #[cfg(test)]
 mod tests_buffer_stride;
@@ -74,6 +77,8 @@ mod tests_image_query;
 mod tests_image_validation;
 #[cfg(test)]
 mod tests_mesh;
+#[cfg(test)]
+mod tests_mesh_lane_id;
 #[cfg(test)]
 mod tests_profile_control_flow;
 #[cfg(test)]

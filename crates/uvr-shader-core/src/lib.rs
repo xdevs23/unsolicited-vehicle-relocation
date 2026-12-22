@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 pub mod error;
 pub mod ir;
-mod ir_cfg;
+pub mod ir_cfg;
 mod ir_const_bits;
 mod ir_const_eval;
 mod ir_const_float;

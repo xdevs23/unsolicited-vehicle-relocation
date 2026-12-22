@@ -7,7 +7,7 @@ use uvr_shader_core::{
 
 use crate::emit_ops::Emitter;
 use crate::policy::WaveLowering;
-use crate::types::{EmittedValue, WAVE32_LANES};
+use crate::types::{EmittedValue, WAVE32_LANES, WAVE64_LANES};
 
 const fn is_same_width_32bit_fragment_bitcast(src: IrType, dst: IrType) -> bool {
     match (src, dst) {
@@ -235,11 +235,44 @@ impl Emitter<'_> {
         Ok(EmittedValue::Single(converted))
     }
 
+    fn emit_mesh_wave64_narrowed_lane_id(
+        &mut self,
+        result_type: IrType,
+    ) -> Result<EmittedValue, ShaderError> {
+        let Some(&(local_idx_var, _)) = self
+            .resources
+            .loaded_builtins
+            .get(&BuiltInKind::LocalInvocationIndex)
+        else {
+            return Err(self.err(EmissionErrorKind::UnsupportedOperation));
+        };
+        let u32_ty = self.types.scalar_ty(&mut self.builder, ScalarType::U32);
+        let local_idx = self
+            .builder
+            .load(u32_ty, None, local_idx_var, None, [])
+            .map_err(|_| self.err(EmissionErrorKind::BuilderFailed))?;
+        let mask = self.types.const_u32(&mut self.builder, WAVE64_LANES - 1);
+        let lane64 = self
+            .builder
+            .bitwise_and(u32_ty, None, local_idx, mask)
+            .map_err(|_| self.err(EmissionErrorKind::BuilderFailed))?;
+        let converted =
+            self.emit_bitcast_word(IrType::Scalar(ScalarType::U32), result_type, lane64)?;
+        Ok(EmittedValue::Single(converted))
+    }
+
     pub fn emit_load_builtin(
         &mut self,
         kind: BuiltInKind,
         result_type: IrType,
     ) -> Result<EmittedValue, ShaderError> {
+        if self
+            .plan
+            .uses_mesh_wave64_local_lane(self.stage, self.module.wave_size)
+            && kind == BuiltInKind::SubgroupLocalInvocationId
+        {
+            return self.emit_mesh_wave64_narrowed_lane_id(result_type);
+        }
         match self.plan.wave_lowering {
             WaveLowering::EmulateWave64OnWave32(layout) => {
                 let u32_ty = self.types.scalar_ty(&mut self.builder, ScalarType::U32);

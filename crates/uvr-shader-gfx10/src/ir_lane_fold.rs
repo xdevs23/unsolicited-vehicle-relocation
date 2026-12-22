@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT
 
 use uvr_shader_core::{
-    BinaryOp, BlockId, ComparePredicate, IrInst, IrModule, IrOp, IrType, ScalarType, ShaderStage,
-    SubgroupOp, UnaryOp, ValueId,
+    BinaryOp, BlockId, BuiltInKind, ComparePredicate, IrInst, IrModule, IrOp, IrType, ScalarType,
+    ShaderStage, SubgroupOp, UnaryOp, ValueId,
 };
 
 use crate::dense_val::{DenseValMap, DenseValSet};
@@ -112,12 +112,13 @@ impl FoldContext {
 
     fn push_scalar(&mut self, scalar: ScalarType, op: IrOp, out: &mut Vec<IrInst>) -> ValueId {
         let id = self.alloc_id();
+        let ty = IrType::Scalar(scalar);
         out.push(IrInst {
             result: Some(id),
-            result_type: IrType::Scalar(scalar),
+            result_type: ty,
             op,
         });
-        self.val_types.insert(id, IrType::Scalar(scalar));
+        self.val_types.insert(id, ty);
         id
     }
 
@@ -144,14 +145,11 @@ impl FoldContext {
         if let Some(folded) = self.fold_bool_not(value) {
             return folded;
         }
-        let id = self.push_scalar(
-            ScalarType::Bool,
-            IrOp::Unary {
-                op: UnaryOp::Not,
-                value,
-            },
-            out,
-        );
+        let op = IrOp::Unary {
+            op: UnaryOp::Not,
+            value,
+        };
+        let id = self.push_scalar(ScalarType::Bool, op, out);
         self.bool_not.insert(id, value);
         id
     }
@@ -198,6 +196,17 @@ impl FoldContext {
             .or_else(|| map.get(rhs).filter(|_| self.try_const_bit(lhs, expected)))
     }
 
+    fn push_bin(
+        &mut self,
+        scalar: ScalarType,
+        op: BinaryOp,
+        lhs: ValueId,
+        rhs: ValueId,
+        out: &mut Vec<IrInst>,
+    ) -> ValueId {
+        self.push_scalar(scalar, IrOp::Binary { op, lhs, rhs }, out)
+    }
+
     fn emit_opaque_lane_bit(
         &mut self,
         block: BlockId,
@@ -214,24 +223,8 @@ impl FoldContext {
             ScalarType::U64 => (self.cache.lane_u64?, self.cache.u64_1?, self.cache.u64_0?),
             _ => return None,
         };
-        let shifted = self.push_scalar(
-            scalar,
-            IrOp::Binary {
-                op: BinaryOp::ShrLogical,
-                lhs: mask,
-                rhs: lane,
-            },
-            out,
-        );
-        let bit = self.push_scalar(
-            scalar,
-            IrOp::Binary {
-                op: BinaryOp::BitAnd,
-                lhs: shifted,
-                rhs: one,
-            },
-            out,
-        );
+        let shifted = self.push_bin(scalar, BinaryOp::ShrLogical, mask, lane, out);
+        let bit = self.push_bin(scalar, BinaryOp::BitAnd, shifted, one, out);
         let cmp = IrOp::Compare {
             predicate: ComparePredicate::Ne,
             lhs: bit,
@@ -306,10 +299,7 @@ impl FoldContext {
                 self.record_mask_def(res, MaskDef::ConstBool(false), false);
             }
             (ScalarType::U64, 1) => set_if_none(&mut self.cache.u64_1, res),
-            (ScalarType::U32, b) if b == u64::from(u32::MAX) => {
-                self.record_mask_def(res, MaskDef::ConstBool(true), false);
-            }
-            (ScalarType::U64, u64::MAX) => {
+            (ScalarType::U32, 0xFFFF_FFFF) | (ScalarType::U64, u64::MAX) => {
                 self.record_mask_def(res, MaskDef::ConstBool(true), false);
             }
             _ => {}
@@ -411,23 +401,26 @@ impl FoldContext {
                     self.record_const(res, s, *bits);
                 }
             }
-            IrOp::Subgroup { op, args } => match (op, args.as_slice()) {
-                (SubgroupOp::LaneId, _) => {
-                    self.lane_ids.insert(res);
-                    set_if_none(&mut self.cache.lane_u32, res);
+            IrOp::Subgroup {
+                op: SubgroupOp::LaneId,
+                ..
+            }
+            | IrOp::LoadBuiltIn(BuiltInKind::SubgroupLocalInvocationId) => {
+                self.lane_ids.insert(res);
+                set_if_none(&mut self.cache.lane_u32, res);
+            }
+            IrOp::Subgroup {
+                op: SubgroupOp::Ballot,
+                args,
+            } if args.len() == 1 => {
+                let pred = self.resolve(args[0]);
+                if self.val_types.get(pred) == Some(IrType::Scalar(ScalarType::Bool))
+                    && (self.const_ints.get(pred).is_none()
+                        || (self.all_lanes_active_at_entry && pred == self.const_true))
+                {
+                    self.record_mask_def(res, MaskDef::Ballot(pred), true);
                 }
-                (SubgroupOp::Ballot, [pred]) => {
-                    let pred = self.resolve(*pred);
-                    if self.val_types.get(pred) == Some(IrType::Scalar(ScalarType::Bool)) {
-                        let is_const = self.const_ints.get(pred).is_some();
-                        if !is_const || (self.all_lanes_active_at_entry && pred == self.const_true)
-                        {
-                            self.record_mask_def(res, MaskDef::Ballot(pred), true);
-                        }
-                    }
-                }
-                _ => {}
-            },
+            }
             IrOp::Convert { value } if self.lane_ids.contains(self.resolve(*value)) => {
                 self.lane_ids.insert(res);
                 if inst.result_type == IrType::Scalar(ScalarType::U64) {
