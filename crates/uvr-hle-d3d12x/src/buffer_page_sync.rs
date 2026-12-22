@@ -15,7 +15,7 @@ use self::collect::{ArmedCandidateTrack, CollectedSyncWork, collect_sync_chunks}
 use self::resolve::{ResolvedChunk, adjacent_flush_bytes, resolve_chunk};
 use crate::buffer_dirty_track::{
     ArmedPageSpan, BufferArmedCommit, BufferSyncCommits, UmaDirtyTracker, is_page_remapped_since,
-    update_armed_spans,
+    update_armed_spans, update_remapped_spans,
 };
 use crate::error::D3D12XError;
 use crate::parallel_work::{run_indexed_parallel, worker_count};
@@ -295,6 +295,30 @@ pub(crate) fn commit_uma_buffer_sync(
                 commit.synced_epoch,
             );
         }
+    }
+}
+
+pub(crate) fn record_gpu_written_buffer_pages(
+    tables: &mut ObjectTables,
+    dev_handle: u64,
+    buf: BufferHandle,
+    page_ranges: &[(u64, u64)],
+) {
+    if page_ranges.is_empty() {
+        return;
+    }
+    let Some(dev) = tables.devices.get_mut(&dev_handle) else {
+        return;
+    };
+    let sync = dev.buffer_sync.entry(buf).or_default();
+    if let Some(next_seq) = sync.remap_seq.checked_add(1) {
+        sync.remap_seq = next_seq;
+        update_remapped_spans(&mut sync.remapped_runs, page_ranges, next_seq);
+    } else {
+        sync.dirty_generation = sync.dirty_generation.wrapping_add(1);
+        sync.remap_seq = 0;
+        sync.remapped_runs.clear();
+        Arc::make_mut(&mut sync.armed_runs).clear();
     }
 }
 

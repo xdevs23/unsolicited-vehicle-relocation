@@ -367,3 +367,76 @@ fn plan_raw_uma_heap_spans_eliminates_duplicate_overlapping_spans_and_extra_span
         buffer: buffer_handle(3),
     }));
 }
+
+#[test]
+fn copy_memory_flushes_raw_uma_heap_source_without_bound_resource_heap() {
+    let (module, mock, dev) = setup_module();
+    let heap_mem = new_guest_buf(4 * 32);
+    let (res_heap, heap_cpu, _) = create_live_resource_heap(&module, dev, 4, &heap_mem);
+    let (raw_mem, raw_va, raw_off) = new_page_aligned_guest_buf(2);
+    assert!(raw_mem.write_at(raw_off, &[0x41u8; 4096]));
+    write_cbv_live(&module, dev, raw_va, 4096, heap_cpu);
+
+    let pso = create_comp_pso(&module, dev, HEAP_MARKER);
+    let (queue, alloc, cmd) = create_queue_alloc_cmd(&module, dev, pso);
+    bind_heap_on_cmd(&module, cmd, res_heap);
+    ok_slot(&module, cmd, 14, &[1, 1, 1]);
+    ok_slot(&module, cmd, 9, &[]);
+    submit_list_live(&module, queue, cmd);
+
+    let dst_mem = new_guest_buf(4096);
+    let dst_desc = crate::abi::D3D12ResourceDesc {
+        dimension: crate::abi::D3D12_RESOURCE_DIMENSION_BUFFER,
+        width: 4096,
+        height: 1,
+        depth_or_array_size: 1,
+        mip_levels: 1,
+        sample_desc: crate::abi::DxgiSampleDesc {
+            count: 1,
+            quality: 0,
+        },
+        layout: 1,
+        ..crate::abi::D3D12ResourceDesc::default()
+    };
+    let mut out = 0u64;
+    let dst_res = crate::tests::create_com_obj(
+        &module,
+        dev,
+        133,
+        &[
+            dst_mem.addr(),
+            crate::tests::ptr_u64(&raw const dst_desc),
+            0,
+            0,
+            0,
+            crate::tests::ptr_u64(&raw mut out),
+        ],
+    );
+
+    let uploads_before = mock.snapshot().uploads.len();
+    assert!(raw_mem.write_at(raw_off, &[0x7Cu8; 64]));
+    let alloc_p = crate::tests::make_proxy(
+        uvr_bridge_abi::ComInterfaceId::D3D12CommandAllocator,
+        alloc.handle,
+    );
+    ok_slot(
+        &module,
+        cmd,
+        10,
+        &[crate::tests::ptr_u64(&raw const alloc_p), 0],
+    );
+    ok_slot(&module, cmd, 62, &[dst_mem.addr(), raw_va, 64, 0]);
+    ok_slot(&module, cmd, 9, &[]);
+    submit_list_live(&module, queue, cmd);
+
+    let snap = mock.snapshot();
+    assert!(
+        snap.uploads[uploads_before..]
+            .iter()
+            .any(|(_, off, data)| *off == 0 && data.starts_with(&[0x7Cu8; 64]))
+    );
+    for obj in [dst_res, cmd, alloc, queue, pso, res_heap, dev] {
+        module.release_com(obj.iface_id, obj.handle);
+    }
+    module.shutdown();
+}

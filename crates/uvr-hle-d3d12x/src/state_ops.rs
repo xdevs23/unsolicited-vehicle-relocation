@@ -9,6 +9,7 @@ use uvr_gfx_core::{
 };
 
 use crate::error::D3D12XError;
+use crate::queue_ops_query::QueryType;
 use crate::state::{CommandListState, ObjectMeta};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -370,6 +371,17 @@ pub enum RecordedCmdOp {
     WriteValue {
         address: u64,
         kind: RecordedWriteValue,
+    },
+    CopyMemoryVa {
+        dst_va: u64,
+        src_va: u64,
+        size_bytes: u64,
+    },
+    ResolveQueryData {
+        query_type: QueryType,
+        num_queries: u32,
+        dst_resource: u64,
+        dst_offset: u64,
     },
 }
 

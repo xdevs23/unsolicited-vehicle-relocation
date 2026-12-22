@@ -301,13 +301,13 @@ impl TelemetrySink for RecordingMissingApiSink {
 }
 
 #[test]
-fn cmdlist_slot_129_records_and_lowers_all_to_all_memory_barrier_without_trapping() {
-    let h = DrawHarness::new(b"slot129_vs");
+fn cmdlist_barrier_slot_131_lowers_barrier_and_slot_83_traps() {
+    let h = DrawHarness::new(b"slot131_vs");
     let sink = Arc::new(RecordingMissingApiSink::new());
     h.module
         .attach_telemetry(Arc::clone(&sink) as Arc<dyn TelemetrySink>);
 
-    let cs_bc = make_dummy_dxbc(&[(b"SHEX", b"slot129_cs")]);
+    let cs_bc = make_dummy_dxbc(&[(b"SHEX", b"slot131_cs")]);
     let cs_desc = D3D12ComputePipelineStateDescRaw {
         cs: bytecode_ref(&cs_bc),
         ..D3D12ComputePipelineStateDescRaw::default()
@@ -323,11 +323,17 @@ fn cmdlist_slot_129_records_and_lowers_all_to_all_memory_barrier_without_trappin
     ok_slot(&h.module, h.cmd, 25, &[ptr_u64(&raw const comp_proxy)]);
     ok_slot(&h.module, h.cmd, 14, &[2, 1, 1]);
 
-    let barrier_res = h.module.invoke_com(h.cmd.iface_id, h.cmd.handle, 129, &[]);
+    let barrier_res = h.module.invoke_com(h.cmd.iface_id, h.cmd.handle, 131, &[]);
     assert_eq!(barrier_res.status, ApiStatus::Ok);
     assert_eq!(barrier_res.return_value, HRESULT_S_OK);
 
     ok_slot(&h.module, h.cmd, 14, &[3, 1, 1]);
+
+    let trap_res = h
+        .module
+        .invoke_com(h.cmd.iface_id, h.cmd.handle, 83, &[1, 1, 1]);
+    assert_eq!(trap_res.status, ApiStatus::Ok);
+    assert_eq!(trap_res.return_value, HRESULT_E_NOTIMPL);
 
     ok_slot(&h.module, h.cmd, 9, &[]);
     let cmd_proxy = make_proxy(ComInterfaceId::D3D12GraphicsCommandList, h.cmd.handle);
@@ -363,14 +369,20 @@ fn cmdlist_slot_129_records_and_lowers_all_to_all_memory_barrier_without_trappin
             }),
         ]
     );
-    assert_eq!(sink.snapshot(), Vec::new());
+    assert_eq!(
+        sink.snapshot(),
+        vec![(
+            MissingApiKind::TrapSlot,
+            Some("ID3D12GraphicsCommandList::slot_83".to_owned()),
+        )]
+    );
 
     h.module.release_com(comp_pso.iface_id, comp_pso.handle);
     h.release();
-    assert_direct_slot_129_recorded_ops(&cs_desc);
+    assert_direct_slot_131_recorded_ops(&cs_desc);
 }
 
-fn assert_direct_slot_129_recorded_ops(cs_desc: &D3D12ComputePipelineStateDescRaw) {
+fn assert_direct_slot_131_recorded_ops(cs_desc: &D3D12ComputePipelineStateDescRaw) {
     let mut dt = DirectTables::new();
     let dt_dev = dt.create_device(None, None);
     let mut dt_out = 0u64;
@@ -391,7 +403,7 @@ fn assert_direct_slot_129_recorded_ops(cs_desc: &D3D12ComputePipelineStateDescRa
         ],
     );
     dt.ok_slot(dt_cmd, 14, &[2, 1, 1]);
-    dt.ok_slot(dt_cmd, 129, &[]);
+    dt.ok_slot(dt_cmd, 131, &[]);
     dt.ok_slot(dt_cmd, 14, &[3, 1, 1]);
     let Some(cmd_state) = dt.tables.command_lists.get(&dt_cmd.handle) else {
         panic!("missing command list");
@@ -422,11 +434,15 @@ fn cmdlist_slot_129_rejects_closed_command_list_and_unknown_handle() {
     let h = DrawHarness::new(b"slot129_err_vs");
     ok_slot(&h.module, h.cmd, 9, &[]);
 
-    let closed_res = h.module.invoke_com(h.cmd.iface_id, h.cmd.handle, 129, &[]);
+    let closed_res = h
+        .module
+        .invoke_com(h.cmd.iface_id, h.cmd.handle, 129, &[1, 1, 1]);
     assert_eq!(closed_res.status, ApiStatus::Ok);
     assert_eq!(closed_res.return_value, HRESULT_E_INVALIDARG);
 
-    let unknown_res = h.module.invoke_com(h.cmd.iface_id, 0xDEAD_BEEF, 129, &[]);
+    let unknown_res = h
+        .module
+        .invoke_com(h.cmd.iface_id, 0xDEAD_BEEF, 129, &[1, 1, 1]);
     assert_eq!(unknown_res.status, ApiStatus::Ok);
     assert_eq!(unknown_res.return_value, HRESULT_E_FAIL);
 

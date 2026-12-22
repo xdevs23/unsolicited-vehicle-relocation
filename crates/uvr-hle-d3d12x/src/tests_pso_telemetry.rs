@@ -404,7 +404,7 @@ fn record_mesh_list(fx: &TelemetryFixture, cmd: CreatedComObject) {
             vec![1, ptr_u64(&raw const rtv_h), 0, ptr_u64(&raw const dsv_h)],
         ),
         (25, vec![ptr_u64(&raw const mesh_proxy)]),
-        (83, vec![1, 1, 1]),
+        (129, vec![1, 1, 1]),
         (9, Vec::new()),
     ] {
         ok_slot(&fx.module, cmd, slot, &args);

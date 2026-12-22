@@ -140,7 +140,7 @@ fn bundle_inherits_caller_state_into_mesh_and_indirect() {
     let gfx_p = make_proxy(ComInterfaceId::D3D12PipelineState, fx.gfx_pso.handle);
     let sig_p = make_proxy(ComInterfaceId::D3D12CommandSignature, fx.draw_sig.handle);
     let arg_p = make_proxy(ComInterfaceId::D3D12Resource, fx.arg_buf.handle);
-    fx.dt.ok_slot(fx.bundle, 83, &[2, 3, 1]);
+    fx.dt.ok_slot(fx.bundle, 129, &[2, 3, 1]);
     fx.dt.ok_slot(fx.bundle, 25, &[ptr_u64(&raw const gfx_p)]);
     fx.dt.ok_slot(
         fx.bundle,

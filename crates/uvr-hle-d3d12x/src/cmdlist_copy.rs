@@ -444,3 +444,36 @@ pub(crate) fn cmd_resolve_subresource(
     });
     com_ok(HRESULT_S_OK)
 }
+
+pub(crate) fn cmd_copy_memory(
+    services: &D3D12XServices,
+    tables: &mut ObjectTables,
+    handle: u64,
+    args: &[u64],
+) -> ComCallOutcome {
+    let [dst_va, src_va, size_bytes, ..] = *args else {
+        return com_ok(HRESULT_E_INVALIDARG);
+    };
+    let cmd = match require_open_cmd(tables.command_lists.get_mut(&handle), handle) {
+        Ok(c) => c,
+        Err(outcome) => return outcome,
+    };
+    if size_bytes == 0 {
+        return com_ok(HRESULT_S_OK);
+    }
+    if dst_va == 0
+        || src_va == 0
+        || dst_va.checked_add(size_bytes).is_none()
+        || src_va.checked_add(size_bytes).is_none()
+    {
+        return com_ok(HRESULT_E_INVALIDARG);
+    }
+    cmd.recorded_ops.push(RecordedCmdOp::CopyMemoryVa {
+        dst_va,
+        src_va,
+        size_bytes,
+    });
+    services.record_dx_metric(DxMetricKind::CopyBuffer, 1);
+    services.record_dx_trace("CopyMemory", handle, dst_va, src_va, size_bytes);
+    com_ok(HRESULT_S_OK)
+}

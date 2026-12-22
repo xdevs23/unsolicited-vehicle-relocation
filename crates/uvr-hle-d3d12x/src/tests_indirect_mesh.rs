@@ -338,7 +338,7 @@ fn execute_indirect_draw_draw_indexed_and_mesh_emit_typed_gpu_ops_and_batch_pass
         25,
         &[ptr_u64(&raw const mesh_pso_p)],
     );
-    ok_slot(&scene.module, scene.cmd, 83, &[4, 2, 1]);
+    ok_slot(&scene.module, scene.cmd, 129, &[4, 2, 1]);
     exec_indirect(
         &scene.module,
         scene.cmd,

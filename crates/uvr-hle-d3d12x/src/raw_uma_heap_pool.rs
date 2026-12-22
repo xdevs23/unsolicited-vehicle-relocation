@@ -28,7 +28,7 @@ impl RawUmaHeapBufferPool {
     }
 
     #[must_use]
-    pub(crate) fn resolve(&self, gpu_va: u64, size: u64) -> Option<(BufferHandle, u64)> {
+    pub(crate) fn resolve_span(&self, gpu_va: u64, size: u64) -> Option<RawUmaHeapSpan> {
         if gpu_va == 0 || size == 0 {
             return None;
         }
@@ -38,7 +38,7 @@ impl RawUmaHeapBufferPool {
             && gpu_va >= span.base_va
             && end <= span_end
         {
-            return Some((span.buffer, gpu_va - span.base_va));
+            return Some(*span);
         }
         for span in &self.extra_spans {
             if gpu_va >= span.base_va
@@ -47,10 +47,16 @@ impl RawUmaHeapBufferPool {
                     .checked_add(span.byte_size)
                     .is_some_and(|span_end| end <= span_end)
             {
-                return Some((span.buffer, gpu_va - span.base_va));
+                return Some(*span);
             }
         }
         None
+    }
+
+    #[must_use]
+    pub(crate) fn resolve(&self, gpu_va: u64, size: u64) -> Option<(BufferHandle, u64)> {
+        self.resolve_span(gpu_va, size)
+            .map(|span| (span.buffer, gpu_va - span.base_va))
     }
 
     #[must_use]

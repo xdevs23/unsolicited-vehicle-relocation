@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: MIT
 #![forbid(unsafe_code)]
 
+mod format_decode;
+
+pub use format_decode::decode_gfx10_image_format;
+
 use uvr_gfx_core::{CompareOp, SamplerAddressMode, SamplerBorderColor, SamplerDesc, SamplerFilter};
 
 const GFX10_COMPARE_NEVER_BIT: u32 = 1 << 29;

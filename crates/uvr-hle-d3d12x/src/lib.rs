@@ -19,6 +19,7 @@ mod cmdlist_com;
 mod cmdlist_copy;
 mod cmdlist_decode;
 mod cmdlist_draw;
+mod cmdlist_query;
 mod cmdlist_render;
 #[forbid(unsafe_code)]
 mod cmdlist_upload;
@@ -93,6 +94,8 @@ mod queue_ops_copy;
 mod queue_ops_descriptors;
 #[forbid(unsafe_code)]
 mod queue_ops_draw;
+#[forbid(unsafe_code)]
+mod queue_ops_query;
 mod queue_page_mappings;
 mod queue_present;
 mod queue_submit;
@@ -167,6 +170,12 @@ mod tests_bundle_root_state;
 #[cfg(test)]
 #[forbid(unsafe_code)]
 mod tests_clear_copy_aliasing;
+#[cfg(test)]
+#[forbid(unsafe_code)]
+mod tests_cmdlist_copy_mem;
+#[cfg(test)]
+#[forbid(unsafe_code)]
+mod tests_cmdlist_queries;
 #[cfg(test)]
 #[forbid(unsafe_code)]
 mod tests_cmdlist_x;
@@ -250,6 +259,9 @@ mod tests_state_invariants;
 #[cfg(test)]
 #[forbid(unsafe_code)]
 mod tests_submit_pipeline;
+#[cfg(test)]
+#[forbid(unsafe_code)]
+mod tests_tsharp_decode;
 #[cfg(test)]
 #[forbid(unsafe_code)]
 mod tests_uma_dirty_track;

@@ -16,7 +16,8 @@ use super::resolve::ResolvedChunk;
 use super::{
     BUFFER_SYNC_PAGE_SIZE, BufferFlushCandidate, BufferPageDigestCommit, BufferPageRun,
     BufferRunData, ResolvedSourceFlushes, SourceFlushSnapshot, coalesce_chunk_flushes,
-    commit_uma_buffer_digests, resolve_chunk, resolve_source_flushes,
+    commit_uma_buffer_digests, record_gpu_written_buffer_pages, resolve_chunk,
+    resolve_source_flushes,
 };
 use crate::state::{DeviceState, ObjectTables};
 use crate::tests::mock_gfx::{MockGpuHandle, MockGraphicsBackend};
@@ -452,4 +453,40 @@ fn commit_digests_updates_in_place_when_unshared_and_cow_when_snapshot_held() {
     let after = sync_arc(&tables);
     assert_ne!(Arc::as_ptr(&after), Arc::as_ptr(&held_snapshot));
     assert_eq!(after.len(), 3);
+}
+
+#[test]
+fn record_gpu_written_buffer_pages_preserves_dirty_gen_and_armed_runs() {
+    let mut tables = ObjectTables::with_fast_views(crate::fast_views::FastTableViews::new());
+    let (dev_handle, gpu_buffer) = (1u64, buffer_handle(9));
+    let mut dev = DeviceState::new(None, None);
+    dev.buffer_refcounts.extend([(gpu_buffer, 1)]);
+    let sync = dev.buffer_sync.entry(gpu_buffer).or_default();
+    Arc::make_mut(&mut sync.armed_runs).push(crate::buffer_dirty_track::ArmedPageSpan {
+        start_page: 0,
+        end_page: 4,
+        synced_epoch: 10,
+    });
+    tables.devices.extend([(dev_handle, dev)]);
+
+    record_gpu_written_buffer_pages(&mut tables, dev_handle, gpu_buffer, &[(1, 2)]);
+    let commit = |page_idx, byte| BufferPageDigestCommit {
+        buffer: gpu_buffer,
+        dirty_generation: 0,
+        remap_seq: 0,
+        page_idx,
+        digest: [byte; 32],
+    };
+    commit_uma_buffer_digests(&mut tables, dev_handle, &[commit(1, 0xAA), commit(3, 0xBB)]);
+
+    let sync = tables
+        .devices
+        .get(&dev_handle)
+        .and_then(|d| d.buffer_sync.get(&gpu_buffer))
+        .unwrap_or_else(|| panic!("missing sync"));
+    assert_eq!((sync.dirty_generation, sync.armed_runs.len()), (0, 1));
+    assert_eq!(
+        (sync.page_digests.get(&1), sync.page_digests.get(&3)),
+        (None, Some(&[0xBB; 32]))
+    );
 }

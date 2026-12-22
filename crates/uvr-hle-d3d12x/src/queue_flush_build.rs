@@ -1,0 +1,117 @@
+// SPDX-License-Identifier: MIT
+
+use std::sync::Arc;
+
+use uvr_gfx_core::{BufferHandle, GraphicsDevice};
+
+use crate::buffer_page_sync::{
+    BUFFER_SYNC_PAGE_SIZE, BufferFlushCandidate, BufferPageRun, BufferRunData,
+    coalesce_page_ranges, subtract_page_ranges,
+};
+use crate::error::D3D12XError;
+use crate::state::ObjectTables;
+
+pub(super) enum PendingSyncSource {
+    Resource(u64),
+    RawUmaSpan(u64),
+}
+
+pub(super) struct SyncTarget {
+    pub(super) source: PendingSyncSource,
+    pub(super) gpu_device: Arc<dyn GraphicsDevice>,
+    pub(super) gpu_buffer: BufferHandle,
+    pub(super) byte_size: u64,
+}
+
+pub(super) struct PendingBufferSync {
+    pub(super) target: SyncTarget,
+    pub(super) upload_pages: Vec<(u64, u64)>,
+    pub(super) baseline_pages: Vec<(u64, u64)>,
+}
+
+fn resolve_run_data(
+    tables: &ObjectTables,
+    source: &PendingSyncSource,
+    aligned_start: u64,
+    aligned_end: u64,
+) -> Result<Option<BufferRunData>, D3D12XError> {
+    match *source {
+        PendingSyncSource::RawUmaSpan(base_addr) => Ok(Some(BufferRunData::LiveUma { base_addr })),
+        PendingSyncSource::Resource(res_handle) => {
+            let Some(res) = tables.resources.get(&res_handle) else {
+                return Ok(None);
+            };
+            if res.map_count > 0
+                && let Some(backing) = res.cpu_backing.as_ref()
+            {
+                let start =
+                    usize::try_from(aligned_start).map_err(|_| D3D12XError::InvalidArgument)?;
+                let len = usize::try_from(aligned_end - aligned_start)
+                    .map_err(|_| D3D12XError::OutOfMemory)?;
+                return Ok(backing.read_at(start, len).map(BufferRunData::PreRead));
+            }
+            if res.is_uma_backed && res.cpu_backing.is_none() && res.gpu_va != 0 {
+                return Ok(Some(BufferRunData::LiveUma {
+                    base_addr: res.gpu_va,
+                }));
+            }
+            Ok(None)
+        }
+    }
+}
+
+pub(super) fn build_flush_candidates(
+    tables: &ObjectTables,
+    dev_handle: u64,
+    pending: Vec<PendingBufferSync>,
+) -> Result<Vec<BufferFlushCandidate>, D3D12XError> {
+    let mut candidates = Vec::with_capacity(pending.len());
+    let dev_sync = tables.devices.get(&dev_handle).map(|dev| &dev.buffer_sync);
+    for mut item in pending {
+        coalesce_page_ranges(&mut item.upload_pages);
+        coalesce_page_ranges(&mut item.baseline_pages);
+        let baseline_only = subtract_page_ranges(&item.baseline_pages, &item.upload_pages);
+        let sync = dev_sync.and_then(|map| map.get(&item.target.gpu_buffer));
+        let mut runs = Vec::with_capacity(item.upload_pages.len() + baseline_only.len());
+        for ((start_page, end_page), upload) in item
+            .upload_pages
+            .into_iter()
+            .map(|r| (r, true))
+            .chain(baseline_only.into_iter().map(|r| (r, false)))
+        {
+            let aligned_start = start_page
+                .checked_mul(BUFFER_SYNC_PAGE_SIZE)
+                .ok_or(D3D12XError::InvalidArgument)?;
+            let aligned_end = end_page
+                .saturating_mul(BUFFER_SYNC_PAGE_SIZE)
+                .min(item.target.byte_size);
+            if aligned_end <= aligned_start {
+                continue;
+            }
+            let Some(data) =
+                resolve_run_data(tables, &item.target.source, aligned_start, aligned_end)?
+            else {
+                continue;
+            };
+            runs.push(BufferPageRun {
+                start_page,
+                end_page,
+                upload,
+                data,
+            });
+        }
+        if !runs.is_empty() {
+            candidates.push(BufferFlushCandidate {
+                gpu_device: item.target.gpu_device,
+                gpu_buffer: item.target.gpu_buffer,
+                byte_size: item.target.byte_size,
+                dirty_generation: sync.map_or(0, |s| s.dirty_generation),
+                remap_seq: sync.map_or(0, |s| s.remap_seq),
+                prev_digests: sync.map(|s| Arc::clone(&s.page_digests)),
+                armed_runs: sync.map(|s| Arc::clone(&s.armed_runs)),
+                runs,
+            });
+        }
+    }
+    Ok(candidates)
+}

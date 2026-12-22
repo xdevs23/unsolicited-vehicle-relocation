@@ -8,6 +8,7 @@ use crate::abi::D3D12_RESOURCE_DIMENSION_BUFFER;
 use crate::descriptor_table_cache::DescriptorTableCache;
 use crate::error::D3D12XError;
 use crate::global_va_table::recorded_ops_use_global_va_table;
+use crate::queue_ops_query::collect_copy_memory_unmaterialized;
 use crate::raw_uma_heap_buffers::{UncoveredHeapStaging, materialize_resource_heap_raw_uma_spans};
 use crate::resource_heap_sync::refresh_bound_resource_heaps;
 use crate::resource_image_upgrade::resource_needs_image_upgrade;
@@ -158,6 +159,83 @@ fn collect_indirect_resources(
     }
 }
 
+fn collect_single_op_resources(
+    tables: &mut ObjectTables,
+    dev_handle: u64,
+    op: &RecordedCmdOp,
+    live_guest_mem: bool,
+    desc_cache: &mut DescriptorTableCache,
+    handles: &mut Vec<u64>,
+) {
+    match op {
+        RecordedCmdOp::CopyBufferRegion {
+            dst_resource,
+            src_resource,
+            ..
+        }
+        | RecordedCmdOp::CopyResource {
+            dst_resource,
+            src_resource,
+        }
+        | RecordedCmdOp::ResolveSubresource {
+            dst_resource,
+            src_resource,
+            ..
+        } => {
+            handles.push(*src_resource);
+            handles.push(*dst_resource);
+        }
+        RecordedCmdOp::CopyBufferToImage(copy) | RecordedCmdOp::CopyImageToBuffer(copy) => {
+            handles.push(copy.buffer_resource);
+            handles.push(copy.image_resource);
+        }
+        RecordedCmdOp::CopyImage {
+            src_image,
+            dst_image,
+            ..
+        } => {
+            handles.push(*src_image);
+            handles.push(*dst_image);
+        }
+        RecordedCmdOp::ClearColor { resource, .. } => {
+            mark_resource_attachment_usage(tables, *resource, false);
+            handles.push(*resource);
+        }
+        RecordedCmdOp::FillBuffer { resource, .. }
+        | RecordedCmdOp::ResolveQueryData {
+            dst_resource: resource,
+            ..
+        } => {
+            handles.push(*resource);
+        }
+        RecordedCmdOp::ClearDepthStencil { resource, .. } => {
+            mark_resource_attachment_usage(tables, *resource, true);
+            handles.push(*resource);
+        }
+        RecordedCmdOp::Draw { state, .. }
+        | RecordedCmdOp::DrawIndexed { state, .. }
+        | RecordedCmdOp::DispatchMesh { state, .. } => {
+            collect_draw_state_resources(tables, state, live_guest_mem, desc_cache, handles);
+        }
+        RecordedCmdOp::Dispatch(state) => {
+            collect_root_binding_resources(
+                tables,
+                state.root_bindings(),
+                live_guest_mem,
+                desc_cache,
+                handles,
+            );
+        }
+        RecordedCmdOp::ExecuteIndirect(indirect) => {
+            collect_indirect_resources(tables, indirect, live_guest_mem, desc_cache, handles);
+        }
+        RecordedCmdOp::CopyMemoryVa { dst_va, src_va, .. } => {
+            collect_copy_memory_unmaterialized(tables, dev_handle, *dst_va, *src_va, handles);
+        }
+        RecordedCmdOp::MemoryBarrier { .. } | RecordedCmdOp::WriteValue { .. } => {}
+    }
+}
+
 pub(crate) fn collect_unmaterialized_ops_resources(
     tables: &mut ObjectTables,
     dev_handle: u64,
@@ -168,78 +246,14 @@ pub(crate) fn collect_unmaterialized_ops_resources(
     let mut handles = Vec::new();
     let mut desc_cache = DescriptorTableCache::new(tables, dev_handle);
     for op in recorded_ops {
-        match op {
-            RecordedCmdOp::CopyBufferRegion {
-                dst_resource,
-                src_resource,
-                ..
-            }
-            | RecordedCmdOp::CopyResource {
-                dst_resource,
-                src_resource,
-            }
-            | RecordedCmdOp::ResolveSubresource {
-                dst_resource,
-                src_resource,
-                ..
-            } => {
-                handles.push(*src_resource);
-                handles.push(*dst_resource);
-            }
-            RecordedCmdOp::CopyBufferToImage(copy) | RecordedCmdOp::CopyImageToBuffer(copy) => {
-                handles.push(copy.buffer_resource);
-                handles.push(copy.image_resource);
-            }
-            RecordedCmdOp::CopyImage {
-                src_image,
-                dst_image,
-                ..
-            } => {
-                handles.push(*src_image);
-                handles.push(*dst_image);
-            }
-            RecordedCmdOp::ClearColor { resource, .. } => {
-                mark_resource_attachment_usage(tables, *resource, false);
-                handles.push(*resource);
-            }
-            RecordedCmdOp::FillBuffer { resource, .. } => {
-                handles.push(*resource);
-            }
-            RecordedCmdOp::ClearDepthStencil { resource, .. } => {
-                mark_resource_attachment_usage(tables, *resource, true);
-                handles.push(*resource);
-            }
-            RecordedCmdOp::Draw { state, .. }
-            | RecordedCmdOp::DrawIndexed { state, .. }
-            | RecordedCmdOp::DispatchMesh { state, .. } => {
-                collect_draw_state_resources(
-                    tables,
-                    state,
-                    live_guest_mem,
-                    &mut desc_cache,
-                    &mut handles,
-                );
-            }
-            RecordedCmdOp::Dispatch(state) => {
-                collect_root_binding_resources(
-                    tables,
-                    state.root_bindings(),
-                    live_guest_mem,
-                    &mut desc_cache,
-                    &mut handles,
-                );
-            }
-            RecordedCmdOp::ExecuteIndirect(indirect) => {
-                collect_indirect_resources(
-                    tables,
-                    indirect,
-                    live_guest_mem,
-                    &mut desc_cache,
-                    &mut handles,
-                );
-            }
-            RecordedCmdOp::MemoryBarrier { .. } | RecordedCmdOp::WriteValue { .. } => {}
-        }
+        collect_single_op_resources(
+            tables,
+            dev_handle,
+            op,
+            live_guest_mem,
+            &mut desc_cache,
+            &mut handles,
+        );
     }
     push_unmaterialized_global_va_buffers(tables, dev_handle, recorded_ops, &mut handles);
     push_unmaterialized_resource_heap_resources(

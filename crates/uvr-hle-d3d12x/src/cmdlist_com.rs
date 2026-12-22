@@ -32,7 +32,7 @@ use crate::cmdlist_bind::{
     cmd_set_root_descriptor_table, cmd_set_root_signature,
 };
 use crate::cmdlist_bundle::cmd_execute_bundle;
-use crate::cmdlist_copy::{cmd_copy_texture_region, cmd_resolve_subresource};
+use crate::cmdlist_copy::{cmd_copy_memory, cmd_copy_texture_region, cmd_resolve_subresource};
 use crate::cmdlist_decode::{
     decode_copy_buffer_region_args, decode_copy_resource_args, decode_write_value_args,
 };
@@ -40,6 +40,7 @@ use crate::cmdlist_draw::{
     DrawTouchMode, cmd_execute_indirect, cmd_ia_set_index_buffer, cmd_ia_set_primitive_topology,
     cmd_ia_set_vertex_buffers, cmd_record_draw_touch,
 };
+use crate::cmdlist_query::cmd_query_slot;
 use crate::cmdlist_render::{
     cmd_clear_render_target_view, cmd_om_set_blend_factor, cmd_om_set_stencil_ref,
     cmd_rs_set_scissor_rects, cmd_rs_set_viewports, cmd_set_root_32bit_constant,
@@ -99,12 +100,12 @@ pub(crate) const D3D12X_WRITE_VALUE_TIMESTAMP_MASK: u32 =
 pub(crate) const fn is_noop_command_list_slot(slot: u16) -> bool {
     matches!(
         slot,
-        18 | 28..=31 | 49 | 55..=60 | 62..=65 | 67..=69 | 75..=79 | 81..=82 | 101 | 126 | 142
+        18 | 31 | 49 | 55..=60 | 63..=65 | 67..=69 | 75..=79 | 81..=82 | 101 | 126 | 142
     )
 }
 
 pub(crate) const fn is_pipeline_flush_barrier_slot(slot: u16) -> bool {
-    matches!(slot, 73 | 74 | 129 | 131 | 132 | 146)
+    matches!(slot, 73 | 74 | 131 | 132 | 146)
 }
 
 pub fn invoke_command_list(
@@ -185,6 +186,7 @@ pub fn invoke_command_list(
         25 => cmd_set_pipeline_state(tables, handle, args),
         26 => cmd_resource_barrier(tables, handle, args),
         27 => cmd_execute_bundle(tables, handle, args),
+        28..=30 => cmd_query_slot(tables, handle, slot, args),
         32 => cmd_set_descriptor_heaps(tables, handle, args),
         33 => cmd_set_root_signature(tables, handle, args, false),
         34 => cmd_set_root_signature(tables, handle, args, true),
@@ -203,12 +205,13 @@ pub fn invoke_command_list(
         53 => clear_uav::cmd_clear_unordered_access_view_uint(services, tables, handle, args),
         54 => clear_uav::cmd_clear_unordered_access_view_float(services, tables, handle, args),
         61 => cmd_execute_indirect(services, tables, handle, args),
+        62 => cmd_copy_memory(services, tables, handle, args),
         66 | 70 => cmd_om_set_depth_bounds(tables, handle, args),
         71 => cmd_write_value(tables, handle, args, false),
         72 => cmd_write_value(tables, handle, args, true),
         s if is_pipeline_flush_barrier_slot(s) => cmd_pipeline_flush_barrier(tables, handle),
         80 => cmd_dispatch_x(services, tables, handle, args),
-        83 => cmd_record_draw_touch(services, tables, handle, DrawTouchMode::Mesh, args),
+        129 => cmd_record_draw_touch(services, tables, handle, DrawTouchMode::Mesh, args),
         s if is_noop_command_list_slot(s) => com_ok(HRESULT_S_OK),
         _ => log_trap_slot(services, "ID3D12GraphicsCommandList", slot, args),
     };

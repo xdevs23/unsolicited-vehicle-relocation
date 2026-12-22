@@ -6,7 +6,7 @@ mod decode;
 
 use std::collections::HashMap;
 
-use uvr_gfx_core::SamplerDesc;
+use uvr_gfx_core::{PixelFormat, SamplerDesc};
 use uvr_gfx10_desc::encode_gfx10_sampler_descriptor;
 use uvr_guest_mem::{read_bytes, write_bytes, write_unaligned};
 
@@ -22,6 +22,7 @@ use crate::abi::{
     D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE,
 };
 use crate::error::D3D12XError;
+use crate::pso_enums::decode_dxgi_format;
 use crate::state::{CbvSrvUavDescriptor, DescriptorHeapState, ResourceState};
 use crate::va_map::GpuVaMap;
 
@@ -118,21 +119,26 @@ pub(crate) fn resolve_va_target(
     va: u64,
 ) -> Option<ResolvedVaTarget> {
     let (entry, offset) = va_map.resolve(va)?;
-    let (byte_size, is_image, is_uav) =
-        resources
-            .get(&entry.resource_handle)
-            .map_or((entry.size, false, false), |res| {
-                let image = res.desc.dimension != D3D12_RESOURCE_DIMENSION_BUFFER;
-                let uav_only = (res.desc.flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) != 0
-                    && (res.desc.flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) != 0;
-                (res.byte_size, image, uav_only)
-            });
+    let (byte_size, is_image, is_uav, resource_format) = resources
+        .get(&entry.resource_handle)
+        .map_or((entry.size, false, false, PixelFormat::Unknown), |res| {
+            let image = res.desc.dimension != D3D12_RESOURCE_DIMENSION_BUFFER;
+            let uav_only = (res.desc.flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) != 0
+                && (res.desc.flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) != 0;
+            (
+                res.byte_size,
+                image,
+                uav_only,
+                decode_dxgi_format(res.desc.format),
+            )
+        });
     Some(ResolvedVaTarget {
         resource_handle: entry.resource_handle,
         offset,
         byte_size,
         is_image,
         is_uav,
+        resource_format,
     })
 }
 

@@ -1,19 +1,18 @@
 // SPDX-License-Identifier: MIT
 
+use crate::abi::{
+    D3D12_RESOURCE_DIMENSION_TEXTURE3D, D3D12ResourceDesc, effective_mip_levels,
+    format_block_extent,
+};
+use crate::queue_ops::{TranslateOpsCtx, WrittenResources};
+use crate::queue_ops_query::{CpuMirrorCopy, copy_cpu_mirror, translate_va_copy_or_query_op};
+use crate::resource_subresource::mip_dimensions;
+use crate::state::{ObjectTables, RecordedBufferImageCopy, RecordedCmdOp};
 use uvr_gfx_core::{
     BufferCopyOp, BufferImageCopyOp, ClearColorOp, ClearColorSubresourceOp, ClearDepthStencilOp,
     ClearDepthStencilSubresourceOp, FillBufferOp, ImageCopyOp, ImageHandle, MemoryBarrierOp,
     RecordedGpuOp, ResolveImageOp,
 };
-use uvr_guest_mem::GuestBuffer;
-
-use crate::abi::{
-    D3D12_RESOURCE_DIMENSION_TEXTURE3D, D3D12ResourceDesc, effective_mip_levels,
-    format_block_extent,
-};
-use crate::queue_ops::WrittenResources;
-use crate::resource_subresource::mip_dimensions;
-use crate::state::{ObjectTables, RecordedBufferImageCopy, RecordedCmdOp};
 
 fn fill_cpu_mirror(tables: &ObjectTables, resource: u64, offset: u64, size: u64, value: u32) {
     let (Ok(off), Ok(len)) = (usize::try_from(offset), usize::try_from(size)) else {
@@ -41,51 +40,6 @@ fn fill_cpu_mirror(tables: &ObjectTables, resource: u64, offset: u64, size: u64,
         eprintln!(
             "uvr-hle-d3d12x: CPU mirror fill out of bounds dst=0x{resource:x} off={off} len={len}"
         );
-    }
-}
-
-fn copy_cpu_mirror(
-    tables: &mut ObjectTables,
-    dst_handle: u64,
-    dst_offset: u64,
-    src_handle: u64,
-    src_offset: u64,
-    num_bytes: u64,
-) {
-    let (Ok(len), Ok(src_off), Ok(dst_off)) = (
-        usize::try_from(num_bytes),
-        usize::try_from(src_offset),
-        usize::try_from(dst_offset),
-    ) else {
-        return;
-    };
-    if len == 0 {
-        return;
-    }
-    let Some(bytes) = tables.resources.get(&src_handle).and_then(|src| {
-        src.cpu_backing
-            .as_ref()
-            .map_or_else(|| Some(vec![0u8; len]), |buf| buf.read_at(src_off, len))
-    }) else {
-        return;
-    };
-    if let Some(dst) = tables.resources.get_mut(&dst_handle) {
-        if dst.is_uma_backed && dst.cpu_backing.is_none() && dst.gpu_va != 0 {
-            return;
-        }
-        if dst.cpu_backing.is_none()
-            && let Ok(dst_len) = usize::try_from(dst.byte_size)
-            && let Ok(buf) = GuestBuffer::new_zeroed(dst_len)
-        {
-            dst.cpu_backing = Some(buf);
-        }
-        if let Some(buf) = dst.cpu_backing.as_ref()
-            && !buf.write_at(dst_off, &bytes)
-        {
-            eprintln!(
-                "uvr-hle-d3d12x: CPU mirror copy out of bounds dst=0x{dst_handle:x} off={dst_off} len={len}"
-            );
-        }
     }
 }
 
@@ -140,6 +94,7 @@ fn collect_copy_resource_image_ops(
 
 fn translate_copy_resource(
     tables: &mut ObjectTables,
+    tctx: TranslateOpsCtx<'_>,
     dst_resource: u64,
     src_resource: u64,
     gpu_ops: &mut Vec<RecordedGpuOp>,
@@ -172,7 +127,18 @@ fn translate_copy_resource(
         (Some(src), Some(dst)) => src.byte_size.min(dst.byte_size),
         _ => 0,
     };
-    copy_cpu_mirror(tables, dst_resource, 0, src_resource, 0, size);
+    copy_cpu_mirror(
+        tables,
+        tctx.live_guest_mem,
+        tctx.page_store,
+        CpuMirrorCopy {
+            dst_handle: dst_resource,
+            dst_offset: 0,
+            src_handle: src_resource,
+            src_offset: 0,
+            num_bytes: size,
+        },
+    );
     if size > 0
         && let (Some(src_buf), Some(dst_buf)) = (
             tables
@@ -261,21 +227,18 @@ fn translate_resolve_subresource(
 
 fn translate_copy_buffer_region(
     tables: &mut ObjectTables,
-    dst_resource: u64,
-    dst_offset: u64,
-    src_resource: u64,
-    src_offset: u64,
-    num_bytes: u64,
+    tctx: TranslateOpsCtx<'_>,
+    copy: CpuMirrorCopy,
     gpu_ops: &mut Vec<RecordedGpuOp>,
 ) {
-    copy_cpu_mirror(
-        tables,
-        dst_resource,
-        dst_offset,
-        src_resource,
-        src_offset,
-        num_bytes,
+    let (dst_resource, dst_offset, src_resource, src_offset, num_bytes) = (
+        copy.dst_handle,
+        copy.dst_offset,
+        copy.src_handle,
+        copy.src_offset,
+        copy.num_bytes,
     );
+    copy_cpu_mirror(tables, tctx.live_guest_mem, tctx.page_store, copy);
     if let (Some(src), Some(dst)) = (
         tables
             .resources
@@ -298,6 +261,8 @@ fn translate_copy_buffer_region(
 
 pub(crate) fn translate_copy_op(
     tables: &mut ObjectTables,
+    tctx: TranslateOpsCtx<'_>,
+    op_index: usize,
     op: &RecordedCmdOp,
     gpu_ops: &mut Vec<RecordedGpuOp>,
     written: &mut WrittenResources,
@@ -311,17 +276,20 @@ pub(crate) fn translate_copy_op(
             num_bytes,
         } => translate_copy_buffer_region(
             tables,
-            *dst_resource,
-            *dst_offset,
-            *src_resource,
-            *src_offset,
-            *num_bytes,
+            tctx,
+            CpuMirrorCopy {
+                dst_handle: *dst_resource,
+                dst_offset: *dst_offset,
+                src_handle: *src_resource,
+                src_offset: *src_offset,
+                num_bytes: *num_bytes,
+            },
             gpu_ops,
         ),
         RecordedCmdOp::CopyResource {
             dst_resource,
             src_resource,
-        } => translate_copy_resource(tables, *dst_resource, *src_resource, gpu_ops, written),
+        } => translate_copy_resource(tables, tctx, *dst_resource, *src_resource, gpu_ops, written),
         RecordedCmdOp::CopyBufferToImage(copy) => {
             if let Some(op) = translate_buffer_image_copy(tables, *copy) {
                 written.push_image(op.image);
@@ -384,7 +352,7 @@ pub(crate) fn translate_copy_op(
             gpu_ops,
             written,
         ),
-        _ => {}
+        _ => translate_va_copy_or_query_op(tables, tctx, op_index, op, gpu_ops, written),
     }
 }
 

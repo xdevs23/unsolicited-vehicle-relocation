@@ -371,7 +371,7 @@ fn binds_resource_heap_on_graphics_compute_mesh_indirect_and_bundles_only_when_p
 
     let mesh_p = make_proxy(ComInterfaceId::D3D12PipelineState, mesh_heap_pso.handle);
     ok_slot(&module, cmd, 25, &[ptr_u64(&raw const mesh_p)]);
-    ok_slot(&module, cmd, 83, &[1, 1, 1]);
+    ok_slot(&module, cmd, 129, &[1, 1, 1]);
 
     let comp_p = make_proxy(ComInterfaceId::D3D12PipelineState, comp_heap_pso.handle);
     ok_slot(&module, cmd, 25, &[ptr_u64(&raw const comp_p)]);

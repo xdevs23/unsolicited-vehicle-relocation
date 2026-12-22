@@ -223,6 +223,7 @@ fn decode_gfx10_vsharp_with_stride_zero_stride_and_vertex_rejection() {
             byte_size: 4096,
             is_image: false,
             is_uav: false,
+            resource_format: uvr_gfx_core::PixelFormat::Unknown,
         })
     });
     let buf_slot = |resource_handle, offset, size, stride| {

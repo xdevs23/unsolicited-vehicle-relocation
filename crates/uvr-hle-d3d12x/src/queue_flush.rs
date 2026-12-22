@@ -1,20 +1,27 @@
 // SPDX-License-Identifier: MIT
 
+#[path = "queue_flush_build.rs"]
+#[forbid(unsafe_code)]
+mod build;
+
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use uvr_gfx_core::{BufferHandle, GraphicsDevice};
+use uvr_gfx_core::BufferHandle;
 
+use self::build::{PendingBufferSync, PendingSyncSource, SyncTarget, build_flush_candidates};
 use crate::abi::{format_block_dim, format_bytes_per_element};
 pub(crate) use crate::buffer_dirty_track::BufferSyncCommits;
 pub(crate) use crate::buffer_page_sync::{
-    BUFFER_SYNC_PAGE_SIZE, BufferFlushCandidate, BufferPageRun, BufferRunData, PersistentFlushJob,
-    ResolvedSourceFlushes, SourceFlushSnapshot, bump_buffer_dirty_generation, coalesce_page_ranges,
-    commit_uma_buffer_sync, resolve_source_flushes, subtract_page_ranges,
+    BUFFER_SYNC_PAGE_SIZE, BufferFlushCandidate, PersistentFlushJob, ResolvedSourceFlushes,
+    SourceFlushSnapshot, bump_buffer_dirty_generation, commit_uma_buffer_sync,
+    record_gpu_written_buffer_pages, resolve_source_flushes,
 };
 use crate::descriptor_table_cache::DescriptorTableCache;
 use crate::error::D3D12XError;
 use crate::global_va_table::recorded_ops_use_global_va_table;
+use crate::queue_ops_query::{resolve_buffer_resource_va, resolve_copy_memory_dst};
+use crate::raw_uma_heap_buffers::RawUmaHeapSpan;
 use crate::resource_heap_sync::collect_resource_heap_handles;
 use crate::state::{
     BoundIndexBuffer, BufferSource, CbvSrvUavDescriptor, ObjectTables, RecordedBufferImageCopy,
@@ -36,25 +43,57 @@ fn buffer_image_copy_bytes(tables: &ObjectTables, copy: &RecordedBufferImageCopy
     cols.checked_mul(bpe)?.checked_mul(rows)?.checked_mul(depth)
 }
 
-struct PendingBufferSync {
-    res_handle: u64,
-    gpu_device: Arc<dyn GraphicsDevice>,
-    gpu_buffer: BufferHandle,
-    byte_size: u64,
-    upload_pages: Vec<(u64, u64)>,
-    baseline_pages: Vec<(u64, u64)>,
-}
-
 struct FlushCollector<'a> {
     tables: &'a ObjectTables,
     dev_handle: u64,
     live_guest_mem: bool,
     by_buffer: HashMap<BufferHandle, usize>,
     pending: Vec<PendingBufferSync>,
-    raw_uma_heap_candidates: Vec<BufferFlushCandidate>,
 }
 
 impl FlushCollector<'_> {
+    fn push_pages_for_buffer(
+        &mut self,
+        target: SyncTarget,
+        offset: u64,
+        size: Option<u64>,
+        upload: bool,
+    ) -> Result<(), D3D12XError> {
+        let offset = offset.min(target.byte_size);
+        let remaining = target.byte_size.saturating_sub(offset);
+        let eff_len = size.map_or(remaining, |s| s.min(remaining));
+        if eff_len == 0 {
+            return Ok(());
+        }
+        let end_byte = offset
+            .checked_add(eff_len)
+            .ok_or(D3D12XError::InvalidArgument)?;
+        let pages = (
+            offset / BUFFER_SYNC_PAGE_SIZE,
+            (end_byte - 1) / BUFFER_SYNC_PAGE_SIZE + 1,
+        );
+        let idx = if let Some(existing) = self.by_buffer.get(&target.gpu_buffer).copied() {
+            existing
+        } else {
+            let next = self.pending.len();
+            let buf = target.gpu_buffer;
+            self.pending.push(PendingBufferSync {
+                target,
+                upload_pages: Vec::new(),
+                baseline_pages: Vec::new(),
+            });
+            self.by_buffer.extend([(buf, next)]);
+            next
+        };
+        let entry = &mut self.pending[idx];
+        if upload {
+            entry.upload_pages.push(pages);
+        } else {
+            entry.baseline_pages.push(pages);
+        }
+        Ok(())
+    }
+
     fn push_range(
         &mut self,
         handle: u64,
@@ -73,39 +112,41 @@ impl FlushCollector<'_> {
         if !has_mapped_backing && !has_live_uma {
             return Ok(());
         }
-        let offset = offset.min(res.byte_size);
-        let remaining = res.byte_size.saturating_sub(offset);
-        let eff_len = size.map_or(remaining, |s| s.min(remaining));
-        if eff_len == 0 {
-            return Ok(());
-        }
-        let end_byte = offset
-            .checked_add(eff_len)
-            .ok_or(D3D12XError::InvalidArgument)?;
-        let start_page = offset / BUFFER_SYNC_PAGE_SIZE;
-        let end_page = (end_byte - 1) / BUFFER_SYNC_PAGE_SIZE + 1;
-        let idx = if let Some(existing) = self.by_buffer.get(&gbuf).copied() {
-            existing
-        } else {
-            let next = self.pending.len();
-            self.pending.push(PendingBufferSync {
-                res_handle: handle,
+        self.push_pages_for_buffer(
+            SyncTarget {
+                source: PendingSyncSource::Resource(handle),
                 gpu_device: Arc::clone(gdev),
                 gpu_buffer: gbuf,
                 byte_size: res.byte_size,
-                upload_pages: Vec::new(),
-                baseline_pages: Vec::new(),
-            });
-            self.by_buffer.extend([(gbuf, next)]);
-            next
+            },
+            offset,
+            size,
+            upload,
+        )
+    }
+
+    fn push_raw_uma_span_range(
+        &mut self,
+        span: RawUmaHeapSpan,
+        offset: u64,
+        size: Option<u64>,
+        upload: bool,
+    ) -> Result<(), D3D12XError> {
+        let Some(gpu_device) = self
+            .tables
+            .devices
+            .get(&self.dev_handle)
+            .and_then(|dev| dev.gpu_device.as_ref())
+        else {
+            return Ok(());
         };
-        let entry = &mut self.pending[idx];
-        if upload {
-            entry.upload_pages.push((start_page, end_page));
-        } else {
-            entry.baseline_pages.push((start_page, end_page));
-        }
-        Ok(())
+        let target = SyncTarget {
+            source: PendingSyncSource::RawUmaSpan(span.base_va),
+            gpu_device: Arc::clone(gpu_device),
+            gpu_buffer: span.buffer,
+            byte_size: span.byte_size,
+        };
+        self.push_pages_for_buffer(target, offset, size, upload)
     }
 
     fn push_draw_state(
@@ -164,44 +205,17 @@ impl FlushCollector<'_> {
         Ok(())
     }
 
-    fn push_raw_uma_heap_spans(&mut self) {
+    fn push_raw_uma_heap_spans(&mut self) -> Result<(), D3D12XError> {
         let Some(dev) = self.tables.devices.get(&self.dev_handle) else {
-            return;
-        };
-        let Some(gpu_device) = dev.gpu_device.as_ref() else {
-            return;
+            return Ok(());
         };
         if dev.raw_uma_heap_buffers.is_empty() {
-            return;
+            return Ok(());
         }
-        for span in dev.raw_uma_heap_buffers.spans() {
-            let end_page = span.byte_size.div_ceil(BUFFER_SYNC_PAGE_SIZE);
-            if end_page == 0 {
-                continue;
-            }
-            let sync = dev.buffer_sync.get(&span.buffer);
-            let dirty_generation = sync.map_or(0, |s| s.dirty_generation);
-            let remap_seq = sync.map_or(0, |s| s.remap_seq);
-            let prev_digests = sync.map(|s| Arc::clone(&s.page_digests));
-            let armed_runs = sync.map(|s| Arc::clone(&s.armed_runs));
-            self.raw_uma_heap_candidates.push(BufferFlushCandidate {
-                gpu_device: Arc::clone(gpu_device),
-                gpu_buffer: span.buffer,
-                byte_size: span.byte_size,
-                dirty_generation,
-                remap_seq,
-                prev_digests,
-                armed_runs,
-                runs: vec![BufferPageRun {
-                    start_page: 0,
-                    end_page,
-                    upload: true,
-                    data: BufferRunData::LiveUma {
-                        base_addr: span.base_va,
-                    },
-                }],
-            });
+        for &span in dev.raw_uma_heap_buffers.spans() {
+            self.push_raw_uma_span_range(span, 0, None, true)?;
         }
+        Ok(())
     }
 
     fn push_global_va_buffers(&mut self) -> Result<(), D3D12XError> {
@@ -217,81 +231,7 @@ impl FlushCollector<'_> {
     }
 
     fn build_candidates(self) -> Result<Vec<BufferFlushCandidate>, D3D12XError> {
-        let mut candidates =
-            Vec::with_capacity(self.pending.len() + self.raw_uma_heap_candidates.len());
-        let dev_sync = self
-            .tables
-            .devices
-            .get(&self.dev_handle)
-            .map(|dev| &dev.buffer_sync);
-        for mut item in self.pending {
-            let Some(res) = self.tables.resources.get(&item.res_handle) else {
-                continue;
-            };
-            coalesce_page_ranges(&mut item.upload_pages);
-            coalesce_page_ranges(&mut item.baseline_pages);
-            let baseline_only = subtract_page_ranges(&item.baseline_pages, &item.upload_pages);
-            let sync = dev_sync.and_then(|map| map.get(&item.gpu_buffer));
-            let dirty_generation = sync.map_or(0, |s| s.dirty_generation);
-            let remap_seq = sync.map_or(0, |s| s.remap_seq);
-            let prev_digests = sync.map(|s| Arc::clone(&s.page_digests));
-            let armed_runs = sync.map(|s| Arc::clone(&s.armed_runs));
-            let mut runs = Vec::with_capacity(item.upload_pages.len() + baseline_only.len());
-            let iter = item
-                .upload_pages
-                .into_iter()
-                .map(|r| (r, true))
-                .chain(baseline_only.into_iter().map(|r| (r, false)));
-            for ((start_page, end_page), upload) in iter {
-                let aligned_start = start_page
-                    .checked_mul(BUFFER_SYNC_PAGE_SIZE)
-                    .ok_or(D3D12XError::InvalidArgument)?;
-                let aligned_end = end_page
-                    .saturating_mul(BUFFER_SYNC_PAGE_SIZE)
-                    .min(item.byte_size);
-                if aligned_end <= aligned_start {
-                    continue;
-                }
-                let data = if res.map_count > 0
-                    && let Some(backing) = res.cpu_backing.as_ref()
-                {
-                    let start_usize =
-                        usize::try_from(aligned_start).map_err(|_| D3D12XError::InvalidArgument)?;
-                    let len_usize = usize::try_from(aligned_end - aligned_start)
-                        .map_err(|_| D3D12XError::OutOfMemory)?;
-                    let Some(bytes) = backing.read_at(start_usize, len_usize) else {
-                        continue;
-                    };
-                    BufferRunData::PreRead(bytes)
-                } else if res.is_uma_backed && res.cpu_backing.is_none() && res.gpu_va != 0 {
-                    BufferRunData::LiveUma {
-                        base_addr: res.gpu_va,
-                    }
-                } else {
-                    continue;
-                };
-                runs.push(BufferPageRun {
-                    start_page,
-                    end_page,
-                    upload,
-                    data,
-                });
-            }
-            if !runs.is_empty() {
-                candidates.push(BufferFlushCandidate {
-                    gpu_device: item.gpu_device,
-                    gpu_buffer: item.gpu_buffer,
-                    byte_size: item.byte_size,
-                    dirty_generation,
-                    remap_seq,
-                    prev_digests,
-                    armed_runs,
-                    runs,
-                });
-            }
-        }
-        candidates.extend(self.raw_uma_heap_candidates);
-        Ok(candidates)
+        build_flush_candidates(self.tables, self.dev_handle, self.pending)
     }
 
     fn push_indirect_op(
@@ -321,6 +261,38 @@ impl FlushCollector<'_> {
                 self.push_root_bindings(desc_cache, state.root_bindings())
             }
         }
+    }
+
+    fn push_copy_memory_endpoint(
+        &mut self,
+        va: u64,
+        copy_size: u64,
+        upload: bool,
+    ) -> Result<(), D3D12XError> {
+        if let Some(res) = resolve_buffer_resource_va(self.tables, self.dev_handle, va) {
+            return self.push_range(res.resource_handle, res.offset, Some(copy_size), upload);
+        }
+        if let Some(span) = self
+            .tables
+            .devices
+            .get(&self.dev_handle)
+            .and_then(|dev| dev.raw_uma_heap_buffers.resolve_span(va, copy_size))
+        {
+            self.push_raw_uma_span_range(span, va - span.base_va, Some(copy_size), upload)?;
+        }
+        Ok(())
+    }
+
+    fn push_copy_memory_va(
+        &mut self,
+        dst_va: u64,
+        src_va: u64,
+        size_bytes: u64,
+    ) -> Result<(), D3D12XError> {
+        let copy_size = resolve_copy_memory_dst(self.tables, self.dev_handle, dst_va, size_bytes)
+            .map_or(size_bytes, |dst| dst.copy_size);
+        self.push_copy_memory_endpoint(src_va, copy_size, true)?;
+        self.push_copy_memory_endpoint(dst_va, copy_size, false)
     }
 
     fn push_op(
@@ -399,6 +371,23 @@ impl FlushCollector<'_> {
             RecordedCmdOp::ExecuteIndirect(indirect) => {
                 self.push_indirect_op(indirect, desc_cache)?;
             }
+            RecordedCmdOp::CopyMemoryVa {
+                dst_va,
+                src_va,
+                size_bytes,
+            } => self.push_copy_memory_va(*dst_va, *src_va, *size_bytes)?,
+            RecordedCmdOp::ResolveQueryData {
+                query_type,
+                num_queries,
+                dst_resource,
+                dst_offset,
+            } => {
+                if let Some(total) =
+                    u64::from(*num_queries).checked_mul(query_type.result_byte_size())
+                {
+                    self.push_range(*dst_resource, *dst_offset, Some(total), false)?;
+                }
+            }
             RecordedCmdOp::CopyImage { .. }
             | RecordedCmdOp::ResolveSubresource { .. }
             | RecordedCmdOp::ClearColor { .. }
@@ -423,7 +412,6 @@ pub(crate) fn snapshot_source_flushes(
         live_guest_mem,
         by_buffer: HashMap::new(),
         pending: Vec::new(),
-        raw_uma_heap_candidates: Vec::new(),
     };
     for op in recorded_ops {
         collector.push_op(op, desc_cache)?;
@@ -434,7 +422,7 @@ pub(crate) fn snapshot_source_flushes(
     let heap_handles = collect_resource_heap_handles(tables, dev_handle, recorded_ops);
     if !heap_handles.is_empty() {
         collector.push_resource_heap_buffers(&heap_handles)?;
-        collector.push_raw_uma_heap_spans();
+        collector.push_raw_uma_heap_spans()?;
     }
     let dirty_tracker = tables
         .devices

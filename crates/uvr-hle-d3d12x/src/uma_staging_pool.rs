@@ -331,15 +331,24 @@ pub(crate) fn destroy_device_uma_staging(dev: &mut DeviceState) {
 
 pub(crate) fn uma_prep_staging_bytes(uma_prep: Option<&UmaStagingPrep>) -> Option<u64> {
     let prep = uma_prep?;
-    let has_refs = !prep.packed.offsets.is_empty()
+    let has_upload_refs = !prep.packed.offsets.is_empty()
         || !prep.packed.root_view_offsets.is_empty()
         || !prep.packed.global_va_raw_offsets.is_empty()
         || !prep.packed.rectlist_draws.is_empty()
+        || !prep.packed.query_resolves.is_empty()
         || !prep.packed.image_uploads.is_empty();
-    if prep.packed.bytes.is_empty() || !has_refs {
-        return None;
-    }
-    u64::try_from(prep.packed.bytes.len()).ok()
+    let upload_end = if has_upload_refs && !prep.packed.bytes.is_empty() {
+        u64::try_from(prep.packed.bytes.len()).ok()?
+    } else {
+        0
+    };
+    let scratch_end = prep
+        .packed
+        .copy_scratch
+        .and_then(|(offset, size)| offset.checked_add(size))
+        .unwrap_or(0);
+    let total = upload_end.max(scratch_end);
+    (total > 0).then_some(total)
 }
 
 pub(crate) fn finalize_uma_staging_commits(
@@ -377,18 +386,37 @@ pub(crate) fn install_submit_uma_staging(
     uma_prep: Option<&UmaStagingPrep>,
     new_uma_staging: Option<(BufferHandle, u64)>,
 ) -> Result<InstalledSubmitStaging, D3D12XError> {
-    let (active, old_staging) =
-        if let (Some(prep), Some(required_size)) = (uma_prep, uma_prep_staging_bytes(uma_prep)) {
-            install_uma_staging_buffer(
+    let (active, old_staging) = if let (Some(prep), Some(required_size)) =
+        (uma_prep, uma_prep_staging_bytes(uma_prep))
+    {
+        let (active, old) = install_uma_staging_buffer(
+            tables,
+            dev_handle,
+            prep.gpu_device.as_ref(),
+            required_size,
+            new_uma_staging,
+        )?;
+        if active.is_none() && new_uma_staging.is_none() && tables.devices.contains_key(&dev_handle)
+        {
+            let fallback = create_uma_staging_buffer(prep.gpu_device.as_ref(), required_size)?;
+            let (retry_active, retry_old) = install_uma_staging_buffer(
                 tables,
                 dev_handle,
                 prep.gpu_device.as_ref(),
                 required_size,
-                new_uma_staging,
-            )?
+                Some((fallback, required_size)),
+            )?;
+            if retry_active.is_none() {
+                destroy_uma_staging_buffer(prep.gpu_device.as_ref(), fallback);
+                return Err(D3D12XError::OutOfMemory);
+            }
+            (retry_active, retry_old.or(old))
         } else {
-            (None, new_uma_staging.map(|(buf, _)| buf))
-        };
+            (active, old)
+        }
+    } else {
+        (None, new_uma_staging.map(|(buf, _)| buf))
+    };
     let obsolete = uma_prep
         .zip(old_staging)
         .map(|(prep, buf)| (Arc::clone(&prep.gpu_device), buf));

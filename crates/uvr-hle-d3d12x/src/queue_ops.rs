@@ -4,133 +4,27 @@
 pub(crate) mod indirect;
 #[path = "queue_ops_pass.rs"]
 mod pass;
+#[path = "queue_ops_written.rs"]
+#[forbid(unsafe_code)]
+mod written;
 
-use std::collections::HashSet;
-
-use uvr_gfx_core::{
-    BufferHandle, DrawIndexedOp, DrawMeshTasksOp, DrawOp, ImageHandle, RecordedGpuOp,
-};
+use uvr_gfx_core::{BufferHandle, DrawIndexedOp, DrawMeshTasksOp, DrawOp, RecordedGpuOp};
+use uvr_runtime_core::PhysicalPageStore;
 
 use self::indirect::{IndirectEmitOut, IndirectTranslateTarget, translate_execute_indirect};
 pub(crate) use self::pass::{ActiveRenderPass, build_rendering_pass};
+pub(crate) use self::written::{
+    TranslatedOps, WrittenResources, collect_draw_written_resources, collect_uav_image_writes,
+};
 use crate::buffer_stride_table::BufferStrideBatch;
 use crate::descriptor_table_cache::DescriptorTableCache;
 use crate::pso_resolve::PendingAsyncPipelines;
 use crate::queue_ops_copy::{translate_clear_or_barrier_op, translate_copy_op};
 use crate::queue_ops_draw::{DrawEmitOut, DrawTranslateCtx, emit_dispatch_ops, emit_draw_ops};
-use crate::state::{
-    CbvSrvUavDescriptor, ObjectTables, RecordedCmdOp, RecordedDrawState, RootBindingView,
-};
+use crate::queue_ops_query::QueryStagingView;
+use crate::state::{ObjectTables, RecordedCmdOp, RecordedDrawState};
+use crate::state_services::D3D12XServices;
 use crate::uma_mirror::UmaStagingView;
-
-pub(crate) struct TranslatedOps {
-    pub ops: Vec<RecordedGpuOp>,
-    pub written_images: Vec<ImageHandle>,
-    pub deferred_draws: u64,
-}
-
-#[derive(Default)]
-pub(crate) struct WrittenResources {
-    seen_images: HashSet<ImageHandle>,
-    images: Vec<ImageHandle>,
-    used_resource_heaps: HashSet<u64>,
-}
-
-impl WrittenResources {
-    pub(crate) fn push_image(&mut self, img: ImageHandle) {
-        if self.seen_images.insert(img) {
-            self.images.push(img);
-        }
-    }
-
-    pub(crate) fn record_resource_heap(
-        &mut self,
-        tables: &ObjectTables,
-        dev_handle: u64,
-        bindings: RootBindingView<'_>,
-    ) {
-        if let Some(heap_h) = bindings.bound_resource_heap
-            && !self.used_resource_heaps.contains(&heap_h)
-            && tables.devices.get(&dev_handle).is_some_and(|dev| {
-                dev.uses_resource_heap_pipeline(bindings.pipeline_digest, bindings.variant)
-            })
-        {
-            self.used_resource_heaps.extend([heap_h]);
-        }
-    }
-}
-
-fn flush_used_resource_heap_uav_writes(
-    tables: &ObjectTables,
-    dev_handle: u64,
-    written: &mut WrittenResources,
-) {
-    let used_heaps = std::mem::take(&mut written.used_resource_heaps);
-    for heap_h in used_heaps {
-        if let Some(heap) = tables.descriptor_heaps.get(&heap_h)
-            && heap.device_handle == dev_handle
-        {
-            for &res_handle in heap.uav_image_slots.values() {
-                push_written_resource_image(tables, res_handle, written);
-            }
-        }
-    }
-}
-
-fn push_written_resource_image(
-    tables: &ObjectTables,
-    res_handle: u64,
-    written: &mut WrittenResources,
-) {
-    if let Some(img) = tables.resources.get(&res_handle).and_then(|r| r.gpu_image) {
-        written.push_image(img);
-    }
-}
-
-pub(crate) fn collect_uav_image_writes(
-    tables: &ObjectTables,
-    dev_handle: u64,
-    desc_cache: &mut DescriptorTableCache,
-    bindings: RootBindingView<'_>,
-    live_guest_mem: bool,
-    written: &mut WrittenResources,
-) {
-    desc_cache.visit_resource_tables(tables, bindings, live_guest_mem, |desc| {
-        if let CbvSrvUavDescriptor::Image {
-            resource_handle,
-            is_uav: true,
-            ..
-        } = desc
-        {
-            push_written_resource_image(tables, resource_handle, written);
-        }
-    });
-    written.record_resource_heap(tables, dev_handle, bindings);
-}
-
-pub(crate) fn collect_draw_written_resources(
-    tables: &ObjectTables,
-    dev_handle: u64,
-    desc_cache: &mut DescriptorTableCache,
-    state: &RecordedDrawState,
-    live_guest_mem: bool,
-    written: &mut WrittenResources,
-) {
-    for res_h in state.rtv_resources.iter().flatten() {
-        push_written_resource_image(tables, *res_h, written);
-    }
-    if let Some(dsv_h) = state.dsv_resource {
-        push_written_resource_image(tables, dsv_h, written);
-    }
-    collect_uav_image_writes(
-        tables,
-        dev_handle,
-        desc_cache,
-        state.root_bindings(),
-        live_guest_mem,
-        written,
-    );
-}
 
 pub(crate) fn close_active_pass(
     active_pass: &mut Option<ActiveRenderPass>,
@@ -195,7 +89,10 @@ fn extract_draw_cmd(op: &RecordedCmdOp) -> Option<(&RecordedDrawState, RecordedG
 #[derive(Clone, Copy)]
 pub(crate) struct TranslateOpsCtx<'a> {
     pub dev_handle: u64,
+    pub services: &'a D3D12XServices,
+    pub page_store: Option<&'a dyn PhysicalPageStore>,
     pub uma_staging: Option<UmaStagingView<'a>>,
+    pub query_staging: Option<QueryStagingView<'a>>,
     pub global_va_table: Option<(BufferHandle, u64)>,
     pub live_guest_mem: bool,
     pub pending_async: &'a PendingAsyncPipelines,
@@ -310,14 +207,10 @@ pub(crate) fn translate_recorded_ops(
             | RecordedCmdOp::MemoryBarrier { .. } => {
                 translate_clear_or_barrier_op(tables, op, &mut gpu_ops, &mut written);
             }
-            _ => translate_copy_op(tables, op, &mut gpu_ops, &mut written),
+            _ => translate_copy_op(tables, tctx, op_index, op, &mut gpu_ops, &mut written),
         }
     }
     close_active_pass(&mut active_pass, &mut gpu_ops);
-    flush_used_resource_heap_uav_writes(tables, tctx.dev_handle, &mut written);
-    TranslatedOps {
-        ops: gpu_ops,
-        written_images: written.images,
-        deferred_draws,
-    }
+    written.flush_resource_heap_uav_writes(tables, tctx.dev_handle);
+    written.into_translated(gpu_ops, deferred_draws)
 }

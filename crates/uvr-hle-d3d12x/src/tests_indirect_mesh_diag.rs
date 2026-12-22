@@ -143,11 +143,15 @@ pub(super) fn assert_direct_indirect_diagnostics(prefix_args: &[D3D12IndirectArg
     let mut cache = DescriptorTableCache::new(&dt.tables, dev.handle);
     let mut stride_batch = BufferStrideBatch::new(4);
     let pending_async = crate::pso_resolve::PendingAsyncPipelines::new();
+    let services = crate::state_services::D3D12XServices::new();
     let translated = translate_recorded_ops(
         &mut dt.tables,
         TranslateOpsCtx {
             dev_handle: dev.handle,
+            services: &services,
+            page_store: None,
             uma_staging: None,
+            query_staging: None,
             global_va_table: None,
             live_guest_mem: false,
             pending_async: &pending_async,

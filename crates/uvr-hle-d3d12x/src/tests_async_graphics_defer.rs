@@ -417,7 +417,7 @@ fn deferred_indirect_and_mesh_draws_preserve_clear_barriers_and_report_later_fai
         ],
     );
     ok_slot(&hx.module, hx.cmd, 25, &[ptr_u64(&raw const mesh_p)]);
-    ok_slot(&hx.module, hx.cmd, 83, &[2, 1, 1]);
+    ok_slot(&hx.module, hx.cmd, 129, &[2, 1, 1]);
     ok_slot(&hx.module, hx.cmd, 9, &[]);
 
     let ops1 = hx.execute_and_take_ops(1);

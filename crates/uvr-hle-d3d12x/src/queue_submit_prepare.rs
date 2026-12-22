@@ -22,6 +22,8 @@ use crate::queue_flush::{
     BufferSyncCommits, PersistentFlushJob, ResolvedSourceFlushes, snapshot_source_flushes,
 };
 use crate::queue_ops::{TranslateOpsCtx, translate_recorded_ops};
+use crate::queue_ops_query::QueryStagingView;
+use crate::queue_write_value::PendingValueWrite;
 use crate::raw_uma_heap_buffers::UncoveredHeapStaging;
 use crate::resource_heap_sync::{retire_gpu_handle_from_resource_heaps, sync_bound_resource_heaps};
 use crate::resource_materialize::materialize_recorded_ops_resources;
@@ -55,6 +57,8 @@ pub(crate) struct PreparedExecution {
     pub unreadable_image_commits: Vec<ImageUnreadableCommit>,
     pub buffer_sync_commits: BufferSyncCommits,
     pub gpu_written_images: Vec<ImageHandle>,
+    pub gpu_written_buffer_pages: Vec<(BufferHandle, Vec<(u64, u64)>)>,
+    pub query_value_writes: Vec<(usize, PendingValueWrite)>,
     pub global_va_table_reservation: Option<GlobalVaTableReservation>,
     pub obsolete_global_va_buffers: Option<(Arc<dyn GraphicsDevice>, Vec<BufferHandle>)>,
     pub buffer_stride_table_reservation: Option<BufferStrideTableReservation>,
@@ -69,6 +73,7 @@ pub(crate) struct ExecutionContext<'a> {
     pub role: QueueRole,
     pub recorded_ops: &'a [RecordedCmdOp],
     pub live_guest_mem: bool,
+    pub services: &'a D3D12XServices,
     pub page_store: Option<&'a dyn PhysicalPageStore>,
     pub pending_async: &'a PendingAsyncPipelines,
 }
@@ -93,6 +98,7 @@ fn translate_ops_and_stride_table(
     tables: &mut ObjectTables,
     ctx: &ExecutionContext<'_>,
     uma_view: Option<UmaStagingView<'_>>,
+    query_view: Option<QueryStagingView<'_>>,
     global_va_binding: Option<(BufferHandle, u64)>,
     desc_cache: &mut DescriptorTableCache,
     flushes: &mut Vec<PersistentFlushJob>,
@@ -114,7 +120,10 @@ fn translate_ops_and_stride_table(
         tables,
         TranslateOpsCtx {
             dev_handle: ctx.dev_handle,
+            services: ctx.services,
+            page_store: ctx.page_store,
             uma_staging: uma_view,
+            query_staging: query_view,
             global_va_table: global_va_binding,
             live_guest_mem: ctx.live_guest_mem,
             pending_async: ctx.pending_async,
@@ -168,6 +177,28 @@ struct TranslateStageInputs {
     waits: Vec<SubmissionTicket>,
 }
 
+fn build_staging_views(
+    active_staging: Option<BufferHandle>,
+    uma_prep: Option<&UmaStagingPrep>,
+) -> (Option<UmaStagingView<'_>>, Option<QueryStagingView<'_>>) {
+    let Some((buffer, prep)) = active_staging.zip(uma_prep) else {
+        return (None, None);
+    };
+    let uma_view = UmaStagingView {
+        buffer,
+        offsets: &prep.packed.offsets,
+        root_view_offsets: &prep.packed.root_view_offsets,
+        rectlist_draws: &prep.packed.rectlist_draws,
+    };
+    let query_view = QueryStagingView {
+        buffer,
+        query_resolves: &prep.packed.query_resolves,
+        staging_bytes: &prep.packed.bytes,
+        copy_scratch: prep.packed.copy_scratch,
+    };
+    (Some(uma_view), Some(query_view))
+}
+
 fn translate_prepared_execution(
     tables: &mut ObjectTables,
     ctx: &ExecutionContext<'_>,
@@ -185,14 +216,7 @@ fn translate_prepared_execution(
     let installed =
         install_submit_uma_staging(tables, ctx.dev_handle, uma_prep.as_ref(), new_uma_staging)?;
     let (active_staging, obsolete_staging) = (installed.active, installed.obsolete);
-    let uma_view = active_staging
-        .zip(uma_prep.as_ref())
-        .map(|(buffer, prep)| UmaStagingView {
-            buffer,
-            offsets: &prep.packed.offsets,
-            root_view_offsets: &prep.packed.root_view_offsets,
-            rectlist_draws: &prep.packed.rectlist_draws,
-        });
+    let (uma_view, query_view) = build_staging_views(active_staging, uma_prep.as_ref());
     let mut gpu_ops = Vec::with_capacity(ctx.recorded_ops.len());
     if let Some(prep) = uma_prep.as_ref() {
         emit_uma_image_upload_prefix(active_staging, &prep.packed.image_uploads, &mut gpu_ops);
@@ -214,6 +238,7 @@ fn translate_prepared_execution(
         tables,
         ctx,
         uma_view,
+        query_view,
         global_va_binding,
         desc_cache,
         &mut flushes,
@@ -254,6 +279,8 @@ fn translate_prepared_execution(
             armed: resolved_flushes.armed_commits,
         },
         gpu_written_images: translated.written_images,
+        gpu_written_buffer_pages: translated.written_buffer_pages,
+        query_value_writes: translated.query_value_writes,
         global_va_table_reservation: global_va_sync.reservation,
         obsolete_global_va_buffers: global_va_sync.retired_buffers,
         buffer_stride_table_reservation: stride_sync.reservation,
@@ -296,6 +323,7 @@ pub(crate) fn snapshot_submit_prep_on_tables(
 }
 
 pub(crate) fn translate_submit_execution_on_tables(
+    services: &D3D12XServices,
     tables: &mut ObjectTables,
     mut input: SubmitTranslateInput,
     completed_write_seq: u64,
@@ -354,6 +382,7 @@ pub(crate) fn translate_submit_execution_on_tables(
         role: input.role,
         recorded_ops: &input.recorded_ops,
         live_guest_mem: input.live_guest_mem,
+        services,
         page_store,
         pending_async: &input.pending_async,
     };

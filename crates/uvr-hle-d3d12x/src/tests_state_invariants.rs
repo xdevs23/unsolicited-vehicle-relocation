@@ -60,7 +60,7 @@ fn gfx10_descriptor_type_dispatch_ignores_trailing_bytes_and_preserves_image_sub
     };
     let identity_swizzle = 4u32 | (5u32 << 3) | (6u32 << 6) | (7u32 << 9);
     let w3_mip = identity_swizzle | (1u32 << 12) | (3u32 << 16) | (13u32 << 28);
-    let w4_array = 5u32 | (2u32 << 13);
+    let w4_array = 5u32 | (2u32 << 16);
     let mut tsharp_subresource = [0u8; 32];
     tsharp_subresource[0..4].copy_from_slice(&w0.to_le_bytes());
     tsharp_subresource[4..8].copy_from_slice(&w1.to_le_bytes());
@@ -73,6 +73,7 @@ fn gfx10_descriptor_type_dispatch_ignores_trailing_bytes_and_preserves_image_sub
             byte_size: 0,
             is_image: true,
             is_uav: true,
+            resource_format: PixelFormat::Unknown,
         })
     });
     assert_eq!(
@@ -104,6 +105,7 @@ fn gfx10_descriptor_type_dispatch_ignores_trailing_bytes_and_preserves_image_sub
             byte_size: 0,
             is_image: true,
             is_uav: false,
+            resource_format: PixelFormat::Unknown,
         })),
         Some(DescriptorSlotState::Valid(CbvSrvUavDescriptor::Image {
             resource_handle: 92,

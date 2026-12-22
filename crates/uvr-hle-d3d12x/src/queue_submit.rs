@@ -24,7 +24,9 @@ use crate::pso_resolve::{
     resolve_submitted_pipelines,
 };
 use crate::queue_com::notify_graphics_frame_boundary;
-use crate::queue_flush::{PersistentFlushJob, commit_uma_buffer_sync};
+use crate::queue_flush::{
+    PersistentFlushJob, commit_uma_buffer_sync, record_gpu_written_buffer_pages,
+};
 use crate::queue_submit_diag::map_submit_ops_error;
 use crate::queue_submit_prepare::{PreparedExecution, prepare_execution_submission};
 use crate::queue_write_value::{
@@ -93,6 +95,9 @@ pub(crate) fn commit_submitted_state_on_tables(
     if !input.buffer_sync_commits.is_empty() {
         commit_uma_buffer_sync(tables, input.dev_handle, &input.buffer_sync_commits);
     }
+    for (buf, page_ranges) in &input.gpu_written_buffer_pages {
+        record_gpu_written_buffer_pages(tables, input.dev_handle, *buf, page_ranges);
+    }
     if !input.gpu_written_images.is_empty() {
         commit_gpu_written_images(tables, input.dev_handle, &input.gpu_written_images);
     }
@@ -128,6 +133,7 @@ fn commit_submitted_state(
         unreadable_image_commits: std::mem::take(&mut prepared.unreadable_image_commits),
         buffer_sync_commits: std::mem::take(&mut prepared.buffer_sync_commits),
         gpu_written_images: std::mem::take(&mut prepared.gpu_written_images),
+        gpu_written_buffer_pages: std::mem::take(&mut prepared.gpu_written_buffer_pages),
         global_va_table_reservation: prepared.global_va_table_reservation.take(),
         buffer_stride_table_reservation: prepared.buffer_stride_table_reservation.take(),
     })
@@ -395,7 +401,7 @@ pub(crate) fn queue_execute_command_lists(
         None => PendingAsyncPipelines::new(),
     };
 
-    let prepared = match prepare_execution_submission(
+    let mut prepared = match prepare_execution_submission(
         inner,
         handle,
         dev_handle,
@@ -408,6 +414,7 @@ pub(crate) fn queue_execute_command_lists(
         Err(err) => return com_err(&err),
     };
     let deferred_draws = prepared.deferred_draws;
+    let query_value_writes = std::mem::take(&mut prepared.query_value_writes);
     let submitted = match execute_prepared_submission(inner, handle, dev_handle, prepared) {
         Ok(submitted) => submitted,
         Err(err) => return com_err(&err),
@@ -421,7 +428,8 @@ pub(crate) fn queue_execute_command_lists(
         }
     }
     let submitted_ticket = submitted.as_ref().map(|work| work.ticket);
-    let value_writes = collect_recorded_value_writes(&recorded_ops, live_guest_mem);
+    let value_writes =
+        collect_recorded_value_writes(&recorded_ops, query_value_writes, live_guest_mem);
     if !value_writes.is_empty()
         && let Err(err) = dispatch_recorded_value_writes(inner, handle, submitted, value_writes)
     {

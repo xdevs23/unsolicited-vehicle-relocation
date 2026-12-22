@@ -243,6 +243,7 @@ fn decodes_raw_gfx10_tsharp_image_descriptors_and_rejects_buffers() {
             byte_size: 0,
             is_image: true,
             is_uav: false,
+            resource_format: PixelFormat::Unknown,
         })
     });
     assert_eq!(
@@ -275,6 +276,7 @@ fn decodes_raw_gfx10_tsharp_image_descriptors_and_rejects_buffers() {
             byte_size: 0,
             is_image: true,
             is_uav: false,
+            resource_format: PixelFormat::Unknown,
         })),
         Some(DescriptorSlotState::Valid(CbvSrvUavDescriptor::Image {
             resource_handle: 56,
@@ -289,6 +291,7 @@ fn decodes_raw_gfx10_tsharp_image_descriptors_and_rejects_buffers() {
             byte_size: 0,
             is_image: false,
             is_uav: false,
+            resource_format: PixelFormat::Unknown,
         })),
         None
     );
@@ -300,6 +303,7 @@ fn decodes_raw_gfx10_tsharp_image_descriptors_and_rejects_buffers() {
                 byte_size: 0,
                 is_image: true,
                 is_uav: false,
+                resource_format: PixelFormat::Unknown,
             })
         }),
         None

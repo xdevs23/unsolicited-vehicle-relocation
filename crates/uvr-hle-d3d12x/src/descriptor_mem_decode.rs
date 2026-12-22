@@ -3,7 +3,7 @@
 use std::mem::size_of;
 
 use uvr_gfx_core::{ComponentSwizzle, ImageViewSpec, PixelFormat, SamplerDesc};
-use uvr_gfx10_desc::decode_gfx10_sampler_descriptor;
+use uvr_gfx10_desc::{decode_gfx10_image_format, decode_gfx10_sampler_descriptor};
 
 use crate::srv_decode::{
     decode_gfx10_image_swizzle, pack_image_view_fields, unpack_image_view_fields,
@@ -37,7 +37,8 @@ const GFX10_IMG_VA_HI_MASK: u32 = 0xFF;
 const GFX10_IMG_BASE_LEVEL_SHIFT: u32 = 12;
 const GFX10_IMG_LAST_LEVEL_SHIFT: u32 = 16;
 const GFX10_IMG_ARRAY_MASK: u32 = 0x1FFF;
-const GFX10_IMG_BASE_ARRAY_SHIFT: u32 = 13;
+const GFX10_IMG_BASE_ARRAY_SHIFT: u32 = 16;
+const GFX10_IMG_MAX_MIP_SHIFT: u32 = 4;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ResolvedVaTarget {
@@ -46,6 +47,7 @@ pub(crate) struct ResolvedVaTarget {
     pub byte_size: u64,
     pub is_image: bool,
     pub is_uav: bool,
+    pub resource_format: PixelFormat,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -284,6 +286,81 @@ fn inclusive_level_count(base: u32, last: u32, fallback: u32) -> u32 {
     }
 }
 
+const fn swap_rb_component(swizzle: ComponentSwizzle, channel: usize) -> ComponentSwizzle {
+    let resolved = match swizzle {
+        ComponentSwizzle::Identity => match channel {
+            0 => ComponentSwizzle::R,
+            1 => ComponentSwizzle::G,
+            2 => ComponentSwizzle::B,
+            _ => ComponentSwizzle::A,
+        },
+        other => other,
+    };
+    match resolved {
+        ComponentSwizzle::R => ComponentSwizzle::B,
+        ComponentSwizzle::B => ComponentSwizzle::R,
+        other => other,
+    }
+}
+
+const fn undo_rb_swizzle(swizzle: [ComponentSwizzle; 4]) -> [ComponentSwizzle; 4] {
+    let swapped = [
+        swap_rb_component(swizzle[0], 0),
+        swap_rb_component(swizzle[1], 1),
+        swap_rb_component(swizzle[2], 2),
+        swap_rb_component(swizzle[3], 3),
+    ];
+    match swapped {
+        [
+            ComponentSwizzle::R,
+            ComponentSwizzle::G,
+            ComponentSwizzle::B,
+            ComponentSwizzle::A,
+        ] => [ComponentSwizzle::Identity; 4],
+        other => other,
+    }
+}
+
+fn resolve_tsharp_format_and_swizzle(
+    w1: u32,
+    w3: u32,
+    resource_format: PixelFormat,
+) -> (PixelFormat, [ComponentSwizzle; 4]) {
+    let raw_format = decode_gfx10_image_format(w1);
+    let raw_swizzle = decode_gfx10_image_swizzle(w3);
+    let (resolved_format, swizzle) = match (raw_format, resource_format) {
+        (PixelFormat::Rgba8Unorm, PixelFormat::Bgra8Unorm | PixelFormat::Bgra8UnormSrgb) => {
+            (PixelFormat::Bgra8Unorm, undo_rb_swizzle(raw_swizzle))
+        }
+        (PixelFormat::Rgba8UnormSrgb, PixelFormat::Bgra8Unorm | PixelFormat::Bgra8UnormSrgb) => {
+            (PixelFormat::Bgra8UnormSrgb, undo_rb_swizzle(raw_swizzle))
+        }
+        (PixelFormat::R8Unorm, PixelFormat::A8Unorm) => {
+            let swizzle = match raw_swizzle {
+                [
+                    ComponentSwizzle::Zero,
+                    ComponentSwizzle::Zero,
+                    ComponentSwizzle::Zero,
+                    ComponentSwizzle::R,
+                ] => [ComponentSwizzle::Identity; 4],
+                other => other,
+            };
+            (PixelFormat::A8Unorm, swizzle)
+        }
+        (PixelFormat::B5G6R5Unorm | PixelFormat::B5G5R5A1Unorm | PixelFormat::B4G4R4A4Unorm, _) => {
+            (raw_format, undo_rb_swizzle(raw_swizzle))
+        }
+        _ => (raw_format, raw_swizzle),
+    };
+    let view_format =
+        if resource_format != PixelFormat::Unknown && resolved_format == resource_format {
+            PixelFormat::Unknown
+        } else {
+            resolved_format
+        };
+    (view_format, swizzle)
+}
+
 fn decode_gfx10_image_descriptor(
     bytes: [u8; 32],
     resolve_va: impl FnOnce(u64) -> Option<ResolvedVaTarget>,
@@ -307,10 +384,19 @@ fn decode_gfx10_image_descriptor(
     if !target.is_image {
         return None;
     }
-    let swizzle = decode_gfx10_image_swizzle(w3);
-    let base_mip = (w3 >> GFX10_IMG_BASE_LEVEL_SHIFT) & 0xF;
-    let last_mip = (w3 >> GFX10_IMG_LAST_LEVEL_SHIFT) & 0xF;
-    let mip_count = inclusive_level_count(base_mip, last_mip, u32::from((w5 & 0xF) > 0));
+    let (format, swizzle) = resolve_tsharp_format_and_swizzle(w1, w3, target.resource_format);
+    let (base_mip, mip_count) = if matches!(rsrc_type, 14 | 15) {
+        (0, 0)
+    } else {
+        let base_mip = (w3 >> GFX10_IMG_BASE_LEVEL_SHIFT) & 0xF;
+        let last_mip = (w3 >> GFX10_IMG_LAST_LEVEL_SHIFT) & 0xF;
+        let mip_count = inclusive_level_count(
+            base_mip,
+            last_mip,
+            u32::from(((w5 >> GFX10_IMG_MAX_MIP_SHIFT) & 0xF) > 0),
+        );
+        (base_mip, mip_count)
+    };
     let (base_layer, layer_count) = if matches!(rsrc_type, 11 | 12 | 13 | 15) {
         let base_array = (w4 >> GFX10_IMG_BASE_ARRAY_SHIFT) & GFX10_IMG_ARRAY_MASK;
         (
@@ -320,13 +406,14 @@ fn decode_gfx10_image_descriptor(
     } else {
         (0, 0)
     };
-    let has_custom_view = swizzle != [ComponentSwizzle::Identity; 4]
+    let has_custom_view = format != PixelFormat::Unknown
+        || swizzle != [ComponentSwizzle::Identity; 4]
         || base_mip != 0
         || mip_count != 0
         || base_layer != 0
         || layer_count != 0;
     let view = has_custom_view.then_some(ImageViewSpec {
-        format: PixelFormat::Unknown,
+        format,
         swizzle,
         base_mip,
         mip_count,
