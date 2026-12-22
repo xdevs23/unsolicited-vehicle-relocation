@@ -187,7 +187,10 @@ impl HeadroomTracker {
                 }
             }
             Some(prev) => {
-                if !background_active {
+                if duration < prev / 2 {
+                    self.uncontended_frame_ns = Some(duration);
+                    self.uncontended_jitter_ns = 0;
+                } else if !background_active {
                     let deviation = duration.abs_diff(prev);
                     self.uncontended_jitter_ns = self.uncontended_jitter_ns.midpoint(deviation);
                     self.uncontended_frame_ns = Some(prev.midpoint(duration));
@@ -264,12 +267,8 @@ impl HeadroomTracker {
                 if idle_cores == 0 {
                     self.aimd_concurrency /= 2;
                     HeadroomRegime::Tight
-                } else if self.uncontended_frame_ns.is_some() {
-                    self.aimd_step_up(active_background, idle_cores)
                 } else {
-                    HeadroomRegime::Open {
-                        concurrency: idle_cores,
-                    }
+                    self.aimd_step_up(active_background, idle_cores)
                 }
             }
         };

@@ -3,19 +3,19 @@
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 
-use uvr_actor::{ConsistentCell, reply_channel};
+use uvr_actor::{ConsistentCell, ThreadSchedulingClass, current_thread_scheduling, reply_channel};
 use uvr_gfx_core::{ContentDigest, GraphicsDevice};
 
 use crate::cache::PipelineCacheKind;
 use crate::tests_mock::MockDevice;
 use crate::worker::{CompileJob, CompileKey, CompilePriority, CompileWorkerPool, HeadroomRegime};
 
-fn run_nice_probe(
+fn run_priority_probe(
     pool: &CompileWorkerPool,
     kind: PipelineCacheKind,
     tag: u8,
     priority: CompilePriority,
-) -> Result<i32, rustix::io::Errno> {
+) -> (Result<i32, rustix::io::Errno>, ThreadSchedulingClass) {
     let (tx, rx) = reply_channel();
     assert!(
         pool.enqueue(CompileJob {
@@ -27,7 +27,12 @@ fn run_nice_probe(
             counts_as_prewarm_pipeline: false,
             work: Box::new(move || {
                 let tid = rustix::thread::gettid();
-                tx.send(rustix::process::getpriority_process(Some(tid)));
+                let nice = rustix::process::getpriority_process(Some(tid));
+                let class = match current_thread_scheduling() {
+                    Ok(c) => c,
+                    Err(err) => panic!("current_thread_scheduling failed: {err}"),
+                };
+                tx.send((nice, class));
                 None
             }),
         })
@@ -35,7 +40,7 @@ fn run_nice_probe(
     );
     match rx.recv() {
         Ok(res) => res,
-        Err(err) => panic!("nice probe reply failed: {err}"),
+        Err(err) => panic!("priority probe reply failed: {err}"),
     }
 }
 
@@ -59,33 +64,34 @@ fn compile_worker_applies_per_job_os_scheduling_priority() {
     );
 
     assert_eq!(
-        run_nice_probe(
+        run_priority_probe(
             &pool,
             PipelineCacheKind::Graphics,
             0xE1,
             CompilePriority::UrgentAsyncDraw,
         ),
-        Ok(inherited_nice)
+        (Ok(inherited_nice), ThreadSchedulingClass::Normal)
     );
     assert_eq!(
-        run_nice_probe(
+        run_priority_probe(
             &pool,
             PipelineCacheKind::Compute,
             0xE2,
             CompilePriority::ObservedPrewarm,
         ),
-        Ok(19)
+        (Ok(19), ThreadSchedulingClass::Idle)
     );
-    let after_bg = run_nice_probe(
+    let (after_bg_nice, after_bg_class) = run_priority_probe(
         &pool,
         PipelineCacheKind::Graphics,
         0xE3,
         CompilePriority::UrgentAsyncDraw,
     );
+    assert_eq!(after_bg_class, ThreadSchedulingClass::Normal);
     if rustix::process::getuid().is_root() {
-        assert_eq!(after_bg, Ok(inherited_nice));
+        assert_eq!(after_bg_nice, Ok(inherited_nice));
     } else {
-        assert!(matches!(after_bg, Ok(n) if n == inherited_nice || n == 19));
+        assert!(matches!(after_bg_nice, Ok(n) if n == inherited_nice || n == 19));
     }
     assert!(pool.flush_and_drain().is_ok());
 }

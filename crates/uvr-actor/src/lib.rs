@@ -22,6 +22,7 @@ mod persistent_node;
 mod pool;
 #[forbid(unsafe_code)]
 mod pool_types;
+mod priority;
 #[forbid(unsafe_code)]
 mod reactor;
 #[forbid(unsafe_code)]
@@ -47,6 +48,9 @@ pub use once::OnceInit;
 pub use persistent_map::{MapEntry, MapIter, OccupiedMapEntry, PersistentMap, VacantMapEntry};
 pub use pool::{PriorityPool, PriorityPoolHandle};
 pub use pool_types::{HeadroomGate, PoolMetrics, Priority, UnlimitedHeadroom};
+pub use priority::{
+    ThreadSchedulingClass, current_thread_scheduling, set_current_thread_scheduling,
+};
 pub use reactor::{
     ReactorBackend, ReactorHandle, ReactorWaker, WeakReactorHandle, spawn_reactor,
     spawn_reactor_with_weak,

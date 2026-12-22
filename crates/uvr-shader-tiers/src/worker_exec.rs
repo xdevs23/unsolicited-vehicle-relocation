@@ -4,7 +4,10 @@ use std::panic::{self, AssertUnwindSafe};
 use std::sync::Arc;
 use std::time::Instant;
 
-use uvr_actor::{Actor, ActorHandle, Flow, Intake, SpawnError, WeakActorHandle, spawn_with_weak};
+use uvr_actor::{
+    Actor, ActorHandle, Flow, Intake, SpawnError, ThreadSchedulingClass, WeakActorHandle,
+    set_current_thread_scheduling, spawn_with_weak,
+};
 use uvr_gfx_core::GraphicsDevice;
 
 use crate::cost_model::Tier2Key;
@@ -19,6 +22,9 @@ pub(crate) fn current_thread_nice() -> i32 {
 }
 
 pub(crate) fn lower_current_thread_priority(worker_name: &str) {
+    if let Err(err) = set_current_thread_scheduling(ThreadSchedulingClass::Idle) {
+        eprintln!("uvr-shader-tiers: failed setting {worker_name} idle scheduling policy: {err}");
+    }
     let tid = rustix::thread::gettid();
     if let Err(err) = rustix::process::setpriority_process(Some(tid), LOWEST_LINUX_NICE) {
         eprintln!("uvr-shader-tiers: failed lowering {worker_name} scheduling priority: {err}");
@@ -29,6 +35,16 @@ pub(crate) fn set_current_thread_background_priority(
     background: bool,
     inherited_nice: i32,
 ) -> Result<(), rustix::io::Errno> {
+    let class = if background {
+        ThreadSchedulingClass::Idle
+    } else {
+        ThreadSchedulingClass::Normal
+    };
+    if let Err(err) = set_current_thread_scheduling(class) {
+        eprintln!(
+            "uvr-shader-tiers: failed setting compile worker scheduling policy (background={background}): {err}"
+        );
+    }
     let tid = rustix::thread::gettid();
     let target_nice = if background {
         LOWEST_LINUX_NICE
