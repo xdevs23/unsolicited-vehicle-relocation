@@ -2,6 +2,8 @@
 
 #[path = "buffer_dirty_plan.rs"]
 mod plan;
+#[path = "buffer_dirty_scan.rs"]
+mod scan;
 #[path = "buffer_dirty_spans.rs"]
 mod spans;
 
@@ -18,12 +20,15 @@ pub use self::spans::ArmedPageSpan;
 pub(crate) use self::spans::{
     BufferArmedCommit, BufferSyncCommits, RunCoverage, split_run_by_armed, update_armed_spans,
 };
-use self::spans::{intersect_sorted_ranges, normalize_va_ranges, push_sorted_va_overlaps};
+use self::spans::{
+    intersect_sorted_ranges, normalize_va_ranges, overlaps_sorted, push_sorted_va_overlaps,
+};
 use crate::buffer_page_sync::coalesce_page_ranges;
 use crate::error::D3D12XError;
 
 const DIRTY_VA_LOG_MAX_INTERVALS: usize = 262_144;
 const DIRTY_VA_LOG_MAX_EPOCHS: usize = 4096;
+const MAX_NON_WP_SPLIT_VAS: usize = 1024;
 
 static SHARED_PAGE_TRACKER: OnceInit<Option<Arc<PageDirtyTracker>>> = OnceInit::new();
 
@@ -48,6 +53,7 @@ pub(super) struct DirtyTrackLogState {
     pub(super) epochs: VecDeque<DirtyEpochEntry>,
     pub(super) total_intervals: usize,
     pub(super) armed_os_ranges: Vec<(u64, u64)>,
+    pub(super) non_wp_split_vas: Vec<u64>,
 }
 
 impl DirtyTrackLogState {
@@ -98,11 +104,29 @@ impl DirtyTrackLogState {
         }
         coalesce_page_ranges(&mut coalesced);
         let overlap = intersect_sorted_ranges(&coalesced, &self.armed_os_ranges);
+        let armed_grew = overlap != coalesced;
         if !overlap.is_empty() {
             self.record_coalesced_ranges(overlap);
         }
+        if armed_grew {
+            self.non_wp_split_vas.clear();
+        } else {
+            self.non_wp_split_vas
+                .retain(|&va| !overlaps_sorted(&coalesced, va, va.saturating_add(1)));
+        }
         self.armed_os_ranges.extend(coalesced);
         coalesce_page_ranges(&mut self.armed_os_ranges);
+    }
+
+    pub(super) fn record_non_wp_split(&mut self, split_va: u64) {
+        if let Err(idx) = self.non_wp_split_vas.binary_search(&split_va) {
+            if self.non_wp_split_vas.len() >= MAX_NON_WP_SPLIT_VAS {
+                self.non_wp_split_vas.clear();
+                self.non_wp_split_vas.push(split_va);
+            } else {
+                self.non_wp_split_vas.insert(idx, split_va);
+            }
+        }
     }
 
     pub(super) fn record_overflow(&mut self) {
@@ -111,6 +135,7 @@ impl DirtyTrackLogState {
         self.min_retained_epoch = next_epoch;
         self.epochs.clear();
         self.total_intervals = 0;
+        self.non_wp_split_vas.clear();
     }
 
     pub(super) fn apply_xmem_sync(&mut self, sync: Option<WrittenVirtualRanges>) {
@@ -460,3 +485,6 @@ impl Drop for UmaDirtyTracker {
 #[cfg(test)]
 #[path = "tests_uma_dirty_track_scale.rs"]
 mod scale_tests;
+#[cfg(test)]
+#[path = "tests_uma_dirty_track_window.rs"]
+mod window_tests;

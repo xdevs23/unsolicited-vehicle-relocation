@@ -179,6 +179,30 @@ fn push_merged_interval(out: &mut Vec<(u64, u64)>, start: u64, end: u64) {
 }
 
 #[cfg(target_os = "linux")]
+fn harvest_partial_regions(
+    regions: &[PageRegion],
+    cursor: u64,
+    aligned_end: u64,
+    dirty: &mut Vec<(u64, u64)>,
+) {
+    for region in regions {
+        if region.start == 0 && region.end == 0 && region.categories == 0 {
+            break;
+        }
+        if (region.categories & PAGE_IS_WPALLOWED) == 0 {
+            break;
+        }
+        if region.start >= cursor
+            && region.end <= aligned_end
+            && region.end > region.start
+            && (region.categories & PAGE_IS_WRITTEN) != 0
+        {
+            push_merged_interval(dirty, region.start, region.end);
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
 unsafe fn ioctl_retry_eintr<T>(fd: c_int, request: c_ulong, arg: &mut T) -> Result<c_int, i32> {
     loop {
         // SAFETY: Caller guarantees `fd` is a valid owned descriptor, `request` matches `T`, and any indirect pointers inside `arg` (such as `PmScanArg::vec`) point to valid live buffers for the duration of the ioctl.
@@ -294,16 +318,29 @@ impl PageDirtyTracker {
     }
 
     #[must_use]
-    pub fn scan_dirty_and_rearm(&self, start_va: u64, byte_len: u64) -> Option<Vec<(u64, u64)>> {
-        let (aligned_start, aligned_end) = align_va_range(start_va, byte_len)?;
-        let arg_size = u64::try_from(size_of::<PmScanArg>()).ok()?;
-        let mut regions = [PageRegion {
+    pub fn scan_dirty_and_rearm_partial(
+        &self,
+        start_va: u64,
+        byte_len: u64,
+    ) -> (Vec<(u64, u64)>, bool) {
+        let Some((aligned_start, aligned_end)) = align_va_range(start_va, byte_len) else {
+            return (Vec::new(), false);
+        };
+        let Ok(arg_size) = u64::try_from(size_of::<PmScanArg>()) else {
+            return (Vec::new(), false);
+        };
+        let zero_region = PageRegion {
             start: 0,
             end: 0,
             categories: 0,
-        }; SCAN_REGION_BATCH];
-        let vec_addr = u64::try_from(regions.as_mut_ptr().expose_provenance()).ok()?;
-        let vec_len = u64::try_from(regions.len()).ok()?;
+        };
+        let mut regions = [zero_region; SCAN_REGION_BATCH];
+        let Ok(vec_addr) = u64::try_from(regions.as_mut_ptr().expose_provenance()) else {
+            return (Vec::new(), false);
+        };
+        let Ok(vec_len) = u64::try_from(regions.len()) else {
+            return (Vec::new(), false);
+        };
         let mut dirty = Vec::new();
         let mut cursor = aligned_start;
 
@@ -323,16 +360,21 @@ impl PageDirtyTracker {
                 return_mask: PAGE_IS_WRITTEN | PAGE_IS_WPALLOWED,
             };
             // SAFETY: `self.pagemap` is a valid owned descriptor, `arg` is an initialized `PmScanArg`, and `arg.vec` carries the exposed provenance of the live, exclusively accessed stack buffer `regions` of `vec_len` initialized `#[repr(C)]` `PageRegion` elements into which the kernel writes at most `vec_len` entries.
-            let ret =
-                unsafe { ioctl_retry_eintr(self.pagemap.as_raw_fd(), PAGEMAP_SCAN, &mut arg) }
-                    .ok()?;
-            let count = usize::try_from(ret).ok()?;
+            let ioctl_res =
+                unsafe { ioctl_retry_eintr(self.pagemap.as_raw_fd(), PAGEMAP_SCAN, &mut arg) };
+            let Ok(ret) = ioctl_res else {
+                harvest_partial_regions(&regions, cursor, aligned_end, &mut dirty);
+                return (dirty, false);
+            };
+            let Ok(count) = usize::try_from(ret) else {
+                return (dirty, false);
+            };
             if count > regions.len() {
-                return None;
+                return (dirty, false);
             }
             for region in &regions[..count] {
                 if (region.categories & PAGE_IS_WPALLOWED) == 0 {
-                    return None;
+                    return (dirty, false);
                 }
                 if (region.categories & PAGE_IS_WRITTEN) != 0 {
                     push_merged_interval(&mut dirty, region.start, region.end);
@@ -342,11 +384,18 @@ impl PageDirtyTracker {
                 break;
             }
             if arg.walk_end <= cursor {
-                return None;
+                return (dirty, false);
             }
+            regions[..count].fill(zero_region);
             cursor = arg.walk_end;
         }
-        Some(dirty)
+        (dirty, true)
+    }
+
+    #[must_use]
+    pub fn scan_dirty_and_rearm(&self, start_va: u64, byte_len: u64) -> Option<Vec<(u64, u64)>> {
+        let (dirty, ok) = self.scan_dirty_and_rearm_partial(start_va, byte_len);
+        ok.then_some(dirty)
     }
 }
 
@@ -368,6 +417,15 @@ impl PageDirtyTracker {
     #[must_use]
     pub fn track_and_arm_range(&self, _start_va: u64, _byte_len: u64) -> bool {
         false
+    }
+
+    #[must_use]
+    pub fn scan_dirty_and_rearm_partial(
+        &self,
+        _start_va: u64,
+        _byte_len: u64,
+    ) -> (Vec<(u64, u64)>, bool) {
+        (Vec::new(), false)
     }
 
     #[must_use]

@@ -7,6 +7,7 @@ use uvr_gfx_core::BufferHandle;
 use uvr_guest_mem::PageDirtyTracker;
 use uvr_runtime_core::{PhysicalPageStore, WrittenVirtualRanges};
 
+use super::scan::scan_va_clusters;
 use super::spans::{normalize_va_ranges, overlaps_sorted, push_sorted_overlaps};
 use super::{
     ArmedPageSpan, BufferArmedCommit, DirtyTrackLogState, RunCoverage, UmaDirtyTracker,
@@ -371,14 +372,15 @@ pub(super) fn plan_live_uma_on_actor(
 
     let mut scanned_dirty = Vec::new();
     let mut fallback_vas = Vec::new();
-    for &(va_s, va_e) in &scan_vas {
-        if let Some(dirty) = page_tracker.scan_dirty_and_rearm(va_s, va_e - va_s) {
-            scanned_dirty.extend(dirty);
-        } else {
-            let aligned =
-                PageDirtyTracker::align_page_range(va_s, va_e - va_s).unwrap_or((va_s, va_e));
-            fallback_vas.push(aligned);
-        }
+    let discovered_splits = scan_va_clusters(
+        page_tracker,
+        &scan_vas,
+        &log.non_wp_split_vas,
+        &mut scanned_dirty,
+        &mut fallback_vas,
+    );
+    for split_va in discovered_splits {
+        log.record_non_wp_split(split_va);
     }
     coalesce_page_ranges(&mut fallback_vas);
     log.record_ranges(&scanned_dirty);

@@ -36,6 +36,7 @@ mod linux {
         base: *mut c_void,
         page_size: usize,
         total_len: usize,
+        mapped: Vec<bool>,
     }
 
     impl GuardedPages {
@@ -62,6 +63,7 @@ mod linux {
                 base,
                 page_size,
                 total_len,
+                mapped: vec![true; page_count],
             }
         }
 
@@ -157,13 +159,38 @@ mod linux {
             };
             assert_eq!(remapped, self.base.wrapping_byte_add(offset));
         }
+
+        pub(crate) fn unmap_page(&mut self, page_index: usize) {
+            assert!(self.mapped.get(page_index).copied().unwrap_or(false));
+            let Some(offset) = page_index.checked_mul(self.page_size) else {
+                panic!("page_index overflow");
+            };
+            assert!(offset + self.page_size <= self.total_len);
+            self.mapped[page_index] = false;
+            // SAFETY: Unmapping one owned interior page of `self`; `self.mapped[page_index]` is cleared so `Drop` will not unmap this address again if another thread later reuses it.
+            let rc = unsafe { munmap(self.base.byte_add(offset), self.page_size) };
+            assert_eq!(rc, 0);
+        }
     }
 
     impl Drop for GuardedPages {
         fn drop(&mut self) {
-            // SAFETY: Unavoidable to release the anonymous `mmap` allocation owned by `self`; `base` and `total_len` match the exact region returned by `mmap`.
-            let rc = unsafe { munmap(self.base, self.total_len) };
-            assert_eq!(rc, 0);
+            let mut idx = 0usize;
+            while idx < self.mapped.len() {
+                if !self.mapped[idx] {
+                    idx += 1;
+                    continue;
+                }
+                let run_start = idx;
+                while idx < self.mapped.len() && self.mapped[idx] {
+                    idx += 1;
+                }
+                let offset = run_start * self.page_size;
+                let len = (idx - run_start) * self.page_size;
+                // SAFETY: Unavoidable to release only the still-owned contiguous runs of `self`'s `mmap` allocation without touching interior holes already returned to the kernel via `unmap_page`.
+                let rc = unsafe { munmap(self.base.byte_add(offset), len) };
+                assert_eq!(rc, 0);
+            }
         }
     }
 

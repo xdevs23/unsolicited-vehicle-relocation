@@ -285,3 +285,99 @@ fn invalid_and_unmapped_ranges_fail_gracefully() {
     assert_eq!(tracker.scan_dirty_and_rearm(0, page_u64), None);
     assert_eq!(tracker.scan_dirty_and_rearm(unmapped_va, 0), None);
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn partial_scan_preserves_dirty_pages_before_unarmed_and_remapped_regions() {
+    let Some(tracker) = PageDirtyTracker::new() else {
+        panic!("expected UFFD_FEATURE_WP_ASYNC + PAGEMAP_SCAN on Linux kernel");
+    };
+    let page = os_page_size();
+    let page_u64 = u64_from_usize(page);
+    let total_pages = 8usize;
+    let total_len = page * total_pages;
+    let mapping = OwnedMmap::new_anon(total_len);
+    for p in 0..total_pages {
+        mapping.write_byte(p * page, 0x10);
+    }
+
+    let base = mapping.addr();
+    assert!(tracker.track_and_arm_range(base, 4 * page_u64));
+    assert!(tracker.track_and_arm_range(base + 5 * page_u64, 3 * page_u64));
+    assert_eq!(
+        tracker.scan_dirty_and_rearm(base, 4 * page_u64),
+        Some(vec![])
+    );
+    assert_eq!(
+        tracker.scan_dirty_and_rearm(base + 5 * page_u64, 3 * page_u64),
+        Some(vec![])
+    );
+
+    mapping.write_byte(page + 3, 0xA1);
+    mapping.write_byte(3 * page + 7, 0xA2);
+    mapping.write_byte(6 * page + 9, 0xA3);
+
+    let (partial_dirty, ok) = tracker.scan_dirty_and_rearm_partial(base, u64_from_usize(total_len));
+    assert!(!ok);
+    assert_eq!(
+        partial_dirty,
+        vec![
+            (base + page_u64, base + 2 * page_u64),
+            (base + 3 * page_u64, base + 4 * page_u64),
+        ]
+    );
+    assert_eq!(
+        tracker.scan_dirty_and_rearm(base, 4 * page_u64),
+        Some(vec![])
+    );
+    assert_eq!(
+        tracker.scan_dirty_and_rearm(base + 5 * page_u64, 3 * page_u64),
+        Some(vec![(base + 6 * page_u64, base + 7 * page_u64)])
+    );
+
+    mapping.remap_page_fixed(2 * page, page);
+    mapping.write_byte(5, 0xB1);
+    let (remap_dirty, remap_ok) = tracker.scan_dirty_and_rearm_partial(base, 4 * page_u64);
+    assert!(!remap_ok);
+    assert_eq!(remap_dirty, vec![(base, base + page_u64)]);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn partial_scan_preserves_multi_batch_dirty_pages_before_unarmed_tail() {
+    let Some(tracker) = PageDirtyTracker::new() else {
+        panic!("expected UFFD_FEATURE_WP_ASYNC + PAGEMAP_SCAN on Linux kernel");
+    };
+    let page = os_page_size();
+    let page_u64 = u64_from_usize(page);
+    let armed_pages = 400usize;
+    let total_pages = 420usize;
+    let mapping = OwnedMmap::new_anon(total_pages * page);
+    for p in 0..total_pages {
+        mapping.write_byte(p * page, 0x33);
+    }
+
+    let base = mapping.addr();
+    let armed_bytes = u64_from_usize(armed_pages * page);
+    let total_bytes = u64_from_usize(total_pages * page);
+    assert!(tracker.track_and_arm_range(base, armed_bytes));
+    assert_eq!(
+        tracker.scan_dirty_and_rearm(base, armed_bytes),
+        Some(vec![])
+    );
+
+    let mut expected = Vec::new();
+    for p in (0..armed_pages).step_by(2) {
+        mapping.write_byte(p * page + 11, 0xDD);
+        let va = base + u64_from_usize(p) * page_u64;
+        expected.push((va, va + page_u64));
+    }
+
+    let (dirty, ok) = tracker.scan_dirty_and_rearm_partial(base, total_bytes);
+    assert!(!ok);
+    assert_eq!(dirty, expected);
+    assert_eq!(
+        tracker.scan_dirty_and_rearm(base, armed_bytes),
+        Some(vec![])
+    );
+}
