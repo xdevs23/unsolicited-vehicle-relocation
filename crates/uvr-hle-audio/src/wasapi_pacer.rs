@@ -8,9 +8,6 @@ use std::num::NonZeroU64;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use rustix::io::Errno;
-use rustix::process::setpriority_process;
-use rustix::thread::gettid;
 use uvr_actor::{
     AskError, Flow, Intake, OnceInit, ReactorBackend, ReactorHandle, ReplySender, SpawnError,
     spawn_reactor,
@@ -21,7 +18,6 @@ use crate::reactor_wake::EventFdWaker;
 use crate::wasapi_constants::WASAPI_QUANTUM_DURATION;
 
 pub(crate) const MAX_CATCHUP_QUANTA: u32 = 4;
-const AUDIO_THREAD_NICE: i32 = -5;
 
 #[must_use]
 pub(crate) fn advance_periodic_deadline(
@@ -36,15 +32,6 @@ pub(crate) fn advance_periodic_deadline(
         fired_at + period
     } else {
         candidate
-    }
-}
-
-pub(crate) fn try_boost_audio_thread_priority() {
-    if let Err(err) = setpriority_process(Some(gettid()), AUDIO_THREAD_NICE)
-        && err != Errno::PERM
-        && err != Errno::ACCESS
-    {
-        eprintln!("uvr-hle-audio: failed setting audio thread priority: {err}");
     }
 }
 
@@ -151,16 +138,6 @@ struct PacerReactor {
     event_handle: Arc<OwnedEventHandle>,
     next_tick: Option<Instant>,
     logged_signal_error: bool,
-    priority_applied: bool,
-}
-
-impl PacerReactor {
-    fn ensure_thread_priority(&mut self) {
-        if !self.priority_applied {
-            self.priority_applied = true;
-            try_boost_audio_thread_priority();
-        }
-    }
 }
 
 impl ReactorBackend for PacerReactor {
@@ -174,7 +151,6 @@ impl ReactorBackend for PacerReactor {
     }
 
     fn handle_command(&mut self, command: Self::Command) -> Flow {
-        self.ensure_thread_priority();
         match command {
             PacerCommand::Start {
                 event_handle,
@@ -202,7 +178,6 @@ impl ReactorBackend for PacerReactor {
     }
 
     fn wait_events(&mut self, events: &mut Vec<Self::Event>) -> Result<(), Self::Error> {
-        self.ensure_thread_priority();
         if !self.running {
             self.next_tick = None;
             if !self.waker.wait_until(None)? {
@@ -282,7 +257,6 @@ impl QuantumPacer {
             event_handle,
             next_tick: None,
             logged_signal_error: false,
-            priority_applied: false,
         };
         let handle = spawn_reactor("uvr-wasapi-pacer", Intake::unbounded(), reactor)
             .map_err(|source| PacerError::Spawn { source })?;

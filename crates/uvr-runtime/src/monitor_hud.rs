@@ -40,16 +40,19 @@ fn dispatch_total(dx: DxTotals) -> u64 {
 
 fn dx_work_increased(prev: DxTotals, cur: DxTotals) -> bool {
     cur.submit > prev.submit
-        || draw_total(cur) > draw_total(prev)
-        || dispatch_total(cur) > dispatch_total(prev)
-        || cur.uma_upload_bytes > prev.uma_upload_bytes
-        || cur.create_pso > prev.create_pso
-        || cur.create_resource > prev.create_resource
-        || cur.page_mapping_batch > prev.page_mapping_batch
+        || cur.draw > prev.draw
+        || cur.draw_indexed > prev.draw_indexed
+        || cur.dispatch > prev.dispatch
+        || cur.dispatch_mesh > prev.dispatch_mesh
+        || cur.execute_indirect > prev.execute_indirect
         || cur.copy_texture > prev.copy_texture
         || cur.copy_buffer > prev.copy_buffer
         || cur.clear > prev.clear
+        || cur.create_pso > prev.create_pso
+        || cur.create_resource > prev.create_resource
+        || cur.page_mapping_batch > prev.page_mapping_batch
         || cur.uma_upload > prev.uma_upload
+        || cur.uma_upload_bytes > prev.uma_upload_bytes
 }
 
 fn compute_frame_timing(
@@ -224,12 +227,7 @@ fn derive_activity(
         HudActivityState::StreamingIo
     } else if presented_this_window {
         HudActivityState::Rendering
-    } else if rates.submits_per_s > 0.0
-        || rates.draws_per_s > 0.0
-        || rates.dispatches_per_s > 0.0
-        || rates.uma_upload_bytes_per_s > 0.0
-        || dx_work_active
-    {
+    } else if dx_work_active {
         HudActivityState::GpuBusy
     } else {
         HudActivityState::Idle

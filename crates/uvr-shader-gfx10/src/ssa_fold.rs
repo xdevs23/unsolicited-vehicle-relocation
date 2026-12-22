@@ -4,7 +4,7 @@ use std::collections::HashMap;
 
 use uvr_shader_core::{IrType, ScalarType, ValueId};
 
-use crate::dense_val::DenseValMap;
+use crate::dense_val::{DenseValMap, DenseValSet};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum RegKey {
@@ -57,7 +57,7 @@ pub struct SsaFoldCache {
     u64_to_pair: DenseValMap<(ValueId, ValueId)>,
     split_pair_to_u64: HashMap<(ValueId, ValueId), ValueId>,
     inst_loc: DenseValMap<InstLoc>,
-    mbcnt_lo_full: Vec<ValueId>,
+    mbcnt_lo_full: DenseValSet,
     entry_lane_id: Option<ValueId>,
     entry_lane_id_u64: Option<ValueId>,
 }
@@ -115,12 +115,12 @@ impl SsaFoldCache {
     }
 
     pub fn record_mbcnt_lo_full(&mut self, id: ValueId) {
-        self.mbcnt_lo_full.push(id);
+        self.mbcnt_lo_full.insert(id);
     }
 
     #[must_use]
     pub fn is_mbcnt_lo_full(&self, val: ValueId) -> bool {
-        self.mbcnt_lo_full.contains(&val)
+        self.mbcnt_lo_full.contains(val)
     }
 
     #[must_use]

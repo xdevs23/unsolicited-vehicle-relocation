@@ -6,12 +6,11 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use uvr_actor::{ReactorWaker, SpscRing};
 
-use crate::reactor::pump_ring_into_spsc;
 use crate::ring::AudioMixRing;
 use crate::rt_process::{
     AdaptiveJitterCushion, DECLICK_FADE_IN_FRAMES, DECLICK_FADE_OUT_FRAMES,
     MAX_REFILL_TARGET_FRAMES, RT_RING_CAPACITY_FRAMES, RtDrainState, STEREO_CHANNELS, TaggedFrame,
-    maybe_wake_reactor, refill_target_frames,
+    maybe_wake_reactor, pump_ring_into_spsc, refill_target_frames,
 };
 
 const TEST_RING_CAP: NonZeroUsize = match NonZeroUsize::new(256) {
@@ -46,7 +45,12 @@ impl ReactorWaker for CountingWaker {
 fn rt_spsc_drain_discards_only_pre_flush_and_fades_post_flush_frames() {
     let (mut producer, consumer) = SpscRing::<TaggedFrame>::channel(TEST_RING_CAP);
     let underruns = Arc::new(AtomicU64::new(0));
-    let mut drain = RtDrainState::new(consumer, Arc::clone(&underruns));
+    let producer_active = Arc::new(AtomicBool::new(true));
+    let mut drain = RtDrainState::new(
+        consumer,
+        Arc::clone(&underruns),
+        Arc::clone(&producer_active),
+    );
 
     for &(epoch, samples) in &[
         (0, [0.1, -0.1]),
@@ -59,8 +63,9 @@ fn rt_spsc_drain_discards_only_pre_flush_and_fades_post_flush_frames() {
 
     let mut out = [9.0f32; 6];
     assert_eq!(drain.drain_frames(1, &mut out), 3);
-    let step1 = 1.0 / f32::from(u16::try_from(DECLICK_FADE_IN_FRAMES).unwrap_or(64));
-    let step2 = 2.0 / f32::from(u16::try_from(DECLICK_FADE_IN_FRAMES).unwrap_or(64));
+    let fade_in = f32::from(u16::try_from(DECLICK_FADE_IN_FRAMES).unwrap_or(1));
+    let step1 = 1.0 / fade_in;
+    let step2 = 2.0 / fade_in;
     assert!((out[0] - 0.5 * step1).abs() < 1e-6);
     assert!((out[1] + 0.5 * step1).abs() < 1e-6);
     assert!((out[2] - 0.75 * step2).abs() < 1e-6);
@@ -73,7 +78,12 @@ fn rt_spsc_drain_discards_only_pre_flush_and_fades_post_flush_frames() {
 fn reactor_pump_omits_trailing_silence_padding_from_spsc_ring() {
     let (mut producer, consumer) = SpscRing::<TaggedFrame>::channel(TEST_RING_CAP);
     let underruns = Arc::new(AtomicU64::new(0));
-    let mut drain = RtDrainState::new(consumer, Arc::clone(&underruns));
+    let producer_active = Arc::new(AtomicBool::new(false));
+    let mut drain = RtDrainState::new(
+        consumer,
+        Arc::clone(&underruns),
+        Arc::clone(&producer_active),
+    );
     let mut ring = AudioMixRing::new();
     let mut mix_buf = Vec::new();
 
@@ -100,16 +110,23 @@ fn reactor_pump_omits_trailing_silence_padding_from_spsc_ring() {
     let mut out = [1.0f32; 8];
     assert_eq!(drain.drain_frames(0, &mut out), 4);
     assert_eq!(&out[..6], &[0.25, -0.25, 0.5, -0.5, 0.75, -0.75]);
-    let expected_fade = 0.75 * 127.0 / 128.0;
+    let fade_out = f32::from(u16::try_from(DECLICK_FADE_OUT_FRAMES).unwrap_or(1));
+    let expected_fade = 0.75 * (fade_out - 1.0) / fade_out;
     assert!((out[6] - expected_fade).abs() < 1e-6);
     assert!((out[7] + expected_fade).abs() < 1e-6);
+    assert_eq!(underruns.load(Ordering::Acquire), 0);
 }
 
 #[test]
 fn rt_underrun_ramps_smoothly_to_zero_and_fades_back_in_on_recovery() {
     let (mut producer, consumer) = SpscRing::<TaggedFrame>::channel(TEST_RING_CAP);
     let underruns = Arc::new(AtomicU64::new(0));
-    let mut drain = RtDrainState::new(consumer, Arc::clone(&underruns));
+    let producer_active = Arc::new(AtomicBool::new(true));
+    let mut drain = RtDrainState::new(
+        consumer,
+        Arc::clone(&underruns),
+        Arc::clone(&producer_active),
+    );
 
     let mut initial_silence = [1.0f32; 16];
     assert_eq!(drain.drain_frames(0, &mut initial_silence), 8);
@@ -133,7 +150,7 @@ fn rt_underrun_ramps_smoothly_to_zero_and_fades_back_in_on_recovery() {
     assert_eq!(underruns.load(Ordering::Acquire), 1);
 
     let max_fade_out_step =
-        1.0 / f32::from(u16::try_from(DECLICK_FADE_OUT_FRAMES).unwrap_or(128)) + 1e-5;
+        1.0 / f32::from(u16::try_from(DECLICK_FADE_OUT_FRAMES).unwrap_or(1)) + 1e-5;
     for frame in 8..drain_frames {
         let prev_l = underrun_buf[(frame - 1) * 2];
         let cur_l = underrun_buf[frame * 2];
@@ -161,7 +178,7 @@ fn rt_underrun_ramps_smoothly_to_zero_and_fades_back_in_on_recovery() {
     assert_eq!(underruns.load(Ordering::Acquire), 1);
 
     let max_fade_in_step =
-        1.0 / f32::from(u16::try_from(DECLICK_FADE_IN_FRAMES).unwrap_or(64)) + 1e-5;
+        1.0 / f32::from(u16::try_from(DECLICK_FADE_IN_FRAMES).unwrap_or(1)) + 1e-5;
     assert!(recovery_buf[0].abs() <= max_fade_in_step);
     assert!(recovery_buf[1].abs() <= max_fade_in_step);
     for frame in 1..recovery_frames {
@@ -175,6 +192,72 @@ fn rt_underrun_ramps_smoothly_to_zero_and_fades_back_in_on_recovery() {
     let steady = (DECLICK_FADE_IN_FRAMES - 1) * STEREO_CHANNELS;
     assert!((recovery_buf[steady] - 1.0).abs() < 1e-6);
     assert!((recovery_buf[steady + 1] + 1.0).abs() < 1e-6);
+}
+
+#[test]
+fn normal_end_of_stream_fades_smoothly_without_underrun_or_cushion_growth() {
+    let (mut producer, consumer) = SpscRing::<TaggedFrame>::channel(TEST_RING_CAP);
+    let underruns = Arc::new(AtomicU64::new(0));
+    let producer_active = Arc::new(AtomicBool::new(false));
+    let mut drain = RtDrainState::new(
+        consumer,
+        Arc::clone(&underruns),
+        Arc::clone(&producer_active),
+    );
+    let mut cushion = AdaptiveJitterCushion::new();
+    let baseline = cushion.update(1024, 0, 8);
+    assert_eq!(baseline, refill_target_frames(1024));
+
+    let max_fade_out_step =
+        1.0 / f32::from(u16::try_from(DECLICK_FADE_OUT_FRAMES).unwrap_or(1)) + 1e-5;
+    for _ in 0..2 {
+        for _ in 0..8 {
+            assert!(
+                producer
+                    .push(TaggedFrame {
+                        epoch: 0,
+                        samples: [0.8, -0.8],
+                    })
+                    .is_ok()
+            );
+        }
+        producer_active.store(false, Ordering::Release);
+        let total = 8 + DECLICK_FADE_OUT_FRAMES + 4;
+        let mut out = vec![0.0f32; total * STEREO_CHANNELS];
+        assert_eq!(drain.drain_frames(0, &mut out), total);
+        for frame in 8..total {
+            let prev_l = out[(frame - 1) * 2];
+            let cur_l = out[frame * 2];
+            assert!((cur_l - prev_l).abs() <= max_fade_out_step);
+        }
+        let tail = (8 + DECLICK_FADE_OUT_FRAMES) * STEREO_CHANNELS;
+        assert!(out[tail..].iter().all(|&s| s == 0.0));
+        assert_eq!(underruns.load(Ordering::Acquire), 0);
+        assert_eq!(
+            cushion.update(1024, underruns.load(Ordering::Acquire), 8),
+            baseline
+        );
+    }
+
+    for _ in 0..8 {
+        assert!(
+            producer
+                .push(TaggedFrame {
+                    epoch: 0,
+                    samples: [0.8, -0.8],
+                })
+                .is_ok()
+        );
+    }
+    producer_active.store(true, Ordering::Release);
+    let total = 8 + DECLICK_FADE_OUT_FRAMES + 4;
+    let mut out = vec![0.0f32; total * STEREO_CHANNELS];
+    assert_eq!(drain.drain_frames(0, &mut out), total);
+    assert_eq!(underruns.load(Ordering::Acquire), 1);
+    assert_eq!(
+        cushion.update(1024, underruns.load(Ordering::Acquire), 0),
+        baseline * 2
+    );
 }
 
 #[test]

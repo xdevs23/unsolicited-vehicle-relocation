@@ -471,7 +471,11 @@ fn hud_reports_gpu_busy_for_non_present_work_and_idle_only_when_quiet() {
 
     let gpu_cases = [
         (DxMetricKind::Submit, 2),
+        (DxMetricKind::Draw, 1),
         (DxMetricKind::DrawIndexed, 5),
+        (DxMetricKind::Dispatch, 1),
+        (DxMetricKind::DispatchMesh, 1),
+        (DxMetricKind::ExecuteIndirect, 1),
         (DxMetricKind::UmaUpload, 1),
         (DxMetricKind::UmaUploadBytes, 4096),
         (DxMetricKind::CreatePso, 1),

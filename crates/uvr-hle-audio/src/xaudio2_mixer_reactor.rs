@@ -11,9 +11,7 @@ use uvr_actor::{
 use uvr_runtime_core::AudioBackend;
 
 use crate::reactor_wake::EventFdWaker;
-use crate::wasapi_pacer::{
-    MAX_CATCHUP_QUANTA, advance_periodic_deadline, try_boost_audio_thread_priority,
-};
+use crate::wasapi_pacer::{MAX_CATCHUP_QUANTA, advance_periodic_deadline};
 use crate::xaudio2_actor::XAudio2Command;
 use crate::xaudio2_state::pump_actor_active_voices;
 
@@ -35,17 +33,9 @@ struct MixerReactor {
     has_active: bool,
     pending_pump: bool,
     next_tick: Option<Instant>,
-    priority_applied: bool,
 }
 
 impl MixerReactor {
-    fn ensure_thread_priority(&mut self) {
-        if !self.priority_applied {
-            self.priority_applied = true;
-            try_boost_audio_thread_priority();
-        }
-    }
-
     fn pump_now(&mut self) -> Flow {
         let Some(actor) = self.actor.upgrade() else {
             return Flow::Stop;
@@ -92,7 +82,6 @@ impl ReactorBackend for MixerReactor {
     }
 
     fn handle_command(&mut self, command: Self::Command) -> Flow {
-        self.ensure_thread_priority();
         match command {
             MixerCommand::Wake => {
                 self.pending_pump = true;
@@ -102,7 +91,6 @@ impl ReactorBackend for MixerReactor {
     }
 
     fn wait_events(&mut self, events: &mut Vec<Self::Event>) -> Result<(), Self::Error> {
-        self.ensure_thread_priority();
         if self.pending_pump {
             self.pending_pump = false;
             self.next_tick = None;
@@ -170,7 +158,6 @@ impl MixerReactorHandle {
             has_active: false,
             pending_pump: true,
             next_tick: None,
-            priority_applied: false,
         };
         match spawn_reactor("uvr-xaudio2-mix", Intake::unbounded(), reactor) {
             Ok(handle) => Some(Self {

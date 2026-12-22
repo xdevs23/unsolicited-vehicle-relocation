@@ -60,6 +60,7 @@ pub(crate) struct StreamConnectConfig {
     pub(crate) requested_quantum_frames: Arc<AtomicUsize>,
     pub(crate) adaptive_target_frames: Arc<AtomicUsize>,
     pub(crate) underrun_events: Arc<AtomicU64>,
+    pub(crate) producer_active: Arc<AtomicBool>,
     pub(crate) wake_armed: Arc<AtomicBool>,
     pub(crate) wake: EventFdWaker,
     pub(crate) suppress_error_log: bool,
@@ -103,6 +104,7 @@ fn build_stream_callback_parts(
     let rt_state = Box::into_raw(Box::new(RtProcessState::new(
         config.consumer,
         config.underrun_events,
+        config.producer_active,
     )));
     let callback_state = Box::new(ProcessCallbackState {
         shared: SharedStreamState {

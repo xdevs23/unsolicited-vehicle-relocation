@@ -36,6 +36,7 @@ impl<T: Copy> DenseValMap<T> {
     }
 }
 
+#[derive(Default)]
 pub(crate) struct DenseValSet {
     flags: Vec<bool>,
 }

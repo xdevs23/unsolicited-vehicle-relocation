@@ -340,7 +340,7 @@ fn is_draw_uniform_value(
     true
 }
 
-fn heap_indices_of(op: &IrOp) -> (Option<ValueId>, Option<ValueId>) {
+fn visit_heap_index_operands_mut(op: &mut IrOp, mut f: impl FnMut(ValueId, &mut IndexUniformity)) {
     let (res, samp) = match op {
         IrOp::BufferLoad { buffer, .. }
         | IrOp::BufferStride { buffer, .. }
@@ -363,65 +363,37 @@ fn heap_indices_of(op: &IrOp) -> (Option<ValueId>, Option<ValueId>) {
         | IrOp::ImageAtomicCompareExchange { texture, .. } => (Some(texture), None),
         _ => (None, None),
     };
-    let res_idx = match res {
-        Some(ResourceRef::Heap { index, .. }) => Some(*index),
-        _ => None,
-    };
-    let samp_idx = match samp {
-        Some(SamplerRef::Heap { index, .. }) => Some(*index),
-        _ => None,
-    };
-    (res_idx, samp_idx)
-}
-
-fn set_heap_uniformity(
-    op: &mut IrOp,
-    res_uni: Option<IndexUniformity>,
-    samp_uni: Option<IndexUniformity>,
-) {
-    let (res, samp) = match op {
-        IrOp::BufferLoad { buffer, .. }
-        | IrOp::BufferStride { buffer, .. }
-        | IrOp::BufferStore { buffer, .. }
-        | IrOp::BufferAtomic { buffer, .. }
-        | IrOp::BufferAtomicCompareExchange { buffer, .. } => (Some(buffer), None),
-        IrOp::ImageSample {
-            texture, sampler, ..
-        }
-        | IrOp::ImageGather {
-            texture, sampler, ..
-        }
-        | IrOp::ImageQueryLod {
-            texture, sampler, ..
-        } => (Some(texture), Some(sampler)),
-        IrOp::ImageQuerySize { texture, .. }
-        | IrOp::ImageLoad { texture, .. }
-        | IrOp::ImageStore { texture, .. }
-        | IrOp::ImageAtomic { texture, .. }
-        | IrOp::ImageAtomicCompareExchange { texture, .. } => (Some(texture), None),
-        _ => (None, None),
-    };
-    if let (Some(ResourceRef::Heap { uniformity, .. }), Some(u)) = (res, res_uni) {
-        *uniformity = u;
+    if let Some(ResourceRef::Heap {
+        index, uniformity, ..
+    }) = res
+    {
+        f(*index, uniformity);
     }
-    if let (Some(SamplerRef::Heap { uniformity, .. }), Some(u)) = (samp, samp_uni) {
-        *uniformity = u;
+    if let Some(SamplerRef::Heap {
+        index, uniformity, ..
+    }) = samp
+    {
+        f(*index, uniformity);
     }
 }
 
 pub fn resolve_heap_uniformity(blocks: &mut [IrBlock]) {
     let mut heap_sites = Vec::new();
+    let mut heap_indices = Vec::new();
     let mut max_val = 0usize;
-    for (b_idx, block) in blocks.iter().enumerate() {
-        for (i_idx, inst) in block.instructions.iter().enumerate() {
+    for (b_idx, block) in blocks.iter_mut().enumerate() {
+        for (i_idx, inst) in block.instructions.iter_mut().enumerate() {
             if let Some(id) = inst.result
                 && let Some(idx) = val_idx(id)
             {
                 max_val = max_val.max(idx.saturating_add(1));
             }
-            let (res_idx, samp_idx) = heap_indices_of(&inst.op);
-            if res_idx.is_some() || samp_idx.is_some() {
-                heap_sites.push((b_idx, i_idx, res_idx, samp_idx));
+            let start = heap_indices.len();
+            visit_heap_index_operands_mut(&mut inst.op, |index, _| {
+                heap_indices.push(index);
+            });
+            if heap_indices.len() > start {
+                heap_sites.push((b_idx, i_idx));
             }
         }
     }
@@ -445,21 +417,27 @@ pub fn resolve_heap_uniformity(blocks: &mut [IrBlock]) {
     }
 
     let mut scratch = UniformityScratch::new(max_val, blocks.len());
-    let mut resolved = Vec::with_capacity(heap_sites.len());
-    for (b_idx, i_idx, res_idx, samp_idx) in heap_sites {
-        let classify = |index: ValueId, sc: &mut UniformityScratch| {
-            if is_draw_uniform_value(index, blocks, &defs, &cd, sc) {
+    let resolved: Vec<IndexUniformity> = heap_indices
+        .into_iter()
+        .map(|index| {
+            if is_draw_uniform_value(index, blocks, &defs, &cd, &mut scratch) {
                 IndexUniformity::DrawUniform
             } else {
                 IndexUniformity::NonUniform
             }
-        };
-        let res_uni = res_idx.map(|id| classify(id, &mut scratch));
-        let samp_uni = samp_idx.map(|id| classify(id, &mut scratch));
-        resolved.push((b_idx, i_idx, res_uni, samp_uni));
-    }
+        })
+        .collect();
 
-    for (b_idx, i_idx, res_uni, samp_uni) in resolved {
-        set_heap_uniformity(&mut blocks[b_idx].instructions[i_idx].op, res_uni, samp_uni);
+    let mut resolved_iter = resolved.into_iter();
+    for (b_idx, i_idx) in heap_sites {
+        visit_heap_index_operands_mut(
+            &mut blocks[b_idx].instructions[i_idx].op,
+            |_, uniformity| {
+                if let Some(u) = resolved_iter.next() {
+                    *uniformity = u;
+                }
+            },
+        );
     }
+    debug_assert!(resolved_iter.next().is_none());
 }

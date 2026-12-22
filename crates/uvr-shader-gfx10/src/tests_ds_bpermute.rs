@@ -207,6 +207,7 @@ fn lifts_ds_bpermute_b32_in_entry_block_before_first_exec_write_using_entry_ball
     assert_eq!(table[&masked].op, IrOp::Const { bits: 0 });
 }
 
+const VOP2_CNDMASK_B32_OP: u8 = 0x01;
 const VOP2_LSHLREV_B32_OP: u8 = 0x1A;
 const VOP2_AND_B32_OP: u8 = 0x1B;
 const VOP2_OR_B32_OP: u8 = 0x1C;
@@ -321,5 +322,35 @@ fn keeps_wave64_cross_half_ds_bpermute_as_full_shuffle() {
             SubgroupOp::Shuffle,
             SubgroupOp::Shuffle,
         ]
+    );
+}
+
+#[test]
+fn memoizes_deep_shared_dag_provenance_without_depth_cap_or_blowup() {
+    let mut words = Vec::new();
+    emit_wave64_lane_id(&mut words, 0);
+    words.extend_from_slice(&vop1_mov_lit(1, SOURCE));
+
+    words.push(vop2(VOP2_XOR_B32_OP, 2, 0, SRC_INLINE_0));
+    words.push(vop2(VOP2_AND_B32_OP, 5, 0, SRC_INLINE_0 + 0x1F));
+    for _ in 0..24 {
+        words.push(vop2(VOP2_XOR_B32_OP, 3, 2, SRC_INLINE_0 + 1));
+        words.push(vop2(VOP2_XOR_B32_OP, 4, 2, SRC_INLINE_0 + 2));
+        words.push(vop2(VOP2_CNDMASK_B32_OP, 2, 4, 256 + 3));
+
+        words.push(vop2(VOP2_AND_B32_OP, 6, 5, SRC_INLINE_0 + 0x0F));
+        words.push(vop2(VOP2_AND_B32_OP, 7, 5, SRC_INLINE_0 + 0x1E));
+        words.push(vop2(VOP2_OR_B32_OP, 5, 7, 256 + 6));
+    }
+
+    words.push(vop2(VOP2_XOR_B32_OP, 2, 5, 256 + 2));
+    words.push(vop2(VOP2_LSHLREV_B32_OP, 2, 2, SRC_INLINE_0 + 2));
+    words.extend_from_slice(&ds_bpermute(8, 2, 1, 0));
+    words.extend_from_slice(&mubuf_store_dword(8, 0));
+    words.push(sopp(SOPP_OP_ENDPGM, 0));
+
+    assert_eq!(
+        lift_bpermute_w64_ops(&words),
+        vec![SubgroupOp::IntraHalfShuffle]
     );
 }
