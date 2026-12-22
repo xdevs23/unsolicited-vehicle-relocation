@@ -6,6 +6,7 @@ use uvr_gfx_core::{GfxError, MemoryPropertyFlags, MemoryRole, MemoryTypeInfo, Up
 use crate::memory_select::{
     PoolKey, SlabPlanInput, TilingClass, derive_upload_route, halve_slab_candidate,
     plan_slab_or_dedicated, select_memory_type, select_spillover_memory_type,
+    spillover_headroom_bytes, usable_primary_heap_budget,
 };
 
 #[test]
@@ -329,4 +330,39 @@ fn spillover_selects_alternate_heap_for_gpu_only_and_dynamic_and_skips_single_he
         select_spillover_memory_type(&discrete_types, 0b011, MemoryRole::GpuOnly, 0),
         None
     );
+}
+
+#[test]
+fn spillover_headroom_reserves_eighth_of_device_local_heap_only_when_spillover_exists() {
+    let heaps = [
+        uvr_gfx_core::MemoryHeapInfo {
+            heap_index: 0,
+            size_bytes: 8 << 30,
+            device_local: true,
+        },
+        uvr_gfx_core::MemoryHeapInfo {
+            heap_index: 1,
+            size_bytes: 64 << 30,
+            device_local: false,
+        },
+    ];
+    assert_eq!(spillover_headroom_bytes(&heaps, 0), 1 << 30);
+    assert_eq!(spillover_headroom_bytes(&heaps, 1), 0);
+    assert_eq!(
+        usable_primary_heap_budget(Some(2 << 30), &heaps, 0, true),
+        Some(1 << 30)
+    );
+    assert_eq!(
+        usable_primary_heap_budget(Some(512 << 20), &heaps, 0, true),
+        Some(0)
+    );
+    assert_eq!(
+        usable_primary_heap_budget(Some(512 << 20), &heaps, 0, false),
+        Some(512 << 20)
+    );
+    assert_eq!(
+        usable_primary_heap_budget(Some(512 << 20), &heaps, 1, true),
+        Some(512 << 20)
+    );
+    assert_eq!(usable_primary_heap_budget(None, &heaps, 0, true), None);
 }

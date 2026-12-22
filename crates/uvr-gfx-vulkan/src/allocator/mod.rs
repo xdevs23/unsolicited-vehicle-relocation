@@ -392,3 +392,24 @@ impl VulkanAllocator {
         self.cached_budgets = None;
     }
 }
+
+pub(super) fn query_image_memory_requirements(
+    device: &ash::Device,
+    image: vk::Image,
+) -> (vk::MemoryRequirements, crate::slab::DedicatedRequirement) {
+    let req_info = vk::ImageMemoryRequirementsInfo2::default().image(image);
+    let mut dedicated = vk::MemoryDedicatedRequirements::default();
+    let mem_reqs = {
+        let mut mem_reqs2 = vk::MemoryRequirements2::default().push_next(&mut dedicated);
+        // SAFETY: `image` belongs to `device` and `dedicated` outlives `mem_reqs2`.
+        unsafe {
+            device.get_image_memory_requirements2(&req_info, &mut mem_reqs2);
+        }
+        mem_reqs2.memory_requirements
+    };
+    let dedicated_req = crate::slab::DedicatedRequirement {
+        required: dedicated.requires_dedicated_allocation == vk::TRUE,
+        preferred: dedicated.prefers_dedicated_allocation == vk::TRUE,
+    };
+    (mem_reqs, dedicated_req)
+}

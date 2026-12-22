@@ -5,15 +5,16 @@ use uvr_gfx_core::{
     GfxError, MemoryBudget, MemoryPropertyFlags, MemoryRole, MemoryTypeInfo, PressureCause,
 };
 
-use super::{AllocatorContext, VulkanAllocator, heap_slot_index};
+use super::{AllocatorContext, VulkanAllocator, heap_slot_index, query_image_memory_requirements};
 use crate::buffer::query_buffer_memory_requirements;
 use crate::error::VulkanError;
 use crate::memory_select::{
     PoolKey, SlabPlanInput, SlabSizePlan, TilingClass, align_up, halve_slab_candidate,
     plan_slab_or_dedicated, select_memory_type, select_spillover_memory_type,
+    usable_primary_heap_budget,
 };
 use crate::probe::query_memory_budgets;
-use crate::slab::{DedicatedRequirement, DedicatedResource, MemoryAllocation, MemorySlab};
+use crate::slab::{DedicatedResource, MemoryAllocation, MemorySlab};
 
 #[derive(Clone, Copy)]
 struct BackingRequest {
@@ -25,27 +26,6 @@ struct BackingRequest {
     map_host_visible: bool,
     dedicated_resource: Option<DedicatedResource>,
     dedicated_required: bool,
-}
-
-fn query_image_memory_requirements(
-    device: &ash::Device,
-    image: vk::Image,
-) -> (vk::MemoryRequirements, DedicatedRequirement) {
-    let req_info = vk::ImageMemoryRequirementsInfo2::default().image(image);
-    let mut dedicated = vk::MemoryDedicatedRequirements::default();
-    let mem_reqs = {
-        let mut mem_reqs2 = vk::MemoryRequirements2::default().push_next(&mut dedicated);
-        // SAFETY: `image` belongs to `device` and `dedicated` outlives `mem_reqs2`.
-        unsafe {
-            device.get_image_memory_requirements2(&req_info, &mut mem_reqs2);
-        }
-        mem_reqs2.memory_requirements
-    };
-    let dedicated_req = DedicatedRequirement {
-        required: dedicated.requires_dedicated_allocation == vk::TRUE,
-        preferred: dedicated.prefers_dedicated_allocation == vk::TRUE,
-    };
-    (mem_reqs, dedicated_req)
 }
 
 #[derive(Clone, Copy)]
@@ -172,6 +152,35 @@ impl VulkanAllocator {
         self.cached_budgets.as_deref()
     }
 
+    fn usable_budget_for_heap(
+        &mut self,
+        ctx: &AllocatorContext<'_>,
+        heap_index: u32,
+        has_spillover: bool,
+    ) -> Option<u64> {
+        let rem = remaining_heap_budget(self.current_budgets(ctx), heap_index);
+        usable_primary_heap_budget(
+            rem,
+            &ctx.capabilities.memory_heaps,
+            heap_index,
+            has_spillover,
+        )
+    }
+
+    fn allocate_from_spillover(
+        &mut self,
+        ctx: &AllocatorContext<'_>,
+        req: ResourceAllocationRequest,
+        spill_type: MemoryTypeInfo,
+    ) -> Result<MemoryAllocation, VulkanError> {
+        let spill_req = Self::build_backing_request(ctx, req, spill_type);
+        if let Some(alloc) = self.try_allocate_from_slabs(spill_req) {
+            return Ok(alloc);
+        }
+        let budgets = self.current_budgets(ctx).map(<[MemoryBudget]>::to_vec);
+        self.allocate_new_backing(ctx, spill_req, budgets.as_deref(), false)
+    }
+
     fn allocate_for_requirements(
         &mut self,
         ctx: &AllocatorContext<'_>,
@@ -182,11 +191,8 @@ impl VulkanAllocator {
             req.reqs.memory_type_bits,
             req.role,
         )?;
-        if !self.retired.is_empty() {
-            let drained = self.drain_retired(ctx.device, ctx.completion)?;
-            if drained > 0 {
-                self.queue_pressure_event(PressureCause::AllocationEvent, None, false);
-            }
+        if !self.retired.is_empty() && self.drain_retired(ctx.device, ctx.completion)? > 0 {
+            self.queue_pressure_event(PressureCause::AllocationEvent, None, false);
         }
 
         let primary_req = Self::build_backing_request(ctx, req, mem_type);
@@ -204,38 +210,34 @@ impl VulkanAllocator {
             let atom_size = ctx.capabilities.limits.non_coherent_atom_size.get();
             let needed =
                 align_up(primary_req.request_size, atom_size).unwrap_or(primary_req.request_size);
-            let mut rem = remaining_heap_budget(self.current_budgets(ctx), mem_type.heap_index);
-            if rem.is_some_and(|avail| avail < needed) {
-                if self.has_reclaimable_backing() {
-                    let (reclaimed, _) =
-                        self.reclaim_empty_slabs(ctx.device, ctx.completion, needed)?;
-                    if reclaimed > 0 {
-                        rem = remaining_heap_budget(self.current_budgets(ctx), mem_type.heap_index);
-                    }
+            let mut usable = self.usable_budget_for_heap(ctx, mem_type.heap_index, true);
+            if usable.is_some_and(|avail| avail < needed) {
+                if self.has_reclaimable_backing()
+                    && self
+                        .reclaim_empty_slabs(ctx.device, ctx.completion, needed)?
+                        .0
+                        > 0
+                {
+                    usable = self.usable_budget_for_heap(ctx, mem_type.heap_index, true);
                 }
-                if rem.is_some_and(|avail| avail < needed) {
-                    let spill_req = Self::build_backing_request(ctx, req, spill_type);
-                    if let Some(alloc) = self.try_allocate_from_slabs(spill_req) {
-                        return Ok(alloc);
-                    }
-                    let spill_budgets = self.current_budgets(ctx).map(<[MemoryBudget]>::to_vec);
-                    return self.allocate_new_backing(ctx, spill_req, spill_budgets.as_deref());
+                if usable.is_some_and(|avail| avail < needed) {
+                    return self.allocate_from_spillover(ctx, req, spill_type);
                 }
             }
         }
 
         let primary_budgets = self.current_budgets(ctx).map(<[MemoryBudget]>::to_vec);
-        match self.allocate_new_backing(ctx, primary_req, primary_budgets.as_deref()) {
+        match self.allocate_new_backing(
+            ctx,
+            primary_req,
+            primary_budgets.as_deref(),
+            spillover.is_some(),
+        ) {
             Ok(alloc) => Ok(alloc),
             Err(VulkanError::Domain(GfxError::OutOfDeviceMemory { .. })) => {
                 if let Some(spill_type) = spillover {
                     self.cached_budgets = None;
-                    let spill_req = Self::build_backing_request(ctx, req, spill_type);
-                    if let Some(alloc) = self.try_allocate_from_slabs(spill_req) {
-                        return Ok(alloc);
-                    }
-                    let refreshed = self.current_budgets(ctx).map(<[MemoryBudget]>::to_vec);
-                    self.allocate_new_backing(ctx, spill_req, refreshed.as_deref())
+                    self.allocate_from_spillover(ctx, req, spill_type)
                 } else {
                     Err(VulkanError::from(GfxError::OutOfDeviceMemory {
                         requested_bytes: primary_req.request_size,
@@ -255,6 +257,7 @@ impl VulkanAllocator {
         ctx: &AllocatorContext<'_>,
         req: BackingRequest,
         budgets: Option<&[MemoryBudget]>,
+        reserve_spillover_headroom: bool,
     ) -> Result<MemoryAllocation, VulkanError> {
         let heap_idx = heap_slot_index(req.mem_type.heap_index, self.heap_own_allocated.len())?;
         let heap_size = ctx
@@ -279,7 +282,12 @@ impl VulkanAllocator {
             }
         }
 
-        let remaining_budget = remaining_heap_budget(budgets, req.mem_type.heap_index);
+        let remaining_budget = usable_primary_heap_budget(
+            remaining_heap_budget(budgets, req.mem_type.heap_index),
+            &ctx.capabilities.memory_heaps,
+            req.mem_type.heap_index,
+            reserve_spillover_headroom,
+        );
         let last_slab_size = self.pools.get(&req.pool_key).and_then(|p| p.last_slab_size);
         let atom_size = ctx.capabilities.limits.non_coherent_atom_size.get();
 
@@ -421,14 +429,23 @@ impl VulkanAllocator {
         size: u64,
         available_bytes: Option<u64>,
     ) -> Result<MemoryAllocation, VulkanError> {
-        let alloc = match MemoryAllocation::new_dedicated(
-            ctx.device,
-            size,
-            req.mem_type,
-            req.device_address,
-            req.map_host_visible,
-            req.dedicated_resource,
-        ) {
+        let new_dedicated = || {
+            MemoryAllocation::new_dedicated(
+                ctx.device,
+                size,
+                req.mem_type,
+                req.device_address,
+                req.map_host_visible,
+                req.dedicated_resource,
+            )
+        };
+        let oom = || {
+            VulkanError::from(GfxError::OutOfDeviceMemory {
+                requested_bytes: size,
+                available_bytes,
+            })
+        };
+        let alloc = match new_dedicated() {
             Ok(alloc) => alloc,
             Err(VulkanError::Driver {
                 result: vk::Result::ERROR_OUT_OF_DEVICE_MEMORY,
@@ -440,32 +457,16 @@ impl VulkanAllocator {
                     true,
                 );
                 let (reclaimed, _) = self.reclaim_empty_slabs(ctx.device, ctx.completion, size)?;
-                if reclaimed > 0 {
-                    match MemoryAllocation::new_dedicated(
-                        ctx.device,
-                        size,
-                        req.mem_type,
-                        req.device_address,
-                        req.map_host_visible,
-                        req.dedicated_resource,
-                    ) {
-                        Ok(alloc) => alloc,
-                        Err(VulkanError::Driver {
-                            result: vk::Result::ERROR_OUT_OF_DEVICE_MEMORY,
-                            ..
-                        }) => {
-                            return Err(VulkanError::from(GfxError::OutOfDeviceMemory {
-                                requested_bytes: size,
-                                available_bytes,
-                            }));
-                        }
-                        Err(err) => return Err(err),
-                    }
-                } else {
-                    return Err(VulkanError::from(GfxError::OutOfDeviceMemory {
-                        requested_bytes: size,
-                        available_bytes,
-                    }));
+                if reclaimed == 0 {
+                    return Err(oom());
+                }
+                match new_dedicated() {
+                    Ok(alloc) => alloc,
+                    Err(VulkanError::Driver {
+                        result: vk::Result::ERROR_OUT_OF_DEVICE_MEMORY,
+                        ..
+                    }) => return Err(oom()),
+                    Err(err) => return Err(err),
                 }
             }
             Err(err) => return Err(err),

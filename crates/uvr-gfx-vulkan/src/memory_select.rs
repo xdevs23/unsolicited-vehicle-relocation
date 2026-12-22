@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: MIT
 #![forbid(unsafe_code)]
 
-use uvr_gfx_core::{GfxError, MemoryPropertyFlags, MemoryRole, MemoryTypeInfo, UploadRoute};
+use uvr_gfx_core::{
+    GfxError, MemoryHeapInfo, MemoryPropertyFlags, MemoryRole, MemoryTypeInfo, UploadRoute,
+};
 
 const SMALL_HEAP_SLAB_CAP_FLOOR: u64 = 64 * 1024 * 1024;
 
@@ -225,6 +227,28 @@ pub fn select_spillover_memory_type(
         }
     }
     None
+}
+
+#[must_use]
+pub fn spillover_headroom_bytes(heaps: &[MemoryHeapInfo], heap_index: u32) -> u64 {
+    heaps
+        .iter()
+        .find(|h| h.heap_index == heap_index && h.device_local)
+        .map_or(0, |h| h.size_bytes / 8)
+}
+
+#[must_use]
+pub fn usable_primary_heap_budget(
+    remaining_budget: Option<u64>,
+    heaps: &[MemoryHeapInfo],
+    heap_index: u32,
+    has_spillover: bool,
+) -> Option<u64> {
+    let rem = remaining_budget?;
+    if !has_spillover {
+        return Some(rem);
+    }
+    Some(rem.saturating_sub(spillover_headroom_bytes(heaps, heap_index)))
 }
 
 #[must_use]
