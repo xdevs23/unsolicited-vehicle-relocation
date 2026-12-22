@@ -2,6 +2,8 @@
 
 use std::io;
 
+pub const LOWEST_LINUX_NICE: i32 = 19;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ThreadSchedulingClass {
     Normal,

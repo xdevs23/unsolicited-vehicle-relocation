@@ -30,6 +30,7 @@ members = [
     "crates/uvr-hle-xg",
     "crates/uvr-hle-xmem",
     "crates/uvr-pe",
+    "crates/uvr-profile-core",
     "crates/uvr-registry-core",
     "crates/uvr-registry-gen",
     "crates/uvr-runtime",
@@ -92,6 +93,7 @@ uvr-hle-xcrdapi = { path = "crates/uvr-hle-xcrdapi" }
 uvr-hle-xg = { path = "crates/uvr-hle-xg" }
 uvr-hle-xmem = { path = "crates/uvr-hle-xmem" }
 uvr-pe = { path = "crates/uvr-pe" }
+uvr-profile-core = { path = "crates/uvr-profile-core" }
 uvr-registry-core = { path = "crates/uvr-registry-core" }
 uvr-registry-gen = { path = "crates/uvr-registry-gen" }
 uvr-runtime = { path = "crates/uvr-runtime" }

@@ -156,6 +156,7 @@ fn cancel_key_preserves_urgent_async_draw_and_in_flight_prewarm_failure_still_ru
     assert_eq!(
         pool.enqueue(CompileJob {
             key: prewarm_key,
+            pipeline_digest: None,
             priority: CompilePriority::ObservedPrewarm,
             secondary_rank: 0,
             tertiary_rank: 0,
@@ -176,6 +177,7 @@ fn cancel_key_preserves_urgent_async_draw_and_in_flight_prewarm_failure_still_ru
     assert_eq!(
         pool.enqueue(CompileJob {
             key: prewarm_key,
+            pipeline_digest: None,
             priority: CompilePriority::UrgentAsyncDraw,
             secondary_rank: 0,
             tertiary_rank: 0,
@@ -218,6 +220,7 @@ fn lock_free_pending_fast_path_skips_reenqueue_and_clears_on_cancel_and_dead_wor
     assert_eq!(
         resolver.worker.enqueue(CompileJob {
             key: CompileKey::Pipeline(PipelineCacheKind::Graphics, digest(69)),
+            pipeline_digest: None,
             priority: CompilePriority::UrgentAsyncDraw,
             secondary_rank: 0,
             tertiary_rank: 0,

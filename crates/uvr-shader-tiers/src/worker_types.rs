@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: MIT
 
-use std::cmp::{Ordering, Reverse};
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::mem;
+use std::cmp::Ordering;
+use std::collections::VecDeque;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering as AtomicOrdering};
@@ -216,6 +215,7 @@ pub type CompileWorkFn = Box<dyn FnOnce() -> CompileWorkResult + Send + 'static>
 
 pub struct CompileJob {
     pub key: CompileKey,
+    pub pipeline_digest: Option<ContentDigest>,
     pub priority: CompilePriority,
     pub secondary_rank: u64,
     pub tertiary_rank: u64,
@@ -238,6 +238,8 @@ pub(crate) enum CoordMessage {
     },
     Enqueue(Box<CompileJob>),
     EnqueueBatch(Vec<CompileJob>),
+    BoostRanks(Vec<(CompileKey, u64)>),
+    BoostPipelineDigests(Vec<(ContentDigest, u64)>),
     CancelKey(CompileKey),
     SetRegime(HeadroomRegime),
     SetRegimeAndDrain {
@@ -382,92 +384,5 @@ pub(crate) fn send_first_or_default<T: Default>(
     let mut first = Some(value);
     for reply in waiters {
         reply.send(first.take().unwrap_or_default());
-    }
-}
-
-type PriorityOrderKey = (Reverse<u64>, Reverse<u64>, CompileKey);
-
-pub(crate) struct PendingCompileQueue {
-    jobs: BTreeMap<CompileKey, CompileJob>,
-    lanes: [BTreeSet<PriorityOrderKey>; CompilePriority::COUNT],
-}
-
-impl PendingCompileQueue {
-    pub(crate) fn new() -> Self {
-        Self {
-            jobs: BTreeMap::new(),
-            lanes: std::array::from_fn(|_| BTreeSet::new()),
-        }
-    }
-
-    const fn order_key(job: &CompileJob) -> PriorityOrderKey {
-        (
-            Reverse(job.secondary_rank),
-            Reverse(job.tertiary_rank),
-            job.key,
-        )
-    }
-
-    pub(crate) fn is_empty(&self) -> bool {
-        self.jobs.is_empty()
-    }
-
-    pub(crate) fn contains_key(&self, key: &CompileKey) -> bool {
-        self.jobs.contains_key(key)
-    }
-
-    pub(crate) fn get(&self, key: &CompileKey) -> Option<&CompileJob> {
-        self.jobs.get(key)
-    }
-
-    pub(crate) fn insert(&mut self, job: CompileJob) {
-        let ord = Self::order_key(&job);
-        let lane = job.priority.dispatch_index();
-        self.lanes[lane].extend([ord]);
-        self.jobs.extend([(job.key, job)]);
-    }
-
-    pub(crate) fn remove(&mut self, key: CompileKey) -> Option<CompileJob> {
-        let job = self.jobs.remove(&key)?;
-        let ord = Self::order_key(&job);
-        if !self.lanes[job.priority.dispatch_index()].remove(&ord) {
-            eprintln!(
-                "uvr-shader-tiers: compile job {} missing from priority queue",
-                key.digest()
-            );
-        }
-        Some(job)
-    }
-
-    pub(crate) fn pop_eligible(
-        &mut self,
-        priority: CompilePriority,
-        mut is_in_flight: impl FnMut(CompileKey) -> bool,
-    ) -> Option<CompileJob> {
-        let lane = priority.dispatch_index();
-        let key = self.lanes[lane]
-            .iter()
-            .find(|(_, _, key)| !is_in_flight(*key))
-            .map(|(_, _, key)| *key)?;
-        self.remove(key)
-    }
-
-    pub(crate) fn drain_lane(&mut self, priority: CompilePriority) -> Vec<CompileJob> {
-        let lane = priority.dispatch_index();
-        mem::take(&mut self.lanes[lane])
-            .into_iter()
-            .filter_map(|(_, _, key)| self.jobs.remove(&key))
-            .collect()
-    }
-
-    pub(crate) fn clear(&mut self) -> BTreeMap<CompileKey, CompileJob> {
-        for queue in &mut self.lanes {
-            queue.clear();
-        }
-        mem::take(&mut self.jobs)
-    }
-
-    pub(crate) fn tier2_keys(&self) -> Vec<Tier2Key> {
-        self.jobs.values().filter_map(|job| job.tier2_key).collect()
     }
 }

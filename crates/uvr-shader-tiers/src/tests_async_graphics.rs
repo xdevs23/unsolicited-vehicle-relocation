@@ -80,6 +80,7 @@ fn task_job(
 ) -> CompileJob {
     CompileJob {
         key,
+        pipeline_digest: None,
         priority,
         secondary_rank: 0,
         tertiary_rank: 0,

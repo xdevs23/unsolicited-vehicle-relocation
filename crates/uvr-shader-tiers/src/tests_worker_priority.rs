@@ -20,6 +20,7 @@ fn run_priority_probe(
     assert!(
         pool.enqueue(CompileJob {
             key: CompileKey::Pipeline(kind, ContentDigest::from_bytes([tag; 32])),
+            pipeline_digest: None,
             priority,
             secondary_rank: 0,
             tertiary_rank: 0,
@@ -119,6 +120,7 @@ fn urgent_draws_prefer_untouched_front_workers_while_background_reuses_back_work
                     PipelineCacheKind::Graphics,
                     ContentDigest::from_bytes([tag; 32]),
                 ),
+                pipeline_digest: None,
                 priority,
                 secondary_rank: 0,
                 tertiary_rank: 0,
@@ -158,6 +160,7 @@ fn probe_urgent_tid_and_nice(
                 PipelineCacheKind::Graphics,
                 ContentDigest::from_bytes([tag; 32]),
             ),
+            pipeline_digest: None,
             priority: CompilePriority::UrgentAsyncDraw,
             secondary_rank: 0,
             tertiary_rank: 0,
@@ -215,6 +218,7 @@ fn multi_worker_pool_reserves_worker_zero_at_inherited_nice_under_heavy_backgrou
                 PipelineCacheKind::Compute,
                 ContentDigest::from_bytes([tag; 32]),
             ),
+            pipeline_digest: None,
             priority,
             secondary_rank: 0,
             tertiary_rank: 0,

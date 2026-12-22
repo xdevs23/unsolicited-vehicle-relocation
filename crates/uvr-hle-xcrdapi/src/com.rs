@@ -1,14 +1,16 @@
 // SPDX-License-Identifier: MIT
 
 use std::fs::File;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use uvr_actor::{
-    ActorHandle, Intake, PublishedMap, PublishedMapReader, ReplySender, spawn_with_weak,
+    ActorHandle, Intake, OnceInit, PublishedMap, PublishedMapReader, ReplySender, spawn_with_weak,
 };
 use uvr_bridge_abi::ComInterfaceId;
 use uvr_guest_mem::arg_u32_at;
+use uvr_profile_core::ProfileObserver;
 use uvr_runtime_core::{
     ApiModule, ApiStatus, CallOutcome, CarrierHost, ComCallOutcome, ComDispatcher,
     CreatedComObject, FenceSignalSink, IoStreamer, PhysicalPageStore, RuntimeError,
@@ -22,6 +24,7 @@ use crate::abi::{
 use crate::com_iid::{handle_query_interface, read_accepted_iid};
 use crate::coordinator::{CoordinatorCommand, CoordinatorDeps, QueueCommand, XcrdCoordinator};
 use crate::error::{HRESULT_E_INVALIDARG, HRESULT_E_NOTIMPL, HRESULT_S_OK, XcrdError};
+use crate::profile_observe::resolve_canonical_game_root;
 use crate::queue::read_memory_source;
 use crate::status::{CompletionHub, LateSlot, StatusArrayState};
 use crate::uring_actor::{ActorJob, JobCompletionMeta, JobDestination, JobSource};
@@ -36,6 +39,7 @@ pub(crate) struct FactoryState {
 pub(crate) struct OpenedFile {
     pub(crate) file: Arc<File>,
     pub(crate) path: Arc<str>,
+    pub(crate) rel_path: Option<Arc<str>>,
 }
 
 pub(crate) struct XcrdInner {
@@ -46,6 +50,8 @@ pub(crate) struct XcrdInner {
     pub(crate) carrier_host: LateSlot<dyn CarrierHost>,
     pub(crate) fence_sink: LateSlot<dyn FenceSignalSink>,
     pub(crate) telemetry: LateSlot<dyn TelemetrySink>,
+    pub(crate) profile_observer: LateSlot<dyn ProfileObserver>,
+    game_root: OnceInit<Option<PathBuf>>,
 }
 
 impl XcrdInner {
@@ -57,6 +63,7 @@ impl XcrdInner {
         let carrier_host = LateSlot::new();
         let fence_sink = LateSlot::new();
         let telemetry = LateSlot::new();
+        let profile_observer = LateSlot::new();
         let deps = CoordinatorDeps {
             status_arrays,
             completions: completions.clone(),
@@ -64,6 +71,7 @@ impl XcrdInner {
             carrier_host: carrier_host.clone(),
             fence_sink: fence_sink.clone(),
             telemetry: telemetry.clone(),
+            profile_observer: profile_observer.clone(),
         };
         let coordinator =
             match spawn_with_weak("uvr-xcrd-coord", Intake::unbounded(), move |weak| {
@@ -83,7 +91,15 @@ impl XcrdInner {
             carrier_host,
             fence_sink,
             telemetry,
+            profile_observer,
+            game_root: OnceInit::new(),
         }
+    }
+
+    pub(crate) fn cached_game_root(&self) -> Option<&Path> {
+        self.game_root
+            .get_or_init(resolve_canonical_game_root)
+            .as_deref()
     }
 
     pub(crate) fn ask<R, F>(&self, build: F) -> Result<R, XcrdError>
@@ -353,6 +369,7 @@ impl IoStreamer for XcrdModule {
                 notify_hub: true,
                 inflight_recorded: false,
                 telemetry: self.inner.telemetry.clone(),
+                profile_observer: self.inner.profile_observer.clone(),
             },
         };
         self.inner

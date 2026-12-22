@@ -393,13 +393,14 @@ fn zlib_trailing_bytes_inflight_cancel_queue2_and_unimplemented_slots() {
     let files = std::collections::HashMap::new();
     let page_store = LateSlot::new();
     let telemetry = LateSlot::new();
+    let profile_observer = LateSlot::new();
     assert!(!crate::queue_request::stage_request(
         &mut qstate,
         ptr_u64(&raw const req),
         &files,
         &page_store,
     ));
-    let (jobs, _) = qstate.drain_for_submit(0, None, || 1, &telemetry);
+    let (jobs, _) = qstate.drain_for_submit(0, None, || 1, &telemetry, &profile_observer);
     assert_eq!(jobs.len(), 1);
     assert!(!jobs[0].meta.cancelled.load(Ordering::Acquire));
     let seqs = qstate.cancel_with_tag(0xFFFF_0000, 0xABCD_0000);
@@ -419,7 +420,7 @@ fn zlib_trailing_bytes_inflight_cancel_queue2_and_unimplemented_slots() {
         &files,
         &page_store,
     ));
-    let (jobs2, _) = qstate.drain_for_submit(0, None, || 2, &telemetry);
+    let (jobs2, _) = qstate.drain_for_submit(0, None, || 2, &telemetry, &profile_observer);
     assert_eq!(jobs2.len(), 2);
     assert!(!jobs2[0].meta.cancelled.load(Ordering::Acquire));
     let seqs2 = qstate.cancel_all();

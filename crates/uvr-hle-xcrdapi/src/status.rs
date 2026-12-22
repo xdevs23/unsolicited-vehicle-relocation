@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::num::NonZeroU64;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use uvr_actor::{Actor, ActorHandle, ConsistentCell, Flow, Intake, ReplySender, spawn};
 use uvr_runtime_core::{CarrierHost, FenceSignalSink, StreamCompletion};
@@ -18,12 +18,14 @@ const HRESULT_MASK: u64 = 0x0000_0000_FFFF_FFFF;
 
 pub(crate) struct LateSlot<T: ?Sized> {
     cell: ConsistentCell<Option<Arc<T>>>,
+    attached: Arc<AtomicBool>,
 }
 
 impl<T: ?Sized> Clone for LateSlot<T> {
     fn clone(&self) -> Self {
         Self {
             cell: self.cell.clone(),
+            attached: Arc::clone(&self.attached),
         }
     }
 }
@@ -33,18 +35,31 @@ impl<T: ?Sized> LateSlot<T> {
     pub(crate) fn new() -> Self {
         Self {
             cell: ConsistentCell::new(None),
+            attached: Arc::new(AtomicBool::new(false)),
         }
     }
 
+    #[must_use]
+    pub(crate) fn is_attached(&self) -> bool {
+        self.attached.load(Ordering::Relaxed)
+    }
+
     pub(crate) fn set(&self, value: Arc<T>) -> bool {
-        self.cell.modify(|current| match current {
+        let attached = self.cell.modify(|current| match current {
             Some(existing) => (Some(Arc::clone(existing)), false),
             None => (Some(value), true),
-        })
+        });
+        if attached {
+            self.attached.store(true, Ordering::Release);
+        }
+        attached
     }
 
     #[must_use]
     pub(crate) fn get(&self) -> Option<Arc<T>> {
+        if !self.is_attached() {
+            return None;
+        }
         self.cell.read().as_ref().map(Arc::clone)
     }
 }

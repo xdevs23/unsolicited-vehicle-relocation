@@ -78,6 +78,11 @@ impl MonitorClientHandle {
         &self.io
     }
 
+    #[must_use]
+    pub(crate) fn phase_counters(&self) -> (Arc<DxCounters>, Arc<IoCounters>) {
+        (Arc::clone(&self.dx), Arc::clone(&self.io))
+    }
+
     pub(crate) fn add_socket_client(&self) {
         if let Some(actor) = self.actor.as_ref().and_then(WeakReactorHandle::upgrade)
             && let Err(err) = actor.ask(|reply| MonitorCmd::AddSocketClient { reply })

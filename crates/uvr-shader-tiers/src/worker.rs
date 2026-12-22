@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use uvr_actor::{ActorHandle, AskError, Intake, SpawnError, WeakActorHandle, spawn_with_weak};
-use uvr_gfx_core::GraphicsDevice;
+use uvr_gfx_core::{ContentDigest, GraphicsDevice};
 
 use crate::cache_actor::CacheStore;
 use crate::cache_types::send_error_to_ask_error;
@@ -29,6 +29,7 @@ fn build_tier2_compile_job(env: Tier2BuildEnv, job: Tier2Job) -> CompileJob {
     let tertiary_rank = job.tertiary_rank;
     CompileJob {
         key: CompileKey::Pipeline(key.kind, key.digest),
+        pipeline_digest: None,
         priority: CompilePriority::Tier2Optimize,
         secondary_rank,
         tertiary_rank,
@@ -225,6 +226,27 @@ impl CompileWorkerPool {
         bump_enqueue_epoch(&self.counters.enqueue_epoch);
         self.coord
             .tell(CoordMessage::EnqueueBatch(jobs))
+            .map_err(|err| send_error_to_ask_error(&err))
+    }
+
+    pub fn boost_ranks(&self, boosts: Vec<(CompileKey, u64)>) -> Result<(), AskError> {
+        if boosts.is_empty() {
+            return Ok(());
+        }
+        self.coord
+            .tell(CoordMessage::BoostRanks(boosts))
+            .map_err(|err| send_error_to_ask_error(&err))
+    }
+
+    pub(crate) fn boost_pipeline_digests(
+        &self,
+        digests: Vec<(ContentDigest, u64)>,
+    ) -> Result<(), AskError> {
+        if digests.is_empty() {
+            return Ok(());
+        }
+        self.coord
+            .tell(CoordMessage::BoostPipelineDigests(digests))
             .map_err(|err| send_error_to_ask_error(&err))
     }
 

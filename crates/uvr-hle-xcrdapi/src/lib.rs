@@ -8,7 +8,9 @@ mod coordinator_queue;
 mod decompress;
 mod error;
 mod factory;
+mod file_prefetch;
 mod finalize;
+mod profile_observe;
 mod queue;
 mod queue_barrier;
 mod queue_request;
@@ -20,6 +22,9 @@ mod uring_ring;
 
 use std::sync::Arc;
 
+use uvr_profile_core::{
+    ProfileActuatorSlot, ProfileObserver, ProfileObserverConsumer, ProfileObserverConsumerSlot,
+};
 use uvr_registry_core::LayerStore;
 use uvr_runtime_core::{
     ApiModuleSlot, CarrierHost, CarrierHostConsumer, CarrierHostConsumerSlot, ComDispatcherSlot,
@@ -30,6 +35,7 @@ use uvr_runtime_core::{
 
 pub use com::{XCRDAPI_DLL_NAME, XcrdModule};
 pub use error::{DecompressErrorKind, XcrdError};
+pub use file_prefetch::FilePrefetchActuator;
 
 impl PhysicalPageStoreConsumer for XcrdModule {
     fn attach_physical_page_store(&self, store: Arc<dyn PhysicalPageStore>) {
@@ -63,6 +69,14 @@ impl TelemetryConsumer for XcrdModule {
     }
 }
 
+impl ProfileObserverConsumer for XcrdModule {
+    fn attach_profile_observer(&self, observer: Arc<dyn ProfileObserver>) {
+        if !self.inner.profile_observer.set(observer) {
+            eprintln!("uvr-hle-xcrdapi: profile observer already attached");
+        }
+    }
+}
+
 pub fn register(store: &mut LayerStore) {
     let module = XcrdModule::new();
     store.register::<ApiModuleSlot>(Box::new(module.clone()));
@@ -70,5 +84,7 @@ pub fn register(store: &mut LayerStore) {
     store.register::<PhysicalPageStoreConsumerSlot>(Box::new(module.clone()));
     store.register::<CarrierHostConsumerSlot>(Box::new(module.clone()));
     store.register::<FenceSignalSinkConsumerSlot>(Box::new(module.clone()));
-    store.register::<TelemetryConsumerSlot>(Arc::new(module));
+    store.register::<TelemetryConsumerSlot>(Arc::new(module.clone()));
+    store.register::<ProfileObserverConsumerSlot>(Arc::new(module));
+    store.register::<ProfileActuatorSlot>(Arc::new(FilePrefetchActuator::new_from_env()));
 }

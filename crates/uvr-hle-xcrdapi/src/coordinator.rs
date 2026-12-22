@@ -8,6 +8,7 @@ use std::sync::Arc;
 
 use uvr_actor::{Actor, Flow, PublishedMap, ReplySender, WeakActorHandle};
 use uvr_bridge_abi::ComInterfaceId;
+use uvr_profile_core::ProfileObserver;
 use uvr_runtime_core::{
     CarrierHost, FenceSignalSink, IoMetricKind, PhysicalPageStore, StreamCompletion, TelemetrySink,
 };
@@ -153,6 +154,7 @@ pub(crate) struct CoordinatorDeps {
     pub(crate) carrier_host: LateSlot<dyn CarrierHost>,
     pub(crate) fence_sink: LateSlot<dyn FenceSignalSink>,
     pub(crate) telemetry: LateSlot<dyn TelemetrySink>,
+    pub(crate) profile_observer: LateSlot<dyn ProfileObserver>,
 }
 
 pub(crate) struct XcrdCoordinator {
@@ -170,6 +172,7 @@ pub(crate) struct XcrdCoordinator {
     pub(crate) carrier_host: LateSlot<dyn CarrierHost>,
     pub(crate) fence_sink: LateSlot<dyn FenceSignalSink>,
     pub(crate) telemetry: LateSlot<dyn TelemetrySink>,
+    pub(crate) profile_observer: LateSlot<dyn ProfileObserver>,
 }
 
 impl XcrdCoordinator {
@@ -189,6 +192,7 @@ impl XcrdCoordinator {
             carrier_host: deps.carrier_host,
             fence_sink: deps.fence_sink,
             telemetry: deps.telemetry,
+            profile_observer: deps.profile_observer,
         }
     }
 

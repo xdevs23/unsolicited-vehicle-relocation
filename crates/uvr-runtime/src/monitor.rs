@@ -163,6 +163,16 @@ impl LiveMonitor {
         self.hud_visible.load(Ordering::Acquire)
     }
 
+    #[must_use]
+    pub(crate) fn phase_counters(
+        &self,
+    ) -> (
+        Arc<crate::monitor_metrics::DxCounters>,
+        Arc<crate::monitor_metrics::IoCounters>,
+    ) {
+        self.client.phase_counters()
+    }
+
     pub(crate) fn set_hud_visible(&self, visible: bool) {
         let Some(actor) = &self.actor else {
             eprintln!("uvr-runtime: cannot update HUD visibility: monitor actor unavailable");

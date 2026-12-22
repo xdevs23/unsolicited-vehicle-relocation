@@ -16,6 +16,11 @@ mod monitor_metrics;
 mod monitor_missing;
 mod monitor_socket;
 mod monitor_socket_client;
+mod profile_actor;
+mod profile_headroom;
+mod profile_phase;
+mod profile_store;
+mod profile_wiring;
 mod reactor_wake;
 #[forbid(unsafe_code)]
 mod state;
@@ -34,6 +39,8 @@ mod tests_monitor;
 mod tests_monitor_hud;
 #[cfg(test)]
 mod tests_monitor_socket;
+#[cfg(test)]
+mod tests_profile;
 #[cfg(test)]
 #[forbid(unsafe_code)]
 mod tests_surface_alloc;

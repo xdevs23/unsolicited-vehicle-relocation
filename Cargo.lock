@@ -840,12 +840,14 @@ name = "uvr-hle-xcrdapi"
 version = "0.1.0"
 dependencies = [
  "bcpack-rs",
+ "blake3",
  "flate2",
  "io-uring",
  "rustix",
  "uvr-actor",
  "uvr-bridge-abi",
  "uvr-guest-mem",
+ "uvr-profile-core",
  "uvr-registry-core",
  "uvr-runtime-core",
 ]
@@ -881,6 +883,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "uvr-profile-core"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "uvr-registry-core",
+]
+
+[[package]]
 name = "uvr-registry-core"
 version = "0.1.0"
 
@@ -896,6 +906,8 @@ dependencies = [
 name = "uvr-runtime"
 version = "0.1.0"
 dependencies = [
+ "blake3",
+ "procfs",
  "rustix",
  "serde",
  "serde_json",
@@ -904,6 +916,7 @@ dependencies = [
  "uvr-gfx-core",
  "uvr-gfx-registry",
  "uvr-hle-registry",
+ "uvr-profile-core",
  "uvr-registry-core",
  "uvr-runtime-core",
  "uvr-shader-core",
@@ -980,6 +993,7 @@ dependencies = [
  "rustix",
  "uvr-actor",
  "uvr-gfx-core",
+ "uvr-profile-core",
  "uvr-registry-core",
  "uvr-shader-core",
 ]

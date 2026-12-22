@@ -28,6 +28,8 @@ use uvr_shader_core::{PipelineCompilerSlot, ShaderStageTools};
 
 use crate::keyboard_bridge::RuntimeKeyboardBridge;
 use crate::monitor::LiveMonitor;
+use crate::profile_actor::ProfileActorHandle;
+use crate::profile_wiring::wire_adaptive_profile;
 use crate::wine_host::WineCarrierHost;
 
 pub struct RuntimeState {
@@ -35,6 +37,7 @@ pub struct RuntimeState {
     pub com_dispatchers: Vec<Box<dyn ComDispatcher>>,
     pub monitor: Arc<LiveMonitor>,
     pub carrier_host: Arc<WineCarrierHost>,
+    profile: Option<Arc<ProfileActorHandle>>,
     trace_file: Option<File>,
 }
 
@@ -156,11 +159,22 @@ fn runtime_manager() -> Result<&'static RuntimeManager, BridgeStatus> {
 }
 
 fn shutdown_runtime_state(state: &RuntimeState) {
+    if let Some(profile) = state.profile.as_ref() {
+        profile.shutdown();
+    }
     for dispatcher in &state.com_dispatchers {
         dispatcher.shutdown();
     }
     state.monitor.shutdown();
     state.carrier_host.shutdown_event_worker();
+}
+
+impl Drop for RuntimeState {
+    fn drop(&mut self) {
+        if let Some(profile) = self.profile.as_ref() {
+            profile.shutdown();
+        }
+    }
 }
 
 fn report_runtime_error(err: &RuntimeError) {
@@ -241,6 +255,32 @@ fn wire_carrier_host(hle_store: &mut LayerStore) -> Result<Arc<WineCarrierHost>,
     Ok(wine_host)
 }
 
+fn wire_page_and_surface_services(hle_store: &mut LayerStore) -> Result<(), RegistryError> {
+    let page_store = hle_store
+        .all::<PhysicalPageStoreSlot>()?
+        .into_iter()
+        .next()
+        .cloned();
+    let page_store_consumers = hle_store.take_all::<PhysicalPageStoreConsumerSlot>()?;
+    if let Some(store) = page_store {
+        for consumer in page_store_consumers {
+            consumer.attach_physical_page_store(Arc::clone(&store));
+        }
+    }
+    let surface_layout_calc = hle_store
+        .all::<SurfaceLayoutCalculatorSlot>()?
+        .into_iter()
+        .next()
+        .cloned();
+    let surface_layout_consumers = hle_store.take_all::<SurfaceLayoutCalculatorConsumerSlot>()?;
+    if let Some(calc) = surface_layout_calc {
+        for consumer in surface_layout_consumers {
+            consumer.attach_surface_layout_calculator(Arc::clone(&calc));
+        }
+    }
+    Ok(())
+}
+
 impl RuntimeState {
     pub fn initialize() -> Result<Self, RegistryError> {
         let mut hle_store = uvr_hle_registry::build_store();
@@ -280,36 +320,14 @@ impl RuntimeState {
         }
         let telemetry_consumers = gfx_store.all::<ShaderTelemetryConsumerSlot>()?;
         let telemetry_sources = hle_store.take_all::<ShaderTelemetrySourceSlot>()?;
-        for source in telemetry_sources {
+        for source in &telemetry_sources {
             for consumer in &telemetry_consumers {
                 source.attach_telemetry_consumer(Arc::clone(consumer));
             }
         }
         let wine_host = wire_carrier_host(&mut hle_store)?;
         wire_fence_signal_sink(&mut hle_store)?;
-        let page_store = hle_store
-            .all::<PhysicalPageStoreSlot>()?
-            .into_iter()
-            .next()
-            .cloned();
-        let page_store_consumers = hle_store.take_all::<PhysicalPageStoreConsumerSlot>()?;
-        if let Some(store) = page_store {
-            for consumer in page_store_consumers {
-                consumer.attach_physical_page_store(Arc::clone(&store));
-            }
-        }
-        let surface_layout_calc = hle_store
-            .all::<SurfaceLayoutCalculatorSlot>()?
-            .into_iter()
-            .next()
-            .cloned();
-        let surface_layout_consumers =
-            hle_store.take_all::<SurfaceLayoutCalculatorConsumerSlot>()?;
-        if let Some(calc) = surface_layout_calc {
-            for consumer in surface_layout_consumers {
-                consumer.attach_surface_layout_calculator(Arc::clone(&calc));
-            }
-        }
+        wire_page_and_surface_services(&mut hle_store)?;
         wire_audio_backend(&mut hle_store)?;
         let monitor = LiveMonitor::start_from_env();
         let hud_provider: Arc<dyn HudOverlayProvider> =
@@ -324,6 +342,12 @@ impl RuntimeState {
         for consumer in monitor_consumers {
             consumer.attach_telemetry(Arc::clone(&telemetry_sink));
         }
+        let profile = wire_adaptive_profile(
+            &mut hle_store,
+            &mut shader_store,
+            &telemetry_sources,
+            &monitor,
+        )?;
         let hle_modules = hle_store.take_all::<ApiModuleSlot>()?;
         let com_dispatchers = hle_store.take_all::<ComDispatcherSlot>()?;
 
@@ -340,6 +364,7 @@ impl RuntimeState {
             com_dispatchers,
             monitor,
             carrier_host: wine_host,
+            profile,
             trace_file,
         })
     }

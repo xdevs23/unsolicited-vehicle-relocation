@@ -5,19 +5,66 @@ use std::fs::File;
 use std::io;
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::Instant;
 
 use io_uring::{IoUring, opcode, types};
 use rustix::event::PollFlags;
 use rustix::io::{Errno, write};
-use uvr_actor::{ReactorWaker, default_parallelism};
-use uvr_runtime_core::ApiStatus;
+use uvr_actor::{ReactorWaker, WeakActorHandle, default_parallelism};
+use uvr_profile_core::ProfileObserver;
+use uvr_runtime_core::{ApiStatus, DecompressionCodec, TelemetrySink};
 
 use crate::abi::DSTORAGE_MIN_QUEUE_CAPACITY;
+use crate::coordinator::CoordinatorCommand;
 use crate::error::XcrdError;
 use crate::finalize::complete_job_outcome;
-use crate::status::CompletionHub;
-use crate::uring_actor::JobCompletionMeta;
+use crate::status::{CompletionHub, LateSlot};
+
+pub enum JobSource {
+    File {
+        file: Arc<File>,
+        path: Arc<str>,
+        rel_path: Option<Arc<str>>,
+        offset: u64,
+        len: usize,
+    },
+    Memory {
+        bytes: Box<[u8]>,
+    },
+}
+
+pub enum JobDestination {
+    VirtualAddress(u64),
+    PhysicalPages {
+        pfns: Box<[u64]>,
+        first_page_offset: usize,
+    },
+}
+
+pub struct QueueJobTarget {
+    pub queue_handle: u64,
+    pub coordinator: WeakActorHandle<CoordinatorCommand>,
+}
+
+pub struct JobCompletionMeta {
+    pub request_id: u64,
+    pub seq: u64,
+    pub uncompressed_len: usize,
+    pub codec: DecompressionCodec,
+    pub destination: JobDestination,
+    pub cancelled: Arc<AtomicBool>,
+    pub queue_target: Option<QueueJobTarget>,
+    pub notify_hub: bool,
+    pub inflight_recorded: bool,
+    pub telemetry: LateSlot<dyn TelemetrySink>,
+    pub profile_observer: LateSlot<dyn ProfileObserver>,
+}
+
+pub struct ActorJob {
+    pub source: JobSource,
+    pub meta: JobCompletionMeta,
+}
 
 pub(crate) const CANCEL_CQE_TOKEN: u64 = 0;
 pub(crate) const WAKE_CQE_TOKEN: u64 = 1;
@@ -69,11 +116,38 @@ pub(crate) fn derive_ring_entries() -> u32 {
 pub(crate) struct InFlightRead {
     pub(crate) file: Arc<File>,
     pub(crate) path: Arc<str>,
+    pub(crate) rel_path: Option<Arc<str>>,
     pub(crate) offset: u64,
     pub(crate) len: usize,
     pub(crate) bytes_read: usize,
     pub(crate) read_buf: Box<[u8]>,
+    pub(crate) submitted_at: Option<Instant>,
     pub(crate) meta: JobCompletionMeta,
+}
+
+impl InFlightRead {
+    pub(crate) fn new(
+        file: Arc<File>,
+        path: Arc<str>,
+        rel_path: Option<Arc<str>>,
+        offset: u64,
+        len: usize,
+        read_buf: Box<[u8]>,
+        meta: JobCompletionMeta,
+    ) -> Self {
+        let submitted_at = meta.profile_observer.is_attached().then(Instant::now);
+        Self {
+            file,
+            path,
+            rel_path,
+            offset,
+            len,
+            bytes_read: 0,
+            read_buf,
+            submitted_at,
+            meta,
+        }
+    }
 }
 
 pub(crate) struct ActorRingState {

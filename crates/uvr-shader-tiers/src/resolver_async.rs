@@ -78,8 +78,10 @@ impl Tier1PipelineResolver {
             started: Instant::now(),
             pending_guard: self.cache.acquire_async_graphics_pending(pipe_key),
         };
+        let pipeline_digest = Some(desc.pipeline_digest);
         if let Err(err) = self.worker.enqueue(CompileJob {
             key: CompileKey::Pipeline(PipelineCacheKind::Graphics, pipe_key),
+            pipeline_digest,
             priority: CompilePriority::UrgentAsyncDraw,
             secondary_rank: 0,
             tertiary_rank: 0,

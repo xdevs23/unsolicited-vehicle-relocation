@@ -10,6 +10,7 @@ use uvr_guest_mem::{
     GuestMemError, arg_u32_at, read_com_proxy_handle, read_slice, validate_ptr_alignment,
     write_aligned,
 };
+use uvr_profile_core::ProfileObserver;
 use uvr_runtime_core::{ComCallOutcome, DecompressionCodec, TelemetrySink};
 
 use crate::abi::{
@@ -115,6 +116,7 @@ impl QueueState {
         coordinator: Option<&WeakActorHandle<CoordinatorCommand>>,
         mut alloc_request_id: F,
         telemetry: &LateSlot<dyn TelemetrySink>,
+        profile_observer: &LateSlot<dyn ProfileObserver>,
     ) -> (Vec<ActorJob>, Vec<StagedBarrier>)
     where
         F: FnMut() -> u64,
@@ -163,6 +165,7 @@ impl QueueState {
                     notify_hub: false,
                     inflight_recorded: false,
                     telemetry: telemetry.clone(),
+                    profile_observer: profile_observer.clone(),
                 },
             });
         }

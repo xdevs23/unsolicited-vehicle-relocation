@@ -255,10 +255,12 @@ pub(crate) fn schedule_observed_prewarm(
     let mut jobs = Vec::with_capacity(ordered.len());
     for ((kind, pipe_key), entry) in ordered {
         let job_ctx = ctx.clone();
-        let secondary_rank = u64::MAX.saturating_sub(entry.first_seen_ordinal);
+        let secondary_rank = (u64::MAX >> 1).saturating_sub(entry.first_seen_ordinal);
         let tertiary_rank = entry.hit_count;
+        let pipeline_digest = Some(entry.desc.pipeline_digest);
         jobs.push(CompileJob {
             key: CompileKey::Pipeline(kind, pipe_key),
+            pipeline_digest,
             priority: CompilePriority::ObservedPrewarm,
             secondary_rank,
             tertiary_rank,
@@ -350,10 +352,12 @@ pub(crate) fn build_registration_compile_job(
                 .find(|s| s.stage == ShaderStage::Compute)?;
             let pipe_key = key.digest();
             let owned_desc = entry.desc;
+            let pipeline_digest = Some(owned_desc.pipeline_digest);
             let cs_digest = cs.digest;
             let owned_bytes = cs.bytes;
             Some(CompileJob {
                 key,
+                pipeline_digest,
                 priority,
                 secondary_rank: 0,
                 tertiary_rank: 0,
@@ -373,9 +377,11 @@ pub(crate) fn build_registration_compile_job(
         }
         RegistrationTier::Mesh | RegistrationTier::Graphics => {
             let owned_desc = entry.desc;
+            let pipeline_digest = Some(owned_desc.pipeline_digest);
             let owned_stages = entry.stages;
             Some(CompileJob {
                 key,
+                pipeline_digest,
                 priority,
                 secondary_rank: 0,
                 tertiary_rank: 0,

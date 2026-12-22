@@ -346,13 +346,13 @@ pub fn fragment_output_key(
     Ok(ContentDigest::from_bytes(*h.finalize().as_bytes()))
 }
 
-pub fn graphics_pipeline_key(
-    desc: &PipelineStateDescriptor,
+pub fn graphics_pipeline_key_for_digest(
+    pipeline_digest: ContentDigest,
     variant: &DrawVariantKey,
 ) -> Result<ContentDigest, GfxError> {
     let mut hasher = blake3::Hasher::new();
     let mut h = hasher.update(b"uvr-gpl-link-v2");
-    h = h.update(desc.pipeline_digest.as_bytes());
+    h = h.update(pipeline_digest.as_bytes());
     h = feed_topology(h, variant.primitive_topology);
     h = feed_len(h, variant.vertex_strides.len())?;
     for &stride in &variant.vertex_strides {
@@ -367,16 +367,31 @@ pub fn graphics_pipeline_key(
     Ok(ContentDigest::from_bytes(*h.finalize().as_bytes()))
 }
 
+pub fn graphics_pipeline_key(
+    desc: &PipelineStateDescriptor,
+    variant: &DrawVariantKey,
+) -> Result<ContentDigest, GfxError> {
+    graphics_pipeline_key_for_digest(desc.pipeline_digest, variant)
+}
+
+#[must_use]
+pub fn compute_pipeline_key_for_digest(
+    pipeline_digest: ContentDigest,
+    cs_digest: ContentDigest,
+) -> ContentDigest {
+    let mut hasher = blake3::Hasher::new();
+    let mut h = hasher.update(b"uvr-compute-v1");
+    h = h.update(pipeline_digest.as_bytes());
+    h = h.update(cs_digest.as_bytes());
+    ContentDigest::from_bytes(*h.finalize().as_bytes())
+}
+
 #[must_use]
 pub fn compute_pipeline_key(
     desc: &PipelineStateDescriptor,
     cs_digest: ContentDigest,
 ) -> ContentDigest {
-    let mut hasher = blake3::Hasher::new();
-    let mut h = hasher.update(b"uvr-compute-v1");
-    h = h.update(desc.pipeline_digest.as_bytes());
-    h = h.update(cs_digest.as_bytes());
-    ContentDigest::from_bytes(*h.finalize().as_bytes())
+    compute_pipeline_key_for_digest(desc.pipeline_digest, cs_digest)
 }
 
 pub fn pso_stage_set_key(

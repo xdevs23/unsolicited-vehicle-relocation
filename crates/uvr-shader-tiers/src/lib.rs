@@ -19,7 +19,9 @@ mod inline_samplers;
 mod keys;
 mod layout_desc;
 mod observed_cache;
+mod pending_queue;
 mod prewarm;
+mod prewarm_hints;
 mod registration_backlog;
 mod resolver;
 mod resolver_async;
@@ -36,6 +38,7 @@ mod tier2_trials;
 mod winners_codec;
 mod worker;
 mod worker_coord;
+mod worker_coord_dispatch;
 mod worker_exec;
 mod worker_types;
 
@@ -78,6 +81,8 @@ mod tests_observed_cache;
 #[cfg(test)]
 mod tests_prewarm;
 #[cfg(test)]
+mod tests_prewarm_hints;
+#[cfg(test)]
 mod tests_registration_backlog;
 #[cfg(test)]
 mod tests_resource_heap;
@@ -106,14 +111,20 @@ use std::sync::Arc;
 
 use uvr_gfx_core::{
     GfxError, GraphicsDevice, PipelineResolver, PipelineResolverConfig, PipelineResolverFactory,
+    ShaderTelemetryConsumer, ShaderTelemetryConsumerSlot,
+};
+use uvr_profile_core::{
+    ProfileActuator, ProfileActuatorSlot, ProfileObserverConsumer, ProfileObserverConsumerSlot,
 };
 use uvr_registry_core::LayerStore;
 use uvr_shader_core::{PipelineCompiler, PipelineCompilerSlot, ShaderStageTools};
 
+use crate::prewarm_hints::ShaderPrewarmHub;
 use crate::resolver::Tier1PipelineResolver;
 
 struct Tier1ResolverFactory {
     tools: Arc<ShaderStageTools>,
+    prewarm_hub: Arc<ShaderPrewarmHub>,
 }
 
 impl PipelineResolverFactory for Tier1ResolverFactory {
@@ -122,24 +133,38 @@ impl PipelineResolverFactory for Tier1ResolverFactory {
         device: Arc<dyn GraphicsDevice>,
         config: &PipelineResolverConfig,
     ) -> Result<Arc<dyn PipelineResolver>, GfxError> {
-        Ok(Arc::new(Tier1PipelineResolver::new(
+        let resolver = Arc::new(Tier1PipelineResolver::new(
             device,
             Arc::clone(&self.tools),
             config,
-        )?))
+        )?);
+        self.prewarm_hub
+            .register_resolver(Arc::downgrade(&resolver));
+        Ok(resolver)
     }
 }
 
-struct Tier1PipelineCompiler;
+struct Tier1PipelineCompiler {
+    prewarm_hub: Arc<ShaderPrewarmHub>,
+}
 
 impl PipelineCompiler for Tier1PipelineCompiler {
     fn build_resolver_factory(&self, tools: ShaderStageTools) -> Arc<dyn PipelineResolverFactory> {
         Arc::new(Tier1ResolverFactory {
             tools: Arc::new(tools),
+            prewarm_hub: Arc::clone(&self.prewarm_hub),
         })
     }
 }
 
 pub fn register(store: &mut LayerStore) {
-    store.register::<PipelineCompilerSlot>(Box::new(Tier1PipelineCompiler));
+    let prewarm_hub = Arc::new(ShaderPrewarmHub::new());
+    store.register::<PipelineCompilerSlot>(Box::new(Tier1PipelineCompiler {
+        prewarm_hub: Arc::clone(&prewarm_hub),
+    }));
+    store.register::<ProfileActuatorSlot>(Arc::clone(&prewarm_hub) as Arc<dyn ProfileActuator>);
+    store.register::<ProfileObserverConsumerSlot>(
+        Arc::clone(&prewarm_hub) as Arc<dyn ProfileObserverConsumer>
+    );
+    store.register::<ShaderTelemetryConsumerSlot>(prewarm_hub as Arc<dyn ShaderTelemetryConsumer>);
 }

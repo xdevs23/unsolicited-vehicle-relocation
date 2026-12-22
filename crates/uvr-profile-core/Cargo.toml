@@ -1,0 +1,17 @@
+# SPDX-License-Identifier: MIT
+[package]
+name = "uvr-profile-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[package.metadata.uvr]
+role = "core"
+layer = "runtime"
+
+[dependencies]
+blake3.workspace = true
+uvr-registry-core.workspace = true
+
+[lints]
+workspace = true

@@ -83,7 +83,11 @@ fn resolve_file_source(
         ));
         return Err(HRESULT_E_INVALIDARG);
     };
-    let (file, path) = (Arc::clone(&opened.file), Arc::clone(&opened.path));
+    let (file, path, rel_path) = (
+        Arc::clone(&opened.file),
+        Arc::clone(&opened.path),
+        opened.rel_path.clone(),
+    );
     let Ok(len) = usize::try_from(size_u32) else {
         log.log(format_args!(
             "EnqueueRequest rejected: file source size {size_u32} exceeds addressable length"
@@ -93,6 +97,7 @@ fn resolve_file_source(
     Ok(JobSource::File {
         file,
         path,
+        rel_path,
         offset,
         len,
     })

@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: MIT
 
 use std::collections::{HashMap, VecDeque};
-use std::fs::File;
 use std::io;
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::sync::Arc;
@@ -11,66 +10,23 @@ use io_uring::IoUring;
 use rustix::event::{EventfdFlags, eventfd};
 use rustix::io::{Errno, read};
 use uvr_actor::{
-    Flow, Intake, ReactorBackend, ReactorHandle, SendError, SpawnError, WeakActorHandle,
-    spawn_reactor,
+    Flow, Intake, ReactorBackend, ReactorHandle, SendError, SpawnError, spawn_reactor,
 };
-use uvr_runtime_core::{
-    ApiStatus, DecompressionCodec, IoMetricKind, PhysicalPageStore, TelemetrySink,
-};
+use uvr_runtime_core::{ApiStatus, IoMetricKind, PhysicalPageStore};
 
 use crate::abi::DSTORAGE_MIN_QUEUE_CAPACITY;
-use crate::coordinator::CoordinatorCommand;
 use crate::error::XcrdError;
 use crate::finalize::{FinalizePool, complete_job, complete_job_outcome};
+use crate::profile_observe::emit_file_read_observation;
 use crate::status::{CompletionHub, LateSlot};
+pub use crate::uring_ring::{
+    ActorJob, JobCompletionMeta, JobDestination, JobSource, QueueJobTarget,
+};
 use crate::uring_ring::{
     ActorRingState, EventFdWaker, FIRST_READ_TOKEN, InFlightRead, WAKE_CQE_TOKEN, alloc_token,
     allocate_read_buffer, cancel_and_drain_in_flight, derive_ring_entries, push_read_sqe,
     push_wake_poll_sqe,
 };
-
-pub enum JobSource {
-    File {
-        file: Arc<File>,
-        path: Arc<str>,
-        offset: u64,
-        len: usize,
-    },
-    Memory {
-        bytes: Box<[u8]>,
-    },
-}
-
-pub enum JobDestination {
-    VirtualAddress(u64),
-    PhysicalPages {
-        pfns: Box<[u64]>,
-        first_page_offset: usize,
-    },
-}
-
-pub struct QueueJobTarget {
-    pub queue_handle: u64,
-    pub coordinator: WeakActorHandle<CoordinatorCommand>,
-}
-
-pub struct JobCompletionMeta {
-    pub request_id: u64,
-    pub seq: u64,
-    pub uncompressed_len: usize,
-    pub codec: DecompressionCodec,
-    pub destination: JobDestination,
-    pub cancelled: Arc<AtomicBool>,
-    pub queue_target: Option<QueueJobTarget>,
-    pub notify_hub: bool,
-    pub inflight_recorded: bool,
-    pub telemetry: LateSlot<dyn TelemetrySink>,
-}
-
-pub struct ActorJob {
-    pub source: JobSource,
-    pub meta: JobCompletionMeta,
-}
 
 pub struct UringActor {
     handle: Option<ReactorHandle<ActorJob>>,
@@ -235,6 +191,7 @@ impl UringReactor {
                 JobSource::File {
                     file,
                     path,
+                    rel_path,
                     offset,
                     len,
                 } => {
@@ -247,6 +204,7 @@ impl UringReactor {
                             source: JobSource::File {
                                 file,
                                 path,
+                                rel_path,
                                 offset,
                                 len,
                             },
@@ -262,15 +220,8 @@ impl UringReactor {
                         }
                     };
                     let token = alloc_token(&mut self.next_token, &self.state.in_flight);
-                    let entry = InFlightRead {
-                        file,
-                        path,
-                        offset,
-                        len,
-                        bytes_read: 0,
-                        read_buf,
-                        meta: job.meta,
-                    };
+                    let entry =
+                        InFlightRead::new(file, path, rel_path, offset, len, read_buf, job.meta);
                     let mut occupied = self.state.in_flight.entry(token).insert_entry(entry);
                     if let Err(err) = push_read_sqe(ring, token, occupied.get_mut()) {
                         let failed = occupied.remove();
@@ -359,6 +310,15 @@ impl UringReactor {
             return Ok(());
         }
 
+        if let Some(submitted_at) = entry.submitted_at {
+            emit_file_read_observation(
+                &entry.meta.profile_observer,
+                entry.rel_path.as_deref(),
+                entry.offset,
+                entry.bytes_read,
+                submitted_at,
+            );
+        }
         if let Some(sink) = entry.meta.telemetry.get()
             && sink.metrics_enabled()
         {

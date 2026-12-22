@@ -14,6 +14,7 @@ impl XcrdCoordinator {
         let mut next_request_id = self.next_request_id;
         let weak = self.weak.clone();
         let telemetry = self.telemetry.clone();
+        let profile_observer = self.profile_observer.clone();
         let drained = self.queues.get_mut(&handle).map(|queue| {
             let (jobs, staged_barriers) = queue.drain_for_submit(
                 handle,
@@ -24,6 +25,7 @@ impl XcrdCoordinator {
                     id
                 },
                 &telemetry,
+                &profile_observer,
             );
             queue.barriers.activate_barriers(staged_barriers);
             jobs

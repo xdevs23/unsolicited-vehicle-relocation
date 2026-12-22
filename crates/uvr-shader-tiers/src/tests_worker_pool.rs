@@ -47,6 +47,7 @@ pub(crate) fn task_job(
 ) -> CompileJob {
     CompileJob {
         key,
+        pipeline_digest: None,
         priority,
         secondary_rank,
         tertiary_rank: 0,

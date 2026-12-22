@@ -5,8 +5,8 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use uvr_actor::{
-    Actor, ActorHandle, Flow, Intake, SpawnError, ThreadSchedulingClass, WeakActorHandle,
-    set_current_thread_scheduling, spawn_with_weak,
+    Actor, ActorHandle, Flow, Intake, LOWEST_LINUX_NICE, SpawnError, ThreadSchedulingClass,
+    WeakActorHandle, set_current_thread_scheduling, spawn_with_weak,
 };
 use uvr_gfx_core::GraphicsDevice;
 
@@ -14,8 +14,6 @@ use crate::cost_model::Tier2Key;
 use crate::tier2_build::{Tier2BuildEnv, build_tier2_pipeline};
 use crate::worker::{CoordMessage, JobOutcome, WorkerBuildMsg};
 use crate::worker_types::{CompileJob, CompileKey, CompilePriority, CompletedTier2, Tier2Job};
-
-const LOWEST_LINUX_NICE: i32 = 19;
 
 pub(crate) fn current_thread_nice() -> i32 {
     rustix::process::getpriority_process(None).unwrap_or(0)

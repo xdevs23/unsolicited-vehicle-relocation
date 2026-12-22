@@ -20,6 +20,7 @@ use crate::com::{OpenedFile, XcrdModule, com_created, com_hresult, com_not_impl}
 use crate::com_iid::{check_iid_and_ppv, handle_query_interface, read_accepted_iid};
 use crate::coordinator::CoordinatorCommand;
 use crate::error::{HRESULT_E_INVALIDARG, HRESULT_E_POINTER, HRESULT_S_OK, XcrdError};
+use crate::profile_observe::relative_path_under_canonical_root;
 use crate::queue_request::QueueAbiKind;
 use crate::status::StatusArrayState;
 
@@ -153,9 +154,17 @@ impl XcrdModule {
                 return com_hresult(err.to_hresult());
             }
         };
+        let rel_path = if self.inner.profile_observer.is_attached() {
+            self.inner
+                .cached_game_root()
+                .and_then(|root| relative_path_under_canonical_root(&host_path, root))
+        } else {
+            None
+        };
         let opened = OpenedFile {
             file,
             path: Arc::from(host_path.to_string_lossy()),
+            rel_path,
         };
         let Ok(file_handle) = self
             .inner
