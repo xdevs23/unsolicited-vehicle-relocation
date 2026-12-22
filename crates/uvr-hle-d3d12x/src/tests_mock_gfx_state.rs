@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
 use uvr_gfx_core::{
@@ -65,6 +65,7 @@ pub struct MockGpuState {
     pub fail_unorm_swapchain: bool,
     pub uploads: Vec<(BufferHandle, u64, Vec<u8>)>,
     pub upload_buffers_batch_sizes: Vec<usize>,
+    pub staged_upload_tickets: VecDeque<Option<SubmissionTicket>>,
     pub submitted_ops: Vec<RecordedGpuOp>,
     pub submitted_waits: Vec<Vec<SubmissionTicket>>,
     pub fail_next_upload_count: u32,

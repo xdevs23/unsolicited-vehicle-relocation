@@ -273,10 +273,16 @@ impl MockGpuActor {
             } else {
                 let bytes_copied = u64::try_from(data.len()).unwrap_or(0);
                 self.state.uploads.push((dst, dst_offset, data));
+                let ticket = self.state.staged_upload_tickets.pop_front().flatten();
+                let route = if ticket.is_some() {
+                    UploadRoute::StagedCopy
+                } else {
+                    UploadRoute::DirectWrite
+                };
                 results.push(Ok(StagingUploadResult {
-                    ticket: None,
+                    ticket,
                     bytes_copied,
-                    route: UploadRoute::DirectWrite,
+                    route,
                 }));
             }
         }

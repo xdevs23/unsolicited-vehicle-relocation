@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use uvr_bridge_abi::ComInterfaceId;
@@ -13,6 +14,7 @@ use crate::buffer_stride_table::{
     destroy_buffer_stride_table_buffer,
 };
 use crate::error::{D3D12XError, HRESULT_S_OK};
+use crate::fence_cascade::dedup_tickets_by_role;
 use crate::global_va_table::{
     GlobalVaTableReservation, GlobalVaTableReservationGuard, destroy_global_va_table_buffers,
 };
@@ -134,7 +136,8 @@ fn commit_submitted_state(
 fn flush_prepared_buffers(
     inner: &D3D12XInner,
     flushes: Vec<PersistentFlushJob>,
-) -> Result<(), D3D12XError> {
+) -> Result<Vec<SubmissionTicket>, D3D12XError> {
+    let mut flush_tickets = Vec::new();
     let mut iter = flushes.into_iter().peekable();
     while let Some((gdev, dst, dst_offset, data)) = iter.next() {
         let mut slices = vec![OwnedBufferUploadSlice {
@@ -164,6 +167,9 @@ fn flush_prepared_buffers(
                 Ok(res) => {
                     upload_count = upload_count.saturating_add(1);
                     total_bytes = total_bytes.saturating_add(res.bytes_copied);
+                    if let Some(ticket) = res.ticket {
+                        flush_tickets.push(ticket);
+                    }
                 }
                 Err(err) if first_err.is_none() => first_err = Some(err),
                 Err(_) => {}
@@ -180,7 +186,7 @@ fn flush_prepared_buffers(
             return Err(D3D12XError::from(GfxError::AllocatorStateCorrupted));
         }
     }
-    Ok(())
+    Ok(dedup_tickets_by_role(flush_tickets))
 }
 
 struct SubmittedGpuWork {
@@ -223,13 +229,20 @@ fn execute_prepared_submission(
         destroy_buffer_stride_table_buffer(gdev.as_ref(), old_buf);
     }
 
-    flush_prepared_buffers(inner, std::mem::take(&mut prepared.flushes))?;
+    let flush_tickets = flush_prepared_buffers(inner, std::mem::take(&mut prepared.flushes))?;
 
     let mut submitted = None;
     if let Some(sub) = prepared.submission.take() {
+        let submit_waits: Cow<'_, [SubmissionTicket]> = if flush_tickets.is_empty() {
+            Cow::Borrowed(&sub.waits)
+        } else {
+            Cow::Owned(dedup_tickets_by_role(
+                sub.waits.iter().copied().chain(flush_tickets),
+            ))
+        };
         let ticket = sub
             .gpu_dev
-            .submit_ops(sub.role, &sub.gpu_ops, &sub.waits)
+            .submit_ops(sub.role, &sub.gpu_ops, &submit_waits)
             .map_err(|e| map_submit_ops_error(inner, dev_handle, sub.role, &sub.gpu_ops, e))?;
         submitted = Some(SubmittedGpuWork {
             gpu_dev: sub.gpu_dev,
@@ -412,87 +425,5 @@ pub(crate) fn queue_execute_command_lists(
 }
 
 #[cfg(test)]
-mod tests {
-    use std::num::NonZeroU64;
-
-    use uvr_gfx_core::{QueueRole, SubmissionTicket, TimelinePoint};
-
-    use crate::abi::D3D12CommandQueueDesc;
-    use crate::fence_cascade::dedup_tickets_by_role;
-    use crate::queue_submit::commit_submitted_state_on_tables;
-    use crate::state::{CommandQueueState, ObjectMeta, ObjectTables, insert_unique};
-    use crate::tables_msg::SubmitCommitInput;
-
-    fn make_ticket(role: QueueRole, point: u64) -> SubmissionTicket {
-        let Some(nz) = NonZeroU64::new(point) else {
-            panic!("test ticket point must be non-zero");
-        };
-        SubmissionTicket {
-            role,
-            point: TimelinePoint::new(nz),
-        }
-    }
-
-    #[test]
-    fn commit_submitted_state_preserves_newer_same_role_and_added_role_pending_waits() {
-        let mut tables = ObjectTables::with_fast_views(crate::fast_views::FastTableViews::new());
-        let dev_handle = 1;
-        let queue_handle = 2;
-        let initial_waits = vec![
-            make_ticket(QueueRole::Graphics, 5),
-            make_ticket(QueueRole::Transfer, 2),
-        ];
-        let res = insert_unique(
-            &mut tables.command_queues,
-            queue_handle,
-            CommandQueueState {
-                meta: ObjectMeta::default(),
-                device_handle: dev_handle,
-                desc: D3D12CommandQueueDesc::default(),
-                last_ticket: None,
-                pending_waits: initial_waits.clone(),
-                pending_fence_waits: Vec::new(),
-                last_write_seq: 0,
-            },
-        );
-        assert!(res.is_ok());
-
-        if let Some(queue) = tables.command_queues.get_mut(&queue_handle) {
-            queue.pending_waits =
-                dedup_tickets_by_role(queue.pending_waits.iter().copied().chain([
-                    make_ticket(QueueRole::Graphics, 8),
-                    make_ticket(QueueRole::Compute, 3),
-                ]));
-        }
-
-        let submitted_ticket = make_ticket(QueueRole::Graphics, 9);
-        commit_submitted_state_on_tables(
-            &mut tables,
-            &SubmitCommitInput {
-                queue_handle,
-                dev_handle,
-                ticket: submitted_ticket,
-                consumed_waits: initial_waits,
-                active_staging: None,
-                digest_commits: Vec::new(),
-                unreadable_image_commits: Vec::new(),
-                buffer_sync_commits: crate::queue_flush::BufferSyncCommits::default(),
-                gpu_written_images: Vec::new(),
-                global_va_table_reservation: None,
-                buffer_stride_table_reservation: None,
-            },
-        );
-
-        let Some(queue) = tables.command_queues.get(&queue_handle) else {
-            panic!("missing queue after commit");
-        };
-        assert_eq!(queue.last_ticket, Some(submitted_ticket));
-        assert_eq!(
-            queue.pending_waits,
-            vec![
-                make_ticket(QueueRole::Graphics, 8),
-                make_ticket(QueueRole::Compute, 3),
-            ]
-        );
-    }
-}
+#[path = "queue_submit_tests.rs"]
+mod tests;
