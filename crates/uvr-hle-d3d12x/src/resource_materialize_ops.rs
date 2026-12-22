@@ -2,6 +2,8 @@
 
 use std::sync::Arc;
 
+use uvr_runtime_core::PhysicalPageStore;
+
 use crate::abi::D3D12_RESOURCE_DIMENSION_BUFFER;
 use crate::descriptor_table_cache::DescriptorTableCache;
 use crate::error::D3D12XError;
@@ -44,10 +46,11 @@ fn push_unmaterialized_resource_heap_resources(
     dev_handle: u64,
     recorded_ops: &[RecordedCmdOp],
     live_guest_mem: bool,
+    page_store: Option<&dyn PhysicalPageStore>,
     handles: &mut Vec<u64>,
 ) -> Result<(), D3D12XError> {
     let heap_handles =
-        refresh_bound_resource_heaps(tables, dev_handle, recorded_ops, live_guest_mem)?;
+        refresh_bound_resource_heaps(tables, dev_handle, recorded_ops, live_guest_mem, page_store)?;
     for heap_h in heap_handles {
         if let Some(heap) = tables.descriptor_heaps.get(&heap_h) {
             for &slot_idx in &heap.pending_unmaterialized_slots {
@@ -160,6 +163,7 @@ pub(crate) fn collect_unmaterialized_ops_resources(
     dev_handle: u64,
     recorded_ops: &[RecordedCmdOp],
     live_guest_mem: bool,
+    page_store: Option<&dyn PhysicalPageStore>,
 ) -> Result<Vec<u64>, D3D12XError> {
     let mut handles = Vec::new();
     let mut desc_cache = DescriptorTableCache::new(tables, dev_handle);
@@ -243,6 +247,7 @@ pub(crate) fn collect_unmaterialized_ops_resources(
         dev_handle,
         recorded_ops,
         live_guest_mem,
+        page_store,
         &mut handles,
     )?;
     handles.retain(|h| {

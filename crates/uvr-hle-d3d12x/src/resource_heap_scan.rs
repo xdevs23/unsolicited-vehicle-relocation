@@ -3,7 +3,9 @@
 use std::collections::{HashMap, HashSet};
 
 use uvr_gfx_core::ImageHandle;
+use uvr_runtime_core::PhysicalPageStore;
 
+use super::retire::{clear_all_decoded_slots, remove_resource_reverse_ref};
 use crate::abi::{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, descriptor_increment_size};
 use crate::descriptor_mem::{
     DescriptorSlotState, decode_raw_descriptor_bytes_with_va, read_heap_page,
@@ -39,20 +41,6 @@ pub(super) fn resource_needs_materialization(res: &ResourceState) -> bool {
         && !res.backing_flags.backing_failed()
         && ((res.gpu_buffer.is_none() && res.gpu_image.is_none())
             || resource_needs_image_upgrade(res))
-}
-
-pub(super) fn remove_resource_reverse_ref(
-    reverse: &mut HashMap<u64, HashSet<(u64, u32)>>,
-    res_h: u64,
-    heap_handle: u64,
-    slot_idx: u32,
-) {
-    if let Some(slots) = reverse.get_mut(&res_h) {
-        evict_set_key(slots, &(heap_handle, slot_idx));
-        if slots.is_empty() {
-            evict_map_key(reverse, &res_h);
-        }
-    }
 }
 
 fn clear_slot_secondary_indices(heap: &mut DescriptorHeapState, slot_idx: u32) {
@@ -271,28 +259,57 @@ impl SlotScanCtx<'_> {
         }
         Ok(())
     }
-}
 
-pub(super) fn clear_all_decoded_slots(
-    heap_handle: u64,
-    heap: &mut DescriptorHeapState,
-    reverse: &mut HashMap<u64, HashSet<(u64, u32)>>,
-) {
-    for (slot_idx, desc) in heap.decoded_guest_slots.drain() {
-        if let Some(res_h) = descriptor_resource_handle(desc) {
-            remove_resource_reverse_ref(reverse, res_h, heap_handle, slot_idx);
+    fn scan_shadow_va_ranges(
+        &mut self,
+        total_bytes: usize,
+        ranges: &[(u64, u64)],
+    ) -> Result<(), D3D12XError> {
+        let heap_start = self.heap.cpu_start;
+        let total_u64 = u64::try_from(total_bytes).map_err(|_| D3D12XError::InvalidArgument)?;
+        let heap_end = heap_start
+            .checked_add(total_u64)
+            .ok_or(D3D12XError::InvalidArgument)?;
+        let mut scanned_until = 0usize;
+        for &(dirty_start, dirty_end) in ranges {
+            let clamped_start = dirty_start.max(heap_start);
+            let clamped_end = dirty_end.min(heap_end);
+            if clamped_end <= clamped_start {
+                continue;
+            }
+            let rel_start = usize::try_from(clamped_start - heap_start)
+                .map_err(|_| D3D12XError::InvalidArgument)?;
+            let rel_end = usize::try_from(clamped_end - heap_start)
+                .map_err(|_| D3D12XError::InvalidArgument)?;
+            let mut page_off =
+                ((rel_start / SHADOW_PAGE_BYTES) * SHADOW_PAGE_BYTES).max(scanned_until);
+            while page_off < rel_end {
+                if total_bytes - page_off >= SHADOW_PAGE_BYTES {
+                    let page_off_u64 =
+                        u64::try_from(page_off).map_err(|_| D3D12XError::InvalidArgument)?;
+                    let page_addr = heap_start
+                        .checked_add(page_off_u64)
+                        .ok_or(D3D12XError::InvalidArgument)?;
+                    let Some(page_bytes) = read_heap_page(self.heap, page_addr, true) else {
+                        eprintln!(
+                            "uvr-hle-d3d12x: failed reading live resource heap page at 0x{page_addr:x}"
+                        );
+                        return Err(D3D12XError::RuntimeFault);
+                    };
+                    if page_bytes.as_slice()
+                        != &self.heap.raw_heap_shadow[page_off..page_off + SHADOW_PAGE_BYTES]
+                    {
+                        self.diff_shadow_page(page_off, &page_bytes);
+                    }
+                } else {
+                    self.diff_shadow_tail(page_off, total_bytes)?;
+                }
+                page_off = page_off.saturating_add(SHADOW_PAGE_BYTES);
+            }
+            scanned_until = scanned_until.max(page_off);
         }
-        heap.dirty_resource_slots.extend([slot_idx]);
+        Ok(())
     }
-    for slot_idx in heap.explicit_null_slots.drain() {
-        heap.dirty_resource_slots.extend([slot_idx]);
-    }
-    heap.uav_image_slots.clear();
-    heap.buffer_slots.clear();
-    heap.uncovered_raw_uma_slots.clear();
-    heap.pending_uma_image_resources.clear();
-    heap.pending_unmaterialized_slots.clear();
-    heap.unresolved_guest_slots.clear();
 }
 
 pub(super) fn refresh_live_guest_heap(
@@ -301,6 +318,7 @@ pub(super) fn refresh_live_guest_heap(
     dev: &mut DeviceState,
     resources: &HashMap<u64, ResourceState>,
     slot_limit: u32,
+    page_store: Option<&dyn PhysicalPageStore>,
 ) -> Result<(), D3D12XError> {
     let slot_bytes_u64 = u64::from(descriptor_increment_size(
         D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
@@ -313,6 +331,7 @@ pub(super) fn refresh_live_guest_heap(
         resource_to_heap_slots,
         raw_uma_heap_buffers,
         image_sync,
+        uma_dirty_tracker,
         ..
     } = dev;
     let max_span = heap.cpu_end.saturating_sub(heap.cpu_start);
@@ -333,6 +352,27 @@ pub(super) fn refresh_live_guest_heap(
         heap.raw_heap_shadow_initialized = true;
     }
 
+    let heap_start = heap.cpu_start;
+    let heap_end = heap_start
+        .checked_add(total_bytes_u64)
+        .ok_or(D3D12XError::InvalidArgument)?;
+    let dirty_scan = match heap.raw_heap_wp_epoch {
+        Some(since_epoch) => uma_dirty_tracker.scan_va_range_since(
+            heap_start,
+            total_bytes_u64,
+            since_epoch,
+            page_store,
+        )?,
+        None => None,
+    };
+    let (next_epoch, scan_ranges) = if let Some((new_epoch, dirty_ranges)) = dirty_scan {
+        (Some(new_epoch), dirty_ranges)
+    } else {
+        heap.raw_heap_wp_epoch = None;
+        let armed = uma_dirty_tracker.arm_va_range(heap_start, total_bytes_u64);
+        (armed, vec![(heap_start, heap_end)])
+    };
+
     let mut ctx = SlotScanCtx {
         heap_handle,
         heap,
@@ -342,32 +382,8 @@ pub(super) fn refresh_live_guest_heap(
         raw_uma_pool: raw_uma_heap_buffers,
         image_sync,
     };
-    let mut page_off = 0usize;
-    while page_off < total_bytes {
-        if total_bytes - page_off >= SHADOW_PAGE_BYTES {
-            let page_off_u64 = u64::try_from(page_off).map_err(|_| D3D12XError::InvalidArgument)?;
-            let page_addr = ctx
-                .heap
-                .cpu_start
-                .checked_add(page_off_u64)
-                .ok_or(D3D12XError::InvalidArgument)?;
-            let Some(page_bytes) = read_heap_page(ctx.heap, page_addr, true) else {
-                eprintln!(
-                    "uvr-hle-d3d12x: failed reading live resource heap page at 0x{page_addr:x}"
-                );
-                return Err(D3D12XError::RuntimeFault);
-            };
-            if page_bytes.as_slice()
-                != &ctx.heap.raw_heap_shadow[page_off..page_off + SHADOW_PAGE_BYTES]
-            {
-                ctx.diff_shadow_page(page_off, &page_bytes);
-            }
-            page_off += SHADOW_PAGE_BYTES;
-        } else {
-            ctx.diff_shadow_tail(page_off, total_bytes)?;
-            break;
-        }
-    }
+    ctx.scan_shadow_va_ranges(total_bytes, &scan_ranges)?;
+    ctx.heap.raw_heap_wp_epoch = next_epoch;
     let va_gen = ctx.va_map.generation();
     if va_gen != ctx.heap.last_unresolved_retry_va_gen {
         ctx.retry_unresolved(slot_limit);

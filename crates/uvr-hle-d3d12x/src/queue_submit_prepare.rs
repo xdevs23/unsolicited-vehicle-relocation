@@ -5,6 +5,7 @@ use std::sync::Arc;
 use uvr_gfx_core::{
     BufferHandle, GraphicsDevice, ImageHandle, QueueRole, RecordedGpuOp, SubmissionTicket,
 };
+use uvr_runtime_core::PhysicalPageStore;
 
 use crate::buffer_stride_table::{
     BufferStrideBatch, BufferStrideTableReservation, sync_buffer_stride_table,
@@ -18,7 +19,7 @@ use crate::global_va_table::{
 use crate::pso_resolve::PendingAsyncPipelines;
 use crate::queue_com::resolve_pending_fence_waits;
 use crate::queue_flush::{
-    BufferPageDigestCommit, PersistentFlushJob, ResolvedSourceFlushes, resolve_source_flushes,
+    BufferSyncCommits, PersistentFlushJob, ResolvedSourceFlushes, resolve_source_flushes,
     snapshot_source_flushes,
 };
 use crate::queue_ops::{TranslateOpsCtx, translate_recorded_ops};
@@ -50,7 +51,7 @@ pub(crate) struct PreparedExecution {
     pub flushes: Vec<PersistentFlushJob>,
     pub digest_commits: Vec<ImageDigestCommit>,
     pub unreadable_image_commits: Vec<ImageUnreadableCommit>,
-    pub buffer_digest_commits: Vec<BufferPageDigestCommit>,
+    pub buffer_sync_commits: BufferSyncCommits,
     pub gpu_written_images: Vec<ImageHandle>,
     pub global_va_table_reservation: Option<GlobalVaTableReservation>,
     pub obsolete_global_va_buffers: Option<(Arc<dyn GraphicsDevice>, Vec<BufferHandle>)>,
@@ -66,6 +67,7 @@ pub(crate) struct ExecutionContext<'a> {
     pub role: QueueRole,
     pub recorded_ops: &'a [RecordedCmdOp],
     pub live_guest_mem: bool,
+    pub page_store: Option<&'a dyn PhysicalPageStore>,
     pub pending_async: &'a PendingAsyncPipelines,
 }
 
@@ -179,6 +181,7 @@ fn sync_descriptor_heaps_for_submit(
         ctx.recorded_ops,
         uma_view,
         ctx.live_guest_mem,
+        ctx.page_store,
     )?;
     if let Some((gdev, old_buf)) = obsolete_staging {
         retire_gpu_handle_from_resource_heaps(
@@ -280,7 +283,10 @@ fn translate_prepared_execution(
         flushes,
         digest_commits,
         unreadable_image_commits,
-        buffer_digest_commits: resolved_flushes.digest_commits,
+        buffer_sync_commits: BufferSyncCommits {
+            digests: resolved_flushes.digest_commits,
+            armed: resolved_flushes.armed_commits,
+        },
         gpu_written_images: translated.written_images,
         global_va_table_reservation: global_va_sync.reservation,
         obsolete_global_va_buffers: global_va_sync.retired_buffers,
@@ -325,6 +331,7 @@ pub(crate) fn translate_submit_execution_on_tables(
     tables: &mut ObjectTables,
     mut input: SubmitTranslateInput,
     completed_write_seq: u64,
+    page_store: Option<&dyn PhysicalPageStore>,
 ) -> Result<PreparedExecution, D3D12XError> {
     if !tables.command_queues.contains_key(&input.queue_handle) {
         return Err(D3D12XError::UnknownHandle {
@@ -361,12 +368,17 @@ pub(crate) fn translate_submit_execution_on_tables(
         .resolved_flushes
         .digest_commits
         .retain(|commit| dev.buffer_refcounts.contains_key(&commit.buffer));
+    input
+        .resolved_flushes
+        .armed_commits
+        .retain(|commit| dev.buffer_refcounts.contains_key(&commit.buffer));
     let ctx = ExecutionContext {
         queue_handle: input.queue_handle,
         dev_handle: input.dev_handle,
         role: input.role,
         recorded_ops: &input.recorded_ops,
         live_guest_mem: input.live_guest_mem,
+        page_store,
         pending_async: &input.pending_async,
     };
     translate_prepared_execution(

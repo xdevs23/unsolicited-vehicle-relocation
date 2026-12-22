@@ -6,11 +6,11 @@ use std::sync::Arc;
 use uvr_gfx_core::{BufferHandle, GraphicsDevice};
 
 use crate::abi::{format_block_dim, format_bytes_per_element};
+pub(crate) use crate::buffer_dirty_track::BufferSyncCommits;
 pub(crate) use crate::buffer_page_sync::{
-    BUFFER_SYNC_PAGE_SIZE, BufferFlushCandidate, BufferPageDigestCommit, BufferPageRun,
-    BufferRunData, PersistentFlushJob, ResolvedSourceFlushes, SourceFlushSnapshot,
-    bump_buffer_dirty_generation, coalesce_page_ranges, commit_uma_buffer_digests,
-    resolve_source_flushes, subtract_page_ranges,
+    BUFFER_SYNC_PAGE_SIZE, BufferFlushCandidate, BufferPageRun, BufferRunData, PersistentFlushJob,
+    ResolvedSourceFlushes, SourceFlushSnapshot, bump_buffer_dirty_generation, coalesce_page_ranges,
+    commit_uma_buffer_sync, resolve_source_flushes, subtract_page_ranges,
 };
 use crate::descriptor_table_cache::DescriptorTableCache;
 use crate::error::D3D12XError;
@@ -182,12 +182,14 @@ impl FlushCollector<'_> {
             let sync = dev.buffer_sync.get(&span.buffer);
             let dirty_generation = sync.map_or(0, |s| s.dirty_generation);
             let prev_digests = sync.map(|s| Arc::clone(&s.page_digests));
+            let armed_runs = sync.map(|s| Arc::clone(&s.armed_runs));
             self.raw_uma_heap_candidates.push(BufferFlushCandidate {
                 gpu_device: Arc::clone(gpu_device),
                 gpu_buffer: span.buffer,
                 byte_size: span.byte_size,
                 dirty_generation,
                 prev_digests,
+                armed_runs,
                 runs: vec![BufferPageRun {
                     start_page: 0,
                     end_page,
@@ -230,6 +232,7 @@ impl FlushCollector<'_> {
             let sync = dev_sync.and_then(|map| map.get(&item.gpu_buffer));
             let dirty_generation = sync.map_or(0, |s| s.dirty_generation);
             let prev_digests = sync.map(|s| Arc::clone(&s.page_digests));
+            let armed_runs = sync.map(|s| Arc::clone(&s.armed_runs));
             let mut runs = Vec::with_capacity(item.upload_pages.len() + baseline_only.len());
             let iter = item
                 .upload_pages
@@ -278,6 +281,7 @@ impl FlushCollector<'_> {
                     byte_size: item.byte_size,
                     dirty_generation,
                     prev_digests,
+                    armed_runs,
                     runs,
                 });
             }
@@ -428,7 +432,12 @@ pub(crate) fn snapshot_source_flushes(
         collector.push_resource_heap_buffers(&heap_handles)?;
         collector.push_raw_uma_heap_spans();
     }
+    let dirty_tracker = tables
+        .devices
+        .get(&dev_handle)
+        .map(|dev| Arc::clone(&dev.uma_dirty_tracker));
     Ok(SourceFlushSnapshot {
         candidates: collector.build_candidates()?,
+        dirty_tracker,
     })
 }

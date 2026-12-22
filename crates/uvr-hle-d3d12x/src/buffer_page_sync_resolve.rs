@@ -36,9 +36,17 @@ pub(super) fn detect_live_uma_batch_max_bytes() -> u64 {
     pages.saturating_mul(BUFFER_SYNC_PAGE_SIZE)
 }
 
+pub(super) struct ResolvedChunk {
+    pub flushes: Vec<PersistentFlushJob>,
+    pub commits: Vec<BufferPageDigestCommit>,
+    pub arm_slot: Option<usize>,
+    pub all_pages_read: bool,
+}
+
 struct ChunkOutputBuf {
     flushes: Vec<PersistentFlushJob>,
     commits: Vec<BufferPageDigestCommit>,
+    all_pages_read: bool,
 }
 
 impl ChunkOutputBuf {
@@ -46,6 +54,7 @@ impl ChunkOutputBuf {
         Self {
             flushes: Vec::new(),
             commits: Vec::new(),
+            all_pages_read: true,
         }
     }
 }
@@ -134,6 +143,7 @@ fn process_buffered_pages(
             .map_err(|_| D3D12XError::OutOfMemory)?
             .min(bytes.len());
         let Some(page_slice) = bytes.get(rel_start..rel_end) else {
+            out.all_pages_read = false;
             break;
         };
         if page_slice.is_empty() {
@@ -182,6 +192,7 @@ fn resolve_live_uma_pages_fallback(
         }
         let page_len = usize::try_from(page_len_u64).map_err(|_| D3D12XError::OutOfMemory)?;
         let Some(page_slice) = page_buf.get_mut(..page_len) else {
+            out.all_pages_read = false;
             break;
         };
         let src_addr = base_addr
@@ -192,6 +203,7 @@ fn resolve_live_uma_pages_fallback(
                 .vma_map
                 .is_some_and(|map| !map.contains_range(src_addr, page_len_u64))
         {
+            out.all_pages_read = false;
             continue;
         }
         if read_live_uma_page(reader.source, src_addr, page_slice, reader.page_store)? {
@@ -203,6 +215,8 @@ fn resolve_live_uma_pages_fallback(
                 page_slice,
                 out,
             );
+        } else {
+            out.all_pages_read = false;
         }
     }
     Ok(())
@@ -259,6 +273,7 @@ fn resolve_live_uma_chunk(
         }
         let batch_len = usize::try_from(batch_len_u64).map_err(|_| D3D12XError::OutOfMemory)?;
         let Some(batch_slice) = batch_buf.get_mut(..batch_len) else {
+            out.all_pages_read = false;
             break;
         };
         let batch_addr = base_addr
@@ -289,9 +304,13 @@ fn resolve_live_uma_chunk(
                         &mut batch_buf,
                         out,
                     )?;
+                } else {
+                    out.all_pages_read = false;
                 }
             }
-            LiveUmaBatchRead::Unreadable => {}
+            LiveUmaBatchRead::Unreadable => {
+                out.all_pages_read = false;
+            }
         }
         batch_start_page = batch_end_page;
     }
@@ -303,7 +322,7 @@ pub(super) fn resolve_chunk(
     page_store: Option<&dyn PhysicalPageStore>,
     vma_map: Option<&ReadableVmaMap>,
     batch_max_bytes: u64,
-) -> Result<(Vec<PersistentFlushJob>, Vec<BufferPageDigestCommit>), D3D12XError> {
+) -> Result<ResolvedChunk, D3D12XError> {
     let mut out = ChunkOutputBuf::new();
     match chunk.source {
         ChunkSource::PreRead {
@@ -333,5 +352,10 @@ pub(super) fn resolve_chunk(
             )?;
         }
     }
-    Ok((out.flushes, out.commits))
+    Ok(ResolvedChunk {
+        flushes: out.flushes,
+        commits: out.commits,
+        arm_slot: chunk.arm_slot,
+        all_pages_read: out.all_pages_read,
+    })
 }

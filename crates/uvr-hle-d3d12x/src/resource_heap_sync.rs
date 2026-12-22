@@ -9,16 +9,17 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use uvr_gfx_core::{GfxError, GpuFeatureFlags, ResourceHeapSlot, ResourceHeapUpdate};
+use uvr_runtime_core::PhysicalPageStore;
 
 pub(crate) use self::retire::{
     cleanup_removed_descriptor_heap_refs, collect_gpu_handle_heap_clears,
     commit_cleared_resource_heap_slots, evict_destroyed_resource_from_heaps,
     mark_resource_heap_slots_dirty, retire_gpu_handle_from_resource_heaps,
 };
-use self::retire::{remove_synced_slot, set_synced_slot};
+use self::retire::{clear_all_decoded_slots, remove_synced_slot, set_synced_slot};
 use self::scan::{
-    clear_all_decoded_slots, descriptor_resource_handle, refresh_live_guest_heap,
-    refresh_tracked_views_heap, resource_needs_materialization,
+    descriptor_resource_handle, refresh_live_guest_heap, refresh_tracked_views_heap,
+    resource_needs_materialization,
 };
 use crate::abi::{
     D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
@@ -119,6 +120,7 @@ pub(crate) fn refresh_resource_heap_slots(
     dev_handle: u64,
     heap_handle: u64,
     live_guest_mem: bool,
+    page_store: Option<&dyn PhysicalPageStore>,
 ) -> Result<(), D3D12XError> {
     let ObjectTables {
         devices,
@@ -148,7 +150,7 @@ pub(crate) fn refresh_resource_heap_slots(
         return Ok(());
     }
     if live_guest_mem && heap.host_alloc.is_some() {
-        refresh_live_guest_heap(heap_handle, heap, dev, resources, slot_limit)?;
+        refresh_live_guest_heap(heap_handle, heap, dev, resources, slot_limit, page_store)?;
     } else {
         refresh_tracked_views_heap(heap_handle, heap, dev, resources, slot_limit);
     }
@@ -160,10 +162,11 @@ pub(crate) fn refresh_bound_resource_heaps(
     dev_handle: u64,
     recorded_ops: &[RecordedCmdOp],
     live_guest_mem: bool,
+    page_store: Option<&dyn PhysicalPageStore>,
 ) -> Result<Vec<u64>, D3D12XError> {
     let handles = collect_resource_heap_handles(tables, dev_handle, recorded_ops);
     for &heap_handle in &handles {
-        refresh_resource_heap_slots(tables, dev_handle, heap_handle, live_guest_mem)?;
+        refresh_resource_heap_slots(tables, dev_handle, heap_handle, live_guest_mem, page_store)?;
     }
     Ok(handles)
 }
@@ -325,6 +328,7 @@ fn ensure_heap_refreshed_for_sync(
     dev_handle: u64,
     heap_handle: u64,
     live_guest_mem: bool,
+    page_store: Option<&dyn PhysicalPageStore>,
 ) -> Result<(), D3D12XError> {
     let needs_refresh = tables
         .descriptor_heaps
@@ -339,7 +343,7 @@ fn ensure_heap_refreshed_for_sync(
             }
         });
     if needs_refresh {
-        refresh_resource_heap_slots(tables, dev_handle, heap_handle, live_guest_mem)?;
+        refresh_resource_heap_slots(tables, dev_handle, heap_handle, live_guest_mem, page_store)?;
     }
     Ok(())
 }
@@ -350,6 +354,7 @@ pub(crate) fn sync_bound_resource_heaps(
     recorded_ops: &[RecordedCmdOp],
     uma_staging: Option<UmaStagingView<'_>>,
     live_guest_mem: bool,
+    page_store: Option<&dyn PhysicalPageStore>,
 ) -> Result<(), D3D12XError> {
     let Some(gpu_dev) = tables.gpu_device_for(dev_handle) else {
         return Ok(());
@@ -399,7 +404,13 @@ pub(crate) fn sync_bound_resource_heaps(
             created
         };
 
-        ensure_heap_refreshed_for_sync(tables, dev_handle, heap_handle, live_guest_mem)?;
+        ensure_heap_refreshed_for_sync(
+            tables,
+            dev_handle,
+            heap_handle,
+            live_guest_mem,
+            page_store,
+        )?;
         let (updates, still_pending) = tables
             .descriptor_heaps
             .get(&heap_handle)

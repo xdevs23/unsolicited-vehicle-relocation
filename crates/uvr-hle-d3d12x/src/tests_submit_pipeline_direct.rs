@@ -8,11 +8,10 @@ use uvr_guest_mem::GuestBuffer;
 
 use super::buf_desc;
 use crate::abi::D3D12VertexBufferView;
+use crate::buffer_page_sync::commit_uma_buffer_digests;
 use crate::descriptor_table_cache::DescriptorTableCache;
 use crate::pso_abi::D3D12GraphicsPipelineStateDescRaw;
-use crate::queue_flush::{
-    commit_uma_buffer_digests, resolve_source_flushes, snapshot_source_flushes,
-};
+use crate::queue_flush::{resolve_source_flushes, snapshot_source_flushes};
 use crate::tests::direct::DirectTables;
 use crate::tests::mock_gfx::{MockGpuHandle, MockGraphicsBackend};
 use crate::tests::pso_tests::{bytecode_ref, make_dummy_dxbc};

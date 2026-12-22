@@ -377,6 +377,7 @@ fn parallel_probing_across_many_mixed_candidates_matches_single_worker() {
                     byte_size,
                     dirty_generation: 1,
                     prev_digests: None,
+                    armed_runs: None,
                     runs: vec![BufferPageRun {
                         start_page: 0,
                         end_page: pages,
@@ -395,6 +396,7 @@ fn parallel_probing_across_many_mixed_candidates_matches_single_worker() {
                     byte_size,
                     dirty_generation: 1,
                     prev_digests: None,
+                    armed_runs: None,
                     runs: vec![BufferPageRun {
                         start_page: 0,
                         end_page: pages,
@@ -411,6 +413,7 @@ fn parallel_probing_across_many_mixed_candidates_matches_single_worker() {
                     byte_size,
                     dirty_generation: 1,
                     prev_digests: None,
+                    armed_runs: None,
                     runs: vec![BufferPageRun {
                         start_page: 0,
                         end_page: pages,
@@ -429,6 +432,7 @@ fn parallel_probing_across_many_mixed_candidates_matches_single_worker() {
                     byte_size,
                     dirty_generation: 1,
                     prev_digests: None,
+                    armed_runs: None,
                     runs: vec![BufferPageRun {
                         start_page: 0,
                         end_page: pages,
@@ -440,7 +444,10 @@ fn parallel_probing_across_many_mixed_candidates_matches_single_worker() {
         }
     }
 
-    let snap = SourceFlushSnapshot { candidates };
+    let snap = SourceFlushSnapshot {
+        candidates,
+        dirty_tracker: None,
+    };
     let (_, w1) = resolve_with_workers(&snap, Some(&store), 1);
     let (_, w8) = resolve_with_workers(&snap, Some(&store), 8);
     let e2e = resolve_ok(&snap, Some(&store));

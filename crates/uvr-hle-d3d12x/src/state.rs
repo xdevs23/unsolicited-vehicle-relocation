@@ -19,6 +19,7 @@ use crate::abi::{
     D3D12CommandQueueDesc, D3D12HeapDesc, D3D12HeapProperties, D3D12Luid, D3D12ResourceDesc,
     effective_mip_levels,
 };
+use crate::buffer_dirty_track::UmaDirtyTracker;
 use crate::buffer_stride_table::BufferStrideTableState;
 use crate::dxgi_abi::{
     DEFAULT_MAX_FRAME_LATENCY, DxgiAdapterState, DxgiDeviceState, DxgiOutputState,
@@ -134,6 +135,7 @@ pub struct DeviceState {
     pub(crate) buffer_stride_table: BufferStrideTableState,
     pub buffer_refcounts: HashMap<BufferHandle, usize>,
     pub buffer_sync: HashMap<BufferHandle, BufferSyncState>,
+    pub(crate) uma_dirty_tracker: Arc<UmaDirtyTracker>,
     pub buffer_bda_cache: HashMap<BufferHandle, u64>,
     pub image_refcounts: HashMap<ImageHandle, usize>,
     pub image_sync: HashMap<ImageHandle, ImageSyncState>,
@@ -213,6 +215,7 @@ impl DeviceState {
             buffer_stride_table: BufferStrideTableState::default(),
             buffer_refcounts: HashMap::new(),
             buffer_sync: HashMap::new(),
+            uma_dirty_tracker: Arc::new(UmaDirtyTracker::new()),
             buffer_bda_cache: HashMap::new(),
             image_refcounts: HashMap::new(),
             image_sync: HashMap::new(),

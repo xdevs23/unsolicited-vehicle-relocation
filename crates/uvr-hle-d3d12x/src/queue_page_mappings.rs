@@ -206,6 +206,9 @@ pub(crate) fn invalidate_remapped_uma_resources_on_tables(
     for gpu_buffer in invalidated_buffers {
         let sync = dev.buffer_sync.entry(gpu_buffer).or_default();
         sync.dirty_generation = sync.dirty_generation.wrapping_add(1);
+        if !sync.armed_runs.is_empty() {
+            sync.armed_runs = Arc::default();
+        }
         if !sync.page_digests.is_empty() {
             sync.page_digests = Arc::default();
         }

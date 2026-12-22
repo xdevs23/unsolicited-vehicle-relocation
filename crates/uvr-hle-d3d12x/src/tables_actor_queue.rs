@@ -274,10 +274,12 @@ impl D3D12TablesActor {
             }
             SubmitTablesMsg::TranslateSubmitExecution { input, reply } => {
                 let completed_write_seq = self.services.fence_sync.completed_write_seq();
+                let page_store = self.services.physical_page_store();
                 reply.send(translate_submit_execution_on_tables(
                     &mut self.tables,
                     *input,
                     completed_write_seq,
+                    page_store.as_deref(),
                 ));
             }
             other => self.handle_submit_release_and_seq(other),

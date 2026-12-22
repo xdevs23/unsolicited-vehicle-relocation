@@ -6,6 +6,8 @@ mod abi;
 mod abi_cmd;
 mod blob_com;
 #[forbid(unsafe_code)]
+mod buffer_dirty_track;
+#[forbid(unsafe_code)]
 mod buffer_page_sync;
 #[forbid(unsafe_code)]
 mod buffer_stride_table;
@@ -243,6 +245,9 @@ mod tests_state_invariants;
 #[cfg(test)]
 #[forbid(unsafe_code)]
 mod tests_submit_pipeline;
+#[cfg(test)]
+#[forbid(unsafe_code)]
+mod tests_uma_dirty_track;
 #[cfg(test)]
 #[forbid(unsafe_code)]
 mod tests_uma_image_sync;

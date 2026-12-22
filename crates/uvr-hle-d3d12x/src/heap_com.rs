@@ -156,6 +156,7 @@ fn new_descriptor_heap_state(
         unresolved_guest_slots: HashSet::new(),
         synced_views_generation: None,
         raw_heap_shadow_initialized: false,
+        raw_heap_wp_epoch: None,
         last_unresolved_retry_va_gen: 0,
     }
 }

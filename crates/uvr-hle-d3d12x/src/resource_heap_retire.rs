@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: MIT
 
+use std::collections::{HashMap, HashSet};
+
 use uvr_gfx_core::{
     BufferHandle, GraphicsDevice, ImageHandle, ResourceHeapSetHandle, ResourceHeapSlot,
     ResourceHeapUpdate,
 };
 
-use super::scan::{RESOURCE_SLOT_BYTES, descriptor_resource_handle, remove_resource_reverse_ref};
+use super::scan::{RESOURCE_SLOT_BYTES, descriptor_resource_handle};
 use crate::state::{
     CbvSrvUavDescriptor, DescriptorHeapState, DeviceState, ObjectTables, evict_map_key,
     evict_set_key,
@@ -105,6 +107,7 @@ pub(crate) fn evict_destroyed_resource_from_heaps(
     else {
         return;
     };
+    let mut invalidated_vas = Vec::new();
     for (heap_handle, slot_idx) in refs {
         let Some(heap) = tables.descriptor_heaps.get_mut(&heap_handle) else {
             continue;
@@ -121,8 +124,22 @@ pub(crate) fn evict_destroyed_resource_from_heaps(
             && let Some(shadow) = heap.raw_heap_shadow.get_mut(off..off + RESOURCE_SLOT_BYTES)
         {
             shadow.fill(0);
+            if heap.raw_heap_wp_epoch.is_some()
+                && let Ok(off_u64) = u64::try_from(off)
+                && let Ok(slot_bytes_u64) = u64::try_from(RESOURCE_SLOT_BYTES)
+                && let Some(va_start) = heap.cpu_start.checked_add(off_u64)
+                && let Some(va_end) = va_start.checked_add(slot_bytes_u64)
+            {
+                invalidated_vas.push((va_start, va_end));
+            }
         }
         heap.dirty_resource_slots.extend([slot_idx]);
+    }
+    if !invalidated_vas.is_empty()
+        && let Some(dev) = tables.devices.get(&dev_handle)
+    {
+        dev.uma_dirty_tracker
+            .record_dirty_va_ranges(&invalidated_vas);
     }
 }
 
@@ -219,6 +236,43 @@ pub(crate) fn retire_gpu_handle_from_resource_heaps(
             }
         }
     }
+}
+
+pub(super) fn remove_resource_reverse_ref(
+    reverse: &mut HashMap<u64, HashSet<(u64, u32)>>,
+    res_h: u64,
+    heap_handle: u64,
+    slot_idx: u32,
+) {
+    if let Some(slots) = reverse.get_mut(&res_h) {
+        evict_set_key(slots, &(heap_handle, slot_idx));
+        if slots.is_empty() {
+            evict_map_key(reverse, &res_h);
+        }
+    }
+}
+
+pub(super) fn clear_all_decoded_slots(
+    heap_handle: u64,
+    heap: &mut DescriptorHeapState,
+    reverse: &mut HashMap<u64, HashSet<(u64, u32)>>,
+) {
+    for (slot_idx, desc) in heap.decoded_guest_slots.drain() {
+        if let Some(res_h) = descriptor_resource_handle(desc) {
+            remove_resource_reverse_ref(reverse, res_h, heap_handle, slot_idx);
+        }
+        heap.dirty_resource_slots.extend([slot_idx]);
+    }
+    for slot_idx in heap.explicit_null_slots.drain() {
+        heap.dirty_resource_slots.extend([slot_idx]);
+    }
+    heap.uav_image_slots.clear();
+    heap.buffer_slots.clear();
+    heap.uncovered_raw_uma_slots.clear();
+    heap.pending_uma_image_resources.clear();
+    heap.pending_unmaterialized_slots.clear();
+    heap.unresolved_guest_slots.clear();
+    heap.raw_heap_wp_epoch = None;
 }
 
 pub(crate) fn cleanup_removed_descriptor_heap_refs(

@@ -19,7 +19,7 @@ use crate::fast_cmd_ops::{PipelinedCmdOp, PipelinedDeviceOp};
 use crate::fence_cascade::FenceAdvanceEffects;
 use crate::global_va_table::{GlobalVaTableReleaseToken, GlobalVaTableReservation};
 use crate::pso_resolve::{PendingAsyncPipelines, ResolvedPipelineEntry, SubmittedPipelineJob};
-use crate::queue_flush::{BufferPageDigestCommit, ResolvedSourceFlushes, SourceFlushSnapshot};
+use crate::queue_flush::{BufferSyncCommits, ResolvedSourceFlushes, SourceFlushSnapshot};
 use crate::queue_present::PresentJob;
 use crate::queue_submit_prepare::PreparedExecution;
 use crate::raw_uma_heap_buffers::{RawUmaHeapSpan, RawUmaHeapSpanPrep};
@@ -259,7 +259,7 @@ pub(crate) struct SubmitCommitInput {
     pub(crate) active_staging: Option<BufferHandle>,
     pub(crate) digest_commits: Vec<ImageDigestCommit>,
     pub(crate) unreadable_image_commits: Vec<ImageUnreadableCommit>,
-    pub(crate) buffer_digest_commits: Vec<BufferPageDigestCommit>,
+    pub(crate) buffer_sync_commits: BufferSyncCommits,
     pub(crate) gpu_written_images: Vec<ImageHandle>,
     pub(crate) global_va_table_reservation: Option<GlobalVaTableReservation>,
     pub(crate) buffer_stride_table_reservation: Option<BufferStrideTableReservation>,

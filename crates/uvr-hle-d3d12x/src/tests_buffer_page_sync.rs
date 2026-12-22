@@ -11,18 +11,16 @@ use uvr_gfx_core::{BufferHandle, DeviceOpenRequest, GraphicsBackend, GraphicsDev
 use uvr_guest_mem::GuestBuffer;
 use uvr_runtime_core::PhysicalPageStore;
 
+use super::resolve::ResolvedChunk;
 use super::{
     BUFFER_SYNC_PAGE_SIZE, BufferFlushCandidate, BufferPageDigestCommit, BufferPageRun,
-    BufferRunData, PersistentFlushJob, ResolvedSourceFlushes, SourceFlushSnapshot,
-    coalesce_chunk_flushes, collect_sync_chunks, commit_uma_buffer_digests, resolve_chunk,
-    resolve_source_flushes,
+    BufferRunData, ResolvedSourceFlushes, SourceFlushSnapshot, coalesce_chunk_flushes,
+    collect_sync_chunks, commit_uma_buffer_digests, resolve_chunk, resolve_source_flushes,
 };
 use crate::state::{DeviceState, ObjectTables};
 use crate::tests::mock_gfx::{MockGpuHandle, MockGraphicsBackend};
 #[cfg(target_os = "linux")]
 use crate::tests_guarded_pages::GuardedPages;
-
-type ChunkOutput = (Vec<PersistentFlushJob>, Vec<BufferPageDigestCommit>);
 
 fn expect_usize(v: u64) -> usize {
     usize::try_from(v).unwrap_or_else(|err| panic!("u64 value {v} out of usize range: {err}"))
@@ -52,9 +50,14 @@ fn resolve_chunks_with_workers(
     snap: &SourceFlushSnapshot,
     page_store: Option<&dyn PhysicalPageStore>,
     workers: usize,
-) -> Vec<ChunkOutput> {
-    let chunks = collect_sync_chunks(&snap.candidates, page_store, non_zero_workers(workers))
-        .unwrap_or_else(|err| panic!("collect_sync_chunks failed: {err:?}"));
+) -> Vec<ResolvedChunk> {
+    let (chunks, _) = collect_sync_chunks(
+        &snap.candidates,
+        snap.dirty_tracker.as_deref(),
+        page_store,
+        non_zero_workers(workers),
+    )
+    .unwrap_or_else(|err| panic!("collect_sync_chunks failed: {err:?}"));
     let batch_max_bytes = super::resolve::detect_live_uma_batch_max_bytes();
     chunks
         .iter()
@@ -71,7 +74,10 @@ fn resolve_with_workers(
     workers: usize,
 ) -> (usize, ResolvedSourceFlushes) {
     let per_chunk = resolve_chunks_with_workers(snap, page_store, workers);
-    (per_chunk.len(), coalesce_chunk_flushes(per_chunk))
+    (
+        per_chunk.len(),
+        coalesce_chunk_flushes(per_chunk, Vec::new()),
+    )
 }
 
 fn make_mock_device() -> Arc<dyn GraphicsDevice> {
@@ -127,6 +133,7 @@ fn make_live_snapshot(
             byte_size,
             dirty_generation: 1,
             prev_digests,
+            armed_runs: None,
             runs: vec![BufferPageRun {
                 start_page: 0,
                 end_page,
@@ -134,6 +141,7 @@ fn make_live_snapshot(
                 data: BufferRunData::LiveUma { base_addr },
             }],
         }],
+        dirty_tracker: None,
     }
 }
 
@@ -255,11 +263,11 @@ fn large_single_buffer_coalesces_adjacent_dirty_pages_across_chunk_boundaries() 
 
     let per_chunk = resolve_chunks_with_workers(&boundary_snap, None, 16);
     assert_eq!(per_chunk.len(), 16);
-    assert_eq!(per_chunk[0].0.len(), 1);
-    assert_eq!(per_chunk[1].0.len(), 1);
-    assert_eq!(per_chunk[7].0.len(), 1);
-    assert_eq!(per_chunk[8].0.len(), 1);
-    let merged = coalesce_chunk_flushes(per_chunk);
+    assert_eq!(per_chunk[0].flushes.len(), 1);
+    assert_eq!(per_chunk[1].flushes.len(), 1);
+    assert_eq!(per_chunk[7].flushes.len(), 1);
+    assert_eq!(per_chunk[8].flushes.len(), 1);
+    let merged = coalesce_chunk_flushes(per_chunk, Vec::new());
     assert_eq!(merged.flushes.len(), 2);
     assert_eq!(merged.flushes[0].2, boundary.flushes[0].2);
     assert_eq!(merged.flushes[0].3, boundary.flushes[0].3);
@@ -307,6 +315,7 @@ fn pre_read_run_with_nonzero_start_page_split_across_chunks_preserves_offsets_an
             byte_size,
             dirty_generation: 2,
             prev_digests,
+            armed_runs: None,
             runs: vec![BufferPageRun {
                 start_page,
                 end_page,
@@ -314,6 +323,7 @@ fn pre_read_run_with_nonzero_start_page_split_across_chunks_preserves_offsets_an
                 data: BufferRunData::PreRead(pre_bytes.clone()),
             }],
         }],
+        dirty_tracker: None,
     };
 
     let full_snap = make_pre_snap(None);

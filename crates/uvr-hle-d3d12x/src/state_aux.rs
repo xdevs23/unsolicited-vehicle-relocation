@@ -12,6 +12,7 @@ use uvr_gfx_core::{
 use uvr_guest_mem::GuestBuffer;
 
 use crate::abi::{D3D12DescriptorHeapDesc, D3D12QueryHeapDesc};
+use crate::buffer_dirty_track::ArmedPageSpan;
 use crate::error::D3D12XError;
 use crate::fast_views::FenceAtomicState;
 use crate::rootsig::RootSignatureModel;
@@ -153,6 +154,7 @@ pub struct DescriptorHeapState {
     pub unresolved_guest_slots: HashSet<u32>,
     pub synced_views_generation: Option<u64>,
     pub raw_heap_shadow_initialized: bool,
+    pub raw_heap_wp_epoch: Option<u64>,
     pub last_unresolved_retry_va_gen: u64,
 }
 
@@ -336,6 +338,7 @@ pub fn alloc_guest_arena(
 pub struct BufferSyncState {
     pub dirty_generation: u64,
     pub page_digests: Arc<HashMap<u64, [u8; 32]>>,
+    pub armed_runs: Arc<Vec<ArmedPageSpan>>,
 }
 
 #[derive(Default, Clone, Copy)]

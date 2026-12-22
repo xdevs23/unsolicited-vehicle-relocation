@@ -366,11 +366,13 @@ impl D3D12TablesActor {
                 live_guest_mem,
                 reply,
             } => {
+                let page_store = self.services.physical_page_store();
                 reply.send(collect_unmaterialized_ops_resources(
                     &mut self.tables,
                     dev_handle,
                     &recorded_ops,
                     live_guest_mem,
+                    page_store.as_deref(),
                 ));
             }
             MaterializeTablesMsg::Prepare {

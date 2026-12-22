@@ -62,7 +62,7 @@ fn make_mock_device() -> (MockGpuHandle, Arc<dyn GraphicsDevice>) {
     (state, dev)
 }
 
-fn make_resource_heap(dev_handle: u64, num_descriptors: u32) -> DescriptorHeapState {
+pub(crate) fn make_resource_heap(dev_handle: u64, num_descriptors: u32) -> DescriptorHeapState {
     DescriptorHeapState {
         meta: ObjectMeta::default(),
         device_handle: dev_handle,
@@ -95,11 +95,12 @@ fn make_resource_heap(dev_handle: u64, num_descriptors: u32) -> DescriptorHeapSt
         unresolved_guest_slots: HashSet::new(),
         synced_views_generation: None,
         raw_heap_shadow_initialized: false,
+        raw_heap_wp_epoch: None,
         last_unresolved_retry_va_gen: 0,
     }
 }
 
-fn make_dispatch_op(
+pub(crate) fn make_dispatch_op(
     digest: ContentDigest,
     variant: DrawVariantKey,
     heap_handle: u64,

@@ -22,7 +22,7 @@ use crate::pso_resolve::{
     resolve_submitted_pipelines,
 };
 use crate::queue_com::notify_graphics_frame_boundary;
-use crate::queue_flush::{PersistentFlushJob, commit_uma_buffer_digests};
+use crate::queue_flush::{PersistentFlushJob, commit_uma_buffer_sync};
 use crate::queue_submit_prepare::{PreparedExecution, prepare_execution_submission};
 use crate::queue_write_value::{
     PendingValueWrite, apply_value_writes, collect_recorded_value_writes,
@@ -87,8 +87,8 @@ pub(crate) fn commit_submitted_state_on_tables(
     if !input.unreadable_image_commits.is_empty() {
         commit_uma_unreadable_images(tables, input.dev_handle, &input.unreadable_image_commits);
     }
-    if !input.buffer_digest_commits.is_empty() {
-        commit_uma_buffer_digests(tables, input.dev_handle, &input.buffer_digest_commits);
+    if !input.buffer_sync_commits.is_empty() {
+        commit_uma_buffer_sync(tables, input.dev_handle, &input.buffer_sync_commits);
     }
     if !input.gpu_written_images.is_empty() {
         commit_gpu_written_images(tables, input.dev_handle, &input.gpu_written_images);
@@ -123,7 +123,7 @@ fn commit_submitted_state(
         active_staging: prepared.active_staging,
         digest_commits: std::mem::take(&mut prepared.digest_commits),
         unreadable_image_commits: std::mem::take(&mut prepared.unreadable_image_commits),
-        buffer_digest_commits: std::mem::take(&mut prepared.buffer_digest_commits),
+        buffer_sync_commits: std::mem::take(&mut prepared.buffer_sync_commits),
         gpu_written_images: std::mem::take(&mut prepared.gpu_written_images),
         global_va_table_reservation: prepared.global_va_table_reservation.take(),
         buffer_stride_table_reservation: prepared.buffer_stride_table_reservation.take(),
@@ -475,7 +475,7 @@ mod tests {
                 active_staging: None,
                 digest_commits: Vec::new(),
                 unreadable_image_commits: Vec::new(),
-                buffer_digest_commits: Vec::new(),
+                buffer_sync_commits: crate::queue_flush::BufferSyncCommits::default(),
                 gpu_written_images: Vec::new(),
                 global_va_table_reservation: None,
                 buffer_stride_table_reservation: None,
