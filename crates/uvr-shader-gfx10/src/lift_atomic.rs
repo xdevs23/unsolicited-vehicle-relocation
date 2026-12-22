@@ -6,11 +6,14 @@ use uvr_shader_core::{
 
 use crate::decoder::Gfx10InstKind;
 use crate::lift::LiftContext;
-use crate::lift_dispatch::dispatch_bindings;
+use crate::lift_bindings::ResourceChoices;
+use crate::lift_dispatch::dispatch_resource;
 use crate::lift_ds::{DsArgs, lift_ds};
 use crate::lift_global::{FlatArgs, lift_flat};
 use crate::lift_image::{MimgArgs, build_coord_and_sample};
-use crate::lift_mem::{BufferArgs, add_byte_stride, compute_buffer_offset};
+use crate::lift_mem::{
+    BufferArgs, add_byte_stride, compute_buffer_offset, compute_non_indexed_buffer_offset,
+};
 use crate::opcodes::{DS_MAX_F32, DS_MAX_RTN_F32, DS_MIN_F32, DS_MIN_RTN_F32};
 use crate::ssa::RegKey;
 
@@ -43,7 +46,7 @@ pub fn lift_mubuf_atomic(
     args: &BufferArgs,
     pc: usize,
 ) -> Result<(), ShaderError> {
-    let bindings = ctx.resolve_descriptor_slots(pc, args.srsrc, 4)?;
+    let resource = ctx.resolve_resource(*cur_block, pc, args.srsrc, 4)?;
     let atomic_kind = if args.op == 0x31 {
         None
     } else if let Some(op) = classify_buffer_atomic32(args.op) {
@@ -60,51 +63,46 @@ pub fn lift_mubuf_atomic(
         ctx.ssa
             .read_reg(RegKey::Vgpr(args.vdata.wrapping_add(1)), *cur_block)
     });
-    let shared_off = (!args.idxen).then(|| compute_buffer_offset(ctx, *cur_block, args, 0, 1));
-    dispatch_bindings(
-        ctx,
-        cur_block,
-        args.srsrc,
-        &bindings,
-        |ctx, blk, binding_index| {
-            let base_off = shared_off
-                .unwrap_or_else(|| compute_buffer_offset(ctx, *blk, args, binding_index, 1));
-            let old = match (atomic_kind, comparator) {
-                (None, Some(comp)) => ctx.ssa.emit(
-                    *blk,
-                    IrType::Scalar(ScalarType::U32),
-                    IrOp::BufferAtomicCompareExchange {
-                        binding_index,
-                        byte_offset: base_off,
-                        comparator: comp,
-                        value,
-                        predicate,
-                    },
-                ),
-                (Some(op), _) => ctx.ssa.emit(
-                    *blk,
-                    IrType::Scalar(ScalarType::U32),
-                    IrOp::BufferAtomic {
-                        op,
-                        binding_index,
-                        byte_offset: base_off,
-                        value,
-                        predicate,
-                    },
-                ),
-                (None, None) => {
-                    return Err(ShaderError::UnsupportedInstruction {
-                        opcode: u32::from(args.op),
-                        offset: pc,
-                    });
-                }
-            };
-            if args.glc {
-                ctx.write_vgpr(*blk, args.vdata, old);
+    let shared_off =
+        (!args.idxen).then(|| compute_non_indexed_buffer_offset(ctx, *cur_block, args));
+    dispatch_resource(ctx, cur_block, args.srsrc, &resource, |ctx, blk, buffer| {
+        let base_off =
+            shared_off.unwrap_or_else(|| compute_buffer_offset(ctx, *blk, args, buffer, 1));
+        let old = match (atomic_kind, comparator) {
+            (None, Some(comp)) => ctx.ssa.emit(
+                *blk,
+                IrType::Scalar(ScalarType::U32),
+                IrOp::BufferAtomicCompareExchange {
+                    buffer,
+                    byte_offset: base_off,
+                    comparator: comp,
+                    value,
+                    predicate,
+                },
+            ),
+            (Some(op), _) => ctx.ssa.emit(
+                *blk,
+                IrType::Scalar(ScalarType::U32),
+                IrOp::BufferAtomic {
+                    op,
+                    buffer,
+                    byte_offset: base_off,
+                    value,
+                    predicate,
+                },
+            ),
+            (None, None) => {
+                return Err(ShaderError::UnsupportedInstruction {
+                    opcode: u32::from(args.op),
+                    offset: pc,
+                });
             }
-            Ok(())
-        },
-    )
+        };
+        if args.glc {
+            ctx.write_vgpr(*blk, args.vdata, old);
+        }
+        Ok(())
+    })
 }
 
 const fn classify_ds_atomic32(op: u8) -> Option<(AtomicOp, bool)> {
@@ -209,7 +207,7 @@ pub fn lift_mimg_atomic(
     ctx: &mut LiftContext<'_>,
     cur_block: &mut BlockId,
     args: &MimgArgs<'_>,
-    texture_bindings: &[u32],
+    texture: &ResourceChoices,
     dim: ImageDim,
     pc: usize,
 ) -> Result<(), ShaderError> {
@@ -265,52 +263,46 @@ pub fn lift_mimg_atomic(
         });
         (IrType::Scalar(ScalarType::U32), value, comparator)
     };
-    dispatch_bindings(
-        ctx,
-        cur_block,
-        args.srsrc,
-        texture_bindings,
-        |ctx, blk, texture_binding| {
-            let old = match (atomic_kind, comparator) {
-                (None, Some(comp)) => ctx.ssa.emit(
-                    *blk,
-                    result_ty,
-                    IrOp::ImageAtomicCompareExchange {
-                        texture_binding,
-                        dim,
-                        coords,
-                        sample,
-                        comparator: comp,
-                        value,
-                        predicate,
-                    },
-                ),
-                (Some(op), _) => ctx.ssa.emit(
-                    *blk,
-                    result_ty,
-                    IrOp::ImageAtomic {
-                        op,
-                        texture_binding,
-                        dim,
-                        coords,
-                        sample,
-                        value,
-                        predicate,
-                    },
-                ),
-                (None, None) => {
-                    return Err(ShaderError::UnsupportedInstruction {
-                        opcode: u32::from(args.op),
-                        offset: pc,
-                    });
-                }
-            };
-            if args.glc {
-                ctx.write_vgpr(*blk, args.vdata, old);
+    dispatch_resource(ctx, cur_block, args.srsrc, texture, |ctx, blk, texture| {
+        let old = match (atomic_kind, comparator) {
+            (None, Some(comp)) => ctx.ssa.emit(
+                *blk,
+                result_ty,
+                IrOp::ImageAtomicCompareExchange {
+                    texture,
+                    dim,
+                    coords,
+                    sample,
+                    comparator: comp,
+                    value,
+                    predicate,
+                },
+            ),
+            (Some(op), _) => ctx.ssa.emit(
+                *blk,
+                result_ty,
+                IrOp::ImageAtomic {
+                    op,
+                    texture,
+                    dim,
+                    coords,
+                    sample,
+                    value,
+                    predicate,
+                },
+            ),
+            (None, None) => {
+                return Err(ShaderError::UnsupportedInstruction {
+                    opcode: u32::from(args.op),
+                    offset: pc,
+                });
             }
-            Ok(())
-        },
-    )
+        };
+        if args.glc {
+            ctx.write_vgpr(*blk, args.vdata, old);
+        }
+        Ok(())
+    })
 }
 
 const fn classify_flat_atomic32(op: u8) -> Option<AtomicOp> {

@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use crate::ir::{
-    BlockId, IrBlock, IrInst, IrModule, IrOp, IrType, ScalarType, SubgroupOp, ValueId,
+    BlockId, IrBlock, IrInst, IrModule, IrOp, IrType, ResourceRef, ScalarType, SubgroupOp, ValueId,
 };
 use crate::tests_ir_interp_alu::{ref_eval_binary, ref_eval_compare, ref_eval_fma, ref_eval_unary};
 pub(crate) use crate::tests_ir_interp_ops::{InterpError, InterpInput, InterpOutput, InterpValue};
@@ -212,12 +212,19 @@ impl<'a> InterpState<'a> {
                 self.set_result(inst, res_cv);
             }
             IrOp::BufferLoad {
-                binding_index,
+                buffer,
                 byte_offset,
             } => {
+                let key = match *buffer {
+                    ResourceRef::Binding(binding_index) => binding_index,
+                    ResourceRef::Heap { index, .. } => {
+                        u32::try_from(self.get(index)?.as_u64().ok_or_else(fail)?)
+                            .map_err(|_| fail())?
+                    }
+                };
                 let off = self.get(*byte_offset)?.as_u64().ok_or_else(fail)?;
                 let empty = BTreeMap::new();
-                let buf = match self.out.buffers.get(binding_index) {
+                let buf = match self.out.buffers.get(&key) {
                     Some(buf) => buf,
                     None => &empty,
                 };
@@ -225,15 +232,22 @@ impl<'a> InterpState<'a> {
                 self.set_result(inst, val);
             }
             IrOp::BufferStore {
-                binding_index,
+                buffer,
                 byte_offset,
                 value,
                 predicate,
             } => {
                 if self.pred_active(block, idx, *predicate)? {
+                    let key = match *buffer {
+                        ResourceRef::Binding(binding_index) => binding_index,
+                        ResourceRef::Heap { index, .. } => {
+                            u32::try_from(self.get(index)?.as_u64().ok_or_else(fail)?)
+                                .map_err(|_| fail())?
+                        }
+                    };
                     let off = self.get(*byte_offset)?.as_u64().ok_or_else(fail)?;
                     let v = self.get(*value)?;
-                    let buf = self.out.buffers.entry(*binding_index).or_default();
+                    let buf = self.out.buffers.entry(key).or_default();
                     write_bytes(buf, off, v).ok_or_else(fail)?;
                 }
             }

@@ -5,7 +5,8 @@ use std::sync::Arc;
 use uvr_bridge_abi::{ComInterfaceId, clear_com_vtables};
 use uvr_gfx_core::{
     ComponentSwizzle, DescriptorBindingWrite, DescriptorResourceRef, GraphicsBackendConsumer,
-    ImageUsageFlags, ImageViewSpec, PipelineResolverFactoryConsumer, PixelFormat, RecordedGpuOp,
+    ImageUsageFlags, ImageViewKind, ImageViewSpec, PipelineResolverFactoryConsumer, PixelFormat,
+    RecordedGpuOp,
 };
 use uvr_guest_mem::GuestBuffer;
 use uvr_runtime_core::{ComDispatcher, ComInvokeContext, ComInvokeOutcome, CreatedComObject};
@@ -260,6 +261,7 @@ fn decodes_raw_gfx10_tsharp_image_descriptors_and_rejects_buffers() {
                 mip_count: 0,
                 base_layer: 0,
                 layer_count: 0,
+                view_kind: None,
             }),
         }))
     );
@@ -424,6 +426,7 @@ fn assert_srv_copy_writes(h: &DrawHarness, buf: CreatedComObject) {
                         mip_count: 3,
                         base_layer: 2,
                         layer_count: 2,
+                        view_kind: Some(ImageViewKind::Dim2DArray),
                     }),
                 },
             },

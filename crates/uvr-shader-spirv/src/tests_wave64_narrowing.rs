@@ -4,8 +4,8 @@ use spirv::Op;
 use uvr_gfx_core::{PipelineStageMask, SubgroupControlFlags};
 use uvr_shader_core::{
     BinaryOp, BlockId, BuiltInKind, ComparePredicate, EmissionErrorKind, IrBlock, IrInst, IrModule,
-    IrOp, IrType, ResourceKind, ScalarType, ShaderError, ShaderStage, SubgroupOp, ValueId,
-    WaveSize,
+    IrOp, IrType, ResourceKind, ResourceRef, ScalarType, ShaderError, ShaderStage, SubgroupOp,
+    ValueId, WaveSize,
 };
 
 use crate::tests::{emit_via_registry, target_wave32_max, val, void_op};
@@ -125,7 +125,7 @@ fn lane_scoped_body() -> Vec<IrInst> {
         ),
         val(13, U32_T, IrOp::Convert { value: ValueId(9) }),
         void_op(IrOp::BufferStore {
-            binding_index: 0,
+            buffer: ResourceRef::Binding(0),
             byte_offset: ValueId(12),
             value: ValueId(13),
             predicate: None,

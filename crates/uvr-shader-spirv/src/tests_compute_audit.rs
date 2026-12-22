@@ -6,8 +6,8 @@ use std::process::{Command, Stdio};
 use spirv::Op;
 use uvr_shader_core::{
     AtomicOp, BindingCount, BlockId, EmissionErrorKind, ImageConstOffset, ImageDim, ImageOffset,
-    ImageSampleLod, IrBlock, IrModule, IrOp, IrType, ResourceBinding, ResourceKind, ScalarType,
-    ShaderError, ShaderStage, ValueId, WaveSize,
+    ImageSampleLod, IrBlock, IrModule, IrOp, IrType, ResourceBinding, ResourceKind, ResourceRef,
+    ScalarType, ShaderError, ShaderStage, ValueId, WaveSize,
 };
 
 use crate::tests::{decode_spirv_module, emit_via_registry, target_wave32_max, val, void_op};
@@ -73,7 +73,7 @@ fn build_image_atomic_tail(u32_t: IrType) -> Vec<uvr_shader_core::IrInst> {
             u32_t,
             IrOp::ImageAtomic {
                 op: AtomicOp::Exchange,
-                texture_binding: 0,
+                texture: ResourceRef::Binding(0),
                 dim: ImageDim::D2,
                 coords: ValueId(4),
                 sample: None,
@@ -85,7 +85,7 @@ fn build_image_atomic_tail(u32_t: IrType) -> Vec<uvr_shader_core::IrInst> {
             12,
             u32_t,
             IrOp::ImageAtomicCompareExchange {
-                texture_binding: 0,
+                texture: ResourceRef::Binding(0),
                 dim: ImageDim::D2,
                 coords: ValueId(4),
                 sample: None,
@@ -114,7 +114,7 @@ fn build_atomic_loop_body() -> Vec<uvr_shader_core::IrInst> {
             5,
             u32_t,
             IrOp::BufferAtomicCompareExchange {
-                binding_index: 0,
+                buffer: ResourceRef::Binding(0),
                 byte_offset: ValueId(0),
                 comparator: ValueId(1),
                 value: ValueId(2),
@@ -126,7 +126,7 @@ fn build_atomic_loop_body() -> Vec<uvr_shader_core::IrInst> {
             u32_t,
             IrOp::BufferAtomic {
                 op: AtomicOp::IncWrap,
-                binding_index: 0,
+                buffer: ResourceRef::Binding(0),
                 byte_offset: ValueId(0),
                 value: ValueId(5),
                 predicate: Some(ValueId(3)),
@@ -137,7 +137,7 @@ fn build_atomic_loop_body() -> Vec<uvr_shader_core::IrInst> {
             u32_t,
             IrOp::BufferAtomic {
                 op: AtomicOp::CSub,
-                binding_index: 0,
+                buffer: ResourceRef::Binding(0),
                 byte_offset: ValueId(0),
                 value: ValueId(6),
                 predicate: None,
@@ -148,7 +148,7 @@ fn build_atomic_loop_body() -> Vec<uvr_shader_core::IrInst> {
             u32_t,
             IrOp::BufferAtomic {
                 op: AtomicOp::DecWrap,
-                binding_index: 0,
+                buffer: ResourceRef::Binding(0),
                 byte_offset: ValueId(0),
                 value: ValueId(7),
                 predicate: None,
@@ -159,7 +159,7 @@ fn build_atomic_loop_body() -> Vec<uvr_shader_core::IrInst> {
             u32_t,
             IrOp::BufferAtomic {
                 op: AtomicOp::FMax,
-                binding_index: 0,
+                buffer: ResourceRef::Binding(0),
                 byte_offset: ValueId(0),
                 value: ValueId(2),
                 predicate: None,
@@ -298,7 +298,7 @@ fn build_bias_sample_module(stage: ShaderStage) -> IrModule {
                     2,
                     vec4_t,
                     IrOp::ImageSample {
-                        texture_binding: 0,
+                        texture: ResourceRef::Binding(0),
                         sampler: uvr_shader_core::SamplerRef::Binding(0),
                         dim: ImageDim::D2,
                         coords: ValueId(1),
@@ -351,7 +351,7 @@ fn build_dref_grad_compute_module() -> IrModule {
                     2,
                     f32_t,
                     IrOp::ImageSample {
-                        texture_binding: 0,
+                        texture: ResourceRef::Binding(0),
                         sampler: uvr_shader_core::SamplerRef::Binding(0),
                         dim: ImageDim::D2,
                         coords: ValueId(1),
@@ -365,7 +365,7 @@ fn build_dref_grad_compute_module() -> IrModule {
                     3,
                     vec4_t,
                     IrOp::ImageSample {
-                        texture_binding: 0,
+                        texture: ResourceRef::Binding(0),
                         sampler: uvr_shader_core::SamplerRef::Binding(0),
                         dim: ImageDim::D2,
                         coords: ValueId(1),
@@ -382,7 +382,7 @@ fn build_dref_grad_compute_module() -> IrModule {
                     4,
                     vec4_t,
                     IrOp::ImageGather {
-                        texture_binding: 0,
+                        texture: ResourceRef::Binding(0),
                         sampler: uvr_shader_core::SamplerRef::Binding(0),
                         dim: ImageDim::D2,
                         coords: ValueId(1),

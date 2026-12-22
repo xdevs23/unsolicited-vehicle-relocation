@@ -8,8 +8,9 @@ use crate::decoder::Gfx10InstKind;
 use crate::descriptor_track::mimg_srsrc_dwords;
 use crate::lift::LiftContext;
 use crate::lift_atomic::lift_mimg_atomic;
+use crate::lift_bindings::ResourceChoices;
 use crate::lift_bvh::lift_mimg_bvh_intersect_ray;
-use crate::lift_dispatch::dispatch_bindings;
+use crate::lift_dispatch::dispatch_resource;
 use crate::lift_image_sample::{SamplerChoices, lift_mimg_get_lod, lift_mimg_sample_or_gather};
 use crate::opcodes::{MIMG_OP_IMAGE_BVH_INTERSECT_RAY, MIMG_OP_IMAGE_BVH64_INTERSECT_RAY};
 use crate::ssa::RegKey;
@@ -71,34 +72,6 @@ const fn image_dim_from_mimg(dim: u8) -> ImageDim {
         6 => ImageDim::D2Msaa,
         _ => ImageDim::D2MsaaArray,
     }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ResourceHeapImageAccess {
-    Sampled,
-    Storage,
-}
-
-const IMAGE_DIM_FALLBACK_COUNT: u32 = 7;
-
-const fn image_dim_fallback_offset(dim: ImageDim) -> u32 {
-    match dim {
-        ImageDim::D1 => 0,
-        ImageDim::D2 => 1,
-        ImageDim::D3 => 2,
-        ImageDim::D1Array => 3,
-        ImageDim::Cube | ImageDim::D2Array => 4,
-        ImageDim::D2Msaa => 5,
-        ImageDim::D2MsaaArray => 6,
-    }
-}
-
-const fn resource_heap_image_fallback_group(access: ResourceHeapImageAccess, dim: ImageDim) -> u32 {
-    let access_base = match access {
-        ResourceHeapImageAccess::Sampled => 1,
-        ResourceHeapImageAccess::Storage => 1 + IMAGE_DIM_FALLBACK_COUNT,
-    };
-    access_base + image_dim_fallback_offset(dim)
 }
 
 pub fn vaddr_reg_at(vaddrs: &[u8], idx: u8) -> u8 {
@@ -201,7 +174,7 @@ fn lift_mimg_load(
     ctx: &mut LiftContext<'_>,
     cur_block: &mut BlockId,
     args: &MimgArgs<'_>,
-    texture_bindings: &[u32],
+    texture: &ResourceChoices,
     dim: ImageDim,
 ) -> Result<(), ShaderError> {
     let vec4_f32 = IrType::Vector {
@@ -209,33 +182,27 @@ fn lift_mimg_load(
         scalar: ScalarType::F32,
     };
     let (coords, sample) = build_coord_and_sample(ctx, *cur_block, args.vaddrs, dim);
-    dispatch_bindings(
-        ctx,
-        cur_block,
-        args.srsrc,
-        texture_bindings,
-        |ctx, blk, texture_binding| {
-            let loaded = ctx.ssa.emit(
-                *blk,
-                vec4_f32,
-                IrOp::ImageLoad {
-                    texture_binding,
-                    dim,
-                    coords,
-                    sample,
-                },
-            );
-            unpack_dmask_to_vgprs(ctx, *blk, loaded, args.dmask, args.vdata, ScalarType::F32);
-            Ok(())
-        },
-    )
+    dispatch_resource(ctx, cur_block, args.srsrc, texture, |ctx, blk, texture| {
+        let loaded = ctx.ssa.emit(
+            *blk,
+            vec4_f32,
+            IrOp::ImageLoad {
+                texture,
+                dim,
+                coords,
+                sample,
+            },
+        );
+        unpack_dmask_to_vgprs(ctx, *blk, loaded, args.dmask, args.vdata, ScalarType::F32);
+        Ok(())
+    })
 }
 
 fn lift_mimg_store(
     ctx: &mut LiftContext<'_>,
     cur_block: &mut BlockId,
     args: &MimgArgs<'_>,
-    texture_bindings: &[u32],
+    texture: &ResourceChoices,
     dim: ImageDim,
 ) -> Result<(), ShaderError> {
     let vec4_f32 = IrType::Vector {
@@ -254,26 +221,20 @@ fn lift_mimg_store(
         .ssa
         .emit(*cur_block, vec4_f32, IrOp::Construct { elements: elems });
     let predicate = ctx.active_lane_predicate(*cur_block);
-    dispatch_bindings(
-        ctx,
-        cur_block,
-        args.srsrc,
-        texture_bindings,
-        |ctx, blk, texture_binding| {
-            ctx.ssa.emit_void(
-                *blk,
-                IrOp::ImageStore {
-                    texture_binding,
-                    dim,
-                    coords,
-                    sample,
-                    value,
-                    predicate,
-                },
-            );
-            Ok(())
-        },
-    )
+    dispatch_resource(ctx, cur_block, args.srsrc, texture, |ctx, blk, texture| {
+        ctx.ssa.emit_void(
+            *blk,
+            IrOp::ImageStore {
+                texture,
+                dim,
+                coords,
+                sample,
+                value,
+                predicate,
+            },
+        );
+        Ok(())
+    })
 }
 
 pub fn lift_mimg(
@@ -284,68 +245,36 @@ pub fn lift_mimg(
 ) -> Result<(), ShaderError> {
     let srsrc_dwords = mimg_srsrc_dwords(args.op, args.r128);
     let dim = image_dim_from_mimg(args.dim);
-    let resolve = |ctx: &LiftContext<'_>, access: ResourceHeapImageAccess| {
-        ctx.resolve_descriptor_slots_in_group(
-            pc,
-            args.srsrc,
-            srsrc_dwords,
-            resource_heap_image_fallback_group(access, dim),
-        )
-    };
+    let texture = ctx.resolve_resource(*cur_block, pc, args.srsrc, srsrc_dwords)?;
 
     match args.op {
         MIMG_OP_IMAGE_BVH_INTERSECT_RAY | MIMG_OP_IMAGE_BVH64_INTERSECT_RAY => {
-            let bvh_bindings = ctx.resolve_descriptor_slots(pc, args.srsrc, srsrc_dwords)?;
-            lift_mimg_bvh_intersect_ray(ctx, cur_block, args, &bvh_bindings)?;
+            lift_mimg_bvh_intersect_ray(ctx, cur_block, args, &texture)?;
         }
         0x00 | 0x01 | 0x80 => {
-            let texture_bindings = resolve(ctx, ResourceHeapImageAccess::Sampled)?;
-            lift_mimg_load(ctx, cur_block, args, &texture_bindings, dim)?;
+            lift_mimg_load(ctx, cur_block, args, &texture, dim)?;
         }
         0x0E => {
-            let texture_bindings = resolve(ctx, ResourceHeapImageAccess::Sampled)?;
             let lod = read_vaddr_scalar(ctx, *cur_block, args.vaddrs, 0, ScalarType::U32);
             let resinfo_ty = IrType::Vector {
                 lanes: 4,
                 scalar: ScalarType::U32,
             };
-            dispatch_bindings(
-                ctx,
-                cur_block,
-                args.srsrc,
-                &texture_bindings,
-                |ctx, blk, texture_binding| {
-                    let queried = ctx.ssa.emit(
-                        *blk,
-                        resinfo_ty,
-                        IrOp::ImageQuerySize {
-                            texture_binding,
-                            dim,
-                            lod,
-                        },
-                    );
-                    unpack_dmask_to_vgprs(
-                        ctx,
-                        *blk,
-                        queried,
-                        args.dmask,
-                        args.vdata,
-                        ScalarType::U32,
-                    );
-                    Ok(())
-                },
-            )?;
+            dispatch_resource(ctx, cur_block, args.srsrc, &texture, |ctx, blk, texture| {
+                let queried =
+                    ctx.ssa
+                        .emit(*blk, resinfo_ty, IrOp::ImageQuerySize { texture, dim, lod });
+                unpack_dmask_to_vgprs(ctx, *blk, queried, args.dmask, args.vdata, ScalarType::U32);
+                Ok(())
+            })?;
         }
         0x08 | 0x09 => {
-            let texture_bindings = resolve(ctx, ResourceHeapImageAccess::Storage)?;
-            lift_mimg_store(ctx, cur_block, args, &texture_bindings, dim)?;
+            lift_mimg_store(ctx, cur_block, args, &texture, dim)?;
         }
         0x0F..=0x1C => {
-            let texture_bindings = resolve(ctx, ResourceHeapImageAccess::Storage)?;
-            lift_mimg_atomic(ctx, cur_block, args, &texture_bindings, dim, pc)?;
+            lift_mimg_atomic(ctx, cur_block, args, &texture, dim, pc)?;
         }
         0x20..=0x60 => {
-            let texture_bindings = resolve(ctx, ResourceHeapImageAccess::Sampled)?;
             let cfg_block = ctx.cur_cfg_block;
             let sampler = if let Some(slot) = ctx.inline_samplers.resolve_for_op(cfg_block, pc) {
                 SamplerChoices::Fixed(SamplerRef::Binding(slot))
@@ -359,17 +288,9 @@ pub fn lift_mimg(
                 SamplerChoices::Table(ctx.resolve_sampler_slots(pc, args.ssamp)?)
             };
             if args.op == 0x60 {
-                lift_mimg_get_lod(ctx, cur_block, args, &texture_bindings, &sampler, dim, pc)?;
+                lift_mimg_get_lod(ctx, cur_block, args, &texture, &sampler, dim, pc)?;
             } else {
-                lift_mimg_sample_or_gather(
-                    ctx,
-                    cur_block,
-                    args,
-                    &texture_bindings,
-                    &sampler,
-                    dim,
-                    pc,
-                )?;
+                lift_mimg_sample_or_gather(ctx, cur_block, args, &texture, &sampler, dim, pc)?;
             }
         }
         _ => {

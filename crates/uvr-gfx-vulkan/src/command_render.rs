@@ -4,8 +4,8 @@ use std::borrow::Cow;
 
 use ash::vk;
 use uvr_gfx_core::{
-    BindDescriptorsOp, ImageHandle, PushConstantsOp, RecordedGpuOp, RenderingAttachment,
-    RenderingPassOp, RenderingPassSubresourceOp, VertexBufferBind,
+    BindDescriptorsOp, ImageHandle, PipelineHandle, PushConstantsOp, RecordedGpuOp,
+    RenderingAttachment, RenderingPassOp, RenderingPassSubresourceOp, VertexBufferBind,
 };
 
 use crate::command_descriptors::{
@@ -13,6 +13,9 @@ use crate::command_descriptors::{
     resolve_descriptor_bindings_for_images,
 };
 use crate::command_record::RecordState;
+use crate::command_resource_heap::{
+    collect_pass_resource_heaps, flush_resource_heap_image_layouts,
+};
 use crate::error::VulkanError;
 use crate::image_views::mip_extent_2d;
 use crate::pipeline_layout::push_constant_stage_flags;
@@ -70,6 +73,74 @@ fn resolve_pass_descriptor_transitions(
     })
 }
 
+pub(crate) fn pass_writes_depth_stencil(
+    initial_pipeline: Option<PipelineHandle>,
+    upcoming: &[RecordedGpuOp],
+    mut pipeline_writes_ds: impl FnMut(PipelineHandle) -> Option<bool>,
+) -> bool {
+    let mut current_pipe = initial_pipeline;
+    let mut any_draw = false;
+    for op in upcoming {
+        match op {
+            RecordedGpuOp::EndRendering
+            | RecordedGpuOp::BeginRendering(_)
+            | RecordedGpuOp::BeginRenderingSubresource(_)
+            | RecordedGpuOp::CopyBuffer(_)
+            | RecordedGpuOp::FillBuffer(_)
+            | RecordedGpuOp::CopyBufferToImage(_)
+            | RecordedGpuOp::CopyImageToBuffer(_)
+            | RecordedGpuOp::CopyImage(_)
+            | RecordedGpuOp::ResolveImage(_)
+            | RecordedGpuOp::ClearColorImage(_)
+            | RecordedGpuOp::ClearColorSubresource(_)
+            | RecordedGpuOp::ClearDepthStencilImage(_)
+            | RecordedGpuOp::ClearDepthStencilSubresource(_)
+            | RecordedGpuOp::BindComputePipeline(_)
+            | RecordedGpuOp::Dispatch(_)
+            | RecordedGpuOp::DispatchIndirect(_)
+            | RecordedGpuOp::MemoryBarrier(_) => break,
+            RecordedGpuOp::BindDescriptors(bind) if bind.is_compute => break,
+            RecordedGpuOp::BindGraphicsPipeline(pipe) => {
+                current_pipe = Some(*pipe);
+            }
+            RecordedGpuOp::Draw(_)
+            | RecordedGpuOp::DrawIndexed(_)
+            | RecordedGpuOp::DrawIndirect(_)
+            | RecordedGpuOp::DrawIndexedIndirect(_)
+            | RecordedGpuOp::DrawMeshTasks(_)
+            | RecordedGpuOp::DrawMeshTasksIndirect(_) => {
+                any_draw = true;
+                if current_pipe
+                    .and_then(&mut pipeline_writes_ds)
+                    .unwrap_or(true)
+                {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    !any_draw
+}
+
+#[must_use]
+pub(crate) const fn choose_depth_attachment_layout(
+    in_fixed_descriptors: bool,
+    has_pass_resource_heap: bool,
+    resource_heap_sampled_refs: u32,
+    resource_heap_storage_refs: u32,
+    pass_writes_depth_stencil: bool,
+) -> vk::ImageLayout {
+    if in_fixed_descriptors || (has_pass_resource_heap && resource_heap_storage_refs > 0) {
+        vk::ImageLayout::GENERAL
+    } else if has_pass_resource_heap && resource_heap_sampled_refs > 0 && !pass_writes_depth_stencil
+    {
+        vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL
+    } else {
+        vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL
+    }
+}
+
 pub fn record_begin_rendering(
     rec: &mut RecordState<'_>,
     pass: &RenderingPassOp,
@@ -79,13 +150,17 @@ pub fn record_begin_rendering(
     record_begin_rendering_subresource(rec, &sub_pass, upcoming)
 }
 
+struct PassAttachmentAccum {
+    attachments: Vec<ImageHandle>,
+    fallback_extent: Option<vk::Extent2D>,
+    layer_count: Option<u32>,
+}
+
 fn prepare_color_attachments<'a>(
     rec: &mut RecordState<'_>,
     color_attachments: &[RenderingAttachment],
     pass_descriptors: &[(ImageHandle, vk::ImageLayout)],
-    attachments: &mut Vec<ImageHandle>,
-    fallback_extent: &mut Option<vk::Extent2D>,
-    pass_layer_count: &mut Option<u32>,
+    accum: &mut PassAttachmentAccum,
 ) -> Result<Vec<vk::RenderingAttachmentInfo<'a>>, VulkanError> {
     let mut color_infos = Vec::with_capacity(color_attachments.len());
     for att in color_attachments {
@@ -99,13 +174,17 @@ fn prepare_color_attachments<'a>(
             )?;
             (view, layer_count, img.extent, img.tickets)
         };
-        if fallback_extent.is_none() {
-            *fallback_extent = Some(mip_extent_2d(img_extent, att.subresource.base_mip));
+        if accum.fallback_extent.is_none() {
+            accum.fallback_extent = Some(mip_extent_2d(img_extent, att.subresource.base_mip));
         }
-        *pass_layer_count = Some(pass_layer_count.map_or(layer_count, |cur| cur.min(layer_count)));
+        accum.layer_count = Some(
+            accum
+                .layer_count
+                .map_or(layer_count, |cur| cur.min(layer_count)),
+        );
         rec.note_tickets(tickets)?;
         rec.touched_images.push(att.image);
-        attachments.push(att.image);
+        accum.attachments.push(att.image);
         let att_layout = if pass_descriptors.iter().any(|&(img, _)| img == att.image) {
             vk::ImageLayout::GENERAL
         } else {
@@ -123,6 +202,76 @@ fn prepare_color_attachments<'a>(
     Ok(color_infos)
 }
 
+type DepthStencilInfos<'a> = (
+    Option<vk::RenderingAttachmentInfo<'a>>,
+    Option<vk::RenderingAttachmentInfo<'a>>,
+);
+
+fn prepare_depth_stencil_attachment<'a>(
+    rec: &mut RecordState<'_>,
+    ds: RenderingAttachment,
+    pass_descriptors: &[(ImageHandle, vk::ImageLayout)],
+    has_pass_resource_heap: bool,
+    upcoming: &[RecordedGpuOp],
+    accum: &mut PassAttachmentAccum,
+) -> Result<DepthStencilInfos<'a>, VulkanError> {
+    let (view, layer_count, img_extent, aspect, tickets, sampled_refs, storage_refs) = {
+        let img = rec.images.get_mut(ds.image)?;
+        let (view, layer_count) = img.get_or_create_depth_attachment_view(
+            rec.device,
+            ds.image,
+            ds.format,
+            ds.subresource,
+        )?;
+        (
+            view,
+            layer_count,
+            img.extent,
+            img.aspect,
+            img.tickets,
+            img.resource_heap_sampled_refs,
+            img.resource_heap_storage_refs,
+        )
+    };
+    if accum.fallback_extent.is_none() {
+        accum.fallback_extent = Some(mip_extent_2d(img_extent, ds.subresource.base_mip));
+    }
+    accum.layer_count = Some(
+        accum
+            .layer_count
+            .map_or(layer_count, |cur| cur.min(layer_count)),
+    );
+    rec.note_tickets(tickets)?;
+    rec.touched_images.push(ds.image);
+    accum.attachments.push(ds.image);
+    let writes_ds = pass_writes_depth_stencil(rec.bound_graphics_pipeline, upcoming, |handle| {
+        rec.pipelines
+            .lookup_pipeline_bundle(handle)
+            .ok()
+            .map(|bundle| bundle.writes_depth_stencil)
+    });
+    let ds_layout = choose_depth_attachment_layout(
+        pass_descriptors.iter().any(|&(img, _)| img == ds.image),
+        has_pass_resource_heap,
+        sampled_refs,
+        storage_refs,
+        writes_ds,
+    );
+    rec.transition_image(ds.image, ds_layout)?;
+    let attachment = vk::RenderingAttachmentInfo::default()
+        .image_view(view)
+        .image_layout(ds_layout)
+        .load_op(vk::AttachmentLoadOp::LOAD)
+        .store_op(vk::AttachmentStoreOp::STORE);
+    let depth_info = aspect
+        .contains(vk::ImageAspectFlags::DEPTH)
+        .then_some(attachment);
+    let stencil_info = aspect
+        .contains(vk::ImageAspectFlags::STENCIL)
+        .then_some(attachment);
+    Ok((depth_info, stencil_info))
+}
+
 pub fn record_begin_rendering_subresource(
     rec: &mut RecordState<'_>,
     pass: &RenderingPassSubresourceOp,
@@ -131,66 +280,40 @@ pub fn record_begin_rendering_subresource(
     rec.close_render_pass();
 
     let pass_descriptors = resolve_pass_descriptor_transitions(rec, &[], upcoming);
-    let mut attachments = Vec::with_capacity(
-        pass.color_attachments.len() + usize::from(pass.depth_stencil.is_some()),
-    );
-    let mut fallback_extent: Option<vk::Extent2D> = None;
-    let mut pass_layer_count: Option<u32> = None;
-    let color_infos = prepare_color_attachments(
-        rec,
-        &pass.color_attachments,
-        &pass_descriptors,
-        &mut attachments,
-        &mut fallback_extent,
-        &mut pass_layer_count,
-    )?;
+    let pass_resource_heaps = collect_pass_resource_heaps(upcoming);
+    let mut accum = PassAttachmentAccum {
+        attachments: Vec::with_capacity(
+            pass.color_attachments.len() + usize::from(pass.depth_stencil.is_some()),
+        ),
+        fallback_extent: None,
+        layer_count: None,
+    };
+    let color_infos =
+        prepare_color_attachments(rec, &pass.color_attachments, &pass_descriptors, &mut accum)?;
 
-    let mut depth_info: Option<vk::RenderingAttachmentInfo<'_>> = None;
-    let mut stencil_info: Option<vk::RenderingAttachmentInfo<'_>> = None;
-    if let Some(ds) = pass.depth_stencil {
-        let (view, layer_count, img_extent, aspect, tickets) = {
-            let img = rec.images.get_mut(ds.image)?;
-            let (view, layer_count) = img.get_or_create_depth_attachment_view(
-                rec.device,
-                ds.image,
-                ds.format,
-                ds.subresource,
-            )?;
-            (view, layer_count, img.extent, img.aspect, img.tickets)
-        };
-        if fallback_extent.is_none() {
-            fallback_extent = Some(mip_extent_2d(img_extent, ds.subresource.base_mip));
-        }
-        pass_layer_count = Some(pass_layer_count.map_or(layer_count, |cur| cur.min(layer_count)));
-        rec.note_tickets(tickets)?;
-        rec.touched_images.push(ds.image);
-        attachments.push(ds.image);
-        let ds_layout = if pass_descriptors.iter().any(|&(img, _)| img == ds.image) {
-            vk::ImageLayout::GENERAL
-        } else {
-            vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL
-        };
-        rec.transition_image(ds.image, ds_layout)?;
-        let attachment = vk::RenderingAttachmentInfo::default()
-            .image_view(view)
-            .image_layout(ds_layout)
-            .load_op(vk::AttachmentLoadOp::LOAD)
-            .store_op(vk::AttachmentStoreOp::STORE);
-        if aspect.contains(vk::ImageAspectFlags::DEPTH) {
-            depth_info = Some(attachment);
-        }
-        if aspect.contains(vk::ImageAspectFlags::STENCIL) {
-            stencil_info = Some(attachment);
-        }
-    }
+    let (depth_info, stencil_info) = if let Some(ds) = pass.depth_stencil {
+        prepare_depth_stencil_attachment(
+            rec,
+            ds,
+            &pass_descriptors,
+            !pass_resource_heaps.is_empty(),
+            upcoming,
+            &mut accum,
+        )?
+    } else {
+        (None, None)
+    };
 
     for (image, layout) in pass_descriptors {
-        if !attachments.contains(&image) {
+        if !accum.attachments.contains(&image) {
             rec.transition_image(image, layout)?;
         }
     }
+    for heap_handle in pass_resource_heaps {
+        flush_resource_heap_image_layouts(rec, heap_handle, &accum.attachments)?;
+    }
 
-    let default_extent = fallback_extent.unwrap_or(vk::Extent2D {
+    let default_extent = accum.fallback_extent.unwrap_or(vk::Extent2D {
         width: 1,
         height: 1,
     });
@@ -212,7 +335,7 @@ pub fn record_begin_rendering_subresource(
     };
     let mut rendering = vk::RenderingInfo::default()
         .render_area(render_area)
-        .layer_count(pass_layer_count.unwrap_or(1).max(1))
+        .layer_count(accum.layer_count.unwrap_or(1).max(1))
         .color_attachments(&color_infos);
     if let Some(ref depth) = depth_info {
         rendering = rendering.depth_attachment(depth);
@@ -300,176 +423,6 @@ pub fn record_push_constants(
 }
 
 #[cfg(test)]
-mod tests {
-    use std::num::NonZeroU64;
-
-    use ash::vk;
-    use uvr_gfx_core::{
-        BarrierStage, BindDescriptorsOp, DescriptorBindingKind, DescriptorBindingShape,
-        DescriptorBindingSpec, DescriptorBindingWrite, DescriptorResourceRef, DrawOp,
-        ImageComponentType, ImageHandle, ImageViewKind, MemoryBarrierOp, PipelineHandle,
-        PipelineStageMask, RecordedGpuOp,
-    };
-
-    use crate::command_descriptors::resolve_descriptor_bindings;
-    use crate::command_render::collect_pass_descriptor_transitions;
-
-    fn img(id: u64) -> ImageHandle {
-        let Some(nz) = NonZeroU64::new(id) else {
-            panic!("test image id must be non-zero");
-        };
-        ImageHandle::new(nz)
-    }
-
-    fn pipe(id: u64) -> PipelineHandle {
-        let Some(nz) = NonZeroU64::new(id) else {
-            panic!("test pipeline id must be non-zero");
-        };
-        PipelineHandle::new(nz)
-    }
-
-    fn tex_spec(set: u32, binding: u32, kind: DescriptorBindingKind) -> DescriptorBindingSpec {
-        DescriptorBindingSpec {
-            set,
-            binding,
-            kind,
-            count: 1,
-            stages: PipelineStageMask::FRAGMENT,
-            shape: DescriptorBindingShape::Fixed,
-            image_component_type: Some(ImageComponentType::Float),
-            image_view_kind: Some(ImageViewKind::Dim2D),
-        }
-    }
-
-    fn img_write(set: u32, binding: u32, image: ImageHandle) -> DescriptorBindingWrite {
-        DescriptorBindingWrite {
-            set,
-            binding,
-            resource: DescriptorResourceRef::Image { image, view: None },
-        }
-    }
-
-    #[test]
-    fn collects_pretransitions_across_batched_draws_skipping_attachments_and_honoring_general() {
-        let att_color = img(1);
-        let att_depth = img(2);
-        let tex_a = img(10);
-        let tex_b = img(11);
-        let tex_c = img(12);
-        let tex_after = img(13);
-        let p_storage = pipe(1);
-        let p_sampled = pipe(2);
-
-        let storage_bindings = [
-            tex_spec(3, 0, DescriptorBindingKind::StorageTexture),
-            tex_spec(1, 0, DescriptorBindingKind::SampledTexture),
-        ];
-        let sampled_bindings = [
-            tex_spec(1, 0, DescriptorBindingKind::SampledTexture),
-            tex_spec(1, 1, DescriptorBindingKind::SampledTexture),
-            tex_spec(1, 2, DescriptorBindingKind::SampledTexture),
-        ];
-
-        let upcoming = [
-            RecordedGpuOp::BindDescriptors(BindDescriptorsOp {
-                pipeline: p_storage,
-                is_compute: false,
-                writes: vec![img_write(3, 0, tex_b), img_write(1, 0, tex_a)],
-                sampler_heap: None,
-            }),
-            RecordedGpuOp::Draw(DrawOp {
-                vertex_count: 3,
-                instance_count: 1,
-                first_vertex: 0,
-                first_instance: 0,
-            }),
-            RecordedGpuOp::BindDescriptors(BindDescriptorsOp {
-                pipeline: p_sampled,
-                is_compute: false,
-                writes: vec![
-                    img_write(1, 0, tex_b),
-                    img_write(1, 1, tex_c),
-                    img_write(1, 2, att_color),
-                ],
-                sampler_heap: None,
-            }),
-            RecordedGpuOp::Draw(DrawOp {
-                vertex_count: 3,
-                instance_count: 1,
-                first_vertex: 0,
-                first_instance: 0,
-            }),
-            RecordedGpuOp::EndRendering,
-            RecordedGpuOp::BindDescriptors(BindDescriptorsOp {
-                pipeline: p_sampled,
-                is_compute: false,
-                writes: vec![img_write(1, 0, tex_after)],
-                sampler_heap: None,
-            }),
-        ];
-
-        let transitions =
-            collect_pass_descriptor_transitions(&[att_color, att_depth], &upcoming, |bind| {
-                let bindings = if bind.pipeline == p_storage {
-                    storage_bindings.as_slice()
-                } else if bind.pipeline == p_sampled {
-                    sampled_bindings.as_slice()
-                } else {
-                    return None;
-                };
-                Some(resolve_descriptor_bindings(
-                    bindings,
-                    &bind.writes,
-                    |_, _, _, _, _| true,
-                ))
-            });
-
-        assert_eq!(
-            transitions,
-            vec![
-                (tex_a, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL),
-                (tex_b, vk::ImageLayout::GENERAL),
-                (tex_c, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL),
-            ]
-        );
-    }
-
-    #[test]
-    fn stops_pretransitions_at_memory_barrier() {
-        let att_color = img(1);
-        let tex_a = img(10);
-        let tex_after = img(13);
-        let p_sampled = pipe(2);
-        let sampled_bindings = [tex_spec(1, 0, DescriptorBindingKind::SampledTexture)];
-        let barrier_stopped = [
-            RecordedGpuOp::BindDescriptors(BindDescriptorsOp {
-                pipeline: p_sampled,
-                is_compute: false,
-                writes: vec![img_write(1, 0, tex_a)],
-                sampler_heap: None,
-            }),
-            RecordedGpuOp::MemoryBarrier(MemoryBarrierOp {
-                src_stage: BarrierStage::Graphics,
-                dst_stage: BarrierStage::Graphics,
-            }),
-            RecordedGpuOp::BindDescriptors(BindDescriptorsOp {
-                pipeline: p_sampled,
-                is_compute: false,
-                writes: vec![img_write(1, 0, tex_after)],
-                sampler_heap: None,
-            }),
-        ];
-        let stopped_transitions =
-            collect_pass_descriptor_transitions(&[att_color], &barrier_stopped, |bind| {
-                (bind.pipeline == p_sampled).then(|| {
-                    resolve_descriptor_bindings(&sampled_bindings, &bind.writes, |_, _, _, _, _| {
-                        true
-                    })
-                })
-            });
-        assert_eq!(
-            stopped_transitions,
-            vec![(tex_a, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)]
-        );
-    }
-}
+#[forbid(unsafe_code)]
+#[path = "command_render_tests.rs"]
+mod tests;

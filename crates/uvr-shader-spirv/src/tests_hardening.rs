@@ -5,7 +5,7 @@ use spirv::{Capability, Decoration, Op};
 use uvr_shader_core::{
     BinaryOp, BindingCount, BlockId, ComparePredicate, EmissionErrorKind, IrBlock, IrErrorKind,
     IrModule, IrOp, IrType, LoweringFeatureFlags, MemoryScope, ResourceBinding, ResourceKind,
-    ScalarType, ShaderError, ShaderStage, SubgroupOp, UnaryOp, ValueId, WaveSize,
+    ResourceRef, ScalarType, ShaderError, ShaderStage, SubgroupOp, UnaryOp, ValueId, WaveSize,
 };
 
 use crate::tests::{
@@ -144,7 +144,7 @@ fn build_split_loop_header_module() -> IrModule {
                         },
                     ),
                     void_op(IrOp::BufferStore {
-                        binding_index: 0,
+                        buffer: ResourceRef::Binding(0),
                         byte_offset: ValueId(0),
                         value: ValueId(10),
                         predicate: None,
@@ -163,7 +163,7 @@ fn build_split_loop_header_module() -> IrModule {
                         },
                     ),
                     void_op(IrOp::BufferStore {
-                        binding_index: 0,
+                        buffer: ResourceRef::Binding(0),
                         byte_offset: ValueId(0),
                         value: ValueId(5),
                         predicate: Some(ValueId(3)),
@@ -253,7 +253,7 @@ fn widened_f16_rcp_uses_one_f32_and_f32_to_f16_quantizes() {
                     1,
                     f32_t,
                     IrOp::BufferLoad {
-                        binding_index: 0,
+                        buffer: ResourceRef::Binding(0),
                         byte_offset: ValueId(0),
                     },
                 ),
@@ -268,7 +268,7 @@ fn widened_f16_rcp_uses_one_f32_and_f32_to_f16_quantizes() {
                 ),
                 val(4, f32_t, IrOp::Convert { value: ValueId(3) }),
                 void_op(IrOp::BufferStore {
-                    binding_index: 0,
+                    buffer: ResourceRef::Binding(0),
                     byte_offset: ValueId(0),
                     value: ValueId(4),
                     predicate: None,
@@ -335,7 +335,7 @@ fn widened_u16_to_i16_bitcast_sign_extends_and_i16_to_u16_masks() {
                 val(3, u16_t, IrOp::Bitcast { value: ValueId(2) }),
                 val(4, u32_t, IrOp::Convert { value: ValueId(3) }),
                 void_op(IrOp::BufferStore {
-                    binding_index: 0,
+                    buffer: ResourceRef::Binding(0),
                     byte_offset: ValueId(0),
                     value: ValueId(4),
                     predicate: None,
@@ -445,12 +445,12 @@ fn marks_readonly_ssbo_nonwritable_and_rejects_undefined_output_value() {
                     1,
                     u32_t,
                     IrOp::BufferLoad {
-                        binding_index: 0,
+                        buffer: ResourceRef::Binding(0),
                         byte_offset: ValueId(0),
                     },
                 ),
                 void_op(IrOp::BufferStore {
-                    binding_index: 1,
+                    buffer: ResourceRef::Binding(1),
                     byte_offset: ValueId(0),
                     value: ValueId(1),
                     predicate: None,

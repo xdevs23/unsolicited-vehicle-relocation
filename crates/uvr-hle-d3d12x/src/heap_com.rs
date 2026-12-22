@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MIT
 
+use std::collections::{HashMap, HashSet};
+
 use uvr_bridge_abi::ComInterfaceId;
 use uvr_gfx_core::D3D12_MAX_SHADER_VISIBLE_SAMPLER_HEAP_SIZE;
 use uvr_guest_mem::read_unaligned;
@@ -119,6 +121,45 @@ pub fn invoke_heap(
     com_not_impl()
 }
 
+fn new_descriptor_heap_state(
+    device_handle: u64,
+    desc: D3D12DescriptorHeapDesc,
+    cpu_start: u64,
+    cpu_end: u64,
+    gpu_start: u64,
+    host_alloc: Option<(u64, u64)>,
+) -> DescriptorHeapState {
+    DescriptorHeapState {
+        meta: ObjectMeta::default(),
+        device_handle,
+        desc,
+        cpu_start,
+        cpu_end,
+        gpu_start,
+        host_alloc,
+        gpu_device: None,
+        gpu_sampler_heap_set: None,
+        synced_samplers: Vec::new(),
+        gpu_resource_heap_set: None,
+        synced_resources: HashMap::new(),
+        buffer_to_synced_slots: HashMap::new(),
+        image_to_synced_slots: HashMap::new(),
+        raw_heap_shadow: Vec::new(),
+        decoded_guest_slots: HashMap::new(),
+        explicit_null_slots: HashSet::new(),
+        uav_image_slots: HashMap::new(),
+        buffer_slots: HashMap::new(),
+        uncovered_raw_uma_slots: HashSet::new(),
+        pending_uma_image_resources: HashSet::new(),
+        dirty_resource_slots: HashSet::new(),
+        pending_unmaterialized_slots: HashSet::new(),
+        unresolved_guest_slots: HashSet::new(),
+        synced_views_generation: None,
+        raw_heap_shadow_initialized: false,
+        last_unresolved_retry_va_gen: 0,
+    }
+}
+
 pub fn create_descriptor_heap(
     tables: &mut ObjectTables,
     device_handle: u64,
@@ -198,18 +239,14 @@ pub fn create_descriptor_heap(
         Ok(h) => h,
         Err(err) => return ComInvokeOutcome::Completed(com_err(&err)),
     };
-    let state = DescriptorHeapState {
-        meta: ObjectMeta::default(),
+    let state = new_descriptor_heap_state(
         device_handle,
         desc,
         cpu_start,
         cpu_end,
         gpu_start,
         host_alloc,
-        gpu_device: None,
-        gpu_sampler_heap_set: None,
-        synced_samplers: Vec::new(),
-    };
+    );
     if let Err(err) = insert_unique(&mut tables.descriptor_heaps, handle, state) {
         return ComInvokeOutcome::Completed(com_err(&err));
     }

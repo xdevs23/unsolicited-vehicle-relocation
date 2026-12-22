@@ -61,7 +61,7 @@ pub use error::{ContainerErrorKind, DecodeErrorKind, EmissionErrorKind, IrErrorK
 pub use ir::{
     AtomicOp, BinaryOp, BlockId, BuiltInKind, ComparePredicate, ImageConstOffset, ImageDim,
     ImageOffset, ImageSampleLod, IndexUniformity, IrBlock, IrInst, IrModule, IrOp, IrType,
-    MemoryScope, SamplerRef, ScalarType, SubgroupOp, UnaryOp, ValueId,
+    MemoryScope, ResourceRef, SamplerRef, ScalarType, SubgroupOp, UnaryOp, ValueId,
 };
 pub use ir_opt::{
     OptimizationConfig, OptimizationPass, OptimizationProfile, OptimizationReport, optimize_module,
@@ -93,10 +93,12 @@ pub use user_data::{
     GLOBAL_VA_TABLE_ENTRY_GUEST_END_DWORD, GLOBAL_VA_TABLE_ENTRY_GUEST_START_DWORD,
     GLOBAL_VA_TABLE_ENTRY_HOST_DELTA_DWORD, GLOBAL_VA_TABLE_HEADER_BYTES,
     GLOBAL_VA_TABLE_HEADER_DWORDS, GLOBAL_VA_TABLE_HEADER_ENTRY_COUNT_DWORD, GlobalVaTableEntry,
-    GlobalVaTableHeader, RESOURCE_HEAP_FALLBACK_LANES, RootArgumentKind, RootArgumentLayout,
-    SAMPLER_HEAP_BINDING, SAMPLER_HEAP_DESCRIPTOR_SET, UserSgprContent, UserSgprLayout,
-    UserSgprSlot, decode_resource_binding, lookup_packed_buffer_stride, pack_buffer_stride_table,
-    resource_heap_fallback_binding, resource_heap_fallback_binding_in_group,
+    GlobalVaTableHeader, RESOURCE_HEAP_BINDING, RESOURCE_HEAP_META_STRIDE_BYTES,
+    RESOURCE_HEAP_SAMPLED_IMAGE_SET, RESOURCE_HEAP_STORAGE_BUFFER_SET,
+    RESOURCE_HEAP_STORAGE_IMAGE_SET, RESOURCE_HEAP_STRIDE_BINDING, RootArgumentKind,
+    RootArgumentLayout, SAMPLER_HEAP_BINDING, SAMPLER_HEAP_DESCRIPTOR_SET, UserSgprContent,
+    UserSgprLayout, UserSgprSlot, decode_resource_binding, lookup_packed_buffer_stride,
+    pack_buffer_stride_table,
 };
 use uvr_gfx_core::{ImageComponentType, ImageViewKind, PipelineResolverFactory};
 use uvr_registry_core::{Capability, LayerStore, RegistryError};

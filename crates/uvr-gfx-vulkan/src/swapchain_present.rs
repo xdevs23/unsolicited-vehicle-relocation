@@ -338,6 +338,9 @@ pub(crate) fn execute_present_blit_on_memory(
     if let Ok(rec) = subsystem.images.get_mut(command.image) {
         rec.current_layout = vk::ImageLayout::GENERAL;
         rec.tickets.record(ticket);
+        if rec.is_in_resource_heap() && rec.current_layout != rec.heap_target_layout() {
+            subsystem.resource_heaps.mark_image_dirty(command.image);
+        }
     }
     Ok(ticket)
 }

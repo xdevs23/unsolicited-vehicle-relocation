@@ -2,9 +2,13 @@
 
 use std::collections::HashMap;
 
-use uvr_shader_core::{BlockId, ComparePredicate, IrOp, IrType, ScalarType, ShaderError, ValueId};
+use uvr_shader_core::{
+    BlockId, ComparePredicate, IndexUniformity, IrOp, IrType, ResourceRef, ScalarType, ShaderError,
+    ValueId,
+};
 
 use crate::lift::LiftContext;
+use crate::lift_bindings::ResourceChoices;
 use crate::ssa::RegKey;
 
 #[derive(Default)]
@@ -169,4 +173,30 @@ pub(crate) fn dispatch_bindings(
     let selector = ctx.ssa.read_reg(RegKey::Sgpr(selector_sgpr), *cur_block);
     *cur_block = dispatch_chain(ctx, *cur_block, selector, bindings, &mut emit_arm)?;
     Ok(())
+}
+
+pub(crate) fn dispatch_resource(
+    ctx: &mut LiftContext<'_>,
+    cur_block: &mut BlockId,
+    selector_sgpr: u8,
+    choices: &ResourceChoices,
+    mut emit_arm: impl FnMut(&mut LiftContext<'_>, &mut BlockId, ResourceRef) -> Result<(), ShaderError>,
+) -> Result<(), ShaderError> {
+    match choices {
+        ResourceChoices::Heap(index) => emit_arm(
+            ctx,
+            cur_block,
+            ResourceRef::Heap {
+                index: *index,
+                uniformity: IndexUniformity::NonUniform,
+            },
+        ),
+        ResourceChoices::Bindings(bindings) => dispatch_bindings(
+            ctx,
+            cur_block,
+            selector_sgpr,
+            bindings,
+            |ctx, blk, binding| emit_arm(ctx, blk, ResourceRef::Binding(binding)),
+        ),
+    }
 }

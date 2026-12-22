@@ -398,3 +398,56 @@ fn execute_prepared_submission_batches_multiple_buffer_flushes() {
         module.release_com(obj.iface_id, obj.handle);
     }
 }
+
+#[test]
+fn batched_materialization_creates_and_deduplicates_images_in_one_batch() {
+    clear_com_vtables();
+    let module = D3D12XModule::new();
+    let mock = MockGpuHandle::new();
+    module.attach_graphics_backend(Arc::new(MockGraphicsBackend {
+        state: mock.clone(),
+    }));
+    let dev = create_device_with_iid(&module, IID_ID3D12DEVICE);
+    let (queue, alloc, cmd) = create_queue_alloc_cmd(&module, dev);
+
+    let desc = tex2d_desc();
+    let shared_va = 0x3000_0000u64;
+    let alias_a = create_placed_res_x(&module, dev, shared_va, &desc);
+    let alias_b = create_placed_res_x(&module, dev, shared_va, &desc);
+    let distinct_c = create_placed_res_x(&module, dev, 0x3001_0000u64, &desc);
+    let distinct_d = create_placed_res_x(&module, dev, 0x3002_0000u64, &desc);
+
+    let pa = make_proxy(ComInterfaceId::D3D12Resource, alias_a.handle);
+    let pb = make_proxy(ComInterfaceId::D3D12Resource, alias_b.handle);
+    let pc = make_proxy(ComInterfaceId::D3D12Resource, distinct_c.handle);
+    let pd = make_proxy(ComInterfaceId::D3D12Resource, distinct_d.handle);
+
+    ok_slot(
+        &module,
+        cmd,
+        17,
+        &[ptr_u64(&raw const pc), ptr_u64(&raw const pa)],
+    );
+    ok_slot(
+        &module,
+        cmd,
+        17,
+        &[ptr_u64(&raw const pd), ptr_u64(&raw const pb)],
+    );
+
+    execute_cmd(&module, queue, cmd, false);
+
+    let snap = mock.snapshot();
+    assert_eq!(snap.created_images, 3);
+    assert_eq!(snap.destroyed_images, 0);
+    assert_eq!(snap.create_images_batch_sizes, vec![3]);
+
+    module.release_com(alias_a.iface_id, alias_a.handle);
+    assert_eq!(mock.snapshot().destroyed_images, 0);
+    module.release_com(alias_b.iface_id, alias_b.handle);
+    assert_eq!(mock.snapshot().destroyed_images, 1);
+
+    for obj in [distinct_d, distinct_c, cmd, alloc, queue, dev] {
+        module.release_com(obj.iface_id, obj.handle);
+    }
+}

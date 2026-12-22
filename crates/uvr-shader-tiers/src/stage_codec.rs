@@ -199,6 +199,10 @@ fn write_resource_binding(w: &mut BinWriter, binding: &ResourceBinding) {
         ResourceKind::SamplerHeap => w.write_u8(7),
         ResourceKind::GlobalVaTable => w.write_u8(8),
         ResourceKind::BufferStrideTable => w.write_u8(9),
+        ResourceKind::ResourceHeapBuffers => w.write_u8(10),
+        ResourceKind::ResourceHeapSampledImages => w.write_u8(11),
+        ResourceKind::ResourceHeapStorageImages => w.write_u8(12),
+        ResourceKind::ResourceHeapStrideTable => w.write_u8(13),
     }
     match binding.count {
         BindingCount::Fixed(n) => {
@@ -225,6 +229,10 @@ fn read_resource_binding(r: &mut BinReader<'_>) -> Result<ResourceBinding, Cache
         7 => ResourceKind::SamplerHeap,
         8 => ResourceKind::GlobalVaTable,
         9 => ResourceKind::BufferStrideTable,
+        10 => ResourceKind::ResourceHeapBuffers,
+        11 => ResourceKind::ResourceHeapSampledImages,
+        12 => ResourceKind::ResourceHeapStorageImages,
+        13 => ResourceKind::ResourceHeapStrideTable,
         _ => return Err(CacheDecodeFailure::PayloadMalformed),
     };
     let count = match r.read_u8()? {

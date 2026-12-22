@@ -120,6 +120,7 @@ fn rgba8_plans_srgb_and_integer_reinterpreted_views() {
         mip_count: 1,
         base_layer: 0,
         layer_count: 1,
+        view_kind: None,
     };
     let srgb_plan = plan_custom_sampled_view(
         &src,

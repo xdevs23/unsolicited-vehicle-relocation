@@ -4,7 +4,7 @@ use std::path::Path;
 use std::time::Instant;
 
 use uvr_gfx_core::{
-    CompiledShaderStage, ContentDigest, DrawVariantKey, GfxError, GpuFeatureFlags, GraphicsDevice,
+    CompiledShaderStage, ContentDigest, DrawVariantKey, GfxError, GraphicsDevice,
     InlineSamplerBinding, PipelineErrorKind, PipelineHandle, PipelineLayoutDesc,
     PipelineLayoutHandle, PipelineStateDescriptor, PipelineTier, RootArgumentLayout, ShaderStage,
     StageBytecodeRef,
@@ -14,8 +14,8 @@ use uvr_shader_core::{IrModule, LoweringTarget, ShaderStageTools, VertexInputSem
 use crate::cache::PipelineMetadata;
 use crate::cache_actor::{CacheStore, map_actor_ask_error};
 use crate::compile::{
-    CompiledStageEntry, LiftedStageEntry, build_pipeline_layout_desc, emit_stage, lift_stage,
-    validate_graphics_stages,
+    CompiledStageEntry, LayoutHeapCaps, LiftedStageEntry, build_pipeline_layout_desc, emit_stage,
+    lift_stage, validate_graphics_stages,
 };
 use crate::gpl_link::{FinishGplArgs, finish_gpl_graphics_pipeline};
 use crate::inline_samplers::assign_pipeline_inline_samplers;
@@ -67,11 +67,8 @@ pub struct PipelineBuilder<'a> {
 }
 
 impl PipelineBuilder<'_> {
-    fn supports_mesh_shaders(&self) -> bool {
-        self.device
-            .capabilities()
-            .features
-            .contains(GpuFeatureFlags::MESH_SHADERS)
+    fn layout_heap_caps(&self) -> LayoutHeapCaps {
+        LayoutHeapCaps::from_capabilities(self.device.capabilities())
     }
 
     fn get_or_lift_stage(
@@ -337,7 +334,7 @@ impl PipelineBuilder<'_> {
         )?;
         let entry_refs: Vec<&CompiledStageEntry> =
             compiled_entries.iter().map(|(_, _, e)| e).collect();
-        let layout_desc = build_pipeline_layout_desc(&entry_refs, self.supports_mesh_shaders())?;
+        let layout_desc = build_pipeline_layout_desc(&entry_refs, self.layout_heap_caps())?;
         let (layout_digest, layout_handle) = self.get_or_create_layout(&layout_desc)?;
         let (resolved_desc, resolved_variant) =
             apply_vertex_input_semantics(desc, variant, &compiled_entries);
@@ -436,7 +433,7 @@ impl PipelineBuilder<'_> {
                         stage: ShaderStage::Compute,
                     },
                 })?;
-        let layout_desc = build_pipeline_layout_desc(&[&compiled], self.supports_mesh_shaders())?;
+        let layout_desc = build_pipeline_layout_desc(&[&compiled], self.layout_heap_caps())?;
         let metadata = build_pipeline_metadata(
             &layout_desc,
             &[&compiled],

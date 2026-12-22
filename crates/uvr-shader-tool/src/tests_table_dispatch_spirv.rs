@@ -3,9 +3,10 @@
 use std::collections::BTreeSet;
 
 use uvr_shader_core::{
-    DESCRIPTOR_BINDING_PARAM_STRIDE, DecodedContainer, IsaLifterSlot, RegisterContract,
+    DESCRIPTOR_BINDING_PARAM_STRIDE, DecodedContainer, IsaLifterSlot, RESOURCE_HEAP_BINDING,
+    RESOURCE_HEAP_SAMPLED_IMAGE_SET, RESOURCE_HEAP_STORAGE_IMAGE_SET, RegisterContract,
     ResourceKind, RootArgumentKind, RootArgumentLayout, ShaderStage, SpirvEmitterSlot,
-    UserSgprContent, UserSgprLayout, UserSgprSlot, WaveSize, decode_resource_binding,
+    UserSgprContent, UserSgprLayout, UserSgprSlot, WaveSize,
 };
 
 use crate::tests_spirv_support::{
@@ -213,22 +214,223 @@ fn validates_reused_resource_heap_sgpr_across_mixed_image_dims_and_rw_modes_spir
     };
     validate_spirv(&spv.words);
 
-    let sampled_bindings: BTreeSet<u32> = module
-        .bindings
-        .iter()
-        .filter(|b| b.kind == ResourceKind::SampledTexture)
-        .map(|b| b.binding)
-        .collect();
-    let storage_bindings: BTreeSet<u32> = module
-        .bindings
-        .iter()
-        .filter(|b| b.kind == ResourceKind::StorageTexture)
-        .map(|b| b.binding)
-        .collect();
-    assert_eq!(sampled_bindings.len(), 2);
-    assert_eq!(storage_bindings.len(), 1);
-    assert!(sampled_bindings.is_disjoint(&storage_bindings));
-    for binding in sampled_bindings.union(&storage_bindings) {
-        assert_eq!(decode_resource_binding(*binding), None);
-    }
+    assert!(module.bindings.iter().any(|b| {
+        b.set == RESOURCE_HEAP_SAMPLED_IMAGE_SET
+            && b.binding == RESOURCE_HEAP_BINDING
+            && b.kind == ResourceKind::ResourceHeapSampledImages
+    }));
+    assert!(module.bindings.iter().any(|b| {
+        b.set == RESOURCE_HEAP_STORAGE_IMAGE_SET
+            && b.binding == RESOURCE_HEAP_BINDING
+            && b.kind == ResourceKind::ResourceHeapStorageImages
+    }));
+    assert!(!module.bindings.iter().any(|b| matches!(
+        b.kind,
+        ResourceKind::SampledTexture | ResourceKind::StorageTexture
+    )));
+}
+
+fn wave64_heap_buffer_insts() -> Vec<uvr_shader_core::IrInst> {
+    use uvr_shader_core::{
+        AtomicOp, IndexUniformity, IrInst, IrOp, IrType, ResourceRef, ScalarType, SubgroupOp,
+        ValueId,
+    };
+
+    let u32_t = IrType::Scalar(ScalarType::U32);
+    let mk = |id: Option<u32>, ty: IrType, op: IrOp| IrInst {
+        result: id.map(ValueId),
+        result_type: ty,
+        op,
+    };
+    let idx = ResourceRef::Heap {
+        index: ValueId(0),
+        uniformity: IndexUniformity::NonUniform,
+    };
+    vec![
+        mk(
+            Some(0),
+            u32_t,
+            IrOp::Subgroup {
+                op: SubgroupOp::LaneId,
+                args: Vec::new(),
+            },
+        ),
+        mk(Some(1), u32_t, IrOp::Const { bits: 4 }),
+        mk(
+            Some(2),
+            u32_t,
+            IrOp::BufferStride {
+                buffer: idx,
+                fallback_stride: 16,
+            },
+        ),
+        mk(
+            Some(3),
+            u32_t,
+            IrOp::BufferLoad {
+                buffer: idx,
+                byte_offset: ValueId(2),
+            },
+        ),
+        mk(
+            Some(4),
+            u32_t,
+            IrOp::BufferAtomic {
+                op: AtomicOp::Add,
+                buffer: idx,
+                byte_offset: ValueId(1),
+                value: ValueId(3),
+                predicate: None,
+            },
+        ),
+        mk(
+            Some(5),
+            u32_t,
+            IrOp::BufferAtomicCompareExchange {
+                buffer: idx,
+                byte_offset: ValueId(1),
+                comparator: ValueId(4),
+                value: ValueId(3),
+                predicate: None,
+            },
+        ),
+        mk(
+            None,
+            IrType::Void,
+            IrOp::BufferStore {
+                buffer: idx,
+                byte_offset: ValueId(2),
+                value: ValueId(5),
+                predicate: None,
+            },
+        ),
+    ]
+}
+
+fn wave64_heap_uav_insts() -> Vec<uvr_shader_core::IrInst> {
+    use uvr_shader_core::{
+        ImageDim, IndexUniformity, IrInst, IrOp, IrType, ResourceRef, ScalarType, ValueId,
+    };
+
+    let coord_ty = IrType::Vector {
+        lanes: 2,
+        scalar: ScalarType::U32,
+    };
+    let color_ty = IrType::Vector {
+        lanes: 4,
+        scalar: ScalarType::F32,
+    };
+    let size_ty = IrType::Vector {
+        lanes: 4,
+        scalar: ScalarType::U32,
+    };
+    let mk = |id: Option<u32>, ty: IrType, op: IrOp| IrInst {
+        result: id.map(ValueId),
+        result_type: ty,
+        op,
+    };
+    let idx = ResourceRef::Heap {
+        index: ValueId(0),
+        uniformity: IndexUniformity::NonUniform,
+    };
+    vec![
+        mk(
+            Some(6),
+            coord_ty,
+            IrOp::Construct {
+                elements: vec![ValueId(0), ValueId(1)],
+            },
+        ),
+        mk(
+            Some(7),
+            color_ty,
+            IrOp::ImageLoad {
+                texture: idx,
+                dim: ImageDim::D2,
+                coords: ValueId(6),
+                sample: None,
+            },
+        ),
+        mk(
+            Some(8),
+            size_ty,
+            IrOp::ImageQuerySize {
+                texture: idx,
+                dim: ImageDim::D2,
+                lod: ValueId(1),
+            },
+        ),
+        mk(
+            None,
+            IrType::Void,
+            IrOp::ImageStore {
+                texture: idx,
+                dim: ImageDim::D2,
+                coords: ValueId(6),
+                sample: None,
+                value: ValueId(7),
+                predicate: None,
+            },
+        ),
+        mk(None, IrType::Void, IrOp::Return),
+    ]
+}
+
+#[test]
+fn validates_wave64_emulated_resource_heap_buffers_and_uav_reads_spirv() {
+    use uvr_shader_core::{
+        BindingCount, BlockId, GLOBAL_VA_TABLE_DESCRIPTOR_SET, IrBlock, IrModule,
+        LoweringFeatureFlags, LoweringTarget, RESOURCE_HEAP_STORAGE_BUFFER_SET,
+        RESOURCE_HEAP_STRIDE_BINDING, ResourceBinding,
+    };
+
+    let mut instructions = wave64_heap_buffer_insts();
+    instructions.extend(wave64_heap_uav_insts());
+    let module = IrModule {
+        stage: ShaderStage::Compute,
+        hw_stage: ShaderStage::Compute,
+        wave_size: WaveSize::Wave64,
+        workgroup_size: [64, 1, 1],
+        entry_block: BlockId(0),
+        bindings: vec![
+            ResourceBinding::new(
+                RESOURCE_HEAP_STORAGE_BUFFER_SET,
+                RESOURCE_HEAP_BINDING,
+                ResourceKind::ResourceHeapBuffers,
+                BindingCount::Unbounded,
+            ),
+            ResourceBinding::new(
+                RESOURCE_HEAP_STORAGE_IMAGE_SET,
+                RESOURCE_HEAP_BINDING,
+                ResourceKind::ResourceHeapStorageImages,
+                BindingCount::Unbounded,
+            ),
+            ResourceBinding::new(
+                GLOBAL_VA_TABLE_DESCRIPTOR_SET,
+                RESOURCE_HEAP_STRIDE_BINDING,
+                ResourceKind::ResourceHeapStrideTable,
+                BindingCount::Fixed(1),
+            ),
+        ],
+        root_argument_layout: RootArgumentLayout::default(),
+        mesh: None,
+        blocks: vec![IrBlock {
+            id: BlockId(0),
+            instructions,
+        }],
+    };
+    let store = uvr_shader_registry::build_store();
+    let Ok(emitter) = store.one::<SpirvEmitterSlot>() else {
+        panic!("emitter must be registered");
+    };
+    let mut target: LoweringTarget = default_target();
+    target.subgroup_size = 32;
+    target.subgroup_min_size = Some(32);
+    target.subgroup_max_size = Some(32);
+    target.features = LoweringFeatureFlags::all();
+    let Ok(spv) = emitter.emit(&module, &target) else {
+        panic!("wave64 emulated resource heap buffer + UAV read module must emit");
+    };
+    assert_eq!(spv.workgroup_x_divisor, 2);
+    validate_spirv(&spv.words);
 }

@@ -8,9 +8,9 @@ use uvr_registry_core::LayerStore;
 use uvr_shader_core::{
     BinaryOp, BindingCount, BlockId, ComparePredicate, IrBlock, IrInst, IrModule, IrOp, IrType,
     LoweringFeatureFlags, LoweringTarget, MemoryScope, OptimizationConfig, OptimizationProfile,
-    ResourceBinding, ResourceKind, RootArgumentLayout, ScalarType, ShaderStage, SpirvEmitterSlot,
-    SubgroupOp, UnaryOp, ValueId, WaveSize, optimize_module_with_config, profile_passes, run_pass,
-    verify_module,
+    ResourceBinding, ResourceKind, ResourceRef, RootArgumentLayout, ScalarType, ShaderStage,
+    SpirvEmitterSlot, SubgroupOp, UnaryOp, ValueId, WaveSize, optimize_module_with_config,
+    profile_passes, run_pass, verify_module,
 };
 
 fn spirv_lowering_target() -> LoweringTarget {
@@ -57,7 +57,7 @@ fn c32(id: u32, bits: u64) -> IrInst {
 
 fn bstore(off: u32, value: u32) -> IrInst {
     void_op(IrOp::BufferStore {
-        binding_index: 0,
+        buffer: ResourceRef::Binding(0),
         byte_offset: ValueId(off),
         value: ValueId(value),
         predicate: None,
@@ -69,7 +69,7 @@ fn bload(id: u32, off: u32) -> IrInst {
         id,
         IrType::Scalar(ScalarType::U32),
         IrOp::BufferLoad {
-            binding_index: 0,
+            buffer: ResourceRef::Binding(0),
             byte_offset: ValueId(off),
         },
     )

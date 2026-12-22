@@ -1,12 +1,11 @@
 // SPDX-License-Identifier: MIT
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use uvr_shader_core::{
-    BindingCount, BlockId, ImageDim, ImageSampleLod, IrBlock, IrInst, IrOp, IrType,
-    ResourceBinding, ResourceKind, RootArgumentKind, RootArgumentLayout, SamplerRef, ScalarType,
-    UserSgprContent, UserSgprLayout, UserSgprSlot, ValueId, decode_resource_binding,
-    resource_heap_fallback_binding,
+    BindingCount, BlockId, ImageDim, ImageSampleLod, IndexUniformity, IrBlock, IrInst, IrOp,
+    IrType, ResourceBinding, ResourceKind, ResourceRef, RootArgumentKind, RootArgumentLayout,
+    SamplerRef, ScalarType, UserSgprContent, UserSgprLayout, UserSgprSlot, ValueId,
 };
 
 use crate::lift_bindings::reconcile_bindings;
@@ -46,7 +45,7 @@ fn preserves_valid_explicit_bindings_verbatim() {
                 Some(1),
                 IrType::Scalar(ScalarType::U32),
                 IrOp::BufferLoad {
-                    binding_index: 0,
+                    buffer: ResourceRef::Binding(0),
                     byte_offset: ValueId(0),
                 },
             ),
@@ -57,7 +56,7 @@ fn preserves_valid_explicit_bindings_verbatim() {
                     scalar: ScalarType::F32,
                 },
                 IrOp::ImageSample {
-                    texture_binding: 1,
+                    texture: ResourceRef::Binding(1),
                     sampler: SamplerRef::Binding(2),
                     dim: ImageDim::D2,
                     coords: ValueId(0),
@@ -99,7 +98,7 @@ fn synthesizes_four_set_layout_for_colliding_and_missing_sgpr_bindings() {
                 Some(1),
                 IrType::Scalar(ScalarType::U32),
                 IrOp::BufferLoad {
-                    binding_index: 0,
+                    buffer: ResourceRef::Binding(0),
                     byte_offset: ValueId(0),
                 },
             ),
@@ -107,7 +106,7 @@ fn synthesizes_four_set_layout_for_colliding_and_missing_sgpr_bindings() {
                 None,
                 IrType::Void,
                 IrOp::BufferStore {
-                    binding_index: 2,
+                    buffer: ResourceRef::Binding(2),
                     byte_offset: ValueId(0),
                     value: ValueId(1),
                     predicate: None,
@@ -117,7 +116,7 @@ fn synthesizes_four_set_layout_for_colliding_and_missing_sgpr_bindings() {
                 Some(2),
                 vec4_f32,
                 IrOp::ImageSample {
-                    texture_binding: 1,
+                    texture: ResourceRef::Binding(1),
                     sampler: SamplerRef::Binding(3),
                     dim: ImageDim::D2,
                     coords: ValueId(0),
@@ -131,7 +130,7 @@ fn synthesizes_four_set_layout_for_colliding_and_missing_sgpr_bindings() {
                 Some(3),
                 vec4_f32,
                 IrOp::ImageLoad {
-                    texture_binding: 4,
+                    texture: ResourceRef::Binding(4),
                     dim: ImageDim::D2,
                     coords: ValueId(0),
                     sample: None,
@@ -141,7 +140,7 @@ fn synthesizes_four_set_layout_for_colliding_and_missing_sgpr_bindings() {
                 None,
                 IrType::Void,
                 IrOp::ImageStore {
-                    texture_binding: 5,
+                    texture: ResourceRef::Binding(5),
                     dim: ImageDim::D2,
                     coords: ValueId(0),
                     sample: None,
@@ -184,7 +183,7 @@ fn synthesizes_storage_buffer_when_explicit_binding_is_not_writable() {
                 None,
                 IrType::Void,
                 IrOp::BufferStore {
-                    binding_index: 0,
+                    buffer: ResourceRef::Binding(0),
                     byte_offset: ValueId(0),
                     value: ValueId(0),
                     predicate: None,
@@ -222,7 +221,7 @@ fn rejects_storage_texture_only_explicit_binding_for_image_sample_and_separates_
                 Some(1),
                 vec4_f32,
                 IrOp::ImageSample {
-                    texture_binding: 0,
+                    texture: ResourceRef::Binding(0),
                     sampler: SamplerRef::Binding(1),
                     dim: ImageDim::D2,
                     coords: ValueId(0),
@@ -236,7 +235,7 @@ fn rejects_storage_texture_only_explicit_binding_for_image_sample_and_separates_
                 None,
                 IrType::Void,
                 IrOp::ImageStore {
-                    texture_binding: 0,
+                    texture: ResourceRef::Binding(0),
                     dim: ImageDim::D2,
                     coords: ValueId(0),
                     sample: None,
@@ -268,51 +267,82 @@ fn mimg_raw(op: u8, dmask: u8, dim: u8, vdata: u8, vaddr: u8, srsrc: u8) -> [u32
 }
 
 #[derive(Default)]
-struct ReusedSgprBindings {
-    sample_d2: BTreeSet<u32>,
-    sample_d2_array: BTreeSet<u32>,
-    load_d2: BTreeSet<u32>,
-    query_d2: BTreeSet<u32>,
-    store_d2: BTreeSet<u32>,
-    atomic_d2: BTreeSet<u32>,
-    buffer_loads: BTreeSet<u32>,
+struct ReusedSgprHeapOps {
+    sample_d2: usize,
+    sample_d2_array: usize,
+    load_d2: usize,
+    query_d2: usize,
+    store_d2: usize,
+    atomic_d2: usize,
+    buffer_loads: usize,
 }
 
-fn collect_reused_sgpr_bindings(module: &uvr_shader_core::IrModule) -> ReusedSgprBindings {
-    let mut out = ReusedSgprBindings::default();
+fn collect_reused_sgpr_heap_ops(module: &uvr_shader_core::IrModule) -> ReusedSgprHeapOps {
+    let mut out = ReusedSgprHeapOps::default();
     for inst in module.blocks.iter().flat_map(|b| &b.instructions) {
         match inst.op {
             IrOp::ImageSample {
-                texture_binding,
+                texture:
+                    ResourceRef::Heap {
+                        uniformity: IndexUniformity::DrawUniform,
+                        ..
+                    },
                 dim: ImageDim::D2,
                 ..
-            } => out.sample_d2.extend([texture_binding]),
+            } => out.sample_d2 += 1,
             IrOp::ImageSample {
-                texture_binding,
+                texture:
+                    ResourceRef::Heap {
+                        uniformity: IndexUniformity::DrawUniform,
+                        ..
+                    },
                 dim: ImageDim::D2Array,
                 ..
-            } => out.sample_d2_array.extend([texture_binding]),
+            } => out.sample_d2_array += 1,
             IrOp::ImageLoad {
-                texture_binding,
+                texture:
+                    ResourceRef::Heap {
+                        uniformity: IndexUniformity::DrawUniform,
+                        ..
+                    },
                 dim: ImageDim::D2,
                 ..
-            } => out.load_d2.extend([texture_binding]),
+            } => out.load_d2 += 1,
             IrOp::ImageQuerySize {
-                texture_binding,
+                texture:
+                    ResourceRef::Heap {
+                        uniformity: IndexUniformity::DrawUniform,
+                        ..
+                    },
                 dim: ImageDim::D2,
                 ..
-            } => out.query_d2.extend([texture_binding]),
+            } => out.query_d2 += 1,
             IrOp::ImageStore {
-                texture_binding,
+                texture:
+                    ResourceRef::Heap {
+                        uniformity: IndexUniformity::DrawUniform,
+                        ..
+                    },
                 dim: ImageDim::D2,
                 ..
-            } => out.store_d2.extend([texture_binding]),
+            } => out.store_d2 += 1,
             IrOp::ImageAtomic {
-                texture_binding,
+                texture:
+                    ResourceRef::Heap {
+                        uniformity: IndexUniformity::DrawUniform,
+                        ..
+                    },
                 dim: ImageDim::D2,
                 ..
-            } => out.atomic_d2.extend([texture_binding]),
-            IrOp::BufferLoad { binding_index, .. } => out.buffer_loads.extend([binding_index]),
+            } => out.atomic_d2 += 1,
+            IrOp::BufferLoad {
+                buffer:
+                    ResourceRef::Heap {
+                        uniformity: IndexUniformity::DrawUniform,
+                        ..
+                    },
+                ..
+            } => out.buffer_loads += 1,
             _ => {}
         }
     }
@@ -364,29 +394,32 @@ fn disambiguates_reused_resource_heap_sgpr_across_image_dims_and_access_modes() 
     let Ok(module) = try_lift_fragment(&words, 8, user_layout, Some(&root_layout)) else {
         panic!("reused resource heap SGPR shader must lift");
     };
-    let found = collect_reused_sgpr_bindings(&module);
+    let found = collect_reused_sgpr_heap_ops(&module);
 
-    assert_eq!(found.sample_d2.len(), 1);
-    assert_eq!(found.load_d2, found.sample_d2);
-    assert_eq!(found.query_d2, found.sample_d2);
-    assert_eq!(found.sample_d2_array.len(), 1);
-    assert_eq!(found.store_d2.len(), 1);
-    assert_eq!(found.atomic_d2, found.store_d2);
-    let Some(expected_buf) = resource_heap_fallback_binding(6) else {
-        panic!("sgpr quad 6 must have a resource heap fallback binding");
-    };
-    assert_eq!(found.buffer_loads, BTreeSet::from([expected_buf]));
+    assert_eq!(found.sample_d2, 1);
+    assert_eq!(found.sample_d2_array, 1);
+    assert_eq!(found.load_d2, 1);
+    assert_eq!(found.query_d2, 1);
+    assert_eq!(found.store_d2, 1);
+    assert_eq!(found.atomic_d2, 1);
+    assert_eq!(found.buffer_loads, 1);
 
-    let all_unique: BTreeSet<u32> = found
-        .sample_d2
-        .iter()
-        .chain(&found.sample_d2_array)
-        .chain(&found.store_d2)
-        .chain(&found.buffer_loads)
-        .copied()
-        .collect();
-    assert_eq!(all_unique.len(), 4);
-    for binding in all_unique {
-        assert_eq!(decode_resource_binding(binding), None);
-    }
+    assert!(
+        module
+            .bindings
+            .iter()
+            .any(|b| b.kind == ResourceKind::ResourceHeapBuffers)
+    );
+    assert!(
+        module
+            .bindings
+            .iter()
+            .any(|b| b.kind == ResourceKind::ResourceHeapSampledImages)
+    );
+    assert!(
+        module
+            .bindings
+            .iter()
+            .any(|b| b.kind == ResourceKind::ResourceHeapStorageImages)
+    );
 }

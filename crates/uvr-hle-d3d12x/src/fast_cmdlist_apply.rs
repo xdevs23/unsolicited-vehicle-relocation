@@ -210,7 +210,7 @@ pub(crate) fn apply_pipelined_device_op(tables: &mut ObjectTables, op: Pipelined
             view,
         } => {
             if let Some(dev) = tables.devices.get_mut(&device_handle) {
-                set_tracked_view(&mut dev.cbv_srv_uav_views, dest_cpu_handle, view);
+                dev.set_cbv_srv_uav_view(dest_cpu_handle, view, true);
             }
         }
         PipelinedDeviceOp::Sampler {

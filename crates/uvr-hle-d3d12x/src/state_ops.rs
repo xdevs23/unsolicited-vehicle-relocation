@@ -136,6 +136,7 @@ pub struct RootBindingView<'a> {
     pub root_tables: &'a [(u32, u64)],
     pub root_signature: Option<u64>,
     pub pso_root_layout: Option<&'a RootArgumentLayout>,
+    pub bound_resource_heap: Option<u64>,
 }
 
 impl RecordedDrawState {
@@ -148,6 +149,7 @@ impl RecordedDrawState {
             root_tables: &self.root_tables,
             root_signature: self.root_signature,
             pso_root_layout: self.pso_descriptor.root_argument_layout.as_ref(),
+            bound_resource_heap: self.bound_resource_heap,
         }
     }
 }
@@ -162,6 +164,7 @@ impl RecordedDispatchState {
             root_tables: &self.root_tables,
             root_signature: self.root_signature,
             pso_root_layout: self.pso_root_layout.as_ref(),
+            bound_resource_heap: self.bound_resource_heap,
         }
     }
 }
@@ -224,6 +227,7 @@ pub struct RecordedDrawState {
     pub root_tables: Vec<(u32, u64)>,
     pub root_signature: Option<u64>,
     pub bound_sampler_heap: Option<u64>,
+    pub bound_resource_heap: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -237,6 +241,7 @@ pub struct RecordedDispatchState {
     pub root_tables: Vec<(u32, u64)>,
     pub root_signature: Option<u64>,
     pub bound_sampler_heap: Option<u64>,
+    pub bound_resource_heap: Option<u64>,
     pub group_x: u32,
     pub group_y: u32,
     pub group_z: u32,

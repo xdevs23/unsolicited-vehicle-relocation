@@ -3,8 +3,8 @@
 use std::collections::BTreeSet;
 
 use uvr_shader_core::{
-    BlockId, BuiltInKind, ImageOffset, ImageSampleLod, IrModule, IrOp, SamplerRef, SubgroupOp,
-    ValueId,
+    BlockId, BuiltInKind, ImageOffset, ImageSampleLod, IrModule, IrOp, ResourceRef, SamplerRef,
+    SubgroupOp, ValueId,
 };
 
 use crate::cfg_order::order_blocks_rpo;
@@ -50,7 +50,12 @@ fn sampler_is_dual(sampler: SamplerRef, dual: &BTreeSet<ValueId>) -> bool {
     matches!(sampler, SamplerRef::Heap { index, .. } if dual.contains(&index))
 }
 
+fn resource_is_dual(resource: ResourceRef, dual: &BTreeSet<ValueId>) -> bool {
+    matches!(resource, ResourceRef::Heap { index, .. } if dual.contains(&index))
+}
+
 fn image_sample_dual(
+    texture: ResourceRef,
     sampler: SamplerRef,
     coords: ValueId,
     lod: ImageSampleLod,
@@ -58,7 +63,8 @@ fn image_sample_dual(
     min_lod: Option<ValueId>,
     dual: &BTreeSet<ValueId>,
 ) -> bool {
-    sampler_is_dual(sampler, dual)
+    resource_is_dual(texture, dual)
+        || sampler_is_dual(sampler, dual)
         || dual.contains(&coords)
         || lod_is_dual(lod, dual)
         || opt_is_dual(dref, dual)
@@ -67,32 +73,48 @@ fn image_sample_dual(
 
 fn image_op_produces_dual(op: &IrOp, dual: &BTreeSet<ValueId>) -> bool {
     match op {
-        IrOp::ImageQuerySize { dim, lod, .. } => !dim.is_msaa() && dual.contains(lod),
+        IrOp::ImageQuerySize { texture, dim, lod } => {
+            resource_is_dual(*texture, dual) || (!dim.is_msaa() && dual.contains(lod))
+        }
         IrOp::ImageQueryLod {
-            sampler, coords, ..
-        } => sampler_is_dual(*sampler, dual) || dual.contains(coords),
+            texture,
+            sampler,
+            coords,
+            ..
+        } => {
+            resource_is_dual(*texture, dual)
+                || sampler_is_dual(*sampler, dual)
+                || dual.contains(coords)
+        }
         IrOp::ImageLoad {
+            texture,
             dim,
             coords,
             sample,
-            ..
-        } => dual.contains(coords) || (dim.is_msaa() && opt_is_dual(*sample, dual)),
+        } => {
+            resource_is_dual(*texture, dual)
+                || dual.contains(coords)
+                || (dim.is_msaa() && opt_is_dual(*sample, dual))
+        }
         IrOp::ImageSample {
+            texture,
             sampler,
             coords,
             lod,
             dref,
             min_lod,
             ..
-        } => image_sample_dual(*sampler, *coords, *lod, *dref, *min_lod, dual),
+        } => image_sample_dual(*texture, *sampler, *coords, *lod, *dref, *min_lod, dual),
         IrOp::ImageGather {
+            texture,
             sampler,
             coords,
             dref,
             offset,
             ..
         } => {
-            sampler_is_dual(*sampler, dual)
+            resource_is_dual(*texture, dual)
+                || sampler_is_dual(*sampler, dual)
                 || dual.contains(coords)
                 || opt_is_dual(*dref, dual)
                 || matches!(offset, ImageOffset::Dynamic(id) if dual.contains(id))
@@ -119,10 +141,12 @@ fn op_produces_dual(
         IrOp::Unary { value, .. }
         | IrOp::Convert { value }
         | IrOp::Bitcast { value }
-        | IrOp::Extract { vector: value, .. }
-        | IrOp::BufferLoad {
-            byte_offset: value, ..
-        } => dual.contains(value),
+        | IrOp::Extract { vector: value, .. } => dual.contains(value),
+        IrOp::BufferLoad {
+            buffer,
+            byte_offset,
+        } => resource_is_dual(*buffer, dual) || dual.contains(byte_offset),
+        IrOp::BufferStride { buffer, .. } => resource_is_dual(*buffer, dual),
         IrOp::SharedLoad { byte_offset } | IrOp::GlobalLoad { addr: byte_offset } => {
             has_padded_tail || dual.contains(byte_offset)
         }
@@ -169,7 +193,6 @@ fn op_produces_dual(
         | IrOp::ImageSample { .. }
         | IrOp::ImageGather { .. } => image_op_produces_dual(op, dual),
         IrOp::Const { .. }
-        | IrOp::BufferStride { .. }
         | IrOp::LoadRootConstant { .. }
         | IrOp::LoadInput { .. }
         | IrOp::IsHelperInvocation

@@ -171,6 +171,7 @@ pub(crate) fn invalidate_remapped_uma_image_digests_on_tables(
             if let Some(gpu_image) = res.gpu_image {
                 let sync = dev.image_sync.entry(gpu_image).or_default();
                 sync.cpu_image_dirty = true;
+                sync.heap_unreadable_checked = false;
                 sync.dirty_generation = sync.dirty_generation.wrapping_add(1);
                 sync.last_uma_image_digest = None;
             } else {

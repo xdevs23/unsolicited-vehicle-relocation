@@ -2,7 +2,7 @@
 
 use std::mem::{offset_of, size_of};
 
-use uvr_gfx_core::{ComponentSwizzle, ImageViewSpec, PixelFormat};
+use uvr_gfx_core::{ComponentSwizzle, ImageViewKind, ImageViewSpec, PixelFormat};
 
 use crate::abi::format_bytes_per_element;
 use crate::pso_enums::{decode_dxgi_format, encode_dxgi_format};
@@ -183,6 +183,33 @@ pub(crate) fn decode_buffer_srv_range(
     (offset, size, stride)
 }
 
+const fn decode_srv_view_kind(dim: u32) -> Option<ImageViewKind> {
+    match dim {
+        D3D12_SRV_DIMENSION_TEXTURE1D => Some(ImageViewKind::Dim1D),
+        D3D12_SRV_DIMENSION_TEXTURE1DARRAY => Some(ImageViewKind::Dim1DArray),
+        D3D12_SRV_DIMENSION_TEXTURE2D => Some(ImageViewKind::Dim2D),
+        D3D12_SRV_DIMENSION_TEXTURE2DARRAY => Some(ImageViewKind::Dim2DArray),
+        D3D12_SRV_DIMENSION_TEXTURE2DMS => Some(ImageViewKind::Dim2DMs),
+        D3D12_SRV_DIMENSION_TEXTURE2DMSARRAY => Some(ImageViewKind::Dim2DArrayMs),
+        D3D12_SRV_DIMENSION_TEXTURE3D => Some(ImageViewKind::Dim3D),
+        D3D12_SRV_DIMENSION_TEXTURECUBE | D3D12_SRV_DIMENSION_TEXTURECUBEARRAY => {
+            Some(ImageViewKind::Cube)
+        }
+        _ => None,
+    }
+}
+
+const fn decode_uav_view_kind(dim: u32) -> Option<ImageViewKind> {
+    match dim {
+        D3D12_SRV_DIMENSION_TEXTURE1D => Some(ImageViewKind::Dim1D),
+        D3D12_SRV_DIMENSION_TEXTURE1DARRAY => Some(ImageViewKind::Dim1DArray),
+        D3D12_SRV_DIMENSION_TEXTURE2D => Some(ImageViewKind::Dim2D),
+        D3D12_SRV_DIMENSION_TEXTURE2DARRAY => Some(ImageViewKind::Dim2DArray),
+        D3D12_SRV_DIMENSION_TEXTURE3D => Some(ImageViewKind::Dim3D),
+        _ => None,
+    }
+}
+
 #[must_use]
 pub(crate) const fn decode_image_srv_view(
     desc: &D3D12ShaderResourceViewDescRaw,
@@ -218,6 +245,7 @@ pub(crate) const fn decode_image_srv_view(
         mip_count,
         base_layer,
         layer_count,
+        view_kind: decode_srv_view_kind(desc.view_dimension),
     })
 }
 
@@ -279,6 +307,7 @@ pub(crate) const fn decode_image_uav_view(desc: &D3D12UnorderedAccessViewDescRaw
         mip_count,
         base_layer,
         layer_count,
+        view_kind: decode_uav_view_kind(desc.view_dimension),
     }
 }
 
@@ -337,13 +366,42 @@ const fn clamp_u32_to_u16(value: u32) -> u16 {
     }
 }
 
+const fn encode_view_kind_tag(view_kind: Option<ImageViewKind>) -> u16 {
+    match view_kind {
+        None => 0,
+        Some(ImageViewKind::Dim1D) => 1,
+        Some(ImageViewKind::Dim1DArray) => 2,
+        Some(ImageViewKind::Dim2D) => 3,
+        Some(ImageViewKind::Dim2DArray) => 4,
+        Some(ImageViewKind::Dim2DMs) => 5,
+        Some(ImageViewKind::Dim2DArrayMs) => 6,
+        Some(ImageViewKind::Dim3D) => 7,
+        Some(ImageViewKind::Cube) => 8,
+    }
+}
+
+const fn decode_view_kind_tag(bits: u16) -> Option<ImageViewKind> {
+    match bits & 0xF {
+        1 => Some(ImageViewKind::Dim1D),
+        2 => Some(ImageViewKind::Dim1DArray),
+        3 => Some(ImageViewKind::Dim2D),
+        4 => Some(ImageViewKind::Dim2DArray),
+        5 => Some(ImageViewKind::Dim2DMs),
+        6 => Some(ImageViewKind::Dim2DArrayMs),
+        7 => Some(ImageViewKind::Dim3D),
+        8 => Some(ImageViewKind::Cube),
+        _ => None,
+    }
+}
+
 #[must_use]
 pub(crate) const fn pack_image_view_fields(spec: ImageViewSpec) -> (u64, u64) {
     let format_u16 = clamp_u32_to_u16(encode_dxgi_format(spec.format));
     let swizzle_u16 = encode_swizzle_tag(spec.swizzle[0])
         | (encode_swizzle_tag(spec.swizzle[1]) << 3)
         | (encode_swizzle_tag(spec.swizzle[2]) << 6)
-        | (encode_swizzle_tag(spec.swizzle[3]) << 9);
+        | (encode_swizzle_tag(spec.swizzle[3]) << 9)
+        | (encode_view_kind_tag(spec.view_kind) << 12);
     let base_mip_u16 = clamp_u32_to_u16(spec.base_mip);
     let mip_count_u16 = clamp_u32_to_u16(spec.mip_count);
     let field1 = (format_u16 as u64)
@@ -380,72 +438,10 @@ pub(crate) const fn unpack_image_view_fields(field1: u64, field2: u64) -> ImageV
         mip_count,
         base_layer,
         layer_count,
+        view_kind: decode_view_kind_tag(swizzle_raw >> 12),
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use uvr_gfx_core::{ComponentSwizzle, ImageViewSpec, PixelFormat};
-
-    use crate::srv_decode::{
-        D3D12_SRV_DIMENSION_TEXTURE2D, D3D12ShaderResourceViewDescRaw, decode_image_srv_view,
-        pack_image_view_fields, unpack_image_view_fields,
-    };
-
-    #[test]
-    fn decodes_and_packs_d3d12_depth_and_stencil_srv_formats() {
-        let default_mapping = (1u32 << 3) | (2u32 << 6) | (3u32 << 9);
-        let stencil_g_to_r = 1u32 | (4u32 << 3) | (4u32 << 6) | (5u32 << 9);
-        let cases = [
-            (
-                21u32,
-                PixelFormat::R32FloatX8X24Typeless,
-                default_mapping,
-                [ComponentSwizzle::Identity; 4],
-            ),
-            (
-                22u32,
-                PixelFormat::X32TypelessG8X24Uint,
-                default_mapping,
-                [ComponentSwizzle::Identity; 4],
-            ),
-            (
-                46u32,
-                PixelFormat::R24UnormX8Typeless,
-                default_mapping,
-                [ComponentSwizzle::Identity; 4],
-            ),
-            (
-                47u32,
-                PixelFormat::X24TypelessG8Uint,
-                stencil_g_to_r,
-                [
-                    ComponentSwizzle::G,
-                    ComponentSwizzle::Zero,
-                    ComponentSwizzle::Zero,
-                    ComponentSwizzle::One,
-                ],
-            ),
-        ];
-        for (dxgi_format, expected_format, mapping, expected_swizzle) in cases {
-            let desc = D3D12ShaderResourceViewDescRaw {
-                format: dxgi_format,
-                view_dimension: D3D12_SRV_DIMENSION_TEXTURE2D,
-                shader_4_component_mapping: mapping,
-                payload_u64: 1u64 | (2u64 << 32),
-                ..D3D12ShaderResourceViewDescRaw::default()
-            };
-            let expected = ImageViewSpec {
-                format: expected_format,
-                swizzle: expected_swizzle,
-                base_mip: 1,
-                mip_count: 2,
-                base_layer: 0,
-                layer_count: 0,
-            };
-            assert_eq!(decode_image_srv_view(&desc), Some(expected));
-            let (f1, f2) = pack_image_view_fields(expected);
-            assert_eq!(unpack_image_view_fields(f1, f2), expected);
-        }
-    }
-}
+#[path = "tests_srv_decode.rs"]
+mod tests;

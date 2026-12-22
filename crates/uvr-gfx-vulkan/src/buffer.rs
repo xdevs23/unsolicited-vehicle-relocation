@@ -283,7 +283,11 @@ impl BufferTable {
                 buffer_size: record.size,
             }));
         }
-        let route = derive_upload_route(record.allocation.memory_type);
+        let route = if record.allocation.mapped.is_some() {
+            derive_upload_route(record.allocation.memory_type)
+        } else {
+            UploadRoute::StagedCopy
+        };
         Ok(UploadTarget {
             buffer: record.buffer,
             route,
@@ -339,6 +343,12 @@ impl BufferTable {
     pub fn record_ticket(&mut self, handle: BufferHandle, ticket: SubmissionTicket) {
         if let Some(record) = self.buffers.get_mut(&handle) {
             record.tickets.record(ticket);
+        }
+    }
+
+    pub fn record_tickets(&mut self, handle: BufferHandle, tickets: QueueTicketSet) {
+        if let Some(record) = self.buffers.get_mut(&handle) {
+            record.tickets.merge(tickets);
         }
     }
 

@@ -2,7 +2,7 @@
 
 use crate::ir::ValueId;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ImageDim {
     D1,
     D2,
@@ -74,6 +74,15 @@ pub enum IndexUniformity {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SamplerRef {
+    Binding(u32),
+    Heap {
+        index: ValueId,
+        uniformity: IndexUniformity,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ResourceRef {
     Binding(u32),
     Heap {
         index: ValueId,

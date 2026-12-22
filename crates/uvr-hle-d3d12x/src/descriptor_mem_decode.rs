@@ -332,6 +332,7 @@ fn decode_gfx10_image_descriptor(
         mip_count,
         base_layer,
         layer_count,
+        view_kind: None,
     });
     Some(DescriptorSlotState::Valid(CbvSrvUavDescriptor::Image {
         resource_handle: target.resource_handle,
@@ -369,4 +370,18 @@ pub(crate) fn decode_raw_sampler_bytes(bytes: [u8; 16]) -> Option<SamplerSlotSta
         le_u32(&bytes, 12),
     ];
     decode_gfx10_sampler_descriptor(words).map(SamplerSlotState::Valid)
+}
+
+#[cfg(test)]
+pub(crate) fn encode_tagged_descriptor_bytes(
+    desc: Option<CbvSrvUavDescriptor>,
+) -> Option<[u8; 32]> {
+    let tagged = TaggedGuestDescriptor::encode(desc)?;
+    let mut out = [0u8; 32];
+    out[0..4].copy_from_slice(&tagged.magic.to_ne_bytes());
+    out[4..8].copy_from_slice(&tagged.kind.to_ne_bytes());
+    out[8..16].copy_from_slice(&tagged.field0.to_ne_bytes());
+    out[16..24].copy_from_slice(&tagged.field1.to_ne_bytes());
+    out[24..32].copy_from_slice(&tagged.field2.to_ne_bytes());
+    Some(out)
 }

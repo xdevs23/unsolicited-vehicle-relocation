@@ -13,6 +13,11 @@ pub(crate) enum MutableViewPolicy {
     BitCompatibleFamily([vk::Format; 3]),
     BitCompatibleWithAtomicUint64([vk::Format; 4]),
     BitCompatibleWithSrgb([vk::Format; 4]),
+    BitCompatibleList {
+        formats: [vk::Format; 6],
+        len: u8,
+        atomic_u64: bool,
+    },
 }
 
 impl MutableViewPolicy {
@@ -25,6 +30,9 @@ impl MutableViewPolicy {
             Self::BitCompatibleFamily(family) => family.contains(&format),
             Self::BitCompatibleWithAtomicUint64(family) | Self::BitCompatibleWithSrgb(family) => {
                 family.contains(&format)
+            }
+            Self::BitCompatibleList { formats, len, .. } => {
+                formats[..usize::from(len)].contains(&format)
             }
         }
     }
@@ -51,6 +59,17 @@ impl MutableViewPolicy {
                     ImageComponentType::DepthCompare => None,
                 }
             }
+            Self::BitCompatibleList {
+                formats: [float_fmt, uint_fmt, sint_fmt, ..],
+                atomic_u64,
+                ..
+            } => match expected {
+                ImageComponentType::Float => Some(float_fmt),
+                ImageComponentType::Uint | ImageComponentType::AtomicUint => Some(uint_fmt),
+                ImageComponentType::Sint => Some(sint_fmt),
+                ImageComponentType::AtomicUint64 if atomic_u64 => Some(vk::Format::R64_UINT),
+                ImageComponentType::DepthCompare | ImageComponentType::AtomicUint64 => None,
+            },
             Self::AtomicUint64Only => match expected {
                 ImageComponentType::AtomicUint64 => Some(vk::Format::R64_UINT),
                 ImageComponentType::Float
@@ -83,6 +102,7 @@ impl MutableViewPolicy {
             Self::BitCompatibleWithAtomicUint64(family) | Self::BitCompatibleWithSrgb(family) => {
                 family
             }
+            Self::BitCompatibleList { formats, len, .. } => &formats[..usize::from(*len)],
         }
     }
 }
@@ -104,17 +124,26 @@ const fn is_64bit_texel_format(format: vk::Format) -> bool {
 #[must_use]
 pub(crate) const fn bit_compatible_format_family(format: vk::Format) -> Option<[vk::Format; 3]> {
     match format {
-        vk::Format::R8_UNORM | vk::Format::R8_UINT | vk::Format::R8_SINT => Some([
-            vk::Format::R8_UNORM,
-            vk::Format::R8_UINT,
-            vk::Format::R8_SINT,
-        ]),
-        vk::Format::R16_SFLOAT | vk::Format::R16_UINT | vk::Format::R16_SINT => Some([
+        vk::Format::R8_UNORM | vk::Format::R8_SNORM | vk::Format::R8_UINT | vk::Format::R8_SINT => {
+            Some([
+                vk::Format::R8_UNORM,
+                vk::Format::R8_UINT,
+                vk::Format::R8_SINT,
+            ])
+        }
+        vk::Format::R16_SFLOAT
+        | vk::Format::R16_UNORM
+        | vk::Format::R16_SNORM
+        | vk::Format::R16_UINT
+        | vk::Format::R16_SINT => Some([
             vk::Format::R16_SFLOAT,
             vk::Format::R16_UINT,
             vk::Format::R16_SINT,
         ]),
-        vk::Format::R8G8_UNORM | vk::Format::R8G8_UINT | vk::Format::R8G8_SINT => Some([
+        vk::Format::R8G8_UNORM
+        | vk::Format::R8G8_SNORM
+        | vk::Format::R8G8_UINT
+        | vk::Format::R8G8_SINT => Some([
             vk::Format::R8G8_UNORM,
             vk::Format::R8G8_UINT,
             vk::Format::R8G8_SINT,
@@ -124,12 +153,17 @@ pub(crate) const fn bit_compatible_format_family(format: vk::Format) -> Option<[
             vk::Format::R32_UINT,
             vk::Format::R32_SINT,
         ]),
-        vk::Format::R16G16_SFLOAT | vk::Format::R16G16_UINT | vk::Format::R16G16_SINT => Some([
+        vk::Format::R16G16_SFLOAT
+        | vk::Format::R16G16_UNORM
+        | vk::Format::R16G16_SNORM
+        | vk::Format::R16G16_UINT
+        | vk::Format::R16G16_SINT => Some([
             vk::Format::R16G16_SFLOAT,
             vk::Format::R16G16_UINT,
             vk::Format::R16G16_SINT,
         ]),
         vk::Format::R8G8B8A8_UNORM
+        | vk::Format::R8G8B8A8_SNORM
         | vk::Format::R8G8B8A8_SRGB
         | vk::Format::R8G8B8A8_UINT
         | vk::Format::R8G8B8A8_SINT => Some([
@@ -143,6 +177,8 @@ pub(crate) const fn bit_compatible_format_family(format: vk::Format) -> Option<[
             vk::Format::R32G32_SINT,
         ]),
         vk::Format::R16G16B16A16_SFLOAT
+        | vk::Format::R16G16B16A16_UNORM
+        | vk::Format::R16G16B16A16_SNORM
         | vk::Format::R16G16B16A16_UINT
         | vk::Format::R16G16B16A16_SINT => Some([
             vk::Format::R16G16B16A16_SFLOAT,
@@ -160,11 +196,43 @@ pub(crate) const fn bit_compatible_format_family(format: vk::Format) -> Option<[
     }
 }
 
-pub(crate) fn select_bit_compatible_mutable_family(
-    primary: vk::Format,
-    usage: vk::ImageUsageFlags,
-    mut query_features: impl FnMut(vk::Format) -> vk::FormatFeatureFlags,
-) -> Option<[vk::Format; 3]> {
+const fn extra_normalized_siblings(format: vk::Format) -> &'static [vk::Format] {
+    match format {
+        vk::Format::R8_UNORM | vk::Format::R8_SNORM | vk::Format::R8_UINT | vk::Format::R8_SINT => {
+            &[vk::Format::R8_SNORM]
+        }
+        vk::Format::R16_SFLOAT
+        | vk::Format::R16_UNORM
+        | vk::Format::R16_SNORM
+        | vk::Format::R16_UINT
+        | vk::Format::R16_SINT => &[vk::Format::R16_UNORM, vk::Format::R16_SNORM],
+        vk::Format::R8G8_UNORM
+        | vk::Format::R8G8_SNORM
+        | vk::Format::R8G8_UINT
+        | vk::Format::R8G8_SINT => &[vk::Format::R8G8_SNORM],
+        vk::Format::R16G16_SFLOAT
+        | vk::Format::R16G16_UNORM
+        | vk::Format::R16G16_SNORM
+        | vk::Format::R16G16_UINT
+        | vk::Format::R16G16_SINT => &[vk::Format::R16G16_UNORM, vk::Format::R16G16_SNORM],
+        vk::Format::R8G8B8A8_UNORM
+        | vk::Format::R8G8B8A8_SNORM
+        | vk::Format::R8G8B8A8_SRGB
+        | vk::Format::R8G8B8A8_UINT
+        | vk::Format::R8G8B8A8_SINT => &[vk::Format::R8G8B8A8_SNORM],
+        vk::Format::R16G16B16A16_SFLOAT
+        | vk::Format::R16G16B16A16_UNORM
+        | vk::Format::R16G16B16A16_SNORM
+        | vk::Format::R16G16B16A16_UINT
+        | vk::Format::R16G16B16A16_SINT => &[
+            vk::Format::R16G16B16A16_UNORM,
+            vk::Format::R16G16B16A16_SNORM,
+        ],
+        _ => &[],
+    }
+}
+
+fn required_mutable_features(usage: vk::ImageUsageFlags) -> vk::FormatFeatureFlags {
     let mut required_features = vk::FormatFeatureFlags::empty();
     if usage.contains(vk::ImageUsageFlags::SAMPLED) {
         required_features |= vk::FormatFeatureFlags::SAMPLED_IMAGE;
@@ -172,6 +240,15 @@ pub(crate) fn select_bit_compatible_mutable_family(
     if usage.contains(vk::ImageUsageFlags::STORAGE) {
         required_features |= vk::FormatFeatureFlags::STORAGE_IMAGE;
     }
+    required_features
+}
+
+pub(crate) fn select_bit_compatible_mutable_family(
+    primary: vk::Format,
+    usage: vk::ImageUsageFlags,
+    mut query_features: impl FnMut(vk::Format) -> vk::FormatFeatureFlags,
+) -> Option<[vk::Format; 3]> {
+    let required_features = required_mutable_features(usage);
     if required_features.is_empty() {
         return None;
     }
@@ -201,6 +278,31 @@ fn find_srgb_sibling_format(
     query_features(sibling_vk)
         .contains(required_feature)
         .then_some(sibling_vk)
+}
+
+fn build_bit_compatible_list(
+    family: [vk::Format; 3],
+    extras: impl IntoIterator<Item = vk::Format>,
+    atomic_u64: bool,
+) -> MutableViewPolicy {
+    let mut formats = [vk::Format::UNDEFINED; 6];
+    formats[..3].copy_from_slice(&family);
+    let mut len = 3usize;
+    for fmt in extras {
+        if !formats[..len].contains(&fmt) && len < formats.len() {
+            formats[len] = fmt;
+            len += 1;
+        }
+    }
+    if atomic_u64 && !formats[..len].contains(&vk::Format::R64_UINT) && len < formats.len() {
+        formats[len] = vk::Format::R64_UINT;
+        len += 1;
+    }
+    MutableViewPolicy::BitCompatibleList {
+        formats,
+        len: u8::try_from(len).unwrap_or(6),
+        atomic_u64,
+    }
 }
 
 pub(crate) fn select_mutable_view_policy(
@@ -234,26 +336,53 @@ pub(crate) fn select_mutable_view_policy(
         && query_features(vk::Format::R64_UINT).contains(
             vk::FormatFeatureFlags::STORAGE_IMAGE | vk::FormatFeatureFlags::STORAGE_IMAGE_ATOMIC,
         );
-    let family = select_bit_compatible_mutable_family(primary, usage, query_features);
+    let family = select_bit_compatible_mutable_family(primary, usage, &mut query_features);
+    let required_features = required_mutable_features(usage);
+    let extra_norms: Vec<vk::Format> = if required_features.is_empty() {
+        Vec::new()
+    } else {
+        extra_normalized_siblings(primary)
+            .iter()
+            .copied()
+            .filter(|&fmt| fmt == primary || query_features(fmt).contains(required_features))
+            .collect()
+    };
     let policy = match (srgb_sibling, family, supports_atomic_u64) {
-        (Some(srgb), Some([float_fmt, uint_fmt, sint_fmt]), _) => {
-            let srgb_entry = if [float_fmt, uint_fmt, sint_fmt].contains(&srgb) {
+        (Some(srgb), Some(family), _) => {
+            let srgb_entry = if family.contains(&srgb) {
                 primary
             } else {
                 srgb
             };
-            MutableViewPolicy::BitCompatibleWithSrgb([float_fmt, srgb_entry, uint_fmt, sint_fmt])
+            if extra_norms.is_empty() {
+                MutableViewPolicy::BitCompatibleWithSrgb([
+                    family[0], srgb_entry, family[1], family[2],
+                ])
+            } else {
+                build_bit_compatible_list(
+                    family,
+                    std::iter::once(srgb_entry).chain(extra_norms),
+                    false,
+                )
+            }
         }
         (Some(srgb), None, _) => MutableViewPolicy::SrgbSibling(srgb),
-        (None, Some([float_fmt, uint_fmt, sint_fmt]), true) => {
-            MutableViewPolicy::BitCompatibleWithAtomicUint64([
-                float_fmt,
-                uint_fmt,
-                sint_fmt,
-                vk::Format::R64_UINT,
-            ])
+        (None, Some(family), atomic_u64) => {
+            if extra_norms.is_empty() {
+                if atomic_u64 {
+                    MutableViewPolicy::BitCompatibleWithAtomicUint64([
+                        family[0],
+                        family[1],
+                        family[2],
+                        vk::Format::R64_UINT,
+                    ])
+                } else {
+                    MutableViewPolicy::BitCompatibleFamily(family)
+                }
+            } else {
+                build_bit_compatible_list(family, extra_norms, atomic_u64)
+            }
         }
-        (None, Some(fam), false) => MutableViewPolicy::BitCompatibleFamily(fam),
         (None, None, true) => MutableViewPolicy::AtomicUint64Only,
         (None, None, false) => MutableViewPolicy::None,
     };

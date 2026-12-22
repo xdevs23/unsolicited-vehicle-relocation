@@ -217,6 +217,10 @@ bitflags! {
         const DRAW_INDIRECT_FIRST_INSTANCE = 1 << 62;
         const SHADER_RESOURCE_MIN_LOD = 1 << 63;
         const SHADER_IMAGE_INT64_ATOMICS = 1 << 64;
+        const DESCRIPTOR_BINDING_STORAGE_BUFFER_UPDATE_AFTER_BIND = 1 << 65;
+        const DESCRIPTOR_BINDING_STORAGE_IMAGE_UPDATE_AFTER_BIND = 1 << 66;
+        const SHADER_STORAGE_BUFFER_ARRAY_DYNAMIC_INDEXING = 1 << 67;
+        const SHADER_STORAGE_IMAGE_ARRAY_DYNAMIC_INDEXING = 1 << 68;
     }
 }
 
@@ -407,6 +411,21 @@ pub fn map_device_limits(
             .max_descriptor_set_update_after_bind_samplers,
         max_per_stage_descriptor_update_after_bind_samplers: vk12
             .max_per_stage_descriptor_update_after_bind_samplers,
+        max_descriptor_set_update_after_bind_storage_buffers: vk12
+            .max_descriptor_set_update_after_bind_storage_buffers,
+        max_per_stage_descriptor_update_after_bind_storage_buffers: vk12
+            .max_per_stage_descriptor_update_after_bind_storage_buffers,
+        max_descriptor_set_update_after_bind_sampled_images: vk12
+            .max_descriptor_set_update_after_bind_sampled_images,
+        max_per_stage_descriptor_update_after_bind_sampled_images: vk12
+            .max_per_stage_descriptor_update_after_bind_sampled_images,
+        max_descriptor_set_update_after_bind_storage_images: vk12
+            .max_descriptor_set_update_after_bind_storage_images,
+        max_per_stage_descriptor_update_after_bind_storage_images: vk12
+            .max_per_stage_descriptor_update_after_bind_storage_images,
+        max_per_stage_update_after_bind_resources: vk12.max_per_stage_update_after_bind_resources,
+        max_update_after_bind_descriptors_in_all_pools: vk12
+            .max_update_after_bind_descriptors_in_all_pools,
         max_viewports: limits.max_viewports,
         timestamp_period_ns_bits: limits.timestamp_period.to_bits(),
     })

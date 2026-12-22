@@ -172,7 +172,15 @@ impl ComDispatcher for D3D12XModule {
             }
         };
         if let Some(cleanup) = outcome.cleanup {
-            cleanup.run();
+            let cleared = cleanup.run();
+            if !cleared.is_empty()
+                && let Err(err) = self
+                    .inner
+                    .tables
+                    .commit_cleared_resource_heap_slots(cleared)
+            {
+                eprintln!("uvr-hle-d3d12x: commit cleared resource heap slots failed: {err}");
+            }
         }
         outcome.host_free
     }

@@ -3,7 +3,8 @@
 use bitflags::bitflags;
 use uvr_gfx_core::{
     GLOBAL_VA_TABLE_DESCRIPTOR_SET, GpuCapabilities, GpuFeatureFlags, PipelineStageMask,
-    SAMPLER_HEAP_DESCRIPTOR_SET, ShaderStage, SubgroupControlFlags, SubgroupOperationFlags,
+    RESOURCE_HEAP_STORAGE_IMAGE_SET, SAMPLER_HEAP_DESCRIPTOR_SET, ShaderStage,
+    SubgroupControlFlags, SubgroupOperationFlags,
 };
 
 use crate::stage::WaveSize;
@@ -26,6 +27,7 @@ bitflags! {
         const GPL_FAST_LINKING = 1 << 12;
         const SHADER_RESOURCE_MIN_LOD = 1 << 13;
         const SHADER_IMAGE_INT64_ATOMICS = 1 << 14;
+        const RESOURCE_HEAP_INDEXING = 1 << 15;
     }
 }
 
@@ -103,6 +105,13 @@ impl LoweringTarget {
         }
         if caps
             .features
+            .contains(GpuFeatureFlags::RESOURCE_HEAP_INDEXING)
+            && caps.limits.max_bound_descriptor_sets > RESOURCE_HEAP_STORAGE_IMAGE_SET
+        {
+            features.insert(LoweringFeatureFlags::RESOURCE_HEAP_INDEXING);
+        }
+        if caps
+            .features
             .contains(GpuFeatureFlags::BUFFER_DEVICE_ADDRESS)
             && caps.features.contains(GpuFeatureFlags::SHADER_INT64)
             && caps.limits.max_bound_descriptor_sets > GLOBAL_VA_TABLE_DESCRIPTOR_SET
@@ -160,6 +169,12 @@ impl LoweringTarget {
     }
 
     #[must_use]
+    pub const fn supports_storage_image_formatless(&self) -> bool {
+        self.features
+            .contains(LoweringFeatureFlags::STORAGE_IMAGE_FORMATLESS)
+    }
+
+    #[must_use]
     pub const fn supports_storage_image_multisample(&self) -> bool {
         self.features
             .contains(LoweringFeatureFlags::STORAGE_IMAGE_MULTISAMPLE)
@@ -169,6 +184,12 @@ impl LoweringTarget {
     pub const fn supports_sampler_heap_indexing(&self) -> bool {
         self.features
             .contains(LoweringFeatureFlags::SAMPLER_HEAP_INDEXING)
+    }
+
+    #[must_use]
+    pub const fn supports_resource_heap_indexing(&self) -> bool {
+        self.features
+            .contains(LoweringFeatureFlags::RESOURCE_HEAP_INDEXING)
     }
 
     #[must_use]
@@ -261,8 +282,8 @@ pub(crate) mod tests {
     use uvr_gfx_core::{
         Alignment, ApiVersion, DeviceKind, DeviceLimits, DriverIdentity,
         GLOBAL_VA_TABLE_DESCRIPTOR_SET, GpuCapabilities, GpuFeatureFlags, PipelineCacheIdentity,
-        PipelineStageMask, SAMPLER_HEAP_DESCRIPTOR_SET, SubgroupCapabilities, SubgroupControlFlags,
-        SubgroupOperationFlags,
+        PipelineStageMask, RESOURCE_HEAP_STORAGE_IMAGE_SET, SAMPLER_HEAP_DESCRIPTOR_SET,
+        SubgroupCapabilities, SubgroupControlFlags, SubgroupOperationFlags,
     };
 
     use super::LoweringTarget;
@@ -328,6 +349,14 @@ pub(crate) mod tests {
                 max_push_constants_size: 256,
                 max_descriptor_set_update_after_bind_samplers: 2048,
                 max_per_stage_descriptor_update_after_bind_samplers: 2048,
+                max_descriptor_set_update_after_bind_storage_buffers: 1_000_000,
+                max_per_stage_descriptor_update_after_bind_storage_buffers: 1_000_000,
+                max_descriptor_set_update_after_bind_sampled_images: 1_000_000,
+                max_per_stage_descriptor_update_after_bind_sampled_images: 1_000_000,
+                max_descriptor_set_update_after_bind_storage_images: 1_000_000,
+                max_per_stage_descriptor_update_after_bind_storage_images: 1_000_000,
+                max_per_stage_update_after_bind_resources: 4_000_000,
+                max_update_after_bind_descriptors_in_all_pools: 4_000_000,
                 max_viewports: 16,
                 timestamp_period_ns_bits: 1.0f32.to_bits(),
             },
@@ -359,6 +388,19 @@ pub(crate) mod tests {
             SAMPLER_HEAP_DESCRIPTOR_SET + 1,
         ));
         assert!(enabled.supports_sampler_heap_indexing());
+        assert!(!enabled.supports_resource_heap_indexing());
+
+        let res_too_few = LoweringTarget::from_gpu_capabilities(&make_caps(
+            GpuFeatureFlags::RESOURCE_HEAP_INDEXING,
+            RESOURCE_HEAP_STORAGE_IMAGE_SET,
+        ));
+        assert!(!res_too_few.supports_resource_heap_indexing());
+
+        let res_enabled = LoweringTarget::from_gpu_capabilities(&make_caps(
+            GpuFeatureFlags::RESOURCE_HEAP_INDEXING,
+            RESOURCE_HEAP_STORAGE_IMAGE_SET + 1,
+        ));
+        assert!(res_enabled.supports_resource_heap_indexing());
     }
 
     #[test]

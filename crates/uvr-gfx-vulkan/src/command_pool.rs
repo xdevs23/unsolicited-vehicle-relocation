@@ -5,8 +5,12 @@ use uvr_gfx_core::{
     GfxOperation, PipelineTimestampSample, QueueRole, RecordedGpuOp, SubmissionTicket,
 };
 
-use crate::allocator::AllocatorContext;
+use crate::allocator::{AllocatorContext, VulkanAllocator};
 use crate::buffer::BufferTable;
+use crate::command_pool_slot::{
+    DoubleBufferSlot, SlotAcquisition, SlotIndex, SlotTimestampAction, select_double_buffer_slot,
+    slot_timestamp_action,
+};
 use crate::command_record::{
     BufferDescriptorLimits, NullDescriptorSupport, RecordCommandArgs, ViewportCountMode,
     finish_or_reset_timestamps, record_command_ops,
@@ -16,98 +20,10 @@ use crate::descriptor_arena::DescriptorPoolArena;
 use crate::error::VulkanError;
 use crate::image::ImageTable;
 use crate::pipeline_table::PipelineTable;
+use crate::resource_heap_set::ResourceHeapSetPool;
 use crate::sampler::{SamplerCache, SamplerDeviceCaps};
 use crate::sampler_heap_set::SamplerHeapSetPool;
 use crate::sync::{CompletionEngine, QueueStep};
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SlotIndex {
-    Front,
-    Back,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum DoubleBufferSlot {
-    Unallocated,
-    Idle,
-    InFlight(SubmissionTicket),
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SlotAcquisition {
-    Reuse(SlotIndex),
-    Allocate(SlotIndex),
-    Wait(SubmissionTicket),
-}
-
-enum PendingSlot {
-    Unallocated,
-    Busy(SubmissionTicket),
-}
-
-fn check_double_buffer_slot<F, E>(
-    slot: DoubleBufferSlot,
-    is_completed: &mut F,
-) -> Result<Option<PendingSlot>, E>
-where
-    F: FnMut(SubmissionTicket) -> Result<bool, E>,
-{
-    match slot {
-        DoubleBufferSlot::Unallocated => Ok(Some(PendingSlot::Unallocated)),
-        DoubleBufferSlot::Idle => Ok(None),
-        DoubleBufferSlot::InFlight(ticket) => {
-            if is_completed(ticket)? {
-                Ok(None)
-            } else {
-                Ok(Some(PendingSlot::Busy(ticket)))
-            }
-        }
-    }
-}
-
-fn select_double_buffer_slot<F, E>(
-    slots: [DoubleBufferSlot; 2],
-    mut is_completed: F,
-) -> Result<SlotAcquisition, E>
-where
-    F: FnMut(SubmissionTicket) -> Result<bool, E>,
-{
-    let [front, back] = slots;
-    let Some(front_pending) = check_double_buffer_slot(front, &mut is_completed)? else {
-        return Ok(SlotAcquisition::Reuse(SlotIndex::Front));
-    };
-    let Some(back_pending) = check_double_buffer_slot(back, &mut is_completed)? else {
-        return Ok(SlotAcquisition::Reuse(SlotIndex::Back));
-    };
-    Ok(match (front_pending, back_pending) {
-        (PendingSlot::Unallocated, _) => SlotAcquisition::Allocate(SlotIndex::Front),
-        (_, PendingSlot::Unallocated) => SlotAcquisition::Allocate(SlotIndex::Back),
-        (PendingSlot::Busy(t0), PendingSlot::Busy(t1)) => {
-            SlotAcquisition::Wait(if t0.point <= t1.point { t0 } else { t1 })
-        }
-    })
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SlotTimestampAction {
-    None,
-    Harvest,
-    Reset,
-}
-
-const fn slot_timestamp_action(
-    has_recorded_spans: bool,
-    timestamps_enabled: bool,
-    has_in_flight_ticket: bool,
-) -> SlotTimestampAction {
-    if !has_recorded_spans {
-        SlotTimestampAction::None
-    } else if timestamps_enabled && has_in_flight_ticket {
-        SlotTimestampAction::Harvest
-    } else {
-        SlotTimestampAction::Reset
-    }
-}
 
 struct CommandSlot {
     cmd_buf: vk::CommandBuffer,
@@ -264,10 +180,12 @@ impl RolePool {
 }
 
 pub struct SubmitResources<'a> {
+    pub allocator: &'a mut VulkanAllocator,
     pub buffers: &'a mut BufferTable,
     pub images: &'a mut ImageTable,
     pub pipelines: &'a PipelineTable,
     pub sampler_heaps: &'a mut SamplerHeapSetPool,
+    pub resource_heaps: &'a mut ResourceHeapSetPool,
     pub mesh_shader: Option<&'a ash::ext::mesh_shader::Device>,
 }
 
@@ -374,6 +292,16 @@ impl CommandSubmitter {
         (&mut self.samplers, self.config.sampler_caps)
     }
 
+    #[must_use]
+    pub const fn null_descriptor(&self) -> NullDescriptorSupport {
+        self.config.null_descriptor
+    }
+
+    #[must_use]
+    pub const fn buffer_descriptor_limits(&self) -> BufferDescriptorLimits {
+        self.config.buffer_descriptor_limits
+    }
+
     pub fn submit_ops(
         &mut self,
         ctx: &AllocatorContext<'_>,
@@ -394,6 +322,9 @@ impl CommandSubmitter {
         resources
             .sampler_heaps
             .drain_retired(ctx.device, ctx.completion)?;
+        resources
+            .resource_heaps
+            .reap_retired(ctx.device, ctx.completion)?;
         let timestamps_enabled = self.timestamps_enabled;
         let slot = match pool.acquire_slot(
             ctx.device,
@@ -408,6 +339,8 @@ impl CommandSubmitter {
         let cmd_buf = slot.cmd_buf;
 
         let mut args = RecordCommandArgs {
+            alloc_ctx: ctx,
+            allocator: resources.allocator,
             device: ctx.device,
             mesh_shader: resources.mesh_shader,
             capabilities: ctx.capabilities,
@@ -426,6 +359,7 @@ impl CommandSubmitter {
             samplers: &mut self.samplers,
             sampler_caps: config.sampler_caps,
             sampler_heaps: resources.sampler_heaps,
+            resource_heaps: resources.resource_heaps,
             descriptor_arena: &mut slot.descriptor_arena,
             buffers: resources.buffers,
             images: resources.images,
@@ -450,6 +384,14 @@ impl CommandSubmitter {
                 record.current_layout = layout;
             }
         }
+        resources
+            .resource_heaps
+            .replace_dirty_heap_images(outcome.dirty_heap_images);
+        for (heap_handle, flushed) in outcome.flushed_pending_heap_images {
+            resources
+                .resource_heaps
+                .clear_pending_layout_images(heap_handle, &flushed);
+        }
         for handle in outcome.touched_buffers {
             resources.buffers.record_ticket(handle, ticket);
         }
@@ -458,6 +400,9 @@ impl CommandSubmitter {
         }
         for handle in outcome.touched_sampler_heaps {
             resources.sampler_heaps.record_ticket(handle, ticket);
+        }
+        for handle in outcome.touched_resource_heaps {
+            resources.resource_heaps.record_ticket(handle, ticket);
         }
         resources
             .pipelines
@@ -478,7 +423,3 @@ impl CommandSubmitter {
         }
     }
 }
-
-#[cfg(test)]
-#[path = "command_pool_tests.rs"]
-mod tests;

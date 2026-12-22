@@ -3,6 +3,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+use bitflags::bitflags;
 use uvr_actor::{AskError, PublishedMap, SendError, SpawnError};
 use uvr_gfx_core::{
     ContentDigest, DrawVariantKey, DriverStatus, GfxError, GfxOperation, GraphicsDevice,
@@ -136,6 +137,17 @@ pub enum LibraryKind {
     FragmentOutput,
 }
 
+bitflags! {
+    #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+    pub struct PipelineLayoutFlags: u8 {
+        const SAMPLER_HEAP = 1 << 0;
+        const GLOBAL_VA_TABLE = 1 << 1;
+        const BUFFER_STRIDE_TABLE = 1 << 2;
+        const RESOURCE_HEAP = 1 << 3;
+        const RESOURCE_HEAP_STRIDE_TABLE = 1 << 4;
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PipelineMetadata {
     pub descriptor_slot_count: u32,
@@ -143,9 +155,7 @@ pub struct PipelineMetadata {
     pub table_slot_limits: Vec<(u32, u32)>,
     pub sampler_table_slot_limits: Vec<(u32, u32)>,
     pub inline_samplers: Vec<InlineSamplerBinding>,
-    pub uses_sampler_heap: bool,
-    pub uses_global_va_table: bool,
-    pub uses_buffer_stride_table: bool,
+    pub layout_flags: PipelineLayoutFlags,
     pub compute_workgroup_size: Option<[u32; 3]>,
 }
 

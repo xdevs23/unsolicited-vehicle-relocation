@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: MIT
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::slice;
 
 use ash::vk;
 use uvr_gfx_core::{
     BindDescriptorsOp, DescriptorBindingKind, DescriptorBindingShape, DescriptorBindingSpec,
-    DescriptorResourceRef,
+    DescriptorResourceRef, GLOBAL_VA_TABLE_DESCRIPTOR_SET, RESOURCE_HEAP_STRIDE_BINDING,
 };
 
 use crate::command_descriptors::{
@@ -14,7 +15,11 @@ use crate::command_descriptors::{
     transition_resolved_descriptor_images,
 };
 use crate::command_record::{NullDescriptorSupport, RecordState};
-use crate::descriptor_arena::{DESCRIPTOR_TYPE_COUNT, descriptor_kind_slot};
+use crate::command_resource_heap::{
+    classify_descriptor_sets, flush_resource_heap_image_layouts,
+    needs_auto_resource_heap_stride_binding, resolve_auto_stride_descriptor,
+    resolve_variable_descriptor_set,
+};
 use crate::error::VulkanError;
 use crate::pipeline_formats::map_descriptor_type;
 
@@ -33,7 +38,7 @@ struct DescriptorWriteEntry {
     payload: DescriptorPayload,
 }
 
-fn make_buffer_descriptor_info(
+pub(crate) fn make_buffer_descriptor_info(
     vk_buf: vk::Buffer,
     buf_size: u64,
     offset: u64,
@@ -93,13 +98,16 @@ fn make_image_descriptor_info(
 ) -> Result<Option<vk::DescriptorImageInfo>, VulkanError> {
     let (view, stored_layout, tickets) = {
         let img = rec.images.get_mut(image)?;
+        let expected_view_kind = entry
+            .image_view_kind
+            .or_else(|| view_spec.and_then(|v| v.view_kind));
         let view = if entry.kind == DescriptorBindingKind::SampledTexture {
             img.get_or_create_sampled_view(
                 rec.device,
                 image,
                 view_spec,
                 entry.image_component_type,
-                entry.image_view_kind,
+                expected_view_kind,
             )?
         } else {
             img.get_or_create_storage_view(
@@ -107,7 +115,7 @@ fn make_image_descriptor_info(
                 image,
                 view_spec,
                 entry.image_component_type,
-                entry.image_view_kind,
+                expected_view_kind,
             )?
         };
         (view, img.current_layout, img.tickets)
@@ -339,6 +347,32 @@ fn backfill_missing_descriptors(
     }
 }
 
+fn write_descriptor_payloads(
+    device: &ash::Device,
+    sets: &[vk::DescriptorSet],
+    payloads: &[DescriptorWriteEntry],
+) {
+    if payloads.is_empty() {
+        return;
+    }
+    let vk_writes: Vec<vk::WriteDescriptorSet<'_>> = payloads
+        .iter()
+        .map(|entry| {
+            let base = vk::WriteDescriptorSet::default()
+                .dst_set(sets[entry.set_idx])
+                .dst_binding(entry.binding)
+                .dst_array_element(entry.array_element)
+                .descriptor_type(entry.descriptor_type);
+            match &entry.payload {
+                DescriptorPayload::Buffer(info) => base.buffer_info(slice::from_ref(info)),
+                DescriptorPayload::Image(info) => base.image_info(slice::from_ref(info)),
+            }
+        })
+        .collect();
+    // SAFETY: All descriptor sets, buffers, image views, and `payloads` outlive `update_descriptor_sets`.
+    unsafe { device.update_descriptor_sets(&vk_writes, &[]) };
+}
+
 pub fn record_bind_descriptors(
     rec: &mut RecordState<'_>,
     bind: &BindDescriptorsOp,
@@ -348,34 +382,37 @@ pub fn record_bind_descriptors(
         return Ok(());
     }
     let set_count = bundle.set_layouts.len();
-    let mut is_variable_set = vec![false; set_count];
-    let mut type_counts = [0u32; DESCRIPTOR_TYPE_COUNT];
-    for spec in &bundle.bindings {
-        if let Ok(set_idx) = usize::try_from(spec.set)
-            && set_idx < set_count
-        {
-            match spec.shape {
-                DescriptorBindingShape::VariableUpdateAfterBind { .. } => {
-                    is_variable_set[set_idx] = true;
-                }
-                DescriptorBindingShape::Fixed => {
-                    let slot = descriptor_kind_slot(spec.kind);
-                    type_counts[slot] = type_counts[slot].saturating_add(spec.count.max(1));
-                }
-            }
-        }
-    }
+    let (variable_routes, type_counts) = classify_descriptor_sets(&bundle.bindings, set_count)?;
 
+    let auto_stride = needs_auto_resource_heap_stride_binding(&bundle.bindings, &bind.writes);
+    let resolve_specs: Cow<'_, [DescriptorBindingSpec]> = if auto_stride {
+        Cow::Owned(
+            bundle
+                .bindings
+                .iter()
+                .copied()
+                .filter(|spec| {
+                    !(spec.set == GLOBAL_VA_TABLE_DESCRIPTOR_SET
+                        && spec.binding == RESOURCE_HEAP_STRIDE_BINDING)
+                })
+                .collect(),
+        )
+    } else {
+        Cow::Borrowed(&bundle.bindings)
+    };
     let resolved =
-        resolve_descriptor_bindings_for_images(&bundle.bindings, &bind.writes, rec.images);
+        resolve_descriptor_bindings_for_images(resolve_specs.as_ref(), &bind.writes, rec.images);
     if !rec.in_render_pass {
         transition_resolved_descriptor_images(rec, &resolved, &[])?;
+        if let Some(heap_handle) = bind.resource_heap {
+            flush_resource_heap_image_layouts(rec, heap_handle, &[])?;
+        }
     }
 
     let mut fixed_indices = Vec::with_capacity(set_count);
     let mut fixed_layouts = Vec::with_capacity(set_count);
     for (set_idx, &layout) in bundle.set_layouts.iter().enumerate() {
-        if !is_variable_set[set_idx] {
+        if variable_routes[set_idx].is_none() {
             fixed_indices.push(set_idx);
             fixed_layouts.push(layout);
         }
@@ -388,25 +425,28 @@ pub fn record_bind_descriptors(
     for (set_idx, set) in fixed_indices.into_iter().zip(fixed_sets) {
         sets[set_idx] = set;
     }
-    for (set_idx, &variable) in is_variable_set.iter().enumerate() {
-        if !variable {
-            continue;
+    let mut cached_resource_sets = None;
+    for (set_idx, &route) in variable_routes.iter().enumerate() {
+        if let Some(route) = route {
+            sets[set_idx] =
+                resolve_variable_descriptor_set(rec, bind, route, &mut cached_resource_sets)?;
         }
-        let vk_set = if let Some(heap_handle) = bind.sampler_heap {
-            let set = rec.sampler_heaps.get_set(heap_handle)?;
-            rec.touched_sampler_heaps.push(heap_handle);
-            set
-        } else {
-            rec.sampler_heaps.get_or_create_fallback(
-                rec.device,
-                rec.capabilities,
-                rec.default_sampler,
-            )?
-        };
-        sets[set_idx] = vk_set;
     }
 
     let mut payloads = collect_descriptor_payloads(rec, &resolved, sets.len())?;
+    if auto_stride
+        && let Ok(stride_set_idx) = usize::try_from(GLOBAL_VA_TABLE_DESCRIPTOR_SET)
+        && stride_set_idx < sets.len()
+    {
+        let stride_info = resolve_auto_stride_descriptor(rec, bind, &mut cached_resource_sets)?;
+        payloads.push(DescriptorWriteEntry {
+            set_idx: stride_set_idx,
+            binding: RESOURCE_HEAP_STRIDE_BINDING,
+            array_element: 0,
+            descriptor_type: vk::DescriptorType::STORAGE_BUFFER,
+            payload: DescriptorPayload::Buffer(stride_info),
+        });
+    }
     backfill_missing_descriptors(
         &bundle.bindings,
         sets.len(),
@@ -414,25 +454,7 @@ pub fn record_bind_descriptors(
         rec.null_descriptor.is_enabled(),
         &mut payloads,
     );
-
-    if !payloads.is_empty() {
-        let vk_writes: Vec<vk::WriteDescriptorSet<'_>> = payloads
-            .iter()
-            .map(|entry| {
-                let base = vk::WriteDescriptorSet::default()
-                    .dst_set(sets[entry.set_idx])
-                    .dst_binding(entry.binding)
-                    .dst_array_element(entry.array_element)
-                    .descriptor_type(entry.descriptor_type);
-                match &entry.payload {
-                    DescriptorPayload::Buffer(info) => base.buffer_info(slice::from_ref(info)),
-                    DescriptorPayload::Image(info) => base.image_info(slice::from_ref(info)),
-                }
-            })
-            .collect();
-        // SAFETY: All descriptor sets, buffers, image views, and `payloads` outlive `update_descriptor_sets`.
-        unsafe { rec.device.update_descriptor_sets(&vk_writes, &[]) };
-    }
+    write_descriptor_payloads(rec.device, &sets, &payloads);
 
     let bind_point = if bind.is_compute {
         vk::PipelineBindPoint::COMPUTE

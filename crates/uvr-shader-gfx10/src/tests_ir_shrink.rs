@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use uvr_shader_core::{
     AtomicOp, BinaryOp, BlockId, ComparePredicate, IrBlock, IrInst, IrModule, IrOp, IrType,
-    RootArgumentLayout, ScalarType, ShaderStage, SubgroupOp, ValueId, WaveSize,
+    ResourceRef, RootArgumentLayout, ScalarType, ShaderStage, SubgroupOp, ValueId, WaveSize,
 };
 
 use crate::ir_dce::eliminate_dead_instructions;
@@ -403,7 +403,7 @@ fn folds_integer_bitor_identities_and_all_ones_saveexec() {
         result: None,
         result_type: IrType::Void,
         op: IrOp::BufferStore {
-            binding_index: 0,
+            buffer: ResourceRef::Binding(0),
             byte_offset: ValueId(off),
             value: ValueId(val),
             predicate: None,

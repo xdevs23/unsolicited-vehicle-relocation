@@ -1,13 +1,14 @@
 // SPDX-License-Identifier: MIT
 
 use uvr_shader_core::{
-    BinaryOp, BlockId, ComparePredicate, IrOp, IrType, ScalarType, ShaderError, SubgroupOp,
-    ValueId, WaveSize,
+    BinaryOp, BlockId, ComparePredicate, IrOp, IrType, ResourceRef, ScalarType, ShaderError,
+    SubgroupOp, ValueId, WaveSize,
 };
 
 use crate::lift::LiftContext;
+use crate::lift_bindings::ResourceChoices;
 use crate::lift_bvh_intersect::{BvhEmit, INVALID_NODE_ID, RayInputs, Vec3};
-use crate::lift_dispatch::{dispatch_bindings, ensure_loop_header_pre_split};
+use crate::lift_dispatch::{dispatch_resource, ensure_loop_header_pre_split};
 use crate::lift_image::{MimgArgs, read_vaddr_scalar};
 use crate::lift_vop_ext::{emit_cmp, emit_sel};
 use crate::opcodes::MIMG_OP_IMAGE_BVH64_INTERSECT_RAY;
@@ -140,10 +141,10 @@ fn emit_wave64_guarded_stage(
     )
 }
 
-fn emit_bvh_for_binding(
+fn emit_bvh_for_buffer(
     ctx: &mut LiftContext<'_>,
     cur_block: &mut BlockId,
-    binding: u32,
+    buffer: ResourceRef,
     ray: &RayInputs,
 ) -> Result<[ValueId; 4], ShaderError> {
     ensure_loop_header_pre_split(ctx, cur_block)?;
@@ -173,14 +174,14 @@ fn emit_bvh_for_binding(
         let invalid = ctx.ssa.emit_const(ScalarType::U32, INVALID_NODE_ID);
         let acc = [invalid; 4];
         let acc = emit_wave64_guarded_stage(ctx, cur_block, is_tri, node_offset, acc, |e, off| {
-            e.intersect_triangle(binding, off, node_type, ray)
+            e.intersect_triangle(buffer, off, node_type, ray)
         })?;
         let acc =
             emit_wave64_guarded_stage(ctx, cur_block, is_box16, node_offset, acc, |e, off| {
-                e.intersect_box16(binding, off, ray)
+                e.intersect_box16(buffer, off, ray)
             })?;
         return emit_wave64_guarded_stage(ctx, cur_block, is_box32, node_offset, acc, |e, off| {
-            e.intersect_box32(binding, off, ray)
+            e.intersect_box32(buffer, off, ray)
         });
     }
 
@@ -190,7 +191,7 @@ fn emit_bvh_for_binding(
         is_tri,
         |ctx, blk| {
             let mut emit = BvhEmit { ctx, block: *blk };
-            Ok(emit.intersect_triangle(binding, node_offset, node_type, ray))
+            Ok(emit.intersect_triangle(buffer, node_offset, node_type, ray))
         },
         |ctx, blk| {
             branch_u32x4(
@@ -199,7 +200,7 @@ fn emit_bvh_for_binding(
                 is_box16,
                 |ctx, b16| {
                     let mut emit = BvhEmit { ctx, block: *b16 };
-                    Ok(emit.intersect_box16(binding, node_offset, ray))
+                    Ok(emit.intersect_box16(buffer, node_offset, ray))
                 },
                 |ctx, after| {
                     branch_u32x4(
@@ -208,7 +209,7 @@ fn emit_bvh_for_binding(
                         is_box32,
                         |ctx, b32| {
                             let mut emit = BvhEmit { ctx, block: *b32 };
-                            Ok(emit.intersect_box32(binding, node_offset, ray))
+                            Ok(emit.intersect_box32(buffer, node_offset, ray))
                         },
                         |ctx, _| Ok([ctx.ssa.emit_const(ScalarType::U32, INVALID_NODE_ID); 4]),
                     )
@@ -222,16 +223,16 @@ pub fn lift_mimg_bvh_intersect_ray(
     ctx: &mut LiftContext<'_>,
     cur_block: &mut BlockId,
     args: &MimgArgs<'_>,
-    buffer_bindings: &[u32],
+    buffer_choices: &ResourceChoices,
 ) -> Result<(), ShaderError> {
     let ray = read_ray_inputs(ctx, *cur_block, args);
-    dispatch_bindings(
+    dispatch_resource(
         ctx,
         cur_block,
         args.srsrc,
-        buffer_bindings,
-        |ctx, blk, binding_index| {
-            let results = emit_bvh_for_binding(ctx, blk, binding_index, &ray)?;
+        buffer_choices,
+        |ctx, blk, buffer| {
+            let results = emit_bvh_for_buffer(ctx, blk, buffer, &ray)?;
             let mut dst_idx = 0u8;
             for (comp, &val) in results.iter().enumerate() {
                 if ((args.dmask >> comp) & 1) != 0 {

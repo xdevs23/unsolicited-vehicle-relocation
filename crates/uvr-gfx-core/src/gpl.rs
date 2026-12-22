@@ -9,6 +9,10 @@ use uvr_registry_core::Capability;
 
 use crate::GraphicsDevice;
 use crate::error::GfxError;
+pub use crate::heap::{
+    ResourceHeapSetHandle, ResourceHeapSlot, ResourceHeapUpdate, SamplerHeapSetHandle,
+    SamplerHeapUpdate,
+};
 use crate::pipeline::{
     ContentDigest, DrawVariantKey, IndexStripCut, InputElementSummary, PipelineBlendSummary,
     PipelineDepthStencilSummary, PipelineRasterizerSummary, PipelineStageMask,
@@ -81,27 +85,6 @@ impl fmt::Display for PipelineHandle {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct SamplerHeapSetHandle(NonZeroU64);
-
-impl SamplerHeapSetHandle {
-    #[must_use]
-    pub const fn new(value: NonZeroU64) -> Self {
-        Self(value)
-    }
-
-    #[must_use]
-    pub const fn get(self) -> u64 {
-        self.0.get()
-    }
-}
-
-impl fmt::Display for SamplerHeapSetHandle {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "sampler_heap_set#{}", self.0)
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CreatedPipeline {
     pub handle: PipelineHandle,
@@ -170,12 +153,6 @@ pub enum DescriptorBindingShape {
     VariableUpdateAfterBind {
         max_count: u32,
     },
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct SamplerHeapUpdate {
-    pub index: u32,
-    pub sampler: SamplerDesc,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -436,6 +413,14 @@ pub trait PipelineResolver: Send + Sync {
     fn pipeline_uses_global_va_table(&self, handle: PipelineHandle) -> bool;
 
     fn pipeline_uses_buffer_stride_table(&self, _handle: PipelineHandle) -> bool {
+        false
+    }
+
+    fn pipeline_uses_resource_heap(&self, _handle: PipelineHandle) -> bool {
+        false
+    }
+
+    fn pipeline_uses_resource_heap_stride_table(&self, _handle: PipelineHandle) -> bool {
         false
     }
 

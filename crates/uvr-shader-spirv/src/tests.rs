@@ -8,7 +8,7 @@ use uvr_registry_core::LayerStore;
 use uvr_shader_core::{
     BinaryOp, BindingCount, BlockId, BuiltInKind, ComparePredicate, EmissionErrorKind, IrBlock,
     IrInst, IrModule, IrOp, IrType, LoweringFeatureFlags, LoweringTarget, MemoryScope,
-    ResourceBinding, ResourceKind, ScalarType, ShaderError, ShaderStage, SpirvBinary,
+    ResourceBinding, ResourceKind, ResourceRef, ScalarType, ShaderError, ShaderStage, SpirvBinary,
     SpirvEmitterSlot, SubgroupOp, ValueId, WaveSize,
 };
 
@@ -135,7 +135,7 @@ fn build_wave_compute_module(wave_size: WaveSize, workgroup_size: [u32; 3]) -> I
                     },
                 ),
                 void_op(IrOp::BufferStore {
-                    binding_index: 0,
+                    buffer: ResourceRef::Binding(0),
                     byte_offset: ValueId(5),
                     value: ValueId(4),
                     predicate: Some(ValueId(2)),
@@ -431,7 +431,7 @@ fn build_loop_blocks(u32_t: IrType, vec3_u32: IrType) -> Vec<IrBlock> {
                     },
                 ),
                 void_op(IrOp::BufferStore {
-                    binding_index: 0,
+                    buffer: ResourceRef::Binding(0),
                     byte_offset: ValueId(5),
                     value: ValueId(9),
                     predicate: None,

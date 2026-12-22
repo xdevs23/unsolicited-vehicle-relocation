@@ -15,6 +15,7 @@ pub enum MemoryRole {
     GpuOnly,
     Upload,
     Readback,
+    Dynamic,
 }
 
 impl fmt::Display for MemoryRole {
@@ -23,6 +24,7 @@ impl fmt::Display for MemoryRole {
             Self::GpuOnly => "gpu_only",
             Self::Upload => "upload",
             Self::Readback => "readback",
+            Self::Dynamic => "dynamic",
         };
         f.write_str(label)
     }
@@ -112,6 +114,13 @@ pub struct BufferUploadSlice<'a> {
     pub dst: BufferHandle,
     pub dst_offset: u64,
     pub data: &'a [u8],
+}
+
+#[derive(Debug, Clone)]
+pub struct OwnedBufferUploadSlice {
+    pub dst: BufferHandle,
+    pub dst_offset: u64,
+    pub data: Vec<u8>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

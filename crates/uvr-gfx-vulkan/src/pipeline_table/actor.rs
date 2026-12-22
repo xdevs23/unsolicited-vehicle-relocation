@@ -12,8 +12,9 @@ use uvr_gfx_core::{
 };
 
 use super::bundles::PipelineBundleTable;
-use super::pin::{AcquiredBuildInputs, PipelineTableState, pipe_err};
-use super::scheduler::{ExportCheckout, MergedExportCache, PinScheduler, PinnedSeed, WorkerCache};
+pub(super) use super::commands::PipelineTableCommand;
+use super::pin::{PipelineTableState, pipe_err};
+use super::scheduler::{MergedExportCache, PinScheduler, WorkerCache};
 use crate::error::VulkanError;
 use crate::pipeline_layout::PipelineBundle;
 use crate::pipeline_retire::{
@@ -21,83 +22,6 @@ use crate::pipeline_retire::{
 };
 use crate::queue_tickets::QueueTicketSet;
 use crate::sync::CompletionProbe;
-
-pub(super) enum PipelineTableCommand {
-    AcquireImport {
-        reply: ReplySender<Result<Option<PinnedSeed>, VulkanError>>,
-    },
-    FinishImport {
-        new_cache: Option<vk::PipelineCache>,
-        pinned_prev_seed_id: Option<u64>,
-        reply: ReplySender<ReadyPipelineDestroys>,
-    },
-    AcquireBuildPin {
-        layout_handle: PipelineLayoutHandle,
-        library_handles: Vec<PipelineLibraryHandle>,
-        reply: ReplySender<Result<AcquiredBuildInputs, VulkanError>>,
-    },
-    ReleaseBuildPin {
-        layout_handle: PipelineLayoutHandle,
-        library_handles: Vec<PipelineLibraryHandle>,
-        worker_cache: Option<WorkerCache>,
-        pinned_seed_id: Option<u64>,
-        reply: ReplySender<ReadyPipelineDestroys>,
-    },
-    AcquireCacheExport {
-        reply: ReplySender<Result<ExportCheckout, VulkanError>>,
-    },
-    ReturnExportWorkers {
-        workers: Vec<WorkerCache>,
-        reply: ReplySender<()>,
-    },
-    ReleaseCacheExport {
-        merged_cache: Option<MergedExportCache>,
-        remaining_workers: Vec<WorkerCache>,
-        pinned_seed_id: Option<u64>,
-        reply: ReplySender<ReadyPipelineDestroys>,
-    },
-    NoteSubmission {
-        touched: Vec<PipelineHandle>,
-        ticket: SubmissionTicket,
-    },
-    DrainRetired {
-        probe: CompletionProbe,
-        reply: ReplySender<Result<ReadyPipelineDestroys, VulkanError>>,
-    },
-    InsertLayout {
-        layout: vk::PipelineLayout,
-        set_layouts: Vec<vk::DescriptorSetLayout>,
-        bindings: Vec<DescriptorBindingSpec>,
-        push_constant_bytes: u32,
-        reply: ReplySender<Result<PipelineLayoutHandle, VulkanError>>,
-    },
-    RetireLayout {
-        probe: CompletionProbe,
-        handle: PipelineLayoutHandle,
-        reply: ReplySender<Result<ReadyPipelineDestroys, VulkanError>>,
-    },
-    InsertLibrary {
-        pipeline: vk::Pipeline,
-        reply: ReplySender<Result<PipelineLibraryHandle, VulkanError>>,
-    },
-    RetireLibrary {
-        handle: PipelineLibraryHandle,
-        reply: ReplySender<Result<ReadyPipelineDestroys, VulkanError>>,
-    },
-    RegisterPipeline {
-        pipeline: vk::Pipeline,
-        layout_handle: PipelineLayoutHandle,
-        reply: ReplySender<Result<PipelineHandle, VulkanError>>,
-    },
-    RetirePipeline {
-        probe: CompletionProbe,
-        handle: PipelineHandle,
-        reply: ReplySender<Result<ReadyPipelineDestroys, VulkanError>>,
-    },
-    DestroyAll {
-        reply: ReplySender<ReadyPipelineDestroys>,
-    },
-}
 
 pub(super) struct PipelineTableActor {
     state: PipelineTableState,
@@ -127,6 +51,7 @@ impl PipelineTableActor {
         &mut self,
         pipeline: vk::Pipeline,
         layout_handle: PipelineLayoutHandle,
+        writes_depth_stencil: bool,
     ) -> Result<PipelineHandle, VulkanError> {
         if self.scheduler.is_destroying() {
             return Err(VulkanError::actor_stopped(GfxActorRole::PipelineTable));
@@ -142,6 +67,7 @@ impl PipelineTableActor {
             set_layouts: layout_rec.set_layouts.clone(),
             bindings: layout_rec.bindings.clone(),
             push_constant_bytes: layout_rec.push_constant_bytes,
+            writes_depth_stencil,
         };
         let handle = self.state.alloc_pipeline_handle()?;
         self.state.stores.pipelines.extend([(
@@ -218,6 +144,7 @@ impl PipelineTableActor {
     fn handle_insert_library(
         &mut self,
         pipeline: vk::Pipeline,
+        writes_depth_stencil: bool,
     ) -> Result<PipelineLibraryHandle, VulkanError> {
         if self.scheduler.is_destroying() {
             return Err(VulkanError::actor_stopped(GfxActorRole::PipelineTable));
@@ -227,6 +154,7 @@ impl PipelineTableActor {
                 handle,
                 PipelineLibraryRecord {
                     pipeline,
+                    writes_depth_stencil,
                     active_builds: 0,
                 },
             )]);
@@ -349,6 +277,61 @@ impl PipelineTableActor {
             );
         }
     }
+    fn handle_table_entry_command(
+        &mut self,
+        message: PipelineTableCommand,
+    ) -> Option<PipelineTableCommand> {
+        match message {
+            PipelineTableCommand::NoteSubmission { touched, ticket } => {
+                self.handle_note_submission(touched, ticket);
+            }
+            PipelineTableCommand::DrainRetired { probe, reply } => {
+                reply.send(self.handle_drain_retired(&probe));
+            }
+            PipelineTableCommand::InsertLayout {
+                layout,
+                set_layouts,
+                bindings,
+                push_constant_bytes,
+                reply,
+            } => reply.send(self.handle_insert_layout(
+                layout,
+                set_layouts,
+                bindings,
+                push_constant_bytes,
+            )),
+            PipelineTableCommand::RetireLayout {
+                probe,
+                handle,
+                reply,
+            } => reply.send(self.handle_retire_layout(&probe, handle)),
+            PipelineTableCommand::InsertLibrary {
+                pipeline,
+                writes_depth_stencil,
+                reply,
+            } => reply.send(self.handle_insert_library(pipeline, writes_depth_stencil)),
+            PipelineTableCommand::RetireLibrary { handle, reply } => {
+                reply.send(self.state.stores.retire_library(handle));
+            }
+            PipelineTableCommand::RegisterPipeline {
+                pipeline,
+                layout_handle,
+                writes_depth_stencil,
+                reply,
+            } => reply.send(self.handle_register_pipeline(
+                pipeline,
+                layout_handle,
+                writes_depth_stencil,
+            )),
+            PipelineTableCommand::RetirePipeline {
+                probe,
+                handle,
+                reply,
+            } => reply.send(self.handle_retire_pipeline(&probe, handle)),
+            other => return Some(other),
+        }
+        None
+    }
 }
 
 impl Drop for PipelineTableActor {
@@ -361,6 +344,9 @@ impl Actor for PipelineTableActor {
     type Message = PipelineTableCommand;
 
     fn handle(&mut self, message: Self::Message) -> Flow {
+        let Some(message) = self.handle_table_entry_command(message) else {
+            return Flow::Continue;
+        };
         match message {
             PipelineTableCommand::AcquireImport { reply } => {
                 self.scheduler.acquire_import(reply);
@@ -414,50 +400,19 @@ impl Actor for PipelineTableActor {
                     reply,
                 );
             }
-            PipelineTableCommand::NoteSubmission { touched, ticket } => {
-                self.handle_note_submission(touched, ticket);
-            }
-            PipelineTableCommand::DrainRetired { probe, reply } => {
-                reply.send(self.handle_drain_retired(&probe));
-            }
-            PipelineTableCommand::InsertLayout {
-                layout,
-                set_layouts,
-                bindings,
-                push_constant_bytes,
-                reply,
-            } => reply.send(self.handle_insert_layout(
-                layout,
-                set_layouts,
-                bindings,
-                push_constant_bytes,
-            )),
-            PipelineTableCommand::RetireLayout {
-                probe,
-                handle,
-                reply,
-            } => reply.send(self.handle_retire_layout(&probe, handle)),
-            PipelineTableCommand::InsertLibrary { pipeline, reply } => {
-                reply.send(self.handle_insert_library(pipeline));
-            }
-            PipelineTableCommand::RetireLibrary { handle, reply } => {
-                reply.send(self.state.stores.retire_library(handle));
-            }
-            PipelineTableCommand::RegisterPipeline {
-                pipeline,
-                layout_handle,
-                reply,
-            } => reply.send(self.handle_register_pipeline(pipeline, layout_handle)),
-            PipelineTableCommand::RetirePipeline {
-                probe,
-                handle,
-                reply,
-            } => reply.send(self.handle_retire_pipeline(&probe, handle)),
             PipelineTableCommand::DestroyAll { reply } => {
                 if let Some(ready_reply) = self.scheduler.begin_destroy_all(reply) {
                     return self.finish_destroy_all(ready_reply);
                 }
             }
+            PipelineTableCommand::NoteSubmission { .. }
+            | PipelineTableCommand::DrainRetired { .. }
+            | PipelineTableCommand::InsertLayout { .. }
+            | PipelineTableCommand::RetireLayout { .. }
+            | PipelineTableCommand::InsertLibrary { .. }
+            | PipelineTableCommand::RetireLibrary { .. }
+            | PipelineTableCommand::RegisterPipeline { .. }
+            | PipelineTableCommand::RetirePipeline { .. } => unreachable!(),
         }
         Flow::Continue
     }

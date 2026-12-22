@@ -13,7 +13,7 @@ use uvr_shader_core::{
     ResourceBinding, ResourceKind, ShaderError, UserSgprLayout, WaveSize,
 };
 
-use crate::compile::{CompiledStageEntry, build_pipeline_layout_desc};
+use crate::compile::{CompiledStageEntry, LayoutHeapCaps, build_pipeline_layout_desc};
 use crate::register;
 use crate::resolver::Tier1PipelineResolver;
 use crate::tests_fixtures::{
@@ -128,7 +128,14 @@ fn buffer_stride_table_maps_to_set5_binding1_and_sets_pipeline_flag() {
         vertex_inputs: Vec::new(),
         workgroup_size: [64, 1, 1],
     };
-    let Ok(layout_desc) = build_pipeline_layout_desc(&[&stage], false) else {
+    let Ok(layout_desc) = build_pipeline_layout_desc(
+        &[&stage],
+        LayoutHeapCaps {
+            mesh_shaders: false,
+            task_shaders: false,
+            max_resource_heap_descriptors: 0,
+        },
+    ) else {
         panic!("buffer stride table layout desc must succeed");
     };
     assert!(layout_desc.bindings.iter().any(|b| {

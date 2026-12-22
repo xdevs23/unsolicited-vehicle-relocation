@@ -65,6 +65,9 @@ pub enum IrErrorKind {
     InvalidSamplerHeapOffset {
         offset: i32,
     },
+    InvalidResourceHeapOffset {
+        offset: i32,
+    },
     ScalarReadOfDescriptorHandle,
 }
 
@@ -77,6 +80,7 @@ pub enum EmissionErrorKind {
     UnsupportedPrecision,
     UnsupportedStage,
     UnsupportedSamplerHeapIndexing,
+    UnsupportedResourceHeapIndexing,
     UnsupportedMinLod,
     UnsupportedImageInt64Atomics,
     UnsupportedGlobalMemory,
@@ -255,6 +259,13 @@ fn fmt_ir_error(f: &mut fmt::Formatter<'_>, block: BlockId, reason: IrErrorKind)
                 block.0
             )
         }
+        IrErrorKind::InvalidResourceHeapOffset { offset } => {
+            write!(
+                f,
+                "unaligned resource heap offset {offset} in block {}",
+                block.0
+            )
+        }
         IrErrorKind::ScalarReadOfDescriptorHandle => {
             write!(f, "scalar read of descriptor handle in block {}", block.0)
         }
@@ -301,6 +312,12 @@ fn fmt_emission_error(
             write!(
                 f,
                 "failed to emit {stage} shader: target GPU lacks sampler heap indexing support"
+            )
+        }
+        EmissionErrorKind::UnsupportedResourceHeapIndexing => {
+            write!(
+                f,
+                "failed to emit {stage} shader: target GPU lacks resource heap indexing support"
             )
         }
         EmissionErrorKind::UnsupportedMinLod => {

@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MIT
 
 pub use crate::ir_image::{
-    ImageConstOffset, ImageDim, ImageOffset, ImageSampleLod, IndexUniformity, SamplerRef,
+    ImageConstOffset, ImageDim, ImageOffset, ImageSampleLod, IndexUniformity, ResourceRef,
+    SamplerRef,
 };
 use crate::stage::{InterpolationMode, MeshContract, ResourceBinding, ShaderStage, WaveSize};
 use crate::user_data::RootArgumentLayout;
@@ -221,28 +222,28 @@ pub enum IrOp {
         args: Vec<ValueId>,
     },
     BufferLoad {
-        binding_index: u32,
+        buffer: ResourceRef,
         byte_offset: ValueId,
     },
     BufferStride {
-        binding_index: u32,
+        buffer: ResourceRef,
         fallback_stride: u32,
     },
     BufferStore {
-        binding_index: u32,
+        buffer: ResourceRef,
         byte_offset: ValueId,
         value: ValueId,
         predicate: Option<ValueId>,
     },
     BufferAtomic {
         op: AtomicOp,
-        binding_index: u32,
+        buffer: ResourceRef,
         byte_offset: ValueId,
         value: ValueId,
         predicate: Option<ValueId>,
     },
     BufferAtomicCompareExchange {
-        binding_index: u32,
+        buffer: ResourceRef,
         byte_offset: ValueId,
         comparator: ValueId,
         value: ValueId,
@@ -269,7 +270,7 @@ pub enum IrOp {
         predicate: Option<ValueId>,
     },
     ImageSample {
-        texture_binding: u32,
+        texture: ResourceRef,
         sampler: SamplerRef,
         dim: ImageDim,
         coords: ValueId,
@@ -279,7 +280,7 @@ pub enum IrOp {
         min_lod: Option<ValueId>,
     },
     ImageGather {
-        texture_binding: u32,
+        texture: ResourceRef,
         sampler: SamplerRef,
         dim: ImageDim,
         coords: ValueId,
@@ -288,24 +289,24 @@ pub enum IrOp {
         offset: ImageOffset,
     },
     ImageQuerySize {
-        texture_binding: u32,
+        texture: ResourceRef,
         dim: ImageDim,
         lod: ValueId,
     },
     ImageQueryLod {
-        texture_binding: u32,
+        texture: ResourceRef,
         sampler: SamplerRef,
         dim: ImageDim,
         coords: ValueId,
     },
     ImageLoad {
-        texture_binding: u32,
+        texture: ResourceRef,
         dim: ImageDim,
         coords: ValueId,
         sample: Option<ValueId>,
     },
     ImageStore {
-        texture_binding: u32,
+        texture: ResourceRef,
         dim: ImageDim,
         coords: ValueId,
         sample: Option<ValueId>,
@@ -314,7 +315,7 @@ pub enum IrOp {
     },
     ImageAtomic {
         op: AtomicOp,
-        texture_binding: u32,
+        texture: ResourceRef,
         dim: ImageDim,
         coords: ValueId,
         sample: Option<ValueId>,
@@ -322,7 +323,7 @@ pub enum IrOp {
         predicate: Option<ValueId>,
     },
     ImageAtomicCompareExchange {
-        texture_binding: u32,
+        texture: ResourceRef,
         dim: ImageDim,
         coords: ValueId,
         sample: Option<ValueId>,

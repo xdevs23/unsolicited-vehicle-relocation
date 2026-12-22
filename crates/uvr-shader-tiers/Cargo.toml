@@ -10,6 +10,7 @@ role = "implementation"
 layer = "shader"
 
 [dependencies]
+bitflags.workspace = true
 blake3.workspace = true
 procfs.workspace = true
 rustix.workspace = true

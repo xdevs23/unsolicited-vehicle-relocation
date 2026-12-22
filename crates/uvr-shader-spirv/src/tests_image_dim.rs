@@ -4,8 +4,8 @@ use rspirv::dr::Operand;
 use spirv::{Capability, Dim, Op};
 use uvr_shader_core::{
     BlockId, ImageConstOffset, ImageDim, ImageOffset, ImageSampleLod, IrBlock, IrInst, IrModule,
-    IrOp, IrType, ResourceBinding, ResourceKind, SamplerAddressMode, SamplerBorderColor,
-    SamplerDesc, SamplerFilter, ScalarType, ShaderStage, ValueId, WaveSize,
+    IrOp, IrType, ResourceBinding, ResourceKind, ResourceRef, SamplerAddressMode,
+    SamplerBorderColor, SamplerDesc, SamplerFilter, ScalarType, ShaderStage, ValueId, WaveSize,
 };
 
 use crate::tests::{
@@ -52,7 +52,7 @@ pub(super) fn sample_op(
     const_offset: Option<ImageConstOffset>,
 ) -> IrOp {
     IrOp::ImageSample {
-        texture_binding,
+        texture: ResourceRef::Binding(texture_binding),
         sampler: uvr_shader_core::SamplerRef::Binding(0),
         dim,
         coords,
@@ -94,7 +94,7 @@ fn build_sampled_non_msaa_tail() -> [IrInst; 5] {
             10,
             texel_ty,
             IrOp::ImageGather {
-                texture_binding: 5,
+                texture: ResourceRef::Binding(5),
                 sampler: uvr_shader_core::SamplerRef::Binding(0),
                 dim: ImageDim::D2Array,
                 coords: ValueId(2),
@@ -107,7 +107,7 @@ fn build_sampled_non_msaa_tail() -> [IrInst; 5] {
             11,
             texel_ty,
             IrOp::ImageGather {
-                texture_binding: 3,
+                texture: ResourceRef::Binding(3),
                 sampler: uvr_shader_core::SamplerRef::Binding(0),
                 dim: ImageDim::Cube,
                 coords: ValueId(2),
@@ -134,7 +134,7 @@ fn build_sampled_non_msaa_tail() -> [IrInst; 5] {
             13,
             query_ty,
             IrOp::ImageQuerySize {
-                texture_binding: 5,
+                texture: ResourceRef::Binding(5),
                 dim: ImageDim::D2Array,
                 lod: ValueId(3),
             },
@@ -288,7 +288,7 @@ fn emits_sampled_1d_and_image_1d_capabilities_for_1d_array_textures() {
                 ),
             ),
             void_op(IrOp::ImageStore {
-                texture_binding: 1,
+                texture: ResourceRef::Binding(1),
                 dim: ImageDim::D1Array,
                 coords: ValueId(3),
                 sample: None,
@@ -341,7 +341,7 @@ fn emits_valid_image_query_size_for_all_eight_dims_sampled_and_storage() {
             next_val,
             uvec4_t,
             IrOp::ImageQuerySize {
-                texture_binding: b,
+                texture: ResourceRef::Binding(b),
                 dim,
                 lod: ValueId(0),
             },
@@ -354,7 +354,7 @@ fn emits_valid_image_query_size_for_all_eight_dims_sampled_and_storage() {
             next_val,
             uvec4_t,
             IrOp::ImageQuerySize {
-                texture_binding: b,
+                texture: ResourceRef::Binding(b),
                 dim,
                 lod: ValueId(0),
             },
@@ -444,7 +444,7 @@ fn emits_valid_spirv_for_inline_sampler_alongside_dynamic_sampler() {
                 2,
                 vec4_f32,
                 IrOp::ImageSample {
-                    texture_binding: 0,
+                    texture: ResourceRef::Binding(0),
                     sampler: uvr_shader_core::SamplerRef::Binding(0),
                     dim: ImageDim::D2,
                     coords: ValueId(1),
@@ -458,7 +458,7 @@ fn emits_valid_spirv_for_inline_sampler_alongside_dynamic_sampler() {
                 3,
                 vec4_f32,
                 IrOp::ImageSample {
-                    texture_binding: 0,
+                    texture: ResourceRef::Binding(0),
                     sampler: uvr_shader_core::SamplerRef::Binding(1),
                     dim: ImageDim::D2,
                     coords: ValueId(1),

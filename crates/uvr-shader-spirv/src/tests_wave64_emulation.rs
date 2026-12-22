@@ -4,8 +4,8 @@ use rspirv::dr::Operand;
 use spirv::{ExecutionMode, Op};
 use uvr_shader_core::{
     AtomicOp, BinaryOp, BlockId, BuiltInKind, ComparePredicate, EmissionErrorKind, IrBlock, IrInst,
-    IrModule, IrOp, IrType, MemoryScope, ResourceBinding, ResourceKind, ScalarType, ShaderError,
-    ShaderStage, SubgroupOp, ValueId, WaveSize,
+    IrModule, IrOp, IrType, MemoryScope, ResourceBinding, ResourceKind, ResourceRef, ScalarType,
+    ShaderError, ShaderStage, SubgroupOp, ValueId, WaveSize,
 };
 
 use crate::tests::{decode_spirv_module, emit_via_registry, target_wave32_max, val, void_op};
@@ -177,7 +177,7 @@ fn build_wave64_loop_blocks() -> Vec<IrBlock> {
             vec![
                 bin_u(30, U32_T, BinaryOp::Shl, 5, 2),
                 void_op(IrOp::BufferStore {
-                    binding_index: 0,
+                    buffer: ResourceRef::Binding(0),
                     byte_offset: ValueId(30),
                     value: ValueId(11),
                     predicate: None,
@@ -258,7 +258,7 @@ fn wave64_compute_linearized_2d_and_3d_workgroups_validate() {
                 val(8, U32_T, IrOp::Const { bits: 2 }),
                 bin_u(9, U32_T, BinaryOp::Shl, 2, 8),
                 void_op(IrOp::BufferStore {
-                    binding_index: 0,
+                    buffer: ResourceRef::Binding(0),
                     byte_offset: ValueId(9),
                     value: ValueId(7),
                     predicate: None,
@@ -456,7 +456,7 @@ fn split_x_wave64_emulation_emits_two_atomics_for_uniform_unpredicated_atomic() 
                     U32_T,
                     IrOp::BufferAtomic {
                         op: AtomicOp::Add,
-                        binding_index: 0,
+                        buffer: ResourceRef::Binding(0),
                         byte_offset: ValueId(0),
                         value: ValueId(1),
                         predicate: None,
@@ -464,7 +464,7 @@ fn split_x_wave64_emulation_emits_two_atomics_for_uniform_unpredicated_atomic() 
                 ),
                 bin_u(5, U32_T, BinaryOp::Shl, 3, 2),
                 void_op(IrOp::BufferStore {
-                    binding_index: 0,
+                    buffer: ResourceRef::Binding(0),
                     byte_offset: ValueId(5),
                     value: ValueId(4),
                     predicate: None,

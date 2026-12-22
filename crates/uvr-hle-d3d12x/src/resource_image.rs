@@ -172,20 +172,26 @@ pub(crate) fn find_and_retain_aliased_buffer(
     role: MemoryRole,
 ) -> Option<BufferHandle> {
     let existing = tables
-        .resources
-        .iter()
-        .filter_map(|(&res_h, r)| {
-            (res_h != exclude_handle
-                && r.device_handle == device_handle
-                && r.is_placed
-                && r.gpu_va == gpu_va
-                && r.byte_size == byte_size
-                && r.desc.dimension == D3D12_RESOURCE_DIMENSION_BUFFER
-                && map_memory_role(&r.heap_props) == role)
-                .then_some((res_h, r.gpu_buffer?))
-        })
-        .min_by_key(|&(res_h, _)| res_h)
-        .map(|(_, buf)| buf)?;
+        .devices
+        .get(&device_handle)
+        .and_then(|dev| dev.resources_by_gpu_va.get(&gpu_va))
+        .and_then(|handles| {
+            handles
+                .iter()
+                .filter_map(|&res_h| {
+                    let r = tables.resources.get(&res_h)?;
+                    (res_h != exclude_handle
+                        && r.device_handle == device_handle
+                        && r.is_placed
+                        && r.gpu_va == gpu_va
+                        && r.byte_size == byte_size
+                        && r.desc.dimension == D3D12_RESOURCE_DIMENSION_BUFFER
+                        && map_memory_role(&r.heap_props) == role)
+                        .then_some((res_h, r.gpu_buffer?))
+                })
+                .min_by_key(|&(res_h, _)| res_h)
+                .map(|(_, buf)| buf)
+        })?;
     let dev = tables.devices.get_mut(&device_handle)?;
     let count = dev.buffer_refcounts.entry(existing).or_insert(1);
     *count = count.saturating_add(1);
@@ -201,10 +207,14 @@ pub(crate) fn find_compatible_materialized_image(
     desc: &D3D12ResourceDesc,
     used_as_dsv: bool,
 ) -> Option<(ImageHandle, ImageUsageFlags)> {
-    tables
-        .resources
+    let handles = tables
+        .devices
+        .get(&device_handle)
+        .and_then(|dev| dev.resources_by_gpu_va.get(&gpu_va))?;
+    handles
         .iter()
-        .filter_map(|(&res_h, r)| {
+        .filter_map(|&res_h| {
+            let r = tables.resources.get(&res_h)?;
             (res_h != exclude_handle
                 && r.device_handle == device_handle
                 && r.gpu_va == gpu_va
@@ -245,7 +255,17 @@ pub(crate) fn sibling_image_usage_flags(
     if gpu_va == 0 {
         return hints;
     }
-    for (&res_h, r) in &tables.resources {
+    let Some(handles) = tables
+        .devices
+        .get(&device_handle)
+        .and_then(|dev| dev.resources_by_gpu_va.get(&gpu_va))
+    else {
+        return hints;
+    };
+    for &res_h in handles {
+        let Some(r) = tables.resources.get(&res_h) else {
+            continue;
+        };
         if res_h == exclude_handle
             || r.device_handle != device_handle
             || r.gpu_va != gpu_va

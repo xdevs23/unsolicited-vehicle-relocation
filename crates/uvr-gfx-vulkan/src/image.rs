@@ -26,6 +26,7 @@ use crate::image_views_custom::{
 };
 use crate::pipeline_formats::map_sample_count;
 use crate::queue_tickets::QueueTicketSet;
+use crate::resource_heap_state::image_heap_target_layout;
 use crate::slab::MemoryAllocation;
 
 pub struct ImageRecord {
@@ -49,11 +50,23 @@ pub struct ImageRecord {
     pub mip_levels: u32,
     pub array_layers: u32,
     pub current_layout: vk::ImageLayout,
+    pub resource_heap_sampled_refs: u32,
+    pub resource_heap_storage_refs: u32,
     pub tickets: QueueTicketSet,
     custom_views: HashMap<ResolvedImageViewKey, vk::ImageView>,
 }
 
 impl ImageRecord {
+    #[must_use]
+    pub const fn heap_target_layout(&self) -> vk::ImageLayout {
+        image_heap_target_layout(self.usage, self.aspect)
+    }
+
+    #[must_use]
+    pub const fn is_in_resource_heap(&self) -> bool {
+        self.resource_heap_sampled_refs > 0 || self.resource_heap_storage_refs > 0
+    }
+
     #[must_use]
     pub const fn sampling_view(&self) -> vk::ImageView {
         match self.sampled_view {
@@ -242,6 +255,7 @@ fn rollback_image_alloc(
 
 pub struct ImageTable {
     images: HashMap<ImageHandle, ImageRecord>,
+    format_features: HashMap<vk::Format, vk::FormatFeatureFlags>,
     next_id: Option<NonZeroU64>,
 }
 
@@ -283,9 +297,11 @@ fn create_raw_image(
 
 fn build_image_spec(
     ctx: &AllocatorContext<'_>,
+    format_features: &mut HashMap<vk::Format, vk::FormatFeatureFlags>,
     desc: &ImageDesc,
 ) -> Result<ImageSpec, VulkanError> {
-    let (vk_format, features) = resolve_image_format_and_features(ctx, desc.format)?;
+    let (vk_format, features) =
+        resolve_image_format_and_features(ctx, format_features, desc.format)?;
     let aspect = format_aspect_mask(vk_format);
     let vk_usage = filter_image_usage(desc.usage, aspect, features);
     if vk_usage.is_empty() {
@@ -294,7 +310,7 @@ fn build_image_spec(
         }));
     }
     let (alt_color_format, mutable_view_policy) =
-        resolve_mutable_view_policy(ctx, desc.format, vk_format, vk_usage);
+        resolve_mutable_view_policy(ctx, format_features, desc.format, vk_format, vk_usage);
     let (image_type, view_type, extent, array_layers) = map_image_geometry(desc);
     let samples = map_sample_count(desc.sample_count.get())?;
     let create_flags = derive_image_create_flags(
@@ -328,6 +344,7 @@ impl ImageTable {
     pub fn new() -> Self {
         Self {
             images: HashMap::new(),
+            format_features: HashMap::new(),
             next_id: Some(NonZeroU64::MIN),
         }
     }
@@ -346,7 +363,7 @@ impl ImageTable {
             return Err(VulkanError::from(GfxError::HandleSpaceExhausted));
         }
 
-        let spec = build_image_spec(ctx, desc)?;
+        let spec = build_image_spec(ctx, &mut self.format_features, desc)?;
         let image = create_raw_image(ctx, &spec)?;
 
         let allocation = match allocator.allocate_for_image(ctx, image) {
@@ -397,6 +414,8 @@ impl ImageTable {
             mip_levels: spec.mip_levels,
             array_layers: spec.array_layers,
             current_layout: vk::ImageLayout::UNDEFINED,
+            resource_heap_sampled_refs: 0,
+            resource_heap_storage_refs: 0,
             tickets: QueueTicketSet::default(),
             custom_views: HashMap::new(),
         };
@@ -448,6 +467,12 @@ impl ImageTable {
     pub fn record_ticket(&mut self, handle: ImageHandle, ticket: SubmissionTicket) {
         if let Some(record) = self.images.get_mut(&handle) {
             record.tickets.record(ticket);
+        }
+    }
+
+    pub fn record_tickets(&mut self, handle: ImageHandle, tickets: QueueTicketSet) {
+        if let Some(record) = self.images.get_mut(&handle) {
+            record.tickets.merge(tickets);
         }
     }
 

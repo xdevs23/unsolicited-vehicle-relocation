@@ -10,8 +10,8 @@ use uvr_registry_core::LayerStore;
 use uvr_shader_core::{
     BUFFER_STRIDE_TABLE_BINDING, BUFFER_STRIDE_TABLE_DESCRIPTOR_SET, BinaryOp, BindingCount,
     BlockId, BuiltInKind, IrBlock, IrErrorKind, IrInst, IrModule, IrOp, IrType,
-    LoweringFeatureFlags, LoweringTarget, ResourceBinding, ResourceKind, RootArgumentLayout,
-    ScalarType, ShaderError, ShaderStage, SpirvEmitterSlot, ValueId, WaveSize,
+    LoweringFeatureFlags, LoweringTarget, ResourceBinding, ResourceKind, ResourceRef,
+    RootArgumentLayout, ScalarType, ShaderError, ShaderStage, SpirvEmitterSlot, ValueId, WaveSize,
 };
 
 use crate::register;
@@ -125,7 +125,7 @@ fn compute_stride_module(wave_size: WaveSize, workgroup_size: [u32; 3]) -> IrMod
                     result: Some(ValueId(1)),
                     result_type: IrType::Scalar(ScalarType::U32),
                     op: IrOp::BufferStride {
-                        binding_index: 0,
+                        buffer: ResourceRef::Binding(0),
                         fallback_stride: 4,
                     },
                 },
@@ -142,7 +142,7 @@ fn compute_stride_module(wave_size: WaveSize, workgroup_size: [u32; 3]) -> IrMod
                     result: Some(ValueId(3)),
                     result_type: IrType::Scalar(ScalarType::U32),
                     op: IrOp::BufferLoad {
-                        binding_index: 0,
+                        buffer: ResourceRef::Binding(0),
                         byte_offset: ValueId(2),
                     },
                 },
@@ -150,7 +150,7 @@ fn compute_stride_module(wave_size: WaveSize, workgroup_size: [u32; 3]) -> IrMod
                     result: None,
                     result_type: IrType::Void,
                     op: IrOp::BufferStore {
-                        binding_index: 1,
+                        buffer: ResourceRef::Binding(1),
                         byte_offset: ValueId(2),
                         value: ValueId(3),
                         predicate: None,
@@ -196,7 +196,7 @@ fn vertex_stride_module() -> IrModule {
                     result: Some(ValueId(1)),
                     result_type: IrType::Scalar(ScalarType::U32),
                     op: IrOp::BufferStride {
-                        binding_index: 0,
+                        buffer: ResourceRef::Binding(0),
                         fallback_stride: 4,
                     },
                 },
@@ -213,7 +213,7 @@ fn vertex_stride_module() -> IrModule {
                     result: Some(ValueId(3)),
                     result_type: IrType::Scalar(ScalarType::U32),
                     op: IrOp::BufferLoad {
-                        binding_index: 0,
+                        buffer: ResourceRef::Binding(0),
                         byte_offset: ValueId(2),
                     },
                 },
@@ -322,7 +322,7 @@ fn omits_buffer_stride_table_when_shader_has_no_buffer_stride_ops() {
                     result: Some(ValueId(1)),
                     result_type: IrType::Scalar(ScalarType::U32),
                     op: IrOp::BufferLoad {
-                        binding_index: 0,
+                        buffer: ResourceRef::Binding(0),
                         byte_offset: ValueId(0),
                     },
                 },
@@ -364,7 +364,7 @@ fn rejects_non_u32_buffer_stride_result_type() {
                     result: Some(ValueId(0)),
                     result_type: IrType::Scalar(ScalarType::U64),
                     op: IrOp::BufferStride {
-                        binding_index: 0,
+                        buffer: ResourceRef::Binding(0),
                         fallback_stride: 4,
                     },
                 },

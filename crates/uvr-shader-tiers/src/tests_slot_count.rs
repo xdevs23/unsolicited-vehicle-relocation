@@ -15,7 +15,7 @@ use uvr_shader_core::{
     ResourceBinding, ResourceKind, ShaderError, WaveSize,
 };
 
-use crate::compile::{CompiledStageEntry, build_pipeline_layout_desc};
+use crate::compile::{CompiledStageEntry, LayoutHeapCaps, build_pipeline_layout_desc};
 use crate::keys::layout_cache_key;
 use crate::register;
 use crate::tests_fixtures::{build_tools, make_graphics_desc, tier2_test_config};
@@ -234,13 +234,18 @@ fn pipeline_layout_desc_preserves_image_component_types_and_distinct_layout_keys
     let atomic_entry = make_stage(ImageComponentType::Uint, ImageViewKind::Dim2D);
     let float_entry = make_stage(ImageComponentType::Float, ImageViewKind::Dim2D);
     let vol_entry = make_stage(ImageComponentType::Float, ImageViewKind::Dim3D);
-    let Ok(atomic_layout) = build_pipeline_layout_desc(&[&atomic_entry], false) else {
+    let caps = LayoutHeapCaps {
+        mesh_shaders: false,
+        task_shaders: false,
+        max_resource_heap_descriptors: 0,
+    };
+    let Ok(atomic_layout) = build_pipeline_layout_desc(&[&atomic_entry], caps) else {
         panic!("expected valid atomic pipeline layout desc");
     };
-    let Ok(float_layout) = build_pipeline_layout_desc(&[&float_entry], false) else {
+    let Ok(float_layout) = build_pipeline_layout_desc(&[&float_entry], caps) else {
         panic!("expected valid float pipeline layout desc");
     };
-    let Ok(vol_layout) = build_pipeline_layout_desc(&[&vol_entry], false) else {
+    let Ok(vol_layout) = build_pipeline_layout_desc(&[&vol_entry], caps) else {
         panic!("expected valid 3d pipeline layout desc");
     };
     assert_eq!(atomic_layout.bindings[0].image_component_type, None);
@@ -312,8 +317,13 @@ fn build_pipeline_layout_desc_rejects_conflicting_cross_stage_image_metadata() {
         Some(ImageComponentType::Uint),
         Some(ImageViewKind::Dim2D),
     );
+    let caps = LayoutHeapCaps {
+        mesh_shaders: false,
+        task_shaders: false,
+        max_resource_heap_descriptors: 0,
+    };
     assert_eq!(
-        build_pipeline_layout_desc(&[&vs_float, &fs_uint], false),
+        build_pipeline_layout_desc(&[&vs_float, &fs_uint], caps),
         Err(GfxError::PipelineFailed {
             reason: PipelineErrorKind::IncompatibleBindings { set: 1, binding: 0 },
         })
@@ -325,7 +335,7 @@ fn build_pipeline_layout_desc_rejects_conflicting_cross_stage_image_metadata() {
         Some(ImageViewKind::Dim3D),
     );
     assert_eq!(
-        build_pipeline_layout_desc(&[&vs_float, &fs_3d], false),
+        build_pipeline_layout_desc(&[&vs_float, &fs_3d], caps),
         Err(GfxError::PipelineFailed {
             reason: PipelineErrorKind::IncompatibleBindings { set: 1, binding: 0 },
         })
@@ -336,7 +346,7 @@ fn build_pipeline_layout_desc_rejects_conflicting_cross_stage_image_metadata() {
         Some(ImageComponentType::Uint),
         Some(ImageViewKind::Dim2D),
     );
-    let Ok(matched) = build_pipeline_layout_desc(&[&vs_uint, &fs_uint], false) else {
+    let Ok(matched) = build_pipeline_layout_desc(&[&vs_uint, &fs_uint], caps) else {
         panic!("matching cross-stage metadata must merge");
     };
     assert_eq!(
@@ -358,7 +368,7 @@ fn build_pipeline_layout_desc_rejects_conflicting_cross_stage_image_metadata() {
         Some(ImageComponentType::Sint),
         Some(ImageViewKind::Dim2DArray),
     );
-    let Ok(filled) = build_pipeline_layout_desc(&[&vs_none, &frag_signed], false) else {
+    let Ok(filled) = build_pipeline_layout_desc(&[&vs_none, &frag_signed], caps) else {
         panic!("unspecified stage metadata must adopt sibling stage metadata");
     };
     assert_eq!(

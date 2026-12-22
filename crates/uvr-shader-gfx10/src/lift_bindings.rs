@@ -2,60 +2,86 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use bitflags::bitflags;
 use uvr_shader_core::{
-    BUFFER_STRIDE_TABLE_BINDING, BUFFER_STRIDE_TABLE_DESCRIPTOR_SET, BindingCount,
-    GLOBAL_VA_TABLE_BINDING, GLOBAL_VA_TABLE_DESCRIPTOR_SET, IrBlock, IrErrorKind, IrOp,
-    ResourceBinding, ResourceKind, SAMPLER_HEAP_BINDING, SAMPLER_HEAP_DESCRIPTOR_SET, SamplerDesc,
-    SamplerRef, ShaderError, resource_heap_fallback_binding_in_group,
+    BUFFER_STRIDE_TABLE_BINDING, BUFFER_STRIDE_TABLE_DESCRIPTOR_SET, BindingCount, BlockId,
+    GLOBAL_VA_TABLE_BINDING, GLOBAL_VA_TABLE_DESCRIPTOR_SET, IrBlock, IrOp, RESOURCE_HEAP_BINDING,
+    RESOURCE_HEAP_SAMPLED_IMAGE_SET, RESOURCE_HEAP_STORAGE_BUFFER_SET,
+    RESOURCE_HEAP_STORAGE_IMAGE_SET, RESOURCE_HEAP_STRIDE_BINDING, ResourceBinding, ResourceKind,
+    ResourceRef, SAMPLER_HEAP_BINDING, SAMPLER_HEAP_DESCRIPTOR_SET, SamplerDesc, SamplerRef,
+    ShaderError, ValueId,
 };
 
 use crate::descriptor_flow::ResolvedBindings;
 use crate::lift::LiftContext;
+use crate::ssa::RegKey;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ResourceChoices {
+    Heap(ValueId),
+    Bindings(Vec<u32>),
+}
 
 impl LiftContext<'_> {
-    pub fn resolve_descriptor_slots(
-        &self,
+    pub fn resolve_resource_if_known(
+        &mut self,
+        cur_block: BlockId,
         pc: usize,
         base_sgpr: u8,
         dwords: u8,
-    ) -> Result<Vec<u32>, ShaderError> {
-        self.resolve_descriptor_slots_in_group(pc, base_sgpr, dwords, 0)
-    }
-
-    pub(crate) fn resolve_descriptor_slots_in_group(
-        &self,
-        pc: usize,
-        base_sgpr: u8,
-        dwords: u8,
-        fallback_group: u32,
-    ) -> Result<Vec<u32>, ShaderError> {
+    ) -> Result<Option<ResourceChoices>, ShaderError> {
         let block = self.cur_cfg_block;
         match self
             .descriptor_flow
             .resolve_descriptor_bindings(block, pc, base_sgpr, dwords)?
         {
-            ResolvedBindings::Single(binding) => return Ok(vec![binding]),
-            ResolvedBindings::Multi(bindings) => return Ok(bindings),
+            ResolvedBindings::Single(binding) => {
+                return Ok(Some(ResourceChoices::Bindings(vec![binding])));
+            }
+            ResolvedBindings::Multi(bindings) => {
+                return Ok(Some(ResourceChoices::Bindings(bindings)));
+            }
             ResolvedBindings::Fallback => {}
         }
         if self
             .descriptor_flow
             .is_resource_heap_descriptor(block, pc, base_sgpr, dwords)
         {
-            let binding =
-                resource_heap_fallback_binding_in_group(u32::from(base_sgpr / 4), fallback_group)
-                    .ok_or(ShaderError::InvalidIr {
-                    block,
-                    reason: IrErrorKind::DescriptorBindingOverflow,
-                })?;
-            return Ok(vec![binding]);
+            let index = self.ssa.read_reg(RegKey::Sgpr(base_sgpr), cur_block);
+            return Ok(Some(ResourceChoices::Heap(index)));
         }
         if let Some(&(slot, _)) = self.sgpr_descriptor_slot.get(&base_sgpr) {
-            return Ok(vec![slot]);
+            return Ok(Some(ResourceChoices::Bindings(vec![slot])));
         }
-        Ok(vec![
+        Ok(None)
+    }
+
+    pub fn resolve_resource(
+        &mut self,
+        cur_block: BlockId,
+        pc: usize,
+        base_sgpr: u8,
+        dwords: u8,
+    ) -> Result<ResourceChoices, ShaderError> {
+        if let Some(known) = self.resolve_resource_if_known(cur_block, pc, base_sgpr, dwords)? {
+            return Ok(known);
+        }
+        Ok(ResourceChoices::Bindings(vec![
             self.map_legacy_resource_slot(u32::from(base_sgpr / 4))?,
-        ])
+        ]))
+    }
+}
+
+bitflags! {
+    #[derive(Default, Clone, Copy)]
+    struct SpecialBindingFlags: u8 {
+        const SAMPLER_HEAP = 1 << 0;
+        const GLOBAL_VA_TABLE = 1 << 1;
+        const BUFFER_STRIDE_TABLE = 1 << 2;
+        const RESOURCE_HEAP_BUFFERS = 1 << 3;
+        const RESOURCE_HEAP_SAMPLED_IMAGES = 1 << 4;
+        const RESOURCE_HEAP_STORAGE_IMAGES = 1 << 5;
+        const RESOURCE_HEAP_STRIDE_TABLE = 1 << 6;
     }
 }
 
@@ -66,76 +92,121 @@ struct UsedBindings {
     sampled_textures: BTreeSet<u32>,
     loaded_textures: BTreeSet<u32>,
     samplers: BTreeSet<u32>,
-    uses_sampler_heap: bool,
-    uses_global_va_table: bool,
-    uses_buffer_stride_table: bool,
+    special: SpecialBindingFlags,
     storage_textures: BTreeSet<u32>,
+}
+
+fn record_used_op(
+    op: &IrOp,
+    usage: &mut UsedBindings,
+    heap_storage_ids: &mut BTreeSet<ValueId>,
+    deferred_heap_reads: &mut Vec<ValueId>,
+) {
+    match *op {
+        IrOp::BufferLoad { buffer, .. } => match buffer {
+            ResourceRef::Binding(binding_index) => usage.read_buffers.extend([binding_index]),
+            ResourceRef::Heap { .. } => usage.special.insert(
+                SpecialBindingFlags::RESOURCE_HEAP_BUFFERS
+                    | SpecialBindingFlags::RESOURCE_HEAP_STRIDE_TABLE,
+            ),
+        },
+        IrOp::BufferStride { buffer, .. } => match buffer {
+            ResourceRef::Binding(_) => usage
+                .special
+                .insert(SpecialBindingFlags::BUFFER_STRIDE_TABLE),
+            ResourceRef::Heap { .. } => usage
+                .special
+                .insert(SpecialBindingFlags::RESOURCE_HEAP_STRIDE_TABLE),
+        },
+        IrOp::BufferStore { buffer, .. }
+        | IrOp::BufferAtomic { buffer, .. }
+        | IrOp::BufferAtomicCompareExchange { buffer, .. } => match buffer {
+            ResourceRef::Binding(binding_index) => usage.write_buffers.extend([binding_index]),
+            ResourceRef::Heap { .. } => usage.special.insert(
+                SpecialBindingFlags::RESOURCE_HEAP_BUFFERS
+                    | SpecialBindingFlags::RESOURCE_HEAP_STRIDE_TABLE,
+            ),
+        },
+        IrOp::GlobalLoad { .. }
+        | IrOp::GlobalStore { .. }
+        | IrOp::GlobalAtomic { .. }
+        | IrOp::GlobalAtomicCompareExchange { .. } => {
+            usage.special.insert(SpecialBindingFlags::GLOBAL_VA_TABLE);
+        }
+        IrOp::ImageLoad { texture, .. } | IrOp::ImageQuerySize { texture, .. } => match texture {
+            ResourceRef::Binding(binding_index) => usage.loaded_textures.extend([binding_index]),
+            ResourceRef::Heap { index, .. } => deferred_heap_reads.push(index),
+        },
+        IrOp::ImageSample {
+            texture, sampler, ..
+        }
+        | IrOp::ImageGather {
+            texture, sampler, ..
+        }
+        | IrOp::ImageQueryLod {
+            texture, sampler, ..
+        } => {
+            match texture {
+                ResourceRef::Binding(binding_index) => {
+                    usage.sampled_textures.extend([binding_index]);
+                }
+                ResourceRef::Heap { .. } => usage
+                    .special
+                    .insert(SpecialBindingFlags::RESOURCE_HEAP_SAMPLED_IMAGES),
+            }
+            match sampler {
+                SamplerRef::Binding(slot) => usage.samplers.extend([slot]),
+                SamplerRef::Heap { .. } => usage.special.insert(SpecialBindingFlags::SAMPLER_HEAP),
+            }
+        }
+        IrOp::ImageStore { texture, .. }
+        | IrOp::ImageAtomic { texture, .. }
+        | IrOp::ImageAtomicCompareExchange { texture, .. } => match texture {
+            ResourceRef::Binding(binding_index) => usage.storage_textures.extend([binding_index]),
+            ResourceRef::Heap { index, .. } => {
+                usage
+                    .special
+                    .insert(SpecialBindingFlags::RESOURCE_HEAP_STORAGE_IMAGES);
+                heap_storage_ids.extend([index]);
+            }
+        },
+        _ => {}
+    }
 }
 
 fn collect_used_bindings(blocks: &[IrBlock]) -> UsedBindings {
     let mut usage = UsedBindings::default();
+    let mut const_vals: BTreeMap<ValueId, u64> = BTreeMap::new();
+    let mut heap_storage_ids: BTreeSet<ValueId> = BTreeSet::new();
+    let mut heap_storage_consts: BTreeSet<u64> = BTreeSet::new();
+    let mut deferred_heap_reads: Vec<ValueId> = Vec::new();
     for block in blocks {
         for inst in &block.instructions {
-            match inst.op {
-                IrOp::BufferLoad { binding_index, .. } => {
-                    usage.read_buffers.extend([binding_index]);
-                }
-                IrOp::BufferStride { .. } => {
-                    usage.uses_buffer_stride_table = true;
-                }
-                IrOp::BufferStore { binding_index, .. }
-                | IrOp::BufferAtomic { binding_index, .. }
-                | IrOp::BufferAtomicCompareExchange { binding_index, .. } => {
-                    usage.write_buffers.extend([binding_index]);
-                }
-                IrOp::GlobalLoad { .. }
-                | IrOp::GlobalStore { .. }
-                | IrOp::GlobalAtomic { .. }
-                | IrOp::GlobalAtomicCompareExchange { .. } => {
-                    usage.uses_global_va_table = true;
-                }
-                IrOp::ImageLoad {
-                    texture_binding, ..
-                }
-                | IrOp::ImageQuerySize {
-                    texture_binding, ..
-                } => {
-                    usage.loaded_textures.extend([texture_binding]);
-                }
-                IrOp::ImageSample {
-                    texture_binding,
-                    sampler,
-                    ..
-                }
-                | IrOp::ImageGather {
-                    texture_binding,
-                    sampler,
-                    ..
-                }
-                | IrOp::ImageQueryLod {
-                    texture_binding,
-                    sampler,
-                    ..
-                } => {
-                    usage.sampled_textures.extend([texture_binding]);
-                    match sampler {
-                        SamplerRef::Binding(slot) => usage.samplers.extend([slot]),
-                        SamplerRef::Heap { .. } => usage.uses_sampler_heap = true,
-                    }
-                }
-                IrOp::ImageStore {
-                    texture_binding, ..
-                }
-                | IrOp::ImageAtomic {
-                    texture_binding, ..
-                }
-                | IrOp::ImageAtomicCompareExchange {
-                    texture_binding, ..
-                } => {
-                    usage.storage_textures.extend([texture_binding]);
-                }
-                _ => {}
+            if let (Some(id), IrOp::Const { bits }) = (inst.result, &inst.op) {
+                const_vals.extend([(id, *bits & 0xFFFF_FFFF)]);
             }
+            record_used_op(
+                &inst.op,
+                &mut usage,
+                &mut heap_storage_ids,
+                &mut deferred_heap_reads,
+            );
+        }
+    }
+    for id in &heap_storage_ids {
+        if let Some(&bits) = const_vals.get(id) {
+            heap_storage_consts.extend([bits]);
+        }
+    }
+    for index in deferred_heap_reads {
+        let is_uav = heap_storage_ids.contains(&index)
+            || const_vals
+                .get(&index)
+                .is_some_and(|bits| heap_storage_consts.contains(bits));
+        if !is_uav {
+            usage
+                .special
+                .insert(SpecialBindingFlags::RESOURCE_HEAP_SAMPLED_IMAGES);
         }
     }
     usage
@@ -232,7 +303,10 @@ fn explicit_bindings_valid(
 }
 
 fn append_special_bindings(bindings: &mut Vec<ResourceBinding>, usage: &UsedBindings) {
-    if usage.uses_sampler_heap && !bindings.iter().any(|b| b.kind.is_sampler_heap()) {
+    let sp = usage.special;
+    if sp.contains(SpecialBindingFlags::SAMPLER_HEAP)
+        && !bindings.iter().any(|b| b.kind.is_sampler_heap())
+    {
         bindings.push(ResourceBinding::new(
             SAMPLER_HEAP_DESCRIPTOR_SET,
             SAMPLER_HEAP_BINDING,
@@ -240,7 +314,9 @@ fn append_special_bindings(bindings: &mut Vec<ResourceBinding>, usage: &UsedBind
             BindingCount::Unbounded,
         ));
     }
-    if usage.uses_global_va_table && !bindings.iter().any(|b| b.kind.is_global_va_table()) {
+    if sp.contains(SpecialBindingFlags::GLOBAL_VA_TABLE)
+        && !bindings.iter().any(|b| b.kind.is_global_va_table())
+    {
         bindings.push(ResourceBinding::new(
             GLOBAL_VA_TABLE_DESCRIPTOR_SET,
             GLOBAL_VA_TABLE_BINDING,
@@ -248,11 +324,59 @@ fn append_special_bindings(bindings: &mut Vec<ResourceBinding>, usage: &UsedBind
             BindingCount::Fixed(1),
         ));
     }
-    if usage.uses_buffer_stride_table && !bindings.iter().any(|b| b.kind.is_buffer_stride_table()) {
+    if sp.contains(SpecialBindingFlags::BUFFER_STRIDE_TABLE)
+        && !bindings.iter().any(|b| b.kind.is_buffer_stride_table())
+    {
         bindings.push(ResourceBinding::new(
             BUFFER_STRIDE_TABLE_DESCRIPTOR_SET,
             BUFFER_STRIDE_TABLE_BINDING,
             ResourceKind::BufferStrideTable,
+            BindingCount::Fixed(1),
+        ));
+    }
+    if sp.contains(SpecialBindingFlags::RESOURCE_HEAP_BUFFERS)
+        && !bindings.iter().any(|b| b.kind.is_resource_heap_buffers())
+    {
+        bindings.push(ResourceBinding::new(
+            RESOURCE_HEAP_STORAGE_BUFFER_SET,
+            RESOURCE_HEAP_BINDING,
+            ResourceKind::ResourceHeapBuffers,
+            BindingCount::Unbounded,
+        ));
+    }
+    if sp.contains(SpecialBindingFlags::RESOURCE_HEAP_SAMPLED_IMAGES)
+        && !bindings
+            .iter()
+            .any(|b| b.kind.is_resource_heap_sampled_images())
+    {
+        bindings.push(ResourceBinding::new(
+            RESOURCE_HEAP_SAMPLED_IMAGE_SET,
+            RESOURCE_HEAP_BINDING,
+            ResourceKind::ResourceHeapSampledImages,
+            BindingCount::Unbounded,
+        ));
+    }
+    if sp.contains(SpecialBindingFlags::RESOURCE_HEAP_STORAGE_IMAGES)
+        && !bindings
+            .iter()
+            .any(|b| b.kind.is_resource_heap_storage_images())
+    {
+        bindings.push(ResourceBinding::new(
+            RESOURCE_HEAP_STORAGE_IMAGE_SET,
+            RESOURCE_HEAP_BINDING,
+            ResourceKind::ResourceHeapStorageImages,
+            BindingCount::Unbounded,
+        ));
+    }
+    if sp.contains(SpecialBindingFlags::RESOURCE_HEAP_STRIDE_TABLE)
+        && !bindings
+            .iter()
+            .any(|b| b.kind.is_resource_heap_stride_table())
+    {
+        bindings.push(ResourceBinding::new(
+            GLOBAL_VA_TABLE_DESCRIPTOR_SET,
+            RESOURCE_HEAP_STRIDE_BINDING,
+            ResourceKind::ResourceHeapStrideTable,
             BindingCount::Fixed(1),
         ));
     }

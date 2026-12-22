@@ -4,7 +4,7 @@ use uvr_registry_core::LayerStore;
 use uvr_shader_core::{
     BUFFER_STRIDE_TABLE_BINDING, BUFFER_STRIDE_TABLE_DESCRIPTOR_SET, BinaryOp, BindingCount,
     BuiltInKind, DecodedContainer, IrInst, IrModule, IrOp, IrType, IsaLifterSlot, RegisterContract,
-    ResourceBinding, ResourceKind, ScalarType, ShaderStage, ValueId, WaveSize,
+    ResourceBinding, ResourceKind, ResourceRef, ScalarType, ShaderStage, ValueId, WaveSize,
 };
 
 use crate::opcodes::SOPP_OP_ENDPGM;
@@ -128,7 +128,7 @@ fn buffer_loads(ops: &[IrInst]) -> Vec<(u32, ValueId)> {
     ops.iter()
         .filter_map(|i| match i.op {
             IrOp::BufferLoad {
-                binding_index,
+                buffer: ResourceRef::Binding(binding_index),
                 byte_offset,
             } => Some((binding_index, byte_offset)),
             _ => None,
@@ -175,7 +175,7 @@ fn collect_mul_strides(ops: &[IrInst], id: ValueId, out: &mut Vec<StrideExpr>) {
             match find_inst(ops, rhs).op {
                 IrOp::Const { bits } => out.push(StrideExpr::Const(bits)),
                 IrOp::BufferStride {
-                    binding_index,
+                    buffer: ResourceRef::Binding(binding_index),
                     fallback_stride,
                 } => out.push(StrideExpr::Dynamic(binding_index, fallback_stride)),
                 _ => {}
@@ -410,7 +410,7 @@ fn mtbuf_idxen_and_offen_combines_vindex_voffset_imm_and_soffset() {
         .iter()
         .filter_map(|i| match i.op {
             IrOp::BufferStore {
-                binding_index,
+                buffer: ResourceRef::Binding(binding_index),
                 byte_offset,
                 ..
             } => Some((binding_index, byte_offset)),

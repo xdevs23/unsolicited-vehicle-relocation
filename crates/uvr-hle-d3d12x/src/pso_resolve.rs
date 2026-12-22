@@ -13,7 +13,8 @@ use uvr_runtime_core::{DxMetricKind, ShaderCompileActivity, ShaderCompileKind};
 
 use crate::error::D3D12XError;
 pub(crate) use crate::pso_resolve_state::{
-    PendingAsyncPipelines, ResolvedPipelineEntry, apply_resolved_pipelines_on_tables,
+    PendingAsyncPipelines, ResolvedPipelineEntry, ResolvedPipelineUsage,
+    apply_resolved_pipelines_on_tables,
 };
 use crate::state::{D3D12XInner, ObjectTables, RecordedTouch};
 
@@ -328,10 +329,7 @@ fn apply_resolved_outcomes(
                 let sampler_table_slot_limits =
                     resolver.pipeline_sampler_table_slot_limits(outcome.handle);
                 let inline_samplers = resolver.pipeline_inline_samplers(outcome.handle);
-                let uses_sampler_heap = resolver.pipeline_uses_sampler_heap(outcome.handle);
-                let uses_global_va_table = resolver.pipeline_uses_global_va_table(outcome.handle);
-                let uses_buffer_stride_table =
-                    resolver.pipeline_uses_buffer_stride_table(outcome.handle);
+                let usage = ResolvedPipelineUsage::from_resolver(resolver, outcome.handle);
                 let workgroup_size = resolver.compute_workgroup_size(outcome.handle);
                 newly_resolved.push(ResolvedPipelineEntry {
                     key: (job.descriptor.pipeline_digest, job.variant.clone()),
@@ -341,9 +339,7 @@ fn apply_resolved_outcomes(
                     table_slot_limits,
                     sampler_table_slot_limits,
                     inline_samplers,
-                    uses_sampler_heap,
-                    uses_global_va_table,
-                    uses_buffer_stride_table,
+                    usage,
                     workgroup_size,
                 });
             }

@@ -8,8 +8,8 @@ use uvr_gfx_core::{
 use uvr_registry_core::LayerStore;
 use uvr_shader_core::{
     BinaryOp, BindingCount, BlockId, BuiltInKind, ComparePredicate, IrBlock, IrModule, IrOp,
-    IrType, LoweringObservation, LoweringProfile, ResourceBinding, ResourceKind, ScalarType,
-    ShaderError, ShaderStage, SpirvBinary, SpirvEmitterSlot, SubgroupOp, ValueId,
+    IrType, LoweringObservation, LoweringProfile, ResourceBinding, ResourceKind, ResourceRef,
+    ScalarType, ShaderError, ShaderStage, SpirvBinary, SpirvEmitterSlot, SubgroupOp, ValueId,
     WaveNarrowingPolicy, WaveSize,
 };
 
@@ -80,6 +80,14 @@ pub(crate) fn simulated_caps(
             max_push_constants_size: 256,
             max_descriptor_set_update_after_bind_samplers: 2048,
             max_per_stage_descriptor_update_after_bind_samplers: 2048,
+            max_descriptor_set_update_after_bind_storage_buffers: 1_000_000,
+            max_per_stage_descriptor_update_after_bind_storage_buffers: 1_000_000,
+            max_descriptor_set_update_after_bind_sampled_images: 1_000_000,
+            max_per_stage_descriptor_update_after_bind_sampled_images: 1_000_000,
+            max_descriptor_set_update_after_bind_storage_images: 1_000_000,
+            max_per_stage_descriptor_update_after_bind_storage_images: 1_000_000,
+            max_per_stage_update_after_bind_resources: 4_000_000,
+            max_update_after_bind_descriptors_in_all_pools: 4_000_000,
             max_viewports: 16,
             timestamp_period_ns_bits: 1.0f32.to_bits(),
         },
@@ -159,7 +167,7 @@ fn build_subgroup_compute(wave_size: WaveSize, workgroup_size: [u32; 3], use_sg:
         },
     ));
     insts.push(void_op(IrOp::BufferStore {
-        binding_index: 0,
+        buffer: ResourceRef::Binding(0),
         byte_offset: ValueId(4),
         value: store_val,
         predicate: None,
@@ -244,7 +252,7 @@ fn build_wave64_ballot_compute(workgroup_size: [u32; 3]) -> IrModule {
                     },
                 ),
                 void_op(IrOp::BufferStore {
-                    binding_index: 0,
+                    buffer: ResourceRef::Binding(0),
                     byte_offset: ValueId(5),
                     value: ValueId(4),
                     predicate: None,

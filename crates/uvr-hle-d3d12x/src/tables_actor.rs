@@ -20,6 +20,9 @@ use crate::fast_views::{DeviceFastInfo, FastTableViews};
 use crate::fence_com::invoke_command_allocator;
 use crate::object_com::com_not_impl;
 use crate::pso_resolve::apply_resolved_pipelines_on_tables;
+use crate::raw_uma_heap_buffers::{
+    commit_raw_uma_heap_spans_on_tables, prepare_raw_uma_heap_spans_on_tables,
+};
 use crate::release::remove_com_object;
 use crate::resource_com::{
     check_unmap_materialize_on_tables, commit_unmap_on_tables, invoke_resource_pure_on_tables,
@@ -27,7 +30,9 @@ use crate::resource_com::{
 };
 use crate::resource_image_upgrade::commit_image_upgrade;
 use crate::resource_materialize::{commit_materialized_backing, prepare_materialization};
-use crate::resource_materialize_batch::{commit_materialized_buffers, prepare_materializations};
+use crate::resource_materialize_batch::{
+    commit_materialized_buffers, commit_materialized_images, prepare_materializations,
+};
 use crate::resource_materialize_ops::collect_unmaterialized_ops_resources;
 use crate::state::{ObjectTables, insert_unique, try_insert_unique};
 use crate::state_services::D3D12XServices;
@@ -401,6 +406,9 @@ impl D3D12TablesActor {
             MaterializeTablesMsg::CommitBuffersBatch { entries, reply } => {
                 reply.send(commit_materialized_buffers(&mut self.tables, entries));
             }
+            MaterializeTablesMsg::CommitImagesBatch { entries, reply } => {
+                reply.send(commit_materialized_images(&mut self.tables, entries));
+            }
             MaterializeTablesMsg::CommitImageUpgrade {
                 commit,
                 outcome,
@@ -415,6 +423,28 @@ impl D3D12TablesActor {
             } => {
                 apply_resolved_pipelines_on_tables(&mut self.tables, dev_handle, entries);
                 reply.send(());
+            }
+            MaterializeTablesMsg::PrepareRawUmaHeapSpans {
+                dev_handle,
+                recorded_ops,
+                reply,
+            } => {
+                reply.send(prepare_raw_uma_heap_spans_on_tables(
+                    &self.tables,
+                    dev_handle,
+                    &recorded_ops,
+                ));
+            }
+            MaterializeTablesMsg::CommitRawUmaHeapSpans {
+                dev_handle,
+                spans,
+                reply,
+            } => {
+                reply.send(commit_raw_uma_heap_spans_on_tables(
+                    &mut self.tables,
+                    dev_handle,
+                    spans,
+                ));
             }
         }
     }

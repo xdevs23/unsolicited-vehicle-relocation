@@ -29,6 +29,7 @@ use crate::resource_com::{
     commit_unmap_on_tables, invoke_resource_pure_on_tables, read_subresource_on_tables,
     resource_get_protected_session, write_subresource_on_tables,
 };
+use crate::resource_heap_sync::commit_cleared_resource_heap_slots;
 use crate::state::{DeviceState, ObjectTables, insert_unique};
 use crate::state_services::D3D12XServices;
 use crate::tables_msg::ResourceWriteSubresourceOutcome;
@@ -394,7 +395,10 @@ impl DirectTables {
     pub(crate) fn release_com(&mut self, iface_id: u32, handle: u64) {
         let outcome = remove_com_object(&mut self.tables, iface_id, handle);
         if let Some(cleanup) = outcome.cleanup {
-            cleanup.run();
+            let cleared = cleanup.run();
+            if !cleared.is_empty() {
+                commit_cleared_resource_heap_slots(&mut self.tables, &cleared);
+            }
         }
     }
 }

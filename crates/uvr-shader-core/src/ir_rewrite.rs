@@ -2,7 +2,9 @@
 
 use std::collections::BTreeMap;
 
-use crate::ir::{BlockId, ImageOffset, ImageSampleLod, IrModule, IrOp, SamplerRef, ValueId};
+use crate::ir::{
+    BlockId, ImageOffset, ImageSampleLod, IrModule, IrOp, ResourceRef, SamplerRef, ValueId,
+};
 
 fn remap_opt(val: &mut Option<ValueId>, map: &mut impl FnMut(ValueId) -> ValueId) {
     if let Some(id) = val {
@@ -12,6 +14,12 @@ fn remap_opt(val: &mut Option<ValueId>, map: &mut impl FnMut(ValueId) -> ValueId
 
 fn remap_sampler(sampler: &mut SamplerRef, map: &mut impl FnMut(ValueId) -> ValueId) {
     if let SamplerRef::Heap { index, .. } = sampler {
+        *index = map(*index);
+    }
+}
+
+fn remap_resource(resource: &mut ResourceRef, map: &mut impl FnMut(ValueId) -> ValueId) {
+    if let ResourceRef::Heap { index, .. } = resource {
         *index = map(*index);
     }
 }
@@ -33,13 +41,22 @@ fn remap_mem_rw(
 
 fn remap_image_op_uses(op: &mut IrOp, map: &mut impl FnMut(ValueId) -> ValueId) {
     match op {
+        IrOp::ImageQuerySize { texture, lod, .. } => {
+            remap_resource(texture, map);
+            *lod = map(*lod);
+        }
         IrOp::ImageQueryLod {
-            sampler, coords, ..
+            texture,
+            sampler,
+            coords,
+            ..
         } => {
+            remap_resource(texture, map);
             remap_sampler(sampler, map);
             *coords = map(*coords);
         }
         IrOp::ImageSample {
+            texture,
             sampler,
             coords,
             lod,
@@ -47,6 +64,7 @@ fn remap_image_op_uses(op: &mut IrOp, map: &mut impl FnMut(ValueId) -> ValueId) 
             min_lod,
             ..
         } => {
+            remap_resource(texture, map);
             remap_sampler(sampler, map);
             *coords = map(*coords);
             match lod {
@@ -61,12 +79,14 @@ fn remap_image_op_uses(op: &mut IrOp, map: &mut impl FnMut(ValueId) -> ValueId) 
             remap_opt(min_lod, map);
         }
         IrOp::ImageGather {
+            texture,
             sampler,
             coords,
             dref,
             offset,
             ..
         } => {
+            remap_resource(texture, map);
             remap_sampler(sampler, map);
             *coords = map(*coords);
             remap_opt(dref, map);
@@ -74,11 +94,24 @@ fn remap_image_op_uses(op: &mut IrOp, map: &mut impl FnMut(ValueId) -> ValueId) 
                 *off = map(*off);
             }
         }
-        IrOp::ImageLoad { coords, sample, .. } => {
+        _ => remap_image_rw_uses(op, map),
+    }
+}
+
+fn remap_image_rw_uses(op: &mut IrOp, map: &mut impl FnMut(ValueId) -> ValueId) {
+    match op {
+        IrOp::ImageLoad {
+            texture,
+            coords,
+            sample,
+            ..
+        } => {
+            remap_resource(texture, map);
             *coords = map(*coords);
             remap_opt(sample, map);
         }
         IrOp::ImageStore {
+            texture,
             coords,
             sample,
             value,
@@ -86,18 +119,21 @@ fn remap_image_op_uses(op: &mut IrOp, map: &mut impl FnMut(ValueId) -> ValueId) 
             ..
         }
         | IrOp::ImageAtomic {
+            texture,
             coords,
             sample,
             value,
             predicate,
             ..
         } => {
+            remap_resource(texture, map);
             *coords = map(*coords);
             remap_opt(sample, map);
             *value = map(*value);
             remap_opt(predicate, map);
         }
         IrOp::ImageAtomicCompareExchange {
+            texture,
             coords,
             sample,
             comparator,
@@ -105,6 +141,7 @@ fn remap_image_op_uses(op: &mut IrOp, map: &mut impl FnMut(ValueId) -> ValueId) 
             predicate,
             ..
         } => {
+            remap_resource(texture, map);
             *coords = map(*coords);
             remap_opt(sample, map);
             *comparator = map(*comparator);
@@ -117,6 +154,14 @@ fn remap_image_op_uses(op: &mut IrOp, map: &mut impl FnMut(ValueId) -> ValueId) 
 
 fn remap_mem_op_uses(op: &mut IrOp, map: &mut impl FnMut(ValueId) -> ValueId) {
     match op {
+        IrOp::BufferLoad {
+            buffer,
+            byte_offset,
+        } => {
+            remap_resource(buffer, map);
+            *byte_offset = map(*byte_offset);
+        }
+        IrOp::BufferStride { buffer, .. } => remap_resource(buffer, map),
         IrOp::StoreOutput {
             value, predicate, ..
         }
@@ -135,18 +180,22 @@ fn remap_mem_op_uses(op: &mut IrOp, map: &mut impl FnMut(ValueId) -> ValueId) {
             remap_opt(predicate, map);
         }
         IrOp::BufferStore {
+            buffer,
             byte_offset: addr,
             value,
             predicate,
-            ..
         }
         | IrOp::BufferAtomic {
+            buffer,
             byte_offset: addr,
             value,
             predicate,
             ..
+        } => {
+            remap_resource(buffer, map);
+            remap_mem_rw(addr, None, value, predicate, map);
         }
-        | IrOp::SharedStore {
+        IrOp::SharedStore {
             byte_offset: addr,
             value,
             predicate,
@@ -169,13 +218,16 @@ fn remap_mem_op_uses(op: &mut IrOp, map: &mut impl FnMut(ValueId) -> ValueId) {
             ..
         } => remap_mem_rw(addr, None, value, predicate, map),
         IrOp::BufferAtomicCompareExchange {
+            buffer,
             byte_offset: addr,
             comparator,
             value,
             predicate,
-            ..
+        } => {
+            remap_resource(buffer, map);
+            remap_mem_rw(addr, Some(comparator), value, predicate, map);
         }
-        | IrOp::SharedAtomicCompareExchange {
+        IrOp::SharedAtomicCompareExchange {
             byte_offset: addr,
             comparator,
             value,
@@ -194,7 +246,6 @@ fn remap_mem_op_uses(op: &mut IrOp, map: &mut impl FnMut(ValueId) -> ValueId) {
 pub(crate) fn remap_op_uses(op: &mut IrOp, map: &mut impl FnMut(ValueId) -> ValueId) {
     match op {
         IrOp::Const { .. }
-        | IrOp::BufferStride { .. }
         | IrOp::LoadRootConstant { .. }
         | IrOp::LoadInput { .. }
         | IrOp::LoadBuiltIn(_)
@@ -209,12 +260,8 @@ pub(crate) fn remap_op_uses(op: &mut IrOp, map: &mut impl FnMut(ValueId) -> Valu
         | IrOp::Bitcast { value }
         | IrOp::Extract { vector: value, .. }
         | IrOp::BranchConditional { cond: value, .. }
-        | IrOp::BufferLoad {
-            byte_offset: value, ..
-        }
         | IrOp::GlobalLoad { addr: value }
-        | IrOp::SharedLoad { byte_offset: value }
-        | IrOp::ImageQuerySize { lod: value, .. } => *value = map(*value),
+        | IrOp::SharedLoad { byte_offset: value } => *value = map(*value),
         IrOp::Demote { predicate } => remap_opt(predicate, map),
         IrOp::Binary { lhs, rhs, .. }
         | IrOp::Compare { lhs, rhs, .. }
@@ -267,7 +314,9 @@ pub(crate) fn remap_op_uses(op: &mut IrOp, map: &mut impl FnMut(ValueId) -> Valu
                 *val = map(*val);
             }
         }
-        IrOp::StoreOutput { .. }
+        IrOp::BufferLoad { .. }
+        | IrOp::BufferStride { .. }
+        | IrOp::StoreOutput { .. }
         | IrOp::StoreBuiltIn { .. }
         | IrOp::StoreMeshPosition { .. }
         | IrOp::StoreMeshOutput { .. }
@@ -283,6 +332,7 @@ pub(crate) fn remap_op_uses(op: &mut IrOp, map: &mut impl FnMut(ValueId) -> Valu
         | IrOp::GlobalAtomicCompareExchange { .. } => remap_mem_op_uses(op, map),
         IrOp::ImageSample { .. }
         | IrOp::ImageGather { .. }
+        | IrOp::ImageQuerySize { .. }
         | IrOp::ImageQueryLod { .. }
         | IrOp::ImageLoad { .. }
         | IrOp::ImageStore { .. }

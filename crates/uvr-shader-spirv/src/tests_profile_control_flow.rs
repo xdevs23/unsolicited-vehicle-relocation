@@ -6,7 +6,7 @@ use uvr_gfx_core::{GpuFeatureFlags, PipelineTier, SubgroupControlFlags};
 use uvr_shader_core::{
     BinaryOp, BindingCount, BlockId, BranchLoweringPolicy, BuiltInKind, ComparePredicate, IrBlock,
     IrModule, IrOp, IrType, LoweringObservation, LoweringProfile, ResourceBinding, ResourceKind,
-    ScalarType, SelectLoweringPolicy, ShaderStage, ValueId, WaveSize,
+    ResourceRef, ScalarType, SelectLoweringPolicy, ShaderStage, ValueId, WaveSize,
 };
 
 use crate::tests::{decode_spirv_module, val, void_op};
@@ -164,7 +164,7 @@ fn build_loop_and_exit_blocks(u32_t: IrType, bool_t: IrType) -> Vec<IrBlock> {
                     },
                 ),
                 void_op(IrOp::BufferStore {
-                    binding_index: 0,
+                    buffer: ResourceRef::Binding(0),
                     byte_offset: ValueId(13),
                     value: ValueId(11),
                     predicate: Some(ValueId(5)),

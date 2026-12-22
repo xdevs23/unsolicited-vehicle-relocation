@@ -80,7 +80,7 @@ fn sample_module(
             result: Some(ValueId(next_val)),
             result_type: vec4,
             op: IrOp::ImageSample {
-                texture_binding: 0,
+                texture: uvr_shader_core::ResourceRef::Binding(0),
                 sampler: uvr_shader_core::SamplerRef::Binding(sampler_binding),
                 dim: ImageDim::D2,
                 coords: ValueId(0),
@@ -96,7 +96,7 @@ fn sample_module(
                 result: Some(ValueId(next_val)),
                 result_type: vec4,
                 op: IrOp::ImageGather {
-                    texture_binding: 0,
+                    texture: uvr_shader_core::ResourceRef::Binding(0),
                     sampler: uvr_shader_core::SamplerRef::Binding(sampler_binding),
                     dim: ImageDim::D2,
                     coords: ValueId(0),

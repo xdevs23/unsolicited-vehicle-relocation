@@ -18,8 +18,7 @@ use crate::descriptor_mem::{
 use crate::device_descriptors::set_tracked_view;
 use crate::error::{D3D12XError, HRESULT_E_INVALIDARG, HRESULT_S_OK};
 use crate::object_com::{com_err, com_ok};
-use crate::state::{CbvSrvUavDescriptor, ObjectTables, ResourceState};
-use crate::va_map::GpuVaMap;
+use crate::state::{DeviceState, ObjectTables, ResourceState};
 
 fn copy_view_map<V: Copy>(
     map: &mut HashMap<u64, V>,
@@ -40,15 +39,27 @@ fn copy_view_map<V: Copy>(
 }
 
 fn copy_cbv_srv_uav_descriptors(
-    map: &mut HashMap<u64, CbvSrvUavDescriptor>,
-    va_map: &GpuVaMap,
+    dev: &mut DeviceState,
     resources: &HashMap<u64, ResourceState>,
     src_handles: &[u64],
     dst_handles: &[u64],
     live_guest_mem: bool,
 ) -> Result<(), D3D12XError> {
     if !live_guest_mem {
-        return copy_view_map(map, src_handles, dst_handles);
+        let mut snapshot = Vec::new();
+        for (&src_h, &dst_h) in src_handles.iter().zip(dst_handles.iter()) {
+            snapshot
+                .try_reserve(1)
+                .map_err(|_| D3D12XError::OutOfMemory)?;
+            let view = dev.cbv_srv_uav_views.get(&src_h).copied();
+            let explicit_null =
+                view.is_none() && dev.explicit_null_cbv_srv_uav_views.contains(&src_h);
+            snapshot.push((dst_h, view, explicit_null));
+        }
+        for (dst_h, view, explicit_null) in snapshot {
+            dev.set_cbv_srv_uav_view(dst_h, view, explicit_null);
+        }
+        return Ok(());
     }
     let mut snapshot = Vec::new();
     for (&src_h, &dst_h) in src_handles.iter().zip(dst_handles.iter()) {
@@ -63,24 +74,30 @@ fn copy_cbv_srv_uav_descriptors(
         };
         let decoded = raw_bytes.and_then(|bytes| {
             decode_raw_descriptor_bytes_with_va(bytes, |va| {
-                resolve_va_target(va_map, resources, va)
+                resolve_va_target(&dev.va_map, resources, va)
             })
         });
-        let view = match decoded {
-            Some(DescriptorSlotState::Valid(desc)) => Some(desc),
-            Some(DescriptorSlotState::Null | DescriptorSlotState::Zeroed) => None,
-            None => map.get(&src_h).copied(),
+        let (view, explicit_null) = match decoded {
+            Some(DescriptorSlotState::Valid(desc)) => (Some(desc), false),
+            Some(DescriptorSlotState::Null) => (None, true),
+            Some(DescriptorSlotState::Zeroed) => (None, false),
+            None => {
+                let fallback = dev.cbv_srv_uav_views.get(&src_h).copied();
+                let is_null =
+                    fallback.is_none() && dev.explicit_null_cbv_srv_uav_views.contains(&src_h);
+                (fallback, is_null)
+            }
         };
-        snapshot.push((dst_h, raw_bytes, view));
+        snapshot.push((dst_h, raw_bytes, view, explicit_null));
     }
-    for (dst_h, raw_bytes, view) in snapshot {
+    for (dst_h, raw_bytes, view, explicit_null) in snapshot {
         if let Some(bytes) = raw_bytes
             && dst_h != 0
         {
             // SAFETY: When `live_guest_mem` is true, each non-null destination handle from `CopyDescriptors*` addresses 32 writable bytes of guest descriptor storage.
             unsafe { write_raw_descriptor_bytes(dst_h, bytes) };
         }
-        set_tracked_view(map, dst_h, view);
+        dev.set_cbv_srv_uav_view(dst_h, view, explicit_null);
     }
     Ok(())
 }
@@ -224,8 +241,7 @@ fn copy_descriptor_formats(
     if let Some(dev) = devices.get_mut(&device_handle) {
         let res = match heap_type {
             D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV => copy_cbv_srv_uav_descriptors(
-                &mut dev.cbv_srv_uav_views,
-                &dev.va_map,
+                dev,
                 resources,
                 &src_handles,
                 &dst_handles,

@@ -193,6 +193,27 @@ fn validate_required_target_features(
     }
     if usage
         .feature_needs
+        .contains(LoweringFeatureFlags::RESOURCE_HEAP_INDEXING)
+        && !target.supports_resource_heap_indexing()
+    {
+        return Err(ShaderError::EmissionFailed {
+            stage,
+            reason: EmissionErrorKind::UnsupportedResourceHeapIndexing,
+        });
+    }
+    if usage
+        .resource_heap_storage_images
+        .keys()
+        .any(|key| !key.is_atomic)
+        && !target.supports_storage_image_formatless()
+    {
+        return Err(ShaderError::EmissionFailed {
+            stage,
+            reason: EmissionErrorKind::UnsupportedResourceHeapIndexing,
+        });
+    }
+    if usage
+        .feature_needs
         .contains(LoweringFeatureFlags::SHADER_RESOURCE_MIN_LOD)
         && !target.supports_shader_resource_min_lod()
     {

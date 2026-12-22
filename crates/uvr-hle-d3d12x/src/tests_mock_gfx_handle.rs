@@ -99,6 +99,10 @@ impl MockGpuHandle {
         self.mutate(MockGpuMutation::SetFailNextSubmit(fail));
     }
 
+    pub fn set_fail_next_resource_heap_update(&self, count: u32) {
+        self.mutate(MockGpuMutation::SetFailNextResourceHeapUpdate(count));
+    }
+
     pub fn set_completed_point(&self, point: u64) {
         self.mutate(MockGpuMutation::SetCompletedPoint(point));
     }

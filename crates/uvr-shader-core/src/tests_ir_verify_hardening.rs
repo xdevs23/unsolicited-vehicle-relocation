@@ -2,8 +2,8 @@
 
 use crate::tests_ir_verify::{load_flat, module_with_blocks, val, void_op};
 use crate::{
-    BlockId, ImageDim, ImageSampleLod, IrBlock, IrOp, IrType, IrVerifyError, SamplerRef,
-    ScalarType, ShaderStage, SubgroupOp, ValueId, verify_module,
+    BlockId, ImageDim, ImageSampleLod, IndexUniformity, IrBlock, IrOp, IrType, IrVerifyError,
+    ResourceRef, SamplerRef, ScalarType, ShaderStage, SubgroupOp, ValueId, verify_module,
 };
 
 #[test]
@@ -134,7 +134,7 @@ fn rejects_unreachable_block_def_type_and_phi_predecessor_errors() {
                         1,
                         u32_t,
                         IrOp::BufferLoad {
-                            binding_index: 0,
+                            buffer: ResourceRef::Binding(0),
                             byte_offset: ValueId(99),
                         },
                     ),
@@ -280,7 +280,7 @@ fn rejects_subgroup_image_and_stage_violations() {
                     1,
                     f32_t,
                     IrOp::ImageSample {
-                        texture_binding: 0,
+                        texture: ResourceRef::Binding(0),
                         sampler: SamplerRef::Binding(0),
                         dim: ImageDim::D2,
                         coords: ValueId(0),
@@ -342,7 +342,7 @@ fn rejects_non_f32_image_sample_min_lod() {
                     2,
                     f32_t,
                     IrOp::ImageSample {
-                        texture_binding: 0,
+                        texture: ResourceRef::Binding(0),
                         sampler: SamplerRef::Binding(0),
                         dim: ImageDim::D2,
                         coords: ValueId(0),
@@ -365,4 +365,93 @@ fn rejects_non_f32_image_sample_min_lod() {
             actual: u32_t,
         })
     );
+}
+
+#[test]
+fn verifies_resource_heap_index_definition_and_scalar_type() {
+    let f32_t = IrType::Scalar(ScalarType::F32);
+    let u32_t = IrType::Scalar(ScalarType::U32);
+    let i32_t = IrType::Scalar(ScalarType::I32);
+    let m_undef = module_with_blocks(
+        BlockId(0),
+        vec![IrBlock {
+            id: BlockId(0),
+            instructions: vec![
+                val(0, u32_t, IrOp::Const { bits: 0 }),
+                val(
+                    1,
+                    u32_t,
+                    IrOp::BufferLoad {
+                        buffer: ResourceRef::Heap {
+                            index: ValueId(77),
+                            uniformity: IndexUniformity::DrawUniform,
+                        },
+                        byte_offset: ValueId(0),
+                    },
+                ),
+                void_op(IrOp::Return),
+            ],
+        }],
+    );
+    assert_eq!(
+        verify_module(&m_undef),
+        Err(IrVerifyError::UndefinedValue {
+            block: BlockId(0),
+            value: ValueId(77),
+        })
+    );
+
+    let m_bad_type = module_with_blocks(
+        BlockId(0),
+        vec![IrBlock {
+            id: BlockId(0),
+            instructions: vec![
+                val(0, f32_t, IrOp::Const { bits: 0 }),
+                val(
+                    1,
+                    u32_t,
+                    IrOp::BufferStride {
+                        buffer: ResourceRef::Heap {
+                            index: ValueId(0),
+                            uniformity: IndexUniformity::NonUniform,
+                        },
+                        fallback_stride: 16,
+                    },
+                ),
+                void_op(IrOp::Return),
+            ],
+        }],
+    );
+    assert_eq!(
+        verify_module(&m_bad_type),
+        Err(IrVerifyError::InvalidScalarKind {
+            block: BlockId(0),
+            inst_index: 1,
+            actual: f32_t,
+        })
+    );
+
+    let m_ok = module_with_blocks(
+        BlockId(0),
+        vec![IrBlock {
+            id: BlockId(0),
+            instructions: vec![
+                val(0, i32_t, IrOp::Const { bits: 3 }),
+                val(1, u32_t, IrOp::Const { bits: 0 }),
+                val(
+                    2,
+                    u32_t,
+                    IrOp::BufferLoad {
+                        buffer: ResourceRef::Heap {
+                            index: ValueId(0),
+                            uniformity: IndexUniformity::NonUniform,
+                        },
+                        byte_offset: ValueId(1),
+                    },
+                ),
+                void_op(IrOp::Return),
+            ],
+        }],
+    );
+    assert_eq!(verify_module(&m_ok), Ok(()));
 }

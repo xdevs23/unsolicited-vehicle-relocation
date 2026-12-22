@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 
 use uvr_shader_core::{
-    BinaryOp, BlockId, ComparePredicate, IrBlock, IrInst, IrModule, IrOp, IrType,
+    BinaryOp, BlockId, ComparePredicate, IrBlock, IrInst, IrModule, IrOp, IrType, ResourceRef,
     RootArgumentLayout, ScalarType, ShaderStage, SubgroupOp, UnaryOp, ValueId, WaveSize,
 };
 
@@ -73,7 +73,7 @@ fn sel(id: u32, cond: u32, if_true: u32, if_false: u32) -> IrInst {
 
 fn store_u32(value: u32, predicate: Option<u32>) -> IrInst {
     void_inst(IrOp::BufferStore {
-        binding_index: 0,
+        buffer: ResourceRef::Binding(0),
         byte_offset: ValueId(0),
         value: ValueId(value),
         predicate: predicate.map(ValueId),
@@ -353,7 +353,7 @@ fn preserves_select_across_subgroup_div_rem_loads_and_ftoi_convert() {
             8,
             ScalarType::U32,
             IrOp::BufferLoad {
-                binding_index: 0,
+                buffer: ResourceRef::Binding(0),
                 byte_offset: ValueId(4),
             },
         ),
@@ -411,7 +411,7 @@ fn preserves_select_across_subgroup_div_rem_loads_and_ftoi_convert() {
     assert_eq!(
         find_op(&module, 8),
         Some(&IrOp::BufferLoad {
-            binding_index: 0,
+            buffer: ResourceRef::Binding(0),
             byte_offset: ValueId(4),
         })
     );

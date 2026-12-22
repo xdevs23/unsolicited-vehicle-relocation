@@ -185,6 +185,8 @@ where
             features.remove(LoweringFeatureFlags::DEMOTE_TO_HELPER);
         } else if arg == "--no-sampler-heap" {
             features.remove(LoweringFeatureFlags::SAMPLER_HEAP_INDEXING);
+        } else if arg == "--no-resource-heap" {
+            features.remove(LoweringFeatureFlags::RESOURCE_HEAP_INDEXING);
         } else if arg == "--no-bda" {
             features.remove(LoweringFeatureFlags::BUFFER_DEVICE_ADDRESS);
         } else if arg.to_str().is_some_and(|s| s.starts_with("--")) {
@@ -332,7 +334,7 @@ fn main() -> ExitCode {
         Err(err) => {
             report_error(&err);
             eprintln!(
-                "usage: uvr-shader-tool <shader-container-path> [--emit-spirv <out.spv> --subgroup-size N --subgroup-min N --subgroup-max N --max-shared-bytes N --max-ubo-bytes N] [--no-fp16] [--no-int16] [--no-demote] [--no-sampler-heap] [--no-bda]"
+                "usage: uvr-shader-tool <shader-container-path> [--emit-spirv <out.spv> --subgroup-size N --subgroup-min N --subgroup-max N --max-shared-bytes N --max-ubo-bytes N] [--no-fp16] [--no-int16] [--no-demote] [--no-sampler-heap] [--no-resource-heap] [--no-bda]"
             );
             return ExitCode::from(2);
         }
@@ -399,5 +401,32 @@ mod tests {
             panic!("ToolError::Args must expose ArgError source");
         };
         assert!(arg_err.source().is_some());
+    }
+
+    #[test]
+    fn no_resource_heap_flag_clears_resource_heap_feature() {
+        let Ok(opts) = parse_args(os_args(&[
+            "shader.dxbc",
+            "--emit-spirv",
+            "out.spv",
+            "--subgroup-size",
+            "32",
+            "--subgroup-min",
+            "16",
+            "--subgroup-max",
+            "32",
+            "--max-shared-bytes",
+            "65536",
+            "--max-ubo-bytes",
+            "65536",
+            "--no-resource-heap",
+        ])) else {
+            panic!("--no-resource-heap args must parse");
+        };
+        let Some(emit) = opts.emit else {
+            panic!("expected emit request");
+        };
+        assert!(!emit.target.supports_resource_heap_indexing());
+        assert!(emit.target.supports_sampler_heap_indexing());
     }
 }

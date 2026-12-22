@@ -6,6 +6,8 @@ use crate::abi::D3D12_RESOURCE_DIMENSION_BUFFER;
 use crate::descriptor_table_cache::DescriptorTableCache;
 use crate::error::D3D12XError;
 use crate::global_va_table::recorded_ops_use_global_va_table;
+use crate::raw_uma_heap_buffers::materialize_resource_heap_raw_uma_spans;
+use crate::resource_heap_sync::refresh_bound_resource_heaps;
 use crate::resource_image_upgrade::resource_needs_image_upgrade;
 use crate::resource_materialize::{ensure_resource_backing_gpu, mark_resource_attachment_usage};
 use crate::resource_materialize_batch::materialize_resource_batch;
@@ -35,6 +37,35 @@ fn collect_root_binding_resources(
         } => out.push(resource_handle),
         CbvSrvUavDescriptor::RawUmaBuffer { .. } => {}
     });
+}
+
+fn push_unmaterialized_resource_heap_resources(
+    tables: &mut ObjectTables,
+    dev_handle: u64,
+    recorded_ops: &[RecordedCmdOp],
+    live_guest_mem: bool,
+    handles: &mut Vec<u64>,
+) -> Result<(), D3D12XError> {
+    let heap_handles =
+        refresh_bound_resource_heaps(tables, dev_handle, recorded_ops, live_guest_mem)?;
+    for heap_h in heap_handles {
+        if let Some(heap) = tables.descriptor_heaps.get(&heap_h) {
+            for &slot_idx in &heap.pending_unmaterialized_slots {
+                if let Some(&desc) = heap.decoded_guest_slots.get(&slot_idx) {
+                    match desc {
+                        CbvSrvUavDescriptor::Buffer {
+                            resource_handle, ..
+                        }
+                        | CbvSrvUavDescriptor::Image {
+                            resource_handle, ..
+                        } => handles.push(resource_handle),
+                        CbvSrvUavDescriptor::RawUmaBuffer { .. } => {}
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 fn push_unmaterialized_global_va_buffers(
@@ -129,7 +160,7 @@ pub(crate) fn collect_unmaterialized_ops_resources(
     dev_handle: u64,
     recorded_ops: &[RecordedCmdOp],
     live_guest_mem: bool,
-) -> Vec<u64> {
+) -> Result<Vec<u64>, D3D12XError> {
     let mut handles = Vec::new();
     let mut desc_cache = DescriptorTableCache::new(tables, dev_handle);
     for op in recorded_ops {
@@ -207,6 +238,13 @@ pub(crate) fn collect_unmaterialized_ops_resources(
         }
     }
     push_unmaterialized_global_va_buffers(tables, dev_handle, recorded_ops, &mut handles);
+    push_unmaterialized_resource_heap_resources(
+        tables,
+        dev_handle,
+        recorded_ops,
+        live_guest_mem,
+        &mut handles,
+    )?;
     handles.retain(|h| {
         tables.resources.get(h).is_some_and(|r| {
             r.gpu_device.is_some()
@@ -217,7 +255,7 @@ pub(crate) fn collect_unmaterialized_ops_resources(
     });
     handles.sort_unstable();
     handles.dedup();
-    handles
+    Ok(handles)
 }
 
 pub(crate) fn materialize_recorded_ops_resources(
@@ -226,13 +264,18 @@ pub(crate) fn materialize_recorded_ops_resources(
     recorded_ops: Arc<[RecordedCmdOp]>,
     live_guest_mem: bool,
 ) -> Result<(), D3D12XError> {
-    let pending =
-        inner
-            .tables
-            .collect_unmaterialized_ops(dev_handle, recorded_ops, live_guest_mem)?;
+    let pending = inner.tables.collect_unmaterialized_ops(
+        dev_handle,
+        Arc::clone(&recorded_ops),
+        live_guest_mem,
+    )?;
     match pending.as_slice() {
-        [] => Ok(()),
-        [handle] => ensure_resource_backing_gpu(inner, *handle),
-        _ => materialize_resource_batch(inner, pending),
+        [] => {}
+        [handle] => ensure_resource_backing_gpu(inner, *handle)?,
+        _ => materialize_resource_batch(inner, pending)?,
     }
+    if live_guest_mem {
+        materialize_resource_heap_raw_uma_spans(inner, dev_handle, recorded_ops)?;
+    }
+    Ok(())
 }

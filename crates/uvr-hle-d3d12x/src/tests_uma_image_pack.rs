@@ -215,11 +215,13 @@ fn pack_tiled_balanced_array_parallelizes_across_subresources() {
     let (width, height, mips, layers) = (128u32, 128u32, 3u16, 6u16);
     let src = pattern_bytes(512 * 1024, 0x3A);
     let candidate = UmaImageCandidate {
+        resource_handle: 1,
         gpu_image: ImageHandle::new(NonZeroU64::MIN),
         desc: tiled_2d_desc(width, height, mips, layers),
         gpu_va: 0x1000_0000,
         byte_size: must_u64(src.len()),
         cpu_image_dirty: true,
+        from_resource_heap_only: false,
         dirty_generation: 7,
         last_digest: None,
         source: ImageSourceInput::PreRead(src.clone()),
@@ -250,11 +252,13 @@ fn pack_tiled_large_mip0_passes_inner_workers_to_band_detiler() {
     let (width, height, mips, layers) = (256u32, 256u32, 5u16, 1u16);
     let src = pattern_bytes(512 * 1024, 0x91);
     let candidate = UmaImageCandidate {
+        resource_handle: 2,
         gpu_image: ImageHandle::new(NonZeroU64::MIN),
         desc: tiled_2d_desc(width, height, mips, layers),
         gpu_va: 0x2000_0000,
         byte_size: must_u64(src.len()),
         cpu_image_dirty: true,
+        from_resource_heap_only: false,
         dirty_generation: 11,
         last_digest: None,
         source: ImageSourceInput::PreRead(src.clone()),
@@ -294,21 +298,25 @@ fn pack_tiled_skips_failing_subresource_without_corrupting_other_candidates() {
         let bad_handle = ImageHandle::new(bad_id);
         let candidates = [
             UmaImageCandidate {
+                resource_handle: 3,
                 gpu_image: bad_handle,
                 desc: tiled_2d_desc(failing_width, failing_width, failing_mips, failing_layers),
                 gpu_va: 0x3000_0000,
                 byte_size: must_u64(bad_src.len()),
                 cpu_image_dirty: true,
+                from_resource_heap_only: false,
                 dirty_generation: 3,
                 last_digest: None,
                 source: ImageSourceInput::PreRead(bad_src),
             },
             UmaImageCandidate {
+                resource_handle: 4,
                 gpu_image: good_handle,
                 desc: tiled_2d_desc(64, 64, 2, 2),
                 gpu_va: 0x4000_0000,
                 byte_size: must_u64(good_src.len()),
                 cpu_image_dirty: true,
+                from_resource_heap_only: false,
                 dirty_generation: 9,
                 last_digest: None,
                 source: ImageSourceInput::PreRead(good_src.clone()),

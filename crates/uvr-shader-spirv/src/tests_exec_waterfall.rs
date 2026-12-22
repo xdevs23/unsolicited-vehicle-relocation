@@ -6,7 +6,8 @@ use rspirv::dr::{Instruction, Operand};
 use spirv::{Capability, Op, Word};
 use uvr_shader_core::{
     BinaryOp, BlockId, ComparePredicate, IrBlock, IrModule, IrOp, IrType, LoweringFeatureFlags,
-    LoweringTarget, ResourceKind, ScalarType, ShaderStage, SubgroupOp, ValueId, WaveSize,
+    LoweringTarget, ResourceKind, ResourceRef, ScalarType, ShaderStage, SubgroupOp, ValueId,
+    WaveSize,
 };
 
 use crate::tests::{
@@ -64,7 +65,7 @@ fn build_predicated_broadcast_first_module(wave_size: WaveSize) -> IrModule {
                 ),
                 val(4, u32_t, IrOp::Const { bits: 0 }),
                 void_op(IrOp::BufferStore {
-                    binding_index: 0,
+                    buffer: ResourceRef::Binding(0),
                     byte_offset: ValueId(4),
                     value: ValueId(3),
                     predicate: None,
@@ -222,7 +223,7 @@ fn build_signed_overflow_module() -> IrModule {
                     2,
                     i32_t,
                     IrOp::BufferLoad {
-                        binding_index: 0,
+                        buffer: ResourceRef::Binding(0),
                         byte_offset: ValueId(0),
                     },
                 ),
@@ -230,7 +231,7 @@ fn build_signed_overflow_module() -> IrModule {
                     3,
                     i32_t,
                     IrOp::BufferLoad {
-                        binding_index: 0,
+                        buffer: ResourceRef::Binding(0),
                         byte_offset: ValueId(1),
                     },
                 ),
@@ -281,7 +282,7 @@ fn build_signed_overflow_module() -> IrModule {
                     },
                 ),
                 void_op(IrOp::BufferStore {
-                    binding_index: 0,
+                    buffer: ResourceRef::Binding(0),
                     byte_offset: ValueId(0),
                     value: ValueId(17),
                     predicate: None,

@@ -77,6 +77,7 @@ fn alloc_next_id(slot: &mut Option<NonZeroU64>) -> Result<NonZeroU64, VulkanErro
 pub(super) struct AcquiredBuildInputs {
     pub(super) vk_layout: vk::PipelineLayout,
     pub(super) vk_libraries: Vec<vk::Pipeline>,
+    pub(super) writes_depth_stencil: bool,
     pub(super) worker_cache: Option<WorkerCache>,
     pub(super) pending_seed: Option<PinnedSeed>,
 }
@@ -125,19 +126,21 @@ impl PipelineTableState {
         &mut self,
         layout_handle: PipelineLayoutHandle,
         library_handles: &[PipelineLibraryHandle],
-    ) -> Result<(vk::PipelineLayout, Vec<vk::Pipeline>), VulkanError> {
+    ) -> Result<(vk::PipelineLayout, Vec<vk::Pipeline>, bool), VulkanError> {
         let vk_layout = self.lookup_layout(layout_handle)?;
         let mut vk_libraries = Vec::with_capacity(library_handles.len());
+        let mut writes_depth_stencil = false;
         for &lib_handle in library_handles {
-            let vk_lib = self
+            let (vk_lib, lib_writes_ds) = self
                 .stores
                 .libraries
                 .get(&lib_handle)
-                .map(|r| r.pipeline)
+                .map(|r| (r.pipeline, r.writes_depth_stencil))
                 .ok_or_else(|| {
                     pipe_err(PipelineErrorKind::InvalidPipelineLibraryHandle { handle: lib_handle })
                 })?;
             vk_libraries.push(vk_lib);
+            writes_depth_stencil |= lib_writes_ds;
         }
         if let Some(layout_rec) = self.stores.layouts.get_mut(&layout_handle) {
             layout_rec.active_builds = layout_rec.active_builds.saturating_add(1);
@@ -147,7 +150,7 @@ impl PipelineTableState {
                 lib_rec.active_builds = lib_rec.active_builds.saturating_add(1);
             }
         }
-        Ok((vk_layout, vk_libraries))
+        Ok((vk_layout, vk_libraries, writes_depth_stencil))
     }
 }
 
@@ -229,6 +232,7 @@ pub(super) struct PipelineBuildPin<'a, D: PipelineCacheDevice> {
     vk_layout: vk::PipelineLayout,
     library_handles: Vec<PipelineLibraryHandle>,
     vk_libraries: Vec<vk::Pipeline>,
+    writes_depth_stencil: bool,
     worker_cache: Option<WorkerCache>,
     pinned_seed_id: Option<u64>,
 }
@@ -255,6 +259,7 @@ impl<'a, D: PipelineCacheDevice> PipelineBuildPin<'a, D> {
             vk_layout: acquired.vk_layout,
             library_handles: owned_libraries,
             vk_libraries: acquired.vk_libraries,
+            writes_depth_stencil: acquired.writes_depth_stencil,
             worker_cache: acquired.worker_cache,
             pinned_seed_id: acquired.pending_seed.map(|s| s.id),
         };
@@ -281,6 +286,10 @@ impl<'a, D: PipelineCacheDevice> PipelineBuildPin<'a, D> {
 
     pub(super) fn vk_libraries(&self) -> &[vk::Pipeline] {
         &self.vk_libraries
+    }
+
+    pub(super) const fn writes_depth_stencil(&self) -> bool {
+        self.writes_depth_stencil
     }
 
     pub(super) fn cache(&self) -> vk::PipelineCache {

@@ -3,7 +3,8 @@
 use ash::vk::{self, Handle};
 use uvr_gfx_core::{
     DescriptorBindingKind, DescriptorBindingShape, DescriptorBindingSpec, ImageComponentType,
-    ImageViewKind, PipelineStageMask,
+    ImageViewKind, PipelineStageMask, RESOURCE_HEAP_BINDING, RESOURCE_HEAP_SAMPLED_IMAGE_SET,
+    RESOURCE_HEAP_STORAGE_BUFFER_SET, RESOURCE_HEAP_STORAGE_IMAGE_SET, SAMPLER_HEAP_DESCRIPTOR_SET,
 };
 
 use crate::command_descriptor_bind::{
@@ -404,17 +405,49 @@ fn backfills_low_and_high_bindings_without_duplicates() {
 #[test]
 fn backfill_skips_variable_update_after_bind_bindings() {
     let default_sampler = vk::Sampler::from_raw(77);
-    let variable_spec = DescriptorBindingSpec {
-        set: 4,
-        binding: 0,
-        kind: DescriptorBindingKind::Sampler,
-        count: 2048,
-        stages: PipelineStageMask::ALL_GRAPHICS | PipelineStageMask::COMPUTE,
-        shape: DescriptorBindingShape::VariableUpdateAfterBind { max_count: 2048 },
-        image_component_type: None,
-        image_view_kind: None,
-    };
+    let variable_specs = [
+        DescriptorBindingSpec {
+            set: SAMPLER_HEAP_DESCRIPTOR_SET,
+            binding: 0,
+            kind: DescriptorBindingKind::Sampler,
+            count: 2048,
+            stages: PipelineStageMask::ALL_GRAPHICS | PipelineStageMask::COMPUTE,
+            shape: DescriptorBindingShape::VariableUpdateAfterBind { max_count: 2048 },
+            image_component_type: None,
+            image_view_kind: None,
+        },
+        DescriptorBindingSpec {
+            set: RESOURCE_HEAP_STORAGE_BUFFER_SET,
+            binding: RESOURCE_HEAP_BINDING,
+            kind: DescriptorBindingKind::StorageBuffer,
+            count: 1024,
+            stages: PipelineStageMask::ALL_GRAPHICS | PipelineStageMask::COMPUTE,
+            shape: DescriptorBindingShape::VariableUpdateAfterBind { max_count: 1024 },
+            image_component_type: None,
+            image_view_kind: None,
+        },
+        DescriptorBindingSpec {
+            set: RESOURCE_HEAP_SAMPLED_IMAGE_SET,
+            binding: RESOURCE_HEAP_BINDING,
+            kind: DescriptorBindingKind::SampledTexture,
+            count: 1024,
+            stages: PipelineStageMask::ALL_GRAPHICS | PipelineStageMask::COMPUTE,
+            shape: DescriptorBindingShape::VariableUpdateAfterBind { max_count: 1024 },
+            image_component_type: None,
+            image_view_kind: None,
+        },
+        DescriptorBindingSpec {
+            set: RESOURCE_HEAP_STORAGE_IMAGE_SET,
+            binding: RESOURCE_HEAP_BINDING,
+            kind: DescriptorBindingKind::StorageTexture,
+            count: 1024,
+            stages: PipelineStageMask::ALL_GRAPHICS | PipelineStageMask::COMPUTE,
+            shape: DescriptorBindingShape::VariableUpdateAfterBind { max_count: 1024 },
+            image_component_type: None,
+            image_view_kind: None,
+        },
+    ];
     let mut payloads = Vec::new();
-    backfill_missing_descriptors(&[variable_spec], 5, default_sampler, true, &mut payloads);
+    backfill_missing_descriptors(&variable_specs, 9, default_sampler, true, &mut payloads);
     assert_eq!(payloads.len(), 0);
 }

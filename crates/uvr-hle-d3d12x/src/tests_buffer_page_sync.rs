@@ -55,10 +55,11 @@ fn resolve_chunks_with_workers(
 ) -> Vec<ChunkOutput> {
     let chunks = collect_sync_chunks(&snap.candidates, page_store, non_zero_workers(workers))
         .unwrap_or_else(|err| panic!("collect_sync_chunks failed: {err:?}"));
+    let batch_max_bytes = super::resolve::detect_live_uma_batch_max_bytes();
     chunks
         .iter()
         .map(|chunk| {
-            resolve_chunk(chunk, page_store)
+            resolve_chunk(chunk, page_store, None, batch_max_bytes)
                 .unwrap_or_else(|err| panic!("resolve_chunk failed: {err:?}"))
         })
         .collect()

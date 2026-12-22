@@ -2,6 +2,9 @@
 
 mod actor;
 mod backend;
+mod backend_trait;
+#[cfg(test)]
+mod fake_backend;
 #[cfg(test)]
 mod tests;
 
@@ -12,7 +15,8 @@ use uvr_actor::{ActorHandle, Intake, spawn};
 use uvr_gfx_core::{
     BufferDesc, BufferHandle, GfxActorRole, GfxError, GpuCapabilities, ImageDesc, ImageHandle,
     MemoryPoolStats, PipelineTimestampSample, QueueRole, ReclaimOutcome, RecordedGpuOp,
-    SamplerHeapSetHandle, SamplerHeapUpdate, StagingUploadResult, SubmissionTicket,
+    ResourceHeapSetHandle, ResourceHeapUpdate, SamplerHeapSetHandle, SamplerHeapUpdate,
+    StagingUploadResult, SubmissionTicket,
 };
 
 use self::actor::{MemoryActor, MemoryCommand};
@@ -25,6 +29,7 @@ use crate::image::ImageTable;
 use crate::instance::VulkanInstance;
 use crate::pipeline_table::PipelineTable;
 use crate::pressure::PendingPressureEvent;
+use crate::resource_heap_set::ResourceHeapSetPool;
 use crate::sampler_heap_set::SamplerHeapSetPool;
 use crate::staging::StagingRing;
 use crate::staging_batch::{UploadBatchState, UploadBatchStepOutcome};
@@ -37,6 +42,7 @@ pub struct MemorySubsystem {
     pub staging: StagingRing,
     pub commands: CommandSubmitter,
     pub sampler_heaps: SamplerHeapSetPool,
+    pub resource_heaps: ResourceHeapSetPool,
     pub depth_copy_scratch: Option<(BufferHandle, u64)>,
 }
 
@@ -171,6 +177,13 @@ impl MemoryActorHandle {
         self.ask_memory(|reply| MemoryCommand::CreateImage { desc, reply })
     }
 
+    pub(crate) fn create_images(
+        &self,
+        descs: Box<[ImageDesc]>,
+    ) -> Result<MemoryOpOutcome<Vec<Result<ImageHandle, GfxError>>>, GfxError> {
+        self.ask_memory(|reply| MemoryCommand::CreateImages { descs, reply })
+    }
+
     pub(crate) fn destroy_image(
         &self,
         handle: ImageHandle,
@@ -208,6 +221,36 @@ impl MemoryActorHandle {
     ) -> Result<(), GfxError> {
         self.ask_memory(|reply| MemoryCommand::DestroySamplerHeapSet { handle, reply })?
             .map_err(GfxError::from)
+    }
+
+    pub(crate) fn create_resource_heap_set(
+        &self,
+        descriptor_count: u32,
+    ) -> Result<MemoryOpOutcome<ResourceHeapSetHandle>, GfxError> {
+        self.ask_memory(|reply| MemoryCommand::CreateResourceHeapSet {
+            descriptor_count,
+            reply,
+        })
+    }
+
+    pub(crate) fn update_resource_heap_set(
+        &self,
+        handle: ResourceHeapSetHandle,
+        updates: Box<[ResourceHeapUpdate]>,
+    ) -> Result<(), GfxError> {
+        self.ask_memory(|reply| MemoryCommand::UpdateResourceHeapSet {
+            handle,
+            updates,
+            reply,
+        })?
+        .map_err(GfxError::from)
+    }
+
+    pub(crate) fn destroy_resource_heap_set(
+        &self,
+        handle: ResourceHeapSetHandle,
+    ) -> Result<MemoryOpOutcome<()>, GfxError> {
+        self.ask_memory(|reply| MemoryCommand::DestroyResourceHeapSet { handle, reply })
     }
 
     pub(crate) fn upload_buffer_step(

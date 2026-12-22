@@ -32,12 +32,46 @@ pub(crate) struct TranslatedOps {
 pub(crate) struct WrittenResources {
     seen_images: HashSet<ImageHandle>,
     images: Vec<ImageHandle>,
+    used_resource_heaps: HashSet<u64>,
 }
 
 impl WrittenResources {
     pub(crate) fn push_image(&mut self, img: ImageHandle) {
         if self.seen_images.insert(img) {
             self.images.push(img);
+        }
+    }
+
+    pub(crate) fn record_resource_heap(
+        &mut self,
+        tables: &ObjectTables,
+        dev_handle: u64,
+        bindings: RootBindingView<'_>,
+    ) {
+        if let Some(heap_h) = bindings.bound_resource_heap
+            && !self.used_resource_heaps.contains(&heap_h)
+            && tables.devices.get(&dev_handle).is_some_and(|dev| {
+                dev.uses_resource_heap_pipeline(bindings.pipeline_digest, bindings.variant)
+            })
+        {
+            self.used_resource_heaps.extend([heap_h]);
+        }
+    }
+}
+
+fn flush_used_resource_heap_uav_writes(
+    tables: &ObjectTables,
+    dev_handle: u64,
+    written: &mut WrittenResources,
+) {
+    let used_heaps = std::mem::take(&mut written.used_resource_heaps);
+    for heap_h in used_heaps {
+        if let Some(heap) = tables.descriptor_heaps.get(&heap_h)
+            && heap.device_handle == dev_handle
+        {
+            for &res_handle in heap.uav_image_slots.values() {
+                push_written_resource_image(tables, res_handle, written);
+            }
         }
     }
 }
@@ -196,6 +230,7 @@ pub(crate) fn build_rendering_pass(
 
 pub(crate) fn collect_uav_image_writes(
     tables: &ObjectTables,
+    dev_handle: u64,
     desc_cache: &mut DescriptorTableCache,
     bindings: RootBindingView<'_>,
     live_guest_mem: bool,
@@ -211,10 +246,12 @@ pub(crate) fn collect_uav_image_writes(
             push_written_resource_image(tables, resource_handle, written);
         }
     });
+    written.record_resource_heap(tables, dev_handle, bindings);
 }
 
 pub(crate) fn collect_draw_written_resources(
     tables: &ObjectTables,
+    dev_handle: u64,
     desc_cache: &mut DescriptorTableCache,
     state: &RecordedDrawState,
     live_guest_mem: bool,
@@ -228,6 +265,7 @@ pub(crate) fn collect_draw_written_resources(
     }
     collect_uav_image_writes(
         tables,
+        dev_handle,
         desc_cache,
         state.root_bindings(),
         live_guest_mem,
@@ -352,6 +390,7 @@ pub(crate) fn translate_recorded_ops(
             ) {
                 collect_draw_written_resources(
                     tables,
+                    tctx.dev_handle,
                     desc_cache,
                     state,
                     tctx.live_guest_mem,
@@ -398,6 +437,7 @@ pub(crate) fn translate_recorded_ops(
                 ) {
                     collect_uav_image_writes(
                         tables,
+                        tctx.dev_handle,
                         desc_cache,
                         state.root_bindings(),
                         tctx.live_guest_mem,
@@ -415,6 +455,7 @@ pub(crate) fn translate_recorded_ops(
         }
     }
     close_active_pass(&mut active_pass, &mut gpu_ops);
+    flush_used_resource_heap_uav_writes(tables, tctx.dev_handle, &mut written);
     TranslatedOps {
         ops: gpu_ops,
         written_images: written.images,

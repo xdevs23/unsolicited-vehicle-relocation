@@ -4,148 +4,32 @@
 mod actor;
 #[path = "tests_mock_gfx_caps.rs"]
 mod caps;
+#[path = "tests_mock_gfx_state.rs"]
+mod state;
 
-use std::collections::HashMap;
 use std::num::NonZeroU64;
 use std::sync::Arc;
 
 use uvr_gfx_core::{
     BufferDesc, BufferHandle, BufferUploadSlice, BufferUsageFlags, ColorSpacePreference,
-    CompiledShaderStage, CreatedPipeline, CreatedPipelineLibrary, DeviceOpenRequest, DisplayHandle,
+    CompiledShaderStage, CreatedPipeline, CreatedPipelineLibrary, DeviceOpenRequest,
     DrawVariantKey, GfxError, GpuCapabilities, GpuFeatureFlags, GpuPressureObserver,
-    GraphicsBackend, GraphicsDevice, ImageDesc, ImageHandle, ImageUsageFlags, MemoryBudgetSnapshot,
-    MemoryPoolStats, MemoryRole, ObserverId, PipelineHandle, PipelineLayoutDesc,
-    PipelineLayoutHandle, PipelineLibraryHandle, PipelineLibraryPart, PipelineLinkMode,
-    PipelineStateDescriptor, PipelineTimestampSample, PixelFormat, PresentModeKind,
-    PresentSurfaceProvider, PresentTarget, PresentationFailureKind, QueueRole, ReclaimOutcome,
-    RecordedGpuOp, SamplerHeapSetHandle, SamplerHeapUpdate, StagingUploadResult, SubmissionTicket,
-    SurfaceExtent, SurfaceFormatKind, SurfaceHandleOwner, Swapchain, SwapchainConfig,
-    SwapchainInfo, UploadRoute, WindowHandle,
+    GraphicsBackend, GraphicsDevice, ImageDesc, ImageHandle, MemoryBudgetSnapshot, MemoryPoolStats,
+    ObserverId, PipelineHandle, PipelineLayoutDesc, PipelineLayoutHandle, PipelineLibraryHandle,
+    PipelineLibraryPart, PipelineLinkMode, PipelineStateDescriptor, PipelineTimestampSample,
+    PixelFormat, PresentModeKind, QueueRole, ReclaimOutcome, RecordedGpuOp, ResourceHeapSetHandle,
+    ResourceHeapUpdate, SamplerHeapSetHandle, SamplerHeapUpdate, StagingUploadResult,
+    SubmissionTicket, SurfaceFormatKind, Swapchain, SwapchainConfig, SwapchainInfo, UploadRoute,
 };
 
 pub use self::actor::MockGpuHandle;
 use self::actor::{MockExecutionMsg, MockGpuMsg, MockResourceMsg};
 pub use self::caps::BdaSupport;
 use self::caps::{mock_caps, mock_caps_with_bda};
-
-#[derive(Default, Clone, Copy, PartialEq, Eq)]
-pub enum TicketWaitMode {
-    #[default]
-    Immediate,
-    Deferred,
-    DeferredHeld,
-}
-
-#[derive(Default, Clone)]
-pub struct MockGpuState {
-    pub next_buf: u64,
-    pub next_img: u64,
-    pub next_sampler_heap: u64,
-    pub next_point: u64,
-    pub created_buffers: usize,
-    pub create_buffers_batch_sizes: Vec<usize>,
-    pub created_buffer_roles: Vec<(BufferHandle, MemoryRole)>,
-    pub created_buffer_usages: Vec<(BufferHandle, BufferUsageFlags)>,
-    pub bda_support: BdaSupport,
-    pub bda_query_handles: Vec<BufferHandle>,
-    pub destroyed_buffers: usize,
-    pub destroyed_buffer_handles: Vec<BufferHandle>,
-    pub created_images: usize,
-    pub destroyed_images: usize,
-    pub created_image_usages: Vec<(ImageHandle, ImageUsageFlags)>,
-    pub created_image_formats: Vec<(ImageHandle, PixelFormat)>,
-    pub created_sampler_heaps: Vec<(SamplerHeapSetHandle, u32)>,
-    pub sampler_heap_updates: Vec<(SamplerHeapSetHandle, Vec<SamplerHeapUpdate>)>,
-    pub destroyed_sampler_heaps: Vec<SamplerHeapSetHandle>,
-    pub fail_next_alloc_oom: u32,
-    pub presented_images: Vec<ImageHandle>,
-    pub open_requests: Vec<bool>,
-    pub fail_presentation_open: bool,
-    pub fail_unorm_swapchain: bool,
-    pub uploads: Vec<(BufferHandle, u64, Vec<u8>)>,
-    pub upload_buffers_batch_sizes: Vec<usize>,
-    pub submitted_ops: Vec<RecordedGpuOp>,
-    pub submitted_waits: Vec<Vec<SubmissionTicket>>,
-    pub fail_next_upload_count: u32,
-    pub fail_next_submit: bool,
-    pub completed_point: u64,
-    pub completed_points_by_role: HashMap<QueueRole, u64>,
-    pub ticket_wait_mode: TicketWaitMode,
-    pub wait_ticket_calls: usize,
-}
-
-impl MockGpuState {
-    #[must_use]
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    pub(super) fn is_ticket_done(&self, ticket: SubmissionTicket) -> bool {
-        let done = self
-            .completed_points_by_role
-            .get(&ticket.role)
-            .copied()
-            .unwrap_or(self.completed_point);
-        done >= ticket.point.get()
-    }
-}
-
-struct MockSurfaceHandleOwner;
-
-impl SurfaceHandleOwner for MockSurfaceHandleOwner {
-    fn display_handle(&self) -> Result<DisplayHandle<'_>, GfxError> {
-        Err(GfxError::PresentationUnavailable {
-            reason: PresentationFailureKind::UnsupportedWindowHandle,
-        })
-    }
-
-    fn window_handle(&self) -> Result<WindowHandle<'_>, GfxError> {
-        Err(GfxError::PresentationUnavailable {
-            reason: PresentationFailureKind::UnsupportedWindowHandle,
-        })
-    }
-}
-
-pub struct MockPresentSurfaceProvider;
-
-impl PresentSurfaceProvider for MockPresentSurfaceProvider {
-    fn create_present_target(&self) -> Result<(PresentTarget, Option<SurfaceExtent>), GfxError> {
-        Ok((
-            PresentTarget::Window(Arc::new(MockSurfaceHandleOwner)),
-            None,
-        ))
-    }
-}
-
-struct MockSwapchain {
-    info: SwapchainInfo,
-    state: MockGpuHandle,
-}
-
-impl Swapchain for MockSwapchain {
-    fn info(&self) -> SwapchainInfo {
-        self.info
-    }
-
-    fn recreate(&mut self, extent: SurfaceExtent) -> Result<SwapchainInfo, GfxError> {
-        self.info.extent = extent;
-        Ok(self.info)
-    }
-
-    fn present_image(
-        &mut self,
-        image: ImageHandle,
-        _wait_tickets: &[SubmissionTicket],
-    ) -> Result<(), GfxError> {
-        self.state
-            .ask(|reply| MockGpuMsg::Resource(MockResourceMsg::PresentImage(image, reply)));
-        Ok(())
-    }
-
-    fn present_clear(&mut self) -> Result<(), GfxError> {
-        Ok(())
-    }
-}
+use self::state::MockSwapchain;
+pub use self::state::{
+    MockGpuState, MockPresentSurfaceProvider, MockResourceLifecycleEvent, TicketWaitMode,
+};
 
 struct MockGraphicsDevice {
     caps: GpuCapabilities,
@@ -258,9 +142,18 @@ impl GraphicsDevice for MockGraphicsDevice {
             .ask(|reply| MockGpuMsg::Resource(MockResourceMsg::CreateImage(*desc, reply)))
     }
 
-    fn destroy_image(&self, _handle: ImageHandle) -> Result<(), GfxError> {
+    fn create_images(
+        &self,
+        descs: &[ImageDesc],
+    ) -> Result<Vec<Result<ImageHandle, GfxError>>, GfxError> {
+        Ok(self.state.ask(|reply| {
+            MockGpuMsg::Resource(MockResourceMsg::CreateImages(descs.to_vec(), reply))
+        }))
+    }
+
+    fn destroy_image(&self, handle: ImageHandle) -> Result<(), GfxError> {
         self.state
-            .ask(|reply| MockGpuMsg::Resource(MockResourceMsg::DestroyImage(reply)));
+            .ask(|reply| MockGpuMsg::Resource(MockResourceMsg::DestroyImage(handle, reply)));
         Ok(())
     }
 
@@ -291,6 +184,39 @@ impl GraphicsDevice for MockGraphicsDevice {
     fn destroy_sampler_heap_set(&self, handle: SamplerHeapSetHandle) -> Result<(), GfxError> {
         self.state.ask(|reply| {
             MockGpuMsg::Execution(MockExecutionMsg::DestroySamplerHeap(handle, reply))
+        });
+        Ok(())
+    }
+
+    fn create_resource_heap_set(
+        &self,
+        descriptor_count: u32,
+    ) -> Result<ResourceHeapSetHandle, GfxError> {
+        self.state.ask(|reply| {
+            MockGpuMsg::Execution(MockExecutionMsg::CreateResourceHeap(
+                descriptor_count,
+                reply,
+            ))
+        })
+    }
+
+    fn update_resource_heap_set(
+        &self,
+        handle: ResourceHeapSetHandle,
+        updates: &[ResourceHeapUpdate],
+    ) -> Result<(), GfxError> {
+        self.state.ask(|reply| {
+            MockGpuMsg::Execution(MockExecutionMsg::UpdateResourceHeap(
+                handle,
+                updates.to_vec(),
+                reply,
+            ))
+        })
+    }
+
+    fn destroy_resource_heap_set(&self, handle: ResourceHeapSetHandle) -> Result<(), GfxError> {
+        self.state.ask(|reply| {
+            MockGpuMsg::Execution(MockExecutionMsg::DestroyResourceHeap(handle, reply))
         });
         Ok(())
     }

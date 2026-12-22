@@ -6,6 +6,7 @@ use uvr_gfx_core::{BufferHandle, GraphicsDevice, ImageHandle, ImageUsageFlags, M
 
 use crate::abi::{D3D12_RESOURCE_DIMENSION_BUFFER, D3D12HeapProperties, D3D12ResourceDesc};
 use crate::error::D3D12XError;
+use crate::resource_heap_sync::mark_resource_heap_slots_dirty;
 use crate::resource_image::{
     BackingCreateOutcome, ImageCommitOutcome, ImageUsageHints, MaterializeStep,
     create_backing_gpu_buffer, create_backing_gpu_image, destroy_backing_gpu,
@@ -79,6 +80,7 @@ fn attach_buffer_to_resource(
         dev.va_map
             .set_buffer(gpu_va, resource_handle, is_placed, buffer);
     }
+    mark_resource_heap_slots_dirty(tables, device_handle, resource_handle);
 }
 
 pub(crate) fn try_attach_aliased_placed_buffer(
@@ -205,6 +207,7 @@ fn prepare_image_materialization(
                 if mark_dirty {
                     mark_cpu_dirty_image(tables, snap.device_handle, retained);
                 }
+                mark_resource_heap_slots_dirty(tables, snap.device_handle, resource_handle);
             }
             return MaterializePlan::AlreadyReady;
         }
@@ -364,6 +367,7 @@ fn commit_created_image(
             if mark_dirty {
                 mark_cpu_dirty_image(tables, target.device_handle, installed);
             }
+            mark_resource_heap_slots_dirty(tables, target.device_handle, target.resource_handle);
             ImageCommitOutcome::Done { discard }
         }
         BackingCreateOutcome::PermanentFailure => {

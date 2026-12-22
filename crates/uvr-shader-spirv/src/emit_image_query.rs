@@ -2,11 +2,13 @@
 
 use spirv::Word;
 use uvr_shader_core::{
-    EmissionErrorKind, ImageDim, IrType, SamplerRef, ScalarType, ShaderError, ShaderStage, ValueId,
+    EmissionErrorKind, ImageDim, IndexUniformity, IrType, RESOURCE_HEAP_BINDING, ResourceRef,
+    SamplerRef, ScalarType, ShaderError, ShaderStage, ValueId,
 };
 
 use crate::emit_image_rw::TextureTarget;
 use crate::emit_ops::Emitter;
+use crate::policy_scan::ResourceHeapSampledKey;
 use crate::resources::{SampledTextureVar, StorageTextureVar};
 use crate::types::EmittedValue;
 
@@ -68,14 +70,121 @@ impl Emitter<'_> {
         }
     }
 
-    pub fn emit_image_query_size(
+    fn emit_resource_heap_image_query_size(
         &mut self,
-        texture_binding: u32,
+        index: ValueId,
+        uniformity: IndexUniformity,
         op_dim: ImageDim,
         lod: ValueId,
         result_type: IrType,
     ) -> Result<EmittedValue, ShaderError> {
         let u32_ty = self.types.scalar_ty(&mut self.builder, ScalarType::U32);
+        let (idx_ty, idx_v) = self.lookup(index)?;
+        if let Some(&storage_key) = self
+            .plan
+            .usage
+            .resource_heap_uav_query_keys
+            .get(&(index, op_dim))
+        {
+            let Some(&StorageTextureVar {
+                var, image_ty, dim, ..
+            }) = self
+                .resources
+                .resource_heap_storage_images
+                .get(&storage_key)
+            else {
+                return Err(self.err(EmissionErrorKind::InvalidBindingIndex {
+                    binding_index: RESOURCE_HEAP_BINDING,
+                }));
+            };
+            let sz_ty = self.query_size_type(dim)?;
+            return self.emit_lane_1(idx_v, |this, idx_w| {
+                let (img, _) =
+                    this.load_resource_heap_image(var, image_ty, idx_ty, idx_w, uniformity)?;
+                let sz = this
+                    .builder
+                    .image_query_size(sz_ty, None, img)
+                    .map_err(|_| this.err(EmissionErrorKind::BuilderFailed))?;
+                let fourth = if dim.is_msaa() {
+                    this.builder
+                        .image_query_samples(u32_ty, None, img)
+                        .map_err(|_| this.err(EmissionErrorKind::BuilderFailed))?
+                } else {
+                    this.types.const_u32(&mut this.builder, 1)
+                };
+                let raw = this.assemble_query_vec4(dim, sz, fourth)?;
+                this.adapt_image_result(ScalarType::U32, result_type, raw)
+            });
+        }
+        let Some(&SampledTextureVar {
+            var, image_ty, dim, ..
+        }) = self
+            .resources
+            .resource_heap_sampled_images
+            .get(&ResourceHeapSampledKey {
+                dim: op_dim,
+                sampled_scalar: ScalarType::F32,
+                uses_dref: false,
+            })
+        else {
+            return Err(self.err(EmissionErrorKind::InvalidBindingIndex {
+                binding_index: RESOURCE_HEAP_BINDING,
+            }));
+        };
+        let sz_ty = self.query_size_type(dim)?;
+        if dim.is_msaa() {
+            return self.emit_lane_1(idx_v, |this, idx_w| {
+                let (img, _) =
+                    this.load_resource_heap_image(var, image_ty, idx_ty, idx_w, uniformity)?;
+                let sz = this
+                    .builder
+                    .image_query_size(sz_ty, None, img)
+                    .map_err(|_| this.err(EmissionErrorKind::BuilderFailed))?;
+                let sample_count = this
+                    .builder
+                    .image_query_samples(u32_ty, None, img)
+                    .map_err(|_| this.err(EmissionErrorKind::BuilderFailed))?;
+                let raw = this.assemble_query_vec4(dim, sz, sample_count)?;
+                this.adapt_image_result(ScalarType::U32, result_type, raw)
+            });
+        }
+        let (_, lod_v) = self.lookup(lod)?;
+        self.emit_lane_2(idx_v, lod_v, |this, idx_w, lod_w| {
+            let (img, _) =
+                this.load_resource_heap_image(var, image_ty, idx_ty, idx_w, uniformity)?;
+            let sz = this
+                .builder
+                .image_query_size_lod(sz_ty, None, img, lod_w)
+                .map_err(|_| this.err(EmissionErrorKind::BuilderFailed))?;
+            let levels = this
+                .builder
+                .image_query_levels(u32_ty, None, img)
+                .map_err(|_| this.err(EmissionErrorKind::BuilderFailed))?;
+            let raw = this.assemble_query_vec4(dim, sz, levels)?;
+            this.adapt_image_result(ScalarType::U32, result_type, raw)
+        })
+    }
+
+    pub fn emit_image_query_size(
+        &mut self,
+        texture: ResourceRef,
+        op_dim: ImageDim,
+        lod: ValueId,
+        result_type: IrType,
+    ) -> Result<EmittedValue, ShaderError> {
+        let u32_ty = self.types.scalar_ty(&mut self.builder, ScalarType::U32);
+        let texture_binding = match texture {
+            ResourceRef::Binding(texture_binding) => texture_binding,
+            ResourceRef::Heap { index, uniformity } => {
+                return self.emit_resource_heap_image_query_size(
+                    index,
+                    uniformity,
+                    op_dim,
+                    lod,
+                    result_type,
+                );
+            }
+        };
         match self.resolve_texture_for_dim(texture_binding, op_dim)? {
             TextureTarget::Sampled(SampledTextureVar {
                 var, image_ty, dim, ..
@@ -144,7 +253,7 @@ impl Emitter<'_> {
 
     pub fn emit_image_query_lod(
         &mut self,
-        texture_binding: u32,
+        texture: ResourceRef,
         sampler: SamplerRef,
         op_dim: ImageDim,
         coords: ValueId,
@@ -153,7 +262,15 @@ impl Emitter<'_> {
         if self.stage != ShaderStage::Fragment || op_dim.is_msaa() {
             return Err(self.err(EmissionErrorKind::UnsupportedOperation));
         }
-        let (sampled_img, tex) = self.load_sampled_image(texture_binding, sampler)?;
+        let (sampled_img, tex) = self.load_sampled_image(
+            texture,
+            ResourceHeapSampledKey {
+                dim: op_dim,
+                sampled_scalar: ScalarType::F32,
+                uses_dref: false,
+            },
+            sampler,
+        )?;
         if tex.dim != op_dim {
             return Err(self.err(EmissionErrorKind::UnsupportedOperation));
         }

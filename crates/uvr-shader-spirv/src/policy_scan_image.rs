@@ -3,15 +3,31 @@
 use std::collections::BTreeMap;
 
 use uvr_shader_core::{
-    BlockId, EmissionErrorKind, ImageDim, IrErrorKind, IrModule, IrOp, IrType,
-    LoweringFeatureFlags, ResourceBinding, ResourceKind, ScalarType, ShaderError, ShaderStage,
-    ValueId,
+    BlockId, EmissionErrorKind, ImageDim, IndexUniformity, IrErrorKind, IrModule, IrOp, IrType,
+    LoweringFeatureFlags, ResourceBinding, ResourceKind, ResourceRef, ScalarType, ShaderError,
+    ShaderStage, ValueId,
 };
 
-use crate::policy_scan::{ModuleUsage, ScanCtx, TextureUsage, require_val_type};
-use crate::policy_scan_image_ops::{
-    scan_image_query_lod, scan_sample_or_gather, scan_storage_image_op,
+use crate::policy_scan::{
+    HeapUsage, ModuleUsage, ScanCtx, TextureUsage, require_int32_heap_index, require_val_type,
 };
+use crate::policy_scan_image_ops::{
+    resolve_heap_image_reads, scan_image_query_lod, scan_sample_or_gather, scan_storage_image_op,
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ResourceHeapSampledKey {
+    pub dim: ImageDim,
+    pub sampled_scalar: ScalarType,
+    pub uses_dref: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ResourceHeapStorageKey {
+    pub dim: ImageDim,
+    pub sampled_scalar: ScalarType,
+    pub is_atomic: bool,
+}
 
 pub(crate) const fn coord_lanes_from_type(ty: IrType) -> Option<u8> {
     match ty {
@@ -186,9 +202,31 @@ fn record_fallback_loaded_texture(
     }
 }
 
+pub(crate) struct HeapStorageWrite {
+    pub(crate) index: ValueId,
+    pub(crate) const_val: Option<u64>,
+    pub(crate) key: ResourceHeapStorageKey,
+}
+
+pub(crate) struct HeapLoadedImage {
+    pub(crate) index: ValueId,
+    pub(crate) uniformity: IndexUniformity,
+    pub(crate) dim: ImageDim,
+    pub(crate) sampled_scalar: ScalarType,
+}
+
+pub(crate) struct HeapQueriedImage {
+    pub(crate) index: ValueId,
+    pub(crate) uniformity: IndexUniformity,
+    pub(crate) dim: ImageDim,
+}
+
 pub(crate) struct ImageScanScratch {
     loaded_textures: BTreeMap<u32, Vec<(TextureUsage, BlockId)>>,
     queried_textures: BTreeMap<u32, Vec<(ImageDim, BlockId)>>,
+    pub(crate) heap_storage_writes: Vec<HeapStorageWrite>,
+    pub(crate) heap_loaded_images: Vec<HeapLoadedImage>,
+    pub(crate) heap_queried_images: Vec<HeapQueriedImage>,
 }
 
 impl ImageScanScratch {
@@ -196,8 +234,25 @@ impl ImageScanScratch {
         Self {
             loaded_textures: BTreeMap::new(),
             queried_textures: BTreeMap::new(),
+            heap_storage_writes: Vec::new(),
+            heap_loaded_images: Vec::new(),
+            heap_queried_images: Vec::new(),
         }
     }
+}
+
+pub(crate) fn record_resource_heap_image<K: Ord>(
+    ctx: &ScanCtx<'_>,
+    feature_needs: &mut LoweringFeatureFlags,
+    map: &mut BTreeMap<K, HeapUsage>,
+    index: ValueId,
+    uniformity: IndexUniformity,
+    key: K,
+) -> Result<(), ShaderError> {
+    require_int32_heap_index(ctx, index)?;
+    feature_needs.insert(LoweringFeatureFlags::RESOURCE_HEAP_INDEXING);
+    map.entry(key).or_default().record(uniformity);
+    Ok(())
 }
 
 pub(crate) fn scan_image_op(
@@ -212,55 +267,83 @@ pub(crate) fn scan_image_op(
     }
     match *op {
         IrOp::ImageLoad {
-            texture_binding,
+            texture,
             dim,
             coords,
             sample,
         } => {
             let sampled_scalar = sampled_scalar_from_type(ctx.stage, result_type)?;
             validate_coord_and_sample(ctx, dim, coords, SampleCheck::MatchDim(sample))?;
-            let entries = scratch.loaded_textures.entry(texture_binding).or_default();
-            if !entries.iter().any(|(tex, _)| tex.dim == dim) {
-                entries.push((
-                    TextureUsage {
+            match texture {
+                ResourceRef::Binding(texture_binding) => {
+                    let entries = scratch.loaded_textures.entry(texture_binding).or_default();
+                    if !entries.iter().any(|(tex, _)| tex.dim == dim) {
+                        entries.push((
+                            TextureUsage {
+                                dim,
+                                sampled_scalar,
+                                uses_dref: false,
+                                is_atomic: false,
+                            },
+                            ctx.block_id,
+                        ));
+                    }
+                }
+                ResourceRef::Heap { index, uniformity } => {
+                    require_int32_heap_index(ctx, index)?;
+                    usage
+                        .feature_needs
+                        .insert(LoweringFeatureFlags::RESOURCE_HEAP_INDEXING);
+                    scratch.heap_loaded_images.push(HeapLoadedImage {
+                        index,
+                        uniformity,
                         dim,
                         sampled_scalar,
-                        uses_dref: false,
-                        is_atomic: false,
-                    },
-                    ctx.block_id,
-                ));
+                    });
+                }
             }
             Ok(true)
         }
-        IrOp::ImageQuerySize {
-            texture_binding,
-            dim,
-            lod,
-        } => {
+        IrOp::ImageQuerySize { texture, dim, lod } => {
             let lod_ty = require_val_type(ctx.val_types, ctx.block_id, lod)?;
             if !is_int32_scalar(lod_ty) {
                 return Err(mismatch(ctx.block_id));
             }
             usage.image_caps.image_query = true;
-            let entries = scratch.queried_textures.entry(texture_binding).or_default();
-            if !entries.iter().any(|&(prev_dim, _)| prev_dim == dim) {
-                entries.push((dim, ctx.block_id));
+            match texture {
+                ResourceRef::Binding(texture_binding) => {
+                    let entries = scratch.queried_textures.entry(texture_binding).or_default();
+                    if !entries.iter().any(|&(prev_dim, _)| prev_dim == dim) {
+                        entries.push((dim, ctx.block_id));
+                    }
+                }
+                ResourceRef::Heap { index, uniformity } => {
+                    require_int32_heap_index(ctx, index)?;
+                    usage
+                        .feature_needs
+                        .insert(LoweringFeatureFlags::RESOURCE_HEAP_INDEXING);
+                    scratch.heap_queried_images.push(HeapQueriedImage {
+                        index,
+                        uniformity,
+                        dim,
+                    });
+                }
             }
             Ok(true)
         }
         IrOp::ImageQueryLod {
-            texture_binding,
+            texture,
             sampler,
             dim,
             coords,
-        } => scan_image_query_lod(ctx, usage, texture_binding, sampler, dim, coords),
-        _ => scan_storage_image_op(ctx, usage, op),
+        } => scan_image_query_lod(ctx, usage, texture, sampler, dim, coords),
+        _ => scan_storage_image_op(ctx, usage, scratch, op),
     }
 }
 
 pub(crate) fn finalize_image_usage(
     module: &IrModule,
+    const_ints: &BTreeMap<ValueId, (ScalarType, u64)>,
     usage: &mut ModuleUsage,
     scratch: ImageScanScratch,
 ) -> Result<(), ShaderError> {
@@ -284,9 +367,24 @@ pub(crate) fn finalize_image_usage(
             )?;
         }
     }
+    resolve_heap_image_reads(
+        const_ints,
+        usage,
+        &scratch.heap_storage_writes,
+        scratch.heap_loaded_images,
+        scratch.heap_queried_images,
+    );
 
-    let mut has_non_atomic_storage = usage.storage_textures.values().any(|tex| !tex.is_atomic);
-    let mut has_storage_msaa = usage.storage_textures.values().any(|tex| tex.dim.is_msaa());
+    let mut has_non_atomic_storage = usage.storage_textures.values().any(|tex| !tex.is_atomic)
+        || usage
+            .resource_heap_storage_images
+            .keys()
+            .any(|key| !key.is_atomic);
+    let mut has_storage_msaa = usage.storage_textures.values().any(|tex| tex.dim.is_msaa())
+        || usage
+            .resource_heap_storage_images
+            .keys()
+            .any(|key| key.dim.is_msaa());
     for (&binding_idx, tex) in &usage.loaded_textures {
         if !usage.sampled_textures.contains_key(&binding_idx)
             && !usage.storage_textures.contains_key(&binding_idx)
@@ -311,6 +409,10 @@ pub(crate) fn finalize_image_usage(
         .storage_textures
         .values()
         .any(|tex| tex.is_atomic && tex.sampled_scalar == ScalarType::U64)
+        || usage
+            .resource_heap_storage_images
+            .keys()
+            .any(|key| key.is_atomic && key.sampled_scalar == ScalarType::U64)
     {
         usage.feature_needs |=
             LoweringFeatureFlags::SHADER_IMAGE_INT64_ATOMICS | LoweringFeatureFlags::INT64;

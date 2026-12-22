@@ -23,6 +23,8 @@ mod emit_mem;
 mod emit_mem_typed;
 mod emit_mesh;
 mod emit_ops;
+mod emit_resource_heap;
+mod emit_resource_heap_image;
 mod emit_select_branch;
 mod emit_subgroup;
 mod emit_subgroup_w64;
@@ -75,6 +77,10 @@ mod tests_profile_control_flow;
 mod tests_profile_precision;
 #[cfg(test)]
 mod tests_profile_subgroup;
+#[cfg(test)]
+mod tests_resource_heap;
+#[cfg(test)]
+mod tests_resource_heap_ops;
 #[cfg(test)]
 mod tests_sampler_heap;
 #[cfg(test)]

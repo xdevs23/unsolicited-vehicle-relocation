@@ -1,261 +1,19 @@
 // SPDX-License-Identifier: MIT
 
-use std::num::NonZeroU64;
+use std::num::{NonZeroU32, NonZeroU64};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::Ordering;
 
 use uvr_actor::{Intake, spawn};
 use uvr_gfx_core::{
-    BufferDesc, BufferHandle, BufferUsageFlags, GfxActorRole, GfxError, ImageDesc, ImageHandle,
-    MemoryPoolStats, MemoryRole, PipelineTimestampSample, PressureCause, QueueRole, ReclaimOutcome,
-    RecordedGpuOp, SamplerHeapSetHandle, SamplerHeapUpdate, StagingUploadResult, SubmissionTicket,
-    TimelinePoint, UploadRoute,
+    BufferDesc, BufferHandle, BufferUsageFlags, GfxActorRole, GfxError, ImageDesc, ImageDimension,
+    ImageHandle, ImageUsageFlags, MemoryRole, PixelFormat,
 };
 
 use super::actor::MemoryActor;
-use super::backend::MemoryBackend;
-use super::{
-    MemoryActorHandle, MemoryOpOutcome, PresentBlitCommand, SubmitStepOutcome, UploadStepOutcome,
-};
-use crate::error::VulkanError;
-use crate::pipeline_table::PipelineTable;
-use crate::pressure::PendingPressureEvent;
+use super::fake_backend::FakeMemoryBackend;
+use super::{MemoryActorHandle, UploadStepOutcome};
 use crate::staging_batch::{OwnedBufferUpload, UploadBatchState, UploadBatchStepOutcome};
-
-struct FakeMemoryBackend {
-    own_allocated: Vec<u64>,
-    pending_pressure_events: Vec<PendingPressureEvent>,
-    destroy_calls: Arc<AtomicUsize>,
-    waited_idle_on_destroy: Arc<AtomicBool>,
-    panic_on_validate: Arc<AtomicBool>,
-    timestamps_enabled: Arc<AtomicBool>,
-    upload_waits_remaining: usize,
-}
-
-impl FakeMemoryBackend {
-    fn new() -> Self {
-        Self {
-            own_allocated: vec![4096, 1024],
-            pending_pressure_events: vec![PendingPressureEvent {
-                cause: PressureCause::AllocationEvent,
-                pending_request: None,
-                allocation_failed: false,
-            }],
-            destroy_calls: Arc::new(AtomicUsize::new(0)),
-            waited_idle_on_destroy: Arc::new(AtomicBool::new(false)),
-            panic_on_validate: Arc::new(AtomicBool::new(false)),
-            timestamps_enabled: Arc::new(AtomicBool::new(false)),
-            upload_waits_remaining: 1,
-        }
-    }
-
-    fn take_outcome<T>(&mut self, result: Result<T, VulkanError>) -> MemoryOpOutcome<T> {
-        MemoryOpOutcome {
-            result,
-            pressure_events: std::mem::take(&mut self.pending_pressure_events),
-            own_allocated: self.own_allocated.clone(),
-        }
-    }
-}
-
-impl MemoryBackend for FakeMemoryBackend {
-    fn own_allocated_by_heap(&mut self) -> Result<Vec<u64>, VulkanError> {
-        Ok(self.own_allocated.clone())
-    }
-
-    fn memory_stats(&mut self) -> MemoryOpOutcome<MemoryPoolStats> {
-        self.take_outcome(Ok(MemoryPoolStats {
-            allocated_bytes: 5120,
-            slab_capacity_bytes: 8192,
-            live_device_allocations: 1,
-            slab_count: 1,
-            dedicated_count: 0,
-            staging_capacity_bytes: 4096,
-            staging_in_flight_bytes: 0,
-        }))
-    }
-
-    fn create_buffer(&mut self, _desc: BufferDesc) -> MemoryOpOutcome<BufferHandle> {
-        self.take_outcome(Ok(BufferHandle::new(NonZeroU64::MIN)))
-    }
-
-    fn create_buffers(
-        &mut self,
-        descs: Box<[BufferDesc]>,
-    ) -> MemoryOpOutcome<Vec<Result<BufferHandle, GfxError>>> {
-        let mut out = Vec::with_capacity(descs.len());
-        for (idx, desc) in descs.iter().enumerate() {
-            if desc.usage.is_empty() {
-                out.push(Err(GfxError::InvalidBufferUsage));
-            } else {
-                let raw = u64::try_from(idx + 1).unwrap_or(1);
-                let handle = BufferHandle::new(NonZeroU64::new(raw).unwrap_or(NonZeroU64::MIN));
-                out.push(Ok(handle));
-            }
-        }
-        self.take_outcome(Ok(out))
-    }
-
-    fn destroy_buffer(&mut self, _handle: BufferHandle) -> MemoryOpOutcome<()> {
-        self.take_outcome(Ok(()))
-    }
-
-    fn buffer_device_address(&mut self, _handle: BufferHandle) -> Result<u64, VulkanError> {
-        Ok(0x1000)
-    }
-
-    fn create_image(&mut self, _desc: ImageDesc) -> MemoryOpOutcome<ImageHandle> {
-        self.take_outcome(Ok(ImageHandle::new(NonZeroU64::MIN)))
-    }
-
-    fn destroy_image(&mut self, _handle: ImageHandle) -> MemoryOpOutcome<()> {
-        self.take_outcome(Ok(()))
-    }
-
-    fn create_sampler_heap_set(
-        &mut self,
-        _descriptor_count: u32,
-    ) -> Result<SamplerHeapSetHandle, VulkanError> {
-        Ok(SamplerHeapSetHandle::new(NonZeroU64::MIN))
-    }
-
-    fn update_sampler_heap_set(
-        &mut self,
-        _handle: SamplerHeapSetHandle,
-        _updates: &[SamplerHeapUpdate],
-    ) -> Result<(), VulkanError> {
-        Ok(())
-    }
-
-    fn destroy_sampler_heap_set(
-        &mut self,
-        _handle: SamplerHeapSetHandle,
-    ) -> Result<(), VulkanError> {
-        Ok(())
-    }
-
-    fn upload_buffer_step(
-        &mut self,
-        _dst: BufferHandle,
-        _dst_offset: u64,
-        data: Box<[u8]>,
-        _len_u64: u64,
-        _atom_size: u64,
-    ) -> MemoryOpOutcome<UploadStepOutcome> {
-        if self.upload_waits_remaining > 0 {
-            self.upload_waits_remaining -= 1;
-            let ticket = SubmissionTicket {
-                role: QueueRole::Transfer,
-                point: TimelinePoint::new(NonZeroU64::MIN),
-            };
-            self.take_outcome(Ok(UploadStepOutcome::Wait { ticket, data }))
-        } else {
-            self.take_outcome(Ok(UploadStepOutcome::Done(StagingUploadResult {
-                route: UploadRoute::StagedCopy,
-                bytes_copied: 4,
-                ticket: Some(SubmissionTicket {
-                    role: QueueRole::Transfer,
-                    point: TimelinePoint::new(NonZeroU64::MIN),
-                }),
-            })))
-        }
-    }
-
-    fn upload_buffers_step(
-        &mut self,
-        mut state: UploadBatchState,
-        _atom_size: u64,
-    ) -> MemoryOpOutcome<UploadBatchStepOutcome> {
-        let ticket = SubmissionTicket {
-            role: QueueRole::Transfer,
-            point: TimelinePoint::new(NonZeroU64::MIN),
-        };
-        if self.upload_waits_remaining > 0
-            && let Some(upload) = state.next_upload()
-        {
-            self.upload_waits_remaining -= 1;
-            let len = upload.len_u64;
-            state.record_next_result(Ok(StagingUploadResult {
-                route: UploadRoute::StagedCopy,
-                bytes_copied: len,
-                ticket: Some(ticket),
-            }));
-            return self.take_outcome(Ok(UploadBatchStepOutcome::Wait { ticket, state }));
-        }
-        while let Some(upload) = state.next_upload() {
-            let len = upload.len_u64;
-            state.record_next_result(Ok(StagingUploadResult {
-                route: UploadRoute::StagedCopy,
-                bytes_copied: len,
-                ticket: Some(ticket),
-            }));
-        }
-        self.take_outcome(Ok(UploadBatchStepOutcome::Done(state.into_results())))
-    }
-
-    fn submit_ops_step(
-        &mut self,
-        role: QueueRole,
-        _ops: Box<[RecordedGpuOp]>,
-        _wait_tickets: Box<[SubmissionTicket]>,
-        _pipelines: &PipelineTable,
-        _mesh_shader: Option<&ash::ext::mesh_shader::Device>,
-    ) -> MemoryOpOutcome<SubmitStepOutcome> {
-        self.take_outcome(Ok(SubmitStepOutcome::Done(SubmissionTicket {
-            role,
-            point: TimelinePoint::new(NonZeroU64::MIN),
-        })))
-    }
-
-    fn reclaim_memory(
-        &mut self,
-        _target_bytes: u64,
-    ) -> MemoryOpOutcome<(ReclaimOutcome, Vec<u64>)> {
-        let alloc = self.own_allocated.clone();
-        self.take_outcome(Ok((
-            ReclaimOutcome {
-                released_bytes: 0,
-                slabs_freed: 0,
-                staging_shrunk_bytes: 0,
-            },
-            alloc,
-        )))
-    }
-
-    fn validate_image(&mut self, _image: ImageHandle) -> Result<(), VulkanError> {
-        assert!(
-            !self.panic_on_validate.load(Ordering::Acquire),
-            "simulated memory actor panic"
-        );
-        Ok(())
-    }
-
-    fn submit_present_blit(
-        &mut self,
-        _command: PresentBlitCommand,
-    ) -> MemoryOpOutcome<SubmissionTicket> {
-        self.take_outcome(Ok(SubmissionTicket {
-            role: QueueRole::Graphics,
-            point: TimelinePoint::new(NonZeroU64::MIN),
-        }))
-    }
-
-    fn set_pipeline_timestamps_enabled(&mut self, enabled: bool) -> Result<(), VulkanError> {
-        self.timestamps_enabled.store(enabled, Ordering::Release);
-        Ok(())
-    }
-
-    fn drain_pipeline_timestamps(&mut self) -> Result<Vec<PipelineTimestampSample>, VulkanError> {
-        Ok(Vec::new())
-    }
-
-    fn destroy_subsystem(&mut self, wait_idle_first: bool) {
-        self.waited_idle_on_destroy
-            .store(wait_idle_first, Ordering::Release);
-        let prev = self.destroy_calls.fetch_add(1, Ordering::AcqRel);
-        assert!(prev < usize::MAX);
-    }
-}
 
 #[test]
 fn own_allocated_query_is_pure_and_typed_commands_handle_wait_retry_and_clean_shutdown() {
@@ -358,7 +116,7 @@ fn memory_actor_panic_waits_device_idle_before_destroying_subsystem() {
 }
 
 #[test]
-fn memory_actor_batches_create_buffers_and_resumes_upload_buffers_step() {
+fn memory_actor_batches_create_buffers_images_and_resumes_upload_buffers_step() {
     let backend = FakeMemoryBackend::new();
     let Ok(raw_handle) = spawn(
         "uvr-test-mem-batch",
@@ -402,13 +160,13 @@ fn memory_actor_batches_create_buffers_and_resumes_upload_buffers_step() {
         OwnedBufferUpload {
             dst: BufferHandle::new(NonZeroU64::MIN),
             dst_offset: 0,
-            data: Box::from([1u8, 2, 3, 4].as_slice()),
+            data: vec![1u8, 2, 3, 4],
             len_u64: 4,
         },
         OwnedBufferUpload {
             dst: BufferHandle::new(NonZeroU64::MIN),
             dst_offset: 4,
-            data: Box::from([5u8, 6, 7, 8, 9, 10].as_slice()),
+            data: vec![5u8, 6, 7, 8, 9, 10],
             len_u64: 6,
         },
     ]);
@@ -436,6 +194,51 @@ fn memory_actor_batches_create_buffers_and_resumes_upload_buffers_step() {
     assert_eq!(done.len(), 2);
     assert_eq!(done[0].as_ref().map(|r| r.bytes_copied), Ok(4));
     assert_eq!(done[1].as_ref().map(|r| r.bytes_copied), Ok(6));
+
+    handle.shutdown();
+}
+
+#[test]
+fn memory_actor_batches_create_images_preserving_partial_failures() {
+    let backend = FakeMemoryBackend::new();
+    let Ok(raw_handle) = spawn(
+        "uvr-test-mem-imgs",
+        Intake::unbounded(),
+        MemoryActor::new(backend),
+    ) else {
+        panic!("memory actor must spawn");
+    };
+    let handle = MemoryActorHandle { handle: raw_handle };
+
+    let img_desc = |format: PixelFormat| ImageDesc {
+        dimension: ImageDimension::Tex2D,
+        width: NonZeroU32::MIN,
+        height: NonZeroU32::MIN,
+        depth_or_layers: NonZeroU32::MIN,
+        mip_levels: NonZeroU32::MIN,
+        format,
+        sample_count: NonZeroU32::MIN,
+        usage: ImageUsageFlags::SAMPLED,
+    };
+    let Ok(created_imgs) = handle.create_images(Box::from([
+        img_desc(PixelFormat::Rgba8Unorm),
+        img_desc(PixelFormat::Unknown),
+        img_desc(PixelFormat::D32Float),
+    ])) else {
+        panic!("create_images ask must succeed");
+    };
+    let Ok(img_items) = created_imgs.result else {
+        panic!("create_images result must be Ok");
+    };
+    assert_eq!(img_items.len(), 3);
+    assert!(img_items[0].is_ok());
+    assert_eq!(
+        img_items[1],
+        Err(GfxError::UnsupportedImageFormat {
+            format: PixelFormat::Unknown,
+        })
+    );
+    assert!(img_items[2].is_ok());
 
     handle.shutdown();
 }

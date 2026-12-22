@@ -1,0 +1,290 @@
+// SPDX-License-Identifier: MIT
+
+use std::collections::HashMap;
+use std::num::NonZeroU64;
+
+use ash::vk::{self, Handle};
+use uvr_gfx_core::{
+    BufferHandle, GfxError, ImageHandle, QueueRole, SubmissionTicket, TimelinePoint,
+};
+
+use super::{
+    ResourceHeapSlotTracker, SlotOccupancyChange, buffer_descriptor_offset_shift,
+    collect_occupied_overwrite_wait_tickets, compute_meta_flush_span, decrement_refcount_pair,
+    image_heap_target_layout, increment_refcount_pair, validate_resource_heap_index,
+};
+use crate::command_descriptor_bind::make_buffer_descriptor_info;
+use crate::command_record::NullDescriptorSupport;
+use crate::image::ImageTable;
+use crate::queue_tickets::QueueTicketSet;
+use crate::resource_heap_update::decrement_image_refs;
+
+fn buf(id: u64) -> BufferHandle {
+    let Some(nz) = NonZeroU64::new(id) else {
+        panic!("test buffer id must be non-zero");
+    };
+    BufferHandle::new(nz)
+}
+
+fn img(id: u64) -> ImageHandle {
+    let Some(nz) = NonZeroU64::new(id) else {
+        panic!("test image id must be non-zero");
+    };
+    ImageHandle::new(nz)
+}
+
+fn ticket(role: QueueRole, raw: u64) -> SubmissionTicket {
+    let Some(nz) = NonZeroU64::new(raw) else {
+        panic!("ticket point must be non-zero");
+    };
+    SubmissionTicket {
+        role,
+        point: TimelinePoint::new(nz),
+    }
+}
+
+#[test]
+fn resource_heap_index_validation_and_layout_target_selection_hold() {
+    assert!(validate_resource_heap_index(0, 4).is_ok());
+    assert!(validate_resource_heap_index(3, 4).is_ok());
+    assert_eq!(
+        validate_resource_heap_index(4, 4).map_err(GfxError::from),
+        Err(GfxError::ResourceHeapIndexOutOfBounds {
+            index: 4,
+            descriptor_count: 4,
+        })
+    );
+
+    assert_eq!(
+        image_heap_target_layout(vk::ImageUsageFlags::SAMPLED, vk::ImageAspectFlags::COLOR),
+        vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
+    );
+    assert_eq!(
+        image_heap_target_layout(vk::ImageUsageFlags::SAMPLED, vk::ImageAspectFlags::DEPTH),
+        vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL
+    );
+    assert_eq!(
+        image_heap_target_layout(
+            vk::ImageUsageFlags::SAMPLED,
+            vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL,
+        ),
+        vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL
+    );
+    assert_eq!(
+        image_heap_target_layout(
+            vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::STORAGE,
+            vk::ImageAspectFlags::COLOR,
+        ),
+        vk::ImageLayout::GENERAL
+    );
+    assert_eq!(
+        image_heap_target_layout(vk::ImageUsageFlags::STORAGE, vk::ImageAspectFlags::DEPTH),
+        vk::ImageLayout::GENERAL
+    );
+}
+
+#[test]
+fn slot_tracker_maintains_refcounts_evictions_meta_writes_and_destroyed_tombstones() {
+    let mut tracker = ResourceHeapSlotTracker::new();
+    let mut refs: HashMap<ImageHandle, (u32, u32)> = HashMap::new();
+    let apply = |tracker: &mut ResourceHeapSlotTracker,
+                 refs: &mut HashMap<ImageHandle, (u32, u32)>,
+                 index: u32,
+                 change: SlotOccupancyChange| {
+        let actions = tracker.apply_slot_change(index, change);
+        if let Some((h, s, u)) = actions.refcount_decrement {
+            let entry = refs.entry(h).or_insert((0, 0));
+            assert!(decrement_refcount_pair(&mut entry.0, &mut entry.1, s, u).is_ok());
+        }
+        if let Some((h, s, u)) = actions.refcount_increment {
+            let entry = refs.entry(h).or_insert((0, 0));
+            assert!(increment_refcount_pair(&mut entry.0, &mut entry.1, s, u).is_ok());
+        }
+        actions
+    };
+
+    let buf_a = buf(10);
+    let buf_b = buf(11);
+    let img_a = img(1);
+    let img_b = img(2);
+
+    assert!(!tracker.is_slot_occupied(0));
+    let a1 = apply(
+        &mut tracker,
+        &mut refs,
+        0,
+        SlotOccupancyChange::Buffer {
+            buffer: buf_a,
+            stride: 32,
+            offset_shift: 12,
+        },
+    );
+    assert_eq!(a1.meta_write, Some([32, 12]));
+    assert!(!a1.clear_buffer);
+    assert_eq!(a1.evicted_buffer, None);
+    assert!(tracker.is_slot_occupied(0));
+    assert!(tracker.contains_buffer(buf_a));
+
+    let a2 = apply(
+        &mut tracker,
+        &mut refs,
+        0,
+        SlotOccupancyChange::Image {
+            image: img_a,
+            sampled: true,
+            storage: true,
+            needs_layout_transition: true,
+        },
+    );
+    assert!(a2.clear_buffer);
+    assert_eq!(a2.evicted_buffer, Some(buf_a));
+    assert_eq!(a2.meta_write, Some([0, 0]));
+    assert!(!tracker.contains_buffer(buf_a));
+    assert!(tracker.contains_image(img_a));
+    assert_eq!(refs.get(&img_a), Some(&(1, 1)));
+    assert!(tracker.pending_layout_images().contains(&img_a));
+
+    let a3 = apply(
+        &mut tracker,
+        &mut refs,
+        0,
+        SlotOccupancyChange::Image {
+            image: img_b,
+            sampled: true,
+            storage: false,
+            needs_layout_transition: false,
+        },
+    );
+    assert!(!a3.clear_sampled_image);
+    assert!(a3.clear_storage_image);
+    assert_eq!(a3.refcount_decrement, Some((img_a, true, true)));
+    assert_eq!(refs.get(&img_a), Some(&(0, 0)));
+    assert_eq!(refs.get(&img_b), Some(&(1, 0)));
+
+    let a4 = apply(
+        &mut tracker,
+        &mut refs,
+        1,
+        SlotOccupancyChange::Buffer {
+            buffer: buf_b,
+            stride: 16,
+            offset_shift: 4,
+        },
+    );
+    assert_eq!(a4.meta_write, Some([16, 4]));
+    tracker.on_buffer_destroyed(buf_b);
+    assert!(!tracker.contains_buffer(buf_b));
+    assert!(tracker.is_slot_occupied(1));
+    let a5 = apply(&mut tracker, &mut refs, 1, SlotOccupancyChange::Empty);
+    assert!(a5.clear_buffer && a5.clear_sampled_image && a5.clear_storage_image);
+    assert_eq!(a5.meta_write, Some([0, 0]));
+    assert_eq!(a5.evicted_buffer, None);
+    assert!(!tracker.is_slot_occupied(1));
+
+    let (drained_bufs, drained_imgs) = tracker.drain_all_resources();
+    assert_eq!(drained_bufs, []);
+    assert_eq!(drained_imgs, vec![(img_b, true, false)]);
+    for (h, s, u) in drained_imgs {
+        let entry = refs.entry(h).or_insert((0, 0));
+        assert!(decrement_refcount_pair(&mut entry.0, &mut entry.1, s, u).is_ok());
+    }
+    assert_eq!(refs.get(&img_b), Some(&(0, 0)));
+    assert!(tracker.pending_layout_images().is_empty());
+}
+
+#[test]
+fn occupied_overwrite_waits_only_on_occupied_slots_with_pending_tickets() {
+    let mut tracker = ResourceHeapSlotTracker::new();
+    let mut tickets = QueueTicketSet::default();
+    let gfx_t = ticket(QueueRole::Graphics, 3);
+    let xfer_t = ticket(QueueRole::Transfer, 5);
+    tickets.record(gfx_t);
+    tickets.record(xfer_t);
+
+    let fresh = collect_occupied_overwrite_wait_tickets(&tracker, tickets, [0, 1], |_| Ok(false));
+    assert_eq!(fresh.ok(), Some(QueueTicketSet::default()));
+
+    let inserted = tracker.apply_slot_change(
+        1,
+        SlotOccupancyChange::Buffer {
+            buffer: buf(1),
+            stride: 16,
+            offset_shift: 0,
+        },
+    );
+    assert_eq!(inserted.meta_write, Some([16, 0]));
+    let fresh_other =
+        collect_occupied_overwrite_wait_tickets(&tracker, tickets, [0, 2], |_| Ok(false));
+    assert_eq!(fresh_other.ok(), Some(QueueTicketSet::default()));
+
+    let overwrite =
+        collect_occupied_overwrite_wait_tickets(&tracker, tickets, [0, 1], |t| Ok(t == gfx_t));
+    assert_eq!(overwrite.ok(), Some(QueueTicketSet::from_slice(&[xfer_t])));
+
+    let completed = collect_occupied_overwrite_wait_tickets(&tracker, tickets, [1], |_| Ok(true));
+    assert_eq!(completed.ok(), Some(QueueTicketSet::default()));
+
+    tracker.on_buffer_destroyed(buf(1));
+    let overwrite_tombstone =
+        collect_occupied_overwrite_wait_tickets(&tracker, tickets, [1], |_| Ok(false));
+    assert_eq!(overwrite_tombstone.ok(), Some(tickets));
+}
+
+#[test]
+fn offset_shift_coalesced_meta_flush_span_and_refcount_errors_are_exact() {
+    let raw_buf = vk::Buffer::from_raw(7);
+    let unaligned = make_buffer_descriptor_info(
+        raw_buf,
+        1024,
+        76,
+        128,
+        64,
+        134_217_728,
+        NullDescriptorSupport::Enabled,
+    );
+    assert_eq!(unaligned.offset, 64);
+    assert_eq!(
+        buffer_descriptor_offset_shift(1024, 76, &unaligned).ok(),
+        Some(12)
+    );
+
+    let oob = make_buffer_descriptor_info(
+        raw_buf,
+        1024,
+        2048,
+        64,
+        64,
+        134_217_728,
+        NullDescriptorSupport::Enabled,
+    );
+    assert_eq!(
+        buffer_descriptor_offset_shift(1024, 2048, &oob).ok(),
+        Some(0)
+    );
+
+    assert_eq!(compute_meta_flush_span(2, 5).ok(), Some((16, 32)));
+    assert_eq!(compute_meta_flush_span(0, 0).ok(), Some((0, 8)));
+
+    let mut sampled = 0u32;
+    let mut storage = 1u32;
+    assert_eq!(
+        decrement_refcount_pair(&mut sampled, &mut storage, true, true).map_err(GfxError::from),
+        Err(GfxError::AllocatorStateCorrupted)
+    );
+    assert_eq!(storage, 1);
+
+    let mut max_s = u32::MAX;
+    let mut max_u = 0u32;
+    assert_eq!(
+        increment_refcount_pair(&mut max_s, &mut max_u, true, true).map_err(GfxError::from),
+        Err(GfxError::AllocatorStateCorrupted)
+    );
+    assert_eq!(max_u, 0);
+
+    let mut empty_images = ImageTable::new();
+    let missing = img(99);
+    assert_eq!(
+        decrement_image_refs(&mut empty_images, missing, true, false).map_err(GfxError::from),
+        Err(GfxError::InvalidImageHandle { handle: missing })
+    );
+}

@@ -12,10 +12,11 @@ pub use uvr_gfx_core::{
     GLOBAL_VA_TABLE_ENTRY_GUEST_START_DWORD, GLOBAL_VA_TABLE_ENTRY_HOST_DELTA_DWORD,
     GLOBAL_VA_TABLE_HEADER_BYTES, GLOBAL_VA_TABLE_HEADER_DWORDS,
     GLOBAL_VA_TABLE_HEADER_ENTRY_COUNT_DWORD, GlobalVaTableEntry, GlobalVaTableHeader,
-    RESOURCE_HEAP_FALLBACK_LANES, RootArgumentKind, RootArgumentLayout, SAMPLER_HEAP_BINDING,
+    RESOURCE_HEAP_BINDING, RESOURCE_HEAP_META_STRIDE_BYTES, RESOURCE_HEAP_SAMPLED_IMAGE_SET,
+    RESOURCE_HEAP_STORAGE_BUFFER_SET, RESOURCE_HEAP_STORAGE_IMAGE_SET,
+    RESOURCE_HEAP_STRIDE_BINDING, RootArgumentKind, RootArgumentLayout, SAMPLER_HEAP_BINDING,
     SAMPLER_HEAP_DESCRIPTOR_SET, decode_resource_binding, lookup_packed_buffer_stride,
-    pack_buffer_stride_table, resource_heap_fallback_binding,
-    resource_heap_fallback_binding_in_group,
+    pack_buffer_stride_table,
 };
 
 pub const COMPUTE_SPILL_TABLE_FIRST_SGPR: u8 = 16;

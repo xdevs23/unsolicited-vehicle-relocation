@@ -4,7 +4,8 @@ use std::sync::Arc;
 
 use uvr_bridge_abi::clear_com_vtables;
 use uvr_gfx_core::{
-    ComponentSwizzle, GraphicsBackendConsumer, ImageUsageFlags, ImageViewSpec, PixelFormat,
+    ComponentSwizzle, GraphicsBackendConsumer, ImageUsageFlags, ImageViewKind, ImageViewSpec,
+    PixelFormat,
 };
 use uvr_guest_mem::GuestBuffer;
 use uvr_runtime_core::{ComDispatcher, ComInvokeContext, ComInvokeOutcome, CreatedComObject};
@@ -350,6 +351,7 @@ fn placed_uav_image_reuses_and_upgrades_srv_cached_image_to_storage() {
         mip_count: 1,
         base_layer: 0,
         layer_count: 0,
+        view_kind: Some(ImageViewKind::Dim2D),
     };
     let expected_uav = CbvSrvUavDescriptor::Image {
         resource_handle: srv_handle,

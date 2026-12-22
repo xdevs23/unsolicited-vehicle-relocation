@@ -10,7 +10,7 @@ use uvr_guest_mem::read_com_proxy_handle;
 use uvr_runtime_core::ComCallOutcome;
 
 use crate::cmdlist_com::require_open_cmd;
-use crate::cmdlist_draw::{find_bound_sampler_heap, trim_trailing_zeros};
+use crate::cmdlist_draw::{BoundDescriptorHeaps, find_bound_descriptor_heaps, trim_trailing_zeros};
 use crate::error::{D3D12XError, HRESULT_E_INVALIDARG, HRESULT_S_OK};
 use crate::object_com::{com_err, com_ok};
 use crate::state::{
@@ -195,7 +195,7 @@ fn inherit_caller_state_into_touch(touch: &mut RecordedTouch, cmd: &CommandListS
 fn inherit_caller_state_into_draw(
     state: &mut RecordedDrawState,
     cmd: &CommandListState,
-    caller_sampler_heap: Option<u64>,
+    caller_heaps: BoundDescriptorHeaps,
     caller_gfx_layout: Option<&RootArgumentLayout>,
 ) -> Result<(), D3D12XError> {
     if state.rtv_resources.is_empty() && !cmd.bound_rtv_resources.is_empty() {
@@ -236,7 +236,10 @@ fn inherit_caller_state_into_draw(
         state.depth_bounds = cmd.last_depth_bounds;
     }
     if state.bound_sampler_heap.is_none() {
-        state.bound_sampler_heap = caller_sampler_heap;
+        state.bound_sampler_heap = caller_heaps.sampler;
+    }
+    if state.bound_resource_heap.is_none() {
+        state.bound_resource_heap = caller_heaps.resource;
     }
     let mut target = RootBindPointRefs {
         signature: &mut state.root_signature,
@@ -260,11 +263,14 @@ fn inherit_caller_state_into_draw(
 fn inherit_caller_state_into_dispatch(
     state: &mut RecordedDispatchState,
     cmd: &CommandListState,
-    caller_sampler_heap: Option<u64>,
+    caller_heaps: BoundDescriptorHeaps,
     caller_comp_layout: Option<&RootArgumentLayout>,
 ) -> Result<(), D3D12XError> {
     if state.bound_sampler_heap.is_none() {
-        state.bound_sampler_heap = caller_sampler_heap;
+        state.bound_sampler_heap = caller_heaps.sampler;
+    }
+    if state.bound_resource_heap.is_none() {
+        state.bound_resource_heap = caller_heaps.resource;
     }
     let mut target = RootBindPointRefs {
         signature: &mut state.root_signature,
@@ -288,7 +294,7 @@ fn inherit_caller_state_into_dispatch(
 fn inherit_bundle_op_state(
     op: &mut RecordedCmdOp,
     cmd: &CommandListState,
-    caller_sampler_heap: Option<u64>,
+    caller_heaps: BoundDescriptorHeaps,
     caller_gfx_layout: Option<&RootArgumentLayout>,
     caller_comp_layout: Option<&RootArgumentLayout>,
 ) -> Result<(), D3D12XError> {
@@ -296,27 +302,17 @@ fn inherit_bundle_op_state(
         RecordedCmdOp::Draw { state, .. }
         | RecordedCmdOp::DrawIndexed { state, .. }
         | RecordedCmdOp::DispatchMesh { state, .. } => {
-            inherit_caller_state_into_draw(state, cmd, caller_sampler_heap, caller_gfx_layout)?;
+            inherit_caller_state_into_draw(state, cmd, caller_heaps, caller_gfx_layout)?;
         }
         RecordedCmdOp::Dispatch(state) => {
-            inherit_caller_state_into_dispatch(
-                state,
-                cmd,
-                caller_sampler_heap,
-                caller_comp_layout,
-            )?;
+            inherit_caller_state_into_dispatch(state, cmd, caller_heaps, caller_comp_layout)?;
         }
         RecordedCmdOp::ExecuteIndirect(indirect) => match &mut indirect.target {
             RecordedIndirectTarget::Graphics(state) => {
-                inherit_caller_state_into_draw(state, cmd, caller_sampler_heap, caller_gfx_layout)?;
+                inherit_caller_state_into_draw(state, cmd, caller_heaps, caller_gfx_layout)?;
             }
             RecordedIndirectTarget::Compute(state) => {
-                inherit_caller_state_into_dispatch(
-                    state,
-                    cmd,
-                    caller_sampler_heap,
-                    caller_comp_layout,
-                )?;
+                inherit_caller_state_into_dispatch(state, cmd, caller_heaps, caller_comp_layout)?;
             }
         },
         _ => {}
@@ -326,7 +322,7 @@ fn inherit_bundle_op_state(
 
 fn apply_bundle_final_state(
     cmd: &mut CommandListState,
-    caller_sampler_heap: Option<u64>,
+    caller_heaps: BoundDescriptorHeaps,
     caller_gfx_layout: Option<&RootArgumentLayout>,
     caller_comp_layout: Option<&RootArgumentLayout>,
     snap: BundleSnapshot,
@@ -335,7 +331,7 @@ fn apply_bundle_final_state(
         inherit_bundle_op_state(
             &mut op,
             cmd,
-            caller_sampler_heap,
+            caller_heaps,
             caller_gfx_layout,
             caller_comp_layout,
         )?;
@@ -471,8 +467,7 @@ pub(crate) fn cmd_execute_bundle(
         Ok(c) => c,
         Err(outcome) => return outcome,
     };
-    let caller_sampler_heap =
-        find_bound_sampler_heap(descriptor_heaps, &cmd.bound_descriptor_heaps);
+    let caller_heaps = find_bound_descriptor_heaps(descriptor_heaps, &cmd.bound_descriptor_heaps);
     let layout_for = |rs: Option<u64>| {
         rs.and_then(|h| root_signatures.get(&h))
             .map(|r| &r.root_argument_layout)
@@ -481,7 +476,7 @@ pub(crate) fn cmd_execute_bundle(
     let caller_comp_layout = layout_for(cmd.bound_compute_root_sig);
     match apply_bundle_final_state(
         cmd,
-        caller_sampler_heap,
+        caller_heaps,
         caller_gfx_layout,
         caller_comp_layout,
         snap,

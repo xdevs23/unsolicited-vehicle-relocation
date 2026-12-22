@@ -12,6 +12,9 @@ use crate::abi::{
     effective_mip_levels,
 };
 use crate::error::D3D12XError;
+use crate::resource_heap_sync::{
+    mark_resource_heap_slots_dirty, retire_gpu_handle_from_resource_heaps,
+};
 use crate::resource_image::{
     BackingCreateOutcome, ImageCommitOutcome, ImageUsageHints, MaterializeStep,
     create_backing_gpu_image, destroy_backing_gpu, find_compatible_materialized_image,
@@ -131,6 +134,7 @@ fn attach_resource_to_image(
     if mark_dirty {
         mark_cpu_dirty_image(tables, device_handle, img);
     }
+    mark_resource_heap_slots_dirty(tables, device_handle, resource_handle);
 }
 
 fn handle_missing_old_holders(
@@ -235,6 +239,12 @@ fn apply_image_upgrade(
     if attach_self {
         update_res(commit.resource_handle);
     }
+    for &res_h in old_holders {
+        mark_resource_heap_slots_dirty(tables, commit.device_handle, res_h);
+    }
+    if attach_self {
+        mark_resource_heap_slots_dirty(tables, commit.device_handle, commit.resource_handle);
+    }
 
     let old_holder_count = old_holders.len();
     let new_refcount = old_holder_count + usize::from(attach_self);
@@ -250,6 +260,17 @@ fn apply_image_upgrade(
         if preserved_gpu_contents {
             dev.image_sync.entry(new_img).or_default().gpu_written = true;
         }
+    }
+    if let Some(old_img) = destroy_old
+        && let Some(gpu_dev) = tables.gpu_device_for(commit.device_handle)
+    {
+        retire_gpu_handle_from_resource_heaps(
+            tables,
+            commit.device_handle,
+            gpu_dev.as_ref(),
+            None,
+            Some(old_img),
+        );
     }
     let implicit_uma_upload = !preserved_gpu_contents && (old_had_uma_digest || any_uma_backed);
     if explicit_cpu_dirty || implicit_uma_upload {

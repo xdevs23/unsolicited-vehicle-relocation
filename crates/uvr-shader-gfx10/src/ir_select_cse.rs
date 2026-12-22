@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 
 use uvr_shader_core::{
-    BinaryOp, ComparePredicate, IrInst, IrOp, IrType, ScalarType, UnaryOp, ValueId,
+    BinaryOp, ComparePredicate, IrInst, IrOp, IrType, ResourceRef, ScalarType, UnaryOp, ValueId,
 };
 
 use crate::ir_select_fold::ValueGraph;
@@ -10,7 +10,7 @@ use crate::ir_select_fold::ValueGraph;
 pub(crate) enum CseOp {
     Const(u64),
     BufferStride {
-        binding_index: u32,
+        buffer: ResourceRef,
         fallback_stride: u32,
     },
     Unary {
@@ -120,10 +120,10 @@ pub(crate) fn cse_key(ty: IrType, op: &IrOp) -> Option<(IrType, CseOp)> {
     let key = match op {
         IrOp::Const { bits } => CseOp::Const(*bits),
         IrOp::BufferStride {
-            binding_index,
+            buffer,
             fallback_stride,
         } => CseOp::BufferStride {
-            binding_index: *binding_index,
+            buffer: *buffer,
             fallback_stride: *fallback_stride,
         },
         IrOp::Unary { op, value } => CseOp::Unary {

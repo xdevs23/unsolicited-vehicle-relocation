@@ -180,6 +180,7 @@ fn emit_indirect_compute(
     }
     collect_uav_image_writes(
         tables,
+        target.dev_handle,
         out.desc_cache,
         state.root_bindings(),
         target.live_guest_mem,
@@ -277,6 +278,7 @@ fn emit_indirect_graphics(
     if emit_draw_ops(ctx, target.op_index, state, draw_cmd, &mut draw_out) {
         collect_draw_written_resources(
             tables,
+            target.dev_handle,
             out.desc_cache,
             state,
             target.live_guest_mem,

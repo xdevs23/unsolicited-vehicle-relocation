@@ -271,7 +271,30 @@ fn resolve_sgpr_descriptor_origin(
         SgprOrigin::Conflict(sources) => sources.contains(ConflictSources::RESOURCE_HEAP_FETCH),
         _ => false,
     });
-    touches_res_heap.then_some(DescriptorOriginResolution::ResourceHeap)
+    if touches_res_heap {
+        let lane0_exact = matches!(
+            slice.first(),
+            Some(SgprOrigin::HeapFetch {
+                heap: DescriptorHeapKind::Resource,
+                lane: 0,
+            })
+        );
+        let upper_has_sampler = slice[1..].iter().any(|o| match o {
+            SgprOrigin::HeapFetch {
+                heap: DescriptorHeapKind::Sampler,
+                ..
+            } => true,
+            SgprOrigin::Conflict(sources) => sources.contains(ConflictSources::SAMPLER_HEAP_FETCH),
+            _ => false,
+        });
+        if lane0_exact && !upper_has_sampler {
+            return Some(DescriptorOriginResolution::ResourceHeap);
+        }
+        return Some(DescriptorOriginResolution::Error(
+            IrErrorKind::ConflictingDescriptorSource { pc, base_sgpr },
+        ));
+    }
+    None
 }
 
 pub(crate) fn record_inst_descriptor_resolutions(

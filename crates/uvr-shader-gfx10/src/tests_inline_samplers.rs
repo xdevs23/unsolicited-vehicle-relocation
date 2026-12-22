@@ -7,8 +7,8 @@ use uvr_registry_core::LayerStore;
 use uvr_shader_core::{
     BindingCount, BlockId, CompareOp, DecodedContainer, ImageDim, ImageSampleLod, IrBlock, IrInst,
     IrModule, IrOp, IrType, IsaLifterSlot, RegisterContract, ResourceBinding, ResourceKind,
-    SamplerAddressMode, SamplerBorderColor, SamplerDesc, SamplerFilter, SamplerRef, ScalarType,
-    ShaderStage, ValueId, WaveSize,
+    ResourceRef, SamplerAddressMode, SamplerBorderColor, SamplerDesc, SamplerFilter, SamplerRef,
+    ScalarType, ShaderStage, ValueId, WaveSize,
 };
 
 use crate::lift_bindings::reconcile_bindings;
@@ -378,7 +378,7 @@ fn reconcile_bindings_keeps_inline_samplers_on_set2_and_never_attaches_to_other_
                     scalar: ScalarType::F32,
                 },
                 op: IrOp::ImageSample {
-                    texture_binding: 0,
+                    texture: ResourceRef::Binding(0),
                     sampler: SamplerRef::Binding(0),
                     dim: ImageDim::D2,
                     coords: ValueId(0),

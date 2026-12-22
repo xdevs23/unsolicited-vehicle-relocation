@@ -20,23 +20,16 @@ use crate::resource_alloc::{is_linear_texture_layout, resolve_surface_desc_for_r
 use crate::resource_subresource::{
     append_tight_linear_rows, compute_linear_subresource_layout, mip_dimensions,
 };
-use crate::uma_image_sync::{ImageDigestCommit, PackedUmaImages, PendingImageUpload};
+use crate::uma_image_sync::{
+    ImageDigestCommit, ImageSourceInput, ImageUnreadableCommit, PackedUmaImages,
+    PendingImageUpload, UmaImageCandidate,
+};
 use crate::uma_read::read_live_uma_bytes;
 
-pub(crate) enum ImageSourceInput {
-    PreRead(Vec<u8>),
-    LiveUma,
-}
-
-pub(crate) struct UmaImageCandidate {
-    pub gpu_image: ImageHandle,
-    pub desc: D3D12ResourceDesc,
-    pub gpu_va: u64,
-    pub byte_size: u64,
-    pub cpu_image_dirty: bool,
-    pub dirty_generation: u64,
-    pub last_digest: Option<[u8; 32]>,
-    pub source: ImageSourceInput,
+enum SingleImagePackOutcome {
+    Packed(PackedSingleImage),
+    Unreadable(ImageUnreadableCommit),
+    Skip,
 }
 
 struct PackedSingleImage {
@@ -343,42 +336,54 @@ fn pack_tiled_image(
     Ok(Some(()))
 }
 
+const fn skip_or_unreadable(cand: &UmaImageCandidate) -> SingleImagePackOutcome {
+    if cand.from_resource_heap_only {
+        SingleImagePackOutcome::Unreadable(ImageUnreadableCommit {
+            resource_handle: cand.resource_handle,
+            image: cand.gpu_image,
+            dirty_generation: cand.dirty_generation,
+        })
+    } else {
+        SingleImagePackOutcome::Skip
+    }
+}
+
 fn pack_single_image_candidate(
     cand: &UmaImageCandidate,
     layout_calc: Option<&dyn SurfaceLayoutCalculator>,
     page_store: Option<&dyn PhysicalPageStore>,
     inner_workers: NonZeroUsize,
-) -> Result<Option<PackedSingleImage>, D3D12XError> {
+) -> Result<SingleImagePackOutcome, D3D12XError> {
     let src_bytes: Cow<'_, [u8]> = match &cand.source {
         ImageSourceInput::PreRead(pre) => Cow::Borrowed(pre.as_slice()),
         ImageSourceInput::LiveUma => {
             let Some((required, read_va)) =
                 required_image_source_bytes(&cand.desc, cand.gpu_va, cand.byte_size, layout_calc)
             else {
-                return Ok(None);
+                return Ok(skip_or_unreadable(cand));
             };
             let len = usize::try_from(required).map_err(|_| D3D12XError::OutOfMemory)?;
             if len == 0 || read_va == 0 {
-                return Ok(None);
+                return Ok(skip_or_unreadable(cand));
             }
             let Some(live) = read_live_uma_bytes(read_va, len, page_store)? else {
-                return Ok(None);
+                return Ok(skip_or_unreadable(cand));
             };
             Cow::Owned(live)
         }
     };
     let digest = *blake3::hash(src_bytes.as_ref()).as_bytes();
     if !cand.cpu_image_dirty && cand.last_digest == Some(digest) {
-        return Ok(None);
+        return Ok(SingleImagePackOutcome::Skip);
     }
     let Some(bpe) = usize::try_from(format_bytes_per_element(cand.desc.format))
         .ok()
         .filter(|&v| v > 0)
     else {
-        return Ok(None);
+        return Ok(skip_or_unreadable(cand));
     };
     let Some(align) = image_staging_align(bpe) else {
-        return Ok(None);
+        return Ok(skip_or_unreadable(cand));
     };
     let mut local_bytes = Vec::new();
     let mut local_uploads = Vec::new();
@@ -414,13 +419,14 @@ fn pack_single_image_candidate(
         None
     };
     if packed.is_none() {
-        return Ok(None);
+        return Ok(skip_or_unreadable(cand));
     }
-    Ok(Some(PackedSingleImage {
+    Ok(SingleImagePackOutcome::Packed(PackedSingleImage {
         align,
         bytes: local_bytes,
         uploads: local_uploads,
         digest_commit: ImageDigestCommit {
+            resource_handle: cand.resource_handle,
             image: cand.gpu_image,
             dirty_generation: cand.dirty_generation,
             digest,
@@ -438,43 +444,53 @@ pub(crate) fn pack_uma_image_candidates(
         return Ok(PackedUmaImages {
             uploads: Vec::new(),
             digest_commits: Vec::new(),
+            unreadable_commits: Vec::new(),
         });
     };
     let total_workers = worker_count();
     let outer_workers = total_workers.min(candidate_count);
     let inner_workers = NonZeroUsize::new((total_workers.get() / outer_workers.get()).max(1))
         .ok_or(D3D12XError::RuntimeFault)?;
-    let packed_list = run_indexed_parallel_with_workers(candidates, outer_workers, |cand| {
+    let outcomes = run_indexed_parallel_with_workers(candidates, outer_workers, |cand| {
         pack_single_image_candidate(cand, layout_calc, page_store, inner_workers)
     })?;
     let mut final_len = bytes.len();
-    for packed in packed_list.iter().flatten() {
-        final_len = final_len
-            .checked_next_multiple_of(packed.align)
-            .and_then(|aligned| aligned.checked_add(packed.bytes.len()))
-            .ok_or(D3D12XError::OutOfMemory)?;
+    for outcome in &outcomes {
+        if let SingleImagePackOutcome::Packed(packed) = outcome {
+            final_len = final_len
+                .checked_next_multiple_of(packed.align)
+                .and_then(|aligned| aligned.checked_add(packed.bytes.len()))
+                .ok_or(D3D12XError::OutOfMemory)?;
+        }
     }
     bytes
         .try_reserve(final_len - bytes.len())
         .map_err(|_| D3D12XError::OutOfMemory)?;
-    let mut uploads = Vec::new();
-    let mut digest_commits = Vec::new();
-    for packed in packed_list.into_iter().flatten() {
-        let (aligned, base_offset) =
-            align_staging_offset(bytes, packed.align).ok_or(D3D12XError::OutOfMemory)?;
-        bytes.resize(aligned, 0);
-        bytes.extend_from_slice(&packed.bytes);
-        for mut upload in packed.uploads {
-            upload.buffer_offset = base_offset
-                .checked_add(upload.buffer_offset)
-                .ok_or(D3D12XError::OutOfMemory)?;
-            uploads.push(upload);
+    let (mut uploads, mut digest_commits, mut unreadable_commits) =
+        (Vec::new(), Vec::new(), Vec::new());
+    for outcome in outcomes {
+        match outcome {
+            SingleImagePackOutcome::Packed(packed) => {
+                let (aligned, base_offset) =
+                    align_staging_offset(bytes, packed.align).ok_or(D3D12XError::OutOfMemory)?;
+                bytes.resize(aligned, 0);
+                bytes.extend_from_slice(&packed.bytes);
+                for mut upload in packed.uploads {
+                    upload.buffer_offset = base_offset
+                        .checked_add(upload.buffer_offset)
+                        .ok_or(D3D12XError::OutOfMemory)?;
+                    uploads.push(upload);
+                }
+                digest_commits.push(packed.digest_commit);
+            }
+            SingleImagePackOutcome::Unreadable(commit) => unreadable_commits.push(commit),
+            SingleImagePackOutcome::Skip => {}
         }
-        digest_commits.push(packed.digest_commit);
     }
     Ok(PackedUmaImages {
         uploads,
         digest_commits,
+        unreadable_commits,
     })
 }
 

@@ -5,8 +5,8 @@ use std::sync::Arc;
 use uvr_actor::{Actor, Flow, ReplySender};
 use uvr_gfx_core::{
     BufferDesc, BufferHandle, GfxError, ImageDesc, ImageHandle, MemoryPoolStats,
-    PipelineTimestampSample, QueueRole, ReclaimOutcome, RecordedGpuOp, SamplerHeapSetHandle,
-    SamplerHeapUpdate, SubmissionTicket,
+    PipelineTimestampSample, QueueRole, ReclaimOutcome, RecordedGpuOp, ResourceHeapSetHandle,
+    ResourceHeapUpdate, SamplerHeapSetHandle, SamplerHeapUpdate, SubmissionTicket,
 };
 
 use super::backend::MemoryBackend;
@@ -42,6 +42,10 @@ pub(super) enum MemoryCommand {
         desc: ImageDesc,
         reply: ReplySender<MemoryOpOutcome<ImageHandle>>,
     },
+    CreateImages {
+        descs: Box<[ImageDesc]>,
+        reply: ReplySender<MemoryOpOutcome<Vec<Result<ImageHandle, GfxError>>>>,
+    },
     DestroyImage {
         handle: ImageHandle,
         reply: ReplySender<MemoryOpOutcome<()>>,
@@ -58,6 +62,19 @@ pub(super) enum MemoryCommand {
     DestroySamplerHeapSet {
         handle: SamplerHeapSetHandle,
         reply: ReplySender<Result<(), VulkanError>>,
+    },
+    CreateResourceHeapSet {
+        descriptor_count: u32,
+        reply: ReplySender<MemoryOpOutcome<ResourceHeapSetHandle>>,
+    },
+    UpdateResourceHeapSet {
+        handle: ResourceHeapSetHandle,
+        updates: Box<[ResourceHeapUpdate]>,
+        reply: ReplySender<Result<(), VulkanError>>,
+    },
+    DestroyResourceHeapSet {
+        handle: ResourceHeapSetHandle,
+        reply: ReplySender<MemoryOpOutcome<()>>,
     },
     UploadBufferStep {
         dst: BufferHandle,
@@ -116,28 +133,9 @@ impl<B: MemoryBackend> MemoryActor<B> {
             cleanly_shut_down: false,
         }
     }
-}
 
-impl<B: MemoryBackend> Drop for MemoryActor<B> {
-    fn drop(&mut self) {
-        if !self.cleanly_shut_down {
-            self.backend.destroy_subsystem(true);
-            self.cleanly_shut_down = true;
-        }
-    }
-}
-
-impl<B: MemoryBackend> Actor for MemoryActor<B> {
-    type Message = MemoryCommand;
-
-    fn handle(&mut self, message: Self::Message) -> Flow {
+    fn handle_resource_op(&mut self, message: MemoryCommand) -> Option<MemoryCommand> {
         match message {
-            MemoryCommand::OwnAllocatedByHeap { reply } => {
-                reply.send(self.backend.own_allocated_by_heap());
-            }
-            MemoryCommand::MemoryStats { reply } => {
-                reply.send(self.backend.memory_stats());
-            }
             MemoryCommand::CreateBuffer { desc, reply } => {
                 reply.send(self.backend.create_buffer(desc));
             }
@@ -152,6 +150,9 @@ impl<B: MemoryBackend> Actor for MemoryActor<B> {
             }
             MemoryCommand::CreateImage { desc, reply } => {
                 reply.send(self.backend.create_image(desc));
+            }
+            MemoryCommand::CreateImages { descs, reply } => {
+                reply.send(self.backend.create_images(descs));
             }
             MemoryCommand::DestroyImage { handle, reply } => {
                 reply.send(self.backend.destroy_image(handle));
@@ -168,6 +169,45 @@ impl<B: MemoryBackend> Actor for MemoryActor<B> {
             MemoryCommand::DestroySamplerHeapSet { handle, reply } => {
                 reply.send(self.backend.destroy_sampler_heap_set(handle));
             }
+            MemoryCommand::CreateResourceHeapSet {
+                descriptor_count,
+                reply,
+            } => reply.send(self.backend.create_resource_heap_set(descriptor_count)),
+            MemoryCommand::UpdateResourceHeapSet {
+                handle,
+                updates,
+                reply,
+            } => reply.send(self.backend.update_resource_heap_set(handle, &updates)),
+            MemoryCommand::DestroyResourceHeapSet { handle, reply } => {
+                reply.send(self.backend.destroy_resource_heap_set(handle));
+            }
+            other => return Some(other),
+        }
+        None
+    }
+}
+
+impl<B: MemoryBackend> Drop for MemoryActor<B> {
+    fn drop(&mut self) {
+        if !self.cleanly_shut_down {
+            self.backend.destroy_subsystem(true);
+            self.cleanly_shut_down = true;
+        }
+    }
+}
+
+impl<B: MemoryBackend> Actor for MemoryActor<B> {
+    type Message = MemoryCommand;
+
+    fn handle(&mut self, message: Self::Message) -> Flow {
+        let Some(message) = self.handle_resource_op(message) else {
+            return Flow::Continue;
+        };
+        match message {
+            MemoryCommand::OwnAllocatedByHeap { reply } => {
+                reply.send(self.backend.own_allocated_by_heap());
+            }
+            MemoryCommand::MemoryStats { reply } => reply.send(self.backend.memory_stats()),
             MemoryCommand::UploadBufferStep {
                 dst,
                 dst_offset,
@@ -220,6 +260,19 @@ impl<B: MemoryBackend> Actor for MemoryActor<B> {
                 reply.send(());
                 return Flow::Stop;
             }
+            MemoryCommand::CreateBuffer { .. }
+            | MemoryCommand::CreateBuffers { .. }
+            | MemoryCommand::DestroyBuffer { .. }
+            | MemoryCommand::BufferDeviceAddress { .. }
+            | MemoryCommand::CreateImage { .. }
+            | MemoryCommand::CreateImages { .. }
+            | MemoryCommand::DestroyImage { .. }
+            | MemoryCommand::CreateSamplerHeapSet { .. }
+            | MemoryCommand::UpdateSamplerHeapSet { .. }
+            | MemoryCommand::DestroySamplerHeapSet { .. }
+            | MemoryCommand::CreateResourceHeapSet { .. }
+            | MemoryCommand::UpdateResourceHeapSet { .. }
+            | MemoryCommand::DestroyResourceHeapSet { .. } => unreachable!(),
         }
         Flow::Continue
     }

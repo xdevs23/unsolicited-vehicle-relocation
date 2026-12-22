@@ -290,7 +290,7 @@ pub(super) fn owned_upload(dst: BufferHandle, dst_offset: u64, data: &[u8]) -> O
     OwnedBufferUpload {
         dst,
         dst_offset,
-        data: Box::from(data),
+        data: data.to_vec(),
         len_u64: u64::try_from(data.len()).unwrap_or(0),
     }
 }

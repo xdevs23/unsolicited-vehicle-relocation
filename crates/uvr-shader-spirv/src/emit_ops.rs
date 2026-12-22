@@ -287,13 +287,13 @@ impl Emitter<'_> {
     ) -> Result<EmittedValue, ShaderError> {
         match op {
             IrOp::BufferLoad {
-                binding_index,
+                buffer,
                 byte_offset,
-            } => self.emit_buffer_load(*binding_index, *byte_offset, result_type),
+            } => self.emit_buffer_load(*buffer, *byte_offset, result_type),
             IrOp::BufferStride {
-                binding_index,
+                buffer,
                 fallback_stride,
-            } => self.emit_buffer_stride(*binding_index, *fallback_stride, result_type),
+            } => self.emit_buffer_stride(*buffer, *fallback_stride, result_type),
             IrOp::GlobalLoad { addr } => self.emit_global_load(*addr, result_type),
             IrOp::GlobalAtomic {
                 op: atomic_op,
@@ -314,17 +314,18 @@ impl Emitter<'_> {
             | IrOp::ImageAtomic { .. }
             | IrOp::ImageAtomicCompareExchange { .. } => self.emit_atomic_value_op(op),
             IrOp::ImageSample {
-                texture_binding,
+                texture,
                 sampler,
+                dim,
                 coords,
                 lod,
                 dref,
                 const_offset,
                 min_lod,
-                ..
             } => self.emit_image_sample(&ImageSampleArgs {
-                texture_binding: *texture_binding,
+                texture: *texture,
                 sampler: *sampler,
+                dim: *dim,
                 coords: *coords,
                 lod: *lod,
                 dref: *dref,
@@ -333,39 +334,38 @@ impl Emitter<'_> {
                 result_type,
             }),
             IrOp::ImageGather {
-                texture_binding,
+                texture,
                 sampler,
+                dim,
                 coords,
                 component,
                 dref,
                 offset,
-                ..
             } => self.emit_image_gather(&ImageGatherArgs {
-                texture_binding: *texture_binding,
+                texture: *texture,
                 sampler: *sampler,
+                dim: *dim,
                 coords: *coords,
                 component: *component,
                 dref: *dref,
                 offset: *offset,
                 result_type,
             }),
-            IrOp::ImageQuerySize {
-                texture_binding,
-                dim,
-                lod,
-            } => self.emit_image_query_size(*texture_binding, *dim, *lod, result_type),
+            IrOp::ImageQuerySize { texture, dim, lod } => {
+                self.emit_image_query_size(*texture, *dim, *lod, result_type)
+            }
             IrOp::ImageQueryLod {
-                texture_binding,
+                texture,
                 sampler,
                 dim,
                 coords,
-            } => self.emit_image_query_lod(*texture_binding, *sampler, *dim, *coords, result_type),
+            } => self.emit_image_query_lod(*texture, *sampler, *dim, *coords, result_type),
             IrOp::ImageLoad {
-                texture_binding,
+                texture,
                 dim,
                 coords,
                 sample,
-            } => self.emit_image_load(*texture_binding, *dim, *coords, *sample, result_type),
+            } => self.emit_image_load(*texture, *dim, *coords, *sample, result_type),
             IrOp::SharedLoad { byte_offset } => self.emit_shared_load(*byte_offset, result_type),
             IrOp::LoadRootConstant { parameter, dword } => {
                 self.emit_load_root_constant(*parameter, *dword, result_type)

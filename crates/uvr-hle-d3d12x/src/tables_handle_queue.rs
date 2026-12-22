@@ -18,6 +18,7 @@ use crate::tables_msg::{
     PreparedPresent, QueueTablesMsg, SubmitCommitInput, SubmitSnapshotOutput, SubmitTablesMsg,
     SubmitTranslateInput, TablesMsg,
 };
+use crate::uma_image_sync::{ImageDigestCommit, ImageUnreadableCommit};
 
 impl D3D12TablesHandle {
     pub(crate) fn invoke_queue_object_slot(
@@ -202,6 +203,34 @@ impl D3D12TablesHandle {
         self.ask(|reply| {
             TablesMsg::Submit(Box::new(SubmitTablesMsg::CommitSubmittedState {
                 input: Box::new(input),
+                reply,
+            }))
+        })
+    }
+
+    pub(crate) fn commit_uma_image_sync(
+        &self,
+        dev_handle: u64,
+        digest_commits: Vec<ImageDigestCommit>,
+        unreadable_commits: Vec<ImageUnreadableCommit>,
+    ) -> Result<(), D3D12XError> {
+        self.ask(|reply| {
+            TablesMsg::Submit(Box::new(SubmitTablesMsg::CommitUmaImageSync {
+                dev_handle,
+                digest_commits,
+                unreadable_commits,
+                reply,
+            }))
+        })
+    }
+
+    pub(crate) fn commit_cleared_resource_heap_slots(
+        &self,
+        cleared: Vec<(u64, Vec<u32>)>,
+    ) -> Result<(), D3D12XError> {
+        self.ask(|reply| {
+            TablesMsg::Submit(Box::new(SubmitTablesMsg::CommitClearedResourceHeapSlots {
+                cleared,
                 reply,
             }))
         })

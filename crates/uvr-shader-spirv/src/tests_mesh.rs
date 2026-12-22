@@ -5,8 +5,8 @@ use spirv::{BuiltIn, Capability, Decoration, ExecutionMode, ExecutionModel, Op};
 use uvr_shader_core::{
     BindingCount, BlockId, BuiltInKind, ComparePredicate, EmissionErrorKind, IrBlock, IrInst,
     IrModule, IrOp, IrType, LoweringFeatureFlags, MemoryScope, MeshContract, MeshOutputParam,
-    MeshOutputTopology, ResourceBinding, ResourceKind, RootArgumentKind, RootArgumentLayout,
-    ScalarType, ShaderError, ShaderStage, ValueId, WaveSize,
+    MeshOutputTopology, ResourceBinding, ResourceKind, ResourceRef, RootArgumentKind,
+    RootArgumentLayout, ScalarType, ShaderError, ShaderStage, ValueId, WaveSize,
 };
 
 use crate::tests::{
@@ -67,7 +67,7 @@ fn build_triangle_mesh_setup_insts() -> Vec<IrInst> {
             5,
             U32_T,
             IrOp::BufferLoad {
-                binding_index: 0,
+                buffer: ResourceRef::Binding(0),
                 byte_offset: ValueId(1),
             },
         ),

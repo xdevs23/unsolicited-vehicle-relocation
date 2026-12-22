@@ -7,7 +7,7 @@ use crate::tests_ir_opt::{assert_profiles_equivalent, optimize_verifying_each_pa
 use crate::tests_ir_verify::{bin_val, load_flat, module_with_blocks, store_out, val, void_op};
 use crate::{
     BinaryOp, BlockId, ComparePredicate, ImageDim, IrBlock, IrOp, IrType, OptimizationProfile,
-    ScalarType, ShaderStage, UnaryOp, ValueId,
+    ResourceRef, ScalarType, ShaderStage, UnaryOp, ValueId,
 };
 
 #[test]
@@ -126,7 +126,7 @@ fn image_load_blocks_dead_store_elimination_and_fragment_blocks_store_forwarding
                     },
                 ),
                 void_op(IrOp::BufferStore {
-                    binding_index: 0,
+                    buffer: ResourceRef::Binding(0),
                     byte_offset: ValueId(0),
                     value: ValueId(1),
                     predicate: None,
@@ -135,14 +135,14 @@ fn image_load_blocks_dead_store_elimination_and_fragment_blocks_store_forwarding
                     4,
                     u32_t,
                     IrOp::ImageLoad {
-                        texture_binding: 1,
+                        texture: ResourceRef::Binding(1),
                         dim: ImageDim::D2,
                         coords: ValueId(3),
                         sample: None,
                     },
                 ),
                 void_op(IrOp::BufferStore {
-                    binding_index: 0,
+                    buffer: ResourceRef::Binding(0),
                     byte_offset: ValueId(0),
                     value: ValueId(2),
                     predicate: None,
@@ -168,7 +168,7 @@ fn image_load_blocks_dead_store_elimination_and_fragment_blocks_store_forwarding
                 val(0, u32_t, IrOp::Const { bits: 0 }),
                 load_flat(1, u32_t, 0),
                 void_op(IrOp::BufferStore {
-                    binding_index: 0,
+                    buffer: ResourceRef::Binding(0),
                     byte_offset: ValueId(0),
                     value: ValueId(1),
                     predicate: None,
@@ -177,7 +177,7 @@ fn image_load_blocks_dead_store_elimination_and_fragment_blocks_store_forwarding
                     2,
                     u32_t,
                     IrOp::BufferLoad {
-                        binding_index: 0,
+                        buffer: ResourceRef::Binding(0),
                         byte_offset: ValueId(0),
                     },
                 ),

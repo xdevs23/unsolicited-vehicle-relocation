@@ -14,11 +14,15 @@ use crate::fast_cmdlist::try_fast_command_list;
 use crate::fast_device::{try_fast_device, try_fast_simple};
 use crate::fast_views::FastTableViews;
 use crate::pso_resolve::ResolvedPipelineEntry;
+use crate::raw_uma_heap_buffers::{RawUmaHeapSpan, RawUmaHeapSpanPrep};
 use crate::release::ReleaseOutcome;
 use crate::resource_image::{BackingCreateOutcome, ImageCommitOutcome, MaterializeStep};
 use crate::resource_image_upgrade::ImageUpgradeCommit;
 use crate::resource_materialize::MaterializePlan;
-use crate::resource_materialize_batch::{BufferBatchCommitEntry, BufferBatchCommitOutcome};
+use crate::resource_materialize_batch::{
+    BufferBatchCommitEntry, BufferBatchCommitOutcome, ImageBatchCommitEntry,
+    ImageBatchCommitOutcome,
+};
 use crate::state::{
     BlobState, DeserializerState, DeviceState, RecordedCmdOp, VersionedDeserializerState,
 };
@@ -319,7 +323,7 @@ impl D3D12TablesHandle {
                 live_guest_mem,
                 reply,
             })
-        })
+        })?
     }
 
     pub(crate) fn prepare_materialization(
@@ -373,6 +377,15 @@ impl D3D12TablesHandle {
         })
     }
 
+    pub(crate) fn commit_materialized_images(
+        &self,
+        entries: Vec<ImageBatchCommitEntry>,
+    ) -> Result<ImageBatchCommitOutcome, D3D12XError> {
+        self.ask(|reply| {
+            TablesMsg::Materialize(MaterializeTablesMsg::CommitImagesBatch { entries, reply })
+        })
+    }
+
     pub(crate) fn commit_image_upgrade(
         &self,
         commit: ImageUpgradeCommit,
@@ -396,6 +409,34 @@ impl D3D12TablesHandle {
             TablesMsg::Materialize(MaterializeTablesMsg::ApplyResolvedPipelines {
                 dev_handle,
                 entries,
+                reply,
+            })
+        })
+    }
+
+    pub(crate) fn prepare_raw_uma_heap_spans(
+        &self,
+        dev_handle: u64,
+        recorded_ops: Arc<[RecordedCmdOp]>,
+    ) -> Result<Option<RawUmaHeapSpanPrep>, D3D12XError> {
+        self.ask(|reply| {
+            TablesMsg::Materialize(MaterializeTablesMsg::PrepareRawUmaHeapSpans {
+                dev_handle,
+                recorded_ops,
+                reply,
+            })
+        })
+    }
+
+    pub(crate) fn commit_raw_uma_heap_spans(
+        &self,
+        dev_handle: u64,
+        spans: Vec<RawUmaHeapSpan>,
+    ) -> Result<Vec<BufferHandle>, D3D12XError> {
+        self.ask(|reply| {
+            TablesMsg::Materialize(MaterializeTablesMsg::CommitRawUmaHeapSpans {
+                dev_handle,
+                spans,
                 reply,
             })
         })

@@ -12,7 +12,10 @@ use uvr_gfx_core::{
 use uvr_guest_mem::arg_u32_at;
 use uvr_runtime_core::{ComCallOutcome, DxMetricKind};
 
-use crate::abi::{D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, D3D12IndexBufferView, D3D12VertexBufferView};
+use crate::abi::{
+    D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER,
+    D3D12IndexBufferView, D3D12VertexBufferView,
+};
 use crate::cmdlist_apply_ops::apply_primitive_topology;
 use crate::cmdlist_com::require_open_cmd;
 use crate::cmdlist_decode::{decode_index_buffer_view, decode_vertex_buffers};
@@ -87,15 +90,31 @@ pub(crate) fn cmd_ia_set_primitive_topology(
     )
 }
 
-pub(crate) fn find_bound_sampler_heap(
-    descriptor_heaps: &HashMap<u64, DescriptorHeapState>,
-    bound_heaps: &[u64],
+#[derive(Clone, Copy, Default)]
+pub(crate) struct BoundDescriptorHeaps {
+    pub sampler: Option<u64>,
+    pub resource: Option<u64>,
+}
+
+fn find_bound_heap(
+    heaps: &HashMap<u64, DescriptorHeapState>,
+    bound: &[u64],
+    heap_type: u32,
 ) -> Option<u64> {
-    bound_heaps.iter().copied().find(|h| {
-        descriptor_heaps
-            .get(h)
-            .is_some_and(|heap| heap.desc.heap_type == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER)
-    })
+    bound
+        .iter()
+        .copied()
+        .find(|h| heaps.get(h).is_some_and(|d| d.desc.heap_type == heap_type))
+}
+
+pub(crate) fn find_bound_descriptor_heaps(
+    heaps: &HashMap<u64, DescriptorHeapState>,
+    bound: &[u64],
+) -> BoundDescriptorHeaps {
+    BoundDescriptorHeaps {
+        sampler: find_bound_heap(heaps, bound, D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER),
+        resource: find_bound_heap(heaps, bound, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV),
+    }
 }
 
 pub(crate) fn build_draw_variant(
@@ -133,7 +152,7 @@ fn push_recorded_draw_op(
     mode: DrawTouchMode,
     pso_descriptor: Arc<PipelineStateDescriptor>,
     variant: DrawVariantKey,
-    bound_sampler_heap: Option<u64>,
+    bound_heaps: BoundDescriptorHeaps,
     args: &[u64],
 ) {
     match mode {
@@ -142,7 +161,7 @@ fn push_recorded_draw_op(
                 cmd,
                 pso_descriptor,
                 variant,
-                bound_sampler_heap,
+                bound_heaps,
                 indirect::DrawInputBindings::VertexOnly,
             );
             cmd.recorded_ops.push(RecordedCmdOp::Draw {
@@ -158,7 +177,7 @@ fn push_recorded_draw_op(
                 cmd,
                 pso_descriptor,
                 variant,
-                bound_sampler_heap,
+                bound_heaps,
                 indirect::DrawInputBindings::VertexAndIndex,
             );
             let vertex_offset = i32::from_le_bytes(arg_u32_at(args, 3).unwrap_or(0).to_le_bytes());
@@ -183,7 +202,7 @@ fn push_recorded_draw_op(
                 cmd,
                 &pso_descriptor,
                 variant,
-                bound_sampler_heap,
+                bound_heaps,
                 groups,
                 use_thread_dimensions,
             );
@@ -209,7 +228,7 @@ fn push_recorded_draw_op(
                 cmd,
                 pso_descriptor,
                 variant,
-                bound_sampler_heap,
+                bound_heaps,
                 indirect::DrawInputBindings::None,
             );
             cmd.recorded_ops.push(RecordedCmdOp::DispatchMesh {
@@ -275,8 +294,8 @@ pub(crate) fn cmd_record_draw_touch(
         }
         let uses_index_buffer = matches!(mode, DrawTouchMode::GraphicsIndexed);
         let variant = build_draw_variant(cmd, descriptor.kind, uses_index_buffer);
-        let bound_sampler_heap =
-            find_bound_sampler_heap(descriptor_heaps, &cmd.bound_descriptor_heaps);
+        let bound_heaps =
+            find_bound_descriptor_heaps(descriptor_heaps, &cmd.bound_descriptor_heaps);
         let draw_descriptor = Arc::clone(&descriptor);
         cmd.recorded_touches.push(RecordedTouch {
             descriptor,
@@ -286,14 +305,7 @@ pub(crate) fn cmd_record_draw_touch(
             vertex_slot_ranges_set: cmd.vertex_slot_ranges_set.clone(),
             index_format_set: cmd.index_format.is_some(),
         });
-        push_recorded_draw_op(
-            cmd,
-            mode,
-            draw_descriptor,
-            variant,
-            bound_sampler_heap,
-            args,
-        );
+        push_recorded_draw_op(cmd, mode, draw_descriptor, variant, bound_heaps, args);
     }
     let (metric, trace_op) = match mode {
         DrawTouchMode::GraphicsNonIndexed => (DxMetricKind::Draw, "DrawInstanced"),

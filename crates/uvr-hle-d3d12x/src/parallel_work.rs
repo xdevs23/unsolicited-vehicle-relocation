@@ -2,7 +2,7 @@
 
 use std::num::NonZeroUsize;
 
-use uvr_actor::{default_parallelism, fork_join_all};
+use uvr_actor::{default_parallelism, fork_join_indexed};
 
 use crate::error::D3D12XError;
 
@@ -35,8 +35,7 @@ where
     if items.len() <= 1 || workers.get() <= 1 {
         return items.iter().map(work).collect();
     }
-    let refs: Vec<&T> = items.iter().collect();
-    match fork_join_all(refs, workers, &work) {
+    match fork_join_indexed(items.len(), workers, |idx| work(&items[idx])) {
         Ok(results) => results.into_iter().collect(),
         Err(_) => items.iter().map(work).collect(),
     }

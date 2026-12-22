@@ -8,7 +8,7 @@ pub use crate::error_kinds::{
     DriverStatus, GfxActorRole, GfxOperation, PipelineErrorKind, PresentationFailureKind,
     ProbeFailureKind,
 };
-use crate::gpl::SamplerHeapSetHandle;
+use crate::gpl::{ResourceHeapSetHandle, SamplerHeapSetHandle};
 use crate::image::ImageHandle;
 use crate::memory::{BufferHandle, MemoryRole, ObserverId};
 use crate::pipeline_enums::PixelFormat;
@@ -58,6 +58,17 @@ pub enum GfxError {
         max_count: u32,
     },
     SamplerHeapIndexOutOfBounds {
+        index: u32,
+        descriptor_count: u32,
+    },
+    InvalidResourceHeapSetHandle {
+        handle: ResourceHeapSetHandle,
+    },
+    InvalidResourceHeapSize {
+        descriptor_count: u32,
+        max_count: u32,
+    },
+    ResourceHeapIndexOutOfBounds {
         index: u32,
         descriptor_count: u32,
     },
@@ -234,6 +245,20 @@ impl GfxError {
                 f,
                 "sampler heap index {index} out of bounds for heap size {descriptor_count}"
             )),
+            Self::InvalidResourceHeapSize {
+                descriptor_count,
+                max_count,
+            } => Some(write!(
+                f,
+                "invalid resource heap size {descriptor_count} (supported range: 1..={max_count})"
+            )),
+            Self::ResourceHeapIndexOutOfBounds {
+                index,
+                descriptor_count,
+            } => Some(write!(
+                f,
+                "resource heap index {index} out of bounds for heap size {descriptor_count}"
+            )),
             _ => None,
         }
     }
@@ -265,7 +290,9 @@ impl fmt::Display for GfxError {
             | Self::OverlappingBufferCopy { .. }
             | Self::AllocationCountLimitReached { .. }
             | Self::InvalidSamplerHeapSize { .. }
-            | Self::SamplerHeapIndexOutOfBounds { .. } => Ok(()),
+            | Self::SamplerHeapIndexOutOfBounds { .. }
+            | Self::InvalidResourceHeapSize { .. }
+            | Self::ResourceHeapIndexOutOfBounds { .. } => Ok(()),
             Self::CapabilityProbeFailed { detail } => fmt::Display::fmt(detail, f),
             Self::DriverCallFailed { operation, status } => {
                 write!(f, "driver call failed during {operation}: {status}")
@@ -289,6 +316,9 @@ impl fmt::Display for GfxError {
             Self::InvalidImageHandle { handle } => write!(f, "invalid image handle {handle}"),
             Self::InvalidSamplerHeapSetHandle { handle } => {
                 write!(f, "invalid sampler heap set handle {handle}")
+            }
+            Self::InvalidResourceHeapSetHandle { handle } => {
+                write!(f, "invalid resource heap set handle {handle}")
             }
             Self::InvalidImageUsage { handle } => {
                 write!(f, "image {handle} lacks required usage flags for operation")

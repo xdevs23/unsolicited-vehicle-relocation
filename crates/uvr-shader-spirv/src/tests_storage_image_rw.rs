@@ -4,8 +4,8 @@ use rspirv::dr::Operand;
 use spirv::{Capability, ImageFormat, Op};
 use uvr_gfx_core::ImageComponentType;
 use uvr_shader_core::{
-    AtomicOp, ImageDim, IrOp, IrType, LoweringFeatureFlags, ScalarType, SubgroupOp, ValueId,
-    WaveSize,
+    AtomicOp, ImageDim, IrOp, IrType, LoweringFeatureFlags, ResourceRef, ScalarType, SubgroupOp,
+    ValueId, WaveSize,
 };
 
 use crate::tests::{
@@ -97,7 +97,7 @@ fn bitcasts_f32_image_store_texel_on_atomic_r32ui_storage_image() {
                     U32_T,
                     IrOp::ImageAtomic {
                         op: AtomicOp::UMax,
-                        texture_binding: 2,
+                        texture: ResourceRef::Binding(2),
                         dim: ImageDim::D2,
                         coords: ValueId(1),
                         sample: None,
@@ -114,7 +114,7 @@ fn bitcasts_f32_image_store_texel_on_atomic_r32ui_storage_image() {
                     },
                 ),
                 void_op(IrOp::ImageStore {
-                    texture_binding: 2,
+                    texture: ResourceRef::Binding(2),
                     dim: ImageDim::D2,
                     coords: ValueId(1),
                     sample: None,
@@ -165,7 +165,7 @@ fn bitcasts_f32_image_load_on_atomic_r32ui_storage_image() {
                     U32_T,
                     IrOp::ImageAtomic {
                         op: AtomicOp::UMax,
-                        texture_binding: 2,
+                        texture: ResourceRef::Binding(2),
                         dim: ImageDim::D2,
                         coords: ValueId(1),
                         sample: None,
@@ -177,7 +177,7 @@ fn bitcasts_f32_image_load_on_atomic_r32ui_storage_image() {
                     3,
                     VEC4_F32,
                     IrOp::ImageLoad {
-                        texture_binding: 2,
+                        texture: ResourceRef::Binding(2),
                         dim: ImageDim::D2,
                         coords: ValueId(1),
                         sample: None,
@@ -228,7 +228,7 @@ fn bitcasts_then_narrows_f16_image_load_on_atomic_r32ui_storage_image() {
                 U32_T,
                 IrOp::ImageAtomic {
                     op: AtomicOp::Add,
-                    texture_binding: 0,
+                    texture: ResourceRef::Binding(0),
                     dim: ImageDim::D2,
                     coords: ValueId(1),
                     sample: None,
@@ -240,7 +240,7 @@ fn bitcasts_then_narrows_f16_image_load_on_atomic_r32ui_storage_image() {
                 3,
                 vec4_f16,
                 IrOp::ImageLoad {
-                    texture_binding: 0,
+                    texture: ResourceRef::Binding(0),
                     dim: ImageDim::D2,
                     coords: ValueId(1),
                     sample: None,
@@ -286,7 +286,7 @@ fn bitcasts_scalar_f32_image_store_texel_on_atomic_r32ui_storage_image() {
                 U32_T,
                 IrOp::ImageAtomic {
                     op: AtomicOp::Add,
-                    texture_binding: 0,
+                    texture: ResourceRef::Binding(0),
                     dim: ImageDim::D2,
                     coords: ValueId(1),
                     sample: None,
@@ -296,7 +296,7 @@ fn bitcasts_scalar_f32_image_store_texel_on_atomic_r32ui_storage_image() {
             ),
             val(3, F32_T, IrOp::Const { bits: 0x3F80_0000 }),
             void_op(IrOp::ImageStore {
-                texture_binding: 0,
+                texture: ResourceRef::Binding(0),
                 dim: ImageDim::D2,
                 coords: ValueId(1),
                 sample: None,
@@ -339,7 +339,7 @@ fn bitcasts_u32_load_and_store_on_f32_storage_image() {
                 },
             ),
             void_op(IrOp::ImageStore {
-                texture_binding: 0,
+                texture: ResourceRef::Binding(0),
                 dim: ImageDim::D2,
                 coords: ValueId(1),
                 sample: None,
@@ -350,14 +350,14 @@ fn bitcasts_u32_load_and_store_on_f32_storage_image() {
                 4,
                 VEC4_U32,
                 IrOp::ImageLoad {
-                    texture_binding: 0,
+                    texture: ResourceRef::Binding(0),
                     dim: ImageDim::D2,
                     coords: ValueId(1),
                     sample: None,
                 },
             ),
             void_op(IrOp::ImageStore {
-                texture_binding: 0,
+                texture: ResourceRef::Binding(0),
                 dim: ImageDim::D2,
                 coords: ValueId(1),
                 sample: None,
@@ -416,7 +416,7 @@ fn converts_16bit_image_store_texels_to_32bit_sampled_type() {
                     },
                 ),
                 void_op(IrOp::ImageStore {
-                    texture_binding: 0,
+                    texture: ResourceRef::Binding(0),
                     dim: ImageDim::D2,
                     coords: ValueId(1),
                     sample: None,
@@ -467,7 +467,7 @@ fn lowers_16bit_image_store_texels_without_native_16bit_features() {
                     },
                 ),
                 void_op(IrOp::ImageStore {
-                    texture_binding: 0,
+                    texture: ResourceRef::Binding(0),
                     dim: ImageDim::D2,
                     coords: ValueId(1),
                     sample: None,

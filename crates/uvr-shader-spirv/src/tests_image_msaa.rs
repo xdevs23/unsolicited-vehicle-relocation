@@ -4,7 +4,7 @@ use rspirv::dr::Operand;
 use spirv::{Capability, Dim, ImageOperands, Op};
 use uvr_shader_core::{
     AtomicOp, EmissionErrorKind, ImageDim, IrOp, IrType, LoweringFeatureFlags, ResourceKind,
-    ScalarType, ShaderError, ShaderStage, SubgroupOp, ValueId, WaveSize,
+    ResourceRef, ScalarType, ShaderError, ShaderStage, SubgroupOp, ValueId, WaveSize,
 };
 
 use crate::tests::{
@@ -44,7 +44,7 @@ fn emits_valid_msaa_sampled_only_without_storage_msaa_capabilities() {
                 3,
                 vec4_t,
                 IrOp::ImageLoad {
-                    texture_binding: 0,
+                    texture: ResourceRef::Binding(0),
                     dim: ImageDim::D2Msaa,
                     coords: ValueId(1),
                     sample: Some(ValueId(0)),
@@ -54,7 +54,7 @@ fn emits_valid_msaa_sampled_only_without_storage_msaa_capabilities() {
                 4,
                 vec4_t,
                 IrOp::ImageLoad {
-                    texture_binding: 1,
+                    texture: ResourceRef::Binding(1),
                     dim: ImageDim::D2MsaaArray,
                     coords: ValueId(2),
                     sample: Some(ValueId(0)),
@@ -111,7 +111,7 @@ fn build_msaa_wave64_instructions() -> Vec<uvr_shader_core::IrInst> {
             4,
             vec4_t,
             IrOp::ImageLoad {
-                texture_binding: 0,
+                texture: ResourceRef::Binding(0),
                 dim: ImageDim::D2Msaa,
                 coords: ValueId(2),
                 sample: Some(ValueId(0)),
@@ -121,7 +121,7 @@ fn build_msaa_wave64_instructions() -> Vec<uvr_shader_core::IrInst> {
             5,
             vec4_t,
             IrOp::ImageLoad {
-                texture_binding: 1,
+                texture: ResourceRef::Binding(1),
                 dim: ImageDim::D2MsaaArray,
                 coords: ValueId(3),
                 sample: Some(ValueId(1)),
@@ -131,14 +131,14 @@ fn build_msaa_wave64_instructions() -> Vec<uvr_shader_core::IrInst> {
             6,
             vec4_t,
             IrOp::ImageLoad {
-                texture_binding: 2,
+                texture: ResourceRef::Binding(2),
                 dim: ImageDim::D2Msaa,
                 coords: ValueId(2),
                 sample: Some(ValueId(0)),
             },
         ),
         void_op(IrOp::ImageStore {
-            texture_binding: 2,
+            texture: ResourceRef::Binding(2),
             dim: ImageDim::D2Msaa,
             coords: ValueId(2),
             sample: Some(ValueId(0)),
@@ -146,7 +146,7 @@ fn build_msaa_wave64_instructions() -> Vec<uvr_shader_core::IrInst> {
             predicate: None,
         }),
         void_op(IrOp::ImageStore {
-            texture_binding: 3,
+            texture: ResourceRef::Binding(3),
             dim: ImageDim::D2MsaaArray,
             coords: ValueId(3),
             sample: Some(ValueId(1)),
@@ -158,7 +158,7 @@ fn build_msaa_wave64_instructions() -> Vec<uvr_shader_core::IrInst> {
             u32_t,
             IrOp::ImageAtomic {
                 op: AtomicOp::Add,
-                texture_binding: 4,
+                texture: ResourceRef::Binding(4),
                 dim: ImageDim::D2MsaaArray,
                 coords: ValueId(3),
                 sample: Some(ValueId(0)),
@@ -170,7 +170,7 @@ fn build_msaa_wave64_instructions() -> Vec<uvr_shader_core::IrInst> {
             8,
             u32_t,
             IrOp::ImageAtomicCompareExchange {
-                texture_binding: 4,
+                texture: ResourceRef::Binding(4),
                 dim: ImageDim::D2MsaaArray,
                 coords: ValueId(3),
                 sample: Some(ValueId(0)),
@@ -328,7 +328,7 @@ fn rejects_storage_msaa_when_target_feature_is_absent() {
                 4,
                 vec4_t,
                 IrOp::ImageLoad {
-                    texture_binding: 0,
+                    texture: ResourceRef::Binding(0),
                     dim: ImageDim::D2Msaa,
                     coords: ValueId(1),
                     sample: Some(ValueId(0)),
@@ -338,7 +338,7 @@ fn rejects_storage_msaa_when_target_feature_is_absent() {
         (
             "storage store",
             void_op(IrOp::ImageStore {
-                texture_binding: 0,
+                texture: ResourceRef::Binding(0),
                 dim: ImageDim::D2MsaaArray,
                 coords: ValueId(2),
                 sample: Some(ValueId(0)),
@@ -353,7 +353,7 @@ fn rejects_storage_msaa_when_target_feature_is_absent() {
                 u32_t,
                 IrOp::ImageAtomic {
                     op: AtomicOp::Add,
-                    texture_binding: 0,
+                    texture: ResourceRef::Binding(0),
                     dim: ImageDim::D2MsaaArray,
                     coords: ValueId(2),
                     sample: Some(ValueId(0)),
@@ -368,7 +368,7 @@ fn rejects_storage_msaa_when_target_feature_is_absent() {
                 4,
                 vec_ty(4, ScalarType::U32),
                 IrOp::ImageQuerySize {
-                    texture_binding: 0,
+                    texture: ResourceRef::Binding(0),
                     dim: ImageDim::D2Msaa,
                     lod: ValueId(0),
                 },

@@ -207,6 +207,7 @@ fn insert_layout(actor: &ActorHandle<PipelineTableCommand>, raw: u64) -> Pipelin
 fn insert_library(actor: &ActorHandle<PipelineTableCommand>, raw: u64) -> PipelineLibraryHandle {
     let Ok(Ok(handle)) = actor.ask(|reply| PipelineTableCommand::InsertLibrary {
         pipeline: vk::Pipeline::from_raw(raw),
+        writes_depth_stencil: false,
         reply,
     }) else {
         panic!("library insert must succeed");
@@ -367,6 +368,7 @@ fn drain_retired_and_release_build_pin_destroy_on_caller_thread() {
     let Ok(Ok(pipeline_handle)) = actor.ask(|reply| PipelineTableCommand::RegisterPipeline {
         pipeline: vk::Pipeline::from_raw(70),
         layout_handle: layout,
+        writes_depth_stencil: false,
         reply,
     }) else {
         panic!("pipeline register must succeed");

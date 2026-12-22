@@ -228,6 +228,14 @@ fn collect_vk10_feature_mask(core: &vk::PhysicalDeviceFeatures) -> SupportedFeat
             core.shader_sampled_image_array_dynamic_indexing,
             F::SHADER_SAMPLED_IMAGE_ARRAY_DYNAMIC_INDEXING,
         ),
+        (
+            core.shader_storage_buffer_array_dynamic_indexing,
+            F::SHADER_STORAGE_BUFFER_ARRAY_DYNAMIC_INDEXING,
+        ),
+        (
+            core.shader_storage_image_array_dynamic_indexing,
+            F::SHADER_STORAGE_IMAGE_ARRAY_DYNAMIC_INDEXING,
+        ),
         (core.multi_viewport, F::MULTI_VIEWPORT),
         (core.multi_draw_indirect, F::MULTI_DRAW_INDIRECT),
         (
@@ -333,6 +341,14 @@ fn collect_core_feature_mask(
             (
                 raw.vk12.descriptor_binding_sampled_image_update_after_bind == vk::TRUE,
                 SupportedFeatureMask::DESCRIPTOR_BINDING_SAMPLED_IMAGE_UPDATE_AFTER_BIND,
+            ),
+            (
+                raw.vk12.descriptor_binding_storage_buffer_update_after_bind == vk::TRUE,
+                SupportedFeatureMask::DESCRIPTOR_BINDING_STORAGE_BUFFER_UPDATE_AFTER_BIND,
+            ),
+            (
+                raw.vk12.descriptor_binding_storage_image_update_after_bind == vk::TRUE,
+                SupportedFeatureMask::DESCRIPTOR_BINDING_STORAGE_IMAGE_UPDATE_AFTER_BIND,
             ),
             (
                 raw.vk12.descriptor_binding_update_unused_while_pending == vk::TRUE,

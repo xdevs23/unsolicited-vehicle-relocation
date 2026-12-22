@@ -5,6 +5,7 @@ use std::num::{NonZeroU32, NonZeroU64};
 
 use bitflags::bitflags;
 
+use crate::gpl::ImageViewKind;
 use crate::pipeline_enums::PixelFormat;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -70,6 +71,7 @@ pub struct ImageViewSpec {
     pub mip_count: u32,
     pub base_layer: u32,
     pub layer_count: u32,
+    pub view_kind: Option<ImageViewKind>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

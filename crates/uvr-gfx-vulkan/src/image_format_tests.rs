@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 
+use std::collections::HashMap;
 use std::num::{NonZeroU32, NonZeroU64};
 
 use ash::vk::{self, Handle};
@@ -9,10 +10,12 @@ use uvr_gfx_core::{
 };
 
 use crate::image_format::{
-    filter_image_usage, format_aspect_mask, format_sampling_swizzle, map_image_geometry,
-    select_image_format_and_features, vk_format_copy_block_layout,
+    cached_optimal_features, filter_image_usage, format_aspect_mask, format_sampling_swizzle,
+    map_image_geometry, select_image_format_and_features, vk_format_copy_block_layout,
 };
-use crate::image_mutable_format::{MutableViewPolicy, select_bit_compatible_mutable_family};
+use crate::image_mutable_format::{
+    MutableViewPolicy, select_bit_compatible_mutable_family, select_mutable_view_policy,
+};
 use crate::image_views::derive_image_create_flags;
 use crate::image_views_custom::{
     CustomViewSource, ImageViewIncompatibility, ImageViewPlan, plan_custom_sampled_view,
@@ -407,4 +410,76 @@ fn omits_cube_compatible_flag_for_ineligible_2d_images() {
             ))
         );
     }
+}
+
+#[test]
+fn caches_optimal_format_features_with_one_query_per_distinct_format() {
+    let mut cache = HashMap::new();
+    let mut query_counts: HashMap<vk::Format, u32> = HashMap::new();
+
+    let features_for = |fmt: vk::Format| match fmt {
+        vk::Format::R8G8B8A8_UNORM | vk::Format::R8G8B8A8_SRGB => {
+            vk::FormatFeatureFlags::SAMPLED_IMAGE | vk::FormatFeatureFlags::COLOR_ATTACHMENT
+        }
+        vk::Format::R32_SFLOAT | vk::Format::R32_UINT | vk::Format::R32_SINT => {
+            vk::FormatFeatureFlags::SAMPLED_IMAGE | vk::FormatFeatureFlags::STORAGE_IMAGE
+        }
+        _ => vk::FormatFeatureFlags::empty(),
+    };
+
+    for _ in 0..8 {
+        let rgba = cached_optimal_features(&mut cache, vk::Format::R8G8B8A8_UNORM, |fmt| {
+            *query_counts.entry(fmt).or_insert(0) += 1;
+            features_for(fmt)
+        });
+        assert_eq!(rgba, features_for(vk::Format::R8G8B8A8_UNORM));
+
+        let empty = cached_optimal_features(&mut cache, vk::Format::B4G4R4A4_UNORM_PACK16, |fmt| {
+            *query_counts.entry(fmt).or_insert(0) += 1;
+            features_for(fmt)
+        });
+        assert_eq!(empty, vk::FormatFeatureFlags::empty());
+
+        let selected = select_image_format_and_features(PixelFormat::R32Float, false, |fmt| {
+            cached_optimal_features(&mut cache, fmt, |f| {
+                *query_counts.entry(f).or_insert(0) += 1;
+                features_for(f)
+            })
+        });
+        assert_eq!(
+            selected.ok(),
+            Some((vk::Format::R32_SFLOAT, features_for(vk::Format::R32_SFLOAT)))
+        );
+
+        let (_, policy) = select_mutable_view_policy(
+            PixelFormat::R32Float,
+            vk::Format::R32_SFLOAT,
+            vk::ImageUsageFlags::SAMPLED,
+            false,
+            |fmt| {
+                cached_optimal_features(&mut cache, fmt, |f| {
+                    *query_counts.entry(f).or_insert(0) += 1;
+                    features_for(f)
+                })
+            },
+        );
+        assert_eq!(
+            policy,
+            MutableViewPolicy::BitCompatibleFamily([
+                vk::Format::R32_SFLOAT,
+                vk::Format::R32_UINT,
+                vk::Format::R32_SINT,
+            ])
+        );
+    }
+
+    assert_eq!(query_counts.get(&vk::Format::R8G8B8A8_UNORM), Some(&1));
+    assert_eq!(
+        query_counts.get(&vk::Format::B4G4R4A4_UNORM_PACK16),
+        Some(&1)
+    );
+    assert_eq!(query_counts.get(&vk::Format::R32_SFLOAT), Some(&1));
+    assert_eq!(query_counts.get(&vk::Format::R32_UINT), Some(&1));
+    assert_eq!(query_counts.get(&vk::Format::R32_SINT), Some(&1));
+    assert_eq!(query_counts.len(), 5);
 }

@@ -3,8 +3,9 @@
 use std::collections::BTreeSet;
 
 use uvr_shader_core::{
-    D3D12_MAX_ROOT_COST, DESCRIPTOR_BINDING_PARAM_STRIDE, IrErrorKind, IrOp, RootArgumentKind,
-    RootArgumentLayout, SamplerRef, ShaderError, UserSgprContent, UserSgprLayout, UserSgprSlot,
+    DESCRIPTOR_BINDING_PARAM_STRIDE, IndexUniformity, IrErrorKind, IrOp, ResourceKind, ResourceRef,
+    RootArgumentKind, RootArgumentLayout, SamplerRef, ShaderError, UserSgprContent, UserSgprLayout,
+    UserSgprSlot,
 };
 
 use crate::opcodes::{
@@ -20,7 +21,10 @@ fn buffer_load_bindings(module: &uvr_shader_core::IrModule) -> BTreeSet<u32> {
         .iter()
         .flat_map(|b| &b.instructions)
         .filter_map(|inst| match inst.op {
-            IrOp::BufferLoad { binding_index, .. } => Some(binding_index),
+            IrOp::BufferLoad {
+                buffer: ResourceRef::Binding(binding_index),
+                ..
+            } => Some(binding_index),
             _ => None,
         })
         .collect()
@@ -216,15 +220,27 @@ fn lifts_sampler_table_with_16_byte_stride_and_offsets_resource_heap_past_bounde
     assert!(module.blocks[0].instructions.iter().any(|i| matches!(
         i.op,
         IrOp::ImageSample {
-            texture_binding,
+            texture: ResourceRef::Binding(texture_binding),
             sampler: SamplerRef::Binding(sampler_binding),
             ..
         } if texture_binding == 3 * DESCRIPTOR_BINDING_PARAM_STRIDE
             && sampler_binding == 2 * DESCRIPTOR_BINDING_PARAM_STRIDE + 1
     )));
-    assert_eq!(
-        buffer_load_bindings(&module),
-        BTreeSet::from([D3D12_MAX_ROOT_COST + (36 / 4)])
+    assert!(module.blocks[0].instructions.iter().any(|i| matches!(
+        i.op,
+        IrOp::BufferLoad {
+            buffer: ResourceRef::Heap {
+                uniformity: IndexUniformity::DrawUniform,
+                ..
+            },
+            ..
+        }
+    )));
+    assert!(
+        module
+            .bindings
+            .iter()
+            .any(|b| b.kind == ResourceKind::ResourceHeapBuffers)
     );
 }
 

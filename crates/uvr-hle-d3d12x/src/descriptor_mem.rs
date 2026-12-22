@@ -11,6 +11,8 @@ use uvr_gfx10_desc::encode_gfx10_sampler_descriptor;
 use uvr_guest_mem::{read_bytes, write_bytes, write_unaligned};
 
 use self::decode::TaggedGuestDescriptor;
+#[cfg(test)]
+pub(crate) use self::decode::encode_tagged_descriptor_bytes;
 pub(crate) use self::decode::{
     DescriptorSlotState, ResolvedVaTarget, SamplerSlotState, decode_raw_descriptor_bytes_with_va,
     decode_raw_sampler_bytes,
@@ -149,6 +151,22 @@ fn read_heap_slot_raw<const N: usize>(
     }
     // SAFETY: `live_guest_mem` and `heap.host_alloc.is_some()` establish that `[heap.cpu_start, heap.cpu_end)` is a live guest-allocated descriptor heap, and the bounds check above guarantees `[cpu_handle, cpu_handle + N)` lies within that allocation.
     unsafe { read_bytes::<N>(cpu_handle) }.ok()
+}
+
+pub(crate) fn read_heap_page(
+    heap: &DescriptorHeapState,
+    cpu_handle: u64,
+    live_guest_mem: bool,
+) -> Option<[u8; 4096]> {
+    read_heap_slot_raw::<4096>(heap, cpu_handle, live_guest_mem)
+}
+
+pub(crate) fn read_heap_slot_raw_bytes(
+    heap: &DescriptorHeapState,
+    cpu_handle: u64,
+    live_guest_mem: bool,
+) -> Option<[u8; 32]> {
+    read_heap_slot_raw::<32>(heap, cpu_handle, live_guest_mem)
 }
 
 pub(crate) fn read_heap_slot_descriptor(

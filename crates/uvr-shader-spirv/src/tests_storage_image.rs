@@ -5,7 +5,8 @@ use spirv::{Capability, ImageFormat, Op};
 use uvr_gfx_core::{ImageComponentType, ImageViewKind};
 use uvr_shader_core::{
     AtomicOp, BlockId, EmissionErrorKind, ImageDim, IrBlock, IrModule, IrOp, IrType,
-    LoweringFeatureFlags, ResourceKind, ScalarType, ShaderError, ShaderStage, ValueId, WaveSize,
+    LoweringFeatureFlags, ResourceKind, ResourceRef, ScalarType, ShaderError, ShaderStage, ValueId,
+    WaveSize,
 };
 
 use crate::tests::{
@@ -67,14 +68,14 @@ fn build_storage_load_store_and_atomic_module() -> IrModule {
                     3,
                     VEC4_F32,
                     IrOp::ImageLoad {
-                        texture_binding: 0,
+                        texture: ResourceRef::Binding(0),
                         dim: ImageDim::D2,
                         coords: ValueId(2),
                         sample: None,
                     },
                 ),
                 void_op(IrOp::ImageStore {
-                    texture_binding: 0,
+                    texture: ResourceRef::Binding(0),
                     dim: ImageDim::D2,
                     coords: ValueId(2),
                     sample: None,
@@ -86,7 +87,7 @@ fn build_storage_load_store_and_atomic_module() -> IrModule {
                     U32_T,
                     IrOp::ImageAtomic {
                         op: AtomicOp::Add,
-                        texture_binding: 1,
+                        texture: ResourceRef::Binding(1),
                         dim: ImageDim::D2,
                         coords: ValueId(2),
                         sample: None,
@@ -202,7 +203,7 @@ fn emits_formatless_unknown_for_read_only_storage_image() {
                 2,
                 VEC4_F32,
                 IrOp::ImageLoad {
-                    texture_binding: 0,
+                    texture: ResourceRef::Binding(0),
                     dim: ImageDim::D2,
                     coords: ValueId(1),
                     sample: None,
@@ -251,7 +252,7 @@ fn keeps_r32ui_without_formatless_caps_for_atomic_only_storage_image() {
                 U32_T,
                 IrOp::ImageAtomic {
                     op: AtomicOp::Add,
-                    texture_binding: 0,
+                    texture: ResourceRef::Binding(0),
                     dim: ImageDim::D2,
                     coords: ValueId(2),
                     sample: None,
@@ -313,7 +314,7 @@ fn reports_sint_component_type_for_signed_storage_image_store() {
                 },
             ),
             void_op(IrOp::ImageStore {
-                texture_binding: 2,
+                texture: ResourceRef::Binding(2),
                 dim: ImageDim::D2,
                 coords: ValueId(1),
                 sample: None,
@@ -379,7 +380,7 @@ fn emits_r64ui_with_int64_image_ext_and_rejects_without_target_feature() {
                 u64_t,
                 IrOp::ImageAtomic {
                     op: AtomicOp::UMax,
-                    texture_binding: 0,
+                    texture: ResourceRef::Binding(0),
                     dim: ImageDim::D2,
                     coords: ValueId(1),
                     sample: None,
@@ -391,7 +392,7 @@ fn emits_r64ui_with_int64_image_ext_and_rejects_without_target_feature() {
                 5,
                 u64_t,
                 IrOp::ImageAtomicCompareExchange {
-                    texture_binding: 0,
+                    texture: ResourceRef::Binding(0),
                     dim: ImageDim::D2,
                     coords: ValueId(1),
                     sample: None,
@@ -404,14 +405,14 @@ fn emits_r64ui_with_int64_image_ext_and_rejects_without_target_feature() {
                 6,
                 VEC4_F32,
                 IrOp::ImageLoad {
-                    texture_binding: 0,
+                    texture: ResourceRef::Binding(0),
                     dim: ImageDim::D2,
                     coords: ValueId(1),
                     sample: None,
                 },
             ),
             void_op(IrOp::ImageStore {
-                texture_binding: 0,
+                texture: ResourceRef::Binding(0),
                 dim: ImageDim::D2,
                 coords: ValueId(1),
                 sample: None,

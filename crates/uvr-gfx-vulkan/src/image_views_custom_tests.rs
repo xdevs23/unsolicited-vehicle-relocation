@@ -29,7 +29,8 @@ fn sample_source(
         MutableViewPolicy::None
         | MutableViewPolicy::AtomicUint64Only
         | MutableViewPolicy::BitCompatibleFamily(_)
-        | MutableViewPolicy::BitCompatibleWithAtomicUint64(_) => None,
+        | MutableViewPolicy::BitCompatibleWithAtomicUint64(_)
+        | MutableViewPolicy::BitCompatibleList { .. } => None,
     };
     CustomViewSource {
         handle: ImageHandle::new(NonZeroU64::MIN),
@@ -75,6 +76,7 @@ fn custom_view_plan_rejects_incompatible_format_and_out_of_range_subresources() 
         mip_count: 1,
         base_layer: 0,
         layer_count: 1,
+        view_kind: None,
     };
     assert_eq!(
         plan_custom_sampled_view(&a8_src, Some(bad_format), None, None),
@@ -90,6 +92,7 @@ fn custom_view_plan_rejects_incompatible_format_and_out_of_range_subresources() 
         mip_count: 1,
         base_layer: 0,
         layer_count: 1,
+        view_kind: None,
     };
     assert_eq!(
         plan_custom_sampled_view(&a8_src, Some(oob_mip), None, None),
@@ -141,6 +144,7 @@ fn custom_view_plan_rejects_incompatible_format_and_out_of_range_subresources() 
         mip_count: 1,
         base_layer: 2,
         layer_count: 2,
+        view_kind: None,
     };
     let a8_plan = plan_custom_sampled_view(&a8_src, Some(valid_a8), None, None);
     let Ok(ImageViewPlan::Custom(a8_key)) = a8_plan else {
@@ -169,6 +173,7 @@ fn default_view_spec() -> ImageViewSpec {
         mip_count: 0,
         base_layer: 0,
         layer_count: 0,
+        view_kind: None,
     }
 }
 
@@ -187,6 +192,7 @@ fn custom_storage_and_attachment_plans_honor_subresources_and_cache() {
         mip_count: 1,
         base_layer: 1,
         layer_count: 2,
+        view_kind: None,
     };
     let sliced_rtv = ImageSubresourceRange {
         base_mip: 2,
@@ -436,6 +442,44 @@ fn storage_views_reject_incompatible_dimensions() {
         ),
         Ok(ImageViewPlan::Default)
     );
+}
+
+#[test]
+fn view_spec_view_kind_selects_cube_and_2d_array_view_types() {
+    let base = sample_source(
+        PixelFormat::Rgba8Unorm,
+        vk::Format::R8G8B8A8_UNORM,
+        MutableViewPolicy::None,
+        None,
+    );
+    let cube_src = CustomViewSource {
+        create_flags: vk::ImageCreateFlags::CUBE_COMPATIBLE,
+        view_type: vk::ImageViewType::TYPE_2D_ARRAY,
+        array_layers: 6,
+        ..base
+    };
+    let cube_spec = ImageViewSpec {
+        view_kind: Some(ImageViewKind::Cube),
+        ..default_view_spec()
+    };
+    let cube_plan = plan_custom_sampled_view(&cube_src, Some(cube_spec), None, cube_spec.view_kind);
+    let Ok(ImageViewPlan::Custom(cube_key)) = cube_plan else {
+        panic!("expected custom cube view from ImageViewSpec.view_kind, got {cube_plan:?}");
+    };
+    assert_eq!(cube_key.view_type, vk::ImageViewType::CUBE);
+
+    let slice_spec = ImageViewSpec {
+        base_layer: 1,
+        layer_count: 1,
+        view_kind: Some(ImageViewKind::Dim2D),
+        ..default_view_spec()
+    };
+    let slice_plan =
+        plan_custom_storage_view(&cube_src, Some(slice_spec), None, slice_spec.view_kind);
+    let Ok(ImageViewPlan::Custom(slice_key)) = slice_plan else {
+        panic!("expected custom 2D storage slice from ImageViewSpec.view_kind, got {slice_plan:?}");
+    };
+    assert_eq!(slice_key.view_type, vk::ImageViewType::TYPE_2D);
 }
 
 #[path = "image_views_depth_tests.rs"]

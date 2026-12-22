@@ -3,7 +3,7 @@
 use uvr_registry_core::LayerStore;
 use uvr_shader_core::{
     BindingCount, DecodedContainer, ImageDim, IrModule, IrOp, IsaLifterSlot, RegisterContract,
-    ResourceBinding, ResourceKind, ShaderStage, WaveSize,
+    ResourceBinding, ResourceKind, ResourceRef, ShaderStage, WaveSize,
 };
 
 use crate::decoder::{DecodedProgram, Gfx10InstKind, decode_program};
@@ -463,12 +463,12 @@ fn compute_shader_tracks_three_distinct_image_descriptors_across_v_nop_and_vop3_
         .iter()
         .filter_map(|inst| match inst.op {
             IrOp::ImageLoad {
-                texture_binding,
+                texture: ResourceRef::Binding(texture_binding),
                 dim,
                 ..
             } => Some((texture_binding, dim, false)),
             IrOp::ImageStore {
-                texture_binding,
+                texture: ResourceRef::Binding(texture_binding),
                 dim,
                 ..
             } => Some((texture_binding, dim, true)),

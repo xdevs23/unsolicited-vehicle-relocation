@@ -8,7 +8,7 @@ use uvr_guest_mem::{arg_u32_at, read_com_proxy_handle};
 use uvr_runtime_core::{ComCallOutcome, DxMetricKind};
 
 use crate::cmdlist_com::require_open_cmd;
-use crate::cmdlist_draw::{build_draw_variant, find_bound_sampler_heap};
+use crate::cmdlist_draw::{BoundDescriptorHeaps, build_draw_variant, find_bound_descriptor_heaps};
 use crate::error::{HRESULT_E_INVALIDARG, HRESULT_S_OK};
 use crate::fast_cmd_ops::DecodedIndirectArgs;
 use crate::object_com::com_ok;
@@ -29,7 +29,7 @@ pub(super) fn build_recorded_draw_state(
     cmd: &CommandListState,
     pso_descriptor: Arc<PipelineStateDescriptor>,
     variant: DrawVariantKey,
-    bound_sampler_heap: Option<u64>,
+    bound_heaps: BoundDescriptorHeaps,
     input_bindings: DrawInputBindings,
 ) -> Box<RecordedDrawState> {
     let (vertex_buffers, index_buffer) = match input_bindings {
@@ -60,7 +60,8 @@ pub(super) fn build_recorded_draw_state(
         root_views: cmd.graphics_root_views.clone(),
         root_tables: cmd.graphics_root_tables.clone(),
         root_signature: cmd.bound_graphics_root_sig,
-        bound_sampler_heap,
+        bound_sampler_heap: bound_heaps.sampler,
+        bound_resource_heap: bound_heaps.resource,
     })
 }
 
@@ -68,7 +69,7 @@ pub(super) fn build_recorded_dispatch_state(
     cmd: &CommandListState,
     pso_descriptor: &PipelineStateDescriptor,
     variant: DrawVariantKey,
-    bound_sampler_heap: Option<u64>,
+    bound_heaps: BoundDescriptorHeaps,
     groups: [u32; 3],
     use_thread_dimensions: bool,
 ) -> Box<RecordedDispatchState> {
@@ -81,7 +82,8 @@ pub(super) fn build_recorded_dispatch_state(
         root_views: cmd.compute_root_views.clone(),
         root_tables: cmd.compute_root_tables.clone(),
         root_signature: cmd.bound_compute_root_sig,
-        bound_sampler_heap,
+        bound_sampler_heap: bound_heaps.sampler,
+        bound_resource_heap: bound_heaps.resource,
         group_x: groups[0],
         group_y: groups[1],
         group_z: groups[2],
@@ -218,8 +220,8 @@ pub(super) fn apply_execute_indirect(
         };
         let uses_index_buffer = matches!(action_kind, IndirectActionKind::DrawIndexed);
         let variant = build_draw_variant(cmd, descriptor.kind, uses_index_buffer);
-        let bound_sampler_heap =
-            find_bound_sampler_heap(descriptor_heaps, &cmd.bound_descriptor_heaps);
+        let bound_heaps =
+            find_bound_descriptor_heaps(descriptor_heaps, &cmd.bound_descriptor_heaps);
         let op_descriptor = Arc::clone(&descriptor);
         cmd.recorded_touches.push(RecordedTouch {
             descriptor,
@@ -235,20 +237,14 @@ pub(super) fn apply_execute_indirect(
                     cmd,
                     &op_descriptor,
                     variant,
-                    bound_sampler_heap,
+                    bound_heaps,
                     [0, 0, 0],
                     false,
                 ))
             }
-            ValidatedIndirectKind::Graphics(input_bindings) => {
-                RecordedIndirectTarget::Graphics(build_recorded_draw_state(
-                    cmd,
-                    op_descriptor,
-                    variant,
-                    bound_sampler_heap,
-                    input_bindings,
-                ))
-            }
+            ValidatedIndirectKind::Graphics(input_bindings) => RecordedIndirectTarget::Graphics(
+                build_recorded_draw_state(cmd, op_descriptor, variant, bound_heaps, input_bindings),
+            ),
         };
         cmd.recorded_ops
             .push(RecordedCmdOp::ExecuteIndirect(Box::new(

@@ -10,7 +10,8 @@ use crate::ir_cfg::{is_float_scalar, is_int_scalar, type_lanes, type_scalar};
 use crate::ir_verify::DefSite;
 use crate::ir_verify_error::IrVerifyError;
 use crate::ir_verify_ops::{
-    check_non_void, require_pred_bool, require_scalar_int, verify_atomic_operands,
+    check_non_void, require_pred_bool, require_resource_ref, require_scalar_int,
+    verify_atomic_operands,
 };
 
 fn require_scalar_float(
@@ -115,6 +116,7 @@ fn verify_image_sample_and_gather(
 ) -> Result<(), IrVerifyError> {
     match &inst.op {
         IrOp::ImageSample {
+            texture,
             sampler,
             dim,
             coords,
@@ -123,6 +125,7 @@ fn verify_image_sample_and_gather(
             min_lod,
             ..
         } => {
+            require_resource_ref(defs, block, idx, *texture)?;
             require_sampler_ref(defs, block, idx, *sampler)?;
             require_lanes_and_kind(defs, block, idx, *coords, dim.coord_lanes(), true)?;
             match *lod {
@@ -158,6 +161,7 @@ fn verify_image_sample_and_gather(
             Ok(())
         }
         IrOp::ImageGather {
+            texture,
             sampler,
             dim,
             coords,
@@ -165,6 +169,7 @@ fn verify_image_sample_and_gather(
             offset,
             ..
         } => {
+            require_resource_ref(defs, block, idx, *texture)?;
             require_sampler_ref(defs, block, idx, *sampler)?;
             require_lanes_and_kind(defs, block, idx, *coords, dim.coord_lanes(), true)?;
             if let Some(d) = *dref {
@@ -189,35 +194,44 @@ pub(crate) fn verify_image_types(
         IrOp::ImageSample { .. } | IrOp::ImageGather { .. } => {
             verify_image_sample_and_gather(defs, block, idx, inst)
         }
-        IrOp::ImageQuerySize { lod, .. } => require_scalar_int(defs, block, idx, *lod),
+        IrOp::ImageQuerySize { texture, lod, .. } => {
+            require_resource_ref(defs, block, idx, *texture)?;
+            require_scalar_int(defs, block, idx, *lod)
+        }
         IrOp::ImageQueryLod {
+            texture,
             sampler,
             dim,
             coords,
-            ..
         } => {
+            require_resource_ref(defs, block, idx, *texture)?;
             require_sampler_ref(defs, block, idx, *sampler)?;
             require_lanes_and_kind(defs, block, idx, *coords, dim.coord_lanes(), true)
         }
         IrOp::ImageLoad {
+            texture,
             dim,
             coords,
             sample,
-            ..
-        } => verify_image_rw_coords(defs, block, idx, *dim, *coords, *sample),
+        } => {
+            require_resource_ref(defs, block, idx, *texture)?;
+            verify_image_rw_coords(defs, block, idx, *dim, *coords, *sample)
+        }
         IrOp::ImageStore {
+            texture,
             dim,
             coords,
             sample,
             value,
             predicate,
-            ..
         } => {
+            require_resource_ref(defs, block, idx, *texture)?;
             verify_image_rw_coords(defs, block, idx, *dim, *coords, *sample)?;
             check_non_void(defs, block, idx, *value)?;
             require_pred_bool(defs, block, idx, *predicate)
         }
         IrOp::ImageAtomic {
+            texture,
             dim,
             coords,
             sample,
@@ -225,19 +239,21 @@ pub(crate) fn verify_image_types(
             predicate,
             ..
         } => {
+            require_resource_ref(defs, block, idx, *texture)?;
             verify_image_rw_coords(defs, block, idx, *dim, *coords, *sample)?;
             require_image_atomic_scalar(defs, block, idx, *value)?;
             verify_atomic_operands(defs, block, idx, inst, *value, None, *predicate)
         }
         IrOp::ImageAtomicCompareExchange {
+            texture,
             dim,
             coords,
             sample,
             comparator,
             value,
             predicate,
-            ..
         } => {
+            require_resource_ref(defs, block, idx, *texture)?;
             verify_image_rw_coords(defs, block, idx, *dim, *coords, *sample)?;
             require_image_atomic_scalar(defs, block, idx, *value)?;
             verify_atomic_operands(

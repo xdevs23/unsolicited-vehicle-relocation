@@ -15,6 +15,7 @@ pub(crate) use crate::buffer_page_sync::{
 use crate::descriptor_table_cache::DescriptorTableCache;
 use crate::error::D3D12XError;
 use crate::global_va_table::recorded_ops_use_global_va_table;
+use crate::resource_heap_sync::collect_resource_heap_handles;
 use crate::state::{
     BoundIndexBuffer, BufferSource, CbvSrvUavDescriptor, ObjectTables, RecordedBufferImageCopy,
     RecordedCmdOp, RecordedDrawState, RecordedIndirectTarget, RootBindingView, RootViewSource,
@@ -50,6 +51,7 @@ struct FlushCollector<'a> {
     live_guest_mem: bool,
     by_buffer: HashMap<BufferHandle, usize>,
     pending: Vec<PendingBufferSync>,
+    raw_uma_heap_candidates: Vec<BufferFlushCandidate>,
 }
 
 impl FlushCollector<'_> {
@@ -151,13 +153,54 @@ impl FlushCollector<'_> {
         })
     }
 
-    fn push_global_va_buffers(
-        &mut self,
-        recorded_ops: &[RecordedCmdOp],
-    ) -> Result<(), D3D12XError> {
-        if !recorded_ops_use_global_va_table(self.tables, self.dev_handle, recorded_ops) {
-            return Ok(());
+    fn push_resource_heap_buffers(&mut self, heap_handles: &[u64]) -> Result<(), D3D12XError> {
+        for &heap_h in heap_handles {
+            if let Some(heap) = self.tables.descriptor_heaps.get(&heap_h) {
+                for &(resource_handle, offset, size) in heap.buffer_slots.values() {
+                    self.push_range(resource_handle, offset, (size > 0).then_some(size), true)?;
+                }
+            }
         }
+        Ok(())
+    }
+
+    fn push_raw_uma_heap_spans(&mut self) {
+        let Some(dev) = self.tables.devices.get(&self.dev_handle) else {
+            return;
+        };
+        let Some(gpu_device) = dev.gpu_device.as_ref() else {
+            return;
+        };
+        if dev.raw_uma_heap_buffers.is_empty() {
+            return;
+        }
+        for span in dev.raw_uma_heap_buffers.spans() {
+            let end_page = span.byte_size.div_ceil(BUFFER_SYNC_PAGE_SIZE);
+            if end_page == 0 {
+                continue;
+            }
+            let sync = dev.buffer_sync.get(&span.buffer);
+            let dirty_generation = sync.map_or(0, |s| s.dirty_generation);
+            let prev_digests = sync.map(|s| Arc::clone(&s.page_digests));
+            self.raw_uma_heap_candidates.push(BufferFlushCandidate {
+                gpu_device: Arc::clone(gpu_device),
+                gpu_buffer: span.buffer,
+                byte_size: span.byte_size,
+                dirty_generation,
+                prev_digests,
+                runs: vec![BufferPageRun {
+                    start_page: 0,
+                    end_page,
+                    upload: true,
+                    data: BufferRunData::LiveUma {
+                        base_addr: span.base_va,
+                    },
+                }],
+            });
+        }
+    }
+
+    fn push_global_va_buffers(&mut self) -> Result<(), D3D12XError> {
         let Some(dev) = self.tables.devices.get(&self.dev_handle) else {
             return Ok(());
         };
@@ -170,7 +213,8 @@ impl FlushCollector<'_> {
     }
 
     fn build_candidates(self) -> Result<Vec<BufferFlushCandidate>, D3D12XError> {
-        let mut candidates = Vec::with_capacity(self.pending.len());
+        let mut candidates =
+            Vec::with_capacity(self.pending.len() + self.raw_uma_heap_candidates.len());
         let dev_sync = self
             .tables
             .devices
@@ -238,6 +282,7 @@ impl FlushCollector<'_> {
                 });
             }
         }
+        candidates.extend(self.raw_uma_heap_candidates);
         Ok(candidates)
     }
 
@@ -370,11 +415,19 @@ pub(crate) fn snapshot_source_flushes(
         live_guest_mem,
         by_buffer: HashMap::new(),
         pending: Vec::new(),
+        raw_uma_heap_candidates: Vec::new(),
     };
     for op in recorded_ops {
         collector.push_op(op, desc_cache)?;
     }
-    collector.push_global_va_buffers(recorded_ops)?;
+    if recorded_ops_use_global_va_table(tables, dev_handle, recorded_ops) {
+        collector.push_global_va_buffers()?;
+    }
+    let heap_handles = collect_resource_heap_handles(tables, dev_handle, recorded_ops);
+    if !heap_handles.is_empty() {
+        collector.push_resource_heap_buffers(&heap_handles)?;
+        collector.push_raw_uma_heap_spans();
+    }
     Ok(SourceFlushSnapshot {
         candidates: collector.build_candidates()?,
     })

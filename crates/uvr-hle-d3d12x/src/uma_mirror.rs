@@ -9,6 +9,7 @@ use uvr_runtime_core::PhysicalPageStore;
 use crate::descriptor_table_cache::DescriptorTableCache;
 use crate::error::D3D12XError;
 use crate::global_va_table::collect_raw_uma_global_va_candidates;
+use crate::raw_uma_heap_buffers::collect_uncovered_resource_heap_raw_uma_slices;
 use crate::rectlist::expand_rectlist_vertices;
 use crate::state::{
     BoundIndexBuffer, BufferSource, CbvSrvUavDescriptor, ObjectTables, RecordedCmdOp,
@@ -16,8 +17,8 @@ use crate::state::{
 };
 use crate::state_services::D3D12XServices;
 use crate::uma_image_sync::{
-    ImageDigestCommit, PendingImageUpload, UmaImageCandidate, pack_uma_image_candidates,
-    snapshot_uma_image_candidates,
+    ImageDigestCommit, ImageUnreadableCommit, PendingImageUpload, UmaImageCandidate,
+    pack_uma_image_candidates, snapshot_uma_image_candidates,
 };
 use crate::uma_raw_pack::pack_raw_uma_slices;
 use crate::uma_read::{append_aligned_uma_slice, read_live_uma_bounded, read_live_uma_bytes};
@@ -67,6 +68,7 @@ pub(crate) struct PackedUmaStaging {
     pub rectlist_draws: HashMap<usize, u64>,
     pub image_uploads: Vec<PendingImageUpload>,
     pub image_digest_commits: Vec<ImageDigestCommit>,
+    pub image_unreadable_commits: Vec<ImageUnreadableCommit>,
 }
 
 pub(crate) struct UmaStagingPrep {
@@ -87,14 +89,14 @@ struct RectlistCandidate {
 }
 
 pub(crate) struct UmaStagingSnapshot {
-    gpu_device: Arc<dyn GraphicsDevice>,
+    pub(crate) gpu_device: Arc<dyn GraphicsDevice>,
     entry_align: usize,
     max_buffer_size: Option<u64>,
     raw_slices: BTreeSet<(u64, u64)>,
     root_view_vas: BTreeSet<u64>,
     global_va_raw_vas: BTreeSet<u64>,
     rectlist_candidates: Vec<RectlistCandidate>,
-    image_candidates: Vec<UmaImageCandidate>,
+    pub(crate) image_candidates: Vec<UmaImageCandidate>,
 }
 
 fn collect_table_raw_uma_slices(
@@ -371,8 +373,14 @@ pub(crate) fn snapshot_uma_staging(
         .ok()
         .filter(|a| a.is_power_of_two())
         .map_or(MIN_UMA_SLICE_ALIGN, |a| a.max(MIN_UMA_SLICE_ALIGN));
-    let (raw_slices, root_view_vas) =
+    let (mut raw_slices, root_view_vas) =
         collect_raw_uma_slices(tables, recorded_ops, live_guest_mem, desc_cache);
+    collect_uncovered_resource_heap_raw_uma_slices(
+        tables,
+        dev_handle,
+        recorded_ops,
+        &mut raw_slices,
+    );
     let global_va_raw_vas =
         collect_raw_uma_global_va_candidates(tables, dev_handle, recorded_ops, live_guest_mem);
     let rectlist_candidates = snapshot_rectlist_draws(tables, recorded_ops, live_guest_mem);
@@ -405,6 +413,21 @@ pub(crate) fn snapshot_uma_staging(
     }))
 }
 
+fn append_bounded_uma_va(
+    gpu_va: u64,
+    entry_align: usize,
+    page_store: Option<&dyn PhysicalPageStore>,
+    bytes: &mut Vec<u8>,
+) -> Result<Option<(u64, u64)>, D3D12XError> {
+    let Some(slice_bytes) = read_live_uma_bounded(gpu_va, MAX_ROOT_VIEW_UMA_BYTES, page_store)?
+    else {
+        return Ok(None);
+    };
+    let offset_u64 = append_aligned_uma_slice(bytes, entry_align, &slice_bytes)?;
+    let len_u64 = u64::try_from(slice_bytes.len()).map_err(|_| D3D12XError::OutOfMemory)?;
+    Ok(Some((offset_u64, len_u64)))
+}
+
 pub(crate) fn pack_uma_staging(
     services: &D3D12XServices,
     snapshot: UmaStagingSnapshot,
@@ -423,26 +446,21 @@ pub(crate) fn pack_uma_staging(
     )?;
     let mut root_view_entries = Vec::with_capacity(snapshot.root_view_vas.len());
     for gpu_va in snapshot.root_view_vas {
-        let Some(slice_bytes) = read_live_uma_bounded(gpu_va, MAX_ROOT_VIEW_UMA_BYTES, page_store)?
-        else {
-            if services.should_log_unreadable_root_view(gpu_va) {
-                eprintln!("uvr-hle-d3d12x: unreadable raw UMA root view VA 0x{gpu_va:x}");
-            }
-            continue;
-        };
-        let offset_u64 = append_aligned_uma_slice(&mut bytes, snapshot.entry_align, &slice_bytes)?;
-        let len_u64 = u64::try_from(slice_bytes.len()).map_err(|_| D3D12XError::OutOfMemory)?;
-        root_view_entries.push((gpu_va, (offset_u64, len_u64)));
+        if let Some(entry) =
+            append_bounded_uma_va(gpu_va, snapshot.entry_align, page_store, &mut bytes)?
+        {
+            root_view_entries.push((gpu_va, entry));
+        } else if services.should_log_unreadable_root_view(gpu_va) {
+            eprintln!("uvr-hle-d3d12x: unreadable raw UMA root view VA 0x{gpu_va:x}");
+        }
     }
     let mut global_va_raw_offsets = HashMap::with_capacity(snapshot.global_va_raw_vas.len());
     for gpu_va in snapshot.global_va_raw_vas {
-        let Some(slice_bytes) = read_live_uma_bounded(gpu_va, MAX_ROOT_VIEW_UMA_BYTES, page_store)?
-        else {
-            continue;
-        };
-        let offset_u64 = append_aligned_uma_slice(&mut bytes, snapshot.entry_align, &slice_bytes)?;
-        let len_u64 = u64::try_from(slice_bytes.len()).map_err(|_| D3D12XError::OutOfMemory)?;
-        global_va_raw_offsets.extend([(gpu_va, (offset_u64, len_u64))]);
+        if let Some(entry) =
+            append_bounded_uma_va(gpu_va, snapshot.entry_align, page_store, &mut bytes)?
+        {
+            global_va_raw_offsets.extend([(gpu_va, entry)]);
+        }
     }
     let rectlist_draws = pack_rectlist_candidates(
         snapshot.rectlist_candidates,
@@ -456,7 +474,8 @@ pub(crate) fn pack_uma_staging(
         page_store,
         &mut bytes,
     )?;
-    if bytes.is_empty() && images.digest_commits.is_empty() {
+    if bytes.is_empty() && images.digest_commits.is_empty() && images.unreadable_commits.is_empty()
+    {
         return Ok(None);
     }
     Ok(Some(UmaStagingPrep {
@@ -469,6 +488,7 @@ pub(crate) fn pack_uma_staging(
             rectlist_draws,
             image_uploads: images.uploads,
             image_digest_commits: images.digest_commits,
+            image_unreadable_commits: images.unreadable_commits,
         },
     }))
 }

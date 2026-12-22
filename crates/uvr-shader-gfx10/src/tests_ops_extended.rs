@@ -4,8 +4,8 @@ use uvr_registry_core::LayerStore;
 use uvr_shader_core::{
     AtomicOp, BinaryOp, BindingCount, ComparePredicate, DecodedContainer, ImageConstOffset,
     ImageDim, ImageOffset, ImageSampleLod, IrModule, IrOp, IrType, IsaLifterSlot, RegisterContract,
-    ResourceBinding, ResourceKind, SamplerRef, ScalarType, ShaderError, ShaderStage, UnaryOp,
-    WaveSize,
+    ResourceBinding, ResourceKind, ResourceRef, SamplerRef, ScalarType, ShaderError, ShaderStage,
+    UnaryOp, WaveSize,
 };
 
 use crate::register;
@@ -136,7 +136,7 @@ fn lifts_mimg_gather4_sample_dref_grad_bias_and_const_offset_without_dropping_se
     assert!(ops.iter().any(|i| matches!(
         i.op,
         IrOp::ImageGather {
-            texture_binding: 0,
+            texture: ResourceRef::Binding(0),
             sampler: SamplerRef::Binding(0),
             component: 1,
             dref: None,
@@ -147,7 +147,7 @@ fn lifts_mimg_gather4_sample_dref_grad_bias_and_const_offset_without_dropping_se
     assert!(ops.iter().any(|i| matches!(
         i.op,
         IrOp::ImageGather {
-            texture_binding: 0,
+            texture: ResourceRef::Binding(0),
             sampler: SamplerRef::Binding(0),
             component: 0,
             dref: None,
@@ -235,7 +235,7 @@ fn lifts_genuine_32bit_mubuf_atomics_and_rejects_64bit_atomics() {
         i.op,
         IrOp::BufferAtomic {
             op: AtomicOp::Add,
-            binding_index: 0,
+            buffer: ResourceRef::Binding(0),
             ..
         }
     )));
@@ -243,14 +243,14 @@ fn lifts_genuine_32bit_mubuf_atomics_and_rejects_64bit_atomics() {
         i.op,
         IrOp::BufferAtomic {
             op: AtomicOp::SMax,
-            binding_index: 0,
+            buffer: ResourceRef::Binding(0),
             ..
         }
     )));
     assert!(ops.iter().any(|i| matches!(
         i.op,
         IrOp::BufferAtomicCompareExchange {
-            binding_index: 0,
+            buffer: ResourceRef::Binding(0),
             ..
         }
     )));
@@ -351,7 +351,7 @@ fn lifts_mimg_dynamic_gather_offset_and_image_get_resinfo() {
             && matches!(
                 i.op,
                 IrOp::ImageQuerySize {
-                    texture_binding: 0,
+                    texture: ResourceRef::Binding(0),
                     dim: ImageDim::D2,
                     ..
                 }
@@ -360,7 +360,7 @@ fn lifts_mimg_dynamic_gather_offset_and_image_get_resinfo() {
     assert!(ops.iter().any(|i| matches!(
         i.op,
         IrOp::ImageQuerySize {
-            texture_binding: 0,
+            texture: ResourceRef::Binding(0),
             dim: ImageDim::D3,
             ..
         }

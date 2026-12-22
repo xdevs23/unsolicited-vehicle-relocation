@@ -30,6 +30,7 @@ pub(crate) struct PipelineLayoutRecord {
 
 pub(crate) struct PipelineLibraryRecord {
     pub(crate) pipeline: vk::Pipeline,
+    pub(crate) writes_depth_stencil: bool,
     pub(crate) active_builds: usize,
 }
 

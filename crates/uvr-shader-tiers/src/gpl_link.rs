@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use uvr_gfx_core::{
-    CompiledShaderStage, ContentDigest, DrawVariantKey, GfxError, GpuFeatureFlags, GraphicsDevice,
+    CompiledShaderStage, ContentDigest, DrawVariantKey, GfxError, GraphicsDevice,
     PipelineErrorKind, PipelineHandle, PipelineLayoutHandle, PipelineLibraryHandle,
     PipelineLibraryPart, PipelineLinkMode, PipelineStateDescriptor, PixelFormat, ShaderStage,
     StageBytecodeOwned, StageBytecodeRef,
@@ -13,7 +13,8 @@ use uvr_shader_core::VertexInputSemantic;
 use crate::cache::{LibraryKind, ResolverCache};
 use crate::cache_actor::{CacheStore, map_actor_ask_error};
 use crate::compile::{
-    CompiledStageEntry, build_pipeline_layout_desc, resolve_vertex_inputs, validate_graphics_stages,
+    CompiledStageEntry, LayoutHeapCaps, build_pipeline_layout_desc, resolve_vertex_inputs,
+    validate_graphics_stages,
 };
 use crate::keys::{
     emitted_stage_cache_key, fragment_output_key, fragment_shader_key, layout_cache_key,
@@ -304,7 +305,7 @@ pub(crate) struct GplFastLinkProbe {
     pub(crate) desc: Arc<PipelineStateDescriptor>,
     pub(crate) variant: DrawVariantKey,
     pub(crate) stage_keys: Vec<(ShaderStage, ContentDigest)>,
-    pub(crate) supports_mesh: bool,
+    pub(crate) heap_caps: LayoutHeapCaps,
 }
 
 pub(crate) fn can_fast_link_cached_gpl_in_cache(
@@ -337,7 +338,7 @@ pub(crate) fn can_fast_link_cached_gpl_in_cache(
     let Some(vs_digest) = vs_digest else {
         return Ok(false);
     };
-    let layout_desc = build_pipeline_layout_desc(&entry_refs, probe.supports_mesh)?;
+    let layout_desc = build_pipeline_layout_desc(&entry_refs, probe.heap_caps)?;
     let layout_digest = layout_cache_key(&layout_desc)?;
     if !cache.layouts.contains_key(&layout_digest) {
         return Ok(false);
@@ -434,7 +435,7 @@ pub(crate) fn can_fast_link_cached_gpl(
         desc: Arc::clone(desc),
         variant: variant.clone(),
         stage_keys,
-        supports_mesh: features.contains(GpuFeatureFlags::MESH_SHADERS),
+        heap_caps: LayoutHeapCaps::from_capabilities(device.capabilities()),
     };
     match cache.can_fast_link_gpl(probe) {
         Ok(Ok(ready)) => ready,

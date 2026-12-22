@@ -3,8 +3,8 @@
 use spirv::Op;
 use uvr_shader_core::{
     BlockId, EmissionErrorKind, ImageConstOffset, ImageDim, ImageOffset, ImageSampleLod,
-    IrErrorKind, IrOp, IrType, ResourceKind, ScalarType, ShaderError, ShaderStage, ValueId,
-    WaveSize,
+    IrErrorKind, IrOp, IrType, ResourceKind, ResourceRef, ScalarType, ShaderError, ShaderStage,
+    ValueId, WaveSize,
 };
 
 use crate::tests::{emit_via_registry, target_wave32_max, val, void_op};
@@ -119,7 +119,7 @@ fn rejects_illegal_image_dim_combinations_in_spirv_emitter() {
             None,
         ),
         IrOp::ImageGather {
-            texture_binding: 0,
+            texture: ResourceRef::Binding(0),
             sampler: uvr_shader_core::SamplerRef::Binding(0),
             dim: ImageDim::Cube,
             coords: ValueId(4),
@@ -128,7 +128,7 @@ fn rejects_illegal_image_dim_combinations_in_spirv_emitter() {
             offset: ImageOffset::Const([1, -1]),
         },
         IrOp::ImageGather {
-            texture_binding: 0,
+            texture: ResourceRef::Binding(0),
             sampler: uvr_shader_core::SamplerRef::Binding(0),
             dim: ImageDim::Cube,
             coords: ValueId(4),
@@ -137,7 +137,7 @@ fn rejects_illegal_image_dim_combinations_in_spirv_emitter() {
             offset: ImageOffset::Dynamic(ValueId(7)),
         },
         IrOp::ImageGather {
-            texture_binding: 0,
+            texture: ResourceRef::Binding(0),
             sampler: uvr_shader_core::SamplerRef::Binding(0),
             dim: ImageDim::D1Array,
             coords: ValueId(3),
@@ -146,7 +146,7 @@ fn rejects_illegal_image_dim_combinations_in_spirv_emitter() {
             offset: ImageOffset::None,
         },
         IrOp::ImageLoad {
-            texture_binding: 0,
+            texture: ResourceRef::Binding(0),
             dim: ImageDim::Cube,
             coords: ValueId(6),
             sample: None,
@@ -176,13 +176,13 @@ fn rejects_invalid_image_ir_coords_and_sample() {
             None,
         ),
         IrOp::ImageLoad {
-            texture_binding: 0,
+            texture: ResourceRef::Binding(0),
             dim: ImageDim::D2Msaa,
             coords: ValueId(5),
             sample: None,
         },
         IrOp::ImageLoad {
-            texture_binding: 0,
+            texture: ResourceRef::Binding(0),
             dim: ImageDim::D2,
             coords: ValueId(5),
             sample: Some(ValueId(1)),
@@ -228,7 +228,7 @@ fn rejects_conflicting_image_dims_on_same_binding() {
                 None,
             ),
             IrOp::ImageLoad {
-                texture_binding: 0,
+                texture: ResourceRef::Binding(0),
                 dim: ImageDim::D2Array,
                 coords: ValueId(6),
                 sample: None,
@@ -243,19 +243,19 @@ fn rejects_conflicting_image_dims_on_same_binding() {
                 None,
             ),
             IrOp::ImageQuerySize {
-                texture_binding: 0,
+                texture: ResourceRef::Binding(0),
                 dim: ImageDim::D3,
                 lod: ValueId(1),
             },
         ),
         (
             IrOp::ImageQuerySize {
-                texture_binding: 0,
+                texture: ResourceRef::Binding(0),
                 dim: ImageDim::D2,
                 lod: ValueId(1),
             },
             IrOp::ImageQuerySize {
-                texture_binding: 0,
+                texture: ResourceRef::Binding(0),
                 dim: ImageDim::D2Array,
                 lod: ValueId(1),
             },
@@ -323,7 +323,7 @@ fn dual_binding_zero_prelude(
             ),
         ),
         void_op(IrOp::ImageStore {
-            texture_binding: 0,
+            texture: ResourceRef::Binding(0),
             dim: storage_dim,
             coords: storage_coords,
             sample: None,
@@ -342,7 +342,7 @@ fn dual_binding_zero_instructions() -> Vec<uvr_shader_core::IrInst> {
             6,
             color_ty,
             IrOp::ImageLoad {
-                texture_binding: 0,
+                texture: ResourceRef::Binding(0),
                 dim: ImageDim::D2Array,
                 coords: ValueId(4),
                 sample: None,
@@ -352,7 +352,7 @@ fn dual_binding_zero_instructions() -> Vec<uvr_shader_core::IrInst> {
             7,
             color_ty,
             IrOp::ImageLoad {
-                texture_binding: 0,
+                texture: ResourceRef::Binding(0),
                 dim: ImageDim::D2,
                 coords: ValueId(3),
                 sample: None,
@@ -362,7 +362,7 @@ fn dual_binding_zero_instructions() -> Vec<uvr_shader_core::IrInst> {
             8,
             size_ty,
             IrOp::ImageQuerySize {
-                texture_binding: 0,
+                texture: ResourceRef::Binding(0),
                 dim: ImageDim::D2Array,
                 lod: ValueId(1),
             },
@@ -371,7 +371,7 @@ fn dual_binding_zero_instructions() -> Vec<uvr_shader_core::IrInst> {
             9,
             size_ty,
             IrOp::ImageQuerySize {
-                texture_binding: 0,
+                texture: ResourceRef::Binding(0),
                 dim: ImageDim::D2,
                 lod: ValueId(1),
             },
@@ -412,7 +412,7 @@ fn disambiguates_image_load_and_query_when_sampled_and_storage_share_binding_wit
         10,
         vec_ty(4, ScalarType::U32),
         IrOp::ImageQuerySize {
-            texture_binding: 0,
+            texture: ResourceRef::Binding(0),
             dim: ImageDim::D3,
             lod: ValueId(1),
         },
@@ -448,7 +448,7 @@ fn rejects_ambiguous_image_load_and_query_when_sampled_and_storage_share_binding
             6,
             vec_ty(4, ScalarType::F32),
             IrOp::ImageLoad {
-                texture_binding: 0,
+                texture: ResourceRef::Binding(0),
                 dim: ImageDim::D2,
                 coords: ValueId(3),
                 sample: None,
@@ -458,7 +458,7 @@ fn rejects_ambiguous_image_load_and_query_when_sampled_and_storage_share_binding
             6,
             vec_ty(4, ScalarType::U32),
             IrOp::ImageQuerySize {
-                texture_binding: 0,
+                texture: ResourceRef::Binding(0),
                 dim: ImageDim::D2,
                 lod: ValueId(1),
             },

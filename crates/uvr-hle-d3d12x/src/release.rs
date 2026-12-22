@@ -3,24 +3,45 @@
 use std::sync::Arc;
 
 use uvr_bridge_abi::ComInterfaceId;
-use uvr_gfx_core::{BufferHandle, GraphicsDevice, ImageHandle, SamplerHeapSetHandle};
+use uvr_gfx_core::{
+    BufferHandle, GraphicsDevice, ImageHandle, ResourceHeapSetHandle, ResourceHeapUpdate,
+    SamplerHeapSetHandle,
+};
 use uvr_runtime_core::HostFreeRequest;
 
 use crate::abi::{
     D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, D3D12_DESCRIPTOR_HEAP_TYPE_DSV,
     D3D12_DESCRIPTOR_HEAP_TYPE_RTV, D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER,
 };
+use crate::resource_heap_sync::{
+    cleanup_removed_descriptor_heap_refs, collect_gpu_handle_heap_clears,
+    evict_destroyed_resource_from_heaps,
+};
 use crate::resource_image::{release_buffer_ref, release_image_ref};
 use crate::state::{DeviceState, ObjectTables};
 
 pub(crate) struct ResourceGpuCleanup {
     pub(crate) device: Arc<dyn GraphicsDevice>,
+    pub(crate) heap_clears: Vec<(u64, ResourceHeapSetHandle, Vec<ResourceHeapUpdate>)>,
     pub(crate) buffer: Option<BufferHandle>,
     pub(crate) image: Option<ImageHandle>,
 }
 
 impl ResourceGpuCleanup {
-    pub(crate) fn destroy(&self) {
+    pub(crate) fn destroy(&self) -> Vec<(u64, Vec<u32>)> {
+        let mut cleared = Vec::new();
+        for (heap_handle, set_handle, updates) in &self.heap_clears {
+            match self.device.update_resource_heap_set(*set_handle, updates) {
+                Ok(()) => {
+                    cleared.push((*heap_handle, updates.iter().map(|u| u.index).collect()));
+                }
+                Err(err) => {
+                    eprintln!(
+                        "uvr-hle-d3d12x: clear GPU resource heap slots on Release failed: {err}"
+                    );
+                }
+            }
+        }
         if let Some(buf_handle) = self.buffer
             && let Err(err) = self.device.destroy_buffer(buf_handle)
         {
@@ -31,14 +52,16 @@ impl ResourceGpuCleanup {
         {
             eprintln!("uvr-hle-d3d12x: destroy GPU image on Release failed: {err}");
         }
+        cleared
     }
 }
 
 pub(crate) enum ReleaseCleanup {
     Resource(ResourceGpuCleanup),
-    SamplerHeapSet {
+    DescriptorHeapSet {
         device: Arc<dyn GraphicsDevice>,
-        handle: Option<SamplerHeapSetHandle>,
+        sampler_handle: Option<SamplerHeapSetHandle>,
+        resource_handle: Option<ResourceHeapSetHandle>,
     },
     Device {
         dev: Box<DeviceState>,
@@ -47,28 +70,42 @@ pub(crate) enum ReleaseCleanup {
 }
 
 impl ReleaseCleanup {
-    pub(crate) fn run(self) {
+    pub(crate) fn run(self) -> Vec<(u64, Vec<u32>)> {
         match self {
             Self::Resource(cleanup) => cleanup.destroy(),
-            Self::SamplerHeapSet { device, handle } => {
-                if let Some(handle) = handle
+            Self::DescriptorHeapSet {
+                device,
+                sampler_handle,
+                resource_handle,
+            } => {
+                if let Some(handle) = sampler_handle
                     && let Err(err) = device.destroy_sampler_heap_set(handle)
                 {
                     eprintln!(
                         "uvr-hle-d3d12x: destroy GPU sampler heap set on Release failed: {err}"
                     );
                 }
+                if let Some(handle) = resource_handle
+                    && let Err(err) = device.destroy_resource_heap_set(handle)
+                {
+                    eprintln!(
+                        "uvr-hle-d3d12x: destroy GPU resource heap set on Release failed: {err}"
+                    );
+                }
                 drop(device);
+                Vec::new()
             }
             Self::Device {
                 mut dev,
                 placed_resources,
             } => {
+                let mut cleared = Vec::new();
                 for cleanup in &placed_resources {
-                    cleanup.destroy();
+                    cleared.extend(cleanup.destroy());
                 }
                 dev.destroy_uma_staging();
                 drop(dev);
+                cleared
             }
         }
     }
@@ -106,6 +143,12 @@ pub(crate) fn remove_resource(tables: &mut ObjectTables, handle: u64) -> Release
     let mut destroy_buffer = res.gpu_buffer;
     let mut destroy_image = res.gpu_image;
     if let Some(dev) = tables.devices.get_mut(&res.device_handle) {
+        if res.gpu_va != 0
+            && let Some(handles) = dev.resources_by_gpu_va.get_mut(&res.gpu_va)
+        {
+            handles.retain(|&h| h != handle);
+            if handles.is_empty() && dev.resources_by_gpu_va.remove(&res.gpu_va).is_some() {}
+        }
         if let Some(key) = dev.placed_srv_image_keys.remove(&handle)
             && dev.placed_srv_images.remove(&key).is_none()
         {
@@ -154,12 +197,16 @@ pub(crate) fn remove_resource(tables: &mut ObjectTables, handle: u64) -> Release
             destroy_image = None;
         }
     }
+    evict_destroyed_resource_from_heaps(tables, res.device_handle, handle);
+    let heap_clears =
+        collect_gpu_handle_heap_clears(tables, res.device_handle, destroy_buffer, destroy_image);
     let cleanup = res
         .gpu_device
         .filter(|_| destroy_buffer.is_some() || destroy_image.is_some())
         .map(|device| {
             ReleaseCleanup::Resource(ResourceGpuCleanup {
                 device,
+                heap_clears,
                 buffer: destroy_buffer,
                 image: destroy_image,
             })
@@ -205,15 +252,36 @@ fn remove_device(tables: &mut ObjectTables, handle: u64) -> ReleaseOutcome {
         {
             destroy_image = None;
         }
+        let heap_clears =
+            collect_gpu_handle_heap_clears(tables, handle, destroy_buffer, destroy_image);
         if let Some(device) = res
             .gpu_device
             .filter(|_| destroy_buffer.is_some() || destroy_image.is_some())
         {
             placed_resources.push(ResourceGpuCleanup {
                 device,
+                heap_clears,
                 buffer: destroy_buffer,
                 image: destroy_image,
             });
+        }
+    }
+    if let Some(gpu_dev) = dev.gpu_device.as_ref() {
+        let extra_buffers = dev
+            .uma_staging_slots
+            .iter()
+            .map(|slot| slot.buffer)
+            .chain(dev.raw_uma_heap_buffers.spans().map(|span| span.buffer));
+        for buf in extra_buffers {
+            let heap_clears = collect_gpu_handle_heap_clears(tables, handle, Some(buf), None);
+            if !heap_clears.is_empty() {
+                placed_resources.push(ResourceGpuCleanup {
+                    device: Arc::clone(gpu_dev),
+                    heap_clears,
+                    buffer: None,
+                    image: None,
+                });
+            }
         }
     }
     ReleaseOutcome::with_cleanup(Some(ReleaseCleanup::Device {
@@ -228,10 +296,14 @@ fn remove_descriptor_heap(tables: &mut ObjectTables, handle: u64) -> ReleaseOutc
         return ReleaseOutcome::empty();
     };
     if let Some(dev) = tables.devices.get_mut(&heap.device_handle) {
+        cleanup_removed_descriptor_heap_refs(dev, handle, &heap);
         match heap.desc.heap_type {
             D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV => {
                 dev.cbv_srv_uav_views
                     .retain(|&h, _| h < heap.cpu_start || h >= heap.cpu_end);
+                dev.explicit_null_cbv_srv_uav_views
+                    .retain(|&h| h < heap.cpu_start || h >= heap.cpu_end);
+                dev.cbv_srv_uav_views_generation = dev.cbv_srv_uav_views_generation.wrapping_add(1);
             }
             D3D12_DESCRIPTOR_HEAP_TYPE_RTV => {
                 tables.fast_views.retain_rtv_views_outside(
@@ -254,11 +326,16 @@ fn remove_descriptor_heap(tables: &mut ObjectTables, handle: u64) -> ReleaseOutc
             _ => {}
         }
     }
-    let handle = heap.gpu_sampler_heap_set.take();
+    let sampler_handle = heap.gpu_sampler_heap_set.take();
+    let resource_handle = heap.gpu_resource_heap_set.take();
     let cleanup = heap
         .gpu_device
         .take()
-        .map(|device| ReleaseCleanup::SamplerHeapSet { device, handle });
+        .map(|device| ReleaseCleanup::DescriptorHeapSet {
+            device,
+            sampler_handle,
+            resource_handle,
+        });
     let host_free = heap
         .host_alloc
         .map(|(ptr, attributes)| HostFreeRequest { ptr, attributes });

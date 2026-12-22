@@ -5,8 +5,10 @@ use std::collections::{BTreeSet, HashMap};
 use uvr_runtime_core::PhysicalPageStore;
 
 use crate::error::D3D12XError;
-use crate::parallel_work::run_indexed_parallel;
-use crate::uma_read::{append_aligned_uma_slice, probe_live_uma_endpoints, read_live_uma_bytes};
+use crate::parallel_work::{run_indexed_parallel, worker_count};
+use crate::uma_read::{
+    LiveUmaReadabilityMap, append_aligned_uma_slice, probe_live_uma_range, read_live_uma_bytes,
+};
 
 struct RawUmaSpan {
     start: u64,
@@ -27,8 +29,7 @@ fn coalesce_readable_raw_spans(
 ) -> Result<Vec<RawUmaSpan>, D3D12XError> {
     debug_assert!(entry_align.is_power_of_two());
     let align_u64 = u64::try_from(entry_align).map_err(|_| D3D12XError::OutOfMemory)?;
-    let mut aligned_spans: Vec<RawUmaSpan> = Vec::new();
-    let mut unaligned_spans: Vec<RawUmaSpan> = Vec::new();
+    let mut candidates: Vec<(u64, u64, usize, u64)> = Vec::with_capacity(raw_slices.len());
     for &(gpu_va, size) in raw_slices {
         if size == 0 || max_buffer_size.is_some_and(|max| size > max) {
             continue;
@@ -39,29 +40,49 @@ fn coalesce_readable_raw_spans(
         let Some(end) = gpu_va.checked_add(size) else {
             continue;
         };
-        if !probe_live_uma_endpoints(gpu_va, len, page_store)? {
-            continue;
+        candidates.push((gpu_va, size, len, end));
+    }
+    if candidates.is_empty() {
+        return Ok(Vec::new());
+    }
+    let readability = LiveUmaReadabilityMap::snapshot(page_store)?;
+    let chunk_size = candidates.len().div_ceil(worker_count().get()).max(1);
+    let chunks: Vec<&[(u64, u64, usize, u64)]> = candidates.chunks(chunk_size).collect();
+    let readable_chunks = run_indexed_parallel(&chunks, |chunk| {
+        let mut flags = Vec::with_capacity(chunk.len());
+        for &(gpu_va, _, len, _) in *chunk {
+            flags.push(probe_live_uma_range(gpu_va, len, page_store, &readability)?);
         }
-        if !gpu_va.is_multiple_of(align_u64) {
-            unaligned_spans.push(RawUmaSpan {
-                start: gpu_va,
-                end,
-                slices: vec![(gpu_va, size)],
-            });
-            continue;
-        }
-        if let Some(last) = aligned_spans.last_mut()
-            && gpu_va <= last.end
-            && isize::try_from(last.end.max(end) - last.start).is_ok()
-        {
-            last.end = last.end.max(end);
-            last.slices.push((gpu_va, size));
-        } else {
-            aligned_spans.push(RawUmaSpan {
-                start: gpu_va,
-                end,
-                slices: vec![(gpu_va, size)],
-            });
+        Ok(flags)
+    })?;
+    let mut aligned_spans: Vec<RawUmaSpan> = Vec::new();
+    let mut unaligned_spans: Vec<RawUmaSpan> = Vec::new();
+    for (chunk, flags) in chunks.into_iter().zip(readable_chunks) {
+        for (&(gpu_va, size, _, end), readable) in chunk.iter().zip(flags) {
+            if !readable {
+                continue;
+            }
+            if !gpu_va.is_multiple_of(align_u64) {
+                unaligned_spans.push(RawUmaSpan {
+                    start: gpu_va,
+                    end,
+                    slices: vec![(gpu_va, size)],
+                });
+                continue;
+            }
+            if let Some(last) = aligned_spans.last_mut()
+                && gpu_va <= last.end
+                && isize::try_from(last.end.max(end) - last.start).is_ok()
+            {
+                last.end = last.end.max(end);
+                last.slices.push((gpu_va, size));
+            } else {
+                aligned_spans.push(RawUmaSpan {
+                    start: gpu_va,
+                    end,
+                    slices: vec![(gpu_va, size)],
+                });
+            }
         }
     }
     aligned_spans.extend(unaligned_spans);

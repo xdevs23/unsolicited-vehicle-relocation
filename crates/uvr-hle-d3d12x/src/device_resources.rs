@@ -178,6 +178,14 @@ fn register_allocated_resource(
         }
         return Err(err);
     }
+    if gpu_va != 0
+        && let Some(dev) = tables.devices.get_mut(&device_handle)
+    {
+        dev.resources_by_gpu_va
+            .entry(gpu_va)
+            .or_default()
+            .push(handle);
+    }
     tables.fast_views.insert_resource(
         handle,
         ResourceFastInfo {

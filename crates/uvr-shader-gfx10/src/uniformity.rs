@@ -2,7 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use uvr_shader_core::{BlockId, IndexUniformity, IrBlock, IrOp, SamplerRef, ValueId};
+use uvr_shader_core::{BlockId, IndexUniformity, IrBlock, IrOp, ResourceRef, SamplerRef, ValueId};
 
 struct ControlDependence {
     block_to_idx: HashMap<BlockId, usize>,
@@ -271,7 +271,20 @@ fn is_draw_uniform_value(
     true
 }
 
-pub fn resolve_sampler_heap_uniformity(blocks: &mut [IrBlock]) {
+fn resolve_heap_index_uniformity(
+    index: ValueId,
+    uniformity: &mut IndexUniformity,
+    def_refs: &HashMap<ValueId, &IrOp>,
+    cd: &ControlDependence,
+) {
+    *uniformity = if is_draw_uniform_value(index, def_refs, cd) {
+        IndexUniformity::DrawUniform
+    } else {
+        IndexUniformity::NonUniform
+    };
+}
+
+pub fn resolve_heap_uniformity(blocks: &mut [IrBlock]) {
     let cd = ControlDependence::build(blocks);
     let mut defs: HashMap<ValueId, IrOp> = HashMap::new();
     let mut duplicate_defs: HashSet<ValueId> = HashSet::new();
@@ -292,17 +305,33 @@ pub fn resolve_sampler_heap_uniformity(blocks: &mut [IrBlock]) {
     let def_refs: HashMap<ValueId, &IrOp> = defs.iter().map(|(&k, v)| (k, v)).collect();
     for block in blocks.iter_mut() {
         for inst in &mut block.instructions {
-            let (IrOp::ImageSample { sampler, .. } | IrOp::ImageGather { sampler, .. }) =
-                &mut inst.op
-            else {
-                continue;
+            let (res_ref, samp_ref) = match &mut inst.op {
+                IrOp::BufferLoad { buffer, .. }
+                | IrOp::BufferStride { buffer, .. }
+                | IrOp::BufferStore { buffer, .. }
+                | IrOp::BufferAtomic { buffer, .. }
+                | IrOp::BufferAtomicCompareExchange { buffer, .. } => (Some(buffer), None),
+                IrOp::ImageSample {
+                    texture, sampler, ..
+                }
+                | IrOp::ImageGather {
+                    texture, sampler, ..
+                }
+                | IrOp::ImageQueryLod {
+                    texture, sampler, ..
+                } => (Some(texture), Some(sampler)),
+                IrOp::ImageQuerySize { texture, .. }
+                | IrOp::ImageLoad { texture, .. }
+                | IrOp::ImageStore { texture, .. }
+                | IrOp::ImageAtomic { texture, .. }
+                | IrOp::ImageAtomicCompareExchange { texture, .. } => (Some(texture), None),
+                _ => (None, None),
             };
-            if let SamplerRef::Heap { index, uniformity } = sampler {
-                *uniformity = if is_draw_uniform_value(*index, &def_refs, &cd) {
-                    IndexUniformity::DrawUniform
-                } else {
-                    IndexUniformity::NonUniform
-                };
+            if let Some(ResourceRef::Heap { index, uniformity }) = res_ref {
+                resolve_heap_index_uniformity(*index, uniformity, &def_refs, &cd);
+            }
+            if let Some(SamplerRef::Heap { index, uniformity }) = samp_ref {
+                resolve_heap_index_uniformity(*index, uniformity, &def_refs, &cd);
             }
         }
     }

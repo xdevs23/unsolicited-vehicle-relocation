@@ -7,8 +7,13 @@ use uvr_gfx_core::{
     SubmissionTicket,
 };
 
+use crate::buffer_stride_table::destroy_buffer_stride_table_buffer;
 use crate::error::D3D12XError;
-use crate::state::{D3D12XInner, ObjectTables, UmaStagingSlot, UmaStagingSlotState};
+use crate::global_va_table::destroy_global_va_table_buffers;
+use crate::raw_uma_heap_buffers::destroy_raw_uma_heap_buffer;
+use crate::state::{
+    D3D12XInner, DeviceState, ObjectTables, UmaStagingSlot, UmaStagingSlotState, evict_map_key,
+};
 
 fn is_slot_idle(
     gpu_device: &dyn GraphicsDevice,
@@ -212,6 +217,33 @@ impl Drop for UmaStagingReservationGuard<'_> {
 pub(crate) fn destroy_uma_staging_buffer(gpu_device: &dyn GraphicsDevice, buffer: BufferHandle) {
     if let Err(err) = gpu_device.destroy_buffer(buffer) {
         eprintln!("uvr-hle-d3d12x: destroy UMA staging buffer failed: {err}");
+    }
+}
+
+pub(crate) fn destroy_device_uma_staging(dev: &mut DeviceState) {
+    let slots = std::mem::take(&mut dev.uma_staging_slots);
+    for slot in &slots {
+        dev.evict_buffer_bda(slot.buffer);
+    }
+    let raw_uma_heap_bufs = dev.raw_uma_heap_buffers.take_all_buffers();
+    for &buf in &raw_uma_heap_bufs {
+        dev.evict_buffer_bda(buf);
+        evict_map_key(&mut dev.buffer_refcounts, &buf);
+        evict_map_key(&mut dev.buffer_sync, &buf);
+    }
+    let va_table_bufs = dev.global_va_table.take_all_buffers();
+    let stride_table_bufs = dev.buffer_stride_table.take_all_buffers();
+    if let Some(gpu_dev) = dev.gpu_device.as_ref() {
+        for slot in slots {
+            destroy_uma_staging_buffer(gpu_dev.as_ref(), slot.buffer);
+        }
+        for buf in raw_uma_heap_bufs {
+            destroy_raw_uma_heap_buffer(gpu_dev.as_ref(), buf);
+        }
+        destroy_global_va_table_buffers(gpu_dev.as_ref(), &va_table_bufs);
+        for buf in stride_table_bufs {
+            destroy_buffer_stride_table_buffer(gpu_dev.as_ref(), buf);
+        }
     }
 }
 

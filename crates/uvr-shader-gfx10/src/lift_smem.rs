@@ -1,20 +1,19 @@
 // SPDX-License-Identifier: MIT
 
-use uvr_shader_core::{
-    BlockId, IrErrorKind, IrOp, IrType, ScalarType, ShaderError, resource_heap_fallback_binding,
-};
+use uvr_shader_core::{BlockId, IrErrorKind, IrOp, IrType, ScalarType, ShaderError};
 
-use crate::descriptor_flow::ResolvedBindings;
+use crate::descriptor_flow::DescriptorHeapKind;
 use crate::descriptor_track::{
     DescriptorFetchKind, record_descriptor_slots, smem_is_cache_op, smem_load_dwords,
     smem_uses_buffer_descriptor,
 };
 use crate::lift::LiftContext;
-use crate::lift_dispatch::dispatch_bindings;
+use crate::lift_bindings::ResourceChoices;
+use crate::lift_dispatch::dispatch_resource;
 use crate::lift_global::try_lift_smem_global_load;
 use crate::lift_mem::{add_byte_stride, add_u32};
 use crate::operand::{SMEM_SOFFSET_M0, SMEM_SOFFSET_NULL, ScalarDst};
-use crate::root_user_data::lift_sampler_heap_fetch;
+use crate::root_user_data::lift_heap_fetch;
 use crate::ssa::RegKey;
 
 pub struct SmemArgs {
@@ -36,7 +35,7 @@ fn try_lift_smem_descriptor_fetch(
         return Ok(false);
     };
     if ctx.descriptor_flow.is_sampler_heap_fetch(pc) {
-        lift_sampler_heap_fetch(ctx, block, args, dst, dwords)?;
+        lift_heap_fetch(ctx, block, args, dst, dwords, DescriptorHeapKind::Sampler)?;
         return Ok(true);
     }
     if let Some(info) = ctx.descriptor_flow.table_fetch_info(ctx.cur_cfg_block, pc) {
@@ -75,7 +74,7 @@ fn try_lift_smem_descriptor_fetch(
         return Ok(true);
     }
     if ctx.descriptor_flow.is_resource_heap_fetch(pc) {
-        ctx.clear_descriptor_slot_range(dst, dwords);
+        lift_heap_fetch(ctx, block, args, dst, dwords, DescriptorHeapKind::Resource)?;
         return Ok(true);
     }
     if let Some(kind) = ctx.descriptor_fetch_pcs.get(&pc).copied() {
@@ -138,41 +137,17 @@ pub fn lift_smem(
         }
     };
 
-    let bindings = if smem_uses_buffer_descriptor(args.op) {
-        ctx.resolve_descriptor_slots(pc, args.sbase, 4)?
+    let resource = if smem_uses_buffer_descriptor(args.op) {
+        ctx.resolve_resource(*cur_block, pc, args.sbase, 4)?
+    } else if let Some(known) = ctx.resolve_resource_if_known(*cur_block, pc, args.sbase, 2)? {
+        known
+    } else if try_lift_smem_global_load(ctx, *cur_block, args, base_reg, dwords, pc)? {
+        ctx.clear_descriptor_slot_range(base_reg, dwords);
+        return Ok(());
     } else {
-        match ctx.descriptor_flow.resolve_descriptor_bindings(
-            ctx.cur_cfg_block,
-            pc,
-            args.sbase,
-            2,
-        )? {
-            ResolvedBindings::Single(binding) => vec![binding],
-            ResolvedBindings::Multi(bindings) => bindings,
-            ResolvedBindings::Fallback => {
-                if ctx.descriptor_flow.is_resource_heap_descriptor(
-                    ctx.cur_cfg_block,
-                    pc,
-                    args.sbase,
-                    2,
-                ) {
-                    let binding = resource_heap_fallback_binding(u32::from(args.sbase / 4)).ok_or(
-                        ShaderError::InvalidIr {
-                            block: ctx.cur_cfg_block,
-                            reason: IrErrorKind::DescriptorBindingOverflow,
-                        },
-                    )?;
-                    vec![binding]
-                } else if let Some(&(slot, _)) = ctx.sgpr_descriptor_slot.get(&args.sbase) {
-                    vec![slot]
-                } else if try_lift_smem_global_load(ctx, *cur_block, args, base_reg, dwords, pc)? {
-                    ctx.clear_descriptor_slot_range(base_reg, dwords);
-                    return Ok(());
-                } else {
-                    vec![ctx.map_legacy_resource_slot(u32::from(args.sbase / 4))?]
-                }
-            }
-        }
+        ResourceChoices::Bindings(vec![
+            ctx.map_legacy_resource_slot(u32::from(args.sbase / 4))?,
+        ])
     };
 
     ctx.clear_descriptor_slot_range(base_reg, dwords);
@@ -188,26 +163,20 @@ pub fn lift_smem(
         let soff = ctx.ssa.read_reg(soff_reg, *cur_block);
         base_off = add_u32(ctx, *cur_block, base_off, soff);
     }
-    dispatch_bindings(
-        ctx,
-        cur_block,
-        args.sbase,
-        &bindings,
-        |ctx, blk, binding_index| {
-            for lane in 0..dwords {
-                let off = add_byte_stride(ctx, *blk, base_off, u32::from(lane) * 4);
-                let loaded = ctx.ssa.emit(
-                    *blk,
-                    IrType::Scalar(ScalarType::U32),
-                    IrOp::BufferLoad {
-                        binding_index,
-                        byte_offset: off,
-                    },
-                );
-                ctx.ssa
-                    .write_reg(RegKey::Sgpr(base_reg.wrapping_add(lane)), *blk, loaded);
-            }
-            Ok(())
-        },
-    )
+    dispatch_resource(ctx, cur_block, args.sbase, &resource, |ctx, blk, buffer| {
+        for lane in 0..dwords {
+            let off = add_byte_stride(ctx, *blk, base_off, u32::from(lane) * 4);
+            let loaded = ctx.ssa.emit(
+                *blk,
+                IrType::Scalar(ScalarType::U32),
+                IrOp::BufferLoad {
+                    buffer,
+                    byte_offset: off,
+                },
+            );
+            ctx.ssa
+                .write_reg(RegKey::Sgpr(base_reg.wrapping_add(lane)), *blk, loaded);
+        }
+        Ok(())
+    })
 }

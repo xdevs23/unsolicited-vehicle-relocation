@@ -9,7 +9,7 @@ use uvr_bridge_abi::{ComInterfaceId, clear_com_vtables};
 use uvr_gfx_core::{
     BindDescriptorsOp, DESCRIPTOR_BINDING_PARAM_STRIDE, DescriptorBindingWrite,
     DescriptorResourceRef, GraphicsBackendConsumer, PipelineResolverFactoryConsumer, RecordedGpuOp,
-    decode_resource_binding, resource_heap_fallback_binding,
+    decode_resource_binding,
 };
 use uvr_runtime_core::ComDispatcher;
 
@@ -445,10 +445,12 @@ fn run_two_table_draw(
 }
 
 #[test]
-fn resolver_populates_table_slot_limits_and_fallback_lanes_never_collide() {
-    let fallback_b = resource_heap_fallback_binding(0);
-    assert!(fallback_b.is_some());
-    assert_eq!(fallback_b.and_then(decode_resource_binding), None);
+fn resolver_populates_table_slot_limits_and_table_bindings_round_trip() {
+    assert_eq!(decode_resource_binding(0), Some((0, 0)));
+    assert_eq!(
+        decode_resource_binding(DESCRIPTOR_BINDING_PARAM_STRIDE + 1),
+        Some((1, 1))
+    );
 
     let bound_slots = run_two_table_draw(Some(500), Some(vec![(0, 3)]));
     assert_eq!(

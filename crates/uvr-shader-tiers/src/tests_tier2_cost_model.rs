@@ -110,7 +110,7 @@ impl IsaLifter for OptimizableLifter {
                 result: None,
                 result_type: IrType::Void,
                 op: IrOp::BufferStore {
-                    binding_index: 0,
+                    buffer: uvr_shader_core::ResourceRef::Binding(0),
                     byte_offset: ValueId(0),
                     value: ValueId(2),
                     predicate: None,

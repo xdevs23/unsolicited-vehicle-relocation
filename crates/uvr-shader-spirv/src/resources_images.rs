@@ -3,8 +3,9 @@
 use rspirv::dr::{Builder, Operand};
 use spirv::{Decoration, Dim, ImageFormat, StorageClass, Word};
 use uvr_shader_core::{
-    EmissionErrorKind, ImageDim, IrModule, ResourceBinding, ResourceKind, SAMPLER_HEAP_BINDING,
-    ScalarType, ShaderError,
+    EmissionErrorKind, ImageDim, IrModule, RESOURCE_HEAP_BINDING, RESOURCE_HEAP_SAMPLED_IMAGE_SET,
+    RESOURCE_HEAP_STORAGE_BUFFER_SET, RESOURCE_HEAP_STORAGE_IMAGE_SET, ResourceBinding,
+    ResourceKind, SAMPLER_HEAP_BINDING, ScalarType, ShaderError,
 };
 
 use crate::policy::LoweringPlan;
@@ -209,6 +210,146 @@ fn find_texture_binding(
         .find(|b| b.binding == idx && b.kind == kind)
 }
 
+pub fn declare_resource_heap_buffers(
+    builder: &mut Builder,
+    types: &mut TypeCache,
+    plan: &LoweringPlan,
+    res: &mut Resources,
+) {
+    if !plan.usage.resource_heap_buffers.is_used() {
+        return;
+    }
+    let u32_ty = types.scalar_ty(builder, ScalarType::U32);
+    let data_arr_id = builder.id();
+    let data_arr_ty = builder.type_runtime_array_id(Some(data_arr_id), u32_ty);
+    builder.decorate(
+        data_arr_ty,
+        Decoration::ArrayStride,
+        [Operand::LiteralBit32(4)],
+    );
+    let struct_id = builder.id();
+    let struct_ty = builder.type_struct_id(Some(struct_id), [data_arr_ty]);
+    builder.decorate(struct_ty, Decoration::Block, []);
+    builder.member_decorate(struct_ty, 0, Decoration::Offset, [Operand::LiteralBit32(0)]);
+
+    let heap_arr_id = builder.id();
+    let heap_arr_ty = builder.type_runtime_array_id(Some(heap_arr_id), struct_ty);
+    let ptr_ty = types.pointer_ty(builder, StorageClass::StorageBuffer, heap_arr_ty);
+    let var = builder.variable(ptr_ty, None, StorageClass::StorageBuffer, None);
+    builder.decorate(
+        var,
+        Decoration::DescriptorSet,
+        [Operand::LiteralBit32(RESOURCE_HEAP_STORAGE_BUFFER_SET)],
+    );
+    builder.decorate(
+        var,
+        Decoration::Binding,
+        [Operand::LiteralBit32(RESOURCE_HEAP_BINDING)],
+    );
+    if plan.usage.resource_heap_buffer_access == crate::policy_scan::BufferAccessMode::ReadOnly {
+        builder.decorate(var, Decoration::NonWritable, []);
+    }
+    res.interface_vars.push(var);
+    res.resource_heap_buffers = Some(var);
+}
+
+fn declare_resource_heap_images(
+    builder: &mut Builder,
+    types: &mut TypeCache,
+    plan: &LoweringPlan,
+    res: &mut Resources,
+) {
+    for &key in plan.usage.resource_heap_sampled_images.keys() {
+        let (spv_dim, arrayed, ms) = spirv_image_dim(key.dim);
+        let sampled_ty = types.scalar_ty(builder, key.sampled_scalar);
+        let depth = if key.uses_dref { 2 } else { 0 };
+        let image_ty = builder.type_image(
+            sampled_ty,
+            spv_dim,
+            depth,
+            arrayed,
+            ms,
+            1,
+            ImageFormat::Unknown,
+            None,
+        );
+        let sampled_image_ty = builder.type_sampled_image(image_ty);
+        let rarr_id = builder.id();
+        let rarr_ty = builder.type_runtime_array_id(Some(rarr_id), image_ty);
+        let ptr_ty = types.pointer_ty(builder, StorageClass::UniformConstant, rarr_ty);
+        let var = builder.variable(ptr_ty, None, StorageClass::UniformConstant, None);
+        builder.decorate(
+            var,
+            Decoration::DescriptorSet,
+            [Operand::LiteralBit32(RESOURCE_HEAP_SAMPLED_IMAGE_SET)],
+        );
+        builder.decorate(
+            var,
+            Decoration::Binding,
+            [Operand::LiteralBit32(RESOURCE_HEAP_BINDING)],
+        );
+        res.interface_vars.push(var);
+        res.resource_heap_sampled_images.extend([(
+            key,
+            SampledTextureVar {
+                var,
+                image_ty,
+                sampled_image_ty,
+                dim: key.dim,
+                sampled_scalar: key.sampled_scalar,
+            },
+        )]);
+    }
+
+    for &key in plan.usage.resource_heap_storage_images.keys() {
+        let (spv_dim, arrayed, ms) = spirv_image_dim(key.dim);
+        let effective_scalar = if key.is_atomic {
+            if key.sampled_scalar == ScalarType::U64 {
+                ScalarType::U64
+            } else {
+                ScalarType::U32
+            }
+        } else {
+            key.sampled_scalar
+        };
+        let sampled_ty = types.scalar_ty(builder, effective_scalar);
+        let format = if key.is_atomic {
+            if effective_scalar == ScalarType::U64 {
+                ImageFormat::R64ui
+            } else {
+                ImageFormat::R32ui
+            }
+        } else {
+            ImageFormat::Unknown
+        };
+        let image_ty = builder.type_image(sampled_ty, spv_dim, 0, arrayed, ms, 2, format, None);
+        let rarr_id = builder.id();
+        let rarr_ty = builder.type_runtime_array_id(Some(rarr_id), image_ty);
+        let ptr_ty = types.pointer_ty(builder, StorageClass::UniformConstant, rarr_ty);
+        let var = builder.variable(ptr_ty, None, StorageClass::UniformConstant, None);
+        builder.decorate(
+            var,
+            Decoration::DescriptorSet,
+            [Operand::LiteralBit32(RESOURCE_HEAP_STORAGE_IMAGE_SET)],
+        );
+        builder.decorate(
+            var,
+            Decoration::Binding,
+            [Operand::LiteralBit32(RESOURCE_HEAP_BINDING)],
+        );
+        res.interface_vars.push(var);
+        res.resource_heap_storage_images.extend([(
+            key,
+            StorageTextureVar {
+                var,
+                image_ty,
+                dim: key.dim,
+                sampled_scalar: effective_scalar,
+            },
+        )]);
+    }
+}
+
 pub fn declare_images_and_samplers(
     builder: &mut Builder,
     types: &mut TypeCache,
@@ -298,5 +439,6 @@ pub fn declare_images_and_samplers(
         }
     }
 
+    declare_resource_heap_images(builder, types, plan, res);
     declare_samplers(builder, types, module, plan, res)
 }

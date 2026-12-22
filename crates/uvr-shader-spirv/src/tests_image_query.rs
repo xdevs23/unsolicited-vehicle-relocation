@@ -4,8 +4,9 @@ use rspirv::dr::Operand;
 use spirv::{Capability, ImageOperands, Op};
 use uvr_shader_core::{
     BinaryOp, BlockId, EmissionErrorKind, ImageConstOffset, ImageDim, ImageOffset, ImageSampleLod,
-    IrBlock, IrModule, IrOp, IrType, LoweringFeatureFlags, ResourceKind, RootArgumentLayout,
-    SamplerRef, ScalarType, ShaderError, ShaderStage, SubgroupOp, ValueId, WaveSize,
+    IrBlock, IrModule, IrOp, IrType, LoweringFeatureFlags, ResourceKind, ResourceRef,
+    RootArgumentLayout, SamplerRef, ScalarType, ShaderError, ShaderStage, SubgroupOp, ValueId,
+    WaveSize,
 };
 
 use crate::tests::{decode_spirv_module, emit_via_registry, target_wave32_max, val, void_op};
@@ -91,7 +92,7 @@ fn build_dynamic_gather_module() -> IrModule {
                     8,
                     vec4_t,
                     IrOp::ImageGather {
-                        texture_binding: 0,
+                        texture: ResourceRef::Binding(0),
                         sampler: uvr_shader_core::SamplerRef::Binding(0),
                         dim: ImageDim::D2,
                         coords: ValueId(7),
@@ -104,7 +105,7 @@ fn build_dynamic_gather_module() -> IrModule {
                     9,
                     vec4_t,
                     IrOp::ImageGather {
-                        texture_binding: 0,
+                        texture: ResourceRef::Binding(0),
                         sampler: uvr_shader_core::SamplerRef::Binding(0),
                         dim: ImageDim::D2,
                         coords: ValueId(7),
@@ -161,7 +162,7 @@ fn emits_valid_spirv_for_image_query_size_on_sampled_1d_2d_3d_and_storage() {
                     1,
                     uvec4_t,
                     IrOp::ImageQuerySize {
-                        texture_binding: 0,
+                        texture: ResourceRef::Binding(0),
                         dim: ImageDim::D1,
                         lod: ValueId(0),
                     },
@@ -170,7 +171,7 @@ fn emits_valid_spirv_for_image_query_size_on_sampled_1d_2d_3d_and_storage() {
                     2,
                     uvec4_t,
                     IrOp::ImageQuerySize {
-                        texture_binding: 1,
+                        texture: ResourceRef::Binding(1),
                         dim: ImageDim::D2,
                         lod: ValueId(0),
                     },
@@ -179,7 +180,7 @@ fn emits_valid_spirv_for_image_query_size_on_sampled_1d_2d_3d_and_storage() {
                     3,
                     uvec4_t,
                     IrOp::ImageQuerySize {
-                        texture_binding: 2,
+                        texture: ResourceRef::Binding(2),
                         dim: ImageDim::D3,
                         lod: ValueId(0),
                     },
@@ -188,7 +189,7 @@ fn emits_valid_spirv_for_image_query_size_on_sampled_1d_2d_3d_and_storage() {
                     4,
                     uvec4_t,
                     IrOp::ImageQuerySize {
-                        texture_binding: 3,
+                        texture: ResourceRef::Binding(3),
                         dim: ImageDim::D2,
                         lod: ValueId(0),
                     },
@@ -264,7 +265,7 @@ fn emits_and_validates_fragment_image_query_lod() {
                     2,
                     vec2_f32,
                     IrOp::ImageQueryLod {
-                        texture_binding: 0,
+                        texture: ResourceRef::Binding(0),
                         sampler: SamplerRef::Binding(1),
                         dim: ImageDim::D2Array,
                         coords: ValueId(1),
@@ -321,7 +322,7 @@ fn build_min_lod_fragment_module() -> IrModule {
             id,
             ty,
             IrOp::ImageSample {
-                texture_binding: 0,
+                texture: ResourceRef::Binding(0),
                 sampler: SamplerRef::Binding(0),
                 dim: ImageDim::D2,
                 coords: ValueId(2),

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 
-use uvr_shader_core::{ImageOffset, ImageSampleLod, IrOp, SamplerRef, ValueId};
+use uvr_shader_core::{ImageOffset, ImageSampleLod, IrOp, ResourceRef, SamplerRef, ValueId};
 
 fn map_opt_val(val: &mut Option<ValueId>, map: &mut impl FnMut(&mut ValueId)) {
     if let Some(inner) = val {
@@ -10,6 +10,12 @@ fn map_opt_val(val: &mut Option<ValueId>, map: &mut impl FnMut(&mut ValueId)) {
 
 fn map_sampler_ref(sampler: &mut SamplerRef, map: &mut impl FnMut(&mut ValueId)) {
     if let SamplerRef::Heap { index, .. } = sampler {
+        map(index);
+    }
+}
+
+fn map_resource_ref(resource: &mut ResourceRef, map: &mut impl FnMut(&mut ValueId)) {
+    if let ResourceRef::Heap { index, .. } = resource {
         map(index);
     }
 }
@@ -85,32 +91,55 @@ fn map_mem_rw(
 
 fn map_image_op(op: &mut IrOp, map: &mut impl FnMut(&mut ValueId)) {
     match op {
+        IrOp::ImageQuerySize { texture, lod, .. } => {
+            map_resource_ref(texture, map);
+            map(lod);
+        }
         IrOp::ImageQueryLod {
-            sampler, coords, ..
+            texture,
+            sampler,
+            coords,
+            ..
         } => {
+            map_resource_ref(texture, map);
             map_sampler_ref(sampler, map);
             map(coords);
         }
         IrOp::ImageSample {
+            texture,
             sampler,
             coords,
             lod,
             dref,
             min_lod,
             ..
-        } => map_image_sample(sampler, coords, lod, dref, min_lod, map),
+        } => {
+            map_resource_ref(texture, map);
+            map_image_sample(sampler, coords, lod, dref, min_lod, map);
+        }
         IrOp::ImageGather {
+            texture,
             sampler,
             coords,
             dref,
             offset,
             ..
-        } => map_image_gather(sampler, coords, dref, offset, map),
-        IrOp::ImageLoad { coords, sample, .. } => {
+        } => {
+            map_resource_ref(texture, map);
+            map_image_gather(sampler, coords, dref, offset, map);
+        }
+        IrOp::ImageLoad {
+            texture,
+            coords,
+            sample,
+            ..
+        } => {
+            map_resource_ref(texture, map);
             map(coords);
             map_opt_val(sample, map);
         }
         IrOp::ImageStore {
+            texture,
             coords,
             sample,
             value,
@@ -118,26 +147,42 @@ fn map_image_op(op: &mut IrOp, map: &mut impl FnMut(&mut ValueId)) {
             ..
         }
         | IrOp::ImageAtomic {
+            texture,
             coords,
             sample,
             value,
             predicate,
             ..
-        } => map_image_rw(coords, sample, None, value, predicate, map),
+        } => {
+            map_resource_ref(texture, map);
+            map_image_rw(coords, sample, None, value, predicate, map);
+        }
         IrOp::ImageAtomicCompareExchange {
+            texture,
             coords,
             sample,
             comparator,
             value,
             predicate,
             ..
-        } => map_image_rw(coords, sample, Some(comparator), value, predicate, map),
+        } => {
+            map_resource_ref(texture, map);
+            map_image_rw(coords, sample, Some(comparator), value, predicate, map);
+        }
         _ => {}
     }
 }
 
 fn map_mem_and_image_op(op: &mut IrOp, map: &mut impl FnMut(&mut ValueId)) {
     match op {
+        IrOp::BufferLoad {
+            buffer,
+            byte_offset,
+        } => {
+            map_resource_ref(buffer, map);
+            map(byte_offset);
+        }
+        IrOp::BufferStride { buffer, .. } => map_resource_ref(buffer, map),
         IrOp::StoreOutput {
             value, predicate, ..
         }
@@ -156,18 +201,22 @@ fn map_mem_and_image_op(op: &mut IrOp, map: &mut impl FnMut(&mut ValueId)) {
             map_opt_val(predicate, map);
         }
         IrOp::BufferStore {
+            buffer,
             byte_offset,
             value,
             predicate,
-            ..
         }
         | IrOp::BufferAtomic {
+            buffer,
             byte_offset,
             value,
             predicate,
             ..
+        } => {
+            map_resource_ref(buffer, map);
+            map_mem_rw(byte_offset, None, value, predicate, map);
         }
-        | IrOp::SharedStore {
+        IrOp::SharedStore {
             byte_offset,
             value,
             predicate,
@@ -190,13 +239,16 @@ fn map_mem_and_image_op(op: &mut IrOp, map: &mut impl FnMut(&mut ValueId)) {
             ..
         } => map_mem_rw(byte_offset, None, value, predicate, map),
         IrOp::BufferAtomicCompareExchange {
+            buffer,
             byte_offset,
             comparator,
             value,
             predicate,
-            ..
+        } => {
+            map_resource_ref(buffer, map);
+            map_mem_rw(byte_offset, Some(comparator), value, predicate, map);
         }
-        | IrOp::SharedAtomicCompareExchange {
+        IrOp::SharedAtomicCompareExchange {
             byte_offset,
             comparator,
             value,
@@ -215,7 +267,6 @@ fn map_mem_and_image_op(op: &mut IrOp, map: &mut impl FnMut(&mut ValueId)) {
 pub fn map_uses_in_op(op: &mut IrOp, map: &mut impl FnMut(&mut ValueId)) {
     match op {
         IrOp::Const { .. }
-        | IrOp::BufferStride { .. }
         | IrOp::LoadRootConstant { .. }
         | IrOp::LoadInput { .. }
         | IrOp::LoadBuiltIn { .. }
@@ -230,12 +281,8 @@ pub fn map_uses_in_op(op: &mut IrOp, map: &mut impl FnMut(&mut ValueId)) {
         | IrOp::Bitcast { value }
         | IrOp::Extract { vector: value, .. }
         | IrOp::BranchConditional { cond: value, .. }
-        | IrOp::BufferLoad {
-            byte_offset: value, ..
-        }
         | IrOp::GlobalLoad { addr: value }
-        | IrOp::SharedLoad { byte_offset: value }
-        | IrOp::ImageQuerySize { lod: value, .. } => map(value),
+        | IrOp::SharedLoad { byte_offset: value } => map(value),
         IrOp::Demote { predicate } => map_opt_val(predicate, map),
         IrOp::Binary { lhs, rhs, .. }
         | IrOp::Compare { lhs, rhs, .. }
@@ -288,7 +335,9 @@ pub fn map_uses_in_op(op: &mut IrOp, map: &mut impl FnMut(&mut ValueId)) {
                 map(v);
             }
         }
-        IrOp::StoreOutput { .. }
+        IrOp::BufferLoad { .. }
+        | IrOp::BufferStride { .. }
+        | IrOp::StoreOutput { .. }
         | IrOp::StoreBuiltIn { .. }
         | IrOp::StoreMeshPosition { .. }
         | IrOp::StoreMeshOutput { .. }
@@ -304,6 +353,7 @@ pub fn map_uses_in_op(op: &mut IrOp, map: &mut impl FnMut(&mut ValueId)) {
         | IrOp::SharedAtomicCompareExchange { .. }
         | IrOp::ImageSample { .. }
         | IrOp::ImageGather { .. }
+        | IrOp::ImageQuerySize { .. }
         | IrOp::ImageQueryLod { .. }
         | IrOp::ImageLoad { .. }
         | IrOp::ImageStore { .. }

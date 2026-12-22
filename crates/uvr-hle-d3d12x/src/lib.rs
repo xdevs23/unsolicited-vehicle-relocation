@@ -98,12 +98,16 @@ mod queue_submit;
 mod queue_submit_prepare;
 mod queue_write_value;
 #[forbid(unsafe_code)]
+mod raw_uma_heap_buffers;
+#[forbid(unsafe_code)]
 mod rectlist;
 #[forbid(unsafe_code)]
 mod release;
 #[forbid(unsafe_code)]
 mod resource_alloc;
 mod resource_com;
+#[forbid(unsafe_code)]
+mod resource_heap_sync;
 #[forbid(unsafe_code)]
 mod resource_image;
 #[forbid(unsafe_code)]
@@ -205,7 +209,13 @@ mod tests_pso_metrics;
 mod tests_queue_sync;
 #[cfg(test)]
 #[forbid(unsafe_code)]
+mod tests_raw_uma_heap_buffers;
+#[cfg(test)]
+#[forbid(unsafe_code)]
 mod tests_render_pass_batching;
+#[cfg(test)]
+#[forbid(unsafe_code)]
+mod tests_resource_heap_sync;
 #[cfg(test)]
 #[forbid(unsafe_code)]
 mod tests_root_uma_and_upgrade;
@@ -248,6 +258,8 @@ mod tests_uma_skip;
 #[cfg(test)]
 #[forbid(unsafe_code)]
 mod tests_write_value;
+#[forbid(unsafe_code)]
+mod uma_image_chunks;
 #[forbid(unsafe_code)]
 mod uma_image_pack;
 #[forbid(unsafe_code)]

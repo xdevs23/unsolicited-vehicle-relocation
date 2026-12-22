@@ -23,9 +23,11 @@ use crate::queue_submit::{
 use crate::queue_submit_prepare::{
     snapshot_submit_prep_on_tables, translate_submit_execution_on_tables,
 };
+use crate::resource_heap_sync::commit_cleared_resource_heap_slots;
 use crate::tables_msg::{
     FenceQueryMsg, FenceSyncMsg, FenceTablesMsg, FenceWaitStep, QueueTablesMsg, SubmitTablesMsg,
 };
+use crate::uma_image_sync::{commit_uma_image_digests, commit_uma_unreadable_images};
 use crate::uma_staging_pool::{release_reserved_uma_staging, select_uma_staging_alloc_size};
 
 impl D3D12TablesActor {
@@ -158,6 +160,76 @@ impl D3D12TablesActor {
         }
     }
 
+    fn handle_submit_release_and_seq(&mut self, msg: SubmitTablesMsg) {
+        match msg {
+            SubmitTablesMsg::CommitSubmittedState { input, reply } => {
+                commit_submitted_state_on_tables(&mut self.tables, &input);
+                reply.send(());
+            }
+            SubmitTablesMsg::CommitUmaImageSync {
+                dev_handle,
+                digest_commits,
+                unreadable_commits,
+                reply,
+            } => {
+                if !digest_commits.is_empty() {
+                    commit_uma_image_digests(&mut self.tables, dev_handle, &digest_commits);
+                }
+                if !unreadable_commits.is_empty() {
+                    commit_uma_unreadable_images(&mut self.tables, dev_handle, &unreadable_commits);
+                }
+                reply.send(());
+            }
+            SubmitTablesMsg::CommitClearedResourceHeapSlots { cleared, reply } => {
+                commit_cleared_resource_heap_slots(&mut self.tables, &cleared);
+                reply.send(());
+            }
+            SubmitTablesMsg::ReleaseReservedUmaStaging {
+                dev_handle,
+                buffer,
+                reply,
+            } => {
+                release_reserved_uma_staging(&mut self.tables, dev_handle, buffer);
+                reply.send(());
+            }
+            SubmitTablesMsg::ReleaseGlobalVaTableReservation {
+                dev_handle,
+                token,
+                reply,
+            } => {
+                if let Some(dev) = self.tables.devices.get_mut(&dev_handle) {
+                    dev.global_va_table.release_reservation(token);
+                }
+                reply.send(());
+            }
+            SubmitTablesMsg::ReleaseBufferStrideTableReservation {
+                dev_handle,
+                token,
+                reply,
+            } => {
+                if let Some(dev) = self.tables.devices.get_mut(&dev_handle) {
+                    dev.buffer_stride_table.release_reservation(token);
+                }
+                reply.send(());
+            }
+            SubmitTablesMsg::GetQueueWriteSeq { handle, reply } => {
+                let seq = self
+                    .tables
+                    .command_queues
+                    .get(&handle)
+                    .map_or(0, |q| q.last_write_seq);
+                reply.send(seq);
+            }
+            SubmitTablesMsg::UpdateQueueWriteSeq { handle, seq, reply } => {
+                if let Some(queue) = self.tables.command_queues.get_mut(&handle) {
+                    queue.last_write_seq = queue.last_write_seq.max(seq);
+                }
+                reply.send(());
+            }
+            _ => {}
+        }
+    }
+
     pub(crate) fn handle_submit(&mut self, msg: SubmitTablesMsg) {
         match msg {
             SubmitTablesMsg::CollectExecuteCommandLists {
@@ -212,52 +284,7 @@ impl D3D12TablesActor {
                     completed_write_seq,
                 ));
             }
-            SubmitTablesMsg::CommitSubmittedState { input, reply } => {
-                commit_submitted_state_on_tables(&mut self.tables, &input);
-                reply.send(());
-            }
-            SubmitTablesMsg::ReleaseReservedUmaStaging {
-                dev_handle,
-                buffer,
-                reply,
-            } => {
-                release_reserved_uma_staging(&mut self.tables, dev_handle, buffer);
-                reply.send(());
-            }
-            SubmitTablesMsg::ReleaseGlobalVaTableReservation {
-                dev_handle,
-                token,
-                reply,
-            } => {
-                if let Some(dev) = self.tables.devices.get_mut(&dev_handle) {
-                    dev.global_va_table.release_reservation(token);
-                }
-                reply.send(());
-            }
-            SubmitTablesMsg::ReleaseBufferStrideTableReservation {
-                dev_handle,
-                token,
-                reply,
-            } => {
-                if let Some(dev) = self.tables.devices.get_mut(&dev_handle) {
-                    dev.buffer_stride_table.release_reservation(token);
-                }
-                reply.send(());
-            }
-            SubmitTablesMsg::GetQueueWriteSeq { handle, reply } => {
-                let seq = self
-                    .tables
-                    .command_queues
-                    .get(&handle)
-                    .map_or(0, |q| q.last_write_seq);
-                reply.send(seq);
-            }
-            SubmitTablesMsg::UpdateQueueWriteSeq { handle, seq, reply } => {
-                if let Some(queue) = self.tables.command_queues.get_mut(&handle) {
-                    queue.last_write_seq = queue.last_write_seq.max(seq);
-                }
-                reply.send(());
-            }
+            other => self.handle_submit_release_and_seq(other),
         }
     }
 

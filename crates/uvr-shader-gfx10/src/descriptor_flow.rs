@@ -186,6 +186,14 @@ const fn origin_reaches_sampler_heap_base(origin: &SgprOrigin) -> bool {
     }
 }
 
+const fn origin_reaches_resource_heap_base(origin: &SgprOrigin) -> bool {
+    match origin {
+        SgprOrigin::UserBase(UserSgprContent::ResourceHeapBase) => true,
+        SgprOrigin::Conflict(sources) => sources.contains(ConflictSources::RESOURCE_HEAP_BASE),
+        _ => false,
+    }
+}
+
 fn validate_smem_heap_fetch(
     block: BlockId,
     pc: usize,
@@ -204,17 +212,28 @@ fn validate_smem_heap_fetch(
     let lo = state
         .get(usize::from(sbase))
         .unwrap_or(&SgprOrigin::Unknown);
-    if !origin_reaches_sampler_heap_base(lo) {
+    let reaches_sampler = origin_reaches_sampler_heap_base(lo);
+    let reaches_resource = origin_reaches_resource_heap_base(lo);
+    if !reaches_sampler && !reaches_resource {
         return Ok(());
     }
     let hi = state
         .get(usize::from(sbase.saturating_add(1)))
         .unwrap_or(&SgprOrigin::Unknown);
-    let valid_base = *lo == SgprOrigin::UserBase(UserSgprContent::SamplerHeapBase)
-        && *hi == SgprOrigin::Const(0);
-    let valid_load = !smem_uses_buffer_descriptor(op)
-        && matches!(smem_load_dwords(op), 4 | 8)
-        && matches!(sdata, ScalarDst::Sgpr(_));
+    let valid_base = if reaches_sampler {
+        *lo == SgprOrigin::UserBase(UserSgprContent::SamplerHeapBase) && *hi == SgprOrigin::Const(0)
+    } else {
+        *lo == SgprOrigin::UserBase(UserSgprContent::ResourceHeapBase)
+            && matches!(hi, SgprOrigin::Const(_))
+    };
+    let dwords = smem_load_dwords(op);
+    let valid_dwords = if reaches_sampler {
+        matches!(dwords, 4 | 8)
+    } else {
+        matches!(dwords, 4 | 8 | 16)
+    };
+    let valid_load =
+        !smem_uses_buffer_descriptor(op) && valid_dwords && matches!(sdata, ScalarDst::Sgpr(_));
     if !valid_base || !valid_load {
         return Err(ShaderError::InvalidIr {
             block,

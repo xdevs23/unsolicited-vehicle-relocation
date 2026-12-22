@@ -3,15 +3,9 @@
 use std::collections::HashMap;
 
 use ash::vk;
-use uvr_gfx_core::{
-    BufferHandle, DescriptorBindingKind, GfxOperation, GpuCapabilities, ImageHandle,
-    IndexBufferBind, PipelineHandle, RecordedGpuOp, SamplerHeapSetHandle, SubmissionTicket,
-};
+use uvr_gfx_core::{GfxOperation, IndexBufferBind, PipelineHandle, RecordedGpuOp};
 
-use crate::buffer::BufferTable;
-use crate::command_barrier::{
-    ImageTransition, inter_submission_barrier, record_memory_barrier, transition_image_layout,
-};
+use crate::command_barrier::{inter_submission_barrier, record_memory_barrier};
 use crate::command_clear::{
     record_clear_color, record_clear_color_subresource, record_clear_depth_stencil,
     record_clear_depth_stencil_subresource,
@@ -21,183 +15,22 @@ use crate::command_indirect::{
     record_dispatch_indirect, record_draw_indexed_indirect, record_draw_indirect,
     record_draw_mesh_tasks, record_draw_mesh_tasks_indirect,
 };
+pub use crate::command_record_state::{
+    BufferDescriptorLimits, NullDescriptorSupport, RecordCommandArgs, RecordState,
+    RecordedBatchOutcome, ViewportCountMode,
+};
 use crate::command_render::{
     record_begin_rendering, record_begin_rendering_subresource, record_bind_vertex_buffers,
     record_push_constants,
 };
-use crate::command_timestamps::{SlotTimestamps, TimestampQueryConfig};
+use crate::command_timestamps::SlotTimestamps;
 use crate::command_transfer::{
     record_buffer_image_copy, record_copy_buffer, record_fill_buffer, record_image_copy,
     record_resolve_image,
 };
 use crate::command_viewport::record_dynamic_state_op;
-use crate::descriptor_arena::DescriptorPoolArena;
 use crate::error::VulkanError;
-use crate::image::ImageTable;
-use crate::pipeline_table::PipelineTable;
 use crate::queue_tickets::QueueTicketSet;
-use crate::sampler::{SamplerCache, SamplerDeviceCaps};
-use crate::sampler_heap_set::SamplerHeapSetPool;
-use crate::sync::CompletionEngine;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum NullDescriptorSupport {
-    Disabled,
-    Enabled,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ViewportCountMode {
-    FixedSingle,
-    DynamicWithCount,
-}
-
-impl ViewportCountMode {
-    #[must_use]
-    pub const fn is_dynamic(self) -> bool {
-        matches!(self, Self::DynamicWithCount)
-    }
-}
-
-impl NullDescriptorSupport {
-    #[must_use]
-    pub const fn is_enabled(self) -> bool {
-        matches!(self, Self::Enabled)
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct BufferDescriptorLimits {
-    pub min_uniform_offset_alignment: u64,
-    pub min_storage_offset_alignment: u64,
-    pub max_uniform_buffer_range: u64,
-    pub max_storage_buffer_range: u64,
-}
-
-impl BufferDescriptorLimits {
-    #[must_use]
-    pub const fn for_kind(self, kind: DescriptorBindingKind) -> Option<(u64, u64)> {
-        match kind {
-            DescriptorBindingKind::UniformBuffer => Some((
-                self.min_uniform_offset_alignment,
-                self.max_uniform_buffer_range,
-            )),
-            DescriptorBindingKind::StorageBuffer => Some((
-                self.min_storage_offset_alignment,
-                self.max_storage_buffer_range,
-            )),
-            DescriptorBindingKind::SampledTexture
-            | DescriptorBindingKind::StorageTexture
-            | DescriptorBindingKind::Sampler => None,
-        }
-    }
-}
-
-pub struct RecordCommandArgs<'a> {
-    pub device: &'a ash::Device,
-    pub mesh_shader: Option<&'a ash::ext::mesh_shader::Device>,
-    pub capabilities: &'a GpuCapabilities,
-    pub completion: &'a CompletionEngine,
-    pub cmd_buf: vk::CommandBuffer,
-    pub use_sync2: bool,
-    pub viewport_mode: ViewportCountMode,
-    pub null_descriptor: NullDescriptorSupport,
-    pub buffer_descriptor_limits: BufferDescriptorLimits,
-    pub transfer_only: bool,
-    pub default_sampler: vk::Sampler,
-    pub samplers: &'a mut SamplerCache,
-    pub sampler_caps: SamplerDeviceCaps,
-    pub sampler_heaps: &'a mut SamplerHeapSetPool,
-    pub descriptor_arena: &'a mut DescriptorPoolArena,
-    pub buffers: &'a BufferTable,
-    pub images: &'a mut ImageTable,
-    pub pipelines: &'a PipelineTable,
-    pub ops: &'a [RecordedGpuOp],
-    pub wait_tickets: &'a [SubmissionTicket],
-    pub timestamps: &'a mut SlotTimestamps,
-    pub timestamp_config: TimestampQueryConfig,
-    pub record_timestamps: bool,
-}
-
-pub struct RecordedBatchOutcome {
-    pub all_waits: QueueTicketSet,
-    pub touched_buffers: Vec<BufferHandle>,
-    pub touched_images: Vec<ImageHandle>,
-    pub touched_pipelines: Vec<PipelineHandle>,
-    pub touched_sampler_heaps: Vec<SamplerHeapSetHandle>,
-    pub final_layouts: HashMap<ImageHandle, vk::ImageLayout>,
-}
-
-pub struct RecordState<'a> {
-    pub device: &'a ash::Device,
-    pub mesh_shader: Option<&'a ash::ext::mesh_shader::Device>,
-    pub capabilities: &'a GpuCapabilities,
-    pub completion: &'a CompletionEngine,
-    pub cmd_buf: vk::CommandBuffer,
-    pub use_sync2: bool,
-    pub viewport_mode: ViewportCountMode,
-    pub null_descriptor: NullDescriptorSupport,
-    pub buffer_descriptor_limits: BufferDescriptorLimits,
-    pub transfer_only: bool,
-    pub default_sampler: vk::Sampler,
-    pub samplers: &'a mut SamplerCache,
-    pub sampler_caps: SamplerDeviceCaps,
-    pub sampler_heaps: &'a mut SamplerHeapSetPool,
-    pub descriptor_arena: &'a mut DescriptorPoolArena,
-    pub buffers: &'a BufferTable,
-    pub images: &'a mut ImageTable,
-    pub pipelines: &'a PipelineTable,
-    pub in_render_pass: bool,
-    pub all_waits: QueueTicketSet,
-    pub touched_buffers: Vec<BufferHandle>,
-    pub touched_images: Vec<ImageHandle>,
-    pub touched_pipelines: Vec<PipelineHandle>,
-    pub touched_sampler_heaps: Vec<SamplerHeapSetHandle>,
-    pub layouts: HashMap<ImageHandle, vk::ImageLayout>,
-}
-
-impl RecordState<'_> {
-    pub fn close_render_pass(&mut self) {
-        if self.in_render_pass {
-            // SAFETY: `self.cmd_buf` is recording inside an active dynamic rendering pass.
-            unsafe { self.device.cmd_end_rendering(self.cmd_buf) };
-            self.in_render_pass = false;
-        }
-    }
-
-    pub fn note_tickets(&mut self, tickets: QueueTicketSet) -> Result<(), VulkanError> {
-        self.all_waits
-            .merge(tickets.pending_tickets(self.completion)?);
-        Ok(())
-    }
-
-    pub fn current_layout(&self, handle: ImageHandle, stored: vk::ImageLayout) -> vk::ImageLayout {
-        self.layouts.get(&handle).copied().unwrap_or(stored)
-    }
-
-    pub fn transition_image(
-        &mut self,
-        handle: ImageHandle,
-        new_layout: vk::ImageLayout,
-    ) -> Result<(), VulkanError> {
-        let img = self.images.get(handle)?;
-        let old_layout = self.current_layout(handle, img.current_layout);
-        transition_image_layout(
-            self.device,
-            self.cmd_buf,
-            self.use_sync2,
-            self.transfer_only,
-            ImageTransition {
-                image: img.image,
-                aspect: img.aspect,
-                old_layout,
-                new_layout,
-            },
-        );
-        self.layouts.extend([(handle, new_layout)]);
-        Ok(())
-    }
-}
 
 pub(crate) const fn reject_if_transfer_only(transfer_only: bool) -> Result<(), VulkanError> {
     if transfer_only {
@@ -218,6 +51,9 @@ fn record_bind_pipeline(
     reject_if_transfer_only(rec.transfer_only)?;
     let bundle = rec.pipelines.lookup_pipeline_bundle(handle)?;
     rec.touched_pipelines.push(handle);
+    if bind_point == vk::PipelineBindPoint::GRAPHICS {
+        rec.bound_graphics_pipeline = Some(handle);
+    }
     // SAFETY: `rec.cmd_buf` is recording and `bundle.pipeline` is a live pipeline matching `bind_point`.
     unsafe {
         rec.device
@@ -402,7 +238,10 @@ pub fn record_command_ops(
     unsafe { args.device.begin_command_buffer(args.cmd_buf, &begin_info) }
         .map_err(|err| VulkanError::driver(GfxOperation::RecordCommands, err))?;
 
+    let dirty_heap_images = args.resource_heaps.dirty_heap_images_snapshot();
     let mut rec = RecordState {
+        alloc_ctx: args.alloc_ctx,
+        allocator: args.allocator,
         device: args.device,
         mesh_shader: args.mesh_shader,
         capabilities: args.capabilities,
@@ -417,17 +256,22 @@ pub fn record_command_ops(
         samplers: args.samplers,
         sampler_caps: args.sampler_caps,
         sampler_heaps: args.sampler_heaps,
+        resource_heaps: args.resource_heaps,
         descriptor_arena: args.descriptor_arena,
         buffers: args.buffers,
         images: args.images,
         pipelines: args.pipelines,
         in_render_pass: false,
+        bound_graphics_pipeline: None,
         all_waits: QueueTicketSet::from_slice(args.wait_tickets),
         touched_buffers: Vec::new(),
         touched_images: Vec::new(),
         touched_pipelines: Vec::new(),
         touched_sampler_heaps: Vec::new(),
+        touched_resource_heaps: Vec::new(),
         layouts: HashMap::new(),
+        dirty_heap_images,
+        flushed_pending_heap_images: HashMap::new(),
     };
 
     let mut ts_recorder = args.timestamps.prepare_for_batch(
@@ -475,7 +319,10 @@ pub fn record_command_ops(
         touched_images: rec.touched_images,
         touched_pipelines: rec.touched_pipelines,
         touched_sampler_heaps: rec.touched_sampler_heaps,
+        touched_resource_heaps: rec.touched_resource_heaps,
         final_layouts: rec.layouts,
+        dirty_heap_images: rec.dirty_heap_images,
+        flushed_pending_heap_images: rec.flushed_pending_heap_images,
     })
 }
 

@@ -266,7 +266,11 @@ pub(crate) fn resolve_source_flushes(
     page_store: Option<&dyn PhysicalPageStore>,
 ) -> Result<ResolvedSourceFlushes, D3D12XError> {
     let chunks = collect_sync_chunks(&snapshot.candidates, page_store, worker_count())?;
-    let resolved = run_indexed_parallel(&chunks, |chunk| resolve_chunk(chunk, page_store))?;
+    let batch_max_bytes = resolve::detect_live_uma_batch_max_bytes();
+    let vma_map = uvr_guest_mem::ReadableVmaMap::snapshot_current_process();
+    let resolved = run_indexed_parallel(&chunks, |chunk| {
+        resolve_chunk(chunk, page_store, vma_map.as_ref(), batch_max_bytes)
+    })?;
     Ok(coalesce_chunk_flushes(resolved))
 }
 

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 
-use crate::gpl::{PipelineHandle, SamplerHeapSetHandle};
+use crate::gpl::{PipelineHandle, ResourceHeapSetHandle, SamplerHeapSetHandle};
 use crate::image::{ImageHandle, ImageSubresourceRange, ImageViewSpec};
 use crate::memory::BufferHandle;
 use crate::pixel_format::PixelFormat;
@@ -216,6 +216,7 @@ pub struct BindDescriptorsOp {
     pub is_compute: bool,
     pub writes: Vec<DescriptorBindingWrite>,
     pub sampler_heap: Option<SamplerHeapSetHandle>,
+    pub resource_heap: Option<ResourceHeapSetHandle>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

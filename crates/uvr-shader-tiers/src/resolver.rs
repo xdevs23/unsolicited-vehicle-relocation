@@ -16,6 +16,7 @@ use uvr_shader_core::{LoweringTarget, ShaderStageTools};
 use crate::bin_io::lowering_target_fingerprint;
 use crate::cache::{PipelineCacheKind, PipelineMetadata, ResolverCache, destroy_teardown_handles};
 use crate::cache_actor::CacheStore;
+use crate::cache_types::PipelineLayoutFlags;
 use crate::cache_types::{
     build_observed_input, destroy_pipelines, map_actor_ask_error, map_actor_spawn_error,
 };
@@ -394,18 +395,43 @@ impl PipelineResolver for Tier1PipelineResolver {
     }
 
     fn pipeline_uses_sampler_heap(&self, handle: PipelineHandle) -> bool {
-        self.pipeline_meta(handle, |meta| meta.uses_sampler_heap)
-            .unwrap_or(false)
+        self.pipeline_meta(handle, |meta| {
+            meta.layout_flags
+                .contains(PipelineLayoutFlags::SAMPLER_HEAP)
+        })
+        .unwrap_or(false)
     }
 
     fn pipeline_uses_global_va_table(&self, handle: PipelineHandle) -> bool {
-        self.pipeline_meta(handle, |meta| meta.uses_global_va_table)
-            .unwrap_or(false)
+        self.pipeline_meta(handle, |meta| {
+            meta.layout_flags
+                .contains(PipelineLayoutFlags::GLOBAL_VA_TABLE)
+        })
+        .unwrap_or(false)
     }
 
     fn pipeline_uses_buffer_stride_table(&self, handle: PipelineHandle) -> bool {
-        self.pipeline_meta(handle, |meta| meta.uses_buffer_stride_table)
-            .unwrap_or(false)
+        self.pipeline_meta(handle, |meta| {
+            meta.layout_flags
+                .contains(PipelineLayoutFlags::BUFFER_STRIDE_TABLE)
+        })
+        .unwrap_or(false)
+    }
+
+    fn pipeline_uses_resource_heap(&self, handle: PipelineHandle) -> bool {
+        self.pipeline_meta(handle, |meta| {
+            meta.layout_flags
+                .contains(PipelineLayoutFlags::RESOURCE_HEAP)
+        })
+        .unwrap_or(false)
+    }
+
+    fn pipeline_uses_resource_heap_stride_table(&self, handle: PipelineHandle) -> bool {
+        self.pipeline_meta(handle, |meta| {
+            meta.layout_flags
+                .contains(PipelineLayoutFlags::RESOURCE_HEAP_STRIDE_TABLE)
+        })
+        .unwrap_or(false)
     }
 
     fn compute_workgroup_size(&self, handle: PipelineHandle) -> Option<[u32; 3]> {

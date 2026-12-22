@@ -3,8 +3,8 @@
 use ash::vk;
 use uvr_gfx_core::{
     D3D12_MAX_SHADER_VISIBLE_SAMPLER_HEAP_SIZE, DeviceLimits, GpuFeatureFlags, MemoryHeapInfo,
-    MemoryPropertyFlags, MemoryTypeInfo, PipelineStageMask, SAMPLER_HEAP_DESCRIPTOR_SET,
-    SubgroupCapabilities, SubgroupControlFlags,
+    MemoryPropertyFlags, MemoryTypeInfo, PipelineStageMask, RESOURCE_HEAP_STORAGE_IMAGE_SET,
+    SAMPLER_HEAP_DESCRIPTOR_SET, SubgroupCapabilities, SubgroupControlFlags,
 };
 
 use crate::features::ResolvedDevicePlan;
@@ -226,6 +226,23 @@ const SAMPLER_HEAP_REQUIRED_FEATURES: SupportedFeatureMask =
         .union(SupportedFeatureMask::SHADER_SAMPLED_IMAGE_ARRAY_DYNAMIC_INDEXING)
         .union(SupportedFeatureMask::SHADER_SAMPLED_IMAGE_ARRAY_NON_UNIFORM_INDEXING);
 
+const RESOURCE_HEAP_REQUIRED_FEATURES: SupportedFeatureMask =
+    SupportedFeatureMask::DESCRIPTOR_INDEXING
+        .union(SupportedFeatureMask::RUNTIME_DESCRIPTOR_ARRAY)
+        .union(SupportedFeatureMask::DESCRIPTOR_BINDING_PARTIALLY_BOUND)
+        .union(SupportedFeatureMask::DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT)
+        .union(SupportedFeatureMask::DESCRIPTOR_BINDING_UPDATE_UNUSED_WHILE_PENDING)
+        .union(SupportedFeatureMask::DESCRIPTOR_BINDING_STORAGE_BUFFER_UPDATE_AFTER_BIND)
+        .union(SupportedFeatureMask::DESCRIPTOR_BINDING_SAMPLED_IMAGE_UPDATE_AFTER_BIND)
+        .union(SupportedFeatureMask::DESCRIPTOR_BINDING_STORAGE_IMAGE_UPDATE_AFTER_BIND)
+        .union(SupportedFeatureMask::SHADER_SAMPLED_IMAGE_ARRAY_DYNAMIC_INDEXING)
+        .union(SupportedFeatureMask::SHADER_STORAGE_BUFFER_ARRAY_DYNAMIC_INDEXING)
+        .union(SupportedFeatureMask::SHADER_STORAGE_IMAGE_ARRAY_DYNAMIC_INDEXING)
+        .union(SupportedFeatureMask::SHADER_STORAGE_BUFFER_ARRAY_NON_UNIFORM_INDEXING)
+        .union(SupportedFeatureMask::SHADER_SAMPLED_IMAGE_ARRAY_NON_UNIFORM_INDEXING)
+        .union(SupportedFeatureMask::SHADER_STORAGE_IMAGE_ARRAY_NON_UNIFORM_INDEXING)
+        .union(SupportedFeatureMask::NULL_DESCRIPTOR);
+
 pub fn assemble_feature_flags(
     inst_exts: InstanceExtensionSet,
     plan: &ResolvedDevicePlan,
@@ -246,6 +263,14 @@ pub fn assemble_feature_flags(
             >= D3D12_MAX_SHADER_VISIBLE_SAMPLER_HEAP_SIZE
     {
         flags.insert(GpuFeatureFlags::SAMPLER_HEAP_INDEXING);
+    }
+    if plan
+        .enabled_features
+        .contains(RESOURCE_HEAP_REQUIRED_FEATURES)
+        && limits.max_bound_descriptor_sets > RESOURCE_HEAP_STORAGE_IMAGE_SET
+        && limits.max_resource_heap_descriptors() > 0
+    {
+        flags.insert(GpuFeatureFlags::RESOURCE_HEAP_INDEXING);
     }
     let unified = !memory_heaps.is_empty()
         && memory_heaps.iter().all(|h| h.device_local)

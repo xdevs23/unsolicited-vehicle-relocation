@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 
 use uvr_guest_mem::{
-    GuestMemError, try_read_into, try_read_prefix, try_read_slice, validate_range,
+    GuestMemError, ReadableVmaMap, try_read_into, try_read_prefix, try_read_slice, validate_range,
 };
 use uvr_runtime_core::{ApiStatus, PhysicalPageStore, RuntimeError};
 
@@ -86,6 +86,77 @@ pub(crate) fn probe_live_uma_region(
         }
     }
     Ok(Some(LiveUmaSource::HostProcess))
+}
+
+pub(crate) struct LiveUmaReadabilityMap {
+    page_store_map: Option<ReadableVmaMap>,
+    host_vma_map: Option<ReadableVmaMap>,
+}
+
+impl LiveUmaReadabilityMap {
+    pub(crate) fn snapshot(
+        page_store: Option<&dyn PhysicalPageStore>,
+    ) -> Result<Self, D3D12XError> {
+        let page_store_map = match page_store {
+            Some(store) => store
+                .snapshot_mapped_virtual_ranges()
+                .map_err(|err| map_page_store_read_err(0, &err))?
+                .map(ReadableVmaMap::from_intervals),
+            None => None,
+        };
+        let host_vma_map = ReadableVmaMap::snapshot_current_process();
+        Ok(Self {
+            page_store_map,
+            host_vma_map,
+        })
+    }
+}
+
+pub(crate) fn probe_live_uma_range(
+    addr: u64,
+    len: usize,
+    page_store: Option<&dyn PhysicalPageStore>,
+    readability: &LiveUmaReadabilityMap,
+) -> Result<bool, D3D12XError> {
+    if len == 0 {
+        return Ok(false);
+    }
+    if let Err(err) = validate_range(addr, len) {
+        return filter_unreadable(err, false);
+    }
+    let Ok(len_u64) = u64::try_from(len) else {
+        return Ok(false);
+    };
+    if let Some(ps_map) = readability.page_store_map.as_ref() {
+        if ps_map.contains_range(addr, len_u64) {
+            return Ok(true);
+        }
+    } else if let Some(store) = page_store {
+        let Some(last_addr) = u64::try_from(len - 1)
+            .ok()
+            .and_then(|off| addr.checked_add(off))
+        else {
+            return Ok(false);
+        };
+        let mut probe = [0u8; 1];
+        if store
+            .read_virtual_range(addr, &mut probe)
+            .map_err(|err| map_page_store_read_err(addr, &err))?
+        {
+            if last_addr != addr
+                && !store
+                    .read_virtual_range(last_addr, &mut probe)
+                    .map_err(|err| map_page_store_read_err(last_addr, &err))?
+            {
+                return Ok(false);
+            }
+            return Ok(true);
+        }
+    }
+    if let Some(map) = readability.host_vma_map.as_ref() {
+        return Ok(map.contains_range(addr, len_u64));
+    }
+    probe_live_uma_endpoints(addr, len, None)
 }
 
 pub(crate) fn probe_live_uma_endpoints(

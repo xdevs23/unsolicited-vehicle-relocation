@@ -6,10 +6,11 @@ use uvr_gfx_core::{
     BufferDesc, BufferHandle, BufferUploadSlice, CompiledShaderStage, CreatedPipeline,
     CreatedPipelineLibrary, DrawVariantKey, GfxError, GpuCapabilities, GpuPressureObserver,
     GraphicsDevice, ImageDesc, ImageHandle, MemoryBudgetSnapshot, MemoryPoolStats, ObserverId,
-    PipelineHandle, PipelineLayoutDesc, PipelineLayoutHandle, PipelineLibraryHandle,
-    PipelineLibraryPart, PipelineLinkMode, PipelineStateDescriptor, PipelineTimestampSample,
-    PressureCause, QueueRole, ReclaimOutcome, RecordedGpuOp, SamplerHeapSetHandle,
-    SamplerHeapUpdate, StagingUploadResult, SubmissionTicket, Swapchain, SwapchainConfig,
+    OwnedBufferUploadSlice, PipelineHandle, PipelineLayoutDesc, PipelineLayoutHandle,
+    PipelineLibraryHandle, PipelineLibraryPart, PipelineLinkMode, PipelineStateDescriptor,
+    PipelineTimestampSample, PressureCause, QueueRole, ReclaimOutcome, RecordedGpuOp,
+    ResourceHeapSetHandle, ResourceHeapUpdate, SamplerHeapSetHandle, SamplerHeapUpdate,
+    StagingUploadResult, SubmissionTicket, Swapchain, SwapchainConfig,
 };
 
 use crate::device::VulkanDevice;
@@ -19,6 +20,49 @@ use crate::pressure::derive_memory_pressure;
 use crate::probe::query_memory_budgets;
 use crate::staging_batch::{OwnedBufferUpload, UploadBatchState, UploadBatchStepOutcome};
 use crate::swapchain::VulkanSwapchain;
+
+impl VulkanDevice {
+    fn run_upload_batch(
+        &self,
+        owned: Vec<OwnedBufferUpload>,
+    ) -> Result<Vec<Result<StagingUploadResult, GfxError>>, GfxError> {
+        let atom_size = self
+            .inner
+            .capabilities()
+            .limits
+            .non_coherent_atom_size
+            .get();
+        let mut state = UploadBatchState::new(owned);
+
+        loop {
+            let outcome = self
+                .inner
+                .memory_actor()
+                .upload_buffers_step(state, atom_size)?;
+            match self.inner.finish_memory_op(outcome)? {
+                UploadBatchStepOutcome::Done(results) => return Ok(results),
+                UploadBatchStepOutcome::Wait {
+                    ticket,
+                    state: mut pending,
+                } => {
+                    if let Err(err) = self
+                        .inner
+                        .completion()
+                        .wait_ticket(ticket)
+                        .map_err(GfxError::from)
+                    {
+                        if pending.completed_results().is_empty() {
+                            return Err(err);
+                        }
+                        pending.fail_remaining(&err);
+                        return Ok(pending.into_results());
+                    }
+                    state = pending;
+                }
+            }
+        }
+    }
+}
 
 impl GraphicsDevice for VulkanDevice {
     fn capabilities(&self) -> &GpuCapabilities {
@@ -81,6 +125,17 @@ impl GraphicsDevice for VulkanDevice {
         self.inner.finish_memory_op(outcome)
     }
 
+    fn create_images(
+        &self,
+        descs: &[ImageDesc],
+    ) -> Result<Vec<Result<ImageHandle, GfxError>>, GfxError> {
+        if descs.is_empty() {
+            return Ok(Vec::new());
+        }
+        let outcome = self.inner.memory_actor().create_images(Box::from(descs))?;
+        self.inner.finish_memory_op(outcome)
+    }
+
     fn destroy_image(&self, handle: ImageHandle) -> Result<(), GfxError> {
         let outcome = self.inner.memory_actor().destroy_image(handle)?;
         self.inner.finish_memory_op(outcome)
@@ -107,6 +162,35 @@ impl GraphicsDevice for VulkanDevice {
 
     fn destroy_sampler_heap_set(&self, handle: SamplerHeapSetHandle) -> Result<(), GfxError> {
         self.inner.memory_actor().destroy_sampler_heap_set(handle)
+    }
+
+    fn create_resource_heap_set(
+        &self,
+        descriptor_count: u32,
+    ) -> Result<ResourceHeapSetHandle, GfxError> {
+        let outcome = self
+            .inner
+            .memory_actor()
+            .create_resource_heap_set(descriptor_count)?;
+        self.inner.finish_memory_op(outcome)
+    }
+
+    fn update_resource_heap_set(
+        &self,
+        handle: ResourceHeapSetHandle,
+        updates: &[ResourceHeapUpdate],
+    ) -> Result<(), GfxError> {
+        self.inner
+            .memory_actor()
+            .update_resource_heap_set(handle, Box::from(updates))
+    }
+
+    fn destroy_resource_heap_set(&self, handle: ResourceHeapSetHandle) -> Result<(), GfxError> {
+        let outcome = self
+            .inner
+            .memory_actor()
+            .destroy_resource_heap_set(handle)?;
+        self.inner.finish_memory_op(outcome)
     }
 
     fn upload_buffer(
@@ -153,12 +237,6 @@ impl GraphicsDevice for VulkanDevice {
         if uploads.is_empty() {
             return Ok(Vec::new());
         }
-        let atom_size = self
-            .inner
-            .capabilities()
-            .limits
-            .non_coherent_atom_size
-            .get();
         let mut owned = Vec::with_capacity(uploads.len());
         for upload in uploads {
             let len_u64 =
@@ -170,39 +248,36 @@ impl GraphicsDevice for VulkanDevice {
             owned.push(OwnedBufferUpload {
                 dst: upload.dst,
                 dst_offset: upload.dst_offset,
-                data: Box::from(upload.data),
+                data: upload.data.to_vec(),
                 len_u64,
             });
         }
-        let mut state = UploadBatchState::new(owned);
+        self.run_upload_batch(owned)
+    }
 
-        loop {
-            let outcome = self
-                .inner
-                .memory_actor()
-                .upload_buffers_step(state, atom_size)?;
-            match self.inner.finish_memory_op(outcome)? {
-                UploadBatchStepOutcome::Done(results) => return Ok(results),
-                UploadBatchStepOutcome::Wait {
-                    ticket,
-                    state: mut pending,
-                } => {
-                    if let Err(err) = self
-                        .inner
-                        .completion()
-                        .wait_ticket(ticket)
-                        .map_err(GfxError::from)
-                    {
-                        if pending.completed_results().is_empty() {
-                            return Err(err);
-                        }
-                        pending.fail_remaining(&err);
-                        return Ok(pending.into_results());
-                    }
-                    state = pending;
-                }
-            }
+    fn upload_buffers_owned(
+        &self,
+        uploads: Vec<OwnedBufferUploadSlice>,
+    ) -> Result<Vec<Result<StagingUploadResult, GfxError>>, GfxError> {
+        if uploads.is_empty() {
+            return Ok(Vec::new());
         }
+        let mut owned = Vec::with_capacity(uploads.len());
+        for upload in uploads {
+            let len_u64 =
+                u64::try_from(upload.data.len()).map_err(|_| GfxError::UploadOutOfBounds {
+                    offset: upload.dst_offset,
+                    len: u64::MAX,
+                    buffer_size: 0,
+                })?;
+            owned.push(OwnedBufferUpload {
+                dst: upload.dst,
+                dst_offset: upload.dst_offset,
+                data: upload.data,
+                len_u64,
+            });
+        }
+        self.run_upload_batch(owned)
     }
 
     fn submit_ops(

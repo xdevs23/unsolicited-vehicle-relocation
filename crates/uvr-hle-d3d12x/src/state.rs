@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 
 use std::collections::hash_map::Entry;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::num::NonZeroU64;
 use std::sync::{Arc, Weak};
 use std::time::Instant;
@@ -19,16 +19,17 @@ use crate::abi::{
     D3D12CommandQueueDesc, D3D12HeapDesc, D3D12HeapProperties, D3D12Luid, D3D12ResourceDesc,
     effective_mip_levels,
 };
-use crate::buffer_stride_table::{BufferStrideTableState, destroy_buffer_stride_table_buffer};
+use crate::buffer_stride_table::BufferStrideTableState;
 use crate::dxgi_abi::{
     DEFAULT_MAX_FRAME_LATENCY, DxgiAdapterState, DxgiDeviceState, DxgiOutputState,
 };
 use crate::error::D3D12XError;
 use crate::fast_cmd_ops::PipelinedCmdOp;
 use crate::fast_views::FastTableViews;
-use crate::global_va_table::{GlobalVaTableState, destroy_global_va_table_buffers};
+use crate::global_va_table::GlobalVaTableState;
 use crate::guids::Guid;
 use crate::pso_record::ShaderBytecodeStore;
+use crate::raw_uma_heap_buffers::RawUmaHeapBufferPool;
 pub(crate) use crate::state_aux::UmaStagingSlotState;
 pub use crate::state_aux::{
     BlobState, BufferSyncState, CommandSignatureState, DeferredFenceSignal, DescriptorHeapState,
@@ -44,7 +45,7 @@ pub use crate::state_ops::{
     RecordedDispatchState, RecordedDrawState, RecordedIndirectState, RecordedIndirectTarget,
     RecordedTouch, RootBindingView, RootViewSource, RtvDescriptor, apply_root_constant_overlay,
 };
-use crate::uma_staging_pool::destroy_uma_staging_buffer;
+use crate::uma_staging_pool::destroy_device_uma_staging;
 use crate::va_map::GpuVaMap;
 
 const INITIAL_CPU_DESCRIPTOR_PTR: u64 = 0x0000_0200_0000_0000;
@@ -105,9 +106,13 @@ pub struct DeviceState {
     pub next_cpu_desc_ptr: u64,
     pub next_gpu_desc_ptr: u64,
     pub cbv_srv_uav_views: HashMap<u64, CbvSrvUavDescriptor>,
+    pub explicit_null_cbv_srv_uav_views: HashSet<u64>,
+    pub cbv_srv_uav_views_generation: u64,
     pub sampler_views: HashMap<u64, SamplerDesc>,
     pub placed_srv_images: HashMap<PlacedSrvImageKey, u64>,
     pub placed_srv_image_keys: HashMap<u64, PlacedSrvImageKey>,
+    pub resources_by_gpu_va: HashMap<u64, Vec<u64>>,
+    pub resource_to_heap_slots: HashMap<u64, HashSet<(u64, u32)>>,
     pub resolved_pipelines: BTreeMap<(ContentDigest, DrawVariantKey), PipelineHandle>,
     pub pipeline_descriptor_slots: HashMap<PipelineHandle, u32>,
     pub pipeline_sampler_slots: HashMap<PipelineHandle, u32>,
@@ -115,6 +120,8 @@ pub struct DeviceState {
     pub pipeline_sampler_table_slot_limits: HashMap<PipelineHandle, Vec<(u32, u32)>>,
     pub pipeline_inline_samplers: HashMap<PipelineHandle, Vec<InlineSamplerBinding>>,
     pub pipeline_uses_sampler_heap: HashMap<PipelineHandle, bool>,
+    pub pipeline_uses_resource_heap: HashMap<PipelineHandle, bool>,
+    pub resource_heap_variants: HashMap<ContentDigest, Vec<DrawVariantKey>>,
     pub pipeline_uses_global_va_table: HashMap<PipelineHandle, bool>,
     pub pipeline_uses_buffer_stride_table: HashMap<PipelineHandle, bool>,
     pub pipeline_workgroup_sizes: HashMap<PipelineHandle, [u32; 3]>,
@@ -122,6 +129,7 @@ pub struct DeviceState {
     pub next_frame_token: u64,
     pub present_count: u64,
     pub uma_staging_slots: Vec<UmaStagingSlot>,
+    pub(crate) raw_uma_heap_buffers: RawUmaHeapBufferPool,
     pub(crate) global_va_table: GlobalVaTableState,
     pub(crate) buffer_stride_table: BufferStrideTableState,
     pub buffer_refcounts: HashMap<BufferHandle, usize>,
@@ -177,9 +185,13 @@ impl DeviceState {
             next_cpu_desc_ptr: INITIAL_CPU_DESCRIPTOR_PTR,
             next_gpu_desc_ptr: INITIAL_GPU_DESCRIPTOR_PTR,
             cbv_srv_uav_views: HashMap::new(),
+            explicit_null_cbv_srv_uav_views: HashSet::new(),
+            cbv_srv_uav_views_generation: 0,
             sampler_views: HashMap::new(),
             placed_srv_images: HashMap::new(),
             placed_srv_image_keys: HashMap::new(),
+            resources_by_gpu_va: HashMap::new(),
+            resource_to_heap_slots: HashMap::new(),
             resolved_pipelines: BTreeMap::new(),
             pipeline_descriptor_slots: HashMap::new(),
             pipeline_sampler_slots: HashMap::new(),
@@ -187,6 +199,8 @@ impl DeviceState {
             pipeline_sampler_table_slot_limits: HashMap::new(),
             pipeline_inline_samplers: HashMap::new(),
             pipeline_uses_sampler_heap: HashMap::new(),
+            pipeline_uses_resource_heap: HashMap::new(),
+            resource_heap_variants: HashMap::new(),
             pipeline_uses_global_va_table: HashMap::new(),
             pipeline_uses_buffer_stride_table: HashMap::new(),
             pipeline_workgroup_sizes: HashMap::new(),
@@ -194,6 +208,7 @@ impl DeviceState {
             next_frame_token: 1,
             present_count: 0,
             uma_staging_slots: Vec::new(),
+            raw_uma_heap_buffers: RawUmaHeapBufferPool::default(),
             global_va_table: GlobalVaTableState::default(),
             buffer_stride_table: BufferStrideTableState::default(),
             buffer_refcounts: HashMap::new(),
@@ -209,22 +224,39 @@ impl DeviceState {
         self.buffer_bda_cache.retain(|&key, _| key != buf);
     }
 
+    pub(crate) fn set_cbv_srv_uav_view(
+        &mut self,
+        handle: u64,
+        value: Option<CbvSrvUavDescriptor>,
+        explicit_null: bool,
+    ) {
+        if let Some(v) = value {
+            self.cbv_srv_uav_views.extend([(handle, v)]);
+            evict_set_key(&mut self.explicit_null_cbv_srv_uav_views, &handle);
+        } else {
+            evict_map_key(&mut self.cbv_srv_uav_views, &handle);
+            if explicit_null {
+                self.explicit_null_cbv_srv_uav_views.extend([handle]);
+            } else {
+                evict_set_key(&mut self.explicit_null_cbv_srv_uav_views, &handle);
+            }
+        }
+        self.cbv_srv_uav_views_generation = self.cbv_srv_uav_views_generation.wrapping_add(1);
+    }
+
+    #[must_use]
+    pub(crate) fn uses_resource_heap_pipeline(
+        &self,
+        digest: ContentDigest,
+        variant: &DrawVariantKey,
+    ) -> bool {
+        self.resource_heap_variants
+            .get(&digest)
+            .is_some_and(|variants| variants.iter().any(|v| v == variant))
+    }
+
     pub fn destroy_uma_staging(&mut self) {
-        let slots = std::mem::take(&mut self.uma_staging_slots);
-        for slot in &slots {
-            self.evict_buffer_bda(slot.buffer);
-        }
-        let va_table_bufs = self.global_va_table.take_all_buffers();
-        let stride_table_bufs = self.buffer_stride_table.take_all_buffers();
-        if let Some(gpu_dev) = self.gpu_device.as_ref() {
-            for slot in slots {
-                destroy_uma_staging_buffer(gpu_dev.as_ref(), slot.buffer);
-            }
-            destroy_global_va_table_buffers(gpu_dev.as_ref(), &va_table_bufs);
-            for buf in stride_table_bufs {
-                destroy_buffer_stride_table_buffer(gpu_dev.as_ref(), buf);
-            }
-        }
+        destroy_device_uma_staging(self);
     }
 }
 
@@ -250,6 +282,7 @@ pub struct HeapState {
 pub struct ImageSyncState {
     pub gpu_written: bool,
     pub cpu_image_dirty: bool,
+    pub heap_unreadable_checked: bool,
     pub dirty_generation: u64,
     pub last_uma_image_digest: Option<[u8; 32]>,
 }
@@ -361,6 +394,16 @@ pub fn try_insert_unique<V>(
 
 pub fn insert_unique<V>(map: &mut HashMap<u64, V>, key: u64, value: V) -> Result<(), D3D12XError> {
     try_insert_unique(map, key, value).map_err(|(err, _)| err)
+}
+
+pub(crate) fn evict_map_key<K: Eq + std::hash::Hash, V>(map: &mut HashMap<K, V>, key: &K) {
+    let removed = map.remove(key).is_some();
+    debug_assert!(removed || !map.contains_key(key));
+}
+
+pub(crate) fn evict_set_key<K: Eq + std::hash::Hash>(set: &mut HashSet<K>, key: &K) {
+    let removed = set.remove(key);
+    debug_assert!(removed || !set.contains(key));
 }
 
 pub struct ObjectTables {

@@ -2,11 +2,12 @@
 
 use uvr_shader_core::{
     BinaryOp, BlockId, ImageConstOffset, ImageDim, ImageOffset, ImageSampleLod, IrOp, IrType,
-    SamplerRef, ScalarType, ShaderError, ShaderStage, ValueId,
+    ResourceRef, SamplerRef, ScalarType, ShaderError, ShaderStage, ValueId,
 };
 
 use crate::lift::LiftContext;
-use crate::lift_dispatch::dispatch_bindings;
+use crate::lift_bindings::ResourceChoices;
+use crate::lift_dispatch::{dispatch_bindings, dispatch_resource};
 use crate::lift_image::{
     MimgArgs, build_coord_vector, read_vaddr_scalar, unpack_dmask_to_vgprs, vaddr_reg_at,
 };
@@ -21,29 +22,29 @@ fn dispatch_texture_and_sampler(
     ctx: &mut LiftContext<'_>,
     cur_block: &mut BlockId,
     args: &MimgArgs<'_>,
-    texture_bindings: &[u32],
+    texture: &ResourceChoices,
     sampler_choices: &SamplerChoices,
-    mut emit_pair: impl FnMut(&mut LiftContext<'_>, BlockId, u32, SamplerRef) -> Result<(), ShaderError>,
+    mut emit_pair: impl FnMut(
+        &mut LiftContext<'_>,
+        BlockId,
+        ResourceRef,
+        SamplerRef,
+    ) -> Result<(), ShaderError>,
 ) -> Result<(), ShaderError> {
-    dispatch_bindings(
+    dispatch_resource(
         ctx,
         cur_block,
         args.srsrc,
-        texture_bindings,
-        |ctx, blk, texture_binding| match sampler_choices {
-            SamplerChoices::Fixed(sampler) => emit_pair(ctx, *blk, texture_binding, *sampler),
+        texture,
+        |ctx, blk, texture| match sampler_choices {
+            SamplerChoices::Fixed(sampler) => emit_pair(ctx, *blk, texture, *sampler),
             SamplerChoices::Table(sampler_bindings) => dispatch_bindings(
                 ctx,
                 blk,
                 args.ssamp,
                 sampler_bindings,
                 |ctx, s_blk, sampler_slot| {
-                    emit_pair(
-                        ctx,
-                        *s_blk,
-                        texture_binding,
-                        SamplerRef::Binding(sampler_slot),
-                    )
+                    emit_pair(ctx, *s_blk, texture, SamplerRef::Binding(sampler_slot))
                 },
             ),
         },
@@ -276,7 +277,7 @@ fn emit_mimg_gather(
     ctx: &mut LiftContext<'_>,
     cur_block: &mut BlockId,
     args: &MimgArgs<'_>,
-    texture_bindings: &[u32],
+    texture: &ResourceChoices,
     sampler_choices: &SamplerChoices,
     gather: GatherOperands,
 ) -> Result<(), ShaderError> {
@@ -293,14 +294,14 @@ fn emit_mimg_gather(
         ctx,
         cur_block,
         args,
-        texture_bindings,
+        texture,
         sampler_choices,
-        |ctx, blk, texture_binding, sampler| {
+        |ctx, blk, texture, sampler| {
             let gathered = ctx.ssa.emit(
                 blk,
                 vec4_f32,
                 IrOp::ImageGather {
-                    texture_binding,
+                    texture,
                     sampler,
                     dim: gather.dim,
                     coords: gather.coords,
@@ -319,7 +320,7 @@ pub fn lift_mimg_sample_or_gather(
     ctx: &mut LiftContext<'_>,
     cur_block: &mut BlockId,
     args: &MimgArgs<'_>,
-    texture_bindings: &[u32],
+    texture: &ResourceChoices,
     sampler_choices: &SamplerChoices,
     dim: ImageDim,
     pc: usize,
@@ -365,7 +366,7 @@ pub fn lift_mimg_sample_or_gather(
             ctx,
             cur_block,
             args,
-            texture_bindings,
+            texture,
             sampler_choices,
             GatherOperands {
                 dim,
@@ -397,16 +398,16 @@ pub fn lift_mimg_sample_or_gather(
         ctx,
         cur_block,
         args,
-        texture_bindings,
+        texture,
         sampler_choices,
-        |ctx, blk, texture_binding, sampler| {
+        |ctx, blk, texture, sampler| {
             emit_sample_result(
                 ctx,
                 blk,
                 args,
                 dref_present,
                 IrOp::ImageSample {
-                    texture_binding,
+                    texture,
                     sampler,
                     dim,
                     coords,
@@ -425,7 +426,7 @@ pub fn lift_mimg_get_lod(
     ctx: &mut LiftContext<'_>,
     cur_block: &mut BlockId,
     args: &MimgArgs<'_>,
-    texture_bindings: &[u32],
+    texture: &ResourceChoices,
     sampler_choices: &SamplerChoices,
     dim: ImageDim,
     pc: usize,
@@ -453,14 +454,14 @@ pub fn lift_mimg_get_lod(
         ctx,
         cur_block,
         args,
-        texture_bindings,
+        texture,
         sampler_choices,
-        |ctx, blk, texture_binding, sampler| {
+        |ctx, blk, texture, sampler| {
             let lod_vec2 = ctx.ssa.emit(
                 blk,
                 vec_f32(2),
                 IrOp::ImageQueryLod {
-                    texture_binding,
+                    texture,
                     sampler,
                     dim,
                     coords,

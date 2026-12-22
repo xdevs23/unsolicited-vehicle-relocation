@@ -20,7 +20,7 @@ mod tests;
 pub struct OwnedBufferUpload {
     pub dst: BufferHandle,
     pub dst_offset: u64,
-    pub data: Box<[u8]>,
+    pub data: Vec<u8>,
     pub len_u64: u64,
 }
 
@@ -58,7 +58,7 @@ impl UploadBatchState {
 
     pub(crate) fn record_next_result(&mut self, result: Result<StagingUploadResult, GfxError>) {
         if let Some(item) = self.uploads.get_mut(self.next_idx) {
-            item.data = Box::new([]);
+            item.data = Vec::new();
             self.results.push(result);
             self.next_idx += 1;
         }

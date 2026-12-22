@@ -8,14 +8,14 @@ use uvr_gfx_core::{ImageComponentType, ImageViewKind};
 use uvr_shader_core::{
     BUFFER_STRIDE_TABLE_BINDING, BUFFER_STRIDE_TABLE_DESCRIPTOR_SET, BindingCount, BuiltInKind,
     EmissionErrorKind, GLOBAL_VA_TABLE_BINDING, GLOBAL_VA_TABLE_DESCRIPTOR_SET, ImageDim, IrModule,
-    IrType, MeshOutputTopology, ResourceBinding, ResourceKind, ScalarType, ShaderError,
-    ShaderStage,
+    IrType, MeshOutputTopology, RESOURCE_HEAP_STRIDE_BINDING, ResourceBinding, ResourceKind,
+    ScalarType, ShaderError, ShaderStage,
 };
 
 use crate::policy::LoweringPlan;
-use crate::policy_scan::BufferStrideUsage;
+use crate::policy_scan::{BufferStrideUsage, ResourceHeapSampledKey, ResourceHeapStorageKey};
 pub use crate::resources_caps::emit_capabilities_and_extensions;
-use crate::resources_images::declare_images_and_samplers;
+use crate::resources_images::{declare_images_and_samplers, declare_resource_heap_buffers};
 use crate::resources_io::declare_io_and_builtins;
 use crate::resources_mesh::{MeshResources, declare_mesh_resources};
 use crate::types::TypeCache;
@@ -60,6 +60,10 @@ pub struct Resources {
     pub image_view_kinds: BTreeMap<(u32, u32), ImageViewKind>,
     pub samplers: BTreeMap<u32, (Word, Word)>,
     pub sampler_heap: Option<(Word, Word)>,
+    pub resource_heap_buffers: Option<Word>,
+    pub resource_heap_sampled_images: BTreeMap<ResourceHeapSampledKey, SampledTextureVar>,
+    pub resource_heap_storage_images: BTreeMap<ResourceHeapStorageKey, StorageTextureVar>,
+    pub resource_heap_stride_table_var: Option<Word>,
     pub push_constant_var: Option<Word>,
     pub shared_var: Option<Word>,
     pub global_va_table_var: Option<Word>,
@@ -369,6 +373,7 @@ pub fn declare_resources(
 ) -> Result<Resources, ShaderError> {
     let mut res = Resources::default();
     declare_buffers(builder, types, module, plan, &mut res)?;
+    declare_resource_heap_buffers(builder, types, plan, &mut res);
     declare_images_and_samplers(builder, types, module, plan, &mut res)?;
 
     if plan.usage.uses_global_memory {
@@ -391,6 +396,17 @@ pub fn declare_resources(
         );
         let var = declare_storage_buffer(builder, types, binding, true, &mut res.interface_vars);
         res.buffer_stride_table_var = Some(var);
+    }
+
+    if plan.usage.resource_heap_stride_table == crate::policy_scan::BufferStrideUsage::Used {
+        let binding = ResourceBinding::new(
+            GLOBAL_VA_TABLE_DESCRIPTOR_SET,
+            RESOURCE_HEAP_STRIDE_BINDING,
+            ResourceKind::ResourceHeapStrideTable,
+            BindingCount::Fixed(1),
+        );
+        let var = declare_storage_buffer(builder, types, binding, true, &mut res.interface_vars);
+        res.resource_heap_stride_table_var = Some(var);
     }
 
     if plan.usage.uses_shared_memory {

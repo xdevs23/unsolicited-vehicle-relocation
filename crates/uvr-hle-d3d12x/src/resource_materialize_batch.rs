@@ -1,16 +1,22 @@
 // SPDX-License-Identifier: MIT
 
+#[path = "resource_materialize_batch_images.rs"]
+mod images;
+
 use std::collections::HashMap;
 use std::sync::Arc;
 
 use uvr_gfx_core::{BufferDesc, BufferHandle, GfxError, GraphicsDevice, ImageHandle, MemoryRole};
 
-use crate::abi::{D3D12HeapProperties, D3D12ResourceDesc};
+pub(crate) use self::images::{
+    ImageBatchCommitEntry, ImageBatchCommitOutcome, commit_materialized_images,
+};
+use self::images::{PendingImageSpec, materialize_image_device_group};
+use crate::abi::D3D12HeapProperties;
 use crate::error::D3D12XError;
 use crate::resource_image::{
     BackingCreateOutcome, MaterializeStep, backing_outcome_from_buffer_result,
-    buffer_desc_for_backing, destroy_backing_gpu, images_can_alias_with_dsv,
-    is_permanent_backing_error, map_memory_role,
+    buffer_desc_for_backing, destroy_backing_gpu, is_permanent_backing_error, map_memory_role,
 };
 use crate::resource_materialize::{
     MaterializePlan, commit_materialized_backing, ensure_resource_backing_gpu,
@@ -310,7 +316,8 @@ pub(crate) fn materialize_resource_batch(
 ) -> Result<(), D3D12XError> {
     let plans = inner.tables.prepare_materializations(pending)?;
     let mut buffer_specs: Vec<PendingBufferSpec> = Vec::new();
-    let mut image_plans: Vec<(u64, MaterializePlan)> = Vec::new();
+    let mut image_specs: Vec<PendingImageSpec> = Vec::new();
+    let mut upgrade_plans: Vec<(u64, MaterializePlan)> = Vec::new();
 
     for (resource_handle, plan) in plans {
         match plan {
@@ -333,51 +340,63 @@ pub(crate) fn materialize_resource_batch(
                     gpu_va,
                 });
             }
-            plan @ (MaterializePlan::CreateImage { .. } | MaterializePlan::UpgradeImage(_)) => {
-                image_plans.push((resource_handle, plan));
+            MaterializePlan::CreateImage {
+                device_handle,
+                gpu_device,
+                gpu_va,
+                desc,
+                hints,
+            } => {
+                image_specs.push(PendingImageSpec {
+                    resource_handle,
+                    device_handle,
+                    gpu_device,
+                    gpu_va,
+                    desc,
+                    hints,
+                });
+            }
+            plan @ MaterializePlan::UpgradeImage(_) => {
+                upgrade_plans.push((resource_handle, plan));
             }
         }
     }
 
-    let mut groups: Vec<(Arc<dyn GraphicsDevice>, Vec<PendingBufferSpec>)> = Vec::new();
+    let mut buffer_groups: Vec<(Arc<dyn GraphicsDevice>, Vec<PendingBufferSpec>)> = Vec::new();
     for spec in buffer_specs {
-        if let Some((_, list)) = groups
+        if let Some((_, list)) = buffer_groups
             .iter_mut()
             .find(|(dev, _)| Arc::ptr_eq(dev, &spec.gpu_device))
         {
             list.push(spec);
         } else {
             let dev = Arc::clone(&spec.gpu_device);
-            groups.push((dev, vec![spec]));
+            buffer_groups.push((dev, vec![spec]));
         }
     }
-
-    for (gpu_device, group) in groups {
+    for (gpu_device, group) in buffer_groups {
         materialize_buffer_device_group(inner, &gpu_device, &group)?;
     }
 
-    let mut created_images: Vec<(u64, u64, D3D12ResourceDesc, bool)> = Vec::new();
+    let mut image_groups: Vec<(Arc<dyn GraphicsDevice>, Vec<PendingImageSpec>)> = Vec::new();
+    for spec in image_specs {
+        if let Some((_, list)) = image_groups
+            .iter_mut()
+            .find(|(dev, _)| Arc::ptr_eq(dev, &spec.gpu_device))
+        {
+            list.push(spec);
+        } else {
+            let dev = Arc::clone(&spec.gpu_device);
+            image_groups.push((dev, vec![spec]));
+        }
+    }
+    for (gpu_device, group) in image_groups {
+        materialize_image_device_group(inner, &gpu_device, &group)?;
+    }
+
     let mut upgraded_images: Vec<(u64, ImageHandle)> = Vec::new();
-    for (resource_handle, plan) in image_plans {
+    for (resource_handle, plan) in upgrade_plans {
         let aliases_earlier = match &plan {
-            MaterializePlan::CreateImage {
-                device_handle,
-                gpu_va,
-                desc,
-                hints,
-                ..
-            } => {
-                let matched = *gpu_va != 0
-                    && created_images.iter().any(|(dev, va, prev_desc, prev_dsv)| {
-                        *dev == *device_handle
-                            && *va == *gpu_va
-                            && images_can_alias_with_dsv(prev_desc, *prev_dsv, desc, hints.dsv)
-                    });
-                if !matched && *gpu_va != 0 {
-                    created_images.push((*device_handle, *gpu_va, *desc, hints.dsv));
-                }
-                matched
-            }
             MaterializePlan::UpgradeImage(upgrade) => {
                 let key = (upgrade.device_handle, upgrade.old_image);
                 let matched = upgraded_images.contains(&key);
@@ -386,7 +405,9 @@ pub(crate) fn materialize_resource_batch(
                 }
                 matched
             }
-            MaterializePlan::AlreadyReady | MaterializePlan::CreateBuffer { .. } => false,
+            MaterializePlan::AlreadyReady
+            | MaterializePlan::CreateBuffer { .. }
+            | MaterializePlan::CreateImage { .. } => false,
         };
         if aliases_earlier
             || execute_materialize_plan(inner, resource_handle, plan)? == MaterializeStep::Retry

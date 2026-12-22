@@ -2,9 +2,9 @@
 
 use uvr_registry_core::LayerStore;
 use uvr_shader_core::{
-    DecodedContainer, IrErrorKind, IrOp, IsaLifterSlot, RegisterContract, RootArgumentKind,
-    RootArgumentLayout, ShaderError, ShaderStage, UserSgprContent, UserSgprLayout, UserSgprSlot,
-    WaveSize,
+    DecodedContainer, IrErrorKind, IrOp, IsaLifterSlot, RegisterContract, ResourceRef,
+    RootArgumentKind, RootArgumentLayout, ShaderError, ShaderStage, UserSgprContent,
+    UserSgprLayout, UserSgprSlot, WaveSize,
 };
 
 use crate::opcodes::{
@@ -144,7 +144,10 @@ fn lifts_compute_spilled_root_descriptors_and_root_constants_without_binding0_co
     let buf_load_bindings: Vec<u32> = insts
         .iter()
         .filter_map(|i| match i.op {
-            IrOp::BufferLoad { binding_index, .. } => Some(binding_index),
+            IrOp::BufferLoad {
+                buffer: ResourceRef::Binding(binding_index),
+                ..
+            } => Some(binding_index),
             _ => None,
         })
         .collect();
@@ -153,7 +156,10 @@ fn lifts_compute_spilled_root_descriptors_and_root_constants_without_binding0_co
     let buf_store_bindings: Vec<u32> = insts
         .iter()
         .filter_map(|i| match i.op {
-            IrOp::BufferStore { binding_index, .. } => Some(binding_index),
+            IrOp::BufferStore {
+                buffer: ResourceRef::Binding(binding_index),
+                ..
+            } => Some(binding_index),
             _ => None,
         })
         .collect();

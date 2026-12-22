@@ -191,6 +191,7 @@ mod tests {
             set_layouts: Vec::new(),
             bindings: Vec::new(),
             push_constant_bytes: 0,
+            writes_depth_stencil: false,
         }
     }
 

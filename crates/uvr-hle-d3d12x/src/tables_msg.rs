@@ -22,16 +22,20 @@ use crate::pso_resolve::{PendingAsyncPipelines, ResolvedPipelineEntry, Submitted
 use crate::queue_flush::{BufferPageDigestCommit, ResolvedSourceFlushes, SourceFlushSnapshot};
 use crate::queue_present::PresentJob;
 use crate::queue_submit_prepare::PreparedExecution;
+use crate::raw_uma_heap_buffers::{RawUmaHeapSpan, RawUmaHeapSpanPrep};
 use crate::release::ReleaseOutcome;
 use crate::resource_image::{BackingCreateOutcome, ImageCommitOutcome, MaterializeStep};
 use crate::resource_image_upgrade::ImageUpgradeCommit;
 use crate::resource_materialize::MaterializePlan;
-use crate::resource_materialize_batch::{BufferBatchCommitEntry, BufferBatchCommitOutcome};
+use crate::resource_materialize_batch::{
+    BufferBatchCommitEntry, BufferBatchCommitOutcome, ImageBatchCommitEntry,
+    ImageBatchCommitOutcome,
+};
 use crate::state::{
     BlobState, DeserializerState, DeviceState, RecordedCmdOp, RecordedTouch,
     VersionedDeserializerState,
 };
-use crate::uma_image_sync::ImageDigestCommit;
+use crate::uma_image_sync::{ImageDigestCommit, ImageUnreadableCommit};
 use crate::uma_mirror::{UmaStagingPrep, UmaStagingSnapshot};
 
 const COM_ARGS_INLINE_CAPACITY: usize = 10;
@@ -166,7 +170,7 @@ pub(crate) enum MaterializeTablesMsg {
         dev_handle: u64,
         recorded_ops: Arc<[RecordedCmdOp]>,
         live_guest_mem: bool,
-        reply: ReplySender<Vec<u64>>,
+        reply: ReplySender<Result<Vec<u64>, D3D12XError>>,
     },
     Prepare {
         resource_handle: u64,
@@ -187,6 +191,10 @@ pub(crate) enum MaterializeTablesMsg {
         entries: Vec<BufferBatchCommitEntry>,
         reply: ReplySender<BufferBatchCommitOutcome>,
     },
+    CommitImagesBatch {
+        entries: Vec<ImageBatchCommitEntry>,
+        reply: ReplySender<ImageBatchCommitOutcome>,
+    },
     CommitImageUpgrade {
         commit: ImageUpgradeCommit,
         outcome: BackingCreateOutcome<(ImageHandle, ImageUsageFlags)>,
@@ -196,6 +204,16 @@ pub(crate) enum MaterializeTablesMsg {
         dev_handle: u64,
         entries: Vec<ResolvedPipelineEntry>,
         reply: ReplySender<()>,
+    },
+    PrepareRawUmaHeapSpans {
+        dev_handle: u64,
+        recorded_ops: Arc<[RecordedCmdOp]>,
+        reply: ReplySender<Option<RawUmaHeapSpanPrep>>,
+    },
+    CommitRawUmaHeapSpans {
+        dev_handle: u64,
+        spans: Vec<RawUmaHeapSpan>,
+        reply: ReplySender<Vec<BufferHandle>>,
     },
 }
 
@@ -240,6 +258,7 @@ pub(crate) struct SubmitCommitInput {
     pub(crate) consumed_waits: Vec<SubmissionTicket>,
     pub(crate) active_staging: Option<BufferHandle>,
     pub(crate) digest_commits: Vec<ImageDigestCommit>,
+    pub(crate) unreadable_image_commits: Vec<ImageUnreadableCommit>,
     pub(crate) buffer_digest_commits: Vec<BufferPageDigestCommit>,
     pub(crate) gpu_written_images: Vec<ImageHandle>,
     pub(crate) global_va_table_reservation: Option<GlobalVaTableReservation>,
@@ -317,6 +336,16 @@ pub(crate) enum SubmitTablesMsg {
     },
     CommitSubmittedState {
         input: Box<SubmitCommitInput>,
+        reply: ReplySender<()>,
+    },
+    CommitUmaImageSync {
+        dev_handle: u64,
+        digest_commits: Vec<ImageDigestCommit>,
+        unreadable_commits: Vec<ImageUnreadableCommit>,
+        reply: ReplySender<()>,
+    },
+    CommitClearedResourceHeapSlots {
+        cleared: Vec<(u64, Vec<u32>)>,
         reply: ReplySender<()>,
     },
     ReleaseReservedUmaStaging {

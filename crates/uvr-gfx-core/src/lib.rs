@@ -5,11 +5,13 @@ use std::sync::Arc;
 
 pub mod buffer_stride_table;
 pub mod capabilities;
+mod capabilities_features;
 pub mod command;
 pub mod error;
 mod error_kinds;
 pub mod global_va_table;
 pub mod gpl;
+mod heap;
 pub mod hud;
 pub mod image;
 pub mod input;
@@ -68,7 +70,8 @@ pub use gpl::{
     PipelineLibraryHandle, PipelineLibraryPart, PipelineLinkMode, PipelineResolver,
     PipelineResolverConfig, PipelineResolverFactory, PipelineResolverFactoryConsumer,
     PipelineResolverFactoryConsumerSlot, PipelineTier, PipelineTimestampSample, ResolvedPipeline,
-    SamplerHeapSetHandle, SamplerHeapUpdate, StageBytecodeOwned, StageBytecodeRef,
+    ResourceHeapSetHandle, ResourceHeapSlot, ResourceHeapUpdate, SamplerHeapSetHandle,
+    SamplerHeapUpdate, StageBytecodeOwned, StageBytecodeRef,
 };
 pub use hud::{
     HudActivityState, HudMissingApiEntry, HudOverlayConsumer, HudOverlayConsumerSlot,
@@ -82,7 +85,8 @@ pub use input::{WindowKeySink, WindowKeySinkConsumer, WindowKeySinkConsumerSlot}
 pub use memory::{
     BufferDesc, BufferHandle, BufferUploadSlice, BufferUsageFlags, GpuPressureObserver,
     GpuPressureObserverSlot, HeapPressure, HostPressureSample, MemoryPoolStats, MemoryRole,
-    ObserverId, PressureCause, PressureReport, ReclaimOutcome, StagingUploadResult, UploadRoute,
+    ObserverId, OwnedBufferUploadSlice, PressureCause, PressureReport, ReclaimOutcome,
+    StagingUploadResult, UploadRoute,
 };
 pub use pipeline::{
     ContentDigest, DepthStencilFlags, DrawSequence, DrawVariantKey, IndexStripCut,
@@ -106,9 +110,10 @@ pub use presentation::{
 };
 pub use root_layout::{
     D3D12_MAX_ROOT_COST, D3D12_MAX_SHADER_VISIBLE_SAMPLER_HEAP_SIZE,
-    DESCRIPTOR_BINDING_PARAM_STRIDE, RESOURCE_HEAP_FALLBACK_LANES, RootArgumentKind,
+    DESCRIPTOR_BINDING_PARAM_STRIDE, RESOURCE_HEAP_BINDING, RESOURCE_HEAP_META_STRIDE_BYTES,
+    RESOURCE_HEAP_SAMPLED_IMAGE_SET, RESOURCE_HEAP_STORAGE_BUFFER_SET,
+    RESOURCE_HEAP_STORAGE_IMAGE_SET, RESOURCE_HEAP_STRIDE_BINDING, RootArgumentKind,
     RootArgumentLayout, SAMPLER_HEAP_BINDING, SAMPLER_HEAP_DESCRIPTOR_SET, decode_resource_binding,
-    resource_heap_fallback_binding, resource_heap_fallback_binding_in_group,
     sampler_heap_stage_mask,
 };
 pub use sampler::{SamplerAddressMode, SamplerBorderColor, SamplerDesc, SamplerFilter};
@@ -143,6 +148,16 @@ pub trait GraphicsDevice: Send + Sync {
     fn destroy_buffer(&self, handle: BufferHandle) -> Result<(), GfxError>;
     fn buffer_device_address(&self, handle: BufferHandle) -> Result<u64, GfxError>;
     fn create_image(&self, desc: &ImageDesc) -> Result<ImageHandle, GfxError>;
+    fn create_images(
+        &self,
+        descs: &[ImageDesc],
+    ) -> Result<Vec<Result<ImageHandle, GfxError>>, GfxError> {
+        let mut results = Vec::with_capacity(descs.len());
+        for desc in descs {
+            results.push(self.create_image(desc));
+        }
+        Ok(results)
+    }
     fn destroy_image(&self, handle: ImageHandle) -> Result<(), GfxError>;
     fn create_sampler_heap_set(
         &self,
@@ -154,6 +169,16 @@ pub trait GraphicsDevice: Send + Sync {
         updates: &[SamplerHeapUpdate],
     ) -> Result<(), GfxError>;
     fn destroy_sampler_heap_set(&self, handle: SamplerHeapSetHandle) -> Result<(), GfxError>;
+    fn create_resource_heap_set(
+        &self,
+        descriptor_count: u32,
+    ) -> Result<ResourceHeapSetHandle, GfxError>;
+    fn update_resource_heap_set(
+        &self,
+        handle: ResourceHeapSetHandle,
+        updates: &[ResourceHeapUpdate],
+    ) -> Result<(), GfxError>;
+    fn destroy_resource_heap_set(&self, handle: ResourceHeapSetHandle) -> Result<(), GfxError>;
     fn upload_buffer(
         &self,
         dst: BufferHandle,
@@ -169,6 +194,20 @@ pub trait GraphicsDevice: Send + Sync {
             results.push(self.upload_buffer(upload.dst, upload.dst_offset, upload.data));
         }
         Ok(results)
+    }
+    fn upload_buffers_owned(
+        &self,
+        uploads: Vec<OwnedBufferUploadSlice>,
+    ) -> Result<Vec<Result<StagingUploadResult, GfxError>>, GfxError> {
+        let slices: Vec<BufferUploadSlice<'_>> = uploads
+            .iter()
+            .map(|u| BufferUploadSlice {
+                dst: u.dst,
+                dst_offset: u.dst_offset,
+                data: u.data.as_slice(),
+            })
+            .collect();
+        self.upload_buffers(&slices)
     }
     fn submit_ops(
         &self,

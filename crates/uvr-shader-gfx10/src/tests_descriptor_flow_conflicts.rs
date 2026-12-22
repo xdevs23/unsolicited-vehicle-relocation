@@ -5,9 +5,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use uvr_gfx10_desc::encode_gfx10_sampler_descriptor;
 use uvr_registry_core::LayerStore;
 use uvr_shader_core::{
-    DecodedContainer, IrErrorKind, IrOp, IsaLifterSlot, RegisterContract, ResourceKind,
-    RootArgumentKind, RootArgumentLayout, ShaderError, ShaderStage, UserSgprContent,
-    UserSgprLayout, UserSgprSlot, WaveSize, resource_heap_fallback_binding_in_group,
+    DecodedContainer, IndexUniformity, IrErrorKind, IrOp, IsaLifterSlot, RegisterContract,
+    ResourceKind, ResourceRef, RootArgumentKind, RootArgumentLayout, ShaderError, ShaderStage,
+    UserSgprContent, UserSgprLayout, UserSgprSlot, WaveSize,
 };
 
 use crate::cfg::{BranchCondKind, CfgTerminator, build_cfg};
@@ -215,7 +215,10 @@ fn preserves_spilled_root_descriptor_across_guard_ladder_with_clobbered_sibling_
         .iter()
         .flat_map(|b| &b.instructions)
         .filter_map(|inst| match inst.op {
-            IrOp::BufferLoad { binding_index, .. } => Some(binding_index),
+            IrOp::BufferLoad {
+                buffer: ResourceRef::Binding(binding_index),
+                ..
+            } => Some(binding_index),
             _ => None,
         })
         .collect();
@@ -292,16 +295,16 @@ fn separates_resource_heap_from_table_across_guard_ladder_and_still_rejects_same
     let Ok(module) = try_lift_fragment(&clean_words, 11, user_layout.clone(), None) else {
         panic!("resource-heap path guarded by CfgRouteEq must lift cleanly");
     };
-    let Some(expected_binding) = resource_heap_fallback_binding_in_group(16 / 4, 2) else {
-        panic!("sgpr quad 4 sampled D2 fallback binding must exist");
-    };
     assert!(module.blocks.iter().flat_map(|b| &b.instructions).any(|i| {
         matches!(
             i.op,
             IrOp::ImageSample {
-                texture_binding,
+                texture: ResourceRef::Heap {
+                    uniformity: IndexUniformity::DrawUniform,
+                    ..
+                },
                 ..
-            } if texture_binding == expected_binding
+            }
         )
     }));
 

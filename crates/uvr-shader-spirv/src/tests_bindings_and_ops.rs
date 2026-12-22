@@ -4,7 +4,8 @@ use rspirv::dr::Operand;
 use spirv::{Decoration, Op};
 use uvr_shader_core::{
     AtomicOp, BinaryOp, BlockId, ImageDim, ImageOffset, ImageSampleLod, IrBlock, IrInst, IrModule,
-    IrOp, IrType, ResourceKind, ScalarType, ShaderStage, SubgroupOp, UnaryOp, ValueId, WaveSize,
+    IrOp, IrType, ResourceKind, ResourceRef, ScalarType, ShaderStage, SubgroupOp, UnaryOp, ValueId,
+    WaveSize,
 };
 
 use crate::tests::{decode_spirv_module, emit_via_registry, target_wave32_max, val, void_op};
@@ -66,7 +67,7 @@ fn build_binding_zero_compute_module() -> IrModule {
                 1,
                 u32_t,
                 IrOp::BufferLoad {
-                    binding_index: 0,
+                    buffer: ResourceRef::Binding(0),
                     byte_offset: ValueId(0),
                 },
             ),
@@ -82,7 +83,7 @@ fn build_binding_zero_compute_module() -> IrModule {
                 5,
                 texel_ty,
                 IrOp::ImageSample {
-                    texture_binding: 0,
+                    texture: ResourceRef::Binding(0),
                     sampler: uvr_shader_core::SamplerRef::Binding(0),
                     dim: ImageDim::D2,
                     coords: ValueId(3),
@@ -96,7 +97,7 @@ fn build_binding_zero_compute_module() -> IrModule {
                 6,
                 texel_ty,
                 IrOp::ImageLoad {
-                    texture_binding: 0,
+                    texture: ResourceRef::Binding(0),
                     dim: ImageDim::D2,
                     coords: ValueId(4),
                     sample: None,
@@ -112,7 +113,7 @@ fn build_binding_zero_compute_module() -> IrModule {
                 },
             ),
             void_op(IrOp::ImageStore {
-                texture_binding: 0,
+                texture: ResourceRef::Binding(0),
                 dim: ImageDim::D2Array,
                 coords: ValueId(8),
                 sample: None,
@@ -120,7 +121,7 @@ fn build_binding_zero_compute_module() -> IrModule {
                 predicate: None,
             }),
             void_op(IrOp::BufferStore {
-                binding_index: 0,
+                buffer: ResourceRef::Binding(0),
                 byte_offset: ValueId(0),
                 value: ValueId(1),
                 predicate: None,
@@ -177,14 +178,14 @@ fn emits_storage_only_image_load_and_store_on_same_binding_zero() {
                 2,
                 texel_ty,
                 IrOp::ImageLoad {
-                    texture_binding: 0,
+                    texture: ResourceRef::Binding(0),
                     dim: ImageDim::D2,
                     coords: ValueId(1),
                     sample: None,
                 },
             ),
             void_op(IrOp::ImageStore {
-                texture_binding: 0,
+                texture: ResourceRef::Binding(0),
                 dim: ImageDim::D2,
                 coords: ValueId(1),
                 sample: None,
@@ -233,7 +234,7 @@ fn gather_insts() -> Vec<uvr_shader_core::IrInst> {
             5,
             texel_ty,
             IrOp::ImageGather {
-                texture_binding: 0,
+                texture: ResourceRef::Binding(0),
                 sampler: uvr_shader_core::SamplerRef::Binding(0),
                 dim: ImageDim::D2,
                 coords: ValueId(4),
@@ -246,7 +247,7 @@ fn gather_insts() -> Vec<uvr_shader_core::IrInst> {
             6,
             texel_ty,
             IrOp::ImageGather {
-                texture_binding: 0,
+                texture: ResourceRef::Binding(0),
                 sampler: uvr_shader_core::SamplerRef::Binding(0),
                 dim: ImageDim::D2,
                 coords: ValueId(4),
@@ -293,7 +294,7 @@ fn atomic_tail_insts() -> Vec<uvr_shader_core::IrInst> {
             u32_t,
             IrOp::BufferAtomic {
                 op: AtomicOp::Add,
-                binding_index: 0,
+                buffer: ResourceRef::Binding(0),
                 byte_offset: ValueId(0),
                 value: ValueId(10),
                 predicate: None,
@@ -313,14 +314,14 @@ fn atomic_tail_insts() -> Vec<uvr_shader_core::IrInst> {
             u32_t,
             IrOp::BufferAtomic {
                 op: AtomicOp::SMax,
-                binding_index: 0,
+                buffer: ResourceRef::Binding(0),
                 byte_offset: ValueId(0),
                 value: ValueId(11),
                 predicate: Some(ValueId(13)),
             },
         ),
         void_op(IrOp::BufferStore {
-            binding_index: 0,
+            buffer: ResourceRef::Binding(0),
             byte_offset: ValueId(0),
             value: ValueId(12),
             predicate: None,
@@ -372,7 +373,7 @@ fn emits_vertex_ubyte_unpack_convert_and_clamp_sequence() {
             1,
             u32_t,
             IrOp::BufferLoad {
-                binding_index: 0,
+                buffer: ResourceRef::Binding(0),
                 byte_offset: ValueId(0),
             },
         ),

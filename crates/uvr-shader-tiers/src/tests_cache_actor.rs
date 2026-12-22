@@ -12,9 +12,9 @@ use uvr_gfx_core::{
     GraphicsDevice, ImageDesc, ImageHandle, MemoryBudgetSnapshot, MemoryPoolStats, ObserverId,
     PipelineHandle, PipelineLayoutDesc, PipelineLayoutHandle, PipelineLibraryHandle,
     PipelineLibraryPart, PipelineLinkMode, PipelineStateDescriptor, PipelineTier,
-    PipelineTimestampSample, QueueRole, ReclaimOutcome, RecordedGpuOp, SamplerHeapSetHandle,
-    SamplerHeapUpdate, StagingUploadResult, SubmissionTicket, Swapchain, SwapchainConfig,
-    TimelinePoint,
+    PipelineTimestampSample, QueueRole, ReclaimOutcome, RecordedGpuOp, ResourceHeapSetHandle,
+    ResourceHeapUpdate, SamplerHeapSetHandle, SamplerHeapUpdate, StagingUploadResult,
+    SubmissionTicket, Swapchain, SwapchainConfig, TimelinePoint,
 };
 use uvr_shader_core::{LoweringProfile, LoweringTarget};
 
@@ -45,9 +45,7 @@ pub(crate) fn empty_metadata() -> PipelineMetadata {
         table_slot_limits: Vec::new(),
         sampler_table_slot_limits: Vec::new(),
         inline_samplers: Vec::new(),
-        uses_sampler_heap: false,
-        uses_global_va_table: false,
-        uses_buffer_stride_table: false,
+        layout_flags: crate::cache_types::PipelineLayoutFlags::default(),
         compute_workgroup_size: None,
     }
 }
@@ -111,6 +109,19 @@ impl GraphicsDevice for StopCacheOnOpDevice {
     }
     fn destroy_sampler_heap_set(&self, handle: SamplerHeapSetHandle) -> Result<(), GfxError> {
         self.inner.destroy_sampler_heap_set(handle)
+    }
+    fn create_resource_heap_set(&self, count: u32) -> Result<ResourceHeapSetHandle, GfxError> {
+        self.inner.create_resource_heap_set(count)
+    }
+    fn update_resource_heap_set(
+        &self,
+        handle: ResourceHeapSetHandle,
+        updates: &[ResourceHeapUpdate],
+    ) -> Result<(), GfxError> {
+        self.inner.update_resource_heap_set(handle, updates)
+    }
+    fn destroy_resource_heap_set(&self, handle: ResourceHeapSetHandle) -> Result<(), GfxError> {
+        self.inner.destroy_resource_heap_set(handle)
     }
     fn upload_buffer(
         &self,

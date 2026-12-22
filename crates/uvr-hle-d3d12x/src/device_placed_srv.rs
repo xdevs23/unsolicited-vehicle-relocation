@@ -7,7 +7,6 @@ use crate::abi::{
     D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12ResourceDesc,
 };
 use crate::descriptor_mem::write_guest_descriptor;
-use crate::device_descriptors::set_tracked_view;
 use crate::device_resources::create_placed_uma_resource;
 use crate::error::{D3D12XError, HRESULT_E_INVALIDARG, HRESULT_S_OK};
 use crate::fast_views::ResourceFastInfo;
@@ -38,7 +37,7 @@ fn commit_placed_descriptor(
         }
     }
     if let Some(dev) = tables.devices.get_mut(&device_handle) {
-        set_tracked_view(&mut dev.cbv_srv_uav_views, dest_cpu_handle, descriptor);
+        dev.set_cbv_srv_uav_view(dest_cpu_handle, descriptor, true);
     }
     com_ok(HRESULT_S_OK)
 }

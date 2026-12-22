@@ -9,7 +9,7 @@ use uvr_shader_core::{
     BUFFER_STRIDE_TABLE_LANE_COUNT_DWORD, BUFFER_STRIDE_TABLE_LANE_DWORDS,
     BUFFER_STRIDE_TABLE_LANE_GROUP_LEN_DWORD, BUFFER_STRIDE_TABLE_LANE_MIN_GROUP_DWORD,
     BUFFER_STRIDE_TABLE_ZERO_DWORD, DESCRIPTOR_BINDING_PARAM_STRIDE, EmissionErrorKind,
-    IrErrorKind, IrOp, IrType, ScalarType, ShaderError, ShaderStage,
+    IrErrorKind, IrOp, IrType, ResourceRef, ScalarType, ShaderError, ShaderStage,
 };
 
 use crate::emit_global_va_table::{ResolveGlobalVaFn, maybe_emit_resolve_global_va_fn};
@@ -27,7 +27,7 @@ pub fn emit_table_lookup_helpers(
 }
 
 impl Emitter<'_> {
-    fn load_stride_table_word(
+    pub(crate) fn load_stride_table_word(
         &mut self,
         table_var: Word,
         word_idx: Word,
@@ -53,7 +53,11 @@ impl Emitter<'_> {
         let mut unique_bindings = BTreeSet::new();
         for block in &self.module.blocks {
             for inst in &block.instructions {
-                if let IrOp::BufferStride { binding_index, .. } = inst.op {
+                if let IrOp::BufferStride {
+                    buffer: ResourceRef::Binding(binding_index),
+                    ..
+                } = inst.op
+                {
                     unique_bindings.extend([binding_index]);
                 }
             }
@@ -147,10 +151,16 @@ impl Emitter<'_> {
 
     pub fn emit_buffer_stride(
         &mut self,
-        binding_index: u32,
+        buffer: ResourceRef,
         fallback_stride: u32,
         result_type: IrType,
     ) -> Result<EmittedValue, ShaderError> {
+        let binding_index = match buffer {
+            ResourceRef::Binding(binding_index) => binding_index,
+            ResourceRef::Heap { index, .. } => {
+                return self.emit_resource_heap_buffer_stride(index, fallback_stride, result_type);
+            }
+        };
         if result_type != IrType::Scalar(ScalarType::U32) {
             return Err(ShaderError::InvalidIr {
                 block: self.current_block,

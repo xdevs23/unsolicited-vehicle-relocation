@@ -3,8 +3,8 @@
 use std::collections::{BTreeMap, HashMap};
 
 use crate::ir::{
-    BinaryOp, BlockId, BuiltInKind, ComparePredicate, IrInst, IrModule, IrOp, IrType, UnaryOp,
-    ValueId,
+    BinaryOp, BlockId, BuiltInKind, ComparePredicate, IrInst, IrModule, IrOp, IrType, ResourceRef,
+    UnaryOp, ValueId,
 };
 use crate::ir_cfg::{CfgAnalysis, is_gvn_eligible, is_int_scalar, type_scalar};
 use crate::ir_rewrite::{remap_op_uses, resolve_replacement, substitute_values};
@@ -84,7 +84,7 @@ enum GvnExpr {
     },
     BufferStride {
         ty: IrType,
-        binding_index: u32,
+        buffer: ResourceRef,
         fallback_stride: u32,
     },
     LoadRootConstant {
@@ -157,11 +157,11 @@ fn expr_for_pure_resource(ty: IrType, op: &IrOp) -> Option<GvnExpr> {
             index: *index,
         }),
         IrOp::BufferStride {
-            binding_index,
+            buffer,
             fallback_stride,
         } => Some(GvnExpr::BufferStride {
             ty,
-            binding_index: *binding_index,
+            buffer: *buffer,
             fallback_stride: *fallback_stride,
         }),
         IrOp::LoadRootConstant { parameter, dword } => Some(GvnExpr::LoadRootConstant {

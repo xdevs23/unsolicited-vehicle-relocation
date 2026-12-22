@@ -83,6 +83,10 @@ pub enum ResourceKind {
     SamplerHeap,
     GlobalVaTable,
     BufferStrideTable,
+    ResourceHeapBuffers,
+    ResourceHeapSampledImages,
+    ResourceHeapStorageImages,
+    ResourceHeapStrideTable,
 }
 
 impl ResourceKind {
@@ -104,6 +108,36 @@ impl ResourceKind {
     #[must_use]
     pub const fn is_buffer_stride_table(self) -> bool {
         matches!(self, Self::BufferStrideTable)
+    }
+
+    #[must_use]
+    pub const fn is_resource_heap_buffers(self) -> bool {
+        matches!(self, Self::ResourceHeapBuffers)
+    }
+
+    #[must_use]
+    pub const fn is_resource_heap_sampled_images(self) -> bool {
+        matches!(self, Self::ResourceHeapSampledImages)
+    }
+
+    #[must_use]
+    pub const fn is_resource_heap_storage_images(self) -> bool {
+        matches!(self, Self::ResourceHeapStorageImages)
+    }
+
+    #[must_use]
+    pub const fn is_resource_heap_stride_table(self) -> bool {
+        matches!(self, Self::ResourceHeapStrideTable)
+    }
+
+    #[must_use]
+    pub const fn is_resource_heap_array(self) -> bool {
+        matches!(
+            self,
+            Self::ResourceHeapBuffers
+                | Self::ResourceHeapSampledImages
+                | Self::ResourceHeapStorageImages
+        )
     }
 
     #[must_use]

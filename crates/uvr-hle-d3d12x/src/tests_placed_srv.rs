@@ -5,8 +5,8 @@ use std::sync::Arc;
 use uvr_bridge_abi::{ComInterfaceId, clear_com_vtables};
 use uvr_gfx_core::{
     BarrierStage, ComponentSwizzle, DescriptorBindingWrite, DescriptorResourceRef,
-    GraphicsBackendConsumer, ImageUsageFlags, ImageViewSpec, MemoryBarrierOp, PixelFormat,
-    RecordedGpuOp,
+    GraphicsBackendConsumer, ImageUsageFlags, ImageViewKind, ImageViewSpec, MemoryBarrierOp,
+    PixelFormat, RecordedGpuOp,
 };
 use uvr_guest_mem::GuestBuffer;
 use uvr_runtime_core::{
@@ -446,6 +446,7 @@ fn placed_srv_tiled_texture_syncs_via_page_store_and_emits_copy_buffer_to_image(
                     mip_count: 1,
                     base_layer: 0,
                     layer_count: 0,
+                    view_kind: Some(ImageViewKind::Dim2D),
                 }),
             },
         }]

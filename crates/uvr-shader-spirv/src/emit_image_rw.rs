@@ -3,10 +3,13 @@
 use rspirv::dr::Operand;
 use spirv::{ImageOperands, Word};
 use uvr_shader_core::{
-    EmissionErrorKind, ImageDim, IrErrorKind, IrType, ScalarType, ShaderError, ValueId,
+    EmissionErrorKind, ImageDim, IndexUniformity, IrErrorKind, IrType, RESOURCE_HEAP_BINDING,
+    ResourceRef, ScalarType, ShaderError, ValueId,
 };
 
 use crate::emit_ops::Emitter;
+use crate::emit_resource_heap::HeapIndexRef;
+use crate::policy_scan::ResourceHeapStorageKey;
 use crate::policy_scan_image::sampled_scalar_from_type;
 use crate::resources::{SampledTextureVar, StorageTextureVar};
 use crate::types::EmittedValue;
@@ -17,7 +20,7 @@ pub(crate) enum TextureTarget {
     Storage(StorageTextureVar),
 }
 
-fn sample_image_operands(sample: Option<Word>) -> (Option<ImageOperands>, Vec<Operand>) {
+pub(crate) fn sample_image_operands(sample: Option<Word>) -> (Option<ImageOperands>, Vec<Operand>) {
     match sample {
         Some(sample_w) => (Some(ImageOperands::SAMPLE), vec![Operand::IdRef(sample_w)]),
         None => (None, Vec::new()),
@@ -75,24 +78,37 @@ impl Emitter<'_> {
 
     pub fn emit_image_load(
         &mut self,
-        texture_binding: u32,
+        texture: ResourceRef,
         op_dim: ImageDim,
         coords: ValueId,
         sample: Option<ValueId>,
         result_type: IrType,
     ) -> Result<EmittedValue, ShaderError> {
+        let (_, coord_v) = self.lookup(coords)?;
+        let sample_v = self.lookup_msaa_sample(op_dim, sample)?;
+        let texture_binding = match texture {
+            ResourceRef::Binding(texture_binding) => texture_binding,
+            ResourceRef::Heap { index, uniformity } => {
+                return self.emit_resource_heap_image_load(
+                    index,
+                    uniformity,
+                    op_dim,
+                    coord_v,
+                    sample_v,
+                    result_type,
+                );
+            }
+        };
         let target = self.resolve_texture_for_dim(texture_binding, op_dim)?;
-        let (sampled_scalar, dim) = match target {
+        let sampled_scalar = match target {
             TextureTarget::Sampled(s) => {
                 if s.dim == ImageDim::Cube {
                     return Err(self.err(EmissionErrorKind::UnsupportedOperation));
                 }
-                (s.sampled_scalar, s.dim)
+                s.sampled_scalar
             }
-            TextureTarget::Storage(st) => (st.sampled_scalar, st.dim),
+            TextureTarget::Storage(st) => st.sampled_scalar,
         };
-        let (_, coord_v) = self.lookup(coords)?;
-        let sample_v = self.lookup_msaa_sample(dim, sample)?;
         let vec4_ty = self.types.vector_ty(&mut self.builder, 4, sampled_scalar)?;
         let load_one = |this: &mut Self, c: Word, s: Option<Word>| -> Result<Word, ShaderError> {
             match target {
@@ -165,7 +181,7 @@ impl Emitter<'_> {
             .map_err(|_| self.err(EmissionErrorKind::BuilderFailed))
     }
 
-    fn adapt_storage_image_read(
+    pub(crate) fn adapt_storage_image_read(
         &mut self,
         sampled_scalar: ScalarType,
         result_type: IrType,
@@ -305,28 +321,70 @@ impl Emitter<'_> {
             .map_err(|_| self.err(EmissionErrorKind::BuilderFailed))
     }
 
+    fn resolve_image_store_target(
+        &self,
+        texture: ResourceRef,
+        op_dim: ImageDim,
+        val_ty: IrType,
+    ) -> Result<(StorageTextureVar, Option<HeapIndexRef>), ShaderError> {
+        match texture {
+            ResourceRef::Binding(texture_binding) => {
+                let Some(&tex) = self.resources.storage_textures.get(&texture_binding) else {
+                    return Err(self.err(EmissionErrorKind::InvalidBindingIndex {
+                        binding_index: texture_binding,
+                    }));
+                };
+                Ok((tex, None))
+            }
+            ResourceRef::Heap { index, uniformity } => {
+                let scalar = sampled_scalar_from_type(self.stage, val_ty)?;
+                let Some(&tex) =
+                    self.resources
+                        .resource_heap_storage_images
+                        .get(&ResourceHeapStorageKey {
+                            dim: op_dim,
+                            sampled_scalar: scalar,
+                            is_atomic: false,
+                        })
+                else {
+                    return Err(self.err(EmissionErrorKind::InvalidBindingIndex {
+                        binding_index: RESOURCE_HEAP_BINDING,
+                    }));
+                };
+                let (idx_ty, idx_v) = self.lookup(index)?;
+                Ok((
+                    tex,
+                    Some(HeapIndexRef {
+                        idx_ty,
+                        idx_v,
+                        uniformity,
+                    }),
+                ))
+            }
+        }
+    }
+
     pub fn emit_image_store(
         &mut self,
-        texture_binding: u32,
+        texture: ResourceRef,
+        op_dim: ImageDim,
         coords: ValueId,
         sample: Option<ValueId>,
         value: ValueId,
         predicate: Option<ValueId>,
     ) -> Result<(), ShaderError> {
-        let Some(&StorageTextureVar {
-            var,
-            image_ty,
-            dim,
-            sampled_scalar,
-        }) = self.resources.storage_textures.get(&texture_binding)
-        else {
-            return Err(self.err(EmissionErrorKind::InvalidBindingIndex {
-                binding_index: texture_binding,
-            }));
-        };
+        let (val_ty, val_v) = self.lookup(value)?;
+        let (
+            StorageTextureVar {
+                var,
+                image_ty,
+                dim,
+                sampled_scalar,
+            },
+            heap_idx,
+        ) = self.resolve_image_store_target(texture, op_dim, val_ty)?;
         let (_, coord_v) = self.lookup(coords)?;
         let sample_v = self.lookup_msaa_sample(dim, sample)?;
-        let (val_ty, val_v) = self.lookup(value)?;
         let val_v = self.emit_lane_1(val_v, |this, w| {
             this.adapt_image_store_texel(val_ty, sampled_scalar, w)
         })?;
@@ -335,16 +393,29 @@ impl Emitter<'_> {
             None => None,
         };
         let pred_v = self.mask_opt_pred_with_padded_active(pred_v)?;
-        let dual = coord_v.is_dual()
+        let dual = heap_idx.is_some_and(|h| h.idx_v.is_dual())
+            || coord_v.is_dual()
             || val_v.is_dual()
             || sample_v.is_some_and(EmittedValue::is_dual)
             || pred_v.is_some_and(EmittedValue::is_dual);
-        let write_one = |this: &mut Self, c: Word, s: Option<Word>, v: Word, p: Option<Word>| {
+        let write_one = |this: &mut Self,
+                         idx_opt: Option<(IrType, Word, IndexUniformity)>,
+                         c: Word,
+                         s: Option<Word>,
+                         v: Word,
+                         p: Option<Word>| {
             this.emit_predicated(p, |inner| {
-                let img = inner
-                    .builder
-                    .load(image_ty, None, var, None, [])
-                    .map_err(|_| inner.err(EmissionErrorKind::BuilderFailed))?;
+                let img = match idx_opt {
+                    Some((idx_ty, idx_w, uniformity)) => {
+                        inner
+                            .load_resource_heap_image(var, image_ty, idx_ty, idx_w, uniformity)?
+                            .0
+                    }
+                    None => inner
+                        .builder
+                        .load(image_ty, None, var, None, [])
+                        .map_err(|_| inner.err(EmissionErrorKind::BuilderFailed))?,
+                };
                 let (opt_mask, ops) = sample_image_operands(s);
                 inner
                     .builder
@@ -354,6 +425,7 @@ impl Emitter<'_> {
         };
         write_one(
             self,
+            heap_idx.map(|h| (h.idx_ty, h.idx_v.lo(), h.uniformity)),
             coord_v.lo(),
             sample_v.map(EmittedValue::lo),
             val_v.lo(),
@@ -362,6 +434,7 @@ impl Emitter<'_> {
         if dual {
             write_one(
                 self,
+                heap_idx.map(|h| (h.idx_ty, h.idx_v.hi(), h.uniformity)),
                 coord_v.hi(),
                 sample_v.map(EmittedValue::hi),
                 val_v.hi(),

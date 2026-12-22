@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 
 use uvr_shader_core::{
-    BinaryOp, BlockId, ComparePredicate, IrOp, IrType, ScalarType, UnaryOp, ValueId,
+    BinaryOp, BlockId, ComparePredicate, IrOp, IrType, ResourceRef, ScalarType, UnaryOp, ValueId,
 };
 
 use crate::lift::LiftContext;
@@ -105,28 +105,28 @@ impl BvhEmit<'_, '_> {
         unpack_f16x2_as_f32(self.ctx, self.block, packed)
     }
 
-    fn load_u32(&mut self, binding_index: u32, base: ValueId, delta: u32) -> ValueId {
+    fn load_u32(&mut self, buffer: ResourceRef, base: ValueId, delta: u32) -> ValueId {
         let byte_offset = add_byte_stride(self.ctx, self.block, base, delta);
         self.emit(
             IrType::Scalar(ScalarType::U32),
             IrOp::BufferLoad {
-                binding_index,
+                buffer,
                 byte_offset,
             },
         )
     }
 
-    fn load_f32(&mut self, binding: u32, base: ValueId, delta: u32) -> ValueId {
-        let raw = self.load_u32(binding, base, delta);
+    fn load_f32(&mut self, buffer: ResourceRef, base: ValueId, delta: u32) -> ValueId {
+        let raw = self.load_u32(buffer, base, delta);
         self.ctx
             .emit_bitcast(self.block, IrType::Scalar(ScalarType::F32), raw)
     }
 
-    fn load_vec3(&mut self, binding: u32, base: ValueId, delta: u32) -> Vec3 {
+    fn load_vec3(&mut self, buffer: ResourceRef, base: ValueId, delta: u32) -> Vec3 {
         [
-            self.load_f32(binding, base, delta),
-            self.load_f32(binding, base, delta + 4),
-            self.load_f32(binding, base, delta + 8),
+            self.load_f32(buffer, base, delta),
+            self.load_f32(buffer, base, delta + 4),
+            self.load_f32(buffer, base, delta + 8),
         ]
     }
 
@@ -162,7 +162,7 @@ impl BvhEmit<'_, '_> {
 
     pub(crate) fn intersect_triangle(
         &mut self,
-        binding: u32,
+        buffer: ResourceRef,
         node_offset: ValueId,
         node_type: ValueId,
         ray: &RayInputs,
@@ -176,9 +176,9 @@ impl BvhEmit<'_, '_> {
         let is_tri3 = self.cmp(ComparePredicate::Eq, node_type, c3);
         let off_c = self.sel(ScalarType::U32, is_tri3, node_offset, off_c_next);
 
-        let v0 = self.load_vec3(binding, off_a, 0);
-        let v1 = self.load_vec3(binding, off_b, 0);
-        let v2 = self.load_vec3(binding, off_c, 0);
+        let v0 = self.load_vec3(buffer, off_a, 0);
+        let v1 = self.load_vec3(buffer, off_b, 0);
+        let v2 = self.load_vec3(buffer, off_c, 0);
 
         let e1 = self.vec3_sub(v1, v0);
         let e2 = self.vec3_sub(v2, v0);
@@ -284,14 +284,14 @@ impl BvhEmit<'_, '_> {
 
     fn intersect_box_children(
         &mut self,
-        binding: u32,
+        buffer: ResourceRef,
         node_offset: ValueId,
         ray: &RayInputs,
         stride: u32,
         mut load_aabb: impl FnMut(&mut Self, u32) -> (Vec3, Vec3),
     ) -> [ValueId; 4] {
         let hits: [(ValueId, ValueId); 4] = [0u32, 1, 2, 3].map(|child| {
-            let ptr = self.load_u32(binding, node_offset, child * 4);
+            let ptr = self.load_u32(buffer, node_offset, child * 4);
             let (bmin, bmax) = load_aabb(self, BOX_CHILDREN_BYTES + child * stride);
             self.test_box_slab(ptr, bmin, bmax, ray)
         });
@@ -302,19 +302,19 @@ impl BvhEmit<'_, '_> {
 
     pub(crate) fn intersect_box16(
         &mut self,
-        binding: u32,
+        buffer: ResourceRef,
         node_offset: ValueId,
         ray: &RayInputs,
     ) -> [ValueId; 4] {
         self.intersect_box_children(
-            binding,
+            buffer,
             node_offset,
             ray,
             BOX16_AABB_STRIDE_BYTES,
             |e, off| {
-                let w0 = e.load_u32(binding, node_offset, off);
-                let w1 = e.load_u32(binding, node_offset, off + 4);
-                let w2 = e.load_u32(binding, node_offset, off + 8);
+                let w0 = e.load_u32(buffer, node_offset, off);
+                let w1 = e.load_u32(buffer, node_offset, off + 4);
+                let w2 = e.load_u32(buffer, node_offset, off + 8);
                 let (min_x, min_y) = e.unpack_f16x2(w0);
                 let (min_z, max_x) = e.unpack_f16x2(w1);
                 let (max_y, max_z) = e.unpack_f16x2(w2);
@@ -325,19 +325,19 @@ impl BvhEmit<'_, '_> {
 
     pub(crate) fn intersect_box32(
         &mut self,
-        binding: u32,
+        buffer: ResourceRef,
         node_offset: ValueId,
         ray: &RayInputs,
     ) -> [ValueId; 4] {
         self.intersect_box_children(
-            binding,
+            buffer,
             node_offset,
             ray,
             BOX32_AABB_STRIDE_BYTES,
             |e, off| {
                 (
-                    e.load_vec3(binding, node_offset, off),
-                    e.load_vec3(binding, node_offset, off + 12),
+                    e.load_vec3(buffer, node_offset, off),
+                    e.load_vec3(buffer, node_offset, off + 12),
                 )
             },
         )

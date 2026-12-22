@@ -5,8 +5,9 @@ use std::num::NonZeroU64;
 use std::sync::Arc;
 
 use uvr_gfx_core::{
-    BufferHandle, ContentDigest, GraphicsDevice, PipelineStateDescriptor, RootArgumentLayout,
-    SamplerDesc, SamplerHeapSetHandle, SubmissionTicket,
+    BufferHandle, ContentDigest, GraphicsDevice, ImageHandle, PipelineStateDescriptor,
+    ResourceHeapSetHandle, ResourceHeapSlot, RootArgumentLayout, SamplerDesc, SamplerHeapSetHandle,
+    SubmissionTicket,
 };
 use uvr_guest_mem::GuestBuffer;
 
@@ -15,7 +16,7 @@ use crate::error::D3D12XError;
 use crate::fast_views::FenceAtomicState;
 use crate::rootsig::RootSignatureModel;
 use crate::rootsig_arena::build_guest_desc_arena;
-use crate::state::{ObjectMeta, ObjectTables, RootBindingView};
+use crate::state::{CbvSrvUavDescriptor, ObjectMeta, ObjectTables, RootBindingView};
 
 pub struct PendingFenceSignal {
     pub value: u64,
@@ -136,15 +137,40 @@ pub struct DescriptorHeapState {
     pub gpu_device: Option<Arc<dyn GraphicsDevice>>,
     pub gpu_sampler_heap_set: Option<SamplerHeapSetHandle>,
     pub synced_samplers: Vec<Option<SamplerDesc>>,
+    pub gpu_resource_heap_set: Option<ResourceHeapSetHandle>,
+    pub synced_resources: HashMap<u32, ResourceHeapSlot>,
+    pub buffer_to_synced_slots: HashMap<BufferHandle, HashSet<u32>>,
+    pub image_to_synced_slots: HashMap<ImageHandle, HashSet<u32>>,
+    pub raw_heap_shadow: Vec<u8>,
+    pub decoded_guest_slots: HashMap<u32, CbvSrvUavDescriptor>,
+    pub explicit_null_slots: HashSet<u32>,
+    pub uav_image_slots: HashMap<u32, u64>,
+    pub buffer_slots: HashMap<u32, (u64, u64, u64)>,
+    pub uncovered_raw_uma_slots: HashSet<u32>,
+    pub pending_uma_image_resources: HashSet<u64>,
+    pub dirty_resource_slots: HashSet<u32>,
+    pub pending_unmaterialized_slots: HashSet<u32>,
+    pub unresolved_guest_slots: HashSet<u32>,
+    pub synced_views_generation: Option<u64>,
+    pub raw_heap_shadow_initialized: bool,
+    pub last_unresolved_retry_va_gen: u64,
 }
 
 impl Drop for DescriptorHeapState {
     fn drop(&mut self) {
-        if let (Some(gpu_dev), Some(handle)) =
-            (self.gpu_device.take(), self.gpu_sampler_heap_set.take())
-            && let Err(err) = gpu_dev.destroy_sampler_heap_set(handle)
-        {
-            eprintln!("uvr-hle-d3d12x: failed destroying GPU sampler heap set on drop: {err}");
+        let sampler_set = self.gpu_sampler_heap_set.take();
+        let resource_set = self.gpu_resource_heap_set.take();
+        if let Some(gpu_dev) = self.gpu_device.take() {
+            if let Some(handle) = sampler_set
+                && let Err(err) = gpu_dev.destroy_sampler_heap_set(handle)
+            {
+                eprintln!("uvr-hle-d3d12x: failed destroying GPU sampler heap set on drop: {err}");
+            }
+            if let Some(handle) = resource_set
+                && let Err(err) = gpu_dev.destroy_resource_heap_set(handle)
+            {
+                eprintln!("uvr-hle-d3d12x: failed destroying GPU resource heap set on drop: {err}");
+            }
         }
     }
 }

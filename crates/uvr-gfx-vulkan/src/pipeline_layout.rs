@@ -4,8 +4,9 @@ use std::collections::BTreeMap;
 
 use ash::vk;
 use uvr_gfx_core::{
-    DescriptorBindingKind, DescriptorBindingShape, DescriptorBindingSpec, GfxError, GfxOperation,
-    GpuCapabilities, GpuFeatureFlags, PipelineErrorKind, PipelineLayoutDesc, PipelineStageMask,
+    DepthStencilFlags, DescriptorBindingKind, DescriptorBindingShape, DescriptorBindingSpec,
+    GfxError, GfxOperation, GpuCapabilities, GpuFeatureFlags, PipelineDepthStencilSummary,
+    PipelineErrorKind, PipelineLayoutDesc, PipelineStageMask, PixelFormat,
 };
 
 use crate::error::VulkanError;
@@ -18,6 +19,22 @@ pub struct PipelineBundle {
     pub set_layouts: Vec<vk::DescriptorSetLayout>,
     pub bindings: Vec<DescriptorBindingSpec>,
     pub push_constant_bytes: u32,
+    pub writes_depth_stencil: bool,
+}
+
+#[must_use]
+pub const fn depth_stencil_writes_attachment(
+    ds: &PipelineDepthStencilSummary,
+    depth_format: PixelFormat,
+) -> bool {
+    let has_depth = !matches!(depth_format, PixelFormat::Unknown);
+    let depth_write = has_depth
+        && ds.flags.contains(DepthStencilFlags::DEPTH_ENABLE)
+        && ds.flags.contains(DepthStencilFlags::DEPTH_WRITE_ALL);
+    let stencil_write = depth_format.has_stencil()
+        && ds.flags.contains(DepthStencilFlags::STENCIL_ENABLE)
+        && ds.stencil_write_mask != 0;
+    depth_write || stencil_write
 }
 
 fn pipe_err(reason: PipelineErrorKind) -> VulkanError {
@@ -33,45 +50,81 @@ pub fn destroy_set_layouts(device: &ash::Device, set_layouts: &[vk::DescriptorSe
     }
 }
 
-fn validate_uab_sampler_totals(
+const fn variable_uab_kind_limits(
     caps: &GpuCapabilities,
+    kind: DescriptorBindingKind,
+) -> Option<(GpuFeatureFlags, u32, u32)> {
+    match kind {
+        DescriptorBindingKind::Sampler => Some((
+            GpuFeatureFlags::SAMPLER_HEAP_INDEXING,
+            caps.limits.max_descriptor_set_update_after_bind_samplers,
+            caps.limits
+                .max_per_stage_descriptor_update_after_bind_samplers,
+        )),
+        DescriptorBindingKind::StorageBuffer => Some((
+            GpuFeatureFlags::RESOURCE_HEAP_INDEXING,
+            caps.limits
+                .max_descriptor_set_update_after_bind_storage_buffers,
+            caps.limits
+                .max_per_stage_descriptor_update_after_bind_storage_buffers,
+        )),
+        DescriptorBindingKind::SampledTexture => Some((
+            GpuFeatureFlags::RESOURCE_HEAP_INDEXING,
+            caps.limits
+                .max_descriptor_set_update_after_bind_sampled_images,
+            caps.limits
+                .max_per_stage_descriptor_update_after_bind_sampled_images,
+        )),
+        DescriptorBindingKind::StorageTexture => Some((
+            GpuFeatureFlags::RESOURCE_HEAP_INDEXING,
+            caps.limits
+                .max_descriptor_set_update_after_bind_storage_images,
+            caps.limits
+                .max_per_stage_descriptor_update_after_bind_storage_images,
+        )),
+        DescriptorBindingKind::UniformBuffer => None,
+    }
+}
+
+const ALL_PIPELINE_STAGES: [PipelineStageMask; 8] = [
+    PipelineStageMask::VERTEX,
+    PipelineStageMask::TESSELLATION_CONTROL,
+    PipelineStageMask::TESSELLATION_EVALUATION,
+    PipelineStageMask::GEOMETRY,
+    PipelineStageMask::TASK,
+    PipelineStageMask::MESH,
+    PipelineStageMask::FRAGMENT,
+    PipelineStageMask::COMPUTE,
+];
+
+fn validate_uab_kind_totals(
     bindings: &[DescriptorBindingSpec],
-    var_sampler: (u32, u32, u32),
+    kind: DescriptorBindingKind,
+    first_var: (u32, u32, u32),
+    max_set_limit: u32,
+    max_stage_limit: u32,
 ) -> Result<(), VulkanError> {
-    const ALL_STAGES: [PipelineStageMask; 8] = [
-        PipelineStageMask::VERTEX,
-        PipelineStageMask::TESSELLATION_CONTROL,
-        PipelineStageMask::TESSELLATION_EVALUATION,
-        PipelineStageMask::GEOMETRY,
-        PipelineStageMask::TASK,
-        PipelineStageMask::MESH,
-        PipelineStageMask::FRAGMENT,
-        PipelineStageMask::COMPUTE,
-    ];
-    let mut total_samplers = 0u64;
+    let mut total = 0u64;
     let mut per_stage = [0u64; 8];
     for spec in bindings {
-        if spec.kind != DescriptorBindingKind::Sampler {
+        if spec.kind != kind {
             continue;
         }
         let count = match spec.shape {
             DescriptorBindingShape::Fixed => u64::from(spec.count.max(1)),
             DescriptorBindingShape::VariableUpdateAfterBind { max_count } => u64::from(max_count),
         };
-        total_samplers = total_samplers.saturating_add(count);
-        for (idx, stage) in ALL_STAGES.iter().enumerate() {
+        total = total.saturating_add(count);
+        for (idx, stage) in ALL_PIPELINE_STAGES.iter().enumerate() {
             if spec.stages.contains(*stage) {
                 per_stage[idx] = per_stage[idx].saturating_add(count);
             }
         }
     }
-    let max_set = u64::from(caps.limits.max_descriptor_set_update_after_bind_samplers);
-    let max_stage = u64::from(
-        caps.limits
-            .max_per_stage_descriptor_update_after_bind_samplers,
-    );
-    if total_samplers > max_set || per_stage.into_iter().any(|count| count > max_stage) {
-        let (set, binding, max_count) = var_sampler;
+    let max_set = u64::from(max_set_limit);
+    let max_stage = u64::from(max_stage_limit);
+    if total > max_set || per_stage.into_iter().any(|count| count > max_stage) {
+        let (set, binding, max_count) = first_var;
         return Err(pipe_err(
             PipelineErrorKind::InvalidVariableDescriptorBinding {
                 set,
@@ -81,6 +134,61 @@ fn validate_uab_sampler_totals(
         ));
     }
     Ok(())
+}
+
+fn validate_uab_per_stage_total_resources(
+    bindings: &[DescriptorBindingSpec],
+    first_var: (u32, u32, u32),
+    max_per_stage_resources: u32,
+) -> Result<(), VulkanError> {
+    let mut per_stage = [0u64; 8];
+    for spec in bindings {
+        let count = match spec.shape {
+            DescriptorBindingShape::Fixed => u64::from(spec.count.max(1)),
+            DescriptorBindingShape::VariableUpdateAfterBind { max_count } => u64::from(max_count),
+        };
+        for (idx, stage) in ALL_PIPELINE_STAGES.iter().enumerate() {
+            if spec.stages.contains(*stage) {
+                per_stage[idx] = per_stage[idx].saturating_add(count);
+            }
+        }
+    }
+    let limit = u64::from(max_per_stage_resources);
+    if per_stage.into_iter().any(|count| count > limit) {
+        let (set, binding, max_count) = first_var;
+        return Err(pipe_err(
+            PipelineErrorKind::InvalidVariableDescriptorBinding {
+                set,
+                binding,
+                max_count,
+            },
+        ));
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+struct KindUabCheck {
+    first_var: (u32, u32, u32),
+    max_set_limit: u32,
+    max_stage_limit: u32,
+}
+
+fn record_set_max_binding(
+    set_max_binding: &mut BTreeMap<u32, (u32, usize)>,
+    set: u32,
+    binding: u32,
+) {
+    if let Some((max_b, count_at_max)) = set_max_binding.get_mut(&set) {
+        if binding > *max_b {
+            *max_b = binding;
+            *count_at_max = 1;
+        } else if binding == *max_b {
+            *count_at_max += 1;
+        }
+    } else {
+        set_max_binding.extend([(set, (binding, 1))]);
+    }
 }
 
 pub fn validate_pipeline_layout_limits(
@@ -94,53 +202,39 @@ pub fn validate_pipeline_layout_limits(
             bytes: desc.push_constant_bytes,
         }));
     }
-    let uab_limit = caps
-        .limits
-        .max_descriptor_set_update_after_bind_samplers
-        .min(
-            caps.limits
-                .max_per_stage_descriptor_update_after_bind_samplers,
-        );
     let mut set_variable: BTreeMap<u32, (u32, u32)> = BTreeMap::new();
     let mut set_max_binding: BTreeMap<u32, (u32, usize)> = BTreeMap::new();
-    let mut var_sampler: Option<(u32, u32, u32)> = None;
+    let mut var_by_kind: BTreeMap<DescriptorBindingKind, KindUabCheck> = BTreeMap::new();
     for spec in &desc.bindings {
         if spec.set >= caps.limits.max_bound_descriptor_sets {
             return Err(pipe_err(PipelineErrorKind::TooManyDescriptorSets {
                 set_index: spec.set,
             }));
         }
-        if let Some((max_b, count_at_max)) = set_max_binding.get_mut(&spec.set) {
-            if spec.binding > *max_b {
-                *max_b = spec.binding;
-                *count_at_max = 1;
-            } else if spec.binding == *max_b {
-                *count_at_max += 1;
-            }
-        } else {
-            set_max_binding.extend([(spec.set, (spec.binding, 1))]);
-        }
+        record_set_max_binding(&mut set_max_binding, spec.set, spec.binding);
         if let DescriptorBindingShape::VariableUpdateAfterBind { max_count } = spec.shape {
-            if !caps
-                .features
-                .contains(GpuFeatureFlags::SAMPLER_HEAP_INDEXING)
-            {
+            let Some((required_feature, max_set_limit, max_stage_limit)) =
+                variable_uab_kind_limits(caps, spec.kind)
+            else {
+                return Err(pipe_err(
+                    PipelineErrorKind::InvalidVariableDescriptorBinding {
+                        set: spec.set,
+                        binding: spec.binding,
+                        max_count,
+                    },
+                ));
+            };
+            if !caps.features.contains(required_feature) {
                 return Err(pipe_err(PipelineErrorKind::UnsupportedFeature {
-                    feature: GpuFeatureFlags::SAMPLER_HEAP_INDEXING,
+                    feature: required_feature,
                 }));
             }
-            if max_count == 0 || max_count > uab_limit {
-                return Err(pipe_err(
-                    PipelineErrorKind::InvalidVariableDescriptorBinding {
-                        set: spec.set,
-                        binding: spec.binding,
-                        max_count,
-                    },
-                ));
-            }
-            if set_variable
-                .insert(spec.set, (spec.binding, max_count))
-                .is_some()
+            let uab_limit = max_set_limit.min(max_stage_limit);
+            if max_count == 0
+                || max_count > uab_limit
+                || set_variable
+                    .insert(spec.set, (spec.binding, max_count))
+                    .is_some()
             {
                 return Err(pipe_err(
                     PipelineErrorKind::InvalidVariableDescriptorBinding {
@@ -150,8 +244,15 @@ pub fn validate_pipeline_layout_limits(
                     },
                 ));
             }
-            if spec.kind == DescriptorBindingKind::Sampler && var_sampler.is_none() {
-                var_sampler = Some((spec.set, spec.binding, max_count));
+            if !var_by_kind.contains_key(&spec.kind) {
+                var_by_kind.extend([(
+                    spec.kind,
+                    KindUabCheck {
+                        first_var: (spec.set, spec.binding, max_count),
+                        max_set_limit,
+                        max_stage_limit,
+                    },
+                )]);
             }
         }
     }
@@ -169,8 +270,25 @@ pub fn validate_pipeline_layout_limits(
             ));
         }
     }
-    if let Some(var_sampler) = var_sampler {
-        validate_uab_sampler_totals(caps, &desc.bindings, var_sampler)?;
+    let mut first_var_overall: Option<(u32, u32, u32)> = None;
+    for (kind, check) in var_by_kind {
+        if first_var_overall.is_none() {
+            first_var_overall = Some(check.first_var);
+        }
+        validate_uab_kind_totals(
+            &desc.bindings,
+            kind,
+            check.first_var,
+            check.max_set_limit,
+            check.max_stage_limit,
+        )?;
+    }
+    if let Some(first_var) = first_var_overall {
+        validate_uab_per_stage_total_resources(
+            &desc.bindings,
+            first_var,
+            caps.limits.max_per_stage_update_after_bind_resources,
+        )?;
     }
     Ok(())
 }

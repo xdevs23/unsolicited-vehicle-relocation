@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MIT
 
+use std::collections::HashMap;
+
 use ash::vk;
 use uvr_gfx_core::{
     GfxError, GpuFeatureFlags, ImageDesc, ImageDimension, ImageUsageFlags, PixelFormat,
@@ -11,8 +13,18 @@ pub(crate) use crate::image_mutable_format::{MutableViewPolicy, select_mutable_v
 use crate::pixel_format::map_pixel_format;
 use crate::probe_queries::supports_a8_unorm_features;
 
+#[must_use]
+pub(crate) fn cached_optimal_features(
+    cache: &mut HashMap<vk::Format, vk::FormatFeatureFlags>,
+    format: vk::Format,
+    query: impl FnOnce(vk::Format) -> vk::FormatFeatureFlags,
+) -> vk::FormatFeatureFlags {
+    *cache.entry(format).or_insert_with(|| query(format))
+}
+
 pub(crate) fn resolve_mutable_view_policy(
     ctx: &AllocatorContext<'_>,
+    format_features: &mut HashMap<vk::Format, vk::FormatFeatureFlags>,
     requested: PixelFormat,
     primary: vk::Format,
     usage: vk::ImageUsageFlags,
@@ -26,7 +38,7 @@ pub(crate) fn resolve_mutable_view_policy(
         primary,
         usage,
         shader_image_int64_atomics,
-        |fmt| query_optimal_features(ctx, fmt),
+        |fmt| cached_optimal_features(format_features, fmt, |f| query_optimal_features(ctx, f)),
     )
 }
 
@@ -279,10 +291,11 @@ pub(crate) fn select_image_format_and_features(
 
 pub(crate) fn resolve_image_format_and_features(
     ctx: &AllocatorContext<'_>,
+    format_features: &mut HashMap<vk::Format, vk::FormatFeatureFlags>,
     format: PixelFormat,
 ) -> Result<(vk::Format, vk::FormatFeatureFlags), VulkanError> {
     select_image_format_and_features(format, ctx.has_maintenance5, |vk_fmt| {
-        query_optimal_features(ctx, vk_fmt)
+        cached_optimal_features(format_features, vk_fmt, |f| query_optimal_features(ctx, f))
     })
 }
 

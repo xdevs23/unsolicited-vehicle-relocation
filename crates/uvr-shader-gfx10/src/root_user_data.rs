@@ -9,10 +9,11 @@ use uvr_shader_core::{
 
 use crate::cfg::ControlFlowGraph;
 use crate::decoder::DecodedProgram;
+use crate::descriptor_flow::DescriptorHeapKind;
 use crate::descriptor_track::GFX10_SGPR_COUNT;
 use crate::lift::LiftContext;
 use crate::lift_mem::{SmemArgs, add_u32};
-use crate::operand::SMEM_SOFFSET_NULL;
+use crate::operand::{SMEM_SOFFSET_M0, SMEM_SOFFSET_NULL};
 use crate::root_user_data_sampler::detect_sampler_table_parameters;
 use crate::ssa::RegKey;
 
@@ -255,56 +256,78 @@ pub fn seed_root_constant_sgprs(ctx: &mut LiftContext<'_>, entry: BlockId) {
     }
 }
 
-pub fn lift_sampler_heap_fetch(
+pub fn lift_heap_fetch(
     ctx: &mut LiftContext<'_>,
     block: BlockId,
     args: &SmemArgs,
     dst: u8,
     dwords: u8,
+    heap: DescriptorHeapKind,
 ) -> Result<(), ShaderError> {
-    if args.offset.rem_euclid(16) != 0 || (args.soffset == SMEM_SOFFSET_NULL && args.offset < 0) {
-        return Err(ShaderError::InvalidIr {
-            block,
-            reason: IrErrorKind::InvalidSamplerHeapOffset {
+    let (stride_bytes, stride_shift, slot_dwords) = match heap {
+        DescriptorHeapKind::Sampler => (16i32, 4u32, 4u8),
+        DescriptorHeapKind::Resource => (32i32, 5u32, 8u8),
+    };
+    if args.offset.rem_euclid(stride_bytes) != 0
+        || (args.soffset == SMEM_SOFFSET_NULL && args.offset < 0)
+    {
+        let reason = match heap {
+            DescriptorHeapKind::Sampler => IrErrorKind::InvalidSamplerHeapOffset {
                 offset: args.offset,
             },
-        });
+            DescriptorHeapKind::Resource => IrErrorKind::InvalidResourceHeapOffset {
+                offset: args.offset,
+            },
+        };
+        return Err(ShaderError::InvalidIr { block, reason });
     }
     let imm_u32 = u32::from_ne_bytes(args.offset.to_ne_bytes());
-    let base_index = if args.soffset == SMEM_SOFFSET_NULL {
-        ctx.ssa.emit_const(ScalarType::U32, u64::from(imm_u32 >> 4))
+    let const_base = (args.soffset == SMEM_SOFFSET_NULL).then_some(imm_u32 >> stride_shift);
+    let base_index = if let Some(base) = const_base {
+        ctx.ssa.emit_const(ScalarType::U32, u64::from(base))
     } else {
-        let soff = ctx.ssa.read_reg(RegKey::Sgpr(args.soffset), block);
+        let soff_reg = if args.soffset == SMEM_SOFFSET_M0 {
+            RegKey::M0
+        } else {
+            RegKey::Sgpr(args.soffset)
+        };
+        let soff = ctx.ssa.read_reg(soff_reg, block);
         let byte_off = if args.offset == 0 {
             soff
         } else {
             let imm = ctx.ssa.emit_const(ScalarType::U32, u64::from(imm_u32));
             add_u32(ctx, block, soff, imm)
         };
-        let shift4 = ctx.ssa.emit_const(ScalarType::U32, 4);
+        let shift = ctx.ssa.emit_const(ScalarType::U32, u64::from(stride_shift));
         ctx.ssa.emit(
             block,
             IrType::Scalar(ScalarType::U32),
             IrOp::Binary {
                 op: BinaryOp::ShrLogical,
                 lhs: byte_off,
-                rhs: shift4,
+                rhs: shift,
             },
         )
     };
-    let sampler_count = dwords / 4;
+    let desc_count = (dwords / slot_dwords).max(1);
+    let stride_dwords = dwords.min(slot_dwords);
     let zero = ctx.ssa.emit_const(ScalarType::U32, 0);
-    for idx in 0..sampler_count {
+    ctx.clear_descriptor_slot_range(dst, dwords);
+    for idx in 0..desc_count {
         let val = if idx == 0 {
             base_index
+        } else if let Some(base) = const_base {
+            ctx.ssa.emit_const(
+                ScalarType::U32,
+                u64::from(base.wrapping_add(u32::from(idx))),
+            )
         } else {
             let delta = ctx.ssa.emit_const(ScalarType::U32, u64::from(idx));
             add_u32(ctx, block, base_index, delta)
         };
-        let reg = dst.wrapping_add(idx.wrapping_mul(4));
-        ctx.clear_descriptor_slot_range(reg, 4);
+        let reg = dst.wrapping_add(idx.wrapping_mul(slot_dwords));
         ctx.ssa.write_reg(RegKey::Sgpr(reg), block, val);
-        for lane in 1..4u8 {
+        for lane in 1..stride_dwords {
             ctx.ssa
                 .write_reg(RegKey::Sgpr(reg.wrapping_add(lane)), block, zero);
         }

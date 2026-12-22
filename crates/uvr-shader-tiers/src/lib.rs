@@ -17,6 +17,7 @@ mod gpl_link;
 mod headroom;
 mod inline_samplers;
 mod keys;
+mod layout_desc;
 mod observed_cache;
 mod prewarm;
 mod resolver;
@@ -69,6 +70,8 @@ mod tests_mock_actor;
 mod tests_observed_cache;
 #[cfg(test)]
 mod tests_prewarm;
+#[cfg(test)]
+mod tests_resource_heap;
 #[cfg(test)]
 mod tests_sampler_heap;
 #[cfg(test)]

@@ -4,7 +4,8 @@ use rspirv::dr::Operand;
 use spirv::{GlslStd450Op as GLOp, Op};
 use uvr_shader_core::{
     AtomicOp, BinaryOp, BlockId, ComparePredicate, IrBlock, IrInst, IrModule, IrOp, IrType,
-    LoweringFeatureFlags, ResourceKind, ScalarType, ShaderStage, UnaryOp, ValueId, WaveSize,
+    LoweringFeatureFlags, ResourceKind, ResourceRef, ScalarType, ShaderStage, UnaryOp, ValueId,
+    WaveSize,
 };
 
 use crate::tests::{decode_spirv_module, emit_via_registry, target_wave32_max, val, void_op};
@@ -113,7 +114,7 @@ fn shared_atomic(id: u32, op: AtomicOp, byte_offset: u32, value: u32) -> IrInst 
 fn store_and_return(value: u32) -> [IrInst; 2] {
     [
         void_op(IrOp::BufferStore {
-            binding_index: 0,
+            buffer: ResourceRef::Binding(0),
             byte_offset: ValueId(0),
             value: ValueId(value),
             predicate: None,

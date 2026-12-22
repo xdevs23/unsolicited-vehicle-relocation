@@ -3,7 +3,7 @@
 use uvr_registry_core::LayerStore;
 use uvr_shader_core::{
     BindingCount, DecodedContainer, IrModule, IrOp, IsaLifterSlot, RegisterContract,
-    ResourceBinding, ResourceKind, SamplerRef, ShaderStage, WaveSize,
+    ResourceBinding, ResourceKind, ResourceRef, SamplerRef, ShaderStage, WaveSize,
 };
 
 use crate::opcodes::{SOP1_OP_MOV_B32, SOP2_OP_ADD_U32, SOPP_OP_ENDPGM};
@@ -134,7 +134,10 @@ fn tracks_descriptor_table_buffer_slots_across_arbitrary_sgprs() {
         .instructions
         .iter()
         .filter_map(|i| match i.op {
-            IrOp::BufferLoad { binding_index, .. } => Some(binding_index),
+            IrOp::BufferLoad {
+                buffer: ResourceRef::Binding(binding_index),
+                ..
+            } => Some(binding_index),
             _ => None,
         })
         .collect();
@@ -162,7 +165,7 @@ fn tracks_descriptor_table_texture_slot_without_table_buffer_binding() {
     assert!(module.blocks[0].instructions.iter().any(|i| matches!(
         i.op,
         IrOp::ImageSample {
-            texture_binding: 1,
+            texture: ResourceRef::Binding(1),
             sampler: SamplerRef::Binding(0),
             ..
         }
@@ -203,7 +206,10 @@ fn preserves_buffer_load_for_scalar_alu_smem_reads() {
         .instructions
         .iter()
         .filter_map(|i| match i.op {
-            IrOp::BufferLoad { binding_index, .. } => Some(binding_index),
+            IrOp::BufferLoad {
+                buffer: ResourceRef::Binding(binding_index),
+                ..
+            } => Some(binding_index),
             _ => None,
         })
         .collect();
@@ -227,7 +233,10 @@ fn resolves_self_overwriting_buffer_load_and_clears_slot_on_overwrite() {
         .instructions
         .iter()
         .filter_map(|i| match i.op {
-            IrOp::BufferLoad { binding_index, .. } => Some(binding_index),
+            IrOp::BufferLoad {
+                buffer: ResourceRef::Binding(binding_index),
+                ..
+            } => Some(binding_index),
             _ => None,
         })
         .collect();
@@ -261,7 +270,8 @@ fn clears_tracked_descriptor_slot_on_partial_sgpr_overwrite() {
         .iter()
         .filter_map(|i| match i.op {
             IrOp::ImageSample {
-                texture_binding, ..
+                texture: ResourceRef::Binding(texture_binding),
+                ..
             } => Some(texture_binding),
             _ => None,
         })
@@ -298,7 +308,7 @@ fn tracks_sampler_table_slots_with_16_byte_stride_while_resources_use_32_byte_st
         .iter()
         .filter_map(|i| match i.op {
             IrOp::ImageSample {
-                texture_binding,
+                texture: ResourceRef::Binding(texture_binding),
                 sampler: SamplerRef::Binding(sampler_binding),
                 ..
             } => Some((texture_binding, sampler_binding)),
@@ -311,7 +321,10 @@ fn tracks_sampler_table_slots_with_16_byte_stride_while_resources_use_32_byte_st
         .instructions
         .iter()
         .filter_map(|i| match i.op {
-            IrOp::BufferLoad { binding_index, .. } => Some(binding_index),
+            IrOp::BufferLoad {
+                buffer: ResourceRef::Binding(binding_index),
+                ..
+            } => Some(binding_index),
             _ => None,
         })
         .collect();
@@ -358,7 +371,7 @@ fn tracks_merged_multi_sampler_s_load_dwordx8_and_dwordx16_sub_slots() {
         .iter()
         .filter_map(|i| match i.op {
             IrOp::ImageSample {
-                texture_binding,
+                texture: ResourceRef::Binding(texture_binding),
                 sampler: SamplerRef::Binding(sampler_binding),
                 ..
             } => Some((texture_binding, sampler_binding)),

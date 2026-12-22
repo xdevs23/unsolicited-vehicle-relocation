@@ -5,8 +5,8 @@ use std::borrow::Cow;
 use uvr_gfx_core::{
     BindDescriptorsOp, BufferHandle, BufferStrideTableEntry, DepthStencilFlags,
     DescriptorBindingWrite, DispatchOp, IndexBufferBind, PipelineHandle, PushConstantsOp,
-    RecordedGpuOp, RootArgumentLayout, SamplerHeapSetHandle, ScissorOp, VertexBufferBind,
-    ViewportOp,
+    RecordedGpuOp, ResourceHeapSetHandle, RootArgumentLayout, SamplerHeapSetHandle, ScissorOp,
+    VertexBufferBind, ViewportOp,
 };
 
 use crate::buffer_stride_table::BufferStrideBatch;
@@ -116,11 +116,13 @@ struct RootBindingInputs<'a> {
     root_signature: Option<u64>,
     pso_root_layout: Option<&'a RootArgumentLayout>,
     bound_sampler_heap: Option<u64>,
+    bound_resource_heap: Option<u64>,
 }
 
 struct BuiltRootBindings {
     writes: Vec<DescriptorBindingWrite>,
     sampler_heap: Option<SamplerHeapSetHandle>,
+    resource_heap: Option<ResourceHeapSetHandle>,
     stride_entries: Option<Vec<BufferStrideTableEntry>>,
 }
 
@@ -130,59 +132,53 @@ fn build_root_descriptor_writes(
     inputs: &RootBindingInputs<'_>,
 ) -> BuiltRootBindings {
     let dev = ctx.tables.devices.get(&ctx.dev_handle);
-    let uses_sampler_heap = dev
-        .and_then(|d| d.pipeline_uses_sampler_heap.get(&inputs.pipeline).copied())
-        .unwrap_or(false);
-    let global_va_table = dev
-        .filter(|d| {
-            d.pipeline_uses_global_va_table
-                .get(&inputs.pipeline)
-                .copied()
-                .unwrap_or(false)
-        })
-        .and(ctx.global_va_table);
-    let uses_buffer_stride_table = dev
-        .and_then(|d| {
-            d.pipeline_uses_buffer_stride_table
-                .get(&inputs.pipeline)
-                .copied()
-        })
-        .unwrap_or(false);
+    let p = inputs.pipeline;
+    let flag =
+        |m: fn(&crate::state::DeviceState) -> &std::collections::HashMap<PipelineHandle, bool>| {
+            dev.and_then(|d| m(d).get(&p).copied()).unwrap_or(false)
+        };
+    let uses_sampler_heap = flag(|d| &d.pipeline_uses_sampler_heap);
+    let uses_resource_heap = flag(|d| &d.pipeline_uses_resource_heap);
+    let global_va_table = flag(|d| &d.pipeline_uses_global_va_table)
+        .then_some(ctx.global_va_table)
+        .flatten();
+    let uses_buffer_stride_table = flag(|d| &d.pipeline_uses_buffer_stride_table);
     let (writes, strides) = build_descriptor_writes(
         ctx,
         desc_cache,
         &DescriptorWriteInputs {
             inline_samplers: dev
-                .and_then(|d| d.pipeline_inline_samplers.get(&inputs.pipeline))
+                .and_then(|d| d.pipeline_inline_samplers.get(&p))
                 .map_or(&[][..], Vec::as_slice),
             root_views: inputs.root_views,
             root_tables: inputs.root_tables,
             root_signature: inputs.root_signature,
             pso_root_layout: inputs.pso_root_layout,
             bound_sampler_heap: inputs.bound_sampler_heap,
-            resource_slot_limit: dev
-                .and_then(|d| d.pipeline_descriptor_slots.get(&inputs.pipeline).copied()),
-            sampler_slot_limit: dev
-                .and_then(|d| d.pipeline_sampler_slots.get(&inputs.pipeline).copied()),
+            resource_slot_limit: dev.and_then(|d| d.pipeline_descriptor_slots.get(&p).copied()),
+            sampler_slot_limit: dev.and_then(|d| d.pipeline_sampler_slots.get(&p).copied()),
             table_slot_limits: dev
-                .and_then(|d| d.pipeline_table_slot_limits.get(&inputs.pipeline))
+                .and_then(|d| d.pipeline_table_slot_limits.get(&p))
                 .map(Vec::as_slice),
             sampler_table_slot_limits: dev
-                .and_then(|d| d.pipeline_sampler_table_slot_limits.get(&inputs.pipeline))
+                .and_then(|d| d.pipeline_sampler_table_slot_limits.get(&p))
                 .map(Vec::as_slice),
             uses_sampler_heap,
             global_va_table,
             uses_buffer_stride_table,
         },
     );
-    let sampler_heap = uses_sampler_heap
-        .then_some(inputs.bound_sampler_heap)
-        .flatten()
-        .and_then(|h| ctx.tables.descriptor_heaps.get(&h))
-        .and_then(|heap| heap.gpu_sampler_heap_set);
+    let heap_for = |on: bool, h: Option<u64>| {
+        on.then_some(h)
+            .flatten()
+            .and_then(|id| ctx.tables.descriptor_heaps.get(&id))
+    };
     BuiltRootBindings {
         writes,
-        sampler_heap,
+        sampler_heap: heap_for(uses_sampler_heap, inputs.bound_sampler_heap)
+            .and_then(|h| h.gpu_sampler_heap_set),
+        resource_heap: heap_for(uses_resource_heap, inputs.bound_resource_heap)
+            .and_then(|h| h.gpu_resource_heap_set),
         stride_entries: uses_buffer_stride_table.then_some(strides),
     }
 }
@@ -207,6 +203,7 @@ fn emit_root_bindings_with_writes(
         is_compute: inputs.is_compute,
         writes: built.writes,
         sampler_heap: built.sampler_heap,
+        resource_heap: built.resource_heap,
     }));
     if let Some(entries) = built.stride_entries.as_deref() {
         stride_batch.record_bind(bind_idx, entries);
@@ -379,6 +376,7 @@ pub(crate) fn emit_draw_ops(
         root_signature: state.root_signature,
         pso_root_layout: state.pso_descriptor.root_argument_layout.as_ref(),
         bound_sampler_heap: state.bound_sampler_heap,
+        bound_resource_heap: state.bound_resource_heap,
     };
     let built = build_root_descriptor_writes(ctx, out.desc_cache, &root_inputs);
     let can_continue =
@@ -450,6 +448,7 @@ pub(crate) fn emit_dispatch_bindings(
         root_signature: state.root_signature,
         pso_root_layout: state.pso_root_layout.as_ref(),
         bound_sampler_heap: state.bound_sampler_heap,
+        bound_resource_heap: state.bound_resource_heap,
     };
     let built = build_root_descriptor_writes(ctx, desc_cache, &root_inputs);
     emit_root_bindings_with_writes(&root_inputs, built, stride_batch, gpu_ops);

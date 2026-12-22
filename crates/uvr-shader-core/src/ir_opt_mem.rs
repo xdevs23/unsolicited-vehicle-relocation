@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::ir::{BuiltInKind, IrModule, IrOp, IrType, ValueId};
+use crate::ir::{BuiltInKind, IrModule, IrOp, IrType, ResourceRef, ValueId};
 use crate::ir_cfg::{type_byte_size, value_types};
 use crate::ir_const_eval::ConstValue;
 use crate::ir_rewrite::substitute_values;
@@ -10,11 +10,22 @@ use crate::stage::ShaderStage;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum MemLoc {
-    Shared { offset: ValueId },
-    Buffer { binding: u32, offset: ValueId },
-    Global { addr: ValueId },
-    Output { location: u32 },
-    BuiltIn { kind: BuiltInKind },
+    Shared {
+        offset: ValueId,
+    },
+    Buffer {
+        buffer: ResourceRef,
+        offset: ValueId,
+    },
+    Global {
+        addr: ValueId,
+    },
+    Output {
+        location: u32,
+    },
+    BuiltIn {
+        kind: BuiltInKind,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -68,15 +79,26 @@ fn mem_alias(
         }
         (
             MemLoc::Buffer {
-                binding: ba,
+                buffer: ba,
                 offset: oa,
             },
             MemLoc::Buffer {
-                binding: bb,
+                buffer: bb,
                 offset: ob,
             },
         ) => {
-            if ba == bb {
+            let same_buffer = match (ba, bb) {
+                (ResourceRef::Binding(a), ResourceRef::Binding(b)) => a == b,
+                (ResourceRef::Heap { index: ia, .. }, ResourceRef::Heap { index: ib, .. }) => {
+                    ia == ib
+                        || consts
+                            .get(&ia)
+                            .zip(consts.get(&ib))
+                            .is_some_and(|(ca, cb)| ca == cb)
+                }
+                _ => false,
+            };
+            if same_buffer {
                 offset_alias(oa, size_a, ob, size_b, consts)
             } else {
                 AliasKind::May
@@ -143,10 +165,10 @@ fn classify_load(op: &IrOp) -> Option<MemLoc> {
             offset: byte_offset,
         }),
         IrOp::BufferLoad {
-            binding_index,
+            buffer,
             byte_offset,
         } => Some(MemLoc::Buffer {
-            binding: binding_index,
+            buffer,
             offset: byte_offset,
         }),
         IrOp::GlobalLoad { addr } => Some(MemLoc::Global { addr }),
@@ -168,13 +190,13 @@ fn classify_store(op: &IrOp) -> Option<(MemLoc, ValueId, Option<ValueId>)> {
             predicate,
         )),
         IrOp::BufferStore {
-            binding_index,
+            buffer,
             byte_offset,
             value,
             predicate,
         } => Some((
             MemLoc::Buffer {
-                binding: binding_index,
+                buffer,
                 offset: byte_offset,
             },
             value,

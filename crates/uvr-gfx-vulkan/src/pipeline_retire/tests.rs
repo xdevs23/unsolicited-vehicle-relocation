@@ -151,6 +151,7 @@ fn destroy_layout_and_library_while_builds_active_defers_until_last_pin_releases
         lib_h,
         PipelineLibraryRecord {
             pipeline: vk::Pipeline::from_raw(300),
+            writes_depth_stencil: false,
             active_builds: 1,
         },
     )]);

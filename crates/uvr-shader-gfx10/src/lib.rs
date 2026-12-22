@@ -166,6 +166,10 @@ mod tests_mesh;
 #[cfg(test)]
 mod tests_ops_extended;
 #[cfg(test)]
+mod tests_resource_heap;
+#[cfg(test)]
+mod tests_resource_heap_flow;
+#[cfg(test)]
 mod tests_sampler_heap;
 #[cfg(test)]
 mod tests_sampler_heap_edge;

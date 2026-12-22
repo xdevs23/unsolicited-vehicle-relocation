@@ -6,11 +6,14 @@ use uvr_gfx_core::{
     BUFFER_STRIDE_TABLE_BINDING, BUFFER_STRIDE_TABLE_DESCRIPTOR_SET, DescriptorBindingKind,
     DescriptorBindingShape, DrawVariantKey, GLOBAL_VA_TABLE_BINDING,
     GLOBAL_VA_TABLE_DESCRIPTOR_SET, InlineSamplerBinding, PipelineLayoutDesc,
-    PipelineStateDescriptor, RootArgumentLayout, ShaderStage, decode_resource_binding,
+    PipelineStateDescriptor, RESOURCE_HEAP_SAMPLED_IMAGE_SET, RESOURCE_HEAP_STORAGE_BUFFER_SET,
+    RESOURCE_HEAP_STORAGE_IMAGE_SET, RESOURCE_HEAP_STRIDE_BINDING, RootArgumentLayout,
+    SAMPLER_HEAP_DESCRIPTOR_SET, ShaderStage, decode_resource_binding,
 };
 use uvr_shader_core::ResourceKind;
 
 use crate::cache::PipelineMetadata;
+use crate::cache_types::PipelineLayoutFlags;
 use crate::compile::{CompiledStageEntry, resolve_vertex_inputs};
 
 pub(crate) type CompiledStageList =
@@ -18,10 +21,33 @@ pub(crate) type CompiledStageList =
 
 pub(crate) fn layout_uses_sampler_heap(layout: &PipelineLayoutDesc) -> bool {
     layout.bindings.iter().any(|b| {
+        b.set == SAMPLER_HEAP_DESCRIPTOR_SET
+            && matches!(
+                b.shape,
+                DescriptorBindingShape::VariableUpdateAfterBind { .. }
+            )
+    })
+}
+
+pub(crate) fn layout_uses_resource_heap(layout: &PipelineLayoutDesc) -> bool {
+    layout.bindings.iter().any(|b| {
         matches!(
+            b.set,
+            RESOURCE_HEAP_STORAGE_BUFFER_SET
+                | RESOURCE_HEAP_SAMPLED_IMAGE_SET
+                | RESOURCE_HEAP_STORAGE_IMAGE_SET
+        ) && matches!(
             b.shape,
             DescriptorBindingShape::VariableUpdateAfterBind { .. }
         )
+    })
+}
+
+pub(crate) fn layout_uses_resource_heap_stride_table(layout: &PipelineLayoutDesc) -> bool {
+    layout.bindings.iter().any(|b| {
+        b.set == GLOBAL_VA_TABLE_DESCRIPTOR_SET
+            && b.binding == RESOURCE_HEAP_STRIDE_BINDING
+            && b.kind == DescriptorBindingKind::StorageBuffer
     })
 }
 
@@ -64,7 +90,11 @@ pub(crate) fn stage_slot_counts(
                 ResourceKind::RootConstants { .. }
                 | ResourceKind::SamplerHeap
                 | ResourceKind::GlobalVaTable
-                | ResourceKind::BufferStrideTable => {}
+                | ResourceKind::BufferStrideTable
+                | ResourceKind::ResourceHeapBuffers
+                | ResourceKind::ResourceHeapSampledImages
+                | ResourceKind::ResourceHeapStorageImages
+                | ResourceKind::ResourceHeapStrideTable => {}
                 ResourceKind::InlineSampler(_) => {
                     if root_layout.is_none() {
                         sampler_slot_count = sampler_slot_count.max(next);
@@ -145,15 +175,29 @@ pub(crate) fn build_pipeline_metadata(
     compute_workgroup_size: Option<[u32; 3]>,
 ) -> PipelineMetadata {
     let slots = stage_slot_counts(entries, root_layout);
+    let mut layout_flags = PipelineLayoutFlags::empty();
+    if layout_uses_sampler_heap(layout_desc) {
+        layout_flags.insert(PipelineLayoutFlags::SAMPLER_HEAP);
+    }
+    if layout_uses_global_va_table(layout_desc) {
+        layout_flags.insert(PipelineLayoutFlags::GLOBAL_VA_TABLE);
+    }
+    if layout_uses_buffer_stride_table(layout_desc) {
+        layout_flags.insert(PipelineLayoutFlags::BUFFER_STRIDE_TABLE);
+    }
+    if layout_uses_resource_heap(layout_desc) {
+        layout_flags.insert(PipelineLayoutFlags::RESOURCE_HEAP);
+    }
+    if layout_uses_resource_heap_stride_table(layout_desc) {
+        layout_flags.insert(PipelineLayoutFlags::RESOURCE_HEAP_STRIDE_TABLE);
+    }
     PipelineMetadata {
         descriptor_slot_count: slots.descriptor_slot_count,
         sampler_slot_count: slots.sampler_slot_count,
         table_slot_limits: slots.table_slot_limits,
         sampler_table_slot_limits: slots.sampler_table_slot_limits,
         inline_samplers,
-        uses_sampler_heap: layout_uses_sampler_heap(layout_desc),
-        uses_global_va_table: layout_uses_global_va_table(layout_desc),
-        uses_buffer_stride_table: layout_uses_buffer_stride_table(layout_desc),
+        layout_flags,
         compute_workgroup_size,
     }
 }

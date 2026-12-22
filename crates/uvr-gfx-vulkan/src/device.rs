@@ -23,6 +23,7 @@ use crate::mapping::{DeviceExtensionSet, SupportedFeatureMask};
 use crate::pipeline_table::PipelineTable;
 use crate::pressure::{PendingPressureEvent, PressureMonitor, build_heap_pressures};
 use crate::probe::{ProbedDevice, QueueSelection, query_memory_budgets};
+use crate::resource_heap_set::ResourceHeapSetPool;
 use crate::sampler_heap_set::SamplerHeapSetPool;
 use crate::staging::StagingRing;
 use crate::sync::CompletionEngine;
@@ -305,6 +306,7 @@ fn init_subsystems(
         staging,
         commands,
         sampler_heaps: SamplerHeapSetPool::new(),
+        resource_heaps: ResourceHeapSetPool::new(),
         depth_copy_scratch: None,
     };
     Ok((completion, memory, pipelines))

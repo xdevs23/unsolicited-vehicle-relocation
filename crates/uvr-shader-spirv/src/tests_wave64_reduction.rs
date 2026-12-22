@@ -3,8 +3,8 @@
 use spirv::Op;
 use uvr_shader_core::{
     BinaryOp, BlockId, EmissionErrorKind, InterpolationMode, IrBlock, IrInst, IrModule, IrOp,
-    IrType, LoweringTarget, ResourceKind, RootArgumentLayout, ScalarType, ShaderError, ShaderStage,
-    SubgroupOp, ValueId, WaveSize,
+    IrType, LoweringTarget, ResourceKind, ResourceRef, RootArgumentLayout, ScalarType, ShaderError,
+    ShaderStage, SubgroupOp, ValueId, WaveSize,
 };
 
 use crate::tests::{decode_spirv_module, emit_via_registry, target_wave32_max, val, void_op};
@@ -405,7 +405,7 @@ fn emulates_intra_half_shuffle_locally_per_half_in_wave64_on_wave32_compute() {
                     },
                 ),
                 void_op(IrOp::BufferStore {
-                    binding_index: 0,
+                    buffer: ResourceRef::Binding(0),
                     byte_offset: ValueId(5),
                     value: ValueId(3),
                     predicate: None,

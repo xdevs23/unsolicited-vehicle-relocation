@@ -215,7 +215,7 @@ impl PinScheduler {
         if self.is_destroying() {
             return Err(Self::stopped_error());
         }
-        let (vk_layout, vk_libraries) =
+        let (vk_layout, vk_libraries, writes_depth_stencil) =
             state.acquire_build_inputs(layout_handle, library_handles)?;
         self.active_pins = self.active_pins.saturating_add(1);
         let worker_cache = self.idle_workers.pop();
@@ -224,6 +224,7 @@ impl PinScheduler {
         Ok(AcquiredBuildInputs {
             vk_layout,
             vk_libraries,
+            writes_depth_stencil,
             worker_cache,
             pending_seed,
         })

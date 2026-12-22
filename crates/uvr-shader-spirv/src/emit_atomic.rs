@@ -2,20 +2,33 @@
 
 use spirv::{MemorySemantics, Scope, StorageClass, Word};
 use uvr_shader_core::{
-    AtomicOp, EmissionErrorKind, IrOp, IrType, ScalarType, ShaderError, ValueId,
+    AtomicOp, EmissionErrorKind, ImageDim, IrOp, IrType, ResourceRef, ScalarType, ShaderError,
+    ValueId,
 };
 
 use crate::cfg_order::atomic_uses_cas_loop;
 use crate::emit_ops::Emitter;
+use crate::emit_resource_heap::{HeapImageTexelTarget, HeapIndexRef};
 use crate::resources::StorageTextureVar;
 use crate::types::EmittedValue;
 
 #[derive(Clone, Copy)]
 enum AtomicTarget {
     StorageBuffer(Word),
+    ResourceHeapBuffer {
+        var: Word,
+        idx: HeapIndexRef,
+    },
     Workgroup(Word),
     ImageTexel {
         var: Word,
+        is_msaa: bool,
+        scalar: ScalarType,
+    },
+    ResourceHeapImageTexel {
+        var: Word,
+        image_ty: Word,
+        idx: HeapIndexRef,
         is_msaa: bool,
         scalar: ScalarType,
     },
@@ -24,8 +37,10 @@ enum AtomicTarget {
 impl AtomicTarget {
     const fn scalar(self) -> ScalarType {
         match self {
-            Self::StorageBuffer(_) | Self::Workgroup(_) => ScalarType::U32,
-            Self::ImageTexel { scalar, .. } => scalar,
+            Self::StorageBuffer(_) | Self::ResourceHeapBuffer { .. } | Self::Workgroup(_) => {
+                ScalarType::U32
+            }
+            Self::ImageTexel { scalar, .. } | Self::ResourceHeapImageTexel { scalar, .. } => scalar,
         }
     }
 }
@@ -34,6 +49,7 @@ impl AtomicTarget {
 struct AtomicAddr {
     addr: Word,
     sample: Option<Word>,
+    is_hi: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -81,6 +97,11 @@ impl Emitter<'_> {
                 .map_err(|_| self.err(EmissionErrorKind::BuilderFailed))?;
                 Ok((ptr, scope))
             }
+            AtomicTarget::ResourceHeapBuffer { var, idx } => {
+                let ptr =
+                    self.resource_heap_buffer_atomic_ptr(var, idx.lane(loc.is_hi), loc.addr)?;
+                Ok((ptr, Scope::Device))
+            }
             AtomicTarget::ImageTexel {
                 var,
                 is_msaa,
@@ -100,6 +121,29 @@ impl Emitter<'_> {
                     .builder
                     .image_texel_pointer(ptr_ty, None, var, loc.addr, sample_w)
                     .map_err(|_| self.err(EmissionErrorKind::BuilderFailed))?;
+                Ok((ptr, Scope::Device))
+            }
+            AtomicTarget::ResourceHeapImageTexel {
+                var,
+                image_ty,
+                idx,
+                is_msaa,
+                scalar,
+            } => {
+                let sample_w = if is_msaa {
+                    loc.sample
+                        .ok_or_else(|| self.err(EmissionErrorKind::UnsupportedOperation))?
+                } else {
+                    c0
+                };
+                let ptr = self.resource_heap_image_texel_ptr(HeapImageTexelTarget {
+                    heap_var: var,
+                    image_ty,
+                    idx: idx.lane(loc.is_hi),
+                    coord: loc.addr,
+                    sample: sample_w,
+                    scalar,
+                })?;
                 Ok((ptr, Scope::Device))
             }
         }
@@ -248,10 +292,11 @@ impl Emitter<'_> {
             .transpose()?;
         let pred_v = self.mask_opt_pred_with_padded_active(pred_v)?;
         let dual = self.plan.wave_lowering.is_emulate_wave64();
-        let emit_half = |this: &mut Self, pick: fn(EmittedValue) -> Word| {
+        let emit_half = |this: &mut Self, is_hi: bool, pick: fn(EmittedValue) -> Word| {
             let loc = AtomicAddr {
                 addr: pick(addr_v),
                 sample: sample_v.map(pick),
+                is_hi,
             };
             let res =
                 this.emit_predicated_value(pred_v.map(pick), atomic_ty, |inner| match action {
@@ -265,96 +310,119 @@ impl Emitter<'_> {
                 })?;
             this.bitcast_atomic_lane(atomic_ty, val_ty, res)
         };
-        let lo = emit_half(self, EmittedValue::lo)?;
+        let lo = emit_half(self, false, EmittedValue::lo)?;
         if dual {
-            let hi = emit_half(self, EmittedValue::hi)?;
+            let hi = emit_half(self, true, EmittedValue::hi)?;
             Ok(EmittedValue::Dual { lo, hi })
         } else {
             Ok(EmittedValue::Single(lo))
         }
     }
 
-    fn resolve_buffer_target(&self, binding_index: u32) -> Result<AtomicTarget, ShaderError> {
-        self.resources
-            .write_buffers
-            .get(&binding_index)
-            .copied()
-            .map(AtomicTarget::StorageBuffer)
-            .ok_or_else(|| self.err(EmissionErrorKind::InvalidBindingIndex { binding_index }))
+    fn resolve_buffer_target(&self, buffer: ResourceRef) -> Result<AtomicTarget, ShaderError> {
+        match buffer {
+            ResourceRef::Binding(binding_index) => self
+                .resources
+                .write_buffers
+                .get(&binding_index)
+                .copied()
+                .map(AtomicTarget::StorageBuffer)
+                .ok_or_else(|| self.err(EmissionErrorKind::InvalidBindingIndex { binding_index })),
+            ResourceRef::Heap { index, uniformity } => {
+                let (var, idx) = self.resolve_resource_heap_atomic_buffer(index, uniformity)?;
+                Ok(AtomicTarget::ResourceHeapBuffer { var, idx })
+            }
+        }
     }
 
-    fn resolve_shared_target(&self) -> Result<AtomicTarget, ShaderError> {
-        self.resources
-            .shared_var
-            .map(AtomicTarget::Workgroup)
-            .ok_or_else(|| self.err(EmissionErrorKind::UnsupportedOperation))
-    }
-
-    fn resolve_image_target(&self, texture_binding: u32) -> Result<AtomicTarget, ShaderError> {
-        self.resources
-            .storage_textures
-            .get(&texture_binding)
-            .map(
-                |&StorageTextureVar {
-                     var,
-                     dim,
-                     sampled_scalar,
-                     ..
-                 }| AtomicTarget::ImageTexel {
-                    var,
+    fn resolve_image_target(
+        &self,
+        texture: ResourceRef,
+        dim: ImageDim,
+        value: ValueId,
+    ) -> Result<AtomicTarget, ShaderError> {
+        match texture {
+            ResourceRef::Binding(binding_index) => self
+                .resources
+                .storage_textures
+                .get(&binding_index)
+                .map(
+                    |&StorageTextureVar {
+                         var,
+                         dim,
+                         sampled_scalar,
+                         ..
+                     }| {
+                        AtomicTarget::ImageTexel {
+                            var,
+                            is_msaa: dim.is_msaa(),
+                            scalar: sampled_scalar,
+                        }
+                    },
+                )
+                .ok_or_else(|| self.err(EmissionErrorKind::InvalidBindingIndex { binding_index })),
+            ResourceRef::Heap { index, uniformity } => {
+                let (tex, idx) =
+                    self.resolve_resource_heap_atomic_image(index, uniformity, dim, value)?;
+                Ok(AtomicTarget::ResourceHeapImageTexel {
+                    var: tex.var,
+                    image_ty: tex.image_ty,
+                    idx,
                     is_msaa: dim.is_msaa(),
-                    scalar: sampled_scalar,
-                },
-            )
-            .ok_or_else(|| {
-                self.err(EmissionErrorKind::InvalidBindingIndex {
-                    binding_index: texture_binding,
+                    scalar: tex.sampled_scalar,
                 })
-            })
+            }
+        }
     }
 
     pub fn emit_atomic_value_op(&mut self, op: &IrOp) -> Result<EmittedValue, ShaderError> {
-        let (target, action, addr, sample, value, predicate) = match op {
+        let shared = || {
+            self.resources
+                .shared_var
+                .map(AtomicTarget::Workgroup)
+                .ok_or_else(|| self.err(EmissionErrorKind::UnsupportedOperation))
+        };
+        let (target, action, addr, sample, value, predicate) = match *op {
             IrOp::BufferAtomic {
-                op: atomic_op,
-                binding_index,
+                op,
+                buffer,
                 byte_offset,
                 value,
                 predicate,
             } => (
-                self.resolve_buffer_target(*binding_index)?,
-                AtomicAction::Op(*atomic_op),
-                *byte_offset,
+                self.resolve_buffer_target(buffer)?,
+                AtomicAction::Op(op),
+                byte_offset,
                 None,
-                *value,
-                *predicate,
+                value,
+                predicate,
             ),
             IrOp::BufferAtomicCompareExchange {
-                binding_index,
+                buffer,
                 byte_offset,
                 comparator,
                 value,
                 predicate,
             } => (
-                self.resolve_buffer_target(*binding_index)?,
-                AtomicAction::CompareExchange(*comparator),
-                *byte_offset,
+                self.resolve_buffer_target(buffer)?,
+                AtomicAction::CompareExchange(comparator),
+                byte_offset,
                 None,
-                *value,
-                *predicate,
+                value,
+                predicate,
             ),
             IrOp::SharedAtomic {
-                op: atomic_op,
+                op,
                 byte_offset,
                 value,
                 predicate,
             } => (
-                self.resolve_shared_target()?,
-                AtomicAction::Op(*atomic_op),
-                *byte_offset,
+                shared()?,
+                AtomicAction::Op(op),
+                byte_offset,
                 None,
-                *value,
-                *predicate,
+                value,
+                predicate,
             ),
             IrOp::SharedAtomicCompareExchange {
                 byte_offset,
@@ -362,44 +430,44 @@ impl Emitter<'_> {
                 value,
                 predicate,
             } => (
-                self.resolve_shared_target()?,
-                AtomicAction::CompareExchange(*comparator),
-                *byte_offset,
+                shared()?,
+                AtomicAction::CompareExchange(comparator),
+                byte_offset,
                 None,
-                *value,
-                *predicate,
+                value,
+                predicate,
             ),
             IrOp::ImageAtomic {
-                op: atomic_op,
-                texture_binding,
+                op,
+                texture,
+                dim,
                 coords,
                 sample,
                 value,
                 predicate,
-                ..
             } => (
-                self.resolve_image_target(*texture_binding)?,
-                AtomicAction::Op(*atomic_op),
-                *coords,
-                *sample,
-                *value,
-                *predicate,
+                self.resolve_image_target(texture, dim, value)?,
+                AtomicAction::Op(op),
+                coords,
+                sample,
+                value,
+                predicate,
             ),
             IrOp::ImageAtomicCompareExchange {
-                texture_binding,
+                texture,
+                dim,
                 coords,
                 sample,
                 comparator,
                 value,
                 predicate,
-                ..
             } => (
-                self.resolve_image_target(*texture_binding)?,
-                AtomicAction::CompareExchange(*comparator),
-                *coords,
-                *sample,
-                *value,
-                *predicate,
+                self.resolve_image_target(texture, dim, value)?,
+                AtomicAction::CompareExchange(comparator),
+                coords,
+                sample,
+                value,
+                predicate,
             ),
             _ => return Err(self.err(EmissionErrorKind::UnsupportedOperation)),
         };

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 
-use crate::ir::{ImageOffset, ImageSampleLod, IrOp, SamplerRef, ValueId};
+use crate::ir::{ImageOffset, ImageSampleLod, IrOp, ResourceRef, SamplerRef, ValueId};
 
 fn visit_opt(val: Option<ValueId>, visit: &mut impl FnMut(ValueId)) {
     if let Some(id) = val {
@@ -10,6 +10,12 @@ fn visit_opt(val: Option<ValueId>, visit: &mut impl FnMut(ValueId)) {
 
 fn visit_sampler_ref(sampler: SamplerRef, visit: &mut impl FnMut(ValueId)) {
     if let SamplerRef::Heap { index, .. } = sampler {
+        visit(index);
+    }
+}
+
+fn visit_resource_ref(resource: ResourceRef, visit: &mut impl FnMut(ValueId)) {
+    if let ResourceRef::Heap { index, .. } = resource {
         visit(index);
     }
 }
@@ -81,32 +87,55 @@ fn visit_image_rw(
 
 fn visit_image_op_uses(op: &IrOp, visit: &mut impl FnMut(ValueId)) {
     match op {
+        IrOp::ImageQuerySize { texture, lod, .. } => {
+            visit_resource_ref(*texture, visit);
+            visit(*lod);
+        }
         IrOp::ImageQueryLod {
-            sampler, coords, ..
+            texture,
+            sampler,
+            coords,
+            ..
         } => {
+            visit_resource_ref(*texture, visit);
             visit_sampler_ref(*sampler, visit);
             visit(*coords);
         }
         IrOp::ImageSample {
+            texture,
             sampler,
             coords,
             lod,
             dref,
             min_lod,
             ..
-        } => visit_image_sample(*sampler, *coords, *lod, *dref, *min_lod, visit),
+        } => {
+            visit_resource_ref(*texture, visit);
+            visit_image_sample(*sampler, *coords, *lod, *dref, *min_lod, visit);
+        }
         IrOp::ImageGather {
+            texture,
             sampler,
             coords,
             dref,
             offset,
             ..
-        } => visit_image_gather(*sampler, *coords, *dref, *offset, visit),
-        IrOp::ImageLoad { coords, sample, .. } => {
+        } => {
+            visit_resource_ref(*texture, visit);
+            visit_image_gather(*sampler, *coords, *dref, *offset, visit);
+        }
+        IrOp::ImageLoad {
+            texture,
+            coords,
+            sample,
+            ..
+        } => {
+            visit_resource_ref(*texture, visit);
             visit(*coords);
             visit_opt(*sample, visit);
         }
         IrOp::ImageStore {
+            texture,
             coords,
             sample,
             value,
@@ -114,33 +143,49 @@ fn visit_image_op_uses(op: &IrOp, visit: &mut impl FnMut(ValueId)) {
             ..
         }
         | IrOp::ImageAtomic {
+            texture,
             coords,
             sample,
             value,
             predicate,
             ..
-        } => visit_image_rw(*coords, *sample, None, *value, *predicate, visit),
+        } => {
+            visit_resource_ref(*texture, visit);
+            visit_image_rw(*coords, *sample, None, *value, *predicate, visit);
+        }
         IrOp::ImageAtomicCompareExchange {
+            texture,
             coords,
             sample,
             comparator,
             value,
             predicate,
             ..
-        } => visit_image_rw(
-            *coords,
-            *sample,
-            Some(*comparator),
-            *value,
-            *predicate,
-            visit,
-        ),
+        } => {
+            visit_resource_ref(*texture, visit);
+            visit_image_rw(
+                *coords,
+                *sample,
+                Some(*comparator),
+                *value,
+                *predicate,
+                visit,
+            );
+        }
         _ => {}
     }
 }
 
 fn visit_mem_op_uses(op: &IrOp, visit: &mut impl FnMut(ValueId)) {
     match op {
+        IrOp::BufferLoad {
+            buffer,
+            byte_offset,
+        } => {
+            visit_resource_ref(*buffer, visit);
+            visit(*byte_offset);
+        }
+        IrOp::BufferStride { buffer, .. } => visit_resource_ref(*buffer, visit),
         IrOp::StoreOutput {
             value, predicate, ..
         }
@@ -159,18 +204,22 @@ fn visit_mem_op_uses(op: &IrOp, visit: &mut impl FnMut(ValueId)) {
             visit_opt(*predicate, visit);
         }
         IrOp::BufferStore {
+            buffer,
             byte_offset: addr,
             value,
             predicate,
-            ..
         }
         | IrOp::BufferAtomic {
+            buffer,
             byte_offset: addr,
             value,
             predicate,
             ..
+        } => {
+            visit_resource_ref(*buffer, visit);
+            visit_mem_rw(*addr, None, *value, *predicate, visit);
         }
-        | IrOp::SharedStore {
+        IrOp::SharedStore {
             byte_offset: addr,
             value,
             predicate,
@@ -193,13 +242,16 @@ fn visit_mem_op_uses(op: &IrOp, visit: &mut impl FnMut(ValueId)) {
             ..
         } => visit_mem_rw(*addr, None, *value, *predicate, visit),
         IrOp::BufferAtomicCompareExchange {
+            buffer,
             byte_offset: addr,
             comparator,
             value,
             predicate,
-            ..
+        } => {
+            visit_resource_ref(*buffer, visit);
+            visit_mem_rw(*addr, Some(*comparator), *value, *predicate, visit);
         }
-        | IrOp::SharedAtomicCompareExchange {
+        IrOp::SharedAtomicCompareExchange {
             byte_offset: addr,
             comparator,
             value,
@@ -219,7 +271,6 @@ impl IrOp {
     pub fn visit_uses(&self, visit: &mut impl FnMut(ValueId)) {
         match self {
             Self::Const { .. }
-            | Self::BufferStride { .. }
             | Self::LoadRootConstant { .. }
             | Self::LoadInput { .. }
             | Self::LoadBuiltIn(_)
@@ -234,12 +285,8 @@ impl IrOp {
             | Self::Bitcast { value }
             | Self::Extract { vector: value, .. }
             | Self::BranchConditional { cond: value, .. }
-            | Self::BufferLoad {
-                byte_offset: value, ..
-            }
             | Self::GlobalLoad { addr: value }
-            | Self::SharedLoad { byte_offset: value }
-            | Self::ImageQuerySize { lod: value, .. } => visit(*value),
+            | Self::SharedLoad { byte_offset: value } => visit(*value),
             Self::Demote { predicate } => visit_opt(*predicate, visit),
             Self::Binary { lhs, rhs, .. }
             | Self::Compare { lhs, rhs, .. }
@@ -292,7 +339,9 @@ impl IrOp {
                     visit(val);
                 }
             }
-            Self::StoreOutput { .. }
+            Self::BufferLoad { .. }
+            | Self::BufferStride { .. }
+            | Self::StoreOutput { .. }
             | Self::StoreBuiltIn { .. }
             | Self::StoreMeshPosition { .. }
             | Self::StoreMeshOutput { .. }
@@ -308,6 +357,7 @@ impl IrOp {
             | Self::GlobalAtomicCompareExchange { .. } => visit_mem_op_uses(self, visit),
             Self::ImageSample { .. }
             | Self::ImageGather { .. }
+            | Self::ImageQuerySize { .. }
             | Self::ImageQueryLod { .. }
             | Self::ImageLoad { .. }
             | Self::ImageStore { .. }

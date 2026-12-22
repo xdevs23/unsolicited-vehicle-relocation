@@ -215,6 +215,7 @@ impl StrideDispatchFixture {
             root_tables: vec![(0, table_gpu)],
             root_signature: None,
             bound_sampler_heap: None,
+            bound_resource_heap: None,
             group_x: 1,
             group_y: 1,
             group_z: 1,

@@ -3,11 +3,13 @@
 use rspirv::dr::Operand;
 use spirv::{ImageOperands, Word};
 use uvr_shader_core::{
-    EmissionErrorKind, ImageConstOffset, ImageDim, ImageOffset, ImageSampleLod, IrType, SamplerRef,
-    ScalarType, ShaderError, ShaderStage, ValueId,
+    EmissionErrorKind, ImageConstOffset, ImageDim, ImageOffset, ImageSampleLod, IrType,
+    ResourceRef, SamplerRef, ScalarType, ShaderError, ShaderStage, ValueId,
 };
 
 use crate::emit_ops::Emitter;
+use crate::policy_scan::ResourceHeapSampledKey;
+use crate::policy_scan_image::sampled_scalar_from_type;
 use crate::resources::SampledTextureVar;
 use crate::types::EmittedValue;
 
@@ -29,8 +31,9 @@ impl ResolvedSampleLod {
 }
 
 pub struct ImageSampleArgs {
-    pub texture_binding: u32,
+    pub texture: ResourceRef,
     pub sampler: SamplerRef,
+    pub dim: ImageDim,
     pub coords: ValueId,
     pub lod: ImageSampleLod,
     pub dref: Option<ValueId>,
@@ -49,8 +52,9 @@ struct SampleLaneInputs {
 }
 
 pub struct ImageGatherArgs {
-    pub texture_binding: u32,
+    pub texture: ResourceRef,
     pub sampler: SamplerRef,
+    pub dim: ImageDim,
     pub coords: ValueId,
     pub component: u32,
     pub dref: Option<ValueId>,
@@ -247,23 +251,15 @@ impl Emitter<'_> {
         self.adapt_image_result(tex.sampled_scalar, result_type, raw)
     }
 
-    pub fn emit_image_sample(
-        &mut self,
-        args: &ImageSampleArgs,
-    ) -> Result<EmittedValue, ShaderError> {
-        if args.min_lod.is_some() && !self.plan.use_min_lod() {
-            return Err(self.err(EmissionErrorKind::UnsupportedMinLod));
-        }
-        let (sampled_img, tex) = self.load_sampled_image(args.texture_binding, args.sampler)?;
-        if tex.dim.is_msaa() {
-            return Err(self.err(EmissionErrorKind::UnsupportedOperation));
-        }
-        let off_const = self.build_const_offset(tex.dim, args.const_offset)?;
-        let (_, coord_v) = self.lookup(args.coords)?;
-        let resolved_lod = match args.lod {
-            ImageSampleLod::Implicit => ResolvedSampleLod::Implicit,
-            ImageSampleLod::Explicit(l) => ResolvedSampleLod::Explicit(self.lookup(l)?.1),
-            ImageSampleLod::Bias(b) => ResolvedSampleLod::Bias(self.lookup(b)?.1),
+    fn resolve_sample_lod(
+        &self,
+        tex: SampledTextureVar,
+        lod: ImageSampleLod,
+    ) -> Result<ResolvedSampleLod, ShaderError> {
+        match lod {
+            ImageSampleLod::Implicit => Ok(ResolvedSampleLod::Implicit),
+            ImageSampleLod::Explicit(l) => Ok(ResolvedSampleLod::Explicit(self.lookup(l)?.1)),
+            ImageSampleLod::Bias(b) => Ok(ResolvedSampleLod::Bias(self.lookup(b)?.1)),
             ImageSampleLod::Grad { dx, dy } => {
                 let (horiz_ty, horiz_val) = self.lookup(dx)?;
                 let (vert_ty, vert_val) = self.lookup(dy)?;
@@ -280,9 +276,34 @@ impl Emitter<'_> {
                 {
                     return Err(self.err(EmissionErrorKind::UnsupportedOperation));
                 }
-                ResolvedSampleLod::Grad(horiz_val, vert_val)
+                Ok(ResolvedSampleLod::Grad(horiz_val, vert_val))
             }
-        };
+        }
+    }
+
+    pub fn emit_image_sample(
+        &mut self,
+        args: &ImageSampleArgs,
+    ) -> Result<EmittedValue, ShaderError> {
+        if args.min_lod.is_some() && !self.plan.use_min_lod() {
+            return Err(self.err(EmissionErrorKind::UnsupportedMinLod));
+        }
+        let sampled_scalar = sampled_scalar_from_type(self.stage, args.result_type)?;
+        let (sampled_img, tex) = self.load_sampled_image(
+            args.texture,
+            ResourceHeapSampledKey {
+                dim: args.dim,
+                sampled_scalar,
+                uses_dref: args.dref.is_some(),
+            },
+            args.sampler,
+        )?;
+        if tex.dim.is_msaa() {
+            return Err(self.err(EmissionErrorKind::UnsupportedOperation));
+        }
+        let off_const = self.build_const_offset(tex.dim, args.const_offset)?;
+        let (_, coord_v) = self.lookup(args.coords)?;
+        let resolved_lod = self.resolve_sample_lod(tex, args.lod)?;
         let dref_v = match args.dref {
             Some(d) => Some(self.lookup(d)?.1),
             None => None,
@@ -352,7 +373,16 @@ impl Emitter<'_> {
         &mut self,
         args: &ImageGatherArgs,
     ) -> Result<EmittedValue, ShaderError> {
-        let (sampled_img, tex) = self.load_sampled_image(args.texture_binding, args.sampler)?;
+        let sampled_scalar = sampled_scalar_from_type(self.stage, args.result_type)?;
+        let (sampled_img, tex) = self.load_sampled_image(
+            args.texture,
+            ResourceHeapSampledKey {
+                dim: args.dim,
+                sampled_scalar,
+                uses_dref: args.dref.is_some(),
+            },
+            args.sampler,
+        )?;
         if !matches!(tex.dim, ImageDim::D2 | ImageDim::D2Array | ImageDim::Cube) {
             return Err(self.err(EmissionErrorKind::UnsupportedOperation));
         }

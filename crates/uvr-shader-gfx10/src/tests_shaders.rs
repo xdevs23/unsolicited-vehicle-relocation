@@ -4,7 +4,7 @@ use uvr_registry_core::LayerStore;
 use uvr_shader_core::{
     BinaryOp, BindingCount, BuiltInKind, DecodedContainer, ImageSampleLod, InterpolationMode, IrOp,
     IrType, IsaLifterSlot, MemoryScope, RegisterContract, ResourceBinding, ResourceKind,
-    SamplerRef, ScalarType, ShaderStage, SubgroupOp, UnaryOp, WaveSize,
+    ResourceRef, SamplerRef, ScalarType, ShaderStage, SubgroupOp, UnaryOp, WaveSize,
 };
 
 use crate::register;
@@ -74,7 +74,7 @@ fn lifts_llvm_assembled_vertex_shader_with_smem_pos0_and_param0_exports() {
     assert!(ops.iter().any(|i| matches!(
         i.op,
         IrOp::BufferLoad {
-            binding_index: 0,
+            buffer: ResourceRef::Binding(0),
             ..
         }
     )));
@@ -159,7 +159,7 @@ fn lifts_llvm_assembled_fragment_shader_with_vintrp_mimg_fmac_sin_mrt0_and_demot
     assert!(ops.iter().any(|i| matches!(
         i.op,
         IrOp::ImageSample {
-            texture_binding: 2,
+            texture: ResourceRef::Binding(2),
             sampler: SamplerRef::Binding(1),
             lod: ImageSampleLod::Implicit,
             ..
@@ -291,7 +291,7 @@ fn lifts_llvm_compute_shader_with_predicated_stores_loop_merge_ordering_and_unif
         assert!(all_insts.iter().any(|i| matches!(
             i.op,
             IrOp::BufferStore {
-                binding_index: 1,
+                buffer: ResourceRef::Binding(1),
                 predicate: Some(_),
                 ..
             }

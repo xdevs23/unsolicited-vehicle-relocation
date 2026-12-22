@@ -23,6 +23,7 @@ fn default_view_spec() -> ImageViewSpec {
         mip_count: 0,
         base_layer: 0,
         layer_count: 0,
+        view_kind: None,
     }
 }
 

@@ -9,8 +9,9 @@ use uvr_gfx_core::{
     GraphicsDevice, ImageDesc, ImageHandle, MemoryBudgetSnapshot, MemoryPoolStats, ObserverId,
     PipelineCacheIdentity, PipelineHandle, PipelineLayoutDesc, PipelineLayoutHandle,
     PipelineLibraryHandle, PipelineLibraryPart, PipelineLinkMode, PipelineStateDescriptor,
-    PipelineTimestampSample, QueueRole, ReclaimOutcome, RecordedGpuOp, SamplerHeapSetHandle,
-    SamplerHeapUpdate, StagingUploadResult, SubmissionTicket, Swapchain, SwapchainConfig,
+    PipelineTimestampSample, QueueRole, ReclaimOutcome, RecordedGpuOp, ResourceHeapSetHandle,
+    ResourceHeapUpdate, SamplerHeapSetHandle, SamplerHeapUpdate, StagingUploadResult,
+    SubmissionTicket, Swapchain, SwapchainConfig,
 };
 
 use crate::cache_actor::map_actor_ask_error;
@@ -113,6 +114,19 @@ impl GraphicsDevice for MockDevice {
         Ok(())
     }
     fn destroy_sampler_heap_set(&self, _: SamplerHeapSetHandle) -> Result<(), GfxError> {
+        Ok(())
+    }
+    fn create_resource_heap_set(&self, _: u32) -> Result<ResourceHeapSetHandle, GfxError> {
+        Err(GfxError::DeviceUnavailable)
+    }
+    fn update_resource_heap_set(
+        &self,
+        _: ResourceHeapSetHandle,
+        _: &[ResourceHeapUpdate],
+    ) -> Result<(), GfxError> {
+        Ok(())
+    }
+    fn destroy_resource_heap_set(&self, _: ResourceHeapSetHandle) -> Result<(), GfxError> {
         Ok(())
     }
     fn upload_buffer(

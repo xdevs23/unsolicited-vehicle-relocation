@@ -34,7 +34,7 @@ use crate::program_scan::{
 };
 use crate::root_user_data::{find_legacy_resource_table_param, resolve_effective_root_layout};
 use crate::ssa::SsaBuilder;
-use crate::uniformity::resolve_sampler_heap_uniformity;
+use crate::uniformity::resolve_heap_uniformity;
 
 pub struct LiftContext<'a> {
     pub container: &'a DecodedContainer,
@@ -429,7 +429,7 @@ pub fn lift_module(
     let inline_samplers = ctx.inline_samplers.bindings_by_slot().clone();
     let root_argument_layout = ctx.root_layout;
     let mut blocks = ctx.ssa.finish();
-    resolve_sampler_heap_uniformity(&mut blocks);
+    resolve_heap_uniformity(&mut blocks);
     let mut module = IrModule {
         stage: container.stage,
         hw_stage: container.hw_stage,

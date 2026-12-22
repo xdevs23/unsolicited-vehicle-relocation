@@ -12,17 +12,32 @@ fn emit_image_capabilities(builder: &mut Builder, module: &IrModule, plan: &Lowe
         .usage
         .sampled_textures
         .values()
-        .any(|tex| tex.dim.is_1d());
+        .any(|tex| tex.dim.is_1d())
+        || plan
+            .usage
+            .resource_heap_sampled_images
+            .keys()
+            .any(|key| key.dim.is_1d());
     let mut need_image_1d = plan
         .usage
         .storage_textures
         .values()
-        .any(|tex| tex.dim.is_1d());
+        .any(|tex| tex.dim.is_1d())
+        || plan
+            .usage
+            .resource_heap_storage_images
+            .keys()
+            .any(|key| key.dim.is_1d());
     let mut need_image_ms_array = plan
         .usage
         .storage_textures
         .values()
-        .any(|tex| tex.dim == ImageDim::D2MsaaArray);
+        .any(|tex| tex.dim == ImageDim::D2MsaaArray)
+        || plan
+            .usage
+            .resource_heap_storage_images
+            .keys()
+            .any(|key| key.dim == ImageDim::D2MsaaArray);
     for (&binding_idx, tex) in &plan.usage.loaded_textures {
         if plan.usage.sampled_textures.contains_key(&binding_idx)
             || plan.usage.storage_textures.contains_key(&binding_idx)
@@ -73,16 +88,63 @@ fn emit_image_capabilities(builder: &mut Builder, module: &IrModule, plan: &Lowe
         builder.capability(Capability::Int64Atomics);
         builder.capability(Capability::Int64ImageEXT);
     }
-    if plan.usage.sampler_heap.is_used() || module.bindings.iter().any(|b| b.kind.is_sampler_heap())
-    {
+    emit_descriptor_indexing_capabilities(builder, module, plan);
+}
+
+fn emit_descriptor_indexing_capabilities(
+    builder: &mut Builder,
+    module: &IrModule,
+    plan: &LoweringPlan,
+) {
+    let uses_res_heap = plan.usage.uses_resource_heap()
+        || module
+            .bindings
+            .iter()
+            .any(|b| b.kind.is_resource_heap_array());
+    let uses_samp_heap = plan.usage.sampler_heap.is_used()
+        || module.bindings.iter().any(|b| b.kind.is_sampler_heap());
+    if uses_res_heap {
+        builder.extension("SPV_EXT_descriptor_indexing");
+    }
+    if uses_samp_heap || uses_res_heap {
         builder.capability(Capability::RuntimeDescriptorArray);
     }
-    if plan.usage.sampler_heap.is_used() {
+    let sampled_heap_used =
+        plan.usage.sampler_heap.is_used() || !plan.usage.resource_heap_sampled_images.is_empty();
+    let sampled_heap_non_uniform = plan.usage.sampler_heap.is_non_uniform()
+        || plan
+            .usage
+            .resource_heap_sampled_images
+            .values()
+            .any(|u| u.is_non_uniform());
+    let storage_img_heap_used = !plan.usage.resource_heap_storage_images.is_empty();
+    let storage_img_heap_non_uniform = plan
+        .usage
+        .resource_heap_storage_images
+        .values()
+        .any(|u| u.is_non_uniform());
+    let buf_heap_used = plan.usage.resource_heap_buffers.is_used();
+    let buf_heap_non_uniform = plan.usage.resource_heap_buffers.is_non_uniform();
+    if buf_heap_used {
+        builder.capability(Capability::StorageBufferArrayDynamicIndexing);
+    }
+    if sampled_heap_used {
         builder.capability(Capability::SampledImageArrayDynamicIndexing);
     }
-    if plan.usage.sampler_heap.is_non_uniform() {
+    if storage_img_heap_used {
+        builder.capability(Capability::StorageImageArrayDynamicIndexing);
+    }
+    if buf_heap_non_uniform || sampled_heap_non_uniform || storage_img_heap_non_uniform {
         builder.capability(Capability::ShaderNonUniform);
+    }
+    if buf_heap_non_uniform {
+        builder.capability(Capability::StorageBufferArrayNonUniformIndexing);
+    }
+    if sampled_heap_non_uniform {
         builder.capability(Capability::SampledImageArrayNonUniformIndexing);
+    }
+    if storage_img_heap_non_uniform {
+        builder.capability(Capability::StorageImageArrayNonUniformIndexing);
     }
 }
 

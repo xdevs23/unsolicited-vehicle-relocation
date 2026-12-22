@@ -4,7 +4,7 @@ use spirv::{Capability, Op};
 use uvr_shader_core::{
     AtomicOp, BinaryOp, BlockId, BuiltInKind, ComparePredicate, EmissionErrorKind, ImageDim,
     InterpolationMode, IrBlock, IrInst, IrModule, IrOp, IrType, ResourceBinding, ResourceKind,
-    ScalarType, ShaderError, ShaderStage, SubgroupOp, UnaryOp, ValueId, WaveSize,
+    ResourceRef, ScalarType, ShaderError, ShaderStage, SubgroupOp, UnaryOp, ValueId, WaveSize,
 };
 
 use crate::tests::{decode_spirv_module, emit_via_registry, target_wave32_max, val, void_op};
@@ -97,7 +97,7 @@ fn build_cross_half_reduction_block() -> IrBlock {
             ),
             bin(16, BinaryOp::Add, 12, 15),
             void_op(IrOp::BufferStore {
-                binding_index: 0,
+                buffer: ResourceRef::Binding(0),
                 byte_offset: ValueId(14),
                 value: ValueId(16),
                 predicate: None,
@@ -190,7 +190,7 @@ fn build_vote_and_stores_entry_block() -> IrBlock {
             ),
             val(15, VEC4_F32_T, IrOp::Const { bits: 0 }),
             void_op(IrOp::ImageStore {
-                texture_binding: 0,
+                texture: ResourceRef::Binding(0),
                 dim: ImageDim::D2,
                 coords: ValueId(14),
                 sample: None,
@@ -226,7 +226,7 @@ fn build_atomic_loop_and_exit_blocks() -> [IrBlock; 2] {
                     U32_T,
                     IrOp::BufferAtomic {
                         op: AtomicOp::Add,
-                        binding_index: 0,
+                        buffer: ResourceRef::Binding(0),
                         byte_offset: ValueId(0),
                         value: ValueId(1),
                         predicate: None,
@@ -266,7 +266,7 @@ fn build_atomic_loop_and_exit_blocks() -> [IrBlock; 2] {
             id: BlockId(2),
             instructions: vec![
                 void_op(IrOp::BufferStore {
-                    binding_index: 0,
+                    buffer: ResourceRef::Binding(0),
                     byte_offset: ValueId(11),
                     value: ValueId(21),
                     predicate: None,

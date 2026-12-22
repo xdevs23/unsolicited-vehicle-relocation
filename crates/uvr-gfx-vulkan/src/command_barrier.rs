@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MIT
 
+use std::slice;
+
 use ash::vk;
 use uvr_gfx_core::{BarrierStage, MemoryBarrierOp, RecordedGpuOp};
 
@@ -181,6 +183,13 @@ fn layout_stage_access_v2(
             vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_READ
                 | vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE,
         ),
+        vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL => (
+            vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS
+                | vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS
+                | vk::PipelineStageFlags2::ALL_GRAPHICS
+                | vk::PipelineStageFlags2::COMPUTE_SHADER,
+            vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_READ | vk::AccessFlags2::SHADER_READ,
+        ),
         vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL => (
             vk::PipelineStageFlags2::ALL_GRAPHICS | vk::PipelineStageFlags2::COMPUTE_SHADER,
             vk::AccessFlags2::SHADER_READ,
@@ -231,6 +240,13 @@ fn layout_stage_access_v1(
             vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_READ
                 | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE,
         ),
+        vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL => (
+            vk::PipelineStageFlags::EARLY_FRAGMENT_TESTS
+                | vk::PipelineStageFlags::LATE_FRAGMENT_TESTS
+                | vk::PipelineStageFlags::ALL_GRAPHICS
+                | vk::PipelineStageFlags::COMPUTE_SHADER,
+            vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_READ | vk::AccessFlags::SHADER_READ,
+        ),
         vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL => (
             vk::PipelineStageFlags::ALL_GRAPHICS | vk::PipelineStageFlags::COMPUTE_SHADER,
             vk::AccessFlags::SHADER_READ,
@@ -246,6 +262,108 @@ fn layout_stage_access_v1(
     }
 }
 
+const fn is_noop_readonly_transition(transition: ImageTransition) -> bool {
+    matches!(
+        (transition.old_layout, transition.new_layout),
+        (
+            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
+        ) | (
+            vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL,
+            vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL
+        )
+    )
+}
+
+pub fn transition_image_layouts(
+    device: &ash::Device,
+    cmd_buf: vk::CommandBuffer,
+    use_sync2: bool,
+    transfer_only: bool,
+    transitions: &[ImageTransition],
+) {
+    let active: Vec<ImageTransition> = transitions
+        .iter()
+        .copied()
+        .filter(|transition| !is_noop_readonly_transition(*transition))
+        .collect();
+    if active.is_empty() {
+        return;
+    }
+    if use_sync2 {
+        let barriers: Vec<vk::ImageMemoryBarrier2<'_>> = active
+            .iter()
+            .map(|transition| {
+                let (src_stage, src_access) =
+                    layout_stage_access_v2(transition.old_layout, true, transfer_only);
+                let (dst_stage, dst_access) =
+                    layout_stage_access_v2(transition.new_layout, false, transfer_only);
+                let range = vk::ImageSubresourceRange::default()
+                    .aspect_mask(transition.aspect)
+                    .base_mip_level(0)
+                    .level_count(vk::REMAINING_MIP_LEVELS)
+                    .base_array_layer(0)
+                    .layer_count(vk::REMAINING_ARRAY_LAYERS);
+                vk::ImageMemoryBarrier2::default()
+                    .src_stage_mask(src_stage)
+                    .src_access_mask(src_access)
+                    .dst_stage_mask(dst_stage)
+                    .dst_access_mask(dst_access)
+                    .old_layout(transition.old_layout)
+                    .new_layout(transition.new_layout)
+                    .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .image(transition.image)
+                    .subresource_range(range)
+            })
+            .collect();
+        let dep = vk::DependencyInfo::default().image_memory_barriers(&barriers);
+        // SAFETY: `cmd_buf` is recording outside any render pass and `barriers` outlives `dep`.
+        unsafe { device.cmd_pipeline_barrier2(cmd_buf, &dep) };
+    } else {
+        let mut combined_src = vk::PipelineStageFlags::empty();
+        let mut combined_dst = vk::PipelineStageFlags::empty();
+        let barriers: Vec<vk::ImageMemoryBarrier<'_>> = active
+            .iter()
+            .map(|transition| {
+                let (src_stage, src_access) =
+                    layout_stage_access_v1(transition.old_layout, true, transfer_only);
+                let (dst_stage, dst_access) =
+                    layout_stage_access_v1(transition.new_layout, false, transfer_only);
+                combined_src |= src_stage;
+                combined_dst |= dst_stage;
+                let range = vk::ImageSubresourceRange::default()
+                    .aspect_mask(transition.aspect)
+                    .base_mip_level(0)
+                    .level_count(vk::REMAINING_MIP_LEVELS)
+                    .base_array_layer(0)
+                    .layer_count(vk::REMAINING_ARRAY_LAYERS);
+                vk::ImageMemoryBarrier::default()
+                    .src_access_mask(src_access)
+                    .dst_access_mask(dst_access)
+                    .old_layout(transition.old_layout)
+                    .new_layout(transition.new_layout)
+                    .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .image(transition.image)
+                    .subresource_range(range)
+            })
+            .collect();
+        // SAFETY: `cmd_buf` is recording outside any render pass and `barriers` is valid for this call.
+        unsafe {
+            device.cmd_pipeline_barrier(
+                cmd_buf,
+                combined_src,
+                combined_dst,
+                vk::DependencyFlags::empty(),
+                &[],
+                &[],
+                &barriers,
+            );
+        }
+    }
+}
+
 pub fn transition_image_layout(
     device: &ash::Device,
     cmd_buf: vk::CommandBuffer,
@@ -253,63 +371,13 @@ pub fn transition_image_layout(
     transfer_only: bool,
     transition: ImageTransition,
 ) {
-    if transition.old_layout == vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
-        && transition.new_layout == vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
-    {
-        return;
-    }
-    let range = vk::ImageSubresourceRange::default()
-        .aspect_mask(transition.aspect)
-        .base_mip_level(0)
-        .level_count(vk::REMAINING_MIP_LEVELS)
-        .base_array_layer(0)
-        .layer_count(vk::REMAINING_ARRAY_LAYERS);
-    if use_sync2 {
-        let (src_stage, src_access) =
-            layout_stage_access_v2(transition.old_layout, true, transfer_only);
-        let (dst_stage, dst_access) =
-            layout_stage_access_v2(transition.new_layout, false, transfer_only);
-        let barrier = [vk::ImageMemoryBarrier2::default()
-            .src_stage_mask(src_stage)
-            .src_access_mask(src_access)
-            .dst_stage_mask(dst_stage)
-            .dst_access_mask(dst_access)
-            .old_layout(transition.old_layout)
-            .new_layout(transition.new_layout)
-            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-            .image(transition.image)
-            .subresource_range(range)];
-        let dep = vk::DependencyInfo::default().image_memory_barriers(&barrier);
-        // SAFETY: `cmd_buf` is recording outside any render pass and `barrier` outlives `dep`.
-        unsafe { device.cmd_pipeline_barrier2(cmd_buf, &dep) };
-    } else {
-        let (src_stage, src_access) =
-            layout_stage_access_v1(transition.old_layout, true, transfer_only);
-        let (dst_stage, dst_access) =
-            layout_stage_access_v1(transition.new_layout, false, transfer_only);
-        let barrier = [vk::ImageMemoryBarrier::default()
-            .src_access_mask(src_access)
-            .dst_access_mask(dst_access)
-            .old_layout(transition.old_layout)
-            .new_layout(transition.new_layout)
-            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-            .image(transition.image)
-            .subresource_range(range)];
-        // SAFETY: `cmd_buf` is recording outside any render pass and `barrier` is valid for this call.
-        unsafe {
-            device.cmd_pipeline_barrier(
-                cmd_buf,
-                src_stage,
-                dst_stage,
-                vk::DependencyFlags::empty(),
-                &[],
-                &[],
-                &barrier,
-            );
-        }
-    }
+    transition_image_layouts(
+        device,
+        cmd_buf,
+        use_sync2,
+        transfer_only,
+        slice::from_ref(&transition),
+    );
 }
 
 #[cfg(test)]

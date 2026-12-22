@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use uvr_bridge_abi::ComInterfaceId;
-use uvr_gfx_core::{BufferUploadSlice, GfxError, GraphicsDevice, QueueRole, SubmissionTicket};
+use uvr_gfx_core::{GfxError, GraphicsDevice, OwnedBufferUploadSlice, QueueRole, SubmissionTicket};
 use uvr_guest_mem::{arg_u32_at, read_com_proxy_handle, read_u64};
 use uvr_runtime_core::{ComCallOutcome, DxMetricKind};
 
@@ -29,7 +29,9 @@ use crate::queue_write_value::{
 };
 use crate::state::{D3D12XInner, ObjectTables};
 use crate::tables_msg::{CollectedCommandLists, SubmitCommitInput};
-use crate::uma_image_sync::{commit_gpu_written_images, commit_uma_image_digests};
+use crate::uma_image_sync::{
+    commit_gpu_written_images, commit_uma_image_digests, commit_uma_unreadable_images,
+};
 use crate::uma_staging_pool::{
     UmaStagingReservationGuard, destroy_uma_staging_buffer, mark_uma_staging_in_flight,
 };
@@ -82,6 +84,9 @@ pub(crate) fn commit_submitted_state_on_tables(
     if !input.digest_commits.is_empty() {
         commit_uma_image_digests(tables, input.dev_handle, &input.digest_commits);
     }
+    if !input.unreadable_image_commits.is_empty() {
+        commit_uma_unreadable_images(tables, input.dev_handle, &input.unreadable_image_commits);
+    }
     if !input.buffer_digest_commits.is_empty() {
         commit_uma_buffer_digests(tables, input.dev_handle, &input.buffer_digest_commits);
     }
@@ -117,6 +122,7 @@ fn commit_submitted_state(
         consumed_waits,
         active_staging: prepared.active_staging,
         digest_commits: std::mem::take(&mut prepared.digest_commits),
+        unreadable_image_commits: std::mem::take(&mut prepared.unreadable_image_commits),
         buffer_digest_commits: std::mem::take(&mut prepared.buffer_digest_commits),
         gpu_written_images: std::mem::take(&mut prepared.gpu_written_images),
         global_va_table_reservation: prepared.global_va_table_reservation.take(),
@@ -126,26 +132,29 @@ fn commit_submitted_state(
 
 fn flush_prepared_buffers(
     inner: &D3D12XInner,
-    flushes: &[PersistentFlushJob],
+    flushes: Vec<PersistentFlushJob>,
 ) -> Result<(), D3D12XError> {
-    let mut start = 0usize;
-    while start < flushes.len() {
-        let gdev = &flushes[start].0;
-        let mut end = start + 1;
-        while end < flushes.len() && Arc::ptr_eq(gdev, &flushes[end].0) {
-            end += 1;
-        }
-        let group = &flushes[start..end];
-        let mut slices = Vec::with_capacity(group.len());
-        for (_, gbuf, offset, bytes) in group {
-            slices.push(BufferUploadSlice {
-                dst: *gbuf,
-                dst_offset: *offset,
-                data: bytes.as_slice(),
+    let mut iter = flushes.into_iter().peekable();
+    while let Some((gdev, dst, dst_offset, data)) = iter.next() {
+        let mut slices = vec![OwnedBufferUploadSlice {
+            dst,
+            dst_offset,
+            data,
+        }];
+        while let Some((_, dst, dst_offset, data)) =
+            iter.next_if(|next| Arc::ptr_eq(&gdev, &next.0))
+        {
+            slices.push(OwnedBufferUploadSlice {
+                dst,
+                dst_offset,
+                data,
             });
         }
-        let uploaded = gdev.upload_buffers(&slices).map_err(D3D12XError::from)?;
-        let len_mismatch = uploaded.len() != slices.len();
+        let expected_len = slices.len();
+        let uploaded = gdev
+            .upload_buffers_owned(slices)
+            .map_err(D3D12XError::from)?;
+        let len_mismatch = uploaded.len() != expected_len;
         let mut upload_count = 0u64;
         let mut total_bytes = 0u64;
         let mut first_err: Option<GfxError> = None;
@@ -155,11 +164,8 @@ fn flush_prepared_buffers(
                     upload_count = upload_count.saturating_add(1);
                     total_bytes = total_bytes.saturating_add(res.bytes_copied);
                 }
-                Err(err) => {
-                    if first_err.is_none() {
-                        first_err = Some(err);
-                    }
-                }
+                Err(err) if first_err.is_none() => first_err = Some(err),
+                Err(_) => {}
             }
         }
         if upload_count > 0 {
@@ -172,7 +178,6 @@ fn flush_prepared_buffers(
         if len_mismatch {
             return Err(D3D12XError::from(GfxError::AllocatorStateCorrupted));
         }
-        start = end;
     }
     Ok(())
 }
@@ -217,7 +222,7 @@ fn execute_prepared_submission(
         destroy_buffer_stride_table_buffer(gdev.as_ref(), old_buf);
     }
 
-    flush_prepared_buffers(inner, &std::mem::take(&mut prepared.flushes))?;
+    flush_prepared_buffers(inner, std::mem::take(&mut prepared.flushes))?;
 
     let mut submitted = None;
     if let Some(sub) = prepared.submission.take() {
@@ -469,6 +474,7 @@ mod tests {
                 consumed_waits: initial_waits,
                 active_staging: None,
                 digest_commits: Vec::new(),
+                unreadable_image_commits: Vec::new(),
                 buffer_digest_commits: Vec::new(),
                 gpu_written_images: Vec::new(),
                 global_va_table_reservation: None,

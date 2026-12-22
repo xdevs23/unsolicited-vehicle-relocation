@@ -79,6 +79,14 @@ fn test_caps(features: GpuFeatureFlags) -> GpuCapabilities {
             max_push_constants_size: 128,
             max_descriptor_set_update_after_bind_samplers: 2048,
             max_per_stage_descriptor_update_after_bind_samplers: 2048,
+            max_descriptor_set_update_after_bind_storage_buffers: 1_000_000,
+            max_per_stage_descriptor_update_after_bind_storage_buffers: 1_000_000,
+            max_descriptor_set_update_after_bind_sampled_images: 1_000_000,
+            max_per_stage_descriptor_update_after_bind_sampled_images: 1_000_000,
+            max_descriptor_set_update_after_bind_storage_images: 1_000_000,
+            max_per_stage_descriptor_update_after_bind_storage_images: 1_000_000,
+            max_per_stage_update_after_bind_resources: 4_000_000,
+            max_update_after_bind_descriptors_in_all_pools: 4_000_000,
             max_viewports: 16,
             timestamp_period_ns_bits: 1.0f32.to_bits(),
         },
@@ -470,38 +478,5 @@ fn vertex_input_and_layout_limits_validate_strictly() {
     );
 }
 
-#[test]
-fn build_vertex_input_data_uses_shader_location_and_chains_append_aligned_offsets() {
-    let elem = |name: &str, format: PixelFormat, loc: u32| InputElementSummary {
-        semantic_name: String::from(name),
-        semantic_index: 0,
-        format,
-        input_slot: 0,
-        aligned_byte_offset: None,
-        per_instance: false,
-        instance_step_rate: 0,
-        shader_location: Some(loc),
-    };
-    let reordered = [
-        elem("POSITION", PixelFormat::Rgb32Float, 0),
-        elem("COLOR", PixelFormat::Rgba8Unorm, 2),
-        elem("TEXCOORD", PixelFormat::Rg32Float, 1),
-    ];
-    let vi = match build_vertex_input_data(
-        &reordered,
-        &[],
-        PipelineTopologyClass::Triangle,
-        PrimitiveTopology::TriangleList,
-        IndexStripCut::Disabled,
-    ) {
-        Ok(vi) => vi,
-        Err(err) => panic!("reordered vertex input build failed: {err}"),
-    };
-    let locs_and_offsets: Vec<(u32, u32)> = vi
-        .attributes
-        .iter()
-        .map(|attr| (attr.location, attr.offset))
-        .collect();
-    assert_eq!(locs_and_offsets, vec![(0, 0), (2, 12), (1, 16)]);
-    assert_eq!(vi.bindings[0].stride, 24);
-}
+#[path = "pipeline_state_vertex_tests.rs"]
+mod vertex_tests;

@@ -10,7 +10,7 @@ use uvr_registry_core::LayerStore;
 use uvr_shader_core::{
     BindingCount, BlockId, EmissionErrorKind, ImageDim, ImageSampleLod, IndexUniformity, IrBlock,
     IrInst, IrModule, IrOp, IrType, LoweringFeatureFlags, LoweringTarget, ResourceBinding,
-    ResourceKind, RootArgumentKind, RootArgumentLayout, SAMPLER_HEAP_BINDING,
+    ResourceKind, ResourceRef, RootArgumentKind, RootArgumentLayout, SAMPLER_HEAP_BINDING,
     SAMPLER_HEAP_DESCRIPTOR_SET, SamplerRef, ScalarType, ShaderError, ShaderStage,
     SpirvEmitterSlot, ValueId, WaveSize,
 };
@@ -98,7 +98,7 @@ fn sampler_heap_module(uniformity: IndexUniformity) -> IrModule {
                     result: Some(ValueId(2)),
                     result_type: vec4_f32,
                     op: IrOp::ImageSample {
-                        texture_binding: 0,
+                        texture: ResourceRef::Binding(0),
                         sampler: SamplerRef::Heap {
                             index: ValueId(0),
                             uniformity,

@@ -24,7 +24,7 @@ mod compiler_fingerprint {
 }
 
 const STAGE_ARTIFACT_MAGIC: [u8; 4] = *b"UVRS";
-const STAGE_ARTIFACT_VERSION: u32 = 2;
+const STAGE_ARTIFACT_VERSION: u32 = 3;
 
 #[must_use]
 pub const fn stage_compiler_fingerprint() -> ContentDigest {
@@ -43,7 +43,7 @@ impl StageArtifactKey {
     pub fn content_hash(&self) -> ContentDigest {
         let mut hasher = blake3::Hasher::new();
         let digest = hasher
-            .update(b"uvr-stage-artifact-v2")
+            .update(b"uvr-stage-artifact-v3")
             .update(self.stage_digest.as_bytes())
             .update(self.target_fingerprint.as_bytes())
             .update(self.compiler_fingerprint.as_bytes())

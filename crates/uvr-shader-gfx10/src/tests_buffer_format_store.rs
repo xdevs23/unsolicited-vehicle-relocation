@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT
 
 use uvr_shader_core::{
-    BinaryOp, ComparePredicate, IrInst, IrModule, IrOp, IrType, ResourceKind, ScalarType, ValueId,
-    verify_module,
+    BinaryOp, ComparePredicate, IrInst, IrModule, IrOp, IrType, ResourceKind, ResourceRef,
+    ScalarType, ValueId, verify_module,
 };
 
 use crate::opcodes::{SOP1_OP_MOV_B32, SOPP_OP_ENDPGM};
@@ -25,7 +25,7 @@ fn buffer_stores(ops: &[IrInst]) -> Vec<BufferStoreRec> {
     ops.iter()
         .filter_map(|i| match i.op {
             IrOp::BufferStore {
-                binding_index,
+                buffer: ResourceRef::Binding(binding_index),
                 byte_offset,
                 predicate,
                 ..
@@ -45,7 +45,7 @@ fn stride_insts(ops: &[IrInst]) -> Vec<(ValueId, u32, u32)> {
             (
                 Some(id),
                 IrOp::BufferStride {
-                    binding_index,
+                    buffer: ResourceRef::Binding(binding_index),
                     fallback_stride,
                 },
             ) => Some((id, *binding_index, *fallback_stride)),

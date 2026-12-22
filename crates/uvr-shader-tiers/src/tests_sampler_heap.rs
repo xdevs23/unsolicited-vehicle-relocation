@@ -3,12 +3,12 @@
 use std::collections::BTreeMap;
 
 use uvr_gfx_core::{
-    CompiledShaderStage, ContentDigest, D3D12_MAX_ROOT_COST,
-    D3D12_MAX_SHADER_VISIBLE_SAMPLER_HEAP_SIZE, DESCRIPTOR_BINDING_PARAM_STRIDE,
-    DescriptorBindingKind, DescriptorBindingShape, DescriptorBindingSpec, PipelineKind,
-    PipelineLayoutDesc, PipelineResolver, PipelineResolverConfig, PipelineStageMask, PipelineTier,
-    RootArgumentKind, RootArgumentLayout, SAMPLER_HEAP_BINDING, SAMPLER_HEAP_DESCRIPTOR_SET,
-    ShaderStage, StageBytecodeRef, sampler_heap_stage_mask,
+    CompiledShaderStage, ContentDigest, D3D12_MAX_SHADER_VISIBLE_SAMPLER_HEAP_SIZE,
+    DESCRIPTOR_BINDING_PARAM_STRIDE, DescriptorBindingKind, DescriptorBindingShape,
+    DescriptorBindingSpec, PipelineKind, PipelineLayoutDesc, PipelineResolver,
+    PipelineResolverConfig, PipelineStageMask, PipelineTier, RootArgumentKind, RootArgumentLayout,
+    SAMPLER_HEAP_BINDING, SAMPLER_HEAP_DESCRIPTOR_SET, ShaderStage, StageBytecodeRef,
+    sampler_heap_stage_mask,
 };
 use uvr_registry_core::LayerStore;
 use uvr_shader_core::{
@@ -16,7 +16,7 @@ use uvr_shader_core::{
     ResourceBinding, ResourceKind, ShaderError, UserSgprLayout, WaveSize,
 };
 
-use crate::compile::{CompiledStageEntry, build_pipeline_layout_desc};
+use crate::compile::{CompiledStageEntry, LayoutHeapCaps, build_pipeline_layout_desc};
 use crate::keys::{emitted_stage_cache_key, layout_cache_key, stage_cache_key};
 use crate::register;
 use crate::resolver::Tier1PipelineResolver;
@@ -88,7 +88,14 @@ fn sampler_heap_excluded_from_sampler_slot_count_and_root_push_constants_propaga
         vertex_inputs: Vec::new(),
         workgroup_size: [1, 1, 1],
     };
-    let Ok(layout_desc) = build_pipeline_layout_desc(&[&stage], false) else {
+    let Ok(layout_desc) = build_pipeline_layout_desc(
+        &[&stage],
+        LayoutHeapCaps {
+            mesh_shaders: false,
+            task_shaders: false,
+            max_resource_heap_descriptors: 0,
+        },
+    ) else {
         panic!("sampler heap layout desc must succeed");
     };
     assert_eq!(layout_desc.push_constant_bytes, 16);
@@ -177,7 +184,14 @@ fn sampler_heap_layout_desc_adds_task_and_mesh_stages_when_enabled() {
         vertex_inputs: Vec::new(),
         workgroup_size: [1, 1, 1],
     };
-    let Ok(mesh_layout_desc) = build_pipeline_layout_desc(&[&stage], true) else {
+    let Ok(mesh_layout_desc) = build_pipeline_layout_desc(
+        &[&stage],
+        LayoutHeapCaps {
+            mesh_shaders: true,
+            task_shaders: true,
+            max_resource_heap_descriptors: 0,
+        },
+    ) else {
         panic!("sampler heap mesh layout desc must succeed");
     };
     assert!(mesh_layout_desc.bindings.iter().any(|b| {
@@ -368,12 +382,6 @@ impl ContainerDecoder for InterleavedBindingDecoder {
                 0,
                 2 * DESCRIPTOR_BINDING_PARAM_STRIDE,
                 ResourceKind::UniformBuffer,
-                BindingCount::Fixed(1),
-            ),
-            ResourceBinding::new(
-                0,
-                D3D12_MAX_ROOT_COST + 6,
-                ResourceKind::StorageBuffer,
                 BindingCount::Fixed(1),
             ),
             ResourceBinding::new(

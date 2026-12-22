@@ -156,7 +156,7 @@ pub fn handle_create_cbv(
                 None
             }
         });
-        set_tracked_view(&mut dev.cbv_srv_uav_views, dest_cpu_handle, view);
+        dev.set_cbv_srv_uav_view(dest_cpu_handle, view, true);
         wrote_view = Some(view);
     }
     if let Some(view) = wrote_view
@@ -375,7 +375,7 @@ pub fn handle_create_srv_or_uav(
         return outcome;
     }
     if let Some(dev) = tables.devices.get_mut(&device_handle) {
-        set_tracked_view(&mut dev.cbv_srv_uav_views, decoded.dest_cpu_handle, view);
+        dev.set_cbv_srv_uav_view(decoded.dest_cpu_handle, view, true);
     }
     com_ok(HRESULT_S_OK)
 }

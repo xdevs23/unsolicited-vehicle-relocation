@@ -4,9 +4,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use uvr_gfx_core::SubgroupOperationFlags;
 use uvr_shader_core::{
-    BlockId, BuiltInKind, EmissionErrorKind, ImageDim, InterpolationMode, IrErrorKind, IrInst,
-    IrModule, IrOp, IrType, LoweringFeatureFlags, RootArgumentLayout, ScalarType, ShaderError,
-    ShaderStage, SubgroupOp, ValueId,
+    BlockId, BuiltInKind, EmissionErrorKind, ImageDim, IndexUniformity, InterpolationMode,
+    IrErrorKind, IrInst, IrModule, IrOp, IrType, LoweringFeatureFlags, ResourceRef,
+    RootArgumentLayout, ScalarType, ShaderError, ShaderStage, SubgroupOp, ValueId,
 };
 
 pub(crate) use crate::policy_scan_broadcast::{
@@ -14,6 +14,7 @@ pub(crate) use crate::policy_scan_broadcast::{
 };
 use crate::policy_scan_broadcast::{collect_narrow_broadcast_identities, scan_subgroup_op};
 use crate::policy_scan_image::{ImageScanScratch, finalize_image_usage, scan_image_op};
+pub use crate::policy_scan_image::{ResourceHeapSampledKey, ResourceHeapStorageKey};
 use crate::types::WAVE32_LANES;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -31,14 +32,14 @@ pub struct ImageCapabilityUsage {
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub enum SamplerHeapUsage {
+pub enum HeapUsage {
     #[default]
     Unused,
     DrawUniform,
     NonUniform,
 }
 
-impl SamplerHeapUsage {
+impl HeapUsage {
     #[must_use]
     pub const fn is_used(self) -> bool {
         !matches!(self, Self::Unused)
@@ -47,6 +48,14 @@ impl SamplerHeapUsage {
     #[must_use]
     pub const fn is_non_uniform(self) -> bool {
         matches!(self, Self::NonUniform)
+    }
+
+    pub const fn record(&mut self, uniformity: IndexUniformity) {
+        if matches!(uniformity, IndexUniformity::NonUniform) {
+            *self = Self::NonUniform;
+        } else if matches!(*self, Self::Unused) {
+            *self = Self::DrawUniform;
+        }
     }
 }
 
@@ -71,6 +80,13 @@ pub enum BufferStrideUsage {
     Used,
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum BufferAccessMode {
+    #[default]
+    ReadOnly,
+    ReadWrite,
+}
+
 #[derive(Debug, Default)]
 pub struct ModuleUsage {
     pub subgroup_ops: SubgroupOperationFlags,
@@ -93,9 +109,26 @@ pub struct ModuleUsage {
     pub loaded_textures: BTreeMap<u32, TextureUsage>,
     pub storage_textures: BTreeMap<u32, TextureUsage>,
     pub samplers: BTreeSet<u32>,
-    pub sampler_heap: SamplerHeapUsage,
+    pub sampler_heap: HeapUsage,
+    pub resource_heap_buffers: HeapUsage,
+    pub resource_heap_buffer_access: BufferAccessMode,
+    pub resource_heap_sampled_images: BTreeMap<ResourceHeapSampledKey, HeapUsage>,
+    pub resource_heap_storage_images: BTreeMap<ResourceHeapStorageKey, HeapUsage>,
+    pub resource_heap_uav_load_keys:
+        BTreeMap<(ValueId, ImageDim, ScalarType), ResourceHeapStorageKey>,
+    pub resource_heap_uav_query_keys: BTreeMap<(ValueId, ImageDim), ResourceHeapStorageKey>,
+    pub resource_heap_stride_table: BufferStrideUsage,
     pub uses_root_constants: bool,
     pub narrow_broadcast_identities: BTreeMap<ValueId, NarrowBroadcastIdentity>,
+}
+
+impl ModuleUsage {
+    #[must_use]
+    pub fn uses_resource_heap(&self) -> bool {
+        self.resource_heap_buffers.is_used()
+            || !self.resource_heap_sampled_images.is_empty()
+            || !self.resource_heap_storage_images.is_empty()
+    }
 }
 
 fn note_ir_type(usage: &mut ModuleUsage, ty: IrType) {
@@ -241,6 +274,39 @@ fn scan_io_op(
     Ok(())
 }
 
+pub(crate) fn require_int32_heap_index(
+    ctx: &ScanCtx<'_>,
+    index: ValueId,
+) -> Result<(), ShaderError> {
+    let idx_ty = require_val_type(ctx.val_types, ctx.block_id, index)?;
+    if !matches!(idx_ty, IrType::Scalar(ScalarType::I32 | ScalarType::U32)) {
+        return Err(ShaderError::InvalidIr {
+            block: ctx.block_id,
+            reason: IrErrorKind::TypeMismatch,
+        });
+    }
+    Ok(())
+}
+
+fn scan_resource_heap_buffer(
+    ctx: &ScanCtx<'_>,
+    usage: &mut ModuleUsage,
+    index: ValueId,
+    uniformity: IndexUniformity,
+    writable: bool,
+) -> Result<(), ShaderError> {
+    require_int32_heap_index(ctx, index)?;
+    usage
+        .feature_needs
+        .insert(LoweringFeatureFlags::RESOURCE_HEAP_INDEXING);
+    usage.resource_heap_buffers.record(uniformity);
+    usage.resource_heap_stride_table = BufferStrideUsage::Used;
+    if writable {
+        usage.resource_heap_buffer_access = BufferAccessMode::ReadWrite;
+    }
+    Ok(())
+}
+
 fn scan_op(
     ctx: &ScanCtx<'_>,
     usage: &mut ModuleUsage,
@@ -266,15 +332,30 @@ fn scan_op(
                     .note(CrossHalfUsage::ActiveLanes);
             }
         }
-        IrOp::BufferLoad { binding_index, .. } => {
-            usage.read_buffers.extend([*binding_index]);
-        }
-        IrOp::BufferStride { .. } => usage.buffer_stride_table = BufferStrideUsage::Used,
-        IrOp::BufferStore { binding_index, .. }
-        | IrOp::BufferAtomic { binding_index, .. }
-        | IrOp::BufferAtomicCompareExchange { binding_index, .. } => {
-            usage.write_buffers.extend([*binding_index]);
-        }
+        IrOp::BufferLoad { buffer, .. } => match *buffer {
+            ResourceRef::Binding(binding_index) => usage.read_buffers.extend([binding_index]),
+            ResourceRef::Heap { index, uniformity } => {
+                scan_resource_heap_buffer(ctx, usage, index, uniformity, false)?;
+            }
+        },
+        IrOp::BufferStride { buffer, .. } => match *buffer {
+            ResourceRef::Binding(_) => usage.buffer_stride_table = BufferStrideUsage::Used,
+            ResourceRef::Heap { index, .. } => {
+                require_int32_heap_index(ctx, index)?;
+                usage
+                    .feature_needs
+                    .insert(LoweringFeatureFlags::RESOURCE_HEAP_INDEXING);
+                usage.resource_heap_stride_table = BufferStrideUsage::Used;
+            }
+        },
+        IrOp::BufferStore { buffer, .. }
+        | IrOp::BufferAtomic { buffer, .. }
+        | IrOp::BufferAtomicCompareExchange { buffer, .. } => match *buffer {
+            ResourceRef::Binding(binding_index) => usage.write_buffers.extend([binding_index]),
+            ResourceRef::Heap { index, uniformity } => {
+                scan_resource_heap_buffer(ctx, usage, index, uniformity, true)?;
+            }
+        },
         IrOp::GlobalLoad { .. }
         | IrOp::GlobalStore { .. }
         | IrOp::GlobalAtomic { .. }
@@ -358,6 +439,14 @@ pub fn scan_module(module: &IrModule) -> Result<ModuleUsage, ShaderError> {
     for b in &module.bindings {
         if b.kind.is_sampler_heap() {
             usage.feature_needs |= LoweringFeatureFlags::SAMPLER_HEAP_INDEXING;
+        } else if b.kind.is_resource_heap_array() {
+            usage.feature_needs |= LoweringFeatureFlags::RESOURCE_HEAP_INDEXING;
+            if b.kind.is_resource_heap_buffers() {
+                usage.resource_heap_stride_table = BufferStrideUsage::Used;
+            }
+        } else if b.kind.is_resource_heap_stride_table() {
+            usage.feature_needs |= LoweringFeatureFlags::RESOURCE_HEAP_INDEXING;
+            usage.resource_heap_stride_table = BufferStrideUsage::Used;
         } else if b.kind.is_global_va_table() {
             usage.uses_global_memory = true;
             usage.feature_needs |=
@@ -380,7 +469,7 @@ pub fn scan_module(module: &IrModule) -> Result<ModuleUsage, ShaderError> {
             scan_op(&ctx, &mut usage, &mut image_scratch, inst)?;
         }
     }
-    finalize_image_usage(module, &mut usage, image_scratch)?;
+    finalize_image_usage(module, &const_ints, &mut usage, image_scratch)?;
     if module.stage == ShaderStage::Mesh
         && !usage
             .loaded_builtins

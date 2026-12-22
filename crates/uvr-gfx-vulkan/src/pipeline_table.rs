@@ -2,6 +2,7 @@
 
 mod actor;
 mod bundles;
+mod commands;
 mod pin;
 mod scheduler;
 #[cfg(test)]
@@ -27,7 +28,10 @@ use crate::pipeline_build::{
     PipelineBuildContext, create_raw_compute_pipeline, create_raw_gpl_library,
     create_raw_linked_graphics_pipeline, create_raw_monolithic_graphics_pipeline,
 };
-use crate::pipeline_layout::{PipelineBundle, create_raw_pipeline_layout, destroy_set_layouts};
+use crate::pipeline_layout::{
+    PipelineBundle, create_raw_pipeline_layout, depth_stencil_writes_attachment,
+    destroy_set_layouts,
+};
 use crate::pipeline_retire::ReadyPipelineDestroys;
 use crate::probe_queries::FormatSupport;
 use crate::sync::CompletionEngine;
@@ -186,10 +190,19 @@ impl PipelineTable {
         };
         let raw = create_raw_gpl_library(&ctx, part, pin.vk_layout())?;
         pin.mark_dirty();
+        let writes_depth_stencil = match part {
+            PipelineLibraryPart::FragmentShader {
+                depth_stencil,
+                depth_format,
+                ..
+            } => depth_stencil_writes_attachment(depth_stencil, *depth_format),
+            _ => false,
+        };
         let insert_res = self
             .actor
             .ask(|reply| PipelineTableCommand::InsertLibrary {
                 pipeline: raw.pipeline,
+                writes_depth_stencil,
                 reply,
             })
             .map_err(|source| VulkanError::actor_ask(GfxActorRole::PipelineTable, source))
@@ -226,12 +239,14 @@ impl PipelineTable {
         device: &ash::Device,
         pipeline: vk::Pipeline,
         layout_handle: PipelineLayoutHandle,
+        writes_depth_stencil: bool,
     ) -> Result<PipelineHandle, VulkanError> {
         let insert_res = self
             .actor
             .ask(|reply| PipelineTableCommand::RegisterPipeline {
                 pipeline,
                 layout_handle,
+                writes_depth_stencil,
                 reply,
             })
             .map_err(|source| VulkanError::actor_ask(GfxActorRole::PipelineTable, source))
@@ -284,7 +299,12 @@ impl PipelineTable {
         )?;
         pin.mark_dirty();
         let result = self
-            .register_pipeline(device, raw.pipeline, layout_handle)
+            .register_pipeline(
+                device,
+                raw.pipeline,
+                layout_handle,
+                pin.writes_depth_stencil(),
+            )
             .map(|handle| CreatedPipeline {
                 handle,
                 driver_cache_hit: raw.driver_cache_hit,
@@ -320,8 +340,11 @@ impl PipelineTable {
         let raw =
             create_raw_monolithic_graphics_pipeline(&ctx, desc, variant, stages, pin.vk_layout())?;
         pin.mark_dirty();
+        let (_, effective_depth) = desc.effective_render_target_formats(variant);
+        let writes_depth_stencil =
+            depth_stencil_writes_attachment(&desc.depth_stencil, effective_depth);
         let result = self
-            .register_pipeline(device, raw.pipeline, layout_handle)
+            .register_pipeline(device, raw.pipeline, layout_handle, writes_depth_stencil)
             .map(|handle| CreatedPipeline {
                 handle,
                 driver_cache_hit: raw.driver_cache_hit,
@@ -348,7 +371,7 @@ impl PipelineTable {
         )?;
         pin.mark_dirty();
         let result = self
-            .register_pipeline(device, raw.pipeline, layout_handle)
+            .register_pipeline(device, raw.pipeline, layout_handle, false)
             .map(|handle| CreatedPipeline {
                 handle,
                 driver_cache_hit: raw.driver_cache_hit,

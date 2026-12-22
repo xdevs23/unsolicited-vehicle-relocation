@@ -3,8 +3,8 @@
 use uvr_bridge_abi::ComInterfaceId;
 use uvr_gfx_core::{
     ComponentSwizzle, DescriptorBindingWrite, DescriptorResourceRef, ImageUsageFlags,
-    ImageViewSpec, PixelFormat, RecordedGpuOp, SamplerAddressMode, SamplerBorderColor,
-    SamplerFilter,
+    ImageViewKind, ImageViewSpec, PixelFormat, RecordedGpuOp, SamplerAddressMode,
+    SamplerBorderColor, SamplerFilter,
 };
 use uvr_gfx10_desc::decode_gfx10_sampler_descriptor;
 use uvr_runtime_core::ComDispatcher;
@@ -87,6 +87,7 @@ fn gfx10_descriptor_type_dispatch_ignores_trailing_bytes_and_preserves_image_sub
                 mip_count: 3,
                 base_layer: 2,
                 layer_count: 4,
+                view_kind: None,
             }),
         }))
     );
@@ -233,6 +234,7 @@ fn srv_component_mapping_rejects_6_and_7_and_uav_view_spec_is_preserved_in_descr
                     mip_count: 1,
                     base_layer: 1,
                     layer_count: 2,
+                    view_kind: Some(ImageViewKind::Dim2DArray),
                 }),
             },
         }]

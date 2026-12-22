@@ -3,7 +3,7 @@
 use rspirv::dr::{InsertPoint, Instruction};
 use spirv::{MemorySemantics, Op, Scope, StorageClass, Word};
 use uvr_shader_core::{
-    EmissionErrorKind, IrOp, IrType, MemoryScope, ScalarType, ShaderError, ValueId,
+    EmissionErrorKind, IrOp, IrType, MemoryScope, ResourceRef, ScalarType, ShaderError, ValueId,
 };
 
 use crate::emit_ops::Emitter;
@@ -154,19 +154,26 @@ impl Emitter<'_> {
 
     pub fn emit_buffer_load(
         &mut self,
-        binding_index: u32,
+        buffer: ResourceRef,
         byte_offset: ValueId,
         result_type: IrType,
     ) -> Result<EmittedValue, ShaderError> {
-        let Some(&bvar) = self.resources.read_buffers.get(&binding_index) else {
-            return Err(self.err(EmissionErrorKind::InvalidBindingIndex { binding_index }));
-        };
         let (_, off_val) = self.lookup(byte_offset)?;
-        self.emit_lane_1(off_val, |this, off| {
-            this.load_typed_from_u32_fn(off, result_type, |inner, addr| {
-                inner.load_buffer_u32_word(bvar, addr)
-            })
-        })
+        match buffer {
+            ResourceRef::Binding(binding_index) => {
+                let Some(&bvar) = self.resources.read_buffers.get(&binding_index) else {
+                    return Err(self.err(EmissionErrorKind::InvalidBindingIndex { binding_index }));
+                };
+                self.emit_lane_1(off_val, |this, off| {
+                    this.load_typed_from_u32_fn(off, result_type, |inner, addr| {
+                        inner.load_buffer_u32_word(bvar, addr)
+                    })
+                })
+            }
+            ResourceRef::Heap { index, uniformity } => {
+                self.emit_resource_heap_buffer_load(index, uniformity, off_val, result_type)
+            }
+        }
     }
 
     fn store_ssbo_u32(
@@ -196,14 +203,11 @@ impl Emitter<'_> {
 
     pub fn emit_buffer_store(
         &mut self,
-        binding_index: u32,
+        buffer: ResourceRef,
         byte_offset: ValueId,
         value: ValueId,
         predicate: Option<ValueId>,
     ) -> Result<(), ShaderError> {
-        let Some(&var) = self.resources.write_buffers.get(&binding_index) else {
-            return Err(self.err(EmissionErrorKind::InvalidBindingIndex { binding_index }));
-        };
         let (_, off_v) = self.lookup(byte_offset)?;
         let (val_ty, val_v) = self.lookup(value)?;
         let pred_v = match predicate {
@@ -211,26 +215,38 @@ impl Emitter<'_> {
             None => None,
         };
         let pred_v = self.mask_opt_pred_with_padded_active(pred_v)?;
-        let dual = off_v.is_dual() || val_v.is_dual() || pred_v.is_some_and(EmittedValue::is_dual);
-        self.emit_predicated(pred_v.map(EmittedValue::lo), |this| {
-            this.store_typed_to_u32_fn(
-                off_v.lo(),
-                val_ty,
-                val_v.lo(),
-                |inner, addr| inner.load_buffer_u32_word(BufferVar::StorageBuffer(var), addr),
-                |inner, addr, raw| inner.store_ssbo_u32(var, addr, raw),
-            )
-        })?;
-        if dual {
-            self.emit_predicated(pred_v.map(EmittedValue::hi), |this| {
-                this.store_typed_to_u32_fn(
-                    off_v.hi(),
-                    val_ty,
-                    val_v.hi(),
-                    |inner, addr| inner.load_buffer_u32_word(BufferVar::StorageBuffer(var), addr),
-                    |inner, addr, raw| inner.store_ssbo_u32(var, addr, raw),
-                )
-            })?;
+        match buffer {
+            ResourceRef::Binding(binding_index) => {
+                let Some(&var) = self.resources.write_buffers.get(&binding_index) else {
+                    return Err(self.err(EmissionErrorKind::InvalidBindingIndex { binding_index }));
+                };
+                let dual =
+                    off_v.is_dual() || val_v.is_dual() || pred_v.is_some_and(EmittedValue::is_dual);
+                let write_lane = |this: &mut Self,
+                                  off: Word,
+                                  val: Word,
+                                  pred: Option<Word>|
+                 -> Result<(), ShaderError> {
+                    this.emit_predicated(pred, |inner| {
+                        inner.store_typed_to_u32_fn(
+                            off,
+                            val_ty,
+                            val,
+                            |s, addr| s.load_buffer_u32_word(BufferVar::StorageBuffer(var), addr),
+                            |s, addr, raw| s.store_ssbo_u32(var, addr, raw),
+                        )
+                    })
+                };
+                write_lane(self, off_v.lo(), val_v.lo(), pred_v.map(EmittedValue::lo))?;
+                if dual {
+                    write_lane(self, off_v.hi(), val_v.hi(), pred_v.map(EmittedValue::hi))?;
+                }
+            }
+            ResourceRef::Heap { index, uniformity } => {
+                self.emit_resource_heap_buffer_store(
+                    index, uniformity, off_v, val_ty, val_v, pred_v,
+                )?;
+            }
         }
         Ok(())
     }
@@ -406,24 +422,24 @@ impl Emitter<'_> {
     pub fn emit_side_effect_op(&mut self, op: &IrOp) -> Result<bool, ShaderError> {
         match op {
             IrOp::BufferStore {
-                binding_index,
+                buffer,
                 byte_offset,
                 value,
                 predicate,
-            } => self.emit_buffer_store(*binding_index, *byte_offset, *value, *predicate)?,
+            } => self.emit_buffer_store(*buffer, *byte_offset, *value, *predicate)?,
             IrOp::GlobalStore {
                 addr,
                 value,
                 predicate,
             } => self.emit_global_store(*addr, *value, *predicate)?,
             IrOp::ImageStore {
-                texture_binding,
+                texture,
+                dim,
                 coords,
                 sample,
                 value,
                 predicate,
-                ..
-            } => self.emit_image_store(*texture_binding, *coords, *sample, *value, *predicate)?,
+            } => self.emit_image_store(*texture, *dim, *coords, *sample, *value, *predicate)?,
             IrOp::SharedStore {
                 byte_offset,
                 value,

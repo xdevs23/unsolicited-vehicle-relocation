@@ -2,7 +2,9 @@
 
 use std::collections::BTreeMap;
 
-use uvr_gfx_core::{ContentDigest, DrawVariantKey, InlineSamplerBinding, PipelineHandle};
+use uvr_gfx_core::{
+    ContentDigest, DrawVariantKey, InlineSamplerBinding, PipelineHandle, PipelineResolver,
+};
 
 use crate::state::ObjectTables;
 
@@ -78,6 +80,39 @@ impl PendingAsyncPipelines {
     }
 }
 
+#[derive(Clone, Copy, Default)]
+pub(crate) struct ResolvedPipelineUsage(u8);
+
+impl ResolvedPipelineUsage {
+    const SAMPLER_HEAP: u8 = 1 << 0;
+    const RESOURCE_HEAP: u8 = 1 << 1;
+    const GLOBAL_VA_TABLE: u8 = 1 << 2;
+    const BUFFER_STRIDE_TABLE: u8 = 1 << 3;
+
+    #[must_use]
+    pub(crate) fn from_resolver(resolver: &dyn PipelineResolver, handle: PipelineHandle) -> Self {
+        let mut bits = 0u8;
+        if resolver.pipeline_uses_sampler_heap(handle) {
+            bits |= Self::SAMPLER_HEAP;
+        }
+        if resolver.pipeline_uses_resource_heap(handle) {
+            bits |= Self::RESOURCE_HEAP;
+        }
+        if resolver.pipeline_uses_global_va_table(handle) {
+            bits |= Self::GLOBAL_VA_TABLE;
+        }
+        if resolver.pipeline_uses_buffer_stride_table(handle) {
+            bits |= Self::BUFFER_STRIDE_TABLE;
+        }
+        Self(bits)
+    }
+
+    #[must_use]
+    const fn has(self, bit: u8) -> bool {
+        (self.0 & bit) != 0
+    }
+}
+
 pub(crate) struct ResolvedPipelineEntry {
     pub(crate) key: (ContentDigest, DrawVariantKey),
     pub(crate) handle: PipelineHandle,
@@ -86,9 +121,7 @@ pub(crate) struct ResolvedPipelineEntry {
     pub(crate) table_slot_limits: Option<Vec<(u32, u32)>>,
     pub(crate) sampler_table_slot_limits: Option<Vec<(u32, u32)>>,
     pub(crate) inline_samplers: Option<Vec<InlineSamplerBinding>>,
-    pub(crate) uses_sampler_heap: bool,
-    pub(crate) uses_global_va_table: bool,
-    pub(crate) uses_buffer_stride_table: bool,
+    pub(crate) usage: ResolvedPipelineUsage,
     pub(crate) workgroup_size: Option<[u32; 3]>,
 }
 
@@ -101,7 +134,19 @@ pub(crate) fn apply_resolved_pipelines_on_tables(
         return;
     };
     for entry in entries {
-        dev.resolved_pipelines.extend([(entry.key, entry.handle)]);
+        let uses_resource_heap = entry.usage.has(ResolvedPipelineUsage::RESOURCE_HEAP);
+        let (digest, variant) = entry.key;
+        if uses_resource_heap {
+            let variants = dev.resource_heap_variants.entry(digest).or_default();
+            if !variants.iter().any(|existing| existing == &variant) {
+                variants.push(variant.clone());
+            }
+        } else if let Some(variants) = dev.resource_heap_variants.get_mut(&digest) {
+            variants.retain(|existing| existing != &variant);
+            if variants.is_empty() && dev.resource_heap_variants.remove(&digest).is_some() {}
+        }
+        dev.resolved_pipelines
+            .extend([((digest, variant), entry.handle)]);
         if let Some(descriptor_slots) = entry.descriptor_slots {
             dev.pipeline_descriptor_slots
                 .extend([(entry.handle, descriptor_slots)]);
@@ -124,12 +169,20 @@ pub(crate) fn apply_resolved_pipelines_on_tables(
             dev.pipeline_inline_samplers
                 .extend([(entry.handle, inline_samplers)]);
         }
-        dev.pipeline_uses_sampler_heap
-            .extend([(entry.handle, entry.uses_sampler_heap)]);
-        dev.pipeline_uses_global_va_table
-            .extend([(entry.handle, entry.uses_global_va_table)]);
-        dev.pipeline_uses_buffer_stride_table
-            .extend([(entry.handle, entry.uses_buffer_stride_table)]);
+        dev.pipeline_uses_sampler_heap.extend([(
+            entry.handle,
+            entry.usage.has(ResolvedPipelineUsage::SAMPLER_HEAP),
+        )]);
+        dev.pipeline_uses_resource_heap
+            .extend([(entry.handle, uses_resource_heap)]);
+        dev.pipeline_uses_global_va_table.extend([(
+            entry.handle,
+            entry.usage.has(ResolvedPipelineUsage::GLOBAL_VA_TABLE),
+        )]);
+        dev.pipeline_uses_buffer_stride_table.extend([(
+            entry.handle,
+            entry.usage.has(ResolvedPipelineUsage::BUFFER_STRIDE_TABLE),
+        )]);
         if let Some(local_size) = entry.workgroup_size {
             dev.pipeline_workgroup_sizes
                 .extend([(entry.handle, local_size)]);
