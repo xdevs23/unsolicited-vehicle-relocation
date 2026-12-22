@@ -158,12 +158,10 @@ impl RecordingCarrierHost {
             if count >= min_count {
                 return count;
             }
-            let now = Instant::now();
-            if now >= deadline {
+            if Instant::now() >= deadline {
                 return count;
             }
-            let remaining = deadline.saturating_duration_since(now);
-            if let Err(err) = self.waker.poll_wait(Some(remaining)) {
+            if let Err(err) = self.waker.wait_until(Some(deadline)) {
                 panic!("carrier host wait failed: {err}");
             }
         }

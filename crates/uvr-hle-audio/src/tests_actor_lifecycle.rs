@@ -26,8 +26,9 @@ use crate::tests_wasapi_harness::{
 use crate::tests_xaudio2_submix::{create_master, create_source, new_engine_on, submit_f32};
 use crate::wasapi::WasapiModule;
 use crate::wasapi_abi::{AudioClientShareMode, mix_stereo_48k_f32_extensible_bytes};
-use crate::wasapi_constants::AUDCLNT_STREAMFLAGS_EVENTCALLBACK;
+use crate::wasapi_constants::{AUDCLNT_STREAMFLAGS_EVENTCALLBACK, WASAPI_QUANTUM_DURATION};
 use crate::wasapi_guids::IID_IAUDIOCLIENT;
+use crate::wasapi_pacer::{MAX_CATCHUP_QUANTA, advance_periodic_deadline};
 use crate::xaudio2::XAudio2Module;
 
 #[test]
@@ -36,14 +37,14 @@ fn eventfd_waker_handles_timeout_coalesced_wake_and_cross_thread_signal() {
         Ok(w) => w,
         Err(err) => panic!("eventfd creation failed: {err}"),
     };
-    assert!(matches!(waker.poll_wait(Some(Duration::ZERO)), Ok(false)));
+    assert!(matches!(waker.wait_until(Some(Instant::now())), Ok(false)));
     assert!(waker.signal().is_ok());
     assert!(waker.signal().is_ok());
     assert!(matches!(
-        waker.poll_wait(Some(Duration::from_millis(50))),
+        waker.wait_until(Some(Instant::now() + Duration::from_millis(50))),
         Ok(true)
     ));
-    assert!(matches!(waker.poll_wait(Some(Duration::ZERO)), Ok(false)));
+    assert!(matches!(waker.wait_until(Some(Instant::now())), Ok(false)));
 
     let peer = waker.clone();
     let thread_handle = thread::spawn(move || {
@@ -310,7 +311,8 @@ fn wasapi_pacer_start_runs_outside_actor_turn_and_restarts_cleanly() {
     let start_thread = thread::spawn(move || invoke_start(&wasapi_bg, cl_id, cl_h, 10));
 
     assert!(matches!(
-        host.entered.poll_wait(Some(Duration::from_secs(2))),
+        host.entered
+            .wait_until(Some(Instant::now() + Duration::from_secs(2))),
         Ok(true)
     ));
 
@@ -358,4 +360,24 @@ fn wasapi_pacer_start_runs_outside_actor_turn_and_restarts_cleanly() {
     };
     assert!(host.closed_handles().contains(&dup2));
     assert!(recorder.take_removed_voices().contains(&cl_h));
+}
+
+#[test]
+fn periodic_cadence_preserves_grid_on_jitter_slip_and_clamps_long_stall() {
+    let period = WASAPI_QUANTUM_DURATION;
+    let origin = Instant::now();
+    let target0 = origin + period;
+
+    let slip_fired = target0 + Duration::from_millis(15);
+    let next1 = advance_periodic_deadline(target0, slip_fired, period, MAX_CATCHUP_QUANTA);
+    assert_eq!(next1, origin + period * 2);
+    assert!(slip_fired >= next1);
+
+    let next2 = advance_periodic_deadline(next1, slip_fired, period, MAX_CATCHUP_QUANTA);
+    assert_eq!(next2, origin + period * 3);
+    assert!(next2 > slip_fired);
+
+    let stall_fired = target0 + Duration::from_secs(5);
+    let clamped = advance_periodic_deadline(target0, stall_fired, period, MAX_CATCHUP_QUANTA);
+    assert_eq!(clamped, stall_fired + period);
 }

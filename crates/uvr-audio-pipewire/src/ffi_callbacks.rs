@@ -13,7 +13,7 @@ use crate::ffi_abi::{PipeWireLib, PwBuffer, PwStream};
 use crate::reactor::EventFdWaker;
 use crate::rt_process::{
     DEFAULT_QUANTUM_FRAMES, RtActiveGuard, RtProcessState, STEREO_CHANNELS,
-    STEREO_F32_STRIDE_BYTES, maybe_wake_reactor, write_rt_buffer,
+    STEREO_F32_STRIDE_BYTES, maybe_wake_reactor, refill_target_frames, write_rt_buffer,
 };
 use crate::spa::StreamState;
 
@@ -27,6 +27,7 @@ pub(crate) struct SharedStreamState {
     pub(crate) rt_active: AtomicBool,
     pub(crate) flush_epoch: Arc<AtomicU64>,
     pub(crate) requested_quantum_frames: Arc<AtomicUsize>,
+    pub(crate) adaptive_target_frames: Arc<AtomicUsize>,
     pub(crate) wake_armed: Arc<AtomicBool>,
     pub(crate) wake: EventFdWaker,
     pub(crate) queue_errors: AtomicU64,
@@ -160,7 +161,16 @@ fn write_rt_audio_output(
     shared
         .requested_quantum_frames
         .store(frames, Ordering::Release);
-    maybe_wake_reactor(&shared.wake_armed, remaining_frames, frames, &shared.wake);
+    let target_frames = shared
+        .adaptive_target_frames
+        .load(Ordering::Acquire)
+        .max(refill_target_frames(frames));
+    maybe_wake_reactor(
+        &shared.wake_armed,
+        remaining_frames,
+        target_frames,
+        &shared.wake,
+    );
 }
 
 /// # Safety

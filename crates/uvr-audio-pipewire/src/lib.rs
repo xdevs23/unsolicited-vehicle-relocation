@@ -17,6 +17,9 @@ mod spa;
 #[cfg(test)]
 #[forbid(unsafe_code)]
 mod tests;
+#[cfg(test)]
+#[forbid(unsafe_code)]
+mod tests_rt;
 
 use std::sync::Arc;
 

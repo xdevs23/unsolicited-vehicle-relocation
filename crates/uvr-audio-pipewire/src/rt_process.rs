@@ -5,7 +5,8 @@ use std::mem::{align_of, size_of};
 use std::num::NonZeroUsize;
 use std::ptr;
 use std::slice;
-use std::sync::atomic::{AtomicBool, Ordering, fence};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering, fence};
 
 use uvr_actor::{ReactorWaker, SpscConsumer};
 use uvr_runtime_core::OUTPUT_CHANNELS;
@@ -13,14 +14,19 @@ use uvr_runtime_core::OUTPUT_CHANNELS;
 pub(crate) const STEREO_CHANNELS: usize = OUTPUT_CHANNELS as usize;
 pub(crate) const STEREO_F32_STRIDE_BYTES: usize = STEREO_CHANNELS * size_of::<f32>();
 pub(crate) const DEFAULT_QUANTUM_FRAMES: usize = 1024;
-pub(crate) const RT_RING_CAPACITY_FRAMES: usize = 8192;
+pub(crate) const RT_RING_CAPACITY_FRAMES: usize = 32_768;
+pub(crate) const MAX_REFILL_TARGET_FRAMES: usize = RT_RING_CAPACITY_FRAMES / 2;
 pub(crate) const RT_RING_CAPACITY: NonZeroUsize = match NonZeroUsize::new(RT_RING_CAPACITY_FRAMES) {
     Some(cap) => cap,
     None => panic!("RT_RING_CAPACITY_FRAMES must be non-zero"),
 };
-const MIN_TARGET_FRAMES: usize = 512;
+pub(crate) const DECLICK_FADE_OUT_FRAMES: usize = 128;
+pub(crate) const DECLICK_FADE_IN_FRAMES: usize = 64;
+const MIN_TARGET_FRAMES: usize = 2048;
 const RT_SCRATCH_FRAMES: usize = 2048;
 const RT_SCRATCH_SAMPLES: usize = RT_SCRATCH_FRAMES * STEREO_CHANNELS;
+const CLEAN_PUMPS_BEFORE_DECAY: u32 = 256;
+const MAX_UNDERRUN_STEPS_PER_UPDATE: u64 = 16;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct TaggedFrame {
@@ -30,24 +36,73 @@ pub(crate) struct TaggedFrame {
 
 #[must_use]
 pub(crate) const fn refill_target_frames(quantum_frames: usize) -> usize {
-    let desired = quantum_frames.saturating_mul(2);
+    let desired = quantum_frames.saturating_mul(4);
     if desired < MIN_TARGET_FRAMES {
         MIN_TARGET_FRAMES
-    } else if desired > RT_RING_CAPACITY_FRAMES {
-        RT_RING_CAPACITY_FRAMES
+    } else if desired > MAX_REFILL_TARGET_FRAMES {
+        MAX_REFILL_TARGET_FRAMES
     } else {
         desired
+    }
+}
+
+pub(crate) struct AdaptiveJitterCushion {
+    observed_underruns: u64,
+    extra_frames: usize,
+    clean_pumps: u32,
+}
+
+impl AdaptiveJitterCushion {
+    #[must_use]
+    pub(crate) const fn new() -> Self {
+        Self {
+            observed_underruns: 0,
+            extra_frames: 0,
+            clean_pumps: 0,
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn update(
+        &mut self,
+        quantum_frames: usize,
+        underrun_events: u64,
+        pushed_frames: usize,
+    ) -> usize {
+        let baseline = refill_target_frames(quantum_frames);
+        let max_extra = MAX_REFILL_TARGET_FRAMES.saturating_sub(baseline);
+        if underrun_events > self.observed_underruns {
+            let steps =
+                (underrun_events - self.observed_underruns).min(MAX_UNDERRUN_STEPS_PER_UPDATE);
+            self.observed_underruns = underrun_events;
+            self.clean_pumps = 0;
+            let mut target = baseline
+                .saturating_add(self.extra_frames)
+                .min(MAX_REFILL_TARGET_FRAMES);
+            for _ in 0..steps {
+                target = target.saturating_mul(2).min(MAX_REFILL_TARGET_FRAMES);
+            }
+            self.extra_frames = target.saturating_sub(baseline);
+        } else if pushed_frames > 0 && self.extra_frames > 0 {
+            self.clean_pumps = self.clean_pumps.saturating_add(1);
+            if self.clean_pumps >= CLEAN_PUMPS_BEFORE_DECAY {
+                self.clean_pumps = 0;
+                let step = quantum_frames.max(512);
+                self.extra_frames = self.extra_frames.saturating_sub(step);
+            }
+        }
+        self.extra_frames = self.extra_frames.min(max_extra);
+        baseline.saturating_add(self.extra_frames)
     }
 }
 
 pub(crate) fn maybe_wake_reactor(
     wake_armed: &AtomicBool,
     remaining_frames: usize,
-    quantum_frames: usize,
+    target_frames: usize,
     wake: &impl ReactorWaker,
 ) {
-    let target = refill_target_frames(quantum_frames);
-    if remaining_frames >= target {
+    if remaining_frames >= target_frames {
         return;
     }
     fence(Ordering::SeqCst);
@@ -56,22 +111,145 @@ pub(crate) fn maybe_wake_reactor(
     }
 }
 
-pub(crate) struct RtProcessState {
+pub(crate) fn increment_atomic_u64(counter: &AtomicU64) {
+    let prev = counter.fetch_add(1, Ordering::Relaxed);
+    if prev == u64::MAX {
+        counter.store(u64::MAX, Ordering::Relaxed);
+    }
+}
+
+fn fade_ratio(step: usize, total: usize) -> f32 {
+    let step_u16 = u16::try_from(step).unwrap_or(u16::MAX);
+    let total_u16 = u16::try_from(total).unwrap_or(u16::MAX).max(1);
+    f32::from(step_u16) / f32::from(total_u16)
+}
+
+pub(crate) struct RtDrainState {
     consumer: SpscConsumer<TaggedFrame>,
+    underrun_events: Arc<AtomicU64>,
+    last_flush_epoch: u64,
+    has_audio_since_reset: bool,
+    in_underrun: bool,
+    last_output: [f32; 2],
+    fade_out_start: [f32; 2],
+    fade_out_pos: usize,
+    fade_in_start: [f32; 2],
+    fade_in_pos: usize,
+}
+
+impl RtDrainState {
+    pub(crate) fn new(
+        consumer: SpscConsumer<TaggedFrame>,
+        underrun_events: Arc<AtomicU64>,
+    ) -> Self {
+        Self {
+            consumer,
+            underrun_events,
+            last_flush_epoch: 0,
+            has_audio_since_reset: false,
+            in_underrun: false,
+            last_output: [0.0, 0.0],
+            fade_out_start: [0.0, 0.0],
+            fade_out_pos: DECLICK_FADE_OUT_FRAMES,
+            fade_in_start: [0.0, 0.0],
+            fade_in_pos: DECLICK_FADE_IN_FRAMES,
+        }
+    }
+
+    pub(crate) fn drain_frames(&mut self, flush_epoch: u64, out_stereo_f32: &mut [f32]) -> usize {
+        if flush_epoch != self.last_flush_epoch {
+            self.last_flush_epoch = flush_epoch;
+            self.in_underrun = false;
+            self.has_audio_since_reset = false;
+            self.fade_in_start = self.last_output;
+            self.fade_in_pos = 0;
+            if self.last_output == [0.0, 0.0] {
+                self.fade_out_pos = DECLICK_FADE_OUT_FRAMES;
+            } else {
+                self.fade_out_start = self.last_output;
+                self.fade_out_pos = 0;
+            }
+        }
+        let frames = out_stereo_f32.len() / STEREO_CHANNELS;
+        for frame_idx in 0..frames {
+            let popped = loop {
+                match self.consumer.pop() {
+                    Some(frame) if frame.epoch < flush_epoch => {}
+                    other => break other,
+                }
+            };
+            let sample = if let Some(frame) = popped {
+                self.has_audio_since_reset = true;
+                if self.in_underrun || self.fade_out_pos < DECLICK_FADE_OUT_FRAMES {
+                    self.in_underrun = false;
+                    self.fade_out_pos = DECLICK_FADE_OUT_FRAMES;
+                    self.fade_in_start = self.last_output;
+                    self.fade_in_pos = 0;
+                }
+                if self.fade_in_pos < DECLICK_FADE_IN_FRAMES {
+                    self.fade_in_pos += 1;
+                    let gain = fade_ratio(self.fade_in_pos, DECLICK_FADE_IN_FRAMES);
+                    let inv = 1.0 - gain;
+                    [
+                        self.fade_in_start[0] * inv + frame.samples[0] * gain,
+                        self.fade_in_start[1] * inv + frame.samples[1] * gain,
+                    ]
+                } else {
+                    frame.samples
+                }
+            } else {
+                if !self.in_underrun && self.has_audio_since_reset {
+                    self.in_underrun = true;
+                    increment_atomic_u64(&self.underrun_events);
+                    self.fade_out_start = self.last_output;
+                    self.fade_out_pos = if self.last_output == [0.0, 0.0] {
+                        DECLICK_FADE_OUT_FRAMES
+                    } else {
+                        0
+                    };
+                }
+                if self.fade_out_pos < DECLICK_FADE_OUT_FRAMES {
+                    self.fade_out_pos += 1;
+                    let remaining = fade_ratio(
+                        DECLICK_FADE_OUT_FRAMES - self.fade_out_pos,
+                        DECLICK_FADE_OUT_FRAMES,
+                    );
+                    [
+                        self.fade_out_start[0] * remaining,
+                        self.fade_out_start[1] * remaining,
+                    ]
+                } else {
+                    [0.0, 0.0]
+                }
+            };
+            self.last_output = sample;
+            let base = frame_idx * STEREO_CHANNELS;
+            out_stereo_f32[base] = sample[0];
+            out_stereo_f32[base + 1] = sample[1];
+        }
+        frames
+    }
+}
+
+pub(crate) struct RtProcessState {
+    drain: RtDrainState,
     scratch: Box<[f32]>,
 }
 
 impl RtProcessState {
-    pub(crate) fn new(consumer: SpscConsumer<TaggedFrame>) -> Self {
+    pub(crate) fn new(
+        consumer: SpscConsumer<TaggedFrame>,
+        underrun_events: Arc<AtomicU64>,
+    ) -> Self {
         Self {
-            consumer,
+            drain: RtDrainState::new(consumer, underrun_events),
             scratch: vec![0.0f32; RT_SCRATCH_SAMPLES].into_boxed_slice(),
         }
     }
 
     #[must_use]
     pub(crate) fn remaining_frames(&self) -> usize {
-        self.consumer.len()
+        self.drain.consumer.len()
     }
 }
 
@@ -89,27 +267,6 @@ impl Drop for RtActiveGuard<'_> {
     fn drop(&mut self) {
         self.flag.store(false, Ordering::Release);
     }
-}
-
-pub(crate) fn drain_spsc_frames(
-    consumer: &mut SpscConsumer<TaggedFrame>,
-    flush_epoch: u64,
-    out_stereo_f32: &mut [f32],
-) -> usize {
-    let frames = out_stereo_f32.len() / STEREO_CHANNELS;
-    for frame_idx in 0..frames {
-        let [left, right] = loop {
-            match consumer.pop() {
-                Some(frame) if frame.epoch < flush_epoch => {}
-                Some(frame) => break frame.samples,
-                None => break [0.0, 0.0],
-            }
-        };
-        let base = frame_idx * STEREO_CHANNELS;
-        out_stereo_f32[base] = left;
-        out_stereo_f32[base + 1] = right;
-    }
-    frames
 }
 
 fn fill_unaligned_output(
@@ -133,7 +290,7 @@ fn fill_unaligned_output(
         let chunk_samples = chunk_frames * STEREO_CHANNELS;
         let chunk_bytes = chunk_frames * STEREO_F32_STRIDE_BYTES;
         let dst_slice = &mut rt.scratch[..chunk_samples];
-        let written = drain_spsc_frames(&mut rt.consumer, flush_epoch, dst_slice);
+        let written = rt.drain.drain_frames(flush_epoch, dst_slice);
         debug_assert_eq!(written, chunk_frames);
         // SAFETY: `data_ptr` spans `frames * STEREO_F32_STRIDE_BYTES` writable bytes owned
         // exclusively during this dequeue/queue cycle and does not overlap `rt.scratch`.
@@ -160,7 +317,7 @@ pub(crate) fn write_rt_buffer(
         // SAFETY: `data_ptr` is non-null, `f32`-aligned, and spans `sample_count * 4` writable
         // bytes owned exclusively during this dequeue/queue cycle.
         let out_slice = unsafe { slice::from_raw_parts_mut(data_ptr.cast::<f32>(), sample_count) };
-        let written = drain_spsc_frames(&mut rt.consumer, flush_epoch, out_slice);
+        let written = rt.drain.drain_frames(flush_epoch, out_slice);
         debug_assert_eq!(written, frames);
     } else {
         fill_unaligned_output(rt, flush_epoch, data_ptr, frames);

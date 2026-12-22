@@ -3,7 +3,7 @@
 use std::io;
 use std::os::fd::OwnedFd;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use rustix::event::{EventfdFlags, PollFd, PollFlags, Timespec, eventfd, poll};
 use rustix::io::{Errno, read, write};
@@ -101,11 +101,6 @@ impl EventFdWaker {
             },
             || self.drain(),
         )
-    }
-
-    pub(crate) fn poll_wait(&self, timeout: Option<Duration>) -> Result<bool, io::Error> {
-        let deadline = timeout.and_then(|dur| Instant::now().checked_add(dur));
-        self.wait_until(deadline)
     }
 }
 

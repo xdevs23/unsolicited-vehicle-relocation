@@ -1,12 +1,9 @@
 // SPDX-License-Identifier: MIT
 
 use std::ffi::OsStr;
-use std::num::NonZeroUsize;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use uvr_actor::{ReactorWaker, SpscRing};
 use uvr_audio_codec::AudioCodecError;
 use uvr_registry_core::LayerStore;
 use uvr_runtime_core::{
@@ -15,39 +12,9 @@ use uvr_runtime_core::{
 };
 
 use crate::backend::pipewire_socket_candidates;
-use crate::reactor::pump_ring_into_spsc;
 use crate::ring::AudioMixRing;
-use crate::rt_process::{TaggedFrame, drain_spsc_frames, maybe_wake_reactor, refill_target_frames};
 use crate::spa::{AudioFormatPod, StreamState};
 use crate::{PipeWireAudioSink, PipeWireError, register};
-
-const TEST_RING_CAP: NonZeroUsize = match NonZeroUsize::new(16) {
-    Some(cap) => cap,
-    None => panic!("TEST_RING_CAP must be non-zero"),
-};
-
-struct CountingWaker {
-    wakes: AtomicUsize,
-}
-
-impl CountingWaker {
-    fn new() -> Self {
-        Self {
-            wakes: AtomicUsize::new(0),
-        }
-    }
-
-    fn count(&self) -> usize {
-        self.wakes.load(Ordering::Acquire)
-    }
-}
-
-impl ReactorWaker for CountingWaker {
-    fn wake(&self) {
-        let prev = self.wakes.fetch_add(1, Ordering::AcqRel);
-        assert!(prev < usize::MAX);
-    }
-}
 
 #[test]
 fn spa_audio_format_pod_matches_pipewire_wire_layout() {
@@ -373,101 +340,4 @@ fn stream_state_classifies_all_pipewire_states() {
         assert_eq!(state.is_streaming(), expected_streaming);
         assert_eq!(state.is_failed(), expected_failed);
     }
-}
-
-#[test]
-fn rt_spsc_drain_discards_only_pre_flush_and_preserves_post_flush_frames() {
-    let (mut producer, mut consumer) = SpscRing::<TaggedFrame>::channel(TEST_RING_CAP);
-    assert!(
-        producer
-            .push(TaggedFrame {
-                epoch: 0,
-                samples: [0.1, -0.1],
-            })
-            .is_ok()
-    );
-    assert!(
-        producer
-            .push(TaggedFrame {
-                epoch: 0,
-                samples: [0.2, -0.2],
-            })
-            .is_ok()
-    );
-    assert!(
-        producer
-            .push(TaggedFrame {
-                epoch: 1,
-                samples: [0.5, -0.5],
-            })
-            .is_ok()
-    );
-    assert!(
-        producer
-            .push(TaggedFrame {
-                epoch: 2,
-                samples: [0.75, -0.75],
-            })
-            .is_ok()
-    );
-
-    let mut out = [9.0f32; 6];
-    assert_eq!(drain_spsc_frames(&mut consumer, 1, &mut out), 3);
-    assert_eq!(out, [0.5, -0.5, 0.75, -0.75, 0.0, 0.0]);
-}
-
-#[test]
-fn reactor_pump_omits_trailing_silence_padding_from_spsc_ring() {
-    let (mut producer, mut consumer) = SpscRing::<TaggedFrame>::channel(TEST_RING_CAP);
-    let mut ring = AudioMixRing::new();
-    let mut mix_buf = Vec::new();
-
-    assert_eq!(
-        pump_ring_into_spsc(&mut ring, &mut mix_buf, &mut producer, 16, 0),
-        0
-    );
-    assert_eq!(producer.len(), 0);
-
-    ring.push_sanitized_voice_stereo_f32(1, &[0.25, -0.25, 0.5, -0.5]);
-    assert_eq!(
-        pump_ring_into_spsc(&mut ring, &mut mix_buf, &mut producer, 16, 0),
-        2
-    );
-    assert_eq!(producer.len(), 2);
-
-    ring.push_sanitized_voice_stereo_f32(1, &[0.75, -0.75]);
-    assert_eq!(
-        pump_ring_into_spsc(&mut ring, &mut mix_buf, &mut producer, 16, 0),
-        1
-    );
-    assert_eq!(producer.len(), 3);
-
-    let mut out = [1.0f32; 8];
-    assert_eq!(drain_spsc_frames(&mut consumer, 0, &mut out), 4);
-    assert_eq!(out, [0.25, -0.25, 0.5, -0.5, 0.75, -0.75, 0.0, 0.0]);
-}
-
-#[test]
-fn rt_wake_is_suppressed_when_unarmed_or_ring_above_refill_target() {
-    let quantum = 1024usize;
-    let target = refill_target_frames(quantum);
-    assert_eq!(target, 2048);
-
-    let wake_armed = AtomicBool::new(false);
-    let waker = CountingWaker::new();
-
-    maybe_wake_reactor(&wake_armed, 0, quantum, &waker);
-    assert_eq!(waker.count(), 0);
-
-    wake_armed.store(true, Ordering::Release);
-    maybe_wake_reactor(&wake_armed, target, quantum, &waker);
-    assert_eq!(waker.count(), 0);
-    assert!(wake_armed.load(Ordering::Acquire));
-
-    maybe_wake_reactor(&wake_armed, target - 1, quantum, &waker);
-    assert_eq!(waker.count(), 1);
-    assert!(!wake_armed.load(Ordering::Acquire));
-
-    maybe_wake_reactor(&wake_armed, 0, quantum, &waker);
-    assert_eq!(waker.count(), 1);
 }

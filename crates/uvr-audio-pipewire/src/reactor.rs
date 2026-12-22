@@ -9,6 +9,8 @@ use std::time::{Duration, Instant};
 
 use rustix::event::{PollFd, PollFlags, poll};
 use rustix::io::{Errno, read, write};
+use rustix::process::setpriority_process;
+use rustix::thread::gettid;
 use uvr_actor::{Flow, ReactorBackend, ReactorWaker, ReplySender, SpscProducer, SpscRing};
 use uvr_runtime_core::{OUTPUT_CHANNELS, OUTPUT_SAMPLE_RATE_HZ, RuntimeError};
 
@@ -18,15 +20,19 @@ use crate::ffi_abi::{LibraryLoadError, PipeWireLib};
 use crate::ffi_stream::{PipeWireStreamHandle, StreamConnectConfig};
 use crate::ring::AudioMixRing;
 use crate::rt_process::{
-    DEFAULT_QUANTUM_FRAMES, RT_RING_CAPACITY, STEREO_CHANNELS, TaggedFrame, refill_target_frames,
+    AdaptiveJitterCushion, DEFAULT_QUANTUM_FRAMES, RT_RING_CAPACITY, STEREO_CHANNELS, TaggedFrame,
+    increment_atomic_u64, refill_target_frames,
 };
 
 const RETRY_INTERVAL: Duration = Duration::from_secs(1);
+const AUDIO_THREAD_NICE: i32 = -5;
 
-fn increment_atomic_counter(counter: &AtomicU64) {
-    let prev = counter.fetch_add(1, Ordering::Relaxed);
-    if prev == u64::MAX {
-        counter.store(u64::MAX, Ordering::Relaxed);
+fn try_boost_audio_thread_priority() {
+    if let Err(err) = setpriority_process(Some(gettid()), AUDIO_THREAD_NICE)
+        && err != Errno::PERM
+        && err != Errno::ACCESS
+    {
+        eprintln!("uvr-audio-pipewire: failed setting audio reactor priority: {err}");
     }
 }
 
@@ -48,12 +54,12 @@ impl ReactorWaker for EventFdWaker {
         match write(&self.fd, &one) {
             Ok(written) => {
                 if written != one.len() {
-                    increment_atomic_counter(&self.wake_errors);
+                    increment_atomic_u64(&self.wake_errors);
                 }
             }
             Err(Errno::AGAIN) => {}
             Err(_) => {
-                increment_atomic_counter(&self.wake_errors);
+                increment_atomic_u64(&self.wake_errors);
             }
         }
     }
@@ -108,17 +114,38 @@ struct ActiveStream {
     pcm_tx: SpscProducer<TaggedFrame>,
     flush_epoch: Arc<AtomicU64>,
     requested_quantum_frames: Arc<AtomicUsize>,
+    adaptive_target_frames: Arc<AtomicUsize>,
+    underrun_events: Arc<AtomicU64>,
+    jitter_cushion: AdaptiveJitterCushion,
 }
 
 impl ActiveStream {
     fn target_frames(&self) -> usize {
-        refill_target_frames(self.requested_quantum_frames.load(Ordering::Acquire))
+        self.adaptive_target_frames
+            .load(Ordering::Acquire)
+            .max(refill_target_frames(
+                self.requested_quantum_frames.load(Ordering::Acquire),
+            ))
+    }
+
+    fn record_pump(&mut self, pushed_frames: usize) {
+        let quantum = self.requested_quantum_frames.load(Ordering::Acquire);
+        let underruns = self.underrun_events.load(Ordering::Acquire);
+        let target = self
+            .jitter_cushion
+            .update(quantum, underruns, pushed_frames);
+        self.adaptive_target_frames.store(target, Ordering::Release);
+    }
+
+    fn refresh_target(&mut self) -> usize {
+        self.record_pump(0);
+        self.adaptive_target_frames.load(Ordering::Acquire)
     }
 }
 
 enum TransportState {
     Uninitialized,
-    Active(ActiveStream),
+    Active(Box<ActiveStream>),
     RetryLater {
         next_retry: Instant,
         reason: RetryReason,
@@ -155,6 +182,7 @@ pub(crate) struct PipeWireReactor {
     ring: AudioMixRing,
     transport: TransportState,
     mix_buf: Vec<f32>,
+    priority_applied: bool,
 }
 
 impl PipeWireReactor {
@@ -166,6 +194,14 @@ impl PipeWireReactor {
             ring: AudioMixRing::new(),
             transport: TransportState::Uninitialized,
             mix_buf: Vec::new(),
+            priority_applied: false,
+        }
+    }
+
+    fn ensure_thread_priority(&mut self) {
+        if !self.priority_applied {
+            self.priority_applied = true;
+            try_boost_audio_thread_priority();
         }
     }
 
@@ -229,11 +265,17 @@ impl PipeWireReactor {
                 let (pcm_tx, consumer) = SpscRing::<TaggedFrame>::channel(RT_RING_CAPACITY);
                 let flush_epoch = Arc::new(AtomicU64::new(0));
                 let requested_quantum_frames = Arc::new(AtomicUsize::new(DEFAULT_QUANTUM_FRAMES));
+                let adaptive_target_frames = Arc::new(AtomicUsize::new(refill_target_frames(
+                    DEFAULT_QUANTUM_FRAMES,
+                )));
+                let underrun_events = Arc::new(AtomicU64::new(0));
                 let handle = PipeWireStreamHandle::connect(StreamConnectConfig {
                     lib,
                     consumer,
                     flush_epoch: Arc::clone(&flush_epoch),
                     requested_quantum_frames: Arc::clone(&requested_quantum_frames),
+                    adaptive_target_frames: Arc::clone(&adaptive_target_frames),
+                    underrun_events: Arc::clone(&underrun_events),
                     wake_armed: Arc::clone(&self.wake_armed),
                     wake: EventFdWaker::new(
                         Arc::clone(&self.wake_fd),
@@ -246,6 +288,9 @@ impl PipeWireReactor {
                     pcm_tx,
                     flush_epoch,
                     requested_quantum_frames,
+                    adaptive_target_frames,
+                    underrun_events,
+                    jitter_cushion: AdaptiveJitterCushion::new(),
                 })
             });
 
@@ -257,7 +302,7 @@ impl PipeWireReactor {
                         "uvr-audio-pipewire: initiated PipeWire playback stream connection ({OUTPUT_SAMPLE_RATE_HZ} Hz {OUTPUT_CHANNELS}ch f32)"
                     );
                 }
-                self.transport = TransportState::Active(active);
+                self.transport = TransportState::Active(Box::new(active));
                 streaming
             }
             Err(err) if err.is_permanent_library_error() => {
@@ -320,7 +365,7 @@ impl PipeWireReactor {
         if !active.handle.is_streaming() {
             return;
         }
-        let target = active.target_frames();
+        let target = active.refresh_target();
         let epoch = active.flush_epoch.load(Ordering::Relaxed);
         let pushed = pump_ring_into_spsc(
             &mut self.ring,
@@ -330,6 +375,7 @@ impl PipeWireReactor {
             epoch,
         );
         if pushed > 0 {
+            active.record_pump(pushed);
             self.ring.reset_silent_clock(Instant::now());
         }
     }
@@ -346,6 +392,7 @@ impl ReactorBackend for PipeWireReactor {
     }
 
     fn handle_command(&mut self, command: Self::Command) -> Flow {
+        self.ensure_thread_priority();
         match command {
             PipeWireCommand::TryConnect { reply } => {
                 let streaming = self.try_connect();
@@ -383,6 +430,7 @@ impl ReactorBackend for PipeWireReactor {
     }
 
     fn wait_events(&mut self, events: &mut Vec<Self::Event>) -> Result<(), Self::Error> {
+        self.ensure_thread_priority();
         let now = Instant::now();
         if self.ring.has_audio() && self.should_attempt_connect(now) {
             let connected = self.try_connect();

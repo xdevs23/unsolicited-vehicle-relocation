@@ -58,6 +58,8 @@ pub(crate) struct StreamConnectConfig {
     pub(crate) consumer: SpscConsumer<TaggedFrame>,
     pub(crate) flush_epoch: Arc<AtomicU64>,
     pub(crate) requested_quantum_frames: Arc<AtomicUsize>,
+    pub(crate) adaptive_target_frames: Arc<AtomicUsize>,
+    pub(crate) underrun_events: Arc<AtomicU64>,
     pub(crate) wake_armed: Arc<AtomicBool>,
     pub(crate) wake: EventFdWaker,
     pub(crate) suppress_error_log: bool,
@@ -98,7 +100,10 @@ fn build_stream_callback_parts(
         command: None,
         trigger_done: None,
     });
-    let rt_state = Box::into_raw(Box::new(RtProcessState::new(config.consumer)));
+    let rt_state = Box::into_raw(Box::new(RtProcessState::new(
+        config.consumer,
+        config.underrun_events,
+    )));
     let callback_state = Box::new(ProcessCallbackState {
         shared: SharedStreamState {
             lib: config.lib,
@@ -110,6 +115,7 @@ fn build_stream_callback_parts(
             rt_active: AtomicBool::new(false),
             flush_epoch: config.flush_epoch,
             requested_quantum_frames: config.requested_quantum_frames,
+            adaptive_target_frames: config.adaptive_target_frames,
             wake_armed: config.wake_armed,
             wake: config.wake,
             queue_errors: AtomicU64::new(0),
