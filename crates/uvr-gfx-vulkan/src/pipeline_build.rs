@@ -23,7 +23,6 @@ use crate::probe_queries::FormatSupport;
 
 pub struct PipelineBuildContext<'a> {
     pub device: &'a ash::Device,
-    pub cache: vk::PipelineCache,
     pub caps: &'a GpuCapabilities,
     pub format_support: FormatSupport,
     pub creation_feedback: bool,
@@ -33,6 +32,15 @@ pub struct PipelineBuildContext<'a> {
 pub struct RawCreatedPipeline {
     pub pipeline: vk::Pipeline,
     pub driver_cache_hit: bool,
+}
+
+pub trait PipelineCacheRunner {
+    fn run<F>(&mut self, build: F) -> Result<RawCreatedPipeline, VulkanError>
+    where
+        F: FnMut(
+            vk::PipelineCache,
+            vk::PipelineCreateFlags,
+        ) -> Result<RawCreatedPipeline, VulkanError>;
 }
 
 #[derive(Default)]
@@ -164,6 +172,7 @@ pub fn create_raw_monolithic_graphics_pipeline(
     variant: &DrawVariantKey,
     stages: &[CompiledShaderStage],
     vk_layout: vk::PipelineLayout,
+    runner: &mut impl PipelineCacheRunner,
 ) -> Result<RawCreatedPipeline, VulkanError> {
     let is_mesh = validate_monolithic_graphics_stages(ctx.caps, desc.kind, stages)?;
     let mut modules = ShaderModuleBatch::new(ctx.device);
@@ -218,48 +227,49 @@ pub fn create_raw_monolithic_graphics_pipeline(
         .logic_op_enable(blend_out.logic_op_enable)
         .logic_op(blend_out.logic_op)
         .attachments(&blend_out.attachments);
-    let mut rendering_info = vk::PipelineRenderingCreateInfo::default()
-        .color_attachment_formats(&vk_colors)
-        .depth_attachment_format(depth_vk)
-        .stencil_attachment_format(stencil_vk);
 
-    let mut feedback = PipelineFeedback::default();
-    let mut feedback_info = feedback.create_info();
-    let mut create_info = vk::GraphicsPipelineCreateInfo::default()
-        .stages(&stage_infos)
-        .viewport_state(&viewport_state)
-        .rasterization_state(&raster_state)
-        .multisample_state(&ms_state)
-        .depth_stencil_state(&ds_state)
-        .color_blend_state(&blend_state)
-        .dynamic_state(&dynamic_state)
-        .layout(vk_layout)
-        .push_next(&mut rendering_info);
-    create_info =
-        attach_geometry_input(create_info, vi_ia_states.as_ref().map(|(vi, ia)| (vi, ia)));
-    if ctx.creation_feedback {
-        create_info = create_info.push_next(&mut feedback_info);
-    }
-    let infos = [create_info];
-    // SAFETY: All stage modules, descriptor slices, and chained structs remain alive for this call.
-    let res = unsafe {
-        ctx.device
-            .create_graphics_pipelines(ctx.cache, &infos, None)
-    };
-    let pipeline = extract_single_pipeline(ctx.device, res, GfxOperation::CreateGraphicsPipeline)?;
-    Ok(RawCreatedPipeline {
-        pipeline,
-        driver_cache_hit: ctx.creation_feedback && feedback.is_cache_hit(),
+    runner.run(|cache, extra_flags| {
+        let mut rendering_info = vk::PipelineRenderingCreateInfo::default()
+            .color_attachment_formats(&vk_colors)
+            .depth_attachment_format(depth_vk)
+            .stencil_attachment_format(stencil_vk);
+        let mut feedback = PipelineFeedback::default();
+        let mut feedback_info = feedback.create_info();
+        let mut create_info = vk::GraphicsPipelineCreateInfo::default()
+            .flags(extra_flags)
+            .stages(&stage_infos)
+            .viewport_state(&viewport_state)
+            .rasterization_state(&raster_state)
+            .multisample_state(&ms_state)
+            .depth_stencil_state(&ds_state)
+            .color_blend_state(&blend_state)
+            .dynamic_state(&dynamic_state)
+            .layout(vk_layout)
+            .push_next(&mut rendering_info);
+        create_info =
+            attach_geometry_input(create_info, vi_ia_states.as_ref().map(|(vi, ia)| (vi, ia)));
+        if ctx.creation_feedback {
+            create_info = create_info.push_next(&mut feedback_info);
+        }
+        let infos = [create_info];
+        // SAFETY: All stage modules, descriptor slices, and chained structs remain alive for this call.
+        let res = unsafe { ctx.device.create_graphics_pipelines(cache, &infos, None) };
+        let pipeline =
+            extract_single_pipeline(ctx.device, res, GfxOperation::CreateGraphicsPipeline)?;
+        Ok(RawCreatedPipeline {
+            pipeline,
+            driver_cache_hit: ctx.creation_feedback && feedback.is_cache_hit(),
+        })
     })
 }
 
 pub fn create_raw_compute_pipeline(
     device: &ash::Device,
-    cache: vk::PipelineCache,
     caps: &GpuCapabilities,
     stage: &CompiledShaderStage,
     vk_layout: vk::PipelineLayout,
     creation_feedback: bool,
+    runner: &mut impl PipelineCacheRunner,
 ) -> Result<RawCreatedPipeline, VulkanError> {
     if stage.stage != ShaderStage::Compute {
         return Err(pipe_err(PipelineErrorKind::UnsupportedShaderStage {
@@ -269,22 +279,25 @@ pub fn create_raw_compute_pipeline(
     let mut modules = ShaderModuleBatch::new(device);
     let mut prepared = prepare_shader_stage(&mut modules, caps, stage)?;
     let stage_info = build_stage_create_info(&mut prepared);
-    let mut feedback = PipelineFeedback::default();
-    let mut feedback_info = feedback.create_info();
-    let mut create_info = vk::ComputePipelineCreateInfo::default()
-        .stage(stage_info)
-        .layout(vk_layout);
-    if creation_feedback {
-        create_info = create_info.push_next(&mut feedback_info);
-    }
-    let infos = [create_info];
-    // SAFETY: `modules`, `prepared`, `vk_layout`, and `feedback_info` remain live for
-    // `create_compute_pipelines`.
-    let res = unsafe { device.create_compute_pipelines(cache, &infos, None) };
-    let pipeline = extract_single_pipeline(device, res, GfxOperation::CreateComputePipeline)?;
-    Ok(RawCreatedPipeline {
-        pipeline,
-        driver_cache_hit: creation_feedback && feedback.is_cache_hit(),
+    runner.run(|cache, extra_flags| {
+        let mut feedback = PipelineFeedback::default();
+        let mut feedback_info = feedback.create_info();
+        let mut create_info = vk::ComputePipelineCreateInfo::default()
+            .flags(extra_flags)
+            .stage(stage_info)
+            .layout(vk_layout);
+        if creation_feedback {
+            create_info = create_info.push_next(&mut feedback_info);
+        }
+        let infos = [create_info];
+        // SAFETY: `modules`, `prepared`, `vk_layout`, and `feedback_info` remain live for
+        // `create_compute_pipelines`.
+        let res = unsafe { device.create_compute_pipelines(cache, &infos, None) };
+        let pipeline = extract_single_pipeline(device, res, GfxOperation::CreateComputePipeline)?;
+        Ok(RawCreatedPipeline {
+            pipeline,
+            driver_cache_hit: creation_feedback && feedback.is_cache_hit(),
+        })
     })
 }
 

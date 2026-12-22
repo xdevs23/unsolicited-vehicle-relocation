@@ -35,6 +35,7 @@ mod stage_slots;
 mod tier2_build;
 mod tier2_state;
 mod tier2_trials;
+mod vkcache_shards;
 mod winners_codec;
 mod worker;
 mod worker_coord;
@@ -102,6 +103,10 @@ mod tests_tier2_hardening;
 mod tests_tier2_persistence;
 #[cfg(test)]
 mod tests_vertex_inputs;
+#[cfg(test)]
+mod tests_vkcache_mock;
+#[cfg(test)]
+mod tests_vkcache_shards;
 #[cfg(test)]
 mod tests_worker_pool;
 #[cfg(test)]

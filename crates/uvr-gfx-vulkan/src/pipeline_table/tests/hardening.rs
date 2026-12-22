@@ -9,8 +9,9 @@ use uvr_gfx_core::{GfxActorRole, GfxError, GfxOperation};
 
 use super::super::actor::PipelineTableCommand;
 use super::{
-    CacheExportPin, FakeCacheDevice, PipelineBuildPin, PipelineCacheDevice, destroy_actor_cleanly,
-    export_bytes, import_pipeline_cache_with, insert_layout, insert_library, spawn_test_actor,
+    BuildPinCacheMode, CacheExportPin, FakeCacheDevice, PipelineBuildPin, PipelineCacheDevice,
+    destroy_actor_cleanly, export_bytes, import_pipeline_cache_with, insert_layout, insert_library,
+    spawn_test_actor,
 };
 use crate::error::VulkanError;
 
@@ -23,7 +24,9 @@ fn repeated_imports_retire_superseded_seeds_without_breaking_active_pins() {
     assert!(import_pipeline_cache_with(&actor, &device, &[1]).is_ok());
     assert_eq!(device.store.read().live_caches.len(), 1);
 
-    let Ok(active_pin) = PipelineBuildPin::acquire(&actor, &device, layout, &[]) else {
+    let Ok(active_pin) =
+        PipelineBuildPin::acquire(&actor, &device, BuildPinCacheMode::Legacy, layout, &[])
+    else {
         panic!("build pin must acquire");
     };
     assert!(device.cache_contains(active_pin.cache(), 1));
@@ -37,7 +40,9 @@ fn repeated_imports_retire_superseded_seeds_without_breaking_active_pins() {
     drop(active_pin);
     assert_eq!(device.store.read().live_caches.len(), 2);
 
-    let Ok(next_pin) = PipelineBuildPin::acquire(&actor, &device, layout, &[]) else {
+    let Ok(next_pin) =
+        PipelineBuildPin::acquire(&actor, &device, BuildPinCacheMode::Legacy, layout, &[])
+    else {
         panic!("second build pin must acquire");
     };
     for expected in 1u8..=8 {
@@ -59,7 +64,9 @@ fn abrupt_actor_stop_preserves_pinned_handles_and_pins_destroy_own_caches() {
     let layout = insert_layout(&actor, 21);
 
     assert!(import_pipeline_cache_with(&actor, &device, &[1, 2]).is_ok());
-    let Ok(mut first_build) = PipelineBuildPin::acquire(&actor, &device, layout, &[]) else {
+    let Ok(mut first_build) =
+        PipelineBuildPin::acquire(&actor, &device, BuildPinCacheMode::Legacy, layout, &[])
+    else {
         panic!("first build pin must acquire");
     };
     device.simulate_compile_into(first_build.cache(), 8);
@@ -74,7 +81,9 @@ fn abrupt_actor_stop_preserves_pinned_handles_and_pins_destroy_own_caches() {
     };
     assert_eq!(initial_export, vec![1, 2, 8]);
 
-    let Ok(mut build_pin) = PipelineBuildPin::acquire(&actor, &device, layout, &[]) else {
+    let Ok(mut build_pin) =
+        PipelineBuildPin::acquire(&actor, &device, BuildPinCacheMode::Legacy, layout, &[])
+    else {
         panic!("build pin must acquire");
     };
     let build_cache_raw = build_pin.cache().as_raw();
@@ -113,7 +122,8 @@ fn merge_failure_reports_merge_operation_and_releases_pins_cleanly() {
     assert!(import_pipeline_cache_with(&actor, &device, &[5]).is_ok());
     device.set_merge_failure(Some(vk::Result::ERROR_OUT_OF_HOST_MEMORY));
 
-    let failed_build = PipelineBuildPin::acquire(&actor, &device, layout, &[]);
+    let failed_build =
+        PipelineBuildPin::acquire(&actor, &device, BuildPinCacheMode::Legacy, layout, &[]);
     assert!(matches!(
         failed_build,
         Err(VulkanError::Driver {
@@ -132,7 +142,9 @@ fn merge_failure_reports_merge_operation_and_releases_pins_cleanly() {
     ));
 
     device.set_merge_failure(None);
-    let Ok(pin) = PipelineBuildPin::acquire(&actor, &device, layout, &[]) else {
+    let Ok(pin) =
+        PipelineBuildPin::acquire(&actor, &device, BuildPinCacheMode::Legacy, layout, &[])
+    else {
         panic!("build pin must recover after merge failure");
     };
     assert!(device.cache_contains(pin.cache(), 5));
@@ -150,7 +162,9 @@ fn destroy_all_waits_for_active_build_and_export_pins_and_rejects_new_acquires()
     let layout = insert_layout(&actor, 80);
     let lib = insert_library(&actor, 81);
 
-    let Ok(build_pin) = PipelineBuildPin::acquire(&actor, &device, layout, &[lib]) else {
+    let Ok(build_pin) =
+        PipelineBuildPin::acquire(&actor, &device, BuildPinCacheMode::Legacy, layout, &[lib])
+    else {
         panic!("build pin must acquire");
     };
     let Ok(export_pin) = CacheExportPin::acquire(&actor, &device) else {
@@ -168,7 +182,7 @@ fn destroy_all_waits_for_active_build_and_export_pins_and_rejects_new_acquires()
         actor: GfxActorRole::PipelineTable,
     });
     assert_eq!(
-        PipelineBuildPin::acquire(&actor, &device, layout, &[])
+        PipelineBuildPin::acquire(&actor, &device, BuildPinCacheMode::Legacy, layout, &[])
             .err()
             .map(GfxError::from),
         stopped

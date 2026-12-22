@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 
+use std::collections::VecDeque;
 use std::fs;
 use std::sync::Arc;
 use std::thread;
@@ -323,6 +324,7 @@ fn schedule_returns_actor_stopped_after_worker_exit_or_panic() {
         cache_dir: temp_stop.path.clone(),
         target_fingerprint: ContentDigest::default(),
         persist_state: PersistedCacheState::new(None, None, None, None),
+        pending_vk_deltas: VecDeque::new(),
         winners: cache_stop.winners_reader(),
         cache: Arc::clone(&cache_stop),
         saved_bytes: saved_stop,
@@ -357,6 +359,7 @@ fn schedule_returns_actor_stopped_after_worker_exit_or_panic() {
         cache_dir: temp_panic.path.clone(),
         target_fingerprint: ContentDigest::default(),
         persist_state: PersistedCacheState::new(None, None, None, None),
+        pending_vk_deltas: VecDeque::new(),
         winners: cache_panic.winners_reader(),
         cache: Arc::clone(&cache_panic),
         saved_bytes: saved_panic,
@@ -416,6 +419,7 @@ fn schedule_stages_only_persists_stages_without_vkcache_export_and_upgrades_on_f
         cache_dir: temp.path.clone(),
         target_fingerprint: target_fp,
         persist_state: PersistedCacheState::new(None, None, None, None),
+        pending_vk_deltas: VecDeque::new(),
         winners: cache.winners_reader(),
         cache: Arc::clone(&cache),
         saved_bytes: saved,
@@ -450,6 +454,7 @@ fn schedule_stages_only_persists_stages_without_vkcache_export_and_upgrades_on_f
         cache_dir: temp.path.clone(),
         target_fingerprint: target_fp,
         persist_state: PersistedCacheState::new(None, None, None, None),
+        pending_vk_deltas: VecDeque::new(),
         winners: cache.winners_reader(),
         cache: Arc::clone(&cache),
         saved_bytes: saved2,

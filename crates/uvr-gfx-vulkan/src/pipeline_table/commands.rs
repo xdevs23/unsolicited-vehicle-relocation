@@ -9,7 +9,8 @@ use uvr_gfx_core::{
 };
 
 use super::pin::AcquiredBuildInputs;
-use super::scheduler::{ExportCheckout, MergedExportCache, PinnedSeed, WorkerCache};
+use super::scheduler::{MergedExportCache, PinnedSeed, WorkerCache};
+use super::scheduler_export::{DeltaExportCheckout, ExportCheckout};
 use crate::error::VulkanError;
 use crate::pipeline_retire::ReadyPipelineDestroys;
 use crate::sync::CompletionProbe;
@@ -26,13 +27,18 @@ pub(super) enum PipelineTableCommand {
     AcquireBuildPin {
         layout_handle: PipelineLayoutHandle,
         library_handles: Vec<PipelineLibraryHandle>,
+        pin_caches: bool,
         reply: ReplySender<Result<AcquiredBuildInputs, VulkanError>>,
+    },
+    CheckoutDeltaWorker {
+        reply: ReplySender<Option<WorkerCache>>,
     },
     ReleaseBuildPin {
         layout_handle: PipelineLayoutHandle,
         library_handles: Vec<PipelineLibraryHandle>,
         worker_cache: Option<WorkerCache>,
-        pinned_seed_id: Option<u64>,
+        pinned_base_seed_id: Option<u64>,
+        pinned_session_seed_id: Option<u64>,
         reply: ReplySender<ReadyPipelineDestroys>,
     },
     AcquireCacheExport {
@@ -45,7 +51,17 @@ pub(super) enum PipelineTableCommand {
     ReleaseCacheExport {
         merged_cache: Option<MergedExportCache>,
         remaining_workers: Vec<WorkerCache>,
-        pinned_seed_id: Option<u64>,
+        pinned_base_seed_id: Option<u64>,
+        pinned_session_seed_id: Option<u64>,
+        reply: ReplySender<ReadyPipelineDestroys>,
+    },
+    AcquireDeltaExport {
+        reply: ReplySender<Result<Option<DeltaExportCheckout>, VulkanError>>,
+    },
+    ReleaseDeltaExport {
+        new_session_seed: Option<vk::PipelineCache>,
+        returned_workers: Vec<WorkerCache>,
+        pinned_prev_session_seed_id: Option<u64>,
         reply: ReplySender<ReadyPipelineDestroys>,
     },
     NoteSubmission {

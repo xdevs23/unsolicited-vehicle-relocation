@@ -263,7 +263,21 @@ pub trait GraphicsDevice: Send + Sync {
     ) -> Result<CreatedPipeline, GfxError>;
     fn destroy_pipeline(&self, handle: PipelineHandle) -> Result<(), GfxError>;
     fn export_pipeline_cache(&self) -> Result<Vec<u8>, GfxError>;
+    fn export_pipeline_cache_delta(&self) -> Result<Option<Vec<u8>>, GfxError> {
+        Ok(None)
+    }
     fn import_pipeline_cache(&self, data: &[u8]) -> Result<(), GfxError>;
+    fn import_pipeline_cache_batch(&self, blobs: &[&[u8]]) -> Result<(), GfxError> {
+        for blob in blobs {
+            if !blob.is_empty() {
+                self.import_pipeline_cache(blob)?;
+            }
+        }
+        Ok(())
+    }
+    fn merge_pipeline_cache_blobs(&self, _blobs: &[&[u8]]) -> Result<Option<Vec<u8>>, GfxError> {
+        Ok(None)
+    }
     fn set_pipeline_timestamps_enabled(&self, enabled: bool) -> Result<(), GfxError>;
     fn drain_pipeline_timestamps(&self) -> Result<Vec<PipelineTimestampSample>, GfxError>;
 }

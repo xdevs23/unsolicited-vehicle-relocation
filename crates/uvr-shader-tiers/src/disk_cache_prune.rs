@@ -60,7 +60,7 @@ pub(crate) fn cleanup_stale_temp_files(cache_dir: &Path) {
 }
 
 fn is_managed_cache_entry(name: &str) -> Option<&str> {
-    for suffix in [".vkcache", ".winners", ".observed", ".stages"] {
+    for suffix in [".vkcache", ".vkshards", ".winners", ".observed", ".stages"] {
         if let Some(stem) = name.strip_suffix(suffix) {
             return Some(stem);
         }
@@ -96,12 +96,12 @@ pub(crate) fn prune_stale_identity_caches(cache_dir: &Path, identity: &PipelineC
             continue;
         }
         let path = entry.path();
-        if name.ends_with(".stages") {
+        if name.ends_with(".stages") || name.ends_with(".vkshards") {
             if let Err(err) = fs::remove_dir_all(&path)
                 && err.kind() != ErrorKind::NotFound
             {
                 eprintln!(
-                    "uvr-shader-tiers: failed removing stale stage cache dir {}: {err}",
+                    "uvr-shader-tiers: failed removing stale cache dir {}: {err}",
                     path.display()
                 );
             }

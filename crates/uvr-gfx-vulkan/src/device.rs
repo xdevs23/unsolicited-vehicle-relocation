@@ -285,9 +285,11 @@ fn init_subsystems(
         }
     };
 
+    let cache_control = probed.plan.supports_pipeline_cache_control();
     let pipelines = match PipelineTable::new(
         probed.format_support,
         probed.plan.enable_v13,
+        cache_control,
         use_viewport_with_count,
     ) {
         Ok(table) => table,
@@ -321,7 +323,7 @@ fn maybe_run_cache_probe(
         return Ok(());
     }
     let enable_v13 = probed.plan.enable_v13;
-    let cache_control = enable_v13 && probed.plan.vk13.pipeline_creation_cache_control == vk::TRUE;
+    let cache_control = probed.plan.supports_pipeline_cache_control();
     let probe_result = run_pipeline_cache_probe(raw_device, enable_v13, cache_control)?;
     probed.capabilities.pipeline_cache_probe = Some(probe_result);
     Ok(())

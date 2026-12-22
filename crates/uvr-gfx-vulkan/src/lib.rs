@@ -26,6 +26,7 @@ mod device;
 mod device_create;
 mod device_memory;
 mod device_ops;
+mod device_ops_pipelines;
 mod error;
 mod ext_features;
 mod feature_flags;

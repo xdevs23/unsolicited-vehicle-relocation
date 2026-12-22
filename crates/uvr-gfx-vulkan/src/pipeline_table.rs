@@ -2,9 +2,11 @@
 
 mod actor;
 mod bundles;
+mod cache_ops;
 mod commands;
 mod pin;
 mod scheduler;
+mod scheduler_export;
 #[cfg(test)]
 mod tests;
 
@@ -22,7 +24,11 @@ use uvr_gfx_core::{
 
 use self::actor::{PipelineTableActor, PipelineTableCommand};
 use self::bundles::{PipelineBundleReader, PipelineBundleTable};
-use self::pin::{CacheExportPin, PipelineBuildPin, import_pipeline_cache_with, pipe_err};
+use self::cache_ops::{
+    CacheDeltaExportPin, CacheExportPin, import_pipeline_cache_batch_with,
+    import_pipeline_cache_with, merge_pipeline_cache_blobs_with,
+};
+use self::pin::{BuildPinCacheMode, PipelineBuildPin, pipe_err};
 use crate::error::VulkanError;
 use crate::pipeline_build::{
     PipelineBuildContext, create_raw_compute_pipeline, create_raw_gpl_library,
@@ -39,6 +45,7 @@ use crate::sync::CompletionEngine;
 pub struct PipelineTable {
     format_support: FormatSupport,
     creation_feedback: bool,
+    cache_control: bool,
     use_viewport_with_count: bool,
     bundles: PipelineBundleReader,
     retired_count: Arc<AtomicUsize>,
@@ -49,12 +56,14 @@ impl PipelineTable {
     pub fn new(
         format_support: FormatSupport,
         creation_feedback: bool,
+        cache_control: bool,
         use_viewport_with_count: bool,
     ) -> Result<Self, VulkanError> {
         let bundles = PipelineBundleTable::new();
         let bundles_reader = bundles.reader();
         let retired_count = Arc::new(AtomicUsize::new(0));
-        let actor_impl = PipelineTableActor::new(bundles, Arc::clone(&retired_count));
+        let actor_impl =
+            PipelineTableActor::new(bundles, Arc::clone(&retired_count), cache_control);
         let actor =
             spawn("uvr-gfx-pipelines", Intake::unbounded(), actor_impl).map_err(|source| {
                 VulkanError::ActorSpawn {
@@ -65,6 +74,7 @@ impl PipelineTable {
         Ok(Self {
             format_support,
             creation_feedback,
+            cache_control,
             use_viewport_with_count,
             bundles: bundles_reader,
             retired_count,
@@ -72,9 +82,32 @@ impl PipelineTable {
         })
     }
 
+    const fn build_pin_cache_mode(&self) -> BuildPinCacheMode {
+        if self.cache_control {
+            BuildPinCacheMode::TwoTier {
+                creation_feedback: self.creation_feedback,
+            }
+        } else {
+            BuildPinCacheMode::Legacy
+        }
+    }
+
     pub fn export_pipeline_cache(&self, device: &ash::Device) -> Result<Vec<u8>, VulkanError> {
         let mut lease = CacheExportPin::acquire(&self.actor, device)?;
         lease.export()
+    }
+
+    pub fn export_pipeline_cache_delta(
+        &self,
+        device: &ash::Device,
+    ) -> Result<Option<Vec<u8>>, VulkanError> {
+        if !self.cache_control {
+            return Ok(None);
+        }
+        let Some(mut lease) = CacheDeltaExportPin::acquire(&self.actor, device)? else {
+            return Ok(Some(Vec::new()));
+        };
+        lease.export_delta().map(Some)
     }
 
     pub fn import_pipeline_cache(
@@ -83,6 +116,21 @@ impl PipelineTable {
         data: &[u8],
     ) -> Result<(), VulkanError> {
         import_pipeline_cache_with(&self.actor, device, data)
+    }
+
+    pub fn import_pipeline_cache_batch(
+        &self,
+        device: &ash::Device,
+        blobs: &[&[u8]],
+    ) -> Result<(), VulkanError> {
+        import_pipeline_cache_batch_with(&self.actor, device, blobs)
+    }
+
+    pub fn merge_pipeline_cache_blobs(
+        device: &ash::Device,
+        blobs: &[&[u8]],
+    ) -> Result<Option<Vec<u8>>, VulkanError> {
+        merge_pipeline_cache_blobs_with(device, blobs)
     }
 
     pub fn note_submission(
@@ -179,17 +227,22 @@ impl PipelineTable {
         if !caps.features.contains(GpuFeatureFlags::DYNAMIC_RENDERING) {
             return Err(pipe_err(PipelineErrorKind::DynamicRenderingUnavailable));
         }
-        let mut pin = PipelineBuildPin::acquire(&self.actor, device, layout_handle, &[])?;
+        let mut pin = PipelineBuildPin::acquire(
+            &self.actor,
+            device,
+            self.build_pin_cache_mode(),
+            layout_handle,
+            &[],
+        )?;
+        let vk_layout = pin.vk_layout();
         let ctx = PipelineBuildContext {
             device,
-            cache: pin.cache(),
             caps,
             format_support: self.format_support,
             creation_feedback: self.creation_feedback,
             use_viewport_with_count: self.use_viewport_with_count,
         };
-        let raw = create_raw_gpl_library(&ctx, part, pin.vk_layout())?;
-        pin.mark_dirty();
+        let raw = create_raw_gpl_library(&ctx, part, vk_layout, &mut pin)?;
         let writes_depth_stencil = match part {
             PipelineLibraryPart::FragmentShader {
                 depth_stencil,
@@ -288,16 +341,23 @@ impl PipelineTable {
         if libraries.is_empty() {
             return Err(pipe_err(PipelineErrorKind::EmptyLibraryList));
         }
-        let mut pin = PipelineBuildPin::acquire(&self.actor, device, layout_handle, libraries)?;
-        let raw = create_raw_linked_graphics_pipeline(
-            device,
-            pin.cache(),
-            pin.vk_libraries(),
-            pin.vk_layout(),
-            mode,
-            self.creation_feedback,
-        )?;
-        pin.mark_dirty();
+        let cache_mode = match mode {
+            PipelineLinkMode::FastLink => BuildPinCacheMode::None,
+            PipelineLinkMode::LinkTimeOptimized => self.build_pin_cache_mode(),
+        };
+        let mut pin =
+            PipelineBuildPin::acquire(&self.actor, device, cache_mode, layout_handle, libraries)?;
+        let raw = pin.build_with_cache(|cache, extra_flags, vk_layout, vk_libs| {
+            create_raw_linked_graphics_pipeline(
+                device,
+                cache,
+                extra_flags,
+                vk_libs,
+                vk_layout,
+                mode,
+                self.creation_feedback,
+            )
+        })?;
         let result = self
             .register_pipeline(
                 device,
@@ -328,18 +388,24 @@ impl PipelineTable {
         if stages.is_empty() {
             return Err(pipe_err(PipelineErrorKind::EmptyStageMask));
         }
-        let mut pin = PipelineBuildPin::acquire(&self.actor, device, layout_handle, &[])?;
+        let mut pin = PipelineBuildPin::acquire(
+            &self.actor,
+            device,
+            self.build_pin_cache_mode(),
+            layout_handle,
+            &[],
+        )?;
+        let vk_layout = pin.vk_layout();
         let ctx = PipelineBuildContext {
             device,
-            cache: pin.cache(),
             caps,
             format_support: self.format_support,
             creation_feedback: self.creation_feedback,
             use_viewport_with_count: self.use_viewport_with_count,
         };
-        let raw =
-            create_raw_monolithic_graphics_pipeline(&ctx, desc, variant, stages, pin.vk_layout())?;
-        pin.mark_dirty();
+        let raw = create_raw_monolithic_graphics_pipeline(
+            &ctx, desc, variant, stages, vk_layout, &mut pin,
+        )?;
         let (_, effective_depth) = desc.effective_render_target_formats(variant);
         let writes_depth_stencil =
             depth_stencil_writes_attachment(&desc.depth_stencil, effective_depth);
@@ -360,16 +426,22 @@ impl PipelineTable {
         stage: &CompiledShaderStage,
         layout_handle: PipelineLayoutHandle,
     ) -> Result<CreatedPipeline, VulkanError> {
-        let mut pin = PipelineBuildPin::acquire(&self.actor, device, layout_handle, &[])?;
+        let mut pin = PipelineBuildPin::acquire(
+            &self.actor,
+            device,
+            self.build_pin_cache_mode(),
+            layout_handle,
+            &[],
+        )?;
+        let vk_layout = pin.vk_layout();
         let raw = create_raw_compute_pipeline(
             device,
-            pin.cache(),
             caps,
             stage,
-            pin.vk_layout(),
+            vk_layout,
             self.creation_feedback,
+            &mut pin,
         )?;
-        pin.mark_dirty();
         let result = self
             .register_pipeline(device, raw.pipeline, layout_handle, false)
             .map(|handle| CreatedPipeline {

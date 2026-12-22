@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #![forbid(unsafe_code)]
 
+mod delta_cache;
 mod hardening;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -18,9 +19,11 @@ use uvr_gfx_core::{
 
 use super::actor::{PipelineTableActor, PipelineTableCommand};
 use super::bundles::PipelineBundleTable;
-use super::pin::{
-    CacheExportPin, PipelineBuildPin, PipelineCacheDevice, import_pipeline_cache_with,
+use super::cache_ops::{
+    CacheDeltaExportPin, CacheExportPin, PipelineCacheDevice, import_pipeline_cache_batch_with,
+    import_pipeline_cache_with, merge_pipeline_cache_blobs_with,
 };
+use super::pin::{BuildPinCacheMode, PipelineBuildPin};
 use crate::error::VulkanError;
 use crate::pipeline_retire::{ReadyDestroyItem, ReadyPipelineDestroys};
 use crate::sync::CompletionProbe;
@@ -42,6 +45,9 @@ struct FakeCacheDevice {
     next_cache_id: Arc<AtomicU64>,
     store: ConsistentCell<FakeCacheStore>,
     merge_failure: ConsistentCell<Option<vk::Result>>,
+    fail_merge_on_call: ConsistentCell<Option<(usize, vk::Result)>>,
+    merge_calls: Arc<AtomicUsize>,
+    export_failure: ConsistentCell<Option<vk::Result>>,
 }
 
 impl FakeCacheDevice {
@@ -50,11 +56,23 @@ impl FakeCacheDevice {
             next_cache_id: Arc::new(AtomicU64::new(100)),
             store: ConsistentCell::new(FakeCacheStore::default()),
             merge_failure: ConsistentCell::new(None),
+            fail_merge_on_call: ConsistentCell::new(None),
+            merge_calls: Arc::new(AtomicUsize::new(0)),
+            export_failure: ConsistentCell::new(None),
         }
     }
 
     fn set_merge_failure(&self, failure: Option<vk::Result>) {
         assert!(self.merge_failure.store(failure) > 0);
+    }
+
+    fn set_fail_merge_on_call(&self, rule: Option<(usize, vk::Result)>) {
+        self.merge_calls.store(0, Ordering::Release);
+        assert!(self.fail_merge_on_call.store(rule) > 0);
+    }
+
+    fn set_export_failure(&self, failure: Option<vk::Result>) {
+        assert!(self.export_failure.store(failure) > 0);
     }
 
     fn simulate_compile_into(&self, cache: vk::PipelineCache, tag: u8) {
@@ -107,6 +125,12 @@ impl PipelineCacheDevice for FakeCacheDevice {
         dst_cache: vk::PipelineCache,
         sources: &[vk::PipelineCache],
     ) -> Result<(), VulkanError> {
+        let call_idx = self.merge_calls.fetch_add(1, Ordering::AcqRel) + 1;
+        if let Some((target_call, err)) = *self.fail_merge_on_call.read()
+            && call_idx == target_call
+        {
+            return Err(VulkanError::driver(GfxOperation::MergePipelineCaches, err));
+        }
         if let Some(err) = *self.merge_failure.read() {
             return Err(VulkanError::driver(GfxOperation::MergePipelineCaches, err));
         }
@@ -135,6 +159,9 @@ impl PipelineCacheDevice for FakeCacheDevice {
     }
 
     fn export_pipeline_cache(&self, cache: vk::PipelineCache) -> Result<Vec<u8>, VulkanError> {
+        if let Some(err) = *self.export_failure.read() {
+            return Err(VulkanError::driver(GfxOperation::ExportPipelineCache, err));
+        }
         let raw = cache.as_raw();
         let store = self.store.read();
         let Some(entries) = store.live_caches.get(&raw) else {
@@ -181,14 +208,20 @@ impl PipelineCacheDevice for FakeCacheDevice {
     }
 }
 
-fn spawn_test_actor() -> (ActorHandle<PipelineTableCommand>, Arc<AtomicUsize>) {
+fn spawn_test_actor_with(
+    cache_control: bool,
+) -> (ActorHandle<PipelineTableCommand>, Arc<AtomicUsize>) {
     let bundles = PipelineBundleTable::new();
     let retired_count = Arc::new(AtomicUsize::new(0));
-    let actor = PipelineTableActor::new(bundles, Arc::clone(&retired_count));
+    let actor = PipelineTableActor::new(bundles, Arc::clone(&retired_count), cache_control);
     let Ok(handle) = spawn("uvr-test-pipelines", Intake::unbounded(), actor) else {
         panic!("pipeline table test actor must spawn");
     };
     (handle, retired_count)
+}
+
+fn spawn_test_actor() -> (ActorHandle<PipelineTableCommand>, Arc<AtomicUsize>) {
+    spawn_test_actor_with(false)
 }
 
 fn insert_layout(actor: &ActorHandle<PipelineTableCommand>, raw: u64) -> PipelineLayoutHandle {
@@ -248,9 +281,13 @@ fn concurrent_compiles_export_and_import_never_contend_or_leak() {
                 scope.spawn(move || {
                     for step in 0u8..20 {
                         let tag = 10 + worker_idx * 20 + step;
-                        let Ok(mut pin) =
-                            PipelineBuildPin::acquire(actor_ref, device_ref, layout, &[])
-                        else {
+                        let Ok(mut pin) = PipelineBuildPin::acquire(
+                            actor_ref,
+                            device_ref,
+                            BuildPinCacheMode::Legacy,
+                            layout,
+                            &[],
+                        ) else {
                             panic!("build pin must acquire");
                         };
                         for seed in [1u8, 2, 3] {
@@ -311,7 +348,9 @@ fn export_and_import_do_not_block_on_active_compile_pin() {
     let (actor, _) = spawn_test_actor();
     let layout = insert_layout(&actor, 11);
 
-    let Ok(mut active_pin) = PipelineBuildPin::acquire(&actor, &device, layout, &[]) else {
+    let Ok(mut active_pin) =
+        PipelineBuildPin::acquire(&actor, &device, BuildPinCacheMode::Legacy, layout, &[])
+    else {
         panic!("active build pin must acquire");
     };
     device.simulate_compile_into(active_pin.cache(), 42);
@@ -331,7 +370,9 @@ fn export_and_import_do_not_block_on_active_compile_pin() {
     };
     assert_eq!(held_bytes, vec![7, 8, 42]);
 
-    let Ok(mut second_build) = PipelineBuildPin::acquire(&actor, &device, layout, &[]) else {
+    let Ok(mut second_build) =
+        PipelineBuildPin::acquire(&actor, &device, BuildPinCacheMode::Legacy, layout, &[])
+    else {
         panic!("second build pin must acquire during export");
     };
     device.simulate_compile_into(second_build.cache(), 43);
@@ -408,7 +449,9 @@ fn drain_retired_and_release_build_pin_destroy_on_caller_thread() {
     device.destroy_ready(drained);
     assert_eq!(device.store.read().destroyed_pipelines, vec![70]);
 
-    let Ok(pin) = PipelineBuildPin::acquire(&actor, &device, layout, &[lib]) else {
+    let Ok(pin) =
+        PipelineBuildPin::acquire(&actor, &device, BuildPinCacheMode::Legacy, layout, &[lib])
+    else {
         panic!("build pin must acquire");
     };
     let probe_done = CompletionProbe::new(Arc::clone(&tracker), false);

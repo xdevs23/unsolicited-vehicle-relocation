@@ -19,6 +19,7 @@ use crate::disk_cache_prune::{
 };
 use crate::observed_cache::{ObservedPipelineMap, load_observed_manifest};
 use crate::stage_cache::stage_compiler_fingerprint;
+use crate::vkcache_shards::{VkCacheShardState, load_vkcache_and_shards};
 pub use crate::winners_codec::{
     Tier2Strategy, WinnerOutcome, WinnerRecord, decode_winners, digest_winners, encode_winners,
 };
@@ -66,6 +67,7 @@ impl fmt::Display for CacheDecodeFailure {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CachePaths {
     pub vkcache: PathBuf,
+    pub vkshards_dir: PathBuf,
     pub winners: PathBuf,
     pub observed: PathBuf,
     pub stages_dir: PathBuf,
@@ -76,6 +78,7 @@ pub fn cache_paths_for(cache_dir: &Path, identity: &PipelineCacheIdentity) -> Ca
     let stem = cache_identity_stem(identity);
     CachePaths {
         vkcache: cache_dir.join(format!("{stem}.vkcache")),
+        vkshards_dir: cache_dir.join(format!("{stem}.vkshards")),
         winners: cache_dir.join(format!("{stem}.winners")),
         observed: cache_dir.join(format!("{stem}.observed")),
         stages_dir: cache_dir.join(format!("{stem}.stages")),
@@ -249,6 +252,7 @@ pub fn digest_non_empty(bytes: &[u8]) -> Option<[u8; DIGEST_LEN]> {
 pub struct StartupCacheData {
     pub loaded_vkcache_bytes: u64,
     pub loaded_vkcache_digest: Option<[u8; DIGEST_LEN]>,
+    pub loaded_vkcache_shards: VkCacheShardState,
     pub warm_winners: BTreeMap<ContentDigest, WinnerRecord>,
     pub observed_pipelines: ObservedPipelineMap,
 }
@@ -259,42 +263,9 @@ pub fn load_startup_cache(cache_dir: &Path, device: &dyn GraphicsDevice) -> Star
     prune_stale_identity_caches(cache_dir, &identity);
     let paths = cache_paths_for(cache_dir, &identity);
     cleanup_stale_temp_files(&paths.stages_dir);
+    cleanup_stale_temp_files(&paths.vkshards_dir);
 
-    let (loaded_vkcache_bytes, loaded_vkcache_digest) = match fs::read(&paths.vkcache) {
-        Ok(raw) => match decode_vkcache(&identity, &raw) {
-            Ok(payload) if !payload.is_empty() => match device.import_pipeline_cache(payload) {
-                Ok(()) => (
-                    u64::try_from(payload.len()).unwrap_or(u64::MAX),
-                    digest_non_empty(payload),
-                ),
-                Err(err) => {
-                    eprintln!(
-                        "uvr-shader-tiers: ignoring unusable pipeline cache {}: {err}",
-                        paths.vkcache.display()
-                    );
-                    remove_file_ignoring_not_found(&paths.vkcache, "unusable pipeline cache");
-                    (0, None)
-                }
-            },
-            Ok(_) => (0, None),
-            Err(reason) => {
-                eprintln!(
-                    "uvr-shader-tiers: rejecting pipeline cache {}: {reason}",
-                    paths.vkcache.display()
-                );
-                remove_file_ignoring_not_found(&paths.vkcache, "stale pipeline cache");
-                (0, None)
-            }
-        },
-        Err(err) if err.kind() == ErrorKind::NotFound => (0, None),
-        Err(err) => {
-            eprintln!(
-                "uvr-shader-tiers: failed reading pipeline cache {}: {err}",
-                paths.vkcache.display()
-            );
-            (0, None)
-        }
-    };
+    let vk_info = load_vkcache_and_shards(cache_dir, &identity, device);
 
     let target = LoweringTarget::from_gpu_capabilities(device.capabilities());
     let warm_winners = match fs::read(&paths.winners) {
@@ -322,8 +293,9 @@ pub fn load_startup_cache(cache_dir: &Path, device: &dyn GraphicsDevice) -> Star
     let observed_pipelines = load_observed_manifest(cache_dir, &identity);
 
     StartupCacheData {
-        loaded_vkcache_bytes,
-        loaded_vkcache_digest,
+        loaded_vkcache_bytes: vk_info.loaded_bytes,
+        loaded_vkcache_digest: vk_info.loaded_vkcache_digest,
+        loaded_vkcache_shards: vk_info.shard_state,
         warm_winners,
         observed_pipelines,
     }

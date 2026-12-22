@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 
+use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -85,7 +86,7 @@ impl Tier1PipelineResolver {
         } else {
             TimestampQueryMode::Unsupported
         };
-        let startup = config
+        let mut startup = config
             .cache_dir
             .as_deref()
             .map_or_else(StartupCacheData::default, |dir| {
@@ -104,7 +105,8 @@ impl Tier1PipelineResolver {
             digest_winners(&startup.warm_winners),
             digest_observed_manifest(&startup.observed_pipelines),
             digest_observed_manifest_with_hits(&startup.observed_pipelines),
-        );
+        )
+        .with_vkcache_shards(std::mem::take(&mut startup.loaded_vkcache_shards));
         let disk_cache_saved_bytes = Latest::new(0);
         let cache = Arc::new(
             CacheStore::spawn(
@@ -123,6 +125,7 @@ impl Tier1PipelineResolver {
                     cache_dir: cache_dir.clone(),
                     target_fingerprint,
                     persist_state,
+                    pending_vk_deltas: VecDeque::new(),
                     winners: cache.winners_reader(),
                     cache: Arc::clone(&cache),
                     saved_bytes: disk_cache_saved_bytes,

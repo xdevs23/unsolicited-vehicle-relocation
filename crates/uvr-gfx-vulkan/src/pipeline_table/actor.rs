@@ -32,12 +32,16 @@ pub(super) struct PipelineTableActor {
 }
 
 impl PipelineTableActor {
-    pub(super) fn new(bundles: PipelineBundleTable, retired_count: Arc<AtomicUsize>) -> Self {
+    pub(super) fn new(
+        bundles: PipelineBundleTable,
+        retired_count: Arc<AtomicUsize>,
+        cache_control: bool,
+    ) -> Self {
         Self {
             state: PipelineTableState::new(),
             bundles,
             retired_count,
-            scheduler: PinScheduler::new(),
+            scheduler: PinScheduler::new(cache_control),
             resources_destroyed: false,
         }
     }
@@ -208,7 +212,8 @@ impl PipelineTableActor {
         layout_handle: PipelineLayoutHandle,
         library_handles: &[PipelineLibraryHandle],
         worker_cache: Option<WorkerCache>,
-        pinned_seed_id: Option<u64>,
+        pinned_base_seed_id: Option<u64>,
+        pinned_session_seed_id: Option<u64>,
         reply: ReplySender<ReadyPipelineDestroys>,
     ) -> Flow {
         let ready = self
@@ -216,9 +221,12 @@ impl PipelineTableActor {
             .stores
             .release_build_pins(layout_handle, library_handles);
         self.sync_retired_count();
-        let outcome = self
-            .scheduler
-            .release_build_pin(worker_cache, pinned_seed_id, ready);
+        let outcome = self.scheduler.release_build_pin(
+            worker_cache,
+            pinned_base_seed_id,
+            pinned_session_seed_id,
+            ready,
+        );
         self.finish_release_outcome(outcome, reply)
     }
 
@@ -226,12 +234,31 @@ impl PipelineTableActor {
         &mut self,
         merged_cache: Option<MergedExportCache>,
         remaining_workers: Vec<WorkerCache>,
-        pinned_seed_id: Option<u64>,
+        pinned_base_seed_id: Option<u64>,
+        pinned_session_seed_id: Option<u64>,
         reply: ReplySender<ReadyPipelineDestroys>,
     ) -> Flow {
-        let outcome =
-            self.scheduler
-                .release_cache_export(merged_cache, remaining_workers, pinned_seed_id);
+        let outcome = self.scheduler.release_cache_export(
+            merged_cache,
+            remaining_workers,
+            pinned_base_seed_id,
+            pinned_session_seed_id,
+        );
+        self.finish_release_outcome(outcome, reply)
+    }
+
+    fn handle_release_delta_export(
+        &mut self,
+        new_session_seed: Option<vk::PipelineCache>,
+        returned_workers: Vec<WorkerCache>,
+        pinned_prev_session_seed_id: Option<u64>,
+        reply: ReplySender<ReadyPipelineDestroys>,
+    ) -> Flow {
+        let outcome = self.scheduler.release_delta_export(
+            new_session_seed,
+            returned_workers,
+            pinned_prev_session_seed_id,
+        );
         self.finish_release_outcome(outcome, reply)
     }
 
@@ -359,24 +386,31 @@ impl Actor for PipelineTableActor {
             PipelineTableCommand::AcquireBuildPin {
                 layout_handle,
                 library_handles,
+                pin_caches,
                 reply,
             } => reply.send(self.scheduler.acquire_build_pin(
                 &mut self.state,
                 layout_handle,
                 &library_handles,
+                pin_caches,
             )),
+            PipelineTableCommand::CheckoutDeltaWorker { reply } => {
+                reply.send(self.scheduler.checkout_delta_worker());
+            }
             PipelineTableCommand::ReleaseBuildPin {
                 layout_handle,
                 library_handles,
                 worker_cache,
-                pinned_seed_id,
+                pinned_base_seed_id,
+                pinned_session_seed_id,
                 reply,
             } => {
                 return self.handle_release_build_pin(
                     layout_handle,
                     &library_handles,
                     worker_cache,
-                    pinned_seed_id,
+                    pinned_base_seed_id,
+                    pinned_session_seed_id,
                     reply,
                 );
             }
@@ -390,13 +424,31 @@ impl Actor for PipelineTableActor {
             PipelineTableCommand::ReleaseCacheExport {
                 merged_cache,
                 remaining_workers,
-                pinned_seed_id,
+                pinned_base_seed_id,
+                pinned_session_seed_id,
                 reply,
             } => {
                 return self.handle_release_cache_export(
                     merged_cache,
                     remaining_workers,
-                    pinned_seed_id,
+                    pinned_base_seed_id,
+                    pinned_session_seed_id,
+                    reply,
+                );
+            }
+            PipelineTableCommand::AcquireDeltaExport { reply } => {
+                self.scheduler.acquire_delta_export(reply);
+            }
+            PipelineTableCommand::ReleaseDeltaExport {
+                new_session_seed,
+                returned_workers,
+                pinned_prev_session_seed_id,
+                reply,
+            } => {
+                return self.handle_release_delta_export(
+                    new_session_seed,
+                    returned_workers,
+                    pinned_prev_session_seed_id,
                     reply,
                 );
             }

@@ -23,6 +23,13 @@ pub struct ResolvedDevicePlan {
     pub enable_v13: bool,
 }
 
+impl ResolvedDevicePlan {
+    #[must_use]
+    pub(crate) const fn supports_pipeline_cache_control(&self) -> bool {
+        self.enable_v13 && self.vk13.pipeline_creation_cache_control == vk::TRUE
+    }
+}
+
 struct ExtensionBuilder {
     names: Vec<&'static CStr>,
     extensions: DeviceExtensionSet,
