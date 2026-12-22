@@ -3,13 +3,14 @@
 use std::sync::Arc;
 
 use uvr_gfx_core::{
-    CompiledShaderStage, ContentDigest, DrawVariantKey, GfxError, GraphicsDevice,
+    CompiledShaderStage, ContentDigest, DrawVariantKey, GfxError, GpuFeatureFlags, GraphicsDevice,
     PipelineErrorKind, PipelineHandle, PipelineLayoutHandle, PipelineLibraryHandle,
     PipelineLibraryPart, PipelineLinkMode, PipelineStateDescriptor, PixelFormat, ShaderStage,
     StageBytecodeRef,
 };
 use uvr_shader_core::{
-    IrModule, LoweringProfile, OptimizationProfile, ShaderStageTools, optimize_module,
+    FragmentOutputTypes, IrModule, LoweringProfile, OptimizationProfile, RectListVaryingDesc,
+    ShaderStageTools, optimize_module,
 };
 
 use crate::cache_actor::{CacheStore, map_actor_ask_error};
@@ -17,6 +18,7 @@ use crate::compile::{emit_stage_with_profile, lift_stage};
 use crate::cost_model::{IrCharacteristics, Tier2Candidate, scan_ir_characteristics};
 use crate::inline_samplers::rewrite_pipeline_inline_samplers;
 use crate::keys::stage_cache_key;
+use crate::rectlist_stage::{build_rectlist_geometry_stage, needs_rectlist_geometry_stage};
 use crate::winners_codec::Tier2Strategy;
 use crate::worker_types::Tier2Job;
 
@@ -159,6 +161,33 @@ impl Drop for TempLibraryGuard<'_> {
     }
 }
 
+fn maybe_append_rectlist_gs(
+    env: &Tier2BuildEnv,
+    template: &Tier2BuildTemplate,
+    vs_outputs: &[RectListVaryingDesc],
+    ps_flat_inputs: &[u32],
+    relowered: &mut Vec<CompiledShaderStage>,
+) -> Result<(), GfxError> {
+    if let Tier2TemplateKind::Graphics { variant, .. } = &template.kind
+        && needs_rectlist_geometry_stage(
+            &template.desc,
+            variant,
+            template
+                .stage_sources
+                .iter()
+                .any(|s| s.stage == ShaderStage::Geometry),
+            env.device
+                .capabilities()
+                .features
+                .contains(GpuFeatureFlags::GEOMETRY_SHADER),
+        )
+    {
+        let (_, gs_stage) = build_rectlist_geometry_stage(&env.tools, vs_outputs, ps_flat_inputs)?;
+        relowered.push(gs_stage);
+    }
+    Ok(())
+}
+
 fn reoptimize_and_emit_stages(
     env: &Tier2BuildEnv,
     template: &Tier2BuildTemplate,
@@ -207,6 +236,8 @@ fn reoptimize_and_emit_stages(
     let dual_src_blend = template.dual_src_blend();
 
     let mut relowered = Vec::with_capacity(template.stage_sources.len());
+    let mut vs_outputs: Vec<RectListVaryingDesc> = Vec::new();
+    let mut ps_flat_inputs: Vec<u32> = Vec::new();
     for ((src, &module), lifted) in template
         .stage_sources
         .iter()
@@ -226,6 +257,11 @@ fn reoptimize_and_emit_stages(
         let stage_dual_src = src.stage == ShaderStage::Fragment && dual_src_blend;
         let mut stage_profile = candidate.profile.sanitized();
         stage_profile.target = stage_profile.target.with_dual_src_blend(stage_dual_src);
+        stage_profile.fragment_output_types = if src.stage == ShaderStage::Fragment {
+            FragmentOutputTypes::from_pixel_formats(template.color_formats())
+        } else {
+            FragmentOutputTypes::default()
+        };
         let stage_profile = stage_profile.sanitized();
         let stage_ref = StageBytecodeRef {
             stage: src.stage,
@@ -239,8 +275,14 @@ fn reoptimize_and_emit_stages(
             &optimized,
             lifted.vertex_inputs.clone(),
         )?;
+        if src.stage == ShaderStage::Vertex {
+            vs_outputs = compiled.vs_outputs;
+        } else if src.stage == ShaderStage::Fragment {
+            ps_flat_inputs = compiled.ps_flat_inputs;
+        }
         relowered.push(compiled.stage);
     }
+    maybe_append_rectlist_gs(env, template, &vs_outputs, &ps_flat_inputs, &mut relowered)?;
     Ok((relowered, ir_chars))
 }
 
@@ -273,9 +315,13 @@ fn link_tier2_gpl(
                 stage: ShaderStage::Vertex,
             },
         })?;
+    let gs_stage = relowered
+        .iter()
+        .find(|s| s.stage == ShaderStage::Geometry)
+        .cloned();
     let pr_part = PipelineLibraryPart::PreRasterization {
         vertex: vs_stage.clone(),
-        geometry: None,
+        geometry: gs_stage,
         rasterizer,
         topology_class: template.desc.topology_class,
     };

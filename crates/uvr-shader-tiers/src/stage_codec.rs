@@ -6,7 +6,10 @@ use uvr_gfx_core::{
     CompareOp, CompiledShaderStage, ContentDigest, GfxError, ImageComponentType, ImageViewKind,
     SamplerAddressMode, SamplerBorderColor, SamplerDesc, SamplerFilter, ShaderStage,
 };
-use uvr_shader_core::{BindingCount, ResourceBinding, ResourceKind, VertexInputSemantic};
+use uvr_shader_core::{
+    BindingCount, RectListVaryingDesc, ResourceBinding, ResourceKind, ScalarType,
+    VertexInputSemantic,
+};
 
 use crate::bin_io::{BinReader, BinWriter};
 use crate::compile::CompiledStageEntry;
@@ -280,6 +283,23 @@ pub(crate) fn decode_pre_remap_bindings(
     Ok(entries)
 }
 
+const fn varying_scalar_tag(scalar: ScalarType) -> u8 {
+    match scalar {
+        ScalarType::U16 | ScalarType::U32 => 1,
+        ScalarType::I16 | ScalarType::I32 => 2,
+        _ => 0,
+    }
+}
+
+const fn varying_scalar_from_tag(tag: u8) -> Option<ScalarType> {
+    match tag {
+        0 => Some(ScalarType::F32),
+        1 => Some(ScalarType::U32),
+        2 => Some(ScalarType::I32),
+        _ => None,
+    }
+}
+
 pub(crate) fn encode_compiled_stage(
     w: &mut BinWriter,
     entry: &CompiledStageEntry,
@@ -314,6 +334,16 @@ pub(crate) fn encode_compiled_stage(
         w.write_str(&vi.semantic_name)?;
         w.write_u32(vi.semantic_index);
         w.write_u32(vi.register);
+    }
+    w.write_len(entry.vs_outputs.len())?;
+    for out in &entry.vs_outputs {
+        w.write_u32(out.location);
+        w.write_u8(varying_scalar_tag(out.scalar));
+        w.write_bool(out.flat);
+    }
+    w.write_len(entry.ps_flat_inputs.len())?;
+    for &loc in &entry.ps_flat_inputs {
+        w.write_u32(loc);
     }
     for dim in entry.workgroup_size {
         w.write_u32(dim);
@@ -366,6 +396,24 @@ pub(crate) fn decode_compiled_stage(
             register: r.read_u32()?,
         });
     }
+    let vs_out_count = r.read_len()?;
+    let mut vs_outputs = Vec::new();
+    for _ in 0..vs_out_count {
+        let location = r.read_u32()?;
+        let scalar =
+            varying_scalar_from_tag(r.read_u8()?).ok_or(CacheDecodeFailure::PayloadMalformed)?;
+        let flat = r.read_bool()?;
+        vs_outputs.push(RectListVaryingDesc {
+            location,
+            scalar,
+            flat,
+        });
+    }
+    let ps_flat_count = r.read_len()?;
+    let mut ps_flat_inputs = Vec::new();
+    for _ in 0..ps_flat_count {
+        ps_flat_inputs.push(r.read_u32()?);
+    }
     let workgroup_size = [r.read_u32()?, r.read_u32()?, r.read_u32()?];
     Ok(CompiledStageEntry {
         stage: CompiledShaderStage {
@@ -380,6 +428,8 @@ pub(crate) fn decode_compiled_stage(
         image_component_types,
         image_view_kinds,
         vertex_inputs,
+        vs_outputs,
+        ps_flat_inputs,
         workgroup_size,
     })
 }

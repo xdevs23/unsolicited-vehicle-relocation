@@ -115,6 +115,8 @@ fn lift_fragment(
             vertex_inputs: Vec::new(),
             fragment_attr_locations,
             mesh: None,
+            ps_stage: None,
+            vs_stage: None,
         },
         user_sgpr_layout: UserSgprLayout::default(),
         content_digest: [0x33; 32],
@@ -181,6 +183,7 @@ fn decodes_v_interp_f16_including_attr_bits_overlapping_reserved_src9_and_litera
         Gfx10InstKind::VintrpF16(VintrpF16Args {
             op: VintrpF16Op::P1ll,
             vdst: 11,
+            vsrc: Some(0),
             attr: 17,
             attr_chan: 3,
             high: false,
@@ -194,6 +197,7 @@ fn decodes_v_interp_f16_including_attr_bits_overlapping_reserved_src9_and_litera
         Gfx10InstKind::VintrpF16(VintrpF16Args {
             op: VintrpF16Op::P1lv,
             vdst: 12,
+            vsrc: Some(0),
             attr: 63,
             attr_chan: 3,
             high: false,
@@ -207,6 +211,7 @@ fn decodes_v_interp_f16_including_attr_bits_overlapping_reserved_src9_and_litera
         Gfx10InstKind::VintrpF16(VintrpF16Args {
             op: VintrpF16Op::P2,
             vdst: 16,
+            vsrc: Some(1),
             attr: 7,
             attr_chan: 1,
             high: true,

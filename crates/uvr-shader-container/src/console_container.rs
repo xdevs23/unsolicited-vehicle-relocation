@@ -1,44 +1,39 @@
 // SPDX-License-Identifier: MIT
 
-use std::io::Read;
-
-use flate2::read::ZlibDecoder;
 use uvr_shader_core::{
-    ContainerErrorKind, DecodedContainer, MeshContract, RegisterContract, ShaderError, ShaderStage,
-    UserSgprLayout, WaveSize,
+    ContainerErrorKind, DecodedContainer, MeshContract, PsStageContract, RegisterContract,
+    ShaderError, ShaderStage, UserSgprLayout, VsStageContract, WaveSize,
 };
 
+use crate::console_xbch::{InnerBinary, inflate_xbch, locate_inner_binary};
 use crate::fssm_mesh::extract_mesh_fssm;
+use crate::fssm_stage_data::{
+    apply_ps_export_patches, parse_compute_workgroup_size, parse_ps_stage_data,
+    parse_vs_stage_data, resolve_stage_record_offset, wave_size_from_record_flags,
+};
 use crate::fssm_user_data::parse_fssm_user_data;
-use crate::io::{XDAT_MAGIC, invalid, read_u32, read_u64, read_usize_u32};
+use crate::io::{XDAT_MAGIC, invalid, read_u32, read_u64};
 
 const DXIL_MAGIC: &[u8; 4] = b"DXIL";
-const XBCH_MAGIC: &[u8; 4] = b"XBCH";
 const FSSM_MAGIC: &[u8; 4] = b"FSSM";
 
 const DXIL_HEADER_LEN: usize = 24;
 const INNER_XDAT_OFFSET: usize = 24;
-const INNER_XDAT_HEADER_LEN: usize = 12;
-const INNER_XDAT_ENTRIES_OFFSET: usize = INNER_XDAT_OFFSET + INNER_XDAT_HEADER_LEN;
-const INNER_XDAT_ENTRY_LEN: usize = 12;
-
-const XDAT_TAG_FSSM: u32 = 0x0C;
-const XDAT_TAG_XBCH: u32 = 0x0D;
-
-const XBCH_HEADER_LEN: usize = 24;
-const XBCH_SUPPORTED_VERSION: u32 = 3;
 
 pub(crate) const FSSM_PREFIX_LEN: usize = 0x10;
+pub(crate) const FSSM_SLOT_TABLE_MIN_LEN: usize = 0x60;
 const FSSM_HEADER_LEN: usize = 0xF0;
 const FSSM_SUPPORTED_VERSION: u32 = 0x0101;
 pub(crate) const FSSM_CODE_END_SENTINEL: u64 = 0xDEAD_BEEF_DEAD_BEEF;
 pub(crate) const FSSM_DEFAULT_RECORD_OFFSET: usize = 0xC0;
 pub(crate) const MESH_USER_SGPR_BASE: u8 = 8;
 pub(crate) const MAX_SGPR_COUNT: u8 = 106;
-const FSSM_PROLOGUE_LEN: usize = 0x28;
-const FSSM_GFX_USER_SGPR_OFFSET: usize = 0xD4;
-const FSSM_COMPUTE_RSRC2_OFFSET: usize = 0x138;
-const FSSM_COMPUTE_RSRC2_END: usize = 0x140;
+pub(crate) const FSSM_CODE_HEADER_LEN: usize = 0x18;
+const FSSM_RECORD_FLAGS_REL: usize = 0x14;
+const FSSM_RECORD_MIN_END_REL: usize = 0x30;
+const FSSM_RECORD_STAGE_DATA_REL: usize = 0x54;
+const FSSM_COMPUTE_RSRC2_STAGE_REL: usize = 0x24;
+const FSSM_COMPUTE_RSRC2_STAGE_END: usize = 0x2C;
 
 const DEFAULT_USER_SGPR_COUNT: u8 = 16;
 const MAX_COMPUTE_USER_SGPR_COUNT: u8 = 16;
@@ -54,11 +49,8 @@ pub(crate) struct FssmRegisterMetadata {
     pub(crate) workgroup_id_enables: [bool; 3],
     pub(crate) user_sgpr_layout: UserSgprLayout,
     pub(crate) mesh: Option<MeshContract>,
-}
-
-enum InnerBinary<'a> {
-    CompressedXbch(&'a [u8], usize),
-    UncompressedFssm(&'a [u8], usize),
+    pub(crate) ps_stage: Option<PsStageContract>,
+    pub(crate) vs_stage: Option<VsStageContract>,
 }
 
 fn parse_dxil_stage(program_version: u32, offset: usize) -> Result<ShaderStage, ShaderError> {
@@ -75,240 +67,215 @@ fn parse_dxil_stage(program_version: u32, offset: usize) -> Result<ShaderStage, 
     }
 }
 
-fn locate_inner_binary(data: &[u8], base_offset: usize) -> Result<InnerBinary<'_>, ShaderError> {
-    if data.len() < INNER_XDAT_ENTRIES_OFFSET {
+fn parse_fssm_compute_metadata(
+    fssm: &[u8],
+    record_offset: usize,
+    stage_start: usize,
+    code_off: usize,
+    wave_size: WaveSize,
+    base_offset: usize,
+) -> Result<FssmRegisterMetadata, ShaderError> {
+    let rsrc2_end = stage_start.checked_add(FSSM_COMPUTE_RSRC2_STAGE_END);
+    if !rsrc2_end.is_some_and(|end| end <= code_off && end <= fssm.len()) {
+        let user_sgpr_layout = parse_fssm_user_data(
+            fssm,
+            ShaderStage::Compute,
+            DEFAULT_USER_SGPR_COUNT,
+            record_offset,
+            code_off,
+            base_offset,
+        )?;
+        return Ok(FssmRegisterMetadata {
+            user_sgpr_count: DEFAULT_USER_SGPR_COUNT,
+            input_vgpr_count: DEFAULT_COMPUTE_INPUT_VGPR_COUNT,
+            wave_size,
+            workgroup_size: [1, 1, 1],
+            workgroup_id_enables: [false; 3],
+            user_sgpr_layout,
+            mesh: None,
+            ps_stage: None,
+            vs_stage: None,
+        });
+    }
+    let rsrc2_off = stage_start + FSSM_COMPUTE_RSRC2_STAGE_REL;
+    let rsrc2 = read_u32(fssm, rsrc2_off, base_offset)?;
+    let user_sgpr_count = ((rsrc2 >> 1) & 0x1F).to_le_bytes()[0];
+    if user_sgpr_count > MAX_COMPUTE_USER_SGPR_COUNT {
         return Err(invalid(
-            base_offset.saturating_add(INNER_XDAT_OFFSET),
-            ContainerErrorKind::TruncatedHeader,
-        ));
-    }
-    let entry_count = read_usize_u32(data, INNER_XDAT_OFFSET + 4, base_offset)?;
-    let table_offset = read_usize_u32(data, INNER_XDAT_OFFSET + 8, base_offset)?;
-    let table_bytes = entry_count
-        .checked_mul(INNER_XDAT_ENTRY_LEN)
-        .ok_or_else(|| {
-            invalid(
-                base_offset.saturating_add(INNER_XDAT_OFFSET + 4),
-                ContainerErrorKind::MalformedHeader,
-            )
-        })?;
-    if table_offset < INNER_XDAT_ENTRIES_OFFSET {
-        return Err(invalid(
-            base_offset.saturating_add(INNER_XDAT_OFFSET + 8),
-            ContainerErrorKind::MalformedHeader,
-        ));
-    }
-    let table_end = table_offset.checked_add(table_bytes).ok_or_else(|| {
-        invalid(
-            base_offset.saturating_add(INNER_XDAT_OFFSET + 8),
-            ContainerErrorKind::MalformedHeader,
-        )
-    })?;
-    if table_end > data.len() {
-        return Err(invalid(
-            base_offset.saturating_add(INNER_XDAT_OFFSET + 8),
-            ContainerErrorKind::TruncatedHeader,
-        ));
-    }
-
-    let mut xbch: Option<(&[u8], usize)> = None;
-    let mut fssm: Option<(&[u8], usize)> = None;
-    for idx in 0..entry_count {
-        let entry_pos = table_offset + idx * INNER_XDAT_ENTRY_LEN;
-        let tag = read_u32(data, entry_pos, base_offset)?;
-        let entry_offset = read_usize_u32(data, entry_pos + 4, base_offset)?;
-        let entry_size = read_usize_u32(data, entry_pos + 8, base_offset)?;
-        let entry_end = entry_offset.checked_add(entry_size).ok_or_else(|| {
-            invalid(
-                base_offset.saturating_add(entry_pos + 4),
-                ContainerErrorKind::MalformedHeader,
-            )
-        })?;
-        if entry_end > data.len() {
-            return Err(invalid(
-                base_offset.saturating_add(entry_pos + 4),
-                ContainerErrorKind::TruncatedHeader,
-            ));
-        }
-        let slice = &data[entry_offset..entry_end];
-        let abs_offset = base_offset.saturating_add(entry_offset);
-        match tag {
-            XDAT_TAG_XBCH => {
-                if xbch.is_some() {
-                    return Err(invalid(
-                        base_offset.saturating_add(entry_pos),
-                        ContainerErrorKind::MalformedHeader,
-                    ));
-                }
-                xbch = Some((slice, abs_offset));
-            }
-            XDAT_TAG_FSSM => {
-                if fssm.is_some() {
-                    return Err(invalid(
-                        base_offset.saturating_add(entry_pos),
-                        ContainerErrorKind::MalformedHeader,
-                    ));
-                }
-                fssm = Some((slice, abs_offset));
-            }
-            _ => {}
-        }
-    }
-
-    if let Some((slice, off)) = xbch {
-        Ok(InnerBinary::CompressedXbch(slice, off))
-    } else if let Some((slice, off)) = fssm {
-        Ok(InnerBinary::UncompressedFssm(slice, off))
-    } else {
-        Err(invalid(
-            base_offset.saturating_add(INNER_XDAT_OFFSET),
-            ContainerErrorKind::UnsupportedChunk,
-        ))
-    }
-}
-
-fn inflate_xbch(xbch: &[u8], base_offset: usize) -> Result<Vec<u8>, ShaderError> {
-    if xbch.len() < XBCH_HEADER_LEN {
-        return Err(invalid(base_offset, ContainerErrorKind::TruncatedHeader));
-    }
-    if &xbch[0..4] != XBCH_MAGIC {
-        return Err(invalid(base_offset, ContainerErrorKind::InvalidMagic));
-    }
-    let version = read_u32(xbch, 4, base_offset)?;
-    if version != XBCH_SUPPORTED_VERSION {
-        return Err(invalid(
-            base_offset.saturating_add(4),
-            ContainerErrorKind::UnsupportedVersion { version },
-        ));
-    }
-    let compressed_size = usize::try_from(read_u64(xbch, 8, base_offset)?).map_err(|_| {
-        invalid(
-            base_offset.saturating_add(8),
-            ContainerErrorKind::MalformedHeader,
-        )
-    })?;
-    if compressed_size != xbch.len() - XBCH_HEADER_LEN {
-        return Err(invalid(
-            base_offset.saturating_add(8),
+            base_offset.saturating_add(rsrc2_off),
             ContainerErrorKind::MalformedHeader,
         ));
     }
-    let uncompressed_u64 = read_u64(xbch, 16, base_offset)?;
-    let expected_len = usize::try_from(uncompressed_u64).map_err(|_| {
-        invalid(
-            base_offset.saturating_add(16),
-            ContainerErrorKind::MalformedHeader,
-        )
-    })?;
-    let limit = uncompressed_u64.checked_add(1).ok_or_else(|| {
-        invalid(
-            base_offset.saturating_add(16),
-            ContainerErrorKind::MalformedHeader,
-        )
-    })?;
-
-    let mut limited = ZlibDecoder::new(&xbch[XBCH_HEADER_LEN..]).take(limit);
-    let mut inflated = Vec::new();
-    let read_len = limited.read_to_end(&mut inflated).map_err(|_| {
-        invalid(
-            base_offset.saturating_add(XBCH_HEADER_LEN),
-            ContainerErrorKind::MalformedHeader,
-        )
-    })?;
-    if read_len != expected_len {
-        return Err(invalid(
-            base_offset.saturating_add(16),
-            ContainerErrorKind::MalformedHeader,
-        ));
-    }
-    Ok(inflated)
+    let workgroup_id_enables = [
+        ((rsrc2 >> 7) & 1) != 0,
+        ((rsrc2 >> 8) & 1) != 0,
+        ((rsrc2 >> 9) & 1) != 0,
+    ];
+    let tidig_comp_cnt = ((rsrc2 >> 11) & 3).to_le_bytes()[0];
+    let input_vgpr_count = tidig_comp_cnt.saturating_add(1).min(3);
+    let workgroup_size = parse_compute_workgroup_size(fssm, stage_start, code_off, base_offset)?;
+    let user_sgpr_layout = parse_fssm_user_data(
+        fssm,
+        ShaderStage::Compute,
+        user_sgpr_count,
+        record_offset,
+        code_off,
+        base_offset,
+    )?;
+    Ok(FssmRegisterMetadata {
+        user_sgpr_count,
+        input_vgpr_count,
+        wave_size,
+        workgroup_size,
+        workgroup_id_enables,
+        user_sgpr_layout,
+        mesh: None,
+        ps_stage: None,
+        vs_stage: None,
+    })
 }
 
 fn parse_fssm_register_metadata(
     fssm: &[u8],
     stage: ShaderStage,
+    record_offset: usize,
     code_off: usize,
     base_offset: usize,
 ) -> Result<FssmRegisterMetadata, ShaderError> {
-    if stage == ShaderStage::Compute {
-        if code_off < FSSM_COMPUTE_RSRC2_END || fssm.len() < FSSM_COMPUTE_RSRC2_END {
-            let user_sgpr_layout = parse_fssm_user_data(
-                fssm,
-                stage,
-                DEFAULT_USER_SGPR_COUNT,
-                FSSM_DEFAULT_RECORD_OFFSET,
-                code_off,
-                base_offset,
-            )?;
-            return Ok(FssmRegisterMetadata {
-                user_sgpr_count: DEFAULT_USER_SGPR_COUNT,
-                input_vgpr_count: DEFAULT_COMPUTE_INPUT_VGPR_COUNT,
-                wave_size: WaveSize::Wave32,
-                workgroup_size: [1, 1, 1],
-                workgroup_id_enables: [false; 3],
-                user_sgpr_layout,
-                mesh: None,
-            });
-        }
-        let rsrc2 = read_u32(fssm, FSSM_COMPUTE_RSRC2_OFFSET, base_offset)?;
-        let user_sgpr_count = ((rsrc2 >> 1) & 0x1F).to_le_bytes()[0];
-        if user_sgpr_count > MAX_COMPUTE_USER_SGPR_COUNT {
-            return Err(invalid(
-                base_offset.saturating_add(FSSM_COMPUTE_RSRC2_OFFSET),
+    let flags_off = record_offset + FSSM_RECORD_FLAGS_REL;
+    let flags = read_u32(fssm, flags_off, base_offset)?;
+    let wave_size = wave_size_from_record_flags(flags);
+    let stage_start = record_offset
+        .checked_add(FSSM_RECORD_STAGE_DATA_REL)
+        .ok_or_else(|| {
+            invalid(
+                base_offset.saturating_add(record_offset),
                 ContainerErrorKind::MalformedHeader,
-            ));
-        }
-        let workgroup_id_enables = [
-            ((rsrc2 >> 7) & 1) != 0,
-            ((rsrc2 >> 8) & 1) != 0,
-            ((rsrc2 >> 9) & 1) != 0,
-        ];
-        let tidig_comp_cnt = ((rsrc2 >> 11) & 3).to_le_bytes()[0];
-        let input_vgpr_count = tidig_comp_cnt.saturating_add(1).min(3);
-        let user_sgpr_layout = parse_fssm_user_data(
+            )
+        })?;
+
+    if stage == ShaderStage::Compute {
+        return parse_fssm_compute_metadata(
             fssm,
-            stage,
-            user_sgpr_count,
-            FSSM_DEFAULT_RECORD_OFFSET,
+            record_offset,
+            stage_start,
             code_off,
+            wave_size,
             base_offset,
-        )?;
-        return Ok(FssmRegisterMetadata {
-            user_sgpr_count,
-            input_vgpr_count,
-            wave_size: WaveSize::Wave32,
-            workgroup_size: [1, 1, 1],
-            workgroup_id_enables,
-            user_sgpr_layout,
-            mesh: None,
-        });
+        );
     }
 
-    let word = read_u32(fssm, FSSM_GFX_USER_SGPR_OFFSET, base_offset)?;
-    let user_sgpr_count = ((word >> 16) & 0xFF).to_le_bytes()[0];
+    let user_sgpr_count = ((flags >> 16) & 0xFF).to_le_bytes()[0];
     if user_sgpr_count > MAX_GFX_USER_SGPR_COUNT {
         return Err(invalid(
-            base_offset.saturating_add(FSSM_GFX_USER_SGPR_OFFSET),
+            base_offset.saturating_add(flags_off),
             ContainerErrorKind::MalformedHeader,
         ));
     }
+    let ps_stage = if stage == ShaderStage::Fragment {
+        parse_ps_stage_data(fssm, stage_start, code_off, base_offset)?
+    } else {
+        None
+    };
+    let vs_stage = if stage == ShaderStage::Vertex {
+        parse_vs_stage_data(
+            fssm,
+            record_offset,
+            flags,
+            stage_start,
+            code_off,
+            base_offset,
+        )?
+    } else {
+        None
+    };
     let user_sgpr_layout = parse_fssm_user_data(
         fssm,
         stage,
         user_sgpr_count,
-        FSSM_DEFAULT_RECORD_OFFSET,
+        record_offset,
         code_off,
         base_offset,
     )?;
     Ok(FssmRegisterMetadata {
         user_sgpr_count,
         input_vgpr_count: DEFAULT_INPUT_VGPR_COUNT,
-        wave_size: WaveSize::Wave32,
+        wave_size,
         workgroup_size: [1, 1, 1],
         workgroup_id_enables: [false; 3],
         user_sgpr_layout,
         mesh: None,
+        ps_stage,
+        vs_stage,
     })
+}
+
+fn resolve_fssm_code_range(
+    fssm: &[u8],
+    record_offset: usize,
+    base_offset: usize,
+) -> Result<(usize, usize, usize), ShaderError> {
+    let record_min_end = record_offset
+        .checked_add(FSSM_RECORD_MIN_END_REL)
+        .ok_or_else(|| {
+            invalid(
+                base_offset.saturating_add(record_offset),
+                ContainerErrorKind::MalformedHeader,
+            )
+        })?;
+    if record_min_end > fssm.len() {
+        return Err(invalid(
+            base_offset.saturating_add(record_offset),
+            ContainerErrorKind::TruncatedHeader,
+        ));
+    }
+    let code_off_rel =
+        usize::try_from(read_u64(fssm, record_offset, base_offset)?).map_err(|_| {
+            invalid(
+                base_offset.saturating_add(record_offset),
+                ContainerErrorKind::MalformedHeader,
+            )
+        })?;
+    let code_size =
+        usize::try_from(read_u64(fssm, record_offset + 8, base_offset)?).map_err(|_| {
+            invalid(
+                base_offset.saturating_add(record_offset + 8),
+                ContainerErrorKind::MalformedHeader,
+            )
+        })?;
+    let code_file_start = FSSM_PREFIX_LEN.checked_add(code_off_rel).ok_or_else(|| {
+        invalid(
+            base_offset.saturating_add(record_offset),
+            ContainerErrorKind::MalformedHeader,
+        )
+    })?;
+    let code_end = code_file_start.checked_add(code_size).ok_or_else(|| {
+        invalid(
+            base_offset.saturating_add(record_offset + 8),
+            ContainerErrorKind::MalformedHeader,
+        )
+    })?;
+    if code_end > fssm.len() {
+        return Err(invalid(
+            base_offset.saturating_add(record_offset + 8),
+            ContainerErrorKind::TruncatedHeader,
+        ));
+    }
+    let isa_start = code_file_start
+        .checked_add(FSSM_CODE_HEADER_LEN)
+        .ok_or_else(|| {
+            invalid(
+                base_offset.saturating_add(record_offset),
+                ContainerErrorKind::MalformedHeader,
+            )
+        })?;
+    if isa_start >= code_end || !(code_end - isa_start).is_multiple_of(4) {
+        return Err(invalid(
+            base_offset.saturating_add(record_offset),
+            ContainerErrorKind::MalformedHeader,
+        ));
+    }
+    Ok((code_file_start, isa_start, code_end))
 }
 
 fn extract_fssm_metadata(
@@ -359,61 +326,17 @@ fn extract_fssm_metadata(
         return extract_mesh_fssm(fssm, base_offset);
     }
 
-    let code_off = usize::try_from(read_u64(fssm, 0xC0, base_offset)?).map_err(|_| {
-        invalid(
-            base_offset.saturating_add(0xC0),
-            ContainerErrorKind::MalformedHeader,
-        )
-    })?;
-    let code_size = usize::try_from(read_u64(fssm, 0xC8, base_offset)?).map_err(|_| {
-        invalid(
-            base_offset.saturating_add(0xC8),
-            ContainerErrorKind::MalformedHeader,
-        )
-    })?;
-    let code_end_raw = read_u64(fssm, 0xE8, base_offset)?;
-    let code_end = if code_end_raw == FSSM_CODE_END_SENTINEL {
-        code_off.checked_add(code_size).ok_or_else(|| {
-            invalid(
-                base_offset.saturating_add(0xC8),
-                ContainerErrorKind::MalformedHeader,
-            )
-        })?
-    } else {
-        usize::try_from(code_end_raw).map_err(|_| {
-            invalid(
-                base_offset.saturating_add(0xE8),
-                ContainerErrorKind::MalformedHeader,
-            )
-        })?
-    };
-
-    if code_end < code_off {
-        return Err(invalid(
-            base_offset.saturating_add(0xE8),
-            ContainerErrorKind::MalformedHeader,
-        ));
+    let record_offset = resolve_stage_record_offset(fssm, stage, base_offset)?;
+    let (code_off, isa_start, code_end) =
+        resolve_fssm_code_range(fssm, record_offset, base_offset)?;
+    let metadata = parse_fssm_register_metadata(fssm, stage, record_offset, code_off, base_offset)?;
+    let mut isa = fssm[isa_start..code_end].to_vec();
+    if stage == ShaderStage::Fragment
+        && let Some(stage_start) = record_offset.checked_add(FSSM_RECORD_STAGE_DATA_REL)
+    {
+        apply_ps_export_patches(fssm, stage_start, code_off, &mut isa, base_offset)?;
     }
-    if code_end > fssm.len() {
-        return Err(invalid(
-            base_offset.saturating_add(0xE8),
-            ContainerErrorKind::TruncatedHeader,
-        ));
-    }
-    let isa_start = code_off.checked_add(FSSM_PROLOGUE_LEN).ok_or_else(|| {
-        invalid(
-            base_offset.saturating_add(0xC0),
-            ContainerErrorKind::MalformedHeader,
-        )
-    })?;
-    if isa_start >= code_end || !(code_end - isa_start).is_multiple_of(4) {
-        return Err(invalid(
-            base_offset.saturating_add(0xC0),
-            ContainerErrorKind::MalformedHeader,
-        ));
-    }
-    let metadata = parse_fssm_register_metadata(fssm, stage, code_off, base_offset)?;
-    Ok((fssm[isa_start..code_end].to_vec(), metadata))
+    Ok((isa, metadata))
 }
 
 pub fn decode_console_dxil(
@@ -465,6 +388,8 @@ pub fn decode_console_dxil(
             vertex_inputs: Vec::new(),
             fragment_attr_locations: Vec::new(),
             mesh: metadata.mesh,
+            ps_stage: metadata.ps_stage,
+            vs_stage: metadata.vs_stage,
         },
         user_sgpr_layout: metadata.user_sgpr_layout,
         content_digest,

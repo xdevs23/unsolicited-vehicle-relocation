@@ -418,6 +418,7 @@ fn folds_integer_bitor_identities_and_all_ones_saveexec() {
         bindings: Vec::new(),
         root_argument_layout: RootArgumentLayout::default(),
         mesh: None,
+        fragment_control: uvr_shader_core::FragmentExecutionControl::default(),
         blocks: vec![IrBlock {
             id: BlockId(0),
             instructions: vec![

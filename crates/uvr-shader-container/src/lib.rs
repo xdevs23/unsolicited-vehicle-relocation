@@ -2,8 +2,10 @@
 #![forbid(unsafe_code)]
 
 mod console_container;
+mod console_xbch;
 mod dxbc;
 mod fssm_mesh;
+mod fssm_stage_data;
 mod fssm_user_data;
 mod io;
 mod psv0;
@@ -18,6 +20,8 @@ mod tests_console_container;
 mod tests_console_container_errors;
 #[cfg(test)]
 mod tests_fssm_mesh;
+#[cfg(test)]
+mod tests_fssm_stage_data;
 #[cfg(test)]
 mod tests_fssm_user_data;
 #[cfg(test)]

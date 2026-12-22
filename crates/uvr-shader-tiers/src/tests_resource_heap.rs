@@ -76,6 +76,8 @@ impl ContainerDecoder for ResourceHeapComputeDecoder {
                 vertex_inputs: Vec::new(),
                 fragment_attr_locations: Vec::new(),
                 mesh: None,
+                ps_stage: None,
+                vs_stage: None,
             },
             user_sgpr_layout: UserSgprLayout::default(),
             content_digest: *blake3::hash(raw).as_bytes(),
@@ -128,6 +130,8 @@ impl ContainerDecoder for ResourceHeapGraphicsDecoder {
                 vertex_inputs: Vec::new(),
                 fragment_attr_locations: Vec::new(),
                 mesh: None,
+                ps_stage: None,
+                vs_stage: None,
             },
             user_sgpr_layout: UserSgprLayout::default(),
             content_digest: *blake3::hash(raw).as_bytes(),
@@ -174,6 +178,8 @@ fn sample_resource_heap_stage() -> CompiledStageEntry {
         image_component_types: BTreeMap::new(),
         image_view_kinds: BTreeMap::new(),
         vertex_inputs: Vec::new(),
+        vs_outputs: Vec::new(),
+        ps_flat_inputs: Vec::new(),
         workgroup_size: [64, 1, 1],
     }
 }

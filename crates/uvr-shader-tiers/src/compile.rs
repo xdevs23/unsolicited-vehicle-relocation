@@ -8,11 +8,12 @@ use uvr_gfx_core::{
     RootArgumentLayout, ShaderStage, StageBytecodeRef,
 };
 use uvr_shader_core::{
-    IrModule, LoweringProfile, LoweringTarget, ResourceBinding, ShaderStageTools,
+    IrModule, LoweringProfile, RectListVaryingDesc, ResourceBinding, ShaderStageTools,
     VertexInputSemantic,
 };
 
 pub use crate::layout_desc::{LayoutHeapCaps, build_pipeline_layout_desc};
+use crate::rectlist_stage::{extract_ps_flat_inputs, extract_vs_outputs};
 
 pub fn validate_graphics_stages(
     desc: &PipelineStateDescriptor,
@@ -111,6 +112,8 @@ pub struct CompiledStageEntry {
     pub image_component_types: BTreeMap<(u32, u32), ImageComponentType>,
     pub image_view_kinds: BTreeMap<(u32, u32), ImageViewKind>,
     pub vertex_inputs: Vec<VertexInputSemantic>,
+    pub vs_outputs: Vec<RectListVaryingDesc>,
+    pub ps_flat_inputs: Vec<u32>,
     pub workgroup_size: [u32; 3],
 }
 
@@ -219,19 +222,10 @@ pub fn emit_stage_with_profile(
         image_component_types: spv.image_component_types,
         image_view_kinds: spv.image_view_kinds,
         vertex_inputs,
+        vs_outputs: extract_vs_outputs(module),
+        ps_flat_inputs: extract_ps_flat_inputs(module),
         workgroup_size: module.workgroup_size,
     })
-}
-
-pub fn emit_stage(
-    tools: &ShaderStageTools,
-    target: &LoweringTarget,
-    stage_ref: StageBytecodeRef<'_>,
-    module: &IrModule,
-    vertex_inputs: Vec<VertexInputSemantic>,
-) -> Result<CompiledStageEntry, GfxError> {
-    let profile = LoweringProfile::from_target(*target);
-    emit_stage_with_profile(tools, &profile, stage_ref, module, vertex_inputs)
 }
 
 pub fn resolve_vertex_inputs(

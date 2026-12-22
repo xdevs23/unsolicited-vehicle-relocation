@@ -64,6 +64,8 @@ fn assert_scalar_read_rejected(words: &[u32], wave_size: WaveSize, label: &str) 
                 vertex_inputs: Vec::new(),
                 fragment_attr_locations: Vec::new(),
                 mesh: None,
+                ps_stage: None,
+                vs_stage: None,
             },
             user_sgpr_layout: layout,
             content_digest: [0x77; 32],

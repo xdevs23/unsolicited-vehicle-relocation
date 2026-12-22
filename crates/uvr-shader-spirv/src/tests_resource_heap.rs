@@ -152,6 +152,7 @@ pub(crate) fn heap_buffer_compute_module(
         ],
         root_argument_layout: RootArgumentLayout::default(),
         mesh: None,
+        fragment_control: uvr_shader_core::FragmentExecutionControl::default(),
         blocks: vec![IrBlock {
             id: BlockId(0),
             instructions: vec![
@@ -448,6 +449,7 @@ fn aliased_resource_heap_images_module() -> IrModule {
         ],
         root_argument_layout: RootArgumentLayout::default(),
         mesh: None,
+        fragment_control: uvr_shader_core::FragmentExecutionControl::default(),
         blocks: vec![IrBlock {
             id: BlockId(0),
             instructions,

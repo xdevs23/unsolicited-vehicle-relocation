@@ -284,6 +284,8 @@ pub(crate) fn extract_mesh_fssm(
             workgroup_id_enables: [false; 3],
             user_sgpr_layout,
             mesh: Some(mesh),
+            ps_stage: None,
+            vs_stage: None,
         },
     ))
 }

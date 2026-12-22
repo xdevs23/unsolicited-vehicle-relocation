@@ -189,6 +189,7 @@ fn build_subgroup_compute(wave_size: WaveSize, workgroup_size: [u32; 3], use_sg:
         )],
         root_argument_layout: uvr_shader_core::RootArgumentLayout::default(),
         mesh: None,
+        fragment_control: uvr_shader_core::FragmentExecutionControl::default(),
         blocks: vec![IrBlock {
             id: BlockId(0),
             instructions: insts,
@@ -214,6 +215,7 @@ fn build_wave64_ballot_compute(workgroup_size: [u32; 3]) -> IrModule {
         )],
         root_argument_layout: uvr_shader_core::RootArgumentLayout::default(),
         mesh: None,
+        fragment_control: uvr_shader_core::FragmentExecutionControl::default(),
         blocks: vec![IrBlock {
             id: BlockId(0),
             instructions: vec![

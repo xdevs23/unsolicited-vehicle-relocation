@@ -10,9 +10,10 @@ use crate::profile::{
     LoweringProfile, PrecisionFlags, PrecisionPolicy, RelaxedPrecisionMode, SelectLoweringPolicy,
     StageSubgroupWidth, SubgroupPolicy, WaveNarrowingPolicy,
 };
+use crate::stage::FragmentOutputTypes;
 use crate::target::{LoweringFeatureFlags, LoweringTarget};
 
-const PROFILE_MAGIC: &[u8; 8] = b"UVR_LP01";
+const PROFILE_MAGIC: &[u8; 8] = b"UVR_LP02";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProfileDecodeError {
@@ -112,6 +113,7 @@ pub(crate) fn encode_profile(profile: &LoweringProfile) -> Vec<u8> {
         subgroup,
         control_flow,
         pipeline_tier,
+        fragment_output_types,
     } = *profile;
     let LoweringTarget {
         subgroup_size,
@@ -146,6 +148,7 @@ pub(crate) fn encode_profile(profile: &LoweringProfile) -> Vec<u8> {
     out.push(precision.flags.bits());
     out.push(precision.relaxed_precision.tag());
     out.push(precision.relaxed_fragment_output_mask);
+    out.extend_from_slice(&fragment_output_types.to_bits().to_le_bytes());
 
     push_stage_width(&mut out, subgroup.vertex_width);
     push_stage_width(&mut out, subgroup.fragment_width);
@@ -200,6 +203,22 @@ impl<'a> Cursor<'a> {
             1 => Ok(true),
             value => Err(ProfileDecodeError::InvalidBool { offset, value }),
         }
+    }
+
+    fn take_u16(&mut self) -> Result<u16, ProfileDecodeError> {
+        let offset = self.pos;
+        let end = offset
+            .checked_add(2)
+            .ok_or(ProfileDecodeError::UnexpectedEof { offset })?;
+        let slice = self
+            .bytes
+            .get(offset..end)
+            .ok_or(ProfileDecodeError::UnexpectedEof { offset })?;
+        let arr: [u8; 2] = slice
+            .try_into()
+            .map_err(|_| ProfileDecodeError::UnexpectedEof { offset })?;
+        self.pos = end;
+        Ok(u16::from_le_bytes(arr))
     }
 
     fn take_u32(&mut self) -> Result<u32, ProfileDecodeError> {
@@ -280,6 +299,14 @@ pub(crate) fn decode_profile(bytes: &[u8]) -> Result<LoweringProfile, ProfileDec
         relaxed_precision: cur.take_policy(RelaxedPrecisionMode::from_tag)?,
         relaxed_fragment_output_mask: cur.take_u8()?,
     };
+    let frag_out_offset = cur.pos;
+    let frag_out_bits = cur.take_u16()?;
+    let fragment_output_types = FragmentOutputTypes::from_bits(frag_out_bits).ok_or(
+        ProfileDecodeError::InvalidBitflags {
+            offset: frag_out_offset,
+            bits: u32::from(frag_out_bits),
+        },
+    )?;
     let subgroup = SubgroupPolicy {
         vertex_width: cur.take_stage_width()?,
         fragment_width: cur.take_stage_width()?,
@@ -321,5 +348,6 @@ pub(crate) fn decode_profile(bytes: &[u8]) -> Result<LoweringProfile, ProfileDec
         subgroup,
         control_flow,
         pipeline_tier,
+        fragment_output_types,
     })
 }

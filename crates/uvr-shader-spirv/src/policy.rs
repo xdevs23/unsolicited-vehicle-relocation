@@ -4,8 +4,9 @@ use std::collections::BTreeSet;
 
 use spirv::{LoopControl, SelectionControl};
 use uvr_shader_core::{
-    BranchLoweringPolicy, EmissionErrorKind, IrModule, LoopControlPolicy, LoweringFeatureFlags,
-    LoweringProfile, LoweringTarget, SelectLoweringPolicy, ShaderError, ShaderStage, ValueId,
+    BranchLoweringPolicy, EmissionErrorKind, FragmentOutputTypes, IrModule, LoopControlPolicy,
+    LoweringFeatureFlags, LoweringProfile, LoweringTarget, SelectLoweringPolicy, ShaderError,
+    ShaderStage, ValueId,
 };
 
 use crate::policy_precision::compute_relaxed_precision;
@@ -66,6 +67,7 @@ pub struct LoweringPlan {
     pub guarded_selection_control: SelectionControl,
     pub loop_control: LoopControl,
     pub select_lowering: SelectLoweringPolicy,
+    pub fragment_output_types: FragmentOutputTypes,
     pub relaxed_outputs: BTreeSet<u32>,
     pub relaxed_values: BTreeSet<ValueId>,
     pub usage: ModuleUsage,
@@ -130,6 +132,18 @@ impl LoweringPlan {
     pub const fn use_shader_image_int64_atomics(&self) -> bool {
         self.active_features
             .contains(LoweringFeatureFlags::SHADER_IMAGE_INT64_ATOMICS)
+    }
+
+    #[must_use]
+    pub const fn use_draw_parameters(&self) -> bool {
+        self.active_features
+            .contains(LoweringFeatureFlags::SHADER_DRAW_PARAMETERS)
+    }
+
+    #[must_use]
+    pub const fn use_sample_rate_shading(&self) -> bool {
+        self.active_features
+            .contains(LoweringFeatureFlags::SAMPLE_RATE_SHADING)
     }
 }
 
@@ -220,6 +234,16 @@ fn validate_required_target_features(
         return Err(ShaderError::EmissionFailed {
             stage,
             reason: EmissionErrorKind::UnsupportedMinLod,
+        });
+    }
+    if usage
+        .feature_needs
+        .contains(LoweringFeatureFlags::SAMPLE_RATE_SHADING)
+        && !target.supports_sample_rate_shading()
+    {
+        return Err(ShaderError::EmissionFailed {
+            stage,
+            reason: EmissionErrorKind::UnsupportedOperation,
         });
     }
     Ok(())
@@ -395,6 +419,7 @@ pub fn plan_lowering_with_profile(
         guarded_selection_control,
         loop_control,
         select_lowering: profile.control_flow.select_lowering,
+        fragment_output_types: profile.fragment_output_types,
         relaxed_outputs: relaxed.outputs,
         relaxed_values: relaxed.values,
         usage,

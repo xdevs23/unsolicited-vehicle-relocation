@@ -7,6 +7,7 @@ use uvr_gfx_core::{
     PipelineStateDescriptor, PipelineTopologyClass, PixelFormat, PrimitiveTopology,
     RootArgumentKind, RootArgumentLayout, ShaderStage,
 };
+use uvr_shader_core::FragmentOutputTypes;
 
 fn feed_u8(h: &mut blake3::Hasher, value: u8) -> &mut blake3::Hasher {
     h.update(&[value])
@@ -163,9 +164,10 @@ pub fn emitted_stage_cache_key(
     root_layout: Option<&RootArgumentLayout>,
     inline_remap: &[(u32, u32)],
     dual_src_blend: bool,
+    fragment_output_types: FragmentOutputTypes,
 ) -> Result<ContentDigest, GfxError> {
     let mut hasher = blake3::Hasher::new();
-    let mut h = hasher.update(b"uvr-emitted-stage-v5");
+    let mut h = hasher.update(b"uvr-emitted-stage-v6");
     h = feed_u8(h, stage.rank());
     h = h.update(bytecode_digest.as_bytes());
     h = feed_root_argument_layout(h, root_layout)?;
@@ -175,6 +177,7 @@ pub fn emitted_stage_cache_key(
         h = feed_u32(h, new_binding);
     }
     h = feed_bool(h, dual_src_blend);
+    h = feed_u16(h, fragment_output_types.to_bits());
     Ok(ContentDigest::from_bytes(*h.finalize().as_bytes()))
 }
 
@@ -254,13 +257,23 @@ pub fn vertex_input_key(
 #[must_use]
 pub fn pre_raster_key(
     vs_digest: ContentDigest,
+    geometry_digest: Option<[u8; 32]>,
     rasterizer: &PipelineRasterizerSummary,
     topology_class: PipelineTopologyClass,
     layout_digest: ContentDigest,
 ) -> ContentDigest {
     let mut hasher = blake3::Hasher::new();
-    let mut h = hasher.update(b"uvr-gpl-pr-v2");
+    let mut h = hasher.update(b"uvr-gpl-pr-v3");
     h = h.update(vs_digest.as_bytes());
+    match geometry_digest {
+        Some(digest) => {
+            h = feed_u8(h, 1);
+            h = h.update(&digest);
+        }
+        None => {
+            h = feed_u8(h, 0);
+        }
+    }
     h = h.update(layout_digest.as_bytes());
     h = feed_u8(h, topology_tag(topology_class));
     h = feed_u8(h, rasterizer.fill_mode.tag());
@@ -397,6 +410,7 @@ pub fn compute_pipeline_key(
 pub fn pso_stage_set_key(
     root_layout: Option<&RootArgumentLayout>,
     dual_src_blend: bool,
+    fragment_output_types: FragmentOutputTypes,
     stages: impl IntoIterator<Item = (ShaderStage, ContentDigest)>,
 ) -> Result<ContentDigest, GfxError> {
     let mut sorted: Vec<(u8, ContentDigest)> = stages
@@ -405,9 +419,10 @@ pub fn pso_stage_set_key(
         .collect();
     sorted.sort_unstable();
     let mut hasher = blake3::Hasher::new();
-    let mut h = hasher.update(b"uvr-pso-stages-v1");
+    let mut h = hasher.update(b"uvr-pso-stages-v2");
     h = feed_root_argument_layout(h, root_layout)?;
     h = feed_bool(h, dual_src_blend);
+    h = feed_u16(h, fragment_output_types.to_bits());
     h = feed_len(h, sorted.len())?;
     for (stage_rank, digest) in sorted {
         h = feed_u8(h, stage_rank);

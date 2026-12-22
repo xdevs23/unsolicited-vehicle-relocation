@@ -194,6 +194,7 @@ fn build_control_flow_compute() -> IrModule {
         )],
         root_argument_layout: uvr_shader_core::RootArgumentLayout::default(),
         mesh: None,
+        fragment_control: uvr_shader_core::FragmentExecutionControl::default(),
         blocks,
     }
 }

@@ -268,6 +268,8 @@ fn empty_fragment_container() -> DecodedContainer {
             vertex_inputs: Vec::new(),
             fragment_attr_locations: Vec::new(),
             mesh: None,
+            ps_stage: None,
+            vs_stage: None,
         },
         user_sgpr_layout: UserSgprLayout::default(),
         content_digest: [0; 32],

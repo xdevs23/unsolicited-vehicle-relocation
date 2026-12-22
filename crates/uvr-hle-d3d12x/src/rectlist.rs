@@ -3,12 +3,46 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use uvr_gfx_core::{InputElementSummary, PipelineStateDescriptor, PixelFormat, PrimitiveTopology};
+use uvr_gfx_core::{
+    BufferHandle, GpuFeatureFlags, InputElementSummary, PipelineStateDescriptor, PixelFormat,
+    PrimitiveTopology, RecordedGpuOp,
+};
 use uvr_runtime_core::PhysicalPageStore;
 
 use crate::error::D3D12XError;
 use crate::state::{BufferSource, ObjectTables, RecordedCmdOp};
+use crate::uma_mirror::UmaStagingView;
 use crate::uma_read::{append_aligned_uma_slice, read_live_uma_bytes};
+
+pub(crate) fn resolve_rectlist_draw(
+    tables: &ObjectTables,
+    dev_handle: u64,
+    uma_staging: Option<UmaStagingView<'_>>,
+    op_index: usize,
+    mut draw_cmd: RecordedGpuOp,
+) -> (Option<(BufferHandle, u64)>, RecordedGpuOp) {
+    let has_gs = tables
+        .devices
+        .get(&dev_handle)
+        .and_then(|d| d.gpu_device.as_ref())
+        .is_some_and(|g| {
+            g.capabilities()
+                .features
+                .contains(GpuFeatureFlags::GEOMETRY_SHADER)
+        });
+    let slot0_override = if !has_gs
+        && let RecordedGpuOp::Draw(draw) = &mut draw_cmd
+        && let Some(staging) = uma_staging.and_then(|s| s.resolve_rectlist(op_index))
+        && let Some(count) = draw.vertex_count.checked_mul(2)
+    {
+        draw.vertex_count = count;
+        draw.first_vertex = 0;
+        Some(staging)
+    } else {
+        None
+    };
+    (slot0_override, draw_cmd)
+}
 
 const fn float32_lane_count(format: PixelFormat) -> usize {
     match format {

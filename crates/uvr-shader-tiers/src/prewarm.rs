@@ -5,10 +5,10 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use uvr_gfx_core::{
-    ContentDigest, GfxError, GraphicsDevice, PipelineErrorKind, PipelineKind,
+    ContentDigest, DrawVariantKey, GfxError, GraphicsDevice, PipelineErrorKind, PipelineKind,
     PipelineStateDescriptor, ShaderStage, StageBytecodeOwned, StageBytecodeRef,
 };
-use uvr_shader_core::{LoweringTarget, ShaderStageTools};
+use uvr_shader_core::{FragmentOutputTypes, LoweringTarget, ShaderStageTools};
 
 use crate::cache::{
     CacheInsertOutcome, PipelineCacheKind, PipelineInsertOrigin, ReadyPipelineInsert,
@@ -312,10 +312,12 @@ fn execute_graphics_stage_registration_warm(
 ) {
     let stage_refs: Vec<StageBytecodeRef<'_>> =
         stages.iter().map(StageBytecodeOwned::as_ref).collect();
+    let (color_formats, _) = desc.effective_render_target_formats(&DrawVariantKey::default());
     match ctx.background_builder().warm_pipeline_stages(
         &stage_refs,
         desc.root_argument_layout.as_ref(),
         desc.blend.uses_dual_src_blend(),
+        FragmentOutputTypes::from_pixel_formats(&color_formats),
     ) {
         Ok(()) => {
             if ctx.cache.has_pending_stage_artifacts() {
@@ -427,9 +429,11 @@ pub(crate) fn schedule_pso_registration_hint(
     if stages.is_empty() {
         return;
     }
+    let (color_formats, _) = desc.effective_render_target_formats(&DrawVariantKey::default());
     let stage_set_digest = match pso_stage_set_key(
         desc.root_argument_layout.as_ref(),
         desc.blend.uses_dual_src_blend(),
+        FragmentOutputTypes::from_pixel_formats(&color_formats),
         stages.iter().map(|s| (s.stage, s.digest)),
     ) {
         Ok(digest) => digest,

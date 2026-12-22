@@ -75,6 +75,9 @@ const fn builtin_spirv_spec(kind: BuiltInKind) -> (BuiltIn, IrType) {
             },
         ),
         BuiltInKind::FrontFacing => (BuiltIn::FrontFacing, IrType::Scalar(ScalarType::Bool)),
+        BuiltInKind::FragDepth => (BuiltIn::FragDepth, IrType::Scalar(ScalarType::F32)),
+        BuiltInKind::SampleId => (BuiltIn::SampleId, IrType::Scalar(ScalarType::U32)),
+        BuiltInKind::SampleMask => (BuiltIn::SampleMask, IrType::Scalar(ScalarType::U32)),
         BuiltInKind::WorkgroupId => (
             BuiltIn::WorkgroupId,
             IrType::Vector {
@@ -170,15 +173,13 @@ fn declare_optional_subgroup_and_helper_builtins(
     }
 }
 
-pub fn declare_io_and_builtins(
+fn declare_stage_inputs_and_outputs(
     builder: &mut Builder,
     types: &mut TypeCache,
-    module: &IrModule,
+    stage: ShaderStage,
     plan: &LoweringPlan,
     res: &mut Resources,
 ) -> Result<(), ShaderError> {
-    let stage = module.stage;
-
     for (&location, &(orig_ty, interp)) in &plan.usage.inputs {
         let var_ir_ty = widen_interface_type(orig_ty);
         let ty_id = types.ir_type(builder, var_ir_ty)?;
@@ -188,8 +189,27 @@ pub fn declare_io_and_builtins(
         if stage == ShaderStage::Fragment {
             if is_integer_ir_type(var_ir_ty) || interp == InterpolationMode::Flat {
                 builder.decorate(var, Decoration::Flat, []);
-            } else if interp == InterpolationMode::NoPerspective {
-                builder.decorate(var, Decoration::NoPerspective, []);
+            } else {
+                match interp {
+                    InterpolationMode::SmoothCentroid => {
+                        builder.decorate(var, Decoration::Centroid, []);
+                    }
+                    InterpolationMode::SmoothSample => {
+                        builder.decorate(var, Decoration::Sample, []);
+                    }
+                    InterpolationMode::NoPerspective => {
+                        builder.decorate(var, Decoration::NoPerspective, []);
+                    }
+                    InterpolationMode::NoPerspectiveCentroid => {
+                        builder.decorate(var, Decoration::NoPerspective, []);
+                        builder.decorate(var, Decoration::Centroid, []);
+                    }
+                    InterpolationMode::NoPerspectiveSample => {
+                        builder.decorate(var, Decoration::NoPerspective, []);
+                        builder.decorate(var, Decoration::Sample, []);
+                    }
+                    InterpolationMode::Smooth | InterpolationMode::Flat => {}
+                }
             }
         }
         res.interface_vars.push(var);
@@ -199,7 +219,26 @@ pub fn declare_io_and_builtins(
 
     let dual_src = stage == ShaderStage::Fragment && plan.dual_src_blend();
     for (&location, &orig_ty) in &plan.usage.outputs {
-        let var_ir_ty = widen_interface_type(orig_ty);
+        let mut var_ir_ty = widen_interface_type(orig_ty);
+        if stage == ShaderStage::Fragment {
+            let rt_slot = if dual_src && location <= 1 {
+                0
+            } else {
+                location
+            };
+            let rt_scalar = plan
+                .fragment_output_types
+                .for_location(rt_slot)
+                .to_scalar_type();
+            var_ir_ty = match var_ir_ty {
+                IrType::Scalar(_) => IrType::Scalar(rt_scalar),
+                IrType::Vector { lanes, .. } => IrType::Vector {
+                    lanes,
+                    scalar: rt_scalar,
+                },
+                IrType::Void => IrType::Void,
+            };
+        }
         let ty_id = types.ir_type(builder, var_ir_ty)?;
         let ptr_ty = types.pointer_ty(builder, StorageClass::Output, ty_id);
         let var = builder.variable(ptr_ty, None, StorageClass::Output, None);
@@ -209,13 +248,45 @@ pub fn declare_io_and_builtins(
         } else {
             builder.decorate(var, Decoration::Location, [Operand::LiteralBit32(location)]);
         }
-        if stage == ShaderStage::Fragment && plan.relaxed_outputs.contains(&location) {
+        if stage == ShaderStage::Fragment
+            && !is_integer_ir_type(var_ir_ty)
+            && plan.relaxed_outputs.contains(&location)
+        {
             decorate_relaxed_word(builder, var);
         }
         res.interface_vars.push(var);
         res.outputs
             .extend([(location, InterfaceVar { var, var_ir_ty })]);
     }
+    Ok(())
+}
+
+fn declare_u32_input_builtin(
+    builder: &mut Builder,
+    types: &mut TypeCache,
+    builtin: BuiltIn,
+    slot: &mut Option<Word>,
+    interface_vars: &mut Vec<Word>,
+) {
+    if slot.is_none() {
+        let u32_ty = types.scalar_ty(builder, ScalarType::U32);
+        let ptr_ty = types.pointer_ty(builder, StorageClass::Input, u32_ty);
+        let var = builder.variable(ptr_ty, None, StorageClass::Input, None);
+        builder.decorate(var, Decoration::BuiltIn, [Operand::BuiltIn(builtin)]);
+        interface_vars.push(var);
+        *slot = Some(var);
+    }
+}
+
+pub fn declare_io_and_builtins(
+    builder: &mut Builder,
+    types: &mut TypeCache,
+    module: &IrModule,
+    plan: &LoweringPlan,
+    res: &mut Resources,
+) -> Result<(), ShaderError> {
+    let stage = module.stage;
+    declare_stage_inputs_and_outputs(builder, types, stage, plan, res)?;
 
     let mut need_loaded_builtins: Vec<BuiltInKind> =
         plan.usage.loaded_builtins.keys().copied().collect();
@@ -244,6 +315,24 @@ pub fn declare_io_and_builtins(
     }
 
     for kind in need_loaded_builtins {
+        if kind == BuiltInKind::SampleMask {
+            if res.sample_mask_var.is_none() {
+                let u32_ty = types.scalar_ty(builder, ScalarType::U32);
+                let len_const = types.const_u32(builder, 1);
+                let arr_id = builder.id();
+                let arr_ty = builder.type_array_id(Some(arr_id), u32_ty, len_const);
+                let ptr_ty = types.pointer_ty(builder, StorageClass::Input, arr_ty);
+                let var = builder.variable(ptr_ty, None, StorageClass::Input, None);
+                builder.decorate(
+                    var,
+                    Decoration::BuiltIn,
+                    [Operand::BuiltIn(BuiltIn::SampleMask)],
+                );
+                res.interface_vars.push(var);
+                res.sample_mask_var = Some(var);
+            }
+            continue;
+        }
         if res.loaded_builtins.contains_key(&kind) {
             continue;
         }
@@ -257,6 +346,22 @@ pub fn declare_io_and_builtins(
         )?;
         if kind == BuiltInKind::SubgroupLocalInvocationId {
             res.subgroup_local_id_var = Some(pair.0);
+        } else if kind == BuiltInKind::VertexId && plan.use_draw_parameters() {
+            declare_u32_input_builtin(
+                builder,
+                types,
+                BuiltIn::BaseVertex,
+                &mut res.base_vertex_var,
+                &mut res.interface_vars,
+            );
+        } else if kind == BuiltInKind::InstanceId && plan.use_draw_parameters() {
+            declare_u32_input_builtin(
+                builder,
+                types,
+                BuiltIn::BaseInstance,
+                &mut res.base_instance_var,
+                &mut res.interface_vars,
+            );
         }
         res.loaded_builtins.extend([(kind, pair)]);
     }

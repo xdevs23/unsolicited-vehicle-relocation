@@ -22,6 +22,7 @@ mod observed_cache;
 mod pending_queue;
 mod prewarm;
 mod prewarm_hints;
+mod rectlist_stage;
 mod registration_backlog;
 mod resolver;
 mod resolver_async;
@@ -93,6 +94,8 @@ mod tests_sampler_heap;
 mod tests_slot_count;
 #[cfg(test)]
 mod tests_snapshot_worker;
+#[cfg(test)]
+mod tests_stage_abi;
 #[cfg(test)]
 mod tests_tier2;
 #[cfg(test)]

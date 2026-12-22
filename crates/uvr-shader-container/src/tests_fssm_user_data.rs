@@ -23,15 +23,16 @@ fn encode_fssm_with_user_data_raw(
     records: &[RawUserDataRecord],
 ) -> Vec<u8> {
     let isa = 0xBF81_0000u32.to_le_bytes();
-    let code_off: usize = 0x140;
-    let prologue = [0xAAu8; 0x28];
-    let code_size = prologue.len() + isa.len();
-    let code_end = code_off + code_size;
-    let table_start = code_end + 16;
+    let code_file_start: usize = 0x140;
+    let code_header = [0xAAu8; 0x18];
+    let code_size = code_header.len() + isa.len();
+    let code_end = code_file_start + code_size;
+    let table_start = code_end;
     let table_bytes = records.len() * 20;
     let total_len = table_start + table_bytes;
     let payload_len = u64_from_usize(total_len - 16);
-    let table_off = table_offset_override.unwrap_or_else(|| u64_from_usize(code_end));
+    let code_off_rel = u64_from_usize(code_file_start - 0x10);
+    let table_off = table_offset_override.unwrap_or_else(|| u64_from_usize(table_start - 0x10));
     let entry_count =
         entry_count_override.unwrap_or_else(|| u32::try_from(records.len()).unwrap_or(u32::MAX));
     let gfx_d4 = u32::from(d4_limit) << 16;
@@ -40,7 +41,7 @@ fn encode_fssm_with_user_data_raw(
     out[0..4].copy_from_slice(b"FSSM");
     out[4..8].copy_from_slice(&0x0101u32.to_le_bytes());
     out[8..16].copy_from_slice(&payload_len.to_le_bytes());
-    out[0xC0..0xC8].copy_from_slice(&u64_from_usize(code_off).to_le_bytes());
+    out[0xC0..0xC8].copy_from_slice(&code_off_rel.to_le_bytes());
     out[0xC8..0xD0].copy_from_slice(&u64_from_usize(code_size).to_le_bytes());
     out[0xD4..0xD8].copy_from_slice(&gfx_d4.to_le_bytes());
     out[0xE8..0xF0].copy_from_slice(&table_off.to_le_bytes());
@@ -48,8 +49,8 @@ fn encode_fssm_with_user_data_raw(
     if let Some(rsrc2) = compute_rsrc2 {
         out[0x138..0x13C].copy_from_slice(&rsrc2.to_le_bytes());
     }
-    out[code_off..code_off + prologue.len()].copy_from_slice(&prologue);
-    out[code_off + prologue.len()..code_end].copy_from_slice(&isa);
+    out[code_file_start..code_file_start + code_header.len()].copy_from_slice(&code_header);
+    out[code_file_start + code_header.len()..code_end].copy_from_slice(&isa);
 
     for (idx, rec) in records.iter().enumerate() {
         let pos = table_start + idx * 20;
@@ -168,13 +169,19 @@ fn decodes_all_six_fssm_user_data_kinds_and_deduplicates_descriptor_tables() {
 }
 
 #[test]
-fn handles_deadbeef64_sentinel_zero_count_and_rejects_bad_code_end_sentinels() {
-    let fssm_sentinel = encode_fssm_with_user_data(12, Some(0xDEAD_BEEF_DEAD_BEEF), Some(4), &[]);
-    let Ok(parsed) = decode_fssm(&fssm_sentinel) else {
-        panic!("64-bit DEADBEEF sentinel must decode with empty user-data layout");
-    };
-    assert_eq!(parsed.register_contract.user_sgpr_count, 12);
-    assert_eq!(parsed.user_sgpr_layout.slots, Vec::new());
+fn handles_no_user_data_sentinels_zero_count_and_validates_code_size_bounds() {
+    for (sentinel, count) in [
+        (0xDEAD_BEEF_DEAD_BEEFu64, 4u32),
+        (0u64, 4u32),
+        (0xDEAD_BEEFu64, 4u32),
+    ] {
+        let fssm = encode_fssm_with_user_data(12, Some(sentinel), Some(count), &[]);
+        let Ok(parsed) = decode_fssm(&fssm) else {
+            panic!("sentinel {sentinel:#x} must decode with empty user-data layout");
+        };
+        assert_eq!(parsed.register_contract.user_sgpr_count, 12);
+        assert_eq!(parsed.user_sgpr_layout.slots, Vec::new());
+    }
 
     let fssm_zero_count = encode_fssm_with_user_data(10, None, Some(0), &[]);
     let Ok(parsed) = decode_fssm(&fssm_zero_count) else {
@@ -183,18 +190,20 @@ fn handles_deadbeef64_sentinel_zero_count_and_rejects_bad_code_end_sentinels() {
     assert_eq!(parsed.register_contract.user_sgpr_count, 10);
     assert_eq!(parsed.user_sgpr_layout.slots, Vec::new());
 
-    let fssm_zero_end = encode_fssm_with_user_data(12, Some(0), Some(0), &[]);
+    let mut bad_small_size = encode_fssm_with_user_data(12, Some(0), Some(0), &[]);
+    bad_small_size[0xC8..0xD0].copy_from_slice(&0x18u64.to_le_bytes());
     assert!(matches!(
-        decode_fssm(&fssm_zero_end),
+        decode_fssm(&bad_small_size),
         Err(ShaderError::InvalidContainer {
             reason: ContainerErrorKind::MalformedHeader,
             ..
         })
     ));
 
-    let fssm_32_deadbeef = encode_fssm_with_user_data(12, Some(0xDEAD_BEEF), Some(0), &[]);
+    let mut bad_trunc_size = encode_fssm_with_user_data(12, Some(0), Some(0), &[]);
+    bad_trunc_size[0xC8..0xD0].copy_from_slice(&0x200u64.to_le_bytes());
     assert!(matches!(
-        decode_fssm(&fssm_32_deadbeef),
+        decode_fssm(&bad_trunc_size),
         Err(ShaderError::InvalidContainer {
             reason: ContainerErrorKind::TruncatedHeader,
             ..

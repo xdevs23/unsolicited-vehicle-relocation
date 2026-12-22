@@ -77,6 +77,10 @@ pub(crate) fn fixed_binding(binding: u32, kind: ResourceKind) -> ResourceBinding
     ResourceBinding::new(0, binding, kind, BindingCount::Fixed(1))
 }
 
+fn vop1_mov_v(vdst: u8, vsrc: u8) -> u32 {
+    (0x3Fu32 << 25) | (u32::from(vdst) << 17) | (1u32 << 9) | (256u32 + u32::from(vsrc))
+}
+
 pub(crate) fn lift_vertex(words: &[u32], bindings: Vec<ResourceBinding>) -> IrModule {
     let container = DecodedContainer {
         stage: ShaderStage::Vertex,
@@ -85,7 +89,7 @@ pub(crate) fn lift_vertex(words: &[u32], bindings: Vec<ResourceBinding>) -> IrMo
         bindings,
         register_contract: RegisterContract {
             user_sgpr_count: 16,
-            input_vgpr_count: 2,
+            input_vgpr_count: 4,
             wave_size: WaveSize::Wave32,
             workgroup_size: [1, 1, 1],
             workgroup_id_enables: [false; 3],
@@ -93,6 +97,8 @@ pub(crate) fn lift_vertex(words: &[u32], bindings: Vec<ResourceBinding>) -> IrMo
             vertex_inputs: Vec::new(),
             fragment_attr_locations: Vec::new(),
             mesh: None,
+            ps_stage: None,
+            vs_stage: None,
         },
         user_sgpr_layout: uvr_shader_core::UserSgprLayout::default(),
         content_digest: [13u8; 32],
@@ -333,6 +339,7 @@ fn mubuf_idxen_and_offen_reads_vindex_voffset_pair_with_imm_and_soffset() {
     });
     let exp0 = exp_out(12, 0x3, [4, 5, 0, 0]);
     let words = [
+        vop1_mov_v(1, 3),
         load_x2[0],
         load_x2[1],
         exp0[0],
@@ -389,6 +396,7 @@ fn mtbuf_idxen_and_offen_combines_vindex_voffset_imm_and_soffset() {
         0x14,
     );
     let words = [
+        vop1_mov_v(1, 3),
         load_cbv[0],
         load_cbv[1],
         store_ssbo[0],

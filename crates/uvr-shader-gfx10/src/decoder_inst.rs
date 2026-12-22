@@ -19,6 +19,7 @@ pub enum VintrpF16Op {
 pub struct VintrpF16Args {
     pub op: VintrpF16Op,
     pub vdst: u8,
+    pub vsrc: Option<u8>,
     pub attr: u8,
     pub attr_chan: u8,
     pub high: bool,

@@ -59,10 +59,11 @@ bitflags! {
         const SHADER_DRAW_PARAMETERS = 1 << 49;
         const GEOMETRY_SHADER = 1 << 50;
         const DYNAMIC_RENDERING_UNUSED_ATTACHMENTS = 1 << 51;
+        const SAMPLE_RATE_SHADING = 1 << 52;
     }
 }
 
-const GPU_FEATURE_LABELS: [(GpuFeatureFlags, &str); 52] = [
+const GPU_FEATURE_LABELS: [(GpuFeatureFlags, &str); 53] = [
     (GpuFeatureFlags::UNIFIED_MEMORY, "unified_memory"),
     (GpuFeatureFlags::DESCRIPTOR_INDEXING, "descriptor_indexing"),
     (GpuFeatureFlags::MESH_SHADERS, "mesh_shaders"),
@@ -175,6 +176,7 @@ const GPU_FEATURE_LABELS: [(GpuFeatureFlags, &str); 52] = [
         GpuFeatureFlags::DYNAMIC_RENDERING_UNUSED_ATTACHMENTS,
         "dynamic_rendering_unused_attachments",
     ),
+    (GpuFeatureFlags::SAMPLE_RATE_SHADING, "sample_rate_shading"),
 ];
 
 impl fmt::Display for GpuFeatureFlags {

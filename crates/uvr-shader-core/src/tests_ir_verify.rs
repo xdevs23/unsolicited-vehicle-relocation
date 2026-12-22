@@ -54,6 +54,7 @@ pub(crate) fn module_with_blocks(entry_block: BlockId, blocks: Vec<IrBlock>) -> 
         bindings: Vec::new(),
         root_argument_layout: RootArgumentLayout::default(),
         mesh: None,
+        fragment_control: crate::FragmentExecutionControl::default(),
         blocks,
     }
 }

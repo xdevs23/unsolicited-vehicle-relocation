@@ -7,7 +7,8 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-const SOURCE_ROOTS: [&str; 3] = [
+const SOURCE_ROOTS: [&str; 4] = [
+    "../uvr-shader-container/src",
     "../uvr-shader-core/src",
     "../uvr-shader-gfx10/src",
     "../uvr-shader-spirv/src",
@@ -265,7 +266,7 @@ fn main() -> io::Result<()> {
     files.sort_by(|a, b| a.0.cmp(&b.0));
 
     let mut hasher = Sha256::new();
-    hasher.update(b"uvr-stage-compiler-fingerprint-v1");
+    hasher.update(b"uvr-stage-compiler-fingerprint-v2");
     for (rel, path) in &files {
         let content = fs::read(path)?;
         let path_len = u64::try_from(rel.len()).unwrap_or(u64::MAX);

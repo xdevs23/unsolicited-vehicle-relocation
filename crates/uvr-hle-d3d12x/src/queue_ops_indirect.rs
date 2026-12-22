@@ -198,20 +198,17 @@ fn emit_indirect_graphics(
     let RecordedIndirectTarget::Graphics(state) = &indirect.target else {
         return;
     };
-    if state.variant.primitive_topology == PrimitiveTopology::RectList {
+    let gpu_features = tables
+        .devices
+        .get(&target.dev_handle)
+        .and_then(|d| d.gpu_device.as_ref())
+        .map_or(GpuFeatureFlags::empty(), |gpu| gpu.capabilities().features);
+    if state.variant.primitive_topology == PrimitiveTopology::RectList
+        && !gpu_features.contains(GpuFeatureFlags::GEOMETRY_SHADER)
+    {
         return;
     }
-    if plan.count_buffer.is_some()
-        && !tables
-            .devices
-            .get(&target.dev_handle)
-            .and_then(|d| d.gpu_device.as_ref())
-            .is_some_and(|gpu| {
-                gpu.capabilities()
-                    .features
-                    .contains(GpuFeatureFlags::DRAW_INDIRECT_COUNT)
-            })
-    {
+    if plan.count_buffer.is_some() && !gpu_features.contains(GpuFeatureFlags::DRAW_INDIRECT_COUNT) {
         return;
     }
     let cmd_bytes = match plan.action_kind {

@@ -384,6 +384,8 @@ fn structurizes_diamond_crossing_shared_tail_and_lifts_cleanly() {
             vertex_inputs: Vec::new(),
             fragment_attr_locations: Vec::new(),
             mesh: None,
+            ps_stage: None,
+            vs_stage: None,
         },
         user_sgpr_layout: uvr_shader_core::UserSgprLayout::default(),
         content_digest: [0u8; 32],

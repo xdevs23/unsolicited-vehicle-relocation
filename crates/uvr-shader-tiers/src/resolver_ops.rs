@@ -3,10 +3,11 @@
 use std::collections::HashSet;
 
 use uvr_gfx_core::{
-    ContentDigest, FrameOptimizationReport, FramePaceSample, GfxError, GraphicsDevice,
-    PipelineResolver, PipelineStateDescriptor, PipelineTimestampSample, ResolvedPipeline,
-    ShaderStage, SubmissionTicket,
+    ContentDigest, DrawVariantKey, FrameOptimizationReport, FramePaceSample, GfxError,
+    GraphicsDevice, PipelineResolver, PipelineStateDescriptor, PipelineTimestampSample,
+    ResolvedPipeline, ShaderStage, SubmissionTicket,
 };
+use uvr_shader_core::FragmentOutputTypes;
 
 use crate::cache::{
     CacheInsertOutcome, PipelineCacheKind, PipelineInsertOrigin, ReadyPipelineInsert,
@@ -199,9 +200,11 @@ impl Tier1PipelineResolver {
         desc: &PipelineStateDescriptor,
         stages: impl IntoIterator<Item = (ShaderStage, ContentDigest)>,
     ) {
+        let (color_formats, _) = desc.effective_render_target_formats(&DrawVariantKey::default());
         match pso_stage_set_key(
             desc.root_argument_layout.as_ref(),
             desc.blend.uses_dual_src_blend(),
+            FragmentOutputTypes::from_pixel_formats(&color_formats),
             stages,
         ) {
             Ok(stage_set_digest) => {

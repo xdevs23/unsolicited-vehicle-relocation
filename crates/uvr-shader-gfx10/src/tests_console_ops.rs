@@ -74,6 +74,8 @@ fn lift_fragment(words: &[u32]) -> IrModule {
             vertex_inputs: Vec::new(),
             fragment_attr_locations: Vec::new(),
             mesh: None,
+            ps_stage: None,
+            vs_stage: None,
         },
         user_sgpr_layout: uvr_shader_core::UserSgprLayout::default(),
         content_digest: [9u8; 32],
@@ -251,27 +253,36 @@ fn lifts_v_cvt_pkrtz_f16_f32_and_compressed_mrt0_export() {
         .count();
     assert_eq!(pack_construct_count, 2);
 
+    let u16_pair_ty = IrType::Vector {
+        lanes: 2,
+        scalar: ScalarType::U16,
+    };
     let unpack_bitcast_count = ops
         .iter()
-        .filter(|i| i.result_type == vec2_f16 && matches!(i.op, IrOp::Bitcast { .. }))
+        .filter(|i| i.result_type == u16_pair_ty && matches!(i.op, IrOp::Bitcast { .. }))
         .count();
     assert_eq!(unpack_bitcast_count, 2);
 
-    let f16_extract_count = ops
+    let u16_extract_count = ops
         .iter()
         .filter(|i| {
-            i.result_type == IrType::Scalar(ScalarType::F16) && matches!(i.op, IrOp::Extract { .. })
+            i.result_type == IrType::Scalar(ScalarType::U16) && matches!(i.op, IrOp::Extract { .. })
         })
         .count();
-    assert_eq!(f16_extract_count, 4);
+    assert_eq!(u16_extract_count, 4);
 
-    let f16_to_f32_count = ops
+    let u16_quad_ty = IrType::Vector {
+        lanes: 4,
+        scalar: ScalarType::U16,
+    };
+    let compr_construct_count = ops
         .iter()
         .filter(|i| {
-            i.result_type == IrType::Scalar(ScalarType::F32) && matches!(i.op, IrOp::Convert { .. })
+            i.result_type == u16_quad_ty
+                && matches!(&i.op, IrOp::Construct { elements } if elements.len() == 4)
         })
         .count();
-    assert_eq!(f16_to_f32_count, 4);
+    assert_eq!(compr_construct_count, 2);
 
     assert!(ops.iter().any(|i| matches!(
         i.op,
@@ -316,6 +327,8 @@ fn reconciles_colliding_explicit_bindings_during_lift() {
             vertex_inputs: Vec::new(),
             fragment_attr_locations: Vec::new(),
             mesh: None,
+            ps_stage: None,
+            vs_stage: None,
         },
         user_sgpr_layout: uvr_shader_core::UserSgprLayout::default(),
         content_digest: [10u8; 32],
@@ -400,6 +413,8 @@ fn seeds_vertex_fetch_shader_inputs_into_vgprs_without_scalar_location_conflicts
             vertex_inputs: Vec::new(),
             fragment_attr_locations: Vec::new(),
             mesh: None,
+            ps_stage: None,
+            vs_stage: None,
         },
         user_sgpr_layout: uvr_shader_core::UserSgprLayout::default(),
         content_digest: [11u8; 32],

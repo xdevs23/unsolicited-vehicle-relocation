@@ -67,6 +67,7 @@ fn rejects_heap_buffer_stride_without_resource_heap_feature() {
         bindings: vec![],
         root_argument_layout: RootArgumentLayout::default(),
         mesh: None,
+        fragment_control: uvr_shader_core::FragmentExecutionControl::default(),
         blocks: vec![IrBlock {
             id: BlockId(0),
             instructions: vec![
@@ -113,6 +114,7 @@ fn storage_heap_compute_module(instructions: Vec<uvr_shader_core::IrInst>) -> Ir
         )],
         root_argument_layout: RootArgumentLayout::default(),
         mesh: None,
+        fragment_control: uvr_shader_core::FragmentExecutionControl::default(),
         blocks: vec![IrBlock {
             id: BlockId(0),
             instructions,
@@ -344,6 +346,7 @@ fn emits_8byte_metadata_offset_shift_and_stride_for_wave32_and_wave64_dual_lane(
         )],
         root_argument_layout: RootArgumentLayout::default(),
         mesh: None,
+        fragment_control: uvr_shader_core::FragmentExecutionControl::default(),
         blocks: vec![IrBlock {
             id: BlockId(0),
             instructions: vec![

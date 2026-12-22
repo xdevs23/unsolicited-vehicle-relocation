@@ -52,6 +52,8 @@ impl ContainerDecoder for BufferStrideComputeDecoder {
                 vertex_inputs: Vec::new(),
                 fragment_attr_locations: Vec::new(),
                 mesh: None,
+                ps_stage: None,
+                vs_stage: None,
             },
             user_sgpr_layout: UserSgprLayout::default(),
             content_digest: *blake3::hash(raw).as_bytes(),
@@ -96,6 +98,8 @@ impl ContainerDecoder for BufferStrideGraphicsDecoder {
                 vertex_inputs: Vec::new(),
                 fragment_attr_locations: Vec::new(),
                 mesh: None,
+                ps_stage: None,
+                vs_stage: None,
             },
             user_sgpr_layout: UserSgprLayout::default(),
             content_digest: *blake3::hash(raw).as_bytes(),
@@ -126,6 +130,8 @@ fn buffer_stride_table_maps_to_set5_binding1_and_sets_pipeline_flag() {
         image_component_types: BTreeMap::new(),
         image_view_kinds: BTreeMap::new(),
         vertex_inputs: Vec::new(),
+        vs_outputs: Vec::new(),
+        ps_flat_inputs: Vec::new(),
         workgroup_size: [64, 1, 1],
     };
     let Ok(layout_desc) = build_pipeline_layout_desc(

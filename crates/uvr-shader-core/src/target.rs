@@ -28,6 +28,8 @@ bitflags! {
         const SHADER_RESOURCE_MIN_LOD = 1 << 13;
         const SHADER_IMAGE_INT64_ATOMICS = 1 << 14;
         const RESOURCE_HEAP_INDEXING = 1 << 15;
+        const SHADER_DRAW_PARAMETERS = 1 << 16;
+        const SAMPLE_RATE_SHADING = 1 << 17;
     }
 }
 
@@ -89,6 +91,14 @@ impl LoweringTarget {
             (
                 GpuFeatureFlags::SHADER_RESOURCE_MIN_LOD,
                 LoweringFeatureFlags::SHADER_RESOURCE_MIN_LOD,
+            ),
+            (
+                GpuFeatureFlags::SHADER_DRAW_PARAMETERS,
+                LoweringFeatureFlags::SHADER_DRAW_PARAMETERS,
+            ),
+            (
+                GpuFeatureFlags::SAMPLE_RATE_SHADING,
+                LoweringFeatureFlags::SAMPLE_RATE_SHADING,
             ),
         ];
         for (gpu_flag, lowering_flag) in pairs {
@@ -230,6 +240,18 @@ impl LoweringTarget {
     pub const fn supports_shader_image_int64_atomics(&self) -> bool {
         self.features
             .contains(LoweringFeatureFlags::SHADER_IMAGE_INT64_ATOMICS)
+    }
+
+    #[must_use]
+    pub const fn supports_shader_draw_parameters(&self) -> bool {
+        self.features
+            .contains(LoweringFeatureFlags::SHADER_DRAW_PARAMETERS)
+    }
+
+    #[must_use]
+    pub const fn supports_sample_rate_shading(&self) -> bool {
+        self.features
+            .contains(LoweringFeatureFlags::SAMPLE_RATE_SHADING)
     }
 
     #[must_use]

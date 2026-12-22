@@ -96,6 +96,7 @@ pub(super) fn mock_caps_with_bda(enable_bda: bool) -> GpuCapabilities {
         features: if enable_bda {
             GpuFeatureFlags::TIMELINE_SEMAPHORE
                 | GpuFeatureFlags::MESH_SHADERS
+                | GpuFeatureFlags::GEOMETRY_SHADER
                 | GpuFeatureFlags::SAMPLER_HEAP_INDEXING
                 | GpuFeatureFlags::RESOURCE_HEAP_INDEXING
                 | GpuFeatureFlags::BUFFER_DEVICE_ADDRESS
@@ -104,6 +105,7 @@ pub(super) fn mock_caps_with_bda(enable_bda: bool) -> GpuCapabilities {
         } else {
             GpuFeatureFlags::TIMELINE_SEMAPHORE
                 | GpuFeatureFlags::MESH_SHADERS
+                | GpuFeatureFlags::GEOMETRY_SHADER
                 | GpuFeatureFlags::SAMPLER_HEAP_INDEXING
                 | GpuFeatureFlags::RESOURCE_HEAP_INDEXING
                 | GpuFeatureFlags::MULTI_DRAW_INDIRECT

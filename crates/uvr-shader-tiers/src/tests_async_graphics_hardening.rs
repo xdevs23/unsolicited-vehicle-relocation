@@ -296,6 +296,31 @@ fn lock_free_pending_fast_path_skips_reenqueue_and_clears_on_cancel_and_dead_wor
     assert!(counters.snapshot().fast_links >= 1);
 }
 
+fn stub_stage_entry(stage: ShaderStage, kind: ResourceKind) -> CompiledStageEntry {
+    CompiledStageEntry {
+        stage: CompiledShaderStage {
+            stage,
+            spirv_words: vec![0x0723_0203],
+            entry_point: "main".to_string(),
+            required_subgroup_size: None,
+            require_full_subgroups: false,
+        },
+        bindings: vec![ResourceBinding {
+            set: 0,
+            binding: 0,
+            kind,
+            count: BindingCount::Fixed(1),
+        }],
+        root_push_constant_bytes: 0,
+        image_component_types: BTreeMap::new(),
+        image_view_kinds: BTreeMap::new(),
+        vertex_inputs: Vec::new(),
+        vs_outputs: Vec::new(),
+        ps_flat_inputs: Vec::new(),
+        workgroup_size: [0, 0, 0],
+    }
+}
+
 #[test]
 fn gpl_probe_error_falls_back_to_async_and_caches_failure_without_looping() {
     let (resolver, _) = new_async_resolver(42, false, None);
@@ -303,56 +328,29 @@ fn gpl_probe_error_falls_back_to_async_and_caches_failure_without_looping() {
     let desc = Arc::new(gfx.desc.clone());
     let stages = owned_stages(&gfx.stages());
 
-    let vs_key =
-        match emitted_stage_cache_key(ShaderStage::Vertex, stages[0].digest, None, &[], false) {
-            Ok(k) => k,
-            Err(err) => panic!("vs key failed: {err}"),
-        };
-    let fs_key =
-        match emitted_stage_cache_key(ShaderStage::Fragment, stages[1].digest, None, &[], false) {
-            Ok(k) => k,
-            Err(err) => panic!("fs key failed: {err}"),
-        };
-    let vs_entry = CompiledStageEntry {
-        stage: CompiledShaderStage {
-            stage: ShaderStage::Vertex,
-            spirv_words: vec![0x0723_0203],
-            entry_point: "main".to_string(),
-            required_subgroup_size: None,
-            require_full_subgroups: false,
-        },
-        bindings: vec![ResourceBinding {
-            set: 0,
-            binding: 0,
-            kind: ResourceKind::UniformBuffer,
-            count: BindingCount::Fixed(1),
-        }],
-        root_push_constant_bytes: 0,
-        image_component_types: BTreeMap::new(),
-        image_view_kinds: BTreeMap::new(),
-        vertex_inputs: Vec::new(),
-        workgroup_size: [0, 0, 0],
+    let out_ty = uvr_shader_core::FragmentOutputTypes::default();
+    let Ok(vs_key) = emitted_stage_cache_key(
+        ShaderStage::Vertex,
+        stages[0].digest,
+        None,
+        &[],
+        false,
+        out_ty,
+    ) else {
+        panic!("vs key failed");
     };
-    let fs_entry = CompiledStageEntry {
-        stage: CompiledShaderStage {
-            stage: ShaderStage::Fragment,
-            spirv_words: vec![0x0723_0203],
-            entry_point: "main".to_string(),
-            required_subgroup_size: None,
-            require_full_subgroups: false,
-        },
-        bindings: vec![ResourceBinding {
-            set: 0,
-            binding: 0,
-            kind: ResourceKind::SampledTexture,
-            count: BindingCount::Fixed(1),
-        }],
-        root_push_constant_bytes: 0,
-        image_component_types: BTreeMap::new(),
-        image_view_kinds: BTreeMap::new(),
-        vertex_inputs: Vec::new(),
-        workgroup_size: [0, 0, 0],
+    let Ok(fs_key) = emitted_stage_cache_key(
+        ShaderStage::Fragment,
+        stages[1].digest,
+        None,
+        &[],
+        false,
+        out_ty,
+    ) else {
+        panic!("fs key failed");
     };
+    let vs_entry = stub_stage_entry(ShaderStage::Vertex, ResourceKind::UniformBuffer);
+    let fs_entry = stub_stage_entry(ShaderStage::Fragment, ResourceKind::SampledTexture);
     assert!(
         resolver
             .cache

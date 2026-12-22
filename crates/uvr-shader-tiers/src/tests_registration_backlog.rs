@@ -11,7 +11,9 @@ use uvr_gfx_core::{
     ContentDigest, GpuFeatureFlags, PipelineKind, PipelineResolver, PipelineResolverConfig,
     PipelineStageMask, PipelineStateDescriptor, ShaderStage, StageBytecodeOwned, StageBytecodeRef,
 };
-use uvr_shader_core::{IrModule, LoweringProfile, ShaderError, SpirvBinary, SpirvEmitter};
+use uvr_shader_core::{
+    FragmentOutputTypes, IrModule, LoweringProfile, ShaderError, SpirvBinary, SpirvEmitter,
+};
 
 use crate::cache_types::PipelineCacheKind;
 use crate::keys::{compute_pipeline_key, pso_stage_set_key, stage_cache_key};
@@ -151,7 +153,7 @@ impl SpirvEmitter for StageOrderEmitter {
 
 fn spawn_emit_waiter(target_count: usize) -> (ActorHandle<()>, uvr_actor::ReplyReceiver<()>) {
     let (tx, rx) = reply_channel();
-    let actor = match spawn(
+    let actor = spawn(
         "test-backlog-emit-notify",
         Intake::unbounded(),
         EmitTargetActor {
@@ -159,10 +161,8 @@ fn spawn_emit_waiter(target_count: usize) -> (ActorHandle<()>, uvr_actor::ReplyR
             seen: 0,
             waiter: Some(tx),
         },
-    ) {
-        Ok(handle) => handle,
-        Err(err) => panic!("spawn emit waiter failed: {err}"),
-    };
+    )
+    .unwrap_or_else(|err| panic!("spawn emit waiter failed: {err}"));
     (actor, rx)
 }
 
@@ -170,14 +170,13 @@ fn stage_set_digest(
     desc: &PipelineStateDescriptor,
     stages: &[StageBytecodeOwned],
 ) -> ContentDigest {
-    match pso_stage_set_key(
+    pso_stage_set_key(
         desc.root_argument_layout.as_ref(),
         desc.blend.uses_dual_src_blend(),
+        FragmentOutputTypes::from_pixel_formats(&desc.color_formats),
         stages.iter().map(|s| (s.stage, s.digest)),
-    ) {
-        Ok(k) => k,
-        Err(err) => panic!("pso_stage_set_key failed: {err}"),
-    }
+    )
+    .unwrap_or_else(|err| panic!("pso_stage_set_key failed: {err}"))
 }
 
 #[test]

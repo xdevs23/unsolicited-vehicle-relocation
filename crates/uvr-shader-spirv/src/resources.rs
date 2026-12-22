@@ -3,18 +3,18 @@
 use std::collections::BTreeMap;
 
 use rspirv::dr::{Builder, Operand};
-use spirv::{Decoration, ExecutionMode, ExecutionModel, StorageClass, Word};
+use spirv::{Decoration, ExecutionModel, StorageClass, Word};
 use uvr_gfx_core::{ImageComponentType, ImageViewKind};
 use uvr_shader_core::{
     BUFFER_STRIDE_TABLE_BINDING, BUFFER_STRIDE_TABLE_DESCRIPTOR_SET, BindingCount, BuiltInKind,
     EmissionErrorKind, GLOBAL_VA_TABLE_BINDING, GLOBAL_VA_TABLE_DESCRIPTOR_SET, ImageDim, IrModule,
-    IrType, MeshOutputTopology, RESOURCE_HEAP_STRIDE_BINDING, ResourceBinding, ResourceKind,
-    ScalarType, ShaderError, ShaderStage,
+    IrType, RESOURCE_HEAP_STRIDE_BINDING, ResourceBinding, ResourceKind, ScalarType, ShaderError,
+    ShaderStage,
 };
 
 use crate::policy::LoweringPlan;
 use crate::policy_scan::{BufferStrideUsage, ResourceHeapSampledKey, ResourceHeapStorageKey};
-pub use crate::resources_caps::emit_capabilities_and_extensions;
+pub use crate::resources_caps::{emit_capabilities_and_extensions, emit_execution_modes};
 use crate::resources_images::{declare_images_and_samplers, declare_resource_heap_buffers};
 use crate::resources_io::declare_io_and_builtins;
 use crate::resources_mesh::{MeshResources, declare_mesh_resources};
@@ -72,6 +72,9 @@ pub struct Resources {
     pub outputs: BTreeMap<u32, InterfaceVar>,
     pub loaded_builtins: BTreeMap<BuiltInKind, (Word, IrType)>,
     pub stored_builtins: BTreeMap<BuiltInKind, (Word, IrType)>,
+    pub base_vertex_var: Option<Word>,
+    pub base_instance_var: Option<Word>,
+    pub sample_mask_var: Option<Word>,
     pub subgroup_local_id_var: Option<Word>,
     pub subgroup_size_var: Option<Word>,
     pub helper_invocation_var: Option<Word>,
@@ -436,45 +439,5 @@ pub const fn execution_model_for_stage(stage: ShaderStage) -> ExecutionModel {
         ShaderStage::Mesh => ExecutionModel::MeshEXT,
         ShaderStage::Fragment => ExecutionModel::Fragment,
         ShaderStage::Compute => ExecutionModel::GLCompute,
-    }
-}
-
-pub fn emit_execution_modes(
-    builder: &mut Builder,
-    entry_fn: Word,
-    module: &IrModule,
-    plan: &LoweringPlan,
-) {
-    match module.stage {
-        ShaderStage::Fragment => {
-            builder.execution_mode(entry_fn, ExecutionMode::OriginUpperLeft, []);
-        }
-        ShaderStage::Compute | ShaderStage::Task => {
-            builder.execution_mode(entry_fn, ExecutionMode::LocalSize, plan.local_size);
-        }
-        ShaderStage::Mesh => {
-            builder.execution_mode(entry_fn, ExecutionMode::LocalSize, plan.local_size);
-            if let Some(mesh) = module.mesh.as_ref() {
-                builder.execution_mode(
-                    entry_fn,
-                    ExecutionMode::OutputVertices,
-                    [mesh.max_vertices],
-                );
-                builder.execution_mode(
-                    entry_fn,
-                    ExecutionMode::OutputPrimitivesEXT,
-                    [mesh.max_primitives],
-                );
-                let topo_mode = match mesh.topology {
-                    MeshOutputTopology::Lines => ExecutionMode::OutputLinesEXT,
-                    MeshOutputTopology::Triangles => ExecutionMode::OutputTrianglesEXT,
-                };
-                builder.execution_mode(entry_fn, topo_mode, []);
-            }
-        }
-        ShaderStage::Vertex
-        | ShaderStage::TessellationControl
-        | ShaderStage::TessellationEvaluation
-        | ShaderStage::Geometry => {}
     }
 }

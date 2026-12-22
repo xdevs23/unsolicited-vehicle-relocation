@@ -50,27 +50,35 @@ fn enables_shader_image_int64_atomics_only_with_extension_feature_and_shader_int
 }
 
 #[test]
-fn enables_and_reports_shader_draw_parameters_and_geometry_shader_when_supported() {
-    let both = resolve_device_plan(
+fn enables_and_reports_shader_draw_parameters_sample_rate_shading_and_geometry_shader() {
+    let all = resolve_device_plan(
         InstanceExtensionSet::empty(),
         DeviceExtensionSet::empty(),
-        SupportedFeatureMask::SHADER_DRAW_PARAMETERS | SupportedFeatureMask::GEOMETRY_SHADER,
+        SupportedFeatureMask::SHADER_DRAW_PARAMETERS
+            | SupportedFeatureMask::GEOMETRY_SHADER
+            | SupportedFeatureMask::SAMPLE_RATE_SHADING,
         VK_API_1_3,
         false,
     );
-    assert_eq!(both.vk11.shader_draw_parameters, ash::vk::TRUE);
-    assert_eq!(both.core_features.geometry_shader, ash::vk::TRUE);
+    assert_eq!(all.vk11.shader_draw_parameters, ash::vk::TRUE);
+    assert_eq!(all.core_features.geometry_shader, ash::vk::TRUE);
+    assert_eq!(all.core_features.sample_rate_shading, ash::vk::TRUE);
     assert!(
-        both.enabled_features
+        all.enabled_features
             .contains(SupportedFeatureMask::SHADER_DRAW_PARAMETERS)
     );
     assert!(
-        both.enabled_features
+        all.enabled_features
             .contains(SupportedFeatureMask::GEOMETRY_SHADER)
     );
-    let flags = map_enabled_feature_flags(both.enabled_features);
+    assert!(
+        all.enabled_features
+            .contains(SupportedFeatureMask::SAMPLE_RATE_SHADING)
+    );
+    let flags = map_enabled_feature_flags(all.enabled_features);
     assert!(flags.contains(GpuFeatureFlags::SHADER_DRAW_PARAMETERS));
     assert!(flags.contains(GpuFeatureFlags::GEOMETRY_SHADER));
+    assert!(flags.contains(GpuFeatureFlags::SAMPLE_RATE_SHADING));
 
     let none = resolve_device_plan(
         InstanceExtensionSet::empty(),
@@ -81,9 +89,11 @@ fn enables_and_reports_shader_draw_parameters_and_geometry_shader_when_supported
     );
     assert_eq!(none.vk11.shader_draw_parameters, ash::vk::FALSE);
     assert_eq!(none.core_features.geometry_shader, ash::vk::FALSE);
+    assert_eq!(none.core_features.sample_rate_shading, ash::vk::FALSE);
     let empty_flags = map_enabled_feature_flags(none.enabled_features);
     assert!(!empty_flags.contains(GpuFeatureFlags::SHADER_DRAW_PARAMETERS));
     assert!(!empty_flags.contains(GpuFeatureFlags::GEOMETRY_SHADER));
+    assert!(!empty_flags.contains(GpuFeatureFlags::SAMPLE_RATE_SHADING));
 }
 
 #[test]

@@ -31,10 +31,10 @@ fn spirv_lowering_target() -> LoweringTarget {
     }
 }
 
-fn val(id: u32, ty: IrType, op: IrOp) -> IrInst {
+fn val(id: u32, result_type: IrType, op: IrOp) -> IrInst {
     IrInst {
         result: Some(ValueId(id)),
-        result_type: ty,
+        result_type,
         op,
     }
 }
@@ -101,10 +101,7 @@ fn validate_spirv(words: &[u32]) {
     let Some(mut stdin) = child.stdin.take() else {
         panic!("spirv validator stdin pipe unavailable");
     };
-    let mut bytes = Vec::with_capacity(words.len() * 4);
-    for &w in words {
-        bytes.extend_from_slice(&w.to_le_bytes());
-    }
+    let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
     if let Err(err) = stdin.write_all(&bytes) {
         panic!("failed writing SPIR-V to spirv-val: {err}");
     }
@@ -252,15 +249,16 @@ fn build_loop_body_block() -> IrBlock {
 }
 
 fn module_for_stage(stage: ShaderStage, blocks: Vec<IrBlock>) -> IrModule {
+    let workgroup_size = if stage == ShaderStage::Compute {
+        [32, 1, 1]
+    } else {
+        [1, 1, 1]
+    };
     IrModule {
         stage,
         hw_stage: stage,
         wave_size: WaveSize::Wave32,
-        workgroup_size: if stage == ShaderStage::Compute {
-            [32, 1, 1]
-        } else {
-            [1, 1, 1]
-        },
+        workgroup_size,
         entry_block: BlockId(0),
         bindings: vec![ResourceBinding::new(
             0,
@@ -270,6 +268,7 @@ fn module_for_stage(stage: ShaderStage, blocks: Vec<IrBlock>) -> IrModule {
         )],
         root_argument_layout: RootArgumentLayout::default(),
         mesh: None,
+        fragment_control: uvr_shader_core::FragmentExecutionControl::default(),
         blocks,
     }
 }
@@ -494,6 +493,5 @@ fn validates_unreachable_merge_stub_and_fragment_helper_store_load() {
     );
 
     let (orig, t1, t2) = emit_and_validate_all_profiles(&stub_module);
-    assert!(t1.len() <= orig.len());
-    assert!(t2.len() <= orig.len());
+    assert!(t1.len() <= orig.len() && t2.len() <= orig.len());
 }

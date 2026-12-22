@@ -216,6 +216,8 @@ fn decodes_standalone_xdat_and_computes_deterministic_blake3_digest() {
             vertex_inputs: Vec::new(),
             fragment_attr_locations: Vec::new(),
             mesh: None,
+            ps_stage: None,
+            vs_stage: None,
         }
     );
     assert_eq!(

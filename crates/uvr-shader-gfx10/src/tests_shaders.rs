@@ -37,6 +37,8 @@ fn plain_contract(
         vertex_inputs: Vec::new(),
         fragment_attr_locations: Vec::new(),
         mesh: None,
+        ps_stage: None,
+        vs_stage: None,
     }
 }
 
@@ -116,15 +118,8 @@ fn lifts_llvm_assembled_fragment_shader_with_vintrp_mimg_fmac_sin_mrt0_and_demot
             ResourceBinding::new(0, 1, ResourceKind::Sampler, BindingCount::Fixed(1)),
         ],
         register_contract: RegisterContract {
-            user_sgpr_count: 12,
-            input_vgpr_count: 2,
-            wave_size: WaveSize::Wave32,
-            workgroup_size: [1, 1, 1],
-            workgroup_id_enables: [false; 3],
             interpolants: vec![(0, InterpolationMode::NoPerspective)],
-            vertex_inputs: Vec::new(),
-            fragment_attr_locations: Vec::new(),
-            mesh: None,
+            ..plain_contract(12, 2, WaveSize::Wave32, [1, 1, 1])
         },
         user_sgpr_layout: uvr_shader_core::UserSgprLayout::default(),
         content_digest: [1u8; 32],
@@ -460,15 +455,9 @@ fn remaps_fragment_vintrp_attr_through_fragment_attr_locations() {
         bytecode: bytecode.to_vec(),
         bindings: Vec::new(),
         register_contract: RegisterContract {
-            user_sgpr_count: 0,
-            input_vgpr_count: 0,
-            wave_size: WaveSize::Wave32,
-            workgroup_size: [1, 1, 1],
-            workgroup_id_enables: [false; 3],
             interpolants,
-            vertex_inputs: Vec::new(),
             fragment_attr_locations,
-            mesh: None,
+            ..plain_contract(0, 0, WaveSize::Wave32, [1, 1, 1])
         },
         user_sgpr_layout: uvr_shader_core::UserSgprLayout::default(),
         content_digest: [7u8; 32],

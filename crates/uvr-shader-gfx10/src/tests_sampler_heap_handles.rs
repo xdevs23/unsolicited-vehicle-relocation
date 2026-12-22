@@ -245,6 +245,8 @@ fn lifts_vgpr_spilled_sampler_heap_handle_in_fragment_and_mesh_stages() {
                 mesh_stride: 32,
                 outputs: Vec::new(),
             }),
+            ps_stage: None,
+            vs_stage: None,
         },
         user_sgpr_layout: UserSgprLayout {
             slots: vec![

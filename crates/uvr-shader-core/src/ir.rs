@@ -4,7 +4,10 @@ pub use crate::ir_image::{
     ImageConstOffset, ImageDim, ImageOffset, ImageSampleLod, IndexUniformity, ResourceRef,
     SamplerRef,
 };
-use crate::stage::{InterpolationMode, MeshContract, ResourceBinding, ShaderStage, WaveSize};
+use crate::stage::{
+    FragmentExecutionControl, InterpolationMode, MeshContract, ResourceBinding, ShaderStage,
+    WaveSize,
+};
 use crate::user_data::RootArgumentLayout;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -123,6 +126,9 @@ pub enum BuiltInKind {
     InstanceId,
     FragCoord,
     FrontFacing,
+    FragDepth,
+    SampleId,
+    SampleMask,
     WorkgroupId,
     LocalInvocationId,
     GlobalInvocationId,
@@ -436,5 +442,6 @@ pub struct IrModule {
     pub bindings: Vec<ResourceBinding>,
     pub root_argument_layout: RootArgumentLayout,
     pub mesh: Option<MeshContract>,
+    pub fragment_control: FragmentExecutionControl,
     pub blocks: Vec<IrBlock>,
 }

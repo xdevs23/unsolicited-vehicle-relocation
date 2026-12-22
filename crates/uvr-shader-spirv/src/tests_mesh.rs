@@ -172,6 +172,7 @@ fn emits_and_validates_full_triangle_mesh_shader_with_lds_and_per_primitive_outp
             num_32bit_values: 1,
         }]),
         mesh: Some(mesh_contract(MeshOutputTopology::Triangles)),
+        fragment_control: uvr_shader_core::FragmentExecutionControl::default(),
         blocks: vec![IrBlock {
             id: BlockId(0),
             instructions: build_triangle_mesh_body_insts(),
@@ -317,6 +318,7 @@ fn emits_and_validates_divergent_early_return_mesh_shader() {
             mesh_stride: 64,
             outputs: Vec::new(),
         }),
+        fragment_control: uvr_shader_core::FragmentExecutionControl::default(),
         blocks: build_divergent_mesh_blocks(),
     };
 
@@ -337,6 +339,7 @@ fn emits_and_validates_lines_topology_and_no_set_mesh_outputs_mesh_shader() {
         bindings: Vec::new(),
         root_argument_layout: RootArgumentLayout::default(),
         mesh: Some(mesh_contract(MeshOutputTopology::Lines)),
+        fragment_control: uvr_shader_core::FragmentExecutionControl::default(),
         blocks: vec![IrBlock {
             id: BlockId(0),
             instructions: vec![
@@ -394,6 +397,7 @@ fn rejects_mesh_shader_when_feature_disabled_or_contract_invalid() {
         bindings: Vec::new(),
         root_argument_layout: RootArgumentLayout::default(),
         mesh: Some(mesh_contract(MeshOutputTopology::Triangles)),
+        fragment_control: uvr_shader_core::FragmentExecutionControl::default(),
         blocks: vec![IrBlock {
             id: BlockId(0),
             instructions: vec![void_op(IrOp::Return)],

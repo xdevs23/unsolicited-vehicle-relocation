@@ -204,6 +204,10 @@ const ENABLED_FEATURE_PAIRS: &[(SupportedFeatureMask, GpuFeatureFlags)] = &[
         SupportedFeatureMask::GEOMETRY_SHADER,
         GpuFeatureFlags::GEOMETRY_SHADER,
     ),
+    (
+        SupportedFeatureMask::SAMPLE_RATE_SHADING,
+        GpuFeatureFlags::SAMPLE_RATE_SHADING,
+    ),
 ];
 
 fn map_enabled_feature_flags(enabled: SupportedFeatureMask) -> GpuFeatureFlags {

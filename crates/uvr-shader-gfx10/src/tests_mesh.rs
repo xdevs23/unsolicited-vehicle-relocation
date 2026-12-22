@@ -132,6 +132,8 @@ fn build_ngg_mesh_container(mesh: MeshContract, words: &[u32]) -> DecodedContain
             vertex_inputs: Vec::new(),
             fragment_attr_locations: Vec::new(),
             mesh: Some(mesh),
+            ps_stage: None,
+            vs_stage: None,
         },
         user_sgpr_layout: UserSgprLayout {
             slots: vec![
@@ -313,6 +315,8 @@ fn ignores_non_alloc_sendmsg_and_null_export_and_skips_mul_for_unit_mesh_stride(
                 mesh_stride: 1,
                 outputs: Vec::new(),
             }),
+            ps_stage: None,
+            vs_stage: None,
         },
         user_sgpr_layout: UserSgprLayout::default(),
         content_digest: [0u8; 32],

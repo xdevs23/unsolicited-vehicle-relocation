@@ -24,6 +24,7 @@ fn wave64_fragment_module(instructions: Vec<IrInst>) -> IrModule {
         bindings: Vec::new(),
         root_argument_layout: RootArgumentLayout::default(),
         mesh: None,
+        fragment_control: uvr_shader_core::FragmentExecutionControl::default(),
         blocks: vec![IrBlock {
             id: BlockId(0),
             instructions,
@@ -349,13 +350,19 @@ fn rejects_non_reduction_broadcast_lane_32_on_wave32_target() {
         unrelated_other_operand,
         conflicting_combines,
     ] {
-        let module = wave64_fragment_module(body);
-        assert_eq!(emit_via_registry(&module, &target_wave32_max()), expected);
+        assert_eq!(
+            emit_via_registry(&wave64_fragment_module(body), &target_wave32_max()),
+            expected
+        );
     }
 }
 
 #[test]
 fn emulates_intra_half_shuffle_locally_per_half_in_wave64_on_wave32_compute() {
+    let empty_lane = IrOp::Subgroup {
+        op: SubgroupOp::LaneId,
+        args: Vec::new(),
+    };
     let module = IrModule {
         stage: ShaderStage::Compute,
         hw_stage: ShaderStage::Compute,
@@ -365,17 +372,11 @@ fn emulates_intra_half_shuffle_locally_per_half_in_wave64_on_wave32_compute() {
         bindings: vec![fixed_binding(0, 0, ResourceKind::StorageBuffer)],
         root_argument_layout: RootArgumentLayout::default(),
         mesh: None,
+        fragment_control: uvr_shader_core::FragmentExecutionControl::default(),
         blocks: vec![IrBlock {
             id: BlockId(0),
             instructions: vec![
-                val(
-                    0,
-                    U32_T,
-                    IrOp::Subgroup {
-                        op: SubgroupOp::LaneId,
-                        args: Vec::new(),
-                    },
-                ),
+                val(0, U32_T, empty_lane),
                 val(1, U32_T, IrOp::Const { bits: 16 }),
                 val(
                     2,
@@ -455,7 +456,8 @@ fn narrows_select_wrapped_wave64_fragment_reduction_and_rejects_unguarded() {
         lhs: ValueId(0),
         rhs: ValueId(2),
     };
-    let mut base = fragment_reduction_body(U32_T, BinaryOp::BitOr, false)[..5].to_vec();
+    let base_ops = &fragment_reduction_body(U32_T, BinaryOp::BitOr, false)[..5];
+    let mut base = base_ops.to_vec();
     base.extend([
         val(5, IrType::Scalar(ScalarType::Bool), cmp),
         sel(6, 5, 4, 0),
@@ -471,22 +473,19 @@ fn narrows_select_wrapped_wave64_fragment_reduction_and_rejects_unguarded() {
             },
         ),
     ]);
-    let guarded = with_store_and_return(
-        with_tail(
-            base.clone(),
-            vec![
-                sel(10, 5, 9, 0),
-                val(11, U32_T, IrOp::Const { bits: 0 }),
-                bcast(12, 10, 11),
-            ],
-        ),
-        ValueId(12),
-    );
+    let tail = vec![
+        sel(10, 5, 9, 0),
+        val(11, U32_T, IrOp::Const { bits: 0 }),
+        bcast(12, 10, 11),
+    ];
+    let guarded = with_store_and_return(with_tail(base.clone(), tail), ValueId(12));
     let Ok(out) = emit_via_registry(&wave64_fragment_module(guarded), &target_wave32_max()) else {
         panic!("expected select-wrapped wave64 reduction to narrow");
     };
-    let ops = collect_body_ops(&out.words);
-    assert_eq!(count_op(&ops, Op::GroupNonUniformBroadcast), 1);
+    assert_eq!(
+        count_op(&collect_body_ops(&out.words), Op::GroupNonUniformBroadcast),
+        1
+    );
     validate_spirv(&out.words);
     let unguarded = wave64_fragment_module(with_store_and_return(base, ValueId(9)));
     assert_eq!(

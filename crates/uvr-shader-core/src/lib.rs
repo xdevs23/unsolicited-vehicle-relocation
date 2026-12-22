@@ -76,9 +76,11 @@ pub use profile::{
     is_low_precision_render_target,
 };
 pub use stage::{
-    BindingCount, CompareOp, InterpolationMode, MeshContract, MeshOutputParam, MeshOutputTopology,
-    RegisterContract, ResourceBinding, ResourceKind, SamplerAddressMode, SamplerBorderColor,
-    SamplerDesc, SamplerFilter, ShaderStage, VertexInputSemantic, WaveSize,
+    BindingCount, CompareOp, FragmentExecutionControl, FragmentOutputScalar, FragmentOutputTypes,
+    InterpolationMode, MeshContract, MeshOutputParam, MeshOutputTopology, PsConservativeZ,
+    PsInterpolantDesc, PsStageContract, RectListVaryingDesc, RegisterContract, ResourceBinding,
+    ResourceKind, SamplerAddressMode, SamplerBorderColor, SamplerDesc, SamplerFilter, ShaderStage,
+    VertexInputSemantic, VsInputAttr, VsOutputAttr, VsStageContract, WaveSize,
 };
 pub use target::{LoweringFeatureFlags, LoweringTarget};
 pub use user_data::{
@@ -148,6 +150,16 @@ pub trait SpirvEmitter: Send + Sync {
 
     fn emit(&self, module: &IrModule, target: &LoweringTarget) -> Result<SpirvBinary, ShaderError> {
         self.emit_with_profile(module, &LoweringProfile::from_target(*target))
+    }
+
+    fn emit_rectlist_geometry(
+        &self,
+        _outputs: &[RectListVaryingDesc],
+    ) -> Result<SpirvBinary, ShaderError> {
+        Err(ShaderError::EmissionFailed {
+            stage: ShaderStage::Geometry,
+            reason: EmissionErrorKind::UnsupportedStage,
+        })
     }
 }
 
@@ -243,6 +255,7 @@ mod tests {
             )],
             root_argument_layout: crate::RootArgumentLayout::default(),
             mesh: None,
+            fragment_control: crate::FragmentExecutionControl::default(),
             blocks: vec![IrBlock {
                 id: entry,
                 instructions: vec![
@@ -314,6 +327,8 @@ mod tests {
             vertex_inputs: Vec::new(),
             fragment_attr_locations: Vec::new(),
             mesh: None,
+            ps_stage: None,
+            vs_stage: None,
         };
         assert_eq!(contract.wave_size, WaveSize::Wave32);
     }

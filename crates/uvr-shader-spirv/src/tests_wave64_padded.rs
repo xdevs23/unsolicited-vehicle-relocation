@@ -42,6 +42,7 @@ fn compute_wave64(
         bindings,
         root_argument_layout: uvr_shader_core::RootArgumentLayout::default(),
         mesh: None,
+        fragment_control: uvr_shader_core::FragmentExecutionControl::default(),
         blocks,
     }
 }

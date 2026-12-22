@@ -368,12 +368,14 @@ fn rect_list_disables_culling_and_separates_pre_raster_library_from_triangle_lis
 
     let tri_key = pre_raster_key(
         vs_digest,
+        None,
         &desc.effective_rasterizer(&tri_variant),
         desc.topology_class,
         layout_digest,
     );
     let rect_key = pre_raster_key(
         vs_digest,
+        None,
         &desc.effective_rasterizer(&rect_variant),
         desc.topology_class,
         layout_digest,

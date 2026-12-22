@@ -25,6 +25,22 @@ use crate::tests_fixtures::{
 };
 use crate::tests_mock::MockDevice;
 
+fn empty_contract(workgroup_size: [u32; 3]) -> RegisterContract {
+    RegisterContract {
+        user_sgpr_count: 4,
+        input_vgpr_count: 1,
+        wave_size: WaveSize::Wave32,
+        workgroup_size,
+        workgroup_id_enables: [false; 3],
+        interpolants: Vec::new(),
+        vertex_inputs: Vec::new(),
+        fragment_attr_locations: Vec::new(),
+        mesh: None,
+        ps_stage: None,
+        vs_stage: None,
+    }
+}
+
 struct SamplerHeapOnlyDecoder;
 
 impl ContainerDecoder for SamplerHeapOnlyDecoder {
@@ -46,17 +62,7 @@ impl ContainerDecoder for SamplerHeapOnlyDecoder {
                     BindingCount::Unbounded,
                 ),
             ],
-            register_contract: RegisterContract {
-                user_sgpr_count: 4,
-                input_vgpr_count: 1,
-                wave_size: WaveSize::Wave32,
-                workgroup_size: [64, 1, 1],
-                workgroup_id_enables: [false; 3],
-                interpolants: Vec::new(),
-                vertex_inputs: Vec::new(),
-                fragment_attr_locations: Vec::new(),
-                mesh: None,
-            },
+            register_contract: empty_contract([64, 1, 1]),
             user_sgpr_layout: UserSgprLayout::default(),
             content_digest: *blake3::hash(raw).as_bytes(),
         })
@@ -86,6 +92,8 @@ fn sampler_heap_excluded_from_sampler_slot_count_and_root_push_constants_propaga
         image_component_types: BTreeMap::new(),
         image_view_kinds: BTreeMap::new(),
         vertex_inputs: Vec::new(),
+        vs_outputs: Vec::new(),
+        ps_flat_inputs: Vec::new(),
         workgroup_size: [1, 1, 1],
     };
     let Ok(layout_desc) = build_pipeline_layout_desc(
@@ -182,6 +190,8 @@ fn sampler_heap_layout_desc_adds_task_and_mesh_stages_when_enabled() {
         image_component_types: BTreeMap::new(),
         image_view_kinds: BTreeMap::new(),
         vertex_inputs: Vec::new(),
+        vs_outputs: Vec::new(),
+        ps_flat_inputs: Vec::new(),
         workgroup_size: [1, 1, 1],
     };
     let Ok(mesh_layout_desc) = build_pipeline_layout_desc(
@@ -257,17 +267,7 @@ impl ContainerDecoder for SamplerHeapGraphicsDecoder {
             hw_stage: stage,
             bytecode: raw.to_vec(),
             bindings,
-            register_contract: RegisterContract {
-                user_sgpr_count: 4,
-                input_vgpr_count: 1,
-                wave_size: WaveSize::Wave32,
-                workgroup_size: [1, 1, 1],
-                workgroup_id_enables: [false; 3],
-                interpolants: Vec::new(),
-                vertex_inputs: Vec::new(),
-                fragment_attr_locations: Vec::new(),
-                mesh: None,
-            },
+            register_contract: empty_contract([1, 1, 1]),
             user_sgpr_layout: UserSgprLayout::default(),
             content_digest: *blake3::hash(raw).as_bytes(),
         })
@@ -348,9 +348,17 @@ fn stage_cache_key_distinguishes_descriptor_table_size_and_heap_class() {
             digest,
             Some(&constants_only),
             &[],
-            false
+            false,
+            uvr_shader_core::FragmentOutputTypes::default(),
         ),
-        emitted_stage_cache_key(ShaderStage::Fragment, digest, None, &[], false)
+        emitted_stage_cache_key(
+            ShaderStage::Fragment,
+            digest,
+            None,
+            &[],
+            false,
+            uvr_shader_core::FragmentOutputTypes::default(),
+        )
     );
 }
 
@@ -409,17 +417,7 @@ impl ContainerDecoder for InterleavedBindingDecoder {
             hw_stage: ShaderStage::Compute,
             bytecode: raw.to_vec(),
             bindings,
-            register_contract: RegisterContract {
-                user_sgpr_count: 4,
-                input_vgpr_count: 1,
-                wave_size: WaveSize::Wave32,
-                workgroup_size: [64, 1, 1],
-                workgroup_id_enables: [false; 3],
-                interpolants: Vec::new(),
-                vertex_inputs: Vec::new(),
-                fragment_attr_locations: Vec::new(),
-                mesh: None,
-            },
+            register_contract: empty_contract([64, 1, 1]),
             user_sgpr_layout: UserSgprLayout::default(),
             content_digest: *blake3::hash(raw).as_bytes(),
         })

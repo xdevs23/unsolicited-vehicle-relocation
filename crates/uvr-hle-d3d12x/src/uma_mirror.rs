@@ -3,7 +3,7 @@
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
-use uvr_gfx_core::{BufferHandle, GraphicsDevice};
+use uvr_gfx_core::{BufferHandle, GpuFeatureFlags, GraphicsDevice};
 
 use crate::descriptor_table_cache::DescriptorTableCache;
 use crate::error::D3D12XError;
@@ -296,7 +296,11 @@ pub(crate) fn snapshot_uma_staging(
     }
     let global_va_raw_vas =
         collect_raw_uma_global_va_candidates(tables, dev_handle, recorded_ops, live_guest_mem);
-    let rectlist_candidates = snapshot_rectlist_draws(tables, recorded_ops, live_guest_mem);
+    let rectlist_candidates = if caps.features.contains(GpuFeatureFlags::GEOMETRY_SHADER) {
+        Vec::new()
+    } else {
+        snapshot_rectlist_draws(tables, recorded_ops, live_guest_mem)
+    };
     let layout_calc = services.surface_layout_calculator();
     let image_candidates = snapshot_uma_image_candidates(
         tables,

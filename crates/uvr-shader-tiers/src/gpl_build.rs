@@ -4,11 +4,11 @@ use std::path::Path;
 use std::time::Instant;
 
 use uvr_gfx_core::{
-    CompiledShaderStage, ContentDigest, DrawVariantKey, GfxError, GraphicsDevice,
+    CompiledShaderStage, ContentDigest, DrawVariantKey, GfxError, GpuFeatureFlags, GraphicsDevice,
     PipelineErrorKind, PipelineHandle, PipelineLayoutDesc, PipelineLayoutHandle,
     PipelineStateDescriptor, PipelineTier, RootArgumentLayout, ShaderStage, StageBytecodeRef,
 };
-use uvr_shader_core::{LoweringTarget, ShaderStageTools};
+use uvr_shader_core::{FragmentOutputTypes, LoweringTarget, ShaderStageTools};
 
 use crate::cache::PipelineMetadata;
 use crate::cache_actor::{CacheStore, map_actor_ask_error};
@@ -17,6 +17,7 @@ use crate::compile::{
 };
 use crate::gpl_link::{FinishGplArgs, finish_gpl_graphics_pipeline};
 use crate::keys::layout_cache_key;
+use crate::rectlist_stage::{build_rectlist_geometry_stage, needs_rectlist_geometry_stage};
 use crate::stage_slots::{apply_vertex_input_semantics, build_pipeline_metadata};
 use crate::tier2_build::{
     Tier2BuildTemplate, build_compute_tier2_template, build_graphics_tier2_template,
@@ -98,9 +99,37 @@ impl PipelineBuilder<'_> {
         stages: &[StageBytecodeRef<'_>],
         root_layout: Option<&RootArgumentLayout>,
         dual_src_blend: bool,
+        fragment_output_types: FragmentOutputTypes,
     ) -> Result<(), GfxError> {
-        self.compile_pipeline_stages(stages, root_layout, dual_src_blend)
+        self.compile_pipeline_stages(stages, root_layout, dual_src_blend, fragment_output_types)
             .map(|_| ())
+    }
+
+    fn maybe_build_rectlist_gs(
+        &self,
+        desc: &PipelineStateDescriptor,
+        variant: &DrawVariantKey,
+        stages: &[StageBytecodeRef<'_>],
+        compiled_entries: &crate::stage_slots::CompiledStageList,
+    ) -> Result<Option<([u8; 32], CompiledShaderStage)>, GfxError> {
+        let has_explicit_gs = stages.iter().any(|s| s.stage == ShaderStage::Geometry);
+        let has_gs_feature = self
+            .device
+            .capabilities()
+            .features
+            .contains(GpuFeatureFlags::GEOMETRY_SHADER);
+        if !needs_rectlist_geometry_stage(desc, variant, has_explicit_gs, has_gs_feature) {
+            return Ok(None);
+        }
+        let vs_outputs = compiled_entries
+            .iter()
+            .find(|(st, _, _)| *st == ShaderStage::Vertex)
+            .map_or(&[][..], |(_, _, e)| e.vs_outputs.as_slice());
+        let ps_flat_inputs = compiled_entries
+            .iter()
+            .find(|(st, _, _)| *st == ShaderStage::Fragment)
+            .map_or(&[][..], |(_, _, e)| e.ps_flat_inputs.as_slice());
+        build_rectlist_geometry_stage(self.tools, vs_outputs, ps_flat_inputs).map(Some)
     }
 
     pub fn build_graphics_pipeline(
@@ -112,10 +141,13 @@ impl PipelineBuilder<'_> {
         let started = Instant::now();
         let only_vs_fs =
             validate_graphics_stages(desc, stages, self.device.capabilities().features)?;
+        let (color_formats, _) = desc.effective_render_target_formats(variant);
+        let fragment_output_types = FragmentOutputTypes::from_pixel_formats(&color_formats);
         let (compiled_entries, inline_samplers) = self.compile_pipeline_stages(
             stages,
             desc.root_argument_layout.as_ref(),
             desc.blend.uses_dual_src_blend(),
+            fragment_output_types,
         )?;
         let entry_refs: Vec<&CompiledStageEntry> = compiled_entries
             .iter()
@@ -134,6 +166,12 @@ impl PipelineBuilder<'_> {
             inline_samplers,
             None,
         );
+        let rectlist_gs = self.maybe_build_rectlist_gs(
+            effective_desc,
+            effective_variant,
+            stages,
+            &compiled_entries,
+        )?;
         if self.gpl_active && only_vs_fs {
             let (handle, driver_cache_hit, tier2_template) = finish_gpl_graphics_pipeline(
                 self.device,
@@ -143,6 +181,7 @@ impl PipelineBuilder<'_> {
                     variant: effective_variant,
                     stages,
                     compiled_entries,
+                    geometry: rectlist_gs,
                     layout_digest,
                     layout_handle,
                     capture_tier2_template: self.capture_tier2_template,
@@ -157,10 +196,13 @@ impl PipelineBuilder<'_> {
                 metadata,
             });
         }
-        let compiled_stages: Vec<CompiledShaderStage> = compiled_entries
+        let mut compiled_stages: Vec<CompiledShaderStage> = compiled_entries
             .into_iter()
             .map(|(_, _, entry)| entry.stage.clone())
             .collect();
+        if let Some((_, gs_stage)) = rectlist_gs {
+            compiled_stages.push(gs_stage);
+        }
         let created = self.device.create_monolithic_graphics_pipeline(
             effective_desc,
             effective_variant,
@@ -209,8 +251,12 @@ impl PipelineBuilder<'_> {
             }
         }
         let root_layout = desc.root_argument_layout.as_ref();
-        let (compiled_entries, inline_samplers) =
-            self.compile_pipeline_stages(&[stage], root_layout, false)?;
+        let (compiled_entries, inline_samplers) = self.compile_pipeline_stages(
+            &[stage],
+            root_layout,
+            false,
+            FragmentOutputTypes::default(),
+        )?;
         let (_, _, compiled) =
             compiled_entries
                 .into_iter()

@@ -21,20 +21,37 @@ fn ssbo_binding(binding: u32) -> ResourceBinding {
     )
 }
 
+fn make_module(
+    stage: ShaderStage,
+    wave_size: WaveSize,
+    workgroup_size: [u32; 3],
+    bindings: Vec<ResourceBinding>,
+    blocks: Vec<IrBlock>,
+) -> IrModule {
+    IrModule {
+        stage,
+        hw_stage: stage,
+        wave_size,
+        workgroup_size,
+        entry_block: BlockId(0),
+        bindings,
+        root_argument_layout: uvr_shader_core::RootArgumentLayout::default(),
+        mesh: None,
+        fragment_control: uvr_shader_core::FragmentExecutionControl::default(),
+        blocks,
+    }
+}
+
 #[test]
 fn rejects_zero_dimension_workgroup_under_wave64_emulation() {
     let target = target_wave32_max();
     for wg in [[0, 1, 1], [8, 0, 1]] {
-        let module = IrModule {
-            stage: ShaderStage::Compute,
-            hw_stage: ShaderStage::Compute,
-            wave_size: WaveSize::Wave64,
-            workgroup_size: wg,
-            entry_block: BlockId(0),
-            bindings: Vec::new(),
-            root_argument_layout: uvr_shader_core::RootArgumentLayout::default(),
-            mesh: None,
-            blocks: vec![IrBlock {
+        let module = make_module(
+            ShaderStage::Compute,
+            WaveSize::Wave64,
+            wg,
+            Vec::new(),
+            vec![IrBlock {
                 id: BlockId(0),
                 instructions: vec![
                     val(
@@ -48,7 +65,7 @@ fn rejects_zero_dimension_workgroup_under_wave64_emulation() {
                     void_op(IrOp::Return),
                 ],
             }],
-        };
+        );
         assert_eq!(
             emit_via_registry(&module, &target),
             Err(ShaderError::EmissionFailed {
@@ -62,16 +79,12 @@ fn rejects_zero_dimension_workgroup_under_wave64_emulation() {
 #[test]
 fn rejects_divergent_dual_branch_under_wave64_emulation() {
     let u32_t = IrType::Scalar(ScalarType::U32);
-    let module = IrModule {
-        stage: ShaderStage::Compute,
-        hw_stage: ShaderStage::Compute,
-        wave_size: WaveSize::Wave64,
-        workgroup_size: [64, 1, 1],
-        entry_block: BlockId(0),
-        bindings: Vec::new(),
-        root_argument_layout: uvr_shader_core::RootArgumentLayout::default(),
-        mesh: None,
-        blocks: vec![
+    let module = make_module(
+        ShaderStage::Compute,
+        WaveSize::Wave64,
+        [64, 1, 1],
+        Vec::new(),
+        vec![
             IrBlock {
                 id: BlockId(0),
                 instructions: vec![
@@ -110,7 +123,7 @@ fn rejects_divergent_dual_branch_under_wave64_emulation() {
                 instructions: vec![void_op(IrOp::Return)],
             },
         ],
-    };
+    );
     assert_eq!(
         emit_via_registry(&module, &target_wave32_max()),
         Err(ShaderError::EmissionFailed {
@@ -132,6 +145,7 @@ fn build_split_loop_header_module() -> IrModule {
         bindings: vec![ssbo_binding(0)],
         root_argument_layout: uvr_shader_core::RootArgumentLayout::default(),
         mesh: None,
+        fragment_control: uvr_shader_core::FragmentExecutionControl::default(),
         blocks: vec![
             IrBlock {
                 id: BlockId(2),
@@ -245,6 +259,7 @@ fn widened_f16_rcp_uses_one_f32_and_f32_to_f16_quantizes() {
         bindings: vec![ssbo_binding(0)],
         root_argument_layout: uvr_shader_core::RootArgumentLayout::default(),
         mesh: None,
+        fragment_control: uvr_shader_core::FragmentExecutionControl::default(),
         blocks: vec![IrBlock {
             id: BlockId(0),
             instructions: vec![
@@ -326,6 +341,7 @@ fn widened_u16_to_i16_bitcast_sign_extends_and_i16_to_u16_masks() {
         bindings: vec![ssbo_binding(0)],
         root_argument_layout: uvr_shader_core::RootArgumentLayout::default(),
         mesh: None,
+        fragment_control: uvr_shader_core::FragmentExecutionControl::default(),
         blocks: vec![IrBlock {
             id: BlockId(0),
             instructions: vec![
@@ -366,16 +382,12 @@ fn widened_u16_to_i16_bitcast_sign_extends_and_i16_to_u16_masks() {
 
 #[test]
 fn rejects_device_execution_barrier_and_unsupported_stages() {
-    let barrier_mod = IrModule {
-        stage: ShaderStage::Compute,
-        hw_stage: ShaderStage::Compute,
-        wave_size: WaveSize::Wave32,
-        workgroup_size: [32, 1, 1],
-        entry_block: BlockId(0),
-        bindings: Vec::new(),
-        root_argument_layout: uvr_shader_core::RootArgumentLayout::default(),
-        mesh: None,
-        blocks: vec![IrBlock {
+    let barrier_mod = make_module(
+        ShaderStage::Compute,
+        WaveSize::Wave32,
+        [32, 1, 1],
+        Vec::new(),
+        vec![IrBlock {
             id: BlockId(0),
             instructions: vec![
                 void_op(IrOp::Barrier {
@@ -385,7 +397,7 @@ fn rejects_device_execution_barrier_and_unsupported_stages() {
                 void_op(IrOp::Return),
             ],
         }],
-    };
+    );
     assert_eq!(
         emit_via_registry(&barrier_mod, &target_wave32_max()),
         Err(ShaderError::EmissionFailed {
@@ -401,20 +413,16 @@ fn rejects_device_execution_barrier_and_unsupported_stages() {
         ShaderStage::Task,
         ShaderStage::Mesh,
     ] {
-        let stage_mod = IrModule {
+        let stage_mod = make_module(
             stage,
-            hw_stage: stage,
-            wave_size: WaveSize::Wave32,
-            workgroup_size: [32, 1, 1],
-            entry_block: BlockId(0),
-            bindings: Vec::new(),
-            root_argument_layout: uvr_shader_core::RootArgumentLayout::default(),
-            mesh: None,
-            blocks: vec![IrBlock {
+            WaveSize::Wave32,
+            [32, 1, 1],
+            Vec::new(),
+            vec![IrBlock {
                 id: BlockId(0),
                 instructions: vec![void_op(IrOp::Return)],
             }],
-        };
+        );
         assert_eq!(
             emit_via_registry(&stage_mod, &target_wave32_max()),
             Err(ShaderError::EmissionFailed {
@@ -428,16 +436,12 @@ fn rejects_device_execution_barrier_and_unsupported_stages() {
 #[test]
 fn marks_readonly_ssbo_nonwritable_and_rejects_undefined_output_value() {
     let u32_t = IrType::Scalar(ScalarType::U32);
-    let ro_mod = IrModule {
-        stage: ShaderStage::Compute,
-        hw_stage: ShaderStage::Compute,
-        wave_size: WaveSize::Wave32,
-        workgroup_size: [32, 1, 1],
-        entry_block: BlockId(0),
-        bindings: vec![ssbo_binding(0), ssbo_binding(1)],
-        root_argument_layout: uvr_shader_core::RootArgumentLayout::default(),
-        mesh: None,
-        blocks: vec![IrBlock {
+    let ro_mod = make_module(
+        ShaderStage::Compute,
+        WaveSize::Wave32,
+        [32, 1, 1],
+        vec![ssbo_binding(0), ssbo_binding(1)],
+        vec![IrBlock {
             id: BlockId(0),
             instructions: vec![
                 val(0, u32_t, IrOp::Const { bits: 0 }),
@@ -458,7 +462,7 @@ fn marks_readonly_ssbo_nonwritable_and_rejects_undefined_output_value() {
                 void_op(IrOp::Return),
             ],
         }],
-    };
+    );
     let Ok(bin) = emit_via_registry(&ro_mod, &target_wave32_max()) else {
         panic!("read-only ssbo shader must emit");
     };
@@ -468,16 +472,12 @@ fn marks_readonly_ssbo_nonwritable_and_rejects_undefined_output_value() {
             && a.operands.get(1) == Some(&Operand::Decoration(Decoration::NonWritable))
     }));
 
-    let bad_out = IrModule {
-        stage: ShaderStage::Fragment,
-        hw_stage: ShaderStage::Fragment,
-        wave_size: WaveSize::Wave32,
-        workgroup_size: [1, 1, 1],
-        entry_block: BlockId(0),
-        bindings: Vec::new(),
-        root_argument_layout: uvr_shader_core::RootArgumentLayout::default(),
-        mesh: None,
-        blocks: vec![IrBlock {
+    let bad_out = make_module(
+        ShaderStage::Fragment,
+        WaveSize::Wave32,
+        [1, 1, 1],
+        Vec::new(),
+        vec![IrBlock {
             id: BlockId(0),
             instructions: vec![
                 void_op(IrOp::StoreOutput {
@@ -488,7 +488,7 @@ fn marks_readonly_ssbo_nonwritable_and_rejects_undefined_output_value() {
                 void_op(IrOp::Return),
             ],
         }],
-    };
+    );
     assert_eq!(
         emit_via_registry(&bad_out, &target_wave32_max()),
         Err(ShaderError::InvalidIr {

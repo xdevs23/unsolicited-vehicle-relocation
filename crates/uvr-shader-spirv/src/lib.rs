@@ -19,6 +19,7 @@ mod emit_image_query;
 mod emit_image_rw;
 mod emit_image_sample;
 mod emit_io;
+mod emit_io_wave64;
 mod emit_mem;
 mod emit_mem_typed;
 mod emit_mesh;
@@ -36,6 +37,8 @@ mod policy_scan_broadcast;
 mod policy_scan_image;
 mod policy_scan_image_ops;
 mod policy_wave;
+pub mod rectlist_gs;
+mod rectlist_gs_decl;
 mod resources;
 mod resources_caps;
 mod resources_images;
@@ -86,6 +89,10 @@ mod tests_sampler_heap;
 #[cfg(test)]
 mod tests_spirv_audit;
 #[cfg(test)]
+mod tests_stage_abi;
+#[cfg(test)]
+mod tests_stage_abi_link;
+#[cfg(test)]
 mod tests_storage_image;
 #[cfg(test)]
 mod tests_storage_image_rw;
@@ -98,10 +105,15 @@ mod tests_wave64_padded;
 #[cfg(test)]
 mod tests_wave64_reduction;
 
+use std::collections::BTreeMap;
+
 use uvr_registry_core::LayerStore;
 use uvr_shader_core::{
-    IrModule, LoweringProfile, ShaderError, SpirvBinary, SpirvEmitter, SpirvEmitterSlot,
+    IrModule, LoweringProfile, ShaderError, ShaderStage, SpirvBinary, SpirvEmitter,
+    SpirvEmitterSlot,
 };
+
+pub use rectlist_gs::{RectListVaryingDesc, emit_rectlist_geometry_spirv};
 
 struct SpirvIrEmitter;
 
@@ -112,6 +124,23 @@ impl SpirvEmitter for SpirvIrEmitter {
         profile: &LoweringProfile,
     ) -> Result<SpirvBinary, ShaderError> {
         emit_cfg::emit_module_with_profile(module, profile)
+    }
+
+    fn emit_rectlist_geometry(
+        &self,
+        outputs: &[RectListVaryingDesc],
+    ) -> Result<SpirvBinary, ShaderError> {
+        let words = emit_rectlist_geometry_spirv(outputs)?;
+        Ok(SpirvBinary {
+            stage: ShaderStage::Geometry,
+            words,
+            entry_point: String::from("main"),
+            required_subgroup_size: None,
+            require_full_subgroups: false,
+            workgroup_x_divisor: 1,
+            image_component_types: BTreeMap::new(),
+            image_view_kinds: BTreeMap::new(),
+        })
     }
 }
 

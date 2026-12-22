@@ -122,6 +122,7 @@ fn sample_module(
         bindings,
         root_argument_layout: uvr_shader_core::RootArgumentLayout::default(),
         mesh: None,
+        fragment_control: uvr_shader_core::FragmentExecutionControl::default(),
         blocks: vec![IrBlock {
             id: BlockId(0),
             instructions,
@@ -187,6 +188,8 @@ impl ContainerDecoder for MultiStageSamplerDecoder {
                 vertex_inputs: Vec::new(),
                 fragment_attr_locations: Vec::new(),
                 mesh: None,
+                ps_stage: None,
+                vs_stage: None,
             },
             user_sgpr_layout: uvr_shader_core::UserSgprLayout::default(),
             content_digest: *blake3::hash(raw).as_bytes(),

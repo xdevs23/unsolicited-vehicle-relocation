@@ -6,11 +6,13 @@ use uvr_gfx_core::{
     ContentDigest, GfxError, InlineSamplerBinding, RootArgumentLayout, ShaderStage,
     StageBytecodeRef,
 };
-use uvr_shader_core::{IrModule, ResourceBinding, VertexInputSemantic};
+use uvr_shader_core::{
+    FragmentOutputTypes, IrModule, LoweringProfile, ResourceBinding, VertexInputSemantic,
+};
 
 use crate::cache_actor::map_actor_ask_error;
 use crate::cache_actor_state::{SeededStageArtifact, SeededStageArtifactReply};
-use crate::compile::{CompiledStageEntry, LiftedStageEntry, emit_stage, lift_stage};
+use crate::compile::{CompiledStageEntry, LiftedStageEntry, emit_stage_with_profile, lift_stage};
 use crate::gpl_build::{LiftedIrRetention, PipelineBuilder};
 use crate::inline_samplers::{assign_pipeline_inline_samplers, plan_pipeline_inline_samplers};
 use crate::keys::{emitted_stage_cache_key, stage_cache_key};
@@ -29,6 +31,7 @@ struct EmitStageRequest<'a> {
     module: &'a IrModule,
     vertex_inputs: &'a [VertexInputSemantic],
     dual_src_blend: bool,
+    fragment_output_types: FragmentOutputTypes,
     disk_already_loaded: bool,
 }
 
@@ -104,6 +107,7 @@ impl PipelineBuilder<'_> {
         stages: &[StageBytecodeRef<'_>],
         root_layout: Option<&RootArgumentLayout>,
         dual_src_blend: bool,
+        fragment_output_types: FragmentOutputTypes,
         disk_loaded: &mut [bool],
     ) -> Result<Option<(CompiledStageList, Vec<InlineSamplerBinding>)>, GfxError> {
         let mut stage_keys = Vec::with_capacity(stages.len());
@@ -138,12 +142,18 @@ impl PipelineBuilder<'_> {
         let mut out = Vec::with_capacity(stages.len());
         for (idx, &stage_ref) in stages.iter().enumerate() {
             let stage_dual_src = stage_ref.stage == ShaderStage::Fragment && dual_src_blend;
+            let stage_output_types = if stage_ref.stage == ShaderStage::Fragment {
+                fragment_output_types
+            } else {
+                FragmentOutputTypes::default()
+            };
             let emitted_key = emitted_stage_cache_key(
                 stage_ref.stage,
                 stage_ref.digest,
                 root_layout,
                 &planned.stage_remaps[idx],
                 stage_dual_src,
+                stage_output_types,
             )?;
             let cached = self
                 .cache
@@ -184,12 +194,18 @@ impl PipelineBuilder<'_> {
         req: &EmitStageRequest<'_>,
     ) -> Result<(ContentDigest, Arc<CompiledStageEntry>), GfxError> {
         let stage_dual_src = req.stage_ref.stage == ShaderStage::Fragment && req.dual_src_blend;
+        let stage_output_types = if req.stage_ref.stage == ShaderStage::Fragment {
+            req.fragment_output_types
+        } else {
+            FragmentOutputTypes::default()
+        };
         let key = emitted_stage_cache_key(
             req.stage_ref.stage,
             req.stage_ref.digest,
             req.root_layout,
             req.inline_remap,
             stage_dual_src,
+            stage_output_types,
         )?;
         if let Some(existing) = self
             .cache
@@ -214,9 +230,11 @@ impl PipelineBuilder<'_> {
             return Ok((key, from_disk));
         }
         let target = self.target.with_dual_src_blend(stage_dual_src);
-        let compiled = Arc::new(emit_stage(
+        let profile =
+            LoweringProfile::from_target(target).with_fragment_output_types(stage_output_types);
+        let compiled = Arc::new(emit_stage_with_profile(
             self.tools,
-            &target,
+            &profile,
             req.stage_ref,
             req.module,
             req.vertex_inputs.to_vec(),
@@ -241,12 +259,14 @@ impl PipelineBuilder<'_> {
         stages: &[StageBytecodeRef<'_>],
         root_layout: Option<&RootArgumentLayout>,
         dual_src_blend: bool,
+        fragment_output_types: FragmentOutputTypes,
     ) -> Result<(CompiledStageList, Vec<InlineSamplerBinding>), GfxError> {
         let mut disk_loaded = vec![false; stages.len()];
         if let Some(cached) = self.try_cached_stages_without_lift(
             stages,
             root_layout,
             dual_src_blend,
+            fragment_output_types,
             &mut disk_loaded,
         )? {
             return Ok(cached);
@@ -297,6 +317,7 @@ impl PipelineBuilder<'_> {
                 module,
                 vertex_inputs: &lifted_entries[idx].vertex_inputs,
                 dual_src_blend,
+                fragment_output_types,
                 disk_already_loaded: disk_loaded[idx],
             };
             let (emitted_key, entry) = self.get_or_emit_stage(&req)?;

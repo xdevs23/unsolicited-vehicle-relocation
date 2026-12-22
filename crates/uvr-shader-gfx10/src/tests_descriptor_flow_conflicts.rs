@@ -184,6 +184,8 @@ fn preserves_spilled_root_descriptor_across_guard_ladder_with_clobbered_sibling_
             vertex_inputs: Vec::new(),
             fragment_attr_locations: Vec::new(),
             mesh: None,
+            ps_stage: None,
+            vs_stage: None,
         },
         user_sgpr_layout: UserSgprLayout {
             slots: Vec::new(),

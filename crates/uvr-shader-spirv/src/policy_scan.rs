@@ -193,6 +193,12 @@ fn require_non_void(ctx: &ScanCtx<'_>, id: ValueId) -> Result<(), ShaderError> {
     Ok(())
 }
 
+fn insert_absent<K: Ord, V>(map: &mut BTreeMap<K, V>, key: K, val: V) {
+    if !map.contains_key(&key) {
+        map.extend([(key, val)]);
+    }
+}
+
 fn scan_io_op(
     ctx: &ScanCtx<'_>,
     usage: &mut ModuleUsage,
@@ -204,36 +210,43 @@ fn scan_io_op(
             location,
             interpolation,
         } => {
-            if !usage.inputs.contains_key(location) {
-                usage
-                    .inputs
-                    .extend([(*location, (result_type, *interpolation))]);
+            if ctx.stage == ShaderStage::Fragment
+                && matches!(
+                    interpolation,
+                    InterpolationMode::SmoothSample | InterpolationMode::NoPerspectiveSample
+                )
+            {
+                usage.feature_needs |= LoweringFeatureFlags::SAMPLE_RATE_SHADING;
             }
+            insert_absent(&mut usage.inputs, *location, (result_type, *interpolation));
         }
         IrOp::StoreOutput {
             location, value, ..
         } => {
             let ty = require_val_type(ctx.val_types, ctx.block_id, *value)?;
-            if !usage.outputs.contains_key(location) {
-                usage.outputs.extend([(*location, ty)]);
-            }
+            insert_absent(&mut usage.outputs, *location, ty);
         }
         IrOp::LoadBuiltIn(kind) => {
-            if *kind == BuiltInKind::SubgroupLocalInvocationId {
-                usage
-                    .subgroup_usage
-                    .note_full_op(WaveWidthSensitivity::LaneIdOnly);
-                usage.subgroup_ops.insert(SubgroupOperationFlags::BASIC);
+            match kind {
+                BuiltInKind::SubgroupLocalInvocationId => {
+                    usage
+                        .subgroup_usage
+                        .note_full_op(WaveWidthSensitivity::LaneIdOnly);
+                    usage.subgroup_ops.insert(SubgroupOperationFlags::BASIC);
+                }
+                BuiltInKind::VertexId | BuiltInKind::InstanceId => {
+                    usage.feature_needs |= LoweringFeatureFlags::SHADER_DRAW_PARAMETERS;
+                }
+                BuiltInKind::SampleId => {
+                    usage.feature_needs |= LoweringFeatureFlags::SAMPLE_RATE_SHADING;
+                }
+                _ => {}
             }
-            if !usage.loaded_builtins.contains_key(kind) {
-                usage.loaded_builtins.extend([(*kind, result_type)]);
-            }
+            insert_absent(&mut usage.loaded_builtins, *kind, result_type);
         }
         IrOp::StoreBuiltIn { kind, value, .. } => {
             let ty = require_val_type(ctx.val_types, ctx.block_id, *value)?;
-            if !usage.stored_builtins.contains_key(kind) {
-                usage.stored_builtins.extend([(*kind, ty)]);
-            }
+            insert_absent(&mut usage.stored_builtins, *kind, ty);
         }
         IrOp::SetMeshOutputs {
             vertex_count,

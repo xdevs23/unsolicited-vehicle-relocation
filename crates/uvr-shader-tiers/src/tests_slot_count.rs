@@ -78,6 +78,8 @@ impl ContainerDecoder for MultiBindingDecoder {
                 vertex_inputs: Vec::new(),
                 fragment_attr_locations: Vec::new(),
                 mesh: None,
+                ps_stage: None,
+                vs_stage: None,
             },
             user_sgpr_layout: uvr_shader_core::UserSgprLayout::default(),
             content_digest: *blake3::hash(raw).as_bytes(),
@@ -228,6 +230,8 @@ fn pipeline_layout_desc_preserves_image_component_types_and_distinct_layout_keys
         ]),
         image_view_kinds: BTreeMap::from([((3, 0), ImageViewKind::Dim2D), ((3, 1), view_kind)]),
         vertex_inputs: Vec::new(),
+        vs_outputs: Vec::new(),
+        ps_flat_inputs: Vec::new(),
         workgroup_size: [64, 1, 1],
     };
 
@@ -304,6 +308,8 @@ fn build_pipeline_layout_desc_rejects_conflicting_cross_stage_image_metadata() {
         image_component_types: component.into_iter().map(|c| ((1, 0), c)).collect(),
         image_view_kinds: view_kind.into_iter().map(|v| ((1, 0), v)).collect(),
         vertex_inputs: Vec::new(),
+        vs_outputs: Vec::new(),
+        ps_flat_inputs: Vec::new(),
         workgroup_size: [1, 1, 1],
     };
 

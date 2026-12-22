@@ -195,6 +195,8 @@ mod tests_spill_table;
 #[cfg(test)]
 mod tests_ssa;
 #[cfg(test)]
+mod tests_stage_abi;
+#[cfg(test)]
 mod tests_table_bindings;
 #[cfg(test)]
 mod tests_table_dispatch;

@@ -58,6 +58,7 @@ fn global_memory_module(wave_size: WaveSize, workgroup_size: [u32; 3]) -> IrModu
         )],
         root_argument_layout: RootArgumentLayout::default(),
         mesh: None,
+        fragment_control: uvr_shader_core::FragmentExecutionControl::default(),
         blocks: vec![IrBlock {
             id: BlockId(0),
             instructions: vec![
@@ -283,6 +284,7 @@ fn rejects_non_u64_global_address_with_type_mismatch() {
         )],
         root_argument_layout: RootArgumentLayout::default(),
         mesh: None,
+        fragment_control: uvr_shader_core::FragmentExecutionControl::default(),
         blocks: vec![IrBlock {
             id: BlockId(0),
             instructions: vec![
@@ -328,6 +330,7 @@ fn emits_fragment_helper_invocation_builtin_in_entry_point_interface() {
         bindings: Vec::new(),
         root_argument_layout: RootArgumentLayout::default(),
         mesh: None,
+        fragment_control: uvr_shader_core::FragmentExecutionControl::default(),
         blocks: vec![IrBlock {
             id: BlockId(0),
             instructions: vec![

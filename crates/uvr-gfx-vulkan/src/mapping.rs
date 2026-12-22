@@ -229,6 +229,7 @@ bitflags! {
         const SHADER_DRAW_PARAMETERS = 1 << 69;
         const GEOMETRY_SHADER = 1 << 70;
         const DYNAMIC_RENDERING_UNUSED_ATTACHMENTS = 1 << 71;
+        const SAMPLE_RATE_SHADING = 1 << 72;
     }
 }
 

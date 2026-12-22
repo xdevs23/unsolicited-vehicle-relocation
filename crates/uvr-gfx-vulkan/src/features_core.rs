@@ -50,6 +50,7 @@ fn select_core_feature_mask(sup: SupportedFeatureMask, enable_v13: bool) -> Supp
         SupportedFeatureMask::SHADER_RESOURCE_MIN_LOD,
         SupportedFeatureMask::SHADER_DRAW_PARAMETERS,
         SupportedFeatureMask::GEOMETRY_SHADER,
+        SupportedFeatureMask::SAMPLE_RATE_SHADING,
     ];
     for flag in unconditional {
         if sup.contains(flag) {
@@ -138,7 +139,8 @@ pub(crate) fn enable_core_features(
         .multi_draw_indirect(enabled.contains(F::MULTI_DRAW_INDIRECT))
         .draw_indirect_first_instance(enabled.contains(F::DRAW_INDIRECT_FIRST_INSTANCE))
         .shader_resource_min_lod(enabled.contains(F::SHADER_RESOURCE_MIN_LOD))
-        .geometry_shader(enabled.contains(F::GEOMETRY_SHADER));
+        .geometry_shader(enabled.contains(F::GEOMETRY_SHADER))
+        .sample_rate_shading(enabled.contains(F::SAMPLE_RATE_SHADING));
 
     let vk11 = vk::PhysicalDeviceVulkan11Features::default()
         .storage_buffer16_bit_access(enabled.contains(F::STORAGE_BUFFER_16BIT_ACCESS))

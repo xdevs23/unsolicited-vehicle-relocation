@@ -248,6 +248,7 @@ fn collect_vk10_feature_mask(core: &vk::PhysicalDeviceFeatures) -> SupportedFeat
         ),
         (core.shader_resource_min_lod, F::SHADER_RESOURCE_MIN_LOD),
         (core.geometry_shader, F::GEOMETRY_SHADER),
+        (core.sample_rate_shading, F::SAMPLE_RATE_SHADING),
     ];
     for (enabled, flag) in entries {
         if enabled == vk::TRUE {

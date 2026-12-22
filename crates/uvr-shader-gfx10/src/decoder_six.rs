@@ -105,9 +105,12 @@ fn decode_vop3_vintrp_f16(
             offset: pc,
         });
     }
+    let s1 = field_u16(w1, 9, 0x1FF);
+    let vsrc = s1.checked_sub(256).and_then(|v| u8::try_from(v).ok());
     Ok(Some(Gfx10InstKind::VintrpF16(VintrpF16Args {
         op: interp_op,
         vdst: field_u8(w0, 0, 0xFF),
+        vsrc,
         attr: field_u8(w1, 0, 0x3F),
         attr_chan: field_u8(w1, 6, 0x3),
         high: ((w1 >> 8) & 1) != 0,

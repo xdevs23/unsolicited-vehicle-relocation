@@ -90,6 +90,7 @@ fn module_with_blocks(blocks: Vec<IrBlock>) -> IrModule {
         bindings: Vec::new(),
         root_argument_layout: RootArgumentLayout::default(),
         mesh: None,
+        fragment_control: uvr_shader_core::FragmentExecutionControl::default(),
         blocks,
     }
 }

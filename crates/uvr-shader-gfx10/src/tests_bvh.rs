@@ -91,6 +91,8 @@ fn lift_compute(words: &[u32]) -> IrModule {
             vertex_inputs: Vec::new(),
             fragment_attr_locations: Vec::new(),
             mesh: None,
+            ps_stage: None,
+            vs_stage: None,
         },
         user_sgpr_layout: UserSgprLayout::default(),
         content_digest: [0x61u8; 32],

@@ -149,6 +149,8 @@ fn lift_bpermute_partial(words: &[u32], workgroup_size: [u32; 3]) -> Vec<IrInst>
             vertex_inputs: Vec::new(),
             fragment_attr_locations: Vec::new(),
             mesh: None,
+            ps_stage: None,
+            vs_stage: None,
         },
         user_sgpr_layout: uvr_shader_core::UserSgprLayout::default(),
         content_digest: [0x66u8; 32],

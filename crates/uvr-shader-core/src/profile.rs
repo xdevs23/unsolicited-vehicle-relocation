@@ -9,7 +9,7 @@ pub use crate::profile_policies::{
     PrecisionPolicy, RelaxedPrecisionMode, SelectLoweringPolicy, StageSubgroupWidth,
     SubgroupPolicy, WaveNarrowingPolicy, is_low_precision_render_target,
 };
-use crate::stage::WaveSize;
+use crate::stage::{FragmentOutputTypes, WaveSize};
 use crate::target::LoweringTarget;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -72,6 +72,7 @@ pub struct LoweringProfile {
     pub subgroup: SubgroupPolicy,
     pub control_flow: ControlFlowPolicy,
     pub pipeline_tier: PipelineTier,
+    pub fragment_output_types: FragmentOutputTypes,
 }
 
 impl LoweringProfile {
@@ -94,6 +95,7 @@ impl LoweringProfile {
             control_flow: ControlFlowPolicy::from_target(&target),
             pipeline_tier,
             target,
+            fragment_output_types: FragmentOutputTypes::all_float(),
         }
     }
 
@@ -105,6 +107,7 @@ impl LoweringProfile {
             subgroup: self.subgroup.sanitized_for(&self.target),
             control_flow: self.control_flow.sanitized_for(&self.target),
             pipeline_tier: self.pipeline_tier,
+            fragment_output_types: self.fragment_output_types,
         }
     }
 
@@ -146,7 +149,15 @@ impl LoweringProfile {
         } else {
             RelaxedPrecisionMode::LowPrecisionFragmentOutputs
         };
+        next.fragment_output_types = FragmentOutputTypes::from_pixel_formats(formats);
         next.sanitized()
+    }
+
+    #[must_use]
+    pub const fn with_fragment_output_types(&self, types: FragmentOutputTypes) -> Self {
+        let mut next = self.sanitized();
+        next.fragment_output_types = types;
+        next
     }
 
     #[must_use]

@@ -3,8 +3,8 @@
 use std::collections::HashMap;
 
 use uvr_shader_core::{
-    BlockId, DecodedContainer, InterpolationMode, IrErrorKind, IrModule, RootArgumentLayout,
-    ShaderError, ValueId, WaveSize,
+    BlockId, DecodedContainer, FragmentExecutionControl, InterpolationMode, IrErrorKind, IrModule,
+    RootArgumentLayout, ShaderError, ShaderStage, ValueId, WaveSize,
 };
 
 use crate::cfg::ControlFlowGraph;
@@ -51,6 +51,7 @@ pub struct LiftContext<'a> {
     pub active_sdwa: Option<ActiveSdwa>,
     pub cur_cfg_block: BlockId,
     pub(crate) active_loop_header: Option<ActiveLoopHeader>,
+    pub ps_barycentrics: HashMap<u8, InterpolationMode>,
 }
 
 struct LiftInit {
@@ -88,6 +89,7 @@ impl<'a> LiftContext<'a> {
             active_sdwa: None,
             cur_cfg_block: BlockId(0),
             active_loop_header: None,
+            ps_barycentrics: HashMap::new(),
         }
     }
 
@@ -162,9 +164,9 @@ impl<'a> LiftContext<'a> {
                 vdst,
                 attr,
                 attr_chan,
-                ..
+                vsrc,
             } => {
-                lift_vintrp(self, *cur_block, *op, *vdst, *attr, *attr_chan);
+                lift_vintrp(self, *cur_block, *op, *vdst, *attr, *attr_chan, *vsrc);
                 Ok(())
             }
             Gfx10InstKind::VintrpF16(args) => {
@@ -392,10 +394,13 @@ pub fn lift_module(
             max_vgpr,
         },
     );
-    ctx.seed_entry_registers(
-        program_has_vintrp(program),
-        program_has_fetch_shader(program),
-    );
+    let has_fetch_shader = program_has_fetch_shader(program)
+        || container
+            .register_contract
+            .vs_stage
+            .as_ref()
+            .is_some_and(|vs| vs.has_fetch_subroutine);
+    ctx.seed_entry_registers(program_has_vintrp(program), has_fetch_shader);
 
     for cfg_block in &cfg.blocks {
         ctx.cse_cache.clear();
@@ -430,6 +435,17 @@ pub fn lift_module(
     let root_argument_layout = ctx.root_layout;
     let mut blocks = ctx.ssa.finish();
     resolve_heap_uniformity(&mut blocks);
+    let fragment_control = if container.stage == ShaderStage::Fragment {
+        container
+            .register_contract
+            .ps_stage
+            .as_ref()
+            .map_or_else(FragmentExecutionControl::default, |ps| {
+                ps.execution_control()
+            })
+    } else {
+        FragmentExecutionControl::default()
+    };
     let mut module = IrModule {
         stage: container.stage,
         hw_stage: container.hw_stage,
@@ -439,6 +455,7 @@ pub fn lift_module(
         bindings: Vec::new(),
         root_argument_layout,
         mesh: container.register_contract.mesh.clone(),
+        fragment_control,
         blocks,
     };
     fold_lane_mask_bits(&mut module);

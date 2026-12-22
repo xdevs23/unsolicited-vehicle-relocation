@@ -13,6 +13,7 @@ use crate::buffer_stride_table::BufferStrideBatch;
 use crate::descriptor_table_cache::DescriptorTableCache;
 use crate::queue_ops::{ActiveRenderPass, build_rendering_pass};
 use crate::queue_ops_descriptors::{DescriptorWriteInputs, build_descriptor_writes};
+use crate::rectlist::resolve_rectlist_draw;
 use crate::state::{
     BoundRootView, BoundVertexBuffer, BufferSource, BundleRootConstantOverlay, ObjectTables,
     RecordedDispatchState, RecordedDrawState, apply_root_constant_overlay,
@@ -243,24 +244,6 @@ fn declared_push_constant_dwords(
         .unwrap_or(0)
 }
 
-fn resolve_rectlist_draw(
-    uma_staging: Option<UmaStagingView<'_>>,
-    op_index: usize,
-    mut draw_cmd: RecordedGpuOp,
-) -> (Option<(BufferHandle, u64)>, RecordedGpuOp) {
-    let slot0_override = if let RecordedGpuOp::Draw(draw) = &mut draw_cmd
-        && let Some(staging) = uma_staging.and_then(|s| s.resolve_rectlist(op_index))
-        && let Some(count) = draw.vertex_count.checked_mul(2)
-    {
-        draw.vertex_count = count;
-        draw.first_vertex = 0;
-        Some(staging)
-    } else {
-        None
-    };
-    (slot0_override, draw_cmd)
-}
-
 fn emit_draw_dynamic_state(
     state: &RecordedDrawState,
     width: u32,
@@ -391,7 +374,13 @@ pub(crate) fn emit_draw_ops(
     out.gpu_ops
         .push(RecordedGpuOp::BindGraphicsPipeline(pipeline));
     emit_draw_dynamic_state(state, width, height, out.gpu_ops);
-    let (slot0_override, draw_cmd) = resolve_rectlist_draw(ctx.uma_staging, op_index, draw_cmd);
+    let (slot0_override, draw_cmd) = resolve_rectlist_draw(
+        ctx.tables,
+        ctx.dev_handle,
+        ctx.uma_staging,
+        op_index,
+        draw_cmd,
+    );
     emit_vertex_buffer_binds(
         ctx.tables,
         ctx.uma_staging,

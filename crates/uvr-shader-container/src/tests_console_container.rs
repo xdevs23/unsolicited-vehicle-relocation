@@ -40,28 +40,28 @@ pub(crate) fn decode_container(raw: &[u8]) -> Result<DecodedContainer, ShaderErr
 }
 
 pub(crate) fn encode_fssm(isa: &[u8], use_sentinel_code_end: bool) -> Vec<u8> {
-    let code_off: usize = 0x100;
-    let prologue = [0xAAu8; 0x28];
-    let code_size = prologue.len() + isa.len();
-    let total_len = code_off + code_size;
+    let code_file_start: usize = 0x100;
+    let code_header = [0xAAu8; 0x18];
+    let code_size = code_header.len() + isa.len();
+    let total_len = code_file_start + code_size;
     let payload_len = u64_from_usize(total_len - 16);
-    let code_off_u64 = u64_from_usize(code_off);
+    let code_off_rel = u64_from_usize(code_file_start - 0x10);
     let code_size_u64 = u64_from_usize(code_size);
-    let code_end_u64 = if use_sentinel_code_end {
+    let user_data_off_u64 = if use_sentinel_code_end {
         CODE_END_SENTINEL
     } else {
-        u64_from_usize(total_len)
+        0
     };
 
     let mut out = vec![0u8; total_len];
     out[0..4].copy_from_slice(b"FSSM");
     out[4..8].copy_from_slice(&0x0101u32.to_le_bytes());
     out[8..16].copy_from_slice(&payload_len.to_le_bytes());
-    out[0xC0..0xC8].copy_from_slice(&code_off_u64.to_le_bytes());
+    out[0xC0..0xC8].copy_from_slice(&code_off_rel.to_le_bytes());
     out[0xC8..0xD0].copy_from_slice(&code_size_u64.to_le_bytes());
-    out[0xE8..0xF0].copy_from_slice(&code_end_u64.to_le_bytes());
-    out[code_off..code_off + prologue.len()].copy_from_slice(&prologue);
-    out[code_off + prologue.len()..total_len].copy_from_slice(isa);
+    out[0xE8..0xF0].copy_from_slice(&user_data_off_u64.to_le_bytes());
+    out[code_file_start..code_file_start + code_header.len()].copy_from_slice(&code_header);
+    out[code_file_start + code_header.len()..total_len].copy_from_slice(isa);
     out
 }
 
@@ -199,7 +199,9 @@ const fn binding(set: u32, slot: u32, kind: ResourceKind, count: BindingCount) -
 #[test]
 fn decodes_console_vertex_xbch_with_psv0_resource_mapping() {
     let isa = [0x01, 0x02, 0x03, 0x04, 0x00, 0x00, 0x81, 0xBF];
-    let xbch = encode_xbch(&encode_fssm(&isa, false));
+    let mut fssm = encode_fssm(&isa, false);
+    fssm[0xD4..0xD8].copy_from_slice(&(1u32 << 5).to_le_bytes());
+    let xbch = encode_xbch(&fssm);
     let dxil = encode_console_dxil(1, &[(0x01, &[0u8; 4]), (0x0D, &xbch)]);
     let psv0 = encode_psv0(
         24,
@@ -244,6 +246,8 @@ fn decodes_console_vertex_xbch_with_psv0_resource_mapping() {
             vertex_inputs: Vec::new(),
             fragment_attr_locations: Vec::new(),
             mesh: None,
+            ps_stage: None,
+            vs_stage: None,
         }
     );
     assert_eq!(
@@ -344,27 +348,28 @@ fn decodes_console_dxil_when_entry_table_offset_is_not_entry_count_times_entry_l
 
 fn encode_fssm_with_header(
     isa: &[u8],
-    code_off: usize,
+    code_file_start: usize,
     gfx_d4: u32,
     compute_rsrc2: u32,
 ) -> Vec<u8> {
-    let prologue = [0xAAu8; 0x28];
-    let code_size = prologue.len() + isa.len();
-    let total_len = code_off + code_size;
+    let code_header = [0xAAu8; 0x18];
+    let code_size = code_header.len() + isa.len();
+    let total_len = code_file_start + code_size;
     let payload_len = u64_from_usize(total_len - 16);
+    let code_off_rel = u64_from_usize(code_file_start - 0x10);
     let mut out = vec![0u8; total_len];
     out[0..4].copy_from_slice(b"FSSM");
     out[4..8].copy_from_slice(&0x0101u32.to_le_bytes());
     out[8..16].copy_from_slice(&payload_len.to_le_bytes());
-    out[0xC0..0xC8].copy_from_slice(&u64_from_usize(code_off).to_le_bytes());
+    out[0xC0..0xC8].copy_from_slice(&code_off_rel.to_le_bytes());
     out[0xC8..0xD0].copy_from_slice(&u64_from_usize(code_size).to_le_bytes());
     out[0xD4..0xD8].copy_from_slice(&gfx_d4.to_le_bytes());
-    out[0xE8..0xF0].copy_from_slice(&u64_from_usize(total_len).to_le_bytes());
-    if code_off >= 0x140 {
+    out[0xE8..0xF0].copy_from_slice(&CODE_END_SENTINEL.to_le_bytes());
+    if code_file_start >= 0x140 {
         out[0x138..0x13C].copy_from_slice(&compute_rsrc2.to_le_bytes());
     }
-    out[code_off..code_off + prologue.len()].copy_from_slice(&prologue);
-    out[code_off + prologue.len()..total_len].copy_from_slice(isa);
+    out[code_file_start..code_file_start + code_header.len()].copy_from_slice(&code_header);
+    out[code_file_start + code_header.len()..total_len].copy_from_slice(isa);
     out
 }
 

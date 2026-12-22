@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: MIT
 
 use rspirv::dr::Builder;
-use spirv::Capability;
+use spirv::{Capability, ExecutionMode, Word};
 use uvr_gfx_core::SubgroupOperationFlags;
-use uvr_shader_core::{ImageDim, IrModule, ResourceKind, ShaderStage};
+use uvr_shader_core::{
+    BuiltInKind, ImageDim, IrModule, MeshOutputTopology, PsConservativeZ, ResourceKind, ShaderStage,
+};
 
 use crate::policy::LoweringPlan;
 
@@ -205,5 +207,71 @@ pub fn emit_capabilities_and_extensions(
         builder.capability(Capability::GroupNonUniformQuad);
     }
 
+    if plan.use_draw_parameters() {
+        builder.capability(Capability::DrawParameters);
+    }
+    if plan.use_sample_rate_shading() {
+        builder.capability(Capability::SampleRateShading);
+    }
+
     emit_image_capabilities(builder, module, plan);
+}
+
+pub fn emit_execution_modes(
+    builder: &mut Builder,
+    entry_fn: Word,
+    module: &IrModule,
+    plan: &LoweringPlan,
+) {
+    match module.stage {
+        ShaderStage::Fragment => {
+            builder.execution_mode(entry_fn, ExecutionMode::OriginUpperLeft, []);
+            let writes_depth = plan
+                .usage
+                .stored_builtins
+                .contains_key(&BuiltInKind::FragDepth);
+            if module.fragment_control.early_fragment_tests && !writes_depth {
+                builder.execution_mode(entry_fn, ExecutionMode::EarlyFragmentTests, []);
+            }
+            if writes_depth {
+                builder.execution_mode(entry_fn, ExecutionMode::DepthReplacing, []);
+                match module.fragment_control.conservative_z {
+                    PsConservativeZ::DepthLess => {
+                        builder.execution_mode(entry_fn, ExecutionMode::DepthLess, []);
+                    }
+                    PsConservativeZ::DepthGreater => {
+                        builder.execution_mode(entry_fn, ExecutionMode::DepthGreater, []);
+                    }
+                    PsConservativeZ::Any => {}
+                }
+            }
+        }
+        ShaderStage::Compute | ShaderStage::Task => {
+            builder.execution_mode(entry_fn, ExecutionMode::LocalSize, plan.local_size);
+        }
+        ShaderStage::Mesh => {
+            builder.execution_mode(entry_fn, ExecutionMode::LocalSize, plan.local_size);
+            if let Some(mesh) = module.mesh.as_ref() {
+                builder.execution_mode(
+                    entry_fn,
+                    ExecutionMode::OutputVertices,
+                    [mesh.max_vertices],
+                );
+                builder.execution_mode(
+                    entry_fn,
+                    ExecutionMode::OutputPrimitivesEXT,
+                    [mesh.max_primitives],
+                );
+                let topo_mode = match mesh.topology {
+                    MeshOutputTopology::Lines => ExecutionMode::OutputLinesEXT,
+                    MeshOutputTopology::Triangles => ExecutionMode::OutputTrianglesEXT,
+                };
+                builder.execution_mode(entry_fn, topo_mode, []);
+            }
+        }
+        ShaderStage::Vertex
+        | ShaderStage::TessellationControl
+        | ShaderStage::TessellationEvaluation
+        | ShaderStage::Geometry => {}
+    }
 }
