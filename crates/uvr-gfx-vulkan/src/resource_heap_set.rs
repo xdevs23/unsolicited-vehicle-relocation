@@ -106,12 +106,17 @@ impl ResourceHeapSetPool {
             .entries
             .remove(&handle)
             .ok_or_else(|| VulkanError::from(GfxError::InvalidResourceHeapSetHandle { handle }))?;
-        let (evicted_buffers, evicted_images) = entry.tracker.drain_all_resources();
-        for buf_handle in evicted_buffers {
+        let drained = entry.tracker.drain_all_resources();
+        let mut refcount_err: Option<VulkanError> = None;
+        for (buf_handle, count) in drained.buffers {
+            if let Err(err) = buffers.decrement_resource_heap_refs(buf_handle, count)
+                && refcount_err.is_none()
+            {
+                refcount_err = Some(err);
+            }
             buffers.record_tickets(buf_handle, entry.tickets);
         }
-        let mut refcount_err: Option<VulkanError> = None;
-        for (img_handle, sampled, storage) in evicted_images {
+        for (img_handle, sampled, storage) in drained.images {
             images.record_tickets(img_handle, entry.tickets);
             if let Err(err) = decrement_image_refs(images, img_handle, sampled, storage)
                 && refcount_err.is_none()
@@ -150,12 +155,13 @@ impl ResourceHeapSetPool {
             .ok_or_else(|| VulkanError::from(GfxError::InvalidResourceHeapSetHandle { handle }))
     }
 
-    pub(crate) fn merge_tickets_for_buffer(&self, handle: BufferHandle, out: &mut QueueTicketSet) {
+    #[must_use]
+    pub fn active_tickets(&self) -> QueueTicketSet {
+        let mut out = QueueTicketSet::default();
         for entry in self.entries.values() {
-            if entry.tracker.contains_buffer(handle) {
-                out.merge(entry.tickets);
-            }
+            out.merge(entry.tickets);
         }
+        out
     }
 
     pub(crate) fn merge_tickets_for_image(&self, handle: ImageHandle, out: &mut QueueTicketSet) {
@@ -295,11 +301,16 @@ impl ResourceHeapSetPool {
             allocator.free_allocation_on_shutdown(device, fallback.allocation);
         }
         if let Some(mut entry) = self.default_fallback.take() {
-            let (evicted_buffers, evicted_images) = entry.tracker.drain_all_resources();
-            for buf_handle in evicted_buffers {
+            let drained = entry.tracker.drain_all_resources();
+            for (buf_handle, count) in drained.buffers {
+                if let Err(err) = buffers.decrement_resource_heap_refs(buf_handle, count) {
+                    eprintln!(
+                        "uvr-gfx-vulkan: fallback heap buffer refcount cleanup failed: {err}"
+                    );
+                }
                 buffers.record_tickets(buf_handle, entry.tickets);
             }
-            for (img_handle, sampled, storage) in evicted_images {
+            for (img_handle, sampled, storage) in drained.images {
                 images.record_tickets(img_handle, entry.tickets);
                 if let Err(err) = decrement_image_refs(images, img_handle, sampled, storage) {
                     eprintln!("uvr-gfx-vulkan: fallback heap refcount cleanup failed: {err}");
@@ -311,11 +322,16 @@ impl ResourceHeapSetPool {
             allocator.free_allocation_on_shutdown(device, entry.stride_allocation);
         }
         for (_, mut entry) in self.entries.drain() {
-            let (evicted_buffers, evicted_images) = entry.tracker.drain_all_resources();
-            for buf_handle in evicted_buffers {
+            let drained = entry.tracker.drain_all_resources();
+            for (buf_handle, count) in drained.buffers {
+                if let Err(err) = buffers.decrement_resource_heap_refs(buf_handle, count) {
+                    eprintln!(
+                        "uvr-gfx-vulkan: heap buffer refcount cleanup failed during teardown: {err}"
+                    );
+                }
                 buffers.record_tickets(buf_handle, entry.tickets);
             }
-            for (img_handle, sampled, storage) in evicted_images {
+            for (img_handle, sampled, storage) in drained.images {
                 images.record_tickets(img_handle, entry.tickets);
                 if let Err(err) = decrement_image_refs(images, img_handle, sampled, storage) {
                     eprintln!(
@@ -347,3 +363,8 @@ impl ResourceHeapSetPool {
 #[forbid(unsafe_code)]
 #[path = "resource_heap_set_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[forbid(unsafe_code)]
+#[path = "resource_heap_pool_tests.rs"]
+mod pool_tests;

@@ -21,6 +21,7 @@ pub struct BufferRecord {
     pub size: u64,
     pub usage: BufferUsageFlags,
     pub allocation: MemoryAllocation,
+    pub resource_heap_refs: u32,
     pub tickets: QueueTicketSet,
 }
 
@@ -115,6 +116,7 @@ pub fn query_buffer_memory_requirements(
 
 pub struct BufferTable {
     buffers: HashMap<BufferHandle, BufferRecord>,
+    heap_buffer_upload_tickets: QueueTicketSet,
     next_id: Option<NonZeroU64>,
 }
 
@@ -123,8 +125,57 @@ impl BufferTable {
     pub fn new() -> Self {
         Self {
             buffers: HashMap::new(),
+            heap_buffer_upload_tickets: QueueTicketSet::default(),
             next_id: Some(NonZeroU64::MIN),
         }
+    }
+
+    #[must_use]
+    pub const fn heap_buffer_upload_tickets(&self) -> QueueTicketSet {
+        self.heap_buffer_upload_tickets
+    }
+
+    pub fn increment_resource_heap_refs(
+        &mut self,
+        handle: BufferHandle,
+    ) -> Result<(), VulkanError> {
+        let record = self
+            .buffers
+            .get_mut(&handle)
+            .ok_or_else(|| VulkanError::from(GfxError::InvalidBufferHandle { handle }))?;
+        let next = record
+            .resource_heap_refs
+            .checked_add(1)
+            .ok_or_else(|| VulkanError::from(GfxError::AllocatorStateCorrupted))?;
+        if record.resource_heap_refs == 0 {
+            self.heap_buffer_upload_tickets.merge(record.tickets);
+        }
+        record.resource_heap_refs = next;
+        Ok(())
+    }
+
+    pub fn decrement_resource_heap_refs(
+        &mut self,
+        handle: BufferHandle,
+        count: u32,
+    ) -> Result<(), VulkanError> {
+        let record = self
+            .buffers
+            .get_mut(&handle)
+            .ok_or_else(|| VulkanError::from(GfxError::InvalidBufferHandle { handle }))?;
+        record.resource_heap_refs = record
+            .resource_heap_refs
+            .checked_sub(count)
+            .ok_or_else(|| VulkanError::from(GfxError::AllocatorStateCorrupted))?;
+        Ok(())
+    }
+
+    fn effective_tickets(record: &BufferRecord, heap_tickets: QueueTicketSet) -> QueueTicketSet {
+        let mut tickets = record.tickets;
+        if record.resource_heap_refs > 0 {
+            tickets.merge(heap_tickets);
+        }
+        tickets
     }
 
     pub fn create(
@@ -195,6 +246,7 @@ impl BufferTable {
             size,
             usage: desc.usage,
             allocation,
+            resource_heap_refs: 0,
             tickets: QueueTicketSet::default(),
         };
         self.buffers.extend([(handle, record)]);
@@ -206,12 +258,14 @@ impl BufferTable {
         ctx: &AllocatorContext<'_>,
         allocator: &mut VulkanAllocator,
         handle: BufferHandle,
+        heap_tickets: QueueTicketSet,
     ) -> Result<(), VulkanError> {
-        let tickets = self
-            .buffers
-            .get(&handle)
-            .ok_or(GfxError::InvalidBufferHandle { handle })?
-            .tickets;
+        let tickets = Self::effective_tickets(
+            self.buffers
+                .get(&handle)
+                .ok_or(GfxError::InvalidBufferHandle { handle })?,
+            heap_tickets,
+        );
         let retire_after = tickets.pending_tickets(ctx.completion)?;
         let record = self
             .buffers
@@ -236,6 +290,7 @@ impl BufferTable {
         offset: u64,
         len: u64,
         required_usage: BufferUsageFlags,
+        heap_tickets: QueueTicketSet,
     ) -> Result<(vk::Buffer, QueueTicketSet), VulkanError> {
         let record = self
             .buffers
@@ -256,7 +311,7 @@ impl BufferTable {
                 buffer_size: record.size,
             }));
         }
-        Ok((record.buffer, record.tickets))
+        Ok((record.buffer, Self::effective_tickets(record, heap_tickets)))
     }
 
     pub fn upload_target(
@@ -264,6 +319,7 @@ impl BufferTable {
         handle: BufferHandle,
         dst_offset: u64,
         len: u64,
+        heap_tickets: QueueTicketSet,
     ) -> Result<UploadTarget, VulkanError> {
         let record = self
             .buffers
@@ -292,7 +348,7 @@ impl BufferTable {
             buffer: record.buffer,
             route,
             usage: record.usage,
-            tickets: record.tickets,
+            tickets: Self::effective_tickets(record, heap_tickets),
         })
     }
 
@@ -343,12 +399,18 @@ impl BufferTable {
     pub fn record_ticket(&mut self, handle: BufferHandle, ticket: SubmissionTicket) {
         if let Some(record) = self.buffers.get_mut(&handle) {
             record.tickets.record(ticket);
+            if record.resource_heap_refs > 0 {
+                self.heap_buffer_upload_tickets.record(ticket);
+            }
         }
     }
 
     pub fn record_tickets(&mut self, handle: BufferHandle, tickets: QueueTicketSet) {
         if let Some(record) = self.buffers.get_mut(&handle) {
             record.tickets.merge(tickets);
+            if record.resource_heap_refs > 0 {
+                self.heap_buffer_upload_tickets.merge(tickets);
+            }
         }
     }
 
@@ -369,5 +431,11 @@ impl BufferTable {
             unsafe { device.destroy_buffer(record.buffer, None) };
             allocator.free_allocation_on_shutdown(device, record.allocation);
         }
+        self.heap_buffer_upload_tickets = QueueTicketSet::default();
     }
 }
+
+#[cfg(test)]
+#[forbid(unsafe_code)]
+#[path = "buffer_tests.rs"]
+mod tests;

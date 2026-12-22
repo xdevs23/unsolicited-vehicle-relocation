@@ -5,15 +5,16 @@ use std::num::NonZeroU64;
 use uvr_gfx_core::{
     BufferHandle, DescriptorBindingKind, DescriptorBindingShape, DescriptorBindingSpec,
     DescriptorBindingWrite, DescriptorResourceRef, GLOBAL_VA_TABLE_DESCRIPTOR_SET, GfxError,
-    PipelineErrorKind, PipelineStageMask, RESOURCE_HEAP_SAMPLED_IMAGE_SET,
+    PipelineErrorKind, PipelineStageMask, QueueRole, RESOURCE_HEAP_SAMPLED_IMAGE_SET,
     RESOURCE_HEAP_STORAGE_BUFFER_SET, RESOURCE_HEAP_STORAGE_IMAGE_SET,
-    RESOURCE_HEAP_STRIDE_BINDING, SAMPLER_HEAP_DESCRIPTOR_SET,
+    RESOURCE_HEAP_STRIDE_BINDING, SAMPLER_HEAP_DESCRIPTOR_SET, SubmissionTicket, TimelinePoint,
 };
 
 use super::{
-    VariableSetRoute, classify_descriptor_sets, needs_auto_resource_heap_stride_binding,
-    route_variable_descriptor_set,
+    VariableSetRoute, classify_descriptor_sets, combine_resource_heap_wait_tickets,
+    needs_auto_resource_heap_stride_binding, route_variable_descriptor_set,
 };
+use crate::queue_tickets::QueueTicketSet;
 
 fn storage_spec(set: u32, binding: u32) -> DescriptorBindingSpec {
     DescriptorBindingSpec {
@@ -143,4 +144,24 @@ fn detects_auto_resource_heap_stride_binding() {
         &[va_spec, stride_spec],
         &[va_write, explicit_stride_write]
     ));
+}
+
+#[test]
+fn combine_resource_heap_wait_tickets_merges_heap_and_upload_tickets() {
+    let mk = |role: QueueRole, pt: u64| SubmissionTicket {
+        role,
+        point: TimelinePoint::new(NonZeroU64::new(pt).unwrap_or(NonZeroU64::MIN)),
+    };
+    let heap_tickets =
+        QueueTicketSet::from_slice(&[mk(QueueRole::Graphics, 5), mk(QueueRole::Transfer, 2)]);
+    let upload_tickets =
+        QueueTicketSet::from_slice(&[mk(QueueRole::Transfer, 9), mk(QueueRole::Compute, 3)]);
+    assert_eq!(
+        combine_resource_heap_wait_tickets(heap_tickets, upload_tickets),
+        QueueTicketSet::from_slice(&[
+            mk(QueueRole::Graphics, 5),
+            mk(QueueRole::Compute, 3),
+            mk(QueueRole::Transfer, 9),
+        ])
+    );
 }

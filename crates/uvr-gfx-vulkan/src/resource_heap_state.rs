@@ -185,6 +185,7 @@ pub(crate) struct SlotTransitionActions {
     pub clear_storage_image: bool,
     pub meta_write: Option<[u32; 2]>,
     pub evicted_buffer: Option<BufferHandle>,
+    pub inserted_buffer: Option<BufferHandle>,
     pub refcount_decrement: Option<(ImageHandle, bool, bool)>,
     pub refcount_increment: Option<(ImageHandle, bool, bool)>,
 }
@@ -202,6 +203,11 @@ enum OccupiedSlot {
         had_sampled: bool,
         had_storage: bool,
     },
+}
+
+pub(crate) struct DrainedHeapResources {
+    pub buffers: Vec<(BufferHandle, u32)>,
+    pub images: Vec<(ImageHandle, bool, bool)>,
 }
 
 #[derive(Default)]
@@ -237,11 +243,6 @@ impl ResourceHeapSlotTracker {
     #[must_use]
     pub(crate) fn is_slot_occupied(&self, index: u32) -> bool {
         self.slots.contains_key(&index)
-    }
-
-    #[must_use]
-    pub(crate) fn contains_buffer(&self, handle: BufferHandle) -> bool {
-        self.buffer_refcounts.contains_key(&handle)
     }
 
     #[must_use]
@@ -304,6 +305,7 @@ impl ResourceHeapSlotTracker {
             } => {
                 self.slots.extend([(index, OccupiedSlot::Buffer(buffer))]);
                 inc_refcount(&mut self.buffer_refcounts, buffer);
+                actions.inserted_buffer = Some(buffer);
                 actions.meta_write = Some([stride, offset_shift]);
                 actions.clear_sampled_image = had_sampled;
                 actions.clear_storage_image = had_storage;
@@ -340,11 +342,9 @@ impl ResourceHeapSlotTracker {
         actions
     }
 
-    pub(crate) fn drain_all_resources(
-        &mut self,
-    ) -> (Vec<BufferHandle>, Vec<(ImageHandle, bool, bool)>) {
+    pub(crate) fn drain_all_resources(&mut self) -> DrainedHeapResources {
         self.pending_layout_images.clear();
-        let buffers: Vec<BufferHandle> = self.buffer_refcounts.drain().map(|(h, _)| h).collect();
+        let buffers: Vec<(BufferHandle, u32)> = self.buffer_refcounts.drain().collect();
         self.image_refcounts.clear();
         let mut images = Vec::new();
         for (_, slot) in self.slots.drain() {
@@ -357,7 +357,7 @@ impl ResourceHeapSlotTracker {
                 images.push((image, sampled, storage));
             }
         }
-        (buffers, images)
+        DrainedHeapResources { buffers, images }
     }
 
     #[must_use]

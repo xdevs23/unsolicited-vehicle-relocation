@@ -200,9 +200,10 @@ fn ensure_depth_copy_scratch(
         if capacity >= required_bytes.get() {
             return Ok(handle);
         }
+        let heap_tickets = subsystem.resource_heaps.active_tickets();
         subsystem
             .buffers
-            .destroy(ctx, &mut subsystem.allocator, handle)?;
+            .destroy(ctx, &mut subsystem.allocator, handle, heap_tickets)?;
         subsystem.depth_copy_scratch = None;
     }
     let desc = BufferDesc {

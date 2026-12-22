@@ -28,17 +28,20 @@ pub fn record_copy_buffer(
     copy: BufferCopyOp,
 ) -> Result<(), VulkanError> {
     rec.close_render_pass();
+    let heap_tickets = rec.resource_heaps.active_tickets();
     let (src_buf, src_tickets) = rec.buffers.copy_endpoint(
         copy.src,
         copy.src_offset,
         copy.size,
         BufferUsageFlags::TRANSFER_SRC,
+        heap_tickets,
     )?;
     let (dst_buf, dst_tickets) = rec.buffers.copy_endpoint(
         copy.dst,
         copy.dst_offset,
         copy.size,
         BufferUsageFlags::TRANSFER_DST,
+        heap_tickets,
     )?;
     if (copy.src == copy.dst || src_buf == dst_buf)
         && copy_ranges_overlap(copy.src_offset, copy.dst_offset, copy.size)
@@ -99,7 +102,10 @@ pub fn record_buffer_image_copy(
     }
     let vk_buf = buf.buffer;
     let buf_size = buf.size;
-    let buf_tickets = buf.tickets;
+    let mut buf_tickets = buf.tickets;
+    if buf.resource_heap_refs > 0 {
+        buf_tickets.merge(rec.resource_heaps.active_tickets());
+    }
     let img = rec.images.get(copy.image)?;
     let vk_img = img.image;
     let img_format = img.pixel_format;
@@ -359,11 +365,13 @@ pub fn record_fill_buffer(
     if !fill.offset.is_multiple_of(4) || !fill.size.is_multiple_of(4) {
         return Err(VulkanError::from(GfxError::InvalidAlignment { value: 4 }));
     }
+    let heap_tickets = rec.resource_heaps.active_tickets();
     let (vk_buf, tickets) = rec.buffers.copy_endpoint(
         fill.buffer,
         fill.offset,
         fill.size,
         BufferUsageFlags::TRANSFER_DST,
+        heap_tickets,
     )?;
     rec.note_tickets(tickets)?;
     rec.touched_buffers.push(fill.buffer);

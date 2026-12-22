@@ -401,7 +401,11 @@ pub(crate) fn apply_resource_heap_updates(
         };
         let actions = entry.tracker.apply_slot_change(index, change);
         if let Some(old_buf) = actions.evicted_buffer {
+            ctx.buffers.decrement_resource_heap_refs(old_buf, 1)?;
             ctx.buffers.record_tickets(old_buf, entry.tickets);
+        }
+        if let Some(new_buf) = actions.inserted_buffer {
+            ctx.buffers.increment_resource_heap_refs(new_buf)?;
         }
         if let Some((old_img, old_sampled, old_storage)) = actions.refcount_decrement {
             ctx.images.record_tickets(old_img, entry.tickets);

@@ -122,8 +122,8 @@ fn slot_tracker_maintains_refcounts_evictions_meta_writes_and_destroyed_tombston
     assert_eq!(a1.meta_write, Some([32, 12]));
     assert!(!a1.clear_buffer);
     assert_eq!(a1.evicted_buffer, None);
+    assert_eq!(a1.inserted_buffer, Some(buf_a));
     assert!(tracker.is_slot_occupied(0));
-    assert!(tracker.contains_buffer(buf_a));
 
     let a2 = apply(
         &mut tracker,
@@ -138,8 +138,8 @@ fn slot_tracker_maintains_refcounts_evictions_meta_writes_and_destroyed_tombston
     );
     assert!(a2.clear_buffer);
     assert_eq!(a2.evicted_buffer, Some(buf_a));
+    assert_eq!(a2.inserted_buffer, None);
     assert_eq!(a2.meta_write, Some([0, 0]));
-    assert!(!tracker.contains_buffer(buf_a));
     assert!(tracker.contains_image(img_a));
     assert_eq!(refs.get(&img_a), Some(&(1, 1)));
     assert!(tracker.pending_layout_images().contains(&img_a));
@@ -173,7 +173,6 @@ fn slot_tracker_maintains_refcounts_evictions_meta_writes_and_destroyed_tombston
     );
     assert_eq!(a4.meta_write, Some([16, 4]));
     tracker.on_buffer_destroyed(buf_b);
-    assert!(!tracker.contains_buffer(buf_b));
     assert!(tracker.is_slot_occupied(1));
     let a5 = apply(&mut tracker, &mut refs, 1, SlotOccupancyChange::Empty);
     assert!(a5.clear_buffer && a5.clear_sampled_image && a5.clear_storage_image);
@@ -181,15 +180,77 @@ fn slot_tracker_maintains_refcounts_evictions_meta_writes_and_destroyed_tombston
     assert_eq!(a5.evicted_buffer, None);
     assert!(!tracker.is_slot_occupied(1));
 
-    let (drained_bufs, drained_imgs) = tracker.drain_all_resources();
-    assert_eq!(drained_bufs, []);
-    assert_eq!(drained_imgs, vec![(img_b, true, false)]);
-    for (h, s, u) in drained_imgs {
+    let drained = tracker.drain_all_resources();
+    assert_eq!(drained.buffers, []);
+    assert_eq!(drained.images, vec![(img_b, true, false)]);
+    for (h, s, u) in drained.images {
         let entry = refs.entry(h).or_insert((0, 0));
         assert!(decrement_refcount_pair(&mut entry.0, &mut entry.1, s, u).is_ok());
     }
     assert_eq!(refs.get(&img_b), Some(&(0, 0)));
     assert!(tracker.pending_layout_images().is_empty());
+}
+
+#[test]
+fn slot_tracker_maintains_buffer_refcounts_across_write_overwrite_clear_and_drain() {
+    let mut tracker = ResourceHeapSlotTracker::new();
+    let mut buf_refs: HashMap<BufferHandle, u32> = HashMap::new();
+    let apply_buf = |tracker: &mut ResourceHeapSlotTracker,
+                     refs: &mut HashMap<BufferHandle, u32>,
+                     index: u32,
+                     change: SlotOccupancyChange| {
+        let actions = tracker.apply_slot_change(index, change);
+        if let Some(old_buf) = actions.evicted_buffer {
+            let entry = refs.entry(old_buf).or_insert(0);
+            assert!(*entry > 0);
+            *entry -= 1;
+        }
+        if let Some(new_buf) = actions.inserted_buffer {
+            let entry = refs.entry(new_buf).or_insert(0);
+            *entry += 1;
+        }
+        actions
+    };
+
+    let buf_a = buf(20);
+    let buf_b = buf(21);
+    let mk_buf = |buffer: BufferHandle| SlotOccupancyChange::Buffer {
+        buffer,
+        stride: 16,
+        offset_shift: 0,
+    };
+
+    let w0 = apply_buf(&mut tracker, &mut buf_refs, 0, mk_buf(buf_a));
+    assert_eq!(w0.evicted_buffer, None);
+    assert_eq!(w0.inserted_buffer, Some(buf_a));
+    assert_eq!(buf_refs.get(&buf_a), Some(&1));
+
+    let w1 = apply_buf(&mut tracker, &mut buf_refs, 1, mk_buf(buf_a));
+    assert_eq!(w1.inserted_buffer, Some(buf_a));
+    assert_eq!(buf_refs.get(&buf_a), Some(&2));
+
+    let ow = apply_buf(&mut tracker, &mut buf_refs, 0, mk_buf(buf_b));
+    assert_eq!(ow.evicted_buffer, Some(buf_a));
+    assert_eq!(ow.inserted_buffer, Some(buf_b));
+    assert_eq!(buf_refs.get(&buf_a), Some(&1));
+    assert_eq!(buf_refs.get(&buf_b), Some(&1));
+
+    let clr = apply_buf(&mut tracker, &mut buf_refs, 0, SlotOccupancyChange::Empty);
+    assert_eq!(clr.evicted_buffer, Some(buf_b));
+    assert_eq!(clr.inserted_buffer, None);
+    assert_eq!(buf_refs.get(&buf_b), Some(&0));
+
+    let w2 = apply_buf(&mut tracker, &mut buf_refs, 2, mk_buf(buf_a));
+    assert_eq!(w2.inserted_buffer, Some(buf_a));
+    assert_eq!(buf_refs.get(&buf_a), Some(&2));
+
+    let drained = tracker.drain_all_resources();
+    assert_eq!(drained.buffers, vec![(buf_a, 2)]);
+    for (h, count) in drained.buffers {
+        let entry = buf_refs.entry(h).or_insert(0);
+        *entry -= count;
+    }
+    assert_eq!(buf_refs.get(&buf_a), Some(&0));
 }
 
 #[test]

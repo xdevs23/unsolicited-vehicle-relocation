@@ -36,6 +36,7 @@ pub(super) struct MockBuffer {
     pub(super) size: u64,
     pub(super) route: UploadRoute,
     pub(super) usage: BufferUsageFlags,
+    pub(super) resource_heap_refs: u32,
     pub(super) tickets: QueueTicketSet,
     pub(super) direct_writes: Vec<(u64, Vec<u8>)>,
 }
@@ -48,6 +49,7 @@ pub(super) struct RecordedSubmission {
 
 pub(super) struct MockUploadEnv {
     pub(super) buffers: HashMap<BufferHandle, MockBuffer>,
+    pub(super) heap_tickets: QueueTicketSet,
     pub(super) completed: HashSet<SubmissionTicket>,
     pub(super) cursor: Option<RingCursor>,
     pub(super) ring_bytes: Vec<u8>,
@@ -68,6 +70,7 @@ impl MockUploadEnv {
         });
         Self {
             buffers: HashMap::new(),
+            heap_tickets: QueueTicketSet::default(),
             completed: HashSet::new(),
             cursor,
             ring_bytes,
@@ -93,6 +96,7 @@ impl MockUploadEnv {
             size,
             route,
             usage,
+            resource_heap_refs: 0,
             tickets,
             direct_writes: Vec::new(),
         };
@@ -144,11 +148,15 @@ impl UploadBatchOps for MockUploadEnv {
         if dst_offset.checked_add(len).ok_or_else(oob)? > rec.size {
             return Err(VulkanError::from(oob()));
         }
+        let mut tickets = rec.tickets;
+        if rec.resource_heap_refs > 0 {
+            tickets.merge(self.heap_tickets);
+        }
         Ok(UploadTarget {
             buffer: rec.vk_buffer,
             route: rec.route,
             usage: rec.usage,
-            tickets: rec.tickets,
+            tickets,
         })
     }
 

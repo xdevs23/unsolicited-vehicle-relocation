@@ -212,3 +212,97 @@ fn validates_usage_bounds_and_handles_preserving_completed_prefix_in_batch() {
         vec![Err(GfxError::InvalidBufferHandle { handle: missing })]
     );
 }
+
+#[test]
+fn uploads_to_resource_heap_referenced_buffers_wait_on_active_heap_tickets() {
+    let mut env = MockUploadEnv::new(Some(1024), 1024);
+    let heap_gfx = ticket(QueueRole::Graphics, 10);
+    let heap_comp = ticket(QueueRole::Compute, 6);
+    env.heap_tickets = QueueTicketSet::from_slice(&[heap_gfx, heap_comp]);
+
+    let dyn_bound = env.add_buffer(
+        1,
+        256,
+        UploadRoute::DirectWrite,
+        BufferUsageFlags::STORAGE,
+        QueueTicketSet::default(),
+    );
+    let dyn_unbound = env.add_buffer(
+        2,
+        256,
+        UploadRoute::DirectWrite,
+        BufferUsageFlags::STORAGE,
+        QueueTicketSet::default(),
+    );
+    let dev_bound = env.add_staged(3, 256, QueueTicketSet::default());
+    let dev_unbound = env.add_staged(4, 256, QueueTicketSet::default());
+    if let Some(b) = env.buffers.get_mut(&dyn_bound) {
+        b.resource_heap_refs = 1;
+    }
+    if let Some(b) = env.buffers.get_mut(&dev_bound) {
+        b.resource_heap_refs = 1;
+    }
+
+    let unbound_res = run_done(
+        &mut env,
+        vec![
+            owned_upload(dyn_unbound, 0, &[1u8; 16]),
+            owned_upload(dev_unbound, 0, &[2u8; 32]),
+        ],
+    );
+    assert_eq!(unbound_res.len(), 2);
+    assert_eq!(env.submissions.len(), 1);
+    assert!(env.submissions[0].waits.is_empty());
+
+    let bound_staged = run_done(&mut env, vec![owned_upload(dev_bound, 0, &[3u8; 32])]);
+    assert_eq!(bound_staged.len(), 1);
+    assert_eq!(env.submissions.len(), 2);
+    assert_eq!(
+        env.submissions[1].waits,
+        QueueTicketSet::from_slice(&[heap_gfx, heap_comp])
+    );
+
+    let state = UploadBatchState::new(vec![owned_upload(dyn_bound, 0, &[4u8; 16])]);
+    let Ok(UploadBatchStepOutcome::Wait {
+        ticket: wait1,
+        state: s1,
+    }) = execute_upload_batch_step_with(&mut env, state, 64)
+    else {
+        panic!("direct write to heap-referenced buffer must wait on first heap ticket");
+    };
+    assert_eq!(wait1, heap_gfx);
+    assert_eq!(
+        env.buffers.get(&dyn_bound).map(|b| b.direct_writes.len()),
+        Some(0)
+    );
+
+    env.complete(heap_gfx);
+    let Ok(UploadBatchStepOutcome::Wait {
+        ticket: wait2,
+        state: s2,
+    }) = execute_upload_batch_step_with(&mut env, s1, 64)
+    else {
+        panic!("direct write to heap-referenced buffer must still wait on second heap ticket");
+    };
+    assert_eq!(wait2, heap_comp);
+    assert_eq!(
+        env.buffers.get(&dyn_bound).map(|b| b.direct_writes.len()),
+        Some(0)
+    );
+
+    env.complete(heap_comp);
+    let Ok(UploadBatchStepOutcome::Done(done)) = execute_upload_batch_step_with(&mut env, s2, 64)
+    else {
+        panic!("direct write must complete once all active heap tickets complete");
+    };
+    assert_eq!(
+        done,
+        vec![Ok(upload_res(None, 16, UploadRoute::DirectWrite))]
+    );
+    assert_eq!(
+        env.buffers
+            .get(&dyn_bound)
+            .map(|b| b.direct_writes.as_slice()),
+        Some([(0u64, vec![4u8; 16])].as_slice())
+    );
+}

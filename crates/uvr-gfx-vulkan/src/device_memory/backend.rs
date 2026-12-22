@@ -117,14 +117,10 @@ impl MemoryBackend for VulkanMemoryBackend {
 
     fn destroy_buffer(&mut self, handle: BufferHandle) -> MemoryOpOutcome<()> {
         self.run_with_pressure(|ctx, subsystem| {
-            let mut heap_tickets = QueueTicketSet::default();
-            subsystem
-                .resource_heaps
-                .merge_tickets_for_buffer(handle, &mut heap_tickets);
-            subsystem.buffers.record_tickets(handle, heap_tickets);
+            let heap_tickets = subsystem.resource_heaps.active_tickets();
             subsystem
                 .buffers
-                .destroy(ctx, &mut subsystem.allocator, handle)?;
+                .destroy(ctx, &mut subsystem.allocator, handle, heap_tickets)?;
             subsystem.resource_heaps.on_buffer_destroyed(handle);
             Ok(())
         })
@@ -295,11 +291,13 @@ impl MemoryBackend for VulkanMemoryBackend {
                 len_u64,
                 atom_size,
             };
+            let heap_tickets = subsystem.resource_heaps.active_tickets();
             match execute_upload_step(
                 ctx,
                 &mut subsystem.allocator,
                 &mut subsystem.buffers,
                 &mut subsystem.staging,
+                heap_tickets,
                 &req,
             )? {
                 QueueStep::Done(result) => Ok(UploadStepOutcome::Done(result)),
@@ -314,11 +312,13 @@ impl MemoryBackend for VulkanMemoryBackend {
         atom_size: u64,
     ) -> MemoryOpOutcome<UploadBatchStepOutcome> {
         self.run_with_pressure(|ctx, subsystem| {
+            let heap_tickets = subsystem.resource_heaps.active_tickets();
             execute_upload_batch_step(
                 ctx,
                 &mut subsystem.allocator,
                 &mut subsystem.buffers,
                 &mut subsystem.staging,
+                heap_tickets,
                 state,
                 atom_size,
             )

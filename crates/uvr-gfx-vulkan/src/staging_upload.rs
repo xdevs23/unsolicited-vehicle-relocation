@@ -29,9 +29,10 @@ pub fn execute_upload_step(
     allocator: &mut VulkanAllocator,
     buffers: &mut BufferTable,
     staging: &mut StagingRing,
+    heap_tickets: QueueTicketSet,
     req: &UploadRequest<'_>,
 ) -> Result<QueueStep<StagingUploadResult>, VulkanError> {
-    let target = buffers.upload_target(req.dst, req.dst_offset, req.len_u64)?;
+    let target = buffers.upload_target(req.dst, req.dst_offset, req.len_u64, heap_tickets)?;
     if target.route == UploadRoute::StagedCopy
         && !target.usage.contains(BufferUsageFlags::TRANSFER_DST)
     {
@@ -90,6 +91,7 @@ struct VulkanUploadBatchOps<'a, 'b> {
     allocator: &'a mut VulkanAllocator,
     buffers: &'a mut BufferTable,
     staging: &'a mut StagingRing,
+    heap_tickets: QueueTicketSet,
 }
 
 impl UploadBatchOps for VulkanUploadBatchOps<'_, '_> {
@@ -99,7 +101,8 @@ impl UploadBatchOps for VulkanUploadBatchOps<'_, '_> {
         dst_offset: u64,
         len: u64,
     ) -> Result<UploadTarget, VulkanError> {
-        self.buffers.upload_target(handle, dst_offset, len)
+        self.buffers
+            .upload_target(handle, dst_offset, len, self.heap_tickets)
     }
 
     fn first_pending_ticket(
@@ -195,6 +198,7 @@ pub fn execute_upload_batch_step(
     allocator: &mut VulkanAllocator,
     buffers: &mut BufferTable,
     staging: &mut StagingRing,
+    heap_tickets: QueueTicketSet,
     state: UploadBatchState,
     atom_size: u64,
 ) -> Result<UploadBatchStepOutcome, VulkanError> {
@@ -203,6 +207,7 @@ pub fn execute_upload_batch_step(
         allocator,
         buffers,
         staging,
+        heap_tickets,
     };
     execute_upload_batch_step_with(&mut ops, state, atom_size)
 }
