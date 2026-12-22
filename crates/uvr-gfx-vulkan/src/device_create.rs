@@ -59,6 +59,7 @@ struct ExtensionFeatureChain {
     desc_buf: vk::PhysicalDeviceDescriptorBufferFeaturesEXT<'static>,
     eds3: vk::PhysicalDeviceExtendedDynamicState3FeaturesEXT<'static>,
     local_read: vk::PhysicalDeviceDynamicRenderingLocalReadFeaturesKHR<'static>,
+    unused_attachments: vk::PhysicalDeviceDynamicRenderingUnusedAttachmentsFeaturesEXT<'static>,
     swapchain_m1: vk::PhysicalDeviceSwapchainMaintenance1FeaturesEXT<'static>,
     mesh: vk::PhysicalDeviceMeshShaderFeaturesEXT<'static>,
     accel_struct: vk::PhysicalDeviceAccelerationStructureFeaturesKHR<'static>,
@@ -96,6 +97,11 @@ impl ExtensionFeatureChain {
                 .dynamic_rendering_local_read(
                     ef.contains(SupportedFeatureMask::DYNAMIC_RENDERING_LOCAL_READ),
                 ),
+            unused_attachments:
+                vk::PhysicalDeviceDynamicRenderingUnusedAttachmentsFeaturesEXT::default()
+                    .dynamic_rendering_unused_attachments(
+                        ef.contains(SupportedFeatureMask::DYNAMIC_RENDERING_UNUSED_ATTACHMENTS),
+                    ),
             swapchain_m1: vk::PhysicalDeviceSwapchainMaintenance1FeaturesEXT::default()
                 .swapchain_maintenance1(ef.contains(SupportedFeatureMask::SWAPCHAIN_MAINTENANCE1)),
             mesh: vk::PhysicalDeviceMeshShaderFeaturesEXT::default()
@@ -146,6 +152,9 @@ impl ExtensionFeatureChain {
         }
         if ef.contains(SupportedFeatureMask::DYNAMIC_RENDERING_LOCAL_READ) {
             features2 = features2.push_next(&mut self.local_read);
+        }
+        if ef.contains(SupportedFeatureMask::DYNAMIC_RENDERING_UNUSED_ATTACHMENTS) {
+            features2 = features2.push_next(&mut self.unused_attachments);
         }
         if ef.contains(SupportedFeatureMask::SWAPCHAIN_MAINTENANCE1) {
             features2 = features2.push_next(&mut self.swapchain_m1);

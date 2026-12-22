@@ -4,8 +4,9 @@ mod gpl;
 
 use ash::vk;
 use uvr_gfx_core::{
-    CompiledShaderStage, DrawVariantKey, GfxError, GfxOperation, GpuCapabilities,
-    PipelineErrorKind, PipelineKind, PipelineStageMask, PipelineStateDescriptor, ShaderStage,
+    CompiledShaderStage, DrawVariantKey, GfxError, GfxOperation, GpuCapabilities, GpuFeatureFlags,
+    PipelineErrorKind, PipelineKind, PipelineStageMask, PipelineStateDescriptor, PixelFormat,
+    ShaderStage,
 };
 
 pub use self::gpl::{create_raw_gpl_library, create_raw_linked_graphics_pipeline};
@@ -119,11 +120,24 @@ fn validate_monolithic_graphics_stages(
     match kind {
         PipelineKind::Graphics => {
             for stage in stages {
-                if !matches!(stage.stage, ShaderStage::Vertex | ShaderStage::Fragment) {
-                    return Err(pipe_err(PipelineErrorKind::UnsupportedShaderStage {
-                        stage: stage.stage,
-                    }));
+                match stage.stage {
+                    ShaderStage::Vertex | ShaderStage::Fragment => {}
+                    ShaderStage::Geometry => {
+                        validate_shader_stage_supported(caps, ShaderStage::Geometry)?;
+                    }
+                    other => {
+                        return Err(pipe_err(PipelineErrorKind::UnsupportedShaderStage {
+                            stage: other,
+                        }));
+                    }
                 }
+            }
+            if seen.contains(PipelineStageMask::GEOMETRY)
+                && !seen.contains(PipelineStageMask::VERTEX)
+            {
+                return Err(pipe_err(PipelineErrorKind::MissingRequiredStage {
+                    stage: ShaderStage::Vertex,
+                }));
             }
             Ok(false)
         }
@@ -151,6 +165,34 @@ fn validate_monolithic_graphics_stages(
             stage: ShaderStage::Compute,
         })),
     }
+}
+
+pub(crate) fn resolve_effective_pipeline_formats(
+    caps: &GpuCapabilities,
+    desc: &PipelineStateDescriptor,
+    variant: &DrawVariantKey,
+) -> (Vec<PixelFormat>, PixelFormat) {
+    let (mut colors, mut depth) = desc.effective_render_target_formats(variant);
+    if !caps
+        .features
+        .contains(GpuFeatureFlags::DYNAMIC_RENDERING_UNUSED_ATTACHMENTS)
+    {
+        for (idx, fmt) in colors.iter_mut().enumerate() {
+            if variant
+                .bound_rtv_formats
+                .get(idx)
+                .copied()
+                .unwrap_or(PixelFormat::Unknown)
+                == PixelFormat::Unknown
+            {
+                *fmt = PixelFormat::Unknown;
+            }
+        }
+        if variant.bound_dsv_format == PixelFormat::Unknown {
+            depth = PixelFormat::Unknown;
+        }
+    }
+    (colors, depth)
 }
 
 fn attach_geometry_input<'a>(
@@ -210,7 +252,8 @@ pub fn create_raw_monolithic_graphics_pipeline(
     let rasterizer = desc.effective_rasterizer(variant);
     let raster_state = build_rasterization_state(ctx.caps, &rasterizer)?;
 
-    let (effective_colors, effective_depth) = desc.effective_render_target_formats(variant);
+    let (effective_colors, effective_depth) =
+        resolve_effective_pipeline_formats(ctx.caps, desc, variant);
     let vk_colors = resolve_color_formats(
         &effective_colors,
         ctx.format_support.contains(FormatSupport::A8_UNORM),

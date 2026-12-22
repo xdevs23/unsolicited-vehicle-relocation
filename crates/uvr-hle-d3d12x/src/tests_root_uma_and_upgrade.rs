@@ -259,6 +259,7 @@ fn unresolved_pipeline_skips_unbounded_bindless_descriptor_heap_scan() {
     let gfx_desc = D3D12GraphicsPipelineStateDescRaw {
         vs: bytecode_ref(&vs),
         primitive_topology_type: 3,
+        num_render_targets: 1,
         ..D3D12GraphicsPipelineStateDescRaw::default()
     };
     let mut out = 0u64;
@@ -384,6 +385,7 @@ fn raw_uma_root_views_mirror_and_bind_on_graphics_and_compute_slots() {
     let gfx_desc = D3D12GraphicsPipelineStateDescRaw {
         vs: bytecode_ref(&vs),
         primitive_topology_type: 3,
+        num_render_targets: 1,
         ..D3D12GraphicsPipelineStateDescRaw::default()
     };
     let comp_desc = D3D12ComputePipelineStateDescRaw {

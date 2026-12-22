@@ -56,10 +56,13 @@ bitflags! {
         const SHADER_RESOURCE_MIN_LOD = 1 << 46;
         const SHADER_IMAGE_INT64_ATOMICS = 1 << 47;
         const RESOURCE_HEAP_INDEXING = 1 << 48;
+        const SHADER_DRAW_PARAMETERS = 1 << 49;
+        const GEOMETRY_SHADER = 1 << 50;
+        const DYNAMIC_RENDERING_UNUSED_ATTACHMENTS = 1 << 51;
     }
 }
 
-const GPU_FEATURE_LABELS: [(GpuFeatureFlags, &str); 49] = [
+const GPU_FEATURE_LABELS: [(GpuFeatureFlags, &str); 52] = [
     (GpuFeatureFlags::UNIFIED_MEMORY, "unified_memory"),
     (GpuFeatureFlags::DESCRIPTOR_INDEXING, "descriptor_indexing"),
     (GpuFeatureFlags::MESH_SHADERS, "mesh_shaders"),
@@ -162,6 +165,15 @@ const GPU_FEATURE_LABELS: [(GpuFeatureFlags, &str); 49] = [
     (
         GpuFeatureFlags::RESOURCE_HEAP_INDEXING,
         "resource_heap_indexing",
+    ),
+    (
+        GpuFeatureFlags::SHADER_DRAW_PARAMETERS,
+        "shader_draw_parameters",
+    ),
+    (GpuFeatureFlags::GEOMETRY_SHADER, "geometry_shader"),
+    (
+        GpuFeatureFlags::DYNAMIC_RENDERING_UNUSED_ATTACHMENTS,
+        "dynamic_rendering_unused_attachments",
     ),
 ];
 

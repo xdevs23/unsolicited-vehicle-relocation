@@ -133,6 +133,7 @@ pub(crate) fn build_draw_fixture(module: &D3D12XModule, dev: CreatedComObject) -
     let pso_desc = D3D12GraphicsPipelineStateDescRaw {
         vs: bytecode_ref(&vs),
         primitive_topology_type: 3,
+        num_render_targets: 1,
         ..D3D12GraphicsPipelineStateDescRaw::default()
     };
     let pso = create_com_obj(

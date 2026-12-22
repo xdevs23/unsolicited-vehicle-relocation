@@ -422,4 +422,11 @@ fn indirect_feature_flags_format_display_names() {
         flags.to_string(),
         "multi_draw_indirect, draw_indirect_count"
     );
+    let stage_flags = GpuFeatureFlags::SHADER_DRAW_PARAMETERS
+        | GpuFeatureFlags::GEOMETRY_SHADER
+        | GpuFeatureFlags::DYNAMIC_RENDERING_UNUSED_ATTACHMENTS;
+    assert_eq!(
+        stage_flags.to_string(),
+        "shader_draw_parameters, geometry_shader, dynamic_rendering_unused_attachments"
+    );
 }

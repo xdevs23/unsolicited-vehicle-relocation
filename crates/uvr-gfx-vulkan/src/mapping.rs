@@ -52,6 +52,7 @@ bitflags! {
         const MAINTENANCE9 = 1 << 19;
         const VERTEX_ATTRIBUTE_ROBUSTNESS = 1 << 20;
         const SHADER_IMAGE_ATOMIC_INT64 = 1 << 21;
+        const DYNAMIC_RENDERING_UNUSED_ATTACHMENTS = 1 << 22;
     }
 }
 
@@ -139,6 +140,10 @@ impl DeviceExtensionSet {
                 ash::ext::shader_image_atomic_int64::NAME,
                 Self::SHADER_IMAGE_ATOMIC_INT64,
             ),
+            (
+                ash::ext::dynamic_rendering_unused_attachments::NAME,
+                Self::DYNAMIC_RENDERING_UNUSED_ATTACHMENTS,
+            ),
         ];
         for (name, flag) in pairs {
             if names.contains(name) {
@@ -221,6 +226,9 @@ bitflags! {
         const DESCRIPTOR_BINDING_STORAGE_IMAGE_UPDATE_AFTER_BIND = 1 << 66;
         const SHADER_STORAGE_BUFFER_ARRAY_DYNAMIC_INDEXING = 1 << 67;
         const SHADER_STORAGE_IMAGE_ARRAY_DYNAMIC_INDEXING = 1 << 68;
+        const SHADER_DRAW_PARAMETERS = 1 << 69;
+        const GEOMETRY_SHADER = 1 << 70;
+        const DYNAMIC_RENDERING_UNUSED_ATTACHMENTS = 1 << 71;
     }
 }
 
@@ -427,6 +435,8 @@ pub fn map_device_limits(
         max_update_after_bind_descriptors_in_all_pools: vk12
             .max_update_after_bind_descriptors_in_all_pools,
         max_viewports: limits.max_viewports,
+        max_framebuffer_width: limits.max_framebuffer_width,
+        max_framebuffer_height: limits.max_framebuffer_height,
         timestamp_period_ns_bits: limits.timestamp_period.to_bits(),
     })
 }

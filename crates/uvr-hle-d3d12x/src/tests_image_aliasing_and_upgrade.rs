@@ -401,6 +401,7 @@ fn raw_uma_root_view_fills_unbound_slots_without_clobbering_descriptor_table() {
     let pso_desc = D3D12GraphicsPipelineStateDescRaw {
         vs: bytecode_ref(&vs),
         primitive_topology_type: 3,
+        num_render_targets: 1,
         ..D3D12GraphicsPipelineStateDescRaw::default()
     };
     let mut out = 0u64;

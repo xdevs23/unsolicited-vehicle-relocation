@@ -262,6 +262,7 @@ fn direct_bundle_setup(
     let gfx_desc = D3D12GraphicsPipelineStateDescRaw {
         vs: bytecode_ref(&vs_bc),
         primitive_topology_type: 3,
+        num_render_targets: 1,
         ..D3D12GraphicsPipelineStateDescRaw::default()
     };
     let pso = dt.create_com_obj(

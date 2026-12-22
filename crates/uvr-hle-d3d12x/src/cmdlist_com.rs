@@ -20,6 +20,8 @@ use crate::abi::{
 #[path = "cmdlist_clear_uav.rs"]
 mod clear_uav;
 
+pub(crate) use self::clear_uav::float_to_u32_clamped;
+
 use crate::cmdlist_apply_ops::{
     apply_clear_state, apply_copy_buffer_region, apply_copy_resource, apply_memory_barriers,
     apply_write_value,

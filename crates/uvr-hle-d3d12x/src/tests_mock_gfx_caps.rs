@@ -89,6 +89,8 @@ pub(super) fn mock_caps_with_bda(enable_bda: bool) -> GpuCapabilities {
             max_per_stage_update_after_bind_resources: 4_000_000,
             max_update_after_bind_descriptors_in_all_pools: 4_000_000,
             max_viewports: 16,
+            max_framebuffer_width: 16_384,
+            max_framebuffer_height: 16_384,
             timestamp_period_ns_bits: 1.0f32.to_bits(),
         },
         features: if enable_bda {

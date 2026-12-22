@@ -80,6 +80,52 @@ fn enable_presentation_extensions(
     }
 }
 
+const SINGLE_EXT_FEATURES: &[(
+    DeviceExtensionSet,
+    SupportedFeatureMask,
+    SupportedFeatureMask,
+    &CStr,
+)] = &[
+    (
+        DeviceExtensionSet::SHADER_OBJECT,
+        SupportedFeatureMask::SHADER_OBJECT,
+        SupportedFeatureMask::DYNAMIC_RENDERING,
+        ash::ext::shader_object::NAME,
+    ),
+    (
+        DeviceExtensionSet::DESCRIPTOR_BUFFER,
+        SupportedFeatureMask::DESCRIPTOR_BUFFER,
+        SupportedFeatureMask::BUFFER_DEVICE_ADDRESS
+            .union(SupportedFeatureMask::DESCRIPTOR_INDEXING)
+            .union(SupportedFeatureMask::SYNCHRONIZATION2),
+        ash::ext::descriptor_buffer::NAME,
+    ),
+    (
+        DeviceExtensionSet::EXTENDED_DYNAMIC_STATE3,
+        SupportedFeatureMask::EXTENDED_DYNAMIC_STATE3,
+        SupportedFeatureMask::empty(),
+        ash::ext::extended_dynamic_state3::NAME,
+    ),
+    (
+        DeviceExtensionSet::DYNAMIC_RENDERING_LOCAL_READ,
+        SupportedFeatureMask::DYNAMIC_RENDERING_LOCAL_READ,
+        SupportedFeatureMask::DYNAMIC_RENDERING,
+        ash::khr::dynamic_rendering_local_read::NAME,
+    ),
+    (
+        DeviceExtensionSet::DYNAMIC_RENDERING_UNUSED_ATTACHMENTS,
+        SupportedFeatureMask::DYNAMIC_RENDERING_UNUSED_ATTACHMENTS,
+        SupportedFeatureMask::DYNAMIC_RENDERING,
+        ash::ext::dynamic_rendering_unused_attachments::NAME,
+    ),
+    (
+        DeviceExtensionSet::SHADER_IMAGE_ATOMIC_INT64,
+        SupportedFeatureMask::SHADER_IMAGE_INT64_ATOMICS,
+        SupportedFeatureMask::SHADER_INT64,
+        ash::ext::shader_image_atomic_int64::NAME,
+    ),
+];
+
 fn enable_pipeline_and_utility_extensions(
     out: &mut ExtensionBuilder,
     dev_exts: DeviceExtensionSet,
@@ -121,41 +167,7 @@ fn enable_pipeline_and_utility_extensions(
         out.features
             .insert(SupportedFeatureMask::GRAPHICS_PIPELINE_LIBRARY);
     }
-    let single_ext_features = [
-        (
-            DeviceExtensionSet::SHADER_OBJECT,
-            SupportedFeatureMask::SHADER_OBJECT,
-            SupportedFeatureMask::DYNAMIC_RENDERING,
-            ash::ext::shader_object::NAME,
-        ),
-        (
-            DeviceExtensionSet::DESCRIPTOR_BUFFER,
-            SupportedFeatureMask::DESCRIPTOR_BUFFER,
-            SupportedFeatureMask::BUFFER_DEVICE_ADDRESS
-                | SupportedFeatureMask::DESCRIPTOR_INDEXING
-                | SupportedFeatureMask::SYNCHRONIZATION2,
-            ash::ext::descriptor_buffer::NAME,
-        ),
-        (
-            DeviceExtensionSet::EXTENDED_DYNAMIC_STATE3,
-            SupportedFeatureMask::EXTENDED_DYNAMIC_STATE3,
-            SupportedFeatureMask::empty(),
-            ash::ext::extended_dynamic_state3::NAME,
-        ),
-        (
-            DeviceExtensionSet::DYNAMIC_RENDERING_LOCAL_READ,
-            SupportedFeatureMask::DYNAMIC_RENDERING_LOCAL_READ,
-            SupportedFeatureMask::DYNAMIC_RENDERING,
-            ash::khr::dynamic_rendering_local_read::NAME,
-        ),
-        (
-            DeviceExtensionSet::SHADER_IMAGE_ATOMIC_INT64,
-            SupportedFeatureMask::SHADER_IMAGE_INT64_ATOMICS,
-            SupportedFeatureMask::SHADER_INT64,
-            ash::ext::shader_image_atomic_int64::NAME,
-        ),
-    ];
-    for (ext_flag, feat_flag, prereqs, name) in single_ext_features {
+    for &(ext_flag, feat_flag, prereqs, name) in SINGLE_EXT_FEATURES {
         if dev_exts.contains(ext_flag) && sup.contains(feat_flag) && out.features.contains(prereqs)
         {
             out.enable_ext(ext_flag, name);

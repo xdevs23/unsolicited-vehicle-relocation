@@ -8,13 +8,14 @@ use uvr_gfx_core::{
     DescriptorBindingShape, DescriptorBindingSpec, DescriptorBindingWrite, DescriptorResourceRef,
     DrawOp, ImageComponentType, ImageHandle, ImageViewKind, MemoryBarrierOp,
     PipelineDepthStencilSummary, PipelineHandle, PipelineStageMask, PixelFormat, RecordedGpuOp,
-    ResourceHeapSetHandle, StencilOp, StencilOpSummary,
+    RenderingPassOp, ResourceHeapSetHandle, StencilOp, StencilOpSummary,
 };
 
-use crate::command_descriptors::resolve_descriptor_bindings;
-use crate::command_render::{
-    choose_depth_attachment_layout, collect_pass_descriptor_transitions, pass_writes_depth_stencil,
+use super::{
+    build_rendering_info, choose_depth_attachment_layout, collect_pass_descriptor_transitions,
+    null_color_attachment_info, pass_writes_depth_stencil,
 };
+use crate::command_descriptors::resolve_descriptor_bindings;
 use crate::command_resource_heap::collect_pass_resource_heaps;
 use crate::pipeline_layout::depth_stencil_writes_attachment;
 
@@ -271,4 +272,59 @@ fn depth_attachment_layout_stays_read_only_for_heap_sampled_readonly_dsv_passes(
         &ds,
         PixelFormat::D24UnormS8Uint
     ));
+}
+
+#[test]
+fn positional_null_color_attachments_and_attachmentless_rendering_info_are_valid() {
+    let rt1 = img(7);
+    let pass = RenderingPassOp {
+        color_attachments: vec![None, Some(rt1)],
+        color_attachment_formats: vec![PixelFormat::Unknown, PixelFormat::Rgba8Unorm],
+        depth_stencil: None,
+        width: 128,
+        height: 64,
+    };
+    let sub = pass.to_subresource_pass();
+    assert_eq!(sub.color_attachments.len(), 2);
+    assert!(sub.color_attachments[0].is_none());
+    let Some(slot1) = sub.color_attachments[1] else {
+        panic!("expected Some attachment at slot 1");
+    };
+    assert_eq!(slot1.image, rt1);
+    assert_eq!(slot1.format, PixelFormat::Rgba8Unorm);
+
+    let area = vk::Rect2D {
+        offset: vk::Offset2D { x: 0, y: 0 },
+        extent: vk::Extent2D {
+            width: 128,
+            height: 64,
+        },
+    };
+    let null_att = null_color_attachment_info();
+    assert_eq!(null_att.image_view, vk::ImageView::null());
+    let color_infos = [
+        null_att,
+        vk::RenderingAttachmentInfo::default()
+            .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL),
+    ];
+    let sparse_info = build_rendering_info(area, 1, &color_infos, None, None);
+    assert_eq!(sparse_info.color_attachment_count, 2);
+    assert!(!sparse_info.p_color_attachments.is_null());
+    assert!(sparse_info.p_depth_attachment.is_null());
+    assert!(sparse_info.p_stencil_attachment.is_null());
+
+    let uav_area = vk::Rect2D {
+        offset: vk::Offset2D { x: 0, y: 0 },
+        extent: vk::Extent2D {
+            width: 256,
+            height: 128,
+        },
+    };
+    let uav_only = build_rendering_info(uav_area, 0, &[], None, None);
+    assert_eq!(uav_only.color_attachment_count, 0);
+    assert!(uav_only.p_color_attachments.is_null());
+    assert!(uav_only.p_depth_attachment.is_null());
+    assert!(uav_only.p_stencil_attachment.is_null());
+    assert_eq!(uav_only.layer_count, 1);
+    assert_eq!(uav_only.render_area, uav_area);
 }

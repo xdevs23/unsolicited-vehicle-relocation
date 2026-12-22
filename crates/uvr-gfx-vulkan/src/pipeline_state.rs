@@ -1,22 +1,26 @@
 // SPDX-License-Identifier: MIT
 
+#[path = "pipeline_state_stages.rs"]
+mod stages;
+
 use std::collections::BTreeMap;
-use std::ffi::CString;
 
 use ash::vk;
 use uvr_gfx_core::{
-    CompiledShaderStage, DepthStencilFlags, FillMode, GfxError, GfxOperation, GpuCapabilities,
-    GpuFeatureFlags, IndexStripCut, InputElementSummary, PipelineBlendSummary,
-    PipelineDepthStencilSummary, PipelineErrorKind, PipelineRasterizerSummary,
-    PipelineTopologyClass, PixelFormat, PrimitiveTopology, RasterizerFlags, ShaderStage,
-    StencilOpSummary, SubgroupControlFlags,
+    DepthStencilFlags, FillMode, GfxError, GpuCapabilities, GpuFeatureFlags, IndexStripCut,
+    InputElementSummary, PipelineBlendSummary, PipelineDepthStencilSummary, PipelineErrorKind,
+    PipelineRasterizerSummary, PipelineTopologyClass, PixelFormat, PrimitiveTopology,
+    RasterizerFlags, StencilOpSummary,
 };
 
+pub use self::stages::{
+    ShaderModuleBatch, build_stage_create_info, prepare_shader_stage,
+    validate_shader_stage_supported,
+};
 use crate::error::VulkanError;
 use crate::pipeline_formats::{
     is_strip_topology, map_blend_factor, map_blend_op, map_color_write_mask, map_compare_op,
-    map_cull_mode, map_fill_mode, map_logic_op, map_pixel_format, map_shader_stage, map_stencil_op,
-    map_topology,
+    map_cull_mode, map_fill_mode, map_logic_op, map_pixel_format, map_stencil_op, map_topology,
 };
 
 pub const PRE_RASTER_DYNAMIC_STATES: [vk::DynamicState; 2] =
@@ -88,162 +92,6 @@ fn require_feature(caps: &GpuCapabilities, feature: GpuFeatureFlags) -> Result<(
     } else {
         Err(pipe_err(PipelineErrorKind::UnsupportedFeature { feature }))
     }
-}
-
-pub struct ShaderModuleBatch<'a> {
-    device: &'a ash::Device,
-    modules: Vec<vk::ShaderModule>,
-}
-
-impl<'a> ShaderModuleBatch<'a> {
-    #[must_use]
-    pub const fn new(device: &'a ash::Device) -> Self {
-        Self {
-            device,
-            modules: Vec::new(),
-        }
-    }
-
-    pub fn create(&mut self, spirv_words: &[u32]) -> Result<vk::ShaderModule, VulkanError> {
-        if spirv_words.is_empty() {
-            return Err(pipe_err(PipelineErrorKind::EmptyShaderBytecode));
-        }
-        let info = vk::ShaderModuleCreateInfo::default().code(spirv_words);
-        // SAFETY: `self.device` is live and `spirv_words` is a non-empty `u32`-aligned slice.
-        let module = unsafe { self.device.create_shader_module(&info, None) }
-            .map_err(|err| VulkanError::driver(GfxOperation::CreateShaderModule, err))?;
-        self.modules.push(module);
-        Ok(module)
-    }
-}
-
-impl Drop for ShaderModuleBatch<'_> {
-    fn drop(&mut self) {
-        for module in self.modules.drain(..) {
-            // SAFETY: Every shader module in `self.modules` was created by `self.device` and is
-            // no longer needed once pipeline creation returns.
-            unsafe {
-                self.device.destroy_shader_module(module, None);
-            }
-        }
-    }
-}
-
-pub struct ValidatedSubgroupState {
-    pub flags: vk::PipelineShaderStageCreateFlags,
-    pub required_subgroup: Option<vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo<'static>>,
-}
-
-pub fn validate_shader_stage_subgroup(
-    caps: &GpuCapabilities,
-    stage: &CompiledShaderStage,
-) -> Result<ValidatedSubgroupState, VulkanError> {
-    let required_subgroup = if let Some(size) = stage.required_subgroup_size {
-        let stage_mask = stage.stage.to_stage_mask();
-        let in_range = match (caps.subgroup.min_size, caps.subgroup.max_size) {
-            (Some(min_s), Some(max_s)) => size >= min_s && size <= max_s,
-            _ => false,
-        };
-        if !caps
-            .subgroup
-            .controls
-            .contains(SubgroupControlFlags::SIZE_CONTROL)
-            || !caps.subgroup.required_size_stages.contains(stage_mask)
-            || !size.is_power_of_two()
-            || !in_range
-        {
-            return Err(pipe_err(PipelineErrorKind::UnsupportedSubgroupRequirement));
-        }
-        Some(
-            vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default()
-                .required_subgroup_size(size),
-        )
-    } else {
-        None
-    };
-
-    let mut flags = vk::PipelineShaderStageCreateFlags::empty();
-    if stage.require_full_subgroups {
-        if stage.stage != ShaderStage::Compute
-            || !caps
-                .subgroup
-                .controls
-                .contains(SubgroupControlFlags::COMPUTE_FULL_SUBGROUPS)
-        {
-            return Err(pipe_err(PipelineErrorKind::UnsupportedSubgroupRequirement));
-        }
-        flags |= vk::PipelineShaderStageCreateFlags::REQUIRE_FULL_SUBGROUPS;
-    }
-
-    Ok(ValidatedSubgroupState {
-        flags,
-        required_subgroup,
-    })
-}
-
-pub struct PreparedShaderStage {
-    pub module: vk::ShaderModule,
-    pub vk_stage: vk::ShaderStageFlags,
-    pub flags: vk::PipelineShaderStageCreateFlags,
-    pub entry_point: CString,
-    pub required_subgroup: Option<vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo<'static>>,
-}
-
-pub fn validate_shader_stage_supported(
-    caps: &GpuCapabilities,
-    stage: ShaderStage,
-) -> Result<(), VulkanError> {
-    match stage {
-        ShaderStage::Mesh if !caps.features.contains(GpuFeatureFlags::MESH_SHADERS) => {
-            Err(pipe_err(PipelineErrorKind::UnsupportedShaderStage {
-                stage,
-            }))
-        }
-        ShaderStage::Task if !caps.features.contains(GpuFeatureFlags::TASK_SHADERS) => {
-            Err(pipe_err(PipelineErrorKind::UnsupportedShaderStage {
-                stage,
-            }))
-        }
-        _ => Ok(()),
-    }
-}
-
-pub fn prepare_shader_stage(
-    batch: &mut ShaderModuleBatch<'_>,
-    caps: &GpuCapabilities,
-    stage: &CompiledShaderStage,
-) -> Result<PreparedShaderStage, VulkanError> {
-    if stage.entry_point.is_empty() {
-        return Err(pipe_err(PipelineErrorKind::InvalidEntryPoint));
-    }
-    let entry_point = CString::new(stage.entry_point.as_str())
-        .map_err(|_| pipe_err(PipelineErrorKind::InvalidEntryPoint))?;
-    validate_shader_stage_supported(caps, stage.stage)?;
-    let vk_stage = map_shader_stage(stage.stage)?;
-    let subgroup = validate_shader_stage_subgroup(caps, stage)?;
-    let module = batch.create(&stage.spirv_words)?;
-
-    Ok(PreparedShaderStage {
-        module,
-        vk_stage,
-        flags: subgroup.flags,
-        entry_point,
-        required_subgroup: subgroup.required_subgroup,
-    })
-}
-
-pub fn build_stage_create_info(
-    prepared: &mut PreparedShaderStage,
-) -> vk::PipelineShaderStageCreateInfo<'_> {
-    let mut info = vk::PipelineShaderStageCreateInfo::default()
-        .flags(prepared.flags)
-        .stage(prepared.vk_stage)
-        .module(prepared.module)
-        .name(prepared.entry_point.as_c_str());
-    if let Some(sub) = prepared.required_subgroup.as_mut() {
-        info = info.push_next(sub);
-    }
-    info
 }
 
 pub fn build_multisample_state(

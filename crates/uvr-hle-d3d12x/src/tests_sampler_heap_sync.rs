@@ -190,6 +190,7 @@ fn assert_pso_root_layout(
         root_signature_ptr: rs_proxy_addr,
         vs: bytecode_ref(&vs_bc),
         primitive_topology_type: 3,
+        num_render_targets: 1,
         ..D3D12GraphicsPipelineStateDescRaw::default()
     };
     let mut out = 0u64;

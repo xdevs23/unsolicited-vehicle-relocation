@@ -54,6 +54,9 @@ fn create_mesh_pso(module: &D3D12XModule, dev: CreatedComObject) -> CreatedComOb
     let mut stream = Vec::new();
     push_stream_shader(&mut stream, 25, &ms);
     push_stream_shader(&mut stream, 2, &ps);
+    for word in [15u32, 28, 0, 0, 0, 0, 0, 0, 0, 1] {
+        stream.extend_from_slice(&word.to_le_bytes());
+    }
     let desc = D3D12PipelineStateStreamDescRaw {
         size_in_bytes: u64::try_from(stream.len()).unwrap_or(0),
         stream_ptr: ptr_u64(stream.as_ptr()),
@@ -126,6 +129,7 @@ fn create_test_psos(
     let gfx_desc = D3D12GraphicsPipelineStateDescRaw {
         vs: bytecode_ref(&vs),
         primitive_topology_type: 3,
+        num_render_targets: 1,
         ..D3D12GraphicsPipelineStateDescRaw::default()
     };
     let gfx_pso = create_com_obj(

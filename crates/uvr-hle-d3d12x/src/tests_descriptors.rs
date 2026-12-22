@@ -275,6 +275,7 @@ fn create_exec_objects(m: &D3D12XModule, dev: CreatedComObject) -> [CreatedComOb
     let gfx_desc = D3D12GraphicsPipelineStateDescRaw {
         vs: bytecode_ref(&vs),
         primitive_topology_type: 3,
+        num_render_targets: 1,
         ..D3D12GraphicsPipelineStateDescRaw::default()
     };
     let gfx = create_com_obj(

@@ -78,6 +78,7 @@ fn setup_om_fixture() -> OmFixture {
     let pso_desc = D3D12GraphicsPipelineStateDescRaw {
         vs: bytecode_ref(&vs_bc),
         primitive_topology_type: 3,
+        num_render_targets: 1,
         ..D3D12GraphicsPipelineStateDescRaw::default()
     };
     let pso = create_com_obj(
@@ -395,6 +396,10 @@ fn depth_bounds_test_pso_emits_default_range_until_overridden() {
     push_stream_shader(&mut stream, 1, &vs_bc);
     push_stream_bytes(&mut stream, 14, false, &3u32.to_le_bytes());
     push_stream_bytes(&mut stream, 21, false, &raw_as_bytes(&ds1));
+    let mut rt_bytes = [0u8; 36];
+    rt_bytes[0..4].copy_from_slice(&28u32.to_le_bytes());
+    rt_bytes[32..36].copy_from_slice(&1u32.to_le_bytes());
+    push_stream_bytes(&mut stream, 15, false, &rt_bytes);
     let Ok(stream_bytes) = u64::try_from(stream.len()) else {
         panic!("stream length fits in u64");
     };

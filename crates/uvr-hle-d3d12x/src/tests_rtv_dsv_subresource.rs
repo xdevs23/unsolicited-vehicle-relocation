@@ -150,11 +150,11 @@ fn setup_scene() -> SubresourceScene {
         create_heap(&module, dev, D3D12_DESCRIPTOR_HEAP_TYPE_DSV, 4);
 
     let mut out = 0u64;
-
     let vs = make_dummy_dxbc(&[(b"SHEX", b"rtv_dsv_sub_vs")]);
     let pso_desc = D3D12GraphicsPipelineStateDescRaw {
         vs: bytecode_ref(&vs),
         primitive_topology_type: 3,
+        num_render_targets: 1,
         ..D3D12GraphicsPipelineStateDescRaw::default()
     };
     let pso = create_com_obj(
@@ -419,14 +419,18 @@ fn render_pass_scales_extent_by_mip_and_splits_when_switching_array_slices() {
         4
     );
 
-    assert_eq!((passes[0].width, passes[0].height), (16, 8));
-    assert_eq!(passes[0].color_attachments[0].subresource, sub(2, 0, 1));
-    assert_eq!((passes[1].width, passes[1].height), (32, 16));
-    assert_eq!(passes[1].color_attachments[0].subresource, sub(1, 1, 1));
-    assert_eq!((passes[2].width, passes[2].height), (32, 16));
-    assert_eq!(passes[2].color_attachments[0].subresource, sub(1, 2, 1));
-    assert_eq!((passes[3].width, passes[3].height), (16, 8));
-    assert_eq!(passes[3].color_attachments[0].subresource, sub(0, 0, 0));
+    for (pass, (extent, expected_sub)) in passes.iter().zip([
+        ((16, 8), sub(2, 0, 1)),
+        ((32, 16), sub(1, 1, 1)),
+        ((32, 16), sub(1, 2, 1)),
+        ((16, 8), sub(0, 0, 0)),
+    ]) {
+        assert_eq!((pass.width, pass.height), extent);
+        assert_eq!(
+            pass.color_attachments[0].map(|a| a.subresource),
+            Some(expected_sub)
+        );
+    }
     assert_eq!(
         passes[3].depth_stencil.map(|a| a.subresource),
         Some(sub(2, 0, 1))
@@ -480,7 +484,10 @@ fn execute_bundle_inherits_caller_rtv_and_dsv_subresources() {
         .unwrap_or_else(|| panic!("expected BeginRenderingSubresource, got {ops:?}"));
     assert_eq!((pass.width, pass.height), (16, 8));
     let expected = sub(2, 3, 1);
-    assert_eq!(pass.color_attachments[0].subresource, expected);
+    assert_eq!(
+        pass.color_attachments[0].map(|a| a.subresource),
+        Some(expected)
+    );
     assert_eq!(pass.depth_stencil.map(|a| a.subresource), Some(expected));
 
     s.module.release_com(bundle.iface_id, bundle.handle);

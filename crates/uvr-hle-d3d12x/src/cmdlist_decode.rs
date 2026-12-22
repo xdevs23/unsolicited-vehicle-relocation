@@ -261,7 +261,12 @@ pub(crate) fn resolve_render_targets(
     let mut rtv_subresources = Vec::with_capacity(rtv_handles.len());
     for &h in rtv_handles {
         if let Some(view) = views.rtv_view(device_handle, h) {
-            rtv_formats.push(view.format);
+            let fmt = if view.resource_handle.is_some() {
+                view.format
+            } else {
+                PixelFormat::Unknown
+            };
+            rtv_formats.push(fmt);
             rtv_resources.push(view.resource_handle);
             rtv_subresources.push(view.subresource);
         } else {
@@ -273,7 +278,12 @@ pub(crate) fn resolve_render_targets(
     let (dsv_format, dsv_resource, dsv_subresource) = dsv_handle
         .and_then(|h| views.dsv_view(device_handle, h))
         .map_or((PixelFormat::Unknown, None, None), |v| {
-            (v.format, v.resource_handle, v.subresource)
+            let fmt = if v.resource_handle.is_some() {
+                v.format
+            } else {
+                PixelFormat::Unknown
+            };
+            (fmt, v.resource_handle, v.subresource)
         });
     PipelinedRenderTargets {
         rtv_formats,

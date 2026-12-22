@@ -275,6 +275,7 @@ fn link_tier2_gpl(
         })?;
     let pr_part = PipelineLibraryPart::PreRasterization {
         vertex: vs_stage.clone(),
+        geometry: None,
         rasterizer,
         topology_class: template.desc.topology_class,
     };

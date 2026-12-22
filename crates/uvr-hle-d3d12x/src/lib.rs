@@ -225,6 +225,9 @@ mod tests_resource_heap_sync;
 mod tests_root_uma_and_upgrade;
 #[cfg(test)]
 #[forbid(unsafe_code)]
+mod tests_rtv_gaps_uav_only;
+#[cfg(test)]
+#[forbid(unsafe_code)]
 mod tests_runtime_invariants;
 #[cfg(test)]
 #[forbid(unsafe_code)]

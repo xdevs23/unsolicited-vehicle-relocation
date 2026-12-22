@@ -2,16 +2,17 @@
 
 #[path = "queue_ops_indirect.rs"]
 pub(crate) mod indirect;
+#[path = "queue_ops_pass.rs"]
+mod pass;
 
 use std::collections::HashSet;
 
 use uvr_gfx_core::{
-    BufferHandle, DescriptorBindingWrite, DescriptorResourceRef, DrawIndexedOp, DrawMeshTasksOp,
-    DrawOp, ImageHandle, ImageSubresourceRange, PixelFormat, RecordedGpuOp, RenderingAttachment,
-    RenderingPassOp, RenderingPassSubresourceOp,
+    BufferHandle, DrawIndexedOp, DrawMeshTasksOp, DrawOp, ImageHandle, RecordedGpuOp,
 };
 
 use self::indirect::{IndirectEmitOut, IndirectTranslateTarget, translate_execute_indirect};
+pub(crate) use self::pass::{ActiveRenderPass, build_rendering_pass};
 use crate::buffer_stride_table::BufferStrideBatch;
 use crate::descriptor_table_cache::DescriptorTableCache;
 use crate::pso_resolve::PendingAsyncPipelines;
@@ -83,148 +84,6 @@ fn push_written_resource_image(
 ) {
     if let Some(img) = tables.resources.get(&res_handle).and_then(|r| r.gpu_image) {
         written.push_image(img);
-    }
-}
-
-const DEFAULT_ATTACHMENT_SUBRESOURCE: ImageSubresourceRange = ImageSubresourceRange {
-    base_mip: 0,
-    mip_count: 1,
-    base_layer: 0,
-    layer_count: 0,
-};
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum ActiveRenderPass {
-    Whole(RenderingPassOp),
-    Subresource(RenderingPassSubresourceOp),
-}
-
-impl ActiveRenderPass {
-    pub(crate) const fn extent(&self) -> (u32, u32) {
-        match self {
-            Self::Whole(pass) => (pass.width, pass.height),
-            Self::Subresource(pass) => (pass.width, pass.height),
-        }
-    }
-
-    pub(crate) fn overlaps_descriptors(&self, writes: &[DescriptorBindingWrite]) -> bool {
-        writes.iter().any(|write| {
-            let DescriptorResourceRef::Image { image, .. } = write.resource else {
-                return false;
-            };
-            match self {
-                Self::Whole(pass) => {
-                    pass.color_attachments.contains(&image) || pass.depth_stencil == Some(image)
-                }
-                Self::Subresource(pass) => {
-                    pass.color_attachments.iter().any(|att| att.image == image)
-                        || pass.depth_stencil.is_some_and(|att| att.image == image)
-                }
-            }
-        })
-    }
-
-    pub(crate) fn into_begin_op(self) -> RecordedGpuOp {
-        match self {
-            Self::Whole(pass) => RecordedGpuOp::BeginRendering(pass),
-            Self::Subresource(pass) => RecordedGpuOp::BeginRenderingSubresource(pass),
-        }
-    }
-}
-
-fn mip_scaled_extent(width: u64, height: u32, base_mip: u32) -> (u32, u32) {
-    let w = width
-        .max(1)
-        .checked_shr(base_mip)
-        .and_then(|v| u32::try_from(v).ok())
-        .unwrap_or(1)
-        .max(1);
-    let h = height.max(1).checked_shr(base_mip).unwrap_or(1).max(1);
-    (w, h)
-}
-
-pub(crate) fn build_rendering_pass(
-    tables: &ObjectTables,
-    state: &RecordedDrawState,
-) -> Option<ActiveRenderPass> {
-    let mut color_attachments = Vec::with_capacity(state.rtv_resources.len());
-    let mut color_attachment_formats = Vec::with_capacity(state.rtv_resources.len());
-    let mut color_subresources = Vec::with_capacity(state.rtv_resources.len());
-    let mut extent: Option<(u32, u32)> = None;
-    let mut has_subresource = false;
-    for (idx, res_h) in state.rtv_resources.iter().enumerate() {
-        if let Some(res_h) = res_h
-            && let Some(res) = tables.resources.get(res_h)
-            && let Some(img) = res.gpu_image
-        {
-            let fmt = state
-                .pso_descriptor
-                .color_formats
-                .get(idx)
-                .copied()
-                .filter(|&f| f != PixelFormat::Unknown)
-                .or_else(|| state.variant.bound_rtv_formats.get(idx).copied())
-                .unwrap_or(PixelFormat::Unknown);
-            let sub = state.rtv_subresources.get(idx).copied().flatten();
-            has_subresource |= sub.is_some();
-            let base_mip = sub.map_or(0, |s| s.base_mip);
-            let att_extent = mip_scaled_extent(res.desc.width, res.desc.height, base_mip);
-            extent = Some(extent.map_or(att_extent, |(ew, eh)| {
-                (ew.min(att_extent.0), eh.min(att_extent.1))
-            }));
-            color_attachments.push(img);
-            color_attachment_formats.push(fmt);
-            color_subresources.push(sub.unwrap_or(DEFAULT_ATTACHMENT_SUBRESOURCE));
-        }
-    }
-    let depth_stencil = state
-        .dsv_resource
-        .and_then(|res_h| tables.resources.get(&res_h))
-        .and_then(|res| {
-            let img = res.gpu_image?;
-            let sub = state.dsv_subresource;
-            has_subresource |= sub.is_some();
-            let base_mip = sub.map_or(0, |s| s.base_mip);
-            let att_extent = mip_scaled_extent(res.desc.width, res.desc.height, base_mip);
-            extent = Some(extent.map_or(att_extent, |(ew, eh)| {
-                (ew.min(att_extent.0), eh.min(att_extent.1))
-            }));
-            Some((img, sub.unwrap_or(DEFAULT_ATTACHMENT_SUBRESOURCE)))
-        });
-    if color_attachments.is_empty() && depth_stencil.is_none() {
-        return None;
-    }
-    let (width, height) = extent.unwrap_or((1, 1));
-    if has_subresource {
-        let color_atts = color_attachments
-            .into_iter()
-            .zip(color_attachment_formats)
-            .zip(color_subresources)
-            .map(|((image, format), subresource)| RenderingAttachment {
-                image,
-                format,
-                subresource,
-            })
-            .collect();
-        let ds_att = depth_stencil.map(|(image, subresource)| RenderingAttachment {
-            image,
-            format: state.variant.bound_dsv_format,
-            subresource,
-        });
-        Some(ActiveRenderPass::Subresource(RenderingPassSubresourceOp {
-            color_attachments: color_atts,
-            depth_stencil: ds_att,
-            width,
-            height,
-        }))
-    } else {
-        Some(ActiveRenderPass::Whole(RenderingPassOp {
-            color_attachments,
-            color_attachment_formats,
-            depth_stencil: depth_stencil.map(|(image, _)| image),
-            width,
-            height,
-        }))
     }
 }
 

@@ -180,6 +180,7 @@ pub fn link_gpl_graphics(
     );
     let pr_part = PipelineLibraryPart::PreRasterization {
         vertex: req.vs_stage.clone(),
+        geometry: None,
         rasterizer,
         topology_class: req.desc.topology_class,
     };

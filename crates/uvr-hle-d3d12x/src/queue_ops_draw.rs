@@ -348,7 +348,7 @@ pub(crate) fn emit_draw_ops(
     }) else {
         return false;
     };
-    let Some(pass) = build_rendering_pass(ctx.tables, state) else {
+    let Some(pass) = build_rendering_pass(ctx.tables, ctx.dev_handle, state) else {
         return false;
     };
     let (width, height) = pass.extent();

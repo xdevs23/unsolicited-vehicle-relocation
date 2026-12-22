@@ -59,7 +59,7 @@ fn f16_bits_to_f32(bits: u16) -> f32 {
     f32::from_bits(f32_bits)
 }
 
-fn float_to_u32_clamped(v: f32) -> u32 {
+pub(crate) fn float_to_u32_clamped(v: f32) -> u32 {
     if !v.is_finite() || v <= 0.0 {
         return 0;
     }

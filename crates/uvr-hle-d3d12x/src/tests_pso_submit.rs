@@ -123,6 +123,7 @@ fn failed_submit_records_zero_touches_and_reentrant_consumer_succeeds() {
     let desc = D3D12GraphicsPipelineStateDescRaw {
         vs: bytecode_ref(&vs_bc),
         primitive_topology_type: 3,
+        num_render_targets: 1,
         ..D3D12GraphicsPipelineStateDescRaw::default()
     };
     let mut out_slot = 0u64;
@@ -421,6 +422,7 @@ fn pipeline_resolver_runs_lazily_on_execute_command_lists_not_on_pso_create() {
     let desc = D3D12GraphicsPipelineStateDescRaw {
         vs: bytecode_ref(&vs_bc),
         primitive_topology_type: 3,
+        num_render_targets: 1,
         ..D3D12GraphicsPipelineStateDescRaw::default()
     };
     let pso = create_com_obj(

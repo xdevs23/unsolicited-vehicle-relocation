@@ -108,6 +108,10 @@ const ENABLED_FEATURE_PAIRS: &[(SupportedFeatureMask, GpuFeatureFlags)] = &[
         GpuFeatureFlags::DYNAMIC_RENDERING_LOCAL_READ,
     ),
     (
+        SupportedFeatureMask::DYNAMIC_RENDERING_UNUSED_ATTACHMENTS,
+        GpuFeatureFlags::DYNAMIC_RENDERING_UNUSED_ATTACHMENTS,
+    ),
+    (
         SupportedFeatureMask::SWAPCHAIN_MAINTENANCE1,
         GpuFeatureFlags::SWAPCHAIN_MAINTENANCE1,
     ),
@@ -191,6 +195,14 @@ const ENABLED_FEATURE_PAIRS: &[(SupportedFeatureMask, GpuFeatureFlags)] = &[
     (
         SupportedFeatureMask::SHADER_IMAGE_INT64_ATOMICS,
         GpuFeatureFlags::SHADER_IMAGE_INT64_ATOMICS,
+    ),
+    (
+        SupportedFeatureMask::SHADER_DRAW_PARAMETERS,
+        GpuFeatureFlags::SHADER_DRAW_PARAMETERS,
+    ),
+    (
+        SupportedFeatureMask::GEOMETRY_SHADER,
+        GpuFeatureFlags::GEOMETRY_SHADER,
     ),
 ];
 

@@ -94,18 +94,21 @@ fn submit_one_list(module: &D3D12XModule, queue: CreatedComObject, cmd: CreatedC
 fn vertex_buffer_unbind_high_slots_and_single_handle_rtvs() {
     let fx = setup_telemetry_fixture();
     let rtv_inc = u64::from(descriptor_increment_size(D3D12_DESCRIPTOR_HEAP_TYPE_RTV));
-    let fmt1 = 87u32;
+    let rtv1_desc = D3D12RtvDescRaw {
+        format: 87,
+        ..D3D12RtvDescRaw::default()
+    };
+    let rtv1_tex = make_proxy(ComInterfaceId::D3D12Resource, fx.rtv_tex.handle);
     let rtv1_ptr = fx.rtv_h + rtv_inc;
-    assert_eq!(
-        fx.module
-            .invoke_com(
-                fx.dev.iface_id,
-                fx.dev.handle,
-                20,
-                &[0, ptr_u64(&raw const fmt1), rtv1_ptr]
-            )
-            .return_value,
-        HRESULT_S_OK
+    invoke_ok(
+        &fx.module,
+        fx.dev,
+        20,
+        &[
+            ptr_u64(&raw const rtv1_tex),
+            ptr_u64(&raw const rtv1_desc),
+            rtv1_ptr,
+        ],
     );
 
     let (queue, alloc) = create_queue_and_alloc(&fx.module, fx.dev, 0);
@@ -164,21 +167,7 @@ fn vertex_buffer_unbind_high_slots_and_single_handle_rtvs() {
     assert_eq!(events[1].variant_key.vertex_strides, expected_high);
     assert_eq!(events[2].variant_key.vertex_strides, Vec::<u32>::new());
 
-    for obj in [
-        cmd,
-        alloc,
-        queue,
-        fx.dsv_heap,
-        fx.rtv_heap,
-        fx.mesh_pso,
-        fx.comp_pso,
-        fx.active_pso,
-        fx.unused_pso,
-        fx.rs,
-        fx.dev,
-    ] {
-        fx.module.release_com(obj.iface_id, obj.handle);
-    }
+    fx.release(&[cmd, alloc, queue]);
 }
 
 fn invoke_ok(module: &D3D12XModule, obj: CreatedComObject, slot: u16, args: &[u64]) {
@@ -470,7 +459,7 @@ fn execute_bundle_inherits_and_carries_back_state_and_indirect_classifies_by_pso
     let events = fx.consumer.snapshot();
     assert_bundle_and_indirect_events(&fx.module, &events);
 
-    for obj in [
+    fx.release(&[
         cmd,
         bundle,
         bundle_alloc,
@@ -481,15 +470,5 @@ fn execute_bundle_inherits_and_carries_back_state_and_indirect_classifies_by_pso
         disp_sig,
         draw_idx_sig,
         pso_b,
-        fx.dsv_heap,
-        fx.rtv_heap,
-        fx.mesh_pso,
-        fx.comp_pso,
-        fx.active_pso,
-        fx.unused_pso,
-        fx.rs,
-        fx.dev,
-    ] {
-        fx.module.release_com(obj.iface_id, obj.handle);
-    }
+    ]);
 }

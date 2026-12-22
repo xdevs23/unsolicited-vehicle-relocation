@@ -33,6 +33,7 @@ use crate::error::VulkanError;
 use crate::pipeline_build::{
     PipelineBuildContext, create_raw_compute_pipeline, create_raw_gpl_library,
     create_raw_linked_graphics_pipeline, create_raw_monolithic_graphics_pipeline,
+    resolve_effective_pipeline_formats,
 };
 use crate::pipeline_layout::{
     PipelineBundle, create_raw_pipeline_layout, depth_stencil_writes_attachment,
@@ -406,7 +407,7 @@ impl PipelineTable {
         let raw = create_raw_monolithic_graphics_pipeline(
             &ctx, desc, variant, stages, vk_layout, &mut pin,
         )?;
-        let (_, effective_depth) = desc.effective_render_target_formats(variant);
+        let (_, effective_depth) = resolve_effective_pipeline_formats(caps, desc, variant);
         let writes_depth_stencil =
             depth_stencil_writes_attachment(&desc.depth_stencil, effective_depth);
         let result = self

@@ -2,13 +2,13 @@
 
 use ash::vk;
 use uvr_gfx_core::{
-    Alignment, ApiVersion, BlendFactor, BlendOp, CompareOp, CompiledShaderStage, CullMode,
-    DepthStencilFlags, DescriptorBindingKind, DescriptorBindingShape, DescriptorBindingSpec,
-    DeviceKind, DeviceLimits, DriverIdentity, FillMode, GfxError, GpuCapabilities, GpuFeatureFlags,
-    IndexStripCut, InputElementSummary, LogicOp, PipelineBlendSummary, PipelineCacheIdentity,
+    Alignment, ApiVersion, BlendFactor, BlendOp, CompareOp, CullMode, DepthStencilFlags,
+    DescriptorBindingKind, DescriptorBindingShape, DescriptorBindingSpec, DeviceKind, DeviceLimits,
+    DriverIdentity, FillMode, GfxError, GpuCapabilities, GpuFeatureFlags, IndexStripCut,
+    InputElementSummary, LogicOp, PipelineBlendSummary, PipelineCacheIdentity,
     PipelineDepthStencilSummary, PipelineErrorKind, PipelineLayoutDesc, PipelineRasterizerSummary,
     PipelineStageMask, PipelineTopologyClass, PixelFormat, PrimitiveTopology, RasterizerFlags,
-    RenderTargetBlendSummary, ShaderStage, StencilOp, StencilOpSummary, SubgroupCapabilities,
+    RenderTargetBlendSummary, StencilOp, StencilOpSummary, SubgroupCapabilities,
     SubgroupControlFlags, SubgroupOperationFlags,
 };
 
@@ -17,7 +17,7 @@ use crate::pipeline_state::{
     FRAGMENT_OUTPUT_DYNAMIC_STATES, FRAGMENT_SHADER_DYNAMIC_STATES, PRE_RASTER_DYNAMIC_STATES,
     build_color_blend_attachments, build_depth_stencil_state, build_multisample_state,
     build_rasterization_state, build_vertex_input_data, fragment_shader_dynamic_states,
-    monolithic_dynamic_states, validate_shader_stage_subgroup,
+    monolithic_dynamic_states,
 };
 
 fn test_caps(features: GpuFeatureFlags) -> GpuCapabilities {
@@ -88,6 +88,8 @@ fn test_caps(features: GpuFeatureFlags) -> GpuCapabilities {
             max_per_stage_update_after_bind_resources: 4_000_000,
             max_update_after_bind_descriptors_in_all_pools: 4_000_000,
             max_viewports: 16,
+            max_framebuffer_width: 16_384,
+            max_framebuffer_height: 16_384,
             timestamp_period_ns_bits: 1.0f32.to_bits(),
         },
         queue_families: Vec::new(),
@@ -333,63 +335,6 @@ fn rasterizer_and_depth_stencil_enforce_device_features() {
             reason: PipelineErrorKind::UnsupportedFeature {
                 feature: GpuFeatureFlags::DEPTH_BOUNDS,
             },
-        })
-    );
-}
-
-#[test]
-fn subgroup_requirements_vertex_input_and_layout_limits_validate_strictly() {
-    let caps = test_caps(GpuFeatureFlags::all());
-
-    let ok_compute = CompiledShaderStage {
-        stage: ShaderStage::Compute,
-        spirv_words: vec![1],
-        entry_point: String::from("main"),
-        required_subgroup_size: Some(32),
-        require_full_subgroups: true,
-    };
-    assert!(validate_shader_stage_subgroup(&caps, &ok_compute).is_ok());
-
-    let bad_stage_req = CompiledShaderStage {
-        stage: ShaderStage::Fragment,
-        required_subgroup_size: Some(32),
-        require_full_subgroups: false,
-        ..ok_compute.clone()
-    };
-    assert_eq!(
-        validate_shader_stage_subgroup(&caps, &bad_stage_req)
-            .map(|_| ())
-            .map_err(GfxError::from),
-        Err(GfxError::PipelineFailed {
-            reason: PipelineErrorKind::UnsupportedSubgroupRequirement,
-        })
-    );
-
-    let out_of_range = CompiledShaderStage {
-        required_subgroup_size: Some(64),
-        ..ok_compute.clone()
-    };
-    assert_eq!(
-        validate_shader_stage_subgroup(&caps, &out_of_range)
-            .map(|_| ())
-            .map_err(GfxError::from),
-        Err(GfxError::PipelineFailed {
-            reason: PipelineErrorKind::UnsupportedSubgroupRequirement,
-        })
-    );
-
-    let full_on_vs = CompiledShaderStage {
-        stage: ShaderStage::Vertex,
-        required_subgroup_size: None,
-        require_full_subgroups: true,
-        ..ok_compute
-    };
-    assert_eq!(
-        validate_shader_stage_subgroup(&caps, &full_on_vs)
-            .map(|_| ())
-            .map_err(GfxError::from),
-        Err(GfxError::PipelineFailed {
-            reason: PipelineErrorKind::UnsupportedSubgroupRequirement,
         })
     );
 }

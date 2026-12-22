@@ -136,6 +136,7 @@ fn setup_fixture(rt_format: u32, rtv_desc_format: Option<u32>) -> RenderFixFixtu
     let pso_desc = D3D12GraphicsPipelineStateDescRaw {
         vs: bytecode_ref(&vs_bc),
         primitive_topology_type: 3,
+        num_render_targets: 1,
         ..D3D12GraphicsPipelineStateDescRaw::default()
     };
     let pso = create_com_obj(

@@ -112,6 +112,7 @@ fn create_batch_execution_objects(
     let gfx_desc = D3D12GraphicsPipelineStateDescRaw {
         vs: bytecode_ref(&vs),
         primitive_topology_type: 3,
+        num_render_targets: 1,
         ..D3D12GraphicsPipelineStateDescRaw::default()
     };
     let gfx_pso = create_com_obj(

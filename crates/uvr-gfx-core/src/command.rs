@@ -98,7 +98,7 @@ pub struct RenderingAttachment {
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct RenderingPassOp {
-    pub color_attachments: Vec<ImageHandle>,
+    pub color_attachments: Vec<Option<ImageHandle>>,
     pub color_attachment_formats: Vec<PixelFormat>,
     pub depth_stencil: Option<ImageHandle>,
     pub width: u32,
@@ -118,14 +118,16 @@ impl RenderingPassOp {
             .color_attachments
             .iter()
             .enumerate()
-            .map(|(idx, &image)| RenderingAttachment {
-                image,
-                format: self
-                    .color_attachment_formats
-                    .get(idx)
-                    .copied()
-                    .unwrap_or(PixelFormat::Unknown),
-                subresource: default_sub,
+            .map(|(idx, image)| {
+                image.map(|image| RenderingAttachment {
+                    image,
+                    format: self
+                        .color_attachment_formats
+                        .get(idx)
+                        .copied()
+                        .unwrap_or(PixelFormat::Unknown),
+                    subresource: default_sub,
+                })
             })
             .collect();
         let depth_stencil = self.depth_stencil.map(|image| RenderingAttachment {
@@ -144,7 +146,7 @@ impl RenderingPassOp {
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct RenderingPassSubresourceOp {
-    pub color_attachments: Vec<RenderingAttachment>,
+    pub color_attachments: Vec<Option<RenderingAttachment>>,
     pub depth_stencil: Option<RenderingAttachment>,
     pub width: u32,
     pub height: u32,

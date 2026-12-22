@@ -93,6 +93,7 @@ struct RawQueriedFeatures {
     desc_buf: vk::PhysicalDeviceDescriptorBufferFeaturesEXT<'static>,
     eds3: vk::PhysicalDeviceExtendedDynamicState3FeaturesEXT<'static>,
     local_read: vk::PhysicalDeviceDynamicRenderingLocalReadFeaturesKHR<'static>,
+    unused_attachments: vk::PhysicalDeviceDynamicRenderingUnusedAttachmentsFeaturesEXT<'static>,
     swapchain_m1: vk::PhysicalDeviceSwapchainMaintenance1FeaturesEXT<'static>,
     mesh: vk::PhysicalDeviceMeshShaderFeaturesEXT<'static>,
     accel_struct: vk::PhysicalDeviceAccelerationStructureFeaturesKHR<'static>,
@@ -138,6 +139,9 @@ pub fn query_supported_features(
         }
         if exts.contains(DeviceExtensionSet::DYNAMIC_RENDERING_LOCAL_READ) {
             features2 = features2.push_next(&mut raw.local_read);
+        }
+        if exts.contains(DeviceExtensionSet::DYNAMIC_RENDERING_UNUSED_ATTACHMENTS) {
+            features2 = features2.push_next(&mut raw.unused_attachments);
         }
         if exts.contains(DeviceExtensionSet::MAINTENANCE5) {
             features2 = features2.push_next(&mut raw.maintenance5);
@@ -243,6 +247,7 @@ fn collect_vk10_feature_mask(core: &vk::PhysicalDeviceFeatures) -> SupportedFeat
             F::DRAW_INDIRECT_FIRST_INSTANCE,
         ),
         (core.shader_resource_min_lod, F::SHADER_RESOURCE_MIN_LOD),
+        (core.geometry_shader, F::GEOMETRY_SHADER),
     ];
     for (enabled, flag) in entries {
         if enabled == vk::TRUE {
@@ -303,84 +308,68 @@ fn collect_core_feature_mask(
     has_v12: bool,
     has_v13: bool,
 ) -> SupportedFeatureMask {
+    use SupportedFeatureMask as F;
     let mut mask = collect_vk10_feature_mask(&raw.core);
     if has_v12 {
         let vk12_entries = [
+            (raw.vk12.timeline_semaphore, F::TIMELINE_SEMAPHORE),
+            (raw.vk12.buffer_device_address, F::BUFFER_DEVICE_ADDRESS),
+            (raw.vk12.descriptor_indexing, F::DESCRIPTOR_INDEXING),
             (
-                raw.vk12.timeline_semaphore == vk::TRUE,
-                SupportedFeatureMask::TIMELINE_SEMAPHORE,
+                raw.vk12.shader_sampled_image_array_non_uniform_indexing,
+                F::SHADER_SAMPLED_IMAGE_ARRAY_NON_UNIFORM_INDEXING,
             ),
             (
-                raw.vk12.buffer_device_address == vk::TRUE,
-                SupportedFeatureMask::BUFFER_DEVICE_ADDRESS,
+                raw.vk12.shader_storage_buffer_array_non_uniform_indexing,
+                F::SHADER_STORAGE_BUFFER_ARRAY_NON_UNIFORM_INDEXING,
             ),
             (
-                raw.vk12.descriptor_indexing == vk::TRUE,
-                SupportedFeatureMask::DESCRIPTOR_INDEXING,
+                raw.vk12.shader_storage_image_array_non_uniform_indexing,
+                F::SHADER_STORAGE_IMAGE_ARRAY_NON_UNIFORM_INDEXING,
             ),
             (
-                raw.vk12.shader_sampled_image_array_non_uniform_indexing == vk::TRUE,
-                SupportedFeatureMask::SHADER_SAMPLED_IMAGE_ARRAY_NON_UNIFORM_INDEXING,
+                raw.vk12.descriptor_binding_partially_bound,
+                F::DESCRIPTOR_BINDING_PARTIALLY_BOUND,
             ),
             (
-                raw.vk12.shader_storage_buffer_array_non_uniform_indexing == vk::TRUE,
-                SupportedFeatureMask::SHADER_STORAGE_BUFFER_ARRAY_NON_UNIFORM_INDEXING,
+                raw.vk12.descriptor_binding_variable_descriptor_count,
+                F::DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT,
             ),
             (
-                raw.vk12.shader_storage_image_array_non_uniform_indexing == vk::TRUE,
-                SupportedFeatureMask::SHADER_STORAGE_IMAGE_ARRAY_NON_UNIFORM_INDEXING,
+                raw.vk12.descriptor_binding_sampled_image_update_after_bind,
+                F::DESCRIPTOR_BINDING_SAMPLED_IMAGE_UPDATE_AFTER_BIND,
             ),
             (
-                raw.vk12.descriptor_binding_partially_bound == vk::TRUE,
-                SupportedFeatureMask::DESCRIPTOR_BINDING_PARTIALLY_BOUND,
+                raw.vk12.descriptor_binding_storage_buffer_update_after_bind,
+                F::DESCRIPTOR_BINDING_STORAGE_BUFFER_UPDATE_AFTER_BIND,
             ),
             (
-                raw.vk12.descriptor_binding_variable_descriptor_count == vk::TRUE,
-                SupportedFeatureMask::DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT,
+                raw.vk12.descriptor_binding_storage_image_update_after_bind,
+                F::DESCRIPTOR_BINDING_STORAGE_IMAGE_UPDATE_AFTER_BIND,
             ),
             (
-                raw.vk12.descriptor_binding_sampled_image_update_after_bind == vk::TRUE,
-                SupportedFeatureMask::DESCRIPTOR_BINDING_SAMPLED_IMAGE_UPDATE_AFTER_BIND,
+                raw.vk12.descriptor_binding_update_unused_while_pending,
+                F::DESCRIPTOR_BINDING_UPDATE_UNUSED_WHILE_PENDING,
             ),
             (
-                raw.vk12.descriptor_binding_storage_buffer_update_after_bind == vk::TRUE,
-                SupportedFeatureMask::DESCRIPTOR_BINDING_STORAGE_BUFFER_UPDATE_AFTER_BIND,
+                raw.vk12.runtime_descriptor_array,
+                F::RUNTIME_DESCRIPTOR_ARRAY,
             ),
+            (raw.vk12.scalar_block_layout, F::SCALAR_BLOCK_LAYOUT),
+            (raw.vk12.shader_float16, F::SHADER_FLOAT16),
             (
-                raw.vk12.descriptor_binding_storage_image_update_after_bind == vk::TRUE,
-                SupportedFeatureMask::DESCRIPTOR_BINDING_STORAGE_IMAGE_UPDATE_AFTER_BIND,
+                raw.vk12.sampler_mirror_clamp_to_edge,
+                F::SAMPLER_MIRROR_CLAMP_TO_EDGE,
             ),
+            (raw.vk12.draw_indirect_count, F::DRAW_INDIRECT_COUNT),
             (
-                raw.vk12.descriptor_binding_update_unused_while_pending == vk::TRUE,
-                SupportedFeatureMask::DESCRIPTOR_BINDING_UPDATE_UNUSED_WHILE_PENDING,
+                raw.vk11.storage_buffer16_bit_access,
+                F::STORAGE_BUFFER_16BIT_ACCESS,
             ),
-            (
-                raw.vk12.runtime_descriptor_array == vk::TRUE,
-                SupportedFeatureMask::RUNTIME_DESCRIPTOR_ARRAY,
-            ),
-            (
-                raw.vk12.scalar_block_layout == vk::TRUE,
-                SupportedFeatureMask::SCALAR_BLOCK_LAYOUT,
-            ),
-            (
-                raw.vk12.shader_float16 == vk::TRUE,
-                SupportedFeatureMask::SHADER_FLOAT16,
-            ),
-            (
-                raw.vk12.sampler_mirror_clamp_to_edge == vk::TRUE,
-                SupportedFeatureMask::SAMPLER_MIRROR_CLAMP_TO_EDGE,
-            ),
-            (
-                raw.vk12.draw_indirect_count == vk::TRUE,
-                SupportedFeatureMask::DRAW_INDIRECT_COUNT,
-            ),
-            (
-                raw.vk11.storage_buffer16_bit_access == vk::TRUE,
-                SupportedFeatureMask::STORAGE_BUFFER_16BIT_ACCESS,
-            ),
+            (raw.vk11.shader_draw_parameters, F::SHADER_DRAW_PARAMETERS),
         ];
-        for (condition, flag) in vk12_entries {
-            if condition {
+        for (enabled, flag) in vk12_entries {
+            if enabled == vk::TRUE {
                 mask.insert(flag);
             }
         }
@@ -415,6 +404,10 @@ fn collect_extension_feature_mask(raw: &RawQueriedFeatures) -> SupportedFeatureM
         (
             raw.local_read.dynamic_rendering_local_read == vk::TRUE,
             SupportedFeatureMask::DYNAMIC_RENDERING_LOCAL_READ,
+        ),
+        (
+            raw.unused_attachments.dynamic_rendering_unused_attachments == vk::TRUE,
+            SupportedFeatureMask::DYNAMIC_RENDERING_UNUSED_ATTACHMENTS,
         ),
         (
             raw.swapchain_m1.swapchain_maintenance1 == vk::TRUE,
@@ -484,3 +477,8 @@ fn collect_feature_mask(
 ) -> SupportedFeatureMask {
     collect_core_feature_mask(raw, has_v12, has_v13).union(collect_extension_feature_mask(raw))
 }
+
+#[cfg(test)]
+#[forbid(unsafe_code)]
+#[path = "probe_queries_tests.rs"]
+mod tests;

@@ -202,15 +202,16 @@ pub fn map_color_write_mask(mask: u8) -> vk::ColorComponentFlags {
 pub fn map_shader_stage(stage: ShaderStage) -> Result<vk::ShaderStageFlags, VulkanError> {
     match stage {
         ShaderStage::Vertex => Ok(vk::ShaderStageFlags::VERTEX),
+        ShaderStage::Geometry => Ok(vk::ShaderStageFlags::GEOMETRY),
         ShaderStage::Task => Ok(vk::ShaderStageFlags::TASK_EXT),
         ShaderStage::Mesh => Ok(vk::ShaderStageFlags::MESH_EXT),
         ShaderStage::Fragment => Ok(vk::ShaderStageFlags::FRAGMENT),
         ShaderStage::Compute => Ok(vk::ShaderStageFlags::COMPUTE),
-        ShaderStage::TessellationControl
-        | ShaderStage::TessellationEvaluation
-        | ShaderStage::Geometry => Err(pipe_err(PipelineErrorKind::UnsupportedShaderStage {
-            stage,
-        })),
+        ShaderStage::TessellationControl | ShaderStage::TessellationEvaluation => {
+            Err(pipe_err(PipelineErrorKind::UnsupportedShaderStage {
+                stage,
+            }))
+        }
     }
 }
 
@@ -311,10 +312,22 @@ mod tests {
             Some(vk::ShaderStageFlags::MESH_EXT)
         );
         assert_eq!(
-            map_shader_stage(ShaderStage::Geometry).map_err(GfxError::from),
+            map_shader_stage(ShaderStage::Geometry).ok(),
+            Some(vk::ShaderStageFlags::GEOMETRY)
+        );
+        assert_eq!(
+            map_shader_stage(ShaderStage::TessellationControl).map_err(GfxError::from),
             Err(GfxError::PipelineFailed {
                 reason: PipelineErrorKind::UnsupportedShaderStage {
-                    stage: ShaderStage::Geometry,
+                    stage: ShaderStage::TessellationControl,
+                },
+            })
+        );
+        assert_eq!(
+            map_shader_stage(ShaderStage::TessellationEvaluation).map_err(GfxError::from),
+            Err(GfxError::PipelineFailed {
+                reason: PipelineErrorKind::UnsupportedShaderStage {
+                    stage: ShaderStage::TessellationEvaluation,
                 },
             })
         );

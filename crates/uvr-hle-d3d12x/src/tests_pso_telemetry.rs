@@ -12,8 +12,8 @@ use uvr_runtime_core::{ComDispatcher, CreatedComObject};
 
 use crate::D3D12XModule;
 use crate::abi::{
-    D3D12CommandQueueDesc, D3D12DescriptorHeapDesc, D3D12IndexBufferView, D3D12VertexBufferView,
-    DxgiSampleDesc,
+    D3D12_HEAP_TYPE_DEFAULT, D3D12CommandQueueDesc, D3D12DescriptorHeapDesc, D3D12IndexBufferView,
+    D3D12VertexBufferView, DxgiSampleDesc,
 };
 use crate::error::HRESULT_S_OK;
 use crate::pso_abi::{
@@ -24,6 +24,7 @@ use crate::tests::pso_tests::{
     bytecode_ref, create_test_root_sig, expect_u64, make_dummy_dxbc, open_pso_device,
     push_stream_shader, push_u32,
 };
+use crate::tests::render_present_tests::{committed_resource, ok_slot, tex2d_desc};
 use crate::tests::{create_com_obj, make_proxy, ptr_u64};
 
 pub(crate) struct RecordingTelemetryConsumer {
@@ -63,17 +64,38 @@ pub(crate) struct TelemetryFixture {
     pub(crate) mesh_pso: CreatedComObject,
     pub(crate) rtv_heap: CreatedComObject,
     pub(crate) dsv_heap: CreatedComObject,
+    pub(crate) rtv_tex: CreatedComObject,
+    pub(crate) dsv_tex: CreatedComObject,
     pub(crate) rtv_h: u64,
     pub(crate) dsv_h: u64,
 }
 
-pub(crate) fn create_view_heap_and_format(
+impl TelemetryFixture {
+    pub(crate) fn release(self, extra: &[CreatedComObject]) {
+        for obj in extra.iter().copied().chain([
+            self.dsv_heap,
+            self.rtv_heap,
+            self.dsv_tex,
+            self.rtv_tex,
+            self.mesh_pso,
+            self.comp_pso,
+            self.active_pso,
+            self.unused_pso,
+            self.rs,
+            self.dev,
+        ]) {
+            self.module.release_com(obj.iface_id, obj.handle);
+        }
+    }
+}
+
+fn create_view_heap_and_format(
     module: &D3D12XModule,
     dev: CreatedComObject,
     heap_type: u32,
     create_slot: u16,
     fmt: u32,
-) -> (CreatedComObject, u64) {
+) -> (CreatedComObject, CreatedComObject, u64) {
     let mut out_slot = 0u64;
     let desc = D3D12DescriptorHeapDesc {
         heap_type,
@@ -91,31 +113,34 @@ pub(crate) fn create_view_heap_and_format(
         .invoke_com(heap.iface_id, heap.handle, 9, &[])
         .return_value;
     assert_ne!(handle, 0);
+    let tex = committed_resource(
+        module,
+        dev,
+        D3D12_HEAP_TYPE_DEFAULT,
+        &tex2d_desc(16, 16, fmt, 0),
+    );
+    let tex_proxy = make_proxy(ComInterfaceId::D3D12Resource, tex.handle);
     let rtv_desc = crate::abi::D3D12RtvDescRaw {
         format: fmt,
-        ..crate::abi::D3D12RtvDescRaw::default()
+        ..Default::default()
     };
     let dsv_desc = crate::abi::D3D12DsvDescRaw {
         format: fmt,
-        ..crate::abi::D3D12DsvDescRaw::default()
+        ..Default::default()
     };
     let desc_ptr = if create_slot == 21 {
         ptr_u64(&raw const dsv_desc)
     } else {
         ptr_u64(&raw const rtv_desc)
     };
-    assert_eq!(
-        module
-            .invoke_com(
-                dev.iface_id,
-                dev.handle,
-                create_slot,
-                &[0, desc_ptr, handle]
-            )
-            .return_value,
-        HRESULT_S_OK
+    let r = module.invoke_com(
+        dev.iface_id,
+        dev.handle,
+        create_slot,
+        &[ptr_u64(&raw const tex_proxy), desc_ptr, handle],
     );
-    (heap, handle)
+    assert_eq!(r.return_value, HRESULT_S_OK);
+    (heap, tex, handle)
 }
 
 fn create_mesh_stream_pso(
@@ -221,8 +246,8 @@ pub(crate) fn setup_telemetry_fixture() -> TelemetryFixture {
     );
     let mesh_pso = create_mesh_stream_pso(&module, dev, ptr_u64(&raw const rs_proxy));
 
-    let (rtv_heap, rtv_h) = create_view_heap_and_format(&module, dev, 2, 20, 28);
-    let (dsv_heap, dsv_h) = create_view_heap_and_format(&module, dev, 3, 21, 45);
+    let (rtv_heap, rtv_tex, rtv_h) = create_view_heap_and_format(&module, dev, 2, 20, 28);
+    let (dsv_heap, dsv_tex, dsv_h) = create_view_heap_and_format(&module, dev, 3, 21, 45);
     TelemetryFixture {
         module,
         consumer,
@@ -234,6 +259,8 @@ pub(crate) fn setup_telemetry_fixture() -> TelemetryFixture {
         mesh_pso,
         rtv_heap,
         dsv_heap,
+        rtv_tex,
+        dsv_tex,
         rtv_h,
         dsv_h,
     }
@@ -380,12 +407,7 @@ fn record_mesh_list(fx: &TelemetryFixture, cmd: CreatedComObject) {
         (83, vec![1, 1, 1]),
         (9, Vec::new()),
     ] {
-        assert_eq!(
-            fx.module
-                .invoke_com(cmd.iface_id, cmd.handle, slot, &args)
-                .return_value,
-            HRESULT_S_OK
-        );
+        ok_slot(&fx.module, cmd, slot, &args);
     }
 }
 
@@ -442,32 +464,12 @@ fn lazy_pso_recording_emits_draw_time_telemetry_in_execution_order() {
         ptr_u64(&raw const cmd0_proxy),
         ptr_u64(&raw const cmd1_proxy),
     ];
-    assert_eq!(
-        fx.module
-            .invoke_com(
-                queue.iface_id,
-                queue.handle,
-                10,
-                &[2, ptr_u64(lists.as_ptr())],
-            )
-            .return_value,
-        HRESULT_S_OK
-    );
+    ok_slot(&fx.module, queue, 10, &[2, ptr_u64(lists.as_ptr())]);
 
     let events = fx.consumer.snapshot();
     assert_execution_ordered_events(&fx, &events);
 
-    assert_eq!(
-        fx.module
-            .invoke_com(
-                queue.iface_id,
-                queue.handle,
-                10,
-                &[1, ptr_u64(lists.as_ptr())],
-            )
-            .return_value,
-        HRESULT_S_OK
-    );
+    ok_slot(&fx.module, queue, 10, &[1, ptr_u64(lists.as_ptr())]);
     assert_eq!(fx.consumer.snapshot().len(), 4);
     let Ok(count) = fx
         .module
@@ -477,20 +479,5 @@ fn lazy_pso_recording_emits_draw_time_telemetry_in_execution_order() {
     };
     assert_eq!(count, Some(4));
 
-    for obj in [
-        cmd1,
-        cmd0,
-        alloc,
-        queue,
-        fx.dsv_heap,
-        fx.rtv_heap,
-        fx.mesh_pso,
-        fx.comp_pso,
-        fx.active_pso,
-        fx.unused_pso,
-        fx.rs,
-        fx.dev,
-    ] {
-        fx.module.release_com(obj.iface_id, obj.handle);
-    }
+    fx.release(&[cmd1, cmd0, alloc, queue]);
 }

@@ -2,7 +2,8 @@
 
 use ash::vk;
 use uvr_gfx_core::{
-    GfxOperation, PipelineErrorKind, PipelineLibraryPart, PipelineLinkMode, ShaderStage,
+    CompiledShaderStage, GfxOperation, GpuCapabilities, PipelineErrorKind, PipelineLibraryPart,
+    PipelineLinkMode, ShaderStage,
 };
 
 use super::{
@@ -17,7 +18,8 @@ use crate::pipeline_state::{
     FRAGMENT_OUTPUT_DYNAMIC_STATES, ShaderModuleBatch, build_color_blend_attachments,
     build_depth_stencil_state, build_multisample_state, build_rasterization_state,
     build_stage_create_info, build_vertex_input_data, fragment_shader_dynamic_states,
-    pre_raster_dynamic_states, prepare_shader_stage, viewport_and_scissor_state,
+    pre_raster_dynamic_states, prepare_shader_stage, validate_shader_stage_supported,
+    viewport_and_scissor_state,
 };
 use crate::probe_queries::FormatSupport;
 
@@ -79,6 +81,27 @@ fn build_vi_library(
     })
 }
 
+pub(super) fn validate_pre_raster_stages(
+    caps: &GpuCapabilities,
+    vertex: &CompiledShaderStage,
+    geometry: Option<&CompiledShaderStage>,
+) -> Result<(), VulkanError> {
+    if vertex.stage != ShaderStage::Vertex {
+        return Err(pipe_err(PipelineErrorKind::UnsupportedShaderStage {
+            stage: vertex.stage,
+        }));
+    }
+    if let Some(gs) = geometry {
+        if gs.stage != ShaderStage::Geometry {
+            return Err(pipe_err(PipelineErrorKind::UnsupportedShaderStage {
+                stage: gs.stage,
+            }));
+        }
+        validate_shader_stage_supported(caps, ShaderStage::Geometry)?;
+    }
+    Ok(())
+}
+
 fn build_pre_raster_library(
     ctx: &PipelineBuildContext<'_>,
     part: &PipelineLibraryPart,
@@ -86,19 +109,23 @@ fn build_pre_raster_library(
     runner: &mut impl PipelineCacheRunner,
 ) -> Result<RawCreatedPipeline, VulkanError> {
     let PipelineLibraryPart::PreRasterization {
-        vertex, rasterizer, ..
+        vertex,
+        geometry,
+        rasterizer,
+        ..
     } = part
     else {
         return Err(pipe_err(PipelineErrorKind::EmptyStageMask));
     };
-    if vertex.stage != ShaderStage::Vertex {
-        return Err(pipe_err(PipelineErrorKind::UnsupportedShaderStage {
-            stage: vertex.stage,
-        }));
-    }
+    validate_pre_raster_stages(ctx.caps, vertex, geometry.as_ref())?;
     let mut modules = ShaderModuleBatch::new(ctx.device);
-    let mut prepared = prepare_shader_stage(&mut modules, ctx.caps, vertex)?;
-    let stage_infos = [build_stage_create_info(&mut prepared)];
+    let mut prepared = Vec::with_capacity(1 + usize::from(geometry.is_some()));
+    prepared.push(prepare_shader_stage(&mut modules, ctx.caps, vertex)?);
+    if let Some(gs) = geometry {
+        prepared.push(prepare_shader_stage(&mut modules, ctx.caps, gs)?);
+    }
+    let stage_infos: Vec<vk::PipelineShaderStageCreateInfo<'_>> =
+        prepared.iter_mut().map(build_stage_create_info).collect();
     let raster_state = build_rasterization_state(ctx.caps, rasterizer)?;
     let viewport_state = viewport_and_scissor_state(ctx.use_viewport_with_count);
     let dynamic_state = vk::PipelineDynamicStateCreateInfo::default()

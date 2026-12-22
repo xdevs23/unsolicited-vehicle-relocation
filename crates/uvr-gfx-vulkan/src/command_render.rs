@@ -156,14 +156,44 @@ struct PassAttachmentAccum {
     layer_count: Option<u32>,
 }
 
+fn null_color_attachment_info<'a>() -> vk::RenderingAttachmentInfo<'a> {
+    vk::RenderingAttachmentInfo::default().image_view(vk::ImageView::null())
+}
+
+fn build_rendering_info<'a>(
+    render_area: vk::Rect2D,
+    layer_count: u32,
+    color_infos: &'a [vk::RenderingAttachmentInfo<'a>],
+    depth_info: Option<&'a vk::RenderingAttachmentInfo<'a>>,
+    stencil_info: Option<&'a vk::RenderingAttachmentInfo<'a>>,
+) -> vk::RenderingInfo<'a> {
+    let mut rendering = vk::RenderingInfo::default()
+        .render_area(render_area)
+        .layer_count(layer_count.max(1));
+    if !color_infos.is_empty() {
+        rendering = rendering.color_attachments(color_infos);
+    }
+    if let Some(depth) = depth_info {
+        rendering = rendering.depth_attachment(depth);
+    }
+    if let Some(stencil) = stencil_info {
+        rendering = rendering.stencil_attachment(stencil);
+    }
+    rendering
+}
+
 fn prepare_color_attachments<'a>(
     rec: &mut RecordState<'_>,
-    color_attachments: &[RenderingAttachment],
+    color_attachments: &[Option<RenderingAttachment>],
     pass_descriptors: &[(ImageHandle, vk::ImageLayout)],
     accum: &mut PassAttachmentAccum,
 ) -> Result<Vec<vk::RenderingAttachmentInfo<'a>>, VulkanError> {
     let mut color_infos = Vec::with_capacity(color_attachments.len());
     for att in color_attachments {
+        let Some(att) = att else {
+            color_infos.push(null_color_attachment_info());
+            continue;
+        };
         let (view, layer_count, img_extent, tickets) = {
             let img = rec.images.get_mut(att.image)?;
             let (view, _, layer_count) = img.get_or_create_color_attachment_view(
@@ -333,16 +363,13 @@ pub fn record_begin_rendering_subresource(
         offset: vk::Offset2D { x: 0, y: 0 },
         extent,
     };
-    let mut rendering = vk::RenderingInfo::default()
-        .render_area(render_area)
-        .layer_count(accum.layer_count.unwrap_or(1).max(1))
-        .color_attachments(&color_infos);
-    if let Some(ref depth) = depth_info {
-        rendering = rendering.depth_attachment(depth);
-    }
-    if let Some(ref stencil) = stencil_info {
-        rendering = rendering.stencil_attachment(stencil);
-    }
+    let rendering = build_rendering_info(
+        render_area,
+        accum.layer_count.unwrap_or(1),
+        &color_infos,
+        depth_info.as_ref(),
+        stencil_info.as_ref(),
+    );
     // SAFETY: `rec.cmd_buf` is recording outside any render pass and all attachment views and infos outlive this call.
     unsafe { rec.device.cmd_begin_rendering(rec.cmd_buf, &rendering) };
     rec.in_render_pass = true;

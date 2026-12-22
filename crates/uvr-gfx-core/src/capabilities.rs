@@ -137,6 +137,8 @@ pub struct DeviceLimits {
     pub max_per_stage_update_after_bind_resources: u32,
     pub max_update_after_bind_descriptors_in_all_pools: u32,
     pub max_viewports: u32,
+    pub max_framebuffer_width: u32,
+    pub max_framebuffer_height: u32,
     pub timestamp_period_ns_bits: u32,
 }
 

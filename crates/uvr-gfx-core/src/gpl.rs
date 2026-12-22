@@ -193,6 +193,7 @@ pub enum PipelineLibraryPart {
     },
     PreRasterization {
         vertex: CompiledShaderStage,
+        geometry: Option<CompiledShaderStage>,
         rasterizer: PipelineRasterizerSummary,
         topology_class: PipelineTopologyClass,
     },
