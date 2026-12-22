@@ -2,6 +2,7 @@
 
 pub mod access;
 pub mod buffer;
+pub mod dirty_track;
 pub mod error;
 pub mod guid;
 pub mod maps;
@@ -11,6 +12,8 @@ pub mod vm_write;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_dirty_track;
 #[cfg(test)]
 mod tests_streaming;
 
@@ -22,6 +25,7 @@ pub use access::{
     write_u64_slice, write_unaligned,
 };
 pub use buffer::GuestBuffer;
+pub use dirty_track::PageDirtyTracker;
 pub use error::GuestMemError;
 pub use guid::{Guid, format_guid_bytes, write_guid_fmt};
 pub use maps::ReadableVmaMap;
