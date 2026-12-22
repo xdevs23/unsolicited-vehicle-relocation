@@ -24,6 +24,7 @@ mod resolver;
 mod resolver_async;
 mod resolver_ops;
 mod snapshot_worker;
+mod stage_build;
 mod stage_cache;
 mod stage_codec;
 mod stage_slots;
@@ -61,6 +62,8 @@ mod tests_global_va;
 #[cfg(test)]
 mod tests_inline_samplers;
 #[cfg(test)]
+mod tests_inline_samplers_cache;
+#[cfg(test)]
 mod tests_mesh;
 #[cfg(test)]
 mod tests_mock;
@@ -90,6 +93,8 @@ mod tests_tier2_persistence;
 mod tests_vertex_inputs;
 #[cfg(test)]
 mod tests_worker_pool;
+#[cfg(test)]
+mod tests_worker_priority;
 
 use std::sync::Arc;
 

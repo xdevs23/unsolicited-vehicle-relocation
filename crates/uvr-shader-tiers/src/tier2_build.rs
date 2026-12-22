@@ -8,7 +8,9 @@ use uvr_gfx_core::{
     PipelineLibraryPart, PipelineLinkMode, PipelineStateDescriptor, PixelFormat, ShaderStage,
     StageBytecodeRef,
 };
-use uvr_shader_core::{LoweringProfile, OptimizationProfile, ShaderStageTools, optimize_module};
+use uvr_shader_core::{
+    IrModule, LoweringProfile, OptimizationProfile, ShaderStageTools, optimize_module,
+};
 
 use crate::cache_actor::{CacheStore, map_actor_ask_error};
 use crate::compile::{emit_stage_with_profile, lift_stage};
@@ -163,8 +165,8 @@ fn reoptimize_and_emit_stages(
     candidate: Tier2Candidate,
 ) -> Result<(Vec<CompiledShaderStage>, IrCharacteristics), GfxError> {
     let root_layout = template.desc.root_argument_layout.as_ref();
-    let mut lifted_modules = Vec::with_capacity(template.stage_sources.len());
-    let mut vertex_inputs = Vec::with_capacity(template.stage_sources.len());
+    let mut lifted_entries = Vec::with_capacity(template.stage_sources.len());
+    let mut has_inline_samplers = false;
     for src in &template.stage_sources {
         let stage_ref = StageBytecodeRef {
             stage: src.stage,
@@ -178,21 +180,38 @@ fn reoptimize_and_emit_stages(
             .map_err(|err| map_actor_ask_error("cache", err))?
         {
             Some(existing) => existing,
-            None => lift_stage(&env.tools, stage_ref, root_layout)?,
+            None => Arc::new(lift_stage(&env.tools, stage_ref, root_layout)?),
         };
-        lifted_modules.push(lifted.module);
-        vertex_inputs.push(lifted.vertex_inputs);
+        if lifted
+            .module
+            .bindings
+            .iter()
+            .any(|b| b.kind.inline_sampler().is_some())
+        {
+            has_inline_samplers = true;
+        }
+        lifted_entries.push(lifted);
     }
-    rewrite_pipeline_inline_samplers(&mut lifted_modules)?;
-    let ir_chars = scan_ir_characteristics(&lifted_modules);
+    let rewritten_modules = if has_inline_samplers {
+        let mut modules: Vec<IrModule> = lifted_entries.iter().map(|e| e.module.clone()).collect();
+        rewrite_pipeline_inline_samplers(&mut modules)?;
+        Some(modules)
+    } else {
+        None
+    };
+    let module_refs: Vec<&IrModule> = match &rewritten_modules {
+        Some(modules) => modules.iter().collect(),
+        None => lifted_entries.iter().map(|e| &e.module).collect(),
+    };
+    let ir_chars = scan_ir_characteristics(&module_refs);
     let dual_src_blend = template.dual_src_blend();
 
     let mut relowered = Vec::with_capacity(template.stage_sources.len());
-    for ((src, module), vs_inputs) in template
+    for ((src, &module), lifted) in template
         .stage_sources
         .iter()
-        .zip(&lifted_modules)
-        .zip(vertex_inputs)
+        .zip(&module_refs)
+        .zip(&lifted_entries)
     {
         let optimized =
             optimize_module(module, OptimizationProfile::Tier2HotThroughput).map_err(|err| {
@@ -213,8 +232,13 @@ fn reoptimize_and_emit_stages(
             digest: src.digest,
             bytes: src.bytes.as_ref(),
         };
-        let compiled =
-            emit_stage_with_profile(&env.tools, &stage_profile, stage_ref, &optimized, vs_inputs)?;
+        let compiled = emit_stage_with_profile(
+            &env.tools,
+            &stage_profile,
+            stage_ref,
+            &optimized,
+            lifted.vertex_inputs.clone(),
+        )?;
         relowered.push(compiled.stage);
     }
     Ok((relowered, ir_chars))

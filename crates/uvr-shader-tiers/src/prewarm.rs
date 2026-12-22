@@ -14,7 +14,7 @@ use crate::cache::{
     CacheInsertOutcome, PipelineCacheKind, PipelineInsertOrigin, ReadyPipelineInsert,
 };
 use crate::cache_actor::CacheStore;
-use crate::compile::CompiledStageEntry;
+use crate::cache_actor_state::SeededStageArtifact;
 use crate::gpl_build::{BuiltPipeline, PipelineBuilder};
 use crate::keys::compute_pipeline_key;
 use crate::observed_cache::ObservedPipelineEntry;
@@ -163,13 +163,12 @@ fn execute_observed_prewarm(
             ctx.schedule_snapshot_if_needed("after pruning dead observed pipeline");
             return;
         };
-        let variants: Vec<(ContentDigest, CompiledStageEntry)> = artifact
-            .compiled_variants
-            .into_iter()
-            .map(|variant| (variant.emitted_key, variant.entry))
-            .collect();
-        if !variants.is_empty() {
-            match ctx.cache.insert_compiled_stages_batch(variants, None) {
+        let batch = SeededStageArtifact::from_parts(
+            artifact.pre_remap_bindings,
+            artifact.compiled_variants,
+        );
+        if !batch.is_empty() {
+            match ctx.cache.insert_stage_artifact_batch(batch, None, None) {
                 Ok(_) => {}
                 Err(err) => {
                     eprintln!(

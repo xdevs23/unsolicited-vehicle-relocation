@@ -13,13 +13,17 @@ use uvr_gfx_core::{
     PipelineLayoutHandle, PipelineLibraryHandle, PipelineTimestampSample, ResolvedPipeline,
     SubmissionTicket,
 };
+use uvr_shader_core::ResourceBinding;
 
 use crate::cache::{
     CacheInsertOutcome, CacheLookupOutcome, FrameBoundaryOutcome, LibraryKind, PipelineCacheKind,
     PipelineMetadata, PublishedPipeline, ReadyPipelineInsert, ResolverCache, TeardownHandles,
     WorkerDrainOutcome, resolved_from_slot,
 };
-use crate::cache_actor_state::{CacheActor, CacheMessage, PipelineCacheMsg, StageCacheMsg};
+use crate::cache_actor_state::{
+    CacheActor, CacheMessage, PipelineCacheMsg, SeededStageArtifact, SeededStageArtifactReply,
+    StageCacheMsg,
+};
 pub(crate) use crate::cache_types::map_actor_ask_error;
 use crate::cache_types::{AsyncGraphicsPendingGuard, CacheFastCounters, ObservedPipelineInput};
 use crate::compile::{CompiledStageEntry, LiftedStageEntry};
@@ -319,39 +323,60 @@ impl CacheStore {
     pub fn get_lifted_stage(
         &self,
         key: ContentDigest,
-    ) -> Result<Option<LiftedStageEntry>, AskError> {
+    ) -> Result<Option<Arc<LiftedStageEntry>>, AskError> {
         self.ask_stage(|reply| StageCacheMsg::GetLiftedStage(key, reply))
     }
 
     pub fn insert_lifted_stage(
         &self,
         key: ContentDigest,
-        entry: LiftedStageEntry,
-    ) -> Result<LiftedStageEntry, AskError> {
-        self.ask_stage(|reply| StageCacheMsg::InsertLiftedStage(key, Box::new(entry), reply))
+        entry: Arc<LiftedStageEntry>,
+    ) -> Result<Arc<LiftedStageEntry>, AskError> {
+        self.ask_stage(|reply| StageCacheMsg::InsertLiftedStage(key, entry, reply))
+    }
+
+    pub fn get_stage_pre_bindings(
+        &self,
+        key: ContentDigest,
+    ) -> Result<Option<Arc<[ResourceBinding]>>, AskError> {
+        self.ask_stage(|reply| StageCacheMsg::GetStagePreBindings(key, reply))
+    }
+
+    pub fn insert_stage_pre_bindings(
+        &self,
+        key: ContentDigest,
+        bindings: Arc<[ResourceBinding]>,
+    ) -> Result<Arc<[ResourceBinding]>, AskError> {
+        self.ask_stage(|reply| StageCacheMsg::InsertStagePreBindings(key, bindings, reply))
     }
 
     pub fn get_compiled_stage(
         &self,
         key: ContentDigest,
-    ) -> Result<Option<CompiledStageEntry>, AskError> {
+    ) -> Result<Option<Arc<CompiledStageEntry>>, AskError> {
         self.ask_stage(|reply| StageCacheMsg::GetCompiledStage(key, reply))
     }
 
     pub fn insert_compiled_stage(
         &self,
         key: ContentDigest,
-        entry: CompiledStageEntry,
-    ) -> Result<CompiledStageEntry, AskError> {
-        self.ask_stage(|reply| StageCacheMsg::InsertCompiledStage(key, Box::new(entry), reply))
+        entry: Arc<CompiledStageEntry>,
+    ) -> Result<Arc<CompiledStageEntry>, AskError> {
+        self.ask_stage(|reply| StageCacheMsg::InsertCompiledStage(key, entry, reply))
     }
 
-    pub fn insert_compiled_stages_batch(
+    pub(crate) fn insert_stage_artifact_batch(
         &self,
-        entries: Vec<(ContentDigest, CompiledStageEntry)>,
-        wanted: Option<ContentDigest>,
-    ) -> Result<Option<CompiledStageEntry>, AskError> {
-        self.ask_stage(|reply| StageCacheMsg::InsertCompiledStagesBatch(entries, wanted, reply))
+        batch: SeededStageArtifact,
+        wanted_stage_key: Option<ContentDigest>,
+        wanted_emitted_key: Option<ContentDigest>,
+    ) -> Result<SeededStageArtifactReply, AskError> {
+        self.ask_stage(|reply| StageCacheMsg::InsertStageArtifactBatch {
+            batch,
+            wanted_stage_key,
+            wanted_emitted_key,
+            reply,
+        })
     }
 
     pub fn get_layout(&self, key: ContentDigest) -> Result<Option<PipelineLayoutHandle>, AskError> {

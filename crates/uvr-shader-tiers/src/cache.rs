@@ -9,6 +9,7 @@ use uvr_gfx_core::{
     ContentDigest, GfxError, GpuCapabilities, PipelineCacheStats, PipelineHandle,
     PipelineLayoutHandle, PipelineLibraryHandle,
 };
+use uvr_shader_core::ResourceBinding;
 
 use crate::cache_drain::maybe_take_tier2_job;
 pub use crate::cache_types::{
@@ -29,8 +30,9 @@ use crate::observed_cache::{
 use crate::tier2_state::Tier2Tracking;
 
 pub struct ResolverCache {
-    pub lifted_stages: BTreeMap<ContentDigest, LiftedStageEntry>,
-    pub compiled_stages: BTreeMap<ContentDigest, CompiledStageEntry>,
+    pub lifted_stages: BTreeMap<ContentDigest, Arc<LiftedStageEntry>>,
+    pub stage_pre_bindings: BTreeMap<ContentDigest, Arc<[ResourceBinding]>>,
+    pub compiled_stages: BTreeMap<ContentDigest, Arc<CompiledStageEntry>>,
     pub layouts: BTreeMap<ContentDigest, PipelineLayoutHandle>,
     pub vertex_input_libs: BTreeMap<ContentDigest, PipelineLibraryHandle>,
     pub pre_raster_libs: BTreeMap<ContentDigest, PipelineLibraryHandle>,
@@ -66,6 +68,7 @@ impl ResolverCache {
         let next_observed_ordinal = initial_next_observed_ordinal(&startup.observed_pipelines);
         Self {
             lifted_stages: BTreeMap::new(),
+            stage_pre_bindings: BTreeMap::new(),
             compiled_stages: BTreeMap::new(),
             layouts: BTreeMap::new(),
             vertex_input_libs: BTreeMap::new(),

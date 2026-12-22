@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use uvr_gfx_core::{
-    CompareOp, CompiledShaderStage, GfxError, ImageComponentType, ImageViewKind,
+    CompareOp, CompiledShaderStage, ContentDigest, GfxError, ImageComponentType, ImageViewKind,
     SamplerAddressMode, SamplerBorderColor, SamplerDesc, SamplerFilter, ShaderStage,
 };
 use uvr_shader_core::{BindingCount, ResourceBinding, ResourceKind, VertexInputSemantic};
@@ -246,6 +246,38 @@ fn read_resource_binding(r: &mut BinReader<'_>) -> Result<ResourceBinding, Cache
         kind,
         count,
     })
+}
+
+pub(crate) fn encode_pre_remap_bindings(
+    w: &mut BinWriter,
+    entries: &[(ContentDigest, Vec<ResourceBinding>)],
+) -> Result<(), GfxError> {
+    w.write_len(entries.len())?;
+    for (stage_key, bindings) in entries {
+        w.write_digest(*stage_key);
+        w.write_len(bindings.len())?;
+        for binding in bindings {
+            write_resource_binding(w, binding);
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn decode_pre_remap_bindings(
+    r: &mut BinReader<'_>,
+) -> Result<Vec<(ContentDigest, Vec<ResourceBinding>)>, CacheDecodeFailure> {
+    let entry_count = r.read_len()?;
+    let mut entries = Vec::new();
+    for _ in 0..entry_count {
+        let stage_key = r.read_digest()?;
+        let binding_count = r.read_len()?;
+        let mut bindings = Vec::new();
+        for _ in 0..binding_count {
+            bindings.push(read_resource_binding(r)?);
+        }
+        entries.push((stage_key, bindings));
+    }
+    Ok(entries)
 }
 
 pub(crate) fn encode_compiled_stage(

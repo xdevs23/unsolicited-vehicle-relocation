@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use uvr_gfx_core::{
     BUFFER_STRIDE_TABLE_BINDING, BUFFER_STRIDE_TABLE_DESCRIPTOR_SET, DescriptorBindingKind,
@@ -16,8 +17,11 @@ use crate::cache::PipelineMetadata;
 use crate::cache_types::PipelineLayoutFlags;
 use crate::compile::{CompiledStageEntry, resolve_vertex_inputs};
 
-pub(crate) type CompiledStageList =
-    Vec<(ShaderStage, uvr_gfx_core::ContentDigest, CompiledStageEntry)>;
+pub(crate) type CompiledStageList = Vec<(
+    ShaderStage,
+    uvr_gfx_core::ContentDigest,
+    Arc<CompiledStageEntry>,
+)>;
 
 pub(crate) fn layout_uses_sampler_heap(layout: &PipelineLayoutDesc) -> bool {
     layout.bindings.iter().any(|b| {

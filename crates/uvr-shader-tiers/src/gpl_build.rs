@@ -5,40 +5,22 @@ use std::time::Instant;
 
 use uvr_gfx_core::{
     CompiledShaderStage, ContentDigest, DrawVariantKey, GfxError, GraphicsDevice,
-    InlineSamplerBinding, PipelineErrorKind, PipelineHandle, PipelineLayoutDesc,
-    PipelineLayoutHandle, PipelineStateDescriptor, PipelineTier, RootArgumentLayout, ShaderStage,
-    StageBytecodeRef,
+    PipelineErrorKind, PipelineHandle, PipelineLayoutDesc, PipelineLayoutHandle,
+    PipelineStateDescriptor, PipelineTier, RootArgumentLayout, ShaderStage, StageBytecodeRef,
 };
-use uvr_shader_core::{IrModule, LoweringTarget, ShaderStageTools, VertexInputSemantic};
+use uvr_shader_core::{LoweringTarget, ShaderStageTools};
 
 use crate::cache::PipelineMetadata;
 use crate::cache_actor::{CacheStore, map_actor_ask_error};
 use crate::compile::{
-    CompiledStageEntry, LayoutHeapCaps, LiftedStageEntry, build_pipeline_layout_desc, emit_stage,
-    lift_stage, validate_graphics_stages,
+    CompiledStageEntry, LayoutHeapCaps, build_pipeline_layout_desc, validate_graphics_stages,
 };
 use crate::gpl_link::{FinishGplArgs, finish_gpl_graphics_pipeline};
-use crate::inline_samplers::assign_pipeline_inline_samplers;
-use crate::keys::{emitted_stage_cache_key, layout_cache_key, stage_cache_key};
-use crate::stage_cache::{
-    StageArtifactKey, StageRecordContext, load_stage_artifact, record_stage_artifact_if_needed,
-};
-use crate::stage_slots::{
-    CompiledStageList, apply_vertex_input_semantics, build_pipeline_metadata,
-};
+use crate::keys::layout_cache_key;
+use crate::stage_slots::{apply_vertex_input_semantics, build_pipeline_metadata};
 use crate::tier2_build::{
     Tier2BuildTemplate, build_compute_tier2_template, build_graphics_tier2_template,
 };
-
-struct EmitStageRequest<'a> {
-    stage_ref: StageBytecodeRef<'a>,
-    root_layout: Option<&'a RootArgumentLayout>,
-    inline_remap: &'a [(u32, u32)],
-    module: &'a IrModule,
-    vertex_inputs: Vec<VertexInputSemantic>,
-    dual_src_blend: bool,
-    disk_already_loaded: bool,
-}
 
 fn elapsed_nanos(started: Instant) -> u64 {
     u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX)
@@ -69,164 +51,6 @@ pub struct PipelineBuilder<'a> {
 impl PipelineBuilder<'_> {
     fn layout_heap_caps(&self) -> LayoutHeapCaps {
         LayoutHeapCaps::from_capabilities(self.device.capabilities())
-    }
-
-    fn get_or_lift_stage(
-        &self,
-        stage_ref: StageBytecodeRef<'_>,
-        root_layout: Option<&RootArgumentLayout>,
-    ) -> Result<LiftedStageEntry, GfxError> {
-        let key = stage_cache_key(stage_ref.stage, stage_ref.digest, root_layout)?;
-        if let Some(existing) = self
-            .cache
-            .get_lifted_stage(key)
-            .map_err(|err| map_actor_ask_error("cache", err))?
-        {
-            return Ok(existing);
-        }
-        let lifted = lift_stage(self.tools, stage_ref, root_layout)?;
-        self.cache
-            .insert_lifted_stage(key, lifted)
-            .map_err(|err| map_actor_ask_error("cache", err))
-    }
-
-    fn load_disk_compiled_stage(
-        &self,
-        stage_digest: ContentDigest,
-        emitted_key: ContentDigest,
-    ) -> Result<Option<CompiledStageEntry>, GfxError> {
-        let Some(cache_dir) = self.cache_dir else {
-            return Ok(None);
-        };
-        let identity = self.device.capabilities().pipeline_cache_id;
-        let key = StageArtifactKey {
-            stage_digest,
-            target_fingerprint: self.target_fingerprint,
-            compiler_fingerprint: self.compiler_fingerprint,
-        };
-        let Some(artifact) = load_stage_artifact(cache_dir, &identity, key) else {
-            return Ok(None);
-        };
-        let variants: Vec<(ContentDigest, CompiledStageEntry)> = artifact
-            .compiled_variants
-            .into_iter()
-            .map(|variant| (variant.emitted_key, variant.entry))
-            .collect();
-        self.cache
-            .insert_compiled_stages_batch(variants, Some(emitted_key))
-            .map_err(|err| map_actor_ask_error("cache", err))
-    }
-
-    fn record_stage_if_persistent(
-        &self,
-        stage_ref: StageBytecodeRef<'_>,
-        emitted_key: ContentDigest,
-        entry: &CompiledStageEntry,
-        only_if_missing_on_disk: bool,
-    ) {
-        let ctx = StageRecordContext {
-            cache: self.cache,
-            cache_dir: self.cache_dir,
-            identity: &self.device.capabilities().pipeline_cache_id,
-            target_fingerprint: self.target_fingerprint,
-            persist_stage_artifacts: self.persist_stage_artifacts,
-        };
-        record_stage_artifact_if_needed(
-            &ctx,
-            stage_ref,
-            emitted_key,
-            entry,
-            only_if_missing_on_disk,
-        );
-    }
-
-    fn try_cached_stages_without_lift(
-        &self,
-        stages: &[StageBytecodeRef<'_>],
-        root_layout: Option<&RootArgumentLayout>,
-        dual_src_blend: bool,
-        disk_loaded: &mut [bool],
-    ) -> Result<Option<CompiledStageList>, GfxError> {
-        if self.cache_dir.is_none() {
-            return Ok(None);
-        }
-        let mut out = Vec::with_capacity(stages.len());
-        for (idx, &stage_ref) in stages.iter().enumerate() {
-            let stage_dual_src = stage_ref.stage == ShaderStage::Fragment && dual_src_blend;
-            let key = emitted_stage_cache_key(
-                stage_ref.stage,
-                stage_ref.digest,
-                root_layout,
-                &[],
-                stage_dual_src,
-            )?;
-            let found = if let Some(entry) = self
-                .cache
-                .get_compiled_stage(key)
-                .map_err(|err| map_actor_ask_error("cache", err))?
-            {
-                Some(entry)
-            } else {
-                disk_loaded[idx] = true;
-                self.load_disk_compiled_stage(stage_ref.digest, key)?
-            };
-            let Some(entry) = found else {
-                return Ok(None);
-            };
-            if entry
-                .bindings
-                .iter()
-                .any(|b| b.kind.inline_sampler().is_some())
-            {
-                return Ok(None);
-            }
-            if !disk_loaded[idx] {
-                self.record_stage_if_persistent(stage_ref, key, &entry, true);
-            }
-            out.push((stage_ref.stage, key, entry));
-        }
-        Ok(Some(out))
-    }
-
-    fn get_or_emit_stage(
-        &self,
-        req: EmitStageRequest<'_>,
-    ) -> Result<(ContentDigest, CompiledStageEntry), GfxError> {
-        let stage_dual_src = req.stage_ref.stage == ShaderStage::Fragment && req.dual_src_blend;
-        let key = emitted_stage_cache_key(
-            req.stage_ref.stage,
-            req.stage_ref.digest,
-            req.root_layout,
-            req.inline_remap,
-            stage_dual_src,
-        )?;
-        if let Some(existing) = self
-            .cache
-            .get_compiled_stage(key)
-            .map_err(|err| map_actor_ask_error("cache", err))?
-        {
-            self.record_stage_if_persistent(req.stage_ref, key, &existing, true);
-            return Ok((key, existing));
-        }
-        if !req.disk_already_loaded
-            && let Some(from_disk) = self.load_disk_compiled_stage(req.stage_ref.digest, key)?
-        {
-            return Ok((key, from_disk));
-        }
-        let target = self.target.with_dual_src_blend(stage_dual_src);
-        let compiled = emit_stage(
-            self.tools,
-            &target,
-            req.stage_ref,
-            req.module,
-            req.vertex_inputs,
-        )?;
-        let stored = self
-            .cache
-            .insert_compiled_stage(key, compiled)
-            .map_err(|err| map_actor_ask_error("cache", err))?;
-        self.record_stage_if_persistent(req.stage_ref, key, &stored, false);
-        Ok((key, stored))
     }
 
     fn get_or_create_layout(
@@ -262,52 +86,6 @@ impl PipelineBuilder<'_> {
         Ok((key, handle))
     }
 
-    fn compile_pipeline_stages(
-        &self,
-        stages: &[StageBytecodeRef<'_>],
-        root_layout: Option<&RootArgumentLayout>,
-        dual_src_blend: bool,
-    ) -> Result<(CompiledStageList, Vec<InlineSamplerBinding>), GfxError> {
-        let mut disk_loaded = vec![false; stages.len()];
-        if let Some(cached) = self.try_cached_stages_without_lift(
-            stages,
-            root_layout,
-            dual_src_blend,
-            &mut disk_loaded,
-        )? {
-            return Ok((cached, Vec::new()));
-        }
-        let mut lifted_modules = Vec::with_capacity(stages.len());
-        let mut lifted_vertex_inputs = Vec::with_capacity(stages.len());
-        for &stage_ref in stages {
-            let lifted = self.get_or_lift_stage(stage_ref, root_layout)?;
-            lifted_modules.push(lifted.module);
-            lifted_vertex_inputs.push(lifted.vertex_inputs);
-        }
-        let assigned_inline = assign_pipeline_inline_samplers(&mut lifted_modules)?;
-        let mut compiled_entries = Vec::with_capacity(stages.len());
-        for ((((&stage_ref, remap), module), vertex_inputs), already_loaded) in stages
-            .iter()
-            .zip(&assigned_inline.stage_remaps)
-            .zip(&lifted_modules)
-            .zip(lifted_vertex_inputs)
-            .zip(disk_loaded)
-        {
-            let req = EmitStageRequest {
-                stage_ref,
-                root_layout,
-                inline_remap: remap,
-                module,
-                vertex_inputs,
-                dual_src_blend,
-                disk_already_loaded: already_loaded,
-            };
-            let (emitted_key, entry) = self.get_or_emit_stage(req)?;
-            compiled_entries.push((stage_ref.stage, emitted_key, entry));
-        }
-        Ok((compiled_entries, assigned_inline.bindings))
-    }
-
     pub fn warm_pipeline_stages(
         &self,
         stages: &[StageBytecodeRef<'_>],
@@ -332,8 +110,10 @@ impl PipelineBuilder<'_> {
             desc.root_argument_layout.as_ref(),
             desc.blend.uses_dual_src_blend(),
         )?;
-        let entry_refs: Vec<&CompiledStageEntry> =
-            compiled_entries.iter().map(|(_, _, e)| e).collect();
+        let entry_refs: Vec<&CompiledStageEntry> = compiled_entries
+            .iter()
+            .map(|(_, _, e)| e.as_ref())
+            .collect();
         let layout_desc = build_pipeline_layout_desc(&entry_refs, self.layout_heap_caps())?;
         let (layout_digest, layout_handle) = self.get_or_create_layout(&layout_desc)?;
         let (resolved_desc, resolved_variant) =
@@ -372,7 +152,7 @@ impl PipelineBuilder<'_> {
         }
         let compiled_stages: Vec<CompiledShaderStage> = compiled_entries
             .into_iter()
-            .map(|(_, _, entry)| entry.stage)
+            .map(|(_, _, entry)| entry.stage.clone())
             .collect();
         let created = self.device.create_monolithic_graphics_pipeline(
             effective_desc,
@@ -433,10 +213,11 @@ impl PipelineBuilder<'_> {
                         stage: ShaderStage::Compute,
                     },
                 })?;
-        let layout_desc = build_pipeline_layout_desc(&[&compiled], self.layout_heap_caps())?;
+        let layout_desc =
+            build_pipeline_layout_desc(&[compiled.as_ref()], self.layout_heap_caps())?;
         let metadata = build_pipeline_metadata(
             &layout_desc,
-            &[&compiled],
+            &[compiled.as_ref()],
             root_layout,
             inline_samplers,
             Some(compiled.workgroup_size),
@@ -445,9 +226,9 @@ impl PipelineBuilder<'_> {
         let created = self
             .device
             .create_compute_pipeline(&compiled.stage, layout_handle)?;
-        let tier2_template = self
-            .capture_tier2_template
-            .then(|| build_compute_tier2_template(layout_handle, desc, stage, compiled.stage));
+        let tier2_template = self.capture_tier2_template.then(|| {
+            build_compute_tier2_template(layout_handle, desc, stage, compiled.stage.clone())
+        });
         Ok(BuiltPipeline {
             handle: created.handle,
             tier: PipelineTier::Tier1Monolithic,

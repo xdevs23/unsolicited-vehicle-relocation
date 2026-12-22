@@ -8,6 +8,7 @@ use std::sync::Arc;
 use std::time::SystemTime;
 
 use uvr_gfx_core::{ContentDigest, GfxError, PipelineCacheIdentity, ShaderStage, StageBytecodeRef};
+use uvr_shader_core::ResourceBinding;
 
 use crate::bin_io::{BinReader, BinWriter};
 use crate::cache_actor::CacheStore;
@@ -17,14 +18,17 @@ use crate::disk_cache::{
     write_file_atomic_with_dir_sync,
 };
 use crate::observed_cache::{ObservedPipelineMap, finish_envelope};
-use crate::stage_codec::{decode_compiled_stage, encode_compiled_stage};
+use crate::stage_codec::{
+    decode_compiled_stage, decode_pre_remap_bindings, encode_compiled_stage,
+    encode_pre_remap_bindings,
+};
 
 mod compiler_fingerprint {
     include!(concat!(env!("OUT_DIR"), "/compiler_fingerprint.rs"));
 }
 
 const STAGE_ARTIFACT_MAGIC: [u8; 4] = *b"UVRS";
-const STAGE_ARTIFACT_VERSION: u32 = 3;
+const STAGE_ARTIFACT_VERSION: u32 = 4;
 
 #[must_use]
 pub const fn stage_compiler_fingerprint() -> ContentDigest {
@@ -43,7 +47,7 @@ impl StageArtifactKey {
     pub fn content_hash(&self) -> ContentDigest {
         let mut hasher = blake3::Hasher::new();
         let digest = hasher
-            .update(b"uvr-stage-artifact-v3")
+            .update(b"uvr-stage-artifact-v4")
             .update(self.stage_digest.as_bytes())
             .update(self.target_fingerprint.as_bytes())
             .update(self.compiler_fingerprint.as_bytes())
@@ -65,6 +69,7 @@ pub struct StageArtifact {
     pub target_fingerprint: ContentDigest,
     pub compiler_fingerprint: ContentDigest,
     pub raw_bytecode: Vec<u8>,
+    pub pre_remap_bindings: Vec<(ContentDigest, Vec<ResourceBinding>)>,
     pub compiled_variants: Vec<PersistedCompiledVariant>,
 }
 
@@ -101,6 +106,7 @@ pub fn encode_stage_artifact(
     w.write_digest(artifact.target_fingerprint);
     w.write_digest(artifact.compiler_fingerprint);
     w.write_bytes(&artifact.raw_bytecode)?;
+    encode_pre_remap_bindings(&mut w, &artifact.pre_remap_bindings)?;
     w.write_len(artifact.compiled_variants.len())?;
     for variant in &artifact.compiled_variants {
         w.write_digest(variant.emitted_key);
@@ -147,6 +153,7 @@ pub fn decode_stage_artifact(
         return Err(CacheDecodeFailure::PayloadMalformed);
     }
     let raw_bytecode = r.read_bytes()?;
+    let pre_remap_bindings = decode_pre_remap_bindings(&mut r)?;
     let variant_count = r.read_len()?;
     let mut compiled_variants = Vec::new();
     for _ in 0..variant_count {
@@ -163,6 +170,7 @@ pub fn decode_stage_artifact(
         target_fingerprint,
         compiler_fingerprint,
         raw_bytecode,
+        pre_remap_bindings,
         compiled_variants,
     })
 }
@@ -342,6 +350,17 @@ pub fn enforce_storage_budget(
     )
 }
 
+fn merge_pre_remap_bindings(
+    dst: &mut Vec<(ContentDigest, Vec<ResourceBinding>)>,
+    incoming: &[(ContentDigest, Vec<ResourceBinding>)],
+) {
+    for (stage_key, bindings) in incoming {
+        if !dst.iter().any(|(cur_key, _)| cur_key == stage_key) {
+            dst.push((*stage_key, bindings.clone()));
+        }
+    }
+}
+
 fn merge_variants(dst: &mut Vec<PersistedCompiledVariant>, incoming: &[PersistedCompiledVariant]) {
     for variant in incoming {
         if !dst.iter().any(|cur| cur.emitted_key == variant.emitted_key) {
@@ -359,6 +378,10 @@ pub(crate) fn insert_pending_stage_artifact(
         if existing.raw_bytecode.is_empty() && !artifact.raw_bytecode.is_empty() {
             existing.raw_bytecode.clone_from(&artifact.raw_bytecode);
         }
+        merge_pre_remap_bindings(
+            &mut existing.pre_remap_bindings,
+            &artifact.pre_remap_bindings,
+        );
         merge_variants(&mut existing.compiled_variants, &artifact.compiled_variants);
     } else {
         pending.extend([(artifact.stage_digest, artifact)]);
@@ -377,6 +400,10 @@ pub fn merge_with_existing_stage_artifact(
     if existing.raw_bytecode.is_empty() && !incoming.raw_bytecode.is_empty() {
         existing.raw_bytecode.clone_from(&incoming.raw_bytecode);
     }
+    merge_pre_remap_bindings(
+        &mut existing.pre_remap_bindings,
+        &incoming.pre_remap_bindings,
+    );
     merge_variants(&mut existing.compiled_variants, &incoming.compiled_variants);
     existing
 }
@@ -409,34 +436,42 @@ pub(crate) struct StageRecordContext<'a> {
     pub(crate) persist_stage_artifacts: bool,
 }
 
+pub(crate) struct StageArtifactRecord<'a> {
+    pub(crate) stage_ref: StageBytecodeRef<'a>,
+    pub(crate) stage_key: ContentDigest,
+    pub(crate) pre_bindings: &'a [ResourceBinding],
+    pub(crate) emitted_key: ContentDigest,
+    pub(crate) entry: &'a CompiledStageEntry,
+    pub(crate) only_if_missing_on_disk: bool,
+}
+
 pub(crate) fn record_stage_artifact_if_needed(
     ctx: &StageRecordContext<'_>,
-    stage_ref: StageBytecodeRef<'_>,
-    emitted_key: ContentDigest,
-    entry: &CompiledStageEntry,
-    only_if_missing_on_disk: bool,
+    record: &StageArtifactRecord<'_>,
 ) {
     let (true, Some(cache_dir)) = (ctx.persist_stage_artifacts, ctx.cache_dir) else {
         return;
     };
     let compiler_fingerprint = stage_compiler_fingerprint();
     let key = StageArtifactKey {
-        stage_digest: stage_ref.digest,
+        stage_digest: record.stage_ref.digest,
         target_fingerprint: ctx.target_fingerprint,
         compiler_fingerprint,
     };
-    if only_if_missing_on_disk && stage_artifact_path(cache_dir, ctx.identity, key).exists() {
+    if record.only_if_missing_on_disk && stage_artifact_path(cache_dir, ctx.identity, key).exists()
+    {
         return;
     }
     ctx.cache.record_stage_artifact(StageArtifact {
-        stage: stage_ref.stage,
-        stage_digest: stage_ref.digest,
+        stage: record.stage_ref.stage,
+        stage_digest: record.stage_ref.digest,
         target_fingerprint: ctx.target_fingerprint,
         compiler_fingerprint,
-        raw_bytecode: stage_ref.bytes.to_vec(),
+        raw_bytecode: record.stage_ref.bytes.to_vec(),
+        pre_remap_bindings: vec![(record.stage_key, record.pre_bindings.to_vec())],
         compiled_variants: vec![PersistedCompiledVariant {
-            emitted_key,
-            entry: entry.clone(),
+            emitted_key: record.emitted_key,
+            entry: record.entry.clone(),
         }],
     });
 }

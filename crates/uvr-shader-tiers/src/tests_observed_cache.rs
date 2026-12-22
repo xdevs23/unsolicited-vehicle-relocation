@@ -198,12 +198,14 @@ fn sample_stage_artifact(
         }],
         workgroup_size: [64, 1, 1],
     };
+    let pre_bindings = entry.bindings.clone();
     StageArtifact {
         stage,
         stage_digest,
         target_fingerprint,
         compiler_fingerprint,
         raw_bytecode: raw_bytecode.to_vec(),
+        pre_remap_bindings: vec![(ContentDigest::from_bytes([0xD2; 32]), pre_bindings)],
         compiled_variants: vec![PersistedCompiledVariant {
             emitted_key: ContentDigest::from_bytes([0xE1; 32]),
             entry,

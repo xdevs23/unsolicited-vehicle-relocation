@@ -287,7 +287,7 @@ pub(crate) fn finish_gpl_graphics_pipeline(
         let tier1_stages = args
             .compiled_entries
             .into_iter()
-            .map(|(_, _, e)| e.stage)
+            .map(|(_, _, e)| e.stage.clone())
             .collect();
         build_graphics_tier2_template(
             args.layout_handle,
@@ -333,7 +333,7 @@ pub(crate) fn can_fast_link_cached_gpl_in_cache(
         } else if stage == ShaderStage::Fragment {
             fs_digest = Some(key);
         }
-        entry_refs.push(entry);
+        entry_refs.push(entry.as_ref());
     }
     let Some(vs_digest) = vs_digest else {
         return Ok(false);

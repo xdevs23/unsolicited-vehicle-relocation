@@ -15,6 +15,7 @@ use crate::cost_model::{IrCharacteristics, Tier2Candidate, Tier2Key};
 use crate::disk_cache::Tier2Strategy;
 use crate::tier2_build::Tier2BuildTemplate;
 
+const NORMAL_LINUX_NICE: i32 = 0;
 const LOWEST_LINUX_NICE: i32 = 19;
 
 pub(crate) fn lower_current_thread_priority(worker_name: &str) {
@@ -22,6 +23,18 @@ pub(crate) fn lower_current_thread_priority(worker_name: &str) {
     if let Err(err) = rustix::process::setpriority_process(Some(tid), LOWEST_LINUX_NICE) {
         eprintln!("uvr-shader-tiers: failed lowering {worker_name} scheduling priority: {err}");
     }
+}
+
+pub(crate) fn set_current_thread_background_priority(
+    background: bool,
+) -> Result<(), rustix::io::Errno> {
+    let tid = rustix::thread::gettid();
+    let target_nice = if background {
+        LOWEST_LINUX_NICE
+    } else {
+        NORMAL_LINUX_NICE
+    };
+    rustix::process::setpriority_process(Some(tid), target_nice)
 }
 
 #[must_use]
@@ -65,6 +78,17 @@ impl CompilePriority {
         Self::Tier2Optimize,
         Self::SpeculativeGraphicsStageWarm,
     ];
+
+    #[must_use]
+    pub const fn is_background(self) -> bool {
+        match self {
+            Self::UrgentAsyncDraw => false,
+            Self::ObservedPrewarm
+            | Self::PsoRegistrationWarm
+            | Self::Tier2Optimize
+            | Self::SpeculativeGraphicsStageWarm => true,
+        }
+    }
 
     #[must_use]
     pub const fn dispatch_index(self) -> usize {

@@ -11,7 +11,8 @@ use crate::cost_model::Tier2Key;
 use crate::tier2_build::{Tier2BuildEnv, build_tier2_pipeline};
 use crate::worker::{CoordMessage, JobOutcome, WorkerBuildMsg};
 use crate::worker_types::{
-    CompileJob, CompileKey, CompletedTier2, Tier2Job, lower_current_thread_priority,
+    CompileJob, CompileKey, CompilePriority, CompletedTier2, Tier2Job,
+    set_current_thread_background_priority,
 };
 
 struct JobCompletionGuard {
@@ -121,12 +122,42 @@ fn run_compile_job(
 
 pub(crate) struct CompileWorkerActor {
     pub(crate) device: Arc<dyn GraphicsDevice>,
+    pub(crate) last_is_background: Option<bool>,
+    pub(crate) raise_priority_denied: bool,
+}
+
+impl CompileWorkerActor {
+    fn apply_job_priority(&mut self, priority: CompilePriority) {
+        let is_background = priority.is_background();
+        if self.last_is_background == Some(is_background) {
+            return;
+        }
+        if !is_background && self.raise_priority_denied {
+            return;
+        }
+        match set_current_thread_background_priority(is_background) {
+            Ok(()) => {
+                self.last_is_background = Some(is_background);
+            }
+            Err(err) => {
+                eprintln!(
+                    "uvr-shader-tiers: failed setting compile worker scheduling priority (background={is_background}): {err}"
+                );
+                if !is_background
+                    && matches!(err, rustix::io::Errno::ACCESS | rustix::io::Errno::PERM)
+                {
+                    self.raise_priority_denied = true;
+                }
+            }
+        }
+    }
 }
 
 impl Actor for CompileWorkerActor {
     type Message = WorkerBuildMsg;
 
     fn handle(&mut self, message: Self::Message) -> Flow {
+        self.apply_job_priority(message.job.priority);
         run_compile_job(
             &self.device,
             &message.weak_coord,
@@ -145,11 +176,10 @@ pub(crate) fn spawn_worker_actors(
     for idx in 0..count {
         let worker_device = Arc::clone(device);
         let name = format!("uvr-compile-{idx}");
-        match spawn_with_weak(&name, Intake::unbounded(), move |_| {
-            lower_current_thread_priority("compile worker");
-            CompileWorkerActor {
-                device: worker_device,
-            }
+        match spawn_with_weak(&name, Intake::unbounded(), move |_| CompileWorkerActor {
+            device: worker_device,
+            last_is_background: None,
+            raise_priority_denied: false,
         }) {
             Ok(handle) => workers.push(handle),
             Err(err) => {

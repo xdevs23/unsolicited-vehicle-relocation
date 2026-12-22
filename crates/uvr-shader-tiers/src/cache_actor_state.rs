@@ -10,6 +10,7 @@ use uvr_gfx_core::{
     ContentDigest, GfxError, GraphicsDevice, PipelineCacheStats, PipelineHandle,
     PipelineLayoutHandle, PipelineLibraryHandle, PipelineTimestampSample, SubmissionTicket,
 };
+use uvr_shader_core::ResourceBinding;
 
 use crate::cache::{
     CacheInsertOutcome, CacheLookupOutcome, FrameBoundaryOutcome, LibraryKind, PipelineCacheKind,
@@ -21,27 +22,66 @@ use crate::cost_model::Tier2Key;
 use crate::disk_cache::WinnerRecord;
 use crate::gpl_link::{GplFastLinkProbe, can_fast_link_cached_gpl_in_cache};
 use crate::observed_cache::ObservedPipelineMap;
-use crate::stage_cache::{StageArtifact, insert_pending_stage_artifact};
+use crate::stage_cache::{PersistedCompiledVariant, StageArtifact, insert_pending_stage_artifact};
 use crate::worker::WorkerDrain;
 
+pub(crate) struct SeededStageArtifact {
+    pub(crate) pre_bindings: Vec<(ContentDigest, Arc<[ResourceBinding]>)>,
+    pub(crate) compiled_variants: Vec<(ContentDigest, Arc<CompiledStageEntry>)>,
+}
+
+impl SeededStageArtifact {
+    pub(crate) fn from_parts(
+        pre_remap_bindings: Vec<(ContentDigest, Vec<ResourceBinding>)>,
+        compiled_variants: Vec<PersistedCompiledVariant>,
+    ) -> Self {
+        Self {
+            pre_bindings: pre_remap_bindings
+                .into_iter()
+                .map(|(key, bindings)| (key, Arc::from(bindings)))
+                .collect(),
+            compiled_variants: compiled_variants
+                .into_iter()
+                .map(|variant| (variant.emitted_key, Arc::new(variant.entry)))
+                .collect(),
+        }
+    }
+
+    pub(crate) const fn is_empty(&self) -> bool {
+        self.pre_bindings.is_empty() && self.compiled_variants.is_empty()
+    }
+}
+
+pub(crate) struct SeededStageArtifactReply {
+    pub(crate) pre_bindings: Option<Arc<[ResourceBinding]>>,
+    pub(crate) compiled: Option<Arc<CompiledStageEntry>>,
+}
+
 pub(crate) enum StageCacheMsg {
-    GetLiftedStage(ContentDigest, ReplySender<Option<LiftedStageEntry>>),
+    GetLiftedStage(ContentDigest, ReplySender<Option<Arc<LiftedStageEntry>>>),
     InsertLiftedStage(
         ContentDigest,
-        Box<LiftedStageEntry>,
-        ReplySender<LiftedStageEntry>,
+        Arc<LiftedStageEntry>,
+        ReplySender<Arc<LiftedStageEntry>>,
     ),
-    GetCompiledStage(ContentDigest, ReplySender<Option<CompiledStageEntry>>),
+    GetStagePreBindings(ContentDigest, ReplySender<Option<Arc<[ResourceBinding]>>>),
+    InsertStagePreBindings(
+        ContentDigest,
+        Arc<[ResourceBinding]>,
+        ReplySender<Arc<[ResourceBinding]>>,
+    ),
+    GetCompiledStage(ContentDigest, ReplySender<Option<Arc<CompiledStageEntry>>>),
     InsertCompiledStage(
         ContentDigest,
-        Box<CompiledStageEntry>,
-        ReplySender<CompiledStageEntry>,
+        Arc<CompiledStageEntry>,
+        ReplySender<Arc<CompiledStageEntry>>,
     ),
-    InsertCompiledStagesBatch(
-        Vec<(ContentDigest, CompiledStageEntry)>,
-        Option<ContentDigest>,
-        ReplySender<Option<CompiledStageEntry>>,
-    ),
+    InsertStageArtifactBatch {
+        batch: SeededStageArtifact,
+        wanted_stage_key: Option<ContentDigest>,
+        wanted_emitted_key: Option<ContentDigest>,
+        reply: ReplySender<SeededStageArtifactReply>,
+    },
     RecordPendingStage(Arc<StageArtifact>),
     TakePendingStages(ReplySender<BTreeMap<ContentDigest, Arc<StageArtifact>>>),
     RestorePendingStages(BTreeMap<ContentDigest, Arc<StageArtifact>>),
@@ -167,40 +207,86 @@ impl CacheActor {
         self.winners.modify(|_| (current, ()));
     }
 
+    fn insert_arc_entry<T: ?Sized>(
+        map: &mut BTreeMap<ContentDigest, Arc<T>>,
+        key: ContentDigest,
+        value: Arc<T>,
+    ) -> Arc<T> {
+        if let Some(existing) = map.get(&key) {
+            Arc::clone(existing)
+        } else {
+            map.extend([(key, Arc::clone(&value))]);
+            value
+        }
+    }
+
+    fn seed_stage_artifact_batch(
+        &mut self,
+        batch: SeededStageArtifact,
+        wanted_stage_key: Option<ContentDigest>,
+        wanted_emitted_key: Option<ContentDigest>,
+    ) -> SeededStageArtifactReply {
+        for (key, bindings) in batch.pre_bindings {
+            if !self.cache.stage_pre_bindings.contains_key(&key) {
+                self.cache.stage_pre_bindings.extend([(key, bindings)]);
+            }
+        }
+        for (key, entry) in batch.compiled_variants {
+            if !self.cache.compiled_stages.contains_key(&key) {
+                self.cache.compiled_stages.extend([(key, entry)]);
+            }
+        }
+        SeededStageArtifactReply {
+            pre_bindings: wanted_stage_key
+                .and_then(|key| self.cache.stage_pre_bindings.get(&key).map(Arc::clone)),
+            compiled: wanted_emitted_key
+                .and_then(|key| self.cache.compiled_stages.get(&key).map(Arc::clone)),
+        }
+    }
+
     fn handle_stage(&mut self, message: StageCacheMsg) {
         match message {
             StageCacheMsg::GetLiftedStage(key, reply) => {
-                reply.send(self.cache.lifted_stages.get(&key).cloned());
+                reply.send(self.cache.lifted_stages.get(&key).map(Arc::clone));
             }
             StageCacheMsg::InsertLiftedStage(key, entry, reply) => {
-                if let Some(existing) = self.cache.lifted_stages.get(&key) {
-                    reply.send(existing.clone());
-                } else {
-                    let inserted = *entry;
-                    self.cache.lifted_stages.extend([(key, inserted.clone())]);
-                    reply.send(inserted);
-                }
+                reply.send(Self::insert_arc_entry(
+                    &mut self.cache.lifted_stages,
+                    key,
+                    entry,
+                ));
+            }
+            StageCacheMsg::GetStagePreBindings(key, reply) => {
+                reply.send(self.cache.stage_pre_bindings.get(&key).map(Arc::clone));
+            }
+            StageCacheMsg::InsertStagePreBindings(key, bindings, reply) => {
+                reply.send(Self::insert_arc_entry(
+                    &mut self.cache.stage_pre_bindings,
+                    key,
+                    bindings,
+                ));
             }
             StageCacheMsg::GetCompiledStage(key, reply) => {
-                reply.send(self.cache.compiled_stages.get(&key).cloned());
+                reply.send(self.cache.compiled_stages.get(&key).map(Arc::clone));
             }
             StageCacheMsg::InsertCompiledStage(key, entry, reply) => {
-                if let Some(existing) = self.cache.compiled_stages.get(&key) {
-                    reply.send(existing.clone());
-                } else {
-                    let inserted = *entry;
-                    self.cache.compiled_stages.extend([(key, inserted.clone())]);
-                    reply.send(inserted);
-                }
+                reply.send(Self::insert_arc_entry(
+                    &mut self.cache.compiled_stages,
+                    key,
+                    entry,
+                ));
             }
-            StageCacheMsg::InsertCompiledStagesBatch(entries, wanted, reply) => {
-                for (key, entry) in entries {
-                    if !self.cache.compiled_stages.contains_key(&key) {
-                        self.cache.compiled_stages.extend([(key, entry)]);
-                    }
-                }
-                let matched = wanted.and_then(|key| self.cache.compiled_stages.get(&key).cloned());
-                reply.send(matched);
+            StageCacheMsg::InsertStageArtifactBatch {
+                batch,
+                wanted_stage_key,
+                wanted_emitted_key,
+                reply,
+            } => {
+                reply.send(self.seed_stage_artifact_batch(
+                    batch,
+                    wanted_stage_key,
+                    wanted_emitted_key,
+                ));
             }
             StageCacheMsg::RecordPendingStage(artifact) => {
                 insert_pending_stage_artifact(&mut self.pending_stages, artifact);

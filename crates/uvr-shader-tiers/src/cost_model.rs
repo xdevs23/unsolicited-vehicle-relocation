@@ -50,7 +50,7 @@ const fn type_uses_16bit(ty: IrType) -> bool {
 }
 
 #[must_use]
-pub fn scan_ir_characteristics(modules: &[IrModule]) -> IrCharacteristics {
+pub fn scan_ir_characteristics(modules: &[&IrModule]) -> IrCharacteristics {
     let mut chars = IrCharacteristics::default();
     for module in modules {
         for block in &module.blocks {

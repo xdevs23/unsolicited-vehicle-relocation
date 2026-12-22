@@ -356,13 +356,13 @@ fn gpl_probe_error_falls_back_to_async_and_caches_failure_without_looping() {
     assert!(
         resolver
             .cache
-            .insert_compiled_stage(vs_key, vs_entry)
+            .insert_compiled_stage(vs_key, Arc::new(vs_entry))
             .is_ok()
     );
     assert!(
         resolver
             .cache
-            .insert_compiled_stage(fs_key, fs_entry)
+            .insert_compiled_stage(fs_key, Arc::new(fs_entry))
             .is_ok()
     );
 
