@@ -101,7 +101,17 @@ pub(crate) fn emit_cfg_terminator(
 ) -> Result<(), ShaderError> {
     let active_lh = ctx.active_loop_header.take();
     let loop_split_done = active_lh.is_some_and(|lh| lh.split_done);
-    let synth_cont = active_lh.and_then(|lh| lh.synthetic_continue);
+    let synth_cont = match active_lh.and_then(|lh| lh.synthetic_continue) {
+        Some(cont) => Some(cont),
+        None if !loop_split_done
+            && cfg_block
+                .loop_header
+                .is_some_and(|lh| lh.continue_block == cfg_block.id) =>
+        {
+            Some(ctx.ssa.alloc_block(Vec::new(), false)?)
+        }
+        None => None,
+    };
     let redirect = |target: BlockId| {
         if target == cfg_block.id {
             synth_cont.unwrap_or(target)
@@ -168,7 +178,7 @@ pub(crate) fn emit_cfg_terminator(
             cur_block,
             IrOp::LoopMerge {
                 merge_block: loop_info.merge_block,
-                continue_block: loop_info.continue_block,
+                continue_block: synth_cont.unwrap_or(loop_info.continue_block),
             },
         );
     }

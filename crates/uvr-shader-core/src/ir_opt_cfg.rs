@@ -193,8 +193,7 @@ pub(crate) fn simplify_trivial_phis(module: &mut IrModule) -> bool {
     changed
 }
 
-fn thread_empty_jumps(module: &mut IrModule) -> bool {
-    let cfg = CfgAnalysis::analyze(module);
+fn collect_empty_jump_targets(module: &IrModule, cfg: &CfgAnalysis) -> BTreeMap<BlockId, BlockId> {
     let protected = collect_all_protected_merge_targets(module);
     let loop_preheaders: BTreeSet<BlockId> = cfg
         .natural_loops(module)
@@ -218,6 +217,12 @@ fn thread_empty_jumps(module: &mut IrModule) -> bool {
             empty_targets.extend([(block.id, target)]);
         }
     }
+    empty_targets
+}
+
+fn thread_empty_jumps(module: &mut IrModule) -> bool {
+    let cfg = CfgAnalysis::analyze(module);
+    let empty_targets = collect_empty_jump_targets(module, &cfg);
     if empty_targets.is_empty() {
         return false;
     }
@@ -233,10 +238,22 @@ fn thread_empty_jumps(module: &mut IrModule) -> bool {
         .map(|b| b.id)
         .collect();
 
-    let mut changed = false;
+    let by_id: BTreeMap<BlockId, usize> = module
+        .blocks
+        .iter()
+        .enumerate()
+        .map(|(i, b)| (b.id, i))
+        .collect();
+    let mut touched = BTreeSet::new();
+    let mut any_changed = false;
     for (empty_blk, target) in empty_targets {
-        let preds = cfg.preds.get(&empty_blk).cloned().unwrap_or_default();
-        if preds.is_empty() {
+        if touched.contains(&empty_blk) || touched.contains(&target) {
+            continue;
+        }
+        let Some(preds) = cfg.preds.get(&empty_blk).filter(|ps| !ps.is_empty()) else {
+            continue;
+        };
+        if preds.iter().any(|p| touched.contains(p)) {
             continue;
         }
         let target_has_phis = blocks_with_phis.contains(&target);
@@ -247,49 +264,62 @@ fn thread_empty_jumps(module: &mut IrModule) -> bool {
         if conflict {
             continue;
         }
-        for block in &mut module.blocks {
-            if preds.contains(&block.id)
-                && let Some(last) = block.instructions.last_mut()
+        let mut rewrote_any = false;
+        for &p in preds {
+            if let Some(&p_idx) = by_id.get(&p)
+                && let Some(last) = module.blocks[p_idx].instructions.last_mut()
             {
-                let mut rewrote = false;
                 remap_op_blocks(&mut last.op, &mut |b| {
                     if b == empty_blk {
-                        rewrote = true;
+                        rewrote_any = true;
                         target
                     } else {
                         b
                     }
                 });
-                if rewrote {
-                    changed = true;
-                }
             }
         }
-        if target_has_phis
-            && let Some(target_blk) = module.blocks.iter_mut().find(|b| b.id == target)
-        {
-            for inst in &mut target_blk.instructions {
+        if !rewrote_any {
+            continue;
+        }
+        if target_has_phis && let Some(&t_idx) = by_id.get(&target) {
+            for inst in &mut module.blocks[t_idx].instructions {
                 if let IrOp::Phi { incoming } = &mut inst.op
                     && let Some(pos) = incoming.iter().position(|&(p, _)| p == empty_blk)
                 {
                     let (_, val) = incoming.remove(pos);
-                    for &p in &preds {
+                    for &p in preds {
                         incoming.push((p, val));
                     }
                 }
             }
         }
-        if changed {
-            return true;
+        if let Some(&e_idx) = by_id.get(&empty_blk) {
+            module.blocks[e_idx].instructions = vec![IrInst {
+                result: None,
+                result_type: IrType::Void,
+                op: IrOp::Unreachable,
+            }];
         }
+        touched.extend([empty_blk, target]);
+        touched.extend(preds.iter().copied());
+        any_changed = true;
     }
-    false
+    any_changed
 }
 
 fn merge_straight_line_blocks(module: &mut IrModule) -> bool {
     let cfg = CfgAnalysis::analyze(module);
     let protected = collect_all_protected_merge_targets(module);
-    let mut candidate: Option<(BlockId, BlockId)> = None;
+    let by_id: BTreeMap<BlockId, usize> = module
+        .blocks
+        .iter()
+        .enumerate()
+        .map(|(i, b)| (b.id, i))
+        .collect();
+    let mut merge_next: BTreeMap<BlockId, BlockId> = BTreeMap::new();
+    let mut is_succ: BTreeSet<BlockId> = BTreeSet::new();
+
     for block in &module.blocks {
         if !cfg.is_reachable(block.id) || block_loop_merge(block).is_some() {
             continue;
@@ -312,40 +342,59 @@ fn merge_straight_line_blocks(module: &mut IrModule) -> bool {
         if !single_pred {
             continue;
         }
-        let target_blocked = module
-            .blocks
-            .iter()
-            .find(|b| b.id == target)
-            .is_some_and(|b| {
-                block_loop_merge(b).is_some()
-                    || b.instructions
-                        .iter()
-                        .any(|i| matches!(i.op, IrOp::Phi { .. }))
-            });
+        let Some(&target_idx) = by_id.get(&target) else {
+            continue;
+        };
+        let target_blk = &module.blocks[target_idx];
+        let target_blocked = block_loop_merge(target_blk).is_some()
+            || target_blk
+                .instructions
+                .iter()
+                .any(|i| matches!(i.op, IrOp::Phi { .. }));
         if target_blocked {
             continue;
         }
-        candidate = Some((block.id, target));
-        break;
+        merge_next.extend([(block.id, target)]);
+        is_succ.extend([target]);
     }
 
-    let Some((pred_id, succ_id)) = candidate else {
+    if merge_next.is_empty() {
         return false;
-    };
-    let Some(succ_pos) = module.blocks.iter().position(|b| b.id == succ_id) else {
-        return false;
-    };
-    let succ_block = module.blocks.remove(succ_pos);
-    if let Some(pred_block) = module.blocks.iter_mut().find(|b| b.id == pred_id) {
-        let new_len = pred_block.instructions.len().saturating_sub(1);
-        pred_block.instructions.truncate(new_len);
-        pred_block.instructions.extend(succ_block.instructions);
     }
+
+    let mut remap: BTreeMap<BlockId, BlockId> = BTreeMap::new();
+    for &head_id in merge_next.keys() {
+        if is_succ.contains(&head_id) {
+            continue;
+        }
+        let Some(&head_idx) = by_id.get(&head_id) else {
+            continue;
+        };
+        let mut cur = head_id;
+        while let Some(&next_id) = merge_next.get(&cur) {
+            if next_id == head_id || remap.contains_key(&next_id) {
+                break;
+            }
+            let Some(&next_idx) = by_id.get(&next_id) else {
+                break;
+            };
+            let next_insts = std::mem::take(&mut module.blocks[next_idx].instructions);
+            let new_len = module.blocks[head_idx].instructions.len().saturating_sub(1);
+            module.blocks[head_idx].instructions.truncate(new_len);
+            module.blocks[head_idx].instructions.extend(next_insts);
+            remap.extend([(next_id, head_id)]);
+            cur = next_id;
+        }
+    }
+
+    if remap.is_empty() {
+        return false;
+    }
+
+    module.blocks.retain(|b| !remap.contains_key(&b.id));
     for block in &mut module.blocks {
         for inst in &mut block.instructions {
-            remap_op_blocks(&mut inst.op, &mut |b| {
-                if b == succ_id { pred_id } else { b }
-            });
+            remap_op_blocks(&mut inst.op, &mut |b| remap.get(&b).copied().unwrap_or(b));
         }
     }
     true

@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT
 
 use uvr_shader_core::{
-    DecodedContainer, IsaLifterSlot, RegisterContract, ShaderStage, SpirvEmitterSlot,
-    UserSgprLayout, WaveSize,
+    DecodedContainer, IsaLifterSlot, OptimizationProfile, RegisterContract, ShaderStage,
+    SpirvEmitterSlot, UserSgprLayout, WaveSize, optimize_module, verify_module,
 };
 
 use crate::tests_spirv_support::{
@@ -415,4 +415,47 @@ fn validates_spirv_for_elided_loop_break_and_continue_exits() {
         sopp(SOPP_OP_BRANCH, -5),
     ]);
     assert_eq!(count_selection_merges(&spv), 0);
+}
+
+fn sop2_add_u32(sdst: u8, ssrc0: u8, ssrc1: u8) -> u32 {
+    (2u32 << 30) | (u32::from(sdst) << 16) | (u32::from(ssrc1) << 8) | u32::from(ssrc0)
+}
+
+#[test]
+fn verifies_optimizes_tier2_and_validates_spirv_for_single_block_self_loop() {
+    let mut words = vec![
+        sopp(SOPP_OP_NOP, 0),
+        vop2_add_nc_u32(0, 0, u16::from(SRC_INLINE_1)),
+        sop2_add_u32(0, 0, SRC_INLINE_1),
+        sopp(SOPP_OP_CBRANCH_SCC1, -3),
+    ];
+    words.extend_from_slice(&mubuf_store_dword(0, 0));
+    words.push(sopp(SOPP_OP_ENDPGM, 0));
+
+    let store = uvr_shader_registry::build_store();
+    let Ok(lifter) = store.one::<IsaLifterSlot>() else {
+        panic!("ISA lifter must be registered in shader registry");
+    };
+    let Ok(emitter) = store.one::<SpirvEmitterSlot>() else {
+        panic!("SPIR-V emitter must be registered in shader registry");
+    };
+    let ir_module = match lifter.lift(&compute_container(&words), None) {
+        Ok(module) => module,
+        Err(err) => panic!("single-block self-loop must lift: {err}"),
+    };
+    if let Err(err) = verify_module(&ir_module) {
+        panic!("lifted single-block self-loop must pass verify_module: {err}");
+    }
+    let optimized = match optimize_module(&ir_module, OptimizationProfile::Tier2HotThroughput) {
+        Ok(module) => module,
+        Err(err) => panic!("Tier2HotThroughput optimization must succeed: {err}"),
+    };
+    if let Err(err) = verify_module(&optimized) {
+        panic!("optimized single-block self-loop must pass verify_module: {err}");
+    }
+    let spv = match emitter.emit(&optimized, &default_target()) {
+        Ok(spv) => spv,
+        Err(err) => panic!("optimized single-block self-loop must emit SPIR-V: {err}"),
+    };
+    validate_spirv(&spv.words);
 }
