@@ -35,9 +35,9 @@ pub use io_stream::{
     BcPackFormat, DecompressionCodec, IoStreamer, StreamCompletion, StreamRequest,
 };
 pub use memory::{
-    AddressSpace, AddressSpaceSlot, MemoryProtect, MemoryRegionInfo, PageMappingBatch,
-    PageMappingRange, PhysicalPageStore, PhysicalPageStoreConsumer, PhysicalPageStoreConsumerSlot,
-    PhysicalPageStoreSlot, WrittenVirtualRanges,
+    AddressSpace, AddressSpaceSlot, AliasedVirtualRangesVersioned, MemoryProtect, MemoryRegionInfo,
+    PageMappingBatch, PageMappingRange, PhysicalPageStore, PhysicalPageStoreConsumer,
+    PhysicalPageStoreConsumerSlot, PhysicalPageStoreSlot, WrittenVirtualRanges,
 };
 pub use surface::{
     LinearSubresourcePitch, SurfaceDesc, SurfaceLayout, SurfaceLayoutCalculator,

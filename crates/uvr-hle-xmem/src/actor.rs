@@ -215,6 +215,15 @@ impl XMemArenaActor {
             XMemQueryCommand::AliasedVirtualRanges { reply } => {
                 reply.send(Ok(self.arena.aliased_virtual_ranges()));
             }
+            XMemQueryCommand::AliasedVirtualRangesVersioned { since_gen, reply } => {
+                reply.send(Ok(self.arena.aliased_virtual_ranges_versioned(since_gen)));
+            }
+            XMemQueryCommand::ExpandAliasedDirtyRanges {
+                dirty_va_ranges,
+                reply,
+            } => {
+                reply.send(Ok(self.arena.expand_aliased_dirty_ranges(&dirty_va_ranges)));
+            }
         }
     }
 }

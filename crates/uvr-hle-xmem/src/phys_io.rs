@@ -4,7 +4,10 @@ use std::io;
 use std::os::fd::{AsFd, BorrowedFd};
 
 use rustix::io::{Errno, pread, pwrite};
-use uvr_runtime_core::{PageMappingBatch, PhysicalPageStore, RuntimeError, WrittenVirtualRanges};
+use uvr_runtime_core::{
+    AliasedVirtualRangesVersioned, PageMappingBatch, PhysicalPageStore, RuntimeError,
+    WrittenVirtualRanges,
+};
 
 use crate::XMemAddressSpace;
 use crate::actor::{OwnedPageMappingBatch, XMemCommand, XMemPhysicalCommand, XMemQueryCommand};
@@ -329,6 +332,31 @@ impl PhysicalPageStore for XMemAddressSpace {
         self.ask_arena(|reply| XMemCommand::Query(XMemQueryCommand::AliasedVirtualRanges { reply }))
             .map(Some)
             .map_err(XmemError::into_runtime_error)
+    }
+
+    fn aliased_virtual_ranges_versioned(
+        &self,
+        since_gen: u64,
+    ) -> Result<Option<AliasedVirtualRangesVersioned>, RuntimeError> {
+        self.ask_arena(|reply| {
+            XMemCommand::Query(XMemQueryCommand::AliasedVirtualRangesVersioned { since_gen, reply })
+        })
+        .map(Some)
+        .map_err(XmemError::into_runtime_error)
+    }
+
+    fn expand_aliased_dirty_ranges(
+        &self,
+        dirty_va_ranges: &[(u64, u64)],
+    ) -> Result<Option<Vec<(u64, u64)>>, RuntimeError> {
+        self.ask_arena(|reply| {
+            XMemCommand::Query(XMemQueryCommand::ExpandAliasedDirtyRanges {
+                dirty_va_ranges: dirty_va_ranges.to_vec(),
+                reply,
+            })
+        })
+        .map(Some)
+        .map_err(XmemError::into_runtime_error)
     }
 
     fn copy_page_mappings(

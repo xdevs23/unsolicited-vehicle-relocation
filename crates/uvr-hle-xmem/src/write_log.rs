@@ -88,6 +88,8 @@ impl ExternalWriteLog {
 pub(crate) struct MappedPfnIndex {
     pfn_to_vas: BTreeMap<u64, Vec<(u64, u64)>>,
     aliased_pfns: BTreeSet<u64>,
+    aliased_gen: u64,
+    cached_aliased_ranges: Option<Vec<(u64, u64)>>,
 }
 
 impl MappedPfnIndex {
@@ -96,51 +98,87 @@ impl MappedPfnIndex {
         Self {
             pfn_to_vas: BTreeMap::new(),
             aliased_pfns: BTreeSet::new(),
+            aliased_gen: 1,
+            cached_aliased_ranges: None,
         }
+    }
+
+    fn bump_aliased_gen(&mut self) {
+        self.aliased_gen = self.aliased_gen.wrapping_add(1).max(1);
+        self.cached_aliased_ranges = None;
+    }
+
+    #[must_use]
+    pub(crate) fn has_aliases(&self) -> bool {
+        !self.aliased_pfns.is_empty()
     }
 
     pub(crate) fn add(&mut self, pfn: u64, page_va: u64, step: u64) -> Option<Vec<(u64, u64)>> {
-        let list = self.pfn_to_vas.entry(pfn).or_default();
-        if let Some(existing) = list.iter_mut().find(|(va, _)| *va == page_va) {
-            existing.1 = step;
-            return None;
+        let mut step_changed_on_aliased = false;
+        let mut aliased_ranges = None;
+        {
+            let list = self.pfn_to_vas.entry(pfn).or_default();
+            if let Some(existing) = list.iter_mut().find(|(va, _)| *va == page_va) {
+                if existing.1 != step {
+                    existing.1 = step;
+                    step_changed_on_aliased = list.len() > 1;
+                }
+            } else {
+                let prev_len = list.len();
+                list.push((page_va, step));
+                if prev_len == 1 {
+                    let inserted = self.aliased_pfns.insert(pfn);
+                    debug_assert!(inserted);
+                }
+                if prev_len >= 1 {
+                    let ranges = list
+                        .iter()
+                        .filter_map(|&(va, s)| va.checked_add(s).map(|end| (va, end)))
+                        .collect();
+                    aliased_ranges = Some(ranges);
+                }
+            }
         }
-        let prev_len = list.len();
-        list.push((page_va, step));
-        if prev_len == 1 {
-            let inserted = self.aliased_pfns.insert(pfn);
-            debug_assert!(inserted);
-            let ranges = list
-                .iter()
-                .filter_map(|&(va, s)| va.checked_add(s).map(|end| (va, end)))
-                .collect();
-            return Some(ranges);
+        if step_changed_on_aliased || aliased_ranges.is_some() {
+            self.bump_aliased_gen();
         }
-        None
+        aliased_ranges
     }
 
     pub(crate) fn remove(&mut self, pfn: u64, page_va: u64) -> Option<Vec<(u64, u64)>> {
-        let list = self.pfn_to_vas.get_mut(&pfn)?;
-        let was_aliased = list.len() > 1;
-        list.retain(|&(va, _)| va != page_va);
-        let remaining_if_was_aliased = if was_aliased {
-            let ranges = list
-                .iter()
-                .filter_map(|&(va, s)| va.checked_add(s).map(|end| (va, end)))
-                .collect();
-            Some(ranges)
-        } else {
-            None
+        let mut removed_from_aliased = false;
+        let remaining_if_was_aliased = {
+            let list = self.pfn_to_vas.get_mut(&pfn)?;
+            let was_aliased = list.len() > 1;
+            let prev_len = list.len();
+            list.retain(|&(va, _)| va != page_va);
+            if list.len() == prev_len {
+                return None;
+            }
+            let remaining = if was_aliased {
+                removed_from_aliased = true;
+                let ranges = list
+                    .iter()
+                    .filter_map(|&(va, s)| va.checked_add(s).map(|end| (va, end)))
+                    .collect();
+                Some(ranges)
+            } else {
+                None
+            };
+            let now_aliased = list.len() > 1;
+            let is_empty = list.is_empty();
+            if !now_aliased && was_aliased {
+                let removed_alias = self.aliased_pfns.remove(&pfn);
+                debug_assert!(removed_alias);
+            }
+            if is_empty {
+                let removed = self.pfn_to_vas.remove(&pfn);
+                debug_assert!(removed.is_some());
+            }
+            remaining
         };
-        let now_aliased = list.len() > 1;
-        let is_empty = list.is_empty();
-        if !now_aliased && was_aliased {
-            let removed_alias = self.aliased_pfns.remove(&pfn);
-            debug_assert!(removed_alias);
-        }
-        if is_empty {
-            let removed = self.pfn_to_vas.remove(&pfn);
-            debug_assert!(removed.is_some());
+        if removed_from_aliased {
+            self.bump_aliased_gen();
         }
         remaining_if_was_aliased
     }
@@ -148,6 +186,7 @@ impl MappedPfnIndex {
     pub(crate) fn clear(&mut self) {
         self.pfn_to_vas.clear();
         self.aliased_pfns.clear();
+        self.bump_aliased_gen();
     }
 
     #[must_use]
@@ -155,8 +194,7 @@ impl MappedPfnIndex {
         self.pfn_to_vas.get(&pfn).map_or(&[], Vec::as_slice)
     }
 
-    #[must_use]
-    pub(crate) fn aliased_virtual_ranges(&self) -> Vec<(u64, u64)> {
+    fn compute_aliased_virtual_ranges(&self) -> Vec<(u64, u64)> {
         if self.aliased_pfns.is_empty() {
             return Vec::new();
         }
@@ -172,6 +210,32 @@ impl MappedPfnIndex {
         }
         coalesce_va_ranges(&mut ranges);
         ranges
+    }
+
+    #[must_use]
+    pub(crate) fn aliased_virtual_ranges(&self) -> Vec<(u64, u64)> {
+        if let Some(cached) = &self.cached_aliased_ranges {
+            return cached.clone();
+        }
+        self.compute_aliased_virtual_ranges()
+    }
+
+    #[must_use]
+    pub(crate) fn aliased_virtual_ranges_versioned(
+        &mut self,
+        since_gen: u64,
+    ) -> (u64, Option<Vec<(u64, u64)>>) {
+        if since_gen == self.aliased_gen && since_gen != 0 {
+            return (self.aliased_gen, None);
+        }
+        let ranges = if let Some(cached) = &self.cached_aliased_ranges {
+            cached.clone()
+        } else {
+            let computed = self.compute_aliased_virtual_ranges();
+            self.cached_aliased_ranges = Some(computed.clone());
+            computed
+        };
+        (self.aliased_gen, Some(ranges))
     }
 }
 
@@ -261,5 +325,66 @@ impl XMemArena {
     #[must_use]
     pub(crate) fn aliased_virtual_ranges(&self) -> Vec<(u64, u64)> {
         self.mapped_pfn_index.aliased_virtual_ranges()
+    }
+
+    #[must_use]
+    pub(crate) fn aliased_virtual_ranges_versioned(
+        &mut self,
+        since_gen: u64,
+    ) -> (u64, Option<Vec<(u64, u64)>>) {
+        self.mapped_pfn_index
+            .aliased_virtual_ranges_versioned(since_gen)
+    }
+
+    #[must_use]
+    pub(crate) fn expand_aliased_dirty_ranges(
+        &self,
+        dirty_va_ranges: &[(u64, u64)],
+    ) -> Vec<(u64, u64)> {
+        if !self.mapped_pfn_index.has_aliases() || dirty_va_ranges.is_empty() {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        for &(start, end) in dirty_va_ranges {
+            if end <= start {
+                continue;
+            }
+            let scan_from = self
+                .regions
+                .range(..=start)
+                .next_back()
+                .and_then(|(&base, region)| (region.end() > start).then_some(base))
+                .unwrap_or(start);
+            for (_, region) in self.regions.range(scan_from..end) {
+                let base = region.base();
+                let reg_end = region.end();
+                let ov_start = start.max(base);
+                let ov_end = end.min(reg_end);
+                if ov_end <= ov_start || region.step_bytes == 0 {
+                    continue;
+                }
+                let step = region.step_bytes;
+                let Ok(first_idx) = usize::try_from((ov_start - base) / step) else {
+                    continue;
+                };
+                let end_idx = usize::try_from((ov_end - base).div_ceil(step))
+                    .unwrap_or(region.pages.len())
+                    .min(region.pages.len());
+                for page in &region.pages[first_idx.min(end_idx)..end_idx] {
+                    if let PageState::MappedPhysical { pfn, .. } = *page {
+                        let vas = self.mapped_pfn_index.vas_for(pfn);
+                        if vas.len() > 1 {
+                            for &(va, va_step) in vas {
+                                if let Some(va_end) = va.checked_add(va_step) {
+                                    out.push((va, va_end));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        coalesce_va_ranges(&mut out);
+        out
     }
 }

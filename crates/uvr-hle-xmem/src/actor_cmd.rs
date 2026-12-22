@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: MIT
 
 use uvr_actor::ReplySender;
-use uvr_runtime_core::{MemoryProtect, MemoryRegionInfo, PageMappingRange, WrittenVirtualRanges};
+use uvr_runtime_core::{
+    AliasedVirtualRangesVersioned, MemoryProtect, MemoryRegionInfo, PageMappingRange,
+    WrittenVirtualRanges,
+};
 
 use crate::abi::{MemoryBasicInformation, PageGranule, WorkingSetStatistics};
 use crate::arena::{PageState, VirtualAllocParams};
@@ -170,6 +173,14 @@ pub(crate) enum XMemQueryCommand {
         reply: ReplySender<Result<WrittenVirtualRanges, XmemError>>,
     },
     AliasedVirtualRanges {
+        reply: ReplySender<Result<Vec<(u64, u64)>, XmemError>>,
+    },
+    AliasedVirtualRangesVersioned {
+        since_gen: u64,
+        reply: ReplySender<Result<AliasedVirtualRangesVersioned, XmemError>>,
+    },
+    ExpandAliasedDirtyRanges {
+        dirty_va_ranges: Vec<(u64, u64)>,
         reply: ReplySender<Result<Vec<(u64, u64)>, XmemError>>,
     },
 }

@@ -81,6 +81,7 @@ pub struct PageMappingBatch<'a> {
 }
 
 pub type WrittenVirtualRanges = (u64, Option<Vec<(u64, u64)>>);
+pub type AliasedVirtualRangesVersioned = (u64, Option<Vec<(u64, u64)>>);
 
 pub trait PhysicalPageStore: Send + Sync {
     fn write_pages(
@@ -111,6 +112,20 @@ pub trait PhysicalPageStore: Send + Sync {
     }
 
     fn aliased_virtual_ranges(&self) -> Result<Option<Vec<(u64, u64)>>, RuntimeError> {
+        Ok(None)
+    }
+
+    fn aliased_virtual_ranges_versioned(
+        &self,
+        _since_gen: u64,
+    ) -> Result<Option<AliasedVirtualRangesVersioned>, RuntimeError> {
+        Ok(None)
+    }
+
+    fn expand_aliased_dirty_ranges(
+        &self,
+        _dirty_va_ranges: &[(u64, u64)],
+    ) -> Result<Option<Vec<(u64, u64)>>, RuntimeError> {
         Ok(None)
     }
 

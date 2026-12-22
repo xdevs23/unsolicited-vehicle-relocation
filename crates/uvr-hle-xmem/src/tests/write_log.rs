@@ -241,3 +241,205 @@ fn partial_pwrite_failure_still_counts_attempted_chunk_for_write_log() {
     };
     assert_eq!(recorded, vec![(va0, va1 + 2048)]);
 }
+
+fn query_aliased_versioned(
+    space: &XMemAddressSpace,
+    since_gen: u64,
+) -> (u64, Option<Vec<(u64, u64)>>) {
+    match space.aliased_virtual_ranges_versioned(since_gen) {
+        Ok(Some(res)) => res,
+        other => panic!(
+            "expected Ok(Some(..)) from aliased_virtual_ranges_versioned({since_gen}), got {other:?}"
+        ),
+    }
+}
+
+fn query_expand_aliased(space: &XMemAddressSpace, dirty: &[(u64, u64)]) -> Vec<(u64, u64)> {
+    match space.expand_aliased_dirty_ranges(dirty) {
+        Ok(Some(res)) => res,
+        other => panic!("expected Ok(Some(..)) from expand_aliased_dirty_ranges, got {other:?}"),
+    }
+}
+
+#[test]
+fn aliased_virtual_ranges_versioned_tracks_unchanged_and_multi_alias_mutations() {
+    let space = XMemAddressSpace::new();
+    let module = XMemModule::new(space.clone());
+    let pfns = allocate_64k_pfns(&module, 2);
+    let va_a = reserve_physical_va(&module, 2);
+    let va_b = reserve_physical_va(&module, 1);
+    let va_c = reserve_physical_va(&module, 1);
+
+    let (gen0, initial) = query_aliased_versioned(&space, 0);
+    assert!(gen0 >= 1);
+    assert_eq!(initial, Some(Vec::new()));
+    assert_eq!(query_aliased_versioned(&space, gen0), (gen0, None));
+
+    assert_eq!(
+        module
+            .invoke(
+                &sym("XMemMapPhysicalPages"),
+                &[va_a, 2, ptr_u64(pfns.as_ptr())]
+            )
+            .status,
+        ApiStatus::Ok
+    );
+    assert_eq!(query_aliased_versioned(&space, gen0), (gen0, None));
+
+    assert_eq!(
+        module
+            .invoke(
+                &sym("XMemMapPhysicalPages"),
+                &[va_b, 1, ptr_u64(pfns.as_ptr())]
+            )
+            .status,
+        ApiStatus::Ok
+    );
+    let (gen1, Some(mut ranges1)) = query_aliased_versioned(&space, gen0) else {
+        panic!("expected updated alias ranges after adding 2nd alias");
+    };
+    assert_ne!(gen1, gen0);
+    let mut expected2 = vec![(va_a, va_a + PAGE_64K_U64), (va_b, va_b + PAGE_64K_U64)];
+    expected2.sort_unstable();
+    ranges1.sort_unstable();
+    assert_eq!(ranges1, expected2);
+    assert_eq!(query_aliased_versioned(&space, gen1), (gen1, None));
+
+    assert_eq!(
+        module
+            .invoke(
+                &sym("XMemMapPhysicalPages"),
+                &[va_c, 1, ptr_u64(pfns.as_ptr())]
+            )
+            .status,
+        ApiStatus::Ok
+    );
+    let (gen2, Some(ranges2)) = query_aliased_versioned(&space, gen1) else {
+        panic!("expected updated alias ranges after adding 3rd alias");
+    };
+    assert_ne!(gen2, gen1);
+    let mut expected3 = vec![
+        (va_a, va_a + PAGE_64K_U64),
+        (va_b, va_b + PAGE_64K_U64),
+        (va_c, va_c + PAGE_64K_U64),
+    ];
+    expected3.sort_unstable();
+    assert_eq!(ranges2, expected3);
+    assert_eq!(query_aliased_versioned(&space, gen2), (gen2, None));
+
+    assert_eq!(
+        module
+            .invoke(&sym("XMemMapPhysicalPages"), &[va_c, 1, 0])
+            .status,
+        ApiStatus::Ok
+    );
+    let (gen3, Some(ranges3)) = query_aliased_versioned(&space, gen2) else {
+        panic!("expected updated alias ranges after removing 3rd alias");
+    };
+    assert_ne!(gen3, gen2);
+    assert_eq!(ranges3, expected2);
+
+    assert_eq!(
+        module
+            .invoke(&sym("XMemMapPhysicalPages"), &[va_b, 1, 0])
+            .status,
+        ApiStatus::Ok
+    );
+    let (gen4, Some(ranges4)) = query_aliased_versioned(&space, gen3) else {
+        panic!("expected updated alias ranges after removing 2nd alias");
+    };
+    assert_ne!(gen4, gen3);
+    assert_eq!(ranges4, Vec::new());
+
+    assert_eq!(
+        module
+            .invoke(&sym("XMemMapPhysicalPages"), &[va_a, 2, 0])
+            .status,
+        ApiStatus::Ok
+    );
+    for va in [va_a, va_b, va_c] {
+        assert_eq!(
+            module.invoke(&sym("XMemFree"), &[va, 0]).status,
+            ApiStatus::Ok
+        );
+    }
+    assert_eq!(
+        module
+            .invoke(&sym("XMemFreePhysicalPages"), &[2, ptr_u64(pfns.as_ptr())])
+            .status,
+        ApiStatus::Ok
+    );
+}
+
+#[test]
+fn expand_aliased_dirty_ranges_returns_siblings_and_skips_non_aliased_pages() {
+    let space = XMemAddressSpace::new();
+    let module = XMemModule::new(space.clone());
+    let pfns = allocate_64k_pfns(&module, 2);
+    let va_a = reserve_physical_va(&module, 2);
+    let va_b = reserve_physical_va(&module, 1);
+
+    assert_eq!(
+        module
+            .invoke(
+                &sym("XMemMapPhysicalPages"),
+                &[va_a, 2, ptr_u64(pfns.as_ptr())]
+            )
+            .status,
+        ApiStatus::Ok
+    );
+    assert_eq!(
+        module
+            .invoke(
+                &sym("XMemMapPhysicalPages"),
+                &[va_b, 1, ptr_u64(pfns.as_ptr())]
+            )
+            .status,
+        ApiStatus::Ok
+    );
+
+    let mut expected_pair = vec![(va_a, va_a + PAGE_64K_U64), (va_b, va_b + PAGE_64K_U64)];
+    expected_pair.sort_unstable();
+
+    assert_eq!(query_expand_aliased(&space, &[]), Vec::new());
+    assert_eq!(
+        query_expand_aliased(
+            &space,
+            &[(va_a + PAGE_64K_U64 + 4096, va_a + PAGE_64K_U64 + 8192)]
+        ),
+        Vec::new()
+    );
+    assert_eq!(
+        query_expand_aliased(&space, &[(va_b + 4096, va_b + 8192)]),
+        expected_pair
+    );
+    assert_eq!(
+        query_expand_aliased(&space, &[(va_a + 8192, va_a + 12288)]),
+        expected_pair
+    );
+
+    assert_eq!(
+        module
+            .invoke(&sym("XMemMapPhysicalPages"), &[va_b, 1, 0])
+            .status,
+        ApiStatus::Ok
+    );
+    assert_eq!(
+        module
+            .invoke(&sym("XMemMapPhysicalPages"), &[va_a, 2, 0])
+            .status,
+        ApiStatus::Ok
+    );
+    for va in [va_a, va_b] {
+        assert_eq!(
+            module.invoke(&sym("XMemFree"), &[va, 0]).status,
+            ApiStatus::Ok
+        );
+    }
+    assert_eq!(
+        module
+            .invoke(&sym("XMemFreePhysicalPages"), &[2, ptr_u64(pfns.as_ptr())])
+            .status,
+        ApiStatus::Ok
+    );
+}
