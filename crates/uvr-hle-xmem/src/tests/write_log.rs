@@ -50,6 +50,21 @@ fn reserve_physical_va(module: &XMemModule, page_count: u64) -> u64 {
     outcome.return_value
 }
 
+fn coalesce_expected(mut ranges: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
+    ranges.sort_unstable();
+    let mut out: Vec<(u64, u64)> = Vec::new();
+    for (start, end) in ranges {
+        if let Some((_, last_end)) = out.last_mut()
+            && start <= *last_end
+        {
+            *last_end = (*last_end).max(end);
+        } else {
+            out.push((start, end));
+        }
+    }
+    out
+}
+
 fn query_aliased(space: &XMemAddressSpace) -> Vec<(u64, u64)> {
     match space.aliased_virtual_ranges() {
         Ok(Some(ranges)) => ranges,
@@ -95,8 +110,10 @@ fn aliased_virtual_ranges_tracks_transitions_and_notifies_write_log() {
         ApiStatus::Ok
     );
 
-    let mut expected_alias = vec![(va_a, va_a + PAGE_64K_U64), (va_b, va_b + PAGE_64K_U64)];
-    expected_alias.sort_unstable();
+    let expected_alias = coalesce_expected(vec![
+        (va_a, va_a + PAGE_64K_U64),
+        (va_b, va_b + PAGE_64K_U64),
+    ]);
     assert_eq!(query_aliased(&space), expected_alias);
 
     let (c_aliased, Some(alias_writes)) = query_written(&space, c_single) else {
@@ -299,8 +316,10 @@ fn aliased_virtual_ranges_versioned_tracks_unchanged_and_multi_alias_mutations()
         panic!("expected updated alias ranges after adding 2nd alias");
     };
     assert_ne!(gen1, gen0);
-    let mut expected2 = vec![(va_a, va_a + PAGE_64K_U64), (va_b, va_b + PAGE_64K_U64)];
-    expected2.sort_unstable();
+    let expected2 = coalesce_expected(vec![
+        (va_a, va_a + PAGE_64K_U64),
+        (va_b, va_b + PAGE_64K_U64),
+    ]);
     ranges1.sort_unstable();
     assert_eq!(ranges1, expected2);
     assert_eq!(query_aliased_versioned(&space, gen1), (gen1, None));
@@ -318,12 +337,11 @@ fn aliased_virtual_ranges_versioned_tracks_unchanged_and_multi_alias_mutations()
         panic!("expected updated alias ranges after adding 3rd alias");
     };
     assert_ne!(gen2, gen1);
-    let mut expected3 = vec![
+    let expected3 = coalesce_expected(vec![
         (va_a, va_a + PAGE_64K_U64),
         (va_b, va_b + PAGE_64K_U64),
         (va_c, va_c + PAGE_64K_U64),
-    ];
-    expected3.sort_unstable();
+    ]);
     assert_eq!(ranges2, expected3);
     assert_eq!(query_aliased_versioned(&space, gen2), (gen2, None));
 
@@ -398,8 +416,10 @@ fn expand_aliased_dirty_ranges_returns_siblings_and_skips_non_aliased_pages() {
         ApiStatus::Ok
     );
 
-    let mut expected_pair = vec![(va_a, va_a + PAGE_64K_U64), (va_b, va_b + PAGE_64K_U64)];
-    expected_pair.sort_unstable();
+    let expected_pair = coalesce_expected(vec![
+        (va_a, va_a + PAGE_64K_U64),
+        (va_b, va_b + PAGE_64K_U64),
+    ]);
 
     assert_eq!(query_expand_aliased(&space, &[]), Vec::new());
     assert_eq!(
