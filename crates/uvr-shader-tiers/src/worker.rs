@@ -4,12 +4,16 @@ use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use uvr_actor::{ActorHandle, AskError, Intake, SpawnError, WeakActorHandle, spawn_with_weak};
+use uvr_actor::{
+    ActorHandle, AskError, ConsistentCell, Intake, SpawnError, WeakActorHandle, spawn_with_weak,
+};
 use uvr_gfx_core::{ContentDigest, GraphicsDevice};
+use uvr_runtime_core::TelemetrySink;
 
 use crate::cache_actor::CacheStore;
 use crate::cache_types::send_error_to_ask_error;
 use crate::prewarm::PrewarmContext;
+use crate::prewarm_hints::CompileTelemetrySlot;
 use crate::registration_backlog::RegistrationEntry;
 use crate::tier2_build::Tier2BuildEnv;
 use crate::worker_coord::CompileCoordinatorActor;
@@ -91,6 +95,7 @@ pub struct CompileWorkerPool {
     coord: ActorHandle<CoordMessage>,
     workers: Vec<ActorHandle<WorkerBuildMsg>>,
     counters: CoordCounters,
+    telemetry: CompileTelemetrySlot,
 }
 
 impl CompileWorkerPool {
@@ -103,7 +108,8 @@ impl CompileWorkerPool {
         worker_count: NonZeroUsize,
     ) -> Result<Self, SpawnError> {
         let count = worker_count.get();
-        let workers = spawn_worker_actors(&device, count)?;
+        let telemetry: CompileTelemetrySlot = Arc::new(ConsistentCell::new(None));
+        let workers = spawn_worker_actors(&device, count, &telemetry)?;
         let idle_workers = WorkerIdlePool::new(count);
         let counters = CoordCounters::default();
         let coord_device = Arc::clone(&device);
@@ -139,7 +145,15 @@ impl CompileWorkerPool {
             coord,
             workers,
             counters,
+            telemetry,
         })
+    }
+
+    pub(crate) fn attach_telemetry(&self, sink: Arc<dyn TelemetrySink>) {
+        self.telemetry.modify(|current| match current {
+            Some(existing) => (Some(Arc::clone(existing)), ()),
+            None => (Some(sink), ()),
+        });
     }
 
     #[must_use]

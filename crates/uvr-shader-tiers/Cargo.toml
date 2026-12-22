@@ -18,6 +18,7 @@ uvr-actor.workspace = true
 uvr-gfx-core.workspace = true
 uvr-profile-core.workspace = true
 uvr-registry-core.workspace = true
+uvr-runtime-core.workspace = true
 uvr-shader-core.workspace = true
 
 [lints]

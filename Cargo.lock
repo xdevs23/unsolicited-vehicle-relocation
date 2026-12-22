@@ -995,6 +995,7 @@ dependencies = [
  "uvr-gfx-core",
  "uvr-profile-core",
  "uvr-registry-core",
+ "uvr-runtime-core",
  "uvr-shader-core",
 ]
 

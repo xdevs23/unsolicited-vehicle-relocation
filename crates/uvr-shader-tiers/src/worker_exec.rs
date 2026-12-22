@@ -9,8 +9,10 @@ use uvr_actor::{
     WeakActorHandle, set_current_thread_scheduling, spawn_with_weak,
 };
 use uvr_gfx_core::GraphicsDevice;
+use uvr_runtime_core::{DxMetricKind, TelemetrySink};
 
 use crate::cost_model::Tier2Key;
+use crate::prewarm_hints::CompileTelemetrySlot;
 use crate::tier2_build::{Tier2BuildEnv, build_tier2_pipeline};
 use crate::worker::{CoordMessage, JobOutcome, WorkerBuildMsg};
 use crate::worker_types::{CompileJob, CompileKey, CompilePriority, CompletedTier2, Tier2Job};
@@ -103,12 +105,36 @@ pub(crate) fn run_tier2_work(
     }
 }
 
+struct CompileTelemetryGuard {
+    sink: Option<Arc<dyn TelemetrySink>>,
+}
+
+impl CompileTelemetryGuard {
+    fn enter(slot: &CompileTelemetrySlot) -> Self {
+        let sink = slot.read().as_ref().map(Arc::clone);
+        if let Some(ref telemetry) = sink {
+            telemetry.record_dx_metric(DxMetricKind::ShaderCompileStart, 1);
+        }
+        Self { sink }
+    }
+}
+
+impl Drop for CompileTelemetryGuard {
+    fn drop(&mut self) {
+        if let Some(ref telemetry) = self.sink {
+            telemetry.record_dx_metric(DxMetricKind::ShaderCompileDone, 1);
+        }
+    }
+}
+
 fn run_compile_job(
     device: &Arc<dyn GraphicsDevice>,
+    telemetry: &CompileTelemetrySlot,
     weak_coord: &WeakActorHandle<CoordMessage>,
     worker_idx: usize,
     job: CompileJob,
 ) {
+    let _telemetry_guard = CompileTelemetryGuard::enter(telemetry);
     let CompileJob {
         key,
         tier2_key,
@@ -157,6 +183,7 @@ fn run_compile_job(
 
 pub(crate) struct CompileWorkerActor {
     pub(crate) device: Arc<dyn GraphicsDevice>,
+    pub(crate) telemetry: CompileTelemetrySlot,
     pub(crate) inherited_nice: i32,
     pub(crate) last_is_background: Option<bool>,
     pub(crate) raise_priority_denied: bool,
@@ -196,6 +223,7 @@ impl Actor for CompileWorkerActor {
         self.apply_job_priority(message.job.priority);
         run_compile_job(
             &self.device,
+            &self.telemetry,
             &message.weak_coord,
             message.worker_idx,
             *message.job,
@@ -207,13 +235,16 @@ impl Actor for CompileWorkerActor {
 pub(crate) fn spawn_worker_actors(
     device: &Arc<dyn GraphicsDevice>,
     count: usize,
+    telemetry: &CompileTelemetrySlot,
 ) -> Result<Vec<ActorHandle<WorkerBuildMsg>>, SpawnError> {
     let mut workers = Vec::with_capacity(count);
     for idx in 0..count {
         let worker_device = Arc::clone(device);
+        let worker_telemetry = Arc::clone(telemetry);
         let name = format!("uvr-compile-{idx}");
         match spawn_with_weak(&name, Intake::unbounded(), move |_| CompileWorkerActor {
             device: worker_device,
+            telemetry: worker_telemetry,
             inherited_nice: current_thread_nice(),
             last_is_background: Some(false),
             raise_priority_denied: false,

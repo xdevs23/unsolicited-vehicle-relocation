@@ -117,6 +117,7 @@ use uvr_profile_core::{
     ProfileActuator, ProfileActuatorSlot, ProfileObserverConsumer, ProfileObserverConsumerSlot,
 };
 use uvr_registry_core::LayerStore;
+use uvr_runtime_core::{TelemetryConsumer, TelemetryConsumerSlot};
 use uvr_shader_core::{PipelineCompiler, PipelineCompilerSlot, ShaderStageTools};
 
 use crate::prewarm_hints::ShaderPrewarmHub;
@@ -166,5 +167,6 @@ pub fn register(store: &mut LayerStore) {
     store.register::<ProfileObserverConsumerSlot>(
         Arc::clone(&prewarm_hub) as Arc<dyn ProfileObserverConsumer>
     );
+    store.register::<TelemetryConsumerSlot>(Arc::clone(&prewarm_hub) as Arc<dyn TelemetryConsumer>);
     store.register::<ShaderTelemetryConsumerSlot>(prewarm_hub as Arc<dyn ShaderTelemetryConsumer>);
 }

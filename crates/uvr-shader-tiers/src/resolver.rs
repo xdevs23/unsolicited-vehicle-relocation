@@ -34,6 +34,7 @@ use crate::snapshot_worker::{
 use crate::stage_cache::stage_compiler_fingerprint;
 use crate::tier2_build::Tier2BuildEnv;
 use crate::worker::{CompileWorkerPool, HeadroomRegime};
+use uvr_runtime_core::TelemetrySink;
 
 pub(crate) fn map_snapshot_error(err: SnapshotWorkerError) -> GfxError {
     match err {
@@ -153,6 +154,10 @@ impl Tier1PipelineResolver {
         }
         schedule_observed_prewarm(&prewarm_ctx, &resolver.worker, startup_observed);
         Ok(resolver)
+    }
+
+    pub(crate) fn attach_telemetry(&self, sink: Arc<dyn TelemetrySink>) {
+        self.worker.attach_telemetry(sink);
     }
 
     fn evaluate_headroom_regime(

@@ -27,6 +27,8 @@ pub enum DxMetricKind {
     ShaderCompileFailed,
     ShaderCompileStart,
     ShaderCompileDone,
+    GpuWorkStart,
+    GpuWorkDone,
     DeferredDraw,
 }
 

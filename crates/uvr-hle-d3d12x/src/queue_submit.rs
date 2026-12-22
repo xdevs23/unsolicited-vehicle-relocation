@@ -347,6 +347,23 @@ pub(crate) fn collect_execute_command_lists_on_tables(
     })
 }
 
+struct GpuWorkInflightGuard<'a> {
+    inner: &'a D3D12XInner,
+}
+
+impl<'a> GpuWorkInflightGuard<'a> {
+    fn enter(inner: &'a D3D12XInner) -> Self {
+        inner.record_dx_metric(DxMetricKind::GpuWorkStart, 1);
+        Self { inner }
+    }
+}
+
+impl Drop for GpuWorkInflightGuard<'_> {
+    fn drop(&mut self) {
+        self.inner.record_dx_metric(DxMetricKind::GpuWorkDone, 1);
+    }
+}
+
 pub(crate) fn queue_execute_command_lists(
     inner: &Arc<D3D12XInner>,
     handle: u64,
@@ -358,6 +375,7 @@ pub(crate) fn queue_execute_command_lists(
     if num_lists == 0 || lists_ptr == 0 {
         return com_ok(HRESULT_S_OK);
     }
+    let _gpu_work_guard = GpuWorkInflightGuard::enter(inner);
 
     let list_handles = match read_command_list_handles(num_lists, lists_ptr) {
         Ok(handles) => handles,

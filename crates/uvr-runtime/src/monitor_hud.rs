@@ -258,7 +258,8 @@ impl LiveMonitor {
         });
         let shaders_compiled_increased =
             prev.is_some_and(|baseline| snap.dx.shader_compiled > baseline.dx.shader_compiled);
-        let dx_work_active = prev.is_some_and(|baseline| dx_work_increased(baseline.dx, snap.dx));
+        let dx_work_active = snap.dx.gpu_work_inflight > 0
+            || prev.is_some_and(|baseline| dx_work_increased(baseline.dx, snap.dx));
         let active_shader_compile =
             sample
                 .active_shader_compile

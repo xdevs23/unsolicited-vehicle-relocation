@@ -13,6 +13,7 @@ use uvr_profile_core::{
     HintBatch, HostHeadroom, Observation, ProfileActuator, ProfileHint, ProfileObserver,
     ProfileObserverConsumer, ProfileStream,
 };
+use uvr_runtime_core::{TelemetryConsumer, TelemetrySink};
 
 use crate::cache_types::PipelineCacheKind;
 use crate::keys::{compute_pipeline_key_for_digest, graphics_pipeline_key_for_digest};
@@ -248,10 +249,13 @@ pub(crate) fn decode_hint_boosts(hints: &[ProfileHint]) -> DecodedHintBoosts {
     }
 }
 
+pub(crate) type CompileTelemetrySlot = Arc<ConsistentCell<Option<Arc<dyn TelemetrySink>>>>;
+
 pub(crate) struct ShaderPrewarmHub {
     resolvers: ConsistentCell<Vec<Weak<Tier1PipelineResolver>>>,
     observer: ConsistentCell<Option<Arc<dyn ProfileObserver>>>,
     observer_attached: AtomicBool,
+    telemetry: CompileTelemetrySlot,
 }
 
 impl ShaderPrewarmHub {
@@ -261,10 +265,16 @@ impl ShaderPrewarmHub {
             resolvers: ConsistentCell::new(Vec::new()),
             observer: ConsistentCell::new(None),
             observer_attached: AtomicBool::new(false),
+            telemetry: Arc::new(ConsistentCell::new(None)),
         }
     }
 
     pub(crate) fn register_resolver(&self, weak: Weak<Tier1PipelineResolver>) {
+        if let Some(sink) = self.telemetry.read().as_ref().map(Arc::clone)
+            && let Some(resolver) = weak.upgrade()
+        {
+            resolver.attach_telemetry(sink);
+        }
         self.resolvers.modify(|current| {
             let mut next: Vec<Weak<Tier1PipelineResolver>> = current
                 .iter()
@@ -285,6 +295,23 @@ impl ShaderPrewarmHub {
                 .collect();
             (next, ())
         });
+    }
+}
+
+impl TelemetryConsumer for ShaderPrewarmHub {
+    fn attach_telemetry(&self, sink: Arc<dyn TelemetrySink>) {
+        let attached = self.telemetry.modify(|current| match current {
+            Some(existing) => (Some(Arc::clone(existing)), false),
+            None => (Some(Arc::clone(&sink)), true),
+        });
+        if !attached {
+            return;
+        }
+        for weak in self.resolvers.read().to_vec() {
+            if let Some(resolver) = weak.upgrade() {
+                resolver.attach_telemetry(Arc::clone(&sink));
+            }
+        }
     }
 }
 
