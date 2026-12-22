@@ -1,209 +1,50 @@
 // SPDX-License-Identifier: MIT
 
-use std::collections::{BTreeMap, BTreeSet};
+#[path = "raw_uma_heap_pool.rs"]
+mod pool;
+
+use std::collections::BTreeSet;
 use std::num::NonZeroU64;
 use std::sync::Arc;
 
 use uvr_gfx_core::{
-    BufferDesc, BufferHandle, BufferUsageFlags, GfxError, GpuCapabilities, GpuFeatureFlags,
-    GraphicsDevice, MemoryRole,
+    BufferDesc, BufferHandle, BufferUsageFlags, GfxError, GpuFeatureFlags, GraphicsDevice,
+    MemoryRole,
+};
+
+pub(crate) use pool::{
+    RawUmaHeapBufferPool, RawUmaHeapSpan, align_slice_to_pages, coalesce_page_spans,
+    intervals_overlap_any, raw_uma_span_limits,
 };
 
 use crate::abi::{
     D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
 };
-use crate::buffer_page_sync::{BUFFER_SYNC_PAGE_SIZE, coalesce_page_ranges};
+use crate::buffer_page_sync::BUFFER_SYNC_PAGE_SIZE;
 use crate::error::D3D12XError;
 use crate::resource_heap_sync::collect_resource_heap_handles;
 use crate::state::{CbvSrvUavDescriptor, D3D12XInner, ObjectTables, RecordedCmdOp};
-use crate::uma_image_chunks::uma_image_chunk_budget_bytes;
 use crate::uma_read::probe_live_uma_ranges;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct RawUmaHeapSpan {
-    pub base_va: u64,
-    pub byte_size: u64,
-    pub buffer: BufferHandle,
+pub(crate) enum UncoveredHeapStaging {
+    Collect,
+    Skip,
 }
 
-#[derive(Default)]
-pub(crate) struct RawUmaHeapBufferPool {
-    spans: BTreeMap<u64, RawUmaHeapSpan>,
-    extra_spans: Vec<RawUmaHeapSpan>,
+fn is_stageable_raw_uma_slice(gpu_va: u64, size: u64, max_buffer_size: u64) -> bool {
+    gpu_va >= BUFFER_SYNC_PAGE_SIZE
+        && size > 0
+        && size <= max_buffer_size
+        && gpu_va.checked_add(size).is_some()
+        && usize::try_from(size).is_ok()
 }
 
-impl RawUmaHeapBufferPool {
-    #[must_use]
-    pub(crate) fn is_empty(&self) -> bool {
-        self.spans.is_empty() && self.extra_spans.is_empty()
-    }
-
-    #[must_use]
-    pub(crate) fn resolve(&self, gpu_va: u64, size: u64) -> Option<(BufferHandle, u64)> {
-        if gpu_va == 0 || size == 0 {
-            return None;
-        }
-        let end = gpu_va.checked_add(size)?;
-        if let Some((_, span)) = self.spans.range(..=gpu_va).next_back()
-            && let Some(span_end) = span.base_va.checked_add(span.byte_size)
-            && gpu_va >= span.base_va
-            && end <= span_end
-        {
-            return Some((span.buffer, gpu_va - span.base_va));
-        }
-        for span in &self.extra_spans {
-            if gpu_va >= span.base_va
-                && span
-                    .base_va
-                    .checked_add(span.byte_size)
-                    .is_some_and(|span_end| end <= span_end)
-            {
-                return Some((span.buffer, gpu_va - span.base_va));
-            }
-        }
-        None
-    }
-
-    #[must_use]
-    pub(crate) fn overlaps_any(&self, start: u64, end: u64) -> bool {
-        if start >= end {
-            return false;
-        }
-        self.spans
-            .range(..end)
-            .next_back()
-            .is_some_and(|(_, span)| span.base_va.saturating_add(span.byte_size) > start)
-    }
-
-    pub(crate) fn try_insert(&mut self, span: RawUmaHeapSpan) -> bool {
-        if span.base_va == 0
-            || !span.base_va.is_multiple_of(BUFFER_SYNC_PAGE_SIZE)
-            || span.byte_size == 0
-        {
-            return false;
-        }
-        let Some(end) = span.base_va.checked_add(span.byte_size) else {
-            return false;
-        };
-        if !self.overlaps_any(span.base_va, end) {
-            self.spans.extend([(span.base_va, span)]);
-            return true;
-        }
-        if self.resolve(span.base_va, span.byte_size).is_some() {
-            return false;
-        }
-        self.extra_spans.push(span);
-        true
-    }
-
-    pub(crate) fn spans(&self) -> impl Iterator<Item = &RawUmaHeapSpan> {
-        self.spans.values().chain(self.extra_spans.iter())
-    }
-
-    #[must_use]
-    pub(crate) fn existing_intervals(&self) -> Vec<(u64, u64)> {
-        let mut intervals: Vec<(u64, u64)> = self
-            .spans()
-            .map(|s| (s.base_va, s.base_va.saturating_add(s.byte_size)))
-            .collect();
-        coalesce_page_ranges(&mut intervals);
-        intervals
-    }
-
-    pub(crate) fn take_all_buffers(&mut self) -> Vec<BufferHandle> {
-        std::mem::take(&mut self.spans)
-            .into_values()
-            .chain(std::mem::take(&mut self.extra_spans))
-            .map(|span| span.buffer)
-            .collect()
-    }
-}
-
-#[must_use]
-pub(crate) fn intervals_overlap_any(existing: &[(u64, u64)], start: u64, end: u64) -> bool {
-    if start >= end {
-        return false;
-    }
-    let idx = existing.partition_point(|&(base, _)| base < end);
-    idx > 0 && existing[idx - 1].1 > start
-}
-
-#[must_use]
-pub(crate) fn align_slice_to_pages(gpu_va: u64, size: u64) -> Option<(u64, u64)> {
-    if gpu_va == 0 || size == 0 {
-        return None;
-    }
-    let page_mask = BUFFER_SYNC_PAGE_SIZE - 1;
-    let page_start = gpu_va & !page_mask;
-    if page_start == 0 {
-        return None;
-    }
-    let raw_end = gpu_va.checked_add(size)?;
-    let page_end = raw_end.checked_next_multiple_of(BUFFER_SYNC_PAGE_SIZE)?;
-    (page_end > page_start).then_some((page_start, page_end))
-}
-
-#[must_use]
-pub(crate) fn raw_uma_span_limits(caps: &GpuCapabilities) -> (u64, u64) {
-    let max_alloc = caps.limits.max_memory_allocation_size;
-    let max_buf = caps
-        .limits
-        .max_buffer_size
-        .unwrap_or(max_alloc)
-        .min(max_alloc);
-    let max_storage = u64::from(caps.limits.max_storage_buffer_range);
-    let raw_budget = uma_image_chunk_budget_bytes(caps)
-        .min(max_storage)
-        .min(max_buf);
-    let aligned_budget = (raw_budget & !(BUFFER_SYNC_PAGE_SIZE - 1)).max(BUFFER_SYNC_PAGE_SIZE);
-    (aligned_budget.min(max_buf), max_buf)
-}
-
-#[must_use]
-pub(crate) fn coalesce_page_spans(
-    readable_page_ranges: &mut [(u64, u64)],
-    existing: &[(u64, u64)],
-    max_span_bytes: u64,
-    max_buffer_size: u64,
-) -> Vec<(u64, u64)> {
-    if readable_page_ranges.is_empty() {
-        return Vec::new();
-    }
-    readable_page_ranges.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1)));
-    let mut planned: Vec<(u64, u64)> = Vec::new();
-    let mut cur: Option<(u64, u64)> = None;
-    for &(page_start, page_end) in readable_page_ranges.iter() {
-        if page_end <= page_start
-            || page_end - page_start > max_buffer_size
-            || intervals_overlap_any(existing, page_start, page_end)
-        {
-            continue;
-        }
-        match cur {
-            None => {
-                cur = Some((page_start, page_end));
-            }
-            Some((cur_start, cur_end)) => {
-                if page_end <= cur_end {
-                    continue;
-                }
-                let new_end = cur_end.max(page_end);
-                if page_start <= cur_end
-                    && new_end - cur_start <= max_span_bytes
-                    && !intervals_overlap_any(existing, cur_start, new_end)
-                {
-                    cur = Some((cur_start, new_end));
-                } else {
-                    planned.push((cur_start, cur_end - cur_start));
-                    cur = Some((page_start, page_end));
-                }
-            }
-        }
-    }
-    if let Some((cur_start, cur_end)) = cur {
-        planned.push((cur_start, cur_end - cur_start));
-    }
-    planned
+fn is_page_span_eligible_raw_uma_slice(gpu_va: u64, size: u64, max_buffer_size: u64) -> bool {
+    align_slice_to_pages(gpu_va, size).is_some_and(|(page_start, page_end)| {
+        let span_bytes = page_end - page_start;
+        span_bytes <= max_buffer_size && usize::try_from(span_bytes).is_ok()
+    })
 }
 
 pub(crate) fn collect_uncovered_resource_heap_raw_uma_slices(
@@ -222,13 +63,7 @@ pub(crate) fn collect_uncovered_resource_heap_raw_uma_slices(
             for &slot_idx in &heap.uncovered_raw_uma_slots {
                 if let Some(&CbvSrvUavDescriptor::RawUmaBuffer { gpu_va, size, .. }) =
                     heap.decoded_guest_slots.get(&slot_idx)
-                    && gpu_va != 0
-                    && size > 0
-                    && size <= max_buffer_size
-                    && align_slice_to_pages(gpu_va, size).is_some_and(|(page_start, page_end)| {
-                        let span_bytes = page_end - page_start;
-                        span_bytes <= max_buffer_size && usize::try_from(span_bytes).is_ok()
-                    })
+                    && is_stageable_raw_uma_slice(gpu_va, size, max_buffer_size)
                     && raw_uma_pool.is_none_or(|pool| pool.resolve(gpu_va, size).is_none())
                 {
                     out.extend([(gpu_va, size)]);
@@ -242,6 +77,7 @@ pub(crate) struct RawUmaHeapSpanPrep {
     pub(crate) gpu_device: Arc<dyn GraphicsDevice>,
     pub(crate) uncovered_slices: BTreeSet<(u64, u64)>,
     pub(crate) existing_intervals: Vec<(u64, u64)>,
+    pub(crate) has_staging_only_slices: bool,
 }
 
 pub(crate) fn prepare_raw_uma_heap_spans_on_tables(
@@ -260,14 +96,23 @@ pub(crate) fn prepare_raw_uma_heap_spans_on_tables(
         return None;
     }
     let (_, max_buffer_size) = raw_uma_span_limits(caps);
-    let mut uncovered_slices = BTreeSet::new();
+    let mut stageable_slices = BTreeSet::new();
     collect_uncovered_resource_heap_raw_uma_slices(
         tables,
         dev_handle,
         recorded_ops,
         max_buffer_size,
-        &mut uncovered_slices,
+        &mut stageable_slices,
     );
+    let mut uncovered_slices = BTreeSet::new();
+    let mut has_staging_only_slices = false;
+    for (gpu_va, size) in stageable_slices {
+        if is_page_span_eligible_raw_uma_slice(gpu_va, size, max_buffer_size) {
+            uncovered_slices.extend([(gpu_va, size)]);
+        } else {
+            has_staging_only_slices = true;
+        }
+    }
     if uncovered_slices.is_empty() {
         return None;
     }
@@ -276,6 +121,7 @@ pub(crate) fn prepare_raw_uma_heap_spans_on_tables(
         gpu_device,
         uncovered_slices,
         existing_intervals,
+        has_staging_only_slices,
     })
 }
 
@@ -336,20 +182,16 @@ fn filter_and_probe_page_ranges(
     max_buffer_size: u64,
     page_store: Option<&dyn uvr_runtime_core::PhysicalPageStore>,
 ) -> Result<Vec<(u64, u64)>, D3D12XError> {
-    let mut page_ranges: Vec<(u64, u64)> = Vec::with_capacity(uncovered_slices.len());
-    for &(gpu_va, size) in uncovered_slices {
-        if size > max_buffer_size {
-            continue;
-        }
-        let Some((page_start, page_end)) = align_slice_to_pages(gpu_va, size) else {
-            continue;
-        };
-        let span_bytes = page_end - page_start;
-        if span_bytes > max_buffer_size || usize::try_from(span_bytes).is_err() {
-            continue;
-        }
-        page_ranges.push((page_start, page_end));
-    }
+    let mut page_ranges: Vec<(u64, u64)> = uncovered_slices
+        .iter()
+        .filter_map(|&(gpu_va, size)| {
+            let (page_start, page_end) =
+                (size <= max_buffer_size).then(|| align_slice_to_pages(gpu_va, size))??;
+            let span_bytes = page_end - page_start;
+            (span_bytes <= max_buffer_size && usize::try_from(span_bytes).is_ok())
+                .then_some((page_start, page_end))
+        })
+        .collect();
     if page_ranges.is_empty() {
         return Ok(Vec::new());
     }
@@ -361,20 +203,19 @@ fn filter_and_probe_page_ranges(
             usize::try_from(page_end - page_start).unwrap_or(0),
         )
     })?;
-    let readable = page_ranges
+    Ok(page_ranges
         .into_iter()
         .zip(flags)
         .filter_map(|(range, is_readable)| is_readable.then_some(range))
-        .collect();
-    Ok(readable)
+        .collect())
 }
 
 fn create_planned_span_buffers(
     gpu_dev: &dyn GraphicsDevice,
     planned: &[(u64, u64)],
-) -> Result<Vec<RawUmaHeapSpan>, D3D12XError> {
+) -> Result<(Vec<RawUmaHeapSpan>, bool), D3D12XError> {
     if planned.is_empty() {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), false));
     }
     let mut usage =
         BufferUsageFlags::STORAGE | BufferUsageFlags::TRANSFER_SRC | BufferUsageFlags::TRANSFER_DST;
@@ -387,6 +228,7 @@ fn create_planned_span_buffers(
     }
     let mut valid_planned = Vec::with_capacity(planned.len());
     let mut descs = Vec::with_capacity(planned.len());
+    let mut any_failed = false;
     for &(base_va, byte_size) in planned {
         if let Some(size) = NonZeroU64::new(byte_size) {
             valid_planned.push((base_va, byte_size));
@@ -395,17 +237,18 @@ fn create_planned_span_buffers(
                 usage,
                 role: MemoryRole::Dynamic,
             });
+        } else {
+            any_failed = true;
         }
     }
-    let results = if descs.is_empty() {
-        return Ok(Vec::new());
-    } else {
-        match gpu_dev.create_buffers(&descs) {
-            Ok(results) => results,
-            Err(err) => {
-                eprintln!("uvr-hle-d3d12x: raw UMA heap span batch creation failed ({err})");
-                return Ok(Vec::new());
-            }
+    if descs.is_empty() {
+        return Ok((Vec::new(), any_failed));
+    }
+    let results = match gpu_dev.create_buffers(&descs) {
+        Ok(results) => results,
+        Err(err) => {
+            eprintln!("uvr-hle-d3d12x: raw UMA heap span batch creation failed ({err})");
+            return Ok((Vec::new(), true));
         }
     };
     if results.len() != descs.len() {
@@ -422,24 +265,32 @@ fn create_planned_span_buffers(
                 byte_size,
                 buffer,
             }),
-            Err(err) => eprintln!(
-                "uvr-hle-d3d12x: raw UMA heap span creation failed for va=0x{base_va:x} size={byte_size} ({err})"
-            ),
+            Err(err) => {
+                any_failed = true;
+                eprintln!(
+                    "uvr-hle-d3d12x: raw UMA heap span creation failed for va=0x{base_va:x} size={byte_size} ({err})"
+                );
+            }
         }
     }
-    Ok(created)
+    Ok((created, any_failed))
 }
 
 pub(crate) fn materialize_resource_heap_raw_uma_spans(
     inner: &D3D12XInner,
     dev_handle: u64,
     recorded_ops: Arc<[RecordedCmdOp]>,
-) -> Result<(), D3D12XError> {
+) -> Result<UncoveredHeapStaging, D3D12XError> {
     let Some(prep) = inner
         .tables
         .prepare_raw_uma_heap_spans(dev_handle, recorded_ops)?
     else {
-        return Ok(());
+        return Ok(UncoveredHeapStaging::Collect);
+    };
+    let fallback_mode = if prep.has_staging_only_slices {
+        UncoveredHeapStaging::Collect
+    } else {
+        UncoveredHeapStaging::Skip
     };
     let (max_span_bytes, max_buffer_size) = raw_uma_span_limits(prep.gpu_device.capabilities());
     let page_store = inner.physical_page_store();
@@ -449,13 +300,11 @@ pub(crate) fn materialize_resource_heap_raw_uma_spans(
         page_store.as_deref(),
     )?;
     if readable.is_empty() {
-        return Ok(());
+        return Ok(fallback_mode);
     }
-    let (overlapping, non_overlapping): (Vec<_>, Vec<_>) = readable
+    let (mut overlapping, mut non_overlapping): (Vec<_>, Vec<_>) = readable
         .into_iter()
         .partition(|&(s, e)| intervals_overlap_any(&prep.existing_intervals, s, e));
-    let mut non_overlapping = non_overlapping;
-    let mut overlapping = overlapping;
     let mut planned = coalesce_page_spans(
         &mut non_overlapping,
         &prep.existing_intervals,
@@ -468,9 +317,14 @@ pub(crate) fn materialize_resource_heap_raw_uma_spans(
         max_span_bytes,
         max_buffer_size,
     ));
-    let created = create_planned_span_buffers(prep.gpu_device.as_ref(), &planned)?;
+    let (created, any_failed) = create_planned_span_buffers(prep.gpu_device.as_ref(), &planned)?;
+    let staging_mode = if any_failed {
+        UncoveredHeapStaging::Collect
+    } else {
+        fallback_mode
+    };
     if created.is_empty() {
-        return Ok(());
+        return Ok(staging_mode);
     }
     let created_handles: Vec<BufferHandle> = created.iter().map(|span| span.buffer).collect();
     let redundant = match inner.tables.commit_raw_uma_heap_spans(dev_handle, created) {
@@ -485,5 +339,5 @@ pub(crate) fn materialize_resource_heap_raw_uma_spans(
     for buf in redundant {
         destroy_raw_uma_heap_buffer(prep.gpu_device.as_ref(), buf);
     }
-    Ok(())
+    Ok(staging_mode)
 }

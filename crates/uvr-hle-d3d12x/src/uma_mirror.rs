@@ -4,12 +4,13 @@ use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
 use uvr_gfx_core::{BufferHandle, GraphicsDevice};
-use uvr_runtime_core::PhysicalPageStore;
 
 use crate::descriptor_table_cache::DescriptorTableCache;
 use crate::error::D3D12XError;
 use crate::global_va_table::collect_raw_uma_global_va_candidates;
-use crate::raw_uma_heap_buffers::collect_uncovered_resource_heap_raw_uma_slices;
+use crate::raw_uma_heap_buffers::{
+    UncoveredHeapStaging, collect_uncovered_resource_heap_raw_uma_slices, raw_uma_span_limits,
+};
 use crate::rectlist::{RectlistCandidate, pack_rectlist_candidates, snapshot_rectlist_draws};
 use crate::state::{
     BoundIndexBuffer, BufferSource, CbvSrvUavDescriptor, ObjectTables, RecordedCmdOp,
@@ -20,8 +21,7 @@ use crate::uma_image_sync::{
     ImageDigestCommit, ImageUnreadableCommit, PendingImageUpload, UmaImageCandidate,
     pack_uma_image_candidates, snapshot_uma_image_candidates,
 };
-use crate::uma_raw_pack::pack_raw_uma_slices;
-use crate::uma_read::{append_aligned_uma_slice, read_live_uma_bounded};
+use crate::uma_raw_pack::{pack_bounded_uma_vas, pack_raw_uma_slices};
 
 const MIN_UMA_SLICE_ALIGN: usize = 16;
 const MAX_ROOT_VIEW_UMA_BYTES: usize = 4096 * 16;
@@ -223,26 +223,29 @@ pub(crate) fn snapshot_uma_staging(
     dev_handle: u64,
     recorded_ops: &[RecordedCmdOp],
     live_guest_mem: bool,
+    uncovered_heap_staging: UncoveredHeapStaging,
     desc_cache: &mut DescriptorTableCache,
 ) -> Result<Option<UmaStagingSnapshot>, D3D12XError> {
     let Some(gpu_device) = tables.gpu_device_for(dev_handle) else {
         return Ok(None);
     };
-    let limits = &gpu_device.capabilities().limits;
-    let min_cbv_align = limits.min_uniform_buffer_offset_alignment.get();
-    let max_buffer_size = limits.max_buffer_size;
+    let caps = gpu_device.capabilities();
+    let min_cbv_align = caps.limits.min_uniform_buffer_offset_alignment.get();
+    let (_, max_buffer_size) = raw_uma_span_limits(caps);
     let entry_align = usize::try_from(min_cbv_align)
         .ok()
         .filter(|a| a.is_power_of_two())
         .map_or(MIN_UMA_SLICE_ALIGN, |a| a.max(MIN_UMA_SLICE_ALIGN));
     let mut collected = collect_raw_uma_slices(tables, recorded_ops, live_guest_mem, desc_cache);
-    collect_uncovered_resource_heap_raw_uma_slices(
-        tables,
-        dev_handle,
-        recorded_ops,
-        crate::raw_uma_heap_buffers::raw_uma_span_limits(gpu_device.capabilities()).1,
-        &mut collected.raw_slices,
-    );
+    if uncovered_heap_staging == UncoveredHeapStaging::Collect {
+        collect_uncovered_resource_heap_raw_uma_slices(
+            tables,
+            dev_handle,
+            recorded_ops,
+            max_buffer_size,
+            &mut collected.raw_slices,
+        );
+    }
     let global_va_raw_vas =
         collect_raw_uma_global_va_candidates(tables, dev_handle, recorded_ops, live_guest_mem);
     let rectlist_candidates = snapshot_rectlist_draws(tables, recorded_ops, live_guest_mem);
@@ -267,7 +270,7 @@ pub(crate) fn snapshot_uma_staging(
     Ok(Some(UmaStagingSnapshot {
         gpu_device,
         entry_align,
-        max_buffer_size,
+        max_buffer_size: Some(max_buffer_size),
         raw_slices: collected.raw_slices,
         vb_ib_raw_slices: collected.vb_ib_raw_slices,
         root_view_vas: collected.root_view_vas,
@@ -275,21 +278,6 @@ pub(crate) fn snapshot_uma_staging(
         rectlist_candidates,
         image_candidates,
     }))
-}
-
-fn append_bounded_uma_va(
-    gpu_va: u64,
-    entry_align: usize,
-    page_store: Option<&dyn PhysicalPageStore>,
-    bytes: &mut Vec<u8>,
-) -> Result<Option<(u64, u64)>, D3D12XError> {
-    let Some(slice_bytes) = read_live_uma_bounded(gpu_va, MAX_ROOT_VIEW_UMA_BYTES, page_store)?
-    else {
-        return Ok(None);
-    };
-    let offset_u64 = append_aligned_uma_slice(bytes, entry_align, &slice_bytes)?;
-    let len_u64 = u64::try_from(slice_bytes.len()).map_err(|_| D3D12XError::OutOfMemory)?;
-    Ok(Some((offset_u64, len_u64)))
 }
 
 pub(crate) fn pack_uma_staging(
@@ -309,24 +297,27 @@ pub(crate) fn pack_uma_staging(
         page_store,
         &mut bytes,
     )?;
-    let mut root_view_entries = Vec::with_capacity(snapshot.root_view_vas.len());
-    for gpu_va in snapshot.root_view_vas {
-        if let Some(entry) =
-            append_bounded_uma_va(gpu_va, snapshot.entry_align, page_store, &mut bytes)?
-        {
-            root_view_entries.push((gpu_va, entry));
-        } else if services.should_log_unreadable_root_view(gpu_va) {
+    let packed_root_views = pack_bounded_uma_vas(
+        &snapshot.root_view_vas,
+        MAX_ROOT_VIEW_UMA_BYTES,
+        snapshot.entry_align,
+        snapshot.max_buffer_size,
+        page_store,
+        &mut bytes,
+    )?;
+    for gpu_va in packed_root_views.unreadable_vas {
+        if services.should_log_unreadable_root_view(gpu_va) {
             eprintln!("uvr-hle-d3d12x: unreadable raw UMA root view VA 0x{gpu_va:x}");
         }
     }
-    let mut global_va_raw_offsets = HashMap::with_capacity(snapshot.global_va_raw_vas.len());
-    for gpu_va in snapshot.global_va_raw_vas {
-        if let Some(entry) =
-            append_bounded_uma_va(gpu_va, snapshot.entry_align, page_store, &mut bytes)?
-        {
-            global_va_raw_offsets.extend([(gpu_va, entry)]);
-        }
-    }
+    let packed_global_vas = pack_bounded_uma_vas(
+        &snapshot.global_va_raw_vas,
+        MAX_ROOT_VIEW_UMA_BYTES,
+        snapshot.entry_align,
+        snapshot.max_buffer_size,
+        page_store,
+        &mut bytes,
+    )?;
     let rectlist_draws = pack_rectlist_candidates(
         snapshot.rectlist_candidates,
         snapshot.entry_align,
@@ -348,8 +339,8 @@ pub(crate) fn pack_uma_staging(
         packed: PackedUmaStaging {
             bytes,
             offsets,
-            root_view_offsets: root_view_entries.into_iter().collect(),
-            global_va_raw_offsets,
+            root_view_offsets: packed_root_views.offsets,
+            global_va_raw_offsets: packed_global_vas.offsets,
             rectlist_draws,
             image_uploads: images.uploads,
             image_digest_commits: images.digest_commits,

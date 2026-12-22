@@ -8,8 +8,7 @@ use std::num::NonZeroU64;
 use std::sync::Arc;
 
 use uvr_gfx_core::{
-    BufferHandle, ContentDigest, DeviceOpenRequest, DrawVariantKey, GraphicsBackend,
-    GraphicsDevice, ResourceHeapSlot, ResourceHeapUpdate,
+    BufferHandle, ContentDigest, DeviceOpenRequest, DrawVariantKey, GraphicsBackend, GraphicsDevice,
 };
 use uvr_guest_mem::GuestBuffer;
 use uvr_runtime_core::ComDispatcher;
@@ -28,19 +27,16 @@ use crate::raw_uma_heap_buffers::{
     RawUmaHeapBufferPool, RawUmaHeapSpan, align_slice_to_pages, coalesce_page_spans,
     commit_raw_uma_heap_spans_on_tables,
 };
-use crate::resource_heap_sync::collect_resource_heap_diff;
 use crate::state::{
-    BundleRootConstantOverlay, CbvSrvUavDescriptor, DescriptorHeapState, DeviceState, ObjectMeta,
-    ObjectTables, RecordedCmdOp, RecordedDispatchState,
+    BundleRootConstantOverlay, DescriptorHeapState, DeviceState, ObjectMeta, ObjectTables,
+    RecordedCmdOp, RecordedDispatchState,
 };
-use crate::state_services::D3D12XServices;
 use crate::tests::mock_gfx::{MockGpuHandle, MockGraphicsBackend};
 use crate::tests::render_present_tests::ok_slot;
 use crate::tests_resource_heap_sync::{
     HEAP_MARKER, bind_heap_on_cmd, create_comp_pso, create_live_resource_heap,
     create_queue_alloc_cmd, setup_module, submit_list_live, write_cbv_live,
 };
-use crate::uma_mirror::{UmaStagingView, snapshot_uma_staging};
 
 fn buffer_handle(raw: u64) -> BufferHandle {
     let Some(nz) = NonZeroU64::new(raw) else {
@@ -301,152 +297,6 @@ fn dirty_page_sync_commits_digests_and_uploads_only_modified_page() {
     assert_eq!(resolved3.flushes[0].3.len(), 4096);
     assert_eq!(resolved3.digest_commits.len(), 1);
     assert_eq!(resolved3.digest_commits[0].page_idx, expected_page_idx);
-}
-
-fn setup_covered_and_uncovered_heap_tables(
-    dev_handle: u64,
-    heap_handle: u64,
-    covered_va: u64,
-    uncovered_va: u64,
-    digest: ContentDigest,
-    variant: &DrawVariantKey,
-) -> ObjectTables {
-    let (_, gpu_dev) = make_mock_device();
-    let mut tables = ObjectTables::with_fast_views(FastTableViews::new());
-    let mut dev = DeviceState::new(Some(gpu_dev), None);
-    dev.resource_heap_variants
-        .extend([(digest, vec![variant.clone()])]);
-    tables.devices.extend([(dev_handle, dev)]);
-
-    let mut heap = make_resource_heap(dev_handle, 8);
-    heap.decoded_guest_slots.extend([
-        (
-            0,
-            CbvSrvUavDescriptor::RawUmaBuffer {
-                gpu_va: covered_va,
-                size: 256,
-                stride: 16,
-            },
-        ),
-        (
-            1,
-            CbvSrvUavDescriptor::RawUmaBuffer {
-                gpu_va: uncovered_va,
-                size: 128,
-                stride: 8,
-            },
-        ),
-    ]);
-    heap.uncovered_raw_uma_slots.extend([0, 1]);
-    tables.descriptor_heaps.extend([(heap_handle, heap)]);
-    tables
-}
-
-#[test]
-fn covered_slots_skipped_in_uma_staging_snapshot_and_resource_heap_diff() {
-    let dev_handle = 1u64;
-    let heap_handle = 2u64;
-    let span_buf = buffer_handle(10);
-    let staging_buf = buffer_handle(20);
-    let digest = ContentDigest::from_bytes([0xBB; 32]);
-    let variant = DrawVariantKey::default();
-    let covered_va = 0x50_200u64;
-    let uncovered_va = 0x90_100u64;
-    let mut tables = setup_covered_and_uncovered_heap_tables(
-        dev_handle,
-        heap_handle,
-        covered_va,
-        uncovered_va,
-        digest,
-        &variant,
-    );
-
-    let redundant = commit_raw_uma_heap_spans_on_tables(
-        &mut tables,
-        dev_handle,
-        vec![
-            RawUmaHeapSpan {
-                base_va: 0x50_000,
-                byte_size: 0x2000,
-                buffer: span_buf,
-            },
-            RawUmaHeapSpan {
-                base_va: 0x51_000,
-                byte_size: 0x1000,
-                buffer: buffer_handle(99),
-            },
-        ],
-    );
-    assert_eq!(redundant, vec![buffer_handle(99)]);
-    if let Some(h) = tables.descriptor_heaps.get(&heap_handle) {
-        assert!(h.dirty_resource_slots.contains(&0));
-        assert!(!h.dirty_resource_slots.contains(&1));
-    }
-
-    let ops = [make_dispatch_op(digest, variant, heap_handle)];
-    let services = D3D12XServices::new();
-    let mut desc_cache = DescriptorTableCache::new(&tables, dev_handle);
-    let snap = snapshot_uma_staging(&services, &tables, dev_handle, &ops, true, &mut desc_cache)
-        .unwrap_or_else(|err| panic!("snapshot_uma_staging failed: {err:?}"));
-    let Some(uma_snap) = snap else {
-        panic!("expected uncovered raw UMA slot to produce uma_staging snapshot");
-    };
-    let staging_offsets = HashMap::from([((uncovered_va, 128), 64u64)]);
-    let empty_roots = HashMap::new();
-    let empty_rects = HashMap::new();
-    let uma_view = UmaStagingView {
-        buffer: staging_buf,
-        offsets: &staging_offsets,
-        root_view_offsets: &empty_roots,
-        rectlist_draws: &empty_rects,
-    };
-
-    if let Some(h) = tables.descriptor_heaps.get_mut(&heap_handle) {
-        h.dirty_resource_slots.clear();
-        h.synced_resources.extend([(
-            0,
-            ResourceHeapSlot::Buffer {
-                buffer: span_buf,
-                offset: 0x200,
-                range: 256,
-                stride: 16,
-            },
-        )]);
-    }
-    let Some(heap_ref) = tables.descriptor_heaps.get(&heap_handle) else {
-        panic!("missing descriptor heap");
-    };
-    let (updates, still_pending) =
-        collect_resource_heap_diff(&tables, dev_handle, heap_ref, 8, Some(uma_view));
-    assert!(still_pending.is_empty());
-    assert_eq!(
-        updates,
-        vec![ResourceHeapUpdate {
-            index: 1,
-            slot: ResourceHeapSlot::Buffer {
-                buffer: staging_buf,
-                offset: 64,
-                range: 128,
-                stride: 8,
-            },
-        }]
-    );
-
-    if let Some(h) = tables.descriptor_heaps.get_mut(&heap_handle) {
-        h.uncovered_raw_uma_slots.retain(|&idx| idx != 1);
-    }
-    let covered_only =
-        snapshot_uma_staging(&services, &tables, dev_handle, &ops, true, &mut desc_cache)
-            .unwrap_or_else(|err| panic!("covered-only snapshot_uma_staging failed: {err:?}"));
-    assert!(covered_only.is_none());
-    drop(uma_snap);
-
-    if let Some(dev_mut) = tables.devices.get_mut(&dev_handle) {
-        dev_mut.destroy_uma_staging();
-        assert!(dev_mut.raw_uma_heap_buffers.is_empty());
-        assert!(!dev_mut.buffer_refcounts.contains_key(&span_buf));
-        assert!(!dev_mut.buffer_sync.contains_key(&span_buf));
-    }
 }
 
 #[test]

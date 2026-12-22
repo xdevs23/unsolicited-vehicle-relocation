@@ -11,6 +11,7 @@ use crate::error::D3D12XError;
 use crate::fence_cascade::FenceAdvanceEffects;
 use crate::global_va_table::GlobalVaTableReleaseToken;
 use crate::queue_submit_prepare::PreparedExecution;
+use crate::raw_uma_heap_buffers::UncoveredHeapStaging;
 use crate::state::RecordedCmdOp;
 use crate::tables_handle::D3D12TablesHandle;
 use crate::tables_msg::{
@@ -157,12 +158,14 @@ impl D3D12TablesHandle {
         dev_handle: u64,
         recorded_ops: Arc<[RecordedCmdOp]>,
         live_guest_mem: bool,
+        uncovered_heap_staging: UncoveredHeapStaging,
     ) -> Result<SubmitSnapshotOutput, D3D12XError> {
         self.ask(|reply| {
             TablesMsg::Submit(Box::new(SubmitTablesMsg::SnapshotSubmitPrep {
                 dev_handle,
                 recorded_ops,
                 live_guest_mem,
+                uncovered_heap_staging,
                 reply,
             }))
         })?

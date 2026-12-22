@@ -22,7 +22,7 @@ use crate::pso_resolve::{PendingAsyncPipelines, ResolvedPipelineEntry, Submitted
 use crate::queue_flush::{BufferSyncCommits, ResolvedSourceFlushes, SourceFlushSnapshot};
 use crate::queue_present::PresentJob;
 use crate::queue_submit_prepare::PreparedExecution;
-use crate::raw_uma_heap_buffers::{RawUmaHeapSpan, RawUmaHeapSpanPrep};
+use crate::raw_uma_heap_buffers::{RawUmaHeapSpan, RawUmaHeapSpanPrep, UncoveredHeapStaging};
 use crate::release::ReleaseOutcome;
 use crate::resource_image::{BackingCreateOutcome, ImageCommitOutcome, MaterializeStep};
 use crate::resource_image_upgrade::ImageUpgradeCommit;
@@ -322,6 +322,7 @@ pub(crate) enum SubmitTablesMsg {
         dev_handle: u64,
         recorded_ops: Arc<[RecordedCmdOp]>,
         live_guest_mem: bool,
+        uncovered_heap_staging: UncoveredHeapStaging,
         reply: ReplySender<Result<SubmitSnapshotOutput, D3D12XError>>,
     },
     SelectUmaStagingAlloc {

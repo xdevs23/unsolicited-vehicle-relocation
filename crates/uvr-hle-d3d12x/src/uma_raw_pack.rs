@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: MIT
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use uvr_runtime_core::PhysicalPageStore;
 
 use crate::error::D3D12XError;
 use crate::parallel_work::run_indexed_parallel;
-use crate::uma_read::{append_aligned_uma_slice, probe_live_uma_ranges, read_live_uma_bytes};
+use crate::uma_read::{
+    append_aligned_uma_slice, probe_live_uma_ranges, read_live_uma_bounded, read_live_uma_bytes,
+};
 
 const NATURAL_SLICE_ALIGN: usize = 16;
 const NATURAL_SLICE_ALIGN_U64: u64 = 16;
@@ -278,6 +280,146 @@ pub(crate) fn pack_raw_uma_slices(
     Ok(offsets)
 }
 
+pub(crate) struct PackedBoundedUmaVas {
+    pub offsets: HashMap<u64, (u64, u64)>,
+    pub unreadable_vas: Vec<u64>,
+}
+
+struct BoundedVaGroup {
+    vas: Vec<u64>,
+    end: u64,
+}
+
+struct LoadedBoundedChunk {
+    span_bytes: Vec<u8>,
+    entries: Vec<(u64, u64, u64)>,
+}
+
+struct LoadedBoundedVaGroup {
+    chunks: Vec<LoadedBoundedChunk>,
+    unreadable_vas: Vec<u64>,
+}
+
+fn group_bounded_uma_vas(
+    vas: &BTreeSet<u64>,
+    max_view_u64: u64,
+    entry_align_u64: u64,
+    max_span_len: u64,
+) -> Vec<BoundedVaGroup> {
+    let mut by_phase: BTreeMap<u64, Vec<BoundedVaGroup>> = BTreeMap::new();
+    for &va in vas {
+        let end = va.saturating_add(max_view_u64);
+        let phase = va % entry_align_u64;
+        let phase_groups = by_phase.entry(phase).or_default();
+        if let Some(last) = phase_groups.last_mut()
+            && let Some(&span_start) = last.vas.first()
+            && va < last.end
+            && (va - span_start).is_multiple_of(entry_align_u64)
+            && end.saturating_sub(span_start) <= max_span_len
+        {
+            last.end = last.end.max(end);
+            last.vas.push(va);
+        } else {
+            phase_groups.push(BoundedVaGroup { vas: vec![va], end });
+        }
+    }
+    let mut groups: Vec<BoundedVaGroup> = by_phase.into_values().flatten().collect();
+    groups.sort_unstable_by_key(|group| group.vas.first().copied().unwrap_or(0));
+    groups
+}
+
+fn load_bounded_va_group(
+    vas: &[u64],
+    max_view_u64: u64,
+    page_store: Option<&dyn PhysicalPageStore>,
+) -> Result<LoadedBoundedVaGroup, D3D12XError> {
+    let mut chunks = Vec::new();
+    let mut unreadable_vas = Vec::new();
+    let mut remaining = vas;
+    while let Some((&span_start, rest)) = remaining.split_first() {
+        let last_va = remaining[remaining.len() - 1];
+        let span_end = last_va.saturating_add(max_view_u64);
+        let span_len =
+            usize::try_from(span_end - span_start).map_err(|_| D3D12XError::OutOfMemory)?;
+        let Some(span_bytes) = read_live_uma_bounded(span_start, span_len, page_store)? else {
+            unreadable_vas.push(span_start);
+            remaining = rest;
+            continue;
+        };
+        let len_u64 = u64::try_from(span_bytes.len()).map_err(|_| D3D12XError::OutOfMemory)?;
+        let mut consumed = 0usize;
+        let mut entries = Vec::new();
+        for &va in remaining {
+            let rel = va - span_start;
+            if rel >= len_u64 {
+                break;
+            }
+            let view_len = (len_u64 - rel).min(max_view_u64);
+            entries.push((va, rel, view_len));
+            consumed += 1;
+        }
+        debug_assert!(consumed >= 1);
+        chunks.push(LoadedBoundedChunk {
+            span_bytes,
+            entries,
+        });
+        remaining = &remaining[consumed..];
+    }
+    Ok(LoadedBoundedVaGroup {
+        chunks,
+        unreadable_vas,
+    })
+}
+
+pub(crate) fn pack_bounded_uma_vas(
+    vas: &BTreeSet<u64>,
+    max_view_bytes: usize,
+    entry_align: usize,
+    max_buffer_size: Option<u64>,
+    page_store: Option<&dyn PhysicalPageStore>,
+    bytes: &mut Vec<u8>,
+) -> Result<PackedBoundedUmaVas, D3D12XError> {
+    debug_assert!(entry_align.is_power_of_two());
+    if vas.is_empty() {
+        return Ok(PackedBoundedUmaVas {
+            offsets: HashMap::new(),
+            unreadable_vas: Vec::new(),
+        });
+    }
+    if max_view_bytes == 0 {
+        return Ok(PackedBoundedUmaVas {
+            offsets: HashMap::new(),
+            unreadable_vas: vas.iter().copied().collect(),
+        });
+    }
+    let max_view_u64 = u64::try_from(max_view_bytes).map_err(|_| D3D12XError::OutOfMemory)?;
+    let entry_align_u64 = u64::try_from(entry_align).map_err(|_| D3D12XError::OutOfMemory)?;
+    let max_isize_u64 = u64::try_from(isize::MAX).map_err(|_| D3D12XError::OutOfMemory)?;
+    let max_span_len = max_buffer_size.map_or(max_isize_u64, |max| max.min(max_isize_u64));
+    let groups = group_bounded_uma_vas(vas, max_view_u64, entry_align_u64, max_span_len);
+    let loaded_groups = run_indexed_parallel(&groups, |group| {
+        load_bounded_va_group(&group.vas, max_view_u64, page_store)
+    })?;
+    let mut offsets = HashMap::with_capacity(vas.len());
+    let mut unreadable_vas = Vec::new();
+    for loaded in loaded_groups {
+        unreadable_vas.extend(loaded.unreadable_vas);
+        for chunk in loaded.chunks {
+            let base_offset = append_aligned_uma_slice(bytes, entry_align, &chunk.span_bytes)?;
+            for (gpu_va, rel, view_len) in chunk.entries {
+                let offset = base_offset
+                    .checked_add(rel)
+                    .ok_or(D3D12XError::OutOfMemory)?;
+                offsets.extend([(gpu_va, (offset, view_len))]);
+            }
+        }
+    }
+    Ok(PackedBoundedUmaVas {
+        offsets,
+        unreadable_vas,
+    })
+}
+
 #[cfg(test)]
 #[path = "tests_uma_raw_pack.rs"]
 mod tests;
@@ -285,3 +427,7 @@ mod tests;
 #[cfg(test)]
 #[path = "tests_uma_raw_pack_e2e.rs"]
 mod e2e_tests;
+
+#[cfg(test)]
+#[path = "tests_uma_root_pack.rs"]
+mod root_pack_tests;

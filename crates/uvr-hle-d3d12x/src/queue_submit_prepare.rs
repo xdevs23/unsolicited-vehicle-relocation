@@ -23,6 +23,7 @@ use crate::queue_flush::{
     snapshot_source_flushes,
 };
 use crate::queue_ops::{TranslateOpsCtx, translate_recorded_ops};
+use crate::raw_uma_heap_buffers::UncoveredHeapStaging;
 use crate::resource_heap_sync::{retire_gpu_handle_from_resource_heaps, sync_bound_resource_heaps};
 use crate::resource_materialize::materialize_recorded_ops_resources;
 use crate::sampler_heap_sync::sync_bound_sampler_heaps;
@@ -303,6 +304,7 @@ pub(crate) fn snapshot_submit_prep_on_tables(
     dev_handle: u64,
     recorded_ops: &[RecordedCmdOp],
     live_guest_mem: bool,
+    uncovered_heap_staging: UncoveredHeapStaging,
 ) -> Result<SubmitSnapshotOutput, D3D12XError> {
     let mut desc_cache = DescriptorTableCache::new(tables, dev_handle);
     let uma_snapshot = snapshot_uma_staging(
@@ -311,6 +313,7 @@ pub(crate) fn snapshot_submit_prep_on_tables(
         dev_handle,
         recorded_ops,
         live_guest_mem,
+        uncovered_heap_staging,
         &mut desc_cache,
     )?;
     let flush_snapshot = snapshot_source_flushes(
@@ -401,16 +404,18 @@ pub(crate) fn prepare_execution_submission(
     live_guest_mem: bool,
     pending_async: PendingAsyncPipelines,
 ) -> Result<PreparedExecution, D3D12XError> {
-    materialize_recorded_ops_resources(
+    let uncovered_heap_staging = materialize_recorded_ops_resources(
         inner,
         dev_handle,
         Arc::clone(&recorded_ops),
         live_guest_mem,
     )?;
-    let mut snapshot =
-        inner
-            .tables
-            .snapshot_submit_prep(dev_handle, Arc::clone(&recorded_ops), live_guest_mem)?;
+    let mut snapshot = inner.tables.snapshot_submit_prep(
+        dev_handle,
+        Arc::clone(&recorded_ops),
+        live_guest_mem,
+        uncovered_heap_staging,
+    )?;
     if let Some(uma_snap) = snapshot.uma_snapshot.as_mut() {
         preupload_overflow_uma_image_chunks(inner, dev_handle, role, uma_snap)?;
     }

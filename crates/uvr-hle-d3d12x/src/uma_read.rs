@@ -44,6 +44,28 @@ pub(crate) enum LiveUmaBatchRead {
     Unreadable,
 }
 
+fn probe_page_store_endpoints(
+    store: &dyn PhysicalPageStore,
+    addr: u64,
+    last_addr: u64,
+) -> Result<Option<bool>, D3D12XError> {
+    let mut probe = [0u8; 1];
+    if !store
+        .read_virtual_range(addr, &mut probe)
+        .map_err(|err| map_page_store_read_err(addr, &err))?
+    {
+        return Ok(None);
+    }
+    if last_addr != addr
+        && !store
+            .read_virtual_range(last_addr, &mut probe)
+            .map_err(|err| map_page_store_read_err(last_addr, &err))?
+    {
+        return Ok(Some(false));
+    }
+    Ok(Some(true))
+}
+
 pub(crate) fn probe_live_uma_region(
     addr: u64,
     len: usize,
@@ -61,21 +83,12 @@ pub(crate) fn probe_live_uma_region(
     else {
         return Ok(None);
     };
-    let mut probe = [0u8; 1];
     if let Some(store) = page_store
-        && store
-            .read_virtual_range(addr, &mut probe)
-            .map_err(|err| map_page_store_read_err(addr, &err))?
+        && let Some(readable) = probe_page_store_endpoints(store, addr, last_addr)?
     {
-        if last_addr != addr
-            && !store
-                .read_virtual_range(last_addr, &mut probe)
-                .map_err(|err| map_page_store_read_err(last_addr, &err))?
-        {
-            return Ok(None);
-        }
-        return Ok(Some(LiveUmaSource::PageStore));
+        return Ok(readable.then_some(LiveUmaSource::PageStore));
     }
+    let mut probe = [0u8; 1];
     // SAFETY: `try_read_into` performs kernel-validated reading (`process_vm_readv` on Linux) on guest UMA address `addr` without faulting on unmapped pages.
     if let Err(err) = unsafe { try_read_into(addr, &mut probe) } {
         return filter_unreadable(err, None);
@@ -130,6 +143,9 @@ fn probe_live_uma_range(
         if ps_map.contains_range(addr, len_u64) {
             return Ok(true);
         }
+        if ps_map.overlaps_range(addr, 1) {
+            return Ok(false);
+        }
     } else if let Some(store) = page_store {
         let Some(last_addr) = u64::try_from(len - 1)
             .ok()
@@ -137,22 +153,64 @@ fn probe_live_uma_range(
         else {
             return Ok(false);
         };
-        let mut probe = [0u8; 1];
-        if store
-            .read_virtual_range(addr, &mut probe)
-            .map_err(|err| map_page_store_read_err(addr, &err))?
-        {
-            if last_addr != addr
-                && !store
-                    .read_virtual_range(last_addr, &mut probe)
-                    .map_err(|err| map_page_store_read_err(last_addr, &err))?
-            {
-                return Ok(false);
-            }
-            return Ok(true);
+        if let Some(readable) = probe_page_store_endpoints(store, addr, last_addr)? {
+            return Ok(readable);
         }
     }
     if let Some(map) = readability.host_vma_map.as_ref() {
+        return Ok(map.contains_range(addr, len_u64));
+    }
+    probe_live_uma_endpoints(addr, len, None)
+}
+
+enum LazyHostVmaMap {
+    Unloaded,
+    Unavailable,
+    Loaded(ReadableVmaMap),
+}
+
+impl LazyHostVmaMap {
+    fn get_or_load(&mut self) -> Option<&ReadableVmaMap> {
+        if matches!(self, Self::Unloaded) {
+            *self = match ReadableVmaMap::snapshot_current_process() {
+                Some(map) => Self::Loaded(map),
+                None => Self::Unavailable,
+            };
+        }
+        match self {
+            Self::Loaded(map) => Some(map),
+            Self::Unloaded | Self::Unavailable => None,
+        }
+    }
+}
+
+fn probe_live_uma_range_without_ps_snapshot(
+    addr: u64,
+    len: usize,
+    page_store: Option<&dyn PhysicalPageStore>,
+    host_vma_map: &mut LazyHostVmaMap,
+) -> Result<bool, D3D12XError> {
+    if len == 0 {
+        return Ok(false);
+    }
+    if let Err(err) = validate_range(addr, len) {
+        return filter_unreadable(err, false);
+    }
+    let Ok(len_u64) = u64::try_from(len) else {
+        return Ok(false);
+    };
+    if let Some(store) = page_store {
+        let Some(last_addr) = u64::try_from(len - 1)
+            .ok()
+            .and_then(|off| addr.checked_add(off))
+        else {
+            return Ok(false);
+        };
+        if let Some(readable) = probe_page_store_endpoints(store, addr, last_addr)? {
+            return Ok(readable);
+        }
+    }
+    if let Some(map) = host_vma_map.get_or_load() {
         return Ok(map.contains_range(addr, len_u64));
     }
     probe_live_uma_endpoints(addr, len, None)
@@ -181,10 +239,16 @@ where
     let workers = worker_count().get();
     let snapshot_threshold = workers.saturating_mul(2).max(64);
     if items.len() <= snapshot_threshold {
+        let mut host_vma_map = LazyHostVmaMap::Unloaded;
         let mut flags = Vec::with_capacity(items.len());
         for item in items {
             let (addr, len) = range_of(item);
-            flags.push(probe_live_uma_endpoints(addr, len, page_store)?);
+            flags.push(probe_live_uma_range_without_ps_snapshot(
+                addr,
+                len,
+                page_store,
+                &mut host_vma_map,
+            )?);
         }
         return Ok(flags);
     }
