@@ -85,7 +85,6 @@ fn task_job(
         tertiary_rank: 0,
         tier2_key: None,
         counts_as_prewarm_pipeline: priority == CompilePriority::ObservedPrewarm,
-        pso_warm_permit: None,
         work: Box::new(move || {
             work();
             None

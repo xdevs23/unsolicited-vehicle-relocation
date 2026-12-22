@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 
-use std::cmp::Ordering;
+use std::cmp::{Ordering, Reverse};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::mem;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
@@ -13,6 +15,8 @@ use uvr_shader_core::LoweringProfile;
 use crate::cache_types::PipelineCacheKind;
 use crate::cost_model::{IrCharacteristics, Tier2Candidate, Tier2Key};
 use crate::disk_cache::Tier2Strategy;
+use crate::prewarm::PrewarmContext;
+use crate::registration_backlog::RegistrationEntry;
 use crate::tier2_build::Tier2BuildTemplate;
 
 const NORMAL_LINUX_NICE: i32 = 0;
@@ -198,96 +202,6 @@ pub enum HeadroomRegime {
     Tight,
 }
 
-const SPEC_PERMIT_SHIFT: u32 = u32::BITS;
-const PERMIT_MASK: u64 = (1u64 << u32::BITS) - 1;
-
-pub(crate) enum WarmPermitAcquisition {
-    Acquired(Option<PsoWarmPermit>),
-    Exhausted,
-}
-
-pub(crate) struct PsoWarmPermit {
-    counter: Arc<AtomicU64>,
-    priority: CompilePriority,
-}
-
-impl PsoWarmPermit {
-    pub(crate) fn try_acquire(
-        counter: &Arc<AtomicU64>,
-        priority: CompilePriority,
-        worker_count: usize,
-    ) -> WarmPermitAcquisition {
-        let delta = match priority {
-            CompilePriority::PsoRegistrationWarm => 1u64,
-            CompilePriority::SpeculativeGraphicsStageWarm => 1u64 << SPEC_PERMIT_SHIFT,
-            CompilePriority::UrgentAsyncDraw
-            | CompilePriority::ObservedPrewarm
-            | CompilePriority::Tier2Optimize => {
-                return WarmPermitAcquisition::Acquired(None);
-            }
-        };
-        let max_total = u64::try_from(worker_count).unwrap_or(u64::MAX);
-        let max_spec = u64::try_from(CompilePriority::speculative_worker_cap(worker_count))
-            .unwrap_or(u64::MAX);
-        let acquired = counter
-            .try_update(AtomicOrdering::AcqRel, AtomicOrdering::Acquire, |packed| {
-                let compute = packed & PERMIT_MASK;
-                let spec = packed >> SPEC_PERMIT_SHIFT;
-                let total = compute.saturating_add(spec);
-                let within_total = worker_count <= 1 || total < max_total;
-                let can_take = match priority {
-                    CompilePriority::PsoRegistrationWarm => {
-                        compute < max_total && compute < PERMIT_MASK && within_total
-                    }
-                    CompilePriority::SpeculativeGraphicsStageWarm => {
-                        spec < max_spec && spec < PERMIT_MASK && within_total
-                    }
-                    CompilePriority::UrgentAsyncDraw
-                    | CompilePriority::ObservedPrewarm
-                    | CompilePriority::Tier2Optimize => false,
-                };
-                can_take.then(|| packed.wrapping_add(delta))
-            })
-            .is_ok();
-        if acquired {
-            WarmPermitAcquisition::Acquired(Some(Self {
-                counter: Arc::clone(counter),
-                priority,
-            }))
-        } else {
-            WarmPermitAcquisition::Exhausted
-        }
-    }
-}
-
-impl Drop for PsoWarmPermit {
-    fn drop(&mut self) {
-        if self
-            .counter
-            .try_update(AtomicOrdering::AcqRel, AtomicOrdering::Acquire, |packed| {
-                let compute = packed & PERMIT_MASK;
-                let spec = packed >> SPEC_PERMIT_SHIFT;
-                match self.priority {
-                    CompilePriority::PsoRegistrationWarm => {
-                        let next_compute = compute.checked_sub(1)?;
-                        Some((spec << SPEC_PERMIT_SHIFT) | next_compute)
-                    }
-                    CompilePriority::SpeculativeGraphicsStageWarm => {
-                        let next_spec = spec.checked_sub(1)?;
-                        Some((next_spec << SPEC_PERMIT_SHIFT) | compute)
-                    }
-                    CompilePriority::UrgentAsyncDraw
-                    | CompilePriority::ObservedPrewarm
-                    | CompilePriority::Tier2Optimize => None,
-                }
-            })
-            .is_err()
-        {
-            eprintln!("uvr-shader-tiers: pso warm slot release underflowed");
-        }
-    }
-}
-
 pub struct Tier2Job {
     pub key: Tier2Key,
     pub template: Box<Tier2BuildTemplate>,
@@ -337,7 +251,6 @@ pub struct CompileJob {
     pub tertiary_rank: u64,
     pub tier2_key: Option<Tier2Key>,
     pub counts_as_prewarm_pipeline: bool,
-    pub(crate) pso_warm_permit: Option<PsoWarmPermit>,
     pub work: CompileWorkFn,
 }
 
@@ -349,9 +262,14 @@ pub(crate) enum JobOutcome {
 }
 
 pub(crate) enum CoordMessage {
+    SetPrewarmContext(Box<PrewarmContext>),
+    RegisterPsoHint {
+        entry: Box<RegistrationEntry>,
+    },
     Enqueue(Box<CompileJob>),
     EnqueueBatch(Vec<CompileJob>),
     CancelKey(CompileKey),
+    SetRegime(HeadroomRegime),
     SetRegimeAndDrain {
         regime: HeadroomRegime,
         reply: ReplySender<WorkerDrain>,
@@ -387,4 +305,180 @@ pub(crate) struct CoordCounters {
     pub(crate) async_graphics_cancelled: Arc<AtomicU64>,
     pub(crate) enqueue_epoch: Arc<AtomicU64>,
     pub(crate) idle_epoch: Arc<AtomicU64>,
+}
+
+impl CoordCounters {
+    fn inc(counter: &AtomicU64, label: &str) {
+        if counter.fetch_add(1, AtomicOrdering::Release) == u64::MAX {
+            eprintln!("uvr-shader-tiers: {label} counter wrapped");
+        }
+    }
+
+    pub(crate) fn record_prewarm_queued(&self) {
+        Self::inc(&self.prewarm_queued, "prewarm queued");
+    }
+
+    pub(crate) fn decrement_prewarm_queued_by(&self, count: usize) {
+        let Ok(delta) = u64::try_from(count) else {
+            return;
+        };
+        if delta > 0
+            && self
+                .prewarm_queued
+                .try_update(AtomicOrdering::AcqRel, AtomicOrdering::Acquire, |cur| {
+                    cur.checked_sub(delta)
+                })
+                .is_err()
+        {
+            eprintln!("uvr-shader-tiers: prewarm queued counter underflowed");
+        }
+    }
+
+    pub(crate) fn record_async_graphics_queued(&self) {
+        Self::inc(&self.async_graphics_queued, "async graphics queued");
+    }
+
+    pub(crate) fn record_async_graphics_failed(&self) {
+        Self::inc(&self.async_graphics_failed, "async graphics failed");
+    }
+
+    pub(crate) fn record_async_graphics_cancelled(&self) {
+        Self::inc(&self.async_graphics_cancelled, "async graphics cancelled");
+    }
+}
+
+pub(crate) struct WorkerIdlePool {
+    idle: VecDeque<usize>,
+    lowered: Vec<bool>,
+}
+
+impl WorkerIdlePool {
+    pub(crate) fn new(count: usize) -> Self {
+        Self {
+            idle: (0..count).collect(),
+            lowered: vec![false; count],
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.idle.is_empty()
+    }
+
+    pub(crate) fn take(&mut self, priority: CompilePriority) -> Option<usize> {
+        let worker_idx = if priority.is_background() {
+            self.idle.pop_back()?
+        } else {
+            self.idle.pop_front()?
+        };
+        if priority.is_background() {
+            self.lowered[worker_idx] = true;
+        }
+        Some(worker_idx)
+    }
+
+    pub(crate) fn return_worker(&mut self, worker_idx: usize) {
+        if self.lowered[worker_idx] {
+            self.idle.push_back(worker_idx);
+        } else {
+            self.idle.push_front(worker_idx);
+        }
+    }
+}
+
+pub(crate) fn send_first_or_default<T: Default>(
+    waiters: impl IntoIterator<Item = ReplySender<T>>,
+    value: T,
+) {
+    let mut first = Some(value);
+    for reply in waiters {
+        reply.send(first.take().unwrap_or_default());
+    }
+}
+
+type PriorityOrderKey = (Reverse<u64>, Reverse<u64>, CompileKey);
+
+pub(crate) struct PendingCompileQueue {
+    jobs: BTreeMap<CompileKey, CompileJob>,
+    lanes: [BTreeSet<PriorityOrderKey>; CompilePriority::COUNT],
+}
+
+impl PendingCompileQueue {
+    pub(crate) fn new() -> Self {
+        Self {
+            jobs: BTreeMap::new(),
+            lanes: std::array::from_fn(|_| BTreeSet::new()),
+        }
+    }
+
+    const fn order_key(job: &CompileJob) -> PriorityOrderKey {
+        (
+            Reverse(job.secondary_rank),
+            Reverse(job.tertiary_rank),
+            job.key,
+        )
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.jobs.is_empty()
+    }
+
+    pub(crate) fn contains_key(&self, key: &CompileKey) -> bool {
+        self.jobs.contains_key(key)
+    }
+
+    pub(crate) fn get(&self, key: &CompileKey) -> Option<&CompileJob> {
+        self.jobs.get(key)
+    }
+
+    pub(crate) fn insert(&mut self, job: CompileJob) {
+        let ord = Self::order_key(&job);
+        let lane = job.priority.dispatch_index();
+        self.lanes[lane].extend([ord]);
+        self.jobs.extend([(job.key, job)]);
+    }
+
+    pub(crate) fn remove(&mut self, key: CompileKey) -> Option<CompileJob> {
+        let job = self.jobs.remove(&key)?;
+        let ord = Self::order_key(&job);
+        if !self.lanes[job.priority.dispatch_index()].remove(&ord) {
+            eprintln!(
+                "uvr-shader-tiers: compile job {} missing from priority queue",
+                key.digest()
+            );
+        }
+        Some(job)
+    }
+
+    pub(crate) fn pop_eligible(
+        &mut self,
+        priority: CompilePriority,
+        mut is_in_flight: impl FnMut(CompileKey) -> bool,
+    ) -> Option<CompileJob> {
+        let lane = priority.dispatch_index();
+        let key = self.lanes[lane]
+            .iter()
+            .find(|(_, _, key)| !is_in_flight(*key))
+            .map(|(_, _, key)| *key)?;
+        self.remove(key)
+    }
+
+    pub(crate) fn drain_lane(&mut self, priority: CompilePriority) -> Vec<CompileJob> {
+        let lane = priority.dispatch_index();
+        mem::take(&mut self.lanes[lane])
+            .into_iter()
+            .filter_map(|(_, _, key)| self.jobs.remove(&key))
+            .collect()
+    }
+
+    pub(crate) fn clear(&mut self) -> BTreeMap<CompileKey, CompileJob> {
+        for queue in &mut self.lanes {
+            queue.clear();
+        }
+        mem::take(&mut self.jobs)
+    }
+
+    pub(crate) fn tier2_keys(&self) -> Vec<Tier2Key> {
+        self.jobs.values().filter_map(|job| job.tier2_key).collect()
+    }
 }

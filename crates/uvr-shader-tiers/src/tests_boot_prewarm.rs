@@ -7,9 +7,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use uvr_actor::{
     Actor, ActorHandle, Flow, Intake, ReplyReceiver, ReplySender, reply_channel, spawn,
 };
-use uvr_gfx_core::{
-    ContentDigest, GraphicsDevice, PipelineResolver, PipelineResolverConfig, ShaderStage,
-};
+use uvr_gfx_core::{GraphicsDevice, PipelineResolver, PipelineResolverConfig, ShaderStage};
 use uvr_shader_core::{
     IrModule, LoweringProfile, LoweringTarget, ShaderError, ShaderStageTools, SpirvBinary,
     SpirvEmitter,
@@ -18,11 +16,13 @@ use uvr_shader_core::{
 use crate::bin_io::lowering_target_fingerprint;
 use crate::cache_types::PipelineCacheKind;
 use crate::disk_cache::cache_paths_for;
+use crate::keys::stage_cache_key;
 use crate::observed_cache::load_observed_manifest;
 use crate::resolver::Tier1PipelineResolver;
 use crate::stage_cache::{StageArtifactKey, load_stage_artifact, stage_compiler_fingerprint};
 use crate::tests_fixtures::{
-    SampleGraphicsInput, TempCacheDir, build_tools, gpl_features, owned_stages, sample_identity,
+    SampleGraphicsInput, TempCacheDir, build_tools, gpl_features, owned_stages,
+    sample_compute_input, sample_identity,
 };
 use crate::tests_mock::MockDevice;
 use crate::tests_prewarm::resolver_stats;
@@ -336,76 +336,46 @@ fn tight_regime_urgent_async_draw_is_not_starved_by_in_flight_speculative_warm()
 }
 
 #[test]
-fn speculative_graphics_permits_cap_total_and_flush_drops_pending_speculative() {
-    let pool = spawn_pool(2);
-    let spec_ran = Arc::new(AtomicUsize::new(0));
-    let (mut accepted, mut rejected) = (0usize, 0usize);
-    for idx in 0u16..64 {
-        let mut bytes = [0u8; 32];
-        bytes[0..2].copy_from_slice(&idx.to_le_bytes());
-        let ran = Arc::clone(&spec_ran);
-        match pool.try_enqueue_warm_job(
-            CompileKey::PsoStages(ContentDigest::from_bytes(bytes)),
-            CompilePriority::SpeculativeGraphicsStageWarm,
-            false,
-            || {
-                Box::new(move || {
-                    assert!(ran.fetch_add(1, Ordering::SeqCst) < usize::MAX);
-                    None
-                })
-            },
-        ) {
-            Ok(true) => accepted += 1,
-            Ok(false) => rejected += 1,
-            Err(err) => panic!("speculative enqueue failed: {err}"),
-        }
+fn flush_drops_pending_speculative_graphics_backlog_while_draining_compute() {
+    let id = sample_identity(0xE2, 0x10);
+    let config = PipelineResolverConfig {
+        enable_tier2: false,
+        cache_dir: None,
+        async_graphics_compile: true,
+    };
+    let (dev, counters) = MockDevice::with_identity(gpl_features(), id);
+    let (tools, counts) = build_tools();
+    let resolver = match Tier1PipelineResolver::new(dev, Arc::new(tools), &config) {
+        Ok(r) => r,
+        Err(err) => panic!("resolver failed: {err}"),
+    };
+    assert!(
+        resolver
+            .apply_frame_boundary(None, HeadroomRegime::Tight)
+            .is_ok()
+    );
+
+    for idx in 1u8..=32 {
+        let gfx = SampleGraphicsInput::new(idx);
+        let stages = owned_stages(&gfx.stages());
+        resolver.hint_pipeline_registered(&Arc::new(gfx.desc), &stages);
     }
-    assert_eq!((accepted, rejected), (1, 63));
+    let (cs_desc, cs_bytes, cs_digest) = sample_compute_input(0xAA);
+    let cs_stage = uvr_gfx_core::StageBytecodeRef {
+        stage: ShaderStage::Compute,
+        digest: cs_digest,
+        bytes: &cs_bytes,
+    };
+    resolver.hint_pipeline_registered(&Arc::new(cs_desc), &owned_stages(&[cs_stage]));
 
-    let (compute_started_tx, compute_started_rx) = reply_channel();
-    let (compute_go_tx, compute_go_rx) = reply_channel();
-    let compute_accepted = pool.try_enqueue_warm_job(
-        CompileKey::Pipeline(PipelineCacheKind::Compute, digest(0xAA)),
-        CompilePriority::PsoRegistrationWarm,
-        true,
-        || {
-            Box::new(move || {
-                compute_started_tx.send(());
-                assert_eq!(compute_go_rx.recv(), Ok(()));
-                None
-            })
-        },
-    );
-    assert_eq!(compute_accepted, Ok(true));
-    assert_eq!(compute_started_rx.recv(), Ok(()));
-
-    let extra_compute = pool.try_enqueue_warm_job(
-        CompileKey::Pipeline(PipelineCacheKind::Compute, digest(0xAB)),
-        CompilePriority::PsoRegistrationWarm,
-        true,
-        || Box::new(|| None),
-    );
-    assert_eq!(extra_compute, Ok(false));
-
-    while_workers_fenced(&pool, 1, 0x98, || {
-        assert_eq!(spec_ran.load(Ordering::SeqCst), 0);
-    });
-    compute_go_tx.send(());
-    assert!(pool.flush_and_drain().is_ok());
-    assert_eq!(spec_ran.load(Ordering::SeqCst), 0);
-
-    let reused_spec = pool.try_enqueue_warm_job(
-        CompileKey::PsoStages(digest(0xAC)),
-        CompilePriority::SpeculativeGraphicsStageWarm,
-        false,
-        || Box::new(|| None),
-    );
-    assert_eq!(reused_spec, Ok(true));
-    assert!(pool.flush_and_drain().is_ok());
+    assert!(resolver.flush_and_persist_cache().is_ok());
+    assert_eq!(counters.snapshot().compute_created, 1);
+    assert_eq!(counts.emits.load(Ordering::SeqCst), 1);
+    assert_eq!(resolver_stats(&resolver).prewarm_completed, 1);
 }
 
 #[test]
-fn graphics_pso_registration_warms_memory_only_under_async_graphics_when_open() {
+fn graphics_pso_registration_persists_stages_without_observed_or_fast_links_when_open() {
     let temp = TempCacheDir::new("prewarm_async_gfx_open");
     let id = sample_identity(0xE2, 1);
     let config = PipelineResolverConfig {
@@ -457,10 +427,19 @@ fn graphics_pso_registration_warms_memory_only_under_async_graphics_when_open() 
             target_fingerprint: target_fp,
             compiler_fingerprint: compiler_fp,
         };
-        assert!(load_stage_artifact(&temp.path, &id, key).is_none());
+        assert!(load_stage_artifact(&temp.path, &id, key).is_some());
+        let skey = match stage_cache_key(
+            stage.stage,
+            stage.digest,
+            gfx.desc.root_argument_layout.as_ref(),
+        ) {
+            Ok(k) => k,
+            Err(err) => panic!("stage_cache_key failed: {err}"),
+        };
+        assert!(matches!(resolver.cache.get_lifted_stage(skey), Ok(None)));
     }
     let paths = cache_paths_for(&temp.path, &id);
-    assert!(!paths.stages_dir.exists());
+    assert!(paths.stages_dir.exists());
 
     let pipeline = match resolver.resolve_graphics(&gfx.desc, &gfx.variant, &stages) {
         Ok(r) => r,

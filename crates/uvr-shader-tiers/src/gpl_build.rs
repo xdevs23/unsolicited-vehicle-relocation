@@ -35,6 +35,12 @@ pub struct BuiltPipeline {
     pub metadata: PipelineMetadata,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LiftedIrRetention {
+    RetainInRam,
+    DiscardAfterEmit,
+}
+
 pub struct PipelineBuilder<'a> {
     pub device: &'a dyn GraphicsDevice,
     pub tools: &'a ShaderStageTools,
@@ -43,6 +49,7 @@ pub struct PipelineBuilder<'a> {
     pub compiler_fingerprint: ContentDigest,
     pub cache_dir: Option<&'a Path>,
     pub persist_stage_artifacts: bool,
+    pub(crate) lifted_ir_retention: LiftedIrRetention,
     pub gpl_active: bool,
     pub capture_tier2_template: bool,
     pub cache: &'a CacheStore,

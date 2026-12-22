@@ -15,9 +15,10 @@ use crate::cache::{
 };
 use crate::cache_actor::CacheStore;
 use crate::cache_actor_state::SeededStageArtifact;
-use crate::gpl_build::{BuiltPipeline, PipelineBuilder};
-use crate::keys::compute_pipeline_key;
+use crate::gpl_build::{BuiltPipeline, LiftedIrRetention, PipelineBuilder};
+use crate::keys::{compute_pipeline_key, pso_stage_set_key};
 use crate::observed_cache::ObservedPipelineEntry;
+use crate::registration_backlog::{RegistrationEntry, RegistrationTier};
 use crate::snapshot_worker::CacheSnapshotWorker;
 use crate::stage_cache::{StageArtifactKey, load_stage_artifact, stage_compiler_fingerprint};
 use crate::worker::{CompileJob, CompileKey, CompilePriority, CompileWorkerPool};
@@ -37,7 +38,10 @@ pub(crate) struct PrewarmContext {
 }
 
 impl PrewarmContext {
-    pub(crate) fn builder(&self, persist_stage_artifacts: bool) -> PipelineBuilder<'_> {
+    fn build_pipeline_builder(
+        &self,
+        lifted_ir_retention: LiftedIrRetention,
+    ) -> PipelineBuilder<'_> {
         PipelineBuilder {
             device: self.device.as_ref(),
             tools: self.tools.as_ref(),
@@ -45,11 +49,20 @@ impl PrewarmContext {
             target_fingerprint: self.target_fingerprint,
             compiler_fingerprint: self.compiler_fingerprint,
             cache_dir: self.cache_dir.as_deref(),
-            persist_stage_artifacts,
+            persist_stage_artifacts: true,
+            lifted_ir_retention,
             gpl_active: self.gpl_active,
             capture_tier2_template: self.enable_tier2,
             cache: &self.cache,
         }
+    }
+
+    pub(crate) fn live_builder(&self) -> PipelineBuilder<'_> {
+        self.build_pipeline_builder(LiftedIrRetention::RetainInRam)
+    }
+
+    pub(crate) fn background_builder(&self) -> PipelineBuilder<'_> {
+        self.build_pipeline_builder(LiftedIrRetention::DiscardAfterEmit)
     }
 
     pub(crate) fn schedule_snapshot_if_needed(&self, reason: &str) {
@@ -181,7 +194,7 @@ fn execute_observed_prewarm(
         loaded_stages.push((stage, stage_digest, artifact.raw_bytecode));
     }
 
-    let builder = ctx.builder(true);
+    let builder = ctx.background_builder();
     let built = match (kind, &entry.variant) {
         (PipelineCacheKind::Compute, None) => {
             let Some((stage, digest, bytes)) = loaded_stages
@@ -243,7 +256,6 @@ pub(crate) fn schedule_observed_prewarm(
             tertiary_rank,
             tier2_key: None,
             counts_as_prewarm_pipeline: true,
-            pso_warm_permit: None,
             work: Box::new(move || {
                 execute_observed_prewarm(&job_ctx, kind, pipe_key, &entry);
                 None
@@ -270,7 +282,10 @@ fn execute_compute_registration_warm(
         digest: stage_digest,
         bytes: bytecode,
     };
-    match ctx.builder(true).build_compute_pipeline(desc, stage_ref) {
+    match ctx
+        .background_builder()
+        .build_compute_pipeline(desc, stage_ref)
+    {
         Ok(pipeline) => ctx.insert_prewarmed(PipelineCacheKind::Compute, pipe_key, pipeline, false),
         Err(err) => {
             eprintln!(
@@ -287,13 +302,17 @@ fn execute_graphics_stage_registration_warm(
 ) {
     let stage_refs: Vec<StageBytecodeRef<'_>> =
         stages.iter().map(StageBytecodeOwned::as_ref).collect();
-    match ctx.builder(false).warm_pipeline_stages(
+    match ctx.background_builder().warm_pipeline_stages(
         &stage_refs,
         desc.root_argument_layout.as_ref(),
         desc.blend.uses_dual_src_blend(),
     ) {
-        Ok(())
-        | Err(GfxError::PipelineFailed {
+        Ok(()) => {
+            if ctx.cache.has_pending_stage_artifacts() {
+                ctx.schedule_snapshot_if_needed("after graphics stage registration warm");
+            }
+        }
+        Err(GfxError::PipelineFailed {
             reason:
                 PipelineErrorKind::ShaderCompilationFailed { .. }
                 | PipelineErrorKind::StageMismatch { .. }
@@ -308,8 +327,63 @@ fn execute_graphics_stage_registration_warm(
     }
 }
 
-pub(crate) fn schedule_pso_registration_hint(
+pub(crate) fn build_registration_compile_job(
     ctx: &PrewarmContext,
+    entry: RegistrationEntry,
+) -> Option<CompileJob> {
+    let key = entry.key;
+    let priority = entry.priority();
+    let job_ctx = ctx.clone();
+    match entry.tier {
+        RegistrationTier::Compute => {
+            let cs = entry
+                .stages
+                .into_iter()
+                .find(|s| s.stage == ShaderStage::Compute)?;
+            let pipe_key = key.digest();
+            let owned_desc = entry.desc;
+            let cs_digest = cs.digest;
+            let owned_bytes = cs.bytes;
+            Some(CompileJob {
+                key,
+                priority,
+                secondary_rank: 0,
+                tertiary_rank: 0,
+                tier2_key: None,
+                counts_as_prewarm_pipeline: true,
+                work: Box::new(move || {
+                    execute_compute_registration_warm(
+                        &job_ctx,
+                        pipe_key,
+                        &owned_desc,
+                        cs_digest,
+                        owned_bytes.as_ref(),
+                    );
+                    None
+                }),
+            })
+        }
+        RegistrationTier::Mesh | RegistrationTier::Graphics => {
+            let owned_desc = entry.desc;
+            let owned_stages = entry.stages;
+            Some(CompileJob {
+                key,
+                priority,
+                secondary_rank: 0,
+                tertiary_rank: 0,
+                tier2_key: None,
+                counts_as_prewarm_pipeline: false,
+                work: Box::new(move || {
+                    execute_graphics_stage_registration_warm(&job_ctx, &owned_desc, &owned_stages);
+                    None
+                }),
+            })
+        }
+    }
+}
+
+pub(crate) fn schedule_pso_registration_hint(
+    cache: &CacheStore,
     worker: &CompileWorkerPool,
     desc: &Arc<PipelineStateDescriptor>,
     stages: &[StageBytecodeOwned],
@@ -319,34 +393,16 @@ pub(crate) fn schedule_pso_registration_hint(
             return;
         };
         let pipe_key = compute_pipeline_key(desc, cs.digest);
-        if ctx
-            .cache
-            .has_published_pipeline(PipelineCacheKind::Compute, pipe_key)
-        {
+        if cache.has_published_pipeline(PipelineCacheKind::Compute, pipe_key) {
             return;
         }
-        let result = worker.try_enqueue_warm_job(
-            CompileKey::Pipeline(PipelineCacheKind::Compute, pipe_key),
-            CompilePriority::PsoRegistrationWarm,
-            true,
-            || {
-                let job_ctx = ctx.clone();
-                let owned_desc = Arc::clone(desc);
-                let cs_digest = cs.digest;
-                let owned_bytes = Arc::clone(&cs.bytes);
-                Box::new(move || {
-                    execute_compute_registration_warm(
-                        &job_ctx,
-                        pipe_key,
-                        &owned_desc,
-                        cs_digest,
-                        owned_bytes.as_ref(),
-                    );
-                    None
-                })
-            },
-        );
-        if let Err(err) = result {
+        let entry = RegistrationEntry {
+            key: CompileKey::Pipeline(PipelineCacheKind::Compute, pipe_key),
+            tier: RegistrationTier::Compute,
+            desc: Arc::clone(desc),
+            stages: vec![cs.clone()],
+        };
+        if let Err(err) = worker.register_pso_hint(entry) {
             eprintln!(
                 "uvr-shader-tiers: failed enqueueing compute registration prewarm for {pipe_key}: {err}"
             );
@@ -357,24 +413,34 @@ pub(crate) fn schedule_pso_registration_hint(
     if stages.is_empty() {
         return;
     }
-    let pso_digest = desc.pipeline_digest;
-    let result = worker.try_enqueue_warm_job(
-        CompileKey::PsoStages(pso_digest),
-        CompilePriority::SpeculativeGraphicsStageWarm,
-        false,
-        || {
-            let job_ctx = ctx.clone();
-            let owned_desc = Arc::clone(desc);
-            let owned_stages = stages.to_vec();
-            Box::new(move || {
-                execute_graphics_stage_registration_warm(&job_ctx, &owned_desc, &owned_stages);
-                None
-            })
-        },
-    );
-    if let Err(err) = result {
+    let stage_set_digest = match pso_stage_set_key(
+        desc.root_argument_layout.as_ref(),
+        desc.blend.uses_dual_src_blend(),
+        stages.iter().map(|s| (s.stage, s.digest)),
+    ) {
+        Ok(digest) => digest,
+        Err(err) => {
+            eprintln!(
+                "uvr-shader-tiers: failed hashing graphics stage set for {}: {err}",
+                desc.pipeline_digest
+            );
+            return;
+        }
+    };
+    let tier = match desc.kind {
+        PipelineKind::Mesh => RegistrationTier::Mesh,
+        PipelineKind::Graphics | PipelineKind::Compute => RegistrationTier::Graphics,
+    };
+    let entry = RegistrationEntry {
+        key: CompileKey::PsoStages(stage_set_digest),
+        tier,
+        desc: Arc::clone(desc),
+        stages: stages.to_vec(),
+    };
+    if let Err(err) = worker.register_pso_hint(entry) {
         eprintln!(
-            "uvr-shader-tiers: failed enqueueing graphics stage registration warm for {pso_digest}: {err}"
+            "uvr-shader-tiers: failed enqueueing graphics stage registration warm for {}: {err}",
+            desc.pipeline_digest
         );
     }
 }

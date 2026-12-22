@@ -75,7 +75,6 @@ fn run_compile_job(
     let CompileJob {
         key,
         tier2_key,
-        pso_warm_permit,
         work,
         ..
     } = job;
@@ -100,7 +99,6 @@ fn run_compile_job(
     };
     guard.disarmed = true;
     drop(guard);
-    drop(pso_warm_permit);
 
     if let Err(send_err) = weak_coord.tell(CoordMessage::JobFinished {
         worker_idx,

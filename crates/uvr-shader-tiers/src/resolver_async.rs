@@ -67,6 +67,7 @@ impl Tier1PipelineResolver {
             return self.resolve_graphics_sync_owned(desc, variant, stages);
         }
 
+        self.cancel_graphics_stage_backlog(desc, stages.iter().map(|s| (s.stage, s.digest)));
         let task = AsyncGraphicsCompileTask {
             ctx: self.prewarm_context(),
             tier2_submitter: self.worker.tier2_submitter(self.tier2_build_env()),
@@ -84,7 +85,6 @@ impl Tier1PipelineResolver {
             tertiary_rank: 0,
             tier2_key: None,
             counts_as_prewarm_pipeline: false,
-            pso_warm_permit: None,
             work: Box::new(move || {
                 execute_async_graphics_compile(task);
                 None
@@ -143,7 +143,7 @@ fn execute_async_graphics_compile(task: AsyncGraphicsCompileTask) {
     let stage_refs: Vec<StageBytecodeRef<'_>> =
         stages.iter().map(StageBytecodeOwned::as_ref).collect();
     let build_result = ctx
-        .builder(true)
+        .live_builder()
         .build_graphics_pipeline(&desc, &variant, &stage_refs);
     let observed = build_result
         .is_ok()

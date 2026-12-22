@@ -378,3 +378,25 @@ pub fn compute_pipeline_key(
     h = h.update(cs_digest.as_bytes());
     ContentDigest::from_bytes(*h.finalize().as_bytes())
 }
+
+pub fn pso_stage_set_key(
+    root_layout: Option<&RootArgumentLayout>,
+    dual_src_blend: bool,
+    stages: impl IntoIterator<Item = (ShaderStage, ContentDigest)>,
+) -> Result<ContentDigest, GfxError> {
+    let mut sorted: Vec<(u8, ContentDigest)> = stages
+        .into_iter()
+        .map(|(stage, digest)| (stage.rank(), digest))
+        .collect();
+    sorted.sort_unstable();
+    let mut hasher = blake3::Hasher::new();
+    let mut h = hasher.update(b"uvr-pso-stages-v1");
+    h = feed_root_argument_layout(h, root_layout)?;
+    h = feed_bool(h, dual_src_blend);
+    h = feed_len(h, sorted.len())?;
+    for (stage_rank, digest) in sorted {
+        h = feed_u8(h, stage_rank);
+        h = h.update(digest.as_bytes());
+    }
+    Ok(ContentDigest::from_bytes(*h.finalize().as_bytes()))
+}

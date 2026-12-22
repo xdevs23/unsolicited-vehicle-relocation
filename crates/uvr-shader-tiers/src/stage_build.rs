@@ -11,7 +11,7 @@ use uvr_shader_core::{IrModule, ResourceBinding, VertexInputSemantic};
 use crate::cache_actor::map_actor_ask_error;
 use crate::cache_actor_state::{SeededStageArtifact, SeededStageArtifactReply};
 use crate::compile::{CompiledStageEntry, LiftedStageEntry, emit_stage, lift_stage};
-use crate::gpl_build::PipelineBuilder;
+use crate::gpl_build::{LiftedIrRetention, PipelineBuilder};
 use crate::inline_samplers::{assign_pipeline_inline_samplers, plan_pipeline_inline_samplers};
 use crate::keys::{emitted_stage_cache_key, stage_cache_key};
 use crate::stage_cache::{
@@ -47,6 +47,9 @@ impl PipelineBuilder<'_> {
             return Ok(existing);
         }
         let lifted = Arc::new(lift_stage(self.tools, stage_ref, root_layout)?);
+        if self.lifted_ir_retention == LiftedIrRetention::DiscardAfterEmit {
+            return Ok(lifted);
+        }
         self.cache
             .insert_lifted_stage(key, lifted)
             .map_err(|err| map_actor_ask_error("cache", err))

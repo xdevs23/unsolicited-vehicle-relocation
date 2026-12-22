@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-use std::collections::VecDeque;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -10,15 +9,17 @@ use uvr_gfx_core::GraphicsDevice;
 
 use crate::cache_actor::CacheStore;
 use crate::cache_types::send_error_to_ask_error;
+use crate::prewarm::PrewarmContext;
+use crate::registration_backlog::RegistrationEntry;
 use crate::tier2_build::Tier2BuildEnv;
 use crate::worker_coord::CompileCoordinatorActor;
 use crate::worker_exec::{run_tier2_work, spawn_worker_actors};
 pub use crate::worker_types::{
-    CompileJob, CompileKey, CompilePriority, CompileWorkFn, CompletedTier2, HeadroomRegime,
-    Tier2Job, WorkerDrain, derive_pool_worker_count,
+    CompileJob, CompileKey, CompilePriority, CompletedTier2, HeadroomRegime, Tier2Job, WorkerDrain,
+    derive_pool_worker_count,
 };
 pub(crate) use crate::worker_types::{
-    CoordCounters, CoordMessage, JobOutcome, PsoWarmPermit, WarmPermitAcquisition, WorkerBuildMsg,
+    CoordCounters, CoordMessage, JobOutcome, WorkerBuildMsg, WorkerIdlePool,
     lower_current_thread_priority,
 };
 
@@ -33,7 +34,6 @@ fn build_tier2_compile_job(env: Tier2BuildEnv, job: Tier2Job) -> CompileJob {
         tertiary_rank,
         tier2_key: Some(key),
         counts_as_prewarm_pipeline: false,
-        pso_warm_permit: None,
         work: Box::new(move || Some(run_tier2_work(&env, &job))),
     }
 }
@@ -89,7 +89,6 @@ pub struct CompileWorkerPool {
     device: Arc<dyn GraphicsDevice>,
     coord: ActorHandle<CoordMessage>,
     workers: Vec<ActorHandle<WorkerBuildMsg>>,
-    warm_permits: Arc<AtomicU64>,
     counters: CoordCounters,
 }
 
@@ -104,8 +103,7 @@ impl CompileWorkerPool {
     ) -> Result<Self, SpawnError> {
         let count = worker_count.get();
         let workers = spawn_worker_actors(&device, count)?;
-        let idle_workers: VecDeque<usize> = (0..count).collect();
-        let warm_permits = Arc::new(AtomicU64::new(0));
+        let idle_workers = WorkerIdlePool::new(count);
         let counters = CoordCounters::default();
         let coord_device = Arc::clone(&device);
         let coord_workers = workers.clone();
@@ -139,7 +137,6 @@ impl CompileWorkerPool {
             device,
             coord,
             workers,
-            warm_permits,
             counters,
         })
     }
@@ -188,29 +185,25 @@ impl CompileWorkerPool {
         }
     }
 
-    pub fn try_enqueue_warm_job(
-        &self,
-        key: CompileKey,
-        priority: CompilePriority,
-        counts_as_prewarm_pipeline: bool,
-        build_work: impl FnOnce() -> CompileWorkFn,
-    ) -> Result<bool, AskError> {
-        let permit =
-            match PsoWarmPermit::try_acquire(&self.warm_permits, priority, self.workers.len()) {
-                WarmPermitAcquisition::Acquired(permit) => permit,
-                WarmPermitAcquisition::Exhausted => return Ok(false),
-            };
-        self.enqueue(CompileJob {
-            key,
-            priority,
-            secondary_rank: 0,
-            tertiary_rank: 0,
-            tier2_key: None,
-            counts_as_prewarm_pipeline,
-            pso_warm_permit: permit,
-            work: build_work(),
-        })?;
-        Ok(true)
+    pub(crate) fn set_prewarm_context(&self, ctx: PrewarmContext) -> Result<(), AskError> {
+        self.coord
+            .tell(CoordMessage::SetPrewarmContext(Box::new(ctx)))
+            .map_err(|err| send_error_to_ask_error(&err))
+    }
+
+    pub(crate) fn register_pso_hint(&self, entry: RegistrationEntry) -> Result<(), AskError> {
+        bump_enqueue_epoch(&self.counters.enqueue_epoch);
+        self.coord
+            .tell(CoordMessage::RegisterPsoHint {
+                entry: Box::new(entry),
+            })
+            .map_err(|err| send_error_to_ask_error(&err))
+    }
+
+    pub fn set_regime(&self, regime: HeadroomRegime) -> Result<(), AskError> {
+        self.coord
+            .tell(CoordMessage::SetRegime(regime))
+            .map_err(|err| send_error_to_ask_error(&err))
     }
 
     pub fn enqueue(&self, job: CompileJob) -> Result<(), AskError> {

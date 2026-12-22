@@ -3,8 +3,9 @@
 use std::collections::HashSet;
 
 use uvr_gfx_core::{
-    ContentDigest, FrameOptimizationReport, GfxError, GraphicsDevice, PipelineResolver,
-    PipelineTimestampSample, ResolvedPipeline, SubmissionTicket,
+    ContentDigest, FrameOptimizationReport, FramePaceSample, GfxError, GraphicsDevice,
+    PipelineResolver, PipelineStateDescriptor, PipelineTimestampSample, ResolvedPipeline,
+    ShaderStage, SubmissionTicket,
 };
 
 use crate::cache::{
@@ -15,6 +16,8 @@ use crate::cache_types::{
     ObservedPipelineInput, destroy_pipeline_handles, destroy_pipelines, map_actor_ask_error,
 };
 use crate::gpl_build::BuiltPipeline;
+use crate::headroom::read_cpu_ticks;
+use crate::keys::pso_stage_set_key;
 use crate::resolver::{Tier1PipelineResolver, TimestampQueryMode, map_snapshot_error};
 use crate::snapshot_worker::CacheSnapshotWorker;
 use crate::worker::{CompileKey, HeadroomRegime, Tier2Job};
@@ -152,6 +155,73 @@ impl Tier1PipelineResolver {
         )
     }
 
+    pub(crate) fn refresh_headroom_if_needed(&self) {
+        if !self.headroom.try_claim_non_present_probe() {
+            return;
+        }
+        let Some(cpu_sample) = read_cpu_ticks() else {
+            return;
+        };
+        if !self.headroom.check_or_seed_cpu_advance(cpu_sample) {
+            return;
+        }
+        let budget_snapshot = match self.device.refresh_memory_budgets() {
+            Ok(snapshot) => snapshot,
+            Err(err) => {
+                eprintln!(
+                    "uvr-shader-tiers: failed refreshing memory budgets during registration headroom check: {err}"
+                );
+                return;
+            }
+        };
+        let regime = self.headroom.evaluate_regime_with_samples(
+            FramePaceSample {
+                frame_duration_ns: None,
+                target_frame_ns: None,
+                latest_gpu_ticket: None,
+            },
+            budget_snapshot.budgets.is_some(),
+            budget_snapshot.pressure,
+            Some(cpu_sample),
+        );
+        if regime != HeadroomRegime::Boot
+            && let Err(err) = self.worker.set_regime(regime)
+        {
+            eprintln!(
+                "uvr-shader-tiers: failed updating compile headroom regime during registration: {err}"
+            );
+        }
+    }
+
+    pub(crate) fn cancel_graphics_stage_backlog(
+        &self,
+        desc: &PipelineStateDescriptor,
+        stages: impl IntoIterator<Item = (ShaderStage, ContentDigest)>,
+    ) {
+        match pso_stage_set_key(
+            desc.root_argument_layout.as_ref(),
+            desc.blend.uses_dual_src_blend(),
+            stages,
+        ) {
+            Ok(stage_set_digest) => {
+                if let Err(err) = self
+                    .worker
+                    .cancel_key(CompileKey::PsoStages(stage_set_digest))
+                {
+                    eprintln!(
+                        "uvr-shader-tiers: failed cancelling pending graphics stage warm for {stage_set_digest}: {err}"
+                    );
+                }
+            }
+            Err(err) => {
+                eprintln!(
+                    "uvr-shader-tiers: failed hashing graphics stage set for cancel {}: {err}",
+                    desc.pipeline_digest
+                );
+            }
+        }
+    }
+
     pub(crate) fn apply_frame_boundary_with_timings_at(
         &self,
         frame_index: u64,
@@ -159,6 +229,7 @@ impl Tier1PipelineResolver {
         regime: HeadroomRegime,
         device_timings: Vec<PipelineTimestampSample>,
     ) -> Result<FrameOptimizationReport, GfxError> {
+        self.headroom.mark_regime_observed();
         let headroom_available = matches!(regime, HeadroomRegime::Open { .. });
         let has_retiring = self.cache.has_retiring_pipelines();
         let completed_tickets = if has_retiring {

@@ -9,7 +9,9 @@ use uvr_actor::{ConsistentCell, ReplySender, reply_channel};
 use uvr_gfx_core::{ContentDigest, GraphicsDevice};
 
 use crate::cache_types::PipelineCacheKind;
+use crate::registration_backlog::{RegistrationBacklog, RegistrationEntry, RegistrationTier};
 use crate::tests_boot_prewarm::while_workers_fenced;
+use crate::tests_fixtures::{SampleGraphicsInput, owned_stages, sample_compute_input};
 use crate::tests_mock::MockDevice;
 use crate::worker::{CompileJob, CompileKey, CompilePriority, CompileWorkerPool, HeadroomRegime};
 
@@ -50,7 +52,6 @@ pub(crate) fn task_job(
         tertiary_rank: 0,
         tier2_key: None,
         counts_as_prewarm_pipeline,
-        pso_warm_permit: None,
         work: Box::new(move || {
             work();
             None
@@ -321,58 +322,68 @@ fn boot_and_tight_regimes_gate_lanes_and_lower_worker_priority() {
 }
 
 #[test]
-fn atomic_pso_warm_cap_blocks_burst_and_releases_permits_on_completion() {
-    let pool = spawn_pool(2);
-    assert!(pool.set_regime_and_drain(HeadroomRegime::Tight).is_ok());
+fn registration_backlog_retains_burst_and_deduplicates_without_dropping() {
+    let mut backlog = RegistrationBacklog::default();
+    let gfx = SampleGraphicsInput::new(1);
+    let gfx_stages = owned_stages(&gfx.stages());
+    let gfx_desc = Arc::new(gfx.desc);
 
     let mut accepted = 0usize;
-    let mut rejected = 0usize;
-    let executed = Arc::new(AtomicUsize::new(0));
-    let (done_tx, done_rx) = reply_channel();
-    let mut first_done_tx = Some(done_tx);
     for idx in 0u16..500 {
         let mut bytes = [0u8; 32];
         bytes[0..2].copy_from_slice(&idx.to_le_bytes());
-        let done = Arc::clone(&executed);
-        match pool.try_enqueue_warm_job(
-            CompileKey::PsoStages(ContentDigest::from_bytes(bytes)),
-            CompilePriority::SpeculativeGraphicsStageWarm,
-            false,
-            || {
-                let notify = first_done_tx.take();
-                Box::new(move || {
-                    assert!(done.fetch_add(1, Ordering::SeqCst) < usize::MAX);
-                    if let Some(tx) = notify {
-                        tx.send(());
-                    }
-                    None
-                })
-            },
-        ) {
-            Ok(true) => accepted += 1,
-            Ok(false) => rejected += 1,
-            Err(err) => panic!("try_enqueue_warm_job failed: {err}"),
+        let entry = RegistrationEntry {
+            key: CompileKey::PsoStages(ContentDigest::from_bytes(bytes)),
+            tier: RegistrationTier::Graphics,
+            desc: Arc::clone(&gfx_desc),
+            stages: gfx_stages.clone(),
+        };
+        if backlog.push(entry) {
+            accepted += 1;
         }
     }
-    assert_eq!(accepted, 1);
-    assert_eq!(rejected, 499);
+    assert_eq!(accepted, 500);
+    assert!(!backlog.is_empty());
 
-    assert!(
-        pool.set_regime_and_drain(HeadroomRegime::Open { concurrency: 2 })
-            .is_ok()
-    );
-    assert_eq!(done_rx.recv(), Ok(()));
-    assert!(pool.flush_and_drain().is_ok());
-    assert_eq!(executed.load(Ordering::SeqCst), 1);
+    let duplicate = RegistrationEntry {
+        key: CompileKey::PsoStages(ContentDigest::from_bytes([0u8; 32])),
+        tier: RegistrationTier::Graphics,
+        desc: Arc::clone(&gfx_desc),
+        stages: gfx_stages,
+    };
+    assert!(!backlog.push(duplicate));
 
-    let after = pool.try_enqueue_warm_job(
-        CompileKey::PsoStages(digest(0xEE)),
-        CompilePriority::SpeculativeGraphicsStageWarm,
-        false,
-        || Box::new(|| None),
-    );
-    assert_eq!(after, Ok(true));
-    assert!(pool.flush_and_drain().is_ok());
+    let (cs_desc, cs_bytes, cs_digest) = sample_compute_input(9);
+    let cs_stage = uvr_gfx_core::StageBytecodeRef {
+        stage: uvr_gfx_core::ShaderStage::Compute,
+        digest: cs_digest,
+        bytes: &cs_bytes,
+    };
+    assert!(backlog.push(RegistrationEntry {
+        key: CompileKey::Pipeline(PipelineCacheKind::Compute, digest(0xCC)),
+        tier: RegistrationTier::Compute,
+        desc: Arc::new(cs_desc),
+        stages: owned_stages(&[cs_stage]),
+    }));
+
+    let mut popped_compute = 0usize;
+    while backlog
+        .pop_for_priority(CompilePriority::PsoRegistrationWarm)
+        .is_some()
+    {
+        popped_compute += 1;
+    }
+    assert_eq!(popped_compute, 1);
+
+    let mut popped_gfx = 0usize;
+    while backlog
+        .pop_for_priority(CompilePriority::SpeculativeGraphicsStageWarm)
+        .is_some()
+    {
+        popped_gfx += 1;
+    }
+    assert_eq!(popped_gfx, 500);
+    assert!(backlog.is_empty());
 }
 
 #[test]

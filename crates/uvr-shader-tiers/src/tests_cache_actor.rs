@@ -25,7 +25,7 @@ use crate::cache::{
 use crate::cache_actor::CacheStore;
 use crate::cost_model::{IrCharacteristics, Tier2Key};
 use crate::disk_cache::{StartupCacheData, Tier2Strategy};
-use crate::gpl_build::PipelineBuilder;
+use crate::gpl_build::{LiftedIrRetention, PipelineBuilder};
 use crate::tests_fixtures::{SampleGraphicsInput, build_tools, gpl_features, sample_identity};
 use crate::tests_mock::MockDevice;
 use crate::tier2_build::build_graphics_tier2_template;
@@ -351,6 +351,7 @@ fn insert_failure_after_cache_stop_destroys_fresh_handles_without_leaks() {
             compiler_fingerprint: ContentDigest::default(),
             cache_dir: None,
             persist_stage_artifacts: false,
+            lifted_ir_retention: LiftedIrRetention::RetainInRam,
             gpl_active: true,
             capture_tier2_template: false,
             cache: &cache,

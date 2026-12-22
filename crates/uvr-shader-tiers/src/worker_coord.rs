@@ -1,47 +1,35 @@
 // SPDX-License-Identifier: MIT
 
-use std::cmp::Reverse;
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::BTreeMap;
 use std::mem;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::Ordering;
 
 use uvr_actor::{Actor, ActorHandle, Flow, ReplySender, WeakActorHandle};
 use uvr_gfx_core::GraphicsDevice;
 
 use crate::cost_model::Tier2Key;
+use crate::prewarm::{PrewarmContext, build_registration_compile_job};
+use crate::registration_backlog::{RegistrationBacklog, RegistrationEntry};
 use crate::worker_types::{
     CompileJob, CompileKey, CompilePriority, CompletedTier2, CoordCounters, CoordMessage,
-    HeadroomRegime, JobOutcome, WorkerBuildMsg, WorkerDrain,
+    HeadroomRegime, JobOutcome, PendingCompileQueue, WorkerBuildMsg, WorkerDrain, WorkerIdlePool,
+    send_first_or_default,
 };
-
-type PriorityOrderKey = (Reverse<u64>, Reverse<u64>, CompileKey);
 
 struct InFlightEntry {
     priority: CompilePriority,
     has_tier2: bool,
 }
 
-fn increment_counter(counter: &AtomicU64, label: &str) {
-    if counter.fetch_add(1, Ordering::Release) == u64::MAX {
-        eprintln!("uvr-shader-tiers: {label} counter wrapped");
-    }
-}
-
-fn send_first_or_default<T: Default>(waiters: impl IntoIterator<Item = ReplySender<T>>, value: T) {
-    let mut first = Some(value);
-    for reply in waiters {
-        reply.send(first.take().unwrap_or_default());
-    }
-}
-
 pub(crate) struct CompileCoordinatorActor {
     device: Arc<dyn GraphicsDevice>,
     workers: Vec<ActorHandle<WorkerBuildMsg>>,
-    idle_workers: VecDeque<usize>,
+    idle_workers: WorkerIdlePool,
     weak_self: WeakActorHandle<CoordMessage>,
-    pending: BTreeMap<CompileKey, CompileJob>,
-    priority_queues: [BTreeSet<PriorityOrderKey>; CompilePriority::COUNT],
+    pending: PendingCompileQueue,
+    backlog: RegistrationBacklog,
+    prewarm_ctx: Option<PrewarmContext>,
     in_flight: BTreeMap<CompileKey, InFlightEntry>,
     counters: CoordCounters,
     processed_enqueues: u64,
@@ -58,7 +46,7 @@ impl CompileCoordinatorActor {
     pub(crate) fn new(
         device: Arc<dyn GraphicsDevice>,
         workers: Vec<ActorHandle<WorkerBuildMsg>>,
-        idle_workers: VecDeque<usize>,
+        idle_workers: WorkerIdlePool,
         weak_self: WeakActorHandle<CoordMessage>,
         counters: CoordCounters,
     ) -> Self {
@@ -67,8 +55,9 @@ impl CompileCoordinatorActor {
             workers,
             idle_workers,
             weak_self,
-            pending: BTreeMap::new(),
-            priority_queues: std::array::from_fn(|_| BTreeSet::new()),
+            pending: PendingCompileQueue::new(),
+            backlog: RegistrationBacklog::default(),
+            prewarm_ctx: None,
             in_flight: BTreeMap::new(),
             counters,
             processed_enqueues: 0,
@@ -82,45 +71,24 @@ impl CompileCoordinatorActor {
         }
     }
 
-    const fn order_key(job: &CompileJob) -> PriorityOrderKey {
-        (
-            Reverse(job.secondary_rank),
-            Reverse(job.tertiary_rank),
-            job.key,
-        )
-    }
-
-    fn insert_pending(&mut self, job: CompileJob) {
-        let ord = Self::order_key(&job);
-        let lane = job.priority.dispatch_index();
-        self.priority_queues[lane].extend([ord]);
-        self.pending.extend([(job.key, job)]);
-    }
-
-    fn remove_pending(&mut self, key: CompileKey) -> Option<CompileJob> {
-        let job = self.pending.remove(&key)?;
-        let ord = Self::order_key(&job);
-        if !self.priority_queues[job.priority.dispatch_index()].remove(&ord) {
-            eprintln!(
-                "uvr-shader-tiers: compile job {} missing from priority queue",
-                key.digest()
-            );
-        }
-        Some(job)
-    }
-
     fn clear_pending(&mut self) {
-        let cleared = mem::take(&mut self.pending);
-        for queue in &mut self.priority_queues {
-            queue.clear();
-        }
-        for (_, job) in cleared {
+        for (_, job) in self.pending.clear() {
             if job.priority == CompilePriority::UrgentAsyncDraw {
-                increment_counter(
-                    &self.counters.async_graphics_cancelled,
-                    "async graphics cancelled",
-                );
+                self.counters.record_async_graphics_cancelled();
             }
+        }
+    }
+
+    fn clear_backlog(&mut self) {
+        let dropped_compute = self.backlog.clear();
+        self.counters.decrement_prewarm_queued_by(dropped_compute);
+    }
+
+    fn cancel_backlog_key(&mut self, key: CompileKey) {
+        if let Some(tier) = self.backlog.cancel(key)
+            && tier.counts_as_prewarm_pipeline()
+        {
+            self.counters.decrement_prewarm_queued_by(1);
         }
     }
 
@@ -133,38 +101,69 @@ impl CompileCoordinatorActor {
     }
 
     fn drop_pending_speculative_graphics(&mut self) {
-        let lane = CompilePriority::SpeculativeGraphicsStageWarm.dispatch_index();
-        for (_, _, key) in mem::take(&mut self.priority_queues[lane]) {
-            if let Some(job) = self.pending.remove(&key) {
-                self.decrement_prewarm_queued(&job);
-                drop(job);
+        for job in self
+            .pending
+            .drain_lane(CompilePriority::SpeculativeGraphicsStageWarm)
+        {
+            if job.counts_as_prewarm_pipeline {
+                self.counters.decrement_prewarm_queued_by(1);
             }
+            drop(job);
         }
+        self.backlog.drop_speculative();
     }
 
     fn record_job_queued(&self, job: &CompileJob) {
         if job.counts_as_prewarm_pipeline {
-            increment_counter(&self.counters.prewarm_queued, "prewarm queued");
+            self.counters.record_prewarm_queued();
         }
         if job.priority == CompilePriority::UrgentAsyncDraw {
-            increment_counter(
-                &self.counters.async_graphics_queued,
-                "async graphics queued",
-            );
+            self.counters.record_async_graphics_queued();
         }
     }
 
-    fn decrement_prewarm_queued(&self, job: &CompileJob) {
-        if job.counts_as_prewarm_pipeline
-            && self
-                .counters
-                .prewarm_queued
-                .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
-                    cur.checked_sub(1)
-                })
-                .is_err()
+    fn register_pso_hint(&mut self, entry: RegistrationEntry) {
+        if self.shutting_down
+            || (!self.flush_waiters.is_empty()
+                && entry.priority() == CompilePriority::SpeculativeGraphicsStageWarm)
+            || self.pending.contains_key(&entry.key)
+            || self.in_flight.contains_key(&entry.key)
         {
-            eprintln!("uvr-shader-tiers: prewarm queued counter underflowed");
+            return;
+        }
+        let counts_as_prewarm = entry.tier.counts_as_prewarm_pipeline();
+        if self.backlog.push(entry) && counts_as_prewarm {
+            self.counters.record_prewarm_queued();
+        }
+    }
+
+    fn merge_existing_pending(&mut self, mut prev: CompileJob, job: CompileJob) {
+        if job.tier2_key.is_some() && prev.tier2_key.is_none() {
+            if prev.counts_as_prewarm_pipeline {
+                self.counters.decrement_prewarm_queued_by(1);
+            }
+            if prev.priority == CompilePriority::UrgentAsyncDraw {
+                self.counters.record_async_graphics_cancelled();
+            }
+            self.pending.insert(job);
+        } else if job.priority == CompilePriority::UrgentAsyncDraw
+            && prev.priority != CompilePriority::UrgentAsyncDraw
+        {
+            if prev.counts_as_prewarm_pipeline {
+                self.counters.decrement_prewarm_queued_by(1);
+            }
+            let mut promoted = job;
+            promoted.secondary_rank = prev.secondary_rank.max(promoted.secondary_rank);
+            promoted.tertiary_rank = prev.tertiary_rank.max(promoted.tertiary_rank);
+            self.record_job_queued(&promoted);
+            self.pending.insert(promoted);
+        } else {
+            if job.priority > prev.priority {
+                prev.priority = job.priority;
+            }
+            prev.secondary_rank = prev.secondary_rank.max(job.secondary_rank);
+            prev.tertiary_rank = prev.tertiary_rank.max(job.tertiary_rank);
+            self.pending.insert(prev);
         }
     }
 
@@ -180,38 +179,13 @@ impl CompileCoordinatorActor {
         {
             return;
         }
+        self.cancel_backlog_key(job.key);
         if let Some(existing) = self.pending.get(&job.key) {
             if existing.tier2_key.is_some() && job.tier2_key.is_none() {
                 return;
             }
-            let Some(mut prev) = self.remove_pending(job.key) else {
-                return;
-            };
-            if job.tier2_key.is_some() && prev.tier2_key.is_none() {
-                self.decrement_prewarm_queued(&prev);
-                if prev.priority == CompilePriority::UrgentAsyncDraw {
-                    increment_counter(
-                        &self.counters.async_graphics_cancelled,
-                        "async graphics cancelled",
-                    );
-                }
-                self.insert_pending(job);
-            } else if job.priority == CompilePriority::UrgentAsyncDraw
-                && prev.priority != CompilePriority::UrgentAsyncDraw
-            {
-                self.decrement_prewarm_queued(&prev);
-                let mut promoted = job;
-                promoted.secondary_rank = prev.secondary_rank.max(promoted.secondary_rank);
-                promoted.tertiary_rank = prev.tertiary_rank.max(promoted.tertiary_rank);
-                self.record_job_queued(&promoted);
-                self.insert_pending(promoted);
-            } else {
-                if job.priority > prev.priority {
-                    prev.priority = job.priority;
-                }
-                prev.secondary_rank = prev.secondary_rank.max(job.secondary_rank);
-                prev.tertiary_rank = prev.tertiary_rank.max(job.tertiary_rank);
-                self.insert_pending(prev);
+            if let Some(prev) = self.pending.remove(job.key) {
+                self.merge_existing_pending(prev, job);
             }
             return;
         }
@@ -224,7 +198,23 @@ impl CompileCoordinatorActor {
             }
         }
         self.record_job_queued(&job);
-        self.insert_pending(job);
+        self.pending.insert(job);
+    }
+
+    fn pop_backlog_job(&mut self, priority: CompilePriority) -> Option<CompileJob> {
+        let ctx = self.prewarm_ctx.as_ref()?;
+        while let Some(entry) = self.backlog.pop_for_priority(priority) {
+            let counts_as_prewarm = entry.tier.counts_as_prewarm_pipeline();
+            if !self.in_flight.contains_key(&entry.key)
+                && let Some(job) = build_registration_compile_job(ctx, entry)
+            {
+                return Some(job);
+            }
+            if counts_as_prewarm {
+                self.counters.decrement_prewarm_queued_by(1);
+            }
+        }
+        None
     }
 
     fn pop_next_eligible(&mut self) -> Option<CompileJob> {
@@ -246,13 +236,14 @@ impl CompileCoordinatorActor {
             if lane_active >= limit {
                 continue;
             }
-            let lane = priority.dispatch_index();
-            let eligible_key = self.priority_queues[lane]
-                .iter()
-                .find(|(_, _, key)| !self.in_flight.contains_key(key))
-                .map(|(_, _, key)| *key);
-            if let Some(key) = eligible_key {
-                return self.remove_pending(key);
+            if let Some(job) = self
+                .pending
+                .pop_eligible(priority, |key| self.in_flight.contains_key(&key))
+            {
+                return Some(job);
+            }
+            if let Some(job) = self.pop_backlog_job(priority) {
+                return Some(job);
             }
         }
         None
@@ -264,8 +255,8 @@ impl CompileCoordinatorActor {
             let Some(job) = self.pop_next_eligible() else {
                 break;
             };
-            let Some(worker_idx) = self.idle_workers.pop_front() else {
-                self.insert_pending(job);
+            let Some(worker_idx) = self.idle_workers.take(job.priority) else {
+                self.pending.insert(job);
                 break;
             };
             let key = job.key;
@@ -293,28 +284,52 @@ impl CompileCoordinatorActor {
                         key.digest()
                     );
                 }
-                self.idle_workers.push_back(worker_idx);
+                self.idle_workers.return_worker(worker_idx);
                 if let Some(t2_key) = tier2_key {
                     self.failed_keys.push(t2_key);
                 }
                 if priority == CompilePriority::UrgentAsyncDraw {
-                    increment_counter(
-                        &self.counters.async_graphics_failed,
-                        "async graphics failed",
-                    );
+                    self.counters.record_async_graphics_failed();
                 }
             }
         }
     }
 
     fn drain_pending_tier2_keys(&mut self) -> Vec<Tier2Key> {
-        let keys: Vec<Tier2Key> = self
-            .pending
-            .values()
-            .filter_map(|job| job.tier2_key)
-            .collect();
+        let keys = self.pending.tier2_keys();
         self.clear_pending();
         keys
+    }
+
+    fn handle_job_finished(
+        &mut self,
+        worker_idx: usize,
+        key: CompileKey,
+        tier2_key: Option<Tier2Key>,
+        outcome: JobOutcome,
+    ) {
+        let finished = self.in_flight.remove(&key);
+        if finished.is_none() {
+            eprintln!(
+                "uvr-shader-tiers: finished compile job {} not tracked",
+                key.digest()
+            );
+        }
+        self.idle_workers.return_worker(worker_idx);
+        match outcome {
+            JobOutcome::Tier2Built(completed) => self.ready_swaps.push(*completed),
+            JobOutcome::Tier2Failed(failed_key) => self.failed_keys.push(failed_key),
+            JobOutcome::TaskDone => {}
+            JobOutcome::Panicked => {
+                if let Some(t2_key) = tier2_key {
+                    self.failed_keys.push(t2_key);
+                }
+                if finished.is_some_and(|entry| entry.priority == CompilePriority::UrgentAsyncDraw)
+                {
+                    self.counters.record_async_graphics_failed();
+                }
+            }
+        }
     }
 
     fn resolve_waiters(&mut self) -> Flow {
@@ -333,7 +348,6 @@ impl CompileCoordinatorActor {
             send_first_or_default(self.shutdown_waiters.drain(..), ready);
             return Flow::Stop;
         }
-
         if self.in_flight.is_empty() && !self.cancel_waiters.is_empty() {
             let mut extra_cancelled = self.drain_pending_tier2_keys();
             let waiters = mem::take(&mut self.cancel_waiters);
@@ -347,15 +361,18 @@ impl CompileCoordinatorActor {
                 reply.send(drain);
             }
         }
-
         self.maybe_dispatch_next();
-
-        if self.in_flight.is_empty() && self.pending.is_empty() && !self.flush_waiters.is_empty() {
+        if self.in_flight.is_empty()
+            && self.pending.is_empty()
+            && self.backlog.is_empty()
+            && !self.flush_waiters.is_empty()
+        {
             let waiters = mem::take(&mut self.flush_waiters);
             let drain = self.take_drain();
             send_first_or_default(waiters, drain);
         }
         let idle_epoch = if self.pending.is_empty()
+            && self.backlog.is_empty()
             && self.in_flight.is_empty()
             && self.ready_swaps.is_empty()
             && self.failed_keys.is_empty()
@@ -376,6 +393,11 @@ impl Actor for CompileCoordinatorActor {
 
     fn handle(&mut self, message: Self::Message) -> Flow {
         match message {
+            CoordMessage::SetPrewarmContext(ctx) => self.prewarm_ctx = Some(*ctx),
+            CoordMessage::RegisterPsoHint { entry } => {
+                self.processed_enqueues = self.processed_enqueues.wrapping_add(1);
+                self.register_pso_hint(*entry);
+            }
             CoordMessage::Enqueue(job) => {
                 self.processed_enqueues = self.processed_enqueues.wrapping_add(1);
                 self.enqueue_job(*job);
@@ -390,20 +412,25 @@ impl Actor for CompileCoordinatorActor {
                 if self.pending.get(&key).is_some_and(|job| {
                     job.tier2_key.is_none() && job.priority != CompilePriority::UrgentAsyncDraw
                 }) {
-                    let removed = self.remove_pending(key);
-                    drop(removed);
+                    drop(self.pending.remove(key));
                 }
+                self.cancel_backlog_key(key);
             }
+            CoordMessage::SetRegime(regime) => self.regime = regime,
             CoordMessage::SetRegimeAndDrain { regime, reply } => {
                 self.regime = regime;
                 reply.send(self.take_drain());
             }
             CoordMessage::FlushAndDrain { reply } => {
                 self.drop_pending_speculative_graphics();
+                if self.prewarm_ctx.is_none() {
+                    self.clear_backlog();
+                }
                 self.flush_waiters.push(reply);
             }
             CoordMessage::CancelPendingAndWait { reply } => {
                 self.regime = HeadroomRegime::Tight;
+                self.clear_backlog();
                 let cancelled = self.drain_pending_tier2_keys();
                 self.cancel_waiters.push((cancelled, reply));
             }
@@ -412,37 +439,12 @@ impl Actor for CompileCoordinatorActor {
                 key,
                 tier2_key,
                 outcome,
-            } => {
-                let finished = self.in_flight.remove(&key);
-                if finished.is_none() {
-                    eprintln!(
-                        "uvr-shader-tiers: finished compile job {} not tracked",
-                        key.digest()
-                    );
-                }
-                self.idle_workers.push_back(worker_idx);
-                match outcome {
-                    JobOutcome::Tier2Built(completed) => self.ready_swaps.push(*completed),
-                    JobOutcome::Tier2Failed(failed_key) => self.failed_keys.push(failed_key),
-                    JobOutcome::TaskDone => {}
-                    JobOutcome::Panicked => {
-                        if let Some(t2_key) = tier2_key {
-                            self.failed_keys.push(t2_key);
-                        }
-                        if finished
-                            .is_some_and(|entry| entry.priority == CompilePriority::UrgentAsyncDraw)
-                        {
-                            increment_counter(
-                                &self.counters.async_graphics_failed,
-                                "async graphics failed",
-                            );
-                        }
-                    }
-                }
-            }
+            } => self.handle_job_finished(worker_idx, key, tier2_key, outcome),
             CoordMessage::Shutdown { reply } => {
                 self.shutting_down = true;
                 self.clear_pending();
+                self.clear_backlog();
+                self.prewarm_ctx = None;
                 self.shutdown_waiters.push(reply);
             }
         }
@@ -450,6 +452,8 @@ impl Actor for CompileCoordinatorActor {
     }
 
     fn on_stop(&mut self) {
+        self.clear_backlog();
+        self.prewarm_ctx = None;
         for item in self.ready_swaps.drain(..) {
             if let Err(err) = self.device.destroy_pipeline(item.handle) {
                 eprintln!(

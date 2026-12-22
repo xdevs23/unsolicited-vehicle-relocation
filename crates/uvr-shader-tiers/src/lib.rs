@@ -20,6 +20,7 @@ mod keys;
 mod layout_desc;
 mod observed_cache;
 mod prewarm;
+mod registration_backlog;
 mod resolver;
 mod resolver_async;
 mod resolver_ops;
@@ -60,6 +61,8 @@ mod tests_fixtures;
 #[cfg(test)]
 mod tests_global_va;
 #[cfg(test)]
+mod tests_headroom;
+#[cfg(test)]
 mod tests_inline_samplers;
 #[cfg(test)]
 mod tests_inline_samplers_cache;
@@ -73,6 +76,8 @@ mod tests_mock_actor;
 mod tests_observed_cache;
 #[cfg(test)]
 mod tests_prewarm;
+#[cfg(test)]
+mod tests_registration_backlog;
 #[cfg(test)]
 mod tests_resource_heap;
 #[cfg(test)]

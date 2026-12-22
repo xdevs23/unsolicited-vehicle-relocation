@@ -156,10 +156,10 @@ fn headroom_enforces_frame_baseline_memory_pressure_and_cpu_core_idle() {
         eval_regime(&mut tracker, None, Some(16_666_667), false, nom, zero_cpu),
         HeadroomRegime::Boot
     );
-    assert_eq!(
+    assert!(matches!(
         eval_regime(&mut tracker, Some(10_000_000), None, false, nom, full_idle),
-        HeadroomRegime::Tight
-    );
+        HeadroomRegime::Open { .. }
+    ));
     assert!(matches!(
         eval_regime(&mut tracker, Some(9_000_000), None, false, nom, full_idle),
         HeadroomRegime::Open { .. }

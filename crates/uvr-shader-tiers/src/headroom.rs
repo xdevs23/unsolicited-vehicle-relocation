@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: MIT
 
+use std::num::NonZeroU64;
+use std::time::{Duration, Instant};
+
 use procfs::CurrentSI;
 use uvr_actor::{ConsistentCell, default_parallelism};
 use uvr_gfx_core::{FramePaceSample, MemoryPressure};
@@ -75,6 +78,27 @@ const fn is_memory_ok(budgets_reported: bool, pressure: Option<MemoryPressure>) 
     }
 }
 
+const fn is_frame_within_pace(
+    frame_duration_ns: Option<NonZeroU64>,
+    target_frame_ns: Option<NonZeroU64>,
+    prior_baseline_ns: Option<u64>,
+) -> bool {
+    match (frame_duration_ns, target_frame_ns) {
+        (Some(dur), Some(target)) => dur.get() <= target.get(),
+        (Some(dur), None) => match prior_baseline_ns {
+            None => true,
+            Some(baseline) => dur.get() <= baseline.saturating_add(baseline / 4),
+        },
+        (None, _) => true,
+    }
+}
+
+fn os_clock_tick_period() -> Duration {
+    let ticks_per_sec = rustix::param::clock_ticks_per_second().max(1);
+    let nanos = Duration::from_secs(1).as_nanos() / u128::from(ticks_per_sec);
+    Duration::from_nanos(u64::try_from(nanos).unwrap_or(1).max(1))
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct HeadroomTracker {
     prev_cpu: Option<CpuTickSample>,
@@ -92,6 +116,16 @@ impl HeadroomTracker {
             last_idle_cores: None,
             cores: u64::try_from(cores).unwrap_or(u64::MAX),
             frame_baseline_ns: None,
+        }
+    }
+
+    pub fn check_or_seed_cpu_advance(&mut self, curr: CpuTickSample) -> bool {
+        match self.prev_cpu {
+            None => {
+                self.prev_cpu = Some(curr);
+                false
+            }
+            Some(prev) => curr.total.saturating_sub(prev.total) > 0,
         }
     }
 
@@ -127,15 +161,15 @@ impl HeadroomTracker {
             });
         }
         let memory_ok = is_memory_ok(budgets_reported, pressure);
+        let frame_ok = is_frame_within_pace(
+            sample.frame_duration_ns,
+            sample.target_frame_ns,
+            prior_baseline_ns,
+        );
         let Some(curr_cpu) = cpu_sample else {
             if !memory_ok {
                 return HeadroomRegime::Tight;
             }
-            let frame_ok = match (sample.frame_duration_ns, sample.target_frame_ns) {
-                (Some(dur), Some(target)) => dur.get() <= target.get(),
-                (Some(dur), None) => prior_baseline_ns.is_none_or(|b| dur.get() <= b),
-                (None, _) => prior_baseline_ns.is_none(),
-            };
             return if frame_ok {
                 HeadroomRegime::Open { concurrency: 1 }
             } else {
@@ -150,11 +184,6 @@ impl HeadroomTracker {
         let Some(idle_cores) = idle_cores_opt else {
             return HeadroomRegime::Boot;
         };
-        let frame_ok = match (sample.frame_duration_ns, sample.target_frame_ns) {
-            (Some(dur), Some(target)) => dur.get() <= target.get(),
-            (Some(dur), None) => prior_baseline_ns.is_some_and(|b| dur.get() <= b),
-            (None, _) => false,
-        };
         if frame_ok && idle_cores >= 1 {
             HeadroomRegime::Open {
                 concurrency: idle_cores,
@@ -165,16 +194,62 @@ impl HeadroomTracker {
     }
 }
 
+#[derive(Clone, Copy)]
+struct HeadroomMonitorState {
+    tracker: HeadroomTracker,
+    last_probe_at: Option<Instant>,
+}
+
 pub struct HeadroomMonitor {
-    state: ConsistentCell<HeadroomTracker>,
+    tick_period: Duration,
+    state: ConsistentCell<HeadroomMonitorState>,
 }
 
 impl HeadroomMonitor {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            state: ConsistentCell::new(HeadroomTracker::new()),
+            tick_period: os_clock_tick_period(),
+            state: ConsistentCell::new(HeadroomMonitorState {
+                tracker: HeadroomTracker::new(),
+                last_probe_at: None,
+            }),
         }
+    }
+
+    pub fn mark_regime_observed(&self) {
+        let now = Instant::now();
+        self.state.modify(|current| {
+            let mut next = *current;
+            next.last_probe_at = Some(now);
+            (next, ())
+        });
+    }
+
+    #[must_use]
+    pub fn try_claim_non_present_probe(&self) -> bool {
+        let now = Instant::now();
+        let tick_period = self.tick_period;
+        self.state.modify(|current| {
+            let due = current
+                .last_probe_at
+                .is_none_or(|prev| now.saturating_duration_since(prev) >= tick_period);
+            if !due {
+                return (*current, false);
+            }
+            let mut next = *current;
+            next.last_probe_at = Some(now);
+            (next, true)
+        })
+    }
+
+    #[must_use]
+    pub fn check_or_seed_cpu_advance(&self, curr: CpuTickSample) -> bool {
+        self.state.modify(|current| {
+            let mut next = *current;
+            let advanced = next.tracker.check_or_seed_cpu_advance(curr);
+            (next, advanced)
+        })
     }
 
     #[must_use]
@@ -185,10 +260,16 @@ impl HeadroomMonitor {
         pressure: Option<MemoryPressure>,
         cpu_sample: Option<CpuTickSample>,
     ) -> HeadroomRegime {
+        let now = Instant::now();
         self.state.modify(|current| {
             let mut next = *current;
-            let regime =
-                next.evaluate_regime_with_samples(sample, budgets_reported, pressure, cpu_sample);
+            next.last_probe_at = Some(now);
+            let regime = next.tracker.evaluate_regime_with_samples(
+                sample,
+                budgets_reported,
+                pressure,
+                cpu_sample,
+            );
             (next, regime)
         })
     }

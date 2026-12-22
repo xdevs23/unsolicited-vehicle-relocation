@@ -21,7 +21,7 @@ use crate::cache_types::{
     build_observed_input, destroy_pipelines, map_actor_ask_error, map_actor_spawn_error,
 };
 use crate::disk_cache::{StartupCacheData, digest_winners, load_startup_cache};
-use crate::gpl_build::PipelineBuilder;
+use crate::gpl_build::{LiftedIrRetention, PipelineBuilder};
 use crate::headroom::{HeadroomMonitor, read_cpu_ticks};
 use crate::keys::{compute_pipeline_key, graphics_pipeline_key};
 use crate::observed_cache::{
@@ -60,7 +60,7 @@ pub struct Tier1PipelineResolver {
     pub(crate) timestamp_mode: TimestampQueryMode,
     frame_index: AtomicU64,
     pub(crate) async_graphics_compile: bool,
-    headroom: HeadroomMonitor,
+    pub(crate) headroom: HeadroomMonitor,
     pub(crate) worker: CompileWorkerPool,
     pub(crate) snapshot_worker: Option<Arc<CacheSnapshotWorker>>,
     pub(crate) cache: Arc<CacheStore>,
@@ -147,11 +147,11 @@ impl Tier1PipelineResolver {
             snapshot_worker,
             cache,
         };
-        schedule_observed_prewarm(
-            &resolver.prewarm_context(),
-            &resolver.worker,
-            startup_observed,
-        );
+        let prewarm_ctx = resolver.prewarm_context();
+        if let Err(err) = resolver.worker.set_prewarm_context(prewarm_ctx.clone()) {
+            eprintln!("uvr-shader-tiers: failed installing prewarm context on worker pool: {err}");
+        }
+        schedule_observed_prewarm(&prewarm_ctx, &resolver.worker, startup_observed);
         Ok(resolver)
     }
 
@@ -215,6 +215,7 @@ impl Tier1PipelineResolver {
             compiler_fingerprint: self.compiler_fingerprint,
             cache_dir: self.cache_dir.as_deref(),
             persist_stage_artifacts: true,
+            lifted_ir_retention: LiftedIrRetention::RetainInRam,
             gpl_active: self.gpl_active,
             capture_tier2_template: self.enable_tier2,
             cache: &self.cache,
@@ -242,6 +243,10 @@ impl PipelineResolver for Tier1PipelineResolver {
                 )
             },
             || {
+                self.cancel_graphics_stage_backlog(
+                    desc,
+                    stages.iter().map(|s| (s.stage, s.digest)),
+                );
                 self.builder()
                     .build_graphics_pipeline(desc, variant, stages)
             },
@@ -291,7 +296,8 @@ impl PipelineResolver for Tier1PipelineResolver {
         desc: &Arc<PipelineStateDescriptor>,
         stages: &[StageBytecodeOwned],
     ) {
-        schedule_pso_registration_hint(&self.prewarm_context(), &self.worker, desc, stages);
+        schedule_pso_registration_hint(&self.cache, &self.worker, desc, stages);
+        self.refresh_headroom_if_needed();
     }
 
     fn on_frame_boundary(
