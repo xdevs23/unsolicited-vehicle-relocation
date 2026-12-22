@@ -6,7 +6,8 @@ use std::thread::{self, ThreadId};
 
 use uvr_actor::ConsistentCell;
 use uvr_runtime_core::{
-    ApiModule, ApiStatus, CarrierHost, CarrierHostConsumer, CarrierVmError, VaReserveMode,
+    ApiModule, ApiStatus, CarrierHost, CarrierHostConsumer, CarrierVmError, EventLane,
+    VaReserveMode,
 };
 
 use crate::abi::{
@@ -78,7 +79,7 @@ impl CarrierHost for RecordingCarrierHost {
             .map_err(|_| CarrierVmError::InvalidAddress)
     }
 
-    fn signal_event(&self, _handle: NonZeroU64) -> Result<(), CarrierVmError> {
+    fn signal_event(&self, _: EventLane, _handle: NonZeroU64) -> Result<(), CarrierVmError> {
         Err(CarrierVmError::Unsupported)
     }
 
@@ -94,7 +95,7 @@ impl CarrierHost for RecordingCarrierHost {
         Err(CarrierVmError::Unsupported)
     }
 
-    fn close_handle(&self, _handle: NonZeroU64) -> Result<(), CarrierVmError> {
+    fn close_handle(&self, _: EventLane, _handle: NonZeroU64) -> Result<(), CarrierVmError> {
         Err(CarrierVmError::Unsupported)
     }
 }

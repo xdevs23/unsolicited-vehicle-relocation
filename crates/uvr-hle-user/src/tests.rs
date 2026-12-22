@@ -446,6 +446,7 @@ fn xgameruntime_query_api_impl_reports_missing_guid_to_telemetry_sink() {
 
         fn record_io_file(&self, _: &str, _: u64) {}
 
+        fn record_audio_playback(&self, _: uvr_runtime_core::AudioPlaybackTelemetry) {}
         fn record_missing_api(&self, event: MissingApiEvent<'_>) {
             self.missing.modify(|current| {
                 let mut next = current.clone();

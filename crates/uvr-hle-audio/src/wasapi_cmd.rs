@@ -61,11 +61,19 @@ pub(crate) struct RetiredWasapiResources {
 }
 
 pub(crate) enum StartPrep {
-    StartedNoEvent,
+    StartedNoEvent {
+        voice_id: u64,
+    },
     NeedsPacer {
+        voice_id: u64,
         event_handle: Arc<OwnedEventHandle>,
         existing_pacer: Option<Arc<QuantumPacer>>,
     },
+}
+
+pub(crate) enum StopPrep {
+    StoppedNoEvent { voice_id: u64 },
+    NeedsPacerStop(Arc<QuantumPacer>),
 }
 
 pub(crate) struct StartCommit {
@@ -123,7 +131,7 @@ pub(crate) enum WasapiClientCommand {
     PrepareStop {
         handle: u64,
         now: Instant,
-        reply: ReplySender<Result<Option<Arc<QuantumPacer>>, WasapiCmdError>>,
+        reply: ReplySender<Result<StopPrep, WasapiCmdError>>,
     },
     CommitStop {
         handle: u64,
@@ -187,7 +195,7 @@ pub(crate) enum WasapiSpatialCommand {
     },
     PrepareStop {
         handle: u64,
-        reply: ReplySender<Result<Option<Arc<QuantumPacer>>, WasapiCmdError>>,
+        reply: ReplySender<Result<StopPrep, WasapiCmdError>>,
     },
     CommitStop {
         handle: u64,

@@ -9,9 +9,10 @@ use std::time::Instant;
 use uvr_actor::{DrainQueue, DrainReceiver, WeakReactorHandle};
 
 use crate::monitor_actor::MonitorCmd;
+use crate::monitor_audio::AudioGauges;
 use crate::monitor_metrics::{
-    DxCounters, IoCounters, MetricsSnapshot, MissingApiEntryJson, MonitorMetricsInput,
-    RateBaseline, assemble_metrics_snapshot,
+    CounterTotals, DxCounters, IoCounters, MetricsSnapshot, MissingApiEntryJson,
+    MonitorMetricsInput, RateBaseline, assemble_metrics_snapshot,
 };
 use crate::reactor_wake::EventFdWaker;
 
@@ -38,6 +39,7 @@ pub(crate) struct MonitorClientHandle {
     started_at: Instant,
     dx: Arc<DxCounters>,
     io: Arc<IoCounters>,
+    audio: Arc<AudioGauges>,
     next_subscriber_id: Arc<AtomicU64>,
     actor: Option<WeakReactorHandle<MonitorCmd>>,
 }
@@ -54,6 +56,7 @@ impl MonitorClientHandle {
             started_at,
             dx,
             io,
+            audio: Arc::new(AudioGauges::default()),
             next_subscriber_id: Arc::new(AtomicU64::new(1)),
             actor,
         }
@@ -76,6 +79,21 @@ impl MonitorClientHandle {
 
     pub(crate) fn io(&self) -> &IoCounters {
         &self.io
+    }
+
+    pub(crate) fn audio(&self) -> &AudioGauges {
+        &self.audio
+    }
+
+    #[must_use]
+    pub(crate) fn totals_at(&self, now: Instant) -> CounterTotals {
+        CounterTotals {
+            t_ms: self.elapsed_ms_at(now),
+            dx: self.dx.snapshot(),
+            io: self.io.snapshot(),
+            audio: self.audio.snapshot(),
+            dx_trace_dropped: self.dx.trace_dropped(),
+        }
     }
 
     #[must_use]
@@ -153,10 +171,7 @@ impl MonitorClientHandle {
             };
         Some(assemble_metrics_snapshot(
             MonitorMetricsInput {
-                t_ms: self.elapsed_ms(),
-                dx: self.dx.snapshot(),
-                io: self.io.snapshot(),
-                dx_trace_dropped: self.dx.trace_dropped(),
+                totals: self.totals_at(Instant::now()),
                 recent_files,
                 missing_api_unique,
                 missing_api_total,

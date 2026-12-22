@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::io;
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::sync::Arc;
@@ -18,6 +18,7 @@ use crate::abi::DSTORAGE_MIN_QUEUE_CAPACITY;
 use crate::error::XcrdError;
 use crate::finalize::{FinalizePool, complete_job, complete_job_outcome};
 use crate::profile_observe::emit_file_read_observation;
+use crate::queue_priority::PendingJobs;
 use crate::status::{CompletionHub, LateSlot};
 pub use crate::uring_ring::{
     ActorJob, JobCompletionMeta, JobDestination, JobSource, QueueJobTarget,
@@ -74,7 +75,7 @@ impl UringActor {
             wake_errors,
             wake_armed: false,
             finalize_wake_armed,
-            pending: VecDeque::new(),
+            pending: PendingJobs::default(),
             max_in_flight,
             next_token: FIRST_READ_TOKEN,
             finalize_pool: Some(finalize_pool),
@@ -125,7 +126,7 @@ struct UringReactor {
     wake_errors: Arc<AtomicU64>,
     wake_armed: bool,
     finalize_wake_armed: Arc<AtomicBool>,
-    pending: VecDeque<ActorJob>,
+    pending: PendingJobs,
     max_in_flight: usize,
     next_token: u64,
     finalize_pool: Option<FinalizePool>,
@@ -170,7 +171,7 @@ impl UringReactor {
         let Some(finalize_pool) = self.finalize_pool.as_ref() else {
             return;
         };
-        while let Some(job) = self.pending.pop_front() {
+        while let Some(job) = self.pending.pop_most_urgent() {
             if job.meta.cancelled.load(Ordering::Acquire) {
                 complete_job(&job.meta, Err(XcrdError::Cancelled), &self.completions);
                 continue;
@@ -181,7 +182,7 @@ impl UringReactor {
                 .len()
                 .saturating_add(finalize_pool.in_flight_count());
             if total_in_flight >= self.max_in_flight {
-                self.pending.push_front(job);
+                self.pending.return_unstarted(job);
                 break;
             }
             match job.source {
@@ -200,7 +201,7 @@ impl UringReactor {
                         continue;
                     }
                     if ring.submission().is_full() {
-                        self.pending.push_front(ActorJob {
+                        self.pending.return_unstarted(ActorJob {
                             source: JobSource::File {
                                 file,
                                 path,
@@ -335,7 +336,7 @@ impl UringReactor {
     }
 
     fn fail_pending_jobs(&mut self, hresult: u64, status: ApiStatus, is_cancelled: bool) {
-        while let Some(job) = self.pending.pop_front() {
+        while let Some(job) = self.pending.pop_most_urgent() {
             let cancelled = is_cancelled || job.meta.cancelled.load(Ordering::Acquire);
             complete_job_outcome(
                 &job.meta,
@@ -375,7 +376,7 @@ impl ReactorBackend for UringReactor {
     }
 
     fn handle_command(&mut self, command: Self::Command) -> Flow {
-        self.pending.push_back(command);
+        self.pending.push(command);
         Flow::Continue
     }
 

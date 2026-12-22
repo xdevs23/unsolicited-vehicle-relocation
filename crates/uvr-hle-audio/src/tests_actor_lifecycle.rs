@@ -12,10 +12,11 @@ use uvr_actor::{ConsistentCell, ReactorWaker};
 use uvr_bridge_abi::ComInterfaceId;
 use uvr_runtime_core::{
     AudioBackend, AudioBackendConsumer, CarrierHost, CarrierHostConsumer, CarrierVmError,
-    ComDispatcher, VaReserveMode,
+    ComDispatcher, EventLane, VaReserveMode,
 };
 
 use crate::error::HRESULT_S_OK;
+use crate::quantum_cadence::{MAX_CATCHUP_QUANTA, advance_periodic_deadline};
 use crate::reactor_wake::{EventFdWaker, drain_with, signal_with, wait_until_with};
 use crate::sink::SilentAudioSink;
 use crate::tests::ptr_u64;
@@ -28,7 +29,6 @@ use crate::wasapi::WasapiModule;
 use crate::wasapi_abi::{AudioClientShareMode, mix_stereo_48k_f32_extensible_bytes};
 use crate::wasapi_constants::{AUDCLNT_STREAMFLAGS_EVENTCALLBACK, WASAPI_QUANTUM_DURATION};
 use crate::wasapi_guids::IID_IAUDIOCLIENT;
-use crate::wasapi_pacer::{MAX_CATCHUP_QUANTA, advance_periodic_deadline};
 use crate::xaudio2::XAudio2Module;
 
 #[test]
@@ -213,7 +213,7 @@ impl CarrierHost for BlockingSignalCarrierHost {
         Err(CarrierVmError::Unsupported)
     }
 
-    fn signal_event(&self, _event_handle: NonZeroU64) -> Result<(), CarrierVmError> {
+    fn signal_event(&self, _: EventLane, _event_handle: NonZeroU64) -> Result<(), CarrierVmError> {
         let prev = self.signal_count.fetch_add(1, Ordering::AcqRel);
         assert!(prev < usize::MAX);
         if self.block_first_signal.swap(false, Ordering::AcqRel) {
@@ -230,7 +230,7 @@ impl CarrierHost for BlockingSignalCarrierHost {
             .ok_or(CarrierVmError::InvalidAddress)
     }
 
-    fn close_handle(&self, handle: NonZeroU64) -> Result<(), CarrierVmError> {
+    fn close_handle(&self, _: EventLane, handle: NonZeroU64) -> Result<(), CarrierVmError> {
         self.closed.modify(|cur| {
             let mut next = cur.clone();
             next.push(handle);

@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use uvr_actor::ReplyReceiver;
 use uvr_bridge_abi::ComInterfaceId;
-use uvr_runtime_core::{ComCallOutcome, FenceSignalError, FenceSignalSink};
+use uvr_runtime_core::{ComCallOutcome, EventLane, FenceSignalError, FenceSignalSink};
 
 use crate::D3D12XModule;
 use crate::error::{D3D12XError, HRESULT_S_OK};
@@ -62,7 +62,7 @@ pub(crate) fn signal_events(inner: &D3D12XInner, events: &[NonZeroU64]) {
         return;
     };
     for &ev in events {
-        if let Err(err) = host.signal_event(ev) {
+        if let Err(err) = host.signal_event(EventLane::General, ev) {
             eprintln!(
                 "uvr-hle-d3d12x: failed to signal Win32 event 0x{:x}: {err}",
                 ev.get()

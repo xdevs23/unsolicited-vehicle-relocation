@@ -4,7 +4,7 @@ use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use uvr_actor::{Actor, ConsistentReader, Flow};
+use uvr_actor::{Actor, ConsistentReader, Flow, ThreadSchedulingClass};
 use uvr_bridge_abi::ComInterfaceId;
 use uvr_guest_mem::GuestBuffer;
 use uvr_runtime_core::AudioBackend;
@@ -231,6 +231,10 @@ impl WasapiActor {
 
 impl Actor for WasapiActor {
     type Message = WasapiCommand;
+
+    fn scheduling_class(&self) -> ThreadSchedulingClass {
+        ThreadSchedulingClass::Realtime
+    }
 
     fn handle(&mut self, message: Self::Message) -> Flow {
         match message {

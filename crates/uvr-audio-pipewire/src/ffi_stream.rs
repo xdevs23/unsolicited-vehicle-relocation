@@ -4,7 +4,7 @@ use std::ffi::c_void;
 use std::mem::ManuallyDrop;
 use std::ptr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicU64, Ordering};
 
 use uvr_actor::SpscConsumer;
 use uvr_runtime_core::OUTPUT_SAMPLE_RATE_HZ;
@@ -16,6 +16,7 @@ use crate::ffi_abi::{
 use crate::ffi_callbacks::{
     ProcessCallbackState, SharedStreamState, on_stream_process, on_stream_state_changed,
 };
+use crate::meters::StreamMeters;
 use crate::reactor::EventFdWaker;
 use crate::rt_process::{RtProcessState, TaggedFrame};
 use crate::spa::{
@@ -56,11 +57,7 @@ fn create_playback_properties(lib: PipeWireLib) -> Result<*mut PwProperties, Pip
 pub(crate) struct StreamConnectConfig {
     pub(crate) lib: PipeWireLib,
     pub(crate) consumer: SpscConsumer<TaggedFrame>,
-    pub(crate) flush_epoch: Arc<AtomicU64>,
-    pub(crate) requested_quantum_frames: Arc<AtomicUsize>,
-    pub(crate) adaptive_target_frames: Arc<AtomicUsize>,
-    pub(crate) underrun_events: Arc<AtomicU64>,
-    pub(crate) producer_active: Arc<AtomicBool>,
+    pub(crate) meters: Arc<StreamMeters>,
     pub(crate) wake_armed: Arc<AtomicBool>,
     pub(crate) wake: EventFdWaker,
     pub(crate) suppress_error_log: bool,
@@ -103,8 +100,7 @@ fn build_stream_callback_parts(
     });
     let rt_state = Box::into_raw(Box::new(RtProcessState::new(
         config.consumer,
-        config.underrun_events,
-        config.producer_active,
+        Arc::clone(&config.meters),
     )));
     let callback_state = Box::new(ProcessCallbackState {
         shared: SharedStreamState {
@@ -115,9 +111,7 @@ fn build_stream_callback_parts(
             error_logged: AtomicBool::new(config.suppress_error_log),
             destroying: AtomicBool::new(false),
             rt_active: AtomicBool::new(false),
-            flush_epoch: config.flush_epoch,
-            requested_quantum_frames: config.requested_quantum_frames,
-            adaptive_target_frames: config.adaptive_target_frames,
+            meters: config.meters,
             wake_armed: config.wake_armed,
             wake: config.wake,
             queue_errors: AtomicU64::new(0),

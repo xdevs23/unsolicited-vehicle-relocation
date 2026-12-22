@@ -10,8 +10,8 @@ use uvr_actor::{Actor, ActorHandle, ConsistentCell, Flow, Intake, ReplySender, s
 use uvr_bridge_abi::ComInterfaceId;
 use uvr_runtime_core::{
     CarrierHost, CarrierHostConsumer, CarrierVmError, ComDispatcher, DxMetricKind, DxTraceEvent,
-    FenceSignalError, FenceSignalSink, FenceSignalSinkConsumer, IoMetricKind, MissingApiEvent,
-    ShaderCompileActivity, TelemetryConsumer, TelemetrySink, VaReserveMode,
+    EventLane, FenceSignalError, FenceSignalSink, FenceSignalSinkConsumer, IoMetricKind,
+    MissingApiEvent, ShaderCompileActivity, TelemetryConsumer, TelemetrySink, VaReserveMode,
 };
 
 use crate::XcrdModule;
@@ -143,7 +143,7 @@ impl CarrierHost for TestEventRouter {
         Err(CarrierVmError::Unsupported)
     }
 
-    fn signal_event(&self, event_handle: NonZeroU64) -> Result<(), CarrierVmError> {
+    fn signal_event(&self, _: EventLane, event_handle: NonZeroU64) -> Result<(), CarrierVmError> {
         if self
             .actor
             .tell(EventRouterCommand::Signal(event_handle))
@@ -166,7 +166,7 @@ impl CarrierHost for TestEventRouter {
         Err(CarrierVmError::Unsupported)
     }
 
-    fn close_handle(&self, _handle: NonZeroU64) -> Result<(), CarrierVmError> {
+    fn close_handle(&self, _: EventLane, _handle: NonZeroU64) -> Result<(), CarrierVmError> {
         Err(CarrierVmError::Unsupported)
     }
 }
@@ -236,7 +236,7 @@ impl CarrierHost for RecordingCarrierHost {
         Err(CarrierVmError::Unsupported)
     }
 
-    fn signal_event(&self, event_handle: NonZeroU64) -> Result<(), CarrierVmError> {
+    fn signal_event(&self, _: EventLane, event_handle: NonZeroU64) -> Result<(), CarrierVmError> {
         self.log.push(RecordedSignal::Event(event_handle.get()));
         match self.fail_with {
             Some(err) => Err(err),
@@ -256,7 +256,7 @@ impl CarrierHost for RecordingCarrierHost {
         Err(CarrierVmError::Unsupported)
     }
 
-    fn close_handle(&self, _handle: NonZeroU64) -> Result<(), CarrierVmError> {
+    fn close_handle(&self, _: EventLane, _handle: NonZeroU64) -> Result<(), CarrierVmError> {
         Err(CarrierVmError::Unsupported)
     }
 }
@@ -321,6 +321,7 @@ impl TelemetrySink for InflightDoneTelemetry {
 
     fn record_io_file(&self, _: &str, _: u64) {}
 
+    fn record_audio_playback(&self, _: uvr_runtime_core::AudioPlaybackTelemetry) {}
     fn record_missing_api(&self, _: MissingApiEvent<'_>) {}
 
     fn set_shader_compile_activity(&self, _: u64, _: Option<ShaderCompileActivity>) {}

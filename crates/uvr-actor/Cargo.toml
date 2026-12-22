@@ -9,5 +9,8 @@ license.workspace = true
 role = "core"
 layer = "runtime"
 
+[dev-dependencies]
+rustix.workspace = true
+
 [lints]
 workspace = true

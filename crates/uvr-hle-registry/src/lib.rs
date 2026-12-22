@@ -83,7 +83,7 @@ mod tests {
                 .map(|v| v.len()),
             Ok(2)
         );
-        assert_eq!(store.all::<TelemetryConsumerSlot>().map(|v| v.len()), Ok(3));
+        assert_eq!(store.all::<TelemetryConsumerSlot>().map(|v| v.len()), Ok(4));
         let modules = match store.all::<ApiModuleSlot>() {
             Ok(modules) => modules,
             Err(err) => panic!("failed to read ApiModuleSlot: {err}"),

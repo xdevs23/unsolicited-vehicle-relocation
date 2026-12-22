@@ -4,7 +4,7 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::Instant;
 
-use uvr_actor::{ActorHandle, AskError, ConsistentCell, Intake, ReplySender, spawn};
+use uvr_actor::{ActorHandle, ConsistentCell, Intake, ReplySender, spawn};
 use uvr_audio_codec::{
     PcmSampleFormat, Xma2StreamDecoder, decode_console_ima_adpcm_to_f32, decode_ima_adpcm_to_f32,
     decode_ms_adpcm_to_f32, decode_pcm_to_f32,
@@ -22,7 +22,7 @@ use crate::xaudio2_actor::{XAudio2Actor, XAudio2Command};
 use crate::xaudio2_filter::VoiceFilterState;
 use crate::xaudio2_graph::submix_has_filter_tail;
 use crate::xaudio2_mixer::{QueuedAudioBuffer, advance_voice_at};
-use crate::xaudio2_mixer_reactor::MixerReactorHandle;
+use crate::xaudio2_mixer_reactor::{MixerReactorHandle, submit_rendered_chunks};
 use crate::xaudio2_routing::pump_engine_routed_voices;
 
 pub(crate) struct EngineState {
@@ -267,27 +267,6 @@ impl XAudio2Tables {
         }
         (rendered, has_active)
     }
-}
-
-pub(crate) fn submit_rendered_chunks(backend: &dyn AudioBackend, chunks: &[(u64, Vec<f32>)]) {
-    for (voice_handle, stereo) in chunks {
-        if !stereo.is_empty()
-            && let Err(err) = backend.submit_voice_frames(*voice_handle, stereo)
-        {
-            eprintln!("uvr-hle-audio: audio backend submit failed: {err}");
-        }
-    }
-}
-
-pub(crate) fn pump_actor_active_voices(
-    actor: &ActorHandle<XAudio2Command>,
-    backend: &dyn AudioBackend,
-    now: Instant,
-) -> Result<bool, AskError> {
-    let (rendered, has_active) =
-        actor.ask(|reply| XAudio2Command::PumpActiveVoices { now, reply })?;
-    submit_rendered_chunks(backend, &rendered);
-    Ok(has_active)
 }
 
 pub(crate) struct XAudio2Inner {

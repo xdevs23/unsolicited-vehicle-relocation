@@ -17,7 +17,7 @@ use uvr_actor::{
 
 use crate::monitor_hud::u64_to_f64;
 use crate::monitor_metrics::{
-    ActiveShaderCompile, DxCounters, DxTotals, IoTotals, MetricsSnapshot, MissingApiEntryJson,
+    ActiveShaderCompile, CounterTotals, DxCounters, MetricsSnapshot, MissingApiEntryJson,
     MonitorMetricsInput, RateBaseline, RecentFileEntry, assemble_metrics_snapshot,
 };
 use crate::monitor_missing::{
@@ -108,10 +108,7 @@ pub(crate) enum MonitorCmd {
         reply: ReplySender<Vec<MissingApiEntryJson>>,
     },
     PollHudSample {
-        t_ms: u64,
-        dx: DxTotals,
-        io: IoTotals,
-        dx_trace_dropped: u64,
+        totals: CounterTotals,
         reply: ReplySender<HudMetricsSample>,
     },
     ShutdownFlush {
@@ -269,13 +266,8 @@ impl MonitorReactor {
         }
     }
 
-    fn poll_hud_sample(
-        &mut self,
-        t_ms: u64,
-        dx: DxTotals,
-        io: IoTotals,
-        dx_trace_dropped: u64,
-    ) -> HudMetricsSample {
+    fn poll_hud_sample(&mut self, totals: &CounterTotals) -> HudMetricsSample {
+        let CounterTotals { t_ms, dx, .. } = *totals;
         let prev_baseline = self.hud_baseline;
         if dx.present > self.last_present_count {
             if let Some(prev_ms) = self.last_present_at_ms
@@ -292,10 +284,7 @@ impl MonitorReactor {
         let (missing_api_unique, missing_api_total) = self.missing_apis.counts();
         let snapshot = assemble_metrics_snapshot(
             MonitorMetricsInput {
-                t_ms,
-                dx,
-                io,
-                dx_trace_dropped,
+                totals: *totals,
                 recent_files,
                 missing_api_unique,
                 missing_api_total,
@@ -399,14 +388,8 @@ impl ReactorBackend for MonitorReactor {
             MonitorCmd::MissingApisSnapshot { reply } => {
                 reply.send(self.missing_apis.snapshot());
             }
-            MonitorCmd::PollHudSample {
-                t_ms,
-                dx,
-                io,
-                dx_trace_dropped,
-                reply,
-            } => {
-                reply.send(self.poll_hud_sample(t_ms, dx, io, dx_trace_dropped));
+            MonitorCmd::PollHudSample { totals, reply } => {
+                reply.send(self.poll_hud_sample(&totals));
             }
             MonitorCmd::ShutdownFlush { reply } => {
                 self.active = false;

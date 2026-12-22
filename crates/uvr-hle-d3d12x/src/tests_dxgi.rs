@@ -71,6 +71,7 @@ impl TelemetrySink for RecordingTelemetrySink {
 
     fn record_io_file(&self, _path: &str, _bytes: u64) {}
 
+    fn record_audio_playback(&self, _: uvr_runtime_core::AudioPlaybackTelemetry) {}
     fn record_missing_api(&self, event: MissingApiEvent<'_>) {
         self.events.modify(|current| {
             let mut next = current.clone();

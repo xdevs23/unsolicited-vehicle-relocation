@@ -4,16 +4,17 @@ use std::ffi::{CStr, c_char, c_int, c_void};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicU64, Ordering};
 
 use uvr_actor::ReactorWaker;
 use uvr_runtime_core::{OUTPUT_CHANNELS, OUTPUT_SAMPLE_RATE_HZ};
 
 use crate::ffi_abi::{PipeWireLib, PwBuffer, PwStream};
+use crate::meters::StreamMeters;
 use crate::reactor::EventFdWaker;
 use crate::rt_process::{
     DEFAULT_QUANTUM_FRAMES, RtActiveGuard, RtProcessState, STEREO_CHANNELS,
-    STEREO_F32_STRIDE_BYTES, maybe_wake_reactor, refill_target_frames, write_rt_buffer,
+    STEREO_F32_STRIDE_BYTES, maybe_wake_reactor, write_rt_buffer,
 };
 use crate::spa::StreamState;
 
@@ -25,9 +26,7 @@ pub(crate) struct SharedStreamState {
     pub(crate) error_logged: AtomicBool,
     pub(crate) destroying: AtomicBool,
     pub(crate) rt_active: AtomicBool,
-    pub(crate) flush_epoch: Arc<AtomicU64>,
-    pub(crate) requested_quantum_frames: Arc<AtomicUsize>,
-    pub(crate) adaptive_target_frames: Arc<AtomicUsize>,
+    pub(crate) meters: Arc<StreamMeters>,
     pub(crate) wake_armed: Arc<AtomicBool>,
     pub(crate) wake: EventFdWaker,
     pub(crate) queue_errors: AtomicU64,
@@ -122,10 +121,8 @@ pub(crate) unsafe extern "C" fn on_stream_state_changed(
                 }
                 shared.wake.wake();
             }
-            StreamState::Unconnected
-            | StreamState::Connecting
-            | StreamState::Paused
-            | StreamState::Unknown => {}
+            StreamState::Paused => shared.wake.wake(),
+            StreamState::Unconnected | StreamState::Connecting | StreamState::Unknown => {}
         }
     }));
     if outcome.is_err() {
@@ -155,16 +152,11 @@ fn write_rt_audio_output(
     // SAFETY: `rt_ptr` is a valid heap allocation owned by `PipeWireStreamHandle`, synchronized
     // before drop by `pw_stream_destroy`, and `rt_active` guarantees exclusive RT access.
     let rt = unsafe { &mut *rt_ptr };
-    let flush_epoch = shared.flush_epoch.load(Ordering::Acquire);
+    let flush_epoch = shared.meters.flush_epoch.load(Ordering::Acquire);
     let remaining_frames = write_rt_buffer(rt, flush_epoch, data_ptr, frames, sample_count);
     drop(active_guard);
-    shared
-        .requested_quantum_frames
-        .store(frames, Ordering::Release);
-    let target_frames = shared
-        .adaptive_target_frames
-        .load(Ordering::Acquire)
-        .max(refill_target_frames(frames));
+    shared.meters.record_graph_cycle(frames);
+    let target_frames = shared.meters.target_frames.load(Ordering::Acquire);
     maybe_wake_reactor(
         &shared.wake_armed,
         remaining_frames,

@@ -2,8 +2,8 @@
 
 use std::fmt;
 
-pub const BRIDGE_ABI_VERSION: u32 = 1;
-pub const BRIDGE_OP_COUNT: usize = 8;
+pub const BRIDGE_ABI_VERSION: u32 = 2;
+pub const BRIDGE_OP_COUNT: usize = 9;
 pub const MAX_INVOKE_ARGS: usize = 12;
 pub const MAX_CALLBACK_ARGS: usize = 6;
 
@@ -25,6 +25,7 @@ pub const COM_OUT_FLAG_ENSURE_ASYNC_WORKER: u16 = 1 << 2;
 pub const COM_OUT_FLAG_CALLBACK_CONTINUE: u16 = 1 << 3;
 pub const COM_OUT_FLAG_ENSURE_EVENT_WORKER: u16 = 1 << 4;
 pub const COM_OUT_FLAG_CALLBACK_COM_ALLOC: u16 = 1 << 5;
+pub const COM_OUT_FLAG_ENSURE_AUDIO_EVENT_WORKER: u16 = 1 << 6;
 pub const XASYNC_WORKER_WAIT_SLOT: u16 = 0xFFFF;
 pub const EVENT_SIGNAL_ACTION_EXIT: u32 = 0;
 pub const EVENT_SIGNAL_ACTION_SET: u32 = 1;
@@ -41,6 +42,7 @@ pub enum BridgeOp {
     ComRelease = 5,
     RegisterComVtables = 6,
     WaitEventSignal = 7,
+    WaitAudioEventSignal = 8,
 }
 
 impl BridgeOp {
@@ -55,6 +57,7 @@ impl BridgeOp {
             5 => Some(Self::ComRelease),
             6 => Some(Self::RegisterComVtables),
             7 => Some(Self::WaitEventSignal),
+            8 => Some(Self::WaitAudioEventSignal),
             _ => None,
         }
     }

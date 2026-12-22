@@ -83,6 +83,16 @@ pub struct MissingApiEvent<'a> {
     pub symbol: Option<&'a str>,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AudioPlaybackTelemetry {
+    pub underruns: u64,
+    pub ring_fill_frames: u64,
+    pub ring_target_frames: u64,
+    pub tick_to_submit_us: u64,
+    pub late_ticks: u64,
+    pub lost_ticks: u64,
+}
+
 pub trait TelemetrySink: Send + Sync {
     fn metrics_enabled(&self) -> bool;
 
@@ -95,6 +105,8 @@ pub trait TelemetrySink: Send + Sync {
     fn record_io(&self, kind: IoMetricKind, ops: u64, bytes: u64);
 
     fn record_io_file(&self, path: &str, bytes: u64);
+
+    fn record_audio_playback(&self, playback: AudioPlaybackTelemetry);
 
     fn record_missing_api(&self, event: MissingApiEvent<'_>);
 

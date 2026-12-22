@@ -166,7 +166,7 @@ fn shutdown_runtime_state(state: &RuntimeState) {
         dispatcher.shutdown();
     }
     state.monitor.shutdown();
-    state.carrier_host.shutdown_event_worker();
+    state.carrier_host.shutdown_event_workers();
 }
 
 impl Drop for RuntimeState {

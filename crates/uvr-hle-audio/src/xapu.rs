@@ -5,7 +5,8 @@ use std::sync::Arc;
 
 use uvr_guest_mem::{read_bytes, validate_ptr_alignment, write_aligned, write_bytes};
 use uvr_runtime_core::{
-    ApiModule, ApiStatus, CallOutcome, CarrierHost, CarrierHostConsumer, CarrierVmError, SymbolKey,
+    ApiModule, ApiStatus, CallOutcome, CarrierHost, CarrierHostConsumer, CarrierVmError, EventLane,
+    SymbolKey,
 };
 
 use crate::apu_mmap::MappedApuRegion;
@@ -192,7 +193,7 @@ impl XApuModule {
 
         if let Some(event) = event_to_signal
             && let Some(host) = self.inner.current_carrier_host()
-            && let Err(err) = host.signal_event(event)
+            && let Err(err) = host.signal_event(EventLane::Audio, event)
         {
             eprintln!("uvr-hle-audio: failed to signal xapu result event: {err}");
         }

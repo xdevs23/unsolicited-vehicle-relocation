@@ -4,6 +4,7 @@ mod actor;
 mod mailbox;
 mod persistent_map;
 mod pool;
+mod priority;
 mod reactor;
 mod ring;
 mod snapshot;

@@ -24,6 +24,27 @@ pub struct AudioBuffer {
     pub samples: Vec<u8>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AudioPacing {
+    MonotonicFallback,
+    DeviceDemand,
+}
+
+pub trait AudioDemandListener: Send + Sync {
+    fn request_quantum(&self);
+    fn pacing_changed(&self, pacing: AudioPacing);
+
+    fn reissue_quantum(&self) {
+        self.request_quantum();
+    }
+}
+
+pub struct AudioDemandSource {
+    pub source_id: u64,
+    pub period_frames: usize,
+    pub listener: Arc<dyn AudioDemandListener>,
+}
+
 pub trait AudioBackend: Send + Sync {
     fn submit_buffer(&self, buffer: AudioBuffer) -> Result<(), RuntimeError>;
     fn flush(&self) -> Result<(), RuntimeError>;
@@ -51,6 +72,33 @@ pub trait AudioBackend: Send + Sync {
             frames,
             samples,
         })
+    }
+
+    fn submit_source_quantum(
+        &self,
+        _source_id: u64,
+        voices: &[(u64, Vec<f32>)],
+    ) -> Result<(), RuntimeError> {
+        voices
+            .iter()
+            .filter(|(_, stereo)| !stereo.is_empty())
+            .try_for_each(|(voice_id, stereo)| self.submit_voice_frames(*voice_id, stereo))
+    }
+
+    fn attach_demand_source(&self, _source: AudioDemandSource) -> Result<(), RuntimeError> {
+        Ok(())
+    }
+
+    fn detach_demand_source(&self, _source_id: u64) -> Result<(), RuntimeError> {
+        Ok(())
+    }
+
+    fn activate_stream(&self, _source_id: u64) -> Result<(), RuntimeError> {
+        Ok(())
+    }
+
+    fn deactivate_stream(&self, _source_id: u64) -> Result<(), RuntimeError> {
+        Ok(())
     }
 
     fn remove_voice(&self, _voice_id: u64) -> Result<(), RuntimeError> {

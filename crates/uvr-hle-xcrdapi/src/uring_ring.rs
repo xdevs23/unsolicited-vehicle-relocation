@@ -19,6 +19,7 @@ use crate::abi::DSTORAGE_MIN_QUEUE_CAPACITY;
 use crate::coordinator::CoordinatorCommand;
 use crate::error::XcrdError;
 use crate::finalize::complete_job_outcome;
+use crate::queue_priority::QueuePriority;
 use crate::status::{CompletionHub, LateSlot};
 
 pub enum JobSource {
@@ -54,6 +55,7 @@ pub struct JobCompletionMeta {
     pub codec: DecompressionCodec,
     pub destination: JobDestination,
     pub cancelled: Arc<AtomicBool>,
+    pub priority: QueuePriority,
     pub queue_target: Option<QueueJobTarget>,
     pub notify_hub: bool,
     pub inflight_recorded: bool,

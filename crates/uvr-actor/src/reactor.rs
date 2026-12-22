@@ -9,6 +9,7 @@ use crate::affinity::restore_host_affinity;
 use crate::error::{AskError, SendError, SpawnError, WaitError};
 use crate::handle::{MailboxExitGuard, MailboxHandle, WeakMailboxHandle, validate_thread_name};
 use crate::mailbox::{DeliveryMode, DrainOutcome, Intake, Mailbox, MailboxPort};
+use crate::priority::{ThreadSchedulingClass, enter_scheduling_class};
 use crate::reply::ReplySender;
 
 pub trait ReactorWaker: Send + Sync + 'static {
@@ -33,6 +34,10 @@ pub trait ReactorBackend: Send + 'static {
 
     fn has_pending_work(&self) -> bool {
         false
+    }
+
+    fn scheduling_class(&self) -> ThreadSchedulingClass {
+        ThreadSchedulingClass::Normal
     }
 
     fn on_shutdown(&mut self) -> Flow {
@@ -124,6 +129,7 @@ where
     B: ReactorBackend,
     F: Fn(&B::Command) -> DeliveryMode<()>,
 {
+    enter_scheduling_class(backend.scheduling_class());
     let mut commands = Vec::new();
     let mut events = Vec::new();
     let mut shutting_down = false;

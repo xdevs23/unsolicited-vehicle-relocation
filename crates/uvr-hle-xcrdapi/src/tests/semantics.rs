@@ -386,7 +386,12 @@ fn zlib_trailing_bytes_inflight_cancel_queue2_and_unimplemented_slots() {
         name_ptr: 0,
         device_ptr: 0,
     };
-    let mut qstate = QueueState::new(desc, crate::queue_request::QueueAbiKind::Pc, false);
+    let mut qstate = QueueState::new(
+        desc,
+        crate::queue_priority::QueuePriority::Normal,
+        crate::queue_request::QueueAbiKind::Pc,
+        false,
+    );
     let src = b"CANCEL_ME";
     let mut dst = [0u8; 9];
     let req = make_memory_request(src, &mut dst, 0xABCD_0001);

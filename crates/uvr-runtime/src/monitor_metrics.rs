@@ -7,6 +7,8 @@ use std::time::Instant;
 use serde::Serialize;
 use uvr_runtime_core::{DxMetricKind, IoMetricKind, MissingApiKind, ShaderCompileActivity};
 
+use crate::monitor_audio::AudioTotals;
+
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct ActiveShaderCompile {
     pub(crate) activity: ShaderCompileActivity,
@@ -291,6 +293,7 @@ pub(crate) struct MetricsSnapshot {
     pub(crate) t_ms: u64,
     pub(crate) dx: DxTotals,
     pub(crate) io: IoTotals,
+    pub(crate) audio: AudioTotals,
     pub(crate) shader_compiling: u64,
     pub(crate) fps: u64,
     pub(crate) submits_per_s: u64,
@@ -310,11 +313,17 @@ pub(crate) struct MetricsSnapshot {
     pub(crate) missing_api_total: u64,
 }
 
-pub(crate) struct MonitorMetricsInput {
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct CounterTotals {
     pub(crate) t_ms: u64,
     pub(crate) dx: DxTotals,
     pub(crate) io: IoTotals,
+    pub(crate) audio: AudioTotals,
     pub(crate) dx_trace_dropped: u64,
+}
+
+pub(crate) struct MonitorMetricsInput {
+    pub(crate) totals: CounterTotals,
     pub(crate) recent_files: Vec<RecentFileEntry>,
     pub(crate) missing_api_unique: usize,
     pub(crate) missing_api_total: u64,
@@ -325,26 +334,28 @@ pub(crate) fn assemble_metrics_snapshot(
     input: MonitorMetricsInput,
     baseline: &mut Option<RateBaseline>,
 ) -> MetricsSnapshot {
+    let totals = input.totals;
     let rates = baseline.map_or(MetricRates::ZERO, |prev| {
         compute_rates(
-            input.t_ms.saturating_sub(prev.at_ms),
+            totals.t_ms.saturating_sub(prev.at_ms),
             prev.dx,
-            input.dx,
+            totals.dx,
             prev.io,
-            input.io,
+            totals.io,
         )
     });
     *baseline = Some(RateBaseline {
-        at_ms: input.t_ms,
-        dx: input.dx,
-        io: input.io,
+        at_ms: totals.t_ms,
+        dx: totals.dx,
+        io: totals.io,
     });
     MetricsSnapshot {
         msg_type: "metrics",
-        t_ms: input.t_ms,
-        dx: input.dx,
-        io: input.io,
-        shader_compiling: input.dx.shader_compiling,
+        t_ms: totals.t_ms,
+        dx: totals.dx,
+        io: totals.io,
+        audio: totals.audio,
+        shader_compiling: totals.dx.shader_compiling,
         fps: rates.fps,
         submits_per_s: rates.submits_per_s,
         draws_per_s: rates.draws_per_s,
@@ -354,10 +365,10 @@ pub(crate) fn assemble_metrics_snapshot(
         io_read_bytes_per_s: rates.io_read_bytes_per_s,
         io_write_iops: rates.io_write_iops,
         io_write_bytes_per_s: rates.io_write_bytes_per_s,
-        xcrd_inflight: input.io.inflight,
+        xcrd_inflight: totals.io.inflight,
         xcrd_decomp_in_bytes_per_s: rates.xcrd_decomp_in_bytes_per_s,
         xcrd_decomp_out_bytes_per_s: rates.xcrd_decomp_out_bytes_per_s,
-        dx_trace_dropped: input.dx_trace_dropped,
+        dx_trace_dropped: totals.dx_trace_dropped,
         recent_files: input.recent_files,
         missing_api_unique: input.missing_api_unique,
         missing_api_total: input.missing_api_total,

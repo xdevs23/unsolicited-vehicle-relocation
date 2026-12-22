@@ -13,6 +13,7 @@ mod finalize;
 mod profile_observe;
 mod queue;
 mod queue_barrier;
+mod queue_priority;
 mod queue_request;
 mod status;
 #[cfg(test)]

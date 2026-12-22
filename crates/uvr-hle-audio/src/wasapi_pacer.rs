@@ -6,33 +6,31 @@ use std::fmt;
 use std::io;
 use std::num::NonZeroU64;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use uvr_actor::{
-    AskError, Flow, Intake, OnceInit, ReactorBackend, ReactorHandle, ReplySender, SpawnError,
-    spawn_reactor,
+    AskError, ConsistentCell, Flow, Intake, Latest, LatestReader, OnceInit, ReactorBackend,
+    ReactorHandle, ReplySender, SpawnError, ThreadSchedulingClass, spawn_reactor,
 };
-use uvr_runtime_core::{CarrierHost, CarrierVmError};
+use uvr_runtime_core::{
+    AudioBackend, AudioDemandSource, AudioPacing, CarrierHost, CarrierVmError, EventLane,
+};
 
+use crate::quantum_cadence::{DemandRelay, DemandSignal, QuantumCadence};
 use crate::reactor_wake::EventFdWaker;
-use crate::wasapi_constants::WASAPI_QUANTUM_DURATION;
+use crate::wasapi_constants::{WASAPI_OUTPUT_QUANTUM_FRAMES, WASAPI_QUANTUM_DURATION};
 
-pub(crate) const MAX_CATCHUP_QUANTA: u32 = 4;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DevicePlayback {
+    pub(crate) pacing: AudioPacing,
+    pub(crate) requested_periods: u64,
+}
 
-#[must_use]
-pub(crate) fn advance_periodic_deadline(
-    target: Instant,
-    fired_at: Instant,
-    period: Duration,
-    max_catchup_quanta: u32,
-) -> Instant {
-    let candidate = target + period;
-    let max_lag = period.saturating_mul(max_catchup_quanta);
-    if fired_at.saturating_duration_since(candidate) > max_lag {
-        fired_at + period
-    } else {
-        candidate
-    }
+impl DevicePlayback {
+    const IDLE: Self = Self {
+        pacing: AudioPacing::MonotonicFallback,
+        requested_periods: 0,
+    };
 }
 
 #[derive(Debug)]
@@ -105,7 +103,7 @@ impl OwnedEventHandle {
 impl Drop for OwnedEventHandle {
     fn drop(&mut self) {
         if let Some(host) = self.host.as_deref()
-            && let Err(err) = host.close_handle(self.handle)
+            && let Err(err) = host.close_handle(EventLane::Audio, self.handle)
         {
             eprintln!("uvr-hle-audio: failed to close duplicated WASAPI event handle: {err}");
         }
@@ -124,6 +122,13 @@ enum PacerCommand {
     Stop {
         reply: ReplySender<()>,
     },
+    Demand(DemandSignal),
+}
+
+impl From<DemandSignal> for PacerCommand {
+    fn from(signal: DemandSignal) -> Self {
+        Self::Demand(signal)
+    }
 }
 
 enum PacerEvent {
@@ -136,8 +141,48 @@ struct PacerReactor {
     carrier_host: Option<Arc<dyn CarrierHost>>,
     running: bool,
     event_handle: Arc<OwnedEventHandle>,
-    next_tick: Option<Instant>,
+    cadence: QuantumCadence,
+    playback: Latest<DevicePlayback>,
     logged_signal_error: bool,
+}
+
+impl PacerReactor {
+    fn publish_playback(&self, requested_periods: u64) {
+        let playback = DevicePlayback {
+            pacing: self.cadence.pacing(),
+            requested_periods,
+        };
+        if self.playback.publish(playback) == 0 {
+            eprintln!("uvr-hle-audio: WASAPI playback version wrapped");
+        }
+    }
+
+    fn requested_periods(&self) -> u64 {
+        self.playback.load().requested_periods
+    }
+
+    fn reset_cadence(&mut self) {
+        self.cadence.reset();
+        self.publish_playback(self.requested_periods());
+    }
+
+    fn signal_event(&mut self) {
+        if let Some(host) = self.carrier_host.as_deref()
+            && let Err(err) = host.signal_event(EventLane::Audio, self.event_handle.handle())
+            && !self.logged_signal_error
+        {
+            eprintln!("uvr-hle-audio: WASAPI quantum event signal failed: {err}");
+            self.logged_signal_error = true;
+        }
+    }
+
+    fn signal_tick(&mut self) {
+        self.cadence.complete_tick(Instant::now());
+        if self.cadence.pacing() == AudioPacing::DeviceDemand {
+            self.publish_playback(self.requested_periods().wrapping_add(1));
+        }
+        self.signal_event();
+    }
 }
 
 impl ReactorBackend for PacerReactor {
@@ -150,6 +195,10 @@ impl ReactorBackend for PacerReactor {
         self.waker.clone()
     }
 
+    fn scheduling_class(&self) -> ThreadSchedulingClass {
+        ThreadSchedulingClass::Realtime
+    }
+
     fn handle_command(&mut self, command: Self::Command) -> Flow {
         match command {
             PacerCommand::Start {
@@ -158,7 +207,7 @@ impl ReactorBackend for PacerReactor {
             } => {
                 self.event_handle = event_handle;
                 self.running = true;
-                self.next_tick = None;
+                self.reset_cadence();
                 reply.send(());
             }
             PacerCommand::SetEventHandle {
@@ -170,8 +219,19 @@ impl ReactorBackend for PacerReactor {
             }
             PacerCommand::Stop { reply } => {
                 self.running = false;
-                self.next_tick = None;
+                self.reset_cadence();
                 reply.send(());
+            }
+            PacerCommand::Demand(DemandSignal::QuantumReissued) => {
+                if self.running && self.cadence.pacing() == AudioPacing::DeviceDemand {
+                    self.signal_event();
+                }
+            }
+            PacerCommand::Demand(signal) => {
+                if self.running {
+                    self.cadence.apply(signal);
+                    self.publish_playback(self.requested_periods());
+                }
             }
         }
         Flow::Continue
@@ -179,25 +239,12 @@ impl ReactorBackend for PacerReactor {
 
     fn wait_events(&mut self, events: &mut Vec<Self::Event>) -> Result<(), Self::Error> {
         if !self.running {
-            self.next_tick = None;
             if !self.waker.wait_until(None)? {
                 eprintln!("uvr-hle-audio: unexpected idle timeout in WASAPI pacer");
             }
             return Ok(());
         }
-        let now = Instant::now();
-        let target = match self.next_tick {
-            Some(deadline) => deadline,
-            None => now + WASAPI_QUANTUM_DURATION,
-        };
-        self.next_tick = Some(target);
-        if now < target {
-            let woken = self.waker.wait_until(Some(target))?;
-            if woken && Instant::now() < target {
-                return Ok(());
-            }
-        }
-        if Instant::now() >= target {
+        if self.cadence.wait_for_tick(&self.waker)? {
             events.push(PacerEvent::Tick);
         }
         Ok(())
@@ -206,23 +253,8 @@ impl ReactorBackend for PacerReactor {
     fn handle_event(&mut self, event: Self::Event) -> Flow {
         match event {
             PacerEvent::Tick => {
-                if !self.running {
-                    return Flow::Continue;
-                }
-                let fired_at = Instant::now();
-                let target = self.next_tick.unwrap_or(fired_at);
-                self.next_tick = Some(advance_periodic_deadline(
-                    target,
-                    fired_at,
-                    WASAPI_QUANTUM_DURATION,
-                    MAX_CATCHUP_QUANTA,
-                ));
-                if let Some(host) = self.carrier_host.as_deref()
-                    && let Err(err) = host.signal_event(self.event_handle.handle())
-                    && !self.logged_signal_error
-                {
-                    eprintln!("uvr-hle-audio: WASAPI quantum event signal failed: {err}");
-                    self.logged_signal_error = true;
+                if self.running {
+                    self.signal_tick();
                 }
             }
         }
@@ -240,22 +272,29 @@ pub(crate) struct QuantumPacer {
     carrier_host: Option<Arc<dyn CarrierHost>>,
     handle: ReactorHandle<PacerCommand>,
     fatal_error: Arc<OnceInit<Arc<io::Error>>>,
+    source_id: u64,
+    demand_backend: ConsistentCell<Option<Arc<dyn AudioBackend>>>,
+    playback: LatestReader<DevicePlayback>,
 }
 
 impl QuantumPacer {
     pub(crate) fn spawn(
+        source_id: u64,
         event_handle: Arc<OwnedEventHandle>,
         carrier_host: Option<Arc<dyn CarrierHost>>,
     ) -> Result<Self, PacerError> {
         let waker = EventFdWaker::new().map_err(|source| PacerError::EventFd { source })?;
         let fatal_error = Arc::new(OnceInit::new());
+        let playback = Latest::new(DevicePlayback::IDLE);
+        let playback_reader = playback.reader();
         let reactor = PacerReactor {
             waker,
             fatal_error: Arc::clone(&fatal_error),
             carrier_host: carrier_host.clone(),
             running: false,
             event_handle,
-            next_tick: None,
+            cadence: QuantumCadence::new(WASAPI_QUANTUM_DURATION),
+            playback,
             logged_signal_error: false,
         };
         let handle = spawn_reactor("uvr-wasapi-pacer", Intake::unbounded(), reactor)
@@ -264,6 +303,9 @@ impl QuantumPacer {
             carrier_host,
             handle,
             fatal_error,
+            source_id,
+            demand_backend: ConsistentCell::new(None),
+            playback: playback_reader,
         })
     }
 
@@ -278,7 +320,39 @@ impl QuantumPacer {
         PacerError::ActorAsk { source }
     }
 
-    pub(crate) fn start(&self, event_handle: &Arc<OwnedEventHandle>) -> Result<(), PacerError> {
+    #[must_use]
+    pub(crate) fn playback(&self) -> DevicePlayback {
+        *self.playback.load()
+    }
+
+    fn attach_demand(&self, backend: &Arc<dyn AudioBackend>) {
+        self.detach_demand();
+        match backend.attach_demand_source(AudioDemandSource {
+            source_id: self.source_id,
+            period_frames: usize::try_from(WASAPI_OUTPUT_QUANTUM_FRAMES).unwrap_or(usize::MAX),
+            listener: Arc::new(DemandRelay::new(self.handle.downgrade())),
+        }) {
+            Ok(()) => drop(
+                self.demand_backend
+                    .modify(|cur| (Some(Arc::clone(backend)), cur.clone())),
+            ),
+            Err(err) => eprintln!("uvr-hle-audio: WASAPI stream keeps timer pacing: {err}"),
+        }
+    }
+
+    fn detach_demand(&self) {
+        if let Some(backend) = self.demand_backend.modify(|cur| (None, cur.clone()))
+            && let Err(err) = backend.detach_demand_source(self.source_id)
+        {
+            eprintln!("uvr-hle-audio: WASAPI demand detach failed: {err}");
+        }
+    }
+
+    pub(crate) fn start(
+        &self,
+        event_handle: &Arc<OwnedEventHandle>,
+        backend: &Arc<dyn AudioBackend>,
+    ) -> Result<(), PacerError> {
         self.handle
             .ask(|reply| PacerCommand::Start {
                 event_handle: Arc::clone(event_handle),
@@ -286,10 +360,11 @@ impl QuantumPacer {
             })
             .map_err(|err| self.map_ask_error(err))?;
         if let Some(host) = self.carrier_host.as_deref()
-            && let Err(err) = host.signal_event(event_handle.handle())
+            && let Err(err) = host.signal_event(EventLane::Audio, event_handle.handle())
         {
             eprintln!("uvr-hle-audio: initial WASAPI event signal failed: {err}");
         }
+        self.attach_demand(backend);
         Ok(())
     }
 
@@ -306,12 +381,14 @@ impl QuantumPacer {
     }
 
     pub(crate) fn stop(&self) -> Result<(), PacerError> {
+        self.detach_demand();
         self.handle
             .ask(|reply| PacerCommand::Stop { reply })
             .map_err(|err| self.map_ask_error(err))
     }
 
     pub(crate) fn shutdown(&self) {
+        self.detach_demand();
         if let Err(err) = self.handle.stop_and_wait() {
             eprintln!("uvr-hle-audio: WASAPI pacer stop failed: {err}");
         }

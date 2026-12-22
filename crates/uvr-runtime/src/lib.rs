@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 
 pub mod bridge;
+mod bridge_event;
 #[forbid(unsafe_code)]
 mod bridge_packet;
 #[forbid(unsafe_code)]
@@ -10,6 +11,7 @@ mod event_worker;
 mod keyboard_bridge;
 mod monitor;
 mod monitor_actor;
+mod monitor_audio;
 mod monitor_client;
 mod monitor_hud;
 mod monitor_metrics;
@@ -31,6 +33,8 @@ pub use bridge::{__wine_unix_call_funcs, WineUnixCallEntry, uvr_runtime_dispatch
 
 #[cfg(test)]
 mod tests_com_callback;
+#[cfg(test)]
+mod tests_event_lanes;
 #[cfg(test)]
 mod tests_gate;
 #[cfg(test)]
@@ -99,6 +103,21 @@ mod tests {
             )
         };
         assert_eq!(zero_status, BridgeStatus::InvalidParameter.code());
+
+        let mut stale_version = InitArgs {
+            abi_version: BRIDGE_ABI_VERSION - 1,
+            flags: 0,
+            loaded_modules: 0,
+            reserved: 0,
+        };
+        // SAFETY: `stale_version` is a valid aligned stack-owned `InitArgs` for this synchronous call.
+        let stale_status = unsafe {
+            uvr_runtime_dispatch(
+                BridgeOp::Init.as_u32(),
+                (&raw mut stale_version).cast::<c_void>(),
+            )
+        };
+        assert_eq!(stale_status, BridgeStatus::InvalidParameter.code());
 
         // SAFETY: Null pointer is rejected by `wine_op_init` before dereferencing.
         let null_init = unsafe { uvr_runtime_dispatch(BridgeOp::Init.as_u32(), ptr::null_mut()) };

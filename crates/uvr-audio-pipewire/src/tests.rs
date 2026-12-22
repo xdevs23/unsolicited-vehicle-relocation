@@ -2,13 +2,17 @@
 
 use std::ffi::OsStr;
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::mpsc::{Sender, channel};
 use std::time::{Duration, Instant};
 
 use uvr_audio_codec::AudioCodecError;
 use uvr_registry_core::LayerStore;
 use uvr_runtime_core::{
-    AudioBackend, AudioBackendFailure, AudioBackendSlot, AudioBuffer, AudioFormat, OUTPUT_CHANNELS,
-    OUTPUT_SAMPLE_RATE_HZ, RuntimeError,
+    AudioBackend, AudioBackendFailure, AudioBackendSlot, AudioBuffer, AudioFormat,
+    AudioPlaybackTelemetry, DxMetricKind, DxTraceEvent, IoMetricKind, MissingApiEvent,
+    OUTPUT_CHANNELS, OUTPUT_SAMPLE_RATE_HZ, RuntimeError, ShaderCompileActivity, TelemetryConsumer,
+    TelemetrySink,
 };
 
 use crate::backend::pipewire_socket_candidates;
@@ -68,8 +72,8 @@ fn spa_audio_format_pod_matches_pipewire_wire_layout() {
 #[test]
 fn mix_ring_sums_multiple_voices_and_drains_long_buffers() {
     let mut ring = AudioMixRing::new();
-    ring.push_sanitized_voice_stereo_f32(1, &[0.6, -0.4, 0.25, 0.25]);
-    ring.push_sanitized_voice_stereo_f32(2, &[0.7, -0.8, 0.25, -0.5]);
+    ring.push_source_quantum(1, &[(1, vec![0.6, -0.4, 0.25, 0.25])]);
+    ring.push_source_quantum(2, &[(2, vec![0.7, -0.8, 0.25, -0.5])]);
 
     let mut mixed = [0.0f32; 6];
     let frames = ring.mix_into(&mut mixed);
@@ -87,7 +91,7 @@ fn mix_ring_sums_multiple_voices_and_drains_long_buffers() {
 
     let three_seconds_frames = usize::try_from(OUTPUT_SAMPLE_RATE_HZ * 3).unwrap_or(144_000);
     let long_buf = vec![0.1f32; three_seconds_frames * usize::from(OUTPUT_CHANNELS)];
-    ring.push_sanitized_voice_stereo_f32(7, &long_buf);
+    ring.push_source_quantum(7, &[(7, long_buf)]);
 
     let now = Instant::now();
     ring.drain_silent_clock(now + Duration::from_millis(10));
@@ -286,7 +290,7 @@ fn mix_ring_reset_silent_clock_preserves_buffered_audio_on_pause() {
         samples.push(value);
         samples.push(-value);
     }
-    ring.push_sanitized_voice_stereo_f32(3, &samples);
+    ring.push_source_quantum(3, &[(3, samples)]);
 
     ring.drain_silent_clock(streaming_tick + Duration::from_millis(5));
 
@@ -311,7 +315,7 @@ fn mix_ring_reset_silent_clock_preserves_buffered_audio_on_pause() {
 fn mix_ring_does_not_double_drain_after_rt_mix() {
     let mut ring = AudioMixRing::new();
     let now = Instant::now();
-    ring.push_sanitized_voice_stereo_f32(5, &[0.25, -0.25, 0.5, -0.5, 0.75, -0.75]);
+    ring.push_source_quantum(5, &[(5, vec![0.25, -0.25, 0.5, -0.5, 0.75, -0.75])]);
 
     let mut first_frame = [0.0f32; 2];
     assert_eq!(ring.mix_into(&mut first_frame), 1);
@@ -339,5 +343,48 @@ fn stream_state_classifies_all_pipewire_states() {
         assert_eq!(state, expected_state);
         assert_eq!(state.is_streaming(), expected_streaming);
         assert_eq!(state.is_failed(), expected_failed);
+    }
+}
+
+struct PlaybackTelemetryProbe {
+    recorded: Sender<AudioPlaybackTelemetry>,
+}
+
+impl TelemetrySink for PlaybackTelemetryProbe {
+    fn metrics_enabled(&self) -> bool {
+        true
+    }
+
+    fn record_dx_metric(&self, _kind: DxMetricKind, _count: u64) {}
+
+    fn dx_trace_enabled(&self) -> bool {
+        false
+    }
+
+    fn record_dx_trace(&self, _event: DxTraceEvent<'_>) {}
+
+    fn record_io(&self, _kind: IoMetricKind, _ops: u64, _bytes: u64) {}
+
+    fn record_io_file(&self, _path: &str, _bytes: u64) {}
+
+    fn record_audio_playback(&self, playback: AudioPlaybackTelemetry) {
+        if let Err(err) = self.recorded.send(playback) {
+            eprintln!("telemetry probe closed: {err}");
+        }
+    }
+
+    fn record_missing_api(&self, _event: MissingApiEvent<'_>) {}
+
+    fn set_shader_compile_activity(&self, _token: u64, _activity: Option<ShaderCompileActivity>) {}
+}
+
+#[test]
+fn attached_telemetry_sink_receives_playback_state_from_the_control_reactor() {
+    let sink = PipeWireAudioSink::new();
+    let (recorded, playback) = channel();
+    sink.attach_telemetry(Arc::new(PlaybackTelemetryProbe { recorded }));
+    match playback.recv() {
+        Ok(first) => assert_eq!(first, AudioPlaybackTelemetry::default()),
+        Err(err) => panic!("control reactor never published playback telemetry: {err}"),
     }
 }

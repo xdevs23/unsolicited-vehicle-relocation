@@ -221,6 +221,7 @@ impl TelemetrySink for CountingTelemetrySink {
     fn record_dx_trace(&self, _: DxTraceEvent<'_>) {}
     fn record_io(&self, _: IoMetricKind, _: u64, _: u64) {}
     fn record_io_file(&self, _: &str, _: u64) {}
+    fn record_audio_playback(&self, _: uvr_runtime_core::AudioPlaybackTelemetry) {}
     fn record_missing_api(&self, _: MissingApiEvent<'_>) {}
     fn set_shader_compile_activity(&self, _: u64, _: Option<ShaderCompileActivity>) {}
 }

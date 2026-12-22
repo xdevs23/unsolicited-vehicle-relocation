@@ -9,7 +9,7 @@ use uvr_gfx_core::{
     GraphicsBackendConsumer, PipelineResolverFactoryConsumer, QueueRole, SubmissionTicket,
 };
 use uvr_runtime_core::{
-    CarrierHost, CarrierHostConsumer, CarrierVmError, ComDispatcher, CreatedComObject,
+    CarrierHost, CarrierHostConsumer, CarrierVmError, ComDispatcher, CreatedComObject, EventLane,
     FenceSignalError, FenceSignalSink, VaReserveMode,
 };
 
@@ -381,7 +381,11 @@ fn fence_signal_sink_advances_fence_wakes_events_and_rejects_unknown_handles() {
             Err(CarrierVmError::Unsupported)
         }
 
-        fn signal_event(&self, event_handle: NonZeroU64) -> Result<(), CarrierVmError> {
+        fn signal_event(
+            &self,
+            _: EventLane,
+            event_handle: NonZeroU64,
+        ) -> Result<(), CarrierVmError> {
             self.signaled.modify(|current| {
                 let mut next = current.clone();
                 next.push(event_handle.get());
@@ -402,7 +406,7 @@ fn fence_signal_sink_advances_fence_wakes_events_and_rejects_unknown_handles() {
             Err(CarrierVmError::Unsupported)
         }
 
-        fn close_handle(&self, _handle: NonZeroU64) -> Result<(), CarrierVmError> {
+        fn close_handle(&self, _: EventLane, _handle: NonZeroU64) -> Result<(), CarrierVmError> {
             Err(CarrierVmError::Unsupported)
         }
     }

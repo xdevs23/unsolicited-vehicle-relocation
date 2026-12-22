@@ -6,7 +6,7 @@ use std::num::NonZeroU64;
 use std::sync::Arc;
 
 use uvr_actor::{Actor, ActorHandle, Flow, Intake, Latest, LatestReader, ReplySender, spawn};
-use uvr_runtime_core::CarrierHost;
+use uvr_runtime_core::{CarrierHost, EventLane};
 
 use crate::apu_mmap::MappedApuRegion;
 use crate::error::{AudioActorRole, AudioError};
@@ -111,7 +111,7 @@ impl XApuActor {
     fn close_event(&self, event: Option<NonZeroU64>) {
         if let Some(handle) = event
             && let Some(host) = self.carrier_host.load().as_ref()
-            && let Err(err) = host.close_handle(handle)
+            && let Err(err) = host.close_handle(EventLane::Audio, handle)
         {
             eprintln!("uvr-hle-audio: failed to close xapu result event: {err}");
         }
@@ -259,7 +259,7 @@ impl Actor for XApuActor {
         let host = self.carrier_host.load();
         for (_, conn) in self.connections.drain() {
             if let (Some(event), Some(carrier)) = (conn.result_event, host.as_ref())
-                && let Err(err) = carrier.close_handle(event)
+                && let Err(err) = carrier.close_handle(EventLane::Audio, event)
             {
                 eprintln!("uvr-hle-audio: failed to close xapu result event on drop: {err}");
             }
@@ -322,7 +322,7 @@ impl XApuInner {
     pub(crate) fn close_event(&self, event: Option<NonZeroU64>) {
         if let Some(handle) = event
             && let Some(host) = self.current_carrier_host()
-            && let Err(err) = host.close_handle(handle)
+            && let Err(err) = host.close_handle(EventLane::Audio, handle)
         {
             eprintln!("uvr-hle-audio: failed to close xapu result event: {err}");
         }

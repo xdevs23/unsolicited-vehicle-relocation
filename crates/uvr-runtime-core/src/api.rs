@@ -4,6 +4,8 @@ use std::fmt;
 
 use uvr_registry_core::Capability;
 
+use crate::carrier::EventLane;
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum SymbolKey {
     Name(String),
@@ -96,6 +98,7 @@ pub enum ComCallbackRequest {
         size: u64,
     },
     EnsureEventWorker {
+        lane: EventLane,
         return_value: u64,
     },
 }

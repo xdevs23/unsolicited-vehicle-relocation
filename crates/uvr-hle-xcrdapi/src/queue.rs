@@ -22,6 +22,7 @@ use crate::com::{XcrdModule, com_hresult, com_not_impl};
 use crate::com_iid::handle_query_interface;
 use crate::coordinator::{CoordinatorCommand, QueueCommand};
 use crate::error::{HRESULT_E_INVALIDARG, HRESULT_E_OUTOFMEMORY, HRESULT_S_OK, XcrdError};
+use crate::queue_priority::QueuePriority;
 use crate::queue_request::QueueAbiKind;
 use crate::status::{LateSlot, QueueBarrierTracker, QueueErrorTracker, StagedBarrier};
 use crate::uring_actor::{ActorJob, JobCompletionMeta, JobDestination, JobSource, QueueJobTarget};
@@ -49,6 +50,7 @@ pub struct ActiveCancellation {
 
 pub struct QueueState {
     pub desc: DStorageQueueDesc,
+    pub priority: QueuePriority,
     pub abi: QueueAbiKind,
     pub auto_submit: bool,
     pub closed: bool,
@@ -67,9 +69,15 @@ pub struct QueueState {
 
 impl QueueState {
     #[must_use]
-    pub fn new(desc: DStorageQueueDesc, abi: QueueAbiKind, auto_submit: bool) -> Self {
+    pub fn new(
+        desc: DStorageQueueDesc,
+        priority: QueuePriority,
+        abi: QueueAbiKind,
+        auto_submit: bool,
+    ) -> Self {
         Self {
             desc,
+            priority,
             abi,
             auto_submit,
             closed: false,
@@ -161,6 +169,7 @@ impl QueueState {
                     codec: req.codec,
                     destination: req.destination,
                     cancelled: req.cancelled,
+                    priority: self.priority,
                     queue_target,
                     notify_hub: false,
                     inflight_recorded: false,

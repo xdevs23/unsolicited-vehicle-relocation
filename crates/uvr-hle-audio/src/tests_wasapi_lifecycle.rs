@@ -24,7 +24,7 @@ use crate::wasapi_constants::{
 };
 use crate::wasapi_guids::{IID_IAUDIOCLIENT, IID_IAUDIORENDERCLIENT};
 
-fn initialize_event_client(wasapi: &WasapiModule, dev: u64) -> (u32, u64) {
+pub(crate) fn initialize_event_client(wasapi: &WasapiModule, dev: u64) -> (u32, u64) {
     let iid_client = IID_IAUDIOCLIENT;
     let mut client_out: u64 = 0;
     let Some(cl_obj) = wasapi
@@ -179,7 +179,11 @@ fn releasing_audio_client_keeps_render_client_and_buffer_alive() {
     wasapi.release_com(rc_obj.iface_id, rc_obj.handle);
 }
 
-fn acquire_render_client(wasapi: &WasapiModule, cl_id: u32, cl_h: u64) -> CreatedComObject {
+pub(crate) fn acquire_render_client(
+    wasapi: &WasapiModule,
+    cl_id: u32,
+    cl_h: u64,
+) -> CreatedComObject {
     let iid_render = IID_IAUDIORENDERCLIENT;
     let mut rc_out: u64 = 0;
     let Some(rc_obj) = wasapi
@@ -196,7 +200,7 @@ fn acquire_render_client(wasapi: &WasapiModule, cl_id: u32, cl_h: u64) -> Create
     rc_obj
 }
 
-fn read_padding(wasapi: &WasapiModule, cl_id: u32, cl_h: u64) -> u32 {
+pub(crate) fn read_padding(wasapi: &WasapiModule, cl_id: u32, cl_h: u64) -> u32 {
     let mut padding: u32 = 0;
     assert_eq!(
         wasapi

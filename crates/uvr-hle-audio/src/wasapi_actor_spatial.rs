@@ -10,7 +10,7 @@ use uvr_runtime_core::ComCallOutcome;
 use crate::error::{AudioError, HRESULT_E_FAIL};
 use crate::wasapi_actor::WasapiActor;
 use crate::wasapi_cmd::{
-    RetiredVoice, StartCommit, StartPrep, WasapiCmdError, WasapiSpatialCommand,
+    RetiredVoice, StartCommit, StartPrep, StopPrep, WasapiCmdError, WasapiSpatialCommand,
 };
 use crate::wasapi_constants::{
     SPTLAUDCLNT_E_NO_MORE_OBJECTS, SPTLAUDCLNT_E_OBJECT_ALREADY_ACTIVE, SPTLAUDCLNT_E_OUT_OF_ORDER,
@@ -210,12 +210,15 @@ impl WasapiActor {
         };
         if let Some(ev) = stream.event_handle.as_ref().map(Arc::clone) {
             return Ok(StartPrep::NeedsPacer {
+                voice_id: stream.voice_id,
                 event_handle: ev,
                 existing_pacer: stream.pacer.as_ref().map(Arc::clone),
             });
         }
         stream.started = true;
-        Ok(StartPrep::StartedNoEvent)
+        Ok(StartPrep::StartedNoEvent {
+            voice_id: stream.voice_id,
+        })
     }
 
     fn spatial_stream_commit_start(
@@ -251,19 +254,18 @@ impl WasapiActor {
         })
     }
 
-    fn spatial_stream_prepare_stop(
-        &mut self,
-        handle: u64,
-    ) -> Result<Option<Arc<QuantumPacer>>, WasapiCmdError> {
+    fn spatial_stream_prepare_stop(&mut self, handle: u64) -> Result<StopPrep, WasapiCmdError> {
         let stream_id = self.spatial_stream_id(handle)?;
         let Some(stream) = self.spatial_streams.get_mut(&stream_id) else {
             return Err(AudioError::InvalidHandle.into());
         };
         if let Some(pacer) = stream.pacer.as_ref() {
-            return Ok(Some(Arc::clone(pacer)));
+            return Ok(StopPrep::NeedsPacerStop(Arc::clone(pacer)));
         }
         stream.started = false;
-        Ok(None)
+        Ok(StopPrep::StoppedNoEvent {
+            voice_id: stream.voice_id,
+        })
     }
 
     fn spatial_stream_commit_stop(&mut self, handle: u64) -> Result<(), WasapiCmdError> {

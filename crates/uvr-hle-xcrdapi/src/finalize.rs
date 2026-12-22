@@ -4,7 +4,7 @@ use std::io;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering, fence};
 
-use uvr_actor::{Priority, PriorityPool, ReactorWaker, SpawnError};
+use uvr_actor::{PriorityPool, ReactorWaker, SpawnError};
 use uvr_guest_mem::write_slice;
 use uvr_runtime_core::{
     ApiStatus, DecompressionCodec, IoMetricKind, PhysicalPageStore, StreamCompletion,
@@ -200,7 +200,7 @@ impl FinalizePool {
         let page_store = self.page_store.clone();
         if self
             .pool
-            .submit(Priority::High, move || {
+            .submit(meta.priority.decompression_priority(), move || {
                 let slot_guard = guard;
                 finalize_payload(&meta, &raw, &completions, &page_store);
                 drop(slot_guard);

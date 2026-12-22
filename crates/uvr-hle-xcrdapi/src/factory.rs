@@ -21,6 +21,7 @@ use crate::com_iid::{check_iid_and_ppv, handle_query_interface, read_accepted_ii
 use crate::coordinator::CoordinatorCommand;
 use crate::error::{HRESULT_E_INVALIDARG, HRESULT_E_POINTER, HRESULT_S_OK, XcrdError};
 use crate::profile_observe::relative_path_under_canonical_root;
+use crate::queue_priority::QueuePriority;
 use crate::queue_request::QueueAbiKind;
 use crate::status::StatusArrayState;
 
@@ -97,6 +98,9 @@ impl XcrdModule {
         if !valid_source || desc.capacity == 0 || desc.capacity > DSTORAGE_MAX_QUEUE_CAPACITY {
             return com_hresult(HRESULT_E_INVALIDARG);
         }
+        let Some(priority) = QueuePriority::from_dstorage(desc.priority) else {
+            return com_hresult(HRESULT_E_INVALIDARG);
+        };
         let abi = if riid == IID_IDSTORAGE_QUEUE_X2 {
             QueueAbiKind::ConsoleX
         } else {
@@ -106,6 +110,7 @@ impl XcrdModule {
         let Ok(queue_handle) = self.inner.ask(|reply| CoordinatorCommand::CreateQueue {
             factory_handle,
             desc,
+            priority,
             abi,
             auto_submit,
             reply,

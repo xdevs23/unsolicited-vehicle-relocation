@@ -9,7 +9,8 @@ use uvr_bridge_abi::{
 };
 use uvr_runtime_core::{
     ApiStatus, ComCallbackRequest, ComDispatcher, ComInvokeContext, ComInvokeOutcome,
-    CreatedComObject, HostFreeRequest, MissingApiEvent, MissingApiKind, SymbolKey, TelemetrySink,
+    CreatedComObject, EventLane, HostFreeRequest, MissingApiEvent, MissingApiKind, SymbolKey,
+    TelemetrySink,
 };
 
 use crate::event_worker::EventSignalCmd;
@@ -293,13 +294,13 @@ pub fn handle_query_health(args: &mut HealthArgs) -> BridgeStatus {
     }
 }
 
-pub fn handle_wait_event_signal(args: &mut EventSignalArgs) -> BridgeStatus {
+pub fn handle_wait_event_signal(lane: EventLane, args: &mut EventSignalArgs) -> BridgeStatus {
     let Some(state) = current_runtime() else {
         args.event_handle = 0;
         args.action = EVENT_SIGNAL_ACTION_EXIT;
         return BridgeStatus::Success;
     };
-    match state.carrier_host.wait_event_signal() {
+    match state.carrier_host.wait_event_signal(lane) {
         Some(EventSignalCmd::SetEvent(handle)) => {
             args.event_handle = handle.get();
             args.action = EVENT_SIGNAL_ACTION_SET;

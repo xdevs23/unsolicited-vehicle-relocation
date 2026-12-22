@@ -4,17 +4,19 @@ use std::time::Instant;
 
 use uvr_actor::{Actor, Flow, ReplySender};
 use uvr_bridge_abi::ComInterfaceId;
-use uvr_runtime_core::AudioFormat;
+use uvr_runtime_core::{AudioFormat, AudioPacing};
 
 use crate::error::AudioError;
 use crate::xaudio2::XAudio2Interface;
 use crate::xaudio2_abi::{
     XAudio2Buffer, XAudio2FilterParameters, XAudio2VoiceDetails, XAudio2VoiceState,
 };
+use crate::xaudio2_mixer_reactor::MIXER_QUANTUM;
+use crate::xaudio2_render_clock::RenderClock;
 use crate::xaudio2_state::{SourceCodec, VoiceCommonState, XAudio2Tables};
 use crate::xaudio2_voices::VoiceKind;
 
-const XAUDIO2_HANDLE_PREFIX: u64 = 0x5841_0000_0000_0000;
+pub(crate) const XAUDIO2_HANDLE_PREFIX: u64 = 0x5841_0000_0000_0000;
 
 pub(crate) type RenderedChunks = Vec<(u64, Vec<f32>)>;
 
@@ -216,6 +218,10 @@ pub(crate) enum XAudio2Command {
         handle: u64,
         reply: ReplySender<()>,
     },
+    SetRenderPacing {
+        pacing: AudioPacing,
+        now: Instant,
+    },
     PumpActiveVoices {
         now: Instant,
         reply: ReplySender<(RenderedChunks, bool)>,
@@ -227,6 +233,7 @@ pub(crate) enum XAudio2Command {
 
 pub(crate) struct XAudio2Actor {
     next_handle: u64,
+    render_clock: RenderClock,
     pub(crate) tables: XAudio2Tables,
 }
 
@@ -234,6 +241,7 @@ impl XAudio2Actor {
     pub(crate) fn new() -> Self {
         Self {
             next_handle: 1,
+            render_clock: RenderClock::new(MIXER_QUANTUM),
             tables: XAudio2Tables::new(),
         }
     }
@@ -248,8 +256,17 @@ impl XAudio2Actor {
 impl Actor for XAudio2Actor {
     type Message = XAudio2Command;
 
-    fn handle(&mut self, message: Self::Message) -> Flow {
+    fn handle(&mut self, mut message: Self::Message) -> Flow {
+        if matches!(message, XAudio2Command::PumpActiveVoices { .. }) {
+            self.render_clock.begin_pump();
+        }
+        if let Some(now) = message.render_instant_mut() {
+            *now = self.render_clock.resolve(*now);
+        }
         match message {
+            XAudio2Command::SetRenderPacing { pacing, now } => {
+                self.render_clock.set_pacing(pacing, now);
+            }
             XAudio2Command::CreateEngine { reply } => reply.send(self.create_engine()),
             XAudio2Command::EngineExists { handle, reply } => {
                 reply.send(self.tables.engines.contains_key(&handle));

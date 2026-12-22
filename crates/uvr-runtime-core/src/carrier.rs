@@ -55,6 +55,12 @@ pub enum VaReserveMode {
     ReplacePlaceholder,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EventLane {
+    General,
+    Audio,
+}
+
 pub trait CarrierHost: Send + Sync {
     fn reserve_va(
         &self,
@@ -65,7 +71,8 @@ pub trait CarrierHost: Send + Sync {
 
     fn release_va(&self, base: u64, size: usize) -> Result<(), CarrierVmError>;
 
-    fn signal_event(&self, event_handle: NonZeroU64) -> Result<(), CarrierVmError>;
+    fn signal_event(&self, lane: EventLane, event_handle: NonZeroU64)
+    -> Result<(), CarrierVmError>;
 
     fn create_event(
         &self,
@@ -75,7 +82,7 @@ pub trait CarrierHost: Send + Sync {
 
     fn duplicate_handle(&self, handle: NonZeroU64) -> Result<NonZeroU64, CarrierVmError>;
 
-    fn close_handle(&self, handle: NonZeroU64) -> Result<(), CarrierVmError>;
+    fn close_handle(&self, lane: EventLane, handle: NonZeroU64) -> Result<(), CarrierVmError>;
 }
 
 pub trait CarrierHostConsumer: Send + Sync {

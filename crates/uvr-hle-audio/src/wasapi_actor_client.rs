@@ -11,7 +11,7 @@ use crate::error::{AudioError, HRESULT_E_FAIL};
 use crate::wasapi_actor::WasapiActor;
 use crate::wasapi_client_state::AudioClientInner;
 use crate::wasapi_cmd::{
-    AudioClientInitSpec, EventHandleCommit, RetiredVoice, StartCommit, StartPrep,
+    AudioClientInitSpec, EventHandleCommit, RetiredVoice, StartCommit, StartPrep, StopPrep,
     WasapiClientCommand, WasapiCmdError,
 };
 use crate::wasapi_constants::{
@@ -254,13 +254,15 @@ impl WasapiActor {
         }
         if let Some(ev) = client.event_handle.as_ref().map(Arc::clone) {
             return Ok(StartPrep::NeedsPacer {
+                voice_id: client.voice_id,
                 event_handle: ev,
                 existing_pacer: client.pacer.as_ref().map(Arc::clone),
             });
         }
-        client.started = true;
-        client.last_drain_at = Some(now);
-        Ok(StartPrep::StartedNoEvent)
+        client.begin_playback(now);
+        Ok(StartPrep::StartedNoEvent {
+            voice_id: client.voice_id,
+        })
     }
 
     fn audio_client_commit_start(
@@ -282,8 +284,6 @@ impl WasapiActor {
         let Some(event_handle) = client.event_handle.as_ref().map(Arc::clone) else {
             return Err(WasapiCmdError::Hresult(AUDCLNT_E_EVENTHANDLE_NOT_SET));
         };
-        client.started = true;
-        client.last_drain_at = Some(now);
         let (active_pacer, extra_pacer) = if let Some(existing) = client.pacer.as_ref() {
             let extra = (!Arc::ptr_eq(existing, &pacer)).then_some(pacer);
             (Arc::clone(existing), extra)
@@ -292,6 +292,7 @@ impl WasapiActor {
             client.pacer = Some(pacer);
             (installed, None)
         };
+        client.begin_playback(now);
         Ok(StartCommit {
             active_pacer,
             event_handle,
@@ -304,7 +305,7 @@ impl WasapiActor {
         &mut self,
         handle: u64,
         now: Instant,
-    ) -> Result<Option<Arc<QuantumPacer>>, WasapiCmdError> {
+    ) -> Result<StopPrep, WasapiCmdError> {
         let client = self.audio_client_mut(handle)?;
         if !client.initialized {
             return Err(WasapiCmdError::Hresult(AUDCLNT_E_NOT_INITIALIZED));
@@ -313,12 +314,14 @@ impl WasapiActor {
             return Err(WasapiCmdError::Hresult(HRESULT_S_FALSE));
         }
         if let Some(pacer) = client.pacer.as_ref() {
-            return Ok(Some(Arc::clone(pacer)));
+            return Ok(StopPrep::NeedsPacerStop(Arc::clone(pacer)));
         }
         client.advance_playback(now);
         client.started = false;
         client.last_drain_at = None;
-        Ok(None)
+        Ok(StopPrep::StoppedNoEvent {
+            voice_id: client.voice_id,
+        })
     }
 
     fn audio_client_commit_stop(
@@ -425,6 +428,9 @@ impl WasapiActor {
         }
         client.locked_frames = None;
         if written_frames == 0 {
+            if client.pacer.is_some() {
+                return Ok(Some((client.voice_id, Vec::new())));
+            }
             return Ok(None);
         }
         let Ok(frame_count_usize) = usize::try_from(written_frames) else {

@@ -92,6 +92,9 @@ static DWORD __stdcall uvr_async_worker_proc(void *param) {{
         struct uvr_com_invoke_args pkt;
         uvr_init_worker_wait_pkt(&pkt);
         NTSTATUS st = g_dispatch(g_handle, UVR_OP_COM_INVOKE, &pkt);
+        if (st == 0) {{
+            uvr_ensure_requested_event_workers(pkt.out_com_flags);
+        }}
         if (st != 0 || pkt.return_value != 0u) {{
             break;
         }}
@@ -114,6 +117,9 @@ static DWORD __stdcall uvr_async_worker_proc(void *param) {{
             pkt.callback_attributes = cont_token;
             pkt.callback_result = cb_res;
             st = g_dispatch(g_handle, UVR_OP_COM_INVOKE, &pkt);
+            if (st == 0) {{
+                uvr_ensure_requested_event_workers(pkt.out_com_flags);
+            }}
             if (st != 0 || pkt.return_value != 0u) {{
                 break;
             }}
@@ -209,10 +215,16 @@ fn append_event_worker_helpers(out: &mut String) -> Result<(), ShimGenError> {
     write!(
         out,
         "
-static volatile long g_uvr_event_worker_active = 0;
+struct uvr_event_lane {{
+    volatile long worker_active;
+    const unsigned int wait_op;
+}};
+
+static struct uvr_event_lane g_uvr_general_event_lane = {{ 0, UVR_OP_WAIT_EVENT_SIGNAL }};
+static struct uvr_event_lane g_uvr_audio_event_lane = {{ 0, UVR_OP_WAIT_AUDIO_EVENT_SIGNAL }};
 
 static DWORD __stdcall uvr_event_worker_proc(void *param) {{
-    (void)param;
+    struct uvr_event_lane *lane = (struct uvr_event_lane *)param;
     for (;;) {{
         if (g_dispatch == NULL || g_handle == 0u) {{
             break;
@@ -221,7 +233,7 @@ static DWORD __stdcall uvr_event_worker_proc(void *param) {{
         pkt.event_handle = 0u;
         pkt.action = UVR_EVENT_SIGNAL_ACTION_EXIT;
         pkt.status = 0;
-        NTSTATUS st = g_dispatch(g_handle, UVR_OP_WAIT_EVENT_SIGNAL, &pkt);
+        NTSTATUS st = g_dispatch(g_handle, lane->wait_op, &pkt);
         if (st != 0 || pkt.action == UVR_EVENT_SIGNAL_ACTION_EXIT) {{
             break;
         }}
@@ -233,18 +245,27 @@ static DWORD __stdcall uvr_event_worker_proc(void *param) {{
             }}
         }}
     }}
-    __atomic_store_n(&g_uvr_event_worker_active, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&lane->worker_active, 0, __ATOMIC_RELEASE);
     return 0u;
 }}
 
-static void uvr_ensure_event_worker(void) {{
-    if (__sync_bool_compare_and_swap(&g_uvr_event_worker_active, 0, 1)) {{
-        HANDLE thread = CreateThread(NULL, 0u, uvr_event_worker_proc, NULL, 0u, NULL);
+static void uvr_ensure_event_worker(struct uvr_event_lane *lane) {{
+    if (__sync_bool_compare_and_swap(&lane->worker_active, 0, 1)) {{
+        HANDLE thread = CreateThread(NULL, 0u, uvr_event_worker_proc, lane, 0u, NULL);
         if (thread != NULL) {{
             (void)CloseHandle(thread);
         }} else {{
-            __atomic_store_n(&g_uvr_event_worker_active, 0, __ATOMIC_RELEASE);
+            __atomic_store_n(&lane->worker_active, 0, __ATOMIC_RELEASE);
         }}
+    }}
+}}
+
+static void uvr_ensure_requested_event_workers(uint16_t out_com_flags) {{
+    if ((out_com_flags & UVR_COM_OUT_FLAG_ENSURE_EVENT_WORKER) != 0u) {{
+        uvr_ensure_event_worker(&g_uvr_general_event_lane);
+    }}
+    if ((out_com_flags & UVR_COM_OUT_FLAG_ENSURE_AUDIO_EVENT_WORKER) != 0u) {{
+        uvr_ensure_event_worker(&g_uvr_audio_event_lane);
     }}
 }}
 "
@@ -254,6 +275,6 @@ static void uvr_ensure_event_worker(void) {{
 
 pub(crate) fn append_async_worker_helpers(out: &mut String) -> Result<(), ShimGenError> {
     append_guest_callback_helpers(out)?;
-    append_async_worker_pool(out)?;
-    append_event_worker_helpers(out)
+    append_event_worker_helpers(out)?;
+    append_async_worker_pool(out)
 }

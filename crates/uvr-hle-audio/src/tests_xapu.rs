@@ -9,7 +9,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use opus_pure::{Application, MAX_PACKET_BYTES, OpusEncoder};
 use uvr_actor::ConsistentCell;
 use uvr_runtime_core::{
-    ApiModule, CarrierHost, CarrierHostConsumer, CarrierVmError, SymbolKey, VaReserveMode,
+    ApiModule, CarrierHost, CarrierHostConsumer, CarrierVmError, EventLane, SymbolKey,
+    VaReserveMode,
 };
 
 use crate::chad::{CHAD_DLL_NAME, ChadModule};
@@ -49,7 +50,7 @@ impl CarrierHost for MockEventHost {
         Err(CarrierVmError::Unsupported)
     }
 
-    fn signal_event(&self, event_handle: NonZeroU64) -> Result<(), CarrierVmError> {
+    fn signal_event(&self, _: EventLane, event_handle: NonZeroU64) -> Result<(), CarrierVmError> {
         self.signaled.modify(|list| {
             let mut next = list.clone();
             next.push(event_handle.get());
@@ -67,7 +68,7 @@ impl CarrierHost for MockEventHost {
         Err(CarrierVmError::Unsupported)
     }
 
-    fn close_handle(&self, handle: NonZeroU64) -> Result<(), CarrierVmError> {
+    fn close_handle(&self, _: EventLane, handle: NonZeroU64) -> Result<(), CarrierVmError> {
         self.closed.modify(|list| {
             let mut next = list.clone();
             next.push(handle.get());

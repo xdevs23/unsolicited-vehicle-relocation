@@ -5,7 +5,7 @@ use std::sync::Arc;
 use uvr_bridge_abi::ComInterfaceId;
 use uvr_guest_mem::{arg_u32_at, validate_ptr_alignment, write_aligned};
 use uvr_runtime_core::{
-    ApiStatus, ComCallOutcome, ComCallbackRequest, ComInvokeContext, ComInvokeOutcome,
+    ApiStatus, ComCallOutcome, ComCallbackRequest, ComInvokeContext, ComInvokeOutcome, EventLane,
 };
 
 use crate::error::{
@@ -13,7 +13,7 @@ use crate::error::{
     report_error,
 };
 use crate::wasapi::WasapiModule;
-use crate::wasapi_cmd::{StartPrep, WasapiCommand, WasapiSpatialCommand};
+use crate::wasapi_cmd::{StartPrep, StopPrep, WasapiCommand, WasapiSpatialCommand};
 use crate::wasapi_guids::{
     IID_ISPATIALAUDIOOBJECTRENDERSTREAM, IID_ISPATIALAUDIOOBJECTRENDERSTREAMBASE,
 };
@@ -146,21 +146,27 @@ impl WasapiModule {
 
     fn spatial_stream_start(&self, handle: u64) -> ComInvokeOutcome {
         let host = self.inner.carrier_host();
-        let (event_handle, existing_pacer) = match self.inner.ask(|reply| {
+        let (voice_id, event_handle, existing_pacer) = match self.inner.ask(|reply| {
             WasapiCommand::Spatial(WasapiSpatialCommand::PrepareStart { handle, reply })
         }) {
-            Ok(Ok(StartPrep::StartedNoEvent)) => return completed(com_hresult(HRESULT_S_OK)),
+            Ok(Ok(StartPrep::StartedNoEvent { voice_id })) => {
+                if let Err(err) = self.inner.backend().activate_stream(voice_id) {
+                    eprintln!("uvr-hle-audio: spatial stream activate failed: {err}");
+                }
+                return completed(com_hresult(HRESULT_S_OK));
+            }
             Ok(Ok(StartPrep::NeedsPacer {
+                voice_id,
                 event_handle,
                 existing_pacer,
-            })) => (event_handle, existing_pacer),
+            })) => (voice_id, event_handle, existing_pacer),
             Ok(Err(err)) => return completed(err.into_com_outcome()),
             Err(err) => return completed(com_error(&err)),
         };
 
         let (pacer, newly_spawned) = match existing_pacer {
             Some(existing) => (existing, false),
-            None => match QuantumPacer::spawn(Arc::clone(&event_handle), host) {
+            None => match QuantumPacer::spawn(voice_id, Arc::clone(&event_handle), host) {
                 Ok(spawned) => (Arc::new(spawned), true),
                 Err(err) => {
                     eprintln!("uvr-hle-audio: {err}");
@@ -198,7 +204,10 @@ impl WasapiModule {
         }
         drop(pacer);
 
-        if let Err(err) = commit.active_pacer.start(&commit.event_handle) {
+        if let Err(err) = commit
+            .active_pacer
+            .start(&commit.event_handle, &self.inner.backend())
+        {
             eprintln!("uvr-hle-audio: {err}");
             if !commit.was_started
                 && let Err(rb_err) = self.inner.ask(|reply| {
@@ -210,6 +219,7 @@ impl WasapiModule {
             return completed(com_hresult(HRESULT_E_FAIL));
         }
         ComInvokeOutcome::Callback(ComCallbackRequest::EnsureEventWorker {
+            lane: EventLane::Audio,
             return_value: HRESULT_S_OK,
         })
     }
@@ -218,8 +228,13 @@ impl WasapiModule {
         let pacer = match self.inner.ask(|reply| {
             WasapiCommand::Spatial(WasapiSpatialCommand::PrepareStop { handle, reply })
         }) {
-            Ok(Ok(Some(pacer))) => pacer,
-            Ok(Ok(None)) => return com_hresult(HRESULT_S_OK),
+            Ok(Ok(StopPrep::NeedsPacerStop(pacer))) => pacer,
+            Ok(Ok(StopPrep::StoppedNoEvent { voice_id })) => {
+                if let Err(err) = self.inner.backend().deactivate_stream(voice_id) {
+                    eprintln!("uvr-hle-audio: spatial stream deactivate failed: {err}");
+                }
+                return com_hresult(HRESULT_S_OK);
+            }
             Ok(Err(err)) => return err.into_com_outcome(),
             Err(err) => return com_error(&err),
         };

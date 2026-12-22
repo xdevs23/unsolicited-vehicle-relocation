@@ -120,8 +120,8 @@ fn append_com_invoke_loop(out: &mut String) {
         if (st == 0 && (pkt.out_com_flags & UVR_COM_OUT_FLAG_ENSURE_ASYNC_WORKER) != 0u) {
             uvr_ensure_async_worker();
         }
-        if (st == 0 && (pkt.out_com_flags & UVR_COM_OUT_FLAG_ENSURE_EVENT_WORKER) != 0u) {
-            uvr_ensure_event_worker();
+        if (st == 0) {
+            uvr_ensure_requested_event_workers(pkt.out_com_flags);
         }
         if (st == 0 && (pkt.out_com_flags & UVR_COM_OUT_FLAG_CALLBACK_HOST_ALLOC) != 0u
             && alloc_fn != NULL && host_alloc_attempted == 0) {

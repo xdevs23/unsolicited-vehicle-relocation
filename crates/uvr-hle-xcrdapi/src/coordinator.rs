@@ -19,6 +19,7 @@ use crate::abi::{
 use crate::com::{FactoryState, OpenedFile};
 use crate::error::XcrdError;
 use crate::queue::QueueState;
+use crate::queue_priority::QueuePriority;
 use crate::queue_request::QueueAbiKind;
 use crate::status::{CompletionHub, LateSlot, StatusArrayState};
 use crate::uring_actor::{ActorJob, UringActor};
@@ -93,6 +94,7 @@ pub enum CoordinatorCommand {
     CreateQueue {
         factory_handle: u64,
         desc: DStorageQueueDesc,
+        priority: QueuePriority,
         abi: QueueAbiKind,
         auto_submit: bool,
         reply: ReplySender<Option<u64>>,
@@ -307,6 +309,7 @@ impl XcrdCoordinator {
         &mut self,
         factory_handle: u64,
         desc: DStorageQueueDesc,
+        priority: QueuePriority,
         abi: QueueAbiKind,
         auto_submit: bool,
     ) -> Option<u64> {
@@ -314,7 +317,7 @@ impl XcrdCoordinator {
             let handle = self.alloc_handle(ComInterfaceId::DStorageQueue);
             drop(
                 self.queues
-                    .insert(handle, QueueState::new(desc, abi, auto_submit)),
+                    .insert(handle, QueueState::new(desc, priority, abi, auto_submit)),
             );
             handle
         })
@@ -348,11 +351,12 @@ impl XcrdCoordinator {
             CoordinatorCommand::CreateQueue {
                 factory_handle,
                 desc,
+                priority,
                 abi,
                 auto_submit,
                 reply,
             } => {
-                reply.send(self.create_queue(factory_handle, desc, abi, auto_submit));
+                reply.send(self.create_queue(factory_handle, desc, priority, abi, auto_submit));
             }
             CoordinatorCommand::RegisterOpenedFile {
                 factory_handle,

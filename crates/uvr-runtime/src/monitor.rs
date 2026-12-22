@@ -10,7 +10,8 @@ use std::time::Instant;
 use serde::Serialize;
 use uvr_actor::{ActorHandle, AskError, ReactorHandle};
 use uvr_runtime_core::{
-    DxMetricKind, DxTraceEvent, IoMetricKind, MissingApiEvent, ShaderCompileActivity, TelemetrySink,
+    AudioPlaybackTelemetry, DxMetricKind, DxTraceEvent, IoMetricKind, MissingApiEvent,
+    ShaderCompileActivity, TelemetrySink,
 };
 
 use crate::monitor_actor::{
@@ -186,10 +187,7 @@ impl LiveMonitor {
     pub(crate) fn poll_hud_sample_at(&self, now: Instant) -> Option<HudMetricsSample> {
         let actor = self.actor.as_ref()?;
         match actor.ask(|reply| MonitorCmd::PollHudSample {
-            t_ms: self.client.elapsed_ms_at(now),
-            dx: self.client.dx().snapshot(),
-            io: self.client.io().snapshot(),
-            dx_trace_dropped: self.client.dx().trace_dropped(),
+            totals: self.client.totals_at(now),
             reply,
         }) {
             Ok(sample) => Some(sample),
@@ -343,6 +341,10 @@ impl TelemetrySink for LiveMonitor {
         {
             eprintln!("uvr-runtime: failed recording io file: {err}");
         }
+    }
+
+    fn record_audio_playback(&self, playback: AudioPlaybackTelemetry) {
+        self.client.audio().record(playback);
     }
 
     fn record_missing_api(&self, event: MissingApiEvent<'_>) {

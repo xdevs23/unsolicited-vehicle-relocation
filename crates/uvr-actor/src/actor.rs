@@ -8,6 +8,7 @@ use crate::affinity::restore_host_affinity;
 use crate::error::{AskError, SendError, SpawnError, WaitError};
 use crate::handle::{MailboxExitGuard, MailboxHandle, WeakMailboxHandle, validate_thread_name};
 use crate::mailbox::{Coalesce, DeliveryMode, Intake, Mailbox, MailboxPort};
+use crate::priority::{ThreadSchedulingClass, enter_scheduling_class};
 use crate::reply::ReplySender;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -20,6 +21,10 @@ pub trait Actor: Send + 'static {
     type Message: Send + 'static;
 
     fn handle(&mut self, message: Self::Message) -> Flow;
+
+    fn scheduling_class(&self) -> ThreadSchedulingClass {
+        ThreadSchedulingClass::Normal
+    }
 
     fn on_stop(&mut self) {}
 }
@@ -128,6 +133,7 @@ where
         mailbox_for_thread.register_owner_thread(thread::current().id());
         let exit_guard = MailboxExitGuard::new(Arc::clone(&mailbox_for_thread));
         let mut actor = build(weak);
+        enter_scheduling_class(actor.scheduling_class());
         while let Some(message) = mailbox_for_thread.recv_blocking() {
             if actor.handle(message) == Flow::Stop {
                 break;

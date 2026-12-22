@@ -139,7 +139,13 @@ impl WasapiModule {
         };
         if let Some((voice_id, stereo)) = submission {
             let backend = self.inner.backend();
-            submit_voice_stereo_48k_f32(backend.as_ref(), voice_id, &stereo);
+            if stereo.is_empty() {
+                if let Err(err) = backend.submit_source_quantum(voice_id, &[]) {
+                    eprintln!("uvr-hle-audio: WASAPI empty quantum ack failed: {err}");
+                }
+            } else {
+                submit_voice_stereo_48k_f32(backend.as_ref(), voice_id, &stereo);
+            }
         }
         com_hresult(HRESULT_S_OK)
     }

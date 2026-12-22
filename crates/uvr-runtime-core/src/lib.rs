@@ -19,11 +19,12 @@ pub use api::{
 };
 pub use audio::{
     AudioBackend, AudioBackendConsumer, AudioBackendConsumerSlot, AudioBackendSlot, AudioBuffer,
-    AudioFormat, OUTPUT_CHANNELS, OUTPUT_SAMPLE_RATE_HZ,
+    AudioDemandListener, AudioDemandSource, AudioFormat, AudioPacing, OUTPUT_CHANNELS,
+    OUTPUT_SAMPLE_RATE_HZ,
 };
 pub use carrier::{
-    CarrierHost, CarrierHostConsumer, CarrierHostConsumerSlot, CarrierVmError, GPU_VA_40BIT_LIMIT,
-    UMA_VA_LIMIT, VaReserveMode,
+    CarrierHost, CarrierHostConsumer, CarrierHostConsumerSlot, CarrierVmError, EventLane,
+    GPU_VA_40BIT_LIMIT, UMA_VA_LIMIT, VaReserveMode,
 };
 pub use error::{AudioBackendFailure, RuntimeError};
 pub use fence::{
@@ -32,7 +33,7 @@ pub use fence::{
 };
 pub use input::{KeyboardInputSink, KeyboardInputSlot};
 pub use io_stream::{
-    BcPackFormat, DecompressionCodec, IoStreamer, StreamCompletion, StreamRequest,
+    BcPackFormat, DecompressionCodec, IoStreamer, StreamCompletion, StreamPriority, StreamRequest,
 };
 pub use memory::{
     AddressSpace, AddressSpaceSlot, AliasedVirtualRangesVersioned, MemoryProtect, MemoryRegionInfo,
@@ -45,9 +46,9 @@ pub use surface::{
     SurfaceLayoutCalculatorSlot, SwizzleMode, TEXTURE_LAYOUT_SWIZZLE_BASE,
 };
 pub use telemetry::{
-    DxMetricKind, DxTraceEvent, IoMetricKind, MissingApiEvent, MissingApiKind,
-    ShaderCompileActivity, ShaderCompileKind, TelemetryConsumer, TelemetryConsumerSlot,
-    TelemetrySink,
+    AudioPlaybackTelemetry, DxMetricKind, DxTraceEvent, IoMetricKind, MissingApiEvent,
+    MissingApiKind, ShaderCompileActivity, ShaderCompileKind, TelemetryConsumer,
+    TelemetryConsumerSlot, TelemetrySink,
 };
 
 #[cfg(test)]

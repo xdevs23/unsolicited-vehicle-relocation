@@ -14,7 +14,8 @@ use rustix::io::Errno;
 use serde::Deserialize;
 use uvr_bridge_abi::BridgeStatus;
 use uvr_runtime_core::{
-    DxMetricKind, DxTraceEvent, IoMetricKind, MissingApiEvent, MissingApiKind, TelemetrySink,
+    AudioPlaybackTelemetry, DxMetricKind, DxTraceEvent, IoMetricKind, MissingApiEvent,
+    MissingApiKind, TelemetryConsumerSlot, TelemetrySink,
 };
 
 use crate::monitor::LiveMonitor;
@@ -39,12 +40,23 @@ struct WireIoTotals {
     read_bytes: u64,
 }
 
+#[derive(Debug, PartialEq, Eq, Deserialize)]
+struct WireAudioTotals {
+    underruns: u64,
+    ring_fill_frames: u64,
+    ring_target_frames: u64,
+    tick_to_submit_us: u64,
+    late_ticks: u64,
+    lost_ticks: u64,
+}
+
 #[derive(Debug, Deserialize)]
 struct WireMetricsMsg {
     #[serde(rename = "type")]
     msg_type: String,
     dx: WireDxTotals,
     io: WireIoTotals,
+    audio: WireAudioTotals,
     xcrd_inflight: u64,
     dx_trace_dropped: u64,
     missing_api_unique: usize,
@@ -131,6 +143,14 @@ fn live_monitor_socket_streams_metrics_dx_trace_missing_and_cleans_up() {
     monitor.record_dx_metric(DxMetricKind::ShaderCacheHit, 3);
     monitor.record_io(IoMetricKind::Read, 2, 8192);
     monitor.record_io(IoMetricKind::InflightStart, 1, 0);
+    monitor.record_audio_playback(AudioPlaybackTelemetry {
+        underruns: 3,
+        ring_fill_frames: 2048,
+        ring_target_frames: 3072,
+        tick_to_submit_us: 1500,
+        late_ticks: 2,
+        lost_ticks: 1,
+    });
     monitor.record_missing_api(MissingApiEvent {
         module: "custom.dll",
         kind: MissingApiKind::UnimplementedSymbol,
@@ -147,6 +167,17 @@ fn live_monitor_socket_streams_metrics_dx_trace_missing_and_cleans_up() {
     assert_eq!(initial.dx.shader_cache_hit, 3);
     assert_eq!(initial.io.read_ops, 2);
     assert_eq!(initial.io.read_bytes, 8192);
+    assert_eq!(
+        initial.audio,
+        WireAudioTotals {
+            underruns: 3,
+            ring_fill_frames: 2048,
+            ring_target_frames: 3072,
+            tick_to_submit_us: 1500,
+            late_ticks: 2,
+            lost_ticks: 1,
+        }
+    );
     assert_eq!(initial.xcrd_inflight, 1);
     assert_eq!(initial.dx_trace_dropped, 0);
     assert_eq!(initial.missing_api_unique, 1);
@@ -388,6 +419,75 @@ fn live_monitor_socket_discards_overlong_command_through_newline() {
 
     drop(reader);
     drop(writer);
+    monitor.shutdown();
+    assert!(!sock_path.exists());
+}
+
+#[test]
+fn audio_telemetry_consumer_wires_to_live_monitor_and_serializes_nonzero_updates() {
+    let dir = TempMonitorDir::new("audio_e2e");
+    let sock_path = dir.path.join("monitor.sock");
+    let monitor = start_socket_monitor(sock_path.clone());
+
+    let store = uvr_hle_registry::build_store();
+    let consumers = match store.all::<TelemetryConsumerSlot>() {
+        Ok(list) => list,
+        Err(err) => panic!("failed querying telemetry consumers: {err}"),
+    };
+    assert!(!consumers.is_empty());
+    let sink: Arc<dyn TelemetrySink> = Arc::clone(&monitor) as Arc<dyn TelemetrySink>;
+    for consumer in &consumers {
+        consumer.attach_telemetry(Arc::clone(&sink));
+    }
+
+    let first = AudioPlaybackTelemetry {
+        underruns: 2,
+        ring_fill_frames: 1536,
+        ring_target_frames: 5120,
+        tick_to_submit_us: 8250,
+        late_ticks: 4,
+        lost_ticks: 1,
+    };
+    sink.record_audio_playback(first);
+
+    let (mut writer, mut reader) = connect_client(&sock_path);
+    let msg1: WireMetricsMsg = parse_json(&read_line_checked(&mut reader));
+    assert_eq!(
+        msg1.audio,
+        WireAudioTotals {
+            underruns: 2,
+            ring_fill_frames: 1536,
+            ring_target_frames: 5120,
+            tick_to_submit_us: 8250,
+            late_ticks: 4,
+            lost_ticks: 1,
+        }
+    );
+
+    let updated = AudioPlaybackTelemetry {
+        underruns: 5,
+        ring_fill_frames: 4096,
+        ring_target_frames: 8192,
+        tick_to_submit_us: 12_400,
+        late_ticks: 7,
+        lost_ticks: 2,
+    };
+    sink.record_audio_playback(updated);
+    write_checked(&mut writer, b"snapshot\n");
+    let msg2: WireMetricsMsg = parse_json(&read_line_checked(&mut reader));
+    assert_eq!(
+        msg2.audio,
+        WireAudioTotals {
+            underruns: 5,
+            ring_fill_frames: 4096,
+            ring_target_frames: 8192,
+            tick_to_submit_us: 12_400,
+            late_ticks: 7,
+            lost_ticks: 2,
+        }
+    );
+
+    close_and_wait_server_eof(writer, reader);
     monitor.shutdown();
     assert!(!sock_path.exists());
 }

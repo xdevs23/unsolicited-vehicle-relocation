@@ -8,16 +8,15 @@ use std::slice;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering, fence};
 
-use uvr_actor::{ReactorWaker, SpscConsumer, SpscProducer};
+use uvr_actor::{ReactorWaker, SpscConsumer};
 use uvr_runtime_core::{OUTPUT_CHANNELS, OUTPUT_SAMPLE_RATE_HZ};
 
-use crate::ring::AudioMixRing;
+use crate::meters::StreamMeters;
 
 pub(crate) const STEREO_CHANNELS: usize = OUTPUT_CHANNELS as usize;
 pub(crate) const STEREO_F32_STRIDE_BYTES: usize = STEREO_CHANNELS * size_of::<f32>();
 pub(crate) const DEFAULT_QUANTUM_FRAMES: usize = 1024;
 pub(crate) const RT_RING_CAPACITY_FRAMES: usize = 32_768;
-pub(crate) const MAX_REFILL_TARGET_FRAMES: usize = RT_RING_CAPACITY_FRAMES / 2;
 pub(crate) const RT_RING_CAPACITY: NonZeroUsize = match NonZeroUsize::new(RT_RING_CAPACITY_FRAMES) {
     Some(cap) => cap,
     None => panic!("RT_RING_CAPACITY_FRAMES must be non-zero"),
@@ -32,115 +31,13 @@ pub(crate) const DECLICK_FADE_OUT_FRAMES: usize =
     frames_for_rate_divisor(OUTPUT_SAMPLE_RATE_HZ, 400);
 pub(crate) const DECLICK_FADE_IN_FRAMES: usize =
     frames_for_rate_divisor(OUTPUT_SAMPLE_RATE_HZ, 800);
-const MIN_TARGET_FRAMES: usize = 2048;
 const RT_SCRATCH_FRAMES: usize = 2048;
 const RT_SCRATCH_SAMPLES: usize = RT_SCRATCH_FRAMES * STEREO_CHANNELS;
-const CLEAN_PUMPS_BEFORE_DECAY: u32 = 256;
-const MAX_UNDERRUN_STEPS_PER_UPDATE: u64 = 16;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct TaggedFrame {
     pub(crate) epoch: u64,
     pub(crate) samples: [f32; 2],
-}
-
-#[must_use]
-pub(crate) const fn refill_target_frames(quantum_frames: usize) -> usize {
-    let desired = quantum_frames.saturating_mul(4);
-    if desired < MIN_TARGET_FRAMES {
-        MIN_TARGET_FRAMES
-    } else if desired > MAX_REFILL_TARGET_FRAMES {
-        MAX_REFILL_TARGET_FRAMES
-    } else {
-        desired
-    }
-}
-
-pub(crate) struct AdaptiveJitterCushion {
-    observed_underruns: u64,
-    extra_frames: usize,
-    clean_pumps: u32,
-}
-
-impl AdaptiveJitterCushion {
-    #[must_use]
-    pub(crate) const fn new() -> Self {
-        Self {
-            observed_underruns: 0,
-            extra_frames: 0,
-            clean_pumps: 0,
-        }
-    }
-
-    #[must_use]
-    pub(crate) fn update(
-        &mut self,
-        quantum_frames: usize,
-        underrun_events: u64,
-        pushed_frames: usize,
-    ) -> usize {
-        let baseline = refill_target_frames(quantum_frames);
-        let max_extra = MAX_REFILL_TARGET_FRAMES.saturating_sub(baseline);
-        if underrun_events > self.observed_underruns {
-            let steps =
-                (underrun_events - self.observed_underruns).min(MAX_UNDERRUN_STEPS_PER_UPDATE);
-            self.observed_underruns = underrun_events;
-            self.clean_pumps = 0;
-            let mut target = baseline
-                .saturating_add(self.extra_frames)
-                .min(MAX_REFILL_TARGET_FRAMES);
-            for _ in 0..steps {
-                target = target.saturating_mul(2).min(MAX_REFILL_TARGET_FRAMES);
-            }
-            self.extra_frames = target.saturating_sub(baseline);
-        } else if pushed_frames > 0 && self.extra_frames > 0 {
-            self.clean_pumps = self.clean_pumps.saturating_add(1);
-            if self.clean_pumps >= CLEAN_PUMPS_BEFORE_DECAY {
-                self.clean_pumps = 0;
-                let step = quantum_frames.max(512);
-                self.extra_frames = self.extra_frames.saturating_sub(step);
-            }
-        }
-        self.extra_frames = self.extra_frames.min(max_extra);
-        baseline.saturating_add(self.extra_frames)
-    }
-}
-
-pub(crate) fn pump_ring_into_spsc(
-    ring: &mut AudioMixRing,
-    mix_buf: &mut Vec<f32>,
-    pcm_tx: &mut SpscProducer<TaggedFrame>,
-    target_frames: usize,
-    flush_epoch: u64,
-) -> usize {
-    if !ring.has_audio() {
-        return 0;
-    }
-    let in_ring = pcm_tx.len();
-    if in_ring >= target_frames {
-        return 0;
-    }
-    let free = pcm_tx.capacity().saturating_sub(in_ring);
-    let need = (target_frames - in_ring).min(free);
-    if need == 0 {
-        return 0;
-    }
-    let sample_count = need.saturating_mul(STEREO_CHANNELS);
-    mix_buf.resize(sample_count, 0.0);
-    let mixed_frames = ring.mix_into(&mut mix_buf[..sample_count]);
-    let mut pushed = 0usize;
-    for frame_idx in 0..mixed_frames {
-        let base = frame_idx * STEREO_CHANNELS;
-        let frame = TaggedFrame {
-            epoch: flush_epoch,
-            samples: [mix_buf[base], mix_buf[base + 1]],
-        };
-        if pcm_tx.push(frame).is_err() {
-            break;
-        }
-        pushed += 1;
-    }
-    pushed
 }
 
 pub(crate) fn maybe_wake_reactor(
@@ -171,13 +68,18 @@ fn fade_ratio(step: usize, total: usize) -> f32 {
     f32::from(step_u16) / f32::from(total_u16)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PlaybackPhase {
+    Buffering,
+    Playing,
+}
+
 pub(crate) struct RtDrainState {
     consumer: SpscConsumer<TaggedFrame>,
-    underrun_events: Arc<AtomicU64>,
-    producer_active: Arc<AtomicBool>,
+    meters: Arc<StreamMeters>,
+    phase: PlaybackPhase,
+    first_unflushed: Option<TaggedFrame>,
     last_flush_epoch: u64,
-    has_audio_since_reset: bool,
-    in_silence: bool,
     last_output: [f32; 2],
     fade_out_start: [f32; 2],
     fade_out_pos: usize,
@@ -186,18 +88,13 @@ pub(crate) struct RtDrainState {
 }
 
 impl RtDrainState {
-    pub(crate) fn new(
-        consumer: SpscConsumer<TaggedFrame>,
-        underrun_events: Arc<AtomicU64>,
-        producer_active: Arc<AtomicBool>,
-    ) -> Self {
+    pub(crate) fn new(consumer: SpscConsumer<TaggedFrame>, meters: Arc<StreamMeters>) -> Self {
         Self {
             consumer,
-            underrun_events,
-            producer_active,
+            meters,
+            phase: PlaybackPhase::Buffering,
+            first_unflushed: None,
             last_flush_epoch: 0,
-            has_audio_since_reset: false,
-            in_silence: false,
             last_output: [0.0, 0.0],
             fade_out_start: [0.0, 0.0],
             fade_out_pos: DECLICK_FADE_OUT_FRAMES,
@@ -206,80 +103,118 @@ impl RtDrainState {
         }
     }
 
+    #[must_use]
+    pub(crate) fn queued_frames(&self) -> usize {
+        self.consumer
+            .len()
+            .saturating_add(usize::from(self.first_unflushed.is_some()))
+    }
+
+    fn enter_buffering(&mut self) {
+        self.phase = PlaybackPhase::Buffering;
+        self.meters.playing.store(false, Ordering::Release);
+        self.fade_out_start = self.last_output;
+        self.fade_out_pos = if self.last_output == [0.0, 0.0] {
+            DECLICK_FADE_OUT_FRAMES
+        } else {
+            0
+        };
+    }
+
+    fn enter_playing(&mut self) {
+        self.phase = PlaybackPhase::Playing;
+        self.meters.playing.store(true, Ordering::Release);
+        self.fade_out_pos = DECLICK_FADE_OUT_FRAMES;
+        self.fade_in_start = self.last_output;
+        self.fade_in_pos = 0;
+    }
+
+    fn discard_flushed_frames(&mut self, flush_epoch: u64) {
+        self.first_unflushed = self
+            .first_unflushed
+            .take()
+            .filter(|frame| frame.epoch >= flush_epoch);
+        while self.first_unflushed.is_none() {
+            let Some(frame) = self.consumer.pop() else {
+                break;
+            };
+            if frame.epoch >= flush_epoch {
+                self.first_unflushed = Some(frame);
+            }
+        }
+    }
+
+    fn start_when_filled(&mut self) {
+        if self.phase == PlaybackPhase::Playing {
+            return;
+        }
+        let feed_ended = !self.meters.feed_live.load(Ordering::Acquire);
+        let queued = self.queued_frames();
+        let target = self.meters.target_frames.load(Ordering::Acquire);
+        if queued > 0 && (feed_ended || queued >= target) {
+            self.enter_playing();
+        }
+    }
+
+    fn next_playing_frame(&mut self) -> Option<TaggedFrame> {
+        if self.phase == PlaybackPhase::Buffering {
+            return None;
+        }
+        let popped = self.first_unflushed.take().or_else(|| self.consumer.pop());
+        if popped.is_none() {
+            if self.meters.feed_live.load(Ordering::Acquire) {
+                increment_atomic_u64(&self.meters.underrun_events);
+            }
+            self.enter_buffering();
+        }
+        popped
+    }
+
+    fn fade_in_sample(&mut self, samples: [f32; 2]) -> [f32; 2] {
+        if self.fade_in_pos >= DECLICK_FADE_IN_FRAMES {
+            return samples;
+        }
+        self.fade_in_pos += 1;
+        let gain = fade_ratio(self.fade_in_pos, DECLICK_FADE_IN_FRAMES);
+        let inv = 1.0 - gain;
+        [
+            self.fade_in_start[0] * inv + samples[0] * gain,
+            self.fade_in_start[1] * inv + samples[1] * gain,
+        ]
+    }
+
+    fn fade_out_sample(&mut self) -> [f32; 2] {
+        if self.fade_out_pos >= DECLICK_FADE_OUT_FRAMES {
+            return [0.0, 0.0];
+        }
+        self.fade_out_pos += 1;
+        let remaining = fade_ratio(
+            DECLICK_FADE_OUT_FRAMES - self.fade_out_pos,
+            DECLICK_FADE_OUT_FRAMES,
+        );
+        [
+            self.fade_out_start[0] * remaining,
+            self.fade_out_start[1] * remaining,
+        ]
+    }
+
     pub(crate) fn drain_frames(&mut self, flush_epoch: u64, out_stereo_f32: &mut [f32]) -> usize {
         if flush_epoch != self.last_flush_epoch {
             self.last_flush_epoch = flush_epoch;
-            self.in_silence = false;
-            self.has_audio_since_reset = false;
-            self.fade_in_start = self.last_output;
-            self.fade_in_pos = 0;
-            if self.last_output == [0.0, 0.0] {
-                self.fade_out_pos = DECLICK_FADE_OUT_FRAMES;
-            } else {
-                self.fade_out_start = self.last_output;
-                self.fade_out_pos = 0;
-            }
+            self.discard_flushed_frames(flush_epoch);
+            self.enter_buffering();
         }
-        let frames = out_stereo_f32.len() / STEREO_CHANNELS;
-        for frame_idx in 0..frames {
-            let popped = loop {
-                match self.consumer.pop() {
-                    Some(frame) if frame.epoch < flush_epoch => {}
-                    other => break other,
-                }
-            };
-            let sample = if let Some(frame) = popped {
-                self.has_audio_since_reset = true;
-                if self.in_silence || self.fade_out_pos < DECLICK_FADE_OUT_FRAMES {
-                    self.in_silence = false;
-                    self.fade_out_pos = DECLICK_FADE_OUT_FRAMES;
-                    self.fade_in_start = self.last_output;
-                    self.fade_in_pos = 0;
-                }
-                if self.fade_in_pos < DECLICK_FADE_IN_FRAMES {
-                    self.fade_in_pos += 1;
-                    let gain = fade_ratio(self.fade_in_pos, DECLICK_FADE_IN_FRAMES);
-                    let inv = 1.0 - gain;
-                    [
-                        self.fade_in_start[0] * inv + frame.samples[0] * gain,
-                        self.fade_in_start[1] * inv + frame.samples[1] * gain,
-                    ]
-                } else {
-                    frame.samples
-                }
-            } else {
-                if !self.in_silence && self.has_audio_since_reset {
-                    self.in_silence = true;
-                    if self.producer_active.load(Ordering::Acquire) {
-                        increment_atomic_u64(&self.underrun_events);
-                    }
-                    self.fade_out_start = self.last_output;
-                    self.fade_out_pos = if self.last_output == [0.0, 0.0] {
-                        DECLICK_FADE_OUT_FRAMES
-                    } else {
-                        0
-                    };
-                }
-                if self.fade_out_pos < DECLICK_FADE_OUT_FRAMES {
-                    self.fade_out_pos += 1;
-                    let remaining = fade_ratio(
-                        DECLICK_FADE_OUT_FRAMES - self.fade_out_pos,
-                        DECLICK_FADE_OUT_FRAMES,
-                    );
-                    [
-                        self.fade_out_start[0] * remaining,
-                        self.fade_out_start[1] * remaining,
-                    ]
-                } else {
-                    [0.0, 0.0]
-                }
+        self.start_when_filled();
+        let frames = out_stereo_f32.as_chunks_mut::<STEREO_CHANNELS>().0;
+        for out in &mut *frames {
+            let sample = match self.next_playing_frame() {
+                Some(frame) => self.fade_in_sample(frame.samples),
+                None => self.fade_out_sample(),
             };
             self.last_output = sample;
-            let base = frame_idx * STEREO_CHANNELS;
-            out_stereo_f32[base] = sample[0];
-            out_stereo_f32[base + 1] = sample[1];
+            *out = sample;
         }
-        frames
+        frames.len()
     }
 }
 
@@ -289,20 +224,16 @@ pub(crate) struct RtProcessState {
 }
 
 impl RtProcessState {
-    pub(crate) fn new(
-        consumer: SpscConsumer<TaggedFrame>,
-        underrun_events: Arc<AtomicU64>,
-        producer_active: Arc<AtomicBool>,
-    ) -> Self {
+    pub(crate) fn new(consumer: SpscConsumer<TaggedFrame>, meters: Arc<StreamMeters>) -> Self {
         Self {
-            drain: RtDrainState::new(consumer, underrun_events, producer_active),
+            drain: RtDrainState::new(consumer, meters),
             scratch: vec![0.0f32; RT_SCRATCH_SAMPLES].into_boxed_slice(),
         }
     }
 
     #[must_use]
     pub(crate) fn remaining_frames(&self) -> usize {
-        self.drain.consumer.len()
+        self.drain.queued_frames()
     }
 }
 

@@ -4,27 +4,46 @@ use std::collections::VecDeque;
 use std::num::NonZeroU64;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use uvr_actor::{Actor, ActorHandle, Flow, Intake, ReplySender, spawn};
-use uvr_runtime_core::CarrierVmError;
+use uvr_actor::{
+    Actor, ActorHandle, Flow, Intake, ReplySender, ThreadSchedulingClass, enter_scheduling_class,
+    spawn,
+};
+use uvr_runtime_core::{CarrierVmError, EventLane};
 
-static EVENT_WORKER_REQUESTED: AtomicBool = AtomicBool::new(false);
+static GENERAL_WORKER_REQUESTED: AtomicBool = AtomicBool::new(false);
+static AUDIO_WORKER_REQUESTED: AtomicBool = AtomicBool::new(false);
 
 thread_local! {
     static IN_WINE_BRIDGE_CALL: AtomicBool = const { AtomicBool::new(false) };
+    static AUDIO_WORKER_PRIORITIZED: AtomicBool = const { AtomicBool::new(false) };
 }
 
-pub(crate) fn request_event_worker() {
-    EVENT_WORKER_REQUESTED.store(true, Ordering::Release);
+const fn worker_request(lane: EventLane) -> &'static AtomicBool {
+    match lane {
+        EventLane::General => &GENERAL_WORKER_REQUESTED,
+        EventLane::Audio => &AUDIO_WORKER_REQUESTED,
+    }
 }
 
-pub(crate) fn clear_event_worker_request() {
-    EVENT_WORKER_REQUESTED.store(false, Ordering::Release);
+const fn queue_thread_name(lane: EventLane) -> &'static str {
+    match lane {
+        EventLane::General => "uvr-event-queue",
+        EventLane::Audio => "uvr-audio-event",
+    }
+}
+
+fn request_event_worker(lane: EventLane) {
+    worker_request(lane).store(true, Ordering::Release);
+}
+
+fn clear_event_worker_request(lane: EventLane) {
+    worker_request(lane).store(false, Ordering::Release);
 }
 
 #[must_use]
-pub(crate) fn take_event_worker_request() -> bool {
-    EVENT_WORKER_REQUESTED.load(Ordering::Acquire)
-        && EVENT_WORKER_REQUESTED.swap(false, Ordering::AcqRel)
+pub(crate) fn take_event_worker_request(lane: EventLane) -> bool {
+    let requested = worker_request(lane);
+    requested.load(Ordering::Acquire) && requested.swap(false, Ordering::AcqRel)
 }
 
 pub(crate) struct WineThreadGuard {
@@ -50,6 +69,12 @@ pub(crate) fn is_on_wine_thread() -> bool {
     IN_WINE_BRIDGE_CALL.with(|flag| flag.load(Ordering::Relaxed))
 }
 
+fn prioritize_audio_worker_thread() {
+    if !AUDIO_WORKER_PRIORITIZED.with(|entered| entered.swap(true, Ordering::Relaxed)) {
+        enter_scheduling_class(ThreadSchedulingClass::Realtime);
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum EventSignalCmd {
     SetEvent(NonZeroU64),
@@ -72,8 +97,8 @@ enum EventQueueMsg {
     },
 }
 
-#[derive(Default)]
 struct EventQueueActor {
+    lane: EventLane,
     pending: VecDeque<EventSignalCmd>,
     waiters: VecDeque<ReplySender<Option<EventSignalCmd>>>,
     shutdown: bool,
@@ -81,6 +106,16 @@ struct EventQueueActor {
 }
 
 impl EventQueueActor {
+    const fn new(lane: EventLane) -> Self {
+        Self {
+            lane,
+            pending: VecDeque::new(),
+            waiters: VecDeque::new(),
+            shutdown: false,
+            worker_seen: false,
+        }
+    }
+
     fn deliver_or_queue(&mut self, cmd: EventSignalCmd) {
         if let Some(waiter) = self.waiters.pop_front() {
             waiter.send(Some(cmd));
@@ -88,13 +123,20 @@ impl EventQueueActor {
         }
         self.pending.push_back(cmd);
         if !self.worker_seen {
-            request_event_worker();
+            request_event_worker(self.lane);
         }
     }
 }
 
 impl Actor for EventQueueActor {
     type Message = EventQueueMsg;
+
+    fn scheduling_class(&self) -> ThreadSchedulingClass {
+        match self.lane {
+            EventLane::General => ThreadSchedulingClass::Normal,
+            EventLane::Audio => ThreadSchedulingClass::Realtime,
+        }
+    }
 
     fn handle(&mut self, message: Self::Message) -> Flow {
         match message {
@@ -115,7 +157,7 @@ impl Actor for EventQueueActor {
             }
             EventQueueMsg::WaitNext { reply } => {
                 self.worker_seen = true;
-                clear_event_worker_request();
+                clear_event_worker_request(self.lane);
                 if let Some(cmd) = self.pending.pop_front() {
                     reply.send(Some(cmd));
                 } else if self.shutdown {
@@ -146,18 +188,19 @@ impl Actor for EventQueueActor {
 }
 
 pub(crate) struct EventSignalQueue {
+    lane: EventLane,
     actor: Option<ActorHandle<EventQueueMsg>>,
     shutdown: AtomicBool,
 }
 
 impl EventSignalQueue {
     #[must_use]
-    pub(crate) fn new() -> Self {
-        request_event_worker();
+    pub(crate) fn new(lane: EventLane) -> Self {
+        request_event_worker(lane);
         let actor = match spawn(
-            "uvr-event-queue",
+            queue_thread_name(lane),
             Intake::unbounded(),
-            EventQueueActor::default(),
+            EventQueueActor::new(lane),
         ) {
             Ok(handle) => Some(handle),
             Err(err) => {
@@ -166,6 +209,7 @@ impl EventSignalQueue {
             }
         };
         Self {
+            lane,
             actor,
             shutdown: AtomicBool::new(false),
         }
@@ -208,6 +252,9 @@ impl EventSignalQueue {
 
     #[must_use]
     pub(crate) fn wait_next(&self) -> Option<EventSignalCmd> {
+        if self.lane == EventLane::Audio {
+            prioritize_audio_worker_thread();
+        }
         let actor = self.actor.as_ref()?;
         match actor.ask(|reply| EventQueueMsg::WaitNext { reply }) {
             Ok(cmd) => cmd,
@@ -220,7 +267,7 @@ impl EventSignalQueue {
 
     pub(crate) fn shutdown(&self) {
         self.shutdown.store(true, Ordering::Release);
-        clear_event_worker_request();
+        clear_event_worker_request(self.lane);
         if let Some(actor) = &self.actor
             && let Err(err) = actor.ask(|reply| EventQueueMsg::Shutdown { reply })
         {
@@ -245,7 +292,7 @@ mod tests {
     use std::sync::Arc;
     use std::thread;
 
-    use uvr_runtime_core::CarrierVmError;
+    use uvr_runtime_core::{CarrierVmError, EventLane};
 
     use super::{EventSignalCmd, EventSignalQueue};
 
@@ -258,7 +305,7 @@ mod tests {
 
     #[test]
     fn shutdown_drains_all_leftover_close_handles_and_rejects_new_enqueues() {
-        let queue = EventSignalQueue::new();
+        let queue = EventSignalQueue::new(EventLane::General);
         assert_eq!(queue.enqueue(EventSignalCmd::SetEvent(nz(1))), Ok(()));
         assert_eq!(queue.enqueue(EventSignalCmd::CloseHandle(nz(2))), Ok(()));
         assert_eq!(queue.enqueue(EventSignalCmd::SetEvent(nz(3))), Ok(()));
@@ -285,7 +332,7 @@ mod tests {
 
     #[test]
     fn shutdown_wakes_parked_waiter_with_none_when_empty() {
-        let queue = Arc::new(EventSignalQueue::new());
+        let queue = Arc::new(EventSignalQueue::new(EventLane::General));
         let waiter_queue = Arc::clone(&queue);
         let handle = thread::spawn(move || waiter_queue.wait_next());
         queue.shutdown();

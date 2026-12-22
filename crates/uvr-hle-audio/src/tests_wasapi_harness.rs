@@ -11,8 +11,8 @@ use uvr_guest_mem::GuestBuffer;
 use uvr_runtime_core::{
     ApiModule, AudioBackend, AudioBackendConsumer, AudioBuffer, AudioFormat, CarrierHost,
     CarrierHostConsumer, CarrierVmError, ComCallOutcome, ComCallbackRequest, ComDispatcher,
-    ComInvokeContext, ComInvokeOutcome, OUTPUT_CHANNELS, OUTPUT_SAMPLE_RATE_HZ, RuntimeError,
-    SymbolKey, VaReserveMode,
+    ComInvokeContext, ComInvokeOutcome, EventLane, OUTPUT_CHANNELS, OUTPUT_SAMPLE_RATE_HZ,
+    RuntimeError, SymbolKey, VaReserveMode,
 };
 
 use crate::error::HRESULT_S_OK;
@@ -182,7 +182,12 @@ impl CarrierHost for RecordingCarrierHost {
         Err(CarrierVmError::Unsupported)
     }
 
-    fn signal_event(&self, event_handle: NonZeroU64) -> Result<(), CarrierVmError> {
+    fn signal_event(
+        &self,
+        lane: EventLane,
+        event_handle: NonZeroU64,
+    ) -> Result<(), CarrierVmError> {
+        assert_eq!(lane, EventLane::Audio);
         self.log.modify(|cur| {
             let mut next = cur.clone();
             next.signals.push(event_handle);
@@ -201,7 +206,8 @@ impl CarrierHost for RecordingCarrierHost {
             .ok_or(CarrierVmError::InvalidAddress)
     }
 
-    fn close_handle(&self, handle: NonZeroU64) -> Result<(), CarrierVmError> {
+    fn close_handle(&self, lane: EventLane, handle: NonZeroU64) -> Result<(), CarrierVmError> {
+        assert_eq!(lane, EventLane::Audio);
         self.log.modify(|cur| {
             let mut next = cur.clone();
             next.closed.push(handle);
@@ -269,7 +275,11 @@ pub(crate) fn invoke_start(
 ) -> (u64, bool) {
     match wasapi.invoke_com_with_context(iface_id, handle, slot, &[], ComInvokeContext::default()) {
         ComInvokeOutcome::Completed(outcome) => (outcome.return_value, false),
-        ComInvokeOutcome::Callback(ComCallbackRequest::EnsureEventWorker { return_value }) => {
+        ComInvokeOutcome::Callback(ComCallbackRequest::EnsureEventWorker {
+            lane,
+            return_value,
+        }) => {
+            assert_eq!(lane, EventLane::Audio);
             (return_value, true)
         }
         ComInvokeOutcome::Callback(cb) => panic!("unexpected callback from Start: {cb:?}"),

@@ -3,12 +3,28 @@
 use uvr_bridge_abi::{
     BridgeStatus, COM_OUT_FLAG_CALLBACK_COM_ALLOC, COM_OUT_FLAG_CALLBACK_CONTINUE,
     COM_OUT_FLAG_CALLBACK_GUEST_CALL, COM_OUT_FLAG_CALLBACK_HOST_ALLOC,
-    COM_OUT_FLAG_ENSURE_ASYNC_WORKER, COM_OUT_FLAG_ENSURE_EVENT_WORKER, ComInvokeArgs,
-    ComReleaseArgs,
+    COM_OUT_FLAG_ENSURE_ASYNC_WORKER, COM_OUT_FLAG_ENSURE_AUDIO_EVENT_WORKER,
+    COM_OUT_FLAG_ENSURE_EVENT_WORKER, ComInvokeArgs, ComReleaseArgs,
 };
-use uvr_runtime_core::{ComCallbackRequest, CreatedComObject};
+use uvr_runtime_core::{ComCallbackRequest, CreatedComObject, EventLane};
 
 use crate::dispatch::ComReleaseOutcome;
+use crate::event_worker::take_event_worker_request;
+
+const fn event_worker_flag(lane: EventLane) -> u16 {
+    match lane {
+        EventLane::General => COM_OUT_FLAG_ENSURE_EVENT_WORKER,
+        EventLane::Audio => COM_OUT_FLAG_ENSURE_AUDIO_EVENT_WORKER,
+    }
+}
+
+#[must_use]
+pub(crate) fn take_requested_event_worker_flags() -> u16 {
+    [EventLane::General, EventLane::Audio]
+        .into_iter()
+        .filter(|&lane| take_event_worker_request(lane))
+        .fold(0, |flags, lane| flags | event_worker_flag(lane))
+}
 
 pub(crate) fn apply_created_com(
     created: Option<CreatedComObject>,
@@ -100,9 +116,9 @@ pub(crate) fn apply_com_callback_request(
             packet.callback_size = size;
             packet.out_com_flags = COM_OUT_FLAG_CALLBACK_COM_ALLOC;
         }
-        ComCallbackRequest::EnsureEventWorker { return_value } => {
+        ComCallbackRequest::EnsureEventWorker { lane, return_value } => {
             packet.return_value = return_value;
-            packet.out_com_flags = COM_OUT_FLAG_ENSURE_EVENT_WORKER;
+            packet.out_com_flags = event_worker_flag(lane);
         }
     }
     BridgeStatus::Success

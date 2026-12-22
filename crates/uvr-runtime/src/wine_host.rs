@@ -4,10 +4,9 @@ use std::ffi::{CStr, c_char, c_int, c_void};
 use std::mem::{align_of, offset_of, size_of};
 use std::num::NonZeroU64;
 use std::ptr;
-use std::sync::Arc;
 
 use uvr_actor::OnceInit;
-use uvr_runtime_core::{CarrierHost, CarrierVmError, VaReserveMode};
+use uvr_runtime_core::{CarrierHost, CarrierVmError, EventLane, VaReserveMode};
 
 use crate::event_worker::{EventSignalCmd, EventSignalQueue, is_on_wine_thread};
 use crate::wine_vm::{
@@ -243,24 +242,34 @@ pub(crate) fn map_nt_failure(status: i32) -> CarrierVmError {
 }
 
 pub struct WineCarrierHost {
-    event_queue: Arc<EventSignalQueue>,
+    general_events: EventSignalQueue,
+    audio_events: EventSignalQueue,
 }
 
 impl WineCarrierHost {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            event_queue: Arc::new(EventSignalQueue::new()),
+            general_events: EventSignalQueue::new(EventLane::General),
+            audio_events: EventSignalQueue::new(EventLane::Audio),
+        }
+    }
+
+    const fn event_queue(&self, lane: EventLane) -> &EventSignalQueue {
+        match lane {
+            EventLane::General => &self.general_events,
+            EventLane::Audio => &self.audio_events,
         }
     }
 
     #[must_use]
-    pub(crate) fn wait_event_signal(&self) -> Option<EventSignalCmd> {
-        self.event_queue.wait_next()
+    pub(crate) fn wait_event_signal(&self, lane: EventLane) -> Option<EventSignalCmd> {
+        self.event_queue(lane).wait_next()
     }
 
-    pub(crate) fn shutdown_event_worker(&self) {
-        self.event_queue.shutdown();
+    pub(crate) fn shutdown_event_workers(&self) {
+        self.audio_events.shutdown();
+        self.general_events.shutdown();
     }
 }
 
@@ -278,10 +287,14 @@ impl CarrierHost for WineCarrierHost {
         release_va_with_hooks(resolve_wine_nt_hooks().vm_hooks.free_vm, base, size)
     }
 
-    fn signal_event(&self, event_handle: NonZeroU64) -> Result<(), CarrierVmError> {
+    fn signal_event(
+        &self,
+        lane: EventLane,
+        event_handle: NonZeroU64,
+    ) -> Result<(), CarrierVmError> {
         if !is_on_wine_thread() {
             return self
-                .event_queue
+                .event_queue(lane)
                 .enqueue(EventSignalCmd::SetEvent(event_handle));
         }
         let Some(set_event) = resolve_wine_nt_hooks().set_event else {
@@ -369,14 +382,14 @@ impl CarrierHost for WineCarrierHost {
         NonZeroU64::new(dup_raw).ok_or(CarrierVmError::InvalidAddress)
     }
 
-    fn close_handle(&self, handle: NonZeroU64) -> Result<(), CarrierVmError> {
+    fn close_handle(&self, lane: EventLane, handle: NonZeroU64) -> Result<(), CarrierVmError> {
         if !is_on_wine_thread() {
             return self
-                .event_queue
+                .event_queue(lane)
                 .enqueue(EventSignalCmd::CloseHandle(handle));
         }
         if self
-            .event_queue
+            .event_queue(lane)
             .try_enqueue_if_active_or_pending(EventSignalCmd::CloseHandle(handle))?
         {
             return Ok(());

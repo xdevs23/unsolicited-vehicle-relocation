@@ -4,11 +4,12 @@ use std::collections::BTreeSet;
 use std::mem::{align_of, offset_of, size_of};
 
 use crate::{
-    BRIDGE_OP_COUNT, BridgeOp, BridgeStatus, COM_INTERFACE_SPECS, COM_INVOKE_FLAG_COM_ALLOC_DONE,
-    COM_INVOKE_FLAG_GUEST_CALL_DONE, COM_INVOKE_FLAG_HAS_HOST_ALLOCATOR,
-    COM_INVOKE_FLAG_HOST_ALLOC_DONE, COM_INVOKE_KNOWN_FLAGS, COM_OUT_FLAG_CALLBACK_COM_ALLOC,
-    COM_OUT_FLAG_CALLBACK_CONTINUE, COM_OUT_FLAG_CALLBACK_GUEST_CALL,
-    COM_OUT_FLAG_CALLBACK_HOST_ALLOC, COM_OUT_FLAG_ENSURE_ASYNC_WORKER,
+    BRIDGE_ABI_VERSION, BRIDGE_OP_COUNT, BridgeOp, BridgeStatus, COM_INTERFACE_SPECS,
+    COM_INVOKE_FLAG_COM_ALLOC_DONE, COM_INVOKE_FLAG_GUEST_CALL_DONE,
+    COM_INVOKE_FLAG_HAS_HOST_ALLOCATOR, COM_INVOKE_FLAG_HOST_ALLOC_DONE, COM_INVOKE_KNOWN_FLAGS,
+    COM_OUT_FLAG_CALLBACK_COM_ALLOC, COM_OUT_FLAG_CALLBACK_CONTINUE,
+    COM_OUT_FLAG_CALLBACK_GUEST_CALL, COM_OUT_FLAG_CALLBACK_HOST_ALLOC,
+    COM_OUT_FLAG_ENSURE_ASYNC_WORKER, COM_OUT_FLAG_ENSURE_AUDIO_EVENT_WORKER,
     COM_OUT_FLAG_ENSURE_EVENT_WORKER, CONSOLE_SHIM_MANIFEST, ComInterfaceId, ComInvokeArgs,
     ComLifetimeModel, ComMethodSpec, ComProxyHeader, ComReleaseArgs, ComReturnConvention,
     ComVtblEntry, ComVtblTableArgs, EVENT_SIGNAL_ACTION_CLOSE, EVENT_SIGNAL_ACTION_EXIT,
@@ -29,7 +30,9 @@ fn bridge_ops_round_trip_and_reject_unknown_codes() {
         BridgeOp::ComRelease,
         BridgeOp::RegisterComVtables,
         BridgeOp::WaitEventSignal,
+        BridgeOp::WaitAudioEventSignal,
     ];
+    assert_eq!(BRIDGE_ABI_VERSION, 2);
     assert_eq!(ops.len(), BRIDGE_OP_COUNT);
     for (expected_idx, op) in ops.into_iter().enumerate() {
         let expected = match u32::try_from(expected_idx) {
@@ -59,8 +62,9 @@ fn bridge_ops_round_trip_and_reject_unknown_codes() {
             COM_OUT_FLAG_CALLBACK_CONTINUE,
             COM_OUT_FLAG_ENSURE_EVENT_WORKER,
             COM_OUT_FLAG_CALLBACK_COM_ALLOC,
+            COM_OUT_FLAG_ENSURE_AUDIO_EVENT_WORKER,
         ),
-        (1, 2, 4, 8, 16, 32)
+        (1, 2, 4, 8, 16, 32, 64)
     );
     assert_eq!(
         (

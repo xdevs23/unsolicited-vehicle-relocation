@@ -118,7 +118,12 @@ fn closed_queue_enqueue_request_does_not_advance_seq_or_grow_failed_seqs() {
         name_ptr: 0,
         device_ptr: 0,
     };
-    let mut queue = QueueState::new(desc, QueueAbiKind::Pc, false);
+    let mut queue = QueueState::new(
+        desc,
+        crate::queue_priority::QueuePriority::Normal,
+        QueueAbiKind::Pc,
+        false,
+    );
     queue.closed = true;
 
     let files = HashMap::new();

@@ -9,24 +9,24 @@ use std::slice;
 use uvr_bridge_abi::{
     BRIDGE_OP_COUNT, BridgeOp, BridgeStatus, COM_INTERFACE_SPECS, COM_INVOKE_FLAG_COM_ALLOC_DONE,
     COM_INVOKE_FLAG_GUEST_CALL_DONE, COM_INVOKE_FLAG_HAS_HOST_ALLOCATOR,
-    COM_INVOKE_FLAG_HOST_ALLOC_DONE, COM_INVOKE_KNOWN_FLAGS, COM_OUT_FLAG_ENSURE_EVENT_WORKER,
-    CONSOLE_SHIM_MANIFEST, ComInvokeArgs, ComReleaseArgs, ComVtblEntry, ComVtblTableArgs,
-    EventSignalArgs, HealthArgs, INVOKE_FLAG_HAS_ORDINAL, INVOKE_FLAG_USE_DLL_NAME,
-    INVOKE_KNOWN_FLAGS, InitArgs, InvokeArgs, MAX_CALLBACK_ARGS, MAX_INVOKE_ARGS,
+    COM_INVOKE_FLAG_HOST_ALLOC_DONE, COM_INVOKE_KNOWN_FLAGS, CONSOLE_SHIM_MANIFEST, ComInvokeArgs,
+    ComReleaseArgs, ComVtblEntry, ComVtblTableArgs, HealthArgs, INVOKE_FLAG_HAS_ORDINAL,
+    INVOKE_FLAG_USE_DLL_NAME, INVOKE_KNOWN_FLAGS, InitArgs, InvokeArgs, MAX_CALLBACK_ARGS,
+    MAX_INVOKE_ARGS,
 };
 use uvr_runtime_core::{ComInvokeContext, GuestCallbackResult, MAX_GUEST_CALLBACK_ARGS, SymbolKey};
 
 use crate::bridge_packet::{
     apply_com_callback_request, apply_com_invoke_created, apply_com_release_outcome,
-    apply_created_com,
+    apply_created_com, take_requested_event_worker_flags,
 };
 
+use crate::bridge_event::{wine_op_wait_audio_event_signal, wine_op_wait_event_signal};
 use crate::dispatch::{
     ComDispatchOutcome, ComReleaseOutcome, handle_com_invoke, handle_com_release, handle_init,
     handle_invoke, handle_query_health, handle_register_com_vtables, handle_shutdown,
-    handle_wait_event_signal,
 };
-use crate::event_worker::{WineThreadGuard, take_event_worker_request};
+use crate::event_worker::WineThreadGuard;
 
 const MAX_FFI_NAME_BYTES: usize = 4096;
 
@@ -39,13 +39,14 @@ const _: () = {
     assert!(BridgeOp::ComRelease.as_u32() as usize == 5);
     assert!(BridgeOp::RegisterComVtables.as_u32() as usize == 6);
     assert!(BridgeOp::WaitEventSignal.as_u32() as usize == 7);
-    assert!(BRIDGE_OP_COUNT == 8);
+    assert!(BridgeOp::WaitAudioEventSignal.as_u32() as usize == 8);
+    assert!(BRIDGE_OP_COUNT == 9);
     assert!(MAX_CALLBACK_ARGS == MAX_GUEST_CALLBACK_ARGS);
 };
 
 pub type WineUnixCallEntry = unsafe extern "C" fn(*mut c_void) -> i32;
 
-fn catch_bridge_panic<F>(f: F) -> i32
+pub(crate) fn catch_bridge_panic<F>(f: F) -> i32
 where
     F: FnOnce() -> BridgeStatus,
 {
@@ -58,7 +59,7 @@ where
     code
 }
 
-fn is_aligned_for<T>(ptr: *mut c_void) -> bool {
+pub(crate) fn is_aligned_for<T>(ptr: *mut c_void) -> bool {
     !ptr.is_null() && ptr.addr().is_multiple_of(align_of::<T>())
 }
 
@@ -219,10 +220,8 @@ unsafe extern "C" fn wine_op_invoke_symbol(args: *mut c_void) -> i32 {
                                         &mut packet.out_com_flags,
                                         &mut packet.out_com_handle,
                                     );
-                                    if outcome.status == BridgeStatus::Success
-                                        && take_event_worker_request()
-                                    {
-                                        packet.out_com_flags |= COM_OUT_FLAG_ENSURE_EVENT_WORKER;
+                                    if outcome.status == BridgeStatus::Success {
+                                        packet.out_com_flags |= take_requested_event_worker_flags();
                                     }
                                     outcome.status
                                 }
@@ -343,8 +342,8 @@ unsafe extern "C" fn wine_op_com_invoke(args: *mut c_void) -> i32 {
                     outcome.status
                 }
             };
-            if dispatch_status == BridgeStatus::Success && take_event_worker_request() {
-                packet.out_com_flags |= COM_OUT_FLAG_ENSURE_EVENT_WORKER;
+            if dispatch_status == BridgeStatus::Success {
+                packet.out_com_flags |= take_requested_event_worker_flags();
             }
             dispatch_status
         };
@@ -425,26 +424,6 @@ unsafe extern "C" fn wine_op_register_com_vtables(args: *mut c_void) -> i32 {
     })
 }
 
-/// # Safety
-///
-/// `args` must be a non-null, properly aligned pointer to an initialized, writable
-/// `EventSignalArgs` owned exclusively by the caller for the duration of this call.
-unsafe extern "C" fn wine_op_wait_event_signal(args: *mut c_void) -> i32 {
-    catch_bridge_panic(|| {
-        if !is_aligned_for::<EventSignalArgs>(args) {
-            return BridgeStatus::InvalidParameter;
-        }
-        let raw = args.cast::<EventSignalArgs>();
-        // SAFETY: Reading the caller-owned `EventSignalArgs` by value avoids aliasing across FFI; `is_aligned_for` verified non-null and alignment, and the caller guarantees initialization.
-        let mut packet = unsafe { ptr::read(raw) };
-        let status = handle_wait_event_signal(&mut packet);
-        packet.status = status.code();
-        // SAFETY: Writing results back to the caller-owned `EventSignalArgs` requires `ptr::write`; `raw` is non-null, aligned, and exclusively writable for this call.
-        unsafe { ptr::write(raw, packet) };
-        status
-    })
-}
-
 // SAFETY: Wine 11.0 loads `__wine_unix_call_funcs` by exact unmangled symbol name from `x86_64-unix/uvr_carrier.so`; no other symbol in this binary shares the name.
 #[unsafe(no_mangle)]
 pub static __wine_unix_call_funcs: [WineUnixCallEntry; BRIDGE_OP_COUNT] = [
@@ -456,6 +435,7 @@ pub static __wine_unix_call_funcs: [WineUnixCallEntry; BRIDGE_OP_COUNT] = [
     wine_op_com_release,
     wine_op_register_com_vtables,
     wine_op_wait_event_signal,
+    wine_op_wait_audio_event_signal,
 ];
 
 /// # Safety

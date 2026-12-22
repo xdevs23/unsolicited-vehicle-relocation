@@ -8,6 +8,8 @@ mod chad;
 #[forbid(unsafe_code)]
 mod error;
 #[forbid(unsafe_code)]
+mod quantum_cadence;
+#[forbid(unsafe_code)]
 mod reactor_wake;
 mod shape;
 mod shape_cmd;
@@ -24,6 +26,8 @@ mod tests_actor_lifecycle;
 mod tests_audio_pipeline;
 #[cfg(test)]
 mod tests_chad;
+#[cfg(test)]
+mod tests_demand_pacing;
 #[cfg(test)]
 mod tests_shape_xma;
 #[cfg(test)]
@@ -110,6 +114,8 @@ mod xaudio2_mixer;
 #[forbid(unsafe_code)]
 mod xaudio2_mixer_reactor;
 mod xaudio2_perf;
+#[forbid(unsafe_code)]
+mod xaudio2_render_clock;
 #[forbid(unsafe_code)]
 mod xaudio2_routing;
 mod xaudio2_source;

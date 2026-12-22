@@ -53,6 +53,15 @@ impl fmt::Display for DecompressionCodec {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum StreamPriority {
+    Realtime,
+    High,
+    #[default]
+    Normal,
+    Low,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StreamRequest {
     pub request_id: u64,
@@ -61,6 +70,7 @@ pub struct StreamRequest {
     pub uncompressed_size: u64,
     pub codec: DecompressionCodec,
     pub destination_address: u64,
+    pub priority: StreamPriority,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

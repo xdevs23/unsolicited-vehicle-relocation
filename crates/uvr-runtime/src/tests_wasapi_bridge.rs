@@ -11,7 +11,7 @@ use uvr_bridge_abi::{
     ComInterfaceId, ComInvokeArgs, EVENT_SIGNAL_ACTION_CLOSE, EVENT_SIGNAL_ACTION_EXIT,
     EVENT_SIGNAL_ACTION_SET, EventSignalArgs, MAX_CALLBACK_ARGS, MAX_INVOKE_ARGS,
 };
-use uvr_runtime_core::{CarrierHost, CarrierVmError};
+use uvr_runtime_core::{CarrierHost, CarrierVmError, EventLane};
 
 use crate::event_worker::WineThreadGuard;
 use crate::state::current_runtime;
@@ -254,12 +254,12 @@ fn runtime_dispatch_round_trips_com_task_alloc_and_event_worker_signals() {
             bg_host.duplicate_handle(ev_set),
             Err(CarrierVmError::NotOnCarrierThread)
         );
-        assert_eq!(bg_host.signal_event(ev_set), Ok(()));
+        assert_eq!(bg_host.signal_event(EventLane::General, ev_set), Ok(()));
     });
     assert!(bg.join().is_ok());
     {
         let wine_guard = WineThreadGuard::enter();
-        assert_eq!(host.close_handle(ev_close), Ok(()));
+        assert_eq!(host.close_handle(EventLane::General, ev_close), Ok(()));
         drop(wine_guard);
     }
 

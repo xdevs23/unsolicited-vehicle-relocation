@@ -26,6 +26,7 @@ use crate::coordinator::{CoordinatorCommand, CoordinatorDeps, QueueCommand, Xcrd
 use crate::error::{HRESULT_E_INVALIDARG, HRESULT_E_NOTIMPL, HRESULT_S_OK, XcrdError};
 use crate::profile_observe::resolve_canonical_game_root;
 use crate::queue::read_memory_source;
+use crate::queue_priority::QueuePriority;
 use crate::status::{CompletionHub, LateSlot, StatusArrayState};
 use crate::uring_actor::{ActorJob, JobCompletionMeta, JobDestination, JobSource};
 
@@ -365,6 +366,7 @@ impl IoStreamer for XcrdModule {
                 codec: request.codec,
                 destination: JobDestination::VirtualAddress(request.destination_address),
                 cancelled: Arc::new(AtomicBool::new(false)),
+                priority: QueuePriority::from_stream_priority(request.priority),
                 queue_target: None,
                 notify_hub: true,
                 inflight_recorded: false,

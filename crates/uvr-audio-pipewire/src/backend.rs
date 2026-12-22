@@ -8,12 +8,13 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use rustix::event::{EventfdFlags, eventfd};
-use uvr_actor::{Intake, ReactorHandle, spawn_reactor};
+use uvr_actor::{Intake, ReactorHandle, ReplySender, spawn_reactor};
 use uvr_audio_codec::{
     AudioCodecError, PcmSampleFormat, convert_to_stereo_48k_f32, decode_pcm_to_f32,
 };
 use uvr_runtime_core::{
-    AudioBackend, AudioBuffer, OUTPUT_CHANNELS, OUTPUT_SAMPLE_RATE_HZ, RuntimeError,
+    AudioBackend, AudioBuffer, AudioDemandSource, OUTPUT_CHANNELS, OUTPUT_SAMPLE_RATE_HZ,
+    RuntimeError, TelemetryConsumer, TelemetrySink,
 };
 
 use crate::error::PipeWireError;
@@ -60,15 +61,29 @@ impl PipeWireAudioSink {
             .map_err(|_| PipeWireError::ReactorUnavailable)?
     }
 
-    fn push_voice_stereo_f32(&self, voice_id: u64, samples: Vec<f32>) -> Result<(), RuntimeError> {
+    fn push_quantum(
+        &self,
+        source_id: u64,
+        voices: Vec<(u64, Vec<f32>)>,
+    ) -> Result<(), RuntimeError> {
         self.reactor()
             .map_err(|err| err.to_runtime_error())?
-            .ask(|reply| PipeWireCommand::SubmitVoice {
-                voice_id,
-                samples,
+            .ask(|reply| PipeWireCommand::SubmitQuantum {
+                source_id,
+                voices,
                 reply,
             })
             .map_err(|_| PipeWireError::ReactorUnavailable.to_runtime_error())?
+    }
+
+    fn ask_unit(
+        &self,
+        build: impl FnOnce(ReplySender<()>) -> PipeWireCommand,
+    ) -> Result<(), RuntimeError> {
+        self.reactor()
+            .map_err(|err| err.to_runtime_error())?
+            .ask(build)
+            .map_err(|_| PipeWireError::ReactorUnavailable.to_runtime_error())
     }
 }
 
@@ -97,7 +112,7 @@ impl AudioBackend for PipeWireAudioSink {
         if stereo.is_empty() {
             return Ok(());
         }
-        self.push_voice_stereo_f32(0, stereo)
+        self.push_quantum(0, vec![(0, stereo)])
     }
 
     fn submit_voice_frames(
@@ -105,33 +120,70 @@ impl AudioBackend for PipeWireAudioSink {
         voice_id: u64,
         stereo_48k_f32: &[f32],
     ) -> Result<(), RuntimeError> {
-        if stereo_48k_f32.is_empty() {
+        let sanitized = sanitize_stereo_f32(stereo_48k_f32);
+        if sanitized.is_empty() {
             return Ok(());
         }
-        let usable = stereo_48k_f32.len() - (stereo_48k_f32.len() % STEREO_CHANNELS);
-        if usable == 0 {
-            return Ok(());
-        }
-        let sanitized: Vec<f32> = stereo_48k_f32[..usable]
+        self.push_quantum(voice_id, vec![(voice_id, sanitized)])
+    }
+
+    fn submit_source_quantum(
+        &self,
+        source_id: u64,
+        voices: &[(u64, Vec<f32>)],
+    ) -> Result<(), RuntimeError> {
+        let sanitized: Vec<(u64, Vec<f32>)> = voices
             .iter()
-            .map(|&s| if s.is_finite() { s } else { 0.0 })
+            .map(|(voice_id, stereo)| (*voice_id, sanitize_stereo_f32(stereo)))
+            .filter(|(_, stereo)| !stereo.is_empty())
             .collect();
-        self.push_voice_stereo_f32(voice_id, sanitized)
+        self.push_quantum(source_id, sanitized)
+    }
+
+    fn attach_demand_source(&self, source: AudioDemandSource) -> Result<(), RuntimeError> {
+        self.ask_unit(|reply| PipeWireCommand::AttachDemandSource { source, reply })
+    }
+
+    fn detach_demand_source(&self, source_id: u64) -> Result<(), RuntimeError> {
+        self.ask_unit(|reply| PipeWireCommand::DetachDemandSource { source_id, reply })
+    }
+
+    fn activate_stream(&self, source_id: u64) -> Result<(), RuntimeError> {
+        self.ask_unit(|reply| PipeWireCommand::ActivateStream { source_id, reply })
+    }
+
+    fn deactivate_stream(&self, source_id: u64) -> Result<(), RuntimeError> {
+        self.ask_unit(|reply| PipeWireCommand::DeactivateStream { source_id, reply })
     }
 
     fn remove_voice(&self, voice_id: u64) -> Result<(), RuntimeError> {
-        self.reactor()
-            .map_err(|err| err.to_runtime_error())?
-            .ask(|reply| PipeWireCommand::RemoveVoice { voice_id, reply })
-            .map_err(|_| PipeWireError::ReactorUnavailable.to_runtime_error())
+        self.ask_unit(|reply| PipeWireCommand::RemoveVoice { voice_id, reply })
     }
 
     fn flush(&self) -> Result<(), RuntimeError> {
-        self.reactor()
-            .map_err(|err| err.to_runtime_error())?
-            .ask(|reply| PipeWireCommand::Flush { reply })
-            .map_err(|_| PipeWireError::ReactorUnavailable.to_runtime_error())
+        self.ask_unit(|reply| PipeWireCommand::Flush { reply })
     }
+}
+
+impl TelemetryConsumer for PipeWireAudioSink {
+    fn attach_telemetry(&self, sink: Arc<dyn TelemetrySink>) {
+        let attached = self.reactor().and_then(|reactor| {
+            reactor
+                .tell(PipeWireCommand::AttachTelemetry { sink })
+                .map_err(|_| PipeWireError::ReactorUnavailable)
+        });
+        if let Err(err) = attached {
+            eprintln!("uvr-audio-pipewire: playback telemetry unavailable: {err}");
+        }
+    }
+}
+
+fn sanitize_stereo_f32(stereo: &[f32]) -> Vec<f32> {
+    let usable = stereo.len() - (stereo.len() % STEREO_CHANNELS);
+    stereo[..usable]
+        .iter()
+        .map(|&s| if s.is_finite() { s } else { 0.0 })
+        .collect()
 }
 
 fn decode_buffer_to_stereo_48k(buffer: &AudioBuffer) -> Result<Vec<f32>, PipeWireError> {

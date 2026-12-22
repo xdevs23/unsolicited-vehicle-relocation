@@ -183,7 +183,24 @@ mod tests {
         assert!(carrier_c.contains("UVR_OP_WAIT_EVENT_SIGNAL"));
         assert!(carrier_c.contains("offsetof(struct uvr_event_signal_args, action)"));
         assert!(carrier_c.contains("uvr_event_worker_proc"));
-        assert!(carrier_c.contains("uvr_ensure_event_worker()"));
+        assert!(carrier_c.contains("{ 0, UVR_OP_WAIT_EVENT_SIGNAL }"));
+        assert!(carrier_c.contains("{ 0, UVR_OP_WAIT_AUDIO_EVENT_SIGNAL }"));
+        assert!(carrier_c.contains("uvr_ensure_event_worker(&g_uvr_general_event_lane)"));
+        assert!(carrier_c.contains("uvr_ensure_event_worker(&g_uvr_audio_event_lane)"));
+        let Some(worker_start) = carrier_c.find("uvr_async_worker_proc(void *param)") else {
+            panic!("missing uvr_async_worker_proc");
+        };
+        let Some(worker_end) = carrier_c[worker_start..].find("uvr_ensure_async_worker(void)")
+        else {
+            panic!("missing end of uvr_async_worker_proc");
+        };
+        let worker_body = &carrier_c[worker_start..worker_start + worker_end];
+        assert_eq!(
+            worker_body
+                .matches("uvr_ensure_requested_event_workers(pkt.out_com_flags);")
+                .count(),
+            2
+        );
         assert!(carrier_c.contains("uvr_resolve_co_task_mem_alloc()"));
         assert!(carrier_c.contains("\"CoTaskMemAlloc\""));
         assert!(carrier_c.contains("\"ole32.dll\""));
@@ -206,6 +223,7 @@ mod tests {
             Ok(text) => text,
             Err(err) => panic!("failed to read uvr_carrier.h: {err}"),
         };
+        assert_eq!(BRIDGE_ABI_VERSION, 2);
         assert!(carrier_h.contains(&format!(
             "#define UVR_BRIDGE_ABI_VERSION {BRIDGE_ABI_VERSION}u"
         )));

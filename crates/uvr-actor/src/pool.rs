@@ -75,10 +75,24 @@ impl PoolState {
         }
     }
 
+    fn urgent_contention(&self) -> bool {
+        let crit = Priority::Critical.lane_index();
+        let high = Priority::High.lane_index();
+        self.active_by_lane[crit] > 0
+            || self.active_by_lane[high] > 0
+            || !self.lanes[crit].is_empty()
+            || !self.lanes[high].is_empty()
+    }
+
     fn lane_structurally_allowed(&self, priority: Priority) -> bool {
         match priority {
             Priority::Critical | Priority::High => true,
-            Priority::Normal | Priority::Background => {
+            Priority::Normal => {
+                self.worker_count <= 1
+                    || self.active_workers + 1 < self.worker_count
+                    || !self.urgent_contention()
+            }
+            Priority::Background => {
                 self.worker_count <= 1 || self.active_workers + 1 < self.worker_count
             }
         }

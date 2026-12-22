@@ -5,6 +5,7 @@ mod console_x_options;
 mod event_waiter;
 mod factory_x;
 mod physical_pages;
+mod queue_priority;
 mod semantics;
 mod signal_event;
 mod staging_failure;

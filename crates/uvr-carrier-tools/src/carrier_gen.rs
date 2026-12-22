@@ -200,6 +200,7 @@ fn append_carrier_types(out: &mut String) -> Result<(), ShimGenError> {
     let op_com_release = BridgeOp::ComRelease.as_u32();
     let op_register_vtbls = BridgeOp::RegisterComVtables.as_u32();
     let op_wait_event_signal = BridgeOp::WaitEventSignal.as_u32();
+    let op_wait_audio_event_signal = BridgeOp::WaitAudioEventSignal.as_u32();
 
     write!(
         out,
@@ -212,7 +213,8 @@ enum uvr_bridge_op {{
     UVR_OP_COM_INVOKE = {op_com_invoke}u,
     UVR_OP_COM_RELEASE = {op_com_release}u,
     UVR_OP_REGISTER_COM_VTABLES = {op_register_vtbls}u,
-    UVR_OP_WAIT_EVENT_SIGNAL = {op_wait_event_signal}u
+    UVR_OP_WAIT_EVENT_SIGNAL = {op_wait_event_signal}u,
+    UVR_OP_WAIT_AUDIO_EVENT_SIGNAL = {op_wait_audio_event_signal}u
 }};
 
 enum uvr_event_signal_action {{
@@ -385,8 +387,8 @@ uint64_t __stdcall uvr_carrier_invoke(
     pkt.out_com_flags = 0u;
     pkt.out_com_handle = 0u;
     NTSTATUS st = g_dispatch(g_handle, UVR_OP_INVOKE_SYMBOL, &pkt);
-    if (st == 0 && (pkt.out_com_flags & UVR_COM_OUT_FLAG_ENSURE_EVENT_WORKER) != 0u) {{
-        uvr_ensure_event_worker();
+    if (st == 0) {{
+        uvr_ensure_requested_event_workers(pkt.out_com_flags);
     }}
     if (st == 0 && pkt.out_com_handle != 0u) {{
         (void)uvr_com_write_out_proxy(

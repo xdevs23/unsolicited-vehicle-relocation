@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use uvr_actor::{Actor, ActorHandle, ConsistentCell, Flow, Intake, ReplySender, spawn};
-use uvr_runtime_core::{CarrierHost, FenceSignalSink, StreamCompletion};
+use uvr_runtime_core::{CarrierHost, EventLane, FenceSignalSink, StreamCompletion};
 
 use crate::abi::DStorageErrorRecord;
 use crate::error::{HRESULT_E_INVALIDARG, HRESULT_E_PENDING, HRESULT_S_OK, XcrdError};
@@ -253,7 +253,7 @@ impl QueueBarrierTracker {
                     carrier_host,
                 } => match carrier_host {
                     Some(host) => {
-                        if let Err(err) = host.signal_event(event_handle) {
+                        if let Err(err) = host.signal_event(EventLane::General, event_handle) {
                             eprintln!(
                                 "uvr-hle-xcrdapi: failed to signal host event 0x{:x}: {err}",
                                 event_handle.get()

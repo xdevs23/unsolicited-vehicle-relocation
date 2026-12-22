@@ -8,8 +8,8 @@ use std::time::{Duration, Instant};
 use uvr_audio_codec::PitchResampler;
 use uvr_guest_mem::GuestBuffer;
 use uvr_runtime_core::{
-    AudioFormat, CarrierVmError, ComCallOutcome, ComCallbackRequest, ComInvokeOutcome,
-    OUTPUT_CHANNELS, OUTPUT_SAMPLE_RATE_HZ,
+    AudioFormat, AudioPacing, CarrierVmError, ComCallOutcome, ComCallbackRequest, ComInvokeOutcome,
+    EventLane, OUTPUT_CHANNELS, OUTPUT_SAMPLE_RATE_HZ,
 };
 
 use crate::error::{
@@ -17,8 +17,10 @@ use crate::error::{
 };
 use crate::wasapi::WasapiModule;
 use crate::wasapi_abi::WaveSampleEncoding;
-use crate::wasapi_cmd::{EventHandleCommit, StartPrep, WasapiClientCommand, WasapiCommand};
-use crate::wasapi_constants::WASAPI_OUTPUT_QUANTUM_FRAMES;
+use crate::wasapi_cmd::{
+    EventHandleCommit, StartPrep, StopPrep, WasapiClientCommand, WasapiCommand,
+};
+use crate::wasapi_constants::{WASAPI_OUTPUT_QUANTUM_FRAMES, quantum_frames_for_rate};
 use crate::wasapi_io::{com_error, com_hresult, completed};
 use crate::wasapi_pacer::{OwnedEventHandle, QuantumPacer};
 
@@ -35,6 +37,7 @@ pub(crate) struct AudioClientInner {
     pub(crate) locked_frames: Option<u32>,
     pub(crate) buffered_frames: u64,
     pub(crate) last_drain_at: Option<Instant>,
+    played_device_periods: u64,
     pub(crate) resampler: Option<PitchResampler>,
     pub(crate) render_buffer: Option<GuestBuffer>,
     pub(crate) pacer: Option<Arc<QuantumPacer>>,
@@ -61,6 +64,7 @@ impl AudioClientInner {
             locked_frames: None,
             buffered_frames: 0,
             last_drain_at: None,
+            played_device_periods: 0,
             resampler: None,
             render_buffer: None,
             pacer: None,
@@ -68,8 +72,36 @@ impl AudioClientInner {
         }
     }
 
+    pub(crate) fn begin_playback(&mut self, now: Instant) {
+        self.started = true;
+        self.last_drain_at = Some(now);
+        self.played_device_periods = self
+            .pacer
+            .as_ref()
+            .map_or(0, |pacer| pacer.playback().requested_periods);
+    }
+
+    fn advance_device_periods(&mut self, now: Instant) -> bool {
+        let Some(playback) = self.pacer.as_ref().map(|pacer| pacer.playback()) else {
+            return false;
+        };
+        let periods = playback
+            .requested_periods
+            .wrapping_sub(self.played_device_periods);
+        if periods == 0 && playback.pacing == AudioPacing::MonotonicFallback {
+            return false;
+        }
+        let period_frames = u64::from(quantum_frames_for_rate(self.format.sample_rate_hz));
+        self.buffered_frames = self
+            .buffered_frames
+            .saturating_sub(periods.saturating_mul(period_frames));
+        self.played_device_periods = playback.requested_periods;
+        self.last_drain_at = Some(now);
+        true
+    }
+
     pub(crate) fn advance_playback(&mut self, now: Instant) {
-        if !self.started {
+        if !self.started || self.advance_device_periods(now) {
             return;
         }
         let Some(last) = self.last_drain_at else {
@@ -116,21 +148,27 @@ impl WasapiModule {
     pub(crate) fn audio_client_start(&self, handle: u64) -> ComInvokeOutcome {
         let host = self.inner.carrier_host();
         let now = Instant::now();
-        let (event_handle, existing_pacer) = match self.inner.ask(|reply| {
+        let (voice_id, event_handle, existing_pacer) = match self.inner.ask(|reply| {
             WasapiCommand::Client(WasapiClientCommand::PrepareStart { handle, now, reply })
         }) {
-            Ok(Ok(StartPrep::StartedNoEvent)) => return completed(com_hresult(HRESULT_S_OK)),
+            Ok(Ok(StartPrep::StartedNoEvent { voice_id })) => {
+                if let Err(err) = self.inner.backend().activate_stream(voice_id) {
+                    eprintln!("uvr-hle-audio: WASAPI stream activate failed: {err}");
+                }
+                return completed(com_hresult(HRESULT_S_OK));
+            }
             Ok(Ok(StartPrep::NeedsPacer {
+                voice_id,
                 event_handle,
                 existing_pacer,
-            })) => (event_handle, existing_pacer),
+            })) => (voice_id, event_handle, existing_pacer),
             Ok(Err(err)) => return completed(err.into_com_outcome()),
             Err(err) => return completed(com_error(&err)),
         };
 
         let (pacer, newly_spawned) = match existing_pacer {
             Some(existing) => (existing, false),
-            None => match QuantumPacer::spawn(Arc::clone(&event_handle), host) {
+            None => match QuantumPacer::spawn(voice_id, Arc::clone(&event_handle), host) {
                 Ok(spawned) => (Arc::new(spawned), true),
                 Err(err) => {
                     eprintln!("uvr-hle-audio: {err}");
@@ -169,7 +207,10 @@ impl WasapiModule {
         }
         drop(pacer);
 
-        if let Err(err) = commit.active_pacer.start(&commit.event_handle) {
+        if let Err(err) = commit
+            .active_pacer
+            .start(&commit.event_handle, &self.inner.backend())
+        {
             eprintln!("uvr-hle-audio: {err}");
             if let Err(rb_err) = self.inner.ask(|reply| {
                 WasapiCommand::Client(WasapiClientCommand::RollbackStart { handle, reply })
@@ -179,6 +220,7 @@ impl WasapiModule {
             return completed(com_hresult(HRESULT_E_FAIL));
         }
         ComInvokeOutcome::Callback(ComCallbackRequest::EnsureEventWorker {
+            lane: EventLane::Audio,
             return_value: HRESULT_S_OK,
         })
     }
@@ -188,8 +230,13 @@ impl WasapiModule {
         let pacer = match self.inner.ask(|reply| {
             WasapiCommand::Client(WasapiClientCommand::PrepareStop { handle, now, reply })
         }) {
-            Ok(Ok(Some(pacer))) => pacer,
-            Ok(Ok(None)) => return com_hresult(HRESULT_S_OK),
+            Ok(Ok(StopPrep::NeedsPacerStop(pacer))) => pacer,
+            Ok(Ok(StopPrep::StoppedNoEvent { voice_id })) => {
+                if let Err(err) = self.inner.backend().deactivate_stream(voice_id) {
+                    eprintln!("uvr-hle-audio: WASAPI stream deactivate failed: {err}");
+                }
+                return com_hresult(HRESULT_S_OK);
+            }
             Ok(Err(err)) => return err.into_com_outcome(),
             Err(err) => return com_error(&err),
         };

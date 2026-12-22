@@ -231,13 +231,6 @@ fn priority_pool_reserves_capacity_for_urgent_lanes_and_respects_gate() -> Resul
         2_u64
     })?;
 
-    let normal_started = Arc::new(AtomicBool::new(false));
-    let normal_started_ref = Arc::clone(&normal_started);
-    let normal_reply = pool.submit_with_reply(Priority::Normal, move || {
-        normal_started_ref.store(true, Ordering::Release);
-        3_u64
-    })?;
-
     let urgent_reply = pool.submit_with_reply(Priority::Critical, || 1_u64)?;
     assert_eq!(urgent_reply.recv()?, 1);
 
@@ -245,15 +238,42 @@ fn priority_pool_reserves_capacity_for_urgent_lanes_and_respects_gate() -> Resul
     assert_eq!(high_reply.recv()?, 4);
 
     assert!(!second_bg_started.load(Ordering::Acquire));
-    assert!(!normal_started.load(Ordering::Acquire));
     let mid_metrics = pool.metrics();
     assert_eq!(mid_metrics.queued_for(Priority::Background), 1);
-    assert_eq!(mid_metrics.queued_for(Priority::Normal), 1);
+
+    let uncontended_normal_reply = pool.submit_with_reply(Priority::Normal, || 3_u64)?;
+    assert_eq!(uncontended_normal_reply.recv()?, 3);
+    assert!(!second_bg_started.load(Ordering::Acquire));
 
     bg_release.wait();
-    assert_eq!(normal_reply.recv()?, 3);
     assert_eq!(second_bg_reply.recv()?, 2);
     assert!(second_bg_started.load(Ordering::Acquire));
+
+    let high_entered = Arc::new(TestBarrier::new(2));
+    let high_release = Arc::new(TestBarrier::new(2));
+    let high_entered_ref = Arc::clone(&high_entered);
+    let high_release_ref = Arc::clone(&high_release);
+    pool.submit(Priority::High, move || {
+        high_entered_ref.wait();
+        high_release_ref.wait();
+    })?;
+    high_entered.wait();
+
+    let contended_normal_started = Arc::new(AtomicBool::new(false));
+    let contended_normal_ref = Arc::clone(&contended_normal_started);
+    let contended_normal_reply = pool.submit_with_reply(Priority::Normal, move || {
+        contended_normal_ref.store(true, Ordering::Release);
+        5_u64
+    })?;
+
+    let urgent_during_high = pool.submit_with_reply(Priority::Critical, || 6_u64)?;
+    assert_eq!(urgent_during_high.recv()?, 6);
+    assert!(!contended_normal_started.load(Ordering::Acquire));
+    assert_eq!(pool.metrics().queued_for(Priority::Normal), 1);
+
+    high_release.wait();
+    assert_eq!(contended_normal_reply.recv()?, 5);
+    assert!(contended_normal_started.load(Ordering::Acquire));
 
     let handle = pool.handle();
     assert_eq!(handle.worker_count(), 2);
