@@ -11,11 +11,12 @@ use uvr_gfx_core::{BufferHandle, DeviceOpenRequest, GraphicsBackend, GraphicsDev
 use uvr_guest_mem::GuestBuffer;
 use uvr_runtime_core::PhysicalPageStore;
 
+use super::collect::{CollectedSyncWork, collect_sync_chunks};
 use super::resolve::ResolvedChunk;
 use super::{
     BUFFER_SYNC_PAGE_SIZE, BufferFlushCandidate, BufferPageDigestCommit, BufferPageRun,
     BufferRunData, ResolvedSourceFlushes, SourceFlushSnapshot, coalesce_chunk_flushes,
-    collect_sync_chunks, commit_uma_buffer_digests, resolve_chunk, resolve_source_flushes,
+    commit_uma_buffer_digests, resolve_chunk, resolve_source_flushes,
 };
 use crate::state::{DeviceState, ObjectTables};
 use crate::tests::mock_gfx::{MockGpuHandle, MockGraphicsBackend};
@@ -51,18 +52,23 @@ fn resolve_chunks_with_workers(
     page_store: Option<&dyn PhysicalPageStore>,
     workers: usize,
 ) -> Vec<ResolvedChunk> {
-    let (chunks, _) = collect_sync_chunks(
+    let CollectedSyncWork {
+        chunks,
+        readability,
+        ..
+    } = collect_sync_chunks(
         &snap.candidates,
         snap.dirty_tracker.as_deref(),
         page_store,
         non_zero_workers(workers),
+        0,
     )
     .unwrap_or_else(|err| panic!("collect_sync_chunks failed: {err:?}"));
     let batch_max_bytes = super::resolve::detect_live_uma_batch_max_bytes();
     chunks
         .iter()
         .map(|chunk| {
-            resolve_chunk(chunk, page_store, None, batch_max_bytes)
+            resolve_chunk(chunk, page_store, readability.as_ref(), batch_max_bytes)
                 .unwrap_or_else(|err| panic!("resolve_chunk failed: {err:?}"))
         })
         .collect()

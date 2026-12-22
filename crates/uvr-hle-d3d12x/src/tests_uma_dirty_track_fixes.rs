@@ -19,7 +19,8 @@ use crate::abi::XALLOC_D3D_DESCRIPTOR_HEAP_ATTRS;
 use crate::buffer_dirty_track::{ArmedPageSpan, UmaDirtyTracker};
 #[cfg(target_os = "linux")]
 use crate::buffer_page_sync::{
-    BufferFlushCandidate, BufferPageRun, BufferRunData, SourceFlushSnapshot, resolve_source_flushes,
+    BUFFER_SYNC_PAGE_SIZE, BufferFlushCandidate, BufferPageRun, BufferRunData, SourceFlushSnapshot,
+    resolve_source_flushes,
 };
 #[cfg(target_os = "linux")]
 use crate::descriptor_mem::encode_tagged_descriptor_bytes;
@@ -207,6 +208,31 @@ fn make_live_cand(
 }
 
 #[cfg(target_os = "linux")]
+fn assert_split_armed_around_hole(
+    spans: &[ArmedPageSpan],
+    hole_range: (u64, u64),
+    total_pages: u64,
+    prev_epoch: u64,
+) -> u64 {
+    assert_eq!(spans.len(), 3);
+    assert_eq!(spans[0].start_page, 0);
+    assert_eq!(spans[0].end_page, hole_range.0);
+    assert!(spans[0].synced_epoch > prev_epoch);
+    assert_eq!(
+        spans[1],
+        ArmedPageSpan {
+            start_page: hole_range.0,
+            end_page: hole_range.1,
+            synced_epoch: prev_epoch,
+        }
+    );
+    assert_eq!(spans[2].start_page, hole_range.1);
+    assert_eq!(spans[2].end_page, total_pages);
+    assert_eq!(spans[2].synced_epoch, spans[0].synced_epoch);
+    spans[0].synced_epoch
+}
+
+#[cfg(target_os = "linux")]
 #[test]
 fn partial_read_failure_does_not_advance_synced_epoch_until_page_is_readable() {
     let page_count = 8usize;
@@ -223,6 +249,9 @@ fn partial_read_failure_does_not_advance_synced_epoch_until_page_is_readable() {
     assert_eq!(f1.len(), 1);
     let epoch_after_init = armed_runs_for(&tables, dev_handle, span_buf);
     assert_eq!(epoch_after_init.len(), 1);
+    let sync_per_os = u64_from_usize(page_bytes) / BUFFER_SYNC_PAGE_SIZE;
+    let hole = (3 * sync_per_os, 4 * sync_per_os);
+    let total_sync_pages = u64_from_usize(page_count) * sync_per_os;
 
     let mut dirty3 = vec![0x11u8; page_bytes];
     dirty3[17] = 0xAA;
@@ -231,9 +260,11 @@ fn partial_read_failure_does_not_advance_synced_epoch_until_page_is_readable() {
 
     let f2 = resolve_and_commit(&mut tables, dev_handle, &ops, None);
     assert_eq!(f2.len(), 0);
-    assert_eq!(
-        armed_runs_for(&tables, dev_handle, span_buf),
-        epoch_after_init
+    let ep_after_f2 = assert_split_armed_around_hole(
+        &armed_runs_for(&tables, dev_handle, span_buf),
+        hole,
+        total_sync_pages,
+        epoch_after_init[0].synced_epoch,
     );
 
     pages.protect_rw(3);
@@ -243,7 +274,8 @@ fn partial_read_failure_does_not_advance_synced_epoch_until_page_is_readable() {
     assert_eq!(f3[0].2, dirty3);
 
     let epoch_before_interior_fail = armed_runs_for(&tables, dev_handle, span_buf);
-    assert!(epoch_before_interior_fail[0].synced_epoch > epoch_after_init[0].synced_epoch);
+    assert_eq!(epoch_before_interior_fail.len(), 1);
+    assert_eq!(epoch_before_interior_fail[0].synced_epoch, ep_after_f2);
 
     let mut dirty2 = vec![0x11u8; page_bytes];
     let mut dirty3_b = dirty3;
@@ -258,9 +290,11 @@ fn partial_read_failure_does_not_advance_synced_epoch_until_page_is_readable() {
 
     let f4 = resolve_and_commit(&mut tables, dev_handle, &ops, None);
     assert_eq!(f4.len(), 2);
-    assert_eq!(
-        armed_runs_for(&tables, dev_handle, span_buf),
-        epoch_before_interior_fail
+    let ep_after_f4 = assert_split_armed_around_hole(
+        &armed_runs_for(&tables, dev_handle, span_buf),
+        hole,
+        total_sync_pages,
+        epoch_before_interior_fail[0].synced_epoch,
     );
 
     pages.protect_rw(3);
@@ -268,6 +302,9 @@ fn partial_read_failure_does_not_advance_synced_epoch_until_page_is_readable() {
     assert_eq!(f5.len(), 1);
     assert_eq!(f5[0].1, u64_from_usize(3 * page_bytes));
     assert_eq!(f5[0].2, dirty3_b);
+    let armed_after_f5 = armed_runs_for(&tables, dev_handle, span_buf);
+    assert_eq!(armed_after_f5.len(), 1);
+    assert_eq!(armed_after_f5[0].synced_epoch, ep_after_f4);
 }
 
 #[cfg(target_os = "linux")]

@@ -61,6 +61,7 @@ struct CountingExternalStoreState {
     cursor: u64,
     writes: Vec<(u64, u64, u64)>,
     aliased: Vec<(u64, u64)>,
+    mapped_ranges: Option<Vec<(u64, u64)>>,
     read_calls: usize,
     bytes_read: usize,
 }
@@ -79,10 +80,19 @@ impl CountingLivePageStore {
                 cursor: 0,
                 writes: Vec::new(),
                 aliased: Vec::new(),
+                mapped_ranges: None,
                 read_calls: 0,
                 bytes_read: 0,
             }),
         }
+    }
+
+    pub(crate) fn set_mapped_ranges(&self, ranges: Vec<(u64, u64)>) {
+        self.state.modify(|cur| {
+            let mut next = cur.clone();
+            next.mapped_ranges = Some(ranges);
+            (next, ())
+        });
     }
 
     pub(super) fn set_aliased_ranges(&self, ranges: Vec<(u64, u64)>) {
@@ -178,6 +188,10 @@ impl PhysicalPageStore for CountingLivePageStore {
 
     fn aliased_virtual_ranges(&self) -> Result<Option<Vec<(u64, u64)>>, RuntimeError> {
         Ok(Some(self.state.read().aliased.clone()))
+    }
+
+    fn snapshot_mapped_virtual_ranges(&self) -> Result<Option<Vec<(u64, u64)>>, RuntimeError> {
+        Ok(self.state.read().mapped_ranges.clone())
     }
 
     fn copy_page_mappings(

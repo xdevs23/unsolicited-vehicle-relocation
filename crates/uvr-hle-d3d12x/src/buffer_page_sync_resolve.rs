@@ -2,8 +2,8 @@
 
 use std::sync::Arc;
 
+use uvr_actor::OnceInit;
 use uvr_gfx_core::{BufferHandle, GraphicsDevice};
-use uvr_guest_mem::ReadableVmaMap;
 use uvr_runtime_core::PhysicalPageStore;
 
 use super::{
@@ -11,7 +11,11 @@ use super::{
     ChunkSource, PersistentFlushJob,
 };
 use crate::error::D3D12XError;
-use crate::uma_read::{LiveUmaBatchRead, LiveUmaSource, read_live_uma_batch, read_live_uma_page};
+use crate::uma_read::{
+    LiveUmaBatchRead, LiveUmaReadabilityMap, LiveUmaSource, read_live_uma_batch, read_live_uma_page,
+};
+
+static LIVE_UMA_BATCH_MAX_BYTES: OnceInit<u64> = OnceInit::new();
 
 fn parse_sysfs_cache_bytes(text: &str) -> Option<u64> {
     let trimmed = text.trim();
@@ -28,25 +32,27 @@ fn parse_sysfs_cache_bytes(text: &str) -> Option<u64> {
 }
 
 pub(super) fn detect_live_uma_batch_max_bytes() -> u64 {
-    let raw = std::fs::read_to_string("/sys/devices/system/cpu/cpu0/cache/index2/size")
-        .ok()
-        .and_then(|s| parse_sysfs_cache_bytes(&s))
-        .unwrap_or(BUFFER_SYNC_PAGE_SIZE);
-    let pages = (raw / BUFFER_SYNC_PAGE_SIZE).max(1);
-    pages.saturating_mul(BUFFER_SYNC_PAGE_SIZE)
+    *LIVE_UMA_BATCH_MAX_BYTES.get_or_init(|| {
+        let raw = std::fs::read_to_string("/sys/devices/system/cpu/cpu0/cache/index2/size")
+            .ok()
+            .and_then(|s| parse_sysfs_cache_bytes(&s))
+            .unwrap_or(BUFFER_SYNC_PAGE_SIZE);
+        let pages = (raw / BUFFER_SYNC_PAGE_SIZE).max(1);
+        pages.saturating_mul(BUFFER_SYNC_PAGE_SIZE)
+    })
 }
 
 pub(super) struct ResolvedChunk {
     pub flushes: Vec<PersistentFlushJob>,
     pub commits: Vec<BufferPageDigestCommit>,
     pub arm_slot: Option<usize>,
-    pub all_pages_read: bool,
+    pub read_pages: Vec<(u64, u64)>,
 }
 
 struct ChunkOutputBuf {
     flushes: Vec<PersistentFlushJob>,
     commits: Vec<BufferPageDigestCommit>,
-    all_pages_read: bool,
+    read_pages: Vec<(u64, u64)>,
 }
 
 impl ChunkOutputBuf {
@@ -54,8 +60,21 @@ impl ChunkOutputBuf {
         Self {
             flushes: Vec::new(),
             commits: Vec::new(),
-            all_pages_read: true,
+            read_pages: Vec::new(),
         }
+    }
+
+    fn push_read_range(&mut self, start_page: u64, end_page: u64) {
+        if end_page <= start_page {
+            return;
+        }
+        if let Some((_, last_end)) = self.read_pages.last_mut()
+            && start_page <= *last_end
+        {
+            *last_end = (*last_end).max(end_page);
+            return;
+        }
+        self.read_pages.push((start_page, end_page));
     }
 }
 
@@ -127,6 +146,7 @@ fn process_buffered_pages(
     out: &mut ChunkOutputBuf,
 ) -> Result<(), D3D12XError> {
     let (start_page, end_page) = page_range;
+    let mut last_read_end = start_page;
     for page_idx in start_page..end_page {
         let page_start = page_idx
             .checked_mul(BUFFER_SYNC_PAGE_SIZE)
@@ -143,7 +163,6 @@ fn process_buffered_pages(
             .map_err(|_| D3D12XError::OutOfMemory)?
             .min(bytes.len());
         let Some(page_slice) = bytes.get(rel_start..rel_end) else {
-            out.all_pages_read = false;
             break;
         };
         if page_slice.is_empty() {
@@ -157,7 +176,9 @@ fn process_buffered_pages(
             page_slice,
             out,
         );
+        last_read_end = page_idx + 1;
     }
+    out.push_read_range(start_page, last_read_end);
     Ok(())
 }
 
@@ -165,7 +186,21 @@ fn process_buffered_pages(
 struct LiveUmaReaderCtx<'a> {
     source: LiveUmaSource,
     page_store: Option<&'a dyn PhysicalPageStore>,
-    vma_map: Option<&'a ReadableVmaMap>,
+    readability: Option<&'a LiveUmaReadabilityMap>,
+}
+
+fn page_readable_in_map(reader: LiveUmaReaderCtx<'_>, src_addr: u64, page_len_u64: u64) -> bool {
+    let Some(readability) = reader.readability else {
+        return true;
+    };
+    match reader.source {
+        LiveUmaSource::HostProcess => readability
+            .host_vma_map()
+            .is_none_or(|map| map.contains_range(src_addr, page_len_u64)),
+        LiveUmaSource::PageStore => readability
+            .page_store_map()
+            .is_none_or(|map| map.overlaps_range(src_addr, page_len_u64)),
+    }
 }
 
 fn resolve_live_uma_pages_fallback(
@@ -192,18 +227,12 @@ fn resolve_live_uma_pages_fallback(
         }
         let page_len = usize::try_from(page_len_u64).map_err(|_| D3D12XError::OutOfMemory)?;
         let Some(page_slice) = page_buf.get_mut(..page_len) else {
-            out.all_pages_read = false;
             break;
         };
         let src_addr = base_addr
             .checked_add(page_start)
             .ok_or(D3D12XError::InvalidArgument)?;
-        if reader.source == LiveUmaSource::HostProcess
-            && reader
-                .vma_map
-                .is_some_and(|map| !map.contains_range(src_addr, page_len_u64))
-        {
-            out.all_pages_read = false;
+        if !page_readable_in_map(reader, src_addr, page_len_u64) {
             continue;
         }
         if read_live_uma_page(reader.source, src_addr, page_slice, reader.page_store)? {
@@ -215,19 +244,88 @@ fn resolve_live_uma_pages_fallback(
                 page_slice,
                 out,
             );
-        } else {
-            out.all_pages_read = false;
+            out.push_read_range(page_idx, page_idx + 1);
         }
     }
     Ok(())
 }
 
+fn resolve_live_uma_batch(
+    chunk: &BufferSyncChunk<'_>,
+    base_addr: u64,
+    reader: LiveUmaReaderCtx<'_>,
+    batch_pages: (u64, u64),
+    batch_buf: &mut [u8],
+    out: &mut ChunkOutputBuf,
+) -> Result<bool, D3D12XError> {
+    let (batch_start_page, batch_end_page) = batch_pages;
+    let batch_start_byte = batch_start_page
+        .checked_mul(BUFFER_SYNC_PAGE_SIZE)
+        .ok_or(D3D12XError::InvalidArgument)?;
+    let batch_end_byte = batch_end_page
+        .saturating_mul(BUFFER_SYNC_PAGE_SIZE)
+        .min(chunk.cand.byte_size);
+    let Some(batch_len_u64) = batch_end_byte.checked_sub(batch_start_byte) else {
+        return Ok(false);
+    };
+    if batch_len_u64 == 0 {
+        return Ok(false);
+    }
+    let batch_len = usize::try_from(batch_len_u64).map_err(|_| D3D12XError::OutOfMemory)?;
+    let Some(batch_slice) = batch_buf.get_mut(..batch_len) else {
+        return Ok(false);
+    };
+    let batch_addr = base_addr
+        .checked_add(batch_start_byte)
+        .ok_or(D3D12XError::InvalidArgument)?;
+    if reader.source == LiveUmaSource::HostProcess
+        && let Some(vma_map) = reader
+            .readability
+            .and_then(LiveUmaReadabilityMap::host_vma_map)
+        && !vma_map.contains_range(batch_addr, batch_len_u64)
+    {
+        if vma_map.overlaps_range(batch_addr, batch_len_u64)
+            && batch_end_page - batch_start_page > 1
+        {
+            resolve_live_uma_pages_fallback(chunk, base_addr, reader, batch_pages, batch_buf, out)?;
+        }
+        return Ok(true);
+    }
+    if reader.source == LiveUmaSource::PageStore
+        && reader
+            .readability
+            .and_then(LiveUmaReadabilityMap::page_store_map)
+            .is_some_and(|ps_map| !ps_map.overlaps_range(batch_addr, batch_len_u64))
+    {
+        batch_slice.fill(0);
+        process_buffered_pages(chunk, batch_pages, batch_start_byte, batch_slice, out)?;
+        return Ok(true);
+    }
+    match read_live_uma_batch(reader.source, batch_addr, batch_slice, reader.page_store)? {
+        LiveUmaBatchRead::Complete => {
+            process_buffered_pages(chunk, batch_pages, batch_start_byte, batch_slice, out)?;
+        }
+        LiveUmaBatchRead::FallbackPerPage => {
+            if batch_end_page - batch_start_page > 1 {
+                resolve_live_uma_pages_fallback(
+                    chunk,
+                    base_addr,
+                    reader,
+                    batch_pages,
+                    batch_buf,
+                    out,
+                )?;
+            }
+        }
+        LiveUmaBatchRead::Unreadable => {}
+    }
+    Ok(true)
+}
+
 fn resolve_live_uma_chunk(
     chunk: &BufferSyncChunk<'_>,
     base_addr: u64,
-    source: LiveUmaSource,
-    page_store: Option<&dyn PhysicalPageStore>,
-    vma_map: Option<&ReadableVmaMap>,
+    reader: LiveUmaReaderCtx<'_>,
     batch_max_bytes: u64,
     out: &mut ChunkOutputBuf,
 ) -> Result<(), D3D12XError> {
@@ -259,58 +357,15 @@ fn resolve_live_uma_chunk(
         let batch_end_page = batch_start_page
             .saturating_add(batch_max_pages)
             .min(chunk.end_page);
-        let batch_start_byte = batch_start_page
-            .checked_mul(BUFFER_SYNC_PAGE_SIZE)
-            .ok_or(D3D12XError::InvalidArgument)?;
-        let batch_end_byte = batch_end_page
-            .saturating_mul(BUFFER_SYNC_PAGE_SIZE)
-            .min(chunk.cand.byte_size);
-        let Some(batch_len_u64) = batch_end_byte.checked_sub(batch_start_byte) else {
+        if !resolve_live_uma_batch(
+            chunk,
+            base_addr,
+            reader,
+            (batch_start_page, batch_end_page),
+            &mut batch_buf,
+            out,
+        )? {
             break;
-        };
-        if batch_len_u64 == 0 {
-            break;
-        }
-        let batch_len = usize::try_from(batch_len_u64).map_err(|_| D3D12XError::OutOfMemory)?;
-        let Some(batch_slice) = batch_buf.get_mut(..batch_len) else {
-            out.all_pages_read = false;
-            break;
-        };
-        let batch_addr = base_addr
-            .checked_add(batch_start_byte)
-            .ok_or(D3D12XError::InvalidArgument)?;
-        match read_live_uma_batch(source, batch_addr, batch_slice, page_store)? {
-            LiveUmaBatchRead::Complete => {
-                process_buffered_pages(
-                    chunk,
-                    (batch_start_page, batch_end_page),
-                    batch_start_byte,
-                    batch_slice,
-                    out,
-                )?;
-            }
-            LiveUmaBatchRead::FallbackPerPage => {
-                if batch_end_page - batch_start_page > 1 {
-                    let reader = LiveUmaReaderCtx {
-                        source,
-                        page_store,
-                        vma_map,
-                    };
-                    resolve_live_uma_pages_fallback(
-                        chunk,
-                        base_addr,
-                        reader,
-                        (batch_start_page, batch_end_page),
-                        &mut batch_buf,
-                        out,
-                    )?;
-                } else {
-                    out.all_pages_read = false;
-                }
-            }
-            LiveUmaBatchRead::Unreadable => {
-                out.all_pages_read = false;
-            }
         }
         batch_start_page = batch_end_page;
     }
@@ -320,7 +375,7 @@ fn resolve_live_uma_chunk(
 pub(super) fn resolve_chunk(
     chunk: &BufferSyncChunk<'_>,
     page_store: Option<&dyn PhysicalPageStore>,
-    vma_map: Option<&ReadableVmaMap>,
+    readability: Option<&LiveUmaReadabilityMap>,
     batch_max_bytes: u64,
 ) -> Result<ResolvedChunk, D3D12XError> {
     let mut out = ChunkOutputBuf::new();
@@ -341,21 +396,18 @@ pub(super) fn resolve_chunk(
             )?;
         }
         ChunkSource::LiveUma { base_addr, source } => {
-            resolve_live_uma_chunk(
-                chunk,
-                base_addr,
+            let reader = LiveUmaReaderCtx {
                 source,
                 page_store,
-                vma_map,
-                batch_max_bytes,
-                &mut out,
-            )?;
+                readability,
+            };
+            resolve_live_uma_chunk(chunk, base_addr, reader, batch_max_bytes, &mut out)?;
         }
     }
     Ok(ResolvedChunk {
         flushes: out.flushes,
         commits: out.commits,
         arm_slot: chunk.arm_slot,
-        all_pages_read: out.all_pages_read,
+        read_pages: out.read_pages,
     })
 }

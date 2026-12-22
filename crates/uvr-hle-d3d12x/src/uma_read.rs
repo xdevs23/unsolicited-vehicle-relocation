@@ -110,6 +110,43 @@ impl LiveUmaReadabilityMap {
             host_vma_map,
         })
     }
+
+    #[must_use]
+    pub(crate) fn page_store_map(&self) -> Option<&ReadableVmaMap> {
+        self.page_store_map.as_ref()
+    }
+
+    #[must_use]
+    pub(crate) fn host_vma_map(&self) -> Option<&ReadableVmaMap> {
+        self.host_vma_map.as_ref()
+    }
+}
+
+pub(crate) fn probe_live_uma_source_with_map(
+    addr: u64,
+    len: usize,
+    readability: &LiveUmaReadabilityMap,
+) -> Result<Option<LiveUmaSource>, D3D12XError> {
+    if len == 0 {
+        return Ok(None);
+    }
+    if let Err(err) = validate_range(addr, len) {
+        return filter_unreadable(err, None);
+    }
+    let Ok(len_u64) = u64::try_from(len) else {
+        return Ok(None);
+    };
+    if let Some(ps_map) = readability.page_store_map()
+        && ps_map.overlaps_range(addr, len_u64)
+    {
+        return Ok(Some(LiveUmaSource::PageStore));
+    }
+    if let Some(vma_map) = readability.host_vma_map() {
+        return Ok(vma_map
+            .overlaps_range(addr, len_u64)
+            .then_some(LiveUmaSource::HostProcess));
+    }
+    probe_live_uma_region(addr, len, None)
 }
 
 pub(crate) fn probe_live_uma_range(

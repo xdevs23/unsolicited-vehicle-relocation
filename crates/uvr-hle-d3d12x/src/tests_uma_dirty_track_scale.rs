@@ -9,12 +9,12 @@ use uvr_gfx_core::{ContentDigest, DrawVariantKey};
 use uvr_guest_mem::GuestBuffer;
 
 #[cfg(target_os = "linux")]
-use super::{BufferSyncCommits, UmaDirtyTracker, update_armed_spans};
+use super::{ArmedPageSpan, BufferSyncCommits, UmaDirtyTracker, update_armed_spans};
 use super::{DIRTY_VA_LOG_MAX_EPOCHS, DirtyTrackLogState};
 #[cfg(target_os = "linux")]
 use crate::buffer_page_sync::{
-    BUFFER_SYNC_PAGE_LEN, BufferFlushCandidate, BufferPageRun, BufferRunData, SourceFlushSnapshot,
-    commit_uma_buffer_sync, resolve_source_flushes,
+    BUFFER_SYNC_PAGE_LEN, BUFFER_SYNC_PAGE_SIZE, BufferFlushCandidate, BufferPageRun,
+    BufferRunData, SourceFlushSnapshot, commit_uma_buffer_sync, resolve_source_flushes,
 };
 #[cfg(target_os = "linux")]
 use crate::descriptor_table_cache::DescriptorTableCache;
@@ -254,4 +254,207 @@ fn batched_arm_failure_falls_back_to_individual_sub_runs() {
     assert_eq!(res2.flushes.len(), 1);
     assert_eq!(res2.flushes[0].1, b2);
     assert_eq!(res2.flushes[0].3[64], 0xFE);
+}
+
+#[cfg(target_os = "linux")]
+fn setup_single_span_table(
+    base_va: u64,
+    byte_size: u64,
+    span_buf: uvr_gfx_core::BufferHandle,
+) -> (ObjectTables, u64, [crate::state::RecordedCmdOp; 1]) {
+    let gpu_dev = make_mock_device();
+    let mut tables = ObjectTables::with_fast_views(FastTableViews::new());
+    let dev_handle = 1u64;
+    let heap_handle = 2u64;
+    let digest = ContentDigest::from_bytes([0xE2; 32]);
+    let variant = DrawVariantKey::default();
+    let mut dev = DeviceState::new(Some(gpu_dev), None);
+    dev.resource_heap_variants
+        .extend([(digest, vec![variant.clone()])]);
+    tables.devices.extend([(dev_handle, dev)]);
+    tables
+        .descriptor_heaps
+        .extend([(heap_handle, make_resource_heap(dev_handle, 8))]);
+    let redundant = commit_raw_uma_heap_spans_on_tables(
+        &mut tables,
+        dev_handle,
+        vec![RawUmaHeapSpan {
+            base_va,
+            byte_size,
+            buffer: span_buf,
+        }],
+    );
+    assert_eq!(redundant, Vec::new());
+    (
+        tables,
+        dev_handle,
+        [make_dispatch_op(digest, variant, heap_handle)],
+    )
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn sparse_live_uma_span_arms_readable_pages_leaving_only_hole_unarmed() {
+    let page_count = 8usize;
+    let hole_page = 3usize;
+    let pages = GuardedPages::new(page_count);
+    let page_bytes = pages.page_size();
+    let page_u64 = u64::try_from(page_bytes).unwrap_or(0);
+    let sync_per_os = page_u64 / BUFFER_SYNC_PAGE_SIZE;
+    let total_bytes = page_count * page_bytes;
+    let total_sync_pages = u64::try_from(page_count).unwrap_or(0) * sync_per_os;
+    let hole_lo = u64::try_from(hole_page).unwrap_or(0) * sync_per_os;
+    let hole_hi = hole_lo + sync_per_os;
+
+    for p in 0..page_count {
+        let byte = u8::try_from(0x20 + p).unwrap_or(0xFF);
+        pages.write_page(p, &vec![byte; page_bytes]);
+    }
+    pages.protect_none(hole_page);
+
+    let span_buf = buffer_handle(20_101);
+    let (mut tables, dev_handle, ops) = setup_single_span_table(
+        pages.addr(),
+        u64::try_from(total_bytes).unwrap_or(0),
+        span_buf,
+    );
+    let submit = |tables: &mut ObjectTables| {
+        let mut cache = DescriptorTableCache::new(tables, dev_handle);
+        let snap = snapshot_source_flushes(tables, dev_handle, &ops, true, &mut cache)
+            .unwrap_or_else(|err| panic!("snapshot_source_flushes failed: {err:?}"));
+        let resolved = resolve_source_flushes(&snap, None)
+            .unwrap_or_else(|err| panic!("resolve_source_flushes failed: {err:?}"));
+        let armed_commits = resolved.armed_commits.clone();
+        let digest_count = resolved.digest_commits.len();
+        let flushes: Vec<_> = resolved
+            .flushes
+            .into_iter()
+            .map(|(_, buf, off, data)| (buf, off, data))
+            .collect();
+        commit_uma_buffer_sync(
+            tables,
+            dev_handle,
+            &BufferSyncCommits {
+                digests: resolved.digest_commits,
+                armed: resolved.armed_commits,
+            },
+        );
+        (flushes, armed_commits, digest_count)
+    };
+    let armed_spans = |tables: &ObjectTables| -> Vec<ArmedPageSpan> {
+        tables
+            .devices
+            .get(&dev_handle)
+            .and_then(|d| d.buffer_sync.get(&span_buf))
+            .map(|s| s.armed_runs.as_ref().clone())
+            .unwrap_or_default()
+    };
+
+    let (f1, armed1, digests1) = submit(&mut tables);
+    assert_eq!(f1.len(), 2);
+    assert_eq!(f1[0].1, 0);
+    assert_eq!(f1[0].2.len(), hole_page * page_bytes);
+    assert_eq!(
+        f1[1].1,
+        u64::try_from((hole_page + 1) * page_bytes).unwrap_or(0)
+    );
+    assert_eq!(f1[1].2.len(), (page_count - hole_page - 1) * page_bytes);
+    assert_eq!(armed1.len(), 2);
+    assert_eq!(
+        digests1,
+        usize::try_from(total_sync_pages - sync_per_os).unwrap_or(0)
+    );
+    let spans_after_1 = armed_spans(&tables);
+    assert_eq!(spans_after_1.len(), 2);
+    assert_eq!(
+        (spans_after_1[0].start_page, spans_after_1[0].end_page),
+        (0, hole_lo)
+    );
+    assert_eq!(
+        (spans_after_1[1].start_page, spans_after_1[1].end_page),
+        (hole_hi, total_sync_pages)
+    );
+
+    let (f2, armed2, digests2) = submit(&mut tables);
+    assert_eq!(f2.len(), 0);
+    assert_eq!(armed2.len(), 0);
+    assert_eq!(digests2, 0);
+    assert_eq!(armed_spans(&tables), spans_after_1);
+
+    pages.protect_rw(hole_page);
+    let mut hole_data = vec![0x99u8; page_bytes];
+    hole_data[42] = 0xAB;
+    pages.write_page(hole_page, &hole_data);
+
+    let (f3, armed3, digests3) = submit(&mut tables);
+    assert_eq!(f3.len(), 1);
+    assert_eq!(f3[0].1, u64::try_from(hole_page * page_bytes).unwrap_or(0));
+    assert_eq!(f3[0].2, hole_data);
+    assert_eq!(armed3.len(), 1);
+    assert_eq!(
+        (armed3[0].start_page, armed3[0].end_page),
+        (hole_lo, hole_hi)
+    );
+    assert_eq!(digests3, usize::try_from(sync_per_os).unwrap_or(0));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn page_store_with_mapped_ranges_makes_zero_reads_on_unmapped_holes() {
+    let gpu_dev = make_mock_device();
+    let page_bytes = BUFFER_SYNC_PAGE_LEN;
+    let page_u64 = BUFFER_SYNC_PAGE_SIZE;
+    let base_va = 0x0000_2600_0000_0000u64;
+    let hole_va = base_va + 4 * page_u64;
+    let total_pages = 8usize;
+    let store = CountingLivePageStore::new(base_va, vec![0x5Au8; total_pages * page_bytes]);
+    store.set_mapped_ranges(vec![
+        (base_va, base_va + 3 * page_u64),
+        (base_va + 6 * page_u64, base_va + 8 * page_u64),
+    ]);
+
+    let hole_snap = SourceFlushSnapshot {
+        candidates: vec![BufferFlushCandidate {
+            gpu_device: Arc::clone(&gpu_dev),
+            gpu_buffer: buffer_handle(20_201),
+            byte_size: 2 * page_u64,
+            dirty_generation: 1,
+            prev_digests: None,
+            armed_runs: None,
+            runs: vec![BufferPageRun {
+                start_page: 0,
+                end_page: 2,
+                upload: true,
+                data: BufferRunData::LiveUma { base_addr: hole_va },
+            }],
+        }],
+        dirty_tracker: None,
+    };
+    let hole_res = resolve_source_flushes(&hole_snap, Some(&store))
+        .unwrap_or_else(|err| panic!("unmapped hole resolve failed: {err:?}"));
+    assert_eq!(hole_res.flushes.len(), 0);
+    assert_eq!(store.counts(), (0, 0));
+
+    let mapped_snap = SourceFlushSnapshot {
+        candidates: vec![BufferFlushCandidate {
+            gpu_device: gpu_dev,
+            gpu_buffer: buffer_handle(20_202),
+            byte_size: 3 * page_u64,
+            dirty_generation: 1,
+            prev_digests: None,
+            armed_runs: None,
+            runs: vec![BufferPageRun {
+                start_page: 0,
+                end_page: 3,
+                upload: true,
+                data: BufferRunData::LiveUma { base_addr: base_va },
+            }],
+        }],
+        dirty_tracker: None,
+    };
+    let mapped_res = resolve_source_flushes(&mapped_snap, Some(&store))
+        .unwrap_or_else(|err| panic!("mapped resolve failed: {err:?}"));
+    assert_eq!(mapped_res.flushes.len(), 1);
+    assert_eq!(mapped_res.flushes[0].3.len(), 3 * page_bytes);
+    assert_eq!(store.counts(), (1, 3 * page_bytes));
 }
