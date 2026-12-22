@@ -239,10 +239,12 @@ fn execute_prepared_submission_merges_flush_tickets_without_corrupting_consumed_
     let prepared = PreparedExecution {
         active_staging: None,
         obsolete_staging: None,
+        obsolete_chunk_staging: None,
         flushes: vec![
             (Arc::clone(&gpu_dev), make_buffer_handle(5), 0, vec![5; 16]),
             (Arc::clone(&gpu_dev), make_buffer_handle(6), 0, vec![6; 16]),
         ],
+        preupload_tickets: Vec::new(),
         digest_commits: Vec::new(),
         unreadable_image_commits: Vec::new(),
         buffer_sync_commits: BufferSyncCommits::default(),
@@ -288,5 +290,61 @@ fn execute_prepared_submission_merges_flush_tickets_without_corrupting_consumed_
             cmd_gfx, alloc_gfx, cmd_copy, alloc_copy, f_copy, q_gfx, q_copy, dev,
         ],
     );
+    module.shutdown();
+}
+
+#[test]
+fn execute_prepared_submission_merges_preupload_tickets_into_submit_waits() {
+    clear_com_vtables();
+    let mock = MockGpuHandle::new();
+    let backend = Arc::new(MockGraphicsBackend {
+        state: mock.clone(),
+    });
+    let module = D3D12XModule::new();
+    module.attach_graphics_backend(Arc::clone(&backend) as Arc<dyn GraphicsBackend>);
+    let dev = create_device_with_iid(&module, IID_ID3D12DEVICE);
+    let q_gfx = create_queue_of_type(&module, dev, 0);
+    let Ok(gpu_dev) = backend.open_device(&DeviceOpenRequest {
+        enable_presentation: false,
+        preferred_device_uuid: None,
+        run_pipeline_cache_probe: false,
+    }) else {
+        panic!("mock device must open");
+    };
+    let prepared = PreparedExecution {
+        active_staging: None,
+        obsolete_staging: None,
+        obsolete_chunk_staging: None,
+        flushes: Vec::new(),
+        preupload_tickets: vec![make_ticket(QueueRole::Transfer, 14)],
+        digest_commits: Vec::new(),
+        unreadable_image_commits: Vec::new(),
+        buffer_sync_commits: BufferSyncCommits::default(),
+        gpu_written_images: Vec::new(),
+        global_va_table_reservation: None,
+        obsolete_global_va_buffers: None,
+        buffer_stride_table_reservation: None,
+        obsolete_buffer_stride_buffer: None,
+        deferred_draws: 0,
+        submission: Some(GpuSubmission {
+            gpu_dev,
+            role: QueueRole::Graphics,
+            gpu_ops: Vec::new(),
+            waits: vec![make_ticket(QueueRole::Graphics, 2)],
+        }),
+    };
+
+    assert!(execute_prepared_submission(&module.inner, q_gfx.handle, dev.handle, prepared).is_ok());
+    let submitted_waits = mock.snapshot().submitted_waits;
+    assert_eq!(submitted_waits.len(), 1);
+    assert_eq!(
+        submitted_waits[0],
+        vec![
+            make_ticket(QueueRole::Graphics, 2),
+            make_ticket(QueueRole::Transfer, 14),
+        ]
+    );
+
+    release_all(&module, [q_gfx, dev]);
     module.shutdown();
 }

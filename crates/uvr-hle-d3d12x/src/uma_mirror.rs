@@ -17,6 +17,8 @@ use crate::state::{
     RecordedDrawState, RecordedIndirectTarget, RootBindingView, RootViewSource,
 };
 use crate::state_services::D3D12XServices;
+use crate::uma_image_layout::PreparedImageLayout;
+use crate::uma_image_pack::pack_uma_image_candidates_prepared;
 use crate::uma_image_sync::{
     ImageDigestCommit, ImageUnreadableCommit, PendingImageUpload, UmaImageCandidate,
     pack_uma_image_candidates, snapshot_uma_image_candidates,
@@ -86,6 +88,8 @@ pub(crate) struct UmaStagingSnapshot {
     global_va_raw_vas: BTreeSet<u64>,
     rectlist_candidates: Vec<RectlistCandidate>,
     pub(crate) image_candidates: Vec<UmaImageCandidate>,
+    pub(crate) prepared_image_layouts: Option<Vec<PreparedImageLayout>>,
+    pub(crate) has_pooled_chunk_staging: bool,
 }
 
 #[derive(Default)]
@@ -267,6 +271,10 @@ pub(crate) fn snapshot_uma_staging(
     {
         return Ok(None);
     }
+    let has_pooled_chunk_staging = tables
+        .devices
+        .get(&dev_handle)
+        .is_some_and(|dev| dev.uma_chunk_staging_slots.iter().any(Option::is_some));
     Ok(Some(UmaStagingSnapshot {
         gpu_device,
         entry_align,
@@ -277,6 +285,8 @@ pub(crate) fn snapshot_uma_staging(
         global_va_raw_vas,
         rectlist_candidates,
         image_candidates,
+        prepared_image_layouts: None,
+        has_pooled_chunk_staging,
     }))
 }
 
@@ -324,12 +334,22 @@ pub(crate) fn pack_uma_staging(
         page_store,
         &mut bytes,
     )?;
-    let images = pack_uma_image_candidates(
-        &snapshot.image_candidates,
-        layout_calc,
-        page_store,
-        &mut bytes,
-    )?;
+    let images = if let Some(layouts) = snapshot.prepared_image_layouts.as_deref() {
+        pack_uma_image_candidates_prepared(
+            &snapshot.image_candidates,
+            layouts,
+            layout_calc,
+            page_store,
+            &mut bytes,
+        )?
+    } else {
+        pack_uma_image_candidates(
+            &snapshot.image_candidates,
+            layout_calc,
+            page_store,
+            &mut bytes,
+        )?
+    };
     if bytes.is_empty() && images.digest_commits.is_empty() && images.unreadable_commits.is_empty()
     {
         return Ok(None);

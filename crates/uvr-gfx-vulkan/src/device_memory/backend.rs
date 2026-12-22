@@ -8,6 +8,7 @@ use uvr_gfx_core::{
 };
 
 pub(super) use super::backend_trait::MemoryBackend;
+use super::batch_create::create_images_batch;
 use super::{
     MemoryActorContext, MemoryOpOutcome, MemorySubsystem, PresentBlitCommand, SubmitStepOutcome,
     UploadStepOutcome,
@@ -148,15 +149,7 @@ impl MemoryBackend for VulkanMemoryBackend {
         descs: Box<[ImageDesc]>,
     ) -> MemoryOpOutcome<Vec<Result<ImageHandle, GfxError>>> {
         self.run_with_pressure(|ctx, subsystem| {
-            let mut results = Vec::with_capacity(descs.len());
-            for desc in &descs {
-                let res = subsystem
-                    .images
-                    .create(ctx, &mut subsystem.allocator, desc)
-                    .map_err(GfxError::from);
-                results.push(res);
-            }
-            Ok(results)
+            create_images_batch(ctx, &mut subsystem.allocator, &mut subsystem.images, &descs)
         })
     }
 

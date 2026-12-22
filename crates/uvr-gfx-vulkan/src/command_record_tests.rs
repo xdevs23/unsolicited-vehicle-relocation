@@ -6,6 +6,7 @@ use uvr_gfx_core::{GfxOperation, ViewportOp};
 use crate::command_record::{finish_or_reset_timestamps, reject_if_transfer_only};
 use crate::command_render::prepare_push_constant_payload;
 use crate::command_timestamps::{RecordedTimestampSpan, SlotTimestamps};
+use crate::command_transfer::validate_transfer_queue_copy_aspect;
 use crate::command_viewport::{sanitize_depth_bounds, to_vk_viewport};
 use crate::error::VulkanError;
 
@@ -44,6 +45,32 @@ fn transfer_only_rejects_pipeline_operations() {
             result: vk::Result::ERROR_FEATURE_NOT_PRESENT,
         })
     ));
+}
+
+#[test]
+fn transfer_only_copy_aspect_allows_color_and_rejects_depth_stencil() {
+    assert!(validate_transfer_queue_copy_aspect(true, vk::ImageAspectFlags::COLOR).is_ok());
+    assert!(validate_transfer_queue_copy_aspect(false, vk::ImageAspectFlags::DEPTH).is_ok());
+    assert!(
+        validate_transfer_queue_copy_aspect(
+            false,
+            vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL,
+        )
+        .is_ok()
+    );
+    for aspect in [
+        vk::ImageAspectFlags::DEPTH,
+        vk::ImageAspectFlags::STENCIL,
+        vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL,
+    ] {
+        assert!(matches!(
+            validate_transfer_queue_copy_aspect(true, aspect),
+            Err(VulkanError::Driver {
+                operation: GfxOperation::RecordCommands,
+                result: vk::Result::ERROR_FEATURE_NOT_PRESENT,
+            })
+        ));
+    }
 }
 
 #[test]

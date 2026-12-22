@@ -3,6 +3,7 @@
 mod actor;
 mod backend;
 mod backend_trait;
+mod batch_create;
 #[cfg(test)]
 mod fake_backend;
 #[cfg(test)]

@@ -3,7 +3,8 @@
 use std::collections::{HashMap, HashSet};
 
 use uvr_gfx_core::{
-    BarrierStage, BufferHandle, BufferImageCopyOp, ImageHandle, MemoryBarrierOp, RecordedGpuOp,
+    BarrierStage, BufferHandle, BufferImageCopyOp, ImageHandle, ImageUsageFlags, MemoryBarrierOp,
+    RecordedGpuOp,
 };
 use uvr_runtime_core::SurfaceLayoutCalculator;
 
@@ -13,13 +14,14 @@ use crate::abi::{
 };
 use crate::descriptor_table_cache::DescriptorTableCache;
 use crate::error::D3D12XError;
+use crate::pso_enums::decode_dxgi_format;
 use crate::resource_heap_sync::collect_resource_heap_handles;
 use crate::state::{
     CbvSrvUavDescriptor, ImageSyncState, ObjectTables, RecordedCmdOp, RecordedIndirectTarget,
     ResourceState, RootBindingView, RootViewSource, evict_set_key,
 };
+use crate::uma_image_layout::required_image_source_bytes;
 pub(crate) use crate::uma_image_pack::pack_uma_image_candidates;
-use crate::uma_image_pack::required_image_source_bytes;
 
 pub(crate) enum ImageSourceInput {
     PreRead(Vec<u8>),
@@ -30,6 +32,7 @@ pub(crate) struct UmaImageCandidate {
     pub resource_handle: u64,
     pub gpu_image: ImageHandle,
     pub desc: D3D12ResourceDesc,
+    pub is_depth_stencil: bool,
     pub gpu_va: u64,
     pub byte_size: u64,
     pub cpu_image_dirty: bool,
@@ -280,10 +283,17 @@ fn append_uma_image_candidates(
         } else {
             continue;
         };
+        let is_depth_stencil = res
+            .gpu_image_usage
+            .contains(ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT)
+            || res.backing_flags.used_as_dsv()
+            || (res.desc.flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) != 0
+            || decode_dxgi_format(res.desc.format).is_depth_stencil();
         candidates.push(UmaImageCandidate {
             resource_handle: res_handle,
             gpu_image,
             desc: res.desc,
+            is_depth_stencil,
             gpu_va: res.gpu_va,
             byte_size: res.byte_size,
             cpu_image_dirty,

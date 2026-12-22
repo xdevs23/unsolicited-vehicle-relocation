@@ -393,7 +393,7 @@ impl VulkanAllocator {
     }
 }
 
-pub(super) fn query_image_memory_requirements(
+pub(crate) fn query_image_memory_requirements(
     device: &ash::Device,
     image: vk::Image,
 ) -> (vk::MemoryRequirements, crate::slab::DedicatedRequirement) {

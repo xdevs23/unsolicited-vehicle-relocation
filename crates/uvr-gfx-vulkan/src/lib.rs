@@ -39,6 +39,7 @@ mod hud_render;
 #[cfg(test)]
 mod hud_render_tests;
 mod image;
+mod image_create;
 mod image_format;
 #[forbid(unsafe_code)]
 mod image_mutable_format;

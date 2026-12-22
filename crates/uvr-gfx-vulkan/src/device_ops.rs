@@ -21,17 +21,68 @@ use crate::probe::query_memory_budgets;
 use crate::staging_batch::{OwnedBufferUpload, UploadBatchState, UploadBatchStepOutcome};
 use crate::swapchain::VulkanSwapchain;
 
+fn upload_len_u64(dst_offset: u64, len: usize) -> Result<u64, GfxError> {
+    u64::try_from(len).map_err(|_| GfxError::UploadOutOfBounds {
+        offset: dst_offset,
+        len: u64::MAX,
+        buffer_size: 0,
+    })
+}
+
+fn to_owned_upload(
+    dst: BufferHandle,
+    dst_offset: u64,
+    data: Vec<u8>,
+) -> Result<OwnedBufferUpload, GfxError> {
+    let len_u64 = upload_len_u64(dst_offset, data.len())?;
+    Ok(OwnedBufferUpload {
+        dst,
+        dst_offset,
+        data,
+        len_u64,
+    })
+}
+
 impl VulkanDevice {
+    fn atom_size(&self) -> u64 {
+        self.inner
+            .capabilities()
+            .limits
+            .non_coherent_atom_size
+            .get()
+    }
+
+    fn run_upload_buffer(
+        &self,
+        dst: BufferHandle,
+        dst_offset: u64,
+        mut owned_data: Box<[u8]>,
+    ) -> Result<StagingUploadResult, GfxError> {
+        let len_u64 = upload_len_u64(dst_offset, owned_data.len())?;
+        let atom_size = self.atom_size();
+        loop {
+            let outcome = self
+                .inner
+                .memory_actor()
+                .upload_buffer_step(dst, dst_offset, owned_data, len_u64, atom_size)?;
+            match self.inner.finish_memory_op(outcome)? {
+                UploadStepOutcome::Done(result) => return Ok(result),
+                UploadStepOutcome::Wait { ticket, data } => {
+                    self.inner
+                        .completion()
+                        .wait_ticket(ticket)
+                        .map_err(GfxError::from)?;
+                    owned_data = data;
+                }
+            }
+        }
+    }
+
     fn run_upload_batch(
         &self,
         owned: Vec<OwnedBufferUpload>,
     ) -> Result<Vec<Result<StagingUploadResult, GfxError>>, GfxError> {
-        let atom_size = self
-            .inner
-            .capabilities()
-            .limits
-            .non_coherent_atom_size
-            .get();
+        let atom_size = self.atom_size();
         let mut state = UploadBatchState::new(owned);
 
         loop {
@@ -199,58 +250,28 @@ impl GraphicsDevice for VulkanDevice {
         dst_offset: u64,
         data: &[u8],
     ) -> Result<StagingUploadResult, GfxError> {
-        let len_u64 = u64::try_from(data.len()).map_err(|_| GfxError::UploadOutOfBounds {
-            offset: dst_offset,
-            len: u64::MAX,
-            buffer_size: 0,
-        })?;
-        let atom_size = self
-            .inner
-            .capabilities()
-            .limits
-            .non_coherent_atom_size
-            .get();
-        let mut owned_data: Box<[u8]> = Box::from(data);
+        self.run_upload_buffer(dst, dst_offset, Box::from(data))
+    }
 
-        loop {
-            let outcome = self
-                .inner
-                .memory_actor()
-                .upload_buffer_step(dst, dst_offset, owned_data, len_u64, atom_size)?;
-            match self.inner.finish_memory_op(outcome)? {
-                UploadStepOutcome::Done(result) => return Ok(result),
-                UploadStepOutcome::Wait { ticket, data } => {
-                    self.inner
-                        .completion()
-                        .wait_ticket(ticket)
-                        .map_err(GfxError::from)?;
-                    owned_data = data;
-                }
-            }
-        }
+    fn upload_buffer_owned(
+        &self,
+        dst: BufferHandle,
+        dst_offset: u64,
+        data: Vec<u8>,
+    ) -> Result<StagingUploadResult, GfxError> {
+        self.run_upload_buffer(dst, dst_offset, data.into_boxed_slice())
     }
 
     fn upload_buffers(
         &self,
         uploads: &[BufferUploadSlice<'_>],
     ) -> Result<Vec<Result<StagingUploadResult, GfxError>>, GfxError> {
-        if uploads.is_empty() {
+        let owned = uploads
+            .iter()
+            .map(|u| to_owned_upload(u.dst, u.dst_offset, u.data.to_vec()))
+            .collect::<Result<Vec<_>, _>>()?;
+        if owned.is_empty() {
             return Ok(Vec::new());
-        }
-        let mut owned = Vec::with_capacity(uploads.len());
-        for upload in uploads {
-            let len_u64 =
-                u64::try_from(upload.data.len()).map_err(|_| GfxError::UploadOutOfBounds {
-                    offset: upload.dst_offset,
-                    len: u64::MAX,
-                    buffer_size: 0,
-                })?;
-            owned.push(OwnedBufferUpload {
-                dst: upload.dst,
-                dst_offset: upload.dst_offset,
-                data: upload.data.to_vec(),
-                len_u64,
-            });
         }
         self.run_upload_batch(owned)
     }
@@ -259,23 +280,12 @@ impl GraphicsDevice for VulkanDevice {
         &self,
         uploads: Vec<OwnedBufferUploadSlice>,
     ) -> Result<Vec<Result<StagingUploadResult, GfxError>>, GfxError> {
-        if uploads.is_empty() {
+        let owned = uploads
+            .into_iter()
+            .map(|u| to_owned_upload(u.dst, u.dst_offset, u.data))
+            .collect::<Result<Vec<_>, _>>()?;
+        if owned.is_empty() {
             return Ok(Vec::new());
-        }
-        let mut owned = Vec::with_capacity(uploads.len());
-        for upload in uploads {
-            let len_u64 =
-                u64::try_from(upload.data.len()).map_err(|_| GfxError::UploadOutOfBounds {
-                    offset: upload.dst_offset,
-                    len: u64::MAX,
-                    buffer_size: 0,
-                })?;
-            owned.push(OwnedBufferUpload {
-                dst: upload.dst,
-                dst_offset: upload.dst_offset,
-                data: upload.data,
-                len_u64,
-            });
         }
         self.run_upload_batch(owned)
     }

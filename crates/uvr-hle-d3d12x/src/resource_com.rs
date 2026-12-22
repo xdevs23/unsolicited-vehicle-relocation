@@ -223,7 +223,7 @@ fn resource_unmap(inner: &D3D12XInner, handle: u64, args: &[u64]) -> ComCallOutc
 
     if let Some((gpu_device, (buf_handle, offset, bytes))) = upload_job
         && let Err(outcome) =
-            upload_buffer_bytes(inner, gpu_device.as_ref(), buf_handle, offset, &bytes)
+            upload_buffer_bytes(inner, gpu_device.as_ref(), buf_handle, offset, bytes)
     {
         return outcome;
     }
@@ -235,13 +235,13 @@ fn upload_buffer_bytes(
     gdev: &dyn uvr_gfx_core::GraphicsDevice,
     gbuf: BufferHandle,
     offset: u64,
-    bytes: &[u8],
+    bytes: Vec<u8>,
 ) -> Result<(), ComCallOutcome> {
     if bytes.is_empty() {
         return Ok(());
     }
     let byte_len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
-    if let Err(err) = gdev.upload_buffer(gbuf, offset, bytes) {
+    if let Err(err) = gdev.upload_buffer_owned(gbuf, offset, bytes) {
         return Err(com_err(&D3D12XError::from(err)));
     }
     inner.record_dx_metric(DxMetricKind::UmaUpload, 1);
@@ -409,7 +409,7 @@ fn resource_write_subresource(inner: &D3D12XInner, handle: u64, args: &[u64]) ->
         (gpu_device, gpu_buffer)
     };
     if let (Some(gdev), Some(gbuf)) = (gpu_device, gpu_buffer)
-        && let Err(outcome) = upload_buffer_bytes(inner, gdev.as_ref(), gbuf, 0, &data)
+        && let Err(outcome) = upload_buffer_bytes(inner, gdev.as_ref(), gbuf, 0, data)
     {
         return outcome;
     }

@@ -37,6 +37,8 @@ use crate::state::{
 };
 use crate::uma_image_sync::{ImageDigestCommit, ImageUnreadableCommit};
 use crate::uma_mirror::{UmaStagingPrep, UmaStagingSnapshot};
+use crate::uma_staging_pool::UmaChunkStagingSlot;
+use crate::uma_upload_pipeline::UmaImagePreuploadResult;
 
 const COM_ARGS_INLINE_CAPACITY: usize = 10;
 
@@ -249,6 +251,7 @@ pub(crate) struct SubmitTranslateInput {
     pub(crate) uma_prep: Option<UmaStagingPrep>,
     pub(crate) new_uma_staging: Option<(BufferHandle, u64)>,
     pub(crate) resolved_flushes: ResolvedSourceFlushes,
+    pub(crate) preupload: UmaImagePreuploadResult,
 }
 
 pub(crate) struct SubmitCommitInput {
@@ -339,11 +342,14 @@ pub(crate) enum SubmitTablesMsg {
         input: Box<SubmitCommitInput>,
         reply: ReplySender<()>,
     },
-    CommitUmaImageSync {
+    TakeUmaChunkStagingSlots {
         dev_handle: u64,
-        digest_commits: Vec<ImageDigestCommit>,
-        unreadable_commits: Vec<ImageUnreadableCommit>,
-        reply: ReplySender<()>,
+        reply: ReplySender<[Option<UmaChunkStagingSlot>; 2]>,
+    },
+    ReturnUmaChunkStagingSlots {
+        dev_handle: u64,
+        slots: [Option<UmaChunkStagingSlot>; 2],
+        reply: ReplySender<Vec<BufferHandle>>,
     },
     CommitClearedResourceHeapSlots {
         cleared: Vec<(u64, Vec<u32>)>,

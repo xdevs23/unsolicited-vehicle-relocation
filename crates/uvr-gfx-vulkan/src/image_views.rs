@@ -9,6 +9,7 @@ use crate::error::VulkanError;
 use crate::image_format::MutableViewPolicy;
 use crate::pixel_format::map_pixel_format;
 
+#[derive(Clone, Copy)]
 pub(crate) struct ImageSpec {
     pub image_type: vk::ImageType,
     pub view_type: vk::ImageViewType,
@@ -25,6 +26,7 @@ pub(crate) struct ImageSpec {
     pub usage: vk::ImageUsageFlags,
 }
 
+#[derive(Clone, Copy)]
 pub(crate) struct CreatedImageViews {
     pub view: vk::ImageView,
     pub sampled_view: Option<vk::ImageView>,
@@ -285,6 +287,18 @@ pub(crate) fn create_image_views(
         attachment_view,
         alt_color_view,
     })
+}
+
+pub(crate) fn destroy_created_image_views(device: &ash::Device, views: CreatedImageViews) {
+    destroy_optional_views(
+        device,
+        &[
+            views.alt_color_view.map(|(_, v)| v),
+            views.attachment_view,
+            views.sampled_view,
+            Some(views.view),
+        ],
+    );
 }
 
 pub(crate) fn destroy_image_handles(device: &ash::Device, handles: ImageHandles) {

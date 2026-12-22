@@ -9,6 +9,7 @@ use crate::sync::lock_unpoisoned;
 use crate::{
     AskError, HeadroomGate, OnceInit, PoolClosedError, PoolMetrics, Priority, PriorityPool,
     PriorityPoolHandle, SpawnError, default_parallelism, fork_join, fork_join_all,
+    fork_join_indexed,
 };
 
 use super::{Signal, TestBarrier, TestError, join_thread, non_zero};
@@ -74,6 +75,49 @@ fn fork_join_and_fork_join_all_preserve_order_and_propagate_panics() -> Result<(
         assert!(pair.is_ok());
     });
     assert!(panicked.is_err());
+    Ok(())
+}
+
+#[test]
+fn fork_join_and_fork_join_indexed_execute_every_item_strictly_once() -> Result<(), TestError> {
+    let left_hits = AtomicUsize::new(0);
+    let right_hits = AtomicUsize::new(0);
+    let (left_val, right_val) = fork_join(
+        || left_hits.fetch_add(1, Ordering::AcqRel) + 10,
+        || right_hits.fetch_add(1, Ordering::AcqRel) + 20,
+    )?;
+    assert_eq!((left_val, right_val), (10, 20));
+    assert_eq!(left_hits.load(Ordering::Acquire), 1);
+    assert_eq!(right_hits.load(Ordering::Acquire), 1);
+
+    let empty: Vec<usize> = fork_join_indexed(0, non_zero(4), |idx| idx)?;
+    assert_eq!(empty, Vec::<usize>::new());
+
+    let single = fork_join_indexed(1, non_zero(4), |idx| idx + 7)?;
+    assert_eq!(single, vec![7]);
+
+    for (count, workers) in [(1, 1), (16, 1), (3, 8), (128, 4), (97, 7)] {
+        let hits: Vec<AtomicUsize> = (0..count).map(|_| AtomicUsize::new(0)).collect();
+        let results = fork_join_indexed(count, non_zero(workers), |idx| {
+            let prev = hits[idx].fetch_add(1, Ordering::AcqRel);
+            assert_eq!(prev, 0);
+            idx * 3 + 1
+        })?;
+        let expected: Vec<usize> = (0..count).map(|idx| idx * 3 + 1).collect();
+        assert_eq!(results, expected);
+        for hit in &hits {
+            assert_eq!(hit.load(Ordering::Acquire), 1);
+        }
+    }
+
+    let indexed_panic = panic::catch_unwind(|| {
+        let res = fork_join_indexed(8, non_zero(4), |idx| {
+            assert_ne!(idx, 5, "indexed panic");
+            idx
+        });
+        assert!(res.is_ok());
+    });
+    assert!(indexed_panic.is_err());
     Ok(())
 }
 

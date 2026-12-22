@@ -5,7 +5,7 @@ use uvr_gfx_core::{
     GfxError, MemoryBudget, MemoryPropertyFlags, MemoryRole, MemoryTypeInfo, PressureCause,
 };
 
-use super::{AllocatorContext, VulkanAllocator, heap_slot_index, query_image_memory_requirements};
+use super::{AllocatorContext, VulkanAllocator, heap_slot_index};
 use crate::buffer::query_buffer_memory_requirements;
 use crate::error::VulkanError;
 use crate::memory_select::{
@@ -14,7 +14,7 @@ use crate::memory_select::{
     usable_primary_heap_budget,
 };
 use crate::probe::query_memory_budgets;
-use crate::slab::{DedicatedResource, MemoryAllocation, MemorySlab};
+use crate::slab::{DedicatedRequirement, DedicatedResource, MemoryAllocation, MemorySlab};
 
 #[derive(Clone, Copy)]
 struct BackingRequest {
@@ -64,12 +64,13 @@ impl VulkanAllocator {
         )
     }
 
-    pub fn allocate_for_image(
+    pub fn allocate_for_image_requirements(
         &mut self,
         ctx: &AllocatorContext<'_>,
         image: vk::Image,
+        reqs: vk::MemoryRequirements,
+        dedicated_req: DedicatedRequirement,
     ) -> Result<MemoryAllocation, VulkanError> {
-        let (reqs, dedicated_req) = query_image_memory_requirements(ctx.device, image);
         let dedicated_resource = (dedicated_req.required || dedicated_req.preferred)
             .then_some(DedicatedResource::Image(image));
         self.allocate_for_requirements(

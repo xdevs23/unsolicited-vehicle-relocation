@@ -11,7 +11,7 @@ mod linux {
         parse_cgroup_v1_controller_path, parse_cgroup_v1_cpu_quota, parse_cgroup_v2_path,
         parse_cpu_list, parse_cpu_max_quota, resolve_allowed_cpus, subtract_sorted_cpus,
     };
-    use crate::tests::{TestError, join_thread, non_zero};
+    use crate::tests::{TestBarrier, TestError, join_thread, non_zero};
     use crate::{
         Actor, Flow, Intake, Priority, PriorityPool, ReplySender, default_parallelism, fork_join,
         fork_join_all, fork_join_indexed, spawn,
@@ -246,14 +246,26 @@ mod linux {
             }
             assert!(remote_observations >= 1);
 
-            let indexed =
-                fork_join_indexed(8, non_zero(4), |idx| (idx, current_affinity_cpu_count()))?;
+            let indexed_barrier = TestBarrier::new(2);
+            let indexed = fork_join_indexed(8, non_zero(4), |idx| {
+                if idx < 2 {
+                    indexed_barrier.wait();
+                }
+                (idx, thread::current().id(), current_affinity_cpu_count())
+            })?;
             assert_eq!(indexed.len(), 8);
-            for (expected_idx, (idx, observed_cpus)) in indexed.into_iter().enumerate() {
+            let mut indexed_remote_observations = 0_usize;
+            for (expected_idx, (idx, tid, observed_cpus)) in indexed.into_iter().enumerate() {
                 assert_eq!(idx, expected_idx);
-                assert!(observed_cpus >= 2);
-                assert!(observed_cpus >= expected_host);
+                if tid == caller_tid {
+                    assert_eq!(observed_cpus, 1);
+                } else {
+                    assert!(observed_cpus >= 2);
+                    assert!(observed_cpus >= expected_host);
+                    indexed_remote_observations += 1;
+                }
             }
+            assert!(indexed_remote_observations >= 1);
 
             let (left_cpus, right_cpus) =
                 fork_join(current_affinity_cpu_count, current_affinity_cpu_count)?;

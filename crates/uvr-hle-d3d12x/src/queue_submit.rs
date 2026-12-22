@@ -222,6 +222,11 @@ fn execute_prepared_submission(
     if let Some((gdev, old_buf)) = prepared.obsolete_staging.take() {
         destroy_uma_staging_buffer(gdev.as_ref(), old_buf);
     }
+    if let Some((gdev, old_chunk_bufs)) = prepared.obsolete_chunk_staging.take() {
+        for old_buf in old_chunk_bufs {
+            destroy_uma_staging_buffer(gdev.as_ref(), old_buf);
+        }
+    }
     if let Some((gdev, old_bufs)) = prepared.obsolete_global_va_buffers.take() {
         destroy_global_va_table_buffers(gdev.as_ref(), &old_bufs);
     }
@@ -230,16 +235,22 @@ fn execute_prepared_submission(
     }
 
     let flush_tickets = flush_prepared_buffers(inner, std::mem::take(&mut prepared.flushes))?;
+    let preupload_tickets = std::mem::take(&mut prepared.preupload_tickets);
 
     let mut submitted = None;
     if let Some(sub) = prepared.submission.take() {
-        let submit_waits: Cow<'_, [SubmissionTicket]> = if flush_tickets.is_empty() {
-            Cow::Borrowed(&sub.waits)
-        } else {
-            Cow::Owned(dedup_tickets_by_role(
-                sub.waits.iter().copied().chain(flush_tickets),
-            ))
-        };
+        let submit_waits: Cow<'_, [SubmissionTicket]> =
+            if flush_tickets.is_empty() && preupload_tickets.is_empty() {
+                Cow::Borrowed(&sub.waits)
+            } else {
+                Cow::Owned(dedup_tickets_by_role(
+                    sub.waits
+                        .iter()
+                        .copied()
+                        .chain(preupload_tickets)
+                        .chain(flush_tickets),
+                ))
+            };
         let ticket = sub
             .gpu_dev
             .submit_ops(sub.role, &sub.gpu_ops, &submit_waits)

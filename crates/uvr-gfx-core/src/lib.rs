@@ -185,6 +185,14 @@ pub trait GraphicsDevice: Send + Sync {
         dst_offset: u64,
         data: &[u8],
     ) -> Result<StagingUploadResult, GfxError>;
+    fn upload_buffer_owned(
+        &self,
+        dst: BufferHandle,
+        dst_offset: u64,
+        data: Vec<u8>,
+    ) -> Result<StagingUploadResult, GfxError> {
+        self.upload_buffer(dst, dst_offset, &data)
+    }
     fn upload_buffers(
         &self,
         uploads: &[BufferUploadSlice<'_>],

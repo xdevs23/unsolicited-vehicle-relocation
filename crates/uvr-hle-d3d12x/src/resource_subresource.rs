@@ -45,24 +45,23 @@ pub(crate) fn mip_dimensions(desc: &D3D12ResourceDesc, mip: u32) -> Option<(u32,
     Some((w, h, d))
 }
 
-pub(crate) fn compute_linear_subresource_layout(
-    desc: &D3D12ResourceDesc,
-    target_mip: u32,
-    target_layer: u32,
-) -> Option<LinearSubresourceLayout> {
-    let mips = effective_mip_levels(desc).max(1);
-    let array_layers = if desc.dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D {
+#[must_use]
+pub(crate) fn linear_image_array_layers(desc: &D3D12ResourceDesc) -> u32 {
+    if desc.dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D {
         1
     } else {
         u32::from(desc.depth_or_array_size.max(1))
-    };
-    if target_mip >= mips || target_layer >= array_layers {
-        return None;
     }
+}
+
+pub(crate) fn compute_linear_mip_layouts(
+    desc: &D3D12ResourceDesc,
+) -> Option<(Vec<LinearSubresourceLayout>, u64)> {
+    let mips = effective_mip_levels(desc).max(1);
     let (block_w, block_h) = format_block_extent(desc.format);
     let bpe = format_bytes_per_element(desc.format);
+    let mut layouts = Vec::with_capacity(usize::try_from(mips).ok()?);
     let mut slice_cursor = 0u64;
-    let mut target: Option<LinearSubresourceLayout> = None;
     for mip in 0..mips {
         let (mip_w, mip_h, mip_d) = mip_dimensions(desc, mip)?;
         let elem_cols = u64::from(mip_w).div_ceil(block_w);
@@ -73,68 +72,42 @@ pub(crate) fn compute_linear_subresource_layout(
         )?;
         let slice_pitch = row_pitch.checked_mul(elem_rows)?;
         let size_bytes = slice_pitch.checked_mul(u64::from(mip_d))?;
-        if mip == target_mip {
-            target = Some(LinearSubresourceLayout {
-                offset_bytes: slice_cursor,
-                row_pitch,
-                slice_pitch,
-                size_bytes,
-                mip_w,
-                mip_h,
-                mip_d,
-                elem_cols,
-                elem_rows,
-                bpe,
-                block_w,
-                block_h,
-            });
-        }
+        layouts.push(LinearSubresourceLayout {
+            offset_bytes: slice_cursor,
+            row_pitch,
+            slice_pitch,
+            size_bytes,
+            mip_w,
+            mip_h,
+            mip_d,
+            elem_cols,
+            elem_rows,
+            bpe,
+            block_w,
+            block_h,
+        });
         slice_cursor = slice_cursor.checked_add(size_bytes)?;
     }
-    let mut layout = target?;
-    let layer_base = u64::from(target_layer).checked_mul(slice_cursor)?;
-    layout.offset_bytes = layer_base.checked_add(layout.offset_bytes)?;
-    Some(layout)
+    Some((layouts, slice_cursor))
 }
 
-pub(crate) fn append_tight_linear_rows(
-    sub: &LinearSubresourceLayout,
-    slice: &[u8],
-    bytes: &mut Vec<u8>,
-) -> bool {
-    let Some(raw_row) = sub
-        .elem_cols
-        .checked_mul(sub.bpe)
-        .and_then(|v| usize::try_from(v).ok())
-    else {
-        return false;
-    };
-    let (Ok(pitch), Ok(slice_pitch), Ok(depth), Ok(rows)) = (
-        usize::try_from(sub.row_pitch),
-        usize::try_from(sub.slice_pitch),
-        usize::try_from(sub.mip_d),
-        usize::try_from(sub.elem_rows),
-    ) else {
-        return false;
-    };
-    for z in 0..depth {
-        for y in 0..rows {
-            let Some(row_start) = z
-                .checked_mul(slice_pitch)
-                .and_then(|zb| y.checked_mul(pitch).and_then(|yb| zb.checked_add(yb)))
-            else {
-                return false;
-            };
-            let Some(row) = row_start
-                .checked_add(raw_row)
-                .and_then(|end| slice.get(row_start..end))
-            else {
-                return false;
-            };
-            bytes.extend_from_slice(row);
-        }
+pub(crate) fn compute_linear_subresource_layout(
+    desc: &D3D12ResourceDesc,
+    target_mip: u32,
+    target_layer: u32,
+) -> Option<LinearSubresourceLayout> {
+    if target_layer >= linear_image_array_layers(desc) {
+        return None;
     }
-    true
+    let (mut layouts, per_layer_bytes) = compute_linear_mip_layouts(desc)?;
+    let mip_idx = usize::try_from(target_mip).ok()?;
+    if mip_idx >= layouts.len() {
+        return None;
+    }
+    let mut layout = layouts.swap_remove(mip_idx);
+    let layer_base = u64::from(target_layer).checked_mul(per_layer_bytes)?;
+    layout.offset_bytes = layer_base.checked_add(layout.offset_bytes)?;
+    Some(layout)
 }
 
 struct RowCopySpec {

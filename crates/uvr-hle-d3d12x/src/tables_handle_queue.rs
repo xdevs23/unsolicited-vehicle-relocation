@@ -19,7 +19,7 @@ use crate::tables_msg::{
     PreparedPresent, QueueTablesMsg, SubmitCommitInput, SubmitSnapshotOutput, SubmitTablesMsg,
     SubmitTranslateInput, TablesMsg,
 };
-use crate::uma_image_sync::{ImageDigestCommit, ImageUnreadableCommit};
+use crate::uma_staging_pool::UmaChunkStagingSlot;
 
 impl D3D12TablesHandle {
     pub(crate) fn invoke_queue_object_slot(
@@ -211,17 +211,27 @@ impl D3D12TablesHandle {
         })
     }
 
-    pub(crate) fn commit_uma_image_sync(
+    pub(crate) fn take_uma_chunk_staging_slots(
         &self,
         dev_handle: u64,
-        digest_commits: Vec<ImageDigestCommit>,
-        unreadable_commits: Vec<ImageUnreadableCommit>,
-    ) -> Result<(), D3D12XError> {
+    ) -> Result<[Option<UmaChunkStagingSlot>; 2], D3D12XError> {
         self.ask(|reply| {
-            TablesMsg::Submit(Box::new(SubmitTablesMsg::CommitUmaImageSync {
+            TablesMsg::Submit(Box::new(SubmitTablesMsg::TakeUmaChunkStagingSlots {
                 dev_handle,
-                digest_commits,
-                unreadable_commits,
+                reply,
+            }))
+        })
+    }
+
+    pub(crate) fn return_uma_chunk_staging_slots(
+        &self,
+        dev_handle: u64,
+        slots: [Option<UmaChunkStagingSlot>; 2],
+    ) -> Result<Vec<BufferHandle>, D3D12XError> {
+        self.ask(|reply| {
+            TablesMsg::Submit(Box::new(SubmitTablesMsg::ReturnUmaChunkStagingSlots {
+                dev_handle,
+                slots,
                 reply,
             }))
         })

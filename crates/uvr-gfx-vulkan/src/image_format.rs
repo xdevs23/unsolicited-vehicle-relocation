@@ -10,6 +10,8 @@ use uvr_gfx_core::{
 use crate::allocator::AllocatorContext;
 use crate::error::VulkanError;
 pub(crate) use crate::image_mutable_format::{MutableViewPolicy, select_mutable_view_policy};
+use crate::image_views::{ImageSpec, derive_image_create_flags};
+use crate::pipeline_formats::map_sample_count;
 use crate::pixel_format::map_pixel_format;
 use crate::probe_queries::supports_a8_unorm_features;
 
@@ -347,6 +349,50 @@ pub(crate) fn map_image_geometry(
             1,
         ),
     }
+}
+
+pub(crate) fn build_image_spec(
+    ctx: &AllocatorContext<'_>,
+    format_features: &mut HashMap<vk::Format, vk::FormatFeatureFlags>,
+    desc: &ImageDesc,
+) -> Result<ImageSpec, VulkanError> {
+    let (vk_format, features) =
+        resolve_image_format_and_features(ctx, format_features, desc.format)?;
+    let aspect = format_aspect_mask(vk_format);
+    let vk_usage = filter_image_usage(desc.usage, aspect, features);
+    if vk_usage.is_empty() {
+        return Err(VulkanError::from(GfxError::UnsupportedImageFormat {
+            format: desc.format,
+        }));
+    }
+    let (alt_color_format, mutable_view_policy) =
+        resolve_mutable_view_policy(ctx, format_features, desc.format, vk_format, vk_usage);
+    let (image_type, view_type, extent, array_layers) = map_image_geometry(desc);
+    let samples = map_sample_count(desc.sample_count.get())?;
+    let create_flags = derive_image_create_flags(
+        desc,
+        image_type,
+        extent,
+        array_layers,
+        samples,
+        vk_usage,
+        mutable_view_policy,
+    );
+    Ok(ImageSpec {
+        image_type,
+        view_type,
+        create_flags,
+        format: vk_format,
+        alt_color_format,
+        mutable_view_policy,
+        aspect,
+        sampling_swizzle: format_sampling_swizzle(desc.format, vk_format),
+        extent,
+        mip_levels: desc.mip_levels.get(),
+        array_layers,
+        samples,
+        usage: vk_usage,
+    })
 }
 
 #[cfg(test)]

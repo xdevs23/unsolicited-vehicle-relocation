@@ -6,12 +6,38 @@ use uvr_gfx_core::{
     ImageHandle, ResolveImageOp,
 };
 
-use crate::command_record::RecordState;
+use crate::command_record::{RecordState, reject_if_transfer_only};
 use crate::command_transfer_validate::{
     ImageCopyTarget, copy_ranges_overlap, plan_image_copy_region, validate_buffer_image_bounds,
     validate_image_copy_bounds,
 };
 use crate::error::VulkanError;
+use crate::image::ImageRecord;
+use crate::queue_tickets::QueueTicketSet;
+use crate::resource_heap_set::ResourceHeapSetPool;
+
+pub(crate) fn image_copy_wait_tickets(
+    img: &ImageRecord,
+    resource_heaps: &ResourceHeapSetPool,
+) -> QueueTicketSet {
+    let mut tickets = img.tickets;
+    if img.is_in_resource_heap() {
+        tickets.merge(resource_heaps.active_tickets());
+    }
+    tickets
+}
+
+pub(crate) fn validate_transfer_queue_copy_aspect(
+    transfer_only: bool,
+    aspect: vk::ImageAspectFlags,
+) -> Result<(), VulkanError> {
+    if transfer_only
+        && aspect.intersects(vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL)
+    {
+        return reject_if_transfer_only(true);
+    }
+    Ok(())
+}
 
 fn copy_aspect(aspect: vk::ImageAspectFlags) -> vk::ImageAspectFlags {
     if aspect.contains(vk::ImageAspectFlags::COLOR) {
@@ -107,11 +133,12 @@ pub fn record_buffer_image_copy(
         buf_tickets.merge(rec.resource_heaps.active_tickets());
     }
     let img = rec.images.get(copy.image)?;
+    validate_transfer_queue_copy_aspect(rec.transfer_only, img.aspect)?;
     let vk_img = img.image;
     let img_format = img.pixel_format;
     let img_vk_format = img.vk_format;
     let aspect = copy_aspect(img.aspect);
-    let img_tickets = img.tickets;
+    let img_tickets = image_copy_wait_tickets(img, rec.resource_heaps);
     let target = ImageCopyTarget::from_record(copy.image, img, aspect)?;
     rec.note_tickets(buf_tickets)?;
     rec.note_tickets(img_tickets)?;
@@ -174,14 +201,16 @@ pub fn record_image_copy(rec: &mut RecordState<'_>, copy: ImageCopyOp) -> Result
     rec.close_render_pass();
     let src = rec.images.get(copy.src)?;
     let dst = rec.images.get(copy.dst)?;
+    validate_transfer_queue_copy_aspect(rec.transfer_only, src.aspect)?;
+    validate_transfer_queue_copy_aspect(rec.transfer_only, dst.aspect)?;
     let src_img = src.image;
     let dst_img = dst.image;
     let src_aspect = copy_aspect(src.aspect);
     let dst_aspect = copy_aspect(dst.aspect);
     let src_target = ImageCopyTarget::from_record(copy.src, src, src_aspect)?;
     let dst_target = ImageCopyTarget::from_record(copy.dst, dst, dst_aspect)?;
-    let src_tickets = src.tickets;
-    let dst_tickets = dst.tickets;
+    let src_tickets = image_copy_wait_tickets(src, rec.resource_heaps);
+    let dst_tickets = image_copy_wait_tickets(dst, rec.resource_heaps);
     rec.note_tickets(src_tickets)?;
     rec.note_tickets(dst_tickets)?;
     rec.touched_images.push(copy.src);
@@ -280,8 +309,8 @@ pub fn record_resolve_image(
     let dst_aspect = copy_aspect(dst.aspect);
     let src_target = ImageCopyTarget::from_record(resolve.src_image, src, src_aspect)?;
     let dst_target = ImageCopyTarget::from_record(resolve.dst_image, dst, dst_aspect)?;
-    let src_tickets = src.tickets;
-    let dst_tickets = dst.tickets;
+    let src_tickets = image_copy_wait_tickets(src, rec.resource_heaps);
+    let dst_tickets = image_copy_wait_tickets(dst, rec.resource_heaps);
 
     if src_aspect != vk::ImageAspectFlags::COLOR {
         return Err(VulkanError::from(GfxError::InvalidImageUsage {

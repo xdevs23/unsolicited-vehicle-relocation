@@ -19,8 +19,7 @@ use crate::global_va_table::{
 use crate::pso_resolve::PendingAsyncPipelines;
 use crate::queue_com::resolve_pending_fence_waits;
 use crate::queue_flush::{
-    BufferSyncCommits, PersistentFlushJob, ResolvedSourceFlushes, resolve_source_flushes,
-    snapshot_source_flushes,
+    BufferSyncCommits, PersistentFlushJob, ResolvedSourceFlushes, snapshot_source_flushes,
 };
 use crate::queue_ops::{TranslateOpsCtx, translate_recorded_ops};
 use crate::raw_uma_heap_buffers::UncoveredHeapStaging;
@@ -30,14 +29,15 @@ use crate::sampler_heap_sync::sync_bound_sampler_heaps;
 use crate::state::{D3D12XInner, ObjectTables, RecordedCmdOp};
 use crate::state_services::D3D12XServices;
 use crate::tables_msg::{SubmitSnapshotOutput, SubmitTranslateInput};
-use crate::uma_image_chunks::preupload_overflow_uma_image_chunks;
 use crate::uma_image_sync::{
     ImageDigestCommit, ImageUnreadableCommit, emit_uma_image_upload_prefix,
 };
-use crate::uma_mirror::{UmaStagingPrep, UmaStagingView, pack_uma_staging, snapshot_uma_staging};
+use crate::uma_mirror::{UmaStagingPrep, UmaStagingView, snapshot_uma_staging};
 use crate::uma_staging_pool::{
-    create_uma_staging_buffer, destroy_uma_staging_buffer, install_uma_staging_buffer,
+    create_uma_staging_buffer, destroy_uma_staging_buffer, drain_uma_chunk_staging_slots,
+    finalize_uma_staging_commits, install_submit_uma_staging, uma_prep_staging_bytes,
 };
+use crate::uma_upload_pipeline::{UmaImagePreuploadResult, prepare_uma_and_flushes};
 
 pub(crate) struct GpuSubmission {
     pub gpu_dev: Arc<dyn GraphicsDevice>,
@@ -49,7 +49,9 @@ pub(crate) struct GpuSubmission {
 pub(crate) struct PreparedExecution {
     pub active_staging: Option<BufferHandle>,
     pub obsolete_staging: Option<(Arc<dyn GraphicsDevice>, BufferHandle)>,
+    pub obsolete_chunk_staging: Option<(Arc<dyn GraphicsDevice>, Vec<BufferHandle>)>,
     pub flushes: Vec<PersistentFlushJob>,
+    pub preupload_tickets: Vec<SubmissionTicket>,
     pub digest_commits: Vec<ImageDigestCommit>,
     pub unreadable_image_commits: Vec<ImageUnreadableCommit>,
     pub buffer_sync_commits: BufferSyncCommits,
@@ -70,43 +72,6 @@ pub(crate) struct ExecutionContext<'a> {
     pub live_guest_mem: bool,
     pub page_store: Option<&'a dyn PhysicalPageStore>,
     pub pending_async: &'a PendingAsyncPipelines,
-}
-
-fn finalize_uma_staging_commits(
-    uma_prep: Option<UmaStagingPrep>,
-    active_staging: Option<BufferHandle>,
-    flushes: &mut Vec<PersistentFlushJob>,
-) -> (Vec<ImageDigestCommit>, Vec<ImageUnreadableCommit>) {
-    uma_prep.map_or_else(
-        || (Vec::new(), Vec::new()),
-        |prep| {
-            let commits = if prep.packed.image_uploads.is_empty() || active_staging.is_some() {
-                prep.packed.image_digest_commits
-            } else {
-                Vec::new()
-            };
-            let unreadable = prep.packed.image_unreadable_commits;
-            if let Some(buf) = active_staging
-                && !prep.packed.bytes.is_empty()
-            {
-                flushes.push((prep.gpu_device, buf, 0, prep.packed.bytes));
-            }
-            (commits, unreadable)
-        },
-    )
-}
-
-fn uma_prep_staging_bytes(uma_prep: Option<&UmaStagingPrep>) -> Option<u64> {
-    let prep = uma_prep?;
-    let has_refs = !prep.packed.offsets.is_empty()
-        || !prep.packed.root_view_offsets.is_empty()
-        || !prep.packed.global_va_raw_offsets.is_empty()
-        || !prep.packed.rectlist_draws.is_empty()
-        || !prep.packed.image_uploads.is_empty();
-    if prep.packed.bytes.is_empty() || !has_refs {
-        return None;
-    }
-    u64::try_from(prep.packed.bytes.len()).ok()
 }
 
 fn abort_global_va_sync(
@@ -196,33 +161,31 @@ fn sync_descriptor_heaps_for_submit(
     Ok(())
 }
 
+struct TranslateStageInputs {
+    uma_prep: Option<UmaStagingPrep>,
+    new_uma_staging: Option<(BufferHandle, u64)>,
+    resolved_flushes: ResolvedSourceFlushes,
+    preupload: UmaImagePreuploadResult,
+    waits: Vec<SubmissionTicket>,
+}
+
 fn translate_prepared_execution(
     tables: &mut ObjectTables,
     ctx: &ExecutionContext<'_>,
     desc_cache: &mut DescriptorTableCache,
-    uma_prep: Option<UmaStagingPrep>,
-    new_uma_staging: Option<(BufferHandle, u64)>,
-    resolved_flushes: ResolvedSourceFlushes,
-    waits: Vec<SubmissionTicket>,
+    inputs: TranslateStageInputs,
 ) -> Result<PreparedExecution, D3D12XError> {
+    let TranslateStageInputs {
+        uma_prep,
+        new_uma_staging,
+        resolved_flushes,
+        preupload,
+        waits,
+    } = inputs;
     let mut flushes = resolved_flushes.flushes;
-    let (active_staging, old_staging) = if let (Some(prep), Some(required_size)) =
-        (uma_prep.as_ref(), uma_prep_staging_bytes(uma_prep.as_ref()))
-    {
-        install_uma_staging_buffer(
-            tables,
-            ctx.dev_handle,
-            prep.gpu_device.as_ref(),
-            required_size,
-            new_uma_staging,
-        )?
-    } else {
-        (None, new_uma_staging.map(|(buf, _)| buf))
-    };
-    let obsolete_staging = uma_prep
-        .as_ref()
-        .zip(old_staging)
-        .map(|(prep, buf)| (Arc::clone(&prep.gpu_device), buf));
+    let installed =
+        install_submit_uma_staging(tables, ctx.dev_handle, uma_prep.as_ref(), new_uma_staging)?;
+    let (active_staging, obsolete_staging) = (installed.active, installed.obsolete);
     let uma_view = active_staging
         .zip(uma_prep.as_ref())
         .map(|(buffer, prep)| UmaStagingView {
@@ -263,8 +226,10 @@ fn translate_prepared_execution(
         }
     };
     gpu_ops.extend(translated.ops);
-    let (digest_commits, unreadable_image_commits) =
+    let (mut digest_commits, mut unreadable_image_commits) =
         finalize_uma_staging_commits(uma_prep, active_staging, &mut flushes);
+    digest_commits.extend(preupload.digest_commits);
+    unreadable_image_commits.extend(preupload.unreadable_commits);
     let submission = tables
         .gpu_device_for(ctx.dev_handle)
         .map(|gpu_dev| GpuSubmission {
@@ -278,10 +243,17 @@ fn translate_prepared_execution(
     {
         queue.pending_waits.clear();
     }
+    let obsolete_chunk_staging = if preupload.tickets.is_empty() {
+        drain_uma_chunk_staging_slots(tables, ctx.dev_handle)
+    } else {
+        None
+    };
     Ok(PreparedExecution {
         active_staging,
         obsolete_staging,
+        obsolete_chunk_staging,
         flushes,
+        preupload_tickets: preupload.tickets,
         digest_commits,
         unreadable_image_commits,
         buffer_sync_commits: BufferSyncCommits {
@@ -364,6 +336,14 @@ pub(crate) fn translate_submit_execution_on_tables(
             .retain(|commit| dev.image_refcounts.contains_key(&commit.image));
     }
     input
+        .preupload
+        .digest_commits
+        .retain(|commit| dev.image_refcounts.contains_key(&commit.image));
+    input
+        .preupload
+        .unreadable_commits
+        .retain(|commit| dev.image_refcounts.contains_key(&commit.image));
+    input
         .resolved_flushes
         .flushes
         .retain(|(_, buf, _, _)| dev.buffer_refcounts.contains_key(buf));
@@ -388,10 +368,13 @@ pub(crate) fn translate_submit_execution_on_tables(
         tables,
         &ctx,
         &mut input.desc_cache,
-        input.uma_prep,
-        input.new_uma_staging,
-        input.resolved_flushes,
-        waits,
+        TranslateStageInputs {
+            uma_prep: input.uma_prep,
+            new_uma_staging: input.new_uma_staging,
+            resolved_flushes: input.resolved_flushes,
+            preupload: input.preupload,
+            waits,
+        },
     )
 }
 
@@ -410,21 +393,19 @@ pub(crate) fn prepare_execution_submission(
         Arc::clone(&recorded_ops),
         live_guest_mem,
     )?;
-    let mut snapshot = inner.tables.snapshot_submit_prep(
+    let snapshot = inner.tables.snapshot_submit_prep(
         dev_handle,
         Arc::clone(&recorded_ops),
         live_guest_mem,
         uncovered_heap_staging,
     )?;
-    if let Some(uma_snap) = snapshot.uma_snapshot.as_mut() {
-        preupload_overflow_uma_image_chunks(inner, dev_handle, role, uma_snap)?;
-    }
-    let uma_prep = match snapshot.uma_snapshot {
-        Some(snap) => pack_uma_staging(&inner.services, snap)?,
-        None => None,
-    };
-    let page_store = inner.physical_page_store();
-    let resolved_flushes = resolve_source_flushes(&snapshot.flush_snapshot, page_store.as_deref())?;
+    let (preupload, uma_prep, resolved_flushes) = prepare_uma_and_flushes(
+        inner,
+        dev_handle,
+        role,
+        snapshot.uma_snapshot,
+        &snapshot.flush_snapshot,
+    )?;
     let mut new_uma_staging = None;
     if let (Some(prep), Some(required_size)) =
         (uma_prep.as_ref(), uma_prep_staging_bytes(uma_prep.as_ref()))
@@ -449,6 +430,7 @@ pub(crate) fn prepare_execution_submission(
         uma_prep,
         new_uma_staging,
         resolved_flushes,
+        preupload,
     };
     match inner.tables.translate_submit_execution(translate_input) {
         Ok(prepared) => Ok(prepared),

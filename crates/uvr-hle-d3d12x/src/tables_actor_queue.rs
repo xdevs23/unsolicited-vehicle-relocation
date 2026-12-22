@@ -27,8 +27,10 @@ use crate::resource_heap_sync::commit_cleared_resource_heap_slots;
 use crate::tables_msg::{
     FenceQueryMsg, FenceSyncMsg, FenceTablesMsg, FenceWaitStep, QueueTablesMsg, SubmitTablesMsg,
 };
-use crate::uma_image_sync::{commit_uma_image_digests, commit_uma_unreadable_images};
-use crate::uma_staging_pool::{release_reserved_uma_staging, select_uma_staging_alloc_size};
+use crate::uma_staging_pool::{
+    release_reserved_uma_staging, return_uma_chunk_staging_slots, select_uma_staging_alloc_size,
+    take_uma_chunk_staging_slots,
+};
 
 impl D3D12TablesActor {
     fn handle_queue_signal(
@@ -162,19 +164,19 @@ impl D3D12TablesActor {
                 commit_submitted_state_on_tables(&mut self.tables, &input);
                 reply.send(());
             }
-            SubmitTablesMsg::CommitUmaImageSync {
+            SubmitTablesMsg::TakeUmaChunkStagingSlots { dev_handle, reply } => {
+                reply.send(take_uma_chunk_staging_slots(&mut self.tables, dev_handle));
+            }
+            SubmitTablesMsg::ReturnUmaChunkStagingSlots {
                 dev_handle,
-                digest_commits,
-                unreadable_commits,
+                slots,
                 reply,
             } => {
-                if !digest_commits.is_empty() {
-                    commit_uma_image_digests(&mut self.tables, dev_handle, &digest_commits);
-                }
-                if !unreadable_commits.is_empty() {
-                    commit_uma_unreadable_images(&mut self.tables, dev_handle, &unreadable_commits);
-                }
-                reply.send(());
+                reply.send(return_uma_chunk_staging_slots(
+                    &mut self.tables,
+                    dev_handle,
+                    slots,
+                ));
             }
             SubmitTablesMsg::CommitClearedResourceHeapSlots { cleared, reply } => {
                 commit_cleared_resource_heap_slots(&mut self.tables, &cleared);

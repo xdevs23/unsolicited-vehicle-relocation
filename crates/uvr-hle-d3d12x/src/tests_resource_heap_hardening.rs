@@ -24,7 +24,8 @@ use crate::tests::render_present_tests::{committed_resource, ok_slot};
 use crate::tests::{create_com_obj, make_proxy, ptr_u64};
 use crate::tests_uma_image_sync::RowReverseDetileCalculator;
 use crate::tests_uma_image_sync_state::{create_placed_tex, placed_tex_desc};
-use crate::uma_image_chunks::partition_uma_image_chunks;
+use crate::uma_image_chunks::partition_prepared_image_chunks;
+use crate::uma_image_layout::prepare_image_layouts;
 use crate::uma_image_sync::{ImageSourceInput, UmaImageCandidate};
 
 #[test]
@@ -268,6 +269,7 @@ fn uma_image_chunk_partitioning_splits_candidates_within_budget() {
             resource_handle: id,
             gpu_image: ImageHandle::new(nz),
             desc: placed_tex_desc(4, 4, 28, 1, 0),
+            is_depth_stencil: false,
             gpu_va: 0x1000_0000 + id * 0x1000,
             byte_size: u64::try_from(bytes).unwrap_or(0),
             cpu_image_dirty: false,
@@ -283,9 +285,12 @@ fn uma_image_chunk_partitioning_splits_candidates_within_budget() {
         make_cand(3, 5000),
         make_cand(4, 2000),
     ];
-    let chunks = partition_uma_image_chunks(candidates, 6000, None);
+    let Ok(layouts) = prepare_image_layouts(&candidates, None) else {
+        panic!("prepare_image_layouts must succeed");
+    };
+    let chunks = partition_prepared_image_chunks(candidates, layouts, 6000);
     assert_eq!(chunks.len(), 3);
-    assert_eq!(chunks[0].len(), 2);
-    assert_eq!(chunks[1].len(), 1);
-    assert_eq!(chunks[2].len(), 1);
+    assert_eq!(chunks[0].candidates.len(), 2);
+    assert_eq!(chunks[1].candidates.len(), 1);
+    assert_eq!(chunks[2].candidates.len(), 1);
 }

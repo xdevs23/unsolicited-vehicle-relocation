@@ -42,7 +42,7 @@ fn own_allocated_query_is_pure_and_typed_commands_handle_wait_retry_and_clean_sh
     assert_eq!(create_outcome.pressure_events.len(), 1);
     assert!(create_outcome.result.is_ok());
 
-    let payload: Box<[u8]> = Box::from([1u8, 2, 3, 4].as_slice());
+    let payload: Box<[u8]> = vec![1u8, 2, 3, 4].into_boxed_slice();
     let Ok(first_upload) =
         handle.upload_buffer_step(BufferHandle::new(NonZeroU64::MIN), 0, payload, 4, 64)
     else {
@@ -68,7 +68,7 @@ fn own_allocated_query_is_pure_and_typed_commands_handle_wait_retry_and_clean_sh
     };
     assert!(matches!(
         second_upload.result,
-        Ok(UploadStepOutcome::Done(_))
+        Ok(UploadStepOutcome::Done(ref r)) if r.bytes_copied == 4
     ));
 
     assert_eq!(handle.set_pipeline_timestamps_enabled(true), Ok(()));

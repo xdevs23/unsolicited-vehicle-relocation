@@ -270,6 +270,8 @@ mod tests_write_value;
 #[forbid(unsafe_code)]
 mod uma_image_chunks;
 #[forbid(unsafe_code)]
+mod uma_image_layout;
+#[forbid(unsafe_code)]
 mod uma_image_pack;
 #[forbid(unsafe_code)]
 mod uma_image_sync;
@@ -280,6 +282,8 @@ mod uma_raw_pack;
 mod uma_read;
 #[forbid(unsafe_code)]
 mod uma_staging_pool;
+#[forbid(unsafe_code)]
+mod uma_upload_pipeline;
 #[forbid(unsafe_code)]
 mod va_map;
 

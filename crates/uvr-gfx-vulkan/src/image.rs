@@ -5,26 +5,25 @@ use std::num::NonZeroU64;
 
 use ash::vk;
 use uvr_gfx_core::{
-    DescriptorBindingKind, GfxError, GfxOperation, ImageComponentType, ImageDesc, ImageHandle,
+    DescriptorBindingKind, GfxError, ImageComponentType, ImageDesc, ImageHandle,
     ImageSubresourceRange, ImageViewKind, ImageViewSpec, PixelFormat, PressureCause,
     SubmissionTicket,
 };
 
 use crate::allocator::{AllocatorContext, VulkanAllocator};
 use crate::error::VulkanError;
-use crate::image_format::{
-    MutableViewPolicy, filter_image_usage, format_aspect_mask, format_sampling_swizzle,
-    map_image_geometry, resolve_image_format_and_features, resolve_mutable_view_policy,
+use crate::image_create::{
+    BoundImageCommit, allocate_image_backing, bind_image_and_create_views,
+    commit_or_rollback_bound_image, create_raw_image_and_query,
 };
+use crate::image_format::{MutableViewPolicy, build_image_spec};
 use crate::image_views::{
-    ImageHandles, ImageSpec, create_image_views, derive_image_create_flags, destroy_image_handles,
-    select_color_attachment_view,
+    CreatedImageViews, ImageHandles, ImageSpec, destroy_image_handles, select_color_attachment_view,
 };
 use crate::image_views_custom::{
     CustomViewSource, ImageViewPlan, ResolvedImageViewKey, get_or_create_custom_view,
     plan_custom_attachment_view, plan_custom_sampled_view, plan_custom_storage_view,
 };
-use crate::pipeline_formats::map_sample_count;
 use crate::queue_tickets::QueueTicketSet;
 use crate::resource_heap_state::image_heap_target_layout;
 use crate::slab::MemoryAllocation;
@@ -238,105 +237,10 @@ impl ImageRecord {
     }
 }
 
-fn rollback_image_alloc(
-    device: &ash::Device,
-    allocator: &mut VulkanAllocator,
-    image: vk::Image,
-    allocation: MemoryAllocation,
-) -> Result<(), VulkanError> {
-    // SAFETY: `image` has no remaining live views and setup failed before escaping.
-    unsafe { device.destroy_image(image, None) };
-    let freed = allocator.free_allocation(device, allocation)?;
-    if freed > 0 {
-        allocator.queue_pressure_event(PressureCause::AllocationEvent, None, false);
-    }
-    Ok(())
-}
-
 pub struct ImageTable {
     images: HashMap<ImageHandle, ImageRecord>,
     format_features: HashMap<vk::Format, vk::FormatFeatureFlags>,
     next_id: Option<NonZeroU64>,
-}
-
-fn create_raw_image(
-    ctx: &AllocatorContext<'_>,
-    spec: &ImageSpec,
-) -> Result<vk::Image, VulkanError> {
-    let mut srgb_pair = [vk::Format::UNDEFINED; 2];
-    let view_formats = spec
-        .mutable_view_policy
-        .format_list_slice(spec.format, &mut srgb_pair);
-    let mut format_list_info = (!view_formats.is_empty())
-        .then(|| vk::ImageFormatListCreateInfo::default().view_formats(view_formats));
-    let mut create_info = vk::ImageCreateInfo::default()
-        .flags(spec.create_flags)
-        .image_type(spec.image_type)
-        .format(spec.format)
-        .extent(spec.extent)
-        .mip_levels(spec.mip_levels)
-        .array_layers(spec.array_layers)
-        .samples(spec.samples)
-        .tiling(vk::ImageTiling::OPTIMAL)
-        .usage(spec.usage)
-        .initial_layout(vk::ImageLayout::UNDEFINED);
-    if let Some(info) = format_list_info.as_mut() {
-        create_info = create_info.push_next(info);
-    }
-    if ctx.queue_families.len() > 1 {
-        create_info = create_info
-            .sharing_mode(vk::SharingMode::CONCURRENT)
-            .queue_family_indices(ctx.queue_families);
-    } else {
-        create_info = create_info.sharing_mode(vk::SharingMode::EXCLUSIVE);
-    }
-    // SAFETY: `ctx.device` is live and `ctx.queue_families` and `format_list_info` outlive `create_info`.
-    unsafe { ctx.device.create_image(&create_info, None) }
-        .map_err(|err| VulkanError::driver(GfxOperation::CreateImage, err))
-}
-
-fn build_image_spec(
-    ctx: &AllocatorContext<'_>,
-    format_features: &mut HashMap<vk::Format, vk::FormatFeatureFlags>,
-    desc: &ImageDesc,
-) -> Result<ImageSpec, VulkanError> {
-    let (vk_format, features) =
-        resolve_image_format_and_features(ctx, format_features, desc.format)?;
-    let aspect = format_aspect_mask(vk_format);
-    let vk_usage = filter_image_usage(desc.usage, aspect, features);
-    if vk_usage.is_empty() {
-        return Err(VulkanError::from(GfxError::UnsupportedImageFormat {
-            format: desc.format,
-        }));
-    }
-    let (alt_color_format, mutable_view_policy) =
-        resolve_mutable_view_policy(ctx, format_features, desc.format, vk_format, vk_usage);
-    let (image_type, view_type, extent, array_layers) = map_image_geometry(desc);
-    let samples = map_sample_count(desc.sample_count.get())?;
-    let create_flags = derive_image_create_flags(
-        desc,
-        image_type,
-        extent,
-        array_layers,
-        samples,
-        vk_usage,
-        mutable_view_policy,
-    );
-    Ok(ImageSpec {
-        image_type,
-        view_type,
-        create_flags,
-        format: vk_format,
-        alt_color_format,
-        mutable_view_policy,
-        aspect,
-        sampling_swizzle: format_sampling_swizzle(desc.format, vk_format),
-        extent,
-        mip_levels: desc.mip_levels.get(),
-        array_layers,
-        samples,
-        usage: vk_usage,
-    })
 }
 
 impl ImageTable {
@@ -349,49 +253,34 @@ impl ImageTable {
         }
     }
 
-    pub fn create(
+    pub(crate) fn prepare_spec(
         &mut self,
         ctx: &AllocatorContext<'_>,
-        allocator: &mut VulkanAllocator,
         desc: &ImageDesc,
-    ) -> Result<ImageHandle, VulkanError> {
+    ) -> Result<ImageSpec, VulkanError> {
+        build_image_spec(ctx, &mut self.format_features, desc)
+    }
+
+    pub(crate) fn reserve_handle(&self) -> Result<NonZeroU64, VulkanError> {
         let handle_nz = self
             .next_id
             .ok_or(VulkanError::from(GfxError::HandleSpaceExhausted))?;
-        let handle = ImageHandle::new(handle_nz);
-        if self.images.contains_key(&handle) {
+        if self.images.contains_key(&ImageHandle::new(handle_nz)) {
             return Err(VulkanError::from(GfxError::HandleSpaceExhausted));
         }
+        Ok(handle_nz)
+    }
 
-        let spec = build_image_spec(ctx, &mut self.format_features, desc)?;
-        let image = create_raw_image(ctx, &spec)?;
-
-        let allocation = match allocator.allocate_for_image(ctx, image) {
-            Ok(alloc) => alloc,
-            Err(err) => {
-                // SAFETY: `image` was just created and allocation failed before binding.
-                unsafe { ctx.device.destroy_image(image, None) };
-                return Err(err);
-            }
-        };
-
-        // SAFETY: `image` and `allocation.memory` belong to `ctx.device` and `allocation.offset` satisfies alignment.
-        if let Err(err) = unsafe {
-            ctx.device
-                .bind_image_memory(image, allocation.memory, allocation.offset)
-        } {
-            rollback_image_alloc(ctx.device, allocator, image, allocation)?;
-            return Err(VulkanError::driver(GfxOperation::BindImageMemory, err));
-        }
-
-        let views = match create_image_views(ctx.device, image, &spec) {
-            Ok(views) => views,
-            Err(err) => {
-                rollback_image_alloc(ctx.device, allocator, image, allocation)?;
-                return Err(err);
-            }
-        };
-
+    pub(crate) fn insert_created(
+        &mut self,
+        handle_nz: NonZeroU64,
+        desc: &ImageDesc,
+        spec: ImageSpec,
+        image: vk::Image,
+        allocation: MemoryAllocation,
+        views: CreatedImageViews,
+    ) -> ImageHandle {
+        let handle = ImageHandle::new(handle_nz);
         self.next_id = handle_nz.checked_add(1);
         let record = ImageRecord {
             image,
@@ -420,7 +309,36 @@ impl ImageTable {
             custom_views: HashMap::new(),
         };
         self.images.extend([(handle, record)]);
-        Ok(handle)
+        handle
+    }
+
+    pub(crate) fn ensure_handle_available(&self) -> Result<(), VulkanError> {
+        self.reserve_handle().map(|_| ())
+    }
+
+    pub fn create(
+        &mut self,
+        ctx: &AllocatorContext<'_>,
+        allocator: &mut VulkanAllocator,
+        desc: &ImageDesc,
+    ) -> Result<ImageHandle, VulkanError> {
+        self.ensure_handle_available()?;
+        let spec = self.prepare_spec(ctx, desc)?;
+        let raw = create_raw_image_and_query(ctx.device, ctx.queue_families, &spec)?;
+        let allocation = allocate_image_backing(ctx, allocator, &raw)?;
+        let views_res = bind_image_and_create_views(ctx.device, raw.image, &allocation, &spec);
+        commit_or_rollback_bound_image(
+            self,
+            ctx.device,
+            allocator,
+            BoundImageCommit {
+                desc,
+                spec,
+                image: raw.image,
+                allocation,
+            },
+            views_res,
+        )
     }
 
     pub fn destroy(

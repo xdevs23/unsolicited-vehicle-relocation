@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 
 use std::num::NonZeroU64;
+use std::sync::Arc;
 
 use uvr_gfx_core::{
     BufferDesc, BufferHandle, BufferUsageFlags, GpuFeatureFlags, GraphicsDevice, MemoryRole,
@@ -10,10 +11,81 @@ use uvr_gfx_core::{
 use crate::buffer_stride_table::destroy_buffer_stride_table_buffer;
 use crate::error::D3D12XError;
 use crate::global_va_table::destroy_global_va_table_buffers;
+use crate::queue_flush::PersistentFlushJob;
 use crate::raw_uma_heap_buffers::destroy_raw_uma_heap_buffer;
 use crate::state::{
     D3D12XInner, DeviceState, ObjectTables, UmaStagingSlot, UmaStagingSlotState, evict_map_key,
 };
+use crate::uma_image_sync::{ImageDigestCommit, ImageUnreadableCommit};
+use crate::uma_mirror::UmaStagingPrep;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct UmaChunkStagingSlot {
+    pub buffer: BufferHandle,
+    pub capacity: u64,
+    pub in_flight: Option<SubmissionTicket>,
+}
+
+pub(crate) fn take_uma_chunk_staging_slots(
+    tables: &mut ObjectTables,
+    dev_handle: u64,
+) -> [Option<UmaChunkStagingSlot>; 2] {
+    tables
+        .devices
+        .get_mut(&dev_handle)
+        .map_or([None, None], |dev| {
+            let slots = std::mem::take(&mut dev.uma_chunk_staging_slots);
+            for slot in slots.iter().flatten() {
+                dev.evict_buffer_bda(slot.buffer);
+            }
+            slots
+        })
+}
+
+pub(crate) fn drain_uma_chunk_staging_slots(
+    tables: &mut ObjectTables,
+    dev_handle: u64,
+) -> Option<(Arc<dyn GraphicsDevice>, Vec<BufferHandle>)> {
+    let dev = tables.devices.get_mut(&dev_handle)?;
+    if !dev.uma_chunk_staging_slots.iter().any(Option::is_some) {
+        return None;
+    }
+    let slots = std::mem::take(&mut dev.uma_chunk_staging_slots);
+    let mut buffers = Vec::with_capacity(slots.len());
+    for slot in slots.into_iter().flatten() {
+        dev.evict_buffer_bda(slot.buffer);
+        buffers.push(slot.buffer);
+    }
+    dev.gpu_device
+        .as_ref()
+        .map(|gpu_dev| (Arc::clone(gpu_dev), buffers))
+}
+
+pub(crate) fn return_uma_chunk_staging_slots(
+    tables: &mut ObjectTables,
+    dev_handle: u64,
+    slots: [Option<UmaChunkStagingSlot>; 2],
+) -> Vec<BufferHandle> {
+    let Some(dev) = tables.devices.get_mut(&dev_handle) else {
+        return slots
+            .into_iter()
+            .flatten()
+            .map(|slot| slot.buffer)
+            .collect();
+    };
+    let mut displaced = Vec::new();
+    for (dst, incoming) in dev.uma_chunk_staging_slots.iter_mut().zip(slots) {
+        if let Some(new_slot) = incoming
+            && let Some(old_slot) = dst.replace(new_slot)
+        {
+            displaced.push(old_slot.buffer);
+        }
+    }
+    for &buf in &displaced {
+        dev.evict_buffer_bda(buf);
+    }
+    displaced
+}
 
 fn is_slot_idle(
     gpu_device: &dyn GraphicsDevice,
@@ -225,6 +297,10 @@ pub(crate) fn destroy_device_uma_staging(dev: &mut DeviceState) {
     for slot in &slots {
         dev.evict_buffer_bda(slot.buffer);
     }
+    let chunk_slots = std::mem::take(&mut dev.uma_chunk_staging_slots);
+    for slot in chunk_slots.iter().flatten() {
+        dev.evict_buffer_bda(slot.buffer);
+    }
     let raw_uma_heap_bufs = dev.raw_uma_heap_buffers.take_all_buffers();
     for &buf in &raw_uma_heap_bufs {
         dev.evict_buffer_bda(buf);
@@ -237,6 +313,9 @@ pub(crate) fn destroy_device_uma_staging(dev: &mut DeviceState) {
         for slot in slots {
             destroy_uma_staging_buffer(gpu_dev.as_ref(), slot.buffer);
         }
+        for slot in chunk_slots.into_iter().flatten() {
+            destroy_uma_staging_buffer(gpu_dev.as_ref(), slot.buffer);
+        }
         for buf in raw_uma_heap_bufs {
             destroy_raw_uma_heap_buffer(gpu_dev.as_ref(), buf);
         }
@@ -245,6 +324,72 @@ pub(crate) fn destroy_device_uma_staging(dev: &mut DeviceState) {
             destroy_buffer_stride_table_buffer(gpu_dev.as_ref(), buf);
         }
     }
+}
+
+pub(crate) fn uma_prep_staging_bytes(uma_prep: Option<&UmaStagingPrep>) -> Option<u64> {
+    let prep = uma_prep?;
+    let has_refs = !prep.packed.offsets.is_empty()
+        || !prep.packed.root_view_offsets.is_empty()
+        || !prep.packed.global_va_raw_offsets.is_empty()
+        || !prep.packed.rectlist_draws.is_empty()
+        || !prep.packed.image_uploads.is_empty();
+    if prep.packed.bytes.is_empty() || !has_refs {
+        return None;
+    }
+    u64::try_from(prep.packed.bytes.len()).ok()
+}
+
+pub(crate) fn finalize_uma_staging_commits(
+    uma_prep: Option<UmaStagingPrep>,
+    active_staging: Option<BufferHandle>,
+    flushes: &mut Vec<PersistentFlushJob>,
+) -> (Vec<ImageDigestCommit>, Vec<ImageUnreadableCommit>) {
+    uma_prep.map_or_else(
+        || (Vec::new(), Vec::new()),
+        |prep| {
+            let commits = if prep.packed.image_uploads.is_empty() || active_staging.is_some() {
+                prep.packed.image_digest_commits
+            } else {
+                Vec::new()
+            };
+            let unreadable = prep.packed.image_unreadable_commits;
+            if let Some(buf) = active_staging
+                && !prep.packed.bytes.is_empty()
+            {
+                flushes.push((prep.gpu_device, buf, 0, prep.packed.bytes));
+            }
+            (commits, unreadable)
+        },
+    )
+}
+
+pub(crate) struct InstalledSubmitStaging {
+    pub active: Option<BufferHandle>,
+    pub obsolete: Option<(Arc<dyn GraphicsDevice>, BufferHandle)>,
+}
+
+pub(crate) fn install_submit_uma_staging(
+    tables: &mut ObjectTables,
+    dev_handle: u64,
+    uma_prep: Option<&UmaStagingPrep>,
+    new_uma_staging: Option<(BufferHandle, u64)>,
+) -> Result<InstalledSubmitStaging, D3D12XError> {
+    let (active, old_staging) =
+        if let (Some(prep), Some(required_size)) = (uma_prep, uma_prep_staging_bytes(uma_prep)) {
+            install_uma_staging_buffer(
+                tables,
+                dev_handle,
+                prep.gpu_device.as_ref(),
+                required_size,
+                new_uma_staging,
+            )?
+        } else {
+            (None, new_uma_staging.map(|(buf, _)| buf))
+        };
+    let obsolete = uma_prep
+        .zip(old_staging)
+        .map(|(prep, buf)| (Arc::clone(&prep.gpu_device), buf));
+    Ok(InstalledSubmitStaging { active, obsolete })
 }
 
 #[cfg(test)]

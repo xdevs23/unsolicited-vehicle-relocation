@@ -46,7 +46,7 @@ pub use crate::state_ops::{
     RecordedDispatchState, RecordedDrawState, RecordedIndirectState, RecordedIndirectTarget,
     RecordedTouch, RootBindingView, RootViewSource, RtvDescriptor, apply_root_constant_overlay,
 };
-use crate::uma_staging_pool::destroy_device_uma_staging;
+use crate::uma_staging_pool::{UmaChunkStagingSlot, destroy_device_uma_staging};
 use crate::va_map::GpuVaMap;
 
 const INITIAL_CPU_DESCRIPTOR_PTR: u64 = 0x0000_0200_0000_0000;
@@ -130,6 +130,7 @@ pub struct DeviceState {
     pub next_frame_token: u64,
     pub present_count: u64,
     pub uma_staging_slots: Vec<UmaStagingSlot>,
+    pub(crate) uma_chunk_staging_slots: [Option<UmaChunkStagingSlot>; 2],
     pub(crate) raw_uma_heap_buffers: RawUmaHeapBufferPool,
     pub(crate) global_va_table: GlobalVaTableState,
     pub(crate) buffer_stride_table: BufferStrideTableState,
@@ -210,6 +211,7 @@ impl DeviceState {
             next_frame_token: 1,
             present_count: 0,
             uma_staging_slots: Vec::new(),
+            uma_chunk_staging_slots: [None, None],
             raw_uma_heap_buffers: RawUmaHeapBufferPool::default(),
             global_va_table: GlobalVaTableState::default(),
             buffer_stride_table: BufferStrideTableState::default(),
