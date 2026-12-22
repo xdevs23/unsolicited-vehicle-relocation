@@ -9,10 +9,12 @@ use uvr_runtime_core::PhysicalPageStore;
 
 use super::pack_raw_uma_slices;
 use crate::abi::D3D12VertexBufferView;
+use crate::parallel_work::worker_count;
 use crate::tests::render_present_tests::ok_slot;
 use crate::tests::{make_proxy, ptr_u64};
 use crate::tests_page_mappings::MockPageStore;
 use crate::tests_srv_views::{DrawHarness, ok_live};
+use crate::tests_uma_dirty_track::CountingLivePageStore;
 
 fn expect_usize(v: u64) -> usize {
     match usize::try_from(v) {
@@ -329,4 +331,56 @@ fn raw_uma_pack_skips_slices_over_max_buffer_size_and_coalesces_valid_overlap() 
     };
     assert_eq!(&packed_bytes[0..2_560], expected_ab.as_slice());
     assert_eq!(&packed_bytes[2_560..4_608], expected_cd.as_slice());
+}
+
+#[test]
+fn raw_uma_pack_probes_small_batch_without_snapshot_and_large_batch_with_snapshot() {
+    let base_va = 0x0000_2900_0000_0000u64;
+    let slice_bytes = 256usize;
+    let slice_bytes_u64 = expect_u64(slice_bytes);
+    let large_count = worker_count().get().saturating_mul(2).max(64) + 1;
+    let total_bytes = large_count * slice_bytes;
+    let backing: Vec<u8> = (0..total_bytes)
+        .map(|idx| u8::try_from((idx * 13 + 7) & 0xFF).unwrap_or(0))
+        .collect();
+    let store = CountingLivePageStore::new(base_va, backing.clone());
+    store.set_mapped_ranges(vec![(base_va, base_va + expect_u64(total_bytes))]);
+
+    let mut small_slices = BTreeSet::new();
+    for idx in 0..4usize {
+        small_slices.extend([(base_va + expect_u64(idx * slice_bytes), slice_bytes_u64)]);
+    }
+    let mut small_packed = Vec::new();
+    let small_offsets = match pack_raw_uma_slices(
+        &small_slices,
+        slice_bytes,
+        Some(1 << 20),
+        Some(&store),
+        &mut small_packed,
+    ) {
+        Ok(map) => map,
+        Err(err) => panic!("small pack_raw_uma_slices failed: {err:?}"),
+    };
+    assert_eq!(small_offsets.len(), 4);
+    assert_eq!(small_packed, backing[..4 * slice_bytes]);
+    assert_eq!(store.snapshot_calls(), 0);
+
+    let mut large_slices = BTreeSet::new();
+    for idx in 0..large_count {
+        large_slices.extend([(base_va + expect_u64(idx * slice_bytes), slice_bytes_u64)]);
+    }
+    let mut large_packed = Vec::new();
+    let large_offsets = match pack_raw_uma_slices(
+        &large_slices,
+        slice_bytes,
+        Some(1 << 20),
+        Some(&store),
+        &mut large_packed,
+    ) {
+        Ok(map) => map,
+        Err(err) => panic!("large pack_raw_uma_slices failed: {err:?}"),
+    };
+    assert_eq!(large_offsets.len(), large_count);
+    assert_eq!(large_packed, backing);
+    assert_eq!(store.snapshot_calls(), 1);
 }

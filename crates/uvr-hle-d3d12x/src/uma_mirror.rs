@@ -379,6 +379,7 @@ pub(crate) fn snapshot_uma_staging(
         tables,
         dev_handle,
         recorded_ops,
+        crate::raw_uma_heap_buffers::raw_uma_span_limits(gpu_device.capabilities()).1,
         &mut raw_slices,
     );
     let global_va_raw_vas =

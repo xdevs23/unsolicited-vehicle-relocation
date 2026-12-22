@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: MIT
 
+#[path = "tests_raw_uma_heap_spans.rs"]
+mod spans_tests;
+
 use std::collections::{HashMap, HashSet};
 use std::num::NonZeroU64;
 use std::sync::Arc;

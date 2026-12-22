@@ -7,6 +7,7 @@ use uvr_runtime_core::{ApiStatus, PhysicalPageStore, RuntimeError};
 
 use crate::buffer_page_sync::BUFFER_SYNC_PAGE_LEN;
 use crate::error::D3D12XError;
+use crate::parallel_work::{run_indexed_parallel, worker_count};
 
 fn filter_unreadable<T>(err: GuestMemError, unreadable_value: T) -> Result<T, D3D12XError> {
     match err {
@@ -88,15 +89,13 @@ pub(crate) fn probe_live_uma_region(
     Ok(Some(LiveUmaSource::HostProcess))
 }
 
-pub(crate) struct LiveUmaReadabilityMap {
+struct LiveUmaReadabilityMap {
     page_store_map: Option<ReadableVmaMap>,
     host_vma_map: Option<ReadableVmaMap>,
 }
 
 impl LiveUmaReadabilityMap {
-    pub(crate) fn snapshot(
-        page_store: Option<&dyn PhysicalPageStore>,
-    ) -> Result<Self, D3D12XError> {
+    fn snapshot(page_store: Option<&dyn PhysicalPageStore>) -> Result<Self, D3D12XError> {
         let page_store_map = match page_store {
             Some(store) => store
                 .snapshot_mapped_virtual_ranges()
@@ -112,7 +111,7 @@ impl LiveUmaReadabilityMap {
     }
 }
 
-pub(crate) fn probe_live_uma_range(
+fn probe_live_uma_range(
     addr: u64,
     len: usize,
     page_store: Option<&dyn PhysicalPageStore>,
@@ -165,6 +164,46 @@ pub(crate) fn probe_live_uma_endpoints(
     page_store: Option<&dyn PhysicalPageStore>,
 ) -> Result<bool, D3D12XError> {
     Ok(probe_live_uma_region(addr, len, page_store)?.is_some())
+}
+
+pub(crate) fn probe_live_uma_ranges<T, F>(
+    items: &[T],
+    page_store: Option<&dyn PhysicalPageStore>,
+    range_of: F,
+) -> Result<Vec<bool>, D3D12XError>
+where
+    T: Sync,
+    F: Fn(&T) -> (u64, usize) + Sync,
+{
+    if items.is_empty() {
+        return Ok(Vec::new());
+    }
+    let workers = worker_count().get();
+    let snapshot_threshold = workers.saturating_mul(2).max(64);
+    if items.len() <= snapshot_threshold {
+        let mut flags = Vec::with_capacity(items.len());
+        for item in items {
+            let (addr, len) = range_of(item);
+            flags.push(probe_live_uma_endpoints(addr, len, page_store)?);
+        }
+        return Ok(flags);
+    }
+    let readability = LiveUmaReadabilityMap::snapshot(page_store)?;
+    let chunk_size = items.len().div_ceil(workers).max(1);
+    let chunks: Vec<&[T]> = items.chunks(chunk_size).collect();
+    let readable_chunks = run_indexed_parallel(&chunks, |chunk| {
+        let mut flags = Vec::with_capacity(chunk.len());
+        for item in *chunk {
+            let (addr, len) = range_of(item);
+            flags.push(probe_live_uma_range(addr, len, page_store, &readability)?);
+        }
+        Ok(flags)
+    })?;
+    let mut flags = Vec::with_capacity(items.len());
+    for chunk_flags in readable_chunks {
+        flags.extend(chunk_flags);
+    }
+    Ok(flags)
 }
 
 pub(crate) fn read_live_uma_batch(

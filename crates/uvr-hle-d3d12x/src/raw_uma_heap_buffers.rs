@@ -12,13 +12,12 @@ use uvr_gfx_core::{
 use crate::abi::{
     D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
 };
-use crate::buffer_page_sync::BUFFER_SYNC_PAGE_SIZE;
+use crate::buffer_page_sync::{BUFFER_SYNC_PAGE_SIZE, coalesce_page_ranges};
 use crate::error::D3D12XError;
-use crate::parallel_work::{run_indexed_parallel, worker_count};
 use crate::resource_heap_sync::collect_resource_heap_handles;
 use crate::state::{CbvSrvUavDescriptor, D3D12XInner, ObjectTables, RecordedCmdOp};
 use crate::uma_image_chunks::uma_image_chunk_budget_bytes;
-use crate::uma_read::{LiveUmaReadabilityMap, probe_live_uma_range};
+use crate::uma_read::probe_live_uma_ranges;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct RawUmaHeapSpan {
@@ -103,10 +102,12 @@ impl RawUmaHeapBufferPool {
 
     #[must_use]
     pub(crate) fn existing_intervals(&self) -> Vec<(u64, u64)> {
-        self.spans
-            .values()
+        let mut intervals: Vec<(u64, u64)> = self
+            .spans()
             .map(|s| (s.base_va, s.base_va.saturating_add(s.byte_size)))
-            .collect()
+            .collect();
+        coalesce_page_ranges(&mut intervals);
+        intervals
     }
 
     pub(crate) fn take_all_buffers(&mut self) -> Vec<BufferHandle> {
@@ -168,11 +169,14 @@ pub(crate) fn coalesce_page_spans(
     if readable_page_ranges.is_empty() {
         return Vec::new();
     }
-    readable_page_ranges.sort_unstable();
+    readable_page_ranges.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1)));
     let mut planned: Vec<(u64, u64)> = Vec::new();
     let mut cur: Option<(u64, u64)> = None;
     for &(page_start, page_end) in readable_page_ranges.iter() {
-        if page_end <= page_start || intervals_overlap_any(existing, page_start, page_end) {
+        if page_end <= page_start
+            || page_end - page_start > max_buffer_size
+            || intervals_overlap_any(existing, page_start, page_end)
+        {
             continue;
         }
         match cur {
@@ -183,21 +187,12 @@ pub(crate) fn coalesce_page_spans(
                 if page_end <= cur_end {
                     continue;
                 }
-                if page_start <= cur_end {
-                    let new_end = cur_end.max(page_end);
-                    let limit = if page_start == cur_end {
-                        max_span_bytes
-                    } else {
-                        max_buffer_size
-                    };
-                    if new_end - cur_start <= limit
-                        && !intervals_overlap_any(existing, cur_start, new_end)
-                    {
-                        cur = Some((cur_start, new_end));
-                    } else if page_start == cur_end {
-                        planned.push((cur_start, cur_end - cur_start));
-                        cur = Some((page_start, page_end));
-                    }
+                let new_end = cur_end.max(page_end);
+                if page_start <= cur_end
+                    && new_end - cur_start <= max_span_bytes
+                    && !intervals_overlap_any(existing, cur_start, new_end)
+                {
+                    cur = Some((cur_start, new_end));
                 } else {
                     planned.push((cur_start, cur_end - cur_start));
                     cur = Some((page_start, page_end));
@@ -215,6 +210,7 @@ pub(crate) fn collect_uncovered_resource_heap_raw_uma_slices(
     tables: &ObjectTables,
     dev_handle: u64,
     recorded_ops: &[RecordedCmdOp],
+    max_buffer_size: u64,
     out: &mut BTreeSet<(u64, u64)>,
 ) {
     let raw_uma_pool = tables
@@ -228,6 +224,11 @@ pub(crate) fn collect_uncovered_resource_heap_raw_uma_slices(
                     heap.decoded_guest_slots.get(&slot_idx)
                     && gpu_va != 0
                     && size > 0
+                    && size <= max_buffer_size
+                    && align_slice_to_pages(gpu_va, size).is_some_and(|(page_start, page_end)| {
+                        let span_bytes = page_end - page_start;
+                        span_bytes <= max_buffer_size && usize::try_from(span_bytes).is_ok()
+                    })
                     && raw_uma_pool.is_none_or(|pool| pool.resolve(gpu_va, size).is_none())
                 {
                     out.extend([(gpu_va, size)]);
@@ -258,11 +259,13 @@ pub(crate) fn prepare_raw_uma_heap_spans_on_tables(
     {
         return None;
     }
+    let (_, max_buffer_size) = raw_uma_span_limits(caps);
     let mut uncovered_slices = BTreeSet::new();
     collect_uncovered_resource_heap_raw_uma_slices(
         tables,
         dev_handle,
         recorded_ops,
+        max_buffer_size,
         &mut uncovered_slices,
     );
     if uncovered_slices.is_empty() {
@@ -352,30 +355,17 @@ fn filter_and_probe_page_ranges(
     }
     page_ranges.sort_unstable();
     page_ranges.dedup();
-    let readability = LiveUmaReadabilityMap::snapshot(page_store)?;
-    let chunk_size = page_ranges.len().div_ceil(worker_count().get()).max(1);
-    let chunks: Vec<&[(u64, u64)]> = page_ranges.chunks(chunk_size).collect();
-    let readable_chunks = run_indexed_parallel(&chunks, |chunk| {
-        let mut flags = Vec::with_capacity(chunk.len());
-        for &(page_start, page_end) in *chunk {
-            let len = usize::try_from(page_end - page_start).unwrap_or(0);
-            flags.push(probe_live_uma_range(
-                page_start,
-                len,
-                page_store,
-                &readability,
-            )?);
-        }
-        Ok(flags)
+    let flags = probe_live_uma_ranges(&page_ranges, page_store, |&(page_start, page_end)| {
+        (
+            page_start,
+            usize::try_from(page_end - page_start).unwrap_or(0),
+        )
     })?;
-    let mut readable = Vec::with_capacity(page_ranges.len());
-    for (chunk, flags) in chunks.into_iter().zip(readable_chunks) {
-        for (&range, is_readable) in chunk.iter().zip(flags) {
-            if is_readable {
-                readable.push(range);
-            }
-        }
-    }
+    let readable = page_ranges
+        .into_iter()
+        .zip(flags)
+        .filter_map(|(range, is_readable)| is_readable.then_some(range))
+        .collect();
     Ok(readable)
 }
 
