@@ -97,6 +97,10 @@ pub trait PhysicalPageStore: Send + Sync {
 
     fn read_virtual_range(&self, va: u64, out: &mut [u8]) -> Result<bool, RuntimeError>;
 
+    fn snapshot_mapped_virtual_ranges(&self) -> Result<Option<Vec<(u64, u64)>>, RuntimeError> {
+        Ok(None)
+    }
+
     fn copy_page_mappings(
         &self,
         pool_va: u64,

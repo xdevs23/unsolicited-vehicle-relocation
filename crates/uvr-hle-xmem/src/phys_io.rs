@@ -27,12 +27,10 @@ fn validate_page_io_span(
     if first_offset_u64 >= first.page_bytes() {
         return Err(XmemError::InvalidArgument);
     }
-    let mut total_capacity: u64 = 0;
-    for target in targets {
-        total_capacity = total_capacity
-            .checked_add(target.page_bytes())
-            .ok_or(XmemError::InvalidArgument)?;
-    }
+    let total_capacity = targets.iter().try_fold(0u64, |acc, target| {
+        acc.checked_add(target.page_bytes())
+            .ok_or(XmemError::InvalidArgument)
+    })?;
     let available = total_capacity
         .checked_sub(first_offset_u64)
         .ok_or(XmemError::InvalidArgument)?;
@@ -465,6 +463,14 @@ impl PhysicalPageStore for XMemAddressSpace {
     fn read_virtual_range(&self, va: u64, out: &mut [u8]) -> Result<bool, RuntimeError> {
         self.read_virtual_range_inner(va, out)
             .map_err(XmemError::into_runtime_error)
+    }
+
+    fn snapshot_mapped_virtual_ranges(&self) -> Result<Option<Vec<(u64, u64)>>, RuntimeError> {
+        self.ask_arena(|reply| {
+            XMemCommand::Query(XMemQueryCommand::SnapshotMappedVirtualRanges { reply })
+        })
+        .map(Some)
+        .map_err(XmemError::into_runtime_error)
     }
 
     fn copy_page_mappings(

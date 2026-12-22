@@ -4,6 +4,7 @@ pub mod access;
 pub mod buffer;
 pub mod error;
 pub mod guid;
+pub mod maps;
 pub mod strings;
 mod vm_io;
 pub mod vm_write;
@@ -23,6 +24,7 @@ pub use access::{
 pub use buffer::GuestBuffer;
 pub use error::GuestMemError;
 pub use guid::{Guid, format_guid_bytes, write_guid_fmt};
+pub use maps::ReadableVmaMap;
 pub use strings::{read_com_proxy_handle, read_cstr_ascii, read_utf16_nul};
 pub use vm_io::os_page_size;
 pub use vm_write::try_write_bytes;

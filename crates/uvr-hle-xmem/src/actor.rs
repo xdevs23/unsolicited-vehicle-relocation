@@ -160,6 +160,9 @@ pub(crate) enum XMemQueryCommand {
         len: usize,
         reply: ReplySender<Result<Option<Vec<VirtualReadChunk>>, XmemError>>,
     },
+    SnapshotMappedVirtualRanges {
+        reply: ReplySender<Result<Vec<(u64, u64)>, XmemError>>,
+    },
 }
 
 pub(crate) enum XMemCommand {
@@ -347,6 +350,9 @@ impl XMemArenaActor {
             }
             XMemQueryCommand::PlanVirtualRead { va, len, reply } => {
                 reply.send(plan_virtual_read(&self.arena, va, len));
+            }
+            XMemQueryCommand::SnapshotMappedVirtualRanges { reply } => {
+                reply.send(Ok(self.arena.mapped_virtual_ranges()));
             }
         }
     }
