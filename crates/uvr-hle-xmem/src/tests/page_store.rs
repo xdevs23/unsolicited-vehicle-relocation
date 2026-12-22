@@ -365,3 +365,109 @@ fn physical_page_store_skips_writes_and_zero_fills_reads_for_sparse_null_pfns() 
         ApiStatus::Ok
     );
 }
+
+fn query_written_ranges(space: &XMemAddressSpace, cursor: u64) -> (u64, Option<Vec<(u64, u64)>>) {
+    space
+        .written_virtual_ranges_since(cursor)
+        .unwrap_or_else(|err| panic!("written_virtual_ranges_since({cursor}) failed: {err}"))
+}
+
+#[test]
+fn written_virtual_ranges_since_tracks_write_pages_aliases_and_overflow() {
+    let space = XMemAddressSpace::new();
+    let module = XMemModule::new(space.clone());
+    let pfns = allocate_64k_pfns(&module, 3);
+    let va_a = reserve_physical_va(&module, 2);
+    let va_b = reserve_physical_va(&module, 1);
+
+    let (c0, init_ranges) = query_written_ranges(&space, 0);
+    assert_eq!((c0, init_ranges), (0, Some(Vec::new())));
+
+    assert!(space.write_pages(&[pfns[2]], 0, &[0xAB; 64]).is_ok());
+    let (c1, unmapped_ranges) = query_written_ranges(&space, c0);
+    assert_eq!((c1, unmapped_ranges), (c0, Some(Vec::new())));
+
+    let pair = [pfns[0], pfns[1]];
+    assert_eq!(
+        module
+            .invoke(
+                &sym("XMemMapPhysicalPages"),
+                &[va_a, 2, ptr_u64(pair.as_ptr())]
+            )
+            .status,
+        ApiStatus::Ok
+    );
+    assert_eq!(
+        module
+            .invoke(
+                &sym("XMemMapPhysicalPages"),
+                &[va_b, 1, ptr_u64(pfns.as_ptr())]
+            )
+            .status,
+        ApiStatus::Ok
+    );
+    let (c_mapped, Some(map_vec)) = query_written_ranges(&space, c1) else {
+        panic!("expected Some mapped ranges");
+    };
+    assert!(c_mapped > c1);
+    assert!(
+        map_vec
+            .iter()
+            .any(|&(s, e)| s <= va_a && e >= va_a + PAGE_64K_U64 * 2)
+    );
+    assert!(
+        map_vec
+            .iter()
+            .any(|&(s, e)| s <= va_b && e >= va_b + PAGE_64K_U64)
+    );
+
+    let payload = vec![0x55u8; PAGE_64K_USIZE];
+    assert!(space.write_pages(&pair, 4096, &payload).is_ok());
+    let (c_written, Some(ranges)) = query_written_ranges(&space, c_mapped) else {
+        panic!("expected Some written ranges");
+    };
+    assert!(c_written > c_mapped);
+    assert!(ranges.contains(&(va_a + 4096, va_a + 4096 + PAGE_64K_U64)));
+    assert!(ranges.contains(&(va_b + 4096, va_b + PAGE_64K_U64)));
+    assert_eq!(
+        query_written_ranges(&space, c_written),
+        (c_written, Some(Vec::new()))
+    );
+
+    for step in 0..8200usize {
+        let byte = u8::try_from(step & 0xFF).unwrap_or(0);
+        assert!(space.write_pages(&[pfns[0]], 0, &[byte]).is_ok());
+    }
+    let (c_overflow, overflow_ranges) = query_written_ranges(&space, c_written);
+    assert!(c_overflow > c_written);
+    assert_eq!(overflow_ranges, None);
+
+    let expected_recent = if va_a < va_b {
+        vec![(va_a, va_a + 1), (va_b, va_b + 1)]
+    } else {
+        vec![(va_b, va_b + 1), (va_a, va_a + 1)]
+    };
+    assert_eq!(
+        query_written_ranges(&space, c_overflow - 1),
+        (c_overflow, Some(expected_recent))
+    );
+
+    for (va, count) in [(va_a, 2), (va_b, 1)] {
+        assert_eq!(
+            module
+                .invoke(&sym("XMemMapPhysicalPages"), &[va, count, 0])
+                .status,
+            ApiStatus::Ok
+        );
+        assert_eq!(
+            module.invoke(&sym("XMemFree"), &[va, 0]).status,
+            ApiStatus::Ok
+        );
+    }
+    assert_eq!(
+        module
+            .invoke(&sym("XMemFreePhysicalPages"), &[3, ptr_u64(pfns.as_ptr())])
+            .status,
+        ApiStatus::Ok
+    );
+}

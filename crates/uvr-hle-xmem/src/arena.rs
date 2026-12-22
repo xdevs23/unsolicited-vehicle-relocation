@@ -14,12 +14,15 @@ pub(crate) use crate::arena_region::{
 use crate::error::XmemError;
 use crate::slab::{PageIoTarget, PhysicalSlabPool};
 use crate::sys::{VaBacking, VaReservation, map_anonymous_fixed};
+use crate::write_log::{ExternalWriteLog, MappedPfnIndex};
 
 pub struct XMemArena {
     pub(crate) slabs: PhysicalSlabPool,
     pub(crate) regions: BTreeMap<u64, VirtualRegion>,
     pub(crate) heap_allocs: BTreeMap<u64, HeapAllocation>,
     pub(crate) placeholders: BTreeMap<u64, PlaceholderRegion>,
+    pub(crate) mapped_pfn_index: MappedPfnIndex,
+    pub(crate) external_write_log: ExternalWriteLog,
     pub(crate) reserved_virtual_bytes: u64,
     pub(crate) committed_virtual_bytes: u64,
     pub(crate) active_mappings: u64,
@@ -33,6 +36,8 @@ impl XMemArena {
             regions: BTreeMap::new(),
             heap_allocs: BTreeMap::new(),
             placeholders: BTreeMap::new(),
+            mapped_pfn_index: MappedPfnIndex::new(),
+            external_write_log: ExternalWriteLog::new(),
             reserved_virtual_bytes: 0,
             committed_virtual_bytes: 0,
             active_mappings: 0,
@@ -284,17 +289,20 @@ impl XMemArena {
                 size: expected_size,
             })?;
         let step = region.step_bytes;
-        for &page in &region.pages {
+        for (idx, &page) in region.pages.iter().enumerate() {
             match page {
                 PageState::Reserved => {}
                 PageState::Committed { .. } => {
                     self.committed_virtual_bytes =
                         self.committed_virtual_bytes.saturating_sub(step);
                 }
-                PageState::MappedPhysical { .. } => {
+                PageState::MappedPhysical { pfn, .. } => {
                     self.committed_virtual_bytes =
                         self.committed_virtual_bytes.saturating_sub(step);
                     self.active_mappings = self.active_mappings.saturating_sub(1);
+                    if let Some(page_va) = region.page_va(idx) {
+                        self.untrack_mapped_pfn(pfn, page_va);
+                    }
                 }
             }
         }
@@ -302,6 +310,51 @@ impl XMemArena {
             .reserved_virtual_bytes
             .saturating_sub(region.reservation.usable_size);
         Ok(region)
+    }
+
+    pub(crate) fn replace_page_state(
+        &mut self,
+        base: u64,
+        idx: usize,
+        step: u64,
+        previous: PageState,
+        next: PageState,
+    ) -> Result<(), XmemError> {
+        let region = self
+            .regions
+            .get_mut(&base)
+            .ok_or(XmemError::InvalidAddress { address: base })?;
+        let page_va = region
+            .page_va(idx)
+            .ok_or(XmemError::InvalidAddress { address: base })?;
+        let slot = region
+            .pages
+            .get_mut(idx)
+            .ok_or(XmemError::InvalidAddress { address: base })?;
+        *slot = next;
+        self.update_mapped_pfn_index(page_va, step, previous, next);
+        match previous {
+            PageState::Reserved => {}
+            PageState::Committed { .. } => {
+                self.committed_virtual_bytes = self.committed_virtual_bytes.saturating_sub(step);
+            }
+            PageState::MappedPhysical { pfn: old_pfn, .. } => {
+                self.committed_virtual_bytes = self.committed_virtual_bytes.saturating_sub(step);
+                self.active_mappings = self.active_mappings.saturating_sub(1);
+                self.slabs.release_mapping(old_pfn);
+            }
+        }
+        match next {
+            PageState::Reserved => {}
+            PageState::Committed { .. } => {
+                self.committed_virtual_bytes = self.committed_virtual_bytes.saturating_add(step);
+            }
+            PageState::MappedPhysical { .. } => {
+                self.committed_virtual_bytes = self.committed_virtual_bytes.saturating_add(step);
+                self.active_mappings = self.active_mappings.saturating_add(1);
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn finish_release_mappings(&mut self, pfns: &[u64]) {
@@ -314,17 +367,20 @@ impl XMemArena {
         let base = region.base();
         let usable_size = region.reservation.usable_size;
         let step = region.step_bytes;
-        for &page in &region.pages {
+        for (idx, &page) in region.pages.iter().enumerate() {
             match page {
                 PageState::Reserved => {}
                 PageState::Committed { .. } => {
                     self.committed_virtual_bytes =
                         self.committed_virtual_bytes.saturating_add(step);
                 }
-                PageState::MappedPhysical { .. } => {
+                PageState::MappedPhysical { pfn, .. } => {
                     self.committed_virtual_bytes =
                         self.committed_virtual_bytes.saturating_add(step);
                     self.active_mappings = self.active_mappings.saturating_add(1);
+                    if let Some(page_va) = region.page_va(idx) {
+                        self.track_mapped_pfn(pfn, page_va, step);
+                    }
                 }
             }
         }
@@ -361,6 +417,7 @@ impl XMemArena {
                 backing: placeholder.backing,
             });
         }
+        self.mapped_pfn_index.clear();
         self.reserved_virtual_bytes = 0;
         self.committed_virtual_bytes = 0;
         self.active_mappings = 0;

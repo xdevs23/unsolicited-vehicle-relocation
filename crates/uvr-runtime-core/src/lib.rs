@@ -37,7 +37,7 @@ pub use io_stream::{
 pub use memory::{
     AddressSpace, AddressSpaceSlot, MemoryProtect, MemoryRegionInfo, PageMappingBatch,
     PageMappingRange, PhysicalPageStore, PhysicalPageStoreConsumer, PhysicalPageStoreConsumerSlot,
-    PhysicalPageStoreSlot,
+    PhysicalPageStoreSlot, WrittenVirtualRanges,
 };
 pub use surface::{
     LinearSubresourcePitch, SurfaceDesc, SurfaceLayout, SurfaceLayoutCalculator,

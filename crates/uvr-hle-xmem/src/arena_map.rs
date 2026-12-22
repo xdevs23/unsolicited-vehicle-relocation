@@ -225,47 +225,6 @@ impl XMemArena {
         }
     }
 
-    fn replace_page_state(
-        &mut self,
-        base: u64,
-        idx: usize,
-        step: u64,
-        previous: PageState,
-        next: PageState,
-    ) -> Result<(), XmemError> {
-        let region = self
-            .regions
-            .get_mut(&base)
-            .ok_or(XmemError::InvalidAddress { address: base })?;
-        let slot = region
-            .pages
-            .get_mut(idx)
-            .ok_or(XmemError::InvalidAddress { address: base })?;
-        *slot = next;
-        match previous {
-            PageState::Reserved => {}
-            PageState::Committed { .. } => {
-                self.committed_virtual_bytes = self.committed_virtual_bytes.saturating_sub(step);
-            }
-            PageState::MappedPhysical { pfn: old_pfn, .. } => {
-                self.committed_virtual_bytes = self.committed_virtual_bytes.saturating_sub(step);
-                self.active_mappings = self.active_mappings.saturating_sub(1);
-                self.slabs.release_mapping(old_pfn);
-            }
-        }
-        match next {
-            PageState::Reserved => {}
-            PageState::Committed { .. } => {
-                self.committed_virtual_bytes = self.committed_virtual_bytes.saturating_add(step);
-            }
-            PageState::MappedPhysical { .. } => {
-                self.committed_virtual_bytes = self.committed_virtual_bytes.saturating_add(step);
-                self.active_mappings = self.active_mappings.saturating_add(1);
-            }
-        }
-        Ok(())
-    }
-
     fn rollback_physical_slots(&mut self, applied: Vec<AppliedPhysicalSlot>) {
         for slot in applied.into_iter().rev() {
             let applied_linux_prot = if slot.new_pfn.is_some() {
@@ -479,6 +438,7 @@ impl XMemArena {
             }
         }
 
+        let mut remapped_ranges = Vec::with_capacity(applied.len());
         for slot in applied {
             let next = match slot.new_pfn {
                 Some(pfn) => PageState::MappedPhysical {
@@ -488,8 +448,12 @@ impl XMemArena {
                 },
                 None => PageState::Reserved,
             };
+            if let Some(end) = slot.va.checked_add(slot.step) {
+                remapped_ranges.push((slot.va, end));
+            }
             self.replace_page_state(slot.base, slot.page_idx, slot.step, slot.previous, next)?;
         }
+        self.record_virtual_write_ranges(&remapped_ranges);
         Ok(())
     }
 }

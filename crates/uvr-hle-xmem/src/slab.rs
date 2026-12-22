@@ -289,14 +289,48 @@ impl PhysicalSlabPool {
             .ok_or(XmemError::InvalidArgument)
     }
 
+    fn locate_pfn_tile_in_slab(&self, pfn: u64) -> Option<(&Slab, usize, u64)> {
+        if pfn == 0 {
+            return None;
+        }
+        let (&base_pfn, slab) = self.slabs.range(..=pfn).next_back()?;
+        let rel = pfn.checked_sub(base_pfn)?;
+        let stride = slab.granule.pfn_4k_stride();
+        let idx = usize::try_from(rel / stride).ok()?;
+        if idx >= slab.allocated.len() || (!slab.allocated[idx] && slab.map_refs[idx] == 0) {
+            return None;
+        }
+        let stride_64k = PageGranule::Size64KiB.pfn_4k_stride();
+        let granule_64k_bytes = PageGranule::Size64KiB.bytes();
+        let host_page_bytes = granule_64k_bytes / stride_64k;
+        let sub_4k = rel % stride;
+        let sub_offset = if slab.granule == PageGranule::Size64KiB {
+            if sub_4k != 0 {
+                return None;
+            }
+            0
+        } else {
+            if !sub_4k.is_multiple_of(stride_64k) {
+                return None;
+            }
+            sub_4k.checked_mul(host_page_bytes)?
+        };
+        Some((slab, idx, sub_offset))
+    }
+
+    #[must_use]
+    pub fn locate_pfn_tile(&self, pfn: u64) -> Option<(u64, u64)> {
+        let (slab, idx, sub_offset) = self.locate_pfn_tile_in_slab(pfn)?;
+        let mapped_pfn = slab.page_pfn(idx)?;
+        Some((mapped_pfn, sub_offset))
+    }
+
     pub fn resolve_page_io_targets(&self, pfns: &[u64]) -> Result<Vec<PageIoTarget>, XmemError> {
         let mut targets = Vec::new();
         targets
             .try_reserve_exact(pfns.len())
             .map_err(XmemError::AllocationCapacity)?;
-        let stride_64k = PageGranule::Size64KiB.pfn_4k_stride();
         let granule_64k_bytes = PageGranule::Size64KiB.bytes();
-        let host_page_bytes = granule_64k_bytes / stride_64k;
         for &pfn in pfns {
             if pfn == 0 {
                 targets.push(PageIoTarget::NullTile {
@@ -304,37 +338,9 @@ impl PhysicalSlabPool {
                 });
                 continue;
             }
-            let (&base_pfn, slab) = self
-                .slabs
-                .range(..=pfn)
-                .next_back()
+            let (slab, idx, sub_offset) = self
+                .locate_pfn_tile_in_slab(pfn)
                 .ok_or(XmemError::InvalidArgument)?;
-            let rel = pfn
-                .checked_sub(base_pfn)
-                .ok_or(XmemError::InvalidArgument)?;
-            let stride = slab.granule.pfn_4k_stride();
-            let idx = usize::try_from(rel / stride).map_err(|_| XmemError::InvalidArgument)?;
-            if idx >= slab.allocated.len() {
-                return Err(XmemError::InvalidArgument);
-            }
-            if !slab.allocated[idx] && slab.map_refs[idx] == 0 {
-                return Err(XmemError::InvalidArgument);
-            }
-            let sub_4k = rel % stride;
-            let (sub_offset, page_bytes) = if slab.granule == PageGranule::Size64KiB {
-                if sub_4k != 0 {
-                    return Err(XmemError::InvalidArgument);
-                }
-                (0, granule_64k_bytes)
-            } else {
-                if !sub_4k.is_multiple_of(stride_64k) {
-                    return Err(XmemError::InvalidArgument);
-                }
-                let add = sub_4k
-                    .checked_mul(host_page_bytes)
-                    .ok_or(XmemError::InvalidArgument)?;
-                (add, granule_64k_bytes)
-            };
             let base_offset = slab.page_offset(idx).ok_or(XmemError::InvalidArgument)?;
             let offset = base_offset
                 .checked_add(sub_offset)
@@ -342,7 +348,7 @@ impl PhysicalSlabPool {
             targets.push(PageIoTarget::Backed(SlabPageIoTarget {
                 fd: Arc::clone(&slab.fd),
                 offset,
-                page_bytes,
+                page_bytes: granule_64k_bytes,
             }));
         }
         Ok(targets)

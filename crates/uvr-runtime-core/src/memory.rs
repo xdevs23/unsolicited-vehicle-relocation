@@ -80,6 +80,8 @@ pub struct PageMappingBatch<'a> {
     pub ranges: &'a [PageMappingRange],
 }
 
+pub type WrittenVirtualRanges = (u64, Option<Vec<(u64, u64)>>);
+
 pub trait PhysicalPageStore: Send + Sync {
     fn write_pages(
         &self,
@@ -98,6 +100,17 @@ pub trait PhysicalPageStore: Send + Sync {
     fn read_virtual_range(&self, va: u64, out: &mut [u8]) -> Result<bool, RuntimeError>;
 
     fn snapshot_mapped_virtual_ranges(&self) -> Result<Option<Vec<(u64, u64)>>, RuntimeError> {
+        Ok(None)
+    }
+
+    fn written_virtual_ranges_since(
+        &self,
+        cursor: u64,
+    ) -> Result<WrittenVirtualRanges, RuntimeError> {
+        Ok((cursor, None))
+    }
+
+    fn aliased_virtual_ranges(&self) -> Result<Option<Vec<(u64, u64)>>, RuntimeError> {
         Ok(None)
     }
 

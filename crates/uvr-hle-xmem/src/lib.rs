@@ -28,6 +28,8 @@ mod error;
 #[forbid(unsafe_code)]
 mod phys_io;
 #[forbid(unsafe_code)]
+mod phys_read_plan;
+#[forbid(unsafe_code)]
 mod pressure;
 #[forbid(unsafe_code)]
 mod slab;
@@ -35,6 +37,8 @@ mod sys;
 mod sys_read;
 #[cfg(test)]
 mod tests;
+#[forbid(unsafe_code)]
+mod write_log;
 
 use std::sync::Arc;
 
