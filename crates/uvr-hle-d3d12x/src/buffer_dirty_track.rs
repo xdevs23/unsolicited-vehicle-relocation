@@ -18,10 +18,12 @@ pub use self::spans::ArmedPageSpan;
 pub(crate) use self::spans::{
     BufferArmedCommit, BufferSyncCommits, RunCoverage, split_run_by_armed, update_armed_spans,
 };
+use self::spans::{intersect_sorted_ranges, normalize_va_ranges, push_sorted_va_overlaps};
 use crate::buffer_page_sync::coalesce_page_ranges;
 use crate::error::D3D12XError;
 
-const DIRTY_VA_LOG_CAPACITY: usize = 8192;
+const DIRTY_VA_LOG_MAX_INTERVALS: usize = 262_144;
+const DIRTY_VA_LOG_MAX_EPOCHS: usize = 4096;
 
 static SHARED_PAGE_TRACKER: OnceInit<Option<Arc<PageDirtyTracker>>> = OnceInit::new();
 
@@ -33,15 +35,51 @@ fn shared_page_tracker() -> Option<Arc<PageDirtyTracker>> {
 
 pub(crate) type DirtyVaRangeScan = (u64, Vec<(u64, u64)>);
 
+pub(super) struct DirtyEpochEntry {
+    pub(super) epoch: u64,
+    pub(super) ranges: Vec<(u64, u64)>,
+}
+
 #[derive(Default)]
 pub(super) struct DirtyTrackLogState {
     pub(super) xmem_cursor: u64,
     pub(super) current_epoch: u64,
     pub(super) min_retained_epoch: u64,
-    pub(super) entries: VecDeque<(u64, u64, u64)>,
+    pub(super) epochs: VecDeque<DirtyEpochEntry>,
+    pub(super) total_intervals: usize,
+    pub(super) armed_os_ranges: Vec<(u64, u64)>,
 }
 
 impl DirtyTrackLogState {
+    fn record_coalesced_ranges(&mut self, merged: Vec<(u64, u64)>) {
+        if merged.is_empty() {
+            return;
+        }
+        let next_epoch = self.current_epoch.wrapping_add(1);
+        if next_epoch == 0 {
+            self.epochs.clear();
+            self.total_intervals = 0;
+            self.current_epoch = 1;
+            self.min_retained_epoch = 1;
+            return;
+        }
+        self.current_epoch = next_epoch;
+        self.total_intervals = self.total_intervals.saturating_add(merged.len());
+        self.epochs.push_back(DirtyEpochEntry {
+            epoch: next_epoch,
+            ranges: merged,
+        });
+        while self.total_intervals > DIRTY_VA_LOG_MAX_INTERVALS
+            || self.epochs.len() > DIRTY_VA_LOG_MAX_EPOCHS
+        {
+            let Some(evicted) = self.epochs.pop_front() else {
+                break;
+            };
+            self.total_intervals = self.total_intervals.saturating_sub(evicted.ranges.len());
+            self.min_retained_epoch = self.min_retained_epoch.max(evicted.epoch);
+        }
+    }
+
     pub(super) fn record_ranges(&mut self, raw_ranges: &[(u64, u64)]) {
         let mut merged: Vec<(u64, u64)> =
             raw_ranges.iter().copied().filter(|&(s, e)| e > s).collect();
@@ -49,29 +87,30 @@ impl DirtyTrackLogState {
             return;
         }
         coalesce_page_ranges(&mut merged);
-        let next_epoch = self.current_epoch.wrapping_add(1);
-        if next_epoch == 0 {
-            self.entries.clear();
-            self.current_epoch = 1;
-            self.min_retained_epoch = 1;
+        self.record_coalesced_ranges(merged);
+    }
+
+    pub(super) fn record_armed_ranges(&mut self, raw_ranges: &[(u64, u64)]) {
+        let mut coalesced: Vec<(u64, u64)> =
+            raw_ranges.iter().copied().filter(|&(s, e)| e > s).collect();
+        if coalesced.is_empty() {
             return;
         }
-        self.current_epoch = next_epoch;
-        for (start, end) in merged {
-            if self.entries.len() >= DIRTY_VA_LOG_CAPACITY
-                && let Some((evicted_epoch, _, _)) = self.entries.pop_front()
-            {
-                self.min_retained_epoch = self.min_retained_epoch.max(evicted_epoch);
-            }
-            self.entries.push_back((next_epoch, start, end));
+        coalesce_page_ranges(&mut coalesced);
+        let overlap = intersect_sorted_ranges(&coalesced, &self.armed_os_ranges);
+        if !overlap.is_empty() {
+            self.record_coalesced_ranges(overlap);
         }
+        self.armed_os_ranges.extend(coalesced);
+        coalesce_page_ranges(&mut self.armed_os_ranges);
     }
 
     pub(super) fn record_overflow(&mut self) {
         let next_epoch = self.current_epoch.wrapping_add(1).max(1);
         self.current_epoch = next_epoch;
         self.min_retained_epoch = next_epoch;
-        self.entries.clear();
+        self.epochs.clear();
+        self.total_intervals = 0;
     }
 
     pub(super) fn apply_xmem_sync(&mut self, sync: Option<WrittenVirtualRanges>) {
@@ -143,7 +182,7 @@ impl UmaDirtyTrackerActor {
     fn handle_arm_va_range(&mut self, start_va: u64, byte_len: u64) -> Option<u64> {
         let aligned = PageDirtyTracker::align_page_range(start_va, byte_len)?;
         let ok = self.page_tracker.track_and_arm_range(start_va, byte_len);
-        self.log.record_ranges(&[aligned]);
+        self.log.record_armed_ranges(&[aligned]);
         ok.then_some(self.log.current_epoch)
     }
 
@@ -169,27 +208,18 @@ impl UmaDirtyTrackerActor {
         let current_epoch = self.log.current_epoch;
         let mut overlapping = Vec::new();
         if since_epoch < current_epoch {
-            for &(entry_epoch, d_start, d_end) in self.log.entries.iter().rev() {
-                if entry_epoch <= since_epoch {
+            for entry in self.log.epochs.iter().rev() {
+                if entry.epoch <= since_epoch {
                     break;
                 }
-                let ov_start = d_start.max(start_va);
-                let ov_end = d_end.min(end_va);
-                if ov_end > ov_start {
-                    overlapping.push((ov_start, ov_end));
-                }
+                push_sorted_va_overlaps(&mut overlapping, &entry.ranges, start_va, end_va);
             }
         }
         match aliased_ranges {
             None => overlapping.push((start_va, end_va)),
-            Some(aliased) => {
-                for (a_start, a_end) in aliased {
-                    let ov_start = a_start.max(start_va);
-                    let ov_end = a_end.min(end_va);
-                    if ov_end > ov_start {
-                        overlapping.push((ov_start, ov_end));
-                    }
-                }
+            Some(mut aliased) => {
+                normalize_va_ranges(&mut aliased);
+                push_sorted_va_overlaps(&mut overlapping, &aliased, start_va, end_va);
             }
         }
         coalesce_page_ranges(&mut overlapping);
@@ -243,7 +273,7 @@ impl Actor for UmaDirtyTrackerActor {
                     &mut self.log,
                     &runs,
                     xmem_sync,
-                    aliased_ranges.as_deref(),
+                    aliased_ranges,
                 ));
             }
         }
@@ -426,3 +456,7 @@ impl Drop for UmaDirtyTracker {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "tests_uma_dirty_track_scale.rs"]
+mod scale_tests;

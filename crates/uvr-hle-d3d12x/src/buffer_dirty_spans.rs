@@ -1,8 +1,12 @@
 // SPDX-License-Identifier: MIT
 
+use std::cmp::Ordering;
+
 use uvr_gfx_core::BufferHandle;
 
-use crate::buffer_page_sync::BufferPageDigestCommit;
+use crate::buffer_page_sync::{
+    BUFFER_SYNC_PAGE_SIZE, BufferPageDigestCommit, coalesce_page_ranges,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ArmedPageSpan {
@@ -163,4 +167,98 @@ pub(crate) fn split_run_by_armed(
         });
     }
     out
+}
+
+pub(super) fn normalize_va_ranges(ranges: &mut Vec<(u64, u64)>) {
+    ranges.retain(|&(s, e)| e > s);
+    coalesce_page_ranges(ranges);
+}
+
+pub(super) fn intersect_sorted_ranges(a: &[(u64, u64)], b: &[(u64, u64)]) -> Vec<(u64, u64)> {
+    let (Some(&first_a), Some(&first_b)) = (a.first(), b.first()) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let mut i = a.partition_point(|&(_, e)| e <= first_b.0);
+    let mut j = b.partition_point(|&(_, e)| e <= first_a.0);
+    while i < a.len() && j < b.len() {
+        let (a_start, a_end) = a[i];
+        let (b_start, b_end) = b[j];
+        let ov_start = a_start.max(b_start);
+        let ov_end = a_end.min(b_end);
+        if ov_end > ov_start {
+            out.push((ov_start, ov_end));
+        }
+        match a_end.cmp(&b_end) {
+            Ordering::Less => i += 1,
+            Ordering::Greater => j += 1,
+            Ordering::Equal => {
+                i += 1;
+                j += 1;
+            }
+        }
+    }
+    out
+}
+
+pub(super) fn overlaps_sorted(sorted: &[(u64, u64)], start: u64, end: u64) -> bool {
+    if start >= end {
+        return false;
+    }
+    let idx = sorted.partition_point(|&(s, _)| s < end);
+    idx > 0 && sorted[idx - 1].1 > start
+}
+
+pub(super) fn push_sorted_va_overlaps(
+    out: &mut Vec<(u64, u64)>,
+    sorted: &[(u64, u64)],
+    start_va: u64,
+    end_va: u64,
+) {
+    if end_va <= start_va || sorted.is_empty() {
+        return;
+    }
+    let idx = sorted.partition_point(|&(_, e)| e <= start_va);
+    for &(s, e) in &sorted[idx..] {
+        if s >= end_va {
+            break;
+        }
+        let ov_start = s.max(start_va);
+        let ov_end = e.min(end_va);
+        if ov_end > ov_start {
+            out.push((ov_start, ov_end));
+        }
+    }
+}
+
+pub(super) fn push_sorted_overlaps(
+    out: &mut Vec<(u64, u64)>,
+    sorted: &[(u64, u64)],
+    base_addr: u64,
+    va_bounds: (u64, u64),
+    page_bounds: (u64, u64),
+) {
+    let (va_start, va_end) = va_bounds;
+    if va_end <= va_start || sorted.is_empty() {
+        return;
+    }
+    let (start_page, end_page) = page_bounds;
+    let idx = sorted.partition_point(|&(_, e)| e <= va_start);
+    for &(s, e) in &sorted[idx..] {
+        if s >= va_end {
+            break;
+        }
+        let ov_start = s.max(va_start);
+        let ov_end = e.min(va_end);
+        if ov_end <= ov_start {
+            continue;
+        }
+        let rel_start = ov_start - base_addr;
+        let rel_end = ov_end - base_addr;
+        let p_start = (rel_start / BUFFER_SYNC_PAGE_SIZE).max(start_page);
+        let p_end = rel_end.div_ceil(BUFFER_SYNC_PAGE_SIZE).min(end_page);
+        if p_end > p_start {
+            out.push((p_start, p_end));
+        }
+    }
 }

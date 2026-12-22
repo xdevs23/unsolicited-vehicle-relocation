@@ -7,6 +7,7 @@ use uvr_gfx_core::BufferHandle;
 use uvr_guest_mem::PageDirtyTracker;
 use uvr_runtime_core::{PhysicalPageStore, WrittenVirtualRanges};
 
+use super::spans::{normalize_va_ranges, overlaps_sorted, push_sorted_overlaps};
 use super::{
     ArmedPageSpan, BufferArmedCommit, DirtyTrackLogState, RunCoverage, UmaDirtyTracker,
     split_run_by_armed,
@@ -15,6 +16,8 @@ use crate::buffer_page_sync::{
     BUFFER_SYNC_PAGE_SIZE, BufferFlushCandidate, BufferRunData, coalesce_page_ranges,
 };
 use crate::error::D3D12XError;
+
+const CLEAN_EPOCH_REFRESH_LAG: u64 = 64;
 
 pub(crate) struct PlannedSubRun {
     pub dirty_pages: Vec<(u64, u64)>,
@@ -48,6 +51,12 @@ struct PendingRunArmPlan {
     sub_flags: Vec<SubRunArmFlag>,
 }
 
+struct ArmTarget {
+    plan_idx: usize,
+    flag_idx: usize,
+    aligned: (u64, u64),
+}
+
 fn sub_run_va_bounds(
     base_addr: u64,
     byte_size: u64,
@@ -66,37 +75,6 @@ fn sub_run_va_bounds(
     Some((va_start, va_end))
 }
 
-fn overlaps_sorted(sorted: &[(u64, u64)], start: u64, end: u64) -> bool {
-    if start >= end {
-        return false;
-    }
-    let idx = sorted.partition_point(|&(s, _)| s < end);
-    idx > 0 && sorted[idx - 1].1 > start
-}
-
-fn push_va_overlap_pages(
-    out: &mut Vec<(u64, u64)>,
-    base_addr: u64,
-    va_bounds: (u64, u64),
-    page_bounds: (u64, u64),
-    range: (u64, u64),
-) {
-    let (va_start, va_end) = va_bounds;
-    let (start_page, end_page) = page_bounds;
-    let ov_start = range.0.max(va_start);
-    let ov_end = range.1.min(va_end);
-    if ov_end <= ov_start {
-        return;
-    }
-    let rel_start = ov_start - base_addr;
-    let rel_end = ov_end - base_addr;
-    let p_start = (rel_start / BUFFER_SYNC_PAGE_SIZE).max(start_page);
-    let p_end = ((rel_end - 1) / BUFFER_SYNC_PAGE_SIZE + 1).min(end_page);
-    if p_end > p_start {
-        out.push((p_start, p_end));
-    }
-}
-
 fn collect_dirty_pages_for_sub_run(
     log: &DirtyTrackLogState,
     synced_epoch: u64,
@@ -106,27 +84,19 @@ fn collect_dirty_pages_for_sub_run(
     aliased_ranges: &[(u64, u64)],
 ) -> Vec<(u64, u64)> {
     let mut dirty = Vec::new();
-    for &(entry_epoch, d_start, d_end) in log.entries.iter().rev() {
-        if entry_epoch <= synced_epoch {
+    for entry in log.epochs.iter().rev() {
+        if entry.epoch <= synced_epoch {
             break;
         }
-        push_va_overlap_pages(
-            &mut dirty,
-            base_addr,
-            va_bounds,
-            page_bounds,
-            (d_start, d_end),
-        );
+        push_sorted_overlaps(&mut dirty, &entry.ranges, base_addr, va_bounds, page_bounds);
     }
-    for &(a_start, a_end) in aliased_ranges {
-        push_va_overlap_pages(
-            &mut dirty,
-            base_addr,
-            va_bounds,
-            page_bounds,
-            (a_start, a_end),
-        );
-    }
+    push_sorted_overlaps(
+        &mut dirty,
+        aliased_ranges,
+        base_addr,
+        va_bounds,
+        page_bounds,
+    );
     coalesce_page_ranges(&mut dirty);
     dirty
 }
@@ -150,29 +120,45 @@ fn collect_armed_coverages(
                 && let Some((va_s, va_e)) =
                     sub_run_va_bounds(run.base_addr, run.byte_size, start_page, end_page)
             {
-                scan_vas.push((va_s, va_e));
+                let aligned =
+                    PageDirtyTracker::align_page_range(va_s, va_e - va_s).unwrap_or((va_s, va_e));
+                scan_vas.push(aligned);
             }
         }
         coverages.push(RunCoverageEntry { run_idx, split });
     }
+    coalesce_page_ranges(&mut scan_vas);
     (coverages, scan_vas)
 }
 
-fn arm_sub_run_and_record(
+fn arm_targets_batched(
     page_tracker: &PageDirtyTracker,
-    base_addr: u64,
-    byte_size: u64,
-    start_page: u64,
-    end_page: u64,
-    attempted_arm_vas: &mut Vec<(u64, u64)>,
-) -> bool {
-    sub_run_va_bounds(base_addr, byte_size, start_page, end_page).is_some_and(|(va_s, va_e)| {
-        let ok = page_tracker.track_and_arm_range(va_s, va_e - va_s);
-        if let Some(aligned) = PageDirtyTracker::align_page_range(va_s, va_e - va_s) {
-            attempted_arm_vas.push(aligned);
+    pending_plans: &mut [PendingRunArmPlan],
+    targets: &[ArmTarget],
+) -> Vec<(u64, u64)> {
+    if targets.is_empty() {
+        return Vec::new();
+    }
+    let mut batches: Vec<(u64, u64)> = targets.iter().map(|t| t.aligned).collect();
+    coalesce_page_ranges(&mut batches);
+    let mut failed_batches = Vec::new();
+    for &(batch_s, batch_e) in &batches {
+        if !page_tracker.track_and_arm_range(batch_s, batch_e - batch_s) {
+            failed_batches.push((batch_s, batch_e));
         }
-        ok
-    })
+    }
+    for target in targets {
+        let (a_s, a_e) = target.aligned;
+        let armed_ok = if failed_batches.is_empty() || !overlaps_sorted(&failed_batches, a_s, a_e) {
+            true
+        } else if failed_batches.binary_search(&(a_s, a_e)).is_ok() {
+            false
+        } else {
+            page_tracker.track_and_arm_range(a_s, a_e - a_s)
+        };
+        pending_plans[target.plan_idx].sub_flags[target.flag_idx].armed_ok = armed_ok;
+    }
+    batches
 }
 
 fn arm_untracked_sub_runs(
@@ -182,9 +168,10 @@ fn arm_untracked_sub_runs(
     pre_arm_min_retained: u64,
     fallback_vas: &[(u64, u64)],
 ) -> (Vec<PendingRunArmPlan>, Vec<(u64, u64)>) {
-    let mut attempted_arm_vas = Vec::new();
+    let mut targets = Vec::new();
     let mut pending_plans = Vec::with_capacity(coverages.len());
     for entry in coverages {
+        let plan_idx = pending_plans.len();
         let run = &runs[entry.run_idx];
         let mut sub_flags = Vec::with_capacity(entry.split.len());
         for cov in entry.split {
@@ -204,22 +191,22 @@ fn arm_untracked_sub_runs(
                     (start_page, end_page, needs)
                 }
             };
-            let armed_ok = if needs_arm {
-                arm_sub_run_and_record(
-                    page_tracker,
-                    run.base_addr,
-                    run.byte_size,
-                    start_page,
-                    end_page,
-                    &mut attempted_arm_vas,
-                )
-            } else {
-                false
-            };
+            let flag_idx = sub_flags.len();
+            if needs_arm
+                && let Some((va_s, va_e)) =
+                    sub_run_va_bounds(run.base_addr, run.byte_size, start_page, end_page)
+                && let Some(aligned) = PageDirtyTracker::align_page_range(va_s, va_e - va_s)
+            {
+                targets.push(ArmTarget {
+                    plan_idx,
+                    flag_idx,
+                    aligned,
+                });
+            }
             sub_flags.push(SubRunArmFlag {
                 cov,
                 needs_arm,
-                armed_ok,
+                armed_ok: false,
             });
         }
         pending_plans.push(PendingRunArmPlan {
@@ -227,6 +214,7 @@ fn arm_untracked_sub_runs(
             sub_flags,
         });
     }
+    let attempted_arm_vas = arm_targets_batched(page_tracker, &mut pending_plans, &targets);
     (pending_plans, attempted_arm_vas)
 }
 
@@ -238,10 +226,10 @@ fn rearm_overflow_evicted_sub_runs(
 ) {
     loop {
         let min_retained = log.min_retained_epoch;
-        let mut overflow_arm_vas = Vec::new();
-        for plan in pending_plans.iter_mut() {
+        let mut targets = Vec::new();
+        for (plan_idx, plan) in pending_plans.iter_mut().enumerate() {
             let run = &runs[plan.run_idx];
-            for flag in &mut plan.sub_flags {
+            for (flag_idx, flag) in plan.sub_flags.iter_mut().enumerate() {
                 if flag.needs_arm {
                     continue;
                 }
@@ -253,21 +241,25 @@ fn rearm_overflow_evicted_sub_runs(
                     && synced_epoch < min_retained
                 {
                     flag.needs_arm = true;
-                    flag.armed_ok = arm_sub_run_and_record(
-                        page_tracker,
-                        run.base_addr,
-                        run.byte_size,
-                        start_page,
-                        end_page,
-                        &mut overflow_arm_vas,
-                    );
+                    flag.armed_ok = false;
+                    if let Some((va_s, va_e)) =
+                        sub_run_va_bounds(run.base_addr, run.byte_size, start_page, end_page)
+                        && let Some(aligned) = PageDirtyTracker::align_page_range(va_s, va_e - va_s)
+                    {
+                        targets.push(ArmTarget {
+                            plan_idx,
+                            flag_idx,
+                            aligned,
+                        });
+                    }
                 }
             }
         }
-        if overflow_arm_vas.is_empty() {
+        if targets.is_empty() {
             break;
         }
-        log.record_ranges(&overflow_arm_vas);
+        let overflow_arm_vas = arm_targets_batched(page_tracker, pending_plans, &targets);
+        log.record_armed_ranges(&overflow_arm_vas);
     }
 }
 
@@ -329,14 +321,22 @@ fn build_sub_run_plans(
                                 aliased,
                             ),
                         };
-                        let armed_commit =
-                            (snap_epoch != synced_epoch).then_some(BufferArmedCommit {
-                                buffer: run.buffer,
-                                dirty_generation: run.dirty_generation,
-                                start_page,
-                                end_page,
-                                synced_epoch: snap_epoch,
-                            });
+                        let should_commit = snap_epoch != synced_epoch
+                            && (!dirty_pages.is_empty()
+                                || snap_epoch.saturating_sub(synced_epoch)
+                                    >= CLEAN_EPOCH_REFRESH_LAG
+                                || (log.min_retained_epoch > 0
+                                    && synced_epoch
+                                        <= log
+                                            .min_retained_epoch
+                                            .saturating_add(CLEAN_EPOCH_REFRESH_LAG)));
+                        let armed_commit = should_commit.then_some(BufferArmedCommit {
+                            buffer: run.buffer,
+                            dirty_generation: run.dirty_generation,
+                            start_page,
+                            end_page,
+                            synced_epoch: snap_epoch,
+                        });
                         sub_plans.push(PlannedSubRun {
                             dirty_pages,
                             armed_commit,
@@ -355,18 +355,20 @@ pub(super) fn plan_live_uma_on_actor(
     log: &mut DirtyTrackLogState,
     runs: &[LiveUmaRunInput],
     xmem_sync: Option<WrittenVirtualRanges>,
-    aliased_ranges: Option<&[(u64, u64)]>,
+    mut aliased_ranges: Option<Vec<(u64, u64)>>,
 ) -> HashMap<(usize, usize), Vec<PlannedSubRun>> {
     log.apply_xmem_sync(xmem_sync);
     if runs.is_empty() {
         return HashMap::new();
     }
-    let (coverages, mut scan_vas) = collect_armed_coverages(runs, log.min_retained_epoch);
+    if let Some(ref mut aliased) = aliased_ranges {
+        normalize_va_ranges(aliased);
+    }
+    let (coverages, scan_vas) = collect_armed_coverages(runs, log.min_retained_epoch);
     if coverages.is_empty() {
         return HashMap::new();
     }
 
-    coalesce_page_ranges(&mut scan_vas);
     let mut scanned_dirty = Vec::new();
     let mut fallback_vas = Vec::new();
     for &(va_s, va_e) in &scan_vas {
@@ -390,10 +392,10 @@ pub(super) fn plan_live_uma_on_actor(
         pre_arm_min_retained,
         &fallback_vas,
     );
-    log.record_ranges(&attempted_arm_vas);
+    log.record_armed_ranges(&attempted_arm_vas);
     rearm_overflow_evicted_sub_runs(runs, &mut pending_plans, page_tracker, log);
 
-    build_sub_run_plans(runs, pending_plans, log, aliased_ranges)
+    build_sub_run_plans(runs, pending_plans, log, aliased_ranges.as_deref())
 }
 
 pub(crate) fn plan_live_uma_sub_runs(

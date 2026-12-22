@@ -34,14 +34,14 @@ use crate::tests::mock_gfx::{MockGpuHandle, MockGraphicsBackend};
 use crate::tests_guarded_pages::GuardedPages;
 use crate::tests_raw_uma_heap_buffers::{make_dispatch_op, make_resource_heap};
 
-pub(super) fn buffer_handle(raw: u64) -> BufferHandle {
+pub(crate) fn buffer_handle(raw: u64) -> BufferHandle {
     let Some(nz) = NonZeroU64::new(raw) else {
         panic!("non-zero buffer handle required");
     };
     BufferHandle::new(nz)
 }
 
-pub(super) fn make_mock_device() -> Arc<dyn GraphicsDevice> {
+pub(crate) fn make_mock_device() -> Arc<dyn GraphicsDevice> {
     let backend = MockGraphicsBackend {
         state: MockGpuHandle::new(),
     };
@@ -65,13 +65,13 @@ struct CountingExternalStoreState {
     bytes_read: usize,
 }
 
-pub(super) struct CountingLivePageStore {
+pub(crate) struct CountingLivePageStore {
     base_va: u64,
     state: ConsistentCell<CountingExternalStoreState>,
 }
 
 impl CountingLivePageStore {
-    pub(super) fn new(base_va: u64, initial: Vec<u8>) -> Self {
+    pub(crate) fn new(base_va: u64, initial: Vec<u8>) -> Self {
         Self {
             base_va,
             state: ConsistentCell::new(CountingExternalStoreState {
@@ -93,7 +93,7 @@ impl CountingLivePageStore {
         });
     }
 
-    pub(super) fn reset_counts(&self) {
+    pub(crate) fn reset_counts(&self) {
         self.state.modify(|cur| {
             let mut next = cur.clone();
             next.read_calls = 0;
@@ -102,12 +102,12 @@ impl CountingLivePageStore {
         });
     }
 
-    pub(super) fn counts(&self) -> (usize, usize) {
+    pub(crate) fn counts(&self) -> (usize, usize) {
         let guard = self.state.read();
         (guard.read_calls, guard.bytes_read)
     }
 
-    pub(super) fn sync_cpu_write(&self, offset: usize, data: &[u8]) {
+    pub(crate) fn sync_cpu_write(&self, offset: usize, data: &[u8]) {
         self.state.modify(|cur| {
             let mut next = cur.clone();
             next.bytes[offset..offset + data.len()].copy_from_slice(data);
