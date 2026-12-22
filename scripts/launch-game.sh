@@ -85,6 +85,7 @@ data_dir="$(resolve_data_dir "$state_dir")"
 staging_dir="$state_dir/staging"
 
 export UVR_GAME_DIR="$game_dir"
+export UVR_GAME_EXE="$game_exe_name"
 export UVR_STATE_DIR="$state_dir"
 export UVR_DATA_DIR="$data_dir"
 managed_prefix="$state_dir/wine-prefix"
