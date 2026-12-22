@@ -35,6 +35,12 @@ pub struct StagedRequest {
     pub cancelled: Arc<AtomicBool>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StagedFailure {
+    pub seq: u64,
+    pub hresult: u64,
+}
+
 pub struct ActiveCancellation {
     pub cancellation_tag: u64,
     pub cancelled: Arc<AtomicBool>,
@@ -48,11 +54,13 @@ pub struct QueueState {
     pub enqueued_seq: u64,
     pub last_status_seq: u64,
     pub staged: Vec<StagedRequest>,
+    pub staged_failures: Vec<StagedFailure>,
     pub staged_barriers: Vec<StagedBarrier>,
     pub active_cancellations: Vec<ActiveCancellation>,
     pub barriers: QueueBarrierTracker,
     pub errors: QueueErrorTracker,
     pub in_flight: usize,
+    pub logged_rejections: u32,
     pub drain_waiters: Vec<ReplySender<()>>,
 }
 
@@ -67,11 +75,13 @@ impl QueueState {
             enqueued_seq: 0,
             last_status_seq: 0,
             staged: Vec::new(),
+            staged_failures: Vec::new(),
             staged_barriers: Vec::new(),
             active_cancellations: Vec::new(),
             barriers: QueueBarrierTracker::new(),
             errors: QueueErrorTracker::new(),
             in_flight: 0,
+            logged_rejections: 0,
             drain_waiters: Vec::new(),
         }
     }
@@ -110,6 +120,7 @@ impl QueueState {
         F: FnMut() -> u64,
     {
         let staged = std::mem::take(&mut self.staged);
+        let staged_failures = std::mem::take(&mut self.staged_failures);
         let staged_barriers = std::mem::take(&mut self.staged_barriers);
         self.active_cancellations
             .retain(|entry| Arc::strong_count(&entry.cancelled) > 1);
@@ -119,6 +130,9 @@ impl QueueState {
             .try_reserve_exact(staged.len())
             .and_then(|()| self.active_cancellations.try_reserve(staged.len()));
         if reserved.is_err() {
+            for failure in staged_failures {
+                self.barriers.complete_seq(failure.seq, failure.hresult);
+            }
             for req in staged {
                 self.errors
                     .record_failure(HRESULT_E_OUTOFMEMORY, DSTORAGE_COMMAND_TYPE_REQUEST);
@@ -152,12 +166,16 @@ impl QueueState {
                 },
             });
         }
+        for failure in staged_failures {
+            self.barriers.complete_seq(failure.seq, failure.hresult);
+        }
         self.in_flight = self.in_flight.saturating_add(jobs.len());
         (jobs, staged_barriers)
     }
 
     pub fn cancel_all(&mut self) -> Vec<u64> {
         let staged = std::mem::take(&mut self.staged);
+        let staged_failures = std::mem::take(&mut self.staged_failures);
         let mut cancelled_seqs = Vec::with_capacity(staged.len());
         for req in staged {
             req.cancelled.store(true, Ordering::Release);
@@ -165,6 +183,9 @@ impl QueueState {
         }
         let staged_barriers = std::mem::take(&mut self.staged_barriers);
         self.barriers.activate_barriers(staged_barriers);
+        for failure in staged_failures {
+            self.barriers.complete_seq(failure.seq, failure.hresult);
+        }
         for entry in &self.active_cancellations {
             entry.cancelled.store(true, Ordering::Release);
         }
@@ -201,7 +222,7 @@ impl QueueState {
                 reserved: 0,
             };
         }
-        let staged_requests = self.staged.len();
+        let staged_requests = self.staged.len().saturating_add(self.staged_failures.len());
         let occupied = staged_requests
             .saturating_add(self.staged_barriers.len())
             .saturating_add(self.in_flight);

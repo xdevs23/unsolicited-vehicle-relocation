@@ -40,6 +40,9 @@ fn try_stage_status(
     let start_seq = queue.last_status_seq;
     let end_seq = queue.enqueued_seq;
     queue.last_status_seq = end_seq;
+    if end_seq > start_seq {
+        queue.barriers.note_status_boundary(end_seq);
+    }
     queue.staged_barriers.push(StagedBarrier {
         start_seq,
         end_seq,

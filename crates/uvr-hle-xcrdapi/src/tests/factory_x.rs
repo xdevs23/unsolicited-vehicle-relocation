@@ -387,7 +387,7 @@ fn console_x_rejects_zero_or_undersized_destination_without_writing() {
     let s_iface = ComInterfaceId::DStorageStatusArray.as_u32();
     let factory = create_factory_x2(&module);
     let queue_handle = create_queue_x2(&module, factory, DSTORAGE_SOURCE_MEMORY);
-    let status_handle = create_status_array_x(&module, factory, 1);
+    let status_handle = create_status_array_x(&module, factory, 2);
     let status_proxy = make_proxy(ComInterfaceId::DStorageStatusArray, status_handle);
 
     let payload = *b"CONSOLE_X_BOUND!";
@@ -432,6 +432,18 @@ fn console_x_rejects_zero_or_undersized_destination_without_writing() {
         assert_eq!(dest, [0xAAu8; 16]);
     }
 
+    let ret = |iface, handle, slot, args: &[u64]| {
+        module.invoke_com(iface, handle, slot, args).return_value
+    };
+    let status_ptr = ptr_u64(&raw const status_proxy);
+
+    assert_eq!(
+        ret(q_iface, queue_handle, 4, &[status_ptr, 0]),
+        HRESULT_S_OK
+    );
+    assert_eq!(ret(s_iface, status_handle, 3, &[0]), 1);
+    assert_eq!(ret(s_iface, status_handle, 4, &[0]), HRESULT_E_INVALIDARG);
+
     let valid_req = DStorageRequestX {
         options: mem_uncompressed_options,
         destination: mut_ptr_u64(dest.as_mut_ptr()),
@@ -446,36 +458,17 @@ fn console_x_rejects_zero_or_undersized_destination_without_writing() {
         name_ptr: 0,
     };
     assert_eq!(
-        module
-            .invoke_com(q_iface, queue_handle, 3, &[ptr_u64(&raw const valid_req)])
-            .return_value,
+        ret(q_iface, queue_handle, 3, &[ptr_u64(&raw const valid_req)]),
         HRESULT_S_OK
     );
     assert_eq!(
-        module
-            .invoke_com(
-                q_iface,
-                queue_handle,
-                4,
-                &[ptr_u64(&raw const status_proxy), 0],
-            )
-            .return_value,
+        ret(q_iface, queue_handle, 4, &[status_ptr, 1]),
         HRESULT_S_OK
     );
     let qinfo = waiter.wait_one_and_sync(&module, queue_handle);
     assert_eq!(qinfo.empty_slot_count, DSTORAGE_MIN_QUEUE_CAPACITY);
-    assert_eq!(
-        module
-            .invoke_com(s_iface, status_handle, 3, &[0])
-            .return_value,
-        1
-    );
-    assert_eq!(
-        module
-            .invoke_com(s_iface, status_handle, 4, &[0])
-            .return_value,
-        HRESULT_S_OK
-    );
+    assert_eq!(ret(s_iface, status_handle, 3, &[1]), 1);
+    assert_eq!(ret(s_iface, status_handle, 4, &[1]), HRESULT_S_OK);
     assert_eq!(dest, payload);
 
     module.release_com(s_iface, status_handle);

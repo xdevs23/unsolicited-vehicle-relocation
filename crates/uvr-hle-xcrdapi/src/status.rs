@@ -133,6 +133,8 @@ pub struct QueueBarrierTracker {
     completed_watermark: u64,
     completed_ahead: BTreeSet<u64>,
     failed_seqs: BTreeMap<u64, u64>,
+    status_boundaries: BTreeSet<u64>,
+    last_flushed_status_end: u64,
     active_barriers: VecDeque<StagedBarrier>,
 }
 
@@ -143,7 +145,50 @@ impl QueueBarrierTracker {
             completed_watermark: 0,
             completed_ahead: BTreeSet::new(),
             failed_seqs: BTreeMap::new(),
+            status_boundaries: BTreeSet::new(),
+            last_flushed_status_end: 0,
             active_barriers: VecDeque::new(),
+        }
+    }
+
+    pub fn note_status_boundary(&mut self, end_seq: u64) {
+        if end_seq > self.last_flushed_status_end {
+            self.status_boundaries.extend([end_seq]);
+        }
+    }
+
+    fn record_failed_seq(&mut self, seq: u64, hresult: u64) {
+        if seq <= self.last_flushed_status_end {
+            return;
+        }
+        let prev_boundary = self
+            .status_boundaries
+            .range(..seq)
+            .next_back()
+            .copied()
+            .unwrap_or(self.last_flushed_status_end);
+        let bucket_start = prev_boundary.saturating_add(1);
+        let bucket_end = self
+            .status_boundaries
+            .range(seq..)
+            .next()
+            .copied()
+            .unwrap_or(u64::MAX);
+        match self
+            .failed_seqs
+            .range(bucket_start..=bucket_end)
+            .next()
+            .map(|(&existing_seq, _)| existing_seq)
+        {
+            None => {
+                self.failed_seqs.extend([(seq, hresult)]);
+            }
+            Some(existing_seq) if seq < existing_seq => {
+                if self.failed_seqs.remove(&existing_seq).is_some() {
+                    self.failed_seqs.extend([(seq, hresult)]);
+                }
+            }
+            Some(_) => {}
         }
     }
 
@@ -164,9 +209,14 @@ impl QueueBarrierTracker {
                     .range((barrier.start_seq.saturating_add(1))..=barrier.end_seq)
                     .next()
                     .map_or(HRESULT_S_OK, |(_, &err_hr)| err_hr);
-                self.failed_seqs = self
-                    .failed_seqs
-                    .split_off(&(barrier.end_seq.saturating_add(1)));
+                self.last_flushed_status_end = self.last_flushed_status_end.max(barrier.end_seq);
+                if let Some(after_end) = barrier.end_seq.checked_add(1) {
+                    self.failed_seqs = self.failed_seqs.split_off(&after_end);
+                    self.status_boundaries = self.status_boundaries.split_off(&after_end);
+                } else {
+                    self.failed_seqs.clear();
+                    self.status_boundaries.clear();
+                }
                 first_err
             } else {
                 HRESULT_S_OK
@@ -228,6 +278,13 @@ impl QueueBarrierTracker {
         if barriers.is_empty() {
             return;
         }
+        for barrier in &barriers {
+            if matches!(barrier.action, BarrierAction::Status { .. })
+                && barrier.end_seq > barrier.start_seq
+            {
+                self.note_status_boundary(barrier.end_seq);
+            }
+        }
         self.active_barriers.extend(barriers);
         let ready = self.flush_ready();
         Self::notify_ready(ready);
@@ -238,7 +295,7 @@ impl QueueBarrierTracker {
             return;
         }
         if hresult != HRESULT_S_OK {
-            self.failed_seqs.extend([(seq, hresult)]);
+            self.record_failed_seq(seq, hresult);
         }
         if seq == self.completed_watermark.saturating_add(1) {
             self.completed_watermark = seq;
@@ -399,3 +456,7 @@ impl CompletionHub {
             .map_err(|_| XcrdError::ActorStopped)
     }
 }
+
+#[cfg(test)]
+#[path = "tests/barrier_tracker.rs"]
+mod barrier_tests;

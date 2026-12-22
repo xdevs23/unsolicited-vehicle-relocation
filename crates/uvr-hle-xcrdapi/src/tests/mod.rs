@@ -7,6 +7,8 @@ mod factory_x;
 mod physical_pages;
 mod semantics;
 mod signal_event;
+mod staging_failure;
+mod staging_failure_lifecycle;
 mod streaming;
 
 use std::fs;
