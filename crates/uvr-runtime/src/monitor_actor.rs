@@ -15,6 +15,7 @@ use uvr_actor::{
     ReactorWaker, ReplySender, SpawnError, spawn_reactor,
 };
 
+use crate::monitor_hud::u64_to_f64;
 use crate::monitor_metrics::{
     ActiveShaderCompile, DxCounters, DxTotals, IoTotals, MetricsSnapshot, MissingApiEntryJson,
     MonitorMetricsInput, RateBaseline, RecentFileEntry, assemble_metrics_snapshot,
@@ -58,6 +59,8 @@ pub(crate) struct HudMetricsSample {
     pub(crate) snapshot: MetricsSnapshot,
     pub(crate) active_shader_compile: Option<ActiveShaderCompile>,
     pub(crate) missing_apis: Vec<MissingApiEntryJson>,
+    pub(crate) last_present_at_ms: Option<u64>,
+    pub(crate) last_frame_interval_ms: Option<f64>,
 }
 
 pub(crate) enum MonitorCmd {
@@ -148,6 +151,9 @@ struct MonitorReactor {
     active: bool,
     dx_trace_subscribers: Arc<AtomicUsize>,
     hud_baseline: Option<RateBaseline>,
+    last_present_count: u64,
+    last_present_at_ms: Option<u64>,
+    last_frame_interval_ms: Option<f64>,
     active_shader_compiles: Vec<(u64, ActiveShaderCompile)>,
     trace_sinks: Vec<TraceSubscriber>,
     recent_files: VecDeque<RecentFileEntry>,
@@ -271,6 +277,17 @@ impl MonitorReactor {
         dx_trace_dropped: u64,
     ) -> HudMetricsSample {
         let prev_baseline = self.hud_baseline;
+        if dx.present > self.last_present_count {
+            if let Some(prev_ms) = self.last_present_at_ms
+                && t_ms > prev_ms
+            {
+                let dt = u64_to_f64(t_ms - prev_ms);
+                let dp = u64_to_f64(dx.present - self.last_present_count);
+                self.last_frame_interval_ms = Some(dt / dp);
+            }
+            self.last_present_count = dx.present;
+            self.last_present_at_ms = Some(t_ms);
+        }
         let recent_files = self.recent_files.iter().cloned().collect();
         let (missing_api_unique, missing_api_total) = self.missing_apis.counts();
         let snapshot = assemble_metrics_snapshot(
@@ -296,6 +313,8 @@ impl MonitorReactor {
             snapshot,
             active_shader_compile,
             missing_apis,
+            last_present_at_ms: self.last_present_at_ms,
+            last_frame_interval_ms: self.last_frame_interval_ms,
         }
     }
 }
@@ -319,6 +338,9 @@ impl ReactorBackend for MonitorReactor {
                 self.recompute_active();
                 if visible && !was_visible {
                     self.hud_baseline = None;
+                    self.last_present_count = self.dx.snapshot().present;
+                    self.last_present_at_ms = None;
+                    self.last_frame_interval_ms = None;
                 }
                 reply.send(());
             }
@@ -456,6 +478,9 @@ pub(crate) fn spawn_monitor_reactor(
         active,
         dx_trace_subscribers: init.dx_trace_subscribers,
         hud_baseline: None,
+        last_present_count: 0,
+        last_present_at_ms: None,
+        last_frame_interval_ms: None,
         active_shader_compiles: Vec::new(),
         trace_sinks: Vec::new(),
         recent_files: VecDeque::with_capacity(RECENT_FILES_CAPACITY),

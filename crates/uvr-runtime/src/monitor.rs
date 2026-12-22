@@ -173,10 +173,10 @@ impl LiveMonitor {
         }
     }
 
-    pub(crate) fn poll_hud_sample(&self) -> Option<HudMetricsSample> {
+    pub(crate) fn poll_hud_sample_at(&self, now: Instant) -> Option<HudMetricsSample> {
         let actor = self.actor.as_ref()?;
         match actor.ask(|reply| MonitorCmd::PollHudSample {
-            t_ms: self.client.elapsed_ms(),
+            t_ms: self.client.elapsed_ms_at(now),
             dx: self.client.dx().snapshot(),
             io: self.client.io().snapshot(),
             dx_trace_dropped: self.client.dx().trace_dropped(),

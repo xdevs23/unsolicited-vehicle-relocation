@@ -36,8 +36,19 @@ const TEXT_CYAN: Rgba = Rgba(104, 210, 246, 255);
 const BADGE_SHADERS_BG: Rgba = Rgba(245, 150, 32, 232);
 const BADGE_IO_BG: Rgba = Rgba(42, 172, 224, 232);
 const BADGE_LIVE_BG: Rgba = Rgba(46, 184, 108, 232);
+const BADGE_GPU_BG: Rgba = Rgba(168, 130, 246, 232);
 const BADGE_IDLE_BG: Rgba = Rgba(88, 98, 114, 220);
 const BADGE_TEXT_DARK: Rgba = Rgba(14, 16, 20, 255);
+
+pub(crate) fn format_perf(fps: f64, frame_ms: f64) -> String {
+    if !fps.is_finite() || !frame_ms.is_finite() || fps <= 0.0 {
+        String::from("-- FPS --ms")
+    } else if fps >= 1.0 {
+        format!("{fps:4.1} FPS {frame_ms:4.1}ms")
+    } else {
+        format!("{fps:.2} FPS {frame_ms:.0}ms")
+    }
+}
 
 pub(crate) struct HudSurfaceImage {
     pub(crate) width: u32,
@@ -81,6 +92,7 @@ impl HudFrame<'_> {
             HudActivityState::CompilingShaders => ("SHADERS", BADGE_SHADERS_BG),
             HudActivityState::StreamingIo => ("I/O", BADGE_IO_BG),
             HudActivityState::Rendering => ("LIVE", BADGE_LIVE_BG),
+            HudActivityState::GpuBusy => ("GPU", BADGE_GPU_BG),
             HudActivityState::Idle => ("IDLE", BADGE_IDLE_BG),
         };
         let uvr_w = self.font.measure_text(FontWeight::Bold, "UVR");
@@ -103,17 +115,15 @@ impl HudFrame<'_> {
             BADGE_TEXT_DARK,
         );
 
-        let perf = if snapshot.fps > 0.0 {
-            format!("{:4.1} FPS {:4.1}ms", snapshot.fps, snapshot.frame_ms)
-        } else {
-            String::from("-- FPS --ms")
-        };
-        let perf_w = self.font.measure_text(FontWeight::Bold, &perf);
+        let perf_raw = format_perf(snapshot.fps, snapshot.frame_ms);
         let min_perf_x = badge_x.saturating_add(badge_w).saturating_add(BADGE_GAP_X);
+        let max_perf_w = HUD_WIDTH.saturating_sub(min_perf_x.saturating_add(PAD_X));
+        let perf = self.font.fit_text(FontWeight::Bold, &perf_raw, max_perf_w);
+        let perf_w = self.font.measure_text(FontWeight::Bold, &perf);
         let perf_x = HUD_WIDTH
             .saturating_sub(PAD_X.saturating_add(perf_w))
             .max(min_perf_x);
-        let perf_color = if snapshot.fps > 0.0 {
+        let perf_color = if snapshot.fps.is_finite() && snapshot.fps > 0.0 {
             TEXT_MAIN
         } else {
             TEXT_MUTED
@@ -165,6 +175,8 @@ impl HudFrame<'_> {
         let io_color = if snapshot.io_inflight > 0
             || snapshot.io_read_bytes_per_s > 0.0
             || snapshot.io_write_bytes_per_s > 0.0
+            || snapshot.decomp_in_bytes_per_s > 0.0
+            || snapshot.decomp_out_bytes_per_s > 0.0
         {
             TEXT_CYAN
         } else {

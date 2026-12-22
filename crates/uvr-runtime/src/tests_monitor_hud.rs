@@ -408,3 +408,87 @@ fn hud_tracks_concurrent_shader_compiles_by_token_and_picks_oldest() {
 
     monitor.shutdown();
 }
+
+#[test]
+fn hud_reports_sub_one_fps_and_live_elapsed_ms_during_long_frames() {
+    let monitor = LiveMonitor::start(MonitorConfig {
+        socket_path: None,
+        missing_apis_path: None,
+        env_dx_trace: false,
+        hud_visible: true,
+    });
+    let base = Instant::now() + Duration::from_secs(1);
+    let poll = |ms: u64| match monitor.poll_snapshot_at(base + Duration::from_millis(ms)) {
+        Some(snap) => snap,
+        None => panic!("expected HUD snapshot at +{ms}ms"),
+    };
+
+    let before_present = poll(0);
+    assert_eq!(before_present.fps, 0.0);
+    assert_eq!(before_present.frame_ms, 0.0);
+    assert_eq!(before_present.activity, HudActivityState::Idle);
+
+    monitor.record_dx_metric(DxMetricKind::Present, 1);
+    let first_present = poll(100);
+    assert_eq!(first_present.activity, HudActivityState::Rendering);
+    assert!((first_present.frame_ms - 100.0).abs() < 1e-6);
+
+    let mid_frame = poll(1_300);
+    assert!((mid_frame.frame_ms - 1_200.0).abs() < 1e-6);
+    assert!((mid_frame.fps - (1_000.0 / 1_200.0)).abs() < 1e-6);
+    assert_eq!(mid_frame.activity, HudActivityState::Idle);
+
+    monitor.record_dx_metric(DxMetricKind::Present, 1);
+    let second_present = poll(2_500);
+    assert_eq!(second_present.activity, HudActivityState::Rendering);
+    assert!((second_present.frame_ms - 2_400.0).abs() < 1e-6);
+    assert!((second_present.fps - (1_000.0 / 2_400.0)).abs() < 1e-6);
+
+    let after_second = poll(2_900);
+    assert!((after_second.frame_ms - 2_400.0).abs() < 1e-6);
+    assert!((after_second.fps - (1_000.0 / 2_400.0)).abs() < 1e-6);
+
+    let stalled_frame = poll(5_700);
+    assert!((stalled_frame.frame_ms - 3_200.0).abs() < 1e-6);
+    assert!((stalled_frame.fps - (1_000.0 / 3_200.0)).abs() < 1e-6);
+    monitor.shutdown();
+}
+
+#[test]
+fn hud_reports_gpu_busy_for_non_present_work_and_idle_only_when_quiet() {
+    let monitor = LiveMonitor::start(MonitorConfig {
+        socket_path: None,
+        missing_apis_path: None,
+        env_dx_trace: false,
+        hud_visible: true,
+    });
+    let base = Instant::now() + Duration::from_secs(1);
+    let poll = |ms: u64| match monitor.poll_snapshot_at(base + Duration::from_millis(ms)) {
+        Some(snap) => snap,
+        None => panic!("expected HUD snapshot at +{ms}ms"),
+    };
+    drop(poll(0));
+
+    let gpu_cases = [
+        (DxMetricKind::Submit, 2),
+        (DxMetricKind::DrawIndexed, 5),
+        (DxMetricKind::UmaUpload, 1),
+        (DxMetricKind::UmaUploadBytes, 4096),
+        (DxMetricKind::CreatePso, 1),
+        (DxMetricKind::CreateResource, 1),
+        (DxMetricKind::PageMappingBatch, 1),
+        (DxMetricKind::CopyTexture, 1),
+        (DxMetricKind::CopyBuffer, 1),
+        (DxMetricKind::Clear, 1),
+    ];
+    for (idx, (kind, count)) in gpu_cases.into_iter().enumerate() {
+        let offset = u64::try_from(idx + 1).unwrap_or(1) * 100;
+        monitor.record_dx_metric(kind, count);
+        assert_eq!(poll(offset).activity, HudActivityState::GpuBusy);
+    }
+
+    assert_eq!(poll(2_000).activity, HudActivityState::Idle);
+    monitor.record_io(IoMetricKind::DecompressOut, 1, 8192);
+    assert_eq!(poll(2_100).activity, HudActivityState::StreamingIo);
+    monitor.shutdown();
+}

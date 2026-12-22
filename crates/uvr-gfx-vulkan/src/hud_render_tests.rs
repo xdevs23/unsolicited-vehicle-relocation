@@ -11,7 +11,7 @@ use uvr_gfx_core::{
 };
 
 use crate::hud_format::{format_active_shader, format_shader_row};
-use crate::hud_render::{HUD_WIDTH, HudRenderer, HudSurfaceImage};
+use crate::hud_render::{HUD_WIDTH, HudRenderer, HudSurfaceImage, format_perf};
 
 struct PremultipliedArgbStats {
     opaque_pixels: usize,
@@ -182,4 +182,28 @@ fn hud_renderer_expands_for_active_shader_compile_and_formats_failures() {
     snap.shaders_compiling = 0;
     let restored = renderer.render(&snap);
     assert_eq!(restored.height, baseline.height);
+}
+
+#[test]
+fn hud_renderer_formats_sub_one_fps_and_renders_gpu_busy_badge() {
+    assert_eq!(format_perf(0.0, 0.0), "-- FPS --ms");
+    assert_eq!(format_perf(f64::NAN, 16.6), "-- FPS --ms");
+    assert_eq!(format_perf(60.0, 16.6), "60.0 FPS 16.6ms");
+    assert_eq!(format_perf(2.5, 400.0), " 2.5 FPS 400.0ms");
+    assert_eq!(format_perf(1_000.0 / 2_400.0, 2_400.0), "0.42 FPS 2400ms");
+
+    let mut renderer = HudRenderer::new();
+    let mut gpu_snap = sample_snapshot(HudActivityState::GpuBusy);
+    gpu_snap.fps = 1_000.0 / 2_400.0;
+    gpu_snap.frame_ms = 2_400.0;
+    let gpu_img = renderer.render(&gpu_snap);
+    assert_eq!(usize::try_from(gpu_img.width), Ok(HUD_WIDTH));
+    let gpu_stats = assert_premultiplied_argb(&gpu_img);
+    assert!(gpu_stats.opaque_pixels > 500);
+    assert!(gpu_stats.distinct_colors >= 6);
+
+    let mut idle_snap = gpu_snap;
+    idle_snap.activity = HudActivityState::Idle;
+    let idle_img = renderer.render(&idle_snap);
+    assert_ne!(gpu_img.pixels, idle_img.pixels);
 }

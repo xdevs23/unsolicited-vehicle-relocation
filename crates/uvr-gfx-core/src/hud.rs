@@ -13,6 +13,7 @@ pub enum HudActivityState {
     CompilingShaders,
     StreamingIo,
     Rendering,
+    GpuBusy,
     Idle,
 }
 

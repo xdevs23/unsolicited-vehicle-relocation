@@ -15,7 +15,7 @@ use crate::monitor_metrics::{DxTotals, IoTotals, MissingApiEntryJson, RateBaseli
 const TOP_MISSING_APIS_LIMIT: usize = 3;
 const GUID_PREFIX_LEN: usize = 8;
 
-fn u64_to_f64(value: u64) -> f64 {
+pub(crate) fn u64_to_f64(value: u64) -> f64 {
     let hi = u32::try_from(value >> 32).unwrap_or(u32::MAX);
     let lo = u32::try_from(value & u64::from(u32::MAX)).unwrap_or(u32::MAX);
     f64::from(hi) * 4_294_967_296.0 + f64::from(lo)
@@ -36,6 +36,47 @@ fn draw_total(dx: DxTotals) -> u64 {
 
 fn dispatch_total(dx: DxTotals) -> u64 {
     dx.dispatch.saturating_add(dx.dispatch_mesh)
+}
+
+fn dx_work_increased(prev: DxTotals, cur: DxTotals) -> bool {
+    cur.submit > prev.submit
+        || draw_total(cur) > draw_total(prev)
+        || dispatch_total(cur) > dispatch_total(prev)
+        || cur.uma_upload_bytes > prev.uma_upload_bytes
+        || cur.create_pso > prev.create_pso
+        || cur.create_resource > prev.create_resource
+        || cur.page_mapping_batch > prev.page_mapping_batch
+        || cur.copy_texture > prev.copy_texture
+        || cur.copy_buffer > prev.copy_buffer
+        || cur.clear > prev.clear
+        || cur.uma_upload > prev.uma_upload
+}
+
+fn compute_frame_timing(
+    present_delta: u64,
+    dt_ms: u64,
+    t_ms: u64,
+    last_present_at_ms: Option<u64>,
+    last_frame_interval_ms: Option<f64>,
+) -> (f64, f64) {
+    if present_delta > 0 {
+        if let Some(interval_ms) = last_frame_interval_ms
+            && interval_ms > 0.0
+        {
+            return (1_000.0 / interval_ms, interval_ms);
+        }
+        let fps = rate_f64(present_delta, dt_ms);
+        let frame_ms = if fps > 0.0 { 1_000.0 / fps } else { 0.0 };
+        return (fps, frame_ms);
+    }
+    if let Some(last_ms) = last_present_at_ms {
+        let elapsed_ms = u64_to_f64(t_ms.saturating_sub(last_ms));
+        let effective_frame_ms = last_frame_interval_ms.unwrap_or(0.0).max(elapsed_ms);
+        if effective_frame_ms > 0.0 {
+            return (1_000.0 / effective_frame_ms, effective_frame_ms);
+        }
+    }
+    (0.0, 0.0)
 }
 
 struct HudRates {
@@ -69,13 +110,30 @@ impl HudRates {
         decomp_out_bytes_per_s: 0.0,
     };
 
-    fn from_delta(prev: RateBaseline, t_ms: u64, dx: DxTotals, io: IoTotals) -> Self {
+    fn from_delta(
+        prev: RateBaseline,
+        t_ms: u64,
+        dx: DxTotals,
+        io: IoTotals,
+        present_delta: u64,
+        last_present_at_ms: Option<u64>,
+        last_frame_interval_ms: Option<f64>,
+    ) -> Self {
         let dt_ms = t_ms.saturating_sub(prev.at_ms);
+        let (fps, frame_ms) = compute_frame_timing(
+            present_delta,
+            dt_ms,
+            t_ms,
+            last_present_at_ms,
+            last_frame_interval_ms,
+        );
         if dt_ms == 0 {
-            return Self::ZERO;
+            return Self {
+                fps,
+                frame_ms,
+                ..Self::ZERO
+            };
         }
-        let fps = rate_f64(dx.present.saturating_sub(prev.dx.present), dt_ms);
-        let frame_ms = if fps > 0.0 { 1_000.0 / fps } else { 0.0 };
         Self {
             fps,
             frame_ms,
@@ -151,16 +209,28 @@ const fn pipeline_kind_from_compile(kind: ShaderCompileKind) -> PipelineKind {
 fn derive_activity(
     compiling_shaders: bool,
     io_inflight: u64,
-    io_read_bytes_per_s: f64,
-    io_write_bytes_per_s: f64,
-    fps: f64,
+    rates: &HudRates,
+    presented_this_window: bool,
+    dx_work_active: bool,
 ) -> HudActivityState {
     if compiling_shaders {
         HudActivityState::CompilingShaders
-    } else if io_inflight > 0 || io_read_bytes_per_s > 0.0 || io_write_bytes_per_s > 0.0 {
+    } else if io_inflight > 0
+        || rates.io_read_bytes_per_s > 0.0
+        || rates.io_write_bytes_per_s > 0.0
+        || rates.decomp_in_bytes_per_s > 0.0
+        || rates.decomp_out_bytes_per_s > 0.0
+    {
         HudActivityState::StreamingIo
-    } else if fps > 0.0 {
+    } else if presented_this_window {
         HudActivityState::Rendering
+    } else if rates.submits_per_s > 0.0
+        || rates.draws_per_s > 0.0
+        || rates.dispatches_per_s > 0.0
+        || rates.uma_upload_bytes_per_s > 0.0
+        || dx_work_active
+    {
+        HudActivityState::GpuBusy
     } else {
         HudActivityState::Idle
     }
@@ -171,14 +241,26 @@ impl LiveMonitor {
         if !self.is_hud_visible() {
             return None;
         }
-        let sample = self.poll_hud_sample()?;
+        let sample = self.poll_hud_sample_at(now)?;
         let prev = sample.prev_baseline;
         let snap = sample.snapshot;
+        let present_delta = prev.map_or(0, |baseline| {
+            snap.dx.present.saturating_sub(baseline.dx.present)
+        });
         let rates = prev.map_or(HudRates::ZERO, |baseline| {
-            HudRates::from_delta(baseline, snap.t_ms, snap.dx, snap.io)
+            HudRates::from_delta(
+                baseline,
+                snap.t_ms,
+                snap.dx,
+                snap.io,
+                present_delta,
+                sample.last_present_at_ms,
+                sample.last_frame_interval_ms,
+            )
         });
         let shaders_compiled_increased =
             prev.is_some_and(|baseline| snap.dx.shader_compiled > baseline.dx.shader_compiled);
+        let dx_work_active = prev.is_some_and(|baseline| dx_work_increased(baseline.dx, snap.dx));
         let active_shader_compile =
             sample
                 .active_shader_compile
@@ -195,9 +277,9 @@ impl LiveMonitor {
         let activity = derive_activity(
             compiling_shaders,
             snap.io.inflight,
-            rates.io_read_bytes_per_s,
-            rates.io_write_bytes_per_s,
-            rates.fps,
+            &rates,
+            present_delta > 0,
+            dx_work_active,
         );
         let active_file = snap
             .recent_files

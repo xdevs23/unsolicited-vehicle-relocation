@@ -61,7 +61,13 @@ impl MonitorClientHandle {
 
     #[must_use]
     pub(crate) fn elapsed_ms(&self) -> u64 {
-        u64::try_from(self.started_at.elapsed().as_millis()).unwrap_or(u64::MAX)
+        self.elapsed_ms_at(Instant::now())
+    }
+
+    #[must_use]
+    pub(crate) fn elapsed_ms_at(&self, now: Instant) -> u64 {
+        u64::try_from(now.saturating_duration_since(self.started_at).as_millis())
+            .unwrap_or(u64::MAX)
     }
 
     pub(crate) fn dx(&self) -> &DxCounters {
