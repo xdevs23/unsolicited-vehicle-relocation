@@ -326,6 +326,57 @@ fn prewarm_hub_registers_slots_forwards_telemetry_and_rejects_oversized_locator(
     );
 }
 
+fn make_signaling_order_job(
+    order: &Arc<ConsistentCell<Vec<u8>>>,
+    key: CompileKey,
+    pipeline_digest: Option<ContentDigest>,
+    priority: CompilePriority,
+    tag: u8,
+    rank: u64,
+    done_tx: uvr_actor::ReplySender<()>,
+) -> CompileJob {
+    let log = Arc::clone(order);
+    CompileJob {
+        key,
+        pipeline_digest,
+        priority,
+        secondary_rank: rank,
+        tertiary_rank: 0,
+        tier2_key: None,
+        counts_as_prewarm_pipeline: false,
+        work: Box::new(move || {
+            log.modify(|cur| {
+                let mut next = cur.clone();
+                next.push(tag);
+                (next, ())
+            });
+            done_tx.send(());
+            None
+        }),
+    }
+}
+
+fn build_graphics_hint(pipe_digest: ContentDigest, variant: &DrawVariantKey) -> ProfileHint {
+    let loc = ShaderPipelineLocator {
+        pipeline_digest: *pipe_digest.as_bytes(),
+        topology_tag: variant.primitive_topology.tag(),
+        index_format_tag: variant.index_format.tag(),
+        dsv_format_tag: variant.bound_dsv_format.tag(),
+        vertex_strides: variant.vertex_strides.clone(),
+        rtv_format_tags: variant.bound_rtv_formats.iter().map(|f| f.tag()).collect(),
+        stages: vec![(ShaderStage::Vertex.rank(), [0xCC; 32])],
+    };
+    let Some(locator_bytes) = encode_shader_pipeline_locator(&loc) else {
+        panic!("expected valid shader locator");
+    };
+    ProfileHint {
+        key: 77,
+        locator: locator_bytes,
+        score: 5000,
+        lead_ns: 10_000,
+    }
+}
+
 #[test]
 fn prewarm_hub_boosts_decoded_compute_and_graphics_hints_under_open_headroom() {
     let (device, _) = MockDevice::new(true);
@@ -369,6 +420,7 @@ fn prewarm_hub_boosts_decoded_compute_and_graphics_hints_under_open_headroom() {
     };
 
     let order = Arc::new(ConsistentCell::new(Vec::<u8>::new()));
+    let (done_b_tx, done_b_rx) = uvr_actor::reply_channel();
     assert!(
         pool.enqueue(make_order_job(
             &order,
@@ -381,56 +433,36 @@ fn prewarm_hub_boosts_decoded_compute_and_graphics_hints_under_open_headroom() {
         .is_ok()
     );
     assert!(
-        pool.enqueue(make_order_job(
+        pool.enqueue(make_signaling_order_job(
             &order,
             gfx_key_b,
             Some(pipe_digest_b),
             CompilePriority::ObservedPrewarm,
             2,
             (u64::MAX >> 1) - 2,
+            done_b_tx,
         ))
         .is_ok()
     );
 
-    let loc_b = ShaderPipelineLocator {
-        pipeline_digest: *pipe_digest_b.as_bytes(),
-        topology_tag: variant_b.primitive_topology.tag(),
-        index_format_tag: variant_b.index_format.tag(),
-        dsv_format_tag: variant_b.bound_dsv_format.tag(),
-        vertex_strides: variant_b.vertex_strides.clone(),
-        rtv_format_tags: variant_b
-            .bound_rtv_formats
-            .iter()
-            .map(|f| f.tag())
-            .collect(),
-        stages: vec![(ShaderStage::Vertex.rank(), [0xCC; 32])],
+    let hint_b = build_graphics_hint(pipe_digest_b, &variant_b);
+    let tight = HostHeadroom {
+        mem_psi_elevated: true,
+        ..open_headroom()
     };
-    let Some(locator_bytes) = encode_shader_pipeline_locator(&loc_b) else {
-        panic!("expected valid shader locator");
-    };
-    let hint_b = ProfileHint {
-        key: 77,
-        locator: locator_bytes,
-        score: 5000,
-        lead_ns: 10_000,
-    };
-
     hub.apply(HintBatch {
         hints: vec![hint_b.clone()],
-        headroom: HostHeadroom {
-            mem_psi_elevated: true,
-            ..open_headroom()
-        },
+        headroom: tight,
     });
     hub.apply(HintBatch {
         hints: vec![hint_b],
         headroom: open_headroom(),
     });
-
     assert!(
         pool.set_regime_and_drain(HeadroomRegime::Open { concurrency: 1 })
             .is_ok()
     );
+    assert!(done_b_rx.recv().is_ok());
     assert!(pool.flush_and_drain().is_ok());
     assert_eq!(order.read().to_vec(), vec![2, 1]);
 }

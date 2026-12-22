@@ -342,6 +342,10 @@ impl RuntimeState {
         for consumer in monitor_consumers {
             consumer.attach_telemetry(Arc::clone(&telemetry_sink));
         }
+        let shader_monitor_consumers = shader_store.take_all::<TelemetryConsumerSlot>()?;
+        for consumer in shader_monitor_consumers {
+            consumer.attach_telemetry(Arc::clone(&telemetry_sink));
+        }
         let profile = wire_adaptive_profile(
             &mut hle_store,
             &mut shader_store,
