@@ -25,10 +25,13 @@ use self::plan::{
 };
 pub(crate) use self::plan::{PlannedSubRun, plan_live_uma_sub_runs};
 use self::scan::{ScanVaRangeStep, scan_va_range_since_finish, scan_va_range_since_start};
-pub use self::spans::ArmedPageSpan;
+use self::spans::intersect_sorted_ranges;
+pub use self::spans::{ArmedPageSpan, RemappedPageSpan};
 pub(crate) use self::spans::{
-    BufferArmedCommit, BufferSyncCommits, RunCoverage, split_run_by_armed, update_armed_spans,
+    BufferArmedCommit, BufferSyncCommits, RunCoverage, is_page_remapped_since, overlaps_sorted,
+    punch_out_armed_spans, split_run_by_armed, update_armed_spans, update_remapped_spans,
 };
+use crate::buffer_page_sync::coalesce_page_ranges;
 use crate::error::D3D12XError;
 
 static SHARED_PAGE_TRACKER: OnceInit<Option<Arc<PageDirtyTracker>>> = OnceInit::new();
@@ -51,6 +54,10 @@ enum DirtyTrackerCmd {
         reply: ReplySender<Option<u64>>,
     },
     RecordDirtyVaRanges {
+        ranges: Vec<(u64, u64)>,
+        reply: ReplySender<()>,
+    },
+    RecordAndRearmRemappedVaRanges {
         ranges: Vec<(u64, u64)>,
         reply: ReplySender<()>,
     },
@@ -108,6 +115,30 @@ impl UmaDirtyTrackerActor {
         self.log.record_armed_ranges(&[aligned]);
         ok.then_some(self.log.current_epoch)
     }
+
+    fn handle_record_and_rearm_remapped_va_ranges(&mut self, raw_ranges: &[(u64, u64)]) {
+        let mut aligned: Vec<(u64, u64)> = raw_ranges
+            .iter()
+            .filter_map(|&(s, e)| {
+                e.checked_sub(s)
+                    .filter(|&len| len > 0)
+                    .and_then(|len| PageDirtyTracker::align_page_range(s, len))
+            })
+            .collect();
+        if aligned.is_empty() {
+            return;
+        }
+        coalesce_page_ranges(&mut aligned);
+        let overlap = intersect_sorted_ranges(&aligned, &self.log.armed_os_ranges);
+        self.log.record_coalesced_ranges(aligned);
+        let mut rearmed = Vec::new();
+        for &(s, e) in &overlap {
+            if self.page_tracker.track_and_arm_range(s, e - s) {
+                rearmed.push((s, e));
+            }
+        }
+        self.log.prune_non_wp_split_vas(&rearmed);
+    }
 }
 
 impl Actor for UmaDirtyTrackerActor {
@@ -127,6 +158,10 @@ impl Actor for UmaDirtyTrackerActor {
             }
             DirtyTrackerCmd::RecordDirtyVaRanges { ranges, reply } => {
                 self.log.record_ranges(&ranges);
+                reply.send(());
+            }
+            DirtyTrackerCmd::RecordAndRearmRemappedVaRanges { ranges, reply } => {
+                self.handle_record_and_rearm_remapped_va_ranges(&ranges);
                 reply.send(());
             }
             DirtyTrackerCmd::ScanVaRangeSinceStart {
@@ -253,6 +288,21 @@ impl UmaDirtyTracker {
             reply,
         }) {
             eprintln!("uvr-hle-d3d12x: uma dirty tracker record ask failed: {err}");
+        }
+    }
+
+    pub(crate) fn record_and_rearm_remapped_va_ranges(&self, ranges: &[(u64, u64)]) {
+        if ranges.is_empty() {
+            return;
+        }
+        let Some(actor) = self.actor() else {
+            return;
+        };
+        if let Err(err) = actor.ask(|reply| DirtyTrackerCmd::RecordAndRearmRemappedVaRanges {
+            ranges: ranges.to_vec(),
+            reply,
+        }) {
+            eprintln!("uvr-hle-d3d12x: uma dirty tracker remap rearm ask failed: {err}");
         }
     }
 

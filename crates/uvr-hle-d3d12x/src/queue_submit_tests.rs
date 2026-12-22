@@ -239,7 +239,6 @@ fn execute_prepared_submission_merges_flush_tickets_without_corrupting_consumed_
     let prepared = PreparedExecution {
         active_staging: None,
         obsolete_staging: None,
-        obsolete_chunk_staging: None,
         flushes: vec![
             (Arc::clone(&gpu_dev), make_buffer_handle(5), 0, vec![5; 16]),
             (Arc::clone(&gpu_dev), make_buffer_handle(6), 0, vec![6; 16]),
@@ -314,7 +313,6 @@ fn execute_prepared_submission_merges_preupload_tickets_into_submit_waits() {
     let prepared = PreparedExecution {
         active_staging: None,
         obsolete_staging: None,
-        obsolete_chunk_staging: None,
         flushes: Vec::new(),
         preupload_tickets: vec![make_ticket(QueueRole::Transfer, 14)],
         digest_commits: Vec::new(),

@@ -363,85 +363,44 @@ fn parallel_probing_across_many_mixed_candidates_matches_single_worker() {
     let mut host_bufs = Vec::new();
     let mut candidates = Vec::new();
 
+    let make_candidate = |handle, byte_size, pages, data| BufferFlushCandidate {
+        gpu_device: Arc::clone(&gpu_device),
+        gpu_buffer: handle,
+        byte_size,
+        dirty_generation: 1,
+        remap_seq: 0,
+        prev_digests: None,
+        armed_runs: None,
+        runs: vec![BufferPageRun {
+            start_page: 0,
+            end_page: pages,
+            upload: true,
+            data,
+        }],
+    };
+
     for idx in 0..24usize {
         let handle = buffer_handle(expect_u64(100 + idx));
         let pages = expect_u64((idx % 5) + 1);
         let byte_size = pages * BUFFER_SYNC_PAGE_SIZE;
-        match idx % 4 {
+        let data = match idx % 4 {
             0 => {
                 let va = 0x0000_3000_0000_0000u64 + expect_u64(idx) * 0x0010_0000;
                 store.insert(va, pattern_bytes(expect_usize(byte_size), 7 + idx, 3, idx));
-                candidates.push(BufferFlushCandidate {
-                    gpu_device: Arc::clone(&gpu_device),
-                    gpu_buffer: handle,
-                    byte_size,
-                    dirty_generation: 1,
-                    prev_digests: None,
-                    armed_runs: None,
-                    runs: vec![BufferPageRun {
-                        start_page: 0,
-                        end_page: pages,
-                        upload: true,
-                        data: BufferRunData::LiveUma { base_addr: va },
-                    }],
-                });
+                BufferRunData::LiveUma { base_addr: va }
             }
             1 => {
                 let gb = make_guest_pages(expect_usize(byte_size));
                 let addr = gb.addr();
                 host_bufs.push(gb);
-                candidates.push(BufferFlushCandidate {
-                    gpu_device: Arc::clone(&gpu_device),
-                    gpu_buffer: handle,
-                    byte_size,
-                    dirty_generation: 1,
-                    prev_digests: None,
-                    armed_runs: None,
-                    runs: vec![BufferPageRun {
-                        start_page: 0,
-                        end_page: pages,
-                        upload: true,
-                        data: BufferRunData::LiveUma { base_addr: addr },
-                    }],
-                });
+                BufferRunData::LiveUma { base_addr: addr }
             }
-            2 => {
-                let unmapped_va = 0x0000_4000_0000_0000u64 + expect_u64(idx) * 0x0010_0000;
-                candidates.push(BufferFlushCandidate {
-                    gpu_device: Arc::clone(&gpu_device),
-                    gpu_buffer: handle,
-                    byte_size,
-                    dirty_generation: 1,
-                    prev_digests: None,
-                    armed_runs: None,
-                    runs: vec![BufferPageRun {
-                        start_page: 0,
-                        end_page: pages,
-                        upload: true,
-                        data: BufferRunData::LiveUma {
-                            base_addr: unmapped_va,
-                        },
-                    }],
-                });
-            }
-            _ => {
-                let pre = pattern_bytes(expect_usize(byte_size), 19, 5, idx);
-                candidates.push(BufferFlushCandidate {
-                    gpu_device: Arc::clone(&gpu_device),
-                    gpu_buffer: handle,
-                    byte_size,
-                    dirty_generation: 1,
-                    prev_digests: None,
-                    armed_runs: None,
-                    runs: vec![BufferPageRun {
-                        start_page: 0,
-                        end_page: pages,
-                        upload: true,
-                        data: BufferRunData::PreRead(pre),
-                    }],
-                });
-            }
-        }
+            2 => BufferRunData::LiveUma {
+                base_addr: 0x0000_4000_0000_0000u64 + expect_u64(idx) * 0x0010_0000,
+            },
+            _ => BufferRunData::PreRead(pattern_bytes(expect_usize(byte_size), 19, 5, idx)),
+        };
+        candidates.push(make_candidate(handle, byte_size, pages, data));
     }
 
     let snap = SourceFlushSnapshot {

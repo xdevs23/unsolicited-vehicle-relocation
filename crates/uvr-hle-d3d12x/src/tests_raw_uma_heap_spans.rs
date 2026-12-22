@@ -12,8 +12,7 @@ use crate::descriptor_table_cache::DescriptorTableCache;
 use crate::fast_views::FastTableViews;
 use crate::parallel_work::worker_count;
 use crate::raw_uma_heap_buffers::{
-    RawUmaHeapBufferPool, RawUmaHeapSpan, UncoveredHeapStaging, coalesce_page_spans,
-    commit_raw_uma_heap_spans_on_tables, intervals_overlap_any,
+    RawUmaHeapSpan, UncoveredHeapStaging, commit_raw_uma_heap_spans_on_tables,
     prepare_raw_uma_heap_spans_on_tables, raw_uma_span_limits,
 };
 use crate::resource_heap_sync::collect_resource_heap_diff;
@@ -26,56 +25,6 @@ use crate::tests_resource_heap_sync::{
 };
 use crate::tests_uma_dirty_track::CountingLivePageStore;
 use crate::uma_mirror::{UmaStagingView, snapshot_uma_staging};
-
-#[test]
-fn overlapping_slices_stay_within_max_span_bytes_and_single_large_slice_stays_intact() {
-    let max_span_bytes = 0x3000u64;
-    let max_buffer_size = 0x10_0000u64;
-    let mut ranges = vec![
-        (0x10_000, 0x12_000),
-        (0x11_000, 0x13_000),
-        (0x12_000, 0x14_000),
-        (0x13_000, 0x15_000),
-        (0x40_000, 0x46_000),
-        (0x41_000, 0x43_000),
-        (0x45_000, 0x47_000),
-        (0x60_000, 0x61_000),
-        (0x60_000, 0x65_000),
-        (0x200_000, 0x301_000),
-    ];
-    let planned = coalesce_page_spans(&mut ranges, &[], max_span_bytes, max_buffer_size);
-    assert_eq!(
-        planned,
-        vec![
-            (0x10_000, 0x3000),
-            (0x12_000, 0x3000),
-            (0x40_000, 0x6000),
-            (0x45_000, 0x2000),
-            (0x60_000, 0x5000),
-        ]
-    );
-}
-
-#[test]
-fn existing_intervals_includes_and_coalesces_extra_spans() {
-    let mut pool = RawUmaHeapBufferPool::default();
-    let span = |base_va, byte_size, raw| RawUmaHeapSpan {
-        base_va,
-        byte_size,
-        buffer: buffer_handle(raw),
-    };
-    assert!(pool.try_insert(span(0x10_000, 0x4000, 1)));
-    assert!(pool.try_insert(span(0x13_000, 0x3000, 2)));
-    assert!(pool.try_insert(span(0x12_000, 0x6000, 3)));
-    assert!(pool.try_insert(span(0x30_000, 0x2000, 4)));
-    assert!(pool.try_insert(span(0x2F_000, 0x3000, 5)));
-
-    let existing = pool.existing_intervals();
-    assert_eq!(existing, vec![(0x10_000, 0x18_000), (0x2F_000, 0x32_000)]);
-    assert!(intervals_overlap_any(&existing, 0x16_000, 0x19_000));
-    assert!(intervals_overlap_any(&existing, 0x2E_000, 0x30_000));
-    assert!(!intervals_overlap_any(&existing, 0x18_000, 0x2F_000));
-}
 
 #[test]
 fn oversized_and_unalignable_raw_uma_slots_are_skipped_without_snapshot() {

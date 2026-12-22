@@ -196,6 +196,7 @@ fn batched_arm_failure_falls_back_to_individual_sub_runs() {
         gpu_buffer: buf,
         byte_size: page_u64,
         dirty_generation: 1,
+        remap_seq: 0,
         prev_digests: None,
         armed_runs: Some(Arc::new(armed)),
         runs: vec![BufferPageRun {
@@ -406,6 +407,7 @@ fn make_live_uma_snapshot(buf_id: u64, base_addr: u64, page_count: u64) -> Sourc
             gpu_buffer: buffer_handle(buf_id),
             byte_size: page_count * BUFFER_SYNC_PAGE_SIZE,
             dirty_generation: 1,
+            remap_seq: 0,
             prev_digests: None,
             armed_runs: Some(Arc::new(Vec::new())),
             runs: vec![BufferPageRun {

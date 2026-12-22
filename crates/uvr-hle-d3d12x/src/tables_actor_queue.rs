@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 
+use std::sync::Arc;
 use std::time::Instant;
 
 use uvr_actor::reply_channel;
@@ -113,7 +114,15 @@ impl D3D12TablesActor {
                     .tables
                     .command_queues
                     .get(&handle)
-                    .map(|q| q.device_handle)
+                    .map(|q| {
+                        let dev_handle = q.device_handle;
+                        let dirty_tracker = self
+                            .tables
+                            .devices
+                            .get(&dev_handle)
+                            .map(|dev| Arc::clone(&dev.uma_dirty_tracker));
+                        (dev_handle, dirty_tracker)
+                    })
                     .ok_or(D3D12XError::UnknownHandle { handle });
                 reply.send(res);
             }
@@ -170,12 +179,14 @@ impl D3D12TablesActor {
             SubmitTablesMsg::ReturnUmaChunkStagingSlots {
                 dev_handle,
                 slots,
+                uploaded_any,
                 reply,
             } => {
                 reply.send(return_uma_chunk_staging_slots(
                     &mut self.tables,
                     dev_handle,
                     slots,
+                    uploaded_any,
                 ));
             }
             SubmitTablesMsg::CommitClearedResourceHeapSlots { cleared, reply } => {

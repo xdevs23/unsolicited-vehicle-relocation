@@ -222,11 +222,6 @@ fn execute_prepared_submission(
     if let Some((gdev, old_buf)) = prepared.obsolete_staging.take() {
         destroy_uma_staging_buffer(gdev.as_ref(), old_buf);
     }
-    if let Some((gdev, old_chunk_bufs)) = prepared.obsolete_chunk_staging.take() {
-        for old_buf in old_chunk_bufs {
-            destroy_uma_staging_buffer(gdev.as_ref(), old_buf);
-        }
-    }
     if let Some((gdev, old_bufs)) = prepared.obsolete_global_va_buffers.take() {
         destroy_global_va_table_buffers(gdev.as_ref(), &old_bufs);
     }

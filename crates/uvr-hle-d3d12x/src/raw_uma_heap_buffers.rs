@@ -13,8 +13,8 @@ use uvr_gfx_core::{
 };
 
 pub(crate) use pool::{
-    RawUmaHeapBufferPool, RawUmaHeapSpan, align_slice_to_pages, coalesce_page_spans,
-    intervals_overlap_any, raw_uma_span_limits,
+    RawUmaHeapBufferPool, RawUmaHeapSpan, align_slice_to_pages, plan_raw_uma_heap_spans,
+    raw_uma_span_limits,
 };
 
 use crate::abi::{
@@ -302,21 +302,12 @@ pub(crate) fn materialize_resource_heap_raw_uma_spans(
     if readable.is_empty() {
         return Ok(fallback_mode);
     }
-    let (mut overlapping, mut non_overlapping): (Vec<_>, Vec<_>) = readable
-        .into_iter()
-        .partition(|&(s, e)| intervals_overlap_any(&prep.existing_intervals, s, e));
-    let mut planned = coalesce_page_spans(
-        &mut non_overlapping,
+    let planned = plan_raw_uma_heap_spans(
+        readable,
         &prep.existing_intervals,
         max_span_bytes,
         max_buffer_size,
     );
-    planned.extend(coalesce_page_spans(
-        &mut overlapping,
-        &[],
-        max_span_bytes,
-        max_buffer_size,
-    ));
     let (created, any_failed) = create_planned_span_buffers(prep.gpu_device.as_ref(), &planned)?;
     let staging_mode = if any_failed {
         UncoveredHeapStaging::Collect

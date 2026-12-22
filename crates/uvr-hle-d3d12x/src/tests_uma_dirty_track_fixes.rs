@@ -196,6 +196,7 @@ fn make_live_cand(
         gpu_buffer: buf,
         byte_size: 2048,
         dirty_generation: 1,
+        remap_seq: 0,
         prev_digests,
         armed_runs: Some(Arc::new(armed)),
         runs: vec![BufferPageRun {

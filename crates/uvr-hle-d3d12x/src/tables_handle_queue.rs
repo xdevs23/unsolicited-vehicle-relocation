@@ -10,14 +10,15 @@ use crate::buffer_stride_table::BufferStrideTableReleaseToken;
 use crate::error::D3D12XError;
 use crate::fence_cascade::FenceAdvanceEffects;
 use crate::global_va_table::GlobalVaTableReleaseToken;
+use crate::queue_page_mappings::RemappedVaSpans;
 use crate::queue_submit_prepare::PreparedExecution;
 use crate::raw_uma_heap_buffers::UncoveredHeapStaging;
 use crate::state::RecordedCmdOp;
 use crate::tables_handle::D3D12TablesHandle;
 use crate::tables_msg::{
     CollectedCommandLists, ComArgs, FenceQueryMsg, FenceSyncMsg, FenceTablesMsg, FenceWaitStep,
-    PreparedPresent, QueueTablesMsg, SubmitCommitInput, SubmitSnapshotOutput, SubmitTablesMsg,
-    SubmitTranslateInput, TablesMsg,
+    PreparedPresent, QueueDeviceLookup, QueueTablesMsg, SubmitCommitInput, SubmitSnapshotOutput,
+    SubmitTablesMsg, SubmitTranslateInput, TablesMsg,
 };
 use crate::uma_staging_pool::UmaChunkStagingSlot;
 
@@ -82,7 +83,10 @@ impl D3D12TablesHandle {
         })
     }
 
-    pub(crate) fn lookup_queue_device(&self, handle: u64) -> Result<u64, D3D12XError> {
+    pub(crate) fn lookup_queue_device(
+        &self,
+        handle: u64,
+    ) -> Result<QueueDeviceLookup, D3D12XError> {
         self.ask(|reply| {
             TablesMsg::Queue(Box::new(QueueTablesMsg::LookupQueueDevice {
                 handle,
@@ -94,7 +98,7 @@ impl D3D12TablesHandle {
     pub(crate) fn invalidate_remapped_uma_resources(
         &self,
         dev_handle: u64,
-        spans: Vec<(u64, u64)>,
+        spans: RemappedVaSpans,
     ) -> Result<(), D3D12XError> {
         self.ask(|reply| {
             TablesMsg::Queue(Box::new(QueueTablesMsg::InvalidateRemappedUmaResources {
@@ -227,11 +231,13 @@ impl D3D12TablesHandle {
         &self,
         dev_handle: u64,
         slots: [Option<UmaChunkStagingSlot>; 2],
+        uploaded_any: bool,
     ) -> Result<Vec<BufferHandle>, D3D12XError> {
         self.ask(|reply| {
             TablesMsg::Submit(Box::new(SubmitTablesMsg::ReturnUmaChunkStagingSlots {
                 dev_handle,
                 slots,
+                uploaded_any,
                 reply,
             }))
         })

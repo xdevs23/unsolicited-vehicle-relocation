@@ -12,6 +12,7 @@ use uvr_gfx_core::{
 use uvr_runtime_core::{ComCallOutcome, ComInvokeContext, ComInvokeOutcome};
 
 use crate::abi::{D3D12Box, D3D12Range};
+use crate::buffer_dirty_track::UmaDirtyTracker;
 use crate::buffer_stride_table::{BufferStrideTableReleaseToken, BufferStrideTableReservation};
 use crate::descriptor_table_cache::DescriptorTableCache;
 use crate::error::D3D12XError;
@@ -20,6 +21,7 @@ use crate::fence_cascade::FenceAdvanceEffects;
 use crate::global_va_table::{GlobalVaTableReleaseToken, GlobalVaTableReservation};
 use crate::pso_resolve::{PendingAsyncPipelines, ResolvedPipelineEntry, SubmittedPipelineJob};
 use crate::queue_flush::{BufferSyncCommits, ResolvedSourceFlushes, SourceFlushSnapshot};
+use crate::queue_page_mappings::RemappedVaSpans;
 use crate::queue_present::PresentJob;
 use crate::queue_submit_prepare::PreparedExecution;
 use crate::raw_uma_heap_buffers::{RawUmaHeapSpan, RawUmaHeapSpanPrep, UncoveredHeapStaging};
@@ -119,6 +121,7 @@ pub(crate) enum ExportTablesMsg {
 
 pub(crate) type BufferUploadJob = (Arc<dyn GraphicsDevice>, (BufferHandle, u64, Vec<u8>));
 pub(crate) type ResourceBufferBinding = (Option<Arc<dyn GraphicsDevice>>, Option<BufferHandle>);
+pub(crate) type QueueDeviceLookup = (u64, Option<Arc<UmaDirtyTracker>>);
 
 pub(crate) enum ResourceWriteSubresourceOutcome {
     Completed(ComCallOutcome),
@@ -224,6 +227,7 @@ pub(crate) struct PreparedPresent {
     pub(crate) last_ticket: Option<SubmissionTicket>,
     pub(crate) resolver: Option<Arc<dyn PipelineResolver>>,
     pub(crate) present_job: Option<PresentJob>,
+    pub(crate) obsolete_chunk_staging: Option<(Arc<dyn GraphicsDevice>, Vec<BufferHandle>)>,
 }
 
 pub(crate) struct CollectedCommandLists {
@@ -293,11 +297,11 @@ pub(crate) enum QueueTablesMsg {
     },
     LookupQueueDevice {
         handle: u64,
-        reply: ReplySender<Result<u64, D3D12XError>>,
+        reply: ReplySender<Result<QueueDeviceLookup, D3D12XError>>,
     },
     InvalidateRemappedUmaResources {
         dev_handle: u64,
-        spans: Vec<(u64, u64)>,
+        spans: RemappedVaSpans,
         reply: ReplySender<()>,
     },
     PreparePresent {
@@ -349,6 +353,7 @@ pub(crate) enum SubmitTablesMsg {
     ReturnUmaChunkStagingSlots {
         dev_handle: u64,
         slots: [Option<UmaChunkStagingSlot>; 2],
+        uploaded_any: bool,
         reply: ReplySender<Vec<BufferHandle>>,
     },
     CommitClearedResourceHeapSlots {

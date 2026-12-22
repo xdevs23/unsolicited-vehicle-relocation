@@ -169,6 +169,24 @@ impl PipelineFixture {
         out
     }
 
+    fn run_overflow_preupload(
+        &mut self,
+        fills: &[u8],
+    ) -> crate::uma_upload_pipeline::UmaImagePreuploadResult {
+        let handles: Vec<u64> = fills
+            .iter()
+            .map(|&fill| self.create_linear_texture(28, 0, fill))
+            .collect();
+        let mut snap = self.real_snapshot_for(&handles);
+        preupload_overflow_uma_image_chunks(
+            &self.module.inner,
+            self.dev.handle,
+            QueueRole::Graphics,
+            &mut snap,
+        )
+        .unwrap_or_else(|err| panic!("overflow preupload must succeed: {err:?}"))
+    }
+
     fn shutdown(mut self) {
         for obj in self.owned.drain(..).rev() {
             self.module.release_com(obj.iface_id, obj.handle);
@@ -189,6 +207,7 @@ fn make_flush_snapshot(
             gpu_buffer: buf_handle,
             byte_size: 4096,
             dirty_generation: 3,
+            remap_seq: 0,
             prev_digests: None,
             armed_runs: None,
             runs: vec![BufferPageRun {
@@ -205,17 +224,7 @@ fn make_flush_snapshot(
 #[test]
 fn non_blocking_pipelined_preupload_returns_tickets_reuses_slots_and_destroys_on_teardown() {
     let mut fx = PipelineFixture::new(true);
-    let t1 = fx.create_linear_texture(28, 0, 0x11);
-    let t2 = fx.create_linear_texture(28, 0, 0x22);
-    let mut snap1 = fx.real_snapshot_for(&[t1, t2]);
-    let Ok(res1) = preupload_overflow_uma_image_chunks(
-        &fx.module.inner,
-        fx.dev.handle,
-        QueueRole::Graphics,
-        &mut snap1,
-    ) else {
-        panic!("first overflow preupload must succeed");
-    };
+    let res1 = fx.run_overflow_preupload(&[0x11, 0x22]);
     assert_eq!(res1.digest_commits.len(), 2);
     assert_eq!(res1.tickets.len(), 1);
     assert_eq!(res1.tickets[0].role, QueueRole::Transfer);
@@ -230,17 +239,7 @@ fn non_blocking_pipelined_preupload_returns_tickets_reuses_slots_and_destroys_on
     assert_ne!(slot0_buf, slot1_buf);
 
     fx.mock.set_completed_point(2);
-    let t3 = fx.create_linear_texture(28, 0, 0x33);
-    let t4 = fx.create_linear_texture(28, 0, 0x44);
-    let mut snap2 = fx.real_snapshot_for(&[t3, t4]);
-    let Ok(res2) = preupload_overflow_uma_image_chunks(
-        &fx.module.inner,
-        fx.dev.handle,
-        QueueRole::Graphics,
-        &mut snap2,
-    ) else {
-        panic!("second overflow preupload must succeed");
-    };
+    let res2 = fx.run_overflow_preupload(&[0x33, 0x44]);
     assert_eq!(res2.digest_commits.len(), 2);
     let gpu_snap2 = fx.mock.snapshot();
     assert_eq!(gpu_snap2.wait_ticket_calls, 0);
@@ -320,24 +319,14 @@ fn depth_stencil_chunks_route_to_graphics_while_color_chunks_route_to_transfer()
 }
 
 #[test]
-fn idle_chunk_staging_slots_are_destroyed_on_non_overflow_submit_and_under_memory_pressure() {
+fn idle_chunk_staging_slots_persist_within_frame_evict_after_quiet_present_and_under_pressure() {
     let mut fx = PipelineFixture::new(true);
     let queue = fx.create_queue();
-    let t1 = fx.create_linear_texture(28, 0, 0x10);
-    let t2 = fx.create_linear_texture(28, 0, 0x20);
-    let mut overflow_snap = fx.real_snapshot_for(&[t1, t2]);
-    let Ok(_) = preupload_overflow_uma_image_chunks(
-        &fx.module.inner,
-        fx.dev.handle,
-        QueueRole::Graphics,
-        &mut overflow_snap,
-    ) else {
-        panic!("overflow preupload must succeed");
-    };
+    let _res1 = fx.run_overflow_preupload(&[0x10, 0x20]);
     assert_eq!(fx.mock.snapshot().created_buffers, 2);
     assert_eq!(fx.mock.snapshot().destroyed_buffers, 0);
 
-    let Ok(prepared) = prepare_execution_submission(
+    let Ok(_) = prepare_execution_submission(
         &fx.module.inner,
         queue.handle,
         fx.dev.handle,
@@ -348,29 +337,44 @@ fn idle_chunk_staging_slots_are_destroyed_on_non_overflow_submit_and_under_memor
     ) else {
         panic!("non-overflow submit prepare must succeed");
     };
-    let Some((gdev, retired)) = prepared.obsolete_chunk_staging else {
-        panic!("expected pooled chunk staging slots to drain on non-overflow submit");
-    };
-    assert_eq!(retired.len(), 2);
-    for buf in retired {
-        assert!(gdev.destroy_buffer(buf).is_ok());
-    }
+    assert_eq!(fx.mock.snapshot().destroyed_buffers, 0);
+
+    ok_slot(&fx.module, queue, 32, &[0, 0, 0]);
+    assert_eq!(fx.mock.snapshot().destroyed_buffers, 0);
+
+    ok_slot(&fx.module, queue, 32, &[0, 0, 0]);
     assert_eq!(fx.mock.snapshot().destroyed_buffers, 2);
 
     fx.pressure_code.store(PRESSURE_ELEVATED, Ordering::Release);
-    let t3 = fx.create_linear_texture(28, 0, 0x30);
-    let t4 = fx.create_linear_texture(28, 0, 0x40);
-    let mut pressure_snap = fx.real_snapshot_for(&[t3, t4]);
-    let Ok(_) = preupload_overflow_uma_image_chunks(
-        &fx.module.inner,
-        fx.dev.handle,
-        QueueRole::Graphics,
-        &mut pressure_snap,
-    ) else {
-        panic!("elevated-pressure overflow preupload must succeed");
-    };
+    let _res2 = fx.run_overflow_preupload(&[0x30, 0x40]);
     assert_eq!(fx.mock.snapshot().created_buffers, 4);
     assert_eq!(fx.mock.snapshot().destroyed_buffers, 4);
+    fx.shutdown();
+}
+
+#[test]
+fn chunk_staging_slots_survive_multi_present_frame_until_all_direct_queues_go_quiet() {
+    let mut fx = PipelineFixture::new(false);
+    let q1 = fx.create_queue();
+    let q2 = fx.create_queue();
+    let _res1 = fx.run_overflow_preupload(&[0x10, 0x20]);
+    assert_eq!(fx.mock.snapshot().created_buffers, 2);
+    assert_eq!(fx.mock.snapshot().destroyed_buffers, 0);
+
+    ok_slot(&fx.module, q1, 32, &[0, 0, 0]);
+    ok_slot(&fx.module, q2, 32, &[0, 0, 0]);
+    assert_eq!(fx.mock.snapshot().destroyed_buffers, 0);
+
+    let _res2 = fx.run_overflow_preupload(&[0x30, 0x40]);
+    assert_eq!(fx.mock.snapshot().created_buffers, 2);
+    assert_eq!(fx.mock.snapshot().destroyed_buffers, 0);
+
+    ok_slot(&fx.module, q1, 32, &[0, 0, 0]);
+    assert_eq!(fx.mock.snapshot().destroyed_buffers, 0);
+    ok_slot(&fx.module, q2, 32, &[0, 0, 0]);
+    assert_eq!(fx.mock.snapshot().destroyed_buffers, 0);
+    ok_slot(&fx.module, q1, 32, &[0, 0, 0]);
+    assert_eq!(fx.mock.snapshot().destroyed_buffers, 2);
     fx.shutdown();
 }
 

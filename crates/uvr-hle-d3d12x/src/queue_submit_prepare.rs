@@ -34,8 +34,8 @@ use crate::uma_image_sync::{
 };
 use crate::uma_mirror::{UmaStagingPrep, UmaStagingView, snapshot_uma_staging};
 use crate::uma_staging_pool::{
-    create_uma_staging_buffer, destroy_uma_staging_buffer, drain_uma_chunk_staging_slots,
-    finalize_uma_staging_commits, install_submit_uma_staging, uma_prep_staging_bytes,
+    create_uma_staging_buffer, destroy_uma_staging_buffer, finalize_uma_staging_commits,
+    install_submit_uma_staging, uma_prep_staging_bytes,
 };
 use crate::uma_upload_pipeline::{UmaImagePreuploadResult, prepare_uma_and_flushes};
 
@@ -49,7 +49,6 @@ pub(crate) struct GpuSubmission {
 pub(crate) struct PreparedExecution {
     pub active_staging: Option<BufferHandle>,
     pub obsolete_staging: Option<(Arc<dyn GraphicsDevice>, BufferHandle)>,
-    pub obsolete_chunk_staging: Option<(Arc<dyn GraphicsDevice>, Vec<BufferHandle>)>,
     pub flushes: Vec<PersistentFlushJob>,
     pub preupload_tickets: Vec<SubmissionTicket>,
     pub digest_commits: Vec<ImageDigestCommit>,
@@ -243,15 +242,9 @@ fn translate_prepared_execution(
     {
         queue.pending_waits.clear();
     }
-    let obsolete_chunk_staging = if preupload.tickets.is_empty() {
-        drain_uma_chunk_staging_slots(tables, ctx.dev_handle)
-    } else {
-        None
-    };
     Ok(PreparedExecution {
         active_staging,
         obsolete_staging,
-        obsolete_chunk_staging,
         flushes,
         preupload_tickets: preupload.tickets,
         digest_commits,

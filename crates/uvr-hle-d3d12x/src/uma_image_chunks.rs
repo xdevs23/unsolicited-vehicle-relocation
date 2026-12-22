@@ -10,8 +10,7 @@ use crate::uma_image_layout::{PreparedImageLayout, prepare_image_layouts};
 use crate::uma_image_sync::UmaImageCandidate;
 use crate::uma_mirror::UmaStagingSnapshot;
 use crate::uma_upload_pipeline::{
-    ChunkUploadRequest, PreparedImageChunk, UmaImagePreuploadResult,
-    drain_idle_chunk_staging_slots, run_pipelined_chunk_uploads,
+    ChunkUploadRequest, PreparedImageChunk, UmaImagePreuploadResult, run_pipelined_chunk_uploads,
 };
 
 #[must_use]
@@ -89,9 +88,6 @@ pub(crate) fn preupload_overflow_uma_image_chunks(
     snapshot: &mut UmaStagingSnapshot,
 ) -> Result<UmaImagePreuploadResult, D3D12XError> {
     if snapshot.image_candidates.len() <= 1 {
-        if snapshot.has_pooled_chunk_staging {
-            drain_idle_chunk_staging_slots(inner, dev_handle, snapshot.gpu_device.as_ref());
-        }
         return Ok(UmaImagePreuploadResult::default());
     }
     let page_store_arc = inner.physical_page_store();
@@ -104,9 +100,6 @@ pub(crate) fn preupload_overflow_uma_image_chunks(
     });
     if total_est <= budget {
         snapshot.prepared_image_layouts = Some(layouts);
-        if snapshot.has_pooled_chunk_staging {
-            drain_idle_chunk_staging_slots(inner, dev_handle, snapshot.gpu_device.as_ref());
-        }
         return Ok(UmaImagePreuploadResult::default());
     }
     let all_candidates = std::mem::take(&mut snapshot.image_candidates);

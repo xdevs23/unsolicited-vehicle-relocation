@@ -1,21 +1,24 @@
 // SPDX-License-Identifier: MIT
 
-use std::collections::HashSet;
+#[path = "queue_page_mappings_invalidate.rs"]
+mod invalidate;
+
 use std::mem::{offset_of, size_of};
 use std::sync::Arc;
 
 use uvr_actor::{AskError, ReplyReceiver};
-use uvr_gfx_core::BufferHandle;
 use uvr_guest_mem::{arg_u32_at, read_unaligned};
 use uvr_runtime_core::{
     ApiStatus, ComCallOutcome, DxMetricKind, PageMappingBatch, PageMappingRange, PhysicalPageStore,
     RuntimeError,
 };
 
-use crate::abi::D3D12_RESOURCE_DIMENSION_BUFFER;
+pub(crate) use self::invalidate::{RemappedVaSpans, invalidate_remapped_uma_resources_on_tables};
+use crate::buffer_dirty_track::UmaDirtyTracker;
+use crate::buffer_page_sync::coalesce_page_ranges;
 use crate::error::{D3D12XError, HRESULT_E_INVALIDARG, HRESULT_S_OK};
 use crate::object_com::{com_err, com_ok};
-use crate::state::{D3D12XInner, ObjectTables};
+use crate::state::D3D12XInner;
 
 const PAGE_64K_BYTES: u64 = 65_536;
 
@@ -54,7 +57,18 @@ const _: () = {
 struct ParsedBatch {
     destination_va: u64,
     ranges: Vec<PageMappingRange>,
-    span_end: u64,
+    mapped_spans: Vec<(u64, u64)>,
+    unmapped_spans: Vec<(u64, u64)>,
+}
+
+fn push_adjacent_span(spans: &mut Vec<(u64, u64)>, start: u64, end: u64) {
+    if let Some((_, last_end)) = spans.last_mut()
+        && *last_end == start
+    {
+        *last_end = end;
+    } else {
+        spans.push((start, end));
+    }
 }
 
 fn decode_range(raw: D3D12PageMappingRangeRaw) -> Option<PageMappingRange> {
@@ -81,9 +95,14 @@ fn read_batch_ranges(
     ranges_ptr: u64,
     range_count: u32,
     destination_va: u64,
-) -> Result<(Vec<PageMappingRange>, u64), D3D12XError> {
+) -> Result<ParsedBatch, D3D12XError> {
     if range_count == 0 {
-        return Ok((Vec::new(), destination_va));
+        return Ok(ParsedBatch {
+            destination_va,
+            ranges: Vec::new(),
+            mapped_spans: Vec::new(),
+            unmapped_spans: Vec::new(),
+        });
     }
     if ranges_ptr == 0 {
         return Err(D3D12XError::InvalidArgument);
@@ -95,7 +114,9 @@ fn read_batch_ranges(
     ranges
         .try_reserve_exact(count_usize)
         .map_err(|_| D3D12XError::OutOfMemory)?;
-    let mut total_pages: u64 = 0;
+    let mut mapped_spans: Vec<(u64, u64)> = Vec::new();
+    let mut unmapped_spans: Vec<(u64, u64)> = Vec::new();
+    let mut cursor_va = destination_va;
     for idx in 0..range_count {
         let addr = u64::from(idx)
             .checked_mul(range_size)
@@ -105,18 +126,32 @@ fn read_batch_ranges(
         let raw_range = unsafe { read_unaligned::<D3D12PageMappingRangeRaw>(addr) }
             .map_err(|_| D3D12XError::InvalidArgument)?;
         let decoded = decode_range(raw_range).ok_or(D3D12XError::InvalidArgument)?;
-        total_pages = total_pages
-            .checked_add(u64::from(raw_range.page_count))
+        let range_bytes = u64::from(raw_range.page_count)
+            .checked_mul(PAGE_64K_BYTES)
             .ok_or(D3D12XError::InvalidArgument)?;
+        let next_va = cursor_va
+            .checked_add(range_bytes)
+            .ok_or(D3D12XError::InvalidArgument)?;
+        if raw_range.page_count > 0 {
+            match decoded {
+                PageMappingRange::CopyFromPool { .. } | PageMappingRange::RepeatPoolPage { .. } => {
+                    push_adjacent_span(&mut mapped_spans, cursor_va, next_va);
+                }
+                PageMappingRange::Unmap { .. } => {
+                    push_adjacent_span(&mut unmapped_spans, cursor_va, next_va);
+                }
+                PageMappingRange::LeaveUnchanged { .. } => {}
+            }
+        }
+        cursor_va = next_va;
         ranges.push(decoded);
     }
-    let span_bytes = total_pages
-        .checked_mul(PAGE_64K_BYTES)
-        .ok_or(D3D12XError::InvalidArgument)?;
-    let span_end = destination_va
-        .checked_add(span_bytes)
-        .ok_or(D3D12XError::InvalidArgument)?;
-    Ok((ranges, span_end))
+    Ok(ParsedBatch {
+        destination_va,
+        ranges,
+        mapped_spans,
+        unmapped_spans,
+    })
 }
 
 fn read_batches(num_batches: u32, batches_ptr: u64) -> Result<Vec<ParsedBatch>, D3D12XError> {
@@ -135,94 +170,24 @@ fn read_batches(num_batches: u32, batches_ptr: u64) -> Result<Vec<ParsedBatch>, 
         // SAFETY: Caller passed `pBatches` containing `num_batches` `D3D12PageMappingBatchRaw` entries.
         let raw_batch = unsafe { read_unaligned::<D3D12PageMappingBatchRaw>(addr) }
             .map_err(|_| D3D12XError::InvalidArgument)?;
-        let (ranges, span_end) = read_batch_ranges(
+        parsed.push(read_batch_ranges(
             raw_batch.ranges_ptr,
             raw_batch.range_count,
             raw_batch.destination,
-        )?;
-        parsed.push(ParsedBatch {
-            destination_va: raw_batch.destination,
-            ranges,
-            span_end,
-        });
+        )?);
     }
     Ok(parsed)
-}
-
-fn range_overlaps_spans(base_va: u64, byte_size: u64, spans: &[(u64, u64)]) -> bool {
-    if base_va == 0 || byte_size == 0 {
-        return false;
-    }
-    let range_end = base_va.saturating_add(byte_size);
-    spans
-        .iter()
-        .any(|&(start, end)| start < end && base_va < end && start < range_end)
-}
-
-pub(crate) fn invalidate_remapped_uma_resources_on_tables(
-    tables: &mut ObjectTables,
-    dev_handle: u64,
-    spans: &[(u64, u64)],
-) {
-    let ObjectTables {
-        devices, resources, ..
-    } = tables;
-    let Some(dev) = devices.get_mut(&dev_handle) else {
-        return;
-    };
-    let mut invalidated_buffers: HashSet<BufferHandle> = HashSet::new();
-    for res in resources.values_mut() {
-        if res.device_handle != dev_handle
-            || !range_overlaps_spans(res.gpu_va, res.byte_size, spans)
-        {
-            continue;
-        }
-        if res.desc.dimension == D3D12_RESOURCE_DIMENSION_BUFFER {
-            if let Some(gpu_buffer) = res.gpu_buffer {
-                invalidated_buffers.extend([gpu_buffer]);
-            }
-        } else if let Some(gpu_image) = res.gpu_image {
-            let sync = dev.image_sync.entry(gpu_image).or_default();
-            sync.cpu_image_dirty = true;
-            sync.heap_unreadable_checked = false;
-            sync.dirty_generation = sync.dirty_generation.wrapping_add(1);
-            sync.last_uma_image_digest = None;
-        } else {
-            res.backing_flags.set_pending_cpu_image_dirty();
-        }
-    }
-    for (entry, _) in dev.va_map.all_entries() {
-        if let Some(gpu_buffer) = entry.buffer
-            && range_overlaps_spans(entry.base_va, entry.size, spans)
-        {
-            invalidated_buffers.extend([gpu_buffer]);
-        }
-    }
-    for span in dev.raw_uma_heap_buffers.spans() {
-        if range_overlaps_spans(span.base_va, span.byte_size, spans) {
-            invalidated_buffers.extend([span.buffer]);
-        }
-    }
-    for gpu_buffer in invalidated_buffers {
-        let sync = dev.buffer_sync.entry(gpu_buffer).or_default();
-        sync.dirty_generation = sync.dirty_generation.wrapping_add(1);
-        if !sync.armed_runs.is_empty() {
-            sync.armed_runs = Arc::default();
-        }
-        if !sync.page_digests.is_empty() {
-            sync.page_digests = Arc::default();
-        }
-    }
 }
 
 struct PreparedPageMappingCopy {
     handle: u64,
     dev_handle: u64,
+    dirty_tracker: Option<Arc<UmaDirtyTracker>>,
     num_batches: u32,
     pool_va: u64,
     pool_pages: u32,
     parsed: Vec<ParsedBatch>,
-    spans: Vec<(u64, u64)>,
+    spans: RemappedVaSpans,
     store: Arc<dyn PhysicalPageStore>,
     write_seq: u64,
     write_wait: Option<ReplyReceiver<()>>,
@@ -253,9 +218,17 @@ impl PreparedPageMappingCopy {
         let copy_res = self
             .store
             .copy_page_mappings(self.pool_va, self.pool_pages, &typed_batches);
-        let invalidate_res = inner
-            .tables
-            .invalidate_remapped_uma_resources(self.dev_handle, self.spans);
+        let invalidate_res = if self.spans.is_empty() {
+            Ok(())
+        } else {
+            if let Some(dirty_tracker) = &self.dirty_tracker {
+                let all_spans = self.spans.combined_coalesced();
+                dirty_tracker.record_and_rearm_remapped_va_ranges(&all_spans);
+            }
+            inner
+                .tables
+                .invalidate_remapped_uma_resources(self.dev_handle, self.spans)
+        };
         if let Err(err) = copy_res {
             eprintln!("uvr-hle-d3d12x: CopyPageMappingsBatchX failed: {err}");
             if let Err(inv_err) = invalidate_res {
@@ -294,7 +267,7 @@ fn begin_copy_page_mappings_batch_x(
     handle: u64,
     args: &[u64],
 ) -> Result<PreparedPageMappingCopy, ComCallOutcome> {
-    let dev_handle = inner
+    let (dev_handle, dirty_tracker) = inner
         .tables
         .lookup_queue_device(handle)
         .map_err(|err| com_err(&err))?;
@@ -320,13 +293,22 @@ fn begin_copy_page_mappings_batch_x(
     let Some(store) = inner.physical_page_store() else {
         return Err(com_err(&D3D12XError::NotImplemented));
     };
-    let mut spans = Vec::new();
-    if spans.try_reserve_exact(parsed.len()).is_err() {
+    let mapped_cap: usize = parsed.iter().map(|b| b.mapped_spans.len()).sum();
+    let unmapped_cap: usize = parsed.iter().map(|b| b.unmapped_spans.len()).sum();
+    let mut mapped = Vec::new();
+    let mut unmapped = Vec::new();
+    if mapped.try_reserve_exact(mapped_cap).is_err()
+        || unmapped.try_reserve_exact(unmapped_cap).is_err()
+    {
         return Err(com_err(&D3D12XError::OutOfMemory));
     }
     for batch in &parsed {
-        spans.push((batch.destination_va, batch.span_end));
+        mapped.extend_from_slice(&batch.mapped_spans);
+        unmapped.extend_from_slice(&batch.unmapped_spans);
     }
+    coalesce_page_ranges(&mut mapped);
+    coalesce_page_ranges(&mut unmapped);
+    let spans = RemappedVaSpans { mapped, unmapped };
     let write_seq = inner
         .tables
         .get_queue_write_seq(handle)
@@ -335,6 +317,7 @@ fn begin_copy_page_mappings_batch_x(
     Ok(PreparedPageMappingCopy {
         handle,
         dev_handle,
+        dirty_tracker,
         num_batches,
         pool_va,
         pool_pages,

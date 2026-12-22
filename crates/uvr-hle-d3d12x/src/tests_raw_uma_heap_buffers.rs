@@ -24,8 +24,8 @@ use crate::descriptor_table_cache::DescriptorTableCache;
 use crate::fast_views::FastTableViews;
 use crate::queue_flush::snapshot_source_flushes;
 use crate::raw_uma_heap_buffers::{
-    RawUmaHeapBufferPool, RawUmaHeapSpan, align_slice_to_pages, coalesce_page_spans,
-    commit_raw_uma_heap_spans_on_tables,
+    RawUmaHeapBufferPool, RawUmaHeapSpan, commit_raw_uma_heap_spans_on_tables,
+    plan_raw_uma_heap_spans,
 };
 use crate::state::{
     BundleRootConstantOverlay, DescriptorHeapState, DeviceState, ObjectMeta, ObjectTables,
@@ -188,42 +188,32 @@ fn pool_resolve_and_overlaps_boundary_checks() {
 }
 
 #[test]
-fn coalesce_aligns_splits_budget_preserves_oversized_and_skips_existing_overlap() {
-    assert_eq!(
-        align_slice_to_pages(0x10_100, 256),
-        Some((0x10_000, 0x11_000))
-    );
-    assert_eq!(
-        align_slice_to_pages(0x10_F00, 512),
-        Some((0x10_000, 0x12_000))
-    );
-    assert_eq!(
-        align_slice_to_pages(0x10_000, 4096),
-        Some((0x10_000, 0x11_000))
-    );
-    assert_eq!(align_slice_to_pages(0x500, 64), None);
-
-    let existing = vec![(0x30_000, 0x32_000)];
-    let mut ranges = vec![
-        (0x10_000, 0x11_000),
-        (0x11_000, 0x12_000),
-        (0x12_000, 0x13_000),
-        (0x13_000, 0x14_000),
-        (0x2F_000, 0x31_000),
-        (0x40_000, 0x45_000),
-        (0x41_000, 0x42_000),
-        (0x45_000, 0x46_000),
-    ];
-    let planned = coalesce_page_spans(&mut ranges, &existing, 0x2000, 0x10_0000);
+fn plan_raw_uma_heap_spans_covers_slices_overlapping_overflow_straddlers() {
+    let existing = vec![(0x1_b000, 0x1_c000)];
+    let readable = vec![(0x2000, 0x5000), (0x4000, 0x1_b000), (0x1_a000, 0x1_c000)];
+    let planned = plan_raw_uma_heap_spans(readable.clone(), &existing, 0x1_0000, 0x0010_0000);
     assert_eq!(
         planned,
-        vec![
-            (0x10_000, 0x2000),
-            (0x12_000, 0x2000),
-            (0x40_000, 0x5000),
-            (0x45_000, 0x1000),
-        ]
+        vec![(0x2000, 0x3000), (0x4000, 0x1_7000), (0x1_a000, 0x2000)]
     );
+
+    let mut pool = RawUmaHeapBufferPool::default();
+    assert!(pool.try_insert(RawUmaHeapSpan {
+        base_va: 0x1_b000,
+        byte_size: 0x1000,
+        buffer: buffer_handle(1),
+    }));
+    for (idx, &(base_va, byte_size)) in planned.iter().enumerate() {
+        let id = u64::try_from(idx + 2).unwrap_or(2);
+        assert!(pool.try_insert(RawUmaHeapSpan {
+            base_va,
+            byte_size,
+            buffer: buffer_handle(id),
+        }));
+    }
+    for (s, e) in readable {
+        assert!(pool.resolve(s, e - s).is_some());
+    }
 }
 
 #[test]
@@ -345,4 +335,35 @@ fn live_resource_heap_raw_uma_uses_persistent_span_with_dirty_page_sync_and_clea
     }
     let final_snap = mock.snapshot();
     assert_eq!(final_snap.created_buffers, final_snap.destroyed_buffers);
+}
+
+#[test]
+fn plan_raw_uma_heap_spans_eliminates_duplicate_overlapping_spans_and_extra_span_duplicates() {
+    let existing = vec![(0x10_000, 0x14_000)];
+    let readable = vec![
+        (0x13_000, 0x20_000),
+        (0x15_000, 0x18_000),
+        (0x18_000, 0x24_000),
+        (0x30_000, 0x34_000),
+    ];
+    let mut planned = plan_raw_uma_heap_spans(readable, &existing, 0x40_000, 0x100_000);
+    planned.sort_unstable();
+    assert_eq!(planned, vec![(0x13_000, 0x11_000), (0x30_000, 0x4000)]);
+
+    let mut pool = RawUmaHeapBufferPool::default();
+    assert!(pool.try_insert(RawUmaHeapSpan {
+        base_va: 0x10_000,
+        byte_size: 0x4000,
+        buffer: buffer_handle(1),
+    }));
+    assert!(pool.try_insert(RawUmaHeapSpan {
+        base_va: 0x13_000,
+        byte_size: 0x11_000,
+        buffer: buffer_handle(2),
+    }));
+    assert!(!pool.try_insert(RawUmaHeapSpan {
+        base_va: 0x15_000,
+        byte_size: 0x3000,
+        buffer: buffer_handle(3),
+    }));
 }

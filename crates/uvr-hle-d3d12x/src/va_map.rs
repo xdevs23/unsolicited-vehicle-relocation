@@ -298,6 +298,39 @@ impl GpuVaMap {
             .chain(self.placed.values().map(|entry| (entry, false)))
     }
 
+    pub fn for_each_overlapping(&self, start: u64, end: u64, mut visit: impl FnMut(&GpuVaEntry)) {
+        if start >= end {
+            return;
+        }
+        if let Some((_, entry)) = self.entries.range(..start).next_back()
+            && entry.base_va.saturating_add(entry.size) > start
+        {
+            visit(entry);
+        }
+        for (_, entry) in self.entries.range(start..end) {
+            visit(entry);
+        }
+        let mut mask = self.placed_bucket_mask;
+        while mask != 0 {
+            let bucket = mask.trailing_zeros();
+            mask &= mask - 1;
+            let min_base = start.saturating_sub(placed_bucket_max_offset(bucket));
+            if min_base >= end {
+                continue;
+            }
+            let Ok(bucket_idx) = usize::try_from(bucket) else {
+                continue;
+            };
+            for (&key, &size) in self.placed_buckets[bucket_idx].range((min_base, 0)..(end, 0)) {
+                if key.0.saturating_add(size) > start
+                    && let Some(entry) = self.placed.get(&key)
+                {
+                    visit(entry);
+                }
+            }
+        }
+    }
+
     #[must_use]
     pub fn resolve(&self, gpu_va: u64) -> Option<(&GpuVaEntry, u64)> {
         if let Some((&base, entry)) = self.entries.range(..=gpu_va).next_back()

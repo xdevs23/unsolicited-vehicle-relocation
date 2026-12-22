@@ -11,13 +11,16 @@ use uvr_gfx_core::{
 use uvr_guest_mem::{arg_u32_at, read_com_proxy_handle, read_u64, read_unaligned};
 use uvr_runtime_core::{ComCallOutcome, DxMetricKind};
 
-use crate::abi::D3D12PresentPlaneParameters;
+use crate::abi::{D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12PresentPlaneParameters};
 use crate::error::{D3D12XError, HRESULT_S_OK};
 use crate::object_com::{com_err, com_ok};
 use crate::queue_com::notify_graphics_frame_boundary;
 use crate::resource_materialize::ensure_resource_backing_gpu;
 use crate::state::{D3D12XInner, ObjectTables};
 use crate::tables_msg::PreparedPresent;
+use crate::uma_staging_pool::{
+    destroy_uma_staging_buffer, drain_uma_chunk_staging_slots_on_device,
+};
 
 pub(crate) struct CreatedSwapchain {
     pub(crate) swapchain: Box<dyn Swapchain>,
@@ -221,10 +224,32 @@ pub(crate) fn prepare_present_on_tables(
                 (img, w, h)
             })
         });
+    let present_queue_count = tables
+        .command_queues
+        .values()
+        .filter(|q| {
+            q.device_handle == dev_handle && q.desc.queue_type == D3D12_COMMAND_LIST_TYPE_DIRECT
+        })
+        .count()
+        .max(1);
     let Some(dev) = tables.devices.get_mut(&dev_handle) else {
         return Err(D3D12XError::UnknownHandle { handle: dev_handle });
     };
     dev.present_count = dev.present_count.saturating_add(1);
+    let obsolete_chunk_staging = if dev.chunk_staging_used_since_present {
+        dev.chunk_staging_used_since_present = false;
+        dev.quiet_presents_without_chunk_staging = 0;
+        None
+    } else {
+        dev.quiet_presents_without_chunk_staging =
+            dev.quiet_presents_without_chunk_staging.saturating_add(1);
+        if dev.quiet_presents_without_chunk_staging >= present_queue_count {
+            dev.quiet_presents_without_chunk_staging = 0;
+            drain_uma_chunk_staging_slots_on_device(dev)
+        } else {
+            None
+        }
+    };
     let resolver = dev.pipeline_resolver.as_ref().map(Arc::clone);
     let present_job = match (dev.gpu_device.as_ref().map(Arc::clone), image_info) {
         (Some(gpu_dev), Some((img, res_w, res_h)))
@@ -247,6 +272,7 @@ pub(crate) fn prepare_present_on_tables(
         last_ticket,
         resolver,
         present_job,
+        obsolete_chunk_staging,
     })
 }
 
@@ -261,6 +287,12 @@ pub(crate) fn queue_present_x(inner: &D3D12XInner, handle: u64, args: &[u64]) ->
         Ok(prepared) => prepared,
         Err(err) => return com_err(&err),
     };
+
+    if let Some((gpu_dev, old_chunk_bufs)) = prepared.obsolete_chunk_staging {
+        for buf in old_chunk_bufs {
+            destroy_uma_staging_buffer(gpu_dev.as_ref(), buf);
+        }
+    }
 
     if let Some(job) = prepared.present_job {
         execute_present_job(inner, prepared.dev_handle, prepared.last_ticket, job);

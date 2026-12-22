@@ -5,7 +5,7 @@ use std::collections::VecDeque;
 use uvr_runtime_core::WrittenVirtualRanges;
 
 use super::alias::AliasTrackState;
-use super::spans::{intersect_sorted_ranges, overlaps_sorted};
+use super::spans::{intersect_sorted_ranges, normalize_va_ranges, overlaps_sorted};
 use crate::buffer_page_sync::coalesce_page_ranges;
 
 const DIRTY_VA_LOG_MAX_INTERVALS: usize = 262_144;
@@ -29,8 +29,14 @@ pub(super) struct DirtyTrackLogState {
     pub(super) alias: AliasTrackState,
 }
 
+fn filter_coalesced_ranges(raw_ranges: &[(u64, u64)]) -> Vec<(u64, u64)> {
+    let mut ranges = raw_ranges.to_vec();
+    normalize_va_ranges(&mut ranges);
+    ranges
+}
+
 impl DirtyTrackLogState {
-    fn record_coalesced_ranges(&mut self, merged: Vec<(u64, u64)>) {
+    pub(super) fn record_coalesced_ranges(&mut self, merged: Vec<(u64, u64)>) {
         if merged.is_empty() {
             return;
         }
@@ -59,30 +65,30 @@ impl DirtyTrackLogState {
         }
     }
 
-    pub(super) fn record_ranges(&mut self, raw_ranges: &[(u64, u64)]) {
-        let mut merged: Vec<(u64, u64)> =
-            raw_ranges.iter().copied().filter(|&(s, e)| e > s).collect();
-        if merged.is_empty() {
+    pub(super) fn prune_non_wp_split_vas(&mut self, ranges: &[(u64, u64)]) {
+        if ranges.is_empty() || self.non_wp_split_vas.is_empty() {
             return;
         }
-        coalesce_page_ranges(&mut merged);
+        self.non_wp_split_vas
+            .retain(|&va| !overlaps_sorted(ranges, va, va.saturating_add(1)));
+    }
+
+    pub(super) fn record_ranges(&mut self, raw_ranges: &[(u64, u64)]) {
+        let merged = filter_coalesced_ranges(raw_ranges);
         self.record_coalesced_ranges(merged);
     }
 
     pub(super) fn record_armed_ranges(&mut self, raw_ranges: &[(u64, u64)]) {
-        let mut coalesced: Vec<(u64, u64)> =
-            raw_ranges.iter().copied().filter(|&(s, e)| e > s).collect();
+        let coalesced = filter_coalesced_ranges(raw_ranges);
         if coalesced.is_empty() {
             return;
         }
-        coalesce_page_ranges(&mut coalesced);
         let overlap = intersect_sorted_ranges(&coalesced, &self.armed_os_ranges);
         let armed_grew = overlap != coalesced;
         if !overlap.is_empty() {
             self.record_coalesced_ranges(overlap);
         }
-        self.non_wp_split_vas
-            .retain(|&va| !overlaps_sorted(&coalesced, va, va.saturating_add(1)));
+        self.prune_non_wp_split_vas(&coalesced);
         if armed_grew {
             self.armed_os_ranges.extend(coalesced);
             coalesce_page_ranges(&mut self.armed_os_ranges);

@@ -141,7 +141,7 @@ fn copy_texture_region_rejects_unaligned_pitch_unknown_type_and_handles_stencil_
 fn page_mapping_marks_writable_texture_dirty_and_errors_without_page_store() {
     let hx = setup_sync_harness(true, None);
     let ranges = [D3D12PageMappingRangeRaw {
-        range_type: 2,
+        range_type: 0,
         pool_page_start: 0,
         page_count: 1,
     }];

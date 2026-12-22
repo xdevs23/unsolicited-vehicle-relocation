@@ -14,7 +14,8 @@ use uvr_runtime_core::PhysicalPageStore;
 use self::collect::{ArmedCandidateTrack, CollectedSyncWork, collect_sync_chunks};
 use self::resolve::{ResolvedChunk, adjacent_flush_bytes, resolve_chunk};
 use crate::buffer_dirty_track::{
-    ArmedPageSpan, BufferArmedCommit, BufferSyncCommits, UmaDirtyTracker, update_armed_spans,
+    ArmedPageSpan, BufferArmedCommit, BufferSyncCommits, UmaDirtyTracker, is_page_remapped_since,
+    update_armed_spans,
 };
 use crate::error::D3D12XError;
 use crate::parallel_work::{run_indexed_parallel, worker_count};
@@ -31,6 +32,7 @@ pub type PersistentFlushJob = (Arc<dyn GraphicsDevice>, BufferHandle, u64, Vec<u
 pub(crate) struct BufferPageDigestCommit {
     pub buffer: BufferHandle,
     pub dirty_generation: u64,
+    pub remap_seq: u64,
     pub page_idx: u64,
     pub digest: [u8; 32],
 }
@@ -52,6 +54,7 @@ pub(crate) struct BufferFlushCandidate {
     pub gpu_buffer: BufferHandle,
     pub byte_size: u64,
     pub dirty_generation: u64,
+    pub remap_seq: u64,
     pub prev_digests: Option<Arc<HashMap<u64, [u8; 32]>>>,
     pub armed_runs: Option<Arc<Vec<ArmedPageSpan>>>,
     pub runs: Vec<BufferPageRun>,
@@ -253,9 +256,15 @@ pub(crate) fn commit_uma_buffer_digests(
             continue;
         }
         let sync = dev.buffer_sync.entry(commit.buffer).or_default();
-        if sync.dirty_generation == commit.dirty_generation {
-            Arc::make_mut(&mut sync.page_digests).extend([(commit.page_idx, commit.digest)]);
+        if sync.dirty_generation != commit.dirty_generation {
+            continue;
         }
+        if sync.remap_seq != commit.remap_seq
+            && is_page_remapped_since(&sync.remapped_runs, commit.page_idx, commit.remap_seq)
+        {
+            continue;
+        }
+        Arc::make_mut(&mut sync.page_digests).extend([(commit.page_idx, commit.digest)]);
     }
 }
 
@@ -297,6 +306,7 @@ pub(crate) fn bump_buffer_dirty_generation(
     if let Some(dev) = tables.devices.get_mut(&dev_handle) {
         let sync = dev.buffer_sync.entry(buf).or_default();
         sync.dirty_generation = sync.dirty_generation.wrapping_add(1);
+        sync.remapped_runs.clear();
         Arc::make_mut(&mut sync.armed_runs).clear();
     }
 }

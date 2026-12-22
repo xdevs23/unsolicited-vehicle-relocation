@@ -16,6 +16,13 @@ pub struct ArmedPageSpan {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RemappedPageSpan {
+    pub start_page: u64,
+    pub end_page: u64,
+    pub remap_seq: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct BufferArmedCommit {
     pub buffer: BufferHandle,
     pub dirty_generation: u64,
@@ -50,77 +57,194 @@ pub(crate) enum RunCoverage {
     },
 }
 
+trait TaggedPageSpan: Copy {
+    fn start(self) -> u64;
+    fn end(self) -> u64;
+    fn tag(self) -> u64;
+    fn make(start: u64, end: u64, tag: u64) -> Self;
+    fn set_end(&mut self, end: u64);
+}
+
+impl TaggedPageSpan for ArmedPageSpan {
+    fn start(self) -> u64 {
+        self.start_page
+    }
+
+    fn end(self) -> u64 {
+        self.end_page
+    }
+
+    fn tag(self) -> u64 {
+        self.synced_epoch
+    }
+
+    fn make(start: u64, end: u64, tag: u64) -> Self {
+        Self {
+            start_page: start,
+            end_page: end,
+            synced_epoch: tag,
+        }
+    }
+
+    fn set_end(&mut self, end: u64) {
+        self.end_page = end;
+    }
+}
+
+impl TaggedPageSpan for RemappedPageSpan {
+    fn start(self) -> u64 {
+        self.start_page
+    }
+
+    fn end(self) -> u64 {
+        self.end_page
+    }
+
+    fn tag(self) -> u64 {
+        self.remap_seq
+    }
+
+    fn make(start: u64, end: u64, tag: u64) -> Self {
+        Self {
+            start_page: start,
+            end_page: end,
+            remap_seq: tag,
+        }
+    }
+
+    fn set_end(&mut self, end: u64) {
+        self.end_page = end;
+    }
+}
+
+fn rewrite_tagged_spans<S: TaggedPageSpan>(
+    spans: &mut Vec<S>,
+    page_ranges: &[(u64, u64)],
+    tag: Option<u64>,
+) {
+    if page_ranges.is_empty() || (tag.is_none() && spans.is_empty()) {
+        return;
+    }
+    let extra = if tag.is_some() {
+        page_ranges.len().saturating_mul(2)
+    } else {
+        page_ranges.len()
+    };
+    let mut updated = Vec::with_capacity(spans.len().saturating_add(extra));
+    let push_merged = |out: &mut Vec<S>, next: S| {
+        if next.end() <= next.start() {
+            return;
+        }
+        if let Some(last) = out.last_mut()
+            && last.end() == next.start()
+            && last.tag() == next.tag()
+        {
+            last.set_end(next.end());
+            return;
+        }
+        out.push(next);
+    };
+    let mut i = 0usize;
+    let mut j = 0usize;
+    let mut cur_start = spans.first().map_or(0, |s| s.start());
+    while i < spans.len() && j < page_ranges.len() {
+        let (r_start, r_end) = page_ranges[j];
+        if r_end <= r_start {
+            j += 1;
+            continue;
+        }
+        let span = spans[i];
+        let s_start = cur_start;
+        let s_end = span.end();
+        if s_end <= s_start {
+            i += 1;
+            if let Some(next) = spans.get(i) {
+                cur_start = next.start();
+            }
+            continue;
+        }
+        if s_end <= r_start {
+            push_merged(&mut updated, S::make(s_start, s_end, span.tag()));
+            i += 1;
+            if let Some(next) = spans.get(i) {
+                cur_start = next.start();
+            }
+        } else if r_end <= s_start {
+            if let Some(new_tag) = tag {
+                push_merged(&mut updated, S::make(r_start, r_end, new_tag));
+            }
+            j += 1;
+        } else {
+            if s_start < r_start {
+                push_merged(&mut updated, S::make(s_start, r_start, span.tag()));
+            }
+            if s_end <= r_end {
+                i += 1;
+                if let Some(next) = spans.get(i) {
+                    cur_start = next.start();
+                }
+            } else {
+                if let Some(new_tag) = tag {
+                    push_merged(&mut updated, S::make(r_start, r_end, new_tag));
+                }
+                cur_start = r_end;
+                j += 1;
+            }
+        }
+    }
+    while i < spans.len() {
+        let span = spans[i];
+        if span.end() > cur_start {
+            push_merged(&mut updated, S::make(cur_start, span.end(), span.tag()));
+        }
+        i += 1;
+        if let Some(next) = spans.get(i) {
+            cur_start = next.start();
+        }
+    }
+    if let Some(new_tag) = tag {
+        while j < page_ranges.len() {
+            let (r_start, r_end) = page_ranges[j];
+            if r_end > r_start {
+                push_merged(&mut updated, S::make(r_start, r_end, new_tag));
+            }
+            j += 1;
+        }
+    }
+    *spans = updated;
+}
+
 pub(crate) fn update_armed_spans(
     spans: &mut Vec<ArmedPageSpan>,
     start_page: u64,
     end_page: u64,
     synced_epoch: u64,
 ) {
-    if end_page <= start_page {
-        return;
-    }
-    let mut updated = Vec::with_capacity(spans.len() + 2);
-    let mut inserted = false;
-    let push_merged = |out: &mut Vec<ArmedPageSpan>, next: ArmedPageSpan| {
-        if next.end_page <= next.start_page {
-            return;
-        }
-        if let Some(last) = out.last_mut()
-            && last.end_page == next.start_page
-            && last.synced_epoch == next.synced_epoch
-        {
-            last.end_page = next.end_page;
-            return;
-        }
-        out.push(next);
-    };
-    let new_span = ArmedPageSpan {
-        start_page,
-        end_page,
-        synced_epoch,
-    };
-    for &span in spans.iter() {
-        if span.end_page <= start_page {
-            push_merged(&mut updated, span);
-            continue;
-        }
-        if span.start_page >= end_page {
-            if !inserted {
-                push_merged(&mut updated, new_span);
-                inserted = true;
-            }
-            push_merged(&mut updated, span);
-            continue;
-        }
-        if span.start_page < start_page {
-            push_merged(
-                &mut updated,
-                ArmedPageSpan {
-                    start_page: span.start_page,
-                    end_page: start_page,
-                    synced_epoch: span.synced_epoch,
-                },
-            );
-        }
-        if !inserted {
-            push_merged(&mut updated, new_span);
-            inserted = true;
-        }
-        if span.end_page > end_page {
-            push_merged(
-                &mut updated,
-                ArmedPageSpan {
-                    start_page: end_page,
-                    end_page: span.end_page,
-                    synced_epoch: span.synced_epoch,
-                },
-            );
-        }
-    }
-    if !inserted {
-        push_merged(&mut updated, new_span);
-    }
-    *spans = updated;
+    rewrite_tagged_spans(spans, &[(start_page, end_page)], Some(synced_epoch));
+}
+
+pub(crate) fn update_remapped_spans(
+    spans: &mut Vec<RemappedPageSpan>,
+    page_ranges: &[(u64, u64)],
+    remap_seq: u64,
+) {
+    rewrite_tagged_spans(spans, page_ranges, Some(remap_seq));
+}
+
+pub(crate) fn punch_out_armed_spans(spans: &mut Vec<ArmedPageSpan>, page_ranges: &[(u64, u64)]) {
+    rewrite_tagged_spans(spans, page_ranges, None);
+}
+
+#[must_use]
+pub(crate) fn is_page_remapped_since(
+    spans: &[RemappedPageSpan],
+    page_idx: u64,
+    snapshot_remap_seq: u64,
+) -> bool {
+    let idx = spans.partition_point(|span| span.end_page <= page_idx);
+    spans
+        .get(idx)
+        .is_some_and(|span| span.start_page <= page_idx && span.remap_seq > snapshot_remap_seq)
 }
 
 pub(crate) fn split_run_by_armed(
@@ -201,7 +325,7 @@ pub(super) fn intersect_sorted_ranges(a: &[(u64, u64)], b: &[(u64, u64)]) -> Vec
     out
 }
 
-pub(super) fn overlaps_sorted(sorted: &[(u64, u64)], start: u64, end: u64) -> bool {
+pub(crate) fn overlaps_sorted(sorted: &[(u64, u64)], start: u64, end: u64) -> bool {
     if start >= end {
         return false;
     }

@@ -42,11 +42,9 @@ pub(crate) fn take_uma_chunk_staging_slots(
         })
 }
 
-pub(crate) fn drain_uma_chunk_staging_slots(
-    tables: &mut ObjectTables,
-    dev_handle: u64,
+pub(crate) fn drain_uma_chunk_staging_slots_on_device(
+    dev: &mut DeviceState,
 ) -> Option<(Arc<dyn GraphicsDevice>, Vec<BufferHandle>)> {
-    let dev = tables.devices.get_mut(&dev_handle)?;
     if !dev.uma_chunk_staging_slots.iter().any(Option::is_some) {
         return None;
     }
@@ -65,6 +63,7 @@ pub(crate) fn return_uma_chunk_staging_slots(
     tables: &mut ObjectTables,
     dev_handle: u64,
     slots: [Option<UmaChunkStagingSlot>; 2],
+    uploaded_any: bool,
 ) -> Vec<BufferHandle> {
     let Some(dev) = tables.devices.get_mut(&dev_handle) else {
         return slots
@@ -73,6 +72,10 @@ pub(crate) fn return_uma_chunk_staging_slots(
             .map(|slot| slot.buffer)
             .collect();
     };
+    if uploaded_any {
+        dev.chunk_staging_used_since_present = true;
+        dev.quiet_presents_without_chunk_staging = 0;
+    }
     let mut displaced = Vec::new();
     for (dst, incoming) in dev.uma_chunk_staging_slots.iter_mut().zip(slots) {
         if let Some(new_slot) = incoming

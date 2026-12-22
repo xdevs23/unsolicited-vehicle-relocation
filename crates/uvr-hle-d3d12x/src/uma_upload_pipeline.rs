@@ -75,23 +75,6 @@ fn is_memory_pressure_elevated(gpu_dev: &dyn GraphicsDevice) -> bool {
     }
 }
 
-pub(crate) fn drain_idle_chunk_staging_slots(
-    inner: &D3D12XInner,
-    dev_handle: u64,
-    gpu_dev: &dyn GraphicsDevice,
-) {
-    match inner.tables.take_uma_chunk_staging_slots(dev_handle) {
-        Ok(slots) => {
-            for slot in slots.into_iter().flatten() {
-                destroy_uma_staging_buffer(gpu_dev, slot.buffer);
-            }
-        }
-        Err(err) => {
-            eprintln!("uvr-hle-d3d12x: failed draining idle UMA chunk staging slots: {err}");
-        }
-    }
-}
-
 fn pack_chunk(
     chunk: &PreparedImageChunk,
     fallback_role: QueueRole,
@@ -123,6 +106,7 @@ struct ChunkStagingPool<'a> {
     slots: [Option<UmaChunkStagingSlot>; 2],
     default_capacity: u64,
     max_single: u64,
+    used_slot: bool,
     returned: bool,
 }
 
@@ -147,6 +131,7 @@ impl<'a> ChunkStagingPool<'a> {
             slots,
             default_capacity: budget.min(max_single),
             max_single,
+            used_slot: false,
             returned: false,
         })
     }
@@ -168,6 +153,7 @@ impl<'a> ChunkStagingPool<'a> {
                         .wait_ticket(ticket)
                         .map_err(D3D12XError::from)?;
                 }
+                self.used_slot = true;
                 return Ok(slot.buffer);
             }
             let old = slot.buffer;
@@ -189,6 +175,7 @@ impl<'a> ChunkStagingPool<'a> {
             capacity: alloc_size,
             in_flight: None,
         });
+        self.used_slot = true;
         Ok(buffer)
     }
 
@@ -213,11 +200,11 @@ impl<'a> ChunkStagingPool<'a> {
             }
             return;
         }
-        match self
-            .inner
-            .tables
-            .return_uma_chunk_staging_slots(self.dev_handle, slots)
-        {
+        match self.inner.tables.return_uma_chunk_staging_slots(
+            self.dev_handle,
+            slots,
+            self.used_slot,
+        ) {
             Ok(displaced) => {
                 for buf in displaced {
                     destroy_uma_staging_buffer(self.gpu_dev, buf);

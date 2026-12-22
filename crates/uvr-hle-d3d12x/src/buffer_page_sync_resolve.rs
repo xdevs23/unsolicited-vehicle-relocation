@@ -122,6 +122,7 @@ fn process_page_bytes(
     out.commits.push(BufferPageDigestCommit {
         buffer: cand.gpu_buffer,
         dirty_generation: cand.dirty_generation,
+        remap_seq: cand.remap_seq,
         page_idx,
         digest,
     });

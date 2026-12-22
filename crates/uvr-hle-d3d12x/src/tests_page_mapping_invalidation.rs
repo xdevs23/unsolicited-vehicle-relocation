@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: MIT
 
+#[path = "tests_page_mapping_invalidation_granular.rs"]
+mod granular_tests;
+
 use std::sync::Arc;
 
 use uvr_bridge_abi::ComInterfaceId;

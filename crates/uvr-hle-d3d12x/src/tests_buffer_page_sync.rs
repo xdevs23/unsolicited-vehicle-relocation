@@ -134,6 +134,7 @@ fn make_live_snapshot(
             gpu_buffer,
             byte_size,
             dirty_generation: 1,
+            remap_seq: 0,
             prev_digests,
             armed_runs: None,
             runs: vec![BufferPageRun {
@@ -316,6 +317,7 @@ fn pre_read_run_with_nonzero_start_page_split_across_chunks_preserves_offsets_an
             gpu_buffer,
             byte_size,
             dirty_generation: 2,
+            remap_seq: 0,
             prev_digests,
             armed_runs: None,
             runs: vec![BufferPageRun {
@@ -430,6 +432,7 @@ fn commit_digests_updates_in_place_when_unshared_and_cow_when_snapshot_held() {
         [BufferPageDigestCommit {
             buffer: gpu_buffer,
             dirty_generation: 0,
+            remap_seq: 0,
             page_idx,
             digest: [byte; 32],
         }]

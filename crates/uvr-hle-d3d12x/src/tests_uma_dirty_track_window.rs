@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: MIT
 
+#[path = "tests_uma_dirty_track_remap.rs"]
+mod remap_tests;
+
 #[cfg(target_os = "linux")]
 use std::collections::HashMap;
 #[cfg(target_os = "linux")]
@@ -47,6 +50,7 @@ fn build_candidates(
                 gpu_buffer: buf,
                 byte_size,
                 dirty_generation: 1,
+                remap_seq: 0,
                 prev_digests: None,
                 armed_runs: Some(Arc::new(armed)),
                 runs: vec![BufferPageRun {
