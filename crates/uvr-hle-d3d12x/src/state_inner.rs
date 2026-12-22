@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use uvr_actor::AskError;
+use uvr_actor::{AskError, ReplyReceiver};
 use uvr_gfx_core::{
     ContentDigest, DrawVariantKey, GraphicsBackend, GraphicsDevice, PipelineResolverFactory,
     PresentSurfaceProvider, ShaderTelemetryConsumer, SubmissionTicket,
@@ -158,7 +158,16 @@ impl D3D12XInner {
     }
 
     pub(crate) fn mark_write_values_completed(&self, seq: u64) -> bool {
-        self.services.fence_sync.mark_write_values_completed(seq)
+        let advanced = self.services.fence_sync.mark_write_values_completed(seq);
+        if advanced {
+            self.fence_worker.notify_write_seq_waiters();
+        }
+        advanced
+    }
+
+    #[must_use]
+    pub(crate) fn register_write_seq_wait(&self, target_seq: u64) -> Option<ReplyReceiver<()>> {
+        self.fence_worker.register_write_seq_wait(target_seq)
     }
 
     pub(crate) fn enqueue_gpu_fence_signal(

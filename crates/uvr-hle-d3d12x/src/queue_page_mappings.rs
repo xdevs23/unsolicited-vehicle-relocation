@@ -1,10 +1,15 @@
 // SPDX-License-Identifier: MIT
 
+use std::collections::HashSet;
 use std::mem::{offset_of, size_of};
+use std::sync::Arc;
 
+use uvr_actor::{AskError, ReplyReceiver};
+use uvr_gfx_core::BufferHandle;
 use uvr_guest_mem::{arg_u32_at, read_unaligned};
 use uvr_runtime_core::{
-    ApiStatus, ComCallOutcome, DxMetricKind, PageMappingBatch, PageMappingRange, RuntimeError,
+    ApiStatus, ComCallOutcome, DxMetricKind, PageMappingBatch, PageMappingRange, PhysicalPageStore,
+    RuntimeError,
 };
 
 use crate::abi::D3D12_RESOURCE_DIMENSION_BUFFER;
@@ -144,7 +149,17 @@ fn read_batches(num_batches: u32, batches_ptr: u64) -> Result<Vec<ParsedBatch>, 
     Ok(parsed)
 }
 
-pub(crate) fn invalidate_remapped_uma_image_digests_on_tables(
+fn range_overlaps_spans(base_va: u64, byte_size: u64, spans: &[(u64, u64)]) -> bool {
+    if base_va == 0 || byte_size == 0 {
+        return false;
+    }
+    let range_end = base_va.saturating_add(byte_size);
+    spans
+        .iter()
+        .any(|&(start, end)| start < end && base_va < end && start < range_end)
+}
+
+pub(crate) fn invalidate_remapped_uma_resources_on_tables(
     tables: &mut ObjectTables,
     dev_handle: u64,
     spans: &[(u64, u64)],
@@ -155,41 +170,131 @@ pub(crate) fn invalidate_remapped_uma_image_digests_on_tables(
     let Some(dev) = devices.get_mut(&dev_handle) else {
         return;
     };
+    let mut invalidated_buffers: HashSet<BufferHandle> = HashSet::new();
     for res in resources.values_mut() {
         if res.device_handle != dev_handle
-            || res.desc.dimension == D3D12_RESOURCE_DIMENSION_BUFFER
-            || res.gpu_va == 0
-            || res.byte_size == 0
+            || !range_overlaps_spans(res.gpu_va, res.byte_size, spans)
         {
             continue;
         }
-        let res_end = res.gpu_va.saturating_add(res.byte_size);
-        let overlaps = spans
-            .iter()
-            .any(|&(start, end)| start < end && res.gpu_va < end && start < res_end);
-        if overlaps {
-            if let Some(gpu_image) = res.gpu_image {
-                let sync = dev.image_sync.entry(gpu_image).or_default();
-                sync.cpu_image_dirty = true;
-                sync.heap_unreadable_checked = false;
-                sync.dirty_generation = sync.dirty_generation.wrapping_add(1);
-                sync.last_uma_image_digest = None;
-            } else {
-                res.backing_flags.set_pending_cpu_image_dirty();
+        if res.desc.dimension == D3D12_RESOURCE_DIMENSION_BUFFER {
+            if let Some(gpu_buffer) = res.gpu_buffer {
+                invalidated_buffers.extend([gpu_buffer]);
             }
+        } else if let Some(gpu_image) = res.gpu_image {
+            let sync = dev.image_sync.entry(gpu_image).or_default();
+            sync.cpu_image_dirty = true;
+            sync.heap_unreadable_checked = false;
+            sync.dirty_generation = sync.dirty_generation.wrapping_add(1);
+            sync.last_uma_image_digest = None;
+        } else {
+            res.backing_flags.set_pending_cpu_image_dirty();
+        }
+    }
+    for (entry, _) in dev.va_map.all_entries() {
+        if let Some(gpu_buffer) = entry.buffer
+            && range_overlaps_spans(entry.base_va, entry.size, spans)
+        {
+            invalidated_buffers.extend([gpu_buffer]);
+        }
+    }
+    for span in dev.raw_uma_heap_buffers.spans() {
+        if range_overlaps_spans(span.base_va, span.byte_size, spans) {
+            invalidated_buffers.extend([span.buffer]);
+        }
+    }
+    for gpu_buffer in invalidated_buffers {
+        let sync = dev.buffer_sync.entry(gpu_buffer).or_default();
+        sync.dirty_generation = sync.dirty_generation.wrapping_add(1);
+        if !sync.page_digests.is_empty() {
+            sync.page_digests = Arc::default();
         }
     }
 }
 
-pub(crate) fn queue_copy_page_mappings_batch_x(
+struct PreparedPageMappingCopy {
+    handle: u64,
+    dev_handle: u64,
+    num_batches: u32,
+    pool_va: u64,
+    pool_pages: u32,
+    parsed: Vec<ParsedBatch>,
+    spans: Vec<(u64, u64)>,
+    store: Arc<dyn PhysicalPageStore>,
+    write_seq: u64,
+    write_wait: Option<ReplyReceiver<()>>,
+}
+
+impl PreparedPageMappingCopy {
+    fn finish(self, inner: &D3D12XInner) -> ComCallOutcome {
+        if let Some(notify) = self.write_wait
+            && let Err(err) = notify.recv()
+            && !matches!(err, AskError::ActorStopped)
+        {
+            eprintln!(
+                "uvr-hle-d3d12x: failed waiting for WriteValue seq {}: {err}",
+                self.write_seq
+            );
+        }
+        let mut typed_batches = Vec::new();
+        if typed_batches.try_reserve_exact(self.parsed.len()).is_err() {
+            return com_err(&D3D12XError::OutOfMemory);
+        }
+        for batch in &self.parsed {
+            typed_batches.push(PageMappingBatch {
+                destination_va: batch.destination_va,
+                ranges: &batch.ranges,
+            });
+        }
+
+        let copy_res = self
+            .store
+            .copy_page_mappings(self.pool_va, self.pool_pages, &typed_batches);
+        let invalidate_res = inner
+            .tables
+            .invalidate_remapped_uma_resources(self.dev_handle, self.spans);
+        if let Err(err) = copy_res {
+            eprintln!("uvr-hle-d3d12x: CopyPageMappingsBatchX failed: {err}");
+            if let Err(inv_err) = invalidate_res {
+                eprintln!(
+                    "uvr-hle-d3d12x: failed invalidating UMA resources after remap error: {inv_err}"
+                );
+            }
+            if matches!(
+                err,
+                RuntimeError::Api {
+                    status: ApiStatus::Fault,
+                    ..
+                }
+            ) {
+                return com_err(&D3D12XError::RuntimeFault);
+            }
+            return com_ok(HRESULT_E_INVALIDARG);
+        }
+        if let Err(err) = invalidate_res {
+            return com_err(&err);
+        }
+        inner.record_dx_metric(DxMetricKind::PageMappingBatch, u64::from(self.num_batches));
+        inner.record_dx_trace(
+            "CopyPageMappingsBatchX",
+            self.handle,
+            u64::from(self.num_batches),
+            self.pool_va,
+            u64::from(self.pool_pages),
+        );
+        com_ok(HRESULT_S_OK)
+    }
+}
+
+fn begin_copy_page_mappings_batch_x(
     inner: &D3D12XInner,
     handle: u64,
     args: &[u64],
-) -> ComCallOutcome {
-    let dev_handle = match inner.tables.lookup_queue_device(handle) {
-        Ok(dev_handle) => dev_handle,
-        Err(err) => return com_err(&err),
-    };
+) -> Result<PreparedPageMappingCopy, ComCallOutcome> {
+    let dev_handle = inner
+        .tables
+        .lookup_queue_device(handle)
+        .map_err(|err| com_err(&err))?;
 
     let num_batches = arg_u32_at(args, 0).unwrap_or(0);
     let batches_ptr = args.get(1).copied().unwrap_or(0);
@@ -197,62 +302,61 @@ pub(crate) fn queue_copy_page_mappings_batch_x(
     let pool_pages = arg_u32_at(args, 3).unwrap_or(0);
 
     if num_batches == 0 {
-        return com_ok(HRESULT_S_OK);
+        return Err(com_ok(HRESULT_S_OK));
     }
     if batches_ptr == 0 {
-        return com_ok(HRESULT_E_INVALIDARG);
+        return Err(com_ok(HRESULT_E_INVALIDARG));
     }
 
     let parsed = match read_batches(num_batches, batches_ptr) {
         Ok(batches) => batches,
-        Err(D3D12XError::InvalidArgument) => return com_ok(HRESULT_E_INVALIDARG),
-        Err(err) => return com_err(&err),
+        Err(D3D12XError::InvalidArgument) => return Err(com_ok(HRESULT_E_INVALIDARG)),
+        Err(err) => return Err(com_err(&err)),
     };
 
     let Some(store) = inner.physical_page_store() else {
-        return com_err(&D3D12XError::NotImplemented);
+        return Err(com_err(&D3D12XError::NotImplemented));
     };
-    let mut typed_batches = Vec::new();
-    if typed_batches.try_reserve_exact(parsed.len()).is_err() {
-        return com_err(&D3D12XError::OutOfMemory);
+    let mut spans = Vec::new();
+    if spans.try_reserve_exact(parsed.len()).is_err() {
+        return Err(com_err(&D3D12XError::OutOfMemory));
     }
     for batch in &parsed {
-        typed_batches.push(PageMappingBatch {
-            destination_va: batch.destination_va,
-            ranges: &batch.ranges,
-        });
+        spans.push((batch.destination_va, batch.span_end));
     }
-    if let Err(err) = store.copy_page_mappings(pool_va, pool_pages, &typed_batches) {
-        eprintln!("uvr-hle-d3d12x: CopyPageMappingsBatchX failed: {err}");
-        if matches!(
-            err,
-            RuntimeError::Api {
-                status: ApiStatus::Fault,
-                ..
-            }
-        ) {
-            return com_err(&D3D12XError::RuntimeFault);
-        }
-        return com_ok(HRESULT_E_INVALIDARG);
-    }
-
-    let spans: Vec<(u64, u64)> = parsed
-        .iter()
-        .map(|batch| (batch.destination_va, batch.span_end))
-        .collect();
-    if let Err(err) = inner
+    let write_seq = inner
         .tables
-        .invalidate_remapped_uma_images(dev_handle, spans)
-    {
-        return com_err(&err);
-    }
-    inner.record_dx_metric(DxMetricKind::PageMappingBatch, u64::from(num_batches));
-    inner.record_dx_trace(
-        "CopyPageMappingsBatchX",
+        .get_queue_write_seq(handle)
+        .map_err(|err| com_err(&err))?;
+    let write_wait = inner.register_write_seq_wait(write_seq);
+    Ok(PreparedPageMappingCopy {
         handle,
-        u64::from(num_batches),
+        dev_handle,
+        num_batches,
         pool_va,
-        u64::from(pool_pages),
-    );
-    com_ok(HRESULT_S_OK)
+        pool_pages,
+        parsed,
+        spans,
+        store,
+        write_seq,
+        write_wait,
+    })
 }
+
+pub(crate) fn queue_copy_page_mappings_batch_x(
+    inner: &D3D12XInner,
+    handle: u64,
+    args: &[u64],
+) -> ComCallOutcome {
+    match begin_copy_page_mappings_batch_x(inner, handle, args) {
+        Ok(prepared) => prepared.finish(inner),
+        Err(outcome) => outcome,
+    }
+}
+
+#[cfg(test)]
+#[path = "tests_page_mapping_invalidation.rs"]
+mod invalidation_tests;
+#[cfg(test)]
+#[path = "tests_page_mapping_ordering.rs"]
+mod ordering_tests;

@@ -90,13 +90,13 @@ impl D3D12TablesHandle {
         })?
     }
 
-    pub(crate) fn invalidate_remapped_uma_images(
+    pub(crate) fn invalidate_remapped_uma_resources(
         &self,
         dev_handle: u64,
         spans: Vec<(u64, u64)>,
     ) -> Result<(), D3D12XError> {
         self.ask(|reply| {
-            TablesMsg::Queue(Box::new(QueueTablesMsg::InvalidateRemappedUmaImages {
+            TablesMsg::Queue(Box::new(QueueTablesMsg::InvalidateRemappedUmaResources {
                 dev_handle,
                 spans,
                 reply,

@@ -63,7 +63,7 @@ impl MockPageStore {
         });
     }
 
-    fn set_fail_copy(&self, fail: bool) {
+    pub(crate) fn set_fail_copy(&self, fail: bool) {
         self.state.modify(|g| {
             let mut next = g.clone();
             next.fail_copy = fail;

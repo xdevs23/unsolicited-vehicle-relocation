@@ -15,7 +15,7 @@ use crate::fence_com::{
 use crate::queue_com::{
     queue_invoke_object_slot_on_tables, queue_signal_on_tables, queue_wait_on_tables,
 };
-use crate::queue_page_mappings::invalidate_remapped_uma_image_digests_on_tables;
+use crate::queue_page_mappings::invalidate_remapped_uma_resources_on_tables;
 use crate::queue_present::prepare_present_on_tables;
 use crate::queue_submit::{
     collect_execute_command_lists_on_tables, commit_submitted_state_on_tables,
@@ -115,16 +115,12 @@ impl D3D12TablesActor {
                     .ok_or(D3D12XError::UnknownHandle { handle });
                 reply.send(res);
             }
-            QueueTablesMsg::InvalidateRemappedUmaImages {
+            QueueTablesMsg::InvalidateRemappedUmaResources {
                 dev_handle,
                 spans,
                 reply,
             } => {
-                invalidate_remapped_uma_image_digests_on_tables(
-                    &mut self.tables,
-                    dev_handle,
-                    &spans,
-                );
+                invalidate_remapped_uma_resources_on_tables(&mut self.tables, dev_handle, &spans);
                 reply.send(());
             }
             QueueTablesMsg::PreparePresent {

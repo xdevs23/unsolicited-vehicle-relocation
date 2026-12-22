@@ -3,7 +3,10 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 
-use uvr_actor::{Actor, ActorHandle, Flow, Intake, OnceInit, SendError, WaitError, spawn};
+use uvr_actor::{
+    Actor, ActorHandle, AskError, Flow, Intake, OnceInit, ReplyReceiver, ReplySender, SendError,
+    WaitError, reply_channel, spawn,
+};
 use uvr_gfx_core::{GfxError, GraphicsDevice, SubmissionTicket};
 
 use crate::fence_com::apply_completed_gpu_signal;
@@ -59,8 +62,79 @@ impl Actor for FenceWorkerActor {
     }
 }
 
+enum WriteSeqWaiterMsg {
+    Register {
+        target_seq: u64,
+        reply: ReplySender<Option<ReplyReceiver<()>>>,
+    },
+    Notify,
+}
+
+struct WriteSeqWaiterActor {
+    fence_sync: FenceSyncFlags,
+    waiters: Vec<(u64, ReplySender<()>)>,
+}
+
+impl WriteSeqWaiterActor {
+    fn flush_ready(&mut self) {
+        if self.waiters.is_empty() {
+            return;
+        }
+        let shut_down = self.fence_sync.is_shut_down();
+        let completed = self.fence_sync.completed_write_seq();
+        let existing = std::mem::take(&mut self.waiters);
+        for (target_seq, reply) in existing {
+            if shut_down || completed >= target_seq {
+                reply.send(());
+            } else {
+                self.waiters.push((target_seq, reply));
+            }
+        }
+    }
+}
+
+impl Actor for WriteSeqWaiterActor {
+    type Message = WriteSeqWaiterMsg;
+
+    fn handle(&mut self, msg: Self::Message) -> Flow {
+        match msg {
+            WriteSeqWaiterMsg::Register { target_seq, reply } => {
+                if self.fence_sync.is_shut_down()
+                    || !self.fence_sync.has_pending_write_values(target_seq)
+                {
+                    reply.send(None);
+                } else {
+                    let (tx, rx) = reply_channel();
+                    self.waiters.push((target_seq, tx));
+                    reply.send(Some(rx));
+                }
+            }
+            WriteSeqWaiterMsg::Notify => {
+                self.flush_ready();
+                if self.fence_sync.is_shut_down() {
+                    return Flow::Stop;
+                }
+            }
+        }
+        Flow::Continue
+    }
+
+    fn on_stop(&mut self) {
+        self.waiters.clear();
+    }
+}
+
+fn wait_actor_stopped<M: Send + 'static>(handle: &ActorHandle<M>, label: &str) {
+    if let Err(err) = handle.wait_stopped()
+        && !matches!(err, WaitError::SelfCall)
+    {
+        eprintln!("uvr-hle-d3d12x: {label} actor shutdown wait failed: {err}");
+    }
+}
+
 pub(crate) struct GpuFenceCompletionWorker {
     actor: OnceInit<ActorHandle<GpuCompletionJob>>,
+    write_waiter: OnceInit<ActorHandle<WriteSeqWaiterMsg>>,
     next_write_seq: AtomicU64,
     fence_sync: FenceSyncFlags,
 }
@@ -70,6 +144,7 @@ impl GpuFenceCompletionWorker {
     pub(crate) fn new(fence_sync: FenceSyncFlags) -> Self {
         Self {
             actor: OnceInit::new(),
+            write_waiter: OnceInit::new(),
             next_write_seq: AtomicU64::new(0),
             fence_sync,
         }
@@ -117,11 +192,64 @@ impl GpuFenceCompletionWorker {
             EnqueueOutcome::Enqueued(seq) => seq,
             EnqueueOutcome::Shutdown => None,
             EnqueueOutcome::ShutdownAdvanced => {
+                self.notify_write_seq_waiters();
                 inner.notify_fences();
                 None
             }
             EnqueueOutcome::Fallback(fallback) => {
                 run_fallback(inner, fallback);
+                None
+            }
+        }
+    }
+
+    pub(crate) fn notify_write_seq_waiters(&self) {
+        std::sync::atomic::fence(Ordering::SeqCst);
+        if let Some(handle) = self.write_waiter.get()
+            && let Err(err) = handle.tell(WriteSeqWaiterMsg::Notify)
+            && !matches!(err, SendError::ActorStopped(_))
+        {
+            eprintln!("uvr-hle-d3d12x: failed notifying WriteValue waiters: {err}");
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn register_write_seq_wait(&self, target_seq: u64) -> Option<ReplyReceiver<()>> {
+        if target_seq == 0 || !self.fence_sync.has_pending_write_values(target_seq) {
+            return None;
+        }
+        if self.fence_sync.is_shut_down() {
+            return None;
+        }
+        let handle = match self.write_waiter.get_or_try_init(|| {
+            let actor = WriteSeqWaiterActor {
+                fence_sync: self.fence_sync.clone(),
+                waiters: Vec::new(),
+            };
+            spawn("uvr-d3d12-write-wait", Intake::unbounded(), actor)
+        }) {
+            Ok(handle) => handle,
+            Err(err) => {
+                eprintln!("uvr-hle-d3d12x: failed to spawn WriteValue waiter actor: {err}");
+                return None;
+            }
+        };
+        std::sync::atomic::fence(Ordering::SeqCst);
+        if self.fence_sync.is_shut_down() {
+            handle.stop();
+            wait_actor_stopped(handle, "WriteValue waiter");
+            return None;
+        }
+        if !self.fence_sync.has_pending_write_values(target_seq) {
+            return None;
+        }
+        match handle.ask(|reply| WriteSeqWaiterMsg::Register { target_seq, reply }) {
+            Ok(waiter) => waiter,
+            Err(AskError::ActorStopped) => None,
+            Err(err) => {
+                eprintln!(
+                    "uvr-hle-d3d12x: failed registering WriteValue wait for seq {target_seq}: {err}"
+                );
                 None
             }
         }
@@ -177,11 +305,7 @@ impl GpuFenceCompletionWorker {
         };
         if self.fence_sync.is_shut_down() {
             handle.stop();
-            if let Err(err) = handle.wait_stopped()
-                && !matches!(err, WaitError::SelfCall)
-            {
-                eprintln!("uvr-hle-d3d12x: fence worker actor shutdown wait failed: {err}");
-            }
+            wait_actor_stopped(handle, "fence worker");
             return EnqueueOutcome::Shutdown;
         }
         self.enqueue_on_handle(handle, job)
@@ -189,17 +313,21 @@ impl GpuFenceCompletionWorker {
 
     pub(crate) fn shutdown(&self, on_first_shutdown: impl FnOnce()) {
         let first_shutdown = self.fence_sync.mark_shut_down();
+        std::sync::atomic::fence(Ordering::SeqCst);
         if let Some(handle) = self.actor.get() {
+            handle.stop();
+        }
+        if let Some(handle) = self.write_waiter.get() {
             handle.stop();
         }
         if first_shutdown {
             on_first_shutdown();
         }
-        if let Some(handle) = self.actor.get()
-            && let Err(err) = handle.wait_stopped()
-            && !matches!(err, WaitError::SelfCall)
-        {
-            eprintln!("uvr-hle-d3d12x: fence worker actor shutdown wait failed: {err}");
+        if let Some(handle) = self.actor.get() {
+            wait_actor_stopped(handle, "fence worker");
+        }
+        if let Some(handle) = self.write_waiter.get() {
+            wait_actor_stopped(handle, "WriteValue waiter");
         }
     }
 }

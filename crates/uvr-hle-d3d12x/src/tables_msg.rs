@@ -292,7 +292,7 @@ pub(crate) enum QueueTablesMsg {
         handle: u64,
         reply: ReplySender<Result<u64, D3D12XError>>,
     },
-    InvalidateRemappedUmaImages {
+    InvalidateRemappedUmaResources {
         dev_handle: u64,
         spans: Vec<(u64, u64)>,
         reply: ReplySender<()>,
