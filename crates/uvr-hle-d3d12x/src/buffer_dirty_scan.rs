@@ -1,6 +1,15 @@
 // SPDX-License-Identifier: MIT
 
 use uvr_guest_mem::PageDirtyTracker;
+use uvr_runtime_core::WrittenVirtualRanges;
+
+use super::alias::{
+    AliasSync, ResolvedAliasMode, apply_alias_expand_result, apply_alias_sync,
+    collect_and_rearm_alias_dirty, subtract_va_ranges,
+};
+use super::spans::{overlaps_sorted, push_sorted_va_overlaps};
+use super::{DirtyTrackLogState, DirtyVaRangeScan};
+use crate::buffer_page_sync::coalesce_page_ranges;
 
 const MAX_SCAN_CLUSTER_GAP_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_SCAN_WINDOW_BYTES: u64 = 256 * 1024 * 1024;
@@ -107,4 +116,173 @@ pub(super) fn scan_va_clusters(
         cluster_start = cluster_end;
     }
     discovered_splits
+}
+
+pub(super) enum ScanVaRangeStep {
+    Ready(Option<DirtyVaRangeScan>),
+    NeedsAliasExpand {
+        expand_id: u64,
+        dirty_alias_vas: Vec<(u64, u64)>,
+        heap_scan_failed: bool,
+        end_va: u64,
+    },
+}
+
+fn collect_va_range_scan(
+    log: &DirtyTrackLogState,
+    start_va: u64,
+    end_va: u64,
+    since_epoch: u64,
+    aliased_ranges: Option<&[(u64, u64)]>,
+) -> Option<DirtyVaRangeScan> {
+    if since_epoch < log.min_retained_epoch || since_epoch > log.current_epoch {
+        return None;
+    }
+    let current_epoch = log.current_epoch;
+    let mut overlapping = Vec::new();
+    if since_epoch < current_epoch {
+        for entry in log.epochs.iter().rev() {
+            if entry.epoch <= since_epoch {
+                break;
+            }
+            push_sorted_va_overlaps(&mut overlapping, &entry.ranges, start_va, end_va);
+        }
+    }
+    match aliased_ranges {
+        None => overlapping.push((start_va, end_va)),
+        Some(aliased) => {
+            push_sorted_va_overlaps(&mut overlapping, aliased, start_va, end_va);
+        }
+    }
+    coalesce_page_ranges(&mut overlapping);
+    Some((current_epoch, overlapping))
+}
+
+pub(super) fn scan_va_range_since_start(
+    page_tracker: &PageDirtyTracker,
+    log: &mut DirtyTrackLogState,
+    start_va: u64,
+    byte_len: u64,
+    since_epoch: u64,
+    xmem_sync: Option<WrittenVirtualRanges>,
+    alias_sync: AliasSync,
+) -> ScanVaRangeStep {
+    log.apply_xmem_sync(xmem_sync);
+    let alias_mode = apply_alias_sync(page_tracker, log, alias_sync);
+    let Some(aligned) = PageDirtyTracker::align_page_range(start_va, byte_len) else {
+        return ScanVaRangeStep::Ready(None);
+    };
+    let Some(end_va) = start_va.checked_add(byte_len) else {
+        return ScanVaRangeStep::Ready(None);
+    };
+    let (heap_dirty, heap_scan_failed) =
+        if let Some(dirty) = page_tracker.scan_dirty_and_rearm(start_va, byte_len) {
+            log.record_ranges(&dirty);
+            (dirty, false)
+        } else {
+            log.record_ranges(&[aligned]);
+            (vec![aligned], true)
+        };
+    match alias_mode {
+        ResolvedAliasMode::Legacy(aliased_ranges) => {
+            if heap_scan_failed {
+                return ScanVaRangeStep::Ready(None);
+            }
+            ScanVaRangeStep::Ready(collect_va_range_scan(
+                log,
+                start_va,
+                end_va,
+                since_epoch,
+                aliased_ranges.as_deref(),
+            ))
+        }
+        ResolvedAliasMode::FallbackAll => {
+            if heap_scan_failed {
+                return ScanVaRangeStep::Ready(None);
+            }
+            ScanVaRangeStep::Ready(collect_va_range_scan(
+                log,
+                start_va,
+                end_va,
+                since_epoch,
+                Some(&log.alias.unarmed_alias_ranges),
+            ))
+        }
+        ResolvedAliasMode::Tracked { newly_added } => {
+            let heap_overlaps_alias =
+                overlaps_sorted(&log.alias.armed_alias_ranges, aligned.0, aligned.1)
+                    || overlaps_sorted(&log.alias.unarmed_alias_ranges, aligned.0, aligned.1);
+            let mut scanned_dirty = heap_dirty;
+            let mut fallback_vas = Vec::new();
+            if heap_overlaps_alias && !log.alias.armed_alias_ranges.is_empty() {
+                let alias_scan_vas = subtract_va_ranges(&log.alias.armed_alias_ranges, &[aligned]);
+                if !alias_scan_vas.is_empty() {
+                    let mut alias_scanned = Vec::new();
+                    let discovered_splits = scan_va_clusters(
+                        page_tracker,
+                        &alias_scan_vas,
+                        &log.non_wp_split_vas,
+                        &mut alias_scanned,
+                        &mut fallback_vas,
+                    );
+                    for split_va in discovered_splits {
+                        log.record_non_wp_split(split_va);
+                    }
+                    coalesce_page_ranges(&mut fallback_vas);
+                    log.record_ranges(&alias_scanned);
+                    log.record_ranges(&fallback_vas);
+                    scanned_dirty.extend(alias_scanned);
+                }
+            }
+            let dirty_alias_vas = collect_and_rearm_alias_dirty(
+                page_tracker,
+                log,
+                newly_added,
+                &scanned_dirty,
+                &fallback_vas,
+                heap_overlaps_alias,
+            );
+            if !dirty_alias_vas.is_empty() {
+                let expand_id = log.alias.register_pending_expand(dirty_alias_vas.clone());
+                return ScanVaRangeStep::NeedsAliasExpand {
+                    expand_id,
+                    dirty_alias_vas,
+                    heap_scan_failed,
+                    end_va,
+                };
+            }
+            if heap_scan_failed {
+                return ScanVaRangeStep::Ready(None);
+            }
+            ScanVaRangeStep::Ready(collect_va_range_scan(
+                log,
+                start_va,
+                end_va,
+                since_epoch,
+                Some(&log.alias.unarmed_alias_ranges),
+            ))
+        }
+    }
+}
+
+pub(super) fn scan_va_range_since_finish(
+    log: &mut DirtyTrackLogState,
+    start_va: u64,
+    end_va: u64,
+    since_epoch: u64,
+    expand_id: u64,
+    expanded: Option<Vec<(u64, u64)>>,
+    heap_scan_failed: bool,
+) -> Option<DirtyVaRangeScan> {
+    apply_alias_expand_result(log, expand_id, expanded);
+    if heap_scan_failed {
+        return None;
+    }
+    collect_va_range_scan(
+        log,
+        start_va,
+        end_va,
+        since_epoch,
+        Some(&log.alias.unarmed_alias_ranges),
+    )
 }

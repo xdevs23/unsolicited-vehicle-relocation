@@ -11,7 +11,9 @@ use uvr_gfx_core::{BufferHandle, GraphicsDevice};
 use uvr_guest_mem::PageDirtyTracker;
 
 #[cfg(target_os = "linux")]
-use super::plan::{LiveUmaRunInput, PlannedSubRun, plan_live_uma_on_actor};
+use super::alias::AliasSync;
+#[cfg(target_os = "linux")]
+use super::plan::{LiveUmaRunInput, PlanLiveUmaStep, PlannedSubRun, plan_live_uma_start};
 #[cfg(target_os = "linux")]
 use super::{ArmedPageSpan, DirtyTrackLogState, UmaDirtyTracker, update_armed_spans};
 #[cfg(target_os = "linux")]
@@ -137,6 +139,20 @@ fn assert_dirty_set(
 }
 
 #[cfg(target_os = "linux")]
+fn run_plan_ready(
+    page_tracker: &PageDirtyTracker,
+    log: &mut DirtyTrackLogState,
+    runs: Vec<LiveUmaRunInput>,
+) -> HashMap<(usize, usize), Vec<PlannedSubRun>> {
+    match plan_live_uma_start(page_tracker, log, runs, None, AliasSync::None) {
+        PlanLiveUmaStep::Ready(plan) => plan,
+        PlanLiveUmaStep::NeedsAliasExpand { .. } => {
+            panic!("unexpected alias expand without page store")
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
 #[test]
 fn wide_window_coalesces_armed_buffers_across_unmapped_gaps() {
     let Some(page_tracker) = PageDirtyTracker::new() else {
@@ -167,23 +183,11 @@ fn wide_window_coalesces_armed_buffers_across_unmapped_gaps() {
         })
         .collect();
 
-    let plan1 = plan_live_uma_on_actor(
-        &page_tracker,
-        &mut log,
-        &build_live_runs(&specs, &armed_map),
-        None,
-        Some(Vec::new()),
-    );
+    let plan1 = run_plan_ready(&page_tracker, &mut log, build_live_runs(&specs, &armed_map));
     apply_plan_commits(&mut armed_map, &plan1);
     assert_eq!(log.non_wp_split_vas, Vec::new());
 
-    let plan2 = plan_live_uma_on_actor(
-        &page_tracker,
-        &mut log,
-        &build_live_runs(&specs, &armed_map),
-        None,
-        Some(Vec::new()),
-    );
+    let plan2 = run_plan_ready(&page_tracker, &mut log, build_live_runs(&specs, &armed_map));
     assert_dirty_set(&plan2, specs.len(), &[], sync_pages_per_os, true);
     assert_eq!(log.non_wp_split_vas, Vec::new());
 
@@ -191,13 +195,7 @@ fn wide_window_coalesces_armed_buffers_across_unmapped_gaps() {
     pages.write_page(4, &vec![0xA4; page_bytes]);
     pages.write_page(8, &vec![0xA8; page_bytes]);
 
-    let plan3 = plan_live_uma_on_actor(
-        &page_tracker,
-        &mut log,
-        &build_live_runs(&specs, &armed_map),
-        None,
-        Some(Vec::new()),
-    );
+    let plan3 = run_plan_ready(&page_tracker, &mut log, build_live_runs(&specs, &armed_map));
     assert_dirty_set(&plan3, specs.len(), &[0, 2, 4], sync_pages_per_os, true);
     assert_eq!(log.non_wp_split_vas, Vec::new());
 }
@@ -232,24 +230,12 @@ fn wide_window_binary_splits_around_unarmed_vma_without_false_fallbacks() {
         })
         .collect();
 
-    let plan1 = plan_live_uma_on_actor(
-        &page_tracker,
-        &mut log,
-        &build_live_runs(&specs, &armed_map),
-        None,
-        Some(Vec::new()),
-    );
+    let plan1 = run_plan_ready(&page_tracker, &mut log, build_live_runs(&specs, &armed_map));
     apply_plan_commits(&mut armed_map, &plan1);
 
     pages.write_page(0, &vec![0xB0; page_bytes]);
     pages.write_page(6, &vec![0xB6; page_bytes]);
-    let plan2 = plan_live_uma_on_actor(
-        &page_tracker,
-        &mut log,
-        &build_live_runs(&specs, &armed_map),
-        None,
-        Some(Vec::new()),
-    );
+    let plan2 = run_plan_ready(&page_tracker, &mut log, build_live_runs(&specs, &armed_map));
     assert_dirty_set(&plan2, specs.len(), &[0, 3], sync_pages_per_os, true);
     apply_plan_commits(&mut armed_map, &plan2);
 
@@ -260,13 +246,7 @@ fn wide_window_binary_splits_around_unarmed_vma_without_false_fallbacks() {
 
     pages.write_page(2, &vec![0xC2; page_bytes]);
     pages.write_page(4, &vec![0xC4; page_bytes]);
-    let plan3 = plan_live_uma_on_actor(
-        &page_tracker,
-        &mut log,
-        &build_live_runs(&specs, &armed_map),
-        None,
-        Some(Vec::new()),
-    );
+    let plan3 = run_plan_ready(&page_tracker, &mut log, build_live_runs(&specs, &armed_map));
     assert_dirty_set(&plan3, specs.len(), &[1, 2], sync_pages_per_os, true);
 
     let extra_va = pages.addr() + 3 * page_u64;

@@ -217,7 +217,7 @@ impl PhysicalPageStore for CountingLivePageStore {
     }
 }
 
-pub(super) fn resolve_and_commit(
+pub(crate) fn resolve_and_commit(
     tables: &mut ObjectTables,
     dev_handle: u64,
     ops: &[RecordedCmdOp],
@@ -464,4 +464,12 @@ fn default_physical_page_store_methods_force_conservative_fallback() {
         Ok((7, None))
     ));
     assert!(matches!(store.aliased_virtual_ranges(), Ok(None)));
+    assert!(matches!(
+        store.aliased_virtual_ranges_versioned(0),
+        Ok(None)
+    ));
+    assert!(matches!(
+        store.expand_aliased_dirty_ranges(&[(0x1000, 0x2000)]),
+        Ok(None)
+    ));
 }

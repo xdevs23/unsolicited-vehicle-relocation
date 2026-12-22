@@ -787,6 +787,7 @@ dependencies = [
  "uvr-gfx-core",
  "uvr-gfx10-desc",
  "uvr-guest-mem",
+ "uvr-hle-xmem",
  "uvr-registry-core",
  "uvr-runtime-core",
 ]

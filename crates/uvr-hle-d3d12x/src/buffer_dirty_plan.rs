@@ -7,15 +7,17 @@ use uvr_gfx_core::BufferHandle;
 use uvr_guest_mem::PageDirtyTracker;
 use uvr_runtime_core::{PhysicalPageStore, WrittenVirtualRanges};
 
+use super::alias::{
+    AliasSync, ResolvedAliasMode, apply_alias_expand_result, apply_alias_sync,
+    collect_and_rearm_alias_dirty,
+};
 use super::scan::scan_va_clusters;
-use super::spans::{normalize_va_ranges, overlaps_sorted, push_sorted_overlaps};
+use super::spans::{collect_dirty_pages_for_sub_run, overlaps_sorted, sub_run_va_bounds};
 use super::{
     ArmedPageSpan, BufferArmedCommit, DirtyTrackLogState, RunCoverage, UmaDirtyTracker,
     split_run_by_armed,
 };
-use crate::buffer_page_sync::{
-    BUFFER_SYNC_PAGE_SIZE, BufferFlushCandidate, BufferRunData, coalesce_page_ranges,
-};
+use crate::buffer_page_sync::{BufferFlushCandidate, BufferRunData, coalesce_page_ranges};
 use crate::error::D3D12XError;
 
 const CLEAN_EPOCH_REFRESH_LAG: u64 = 64;
@@ -56,50 +58,6 @@ struct ArmTarget {
     plan_idx: usize,
     flag_idx: usize,
     aligned: (u64, u64),
-}
-
-fn sub_run_va_bounds(
-    base_addr: u64,
-    byte_size: u64,
-    start_page: u64,
-    end_page: u64,
-) -> Option<(u64, u64)> {
-    let aligned_start = start_page.checked_mul(BUFFER_SYNC_PAGE_SIZE)?;
-    let aligned_end = end_page
-        .saturating_mul(BUFFER_SYNC_PAGE_SIZE)
-        .min(byte_size);
-    if aligned_end <= aligned_start {
-        return None;
-    }
-    let va_start = base_addr.checked_add(aligned_start)?;
-    let va_end = base_addr.checked_add(aligned_end)?;
-    Some((va_start, va_end))
-}
-
-fn collect_dirty_pages_for_sub_run(
-    log: &DirtyTrackLogState,
-    synced_epoch: u64,
-    base_addr: u64,
-    va_bounds: (u64, u64),
-    page_bounds: (u64, u64),
-    aliased_ranges: &[(u64, u64)],
-) -> Vec<(u64, u64)> {
-    let mut dirty = Vec::new();
-    for entry in log.epochs.iter().rev() {
-        if entry.epoch <= synced_epoch {
-            break;
-        }
-        push_sorted_overlaps(&mut dirty, &entry.ranges, base_addr, va_bounds, page_bounds);
-    }
-    push_sorted_overlaps(
-        &mut dirty,
-        aliased_ranges,
-        base_addr,
-        va_bounds,
-        page_bounds,
-    );
-    coalesce_page_ranges(&mut dirty);
-    dirty
 }
 
 fn collect_armed_coverages(
@@ -351,23 +309,41 @@ fn build_sub_run_plans(
     planned
 }
 
-pub(super) fn plan_live_uma_on_actor(
+pub(super) struct PendingLiveUmaPlan {
+    runs: Vec<LiveUmaRunInput>,
+    pending_plans: Vec<PendingRunArmPlan>,
+}
+
+pub(super) enum PlanLiveUmaStep {
+    Ready(HashMap<(usize, usize), Vec<PlannedSubRun>>),
+    NeedsAliasExpand {
+        pending: PendingLiveUmaPlan,
+        expand_id: u64,
+        dirty_alias_vas: Vec<(u64, u64)>,
+    },
+}
+
+pub(super) fn plan_live_uma_start(
     page_tracker: &PageDirtyTracker,
     log: &mut DirtyTrackLogState,
-    runs: &[LiveUmaRunInput],
+    runs: Vec<LiveUmaRunInput>,
     xmem_sync: Option<WrittenVirtualRanges>,
-    mut aliased_ranges: Option<Vec<(u64, u64)>>,
-) -> HashMap<(usize, usize), Vec<PlannedSubRun>> {
+    alias_sync: AliasSync,
+) -> PlanLiveUmaStep {
     log.apply_xmem_sync(xmem_sync);
     if runs.is_empty() {
-        return HashMap::new();
+        return PlanLiveUmaStep::Ready(HashMap::new());
     }
-    if let Some(ref mut aliased) = aliased_ranges {
-        normalize_va_ranges(aliased);
-    }
-    let (coverages, scan_vas) = collect_armed_coverages(runs, log.min_retained_epoch);
+    let alias_mode = apply_alias_sync(page_tracker, log, alias_sync);
+    let (coverages, mut scan_vas) = collect_armed_coverages(&runs, log.min_retained_epoch);
     if coverages.is_empty() {
-        return HashMap::new();
+        return PlanLiveUmaStep::Ready(HashMap::new());
+    }
+
+    let use_alias_tracking = matches!(alias_mode, ResolvedAliasMode::Tracked { .. });
+    if use_alias_tracking && !log.alias.armed_alias_ranges.is_empty() {
+        scan_vas.extend_from_slice(&log.alias.armed_alias_ranges);
+        coalesce_page_ranges(&mut scan_vas);
     }
 
     let mut scanned_dirty = Vec::new();
@@ -386,18 +362,67 @@ pub(super) fn plan_live_uma_on_actor(
     log.record_ranges(&scanned_dirty);
     log.record_ranges(&fallback_vas);
 
+    let (dirty_alias_vas, legacy_ranges) = match alias_mode {
+        ResolvedAliasMode::Tracked { newly_added } => (
+            collect_and_rearm_alias_dirty(
+                page_tracker,
+                log,
+                newly_added,
+                &scanned_dirty,
+                &fallback_vas,
+                true,
+            ),
+            None,
+        ),
+        ResolvedAliasMode::Legacy(ranges) => (Vec::new(), Some(ranges)),
+        ResolvedAliasMode::FallbackAll => (Vec::new(), None),
+    };
+
     let pre_arm_min_retained = log.min_retained_epoch;
     let (mut pending_plans, attempted_arm_vas) = arm_untracked_sub_runs(
-        runs,
+        &runs,
         coverages,
         page_tracker,
         pre_arm_min_retained,
         &fallback_vas,
     );
     log.record_armed_ranges(&attempted_arm_vas);
-    rearm_overflow_evicted_sub_runs(runs, &mut pending_plans, page_tracker, log);
+    rearm_overflow_evicted_sub_runs(&runs, &mut pending_plans, page_tracker, log);
 
-    build_sub_run_plans(runs, pending_plans, log, aliased_ranges.as_deref())
+    if !dirty_alias_vas.is_empty() {
+        let expand_id = log.alias.register_pending_expand(dirty_alias_vas.clone());
+        return PlanLiveUmaStep::NeedsAliasExpand {
+            pending: PendingLiveUmaPlan {
+                runs,
+                pending_plans,
+            },
+            expand_id,
+            dirty_alias_vas,
+        };
+    }
+
+    let always_dirty = match legacy_ranges {
+        Some(ref ranges) => ranges.as_deref(),
+        None => Some(log.alias.unarmed_alias_ranges.as_slice()),
+    };
+    PlanLiveUmaStep::Ready(build_sub_run_plans(&runs, pending_plans, log, always_dirty))
+}
+
+pub(super) fn plan_live_uma_finish(
+    page_tracker: &PageDirtyTracker,
+    log: &mut DirtyTrackLogState,
+    mut pending: PendingLiveUmaPlan,
+    expand_id: u64,
+    expanded: Option<Vec<(u64, u64)>>,
+) -> HashMap<(usize, usize), Vec<PlannedSubRun>> {
+    apply_alias_expand_result(log, expand_id, expanded);
+    rearm_overflow_evicted_sub_runs(&pending.runs, &mut pending.pending_plans, page_tracker, log);
+    build_sub_run_plans(
+        &pending.runs,
+        pending.pending_plans,
+        log,
+        Some(&log.alias.unarmed_alias_ranges),
+    )
 }
 
 pub(crate) fn plan_live_uma_sub_runs(

@@ -262,3 +262,47 @@ pub(super) fn push_sorted_overlaps(
         }
     }
 }
+
+pub(super) fn sub_run_va_bounds(
+    base_addr: u64,
+    byte_size: u64,
+    start_page: u64,
+    end_page: u64,
+) -> Option<(u64, u64)> {
+    let aligned_start = start_page.checked_mul(BUFFER_SYNC_PAGE_SIZE)?;
+    let aligned_end = end_page
+        .saturating_mul(BUFFER_SYNC_PAGE_SIZE)
+        .min(byte_size);
+    if aligned_end <= aligned_start {
+        return None;
+    }
+    let va_start = base_addr.checked_add(aligned_start)?;
+    let va_end = base_addr.checked_add(aligned_end)?;
+    Some((va_start, va_end))
+}
+
+pub(super) fn collect_dirty_pages_for_sub_run(
+    log: &super::DirtyTrackLogState,
+    synced_epoch: u64,
+    base_addr: u64,
+    va_bounds: (u64, u64),
+    page_bounds: (u64, u64),
+    aliased_ranges: &[(u64, u64)],
+) -> Vec<(u64, u64)> {
+    let mut dirty = Vec::new();
+    for entry in log.epochs.iter().rev() {
+        if entry.epoch <= synced_epoch {
+            break;
+        }
+        push_sorted_overlaps(&mut dirty, &entry.ranges, base_addr, va_bounds, page_bounds);
+    }
+    push_sorted_overlaps(
+        &mut dirty,
+        aliased_ranges,
+        base_addr,
+        va_bounds,
+        page_bounds,
+    );
+    coalesce_page_ranges(&mut dirty);
+    dirty
+}

@@ -8,9 +8,9 @@ use uvr_gfx_core::{ContentDigest, DrawVariantKey};
 #[cfg(target_os = "linux")]
 use uvr_guest_mem::GuestBuffer;
 
+use super::log::{DIRTY_VA_LOG_MAX_EPOCHS, DirtyTrackLogState};
 #[cfg(target_os = "linux")]
 use super::{ArmedPageSpan, BufferSyncCommits, UmaDirtyTracker, update_armed_spans};
-use super::{DIRTY_VA_LOG_MAX_EPOCHS, DirtyTrackLogState};
 #[cfg(target_os = "linux")]
 use crate::buffer_page_sync::{
     BUFFER_SYNC_PAGE_LEN, BUFFER_SYNC_PAGE_SIZE, BufferFlushCandidate, BufferPageRun,

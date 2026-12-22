@@ -251,6 +251,8 @@ mod tests_submit_pipeline;
 #[forbid(unsafe_code)]
 mod tests_uma_dirty_track;
 #[cfg(test)]
+mod tests_uma_dirty_track_alias;
+#[cfg(test)]
 #[forbid(unsafe_code)]
 mod tests_uma_image_sync;
 #[cfg(test)]

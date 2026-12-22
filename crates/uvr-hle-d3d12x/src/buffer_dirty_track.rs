@@ -1,5 +1,9 @@
 // SPDX-License-Identifier: MIT
 
+#[path = "buffer_dirty_alias.rs"]
+mod alias;
+#[path = "buffer_dirty_log.rs"]
+mod log;
 #[path = "buffer_dirty_plan.rs"]
 mod plan;
 #[path = "buffer_dirty_scan.rs"]
@@ -7,28 +11,25 @@ mod scan;
 #[path = "buffer_dirty_spans.rs"]
 mod spans;
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use uvr_actor::{Actor, ActorHandle, Flow, Intake, OnceInit, ReplySender, spawn};
 use uvr_guest_mem::PageDirtyTracker;
-use uvr_runtime_core::{ApiStatus, PhysicalPageStore, RuntimeError, WrittenVirtualRanges};
+use uvr_runtime_core::{PhysicalPageStore, WrittenVirtualRanges};
 
-use self::plan::{LiveUmaRunInput, plan_live_uma_on_actor};
+use self::alias::{AliasSync, abort_alias_expand, expand_dirty_aliases, query_page_store};
+use self::log::DirtyTrackLogState;
+use self::plan::{
+    LiveUmaRunInput, PendingLiveUmaPlan, PlanLiveUmaStep, plan_live_uma_finish, plan_live_uma_start,
+};
 pub(crate) use self::plan::{PlannedSubRun, plan_live_uma_sub_runs};
+use self::scan::{ScanVaRangeStep, scan_va_range_since_finish, scan_va_range_since_start};
 pub use self::spans::ArmedPageSpan;
 pub(crate) use self::spans::{
     BufferArmedCommit, BufferSyncCommits, RunCoverage, split_run_by_armed, update_armed_spans,
 };
-use self::spans::{
-    intersect_sorted_ranges, normalize_va_ranges, overlaps_sorted, push_sorted_va_overlaps,
-};
-use crate::buffer_page_sync::coalesce_page_ranges;
 use crate::error::D3D12XError;
-
-const DIRTY_VA_LOG_MAX_INTERVALS: usize = 262_144;
-const DIRTY_VA_LOG_MAX_EPOCHS: usize = 4096;
-const MAX_NON_WP_SPLIT_VAS: usize = 1024;
 
 static SHARED_PAGE_TRACKER: OnceInit<Option<Arc<PageDirtyTracker>>> = OnceInit::new();
 
@@ -40,131 +41,9 @@ fn shared_page_tracker() -> Option<Arc<PageDirtyTracker>> {
 
 pub(crate) type DirtyVaRangeScan = (u64, Vec<(u64, u64)>);
 
-pub(super) struct DirtyEpochEntry {
-    pub(super) epoch: u64,
-    pub(super) ranges: Vec<(u64, u64)>,
-}
-
-#[derive(Default)]
-pub(super) struct DirtyTrackLogState {
-    pub(super) xmem_cursor: u64,
-    pub(super) current_epoch: u64,
-    pub(super) min_retained_epoch: u64,
-    pub(super) epochs: VecDeque<DirtyEpochEntry>,
-    pub(super) total_intervals: usize,
-    pub(super) armed_os_ranges: Vec<(u64, u64)>,
-    pub(super) non_wp_split_vas: Vec<u64>,
-}
-
-impl DirtyTrackLogState {
-    fn record_coalesced_ranges(&mut self, merged: Vec<(u64, u64)>) {
-        if merged.is_empty() {
-            return;
-        }
-        let next_epoch = self.current_epoch.wrapping_add(1);
-        if next_epoch == 0 {
-            self.epochs.clear();
-            self.total_intervals = 0;
-            self.current_epoch = 1;
-            self.min_retained_epoch = 1;
-            return;
-        }
-        self.current_epoch = next_epoch;
-        self.total_intervals = self.total_intervals.saturating_add(merged.len());
-        self.epochs.push_back(DirtyEpochEntry {
-            epoch: next_epoch,
-            ranges: merged,
-        });
-        while self.total_intervals > DIRTY_VA_LOG_MAX_INTERVALS
-            || self.epochs.len() > DIRTY_VA_LOG_MAX_EPOCHS
-        {
-            let Some(evicted) = self.epochs.pop_front() else {
-                break;
-            };
-            self.total_intervals = self.total_intervals.saturating_sub(evicted.ranges.len());
-            self.min_retained_epoch = self.min_retained_epoch.max(evicted.epoch);
-        }
-    }
-
-    pub(super) fn record_ranges(&mut self, raw_ranges: &[(u64, u64)]) {
-        let mut merged: Vec<(u64, u64)> =
-            raw_ranges.iter().copied().filter(|&(s, e)| e > s).collect();
-        if merged.is_empty() {
-            return;
-        }
-        coalesce_page_ranges(&mut merged);
-        self.record_coalesced_ranges(merged);
-    }
-
-    pub(super) fn record_armed_ranges(&mut self, raw_ranges: &[(u64, u64)]) {
-        let mut coalesced: Vec<(u64, u64)> =
-            raw_ranges.iter().copied().filter(|&(s, e)| e > s).collect();
-        if coalesced.is_empty() {
-            return;
-        }
-        coalesce_page_ranges(&mut coalesced);
-        let overlap = intersect_sorted_ranges(&coalesced, &self.armed_os_ranges);
-        let armed_grew = overlap != coalesced;
-        if !overlap.is_empty() {
-            self.record_coalesced_ranges(overlap);
-        }
-        if armed_grew {
-            self.non_wp_split_vas.clear();
-            self.armed_os_ranges.extend(coalesced);
-            coalesce_page_ranges(&mut self.armed_os_ranges);
-        } else {
-            self.non_wp_split_vas
-                .retain(|&va| !overlaps_sorted(&coalesced, va, va.saturating_add(1)));
-        }
-    }
-
-    pub(super) fn record_non_wp_split(&mut self, split_va: u64) {
-        if let Err(idx) = self.non_wp_split_vas.binary_search(&split_va) {
-            if self.non_wp_split_vas.len() >= MAX_NON_WP_SPLIT_VAS {
-                self.non_wp_split_vas.clear();
-                self.non_wp_split_vas.push(split_va);
-            } else {
-                self.non_wp_split_vas.insert(idx, split_va);
-            }
-        }
-    }
-
-    pub(super) fn record_overflow(&mut self) {
-        let next_epoch = self.current_epoch.wrapping_add(1).max(1);
-        self.current_epoch = next_epoch;
-        self.min_retained_epoch = next_epoch;
-        self.epochs.clear();
-        self.total_intervals = 0;
-        self.non_wp_split_vas.clear();
-    }
-
-    pub(super) fn apply_xmem_sync(&mut self, sync: Option<WrittenVirtualRanges>) {
-        let Some((new_cursor, maybe_ranges)) = sync else {
-            return;
-        };
-        match maybe_ranges {
-            None => {
-                if new_cursor > self.xmem_cursor {
-                    self.xmem_cursor = new_cursor;
-                }
-                self.record_overflow();
-            }
-            Some(ranges) => {
-                if new_cursor < self.xmem_cursor {
-                    return;
-                }
-                self.xmem_cursor = new_cursor;
-                if !ranges.is_empty() {
-                    self.record_ranges(&ranges);
-                }
-            }
-        }
-    }
-}
-
 enum DirtyTrackerCmd {
-    GetXmemCursor {
-        reply: ReplySender<u64>,
+    GetSyncState {
+        reply: ReplySender<(u64, u64)>,
     },
     ArmVaRange {
         start_va: u64,
@@ -175,19 +54,38 @@ enum DirtyTrackerCmd {
         ranges: Vec<(u64, u64)>,
         reply: ReplySender<()>,
     },
-    ScanVaRangeSince {
+    ScanVaRangeSinceStart {
         start_va: u64,
         byte_len: u64,
         since_epoch: u64,
         xmem_sync: Option<WrittenVirtualRanges>,
-        aliased_ranges: Option<Vec<(u64, u64)>>,
+        alias_sync: AliasSync,
+        reply: ReplySender<ScanVaRangeStep>,
+    },
+    ScanVaRangeSinceFinish {
+        start_va: u64,
+        end_va: u64,
+        since_epoch: u64,
+        expand_id: u64,
+        expanded: Option<Vec<(u64, u64)>>,
+        heap_scan_failed: bool,
         reply: ReplySender<Option<DirtyVaRangeScan>>,
     },
-    PlanLiveUma {
+    PlanLiveUmaStart {
         runs: Vec<LiveUmaRunInput>,
         xmem_sync: Option<WrittenVirtualRanges>,
-        aliased_ranges: Option<Vec<(u64, u64)>>,
+        alias_sync: AliasSync,
+        reply: ReplySender<PlanLiveUmaStep>,
+    },
+    PlanLiveUmaFinish {
+        pending: PendingLiveUmaPlan,
+        expand_id: u64,
+        expanded: Option<Vec<(u64, u64)>>,
         reply: ReplySender<HashMap<(usize, usize), Vec<PlannedSubRun>>>,
+    },
+    AbortAliasExpand {
+        expand_id: u64,
+        reply: ReplySender<()>,
     },
 }
 
@@ -210,46 +108,6 @@ impl UmaDirtyTrackerActor {
         self.log.record_armed_ranges(&[aligned]);
         ok.then_some(self.log.current_epoch)
     }
-
-    fn handle_scan_va_range_since(
-        &mut self,
-        start_va: u64,
-        byte_len: u64,
-        since_epoch: u64,
-        xmem_sync: Option<WrittenVirtualRanges>,
-        aliased_ranges: Option<Vec<(u64, u64)>>,
-    ) -> Option<DirtyVaRangeScan> {
-        self.log.apply_xmem_sync(xmem_sync);
-        let aligned = PageDirtyTracker::align_page_range(start_va, byte_len)?;
-        let end_va = start_va.checked_add(byte_len)?;
-        let Some(dirty) = self.page_tracker.scan_dirty_and_rearm(start_va, byte_len) else {
-            self.log.record_ranges(&[aligned]);
-            return None;
-        };
-        self.log.record_ranges(&dirty);
-        if since_epoch < self.log.min_retained_epoch || since_epoch > self.log.current_epoch {
-            return None;
-        }
-        let current_epoch = self.log.current_epoch;
-        let mut overlapping = Vec::new();
-        if since_epoch < current_epoch {
-            for entry in self.log.epochs.iter().rev() {
-                if entry.epoch <= since_epoch {
-                    break;
-                }
-                push_sorted_va_overlaps(&mut overlapping, &entry.ranges, start_va, end_va);
-            }
-        }
-        match aliased_ranges {
-            None => overlapping.push((start_va, end_va)),
-            Some(mut aliased) => {
-                normalize_va_ranges(&mut aliased);
-                push_sorted_va_overlaps(&mut overlapping, &aliased, start_va, end_va);
-            }
-        }
-        coalesce_page_ranges(&mut overlapping);
-        Some((current_epoch, overlapping))
-    }
 }
 
 impl Actor for UmaDirtyTrackerActor {
@@ -257,8 +115,8 @@ impl Actor for UmaDirtyTrackerActor {
 
     fn handle(&mut self, message: Self::Message) -> Flow {
         match message {
-            DirtyTrackerCmd::GetXmemCursor { reply } => {
-                reply.send(self.log.xmem_cursor);
+            DirtyTrackerCmd::GetSyncState { reply } => {
+                reply.send((self.log.xmem_cursor, self.log.alias.alias_gen));
             }
             DirtyTrackerCmd::ArmVaRange {
                 start_va,
@@ -271,87 +129,78 @@ impl Actor for UmaDirtyTrackerActor {
                 self.log.record_ranges(&ranges);
                 reply.send(());
             }
-            DirtyTrackerCmd::ScanVaRangeSince {
+            DirtyTrackerCmd::ScanVaRangeSinceStart {
                 start_va,
                 byte_len,
                 since_epoch,
                 xmem_sync,
-                aliased_ranges,
+                alias_sync,
                 reply,
             } => {
-                reply.send(self.handle_scan_va_range_since(
+                reply.send(scan_va_range_since_start(
+                    &self.page_tracker,
+                    &mut self.log,
                     start_va,
                     byte_len,
                     since_epoch,
                     xmem_sync,
-                    aliased_ranges,
+                    alias_sync,
                 ));
             }
-            DirtyTrackerCmd::PlanLiveUma {
-                runs,
-                xmem_sync,
-                aliased_ranges,
+            DirtyTrackerCmd::ScanVaRangeSinceFinish {
+                start_va,
+                end_va,
+                since_epoch,
+                expand_id,
+                expanded,
+                heap_scan_failed,
                 reply,
             } => {
-                reply.send(plan_live_uma_on_actor(
+                reply.send(scan_va_range_since_finish(
+                    &mut self.log,
+                    start_va,
+                    end_va,
+                    since_epoch,
+                    expand_id,
+                    expanded,
+                    heap_scan_failed,
+                ));
+            }
+            DirtyTrackerCmd::PlanLiveUmaStart {
+                runs,
+                xmem_sync,
+                alias_sync,
+                reply,
+            } => {
+                reply.send(plan_live_uma_start(
                     &self.page_tracker,
                     &mut self.log,
-                    &runs,
+                    runs,
                     xmem_sync,
-                    aliased_ranges,
+                    alias_sync,
                 ));
+            }
+            DirtyTrackerCmd::PlanLiveUmaFinish {
+                pending,
+                expand_id,
+                expanded,
+                reply,
+            } => {
+                reply.send(plan_live_uma_finish(
+                    &self.page_tracker,
+                    &mut self.log,
+                    pending,
+                    expand_id,
+                    expanded,
+                ));
+            }
+            DirtyTrackerCmd::AbortAliasExpand { expand_id, reply } => {
+                abort_alias_expand(&mut self.log, expand_id);
+                reply.send(());
             }
         }
         Flow::Continue
     }
-}
-
-fn map_page_store_err(err: &RuntimeError) -> D3D12XError {
-    eprintln!("uvr-hle-d3d12x: physical page store query failed: {err}");
-    if matches!(
-        err,
-        RuntimeError::Api {
-            status: ApiStatus::Fault,
-            ..
-        }
-    ) {
-        D3D12XError::RuntimeFault
-    } else {
-        D3D12XError::InvalidArgument
-    }
-}
-
-struct PageStoreSyncState {
-    xmem_sync: Option<WrittenVirtualRanges>,
-    aliased_ranges: Option<Vec<(u64, u64)>>,
-}
-
-fn query_page_store(
-    actor: &ActorHandle<DirtyTrackerCmd>,
-    page_store: Option<&dyn PhysicalPageStore>,
-) -> Result<PageStoreSyncState, D3D12XError> {
-    let Some(store) = page_store else {
-        return Ok(PageStoreSyncState {
-            xmem_sync: None,
-            aliased_ranges: Some(Vec::new()),
-        });
-    };
-    let prev_cursor = actor
-        .ask(|reply| DirtyTrackerCmd::GetXmemCursor { reply })
-        .map_err(|err| {
-            eprintln!("uvr-hle-d3d12x: uma dirty tracker cursor ask failed: {err}");
-            D3D12XError::RuntimeFault
-        })?;
-    let aliased_ranges = store
-        .aliased_virtual_ranges()
-        .map_err(|err| map_page_store_err(&err))?;
-    let written = store
-        .written_virtual_ranges_since(prev_cursor)
-        .map_err(|err| map_page_store_err(&err))?;
-    Ok(PageStoreSyncState {
-        xmem_sync: Some(written),
-        aliased_ranges,
-    })
 }
 
 pub(crate) struct UmaDirtyTracker {
@@ -434,19 +283,47 @@ impl UmaDirtyTracker {
             return Ok(None);
         };
         let sync = query_page_store(actor, page_store)?;
-        actor
-            .ask(|reply| DirtyTrackerCmd::ScanVaRangeSince {
+        let step = actor
+            .ask(|reply| DirtyTrackerCmd::ScanVaRangeSinceStart {
                 start_va,
                 byte_len,
                 since_epoch,
                 xmem_sync: sync.xmem_sync,
-                aliased_ranges: sync.aliased_ranges,
+                alias_sync: sync.alias_sync,
                 reply,
             })
             .map_err(|err| {
                 eprintln!("uvr-hle-d3d12x: uma dirty tracker scan ask failed: {err}");
                 D3D12XError::RuntimeFault
-            })
+            })?;
+        match step {
+            ScanVaRangeStep::Ready(result) => Ok(result),
+            ScanVaRangeStep::NeedsAliasExpand {
+                expand_id,
+                dirty_alias_vas,
+                heap_scan_failed,
+                end_va,
+            } => {
+                let expanded =
+                    expand_dirty_aliases(actor, page_store, expand_id, &dirty_alias_vas)?;
+                actor
+                    .ask(|reply| DirtyTrackerCmd::ScanVaRangeSinceFinish {
+                        start_va,
+                        end_va,
+                        since_epoch,
+                        expand_id,
+                        expanded,
+                        heap_scan_failed,
+                        reply,
+                    })
+                    .map_err(|err| {
+                        eprintln!(
+                            "uvr-hle-d3d12x: uma dirty tracker scan finish ask failed: {err}"
+                        );
+                        D3D12XError::RuntimeFault
+                    })
+            }
+        }
     }
 
     fn plan_live_uma(
@@ -458,17 +335,41 @@ impl UmaDirtyTracker {
             return Ok(HashMap::new());
         };
         let sync = query_page_store(actor, page_store)?;
-        actor
-            .ask(|reply| DirtyTrackerCmd::PlanLiveUma {
+        let step = actor
+            .ask(|reply| DirtyTrackerCmd::PlanLiveUmaStart {
                 runs,
                 xmem_sync: sync.xmem_sync,
-                aliased_ranges: sync.aliased_ranges,
+                alias_sync: sync.alias_sync,
                 reply,
             })
             .map_err(|err| {
                 eprintln!("uvr-hle-d3d12x: uma dirty tracker plan ask failed: {err}");
                 D3D12XError::RuntimeFault
-            })
+            })?;
+        match step {
+            PlanLiveUmaStep::Ready(planned) => Ok(planned),
+            PlanLiveUmaStep::NeedsAliasExpand {
+                pending,
+                expand_id,
+                dirty_alias_vas,
+            } => {
+                let expanded =
+                    expand_dirty_aliases(actor, page_store, expand_id, &dirty_alias_vas)?;
+                actor
+                    .ask(|reply| DirtyTrackerCmd::PlanLiveUmaFinish {
+                        pending,
+                        expand_id,
+                        expanded,
+                        reply,
+                    })
+                    .map_err(|err| {
+                        eprintln!(
+                            "uvr-hle-d3d12x: uma dirty tracker plan finish ask failed: {err}"
+                        );
+                        D3D12XError::RuntimeFault
+                    })
+            }
+        }
     }
 }
 

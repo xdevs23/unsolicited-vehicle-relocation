@@ -19,5 +19,8 @@ uvr-guest-mem.workspace = true
 uvr-registry-core.workspace = true
 uvr-runtime-core.workspace = true
 
+[target.'cfg(all(target_os = "linux", target_arch = "x86_64"))'.dev-dependencies]
+uvr-hle-xmem.workspace = true
+
 [lints]
 workspace = true
