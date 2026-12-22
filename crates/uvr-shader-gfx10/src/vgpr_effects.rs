@@ -2,6 +2,10 @@
 
 use uvr_shader_core::ScalarType;
 
+use crate::buffer_format_op::{
+    BufferFormatOp, mtbuf_format_op, mtbuf_load_width, mtbuf_store_width, mubuf_format_op,
+    mubuf_load_width, mubuf_store_width,
+};
 use crate::decoder_inst::{FlatSegment, Gfx10InstKind, VintrpF16Op};
 use crate::decoder_six::expected_mimg_addr_count;
 use crate::descriptor_track::{
@@ -74,26 +78,6 @@ const fn src_reads_vgpr(src: SrcOperand, width: u8, vreg: u8) -> bool {
     }
 }
 
-const fn mubuf_store_width(op: u8) -> u8 {
-    match op {
-        0x04 | 0x18..=0x1C | 0x30 | 0x32..=0x3D | 0x4D | 0x4E => 1,
-        0x05 | 0x1D | 0x31 | 0x4C | 0x50 | 0x52..=0x5D | 0x6D | 0x6E => 2,
-        0x06 | 0x1F => 3,
-        0x07 | 0x1E | 0x51 | 0x6C => 4,
-        _ => 0,
-    }
-}
-
-const fn mtbuf_store_width(op: u8) -> u8 {
-    match op {
-        4 | 12 => 1,
-        5 | 13 => 2,
-        6 | 14 => 3,
-        7 | 15 => 4,
-        _ => 0,
-    }
-}
-
 const fn flat_store_width(op: u8) -> u8 {
     match op {
         0x18..=0x1C | 0x30 | 0x32..=0x3D | 0x3F | 0x40 => 1,
@@ -138,7 +122,7 @@ const fn vop_writes_partial_half16(op: u16) -> bool {
     )
 }
 
-pub(crate) const fn inst_is_partial_vgpr_write(kind: &Gfx10InstKind) -> bool {
+pub(crate) fn inst_is_partial_vgpr_write(kind: &Gfx10InstKind) -> bool {
     match *kind {
         Gfx10InstKind::Vop {
             op,
@@ -165,8 +149,16 @@ pub(crate) const fn inst_is_partial_vgpr_write(kind: &Gfx10InstKind) -> bool {
             matches!(op, VOP3P_FMA_MIXLO_F16 | VOP3P_FMA_MIXHI_F16)
         }
         Gfx10InstKind::VintrpF16(args) => matches!(args.op, VintrpF16Op::P2),
-        Gfx10InstKind::Mubuf { op, .. } | Gfx10InstKind::Flat { op, .. } => {
-            matches!(op, FLAT_OP_LOAD_UBYTE_D16..=FLAT_OP_LOAD_SHORT_D16_HI)
+        Gfx10InstKind::Mubuf { op, .. } | Gfx10InstKind::Flat { op, .. }
+            if matches!(op, FLAT_OP_LOAD_UBYTE_D16..=FLAT_OP_LOAD_SHORT_D16_HI) =>
+        {
+            true
+        }
+        Gfx10InstKind::Mubuf { op, .. } => {
+            mubuf_format_op(op).is_some_and(BufferFormatOp::preserves_half_register)
+        }
+        Gfx10InstKind::Mtbuf { op, .. } => {
+            mtbuf_format_op(op).is_some_and(BufferFormatOp::preserves_half_register)
         }
         Gfx10InstKind::Ds { op, .. } => matches!(op, 0xA2..=0xA7),
         _ => false,
@@ -373,28 +365,6 @@ pub(crate) enum VgprWriteRange {
     None,
     Range(u8, u8),
     FromBase(u8),
-}
-
-const fn mubuf_load_width(op: u8, glc: bool) -> u8 {
-    match op {
-        0x00 | FLAT_OP_LOAD_UBYTE..=0x0C | FLAT_OP_LOAD_UBYTE_D16..=FLAT_OP_LOAD_SHORT_D16_HI => 1,
-        0x01 | 0x0D => 2,
-        0x02 | 0x0F => 3,
-        0x03 | 0x0E => 4,
-        0x30..=0x3D | 0x4C..=0x4E if glc => 1,
-        0x50..=0x5D | 0x6C..=0x6E if glc => 2,
-        _ => 0,
-    }
-}
-
-const fn mtbuf_load_width(op: u8) -> u8 {
-    match op {
-        0 | 8 => 1,
-        1 | 9 => 2,
-        2 | 10 => 3,
-        3 | 11 => 4,
-        _ => 0,
-    }
 }
 
 const fn ds_write_dst_width(op: u8) -> u8 {

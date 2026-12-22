@@ -32,6 +32,7 @@ use crate::tests::direct::DirectTables;
 use crate::tests::mock_gfx::{MockGpuHandle, MockGraphicsBackend};
 use crate::tests::render_present_tests::ok_slot;
 use crate::tests::{create_device_with_iid, make_proxy, ptr_u64};
+use crate::tests_buffer_element::raw_element;
 use crate::tests_page_mappings::MockPageStore;
 use crate::tests_srv_views::{DrawHarness, create_live_cbv_heap, ok_live};
 use crate::tests_uma_image_sync::{DetileCallRecord, RowReverseDetileCalculator};
@@ -193,7 +194,7 @@ fn placed_srv_buffer_resolves_raw_uma_va_and_existing_placed_buffer() {
     let expected_raw = CbvSrvUavDescriptor::RawUmaBuffer {
         gpu_va: raw_va + 128,
         size: 512,
-        stride: 32,
+        element: raw_element(32),
     };
     assert_eq!(fx.tracked(0), Some(expected_raw));
     assert_eq!(
@@ -222,7 +223,7 @@ fn placed_srv_buffer_resolves_raw_uma_va_and_existing_placed_buffer() {
         offset: 64 + 128,
         size: 512,
         is_uav: false,
-        stride: 32,
+        element: raw_element(32),
     };
     assert_eq!(fx.tracked(1), Some(expected_buf));
     assert_eq!(

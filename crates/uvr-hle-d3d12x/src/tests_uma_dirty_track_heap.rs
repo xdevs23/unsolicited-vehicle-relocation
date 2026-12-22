@@ -12,7 +12,6 @@ use uvr_guest_mem::GuestBuffer;
 use super::live::{create_direct_uma_buffer, record_vb_draw};
 #[cfg(target_os = "linux")]
 use super::{buffer_handle, resolve_and_commit};
-#[cfg(target_os = "linux")]
 use crate::abi::XALLOC_D3D_DESCRIPTOR_HEAP_ATTRS;
 #[cfg(target_os = "linux")]
 use crate::descriptor_mem::encode_tagged_descriptor_bytes;
@@ -33,6 +32,8 @@ use crate::tests::pso_tests::{bytecode_ref, make_dummy_dxbc};
 #[cfg(target_os = "linux")]
 use crate::tests::{make_proxy, ptr_u64};
 #[cfg(target_os = "linux")]
+use crate::tests_buffer_element::raw_element;
+#[cfg(target_os = "linux")]
 use crate::tests_guarded_pages::GuardedPages;
 #[cfg(target_os = "linux")]
 use crate::tests_raw_uma_heap_buffers::make_resource_heap;
@@ -42,16 +43,14 @@ fn raw_uma_desc(gpu_va: u64, size: u64) -> CbvSrvUavDescriptor {
     CbvSrvUavDescriptor::RawUmaBuffer {
         gpu_va,
         size,
-        stride: 16,
+        element: raw_element(16),
     }
 }
 
 #[cfg(target_os = "linux")]
 fn encoded_raw_uma(gpu_va: u64, size: u64) -> (CbvSrvUavDescriptor, [u8; 32]) {
     let desc = raw_uma_desc(gpu_va, size);
-    let Some(bytes) = encode_tagged_descriptor_bytes(Some(desc)) else {
-        panic!("tagged descriptor encoding failed");
-    };
+    let bytes = encode_tagged_descriptor_bytes(Some(desc));
     (desc, bytes)
 }
 

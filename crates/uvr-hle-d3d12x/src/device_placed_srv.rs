@@ -12,7 +12,7 @@ use crate::error::{D3D12XError, HRESULT_E_INVALIDARG, HRESULT_S_OK};
 use crate::fast_views::ResourceFastInfo;
 use crate::object_com::{com_err, com_ok};
 use crate::srv_decode::{
-    D3D12PlacementSrvDescRaw, D3D12PlacementUavDescRaw, decode_buffer_srv_range,
+    BufferViewRange, D3D12PlacementSrvDescRaw, D3D12PlacementUavDescRaw, decode_buffer_srv_range,
     decode_buffer_uav_range, decode_image_srv_view, decode_image_uav_view,
 };
 use crate::state::{CbvSrvUavDescriptor, ObjectTables, PlacedSrvImageKey};
@@ -32,9 +32,7 @@ fn commit_placed_descriptor(
     }
     if live_guest_mem {
         // SAFETY: When `live_guest_mem` is true, `dest_cpu_handle` is a non-null guest `D3D12_CPU_DESCRIPTOR_HANDLE` addressing 32 writable bytes of descriptor storage.
-        if let Err(err) = unsafe { write_guest_descriptor(dest_cpu_handle, descriptor) } {
-            return com_err(&err);
-        }
+        unsafe { write_guest_descriptor(dest_cpu_handle, descriptor) };
     }
     if let Some(dev) = tables.devices.get_mut(&device_handle) {
         dev.set_cbv_srv_uav_view(dest_cpu_handle, descriptor, true);
@@ -46,12 +44,19 @@ fn handle_buffer_placed_view(
     tables: &mut ObjectTables,
     device_handle: u64,
     gpu_va: u64,
-    range: (u64, u64, u32),
+    range: Option<BufferViewRange>,
     is_uav: bool,
     dest_cpu_handle: u64,
     live_guest_mem: bool,
 ) -> ComCallOutcome {
-    let (view_offset, view_size, view_stride) = range;
+    let Some(BufferViewRange {
+        offset: view_offset,
+        size: view_size,
+        element,
+    }) = range
+    else {
+        return com_ok(HRESULT_E_INVALIDARG);
+    };
     if !tables.devices.contains_key(&device_handle) {
         return com_err(&D3D12XError::UnknownHandle {
             handle: device_handle,
@@ -72,7 +77,7 @@ fn handle_buffer_placed_view(
             offset: base_offset.saturating_add(view_offset),
             size: view_size,
             is_uav,
-            stride: view_stride,
+            element,
         })
     } else if view_size > 0 {
         gpu_va
@@ -80,7 +85,7 @@ fn handle_buffer_placed_view(
             .map(|gpu_va| CbvSrvUavDescriptor::RawUmaBuffer {
                 gpu_va,
                 size: view_size,
-                stride: view_stride,
+                element,
             })
     } else {
         None

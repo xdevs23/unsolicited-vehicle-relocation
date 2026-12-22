@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 
 mod barrier_uniformity;
+mod buffer_format_layout_switch;
 mod cfg_order;
 mod dual_analysis;
 mod emit_alu;
@@ -9,10 +10,14 @@ mod emit_alu_bits;
 mod emit_atomic;
 mod emit_atomic_cas;
 mod emit_atomic_float;
+mod emit_buffer_format;
+mod emit_buffer_format_decode;
+mod emit_buffer_format_encode;
 mod emit_buffer_stride_table;
 mod emit_cast;
 mod emit_cast_pack;
 mod emit_cfg;
+mod emit_fn_builder;
 mod emit_global;
 mod emit_global_va_table;
 mod emit_image;
@@ -29,12 +34,15 @@ mod emit_resource_heap;
 mod emit_resource_heap_image;
 mod emit_select_branch;
 mod emit_subgroup;
+mod emit_subgroup_reduce;
 mod emit_subgroup_w64;
+mod emit_sync;
 mod policy;
 mod policy_precision;
 mod policy_scan;
 mod policy_scan_active_mask;
 mod policy_scan_broadcast;
+mod policy_scan_buffer;
 mod policy_scan_image;
 mod policy_scan_image_ops;
 mod policy_wave;
@@ -55,6 +63,12 @@ mod tests_alu;
 mod tests_barrier_uniformity;
 #[cfg(test)]
 mod tests_bindings_and_ops;
+#[cfg(test)]
+mod tests_buffer_format;
+#[cfg(test)]
+mod tests_buffer_format_edge;
+#[cfg(test)]
+mod tests_buffer_format_heap;
 #[cfg(test)]
 mod tests_buffer_stride;
 #[cfg(test)]
@@ -94,6 +108,10 @@ mod tests_sampler_heap;
 #[cfg(test)]
 mod tests_spirv_audit;
 #[cfg(test)]
+mod tests_spirv_interp;
+#[cfg(test)]
+mod tests_spirv_interp_float;
+#[cfg(test)]
 mod tests_stage_abi;
 #[cfg(test)]
 mod tests_stage_abi_link;
@@ -101,6 +119,8 @@ mod tests_stage_abi_link;
 mod tests_storage_image;
 #[cfg(test)]
 mod tests_storage_image_rw;
+#[cfg(test)]
+mod tests_subgroup_reduce;
 #[cfg(test)]
 mod tests_wave64_emulation;
 #[cfg(test)]

@@ -21,7 +21,6 @@ use crate::abi::{
     D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
     D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE,
 };
-use crate::error::D3D12XError;
 use crate::pso_enums::decode_dxgi_format;
 use crate::state::{CbvSrvUavDescriptor, DescriptorHeapState, ResourceState};
 use crate::va_map::GpuVaMap;
@@ -29,16 +28,12 @@ use crate::va_map::GpuVaMap;
 /// # Safety
 ///
 /// `cpu_handle` must point to at least 32 writable bytes of live guest descriptor storage.
-pub(crate) unsafe fn write_guest_descriptor(
-    cpu_handle: u64,
-    desc: Option<CbvSrvUavDescriptor>,
-) -> Result<(), D3D12XError> {
-    let tagged = TaggedGuestDescriptor::encode(desc).ok_or(D3D12XError::InvalidArgument)?;
+pub(crate) unsafe fn write_guest_descriptor(cpu_handle: u64, desc: Option<CbvSrvUavDescriptor>) {
+    let tagged = TaggedGuestDescriptor::encode(desc);
     // SAFETY: Caller guarantees `cpu_handle` addresses 32 writable bytes of live guest descriptor memory.
     if let Err(err) = unsafe { write_unaligned(cpu_handle, tagged) } {
         eprintln!("uvr-hle-d3d12x: write guest descriptor at 0x{cpu_handle:x} failed: {err}");
     }
-    Ok(())
 }
 
 /// # Safety

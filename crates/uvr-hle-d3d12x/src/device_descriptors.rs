@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 
 use uvr_bridge_abi::ComInterfaceId;
-use uvr_gfx_core::{ImageSubresourceRange, PixelFormat, SamplerDesc};
+use uvr_gfx_core::{BufferElement, ImageSubresourceRange, PixelFormat, SamplerDesc};
 use uvr_guest_mem::{read_com_proxy_handle, read_unaligned};
 use uvr_runtime_core::ComCallOutcome;
 
@@ -14,13 +14,13 @@ use crate::abi::{
 };
 use crate::descriptor_mem::{write_guest_descriptor, write_guest_sampler_descriptor};
 use crate::error::{HRESULT_E_INVALIDARG, HRESULT_S_OK};
-use crate::object_com::{com_err, com_ok};
+use crate::object_com::com_ok;
 use crate::pso_enums::decode_dxgi_format;
 use crate::resource_materialize::mark_resource_attachment_usage;
 use crate::sampler_decode::{decode_console_sampler_desc, decode_d3d12_sampler_desc};
 use crate::srv_decode::{
-    D3D12ShaderResourceViewDescRaw, D3D12UnorderedAccessViewDescRaw, decode_buffer_srv_range,
-    decode_buffer_uav_range, decode_image_srv_view, decode_image_uav_view,
+    BufferViewRange, D3D12ShaderResourceViewDescRaw, D3D12UnorderedAccessViewDescRaw,
+    decode_buffer_srv_range, decode_buffer_uav_range, decode_image_srv_view, decode_image_uav_view,
 };
 use crate::state::{CbvSrvUavDescriptor, DsvDescriptor, ObjectTables, RtvDescriptor};
 
@@ -144,13 +144,13 @@ pub fn handle_create_cbv(
                     offset,
                     size: u64::from(desc.size_in_bytes),
                     is_uav: false,
-                    stride: 0,
+                    element: BufferElement::UNSPECIFIED,
                 })
             } else if desc.size_in_bytes > 0 {
                 Some(CbvSrvUavDescriptor::RawUmaBuffer {
                     gpu_va: desc.buffer_location,
                     size: u64::from(desc.size_in_bytes),
-                    stride: 0,
+                    element: BufferElement::UNSPECIFIED,
                 })
             } else {
                 None
@@ -159,10 +159,8 @@ pub fn handle_create_cbv(
         dev.set_cbv_srv_uav_view(dest_cpu_handle, view, true);
         wrote_view = Some(view);
     }
-    if let Some(view) = wrote_view
-        && let Err(outcome) = write_srv_or_uav_guest_mem(live_guest_mem, dest_cpu_handle, view)
-    {
-        return outcome;
+    if let Some(view) = wrote_view {
+        write_srv_or_uav_guest_mem(live_guest_mem, dest_cpu_handle, view);
     }
     com_ok(HRESULT_S_OK)
 }
@@ -298,21 +296,28 @@ pub(crate) fn resolve_srv_or_uav_view(
         return Ok(None);
     };
     if dimension == D3D12_RESOURCE_DIMENSION_BUFFER {
-        let (offset, size, stride) = if is_uav {
-            decoded.uav_desc.map_or((0, byte_size, 0), |desc| {
-                decode_buffer_uav_range(&desc, byte_size)
-            })
+        let range = if is_uav {
+            decoded
+                .uav_desc
+                .map(|desc| decode_buffer_uav_range(&desc, byte_size))
         } else {
-            decoded.srv_desc.map_or((0, byte_size, 0), |desc| {
-                decode_buffer_srv_range(&desc, byte_size)
-            })
+            decoded
+                .srv_desc
+                .map(|desc| decode_buffer_srv_range(&desc, byte_size))
         };
+        let BufferViewRange {
+            offset,
+            size,
+            element,
+        } = range
+            .unwrap_or_else(|| Some(BufferViewRange::whole(byte_size)))
+            .ok_or_else(|| com_ok(HRESULT_E_INVALIDARG))?;
         Ok(Some(CbvSrvUavDescriptor::Buffer {
             resource_handle,
             offset,
             size,
             is_uav,
-            stride,
+            element,
         }))
     } else {
         let view = if is_uav {
@@ -337,14 +342,11 @@ pub(crate) fn write_srv_or_uav_guest_mem(
     live_guest_mem: bool,
     dest_cpu_handle: u64,
     view: Option<CbvSrvUavDescriptor>,
-) -> Result<(), ComCallOutcome> {
+) {
     if live_guest_mem {
         // SAFETY: When `live_guest_mem` is true, `dest_cpu_handle` is a non-null guest `D3D12_CPU_DESCRIPTOR_HANDLE` addressing 32 writable bytes of descriptor storage.
-        if let Err(err) = unsafe { write_guest_descriptor(dest_cpu_handle, view) } {
-            return Err(com_err(&err));
-        }
+        unsafe { write_guest_descriptor(dest_cpu_handle, view) };
     }
-    Ok(())
 }
 
 pub fn handle_create_srv_or_uav(
@@ -370,10 +372,7 @@ pub fn handle_create_srv_or_uav(
     if !tables.devices.contains_key(&device_handle) {
         return com_ok(HRESULT_S_OK);
     }
-    if let Err(outcome) = write_srv_or_uav_guest_mem(live_guest_mem, decoded.dest_cpu_handle, view)
-    {
-        return outcome;
-    }
+    write_srv_or_uav_guest_mem(live_guest_mem, decoded.dest_cpu_handle, view);
     if let Some(dev) = tables.devices.get_mut(&device_handle) {
         dev.set_cbv_srv_uav_view(decoded.dest_cpu_handle, view, true);
     }

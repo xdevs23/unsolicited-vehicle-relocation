@@ -68,6 +68,27 @@ fn eval_wave_subgroup(
                 .collect();
             LaneVal::Scalar(out)
         }
+        SubgroupOp::Broadcast => {
+            let source = vals[&args[0]].1.lanes();
+            let lane = as_u32(vals[&args[1]].1.lanes()[0]);
+            assert!(
+                (active_mask >> lane) & 1 != 0,
+                "broadcast reads inactive lane {lane}"
+            );
+            LaneVal::Scalar(vec![source[usize::try_from(lane).unwrap_or(lanes)]; lanes])
+        }
+        SubgroupOp::Reduce(reduce_op) => {
+            let (ty, source) = &vals[&args[0]];
+            let scalar = scalar_of(*ty);
+            let reduced = source
+                .lanes()
+                .iter()
+                .enumerate()
+                .filter(|&(lane, _)| (active_mask >> lane) & 1 != 0)
+                .map(|(_, &value)| value)
+                .reduce(|a, b| eval_binary(reduce_op.binary(), scalar, a, b));
+            LaneVal::Scalar(vec![reduced.unwrap_or(0); lanes])
+        }
         other => panic!("unexpected subgroup op {other:?}"),
     }
 }

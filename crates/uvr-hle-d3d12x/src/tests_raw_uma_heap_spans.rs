@@ -19,6 +19,7 @@ use crate::resource_heap_sync::collect_resource_heap_diff;
 use crate::state::{CbvSrvUavDescriptor, DeviceState, ObjectTables};
 use crate::state_services::D3D12XServices;
 use crate::tests::render_present_tests::ok_slot;
+use crate::tests_buffer_element::raw_element;
 use crate::tests_resource_heap_sync::{
     HEAP_MARKER, bind_heap_on_cmd, create_comp_pso, create_live_resource_heap,
     create_queue_alloc_cmd, setup_module, submit_list_live, write_cbv_live,
@@ -47,7 +48,7 @@ fn oversized_and_unalignable_raw_uma_slots_are_skipped_without_snapshot() {
             CbvSrvUavDescriptor::RawUmaBuffer {
                 gpu_va: 0x10_0000,
                 size: 69u64 << 40,
-                stride: 16,
+                element: raw_element(16),
             },
         ),
         (
@@ -55,7 +56,7 @@ fn oversized_and_unalignable_raw_uma_slots_are_skipped_without_snapshot() {
             CbvSrvUavDescriptor::RawUmaBuffer {
                 gpu_va: u64::MAX - 0x800,
                 size: 0x1000,
-                stride: 16,
+                element: raw_element(16),
             },
         ),
         (
@@ -63,7 +64,7 @@ fn oversized_and_unalignable_raw_uma_slots_are_skipped_without_snapshot() {
             CbvSrvUavDescriptor::RawUmaBuffer {
                 gpu_va: 0x200,
                 size: 64,
-                stride: 16,
+                element: raw_element(16),
             },
         ),
     ]);
@@ -192,7 +193,7 @@ fn setup_covered_and_uncovered_heap_tables(
             CbvSrvUavDescriptor::RawUmaBuffer {
                 gpu_va: covered_va,
                 size: 256,
-                stride: 16,
+                element: raw_element(16),
             },
         ),
         (
@@ -200,7 +201,7 @@ fn setup_covered_and_uncovered_heap_tables(
             CbvSrvUavDescriptor::RawUmaBuffer {
                 gpu_va: uncovered_va,
                 size: 128,
-                stride: 8,
+                element: raw_element(8),
             },
         ),
     ]);
@@ -295,7 +296,7 @@ fn covered_slots_skipped_in_uma_staging_snapshot_and_resource_heap_diff() {
                 buffer: span_buf,
                 offset: 0x200,
                 range: 256,
-                stride: 16,
+                element: raw_element(16),
             },
         )]);
     }
@@ -313,7 +314,7 @@ fn covered_slots_skipped_in_uma_staging_snapshot_and_resource_heap_diff() {
                 buffer: staging_buf,
                 offset: 64,
                 range: 128,
-                stride: 8,
+                element: raw_element(8),
             },
         }]
     );
@@ -355,7 +356,7 @@ fn exact_byte_slice_near_max_buffer_size_stays_in_staging_when_page_span_overflo
         CbvSrvUavDescriptor::RawUmaBuffer {
             gpu_va: 0x10_100,
             size: max_buffer_size,
-            stride: 16,
+            element: raw_element(16),
         },
     )]);
     heap.uncovered_raw_uma_slots.extend([0]);

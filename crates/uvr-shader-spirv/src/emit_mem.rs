@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: MIT
 
-use rspirv::dr::{InsertPoint, Instruction};
-use spirv::{MemorySemantics, Op, Scope, StorageClass, Word};
+use spirv::{StorageClass, Word};
 use uvr_shader_core::{
     EmissionErrorKind, IrOp, IrType, MemoryScope, ResourceRef, ScalarType, ShaderError, ValueId,
 };
@@ -82,7 +81,7 @@ impl Emitter<'_> {
             .map_err(|_| self.err(EmissionErrorKind::BuilderFailed))
     }
 
-    fn load_buffer_u32_word(
+    pub(crate) fn load_buffer_u32_word(
         &mut self,
         bvar: BufferVar,
         byte_offset: Word,
@@ -176,12 +175,11 @@ impl Emitter<'_> {
         }
     }
 
-    fn store_ssbo_u32(
+    pub(crate) fn ssbo_u32_ptr(
         &mut self,
         var: Word,
         byte_offset: Word,
-        raw: Word,
-    ) -> Result<(), ShaderError> {
+    ) -> Result<Word, ShaderError> {
         let u32_ty = self.types.scalar_ty(&mut self.builder, ScalarType::U32);
         let c0 = self.types.const_u32(&mut self.builder, 0);
         let c2 = self.types.const_u32(&mut self.builder, 2);
@@ -192,10 +190,18 @@ impl Emitter<'_> {
         let ptr_ty = self
             .types
             .pointer_ty(&mut self.builder, StorageClass::StorageBuffer, u32_ty);
-        let ptr = self
-            .builder
+        self.builder
             .access_chain(ptr_ty, None, var, [c0, word_idx])
-            .map_err(|_| self.err(EmissionErrorKind::BuilderFailed))?;
+            .map_err(|_| self.err(EmissionErrorKind::BuilderFailed))
+    }
+
+    fn store_ssbo_u32(
+        &mut self,
+        var: Word,
+        byte_offset: Word,
+        raw: Word,
+    ) -> Result<(), ShaderError> {
+        let ptr = self.ssbo_u32_ptr(var, byte_offset)?;
         self.builder
             .store(ptr, raw, None, [])
             .map_err(|_| self.err(EmissionErrorKind::BuilderFailed))
@@ -350,75 +356,6 @@ impl Emitter<'_> {
         Ok(())
     }
 
-    pub fn emit_barrier(
-        &mut self,
-        execution: Option<MemoryScope>,
-        memory: MemoryScope,
-    ) -> Result<(), ShaderError> {
-        let (mem_scope, semantics) = match memory {
-            MemoryScope::Workgroup => (
-                Scope::Workgroup,
-                MemorySemantics::ACQUIRE_RELEASE | MemorySemantics::WORKGROUP_MEMORY,
-            ),
-            MemoryScope::Device => (
-                Scope::Device,
-                MemorySemantics::ACQUIRE_RELEASE | MemorySemantics::UNIFORM_MEMORY,
-            ),
-        };
-        let mem_scope_id = self.types.scope_const(&mut self.builder, mem_scope);
-        let sem_id = self
-            .types
-            .memory_semantics_const(&mut self.builder, semantics);
-        if let Some(exec) = execution {
-            let exec_scope = match exec {
-                MemoryScope::Workgroup => Scope::Workgroup,
-                MemoryScope::Device => {
-                    return Err(self.err(EmissionErrorKind::UnsupportedOperation));
-                }
-            };
-            let exec_scope_id = self.types.scope_const(&mut self.builder, exec_scope);
-            self.builder
-                .control_barrier(exec_scope_id, mem_scope_id, sem_id)
-                .map_err(|_| self.err(EmissionErrorKind::BuilderFailed))
-        } else {
-            self.builder
-                .memory_barrier(mem_scope_id, sem_id)
-                .map_err(|_| self.err(EmissionErrorKind::BuilderFailed))
-        }
-    }
-
-    pub fn emit_demote(&mut self, predicate: Option<ValueId>) -> Result<(), ShaderError> {
-        let pred_w = match predicate {
-            Some(p) => Some(self.lookup(p)?.1.lo()),
-            None => None,
-        };
-        if self.plan.use_demote_ext() {
-            return self.emit_predicated(pred_w, |this| {
-                this.builder
-                    .insert_into_block(
-                        InsertPoint::End,
-                        Instruction::new(Op::DemoteToHelperInvocation, None, None, Vec::new()),
-                    )
-                    .map_err(|_| this.err(EmissionErrorKind::BuilderFailed))
-            });
-        }
-        let cond = pred_w.unwrap_or_else(|| self.types.const_bool(&mut self.builder, true));
-        let kill_label = self.builder.id();
-        let merge_label = self.builder.id();
-        self.builder
-            .selection_merge(merge_label, self.plan.guarded_selection_control)
-            .map_err(|_| self.err(EmissionErrorKind::BuilderFailed))?;
-        self.builder
-            .branch_conditional(cond, kill_label, merge_label, [])
-            .map_err(|_| self.err(EmissionErrorKind::BuilderFailed))?;
-        self.begin_labeled_block(kill_label)?;
-        self.builder
-            .kill()
-            .map_err(|_| self.err(EmissionErrorKind::BuilderFailed))?;
-        self.begin_labeled_block(merge_label)?;
-        Ok(())
-    }
-
     pub fn emit_side_effect_op(&mut self, op: &IrOp) -> Result<bool, ShaderError> {
         match op {
             IrOp::BufferStore {
@@ -427,6 +364,28 @@ impl Emitter<'_> {
                 value,
                 predicate,
             } => self.emit_buffer_store(*buffer, *byte_offset, *value, *predicate)?,
+            IrOp::BufferMaskedStore {
+                buffer,
+                byte_offset,
+                clear_mask,
+                value,
+                predicate,
+            } => self.emit_buffer_masked_store(
+                *buffer,
+                *byte_offset,
+                *clear_mask,
+                *value,
+                *predicate,
+            )?,
+            IrOp::BufferFormatStore {
+                buffer,
+                byte_offset,
+                access,
+                value,
+                predicate,
+            } => {
+                self.emit_buffer_format_store(*buffer, *byte_offset, *access, *value, *predicate)?;
+            }
             IrOp::GlobalStore {
                 addr,
                 value,

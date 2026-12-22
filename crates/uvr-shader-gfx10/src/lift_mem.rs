@@ -1,22 +1,21 @@
 // SPDX-License-Identifier: MIT
 
+use uvr_gfx10_desc::decode_gfx10_buffer_format;
 use uvr_shader_core::{
-    BinaryOp, BlockId, ComparePredicate, IrOp, IrType, ResourceKind, ResourceRef, ScalarType,
-    ShaderError, ValueId,
+    BinaryOp, BlockId, IrOp, IrType, ResourceKind, ResourceRef, ScalarType, ShaderError, ValueId,
 };
 
+use crate::buffer_format_op::{BufferFormatDirection, mtbuf_format_op, mubuf_format_op};
 use crate::descriptor_track::mubuf_is_cache_op;
 use crate::lift::LiftContext;
 use crate::lift_atomic::{is_buffer_atomic32_op, lift_mubuf_atomic};
+use crate::lift_buffer_format::{FormatSource, lift_buffer_format};
 use crate::lift_dispatch::dispatch_resource;
-use crate::lift_dpp::and_opt_bool;
 use crate::lift_ds_sub_dword::{
-    FLAT_OP_LOAD_SBYTE, FLAT_OP_LOAD_SHORT_D16_HI, FLAT_OP_LOAD_SSHORT, FLAT_OP_LOAD_UBYTE,
-    FLAT_OP_LOAD_UBYTE_D16, FLAT_OP_LOAD_USHORT, SubDwordOp, SubDwordReadSpec,
-    align_dword_and_bit_shift, classify_flat_sub_dword, extract_and_write_sub_dword,
+    SubDwordOp, SubDwordReadSpec, SubDwordWidth, align_dword_and_bit_shift,
+    classify_flat_sub_dword, extract_and_write_sub_dword, prepare_write_masks_for_shift,
 };
 pub use crate::lift_smem::{SmemArgs, lift_smem};
-use crate::lift_vop_ext::emit_cmp;
 use crate::operand::SrcOperand;
 use crate::ssa::RegKey;
 
@@ -30,13 +29,6 @@ pub struct BufferArgs {
     pub offen: bool,
     pub idxen: bool,
     pub glc: bool,
-}
-
-#[derive(Clone, Copy)]
-enum BufferIoKind {
-    Load,
-    RawStore,
-    FormattedStore,
 }
 
 pub fn add_u32(ctx: &mut LiftContext<'_>, block: BlockId, lhs: ValueId, rhs: ValueId) -> ValueId {
@@ -64,21 +56,24 @@ pub fn add_byte_stride(
     add_u32(ctx, block, base, step)
 }
 
-fn emit_buffer_index_stride(
-    ctx: &mut LiftContext<'_>,
-    block: BlockId,
-    buffer: ResourceRef,
-    dwords: u8,
-) -> ValueId {
-    let is_cbv = match buffer {
+pub(crate) fn is_constant_buffer(ctx: &LiftContext<'_>, buffer: ResourceRef) -> bool {
+    match buffer {
         ResourceRef::Binding(binding_index) => ctx
             .container
             .bindings
             .iter()
             .any(|b| b.binding == binding_index && b.kind == ResourceKind::UniformBuffer),
         ResourceRef::Heap { .. } => false,
-    };
-    if is_cbv {
+    }
+}
+
+fn emit_buffer_index_stride(
+    ctx: &mut LiftContext<'_>,
+    block: BlockId,
+    buffer: ResourceRef,
+    fallback_stride: u32,
+) -> ValueId {
+    if is_constant_buffer(ctx, buffer) {
         ctx.ssa.emit_const(ScalarType::U32, 16)
     } else {
         ctx.ssa.emit(
@@ -86,7 +81,7 @@ fn emit_buffer_index_stride(
             IrType::Scalar(ScalarType::U32),
             IrOp::BufferStride {
                 buffer,
-                fallback_stride: u32::from(dwords) * 4,
+                fallback_stride,
             },
         )
     }
@@ -109,19 +104,19 @@ pub fn compute_non_indexed_buffer_offset(
     off
 }
 
-fn compute_buffer_offset_with_stride(
+pub fn compute_buffer_offset(
     ctx: &mut LiftContext<'_>,
     block: BlockId,
     args: &BufferArgs,
     buffer: ResourceRef,
-    dwords: u8,
-) -> (ValueId, Option<ValueId>) {
+    fallback_stride: u32,
+) -> ValueId {
     if !args.idxen {
-        return (compute_non_indexed_buffer_offset(ctx, block, args), None);
+        return compute_non_indexed_buffer_offset(ctx, block, args);
     }
     let mut off = ctx.ssa.emit_const(ScalarType::U32, u64::from(args.offset));
     let vindex = ctx.ssa.read_reg(RegKey::Vgpr(args.vaddr), block);
-    let stride_val = emit_buffer_index_stride(ctx, block, buffer, dwords);
+    let stride_val = emit_buffer_index_stride(ctx, block, buffer, fallback_stride);
     let scaled = ctx.ssa.emit(
         block,
         IrType::Scalar(ScalarType::U32),
@@ -142,29 +137,18 @@ fn compute_buffer_offset_with_stride(
         let soff = ctx.eval_src(block, args.soffset, ScalarType::U32);
         off = add_u32(ctx, block, off, soff);
     }
-    (off, Some(stride_val))
+    off
 }
 
-pub fn compute_buffer_offset(
-    ctx: &mut LiftContext<'_>,
-    block: BlockId,
-    args: &BufferArgs,
-    buffer: ResourceRef,
-    dwords: u8,
-) -> ValueId {
-    compute_buffer_offset_with_stride(ctx, block, args, buffer, dwords).0
-}
-
-fn lift_buffer_io(
+fn lift_raw_buffer_io(
     ctx: &mut LiftContext<'_>,
     cur_block: &mut BlockId,
     args: &BufferArgs,
-    kind: BufferIoKind,
+    direction: BufferFormatDirection,
     dwords: u8,
     pc: usize,
 ) -> Result<(), ShaderError> {
-    let is_store = !matches!(kind, BufferIoKind::Load);
-    let stride_guard_lanes = matches!(kind, BufferIoKind::FormattedStore) && dwords > 1;
+    let is_store = direction == BufferFormatDirection::Store;
     let resource = ctx.resolve_resource(*cur_block, pc, args.srsrc, 4)?;
     let predicate = is_store
         .then(|| ctx.active_lane_predicate(*cur_block))
@@ -182,36 +166,19 @@ fn lift_buffer_io(
     let shared_off =
         (!args.idxen).then(|| compute_non_indexed_buffer_offset(ctx, *cur_block, args));
     dispatch_resource(ctx, cur_block, args.srsrc, &resource, |ctx, blk, buffer| {
-        let (base_off, idxen_stride) = match shared_off {
-            Some(off) => (off, None),
-            None => compute_buffer_offset_with_stride(ctx, *blk, args, buffer, dwords),
-        };
-        let format_stride = stride_guard_lanes.then(|| {
-            idxen_stride.unwrap_or_else(|| emit_buffer_index_stride(ctx, *blk, buffer, dwords))
+        let base_off = shared_off.unwrap_or_else(|| {
+            compute_buffer_offset(ctx, *blk, args, buffer, u32::from(dwords) * 4)
         });
         for lane in 0..dwords {
             let off = add_byte_stride(ctx, *blk, base_off, u32::from(lane) * 4);
-            let vreg = args.vdata.wrapping_add(lane);
             if is_store {
-                let lane_predicate = match format_stride {
-                    Some(stride) if lane > 0 => {
-                        let min_bytes = ctx
-                            .ssa
-                            .emit_const(ScalarType::U32, (u64::from(lane) + 1) * 4);
-                        let in_stride =
-                            emit_cmp(ctx, *blk, ComparePredicate::Ge, stride, min_bytes);
-                        and_opt_bool(ctx, *blk, predicate, Some(in_stride))
-                    }
-                    _ => predicate,
-                };
-                let val = store_vals[usize::from(lane)];
                 ctx.ssa.emit_void(
                     *blk,
                     IrOp::BufferStore {
                         buffer,
                         byte_offset: off,
-                        value: val,
-                        predicate: lane_predicate,
+                        value: store_vals[usize::from(lane)],
+                        predicate,
                     },
                 );
             } else {
@@ -223,7 +190,7 @@ fn lift_buffer_io(
                         byte_offset: off,
                     },
                 );
-                ctx.write_vgpr(*blk, vreg, val);
+                ctx.write_vgpr(*blk, args.vdata.wrapping_add(lane), val);
             }
         }
         Ok(())
@@ -242,7 +209,7 @@ fn lift_mubuf_sub_dword_load(
         (!args.idxen).then(|| compute_non_indexed_buffer_offset(ctx, *cur_block, args));
     dispatch_resource(ctx, cur_block, args.srsrc, &resource, |ctx, blk, buffer| {
         let base_off =
-            shared_off.unwrap_or_else(|| compute_buffer_offset(ctx, *blk, args, buffer, 1));
+            shared_off.unwrap_or_else(|| compute_buffer_offset(ctx, *blk, args, buffer, 4));
         let (aligned_off, bit_shift) = align_dword_and_bit_shift(ctx, *blk, base_off, spec.width);
         let word = ctx.ssa.emit(
             *blk,
@@ -253,6 +220,42 @@ fn lift_mubuf_sub_dword_load(
             },
         );
         extract_and_write_sub_dword(ctx, *blk, word, bit_shift, args.vdata, spec);
+        Ok(())
+    })
+}
+
+fn lift_mubuf_sub_dword_store(
+    ctx: &mut LiftContext<'_>,
+    cur_block: &mut BlockId,
+    args: &BufferArgs,
+    width: SubDwordWidth,
+    src_high: bool,
+    pc: usize,
+) -> Result<(), ShaderError> {
+    let resource = ctx.resolve_resource(*cur_block, pc, args.srsrc, 4)?;
+    let predicate = ctx.active_lane_predicate(*cur_block);
+    let shared_off =
+        (!args.idxen).then(|| compute_non_indexed_buffer_offset(ctx, *cur_block, args));
+    let fallback_stride = match width {
+        SubDwordWidth::B8 => 1,
+        SubDwordWidth::B16 => 2,
+    };
+    dispatch_resource(ctx, cur_block, args.srsrc, &resource, |ctx, blk, buffer| {
+        let base_off = shared_off
+            .unwrap_or_else(|| compute_buffer_offset(ctx, *blk, args, buffer, fallback_stride));
+        let (aligned_off, bit_shift) = align_dword_and_bit_shift(ctx, *blk, base_off, width);
+        let (clear_mask, shifted_val) =
+            prepare_write_masks_for_shift(ctx, *blk, bit_shift, args.vdata, width, src_high);
+        ctx.ssa.emit_void(
+            *blk,
+            IrOp::BufferMaskedStore {
+                buffer,
+                byte_offset: aligned_off,
+                clear_mask,
+                value: shifted_val,
+                predicate,
+            },
+        );
         Ok(())
     })
 }
@@ -269,30 +272,26 @@ pub fn lift_mubuf(
     if is_buffer_atomic32_op(args.op) {
         return lift_mubuf_atomic(ctx, cur_block, args, pc);
     }
-    if matches!(
-        args.op,
-        FLAT_OP_LOAD_UBYTE
-            | FLAT_OP_LOAD_SBYTE
-            | FLAT_OP_LOAD_USHORT
-            | FLAT_OP_LOAD_SSHORT
-            | FLAT_OP_LOAD_UBYTE_D16..=FLAT_OP_LOAD_SHORT_D16_HI
-    ) && let Some(SubDwordOp::Read(spec)) = classify_flat_sub_dword(args.op)
-    {
-        return lift_mubuf_sub_dword_load(ctx, cur_block, args, spec, pc);
+    if let Some(sub_op) = classify_flat_sub_dword(args.op) {
+        return match sub_op {
+            SubDwordOp::Read(spec) => lift_mubuf_sub_dword_load(ctx, cur_block, args, spec, pc),
+            SubDwordOp::Write { width, src_high } => {
+                lift_mubuf_sub_dword_store(ctx, cur_block, args, width, src_high, pc)
+            }
+        };
     }
-    let (kind, dwords) = match args.op {
-        0x00 | 0x0C => (BufferIoKind::Load, 1u8),
-        0x01 | 0x0D => (BufferIoKind::Load, 2),
-        0x02 | 0x0F => (BufferIoKind::Load, 3),
-        0x03 | 0x0E => (BufferIoKind::Load, 4),
-        0x04 => (BufferIoKind::FormattedStore, 1),
-        0x05 => (BufferIoKind::FormattedStore, 2),
-        0x06 => (BufferIoKind::FormattedStore, 3),
-        0x07 => (BufferIoKind::FormattedStore, 4),
-        0x18 | 0x1A | 0x1C => (BufferIoKind::RawStore, 1),
-        0x1D => (BufferIoKind::RawStore, 2),
-        0x1F => (BufferIoKind::RawStore, 3),
-        0x1E => (BufferIoKind::RawStore, 4),
+    if let Some(op) = mubuf_format_op(args.op) {
+        return lift_buffer_format(ctx, cur_block, args, op, FormatSource::BoundView, pc);
+    }
+    let (direction, dwords) = match args.op {
+        0x0C => (BufferFormatDirection::Load, 1u8),
+        0x0D => (BufferFormatDirection::Load, 2),
+        0x0F => (BufferFormatDirection::Load, 3),
+        0x0E => (BufferFormatDirection::Load, 4),
+        0x1C => (BufferFormatDirection::Store, 1),
+        0x1D => (BufferFormatDirection::Store, 2),
+        0x1F => (BufferFormatDirection::Store, 3),
+        0x1E => (BufferFormatDirection::Store, 4),
         _ => {
             return Err(ShaderError::UnsupportedInstruction {
                 opcode: u32::from(args.op),
@@ -300,30 +299,31 @@ pub fn lift_mubuf(
             });
         }
     };
-    lift_buffer_io(ctx, cur_block, args, kind, dwords, pc)
+    lift_raw_buffer_io(ctx, cur_block, args, direction, dwords, pc)
 }
 
 pub fn lift_mtbuf(
     ctx: &mut LiftContext<'_>,
     cur_block: &mut BlockId,
     args: &BufferArgs,
+    format: u8,
     pc: usize,
 ) -> Result<(), ShaderError> {
-    let (kind, dwords) = match args.op {
-        0 | 8 => (BufferIoKind::Load, 1u8),
-        1 | 9 => (BufferIoKind::Load, 2),
-        2 | 10 => (BufferIoKind::Load, 3),
-        3 | 11 => (BufferIoKind::Load, 4),
-        4 | 12 => (BufferIoKind::FormattedStore, 1),
-        5 | 13 => (BufferIoKind::FormattedStore, 2),
-        6 | 14 => (BufferIoKind::FormattedStore, 3),
-        7 | 15 => (BufferIoKind::FormattedStore, 4),
-        _ => {
-            return Err(ShaderError::UnsupportedInstruction {
-                opcode: u32::from(args.op),
-                offset: pc,
-            });
-        }
+    let unsupported = |opcode| ShaderError::UnsupportedInstruction {
+        opcode: u32::from(opcode),
+        offset: pc,
     };
-    lift_buffer_io(ctx, cur_block, args, kind, dwords, pc)
+    let op = mtbuf_format_op(args.op).ok_or_else(|| unsupported(args.op))?;
+    let format = decode_gfx10_buffer_format(format).ok_or_else(|| unsupported(format))?;
+    match FormatSource::from_instruction(format) {
+        Some(source) => lift_buffer_format(ctx, cur_block, args, op, source, pc),
+        None => lift_raw_buffer_io(
+            ctx,
+            cur_block,
+            args,
+            op.direction,
+            op.access.register_dwords(),
+            pc,
+        ),
+    }
 }

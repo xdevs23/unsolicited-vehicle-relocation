@@ -38,6 +38,7 @@ use crate::tests::pso_tests::{bytecode_ref, make_dummy_dxbc};
 use crate::tests::render_present_tests::{committed_resource, ok_slot, tex2d_desc};
 use crate::tests::uma_device_tests::StaticPipelineResolverFactory;
 use crate::tests::{create_com_obj, create_device_with_iid, make_proxy, ptr_u64};
+use crate::tests_buffer_element::raw_element;
 use crate::tests_root_uma_and_upgrade::create_heap as heap;
 
 fn buf_desc(size: u64, flags: u32) -> D3D12ResourceDesc {
@@ -139,7 +140,7 @@ fn assert_copied_views(
             offset: 256,
             size: 512,
             is_uav: false,
-            stride: 0,
+            element: raw_element(0),
         },
         CbvSrvUavDescriptor::Image {
             resource_handle: tex_h,
@@ -151,7 +152,7 @@ fn assert_copied_views(
             offset: 0,
             size: rw_size,
             is_uav: false,
-            stride: 0,
+            element: raw_element(0),
         },
         CbvSrvUavDescriptor::Image {
             resource_handle: tex_h,
@@ -163,7 +164,7 @@ fn assert_copied_views(
             offset: 0,
             size: rw_size,
             is_uav: true,
-            stride: 0,
+            element: raw_element(0),
         },
     ];
     for (idx, exp) in expected.iter().enumerate() {

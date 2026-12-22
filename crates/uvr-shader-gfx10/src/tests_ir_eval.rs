@@ -212,6 +212,25 @@ impl LaneEval {
         StepOutcome::Continued
     }
 
+    fn exec_buffer_masked_store(
+        &mut self,
+        byte_offset: ValueId,
+        clear_mask: ValueId,
+        value: ValueId,
+        predicate: Option<ValueId>,
+    ) -> StepOutcome {
+        if self.is_active(predicate) {
+            let off = self.aligned_shared_offset(byte_offset, "BufferMaskedStore");
+            let old = self.buffer.get(&off).copied().unwrap_or(0);
+            let keep = as_u32(lookup_val(&self.vals, clear_mask).1.as_scalar());
+            let placed = as_u32(lookup_val(&self.vals, value).1.as_scalar());
+            let next = (old & keep) | placed;
+            self.stores.extend([(off, u64::from(next))]);
+            self.buffer.extend([(off, next)]);
+        }
+        StepOutcome::Continued
+    }
+
     fn exec_buffer_store(
         &mut self,
         byte_offset: ValueId,
@@ -319,6 +338,13 @@ impl LaneEval {
                 predicate,
                 ..
             } => self.exec_buffer_atomic(inst, op, byte_offset, value, predicate),
+            IrOp::BufferMaskedStore {
+                byte_offset,
+                clear_mask,
+                value,
+                predicate,
+                ..
+            } => self.exec_buffer_masked_store(byte_offset, clear_mask, value, predicate),
             IrOp::BufferStore {
                 byte_offset,
                 value,

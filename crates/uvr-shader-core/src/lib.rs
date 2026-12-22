@@ -7,11 +7,13 @@ use std::sync::Arc;
 
 pub mod error;
 pub mod ir;
+mod ir_buffer;
 pub mod ir_cfg;
 mod ir_const_bits;
 mod ir_const_eval;
 mod ir_const_float;
 mod ir_image;
+mod ir_lane_eval;
 pub mod ir_opt;
 mod ir_opt_algebra;
 mod ir_opt_algebra_bits;
@@ -23,12 +25,15 @@ mod ir_opt_local;
 mod ir_opt_mem;
 mod ir_opt_sccp;
 mod ir_rewrite;
+mod ir_subgroup;
 mod ir_uses;
 pub mod ir_verify;
+mod ir_verify_buffer;
 mod ir_verify_error;
 mod ir_verify_image;
 mod ir_verify_ops;
 mod ir_verify_types;
+mod ir_wave_reduce;
 pub mod profile;
 mod profile_codec;
 mod profile_policies;
@@ -59,15 +64,17 @@ mod tests_profile;
 
 pub use error::{ContainerErrorKind, DecodeErrorKind, EmissionErrorKind, IrErrorKind, ShaderError};
 pub use ir::{
-    AtomicOp, BinaryOp, BlockId, BuiltInKind, ComparePredicate, ImageConstOffset, ImageDim,
-    ImageOffset, ImageSampleLod, IndexUniformity, IrBlock, IrInst, IrModule, IrOp, IrType,
-    MemoryScope, ResourceRef, SamplerRef, ScalarType, SubgroupOp, UnaryOp, ValueId,
+    AtomicOp, BinaryOp, BlockId, BufferFormatAccess, BuiltInKind, ComparePredicate,
+    FormatRegisterWidth, ImageConstOffset, ImageDim, ImageOffset, ImageSampleLod, IndexUniformity,
+    IrBlock, IrInst, IrModule, IrOp, IrType, MemoryScope, ResourceRef, SamplerRef, ScalarType,
+    SubgroupOp, SubgroupReduceOp, UnaryOp, ValueId,
 };
 pub use ir_opt::{
     OptimizationConfig, OptimizationPass, OptimizationProfile, OptimizationReport, optimize_module,
     optimize_module_with_config, profile_passes, run_pass,
 };
 pub use ir_verify::{IrVerifyError, verify_module};
+pub use ir_wave_reduce::reduce_whole_wave_ladders;
 pub use profile::{
     AdaptationGoal, BranchLoweringPolicy, ControlFlowPolicy, FullSubgroupPolicy, LoopControlPolicy,
     LoweringObservation, LoweringProfile, ObservedProfileComparison, PolicyMeasurement,
@@ -84,23 +91,24 @@ pub use stage::{
 };
 pub use target::{LoweringFeatureFlags, LoweringTarget};
 pub use user_data::{
-    BUFFER_STRIDE_TABLE_BINDING, BUFFER_STRIDE_TABLE_DESCRIPTOR_SET,
-    BUFFER_STRIDE_TABLE_HEADER_BYTES, BUFFER_STRIDE_TABLE_HEADER_DWORDS,
-    BUFFER_STRIDE_TABLE_LANE_BASE_DWORD, BUFFER_STRIDE_TABLE_LANE_COUNT_DWORD,
-    BUFFER_STRIDE_TABLE_LANE_DWORDS, BUFFER_STRIDE_TABLE_LANE_GROUP_LEN_DWORD,
-    BUFFER_STRIDE_TABLE_LANE_MIN_GROUP_DWORD, BUFFER_STRIDE_TABLE_ZERO_DWORD,
-    BufferStrideTableEntry, COMPUTE_SPILL_TABLE_FIRST_SGPR, D3D12_MAX_ROOT_COST,
-    DESCRIPTOR_BINDING_PARAM_STRIDE, GLOBAL_VA_TABLE_BINDING, GLOBAL_VA_TABLE_DESCRIPTOR_SET,
-    GLOBAL_VA_TABLE_ENTRY_BYTES, GLOBAL_VA_TABLE_ENTRY_DWORDS,
-    GLOBAL_VA_TABLE_ENTRY_GUEST_END_DWORD, GLOBAL_VA_TABLE_ENTRY_GUEST_START_DWORD,
-    GLOBAL_VA_TABLE_ENTRY_HOST_DELTA_DWORD, GLOBAL_VA_TABLE_HEADER_BYTES,
-    GLOBAL_VA_TABLE_HEADER_DWORDS, GLOBAL_VA_TABLE_HEADER_ENTRY_COUNT_DWORD, GlobalVaTableEntry,
-    GlobalVaTableHeader, RESOURCE_HEAP_BINDING, RESOURCE_HEAP_META_STRIDE_BYTES,
-    RESOURCE_HEAP_SAMPLED_IMAGE_SET, RESOURCE_HEAP_STORAGE_BUFFER_SET,
-    RESOURCE_HEAP_STORAGE_IMAGE_SET, RESOURCE_HEAP_STRIDE_BINDING, RootArgumentKind,
-    RootArgumentLayout, SAMPLER_HEAP_BINDING, SAMPLER_HEAP_DESCRIPTOR_SET, UserSgprContent,
-    UserSgprLayout, UserSgprSlot, decode_resource_binding, lookup_packed_buffer_stride,
-    pack_buffer_stride_table,
+    BUFFER_ELEMENT_STRIDE_BITS, BUFFER_FORMAT_NUMERIC_BITS, BUFFER_STRIDE_TABLE_BINDING,
+    BUFFER_STRIDE_TABLE_DESCRIPTOR_SET, BUFFER_STRIDE_TABLE_HEADER_BYTES,
+    BUFFER_STRIDE_TABLE_HEADER_DWORDS, BUFFER_STRIDE_TABLE_LANE_BASE_DWORD,
+    BUFFER_STRIDE_TABLE_LANE_COUNT_DWORD, BUFFER_STRIDE_TABLE_LANE_DWORDS,
+    BUFFER_STRIDE_TABLE_LANE_GROUP_LEN_DWORD, BUFFER_STRIDE_TABLE_LANE_MIN_GROUP_DWORD,
+    BUFFER_STRIDE_TABLE_ZERO_DWORD, BufferComponentField, BufferElement, BufferFormat,
+    BufferFormatLayout, BufferNumericFormat, BufferStrideTableEntry,
+    COMPUTE_SPILL_TABLE_FIRST_SGPR, D3D12_MAX_ROOT_COST, DESCRIPTOR_BINDING_PARAM_STRIDE,
+    GLOBAL_VA_TABLE_BINDING, GLOBAL_VA_TABLE_DESCRIPTOR_SET, GLOBAL_VA_TABLE_ENTRY_BYTES,
+    GLOBAL_VA_TABLE_ENTRY_DWORDS, GLOBAL_VA_TABLE_ENTRY_GUEST_END_DWORD,
+    GLOBAL_VA_TABLE_ENTRY_GUEST_START_DWORD, GLOBAL_VA_TABLE_ENTRY_HOST_DELTA_DWORD,
+    GLOBAL_VA_TABLE_HEADER_BYTES, GLOBAL_VA_TABLE_HEADER_DWORDS,
+    GLOBAL_VA_TABLE_HEADER_ENTRY_COUNT_DWORD, GlobalVaTableEntry, GlobalVaTableHeader,
+    RESOURCE_HEAP_BINDING, RESOURCE_HEAP_META_STRIDE_BYTES, RESOURCE_HEAP_SAMPLED_IMAGE_SET,
+    RESOURCE_HEAP_STORAGE_BUFFER_SET, RESOURCE_HEAP_STORAGE_IMAGE_SET,
+    RESOURCE_HEAP_STRIDE_BINDING, RootArgumentKind, RootArgumentLayout, SAMPLER_HEAP_BINDING,
+    SAMPLER_HEAP_DESCRIPTOR_SET, UserSgprContent, UserSgprLayout, UserSgprSlot,
+    decode_resource_binding, pack_buffer_stride_table,
 };
 use uvr_gfx_core::{ImageComponentType, ImageViewKind, PipelineResolverFactory};
 use uvr_registry_core::{Capability, LayerStore, RegistryError};

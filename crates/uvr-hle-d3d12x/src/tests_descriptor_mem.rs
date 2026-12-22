@@ -23,6 +23,7 @@ use crate::tests::direct::DirectTables;
 use crate::tests::mock_gfx::MockGpuHandle;
 use crate::tests::render_present_tests::{ok_slot, tex2d_desc};
 use crate::tests::{make_proxy, ptr_u64};
+use crate::tests_buffer_element::raw_element;
 
 const LIVE_CTX: ComInvokeContext = ComInvokeContext {
     has_host_allocator: true,
@@ -377,7 +378,7 @@ fn copy_descriptors_and_simple_copy_live_guest_memory_bytes() {
             offset: 64,
             size: 512,
             is_uav: false,
-            stride: 0,
+            element: raw_element(0),
         },
         CbvSrvUavDescriptor::Image {
             resource_handle: srv_tex.handle,

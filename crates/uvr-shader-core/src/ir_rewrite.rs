@@ -152,16 +152,8 @@ fn remap_image_rw_uses(op: &mut IrOp, map: &mut impl FnMut(ValueId) -> ValueId) 
     }
 }
 
-fn remap_mem_op_uses(op: &mut IrOp, map: &mut impl FnMut(ValueId) -> ValueId) {
+fn remap_output_op_uses(op: &mut IrOp, map: &mut impl FnMut(ValueId) -> ValueId) {
     match op {
-        IrOp::BufferLoad {
-            buffer,
-            byte_offset,
-        } => {
-            remap_resource(buffer, map);
-            *byte_offset = map(*byte_offset);
-        }
-        IrOp::BufferStride { buffer, .. } => remap_resource(buffer, map),
         IrOp::StoreOutput {
             value, predicate, ..
         }
@@ -179,11 +171,37 @@ fn remap_mem_op_uses(op: &mut IrOp, map: &mut impl FnMut(ValueId) -> ValueId) {
             *value = map(*value);
             remap_opt(predicate, map);
         }
+        _ => {}
+    }
+}
+
+fn remap_mem_op_uses(op: &mut IrOp, map: &mut impl FnMut(ValueId) -> ValueId) {
+    match op {
+        IrOp::BufferLoad {
+            buffer,
+            byte_offset,
+        }
+        | IrOp::BufferFormatLoad {
+            buffer,
+            byte_offset,
+            ..
+        } => {
+            remap_resource(buffer, map);
+            *byte_offset = map(*byte_offset);
+        }
+        IrOp::BufferStride { buffer, .. } => remap_resource(buffer, map),
         IrOp::BufferStore {
             buffer,
             byte_offset: addr,
             value,
             predicate,
+        }
+        | IrOp::BufferFormatStore {
+            buffer,
+            byte_offset: addr,
+            value,
+            predicate,
+            ..
         }
         | IrOp::BufferAtomic {
             buffer,
@@ -217,15 +235,22 @@ fn remap_mem_op_uses(op: &mut IrOp, map: &mut impl FnMut(ValueId) -> ValueId) {
             predicate,
             ..
         } => remap_mem_rw(addr, None, value, predicate, map),
-        IrOp::BufferAtomicCompareExchange {
+        IrOp::BufferMaskedStore {
             buffer,
             byte_offset: addr,
-            comparator,
+            clear_mask: extra,
+            value,
+            predicate,
+        }
+        | IrOp::BufferAtomicCompareExchange {
+            buffer,
+            byte_offset: addr,
+            comparator: extra,
             value,
             predicate,
         } => {
             remap_resource(buffer, map);
-            remap_mem_rw(addr, Some(comparator), value, predicate, map);
+            remap_mem_rw(addr, Some(extra), value, predicate, map);
         }
         IrOp::SharedAtomicCompareExchange {
             byte_offset: addr,
@@ -239,7 +264,7 @@ fn remap_mem_op_uses(op: &mut IrOp, map: &mut impl FnMut(ValueId) -> ValueId) {
             desired: value,
             predicate,
         } => remap_mem_rw(addr, Some(comparator), value, predicate, map),
-        _ => {}
+        _ => remap_output_op_uses(op, map),
     }
 }
 
@@ -315,6 +340,9 @@ pub(crate) fn remap_op_uses(op: &mut IrOp, map: &mut impl FnMut(ValueId) -> Valu
             }
         }
         IrOp::BufferLoad { .. }
+        | IrOp::BufferFormatLoad { .. }
+        | IrOp::BufferFormatStore { .. }
+        | IrOp::BufferMaskedStore { .. }
         | IrOp::BufferStride { .. }
         | IrOp::StoreOutput { .. }
         | IrOp::StoreBuiltIn { .. }

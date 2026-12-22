@@ -30,6 +30,7 @@ use crate::tests::mock_gfx::{MockGpuHandle, MockGpuState, MockGraphicsBackend, T
 use crate::tests::render_present_tests::ok_slot;
 use crate::tests::uma_device_tests::StaticPipelineResolverFactory;
 use crate::tests::{create_com_obj, create_device_with_iid, make_proxy, ptr_u64};
+use crate::tests_buffer_element::raw_element;
 use crate::tests_submit_pipeline::buf_desc;
 use crate::tests_uma_image_sync_state::release_all;
 
@@ -174,7 +175,7 @@ fn descriptor_table_cache_memoizes_lookups_separates_limits_and_breaks_overlap_t
                     offset: 0,
                     size: 256,
                     is_uav: false,
-                    stride: 0,
+                    element: raw_element(0),
                 },
             ),
             (
@@ -184,7 +185,7 @@ fn descriptor_table_cache_memoizes_lookups_separates_limits_and_breaks_overlap_t
                     offset: 0,
                     size: 512,
                     is_uav: true,
-                    stride: 0,
+                    element: raw_element(0),
                 },
             ),
         ]

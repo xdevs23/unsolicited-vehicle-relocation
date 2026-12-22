@@ -333,6 +333,23 @@ fn try_prefer_wave32_narrowing(
     resolve_non_compute_wave32_narrowing(module, target, usage, default_local_size, can_require_w32)
 }
 
+fn lower_subgroup_reduce_ops(target: &LoweringTarget, usage: &mut ModuleUsage) {
+    if usage
+        .subgroup_ops
+        .contains(SubgroupOperationFlags::ARITHMETIC)
+        && !target
+            .subgroup_operations
+            .contains(SubgroupOperationFlags::ARITHMETIC)
+    {
+        usage
+            .subgroup_ops
+            .remove(SubgroupOperationFlags::ARITHMETIC);
+        usage
+            .subgroup_ops
+            .insert(SubgroupOperationFlags::BALLOT | SubgroupOperationFlags::SHUFFLE);
+    }
+}
+
 pub(crate) fn resolve_wave_lowering(
     module: &IrModule,
     profile: &LoweringProfile,
@@ -390,6 +407,8 @@ pub(crate) fn resolve_wave_lowering(
             reason: EmissionErrorKind::UnsupportedWaveLowering,
         });
     }
+
+    lower_subgroup_reduce_ops(target, usage);
 
     let min_sub = target.subgroup_min_bound();
     let max_sub = target.subgroup_max_bound();

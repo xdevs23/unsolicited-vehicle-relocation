@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 
-use spirv::{LoopControl, Word};
+use spirv::{LoopControl, MemorySemantics, Scope, Word};
 use uvr_shader_core::{AtomicOp, EmissionErrorKind, IrType, ScalarType, ShaderError};
 
 use crate::emit_ops::Emitter;
@@ -72,15 +72,15 @@ impl Emitter<'_> {
         }
     }
 
-    pub(crate) fn emit_cas_loop_atomic(
+    fn emit_cas_loop_observed(
         &mut self,
-        op: AtomicOp,
         ptr: Word,
         scope_id: Word,
         sem: Word,
-        val: Word,
         scalar: ScalarType,
-    ) -> Result<Word, ShaderError> {
+        mut compute_next: impl FnMut(&mut Self, Word) -> Result<Word, ShaderError>,
+        observed_out: Option<&mut Word>,
+    ) -> Result<(), ShaderError> {
         let elem_ty = self.types.scalar_ty(&mut self.builder, scalar);
         let bool_ty = self.types.scalar_ty(&mut self.builder, ScalarType::Bool);
         let pre_label = self.current_label;
@@ -114,7 +114,7 @@ impl Emitter<'_> {
             .map_err(|_| self.err(EmissionErrorKind::BuilderFailed))?;
 
         self.begin_atomic_block(body_label)?;
-        let next = self.emit_cas_loop_next(op, cur, val, scalar)?;
+        let next = compute_next(self, cur)?;
         let observed = self
             .builder
             .atomic_compare_exchange(
@@ -143,7 +143,60 @@ impl Emitter<'_> {
             .map_err(|_| self.err(EmissionErrorKind::BuilderFailed))?;
 
         self.begin_atomic_block(merge_label)?;
+        if let Some(slot) = observed_out {
+            *slot = observed;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn emit_cas_loop_atomic(
+        &mut self,
+        op: AtomicOp,
+        ptr: Word,
+        scope_id: Word,
+        sem: Word,
+        val: Word,
+        scalar: ScalarType,
+    ) -> Result<Word, ShaderError> {
+        let mut observed = 0;
+        self.emit_cas_loop_observed(
+            ptr,
+            scope_id,
+            sem,
+            scalar,
+            |this, cur| this.emit_cas_loop_next(op, cur, val, scalar),
+            Some(&mut observed),
+        )?;
         Ok(observed)
+    }
+
+    pub(crate) fn emit_masked_cas_store(
+        &mut self,
+        ptr: Word,
+        clear_mask: Word,
+        placed: Word,
+    ) -> Result<(), ShaderError> {
+        let u32_ty = self.types.scalar_ty(&mut self.builder, ScalarType::U32);
+        let scope = self.types.scope_const(&mut self.builder, Scope::Device);
+        let relaxed = self
+            .types
+            .memory_semantics_const(&mut self.builder, MemorySemantics::empty());
+        self.emit_cas_loop_observed(
+            ptr,
+            scope,
+            relaxed,
+            ScalarType::U32,
+            |this, cur| {
+                let kept = this
+                    .builder
+                    .bitwise_and(u32_ty, None, cur, clear_mask)
+                    .map_err(|_| this.err(EmissionErrorKind::BuilderFailed))?;
+                this.builder
+                    .bitwise_or(u32_ty, None, kept, placed)
+                    .map_err(|_| this.err(EmissionErrorKind::BuilderFailed))
+            },
+            None,
+        )
     }
 
     pub(crate) fn bitcast_atomic_lane(

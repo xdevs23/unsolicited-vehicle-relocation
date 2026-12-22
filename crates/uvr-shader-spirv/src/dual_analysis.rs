@@ -32,9 +32,11 @@ fn subgroup_op_produces_dual(
         | SubgroupOp::QuadSwapY
         | SubgroupOp::QuadSwapDiagonal
         | SubgroupOp::QuadBroadcast => true,
-        SubgroupOp::Ballot | SubgroupOp::Any | SubgroupOp::All | SubgroupOp::BroadcastFirst => {
-            false
-        }
+        SubgroupOp::Ballot
+        | SubgroupOp::Any
+        | SubgroupOp::All
+        | SubgroupOp::BroadcastFirst
+        | SubgroupOp::Reduce(_) => false,
         SubgroupOp::Broadcast | SubgroupOp::Shuffle => {
             args.get(1).is_some_and(|lane| dual.contains(lane))
         }
@@ -145,6 +147,11 @@ fn op_produces_dual(
         IrOp::BufferLoad {
             buffer,
             byte_offset,
+        }
+        | IrOp::BufferFormatLoad {
+            buffer,
+            byte_offset,
+            ..
         } => resource_is_dual(*buffer, dual) || dual.contains(byte_offset),
         IrOp::BufferStride { buffer, .. } => resource_is_dual(*buffer, dual),
         IrOp::SharedLoad { byte_offset } | IrOp::GlobalLoad { addr: byte_offset } => {
@@ -197,6 +204,8 @@ fn op_produces_dual(
         | IrOp::LoadInput { .. }
         | IrOp::IsHelperInvocation
         | IrOp::BufferStore { .. }
+        | IrOp::BufferMaskedStore { .. }
+        | IrOp::BufferFormatStore { .. }
         | IrOp::GlobalStore { .. }
         | IrOp::ImageStore { .. }
         | IrOp::SharedStore { .. }

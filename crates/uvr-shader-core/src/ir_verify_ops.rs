@@ -2,9 +2,12 @@
 
 use std::collections::BTreeMap;
 
-use crate::ir::{BlockId, IrInst, IrOp, IrType, ResourceRef, ScalarType, SubgroupOp, ValueId};
+use crate::ir::{
+    BlockId, IrInst, IrOp, IrType, ResourceRef, ScalarType, SubgroupOp, SubgroupReduceOp, ValueId,
+};
 use crate::ir_cfg::is_int_scalar;
 use crate::ir_verify::DefSite;
+use crate::ir_verify_buffer::verify_buffer_or_shared_types;
 use crate::ir_verify_error::IrVerifyError;
 use crate::ir_verify_image::verify_image_types;
 use crate::stage::ShaderStage;
@@ -140,6 +143,27 @@ pub(crate) fn verify_atomic_operands(
     require_pred_bool(defs, block, idx, predicate)
 }
 
+fn verify_reduce_types(
+    defs: &BTreeMap<ValueId, DefSite>,
+    block: BlockId,
+    inst_index: usize,
+    op: SubgroupReduceOp,
+    args: &[ValueId],
+    result_type: IrType,
+) -> Result<(), IrVerifyError> {
+    let &[value] = args else {
+        return Err(IrVerifyError::InvalidOperandCount { block, inst_index });
+    };
+    if !matches!(result_type, IrType::Scalar(scalar) if op.supports(scalar)) {
+        return Err(IrVerifyError::InvalidScalarKind {
+            block,
+            inst_index,
+            actual: result_type,
+        });
+    }
+    require_type(defs, block, inst_index, value, result_type)
+}
+
 fn verify_subgroup_types(
     defs: &BTreeMap<ValueId, DefSite>,
     block: BlockId,
@@ -229,6 +253,9 @@ fn verify_subgroup_types(
                 require_type(defs, block, idx, pred, IrType::Scalar(ScalarType::Bool))?;
             }
             Ok(())
+        }
+        SubgroupOp::Reduce(reduce_op) => {
+            verify_reduce_types(defs, block, idx, reduce_op, args, result_type)
         }
         SubgroupOp::QuadSwapX | SubgroupOp::QuadSwapY | SubgroupOp::QuadSwapDiagonal => {
             if args.len() != 1 {
@@ -371,82 +398,6 @@ fn verify_global_mem_types(
     }
 }
 
-fn verify_buffer_or_shared_types(
-    defs: &BTreeMap<ValueId, DefSite>,
-    block: BlockId,
-    idx: usize,
-    inst: &IrInst,
-) -> Result<(), IrVerifyError> {
-    if let IrOp::BufferStride { buffer, .. }
-    | IrOp::BufferLoad { buffer, .. }
-    | IrOp::BufferStore { buffer, .. }
-    | IrOp::BufferAtomic { buffer, .. }
-    | IrOp::BufferAtomicCompareExchange { buffer, .. } = &inst.op
-    {
-        require_resource_ref(defs, block, idx, *buffer)?;
-    }
-    match &inst.op {
-        IrOp::BufferLoad { byte_offset, .. } | IrOp::SharedLoad { byte_offset } => {
-            require_scalar_int(defs, block, idx, *byte_offset)
-        }
-        IrOp::BufferStore {
-            byte_offset,
-            value,
-            predicate,
-            ..
-        }
-        | IrOp::SharedStore {
-            byte_offset,
-            value,
-            predicate,
-        } => {
-            require_scalar_int(defs, block, idx, *byte_offset)?;
-            check_non_void(defs, block, idx, *value)?;
-            require_pred_bool(defs, block, idx, *predicate)
-        }
-        IrOp::BufferAtomic {
-            byte_offset,
-            value,
-            predicate,
-            ..
-        }
-        | IrOp::SharedAtomic {
-            byte_offset,
-            value,
-            predicate,
-            ..
-        } => {
-            require_scalar_int(defs, block, idx, *byte_offset)?;
-            verify_atomic_operands(defs, block, idx, inst, *value, None, *predicate)
-        }
-        IrOp::BufferAtomicCompareExchange {
-            byte_offset,
-            comparator,
-            value,
-            predicate,
-            ..
-        }
-        | IrOp::SharedAtomicCompareExchange {
-            byte_offset,
-            comparator,
-            value,
-            predicate,
-        } => {
-            require_scalar_int(defs, block, idx, *byte_offset)?;
-            verify_atomic_operands(
-                defs,
-                block,
-                idx,
-                inst,
-                *value,
-                Some(*comparator),
-                *predicate,
-            )
-        }
-        _ => Ok(()),
-    }
-}
-
 pub(crate) fn verify_side_effect_and_resource_types(
     stage: ShaderStage,
     defs: &BTreeMap<ValueId, DefSite>,
@@ -459,6 +410,9 @@ pub(crate) fn verify_side_effect_and_resource_types(
             verify_subgroup_types(defs, block, idx, *op, args, inst.result_type)
         }
         IrOp::BufferLoad { .. }
+        | IrOp::BufferFormatLoad { .. }
+        | IrOp::BufferFormatStore { .. }
+        | IrOp::BufferMaskedStore { .. }
         | IrOp::BufferStride { .. }
         | IrOp::SharedLoad { .. }
         | IrOp::BufferStore { .. }

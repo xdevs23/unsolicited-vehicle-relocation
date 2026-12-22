@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: MIT
 #![forbid(unsafe_code)]
 
+mod buffer_format_decode;
 mod format_decode;
 
+pub use buffer_format_decode::{decode_gfx10_buffer_descriptor_format, decode_gfx10_buffer_format};
 pub use format_decode::decode_gfx10_image_format;
 
 use uvr_gfx_core::{CompareOp, SamplerAddressMode, SamplerBorderColor, SamplerDesc, SamplerFilter};

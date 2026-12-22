@@ -10,7 +10,7 @@ use crate::emit_ops::Emitter;
 use crate::types::EmittedValue;
 
 const RESOURCE_HEAP_META_DWORDS_SHIFT: u32 = (RESOURCE_HEAP_META_STRIDE_BYTES / 4).trailing_zeros();
-const RESOURCE_HEAP_META_STRIDE_FIELD: u32 = 0;
+const RESOURCE_HEAP_META_ELEMENT_FIELD: u32 = 0;
 const RESOURCE_HEAP_META_OFFSET_SHIFT_FIELD: u32 = 1;
 
 #[derive(Clone, Copy)]
@@ -303,7 +303,7 @@ impl Emitter<'_> {
             .map_err(|_| self.err(EmissionErrorKind::BuilderFailed))
     }
 
-    fn add_resource_heap_offset_shift(
+    pub(crate) fn add_resource_heap_offset_shift(
         &mut self,
         idx_ty: IrType,
         raw_idx: Word,
@@ -333,23 +333,17 @@ impl Emitter<'_> {
             });
         }
         let (idx_ty, idx_v) = self.lookup(index)?;
-        let u32_ty = self.types.scalar_ty(&mut self.builder, ScalarType::U32);
-        let bool_ty = self.types.scalar_ty(&mut self.builder, ScalarType::Bool);
-        let c0 = self.types.const_u32(&mut self.builder, 0);
-        let c_fallback = self.types.const_u32(&mut self.builder, fallback_stride);
         self.emit_lane_1(idx_v, |this, raw_idx| {
-            let loaded = this.load_resource_heap_meta_word(
-                idx_ty,
-                raw_idx,
-                RESOURCE_HEAP_META_STRIDE_FIELD,
-            )?;
-            let has_stride = this
-                .builder
-                .i_not_equal(bool_ty, None, loaded, c0)
-                .map_err(|_| this.err(EmissionErrorKind::BuilderFailed))?;
-            this.builder
-                .select(u32_ty, None, has_stride, loaded, c_fallback)
-                .map_err(|_| this.err(EmissionErrorKind::BuilderFailed))
+            let element = this.load_resource_heap_element(idx_ty, raw_idx)?;
+            this.element_stride_or(element, fallback_stride)
         })
+    }
+
+    pub(crate) fn load_resource_heap_element(
+        &mut self,
+        idx_ty: IrType,
+        raw_idx: Word,
+    ) -> Result<Word, ShaderError> {
+        self.load_resource_heap_meta_word(idx_ty, raw_idx, RESOURCE_HEAP_META_ELEMENT_FIELD)
     }
 }

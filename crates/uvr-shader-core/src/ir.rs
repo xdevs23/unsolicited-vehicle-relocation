@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: MIT
 
+pub use crate::ir_buffer::{BufferFormatAccess, FormatRegisterWidth};
 pub use crate::ir_image::{
     ImageConstOffset, ImageDim, ImageOffset, ImageSampleLod, IndexUniformity, ResourceRef,
     SamplerRef,
 };
+pub use crate::ir_subgroup::{SubgroupOp, SubgroupReduceOp};
 use crate::stage::{
     FragmentExecutionControl, InterpolationMode, MeshContract, ResourceBinding, ShaderStage,
     WaveSize,
@@ -101,22 +103,6 @@ pub enum ComparePredicate {
     UnorderedLe,
     UnorderedGt,
     UnorderedGe,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum SubgroupOp {
-    Ballot,
-    Broadcast,
-    BroadcastFirst,
-    Shuffle,
-    IntraHalfShuffle,
-    QuadSwapX,
-    QuadSwapY,
-    QuadSwapDiagonal,
-    QuadBroadcast,
-    Any,
-    All,
-    LaneId,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -238,6 +224,25 @@ pub enum IrOp {
     BufferStore {
         buffer: ResourceRef,
         byte_offset: ValueId,
+        value: ValueId,
+        predicate: Option<ValueId>,
+    },
+    BufferMaskedStore {
+        buffer: ResourceRef,
+        byte_offset: ValueId,
+        clear_mask: ValueId,
+        value: ValueId,
+        predicate: Option<ValueId>,
+    },
+    BufferFormatLoad {
+        buffer: ResourceRef,
+        byte_offset: ValueId,
+        access: BufferFormatAccess,
+    },
+    BufferFormatStore {
+        buffer: ResourceRef,
+        byte_offset: ValueId,
+        access: BufferFormatAccess,
         value: ValueId,
         predicate: Option<ValueId>,
     },

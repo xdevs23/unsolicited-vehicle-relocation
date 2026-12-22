@@ -33,6 +33,7 @@ use crate::tests::direct::DirectTables;
 use crate::tests::mock_gfx::{MockGpuHandle, MockGraphicsBackend, MockPresentSurfaceProvider};
 use crate::tests::render_present_tests::{ok_slot, tex2d_desc};
 use crate::tests::{create_device_with_iid, make_proxy, ptr_u64};
+use crate::tests_buffer_element::packed_float_element;
 
 const LIVE_CTX: ComInvokeContext = ComInvokeContext {
     has_host_allocator: true,
@@ -232,7 +233,7 @@ fn decode_gfx10_vsharp_with_stride_zero_stride_and_vertex_rejection() {
             offset,
             size,
             is_uav: false,
-            stride,
+            element: packed_float_element(stride),
         }))
     };
     let uma_slot = |gpu_va, size, stride| {
@@ -240,7 +241,7 @@ fn decode_gfx10_vsharp_with_stride_zero_stride_and_vertex_rejection() {
             CbvSrvUavDescriptor::RawUmaBuffer {
                 gpu_va,
                 size,
-                stride,
+                element: packed_float_element(stride),
             },
         ))
     };
@@ -314,7 +315,7 @@ fn mixed_table_bounded_scan_skips_zeroed_and_non_descriptor_slots_while_unbounde
         offset,
         size,
         is_uav: false,
-        stride,
+        element: packed_float_element(stride),
     };
     let img_entry = CbvSrvUavDescriptor::Image {
         resource_handle: srv_tex.handle,
@@ -355,7 +356,7 @@ fn mixed_table_bounded_scan_skips_zeroed_and_non_descriptor_slots_while_unbounde
                 CbvSrvUavDescriptor::RawUmaBuffer {
                     gpu_va: uma_va,
                     size: 480,
-                    stride: 16,
+                    element: packed_float_element(16),
                 },
             ),
         ]

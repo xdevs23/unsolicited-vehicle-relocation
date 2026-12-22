@@ -3,9 +3,9 @@
 use std::collections::{HashMap, HashSet};
 
 use uvr_gfx_core::{
-    BufferHandle, BufferStrideTableEntry, DescriptorBindingWrite, DescriptorResourceRef,
-    GLOBAL_VA_TABLE_BINDING, GLOBAL_VA_TABLE_DESCRIPTOR_SET, InlineSamplerBinding,
-    RootArgumentLayout, SamplerDesc,
+    BufferElement, BufferHandle, BufferStrideTableEntry, DescriptorBindingWrite,
+    DescriptorResourceRef, GLOBAL_VA_TABLE_BINDING, GLOBAL_VA_TABLE_DESCRIPTOR_SET,
+    InlineSamplerBinding, RootArgumentLayout, SamplerDesc,
 };
 
 use crate::abi::{D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, descriptor_increment_size};
@@ -50,15 +50,15 @@ impl WriteCollector {
     }
 
     pub(crate) fn push(&mut self, set: u32, binding: u32, resource: DescriptorResourceRef) {
-        self.push_with_stride(set, binding, resource, 0);
+        self.push_with_element(set, binding, resource, BufferElement::UNSPECIFIED);
     }
 
-    pub(crate) fn push_with_stride(
+    pub(crate) fn push_with_element(
         &mut self,
         set: u32,
         binding: u32,
         resource: DescriptorResourceRef,
-        stride: u32,
+        element: BufferElement,
     ) {
         let fresh = if let Some((idx, bit)) = Self::bit_slot(set, binding) {
             let is_new = (self.low_bits[idx] & bit) == 0;
@@ -73,9 +73,9 @@ impl WriteCollector {
                 binding,
                 resource,
             });
-            if self.collect_strides && set == 0 && stride > 0 {
+            if self.collect_strides && set == 0 && element != BufferElement::UNSPECIFIED {
                 self.strides
-                    .push(BufferStrideTableEntry::new(binding, stride));
+                    .push(BufferStrideTableEntry::new(binding, element));
             }
         }
     }
@@ -236,13 +236,13 @@ fn resolve_descriptor_resource(
     tables: &ObjectTables,
     uma_staging: Option<UmaStagingView<'_>>,
     desc: CbvSrvUavDescriptor,
-) -> Option<(u32, DescriptorResourceRef, u32)> {
+) -> Option<(u32, DescriptorResourceRef, BufferElement)> {
     match desc {
         CbvSrvUavDescriptor::Buffer {
             resource_handle,
             offset,
             size,
-            stride,
+            element,
             ..
         } => {
             let res = tables.resources.get(&resource_handle)?;
@@ -253,15 +253,15 @@ fn resolve_descriptor_resource(
             } else {
                 size.min(remaining).max(1)
             };
-            Some((0, buf_ref(buffer, offset, range), stride))
+            Some((0, buf_ref(buffer, offset, range), element))
         }
         CbvSrvUavDescriptor::RawUmaBuffer {
             gpu_va,
             size,
-            stride,
+            element,
         } => {
             let (buffer, offset) = uma_staging?.resolve(gpu_va, size)?;
-            Some((0, buf_ref(buffer, offset, size.max(1)), stride))
+            Some((0, buf_ref(buffer, offset, size.max(1)), element))
         }
         CbvSrvUavDescriptor::Image {
             resource_handle,
@@ -270,7 +270,11 @@ fn resolve_descriptor_resource(
         } => {
             let image = tables.resources.get(&resource_handle)?.gpu_image?;
             let set = if is_uav { 3 } else { 1 };
-            Some((set, DescriptorResourceRef::Image { image, view }, 0))
+            Some((
+                set,
+                DescriptorResourceRef::Image { image, view },
+                BufferElement::UNSPECIFIED,
+            ))
         }
     }
 }
@@ -348,10 +352,10 @@ fn append_resource_table_entries(
         }) else {
             continue;
         };
-        if let Some((set, resource, stride)) =
+        if let Some((set, resource, element)) =
             resolve_descriptor_resource(ctx.tables, ctx.uma_staging, desc)
         {
-            out.push_with_stride(set, binding, resource, stride);
+            out.push_with_element(set, binding, resource, element);
         }
     }
 }

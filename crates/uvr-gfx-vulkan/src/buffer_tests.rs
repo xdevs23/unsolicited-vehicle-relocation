@@ -4,8 +4,8 @@ use std::num::NonZeroU64;
 
 use ash::vk::{self, Handle};
 use uvr_gfx_core::{
-    BufferHandle, BufferUsageFlags, GfxError, ImageHandle, MemoryPropertyFlags, MemoryTypeInfo,
-    QueueRole, SubmissionTicket, TimelinePoint, UploadRoute,
+    BufferElement, BufferHandle, BufferUsageFlags, GfxError, ImageHandle, MemoryPropertyFlags,
+    MemoryTypeInfo, QueueRole, SubmissionTicket, TimelinePoint, UploadRoute,
 };
 
 use super::{BufferRecord, BufferTable};
@@ -216,7 +216,7 @@ fn upload_target_copy_endpoint_and_effective_tickets_merge_heap_tickets_only_whe
 fn slot_buf(buffer: BufferHandle) -> SlotOccupancyChange {
     SlotOccupancyChange::Buffer {
         buffer,
-        stride: 16,
+        element: BufferElement::UNSPECIFIED,
         offset_shift: 0,
     }
 }

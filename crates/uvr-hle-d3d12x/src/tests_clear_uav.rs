@@ -27,6 +27,7 @@ use crate::tests::mock_gfx::{MockGpuHandle, MockGraphicsBackend, MockPresentSurf
 use crate::tests::render_present_tests::{committed_resource, ok_slot, tex2d_desc};
 use crate::tests::uma_device_tests::StaticPipelineResolverFactory;
 use crate::tests::{create_device_with_iid, make_proxy, ptr_u64};
+use crate::tests_buffer_element::raw_element;
 use crate::tests_root_uma_and_upgrade::{create_heap, create_queue_alloc_cmd};
 
 struct ClearUavFixture {
@@ -198,7 +199,7 @@ fn verify_direct_clear_uav_recording_and_baseline_flush() {
                 offset: 16,
                 size: 67,
                 is_uav: true,
-                stride: 0,
+                element: raw_element(0),
             },
         )]);
     }

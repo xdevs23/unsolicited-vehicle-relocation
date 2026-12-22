@@ -7,8 +7,12 @@ use std::sync::Arc;
 
 use uvr_bridge_abi::ComInterfaceId;
 use uvr_gfx_core::{
-    BUFFER_STRIDE_TABLE_HEADER_BYTES, BufferStrideTableEntry, QueueRole, RecordedGpuOp,
-    lookup_packed_buffer_stride,
+    BUFFER_STRIDE_TABLE_HEADER_BYTES, BUFFER_STRIDE_TABLE_HEADER_DWORDS,
+    BUFFER_STRIDE_TABLE_LANE_BASE_DWORD, BUFFER_STRIDE_TABLE_LANE_COUNT_DWORD,
+    BUFFER_STRIDE_TABLE_LANE_DWORDS, BUFFER_STRIDE_TABLE_LANE_GROUP_LEN_DWORD,
+    BUFFER_STRIDE_TABLE_LANE_MIN_GROUP_DWORD, BufferElement, BufferFormatLayout,
+    BufferNumericFormat, BufferStrideTableEntry, DESCRIPTOR_BINDING_PARAM_STRIDE, QueueRole,
+    RecordedGpuOp,
 };
 use uvr_guest_mem::GuestBuffer;
 
@@ -32,6 +36,41 @@ use crate::state::CbvSrvUavDescriptor;
 use crate::tests::direct::DirectTables;
 use crate::tests::mock_gfx::{MockGpuHandle, MockGraphicsBackend};
 use crate::tests::{make_proxy, ptr_u64};
+use crate::tests_buffer_element::{raw_element, typed_element};
+
+fn lookup_packed_buffer_element(words: &[u32], binding: u32) -> Option<BufferElement> {
+    let Some(&lane_count) = words.get(BUFFER_STRIDE_TABLE_LANE_COUNT_DWORD as usize) else {
+        return BufferElement::unpack(0);
+    };
+    let lane = binding % DESCRIPTOR_BINDING_PARAM_STRIDE;
+    let group = binding / DESCRIPTOR_BINDING_PARAM_STRIDE;
+    if lane >= lane_count {
+        return BufferElement::unpack(0);
+    }
+    let dir_off = BUFFER_STRIDE_TABLE_HEADER_DWORDS + lane * BUFFER_STRIDE_TABLE_LANE_DWORDS;
+    let base = words
+        .get((dir_off + BUFFER_STRIDE_TABLE_LANE_BASE_DWORD) as usize)
+        .copied()
+        .unwrap_or(0);
+    let min_group = words
+        .get((dir_off + BUFFER_STRIDE_TABLE_LANE_MIN_GROUP_DWORD) as usize)
+        .copied()
+        .unwrap_or(0);
+    let group_len = words
+        .get((dir_off + BUFFER_STRIDE_TABLE_LANE_GROUP_LEN_DWORD) as usize)
+        .copied()
+        .unwrap_or(0);
+    let rel_group = group.wrapping_sub(min_group);
+    let word = if group < min_group || rel_group >= group_len {
+        0
+    } else {
+        words
+            .get(base.wrapping_add(rel_group) as usize)
+            .copied()
+            .unwrap_or(0)
+    };
+    BufferElement::unpack(word)
+}
 
 fn make_vsharp_bytes(gpu_va: u64, stride: u32, num_records: u32, oob_select: u32) -> [u8; 32] {
     let w0 = u32::try_from(gpu_va & 0xFFFF_FFFF).unwrap_or(0);
@@ -44,6 +83,10 @@ fn make_vsharp_bytes(gpu_va: u64, stride: u32, num_records: u32, oob_select: u32
     bytes[8..12].copy_from_slice(&num_records.to_le_bytes());
     bytes[12..16].copy_from_slice(&w3.to_le_bytes());
     bytes
+}
+
+fn byte_unorm_element(stride: u32) -> BufferElement {
+    typed_element(stride, BufferFormatLayout::R8, BufferNumericFormat::Unorm)
 }
 
 fn decode_stride_slice(bytes: &[u8], offset: u64, range: u64) -> Vec<u32> {
@@ -150,7 +193,7 @@ fn srv_and_uav_preserve_structure_byte_stride_through_tagged_descriptor_round_tr
             offset: 16,
             size: 80,
             is_uav: false,
-            stride: 8,
+            element: raw_element(8),
         }))
     );
     assert_eq!(
@@ -160,7 +203,7 @@ fn srv_and_uav_preserve_structure_byte_stride_through_tagged_descriptor_round_tr
             offset: 16,
             size: 64,
             is_uav: true,
-            stride: 16,
+            element: raw_element(16),
         }))
     );
 
@@ -236,7 +279,7 @@ fn tagged_descriptor_rejects_stride_overflow_and_stray_high_bits_on_non_buffer_k
 
     let mut corrupt_image = [0u8; 32];
     corrupt_image[0..4].copy_from_slice(&0x5556_5244u32.to_ne_bytes());
-    corrupt_image[4..8].copy_from_slice(&((1u32 << 8) | 3u32).to_ne_bytes());
+    corrupt_image[4..8].copy_from_slice(&((1u32 << 4) | 3u32).to_ne_bytes());
     assert_eq!(
         decode_raw_descriptor_bytes_with_va(corrupt_image, |_| None),
         None
@@ -244,7 +287,7 @@ fn tagged_descriptor_rejects_stride_overflow_and_stray_high_bits_on_non_buffer_k
 
     let mut corrupt_null = [0u8; 32];
     corrupt_null[0..4].copy_from_slice(&0x5556_5244u32.to_ne_bytes());
-    corrupt_null[4..8].copy_from_slice(&((2u32 << 8) | 5u32).to_ne_bytes());
+    corrupt_null[4..8].copy_from_slice(&((2u32 << 4) | 5u32).to_ne_bytes());
     assert_eq!(
         decode_raw_descriptor_bytes_with_va(corrupt_null, |_| None),
         None
@@ -265,7 +308,7 @@ fn sync_buffer_stride_table_rejects_non_bind_op_index() {
         0,
         &[BufferStrideTableEntry {
             binding: 0,
-            stride_bytes: 16,
+            element: raw_element(16),
         }],
     );
     let mut ops = vec![RecordedGpuOp::EndRendering];
@@ -292,7 +335,7 @@ fn decode_gfx10_vsharp_extracts_stride_for_all_oob_select_modes() {
             offset: 64,
             size,
             is_uav: false,
-            stride,
+            element: byte_unorm_element(stride),
         }))
     };
 
@@ -307,7 +350,7 @@ fn decode_gfx10_vsharp_extracts_stride_for_all_oob_select_modes() {
             CbvSrvUavDescriptor::RawUmaBuffer {
                 gpu_va: va,
                 size: 128,
-                stride: 8,
+                element: byte_unorm_element(8),
             }
         ))
     );
@@ -365,17 +408,36 @@ fn dispatch_submission_binds_sorted_deduped_stride_table_only_when_pipeline_uses
     else {
         panic!("stride table flush missing");
     };
-    let (Some(b0), Some(b1), Some(b2)) = (
-        fx.root_layout.table_binding(0, 0),
-        fx.root_layout.table_binding(0, 1),
-        fx.root_layout.table_binding(0, 2),
-    ) else {
+    let [Some(b0), Some(b1), Some(b2), Some(b3)] =
+        [0, 1, 2, 3].map(|slot| fx.root_layout.table_binding(0, slot))
+    else {
         panic!("table bindings must resolve");
     };
     let words0 = decode_stride_slice(packed, off0, len0);
-    assert_eq!(lookup_packed_buffer_stride(&words0, b0), 8);
-    assert_eq!(lookup_packed_buffer_stride(&words0, b1), 0);
-    assert_eq!(lookup_packed_buffer_stride(&words0, b2), 32);
+    assert_eq!(
+        lookup_packed_buffer_element(&words0, b0),
+        Some(raw_element(8))
+    );
+    assert_eq!(
+        lookup_packed_buffer_element(&words0, b1),
+        Some(typed_element(
+            4,
+            BufferFormatLayout::Rg16,
+            BufferNumericFormat::Uint
+        ))
+    );
+    assert_eq!(
+        lookup_packed_buffer_element(&words0, b2),
+        Some(raw_element(32))
+    );
+    assert_eq!(
+        lookup_packed_buffer_element(&words0, b3),
+        Some(typed_element(
+            4,
+            BufferFormatLayout::Rgba8,
+            BufferNumericFormat::Unorm
+        ))
+    );
     assert_eq!(decode_stride_slice(packed, off2, len2), vec![0, 0]);
 
     if let Some(reservation) = prepared.buffer_stride_table_reservation {

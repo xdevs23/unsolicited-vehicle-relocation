@@ -13,7 +13,6 @@ use uvr_gfx_core::{ContentDigest, DrawVariantKey};
 
 #[cfg(target_os = "linux")]
 use super::{CountingLivePageStore, buffer_handle, make_mock_device, resolve_and_commit};
-#[cfg(target_os = "linux")]
 use crate::abi::XALLOC_D3D_DESCRIPTOR_HEAP_ATTRS;
 #[cfg(target_os = "linux")]
 use crate::buffer_dirty_track::{ArmedPageSpan, UmaDirtyTracker};
@@ -32,6 +31,8 @@ use crate::raw_uma_heap_buffers::{RawUmaHeapSpan, commit_raw_uma_heap_spans_on_t
 use crate::resource_heap_sync::refresh_resource_heap_slots;
 #[cfg(target_os = "linux")]
 use crate::state::{CbvSrvUavDescriptor, DeviceState, ObjectTables};
+#[cfg(target_os = "linux")]
+use crate::tests_buffer_element::raw_element;
 #[cfg(target_os = "linux")]
 use crate::tests_guarded_pages::{GuardedPages, SharedMemfdAlias};
 #[cfg(target_os = "linux")]
@@ -146,11 +147,9 @@ fn physical_alias_write_via_second_va_is_detected_for_buffers_and_descriptor_hea
     let desc = CbvSrvUavDescriptor::RawUmaBuffer {
         gpu_va: 0x7000_0000,
         size: 512,
-        stride: 16,
+        element: raw_element(16),
     };
-    let Some(raw_desc) = encode_tagged_descriptor_bytes(Some(desc)) else {
-        panic!("descriptor encoding failed");
-    };
+    let raw_desc = encode_tagged_descriptor_bytes(Some(desc));
     let slot_idx = u32::try_from((2 * page_bytes + 64) / 32).unwrap_or(0);
     heap_alias.write_via_b(2 * page_bytes + 64, &raw_desc);
 

@@ -233,6 +233,9 @@ impl StrideDispatchFixture {
     }
 }
 
+const DXGI_FORMAT_R8G8B8A8_UNORM: u32 = 28;
+const DXGI_FORMAT_R16G16_UINT: u32 = 36;
+
 fn populate_stride_views(
     module: &D3D12XModule,
     dev: CreatedComObject,
@@ -256,6 +259,21 @@ fn populate_stride_views(
         payload_u64: 0,
         payload_w2: 16,
         payload_w3: 32,
+        ..D3D12UnorderedAccessViewDescRaw::default()
+    };
+    let srv_typed = D3D12ShaderResourceViewDescRaw {
+        format: DXGI_FORMAT_R16G16_UINT,
+        view_dimension: D3D12_SRV_DIMENSION_BUFFER,
+        shader_4_component_mapping: 0x1688,
+        payload_u64: 0,
+        payload_w2: 64,
+        ..D3D12ShaderResourceViewDescRaw::default()
+    };
+    let uav_typed = D3D12UnorderedAccessViewDescRaw {
+        format: DXGI_FORMAT_R8G8B8A8_UNORM,
+        view_dimension: D3D12_SRV_DIMENSION_BUFFER,
+        payload_u64: 0,
+        payload_w2: 64,
         ..D3D12UnorderedAccessViewDescRaw::default()
     };
     let srv_plain = D3D12ShaderResourceViewDescRaw {
@@ -297,6 +315,27 @@ fn populate_stride_views(
             ptr_u64(&raw const srv_buf_proxy),
             ptr_u64(&raw const srv_plain),
             cpu_base + 4 * inc,
+        ],
+    );
+    ok_slot(
+        module,
+        dev,
+        18,
+        &[
+            ptr_u64(&raw const srv_buf_proxy),
+            ptr_u64(&raw const srv_typed),
+            cpu_base + inc,
+        ],
+    );
+    ok_slot(
+        module,
+        dev,
+        19,
+        &[
+            ptr_u64(&raw const uav_buf_proxy),
+            0,
+            ptr_u64(&raw const uav_typed),
+            cpu_base + 3 * inc,
         ],
     );
 }

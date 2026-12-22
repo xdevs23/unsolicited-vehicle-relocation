@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #![forbid(unsafe_code)]
 
+mod buffer_format_op;
 mod cfg;
 mod cfg_dom;
 mod cfg_execz_fold;
@@ -40,6 +41,8 @@ mod ir_select_guard;
 mod lift;
 mod lift_atomic;
 mod lift_bindings;
+mod lift_buffer_format;
+mod lift_buffer_format_static;
 mod lift_bvh;
 mod lift_bvh_intersect;
 mod lift_cfg;
@@ -54,6 +57,7 @@ mod lift_exp;
 mod lift_global;
 mod lift_image;
 mod lift_image_sample;
+mod lift_lane_spill;
 mod lift_lanes;
 mod lift_mem;
 mod lift_scalar;
@@ -89,7 +93,7 @@ mod vop_arity;
 mod wave_detect;
 
 #[cfg(test)]
-mod tests_buffer_format_store;
+mod tests_buffer_format;
 #[cfg(test)]
 mod tests_buffer_idxen;
 #[cfg(test)]
@@ -161,9 +165,13 @@ mod tests_ir_select_fold;
 #[cfg(test)]
 mod tests_ir_shrink;
 #[cfg(test)]
+mod tests_lane_spill;
+#[cfg(test)]
 mod tests_lift_bindings;
 #[cfg(test)]
 mod tests_mesh;
+#[cfg(test)]
+mod tests_mtbuf_format;
 #[cfg(test)]
 mod tests_ops_extended;
 #[cfg(test)]
@@ -212,6 +220,8 @@ mod tests_vop_swap;
 mod tests_wave_detect;
 #[cfg(test)]
 mod tests_wave_eval;
+#[cfg(test)]
+mod tests_wave_reduce;
 #[cfg(test)]
 mod tests_world_audit;
 

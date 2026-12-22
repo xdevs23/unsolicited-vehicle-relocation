@@ -20,6 +20,7 @@ mod linux_x86_64 {
     use crate::raw_uma_heap_buffers::{RawUmaHeapSpan, commit_raw_uma_heap_spans_on_tables};
     use crate::resource_heap_sync::refresh_resource_heap_slots;
     use crate::state::{CbvSrvUavDescriptor, DeviceState, ObjectTables};
+    use crate::tests_buffer_element::raw_element;
     use crate::tests_raw_uma_heap_buffers::{make_dispatch_op, make_resource_heap};
     use crate::tests_uma_dirty_track::{buffer_handle, make_mock_device, resolve_and_commit};
 
@@ -349,11 +350,9 @@ mod linux_x86_64 {
         let desc0 = CbvSrvUavDescriptor::RawUmaBuffer {
             gpu_va: 0x6000_0000,
             size: 256,
-            stride: 16,
+            element: raw_element(16),
         };
-        let Some(raw0) = encode_tagged_descriptor_bytes(Some(desc0)) else {
-            panic!("failed encoding desc0");
-        };
+        let raw0 = encode_tagged_descriptor_bytes(Some(desc0));
         pair.write_va1(0, &raw0);
 
         let mut tables = ObjectTables::with_fast_views(FastTableViews::new());
@@ -396,11 +395,9 @@ mod linux_x86_64 {
         let desc300 = CbvSrvUavDescriptor::RawUmaBuffer {
             gpu_va: 0x7100_0000,
             size: 512,
-            stride: 32,
+            element: raw_element(32),
         };
-        let Some(raw300) = encode_tagged_descriptor_bytes(Some(desc300)) else {
-            panic!("failed encoding desc300");
-        };
+        let raw300 = encode_tagged_descriptor_bytes(Some(desc300));
         let slot_idx = 300u32;
         pair.write_va2(300 * 32, &raw300);
 

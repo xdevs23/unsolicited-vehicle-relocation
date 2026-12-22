@@ -3,7 +3,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use uvr_shader_core::ir_cfg::block_successors;
-use uvr_shader_core::{AtomicOp, BlockId, IrBlock, IrModule, IrOp, IrType, ScalarType, ValueId};
+use uvr_shader_core::{
+    AtomicOp, BlockId, IrBlock, IrModule, IrOp, IrType, ScalarType, SubgroupOp, ValueId,
+};
 
 pub fn collect_const_scalars(ordered_blocks: &[&IrBlock]) -> BTreeMap<ValueId, (ScalarType, u64)> {
     let mut const_ints = BTreeMap::new();
@@ -27,12 +29,10 @@ pub(crate) const fn atomic_uses_cas_loop(op: AtomicOp) -> bool {
     )
 }
 
-pub fn block_splits_inline(
-    block: &IrBlock,
-    use_demote_ext: bool,
-    has_padded_tail: bool,
-    select_splits_inline: bool,
-) -> bool {
+use crate::policy::LoweringPlan;
+
+pub fn block_splits_inline(block: &IrBlock, plan: &LoweringPlan) -> bool {
+    let has_padded_tail = plan.wave_lowering.padded_tail_threads().is_some();
     block.instructions.iter().any(|inst| match &inst.op {
         IrOp::BufferStore { predicate, .. }
         | IrOp::BufferAtomicCompareExchange { predicate, .. }
@@ -53,12 +53,18 @@ pub fn block_splits_inline(
             predicate.is_some() || has_padded_tail || atomic_uses_cas_loop(*op)
         }
         IrOp::SharedLoad { .. } => has_padded_tail,
-        IrOp::GlobalLoad { .. }
+        IrOp::BufferMaskedStore { .. }
+        | IrOp::BufferFormatStore { .. }
+        | IrOp::GlobalLoad { .. }
         | IrOp::GlobalStore { .. }
         | IrOp::GlobalAtomic { .. }
         | IrOp::GlobalAtomicCompareExchange { .. } => true,
-        IrOp::Demote { predicate } => predicate.is_some() || !use_demote_ext,
-        IrOp::Select { .. } => select_splits_inline,
+        IrOp::Subgroup {
+            op: SubgroupOp::Reduce(_),
+            ..
+        } => !plan.use_subgroup_arithmetic(),
+        IrOp::Demote { predicate } => predicate.is_some() || !plan.use_demote_ext(),
+        IrOp::Select { .. } => plan.select_splits_inline(),
         _ => false,
     })
 }

@@ -11,6 +11,8 @@ use crate::opcodes::SOPP_OP_ENDPGM;
 use crate::register;
 
 pub(crate) const SOFFSET_INLINE_ZERO: u8 = 0x80;
+const BUF_FMT_32_UINT: u8 = 20;
+const BUF_FMT_32_32_UINT: u8 = 62;
 
 #[derive(Clone, Copy)]
 pub(crate) struct BufferEnc {
@@ -47,7 +49,7 @@ fn exp_out(target: u8, en: u8, vsrc: [u8; 4]) -> [u32; 2] {
 
 pub(crate) fn mubuf(enc: BufferEnc) -> [u32; 2] {
     let w0 = (0x38u32 << 26)
-        | (u32::from(enc.op & 0x7F) << 18)
+        | (u32::from(enc.op) << 18)
         | (u32::from(enc.idxen) << 13)
         | (u32::from(enc.offen) << 12)
         | u32::from(enc.offset & 0x0FFF);
@@ -380,7 +382,7 @@ fn mtbuf_idxen_and_offen_combines_vindex_voffset_imm_and_soffset() {
             offen: true,
             idxen: true,
         },
-        0x14,
+        BUF_FMT_32_UINT,
     );
     let store_ssbo = mtbuf(
         BufferEnc {
@@ -393,7 +395,7 @@ fn mtbuf_idxen_and_offen_combines_vindex_voffset_imm_and_soffset() {
             offen: true,
             idxen: true,
         },
-        0x14,
+        BUF_FMT_32_32_UINT,
     );
     let words = [
         vop1_mov_v(1, 3),

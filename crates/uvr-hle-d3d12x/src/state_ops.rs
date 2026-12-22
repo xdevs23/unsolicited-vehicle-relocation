@@ -4,8 +4,8 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use uvr_gfx_core::{
-    BarrierStage, ContentDigest, DrawVariantKey, ImageSubresourceRange, ImageViewSpec,
-    PipelineStateDescriptor, PixelFormat, RootArgumentLayout, ScissorOp, ViewportOp,
+    BarrierStage, BufferElement, ContentDigest, DrawVariantKey, ImageSubresourceRange,
+    ImageViewSpec, PipelineStateDescriptor, PixelFormat, RootArgumentLayout, ScissorOp, ViewportOp,
 };
 
 use crate::error::D3D12XError;
@@ -191,12 +191,12 @@ pub enum CbvSrvUavDescriptor {
         offset: u64,
         size: u64,
         is_uav: bool,
-        stride: u32,
+        element: BufferElement,
     },
     RawUmaBuffer {
         gpu_va: u64,
         size: u64,
-        stride: u32,
+        element: BufferElement,
     },
     Image {
         resource_handle: u64,

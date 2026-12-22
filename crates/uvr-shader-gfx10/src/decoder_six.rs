@@ -363,7 +363,7 @@ pub fn decode_six_bit_encoding(
             let w1 = cursor.read_word()?;
             let soff_code = u16::from(field_u8(w1, 24, 0xFF));
             Gfx10InstKind::Mubuf {
-                op: field_u8(w0, 18, 0x7F),
+                op: field_u8(w0, 18, 0xFF),
                 vdata: field_u8(w1, 8, 0xFF),
                 vaddr: field_u8(w1, 0, 0xFF),
                 srsrc: field_u8(w1, 16, 0x1F) * 4,

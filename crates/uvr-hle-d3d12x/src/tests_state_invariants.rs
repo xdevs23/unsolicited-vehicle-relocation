@@ -27,6 +27,7 @@ use crate::srv_decode::{
 use crate::state::CbvSrvUavDescriptor;
 use crate::tests::render_present_tests::{committed_resource, ok_slot};
 use crate::tests::{make_proxy, ptr_u64};
+use crate::tests_buffer_element::packed_float_element;
 use crate::tests_samplers::create_live_sampler_heap;
 use crate::tests_srv_views::{DrawHarness, create_live_cbv_heap, ok_live};
 use crate::tests_uma_image_sync_state::guest_buf;
@@ -46,7 +47,7 @@ fn gfx10_descriptor_type_dispatch_ignores_trailing_bytes_and_preserves_image_sub
             CbvSrvUavDescriptor::RawUmaBuffer {
                 gpu_va: va,
                 size: 64,
-                stride: 16,
+                element: packed_float_element(16),
             }
         ))
     );

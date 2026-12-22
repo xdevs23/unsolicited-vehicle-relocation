@@ -226,6 +226,8 @@ const fn is_memory_clobber(op: &IrOp) -> bool {
         op,
         IrOp::Barrier { .. }
             | IrOp::Demote { .. }
+            | IrOp::BufferMaskedStore { .. }
+            | IrOp::BufferFormatStore { .. }
             | IrOp::BufferAtomic { .. }
             | IrOp::BufferAtomicCompareExchange { .. }
             | IrOp::GlobalAtomic { .. }
@@ -258,6 +260,10 @@ fn optimize_block_memory(
     for (idx, inst) in block.instructions.iter().enumerate() {
         if is_memory_clobber(&inst.op) {
             known_loads.clear();
+            pending_stores.clear();
+            continue;
+        }
+        if matches!(inst.op, IrOp::BufferFormatLoad { .. }) {
             pending_stores.clear();
             continue;
         }

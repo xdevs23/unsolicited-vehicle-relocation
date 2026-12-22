@@ -4,7 +4,7 @@ use std::collections::HashMap;
 
 use uvr_shader_core::{
     BlockId, DecodedContainer, FragmentExecutionControl, InterpolationMode, IrErrorKind, IrModule,
-    RootArgumentLayout, ShaderError, ShaderStage, ValueId, WaveSize,
+    RootArgumentLayout, ShaderError, ShaderStage, ValueId, WaveSize, reduce_whole_wave_ladders,
 };
 
 use crate::cfg::ControlFlowGraph;
@@ -22,6 +22,7 @@ use crate::lift_dispatch::{ActiveLoopHeader, BlockCseCache};
 use crate::lift_dpp::ActiveDpp;
 use crate::lift_exp::{ExpArgs, lift_exp, lift_vintrp, lift_vintrp_f16};
 use crate::lift_image::{MimgArgs, lift_mimg};
+use crate::lift_lane_spill::{LaneWrites, forward_lane_spills};
 use crate::lift_mem::{BufferArgs, SmemArgs, lift_mtbuf, lift_mubuf, lift_smem};
 use crate::lift_scalar::{lift_sop1, lift_sopp_body};
 use crate::lift_sdwa::ActiveSdwa;
@@ -52,6 +53,7 @@ pub struct LiftContext<'a> {
     pub cur_cfg_block: BlockId,
     pub(crate) active_loop_header: Option<ActiveLoopHeader>,
     pub ps_barycentrics: HashMap<u8, InterpolationMode>,
+    pub(crate) lane_writes: LaneWrites,
 }
 
 struct LiftInit {
@@ -90,6 +92,7 @@ impl<'a> LiftContext<'a> {
             cur_cfg_block: BlockId(0),
             active_loop_header: None,
             ps_barycentrics: HashMap::new(),
+            lane_writes: LaneWrites::default(),
         }
     }
 
@@ -253,9 +256,10 @@ impl<'a> LiftContext<'a> {
                 idxen,
                 ..
             } => {
-                let (is_mubuf, glc) = match inst {
-                    Gfx10InstKind::Mubuf { glc, .. } => (true, *glc),
-                    _ => (false, false),
+                let (glc, instruction_format) = match inst {
+                    Gfx10InstKind::Mubuf { glc, .. } => (*glc, None),
+                    Gfx10InstKind::Mtbuf { format, .. } => (false, Some(*format)),
+                    _ => (false, None),
                 };
                 let args = BufferArgs {
                     op: *op,
@@ -268,10 +272,9 @@ impl<'a> LiftContext<'a> {
                     idxen: *idxen,
                     glc,
                 };
-                if is_mubuf {
-                    lift_mubuf(self, cur_block, &args, pc)
-                } else {
-                    lift_mtbuf(self, cur_block, &args, pc)
+                match instruction_format {
+                    None => lift_mubuf(self, cur_block, &args, pc),
+                    Some(format) => lift_mtbuf(self, cur_block, &args, format, pc),
                 }
             }
             _ => self.lift_image_or_exp(cur_block, inst, pc),
@@ -434,6 +437,7 @@ pub fn lift_module(
     let inline_samplers = ctx.inline_samplers.bindings_by_slot().clone();
     let root_argument_layout = ctx.root_layout;
     let mut blocks = ctx.ssa.finish();
+    forward_lane_spills(&mut blocks, &ctx.lane_writes);
     resolve_heap_uniformity(&mut blocks);
     let fragment_control = if container.stage == ShaderStage::Fragment {
         container
@@ -460,6 +464,7 @@ pub fn lift_module(
     };
     fold_lane_mask_bits(&mut module);
     fold_select_chains(&mut module);
+    reduce_whole_wave_ladders(&mut module);
     eliminate_dead_instructions(&mut module);
     module.bindings = reconcile_bindings(&container.bindings, &module.blocks, &inline_samplers);
     Ok(module)

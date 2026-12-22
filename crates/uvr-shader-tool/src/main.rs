@@ -357,6 +357,8 @@ mod tests_ds_sub_dword_spirv;
 #[cfg(test)]
 mod tests_global_va_spirv;
 #[cfg(test)]
+mod tests_light_cluster_spirv;
+#[cfg(test)]
 mod tests_mesh_spirv;
 #[cfg(test)]
 mod tests_sampler_heap_spirv;

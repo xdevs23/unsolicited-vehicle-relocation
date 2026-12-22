@@ -302,9 +302,9 @@ const fn sampler_is_non_uniform(sampler: SamplerRef) -> bool {
 
 fn has_non_uniform_heap_ref(op: &IrOp) -> bool {
     match op {
-        IrOp::BufferLoad { buffer, .. } | IrOp::BufferStride { buffer, .. } => {
-            resource_is_non_uniform(*buffer)
-        }
+        IrOp::BufferLoad { buffer, .. }
+        | IrOp::BufferFormatLoad { buffer, .. }
+        | IrOp::BufferStride { buffer, .. } => resource_is_non_uniform(*buffer),
         IrOp::ImageSample {
             texture, sampler, ..
         }

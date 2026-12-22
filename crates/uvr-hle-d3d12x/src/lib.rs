@@ -8,6 +8,8 @@ mod blob_com;
 #[forbid(unsafe_code)]
 mod buffer_dirty_track;
 #[forbid(unsafe_code)]
+mod buffer_format_decode;
+#[forbid(unsafe_code)]
 mod buffer_page_sync;
 #[forbid(unsafe_code)]
 mod buffer_stride_table;
@@ -164,6 +166,12 @@ mod tests;
 #[cfg(test)]
 #[forbid(unsafe_code)]
 mod tests_async_graphics_defer;
+#[cfg(test)]
+#[forbid(unsafe_code)]
+mod tests_buffer_element;
+#[cfg(test)]
+#[forbid(unsafe_code)]
+mod tests_buffer_view_format;
 #[cfg(test)]
 #[forbid(unsafe_code)]
 mod tests_bundle_root_state;

@@ -3,6 +3,7 @@
 use std::collections::BTreeSet;
 
 use spirv::{LoopControl, SelectionControl};
+use uvr_gfx_core::SubgroupOperationFlags;
 use uvr_shader_core::{
     BranchLoweringPolicy, EmissionErrorKind, FragmentOutputTypes, IrModule, LoopControlPolicy,
     LoweringFeatureFlags, LoweringProfile, LoweringTarget, SelectLoweringPolicy, ShaderError,
@@ -58,6 +59,7 @@ impl WaveLowering {
 pub struct LoweringPlan {
     pub wave_lowering: WaveLowering,
     pub required_subgroup_size: Option<u32>,
+    pub max_subgroup_size: u32,
     pub require_full_subgroups: bool,
     pub workgroup_x_divisor: u32,
     pub local_size: [u32; 3],
@@ -78,6 +80,13 @@ impl LoweringPlan {
     #[must_use]
     pub const fn select_splits_inline(&self) -> bool {
         matches!(self.select_lowering, SelectLoweringPolicy::StructuredBranch)
+    }
+
+    #[must_use]
+    pub const fn use_subgroup_arithmetic(&self) -> bool {
+        self.usage
+            .subgroup_ops
+            .contains(SubgroupOperationFlags::ARITHMETIC)
     }
     #[must_use]
     pub const fn native_f16(&self) -> bool {
@@ -424,6 +433,7 @@ pub fn plan_lowering_with_profile(
     Ok(LoweringPlan {
         wave_lowering: wave.lowering,
         required_subgroup_size: wave.required_subgroup_size,
+        max_subgroup_size: target.subgroup_max_bound(),
         require_full_subgroups: wave.require_full_subgroups,
         workgroup_x_divisor: wave.workgroup_x_divisor,
         local_size,

@@ -2,9 +2,12 @@
 
 use std::mem::{offset_of, size_of};
 
-use uvr_gfx_core::{ComponentSwizzle, ImageViewKind, ImageViewSpec, PixelFormat};
+use uvr_gfx_core::{
+    BufferElement, BufferFormat, ComponentSwizzle, ImageViewKind, ImageViewSpec, PixelFormat,
+};
 
 use crate::abi::format_bytes_per_element;
+use crate::buffer_format_decode::decode_dxgi_buffer_format;
 use crate::pso_enums::{decode_dxgi_format, encode_dxgi_format};
 
 pub const D3D12_SRV_DIMENSION_BUFFER: u32 = 1;
@@ -149,38 +152,86 @@ pub(crate) const fn decode_shader_4_component_mapping(
     Some(normalize_identity_swizzle([r, g, b, a]))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct BufferViewRange {
+    pub offset: u64,
+    pub size: u64,
+    pub element: BufferElement,
+}
+
+impl BufferViewRange {
+    #[must_use]
+    pub(crate) const fn whole(byte_size: u64) -> Self {
+        Self {
+            offset: 0,
+            size: byte_size,
+            element: BufferElement::UNSPECIFIED,
+        }
+    }
+}
+
+struct BufferViewFields {
+    format: u32,
+    first_element: u64,
+    num_elements: u32,
+    structure_byte_stride: u32,
+    flags: u32,
+}
+
+impl BufferViewFields {
+    fn decode_range(&self, res_byte_size: u64) -> Option<BufferViewRange> {
+        let (elem_stride, element) = if self.structure_byte_stride > 0 {
+            (
+                u64::from(self.structure_byte_stride),
+                BufferElement::new(self.structure_byte_stride, BufferFormat::RAW)?,
+            )
+        } else if (self.flags & D3D12_BUFFER_SRV_FLAG_RAW) != 0 {
+            (4, BufferElement::UNSPECIFIED)
+        } else if self.format != 0 {
+            let fmt_bytes = format_bytes_per_element(self.format);
+            (
+                fmt_bytes.max(1),
+                BufferElement::new(
+                    u32::try_from(fmt_bytes).ok()?,
+                    decode_dxgi_buffer_format(self.format),
+                )?,
+            )
+        } else {
+            (1, BufferElement::UNSPECIFIED)
+        };
+        let offset = self.first_element.checked_mul(elem_stride).unwrap_or(0);
+        let raw_size = u64::from(self.num_elements)
+            .checked_mul(elem_stride)
+            .unwrap_or(0);
+        let size = if raw_size == 0 {
+            res_byte_size.saturating_sub(offset)
+        } else {
+            raw_size
+        };
+        Some(BufferViewRange {
+            offset,
+            size,
+            element,
+        })
+    }
+}
+
 #[must_use]
 pub(crate) fn decode_buffer_srv_range(
     desc: &D3D12ShaderResourceViewDescRaw,
     res_byte_size: u64,
-) -> (u64, u64, u32) {
+) -> Option<BufferViewRange> {
     if desc.view_dimension != D3D12_SRV_DIMENSION_BUFFER {
-        return (0, res_byte_size, 0);
+        return Some(BufferViewRange::whole(res_byte_size));
     }
-    let first_element = desc.payload_u64;
-    let num_elements = desc.payload_w2;
-    let structure_byte_stride = desc.payload_w3;
-    let flags = desc.payload_w4;
-    let (elem_stride, stride) = if structure_byte_stride > 0 {
-        (u64::from(structure_byte_stride), structure_byte_stride)
-    } else if (flags & D3D12_BUFFER_SRV_FLAG_RAW) != 0 {
-        (4, 0)
-    } else if desc.format != 0 {
-        let fmt_bytes = format_bytes_per_element(desc.format);
-        (fmt_bytes.max(1), u32::try_from(fmt_bytes).unwrap_or(0))
-    } else {
-        (1, 0)
-    };
-    let offset = first_element.checked_mul(elem_stride).unwrap_or(0);
-    let raw_size = u64::from(num_elements)
-        .checked_mul(elem_stride)
-        .unwrap_or(0);
-    let size = if raw_size == 0 {
-        res_byte_size.saturating_sub(offset)
-    } else {
-        raw_size
-    };
-    (offset, size, stride)
+    BufferViewFields {
+        format: desc.format,
+        first_element: desc.payload_u64,
+        num_elements: desc.payload_w2,
+        structure_byte_stride: desc.payload_w3,
+        flags: desc.payload_w4,
+    }
+    .decode_range(res_byte_size)
 }
 
 const fn decode_srv_view_kind(dim: u32) -> Option<ImageViewKind> {
@@ -253,34 +304,18 @@ pub(crate) const fn decode_image_srv_view(
 pub(crate) fn decode_buffer_uav_range(
     desc: &D3D12UnorderedAccessViewDescRaw,
     res_byte_size: u64,
-) -> (u64, u64, u32) {
+) -> Option<BufferViewRange> {
     if desc.view_dimension != D3D12_SRV_DIMENSION_BUFFER {
-        return (0, res_byte_size, 0);
+        return Some(BufferViewRange::whole(res_byte_size));
     }
-    let first_element = desc.payload_u64;
-    let num_elements = desc.payload_w2;
-    let structure_byte_stride = desc.payload_w3;
-    let flags = desc.payload_w6;
-    let (elem_stride, stride) = if structure_byte_stride > 0 {
-        (u64::from(structure_byte_stride), structure_byte_stride)
-    } else if (flags & D3D12_BUFFER_SRV_FLAG_RAW) != 0 {
-        (4, 0)
-    } else if desc.format != 0 {
-        let fmt_bytes = format_bytes_per_element(desc.format);
-        (fmt_bytes.max(1), u32::try_from(fmt_bytes).unwrap_or(0))
-    } else {
-        (1, 0)
-    };
-    let offset = first_element.checked_mul(elem_stride).unwrap_or(0);
-    let raw_size = u64::from(num_elements)
-        .checked_mul(elem_stride)
-        .unwrap_or(0);
-    let size = if raw_size == 0 {
-        res_byte_size.saturating_sub(offset)
-    } else {
-        raw_size
-    };
-    (offset, size, stride)
+    BufferViewFields {
+        format: desc.format,
+        first_element: desc.payload_u64,
+        num_elements: desc.payload_w2,
+        structure_byte_stride: desc.payload_w3,
+        flags: desc.payload_w6,
+    }
+    .decode_range(res_byte_size)
 }
 
 #[must_use]

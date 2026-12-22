@@ -266,6 +266,18 @@ pub(crate) fn eval_convert(src: ScalarType, dst: ScalarType, bits: u64) -> u64 {
         }
         (ScalarType::F32, ScalarType::F16) => u64::from(f32_to_f16(as_f32(bits))),
         (ScalarType::F16, ScalarType::F32) => u64::from(f16_to_f32(as_u16(bits)).to_bits()),
+        (ScalarType::U32, ScalarType::F32) => {
+            let Ok(narrow) = u16::try_from(bits) else {
+                panic!("unsigned {bits:#x} is outside the exactly tested range");
+            };
+            u64::from(f32::from(narrow).to_bits())
+        }
+        (ScalarType::I32, ScalarType::F32) => {
+            let Ok(narrow) = i16::try_from(as_u32(bits).cast_signed()) else {
+                panic!("signed {bits:#x} is outside the exactly tested range");
+            };
+            u64::from(f32::from(narrow).to_bits())
+        }
         (ScalarType::U32, ScalarType::U16) | (ScalarType::U16, ScalarType::U32) => bits & 0xFFFF,
         (ScalarType::U32, ScalarType::U64)
         | (ScalarType::U64, ScalarType::U32)

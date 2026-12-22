@@ -4,8 +4,8 @@ use std::sync::Arc;
 
 use uvr_bridge_abi::clear_com_vtables;
 use uvr_gfx_core::{
-    ComponentSwizzle, GraphicsBackendConsumer, ImageUsageFlags, ImageViewKind, ImageViewSpec,
-    PixelFormat,
+    BufferFormatLayout, BufferNumericFormat, ComponentSwizzle, GraphicsBackendConsumer,
+    ImageUsageFlags, ImageViewKind, ImageViewSpec, PixelFormat,
 };
 use uvr_guest_mem::GuestBuffer;
 use uvr_runtime_core::{ComDispatcher, ComInvokeContext, ComInvokeOutcome, CreatedComObject};
@@ -28,6 +28,7 @@ use crate::state::CbvSrvUavDescriptor;
 use crate::tests::direct::DirectTables;
 use crate::tests::mock_gfx::{MockGpuHandle, MockGraphicsBackend};
 use crate::tests::{create_device_with_iid, ptr_u64};
+use crate::tests_buffer_element::{raw_element, typed_element};
 use crate::tests_srv_views::{create_live_cbv_heap, ok_live};
 use crate::tests_uma_image_sync_state::{guest_buf, placed_tex_desc};
 
@@ -174,7 +175,7 @@ fn placed_uav_buffer_resolves_existing_buffer_and_raw_uma_va() {
     let expected_raw = CbvSrvUavDescriptor::RawUmaBuffer {
         gpu_va: raw_va + 8,
         size: 64,
-        stride: 4,
+        element: typed_element(4, BufferFormatLayout::R32, BufferNumericFormat::Uint),
     };
     assert_eq!(fx.tracked(0), Some(expected_raw));
     assert_eq!(
@@ -214,7 +215,7 @@ fn placed_uav_buffer_resolves_existing_buffer_and_raw_uma_va() {
         offset: 256,
         size: 32,
         is_uav: true,
-        stride: 32,
+        element: raw_element(32),
     };
     assert_eq!(fx.tracked(1), Some(expected_structured));
     assert_eq!(
@@ -238,7 +239,7 @@ fn placed_uav_buffer_resolves_existing_buffer_and_raw_uma_va() {
         offset: 528,
         size: 400,
         is_uav: true,
-        stride: 4,
+        element: typed_element(4, BufferFormatLayout::R32, BufferNumericFormat::Uint),
     };
     assert_eq!(fx.tracked(2), Some(expected_typed));
     assert_eq!(

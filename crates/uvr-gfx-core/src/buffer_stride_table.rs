@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: MIT
 
-use std::mem::{offset_of, size_of};
-
+use crate::buffer_format::BufferElement;
 use crate::global_va_table::GLOBAL_VA_TABLE_DESCRIPTOR_SET;
 use crate::root_layout::DESCRIPTOR_BINDING_PARAM_STRIDE;
 
@@ -19,20 +18,16 @@ pub const BUFFER_STRIDE_TABLE_LANE_MIN_GROUP_DWORD: u32 = 1;
 pub const BUFFER_STRIDE_TABLE_LANE_GROUP_LEN_DWORD: u32 = 2;
 pub const BUFFER_STRIDE_TABLE_LANE_DWORDS: u32 = 3;
 
-#[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 pub struct BufferStrideTableEntry {
     pub binding: u32,
-    pub stride_bytes: u32,
+    pub element: BufferElement,
 }
 
 impl BufferStrideTableEntry {
     #[must_use]
-    pub const fn new(binding: u32, stride_bytes: u32) -> Self {
-        Self {
-            binding,
-            stride_bytes,
-        }
+    pub const fn new(binding: u32, element: BufferElement) -> Self {
+        Self { binding, element }
     }
 }
 
@@ -96,7 +91,7 @@ pub fn pack_buffer_stride_table(entries: &[BufferStrideTableEntry]) -> Option<Ve
         let (base, min_group, _span) = lane_bases[lane];
         let rel = group.checked_sub(min_group)?;
         let word_idx = usize::try_from(base.checked_add(rel)?).ok()?;
-        words[word_idx] = entry.stride_bytes;
+        words[word_idx] = entry.element.pack();
     }
 
     let total_bytes = total_dwords.checked_mul(4)?;
@@ -108,43 +103,7 @@ pub fn pack_buffer_stride_table(entries: &[BufferStrideTableEntry]) -> Option<Ve
     Some(bytes)
 }
 
-#[must_use]
-pub fn lookup_packed_buffer_stride(words: &[u32], binding: u32) -> u32 {
-    let Some(&lane_count) = words.get(BUFFER_STRIDE_TABLE_LANE_COUNT_DWORD as usize) else {
-        return 0;
-    };
-    let lane = binding % DESCRIPTOR_BINDING_PARAM_STRIDE;
-    let group = binding / DESCRIPTOR_BINDING_PARAM_STRIDE;
-    if lane >= lane_count {
-        return 0;
-    }
-    let dir_off = BUFFER_STRIDE_TABLE_HEADER_DWORDS + lane * BUFFER_STRIDE_TABLE_LANE_DWORDS;
-    let base = words
-        .get((dir_off + BUFFER_STRIDE_TABLE_LANE_BASE_DWORD) as usize)
-        .copied()
-        .unwrap_or(0);
-    let min_group = words
-        .get((dir_off + BUFFER_STRIDE_TABLE_LANE_MIN_GROUP_DWORD) as usize)
-        .copied()
-        .unwrap_or(0);
-    let group_len = words
-        .get((dir_off + BUFFER_STRIDE_TABLE_LANE_GROUP_LEN_DWORD) as usize)
-        .copied()
-        .unwrap_or(0);
-    let rel_group = group.wrapping_sub(min_group);
-    if group < min_group || rel_group >= group_len {
-        return 0;
-    }
-    words
-        .get(base.wrapping_add(rel_group) as usize)
-        .copied()
-        .unwrap_or(0)
-}
-
 const _: () = {
-    assert!(size_of::<BufferStrideTableEntry>() == 8);
-    assert!(offset_of!(BufferStrideTableEntry, binding) == 0);
-    assert!(offset_of!(BufferStrideTableEntry, stride_bytes) == 4);
     assert!(BUFFER_STRIDE_TABLE_ZERO_DWORD == 0);
     assert!(BUFFER_STRIDE_TABLE_LANE_COUNT_DWORD == 1);
     assert!(BUFFER_STRIDE_TABLE_HEADER_DWORDS == 2);
@@ -154,55 +113,5 @@ const _: () = {
 };
 
 #[cfg(test)]
-mod tests {
-    use super::{
-        BUFFER_STRIDE_TABLE_HEADER_BYTES, BufferStrideTableEntry, DESCRIPTOR_BINDING_PARAM_STRIDE,
-        lookup_packed_buffer_stride, pack_buffer_stride_table,
-    };
-
-    fn words_from_bytes(bytes: &[u8]) -> Vec<u32> {
-        let (chunks, rem) = bytes.as_chunks::<4>();
-        assert_eq!(rem, []);
-        chunks.iter().copied().map(u32::from_le_bytes).collect()
-    }
-
-    #[test]
-    fn pack_and_lookup_empty_table() {
-        let Some(bytes) = pack_buffer_stride_table(&[]) else {
-            panic!("empty table must pack");
-        };
-        assert_eq!(bytes.len(), BUFFER_STRIDE_TABLE_HEADER_BYTES);
-        let words = words_from_bytes(&bytes);
-        assert_eq!(words, vec![0, 0]);
-        assert_eq!(lookup_packed_buffer_stride(&words, 0), 0);
-        assert_eq!(lookup_packed_buffer_stride(&words, 1234), 0);
-    }
-
-    #[test]
-    fn pack_and_lookup_root_and_sparse_table_bindings() {
-        let stride = DESCRIPTOR_BINDING_PARAM_STRIDE;
-        let entries = [
-            BufferStrideTableEntry::new(0, 8),
-            BufferStrideTableEntry::new(2, 16),
-            BufferStrideTableEntry::new(stride, 32),
-            BufferStrideTableEntry::new(3 * stride, 64),
-            BufferStrideTableEntry::new(86 * stride + 5, 128),
-        ];
-        let Some(bytes) = pack_buffer_stride_table(&entries) else {
-            panic!("table must pack");
-        };
-        let words = words_from_bytes(&bytes);
-        assert_eq!(lookup_packed_buffer_stride(&words, 0), 8);
-        assert_eq!(lookup_packed_buffer_stride(&words, 1), 0);
-        assert_eq!(lookup_packed_buffer_stride(&words, 2), 16);
-        assert_eq!(lookup_packed_buffer_stride(&words, stride), 32);
-        assert_eq!(lookup_packed_buffer_stride(&words, 2 * stride), 0);
-        assert_eq!(lookup_packed_buffer_stride(&words, 3 * stride), 64);
-        assert_eq!(lookup_packed_buffer_stride(&words, 4 * stride), 0);
-        assert_eq!(lookup_packed_buffer_stride(&words, 5), 0);
-        assert_eq!(lookup_packed_buffer_stride(&words, 85 * stride + 5), 0);
-        assert_eq!(lookup_packed_buffer_stride(&words, 86 * stride + 5), 128);
-        assert_eq!(lookup_packed_buffer_stride(&words, 87 * stride + 5), 0);
-        assert_eq!(lookup_packed_buffer_stride(&words, 6), 0);
-    }
-}
+#[path = "tests_buffer_stride_table.rs"]
+mod tests;

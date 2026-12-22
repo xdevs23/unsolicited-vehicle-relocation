@@ -373,6 +373,9 @@ impl Emitter<'_> {
     ) -> Result<EmittedValue, ShaderError> {
         let scope = self.types.scope_const(&mut self.builder, Scope::Subgroup);
         match op {
+            SubgroupOp::Reduce(reduce_op) => {
+                self.emit_subgroup_reduce(reduce_op, args, result_type)
+            }
             SubgroupOp::LaneId => Ok(EmittedValue::Single(self.load_hw_subgroup_lane_id()?)),
             SubgroupOp::Ballot => {
                 let pred = self.arg_single(args, 0)?;

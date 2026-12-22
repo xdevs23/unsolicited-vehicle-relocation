@@ -16,6 +16,7 @@ use crate::descriptor_mem::{
 use crate::state::CbvSrvUavDescriptor;
 use crate::tests::render_present_tests::ok_slot;
 use crate::tests::{make_proxy, ptr_u64};
+use crate::tests_buffer_element::packed_float_element;
 use crate::tests_srv_views::{DrawHarness, create_live_cbv_heap, ok_live};
 use crate::uma_read::read_live_uma_bytes;
 
@@ -47,7 +48,7 @@ fn decode_gfx10_buffer_descriptor_honors_oob_select_resource_level_and_add_tid()
             CbvSrvUavDescriptor::RawUmaBuffer {
                 gpu_va: va,
                 size: 160,
-                stride: 16,
+                element: packed_float_element(16),
             }
         ))
     );
@@ -58,7 +59,7 @@ fn decode_gfx10_buffer_descriptor_honors_oob_select_resource_level_and_add_tid()
             CbvSrvUavDescriptor::RawUmaBuffer {
                 gpu_va: va,
                 size: 384,
-                stride: 32,
+                element: packed_float_element(32),
             }
         ))
     );
@@ -78,7 +79,7 @@ fn decode_gfx10_buffer_descriptor_honors_oob_select_resource_level_and_add_tid()
             offset: 256,
             size: 3840,
             is_uav: false,
-            stride: 64,
+            element: packed_float_element(64),
         }))
     );
     let oob3 = encode_vsharp_bytes(va, 64, 512, base_w3 | (3u32 << 28));
@@ -88,7 +89,7 @@ fn decode_gfx10_buffer_descriptor_honors_oob_select_resource_level_and_add_tid()
             CbvSrvUavDescriptor::RawUmaBuffer {
                 gpu_va: va,
                 size: 512,
-                stride: 64,
+                element: packed_float_element(64),
             }
         ))
     );

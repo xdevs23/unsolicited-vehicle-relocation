@@ -4,6 +4,7 @@ use crate::descriptor_mem::{
     DescriptorSlotState, ResolvedVaTarget, decode_raw_descriptor_bytes_with_va,
 };
 use crate::state::CbvSrvUavDescriptor;
+use crate::tests_buffer_element::packed_float_element;
 
 const VALID_VA: u64 = 0x0000_2345_6789_0000;
 const VALID_W3: u32 = 0x0002_403C;
@@ -63,7 +64,7 @@ fn vsharp_accepts_w1_swizzle_enable_and_rejects_noncanonical_va() {
             CbvSrvUavDescriptor::RawUmaBuffer {
                 gpu_va: VALID_VA,
                 size: 128,
-                stride: 16,
+                element: packed_float_element(16),
             }
         ))
     );
@@ -74,7 +75,7 @@ fn vsharp_accepts_w1_swizzle_enable_and_rejects_noncanonical_va() {
             offset: 64,
             size: 128,
             is_uav: false,
-            stride: 16,
+            element: packed_float_element(16),
         }))
     );
 
@@ -97,7 +98,7 @@ fn vsharp_accepts_w1_swizzle_enable_and_rejects_noncanonical_va() {
             CbvSrvUavDescriptor::RawUmaBuffer {
                 gpu_va: max_canonical_va,
                 size: 128,
-                stride: 16,
+                element: packed_float_element(16),
             }
         ))
     );
@@ -139,7 +140,7 @@ fn vsharp_rejects_zero_format_and_reserved_dst_selectors() {
                     CbvSrvUavDescriptor::RawUmaBuffer {
                         gpu_va: VALID_VA,
                         size: 128,
-                        stride: 16,
+                        element: packed_float_element(16),
                     }
                 ))
             );
@@ -157,7 +158,7 @@ fn vsharp_accepts_oob_select_raw_regardless_of_stride() {
             CbvSrvUavDescriptor::RawUmaBuffer {
                 gpu_va: VALID_VA,
                 size: 512,
-                stride: 16,
+                element: packed_float_element(16),
             }
         ))
     );
@@ -168,7 +169,7 @@ fn vsharp_accepts_oob_select_raw_regardless_of_stride() {
             offset: 64,
             size: 512,
             is_uav: false,
-            stride: 16,
+            element: packed_float_element(16),
         }))
     );
 
@@ -179,7 +180,7 @@ fn vsharp_accepts_oob_select_raw_regardless_of_stride() {
             CbvSrvUavDescriptor::RawUmaBuffer {
                 gpu_va: VALID_VA,
                 size: 512,
-                stride: 0,
+                element: packed_float_element(0),
             }
         ))
     );

@@ -5,7 +5,8 @@ use std::num::NonZeroU64;
 
 use ash::vk::{self, Handle};
 use uvr_gfx_core::{
-    BufferHandle, GfxError, ImageHandle, QueueRole, SubmissionTicket, TimelinePoint,
+    BufferElement, BufferFormat, BufferHandle, GfxError, ImageHandle, QueueRole, SubmissionTicket,
+    TimelinePoint,
 };
 
 use super::{
@@ -18,6 +19,13 @@ use crate::command_record::NullDescriptorSupport;
 use crate::image::ImageTable;
 use crate::queue_tickets::QueueTicketSet;
 use crate::resource_heap_commit::decrement_image_refs;
+
+fn raw_element(stride: u32) -> BufferElement {
+    let Some(element) = BufferElement::new(stride, BufferFormat::RAW) else {
+        panic!("stride {stride} must be representable");
+    };
+    element
+}
 
 fn buf(id: u64) -> BufferHandle {
     let Some(nz) = NonZeroU64::new(id) else {
@@ -115,7 +123,7 @@ fn slot_tracker_maintains_refcounts_evictions_meta_writes_and_destroyed_tombston
         0,
         SlotOccupancyChange::Buffer {
             buffer: buf_a,
-            stride: 32,
+            element: raw_element(32),
             offset_shift: 12,
         },
     );
@@ -167,7 +175,7 @@ fn slot_tracker_maintains_refcounts_evictions_meta_writes_and_destroyed_tombston
         1,
         SlotOccupancyChange::Buffer {
             buffer: buf_b,
-            stride: 16,
+            element: raw_element(16),
             offset_shift: 4,
         },
     );
@@ -216,7 +224,7 @@ fn slot_tracker_maintains_buffer_refcounts_across_write_overwrite_clear_and_drai
     let buf_b = buf(21);
     let mk_buf = |buffer: BufferHandle| SlotOccupancyChange::Buffer {
         buffer,
-        stride: 16,
+        element: raw_element(16),
         offset_shift: 0,
     };
 
@@ -269,7 +277,7 @@ fn occupied_overwrite_waits_only_on_occupied_slots_with_pending_tickets() {
         1,
         SlotOccupancyChange::Buffer {
             buffer: buf(1),
-            stride: 16,
+            element: raw_element(16),
             offset_shift: 0,
         },
     );

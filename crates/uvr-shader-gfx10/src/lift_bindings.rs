@@ -96,6 +96,36 @@ struct UsedBindings {
     storage_textures: BTreeSet<u32>,
 }
 
+impl UsedBindings {
+    fn record_heap_buffer(&mut self) {
+        self.special.insert(
+            SpecialBindingFlags::RESOURCE_HEAP_BUFFERS
+                | SpecialBindingFlags::RESOURCE_HEAP_STRIDE_TABLE,
+        );
+    }
+
+    fn record_buffer_read(&mut self, buffer: ResourceRef) {
+        match buffer {
+            ResourceRef::Binding(binding_index) => self.read_buffers.extend([binding_index]),
+            ResourceRef::Heap { .. } => self.record_heap_buffer(),
+        }
+    }
+
+    fn record_buffer_write(&mut self, buffer: ResourceRef) {
+        match buffer {
+            ResourceRef::Binding(binding_index) => self.write_buffers.extend([binding_index]),
+            ResourceRef::Heap { .. } => self.record_heap_buffer(),
+        }
+    }
+
+    fn record_element_lookup(&mut self, buffer: ResourceRef) {
+        self.special.insert(match buffer {
+            ResourceRef::Binding(_) => SpecialBindingFlags::BUFFER_STRIDE_TABLE,
+            ResourceRef::Heap { .. } => SpecialBindingFlags::RESOURCE_HEAP_STRIDE_TABLE,
+        });
+    }
+}
+
 fn record_used_op(
     op: &IrOp,
     usage: &mut UsedBindings,
@@ -103,30 +133,20 @@ fn record_used_op(
     deferred_heap_reads: &mut Vec<ValueId>,
 ) {
     match *op {
-        IrOp::BufferLoad { buffer, .. } => match buffer {
-            ResourceRef::Binding(binding_index) => usage.read_buffers.extend([binding_index]),
-            ResourceRef::Heap { .. } => usage.special.insert(
-                SpecialBindingFlags::RESOURCE_HEAP_BUFFERS
-                    | SpecialBindingFlags::RESOURCE_HEAP_STRIDE_TABLE,
-            ),
-        },
-        IrOp::BufferStride { buffer, .. } => match buffer {
-            ResourceRef::Binding(_) => usage
-                .special
-                .insert(SpecialBindingFlags::BUFFER_STRIDE_TABLE),
-            ResourceRef::Heap { .. } => usage
-                .special
-                .insert(SpecialBindingFlags::RESOURCE_HEAP_STRIDE_TABLE),
-        },
+        IrOp::BufferLoad { buffer, .. } => usage.record_buffer_read(buffer),
+        IrOp::BufferStride { buffer, .. } => usage.record_element_lookup(buffer),
+        IrOp::BufferFormatLoad { buffer, .. } => {
+            usage.record_buffer_read(buffer);
+            usage.record_element_lookup(buffer);
+        }
+        IrOp::BufferFormatStore { buffer, .. } => {
+            usage.record_buffer_write(buffer);
+            usage.record_element_lookup(buffer);
+        }
         IrOp::BufferStore { buffer, .. }
+        | IrOp::BufferMaskedStore { buffer, .. }
         | IrOp::BufferAtomic { buffer, .. }
-        | IrOp::BufferAtomicCompareExchange { buffer, .. } => match buffer {
-            ResourceRef::Binding(binding_index) => usage.write_buffers.extend([binding_index]),
-            ResourceRef::Heap { .. } => usage.special.insert(
-                SpecialBindingFlags::RESOURCE_HEAP_BUFFERS
-                    | SpecialBindingFlags::RESOURCE_HEAP_STRIDE_TABLE,
-            ),
-        },
+        | IrOp::BufferAtomicCompareExchange { buffer, .. } => usage.record_buffer_write(buffer),
         IrOp::GlobalLoad { .. }
         | IrOp::GlobalStore { .. }
         | IrOp::GlobalAtomic { .. }

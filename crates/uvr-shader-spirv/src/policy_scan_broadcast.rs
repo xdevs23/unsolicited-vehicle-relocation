@@ -4,8 +4,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use uvr_gfx_core::SubgroupOperationFlags;
 use uvr_shader_core::{
-    BinaryOp, ComparePredicate, IrInst, IrModule, IrOp, IrType, ScalarType, SubgroupOp, ValueId,
-    WaveSize,
+    BinaryOp, ComparePredicate, IrInst, IrModule, IrOp, IrType, ScalarType, SubgroupOp,
+    SubgroupReduceOp, ValueId, WaveSize,
 };
 
 use crate::emit_cast::{bit_width, is_float};
@@ -138,6 +138,13 @@ pub(crate) fn scan_subgroup_op(
                 SubgroupOperationFlags::VOTE,
             )
         }
+        SubgroupOp::Reduce(_) => {
+            subgroup.cross_half.note(CrossHalfUsage::ActiveLanes);
+            (
+                WaveWidthSensitivity::WaveWidthDependent,
+                SubgroupOperationFlags::ARITHMETIC,
+            )
+        }
         SubgroupOp::LaneId => (
             WaveWidthSensitivity::LaneIdOnly,
             SubgroupOperationFlags::empty(),
@@ -177,6 +184,12 @@ const fn same_shape_and_width(a: IrType, b: IrType) -> bool {
     )
 }
 
+fn neutral_operand(op: BinaryOp, scalar: ScalarType) -> Option<NarrowBroadcastIdentity> {
+    SubgroupReduceOp::from_binary(op)?
+        .identity_bits(scalar)
+        .map(NarrowBroadcastIdentity::ConstBits)
+}
+
 fn combine_identity(
     op: BinaryOp,
     broadcast_ty: IrType,
@@ -198,25 +211,9 @@ fn combine_identity(
         BinaryOp::BitAnd | BinaryOp::BitOr if !is_float(op_scalar) && value_ty == broadcast_ty => {
             Some(self_identity)
         }
-        BinaryOp::Add if op_scalar != ScalarType::Bool => {
-            Some(NarrowBroadcastIdentity::ConstBits(match op_scalar {
-                ScalarType::F16 => 0x8000,
-                ScalarType::F32 => u64::from((-0.0_f32).to_bits()),
-                ScalarType::F64 => (-0.0_f64).to_bits(),
-                _ => 0,
-            }))
-        }
-        BinaryOp::BitXor if !is_float(op_scalar) => Some(NarrowBroadcastIdentity::ConstBits(0)),
-        BinaryOp::Mul
-            if op_scalar != ScalarType::Bool
-                && (!is_float(broadcast_scalar) || is_float(op_scalar)) =>
-        {
-            Some(NarrowBroadcastIdentity::ConstBits(match op_scalar {
-                ScalarType::F16 => 0x3C00,
-                ScalarType::F32 => u64::from(1.0_f32.to_bits()),
-                ScalarType::F64 => 1.0_f64.to_bits(),
-                _ => 1,
-            }))
+        BinaryOp::Add | BinaryOp::BitXor => neutral_operand(op, op_scalar),
+        BinaryOp::Mul if !is_float(broadcast_scalar) || is_float(op_scalar) => {
+            neutral_operand(op, op_scalar)
         }
         _ => None,
     }

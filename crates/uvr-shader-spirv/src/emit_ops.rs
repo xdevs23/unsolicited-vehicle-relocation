@@ -9,6 +9,7 @@ use uvr_shader_core::{
     ShaderStage, ValueId,
 };
 
+use crate::emit_buffer_format::BufferFormatFn;
 use crate::emit_global_va_table::ResolveGlobalVaFn;
 use crate::emit_image::{ImageGatherArgs, ImageSampleArgs};
 use crate::policy::LoweringPlan;
@@ -50,7 +51,8 @@ pub struct Emitter<'a> {
     pub padded_active_mask: Option<EmittedValue>,
     pub resolve_global_va_fn: Option<ResolveGlobalVaFn>,
     pub block_resolved_va: BTreeMap<(ValueId, bool), (u64, Word, Word)>,
-    pub hoisted_buffer_strides: BTreeMap<u32, Word>,
+    pub hoisted_buffer_elements: BTreeMap<u32, Word>,
+    pub buffer_format_fns: BTreeMap<BufferFormatFn, Word>,
 }
 
 impl Emitter<'_> {
@@ -291,6 +293,11 @@ impl Emitter<'_> {
                 buffer,
                 byte_offset,
             } => self.emit_buffer_load(*buffer, *byte_offset, result_type),
+            IrOp::BufferFormatLoad {
+                buffer,
+                byte_offset,
+                access,
+            } => self.emit_buffer_format_load(*buffer, *byte_offset, *access),
             IrOp::BufferStride {
                 buffer,
                 fallback_stride,

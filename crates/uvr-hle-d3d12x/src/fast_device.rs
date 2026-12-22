@@ -96,10 +96,7 @@ fn fast_create_srv_or_uav(
     if views.device(device_handle).is_none() {
         return com_ok(HRESULT_S_OK);
     }
-    if let Err(outcome) = write_srv_or_uav_guest_mem(live_guest_mem, decoded.dest_cpu_handle, view)
-    {
-        return outcome;
-    }
+    write_srv_or_uav_guest_mem(live_guest_mem, decoded.dest_cpu_handle, view);
     match tables.tell(TablesMsg::PipelinedDevice(PipelinedDeviceOp::CbvSrvUav {
         device_handle,
         dest_cpu_handle: decoded.dest_cpu_handle,

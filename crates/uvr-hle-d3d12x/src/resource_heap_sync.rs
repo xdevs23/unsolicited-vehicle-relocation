@@ -182,7 +182,7 @@ pub(crate) fn resolve_resource_heap_slot(
             resource_handle,
             offset,
             size,
-            stride,
+            element,
             ..
         } => {
             let Some(res) = tables.resources.get(&resource_handle) else {
@@ -201,13 +201,13 @@ pub(crate) fn resolve_resource_heap_slot(
                 buffer,
                 offset,
                 range,
-                stride,
+                element,
             }
         }
         CbvSrvUavDescriptor::RawUmaBuffer {
             gpu_va,
             size,
-            stride,
+            element,
         } => {
             let resolved = tables
                 .devices
@@ -221,7 +221,7 @@ pub(crate) fn resolve_resource_heap_slot(
                 buffer,
                 offset,
                 range: size.max(1),
-                stride,
+                element,
             }
         }
         CbvSrvUavDescriptor::Image {

@@ -15,6 +15,7 @@ use crate::cfg_order::{
     block_splits_inline, collect_const_scalars, find_block_loop_merge, order_blocks_rpo,
 };
 use crate::dual_analysis::compute_dual_values;
+use crate::emit_buffer_format::emit_buffer_format_fns;
 use crate::emit_buffer_stride_table::emit_table_lookup_helpers;
 use crate::emit_global::collect_u64_add_const;
 use crate::emit_ops::{Emitter, PendingPhi, PhiHalf};
@@ -263,17 +264,11 @@ impl Emitter<'_> {
             if let Some(total_threads) = self.plan.wave_lowering.padded_tail_threads() {
                 self.padded_active_mask = Some(self.emit_padded_active_mask(total_threads)?);
             }
-            self.hoist_entry_buffer_strides()?;
+            self.hoist_entry_buffer_elements()?;
         }
 
         let loop_merge_info = find_block_loop_merge(block);
-        let split_loop_header = loop_merge_info.is_some()
-            && block_splits_inline(
-                block,
-                self.plan.use_demote_ext(),
-                self.plan.wave_lowering.padded_tail_threads().is_some(),
-                self.plan.select_splits_inline(),
-            );
+        let split_loop_header = loop_merge_info.is_some() && block_splits_inline(block, self.plan);
         let mut synthetic_continue: Option<Word> = None;
         let mut emitted_loop_merge = false;
 
@@ -405,6 +400,12 @@ pub fn emit_module_with_profile(
     let resources = declare_resources(&mut builder, &mut types, module, &plan)?;
     let resolve_global_va_fn =
         emit_table_lookup_helpers(&mut builder, &mut types, stage, &resources)?;
+    let buffer_format_fns = emit_buffer_format_fns(
+        &mut builder,
+        &mut types,
+        stage,
+        &plan.usage.buffer_format_fns,
+    )?;
 
     let fail = || ShaderError::EmissionFailed {
         stage,
@@ -453,7 +454,8 @@ pub fn emit_module_with_profile(
         padded_active_mask: None,
         resolve_global_va_fn,
         block_resolved_va: BTreeMap::new(),
-        hoisted_buffer_strides: BTreeMap::new(),
+        hoisted_buffer_elements: BTreeMap::new(),
+        buffer_format_fns,
     };
 
     for block in ordered_blocks {

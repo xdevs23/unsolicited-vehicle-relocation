@@ -4,8 +4,8 @@ use std::collections::BTreeMap;
 
 use ash::vk;
 use uvr_gfx_core::{
-    BufferHandle, GfxError, ImageHandle, RESOURCE_HEAP_BINDING, RESOURCE_HEAP_META_STRIDE_BYTES,
-    ResourceHeapSlot, ResourceHeapUpdate,
+    BufferElement, BufferHandle, GfxError, ImageHandle, RESOURCE_HEAP_BINDING,
+    RESOURCE_HEAP_META_STRIDE_BYTES, ResourceHeapSlot, ResourceHeapUpdate,
 };
 
 use crate::buffer::BufferTable;
@@ -30,7 +30,7 @@ enum ResolvedSlotUpdate {
     Buffer {
         buffer: BufferHandle,
         info: vk::DescriptorBufferInfo,
-        stride: u32,
+        element: BufferElement,
         offset_shift: u32,
     },
     Image {
@@ -57,12 +57,12 @@ fn resolved_to_occupancy_change(item: &ResolvedSlotUpdate) -> SlotOccupancyChang
         ResolvedSlotUpdate::Empty => SlotOccupancyChange::Empty,
         ResolvedSlotUpdate::Buffer {
             buffer,
-            stride,
+            element,
             offset_shift,
             ..
         } => SlotOccupancyChange::Buffer {
             buffer,
-            stride,
+            element,
             offset_shift,
         },
         ResolvedSlotUpdate::Image {
@@ -108,7 +108,7 @@ fn resolve_slot_updates(
                 buffer,
                 offset,
                 range,
-                stride,
+                element,
             } => {
                 let record = ctx.buffers.get(buffer)?;
                 let info = make_buffer_descriptor_info(
@@ -124,7 +124,7 @@ fn resolve_slot_updates(
                 ResolvedSlotUpdate::Buffer {
                     buffer,
                     info,
-                    stride,
+                    element,
                     offset_shift,
                 }
             }

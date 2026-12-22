@@ -6,7 +6,7 @@ use std::collections::{HashMap, HashSet};
 
 use ash::vk;
 use uvr_gfx_core::{
-    BufferHandle, GfxError, GpuCapabilities, GpuFeatureFlags, ImageHandle,
+    BufferElement, BufferHandle, GfxError, GpuCapabilities, GpuFeatureFlags, ImageHandle,
     RESOURCE_HEAP_META_STRIDE_BYTES, SubmissionTicket,
 };
 
@@ -167,7 +167,7 @@ pub(crate) enum SlotOccupancyChange {
     Empty,
     Buffer {
         buffer: BufferHandle,
-        stride: u32,
+        element: BufferElement,
         offset_shift: u32,
     },
     Image {
@@ -327,13 +327,13 @@ impl ResourceHeapSlotTracker {
             }
             SlotOccupancyChange::Buffer {
                 buffer,
-                stride,
+                element,
                 offset_shift,
             } => {
                 self.slots.extend([(index, OccupiedSlot::Buffer(buffer))]);
                 inc_refcount(&mut self.buffer_refcounts, buffer);
                 actions.inserted_buffer = Some(buffer);
-                actions.meta_write = Some([stride, offset_shift]);
+                actions.meta_write = Some([element.pack(), offset_shift]);
                 actions.clear_sampled_image = had_sampled;
                 actions.clear_storage_image = had_storage;
             }

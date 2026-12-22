@@ -275,6 +275,9 @@ impl Emitter<'_> {
                     .map_err(|_| self.err(EmissionErrorKind::BuilderFailed))?;
                 Ok(EmittedValue::Single(combined))
             }
+            SubgroupOp::Reduce(reduce_op) => {
+                self.emit_subgroup_reduce(reduce_op, args, result_type)
+            }
             SubgroupOp::BroadcastFirst => self.emit_w64_broadcast_first(scope, args, result_type),
             SubgroupOp::Broadcast | SubgroupOp::Shuffle => {
                 let val = self.arg_value(args, 0)?;

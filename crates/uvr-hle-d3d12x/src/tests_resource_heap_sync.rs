@@ -11,8 +11,8 @@ use std::sync::Arc;
 
 use uvr_bridge_abi::{ComInterfaceId, clear_com_vtables};
 use uvr_gfx_core::{
-    BindDescriptorsOp, GraphicsBackendConsumer, PipelineResolverFactoryConsumer, RecordedGpuOp,
-    ResourceHeapSlot, ResourceHeapUpdate,
+    BindDescriptorsOp, BufferFormatLayout, BufferNumericFormat, GraphicsBackendConsumer,
+    PipelineResolverFactoryConsumer, RecordedGpuOp, ResourceHeapSlot, ResourceHeapUpdate,
 };
 use uvr_runtime_core::{ComDispatcher, CreatedComObject};
 
@@ -36,6 +36,7 @@ use crate::guids::IID_ID3D12DEVICE;
 use crate::tests::mock_gfx::{MockGpuHandle, MockGraphicsBackend};
 use crate::tests::render_present_tests::{committed_resource, ok_slot, tex2d_desc};
 use crate::tests::{create_com_obj, create_device_with_iid, make_proxy, ptr_u64};
+use crate::tests_buffer_element::{raw_element, typed_element};
 
 pub(crate) fn setup_module() -> (D3D12XModule, MockGpuHandle, CreatedComObject) {
     clear_com_vtables();
@@ -129,17 +130,17 @@ fn assert_initial_slot_kinds(updates: &[ResourceHeapUpdate]) {
         ResourceHeapSlot::Buffer {
             offset: 32,
             range: 64,
-            stride: 16,
+            element,
             ..
-        }
+        } if element == raw_element(16)
     ));
     assert!(matches!(
         updates[1].slot,
         ResourceHeapSlot::Buffer {
             range: 256,
-            stride: 0,
+            element,
             ..
-        }
+        } if element == raw_element(0)
     ));
     assert!(matches!(
         updates[2].slot,
@@ -158,9 +159,9 @@ fn assert_initial_slot_kinds(updates: &[ResourceHeapUpdate]) {
         ResourceHeapSlot::Buffer {
             offset: 0,
             range: 256,
-            stride: 32,
+            element,
             ..
-        }
+        } if element == typed_element(32, BufferFormatLayout::R8, BufferNumericFormat::Unorm)
     ));
 }
 
@@ -172,9 +173,9 @@ fn assert_incremental_diff(diff: &[ResourceHeapUpdate]) {
         ResourceHeapSlot::Buffer {
             offset: 0,
             range: 256,
-            stride: 32,
+            element,
             ..
-        }
+        } if element == raw_element(32)
     ));
     assert_eq!(
         diff[1],

@@ -23,6 +23,8 @@ enum ResultRule {
 const fn op_result_rule(op: &IrOp) -> ResultRule {
     match op {
         IrOp::BufferStore { .. }
+        | IrOp::BufferMaskedStore { .. }
+        | IrOp::BufferFormatStore { .. }
         | IrOp::GlobalStore { .. }
         | IrOp::ImageStore { .. }
         | IrOp::SharedStore { .. }

@@ -74,6 +74,8 @@ pub(crate) const fn is_dce_root(inst: &IrInst) -> bool {
     matches!(
         inst.op,
         IrOp::BufferStore { .. }
+            | IrOp::BufferMaskedStore { .. }
+            | IrOp::BufferFormatStore { .. }
             | IrOp::BufferAtomic { .. }
             | IrOp::BufferAtomicCompareExchange { .. }
             | IrOp::GlobalStore { .. }

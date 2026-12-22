@@ -343,6 +343,9 @@ fn is_draw_uniform_value(
 fn visit_heap_index_operands_mut(op: &mut IrOp, mut f: impl FnMut(ValueId, &mut IndexUniformity)) {
     let (res, samp) = match op {
         IrOp::BufferLoad { buffer, .. }
+        | IrOp::BufferFormatLoad { buffer, .. }
+        | IrOp::BufferFormatStore { buffer, .. }
+        | IrOp::BufferMaskedStore { buffer, .. }
         | IrOp::BufferStride { buffer, .. }
         | IrOp::BufferStore { buffer, .. }
         | IrOp::BufferAtomic { buffer, .. }

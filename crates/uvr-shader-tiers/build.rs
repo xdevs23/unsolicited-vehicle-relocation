@@ -7,14 +7,23 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-const SOURCE_ROOTS: [&str; 4] = [
+const SOURCE_ROOTS: [&str; 5] = [
+    "../uvr-gfx10-desc/src",
     "../uvr-shader-container/src",
     "../uvr-shader-core/src",
     "../uvr-shader-gfx10/src",
     "../uvr-shader-spirv/src",
 ];
 
-const LOCAL_STAGE_SOURCES: [&str; 3] = ["src/bin_io.rs", "src/compile.rs", "src/stage_cache.rs"];
+const STAGE_SOURCE_FILES: [&str; 7] = [
+    "../uvr-gfx-core/src/buffer_format.rs",
+    "../uvr-gfx-core/src/buffer_stride_table.rs",
+    "../uvr-gfx-core/src/global_va_table.rs",
+    "../uvr-gfx-core/src/root_layout.rs",
+    "src/bin_io.rs",
+    "src/compile.rs",
+    "src/stage_cache.rs",
+];
 
 const SHA256_K: [u32; 64] = [
     0x428a_2f98,
@@ -258,7 +267,7 @@ fn main() -> io::Result<()> {
         let root_path = manifest_dir.join(root);
         collect_source_files(&root_path, root, &mut files)?;
     }
-    for rel in LOCAL_STAGE_SOURCES {
+    for rel in STAGE_SOURCE_FILES {
         let path = manifest_dir.join(rel);
         println!("cargo:rerun-if-changed={}", path.display());
         files.push((String::from(rel), path));
@@ -266,7 +275,7 @@ fn main() -> io::Result<()> {
     files.sort_by(|a, b| a.0.cmp(&b.0));
 
     let mut hasher = Sha256::new();
-    hasher.update(b"uvr-stage-compiler-fingerprint-v2");
+    hasher.update(b"uvr-stage-compiler-fingerprint-v3");
     for (rel, path) in &files {
         let content = fs::read(path)?;
         let path_len = u64::try_from(rel.len()).unwrap_or(u64::MAX);

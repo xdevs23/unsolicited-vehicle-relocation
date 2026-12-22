@@ -3,6 +3,7 @@
 use std::fmt;
 use std::num::NonZeroU64;
 
+use crate::buffer_format::BufferElement;
 use crate::image::{ImageHandle, ImageViewSpec};
 use crate::memory::BufferHandle;
 use crate::sampler::SamplerDesc;
@@ -62,7 +63,7 @@ pub enum ResourceHeapSlot {
         buffer: BufferHandle,
         offset: u64,
         range: u64,
-        stride: u32,
+        element: BufferElement,
     },
     SampledImage {
         image: ImageHandle,

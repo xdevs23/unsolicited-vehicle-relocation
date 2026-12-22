@@ -9,7 +9,7 @@ use uvr_shader_core::{
     BUFFER_STRIDE_TABLE_LANE_COUNT_DWORD, BUFFER_STRIDE_TABLE_LANE_DWORDS,
     BUFFER_STRIDE_TABLE_LANE_GROUP_LEN_DWORD, BUFFER_STRIDE_TABLE_LANE_MIN_GROUP_DWORD,
     BUFFER_STRIDE_TABLE_ZERO_DWORD, DESCRIPTOR_BINDING_PARAM_STRIDE, EmissionErrorKind,
-    IrErrorKind, IrOp, IrType, ResourceRef, ScalarType, ShaderError, ShaderStage,
+    IrErrorKind, IrModule, IrOp, IrType, ResourceRef, ScalarType, ShaderError, ShaderStage,
 };
 
 use crate::emit_global_va_table::{ResolveGlobalVaFn, maybe_emit_resolve_global_va_fn};
@@ -24,6 +24,29 @@ pub fn emit_table_lookup_helpers(
     resources: &Resources,
 ) -> Result<Option<ResolveGlobalVaFn>, ShaderError> {
     maybe_emit_resolve_global_va_fn(builder, types, stage, resources.global_va_table_var)
+}
+
+fn bindings_with_element_lookup(module: &IrModule) -> BTreeSet<u32> {
+    module
+        .blocks
+        .iter()
+        .flat_map(|block| &block.instructions)
+        .filter_map(|inst| match inst.op {
+            IrOp::BufferStride {
+                buffer: ResourceRef::Binding(binding_index),
+                ..
+            }
+            | IrOp::BufferFormatLoad {
+                buffer: ResourceRef::Binding(binding_index),
+                ..
+            }
+            | IrOp::BufferFormatStore {
+                buffer: ResourceRef::Binding(binding_index),
+                ..
+            } => Some(binding_index),
+            _ => None,
+        })
+        .collect()
 }
 
 impl Emitter<'_> {
@@ -46,22 +69,11 @@ impl Emitter<'_> {
             .map_err(|_| self.err(EmissionErrorKind::BuilderFailed))
     }
 
-    pub fn hoist_entry_buffer_strides(&mut self) -> Result<(), ShaderError> {
+    pub fn hoist_entry_buffer_elements(&mut self) -> Result<(), ShaderError> {
         let Some(table_var) = self.resources.buffer_stride_table_var else {
             return Ok(());
         };
-        let mut unique_bindings = BTreeSet::new();
-        for block in &self.module.blocks {
-            for inst in &block.instructions {
-                if let IrOp::BufferStride {
-                    buffer: ResourceRef::Binding(binding_index),
-                    ..
-                } = inst.op
-                {
-                    unique_bindings.extend([binding_index]);
-                }
-            }
-        }
+        let unique_bindings = bindings_with_element_lookup(self.module);
         if unique_bindings.is_empty() {
             return Ok(());
         }
@@ -142,9 +154,9 @@ impl Emitter<'_> {
                 .builder
                 .select(u32_ty, None, in_range, payload_idx, c_zero_idx)
                 .map_err(|_| self.err(EmissionErrorKind::BuilderFailed))?;
-            let stride = self.load_stride_table_word(table_var, safe_idx)?;
-            self.hoisted_buffer_strides
-                .extend([(binding_index, stride)]);
+            let element = self.load_stride_table_word(table_var, safe_idx)?;
+            self.hoisted_buffer_elements
+                .extend([(binding_index, element)]);
         }
         Ok(())
     }
@@ -167,21 +179,15 @@ impl Emitter<'_> {
                 reason: IrErrorKind::TypeMismatch,
             });
         }
-        let Some(&hoisted) = self.hoisted_buffer_strides.get(&binding_index) else {
-            return Err(self.err(EmissionErrorKind::UnsupportedOperation));
-        };
-        let u32_ty = self.types.scalar_ty(&mut self.builder, ScalarType::U32);
-        let bool_ty = self.types.scalar_ty(&mut self.builder, ScalarType::Bool);
-        let c0 = self.types.const_u32(&mut self.builder, 0);
-        let c_fallback = self.types.const_u32(&mut self.builder, fallback_stride);
-        let has_stride = self
-            .builder
-            .i_not_equal(bool_ty, None, hoisted, c0)
-            .map_err(|_| self.err(EmissionErrorKind::BuilderFailed))?;
-        let id = self
-            .builder
-            .select(u32_ty, None, has_stride, hoisted, c_fallback)
-            .map_err(|_| self.err(EmissionErrorKind::BuilderFailed))?;
-        Ok(EmittedValue::Single(id))
+        let element = self.bound_buffer_element(binding_index)?;
+        self.element_stride_or(element, fallback_stride)
+            .map(EmittedValue::Single)
+    }
+
+    pub(crate) fn bound_buffer_element(&self, binding_index: u32) -> Result<Word, ShaderError> {
+        self.hoisted_buffer_elements
+            .get(&binding_index)
+            .copied()
+            .ok_or_else(|| self.err(EmissionErrorKind::UnsupportedOperation))
     }
 }

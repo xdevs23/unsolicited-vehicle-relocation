@@ -21,13 +21,16 @@ const fn subgroup_has_side_effects(op: SubgroupOp) -> bool {
         | SubgroupOp::QuadBroadcast
         | SubgroupOp::Any
         | SubgroupOp::All
-        | SubgroupOp::LaneId => false,
+        | SubgroupOp::LaneId
+        | SubgroupOp::Reduce(_) => false,
     }
 }
 
 pub(crate) const fn is_side_effecting(op: &IrOp) -> bool {
     match op {
         IrOp::BufferStore { .. }
+        | IrOp::BufferMaskedStore { .. }
+        | IrOp::BufferFormatStore { .. }
         | IrOp::BufferAtomic { .. }
         | IrOp::BufferAtomicCompareExchange { .. }
         | IrOp::GlobalStore { .. }
@@ -68,6 +71,7 @@ pub(crate) const fn is_side_effecting(op: &IrOp) -> bool {
         | IrOp::Insert { .. }
         | IrOp::Phi { .. }
         | IrOp::BufferLoad { .. }
+        | IrOp::BufferFormatLoad { .. }
         | IrOp::BufferStride { .. }
         | IrOp::GlobalLoad { .. }
         | IrOp::ImageSample { .. }

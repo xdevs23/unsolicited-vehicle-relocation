@@ -120,9 +120,7 @@ fn decodes_and_round_trips_view_kind_for_srv_uav_and_tagged_guest_descriptors() 
             is_uav: false,
             view: Some(view),
         };
-        let Some(raw_arr) = encode_tagged_descriptor_bytes(Some(desc)) else {
-            panic!("tagged descriptor encode failed");
-        };
+        let raw_arr = encode_tagged_descriptor_bytes(Some(desc));
         assert_eq!(
             decode_raw_descriptor_bytes_with_va(raw_arr, |_| None),
             Some(DescriptorSlotState::Valid(desc))

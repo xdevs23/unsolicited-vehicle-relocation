@@ -6,6 +6,7 @@ use uvr_shader_core::{
 };
 
 use crate::lift::LiftContext;
+use crate::lift_lane_spill::lift_vop_writelane;
 use crate::lift_vector::VopArgs;
 use crate::opcodes::{
     VOP_FFBH_I32, VOP_MOVRELD_B32, VOP_MOVRELS_B32, VOP_MOVRELSD_B32, VOP3_FMA_LEGACY_F32,
@@ -448,28 +449,7 @@ pub fn lift_vop_ext(ctx: &mut LiftContext<'_>, block: BlockId, args: &VopArgs) -
             true
         }
         VOP3_WRITELANE_B32 => {
-            let val = ctx.eval_src(block, args.src0, ScalarType::U32);
-            let lane_raw = ctx.eval_src(
-                block,
-                args.src1.unwrap_or(SrcOperand::InlineInt(0)),
-                ScalarType::U32,
-            );
-            let lane_mask = ctx
-                .ssa
-                .emit_const(ScalarType::U32, u64::from(ctx.ssa.wave_size().lanes() - 1));
-            let target_lane = emit_bin(
-                ctx,
-                block,
-                ScalarType::U32,
-                BinaryOp::BitAnd,
-                lane_raw,
-                lane_mask,
-            );
-            let my_lane = ctx.emit_lane_id();
-            let is_target = emit_cmp(ctx, block, ComparePredicate::Eq, my_lane, target_lane);
-            let old = ctx.ssa.read_reg(RegKey::Vgpr(args.vdst), block);
-            let next = emit_sel(ctx, block, ScalarType::U32, is_target, val, old);
-            ctx.ssa.write_reg(RegKey::Vgpr(args.vdst), block, next);
+            lift_vop_writelane(ctx, block, args);
             true
         }
         VOP3_MBCNT_LO_U32_B32 => {

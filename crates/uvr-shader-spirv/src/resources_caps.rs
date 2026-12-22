@@ -197,6 +197,9 @@ pub fn emit_capabilities_and_extensions(
     if sg.contains(SubgroupOperationFlags::VOTE) {
         builder.capability(Capability::GroupNonUniformVote);
     }
+    if sg.contains(SubgroupOperationFlags::ARITHMETIC) {
+        builder.capability(Capability::GroupNonUniformArithmetic);
+    }
     if sg.contains(SubgroupOperationFlags::BALLOT) {
         builder.capability(Capability::GroupNonUniformBallot);
     }

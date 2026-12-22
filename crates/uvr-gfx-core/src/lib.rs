@@ -3,6 +3,7 @@
 
 use std::sync::Arc;
 
+pub mod buffer_format;
 pub mod buffer_stride_table;
 pub mod capabilities;
 mod capabilities_features;
@@ -27,13 +28,17 @@ pub mod sync;
 mod tests;
 pub mod timestamp;
 
+pub use buffer_format::{
+    BUFFER_ELEMENT_FORMAT_BITS, BUFFER_ELEMENT_STRIDE_BITS, BUFFER_FORMAT_NUMERIC_BITS,
+    BufferComponentField, BufferElement, BufferFormat, BufferFormatLayout, BufferNumericFormat,
+};
 pub use buffer_stride_table::{
     BUFFER_STRIDE_TABLE_BINDING, BUFFER_STRIDE_TABLE_DESCRIPTOR_SET,
     BUFFER_STRIDE_TABLE_HEADER_BYTES, BUFFER_STRIDE_TABLE_HEADER_DWORDS,
     BUFFER_STRIDE_TABLE_LANE_BASE_DWORD, BUFFER_STRIDE_TABLE_LANE_COUNT_DWORD,
     BUFFER_STRIDE_TABLE_LANE_DWORDS, BUFFER_STRIDE_TABLE_LANE_GROUP_LEN_DWORD,
     BUFFER_STRIDE_TABLE_LANE_MIN_GROUP_DWORD, BUFFER_STRIDE_TABLE_ZERO_DWORD,
-    BufferStrideTableEntry, lookup_packed_buffer_stride, pack_buffer_stride_table,
+    BufferStrideTableEntry, pack_buffer_stride_table,
 };
 pub use capabilities::{
     Alignment, ApiVersion, DeviceKind, DeviceLimits, DriverIdentity, GpuCapabilities,

@@ -176,16 +176,8 @@ fn visit_image_op_uses(op: &IrOp, visit: &mut impl FnMut(ValueId)) {
     }
 }
 
-fn visit_mem_op_uses(op: &IrOp, visit: &mut impl FnMut(ValueId)) {
+fn visit_output_op_uses(op: &IrOp, visit: &mut impl FnMut(ValueId)) {
     match op {
-        IrOp::BufferLoad {
-            buffer,
-            byte_offset,
-        } => {
-            visit_resource_ref(*buffer, visit);
-            visit(*byte_offset);
-        }
-        IrOp::BufferStride { buffer, .. } => visit_resource_ref(*buffer, visit),
         IrOp::StoreOutput {
             value, predicate, ..
         }
@@ -203,11 +195,37 @@ fn visit_mem_op_uses(op: &IrOp, visit: &mut impl FnMut(ValueId)) {
             visit(*value);
             visit_opt(*predicate, visit);
         }
+        _ => {}
+    }
+}
+
+fn visit_mem_op_uses(op: &IrOp, visit: &mut impl FnMut(ValueId)) {
+    match op {
+        IrOp::BufferLoad {
+            buffer,
+            byte_offset,
+        }
+        | IrOp::BufferFormatLoad {
+            buffer,
+            byte_offset,
+            ..
+        } => {
+            visit_resource_ref(*buffer, visit);
+            visit(*byte_offset);
+        }
+        IrOp::BufferStride { buffer, .. } => visit_resource_ref(*buffer, visit),
         IrOp::BufferStore {
             buffer,
             byte_offset: addr,
             value,
             predicate,
+        }
+        | IrOp::BufferFormatStore {
+            buffer,
+            byte_offset: addr,
+            value,
+            predicate,
+            ..
         }
         | IrOp::BufferAtomic {
             buffer,
@@ -241,15 +259,22 @@ fn visit_mem_op_uses(op: &IrOp, visit: &mut impl FnMut(ValueId)) {
             predicate,
             ..
         } => visit_mem_rw(*addr, None, *value, *predicate, visit),
-        IrOp::BufferAtomicCompareExchange {
+        IrOp::BufferMaskedStore {
             buffer,
             byte_offset: addr,
-            comparator,
+            clear_mask: extra,
+            value,
+            predicate,
+        }
+        | IrOp::BufferAtomicCompareExchange {
+            buffer,
+            byte_offset: addr,
+            comparator: extra,
             value,
             predicate,
         } => {
             visit_resource_ref(*buffer, visit);
-            visit_mem_rw(*addr, Some(*comparator), *value, *predicate, visit);
+            visit_mem_rw(*addr, Some(*extra), *value, *predicate, visit);
         }
         IrOp::SharedAtomicCompareExchange {
             byte_offset: addr,
@@ -263,7 +288,7 @@ fn visit_mem_op_uses(op: &IrOp, visit: &mut impl FnMut(ValueId)) {
             desired: value,
             predicate,
         } => visit_mem_rw(*addr, Some(*comparator), *value, *predicate, visit),
-        _ => {}
+        _ => visit_output_op_uses(op, visit),
     }
 }
 
@@ -340,6 +365,9 @@ impl IrOp {
                 }
             }
             Self::BufferLoad { .. }
+            | Self::BufferFormatLoad { .. }
+            | Self::BufferFormatStore { .. }
+            | Self::BufferMaskedStore { .. }
             | Self::BufferStride { .. }
             | Self::StoreOutput { .. }
             | Self::StoreBuiltIn { .. }

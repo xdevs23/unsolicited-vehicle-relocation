@@ -67,7 +67,7 @@ pub fn lift_mubuf_atomic(
         (!args.idxen).then(|| compute_non_indexed_buffer_offset(ctx, *cur_block, args));
     dispatch_resource(ctx, cur_block, args.srsrc, &resource, |ctx, blk, buffer| {
         let base_off =
-            shared_off.unwrap_or_else(|| compute_buffer_offset(ctx, *blk, args, buffer, 1));
+            shared_off.unwrap_or_else(|| compute_buffer_offset(ctx, *blk, args, buffer, 4));
         let old = match (atomic_kind, comparator) {
             (None, Some(comp)) => ctx.ssa.emit(
                 *blk,
