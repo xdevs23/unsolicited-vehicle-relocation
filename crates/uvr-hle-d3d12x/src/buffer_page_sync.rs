@@ -208,7 +208,6 @@ pub(crate) fn resolve_source_flushes(
     let CollectedSyncWork {
         chunks,
         armed_tracks,
-        readability,
     } = collect_sync_chunks(
         &snapshot.candidates,
         snapshot.dirty_tracker.as_deref(),
@@ -231,11 +230,11 @@ pub(crate) fn resolve_source_flushes(
     let resolved = if chunks.len() <= 1 || total_pages < SMALL_SYNC_INLINE_PAGE_THRESHOLD {
         chunks
             .iter()
-            .map(|chunk| resolve_chunk(chunk, page_store, readability.as_ref(), batch_max_bytes))
+            .map(|chunk| resolve_chunk(chunk, page_store, batch_max_bytes))
             .collect::<Result<Vec<_>, _>>()?
     } else {
         run_indexed_parallel(&chunks, |chunk| {
-            resolve_chunk(chunk, page_store, readability.as_ref(), batch_max_bytes)
+            resolve_chunk(chunk, page_store, batch_max_bytes)
         })?
     };
     Ok(coalesce_chunk_flushes(resolved, armed_tracks))

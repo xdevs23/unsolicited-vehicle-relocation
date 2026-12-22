@@ -399,62 +399,84 @@ fn sparse_live_uma_span_arms_readable_pages_leaving_only_hole_unarmed() {
 }
 
 #[cfg(target_os = "linux")]
-#[test]
-fn page_store_with_mapped_ranges_makes_zero_reads_on_unmapped_holes() {
-    let gpu_dev = make_mock_device();
-    let page_bytes = BUFFER_SYNC_PAGE_LEN;
-    let page_u64 = BUFFER_SYNC_PAGE_SIZE;
-    let base_va = 0x0000_2600_0000_0000u64;
-    let hole_va = base_va + 4 * page_u64;
-    let total_pages = 8usize;
-    let store = CountingLivePageStore::new(base_va, vec![0x5Au8; total_pages * page_bytes]);
-    store.set_mapped_ranges(vec![
-        (base_va, base_va + 3 * page_u64),
-        (base_va + 6 * page_u64, base_va + 8 * page_u64),
-    ]);
-
-    let hole_snap = SourceFlushSnapshot {
+fn make_live_uma_snapshot(buf_id: u64, base_addr: u64, page_count: u64) -> SourceFlushSnapshot {
+    SourceFlushSnapshot {
         candidates: vec![BufferFlushCandidate {
-            gpu_device: Arc::clone(&gpu_dev),
-            gpu_buffer: buffer_handle(20_201),
-            byte_size: 2 * page_u64,
+            gpu_device: make_mock_device(),
+            gpu_buffer: buffer_handle(buf_id),
+            byte_size: page_count * BUFFER_SYNC_PAGE_SIZE,
             dirty_generation: 1,
             prev_digests: None,
-            armed_runs: None,
+            armed_runs: Some(Arc::new(Vec::new())),
             runs: vec![BufferPageRun {
                 start_page: 0,
-                end_page: 2,
+                end_page: page_count,
                 upload: true,
-                data: BufferRunData::LiveUma { base_addr: hole_va },
+                data: BufferRunData::LiveUma { base_addr },
             }],
         }],
-        dirty_tracker: None,
-    };
+        dirty_tracker: Some(Arc::new(UmaDirtyTracker::new())),
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn unmapped_page_store_hole_produces_no_flush_or_armed_commit_and_skips_range_snapshot() {
+    let base_va = 0x0000_2600_0000_0000u64;
+    let hole_va = base_va + 4 * BUFFER_SYNC_PAGE_SIZE;
+    let store = CountingLivePageStore::new(base_va, vec![0x5Au8; 3 * BUFFER_SYNC_PAGE_LEN]);
+    store.set_mapped_ranges(vec![(base_va, base_va + 3 * BUFFER_SYNC_PAGE_SIZE)]);
+
+    let hole_snap = make_live_uma_snapshot(20_201, hole_va, 2);
     let hole_res = resolve_source_flushes(&hole_snap, Some(&store))
         .unwrap_or_else(|err| panic!("unmapped hole resolve failed: {err:?}"));
-    assert_eq!(hole_res.flushes.len(), 0);
-    assert_eq!(store.counts(), (0, 0));
+    assert!(hole_res.flushes.is_empty());
+    assert!(hole_res.digest_commits.is_empty());
+    assert_eq!(hole_res.armed_commits, Vec::new());
+    assert_eq!(store.snapshot_calls(), 0);
 
-    let mapped_snap = SourceFlushSnapshot {
-        candidates: vec![BufferFlushCandidate {
-            gpu_device: gpu_dev,
-            gpu_buffer: buffer_handle(20_202),
-            byte_size: 3 * page_u64,
-            dirty_generation: 1,
-            prev_digests: None,
-            armed_runs: None,
-            runs: vec![BufferPageRun {
-                start_page: 0,
-                end_page: 3,
-                upload: true,
-                data: BufferRunData::LiveUma { base_addr: base_va },
-            }],
-        }],
-        dirty_tracker: None,
-    };
+    let mapped_snap = make_live_uma_snapshot(20_202, base_va, 3);
     let mapped_res = resolve_source_flushes(&mapped_snap, Some(&store))
         .unwrap_or_else(|err| panic!("mapped resolve failed: {err:?}"));
     assert_eq!(mapped_res.flushes.len(), 1);
-    assert_eq!(mapped_res.flushes[0].3.len(), 3 * page_bytes);
-    assert_eq!(store.counts(), (1, 3 * page_bytes));
+    assert_eq!(
+        mapped_res.flushes[0].3,
+        vec![0x5Au8; 3 * BUFFER_SYNC_PAGE_LEN]
+    );
+    assert_eq!(store.snapshot_calls(), 0);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn partially_backed_page_store_slice_with_unmapped_tail_is_not_zero_filled_or_committed() {
+    let base_va = 0x0000_2700_0000_0000u64;
+    let store = CountingLivePageStore::new(base_va, vec![0x6Bu8; BUFFER_SYNC_PAGE_LEN]);
+    store.set_mapped_ranges(vec![(base_va, base_va + BUFFER_SYNC_PAGE_SIZE)]);
+    let partial_snap = make_live_uma_snapshot(20_203, base_va, 2);
+    let res = resolve_source_flushes(&partial_snap, Some(&store))
+        .unwrap_or_else(|err| panic!("partially backed resolve failed: {err:?}"));
+    assert!(res.flushes.is_empty());
+    assert!(res.digest_commits.is_empty());
+    assert_eq!(res.armed_commits, Vec::new());
+    assert_eq!(store.snapshot_calls(), 0);
+}
+
+#[test]
+fn record_armed_ranges_already_covered_keeps_armed_ranges_unchanged_and_logs_overlap() {
+    let mut log = DirtyTrackLogState::default();
+    let base = 0x0000_2800_0000_0000u64;
+    log.record_armed_ranges(&[(base, base + 4 * 4096)]);
+    log.record_non_wp_split(base + 4096);
+    log.record_non_wp_split(base + 3 * 4096);
+    let armed_before = log.armed_os_ranges.clone();
+    let ptr_before = log.armed_os_ranges.as_ptr();
+    let cap_before = log.armed_os_ranges.capacity();
+    log.record_armed_ranges(&[(base + 4096, base + 2 * 4096)]);
+    assert_eq!(log.armed_os_ranges, armed_before);
+    assert_eq!(log.armed_os_ranges.as_ptr(), ptr_before);
+    assert_eq!(log.armed_os_ranges.capacity(), cap_before);
+    assert_eq!(log.current_epoch, 1);
+    assert_eq!(log.epochs.len(), 1);
+    assert_eq!(log.epochs[0].ranges, vec![(base + 4096, base + 2 * 4096)]);
+    assert_eq!(log.non_wp_split_vas, vec![base + 3 * 4096]);
 }

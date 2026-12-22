@@ -110,12 +110,12 @@ impl DirtyTrackLogState {
         }
         if armed_grew {
             self.non_wp_split_vas.clear();
+            self.armed_os_ranges.extend(coalesced);
+            coalesce_page_ranges(&mut self.armed_os_ranges);
         } else {
             self.non_wp_split_vas
                 .retain(|&va| !overlaps_sorted(&coalesced, va, va.saturating_add(1)));
         }
-        self.armed_os_ranges.extend(coalesced);
-        coalesce_page_ranges(&mut self.armed_os_ranges);
     }
 
     pub(super) fn record_non_wp_split(&mut self, split_va: u64) {

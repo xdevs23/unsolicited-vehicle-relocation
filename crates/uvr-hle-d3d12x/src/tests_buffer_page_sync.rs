@@ -52,11 +52,7 @@ fn resolve_chunks_with_workers(
     page_store: Option<&dyn PhysicalPageStore>,
     workers: usize,
 ) -> Vec<ResolvedChunk> {
-    let CollectedSyncWork {
-        chunks,
-        readability,
-        ..
-    } = collect_sync_chunks(
+    let CollectedSyncWork { chunks, .. } = collect_sync_chunks(
         &snap.candidates,
         snap.dirty_tracker.as_deref(),
         page_store,
@@ -68,7 +64,7 @@ fn resolve_chunks_with_workers(
     chunks
         .iter()
         .map(|chunk| {
-            resolve_chunk(chunk, page_store, readability.as_ref(), batch_max_bytes)
+            resolve_chunk(chunk, page_store, batch_max_bytes)
                 .unwrap_or_else(|err| panic!("resolve_chunk failed: {err:?}"))
         })
         .collect()

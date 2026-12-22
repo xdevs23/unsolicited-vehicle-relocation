@@ -64,6 +64,7 @@ struct CountingExternalStoreState {
     mapped_ranges: Option<Vec<(u64, u64)>>,
     read_calls: usize,
     bytes_read: usize,
+    snapshot_calls: usize,
 }
 
 pub(crate) struct CountingLivePageStore {
@@ -83,6 +84,7 @@ impl CountingLivePageStore {
                 mapped_ranges: None,
                 read_calls: 0,
                 bytes_read: 0,
+                snapshot_calls: 0,
             }),
         }
     }
@@ -108,6 +110,7 @@ impl CountingLivePageStore {
             let mut next = cur.clone();
             next.read_calls = 0;
             next.bytes_read = 0;
+            next.snapshot_calls = 0;
             (next, ())
         });
     }
@@ -115,6 +118,10 @@ impl CountingLivePageStore {
     pub(crate) fn counts(&self) -> (usize, usize) {
         let guard = self.state.read();
         (guard.read_calls, guard.bytes_read)
+    }
+
+    pub(crate) fn snapshot_calls(&self) -> usize {
+        self.state.read().snapshot_calls
     }
 
     pub(crate) fn sync_cpu_write(&self, offset: usize, data: &[u8]) {
@@ -191,7 +198,13 @@ impl PhysicalPageStore for CountingLivePageStore {
     }
 
     fn snapshot_mapped_virtual_ranges(&self) -> Result<Option<Vec<(u64, u64)>>, RuntimeError> {
-        Ok(self.state.read().mapped_ranges.clone())
+        let ranges = self.state.modify(|cur| {
+            let mut next = cur.clone();
+            next.snapshot_calls += 1;
+            let ranges = next.mapped_ranges.clone();
+            (next, ranges)
+        });
+        Ok(ranges)
     }
 
     fn copy_page_mappings(

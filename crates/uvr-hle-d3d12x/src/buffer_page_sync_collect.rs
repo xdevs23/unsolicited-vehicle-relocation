@@ -14,9 +14,7 @@ use crate::buffer_dirty_track::{
 };
 use crate::error::D3D12XError;
 use crate::parallel_work::run_indexed_parallel_with_workers;
-use crate::uma_read::{
-    LiveUmaReadabilityMap, probe_live_uma_region, probe_live_uma_source_with_map,
-};
+use crate::uma_read::probe_live_uma_region;
 
 struct PendingRunSlice<'a> {
     cand: &'a BufferFlushCandidate,
@@ -43,7 +41,6 @@ pub(super) struct ArmedCandidateTrack {
 pub(super) struct CollectedSyncWork<'a> {
     pub chunks: Vec<BufferSyncChunk<'a>>,
     pub armed_tracks: Vec<ArmedCandidateTrack>,
-    pub readability: Option<LiveUmaReadabilityMap>,
 }
 
 struct SyncChunkCollector<'a> {
@@ -91,7 +88,6 @@ impl<'a> SyncChunkCollector<'a> {
         page_range: (u64, u64),
         upload: bool,
         arm_slot: Option<usize>,
-        readability: Option<&LiveUmaReadabilityMap>,
     ) -> Result<(), D3D12XError> {
         let (start_page, end_page) = page_range;
         let run_pages = end_page.saturating_sub(start_page);
@@ -114,22 +110,6 @@ impl<'a> SyncChunkCollector<'a> {
         let src_addr = base_addr
             .checked_add(aligned_start)
             .ok_or(D3D12XError::InvalidArgument)?;
-        if let Some(map) = readability.filter(|r| r.page_store_map().is_some()) {
-            let Some(source) = probe_live_uma_source_with_map(src_addr, len, map)? else {
-                return Ok(());
-            };
-            self.pending_runs.push(PendingRunSlice {
-                cand,
-                start_page,
-                end_page,
-                upload,
-                run_pages,
-                arm_slot,
-            });
-            self.run_sources
-                .push(Some(ChunkSource::LiveUma { base_addr, source }));
-            return Ok(());
-        }
         let run_slot = self.pending_runs.len();
         self.pending_runs.push(PendingRunSlice {
             cand,
@@ -156,9 +136,17 @@ impl<'a> SyncChunkCollector<'a> {
         min_parallel_pages: u64,
     ) -> Result<(Vec<BufferSyncChunk<'a>>, Vec<ArmedCandidateTrack>), D3D12XError> {
         if !self.live_probes.is_empty() {
-            let probed = run_indexed_parallel_with_workers(&self.live_probes, workers, |req| {
-                probe_live_uma_region(req.src_addr, req.len, page_store)
-            })?;
+            let min_parallel_probes = usize::try_from(min_parallel_pages).unwrap_or(usize::MAX);
+            let probed = if workers.get() <= 1 || self.live_probes.len() < min_parallel_probes {
+                self.live_probes
+                    .iter()
+                    .map(|req| probe_live_uma_region(req.src_addr, req.len, page_store))
+                    .collect::<Result<Vec<_>, _>>()?
+            } else {
+                run_indexed_parallel_with_workers(&self.live_probes, workers, |req| {
+                    probe_live_uma_region(req.src_addr, req.len, page_store)
+                })?
+            };
             for (req, live_source) in self.live_probes.iter().zip(probed) {
                 if let Some(source) = live_source {
                     self.run_sources[req.run_slot] = Some(ChunkSource::LiveUma {
@@ -211,30 +199,6 @@ impl<'a> SyncChunkCollector<'a> {
     }
 }
 
-fn has_dirty_live_uma(
-    candidates: &[BufferFlushCandidate],
-    planned_live: &HashMap<(usize, usize), Vec<PlannedSubRun>>,
-) -> bool {
-    for (cand_idx, cand) in candidates.iter().enumerate() {
-        for (run_idx, run) in cand.runs.iter().enumerate() {
-            if run.end_page <= run.start_page {
-                continue;
-            }
-            if !matches!(run.data, BufferRunData::LiveUma { .. }) {
-                continue;
-            }
-            if let Some(sub_runs) = planned_live.get(&(cand_idx, run_idx)) {
-                if sub_runs.iter().any(|sub| !sub.dirty_pages.is_empty()) {
-                    return true;
-                }
-            } else {
-                return true;
-            }
-        }
-    }
-    false
-}
-
 pub(super) fn collect_sync_chunks<'a>(
     candidates: &'a [BufferFlushCandidate],
     dirty_tracker: Option<&UmaDirtyTracker>,
@@ -247,11 +211,6 @@ pub(super) fn collect_sync_chunks<'a>(
         plan_live_uma_sub_runs(candidates, dirty_tracker, page_store)?
     } else {
         HashMap::new()
-    };
-    let readability = if has_dirty_live_uma(candidates, &planned_live) {
-        Some(LiveUmaReadabilityMap::snapshot(page_store)?)
-    } else {
-        None
     };
 
     let mut collector = SyncChunkCollector::new();
@@ -281,7 +240,6 @@ pub(super) fn collect_sync_chunks<'a>(
                                     dirty_range,
                                     run.upload,
                                     arm_slot,
-                                    readability.as_ref(),
                                 )?;
                             }
                         }
@@ -292,7 +250,6 @@ pub(super) fn collect_sync_chunks<'a>(
                             (run.start_page, run.end_page),
                             run.upload,
                             None,
-                            readability.as_ref(),
                         )?;
                     }
                 }
@@ -303,6 +260,5 @@ pub(super) fn collect_sync_chunks<'a>(
     Ok(CollectedSyncWork {
         chunks,
         armed_tracks,
-        readability,
     })
 }
